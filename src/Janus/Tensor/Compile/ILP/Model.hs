@@ -1,0 +1,1787 @@
+{-# LANGUAGE DataKinds #-}
+{-# LANGUAGE DerivingStrategies #-}
+{-# LANGUAGE GADTs #-}
+{-# LANGUAGE KindSignatures #-}
+{-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TypeApplications #-}
+
+-- | Phase-1 MILP formulation (inspired by van Balen et al., arXiv:2407.13585,
+-- extended to the entire @Janus.Tensor@ DSL) and cluster reconstruction:
+--
+-- * DAG extraction with zero-copy 'NAnnotate' elimination and 'IxIso'
+--   ('IsoSwap' / 'IsoReshape' / tag) absorption into 'NContract' operands.
+-- * Joint optimization of:
+--     1. Vertical, horizontal, and diagonal cluster fusion across 'NFor',
+--        'NReindex', 'NScan', 'NAssocScan', 'NScatter', 'NContract' epilogues,
+--        and 'NRunST' frozen-copy epilogues.
+--     2. Pull-inlining of gathers, 'IxIso', 'IxPrism', 'IxAffine' stencils
+--        (via memory-safe 'EGuardedAffine'), 'NContract' leaf prologues, and
+--        'STNewMTab' initializers, with exact linearized transitive work
+--        duplication (@evals_uv >= alpha_uv * e_v - M * (1 - r_uv)@).
+--     3. Sound acyclicity via cluster timestamps (@pi_u@) and earliest
+--        inlined-body timestamps (@tau_u@) with zero cubic transitivity rows.
+module Janus.Tensor.Compile.ILP.Model
+  ( ILPPhase1Config (..),
+    SomeRawNode (..),
+    DomainKey (..),
+    NodeKind (..),
+    EdgeRole (..),
+    FGNode (..),
+    FGEdge (..),
+    FusionGraph (..),
+    extractFusionGraph,
+    extractFusionGraphMulti,
+    Phase1Solution (..),
+    solvePhase1Fusion,
+  )
+where
+
+import Control.Monad (forM_, when)
+import Control.Monad.State.Strict (State, gets, modify', runState)
+import qualified Data.ByteString as BS
+import qualified Data.IntMap.Strict as IM
+import qualified Data.IntSet as IS
+import Data.List (sort, sortOn)
+import qualified Data.Map.Strict as Map
+import Data.Maybe (isJust)
+import Data.Proxy (Proxy (..))
+import qualified Data.Set as Set
+import qualified Data.Text as Text
+import Data.Type.Equality ((:~:) (..))
+import Data.Typeable (eqT)
+import Foreign.Storable (Storable (sizeOf))
+import Janus.CBits.HiGHS (HighsSense (..))
+import Janus.Tensor.Algebra (TensorScalar)
+import Janus.Tensor.Compile.Cluster
+  ( FusedCluster (..),
+    SeqScanStep (..),
+    SomeClusterBinding (..),
+    SomeLeafPrologue (..),
+    SomeSTInit (..),
+    SomeScatterOp (..),
+    SomeSeqScanOp (..),
+    clusterDeps,
+    clusterManifestOutputs,
+  )
+import Janus.Tensor.Compile.Fuse (substIxVar, substIxVarInIx)
+import Janus.Tensor.Compile.ILP.Cost
+  ( ILPCostModel (..),
+    evalSIxSafe,
+    exprComputeCost,
+    exprContainsST,
+    ixGatherInfo,
+    ixIsSimpleVar,
+    morphGatherPenalty,
+  )
+import Janus.Tensor.Compile.ILP.Solver
+  ( MILPBuilder,
+    MILPSolution (..),
+    SolverConfig,
+    VarId,
+    addBinaryVar,
+    addContVar,
+    addIntVar,
+    addObjCoeff,
+    addRowGe,
+    addRowLe,
+    runMILPBuilderWith,
+    solveMILP,
+    varBool,
+    varInt,
+  )
+import Janus.Tensor.Compile.Schedule (stageExtraBytes)
+import Janus.Tensor.Contract.Hypergraph
+  ( BinaryStepMeta (..),
+    ContractionTree (..),
+    fromContractSpec,
+  )
+import Janus.Tensor.Contract.Plan (PlanConfig, planContraction)
+import Janus.Tensor.Custom (KernelPrimSpec (..), PrimPurity (..))
+import Janus.Tensor.IR
+  ( AccumProgram (..),
+    AccumStmt (..),
+    ContractOperand (..),
+    ContractSpec (..),
+    Digest,
+    HExprArgs (..),
+    HNodeArgs (..),
+    IxExpr (..),
+    RawExpr (..),
+    RawNode (..),
+    STProgram (..),
+    STStmt (..),
+    mkAnnotateExpr,
+    mkBinOp,
+    mkCast,
+    mkCmp,
+    mkContract,
+    mkGuardedAffine,
+    mkIndex,
+    mkOrd,
+    mkReduce,
+    mkRunSTScalar,
+    mkScalarPrim,
+    mkScalarVar,
+    mkSelect,
+    mkUnOp,
+    ixExprShape,
+    rawNodeDigest,
+    rawNodeShape,
+  )
+import Janus.Tensor.Index
+  ( DimEnv,
+    IxIso (..),
+    IxMorph (..),
+    SIx (..),
+    SomeSIx (..),
+    eqSIx,
+    sixDigest,
+    sixFlatDims,
+    sixStaticSize,
+  )
+
+--------------------------------------------------------------------------------
+-- 1. Phase-1 Configuration & Fusion Graph Representation
+--------------------------------------------------------------------------------
+
+data ILPPhase1Config = ILPPhase1Config
+  { p1CostModel :: !ILPCostModel,
+    p1SolverConfig :: !SolverConfig,
+    p1EnableHorizontal :: !Bool,
+    p1EnableDiagonal :: !Bool,
+    p1MaxClusterSize :: !Int,
+    p1MaxHorizDegree :: !Int,
+    p1TargetCUDA :: !Bool
+  }
+  deriving stock (Eq, Show)
+
+data SomeRawNode where
+  SomeRawNode :: (TensorScalar a) => !(RawNode i a) -> SomeRawNode
+
+-- | Normalized iteration-domain key guaranteeing structural 'eqSIx' equality.
+data DomainKey = DomainKey
+  { dkNumElems :: !Int,
+    dkShapeDigest :: !BS.ByteString
+  }
+  deriving stock (Eq, Ord, Show)
+
+data NodeKind
+  = NKInput
+  | NKFor
+  | NKReindex
+  | NKScanSeq
+  | NKAssocScan
+  | NKScatter
+  | NKContract
+  | NKRunAccum
+  | NKRunST
+  | NKKernelPrim
+  deriving stock (Eq, Ord, Show)
+
+data EdgeRole
+  = RoleExpr
+  | RoleScanInput
+  | RoleContractOp !Int
+  | RoleSTInit !Int
+  | RoleKernelArg
+  deriving stock (Eq, Ord, Show)
+
+data FGNode = FGNode
+  { fgnId :: !Int,
+    fgnDigest :: !Digest,
+    fgnRaw :: !SomeRawNode,
+    fgnShape :: !SomeSIx,
+    fgnDomain :: !DomainKey,
+    fgnNumElems :: !Int,
+    fgnElemBytes :: !Int,
+    fgnComputeCost :: !Double,
+    fgnKind :: !NodeKind,
+    fgnInlinable :: !Bool,
+    fgnIsEffectful :: !Bool,
+    fgnIsStatic :: !Bool,
+    fgnContractTree :: !(Maybe ContractionTree),
+    fgnExtraScratch :: !Int
+  }
+
+data FGEdge = FGEdge
+  { fgeSrc :: !Int,
+    fgeDst :: !Int,
+    fgeCanCluster :: !Bool,
+    fgeCanInline :: !Bool,
+    fgeMult :: !Double,
+    fgeStridePenalty :: !Double,
+    fgeRoles :: !(Set.Set EdgeRole)
+  }
+  deriving stock (Eq, Show)
+
+data FusionGraph = FusionGraph
+  { fgNodes :: !(IM.IntMap FGNode),
+    fgEdges :: ![FGEdge],
+    fgRootId :: !Int,
+    fgRootIds :: !IS.IntSet,
+    fgAliases :: !(Map.Map Digest Digest),
+    fgAllStatic :: !Bool,
+    fgMaxVarId :: !Int
+  }
+
+--------------------------------------------------------------------------------
+-- 2. Preprocessing: Zero-Copy NAnnotate Aliasing & IsoSwap Contraction Absorption
+--------------------------------------------------------------------------------
+
+-- | Strip outer 'NAnnotate' layers, returning the underlying node and recorded aliases.
+stripAnnotate :: RawNode i a -> (RawNode i a, [(Digest, Digest)])
+stripAnnotate = go []
+  where
+    go acc (NAnnotate d _ inner) =
+      let (base, more) = go acc inner
+          baseD = rawNodeDigest base
+       in (base, (d, baseD) : more)
+    go acc n = (n, acc)
+
+-- | Attempt to absorb a bijective 'IxIso' reindex directly into a
+-- 'ContractOperand''s axis label list at zero runtime copy cost!
+absorbIsoOperand ::
+  forall a.
+  (TensorScalar a) =>
+  ContractOperand a ->
+  ContractOperand a
+absorbIsoOperand op@(ContractOperand rawN labels) =
+  let (n0, _) = stripAnnotate rawN
+   in case n0 of
+        NReindex _ (MorphIso iso) inner ->
+          case transformLabels iso labels of
+            Just labels' -> absorbIsoOperand (ContractOperand inner labels')
+            Nothing -> op
+        _ -> op
+  where
+    transformLabels :: IxIso p q -> [Int] -> Maybe [Int]
+    transformLabels iso ls = case iso of
+      IsoRefl _ -> Just ls
+      IsoAssocL {} -> Just ls
+      IsoAssocR {} -> Just ls
+      IsoUnitL {} -> Just ls
+      IsoUnitLInv {} -> Just ls
+      IsoUnitR {} -> Just ls
+      IsoUnitRInv {} -> Just ls
+      IsoTag {} -> Just ls
+      IsoUntag {} -> Just ls
+      IsoSwap sA _ ->
+        let k = length (sixFlatDims sA)
+         in if k <= length ls
+              then let (aLs, bLs) = splitAt k ls in Just (bLs <> aLs)
+              else Nothing
+      IsoComp g f -> do
+        ls1 <- transformLabels f ls
+        transformLabels g ls1
+      _ -> Nothing
+
+-- | Check whether a planned contraction tree's root step is a canonical 2D
+-- tiled GEMM @A[m,k] * B[k,n] -> C[m,n]@ (which prefers manifest pointers on GPU).
+isCanonicalTiled2D :: ContractionTree -> Bool
+isCanonicalTiled2D (CBinary meta (CLeaf _ _) (CLeaf _ _)) =
+  case (bsBatch meta, bsM meta, bsN meta, bsK meta, bsLhsLabels meta, bsRhsLabels meta, bsOutLabels meta) of
+    ([], [mAx], [nAx], [kAx], [l0, l1], [r0, r1], [o0, o1]) ->
+      l0 == mAx && l1 == kAx && r0 == kAx && r1 == nAx && o0 == mAx && o1 == nAx
+    _ -> False
+isCanonicalTiled2D _ = False
+
+--------------------------------------------------------------------------------
+-- 3. Fusion Graph Extraction
+--------------------------------------------------------------------------------
+
+data ExtractState = ExtractState
+  { esDigestToId :: !(Map.Map Digest Int),
+    esNextId :: !Int,
+    esNodes :: !(IM.IntMap FGNode),
+    esEdgeMap :: !(Map.Map (Int, Int) FGEdge),
+    esAliases :: !(Map.Map Digest Digest),
+    esAllStatic :: !Bool,
+    esMaxVar :: !Int
+  }
+
+bumpMaxVar :: Int -> State ExtractState ()
+bumpMaxVar v = modify' (\st -> st {esMaxVar = max (esMaxVar st) v})
+
+recordAlias :: Digest -> Digest -> State ExtractState ()
+recordAlias fromD toD
+  | fromD == toD = pure ()
+  | otherwise = modify' (\st -> st {esAliases = Map.insert fromD toD (esAliases st)})
+
+addEdgeInfo ::
+  Int ->
+  Int ->
+  Bool ->
+  Bool ->
+  Double ->
+  Double ->
+  EdgeRole ->
+  State ExtractState ()
+addEdgeInfo src dst canClus canInl mult strideP role =
+  modify' $ \st ->
+    let key = (src, dst)
+        merge eNew eOld =
+          FGEdge
+            { fgeSrc = src,
+              fgeDst = dst,
+              -- Can cluster ONLY if EVERY reference from dst to src is cluster-compatible!
+              fgeCanCluster = fgeCanCluster eOld && fgeCanCluster eNew,
+              fgeCanInline = fgeCanInline eOld && fgeCanInline eNew,
+              fgeMult = fgeMult eOld + fgeMult eNew,
+              fgeStridePenalty = max (fgeStridePenalty eOld) (fgeStridePenalty eNew),
+              fgeRoles = Set.union (fgeRoles eOld) (fgeRoles eNew)
+            }
+        e0 =
+          FGEdge
+            { fgeSrc = src,
+              fgeDst = dst,
+              fgeCanCluster = canClus,
+              fgeCanInline = canInl,
+              fgeMult = mult,
+              fgeStridePenalty = strideP,
+              fgeRoles = Set.singleton role
+            }
+     in st {esEdgeMap = Map.insertWith merge key e0 (esEdgeMap st)}
+
+-- | Extract a deduplicated, topologically-numbered 'FusionGraph' from any
+-- 'RawNode' DAG, stripping 'NAnnotate' aliases and absorbing zero-copy
+-- 'IxIso' transposes into 'NContract' operands.
+extractFusionGraph ::
+  forall i a.
+  (TensorScalar a) =>
+  ILPPhase1Config ->
+  PlanConfig ->
+  DimEnv ->
+  RawNode i a ->
+  FusionGraph
+extractFusionGraph cfg planCfg dEnv root0 =
+  extractFusionGraphMulti cfg planCfg dEnv [SomeRawNode root0]
+
+-- | Extract a shared 'FusionGraph' over multiple output roots (e.g., joint
+-- reverse-mode AD @(loss, dW_1, ..., dW_L)@), keeping every requested root
+-- manifest and directly written to caller-owned output buffers.
+extractFusionGraphMulti ::
+  ILPPhase1Config ->
+  PlanConfig ->
+  DimEnv ->
+  [SomeRawNode] ->
+  FusionGraph
+extractFusionGraphMulti cfg planCfg dEnv roots0 =
+  let initSt =
+        ExtractState
+          { esDigestToId = Map.empty,
+            esNextId = 0,
+            esNodes = IM.empty,
+            esEdgeMap = Map.empty,
+            esAliases = Map.empty,
+            esAllStatic = True,
+            esMaxVar = 0
+          }
+      (rootIds, finSt) = runState (mapM (\(SomeRawNode n) -> visitNode n) roots0) initSt
+      primaryRoot = case rootIds of
+        (r : _) -> r
+        [] -> error "extractFusionGraphMulti: empty root list"
+      -- Post-process edge flags with complete node knowledge (inlinability & domain match)
+      finalEdges = map (finalizeEdge (esNodes finSt)) (Map.elems (esEdgeMap finSt))
+   in FusionGraph
+        { fgNodes = esNodes finSt,
+          fgEdges = finalEdges,
+          fgRootId = primaryRoot,
+          fgRootIds = IS.fromList rootIds,
+          fgAliases = esAliases finSt,
+          fgAllStatic = esAllStatic finSt,
+          fgMaxVarId = esMaxVar finSt
+        }
+  where
+    defDyn = icDefaultDynExtent (p1CostModel cfg)
+
+    finalizeEdge :: IM.IntMap FGNode -> FGEdge -> FGEdge
+    finalizeEdge nodeMap e =
+      let srcN = nodeMap IM.! fgeSrc e
+          dstN = nodeMap IM.! fgeDst e
+          sameDom = fgnDomain srcN == fgnDomain dstN
+          srcCanClusterOut = case fgnKind srcN of
+            NKInput -> False
+            NKScatter -> False
+            NKRunAccum -> False
+            NKKernelPrim -> False
+            _ -> True
+          dstCanClusterIn = case fgnKind dstN of
+            NKFor -> True
+            NKScanSeq -> True
+            NKAssocScan -> True
+            NKScatter -> True
+            _ -> False
+          -- For NKFor consuming NKContract / NKRunST / NKScanSeq / NKAssocScan,
+          -- clustering is allowed when domains match and all accesses are 1-to-1!
+          canClus =
+            fgeCanCluster e
+              && sameDom
+              && srcCanClusterOut
+              && dstCanClusterIn
+              && not (fgnKind srcN == NKContract && fgnKind dstN /= NKFor)
+              && not (fgnKind srcN == NKRunST && fgnKind dstN /= NKFor)
+              && not (fgnKind srcN == NKAssocScan && fgnKind dstN /= NKFor)
+              && not (fgnKind srcN == NKScanSeq && fgnKind dstN /= NKFor)
+              && not (fgnKind dstN == NKScatter && fgnKind srcN `notElem` [NKFor, NKReindex])
+          canInl =
+            fgeCanInline e
+              && fgnInlinable srcN
+              && fgnKind dstN /= NKKernelPrim
+              && ( case fgnKind dstN of
+                     NKContract ->
+                       not (p1TargetCUDA cfg && maybe False isCanonicalTiled2D (fgnContractTree dstN))
+                     _ -> True
+                 )
+       in e {fgeCanCluster = canClus, fgeCanInline = canInl}
+
+    visitNode :: forall j b. (TensorScalar b) => RawNode j b -> State ExtractState Int
+    visitNode raw0 = do
+      let (node0, annAliases) = stripAnnotate raw0
+      forM_ annAliases (uncurry recordAlias)
+      -- Absorb zero-copy IsoSwap / IsoReshape into NContract operands
+      let node = case node0 of
+            NContract _ sr spec ->
+              let ops' = map absorbIsoOperand (csOperands spec)
+                  spec' = spec {csOperands = ops'}
+                  n' = mkContract sr spec'
+               in n'
+            other -> other
+      when (rawNodeDigest node /= rawNodeDigest node0) $
+        recordAlias (rawNodeDigest node0) (rawNodeDigest node)
+      let dig = rawNodeDigest node
+      mExisting <- gets (Map.lookup dig . esDigestToId)
+      case mExisting of
+        Just nid -> pure nid
+        Nothing -> do
+          let sh = rawNodeShape node
+              nElems = max 1 (evalSIxSafe defDyn dEnv sh)
+              elemB = sizeOf (undefined :: b)
+              isSt = isJust (sixStaticSize sh)
+          modify' (\st -> st {esAllStatic = esAllStatic st && isSt})
+          -- First visit dependencies (ensuring topological numbering: srcId < dstId)
+          (domSh, domElems, kind, inlinable, isEff, compCost, mTree, extraB, pendingEdges) <-
+            case node of
+              NInput {} ->
+                pure (SomeSIx sh, nElems, NKInput, False, False, 0.0, Nothing, 0, [])
+              NFor _ _ v body -> do
+                bumpMaxVar v
+                es <- collectExprDeps (Just v) 1.0 body
+                let hasST = exprContainsST body
+                    cost = max 0.5 (exprComputeCost defDyn dEnv body)
+                pure (SomeSIx sh, nElems, NKFor, not hasST, False, cost, Nothing, 0, es)
+              NReindex _ morph inner -> do
+                srcId <- visitNode inner
+                let sp = morphGatherPenalty morph
+                    -- For MorphAffine/Prism/Iso, cost of index arithmetic per element
+                    cost = 2.0 + sp * 2.0
+                    edge = (srcId, False, True, 1.0, sp, RoleExpr)
+                pure (SomeSIx sh, nElems, NKReindex, True, False, cost, Nothing, 0, [edge])
+              NScatter _ _ _ sj v dstIx valE -> do
+                bumpMaxVar v
+                let nSrc = max 1 (evalSIxSafe defDyn dEnv sj)
+                e1 <- collectIxDeps (Just v) 1.0 dstIx
+                e2 <- collectExprDeps (Just v) 1.0 valE
+                let cost = 4.0 + exprComputeCost defDyn dEnv valE
+                pure (SomeSIx sj, nSrc, NKScatter, False, False, cost, Nothing, 0, e1 <> e2)
+              NRunAccum _ _ _ (AccumProgram stms) -> do
+                es <- concat <$> mapM (collectAccDeps 1.0) stms
+                pure (SomeSIx sh, nElems, NKRunAccum, False, False, 8.0, Nothing, 0, es)
+              NRunST _ _ (STProgram stms _) -> do
+                es <- concat <$> mapM (collectSTDeps 1.0) stms
+                let ex = stageExtraBytes dEnv node Nothing
+                pure (SomeSIx sh, nElems, NKRunST, False, False, 16.0, Nothing, ex, es)
+              NScan _ _ initE xs cv xv stepE -> do
+                bumpMaxVar cv
+                bumpMaxVar xv
+                eInit <- collectExprDeps Nothing 1.0 initE
+                xsId <- visitNode xs
+                eStep <- collectExprDeps Nothing 1.0 stepE
+                let xsEdge = (xsId, True, True, 1.0, 0.0, RoleScanInput)
+                    cost = 2.0 + exprComputeCost defDyn dEnv stepE
+                pure (SomeSIx sh, nElems, NKScanSeq, False, False, cost, Nothing, 0, xsEdge : eInit <> eStep)
+              NAssocScan _ _ _ xs -> do
+                xsId <- visitNode xs
+                let xsEdge = (xsId, True, True, 1.0, 0.0, RoleScanInput)
+                    ex = stageExtraBytes dEnv node Nothing
+                pure (SomeSIx sh, nElems, NKAssocScan, False, False, 6.0, Nothing, ex, [xsEdge])
+              NContract _ _ spec -> do
+                let hg = fromContractSpec dEnv spec
+                    tree = planContraction planCfg hg
+                    ex = stageExtraBytes dEnv node (Just tree)
+                opEdges <-
+                  mapM
+                    ( \(eid, ContractOperand opN _) -> do
+                        srcId <- visitNode opN
+                        let srcElems = max 1 (evalSIxSafe defDyn dEnv (rawNodeShape opN))
+                            mult = max 1.0 (fromIntegral nElems / fromIntegral srcElems)
+                        pure (srcId, False, True, mult, 0.25, RoleContractOp eid)
+                    )
+                    (zip [0 ..] (csOperands spec))
+                pure (SomeSIx sh, nElems, NKContract, False, False, 16.0, Just tree, ex, opEdges)
+              NKernelPrim _ spec args -> do
+                argIds <- visitHNodeArgs args
+                let es = [(aid, False, False, 1.0, 0.0, RoleKernelArg) | aid <- argIds]
+                    eff = kpPurity spec == PrimEffectful
+                pure (SomeSIx sh, nElems, NKKernelPrim, False, eff, 16.0, Nothing, 0, es)
+              NAnnotate {} -> error "extractFusionGraph: impossible stripped NAnnotate"
+
+          nid <- gets esNextId
+          let domKey = case domSh of
+                SomeSIx dsh -> DomainKey domElems (sixDigest dsh)
+              fgNode =
+                FGNode
+                  { fgnId = nid,
+                    fgnDigest = dig,
+                    fgnRaw = SomeRawNode node,
+                    fgnShape = domSh,
+                    fgnDomain = domKey,
+                    fgnNumElems = nElems,
+                    fgnElemBytes = elemB,
+                    fgnComputeCost = compCost,
+                    fgnKind = kind,
+                    fgnInlinable = inlinable,
+                    fgnIsEffectful = isEff,
+                    fgnIsStatic = isSt,
+                    fgnContractTree = mTree,
+                    fgnExtraScratch = extraB
+                  }
+          modify' $ \st ->
+            st
+              { esNextId = nid + 1,
+                esDigestToId = Map.insert dig nid (esDigestToId st),
+                esNodes = IM.insert nid fgNode (esNodes st)
+              }
+          forM_ pendingEdges $ \(srcId, canC, canI, mult, sp, role) ->
+            addEdgeInfo srcId nid canC canI mult sp role
+          pure nid
+
+    visitHNodeArgs :: (TensorScalar b) => HNodeArgs shs b -> State ExtractState [Int]
+    visitHNodeArgs HNNil = pure []
+    visitHNodeArgs (HNCons n rest) = (:) <$> visitNode n <*> visitHNodeArgs rest
+
+    collectHExprDeps :: Maybe Int -> Double -> HExprArgs ts -> State ExtractState [(Int, Bool, Bool, Double, Double, EdgeRole)]
+    collectHExprDeps _ _ HANil = pure []
+    collectHExprDeps mLoop mult (HACons e rest) =
+      (<>) <$> collectExprDeps mLoop mult e <*> collectHExprDeps mLoop mult rest
+
+    collectIxDeps :: Maybe Int -> Double -> IxExpr k -> State ExtractState [(Int, Bool, Bool, Double, Double, EdgeRole)]
+    collectIxDeps mLoop mult = \case
+      IxVar v _ -> bumpMaxVar v >> pure []
+      IxPair a b -> (<>) <$> collectIxDeps mLoop mult a <*> collectIxDeps mLoop mult b
+      IxFst p -> collectIxDeps mLoop mult p
+      IxSnd p -> collectIxDeps mLoop mult p
+      IxInL _ a -> collectIxDeps mLoop mult a
+      IxInR _ b -> collectIxDeps mLoop mult b
+      IxTagE _ a -> collectIxDeps mLoop mult a
+      IxUntagE a -> collectIxDeps mLoop mult a
+      IxApplyIso _ a -> collectIxDeps mLoop mult a
+      IxApplyPrism _ a -> collectIxDeps mLoop mult a
+      IxFromOrd _ e -> collectExprDeps mLoop mult e
+      IxConst {} -> pure []
+
+    collectExprDeps :: Maybe Int -> Double -> RawExpr b -> State ExtractState [(Int, Bool, Bool, Double, Double, EdgeRole)]
+    collectExprDeps mLoop mult = \case
+      ELit {} -> pure []
+      EScalarVar _ v _ -> bumpMaxVar v >> pure []
+      EOrd _ ix -> collectIxDeps mLoop mult ix
+      EShapeSize {} -> pure []
+      EUnOp _ _ x -> collectExprDeps mLoop mult x
+      EBinOp _ _ x y -> (<>) <$> collectExprDeps mLoop mult x <*> collectExprDeps mLoop mult y
+      ECmp _ _ x y -> (<>) <$> collectExprDeps mLoop mult x <*> collectExprDeps mLoop mult y
+      ESelect _ c t f -> do
+        e1 <- collectExprDeps mLoop mult c
+        e2 <- collectExprDeps mLoop mult t
+        e3 <- collectExprDeps mLoop mult f
+        pure (e1 <> e2 <> e3)
+      ECast _ x -> collectExprDeps mLoop mult x
+      EIndex _ n ix -> do
+        srcId <- visitNode n
+        ixEs <- collectIxDeps mLoop mult ix
+        let (is1to1, sp) = case mLoop of
+              Just lv -> ixGatherInfo lv ix
+              Nothing -> (False, 0.25)
+            -- Only allow cluster-fusion when we are NOT nested inside an inner reduction/loop (mult == 1.0)
+            canC = is1to1 && mult == 1.0
+        pure ((srcId, canC, True, mult, sp, RoleExpr) : ixEs)
+      EReduce _ _ rSh rv body -> do
+        bumpMaxVar rv
+        let rSize = fromIntegral (max 1 (evalSIxSafe defDyn dEnv rSh))
+        -- Inside an EReduce, outer loopVar is no longer a 1-to-1 cluster access
+        collectExprDeps Nothing (mult * rSize) body
+      EScalarPrim _ _ args -> collectHExprDeps mLoop mult args
+      EAnnotate _ _ x -> collectExprDeps mLoop mult x
+      EReadSTRef {} -> pure []
+      EReadMTab _ _ _ ix -> collectIxDeps mLoop mult ix
+      ERunSTScalar _ (STProgram stms res) -> do
+        e1 <- concat <$> mapM (collectSTDeps mult) stms
+        e2 <- collectExprDeps Nothing mult res
+        pure (e1 <> e2)
+      EGuardedAffine _ _ ix dv body -> do
+        bumpMaxVar dv
+        e1 <- collectIxDeps mLoop mult ix
+        e2 <- collectExprDeps Nothing mult body
+        pure (e1 <> e2)
+
+    collectAccDeps :: Double -> AccumStmt k b -> State ExtractState [(Int, Bool, Bool, Double, Double, EdgeRole)]
+    collectAccDeps mult = \case
+      AccumWrite ix e -> (<>) <$> collectIxDeps Nothing mult ix <*> collectExprDeps Nothing mult e
+      AccumParFor sh v body -> do
+        bumpMaxVar v
+        let sz = fromIntegral (max 1 (evalSIxSafe defDyn dEnv sh))
+        concat <$> mapM (collectAccDeps (mult * sz)) body
+      AccumWhen c body -> (<>) <$> collectExprDeps Nothing mult c <*> (concat <$> mapM (collectAccDeps mult) body)
+
+    collectSTDeps :: Double -> STStmt -> State ExtractState [(Int, Bool, Bool, Double, Double, EdgeRole)]
+    collectSTDeps mult = \case
+      STNewRef _ e -> collectExprDeps Nothing mult e
+      STWriteRef _ e -> collectExprDeps Nothing mult e
+      STNewMTab tid _ initN -> do
+        srcId <- visitNode initN
+        pure [(srcId, False, True, mult, 0.0, RoleSTInit tid)]
+      STWriteMTab _ _ ix e -> (<>) <$> collectIxDeps Nothing mult ix <*> collectExprDeps Nothing mult e
+      STFor sh v body -> do
+        bumpMaxVar v
+        let sz = fromIntegral (max 1 (evalSIxSafe defDyn dEnv sh))
+        concat <$> mapM (collectSTDeps (mult * sz)) body
+      STWhile c body ->
+        (<>) <$> collectExprDeps Nothing (mult * 8.0) c <*> (concat <$> mapM (collectSTDeps (mult * 8.0)) body)
+      STWhen c body ->
+        (<>) <$> collectExprDeps Nothing mult c <*> (concat <$> mapM (collectSTDeps mult) body)
+
+--------------------------------------------------------------------------------
+-- 4. Phase-1 MILP Construction (van Balen et al. 2024 + Full DSL Extension)
+--------------------------------------------------------------------------------
+
+data Phase1Vars = Phase1Vars
+  { pvX :: !(Map.Map (Int, Int) VarId), -- cluster separation x_uv (0 = fused, 1 = separate)
+    pvH :: !(Map.Map (Int, Int) VarId), -- horizontal separation h_uv (0 = fused, 1 = separate)
+    pvR :: !(Map.Map (Int, Int) VarId), -- pull-inlining r_uv (1 = inline u into v)
+    pvM :: !(IM.IntMap VarId), -- manifestness m_u
+    pvExec :: !(IM.IntMap VarId), -- executed as cluster node exec_u
+    pvPi :: !(IM.IntMap VarId), -- cluster topological rank pi_u
+    pvTau :: !(IM.IntMap VarId), -- earliest inlined-body rank tau_u
+    pvEval :: !(IM.IntMap VarId), -- total element evaluations e_u
+    pvEdgeEval :: !(Map.Map (Int, Int) VarId) -- per-inlined-edge evaluations evals_uv
+  }
+
+-- | Anchor category for mutual-exclusion checks within a shared domain.
+data AnchorClass
+  = AnchorNone
+  | AnchorScanSeq
+  | AnchorScatter
+  | AnchorSingleton !Int -- NContract, NRunST, NAssocScan (CUDA): at most 1 per cluster
+  deriving stock (Eq, Ord, Show)
+
+nodeAnchorClass :: Bool -> FGNode -> AnchorClass
+nodeAnchorClass targetCUDA n = case fgnKind n of
+  NKScanSeq -> AnchorScanSeq
+  NKAssocScan -> if targetCUDA then AnchorSingleton (fgnId n) else AnchorScanSeq
+  NKScatter -> AnchorScatter
+  NKContract -> AnchorSingleton (fgnId n)
+  NKRunST -> AnchorSingleton (fgnId n)
+  _ -> AnchorNone
+
+anchorsCanCoexist :: AnchorClass -> AnchorClass -> Bool
+anchorsCanCoexist AnchorNone _ = True
+anchorsCanCoexist _ AnchorNone = True
+anchorsCanCoexist AnchorScanSeq AnchorScanSeq = True
+anchorsCanCoexist AnchorScatter AnchorScatter = True
+anchorsCanCoexist _ _ = False
+
+-- | Compute upper bound on element evaluations @e_u^max@ via reverse topological pass
+-- so Big-M constants in @evals_uv >= alpha_uv * e_v - M_uv * (1 - r_uv)@ are tight!
+computeMaxEvals :: FusionGraph -> IM.IntMap Double
+computeMaxEvals fg =
+  let nodes = IM.elems (fgNodes fg)
+      outAdj =
+        foldl'
+          (\m e -> IM.insertWith (++) (fgeSrc e) [e] m)
+          IM.empty
+          (fgEdges fg)
+      -- Reverse topological order (largest node ID = root first)
+      revIds = reverse (map fgnId nodes)
+      step acc nid =
+        let n = fgNodes fg IM.! nid
+            base = fromIntegral (max 1 (fgnNumElems n)) :: Double
+            fromConsumers =
+              sum
+                [ fgeMult e * IM.findWithDefault 1.0 (fgeDst e) acc
+                  | e <- IM.findWithDefault [] nid outAdj,
+                    fgeCanInline e
+                ]
+            -- Cap Big-M to keep HiGHS numerically crisp even on deep stencil chains
+            bound = min 1.0e12 (base + fromConsumers)
+         in IM.insert nid bound acc
+   in foldl' step IM.empty revIds
+
+-- | Build the Phase-1 joint fusion/gather/manifestation MILP.
+buildPhase1MILP ::
+  ILPPhase1Config ->
+  FusionGraph ->
+  MILPBuilder Phase1Vars
+buildPhase1MILP cfg fg = do
+  let cm = p1CostModel cfg
+      nodes = IM.elems (fgNodes fg)
+      nNodes = length nodes
+      bigM = fromIntegral (max 2 (nNodes + 1)) :: Double
+      edges = fgEdges fg
+      edgeMap = Map.fromList [((fgeSrc e, fgeDst e), e) | e <- edges]
+      maxEvals = computeMaxEvals fg
+      rootIds = fgRootIds fg
+
+      -- Cost scale: normalize seconds to microseconds (1e6) so MILP coefficients
+      -- sit cleanly in [1e-3, 1e6] for optimal HiGHS numerical conditioning!
+      timeScale = 1.0e6 :: Double
+      compCostPerElem n =
+        timeScale * (fgnComputeCost n / max 1.0 (icPeakFlops cm))
+      writeCostOf n =
+        if fgnKind n == NKInput || IS.member (fgnId n) rootIds
+          then 0.0
+          else
+            timeScale
+              * icWriteWeight cm
+              * (fromIntegral (fgnNumElems n * fgnElemBytes n) / max 1.0 (icMemBandwidth cm))
+      readCostOf srcN dstN mult =
+        let effBytes =
+              fromIntegral (fgnElemBytes srcN)
+                * min
+                  (fromIntegral (fgnNumElems srcN) * 4.0)
+                  (fromIntegral (fgnNumElems dstN) * mult)
+         in timeScale * icReadWeight cm * (effBytes / max 1.0 (icMemBandwidth cm))
+      launchCost = timeScale * icLaunchLatency cm
+      strideCostPerElem sp = timeScale * icStridedGatherPenalty cm * sp
+
+  -- 1. Allocate per-node variables (m_u, exec_u, pi_u, tau_u, e_u)
+  mMap <- fmap IM.fromList $ forM_nodes nodes $ \n -> do
+    let nid = fgnId n
+    v <- addBinaryVar (writeCostOf n)
+    when (fgnKind n == NKInput || IS.member nid rootIds) $
+      addRowEq1 v 1.0
+    when (fgnKind n == NKKernelPrim || fgnKind n == NKRunAccum || fgnKind n == NKScatter) $
+      addRowEq1 v 1.0
+    pure (nid, v)
+
+  execMap <- fmap IM.fromList $ forM_nodes nodes $ \n -> do
+    let nid = fgnId n
+    v <- addBinaryVar 0.0
+    -- Non-inlinable nodes and outputs must execute as cluster nodes (inputs do not launch a loop)
+    if fgnKind n == NKInput
+      then addRowEq1 v 0.0
+      else
+        when (not (fgnInlinable n) || IS.member nid rootIds) $
+          addRowEq1 v 1.0
+    pure (nid, v)
+
+  piMap <- fmap IM.fromList $ forM_nodes nodes $ \n -> do
+    let nid = fgnId n
+    v <- addIntVar 0.0 (fromIntegral (max 1 nNodes)) 0.0
+    when (fgnKind n == NKInput) $
+      addRowEq1 v 0.0
+    pure (nid, v)
+
+  tauMap <- fmap IM.fromList $ forM_nodes nodes $ \n -> do
+    let nid = fgnId n
+    v <- addContVar 0.0 (fromIntegral (max 1 (nNodes + 1))) 0.0
+    pure (nid, v)
+
+  evalMap <- fmap IM.fromList $ forM_nodes nodes $ \n -> do
+    let nid = fgnId n
+        hiE = IM.findWithDefault 1.0e9 nid maxEvals
+    v <- addContVar 0.0 hiE (compCostPerElem n)
+    pure (nid, v)
+
+  -- 2. Allocate per-edge variables (x_uv, r_uv, evals_uv)
+  xPairs <-
+    sequence
+      [ do
+          v <- addBinaryVar 0.0
+          pure ((fgeSrc e, fgeDst e), v)
+        | e <- edges,
+          fgeCanCluster e
+      ]
+  let xMap = Map.fromList xPairs
+
+  rPairs <-
+    sequence
+      [ do
+          v <- addBinaryVar 0.0
+          pure ((fgeSrc e, fgeDst e), v)
+        | e <- edges,
+          fgeCanInline e
+      ]
+  let rMap = Map.fromList rPairs
+
+  edgeEvalPairs <-
+    sequence
+      [ do
+          let key = (fgeSrc e, fgeDst e)
+              hiEv = fgeMult e * IM.findWithDefault 1.0e6 (fgeDst e) maxEvals
+              strCost = strideCostPerElem (fgeStridePenalty e)
+          v <- addContVar 0.0 hiEv strCost
+          pure (key, v)
+        | e <- edges,
+          fgeCanInline e
+      ]
+  let edgeEvalMap = Map.fromList edgeEvalPairs
+
+  -- 3. Identify compatible horizontal fusion pairs H (same domain, non-edge, compatible anchors)
+  let domGroups =
+        Map.fromListWith
+          (++)
+          [ (fgnDomain n, [fgnId n])
+            | n <- nodes,
+              fgnKind n `elem` [NKFor, NKReindex, NKScanSeq, NKAssocScan, NKScatter, NKContract, NKRunST]
+          ]
+      -- Compute transitive reachability so we only create h_uv for incomparable pairs!
+      reachMap = computeReachability fg
+      horizPairs =
+        if not (p1EnableHorizontal cfg)
+          then []
+          else
+            concat
+              [ take
+                  (p1MaxHorizDegree cfg * length grp)
+                  [ (u, v)
+                    | let sortedGrp = sort grp,
+                      u <- sortedGrp,
+                      v <- sortedGrp,
+                      u < v,
+                      not (Map.member (u, v) edgeMap),
+                      not (IS.member v (IM.findWithDefault IS.empty u reachMap)),
+                      let nu = fgNodes fg IM.! u
+                          nv = fgNodes fg IM.! v
+                          au = nodeAnchorClass (p1TargetCUDA cfg) nu
+                          av = nodeAnchorClass (p1TargetCUDA cfg) nv,
+                      anchorsCanCoexist au av,
+                      -- Only horizontally fuse non-singleton anchors / For / Reindex / Scan / Scatter
+                      fgnKind nu `notElem` [NKContract, NKRunST, NKAssocScan],
+                      fgnKind nv `notElem` [NKContract, NKRunST, NKAssocScan]
+                  ]
+                | grp <- Map.elems domGroups
+              ]
+
+  hPairs <-
+    sequence
+      [ do
+          v <- addBinaryVar 0.0
+          pure (p, v)
+        | p <- horizPairs
+      ]
+  let hMap = Map.fromList hPairs
+
+  -- 4. Core constraints: Manifestness, Execution, Inlining, Diagonal Fusion
+  forM_ nodes $ \n -> do
+    let nid = fgnId n
+        mU = mMap IM.! nid
+        exU = execMap IM.! nid
+    -- If manifest (and not input), must execute as a cluster node
+    when (fgnKind n /= NKInput) $
+      addRowGe [(exU, 1.0), (mU, -1.0)] 0.0
+
+  -- Track whether node v is inlined into ANY downstream consumer w (anyInlOut_v >= r_{v,w}).
+  -- Whenever anyInlOut_v == 1, v's body executes outside v's own cluster (with an empty
+  -- register map), so every incoming dependency u of v must EITHER be transitively inlined
+  -- into v (r_{u,v} == 1) OR materialized in memory (m_u == 1) — never register-fused-only!
+  let outInlEdgesMap =
+        foldl'
+          (\mp e -> if fgeCanInline e then IM.insertWith (++) (fgeSrc e) [e] mp else mp)
+          IM.empty
+          edges
+  anyInlOutMap <-
+    fmap IM.fromList $
+      sequence
+        [ do
+            vVar <- addBinaryVar 0.0
+            forM_ outEs $ \oe ->
+              addRowGe [(vVar, 1.0), (rMap Map.! (fgeSrc oe, fgeDst oe), -1.0)] 0.0
+            pure (nid, vVar)
+          | (nid, outEs) <- IM.toList outInlEdgesMap
+        ]
+
+  forM_ edges $ \e -> do
+    let u = fgeSrc e
+        v = fgeDst e
+        key = (u, v)
+        mU = mMap IM.! u
+        exU = execMap IM.! u
+        exV = execMap IM.! v
+        piU = piMap IM.! u
+        piV = piMap IM.! v
+        tauU = tauMap IM.! u
+        tauV = tauMap IM.! v
+        mX = Map.lookup key xMap
+        mR = Map.lookup key rMap
+        srcN = fgNodes fg IM.! u
+
+    -- 4a) Mutual exclusivity: r_uv <= x_uv (don't both inline & cluster-fuse)
+    case (mX, mR) of
+      (Just xV, Just rV) -> addRowLe [(rV, 1.0), (xV, -1.0)] 0.0
+      _ -> pure ()
+
+    -- 4a') Transitive inlining soundness: if v is inlined anywhere (anyInlOut_v == 1),
+    --      u cannot be an unmaterialized register-fused-only producer (m_u + r_uv >= anyInlOut_v).
+    case IM.lookup v anyInlOutMap of
+      Just inlOutV ->
+        case mR of
+          Just rV -> addRowGe [(mU, 1.0), (rV, 1.0), (inlOutV, -1.0)] 0.0
+          Nothing -> addRowGe [(mU, 1.0), (inlOutV, -1.0)] 0.0
+      Nothing -> pure ()
+
+    -- 4b) If diagonal fusion is disabled, prevent a node from being BOTH cluster-fused
+    --     (x_uv == 0) AND manifest (m_u == 1)
+    when (not (p1EnableDiagonal cfg)) $
+      case mX of
+        Just xV -> addRowLe [(mU, 1.0), (xV, -1.0)] 0.0
+        Nothing -> pure ()
+
+    -- 4c) Manifestness: m_u >= x_uv - r_uv (with x_uv = 1 if non-cluster-fusible)
+    --     and if u is NOT executed when v IS executed, v must inline u.
+    case (mX, mR) of
+      (Just xV, Just rV) -> do
+        addRowGe [(mU, 1.0), (xV, -1.0), (rV, 1.0)] 0.0
+        -- If cluster-fused (x_uv == 0), both u and v must execute
+        addRowGe [(exU, 1.0), (xV, 1.0)] 1.0
+        addRowGe [(exV, 1.0), (xV, 1.0)] 1.0
+      (Just xV, Nothing) -> do
+        addRowGe [(mU, 1.0), (xV, -1.0)] 0.0
+        addRowGe [(exU, 1.0), (xV, 1.0)] 1.0
+        addRowGe [(exV, 1.0), (xV, 1.0)] 1.0
+      (Nothing, Just rV) ->
+        -- m_u >= 1 - r_uv  <=>  m_u + r_uv >= 1 (only needed if v executes OR v is itself inlined somewhere!
+        -- Even when v is inlined, if r_uv == 0 then u's buffer must still exist!)
+        addRowGe [(mU, 1.0), (rV, 1.0)] 1.0
+      (Nothing, Nothing) ->
+        addRowGe [(mU, 1.0)] 1.0
+
+    -- 4d) Earliest valid inlined-body timestamp tau_v:
+    --     tau_v >= pi_u + 1 - M * r_uv  (if u not inlined into v, v's body needs u's buffer!)
+    --     tau_v >= tau_u - M * (1 - r_uv) (if u IS inlined into v, inherit u's body deps!)
+    case mR of
+      Just rV -> do
+        addRowGe [(tauV, 1.0), (piU, -1.0), (rV, bigM)] 1.0
+        addRowGe [(tauV, 1.0), (tauU, -1.0), (rV, -bigM)] (negate bigM)
+      Nothing ->
+        addRowGe [(tauV, 1.0), (piU, -1.0)] 1.0
+
+    -- 4e) Acyclicity & cluster timestamp pi:
+    case (mX, mR) of
+      (Just xV, Just rV) -> do
+        -- When r_uv == 0: pi_v - pi_u >= x_uv AND pi_v - pi_u <= M * x_uv
+        addRowGe [(piV, 1.0), (piU, -1.0), (xV, -1.0), (rV, bigM)] 0.0
+        addRowLe [(piV, 1.0), (piU, -1.0), (xV, -bigM), (rV, -bigM)] 0.0
+        -- When r_uv == 1: pi_v >= tau_u
+        addRowGe [(piV, 1.0), (tauU, -1.0), (rV, -bigM)] (negate bigM)
+      (Just xV, Nothing) -> do
+        addRowGe [(piV, 1.0), (piU, -1.0), (xV, -1.0)] 0.0
+        addRowLe [(piV, 1.0), (piU, -1.0), (xV, -bigM)] 0.0
+      (Nothing, Just rV) -> do
+        -- When r_uv == 0: pi_v >= pi_u + 1
+        addRowGe [(piV, 1.0), (piU, -1.0), (rV, bigM)] 1.0
+        -- When r_uv == 1: pi_v >= tau_u
+        addRowGe [(piV, 1.0), (tauU, -1.0), (rV, -bigM)] (negate bigM)
+      (Nothing, Nothing) ->
+        when (fgnKind srcN /= NKInput) $
+          addRowGe [(piV, 1.0), (piU, -1.0)] 1.0
+
+    -- 4f) Exact linearized work-duplication accounting for inlinable edges:
+    --     evals_uv >= alpha_uv * e_v - M_uv * (1 - r_uv)
+    case mR of
+      Just rV -> do
+        let evUV = edgeEvalMap Map.! key
+            eV = evalMap IM.! v
+            mUV = fgeMult e * IM.findWithDefault 1.0e6 v maxEvals
+        addRowGe [(evUV, 1.0), (eV, negate (fgeMult e)), (rV, negate mUV)] (negate mUV)
+      Nothing -> pure ()
+
+  -- 5. Total element evaluations per node:
+  --    e_u >= |D_u| * exec_u + sum_{(u,v) in E_inl} evals_uv
+  let outInlEdges =
+        foldl'
+          (\m e -> if fgeCanInline e then IM.insertWith (++) (fgeSrc e) [e] m else m)
+          IM.empty
+          edges
+  forM_ nodes $ \n -> do
+    let nid = fgnId n
+        eU = evalMap IM.! nid
+        exU = execMap IM.! nid
+        domSz = fromIntegral (fgnNumElems n) :: Double
+        inlVars = [(edgeEvalMap Map.! (nid, fgeDst e), -1.0) | e <- IM.findWithDefault [] nid outInlEdges]
+    addRowGe ((eU, 1.0) : (exU, negate domSz) : inlVars) 0.0
+
+  -- 6. Horizontal fusion constraints: -M * h_uv <= pi_u - pi_v <= M * h_uv
+  --    and both nodes must execute if horizontally fused (exec_u >= 1 - h_uv, exec_v >= 1 - h_uv)
+  forM_ (Map.toList hMap) $ \((u, v), hV) -> do
+    let piU = piMap IM.! u
+        piV = piMap IM.! v
+        exU = execMap IM.! u
+        exV = execMap IM.! v
+    addRowLe [(piU, 1.0), (piV, -1.0), (hV, -bigM)] 0.0
+    addRowLe [(piV, 1.0), (piU, -1.0), (hV, -bigM)] 0.0
+    addRowGe [(exU, 1.0), (hV, 1.0)] 1.0
+    addRowGe [(exV, 1.0), (hV, 1.0)] 1.0
+
+  -- 7. Anchor mutual exclusion within each domain (ensuring at most 1 NContract /
+  --    NRunST / CUDA NAssocScan and no mixed Scan+Scatter in the same cluster!)
+  forM_ (Map.elems domGroups) $ \grp -> do
+    let anchors =
+          [ (nid, ac)
+            | nid <- sort grp,
+              let ac = nodeAnchorClass (p1TargetCUDA cfg) (fgNodes fg IM.! nid),
+              ac /= AnchorNone
+          ]
+    forM_ [(a1, a2) | a1@(u1, ac1) <- anchors, a2@(u2, ac2) <- anchors, u1 < u2, not (anchorsCanCoexist ac1 ac2)] $
+      \((u1, _), (u2, _)) -> do
+        let pi1 = piMap IM.! u1
+            pi2 = piMap IM.! u2
+        -- Enforce pi1 /= pi2 via binary order variable ord_12
+        ordV <- addBinaryVar 0.0
+        -- ordV == 1 => pi1 >= pi2 + 1
+        addRowGe [(pi1, 1.0), (pi2, -1.0), (ordV, -bigM)] (1.0 - bigM)
+        -- ordV == 0 => pi2 >= pi1 + 1
+        addRowGe [(pi2, 1.0), (pi1, -1.0), (ordV, bigM)] 1.0
+
+  -- 8. Effectful NKernelPrim precedence ordering
+  let effectfulIds = sort [fgnId n | n <- nodes, fgnIsEffectful n]
+  forM_ (zip effectfulIds (drop 1 effectfulIds)) $ \(e1, e2) ->
+    addRowGe [(piMap IM.! e2, 1.0), (piMap IM.! e1, -1.0)] 1.0
+
+  -- 9. Exact cluster-launch counting (rep_u) & shared-input read accounting (load_{p,u})
+  --    Only pay 1 launch per cluster and 1 read per shared manifest buffer per cluster!
+  forM_ (Map.elems domGroups) $ \grp -> do
+    let sortedGrp = sort grp
+    forM_ sortedGrp $ \u -> do
+      let exU = execMap IM.! u
+          earlierLinked =
+            [ sepVar
+              | prev <- sortedGrp,
+                prev < u,
+                Just sepVar <- [Map.lookup (prev, u) xMap <|> Map.lookup (prev, u) hMap]
+            ]
+      -- rep_u >= exec_u - sum_{prev < u} (1 - sep_{prev,u})
+      --       = exec_u - k + sum sep_{prev,u}
+      repU <- addBinaryVar launchCost
+      let k = fromIntegral (length earlierLinked) :: Double
+      addRowGe ((repU, 1.0) : (exU, -1.0) : [(sv, -1.0) | sv <- earlierLinked]) (negate k)
+
+  -- Launch cost for singleton-domain nodes (NKRunAccum, NKKernelPrim)
+  forM_ nodes $ \n ->
+    when (fgnKind n `elem` [NKRunAccum, NKKernelPrim]) $
+      addObjCoeff (execMap IM.! fgnId n) launchCost
+
+  -- Shared-input read accounting: for each producer p and consumer u (grouped by domain),
+  -- load_{p, u} = 1 unless u does not execute, u inlines p, u vertically fuses with p,
+  -- OR u horizontally/vertically fuses with an earlier consumer prev of p in the same domain!
+  let consumersByProdDom =
+        Map.fromListWith
+          (++)
+          [ ((fgeSrc e, fgnDomain (fgNodes fg IM.! fgeDst e)), [e])
+            | e <- edges
+          ]
+  forM_ (Map.elems consumersByProdDom) $ \cEdges -> do
+    let sortedCons = sortOn fgeDst cEdges
+    forM_ sortedCons $ \e -> do
+      let p = fgeSrc e
+          u = fgeDst e
+          srcN = fgNodes fg IM.! p
+          dstN = fgNodes fg IM.! u
+          exU = execMap IM.! u
+          rCost = readCostOf srcN dstN (fgeMult e)
+      loadPU <- addBinaryVar rCost
+      let mX = Map.lookup (p, u) xMap
+          mR = Map.lookup (p, u) rMap
+          earlierSameProd =
+            [ sepVar
+              | ePrev <- sortedCons,
+                fgeDst ePrev < u,
+                let prev = fgeDst ePrev,
+                Just sepVar <- [Map.lookup (prev, u) xMap <|> Map.lookup (prev, u) hMap]
+            ]
+          -- load >= exec_u - r_{p,u} - (1 - x_{p,u}) - sum (1 - sep_{prev,u})
+          -- Rewrite: load - exec_u + r_{p,u} - x_{p,u} - sum sep_{prev,u} >= -(hasX + k)
+          hasX = maybe 0.0 (const 1.0) mX
+          k = fromIntegral (length earlierSameProd) :: Double
+          terms =
+            [(loadPU, 1.0), (exU, -1.0)]
+              <> maybe [] (\rv -> [(rv, 1.0)]) mR
+              <> maybe [] (\xv -> [(xv, -1.0)]) mX
+              <> [(sv, -1.0) | sv <- earlierSameProd]
+      addRowGe terms (negate (hasX + k))
+
+  pure
+    Phase1Vars
+      { pvX = xMap,
+        pvH = hMap,
+        pvR = rMap,
+        pvM = mMap,
+        pvExec = execMap,
+        pvPi = piMap,
+        pvTau = tauMap,
+        pvEval = evalMap,
+        pvEdgeEval = edgeEvalMap
+      }
+  where
+    forM_nodes :: [FGNode] -> (FGNode -> MILPBuilder b) -> MILPBuilder [b]
+    forM_nodes xs f = mapM f xs
+
+    addRowEq1 :: VarId -> Double -> MILPBuilder ()
+    addRowEq1 v rhs = do
+      addRowLe [(v, 1.0)] rhs
+      addRowGe [(v, 1.0)] rhs
+
+    (<|>) :: Maybe a -> Maybe a -> Maybe a
+    Just a <|> _ = Just a
+    Nothing <|> b = b
+
+computeReachability :: FusionGraph -> IM.IntMap IS.IntSet
+computeReachability fg =
+  let nodes = IM.elems (fgNodes fg)
+      outAdj =
+        foldl'
+          (\m e -> IM.insertWith (++) (fgeSrc e) [fgeDst e] m)
+          IM.empty
+          (fgEdges fg)
+      -- Reverse topological order
+      step acc nid =
+        let kids = IM.findWithDefault [] nid outAdj
+            rs = IS.unions (IS.fromList kids : [IM.findWithDefault IS.empty k acc | k <- kids])
+         in IM.insert nid rs acc
+   in foldl' step IM.empty (reverse (map fgnId nodes))
+
+--------------------------------------------------------------------------------
+-- 5. Solution Decoding & Full-DSL Cluster Reconstruction
+--------------------------------------------------------------------------------
+
+data Phase1Solution = Phase1Solution
+  { p1Clusters :: ![FusedCluster],
+    p1Objective :: !Double,
+    p1NumInlined :: !Int,
+    p1NumFused :: !Int
+  }
+
+-- | Solve Phase-1 MILP via HiGHS and reconstruct executable 'FusedCluster's.
+solvePhase1Fusion ::
+  ILPPhase1Config ->
+  FusionGraph ->
+  Either String Phase1Solution
+solvePhase1Fusion cfg fg = do
+  let (vars, prob) = runMILPBuilderWith HighsMinimize (buildPhase1MILP cfg fg)
+  sol <- solveMILP (p1SolverConfig cfg) prob
+  let clusters = reconstructClusters cfg fg sol vars
+      written = Set.fromList [d | cl <- clusters, (d, _, _) <- clusterManifestOutputs cl]
+      needed = Set.unions [clusterDeps (fgAliases fg) cl | cl <- clusters]
+      missing = Set.difference needed written
+      numInl = length [() | v <- Map.elems (pvR vars), varBool sol v]
+      numFused =
+        length [() | v <- Map.elems (pvX vars), not (varBool sol v)]
+          + length [() | v <- Map.elems (pvH vars), not (varBool sol v)]
+  if Set.null missing
+    then
+      pure
+        Phase1Solution
+          { p1Clusters = clusters,
+            p1Objective = msObjective sol,
+            p1NumInlined = numInl,
+            p1NumFused = numFused
+          }
+    else
+      Left ("solvePhase1Fusion: unmaterialized cluster dependencies " <> show (Set.toList missing))
+
+reconstructClusters ::
+  ILPPhase1Config ->
+  FusionGraph ->
+  MILPSolution ->
+  Phase1Vars ->
+  [FusedCluster]
+reconstructClusters cfg fg sol vars =
+  let nodeMap = fgNodes fg
+      executedIds =
+        [ fgnId n
+          | n <- IM.elems nodeMap,
+            fgnKind n /= NKInput,
+            varBool sol (pvExec vars IM.! fgnId n)
+        ]
+      isManifest nid = varBool sol (pvM vars IM.! nid)
+      isInlined u v =
+        maybe False (varBool sol) (Map.lookup (u, v) (pvR vars))
+      isClusterFused u v =
+        maybe False (not . varBool sol) (Map.lookup (u, v) (pvX vars))
+          || maybe False (not . varBool sol) (Map.lookup (v, u) (pvX vars))
+          || maybe False (not . varBool sol) (Map.lookup (u, v) (pvH vars))
+          || maybe False (not . varBool sol) (Map.lookup (v, u) (pvH vars))
+      piOf nid = varInt sol (pvPi vars IM.! nid)
+
+      -- Group executed nodes by (pi, domain) and then partition into connected components
+      -- of fused edges (x == 0 or h == 0) so each component is a single valid cluster!
+      byPiDom =
+        Map.fromListWith
+          (++)
+          [ ((piOf nid, fgnDomain (nodeMap IM.! nid)), [nid])
+            | nid <- executedIds
+          ]
+
+      rawGroups :: [(Int, [Int])]
+      rawGroups =
+        sortOn fst $
+          concat
+            [ [ (piVal, sort comp)
+                | comp <- splitComponents (sort grp)
+              ]
+              | ((piVal, _), grp) <- Map.toAscList byPiDom
+            ]
+
+      splitComponents :: [Int] -> [[Int]]
+      splitComponents [] = []
+      splitComponents xs =
+        let xSet = IS.fromList xs
+            -- Singleton kinds never merge with others
+            (singles, mergeable) =
+              foldr
+                ( \nid (ss, ms) ->
+                    if fgnKind (nodeMap IM.! nid) `elem` [NKRunAccum, NKKernelPrim]
+                      then ([nid] : ss, ms)
+                      else (ss, nid : ms)
+                )
+                ([], [])
+                xs
+            adj u =
+              [ v
+                | v <- mergeable,
+                  v /= u,
+                  IS.member v xSet,
+                  isClusterFused u v
+              ]
+            bfs vis [] = ([], vis)
+            bfs vis (q : qs)
+              | IS.member q vis = bfs vis qs
+              | otherwise =
+                  let vis' = IS.insert q vis
+                      nbrs = filter (`IS.notMember` vis') (adj q)
+                      (rest, vis'') = bfs vis' (qs <> nbrs)
+                   in (q : rest, vis'')
+            go _ [] = []
+            go vis (u : us)
+              | IS.member u vis = go vis us
+              | otherwise =
+                  let (comp, vis') = bfs vis [u]
+                   in comp : go vis' us
+         in singles <> go IS.empty mergeable
+
+      -- Global fresh variable counter starting well above any IR variable ID
+      freshStart = fgMaxVarId fg + 1000
+      aliases = fgAliases fg
+
+      -- Map each digest -> FGNode for inline substitution
+      digestMap = Map.fromList [(fgnDigest n, n) | n <- IM.elems nodeMap]
+
+      resolveAliasDig d =
+        case Map.lookup d aliases of
+          Just d' | d' /= d -> resolveAliasDig d'
+          _ -> d
+
+      lookupByDigest d = Map.lookup (resolveAliasDig d) digestMap
+
+      -- State monad for fresh variable allocation while building clusters
+      buildAll :: State Int [FusedCluster]
+      buildAll =
+        mapM
+          (\(cid, (_, comp)) -> buildCluster cid comp)
+          (zip [0 :: Int ..] rawGroups)
+
+      freshVar :: State Int Int
+      freshVar = do
+        v <- gets id
+        modify' (+ 1)
+        pure v
+
+      -- Rewrite an expression inside consumer `dstId`:
+      --   * First: if `isInlined u dstId`, ALWAYS pull-inline `u` at `ix'`
+      --     (even if `u` also happens to live in the same cluster via another path!).
+      --   * Second: if `u` is in the SAME cluster (`regMap`), AND we are at top-level
+      --     of `mLoopVar` with a direct 1-to-1 access `ixIsSimpleVar lv ix'`,
+      --     replace `EIndex u ix'` with `EScalarVar sVar` (register fusion!).
+      rewriteExpr ::
+        forall b.
+        Int ->
+        Maybe Int -> -- active 1-to-1 cluster loop variable (Nothing inside EReduce/ST/Affine)
+        IM.IntMap Int -> -- nodeId -> scalarVarId for already-computed cluster bindings
+        RawExpr b ->
+        State Int (RawExpr b)
+      rewriteExpr dstId mLoopVar regMap = go mLoopVar
+        where
+          go :: forall c. Maybe Int -> RawExpr c -> State Int (RawExpr c)
+          go mLV = \case
+            e@(ELit {}) -> pure e
+            e@(EScalarVar {}) -> pure e
+            EOrd _ ix -> mkOrd <$> goIx mLV ix
+            e@(EShapeSize {}) -> pure e
+            EUnOp _ op x -> mkUnOp op <$> go mLV x
+            EBinOp _ op x y -> mkBinOp op <$> go mLV x <*> go mLV y
+            ECmp _ op x y -> mkCmp op <$> go mLV x <*> go mLV y
+            ESelect _ c t f -> mkSelect <$> go mLV c <*> go mLV t <*> go mLV f
+            ECast _ x -> mkCast <$> go mLV x
+            EIndex _ (rawN :: RawNode j c) ix -> do
+              ix' <- goIx mLV ix
+              let dig = resolveAliasDig (rawNodeDigest rawN)
+              case lookupByDigest dig of
+                Nothing -> pure (mkIndex rawN ix')
+                Just srcN ->
+                  let srcId = fgnId srcN
+                   in if isInlined srcId dstId
+                        then inlineNodeAt srcN ix'
+                        else case (IM.lookup srcId regMap, mLV) of
+                          (Just sVar, Just lv)
+                            | ixIsSimpleVar lv ix' ->
+                                -- Vertical/diagonal register fusion!
+                                pure (mkScalarVar sVar (Text.pack ("fused_" <> show srcId)))
+                          _ -> pure (mkIndex rawN ix')
+            EReduce _ m s v body -> mkReduce m s v <$> go Nothing body
+            EScalarPrim _ spec args -> mkScalarPrim spec <$> goHArgs mLV args
+            EAnnotate _ attrs e -> mkAnnotateExpr attrs <$> go mLV e
+            e@(EReadSTRef {}) -> pure e
+            EReadMTab d tid s ix -> EReadMTab d tid s <$> goIx mLV ix
+            ERunSTScalar _ (STProgram stms res) -> do
+              stms' <- mapM goST stms
+              res' <- go Nothing res
+              pure (mkRunSTScalar (STProgram stms' res'))
+            EGuardedAffine _ aff ix dv body -> do
+              ix' <- goIx mLV ix
+              body' <- go Nothing body
+              pure (mkGuardedAffine aff ix' dv body')
+
+          goHArgs :: Maybe Int -> HExprArgs ts -> State Int (HExprArgs ts)
+          goHArgs _ HANil = pure HANil
+          goHArgs mLV (HACons e rest) = HACons <$> go mLV e <*> goHArgs mLV rest
+
+          goIx :: forall k. Maybe Int -> IxExpr k -> State Int (IxExpr k)
+          goIx mLV = \case
+            IxPair a b -> IxPair <$> goIx mLV a <*> goIx mLV b
+            IxFst p -> IxFst <$> goIx mLV p
+            IxSnd p -> IxSnd <$> goIx mLV p
+            IxInL sb a -> IxInL sb <$> goIx mLV a
+            IxInR sa b -> IxInR sa <$> goIx mLV b
+            IxTagE p a -> IxTagE p <$> goIx mLV a
+            IxUntagE a -> IxUntagE <$> goIx mLV a
+            IxApplyIso iso a -> IxApplyIso iso <$> goIx mLV a
+            IxApplyPrism pr a -> IxApplyPrism pr <$> goIx mLV a
+            IxFromOrd s e -> IxFromOrd s <$> go mLV e
+            other -> pure other
+
+          goST :: STStmt -> State Int STStmt
+          goST = \case
+            STNewRef r e -> STNewRef r <$> go Nothing e
+            STWriteRef r e -> STWriteRef r <$> go Nothing e
+            s@(STNewMTab {}) -> pure s
+            STWriteMTab t s ix e -> STWriteMTab t s <$> goIx Nothing ix <*> go Nothing e
+            STFor s v body -> STFor s v <$> mapM goST body
+            STWhile c body -> STWhile <$> go Nothing c <*> mapM goST body
+            STWhen c body -> STWhen <$> go Nothing c <*> mapM goST body
+
+          -- Inline node `srcN` evaluated at index `ix'` (with recursive transitive inlining!)
+          inlineNodeAt :: forall j c. (TensorScalar c) => FGNode -> IxExpr j -> State Int (RawExpr c)
+          inlineNodeAt srcN ix' =
+            case fgnRaw srcN of
+              SomeRawNode (rawSrc :: RawNode k d) ->
+                case eqT @c @d of
+                  Nothing -> error "reconstructClusters: scalar type mismatch during inlining"
+                  Just Refl ->
+                    case rawSrc of
+                      NFor _ sh v body ->
+                        case eqSIx (ixExprShape ix') sh of
+                          Just Refl -> do
+                            let substBody = substIxVar v ix' body
+                            rewriteExpr (fgnId srcN) Nothing IM.empty substBody
+                          Nothing ->
+                            let substBody = substIxVar v (IxFromOrd sh (mkOrd ix')) body
+                             in rewriteExpr (fgnId srcN) Nothing IM.empty substBody
+                      NReindex _ morph inner ->
+                        case morph of
+                          MorphIso iso ->
+                            case eqSIx (ixExprShape ix') (rawNodeShape rawSrc) of
+                              Just Refl ->
+                                rewriteExpr (fgnId srcN) Nothing IM.empty (mkIndex inner (IxApplyIso iso ix'))
+                              Nothing ->
+                                let ixCast = IxFromOrd (rawNodeShape rawSrc) (mkOrd ix')
+                                 in rewriteExpr (fgnId srcN) Nothing IM.empty (mkIndex inner (IxApplyIso iso ixCast))
+                          MorphPrism pr ->
+                            case eqSIx (ixExprShape ix') (rawNodeShape rawSrc) of
+                              Just Refl ->
+                                rewriteExpr (fgnId srcN) Nothing IM.empty (mkIndex inner (IxApplyPrism pr ix'))
+                              Nothing ->
+                                let ixCast = IxFromOrd (rawNodeShape rawSrc) (mkOrd ix')
+                                 in rewriteExpr (fgnId srcN) Nothing IM.empty (mkIndex inner (IxApplyPrism pr ixCast))
+                          MorphAffine aff -> do
+                            dv <- freshVar
+                            let dstSh = rawNodeShape inner
+                                innerIdxExpr = mkIndex inner (IxVar dv dstSh)
+                            innerRewritten <- rewriteExpr (fgnId srcN) Nothing IM.empty innerIdxExpr
+                            case eqSIx (ixExprShape ix') (rawNodeShape rawSrc) of
+                              Just Refl ->
+                                pure (mkGuardedAffine aff ix' dv innerRewritten)
+                              Nothing ->
+                                let ixCast = IxFromOrd (rawNodeShape rawSrc) (mkOrd ix')
+                                 in pure (mkGuardedAffine aff ixCast dv innerRewritten)
+                      _ ->
+                        case eqSIx (ixExprShape ix') (rawNodeShape rawSrc) of
+                          Just Refl -> pure (mkIndex rawSrc ix')
+                          Nothing -> pure (mkIndex rawSrc (IxFromOrd (rawNodeShape rawSrc) (mkOrd ix')))
+
+      -- Convert a single NFor or NReindex node into a ClusterBinding inside a loop
+      -- parameterized by (loopShape, loopVar)
+      buildBinding ::
+        forall dom.
+        SIx dom ->
+        Int ->
+        IM.IntMap Int ->
+        Int ->
+        State Int (SomeClusterBinding, IM.IntMap Int)
+      buildBinding loopSh loopVar regMap nid = do
+        let n = nodeMap IM.! nid
+        sVar <- freshVar
+        let regMap' = IM.insert nid sVar regMap
+            man = isManifest nid
+            nEl = fgnNumElems n
+            eB = fgnElemBytes n
+            dig = fgnDigest n
+            ixV = IxVar loopVar loopSh
+        case fgnRaw n of
+          SomeRawNode (NFor _ sh v body) -> do
+            let bodyAtLoop = case eqSIx loopSh sh of
+                  Just Refl -> substIxVar v ixV body
+                  Nothing -> substIxVar v (IxFromOrd sh (mkOrd ixV)) body
+            body' <- rewriteExpr nid (Just loopVar) regMap bodyAtLoop
+            pure (SomeClusterBinding dig sVar man nEl eB body', regMap')
+          SomeRawNode (NReindex _ morph inner) -> do
+            expr' <- case morph of
+              MorphIso iso ->
+                let rawExpr = case eqSIx loopSh (rawNodeShape (mkReindexTmp morph inner)) of
+                      Just Refl -> mkIndex inner (IxApplyIso iso ixV)
+                      Nothing -> mkIndex inner (IxApplyIso iso (IxFromOrd (rawNodeShape (mkReindexTmp morph inner)) (mkOrd ixV)))
+                 in rewriteExpr nid (Just loopVar) regMap rawExpr
+              MorphPrism pr ->
+                let rawExpr = case eqSIx loopSh (rawNodeShape (mkReindexTmp morph inner)) of
+                      Just Refl -> mkIndex inner (IxApplyPrism pr ixV)
+                      Nothing -> mkIndex inner (IxApplyPrism pr (IxFromOrd (rawNodeShape (mkReindexTmp morph inner)) (mkOrd ixV)))
+                 in rewriteExpr nid (Just loopVar) regMap rawExpr
+              MorphAffine aff -> do
+                dv <- freshVar
+                let ixArg = case eqSIx loopSh (rawNodeShape (mkReindexTmp morph inner)) of
+                      Just Refl -> ixV
+                      Nothing -> IxFromOrd (rawNodeShape (mkReindexTmp morph inner)) (mkOrd ixV)
+                innerE <- rewriteExpr nid Nothing regMap (mkIndex inner (IxVar dv (rawNodeShape inner)))
+                pure (mkGuardedAffine aff ixArg dv innerE)
+            pure (SomeClusterBinding dig sVar man nEl eB expr', regMap')
+          _ -> error "reconstructClusters.buildBinding: unexpected non-For/Reindex node"
+        where
+          mkReindexTmp :: (TensorScalar c) => IxMorph p q -> RawNode q c -> RawNode p c
+          mkReindexTmp m inn = case fgnRaw (nodeMap IM.! nid) of
+            SomeRawNode _ -> NReindex (fgnDigest (nodeMap IM.! nid)) m inn
+
+      buildBindingsSeq ::
+        forall dom.
+        SIx dom ->
+        Int ->
+        IM.IntMap Int ->
+        [Int] ->
+        State Int ([SomeClusterBinding], IM.IntMap Int)
+      buildBindingsSeq _ _ regMap [] = pure ([], regMap)
+      buildBindingsSeq loopSh loopVar regMap (nid : rest) = do
+        (b, reg1) <- buildBinding loopSh loopVar regMap nid
+        (bs, reg2) <- buildBindingsSeq loopSh loopVar reg1 rest
+        pure (b : bs, reg2)
+
+      -- Build a single FusedCluster from a sorted list of node IDs in the component
+      buildCluster :: Int -> [Int] -> State Int FusedCluster
+      buildCluster cid comp =
+        let compNodes = map (nodeMap IM.!) comp
+            anchors = filter (\n -> nodeAnchorClass (p1TargetCUDA cfg) n /= AnchorNone) compNodes
+         in case anchors of
+              -- Singleton non-anchor barriers
+              [] ->
+                case compNodes of
+                  [n] | fgnKind n == NKRunAccum ->
+                    case fgnRaw n of
+                      SomeRawNode (NRunAccum _ cm sh (AccumProgram stms)) -> do
+                        stms' <- mapM (rewriteAccStmt (fgnId n)) stms
+                        pure (ClusterRunAccum cid (fgnDigest n) cm sh (fgnNumElems n) (fgnElemBytes n) (AccumProgram stms'))
+                      _ -> error "buildCluster: expected NRunAccum"
+                  [n] | fgnKind n == NKKernelPrim ->
+                    case fgnRaw n of
+                      SomeRawNode (NKernelPrim _ spec args) ->
+                        pure (ClusterKernelPrim cid (fgnDigest n) spec args (fgnNumElems n) (fgnElemBytes n))
+                      _ -> error "buildCluster: expected NKernelPrim"
+                  (firstN : _) ->
+                    -- Pure ClusterFor over shared domain!
+                    case fgnShape firstN of
+                      SomeSIx loopSh -> do
+                        lv <- freshVar
+                        (bs, _) <- buildBindingsSeq loopSh lv IM.empty comp
+                        pure (ClusterFor cid loopSh (fgnNumElems firstN) lv bs)
+                  [] -> error "buildCluster: empty component"
+              -- Anchored clusters (ScanSeq, AssocScan, Scatter, Contract, RunST)
+              (anc0 : _) ->
+                case fgnKind anc0 of
+                  NKScanSeq -> buildScanSeqCluster cid comp
+                  NKAssocScan
+                    | not (p1TargetCUDA cfg) && any (\a -> fgnKind a == NKScanSeq) anchors ->
+                        buildScanSeqCluster cid comp
+                    | not (p1TargetCUDA cfg) && length anchors > 1 ->
+                        buildScanSeqCluster cid comp
+                    | otherwise ->
+                        buildAssocScanCluster cid anc0 comp
+                  NKScatter -> buildScatterCluster cid comp
+                  NKContract -> buildContractCluster cid anc0 comp
+                  NKRunST -> buildRunSTCluster cid anc0 comp
+                  _ -> error "buildCluster: unexpected anchor kind"
+
+      rewriteAccStmt :: Int -> AccumStmt k b -> State Int (AccumStmt k b)
+      rewriteAccStmt nid = \case
+        AccumWrite ix e -> AccumWrite <$> rewriteIxOnly nid ix <*> rewriteExpr nid Nothing IM.empty e
+        AccumParFor sh v body -> AccumParFor sh v <$> mapM (rewriteAccStmt nid) body
+        AccumWhen c body -> AccumWhen <$> rewriteExpr nid Nothing IM.empty c <*> mapM (rewriteAccStmt nid) body
+
+      rewriteIxOnly :: forall k. Int -> IxExpr k -> State Int (IxExpr k)
+      rewriteIxOnly nid = \case
+        IxPair a b -> IxPair <$> rewriteIxOnly nid a <*> rewriteIxOnly nid b
+        IxFst p -> IxFst <$> rewriteIxOnly nid p
+        IxSnd p -> IxSnd <$> rewriteIxOnly nid p
+        IxInL sb a -> IxInL sb <$> rewriteIxOnly nid a
+        IxInR sa b -> IxInR sa <$> rewriteIxOnly nid b
+        IxTagE p a -> IxTagE p <$> rewriteIxOnly nid a
+        IxUntagE a -> IxUntagE <$> rewriteIxOnly nid a
+        IxApplyIso iso a -> IxApplyIso iso <$> rewriteIxOnly nid a
+        IxApplyPrism pr a -> IxApplyPrism pr <$> rewriteIxOnly nid a
+        IxFromOrd s e -> IxFromOrd s <$> rewriteExpr nid Nothing IM.empty e
+        other -> pure other
+
+      -- Split non-anchor nodes into (preNodes, postNodes) relative to anchor set using reachability
+      splitPrePost :: [Int] -> [Int] -> ([Int], [Int])
+      splitPrePost anchorIds comp =
+        let reach = computeReachability fg
+            ancSet = IS.fromList anchorIds
+            isPost nid =
+              any (\a -> IS.member nid (IM.findWithDefault IS.empty a reach)) anchorIds
+            others = filter (`IS.notMember` ancSet) comp
+            posts = filter isPost others
+            pres = filter (not . isPost) others
+         in (pres, posts)
+
+      buildScanSeqCluster :: Int -> [Int] -> State Int FusedCluster
+      buildScanSeqCluster cid comp =
+        let firstN = nodeMap IM.! head' comp
+         in case fgnShape firstN of
+              SomeSIx loopSh -> do
+                lv <- freshVar
+                (steps, _) <- buildSeqSteps loopSh lv IM.empty comp
+                pure (ClusterScanSeq cid loopSh (fgnNumElems firstN) lv steps)
+
+      buildSeqSteps ::
+        forall dom.
+        SIx dom ->
+        Int ->
+        IM.IntMap Int ->
+        [Int] ->
+        State Int ([SeqScanStep], IM.IntMap Int)
+      buildSeqSteps _ _ reg [] = pure ([], reg)
+      buildSeqSteps loopSh lv reg (nid : rest) = do
+        let n = nodeMap IM.! nid
+        (step, reg1) <-
+          if fgnKind n `elem` [NKScanSeq, NKAssocScan]
+            then do
+              sVar <- freshVar
+              let reg' = IM.insert nid sVar reg
+                  ixV = IxVar lv loopSh
+              op <- case fgnRaw n of
+                SomeRawNode (NScan _ sh initE xs cv xv stepE) -> do
+                  initE' <- rewriteExpr nid Nothing reg initE
+                  let rawIn = case eqSIx loopSh sh of
+                        Just Refl -> mkIndex xs ixV
+                        Nothing -> mkIndex xs (IxFromOrd sh (mkOrd ixV))
+                  inE' <- rewriteExpr nid (Just lv) reg rawIn
+                  stepE' <- rewriteExpr nid Nothing reg stepE
+                  pure (SomeSeqScan (fgnDigest n) sVar (isManifest nid) (fgnNumElems n) (fgnElemBytes n) initE' inE' cv xv stepE')
+                SomeRawNode (NAssocScan _ mon sh xs) -> do
+                  let rawIn = case eqSIx loopSh sh of
+                        Just Refl -> mkIndex xs ixV
+                        Nothing -> mkIndex xs (IxFromOrd sh (mkOrd ixV))
+                  inE' <- rewriteExpr nid (Just lv) reg rawIn
+                  pure (SomeSeqAssocScan (fgnDigest n) sVar (isManifest nid) (fgnNumElems n) (fgnElemBytes n) mon inE')
+                _ -> error "buildSeqSteps: expected scan node"
+              pure (SeqStepScan op, reg')
+            else do
+              (b, reg') <- buildBinding loopSh lv reg nid
+              pure (SeqStepBind b, reg')
+        (more, regFin) <- buildSeqSteps loopSh lv reg1 rest
+        pure (step : more, regFin)
+
+      buildAssocScanCluster :: Int -> FGNode -> [Int] -> State Int FusedCluster
+      buildAssocScanCluster cid anc comp =
+        let aid = fgnId anc
+            (preIds, postIds) = splitPrePost [aid] comp
+         in case fgnRaw anc of
+              SomeRawNode (NAssocScan _ mon sh xs) -> do
+                lv <- freshVar
+                (preBs, reg1) <- buildBindingsSeq sh lv IM.empty preIds
+                inE' <- rewriteExpr aid (Just lv) reg1 (mkIndex xs (IxVar lv sh))
+                sVar <- freshVar
+                let reg2 = IM.insert aid sVar reg1
+                (postBs, _) <- buildBindingsSeq sh lv reg2 postIds
+                pure $
+                  ClusterAssocScan
+                    cid
+                    mon
+                    sh
+                    (fgnNumElems anc)
+                    lv
+                    preBs
+                    inE'
+                    (fgnDigest anc)
+                    sVar
+                    (isManifest aid)
+                    (fgnElemBytes anc)
+                    postBs
+                    (fgnExtraScratch anc)
+              _ -> error "buildAssocScanCluster: expected NAssocScan"
+
+      buildScatterCluster :: Int -> [Int] -> State Int FusedCluster
+      buildScatterCluster cid comp =
+        let scatIds = [nid | nid <- comp, fgnKind (nodeMap IM.! nid) == NKScatter]
+            preIds = filter (`notElem` scatIds) comp
+            firstScat = nodeMap IM.! head' scatIds
+         in case fgnShape firstScat of
+              SomeSIx srcSh -> do
+                lv <- freshVar
+                (preBs, reg1) <- buildBindingsSeq srcSh lv IM.empty preIds
+                scOps <- mapM (buildOneScatter srcSh lv reg1) scatIds
+                pure (ClusterScatter cid srcSh (dkNumElems (fgnDomain firstScat)) lv preBs scOps)
+        where
+          buildOneScatter :: forall dom. SIx dom -> Int -> IM.IntMap Int -> Int -> State Int SomeScatterOp
+          buildOneScatter srcSh lv reg nid = do
+            let n = nodeMap IM.! nid
+                ixV = IxVar lv srcSh
+            case fgnRaw n of
+              SomeRawNode (NScatter _ cm dstSh sj v dstIx valE) -> do
+                let replIx = case eqSIx srcSh sj of
+                      Just Refl -> ixV
+                      Nothing -> IxFromOrd sj (mkOrd ixV)
+                    dstIxSubst = substIxVarInIx v replIx dstIx
+                    valSubst = substIxVar v replIx valE
+                dstIx' <- rewriteIxOnly nid dstIxSubst
+                valE' <- rewriteExpr nid (Just lv) reg valSubst
+                pure (SomeScatterOp (fgnDigest n) cm dstSh (fgnNumElems n) (fgnElemBytes n) dstIx' valE')
+              _ -> error "buildScatterCluster: expected NScatter"
+
+      buildContractCluster :: Int -> FGNode -> [Int] -> State Int FusedCluster
+      buildContractCluster cid anc comp =
+        let aid = fgnId anc
+            postIds = filter (/= aid) comp
+         in case fgnRaw anc of
+              SomeRawNode (NContract _ sr spec) -> do
+                let tree = case fgnContractTree anc of
+                      Just t -> t
+                      Nothing -> error "buildContractCluster: missing ContractionTree"
+                prols <-
+                  fmap IM.fromList $
+                    fmap concat $
+                      mapM
+                        ( \(eid, ContractOperand opN _) ->
+                            case lookupByDigest (rawNodeDigest opN) of
+                              Just srcN
+                                | isInlined (fgnId srcN) aid -> do
+                                    lv <- freshVar
+                                    let sh = rawNodeShape opN
+                                    e' <- rewriteExpr aid Nothing IM.empty (mkIndex opN (IxVar lv sh))
+                                    pure [(eid, SomeLeafPrologue sh lv e')]
+                              _ -> pure []
+                        )
+                        (zip [0 ..] (csOperands spec))
+                lv <- freshVar
+                sVar <- freshVar
+                let reg1 = IM.singleton aid sVar
+                (postBs, _) <- buildBindingsSeq (csOutShape spec) lv reg1 postIds
+                pure $
+                  ClusterContract
+                    cid
+                    (fgnDigest anc)
+                    sVar
+                    (isManifest aid)
+                    sr
+                    spec
+                    tree
+                    (fgnNumElems anc)
+                    (fgnElemBytes anc)
+                    lv
+                    prols
+                    postBs
+                    (fgnExtraScratch anc)
+              _ -> error "buildContractCluster: expected NContract"
+
+      buildRunSTCluster :: Int -> FGNode -> [Int] -> State Int FusedCluster
+      buildRunSTCluster cid anc comp =
+        let aid = fgnId anc
+            postIds = filter (/= aid) comp
+         in case fgnRaw anc of
+              SomeRawNode (NRunST _ sh (STProgram stms resId) :: RawNode stSh stElem) -> do
+                (stms', initsMap) <- rewriteSTProgram aid stms
+                lv <- freshVar
+                sVar <- freshVar
+                let reg1 = IM.singleton aid sVar
+                (postBs, _) <- buildBindingsSeq sh lv reg1 postIds
+                pure $
+                  ClusterRunST
+                    cid
+                    (Proxy @stElem)
+                    (fgnDigest anc)
+                    sVar
+                    (isManifest aid)
+                    sh
+                    (fgnNumElems anc)
+                    (fgnElemBytes anc)
+                    (STProgram stms' resId)
+                    initsMap
+                    lv
+                    postBs
+                    (fgnExtraScratch anc)
+              _ -> error "buildRunSTCluster: expected NRunST"
+
+      rewriteSTProgram :: Int -> [STStmt] -> State Int ([STStmt], IM.IntMap SomeSTInit)
+      rewriteSTProgram aid stms = do
+        pairs <- mapM go stms
+        pure (map fst pairs, IM.unions (map snd pairs))
+        where
+          go = \case
+            STNewRef r e -> do
+              e' <- rewriteExpr aid Nothing IM.empty e
+              pure (STNewRef r e', IM.empty)
+            STWriteRef r e -> do
+              e' <- rewriteExpr aid Nothing IM.empty e
+              pure (STWriteRef r e', IM.empty)
+            s@(STNewMTab tid mSh initN) ->
+              case lookupByDigest (rawNodeDigest initN) of
+                Just srcN
+                  | isInlined (fgnId srcN) aid -> do
+                      lv <- freshVar
+                      e' <- rewriteExpr aid Nothing IM.empty (mkIndex initN (IxVar lv mSh))
+                      pure (s, IM.singleton tid (SomeSTInit mSh lv e'))
+                _ -> pure (s, IM.empty)
+            STWriteMTab t s ix e -> do
+              ix' <- rewriteIxOnly aid ix
+              e' <- rewriteExpr aid Nothing IM.empty e
+              pure (STWriteMTab t s ix' e', IM.empty)
+            STFor s v body -> do
+              (b', m) <- rewriteSTProgram aid body
+              pure (STFor s v b', m)
+            STWhile c body -> do
+              c' <- rewriteExpr aid Nothing IM.empty c
+              (b', m) <- rewriteSTProgram aid body
+              pure (STWhile c' b', m)
+            STWhen c body -> do
+              c' <- rewriteExpr aid Nothing IM.empty c
+              (b', m) <- rewriteSTProgram aid body
+              pure (STWhen c' b', m)
+
+      head' (x : _) = x
+      head' [] = error "reconstructClusters: empty list"
+   in fst (runState buildAll freshStart)

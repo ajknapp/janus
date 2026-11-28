@@ -47,6 +47,7 @@ module Janus.Tensor.Compile
     runTensorCUDADejaFuWith,
     showTensorFnC,
     planFnScratchBytes,
+    planFnScratchBytesWith,
     buildTensorFn,
   )
 where
@@ -64,6 +65,7 @@ import Janus.Command.Ref (CmdRef (..))
 import Janus.Constraints (withJanusType)
 import Janus.Tensor.Algebra (TensorScalar (..))
 import Janus.Tensor.Compile.Fuse (defaultFuseConfig, fuseNode)
+import Janus.Tensor.Compile.ILP (OptBackend (..), planScratchBytesILP)
 import Janus.Tensor.Compile.Schedule (ScratchPolicy (..), planScratchBytes)
 import Janus.Tensor.Contract.Hypergraph (ContractionTree)
 import Janus.Tensor.Contract.Plan (PlanConfig)
@@ -239,6 +241,13 @@ class TensorFn (f :: K.Type) where
     f ->
     Int
 
+  planFnScratchBytesWithGo ::
+    Int ->
+    CompileConfig ->
+    DimEnv ->
+    f ->
+    Int
+
   buildTensorFnGo ::
     Int ->
     f ->
@@ -285,6 +294,12 @@ instance (IxSet i, TensorScalar a) => TensorFn (Tab i (Expr a)) where
 
   planFnScratchBytesGo _ pCfg dEnv tab =
     planScratchBytes pCfg dEnv (fuseNode defaultFuseConfig (buildNode (materialize tab)))
+
+  planFnScratchBytesWithGo _ cfg dEnv tab =
+    let raw = buildNode (materialize tab)
+     in case ccOptBackend cfg of
+          OptClassic -> planScratchBytes (ccPlanConfig cfg) dEnv (fuseNode (ccFuseConfig cfg) raw)
+          OptILP ilpCfg -> planScratchBytesILP ilpCfg (ccPlanConfig cfg) dEnv raw
 
   buildTensorFnGo _ tab =
     buildNode (materialize tab)
@@ -358,6 +373,12 @@ instance (TensorScalar a) => TensorFn (Expr a) where
   planFnScratchBytesGo _ pCfg dEnv expr =
     planScratchBytes pCfg dEnv (buildNode (materialize (forIx @'IxUnit (\_ -> expr))))
 
+  planFnScratchBytesWithGo _ cfg dEnv expr =
+    let raw = buildNode (materialize (forIx @'IxUnit (\_ -> expr)))
+     in case ccOptBackend cfg of
+          OptClassic -> planScratchBytes (ccPlanConfig cfg) dEnv (fuseNode (ccFuseConfig cfg) raw)
+          OptILP ilpCfg -> planScratchBytesILP ilpCfg (ccPlanConfig cfg) dEnv raw
+
   buildTensorFnGo _ expr =
     buildNode (materialize (forIx @'IxUnit (\_ -> expr)))
 
@@ -411,6 +432,10 @@ instance (IxSet i, TensorScalar a, TensorFn r) => TensorFn (Tab i (Expr a) -> r)
   planFnScratchBytesGo idx pCfg dEnv fn =
     let nm = argName idx
      in planFnScratchBytesGo (idx + 1) pCfg dEnv (fn (inputTab @i @a nm))
+
+  planFnScratchBytesWithGo idx cfg dEnv fn =
+    let nm = argName idx
+     in planFnScratchBytesWithGo (idx + 1) cfg dEnv (fn (inputTab @i @a nm))
 
   buildTensorFnGo idx fn =
     let nm = argName idx
@@ -476,6 +501,11 @@ instance (TensorScalar a, TensorFn r) => TensorFn (Expr a -> r) where
     let nm = argName idx
         argExpr = inputTab @'IxUnit @a nm ! ixConst 0
      in planFnScratchBytesGo (idx + 1) pCfg dEnv (fn argExpr)
+
+  planFnScratchBytesWithGo idx cfg dEnv fn =
+    let nm = argName idx
+        argExpr = inputTab @'IxUnit @a nm ! ixConst 0
+     in planFnScratchBytesWithGo (idx + 1) cfg dEnv (fn argExpr)
 
   buildTensorFnGo idx fn =
     let nm = argName idx
@@ -592,6 +622,11 @@ showTensorFnC cfg dEnv = showTensorFnCGo 0 cfg dEnv []
 
 planFnScratchBytes :: (TensorFn f) => PlanConfig -> DimEnv -> f -> Int
 planFnScratchBytes pCfg dEnv = planFnScratchBytesGo 0 pCfg dEnv
+
+-- | Like 'planFnScratchBytes', respecting the chosen 'CompileConfig'
+-- (including 'OptILP' cluster fusion and Phase-2 peak-memory scheduling).
+planFnScratchBytesWith :: (TensorFn f) => CompileConfig -> DimEnv -> f -> Int
+planFnScratchBytesWith cfg dEnv = planFnScratchBytesWithGo 0 cfg dEnv
 
 -- | Reify a purely functional Haskell tensor function into its Merkle-hashed
 -- 'RawNode' IR graph without needing manual 'inputTab' calls.

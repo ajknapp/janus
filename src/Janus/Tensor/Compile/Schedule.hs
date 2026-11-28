@@ -21,6 +21,10 @@ module Janus.Tensor.Compile.Schedule
     ScheduledPlan (..),
     scheduleNode,
     planScratchBytes,
+    align64,
+    packIntervals,
+    contractInternalScratchBytes,
+    stageExtraBytes,
   )
 where
 
@@ -297,6 +301,7 @@ scheduleNode planCfg env root =
       IxTagE _ a -> visitIx a
       IxUntagE a -> visitIx a
       IxApplyIso _ a -> visitIx a
+      IxApplyPrism _ a -> visitIx a
       IxFromOrd _ e -> visitExpr e
       _ -> pure []
 
@@ -328,6 +333,10 @@ scheduleNode planCfg env root =
         ds <- concat <$> mapM visitSTStmt stms
         dr <- visitExpr res
         pure (ds <> dr)
+      EGuardedAffine _ _ ix _ body -> do
+        di <- visitIx ix
+        db <- visitExpr body
+        pure (di <> db)
 
     visitAccStmt :: AccumStmt k b -> State CollectState [Digest]
     visitAccStmt = \case

@@ -24,27 +24,34 @@ module Janus.Tensor.Lower.CUDA
 
     -- * Polymorphic `CmdCUDA` Kernel Templates (Native GPU + CUDAIO + CUDADejaFu!)
     cudaForKernel,
+    cudaClusterForKernel,
     cudaReindexKernel,
     cudaReduceBlockKernel,
     cudaAssocScanBlockKernel,
+    cudaClusterAssocScanBlockKernel,
     cudaScatterKernel,
+    cudaClusterScatterKernel,
     cudaTiledMatmulKernel,
+    cudaTiledMatmulEpilogueKernel,
     cudaBinaryContractKernel,
 
     -- * Full Multi-Stage CUDA DAG Executors & Code Inspector
     evalTensorCUDAIO,
     evalTensorCUDADejaFu,
     evalTensorCUDADejaFuWith,
+    evalMultiTensorCUDAIO,
+    evalMultiTensorCUDADejaFu,
     showStageCUDA,
   )
 where
 
-import Control.Monad (forM_)
+import Control.Monad (forM_, when)
 import Control.Monad.Reader (ask)
 import Data.Coerce (Coercible, coerce)
 import Data.Functor.Identity (Identity (..))
 import Data.Int (Int64)
 import qualified Data.IntMap.Strict as IM
+import qualified Data.Kind as K
 import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
 import qualified Data.Text as Text
@@ -76,7 +83,7 @@ import Janus.Backend.C.Target (cudaSM80)
 import Janus.Command.Cond (CmdCond (..), whenM_)
 import Janus.Command.Memory (CmdStorable (..), ExpPtr (..), allocaAligned)
 import Janus.Command.Range (CmdRange (..))
-import Janus.Command.Ref (CmdRef (..))
+import Janus.Command.Ref (CmdRef (..), Ref)
 import Janus.Constraints (withJanusType)
 import Janus.Expression.Bool (ExpBool (..))
 import Janus.Expression.Cast (ExpIntegralCast (..), ExpPtrCast (..))
@@ -92,7 +99,24 @@ import Janus.Tensor.Algebra
     TensorScalar (..),
     TensorSemiring (..),
   )
+import Janus.Tensor.Compile.Cluster
+  ( ClusterPlan (..),
+    FusedCluster (..),
+    SeqScanStep (..),
+    SomeClusterBinding (..),
+    SomeLeafPrologue (..),
+    SomeScatterOp (..),
+    SomeSeqScanOp (..),
+  )
 import Janus.Tensor.Compile.Fuse (FuseConfig, defaultFuseConfig, fuseNode)
+import Janus.Tensor.Compile.ILP
+  ( ILPConfig (..),
+    OptBackend (..),
+    SomeRawNode (..),
+    defaultGPUILPConfig,
+    optimizeMultiToClusterPlan,
+    optimizeToClusterPlan,
+  )
 import Janus.Tensor.Compile.Schedule
   ( BufferSlot (..),
     ScheduledPlan (..),
@@ -112,6 +136,7 @@ import Janus.Tensor.IR
     AccumStmt (..),
     ContractOperand (..),
     ContractSpec (..),
+    Digest,
     Expr,
     HNodeArgs (..),
     IxExpr,
@@ -138,12 +163,17 @@ import Janus.Tensor.Lower.CPU
     HostInputMap,
     LowerEnv (..),
     SomeExp (..),
+    SomeHostOutput (..),
     SomeMTabPtr (..),
+    evalClusterBindings,
     evalExprE,
     evalIxE,
     evalSTStmtE,
+    evalSTStmtsWithInits,
+    lookupDigestPtr,
     lookupNodePtr,
     lowerBinaryContractLoops,
+    lowerBinaryContractWithFns,
   )
 import Janus.Tensor.Types (mkTensorView)
 import Test.DejaFu.Conc (ConcIO, Condition, MemType, Trace, runConcurrent)
@@ -158,7 +188,8 @@ data CUDACompileConfig = CUDACompileConfig
   { cudaBlockSize :: !Int,
     cudaTileDim :: !Int,
     cudaPlanConfig :: !PlanConfig,
-    cudaFuseConfig :: !FuseConfig
+    cudaFuseConfig :: !FuseConfig,
+    cudaOptBackend :: !OptBackend
   }
 
 defaultCUDACompileConfig :: CUDACompileConfig
@@ -167,7 +198,8 @@ defaultCUDACompileConfig =
     { cudaBlockSize = 32,
       cudaTileDim = 4,
       cudaPlanConfig = defaultPlanConfig,
-      cudaFuseConfig = defaultFuseConfig
+      cudaFuseConfig = defaultFuseConfig,
+      cudaOptBackend = OptClassic
     }
 
 mkLaunch2D :: Int -> Int -> Int -> Int -> CUlaunchConfig
@@ -519,8 +551,10 @@ runPlanOnCUDA launch cfg dEnv inPtrs scratchRaw outRaw plan = do
             leInputs = Map.fromList [(nm, coerce (Identity p)) | (nm, p) <- inPtrs],
             leScratch = coerce (Identity scratchRaw),
             leSlots = spSlots plan,
+            leAliases = Map.empty,
             leRootDigest = spRootDigest plan,
             leRootOut = coerce (Identity (castPtr outRaw :: Ptr Word8)),
+            leExtraOuts = Map.empty,
             leIxVars = IM.empty,
             leScalarVars = IM.empty,
             leSTRefs = IM.empty,
@@ -806,6 +840,535 @@ launchContractTreeCUDA launch cfg pSR hg spec rootTree extraBuf finalOutPtr env 
       pure (dstP, if isRoot then off else off2 + sz)
 
 --------------------------------------------------------------------------------
+-- 3B. Multi-Output ILP Cluster Kernels & Execution on CUDA (GPU / CUDAIO / CUDADejaFu!)
+--------------------------------------------------------------------------------
+
+-- | Grid-stride multi-output fused kernel for 'ClusterFor' (vertical,
+-- horizontal, diagonal, and gather/affine fusion in one GPU kernel!).
+cudaClusterForKernel ::
+  forall m e.
+  (CmdCUDA m e) =>
+  Int ->
+  Int ->
+  [SomeClusterBinding] ->
+  LowerEnv m e ->
+  m ()
+cudaClusterForKernel nElems ixVar bindings env = do
+  (tid0, stride) <- globalThreadId1D
+  let nE = fromIntegral nElems :: e Int64
+      iters = (nE + stride - 1) `quotient` stride
+  rangeM 0 iters $ \k -> do
+    let i = tid0 + k * stride
+    whenM_ (i `lt` nE) $ do
+      let env' = env {leIxVars = IM.insert ixVar i (leIxVars env)}
+      _ <- evalClusterBindings env' i bindings
+      pure ()
+
+-- | Parallel block-level associative scan with fused pre-map on shared-memory
+-- load and fused post-map on final global store (1 kernel instead of 3!).
+cudaClusterAssocScanBlockKernel ::
+  forall op a n m e.
+  (CmdCUDA m e, TensorMonoid op a, KnownNat n) =>
+  Proxy op ->
+  Proxy n ->
+  Int ->
+  Int ->
+  [SomeClusterBinding] ->
+  RawExpr a ->
+  Digest ->
+  Int ->
+  Bool ->
+  [SomeClusterBinding] ->
+  LowerEnv m e ->
+  m ()
+cudaClusterAssocScanBlockKernel pOp pCap nElems ixVar preBs inE dig sVar isMan postBs env =
+  withJanusType @a @e $
+    withJanusType @(MonoidAcc op a) @e $ do
+      let cap = fromIntegral (natVal pCap) :: Int
+      ti <- ask
+      let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+          nE = fromIntegral nElems :: e Int64
+      withSharedArray pCap $ \(sA :: e (Ptr (MonoidAcc op a))) ->
+        withSharedArray pCap $ \(sB :: e (Ptr (MonoidAcc op a))) -> do
+          ifThenElseM_
+            (tid `lt` nE)
+            ( do
+                let env0 = env {leIxVars = IM.insert ixVar tid (leIxVars env)}
+                env1 <- evalClusterBindings env0 tid preBs
+                v <- evalExprE env1 inE
+                pokeElemOff sA (monoidInject @op @a pOp v) tid
+            )
+            (pokeElemOff sA (monoidEmpty pOp (Proxy @a)) tid)
+          syncBlock
+          let offsets = takeWhile (< cap) (iterate (* 2) (1 :: Int))
+              goSteps :: Bool -> [Int] -> m Bool
+              goSteps inA [] = pure inA
+              goSteps inA (off : rest) = do
+                let srcS = if inA then sA else sB
+                    dstS = if inA then sB else sA
+                cur <- peekElemOff srcS tid
+                ifThenElseM_
+                  (tid `ge` fromIntegral off)
+                  ( do
+                      prev <- peekElemOff srcS (tid - fromIntegral off)
+                      pokeElemOff dstS (monoidCombine @op @a pOp prev cur) tid
+                  )
+                  (pokeElemOff dstS cur tid)
+                syncBlock
+                goSteps (not inA) rest
+          finalInA <- goSteps True offsets
+          whenM_ (tid `lt` nE) $ do
+            accVal <- if finalInA then peekElemOff sA tid else peekElemOff sB tid
+            let fin = monoidFinalize @op @a pOp accVal
+            when isMan $ pokeElemOff (lookupDigestPtr @a dig env) fin tid
+            let envPost =
+                  env
+                    { leIxVars = IM.insert ixVar tid (leIxVars env),
+                      leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars env)
+                    }
+            _ <- evalClusterBindings envPost tid postBs
+            pure ()
+
+-- | Grid-stride fused source-loop + horizontal atomic scatter kernel.
+cudaClusterScatterKernel ::
+  forall m e.
+  (CmdCUDA m e) =>
+  Int ->
+  Int ->
+  [SomeClusterBinding] ->
+  [SomeScatterOp] ->
+  LowerEnv m e ->
+  m ()
+cudaClusterScatterKernel nSrc srcVar preBs scats env = do
+  (tid0, stride) <- globalThreadId1D
+  let nS = fromIntegral nSrc :: e Int64
+      iters = (nS + stride - 1) `quotient` stride
+  rangeM 0 iters $ \k -> do
+    let j = tid0 + k * stride
+    whenM_ (j `lt` nS) $ do
+      let env0 = env {leIxVars = IM.insert srcVar j (leIxVars env)}
+      env1 <- evalClusterBindings env0 j preBs
+      mapM_
+        ( (\(SomeScatterOp sDig (SomeCommMonoid (pOp :: Proxy op)) _ _ _ dstIx (valE :: RawExpr scA)) ->
+            withJanusType @scA @e $ do
+              dstOrd <- evalIxE env1 dstIx
+              val <- evalExprE env1 valE
+              monoidAtomicUpdate @op @scA pOp (ptrIndex (lookupDigestPtr @scA sDig env1) dstOrd) val
+          ) :: SomeScatterOp -> m ()
+        )
+        scats
+
+-- | Shared-memory tiled 2D semiring GEMM kernel with fused output epilogue
+-- bindings (e.g., bias add, causal mask, ReLU/exp) in a single GPU kernel!
+cudaTiledMatmulEpilogueKernel ::
+  forall sr a tileSq m e.
+  (CmdCUDA m e, TensorSemiring sr a, KnownNat tileSq) =>
+  Proxy sr ->
+  Proxy tileSq ->
+  Int ->
+  Int ->
+  Int ->
+  Int ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  Digest ->
+  Int ->
+  Bool ->
+  Int ->
+  [SomeClusterBinding] ->
+  LowerEnv m e ->
+  m ()
+cudaTiledMatmulEpilogueKernel pSR pTileSq tDim mDim nDim kDim aPtr bPtr dig sVar isMan ixVar postBs env =
+  withJanusType @a @e $ do
+    ti <- ask
+    let tx = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+        ty = toIntegral (_cudaThreadInfoThreadIdxY ti) :: e Int64
+        bx = toIntegral (_cudaThreadInfoBlockIdxX ti) :: e Int64
+        by = toIntegral (_cudaThreadInfoBlockIdxY ti) :: e Int64
+        tE = fromIntegral tDim :: e Int64
+        row = by * tE + ty
+        col = bx * tE + tx
+        mE = fromIntegral mDim :: e Int64
+        nE = fromIntegral nDim :: e Int64
+        kE = fromIntegral kDim :: e Int64
+        nTiles = (kDim + tDim - 1) `div` tDim
+    withSharedArray pTileSq $ \(sA :: e (Ptr a)) ->
+      withSharedArray pTileSq $ \(sB :: e (Ptr a)) -> do
+        accRef <- newRef (semiringZero pSR (Proxy @a))
+        rangeM 0 (fromIntegral nTiles) $ \tileIdx -> do
+          let aCol = tileIdx * tE + tx
+              bRow = tileIdx * tE + ty
+              sIdx = ty * tE + tx
+          ifThenElseM_
+            ((row `lt` mE) `land` (aCol `lt` kE))
+            (peekElemOff aPtr (row * kE + aCol) >>= \v -> pokeElemOff sA v sIdx)
+            (pokeElemOff sA (semiringZero pSR (Proxy @a)) sIdx)
+          ifThenElseM_
+            ((bRow `lt` kE) `land` (col `lt` nE))
+            (peekElemOff bPtr (bRow * nE + col) >>= \v -> pokeElemOff sB v sIdx)
+            (pokeElemOff sB (semiringZero pSR (Proxy @a)) sIdx)
+          syncBlock
+          rangeM 0 tE $ \kk -> do
+            let globalK = tileIdx * tE + kk
+            whenM_ (globalK `lt` kE) $ do
+              va <- peekElemOff sA (ty * tE + kk)
+              vb <- peekElemOff sB (kk * tE + tx)
+              cur <- readRef accRef
+              writeRef accRef (semiringFMA pSR cur va vb)
+          syncBlock
+        whenM_ ((row `lt` mE) `land` (col `lt` nE)) $ do
+          fin <- readRef accRef
+          let outIdx = row * nE + col
+          when isMan $ pokeElemOff (lookupDigestPtr @a dig env) fin outIdx
+          let env1 =
+                env
+                  { leIxVars = IM.insert ixVar outIdx (leIxVars env),
+                    leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars env)
+                  }
+          _ <- evalClusterBindings env1 outIdx postBs
+          pure ()
+
+runClusterPlanOnCUDA ::
+  forall baseM cudaM e a.
+  ( Monad baseM,
+    CmdCUDA cudaM e,
+    Coercible (Identity (Ptr Word8)) (e (Ptr Word8)),
+    TensorScalar a
+  ) =>
+  (CUlaunchConfig -> cudaM () -> baseM ()) ->
+  CUDACompileConfig ->
+  DimEnv ->
+  [(Text.Text, Ptr Word8)] ->
+  Ptr Word8 ->
+  Ptr a ->
+  ClusterPlan ->
+  baseM ()
+runClusterPlanOnCUDA launch cfg dEnv inPtrs scratchRaw outRaw plan =
+  runMultiClusterPlanOnCUDA
+    launch
+    cfg
+    dEnv
+    inPtrs
+    scratchRaw
+    [(cpRootDigest plan, castPtr outRaw :: Ptr Word8)]
+    plan
+
+runMultiClusterPlanOnCUDA ::
+  forall baseM cudaM e.
+  ( Monad baseM,
+    CmdCUDA cudaM e,
+    Coercible (Identity (Ptr Word8)) (e (Ptr Word8))
+  ) =>
+  (CUlaunchConfig -> cudaM () -> baseM ()) ->
+  CUDACompileConfig ->
+  DimEnv ->
+  [(Text.Text, Ptr Word8)] ->
+  Ptr Word8 ->
+  [(Digest, Ptr Word8)] ->
+  ClusterPlan ->
+  baseM ()
+runMultiClusterPlanOnCUDA launch cfg dEnv inPtrs scratchRaw outPairs plan = do
+  let allSlots = Map.elems (cpSlots plan) <> concatMap Map.elems (IM.elems (cpStepSlots plan))
+      interPeak =
+        foldl (\acc s -> max acc (bsOffsetBytes s + bsSizeBytes s)) 0 allSlots
+      extraBaseOff = ((interPeak + 63) `div` 64) * 64
+      (rootD, rootP) = case outPairs of
+        (p : _) -> p
+        [] -> error "runMultiClusterPlanOnCUDA: empty output list"
+      extraOutMap = Map.fromList [(d, coerce (Identity p)) | (d, p) <- outPairs]
+      mkEnv :: LowerEnv cudaM e
+      mkEnv =
+        LowerEnv
+          { leDimEnv = dEnv,
+            leInputs = Map.fromList [(nm, coerce (Identity p)) | (nm, p) <- inPtrs],
+            leScratch = coerce (Identity scratchRaw),
+            leSlots = cpSlots plan,
+            leAliases = cpAliases plan,
+            leRootDigest = rootD,
+            leRootOut = coerce (Identity rootP),
+            leExtraOuts = extraOutMap,
+            leIxVars = IM.empty,
+            leScalarVars = IM.empty,
+            leSTRefs = IM.empty,
+            leSTMTabs = IM.empty
+          }
+  forM_ (zip [0 :: Int ..] (cpClusters plan)) $ \(stepIdx, cl) ->
+    let stepEnv = mkEnv {leSlots = IM.findWithDefault (cpSlots plan) stepIdx (cpStepSlots plan)}
+     in launchClusterCUDA launch cfg dEnv extraBaseOff stepEnv cl
+
+data SomeCUDAScanRef (m :: K.Type -> K.Type) (e :: K.Type -> K.Type) where
+  SomeCUDAScanRef :: (TensorScalar a) => !(Ref m e a) -> SomeCUDAScanRef m e
+  SomeCUDAAssocRef :: (TensorMonoid op a) => !(Proxy op) -> !(Proxy a) -> !(Ref m e (MonoidAcc op a)) -> SomeCUDAScanRef m e
+
+launchClusterCUDA ::
+  forall baseM cudaM e.
+  (Monad baseM, CmdCUDA cudaM e) =>
+  (CUlaunchConfig -> cudaM () -> baseM ()) ->
+  CUDACompileConfig ->
+  DimEnv ->
+  Int ->
+  LowerEnv cudaM e ->
+  FusedCluster ->
+  baseM ()
+launchClusterCUDA launch cfg dEnv extraBaseOff env = \case
+  ClusterFor _ _ nElems ixVar bindings ->
+    launch (mkLaunch1D (cudaBlockSize cfg) nElems) $
+      cudaClusterForKernel nElems ixVar bindings env
+  ClusterScanSeq _ _ nElems ixVar steps ->
+    launch (mkLaunch1D 1 1) $ do
+      let indexedSteps = zip [0 :: Int ..] steps
+      refMap <-
+        fmap IM.fromList $
+          fmap concat $
+            mapM
+              ( \(idx, st) -> case st of
+                  SeqStepScan op -> (\r -> [(idx, r)]) <$> initRef op
+                  SeqStepBind _ -> pure []
+              )
+              indexedSteps
+      rangeM 0 (fromIntegral nElems) $ \i -> do
+        let env0 = env {leIxVars = IM.insert ixVar i (leIxVars env)}
+        _ <- execSeqStepsCUDA i env0 refMap indexedSteps
+        pure ()
+  ClusterAssocScan _ (SomeMonoid (pOp :: Proxy op)) _ nElems ixVar preBs inE dig sVar isMan _ postBs _ ->
+    let cap = nextPow2 (max 1 nElems)
+     in case someNatVal (fromIntegral cap) of
+          SomeNat pCap ->
+            launch (mkLaunch2D 1 1 cap 1) $
+              cudaClusterAssocScanBlockKernel pOp pCap nElems ixVar preBs inE dig sVar isMan postBs env
+  ClusterScatter _ _ nSrc srcVar preBs scats -> do
+    forM_ scats $ \(SomeScatterOp sDig (SomeCommMonoid (pOp :: Proxy op)) _ nDst _ _ (_ :: RawExpr scA)) ->
+      launch (mkLaunch1D (cudaBlockSize cfg) nDst) $
+        cudaFillZeroKernel @op @scA pOp nDst (lookupDigestPtr @scA sDig env)
+    launch (mkLaunch1D (cudaBlockSize cfg) nSrc) $
+      cudaClusterScatterKernel nSrc srcVar preBs scats env
+  ClusterContract _ dig sVar isMan (SomeSemiring (pSR :: Proxy sr)) spec tree _ _ ixVar prols postBs _ ->
+    let hg = fromContractSpec dEnv spec
+        extraBuf = ptrAdd (leScratch env) (fromIntegral extraBaseOff)
+     in if IM.null prols && null postBs
+          then launchContractTreeCUDA launch cfg pSR hg spec tree extraBuf (lookupDigestPtr dig env) env
+          else launchContractClusterCUDA launch cfg pSR hg spec tree prols dig sVar isMan ixVar postBs extraBuf env
+  ClusterRunAccum _ dig (SomeCommMonoid (pOp :: Proxy op)) _ nElems _ (AccumProgram stms) -> do
+    let outP = lookupDigestPtr dig env
+    launch (mkLaunch1D (cudaBlockSize cfg) nElems) $
+      cudaFillZeroKernel pOp nElems outP
+    launchAccumCUDA launch cfg pOp outP env stms
+  ClusterRunST _ (_ :: Proxy stA) dig sVar isMan _ nElems _ (STProgram stms resId) inits ixVar postBs _ ->
+    launch (mkLaunch1D 1 1) $ do
+      let extraBuf = ptrAdd (leScratch env) (fromIntegral extraBaseOff)
+      (env', _) <- evalSTStmtsWithInits extraBuf 0 env inits stms
+      copyMTabCUDAWithPost @stA resId dig sVar isMan ixVar postBs env' nElems
+  ClusterKernelPrim _ dig spec args _ _ ->
+    case kpLowerCUDA spec of
+      Just (CUDAKernelLowering mkL body) ->
+        launch (mkL dEnv) $
+          body (gatherHViewsCUDA env args) (mkTensorView (kpOutShape spec) (lookupDigestPtr dig env))
+      Nothing ->
+        error ("launchClusterCUDA: KernelPrimSpec " <> Text.unpack (kpName spec) <> " has no CUDA lowering")
+  where
+    initRef :: SomeSeqScanOp -> cudaM (SomeCUDAScanRef cudaM e)
+    initRef = \case
+      SomeSeqScan _ _ _ _ _ (initE :: RawExpr scA) _ _ _ _ ->
+        withJanusType @scA @e $ do
+          v0 <- evalExprE env initE
+          SomeCUDAScanRef <$> newRef v0
+      SomeSeqAssocScan _ _ _ _ _ (SomeMonoid (pOp :: Proxy op)) (_ :: RawExpr scA) ->
+        withJanusType @(MonoidAcc op scA) @e $
+          SomeCUDAAssocRef pOp (Proxy @scA) <$> newRef (monoidEmpty pOp (Proxy @scA))
+
+    execSeqStepsCUDA :: e Int64 -> LowerEnv cudaM e -> IM.IntMap (SomeCUDAScanRef cudaM e) -> [(Int, SeqScanStep)] -> cudaM (LowerEnv cudaM e)
+    execSeqStepsCUDA _ curEnv _ [] = pure curEnv
+    execSeqStepsCUDA i curEnv refMap ((idx, st) : rest) = case st of
+      SeqStepBind b -> do
+        env' <- evalClusterBindings curEnv i [b]
+        execSeqStepsCUDA i env' refMap rest
+      SeqStepScan op -> do
+        env' <- stepScansCUDA i curEnv [(op, refMap IM.! idx)]
+        execSeqStepsCUDA i env' refMap rest
+
+    stepScansCUDA :: e Int64 -> LowerEnv cudaM e -> [(SomeSeqScanOp, SomeCUDAScanRef cudaM e)] -> cudaM (LowerEnv cudaM e)
+    stepScansCUDA _ curEnv [] = pure curEnv
+    stepScansCUDA i curEnv ((op, ref) : rest) = case (op, ref) of
+      (SomeSeqScan dig sVar isMan _ _ _ (inE :: RawExpr scA) cVar xVar stepE, SomeCUDAScanRef (r :: Ref cudaM e b)) ->
+        case eqT @scA @b of
+          Just Refl ->
+            withJanusType @b @e $ do
+              c <- readRef r
+              x <- evalExprE curEnv inE
+              let stepEnv =
+                    curEnv
+                      { leScalarVars =
+                          IM.insert cVar (SomeExp c) (IM.insert xVar (SomeExp x) (leScalarVars curEnv))
+                      }
+              nxt <- evalExprE stepEnv stepE
+              writeRef r nxt
+              when isMan $ pokeElemOff (lookupDigestPtr @b dig curEnv) nxt i
+              stepScansCUDA i (curEnv {leScalarVars = IM.insert sVar (SomeExp nxt) (leScalarVars curEnv)}) rest
+          Nothing -> error "launchClusterCUDA: scan ref type mismatch"
+      (SomeSeqAssocScan dig sVar isMan _ _ (SomeMonoid (pOp1 :: Proxy op1)) (inE :: RawExpr scA), SomeCUDAAssocRef (_ :: Proxy op2) (_ :: Proxy scB) r) ->
+        case (eqT @op1 @op2, eqT @scA @scB) of
+          (Just Refl, Just Refl) ->
+            withJanusType @(MonoidAcc op1 scA) @e $
+              withJanusType @scA @e $ do
+                x <- evalExprE curEnv inE
+                cur <- readRef r
+                let nxt = monoidCombine @op1 @scA pOp1 cur (monoidInject @op1 @scA pOp1 x)
+                writeRef r nxt
+                let fin = monoidFinalize @op1 @scA pOp1 nxt
+                when isMan $ pokeElemOff (lookupDigestPtr @scA dig curEnv) fin i
+                stepScansCUDA i (curEnv {leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars curEnv)}) rest
+          _ -> error "launchClusterCUDA: assoc scan monoid/type mismatch"
+      _ -> error "launchClusterCUDA: mismatched scan ref"
+
+copyMTabCUDAWithPost ::
+  forall a m e.
+  (CmdCUDA m e, TensorScalar a) =>
+  Int ->
+  Digest ->
+  Int ->
+  Bool ->
+  Int ->
+  [SomeClusterBinding] ->
+  LowerEnv m e ->
+  Int ->
+  m ()
+copyMTabCUDAWithPost resId dig sVar isMan ixVar postBs env nElems =
+  withJanusType @a @e $
+    case IM.lookup resId (leSTMTabs env) of
+      Just (SomeMTabPtr _ (srcPtr :: e (Ptr b))) ->
+        case eqT @a @b of
+          Just Refl ->
+            rangeM 0 (fromIntegral nElems) $ \i -> do
+              v <- peekElemOff srcPtr i
+              when isMan $ pokeElemOff (lookupDigestPtr @a dig env) v i
+              let env1 =
+                    env
+                      { leIxVars = IM.insert ixVar i (leIxVars env),
+                        leScalarVars = IM.insert sVar (SomeExp v) (leScalarVars env)
+                      }
+              _ <- evalClusterBindings env1 i postBs
+              pure ()
+          Nothing -> error "copyMTabCUDAWithPost: type mismatch"
+      Nothing -> error ("copyMTabCUDAWithPost: unknown MTab " <> show resId)
+
+launchContractClusterCUDA ::
+  forall sr i a baseM cudaM e.
+  (Monad baseM, CmdCUDA cudaM e, TensorSemiring sr a) =>
+  (CUlaunchConfig -> cudaM () -> baseM ()) ->
+  CUDACompileConfig ->
+  Proxy sr ->
+  Hypergraph ->
+  ContractSpec i a ->
+  ContractionTree ->
+  IM.IntMap (SomeLeafPrologue a) ->
+  Digest ->
+  Int ->
+  Bool ->
+  Int ->
+  [SomeClusterBinding] ->
+  e (Ptr Word8) ->
+  LowerEnv cudaM e ->
+  baseM ()
+launchContractClusterCUDA launch cfg pSR hg spec rootTree prols dig sVar isMan ixVar postBs extraBuf env = do
+  _ <- go True 0 rootTree
+  pure ()
+  where
+    opArr = IM.fromList (zip [0 ..] (csOperands spec))
+    verts = hgVerts hg
+    align64 n = if n <= 0 then 0 else ((n + 63) `div` 64) * 64
+
+    readLeaf :: Int -> e Int64 -> cudaM (e a)
+    readLeaf eid idx =
+      case IM.lookup eid prols of
+        Just (SomeLeafPrologue _ lv expr) ->
+          evalExprE (env {leIxVars = IM.insert lv idx (leIxVars env)}) expr
+        Nothing ->
+          case IM.lookup eid opArr of
+            Just (ContractOperand opN _) ->
+              withJanusType @a @e $ peekElemOff (lookupNodePtr opN env) idx
+            Nothing -> error ("launchContractClusterCUDA: missing operand " <> show eid)
+
+    writeRoot :: e Int64 -> e a -> cudaM ()
+    writeRoot outIdx val =
+      withJanusType @a @e $ do
+        when isMan $ pokeElemOff (lookupDigestPtr @a dig env) val outIdx
+        let env1 =
+              env
+                { leIxVars = IM.insert ixVar outIdx (leIxVars env),
+                  leScalarVars = IM.insert sVar (SomeExp val) (leScalarVars env)
+                }
+        _ <- evalClusterBindings env1 outIdx postBs
+        pure ()
+
+    go :: Bool -> Int -> ContractionTree -> baseM (Either Int (e (Ptr a)), Int)
+    go isRoot off (CLeaf eid survLs) =
+      case IM.lookup eid opArr of
+        Nothing -> error ("launchContractClusterCUDA: missing operand " <> show eid)
+        Just (ContractOperand opNode rawLs) ->
+          if not isRoot && rawLs == survLs
+            then
+              if IM.member eid prols
+                then pure (Left eid, off)
+                else pure (Right (lookupNodePtr opNode env), off)
+            else do
+              let dstP = fromVoidPtr (toVoidPtr (ptrAdd extraBuf (fromIntegral off)))
+                  nOut = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 survLs
+                  sz = align64 (nOut * sizeOf (undefined :: a))
+              launch (mkLaunch1D (cudaBlockSize cfg) nOut) $ do
+                (tid0, stride) <- globalThreadId1D
+                let nE = fromIntegral nOut :: e Int64
+                    iters = (nE + stride - 1) `quotient` stride
+                rangeM 0 iters $ \k -> do
+                  let idx = tid0 + k * stride
+                  whenM_ (idx `lt` nE) $ do
+                    v <- readLeaf eid idx
+                    if isRoot
+                      then writeRoot idx v
+                      else withJanusType @a @e (pokeElemOff dstP v idx)
+              pure (Right dstP, if isRoot then off else off + sz)
+    go isRoot off (CBinary meta lTree rTree) = do
+      (lhsSrc, off1) <- go False off lTree
+      (rhsSrc, off2) <- go False off1 rTree
+      let nOut = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 (bsOutLabels meta)
+          sz = align64 (nOut * sizeOf (undefined :: a))
+          dstP = fromVoidPtr (toVoidPtr (ptrAdd extraBuf (fromIntegral off2)))
+      -- Fast path: canonical 2D tiled GEMM with fused output epilogue!
+      case (isRoot, lhsSrc, rhsSrc, bsBatch meta, bsM meta, bsN meta, bsK meta, bsLhsLabels meta, bsRhsLabels meta, bsOutLabels meta) of
+        (True, Right lhsP, Right rhsP, [], [mAx], [nAx], [kAx], [l0, l1], [r0, r1], [o0, o1])
+          | l0 == mAx && l1 == kAx && r0 == kAx && r1 == nAx && o0 == mAx && o1 == nAx ->
+              let mDim = IM.findWithDefault 1 mAx verts
+                  nDim = IM.findWithDefault 1 nAx verts
+                  kDim = IM.findWithDefault 1 kAx verts
+                  tDim = max 1 (cudaTileDim cfg)
+                  gX = max 1 ((nDim + tDim - 1) `div` tDim)
+                  gY = max 1 ((mDim + tDim - 1) `div` tDim)
+                  lcfg = mkLaunch2D gX gY tDim tDim
+               in case someNatVal (fromIntegral (tDim * tDim)) of
+                    SomeNat pTileSq ->
+                      launch lcfg $
+                        cudaTiledMatmulEpilogueKernel pSR pTileSq tDim mDim nDim kDim lhsP rhsP dig sVar isMan ixVar postBs env
+        _ ->
+          launch (mkLaunch1D (cudaBlockSize cfg) nOut) $ do
+            (tid0, stride) <- globalThreadId1D
+            let nE = fromIntegral nOut :: e Int64
+                iters = (nE + stride - 1) `quotient` stride
+                rdL = case lhsSrc of
+                  Left eid -> readLeaf eid
+                  Right p -> withJanusType @a @e (peekElemOff p)
+                rdR = case rhsSrc of
+                  Left eid -> readLeaf eid
+                  Right p -> withJanusType @a @e (peekElemOff p)
+                wrO =
+                  if isRoot
+                    then writeRoot
+                    else \oIdx val -> withJanusType @a @e (pokeElemOff dstP val oIdx)
+            rangeM 0 iters $ \k -> do
+              let idx = tid0 + k * stride
+              whenM_ (idx `lt` nE) $
+                lowerBinaryContractWithFns pSR verts meta rdL rdR wrO idx (idx + 1)
+      pure (Right dstP, if isRoot then off else off2 + sz)
+
+--------------------------------------------------------------------------------
 -- 4. Public CUDAIO, CUDADejaFu, and CUDA C++ Inspection Entry Points
 --------------------------------------------------------------------------------
 
@@ -827,15 +1390,27 @@ evalTensorCUDAIO ::
   Tab i (Expr a) ->
   IO (VS.Vector a)
 evalTensorCUDAIO cfg dEnv hostInputs tab = do
-  let fused = fuseNode (cudaFuseConfig cfg) (buildNode (materialize tab))
-      plan = scheduleNode (cudaPlanConfig cfg) dEnv fused
+  let rawNode = buildNode (materialize tab)
       nOut = sixEvalSize dEnv (six @i)
-      nScratch = max 8 (spScratchBytes plan)
-  withHostPtrs hostInputs $ \inPtrs ->
-    allocaAligned @Word8 nScratch $ \scratchP ->
-      allocaAligned @a nOut $ \outP -> do
-        runPlanOnCUDA @IO @CUDAIOM @CUDAIO launchCUDAIOM cfg dEnv inPtrs scratchP outP plan
-        VS.generateM nOut (\k -> peekElemOff @IO @Identity (Identity outP) (Identity (fromIntegral k)) >>= \(Identity v) -> pure v)
+  case cudaOptBackend cfg of
+    OptClassic -> do
+      let fused = fuseNode (cudaFuseConfig cfg) rawNode
+          plan = scheduleNode (cudaPlanConfig cfg) dEnv fused
+          nScratch = max 8 (spScratchBytes plan)
+      withHostPtrs hostInputs $ \inPtrs ->
+        allocaAligned @Word8 nScratch $ \scratchP ->
+          allocaAligned @a nOut $ \outP -> do
+            runPlanOnCUDA @IO @CUDAIOM @CUDAIO launchCUDAIOM cfg dEnv inPtrs scratchP outP plan
+            VS.generateM nOut (\k -> peekElemOff @IO @Identity (Identity outP) (Identity (fromIntegral k)) >>= \(Identity v) -> pure v)
+    OptILP ilpCfg -> do
+      let ilpCudaCfg = ilpCfg {ilpTargetCUDA = True}
+          cplan = optimizeToClusterPlan ilpCudaCfg (cudaPlanConfig cfg) dEnv rawNode
+          nScratch = max 8 (cpScratchBytes cplan)
+      withHostPtrs hostInputs $ \inPtrs ->
+        allocaAligned @Word8 nScratch $ \scratchP ->
+          allocaAligned @a nOut $ \outP -> do
+            runClusterPlanOnCUDA @IO @CUDAIOM @CUDAIO launchCUDAIOM cfg dEnv inPtrs scratchP outP cplan
+            VS.generateM nOut (\k -> peekElemOff @IO @Identity (Identity outP) (Identity (fromIntegral k)) >>= \(Identity v) -> pure v)
 
 -- | Execute a @Janus.Tensor@ program under **DejaFu** ('CUDADejaFuM') with a
 -- chosen scheduler and memory model to systematically test for GPU data races,
@@ -852,32 +1427,61 @@ evalTensorCUDADejaFuWith ::
   Tab i (Expr a) ->
   IO (Either Condition (VS.Vector a), s, Trace)
 evalTensorCUDADejaFuWith sched mem s0 cfg dEnv hostInputs tab = do
-  let fused = fuseNode (cudaFuseConfig cfg) (buildNode (materialize tab))
-      plan = scheduleNode (cudaPlanConfig cfg) dEnv fused
+  let rawNode = buildNode (materialize tab)
       nOut = sixEvalSize dEnv (six @i)
-      nScratch = max 8 (spScratchBytes plan)
-  withHostPtrs hostInputs $ \inPtrs ->
-    allocaAligned @Word8 nScratch $ \scratchP ->
-      allocaAligned @a nOut $ \outP -> do
-        let fullAct :: ConcIO ()
-            fullAct =
-              runPlanOnCUDA
-                @ConcIO
-                @CUDADejaFuM
-                @CUDADejaFu
-                (\lcfg (CUDADejaFuM m) -> launchCUDAMWithFeatures cudaSM80 lcfg m)
-                cfg
-                dEnv
-                inPtrs
-                scratchP
-                outP
-                plan
-        (res, s1, tr) <- runConcurrent sched mem s0 fullAct
-        case res of
-          Left cond -> pure (Left cond, s1, tr)
-          Right () -> do
-            vec <- VS.generateM nOut (\k -> peekElemOff @IO @Identity (Identity outP) (Identity (fromIntegral k)) >>= \(Identity v) -> pure v)
-            pure (Right vec, s1, tr)
+  case cudaOptBackend cfg of
+    OptClassic -> do
+      let fused = fuseNode (cudaFuseConfig cfg) rawNode
+          plan = scheduleNode (cudaPlanConfig cfg) dEnv fused
+          nScratch = max 8 (spScratchBytes plan)
+      withHostPtrs hostInputs $ \inPtrs ->
+        allocaAligned @Word8 nScratch $ \scratchP ->
+          allocaAligned @a nOut $ \outP -> do
+            let fullAct :: ConcIO ()
+                fullAct =
+                  runPlanOnCUDA
+                    @ConcIO
+                    @CUDADejaFuM
+                    @CUDADejaFu
+                    (\lcfg (CUDADejaFuM m) -> launchCUDAMWithFeatures cudaSM80 lcfg m)
+                    cfg
+                    dEnv
+                    inPtrs
+                    scratchP
+                    outP
+                    plan
+            (res, s1, tr) <- runConcurrent sched mem s0 fullAct
+            case res of
+              Left cond -> pure (Left cond, s1, tr)
+              Right () -> do
+                vec <- VS.generateM nOut (\k -> peekElemOff @IO @Identity (Identity outP) (Identity (fromIntegral k)) >>= \(Identity v) -> pure v)
+                pure (Right vec, s1, tr)
+    OptILP ilpCfg -> do
+      let ilpCudaCfg = ilpCfg {ilpTargetCUDA = True}
+          cplan = optimizeToClusterPlan ilpCudaCfg (cudaPlanConfig cfg) dEnv rawNode
+          nScratch = max 8 (cpScratchBytes cplan)
+      withHostPtrs hostInputs $ \inPtrs ->
+        allocaAligned @Word8 nScratch $ \scratchP ->
+          allocaAligned @a nOut $ \outP -> do
+            let fullAct :: ConcIO ()
+                fullAct =
+                  runClusterPlanOnCUDA
+                    @ConcIO
+                    @CUDADejaFuM
+                    @CUDADejaFu
+                    (\lcfg (CUDADejaFuM m) -> launchCUDAMWithFeatures cudaSM80 lcfg m)
+                    cfg
+                    dEnv
+                    inPtrs
+                    scratchP
+                    outP
+                    cplan
+            (res, s1, tr) <- runConcurrent sched mem s0 fullAct
+            case res of
+              Left cond -> pure (Left cond, s1, tr)
+              Right () -> do
+                vec <- VS.generateM nOut (\k -> peekElemOff @IO @Identity (Identity outP) (Identity (fromIntegral k)) >>= \(Identity v) -> pure v)
+                pure (Right vec, s1, tr)
 
 evalTensorCUDADejaFu ::
   forall i a.
@@ -890,6 +1494,95 @@ evalTensorCUDADejaFu ::
 evalTensorCUDADejaFu cfg dEnv hostInputs tab = do
   (res, (), tr) <- evalTensorCUDADejaFuWith roundRobinSched defaultMemType () cfg dEnv hostInputs tab
   pure (res, tr)
+
+withMultiOutBuffersCUDA ::
+  DimEnv ->
+  [SomeRawNode] ->
+  ([(SomeRawNode, Ptr Word8)] -> IO r) ->
+  IO r
+withMultiOutBuffersCUDA dEnv nodes k = go nodes []
+  where
+    go [] acc = k (reverse acc)
+    go (sn@(SomeRawNode (n :: RawNode sh b)) : rest) acc =
+      let nEl = max 1 (sixEvalSize dEnv (rawNodeShape n))
+       in allocaAligned @b nEl $ \p -> go rest ((sn, castPtr p) : acc)
+
+readMultiOutBuffersCUDA :: DimEnv -> [(SomeRawNode, Ptr Word8)] -> IO [SomeHostOutput]
+readMultiOutBuffersCUDA dEnv =
+  mapM $ \(SomeRawNode (n :: RawNode sh b), rawP) -> do
+    let sh = rawNodeShape n
+        nEl = sixEvalSize dEnv sh
+        p :: Ptr b
+        p = castPtr rawP
+    vec <- VS.generateM nEl (\k -> peekElemOff @IO @Identity (Identity p) (Identity (fromIntegral k)) >>= \(Identity v) -> pure v)
+    pure (SomeHostOutput sh vec)
+
+-- | Multi-output CUDAIO evaluator writing every requested output directly to
+-- its own caller-owned buffer (zero scratchpad allocation for outputs).
+evalMultiTensorCUDAIO ::
+  CUDACompileConfig ->
+  DimEnv ->
+  HostInputMap ->
+  [SomeRawNode] ->
+  IO [SomeHostOutput]
+evalMultiTensorCUDAIO _ _ _ [] = pure []
+evalMultiTensorCUDAIO cfg dEnv hostInputs nodes = do
+  let ilpCfg = case cudaOptBackend cfg of
+        OptILP ic -> ic {ilpTargetCUDA = True}
+        OptClassic -> defaultGPUILPConfig
+      cplan = optimizeMultiToClusterPlan ilpCfg (cudaPlanConfig cfg) dEnv nodes
+      nScratch = max 8 (cpScratchBytes cplan)
+  withHostPtrs hostInputs $ \inPtrs ->
+    allocaAligned @Word8 nScratch $ \scratchP ->
+      withMultiOutBuffersCUDA dEnv nodes $ \outBufs -> do
+        let outPairs =
+              [ (outDig, rawP)
+                | (outDig, (_, rawP)) <- zip (cpOutputList cplan) outBufs
+              ]
+        runMultiClusterPlanOnCUDA @IO @CUDAIOM @CUDAIO launchCUDAIOM cfg dEnv inPtrs scratchP outPairs cplan
+        readMultiOutBuffersCUDA dEnv outBufs
+
+-- | Multi-output CUDADejaFu evaluator verifying GPU concurrency safety across
+-- direct-write multi-output AD plans and Checkmate rematerialization.
+evalMultiTensorCUDADejaFu ::
+  CUDACompileConfig ->
+  DimEnv ->
+  HostInputMap ->
+  [SomeRawNode] ->
+  IO (Either Condition [SomeHostOutput], Trace)
+evalMultiTensorCUDADejaFu _ _ _ [] = pure (Right [], [])
+evalMultiTensorCUDADejaFu cfg dEnv hostInputs nodes = do
+  let ilpCfg = case cudaOptBackend cfg of
+        OptILP ic -> ic {ilpTargetCUDA = True}
+        OptClassic -> defaultGPUILPConfig
+      cplan = optimizeMultiToClusterPlan ilpCfg (cudaPlanConfig cfg) dEnv nodes
+      nScratch = max 8 (cpScratchBytes cplan)
+  withHostPtrs hostInputs $ \inPtrs ->
+    allocaAligned @Word8 nScratch $ \scratchP ->
+      withMultiOutBuffersCUDA dEnv nodes $ \outBufs -> do
+        let outPairs =
+              [ (outDig, rawP)
+                | (outDig, (_, rawP)) <- zip (cpOutputList cplan) outBufs
+              ]
+            fullAct :: ConcIO ()
+            fullAct =
+              runMultiClusterPlanOnCUDA
+                @ConcIO
+                @CUDADejaFuM
+                @CUDADejaFu
+                (\lcfg (CUDADejaFuM m) -> launchCUDAMWithFeatures cudaSM80 lcfg m)
+                cfg
+                dEnv
+                inPtrs
+                scratchP
+                outPairs
+                cplan
+        (res, (), tr) <- runConcurrent roundRobinSched defaultMemType () fullAct
+        case res of
+          Left cond -> pure (Left cond, tr)
+          Right () -> do
+            vecs <- readMultiOutBuffersCUDA dEnv outBufs
+            pure (Right vecs, tr)
 
 -- | Render native CUDA C++ (@__global__@ kernel source via 'JanusCUDAMCSE')
 -- for a single 'CmdCUDA' tiled GEMM / reduction / scan kernel for inspection

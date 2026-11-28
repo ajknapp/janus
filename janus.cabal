@@ -27,14 +27,17 @@ common warnings
 library janus-cbits
     import:           warnings
     extra-libraries:  cuda, pthread
-    pkgconfig-depends:   argobots, nvjitlink, sleef
+    pkgconfig-depends:   argobots, highs, nvjitlink, sleef
     exposed-modules:  Janus.CBits
                       Janus.CBits.Argobots
+                      Janus.CBits.HiGHS
                       Janus.Backend.C.CUDA.Foreign
     build-depends:    base ^>=4.20
                     , lens
+                    , vector
     hs-source-dirs:   cbits-hs
     c-sources:        cbits/janus_abt.c
+                      cbits/janus_highs.c
                       cbits/janus_simd.c
                       cbits/janus.c
     include-dirs:     cbits/
@@ -146,7 +149,14 @@ library
                       Janus.Tensor.Algebra
                       Janus.Tensor.Bench
                       Janus.Tensor.Compile
+                      Janus.Tensor.Compile.Cluster
                       Janus.Tensor.Compile.Fuse
+                      Janus.Tensor.Compile.ILP
+                      Janus.Tensor.Compile.ILP.Cost
+                      Janus.Tensor.Compile.ILP.Model
+                      Janus.Tensor.Compile.ILP.Remat
+                      Janus.Tensor.Compile.ILP.Schedule
+                      Janus.Tensor.Compile.ILP.Solver
                       Janus.Tensor.Compile.Schedule
                       Janus.Tensor.Contract.Hypergraph
                       Janus.Tensor.Contract.Plan
@@ -307,6 +317,7 @@ test-suite janus-test
                       Test.Janus.Tensor.Core
                       Test.Janus.Tensor.Contract
                       Test.Janus.Tensor.Backends
+                      Test.Janus.Tensor.ILP
                       Test.Janus.Tensor.Validation
 
     -- LANGUAGE extensions used by modules in this package.

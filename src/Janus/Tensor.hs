@@ -36,7 +36,9 @@ module Janus.Tensor
     module Janus.Tensor.Contract.Recognize,
     module Janus.Tensor.Bench,
     module Janus.Tensor.Compile,
+    module Janus.Tensor.Compile.Cluster,
     module Janus.Tensor.Compile.Fuse,
+    module Janus.Tensor.Compile.ILP,
     module Janus.Tensor.Compile.Schedule,
     module Janus.Tensor.Lower.CPU,
     module Janus.Tensor.Lower.CUDA,
@@ -46,7 +48,9 @@ where
 import Janus.Tensor.Algebra
 import Janus.Tensor.Bench
 import Janus.Tensor.Compile
+import Janus.Tensor.Compile.Cluster
 import Janus.Tensor.Compile.Fuse
+import Janus.Tensor.Compile.ILP
 import Janus.Tensor.Compile.Schedule
 import Janus.Tensor.Contract.Hypergraph
 import Janus.Tensor.Contract.Plan

@@ -94,6 +94,7 @@ module Janus.Tensor.IR
     mkScalarPrim,
     mkAnnotateExpr,
     mkRunSTScalar,
+    mkGuardedAffine,
     mkInput,
     mkFor,
     mkReindex,
@@ -136,16 +137,21 @@ import Janus.Tensor.Algebra
 import Janus.Tensor.Custom (KernelPrimSpec (..), ScalarPrimSpec (..))
 import Janus.Tensor.Index
   ( DimSpec (..),
+    IxAffine,
     IxIso,
     IxKind (..),
     IxMorph,
+    IxPrism,
     IxSet (..),
     SIx (..),
+    affineDigest,
     eqSIx,
     isoDigest,
     isoDst,
     morphDigest,
     morphSrc,
+    prismDigest,
+    prismDst,
     sixDigest,
     sixStaticSize,
   )
@@ -198,6 +204,7 @@ data IxExpr (i :: IxKind) where
   IxTagE :: (KnownSymbol s) => !(Proxy s) -> !(IxExpr i) -> IxExpr ('IxTagged s i)
   IxUntagE :: !(IxExpr ('IxTagged s i)) -> IxExpr i
   IxApplyIso :: !(IxIso i j) -> !(IxExpr i) -> IxExpr j
+  IxApplyPrism :: !(IxPrism i j) -> !(IxExpr i) -> IxExpr j
   IxFromOrd :: !(SIx i) -> !(RawExpr Int64) -> IxExpr i
 
 ixExprShape :: IxExpr i -> SIx i
@@ -212,6 +219,7 @@ ixExprShape = \case
   IxTagE p a -> SIxTagged p (ixExprShape a)
   IxUntagE a -> case ixExprShape a of SIxTagged _ s -> s
   IxApplyIso iso _ -> isoDst iso
+  IxApplyPrism pr _ -> prismDst pr
   IxFromOrd s _ -> s
 
 ixExprDigest :: IxExpr i -> Digest
@@ -226,6 +234,7 @@ ixExprDigest = \case
   IxTagE p a -> mkIRDigest "IxTag" [encText (Text.pack (symbolVal p))] [ixExprDigest a]
   IxUntagE a -> mkIRDigest "IxUntag" [] [ixExprDigest a]
   IxApplyIso iso a -> mkIRDigest "IxIso" [isoDigest iso] [ixExprDigest a]
+  IxApplyPrism pr a -> mkIRDigest "IxPr" [prismDigest pr] [ixExprDigest a]
   IxFromOrd s e -> mkIRDigest "IxOrd" [sixDigest s] [rawExprDigest e]
 
 --------------------------------------------------------------------------------
@@ -356,6 +365,10 @@ data RawExpr (a :: K.Type) where
   EReadSTRef :: (TensorScalar a) => !Digest -> !Int -> RawExpr a
   EReadMTab :: (TensorScalar a) => !Digest -> !Int -> !(SIx i) -> !(IxExpr i) -> RawExpr a
   ERunSTScalar :: (TensorScalar a) => !Digest -> !(STProgram (RawExpr a)) -> RawExpr a
+  -- | Memory-safe short-circuiting affine gather: evaluates @(ok, dstOrd) = evalAffineForwardOrdE aff ix@.
+  -- When @ok@ is true, binds @dstVar := dstOrd@ and evaluates @body@; otherwise returns @scalarZeroE@
+  -- without evaluating @body@ (preventing out-of-bounds memory reads when fusing stencils/windows).
+  EGuardedAffine :: (TensorScalar a) => !Digest -> !(IxAffine i j) -> !(IxExpr i) -> !Int -> !(RawExpr a) -> RawExpr a
 
 rawExprDigest :: RawExpr a -> Digest
 rawExprDigest = \case
@@ -375,6 +388,7 @@ rawExprDigest = \case
   EReadSTRef d _ -> d
   EReadMTab d _ _ _ -> d
   ERunSTScalar d _ -> d
+  EGuardedAffine d _ _ _ _ -> d
 
 -- | Level-indexed pure functional surface scalar expression (O(1) HOAS binder
 -- allocation without @IO@ or @StableName@).
@@ -816,6 +830,15 @@ mkAnnotateExpr attrs e = EAnnotate (mkIRDigest "AnnE" [] [rawExprDigest e]) attr
 mkRunSTScalar :: (TensorScalar a) => STProgram (RawExpr a) -> RawExpr a
 mkRunSTScalar prog =
   ERunSTScalar (mkIRDigest "STSc" [] (map stStmtDigest (stStmts prog) <> [rawExprDigest (stResult prog)])) prog
+
+mkGuardedAffine :: forall i j a. (TensorScalar a) => IxAffine i j -> IxExpr i -> Int -> RawExpr a -> RawExpr a
+mkGuardedAffine aff ix dstVar body =
+  EGuardedAffine
+    (mkIRDigest "GAff" [affineDigest aff, encInt dstVar, encText (scalarName (Proxy @a))] [ixExprDigest ix, rawExprDigest body])
+    aff
+    ix
+    dstVar
+    body
 
 mkInput :: forall i a. (TensorScalar a) => Text.Text -> SIx i -> RawNode i a
 mkInput nm s = NInput (mkIRDigest "In" [encText nm, sixDigest s, encText (scalarName (Proxy @a))] []) nm s

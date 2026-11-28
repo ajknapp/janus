@@ -44,6 +44,7 @@ import Janus.Tensor.IR
     mkCmp,
     mkContract,
     mkFor,
+    mkGuardedAffine,
     mkIndex,
     mkKernelPrimNode,
     mkOrd,
@@ -138,6 +139,7 @@ fuseNode cfg n0 =
       IxUntagE a -> IxUntagE (goIx a)
       IxApplyIso (IsoRefl _) a -> goIx a
       IxApplyIso iso a -> IxApplyIso iso (goIx a)
+      IxApplyPrism pr a -> IxApplyPrism pr (goIx a)
       IxFromOrd s e -> IxFromOrd s (goExpr e)
       other -> other
 
@@ -171,6 +173,7 @@ fuseNode cfg n0 =
       e@(EReadSTRef {}) -> e
       EReadMTab d tid s ix -> EReadMTab d tid s (goIx ix)
       ERunSTScalar _ (STProgram stms r) -> mkRunSTScalar (STProgram (map goSTStmt stms) (goExpr r))
+      EGuardedAffine _ aff ix dv body -> mkGuardedAffine aff (goIx ix) dv (goExpr body)
 
     goAccumStmt :: AccumStmt k b -> AccumStmt k b
     goAccumStmt = \case
@@ -218,6 +221,7 @@ isCheapPointwise = \case
   EReadSTRef {} -> True
   EReadMTab {} -> True
   ERunSTScalar {} -> False
+  EGuardedAffine _ _ _ _ body -> isCheapPointwise body
   where
     cheapArgs :: HExprArgs ts -> Bool
     cheapArgs HANil = True
@@ -250,6 +254,7 @@ substIxVarInIx targetVar repl = go
       IxTagE p a -> IxTagE p (go a)
       IxUntagE a -> IxUntagE (go a)
       IxApplyIso iso a -> IxApplyIso iso (go a)
+      IxApplyPrism pr a -> IxApplyPrism pr (go a)
       IxFromOrd s e -> IxFromOrd s (substIxVar targetVar repl e)
 
 substIxVar :: forall k a. Int -> IxExpr k -> RawExpr a -> RawExpr a
@@ -276,6 +281,9 @@ substIxVar targetVar repl = go
       EReadMTab d tid s ix -> EReadMTab d tid s (substIxVarInIx targetVar repl ix)
       ERunSTScalar _ (STProgram stms r) ->
         mkRunSTScalar (STProgram (map goSTStmt stms) (go r))
+      EGuardedAffine _ aff ix dv body
+        | dv == targetVar -> mkGuardedAffine aff (substIxVarInIx targetVar repl ix) dv body
+        | otherwise -> mkGuardedAffine aff (substIxVarInIx targetVar repl ix) dv (go body)
 
     goHExprs :: HExprArgs ts -> HExprArgs ts
     goHExprs HANil = HANil

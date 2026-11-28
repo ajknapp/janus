@@ -452,4 +452,5 @@ resolveIxLabels varMap = go
     ixExprShape' (IxTagE p a) = SIxTagged p (ixExprShape' a)
     ixExprShape' (IxUntagE a) = case ixExprShape' a of SIxTagged _ s -> s
     ixExprShape' (IxApplyIso _ _) = error "resolveIxLabels: IxApplyIso not directly contracted"
+    ixExprShape' (IxApplyPrism _ _) = error "resolveIxLabels: IxApplyPrism not directly contracted"
     ixExprShape' (IxFromOrd s _) = s

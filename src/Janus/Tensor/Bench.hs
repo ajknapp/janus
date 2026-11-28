@@ -23,9 +23,11 @@ module Janus.Tensor.Bench
     tcCpuParallel,
     tcVectorize,
 
-    -- * Top-K Contraction Candidate Generation for `Janus.Bench`
+    -- * Top-K Contraction & Optimizer Backend Candidate Generators for `Janus.Bench`
     topKContractionChoices,
     topKSimpleChoiceSpace,
+    optBackendChoices,
+    optBackendChoiceSpace,
     tensorChoiceSpace,
     defaultTensorChoiceSpace,
 
@@ -81,6 +83,12 @@ import Janus.Bench
     runProduction,
     saveSelection,
     simpleImpl,
+  )
+import Janus.Tensor.Compile.ILP
+  ( OptBackend (..),
+    defaultCPUILPConfig,
+    defaultGPUILPConfig,
+    defaultMemoryFirstILPConfig,
   )
 import Janus.Tensor.Contract.Hypergraph (ContractionTree, Hypergraph)
 import Janus.Tensor.Contract.Plan (PlanCandidate (..), PlanConfig (..), planTopK)
@@ -182,6 +190,22 @@ topKContractionChoices cfg hg =
 topKSimpleChoiceSpace :: PlanConfig -> Hypergraph -> ChoiceSpace (SimpleChoice ContractionTree)
 topKSimpleChoiceSpace cfg hg =
   SimpleChoice (topKContractionChoices cfg hg)
+
+-- | Empirical benchmark candidates comparing 'OptClassic' against the HiGHS
+-- ILP optimizer presets (CPU Roofline, GPU Roofline, and Memory-First).
+optBackendChoices :: Candidates OptBackend
+optBackendChoices =
+  candidates
+    [ implWithId "opt_classic" "Classic local beta-fusion + DFS schedule" OptClassic,
+      implWithId "opt_ilp_cpu" "HiGHS ILP (CPU Roofline)" (OptILP defaultCPUILPConfig),
+      implWithId "opt_ilp_gpu" "HiGHS ILP (GPU Roofline)" (OptILP defaultGPUILPConfig),
+      implWithId "opt_ilp_mem" "HiGHS ILP (Memory-First)" (OptILP defaultMemoryFirstILPConfig)
+    ]
+
+-- | Single-dimension 'ChoiceSpace' for empirically benchmarking graph
+-- optimization backends ('OptClassic' vs 'OptILP' presets).
+optBackendChoiceSpace :: ChoiceSpace (SimpleChoice OptBackend)
+optBackendChoiceSpace = SimpleChoice optBackendChoices
 
 -- | Full multi-dimensional tensor tuning 'ChoiceSpace' combining the top-@K@
 -- contraction trees with tile sizes, Argobots CPU parallelism, and SIMD
