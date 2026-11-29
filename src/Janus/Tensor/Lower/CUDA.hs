@@ -608,13 +608,17 @@ launchStage launch cfg dEnv extraBaseOff env (SomeStage _ node nElems _ mTree _)
       launch (mkLaunch1D 1 1) $
         cudaScanSerialKernel nElems initE (lookupNodePtr xs env) (lookupNodePtr node env) cVar xVar stepE env
     NAssocScan _ (SomeMonoid (pOp :: Proxy op)) _ xs ->
-      -- Round capacity up to next power of 2 for shared-memory parallel inclusive scan
-      let cap = nextPow2 (max 1 nElems)
-       in case someNatVal (fromIntegral cap) of
-            SomeNat pCap ->
-              let lcfg = mkLaunch2D 1 1 cap 1
-               in launch lcfg $
-                    cudaAssocScanBlockKernel pOp pCap nElems (lookupNodePtr xs env) (lookupNodePtr node env)
+      let blkCap = max 2 (min 1024 (nextPow2 (max 2 (cudaBlockSize cfg))))
+       in if nElems <= blkCap
+            then
+              let cap = nextPow2 (max 1 nElems)
+               in case someNatVal (fromIntegral cap) of
+                    SomeNat pCap ->
+                      launch (mkLaunch2D 1 1 cap 1) $
+                        cudaAssocScanBlockKernel pOp pCap nElems (lookupNodePtr xs env) (lookupNodePtr node env)
+            else
+              let extraBuf = ptrAdd (leScratch env) (fromIntegral extraBaseOff)
+               in launchMultiBlockKoggeStoneCUDA launch blkCap pOp nElems (lookupNodePtr xs env) (lookupNodePtr node env) extraBuf
     NContract _ (SomeSemiring (pSR :: Proxy sr)) spec ->
       let hg = fromContractSpec dEnv spec
           tree = case mTree of
@@ -634,6 +638,155 @@ nextPow2 :: Int -> Int
 nextPow2 n = go 1
   where
     go p = if p >= n then p else go (p * 2)
+
+-- | Shared-memory Kogge-Stone scan directly over @MonoidAcc op a@ elements
+-- (used for multi-block block-total scans without premature finalization).
+cudaKoggeStoneAccBlockKernel ::
+  forall op a n m e.
+  (CmdCUDA m e, TensorMonoid op a, KnownNat n) =>
+  Proxy op ->
+  Proxy a ->
+  Proxy n ->
+  Int ->
+  e (Ptr (MonoidAcc op a)) ->
+  e (Ptr (MonoidAcc op a)) ->
+  Maybe (e (Ptr (MonoidAcc op a))) ->
+  m ()
+cudaKoggeStoneAccBlockKernel pOp pA pCap nElems srcPtr dstPtr mTotalsPtr =
+  withJanusType @(MonoidAcc op a) @e $ do
+    let cap = fromIntegral (natVal pCap) :: Int
+    ti <- ask
+    let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+        bid = toIntegral (_cudaThreadInfoBlockIdxX ti) :: e Int64
+        gIdx = bid * fromIntegral cap + tid
+        nE = fromIntegral nElems :: e Int64
+    withSharedArray pCap $ \(sA :: e (Ptr (MonoidAcc op a))) ->
+      withSharedArray pCap $ \(sB :: e (Ptr (MonoidAcc op a))) -> do
+        ifThenElseM_
+          (gIdx `lt` nE)
+          (peekElemOff srcPtr gIdx >>= \v -> pokeElemOff sA v tid)
+          (pokeElemOff sA (monoidEmpty pOp pA) tid)
+        syncBlock
+        let offsets = takeWhile (< cap) (iterate (* 2) (1 :: Int))
+            goSteps inA [] = pure inA
+            goSteps inA (off : rest) = do
+              let srcS = if inA then sA else sB
+                  dstS = if inA then sB else sA
+              cur <- peekElemOff srcS tid
+              ifThenElseM_
+                (tid `ge` fromIntegral off)
+                ( do
+                    prev <- peekElemOff srcS (tid - fromIntegral off)
+                    pokeElemOff dstS (monoidCombine @op @a pOp prev cur) tid
+                )
+                (pokeElemOff dstS cur tid)
+              syncBlock
+              goSteps (not inA) rest
+        finalInA <- goSteps True offsets
+        whenM_ (gIdx `lt` nE) $ do
+          accVal <- if finalInA then peekElemOff sA tid else peekElemOff sB tid
+          pokeElemOff dstPtr accVal gIdx
+        case mTotalsPtr of
+          Nothing -> pure ()
+          Just totPtr -> do
+            let lastTid = fromIntegral (cap - 1) :: e Int64
+            whenM_ (tid `eq` lastTid) $ do
+              totVal <- if finalInA then peekElemOff sA tid else peekElemOff sB tid
+              pokeElemOff totPtr totVal bid
+
+-- | Recursive 3-phase multi-block Kogge-Stone scan on @MonoidAcc op a@ arrays.
+launchKoggeStoneAccCUDA ::
+  forall op a baseM cudaM e.
+  (Monad baseM, CmdCUDA cudaM e, TensorMonoid op a) =>
+  (CUlaunchConfig -> cudaM () -> baseM ()) ->
+  Int ->
+  Proxy op ->
+  Proxy a ->
+  Int ->
+  e (Ptr (MonoidAcc op a)) ->
+  e (Ptr (MonoidAcc op a)) ->
+  e (Ptr Word8) ->
+  baseM ()
+launchKoggeStoneAccCUDA launch blkCap pOp pA nElems srcPtr dstPtr scratchBuf
+  | nElems <= blkCap =
+      let cap = nextPow2 (max 1 nElems)
+       in case someNatVal (fromIntegral cap) of
+            SomeNat pCap ->
+              launch (mkLaunch2D 1 1 cap 1) $
+                cudaKoggeStoneAccBlockKernel pOp pA pCap nElems srcPtr dstPtr Nothing
+  | otherwise =
+      let nBlocks = (nElems + blkCap - 1) `div` blkCap
+          align64 n = if n <= 0 then 0 else ((n + 63) `div` 64) * 64
+          blkBytes = align64 (nBlocks * sizeOf (undefined :: MonoidAcc op a))
+          totPtr = withJanusType @(MonoidAcc op a) @e (fromVoidPtr (toVoidPtr scratchBuf))
+          prefPtr = withJanusType @(MonoidAcc op a) @e (fromVoidPtr (toVoidPtr (ptrAdd scratchBuf (fromIntegral blkBytes))))
+          subScratch = ptrAdd scratchBuf (fromIntegral (2 * blkBytes))
+       in case someNatVal (fromIntegral blkCap) of
+            SomeNat pCap -> do
+              -- Phase 1: per-block Kogge-Stone scan + extract block totals
+              launch (mkLaunch2D nBlocks 1 blkCap 1) $
+                cudaKoggeStoneAccBlockKernel pOp pA pCap nElems srcPtr dstPtr (Just totPtr)
+              -- Phase 2: recursively scan block totals
+              launchKoggeStoneAccCUDA launch blkCap pOp pA nBlocks totPtr prefPtr subScratch
+              -- Phase 3: propagate previous block prefix across each block
+              launch (mkLaunch2D nBlocks 1 blkCap 1) $
+                withJanusType @(MonoidAcc op a) @e $ do
+                  ti <- ask
+                  let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+                      bid = toIntegral (_cudaThreadInfoBlockIdxX ti) :: e Int64
+                      gIdx = bid * fromIntegral blkCap + tid
+                      nE = fromIntegral nElems :: e Int64
+                  whenM_ ((bid `gt` 0) `land` (gIdx `lt` nE)) $ do
+                    pref <- peekElemOff prefPtr (bid - 1)
+                    cur <- peekElemOff dstPtr gIdx
+                    pokeElemOff dstPtr (monoidCombine @op @a pOp pref cur) gIdx
+
+-- | Multi-block 3-phase Kogge-Stone inclusive scan for 'NAssocScan' when
+-- @nElems > blkCap@.
+launchMultiBlockKoggeStoneCUDA ::
+  forall op a baseM cudaM e.
+  (Monad baseM, CmdCUDA cudaM e, TensorMonoid op a) =>
+  (CUlaunchConfig -> cudaM () -> baseM ()) ->
+  Int ->
+  Proxy op ->
+  Int ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  e (Ptr Word8) ->
+  baseM ()
+launchMultiBlockKoggeStoneCUDA launch blkCap pOp nElems srcPtr dstPtr extraBuf = do
+  let align64 n = if n <= 0 then 0 else ((n + 63) `div` 64) * 64
+      accBytes = align64 (nElems * sizeOf (undefined :: MonoidAcc op a))
+      bufIn = withJanusType @(MonoidAcc op a) @e (fromVoidPtr (toVoidPtr extraBuf))
+      bufOut = withJanusType @(MonoidAcc op a) @e (fromVoidPtr (toVoidPtr (ptrAdd extraBuf (fromIntegral accBytes))))
+      subScratch = ptrAdd extraBuf (fromIntegral (2 * accBytes))
+      nBlocks = (nElems + blkCap - 1) `div` blkCap
+  -- Inject input elements into MonoidAcc buffer
+  launch (mkLaunch2D nBlocks 1 blkCap 1) $
+    withJanusType @a @e $
+      withJanusType @(MonoidAcc op a) @e $ do
+        (tid0, stride) <- globalThreadId1D
+        let nE = fromIntegral nElems :: e Int64
+            iters = (nE + stride - 1) `quotient` stride
+        rangeM 0 iters $ \k -> do
+          let i = tid0 + k * stride
+          whenM_ (i `lt` nE) $ do
+            v <- peekElemOff srcPtr i
+            pokeElemOff bufIn (monoidInject @op @a pOp v) i
+  -- Multi-block Kogge-Stone scan on MonoidAcc buffer
+  launchKoggeStoneAccCUDA launch blkCap pOp (Proxy @a) nElems bufIn bufOut subScratch
+  -- Finalize MonoidAcc buffer to dstPtr
+  launch (mkLaunch2D nBlocks 1 blkCap 1) $
+    withJanusType @a @e $
+      withJanusType @(MonoidAcc op a) @e $ do
+        (tid0, stride) <- globalThreadId1D
+        let nE = fromIntegral nElems :: e Int64
+            iters = (nE + stride - 1) `quotient` stride
+        rangeM 0 iters $ \k -> do
+          let i = tid0 + k * stride
+          whenM_ (i `lt` nE) $ do
+            accV <- peekElemOff bufOut i
+            pokeElemOff dstPtr (monoidFinalize @op @a pOp accV) i
 
 cudaCopyKernel :: forall a m e. (CmdCUDA m e, TensorScalar a) => Int -> e (Ptr a) -> e (Ptr a) -> m ()
 cudaCopyKernel nElems srcP dstP =
@@ -1130,12 +1283,59 @@ launchClusterCUDA launch cfg dEnv extraBaseOff env = \case
         let env0 = env {leIxVars = IM.insert ixVar i (leIxVars env)}
         _ <- execSeqStepsCUDA i env0 refMap indexedSteps
         pure ()
-  ClusterAssocScan _ (SomeMonoid (pOp :: Proxy op)) _ nElems ixVar preBs inE dig sVar isMan _ postBs _ ->
-    let cap = nextPow2 (max 1 nElems)
-     in case someNatVal (fromIntegral cap) of
-          SomeNat pCap ->
-            launch (mkLaunch2D 1 1 cap 1) $
-              cudaClusterAssocScanBlockKernel pOp pCap nElems ixVar preBs inE dig sVar isMan postBs env
+  ClusterAssocScan _ (SomeMonoid (pOp :: Proxy op)) _ nElems ixVar preBs (inE :: RawExpr elemA) dig sVar isMan _ postBs _ ->
+    let blkCap = max 2 (min 1024 (nextPow2 (max 2 (cudaBlockSize cfg))))
+     in if nElems <= blkCap
+          then
+            let cap = nextPow2 (max 1 nElems)
+             in case someNatVal (fromIntegral cap) of
+                  SomeNat pCap ->
+                    launch (mkLaunch2D 1 1 cap 1) $
+                      cudaClusterAssocScanBlockKernel pOp pCap nElems ixVar preBs inE dig sVar isMan postBs env
+          else do
+            let align64 n = if n <= 0 then 0 else ((n + 63) `div` 64) * 64
+                accBytes = align64 (nElems * sizeOf (undefined :: MonoidAcc op elemA))
+                extraBuf = ptrAdd (leScratch env) (fromIntegral extraBaseOff)
+                bufIn = withJanusType @(MonoidAcc op elemA) @e (fromVoidPtr (toVoidPtr extraBuf))
+                bufOut = withJanusType @(MonoidAcc op elemA) @e (fromVoidPtr (toVoidPtr (ptrAdd extraBuf (fromIntegral accBytes))))
+                subScratch = ptrAdd extraBuf (fromIntegral (2 * accBytes))
+                nBlocks = (nElems + blkCap - 1) `div` blkCap
+            -- Phase 1: fused pre-map + inject
+            launch (mkLaunch2D nBlocks 1 blkCap 1) $
+              withJanusType @elemA @e $
+                withJanusType @(MonoidAcc op elemA) @e $ do
+                  (tid0, stride) <- globalThreadId1D
+                  let nE = fromIntegral nElems :: e Int64
+                      iters = (nE + stride - 1) `quotient` stride
+                  rangeM 0 iters $ \k -> do
+                    let i = tid0 + k * stride
+                    whenM_ (i `lt` nE) $ do
+                      let env0 = env {leIxVars = IM.insert ixVar i (leIxVars env)}
+                      env1 <- evalClusterBindings env0 i preBs
+                      v <- evalExprE env1 inE
+                      pokeElemOff bufIn (monoidInject @op @elemA pOp v) i
+            -- Phase 2: multi-block Kogge-Stone scan on MonoidAcc buffer
+            launchKoggeStoneAccCUDA launch blkCap pOp (Proxy @elemA) nElems bufIn bufOut subScratch
+            -- Phase 3: finalize + fused post-map
+            launch (mkLaunch2D nBlocks 1 blkCap 1) $
+              withJanusType @elemA @e $
+                withJanusType @(MonoidAcc op elemA) @e $ do
+                  (tid0, stride) <- globalThreadId1D
+                  let nE = fromIntegral nElems :: e Int64
+                      iters = (nE + stride - 1) `quotient` stride
+                  rangeM 0 iters $ \k -> do
+                    let i = tid0 + k * stride
+                    whenM_ (i `lt` nE) $ do
+                      accV <- peekElemOff bufOut i
+                      let fin = monoidFinalize @op @elemA pOp accV
+                      when isMan $ pokeElemOff (lookupDigestPtr @elemA dig env) fin i
+                      let env1 =
+                            env
+                              { leIxVars = IM.insert ixVar i (leIxVars env),
+                                leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars env)
+                              }
+                      _ <- evalClusterBindings env1 i postBs
+                      pure ()
   ClusterScatter _ _ nSrc srcVar preBs scats -> do
     forM_ scats $ \(SomeScatterOp sDig (SomeCommMonoid (pOp :: Proxy op)) _ nDst _ _ (_ :: RawExpr scA)) ->
       launch (mkLaunch1D (cudaBlockSize cfg) nDst) $

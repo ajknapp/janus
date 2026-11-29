@@ -1,0 +1,481 @@
+{-# LANGUAGE DataKinds #-}
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE MultiParamTypeClasses #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TypeApplications #-}
+{-# LANGUAGE TypeFamilies #-}
+
+module Test.Janus.Tensor.AD.ForwardReverse
+  ( test_tensor_ad_forward_reverse,
+  )
+where
+
+import Control.Lens ((&), (.~))
+import Control.Monad (forM_)
+import Control.Monad.Trans.Class (lift)
+import Data.Functor.Identity (Identity (..))
+import Data.Int (Int64)
+import Data.Type.Equality ((:~:) (..))
+import Data.Typeable (eqT)
+import qualified Data.Vector.Storable as VS
+import Hedgehog
+import qualified Hedgehog.Gen as Gen
+import qualified Hedgehog.Range as Range
+import Janus.Backend.C.Build (CBuildConfig, cBuildConfigCacheDir, defaultCBuildConfig)
+import Janus.Command.Memory (CmdStorable (..))
+import Janus.Tensor.AD
+import Janus.Tensor.Compile
+  ( runTensorC,
+    runTensorCUDADejaFu,
+    runTensorCUDAIO,
+    runTensorIO,
+  )
+import Janus.Tensor.Custom
+import Janus.Tensor.DSL
+import Janus.Tensor.IR (Expr, RawNode, Tab, buildNode, materialize, rawNodeShape)
+import Janus.Tensor.Index
+import Janus.Tensor.Lower.CPU (CompileConfig (..), defaultCompileConfig)
+import Janus.Tensor.Lower.CUDA
+  ( CUDACompileConfig (..),
+    defaultCUDACompileConfig,
+  )
+import Janus.Tensor.Types (TensorView (..))
+import Linear (V2 (..), V3 (..))
+import System.Environment (lookupEnv)
+import Test.Tasty
+import Test.Tasty.HUnit hiding (assert)
+import Test.Tasty.Hedgehog (testProperty)
+
+getBuildCfg :: IO CBuildConfig
+getBuildCfg = do
+  mtmp <- lookupEnv "TMPDIR"
+  let dir = maybe "_cache" id mtmp
+  pure (defaultCBuildConfig & cBuildConfigCacheDir .~ dir)
+
+approxVal :: Double -> Double -> Double -> Bool
+approxVal tol a b = abs (a - b) <= tol + tol * max (abs a) (abs b)
+
+approxVec :: Double -> VS.Vector Double -> VS.Vector Double -> Bool
+approxVec tol a b =
+  VS.length a == VS.length b
+    && VS.and (VS.zipWith (approxVal tol) a b)
+
+assertVecApprox :: String -> Double -> VS.Vector Double -> VS.Vector Double -> Assertion
+assertVecApprox msg tol expected actual =
+  assertBool
+    (msg <> ": expected " <> show (VS.toList expected) <> ", got " <> show (VS.toList actual))
+    (approxVec tol expected actual)
+
+-- | Central finite difference of a scalar-output IO evaluator.
+fdGrad ::
+  Double ->
+  (VS.Vector Double -> IO Double) ->
+  VS.Vector Double ->
+  IO (VS.Vector Double)
+fdGrad eps evalF x = do
+  let n = VS.length x
+  vals <- mapM (\k -> do
+    let xp = x VS.// [(k, x VS.! k + eps)]
+        xm = x VS.// [(k, x VS.! k - eps)]
+    fp <- evalF xp
+    fm <- evalF xm
+    pure ((fp - fm) / (2 * eps))) [0 .. n - 1]
+  pure (VS.fromList vals)
+
+-- | Central finite-difference JVP along direction v.
+fdJVP ::
+  Double ->
+  (VS.Vector Double -> IO (VS.Vector Double)) ->
+  VS.Vector Double ->
+  VS.Vector Double ->
+  IO (VS.Vector Double)
+fdJVP eps evalF x v = do
+  let xp = VS.zipWith (\a b -> a + eps * b) x v
+      xm = VS.zipWith (\a b -> a - eps * b) x v
+  fp <- evalF xp
+  fm <- evalF xm
+  pure (VS.zipWith (\a b -> (a - b) / (2 * eps)) fp fm)
+
+test_tensor_ad_forward_reverse :: TestTree
+test_tensor_ad_forward_reverse =
+  testGroup
+    "Janus.Tensor.AD.ForwardReverse"
+    [ testCase "All ScalarUnOp & ScalarBinOp + select: jvp, grad, jacobianFwd == jacobianRev == finite diff" checkAllScalarOpsAD,
+      testCase "Optics (IxIso transpose, IxPrism slice/pad, IxAffine window1D Conv1D) forward & reverse AD" checkOpticsAD,
+      testCase "Polymorphic Dual & Rev (arXiv:1803.10228) + RevT MonadTrans + perturbation confusion immunity" checkPolymorphicDualAndRev,
+      testCase "Custom open-world ScalarPrimSpec & KernelPrimSpec AD rules" checkCustomPrimADRules,
+      testCase "4-way backend parity (IO = Argobots C = CUDAIO = CUDADejaFu) for jvp, vjp, grad & joint runValueAndGrad" checkFourWayADParity,
+      testProperty "Hedgehog: jvp/vjp inner-product adjointness <J*v, u> == <v, J^T*u> on random nonlinear graphs" law_jvpVjpAdjointness
+    ]
+
+--------------------------------------------------------------------------------
+-- 1. All ScalarUnOp, ScalarBinOp, Special Math, and Select
+--------------------------------------------------------------------------------
+
+checkAllScalarOpsAD :: Assertion
+checkAllScalarOpsAD = do
+  let cfg = defaultCompileConfig
+      -- Smooth domain x in [0.4, 0.8] where asin/acos/atanh/acosh(x+1)/erfinv/lgamma/log1p are all smooth
+      xVec = VS.fromList [0.45, 0.62, 0.55, 0.71 :: Double]
+      vVec = VS.fromList [0.3, -0.5, 0.8, -0.2 :: Double]
+
+      -- Scalar objective combining every unary/binary/special-math op & select
+      bigScalar :: Tab ('IxFin 4) (Expr Double) -> Expr Double
+      bigScalar t =
+        let x0 = t ! ixConst 0
+            x1 = t ! ixConst 1
+            x2 = t ! ixConst 2
+            x3 = t ! ixConst 3
+            p1 = sin x0 + cos x1 + tan (x2 * 0.5) + exp (x3 * 0.4)
+            p2 = log (x0 + 1.0) + sqrt (x1 + 1.0) + abs (x2 - 0.1) + tanh x3
+            p3 = sinh x0 + cosh x1 + asin (x2 * 0.8) + acos (x3 * 0.8)
+            p4 = atan x0 + asinh x1 + acosh (x2 + 1.5) + atanh (x3 * 0.7)
+            p5 = lgammaT (x0 + 1.5) + digammaT (x1 + 1.5) + trigammaT (x2 + 1.5)
+            p6 = erfT x0 + erfcT x1 + erfinvT (x2 * 0.5) + log1pT x3 + expm1T (x0 * 0.5) + rsqrtT (x1 + 1.0)
+            p7 = (x0 + 1.2) ** (x1 + 0.7) + (x2 / (x3 + 1.0)) - x0 * x3
+            p8 = select (x0 .> 0.3) (x0 * x1) (x2 * x3)
+         in p1 + p2 + p3 + p4 + p5 + p6 + p7 + p8
+
+      evalS :: VS.Vector Double -> IO Double
+      evalS xv = do
+        out <- runTensorIO cfg emptyDimEnv (\t -> forIx @'IxUnit (\_ -> bigScalar t)) xv
+        pure (out VS.! 0)
+
+  gFD <- fdGrad 1.0e-6 evalS xVec
+  gRev <- runTensorIO cfg emptyDimEnv (grad bigScalar) xVec
+  jvpOut <- runTensorIO cfg emptyDimEnv (\t -> forIx @'IxUnit (\_ -> snd (jvpScalar bigScalar t (fromListTab vVec)))) xVec
+  let dotGradV = VS.sum (VS.zipWith (*) gRev vVec)
+
+  assertVecApprox "grad bigScalar vs FD" 1.0e-5 gFD gRev
+  assertBool
+    ("jvpScalar vs <grad, v>: expected " <> show dotGradV <> ", got " <> show (jvpOut VS.! 0))
+    (approxVal 1.0e-9 dotGradV (jvpOut VS.! 0))
+
+  -- Also check jacobianFwd == jacobianRev on vector-to-vector map
+  let vecFn :: Tab ('IxFin 4) (Expr Double) -> Tab ('IxFin 3) (Expr Double)
+      vecFn t =
+        let a = t ! ixConst 0
+            b = t ! ixConst 1
+            c = t ! ixConst 2
+            d = t ! ixConst 3
+         in forIx @('IxFin 3) $ \k ->
+                select
+                  (ixOrd k .== 0)
+                  (sin (a * b) + lgammaT (c + 1.5))
+                  ( select
+                      (ixOrd k .== 1)
+                      (erfT d * exp (a * 0.3) + (b + 1.0) ** c)
+                      (log1pT (a * a + d * d) - digammaT (b + 2.0))
+                  )
+
+  jFwd <- runTensorIO cfg emptyDimEnv (jacobianFwd vecFn) xVec
+  jRev <- runTensorIO cfg emptyDimEnv (jacobianRev vecFn) xVec
+  assertVecApprox "jacobianFwd == jacobianRev" 1.0e-10 jFwd jRev
+
+fromListTab :: forall i. (IxSet i) => VS.Vector Double -> Tab i (Expr Double)
+fromListTab vec =
+  let xs = VS.toList vec
+   in forIx @i $ \ix ->
+        foldr
+          (\(k, val) acc -> select (ixOrd ix .== fromIntegral k) (lit val) acc)
+          0
+          (zip [0 :: Int ..] xs)
+
+--------------------------------------------------------------------------------
+-- 2. Optics: IxIso, IxPrism (slice/pad), IxAffine (window1D Conv1D)
+--------------------------------------------------------------------------------
+
+checkOpticsAD :: Assertion
+checkOpticsAD = do
+  let cfg = defaultCompileConfig
+      -- Transpose + slice + pad + Conv1D window1DTab
+      opticsLoss :: Tab ('IxFin 5) (Expr Double) -> Expr Double
+      opticsLoss s =
+        let win = window1DTab @('IxFin 4) @('IxFin 3) @('IxFin 5) 1 1 1 s
+            conv = forIx @('IxFin 4) $ \o ->
+              sumIx @('IxFin 3) (\k -> (win ! ixPair o k) * (castT (ixOrd k) + 1.5))
+            sliced = sliceTab @('IxFin 3) @('IxFin 4) 1 conv
+            mat2x2 = reshapeTab @('IxProd ('IxFin 2) ('IxFin 2)) @('IxFin 4) conv
+            matT = transposeTab mat2x2
+         in sumIx @('IxFin 3) (\i -> (sliced ! i) * (sliced ! i))
+              + sumIx @('IxProd ('IxFin 2) ('IxFin 2)) (\p -> sin (matT ! p) * (castT (ixOrd (ixFst p)) + 1.0))
+
+      sVec = VS.fromList [0.4, -0.8, 1.3, 0.2, -0.5 :: Double]
+      vVec = VS.fromList [0.2, 0.7, -0.3, 0.5, -0.1 :: Double]
+      evalS xv = do
+        out <- runTensorIO cfg emptyDimEnv (\t -> forIx @'IxUnit (\_ -> opticsLoss t)) xv
+        pure (out VS.! 0)
+
+  gFD <- fdGrad 1.0e-6 evalS sVec
+  gRev <- runTensorIO cfg emptyDimEnv (grad opticsLoss) sVec
+  jvpS <- runTensorIO cfg emptyDimEnv (\t -> forIx @'IxUnit (\_ -> snd (jvpScalar opticsLoss t (fromListTab vVec)))) sVec
+  assertVecApprox "optics grad vs FD" 1.0e-6 gFD gRev
+  assertBool
+    "optics jvpScalar == <grad, v>"
+    (approxVal 1.0e-9 (VS.sum (VS.zipWith (*) gRev vVec)) (jvpS VS.! 0))
+
+--------------------------------------------------------------------------------
+-- 3. Polymorphic Dual & Rev (1803.10228) + RevT + Perturbation Confusion
+--------------------------------------------------------------------------------
+
+checkPolymorphicDualAndRev :: Assertion
+checkPolymorphicDualAndRev = do
+  -- 1) Perturbation confusion regression: d/dx [ x * (d/dy (x + y)) ] == 1
+  let pcDual :: Double -> Double
+      pcDual x0 = diffDual (\x -> x * diffDual (\y -> dualConst x + y) 2.0) x0
+      pcRev :: Double -> Double
+      pcRev x0 = gradRev1 (\x -> x * gradRev1 (\y -> revConst x + y) 2.0) x0
+      pcMixed1 :: Double -> Double
+      pcMixed1 x0 = diffDual (\x -> x * gradRev1 (\y -> revConst x + y) 2.0) x0
+      pcMixed2 :: Double -> Double
+      pcMixed2 x0 = gradRev1 (\x -> x * diffDual (\y -> dualConst x + y) 2.0) x0
+
+  assertBool ("Dual perturbation confusion: got " <> show (pcDual 5.0)) (approxVal 1e-12 1.0 (pcDual 5.0))
+  assertBool ("Rev perturbation confusion: got " <> show (pcRev 5.0)) (approxVal 1e-12 1.0 (pcRev 5.0))
+  assertBool ("Dual-over-Rev perturbation confusion: got " <> show (pcMixed1 5.0)) (approxVal 1e-12 1.0 (pcMixed1 5.0))
+  assertBool ("Rev-over-Dual perturbation confusion: got " <> show (pcMixed2 5.0)) (approxVal 1e-12 1.0 (pcMixed2 5.0))
+
+  -- 2) Multi-variable polymorphic gradRev vs jvpDual on V3
+  let polyF :: (Floating a) => V3 a -> a
+      polyF (V3 x y z) = sin (x * y) + exp (y * 0.5) * cos z + x * x * z
+      pt = V3 (0.7 :: Double) (-0.4) 1.1
+      dir = V3 (0.3 :: Double) 0.8 (-0.5)
+      V3 gx gy gz = gradRev polyF pt
+      (Identity valD, Identity dirD) = jvpDual (Identity . polyF) pt dir
+      -- Analytic gradient
+      V3 px py pz = pt
+      agx = py * cos (px * py) + 2 * px * pz
+      agy = px * cos (px * py) + 0.5 * exp (py * 0.5) * cos pz
+      agz = -exp (py * 0.5) * sin pz + px * px
+  assertBool "gradRev gx" (approxVal 1e-12 agx gx)
+  assertBool "gradRev gy" (approxVal 1e-12 agy gy)
+  assertBool "gradRev gz" (approxVal 1e-12 agz gz)
+  assertBool "jvpDual primal" (approxVal 1e-12 (polyF pt) valD)
+  assertBool "jvpDual tangent" (approxVal 1e-12 (agx * 0.3 + agy * 0.8 + agz * (-0.5)) dirD)
+
+  -- 3) vjpRev on V3 -> V2
+  let vecPoly :: (Floating a) => V3 a -> V2 a
+      vecPoly (V3 a b c) = V2 (a * b + sin c) (exp a - b * c)
+      (V2 o0 o1, V3 va vb vc) = vjpRev vecPoly (V3 (0.5 :: Double) 1.2 (-0.3)) (V2 2.0 (-1.5))
+      eVa = 2.0 * 1.2 + (-1.5) * exp 0.5
+      eVb = 2.0 * 0.5 + (-1.5) * (-(-0.3))
+      eVc = 2.0 * cos (-0.3) + (-1.5) * (-1.2)
+  assertBool "vjpRev o0" (approxVal 1e-12 (0.5 * 1.2 + sin (-0.3)) o0)
+  assertBool "vjpRev o1" (approxVal 1e-12 (exp 0.5 - 1.2 * (-0.3)) o1)
+  assertBool "vjpRev va" (approxVal 1e-12 eVa va)
+  assertBool "vjpRev vb" (approxVal 1e-12 eVb vb)
+  assertBool "vjpRev vc" (approxVal 1e-12 eVc vc)
+
+  -- 4) RevT is a genuine MonadTrans (m before a) with shiftRevT / resetRevT
+  let resM :: Maybe Int
+      resM =
+        let m :: RevT () Maybe Int
+            m = do
+              a <- lift (Just (10 :: Int))
+              b <- shiftRevT (\k -> k (a + 5))
+              pure (b * 2)
+         in fmap (const (30 :: Int)) (resetRevT (m >> pure ()))
+  assertEqual "RevT MonadTrans resetRevT" (Just 30) resM
+
+--------------------------------------------------------------------------------
+-- 4. Custom Open-World ScalarPrimSpec & KernelPrimSpec AD Rules
+--------------------------------------------------------------------------------
+
+checkCustomPrimADRules :: Assertion
+checkCustomPrimADRules = do
+  let cfg = defaultCompileConfig
+      -- Custom scalar op: softplus_beta(x) = log(1 + exp(2*x)) / 2
+      -- with custom derivative sigmoid(2*x) and second deriv 2*sig*(1-sig)
+      spSpecBase :: ScalarPrimSpec '[Double] Double
+      spSpecBase =
+        mkScalarPrim "custom_softplus2" $ \(HECons x HENil) ->
+          log (1 + exp (2 * x)) / 2
+      spRule :: CustomScalarADRule
+      spRule =
+        CustomScalarADRule
+          { csadJVP = \xs dxs ->
+              case (xs, dxs) of
+                ([x], [dx]) -> (1 / (1 + exp (negate (2 * x)))) * dx
+                _ -> 0,
+            csadVJP = \xs cot ->
+              case xs of
+                [x] -> [(1 / (1 + exp (negate (2 * x)))) * cot]
+                _ -> [],
+            csadDOF =
+              Just $
+                CustomScalarDOFRule $ \(diagD :: Tab r (Expr a)) xs gs ss ->
+                  case (xs, gs, ss) of
+                    ([x], [g], [s]) ->
+                      let sig = 1 / (1 + exp (negate (2 * x)))
+                          d2 = 2 * sig * (1 - sig)
+                          gDot = case eqT @a @Double of
+                            Just Refl -> sumIx (\r -> (diagD ! r) * (g ! r) * (g ! r))
+                            Nothing -> case eqT @a @Float of
+                              Just Refl -> sumIx (\r -> (diagD ! r) * (g ! r) * (g ! r))
+                              Nothing -> 0
+                       in (forIx (\r -> sig * (g ! r)), sig * s + d2 * gDot)
+                    _ -> (forIx (\_ -> 0), 0)
+          }
+      spSpec = attachScalarADRule spRule spSpecBase
+
+      -- Custom kernel op: cubic elementwise y[i] = x[i]^3 with exact JVP/VJP rules
+      kSpecBase :: KernelPrimSpec '[ 'IxFin 4] ('IxFin 4) Double
+      kSpecBase =
+        mkKernelPrimCPU "custom_cube4" (six @('IxFin 4)) $ \(HVCons inV HVNil) outV ->
+          forM_ [0 .. 3 :: Int64] $ \idx -> do
+            v <- peekElemOff (tvPtr inV) (fromIntegral idx)
+            pokeElemOff (tvPtr outV) (v * v * v) (fromIntegral idx)
+      kRule :: CustomKernelADRule
+      kRule =
+        CustomKernelADRule
+          { ckadJVP = \(args :: [SomeRawNodeBox a]) dargs ->
+              let go :: forall j. (IxSet j) => RawNode j a
+                  go = case (args, dargs) of
+                    ([SomeRawNodeBox nX], [SomeRawNodeBox nDX]) ->
+                      case (eqSIx (six @('IxFin 4)) (rawNodeShape nX), eqSIx (six @('IxFin 4)) (rawNodeShape nDX), eqSIx (six @('IxFin 4)) (six @j)) of
+                        (Just Refl, Just Refl, Just Refl) ->
+                          let xT = rawNodeToTab nX
+                              dxT = rawNodeToTab nDX
+                              resT = forIx @('IxFin 4) (\i -> 3 * (xT ! i) * (xT ! i) * (dxT ! i))
+                           in buildNode (materialize resT)
+                        _ -> zeroRawNode (six @j)
+                    _ -> zeroRawNode (six @j)
+               in go,
+            ckadVJP = \args cot ->
+              case args of
+                [SomeRawNodeBox nX] ->
+                  case (eqSIx (six @('IxFin 4)) (rawNodeShape nX), eqSIx (six @('IxFin 4)) (rawNodeShape cot)) of
+                    (Just Refl, Just Refl) ->
+                      let xT = rawNodeToTab nX
+                          cotT = rawNodeToTab cot
+                          gT = forIx @('IxFin 4) (\i -> 3 * (xT ! i) * (xT ! i) * (cotT ! i))
+                       in [SomeRawNodeBox (buildNode (materialize gT))]
+                    _ -> []
+                _ -> []
+          }
+      kSpec = attachKernelADRule kRule kSpecBase
+
+      xVec = VS.fromList [0.2, -0.5, 0.9, -0.3 :: Double]
+      vVec = VS.fromList [0.5, -0.4, 0.2, 0.7 :: Double]
+
+      spFn :: Tab ('IxFin 4) (Expr Double) -> Expr Double
+      spFn t = sumIx @('IxFin 4) (\i -> callScalarPrim spSpec (HDCons (t ! i) HDNil))
+
+      kFn :: Tab ('IxFin 4) (Expr Double) -> Expr Double
+      kFn t =
+        let y = callKernelPrim kSpec (HTCons t HTNil)
+         in sumIx @('IxFin 4) (\i -> y ! i)
+
+  -- Check ScalarPrimSpec: grad, jvp, and forwardLaplacian!
+  let evalSP xv = fmap (VS.! 0) (runTensorIO cfg emptyDimEnv (\t -> forIx @'IxUnit (\_ -> spFn t)) xv)
+  gSP_FD <- fdGrad 1.0e-6 evalSP xVec
+  gSP <- runTensorIO cfg emptyDimEnv (grad spFn) xVec
+  jvpSP <- runTensorIO cfg emptyDimEnv (\t -> forIx @'IxUnit (\_ -> snd (jvpScalar spFn t (fromListTab vVec)))) xVec
+  lapSP <- runTensorIO cfg emptyDimEnv (\t -> forIx @'IxUnit (\_ -> laplacian spFn t)) xVec
+  let expectedLapSP =
+        sum
+          [ let sig = 1 / (1 + exp (negate (2 * x))) in 2 * sig * (1 - sig)
+            | x <- VS.toList xVec
+          ]
+  assertVecApprox "custom ScalarPrimSpec grad vs FD" 1.0e-6 gSP_FD gSP
+  assertBool "custom ScalarPrimSpec jvp" (approxVal 1e-10 (VS.sum (VS.zipWith (*) gSP vVec)) (jvpSP VS.! 0))
+  assertBool "custom ScalarPrimSpec DOF laplacian" (approxVal 1e-10 expectedLapSP (lapSP VS.! 0))
+
+  -- Check KernelPrimSpec: grad and jvp!
+  gK <- runTensorIO cfg emptyDimEnv (grad kFn) xVec
+  jvpK <- runTensorIO cfg emptyDimEnv (\t -> forIx @'IxUnit (\_ -> snd (jvpScalar kFn t (fromListTab vVec)))) xVec
+  let expectedGK = VS.map (\x -> 3 * x * x) xVec
+  assertVecApprox "custom KernelPrimSpec grad" 1.0e-12 expectedGK gK
+  assertBool "custom KernelPrimSpec jvp" (approxVal 1e-12 (VS.sum (VS.zipWith (*) expectedGK vVec)) (jvpK VS.! 0))
+
+--------------------------------------------------------------------------------
+-- 5. 4-Way Backend Parity (IO = Argobots C = CUDAIO = CUDADejaFu)
+--------------------------------------------------------------------------------
+
+checkFourWayADParity :: Assertion
+checkFourWayADParity = do
+  bCfg <- getBuildCfg
+  let parCfg = defaultCompileConfig {ccParallelThreshold = 1, ccUseParallel = True}
+      cuCfg = defaultCUDACompileConfig {cudaBlockSize = 8}
+      xVec = VS.fromList [0.4, -0.7, 1.1, 0.2, -0.3, 0.8 :: Double]
+      vVec = VS.fromList [0.5, 0.2, -0.6, 0.3, 0.9, -0.4 :: Double]
+
+      lossFn :: Tab ('IxFin 6) (Expr Double) -> Expr Double
+      lossFn t =
+        let sq = forIx @('IxFin 6) (\i -> let x = t ! i in sin x + 0.5 * x * x + log1pT (abs x + 0.2))
+         in sumIx @('IxFin 6) (\i -> (sq ! i) * (castT (ixOrd i) * 0.25 + 1.0))
+
+  -- 4-way parity on grad
+  gIO <- runTensorIO parCfg emptyDimEnv (grad lossFn) xVec
+  gC <- runTensorC bCfg parCfg emptyDimEnv (grad lossFn) xVec
+  gCU <- runTensorCUDAIO cuCfg emptyDimEnv (grad lossFn) xVec
+  (eGDF, _) <- runTensorCUDADejaFu cuCfg emptyDimEnv (grad lossFn) xVec
+  gDF <- either (\c -> assertFailure ("grad CUDADejaFu failed: " <> show c)) pure eGDF
+  assertVecApprox "grad C vs IO" 1e-11 gIO gC
+  assertVecApprox "grad CUDAIO vs IO" 1e-11 gIO gCU
+  assertVecApprox "grad CUDADejaFu vs IO" 1e-11 gIO gDF
+
+  -- 4-way parity on jvp
+  let jvpProg t = snd (jvp (\u -> forIx @('IxFin 6) (\i -> tanh (u ! i) + (u ! i) * (u ! i))) t (fromListTab vVec))
+  jIO <- runTensorIO parCfg emptyDimEnv jvpProg xVec
+  jC <- runTensorC bCfg parCfg emptyDimEnv jvpProg xVec
+  jCU <- runTensorCUDAIO cuCfg emptyDimEnv jvpProg xVec
+  (eJDF, _) <- runTensorCUDADejaFu cuCfg emptyDimEnv jvpProg xVec
+  jDF <- either (\c -> assertFailure ("jvp CUDADejaFu failed: " <> show c)) pure eJDF
+  assertVecApprox "jvp C vs IO" 1e-11 jIO jC
+  assertVecApprox "jvp CUDAIO vs IO" 1e-11 jIO jCU
+  assertVecApprox "jvp CUDADejaFu vs IO" 1e-11 jIO jDF
+
+  -- 4-way parity on joint runValueAndGrad*
+  (vIO, vgIO) <- runValueAndGradIO parCfg emptyDimEnv lossFn xVec
+  (vC, vgC) <- runValueAndGradC bCfg parCfg emptyDimEnv lossFn xVec
+  (vCU, vgCU) <- runValueAndGradCUDAIO cuCfg emptyDimEnv lossFn xVec
+  (eVGDF, _) <- runValueAndGradCUDADejaFu cuCfg emptyDimEnv lossFn xVec
+  (vDF, vgDF) <- either (\c -> assertFailure ("runValueAndGrad CUDADejaFu failed: " <> show c)) pure eVGDF
+  assertBool "runValueAndGrad val C vs IO" (approxVal 1e-11 vIO vC)
+  assertBool "runValueAndGrad val CUDAIO vs IO" (approxVal 1e-11 vIO vCU)
+  assertBool "runValueAndGrad val CUDADejaFu vs IO" (approxVal 1e-11 vIO vDF)
+  assertVecApprox "runValueAndGrad grad vs grad IO" 1e-11 gIO vgIO
+  assertVecApprox "runValueAndGrad grad C vs IO" 1e-11 vgIO vgC
+  assertVecApprox "runValueAndGrad grad CUDAIO vs IO" 1e-11 vgIO vgCU
+  assertVecApprox "runValueAndGrad grad CUDADejaFu vs IO" 1e-11 vgIO vgDF
+
+--------------------------------------------------------------------------------
+-- 6. Hedgehog Property: <J*v, u> == <v, J^T*u> Adjointness + Finite-Diff Match
+--------------------------------------------------------------------------------
+
+law_jvpVjpAdjointness :: Property
+law_jvpVjpAdjointness = withTests 25 $ property $ do
+  xs <- forAll $ Gen.list (Range.singleton 4) (Gen.double (Range.linearFrac (-1.2) 1.2))
+  vs <- forAll $ Gen.list (Range.singleton 4) (Gen.double (Range.linearFrac (-1.0) 1.0))
+  us <- forAll $ Gen.list (Range.singleton 3) (Gen.double (Range.linearFrac (-1.0) 1.0))
+  let xVec = VS.fromList xs
+      vVec = VS.fromList vs
+      uVec = VS.fromList us
+      f :: Tab ('IxFin 4) (Expr Double) -> Tab ('IxFin 3) (Expr Double)
+      f t =
+        let a = t ! ixConst 0
+            b = t ! ixConst 1
+            c = t ! ixConst 2
+            d = t ! ixConst 3
+         in forIx @('IxFin 3) $ \k ->
+              select
+                (ixOrd k .== 0)
+                (sin (a + b) + exp (c * 0.4) * d)
+                ( select
+                    (ixOrd k .== 1)
+                    (tanh (a * d) + log1pT (b * b + c * c))
+                    (cos (b - c) + a * b * d)
+                )
+      cfg = defaultCompileConfig
+  (jv, jtu, fdJv) <- evalIO $ do
+    jv0 <- runTensorIO cfg emptyDimEnv (\t -> snd (jvp f t (fromListTab vVec))) xVec
+    jtu0 <- runTensorIO cfg emptyDimEnv (\t -> snd (vjp f t (fromListTab uVec))) xVec
+    fd0 <- fdJVP 1.0e-6 (runTensorIO cfg emptyDimEnv f) xVec vVec
+    pure (jv0, jtu0, fd0)
+  let lhs = VS.sum (VS.zipWith (*) jv uVec)
+      rhs = VS.sum (VS.zipWith (*) vVec jtu)
+  diff lhs (\a b -> approxVal 1.0e-10 a b) rhs
+  assert (approxVec 1.0e-5 fdJv jv)

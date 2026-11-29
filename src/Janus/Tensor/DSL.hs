@@ -36,6 +36,7 @@ module Janus.Tensor.DSL
     lgammaT,
     digammaT,
     trigammaT,
+    tetragammaT,
     erfT,
     erfcT,
     erfinvT,
@@ -89,9 +90,13 @@ module Janus.Tensor.DSL
     scatterM,
     scatterAdd,
 
-    -- * Sequential & Parallel Associative Scans
+    -- * Sequential & Parallel Associative / Kogge-Stone Scans
     scanIx,
     assocScanIx,
+    koggeStoneScan,
+    koggeStoneAccum,
+    koggeStoneScanPoly,
+    koggeStoneAffineScan,
 
     -- * Open-World Backdoor Primitives & Metadata Annotations
     HExprsDSL (..),
@@ -133,6 +138,7 @@ import Janus.Tensor.IR
     ScalarUnOp (..),
     TNode (..),
     Tab (..),
+    buildNode,
     fromNode,
     materialize,
     mkAnnotateExpr,
@@ -170,6 +176,7 @@ import Janus.Tensor.Index
     ixStride,
     ixSwap,
     ixWindow1D,
+    sixStaticSize,
   )
 import Janus.Tensor.Types (PrimAttrMap)
 
@@ -195,6 +202,45 @@ erfinvT (Expr f) = Expr (mkUnOp UErfInv . f)
 log1pT (Expr f) = Expr (mkUnOp ULog1p . f)
 expm1T (Expr f) = Expr (mkUnOp UExpm1 . f)
 rsqrtT (Expr f) = Expr (mkUnOp URsqrt . f)
+
+-- | Branch-free unrolled recurrence + Bernoulli asymptotic series for the
+-- tetragamma function @psi_2(x) = d/dx trigamma(x)@ for @x > 0@ (accurate to
+-- @< 1e-13@ in Double across all Janus CPU and CUDA backends).
+tetragammaT ::
+  (TensorScalar a, Floating a, Ord a, Show a) =>
+  Expr a ->
+  Expr a
+tetragammaT x0 =
+  -- O(8) linear-AST shift (zero exponential select nesting):
+  -- For k = 0..7, x_k = x0 + k is shifted whenever x_k < 8.
+  let ks = [0 .. 7 :: Int]
+      shifts = [select ((x0 + lit (fromIntegral k)) .< 8) 1 0 | k <- ks]
+      x = x0 + foldl (+) 0 shifts
+      acc =
+        foldl
+          (+)
+          0
+          [ let xk = x0 + lit (fromIntegral k)
+             in select (xk .< 8) (negate 2 / (xk * xk * xk)) 0
+            | k <- ks
+          ]
+      invX = 1 / x
+      invX2 = invX * invX
+      invX3 = invX2 * invX
+      invX4 = invX2 * invX2
+   in acc
+        - invX2
+        - invX3
+        - invX4
+          * ( (1 / 2)
+                - invX2
+                  * ( (1 / 6)
+                        - invX2
+                          * ( (1 / 6)
+                                - invX2 * ((3 / 10) - invX2 * (5 / 6))
+                            )
+                    )
+            )
 
 trueT, falseT :: Expr Bool
 trueT = lit True
@@ -442,8 +488,8 @@ scanIx initE xs stepFn = fromNode $ TNode $ \lvl ->
    in mkScan sh (unExpr initE lvl) (unTNode (materialize xs) lvl) cVar xVar stepBody
 
 -- | Work-efficient parallel associative inclusive prefix scan over any
--- open-world 'TensorMonoid' (Blelloch tree scan on GPU, 3-phase Argobots
--- parallel scan on CPU).
+-- open-world 'TensorMonoid' (parallel Kogge-Stone on GPU & Argobots CPU, with
+-- selectable serial fallback via 'CompileConfig').
 assocScanIx ::
   forall op i a.
   (IxSet i, TensorMonoid op a) =>
@@ -452,6 +498,103 @@ assocScanIx ::
   Tab i (Expr a)
 assocScanIx _ xs = fromNode $ TNode $ \lvl ->
   mkAssocScan (someMonoid @op @a) (six @i) (unTNode (materialize xs) lvl)
+
+-- | Parallel Kogge-Stone associative inclusive prefix scan over any open-world
+-- 'TensorMonoid' (alias for 'assocScanIx', lowered via double-buffered parallel
+-- Kogge-Stone on Argobots CPU and single-/multi-block Kogge-Stone on CUDA).
+koggeStoneScan ::
+  forall op i a.
+  (IxSet i, TensorMonoid op a) =>
+  Proxy op ->
+  Tab i (Expr a) ->
+  Tab i (Expr a)
+koggeStoneScan = assocScanIx
+
+-- | Parallel Kogge-Stone monoid accumulation: runs 'koggeStoneScan' over @op@
+-- and returns the final accumulated scalar element.
+koggeStoneAccum ::
+  forall op i a.
+  (IxSet i, TensorMonoid op a) =>
+  Proxy op ->
+  Tab i (Expr a) ->
+  Expr a
+koggeStoneAccum p xs =
+  let scanned = koggeStoneScan p xs
+      n = ixSizeExpr (six @i)
+      lastIx = ixFromOrd @i (select (n .> 0) (n - 1) 0)
+   in scanned ! lastIx
+
+-- | Purely polymorphic @ceil(log2 n)@-stage Kogge-Stone parallel prefix
+-- network over ANY associative binary operator @combine@ on a statically-sized
+-- 'Tab'. Preserves left-to-right order for non-commutative monoids (such as
+-- affine SSM/Mamba recurrences) and composes directly with polymorphic AD
+-- numbers ('Dual', 'Rev', 'DOFJet').
+koggeStoneScanPoly ::
+  forall i a.
+  (IxSet i) =>
+  -- | Per-stage sharing barrier (e.g. 'letTab' for @Expr@ tables, or @id@).
+  (Tab i a -> Tab i a) ->
+  -- | Associative combine @(left <> right)@.
+  (a -> a -> a) ->
+  -- | Conditional element selector @sel cond thenVal elseVal@.
+  (Expr Bool -> a -> a -> a) ->
+  Tab i a ->
+  Tab i a
+koggeStoneScanPoly share combine sel xs0 =
+  case sixStaticSize (six @i) of
+    Just n ->
+      let offsets = takeWhile (< n) (iterate (* 2) (1 :: Int))
+       in foldl step (share xs0) offsets
+    Nothing ->
+      error "Janus.Tensor.DSL.koggeStoneScanPoly: requires statically-sized IxSet; use koggeStoneScan for IxDyn"
+  where
+    step cur d =
+      share $
+        forIx @i $ \ix ->
+          let o = ixOrd ix
+              dE = lit (fromIntegral d :: Int64)
+              hasPrev = o .>= dE
+              prevIx = ixFromOrd @i (select hasPrev (o - dE) 0)
+           in sel hasPrev (combine (cur ! prevIx) (cur ! ix)) (cur ! ix)
+
+-- | Parallel @O(log n)@-depth Kogge-Stone affine recurrence scan computing
+-- @h[t] = a[t] * h[t-1] + b[t]@ with @h[-1] = 0@ (the non-commutative
+-- 'AffineOp' monoid for linear RNNs / SSMs / Mamba).
+koggeStoneAffineScan ::
+  forall i a.
+  (IxSet i, TensorScalar a, Num a, Show a) =>
+  Tab i (Expr a) ->
+  Tab i (Expr a) ->
+  Tab i (Expr a)
+koggeStoneAffineScan as0 bs0 =
+  let shareClosed t =
+        let raw = buildNode (materialize t)
+         in fromNode (TNode (\_ -> raw))
+      sharePair (aT, bT) = (shareClosed aT, shareClosed bT)
+      -- Order-preserving composition of affine maps:
+      -- first apply (a1, b1), then (a2, b2): x -> a2 * (a1 * x + b1) + b2
+      step (aCur, bCur) d =
+        sharePair
+          ( forIx @i $ \ix ->
+              let o = ixOrd ix
+                  dE = lit (fromIntegral d :: Int64)
+                  hasPrev = o .>= dE
+                  prevIx = ixFromOrd @i (select hasPrev (o - dE) 0)
+               in select hasPrev ((aCur ! ix) * (aCur ! prevIx)) (aCur ! ix),
+            forIx @i $ \ix ->
+              let o = ixOrd ix
+                  dE = lit (fromIntegral d :: Int64)
+                  hasPrev = o .>= dE
+                  prevIx = ixFromOrd @i (select hasPrev (o - dE) 0)
+               in select hasPrev ((aCur ! ix) * (bCur ! prevIx) + (bCur ! ix)) (bCur ! ix)
+          )
+   in case sixStaticSize (six @i) of
+        Just n ->
+          let offsets = takeWhile (< n) (iterate (* 2) (1 :: Int))
+              (_, bFinal) = foldl step (sharePair (as0, bs0)) offsets
+           in bFinal
+        Nothing ->
+          error "Janus.Tensor.DSL.koggeStoneAffineScan: requires statically-sized IxSet"
 
 --------------------------------------------------------------------------------
 -- 8. Open-World Backdoor Primitives & Metadata Annotations

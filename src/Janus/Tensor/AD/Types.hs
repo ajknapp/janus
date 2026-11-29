@@ -1,0 +1,850 @@
+{-# LANGUAGE AllowAmbiguousTypes #-}
+{-# LANGUAGE ConstraintKinds #-}
+{-# LANGUAGE DataKinds #-}
+{-# LANGUAGE DerivingStrategies #-}
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE GADTs #-}
+{-# LANGUAGE KindSignatures #-}
+{-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE MultiParamTypeClasses #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TypeApplications #-}
+{-# LANGUAGE TypeFamilies #-}
+{-# LANGUAGE TypeOperators #-}
+{-# LANGUAGE UndecidableInstances #-}
+{-# OPTIONS_GHC -Wno-orphans #-}
+
+-- | Core AD configuration, 'ADScalar' special-math class, verified first- and
+-- second-order scalar derivative tables, 'PrimAttrMap' extension hooks
+-- (checkpointing & custom primitive JVP/VJP/DOF rules), and typed IR helpers
+-- shared by Forward, Reverse, Forward-Laplacian (DOF), and Inverse Accumulation
+-- AD modes.
+module Janus.Tensor.AD.Types
+  ( -- * AD Configuration
+    ADConfig (..),
+    defaultADConfig,
+
+    -- * Differentiable Scalar Class (`ADScalar`)
+    ADScalar (..),
+    pentagammaT,
+
+    -- * Verified First- and Second-Order Scalar Derivative Tables
+    unOpDeriv1,
+    unOpDeriv2,
+    binOpDeriv1,
+    binOpDeriv2,
+    scalarUnOp1,
+    scalarUnOp2,
+    scalarBinOp1,
+    scalarBinOp2,
+
+    -- * Open-World `PrimAttrMap` AD Extension Hooks
+    CheckpointAttr (..),
+    CustomScalarDOFRule (..),
+    CustomScalarADRule (..),
+    CustomKernelADRule (..),
+    checkpointAttrKey,
+    scalarADRuleKey,
+    kernelADRuleKey,
+    attachScalarADRule,
+    attachKernelADRule,
+
+    -- * Typed Singleton & IR Helpers
+    SomeRawNodeBox (..),
+    RawNodeDyn (..),
+    withIxSet,
+    isFloatScalar,
+    withFloatScalar,
+    zeroRawExpr,
+    oneRawExpr,
+    zeroRawNode,
+    addRawExpr,
+    subRawExpr,
+    mulRawExpr,
+    addRawNode,
+    scaleRawNode,
+    isZeroRawExpr,
+    isOneRawExpr,
+    isZeroRawNode,
+    maxVarInExpr,
+    maxVarInNode,
+    maxVarInIx,
+    rawExprToExpr,
+    rawNodeToTab,
+    tabToRawNode,
+  )
+where
+
+import Data.Functor.Identity (Identity (..))
+import Data.Int (Int64)
+import Data.Type.Equality ((:~:) (..))
+import Data.Typeable (eqT)
+import Janus.Expression.SpecialMath (ExpSpecialMath (..))
+import Janus.Tensor.Algebra (TensorScalar)
+import Janus.Tensor.Custom (KernelPrimSpec (..), ScalarPrimSpec (..))
+import Janus.Tensor.DSL
+  ( digammaT,
+    erfT,
+    erfcT,
+    erfinvT,
+    expm1T,
+    lgammaT,
+    lit,
+    log1pT,
+    rsqrtT,
+    select,
+    tetragammaT,
+    trigammaT,
+    (.<),
+    (.<=),
+    (.==),
+    (.||),
+  )
+import Janus.Tensor.IR
+  ( AccumProgram (..),
+    AccumStmt (..),
+    Expr (..),
+    HExprArgs (..),
+    IxExpr (..),
+    RawExpr (..),
+    RawNode (..),
+    STProgram (..),
+    STStmt (..),
+    ScalarBinOp (..),
+    ScalarUnOp (..),
+    TNode (..),
+    Tab (..),
+    fromNode,
+    liftRawExpr,
+    liftRawNode,
+    materialize,
+    mkBinOp,
+    mkFor,
+    mkIndex,
+    mkLit,
+    rawNodeShape,
+  )
+import Janus.Tensor.Index (IxSet (..), SIx (..))
+import Janus.Tensor.Types
+  ( PrimAttrKey,
+    PrimAttrOf,
+    insertPrimAttr,
+    primAttrKey,
+  )
+
+--------------------------------------------------------------------------------
+-- 1. AD Configuration
+--------------------------------------------------------------------------------
+
+data ADConfig = ADConfig
+  { -- | Maximum trip count recorded for data-dependent 'STWhile' loops in
+    -- reverse-mode 'TensorST' differentiation (keeps static stack scratchpads
+    -- zero-allocation in C/CUDA).
+    adMaxWhileIters :: !Int,
+    -- | Optional default segment stride @B@ for checkpointed 'NScan' reverse
+    -- passes (@Nothing@ saves full scan carry sequence; @Just b@ saves every
+    -- @b@-th carry and recomputes segments).
+    adScanCheckpointStride :: !(Maybe Int),
+    -- | Maximum active variable swell dimension @d_max@ allowed for exact
+    -- affine-preimage / Schur-complement elimination in Inverse Accumulation
+    -- Mode ('Janus.Tensor.AD.Inverse').
+    adInverseMaxSwell :: !Int,
+    -- | Numerical pivot threshold for Schur-complement elimination in Inverse
+    -- Accumulation Mode.
+    adInversePivotEps :: !Double
+  }
+  deriving stock (Eq, Ord, Show)
+
+defaultADConfig :: ADConfig
+defaultADConfig =
+  ADConfig
+    { adMaxWhileIters = 256,
+      adScanCheckpointStride = Nothing,
+      adInverseMaxSwell = 64,
+      adInversePivotEps = 1.0e-12
+    }
+
+--------------------------------------------------------------------------------
+-- 2. Differentiable Scalar Class (`ADScalar`) & `pentagammaT`
+--------------------------------------------------------------------------------
+
+-- | Special mathematical functions closed under arbitrary-order differentiation,
+-- implemented for host scalars ('Double', 'Float'), staged 'Expr's, and all
+-- polymorphic AD wrappers ('Dual', 'Rev', 'DOFJet').
+class (Floating a) => ADScalar a where
+  adLGamma :: a -> a
+  adDigamma :: a -> a
+  adTrigamma :: a -> a
+  adTetragamma :: a -> a
+  adPentagamma :: a -> a
+  adErf :: a -> a
+  adErfc :: a -> a
+  adErfInv :: a -> a
+  adLog1p :: a -> a
+  adExpm1 :: a -> a
+  adRsqrt :: a -> a
+  adRsqrt x = 1 / sqrt x
+
+-- | Embedded branch-free recurrence + Bernoulli asymptotic series for the
+-- pentagamma function @psi_3(x) = d/dx tetragamma(x)@ for @x > 0@
+-- (satisfies @psi_3(x) = psi_3(x+1) + 6/x^4@).
+pentagammaT ::
+  (TensorScalar a, Floating a, Ord a, Show a) =>
+  Expr a ->
+  Expr a
+pentagammaT x0 =
+  let ks = [0 .. 7 :: Int]
+      shifts = [select ((x0 + lit (fromIntegral k)) .< 8) 1 0 | k <- ks]
+      x = x0 + foldl (+) 0 shifts
+      acc =
+        foldl
+          (+)
+          0
+          [ let xk = x0 + lit (fromIntegral k)
+             in select (xk .< 8) (6 / (xk * xk * xk * xk)) 0
+            | k <- ks
+          ]
+      invX = 1 / x
+      invX2 = invX * invX
+      invX3 = invX2 * invX
+      invX4 = invX2 * invX2
+      invX5 = invX4 * invX
+   in acc
+        + 2 * invX3
+        + 3 * invX4
+        + invX5
+          * ( 2
+                - invX2
+                  * ( 1
+                        - invX2
+                          * ( (4 / 3)
+                                - invX2 * (3 - invX2 * 10)
+                            )
+                    )
+            )
+
+tetragammaHost :: (Floating a, Ord a) => a -> a
+tetragammaHost x0 = go (8 :: Int) x0 0
+  where
+    go 0 x acc =
+      let invX = 1 / x
+          invX2 = invX * invX
+          invX3 = invX2 * invX
+          invX4 = invX2 * invX2
+       in acc
+            - invX2
+            - invX3
+            - invX4
+              * ( (1 / 2)
+                    - invX2
+                      * ( (1 / 6)
+                            - invX2
+                              * ( (1 / 6)
+                                    - invX2 * ((3 / 10) - invX2 * (5 / 6))
+                                )
+                        )
+                )
+    go k x acc
+      | x < 8 = go (k - 1) (x + 1) (acc - 2 / (x * x * x))
+      | otherwise = go (k - 1) x acc
+
+pentagammaHost :: (Floating a, Ord a) => a -> a
+pentagammaHost x0 = go (8 :: Int) x0 0
+  where
+    go 0 x acc =
+      let invX = 1 / x
+          invX2 = invX * invX
+          invX3 = invX2 * invX
+          invX4 = invX2 * invX2
+          invX5 = invX4 * invX
+       in acc
+            + 2 * invX3
+            + 3 * invX4
+            + invX5 * (2 - invX2 * (1 - invX2 * ((4 / 3) - invX2 * (3 - invX2 * 10))))
+    go k x acc
+      | x < 8 = go (k - 1) (x + 1) (acc + 6 / (x * x * x * x))
+      | otherwise = go (k - 1) x acc
+
+instance ADScalar Double where
+  adLGamma = runIdentity . lgammaE . Identity
+  adDigamma = runIdentity . digammaE . Identity
+  adTrigamma = runIdentity . trigammaE . Identity
+  adTetragamma = tetragammaHost
+  adPentagamma = pentagammaHost
+  adErf = runIdentity . erfE . Identity
+  adErfc = runIdentity . erfcE . Identity
+  adErfInv = runIdentity . erfinvE . Identity
+  adLog1p = runIdentity . log1pE . Identity
+  adExpm1 = runIdentity . expm1E . Identity
+  adRsqrt = runIdentity . rsqrtE . Identity
+
+instance ADScalar Float where
+  adLGamma = runIdentity . lgammaE . Identity
+  adDigamma = runIdentity . digammaE . Identity
+  adTrigamma = runIdentity . trigammaE . Identity
+  adTetragamma = tetragammaHost
+  adPentagamma = pentagammaHost
+  adErf = runIdentity . erfE . Identity
+  adErfc = runIdentity . erfcE . Identity
+  adErfInv = runIdentity . erfinvE . Identity
+  adLog1p = runIdentity . log1pE . Identity
+  adExpm1 = runIdentity . expm1E . Identity
+  adRsqrt = runIdentity . rsqrtE . Identity
+
+instance ADScalar (Expr Double) where
+  adLGamma = lgammaT
+  adDigamma = digammaT
+  adTrigamma = trigammaT
+  adTetragamma = tetragammaT
+  adPentagamma = pentagammaT
+  adErf = erfT
+  adErfc = erfcT
+  adErfInv = erfinvT
+  adLog1p = log1pT
+  adExpm1 = expm1T
+  adRsqrt = rsqrtT
+
+instance ADScalar (Expr Float) where
+  adLGamma = lgammaT
+  adDigamma = digammaT
+  adTrigamma = trigammaT
+  adTetragamma = tetragammaT
+  adPentagamma = pentagammaT
+  adErf = erfT
+  adErfc = erfcT
+  adErfInv = erfinvT
+  adLog1p = log1pT
+  adExpm1 = expm1T
+  adRsqrt = rsqrtT
+
+--------------------------------------------------------------------------------
+-- 3. Verified First- and Second-Order Scalar Derivative Tables
+--------------------------------------------------------------------------------
+
+-- | First derivative @f'(x)@ for any 'ScalarUnOp' at staged primal @x@.
+unOpDeriv1 ::
+  forall a.
+  (TensorScalar a, Floating a, Ord a, Show a) =>
+  ScalarUnOp a ->
+  Expr a ->
+  Expr a
+unOpDeriv1 op x = case op of
+  UNeg -> negate 1
+  UAbs -> signum x
+  USignum -> 0
+  URecip -> negate (1 / (x * x))
+  UExp -> exp x
+  ULog -> 1 / x
+  USqrt -> 0.5 / sqrt x
+  USin -> cos x
+  UCos -> negate (sin x)
+  UTan ->
+    let t = tan x
+     in 1 + t * t
+  UAsin -> rsqrtT (1 - x * x)
+  UAcos -> negate (rsqrtT (1 - x * x))
+  UAtan -> 1 / (1 + x * x)
+  USinh -> cosh x
+  UCosh -> sinh x
+  UTanh ->
+    let t = tanh x
+     in 1 - t * t
+  UAsinh -> rsqrtT (1 + x * x)
+  UAcosh -> rsqrtT (x * x - 1)
+  UAtanh -> 1 / (1 - x * x)
+  ULGamma -> digammaT x
+  UDigamma -> trigammaT x
+  UTrigamma -> tetragammaT x
+  UErf -> (2 / sqrt pi) * exp (negate (x * x))
+  UErfc -> negate ((2 / sqrt pi) * exp (negate (x * x)))
+  UErfInv ->
+    let y = erfinvT x
+     in (sqrt pi * 0.5) * exp (y * y)
+  ULog1p -> 1 / (1 + x)
+  UExpm1 -> exp x
+  URsqrt ->
+    let r = rsqrtT x
+     in negate 0.5 * r * r * r
+  UNot -> error "unOpDeriv1: UNot is not differentiable"
+
+-- | Second derivative @f''(x)@ for any 'ScalarUnOp' at staged primal @x@
+-- (used directly by Forward Laplacian / DOF).
+unOpDeriv2 ::
+  forall a.
+  (TensorScalar a, Floating a, Ord a, Show a) =>
+  ScalarUnOp a ->
+  Expr a ->
+  Expr a
+unOpDeriv2 op x = case op of
+  UNeg -> 0
+  UAbs -> 0
+  USignum -> 0
+  URecip -> 2 / (x * x * x)
+  UExp -> exp x
+  ULog -> negate (1 / (x * x))
+  USqrt -> negate 0.25 / (x * sqrt x)
+  USin -> negate (sin x)
+  UCos -> negate (cos x)
+  UTan ->
+    let t = tan x
+     in 2 * t * (1 + t * t)
+  UAsin ->
+    let r = rsqrtT (1 - x * x)
+     in x * r * r * r
+  UAcos ->
+    let r = rsqrtT (1 - x * x)
+     in negate (x * r * r * r)
+  UAtan ->
+    let d = 1 + x * x
+     in negate (2 * x) / (d * d)
+  USinh -> sinh x
+  UCosh -> cosh x
+  UTanh ->
+    let t = tanh x
+     in negate 2 * t * (1 - t * t)
+  UAsinh ->
+    let r = rsqrtT (1 + x * x)
+     in negate (x * r * r * r)
+  UAcosh ->
+    let r = rsqrtT (x * x - 1)
+     in negate (x * r * r * r)
+  UAtanh ->
+    let d = 1 - x * x
+     in (2 * x) / (d * d)
+  ULGamma -> trigammaT x
+  UDigamma -> tetragammaT x
+  UTrigamma -> pentagammaT x
+  UErf -> negate (4 / sqrt pi) * x * exp (negate (x * x))
+  UErfc -> (4 / sqrt pi) * x * exp (negate (x * x))
+  UErfInv ->
+    let y = erfinvT x
+        fp = (sqrt pi * 0.5) * exp (y * y)
+     in 2 * y * fp * fp
+  ULog1p ->
+    let d = 1 + x
+     in negate (1 / (d * d))
+  UExpm1 -> exp x
+  URsqrt ->
+    let r = rsqrtT x
+        r2 = r * r
+     in 0.75 * r2 * r2 * r
+  UNot -> error "unOpDeriv2: UNot is not differentiable"
+
+-- | First partial derivatives @(df/dx, df/dy)@ for any 'ScalarBinOp'.
+binOpDeriv1 ::
+  forall a.
+  (TensorScalar a, Floating a, Ord a, Show a) =>
+  ScalarBinOp a ->
+  Expr a ->
+  Expr a ->
+  (Expr a, Expr a)
+binOpDeriv1 op x y = case op of
+  BAdd -> (1, 1)
+  BSub -> (1, negate 1)
+  BMul -> (y, x)
+  BDiv -> (1 / y, negate x / (y * y))
+  BPow ->
+    let dx = select ((x .== 0) .|| (y .== 0)) 0 (y * (x ** (y - 1)))
+        dy = select (x .<= 0) 0 ((x ** y) * log (select (x .<= 0) 1 x))
+     in (dx, dy)
+  BQuot -> (0, 0)
+  BRem -> (0, 0)
+  BAnd -> error "binOpDeriv1: BAnd is not differentiable"
+  BOr -> error "binOpDeriv1: BOr is not differentiable"
+
+-- | Second partial derivatives @(d2f/dx2, d2f/dxdy, d2f/dy2)@ for any 'ScalarBinOp'.
+binOpDeriv2 ::
+  forall a.
+  (TensorScalar a, Floating a, Ord a, Show a) =>
+  ScalarBinOp a ->
+  Expr a ->
+  Expr a ->
+  (Expr a, Expr a, Expr a)
+binOpDeriv2 op x y = case op of
+  BAdd -> (0, 0, 0)
+  BSub -> (0, 0, 0)
+  BMul -> (0, 1, 0)
+  BDiv -> (0, negate 1 / (y * y), (2 * x) / (y * y * y))
+  BPow ->
+    let safeX = select (x .<= 0) 1 x
+        lx = log safeX
+        dxx = select ((x .== 0) .|| (y .== 0) .|| (y .== 1)) 0 (y * (y - 1) * (x ** (y - 2)))
+        dxy = select (x .<= 0) 0 ((safeX ** (y - 1)) * (1 + y * lx))
+        dyy = select (x .<= 0) 0 ((safeX ** y) * lx * lx)
+     in (dxx, dxy, dyy)
+  BQuot -> (0, 0, 0)
+  BRem -> (0, 0, 0)
+  BAnd -> error "binOpDeriv2: BAnd is not differentiable"
+  BOr -> error "binOpDeriv2: BOr is not differentiable"
+
+-- | Polymorphic host/ADScalar first derivative helper (used by 'Dual' / 'Rev' / 'DOFJet').
+scalarUnOp1 :: (ADScalar a) => String -> a -> a
+scalarUnOp1 nm x = case nm of
+  "recip" -> negate (1 / (x * x))
+  "exp" -> exp x
+  "log" -> 1 / x
+  "sqrt" -> 0.5 / sqrt x
+  "sin" -> cos x
+  "cos" -> negate (sin x)
+  "tan" -> let t = tan x in 1 + t * t
+  "asin" -> adRsqrt (1 - x * x)
+  "acos" -> negate (adRsqrt (1 - x * x))
+  "atan" -> 1 / (1 + x * x)
+  "sinh" -> cosh x
+  "cosh" -> sinh x
+  "tanh" -> let t = tanh x in 1 - t * t
+  "asinh" -> adRsqrt (1 + x * x)
+  "acosh" -> adRsqrt (x * x - 1)
+  "atanh" -> 1 / (1 - x * x)
+  "lgamma" -> adDigamma x
+  "digamma" -> adTrigamma x
+  "trigamma" -> adTetragamma x
+  "tetragamma" -> adPentagamma x
+  "erf" -> (2 / sqrt pi) * exp (negate (x * x))
+  "erfc" -> negate ((2 / sqrt pi) * exp (negate (x * x)))
+  "erfinv" -> let y = adErfInv x in (sqrt pi * 0.5) * exp (y * y)
+  "log1p" -> 1 / (1 + x)
+  "expm1" -> exp x
+  "rsqrt" -> let r = adRsqrt x in negate 0.5 * r * r * r
+  _ -> 0
+
+-- | Polymorphic host/ADScalar second derivative helper (used by 'DOFJet').
+scalarUnOp2 :: (ADScalar a) => String -> a -> a
+scalarUnOp2 nm x = case nm of
+  "recip" -> 2 / (x * x * x)
+  "exp" -> exp x
+  "log" -> negate (1 / (x * x))
+  "sqrt" -> negate 0.25 / (x * sqrt x)
+  "sin" -> negate (sin x)
+  "cos" -> negate (cos x)
+  "tan" -> let t = tan x in 2 * t * (1 + t * t)
+  "asin" -> let r = adRsqrt (1 - x * x) in x * r * r * r
+  "acos" -> let r = adRsqrt (1 - x * x) in negate (x * r * r * r)
+  "atan" -> let d = 1 + x * x in negate (2 * x) / (d * d)
+  "sinh" -> sinh x
+  "cosh" -> cosh x
+  "tanh" -> let t = tanh x in negate 2 * t * (1 - t * t)
+  "asinh" -> let r = adRsqrt (1 + x * x) in negate (x * r * r * r)
+  "acosh" -> let r = adRsqrt (x * x - 1) in negate (x * r * r * r)
+  "atanh" -> let d = 1 - x * x in (2 * x) / (d * d)
+  "lgamma" -> adTrigamma x
+  "digamma" -> adTetragamma x
+  "trigamma" -> adPentagamma x
+  "erf" -> negate (4 / sqrt pi) * x * exp (negate (x * x))
+  "erfc" -> (4 / sqrt pi) * x * exp (negate (x * x))
+  "erfinv" ->
+    let y = adErfInv x
+        fp = (sqrt pi * 0.5) * exp (y * y)
+     in 2 * y * fp * fp
+  "log1p" -> let d = 1 + x in negate (1 / (d * d))
+  "expm1" -> exp x
+  "rsqrt" -> let r = adRsqrt x; r2 = r * r in 0.75 * r2 * r2 * r
+  _ -> 0
+
+scalarBinOp1 :: (Floating a) => String -> a -> a -> (a, a)
+scalarBinOp1 nm x y = case nm of
+  "div" -> (1 / y, negate x / (y * y))
+  "pow" -> (y * (x ** (y - 1)), (x ** y) * log x)
+  _ -> (0, 0)
+
+scalarBinOp2 :: (Floating a) => String -> a -> a -> (a, a, a)
+scalarBinOp2 nm x y = case nm of
+  "div" -> (0, negate 1 / (y * y), (2 * x) / (y * y * y))
+  "pow" ->
+    let lx = log x
+     in (y * (y - 1) * (x ** (y - 2)), (x ** (y - 1)) * (1 + y * lx), (x ** y) * lx * lx)
+  _ -> (0, 0, 0)
+
+--------------------------------------------------------------------------------
+-- 4. Open-World `PrimAttrMap` AD Extension Hooks
+--------------------------------------------------------------------------------
+
+-- | Annotation payload attached via 'PrimAttrOf' @"ad_checkpoint"@.
+data CheckpointAttr
+  = -- | Rematerialize the wrapped subgraph during reverse-mode AD instead of
+    -- keeping its internal activations alive.
+    CheckpointRegion
+  | -- | Segment stride @B@ for checkpointed 'NScan' reverse-mode AD
+    -- (stores every @B@-th carry, recomputes each @B@-step segment locally).
+    CheckpointScan !Int
+  deriving stock (Eq, Ord, Show)
+
+type instance PrimAttrOf "ad_checkpoint" = CheckpointAttr
+
+checkpointAttrKey :: PrimAttrKey CheckpointAttr
+checkpointAttrKey = primAttrKey @"ad_checkpoint"
+
+-- | Wrapper avoiding impredicative polymorphism inside 'Maybe' for custom
+-- scalar DOF rules.
+newtype CustomScalarDOFRule = CustomScalarDOFRule
+  { runCustomScalarDOF ::
+      forall r a.
+      (IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
+      Tab r (Expr a) ->
+      [Expr a] ->
+      [Tab r (Expr a)] ->
+      [Expr a] ->
+      (Tab r (Expr a), Expr a)
+  }
+
+-- | Open-world custom AD rule for a 'ScalarPrimSpec' attached via
+-- 'PrimAttrOf' @"ad_scalar_rule"@.
+data CustomScalarADRule = CustomScalarADRule
+  { -- | Forward-mode JVP: given primal & tangent lists of homogeneous scalar
+    -- expressions (matching @a@), return the tangent expression.
+    csadJVP ::
+      forall a.
+      (TensorScalar a, Floating a, Ord a, Show a) =>
+      [Expr a] ->
+      [Expr a] ->
+      Expr a,
+    -- | Reverse-mode VJP: given primal arguments and output cotangent, return
+    -- one cotangent contribution per argument.
+    csadVJP ::
+      forall a.
+      (TensorScalar a, Floating a, Ord a, Show a) =>
+      [Expr a] ->
+      Expr a ->
+      [Expr a],
+    -- | Optional second-order DOF rule.
+    csadDOF :: !(Maybe CustomScalarDOFRule)
+  }
+
+type instance PrimAttrOf "ad_scalar_rule" = CustomScalarADRule
+
+scalarADRuleKey :: PrimAttrKey CustomScalarADRule
+scalarADRuleKey = primAttrKey @"ad_scalar_rule"
+
+-- | Open-world custom AD rule for a 'KernelPrimSpec' attached via
+-- 'PrimAttrOf' @"ad_kernel_rule"@.
+data CustomKernelADRule = CustomKernelADRule
+  { ckadJVP ::
+      forall i a.
+      (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
+      [SomeRawNodeBox a] ->
+      [SomeRawNodeBox a] ->
+      RawNode i a,
+    ckadVJP ::
+      forall i a.
+      (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
+      [SomeRawNodeBox a] ->
+      RawNode i a ->
+      [SomeRawNodeBox a]
+  }
+
+type instance PrimAttrOf "ad_kernel_rule" = CustomKernelADRule
+
+kernelADRuleKey :: PrimAttrKey CustomKernelADRule
+kernelADRuleKey = primAttrKey @"ad_kernel_rule"
+
+attachScalarADRule :: CustomScalarADRule -> ScalarPrimSpec args ret -> ScalarPrimSpec args ret
+attachScalarADRule rule spec =
+  spec {spAttrs = insertPrimAttr scalarADRuleKey rule (spAttrs spec)}
+
+attachKernelADRule :: CustomKernelADRule -> KernelPrimSpec inShapes outShape a -> KernelPrimSpec inShapes outShape a
+attachKernelADRule rule spec =
+  spec {kpAttrs = insertPrimAttr kernelADRuleKey rule (kpAttrs spec)}
+
+--------------------------------------------------------------------------------
+-- 5. Typed Singleton & IR Helpers
+--------------------------------------------------------------------------------
+
+data SomeRawNodeBox a where
+  SomeRawNodeBox :: !(RawNode i a) -> SomeRawNodeBox a
+
+-- | Existential tangent/cotangent tensor binding indexed by shape @i@.
+data RawNodeDyn a where
+  RawNodeDyn :: !(SIx i) -> !(RawNode i a) -> RawNodeDyn a
+
+-- | Reify an 'IxSet' dictionary from any runtime 'SIx' singleton.
+withIxSet :: SIx i -> ((IxSet i) => r) -> r
+withIxSet SIxUnit k = k
+withIxSet (SIxFin _) k = k
+withIxSet (SIxDyn _) k = k
+withIxSet (SIxProd a b) k = withIxSet a (withIxSet b k)
+withIxSet (SIxSum a b) k = withIxSet a (withIxSet b k)
+withIxSet (SIxTagged _ a) k = withIxSet a k
+
+-- | Check whether a 'TensorScalar' is floating-point ('Float' or 'Double').
+isFloatScalar :: forall a. (TensorScalar a) => Bool
+isFloatScalar =
+  case eqT @a @Double of
+    Just Refl -> True
+    Nothing -> case eqT @a @Float of
+      Just Refl -> True
+      Nothing -> False
+
+-- | Recover @(Floating a, Ord a, Show a)@ dictionary for 'Float'/'Double' scalars.
+withFloatScalar ::
+  forall a r.
+  (TensorScalar a) =>
+  r ->
+  ((Floating a, Ord a, Show a) => r) ->
+  r
+withFloatScalar fallback k =
+  case eqT @a @Double of
+    Just Refl -> k
+    Nothing -> case eqT @a @Float of
+      Just Refl -> k
+      Nothing -> fallback
+
+zeroRawExpr :: forall a. (TensorScalar a) => RawExpr a
+zeroRawExpr =
+  withFloatScalar @a
+    ( case eqT @a @Bool of
+        Just Refl -> mkLit False
+        Nothing ->
+          case eqT @a @Int64 of
+            Just Refl -> mkLit 0
+            Nothing -> error "zeroRawExpr: unsupported non-floating TensorScalar"
+    )
+    (mkLit 0)
+
+oneRawExpr :: forall a. (TensorScalar a) => RawExpr a
+oneRawExpr =
+  withFloatScalar @a
+    ( case eqT @a @Bool of
+        Just Refl -> mkLit True
+        Nothing ->
+          case eqT @a @Int64 of
+            Just Refl -> mkLit 1
+            Nothing -> error "oneRawExpr: unsupported non-floating TensorScalar"
+    )
+    (mkLit 1)
+
+isZeroRawExpr :: forall a. (TensorScalar a) => RawExpr a -> Bool
+isZeroRawExpr (ELit _ v) =
+  withFloatScalar @a False (v == 0)
+isZeroRawExpr _ = False
+
+isOneRawExpr :: forall a. (TensorScalar a) => RawExpr a -> Bool
+isOneRawExpr (ELit _ v) =
+  withFloatScalar @a False (v == 1)
+isOneRawExpr _ = False
+
+isZeroRawNode :: forall i a. (TensorScalar a) => RawNode i a -> Bool
+isZeroRawNode (NFor _ _ _ body) = isZeroRawExpr body
+isZeroRawNode _ = False
+
+addRawExpr :: (TensorScalar a, Num a, Show a) => RawExpr a -> RawExpr a -> RawExpr a
+addRawExpr a b
+  | isZeroRawExpr a = b
+  | isZeroRawExpr b = a
+  | otherwise = mkBinOp BAdd a b
+
+subRawExpr :: (TensorScalar a, Num a, Show a) => RawExpr a -> RawExpr a -> RawExpr a
+subRawExpr a b
+  | isZeroRawExpr b = a
+  | otherwise = mkBinOp BSub a b
+
+mulRawExpr :: (TensorScalar a, Num a, Show a) => RawExpr a -> RawExpr a -> RawExpr a
+mulRawExpr a b
+  | isZeroRawExpr a = mkLit 0
+  | isZeroRawExpr b = mkLit 0
+  | isOneRawExpr a = b
+  | isOneRawExpr b = a
+  | otherwise = mkBinOp BMul a b
+
+zeroRawNode :: (TensorScalar a) => SIx i -> RawNode i a
+zeroRawNode sh = mkFor sh 0 zeroRawExpr
+
+addRawNode :: (TensorScalar a, Num a, Show a) => RawNode i a -> RawNode i a -> RawNode i a
+addRawNode a b
+  | isZeroRawNode a = b
+  | isZeroRawNode b = a
+  | otherwise =
+      let sh = rawNodeShape a
+          v = 1 + max (maxVarInNode a) (maxVarInNode b)
+       in mkFor sh v (mkBinOp BAdd (mkIndex a (IxVar v sh)) (mkIndex b (IxVar v sh)))
+
+scaleRawNode :: (TensorScalar a, Num a, Show a) => RawExpr a -> RawNode i a -> RawNode i a
+scaleRawNode s a
+  | isZeroRawExpr s || isZeroRawNode a = zeroRawNode (rawNodeShape a)
+  | isOneRawExpr s = a
+  | otherwise =
+      let sh = rawNodeShape a
+          v = 1 + max (maxVarInExpr s) (maxVarInNode a)
+       in mkFor sh v (mkBinOp BMul s (mkIndex a (IxVar v sh)))
+
+maxVarInIx :: IxExpr i -> Int
+maxVarInIx = \case
+  IxVar v _ -> v
+  IxConst {} -> -1
+  IxPair a b -> max (maxVarInIx a) (maxVarInIx b)
+  IxFst a -> maxVarInIx a
+  IxSnd a -> maxVarInIx a
+  IxInL _ a -> maxVarInIx a
+  IxInR _ a -> maxVarInIx a
+  IxTagE _ a -> maxVarInIx a
+  IxUntagE a -> maxVarInIx a
+  IxApplyIso _ a -> maxVarInIx a
+  IxApplyPrism _ a -> maxVarInIx a
+  IxFromOrd _ e -> maxVarInExpr e
+
+maxVarInExpr :: RawExpr a -> Int
+maxVarInExpr = \case
+  ELit {} -> -1
+  EScalarVar _ v _ -> v
+  EOrd _ ix -> maxVarInIx ix
+  EShapeSize {} -> -1
+  EUnOp _ _ x -> maxVarInExpr x
+  EBinOp _ _ x y -> max (maxVarInExpr x) (maxVarInExpr y)
+  ECmp _ _ x y -> max (maxVarInExpr x) (maxVarInExpr y)
+  ESelect _ c t f -> max (maxVarInExpr c) (max (maxVarInExpr t) (maxVarInExpr f))
+  ECast _ x -> maxVarInExpr x
+  EIndex _ _ ix -> maxVarInIx ix
+  EReduce _ _ _ v body -> max v (maxVarInExpr body)
+  EScalarPrim _ _ args -> maxVarHExpr args
+  EAnnotate _ _ x -> maxVarInExpr x
+  EReadSTRef {} -> -1
+  EReadMTab _ _ _ ix -> maxVarInIx ix
+  ERunSTScalar _ (STProgram stms r) ->
+    foldl' (\acc s -> max acc (maxVarSTStmt s)) (maxVarInExpr r) stms
+  EGuardedAffine _ _ ix dv body -> max dv (max (maxVarInIx ix) (maxVarInExpr body))
+  where
+    maxVarHExpr :: HExprArgs ts -> Int
+    maxVarHExpr HANil = -1
+    maxVarHExpr (HACons e rest) = max (maxVarInExpr e) (maxVarHExpr rest)
+
+maxVarSTStmt :: STStmt -> Int
+maxVarSTStmt = \case
+  STNewRef _ e -> maxVarInExpr e
+  STWriteRef _ e -> maxVarInExpr e
+  STNewMTab _ _ _ -> -1
+  STWriteMTab _ _ ix e -> max (maxVarInIx ix) (maxVarInExpr e)
+  STFor _ v body -> foldl' (\acc s -> max acc (maxVarSTStmt s)) v body
+  STWhile c body -> foldl' (\acc s -> max acc (maxVarSTStmt s)) (maxVarInExpr c) body
+  STWhen c body -> foldl' (\acc s -> max acc (maxVarSTStmt s)) (maxVarInExpr c) body
+
+maxVarAccumStmt :: AccumStmt i a -> Int
+maxVarAccumStmt = \case
+  AccumWrite ix e -> max (maxVarInIx ix) (maxVarInExpr e)
+  AccumParFor _ v body -> foldl' (\acc s -> max acc (maxVarAccumStmt s)) v body
+  AccumWhen c body -> foldl' (\acc s -> max acc (maxVarAccumStmt s)) (maxVarInExpr c) body
+
+maxVarInNode :: RawNode i a -> Int
+maxVarInNode = \case
+  NInput {} -> -1
+  NFor _ _ v body -> max v (maxVarInExpr body)
+  NReindex {} -> -1
+  NScatter _ _ _ _ v ix e -> max v (max (maxVarInIx ix) (maxVarInExpr e))
+  NRunAccum _ _ _ (AccumProgram stms) -> foldl' (\acc s -> max acc (maxVarAccumStmt s)) (-1) stms
+  NRunST _ _ (STProgram stms _) -> foldl' (\acc s -> max acc (maxVarSTStmt s)) (-1) stms
+  NScan _ _ initE _ cv xv stepE ->
+    maximum [cv, xv, maxVarInExpr initE, maxVarInExpr stepE]
+  NAssocScan {} -> -1
+  NContract {} -> -1
+  NKernelPrim {} -> -1
+  NAnnotate _ _ inner -> maxVarInNode inner
+
+rawExprToExpr :: RawExpr a -> Expr a
+rawExprToExpr = liftRawExpr
+
+rawNodeToTab :: (TensorScalar a) => RawNode i a -> Tab i (Expr a)
+rawNodeToTab = fromNode . liftRawNode
+
+tabToRawNode :: (TensorScalar a) => Int -> Tab i (Expr a) -> RawNode i a
+tabToRawNode lvl tab = unTNode (materialize tab) lvl

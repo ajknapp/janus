@@ -152,8 +152,9 @@ stageExtraBytes env node mTree = case node of
   NRunST _ _ (STProgram stms _) ->
     sum [align64 (sixEvalSize env s * sizeOf (undefined :: Double)) | STNewMTab _ s _ <- stms]
   NAssocScan _ _ s _ ->
-    -- Double-buffer workspace for inclusive parallel scan (up to 16 bytes/elem for SIMDPair Double)
-    align64 (sixEvalSize env s * 16)
+    -- Double-buffer workspace + multi-block prefix workspace for parallel
+    -- Kogge-Stone scan (up to 16 bytes/elem for SIMDPair Double)
+    3 * align64 (sixEvalSize env s * 16)
   _ -> 0
 
 --------------------------------------------------------------------------------

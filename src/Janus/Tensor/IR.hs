@@ -155,7 +155,7 @@ import Janus.Tensor.Index
     sixDigest,
     sixStaticSize,
   )
-import Janus.Tensor.Types (PrimAttrMap, ShapeToIx)
+import Janus.Tensor.Types (PrimAttrMap, ShapeToIx, primAttrKeys)
 import Linear.Conjugate (Conjugate (..))
 import Linear.Metric (Metric (..))
 import Linear.Trace (Trace (..))
@@ -825,7 +825,7 @@ mkScalarPrim spec args =
   EScalarPrim (mkIRDigest "SPrim" [encText (spName spec), encText (scalarName (Proxy @ret))] (hExprArgsDigests args)) spec args
 
 mkAnnotateExpr :: (TensorScalar a) => PrimAttrMap -> RawExpr a -> RawExpr a
-mkAnnotateExpr attrs e = EAnnotate (mkIRDigest "AnnE" [] [rawExprDigest e]) attrs e
+mkAnnotateExpr attrs e = EAnnotate (mkIRDigest "AnnE" (map encText (primAttrKeys attrs)) [rawExprDigest e]) attrs e
 
 mkRunSTScalar :: (TensorScalar a) => STProgram (RawExpr a) -> RawExpr a
 mkRunSTScalar prog =
@@ -878,4 +878,4 @@ mkKernelPrimNode spec args =
   NKernelPrim (mkIRDigest "KPrim" [encText (kpName spec), sixDigest (kpOutShape spec)] (hNodeArgsDigests args)) spec args
 
 mkAnnotateNode :: (TensorScalar a) => PrimAttrMap -> RawNode i a -> RawNode i a
-mkAnnotateNode attrs n = NAnnotate (mkIRDigest "AnnN" [] [rawNodeDigest n]) attrs n
+mkAnnotateNode attrs n = NAnnotate (mkIRDigest "AnnN" (map encText (primAttrKeys attrs)) [rawNodeDigest n]) attrs n

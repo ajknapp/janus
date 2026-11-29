@@ -146,6 +146,14 @@ library
                       Janus.Fix
                       Janus.SPMD
                       Janus.Tensor
+                      Janus.Tensor.AD
+                      Janus.Tensor.AD.Algebra
+                      Janus.Tensor.AD.Checkpoint
+                      Janus.Tensor.AD.Forward
+                      Janus.Tensor.AD.Inverse
+                      Janus.Tensor.AD.Laplacian
+                      Janus.Tensor.AD.Reverse
+                      Janus.Tensor.AD.Types
                       Janus.Tensor.Algebra
                       Janus.Tensor.Bench
                       Janus.Tensor.Compile
@@ -319,6 +327,10 @@ test-suite janus-test
                       Test.Janus.Tensor.Backends
                       Test.Janus.Tensor.ILP
                       Test.Janus.Tensor.Validation
+                      Test.Janus.Tensor.AD.ForwardReverse
+                      Test.Janus.Tensor.AD.AlgebraicAndST
+                      Test.Janus.Tensor.AD.LaplacianAndInverse
+                      Test.Janus.Tensor.AD.HigherOrderAndCheckpoint
 
     -- LANGUAGE extensions used by modules in this package.
     -- other-extensions:

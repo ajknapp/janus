@@ -1,0 +1,1007 @@
+{-# LANGUAGE AllowAmbiguousTypes #-}
+{-# LANGUAGE DataKinds #-}
+{-# LANGUAGE DerivingStrategies #-}
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE GADTs #-}
+{-# LANGUAGE KindSignatures #-}
+{-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE MultiParamTypeClasses #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TypeApplications #-}
+{-# LANGUAGE TypeOperators #-}
+
+-- | Forward-on-Laplacian & General Second-Order Differential Operators via
+-- Forward Propagation (DOF), following Li et al., /DOF: Accelerating
+-- High-order Differential Operators with Forward Propagation/
+-- (<https://arxiv.org/abs/2402.09730>):
+--
+-- For any symmetric second-order differential operator
+-- @L[u] = sum_{a,b} A_{ab} d^2 u / (dx_a dx_b)@ factored as @A = L^T D L@
+-- (with @L :: r x n@ and diagonal metric @D :: r@ in @{-1, 0, +1}@, or
+-- @L = I, D = 1@ for the isotropic Laplacian @Delta u@), DOF propagates the
+-- triple @(v, g = L * grad u, s = L[u])@ in a single forward pass without
+-- materializing a full Hessian matrix.
+--
+-- Because every staged output is an ordinary @Tab@ / @Expr@, 'forwardLaplacian'
+-- and 'forwardDOF' compose directly with reverse-mode 'grad' (e.g., training
+-- PINNs or Neural Quantum States via @grad (\\theta -> (lap u_theta x - rhs)^2)@).
+module Janus.Tensor.AD.Laplacian
+  ( -- * Polymorphic Value-Level DOF Jet (`DOFJet`)
+    DOFInner (..),
+    DOFJet (..),
+    dofConst,
+    laplacianDOFPoly,
+
+    -- * Staged Whole-Tensor IR Forward Laplacian & General DOF
+    forwardLaplacian,
+    forwardLaplacianTab,
+    forwardDOF,
+    forwardDOFTab,
+
+    -- * Symmetric Second-Order Operator Factorization (`A = L^T D L`)
+    decomposeSymOperator,
+
+    -- * Low-Level IR DOF Transformation
+    DOFTripleNode (..),
+    dofNode,
+  )
+where
+
+import Control.Monad.State.Strict (State, evalState, gets, modify')
+import qualified Data.IntMap.Strict as IM
+import qualified Data.Map.Strict as Map
+import Data.Proxy (Proxy (..))
+import qualified Data.Text as Text
+import Data.Type.Equality ((:~:) (..))
+import Data.Typeable (Typeable, eqT)
+import Janus.Tensor.AD.Algebra
+  ( commMonoidElementWeight,
+    commMonoidIsAdd,
+    dofAssocScanIR,
+    dofContractIR,
+    dofReduceIR,
+    dofScatterIR,
+  )
+import Janus.Tensor.AD.Forward
+  ( collectInputNamesNode,
+    freshADInputName,
+    maxSTId,
+    mkReadRef,
+    substInputNode,
+    substIxVarExpr,
+    substScalarVarsInExpr,
+  )
+import Janus.Tensor.AD.Types
+  ( ADScalar (..),
+    CustomScalarADRule (..),
+    CustomScalarDOFRule (..),
+    RawNodeDyn (..),
+    addRawExpr,
+    binOpDeriv1,
+    binOpDeriv2,
+    maxVarInExpr,
+    maxVarInIx,
+    maxVarInNode,
+    mulRawExpr,
+    rawExprToExpr,
+    rawNodeToTab,
+    scalarADRuleKey,
+    scalarBinOp1,
+    scalarBinOp2,
+    scalarUnOp1,
+    scalarUnOp2,
+    subRawExpr,
+    tabToRawNode,
+    unOpDeriv1,
+    unOpDeriv2,
+    withIxSet,
+    zeroRawExpr,
+    zeroRawNode,
+  )
+import Janus.Tensor.Algebra
+  ( AddOp,
+    LogAddExpOp,
+    LogSumExpOp,
+    SomeCommMonoid (..),
+    TensorCommMonoid,
+    TensorMonoid,
+    TensorScalar,
+    someCommMonoid,
+  )
+import Janus.Tensor.Custom (KernelPrimSpec (..), ScalarPrimSpec (..))
+import Janus.Tensor.DSL
+  ( forIx,
+    inputTab,
+    ixConst,
+    ixFst,
+    ixOrd,
+    ixPair,
+    ixSnd,
+    select,
+    sumIx,
+    (!),
+    (.==),
+  )
+import Janus.Tensor.IR
+  ( AccumProgram (..),
+    AccumStmt (..),
+    ContractOperand (..),
+    ContractSpec (..),
+    Digest,
+    Expr (..),
+    HExprArgs (..),
+    IxExpr (..),
+    RawExpr (..),
+    RawNode (..),
+    STProgram (..),
+    STStmt (..),
+    ScalarBinOp (..),
+    Tab (..),
+    buildNode,
+    materialize,
+    mkAnnotateNode,
+    mkFor,
+    mkGuardedAffine,
+    mkIndex,
+    mkLit,
+    mkReindex,
+    mkRunAccum,
+    mkRunST,
+    mkRunSTScalar,
+    mkSelect,
+    rawExprDigest,
+    rawNodeDigest,
+    rawNodeShape,
+  )
+import Janus.Tensor.Index (IxIso (..), IxKind (..), IxMorph (..), IxPrism (..), IxSet (..), SIx (..), eqSIx, sixStaticSize)
+import Janus.Tensor.Types (lookupPrimAttr)
+import Linear.Metric (dot)
+
+--------------------------------------------------------------------------------
+-- 1. Polymorphic Value-Level DOF Jet (`DOFJet s r a`)
+--------------------------------------------------------------------------------
+
+-- | Weighted inner product @<u, v>_D = sum_{k in r} D_k * u_k * v_k@
+-- specialized to O(1)-IR 'sumIx' for staged 'Expr's and finite 'dot' for host
+-- scalars.
+class (IxSet r, Num a) => DOFInner (r :: IxKind) a where
+  dofDotD :: Tab r a -> Tab r a -> Tab r a -> a
+
+instance (IxSet r) => DOFInner r Double where
+  dofDotD d u v = dot ((\a b c -> a * b * c) <$> d <*> u <*> v) (pure 1)
+
+instance (IxSet r) => DOFInner r Float where
+  dofDotD d u v = dot ((\a b c -> a * b * c) <$> d <*> u <*> v) (pure 1)
+
+instance (IxSet r) => DOFInner r (Expr Double) where
+  dofDotD d u v = sumIx @r (\k -> (d ! k) * (u ! k) * (v ! k))
+
+instance (IxSet r) => DOFInner r (Expr Float) where
+  dofDotD d u v = sumIx @r (\k -> (d ! k) * (u ! k) * (v ! k))
+
+-- | Polymorphic second-order DOF jet carrying @(val, L * grad, L[u])@ with
+-- diagonal metric @D :: Tab r a@, tagged by rank-2 phantom skolem @s@.
+data DOFJet s (r :: IxKind) a = DOFJet
+  { dofVal :: !a,
+    dofGrad :: !(Tab r a),
+    dofLap :: !a,
+    dofDiag :: !(Tab r a)
+  }
+
+dofConst :: (IxSet r, Num a) => Tab r a -> a -> DOFJet s r a
+dofConst diagD x = DOFJet x (pure 0) 0 diagD
+
+dofUnary ::
+  (DOFInner r a) =>
+  (a -> a) ->
+  (a -> a) ->
+  (a -> a) ->
+  DOFJet s r a ->
+  DOFJet s r a
+dofUnary f fp fpp (DOFJet v g s d) =
+  let df = fp v
+      d2f = fpp v
+      g2 = dofDotD d g g
+   in DOFJet (f v) (fmap (df *) g) (df * s + d2f * g2) d
+
+dofBinary ::
+  (DOFInner r a) =>
+  (a -> a -> a) ->
+  (a -> a -> (a, a)) ->
+  (a -> a -> (a, a, a)) ->
+  DOFJet s r a ->
+  DOFJet s r a ->
+  DOFJet s r a
+dofBinary f fp fpp (DOFJet vx gx sx d) (DOFJet vy gy sy _) =
+  let (fx, fy) = fp vx vy
+      (fxx, fxy, fyy) = fpp vx vy
+      gOut = (\a b -> fx * a + fy * b) <$> gx <*> gy
+      sOut =
+        fx * sx
+          + fy * sy
+          + fxx * dofDotD d gx gx
+          + 2 * fxy * dofDotD d gx gy
+          + fyy * dofDotD d gy gy
+   in DOFJet (f vx vy) gOut sOut d
+
+instance (DOFInner r a) => Num (DOFJet s r a) where
+  fromInteger n = DOFJet (fromInteger n) (pure 0) 0 (pure 1)
+  DOFJet vx gx sx d + DOFJet vy gy sy _ =
+    DOFJet (vx + vy) ((+) <$> gx <*> gy) (sx + sy) d
+  DOFJet vx gx sx d - DOFJet vy gy sy _ =
+    DOFJet (vx - vy) ((-) <$> gx <*> gy) (sx - sy) d
+  DOFJet vx gx sx d * DOFJet vy gy sy _ =
+    DOFJet
+      (vx * vy)
+      ((\a b -> vy * a + vx * b) <$> gx <*> gy)
+      (vy * sx + vx * sy + 2 * dofDotD d gx gy)
+      d
+  negate (DOFJet v g s d) = DOFJet (negate v) (fmap negate g) (negate s) d
+  abs (DOFJet v g s d) =
+    let sg = signum v
+     in DOFJet (abs v) (fmap (sg *) g) (sg * s) d
+  signum (DOFJet v _ _ d) = DOFJet (signum v) (pure 0) 0 d
+
+instance (DOFInner r a, Fractional a) => Fractional (DOFJet s r a) where
+  fromRational q = DOFJet (fromRational q) (pure 0) 0 (pure 1)
+  (/) =
+    dofBinary
+      (/)
+      (\x y -> (1 / y, negate x / (y * y)))
+      (\x y -> (0, negate 1 / (y * y), (2 * x) / (y * y * y)))
+  recip = dofUnary recip (\x -> negate (1 / (x * x))) (\x -> 2 / (x * x * x))
+
+instance (DOFInner r a, Floating a) => Floating (DOFJet s r a) where
+  pi = DOFJet pi (pure 0) 0 (pure 1)
+  exp = dofUnary exp exp exp
+  log = dofUnary log (1 /) (\x -> negate (1 / (x * x)))
+  sqrt = dofUnary sqrt (\x -> 0.5 / sqrt x) (\x -> negate 0.25 / (x * sqrt x))
+  (**) = dofBinary (**) (scalarBinOp1 "pow") (scalarBinOp2 "pow")
+  sin = dofUnary sin cos (negate . sin)
+  cos = dofUnary cos (negate . sin) (negate . cos)
+  tan = dofUnary tan (\x -> let t = tan x in 1 + t * t) (\x -> let t = tan x in 2 * t * (1 + t * t))
+  asin = dofUnary asin (\x -> 1 / sqrt (1 - x * x)) (\x -> let r = 1 / sqrt (1 - x * x) in x * r * r * r)
+  acos = dofUnary acos (\x -> negate (1 / sqrt (1 - x * x))) (\x -> let r = 1 / sqrt (1 - x * x) in negate (x * r * r * r))
+  atan = dofUnary atan (\x -> 1 / (1 + x * x)) (\x -> let d = 1 + x * x in negate (2 * x) / (d * d))
+  sinh = dofUnary sinh cosh sinh
+  cosh = dofUnary cosh sinh cosh
+  tanh = dofUnary tanh (\x -> let t = tanh x in 1 - t * t) (\x -> let t = tanh x in negate 2 * t * (1 - t * t))
+  asinh = dofUnary asinh (\x -> 1 / sqrt (1 + x * x)) (\x -> let r = 1 / sqrt (1 + x * x) in negate (x * r * r * r))
+  acosh = dofUnary acosh (\x -> 1 / sqrt (x * x - 1)) (\x -> let r = 1 / sqrt (x * x - 1) in negate (x * r * r * r))
+  atanh = dofUnary atanh (\x -> 1 / (1 - x * x)) (\x -> let d = 1 - x * x in (2 * x) / (d * d))
+
+instance (DOFInner r a, ADScalar a) => ADScalar (DOFJet s r a) where
+  adLGamma = dofUnary adLGamma adDigamma adTrigamma
+  adDigamma = dofUnary adDigamma adTrigamma adTetragamma
+  adTrigamma = dofUnary adTrigamma adTetragamma adPentagamma
+  adTetragamma = dofUnary adTetragamma adPentagamma (const 0)
+  adPentagamma = dofUnary adPentagamma (const 0) (const 0)
+  adErf = dofUnary adErf (scalarUnOp1 "erf") (scalarUnOp2 "erf")
+  adErfc = dofUnary adErfc (scalarUnOp1 "erfc") (scalarUnOp2 "erfc")
+  adErfInv = dofUnary adErfInv (scalarUnOp1 "erfinv") (scalarUnOp2 "erfinv")
+  adLog1p = dofUnary adLog1p (\x -> 1 / (1 + x)) (\x -> let d = 1 + x in negate (1 / (d * d)))
+  adExpm1 = dofUnary adExpm1 exp exp
+  adRsqrt = dofUnary adRsqrt (scalarUnOp1 "rsqrt") (scalarUnOp2 "rsqrt")
+
+-- | Evaluate @(f(x), grad f(x), Laplacian f(x))@ on a polymorphic function via
+-- 'DOFJet' with sparse basis input seeding.
+laplacianDOFPoly ::
+  forall i a.
+  (DOFInner i a, Num a) =>
+  (forall s. Tab i (DOFJet s i a) -> DOFJet s i a) ->
+  Tab i a ->
+  (a, Tab i a, a)
+laplacianDOFPoly f xs =
+  case sixStaticSize (six @i) of
+    Just _ ->
+      let diag1 = pure 1 :: Tab i a
+          seeded = forIx @i $ \ix ->
+            let eIx = forIx @i $ \k ->
+                  case (ix, k) of
+                    (IxConst a _, IxConst b _) -> if a == b then 1 else 0
+                    _ -> 0
+             in DOFJet (xs ! ix) eIx 0 diag1
+          DOFJet v g s _ = f seeded
+       in (v, g, s)
+    Nothing ->
+      error "laplacianDOFPoly: host polymorphic DOFJet requires static IxSet; use forwardLaplacian for staged Expr/IxDyn"
+
+--------------------------------------------------------------------------------
+-- 2. Staged Whole-Tensor IR DOF (`dofNode`)
+--------------------------------------------------------------------------------
+
+data DOFTripleNode (r :: IxKind) (i :: IxKind) a = DOFTripleNode
+  { dtPrimal :: !(RawNode i a),
+    dtGrad :: !(RawNode ('IxProd r i) a),
+    dtLap :: !(RawNode i a)
+  }
+
+data SomeDOFTriple (r :: IxKind) a where
+  SomeDOFTriple :: !(SIx i) -> !(DOFTripleNode r i a) -> SomeDOFTriple r a
+
+data DOFInputSeed (r :: IxKind) a where
+  DOFInputSeed :: !(SIx i) -> !(RawNode ('IxProd r i) a) -> !(RawNode i a) -> DOFInputSeed r a
+
+data DOFEnv (r :: IxKind) a = DOFEnv
+  { deDiagD :: !(Tab r (Expr a)),
+    deInputSeeds :: !(Map.Map Text.Text (DOFInputSeed r a)),
+    -- | Scalar variable DOF bindings: vid -> (gradExpr(rIx), lapExpr)
+    deScalarSeeds :: !(IM.IntMap (IxExpr r -> RawExpr a, RawExpr a)),
+    -- | STRef/MTab offsets for lockstep 3-channel TensorST DOF propagation:
+    -- primal id -> gMTab id = id + stGOff, sRef/sMTab id = id + stSOff
+    deSTGOff :: !Int,
+    deSTSOff :: !Int
+  }
+
+type DOFM r a = State (Map.Map Digest (SomeDOFTriple r a))
+
+-- | Propagate DOF triples @(v, g :: r x sh, s :: sh)@ across an entire 'RawNode'
+-- DAG, memoizing by Merkle 'Digest'.
+dofNode ::
+  forall r i a.
+  (IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
+  Tab r (Expr a) ->
+  Map.Map Text.Text (DOFInputSeed r a) ->
+  RawNode i a ->
+  DOFTripleNode r i a
+dofNode diagD seeds root =
+  let initEnv =
+        DOFEnv
+          { deDiagD = diagD,
+            deInputSeeds = seeds,
+            deScalarSeeds = IM.empty,
+            deSTGOff = 0,
+            deSTSOff = 0
+          }
+   in evalState (dofNodeM initEnv root) Map.empty
+
+dofNodeM ::
+  forall r i a.
+  (IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
+  DOFEnv r a ->
+  RawNode i a ->
+  DOFM r a (DOFTripleNode r i a)
+dofNodeM env node = do
+  let dig = rawNodeDigest node
+      sh = rawNodeShape node
+  mCached <- gets (Map.lookup dig)
+  case mCached of
+    Just (SomeDOFTriple sh' tr)
+      | Just Refl <- eqSIx sh sh' -> pure tr
+    _ -> do
+      tr <- computeDOFNode node
+      modify' (Map.insert dig (SomeDOFTriple sh tr))
+      pure tr
+  where
+    srSh = six @r
+    diagD = deDiagD env
+
+    computeDOFNode :: RawNode i a -> DOFM r a (DOFTripleNode r i a)
+    computeDOFNode = \case
+      n@(NInput _ nm sh) ->
+        case Map.lookup nm (deInputSeeds env) of
+          Just (DOFInputSeed sh' gIn sIn)
+            | Just Refl <- eqSIx sh sh' -> pure (DOFTripleNode n gIn sIn)
+          _ -> pure (DOFTripleNode n (zeroRawNode (SIxProd srSh sh)) (zeroRawNode sh))
+      n@(NFor _ sh v body) -> do
+        (_, gBodyFn, sBody) <- dofExprM env body
+        let pVar = 1 + max v (maxVarInExpr body)
+            pSh = SIxProd srSh sh
+            gBody = substIxVarExpr v (IxSnd (IxVar pVar pSh)) (gBodyFn (IxFst (IxVar pVar pSh)))
+        pure (DOFTripleNode n (mkFor pSh pVar gBody) (mkFor sh v sBody))
+      n@(NReindex _ morph inner) -> do
+        DOFTripleNode _ gIn sIn <- dofNodeM env inner
+        let gOut = case morph of
+              MorphIso iso -> mkReindex (MorphIso (IsoProd (IsoRefl srSh) iso)) gIn
+              MorphPrism pr -> mkReindex (MorphPrism (PrismProd (PrismIso (IsoRefl srSh)) pr)) gIn
+              MorphAffine aff ->
+                let srcSh = SIxProd srSh (rawNodeShape n)
+                    dstSh = rawNodeShape inner
+                    pVar = 1 + maxVarInNode gIn
+                    dv = pVar + 1
+                    pIx = IxVar pVar srcSh
+                 in mkFor
+                      srcSh
+                      pVar
+                      (mkGuardedAffine aff (IxSnd pIx) dv (mkIndex gIn (IxPair (IxFst pIx) (IxVar dv dstSh))))
+        pure (DOFTripleNode n gOut (mkReindex morph sIn))
+      n@(NScatter _ cm si sj v dstIx valE) -> do
+        (_, gValFn, sVal) <- dofExprM env valE
+        let (gOut, sOut) = dofScatterIR cm si sj diagD v dstIx valE gValFn sVal n
+        pure (DOFTripleNode n gOut sOut)
+      n@(NRunAccum _ cm sh (AccumProgram stms)) -> do
+        (gOut, sOut) <- dofRunAccumM env cm sh stms n
+        pure (DOFTripleNode n gOut sOut)
+      n@(NRunST _ sh (STProgram stms resId)) -> do
+        let baseOff = 1 + maxSTId stms
+            gOff = baseOff
+            sOff = 2 * baseOff
+            envST = env {deSTGOff = gOff, deSTSOff = sOff}
+        stms' <- concat <$> mapM (dofSTStmtM envST) stms
+        let gNode = mkRunST (SIxProd srSh sh) (STProgram stms' (resId + gOff))
+            sNode = mkRunST sh (STProgram stms' (resId + sOff))
+        pure (DOFTripleNode n gNode sNode)
+      n@(NScan _ sh initE xs cVar xVar stepE) -> do
+        (_, gInitFn, sInit) <- dofExprM env initE
+        DOFTripleNode pXs gXs sXs <- dofNodeM env xs
+        let ixVar = 1 + maximum [cVar, xVar, maxVarInExpr initE, maxVarInExpr stepE, maxVarInNode pXs]
+            rVar = ixVar + 1
+            cId = 0
+            gCId = 1 -- MTab r a
+            sCId = 2
+            outGId = 3 -- MTab (r x sh) a
+            outSId = 4 -- MTab sh a
+            tmpVId = 5
+            tmpGId = 6 -- MTab r a
+            tmpSId = 7
+            gCRead rIx = EReadMTab (rawExprDigest (mkLit (0 :: a))) gCId srSh rIx
+            gXRead rIx = mkIndex gXs (IxPair rIx (IxVar ixVar sh))
+            envStep =
+              env
+                { deScalarSeeds =
+                    IM.insert cVar (gCRead, mkReadRef @a sCId) $
+                      IM.insert xVar (gXRead, mkIndex sXs (IxVar ixVar sh)) (deScalarSeeds env)
+                }
+        (_, gStepFn, sStep0) <- dofExprM envStep stepE
+        let subStep = substScalarVarsInExpr (IM.fromList [(cVar, mkReadRef @a cId), (xVar, mkIndex pXs (IxVar ixVar sh))])
+            stepP = subStep stepE
+            stepG rIx = subStep (gStepFn rIx)
+            stepS = subStep sStep0
+            initGNode = mkFor srSh rVar (gInitFn (IxVar rVar srSh))
+            stms =
+              [ STNewRef cId initE,
+                STNewMTab gCId srSh initGNode,
+                STNewRef sCId sInit,
+                STNewMTab outGId (SIxProd srSh sh) (zeroRawNode (SIxProd srSh sh) :: RawNode ('IxProd r i) a),
+                STNewMTab outSId sh (zeroRawNode sh :: RawNode i a),
+                STNewMTab tmpGId srSh (zeroRawNode srSh :: RawNode r a),
+                STFor
+                  sh
+                  ixVar
+                  [ STNewRef tmpVId stepP,
+                    STFor srSh rVar [STWriteMTab tmpGId srSh (IxVar rVar srSh) (stepG (IxVar rVar srSh))],
+                    STNewRef tmpSId stepS,
+                    STWriteRef cId (mkReadRef @a tmpVId),
+                    STFor
+                      srSh
+                      rVar
+                      [ STWriteMTab gCId srSh (IxVar rVar srSh) (EReadMTab (rawExprDigest (mkLit (0 :: a))) tmpGId srSh (IxVar rVar srSh) :: RawExpr a),
+                        STWriteMTab outGId (SIxProd srSh sh) (IxPair (IxVar rVar srSh) (IxVar ixVar sh)) (EReadMTab (rawExprDigest (mkLit (0 :: a))) tmpGId srSh (IxVar rVar srSh) :: RawExpr a)
+                      ],
+                    STWriteRef sCId (mkReadRef @a tmpSId),
+                    STWriteMTab outSId sh (IxVar ixVar sh) (mkReadRef @a tmpSId)
+                  ]
+              ]
+        pure (DOFTripleNode n (mkRunST (SIxProd srSh sh) (STProgram stms outGId)) (mkRunST sh (STProgram stms outSId)))
+      n@(NAssocScan _ mon sh xs) -> do
+        DOFTripleNode pXs gXs sXs <- dofNodeM env xs
+        let (gOut, sOut) = dofAssocScanIR mon sh diagD pXs n gXs sXs
+        pure (DOFTripleNode n gOut sOut)
+      n@(NContract _ sr spec) -> do
+        opDOFs <-
+          mapM
+            ( \(ContractOperand opN ls) -> do
+                DOFTripleNode _ gN sN <- dofNodeM env opN
+                pure (ContractOperand gN ls, ContractOperand sN ls)
+            )
+            (csOperands spec)
+        let (gOut, sOut) = dofContractIR sr spec diagD n opDOFs
+        pure (DOFTripleNode n gOut sOut)
+      NKernelPrim _ spec _ ->
+        error ("dofNode: KernelPrimSpec " <> Text.unpack (kpName spec) <> " not directly supported in DOF")
+      NAnnotate _ attrs inner -> do
+        DOFTripleNode pIn gIn sIn <- dofNodeM env inner
+        pure (DOFTripleNode (mkAnnotateNode attrs pIn) gIn sIn)
+
+dofRunAccumM ::
+  forall r i a.
+  (IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
+  DOFEnv r a ->
+  SomeCommMonoid a ->
+  SIx i ->
+  [AccumStmt i a] ->
+  RawNode i a ->
+  DOFM r a (RawNode ('IxProd r i) a, RawNode i a)
+dofRunAccumM env cm@(SomeCommMonoid (_ :: Proxy op)) sh stms primalOut =
+  withIxSet sh $
+    withFloatAdd @a (pure (zeroRawNode (SIxProd (six @r) sh), zeroRawNode sh)) $ do
+      let srSh = six @r
+          outShG = SIxProd srSh sh
+          diagD = deDiagD env
+          rVar = 1 + maxVarInNode primalOut + 100
+          outTab = rawNodeToTab primalOut
+      gBody <- mapM (dofAccG rVar outTab) stms
+      let gOut = mkRunAccum (someCommMonoid @AddOp @a) outShG (AccumProgram [AccumParFor srSh rVar gBody])
+      sOut <-
+        if commMonoidIsAdd cm
+          then do
+            sBody <- mapM dofAccSAdd stms
+            pure (mkRunAccum (someCommMonoid @AddOp @a) sh (AccumProgram sBody))
+          else
+            if isSameOpT @op @LogAddExpOp || isSameOpT @op @LogSumExpOp
+              then do
+                sBody <- mapM (dofAccSLSE diagD outTab) stms
+                let wSumNode = mkRunAccum (someCommMonoid @AddOp @a) sh (AccumProgram sBody)
+                    wSumTab = rawNodeToTab wSumNode
+                    gOutTab = rawNodeToTab gOut
+                    lvl = rVar + 2
+                pure $
+                  tabToRawNode lvl $
+                    forIx @i $ \ix ->
+                      (wSumTab ! ix) - sumIx @r (\k -> (diagD ! k) * (gOutTab ! ixPair k ix) * (gOutTab ! ixPair k ix))
+              else do
+                sBody <- mapM (dofAccSWeight outTab) stms
+                pure (mkRunAccum (someCommMonoid @AddOp @a) sh (AccumProgram sBody))
+      pure (gOut, sOut)
+  where
+    dofAccG :: Int -> Tab i (Expr a) -> AccumStmt i a -> DOFM r a (AccumStmt ('IxProd r i) a)
+    dofAccG rVar outTab = \case
+      AccumWrite ix valE -> do
+        (pV, gFn, _) <- dofExprM env valE
+        let rIx = IxVar rVar (six @r)
+            gV = gFn rIx
+            outE =
+              if commMonoidIsAdd cm
+                then gV
+                else
+                  let w = commMonoidElementWeight cm (rawExprToExpr pV) (outTab ! ix)
+                   in mulRawExpr (unExpr w (1 + max rVar (maxVarInExpr pV))) gV
+        pure (AccumWrite (IxPair rIx ix) outE)
+      AccumParFor jSh v body -> AccumParFor jSh v <$> mapM (dofAccG rVar outTab) body
+      AccumWhen c body -> AccumWhen c <$> mapM (dofAccG rVar outTab) body
+
+    dofAccSAdd :: AccumStmt i a -> DOFM r a (AccumStmt i a)
+    dofAccSAdd = \case
+      AccumWrite ix valE -> do
+        (_, _, sV) <- dofExprM env valE
+        pure (AccumWrite ix sV)
+      AccumParFor jSh v body -> AccumParFor jSh v <$> mapM dofAccSAdd body
+      AccumWhen c body -> AccumWhen c <$> mapM dofAccSAdd body
+
+    dofAccSLSE :: (TensorMonoid AddOp a) => Tab r (Expr a) -> Tab i (Expr a) -> AccumStmt i a -> DOFM r a (AccumStmt i a)
+    dofAccSLSE diagD outTab = \case
+      AccumWrite ix valE -> do
+        (pV, gFn, sV) <- dofExprM env valE
+        let lvl = 1 + maximum [maxVarInIx ix, maxVarInExpr pV, maxVarInExpr sV]
+            contrib =
+              unExpr
+                ( let p = exp (rawExprToExpr pV - (outTab ! ix))
+                      gn2 = sumIx @r (\k -> (diagD ! k) * rawExprToExpr (gFn k) * rawExprToExpr (gFn k))
+                   in p * (rawExprToExpr sV + gn2)
+                )
+                lvl
+        pure (AccumWrite ix contrib)
+      AccumParFor jSh v body -> AccumParFor jSh v <$> mapM (dofAccSLSE diagD outTab) body
+      AccumWhen c body -> AccumWhen c <$> mapM (dofAccSLSE diagD outTab) body
+
+    dofAccSWeight :: Tab i (Expr a) -> AccumStmt i a -> DOFM r a (AccumStmt i a)
+    dofAccSWeight outTab = \case
+      AccumWrite ix valE -> do
+        (pV, _, sV) <- dofExprM env valE
+        let lvl = 1 + max (maxVarInExpr pV) (maxVarInExpr sV)
+            w = commMonoidElementWeight cm (rawExprToExpr pV) (outTab ! ix)
+        pure (AccumWrite ix (mulRawExpr (unExpr w lvl) sV))
+      AccumParFor jSh v body -> AccumParFor jSh v <$> mapM (dofAccSWeight outTab) body
+      AccumWhen c body -> AccumWhen c <$> mapM (dofAccSWeight outTab) body
+
+dofSTStmtM ::
+  forall r a.
+  (IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
+  DOFEnv r a ->
+  STStmt ->
+  DOFM r a [STStmt]
+dofSTStmtM env = \case
+  STNewRef rid (e :: RawExpr b) ->
+    case eqT @a @b of
+      Just Refl -> do
+        (pE, gFn, sE) <- dofExprM env e
+        let rVar = 100000 + rid
+            srSh = six @r
+        pure
+          [ STNewRef rid pE,
+            STNewMTab (rid + deSTGOff env) srSh (zeroRawNode srSh :: RawNode r a),
+            STFor srSh rVar [STWriteMTab (rid + deSTGOff env) srSh (IxVar rVar srSh) (gFn (IxVar rVar srSh))],
+            STNewRef (rid + deSTSOff env) sE
+          ]
+      Nothing -> pure [STNewRef rid e]
+  STWriteRef rid (e :: RawExpr b) ->
+    case eqT @a @b of
+      Just Refl -> do
+        (pE, gFn, sE) <- dofExprM env e
+        let rVar = 100000 + rid
+            srSh = six @r
+        pure
+          [ STWriteRef rid pE,
+            STFor srSh rVar [STWriteMTab (rid + deSTGOff env) srSh (IxVar rVar srSh) (gFn (IxVar rVar srSh))],
+            STWriteRef (rid + deSTSOff env) sE
+          ]
+      Nothing -> pure [STWriteRef rid e]
+  STNewMTab tid sh (n :: RawNode j b) ->
+    case eqT @a @b of
+      Just Refl -> do
+        DOFTripleNode pN gN sN <- dofNodeM env n
+        pure
+          [ STNewMTab tid sh pN,
+            STNewMTab (tid + deSTGOff env) (SIxProd (six @r) sh) gN,
+            STNewMTab (tid + deSTSOff env) sh sN
+          ]
+      Nothing -> pure [STNewMTab tid sh n]
+  STWriteMTab tid sh ix (e :: RawExpr b) ->
+    case eqT @a @b of
+      Just Refl -> do
+        (pE, gFn, sE) <- dofExprM env e
+        let rVar = 100000 + tid + maxVarInIx ix + 1
+            srSh = six @r
+        pure
+          [ STWriteMTab tid sh ix pE,
+            STFor srSh rVar [STWriteMTab (tid + deSTGOff env) (SIxProd srSh sh) (IxPair (IxVar rVar srSh) ix) (gFn (IxVar rVar srSh))],
+            STWriteMTab (tid + deSTSOff env) sh ix sE
+          ]
+      Nothing -> pure [STWriteMTab tid sh ix e]
+  STFor sh v body -> do
+    body' <- concat <$> mapM (dofSTStmtM env) body
+    pure [STFor sh v body']
+  STWhile cond body -> do
+    body' <- concat <$> mapM (dofSTStmtM env) body
+    pure [STWhile cond body']
+  STWhen cond body -> do
+    body' <- concat <$> mapM (dofSTStmtM env) body
+    pure [STWhen cond body']
+
+-- | Scalar DOF propagation returning @(primal, rIx -> grad[rIx], laplacian)@.
+dofExprM ::
+  forall r a.
+  (IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
+  DOFEnv r a ->
+  RawExpr a ->
+  DOFM r a (RawExpr a, IxExpr r -> RawExpr a, RawExpr a)
+dofExprM env = \case
+  e@(ELit {}) -> pure (e, const zeroRawExpr, zeroRawExpr)
+  e@(EScalarVar _ vid _) ->
+    case IM.lookup vid (deScalarSeeds env) of
+      Just (gFn, sE) -> pure (e, gFn, sE)
+      Nothing -> pure (e, const zeroRawExpr, zeroRawExpr)
+  e@(EOrd {}) -> pure (e, const zeroRawExpr, zeroRawExpr)
+  e@(EShapeSize {}) -> pure (e, const zeroRawExpr, zeroRawExpr)
+  e@(EUnOp _ op x) -> do
+    (px, gx, sx) <- dofExprM env x
+    let lvl = 1 + maxVarInExpr px
+        fp = unExpr (unOpDeriv1 op (rawExprToExpr px)) lvl
+        fpp = unExpr (unOpDeriv2 op (rawExprToExpr px)) lvl
+        g2 = dofDotRaw (deDiagD env) lvl gx gx
+        gOut rIx = mulRawExpr fp (gx rIx)
+        sOut = addRawExpr (mulRawExpr fp sx) (mulRawExpr fpp g2)
+    pure (e, gOut, sOut)
+  e@(EBinOp _ op x y) -> do
+    (px, gx, sx) <- dofExprM env x
+    (py, gy, sy) <- dofExprM env y
+    let lvl = 1 + max (maxVarInExpr px) (maxVarInExpr py)
+    case op of
+      BAdd ->
+        pure (e, \rIx -> addRawExpr (gx rIx) (gy rIx), addRawExpr sx sy)
+      BSub ->
+        pure (e, \rIx -> subRawExpr (gx rIx) (gy rIx), subRawExpr sx sy)
+      BMul ->
+        let cross = dofDotRaw (deDiagD env) lvl gx gy
+            gOut rIx = addRawExpr (mulRawExpr py (gx rIx)) (mulRawExpr px (gy rIx))
+            sOut = addRawExpr (addRawExpr (mulRawExpr py sx) (mulRawExpr px sy)) (mulRawExpr (mkLit 2) cross)
+         in pure (e, gOut, sOut)
+      _ ->
+        let (fxE, fyE) = binOpDeriv1 op (rawExprToExpr px) (rawExprToExpr py)
+            (fxxE, fxyE, fyyE) = binOpDeriv2 op (rawExprToExpr px) (rawExprToExpr py)
+            fx = unExpr fxE lvl
+            fy = unExpr fyE lvl
+            fxx = unExpr fxxE lvl
+            fxy = unExpr fxyE lvl
+            fyy = unExpr fyyE lvl
+            gxx = dofDotRaw (deDiagD env) lvl gx gx
+            gxy = dofDotRaw (deDiagD env) lvl gx gy
+            gyy = dofDotRaw (deDiagD env) lvl gy gy
+            gOut rIx = addRawExpr (mulRawExpr fx (gx rIx)) (mulRawExpr fy (gy rIx))
+            sOut =
+              foldl'
+                addRawExpr
+                zeroRawExpr
+                [ mulRawExpr fx sx,
+                  mulRawExpr fy sy,
+                  mulRawExpr fxx gxx,
+                  mulRawExpr (mulRawExpr (mkLit 2) fxy) gxy,
+                  mulRawExpr fyy gyy
+                ]
+         in pure (e, gOut, sOut)
+  e@(ECmp {}) -> pure (e, const zeroRawExpr, zeroRawExpr)
+  e@(ESelect _ c t f) -> do
+    (_, gt, st) <- dofExprM env t
+    (_, gf, sf) <- dofExprM env f
+    pure (e, \rIx -> mkSelect c (gt rIx) (gf rIx), mkSelect c st sf)
+  e@(ECast {}) -> pure (e, const zeroRawExpr, zeroRawExpr)
+  e@(EIndex _ node ix) -> do
+    DOFTripleNode _ gN sN <- dofNodeM env node
+    pure (e, \rIx -> mkIndex gN (IxPair rIx ix), mkIndex sN ix)
+  e@(EReduce _ mon sh v body) -> do
+    (pBody, gBodyFn, sBody) <- dofExprM env body
+    let lvl = 1 + maximum [v, maxVarInExpr pBody, maxVarInExpr sBody]
+        fv ix = rawExprToExpr (substIxVarExpr v ix pBody)
+        fg rIx ix = rawExprToExpr (substIxVarExpr v ix (gBodyFn rIx))
+        fs ix = rawExprToExpr (substIxVarExpr v ix sBody)
+        (gTab, sExpr) = dofReduceIR mon sh (deDiagD env) fv fg fs (rawExprToExpr e)
+    pure (e, \rIx -> unExpr (gTab ! rIx) lvl, unExpr sExpr lvl)
+  e@(EScalarPrim _ spec args) ->
+    case lookupPrimAttr scalarADRuleKey (spAttrs spec) of
+      Just rule ->
+        case csadDOF rule of
+          Just dofRule -> do
+            (ps, gs, ss) <- dofHExprArgsM env args
+            let lvl = 1 + maxVarInExpr e
+                (gTab, sE) = runCustomScalarDOF dofRule (deDiagD env) ps gs ss
+            pure (e, \rIx -> unExpr (gTab ! rIx) lvl, unExpr sE lvl)
+          Nothing ->
+            error ("dofExprM: ScalarPrimSpec " <> Text.unpack (spName spec) <> " has no csadDOF rule")
+      Nothing ->
+        error ("dofExprM: ScalarPrimSpec " <> Text.unpack (spName spec) <> " has no ad_scalar_rule")
+  e@(EAnnotate _ _ x) -> do
+    (_, gx, sx) <- dofExprM env x
+    pure (e, gx, sx)
+  e@(EReadSTRef _ rid) ->
+    if deSTSOff env > 0
+      then
+        pure
+          ( e,
+            \rIx -> EReadMTab (rawExprDigest e) (rid + deSTGOff env) (six @r) rIx,
+            mkReadRef (rid + deSTSOff env)
+          )
+      else pure (e, const zeroRawExpr, zeroRawExpr)
+  e@(EReadMTab _ tid sh ix) ->
+    if deSTSOff env > 0
+      then
+        pure
+          ( e,
+            \rIx -> EReadMTab (rawExprDigest e) (tid + deSTGOff env) (SIxProd (six @r) sh) (IxPair rIx ix),
+            EReadMTab (rawExprDigest e) (tid + deSTSOff env) sh ix
+          )
+      else pure (e, const zeroRawExpr, zeroRawExpr)
+  e@(ERunSTScalar _ (STProgram stms resE)) -> do
+    let baseOff = 1 + maxSTId stms
+        gOff = baseOff
+        sOff = 2 * baseOff
+        envST = env {deSTGOff = gOff, deSTSOff = sOff}
+    stms' <- concat <$> mapM (dofSTStmtM envST) stms
+    (_, gResFn, sRes) <- dofExprM envST resE
+    pure
+      ( e,
+        \rIx -> mkRunSTScalar (STProgram stms' (gResFn rIx)),
+        mkRunSTScalar (STProgram stms' sRes)
+      )
+  e@(EGuardedAffine _ aff ix dv body) -> do
+    (_, gBodyFn, sBody) <- dofExprM env body
+    pure
+      ( e,
+        \rIx -> mkGuardedAffine aff ix dv (gBodyFn rIx),
+        mkGuardedAffine aff ix dv sBody
+      )
+
+dofHExprArgsM ::
+  forall r a ts.
+  (IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
+  DOFEnv r a ->
+  HExprArgs ts ->
+  DOFM r a ([Expr a], [Tab r (Expr a)], [Expr a])
+dofHExprArgsM _ HANil = pure ([], [], [])
+dofHExprArgsM env (HACons (e :: RawExpr b) rest) = do
+  (ps, gs, ss) <- dofHExprArgsM env rest
+  case eqT @a @b of
+    Just Refl -> do
+      (pe, geFn, se) <- dofExprM env e
+      pure (rawExprToExpr pe : ps, forIx @r (rawExprToExpr . geFn) : gs, rawExprToExpr se : ss)
+    Nothing -> pure (ps, gs, ss)
+
+dofDotRaw ::
+  forall r a.
+  (IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
+  Tab r (Expr a) ->
+  Int ->
+  (IxExpr r -> RawExpr a) ->
+  (IxExpr r -> RawExpr a) ->
+  RawExpr a
+dofDotRaw diagD lvl g1 g2 =
+  withFloatAdd @a zeroRawExpr $
+    unExpr (sumIx @r (\k -> (diagD ! k) * rawExprToExpr (g1 k) * rawExprToExpr (g2 k))) lvl
+
+withFloatAdd ::
+  forall a r.
+  (TensorScalar a) =>
+  r ->
+  ((TensorMonoid AddOp a, TensorCommMonoid AddOp a) => r) ->
+  r
+withFloatAdd fb k =
+  case eqT @a @Double of
+    Just Refl -> k
+    Nothing -> case eqT @a @Float of
+      Just Refl -> k
+      Nothing -> fb
+
+isSameOpT :: forall x y. (Typeable x, Typeable y) => Bool
+isSameOpT = case eqT @x @y of
+  Just Refl -> True
+  Nothing -> False
+
+--------------------------------------------------------------------------------
+-- 3. Pure High-Level Forward Laplacian & General DOF Surface API
+--------------------------------------------------------------------------------
+
+-- | Single-pass Forward Laplacian (DOF with @L = I, D = 1@) returning
+-- @(f(x), grad f(x), Laplacian f(x))@ for a scalar-valued tensor function
+-- @f :: Tab i (Expr a) -> Expr a@.
+-- Output is plain @Expr@ / @Tab@ IR, so it composes directly with 'grad' (e.g.
+-- training PINNs w.r.t. parameters @theta@!).
+forwardLaplacian ::
+  forall i a.
+  (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
+  (Tab i (Expr a) -> Expr a) ->
+  Tab i (Expr a) ->
+  (Expr a, Tab i (Expr a), Expr a)
+forwardLaplacian f x =
+  let (vTab, gTab, sTab) = forwardLaplacianTab (\t -> forIx @'IxUnit (\_ -> f t)) x
+   in (vTab ! ixConst 0, forIx @i (\k -> gTab ! ixPair k (ixConst 0)), sTab ! ixConst 0)
+
+-- | Single-pass Forward Laplacian for vector/tensor-valued functions
+-- @f :: Tab i (Expr a) -> Tab j (Expr a)@, returning
+-- @(f(x), J_f^T(x) :: i x j, Laplacian f(x) :: j)@.
+forwardLaplacianTab ::
+  forall i j a.
+  (IxSet i, IxSet j, TensorScalar a, Floating a, Ord a, Show a) =>
+  (Tab i (Expr a) -> Tab j (Expr a)) ->
+  Tab i (Expr a) ->
+  (Tab j (Expr a), Tab ('IxProd i j) (Expr a), Tab j (Expr a))
+forwardLaplacianTab f x =
+  let eyeL = forIx @('IxProd i i) (\p -> select (ixOrd (ixFst p) .== ixOrd (ixSnd p)) 1 0)
+      diag1 = forIx @i (\_ -> 1)
+   in forwardDOFTab eyeL diag1 f x
+
+-- | Single-pass general second-order differential operator (DOF, arXiv:2402.09730)
+-- computing @L[f](x) = sum_{a,b} (L^T D L)_{ab} d^2 f / (dx_a dx_b)@ given the
+-- factorization @(L :: Tab ('IxProd r i) (Expr a), D :: Tab r (Expr a))@.
+-- Returns @(f(x), L * grad f(x), L[f](x))@.
+forwardDOF ::
+  forall r i a.
+  (IxSet r, IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
+  Tab ('IxProd r i) (Expr a) ->
+  Tab r (Expr a) ->
+  (Tab i (Expr a) -> Expr a) ->
+  Tab i (Expr a) ->
+  (Expr a, Tab r (Expr a), Expr a)
+forwardDOF lMat diagD f x =
+  let (vTab, gTab, sTab) = forwardDOFTab lMat diagD (\t -> forIx @'IxUnit (\_ -> f t)) x
+   in (vTab ! ixConst 0, forIx @r (\k -> gTab ! ixPair k (ixConst 0)), sTab ! ixConst 0)
+
+-- | General tensor-valued DOF returning @(f(x), L * J_f^T(x) :: r x j, L[f](x) :: j)@.
+forwardDOFTab ::
+  forall r i j a.
+  (IxSet r, IxSet i, IxSet j, TensorScalar a, Floating a, Ord a, Show a) =>
+  Tab ('IxProd r i) (Expr a) ->
+  Tab r (Expr a) ->
+  (Tab i (Expr a) -> Tab j (Expr a)) ->
+  Tab i (Expr a) ->
+  (Tab j (Expr a), Tab ('IxProd r j) (Expr a), Tab j (Expr a))
+forwardDOFTab lMat diagD f x =
+  let xNode = buildNode (materialize x)
+      lNode = buildNode (materialize lMat)
+      used = collectInputNamesNode xNode <> collectInputNamesNode lNode
+      nm = freshADInputName "__ad_dof" used
+      rawOut = buildNode (materialize (f (inputTab @i @a nm)))
+      seed = DOFInputSeed (six @i) lNode (zeroRawNode (six @i))
+      DOFTripleNode p0 g0 s0 = dofNode diagD (Map.singleton nm seed) rawOut
+      repl = Map.singleton nm (RawNodeDyn (six @i) xNode)
+   in ( rawNodeToTab (substInputNode repl p0),
+        rawNodeToTab (substInputNode repl g0),
+        rawNodeToTab (substInputNode repl s0)
+      )
+
+--------------------------------------------------------------------------------
+-- 4. Symmetric Matrix Decomposition `A = L^T D L` (Section 2.2 of arXiv:2402.09730)
+--------------------------------------------------------------------------------
+
+-- | Factor an @n x n@ symmetric coefficient matrix @A@ (row-major flat list of
+-- length @n * n@) via cyclic Jacobi eigendecomposition @A = S^T Sigma S@ into
+-- minimal-rank @(r, L, D)@ with @A = L^T D L@, pruning eigenvalues with
+-- @|lambda_k| <= tol@, where @L@ is @r x n@ (row-major) and @D@ has length @r@
+-- with entries in @{-1, +1}@.
+decomposeSymOperator :: Int -> Double -> [Double] -> (Int, [Double], [Double])
+decomposeSymOperator n tol mat0
+  | n <= 0 = (0, [], [])
+  | length mat0 /= n * n = error "decomposeSymOperator: expected n*n elements"
+  | otherwise =
+      let -- Symmetrize input matrix
+          aInit =
+            Map.fromList
+              [ ((i, j), 0.5 * (mat0 !! (i * n + j) + mat0 !! (j * n + i)))
+                | i <- [0 .. n - 1],
+                  j <- [0 .. n - 1]
+              ]
+          vInit =
+            Map.fromList
+              [ ((i, j), if i == j then 1.0 else 0.0)
+                | i <- [0 .. n - 1],
+                  j <- [0 .. n - 1]
+              ]
+          (aFin, vFin) = jacobiSweeps (60 :: Int) aInit vInit
+          eigs = [(aFin Map.! (k, k), [vFin Map.! (j, k) | j <- [0 .. n - 1]]) | k <- [0 .. n - 1]]
+          kept = [(lam, vec) | (lam, vec) <- eigs, abs lam > tol]
+          r = length kept
+          lRows = concatMap (\(lam, vec) -> map (* sqrt (abs lam)) vec) kept
+          dVals = [if lam >= 0 then 1.0 else (-1.0) | (lam, _) <- kept]
+       in (r, lRows, dVals)
+  where
+    jacobiSweeps 0 a v = (a, v)
+    jacobiSweeps iter a v =
+      let offMax =
+            maximum
+              ( 0.0
+                  : [ abs (a Map.! (p, q))
+                      | p <- [0 .. n - 1],
+                        q <- [p + 1 .. n - 1]
+                    ]
+              )
+       in if offMax <= 1.0e-14
+            then (a, v)
+            else
+              let (a', v') =
+                    foldl'
+                      (\(am, vm) (p, q) -> jacobiRotate p q am vm)
+                      (a, v)
+                      [(p, q) | p <- [0 .. n - 1], q <- [p + 1 .. n - 1]]
+               in jacobiSweeps (iter - 1) a' v'
+
+    jacobiRotate p q a v =
+      let apq = a Map.! (p, q)
+       in if abs apq <= 1.0e-15
+            then (a, v)
+            else
+              let app = a Map.! (p, p)
+                  aqq = a Map.! (q, q)
+                  tau = (aqq - app) / (2.0 * apq)
+                  t =
+                    if tau >= 0
+                      then 1.0 / (tau + sqrt (1.0 + tau * tau))
+                      else (-1.0) / (negate tau + sqrt (1.0 + tau * tau))
+                  c = 1.0 / sqrt (1.0 + t * t)
+                  s = t * c
+                  a1 =
+                    foldl'
+                      ( \m r ->
+                          if r == p || r == q
+                            then m
+                            else
+                              let arp = m Map.! (r, p)
+                                  arq = m Map.! (r, q)
+                                  nrp = c * arp - s * arq
+                                  nrq = s * arp + c * arq
+                               in Map.insert (r, p) nrp
+                                    . Map.insert (p, r) nrp
+                                    . Map.insert (r, q) nrq
+                                    . Map.insert (q, r) nrq
+                                    $ m
+                      )
+                      a
+                      [0 .. n - 1]
+                  a2 =
+                    Map.insert (p, p) (app - t * apq)
+                      . Map.insert (q, q) (aqq + t * apq)
+                      . Map.insert (p, q) 0.0
+                      . Map.insert (q, p) 0.0
+                      $ a1
+                  v1 =
+                    foldl'
+                      ( \m r ->
+                          let vrp = m Map.! (r, p)
+                              vrq = m Map.! (r, q)
+                           in Map.insert (r, p) (c * vrp - s * vrq)
+                                . Map.insert (r, q) (s * vrp + c * vrq)
+                                $ m
+                      )
+                      v
+                      [0 .. n - 1]
+               in (a2, v1)

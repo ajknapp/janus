@@ -35,19 +35,23 @@ module Janus.Tensor.Types
     emptyPrimAttrs,
     insertPrimAttr,
     lookupPrimAttr,
+    primAttrKeys,
   )
 where
 
 import Data.Constraint.Compose (ComposeC)
 import Data.Constraint.Extras (Has (argDict))
 import qualified Data.Dependent.HashMap as DHM
+import Data.Dependent.Sum (DSum (..))
 import Data.Functor.Identity (Identity (..))
 import Data.GADT.Compare (GCompare (..), GEq (..), GOrdering (..))
 import Data.GADT.Show (GShow (..), defaultGshowsPrec)
 import Data.Hashable (Hashable (..))
 import qualified Data.Kind as K
+import Data.List (sort)
 import Data.Proxy (Proxy (..))
 import Data.Some (Some (..))
+import qualified Data.Text as Text
 import Data.Type.Equality ((:~:) (..))
 import Data.Type.Ord (OrderingI (..))
 import Foreign.Ptr (Ptr)
@@ -175,3 +179,9 @@ insertPrimAttr k v = DHM.insert k (Identity v)
 
 lookupPrimAttr :: PrimAttrKey v -> PrimAttrMap -> Maybe v
 lookupPrimAttr k m = runIdentity <$> DHM.lookup k m
+
+-- | Deterministically sorted list of tag names present in a 'PrimAttrMap'
+-- (used for Merkle SHA-256 digesting of 'EAnnotate' / 'NAnnotate' nodes).
+primAttrKeys :: PrimAttrMap -> [Text.Text]
+primAttrKeys m =
+  sort [Text.pack (symbolVal p) | (PrimAttrKey p :=> _) <- DHM.toList m]
