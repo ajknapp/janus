@@ -1,4 +1,5 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE DeriveFunctor #-}
 {-# LANGUAGE DerivingStrategies #-}
@@ -45,8 +46,13 @@ module Janus.Tensor.IR
     RawExpr (..),
     rawExprDigest,
     Expr (..),
+    mkExprOpen,
+    unExpr,
     buildExpr,
     liftRawExpr,
+    mapExpr1,
+    mapExpr2,
+    mapExpr3,
 
     -- * Table Nodes (`RawNode` & Level-Indexed `TNode`)
     HNodeArgs (..),
@@ -78,6 +84,8 @@ module Janus.Tensor.IR
     TensorTab,
     fromNode,
     materialize,
+    nodeIsClosed,
+    memoClosedNode,
 
     -- * Smart Constructors (Merkle-Hashed & Beta-Eta Simplifying)
     mkLit,
@@ -88,11 +96,15 @@ module Janus.Tensor.IR
     mkBinOp,
     mkCmp,
     mkSelect,
+    mkIf,
+    mkLet,
     mkCast,
     mkIndex,
     mkReduce,
     mkScalarPrim,
     mkAnnotateExpr,
+    mkReadSTRef,
+    mkReadMTab,
     mkRunSTScalar,
     mkGuardedAffine,
     mkInput,
@@ -109,7 +121,9 @@ module Janus.Tensor.IR
   )
 where
 
+import Control.Monad.State.Strict (State, evalState, gets, modify')
 import qualified Crypto.Hash.SHA256 as SHA256
+import Data.Bits (shiftL, shiftR, testBit, (.|.))
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Base16 as B16
 import qualified Data.ByteString.Builder as BSB
@@ -117,6 +131,7 @@ import qualified Data.ByteString.Char8 as BS8
 import Data.Distributive (Distributive (..))
 import Data.Functor.Rep (Representable (..), distributeRep)
 import Data.Int (Int64)
+import qualified Data.IntSet as IS
 import qualified Data.Kind as K
 import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
@@ -270,6 +285,10 @@ data ScalarUnOp a where
   ULog1p :: (Floating a) => ScalarUnOp a
   UExpm1 :: (Floating a) => ScalarUnOp a
   URsqrt :: (Floating a) => ScalarUnOp a
+  UFloor :: (Floating a) => ScalarUnOp a
+  UCeil :: (Floating a) => ScalarUnOp a
+  UTrunc :: (Floating a) => ScalarUnOp a
+  URound :: (Floating a) => ScalarUnOp a
   UNot :: ScalarUnOp Bool
 
 unOpTag :: ScalarUnOp a -> BS.ByteString
@@ -302,6 +321,10 @@ unOpTag = \case
   ULog1p -> "log1p"
   UExpm1 -> "expm1"
   URsqrt -> "rsqrt"
+  UFloor -> "floor"
+  UCeil -> "ceil"
+  UTrunc -> "trunc"
+  URound -> "round"
   UNot -> "not"
 
 data ScalarBinOp a where
@@ -310,6 +333,7 @@ data ScalarBinOp a where
   BMul :: (Num a) => ScalarBinOp a
   BDiv :: (Fractional a) => ScalarBinOp a
   BPow :: (Floating a) => ScalarBinOp a
+  BFMod :: (Floating a) => ScalarBinOp a
   BQuot :: (Integral a) => ScalarBinOp a
   BRem :: (Integral a) => ScalarBinOp a
   BAnd :: ScalarBinOp Bool
@@ -322,6 +346,7 @@ binOpTag = \case
   BMul -> "mul"
   BDiv -> "div"
   BPow -> "pow"
+  BFMod -> "fmod"
   BQuot -> "quot"
   BRem -> "rem"
   BAnd -> "and"
@@ -357,6 +382,12 @@ data RawExpr (a :: K.Type) where
   EBinOp :: (TensorScalar a) => !Digest -> !(ScalarBinOp a) -> !(RawExpr a) -> !(RawExpr a) -> RawExpr a
   ECmp :: (TensorScalar a, Ord a) => !Digest -> !ScalarCmpOp -> !(RawExpr a) -> !(RawExpr a) -> RawExpr Bool
   ESelect :: (TensorScalar a) => !Digest -> !(RawExpr Bool) -> !(RawExpr a) -> !(RawExpr a) -> RawExpr a
+  -- | Short-circuiting conditional: evaluates @cond@ first and only executes
+  -- the taken branch (safe for division-by-zero, @log(<=0)@, and AD guards).
+  EIf :: (TensorScalar a) => !Digest -> !(RawExpr Bool) -> !(RawExpr a) -> !(RawExpr a) -> RawExpr a
+  -- | Scoped scalar let-binding: evaluates @rhs@ once, binds it to scalar
+  -- variable @vid@ (referenced via 'EScalarVar'), and evaluates @body@.
+  ELet :: (TensorScalar a, TensorScalar b) => !Digest -> !Int -> !(RawExpr a) -> !(RawExpr b) -> RawExpr b
   ECast :: (TensorScalar a, TensorScalar b) => !Digest -> !(RawExpr a) -> RawExpr b
   EIndex :: (TensorScalar a) => !Digest -> !(RawNode i a) -> !(IxExpr i) -> RawExpr a
   EReduce :: (TensorScalar a) => !Digest -> !(SomeMonoid a) -> !(SIx i) -> !Int -> !(RawExpr a) -> RawExpr a
@@ -380,6 +411,8 @@ rawExprDigest = \case
   EBinOp d _ _ _ -> d
   ECmp d _ _ _ -> d
   ESelect d _ _ _ -> d
+  EIf d _ _ _ -> d
+  ELet d _ _ _ -> d
   ECast d _ -> d
   EIndex d _ _ -> d
   EReduce d _ _ _ _ -> d
@@ -390,15 +423,66 @@ rawExprDigest = \case
   ERunSTScalar d _ -> d
   EGuardedAffine d _ _ _ _ -> d
 
--- | Level-indexed pure functional surface scalar expression (O(1) HOAS binder
--- allocation without @IO@ or @StableName@).
-newtype Expr (a :: K.Type) = Expr {unExpr :: Int -> RawExpr a}
+-- | Level-indexed pure functional surface scalar expression.
+--
+-- Expressions whose AST does not depend on an enclosing HOAS binder level are
+-- represented as strict 'ExprConst', preserving GHC heap sharing in O(1) across
+-- plain Haskell @let@-bindings so downstream auto-CSE collapses shared DAGs in
+-- linear time without requiring manual 'letExpr'.
+-- | Pure lazy bitwise trie memoizing @Int -> a@ so shared 'ExprOpen' values
+-- (e.g., expressions derived from 'reduceIx', 'letExpr', or 'runTensorSTScalar')
+-- preserve Haskell DAG sharing across repeated evaluations at the same binder
+-- level instead of exponentially re-evaluating HOAS closures.
+data WordTrie a = WordTrie a (WordTrie a) (WordTrie a)
+
+buildWordTrie :: (Word -> a) -> Word -> Word -> WordTrie a
+buildWordTrie f !acc !bit =
+  WordTrie
+    (f acc)
+    (buildWordTrie f acc (bit `shiftL` 1))
+    (buildWordTrie f (acc .|. bit) (bit `shiftL` 1))
+
+lookupWordTrie :: WordTrie a -> Word -> a
+lookupWordTrie (WordTrie z ev od) w
+  | w == 0 = z
+  | testBit w 0 = lookupWordTrie od (w `shiftR` 1)
+  | otherwise = lookupWordTrie ev (w `shiftR` 1)
+
+memoInt :: (Int -> a) -> (Int -> a)
+memoInt f =
+  let !trie = buildWordTrie (f . fromIntegral) 0 1
+   in \k -> lookupWordTrie trie (fromIntegral k)
+
+data Expr (a :: K.Type)
+  = ExprConst !(RawExpr a)
+  | ExprOpen (Int -> RawExpr a)
+
+-- | Construct a level-indexed 'ExprOpen' whose HOAS function is memoized by
+-- binder level, preserving O(|DAG|) sharing through plain Haskell @let@ bindings.
+mkExprOpen :: (Int -> RawExpr a) -> Expr a
+mkExprOpen = ExprOpen . memoInt
+
+unExpr :: Expr a -> Int -> RawExpr a
+unExpr (ExprConst r) _ = r
+unExpr (ExprOpen f) l = f l
 
 buildExpr :: Expr a -> RawExpr a
-buildExpr (Expr f) = f 0
+buildExpr e = unExpr e 0
 
 liftRawExpr :: RawExpr a -> Expr a
-liftRawExpr r = Expr (const r)
+liftRawExpr = ExprConst
+
+mapExpr1 :: (RawExpr a -> RawExpr b) -> Expr a -> Expr b
+mapExpr1 f (ExprConst x) = ExprConst (f x)
+mapExpr1 f (ExprOpen gx) = mkExprOpen (f . gx)
+
+mapExpr2 :: (RawExpr a -> RawExpr b -> RawExpr c) -> Expr a -> Expr b -> Expr c
+mapExpr2 f (ExprConst x) (ExprConst y) = ExprConst (f x y)
+mapExpr2 f ex ey = mkExprOpen (\l -> f (unExpr ex l) (unExpr ey l))
+
+mapExpr3 :: (RawExpr a -> RawExpr b -> RawExpr c -> RawExpr d) -> Expr a -> Expr b -> Expr c -> Expr d
+mapExpr3 f (ExprConst x) (ExprConst y) (ExprConst z) = ExprConst (f x y z)
+mapExpr3 f ex ey ez = mkExprOpen (\l -> f (unExpr ex l) (unExpr ey l) (unExpr ez l))
 
 --------------------------------------------------------------------------------
 -- 4. Table Nodes (`RawNode`, `TNode`), `STProgram`, `AccumProgram`, & `ContractSpec`
@@ -731,45 +815,238 @@ instance (IxSet i) => Trace (Tab i) where
   trace m = sum [tabIndex (tabIndex m ix) ix | ix <- staticTabIndices @i]
 
 instance (TensorScalar a, Num a, Show a) => Num (Expr a) where
-  fromInteger n = Expr (\_ -> mkLit (fromInteger n))
-  Expr f + Expr g = Expr (\l -> mkBinOp BAdd (f l) (g l))
-  Expr f - Expr g = Expr (\l -> mkBinOp BSub (f l) (g l))
-  Expr f * Expr g = Expr (\l -> mkBinOp BMul (f l) (g l))
-  negate (Expr f) = Expr (mkUnOp UNeg . f)
-  abs (Expr f) = Expr (mkUnOp UAbs . f)
-  signum (Expr f) = Expr (mkUnOp USignum . f)
+  fromInteger n = ExprConst (mkLit (fromInteger n))
+  (+) = mapExpr2 (mkBinOp BAdd)
+  (-) = mapExpr2 (mkBinOp BSub)
+  (*) = mapExpr2 (mkBinOp BMul)
+  negate = mapExpr1 (mkUnOp UNeg)
+  abs = mapExpr1 (mkUnOp UAbs)
+  signum = mapExpr1 (mkUnOp USignum)
 
 instance (TensorScalar a, Fractional a, Show a) => Fractional (Expr a) where
-  fromRational q = Expr (\_ -> mkLit (fromRational q))
-  Expr f / Expr g = Expr (\l -> mkBinOp BDiv (f l) (g l))
-  recip (Expr f) = Expr (mkUnOp URecip . f)
+  fromRational q = ExprConst (mkLit (fromRational q))
+  (/) = mapExpr2 (mkBinOp BDiv)
+  recip = mapExpr1 (mkUnOp URecip)
 
 instance (TensorScalar a, Floating a, Show a) => Floating (Expr a) where
-  pi = Expr (\_ -> mkLit pi)
-  exp (Expr f) = Expr (mkUnOp UExp . f)
-  log (Expr f) = Expr (mkUnOp ULog . f)
-  sqrt (Expr f) = Expr (mkUnOp USqrt . f)
-  Expr f ** Expr g = Expr (\l -> mkBinOp BPow (f l) (g l))
-  sin (Expr f) = Expr (mkUnOp USin . f)
-  cos (Expr f) = Expr (mkUnOp UCos . f)
-  tan (Expr f) = Expr (mkUnOp UTan . f)
-  asin (Expr f) = Expr (mkUnOp UAsin . f)
-  acos (Expr f) = Expr (mkUnOp UAcos . f)
-  atan (Expr f) = Expr (mkUnOp UAtan . f)
-  sinh (Expr f) = Expr (mkUnOp USinh . f)
-  cosh (Expr f) = Expr (mkUnOp UCosh . f)
-  tanh (Expr f) = Expr (mkUnOp UTanh . f)
-  asinh (Expr f) = Expr (mkUnOp UAsinh . f)
-  acosh (Expr f) = Expr (mkUnOp UAcosh . f)
-  atanh (Expr f) = Expr (mkUnOp UAtanh . f)
+  pi = ExprConst (mkLit pi)
+  exp = mapExpr1 (mkUnOp UExp)
+  log = mapExpr1 (mkUnOp ULog)
+  sqrt = mapExpr1 (mkUnOp USqrt)
+  (**) = mapExpr2 (mkBinOp BPow)
+  sin = mapExpr1 (mkUnOp USin)
+  cos = mapExpr1 (mkUnOp UCos)
+  tan = mapExpr1 (mkUnOp UTan)
+  asin = mapExpr1 (mkUnOp UAsin)
+  acos = mapExpr1 (mkUnOp UAcos)
+  atan = mapExpr1 (mkUnOp UAtan)
+  sinh = mapExpr1 (mkUnOp USinh)
+  cosh = mapExpr1 (mkUnOp UCosh)
+  tanh = mapExpr1 (mkUnOp UTanh)
+  asinh = mapExpr1 (mkUnOp UAsinh)
+  acosh = mapExpr1 (mkUnOp UAcosh)
+  atanh = mapExpr1 (mkUnOp UAtanh)
 
 instance (TensorScalar a, Num a, Show a) => Conjugate (Expr a) where
   conjugate = id
 
+letTabProbeLevel :: Int
+letTabProbeLevel = 100000
+
+-- | Derive a deterministic, collision-free variable-ID base in
+-- @[1_000_000 .. 1_000_000 + 2^32 * 1024)@ from a closed node's SHA-256
+-- 'Digest', so every closed table builds ONCE into a single canonical
+-- 'RawNode' whose internal loop\/let IDs never collide with outer 'forIx'
+-- scopes (levels @0..99_999@) or other tables during 'OptILP' fusion.
+digestBaseLevel :: Digest -> Int
+digestBaseLevel dig =
+  let bs = getDigest dig
+      b i = fromIntegral (BS.index bs i) :: Int
+      h32 =
+        if BS.length bs >= 4
+          then b 0 + b 1 * 256 + b 2 * 65536 + b 3 * 16777216
+          else 0
+   in 1000000 + h32 * 1024
+
+-- | Check whether a 'RawNode' built at 'letTabProbeLevel' has zero free
+-- enclosing index, scalar, or 'TensorST' variables (memoized by 'Digest').
+nodeIsClosed :: RawNode i a -> Bool
+nodeIsClosed root =
+  let (freeIx, freeSc, hasST) = evalState (goNode root) (Map.empty, Map.empty)
+   in IS.null freeIx && IS.null freeSc && not hasST
+  where
+    emptyFV = (IS.empty, IS.empty, False)
+    mergeFV (a1, b1, c1) (a2, b2, c2) = (IS.union a1 a2, IS.union b1 b2, c1 || c2)
+    delIx v (a, b, c) = (IS.delete v a, b, c)
+    delSc v (a, b, c) = (a, IS.delete v b, c)
+
+    goIx :: IxExpr k -> State (Map.Map Digest (IS.IntSet, IS.IntSet, Bool), Map.Map Digest (IS.IntSet, IS.IntSet, Bool)) (IS.IntSet, IS.IntSet, Bool)
+    goIx = \case
+      IxVar v _ -> pure (IS.singleton v, IS.empty, False)
+      IxConst {} -> pure emptyFV
+      IxPair a b -> mergeFV <$> goIx a <*> goIx b
+      IxFst p -> goIx p
+      IxSnd p -> goIx p
+      IxInL _ a -> goIx a
+      IxInR _ b -> goIx b
+      IxTagE _ a -> goIx a
+      IxUntagE a -> goIx a
+      IxApplyIso _ a -> goIx a
+      IxApplyPrism _ a -> goIx a
+      IxFromOrd _ e -> goExpr e
+
+    goExpr :: RawExpr b -> State (Map.Map Digest (IS.IntSet, IS.IntSet, Bool), Map.Map Digest (IS.IntSet, IS.IntSet, Bool)) (IS.IntSet, IS.IntSet, Bool)
+    goExpr expr = do
+      let dig = rawExprDigest expr
+      mHit <- gets (Map.lookup dig . fst)
+      case mHit of
+        Just r -> pure r
+        Nothing -> do
+          res <- case expr of
+            ELit {} -> pure emptyFV
+            EScalarVar _ v _ -> pure (IS.empty, IS.singleton v, False)
+            EOrd _ ix -> goIx ix
+            EShapeSize {} -> pure emptyFV
+            EUnOp _ _ x -> goExpr x
+            EBinOp _ _ x y -> mergeFV <$> goExpr x <*> goExpr y
+            ECmp _ _ x y -> mergeFV <$> goExpr x <*> goExpr y
+            ESelect _ c t f -> mergeFV <$> goExpr c <*> (mergeFV <$> goExpr t <*> goExpr f)
+            EIf _ c t f -> mergeFV <$> goExpr c <*> (mergeFV <$> goExpr t <*> goExpr f)
+            ELet _ v rhs body -> mergeFV <$> goExpr rhs <*> (delSc v <$> goExpr body)
+            ECast _ x -> goExpr x
+            EIndex _ n ix -> mergeFV <$> goNode n <*> goIx ix
+            EReduce _ _ _ v body -> delIx v <$> goExpr body
+            EScalarPrim _ _ args -> goHExprs args
+            EAnnotate _ _ x -> goExpr x
+            EReadSTRef {} -> pure (IS.empty, IS.empty, True)
+            EReadMTab _ _ _ ix -> mergeFV (IS.empty, IS.empty, True) <$> goIx ix
+            ERunSTScalar _ (STProgram stms r) -> goSTBlock stms (Just r)
+            EGuardedAffine _ _ ix dv body -> mergeFV <$> goIx ix <*> (delIx dv <$> goExpr body)
+          modify' (\(em, nm) -> (Map.insert dig res em, nm))
+          pure res
+
+    goHExprs :: HExprArgs ts -> State (Map.Map Digest (IS.IntSet, IS.IntSet, Bool), Map.Map Digest (IS.IntSet, IS.IntSet, Bool)) (IS.IntSet, IS.IntSet, Bool)
+    goHExprs HANil = pure emptyFV
+    goHExprs (HACons e rest) = mergeFV <$> goExpr e <*> goHExprs rest
+
+    goHNodes :: HNodeArgs shs b -> State (Map.Map Digest (IS.IntSet, IS.IntSet, Bool), Map.Map Digest (IS.IntSet, IS.IntSet, Bool)) (IS.IntSet, IS.IntSet, Bool)
+    goHNodes HNNil = pure emptyFV
+    goHNodes (HNCons n rest) = mergeFV <$> goNode n <*> goHNodes rest
+
+    goSTBlock stms mRes =
+      let boundRefs = IS.fromList [rid | STNewRef rid _ <- stms]
+          boundMTabs = IS.fromList [tid | STNewMTab tid _ _ <- stms]
+          goST = \case
+            STNewRef _ e -> goExpr e
+            STWriteRef rid e ->
+              mergeFV (IS.empty, IS.empty, not (IS.member rid boundRefs)) <$> goExpr e
+            STNewMTab _ _ n -> goNode n
+            STWriteMTab tid _ ix e ->
+              mergeFV (IS.empty, IS.empty, not (IS.member tid boundMTabs)) <$> (mergeFV <$> goIx ix <*> goExpr e)
+            STFor _ v body -> delIx v . foldl mergeFV emptyFV <$> mapM goST body
+            STWhile c body -> mergeFV <$> goExpr c <*> (foldl mergeFV emptyFV <$> mapM goST body)
+            STWhen c body -> mergeFV <$> goExpr c <*> (foldl mergeFV emptyFV <$> mapM goST body)
+       in do
+            sRes <- foldl mergeFV emptyFV <$> mapM goST stms
+            rRes <- maybe (pure emptyFV) goExpr mRes
+            let (fi, fs, _) = mergeFV sRes rRes
+                hasOuterST = anyFreeST boundRefs boundMTabs stms mRes
+            pure (fi, fs, hasOuterST)
+
+    anyFreeST :: IS.IntSet -> IS.IntSet -> [STStmt] -> Maybe (RawExpr b) -> Bool
+    anyFreeST br bm stms mRes = any chkST stms || maybe False chkE mRes
+      where
+        chkST = \case
+          STNewRef _ e -> chkE e
+          STWriteRef r e -> not (IS.member r br) || chkE e
+          STNewMTab {} -> False
+          STWriteMTab t _ ix e -> not (IS.member t bm) || chkIx ix || chkE e
+          STFor _ _ b -> any chkST b
+          STWhile c b -> chkE c || any chkST b
+          STWhen c b -> chkE c || any chkST b
+        chkIx :: IxExpr k -> Bool
+        chkIx = \case
+          IxPair a b -> chkIx a || chkIx b
+          IxFst p -> chkIx p
+          IxSnd p -> chkIx p
+          IxInL _ a -> chkIx a
+          IxInR _ b -> chkIx b
+          IxTagE _ a -> chkIx a
+          IxUntagE a -> chkIx a
+          IxApplyIso _ a -> chkIx a
+          IxApplyPrism _ a -> chkIx a
+          IxFromOrd _ e -> chkE e
+          _ -> False
+        chkE :: RawExpr c -> Bool
+        chkE = \case
+          EOrd _ ix -> chkIx ix
+          EUnOp _ _ x -> chkE x
+          EBinOp _ _ x y -> chkE x || chkE y
+          ECmp _ _ x y -> chkE x || chkE y
+          ESelect _ c t f -> chkE c || chkE t || chkE f
+          EIf _ c t f -> chkE c || chkE t || chkE f
+          ELet _ _ rhs body -> chkE rhs || chkE body
+          ECast _ x -> chkE x
+          EIndex _ _ ix -> chkIx ix
+          EReduce _ _ _ _ body -> chkE body
+          EScalarPrim _ _ args -> chkH args
+          EAnnotate _ _ x -> chkE x
+          EReadSTRef _ r -> not (IS.member r br)
+          EReadMTab _ t _ ix -> not (IS.member t bm) || chkIx ix
+          ERunSTScalar {} -> False
+          EGuardedAffine _ _ ix _ body -> chkIx ix || chkE body
+          _ -> False
+        chkH :: HExprArgs ts -> Bool
+        chkH HANil = False
+        chkH (HACons e rest) = chkE e || chkH rest
+
+    goAcc = \case
+      AccumWrite ix e -> mergeFV <$> goIx ix <*> goExpr e
+      AccumParFor _ v body -> delIx v . foldl mergeFV emptyFV <$> mapM goAcc body
+      AccumWhen c body -> mergeFV <$> goExpr c <*> (foldl mergeFV emptyFV <$> mapM goAcc body)
+
+    goNode :: RawNode j b -> State (Map.Map Digest (IS.IntSet, IS.IntSet, Bool), Map.Map Digest (IS.IntSet, IS.IntSet, Bool)) (IS.IntSet, IS.IntSet, Bool)
+    goNode node = do
+      let dig = rawNodeDigest node
+      mHit <- gets (Map.lookup dig . snd)
+      case mHit of
+        Just r -> pure r
+        Nothing -> do
+          res <- case node of
+            NInput {} -> pure emptyFV
+            NFor _ _ v body -> delIx v <$> goExpr body
+            NReindex _ _ inner -> goNode inner
+            NScatter _ _ _ _ v dstIx valE -> delIx v <$> (mergeFV <$> goIx dstIx <*> goExpr valE)
+            NRunAccum _ _ _ (AccumProgram stms) -> foldl mergeFV emptyFV <$> mapM goAcc stms
+            NRunST _ _ (STProgram stms _) -> goSTBlock stms (Nothing :: Maybe (RawExpr Int64))
+            NScan _ _ initE xs cv xv stepE ->
+              mergeFV <$> goExpr initE <*> (mergeFV <$> goNode xs <*> (delSc cv . delSc xv <$> goExpr stepE))
+            NAssocScan _ _ _ xs -> goNode xs
+            NContract _ _ spec -> foldl mergeFV emptyFV <$> mapM (\(ContractOperand n _) -> goNode n) (csOperands spec)
+            NKernelPrim _ _ args -> goHNodes args
+            NAnnotate _ _ inner -> goNode inner
+          modify' (\(em, nm) -> (em, Map.insert dig res nm))
+          pure res
+
+-- | Memoize a closed 'TNode' once into a single canonical 'RawNode' at its
+-- deterministic SHA-256 variable-ID base; open 'TNode's remain level-indexed.
+memoClosedNode :: (TensorScalar a) => TNode i a -> Either (RawNode i a) (Int -> RawNode i a)
+memoClosedNode (TNode mkN) =
+  let probed = mkN letTabProbeLevel
+   in if nodeIsClosed probed
+        then
+          let !base = digestBaseLevel (rawNodeDigest probed)
+              !raw = mkN base
+           in Left raw
+        else Right mkN
+
 fromNode :: (TensorScalar a) => TNode i a -> Tab i (Expr a)
-fromNode (TNode mkN) =
-  let sh = rawNodeShape (mkN 0)
-   in Tab sh (\ix -> Expr (\lvl -> mkIndex (mkN lvl) ix))
+fromNode tn =
+  case memoClosedNode tn of
+    Left raw -> Tab (rawNodeShape raw) (\ix -> ExprConst (mkIndex raw ix))
+    Right mkN ->
+      let !mkNMemo = memoInt mkN
+       in Tab (rawNodeShape (mkNMemo 0)) (\ix -> mkExprOpen (\lvl -> mkIndex (mkNMemo lvl) ix))
 
 -- | Materialize a 'Tab' into a shareable 'TNode' IR node (with automatic
 -- η-contraction: @forIx (\\i -> n ! i) === n@).
@@ -810,6 +1087,17 @@ mkCmp op x y = ECmp (mkIRDigest "Cmp" [cmpOpTag op, encText (scalarName (Proxy @
 mkSelect :: forall a. (TensorScalar a) => RawExpr Bool -> RawExpr a -> RawExpr a -> RawExpr a
 mkSelect c t f = ESelect (mkIRDigest "Sel" [encText (scalarName (Proxy @a))] [rawExprDigest c, rawExprDigest t, rawExprDigest f]) c t f
 
+mkIf :: forall a. (TensorScalar a) => RawExpr Bool -> RawExpr a -> RawExpr a -> RawExpr a
+mkIf c t f = EIf (mkIRDigest "If" [encText (scalarName (Proxy @a))] [rawExprDigest c, rawExprDigest t, rawExprDigest f]) c t f
+
+mkLet :: forall a b. (TensorScalar a, TensorScalar b) => Int -> RawExpr a -> RawExpr b -> RawExpr b
+mkLet vid rhs body =
+  ELet
+    (mkIRDigest "Let" [encInt vid, encText (scalarName (Proxy @a)), encText (scalarName (Proxy @b))] [rawExprDigest rhs, rawExprDigest body])
+    vid
+    rhs
+    body
+
 mkCast :: forall a b. (TensorScalar a, TensorScalar b) => RawExpr a -> RawExpr b
 mkCast x = ECast (mkIRDigest "Cast" [encText (scalarName (Proxy @a)), encText (scalarName (Proxy @b))] [rawExprDigest x]) x
 
@@ -826,6 +1114,14 @@ mkScalarPrim spec args =
 
 mkAnnotateExpr :: (TensorScalar a) => PrimAttrMap -> RawExpr a -> RawExpr a
 mkAnnotateExpr attrs e = EAnnotate (mkIRDigest "AnnE" (map encText (primAttrKeys attrs)) [rawExprDigest e]) attrs e
+
+mkReadSTRef :: forall a. (TensorScalar a) => Int -> RawExpr a
+mkReadSTRef rid =
+  EReadSTRef (mkIRDigest "RdRef" [encInt rid, encText (scalarName (Proxy @a))] []) rid
+
+mkReadMTab :: forall i a. (TensorScalar a) => Int -> SIx i -> IxExpr i -> RawExpr a
+mkReadMTab tid sh ix =
+  EReadMTab (mkIRDigest "RdMT" [encInt tid, sixDigest sh, encText (scalarName (Proxy @a))] [ixExprDigest ix]) tid sh ix
 
 mkRunSTScalar :: (TensorScalar a) => STProgram (RawExpr a) -> RawExpr a
 mkRunSTScalar prog =

@@ -31,11 +31,15 @@ module Janus.Tensor
     module Janus.Tensor.ST,
     module Janus.Tensor.DSL,
     module Janus.Tensor.Linear,
+    module Janus.Tensor.Linalg,
+    module Janus.Tensor.Pack,
+    module Janus.Tensor.PRNG,
     module Janus.Tensor.Contract.Hypergraph,
     module Janus.Tensor.Contract.Plan,
     module Janus.Tensor.Contract.Recognize,
     module Janus.Tensor.Bench,
     module Janus.Tensor.Compile,
+    module Janus.Tensor.Compile.CSE,
     module Janus.Tensor.Compile.Cluster,
     module Janus.Tensor.Compile.Fuse,
     module Janus.Tensor.Compile.ILP,
@@ -48,6 +52,7 @@ where
 import Janus.Tensor.Algebra
 import Janus.Tensor.Bench
 import Janus.Tensor.Compile
+import Janus.Tensor.Compile.CSE
 import Janus.Tensor.Compile.Cluster
 import Janus.Tensor.Compile.Fuse
 import Janus.Tensor.Compile.ILP
@@ -59,8 +64,11 @@ import Janus.Tensor.Custom
 import Janus.Tensor.DSL hiding (inputNode, inputTab)
 import Janus.Tensor.IR hiding (mkScalarPrim)
 import Janus.Tensor.Index
+import Janus.Tensor.Linalg
 import Janus.Tensor.Linear
 import Janus.Tensor.Lower.CPU
 import Janus.Tensor.Lower.CUDA
+import Janus.Tensor.PRNG
+import Janus.Tensor.Pack
 import Janus.Tensor.ST
 import Janus.Tensor.Types

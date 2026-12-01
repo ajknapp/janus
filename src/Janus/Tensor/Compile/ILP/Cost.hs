@@ -153,6 +153,10 @@ unOpCost = \case
   ULog1p -> 14.0
   UExpm1 -> 14.0
   URsqrt -> 8.0
+  UFloor -> 2.0
+  UCeil -> 2.0
+  UTrunc -> 2.0
+  URound -> 2.0
   UNot -> 1.0
 
 binOpCost :: ScalarBinOp a -> Double
@@ -162,6 +166,7 @@ binOpCost = \case
   BMul -> 1.0
   BDiv -> 6.0
   BPow -> 28.0
+  BFMod -> 10.0
   BQuot -> 8.0
   BRem -> 8.0
   BAnd -> 1.0
@@ -182,6 +187,8 @@ exprComputeCost defDyn env = go
       EBinOp _ op x y -> binOpCost op + go x + go y
       ECmp _ _ x y -> 1.0 + go x + go y
       ESelect _ c t f -> 1.5 + go c + go t + go f
+      EIf _ c t f -> 2.0 + go c + 0.5 * (go t + go f)
+      ELet _ _ rhs body -> 0.5 + go rhs + go body
       ECast _ x -> 1.0 + go x
       EIndex _ _ ix -> 1.0 + ixCost ix
       EReduce _ _ sh _ body ->
@@ -238,6 +245,8 @@ exprContainsReduce = go
       EBinOp _ _ x y -> go x || go y
       ECmp _ _ x y -> go x || go y
       ESelect _ c t f -> go c || go t || go f
+      EIf _ c t f -> go c || go t || go f
+      ELet _ _ rhs body -> go rhs || go body
       ECast _ x -> go x
       EIndex _ _ ix -> goIx ix
       EReduce {} -> True
@@ -279,6 +288,8 @@ exprContainsST = go
       EBinOp _ _ x y -> go x || go y
       ECmp _ _ x y -> go x || go y
       ESelect _ c t f -> go c || go t || go f
+      EIf _ c t f -> go c || go t || go f
+      ELet _ _ rhs body -> go rhs || go body
       ECast _ x -> go x
       EIndex _ _ ix -> goIx ix
       EReduce _ _ _ _ body -> go body

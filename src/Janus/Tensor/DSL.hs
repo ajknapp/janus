@@ -1,4 +1,5 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE FlexibleInstances #-}
@@ -30,9 +31,17 @@ module Janus.Tensor.DSL
     (.>),
     (.>=),
     select,
+    ifT,
+    condT,
+    letExpr,
     castT,
     quotT,
     remT,
+    floorT,
+    ceilT,
+    truncT,
+    roundT,
+    fmodT,
     lgammaT,
     digammaT,
     trigammaT,
@@ -45,6 +54,7 @@ module Janus.Tensor.DSL
     rsqrtT,
 
     -- * Index Expressions & Dex-Style Tables (`forIx`, `(!)`)
+    AutoShareTab (..),
     forIx,
     (!),
     ixOrd,
@@ -58,6 +68,8 @@ module Janus.Tensor.DSL
     ixUntagE,
     ixFromOrd,
     ixCase,
+    ixSizeExpr,
+    shapeSize,
     inputNode,
     inputTab,
     letTab,
@@ -82,6 +94,8 @@ module Janus.Tensor.DSL
     prodIx,
     maxIx,
     minIx,
+    argminIx,
+    argmaxIx,
     logSumExpIx,
     anyIx,
     allIx,
@@ -138,16 +152,25 @@ import Janus.Tensor.IR
     ScalarUnOp (..),
     TNode (..),
     Tab (..),
-    buildNode,
+    buildExpr,
     fromNode,
+    mapExpr1,
+    mapExpr2,
+    mapExpr3,
     materialize,
+    mkExprOpen,
+    memoClosedNode,
     mkAnnotateExpr,
     mkAnnotateNode,
+    mkAssocScan,
     mkBinOp,
     mkCast,
     mkCmp,
+    mkIf,
+    mkIndex,
     mkInput,
     mkKernelPrimNode,
+    mkLet,
     mkLit,
     mkOrd,
     mkReduce,
@@ -159,7 +182,8 @@ import Janus.Tensor.IR
     mkSelect,
     mkShapeSize,
     mkUnOp,
-    mkAssocScan,
+    rawNodeShape,
+    unExpr,
   )
 import Janus.Tensor.Index
   ( IxAffine,
@@ -185,7 +209,7 @@ import Janus.Tensor.Types (PrimAttrMap)
 --------------------------------------------------------------------------------
 
 lit :: (TensorScalar a, Show a) => a -> Expr a
-lit x = Expr (\_ -> mkLit x)
+lit x = ExprConst (mkLit x)
 
 --------------------------------------------------------------------------------
 -- 2. Special Math, Booleans, Comparisons, Casts, & Conditionals
@@ -193,15 +217,15 @@ lit x = Expr (\_ -> mkLit x)
 
 lgammaT, digammaT, trigammaT, erfT, erfcT, erfinvT, log1pT, expm1T, rsqrtT ::
   (TensorScalar a, Floating a) => Expr a -> Expr a
-lgammaT (Expr f) = Expr (mkUnOp ULGamma . f)
-digammaT (Expr f) = Expr (mkUnOp UDigamma . f)
-trigammaT (Expr f) = Expr (mkUnOp UTrigamma . f)
-erfT (Expr f) = Expr (mkUnOp UErf . f)
-erfcT (Expr f) = Expr (mkUnOp UErfc . f)
-erfinvT (Expr f) = Expr (mkUnOp UErfInv . f)
-log1pT (Expr f) = Expr (mkUnOp ULog1p . f)
-expm1T (Expr f) = Expr (mkUnOp UExpm1 . f)
-rsqrtT (Expr f) = Expr (mkUnOp URsqrt . f)
+lgammaT = mapExpr1 (mkUnOp ULGamma)
+digammaT = mapExpr1 (mkUnOp UDigamma)
+trigammaT = mapExpr1 (mkUnOp UTrigamma)
+erfT = mapExpr1 (mkUnOp UErf)
+erfcT = mapExpr1 (mkUnOp UErfc)
+erfinvT = mapExpr1 (mkUnOp UErfInv)
+log1pT = mapExpr1 (mkUnOp ULog1p)
+expm1T = mapExpr1 (mkUnOp UExpm1)
+rsqrtT = mapExpr1 (mkUnOp URsqrt)
 
 -- | Branch-free unrolled recurrence + Bernoulli asymptotic series for the
 -- tetragamma function @psi_2(x) = d/dx trigamma(x)@ for @x > 0@ (accurate to
@@ -247,48 +271,97 @@ trueT = lit True
 falseT = lit False
 
 bnot :: Expr Bool -> Expr Bool
-bnot (Expr f) = Expr (mkUnOp UNot . f)
+bnot = mapExpr1 (mkUnOp UNot)
 
 (.&&), (.||) :: Expr Bool -> Expr Bool -> Expr Bool
-Expr f .&& Expr g = Expr (\l -> mkBinOp BAnd (f l) (g l))
-Expr f .|| Expr g = Expr (\l -> mkBinOp BOr (f l) (g l))
+(.&&) = mapExpr2 (mkBinOp BAnd)
+(.||) = mapExpr2 (mkBinOp BOr)
 infixr 3 .&&
 infixr 2 .||
 
 (.==), (./=), (.<), (.<=), (.>), (.>=) :: (TensorScalar a, Ord a) => Expr a -> Expr a -> Expr Bool
-Expr f .== Expr g = Expr (\l -> mkCmp CEq (f l) (g l))
-Expr f ./= Expr g = Expr (\l -> mkCmp CNe (f l) (g l))
-Expr f .< Expr g = Expr (\l -> mkCmp CLt (f l) (g l))
-Expr f .<= Expr g = Expr (\l -> mkCmp CLe (f l) (g l))
-Expr f .> Expr g = Expr (\l -> mkCmp CGt (f l) (g l))
-Expr f .>= Expr g = Expr (\l -> mkCmp CGe (f l) (g l))
+(.==) = mapExpr2 (mkCmp CEq)
+(./=) = mapExpr2 (mkCmp CNe)
+(.<) = mapExpr2 (mkCmp CLt)
+(.<=) = mapExpr2 (mkCmp CLe)
+(.>) = mapExpr2 (mkCmp CGt)
+(.>=) = mapExpr2 (mkCmp CGe)
 infix 4 .==, ./=, .<, .<=, .>, .>=
 
 select :: (TensorScalar a) => Expr Bool -> Expr a -> Expr a -> Expr a
-select (Expr c) (Expr t) (Expr f) = Expr (\l -> mkSelect (c l) (t l) (f l))
+select = mapExpr3 mkSelect
+
+-- | Short-circuiting scalar conditional: evaluates the condition first and
+-- executes only the taken branch (safe for division-by-zero, @log(<=0)@,
+-- and reverse-mode AD guards without NaN leakage from the untaken branch).
+ifT :: (TensorScalar a) => Expr Bool -> Expr a -> Expr a -> Expr a
+ifT = mapExpr3 mkIf
+
+-- | Alias for 'ifT'.
+condT :: (TensorScalar a) => Expr Bool -> Expr a -> Expr a -> Expr a
+condT = ifT
+
+-- | Scoped scalar let-binding preventing HOAS AST duplication inside 'forIx'
+-- and scalar expressions. Evaluates @rhs@ once and binds it to a fresh scalar
+-- variable in @body@.
+letExpr ::
+  (TensorScalar a, TensorScalar b) =>
+  Expr a ->
+  (Expr a -> Expr b) ->
+  Expr b
+letExpr rhsE bodyF = mkExprOpen $ \l ->
+  let rhs = unExpr rhsE l
+      vRef = ExprConst (mkScalarVar l (Text.pack ("let_" <> show l)))
+      body = unExpr (bodyF vRef) (l + 1)
+   in mkLet l rhs body
 
 castT :: (TensorScalar a, TensorScalar b) => Expr a -> Expr b
-castT (Expr f) = Expr (mkCast . f)
+castT = mapExpr1 mkCast
 
 quotT, remT :: (TensorScalar a, Integral a) => Expr a -> Expr a -> Expr a
-quotT (Expr f) (Expr g) = Expr (\l -> mkBinOp BQuot (f l) (g l))
-remT (Expr f) (Expr g) = Expr (\l -> mkBinOp BRem (f l) (g l))
+quotT = mapExpr2 (mkBinOp BQuot)
+remT = mapExpr2 (mkBinOp BRem)
+
+floorT, ceilT, truncT, roundT :: (TensorScalar a, Floating a) => Expr a -> Expr a
+floorT = mapExpr1 (mkUnOp UFloor)
+ceilT = mapExpr1 (mkUnOp UCeil)
+truncT = mapExpr1 (mkUnOp UTrunc)
+roundT = mapExpr1 (mkUnOp URound)
+
+fmodT :: (TensorScalar a, Floating a) => Expr a -> Expr a -> Expr a
+fmodT = mapExpr2 (mkBinOp BFMod)
 
 --------------------------------------------------------------------------------
 -- 3. Index Expressions & Dex-Style Tables
 --------------------------------------------------------------------------------
 
--- | Dex-style table builder: @forIx (\\i -> body i)@.
-forIx :: forall i a. (IxSet i) => (IxExpr i -> a) -> Tab i a
-forIx = Tab (six @i)
+-- | Automatic DAG sharing for closed scalar tables built with 'forIx':
+-- closed @Tab i (Expr a)@ tables are memoized once into a canonical 'RawNode'
+-- (so downstream fusion / ILP scheduling decides what to fuse vs. materialize
+-- without exponential HOAS blowup), while open inner tables and non-'Expr'
+-- host/curried tables remain pure functions.
+class AutoShareTab (a :: K.Type) where
+  autoShareTab :: (IxSet i) => (IxExpr i -> a) -> Tab i a
 
--- | Dex-style table indexing: @t ! i@ (automatically β-fuses with 'forIx'!).
+instance {-# OVERLAPPING #-} (TensorScalar b) => AutoShareTab (Expr b) where
+  autoShareTab f = letTab (Tab six f)
+
+instance {-# OVERLAPPABLE #-} AutoShareTab a where
+  autoShareTab = Tab six
+
+-- | Dex-style table builder: @forIx (\\i -> body i)@.
+-- Automatically shares closed @Tab i (Expr a)@ tables into canonical IR DAG
+-- nodes so manual 'letTab' annotations are unnecessary.
+forIx :: forall i a. (IxSet i, AutoShareTab a) => (IxExpr i -> a) -> Tab i a
+forIx = autoShareTab
+
+-- | Dex-style table indexing: @t ! i@.
 (!) :: Tab i a -> IxExpr i -> a
 (!) = tabIndex
 infixl 9 !
 
 ixOrd :: IxExpr i -> Expr Int64
-ixOrd ix = Expr (\_ -> mkOrd ix)
+ixOrd ix = ExprConst (mkOrd ix)
 
 ixConst :: forall i. (IxSet i) => Int -> IxExpr i
 ixConst c = IxConst c (six @i)
@@ -315,7 +388,7 @@ ixUntagE :: IxExpr ('IxTagged s i) -> IxExpr i
 ixUntagE = IxUntagE
 
 ixFromOrd :: forall i. (IxSet i) => Expr Int64 -> IxExpr i
-ixFromOrd (Expr f) = IxFromOrd (six @i) (f 0)
+ixFromOrd e = IxFromOrd (six @i) (buildExpr e)
 
 -- | Eliminator for coproduct index sets @IxSum i j@ (enables pure block concat
 -- and piecewise padding without collective primitives!).
@@ -326,18 +399,22 @@ ixCase ::
   (IxExpr i -> Expr a) ->
   (IxExpr j -> Expr a) ->
   Expr a
-ixCase ix fL fR = Expr $ \lvl ->
+ixCase ix fL fR =
   let sa = six @i
       sb = six @j
       o = ixOrd ix
       nA = ixSizeExpr sa
       isL = o .< nA
-      ixL = IxFromOrd sa (unExpr (select isL o 0) lvl)
-      ixR = IxFromOrd sb (unExpr (select isL 0 (o - nA)) lvl)
-   in unExpr (select isL (fL ixL) (fR ixR)) lvl
+      ixL = IxFromOrd sa (buildExpr (select isL o 0))
+      ixR = IxFromOrd sb (buildExpr (select isL 0 (o - nA)))
+   in select isL (fL ixL) (fR ixR)
 
 ixSizeExpr :: SIx i -> Expr Int64
-ixSizeExpr sh = Expr (\_ -> mkShapeSize sh)
+ixSizeExpr sh = ExprConst (mkShapeSize sh)
+
+-- | Runtime cardinality of an index set @i@ as @Expr Int64@.
+shapeSize :: forall i. (IxSet i) => Expr Int64
+shapeSize = ixSizeExpr (six @i)
 
 inputNode :: forall i a. (IxSet i, TensorScalar a) => Text.Text -> TNode i a
 inputNode nm = TNode (\_ -> mkInput nm (six @i))
@@ -345,10 +422,13 @@ inputNode nm = TNode (\_ -> mkInput nm (six @i))
 inputTab :: forall i a. (IxSet i, TensorScalar a) => Text.Text -> Tab i (Expr a)
 inputTab = fromNode . inputNode
 
--- | Explicitly share/materialize a 'Tab' into a named DAG node to prevent
--- recomputation when indexed multiple times.
+-- | Explicitly share/materialize a 'Tab' into a named DAG node (now performed
+-- automatically by 'forIx' and 'fromNode' for closed tables).
 letTab :: (TensorScalar a) => Tab i (Expr a) -> Tab i (Expr a)
-letTab = fromNode . materialize
+letTab tab =
+  case memoClosedNode (materialize tab) of
+    Left raw -> Tab (rawNodeShape raw) (\ix -> ExprConst (mkIndex raw ix))
+    Right _ -> tab
 
 --------------------------------------------------------------------------------
 -- 4. Structured Optic Views (`Reindex`)
@@ -410,7 +490,7 @@ reduceIx ::
   Proxy op ->
   (IxExpr i -> Expr a) ->
   Expr a
-reduceIx _ bodyFn = Expr $ \lvl ->
+reduceIx _ bodyFn = mkExprOpen $ \lvl ->
   let sh = six @i
       body = unExpr (bodyFn (IxVar lvl sh)) (lvl + 1)
    in mkReduce (someMonoid @op @a) sh lvl body
@@ -426,6 +506,38 @@ maxIx = reduceIx (Proxy @MaxOp)
 
 minIx :: (IxSet i, TensorMonoid MinOp a) => (IxExpr i -> Expr a) -> Expr a
 minIx = reduceIx (Proxy @MinOp)
+
+-- | Lowest-ordinal index @k in [0, |i|)@ attaining the minimum of @f@
+-- (returns @0@ if @|i| == 0@). Evaluates @f@ once per index on closed tables.
+argminIx ::
+  forall i a.
+  (IxSet i, TensorScalar a, Ord a, TensorMonoid MinOp a) =>
+  (IxExpr i -> Expr a) ->
+  Expr Int64
+argminIx f =
+  let vals = letTab (forIx @i f)
+      n = ixSizeExpr (six @i)
+   in letExpr (minIx @i (vals !)) $ \best ->
+        select
+          (n .> 0)
+          (minIx @i (\ix -> select ((vals ! ix) .<= best) (ixOrd ix) (lit maxBound)))
+          0
+
+-- | Lowest-ordinal index @k in [0, |i|)@ attaining the maximum of @f@
+-- (returns @0@ if @|i| == 0@). Evaluates @f@ once per index on closed tables.
+argmaxIx ::
+  forall i a.
+  (IxSet i, TensorScalar a, Ord a, TensorMonoid MaxOp a) =>
+  (IxExpr i -> Expr a) ->
+  Expr Int64
+argmaxIx f =
+  let vals = letTab (forIx @i f)
+      n = ixSizeExpr (six @i)
+   in letExpr (maxIx @i (vals !)) $ \best ->
+        select
+          (n .> 0)
+          (minIx @i (\ix -> select ((vals ! ix) .>= best) (ixOrd ix) (lit maxBound)))
+          0
 
 logSumExpIx :: (IxSet i, TensorMonoid LogSumExpOp a) => (IxExpr i -> Expr a) -> Expr a
 logSumExpIx = reduceIx (Proxy @LogSumExpOp)
@@ -482,8 +594,8 @@ scanIx initE xs stepFn = fromNode $ TNode $ \lvl ->
   let sh = six @i
       cVar = lvl
       xVar = lvl + 1
-      cExpr = Expr (\_ -> mkScalarVar cVar "scan_c")
-      xExpr = Expr (\_ -> mkScalarVar xVar "scan_x")
+      cExpr = ExprConst (mkScalarVar cVar "scan_c")
+      xExpr = ExprConst (mkScalarVar xVar "scan_x")
       stepBody = unExpr (stepFn cExpr xExpr) (lvl + 2)
    in mkScan sh (unExpr initE lvl) (unTNode (materialize xs) lvl) cVar xVar stepBody
 
@@ -550,7 +662,7 @@ koggeStoneScanPoly share combine sel xs0 =
   where
     step cur d =
       share $
-        forIx @i $ \ix ->
+        Tab (six @i) $ \ix ->
           let o = ixOrd ix
               dE = lit (fromIntegral d :: Int64)
               hasPrev = o .>= dE
@@ -567,31 +679,24 @@ koggeStoneAffineScan ::
   Tab i (Expr a) ->
   Tab i (Expr a)
 koggeStoneAffineScan as0 bs0 =
-  let shareClosed t =
-        let raw = buildNode (materialize t)
-         in fromNode (TNode (\_ -> raw))
-      sharePair (aT, bT) = (shareClosed aT, shareClosed bT)
-      -- Order-preserving composition of affine maps:
-      -- first apply (a1, b1), then (a2, b2): x -> a2 * (a1 * x + b1) + b2
-      step (aCur, bCur) d =
-        sharePair
-          ( forIx @i $ \ix ->
-              let o = ixOrd ix
-                  dE = lit (fromIntegral d :: Int64)
-                  hasPrev = o .>= dE
-                  prevIx = ixFromOrd @i (select hasPrev (o - dE) 0)
-               in select hasPrev ((aCur ! ix) * (aCur ! prevIx)) (aCur ! ix),
-            forIx @i $ \ix ->
-              let o = ixOrd ix
-                  dE = lit (fromIntegral d :: Int64)
-                  hasPrev = o .>= dE
-                  prevIx = ixFromOrd @i (select hasPrev (o - dE) 0)
-               in select hasPrev ((aCur ! ix) * (bCur ! prevIx) + (bCur ! ix)) (bCur ! ix)
-          )
+  let step (aCur, bCur) d =
+        ( forIx @i $ \ix ->
+            let o = ixOrd ix
+                dE = lit (fromIntegral d :: Int64)
+                hasPrev = o .>= dE
+                prevIx = ixFromOrd @i (select hasPrev (o - dE) 0)
+             in select hasPrev ((aCur ! ix) * (aCur ! prevIx)) (aCur ! ix),
+          forIx @i $ \ix ->
+            let o = ixOrd ix
+                dE = lit (fromIntegral d :: Int64)
+                hasPrev = o .>= dE
+                prevIx = ixFromOrd @i (select hasPrev (o - dE) 0)
+             in select hasPrev ((aCur ! ix) * (bCur ! prevIx) + (bCur ! ix)) (bCur ! ix)
+        )
    in case sixStaticSize (six @i) of
         Just n ->
           let offsets = takeWhile (< n) (iterate (* 2) (1 :: Int))
-              (_, bFinal) = foldl step (sharePair (as0, bs0)) offsets
+              (_, bFinal) = foldl step (letTab as0, letTab bs0) offsets
            in bFinal
         Nothing ->
           error "Janus.Tensor.DSL.koggeStoneAffineScan: requires statically-sized IxSet"
@@ -606,7 +711,12 @@ data HExprsDSL (ts :: [K.Type]) where
 
 evalHExprsDSL :: Int -> HExprsDSL ts -> HExprArgs ts
 evalHExprsDSL _ HDNil = HANil
-evalHExprsDSL l (HDCons (Expr f) rest) = HACons (f l) (evalHExprsDSL l rest)
+evalHExprsDSL l (HDCons e rest) = HACons (unExpr e l) (evalHExprsDSL l rest)
+
+evalHExprsDSLConst :: HExprsDSL ts -> Maybe (HExprArgs ts)
+evalHExprsDSLConst HDNil = Just HANil
+evalHExprsDSLConst (HDCons (ExprConst r) rest) = HACons r <$> evalHExprsDSLConst rest
+evalHExprsDSLConst (HDCons (ExprOpen _) _) = Nothing
 
 data HNodesDSL (shapes :: [IxKind]) a where
   HTNil :: HNodesDSL '[] a
@@ -621,7 +731,10 @@ callScalarPrim ::
   ScalarPrimSpec args ret ->
   HExprsDSL args ->
   Expr ret
-callScalarPrim spec args = Expr (\l -> mkScalarPrim spec (evalHExprsDSL l args))
+callScalarPrim spec args =
+  case evalHExprsDSLConst args of
+    Just rArgs -> ExprConst (mkScalarPrim spec rArgs)
+    Nothing -> mkExprOpen (\l -> mkScalarPrim spec (evalHExprsDSL l args))
 
 callKernelPrim ::
   (TensorScalar a) =>
@@ -631,7 +744,7 @@ callKernelPrim ::
 callKernelPrim spec args = fromNode $ TNode (\l -> mkKernelPrimNode spec (evalHNodesDSL l args))
 
 annotateExpr :: (TensorScalar a) => PrimAttrMap -> Expr a -> Expr a
-annotateExpr attrs (Expr f) = Expr (mkAnnotateExpr attrs . f)
+annotateExpr attrs = mapExpr1 (mkAnnotateExpr attrs)
 
 annotateTab :: (TensorScalar a) => PrimAttrMap -> Tab i (Expr a) -> Tab i (Expr a)
 annotateTab attrs tab = fromNode $ TNode (\l -> mkAnnotateNode attrs (unTNode (materialize tab) l))

@@ -139,6 +139,7 @@ import Janus.Tensor.IR
     ScalarBinOp (..),
     Tab (..),
     buildNode,
+    mapExpr2,
     materialize,
     mkBinOp,
     mkContract,
@@ -146,6 +147,7 @@ import Janus.Tensor.IR
     mkRunAccum,
     mkShapeSize,
     rawNodeShape,
+    unExpr,
   )
 import Janus.Tensor.Index
   ( DimSpec (..),
@@ -262,7 +264,7 @@ shiftLeftTab ::
   Tab i (Expr a) ->
   Tab i (Expr a)
 shiftLeftTab padVal xs =
-  let n = Expr (\_ -> mkShapeSize (six @i))
+  let n = ExprConst (mkShapeSize (six @i))
    in forIx @i $ \ix ->
         let o = ixOrd ix
             isLast = o .== (n - 1)
@@ -541,7 +543,7 @@ lseVjpScan ::
 lseVjpScan xs ys cot =
   -- q[t] = cot[t] + exp(y[t] - y[t+1]) * q[t+1]; bar_x[t] = exp(x[t] - y[t]) * q[t]
   let yNext = shiftLeftTab 0 ys
-      n = Expr (\_ -> mkShapeSize (six @i))
+      n = ExprConst (mkShapeSize (six @i))
       aNext = forIx @i $ \ix ->
         let isLast = ixOrd ix .== (n - 1)
          in select isLast 0 (exp ((ys ! ix) - (yNext ! ix)))
@@ -727,7 +729,7 @@ dofReduceIR (SomeMonoid (_ :: Proxy op)) sh diagD fv fg fs outV =
                           gTab = forIx @('IxProd r i) (\p -> fg (ixFst p) (ixSnd p))
                           sTab = forIx @i fs
                           (_, gScan, sScan) = dofMulScanRecurrence diagD xsTab gTab sTab
-                          n = Expr (\_ -> mkShapeSize sh)
+                          n = ExprConst (mkShapeSize sh)
                           lastIx = ixFromOrd @i (select (n .> 0) (n - 1) 0)
                        in ( forIx @r (\k -> gScan ! ixPair k lastIx),
                             sScan ! lastIx
@@ -1018,7 +1020,7 @@ jvpScatterIR cm@(SomeCommMonoid (_ :: Proxy op)) si sj srcVar dstIx valE dValE p
          in mkRunAccum (someCommMonoid @AddOp @a) si (AccumProgram [AccumParFor sj srcVar [AccumWrite dstIx wExpr]])
   where
     andB :: Expr Bool -> Expr Bool -> Expr Bool
-    andB (Expr f) (Expr g) = Expr (\l -> mkBinOp BAnd (f l) (g l))
+    andB = mapExpr2 (mkBinOp BAnd)
 
 -- | Compute per-source-element weight @d(out[dstIx]) / d(val)@ for 'NScatter'.
 vjpScatterWeightsIR ::
@@ -1067,7 +1069,7 @@ vjpScatterWeightsIR cm@(SomeCommMonoid (_ :: Proxy op)) si sj srcVar dstIx valE 
                                 (AccumProgram [AccumParFor sj srcVar [AccumWrite dstIx (unExpr (select (vE .== 0) 1 0) lvl)]])
                             nzP = rawNodeToTab nzProdNode ! dstIx
                             zc = rawNodeToTab zCntNode ! dstIx
-                            andB (Expr f) (Expr g) = Expr (\l -> mkBinOp BAnd (f l) (g l))
+                            andB = mapExpr2 (mkBinOp BAnd)
                          in unExpr
                               ( select
                                   (zc .== 0)
@@ -1207,7 +1209,7 @@ decomposeLabelsOrd ::
 decomposeLabelsOrd verts ls flatOrd =
   let dimExprOf v =
         case dimSpecToSIx (Map.findWithDefault (DimStatic 1) v verts) of
-          SomeSIx s -> Expr (\_ -> mkShapeSize s)
+          SomeSIx s -> ExprConst (mkShapeSize s)
       go [] _ = []
       go [v] remOrd =
         let d = dimExprOf v
@@ -1215,8 +1217,8 @@ decomposeLabelsOrd verts ls flatOrd =
       go (v : vs) remOrd =
         let d = dimExprOf v
             restSizes = foldr (\u acc -> dimExprOf u * acc) (1 :: Expr Int64) vs
-            q = Expr (\l -> mkBinOp BQuot (unExpr remOrd l) (unExpr restSizes l))
-            r = Expr (\l -> mkBinOp BRem (unExpr remOrd l) (unExpr restSizes l))
+            q = mapExpr2 (mkBinOp BQuot) remOrd restSizes
+            r = mapExpr2 (mkBinOp BRem) remOrd restSizes
          in (v, (q, d)) : go vs r
    in Map.fromList (go ls flatOrd)
 

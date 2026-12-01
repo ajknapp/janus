@@ -12,7 +12,7 @@
 -- Port of the Dex @schrodinger@ example solving
 -- \(i\,\partial_t \psi = (-\tfrac{1}{2}\nabla^2 + V(x, y))\psi\)
 -- via a purely functional Cooley-Tukey radix-2 2D FFT ('fft2dJanus',
--- 'ifft2dJanus') built from 'forIx', 'letTab', 'transposeTab', and 'foldl''
+-- 'ifft2dJanus') built from 'forIx', 'transposeTab', and 'foldl''
 -- over radix-2 stages, iterated across time steps via 'Common.Tensor.runIterate'.
 module Janus.Examples.Schrodinger
   ( SchrodingerConfig (..),
@@ -45,7 +45,7 @@ import Janus.Examples.Common.CLI
   )
 import Janus.Examples.Common.Image (writePNGViridis)
 import Janus.Examples.Common.Plot (writeCSV)
-import Janus.Examples.Common.Tensor (runIterate, shapeSize, shareTab)
+import Janus.Examples.Common.Tensor (runIterate)
 import Janus.Expression.Bits (ExpBits (..))
 import Janus.Expression.Cond (ExpCond (..))
 import Janus.Expression.Let (ExpLet (..))
@@ -161,8 +161,8 @@ unpackComplex z = (forIx (\p -> z ! ixPair (ixConst 0) p), forIx (\p -> z ! ixPa
 
 cmul :: Complex2D -> Complex2D -> Complex2D
 cmul (ar, ai) (br, bi) =
-  ( shareTab $ forIx (\p -> (ar ! p) * (br ! p) - (ai ! p) * (bi ! p)),
-    shareTab $ forIx (\p -> (ar ! p) * (bi ! p) + (ai ! p) * (br ! p))
+  ( forIx (\p -> (ar ! p) * (br ! p) - (ai ! p) * (bi ! p)),
+    forIx (\p -> (ar ! p) * (bi ! p) + (ai ! p) * (br ! p))
   )
 
 -- | Pure functional 1D radix-2 Cooley-Tukey FFT along rows via 'foldl'' over stages.
@@ -170,11 +170,11 @@ fft1dRows :: Int -> Expr Double -> Complex2D -> Complex2D
 fft1dRows logN signVal (re0, im0) =
   let nE = shapeSize @('IxDyn "N")
       twoPi = 2.0 * lit pi
-      revTab = shareTab $ forIx @('IxDyn "N") (\i -> bitRevI64 (lit (fromIntegral logN)) (ixOrd i))
-      twCos = shareTab $ forIx @('IxDyn "N") (\m -> cos (twoPi * castT (ixOrd m) / castT nE))
-      twSin = shareTab $ forIx @('IxDyn "N") (\m -> signVal * sin (twoPi * castT (ixOrd m) / castT nE))
+      revTab = forIx @('IxDyn "N") (\i -> bitRevI64 (lit (fromIntegral logN)) (ixOrd i))
+      twCos = forIx @('IxDyn "N") (\m -> cos (twoPi * castT (ixOrd m) / castT nE))
+      twSin = forIx @('IxDyn "N") (\m -> signVal * sin (twoPi * castT (ixOrd m) / castT nE))
       -- Bit-reversal is an involution, so gather is exact.
-      perm t = shareTab $ forIx @Grid2D (\p -> t ! ixPair (ixFst p) (ixFromOrd (revTab ! ixSnd p)))
+      perm t = forIx @Grid2D (\p -> t ! ixPair (ixFst p) (ixFromOrd (revTab ! ixSnd p)))
       butterfly (re, im) s =
         let half = lit (2 ^ s :: Int64)
             step = lit (2 ^ (s + 1) :: Int64)
@@ -196,13 +196,13 @@ fft1dRows logN signVal (re0, im0) =
                   u1r = re ! ix1
                   u1i = im ! ix1
                in f isUp u0r u0i (wr * u1r - wi * u1i) (wr * u1i + wi * u1r)
-         in ( shareTab $ forIx @Grid2D (\p -> evalPair p (\isUp u0r _ tr _ -> select isUp (u0r + tr) (u0r - tr))),
-              shareTab $ forIx @Grid2D (\p -> evalPair p (\isUp _ u0i _ ti -> select isUp (u0i + ti) (u0i - ti)))
+         in ( forIx @Grid2D (\p -> evalPair p (\isUp u0r _ tr _ -> select isUp (u0r + tr) (u0r - tr))),
+              forIx @Grid2D (\p -> evalPair p (\isUp _ u0i _ ti -> select isUp (u0i + ti) (u0i - ti)))
             )
    in foldl' butterfly (perm re0, perm im0) [0 .. logN - 1]
 
 transposeComplex :: Complex2D -> Complex2D
-transposeComplex (re, im) = (shareTab (transposeTab re), shareTab (transposeTab im))
+transposeComplex (re, im) = (transposeTab re, transposeTab im)
 
 -- | Pure functional 2D forward complex FFT: rows, transpose, rows, transpose.
 fft2dJanus :: Int -> Complex2D -> Complex2D
@@ -214,7 +214,7 @@ ifft2dJanus logN z =
   let nE = shapeSize @('IxDyn "N")
       invN2 = 1.0 / castT (nE * nE)
       (re, im) = transposeComplex . fft1dRows logN 1.0 . transposeComplex . fft1dRows logN 1.0 $ z
-   in (shareTab (fmap (* invN2) re), shareTab (fmap (* invN2) im))
+   in (forIx (\p -> (re ! p) * invN2), forIx (\p -> (im ! p) * invN2))
 
 --------------------------------------------------------------------------------
 -- TDSE Potential, Initial Wavepacket, and Strang-Split Propagation
@@ -231,11 +231,11 @@ potentialField domainLen barrierH = forIx @Grid2D $ \p ->
 
 initWavepacketTensor :: Expr Double -> Tab ComplexGrid2D (Expr Double)
 initWavepacketTensor domainLen =
-  let rawRe = shareTab $ forIx @Grid2D $ \p ->
+  let rawRe = forIx @Grid2D $ \p ->
         let x = coordOf domainLen (ixSnd p)
             y = coordOf domainLen (ixFst p)
          in exp (-((x + 2.6) * (x + 2.6) + y * y) / (2.0 * 1.1 * 1.1)) * cos (4.6 * x)
-      rawIm = shareTab $ forIx @Grid2D $ \p ->
+      rawIm = forIx @Grid2D $ \p ->
         let x = coordOf domainLen (ixSnd p)
             y = coordOf domainLen (ixFst p)
          in exp (-((x + 2.6) * (x + 2.6) + y * y) / (2.0 * 1.1 * 1.1)) * sin (4.6 * x)
@@ -253,10 +253,10 @@ strangStepTensor ::
   Tab ('IxSum ComplexGrid2D 'IxUnit) (Expr Double)
 strangStepTensor logN domainLen dt barrierH _t psiTab =
   let nE = shapeSize @('IxDyn "N")
-      vTab = shareTab (potentialField domainLen barrierH)
+      vTab = potentialField domainLen barrierH
       potHalf =
-        ( shareTab $ fmap (\v -> cos (0.5 * dt * v)) vTab,
-          shareTab $ fmap (\v -> negate (sin (0.5 * dt * v))) vTab
+        ( forIx @Grid2D (\p -> cos (0.5 * dt * (vTab ! p))),
+          forIx @Grid2D (\p -> negate (sin (0.5 * dt * (vTab ! p))))
         )
       freqK kIdx =
         let halfN = nE `quotT` 2
@@ -266,8 +266,8 @@ strangStepTensor logN domainLen dt barrierH _t psiTab =
             kx = freqK (ixOrd (ixSnd p))
          in 0.5 * (kx * kx + ky * ky) * dt
       kinFull =
-        ( shareTab $ forIx @Grid2D (cos . k2HalfDt),
-          shareTab $ forIx @Grid2D (negate . sin . k2HalfDt)
+        ( forIx @Grid2D (cos . k2HalfDt),
+          forIx @Grid2D (negate . sin . k2HalfDt)
         )
       psi1 = cmul potHalf (unpackComplex psiTab)
       psi2 = ifft2dJanus logN (cmul kinFull (fft2dJanus logN psi1))

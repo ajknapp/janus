@@ -20,6 +20,7 @@ import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Range
 import Janus.Tensor.Algebra (AddOp)
 import Janus.Tensor.Compile (buildTensorFn)
+import Janus.Tensor.Compile.Fuse (defaultFuseConfig, fuseNode)
 import Janus.Tensor.DSL
 import Janus.Tensor.IR
 import Janus.Tensor.Index
@@ -183,12 +184,18 @@ checkMerkleAndBetaEta = do
     (rawNodeDigest (buildTensorFn t2))
   assertBool "distinct tables have distinct Merkle digests"
     (rawNodeDigest (buildTensorFn t1) /= rawNodeDigest (buildTensorFn t3))
-  -- Beta-reduction: (forIx f) ! ix directly applies f without creating an intermediate NFor node
+  -- Beta-reduction: (tabulate f) ! ix directly applies f without creating an intermediate NFor node,
+  -- while auto-shared (forIx f) ! ix beta-fuses via fuseNode into EBinOp over NInput!
+  let rawBetaFn :: Tab ('IxFin 8) (Expr Double) -> Expr Double
+      rawBetaFn x = (tabulate @(Tab ('IxFin 8)) (\i -> (x ! i) + 5)) ! ixConst 3
+  case buildTensorFn rawBetaFn of
+    NFor _ SIxUnit _ (EBinOp _ BAdd (EIndex _ (NInput _ _ _) (IxConst 3 _)) (ELit _ 5.0)) -> pure ()
+    _ -> assertFailure "Expected beta-reduced EBinOp over NInput for tabulate without intermediate NFor"
   let fusedFn :: Tab ('IxFin 8) (Expr Double) -> Expr Double
       fusedFn x = (forIx @('IxFin 8) (\i -> (x ! i) + 5)) ! ixConst 3
-  case buildTensorFn fusedFn of
+  case fuseNode defaultFuseConfig (buildTensorFn fusedFn) of
     NFor _ SIxUnit _ (EBinOp _ BAdd (EIndex _ (NInput _ _ _) (IxConst 3 _)) (ELit _ 5.0)) -> pure ()
-    _ -> assertFailure "Expected beta-reduced EBinOp over NInput without intermediate NFor"
+    _ -> assertFailure "Expected fuseNode to beta-fuse single-use auto-shared forIx into EBinOp over NInput"
 
 checkRankTabSynonyms :: Assertion
 checkRankTabSynonyms = do

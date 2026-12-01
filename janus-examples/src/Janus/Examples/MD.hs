@@ -12,9 +12,8 @@
 -- \([0, L)^2\) under a smooth shifted-force Lennard-Jones 12-6 potential.
 -- Pairwise potential 'ljPotential', reverse-mode AD forces 'ljForces',
 -- initializers, and 'verletStepTensor' are written purely functionally in
--- @Janus.Tensor@ and stepped via 'Common.Tensor.runIterate'. Minimal
--- 'runTensorSTScalar' helpers implement exact modular floor\/range-reduction
--- because core @Janus.Tensor@ does not yet provide scalar @floor@\/@fmod@.
+-- @Janus.Tensor@ using native 'floorT'\/'fmodT' periodic wrapping and stepped
+-- via 'Common.Tensor.runIterateWithCtx'.
 module Janus.Examples.MD
   ( MDConfig (..),
     defaultMDConfig,
@@ -51,7 +50,6 @@ import Janus.Examples.Common.CLI
     mkCBuildConfig,
     runTensorWith,
   )
-import Janus.Examples.Common.PRNG (randNormalPair01, randSplitKey, randUniform01)
 import Janus.Examples.Common.Plot
   ( PlotConfig (..),
     defaultPlotConfig,
@@ -59,7 +57,7 @@ import Janus.Examples.Common.Plot
     writeLineSVGWith,
     writeScatterSVGWith,
   )
-import Janus.Examples.Common.Tensor (maxE, readTRefLive, runIterateWithCtx, tabFromList)
+import Janus.Examples.Common.Tensor (maxE, runIterateWithCtx)
 import Janus.Tensor
 import Janus.Tensor.AD (grad, valueAndGrad)
 import Numeric (showEFloat, showFFloat)
@@ -143,128 +141,26 @@ validateConfig cfg = do
     ioError (userError ("md: --temp must be finite and >= 0, got " ++ show (mdInitTemp cfg)))
 
 --------------------------------------------------------------------------------
--- Periodic Boundary Helpers (until core Janus adds scalar floor / fmod)
+-- Periodic Boundary Helpers (native floorT / fmodT)
 --------------------------------------------------------------------------------
 
--- | Shared O(log |y|) integer @floor(y)@ inside 'TensorST' for @|y| < 2^52@.
-floorI64ST :: Expr Double -> TensorST s (Expr Int64)
-floorI64ST y = do
-  isNegRef <- newTRef (y .< 0.0)
-  absYRef <- newTRef (select (y .< 0.0) (negate y) y)
-  stepRef <- newTRef (1 :: Expr Int64)
-  accRef <- newTRef (0 :: Expr Int64)
-  iterRef <- newTRef (0 :: Expr Int64)
-  let twoPow52 = 4.503599627370496e15 :: Expr Double
-  whenST (readTRefLive absYRef .>= 1.0 .&& readTRefLive absYRef .< twoPow52) $ do
-    whileST
-      ( readTRefLive stepRef .<= 2305843009213693952
-          .&& castT (2 * readTRefLive stepRef) .<= readTRefLive absYRef
-          .&& readTRefLive iterRef .< 64
-      )
-      $ do
-        writeTRef stepRef (2 * readTRefLive stepRef)
-        modifyTRef iterRef (+ 1)
-    whileST (readTRefLive stepRef .>= 1 .&& readTRefLive iterRef .< 128) $ do
-      let cand = readTRefLive accRef + readTRefLive stepRef
-      whenST (castT cand .<= readTRefLive absYRef) (writeTRef accRef cand)
-      writeTRef stepRef (readTRefLive stepRef `quotT` 2)
-      modifyTRef iterRef (+ 1)
-  let n = readTRefLive accRef
-      ay = readTRefLive absYRef
-      negRes = select (castT n .== ay) (negate n) (negate (n + 1))
-  pure (select (ay .< twoPow52) (select (readTRefLive isNegRef) negRes n) 0)
-
--- | Scalar @floor(y)@ in Janus for arbitrary finite 'Double'.
+-- | Scalar @floor(y)@ via core 'floorT'.
 floorE :: Expr Double -> Expr Double
-floorE y = select (abs y .< 4.503599627370496e15) (castT (runTensorSTScalar @Int64 (floorI64ST y))) y
-
--- | Exact 'Double'-precision binary range reduction computing @x mod boxL@ in @[0, boxL)@.
-wrapBoxReduceST :: Expr Double -> Expr Double -> TensorST s (Expr Double)
-wrapBoxReduceST boxL x = do
-  xRef <- newTRef x
-  bRef <- newTRef boxL
-  let xv = readTRefLive xRef
-      bv = readTRefLive bRef
-  wRef <- newTRef xv
-  whenST ((xv .< 0.0 .|| xv .>= bv) .&& (bv .> 0.0) .&& (bv - bv .== 0.0)) $ do
-    whenST (xv - xv ./= 0.0) (writeTRef wRef (xv - xv))
-    whenST (xv - xv .== 0.0) $ do
-      remRef <- newTRef (select (xv .< 0.0) (negate xv) xv)
-      bShiftRef <- newTRef bv
-      shiftCntRef <- newTRef (0 :: Expr Int64)
-      whileST (readTRefLive bShiftRef .<= readTRefLive remRef * 0.5 .&& readTRefLive shiftCntRef .< 2200) $ do
-        writeTRef bShiftRef (readTRefLive bShiftRef * 2.0)
-        modifyTRef shiftCntRef (+ 1)
-      whileST (readTRefLive shiftCntRef .>= 0) $ do
-        let curRem = readTRefLive remRef
-            curShift = readTRefLive bShiftRef
-        whenST (curRem .>= curShift) (writeTRef remRef (curRem - curShift))
-        writeTRef bShiftRef (curShift * 0.5)
-        modifyTRef shiftCntRef (subtract 1)
-      let rFinal = readTRefLive remRef
-          wNeg = select (rFinal .== 0.0) 0.0 (bv - rFinal)
-      writeTRef wRef (select (xv .< 0.0) wNeg rFinal)
-      whenST (readTRefLive wRef .>= bv) (writeTRef wRef (readTRefLive wRef - bv))
-      whenST (readTRefLive wRef .< 0.0) (writeTRef wRef (readTRefLive wRef + bv))
-      whenST (readTRefLive wRef .>= bv .|| readTRefLive wRef .< 0.0) (writeTRef wRef 0.0)
-  readTRef wRef
+floorE = floorT
 
 -- | Modular wrapping of coordinate @x@ into the periodic box @[0, boxL)@.
 wrapBoxE :: Expr Double -> Expr Double -> Expr Double
-wrapBoxE boxL x = runTensorSTScalar @Double (wrapBoxReduceST boxL x)
-
-minImageShiftI64 :: Expr Double -> Expr Double -> Expr Int64
-minImageShiftI64 boxL d = runTensorSTScalar @Int64 $ do
-  dRef <- newTRef d
-  bRef <- newTRef boxL
-  let dv = readTRefLive dRef
-      bv = readTRefLive bRef
-  k0 <- floorI64ST (dv / bv + 0.5)
-  kRef <- newTRef k0
-  let halfL = 0.5 * bv
-  whenST (dv - bv * castT (readTRefLive kRef) .> halfL) (modifyTRef kRef (+ 1))
-  whenST (dv - bv * castT (readTRefLive kRef) .< negate halfL) (modifyTRef kRef (subtract 1))
-  readTRef kRef
-
-minImageLargeScaledI64 :: Expr Double -> Expr Double -> Expr Int64
-minImageLargeScaledI64 boxL d = runTensorSTScalar @Int64 $ do
-  w <- wrapBoxReduceST boxL d
-  wRef <- newTRef w
-  bRef <- newTRef boxL
-  outRef <- newTRef (0 :: Expr Int64)
-  let wv = readTRefLive wRef
-      bv = readTRefLive bRef
-  whenST (bv .> 0.0 .&& (bv - bv .== 0.0) .&& (wv - wv .== 0.0)) $ do
-    let centered = select (wv .> 0.5 * bv) (wv - bv) wv
-        isNegC = centered .< 0.0
-        absC = select isNegC (negate centered) centered
-    remRef <- newTRef ((absC / bv) * 1152921504606846976.0)
-    stepRef <- newTRef (576460752303423488 :: Expr Int64)
-    accRef <- newTRef (0 :: Expr Int64)
-    isNegRef <- newTRef isNegC
-    whileST (readTRefLive stepRef .>= 1) $ do
-      let st = readTRefLive stepRef
-          rm = readTRefLive remRef
-          stD = castT st :: Expr Double
-      whenST (rm .>= stD) $ do
-        writeTRef remRef (rm - stD)
-        modifyTRef accRef (+ st)
-      writeTRef stepRef (st `quotT` 2)
-    let mag = readTRefLive accRef
-    writeTRef outRef (select (readTRefLive isNegRef) (negate mag) mag)
-  readTRef outRef
+wrapBoxE boxL x =
+  let r = fmodT x boxL
+      w = select (r .< 0.0) (r + boxL) r
+   in select (w .>= boxL .|| w .< 0.0) 0.0 w
 
 -- | Differentiable periodic minimum-image convention mapping @d@ into @[-boxL\/2, boxL\/2]@.
--- Returns piecewise-constant integer box shifts via 'castT' so AD skips taping.
 minImageE :: Expr Double -> Expr Double -> Expr Double
 minImageE boxL d =
-  let halfL = 0.5 * boxL
-      isFiniteArgs = (d - d .== 0.0) .&& (boxL - boxL .== 0.0) .&& (boxL .> 0.0)
-      smallRes = d - boxL * castT (minImageShiftI64 boxL d)
-      largeRes = boxL * (castT (minImageLargeScaledI64 boxL d) * (1.0 / 1152921504606846976.0))
-      wrapped = select (abs (d / boxL + 0.5) .< 1.0e12) smallRes largeRes
-      finiteRes = select (d .>= negate halfL .&& d .<= halfL) d wrapped
-   in select isFiniteArgs finiteRes (d - d)
+  let r = fmodT d boxL
+      halfL = 0.5 * boxL
+   in select (r .> halfL) (r - boxL) (select (r .< negate halfL) (r + boxL) r)
 
 --------------------------------------------------------------------------------
 -- Pure Functional Lennard-Jones Potential, AD Forces, and Velocity-Verlet
@@ -286,19 +182,19 @@ ljPotential boxL rc eps sigma pos =
       vAtRc = 4.0 * eps * (invRc12 - invRc6)
       dvDrAtRc = (-24.0 * eps / rc) * (2.0 * invRc12 - invRc6)
       diffCoord c =
-        letTab $ forIx @('IxProd ('IxDyn "N") ('IxDyn "N")) $ \ij ->
+        forIx @('IxProd ('IxDyn "N") ('IxDyn "N")) $ \ij ->
           minImageE boxL ((pos ! ixPair (ixFst ij) c) - (pos ! ixPair (ixSnd ij) c))
       dxTab = diffCoord (ixConst 0)
       dyTab = diffCoord (ixConst 1)
-      r2Tab = letTab $ forIx (\ij -> let dx = dxTab ! ij; dy = dyTab ! ij in dx * dx + dy * dy)
+      r2Tab = forIx (\ij -> let dx = dxTab ! ij; dy = dyTab ! ij in dx * dx + dy * dy)
       active ij = ixOrd (ixFst ij) .< ixOrd (ixSnd ij) .&& (r2Tab ! ij) .< rc2
-      r2SafeTab = letTab $ forIx (\ij -> select (active ij) (maxE 1.0e-12 (r2Tab ! ij)) rc2)
-      invR2Tab = letTab $ fmap ((sigma * sigma) /) r2SafeTab
-      invR6Tab = letTab $ fmap (\u -> u * u * u) invR2Tab
+      r2SafeTab = forIx (\ij -> select (active ij) (maxE 1.0e-12 (r2Tab ! ij)) rc2)
       vPairTab =
-        letTab $ forIx @('IxProd ('IxDyn "N") ('IxDyn "N")) $ \ij ->
-          let u6 = invR6Tab ! ij
-              r = sqrt (r2SafeTab ! ij)
+        forIx @('IxProd ('IxDyn "N") ('IxDyn "N")) $ \ij ->
+          let r2Safe = r2SafeTab ! ij
+              u2 = (sigma * sigma) / r2Safe
+              u6 = u2 * u2 * u2
+              r = sqrt r2Safe
               vPair = 4.0 * eps * (u6 * u6 - u6) - vAtRc - (r - rc) * dvDrAtRc
            in select (active ij) vPair 0.0
    in sumIx @('IxProd ('IxDyn "N") ('IxDyn "N")) (vPairTab !)
@@ -330,7 +226,7 @@ initVelocitiesTensor :: Expr Word64 -> Expr Double -> Expr Double -> Tab Pos2D (
 initVelocitiesTensor seed temp invN =
   let k = randSplitKey seed (lit 0x22)
       sigmaV = sqrt (maxE 0.0 temp)
-      rawV = letTab $ forIx @Pos2D $ \ix ->
+      rawV = forIx @Pos2D $ \ix ->
         let (zx, zy) = randNormalPair01 k (castT (ixOrd (ixFst ix)))
          in sigmaV * select (ixOrd (ixSnd ix) .== 0) zx zy
       meanVx = sumIx @('IxDyn "N") (\i -> rawV ! ixPair i (ixConst 0)) * invN
@@ -347,7 +243,7 @@ initForceTensor ::
   Tab InitForceOut (Expr Double)
 initForceTensor boxL rc eps sigma pos =
   let (u0, g0) = valueAndGrad (ljPotential boxL rc eps sigma) pos
-      a0 = letTab (fmap negate g0)
+      a0 = fmap negate g0
    in forIx (\ix -> ixCase ix (a0 !) (const u0))
 
 -- | Single symplectic Velocity-Verlet step using 'valueAndGrad' for forces.
@@ -362,10 +258,10 @@ verletStepTensor ::
   Tab Pos2D (Expr Double) ->
   Tab StepOut (Expr Double)
 verletStepTensor boxL rc eps sigma dt rCur vCur aCur =
-  let rNext = letTab $ forIx @Pos2D (\ix -> wrapBoxE boxL ((rCur ! ix) + dt * (vCur ! ix) + 0.5 * dt * dt * (aCur ! ix)))
+  let rNext = forIx @Pos2D (\ix -> wrapBoxE boxL ((rCur ! ix) + dt * (vCur ! ix) + 0.5 * dt * dt * (aCur ! ix)))
       (uNext, gNext) = valueAndGrad (ljPotential boxL rc eps sigma) rNext
-      aNext = letTab (fmap negate gNext)
-      vNext = letTab (vCur ^+^ (0.5 * dt) *^ (aCur ^+^ aNext))
+      aNext = forIx @Pos2D (\ix -> negate (gNext ! ix))
+      vNext = forIx @Pos2D (\ix -> (vCur ! ix) + 0.5 * dt * ((aCur ! ix) + (aNext ! ix)))
       keNext = 0.5 * quadranceT vNext
       pxNext = sumIx @('IxDyn "N") (\i -> vNext ! ixPair i (ixConst 0))
       pyNext = sumIx @('IxDyn "N") (\i -> vNext ! ixPair i (ixConst 1))

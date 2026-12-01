@@ -2545,7 +2545,17 @@ instance
 -- Special Math, Shared Memory, Warp Shuffle, Atomics, & Parallel For Instances
 --------------------------------------------------------------------------------
 
-instance (ExpSpecialMath e a, Floating (CSEExp e a), CSETyped e a) => ExpSpecialMath (CSEExp e) a where
+instance
+  ( ExpSpecialMath e a,
+    Floating (CSEExp e a),
+    CSETyped e a,
+    CSETyped e Int64,
+    CSETyped e Int32,
+    CSETyped e Word64,
+    CSETyped e Word32
+  ) =>
+  ExpSpecialMath (CSEExp e) a
+  where
   lgammaE = unOpTyped "lgamma" [] False lgammaE
   digammaE = unOpTyped "digamma" [] False digammaE
   trigammaE = unOpTyped "trigamma" [] False trigammaE
@@ -2555,6 +2565,15 @@ instance (ExpSpecialMath e a, Floating (CSEExp e a), CSETyped e a) => ExpSpecial
   log1pE = unOpTyped "log1p" [] False log1pE
   expm1E = unOpTyped "expm1" [] False expm1E
   rsqrtE = unOpTyped "rsqrt" [] False rsqrtE
+  floorE = unOpTyped "floor" [] False floorE
+  ceilE = unOpTyped "ceil" [] False ceilE
+  truncE = unOpTyped "trunc" [] False truncE
+  roundE = unOpTyped "round" [] False roundE
+  fmodE = binOpTyped "fmod" [] False fmodE
+  truncToInt64E = unOpTyped "truncToInt64" [] False truncToInt64E
+  truncToInt32E = unOpTyped "truncToInt32" [] False truncToInt32E
+  truncToWord64E = unOpTyped "truncToWord64" [] False truncToWord64E
+  truncToWord32E = unOpTyped "truncToWord32" [] False truncToWord32E
 
 instance (CmdSharedMem m e, ExpJanus e) => CmdSharedMem (CSEM m e) (CSEExp e) where
   withSharedArray ::

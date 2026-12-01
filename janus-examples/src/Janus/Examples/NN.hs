@@ -52,9 +52,8 @@ import Janus.Examples.Common.CLI
     mkCBuildConfig,
     runTensorWith,
   )
-import Janus.Examples.Common.PRNG (randNormal01, randSplitKey)
 import Janus.Examples.Common.Plot (PlotConfig (..), defaultPlotConfig, writeCSV, writeLineSVGWith)
-import Janus.Examples.Common.Tensor (runIterateWithCtx, tabFromList)
+import Janus.Examples.Common.Tensor (runIterateWithCtx)
 import Janus.Tensor
 import Janus.Tensor.AD (valueAndGrad)
 import Numeric (showEFloat, showFFloat)
@@ -159,7 +158,7 @@ denseLayer ::
   Tab ('IxProd n dIn) (Expr a) ->
   Tab ('IxProd n dOut) (Expr a)
 denseLayer w b xBatch =
-  let lin = letTab (matmulT xBatch (transposeTab w))
+  let lin = matmulT xBatch (transposeTab w)
    in forIx (\p -> (lin ! p) + (b ! ixSnd p))
 
 softmax ::
@@ -168,7 +167,7 @@ softmax ::
   Tab c (Expr a)
 softmax logits =
   let m = maxIx (logits !)
-      exps = letTab $ fmap (\x -> exp (x - m)) logits
+      exps = forIx (\i -> exp ((logits ! i) - m))
       z = sumIx (exps !)
    in fmap (/ z) exps
 
@@ -204,24 +203,20 @@ mlpForward params xMat =
       b2 = sliceTab @('IxFin NHidden) 180 params
       w3 = reshapeTab @('IxProd ('IxFin NOut) ('IxFin NHidden)) (sliceTab @('IxFin 36) 192 params)
       b3 = sliceTab @('IxFin NOut) 228 params
-      h1 = letTab $ fmap relu (denseLayer w1 b1 xMat)
-      h2 = letTab $ fmap relu (denseLayer w2 b2 h1)
+      h1 = fmap relu (denseLayer w1 b1 xMat)
+      h2 = fmap relu (denseLayer w2 b2 h1)
    in denseLayer w3 b3 h2
 
 mlpLoss :: Expr Double -> Tab XMat (Expr Double) -> Tab Labels (Expr Int64) -> Tab ParamVec (Expr Double) -> Expr Double
 mlpLoss weightDecay xMat labels params =
-  crossEntropyLoss (letTab (mlpForward params xMat)) labels + 0.5 * weightDecay * quadranceT params
+  crossEntropyLoss (mlpForward params xMat) labels + 0.5 * weightDecay * quadranceT params
 
 mlpAccuracy :: Tab XMat (Expr Double) -> Tab Labels (Expr Int64) -> Tab ParamVec (Expr Double) -> Expr Double
 mlpAccuracy xMat labels params =
-  let logits = letTab (mlpForward params xMat)
+  let logits = mlpForward params xMat
       nSamples = lit (fromIntegral (natVal (Proxy @NData)))
       correct = sumIx @('IxFin NData) $ \i ->
-        let z0 = logits ! ixPair i (ixConst 0)
-            z1 = logits ! ixPair i (ixConst 1)
-            z2 = logits ! ixPair i (ixConst 2)
-            predCls = select (z0 .>= z1 .&& z0 .>= z2) (0 :: Expr Int64) (select (z1 .>= z2) 1 2)
-         in select (predCls .== (labels ! i)) 1.0 0.0
+        select (argmaxIx @('IxFin NOut) (\c -> logits ! ixPair i c) .== (labels ! i)) 1.0 0.0
    in correct / nSamples
 
 evalNNDiagTensor :: Expr Double -> Tab XMat (Expr Double) -> Tab Labels (Expr Int64) -> Tab ParamVec (Expr Double) -> Tab NNDiag (Expr Double)
@@ -242,17 +237,15 @@ adamStepTensor lr weightDecay t xMat st =
       params = forIx @ParamVec (\i -> st ! ixPair (ixConst 0) i)
       m = forIx @ParamVec (\i -> st ! ixPair (ixConst 1) i)
       v = forIx @ParamVec (\i -> st ! ixPair (ixConst 2) i)
-      (_, gRaw) = valueAndGrad (mlpLoss weightDecay xMat labels) params
-      g = letTab gRaw
+      (_, g) = valueAndGrad (mlpLoss weightDecay xMat labels) params
       tF = castT (t + 1) :: Expr Double
       (b1, b2) = (0.9 :: Expr Double, 0.999 :: Expr Double)
       invBc1 = 1.0 / (1.0 - b1 ** tF)
       invBc2 = 1.0 / (1.0 - b2 ** tF)
-      newM = letTab (b1 *^ m ^+^ (1.0 - b1) *^ g)
-      newV = letTab (b2 *^ v ^+^ (1.0 - b2) *^ fmap (\x -> x * x) g)
+      newM = b1 *^ m ^+^ (1.0 - b1) *^ g
+      newV = b2 *^ v ^+^ (1.0 - b2) *^ fmap (\x -> x * x) g
       newParams =
-        letTab $
-          forIx @ParamVec $ \i ->
+        forIx @ParamVec $ \i ->
             (params ! i) - lr * ((newM ! i) * invBc1) / (sqrt ((newV ! i) * invBc2) + 1.0e-8)
       nextSt =
         forIx @NNState $ \p ->

@@ -79,7 +79,7 @@ import Data.Proxy (Proxy (..))
 import qualified Data.Vector as V
 import GHC.TypeNats (KnownNat, natVal)
 import Janus.Tensor.Algebra (AddOp, TensorMonoid, TensorScalar)
-import Janus.Tensor.DSL (forIx, ixConst, ixFst, ixOrd, ixPair, ixSnd, select, sumIx, (!), (.==))
+import Janus.Tensor.DSL (forIx, ixConst, ixFst, ixOrd, ixPair, ixSnd, letTab, select, sumIx, (!), (.==))
 import Janus.Tensor.IR (Expr, Tab (..))
 import Janus.Tensor.Index (IxKind (..), IxSet (..))
 import Linear.Conjugate (Conjugate (..))
@@ -127,11 +127,14 @@ traceT ::
 traceT m = sumIx (\ix -> m ! ixPair ix ix)
 
 outerT ::
-  (IxSet i, IxSet j, Num (Expr a)) =>
+  (IxSet i, IxSet j, TensorScalar a, Num (Expr a)) =>
   Tab i (Expr a) ->
   Tab j (Expr a) ->
   Tab ('IxProd i j) (Expr a)
-outerT u v = forIx (\p -> u ! ixFst p * v ! ixSnd p)
+outerT u v =
+  let u' = letTab u
+      v' = letTab v
+   in forIx (\p -> u' ! ixFst p * v' ! ixSnd p)
 
 matmulT ::
   (IxSet m, IxSet k, IxSet n, TensorMonoid AddOp a, Num (Expr a)) =>
@@ -139,30 +142,38 @@ matmulT ::
   Tab ('IxProd k n) (Expr a) ->
   Tab ('IxProd m n) (Expr a)
 matmulT a b =
-  forIx $ \p ->
-    let i = ixFst p
-        j = ixSnd p
-     in sumIx $ \k -> a ! ixPair i k * b ! ixPair k j
+  let a' = letTab a
+      b' = letTab b
+   in forIx $ \p ->
+        let i = ixFst p
+            j = ixSnd p
+         in sumIx $ \k -> a' ! ixPair i k * b' ! ixPair k j
 
 matvecT ::
   (IxSet m, IxSet k, TensorMonoid AddOp a, Num (Expr a)) =>
   Tab ('IxProd m k) (Expr a) ->
   Tab k (Expr a) ->
   Tab m (Expr a)
-matvecT a x = forIx $ \i -> sumIx $ \k -> a ! ixPair i k * x ! k
+matvecT a x =
+  let a' = letTab a
+      x' = letTab x
+   in forIx $ \i -> sumIx $ \k -> a' ! ixPair i k * x' ! k
 
 vecmatT ::
   (IxSet k, IxSet n, TensorMonoid AddOp a, Num (Expr a)) =>
   Tab k (Expr a) ->
   Tab ('IxProd k n) (Expr a) ->
   Tab n (Expr a)
-vecmatT x a = forIx $ \j -> sumIx $ \k -> x ! k * a ! ixPair k j
+vecmatT x a =
+  let x' = letTab x
+      a' = letTab a
+   in forIx $ \j -> sumIx $ \k -> x' ! k * a' ! ixPair k j
 
 curryTab :: (IxSet i, IxSet j) => Tab ('IxProd i j) a -> Tab i (Tab j a)
-curryTab t = forIx (\i -> forIx (\j -> t ! ixPair i j))
+curryTab t = tabulate (\i -> tabulate (\j -> t ! ixPair i j))
 
 uncurryTab :: (IxSet i, IxSet j) => Tab i (Tab j a) -> Tab ('IxProd i j) a
-uncurryTab t = forIx (\p -> (t ! ixFst p) ! ixSnd p)
+uncurryTab t = tabulate (\p -> (t ! ixFst p) ! ixSnd p)
 
 --------------------------------------------------------------------------------
 -- 4. Interop Bridges: `Tab` <-> `linear` V2 / V3 / V4 / M22 / M33 / M44 / V n
@@ -193,7 +204,10 @@ tabToV4 :: Tab ('IxFin 4) a -> V4 a
 tabToV4 t = V4 (t ! ixConst 0) (t ! ixConst 1) (t ! ixConst 2) (t ! ixConst 3)
 
 m22ToTab :: (TensorScalar a) => M22 (Expr a) -> Tab ('IxProd ('IxFin 2) ('IxFin 2)) (Expr a)
-m22ToTab (V2 r0 r1) = uncurryTab (forIx (\i -> select (ixOrd i .== 0) <$> v2ToTab r0 <*> v2ToTab r1))
+m22ToTab (V2 r0 r1) =
+  let t0 = v2ToTab r0
+      t1 = v2ToTab r1
+   in forIx (\p -> select (ixOrd (ixFst p) .== 0) (t0 ! ixSnd p) (t1 ! ixSnd p))
 
 tabToM22 :: Tab ('IxProd ('IxFin 2) ('IxFin 2)) a -> M22 a
 tabToM22 t = tabToV2 (fmap tabToV2 (curryTab t))

@@ -27,14 +27,17 @@ module Janus.Tensor.ST
     runTensorSTScalar,
     newTRef,
     readTRef,
+    peekTRef,
     writeTRef,
     modifyTRef,
     newMTab,
     readMTab,
+    liveMTab,
     writeMTab,
     freezeMTab,
     forST_,
     whileST,
+    whileSTM,
     whenST,
 
     -- * Dex-Style Commutative-Monoid Accumulator `AccumM`
@@ -64,18 +67,16 @@ import Janus.Tensor.IR
     Tab (..),
     fromNode,
     materialize,
-    mkIRDigest,
+    mkExprOpen,
+    mkLit,
+    mkReadMTab,
+    mkReadSTRef,
     mkRunAccum,
     mkRunST,
     mkRunSTScalar,
-    ixExprDigest,
+    unExpr,
   )
-import Janus.Tensor.Index (IxKind, IxSet (..), SIx, sixDigest)
-import qualified Data.ByteString as BS
-import qualified Data.ByteString.Builder as BSB
-
-encI :: Int -> BS.ByteString
-encI n = BS.toStrict (BSB.toLazyByteString (BSB.int64LE (fromIntegral n)))
+import Janus.Tensor.Index (IxKind, IxSet (..), SIx)
 
 --------------------------------------------------------------------------------
 -- 1. Rank-2 Locally Stateful `TensorST`
@@ -125,8 +126,13 @@ newTRef e = do
 readTRef :: forall a s. (TensorScalar a) => TRef s a -> TensorST s (Expr a)
 readTRef (TRef rid) = do
   snapId <- allocSTId
-  emitST (STNewRef snapId (EReadSTRef (mkIRDigest "RdRef" [encI rid] []) rid :: RawExpr a))
-  pure $ Expr $ \_ -> EReadSTRef (mkIRDigest "RdRef" [encI snapId] []) snapId
+  emitST (STNewRef snapId (mkReadSTRef rid :: RawExpr a))
+  pure $ ExprConst $ mkReadSTRef snapId
+
+-- | Live (non-snapshotting) read of a 'TRef' inside 'TensorST', safe inside
+-- 'whileST' predicates and repeated reads without allocating snapshot refs.
+peekTRef :: forall a s. (TensorScalar a) => TRef s a -> Expr a
+peekTRef (TRef rid) = ExprConst (mkReadSTRef rid)
 
 writeTRef :: (TensorScalar a) => TRef s a -> Expr a -> TensorST s ()
 writeTRef (TRef rid) e = do
@@ -149,8 +155,16 @@ newMTab tab = do
 readMTab :: forall a s i. (TensorScalar a) => MTab s i a -> IxExpr i -> TensorST s (Expr a)
 readMTab (MTab tid sh) ix = do
   snapId <- allocSTId
-  emitST (STNewRef snapId (EReadMTab (mkIRDigest "RdMT" [encI tid, sixDigest sh] [ixExprDigest ix]) tid sh ix :: RawExpr a))
-  pure $ Expr $ \_ -> EReadSTRef (mkIRDigest "RdRef" [encI snapId] []) snapId
+  emitST (STNewRef snapId (mkReadMTab tid sh ix :: RawExpr a))
+  pure $ ExprConst $ mkReadSTRef snapId
+
+-- | Live read-only 'Tab' view over a mutable 'MTab' inside 'TensorST',
+-- allowing pure index-first 'Tab' expressions to read live mutable buffers.
+liveMTab :: forall a s i. (TensorScalar a) => MTab s i a -> Tab i (Expr a)
+liveMTab (MTab tid sh) =
+  Tab
+    sh
+    (\ix -> ExprConst (mkReadMTab tid sh ix))
 
 writeMTab :: (TensorScalar a) => MTab s i a -> IxExpr i -> Expr a -> TensorST s ()
 writeMTab (MTab tid sh) ix val = do
@@ -177,6 +191,18 @@ whileST cond body = do
   let (_, st1) = runState (unTensorST body) st0 {sbRevStmts = []}
   TensorST $ modify' (\st -> st {sbNextId = sbNextId st1, sbNextVar = sbNextVar st1})
   emitST (STWhile (unExpr cond lvl) (reverse (sbRevStmts st1)))
+
+-- | Monadic-predicate while loop: evaluates @condAct@ before every iteration
+-- (so ordinary 'readTRef' and 'readMTab' work naturally in loop conditions).
+whileSTM :: TensorST s (Expr Bool) -> TensorST s () -> TensorST s ()
+whileSTM condAct body = do
+  condRef <- newTRef (ExprConst (mkLit True))
+  c0 <- condAct
+  writeTRef condRef c0
+  whileST (peekTRef condRef) $ do
+    body
+    cNext <- condAct
+    writeTRef condRef cNext
 
 whenST :: Expr Bool -> TensorST s () -> TensorST s ()
 whenST cond body = do
@@ -208,7 +234,7 @@ runTensorSTScalar ::
   (forall s. TensorST s (Expr a)) ->
   Expr a
 runTensorSTScalar act =
-  Expr $ \lvl ->
+  mkExprOpen $ \lvl ->
     let initSt = STBuildState {sbNextId = 0, sbNextVar = lvl, sbRevStmts = []}
         (resE, finalSt) = runState (unTensorST act) initSt
         prog = STProgram {stStmts = reverse (sbRevStmts finalSt), stResult = unExpr resE (sbNextVar finalSt)}

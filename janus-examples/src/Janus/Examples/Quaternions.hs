@@ -9,7 +9,7 @@
 -- ported from Dex's @examples/quaternions.dx@.
 --
 -- Quaternions follow Dex's field ordering @(x, y, z, w)@ with vector part
--- @(x, y, z)@ and scalar part @w@. Intermediate tables are shared via 'letTab'.
+-- @(x, y, z)@ and scalar part @w@.
 module Janus.Examples.Quaternions
   ( run,
     Quat (..),
@@ -44,7 +44,7 @@ import Janus.Examples.Common.CLI
     runTensorWith,
   )
 import Janus.Examples.Common.Plot (PlotConfig (..), defaultPlotConfig, writeCSV, writeLineSVGWith)
-import Janus.Examples.Common.Tensor (maxE, minE, shareTab, tabFromList)
+import Janus.Examples.Common.Tensor (maxE, minE)
 import Janus.Tensor
 import Numeric (showEFloat, showFFloat)
 import System.FilePath ((</>))
@@ -72,10 +72,6 @@ quatToTab (Quat x y z w) = tabFromList [x, y, z, w]
 -- | Unpack a 4-element @VectorTab 4 (Expr Double)@ into a 'Quat'.
 tabToQuat :: VectorTab 4 (Expr Double) -> Quat (Expr Double)
 tabToQuat t = Quat (t ! ixConst 0) (t ! ixConst 1) (t ! ixConst 2) (t ! ixConst 3)
-
--- | Share a closed 'Quat' through a 4-element 'shareTab' boundary.
-shareQuat :: Quat (Expr Double) -> Quat (Expr Double)
-shareQuat = tabToQuat . shareTab . quatToTab
 
 -- | Componentwise sum of two quaternions.
 qAdd :: Quat (Expr Double) -> Quat (Expr Double) -> Quat (Expr Double)
@@ -175,23 +171,23 @@ sampleQuat1 :: Quat (Expr Double)
 sampleQuat1 = Quat 0.3 (-0.7) 0.5 0.4
 
 sampleQuat2 :: Quat (Expr Double)
-sampleQuat2 = shareQuat (qFromAxisAngle (v3ToTab (V3 1.0 1.0 1.0)) (2.0 * lit pi / 3.0))
+sampleQuat2 = qFromAxisAngle (v3ToTab (V3 1.0 1.0 1.0)) (2.0 * lit pi / 3.0)
 
 -- | Compute quaternion algebraic invariants:
 -- @[q_norm, rot_err, conj_err, comp_err, slerp_zero_err, slerp_antipodal_err]@.
 demoInvariants :: VectorTab 6 (Expr Double)
 demoInvariants =
-  let q1 = shareQuat (qNormalize sampleQuat1)
+  let q1 = qNormalize sampleQuat1
       q2 = sampleQuat2
-      q12 = shareQuat (q1 `qMul` q2)
-      p = shareTab (v3ToTab (V3 1.2 (-0.5) 0.8))
-      rp1 = shareTab (qRotateVec q1 p)
-      rp2 = shareTab (qRotateVec q2 p)
-      rp12Seq = shareTab (qRotateVec q1 rp2)
-      rp12Mul = shareTab (qRotateVec q12 p)
-      conjDiff = shareQuat (qSub (q1 `qMul` qConj q1) qIdent)
-      slerpSame = shareQuat (qSlerp q1 q1 0.37)
-      slerpAnti = shareQuat (qSlerp q1 (qNeg q1) 0.5)
+      q12 = q1 `qMul` q2
+      p = v3ToTab (V3 1.2 (-0.5) 0.8)
+      rp1 = qRotateVec q1 p
+      rp2 = qRotateVec q2 p
+      rp12Seq = qRotateVec q1 rp2
+      rp12Mul = qRotateVec q12 p
+      conjDiff = qSub (q1 `qMul` qConj q1) qIdent
+      slerpSame = qSlerp q1 q1 0.37
+      slerpAnti = qSlerp q1 (qNeg q1) 0.5
    in tabFromList
         [ qNorm q1,
           abs (normT rp1 - normT p),
@@ -204,28 +200,28 @@ demoInvariants =
 -- | Verify @q (*) q* = (0, 0, 0, 1)@.
 demoIdentityQuat :: VectorTab 4 (Expr Double)
 demoIdentityQuat =
-  let q1 = shareQuat (qNormalize sampleQuat1)
+  let q1 = qNormalize sampleQuat1
    in quatToTab (q1 `qMul` qConj q1)
 
 -- | Verify 90-degree z-axis rotation of @(1, 0, 0)@ maps to @(0, 1, 0)@.
 demoRotateZ90 :: VectorTab 3 (Expr Double)
 demoRotateZ90 =
-  let qzRot = shareQuat (qFromAxisAngle (v3ToTab (V3 0.0 0.0 1.0)) (0.5 * lit pi))
+  let qzRot = qFromAxisAngle (v3ToTab (V3 0.0 0.0 1.0)) (0.5 * lit pi)
    in qRotateVec qzRot (v3ToTab (V3 1.0 0.0 0.0))
 
 -- | Compute a 33-step SLERP trajectory of quaternions, rotated unit vectors,
 -- and 2D projections: columns @[qx, qy, qz, qw, vx, vy, vz, px, py]@.
 demoSlerpTrajectory :: MatrixTab 33 9 (Expr Double)
 demoSlerpTrajectory =
-  let qStart = shareQuat (qFromAxisAngle (v3ToTab (V3 0.0 0.0 1.0)) 0.2)
+  let qStart = qFromAxisAngle (v3ToTab (V3 0.0 0.0 1.0)) 0.2
       qEnd = sampleQuat2
       qs :: MatrixTab 33 4 (Expr Double)
-      qs = shareTab $ forIx $ \kc ->
+      qs = forIx $ \kc ->
         let t = castT (ixOrd (ixFst kc)) / 32.0
          in quatToTab (qSlerp qStart qEnd t) ! ixSnd kc
       qRow k = tabToQuat (forIx (\c -> qs ! ixPair k c))
       vs :: MatrixTab 33 3 (Expr Double)
-      vs = shareTab $ forIx $ \kc ->
+      vs = forIx $ \kc ->
         qRotateVec (qRow (ixFst kc)) (v3ToTab (V3 1.0 0.0 0.0)) ! ixSnd kc
       vRow k = forIx @('IxFin 3) (\c -> vs ! ixPair k c)
    in forIx $ \kc ->
@@ -249,10 +245,10 @@ demoSlerpTrajectory =
 -- midpoint quaternion and project to 2D.
 demoProjectedCube :: MatrixTab 8 2 (Expr Double)
 demoProjectedCube =
-  let qStart = shareQuat (qFromAxisAngle (v3ToTab (V3 0.0 0.0 1.0)) 0.2)
-      qMid = shareQuat (qSlerp qStart sampleQuat2 0.5)
+  let qStart = qFromAxisAngle (v3ToTab (V3 0.0 0.0 1.0)) 0.2
+      qMid = qSlerp qStart sampleQuat2 0.5
       rotVerts :: MatrixTab 8 3 (Expr Double)
-      rotVerts = shareTab $ forIx $ \vc ->
+      rotVerts = forIx $ \vc ->
         let idx = ixOrd (ixFst vc)
             vx = select (remT idx 2 .== 0) (-0.5) 0.5
             vy = select (remT (quotT idx 2) 2 .== 0) (-0.5) 0.5

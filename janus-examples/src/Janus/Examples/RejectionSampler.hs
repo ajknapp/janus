@@ -36,9 +36,8 @@ import Janus.Examples.Common.CLI
     mkCBuildConfig,
     runTensorWith,
   )
-import Janus.Examples.Common.PRNG (randIndex, randSplitKey, randUniform01)
 import Janus.Examples.Common.Plot (writeLineSVG, writeStringCSV)
-import Janus.Examples.Common.Tensor (maxE, readTRefLive, shapeSize, tabFromList)
+import Janus.Examples.Common.Tensor (maxE)
 import Janus.Tensor
   ( AddOp,
     Expr,
@@ -51,27 +50,27 @@ import Janus.Tensor
     emptyDimEnv,
     falseT,
     forIx,
+    ifT,
     ixConst,
     ixFromOrd,
     ixFst,
     ixOrd,
     ixPair,
     ixSnd,
-    letTab,
     lgammaT,
     lit,
     maxIx,
-    newTRef,
     parForAccum,
-    readTRef,
+    randIndex,
+    randSplitKey,
+    randUniform01,
     runAccum,
-    runTensorSTScalar,
     select,
+    shapeSize,
     sumIx,
+    tabFromList,
     trueT,
-    whenST,
-    whileST,
-    writeTRef,
+    whileScalar,
     (!),
     (.&&),
     (.<),
@@ -101,47 +100,42 @@ validateConfig cfg = do
   when (isNaN (rcProb cfg) || rcProb cfg < 0.0 || rcProb cfg > 1.0) $ ioError (userError ("rejection-sampler: prob must be in [0, 1], got " ++ show (rcProb cfg)))
   when (rcSamples cfg < 1) $ ioError (userError ("rejection-sampler: samples must be >= 1, got " ++ show (rcSamples cfg)))
 
--- | Exact @Binomial(n, p)@ PMF via 'lgammaT' with eager-select boundary guards.
+-- | Exact @Binomial(n, p)@ PMF via 'lgammaT' and short-circuiting 'ifT'.
 binomialPMF :: Expr Double -> Expr Double -> Expr Int64 -> Expr Double
 binomialPMF nF p k =
-  let kF = castT k :: Expr Double
-      pSafe = select ((p .> 0.0) .&& (p .< 1.0)) p 0.5
-      logChoose = lgammaT (nF + 1.0) - lgammaT (kF + 1.0) - lgammaT (nF - kF + 1.0)
-      pmfInterior = exp (logChoose + kF * log pSafe + (nF - kF) * log (1.0 - pSafe))
-   in select (p .<= 0.0) (select (k .== 0) 1.0 0.0) (select (p .>= 1.0) (select (kF .== nF) 1.0 0.0) pmfInterior)
+  ifT (p .<= 0.0) (select (k .== 0) 1.0 0.0) $
+    ifT (p .>= 1.0) (select (castT k .== nF) 1.0 0.0) $
+      let kF = castT k :: Expr Double
+          logChoose = lgammaT (nF + 1.0) - lgammaT (kF + 1.0) - lgammaT (nF - kF + 1.0)
+       in exp (logChoose + kF * log p + (nF - kF) * log (1.0 - p))
 
 -- | Tabulate the exact @Binomial(n, p)@ PMF over @'IxDyn "K"@ (@K = n + 1@).
 binomialPMFTab :: Expr Double -> Expr Double -> Tab ('IxDyn "K") (Expr Double)
 binomialPMFTab nF p = forIx (binomialPMF nF p . ixOrd)
 
 -- | Draw @N@ independent samples from @Binomial(n, p)@ via parallel 'forIx'
--- and per-sample accept-reject 'whileST'.
+-- and pure functional 'whileScalar'.
 binomialSamples :: Expr Word64 -> Expr Double -> Expr Double -> Tab ('IxDyn "N") (Expr Int64)
 binomialSamples seed nF p =
-  let pmfTab = letTab (binomialPMFTab nF p)
-      maxPTab = letTab $ forIx @'IxUnit (\_ -> maxIx @('IxDyn "K") (pmfTab !))
+  let pmfTab = binomialPMFTab nF p
+      maxPTab = forIx @'IxUnit (\_ -> maxIx @('IxDyn "K") (pmfTab !))
       maxP = maxPTab ! ixConst 0
       nPlus1 = shapeSize @('IxDyn "K")
    in forIx @('IxDyn "N") $ \i ->
         let sampleKey = randSplitKey seed (castT (ixOrd i))
             kPropKey = randSplitKey sampleKey (lit 0)
             uAccKey = randSplitKey sampleKey (lit 1)
-         in runTensorSTScalar $ do
-              resR <- newTRef (0 :: Expr Int64)
-              iterR <- newTRef (0 :: Expr Int64)
-              acceptedR <- newTRef falseT
-              let iter = readTRefLive iterR
-                  accepted = readTRefLive acceptedR
-              whileST (bnot accepted .&& (iter .< 10000)) $ do
-                let ctr = castT iter :: Expr Word64
-                    kCand = randIndex kPropKey ctr nPlus1
-                    u = randUniform01 uAccKey ctr
-                    pCand = pmfTab ! ixFromOrd @('IxDyn "K") kCand
-                whenST ((u * maxP) .< pCand) $ do
-                  writeTRef resR kCand
-                  writeTRef acceptedR trueT
-                writeTRef iterR (iter + 1)
-              readTRef resR
+            step (res, iter, accepted) =
+              let ctr = castT iter :: Expr Word64
+                  kCand = randIndex kPropKey ctr nPlus1
+                  u = randUniform01 uAccKey ctr
+                  hit = (u * maxP) .< (pmfTab ! ixFromOrd @('IxDyn "K") kCand)
+               in (select hit kCand res, iter + 1, select hit trueT accepted)
+         in whileScalar @Int64
+              (0 :: Expr Int64, 0 :: Expr Int64, falseT)
+              (\(_, iter, accepted) -> bnot accepted .&& iter .< 10000)
+              step
+              (\(res, _, _) -> res)
 
 -- | Parallel histogram accumulation over bins @0..n@ via 'runAccum' (@AddOp@).
 binomialHistogram :: Tab ('IxDyn "N") (Expr Int64) -> Tab ('IxDyn "K") (Expr Double)
@@ -153,7 +147,7 @@ binomialHistogram samples =
 -- | Sample @(mean, variance)@ from drawn integer samples via 'sumIx'.
 binomialSampleStats :: Expr Double -> Tab ('IxDyn "N") (Expr Int64) -> Tab ('IxFin 2) (Expr Double)
 binomialSampleStats nSamplesF samples =
-  let sTab = letTab $ fmap castT samples :: Tab ('IxDyn "N") (Expr Double)
+  let sTab = forIx @('IxDyn "N") (castT . (samples !)) :: Tab ('IxDyn "N") (Expr Double)
       mean = sumIx @('IxDyn "N") (sTab !) / nSamplesF
       sqSum = sumIx @('IxDyn "N") (\i -> let x = sTab ! i in x * x)
       denom = select (nSamplesF .> 1.0) (nSamplesF - 1.0) 1.0
@@ -167,8 +161,8 @@ rejectionSamplerHistAndPMF ::
   Expr Double ->
   Tab ('IxProd ('IxDyn "K") ('IxFin 2)) (Expr Double)
 rejectionSamplerHistAndPMF seed nF p =
-  let counts = letTab $ binomialHistogram (letTab (binomialSamples seed nF p))
-      pmf = letTab (binomialPMFTab nF p)
+  let counts = binomialHistogram (binomialSamples seed nF p)
+      pmf = binomialPMFTab nF p
    in forIx $ \ix ->
         select (ixOrd (ixSnd ix) .== 0) (counts ! ixFst ix) (pmf ! ixFst ix)
 

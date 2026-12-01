@@ -6,12 +6,11 @@
 -- | Levenshtein (minimum edit) distance dynamic programming in @Janus.Tensor@
 -- (ported from Dex @levenshtein-distance.dx@).
 --
--- Strings are encoded as null-terminated 'Int32' code-point tables of size
--- @len + 1@ (because 'IxDyn' requires positive sizes). Both pairwise DP and
--- batched dictionary lookup share the same 'dpStep' recurrence in 'TensorST'
--- (needed because core 'scanIx' supports only scalar carries, not DP rows).
+-- Strings are encoded directly as 'Int32' code-point tables over dynamic
+-- 'IxDyn' (supporting 0-length empty strings natively without null padding).
 module Janus.Examples.LevenshteinDistance
   ( LevenshteinOpts (..),
+    encodeString,
     encodeStringPadded,
     embeddedDictionary,
     cleanDictLines,
@@ -42,7 +41,7 @@ import Janus.Examples.Common.CLI
     runTensorWith,
   )
 import Janus.Examples.Common.Plot (writeStringCSV)
-import Janus.Examples.Common.Tensor (liveMTab, minE, shapeSize)
+import Janus.Examples.Common.Tensor (minE)
 import Janus.Tensor
 import System.Directory (doesFileExist)
 import System.FilePath ((</>))
@@ -57,8 +56,11 @@ data LevenshteinOpts = LevenshteinOpts
   }
   deriving (Eq, Show)
 
+encodeString :: String -> VS.Vector Int32
+encodeString = VS.fromList . map (fromIntegral . ord)
+
 encodeStringPadded :: String -> VS.Vector Int32
-encodeStringPadded s = VS.fromList (map (fromIntegral . ord) s ++ [0])
+encodeStringPadded s = encodeString s <> VS.singleton 0
 
 -- | Single Wagner-Fischer cell update @dp[i, j] = min(del+1, ins+1, sub+cost)@.
 dpUpdateCell ::
@@ -79,26 +81,29 @@ dpUpdateCell dp i iPrev j jPrev chA chB = do
       sub = (m ! ixPair iPrev jPrev) + cost
   writeMTab dp (ixPair i j) (minE (minE del ins) sub)
 
--- | Full @(m + 1) x (n + 1)@ Levenshtein DP table in 'TensorST'.
+-- | Full @(m + 1) x (n + 1)@ Levenshtein DP table in 'TensorST', accepting
+-- exact 0-or-more-length dynamic string tables @'IxDyn "M"@ and @'IxDyn "N"@.
 levenshteinPairDP ::
-  Tab ('IxDyn "M1") (Expr Int32) ->
-  Tab ('IxDyn "N1") (Expr Int32) ->
+  Tab ('IxDyn "M") (Expr Int32) ->
+  Tab ('IxDyn "N") (Expr Int32) ->
   Tab ('IxProd ('IxDyn "M1") ('IxDyn "N1")) (Expr Int32)
 levenshteinPairDP strA strB = runTensorST $ do
   dp <- newMTab (forIx (\p -> select (ixOrd (ixFst p) .== 0) (castT (ixOrd (ixSnd p))) (select (ixOrd (ixSnd p) .== 0) (castT (ixOrd (ixFst p))) 0)))
   forST_ @('IxDyn "M1") $ \i ->
     whenST (ixOrd i .> 0) $ do
-      let iPrev = ixFromOrd (ixOrd i - 1)
+      let iPrev = ixFromOrd @('IxDyn "M1") (ixOrd i - 1)
+          chA = strA ! ixFromOrd @('IxDyn "M") (ixOrd i - 1)
       forST_ @('IxDyn "N1") $ \j ->
         whenST (ixOrd j .> 0) $
-          let jPrev = ixFromOrd (ixOrd j - 1)
-           in dpUpdateCell dp i iPrev j jPrev (strA ! iPrev) (strB ! jPrev)
+          let jPrev = ixFromOrd @('IxDyn "N1") (ixOrd j - 1)
+              chB = strB ! ixFromOrd @('IxDyn "N") (ixOrd j - 1)
+           in dpUpdateCell dp i iPrev j jPrev chA chB
   freezeMTab dp
 
 -- | Batched dictionary Levenshtein distances from a query to @K@ words.
 levenshteinBatch ::
-  Tab ('IxDyn "Q1") (Expr Int32) ->
-  Tab ('IxProd ('IxDyn "K") ('IxDyn "W1")) (Expr Int32) ->
+  Tab ('IxDyn "Q") (Expr Int32) ->
+  Tab ('IxProd ('IxDyn "K") ('IxDyn "W")) (Expr Int32) ->
   Tab ('IxDyn "K") (Expr Int64) ->
   Tab ('IxDyn "K") (Expr Int32)
 levenshteinBatch queryTab dictTab dictLens = runTensorST $ do
@@ -109,31 +114,37 @@ levenshteinBatch queryTab dictTab dictLens = runTensorST $ do
     let nK = dictLens ! k
     forST_ @('IxDyn "Q1") $ \i ->
       whenST (ixOrd i .> 0) $ do
-        let iPrev = ixFromOrd (ixOrd i - 1)
-            qCh = queryTab ! iPrev
+        let iPrev = ixFromOrd @('IxDyn "Q1") (ixOrd i - 1)
+            qCh = queryTab ! ixFromOrd @('IxDyn "Q") (ixOrd i - 1)
         forST_ @('IxDyn "W1") $ \j ->
           whenST (ixOrd j .> 0 .&& ixOrd j .<= nK) $
-            let jPrev = ixFromOrd (ixOrd j - 1)
-             in dpUpdateCell dp i iPrev j jPrev qCh (dictTab ! ixPair k jPrev)
+            let jPrev = ixFromOrd @('IxDyn "W1") (ixOrd j - 1)
+             in dpUpdateCell dp i iPrev j jPrev qCh (dictTab ! ixPair k (ixFromOrd @('IxDyn "W") (ixOrd j - 1)))
     writeMTab dists k (liveMTab dp ! ixPair lastQ (ixFromOrd nK))
   freezeMTab dists
 
 levenshteinDistance :: CommonOpts -> CBuildConfig -> String -> String -> IO Int
 levenshteinDistance opts bCfg strA strB = do
   let (m, n) = (length strA, length strB)
-      dEnv = bindDim "N1" (n + 1) . bindDim "M1" (m + 1) $ emptyDimEnv
-  dpOut <- runTensorWith opts bCfg dEnv levenshteinPairDP (encodeStringPadded strA) (encodeStringPadded strB)
+      dEnv = bindDim "N1" (n + 1) . bindDim "M1" (m + 1) . bindDim "N" n . bindDim "M" m $ emptyDimEnv
+  dpOut <- runTensorWith opts bCfg dEnv levenshteinPairDP (encodeString strA) (encodeString strB)
   pure (fromIntegral (dpOut VS.! (m * (n + 1) + n)))
 
 levenshteinDistancesBatch :: CommonOpts -> CBuildConfig -> String -> [String] -> IO [Int]
 levenshteinDistancesBatch _ _ _ [] = pure []
 levenshteinDistancesBatch opts bCfg query dictWords = do
-  let w1 = maximum (map length dictWords) + 1
-      padWord w = map (fromIntegral . ord) w ++ replicate (w1 - length w) 0
+  let wMax = maximum (map length dictWords)
+      padWord w = map (fromIntegral . ord) w ++ replicate (wMax - length w) 0
       dictMat = VS.fromList (concatMap padWord dictWords)
       dictLens = VS.fromList (map (fromIntegral . length) dictWords)
-      dEnv = bindDim "W1" w1 . bindDim "K" (length dictWords) . bindDim "Q1" (length query + 1) $ emptyDimEnv
-  map fromIntegral . VS.toList <$> runTensorWith opts bCfg dEnv levenshteinBatch (encodeStringPadded query) dictMat dictLens
+      dEnv =
+        bindDim "W1" (wMax + 1)
+          . bindDim "W" wMax
+          . bindDim "K" (length dictWords)
+          . bindDim "Q1" (length query + 1)
+          . bindDim "Q" (length query)
+          $ emptyDimEnv
+  map fromIntegral . VS.toList <$> runTensorWith opts bCfg dEnv levenshteinBatch (encodeString query) dictMat dictLens
 
 nearestWord :: CommonOpts -> CBuildConfig -> String -> [String] -> IO (String, Int)
 nearestWord _ _ _ [] = pure ("", 0)

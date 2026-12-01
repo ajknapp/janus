@@ -79,6 +79,7 @@ import Janus.Tensor.Compile.Schedule
     SomeStage (..),
     scheduleNode,
   )
+import Janus.Tensor.Compile.CSE (cseRawNode)
 import Janus.Tensor.Contract.Plan (PlanConfig)
 import Janus.Tensor.Contract.Recognize (recognizeContractions)
 import Janus.Tensor.IR
@@ -181,9 +182,10 @@ optimizeMultiNodeILP ::
 optimizeMultiNodeILP _ _ _ [] = Left "optimizeMultiNodeILP: empty output root list"
 optimizeMultiNodeILP cfg planCfg dEnv roots0 = do
   let roots1 =
-        [ if ilpRecognizeContractions cfg
-            then SomeRawNode (recognizeContractions n)
-            else SomeRawNode n
+        [ let nCSE = cseRawNode n
+           in if ilpRecognizeContractions cfg
+                then SomeRawNode (recognizeContractions nCSE)
+                else SomeRawNode nCSE
           | SomeRawNode n <- roots0
         ]
       solverCfg =

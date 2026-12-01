@@ -40,9 +40,8 @@ import Janus.Examples.Common.CLI
     mkCBuildConfig,
     runTensorWith,
   )
-import Janus.Examples.Common.PRNG (randNormal01, randSplitKey, randUniform01)
 import Janus.Examples.Common.Plot (PlotConfig (..), defaultPlotConfig, writeCSV, writeLineSVGWith)
-import Janus.Examples.Common.Tensor (minE, runIterateWithCtx, shapeSize, tabFromList)
+import Janus.Examples.Common.Tensor (minE, runIterateWithCtx)
 import Janus.Tensor
 import Numeric (showFFloat)
 import System.FilePath ((</>))
@@ -79,7 +78,7 @@ generateTrajectoryTensor seed procNoise obsNoise =
   let innovations = forIx @('IxDyn "T") $ \t ->
         let kStep = randSplitKey seed (castT (ixOrd t))
          in 0.3 * sin (0.2 * castT (ixOrd t)) + procNoise * randNormal01 kStep (lit 0)
-      xTrue = letTab $ scanIx 0.0 innovations (\xPrev u -> 0.95 * xPrev + u)
+      xTrue = scanIx 0.0 innovations (\xPrev u -> 0.95 * xPrev + u)
       yObs = forIx @('IxDyn "T") $ \t ->
         let kStep = randSplitKey seed (castT (ixOrd t))
          in (xTrue ! t) + obsNoise * randNormal01 kStep (lit 1)
@@ -114,9 +113,9 @@ pfPredictAndLogWeightsTensor seed stepIdx procNoise obsNoise yObs particles =
 pfNormalizeWeightsTensor :: Tab ('IxDyn "Np") (Expr Double) -> Tab ('IxDyn "Np") (Expr Double)
 pfNormalizeWeightsTensor logW =
   let mx = maxIx @('IxDyn "Np") (logW !)
-      shifted = letTab $ fmap (subtract mx) logW
+      shifted = forIx @('IxDyn "Np") (\i -> (logW ! i) - mx)
       lse = logSumExpIx @('IxDyn "Np") (shifted !)
-   in fmap (\s -> exp (s - lse)) shifted
+   in forIx @('IxDyn "Np") (\i -> exp ((shifted ! i) - lse))
 
 pfEstimateMeanTensor :: Tab ('IxDyn "Np") (Expr Double) -> Tab ('IxDyn "Np") (Expr Double) -> Expr Double
 pfEstimateMeanTensor = dotT
@@ -136,7 +135,7 @@ pfResampleTensor ::
   Tab ('IxDyn "Np") (Expr Double)
 pfResampleTensor seed stepIdx nParticlesI invNpD weights xPred =
   let kResamp = randSplitKey (randSplitKey seed (lit 0x30)) (castT stepIdx)
-      cdf = letTab (assocScanIx (Proxy @AddOp) weights)
+      cdf = assocScanIx (Proxy @AddOp) weights
       u0 = randUniform01 kResamp (lit 0) * invNpD
    in forIx @('IxDyn "Np") $ \i ->
         let u = u0 + castT (ixOrd i) * invNpD
@@ -158,9 +157,9 @@ pfFilterStepTensor seed procNoise obsNoise t yObsTab particles =
       yObs = yObsTab ! ixFromOrd @('IxDyn "T") t
       kStep = randSplitKey (randSplitKey seed (lit 0x20)) (castT t)
       drift = 0.3 * sin (0.2 * castT t)
-      xPred = letTab $ forIx @('IxDyn "Np") (\i -> 0.95 * (particles ! i) + drift + procNoise * randNormal01 kStep (castT (ixOrd i)))
-      logW = letTab $ forIx @('IxDyn "Np") (\i -> let d = (yObs - (xPred ! i)) / obsNoise in (-0.5) * d * d)
-      wNorm = letTab (pfNormalizeWeightsTensor logW)
+      xPred = forIx @('IxDyn "Np") (\i -> 0.95 * (particles ! i) + drift + procNoise * randNormal01 kStep (castT (ixOrd i)))
+      logW = forIx @('IxDyn "Np") (\i -> let d = (yObs - (xPred ! i)) / obsNoise in (-0.5) * d * d)
+      wNorm = pfNormalizeWeightsTensor logW
       est = pfEstimateMeanTensor wNorm xPred
       wSum = pfWeightSumTensor wNorm
       resampled = pfResampleTensor seed t nP invNp wNorm xPred

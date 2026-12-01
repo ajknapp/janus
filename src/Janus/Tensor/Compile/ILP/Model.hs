@@ -119,8 +119,11 @@ import Janus.Tensor.IR
     mkCmp,
     mkContract,
     mkGuardedAffine,
+    mkIf,
     mkIndex,
+    mkLet,
     mkOrd,
+    mkReadMTab,
     mkReduce,
     mkRunSTScalar,
     mkScalarPrim,
@@ -596,6 +599,16 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
         e2 <- collectExprDeps mLoop mult t
         e3 <- collectExprDeps mLoop mult f
         pure (e1 <> e2 <> e3)
+      EIf _ c t f -> do
+        e1 <- collectExprDeps mLoop mult c
+        e2 <- collectExprDeps mLoop mult t
+        e3 <- collectExprDeps mLoop mult f
+        pure (e1 <> e2 <> e3)
+      ELet _ v rhs body -> do
+        bumpMaxVar v
+        e1 <- collectExprDeps mLoop mult rhs
+        e2 <- collectExprDeps mLoop mult body
+        pure (e1 <> e2)
       ECast _ x -> collectExprDeps mLoop mult x
       EIndex _ n ix -> do
         srcId <- visitNode n
@@ -1321,6 +1334,8 @@ reconstructClusters cfg fg sol vars =
             EBinOp _ op x y -> mkBinOp op <$> go mLV x <*> go mLV y
             ECmp _ op x y -> mkCmp op <$> go mLV x <*> go mLV y
             ESelect _ c t f -> mkSelect <$> go mLV c <*> go mLV t <*> go mLV f
+            EIf _ c t f -> mkIf <$> go mLV c <*> go mLV t <*> go mLV f
+            ELet _ v rhs body -> mkLet v <$> go mLV rhs <*> go mLV body
             ECast _ x -> mkCast <$> go mLV x
             EIndex _ (rawN :: RawNode j c) ix -> do
               ix' <- goIx mLV ix
@@ -1341,7 +1356,7 @@ reconstructClusters cfg fg sol vars =
             EScalarPrim _ spec args -> mkScalarPrim spec <$> goHArgs mLV args
             EAnnotate _ attrs e -> mkAnnotateExpr attrs <$> go mLV e
             e@(EReadSTRef {}) -> pure e
-            EReadMTab d tid s ix -> EReadMTab d tid s <$> goIx mLV ix
+            EReadMTab _ tid s ix -> mkReadMTab tid s <$> goIx mLV ix
             ERunSTScalar _ (STProgram stms res) -> do
               stms' <- mapM goST stms
               res' <- go Nothing res

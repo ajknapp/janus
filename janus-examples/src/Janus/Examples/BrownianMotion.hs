@@ -37,9 +37,7 @@ import Janus.Examples.Common.CLI
     runTensorWith,
   )
 import Janus.Examples.Common.Image (writePNGViridis)
-import Janus.Examples.Common.PRNG (randNormal01, randSplitKey)
 import Janus.Examples.Common.Plot (writeCSV, writeLineSVG)
-import Janus.Examples.Common.Tensor (linspace)
 import Janus.Tensor
   ( Expr,
     IxKind (..),
@@ -47,18 +45,16 @@ import Janus.Tensor
     Tab,
     bindDim,
     emptyDimEnv,
+    foldScalarIx,
     forIx,
-    forST_,
+    ifT,
     ixFst,
     ixSnd,
-    letTab,
+    linspaceTab,
     lit,
-    newTRef,
-    readTRef,
-    runTensorSTScalar,
+    randNormal01,
+    randSplitKey,
     select,
-    whenST,
-    writeTRef,
     (!),
     (.>),
   )
@@ -88,10 +84,6 @@ validateConfig cfg = do
 
 -- | Higher-order dyadic midpoint displacement (Faber-Schauder expansion) over
 -- @lvlIx@ levels: @sum_l sigma_l * hat_l(t) * sampleLeaf(k_l)@.
---
--- Note: Dex writes this as a pure @fold@ over a tuple state @(t, key, sigma, acc)@.
--- Because @Janus.Tensor@ lacks tuple-state @foldIx@, we thread the 4 scalars via
--- 'runTensorSTScalar' + 'forST_' (zero @mkReadRef@ hacks).
 dyadicBridge ::
   forall lvlIx.
   (IxSet lvlIx) =>
@@ -99,34 +91,27 @@ dyadicBridge ::
   Expr Word64 ->
   Expr Double ->
   Expr Double
-dyadicBridge sampleLeaf seed t0 = runTensorSTScalar $ do
-  tR <- newTRef t0
-  keyR <- newTRef seed
-  sigmaR <- newTRef (1.0 :: Expr Double)
-  accR <- newTRef (0.0 :: Expr Double)
-  forST_ @lvlIx $ \_ -> do
-    t <- readTRef tR
-    key <- readTRef keyR
-    sigma <- readTRef sigmaR
-    acc <- readTRef accR
-    let t' = abs (t - 0.5)
-        w = 0.5 - t'
-    whenST (w .> 0.0) $
-      writeTRef accR (acc + sigma * w * sampleLeaf (randSplitKey key (lit 0)))
-    writeTRef keyR (select (t .> 0.5) (randSplitKey key (lit 1)) (randSplitKey key (lit 2)))
-    writeTRef tR (t' * 2.0)
-    writeTRef sigmaR (sigma / lit (sqrt 2.0))
-  readTRef accR
+dyadicBridge sampleLeaf seed t0 =
+  foldScalarIx @lvlIx @Double
+    (t0, seed, 1.0 :: Expr Double, 0.0 :: Expr Double)
+    ( \_ (t, key, sigma, acc) ->
+        let t' = abs (t - 0.5)
+            w = 0.5 - t'
+            acc' = acc + ifT (w .> 0.0) (sigma * w * sampleLeaf (randSplitKey key (lit 0))) 0.0
+            key' = select (t .> 0.5) (randSplitKey key (lit 1)) (randSplitKey key (lit 2))
+         in (t' * 2.0, key', sigma / lit (sqrt 2.0), acc')
+    )
+    (\(_, _, _, acc) -> acc)
 
 -- | 1D Brownian bridge @B(t)@ at arbitrary @t in [0, 1]@.
 sampleBridge1D :: forall lvlIx. (IxSet lvlIx) => Expr Word64 -> Expr Double -> Expr Double
 sampleBridge1D = dyadicBridge @lvlIx (`randNormal01` lit 0)
 
--- | Tabulate the 1D virtual Brownian bridge over inclusive @linspace 0 1@.
+-- | Tabulate the 1D virtual Brownian bridge over inclusive @linspaceTab 0 1@.
 brownianMotion1D :: Expr Word64 -> Expr Double -> Tab ('IxDyn "N1D") (Expr Double)
 brownianMotion1D seed _ =
   let k1D = randSplitKey seed (lit 0x3144424d)
-   in fmap (sampleBridge1D @('IxDyn "L1D") k1D) (linspace @('IxDyn "N1D") 0.0 1.0)
+   in fmap (sampleBridge1D @('IxDyn "L1D") k1D) (linspaceTab @('IxDyn "N1D") 0.0 1.0)
 
 -- | 2D Faber-Schauder interior pillow obtained by composing 'dyadicBridge'
 -- with 'sampleBridge1D' (a bridge of 1D bridges).
@@ -149,8 +134,8 @@ sampleSheet2DAt seed s t =
       pillow = brownianPillow2DAt @('IxDyn "L2D") (randSplitKey k2D (lit 0x50494c4c)) s t
    in s * t * zCorner + t * bx + s * by + pillow
 
--- | Tabulate the 2D Brownian sheet @W(s, t)@ over @[H, W]@, sharing edge 1D
--- bridges via 'letTab'.
+-- | Tabulate the 2D Brownian sheet @W(s, t)@ over @[H, W]@, automatically
+-- sharing the 1D edge bridges via 'forIx'.
 brownianSheet2D ::
   Expr Word64 ->
   Expr Double ->
@@ -159,10 +144,10 @@ brownianSheet2D ::
 brownianSheet2D seed _ _ =
   let k2D = randSplitKey seed (lit 0x3244424d)
       zCorner = randNormal01 (randSplitKey k2D (lit 0x434f524e)) (lit 0)
-      sGrid = linspace @('IxDyn "W") 0.0 1.0
-      tGrid = linspace @('IxDyn "H") 0.0 1.0
-      bxTab = letTab $ fmap (sampleBridge1D @('IxDyn "L2D") (randSplitKey k2D (lit 0x45444758))) sGrid
-      byTab = letTab $ fmap (sampleBridge1D @('IxDyn "L2D") (randSplitKey k2D (lit 0x45444759))) tGrid
+      sGrid = linspaceTab @('IxDyn "W") 0.0 1.0
+      tGrid = linspaceTab @('IxDyn "H") 0.0 1.0
+      bxTab = forIx @('IxDyn "W") (sampleBridge1D @('IxDyn "L2D") (randSplitKey k2D (lit 0x45444758)) . (sGrid !))
+      byTab = forIx @('IxDyn "H") (sampleBridge1D @('IxDyn "L2D") (randSplitKey k2D (lit 0x45444759)) . (tGrid !))
       kPillow = randSplitKey k2D (lit 0x50494c4c)
    in forIx $ \p ->
         let (i, j) = (ixFst p, ixSnd p)

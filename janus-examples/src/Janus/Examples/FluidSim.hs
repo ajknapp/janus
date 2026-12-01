@@ -33,7 +33,7 @@ module Janus.Examples.FluidSim
   )
 where
 
-import Control.Monad (forM_, when)
+import Control.Monad (when)
 import Data.Int (Int64)
 import qualified Data.Vector.Storable as VS
 import Janus.Examples.Common.CLI
@@ -44,17 +44,10 @@ import Janus.Examples.Common.CLI
   )
 import Janus.Examples.Common.Image (writePNGViridis)
 import Janus.Examples.Common.Tensor
-  ( bitPowersUpTo,
-    clampE,
-    floorClampedDyn,
-    liveMTab,
+  ( clampE,
     maxE,
     minE,
-    readTRefLive,
     runIterateWithCtx,
-    shapeSize,
-    shareTab,
-    tabFromList,
   )
 import Janus.Tensor
 import Numeric (showEFloat, showFFloat)
@@ -146,13 +139,12 @@ macUxLeft u r c = select (c .> 0) (u ! ixPair (ixFromOrd r) (ixFromOrd (select (
 macUyDown v r c = select (r .< gridH - 1) (v ! ixPair (ixFromOrd r) (ixFromOrd c)) 0.0
 macUyUp v r c = select (r .> 0) (v ! ixPair (ixFromOrd (select (r .> 0) (r - 1) 0)) (ixFromOrd c)) 0.0
 
--- | Clamped integer @floor(x)@ for @[0, maxIdx]@ with @maxIdx <= 2048@.
+-- | Clamped integer @floor(x)@ for @[0, maxIdx]@ using native 'floorT' and 'castT'.
 floorClampedInt64 :: Expr Int64 -> Expr Double -> Expr Int64
-floorClampedInt64 maxIdx = floorClampedDyn maxIdx 2048
+floorClampedInt64 maxIdx x = castT (floorT (clampE 0.0 (castT maxIdx) x))
 
--- | Generic O(1)-AST bilinear interpolation over a grid lookup function.
--- Uses a single flat 'runTensorSTScalar' so 'floor' and fractional weights
--- are shared in 'TRef's without AST duplication during C compilation.
+-- | Pure bilinear interpolation over a grid lookup function using native
+-- 'floorT' and 'castT' (shared automatically via IR scalar CSE).
 bilinearWith ::
   Expr Int64 ->
   Expr Int64 ->
@@ -160,31 +152,18 @@ bilinearWith ::
   Expr Double ->
   Expr Double ->
   Expr Double
-bilinearWith maxI maxJ sampleAt y0 x0 = runTensorSTScalar @Double $ do
-  maxIRef <- newTRef maxI
-  maxJRef <- newTRef maxJ
-  yRef <- newTRef (clampE 0.0 (castT (readTRefLive maxIRef)) y0)
-  xRef <- newTRef (clampE 0.0 (castT (readTRefLive maxJRef)) x0)
-  i0Ref <- newTRef (0 :: Expr Int64)
-  j0Ref <- newTRef (0 :: Expr Int64)
-  forM_ (bitPowersUpTo 2048) $ \b -> do
-    let candI = readTRefLive i0Ref + lit b
-        candJ = readTRefLive j0Ref + lit b
-    whenST (candI .<= readTRefLive maxIRef .&& castT candI .<= readTRefLive yRef) (writeTRef i0Ref candI)
-    whenST (candJ .<= readTRefLive maxJRef .&& castT candJ .<= readTRefLive xRef) (writeTRef j0Ref candJ)
-  let i0 = readTRefLive i0Ref
-      j0 = readTRefLive j0Ref
-  i1Ref <- newTRef (select (i0 + 1 .<= readTRefLive maxIRef) (i0 + 1) i0)
-  j1Ref <- newTRef (select (j0 + 1 .<= readTRefLive maxJRef) (j0 + 1) j0)
-  fyRef <- newTRef (readTRefLive yRef - castT i0)
-  fxRef <- newTRef (readTRefLive xRef - castT j0)
-  let i1 = readTRefLive i1Ref
-      j1 = readTRefLive j1Ref
-      fx = readTRefLive fxRef
-      fy = readTRefLive fyRef
-  v0Ref <- newTRef (sampleAt i0 j0 + fx * (sampleAt i0 j1 - sampleAt i0 j0))
-  v1Ref <- newTRef (sampleAt i1 j0 + fx * (sampleAt i1 j1 - sampleAt i1 j0))
-  pure (readTRefLive v0Ref + fy * (readTRefLive v1Ref - readTRefLive v0Ref))
+bilinearWith maxI maxJ sampleAt y0 x0 =
+  let y = clampE 0.0 (castT maxI) y0
+      x = clampE 0.0 (castT maxJ) x0
+      i0 = castT (floorT y) :: Expr Int64
+      j0 = castT (floorT x) :: Expr Int64
+      i1 = minE maxI (i0 + 1)
+      j1 = minE maxJ (j0 + 1)
+      fy = y - castT i0
+      fx = x - castT j0
+      v0 = sampleAt i0 j0 + fx * (sampleAt i0 j1 - sampleAt i0 j0)
+      v1 = sampleAt i1 j0 + fx * (sampleAt i1 j1 - sampleAt i1 j0)
+   in v0 + fy * (v1 - v0)
 
 -- | Pure bilinear interpolation of a 2D 'Grid2D' table at @(y, x)@.
 bilinearSample ::
@@ -243,10 +222,10 @@ projectVelocity ::
   Tab Grid2D (Expr Double) ->
   (Tab Grid2D (Expr Double), Tab Grid2D (Expr Double), Tab Grid2D (Expr Double), Tab Grid2D (Expr Double))
 projectVelocity active ux uy p0 =
-  let divT = shareTab (macDivergence ux uy)
-      pNext = shareTab (jacobiSolve active divT p0)
-      uxP = shareTab (forIx @Grid2D (\p -> select active (projectUx pNext ux ! p) (ux ! p)))
-      uyP = shareTab (forIx @Grid2D (\p -> select active (projectUy pNext uy ! p) (uy ! p)))
+  let divT = macDivergence ux uy
+      pNext = jacobiSolve active divT p0
+      uxP = forIx @Grid2D (\p -> select active (projectUx pNext ux ! p) (ux ! p))
+      uyP = forIx @Grid2D (\p -> select active (projectUy pNext uy ! p) (uy ! p))
    in (uxP, uyP, pNext, divT)
 
 -- | Semi-Lagrangian backward MAC velocity advection.
@@ -331,7 +310,7 @@ advectDyeCFL dt ux uy dyeInit =
               writeGrid fxTab (vanLeerFluxX ux (liveMTab src))
               writeGrid fyTab (vanLeerFluxY uy (liveMTab src))
               writeGrid dst (fvUpdate (liveMTab fxTab) (liveMTab fyTab) stepSz (liveMTab src))
-        whileST (readTRefLive tRemRef .> 1.0e-12 * dt .&& readTRefLive subIterRef .< 4096) $ do
+        whileSTM (pure (peekTRef tRemRef .> 1.0e-12 * dt .&& peekTRef subIterRef .< 4096)) $ do
           tRem <- readTRef tRemRef
           let dtStep = select (tRem * maxOut .<= 0.30) tRem (0.30 / select (maxOut .> 1.0e-12) maxOut 1.0)
           fluxStep dye dyeStage dtStep
@@ -381,26 +360,26 @@ fluidStepTensor dt forceMag injectStepsD stepIdx st =
       fScale = forceMag * (castT gridW / 64.0)
 
       -- 1. Optional opposing jet forcing & dye injection + projection.
-      uxForced = shareTab $ forIx @Grid2D $ \p ->
+      uxForced = forIx @Grid2D $ \p ->
         let (g1, g2) = jetGaussians (castT (ixOrd (ixFst p))) (castT (ixOrd (ixSnd p)) + 0.5)
             uNew = (ux0 ! p) + fScale * (g1 - g2)
          in select isInj (select (ixOrd (ixSnd p) .< gridW - 1) uNew 0.0) (ux0 ! p)
-      uyForced = shareTab $ forIx @Grid2D $ \p ->
+      uyForced = forIx @Grid2D $ \p ->
         let (g1, g2) = jetGaussians (castT (ixOrd (ixFst p)) + 0.5) (castT (ixOrd (ixSnd p)))
             vNew = (uy0 ! p) + 0.20 * fScale * (g1 - g2)
          in select isInj (select (ixOrd (ixFst p) .< gridH - 1) vNew 0.0) (uy0 ! p)
-      dye1 = shareTab $ forIx @Grid2D $ \p ->
+      dye1 = forIx @Grid2D $ \p ->
         let (g1, g2) = jetGaussians (castT (ixOrd (ixFst p))) (castT (ixOrd (ixSnd p)))
          in select isInj ((dye0 ! p) + 0.14 * (g1 + g2)) (dye0 ! p)
       (ux1, uy1, p1, _) = projectVelocity isInj uxForced uyForced p0
 
       -- 2. Semi-Lagrangian velocity advection & 3. Pressure projection.
-      uxAdv = shareTab (advectMacUx dt ux1 uy1)
-      uyAdv = shareTab (advectMacUy dt ux1 uy1)
+      uxAdv = advectMacUx dt ux1 uy1
+      uyAdv = advectMacUy dt ux1 uy1
       (ux2, uy2, p2, preDiv) = projectVelocity trueT uxAdv uyAdv p1
 
       -- 4. Conservative Van Leer TVD + SSP-RK2 dye advection.
-      dye2 = shareTab (advectDyeCFL dt ux2 uy2 dye1)
+      dye2 = advectDyeCFL dt ux2 uy2 dye1
 
       nCells = castT (gridH * gridW)
       preRmsDiv = sqrt (sumIx @Grid2D (\p -> let d = preDiv ! p in d * d) / nCells)
@@ -415,9 +394,9 @@ fluidFinalizeTensor :: Tab FluidState (Expr Double) -> Tab FluidFinalOut (Expr D
 fluidFinalizeTensor st =
   let ux = forIx @Grid2D (\p -> st ! ixPair (ixConst 0) p)
       uy = forIx @Grid2D (\p -> st ! ixPair (ixConst 1) p)
-      uxC = shareTab $ forIx @Grid2D (\p -> 0.5 * (macUxRight ux (ixOrd (ixFst p)) (ixOrd (ixSnd p)) + macUxLeft ux (ixOrd (ixFst p)) (ixOrd (ixSnd p))))
-      uyC = shareTab $ forIx @Grid2D (\p -> 0.5 * (macUyDown uy (ixOrd (ixFst p)) (ixOrd (ixSnd p)) + macUyUp uy (ixOrd (ixFst p)) (ixOrd (ixSnd p))))
-      vort = shareTab $ forIx @Grid2D $ \p ->
+      uxC = forIx @Grid2D (\p -> 0.5 * (macUxRight ux (ixOrd (ixFst p)) (ixOrd (ixSnd p)) + macUxLeft ux (ixOrd (ixFst p)) (ixOrd (ixSnd p))))
+      uyC = forIx @Grid2D (\p -> 0.5 * (macUyDown uy (ixOrd (ixFst p)) (ixOrd (ixSnd p)) + macUyUp uy (ixOrd (ixFst p)) (ixOrd (ixSnd p))))
+      vort = forIx @Grid2D $ \p ->
         let r = ixOrd (ixFst p)
             c = ixOrd (ixSnd p)
          in 0.5 * (atGrid uyC r (c + 1) - atGrid uyC r (c - 1)) - 0.5 * (atGrid uxC (r + 1) c - atGrid uxC (r - 1) c)

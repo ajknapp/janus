@@ -157,6 +157,7 @@ library
                       Janus.Tensor.Algebra
                       Janus.Tensor.Bench
                       Janus.Tensor.Compile
+                      Janus.Tensor.Compile.CSE
                       Janus.Tensor.Compile.Cluster
                       Janus.Tensor.Compile.Fuse
                       Janus.Tensor.Compile.ILP
@@ -173,9 +174,12 @@ library
                       Janus.Tensor.DSL
                       Janus.Tensor.IR
                       Janus.Tensor.Index
+                      Janus.Tensor.Linalg
                       Janus.Tensor.Linear
                       Janus.Tensor.Lower.CPU
                       Janus.Tensor.Lower.CUDA
+                      Janus.Tensor.PRNG
+                      Janus.Tensor.Pack
                       Janus.Tensor.ST
                       Janus.Tensor.Types
                       Janus.Typed
@@ -325,6 +329,7 @@ test-suite janus-test
                       Test.Janus.Tensor.Core
                       Test.Janus.Tensor.Contract
                       Test.Janus.Tensor.Backends
+                      Test.Janus.Tensor.Extensions
                       Test.Janus.Tensor.ILP
                       Test.Janus.Tensor.Validation
                       Test.Janus.Tensor.AD.ForwardReverse

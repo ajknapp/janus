@@ -1599,7 +1599,7 @@ evalTensorCUDAIO cfg dEnv hostInputs tab = do
           nScratch = max 8 (spScratchBytes plan)
       withHostPtrs hostInputs $ \inPtrs ->
         allocaAligned @Word8 nScratch $ \scratchP ->
-          allocaAligned @a nOut $ \outP -> do
+          allocaAligned @a (max 1 nOut) $ \outP -> do
             runPlanOnCUDA @IO @CUDAIOM @CUDAIO launchCUDAIOM cfg dEnv inPtrs scratchP outP plan
             VS.generateM nOut (\k -> peekElemOff @IO @Identity (Identity outP) (Identity (fromIntegral k)) >>= \(Identity v) -> pure v)
     OptILP ilpCfg -> do
@@ -1608,7 +1608,7 @@ evalTensorCUDAIO cfg dEnv hostInputs tab = do
           nScratch = max 8 (cpScratchBytes cplan)
       withHostPtrs hostInputs $ \inPtrs ->
         allocaAligned @Word8 nScratch $ \scratchP ->
-          allocaAligned @a nOut $ \outP -> do
+          allocaAligned @a (max 1 nOut) $ \outP -> do
             runClusterPlanOnCUDA @IO @CUDAIOM @CUDAIO launchCUDAIOM cfg dEnv inPtrs scratchP outP cplan
             VS.generateM nOut (\k -> peekElemOff @IO @Identity (Identity outP) (Identity (fromIntegral k)) >>= \(Identity v) -> pure v)
 
@@ -1636,7 +1636,7 @@ evalTensorCUDADejaFuWith sched mem s0 cfg dEnv hostInputs tab = do
           nScratch = max 8 (spScratchBytes plan)
       withHostPtrs hostInputs $ \inPtrs ->
         allocaAligned @Word8 nScratch $ \scratchP ->
-          allocaAligned @a nOut $ \outP -> do
+          allocaAligned @a (max 1 nOut) $ \outP -> do
             let fullAct :: ConcIO ()
                 fullAct =
                   runPlanOnCUDA
@@ -1662,7 +1662,7 @@ evalTensorCUDADejaFuWith sched mem s0 cfg dEnv hostInputs tab = do
           nScratch = max 8 (cpScratchBytes cplan)
       withHostPtrs hostInputs $ \inPtrs ->
         allocaAligned @Word8 nScratch $ \scratchP ->
-          allocaAligned @a nOut $ \outP -> do
+          allocaAligned @a (max 1 nOut) $ \outP -> do
             let fullAct :: ConcIO ()
                 fullAct =
                   runClusterPlanOnCUDA

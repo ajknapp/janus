@@ -40,7 +40,6 @@ import Janus.Examples.Common.CLI
     mkCBuildConfig,
     runTensorWith,
   )
-import Janus.Examples.Common.PRNG (randNormalPair01, randSplitKey, randUniform01)
 import Janus.Examples.Common.Plot
   ( PlotConfig (..),
     defaultPlotConfig,
@@ -49,7 +48,7 @@ import Janus.Examples.Common.Plot
     writeScatterSVGWith,
     writeStringCSV,
   )
-import Janus.Examples.Common.Tensor (maxE, runIterate, tabFromList)
+import Janus.Examples.Common.Tensor (maxE, runIterate)
 import Janus.Tensor
 import Janus.Tensor.AD (grad)
 import Numeric (showFFloat)
@@ -116,7 +115,7 @@ mhStepTensor seed stepIdx scale qCur =
   let k = randSplitKey seed (castT stepIdx)
       (z0, z1) = randNormalPair01 k (lit 0)
       uSafe = maxE 1.0e-300 (randUniform01 k (lit 1))
-      qProp = letTab (qCur ^+^ scale *^ v2ToTab (V2 z0 z1))
+      qProp = qCur ^+^ scale *^ v2ToTab (V2 z0 z1)
       acc = log uSafe .<= (logProb qProp - logProb qCur)
    in packAccept acc qProp qCur
 
@@ -133,17 +132,18 @@ hmcStepTensor nsteps seed stepIdx dt q0 =
   let n = max 1 nsteps
       k = randSplitKey seed (castT stepIdx)
       (p0x, p0y) = randNormalPair01 k (lit 0)
-      p0 = letTab (v2ToTab (V2 p0x p0y))
+      p0 = v2ToTab (V2 p0x p0y)
       uSafe = maxE 1.0e-300 (randUniform01 k (lit 1))
       hamiltonian q p = negate (logProb q) + 0.5 * quadranceT p
-      pHalf0 = letTab (p0 ^+^ (0.5 * dt) *^ grad logProb q0)
-      q1 = letTab (q0 ^+^ dt *^ pHalf0)
+      pHalf0 = forIx (\i -> (p0 ! i) + 0.5 * dt * (grad logProb q0 ! i))
+      q1 = forIx (\i -> (q0 ! i) + dt * (pHalf0 ! i))
       fullStep (q, p) =
-        let p' = letTab (p ^+^ dt *^ grad logProb q)
-            q' = letTab (q ^+^ dt *^ p')
+        let g = grad logProb q
+            p' = forIx (\i -> (p ! i) + dt * (g ! i))
+            q' = forIx (\i -> (q ! i) + dt * (p' ! i))
          in (q', p')
       (qL, pMid) = iterate fullStep (q1, pHalf0) !! (n - 1)
-      pL = letTab (pMid ^+^ (0.5 * dt) *^ grad logProb qL)
+      pL = forIx (\i -> (pMid ! i) + 0.5 * dt * (grad logProb qL ! i))
       acc = log uSafe .<= (hamiltonian q0 p0 - hamiltonian qL pL)
    in packAccept acc qL q0
 
@@ -176,7 +176,7 @@ runChain ::
 runChain opts bCfg seed burnIn nSamples param stepFn = do
   q0 <- runTensorWith opts bCfg emptyDimEnv initStateTensor seed
   let iterStep t q =
-        let res = letTab (stepFn (lit seed) t (lit param) q)
+        let res = stepFn (lit seed) t (lit param) q
             qNext = forIx @('IxFin 2) (\d -> res ! ixFromOrd (ixOrd d))
          in concatTab qNext res
   (_, allDiags) <- runIterate @('IxFin 2) @('IxFin 3) opts bCfg emptyDimEnv (burnIn + nSamples) iterStep q0

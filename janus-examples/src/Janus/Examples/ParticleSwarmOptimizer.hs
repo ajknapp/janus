@@ -6,8 +6,8 @@
 -- (ported from Dex @particle-swarm-optimizer.dx@).
 --
 -- Expresses swarm initialization and synchronous velocity/position/best
--- updates purely functionally via 'forIx', 'letTab', and 'minIx' (zero
--- 'TensorST'), iterated across @150@ steps via 'Common.Tensor.runIterate'.
+-- updates purely functionally via 'forIx' and 'minIx' (zero 'TensorST'),
+-- iterated across @150@ steps via 'Common.Tensor.runIterate'.
 module Janus.Examples.ParticleSwarmOptimizer
   ( NParticles,
     NDims,
@@ -44,9 +44,8 @@ import Janus.Examples.Common.CLI
     mkCBuildConfig,
     runTensorWith,
   )
-import Janus.Examples.Common.PRNG (randSplitKey, randUniform01)
 import Janus.Examples.Common.Plot (PlotConfig (..), defaultPlotConfig, writeCSV, writeLineSVGWith)
-import Janus.Examples.Common.Tensor (clampE, runIterate, tabFromList)
+import Janus.Examples.Common.Tensor (clampE, runIterate)
 import Janus.Tensor
 import Numeric (showEFloat, showFFloat)
 import System.FilePath ((</>))
@@ -126,14 +125,11 @@ evalObjective2D ObjRosenbrock = rosenbrock2D
 evalObjective2D ObjSphere = sphere2D
 
 -- | Extract @[gbest_x0, gbest_x1, gbest_val]@ purely functionally using
--- 'minIx' with deterministic lowest-index tie-breaking.
+-- core 'argminIx' (deterministic lowest-index tie-breaking).
 psoGlobalBest :: Tab PSOState (Expr Double) -> Tab ('IxFin 3) (Expr Double)
 psoGlobalBest st =
-  let gVal = minIx @('IxFin NParticles) (\i -> st ! ixPair i (ixConst 6))
-      nP = lit (fromIntegral (natVal (Proxy @NParticles)) :: Int64)
-      bestOrd = minIx @('IxFin NParticles) (\i -> select ((st ! ixPair i (ixConst 6)) .<= gVal) (ixOrd i) nP)
-      bestIx = ixFromOrd @('IxFin NParticles) bestOrd
-   in tabFromList [st ! ixPair bestIx (ixConst 4), st ! ixPair bestIx (ixConst 5), gVal]
+  let bestIx = ixFromOrd @('IxFin NParticles) (argminIx @('IxFin NParticles) (\i -> st ! ixPair i (ixConst 6)))
+   in tabFromList [st ! ixPair bestIx (ixConst 4), st ! ixPair bestIx (ixConst 5), st ! ixPair bestIx (ixConst 6)]
 
 -- | Initialize all @NParticles@ positions, velocities, and personal bests.
 psoInitState :: PSOObjective -> Expr Word64 -> Expr Double -> Expr Double -> Tab PSOState (Expr Double)
@@ -163,11 +159,11 @@ psoStepTensor ::
   Tab PSOState (Expr Double) ->
   Tab ('IxSum PSOState ('IxFin 3)) (Expr Double)
 psoStepTensor obj seed w c1 c2 lo hi vMax t st =
-  let gCur = letTab (psoGlobalBest st)
+  let gCur = psoGlobalBest st
       gb0 = gCur ! ixConst 0
       gb1 = gCur ! ixConst 1
       stepKey = randSplitKey seed (castT (t + 1))
-      nextSt = letTab $ forIx @PSOState $ \p ->
+      nextSt = forIx @PSOState $ \p ->
         let i = ixFst p
             k = randSplitKey stepKey (castT (ixOrd i) + lit 1)
             x0 = st ! ixPair i (ixConst 0)
@@ -196,7 +192,7 @@ psoStepTensor obj seed w c1 c2 lo hi vMax t st =
                 select better fx pbv
               ]
               ! ixSnd p
-      gNext = letTab (psoGlobalBest nextSt)
+      gNext = psoGlobalBest nextSt
    in concatTab nextSt gNext
 
 runPSOWith :: CommonOpts -> PSOConfig -> IO PSOResult

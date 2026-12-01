@@ -27,7 +27,6 @@ import Janus.Examples.Common.CLI
     runTensorWith,
   )
 import Janus.Examples.Common.Image (writePNGGray)
-import Janus.Examples.Common.Tensor (readTRefLive)
 import Janus.Tensor
   ( Expr,
     IxKind (..),
@@ -39,12 +38,8 @@ import Janus.Tensor
     ixFst,
     ixOrd,
     ixSnd,
-    newTRef,
-    readTRef,
-    runTensorSTScalar,
-    whenST,
-    whileST,
-    writeTRef,
+    select,
+    whileScalar,
     (.&&),
     (.<),
   )
@@ -70,11 +65,6 @@ validateConfig cfg = do
     ioError (userError ("mandelbrot: max-iter must be positive, got " ++ show (mcMaxIter cfg)))
 
 -- | Normalized escape-time intensity @1 - escape_iter / max_iter@ on @[H, W]@.
---
--- Note: Dex expresses the escape loop as a pure @fold@ over @Fin max_iter@
--- carrying a @Complex@ record; because @Janus.Tensor@ lacks tuple-state
--- @foldIx@ and monadic @whileSTM@, we use a minimal 3-ref 'whileST' escape
--- loop inside parallel 'forIx'.
 mandelbrotTensor ::
   Expr Double ->
   Expr Double ->
@@ -83,24 +73,18 @@ mandelbrotTensor ::
 mandelbrotTensor hF wF maxIterF = forIx $ \p ->
   let cr = -2.0 + castT (ixOrd (ixSnd p)) * (3.0 / wF)
       ci = -1.0 + castT (ixOrd (ixFst p)) * (2.0 / hF)
-   in runTensorSTScalar $ do
-        zrR <- newTRef (0.0 :: Expr Double)
-        ziR <- newTRef (0.0 :: Expr Double)
-        cntR <- newTRef (0.0 :: Expr Double)
-        let zr = readTRefLive zrR
-            zi = readTRefLive ziR
-            cnt = readTRefLive cntR
-        whileST (cnt .< maxIterF .&& (zr * zr + zi * zi) .< 4.0) $ do
-          zrCur <- readTRef zrR
-          ziCur <- readTRef ziR
-          let zr' = zrCur * zrCur - ziCur * ziCur + cr
-              zi' = 2.0 * zrCur * ziCur + ci
-          writeTRef zrR zr'
-          writeTRef ziR zi'
-          whenST ((zr' * zr' + zi' * zi') .< 4.0) $
-            writeTRef cntR (cnt + 1.0)
-        cntFin <- readTRef cntR
-        pure (1.0 - cntFin / maxIterF)
+      step (zr, zi, cnt) =
+        let zr' = zr * zr - zi * zi + cr
+            zi' = 2.0 * zr * zi + ci
+            cnt' = cnt + select (zr' * zr' + zi' * zi' .< 4.0) 1.0 0.0
+         in (zr', zi', cnt')
+      escCnt =
+        whileScalar @Double
+          (0.0 :: Expr Double, 0.0 :: Expr Double, 0.0 :: Expr Double)
+          (\(zr, zi, cnt) -> cnt .< maxIterF .&& zr * zr + zi * zi .< 4.0)
+          step
+          (\(_, _, cnt) -> cnt)
+   in 1.0 - escCnt / maxIterF
 
 -- | Evaluate 'mandelbrotTensor' on the backend selected by 'CommonOpts'.
 renderMandelbrot :: CommonOpts -> MandelbrotConfig -> IO (VS.Vector Double)

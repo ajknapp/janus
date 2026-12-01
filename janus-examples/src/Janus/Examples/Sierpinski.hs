@@ -28,7 +28,6 @@ import Janus.Examples.Common.CLI
     mkCBuildConfig,
     runTensorWith,
   )
-import Janus.Examples.Common.PRNG (randIndex)
 import Janus.Examples.Common.Plot
   ( PlotConfig (..),
     defaultPlotConfig,
@@ -46,8 +45,8 @@ import Janus.Tensor
     ixFst,
     ixOrd,
     ixSnd,
-    letTab,
     lit,
+    randIndex,
     scanIx,
     select,
     (!),
@@ -75,14 +74,14 @@ sierpinskiPoints ::
   Expr Word64 ->
   Tab ('IxProd ('IxDyn "N") ('IxFin 2)) (Expr Double)
 sierpinskiPoints seed =
-  let choices = letTab $ forIx @('IxDyn "N") $ \t -> randIndex seed (castT (ixOrd t)) (lit 3)
+  let choices = forIx @('IxDyn "N") $ \t -> randIndex seed (castT (ixOrd t)) (lit 3)
       vx = forIx @('IxDyn "N") $ \t ->
         let idx = choices ! t
          in select (idx .== 0) 0.0 (select (idx .== 1) 1.0 0.5)
       vy = forIx @('IxDyn "N") $ \t ->
         select ((choices ! t) .== 2) (lit (sqrt 0.75)) 0.0
-      xs = letTab $ scanIx 0.0 vx (\p v -> 0.5 * (p + v))
-      ys = letTab $ scanIx 0.0 vy (\p v -> 0.5 * (p + v))
+      xs = scanIx 0.0 vx (\p v -> 0.5 * (p + v))
+      ys = scanIx 0.0 vy (\p v -> 0.5 * (p + v))
    in forIx $ \p -> select (ixOrd (ixSnd p) .== 0) (xs ! ixFst p) (ys ! ixFst p)
 
 -- | Execute 'sierpinskiPoints' on the backend selected by 'CommonOpts'.

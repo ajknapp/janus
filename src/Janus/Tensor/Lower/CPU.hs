@@ -1,4 +1,5 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE ConstraintKinds #-}
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE FlexibleContexts #-}
@@ -56,6 +57,9 @@ module Janus.Tensor.Lower.CPU
     withPackedPtrs,
 
     -- * Direct In-Janus Lowering (CPU / Argobots / DejaFu / Embedded)
+    PreparedNode,
+    prepareNodeCPU,
+    lowerPreparedNodeCPU,
     lowerNodeCPU,
     lowerNodeCPUWithOverride,
     lowerMultiNodesCPU,
@@ -189,6 +193,7 @@ import Janus.Tensor.IR
   )
 import Janus.Tensor.Index
   ( DimEnv,
+    IxKind,
     IxMorph (..),
     IxSet (..),
     SIx (..),
@@ -393,13 +398,13 @@ evalIxE env = go
         op <- go p
         case ixExprShape p of
           SIxProd _ sb ->
-            let nb = fromIntegral (sixEvalSize dEnv sb) :: e Int64
+            let nb = fromIntegral (max 1 (sixEvalSize dEnv sb)) :: e Int64
              in pure (op `quotient` nb)
       IxSnd p -> do
         op <- go p
         case ixExprShape p of
           SIxProd _ sb ->
-            let nb = fromIntegral (sixEvalSize dEnv sb) :: e Int64
+            let nb = fromIntegral (max 1 (sixEvalSize dEnv sb)) :: e Int64
              in pure (op `remainder` nb)
       IxInL _ a -> go a
       IxInR sa b -> do
@@ -452,6 +457,22 @@ evalExprE env = \case
         vt <- evalExprE env t
         vf <- evalExprE env f
         pure (ifThenElse vc vt vf)
+  EIf _ c t f ->
+    withJanusType @a @e $
+      withJanusType @Bool @e $ do
+        vc <- evalExprE env c
+        resRef <- newRef (scalarZeroE (Proxy @a))
+        ifThenElseM_
+          vc
+          (evalExprE env t >>= writeRef resRef)
+          (evalExprE env f >>= writeRef resRef)
+        readRef resRef
+  ELet _ vid (rhs :: RawExpr b) body ->
+    withJanusType @b @e $ do
+      val <- evalExprE env rhs
+      ref <- newRef val
+      vBound <- readRef ref
+      evalExprE (env {leScalarVars = IM.insert vid (SomeExp vBound) (leScalarVars env)}) body
   ECast _ x -> do
     vx <- evalExprE env x
     pure (evalCastE vx)
@@ -576,6 +597,10 @@ evalUnOpE op x = case op of
   ULog1p -> withSpec log1pE
   UExpm1 -> withSpec expm1E
   URsqrt -> withSpec rsqrtE
+  UFloor -> withSpec floorE
+  UCeil -> withSpec ceilE
+  UTrunc -> withSpec truncE
+  URound -> withSpec roundE
   UNot -> lnot x
   where
     withNum :: (forall b. (Num (e b)) => e b -> e b) -> e a
@@ -603,18 +628,30 @@ evalUnOpE op x = case op of
       | Just Refl <- eqT @a @Double = f x
       | otherwise = error "evalUnOpE: non-SpecialMath scalar"
 
-evalBinOpE :: forall e a. (ExpJanus e, TensorScalar a) => ScalarBinOp a -> e a -> e a -> e a
+evalBinOpE ::
+  forall e a.
+  (ExpJanus e, ExpSpecialMath e Float, ExpSpecialMath e Double, TensorScalar a) =>
+  ScalarBinOp a ->
+  e a ->
+  e a ->
+  e a
 evalBinOpE op x y = case op of
   BAdd -> withNum (+)
   BSub -> withNum (-)
   BMul -> withNum (*)
   BDiv -> withFrac (/)
   BPow -> withFloat (**)
+  BFMod -> withSpec2 fmodE
   BQuot -> withInt quotient
   BRem -> withInt remainder
   BAnd -> x `land` y
   BOr -> x `lor` y
   where
+    withSpec2 :: (forall b. (ExpSpecialMath e b) => e b -> e b -> e b) -> e a
+    withSpec2 f
+      | Just Refl <- eqT @a @Float = f x y
+      | Just Refl <- eqT @a @Double = f x y
+      | otherwise = error "evalBinOpE: non-SpecialMath scalar"
     withNum :: (forall b. (Num (e b)) => e b -> e b -> e b) -> e a
     withNum f
       | Just Refl <- eqT @a @Float = f x y
@@ -670,7 +707,11 @@ evalCmpOpE op x y = withCmp go
           CGe -> x `lor` lnot y
       | otherwise = error "evalCmpOpE: unsupported scalar"
 
-evalCastE :: forall e a b. (ExpJanus e, TensorScalar a, TensorScalar b) => e a -> e b
+evalCastE ::
+  forall e a b.
+  (ExpJanus e, ExpSpecialMath e Float, ExpSpecialMath e Double, TensorScalar a, TensorScalar b) =>
+  e a ->
+  e b
 evalCastE x
   | Just Refl <- eqT @a @b = x
   -- Bool -> numeric
@@ -690,6 +731,15 @@ evalCastE x
   -- Float <-> Double
   | Just Refl <- eqT @a @Float, Just Refl <- eqT @b @Double = toFloating x
   | Just Refl <- eqT @a @Double, Just Refl <- eqT @b @Float = toFloating x
+  -- Float/Double -> Int/Word (C-style truncation toward zero)
+  | Just Refl <- eqT @a @Double, Just Refl <- eqT @b @Int64 = truncToInt64E x
+  | Just Refl <- eqT @a @Double, Just Refl <- eqT @b @Int32 = truncToInt32E x
+  | Just Refl <- eqT @a @Double, Just Refl <- eqT @b @Word64 = truncToWord64E x
+  | Just Refl <- eqT @a @Double, Just Refl <- eqT @b @Word32 = truncToWord32E x
+  | Just Refl <- eqT @a @Float, Just Refl <- eqT @b @Int64 = truncToInt64E x
+  | Just Refl <- eqT @a @Float, Just Refl <- eqT @b @Int32 = truncToInt32E x
+  | Just Refl <- eqT @a @Float, Just Refl <- eqT @b @Word64 = truncToWord64E x
+  | Just Refl <- eqT @a @Float, Just Refl <- eqT @b @Word32 = truncToWord32E x
   -- Int/Word -> Float/Double
   | Just Refl <- eqT @a @Int32, Just Refl <- eqT @b @Float = toFloating x
   | Just Refl <- eqT @a @Int32, Just Refl <- eqT @b @Double = toFloating x
@@ -851,8 +901,85 @@ evalSTProgScalarE ::
   STProgram (RawExpr a) ->
   m (e a)
 evalSTProgScalarE env (STProgram stms resE) = do
-  (env', _) <- evalSTStmtsE (leScratch env) 0 env stms
-  evalExprE env' resE
+  let maxKey m = if IM.null m then -1 else fst (IM.findMax m)
+      baseOff = 1 + max (maxKey (leSTRefs env)) (maxKey (leSTMTabs env))
+      (stms', resE') =
+        if baseOff <= 0
+          then (stms, resE)
+          else scopeLocalSTIds baseOff stms resE
+  (env', _) <- evalSTStmtsE (leScratch env) 0 env stms'
+  evalExprE env' resE'
+
+-- | Lexically freshen locally-allocated 'STNewRef' / 'STNewMTab' IDs inside a
+-- nested 'ERunSTScalar' block by @+baseOff@ so inner allocations never shadow
+-- or collide with enclosing 'TensorST' 'TRef's or 'MTab's.
+scopeLocalSTIds :: Int -> [STStmt] -> RawExpr a -> ([STStmt], RawExpr a)
+scopeLocalSTIds baseOff stms0 res0 =
+  let (stms', (rm, mm)) = goStmts (IM.empty, IM.empty) stms0
+   in (stms', goE rm mm res0)
+  where
+    goStmts maps [] = ([], maps)
+    goStmts (rm, mm) (s : ss) =
+      let (s', maps') = case s of
+            STNewRef rid e ->
+              let e' = goE rm mm e
+                  rid' = rid + baseOff
+               in (STNewRef rid' e', (IM.insert rid rid' rm, mm))
+            STWriteRef rid e ->
+              (STWriteRef (IM.findWithDefault rid rid rm) (goE rm mm e), (rm, mm))
+            STNewMTab tid sh n ->
+              let tid' = tid + baseOff
+               in (STNewMTab tid' sh n, (rm, IM.insert tid tid' mm))
+            STWriteMTab tid sh ix e ->
+              (STWriteMTab (IM.findWithDefault tid tid mm) sh (goIx rm mm ix) (goE rm mm e), (rm, mm))
+            STFor sh v body ->
+              let (body', _) = goStmts (rm, mm) body
+               in (STFor sh v body', (rm, mm))
+            STWhile c body ->
+              let (body', _) = goStmts (rm, mm) body
+               in (STWhile (goE rm mm c) body', (rm, mm))
+            STWhen c body ->
+              let (body', _) = goStmts (rm, mm) body
+               in (STWhen (goE rm mm c) body', (rm, mm))
+          (ss', mapsFin) = goStmts maps' ss
+       in (s' : ss', mapsFin)
+
+    goIx :: IM.IntMap Int -> IM.IntMap Int -> IxExpr k -> IxExpr k
+    goIx rm mm = \case
+      IxPair a b -> IxPair (goIx rm mm a) (goIx rm mm b)
+      IxFst p -> IxFst (goIx rm mm p)
+      IxSnd p -> IxSnd (goIx rm mm p)
+      IxInL s a -> IxInL s (goIx rm mm a)
+      IxInR s b -> IxInR s (goIx rm mm b)
+      IxTagE p a -> IxTagE p (goIx rm mm a)
+      IxUntagE a -> IxUntagE (goIx rm mm a)
+      IxApplyIso iso a -> IxApplyIso iso (goIx rm mm a)
+      IxApplyPrism pr a -> IxApplyPrism pr (goIx rm mm a)
+      IxFromOrd s e -> IxFromOrd s (goE rm mm e)
+      other -> other
+
+    goH :: IM.IntMap Int -> IM.IntMap Int -> HExprArgs ts -> HExprArgs ts
+    goH _ _ HANil = HANil
+    goH rm mm (HACons e rest) = HACons (goE rm mm e) (goH rm mm rest)
+
+    goE :: forall b. IM.IntMap Int -> IM.IntMap Int -> RawExpr b -> RawExpr b
+    goE rm mm = \case
+      EOrd d ix -> EOrd d (goIx rm mm ix)
+      EUnOp d op x -> EUnOp d op (goE rm mm x)
+      EBinOp d op x y -> EBinOp d op (goE rm mm x) (goE rm mm y)
+      ECmp d op x y -> ECmp d op (goE rm mm x) (goE rm mm y)
+      ESelect d c t f -> ESelect d (goE rm mm c) (goE rm mm t) (goE rm mm f)
+      EIf d c t f -> EIf d (goE rm mm c) (goE rm mm t) (goE rm mm f)
+      ELet d v rhs body -> ELet d v (goE rm mm rhs) (goE rm mm body)
+      ECast d x -> ECast d (goE rm mm x)
+      EIndex d n ix -> EIndex d n (goIx rm mm ix)
+      EReduce d m s v body -> EReduce d m s v (goE rm mm body)
+      EScalarPrim d sp args -> EScalarPrim d sp (goH rm mm args)
+      EAnnotate d a x -> EAnnotate d a (goE rm mm x)
+      EReadSTRef d rid -> EReadSTRef d (IM.findWithDefault rid rid rm)
+      EReadMTab d tid sh ix -> EReadMTab d (IM.findWithDefault tid tid mm) sh (goIx rm mm ix)
+      EGuardedAffine d aff ix dv body -> EGuardedAffine d aff (goIx rm mm ix) dv (goE rm mm body)
+      other -> other
 
 --------------------------------------------------------------------------------
 -- 5. General Binary Semiring Contraction Kernel (Arbitrary Rank & Semiring)
@@ -2008,6 +2135,98 @@ lowerContractClusterCPU cfg pSR hg spec rootTree prols dig sVar isMan ixVar post
 -- 7. Top-Level Direct In-Janus Lowering & Convenience Runners
 --------------------------------------------------------------------------------
 
+-- | Pre-fused, pre-scheduled (or ILP-planned) CPU lowering plan for a
+-- 'RawNode'. Built once outside iterative loops ('compileTensor') so repeated
+-- invocations on 'BackendIO' or C avoid rebuilding\/re-fusing\/re-planning IR.
+data PreparedNode (i :: IxKind) (a :: K.Type)
+  = PreparedClassic !ScheduledPlan !Int
+  | PreparedILP !ClusterPlan !Int
+
+-- | Fuse and schedule (or ILP-plan) a 'RawNode' once for a fixed
+-- @(CompileConfig, DimEnv)@.
+prepareNodeCPU ::
+  (TensorScalar a) =>
+  CompileConfig ->
+  DimEnv ->
+  RawNode i a ->
+  PreparedNode i a
+prepareNodeCPU cfg dEnv rawRoot =
+  case ccOptBackend cfg of
+    OptClassic ->
+      let !fused = fuseNode (ccFuseConfig cfg) rawRoot
+          !plan = scheduleNode (ccPlanConfig cfg) dEnv fused
+          !interPeak =
+            foldl (\acc s -> max acc (bsOffsetBytes s + bsSizeBytes s)) 0 (Map.elems (spSlots plan))
+          !extraBaseOff = ((interPeak + 63) `div` 64) * 64
+       in PreparedClassic plan extraBaseOff
+    OptILP ilpCfg ->
+      let !cplan = optimizeToClusterPlan ilpCfg (ccPlanConfig cfg) dEnv rawRoot
+          !allSlots = Map.elems (cpSlots cplan) <> concatMap Map.elems (IM.elems (cpStepSlots cplan))
+          !interPeak =
+            foldl (\acc s -> max acc (bsOffsetBytes s + bsSizeBytes s)) 0 allSlots
+          !extraBaseOff = ((interPeak + 63) `div` 64) * 64
+       in PreparedILP cplan extraBaseOff
+
+-- | Lower a pre-built 'PreparedNode' into caller-supplied input\/output views.
+lowerPreparedNodeCPU ::
+  forall i a m e.
+  (CmdParWorker m e, TensorScalar a) =>
+  CompileConfig ->
+  Maybe ContractionTree ->
+  DimEnv ->
+  InputMap e ->
+  Maybe (e (Ptr Word8)) ->
+  PreparedNode i a ->
+  TensorView e i a ->
+  m ()
+lowerPreparedNodeCPU cfg mTreeOverride dEnv inputs mCallerScratch prep outView =
+  let rawInputs =
+        Map.map
+          (\(SomeTensorView (tv :: TensorView e s b)) -> withJanusType @b @e (fromVoidPtr (toVoidPtr (tvPtr tv))))
+          inputs
+      rootOutPtr = withJanusType @a @e (fromVoidPtr (toVoidPtr (tvPtr outView)))
+   in case prep of
+        PreparedClassic plan extraBaseOff ->
+          withScratchPlan (ccScratchPolicy cfg) plan mCallerScratch $ \scratchPtr -> do
+            let env =
+                  LowerEnv
+                    { leDimEnv = dEnv,
+                      leInputs = rawInputs,
+                      leScratch = scratchPtr,
+                      leSlots = spSlots plan,
+                      leAliases = Map.empty,
+                      leRootDigest = spRootDigest plan,
+                      leRootOut = rootOutPtr,
+                      leExtraOuts = Map.empty,
+                      leIxVars = IM.empty,
+                      leScalarVars = IM.empty,
+                      leSTRefs = IM.empty,
+                      leSTMTabs = IM.empty
+                    }
+            forM_ (spStages plan) $ \stg ->
+              let ov = if stDigest stg == spRootDigest plan then mTreeOverride else Nothing
+               in lowerStageCPU cfg ov extraBaseOff env stg
+        PreparedILP cplan extraBaseOff ->
+          withScratchBytes (ccScratchPolicy cfg) (cpIsStatic cplan) (cpScratchBytes cplan) mCallerScratch $ \scratchPtr -> do
+            let env =
+                  LowerEnv
+                    { leDimEnv = dEnv,
+                      leInputs = rawInputs,
+                      leScratch = scratchPtr,
+                      leSlots = cpSlots cplan,
+                      leAliases = cpAliases cplan,
+                      leRootDigest = cpRootDigest cplan,
+                      leRootOut = rootOutPtr,
+                      leExtraOuts = Map.empty,
+                      leIxVars = IM.empty,
+                      leScalarVars = IM.empty,
+                      leSTRefs = IM.empty,
+                      leSTMTabs = IM.empty
+                    }
+            forM_ (zip [0 :: Int ..] (cpClusters cplan)) $ \(stepIdx, cl) ->
+              let stepEnv = env {leSlots = IM.findWithDefault (cpSlots cplan) stepIdx (cpStepSlots cplan)}
+               in lowerClusterCPU cfg mTreeOverride extraBaseOff stepEnv cl
+
 lowerNodeCPUWithOverride ::
   forall i a m e.
   (CmdParWorker m e, TensorScalar a) =>
@@ -2020,65 +2239,7 @@ lowerNodeCPUWithOverride ::
   TensorView e i a ->
   m ()
 lowerNodeCPUWithOverride cfg mTreeOverride dEnv inputs mCallerScratch rawRoot outView =
-  case ccOptBackend cfg of
-    OptClassic -> do
-      let fused = fuseNode (ccFuseConfig cfg) rawRoot
-          plan = scheduleNode (ccPlanConfig cfg) dEnv fused
-          interPeak =
-            foldl (\acc s -> max acc (bsOffsetBytes s + bsSizeBytes s)) 0 (Map.elems (spSlots plan))
-          extraBaseOff = ((interPeak + 63) `div` 64) * 64
-          rawInputs =
-            Map.map
-              (\(SomeTensorView (tv :: TensorView e s b)) -> withJanusType @b @e (fromVoidPtr (toVoidPtr (tvPtr tv))))
-              inputs
-      withScratchPlan (ccScratchPolicy cfg) plan mCallerScratch $ \scratchPtr -> do
-        let env =
-              LowerEnv
-                { leDimEnv = dEnv,
-                  leInputs = rawInputs,
-                  leScratch = scratchPtr,
-                  leSlots = spSlots plan,
-                  leAliases = Map.empty,
-                  leRootDigest = spRootDigest plan,
-                  leRootOut = withJanusType @a @e (fromVoidPtr (toVoidPtr (tvPtr outView))),
-                  leExtraOuts = Map.empty,
-                  leIxVars = IM.empty,
-                  leScalarVars = IM.empty,
-                  leSTRefs = IM.empty,
-                  leSTMTabs = IM.empty
-                }
-        forM_ (spStages plan) $ \stg ->
-          let ov = if stDigest stg == spRootDigest plan then mTreeOverride else Nothing
-           in lowerStageCPU cfg ov extraBaseOff env stg
-    OptILP ilpCfg -> do
-      let cplan = optimizeToClusterPlan ilpCfg (ccPlanConfig cfg) dEnv rawRoot
-          allSlots = Map.elems (cpSlots cplan) <> concatMap Map.elems (IM.elems (cpStepSlots cplan))
-          interPeak =
-            foldl (\acc s -> max acc (bsOffsetBytes s + bsSizeBytes s)) 0 allSlots
-          extraBaseOff = ((interPeak + 63) `div` 64) * 64
-          rawInputs =
-            Map.map
-              (\(SomeTensorView (tv :: TensorView e s b)) -> withJanusType @b @e (fromVoidPtr (toVoidPtr (tvPtr tv))))
-              inputs
-      withScratchBytes (ccScratchPolicy cfg) (cpIsStatic cplan) (cpScratchBytes cplan) mCallerScratch $ \scratchPtr -> do
-        let env =
-              LowerEnv
-                { leDimEnv = dEnv,
-                  leInputs = rawInputs,
-                  leScratch = scratchPtr,
-                  leSlots = cpSlots cplan,
-                  leAliases = cpAliases cplan,
-                  leRootDigest = cpRootDigest cplan,
-                  leRootOut = withJanusType @a @e (fromVoidPtr (toVoidPtr (tvPtr outView))),
-                  leExtraOuts = Map.empty,
-                  leIxVars = IM.empty,
-                  leScalarVars = IM.empty,
-                  leSTRefs = IM.empty,
-                  leSTMTabs = IM.empty
-                }
-        forM_ (zip [0 :: Int ..] (cpClusters cplan)) $ \(stepIdx, cl) ->
-          let stepEnv = env {leSlots = IM.findWithDefault (cpSlots cplan) stepIdx (cpStepSlots cplan)}
-           in lowerClusterCPU cfg mTreeOverride extraBaseOff stepEnv cl
+  lowerPreparedNodeCPU cfg mTreeOverride dEnv inputs mCallerScratch (prepareNodeCPU cfg dEnv rawRoot) outView
 
 -- | Lower a multi-output 'RawNode' DAG (e.g., reverse-mode AD @(loss, dW_1, ..., dW_L)@)
 -- jointly via HiGHS ILP, writing every requested output directly into its
@@ -2202,7 +2363,7 @@ evalTensorIO ::
 evalTensorIO cfg dEnv hostInputs tab = do
   let nOut = sixEvalSize dEnv (six @i)
   withHostInputPtrs hostInputs $ \inPtrs ->
-    allocaAligned @a nOut $ \outP -> do
+    allocaAligned @a (max 1 nOut) $ \outP -> do
       let inMap =
             Map.fromList
               [ ( nm,
@@ -2231,7 +2392,7 @@ evalTensorDejaFu ::
 evalTensorDejaFu cfg nWorkers dEnv hostInputs tab = do
   let nOut = sixEvalSize dEnv (six @i)
   withHostInputPtrs hostInputs $ \inPtrs ->
-    allocaAligned @a nOut $ \outP -> do
+    allocaAligned @a (max 1 nOut) $ \outP -> do
       let inMap =
             Map.fromList
               [ ( nm,
@@ -2311,7 +2472,7 @@ evalTensorCWithTree buildCfg cfg mTreeOverride dEnv hostInputs tab = do
     allocaAligned @(Ptr Word8) (max 1 (length inPtrs)) $ \ptrArr -> do
       forM_ (zip [0 :: Int ..] (map snd inPtrs)) $ \(k, p) ->
         pokeElemOff @IO @Identity (Identity ptrArr) (Identity (castPtr p)) (Identity (fromIntegral k))
-      allocaAligned @a nOut $ \outP -> do
+      allocaAligned @a (max 1 nOut) $ \outP -> do
         let cKernel :: JanusCCSE (Ptr (Ptr Word8)) -> JanusCCSE (Ptr Word8) -> JanusCMCSE ()
             cKernel pArr oRaw = do
               inMap <- buildCInputMap inputSpecs pArr

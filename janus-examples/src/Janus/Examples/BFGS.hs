@@ -68,9 +68,7 @@ import Janus.Examples.Common.CLI
     mkCBuildConfig,
     runTensorWith,
   )
-import Janus.Examples.Common.PRNG (randNormal01, randSplitKey)
 import Janus.Examples.Common.Plot (PlotConfig (..), defaultPlotConfig, writeCSV, writeLineSVGWith)
-import Janus.Examples.Common.Tensor (eyeTab)
 import Janus.Expression.Bool (ExpBool (..))
 import Janus.Expression.Cast (ExpFloatingCast (..), ExpPtrCast (..))
 import Janus.Expression.Cond (ExpCond (..))
@@ -163,8 +161,8 @@ generateLogRegLabels :: Expr Word64 -> Tab LogRegX (Expr Double) -> Tab LogRegLa
 generateLogRegLabels seed xMat =
   let wKey = randSplitKey seed (lit 2)
       epsKey = randSplitKey seed (lit 3)
-      wTrue = letTab $ forIx @LogRegW (\p -> 1.2 * randNormal01 wKey (castT (ixOrd (ixFst p) * 3 + ixOrd (ixSnd p))))
-      logits = letTab (matmulT xMat wTrue)
+      wTrue = forIx @LogRegW (\p -> 1.2 * randNormal01 wKey (castT (ixOrd (ixFst p) * 3 + ixOrd (ixSnd p))))
+      logits = matmulT xMat wTrue
    in forIx @LogRegLabels $ \i ->
         let iOrd = ixOrd i
             z c = (logits ! ixPair i (ixConst c)) + 0.15 * randNormal01 epsKey (castT (iOrd * 3 + lit (fromIntegral c)))
@@ -178,7 +176,7 @@ multiclassLogRegLoss ::
   Tab LogRegParams (Expr Double) ->
   Expr Double
 multiclassLogRegLoss l2Reg xMat labels wVec =
-  let logits = letTab (matmulT xMat (reshapeTab @LogRegW wVec))
+  let logits = matmulT xMat (reshapeTab @LogRegW wVec)
       nSamples = lit (fromIntegral (natVal (Proxy @LogRegN)))
       ceSum = sumIx @('IxFin LogRegN) $ \i ->
         let lse = logSumExpIx @('IxFin LogRegC) (\c -> logits ! ixPair i c)
@@ -192,7 +190,7 @@ evalLogRegAccuracyTensor ::
   Tab LogRegParams (Expr Double) ->
   Tab ('IxFin 1) (Expr Double)
 evalLogRegAccuracyTensor xMat labels wVec =
-  let logits = letTab (matmulT xMat (reshapeTab @LogRegW wVec))
+  let logits = matmulT xMat (reshapeTab @LogRegW wVec)
       nSamples = lit (fromIntegral (natVal (Proxy @LogRegN)))
       correct = sumIx @('IxFin LogRegN) $ \i ->
         let (z0, z1, z2) = (logits ! ixPair i (ixConst 0), logits ! ixPair i (ixConst 1), logits ! ixPair i (ixConst 2))
@@ -208,7 +206,7 @@ evalValueAndGradPacked ::
   Tab ('IxSum 'IxUnit i) (Expr Double)
 evalValueAndGradPacked objFn x =
   let (fVal, g) = valueAndGrad objFn x
-   in concatTab (forIx @'IxUnit (const fVal)) (letTab g)
+   in concatTab (forIx @'IxUnit (const fVal)) g
 
 eyeTensor :: (IxSet i) => Tab ('IxProd i i) (Expr Double)
 eyeTensor = eyeTab
@@ -230,9 +228,9 @@ bfgsUpdateHTensor hMat s y =
   let ys = dotT y s
       valid = ys .> 1.0e-14 .&& ys .> 1.0e-14 * normT s * normT y
       rho = 1.0 / select valid ys 1.0
-      hy = letTab (matvecT hMat y)
-      sHy = letTab (outerT s hy)
-      hRaw = letTab $ hMat ^+^ (rho * (rho * dotT y hy + 1.0)) *^ outerT s s ^-^ rho *^ (sHy ^+^ transposeTab sHy)
+      hy = matvecT hMat y
+      sHy = outerT s hy
+      hRaw = hMat ^+^ (rho * (rho * dotT y hy + 1.0)) *^ outerT s s ^-^ rho *^ (sHy ^+^ transposeTab sHy)
       hSym = 0.5 *^ (hRaw ^+^ transposeTab hRaw)
    in forIx (\p -> select valid (hSym ! p) (hMat ! p))
 
@@ -505,8 +503,8 @@ runBFGSWith opts cfg = do
   rosenRes <- bfgsMinimize opts bCfg cfg rosenbrock (VS.fromList [10.0, 10.0]) "rosenbrock"
   xMatVec <- runTensorWith opts bCfg emptyDimEnv generateLogRegX seed
   labelsVec <- runTensorWith opts bCfg emptyDimEnv generateLogRegLabels seed xMatVec
-  let xMatJanus = letTab (generateLogRegX (lit seed))
-      labelsJanus = letTab (generateLogRegLabels (lit seed) xMatJanus)
+  let xMatJanus = generateLogRegX (lit seed)
+      labelsJanus = generateLogRegLabels (lit seed) xMatJanus
   logRegRes <-
     bfgsMinimize
       opts

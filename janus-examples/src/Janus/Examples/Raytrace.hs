@@ -48,19 +48,7 @@ import Janus.Examples.Common.CLI
     runTensorWith,
   )
 import Janus.Examples.Common.Image (writePNGRGB)
-import Janus.Examples.Common.PRNG (randSplitKey, randUniform01)
-import Janus.Examples.Common.Tensor
-  ( bitPowersUpTo,
-    clampE,
-    floorClamped,
-    maxE,
-    modifyV3Ref,
-    newV3Ref,
-    readTRefLive,
-    readV3Ref,
-    readV3RefLive,
-    writeV3Ref,
-  )
+import Janus.Examples.Common.Tensor (clampE, maxE)
 import Janus.Tensor
 import Janus.Tensor.AD (grad)
 import Janus.Tensor.AD.Reverse (gradRev)
@@ -177,9 +165,9 @@ lightEmission = (18.0, 17.0, 15.0)
 lightObjId :: Int64
 lightObjId = fromIntegral (length cornellObjects)
 
--- | Clamped integer floor @[0, maxIdx]@ via 'Common.Tensor.floorClamped'.
+-- | Clamped integer floor @[0, maxIdx]@ using native 'floorT' and 'castT'.
 floorClampedInt64 :: Int -> Expr Double -> Expr Int64
-floorClampedInt64 = floorClamped
+floorClampedInt64 maxIdx x = castT (floorT (clampE 0.0 (lit (fromIntegral maxIdx)) x))
 
 --------------------------------------------------------------------------------
 -- Parallel Per-Pixel Monte Carlo Path Tracer
@@ -205,10 +193,10 @@ raytracePacked seedE hF wF samplesF maxStepsE = forIx $ \p ->
       twoRL2 = lit (2.0 * lightRadius * lightRadius)
       indexedObjs = zip [0 :: Int64 ..] cornellObjects
    in runTensorSTScalar @Int64 $ do
-        accRef <- newV3Ref (V3 0 0 0)
-        roRef <- newV3Ref (V3 0 0 10)
-        rdRef <- newV3Ref (V3 0 0 (-1))
-        tpRef <- newV3Ref (V3 1 1 1)
+        accRef <- newPackMut (V3 (0 :: Expr Double) 0 0)
+        roRef <- newPackMut (V3 (0 :: Expr Double) 0 10)
+        rdRef <- newPackMut (V3 (0 :: Expr Double) 0 (-1))
+        tpRef <- newPackMut (V3 (1 :: Expr Double) 1 1)
         alive <- newTRef trueT
         lastSpec <- newTRef trueT
 
@@ -220,11 +208,11 @@ raytracePacked seedE hF wF samplesF maxStepsE = forIx $ \p ->
         minDRef <- newTRef (1.0e9 :: Expr Double)
         candDRef <- newTRef (0.0 :: Expr Double)
         mObjIdRef <- newTRef (-1 :: Expr Int64)
-        mPosRef <- newV3Ref (V3 0 0 0)
-        hitPosRef <- newV3Ref (V3 0 0 0)
-        normRef <- newV3Ref (V3 0 1 0)
-        albRef <- newV3Ref (V3 0.5 0.5 0.5)
-        shORef <- newV3Ref (V3 0 0 0)
+        mPosRef <- newPackMut (V3 (0 :: Expr Double) 0 0)
+        hitPosRef <- newPackMut (V3 (0 :: Expr Double) 0 0)
+        normRef <- newPackMut (V3 (0 :: Expr Double) 1 0)
+        albRef <- newPackMut (V3 (0.5 :: Expr Double) 0.5 0.5)
+        shORef <- newPackMut (V3 (0 :: Expr Double) 0 0)
         isMirRef <- newTRef falseT
 
         -- NEE / bounce scratch refs (prevents scalar AST duplication)
@@ -232,75 +220,65 @@ raytracePacked seedE hF wF samplesF maxStepsE = forIx $ \p ->
         u2Ref <- newTRef (0.0 :: Expr Double)
         s1Ref <- newTRef (0.0 :: Expr Double)
         s2Ref <- newTRef (1.0 :: Expr Double)
-        nlRef <- newV3Ref (V3 0 (-1) 0)
-        v1Ref <- newV3Ref (V3 0 0 0)
-        v2Ref <- newV3Ref (V3 0 0 0)
-        wiRef <- newV3Ref (V3 0 1 0)
+        nlRef <- newPackMut (V3 (0 :: Expr Double) (-1) 0)
+        v1Ref <- newPackMut (V3 (0 :: Expr Double) 0 0)
+        v2Ref <- newPackMut (V3 (0 :: Expr Double) 0 0)
+        wiRef <- newPackMut (V3 (0 :: Expr Double) 1 0)
         cosSurfRef <- newTRef (0.0 :: Expr Double)
         cosLightRef <- newTRef (0.0 :: Expr Double)
         shT <- newTRef (0.0 :: Expr Double)
         shStep <- newTRef (0 :: Expr Int64)
         shActive <- newTRef trueT
         shOccluded <- newTRef falseT
-        floorXRef <- newTRef (0.0 :: Expr Double)
-        floorAccRef <- newTRef (0 :: Expr Int64)
 
         let evalMinOccluders pos = do
-              writeV3Ref mPosRef pos
+              writePackMut mPosRef pos
               writeTRef minDRef 1.0e9
               writeTRef mObjIdRef (-1)
-              let curP = readV3RefLive mPosRef
+              let curP = peekPackMut mPosRef
               forM_ indexedObjs $ \(i, obj) -> do
                 writeTRef candDRef (sdObject (soGeom obj) curP)
-                whenST (readTRefLive candDRef .< readTRefLive minDRef) $ do
-                  writeTRef minDRef (readTRefLive candDRef)
+                whenST (peekTRef candDRef .< peekTRef minDRef) $ do
+                  writeTRef minDRef (peekTRef candDRef)
                   writeTRef mObjIdRef (lit i)
 
             normalizeInto ref v = do
-              writeV3Ref ref v
-              let cur = readV3RefLive ref
+              writePackMut ref v
+              let cur = peekPackMut ref
               writeTRef s1Ref (1.0 / sqrt (dot cur cur + 1.0e-24))
-              writeV3Ref ref (readTRefLive s1Ref *^ cur)
-
-            floor20 x = do
-              writeTRef floorXRef x
-              writeTRef floorAccRef 0
-              forM_ (bitPowersUpTo 1048575) $ \b -> do
-                let cand = readTRefLive floorAccRef + lit b
-                whenST (cand .<= 1048575 .&& castT cand .<= readTRefLive floorXRef) (writeTRef floorAccRef cand)
-              readTRef floorAccRef
+              writePackMut ref (peekTRef s1Ref *^ cur)
 
         forST_ @('IxDyn "Samples") $ \sIx -> do
           let sKey = randSplitKey pixKey (castT (ixOrd sIx) + 1)
           writeTRef u1Ref (-0.3 + ((castT col + randUniform01 sKey 0) / wF) * 0.6)
           writeTRef u2Ref (0.3 - ((castT row + randUniform01 sKey 1) / hF) * 0.6)
-          writeV3Ref roRef (V3 0.0 0.0 10.0)
-          normalizeInto rdRef (V3 (readTRefLive u1Ref) (readTRefLive u2Ref) (-1.0))
-          writeV3Ref tpRef (V3 1.0 1.0 1.0)
+          writePackMut roRef (V3 0.0 0.0 10.0)
+          normalizeInto rdRef (V3 (peekTRef u1Ref) (peekTRef u2Ref) (-1.0))
+          writePackMut tpRef (V3 1.0 1.0 1.0)
           writeTRef alive trueT
           writeTRef lastSpec trueT
 
           forST_ @('IxDyn "Bounces") $ \bIx -> do
             isAlive <- readTRef alive
             whenST isAlive $ do
-              rO <- readV3Ref roRef
-              rD <- readV3Ref rdRef
+              rO <- readPackMut roRef
+              rD <- readPackMut rdRef
 
               -- Sphere march primary/bounce ray
               writeTRef marchT 0.0
               writeTRef marchStep 0
               writeTRef marchActive trueT
               writeTRef hitId (-1)
-              whileST (readTRefLive marchActive .&& readTRefLive marchStep .< maxStepsE) $ do
-                let tCur = readTRefLive marchT
+              whileSTM (pure (peekTRef marchActive .&& peekTRef marchStep .< maxStepsE)) $ do
+                let tCur = peekTRef marchT
                 evalMinOccluders (rO ^+^ tCur *^ rD)
-                writeTRef candDRef (sdObject (Sphere lightCenter lightRadius) (readV3RefLive mPosRef))
-                whenST (readTRefLive candDRef .< readTRefLive minDRef) $ do
-                  writeTRef minDRef (readTRefLive candDRef)
+                writeTRef candDRef (sdObject (Sphere lightCenter lightRadius) (peekPackMut mPosRef))
+                whenST (peekTRef candDRef .< peekTRef minDRef) $ do
+                  writeTRef minDRef (peekTRef candDRef)
                   writeTRef mObjIdRef (lit lightObjId)
-                let mD = readTRefLive minDRef
+                let mD = peekTRef minDRef
                 whenST (mD .< 1.0e-3) $ do
-                  writeTRef hitId (readTRefLive mObjIdRef)
+                  writeTRef hitId (peekTRef mObjIdRef)
                   writeTRef marchActive falseT
                 whenST (mD .>= 1.0e-3 .&& tCur .> 40.0) $ do
                   writeTRef hitId (-1)
@@ -311,70 +289,70 @@ raytracePacked seedE hF wF samplesF maxStepsE = forIx $ \p ->
 
               hId <- readTRef hitId
               tHit <- readTRef marchT
-              curTp <- readV3Ref tpRef
+              curTp <- readPackMut tpRef
               wasSpec <- readTRef lastSpec
 
               whenST (hId .< 0) (writeTRef alive falseT)
               whenST (hId .== lit lightObjId) $ do
-                whenST wasSpec (modifyV3Ref accRef (^+^ (curTp * lightEmit)))
+                whenST wasSpec (modifyPackMut accRef (^+^ (curTp * lightEmit)))
                 writeTRef alive falseT
 
               whenST (hId .>= 0 .&& hId .< lit lightObjId) $ do
-                writeV3Ref hitPosRef (rO ^+^ tHit *^ rD)
-                let hPos = readV3RefLive hitPosRef
+                writePackMut hitPosRef (rO ^+^ tHit *^ rD)
+                let hPos = peekPackMut hitPosRef
                 forM_ indexedObjs $ \(i, obj) ->
                   whenST (hId .== lit i) $ do
                     let (ar, ag, ab) = soAlbedo obj
-                    writeV3Ref normRef (gradRev (sdObject (soGeom obj)) hPos)
-                    writeV3Ref albRef (V3 (lit ar) (lit ag) (lit ab))
+                    writePackMut normRef (gradRev (sdObject (soGeom obj)) hPos)
+                    writePackMut albRef (V3 (lit ar) (lit ag) (lit ab))
                     writeTRef isMirRef (case soMat obj of Mirror -> trueT; Matte -> falseT)
 
-                normalizeInto normRef (readV3RefLive normRef)
-                whenST (dot (readV3RefLive normRef) rD .> 0.0) $
-                  writeV3Ref normRef (negate (readV3RefLive normRef))
+                normalizeInto normRef (peekPackMut normRef)
+                whenST (dot (peekPackMut normRef) rD .> 0.0) $
+                  writePackMut normRef (negate (peekPackMut normRef))
 
-                let nVec = readV3RefLive normRef
-                    alb = readV3RefLive albRef
+                let nVec = peekPackMut normRef
+                    alb = peekPackMut albRef
                     bKey = randSplitKey sKey (castT (ixOrd bIx) + 17)
-                writeV3Ref shORef (hPos ^+^ (3.0e-3 *^ nVec))
-                let shO = readV3RefLive shORef
+                writePackMut shORef (hPos ^+^ (3.0e-3 *^ nVec))
+                let shO = peekPackMut shORef
 
                 -- Mirror specular reflection
-                whenST (readTRefLive isMirRef) $ do
+                whenST (peekTRef isMirRef) $ do
                   writeTRef s1Ref (dot rD nVec)
-                  writeV3Ref roRef shO
-                  normalizeInto rdRef (rD ^-^ ((2.0 * readTRefLive s1Ref) *^ nVec))
-                  writeV3Ref tpRef (curTp * alb)
+                  writePackMut roRef shO
+                  normalizeInto rdRef (rD ^-^ ((2.0 * peekTRef s1Ref) *^ nVec))
+                  writePackMut tpRef (curTp * alb)
                   writeTRef lastSpec trueT
 
                 -- Diffuse NEE direct lighting + cosine-weighted hemisphere bounce
-                whenST (bnot (readTRefLive isMirRef)) $ do
+                whenST (bnot (peekTRef isMirRef)) $ do
                   writeTRef u1Ref (randUniform01 bKey 0)
                   writeTRef u2Ref (2.0 * lit pi * randUniform01 bKey 1)
-                  let cosTL = readTRefLive u1Ref
-                      phiL = readTRefLive u2Ref
+                  let cosTL = peekTRef u1Ref
+                      phiL = peekTRef u2Ref
                   writeTRef s1Ref (sqrt (maxE 0.0 (1.0 - cosTL * cosTL)))
-                  let sinTL = readTRefLive s1Ref
-                  writeV3Ref nlRef (V3 (sinTL * cos phiL) (-cosTL) (sinTL * sin phiL))
-                  writeV3Ref v1Ref ((lightC ^+^ rL *^ readV3RefLive nlRef) ^-^ shO)
-                  let toL = readV3RefLive v1Ref
+                  let sinTL = peekTRef s1Ref
+                  writePackMut nlRef (V3 (sinTL * cos phiL) (-cosTL) (sinTL * sin phiL))
+                  writePackMut v1Ref ((lightC ^+^ rL *^ peekPackMut nlRef) ^-^ shO)
+                  let toL = peekPackMut v1Ref
                   writeTRef s1Ref (dot toL toL)
-                  writeTRef s2Ref (sqrt (readTRefLive s1Ref + 1.0e-24))
-                  let dL = readTRefLive s2Ref
-                  writeV3Ref wiRef ((1.0 / dL) *^ toL)
-                  let wi = readV3RefLive wiRef
+                  writeTRef s2Ref (sqrt (peekTRef s1Ref + 1.0e-24))
+                  let dL = peekTRef s2Ref
+                  writePackMut wiRef ((1.0 / dL) *^ toL)
+                  let wi = peekPackMut wiRef
                   writeTRef cosSurfRef (dot nVec wi)
-                  writeTRef cosLightRef (negate (dot (readV3RefLive nlRef) wi))
+                  writeTRef cosLightRef (negate (dot (peekPackMut nlRef) wi))
 
-                  whenST (readTRefLive cosSurfRef .> 0.0 .&& readTRefLive cosLightRef .> 0.0) $ do
+                  whenST (peekTRef cosSurfRef .> 0.0 .&& peekTRef cosLightRef .> 0.0) $ do
                     writeTRef shT 0.0
                     writeTRef shStep 0
                     writeTRef shActive trueT
                     writeTRef shOccluded falseT
-                    whileST (readTRefLive shActive .&& readTRefLive shStep .< maxStepsE) $ do
-                      let stCur = readTRefLive shT
+                    whileSTM (pure (peekTRef shActive .&& peekTRef shStep .< maxStepsE)) $ do
+                      let stCur = peekTRef shT
                       evalMinOccluders (shO ^+^ stCur *^ wi)
-                      let minOcc = readTRefLive minDRef
+                      let minOcc = peekTRef minDRef
                       whenST (stCur .>= dL - 0.03) (writeTRef shActive falseT)
                       whenST (stCur .< dL - 0.03 .&& minOcc .< 1.0e-3) $ do
                         writeTRef shOccluded trueT
@@ -384,38 +362,35 @@ raytracePacked seedE hF wF samplesF maxStepsE = forIx $ \p ->
                         modifyTRef shStep (+ 1)
                     occ <- readTRef shOccluded
                     whenST (bnot occ) $ do
-                      let geomW = twoRL2 * readTRefLive cosSurfRef * readTRefLive cosLightRef / maxE 0.25 (readTRefLive s1Ref)
-                      modifyV3Ref accRef (^+^ (geomW *^ (curTp * alb * lightEmit)))
+                      let geomW = twoRL2 * peekTRef cosSurfRef * peekTRef cosLightRef / maxE 0.25 (peekTRef s1Ref)
+                      modifyPackMut accRef (^+^ (geomW *^ (curTp * alb * lightEmit)))
 
                   -- Cosine-weighted diffuse bounce in orthonormal tangent basis
                   writeTRef u1Ref (randUniform01 bKey 2)
                   writeTRef u2Ref (2.0 * lit pi * randUniform01 bKey 3)
-                  let u1 = readTRefLive u1Ref
-                      phiH = readTRefLive u2Ref
+                  let u1 = peekTRef u1Ref
+                      phiH = peekTRef u2Ref
                       rH = sqrt u1
                       V3 nx _ _ = nVec
                       isSmallX = abs nx .< 0.9
                       upVec = V3 (select isSmallX 1.0 0.0) (select isSmallX 0.0 1.0) 0.0
                   writeTRef s2Ref (sqrt (maxE 0.0 (1.0 - u1)))
-                  writeV3Ref v2Ref (V3 (rH * cos phiH) (rH * sin phiH) (readTRefLive s2Ref))
+                  writePackMut v2Ref (V3 (rH * cos phiH) (rH * sin phiH) (peekTRef s2Ref))
                   normalizeInto v1Ref (cross upVec nVec)
-                  let tVec = readV3RefLive v1Ref
-                  writeV3Ref wiRef (cross nVec tVec)
-                  let bVec = readV3RefLive wiRef
-                      V3 lx ly lz = readV3RefLive v2Ref
-                  writeV3Ref roRef shO
+                  let tVec = peekPackMut v1Ref
+                  writePackMut wiRef (cross nVec tVec)
+                  let bVec = peekPackMut wiRef
+                      V3 lx ly lz = peekPackMut v2Ref
+                  writePackMut roRef shO
                   normalizeInto rdRef (lx *^ tVec ^+^ ly *^ bVec ^+^ lz *^ nVec)
-                  writeV3Ref tpRef (curTp * alb)
+                  writePackMut tpRef (curTp * alb)
                   writeTRef lastSpec falseT
 
-        V3 finR finG finB <- readV3Ref accRef
-        let tone c =
+        V3 finR finG finB <- readPackMut accRef
+        let tone20 c =
               let s = (c / samplesF) * 1.1
-               in clampE 0.0 1.0 (s / (1.0 + s)) ** (1.0 / 2.2)
-        r20 <- floor20 (tone finR * 1048575.0)
-        g20 <- floor20 (tone finG * 1048575.0)
-        b20 <- floor20 (tone finB * 1048575.0)
-        pure ((r20 * 1048576 + g20) * 1048576 + b20)
+               in floorClampedInt64 1048575 ((clampE 0.0 1.0 (s / (1.0 + s)) ** (1.0 / 2.2)) * 1048575.0)
+        pure ((tone20 finR * 1048576 + tone20 finG) * 1048576 + tone20 finB)
 
 -- | Unpack 20-bit RGB lanes into @[H, W, 3]@ in @[0, 1]@.
 raytraceTensor ::

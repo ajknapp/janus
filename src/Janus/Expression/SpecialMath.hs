@@ -20,12 +20,15 @@ where
 
 import Data.Coerce (coerce)
 import Data.Functor.Identity (Identity (..))
+import Data.Int (Int32, Int64)
 import Data.Loc (noLoc)
+import Data.Word (Word32, Word64)
 import Foreign.C.Types (CDouble (..), CFloat (..))
 import GHC.Float (expm1, log1p)
 import Janus.Backend.C.CUDA.Kernel ()
 import Janus.Backend.C.CUDA.Types (CUDADejaFu (..), CUDAIO (..), JanusCUDA (..))
 import Janus.Backend.C.Raw (JanusCT (..), RVal (..), addHeader)
+import Janus.Expression.Cast (janusCUnsafeCast)
 import Janus.Expression.Cond (ExpCond (..))
 import Janus.Expression.Let (ExpLet (..))
 import Janus.Expression.Ord (ExpOrd (..))
@@ -38,9 +41,19 @@ foreign import ccall unsafe "erf" c_erf :: CDouble -> CDouble
 foreign import ccall unsafe "erff" c_erff :: CFloat -> CFloat
 foreign import ccall unsafe "erfc" c_erfc :: CDouble -> CDouble
 foreign import ccall unsafe "erfcf" c_erfcf :: CFloat -> CFloat
+foreign import ccall unsafe "floor" c_floor :: CDouble -> CDouble
+foreign import ccall unsafe "floorf" c_floorf :: CFloat -> CFloat
+foreign import ccall unsafe "ceil" c_ceil :: CDouble -> CDouble
+foreign import ccall unsafe "ceilf" c_ceilf :: CFloat -> CFloat
+foreign import ccall unsafe "trunc" c_trunc :: CDouble -> CDouble
+foreign import ccall unsafe "truncf" c_truncf :: CFloat -> CFloat
+foreign import ccall unsafe "round" c_round :: CDouble -> CDouble
+foreign import ccall unsafe "roundf" c_roundf :: CFloat -> CFloat
+foreign import ccall unsafe "fmod" c_fmod :: CDouble -> CDouble -> CDouble
+foreign import ccall unsafe "fmodf" c_fmodf :: CFloat -> CFloat -> CFloat
 
--- | Special mathematical functions closed under differentiation
--- (@d/dx lgamma = digamma@, @d/dx digamma = trigamma@, @d/dx erf = 2/sqrt(pi) * exp(-x^2)@).
+-- | Special mathematical functions, IEEE-754 rounding\/remainder ops, and
+-- float-to-integer truncation casts closed under differentiation.
 class (Floating (e a)) => ExpSpecialMath e a where
   lgammaE :: e a -> e a
   digammaE :: e a -> e a
@@ -52,6 +65,15 @@ class (Floating (e a)) => ExpSpecialMath e a where
   expm1E :: e a -> e a
   rsqrtE :: e a -> e a
   rsqrtE x = 1 / sqrt x
+  floorE :: e a -> e a
+  ceilE :: e a -> e a
+  truncE :: e a -> e a
+  roundE :: e a -> e a
+  fmodE :: e a -> e a -> e a
+  truncToInt64E :: e a -> e Int64
+  truncToInt32E :: e a -> e Int32
+  truncToWord64E :: e a -> e Word64
+  truncToWord32E :: e a -> e Word32
 
 --------------------------------------------------------------------------------
 -- Portable Embedded Implementations of Digamma, Trigamma, & Erfinv
@@ -148,6 +170,11 @@ erfinvScalar erfFn x =
 -- Identity Instances
 --------------------------------------------------------------------------------
 
+safeTruncTo :: (RealFloat a, Integral b) => a -> b
+safeTruncTo x
+  | isNaN x || isInfinite x = 0
+  | otherwise = truncate x
+
 instance ExpSpecialMath Identity Double where
   lgammaE (Identity x) = Identity (coerce (c_lgamma (coerce x)))
   digammaE = digammaScalar
@@ -157,6 +184,15 @@ instance ExpSpecialMath Identity Double where
   erfinvE = erfinvScalar erfE
   log1pE (Identity x) = Identity (log1p x)
   expm1E (Identity x) = Identity (expm1 x)
+  floorE (Identity x) = Identity (coerce (c_floor (coerce x)))
+  ceilE (Identity x) = Identity (coerce (c_ceil (coerce x)))
+  truncE (Identity x) = Identity (coerce (c_trunc (coerce x)))
+  roundE (Identity x) = Identity (coerce (c_round (coerce x)))
+  fmodE (Identity x) (Identity y) = Identity (coerce (c_fmod (coerce x) (coerce y)))
+  truncToInt64E (Identity x) = Identity (safeTruncTo x)
+  truncToInt32E (Identity x) = Identity (safeTruncTo x)
+  truncToWord64E (Identity x) = Identity (safeTruncTo x)
+  truncToWord32E (Identity x) = Identity (safeTruncTo x)
 
 instance ExpSpecialMath Identity Float where
   lgammaE (Identity x) = Identity (coerce (c_lgammaf (coerce x)))
@@ -167,6 +203,15 @@ instance ExpSpecialMath Identity Float where
   erfinvE = erfinvScalar erfE
   log1pE (Identity x) = Identity (log1p x)
   expm1E (Identity x) = Identity (expm1 x)
+  floorE (Identity x) = Identity (coerce (c_floorf (coerce x)))
+  ceilE (Identity x) = Identity (coerce (c_ceilf (coerce x)))
+  truncE (Identity x) = Identity (coerce (c_truncf (coerce x)))
+  roundE (Identity x) = Identity (coerce (c_roundf (coerce x)))
+  fmodE (Identity x) (Identity y) = Identity (coerce (c_fmodf (coerce x) (coerce y)))
+  truncToInt64E (Identity x) = Identity (safeTruncTo x)
+  truncToInt32E (Identity x) = Identity (safeTruncTo x)
+  truncToWord64E (Identity x) = Identity (safeTruncTo x)
+  truncToWord32E (Identity x) = Identity (safeTruncTo x)
 
 instance ExpSpecialMath Identity CDouble where
   lgammaE (Identity x) = Identity (c_lgamma x)
@@ -177,6 +222,15 @@ instance ExpSpecialMath Identity CDouble where
   erfinvE = erfinvScalar erfE
   log1pE (Identity (CDouble x)) = Identity (CDouble (log1p x))
   expm1E (Identity (CDouble x)) = Identity (CDouble (expm1 x))
+  floorE (Identity x) = Identity (c_floor x)
+  ceilE (Identity x) = Identity (c_ceil x)
+  truncE (Identity x) = Identity (c_trunc x)
+  roundE (Identity x) = Identity (c_round x)
+  fmodE (Identity x) (Identity y) = Identity (c_fmod x y)
+  truncToInt64E (Identity (CDouble x)) = Identity (safeTruncTo x)
+  truncToInt32E (Identity (CDouble x)) = Identity (safeTruncTo x)
+  truncToWord64E (Identity (CDouble x)) = Identity (safeTruncTo x)
+  truncToWord32E (Identity (CDouble x)) = Identity (safeTruncTo x)
 
 instance ExpSpecialMath Identity CFloat where
   lgammaE (Identity x) = Identity (c_lgammaf x)
@@ -187,6 +241,15 @@ instance ExpSpecialMath Identity CFloat where
   erfinvE = erfinvScalar erfE
   log1pE (Identity (CFloat x)) = Identity (CFloat (log1p x))
   expm1E (Identity (CFloat x)) = Identity (CFloat (expm1 x))
+  floorE (Identity x) = Identity (c_floorf x)
+  ceilE (Identity x) = Identity (c_ceilf x)
+  truncE (Identity x) = Identity (c_truncf x)
+  roundE (Identity x) = Identity (c_roundf x)
+  fmodE (Identity x) (Identity y) = Identity (c_fmodf x y)
+  truncToInt64E (Identity (CFloat x)) = Identity (safeTruncTo x)
+  truncToInt32E (Identity (CFloat x)) = Identity (safeTruncTo x)
+  truncToWord64E (Identity (CFloat x)) = Identity (safeTruncTo x)
+  truncToWord32E (Identity (CFloat x)) = Identity (safeTruncTo x)
 
 --------------------------------------------------------------------------------
 -- JanusCT t (C99 <math.h>) Instances
@@ -198,6 +261,13 @@ cMathCall1 fn (JanusCT ma) = JanusCT $ do
   RVal a <- ma
   pure (RVal (FnCall (Var (Id fn noLoc) noLoc) [a] noLoc))
 
+cMathCall2 :: String -> JanusCT t a -> JanusCT t a -> JanusCT t a
+cMathCall2 fn (JanusCT ma) (JanusCT mb) = JanusCT $ do
+  addHeader "math.h"
+  RVal a <- ma
+  RVal b <- mb
+  pure (RVal (FnCall (Var (Id fn noLoc) noLoc) [a, b] noLoc))
+
 instance ExpSpecialMath (JanusCT t) Double where
   lgammaE = cMathCall1 "lgamma"
   digammaE = digammaScalar
@@ -207,6 +277,15 @@ instance ExpSpecialMath (JanusCT t) Double where
   erfinvE = erfinvScalar erfE
   log1pE = cMathCall1 "log1p"
   expm1E = cMathCall1 "expm1"
+  floorE = cMathCall1 "floor"
+  ceilE = cMathCall1 "ceil"
+  truncE = cMathCall1 "trunc"
+  roundE = cMathCall1 "round"
+  fmodE = cMathCall2 "fmod"
+  truncToInt64E = janusCUnsafeCast
+  truncToInt32E = janusCUnsafeCast
+  truncToWord64E = janusCUnsafeCast
+  truncToWord32E = janusCUnsafeCast
 
 instance ExpSpecialMath (JanusCT t) Float where
   lgammaE = cMathCall1 "lgammaf"
@@ -217,6 +296,15 @@ instance ExpSpecialMath (JanusCT t) Float where
   erfinvE = erfinvScalar erfE
   log1pE = cMathCall1 "log1pf"
   expm1E = cMathCall1 "expm1f"
+  floorE = cMathCall1 "floorf"
+  ceilE = cMathCall1 "ceilf"
+  truncE = cMathCall1 "truncf"
+  roundE = cMathCall1 "roundf"
+  fmodE = cMathCall2 "fmodf"
+  truncToInt64E = janusCUnsafeCast
+  truncToInt32E = janusCUnsafeCast
+  truncToWord64E = janusCUnsafeCast
+  truncToWord32E = janusCUnsafeCast
 
 instance ExpSpecialMath (JanusCT t) CDouble where
   lgammaE = cMathCall1 "lgamma"
@@ -227,6 +315,15 @@ instance ExpSpecialMath (JanusCT t) CDouble where
   erfinvE = erfinvScalar erfE
   log1pE = cMathCall1 "log1p"
   expm1E = cMathCall1 "expm1"
+  floorE = cMathCall1 "floor"
+  ceilE = cMathCall1 "ceil"
+  truncE = cMathCall1 "trunc"
+  roundE = cMathCall1 "round"
+  fmodE = cMathCall2 "fmod"
+  truncToInt64E = janusCUnsafeCast
+  truncToInt32E = janusCUnsafeCast
+  truncToWord64E = janusCUnsafeCast
+  truncToWord32E = janusCUnsafeCast
 
 instance ExpSpecialMath (JanusCT t) CFloat where
   lgammaE = cMathCall1 "lgammaf"
@@ -237,6 +334,15 @@ instance ExpSpecialMath (JanusCT t) CFloat where
   erfinvE = erfinvScalar erfE
   log1pE = cMathCall1 "log1pf"
   expm1E = cMathCall1 "expm1f"
+  floorE = cMathCall1 "floorf"
+  ceilE = cMathCall1 "ceilf"
+  truncE = cMathCall1 "truncf"
+  roundE = cMathCall1 "roundf"
+  fmodE = cMathCall2 "fmodf"
+  truncToInt64E = janusCUnsafeCast
+  truncToInt32E = janusCUnsafeCast
+  truncToWord64E = janusCUnsafeCast
+  truncToWord32E = janusCUnsafeCast
 
 --------------------------------------------------------------------------------
 -- JanusCUDA (CUDA Device Math Intrinsics) & CPU Emulation Instances
@@ -246,6 +352,12 @@ cudaMathCall1 :: String -> JanusCUDA a -> JanusCUDA a
 cudaMathCall1 fn (JanusCUDA (JanusCT ma)) = JanusCUDA $ JanusCT $ do
   RVal a <- ma
   pure (RVal (FnCall (Var (Id fn noLoc) noLoc) [a] noLoc))
+
+cudaMathCall2 :: String -> JanusCUDA a -> JanusCUDA a -> JanusCUDA a
+cudaMathCall2 fn (JanusCUDA (JanusCT ma)) (JanusCUDA (JanusCT mb)) = JanusCUDA $ JanusCT $ do
+  RVal a <- ma
+  RVal b <- mb
+  pure (RVal (FnCall (Var (Id fn noLoc) noLoc) [a, b] noLoc))
 
 instance ExpSpecialMath JanusCUDA Double where
   lgammaE = cudaMathCall1 "lgamma"
@@ -257,6 +369,15 @@ instance ExpSpecialMath JanusCUDA Double where
   log1pE = cudaMathCall1 "log1p"
   expm1E = cudaMathCall1 "expm1"
   rsqrtE = cudaMathCall1 "rsqrt"
+  floorE = cudaMathCall1 "floor"
+  ceilE = cudaMathCall1 "ceil"
+  truncE = cudaMathCall1 "trunc"
+  roundE = cudaMathCall1 "round"
+  fmodE = cudaMathCall2 "fmod"
+  truncToInt64E (JanusCUDA x) = JanusCUDA (janusCUnsafeCast x)
+  truncToInt32E (JanusCUDA x) = JanusCUDA (janusCUnsafeCast x)
+  truncToWord64E (JanusCUDA x) = JanusCUDA (janusCUnsafeCast x)
+  truncToWord32E (JanusCUDA x) = JanusCUDA (janusCUnsafeCast x)
 
 instance ExpSpecialMath JanusCUDA Float where
   lgammaE = cudaMathCall1 "lgammaf"
@@ -268,6 +389,15 @@ instance ExpSpecialMath JanusCUDA Float where
   log1pE = cudaMathCall1 "log1pf"
   expm1E = cudaMathCall1 "expm1f"
   rsqrtE = cudaMathCall1 "rsqrtf"
+  floorE = cudaMathCall1 "floorf"
+  ceilE = cudaMathCall1 "ceilf"
+  truncE = cudaMathCall1 "truncf"
+  roundE = cudaMathCall1 "roundf"
+  fmodE = cudaMathCall2 "fmodf"
+  truncToInt64E (JanusCUDA x) = JanusCUDA (janusCUnsafeCast x)
+  truncToInt32E (JanusCUDA x) = JanusCUDA (janusCUnsafeCast x)
+  truncToWord64E (JanusCUDA x) = JanusCUDA (janusCUnsafeCast x)
+  truncToWord32E (JanusCUDA x) = JanusCUDA (janusCUnsafeCast x)
 
 instance ExpSpecialMath JanusCUDA CDouble where
   lgammaE = cudaMathCall1 "lgamma"
@@ -279,6 +409,15 @@ instance ExpSpecialMath JanusCUDA CDouble where
   log1pE = cudaMathCall1 "log1p"
   expm1E = cudaMathCall1 "expm1"
   rsqrtE = cudaMathCall1 "rsqrt"
+  floorE = cudaMathCall1 "floor"
+  ceilE = cudaMathCall1 "ceil"
+  truncE = cudaMathCall1 "trunc"
+  roundE = cudaMathCall1 "round"
+  fmodE = cudaMathCall2 "fmod"
+  truncToInt64E (JanusCUDA x) = JanusCUDA (janusCUnsafeCast x)
+  truncToInt32E (JanusCUDA x) = JanusCUDA (janusCUnsafeCast x)
+  truncToWord64E (JanusCUDA x) = JanusCUDA (janusCUnsafeCast x)
+  truncToWord32E (JanusCUDA x) = JanusCUDA (janusCUnsafeCast x)
 
 instance ExpSpecialMath JanusCUDA CFloat where
   lgammaE = cudaMathCall1 "lgammaf"
@@ -290,6 +429,15 @@ instance ExpSpecialMath JanusCUDA CFloat where
   log1pE = cudaMathCall1 "log1pf"
   expm1E = cudaMathCall1 "expm1f"
   rsqrtE = cudaMathCall1 "rsqrtf"
+  floorE = cudaMathCall1 "floorf"
+  ceilE = cudaMathCall1 "ceilf"
+  truncE = cudaMathCall1 "truncf"
+  roundE = cudaMathCall1 "roundf"
+  fmodE = cudaMathCall2 "fmodf"
+  truncToInt64E (JanusCUDA x) = JanusCUDA (janusCUnsafeCast x)
+  truncToInt32E (JanusCUDA x) = JanusCUDA (janusCUnsafeCast x)
+  truncToWord64E (JanusCUDA x) = JanusCUDA (janusCUnsafeCast x)
+  truncToWord32E (JanusCUDA x) = JanusCUDA (janusCUnsafeCast x)
 
 instance (ExpSpecialMath Identity a, Floating (CUDAIO a)) => ExpSpecialMath CUDAIO a where
   lgammaE = coerce (lgammaE @Identity @a)
@@ -301,6 +449,15 @@ instance (ExpSpecialMath Identity a, Floating (CUDAIO a)) => ExpSpecialMath CUDA
   log1pE = coerce (log1pE @Identity @a)
   expm1E = coerce (expm1E @Identity @a)
   rsqrtE = coerce (rsqrtE @Identity @a)
+  floorE = coerce (floorE @Identity @a)
+  ceilE = coerce (ceilE @Identity @a)
+  truncE = coerce (truncE @Identity @a)
+  roundE = coerce (roundE @Identity @a)
+  fmodE = coerce (fmodE @Identity @a)
+  truncToInt64E = coerce (truncToInt64E @Identity @a)
+  truncToInt32E = coerce (truncToInt32E @Identity @a)
+  truncToWord64E = coerce (truncToWord64E @Identity @a)
+  truncToWord32E = coerce (truncToWord32E @Identity @a)
 
 instance (ExpSpecialMath Identity a, Floating (CUDADejaFu a)) => ExpSpecialMath CUDADejaFu a where
   lgammaE = coerce (lgammaE @Identity @a)
@@ -312,3 +469,12 @@ instance (ExpSpecialMath Identity a, Floating (CUDADejaFu a)) => ExpSpecialMath 
   log1pE = coerce (log1pE @Identity @a)
   expm1E = coerce (expm1E @Identity @a)
   rsqrtE = coerce (rsqrtE @Identity @a)
+  floorE = coerce (floorE @Identity @a)
+  ceilE = coerce (ceilE @Identity @a)
+  truncE = coerce (truncE @Identity @a)
+  roundE = coerce (roundE @Identity @a)
+  fmodE = coerce (fmodE @Identity @a)
+  truncToInt64E = coerce (truncToInt64E @Identity @a)
+  truncToInt32E = coerce (truncToInt32E @Identity @a)
+  truncToWord64E = coerce (truncToWord64E @Identity @a)
+  truncToWord32E = coerce (truncToWord32E @Identity @a)

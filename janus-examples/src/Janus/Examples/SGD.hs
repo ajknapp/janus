@@ -47,9 +47,8 @@ import Janus.Examples.Common.CLI
     mkCBuildConfig,
     runTensorWith,
   )
-import Janus.Examples.Common.PRNG (randIndex, randNormal01, randSplitKey)
 import Janus.Examples.Common.Plot (PlotConfig (..), defaultPlotConfig, writeCSV, writeLineSVGWith)
-import Janus.Examples.Common.Tensor (runIterateWithCtx, tabFromList)
+import Janus.Examples.Common.Tensor (runIterateWithCtx)
 import Janus.Tensor
 import Janus.Tensor.AD (valueAndGrad)
 import Numeric (showEFloat, showFFloat)
@@ -125,14 +124,13 @@ generateDataset seed sigma =
       yKey = randSplitKey seed (lit 2)
       diagScales = tabFromList @('IxFin NDim) [1.0, 1.5, 2.0, 2.5]
       aMat =
-        letTab $
-          forIx @('IxProd ('IxFin NData) ('IxFin NDim)) $ \p ->
-            let r = ixOrd (ixFst p)
-                c = ixSnd p
-                diagTerm = select (remT r 4 .== ixOrd c) (diagScales ! c) 0.0
-             in diagTerm + 0.25 * randNormal01 aKey (castT (r * 4 + ixOrd c))
-      yClean = letTab (matvecT aMat trueParams)
-      yNoisy = letTab $ forIx @('IxFin NData) (\i -> (yClean ! i) + sigma * randNormal01 yKey (castT (ixOrd i)))
+        forIx @('IxProd ('IxFin NData) ('IxFin NDim)) $ \p ->
+          let r = ixOrd (ixFst p)
+              c = ixSnd p
+              diagTerm = select (remT r 4 .== ixOrd c) (diagScales ! c) 0.0
+           in diagTerm + 0.25 * randNormal01 aKey (castT (r * 4 + ixOrd c))
+      yClean = matvecT aMat trueParams
+      yNoisy = forIx @('IxFin NData) (\i -> (yClean ! i) + sigma * randNormal01 yKey (castT (ixOrd i)))
    in forIx $ \p ->
         let (r, c) = (ixFst p, ixOrd (ixSnd p))
             cIx = ixFromOrd @('IxFin NDim) (select (c .== 4) 0 c)
@@ -151,7 +149,7 @@ fullBatchLoss ::
   Tab ('IxFin NDim) (Expr Double) ->
   Expr Double
 fullBatchLoss aMat yVec x =
-  0.5 * quadranceT (letTab (matvecT aMat x ^-^ yVec)) / lit (fromIntegral (natVal (Proxy @NData)))
+  0.5 * quadranceT (matvecT aMat x ^-^ yVec) / lit (fromIntegral (natVal (Proxy @NData)))
 
 -- | Stochastic minibatch MSE over @NBatch = 8@ random rows.
 minibatchLoss ::
@@ -182,8 +180,8 @@ sgdStep ::
   Expr Int64 ->
   (Tab i (Expr a), Tab i (Expr a))
 sgdStep stepSize decay gradFunc x m iter =
-  let newM = letTab (decay *^ m ^+^ gradFunc x iter)
-      newX = letTab (x ^-^ stepSize *^ newM)
+  let newM = decay *^ m ^+^ gradFunc x iter
+      newX = x ^-^ stepSize *^ newM
    in (newX, newM)
 
 -- | Joint value-and-gradient momentum SGD step via 'valueAndGrad'.
@@ -198,10 +196,9 @@ sgdStepValueAndGrad ::
   (Expr a, Tab i (Expr a), Tab i (Expr a), Expr a)
 sgdStepValueAndGrad stepSize decay lossFunc x m iter =
   let (lossVal, g) = valueAndGrad (\p -> lossFunc p iter) x
-      gS = letTab g
-      newM = letTab (decay *^ m ^+^ gS)
-      newX = letTab (x ^-^ stepSize *^ newM)
-   in (lossVal, newX, newM, normT gS)
+      newM = decay *^ m ^+^ g
+      newX = x ^-^ stepSize *^ newM
+   in (lossVal, newX, newM, normT g)
 
 -- | Full-batch diagnostic row @[full_loss, full_grad_norm, param_error, x0..x3]@.
 evalFullDiagTensor ::

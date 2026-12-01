@@ -1,0 +1,537 @@
+{-# LANGUAGE AllowAmbiguousTypes #-}
+{-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE DataKinds #-}
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE MultiParamTypeClasses #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TypeApplications #-}
+{-# LANGUAGE TypeFamilies #-}
+{-# LANGUAGE TypeOperators #-}
+{-# LANGUAGE UndecidableInstances #-}
+
+-- | Surface Structure-of-Arrays (SoA) compound tensor packing ('TensorPack',
+-- 'TensorHomPack') and ergonomic multi-state functional loop combinators
+-- ('foldTabIx', 'iterateTab', 'whileTab', 'scanTabIx', 'whileScalar',
+-- 'foldScalarIx', 'iterateStepPtrs') compiled over the existing 'TensorST'
+-- and 'Janus.Tensor.Compile' IR.
+--
+-- * 'TensorPack' supports arbitrary **heterogeneous** compound states inside
+--   'TensorST' (mixing scalars @Expr Double@, @Expr Int64@, @Expr Bool@,
+--   tables @Tab i (Expr a)@, @V2@/@V3@/@V4@, and tuples) with atomic
+--   simultaneous staging ('stagePackMut' / 'writePackMut') so swaps like
+--   @(x, y) -> (y, x)@ and stencil updates never alias in-place.
+-- * 'TensorHomPack' packs homogeneous-element compound values into a single
+--   flat 'Tab' over a coproduct index set ('IxSum'), enabling pure
+--   multi-output 'runTensorSTPack', 'foldTabIx', 'whileTab', and 'scanTabIx'
+--   with a single fused kernel and zero redundant recomputation.
+module Janus.Tensor.Pack
+  ( -- * Heterogeneous Compound Mutable State (`TensorPack`)
+    MTabPair (..),
+    TensorPack (..),
+    writePackMut,
+    modifyPackMut,
+
+    -- * Homogeneous Flat Packing (`TensorHomPack`)
+    TensorHomPack (..),
+
+    -- * Pure Functional Multi-State Loops
+    runTensorSTPack,
+    foldTabIx,
+    foldTabIxWith,
+    foldScalarIx,
+    iterateTab,
+    whileTab,
+    whileTabWith,
+    whileScalar,
+    scanTabIx,
+    scanTabIxWith,
+
+    -- * Single-Compile Iterative Step Driver (`compileTensorPtrs`)
+    iterateStepPtrs,
+  )
+where
+
+import Data.Functor.Identity (Identity (..))
+import Data.Int (Int64)
+import qualified Data.Kind as K
+import Data.Proxy (Proxy (..))
+import Foreign.Ptr (Ptr)
+import Janus.Command.Memory
+  ( CmdDynamicAligned (..),
+    CmdMem (..),
+    CmdStorable (..),
+    ExpSized (..),
+  )
+import Janus.Command.Parallel (CmdParWorker)
+import Janus.Command.Range (CmdRange (..))
+import Janus.Constraints (withJanusType)
+import Janus.Expression.Cast (ExpPtrCast (..))
+import Janus.Tensor.Algebra (TensorScalar (..))
+import Janus.Tensor.Compile (compileTensorPtrs)
+import Janus.Tensor.DSL
+  ( forIx,
+    ifT,
+    ixConst,
+    ixFromOrd,
+    ixInLE,
+    ixInRE,
+    ixOrd,
+    ixPair,
+    ixSizeExpr,
+    letTab,
+    lit,
+    (!),
+    (.<),
+    (.==),
+  )
+import Janus.Tensor.IR (Expr, IxExpr, Tab)
+import Janus.Tensor.Index (DimEnv, IxKind (..), IxSet (..), sixEvalSize)
+import Janus.Tensor.Lower.CPU (CompileConfig)
+import Janus.Tensor.ST
+  ( MTab,
+    TRef,
+    TensorST,
+    forST_,
+    freezeMTab,
+    liveMTab,
+    newMTab,
+    newTRef,
+    peekTRef,
+    readMTab,
+    readTRef,
+    runTensorST,
+    runTensorSTScalar,
+    whileSTM,
+    writeMTab,
+    writeTRef,
+  )
+import Linear.V2 (V2 (..))
+import Linear.V3 (V3 (..))
+import Linear.V4 (V4 (..))
+
+scalarZeroExpr :: forall a. (TensorScalar a, Show a) => Expr a
+scalarZeroExpr = lit (runIdentity (scalarZeroE (Proxy @a)))
+
+--------------------------------------------------------------------------------
+-- 1. Heterogeneous Compound State (`TensorPack`)
+--------------------------------------------------------------------------------
+
+-- | Double-buffered mutable table pair @(current, staging)@ inside 'TensorST'
+-- so functional updates @newTab = f (liveMTab cur)@ never alias in-place and
+-- perform zero allocations inside loops.
+data MTabPair s (i :: IxKind) a = MTabPair
+  { mtpCurrent :: !(MTab s i a),
+    mtpScratch :: !(MTab s i a)
+  }
+
+-- | Compound tensor values (scalars, tables, small vectors, tuples) that can
+-- be allocated and updated atomically inside 'TensorST'.
+class TensorPack (p :: K.Type) where
+  data PackMut (s :: K.Type) p :: K.Type
+
+  -- | Allocate mutable state initialized to @p@ (any 'Tab' leaves must be
+  -- closed/external to the enclosing 'TensorST' block).
+  newPackMut :: p -> TensorST s (PackMut s p)
+
+  -- | Pure live view over the current mutable state (zero-copy; ideal for
+  -- 'whileSTM' predicates and loop bodies).
+  peekPackMut :: PackMut s p -> p
+
+  -- | Snapshot read of the current mutable state (for scalars, emits a
+  -- 'readTRef'; for tables, returns the live view).
+  readPackMut :: PackMut s p -> TensorST s p
+
+  -- | Stage an update @newVal@ into scratch storage and return the commit
+  -- action that writes the staged values into the live slots. Composing
+  -- 'stagePackMut' across product fields guarantees atomic simultaneous
+  -- updates (e.g., @(x, y) -> (y, x)@ and cross-index stencils).
+  stagePackMut :: PackMut s p -> p -> TensorST s (TensorST s ())
+
+-- | Atomically overwrite a compound mutable handle with a new value.
+writePackMut :: (TensorPack p) => PackMut s p -> p -> TensorST s ()
+writePackMut m v = stagePackMut m v >>= id
+
+-- | Atomically apply a pure functional step @p -> p@ to a mutable handle.
+modifyPackMut :: (TensorPack p) => PackMut s p -> (p -> p) -> TensorST s ()
+modifyPackMut m f = writePackMut m (f (peekPackMut m))
+
+instance (TensorScalar a) => TensorPack (Expr a) where
+  newtype PackMut s (Expr a) = PMExpr (TRef s a)
+  newPackMut v = PMExpr <$> newTRef v
+  peekPackMut (PMExpr r) = peekTRef r
+  readPackMut (PMExpr r) = readTRef r
+  stagePackMut (PMExpr r) v = do
+    tmp <- newTRef v
+    pure (readTRef tmp >>= writeTRef r)
+
+instance (IxSet i, TensorScalar a) => TensorPack (Tab i (Expr a)) where
+  newtype PackMut s (Tab i (Expr a)) = PMTab (MTabPair s i a)
+  newPackMut initTab = do
+    cur <- newMTab initTab
+    tmp <- newMTab initTab
+    pure (PMTab (MTabPair cur tmp))
+  peekPackMut (PMTab (MTabPair cur _)) = liveMTab cur
+  readPackMut (PMTab (MTabPair cur _)) = pure (liveMTab cur)
+  stagePackMut (PMTab (MTabPair cur tmp)) newTab = do
+    forST_ @i $ \ix -> writeMTab tmp ix (newTab ! ix)
+    pure $
+      forST_ @i $ \ix -> readMTab tmp ix >>= writeMTab cur ix
+
+instance (TensorPack p) => TensorPack (V2 p) where
+  newtype PackMut s (V2 p) = PMV2 (V2 (PackMut s p))
+  newPackMut (V2 a b) = PMV2 <$> (V2 <$> newPackMut a <*> newPackMut b)
+  peekPackMut (PMV2 (V2 a b)) = V2 (peekPackMut a) (peekPackMut b)
+  readPackMut (PMV2 (V2 a b)) = V2 <$> readPackMut a <*> readPackMut b
+  stagePackMut (PMV2 (V2 ma mb)) (V2 va vb) = do
+    ca <- stagePackMut ma va
+    cb <- stagePackMut mb vb
+    pure (ca >> cb)
+
+instance (TensorPack p) => TensorPack (V3 p) where
+  newtype PackMut s (V3 p) = PMV3 (V3 (PackMut s p))
+  newPackMut (V3 a b c) = PMV3 <$> (V3 <$> newPackMut a <*> newPackMut b <*> newPackMut c)
+  peekPackMut (PMV3 (V3 a b c)) = V3 (peekPackMut a) (peekPackMut b) (peekPackMut c)
+  readPackMut (PMV3 (V3 a b c)) = V3 <$> readPackMut a <*> readPackMut b <*> readPackMut c
+  stagePackMut (PMV3 (V3 ma mb mc)) (V3 va vb vc) = do
+    ca <- stagePackMut ma va
+    cb <- stagePackMut mb vb
+    cc <- stagePackMut mc vc
+    pure (ca >> cb >> cc)
+
+instance (TensorPack p) => TensorPack (V4 p) where
+  newtype PackMut s (V4 p) = PMV4 (V4 (PackMut s p))
+  newPackMut (V4 a b c d) = PMV4 <$> (V4 <$> newPackMut a <*> newPackMut b <*> newPackMut c <*> newPackMut d)
+  peekPackMut (PMV4 (V4 a b c d)) = V4 (peekPackMut a) (peekPackMut b) (peekPackMut c) (peekPackMut d)
+  readPackMut (PMV4 (V4 a b c d)) = V4 <$> readPackMut a <*> readPackMut b <*> readPackMut c <*> readPackMut d
+  stagePackMut (PMV4 (V4 ma mb mc md)) (V4 va vb vc vd) = do
+    ca <- stagePackMut ma va
+    cb <- stagePackMut mb vb
+    cc <- stagePackMut mc vc
+    cd <- stagePackMut md vd
+    pure (ca >> cb >> cc >> cd)
+
+instance (TensorPack p1, TensorPack p2) => TensorPack (p1, p2) where
+  data PackMut s (p1, p2) = PM2 !(PackMut s p1) !(PackMut s p2)
+  newPackMut (a, b) = PM2 <$> newPackMut a <*> newPackMut b
+  peekPackMut (PM2 a b) = (peekPackMut a, peekPackMut b)
+  readPackMut (PM2 a b) = (,) <$> readPackMut a <*> readPackMut b
+  stagePackMut (PM2 ma mb) (va, vb) = do
+    ca <- stagePackMut ma va
+    cb <- stagePackMut mb vb
+    pure (ca >> cb)
+
+instance (TensorPack p1, TensorPack p2, TensorPack p3) => TensorPack (p1, p2, p3) where
+  data PackMut s (p1, p2, p3) = PM3 !(PackMut s p1) !(PackMut s p2) !(PackMut s p3)
+  newPackMut (a, b, c) = PM3 <$> newPackMut a <*> newPackMut b <*> newPackMut c
+  peekPackMut (PM3 a b c) = (peekPackMut a, peekPackMut b, peekPackMut c)
+  readPackMut (PM3 a b c) = (,,) <$> readPackMut a <*> readPackMut b <*> readPackMut c
+  stagePackMut (PM3 ma mb mc) (va, vb, vc) = do
+    ca <- stagePackMut ma va
+    cb <- stagePackMut mb vb
+    cc <- stagePackMut mc vc
+    pure (ca >> cb >> cc)
+
+instance (TensorPack p1, TensorPack p2, TensorPack p3, TensorPack p4) => TensorPack (p1, p2, p3, p4) where
+  data PackMut s (p1, p2, p3, p4) = PM4 !(PackMut s p1) !(PackMut s p2) !(PackMut s p3) !(PackMut s p4)
+  newPackMut (a, b, c, d) = PM4 <$> newPackMut a <*> newPackMut b <*> newPackMut c <*> newPackMut d
+  peekPackMut (PM4 a b c d) = (peekPackMut a, peekPackMut b, peekPackMut c, peekPackMut d)
+  readPackMut (PM4 a b c d) = (,,,) <$> readPackMut a <*> readPackMut b <*> readPackMut c <*> readPackMut d
+  stagePackMut (PM4 ma mb mc md) (va, vb, vc, vd) = do
+    ca <- stagePackMut ma va
+    cb <- stagePackMut mb vb
+    cc <- stagePackMut mc vc
+    cd <- stagePackMut md vd
+    pure (ca >> cb >> cc >> cd)
+
+--------------------------------------------------------------------------------
+-- 2. Homogeneous Flat Packing (`TensorHomPack`)
+--------------------------------------------------------------------------------
+
+-- | Compound tensor values whose leaves all share scalar element type @a@,
+-- packable into a single flat @Tab (PackIx a p) (Expr a)@ using coproduct
+-- index sets ('IxSum').
+class (TensorScalar a, Show a, IxSet (PackIx a p)) => TensorHomPack a (p :: K.Type) where
+  type PackIx a p :: IxKind
+  packTab :: p -> Tab (PackIx a p) (Expr a)
+  unpackTab :: Tab (PackIx a p) (Expr a) -> p
+
+instance (TensorScalar a, Show a) => TensorHomPack a (Expr a) where
+  type PackIx a (Expr a) = 'IxUnit
+  packTab x = forIx @'IxUnit (const x)
+  unpackTab t = t ! ixConst 0
+
+instance (IxSet i, TensorScalar a, Show a) => TensorHomPack a (Tab i (Expr a)) where
+  type PackIx a (Tab i (Expr a)) = i
+  packTab = id
+  unpackTab = id
+
+instance (TensorScalar a, Show a) => TensorHomPack a (V2 (Expr a)) where
+  type PackIx a (V2 (Expr a)) = 'IxFin 2
+  packTab (V2 x y) = forIx @('IxFin 2) (\ix -> ifT (ixOrd ix .== 0) x y)
+  unpackTab t =
+    let s = letTab t
+     in V2 (s ! ixConst 0) (s ! ixConst 1)
+
+instance (TensorScalar a, Show a) => TensorHomPack a (V3 (Expr a)) where
+  type PackIx a (V3 (Expr a)) = 'IxFin 3
+  packTab (V3 x y z) =
+    forIx @('IxFin 3) (\ix -> ifT (ixOrd ix .== 0) x (ifT (ixOrd ix .== 1) y z))
+  unpackTab t =
+    let s = letTab t
+     in V3 (s ! ixConst 0) (s ! ixConst 1) (s ! ixConst 2)
+
+instance (TensorScalar a, Show a) => TensorHomPack a (V4 (Expr a)) where
+  type PackIx a (V4 (Expr a)) = 'IxFin 4
+  packTab (V4 x y z w) =
+    forIx @('IxFin 4) $ \ix ->
+      ifT (ixOrd ix .< 2) (ifT (ixOrd ix .== 0) x y) (ifT (ixOrd ix .== 2) z w)
+  unpackTab t =
+    let s = letTab t
+     in V4 (s ! ixConst 0) (s ! ixConst 1) (s ! ixConst 2) (s ! ixConst 3)
+
+instance (TensorHomPack a p1, TensorHomPack a p2) => TensorHomPack a (p1, p2) where
+  type PackIx a (p1, p2) = 'IxSum (PackIx a p1) (PackIx a p2)
+  packTab (v1, v2) =
+    let t1 = packTab @a @p1 v1
+        t2 = packTab @a @p2 v2
+        n1 = ixSizeExpr (six @(PackIx a p1))
+     in forIx @('IxSum (PackIx a p1) (PackIx a p2)) $ \ix ->
+          let o = ixOrd ix
+           in ifT (o .< n1) (t1 ! ixFromOrd o) (t2 ! ixFromOrd (o - n1))
+  unpackTab t =
+    let s = letTab t
+     in ( unpackTab @a @p1 (forIx (\i -> s ! ixInLE i)),
+          unpackTab @a @p2 (forIx (\j -> s ! ixInRE j))
+        )
+
+instance
+  (TensorHomPack a p1, TensorHomPack a p2, TensorHomPack a p3) =>
+  TensorHomPack a (p1, p2, p3)
+  where
+  type PackIx a (p1, p2, p3) = 'IxSum (PackIx a p1) ('IxSum (PackIx a p2) (PackIx a p3))
+  packTab (v1, v2, v3) = packTab @a @(p1, (p2, p3)) (v1, (v2, v3))
+  unpackTab t =
+    let (v1, (v2, v3)) = unpackTab @a @(p1, (p2, p3)) t
+     in (v1, v2, v3)
+
+instance
+  (TensorHomPack a p1, TensorHomPack a p2, TensorHomPack a p3, TensorHomPack a p4) =>
+  TensorHomPack a (p1, p2, p3, p4)
+  where
+  type
+    PackIx a (p1, p2, p3, p4) =
+      'IxSum ('IxSum (PackIx a p1) (PackIx a p2)) ('IxSum (PackIx a p3) (PackIx a p4))
+  packTab (v1, v2, v3, v4) = packTab @a @((p1, p2), (p3, p4)) ((v1, v2), (v3, v4))
+  unpackTab t =
+    let ((v1, v2), (v3, v4)) = unpackTab @a @((p1, p2), (p3, p4)) t
+     in (v1, v2, v3, v4)
+
+--------------------------------------------------------------------------------
+-- 3. Pure Functional Multi-State Loops
+--------------------------------------------------------------------------------
+
+-- | Run a 'TensorST' block returning any homogeneous compound value @r@
+-- (scalars, vectors, tables, or nested tuples), compiled as a single shared
+-- 'NRunST' kernel.
+runTensorSTPack ::
+  forall a r.
+  (TensorHomPack a r) =>
+  (forall s. TensorST s r) ->
+  r
+runTensorSTPack action =
+  unpackTab @a @r $
+    letTab $
+      runTensorST $ do
+        res <- action
+        out <- newMTab (forIx @(PackIx a r) (const (scalarZeroExpr @a)))
+        let packed = packTab @a @r res
+        forST_ @(PackIx a r) $ \ix -> writeMTab out ix (packed ! ix)
+        freezeMTab out
+
+-- | Indexed sequential fold over @n@ with an arbitrary (possibly heterogeneous)
+-- loop state @p@ and a homogeneous packed result @r@.
+foldTabIxWith ::
+  forall n a p r.
+  (IxSet n, TensorPack p, TensorHomPack a r) =>
+  p ->
+  (IxExpr n -> p -> p) ->
+  (p -> r) ->
+  r
+foldTabIxWith initSt step extract =
+  runTensorSTPack @a @r $ do
+    m <- newPackMut initSt
+    forST_ @n $ \ix -> writePackMut m (step ix (peekPackMut m))
+    pure (extract (peekPackMut m))
+
+-- | Indexed sequential fold over @n@ returning the final compound state @p@.
+foldTabIx ::
+  forall n a p.
+  (IxSet n, TensorPack p, TensorHomPack a p) =>
+  p ->
+  (IxExpr n -> p -> p) ->
+  p
+foldTabIx initSt step = foldTabIxWith @n @a @p @p initSt step id
+
+-- | Alias for 'foldTabIx' when iterating a stateful step for @|n|@ iterations.
+iterateTab ::
+  forall n a p.
+  (IxSet n, TensorPack p, TensorHomPack a p) =>
+  p ->
+  (IxExpr n -> p -> p) ->
+  p
+iterateTab = foldTabIx @n @a @p
+
+-- | Indexed sequential fold over @n@ with heterogeneous state @p@ returning a
+-- single scalar @Expr a@. Compiles via 'runTensorSTScalar' so it can be nested
+-- directly inside parallel 'forIx' comprehensions!
+foldScalarIx ::
+  forall n a p.
+  (IxSet n, TensorScalar a, TensorPack p) =>
+  p ->
+  (IxExpr n -> p -> p) ->
+  (p -> Expr a) ->
+  Expr a
+foldScalarIx initSt step extract =
+  runTensorSTScalar @a $ do
+    m <- newPackMut initSt
+    forST_ @n $ \ix -> writePackMut m (step ix (peekPackMut m))
+    pure (extract (peekPackMut m))
+
+-- | Pure functional @while@ loop with heterogeneous state @p@ and homogeneous
+-- compound result @r@.
+whileTabWith ::
+  forall a p r.
+  (TensorPack p, TensorHomPack a r) =>
+  p ->
+  (p -> Expr Bool) ->
+  (p -> p) ->
+  (p -> r) ->
+  r
+whileTabWith initSt cond step extract =
+  runTensorSTPack @a @r $ do
+    m <- newPackMut initSt
+    whileSTM (pure (cond (peekPackMut m))) $
+      writePackMut m (step (peekPackMut m))
+    pure (extract (peekPackMut m))
+
+-- | Pure functional @while@ loop over a homogeneous compound state @p@.
+whileTab ::
+  forall a p.
+  (TensorPack p, TensorHomPack a p) =>
+  (p -> Expr Bool) ->
+  (p -> p) ->
+  p ->
+  p
+whileTab cond step initSt = whileTabWith @a @p @p initSt cond step id
+
+-- | Pure functional @while@ loop with heterogeneous state @p@ returning a
+-- single scalar @Expr a@. Compiles via 'runTensorSTScalar' so it can be nested
+-- inside parallel 'forIx' comprehensions (e.g., per-pixel Mandelbrot escape or
+-- rejection sampling)!
+whileScalar ::
+  forall a p.
+  (TensorScalar a, TensorPack p) =>
+  p ->
+  (p -> Expr Bool) ->
+  (p -> p) ->
+  (p -> Expr a) ->
+  Expr a
+whileScalar initSt cond step extract =
+  runTensorSTScalar @a $ do
+    m <- newPackMut initSt
+    whileSTM (pure (cond (peekPackMut m))) $
+      writePackMut m (step (peekPackMut m))
+    pure (extract (peekPackMut m))
+
+-- | Indexed sequential scan over @n@ with heterogeneous state @p@, recording a
+-- per-step output @r@ into a flat @Tab ('IxProd n (PackIx a r)) (Expr a)@.
+scanTabIxWith ::
+  forall n a p r.
+  (IxSet n, TensorPack p, TensorHomPack a r) =>
+  p ->
+  (IxExpr n -> p -> (p, r)) ->
+  Tab ('IxProd n (PackIx a r)) (Expr a)
+scanTabIxWith initSt step =
+  runTensorST $ do
+    m <- newPackMut initSt
+    hist <- newMTab (forIx @('IxProd n (PackIx a r)) (const (scalarZeroExpr @a)))
+    forST_ @n $ \ix -> do
+      let (nextSt, emitVal) = step ix (peekPackMut m)
+          packed = packTab @a @r emitVal
+      commit <- stagePackMut m nextSt
+      forST_ @(PackIx a r) $ \k -> writeMTab hist (ixPair ix k) (packed ! k)
+      commit
+    freezeMTab hist
+
+-- | Indexed sequential scan over @n@ recording the updated state @p@ after
+-- each step into @Tab ('IxProd n (PackIx a p)) (Expr a)@.
+scanTabIx ::
+  forall n a p.
+  (IxSet n, TensorPack p, TensorHomPack a p) =>
+  p ->
+  (IxExpr n -> p -> p) ->
+  Tab ('IxProd n (PackIx a p)) (Expr a)
+scanTabIx initSt step =
+  runTensorST $ do
+    m <- newPackMut initSt
+    hist <- newMTab (forIx @('IxProd n (PackIx a p)) (const (scalarZeroExpr @a)))
+    forST_ @n $ \ix -> do
+      writePackMut m (step ix (peekPackMut m))
+      let packed = packTab @a @p (peekPackMut m)
+      forST_ @(PackIx a p) $ \k -> writeMTab hist (ixPair ix k) (packed ! k)
+    freezeMTab hist
+
+--------------------------------------------------------------------------------
+-- 4. Single-Compile Iterative Step Driver (`compileTensorPtrs`)
+--------------------------------------------------------------------------------
+
+-- | Compile a purely functional iterative step
+-- @stepFn :: Expr Int64 -> Tab ctx (Expr a) -> Tab st (Expr a) -> Tab ('IxSum st diag) (Expr a)@
+-- ONCE via 'compileTensorPtrs' (hoisting IR building, fusion, and scheduling
+-- outside the loop) and run it for @nSteps@ iterations inside any
+-- 'CmdParWorker' monad ('IO', 'JanusCMCSE', 'LinuxX86_64CMCSE',
+-- 'ParallelDejaFuM').
+--
+-- Ideal for steps that invoke automatic differentiation ('valueAndGrad',
+-- 'grad'), contractions, or parallel reductions that cannot be nested inside
+-- 'TensorST'.
+iterateStepPtrs ::
+  forall ctx st diag a m e.
+  (IxSet ctx, IxSet st, IxSet diag, TensorScalar a, CmdParWorker m e) =>
+  CompileConfig ->
+  DimEnv ->
+  (Expr Int64 -> Tab ctx (Expr a) -> Tab st (Expr a) -> Tab ('IxSum st diag) (Expr a)) ->
+  e Int64 ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  m ()
+iterateStepPtrs cfg dEnv stepFn nSteps ctxPtr initPtr finalPtr diagsPtr =
+  withJanusType @a @e $
+    withJanusType @Int64 @e $ do
+      let stSize = sixEvalSize dEnv (six @st)
+          diagSize = sixEvalSize dEnv (six @diag)
+          stE = fromIntegral (fromIntegral stSize :: Int64) :: e Int64
+          diagE = fromIntegral (fromIntegral diagSize :: Int64) :: e Int64
+          elemBytes = sizeOf (Proxy @a)
+          stBytes = fromIntegral (max 1 stSize) * elemBytes
+          outBytes = fromIntegral (max 1 (stSize + diagSize)) * elemBytes
+          simdAlign = 64 :: e Int64
+          !compiledStep = compileTensorPtrs cfg dEnv stepFn
+      curVoid <- alignedMalloc stBytes simdAlign
+      outVoid <- alignedMalloc outBytes simdAlign
+      let curPtr = fromVoidPtr curVoid :: e (Ptr a)
+          outPtr = fromVoidPtr outVoid :: e (Ptr a)
+      rangeM 0 stE $ \k -> peekElemOff initPtr k >>= \v -> pokeElemOff curPtr v k
+      rangeM 0 nSteps $ \t -> do
+        compiledStep t ctxPtr curPtr outPtr
+        rangeM 0 stE $ \k -> peekElemOff outPtr k >>= \v -> pokeElemOff curPtr v k
+        let rowBase = t * diagE
+        rangeM 0 diagE $ \k -> peekElemOff outPtr (stE + k) >>= \v -> pokeElemOff diagsPtr v (rowBase + k)
+      rangeM 0 stE $ \k -> peekElemOff curPtr k >>= \v -> pokeElemOff finalPtr v k
+      free curVoid
+      free outVoid

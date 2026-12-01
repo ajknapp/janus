@@ -38,7 +38,7 @@ import Janus.Examples.Common.CLI
     runValueAndGradWith,
   )
 import Janus.Examples.Common.Plot (writeCSV, writeLineSVG)
-import Janus.Examples.Common.Tensor (maxE, minE, shapeSize, tabFromList)
+import Janus.Examples.Common.Tensor (maxE, minE)
 import Janus.Tensor
 import Janus.Tensor.AD.Reverse ()
 import Numeric (showEFloat, showFFloat)
@@ -69,7 +69,7 @@ logAddExpT a b =
   let dead = a .<= lit deadThreshold .&& b .<= lit deadThreshold
       hi = maxE a b
       lo = minE a b
-   in select dead (lit negInfSentinel) (hi + log1pT (exp (lo - hi)))
+   in ifT dead (lit negInfSentinel) (hi + log1pT (exp (lo - hi)))
 
 -- | Scalar CTC negative log-likelihood loss over frame logits @[T, V]@.
 --
@@ -84,11 +84,11 @@ ctcLoss ::
   Expr Double
 ctcLoss targets logits =
   let yPrimeList = expandTargets targets
-      yPrimeTab = letTab $ tabFromList @s (map (lit . fromIntegral) yPrimeList :: [Expr Int64])
-      canSkip2Tab = letTab $ tabFromList @s (map (\b -> if b then trueT else falseT) (canSkip2Flags yPrimeList))
-      logProbs = letTab $ forIx @('IxProd t v) $ \tv ->
+      yPrimeTab = tabFromList @s (map (lit . fromIntegral) yPrimeList :: [Expr Int64])
+      canSkip2Tab = tabFromList @s (map (\b -> if b then trueT else falseT) (canSkip2Flags yPrimeList))
+      logProbs = forIx @('IxProd t v) $ \tv ->
         (logits ! tv) - logSumExpIx @v (\vIx -> logits ! ixPair (ixFst tv) vIx)
-      emit = letTab $ forIx @('IxProd t s) $ \ts ->
+      emit = forIx @('IxProd t s) $ \ts ->
         logProbs ! ixPair (ixFst ts) (ixFromOrd @v (yPrimeTab ! ixSnd ts))
       tSize = shapeSize @t
       sSize = shapeSize @s
@@ -107,9 +107,8 @@ ctcLoss targets logits =
               p0 <- readMTab dp (ixPair prevT sIx)
               p1 <- readMTab dp (ixPair prevT (ixFromOrd @s (select (sOrd .>= 1) (sOrd - 1) 0)))
               p2 <- readMTab dp (ixPair prevT (ixFromOrd @s (select (sOrd .>= 2) (sOrd - 2) 0)))
-              s01Ref <- newTRef (logAddExpT p0 p1)
-              s01 <- readTRef s01Ref
-              let prevSum = select (sOrd .== 0) p0 (select (canSkip2Tab ! sIx) (logAddExpT s01 p2) s01)
+              let s01 = logAddExpT p0 p1
+                  prevSum = select (sOrd .== 0) p0 (select (canSkip2Tab ! sIx) (logAddExpT s01 p2) s01)
                   nextVal = select (prevSum .<= lit deadThreshold) (lit negInfSentinel) (prevSum + (emit ! ixPair tIx sIx))
               writeMTab dp (ixPair tIx sIx) nextVal
         freezeMTab dp

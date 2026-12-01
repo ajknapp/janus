@@ -390,6 +390,8 @@ clusterDeps aliases cl =
       EBinOp _ _ x y -> exprDeps x <> exprDeps y
       ECmp _ _ x y -> exprDeps x <> exprDeps y
       ESelect _ c t f -> exprDeps c <> exprDeps t <> exprDeps f
+      EIf _ c t f -> exprDeps c <> exprDeps t <> exprDeps f
+      ELet _ _ rhs body -> exprDeps rhs <> exprDeps body
       ECast _ x -> exprDeps x
       EIndex _ n ix -> nodeDep n <> ixDeps ix
       EReduce _ _ _ _ body -> exprDeps body

@@ -320,6 +320,12 @@ scheduleNode planCfg env root =
         d2 <- visitExpr t
         d3 <- visitExpr f
         pure (d1 <> d2 <> d3)
+      EIf _ c t f -> do
+        d1 <- visitExpr c
+        d2 <- visitExpr t
+        d3 <- visitExpr f
+        pure (d1 <> d2 <> d3)
+      ELet _ _ rhs body -> (<>) <$> visitExpr rhs <*> visitExpr body
       ECast _ x -> visitExpr x
       EIndex _ n ix -> do
         dn <- visitNode n

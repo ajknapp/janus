@@ -1,4 +1,5 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE FlexibleInstances #-}
@@ -76,6 +77,7 @@ import Janus.Tensor.Lower.CPU
   ( CompileConfig (..),
     HostInputMap,
     InputMap,
+    PreparedNode,
     SomeExp (..),
     SomeSIxSpec (..),
     bindHostInput,
@@ -85,7 +87,8 @@ import Janus.Tensor.Lower.CPU
     evalTensorCWithTree,
     evalTensorDejaFu,
     evalTensorIO,
-    lowerNodeCPUWithOverride,
+    lowerPreparedNodeCPU,
+    prepareNodeCPU,
     showTensorC,
   )
 import Janus.Tensor.Lower.CUDA
@@ -156,7 +159,7 @@ class TensorFn (f :: K.Type) where
     InputMap e ->
     [(Text.Text, SomeExp e)] ->
     Maybe (e (Ptr Word8)) ->
-    f ->
+    PreparedNode (TensorOutShape f) (TensorOutElem f) ->
     TensorJanusFn m e f
 
   compileTensorPtrsGo ::
@@ -168,8 +171,15 @@ class TensorFn (f :: K.Type) where
     InputMap e ->
     [(Text.Text, SomeExp e)] ->
     Maybe (e (Ptr Word8)) ->
-    f ->
+    PreparedNode (TensorOutShape f) (TensorOutElem f) ->
     TensorPtrFn m e f
+
+  prepareTensorFnGo ::
+    Int ->
+    CompileConfig ->
+    DimEnv ->
+    f ->
+    PreparedNode (TensorOutShape f) (TensorOutElem f)
 
   runTensorIOGo ::
     Int ->
@@ -263,13 +273,16 @@ instance (IxSet i, TensorScalar a) => TensorFn (Tab i (Expr a)) where
   type TensorOutShape (Tab i (Expr a)) = i
   type TensorOutElem (Tab i (Expr a)) = a
 
-  compileTensorGo _ cfg mTree dEnv inMap scalars mScratch tab outView =
+  compileTensorGo _ cfg mTree dEnv inMap scalars mScratch prep outView =
     withScalarInputs scalars inMap $ \fullIn ->
-      lowerNodeCPUWithOverride cfg mTree dEnv fullIn mScratch (buildNode (materialize tab)) outView
+      lowerPreparedNodeCPU cfg mTree dEnv fullIn mScratch prep outView
 
-  compileTensorPtrsGo _ cfg mTree dEnv inMap scalars mScratch tab outPtr =
+  compileTensorPtrsGo _ cfg mTree dEnv inMap scalars mScratch prep outPtr =
     withScalarInputs scalars inMap $ \fullIn ->
-      lowerNodeCPUWithOverride cfg mTree dEnv fullIn mScratch (buildNode (materialize tab)) (mkTensorView (six @i) outPtr)
+      lowerPreparedNodeCPU cfg mTree dEnv fullIn mScratch prep (mkTensorView (six @i) outPtr)
+
+  prepareTensorFnGo _ cfg dEnv tab =
+    prepareNodeCPU cfg dEnv (buildNode (materialize tab))
 
   runTensorIOGo _ cfg dEnv hIn tab =
     evalTensorIO cfg dEnv hIn tab
@@ -324,24 +337,20 @@ instance (TensorScalar a) => TensorFn (Expr a) where
     InputMap e ->
     [(Text.Text, SomeExp e)] ->
     Maybe (e (Ptr Word8)) ->
-    Expr a ->
+    PreparedNode 'IxUnit a ->
     m (e a)
-  compileTensorGo _ cfg mTree dEnv inMap scalars mScratch expr =
+  compileTensorGo _ cfg mTree dEnv inMap scalars mScratch prep =
     withJanusType @a @e $
       withScalarInputs scalars inMap $ \fullIn -> do
         outRef <- newRef (scalarZeroE (Proxy @a))
         withRefPtr outRef $ \outP ->
-          lowerNodeCPUWithOverride
-            cfg
-            mTree
-            dEnv
-            fullIn
-            mScratch
-            (buildNode (materialize (forIx @'IxUnit (\_ -> expr))))
-            (mkTensorView SIxUnit outP)
+          lowerPreparedNodeCPU cfg mTree dEnv fullIn mScratch prep (mkTensorView SIxUnit outP)
         readRef outRef
 
-  compileTensorPtrsGo = compileTensorGo
+  compileTensorPtrsGo = compileTensorGo @(Expr a)
+
+  prepareTensorFnGo _ cfg dEnv expr =
+    prepareNodeCPU cfg dEnv (buildNode (materialize (forIx @'IxUnit (\_ -> expr))))
 
   runTensorIOGo _ cfg dEnv hIn expr = do
     v <- evalTensorIO cfg dEnv hIn (forIx @'IxUnit (\_ -> expr))
@@ -392,13 +401,17 @@ instance (IxSet i, TensorScalar a, TensorFn r) => TensorFn (Tab i (Expr a) -> r)
   type TensorOutShape (Tab i (Expr a) -> r) = TensorOutShape r
   type TensorOutElem (Tab i (Expr a) -> r) = TensorOutElem r
 
-  compileTensorGo idx cfg mTree dEnv inMap scalars mScratch fn inView =
+  compileTensorGo idx cfg mTree dEnv inMap scalars mScratch prep inView =
     let nm = argName idx
-     in compileTensorGo (idx + 1) cfg mTree dEnv (bindInputView nm inView inMap) scalars mScratch (fn (inputTab @i @a nm))
+     in compileTensorGo @r (idx + 1) cfg mTree dEnv (bindInputView nm inView inMap) scalars mScratch prep
 
-  compileTensorPtrsGo idx cfg mTree dEnv inMap scalars mScratch fn inPtr =
+  compileTensorPtrsGo idx cfg mTree dEnv inMap scalars mScratch prep inPtr =
     let nm = argName idx
-     in compileTensorPtrsGo (idx + 1) cfg mTree dEnv (bindInputView nm (mkTensorView (six @i) inPtr) inMap) scalars mScratch (fn (inputTab @i @a nm))
+     in compileTensorPtrsGo @r (idx + 1) cfg mTree dEnv (bindInputView nm (mkTensorView (six @i) inPtr) inMap) scalars mScratch prep
+
+  prepareTensorFnGo idx cfg dEnv fn =
+    let nm = argName idx
+     in prepareTensorFnGo (idx + 1) cfg dEnv (fn (inputTab @i @a nm))
 
   runTensorIOGo idx cfg dEnv hIn fn vec =
     let nm = argName idx
@@ -451,15 +464,18 @@ instance (TensorScalar a, TensorFn r) => TensorFn (Expr a -> r) where
   type TensorOutShape (Expr a -> r) = TensorOutShape r
   type TensorOutElem (Expr a -> r) = TensorOutElem r
 
-  compileTensorGo idx cfg mTree dEnv inMap scalars mScratch fn scalarVal =
+  compileTensorGo idx cfg mTree dEnv inMap scalars mScratch prep scalarVal =
     let nm = argName idx
-        argExpr = inputTab @'IxUnit @a nm ! ixConst 0
-     in compileTensorGo (idx + 1) cfg mTree dEnv inMap ((nm, SomeExp scalarVal) : scalars) mScratch (fn argExpr)
+     in compileTensorGo @r (idx + 1) cfg mTree dEnv inMap ((nm, SomeExp scalarVal) : scalars) mScratch prep
 
-  compileTensorPtrsGo idx cfg mTree dEnv inMap scalars mScratch fn scalarVal =
+  compileTensorPtrsGo idx cfg mTree dEnv inMap scalars mScratch prep scalarVal =
+    let nm = argName idx
+     in compileTensorPtrsGo @r (idx + 1) cfg mTree dEnv inMap ((nm, SomeExp scalarVal) : scalars) mScratch prep
+
+  prepareTensorFnGo idx cfg dEnv fn =
     let nm = argName idx
         argExpr = inputTab @'IxUnit @a nm ! ixConst 0
-     in compileTensorPtrsGo (idx + 1) cfg mTree dEnv inMap ((nm, SomeExp scalarVal) : scalars) mScratch (fn argExpr)
+     in prepareTensorFnGo (idx + 1) cfg dEnv (fn argExpr)
 
   runTensorIOGo idx cfg dEnv hIn fn scalarVal =
     let nm = argName idx
@@ -525,7 +541,9 @@ compileTensor ::
   DimEnv ->
   f ->
   TensorJanusFn m e f
-compileTensor cfg dEnv = compileTensorGo @f @m @e 0 cfg Nothing dEnv emptyInputs [] Nothing
+compileTensor cfg dEnv fn =
+  let !prep = prepareTensorFnGo 0 cfg dEnv fn
+   in compileTensorGo @f @m @e 0 cfg Nothing dEnv emptyInputs [] Nothing prep
 
 -- | Like 'compileTensor', with an explicit 'ContractionTree' override (e.g.,
 -- chosen empirically via 'Janus.Tensor.Bench').
@@ -537,7 +555,9 @@ compileTensorWithTree ::
   DimEnv ->
   f ->
   TensorJanusFn m e f
-compileTensorWithTree cfg mTree dEnv = compileTensorGo @f @m @e 0 cfg mTree dEnv emptyInputs [] Nothing
+compileTensorWithTree cfg mTree dEnv fn =
+  let !prep = prepareTensorFnGo 0 cfg dEnv fn
+   in compileTensorGo @f @m @e 0 cfg mTree dEnv emptyInputs [] Nothing prep
 
 -- | Zero-heap-allocation variant of 'compileTensor' using a caller-supplied
 -- scratchpad buffer of size @planFnScratchBytes@.
@@ -549,8 +569,10 @@ compileTensorWithScratch ::
   e (Ptr Word8) ->
   f ->
   TensorJanusFn m e f
-compileTensorWithScratch cfg dEnv scratchBuf =
-  compileTensorGo @f @m @e 0 (cfg {ccScratchPolicy = ScratchCallerBuf}) Nothing dEnv emptyInputs [] (Just scratchBuf)
+compileTensorWithScratch cfg dEnv scratchBuf fn =
+  let cfg' = cfg {ccScratchPolicy = ScratchCallerBuf}
+      !prep = prepareTensorFnGo 0 cfg' dEnv fn
+   in compileTensorGo @f @m @e 0 cfg' Nothing dEnv emptyInputs [] (Just scratchBuf) prep
 
 -- | Compile a purely functional Haskell tensor function into a curried Janus
 -- command taking raw @e (Ptr a)@ pointers—plugs directly into
@@ -562,7 +584,9 @@ compileTensorPtrs ::
   DimEnv ->
   f ->
   TensorPtrFn m e f
-compileTensorPtrs cfg dEnv = compileTensorPtrsGo @f @m @e 0 cfg Nothing dEnv emptyInputs [] Nothing
+compileTensorPtrs cfg dEnv fn =
+  let !prep = prepareTensorFnGo 0 cfg dEnv fn
+   in compileTensorPtrsGo @f @m @e 0 cfg Nothing dEnv emptyInputs [] Nothing prep
 
 compileTensorPtrsWithTree ::
   forall f m e.
@@ -572,7 +596,9 @@ compileTensorPtrsWithTree ::
   DimEnv ->
   f ->
   TensorPtrFn m e f
-compileTensorPtrsWithTree cfg mTree dEnv = compileTensorPtrsGo @f @m @e 0 cfg mTree dEnv emptyInputs [] Nothing
+compileTensorPtrsWithTree cfg mTree dEnv fn =
+  let !prep = prepareTensorFnGo 0 cfg dEnv fn
+   in compileTensorPtrsGo @f @m @e 0 cfg mTree dEnv emptyInputs [] Nothing prep
 
 runTensorIO :: (TensorFn f) => CompileConfig -> DimEnv -> f -> TensorHostFn IO f
 runTensorIO cfg dEnv = runTensorIOGo 0 cfg dEnv emptyHostInputs

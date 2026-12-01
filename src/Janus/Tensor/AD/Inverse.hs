@@ -126,11 +126,14 @@ import Janus.Tensor.IR
     mkLit,
     mkReindex,
     mkSelect,
+    mkIf,
+    mkLet,
     mkShapeSize,
     mkUnOp,
     rawExprDigest,
     rawNodeDigest,
     rawNodeShape,
+    unExpr,
   )
 import Janus.Tensor.Index
   ( IxKind (..),
@@ -302,7 +305,7 @@ tryBlockForwardInverse targetNm root uIn = go root
             wInner <- go inner
             -- (L^{-T} w)[t] = w[t] - w[t+1] (with w[n] = 0)!
             let wTab = rawNodeToTab wInner
-                nE = Expr (\_ -> mkShapeSize sh)
+                nE = ExprConst (mkShapeSize sh)
                 diffTab = forIx @j $ \ix ->
                   let o = ixOrd ix
                       isLast = o .== (nE - 1)
@@ -369,6 +372,8 @@ findSinglePointwiseInner targetNm v sh body =
       EUnOp _ _ x -> exprHasTarget x
       EBinOp _ _ x y -> exprHasTarget x || exprHasTarget y
       ESelect _ c t f -> exprHasTarget c || exprHasTarget t || exprHasTarget f
+      EIf _ c t f -> exprHasTarget c || exprHasTarget t || exprHasTarget f
+      ELet _ _ rhs bExpr -> exprHasTarget rhs || exprHasTarget bExpr
       EIndex _ n _ -> hasTarget n
       EReduce _ _ _ _ b -> exprHasTarget b
       EAnnotate _ _ x -> exprHasTarget x
@@ -379,6 +384,8 @@ findSinglePointwiseInner targetNm v sh body =
       EUnOp _ _ x -> collectDepNodes x
       EBinOp _ _ x y -> mergeDeps (collectDepNodes x) (collectDepNodes y)
       ESelect _ _ t f -> mergeDeps (collectDepNodes t) (collectDepNodes f)
+      EIf _ _ t f -> mergeDeps (collectDepNodes t) (collectDepNodes f)
+      ELet _ _ rhs bExpr -> mergeDeps (collectDepNodes rhs) (collectDepNodes bExpr)
       EIndex _ (n :: RawNode k b) ix
         | hasTarget n ->
             case (eqT @a @b, eqSIx sh (rawNodeShape n)) of
@@ -412,6 +419,8 @@ replaceNodeInExpr targetDig repl = go
       EUnOp _ op x -> mkUnOp op (go x)
       EBinOp _ op x y -> mkBinOp op (go x) (go y)
       ESelect _ c t f -> mkSelect c (go t) (go f)
+      EIf _ c t f -> mkIf c (go t) (go f)
+      ELet _ v rhs body -> mkLet v (go rhs) (go body)
       EIndex _ (n :: RawNode k b) ix
         | rawNodeDigest n == targetDig ->
             case (eqT @a @b, eqSIx (rawNodeShape repl) (rawNodeShape n)) of
@@ -500,6 +509,13 @@ tryBuildSparseSSATrace n targetNm rootNode =
                   then emitDef st2 dig [(sx, fx + fy)]
                   else emitDef st2 dig [(sx, fx), (sy, fy)]
               ESelect _ c t f -> do
+                (stT, st1) <- traceExpr st t
+                (stF, st2) <- traceExpr st1 f
+                let cE = rawExprToExpr c
+                if stT == stF
+                  then emitDef st2 dig [(stT, 1)]
+                  else emitDef st2 dig [(stT, select cE 1 0), (stF, select cE 0 1)]
+              EIf _ c t f -> do
                 (stT, st1) <- traceExpr st t
                 (stF, st2) <- traceExpr st1 f
                 let cE = rawExprToExpr c
@@ -890,7 +906,7 @@ solveLinearizedST isTranspose pivotEps f x vTab =
                 writeMTab rhs rIx (br - factor * bkNow)
         -- Back-substitution
         outM <- newMTab (forIx @i (\_ -> 0 :: Expr a))
-        let nE = Expr (\_ -> mkShapeSize (six @i))
+        let nE = ExprConst (mkShapeSize (six @i))
         forST_ @i $ \stepIx -> do
           let rOrd = (nE - 1) - ixOrd stepIx
               rIx = ixFromOrd @i rOrd

@@ -47,9 +47,7 @@ import Janus.Examples.Common.CLI
     mkCBuildConfig,
     runTensorWith,
   )
-import Janus.Examples.Common.PRNG (randNormal01, randSplitKey, randUniform01)
 import Janus.Examples.Common.Plot (PlotConfig (..), defaultPlotConfig, writeCSV, writeLineSVGWith)
-import Janus.Examples.Common.Tensor (eyeTab, linspace, liveMTab, maxE, tabFromList)
 import Janus.Tensor
 import Numeric (showFFloat)
 import System.FilePath ((</>))
@@ -110,74 +108,14 @@ rbfKernelExpr ell x1 x2 =
       valid = ell .> 0.0 .&& denom .> 0.0
    in select (d .== 0.0) 1.0 (select valid (exp (-(d * d) / select valid denom 1.0)) 0.0)
 
--- | Solve @A x = b@ via Gaussian elimination with partial pivoting inside
--- 'TensorST' (needed because core @Janus.Tensor@ does not yet provide a
--- built-in linear-solve primitive like Dex's @linalg.solve@).
+-- | Solve @A x = b@ via core 'Janus.Tensor.Linalg.solveLinear'.
 solveLinearST ::
   forall n.
   (KnownNat n) =>
   Tab ('IxProd ('IxFin n) ('IxFin n)) (Expr Double) ->
   Tab ('IxFin n) (Expr Double) ->
   Tab ('IxFin n) (Expr Double)
-solveLinearST aIn bIn =
-  let maxA = maxIx @('IxProd ('IxFin n) ('IxFin n)) (\p -> abs (aIn ! p))
-      tol = maxE 1.0e-300 (1.0e-15 * maxA)
-      nOrd = lit (fromIntegral (natVal (Proxy @n)) :: Int64)
-   in runTensorST $ do
-        aMat <- newMTab aIn
-        bVec <- newMTab bIn
-        xVec <- newMTab (forIx @('IxFin n) (const 0.0))
-        pivValR <- newTRef (0.0 :: Expr Double)
-        pivRowR <- newTRef (0 :: Expr Int64)
-        let a = liveMTab aMat
-            b = liveMTab bVec
-            x = liveMTab xVec
-        -- Forward elimination with partial pivoting
-        forST_ @('IxFin n) $ \k -> do
-          let kOrd = ixOrd k
-          writeTRef pivValR (abs (a ! ixPair k k))
-          writeTRef pivRowR kOrd
-          forST_ @('IxFin n) $ \r ->
-            whenST (ixOrd r .> kOrd) $ do
-              let cand = abs (a ! ixPair r k)
-              curMax <- readTRef pivValR
-              whenST (cand .> curMax) $ do
-                writeTRef pivValR cand
-                writeTRef pivRowR (ixOrd r)
-          pOrd <- readTRef pivRowR
-          whenST (pOrd ./= kOrd) $ do
-            let pIx = ixFromOrd @('IxFin n) pOrd
-            forST_ @('IxFin n) $ \j ->
-              whenST (ixOrd j .>= kOrd) $ do
-                akj <- readMTab aMat (ixPair k j)
-                apj <- readMTab aMat (ixPair pIx j)
-                writeMTab aMat (ixPair k j) apj
-                writeMTab aMat (ixPair pIx j) akj
-            bk <- readMTab bVec k
-            bp <- readMTab bVec pIx
-            writeMTab bVec k bp
-            writeMTab bVec pIx bk
-          diagVal <- readMTab aMat (ixPair k k)
-          whenST (abs diagVal .> tol) $ do
-            bk <- readMTab bVec k
-            forST_ @('IxFin n) $ \i ->
-              whenST (ixOrd i .> kOrd) $ do
-                aik <- readMTab aMat (ixPair i k)
-                let f = aik / diagVal
-                writeMTab aMat (ixPair i k) 0.0
-                forST_ @('IxFin n) $ \j ->
-                  whenST (ixOrd j .> kOrd) $
-                    writeMTab aMat (ixPair i j) ((a ! ixPair i j) - f * (a ! ixPair k j))
-                writeMTab bVec i ((b ! i) - f * bk)
-        -- Back-substitution using functional sumIx over liveMTab
-        forST_ @('IxFin n) $ \t -> do
-          let iOrd = nOrd - 1 - ixOrd t
-              iIx = ixFromOrd @('IxFin n) iOrd
-              s = sumIx @('IxFin n) (\j -> select (ixOrd j .> iOrd) ((a ! ixPair iIx j) * (x ! j)) 0.0)
-              aii = a ! ixPair iIx iIx
-          whenST (abs aii .> tol) $
-            writeMTab xVec iIx (((b ! iIx) - s) / aii)
-        freezeMTab xVec
+solveLinearST = solveLinear
 
 -- | Generate synthetic training samples @(x_i, y_noisy_i, y_true_i)@ in Janus.
 generateRegressionData ::
@@ -188,9 +126,9 @@ generateRegressionData ::
   Tab ('IxProd ('IxFin n) ('IxFin 3)) (Expr Double)
 generateRegressionData seed sigma =
   let noiseKey = randSplitKey seed (lit 1)
-      xs = letTab $ forIx @('IxFin n) (randUniform01 seed . castT . ixOrd)
-      ysTrue = letTab $ fmap trueFunctionExpr xs
-      ysNoisy = letTab $ forIx @('IxFin n) (\i -> (ysTrue ! i) + sigma * randNormal01 noiseKey (castT (ixOrd i)))
+      xs = forIx @('IxFin n) (randUniform01 seed . castT . ixOrd)
+      ysTrue = fmap trueFunctionExpr xs
+      ysNoisy = forIx @('IxFin n) (\i -> (ysTrue ! i) + sigma * randNormal01 noiseKey (castT (ixOrd i)))
    in forIx $ \p -> tabFromList @('IxFin 3) [xs ! ixFst p, ysNoisy ! ixFst p, ysTrue ! ixFst p] ! ixSnd p
 
 -- | Solve for dual RBF kernel ridge weights @alpha = (K + lambda I)^(-1) y@.
@@ -204,9 +142,8 @@ rbfSolveAlpha ::
   Tab ('IxFin n) (Expr Double)
 rbfSolveAlpha ell lambdaRbf xsTrain ysTrain =
   let gram =
-        letTab $
-          forIx @('IxProd ('IxFin n) ('IxFin n)) $ \p ->
-            rbfKernelExpr ell (xsTrain ! ixFst p) (xsTrain ! ixSnd p) + lambdaRbf * (eyeTab ! p)
+        forIx @('IxProd ('IxFin n) ('IxFin n)) $ \p ->
+          rbfKernelExpr ell (xsTrain ! ixFst p) (xsTrain ! ixSnd p) + lambdaRbf * (eyeTab ! p)
    in solveLinearST gram ysTrain
 
 -- | Evaluate RBF kernel ridge predictions at query points @xQuery@.
@@ -232,7 +169,7 @@ rbfKernelRidge ::
   Tab ('IxFin m) (Expr Double) ->
   Tab ('IxFin m) (Expr Double)
 rbfKernelRidge ell lambdaRbf xsTrain ysTrain =
-  rbfPredict ell xsTrain (letTab (rbfSolveAlpha ell lambdaRbf xsTrain ysTrain))
+  rbfPredict ell xsTrain (rbfSolveAlpha ell lambdaRbf xsTrain ysTrain)
 
 -- | Explicit 18-column Fourier + linear basis feature map:
 -- @[1, x, sin(pi*x), cos(pi*x), ..., sin(8*pi*x), cos(8*pi*x)]@.
@@ -258,11 +195,10 @@ basisSolveWeights ::
   Tab ('IxFin n) (Expr Double) ->
   Tab ('IxFin NBasis) (Expr Double)
 basisSolveWeights lambdaBasis xsTrain ysTrain =
-  let phi = letTab (basisDesignMatrix xsTrain)
-      phiT = letTab (transposeTab phi)
-      xTx = letTab (matmulT phiT phi)
-      gram = letTab $ xTx ^+^ lambdaBasis *^ eyeTab
-      rhs = letTab (matvecT phiT ysTrain)
+  let phi = basisDesignMatrix xsTrain
+      phiT = transposeTab phi
+      gram = matmulT phiT phi ^+^ lambdaBasis *^ eyeTab
+      rhs = matvecT phiT ysTrain
    in solveLinearST gram rhs
 
 -- | Predict with explicit Fourier + linear basis weights @w@ on @xQuery@.
@@ -284,7 +220,7 @@ basisRidge ::
   Tab ('IxFin m) (Expr Double) ->
   Tab ('IxFin m) (Expr Double)
 basisRidge lambdaBasis xsTrain ysTrain =
-  basisPredict (letTab (basisSolveWeights lambdaBasis xsTrain ysTrain))
+  basisPredict (basisSolveWeights lambdaBasis xsTrain ysTrain)
 
 mseExpr :: forall k. (KnownNat k) => Tab ('IxFin k) (Expr Double) -> Tab ('IxFin k) (Expr Double) -> Expr Double
 mseExpr a b = quadranceT (a ^-^ b) / lit (fromIntegral (natVal (Proxy @k)))
@@ -299,14 +235,14 @@ fitAndEvaluateRegression ::
   Expr Double ->
   Tab ('IxProd ('IxFin 201) ('IxFin 4)) (Expr Double)
 fitAndEvaluateRegression xsTrain ysTrain ell lambdaRbf lambdaBasis =
-  let xGrid = letTab (linspace @('IxFin NEval) 0.0 1.0)
-      yTrueGrid = letTab (fmap trueFunctionExpr xGrid)
-      alpha = letTab (rbfSolveAlpha ell lambdaRbf xsTrain ysTrain)
-      weights = letTab (basisSolveWeights lambdaBasis xsTrain ysTrain)
-      yRbfGrid = letTab (rbfPredict ell xsTrain alpha xGrid)
-      yBasisGrid = letTab (basisPredict weights xGrid)
-      yRbfTrain = letTab (rbfPredict ell xsTrain alpha xsTrain)
-      yBasisTrain = letTab (basisPredict weights xsTrain)
+  let xGrid = linspaceTab @('IxFin NEval) 0.0 1.0
+      yTrueGrid = forIx @('IxFin NEval) (trueFunctionExpr . (xGrid !))
+      alpha = rbfSolveAlpha ell lambdaRbf xsTrain ysTrain
+      weights = basisSolveWeights lambdaBasis xsTrain ysTrain
+      yRbfGrid = rbfPredict ell xsTrain alpha xGrid
+      yBasisGrid = basisPredict weights xGrid
+      yRbfTrain = rbfPredict ell xsTrain alpha xsTrain
+      yBasisTrain = basisPredict weights xsTrain
       metrics =
         tabFromList @('IxFin 4)
           [ sqrt (mseExpr yRbfGrid yTrueGrid),

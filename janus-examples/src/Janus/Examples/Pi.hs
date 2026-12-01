@@ -34,9 +34,8 @@ import Janus.Examples.Common.CLI
     mkCBuildConfig,
     runTensorWith,
   )
-import Janus.Examples.Common.PRNG (randSplitKey, randUniform01)
 import Janus.Examples.Common.Plot (writeStringCSV)
-import Janus.Examples.Common.Tensor (maxE, tabFromList)
+import Janus.Examples.Common.Tensor (maxE)
 import Janus.Tensor
   ( Expr,
     IxExpr,
@@ -49,8 +48,11 @@ import Janus.Tensor
     forIx,
     ixOrd,
     lit,
+    randSplitKey,
+    randUniform01,
     select,
     sumIx,
+    tabFromList,
     (!),
     (.<),
     (.>),

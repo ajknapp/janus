@@ -33,22 +33,10 @@ import Janus.Examples.Common.CLI
     runTensorWith,
   )
 import Janus.Examples.Common.Plot (PlotConfig (..), defaultPlotConfig, writeCSV, writeLineSVGWith)
-import Janus.Examples.Common.Tensor
-  ( clampE,
-    linspace,
-    liveMTab,
-    maxE,
-    readTRefLive,
-    shapeSize,
-    tabFromList,
-  )
+import Janus.Examples.Common.Tensor (clampE, maxE)
 import Janus.Tensor
 import Numeric (showEFloat, showFFloat)
 import System.FilePath ((</>))
-
--- | Evenly spaced 1D Janus table over @[start, stop]@.
-linspaceTab :: forall n. (IxSet n) => Expr Double -> Expr Double -> Tab n (Expr Double)
-linspaceTab = linspace @n
 
 -- | 4th-order Hermite\/midpoint dense polynomial interpolant on @[tCur, tCur + dt]@.
 fit4thOrderPoly ::
@@ -112,7 +100,7 @@ odeintDopri5WithSteps atol rtol maxSteps dyn z0 t0 ts = runTensorST $ do
   idxRef <- newTRef (0 :: Expr Int64)
   stepRef <- newTRef (0 :: Expr Int64)
 
-  let safeEvalIdx = select (readTRefLive idxRef .< nEvalE) (readTRefLive idxRef) lastEvalIdx
+  let safeEvalIdx = select (peekTRef idxRef .< nEvalE) (peekTRef idxRef) lastEvalIdx
       writeD m tab = forST_ @d (\i -> writeMTab m i (tab ! i))
       linComb dt wks = forIx @d $ \i ->
         foldl' (\acc (w, kTab) -> acc + lit w * (liveMTab kTab ! i)) 0.0 wks * dt
@@ -135,13 +123,13 @@ odeintDopri5WithSteps atol rtol maxSteps dyn z0 t0 ts = runTensorST $ do
         ]
 
   -- Record any initial evaluation times matching t0.
-  whileST (readTRefLive idxRef .< nEvalE .&& (ts ! ixFromOrd safeEvalIdx) .<= readTRefLive tRef) $ do
+  whileSTM (pure (peekTRef idxRef .< nEvalE .&& (ts ! ixFromOrd safeEvalIdx) .<= peekTRef tRef)) $ do
     curIdx <- readTRef idxRef
     forST_ @d (\i -> writeMTab outTab (ixInLE (ixPair (ixFromOrd curIdx) i)) (liveMTab yCur ! i))
     writeTRef idxRef (curIdx + 1)
 
   -- Dormand-Prince RK5(4) adaptive integration loop.
-  whileST (readTRefLive idxRef .< nEvalE .&& readTRefLive stepRef .< lit (fromIntegral maxSteps)) $ do
+  whileSTM (pure (peekTRef idxRef .< nEvalE .&& peekTRef stepRef .< lit (fromIntegral maxSteps))) $ do
     modifyTRef stepRef (+ 1)
     tCur <- readTRef tRef
     dt0 <- readTRef dtRef
@@ -170,7 +158,7 @@ odeintDopri5WithSteps atol rtol maxSteps dyn z0 t0 ts = runTensorST $ do
 
     whenST (errRatio .<= 1.0) $ do
       writeD yMid (liveMTab yCur ^+^ linComb dt midWeights)
-      whileST (readTRefLive idxRef .< nEvalE .&& (ts ! ixFromOrd safeEvalIdx) .<= tNext) $ do
+      whileSTM (pure (peekTRef idxRef .< nEvalE .&& (ts ! ixFromOrd safeEvalIdx) .<= tNext)) $ do
         curIdx <- readTRef idxRef
         let theta = select (dt .> 1.0e-15) (clampE 0.0 1.0 (((ts ! ixFromOrd curIdx) - tCur) / dt)) 1.0
             interp = fit4thOrderPoly (liveMTab yCur) (liveMTab yNext) (liveMTab yMid) (liveMTab fCur) (liveMTab fNext) dt theta
@@ -214,7 +202,7 @@ solveExpE = odeintDopri5WithSteps 1.0e-8 1.0e-6 10000 expDynamics (tabFromList [
 
 solveHarmonic :: Tab ('IxSum ('IxProd ('IxFin 101) ('IxFin 2)) 'IxUnit) (Expr Double)
 solveHarmonic =
-  odeintDopri5WithSteps 1.0e-8 1.0e-6 10000 harmonicDynamics (v2ToTab (V2 1.0 0.0)) 0.0 (linspace @('IxFin 101) 0.0 (4.0 * lit pi))
+  odeintDopri5WithSteps 1.0e-8 1.0e-6 10000 harmonicDynamics (v2ToTab (V2 1.0 0.0)) 0.0 (linspaceTab @('IxFin 101) 0.0 (4.0 * lit pi))
 
 harmonicEnergies :: forall n. (IxSet n) => Tab ('IxProd n ('IxFin 2)) (Expr Double) -> Tab n (Expr Double)
 harmonicEnergies traj = forIx @n $ \k ->

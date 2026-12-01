@@ -106,6 +106,7 @@ import Janus.Tensor.Algebra
     TensorScalar,
     someCommMonoid,
   )
+import Janus.Tensor.Compile.CSE (cseRawNode, maxVarInRawNode)
 import Janus.Tensor.Custom (KernelPrimSpec (..), ScalarPrimSpec (..))
 import Janus.Tensor.DSL
   ( forIx,
@@ -139,6 +140,7 @@ import Janus.Tensor.IR
     Tab (..),
     buildNode,
     ixExprShape,
+    mapExpr2,
     materialize,
     mkAnnotateExpr,
     mkAnnotateNode,
@@ -153,19 +155,25 @@ import Janus.Tensor.IR
     mkKernelPrimNode,
     mkLit,
     mkOrd,
+    mkReadMTab,
+    mkReadSTRef,
     mkReduce,
     mkReindex,
     mkRunAccum,
     mkRunST,
     mkRunSTScalar,
     mkScalarPrim,
+    mkScalarVar,
     mkScan,
     mkScatter,
     mkSelect,
+    mkIf,
+    mkLet,
     mkUnOp,
     rawExprDigest,
     rawNodeDigest,
     rawNodeShape,
+    unExpr,
   )
 import Janus.Tensor.Index (IxKind (..), IxSet (..), SIx (..), eqSIx, sixStaticSize)
 import Janus.Tensor.Types (lookupPrimAttr)
@@ -271,7 +279,13 @@ data FwdEnv a = FwdEnv
     feSTOffset :: !Int
   }
 
-type FwdM a = State (Map.Map Digest (SomeDualNode a))
+type FwdM a = State (Int, Map.Map Digest (SomeDualNode a))
+
+allocFwdVar :: FwdM a Int
+allocFwdVar = do
+  v <- gets fst
+  modify' (\(_, m) -> (v + 1, m))
+  pure v
 
 -- | Differentiate a 'RawNode' DAG in dual-number semantics, memoizing by Merkle
 -- 'Digest' so shared subgraphs are differentiated exactly once.
@@ -281,9 +295,12 @@ jvpNode ::
   Map.Map Text.Text (RawNodeDyn a) ->
   RawNode i a ->
   (RawNode i a, RawNode i a)
-jvpNode tangents root =
-  let initEnv = FwdEnv {feInputTangents = tangents, feScalarTangents = IM.empty, feSTOffset = 0}
-   in evalState (jvpNodeM initEnv root) Map.empty
+jvpNode tangents root0 =
+  let root = cseRawNode root0
+      initEnv = FwdEnv {feInputTangents = tangents, feScalarTangents = IM.empty, feSTOffset = 0}
+      initNextVar = 1 + maxVarInRawNode root
+      (pOut, dOut) = evalState (jvpNodeM initEnv root) (initNextVar, Map.empty)
+   in (pOut, cseRawNode dOut)
 
 jvpNodeM ::
   forall i a.
@@ -291,18 +308,21 @@ jvpNodeM ::
   FwdEnv a ->
   RawNode i a ->
   FwdM a (RawNode i a, RawNode i a)
-jvpNodeM env node = do
+jvpNodeM env0 node = do
   let dig = rawNodeDigest node
       sh = rawNodeShape node
-  mCached <- gets (Map.lookup dig)
+  mCached <- gets (Map.lookup dig . snd)
   case mCached of
     Just (SomeDualNode sh' pN dN)
       | Just Refl <- eqSIx sh sh' -> pure (pN, dN)
     _ -> do
       (pN, dN) <- computeNode node
-      modify' (Map.insert dig (SomeDualNode sh pN dN))
+      modify' (\(nv, m) -> (nv, Map.insert dig (SomeDualNode sh pN dN) m))
       pure (pN, dN)
   where
+    -- A RawNode is an independent table scope: never leak an enclosing
+    -- consumer's local ELet / TensorST bindings into a child RawNode!
+    env = env0 {feScalarTangents = IM.empty, feSTOffset = 0}
     computeNode :: RawNode i a -> FwdM a (RawNode i a, RawNode i a)
     computeNode = \case
       n@(NInput _ nm sh) ->
@@ -391,7 +411,7 @@ jvpNodeM env node = do
         pure (mkAnnotateNode attrs pInner, dInner)
 
 mkReadRef :: (TensorScalar a) => Int -> RawExpr a
-mkReadRef rid = EReadSTRef (rawExprDigest (mkLit (fromIntegral rid :: Int64))) rid
+mkReadRef = mkReadSTRef
 
 jvpHNodeArgsM ::
   (TensorScalar a, Floating a, Ord a, Show a) =>
@@ -454,7 +474,7 @@ jvpRunAccumM env cm@(SomeCommMonoid (_ :: Proxy op)) sh stms primalOut =
                       ve = rawExprToExpr vE
                       nzP = nzTab ! ix
                       zc = zcTab ! ix
-                      andB (Expr f) (Expr g) = Expr (\l -> mkBinOp BAnd (f l) (g l))
+                      andB = mapExpr2 (mkBinOp BAnd)
                       w = select (zc .== 0) (nzP / select (ve .== 0) 1 ve) (select ((zc .== 1) `andB` (ve .== 0)) nzP 0)
                    in unExpr (w * rawExprToExpr dE) lvl
               )
@@ -589,6 +609,22 @@ jvpExprM env = \case
     (_, dt) <- jvpExprM env t
     (_, df) <- jvpExprM env f
     pure (e, mkSelect c dt df)
+  e@(EIf _ c t f) -> do
+    (_, dt) <- jvpExprM env t
+    (_, df) <- jvpExprM env f
+    pure (e, mkIf c dt df)
+  e@(ELet _ v (rhs :: RawExpr b) body) ->
+    case eqT @a @b of
+      Just Refl -> do
+        (_, drhs) <- jvpExprM env rhs
+        dv <- allocFwdVar
+        let dvExpr = mkScalarVar dv (Text.pack ("dlet_" <> show v))
+            env' = env {feScalarTangents = IM.insert v dvExpr (feScalarTangents env)}
+        (_, dbody) <- jvpExprM env' body
+        pure (e, mkLet v rhs (mkLet dv drhs dbody))
+      Nothing -> do
+        (_, dbody) <- jvpExprM env body
+        pure (e, mkLet v rhs dbody)
   e@(ECast _ (x :: RawExpr b)) ->
     withFloatScalar @b
       (pure (e, zeroRawExpr))
@@ -624,7 +660,7 @@ jvpExprM env = \case
       else pure (e, zeroRawExpr)
   e@(EReadMTab _ tid sh ix) ->
     if feSTOffset env > 0
-      then pure (e, EReadMTab (rawExprDigest e) (tid + feSTOffset env) sh ix)
+      then pure (e, mkReadMTab (tid + feSTOffset env) sh ix)
       else pure (e, zeroRawExpr)
   e@(ERunSTScalar _ (STProgram stms resE)) -> do
     let off = 1 + maxSTId stms
@@ -673,6 +709,8 @@ substScalarVarsInExpr m = go
       EBinOp _ op x y -> mkBinOp op (go x) (go y)
       ECmp _ op x y -> mkCmp op (go x) (go y)
       ESelect _ c t f -> mkSelect (go c) (go t) (go f)
+      EIf _ c t f -> mkIf (go c) (go t) (go f)
+      ELet _ v rhs body -> mkLet v (go rhs) (if IM.member v m then body else go body)
       ECast _ x -> mkCast (go x)
       EIndex _ n ix -> mkIndex n (goIx ix)
       EReduce _ mon s v body -> mkReduce mon s v (go body)
@@ -733,13 +771,15 @@ substIxVarExpr targetVar repl = goE
       EBinOp _ op x y -> mkBinOp op (goE x) (goE y)
       ECmp _ op x y -> mkCmp op (goE x) (goE y)
       ESelect _ c t f -> mkSelect (goE c) (goE t) (goE f)
+      EIf _ c t f -> mkIf (goE c) (goE t) (goE f)
+      ELet _ v rhs body -> mkLet v (goE rhs) (goE body)
       ECast _ x -> mkCast (goE x)
       EIndex _ n ix -> mkIndex n (goIx ix)
       EReduce _ mon s v body ->
         if v == targetVar then mkReduce mon s v body else mkReduce mon s v (goE body)
       EScalarPrim _ spec args -> mkScalarPrim spec (goH args)
       EAnnotate _ attrs x -> mkAnnotateExpr attrs (goE x)
-      EReadMTab d tid s ix -> EReadMTab d tid s (goIx ix)
+      EReadMTab _ tid s ix -> mkReadMTab tid s (goIx ix)
       ERunSTScalar _ (STProgram stms r) -> mkRunSTScalar (STProgram (map goST stms) (goE r))
       EGuardedAffine _ aff ix dv body ->
         if dv == targetVar
@@ -825,12 +865,14 @@ substInputNode repls rootNode
       EBinOp _ op x y -> mkBinOp op <$> goE x <*> goE y
       ECmp _ op x y -> mkCmp op <$> goE x <*> goE y
       ESelect _ c t f -> mkSelect <$> goE c <*> goE t <*> goE f
+      EIf _ c t f -> mkIf <$> goE c <*> goE t <*> goE f
+      ELet _ v rhs body -> mkLet v <$> goE rhs <*> goE body
       ECast _ x -> mkCast <$> goE x
       EIndex _ n ix -> mkIndex <$> goN n <*> goIx ix
       EReduce _ mon s v body -> mkReduce mon s v <$> goE body
       EScalarPrim _ spec args -> mkScalarPrim spec <$> goHExprs args
       EAnnotate _ attrs x -> mkAnnotateExpr attrs <$> goE x
-      EReadMTab d tid s ix -> EReadMTab d tid s <$> goIx ix
+      EReadMTab _ tid s ix -> mkReadMTab tid s <$> goIx ix
       ERunSTScalar _ (STProgram stms r) -> mkRunSTScalar <$> (STProgram <$> mapM goST stms <*> goE r)
       EGuardedAffine _ aff ix dv body -> (\ix' b' -> mkGuardedAffine aff ix' dv b') <$> goIx ix <*> goE body
       other -> pure other
@@ -935,21 +977,30 @@ collectInputNamesNode root =
     goST (STWhen c b) = goE c >> mapM_ goST b
 
     goE :: RawExpr b -> State (Set.Set Digest, Set.Set Text.Text) ()
-    goE = \case
-      EOrd _ ix -> goIx ix
-      EUnOp _ _ x -> goE x
-      EBinOp _ _ x y -> goE x >> goE y
-      ECmp _ _ x y -> goE x >> goE y
-      ESelect _ c t f -> goE c >> goE t >> goE f
-      ECast _ x -> goE x
-      EIndex _ n ix -> goN n >> goIx ix
-      EReduce _ _ _ _ body -> goE body
-      EScalarPrim _ _ args -> goHExprs args
-      EAnnotate _ _ x -> goE x
-      EReadMTab _ _ _ ix -> goIx ix
-      ERunSTScalar _ (STProgram stms r) -> mapM_ goST stms >> goE r
-      EGuardedAffine _ _ ix _ body -> goIx ix >> goE body
-      _ -> pure ()
+    goE expr = do
+      let dig = rawExprDigest expr
+      seen <- gets (Set.member dig . fst)
+      if seen
+        then pure ()
+        else do
+          modify' (\(s, nms) -> (Set.insert dig s, nms))
+          case expr of
+            EOrd _ ix -> goIx ix
+            EUnOp _ _ x -> goE x
+            EBinOp _ _ x y -> goE x >> goE y
+            ECmp _ _ x y -> goE x >> goE y
+            ESelect _ c t f -> goE c >> goE t >> goE f
+            EIf _ c t f -> goE c >> goE t >> goE f
+            ELet _ _ rhs body -> goE rhs >> goE body
+            ECast _ x -> goE x
+            EIndex _ n ix -> goN n >> goIx ix
+            EReduce _ _ _ _ body -> goE body
+            EScalarPrim _ _ args -> goHExprs args
+            EAnnotate _ _ x -> goE x
+            EReadMTab _ _ _ ix -> goIx ix
+            ERunSTScalar _ (STProgram stms r) -> mapM_ goST stms >> goE r
+            EGuardedAffine _ _ ix _ body -> goIx ix >> goE body
+            _ -> pure ()
 
     goHExprs :: HExprArgs ts -> State (Set.Set Digest, Set.Set Text.Text) ()
     goHExprs HANil = pure ()

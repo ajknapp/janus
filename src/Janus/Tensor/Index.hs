@@ -617,7 +617,7 @@ evalIsoOrd env = \case
   IsoRefl _ -> id
   IsoSwap sa sb ->
     let na = sixEvalSize env sa
-        nb = sixEvalSize env sb
+        nb = max 1 (sixEvalSize env sb)
      in \idx ->
           let (ia, ib) = idx `quotRem` nb
            in ib * na + ia
@@ -638,7 +638,7 @@ evalIsoOrd env = \case
   IsoTag _ _ -> id
   IsoUntag _ _ -> id
   IsoProd f g ->
-    let nb1 = sixEvalSize env (isoSrc g)
+    let nb1 = max 1 (sixEvalSize env (isoSrc g))
         nb2 = sixEvalSize env (isoDst g)
         ef = evalIsoOrd env f
         eg = evalIsoOrd env g
@@ -669,7 +669,7 @@ evalIsoOrdE env = \case
   IsoRefl _ -> id
   IsoSwap sa sb ->
     let na = fromIntegral (sixEvalSize env sa)
-        nb = fromIntegral (sixEvalSize env sb)
+        nb = fromIntegral (max 1 (sixEvalSize env sb))
      in \idx ->
           let ia = idx `quotient` nb
               ib = idx `remainder` nb
@@ -692,7 +692,7 @@ evalIsoOrdE env = \case
   IsoTag _ _ -> id
   IsoUntag _ _ -> id
   IsoProd f g ->
-    let nb1 = fromIntegral (sixEvalSize env (isoSrc g))
+    let nb1 = fromIntegral (max 1 (sixEvalSize env (isoSrc g)))
         nb2 = fromIntegral (sixEvalSize env (isoDst g))
         ef = evalIsoOrdE env f
         eg = evalIsoOrdE env g
@@ -720,7 +720,7 @@ evalPrismForwardOrd env = \case
     let n = sixEvalSize env sa
      in \idx -> idx * n + idx
   PrismProd f g ->
-    let nb1 = sixEvalSize env (prismSrc g)
+    let nb1 = max 1 (sixEvalSize env (prismSrc g))
         nb2 = sixEvalSize env (prismDst g)
         ef = evalPrismForwardOrd env f
         eg = evalPrismForwardOrd env g
@@ -750,7 +750,7 @@ evalPrismForwardOrdE env = \case
     let n = fromIntegral (sixEvalSize env sa)
      in \idx -> idx * n + idx
   PrismProd f g ->
-    let nb1 = fromIntegral (sixEvalSize env (prismSrc g))
+    let nb1 = fromIntegral (max 1 (sixEvalSize env (prismSrc g)))
         nb2 = fromIntegral (sixEvalSize env (prismDst g))
         ef = evalPrismForwardOrdE env f
         eg = evalPrismForwardOrdE env g
@@ -786,12 +786,13 @@ evalPrismBackwardOrd env = \case
            in if i >= 0 && i < n then Just i else Nothing
   PrismDiag sa ->
     let n = sixEvalSize env sa
+        nDiv = max 1 n
      in \j ->
-          let (r, c) = j `quotRem` n
+          let (r, c) = j `quotRem` nDiv
            in if r == c && r >= 0 && r < n then Just r else Nothing
   PrismProd f g ->
     let nb1 = sixEvalSize env (prismSrc g)
-        nb2 = sixEvalSize env (prismDst g)
+        nb2 = max 1 (sixEvalSize env (prismDst g))
         ef = evalPrismBackwardOrd env f
         eg = evalPrismBackwardOrd env g
      in \j -> do
@@ -849,14 +850,15 @@ evalPrismBackwardOrdE env = \case
            in (ok, ifThenElse ok i 0)
   PrismDiag sa ->
     let n = fromIntegral (sixEvalSize env sa)
+        nDiv = fromIntegral (max 1 (sixEvalSize env sa))
      in \j ->
-          let r = j `quotient` n
-              c = j `remainder` n
+          let r = j `quotient` nDiv
+              c = j `remainder` nDiv
               ok = (r `eq` c) `land` (r `ge` 0) `land` (r `lt` n)
            in (ok, ifThenElse ok r 0)
   PrismProd f g ->
     let nb1 = fromIntegral (sixEvalSize env (prismSrc g))
-        nb2 = fromIntegral (sixEvalSize env (prismDst g))
+        nb2 = fromIntegral (max 1 (sixEvalSize env (prismDst g)))
         ef = evalPrismBackwardOrdE env f
         eg = evalPrismBackwardOrdE env g
      in \j ->
@@ -877,14 +879,14 @@ evalAffineForwardOrd :: DimEnv -> IxAffine i j -> Int -> (Bool, Int)
 evalAffineForwardOrd env = \case
   AffineBroadcast _ -> const (True, 0)
   AffineWindow1D _ sk sinp st dil pad ->
-    let nk = sixEvalSize env sk
+    let nk = max 1 (sixEvalSize env sk)
         nin = sixEvalSize env sinp
      in \idx ->
           let (io, ik) = idx `quotRem` nk
               pos = io * st + ik * dil - pad
            in if pos >= 0 && pos < nin then (True, pos) else (False, 0)
   AffineProd f g ->
-    let nb1 = sixEvalSize env (affineSrc g)
+    let nb1 = max 1 (sixEvalSize env (affineSrc g))
         nb2 = sixEvalSize env (affineDst g)
         ef = evalAffineForwardOrd env f
         eg = evalAffineForwardOrd env g
@@ -909,7 +911,7 @@ evalAffineForwardOrdE ::
 evalAffineForwardOrdE env = \case
   AffineBroadcast _ -> const (true, 0)
   AffineWindow1D _ sk sinp st dil pad ->
-    let nk = fromIntegral (sixEvalSize env sk)
+    let nk = fromIntegral (max 1 (sixEvalSize env sk))
         nin = fromIntegral (sixEvalSize env sinp)
         stE = fromIntegral st
         dilE = fromIntegral dil
@@ -921,7 +923,7 @@ evalAffineForwardOrdE env = \case
               ok = (pos `ge` 0) `land` (pos `lt` nin)
            in (ok, ifThenElse ok pos 0)
   AffineProd f g ->
-    let nb1 = fromIntegral (sixEvalSize env (affineSrc g))
+    let nb1 = fromIntegral (max 1 (sixEvalSize env (affineSrc g)))
         nb2 = fromIntegral (sixEvalSize env (affineDst g))
         ef = evalAffineForwardOrdE env f
         eg = evalAffineForwardOrdE env g

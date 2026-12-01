@@ -78,8 +78,10 @@ module Janus.Tensor.AD.Types
   )
 where
 
+import Control.Monad.State.Strict (State, execState, gets, modify')
 import Data.Functor.Identity (Identity (..))
 import Data.Int (Int64)
+import qualified Data.Set as Set
 import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (eqT)
 import Janus.Expression.SpecialMath (ExpSpecialMath (..))
@@ -98,6 +100,7 @@ import Janus.Tensor.DSL
     select,
     tetragammaT,
     trigammaT,
+    truncT,
     (.<),
     (.<=),
     (.==),
@@ -106,6 +109,7 @@ import Janus.Tensor.DSL
 import Janus.Tensor.IR
   ( AccumProgram (..),
     AccumStmt (..),
+    Digest,
     Expr (..),
     HExprArgs (..),
     IxExpr (..),
@@ -125,6 +129,7 @@ import Janus.Tensor.IR
     mkFor,
     mkIndex,
     mkLit,
+    rawExprDigest,
     rawNodeShape,
   )
 import Janus.Tensor.Index (IxSet (..), SIx (..))
@@ -368,6 +373,10 @@ unOpDeriv1 op x = case op of
   URsqrt ->
     let r = rsqrtT x
      in negate 0.5 * r * r * r
+  UFloor -> 0
+  UCeil -> 0
+  UTrunc -> 0
+  URound -> 0
   UNot -> error "unOpDeriv1: UNot is not differentiable"
 
 -- | Second derivative @f''(x)@ for any 'ScalarUnOp' at staged primal @x@
@@ -431,6 +440,10 @@ unOpDeriv2 op x = case op of
     let r = rsqrtT x
         r2 = r * r
      in 0.75 * r2 * r2 * r
+  UFloor -> 0
+  UCeil -> 0
+  UTrunc -> 0
+  URound -> 0
   UNot -> error "unOpDeriv2: UNot is not differentiable"
 
 -- | First partial derivatives @(df/dx, df/dy)@ for any 'ScalarBinOp'.
@@ -450,6 +463,7 @@ binOpDeriv1 op x y = case op of
     let dx = select ((x .== 0) .|| (y .== 0)) 0 (y * (x ** (y - 1)))
         dy = select (x .<= 0) 0 ((x ** y) * log (select (x .<= 0) 1 x))
      in (dx, dy)
+  BFMod -> (1, negate (truncT (x / y)))
   BQuot -> (0, 0)
   BRem -> (0, 0)
   BAnd -> error "binOpDeriv1: BAnd is not differentiable"
@@ -475,6 +489,7 @@ binOpDeriv2 op x y = case op of
         dxy = select (x .<= 0) 0 ((safeX ** (y - 1)) * (1 + y * lx))
         dyy = select (x .<= 0) 0 ((safeX ** y) * lx * lx)
      in (dxx, dxy, dyy)
+  BFMod -> (0, 0, 0)
   BQuot -> (0, 0, 0)
   BRem -> (0, 0, 0)
   BAnd -> error "binOpDeriv2: BAnd is not differentiable"
@@ -770,75 +785,93 @@ scaleRawNode s a
        in mkFor sh v (mkBinOp BMul s (mkIndex a (IxVar v sh)))
 
 maxVarInIx :: IxExpr i -> Int
-maxVarInIx = \case
-  IxVar v _ -> v
-  IxConst {} -> -1
-  IxPair a b -> max (maxVarInIx a) (maxVarInIx b)
-  IxFst a -> maxVarInIx a
-  IxSnd a -> maxVarInIx a
-  IxInL _ a -> maxVarInIx a
-  IxInR _ a -> maxVarInIx a
-  IxTagE _ a -> maxVarInIx a
-  IxUntagE a -> maxVarInIx a
-  IxApplyIso _ a -> maxVarInIx a
-  IxApplyPrism _ a -> maxVarInIx a
-  IxFromOrd _ e -> maxVarInExpr e
+maxVarInIx ix = snd (execState (goIx ix) (Set.empty, -1))
 
 maxVarInExpr :: RawExpr a -> Int
-maxVarInExpr = \case
-  ELit {} -> -1
-  EScalarVar _ v _ -> v
-  EOrd _ ix -> maxVarInIx ix
-  EShapeSize {} -> -1
-  EUnOp _ _ x -> maxVarInExpr x
-  EBinOp _ _ x y -> max (maxVarInExpr x) (maxVarInExpr y)
-  ECmp _ _ x y -> max (maxVarInExpr x) (maxVarInExpr y)
-  ESelect _ c t f -> max (maxVarInExpr c) (max (maxVarInExpr t) (maxVarInExpr f))
-  ECast _ x -> maxVarInExpr x
-  EIndex _ _ ix -> maxVarInIx ix
-  EReduce _ _ _ v body -> max v (maxVarInExpr body)
-  EScalarPrim _ _ args -> maxVarHExpr args
-  EAnnotate _ _ x -> maxVarInExpr x
-  EReadSTRef {} -> -1
-  EReadMTab _ _ _ ix -> maxVarInIx ix
-  ERunSTScalar _ (STProgram stms r) ->
-    foldl' (\acc s -> max acc (maxVarSTStmt s)) (maxVarInExpr r) stms
-  EGuardedAffine _ _ ix dv body -> max dv (max (maxVarInIx ix) (maxVarInExpr body))
+maxVarInExpr expr = snd (execState (goExpr expr) (Set.empty, -1))
+
+bumpMV :: Int -> State (Set.Set Digest, Int) ()
+bumpMV v = modify' (\(s, m) -> if v > m then (s, v) else (s, m))
+
+goIx :: IxExpr i -> State (Set.Set Digest, Int) ()
+goIx = \case
+  IxVar v _ -> bumpMV v
+  IxConst {} -> pure ()
+  IxPair a b -> goIx a >> goIx b
+  IxFst a -> goIx a
+  IxSnd a -> goIx a
+  IxInL _ a -> goIx a
+  IxInR _ a -> goIx a
+  IxTagE _ a -> goIx a
+  IxUntagE a -> goIx a
+  IxApplyIso _ a -> goIx a
+  IxApplyPrism _ a -> goIx a
+  IxFromOrd _ e -> goExpr e
+
+goExpr :: RawExpr a -> State (Set.Set Digest, Int) ()
+goExpr expr = do
+  let d = rawExprDigest expr
+  seen <- gets (Set.member d . fst)
+  if seen
+    then pure ()
+    else do
+      modify' (\(s, m) -> (Set.insert d s, m))
+      case expr of
+        ELit {} -> pure ()
+        EScalarVar _ v _ -> bumpMV v
+        EOrd _ ix -> goIx ix
+        EShapeSize {} -> pure ()
+        EUnOp _ _ x -> goExpr x
+        EBinOp _ _ x y -> goExpr x >> goExpr y
+        ECmp _ _ x y -> goExpr x >> goExpr y
+        ESelect _ c t f -> goExpr c >> goExpr t >> goExpr f
+        EIf _ c t f -> goExpr c >> goExpr t >> goExpr f
+        ELet _ v rhs body -> bumpMV v >> goExpr rhs >> goExpr body
+        ECast _ x -> goExpr x
+        EIndex _ _ ix -> goIx ix
+        EReduce _ _ _ v body -> bumpMV v >> goExpr body
+        EScalarPrim _ _ args -> goHExpr args
+        EAnnotate _ _ x -> goExpr x
+        EReadSTRef {} -> pure ()
+        EReadMTab _ _ _ ix -> goIx ix
+        ERunSTScalar _ (STProgram stms r) -> mapM_ goST stms >> goExpr r
+        EGuardedAffine _ _ ix dv body -> bumpMV dv >> goIx ix >> goExpr body
   where
-    maxVarHExpr :: HExprArgs ts -> Int
-    maxVarHExpr HANil = -1
-    maxVarHExpr (HACons e rest) = max (maxVarInExpr e) (maxVarHExpr rest)
+    goHExpr :: HExprArgs ts -> State (Set.Set Digest, Int) ()
+    goHExpr HANil = pure ()
+    goHExpr (HACons e rest) = goExpr e >> goHExpr rest
 
-maxVarSTStmt :: STStmt -> Int
-maxVarSTStmt = \case
-  STNewRef _ e -> maxVarInExpr e
-  STWriteRef _ e -> maxVarInExpr e
-  STNewMTab _ _ _ -> -1
-  STWriteMTab _ _ ix e -> max (maxVarInIx ix) (maxVarInExpr e)
-  STFor _ v body -> foldl' (\acc s -> max acc (maxVarSTStmt s)) v body
-  STWhile c body -> foldl' (\acc s -> max acc (maxVarSTStmt s)) (maxVarInExpr c) body
-  STWhen c body -> foldl' (\acc s -> max acc (maxVarSTStmt s)) (maxVarInExpr c) body
+goST :: STStmt -> State (Set.Set Digest, Int) ()
+goST = \case
+  STNewRef _ e -> goExpr e
+  STWriteRef _ e -> goExpr e
+  STNewMTab {} -> pure ()
+  STWriteMTab _ _ ix e -> goIx ix >> goExpr e
+  STFor _ v body -> bumpMV v >> mapM_ goST body
+  STWhile c body -> goExpr c >> mapM_ goST body
+  STWhen c body -> goExpr c >> mapM_ goST body
 
-maxVarAccumStmt :: AccumStmt i a -> Int
-maxVarAccumStmt = \case
-  AccumWrite ix e -> max (maxVarInIx ix) (maxVarInExpr e)
-  AccumParFor _ v body -> foldl' (\acc s -> max acc (maxVarAccumStmt s)) v body
-  AccumWhen c body -> foldl' (\acc s -> max acc (maxVarAccumStmt s)) (maxVarInExpr c) body
+goAcc :: AccumStmt i a -> State (Set.Set Digest, Int) ()
+goAcc = \case
+  AccumWrite ix e -> goIx ix >> goExpr e
+  AccumParFor _ v body -> bumpMV v >> mapM_ goAcc body
+  AccumWhen c body -> goExpr c >> mapM_ goAcc body
 
 maxVarInNode :: RawNode i a -> Int
-maxVarInNode = \case
-  NInput {} -> -1
-  NFor _ _ v body -> max v (maxVarInExpr body)
-  NReindex {} -> -1
-  NScatter _ _ _ _ v ix e -> max v (max (maxVarInIx ix) (maxVarInExpr e))
-  NRunAccum _ _ _ (AccumProgram stms) -> foldl' (\acc s -> max acc (maxVarAccumStmt s)) (-1) stms
-  NRunST _ _ (STProgram stms _) -> foldl' (\acc s -> max acc (maxVarSTStmt s)) (-1) stms
-  NScan _ _ initE _ cv xv stepE ->
-    maximum [cv, xv, maxVarInExpr initE, maxVarInExpr stepE]
-  NAssocScan {} -> -1
-  NContract {} -> -1
-  NKernelPrim {} -> -1
-  NAnnotate _ _ inner -> maxVarInNode inner
+maxVarInNode node = snd (execState (goN node) (Set.empty, -1))
+  where
+    goN = \case
+      NInput {} -> pure ()
+      NFor _ _ v body -> bumpMV v >> goExpr body
+      NReindex {} -> pure ()
+      NScatter _ _ _ _ v ix e -> bumpMV v >> goIx ix >> goExpr e
+      NRunAccum _ _ _ (AccumProgram stms) -> mapM_ goAcc stms
+      NRunST _ _ (STProgram stms _) -> mapM_ goST stms
+      NScan _ _ initE _ cv xv stepE -> bumpMV cv >> bumpMV xv >> goExpr initE >> goExpr stepE
+      NAssocScan {} -> pure ()
+      NContract {} -> pure ()
+      NKernelPrim {} -> pure ()
+      NAnnotate _ _ inner -> goN inner
 
 rawExprToExpr :: RawExpr a -> Expr a
 rawExprToExpr = liftRawExpr

@@ -30,8 +30,6 @@ import Janus.Examples.Common.CLI
     runTensorWith,
   )
 import Janus.Examples.Common.Image (writePNGGray)
-import Janus.Examples.Common.PRNG (randUniform01)
-import Janus.Examples.Common.Tensor (tabFromList)
 import Janus.Tensor
   ( Expr,
     IxKind (..),
@@ -45,10 +43,11 @@ import Janus.Tensor
     ixOrd,
     ixPair,
     ixSnd,
-    letTab,
     lit,
+    randUniform01,
     remT,
     select,
+    tabFromList,
     (!),
     (.>),
   )
@@ -82,9 +81,8 @@ validateConfig cfg =
 -- | Normalized @4x4@ Bayer ordered-dither threshold matrix.
 bayerMatrix :: Tab ('IxProd ('IxFin 4) ('IxFin 4)) (Expr Double)
 bayerMatrix =
-  letTab $
-    tabFromList $
-      map (\v -> lit (v / 17.0)) [1, 9, 3, 11, 13, 5, 15, 7, 4, 12, 2, 10, 16, 8, 14, 6]
+  tabFromList $
+    map (\v -> lit (v / 17.0)) [1, 9, 3, 11, 13, 5, 15, 7, 4, 12, 2, 10, 16, 8, 14, 6]
 
 -- | Diagonal gradient @img[i, j] = (i + j) / (H + W)@.
 gradientImage :: Expr Double -> Expr Double -> Tab ('IxProd ('IxDyn "H") ('IxDyn "W")) (Expr Double)
@@ -110,11 +108,10 @@ ditherOrdered ::
   Tab ('IxProd ('IxDyn "H") ('IxDyn "W")) (Expr Double) ->
   Tab ('IxProd ('IxDyn "H") ('IxDyn "W")) (Expr Double)
 ditherOrdered img =
-  let bMat = letTab bayerMatrix
-   in forIx $ \p ->
-        let r = ixFromOrd (remT (ixOrd (ixFst p)) 4)
-            c = ixFromOrd (remT (ixOrd (ixSnd p)) 4)
-         in select ((img ! p) .> (bMat ! ixPair r c)) 1.0 0.0
+  forIx $ \p ->
+    let r = ixFromOrd (remT (ixOrd (ixFst p)) 4)
+        c = ixFromOrd (remT (ixOrd (ixSnd p)) 4)
+     in select ((img ! p) .> (bayerMatrix ! ixPair r c)) 1.0 0.0
 
 -- | Compute all four dither images on the selected backend.
 renderDithers :: CommonOpts -> DitherConfig -> IO DitherOutputs

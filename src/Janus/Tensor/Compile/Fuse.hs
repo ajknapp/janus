@@ -27,6 +27,7 @@ import qualified Data.Set as Set
 import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (eqT)
 import Janus.Tensor.Algebra (TensorScalar)
+import Janus.Tensor.Compile.CSE (cseRawNode)
 import Janus.Tensor.Contract.Recognize (recognizeContractions)
 import Janus.Tensor.IR
   ( AccumProgram (..),
@@ -53,7 +54,10 @@ import Janus.Tensor.IR
     mkGuardedAffine,
     mkIndex,
     mkKernelPrimNode,
+    mkIf,
+    mkLet,
     mkOrd,
+    mkReadMTab,
     mkReduce,
     mkReindex,
     mkRunAccum,
@@ -154,6 +158,8 @@ countNodeUses root =
       EBinOp _ _ x y -> goE x >> goE y
       ECmp _ _ x y -> goE x >> goE y
       ESelect _ c t f -> goE c >> goE t >> goE f
+      EIf _ c t f -> goE c >> goE t >> goE f
+      ELet _ _ rhs body -> goE rhs >> goE body
       ECast _ x -> goE x
       EIndex _ n ix -> visitChild n >> goIx ix
       EReduce _ _ _ _ body -> goE body
@@ -183,9 +189,10 @@ countNodeUses root =
 -- shared DAGs such as Kogge-Stone networks and AD graphs fuse in linear time).
 fuseNode :: (TensorScalar a) => FuseConfig -> RawNode i a -> RawNode i a
 fuseNode cfg n0 =
-  evalState (goNode n1) Map.empty
+  cseRawNode (evalState (goNode n1) Map.empty)
   where
-    n1 = if fcRecognizeContractions cfg then recognizeContractions n0 else n0
+    n0CSE = cseRawNode n0
+    n1 = if fcRecognizeContractions cfg then recognizeContractions n0CSE else n0CSE
     useCounts = countNodeUses n1
 
     isSingleUse :: RawNode j b -> Bool
@@ -272,6 +279,8 @@ fuseNode cfg n0 =
       EBinOp _ op x y -> mkBinOp op <$> goExpr x <*> goExpr y
       ECmp _ op x y -> mkCmp op <$> goExpr x <*> goExpr y
       ESelect _ c t f -> mkSelect <$> goExpr c <*> goExpr t <*> goExpr f
+      EIf _ c t f -> mkIf <$> goExpr c <*> goExpr t <*> goExpr f
+      ELet _ v rhs body -> mkLet v <$> goExpr rhs <*> goExpr body
       ECast _ x -> mkCast <$> goExpr x
       EIndex _ node ix -> do
         node' <- goNode node
@@ -294,7 +303,7 @@ fuseNode cfg n0 =
       EScalarPrim _ spec args -> mkScalarPrim spec <$> goHExprs args
       EAnnotate _ attrs e -> mkAnnotateExpr attrs <$> goExpr e
       e@(EReadSTRef {}) -> pure e
-      EReadMTab d tid s ix -> EReadMTab d tid s <$> goIx ix
+      EReadMTab _ tid s ix -> mkReadMTab tid s <$> goIx ix
       ERunSTScalar _ (STProgram stms r) -> mkRunSTScalar <$> (STProgram <$> mapM goSTStmt stms <*> goExpr r)
       EGuardedAffine _ aff ix dv body -> (\ix' b' -> mkGuardedAffine aff ix' dv b') <$> goIx ix <*> goExpr body
 
@@ -351,6 +360,15 @@ isCheapPointwise e0 = maybe False (<= 24) (cheapCost 24 e0)
         ct <- cheapCost (budget - 1 - cc) t
         cf <- cheapCost (budget - 1 - cc - ct) f
         pure (1 + cc + ct + cf)
+      EIf _ c t f -> do
+        cc <- cheapCost (budget - 1) c
+        ct <- cheapCost (budget - 1 - cc) t
+        cf <- cheapCost (budget - 1 - cc - ct) f
+        pure (2 + cc + ct + cf)
+      ELet _ _ rhs body -> do
+        cr <- cheapCost (budget - 1) rhs
+        cb <- cheapCost (budget - 1 - cr) body
+        pure (1 + cr + cb)
       ECast _ x -> (+ 1) <$> cheapCost (budget - 1) x
       EIndex {} -> Just 2
       EReduce {} -> Nothing
@@ -439,6 +457,8 @@ substIxVarM targetVar repl = go
       EBinOp _ op x y -> mkBinOp op <$> go x <*> go y
       ECmp _ op x y -> mkCmp op <$> go x <*> go y
       ESelect _ c t f -> mkSelect <$> go c <*> go t <*> go f
+      EIf _ c t f -> mkIf <$> go c <*> go t <*> go f
+      ELet _ v rhs body -> mkLet v <$> go rhs <*> go body
       ECast _ x -> mkCast <$> go x
       EIndex _ node ix -> mkIndex <$> goNode node <*> substIxVarInIxM targetVar repl ix
       EReduce _ m s v body
@@ -447,7 +467,7 @@ substIxVarM targetVar repl = go
       EScalarPrim _ spec args -> mkScalarPrim spec <$> goHExprs args
       EAnnotate _ attrs e -> mkAnnotateExpr attrs <$> go e
       e@(EReadSTRef {}) -> pure e
-      EReadMTab d tid s ix -> EReadMTab d tid s <$> substIxVarInIxM targetVar repl ix
+      EReadMTab _ tid s ix -> mkReadMTab tid s <$> substIxVarInIxM targetVar repl ix
       ERunSTScalar _ (STProgram stms r) ->
         mkRunSTScalar <$> (STProgram <$> mapM goSTStmt stms <*> go r)
       EGuardedAffine _ aff ix dv body

@@ -44,9 +44,7 @@ import Janus.Examples.Common.CLI
     mkCBuildConfig,
     runTensorWith,
   )
-import Janus.Examples.Common.PRNG (randIndex)
 import Janus.Examples.Common.Plot (PlotConfig (..), defaultPlotConfig, writeLineSVGWith, writeStringCSV)
-import Janus.Examples.Common.Tensor (liveMTab, readTRefLive, tabFromList)
 import Janus.Tensor
 import Numeric (showFFloat)
 import System.Exit (exitFailure)
@@ -193,12 +191,12 @@ mctsSearchKernel initBoard initPlayer numSims explC seed = runTensorST $ do
               writeTRef bestQR cq
               writeTRef bestMoveR (ixOrd m)
 
-  whileST (readTRefLive simR .< safeSims) $ do
+  whileSTM (pure (peekTRef simR .< safeSims)) $ do
     -- Phase 1 & 2: UCT Selection and single-child Expansion.
     writeTRef curNodeR 0
     writeTRef selDoneR falseT
     writeTRef depthR 0
-    whileST (bnot (readTRefLive selDoneR) .&& readTRefLive depthR .< 10) $ do
+    whileSTM (pure (bnot (peekTRef selDoneR) .&& peekTRef depthR .< 10)) $ do
       cur <- readTRef curNodeR
       let curIx = ixFromOrd cur
           curTerm = terms ! curIx
@@ -258,7 +256,7 @@ mctsSearchKernel initBoard initPlayer numSims explC seed = runTensorST $ do
     writeTRef rollPlayerR leafPlayer
     writeTRef rollTermR (terms ! leafIx)
     writeTRef rollStepR 0
-    whileST (readTRefLive rollTermR .== 0 .&& readTRefLive rollStepR .< 9) $ do
+    whileSTM (pure (peekTRef rollTermR .== 0 .&& peekTRef rollStepR .< 9)) $ do
       rb <- readTRef rollBoardR
       rp <- readTRef rollPlayerR
       rStep <- readTRef rollStepR
@@ -285,7 +283,7 @@ mctsSearchKernel initBoard initPlayer numSims explC seed = runTensorST $ do
     writeTRef bpNodeR leafNode
     writeTRef bpValR reward
     writeTRef bpGuardR 0
-    whileST (readTRefLive bpNodeR .>= 0 .&& readTRefLive bpGuardR .< 16) $ do
+    whileSTM (pure (peekTRef bpNodeR .>= 0 .&& peekTRef bpGuardR .< 16)) $ do
       bn <- readTRef bpNodeR
       bv <- readTRef bpValR
       let bnIx = ixFromOrd bn

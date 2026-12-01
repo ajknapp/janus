@@ -607,6 +607,15 @@ instance ExpSpecialMath ParallelDejaFu Float where
   log1pE = coerce (log1pE :: Identity Float -> Identity Float)
   expm1E = coerce (expm1E :: Identity Float -> Identity Float)
   rsqrtE = coerce (rsqrtE :: Identity Float -> Identity Float)
+  floorE = coerce (floorE :: Identity Float -> Identity Float)
+  ceilE = coerce (ceilE :: Identity Float -> Identity Float)
+  truncE = coerce (truncE :: Identity Float -> Identity Float)
+  roundE = coerce (roundE :: Identity Float -> Identity Float)
+  fmodE = coerce (fmodE :: Identity Float -> Identity Float -> Identity Float)
+  truncToInt64E = coerce (truncToInt64E :: Identity Float -> Identity Int64)
+  truncToInt32E = coerce (truncToInt32E :: Identity Float -> Identity Int32)
+  truncToWord64E = coerce (truncToWord64E :: Identity Float -> Identity Word64)
+  truncToWord32E = coerce (truncToWord32E :: Identity Float -> Identity Word32)
 
 instance ExpSpecialMath ParallelDejaFu Double where
   lgammaE = coerce (lgammaE :: Identity Double -> Identity Double)
@@ -618,6 +627,15 @@ instance ExpSpecialMath ParallelDejaFu Double where
   log1pE = coerce (log1pE :: Identity Double -> Identity Double)
   expm1E = coerce (expm1E :: Identity Double -> Identity Double)
   rsqrtE = coerce (rsqrtE :: Identity Double -> Identity Double)
+  floorE = coerce (floorE :: Identity Double -> Identity Double)
+  ceilE = coerce (ceilE :: Identity Double -> Identity Double)
+  truncE = coerce (truncE :: Identity Double -> Identity Double)
+  roundE = coerce (roundE :: Identity Double -> Identity Double)
+  fmodE = coerce (fmodE :: Identity Double -> Identity Double -> Identity Double)
+  truncToInt64E = coerce (truncToInt64E :: Identity Double -> Identity Int64)
+  truncToInt32E = coerce (truncToInt32E :: Identity Double -> Identity Int32)
+  truncToWord64E = coerce (truncToWord64E :: Identity Double -> Identity Word64)
+  truncToWord32E = coerce (truncToWord32E :: Identity Double -> Identity Word32)
 
 instance M.CmdStackArray ParallelDejaFuM ParallelDejaFu where
   withStackBytes nBytes k = do
