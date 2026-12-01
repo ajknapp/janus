@@ -68,10 +68,13 @@ import Janus.Examples.Common.Plot
     writeScatterSVGWith,
     writeStringCSV,
   )
+import qualified Janus.Examples.FactorGraph as FactorGraph
 import qualified Janus.Examples.FluidSim as FluidSim
+import qualified Janus.Examples.GraphPaths as GraphPaths
 import qualified Janus.Examples.LevenshteinDistance as Lev
 import qualified Janus.Examples.MCTS as MCTS
 import qualified Janus.Examples.MD as MD
+import qualified Janus.Examples.TensorNetwork as TensorNetwork
 import Janus.Tensor.AD (gradScalar)
 import Janus.Tensor.Compile (runTensorC, runTensorIO)
 import Janus.Tensor.DSL (castT, forIx, ixConst, ixOrd, lit, (!))
@@ -816,6 +819,69 @@ validationAndLoadingTests =
           assertBool "missing --dict must not create output dir" . not =<< doesDirectoryExist uncreatedOut
     ]
 
+semiringContractionTests :: TestTree
+semiringContractionTests =
+  testGroup
+    "Semiring Tensor Contraction Examples"
+    [ testCase "FactorGraph (LogSR, TropicalMaxSR, StandardSR, AD) matches oracle across IO, C classic, C ILP & CUDA" $
+        withTempDir "factor-graph-test" $ \dir -> do
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+          resIO <- FactorGraph.runFactorGraph (mkOpts BackendIO OptModeClassic) FactorGraph.defaultFactorGraphConfig
+          resC <- FactorGraph.runFactorGraph (mkOpts BackendC OptModeClassic) FactorGraph.defaultFactorGraphConfig
+          resILP <- FactorGraph.runFactorGraph (mkOpts BackendC OptModeILP) FactorGraph.defaultFactorGraphConfig
+          resCU <- FactorGraph.runFactorGraph (mkOpts BackendCUDA OptModeClassic) FactorGraph.defaultFactorGraphConfig
+          mapM_
+            ( \(lbl, r) -> do
+                assertBool (lbl ++ ": logZ vs oracle") (abs (FactorGraph.fgrLogZ r - FactorGraph.fgrOracleLogZ r) < 1e-11)
+                assertBool (lbl ++ ": logZ StandardSR vs LogSR") (abs (FactorGraph.fgrLogZ r - FactorGraph.fgrLogZStandard r) < 1e-11)
+                assertBool (lbl ++ ": AD vs LogSR marginals") (FactorGraph.fgrMaxAdErr r < 1e-11)
+                assertBool (lbl ++ ": LogSR vs oracle marginals") (FactorGraph.fgrMaxOracleMargErr r < 1e-11)
+                assertBool (lbl ++ ": TropicalMaxSR MAP score vs oracle") (abs (FactorGraph.fgrMapScore r - FactorGraph.fgrOracleMapScore r) < 1e-11)
+                assertBool (lbl ++ ": max-marginal consistency") (FactorGraph.fgrMaxMapConsistErr r < 1e-11)
+                assertEqual (lbl ++ ": MAP states match oracle") (FactorGraph.fgrOracleMapStates r) (FactorGraph.fgrMapStates r)
+            )
+            [("IO", resIO), ("C-Classic", resC), ("C-ILP", resILP), ("CUDA", resCU)],
+      testCase "GraphPaths (TropicalMinSR, BooleanSR, StandardSR Int64, custom WidestPathSR) matches oracles across IO, C classic, C ILP & CUDA" $
+        withTempDir "graph-paths-test" $ \dir -> do
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+              cfg = GraphPaths.GraphPathsConfig {GraphPaths.gpVertices = 10, GraphPaths.gpEdgeProb = 0.25}
+          resIO <- GraphPaths.runGraphPaths (mkOpts BackendIO OptModeClassic) cfg
+          resC <- GraphPaths.runGraphPaths (mkOpts BackendC OptModeClassic) cfg
+          resILP <- GraphPaths.runGraphPaths (mkOpts BackendC OptModeILP) cfg
+          resCU <- GraphPaths.runGraphPaths (mkOpts BackendCUDA OptModeClassic) cfg
+          mapM_
+            ( \(lbl, r) -> do
+                assertBool (lbl ++ ": TropicalMinSR APSP err") (GraphPaths.gprShortestErr r < 1e-11)
+                assertBool (lbl ++ ": custom WidestPathSR err") (GraphPaths.gprWidestErr r < 1e-11)
+                assertEqual (lbl ++ ": BooleanSR reachability vs APSP") 0 (GraphPaths.gprReachMismatch r)
+                assertEqual (lbl ++ ": BooleanSR 3-hop vs Int64 walks & TropicalMinSR 3-hop") 0 (GraphPaths.gprSupport3Mismatch r)
+                assertEqual (lbl ++ ": WidestPathSR support vs BooleanSR") 0 (GraphPaths.gprWidestReachMismatch r)
+                assertBool (lbl ++ ": non-trivial reachability") (GraphPaths.gprReachablePairs r > 10 && GraphPaths.gprReachablePairs r < 100)
+            )
+            [("IO", resIO), ("C-Classic", resC), ("C-ILP", resILP), ("CUDA", resCU)],
+      testCase "TensorNetwork (StandardSR Double/Float, Tucker, AD, Potts chain) matches baselines across IO, C classic, C ILP & CUDA" $
+        withTempDir "tensor-network-test" $ \dir -> do
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+              cfg = TensorNetwork.defaultTensorNetworkConfig {TensorNetwork.tnNumTemps = 4}
+          resIO <- TensorNetwork.runTensorNetwork (mkOpts BackendIO OptModeClassic) cfg
+          resC <- TensorNetwork.runTensorNetwork (mkOpts BackendC OptModeClassic) cfg
+          resILP <- TensorNetwork.runTensorNetwork (mkOpts BackendC OptModeILP) cfg
+          resCU <- TensorNetwork.runTensorNetwork (mkOpts BackendCUDA OptModeClassic) cfg
+          mapM_
+            ( \(lbl, r) -> do
+                assertBool (lbl ++ ": planner beats naive FLOPs") (TensorNetwork.tnrChainOptFlops r < TensorNetwork.tnrChainNaiveFlops r)
+                assertBool (lbl ++ ": chain Double parity") (TensorNetwork.tnrChainF64Err r < 1e-12)
+                assertBool (lbl ++ ": chain Float parity") (TensorNetwork.tnrChainF32Err r < 1e-5)
+                assertBool (lbl ++ ": chain AD vs FD") (TensorNetwork.tnrChainAdErr r < 1e-5)
+                assertBool (lbl ++ ": Tucker AD vs FD") (TensorNetwork.tnrTuckerAdErr r < 1e-5)
+                assertBool (lbl ++ ": Potts StandardSR vs LogSR") (TensorNetwork.tnrMaxIsingStdErr r < 1e-11)
+                assertBool
+                  (lbl ++ ": F(beta) <= E_0 for all temperatures")
+                  (all (\p -> TensorNetwork.ipFreeEnergy p <= TensorNetwork.ipGroundEnergy p + 1e-12) (TensorNetwork.tnrIsingSweep r))
+            )
+            [("IO", resIO), ("C-Classic", resC), ("C-ILP", resILP), ("CUDA", resCU)]
+    ]
+
 main :: IO ()
 main =
   defaultMain $
@@ -825,5 +891,6 @@ main =
         plotTests,
         cliTests,
         prngTests,
-        validationAndLoadingTests
+        validationAndLoadingTests,
+        semiringContractionTests
       ]

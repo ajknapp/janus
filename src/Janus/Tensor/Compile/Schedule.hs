@@ -41,7 +41,6 @@ import Janus.Tensor.Contract.Hypergraph
     ContractionTree (..),
     HyperEdge (..),
     Hypergraph (..),
-    dimProduct,
     fromContractSpec,
   )
 import Janus.Tensor.Contract.Plan (PlanConfig, planContraction)
@@ -119,26 +118,28 @@ data ScheduledPlan = ScheduledPlan
 align64 :: Int -> Int
 align64 n = if n <= 0 then 0 else ((n + 63) `div` 64) * 64
 
--- | Compute the peak internal scratch bytes needed while executing a binary
--- 'ContractionTree' (excluding the final root output, which is written into
--- the stage's own destination buffer).
+-- | Compute the exact internal scratch bytes needed by the monotonic bump
+-- allocator in 'lowerContractTreeCPU' / 'launchContractTreeCUDA' while
+-- executing a binary 'ContractionTree' (excluding the final root output, which
+-- is written into the stage's own destination buffer).
 contractInternalScratchBytes :: Hypergraph -> ContractionTree -> Int
-contractInternalScratchBytes hg = fst . go True
+contractInternalScratchBytes hg = go True
   where
+    verts = hgVerts hg
+    elemB = hgElemBytes hg
+    spanBytes ls =
+      let nOut = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 ls
+       in align64 (nOut * elemB)
     go isRoot (CLeaf eid survLs) =
       let rawLs = maybe [] heLabels (IM.lookup eid (hgEdges hg))
-          sz = align64 (ceiling (dimProduct (hgVerts hg) survLs) * hgElemBytes hg)
        in if not isRoot && rawLs /= survLs
-            then (sz, sz)
-            else (0, 0)
+            then spanBytes survLs
+            else 0
     go isRoot (CBinary m l r) =
-      let (pL, liveL) = go False l
-          (pR, liveR) = go False r
-          outB = if isRoot then 0 else align64 (ceiling (bsOutBytes m))
-          -- Inside a binary node, children intermediates live while computing this node
-          peakChildren = max pL (liveL + pR)
-          peakHere = max peakChildren (liveL + liveR + outB)
-       in (peakHere, outB)
+      let bL = go False l
+          bR = go False r
+          outB = if isRoot then 0 else spanBytes (bsOutLabels m)
+       in bL + bR + outB
 
 -- | Compute extra internal scratchpad bytes needed inside a stage (e.g. local
 -- 'MTab' buffers inside 'NRunST', or intermediate contraction tensors inside

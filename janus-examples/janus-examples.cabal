@@ -53,6 +53,9 @@ library
                       Janus.Examples.Quaternions
                       Janus.Examples.Schrodinger
                       Janus.Examples.MD
+                      Janus.Examples.FactorGraph
+                      Janus.Examples.GraphPaths
+                      Janus.Examples.TensorNetwork
     build-depends:    base ^>=4.20
                     , bytestring >=0.12 && <0.13
                     , containers >=0.7 && <0.8
@@ -160,6 +163,18 @@ executable janus-example-schrodinger
 executable janus-example-md
     import:           exe-common
     main-is:          md/Main.hs
+
+executable janus-example-factor-graph
+    import:           exe-common
+    main-is:          factor-graph/Main.hs
+
+executable janus-example-graph-paths
+    import:           exe-common
+    main-is:          graph-paths/Main.hs
+
+executable janus-example-tensor-network
+    import:           exe-common
+    main-is:          tensor-network/Main.hs
 
 test-suite janus-examples-test
     import:           warnings

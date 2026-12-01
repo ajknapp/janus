@@ -87,3 +87,11 @@ Every `janus-example-<slug>` executable supports:
 | 21 | `quaternions.dx` | `janus-example-quaternions` | `Janus.Examples.Quaternions` | M5 | Implemented |
 | 22 | `schrodinger.dx` | `janus-example-schrodinger` | `Janus.Examples.Schrodinger` | M5 | Implemented |
 | 23 | `md.dx` | `janus-example-md` | `Janus.Examples.MD` | M5 | Implemented |
+
+## Semiring Tensor Contraction Examples
+
+| # | Semirings Exercised | Executable | Library Module | Description |
+|---|---|---|---|---|
+| 24 | `LogSR`, `TropicalMaxSR`, `StandardSR` (+ AD) | `janus-example-factor-graph` | `Janus.Examples.FactorGraph` | Bayesian factor-graph marginalization (`log Z`, AD vs open-axis marginals) & Viterbi MAP decoding |
+| 25 | `TropicalMinSR`, `BooleanSR`, `StandardSR @Int64`, custom `WidestPathSR` | `janus-example-graph-paths` | `Janus.Examples.GraphPaths` | All-pairs shortest paths, reachability masks, 3-hop walk counting, and custom `(max, min)` widest-path routing |
+| 26 | `StandardSR` (`Double` & `Float`), `LogSR`, `TropicalMaxSR` (+ AD) | `janus-example-tensor-network` | `Janus.Examples.TensorNetwork` | Optimal N-ary matrix-chain & 3D Tucker contractions, planner diagnostics, AD, and 1D Potts transfer matrices |
