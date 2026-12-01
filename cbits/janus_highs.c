@@ -28,6 +28,9 @@ int32_t janus_highs_solve_mip(
     const int32_t *a_index,
     const double *a_value,
     const int32_t *integrality,
+    int32_t num_init_sol,
+    const int32_t *init_sol_idx,
+    const double *init_sol_val,
     double time_limit_sec,
     double mip_rel_gap,
     int32_t num_threads,
@@ -146,6 +149,20 @@ int32_t janus_highs_solve_mip(
 
   if (pass_status == kHighsStatusError) {
     goto cleanup_done;
+  }
+
+  /* Optional sparse primal warm-start so HiGHS immediately starts with a valid
+   * incumbent (never returning no-solution on time limit) and focuses search on
+   * improving upon classic vertical fusion. */
+  if (has_integer && num_init_sol > 0 && init_sol_idx != NULL && init_sol_val != NULL) {
+    HighsInt *h_init_idx = (HighsInt *)malloc((size_t)num_init_sol * sizeof(HighsInt));
+    if (h_init_idx != NULL) {
+      for (int32_t i = 0; i < num_init_sol; ++i) {
+        h_init_idx[i] = (HighsInt)init_sol_idx[i];
+      }
+      Highs_setSparseSolution(highs, (HighsInt)num_init_sol, h_init_idx, init_sol_val);
+      free(h_init_idx);
+    }
   }
 
   HighsInt run_status = Highs_run(highs);

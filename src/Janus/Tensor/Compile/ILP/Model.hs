@@ -83,14 +83,14 @@ import Janus.Tensor.Compile.ILP.Solver
     VarId,
     addBinaryVar,
     addContVar,
-    addIntVar,
     addObjCoeff,
     addRowGe,
     addRowLe,
     runMILPBuilderWith,
+    setVarHint,
     solveMILP,
     varBool,
-    varInt,
+    varValue,
   )
 import Janus.Tensor.Compile.Schedule (stageExtraBytes)
 import Janus.Tensor.Contract.Hypergraph
@@ -704,29 +704,45 @@ anchorsCanCoexist AnchorScanSeq AnchorScanSeq = True
 anchorsCanCoexist AnchorScatter AnchorScatter = True
 anchorsCanCoexist _ _ = False
 
--- | Compute upper bound on element evaluations @e_u^max@ via reverse topological pass
--- so Big-M constants in @evals_uv >= alpha_uv * e_v - M_uv * (1 - r_uv)@ are tight!
-computeMaxEvals :: FusionGraph -> IM.IntMap Double
-computeMaxEvals fg =
+-- | Compute tight upper bounds on relative element evaluation multiplicity
+-- @mul_u^max = e_u^max / |D_u|@ via reverse topological pass, combining graph
+-- fanout with the economic break-even cap (any solution recomputing a node far
+-- beyond the cost of materializing + reading + launching it is strictly
+-- dominated). This keeps Big-M constants in @mulEdge_uv >= relMult_uv * mul_v - M_uv * (1 - r_uv)@
+-- small and LP relaxations tight even on deep FFT butterfly / MLP chains.
+computeMaxMuls ::
+  (FGEdge -> Bool) ->
+  (FGNode -> Double) ->
+  (FGNode -> Double) ->
+  FusionGraph ->
+  IM.IntMap Double
+computeMaxMuls canInlEdge compCostOf matBoundOf fg =
   let nodes = IM.elems (fgNodes fg)
       outAdj =
         foldl'
           (\m e -> IM.insertWith (++) (fgeSrc e) [e] m)
           IM.empty
           (fgEdges fg)
+      domSz nid = fromIntegral (max 1 (fgnNumElems (fgNodes fg IM.! nid))) :: Double
       -- Reverse topological order (largest node ID = root first)
       revIds = reverse (map fgnId nodes)
       step acc nid =
         let n = fgNodes fg IM.! nid
-            base = fromIntegral (max 1 (fgnNumElems n)) :: Double
+            srcSz = domSz nid
             fromConsumers =
               sum
-                [ fgeMult e * IM.findWithDefault 1.0 (fgeDst e) acc
+                [ let dstSz = domSz (fgeDst e)
+                      relMult = fgeMult e * (dstSz / srcSz)
+                   in relMult * IM.findWithDefault 1.0 (fgeDst e) acc
                   | e <- IM.findWithDefault [] nid outAdj,
-                    fgeCanInline e
+                    canInlEdge e
                 ]
-            -- Cap Big-M to keep HiGHS numerically crisp even on deep stencil chains
-            bound = min 1.0e12 (base + fromConsumers)
+            cc = compCostOf n
+            econCap =
+              if cc > 0.0
+                then max 16.0 (1.0 + 4.0 * (matBoundOf n / cc))
+                else 1.0e4
+            bound = min econCap (min 1.0e4 (1.0 + fromConsumers))
          in IM.insert nid bound acc
    in foldl' step IM.empty revIds
 
@@ -739,17 +755,42 @@ buildPhase1MILP cfg fg = do
   let cm = p1CostModel cfg
       nodes = IM.elems (fgNodes fg)
       nNodes = length nodes
-      bigM = fromIntegral (max 2 (nNodes + 1)) :: Double
       edges = fgEdges fg
       edgeMap = Map.fromList [((fgeSrc e, fgeDst e), e) | e <- edges]
-      maxEvals = computeMaxEvals fg
       rootIds = fgRootIds fg
+      domSzOf n = fromIntegral (max 1 (fgnNumElems n)) :: Double
 
-      -- Cost scale: normalize seconds to microseconds (1e6) so MILP coefficients
-      -- sit cleanly in [1e-3, 1e6] for optimal HiGHS numerical conditioning!
-      timeScale = 1.0e6 :: Double
-      compCostPerElem n =
-        timeScale * (fgnComputeCost n / max 1.0 (icPeakFlops cm))
+      -- Tight upper bound on cluster rank pi_u: longest DAG path + number of
+      -- anchor/effectful nodes (which can add extra ordering edges), capped at nNodes.
+      -- Much tighter than nNodes + 1 on wide/branching graphs (NN.step, Sch.strang).
+      inAdjAll =
+        foldl'
+          (\m e -> IM.insertWith (++) (fgeDst e) [fgeSrc e] m)
+          IM.empty
+          edges
+      dagDepth =
+        let step acc nid =
+              let d =
+                    case IM.findWithDefault [] nid inAdjAll of
+                      [] -> 0 :: Int
+                      ps -> 1 + maximum [IM.findWithDefault 0 p acc | p <- ps]
+               in IM.insert nid d acc
+            depths = foldl' step IM.empty (map fgnId nodes)
+         in if IM.null depths then 1 else maximum (IM.elems depths)
+      nExtraOrder =
+        length
+          [ ()
+            | n <- nodes,
+              nodeAnchorClass (p1TargetCUDA cfg) n /= AnchorNone || fgnIsEffectful n
+          ]
+      maxRank = max 1 (min nNodes (dagDepth + nExtraOrder))
+      bigM = fromIntegral (max 2 (maxRank + 1)) :: Double
+
+      -- Cost scale: 10-nanosecond units (1e8) so small graphs have costs >= 3e-4
+      -- and large graphs stay <= 2e5 (zero HiGHS small/large cost warnings).
+      timeScale = 1.0e8 :: Double
+      compCostTotal n =
+        timeScale * domSzOf n * (fgnComputeCost n / max 1.0 (icPeakFlops cm))
       writeCostOf n =
         if fgnKind n == NKInput || IS.member (fgnId n) rootIds
           then 0.0
@@ -765,48 +806,120 @@ buildPhase1MILP cfg fg = do
                   (fromIntegral (fgnNumElems dstN) * mult)
          in timeScale * icReadWeight cm * (effBytes / max 1.0 (icMemBandwidth cm))
       launchCost = timeScale * icLaunchLatency cm
-      strideCostPerElem sp = timeScale * icStridedGatherPenalty cm * sp
+      outAdjAll =
+        foldl'
+          (\m e -> IM.insertWith (++) (fgeSrc e) [e] m)
+          IM.empty
+          edges
+      matBoundOf n =
+        writeCostOf n
+          + 2.0 * launchCost
+          + sum
+            [ readCostOf n (fgNodes fg IM.! fgeDst e) (fgeMult e)
+              | e <- IM.findWithDefault [] (fgnId n) outAdjAll
+            ]
+      -- Extra per-multiplicity inlining cost: strided gather penalty plus CPU
+      -- parallelism-loss penalty when inlining a large parallelizable loop
+      -- (>= 256 elems) into a tiny serial consumer (< 256 elems).
+      inlineEdgeUnitCost srcN dstN sp =
+        let strideC = timeScale * domSzOf srcN * icStridedGatherPenalty cm * sp
+            parLossC =
+              if not (p1TargetCUDA cfg) && fgnNumElems srcN >= 256 && fgnNumElems dstN < 256
+                then 3.0 * compCostTotal srcN
+                else 0.0
+         in strideC + parLossC
+      relEdgeMult e =
+        let srcSz = domSzOf (fgNodes fg IM.! fgeSrc e)
+            dstSz = domSzOf (fgNodes fg IM.! fgeDst e)
+         in fgeMult e * (dstSz / srcSz)
+      -- Minimum possible relative multiplicity if node v is live (<= 1.0 for sliced nodes).
+      minMuls =
+        let revIds = reverse (map fgnId nodes)
+            step acc nid =
+              let n = fgNodes fg IM.! nid
+                  val =
+                    if IS.member nid rootIds || not (fgnInlinable n)
+                      then 1.0
+                      else
+                        let outs =
+                              [ relEdgeMult e * IM.findWithDefault 1.0 (fgeDst e) acc
+                                | e <- IM.findWithDefault [] nid outAdjAll,
+                                  fgeCanInline e
+                              ]
+                         in if null outs then 1.0 else min 1.0 (minimum outs)
+               in IM.insert nid val acc
+         in foldl' step IM.empty revIds
+      -- Prune strictly dominated inlining edges where even minimal recomputation
+      -- alone exceeds 2.5x the full cost of materializing + reading + launching srcN.
+      -- Eliminates huge Big-M rows on broadcast/reduction edges (e.g. relMult=8193).
+      minInlineEdgeCost e =
+        let srcN = fgNodes fg IM.! fgeSrc e
+            dstN = fgNodes fg IM.! fgeDst e
+            rm = relEdgeMult e
+            cc = compCostTotal srcN
+            unitInl = cc + inlineEdgeUnitCost srcN dstN (fgeStridePenalty e)
+         in rm * IM.findWithDefault 1.0 (fgeDst e) minMuls * unitInl
+      effCanInline e
+        | not (fgeCanInline e) = False
+        | otherwise =
+            let srcN = fgNodes fg IM.! fgeSrc e
+                dstN = fgNodes fg IM.! fgeDst e
+                rm = relEdgeMult e
+                cc = compCostTotal srcN
+                minInlCost = minInlineEdgeCost e
+                maxMatCost = cc + writeCostOf srcN + launchCost + readCostOf srcN dstN (fgeMult e)
+             in not (rm > 1.5 && cc > 0.0 && minInlCost > 2.5 * maxMatCost)
+      maxMuls = computeMaxMuls effCanInline compCostTotal matBoundOf fg
 
-  -- 1. Allocate per-node variables (m_u, exec_u, pi_u, tau_u, e_u)
+  -- 1. Allocate per-node variables (m_u, exec_u, pi_u, tau_u, mul_u).
+  --    Only m_u (when not fixed) is binary; exec_u, pi_u, tau_u, mul_u are
+  --    continuous (exec_u is forced to {0, 1} by integrality of m/x/h and
+  --    positive marginal cost, and continuous pi_u suffices for DAG acyclicity).
   mMap <- fmap IM.fromList $ forM_nodes nodes $ \n -> do
     let nid = fgnId n
-    v <- addBinaryVar (writeCostOf n)
-    when (fgnKind n == NKInput || IS.member nid rootIds) $
-      addRowEq1 v 1.0
-    when (fgnKind n == NKKernelPrim || fgnKind n == NKRunAccum || fgnKind n == NKScatter) $
-      addRowEq1 v 1.0
+        forcedManifest =
+          fgnKind n == NKInput
+            || IS.member nid rootIds
+            || fgnKind n == NKKernelPrim
+            || fgnKind n == NKRunAccum
+            || fgnKind n == NKScatter
+    v <-
+      if forcedManifest
+        then addContVar 1.0 1.0 (writeCostOf n)
+        else addBinaryVar (writeCostOf n)
     pure (nid, v)
 
   execMap <- fmap IM.fromList $ forM_nodes nodes $ \n -> do
     let nid = fgnId n
-    v <- addBinaryVar 0.0
-    -- Non-inlinable nodes and outputs must execute as cluster nodes (inputs do not launch a loop)
-    if fgnKind n == NKInput
-      then addRowEq1 v 0.0
-      else
-        when (not (fgnInlinable n) || IS.member nid rootIds) $
-          addRowEq1 v 1.0
+    v <-
+      if fgnKind n == NKInput
+        then addContVar 0.0 0.0 0.0
+        else
+          if not (fgnInlinable n) || IS.member nid rootIds
+            then addContVar 1.0 1.0 0.0
+            else addContVar 0.0 1.0 0.0
     pure (nid, v)
 
   piMap <- fmap IM.fromList $ forM_nodes nodes $ \n -> do
     let nid = fgnId n
-    v <- addIntVar 0.0 (fromIntegral (max 1 nNodes)) 0.0
-    when (fgnKind n == NKInput) $
-      addRowEq1 v 0.0
+    v <-
+      if fgnKind n == NKInput
+        then addContVar 0.0 0.0 0.0
+        else addContVar 0.0 (fromIntegral maxRank) 0.0
     pure (nid, v)
 
   tauMap <- fmap IM.fromList $ forM_nodes nodes $ \n -> do
     let nid = fgnId n
-    v <- addContVar 0.0 (fromIntegral (max 1 (nNodes + 1))) 0.0
+    v <- addContVar 0.0 (fromIntegral (maxRank + 1)) 0.0
     pure (nid, v)
 
   evalMap <- fmap IM.fromList $ forM_nodes nodes $ \n -> do
     let nid = fgnId n
-        hiE = IM.findWithDefault 1.0e9 nid maxEvals
-    v <- addContVar 0.0 hiE (compCostPerElem n)
+        hiM = IM.findWithDefault 1.0e4 nid maxMuls
+    v <- addContVar 0.0 hiM (compCostTotal n)
     pure (nid, v)
 
-  -- 2. Allocate per-edge variables (x_uv, r_uv, evals_uv)
+  -- 2. Allocate per-edge variables (x_uv, r_uv, mulEdge_uv)
   xPairs <-
     sequence
       [ do
@@ -823,7 +936,7 @@ buildPhase1MILP cfg fg = do
           v <- addBinaryVar 0.0
           pure ((fgeSrc e, fgeDst e), v)
         | e <- edges,
-          fgeCanInline e
+          effCanInline e
       ]
   let rMap = Map.fromList rPairs
 
@@ -831,16 +944,20 @@ buildPhase1MILP cfg fg = do
     sequence
       [ do
           let key = (fgeSrc e, fgeDst e)
-              hiEv = fgeMult e * IM.findWithDefault 1.0e6 (fgeDst e) maxEvals
-              strCost = strideCostPerElem (fgeStridePenalty e)
-          v <- addContVar 0.0 hiEv strCost
+              srcN = fgNodes fg IM.! fgeSrc e
+              dstN = fgNodes fg IM.! fgeDst e
+              hiEv = relEdgeMult e * IM.findWithDefault 1.0e4 (fgeDst e) maxMuls
+              unitCost = inlineEdgeUnitCost srcN dstN (fgeStridePenalty e)
+          v <- addContVar 0.0 hiEv unitCost
           pure (key, v)
         | e <- edges,
-          fgeCanInline e
+          effCanInline e
       ]
   let edgeEvalMap = Map.fromList edgeEvalPairs
 
-  -- 3. Identify compatible horizontal fusion pairs H (same domain, non-edge, compatible anchors)
+  -- 3. Identify compatible horizontal fusion pairs H (same domain, non-edge, compatible anchors).
+  --    On large domain groups (> 8 nodes), restrict horizontal fusion pairs to nearby siblings
+  --    sharing at least one common input producer so we avoid hundreds of symmetric h_uv vars.
   let domGroups =
         Map.fromListWith
           (++)
@@ -848,6 +965,11 @@ buildPhase1MILP cfg fg = do
             | n <- nodes,
               fgnKind n `elem` [NKFor, NKReindex, NKScanSeq, NKAssocScan, NKScatter, NKContract, NKRunST]
           ]
+      inProdsMap =
+        foldl'
+          (\mp e -> IM.insertWith IS.union (fgeDst e) (IS.singleton (fgeSrc e)) mp)
+          IM.empty
+          edges
       -- Compute transitive reachability so we only create h_uv for incomparable pairs!
       reachMap = computeReachability fg
       horizPairs =
@@ -855,24 +977,34 @@ buildPhase1MILP cfg fg = do
           then []
           else
             concat
-              [ take
-                  (p1MaxHorizDegree cfg * length grp)
-                  [ (u, v)
-                    | let sortedGrp = sort grp,
-                      u <- sortedGrp,
-                      v <- sortedGrp,
-                      u < v,
-                      not (Map.member (u, v) edgeMap),
-                      not (IS.member v (IM.findWithDefault IS.empty u reachMap)),
-                      let nu = fgNodes fg IM.! u
-                          nv = fgNodes fg IM.! v
-                          au = nodeAnchorClass (p1TargetCUDA cfg) nu
-                          av = nodeAnchorClass (p1TargetCUDA cfg) nv,
-                      anchorsCanCoexist au av,
-                      -- Only horizontally fuse non-singleton anchors / For / Reindex / Scan / Scatter
-                      fgnKind nu `notElem` [NKContract, NKRunST, NKAssocScan],
-                      fgnKind nv `notElem` [NKContract, NKRunST, NKAssocScan]
-                  ]
+              [ let sortedGrp = sort grp
+                    largeGrp = length sortedGrp > 8
+                    maxPerNode = if largeGrp then 4 else p1MaxHorizDegree cfg
+                 in concat
+                      [ take
+                          maxPerNode
+                          [ (u, v)
+                            | v <- sortedGrp,
+                              u < v,
+                              not (Map.member (u, v) edgeMap),
+                              not (IS.member v (IM.findWithDefault IS.empty u reachMap)),
+                              not largeGrp
+                                || not
+                                  ( IS.disjoint
+                                      (IM.findWithDefault IS.empty u inProdsMap)
+                                      (IM.findWithDefault IS.empty v inProdsMap)
+                                  ),
+                              let nu = fgNodes fg IM.! u
+                                  nv = fgNodes fg IM.! v
+                                  au = nodeAnchorClass (p1TargetCUDA cfg) nu
+                                  av = nodeAnchorClass (p1TargetCUDA cfg) nv,
+                              anchorsCanCoexist au av,
+                              -- Only horizontally fuse non-singleton anchors / For / Reindex / Scan / Scatter
+                              fgnKind nu `notElem` [NKContract, NKRunST, NKAssocScan],
+                              fgnKind nv `notElem` [NKContract, NKRunST, NKAssocScan]
+                          ]
+                        | u <- sortedGrp
+                      ]
                 | grp <- Map.elems domGroups
               ]
 
@@ -900,14 +1032,14 @@ buildPhase1MILP cfg fg = do
   -- into v (r_{u,v} == 1) OR materialized in memory (m_u == 1) — never register-fused-only!
   let outInlEdgesMap =
         foldl'
-          (\mp e -> if fgeCanInline e then IM.insertWith (++) (fgeSrc e) [e] mp else mp)
+          (\mp e -> if effCanInline e then IM.insertWith (++) (fgeSrc e) [e] mp else mp)
           IM.empty
           edges
   anyInlOutMap <-
     fmap IM.fromList $
       sequence
         [ do
-            vVar <- addBinaryVar 0.0
+            vVar <- addContVar 0.0 1.0 0.0
             forM_ outEs $ \oe ->
               addRowGe [(vVar, 1.0), (rMap Map.! (fgeSrc oe, fgeDst oe), -1.0)] 0.0
             pure (nid, vVar)
@@ -999,30 +1131,32 @@ buildPhase1MILP cfg fg = do
         when (fgnKind srcN /= NKInput) $
           addRowGe [(piV, 1.0), (piU, -1.0)] 1.0
 
-    -- 4f) Exact linearized work-duplication accounting for inlinable edges:
-    --     evals_uv >= alpha_uv * e_v - M_uv * (1 - r_uv)
+    -- 4f) Exact normalized work-duplication accounting for inlinable edges:
+    --     mulEdge_uv >= relMult_uv * mul_v - M_uv * (1 - r_uv)
+    --     plus Big-M-free cut: mulEdge_uv >= relMult_uv * (r_uv + exec_v - 1)
     case mR of
       Just rV -> do
         let evUV = edgeEvalMap Map.! key
             eV = evalMap IM.! v
-            mUV = fgeMult e * IM.findWithDefault 1.0e6 v maxEvals
-        addRowGe [(evUV, 1.0), (eV, negate (fgeMult e)), (rV, negate mUV)] (negate mUV)
+            rm = relEdgeMult e
+            mUV = rm * IM.findWithDefault 1.0e4 v maxMuls
+        addRowGe [(evUV, 1.0), (eV, negate rm), (rV, negate mUV)] (negate mUV)
+        addRowGe [(evUV, 1.0), (rV, negate rm), (exV, negate rm)] (negate rm)
       Nothing -> pure ()
 
-  -- 5. Total element evaluations per node:
-  --    e_u >= |D_u| * exec_u + sum_{(u,v) in E_inl} evals_uv
+  -- 5. Total relative evaluation multiplicity per node:
+  --    mul_u >= exec_u + sum_{(u,v) in E_inl} mulEdge_uv
   let outInlEdges =
         foldl'
-          (\m e -> if fgeCanInline e then IM.insertWith (++) (fgeSrc e) [e] m else m)
+          (\m e -> if effCanInline e then IM.insertWith (++) (fgeSrc e) [e] m else m)
           IM.empty
           edges
   forM_ nodes $ \n -> do
     let nid = fgnId n
         eU = evalMap IM.! nid
         exU = execMap IM.! nid
-        domSz = fromIntegral (fgnNumElems n) :: Double
         inlVars = [(edgeEvalMap Map.! (nid, fgeDst e), -1.0) | e <- IM.findWithDefault [] nid outInlEdges]
-    addRowGe ((eU, 1.0) : (exU, negate domSz) : inlVars) 0.0
+    addRowGe ((eU, 1.0) : (exU, -1.0) : inlVars) 0.0
 
   -- 6. Horizontal fusion constraints: -M * h_uv <= pi_u - pi_v <= M * h_uv
   --    and both nodes must execute if horizontally fused (exec_u >= 1 - h_uv, exec_v >= 1 - h_uv)
@@ -1051,6 +1185,7 @@ buildPhase1MILP cfg fg = do
             pi2 = piMap IM.! u2
         -- Enforce pi1 /= pi2 via binary order variable ord_12
         ordV <- addBinaryVar 0.0
+        setVarHint ordV 0.0
         -- ordV == 1 => pi1 >= pi2 + 1
         addRowGe [(pi1, 1.0), (pi2, -1.0), (ordV, -bigM)] (1.0 - bigM)
         -- ordV == 0 => pi2 >= pi1 + 1
@@ -1075,7 +1210,8 @@ buildPhase1MILP cfg fg = do
             ]
       -- rep_u >= exec_u - sum_{prev < u} (1 - sep_{prev,u})
       --       = exec_u - k + sum sep_{prev,u}
-      repU <- addBinaryVar launchCost
+      -- Continuous in [0, 1] since launchCost > 0 and RHS is integral for binary vars.
+      repU <- addContVar 0.0 1.0 launchCost
       let k = fromIntegral (length earlierLinked) :: Double
       addRowGe ((repU, 1.0) : (exU, -1.0) : [(sv, -1.0) | sv <- earlierLinked]) (negate k)
 
@@ -1102,7 +1238,7 @@ buildPhase1MILP cfg fg = do
           dstN = fgNodes fg IM.! u
           exU = execMap IM.! u
           rCost = readCostOf srcN dstN (fgeMult e)
-      loadPU <- addBinaryVar rCost
+      loadPU <- addContVar 0.0 1.0 rCost
       let mX = Map.lookup (p, u) xMap
           mR = Map.lookup (p, u) rMap
           earlierSameProd =
@@ -1123,6 +1259,39 @@ buildPhase1MILP cfg fg = do
               <> [(sv, -1.0) | sv <- earlierSameProd]
       addRowGe terms (negate (hasX + k))
 
+  -- 10. Guaranteed-feasible greedy vertical-fusion primal warm-start for HiGHS.
+  --     Single-consumer non-anchor, non-forced-manifest cluster edges fuse (x=0, m=0);
+  --     all other edges stay separated (x=1, h=1, r=0, m=1). This ensures HiGHS starts
+  --     at t=0 with an incumbent >= classic vertical fusion and never times out with
+  --     no feasible solution on large graphs (NN.step, Sch.strang).
+  let isForcedManifest n =
+        fgnKind n == NKInput
+          || IS.member (fgnId n) rootIds
+          || fgnKind n == NKKernelPrim
+          || fgnKind n == NKRunAccum
+          || fgnKind n == NKScatter
+      greedyFusedEdges =
+        Set.fromList
+          [ (u, fgeDst e)
+            | n <- nodes,
+              let u = fgnId n,
+              not (isForcedManifest n),
+              nodeAnchorClass (p1TargetCUDA cfg) n == AnchorNone,
+              [e] <- [IM.findWithDefault [] u outAdjAll],
+              Map.member (u, fgeDst e) xMap
+          ]
+      greedyFusedSrcs = IS.fromList [u | (u, _) <- Set.toList greedyFusedEdges]
+  forM_ nodes $ \n -> do
+    let nid = fgnId n
+    when (not (isForcedManifest n)) $
+      setVarHint (mMap IM.! nid) (if IS.member nid greedyFusedSrcs then 0.0 else 1.0)
+  forM_ (Map.toList xMap) $ \(key, xV) ->
+    setVarHint xV (if Set.member key greedyFusedEdges then 0.0 else 1.0)
+  forM_ (Map.elems rMap) $ \rV ->
+    setVarHint rV 0.0
+  forM_ (Map.elems hMap) $ \hV ->
+    setVarHint hV 1.0
+
   pure
     Phase1Vars
       { pvX = xMap,
@@ -1138,11 +1307,6 @@ buildPhase1MILP cfg fg = do
   where
     forM_nodes :: [FGNode] -> (FGNode -> MILPBuilder b) -> MILPBuilder [b]
     forM_nodes xs f = mapM f xs
-
-    addRowEq1 :: VarId -> Double -> MILPBuilder ()
-    addRowEq1 v rhs = do
-      addRowLe [(v, 1.0)] rhs
-      addRowGe [(v, 1.0)] rhs
 
     (<|>) :: Maybe a -> Maybe a -> Maybe a
     Just a <|> _ = Just a
@@ -1224,25 +1388,25 @@ reconstructClusters cfg fg sol vars =
           || maybe False (not . varBool sol) (Map.lookup (v, u) (pvX vars))
           || maybe False (not . varBool sol) (Map.lookup (u, v) (pvH vars))
           || maybe False (not . varBool sol) (Map.lookup (v, u) (pvH vars))
-      piOf nid = varInt sol (pvPi vars IM.! nid)
+      piOf nid = varValue sol (pvPi vars IM.! nid)
 
-      -- Group executed nodes by (pi, domain) and then partition into connected components
-      -- of fused edges (x == 0 or h == 0) so each component is a single valid cluster!
-      byPiDom =
+      -- Group executed nodes by domain and partition into connected components
+      -- of fused edges (x == 0 or h == 0), then order by continuous cluster rank pi.
+      byDom =
         Map.fromListWith
           (++)
-          [ ((piOf nid, fgnDomain (nodeMap IM.! nid)), [nid])
+          [ (fgnDomain (nodeMap IM.! nid), [nid])
             | nid <- executedIds
           ]
 
-      rawGroups :: [(Int, [Int])]
+      rawGroups :: [(Double, [Int])]
       rawGroups =
-        sortOn fst $
+        sortOn (\(p, c) -> (p, c)) $
           concat
-            [ [ (piVal, sort comp)
+            [ [ (minimum (map piOf comp), sort comp)
                 | comp <- splitComponents (sort grp)
               ]
-              | ((piVal, _), grp) <- Map.toAscList byPiDom
+              | grp <- Map.elems byDom
             ]
 
       splitComponents :: [Int] -> [[Int]]

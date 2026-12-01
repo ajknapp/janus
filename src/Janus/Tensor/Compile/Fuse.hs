@@ -399,7 +399,9 @@ isCheapPointwise e0 = maybe False (<= 24) (cheapCost 24 e0)
 
 data SubstSt = SubstSt
   { ssNextVar :: !Int,
-    ssNodeCache :: !(Map.Map Digest FusedNodeBox)
+    ssNodeCache :: !(Map.Map Digest FusedNodeBox),
+    ssNodeFVCache :: !(Map.Map Digest (IS.IntSet, IS.IntSet)),
+    ssExprFVCache :: !(Map.Map Digest (IS.IntSet, IS.IntSet))
   }
 
 allocSubstVar :: State SubstSt Int
@@ -411,114 +413,138 @@ allocSubstVar = do
 -- | Compute free @(indexVars, scalarVars)@ occurring in an 'IxExpr', memoized
 -- by Merkle 'Digest' in @O(|V| + |E|)@.
 freeVarsInIx :: IxExpr k -> (IS.IntSet, IS.IntSet)
-freeVarsInIx rootIx = evalState (goIx rootIx) (Map.empty, Map.empty)
+freeVarsInIx rootIx =
+  evalState (freeVarsIxM rootIx) (SubstSt 0 Map.empty Map.empty Map.empty)
+
+freeVarsIxM :: IxExpr m -> State SubstSt (IS.IntSet, IS.IntSet)
+freeVarsIxM = \case
+  IxVar v _ -> pure (IS.singleton v, IS.empty)
+  IxConst {} -> pure (IS.empty, IS.empty)
+  IxPair a b -> mergeFV <$> freeVarsIxM a <*> freeVarsIxM b
+  IxFst p -> freeVarsIxM p
+  IxSnd p -> freeVarsIxM p
+  IxInL _ a -> freeVarsIxM a
+  IxInR _ b -> freeVarsIxM b
+  IxTagE _ a -> freeVarsIxM a
+  IxUntagE a -> freeVarsIxM a
+  IxApplyIso _ a -> freeVarsIxM a
+  IxApplyPrism _ a -> freeVarsIxM a
+  IxFromOrd _ e -> freeVarsExprM e
+  where
+    mergeFV (i1, s1) (i2, s2) = (IS.union i1 i2, IS.union s1 s2)
+
+freeVarsExprM :: RawExpr b -> State SubstSt (IS.IntSet, IS.IntSet)
+freeVarsExprM expr = do
+  let dig = rawExprDigest expr
+  mHit <- gets (Map.lookup dig . ssExprFVCache)
+  case mHit of
+    Just r -> pure r
+    Nothing -> do
+      res <- case expr of
+        ELit {} -> pure emptyFV
+        EScalarVar _ v _ -> pure (IS.empty, IS.singleton v)
+        EOrd _ ix -> freeVarsIxM ix
+        EShapeSize {} -> pure emptyFV
+        EUnOp _ _ x -> freeVarsExprM x
+        EBinOp _ _ x y -> mergeFV <$> freeVarsExprM x <*> freeVarsExprM y
+        ECmp _ _ x y -> mergeFV <$> freeVarsExprM x <*> freeVarsExprM y
+        ESelect _ c t f -> mergeFV <$> freeVarsExprM c <*> (mergeFV <$> freeVarsExprM t <*> freeVarsExprM f)
+        EIf _ c t f -> mergeFV <$> freeVarsExprM c <*> (mergeFV <$> freeVarsExprM t <*> freeVarsExprM f)
+        ELet _ v rhs body -> mergeFV <$> freeVarsExprM rhs <*> (delSc v <$> freeVarsExprM body)
+        ECast _ x -> freeVarsExprM x
+        EIndex _ n ix -> mergeFV <$> freeVarsNodeM n <*> freeVarsIxM ix
+        EReduce _ _ _ v body -> delIx v <$> freeVarsExprM body
+        EScalarPrim _ _ args -> freeVarsHExprsM args
+        EAnnotate _ _ x -> freeVarsExprM x
+        EReadSTRef {} -> pure emptyFV
+        EReadMTab _ _ _ ix -> freeVarsIxM ix
+        ERunSTScalar _ (STProgram stms r) -> mergeFV <$> (foldl mergeFV emptyFV <$> mapM freeVarsSTM stms) <*> freeVarsExprM r
+        EGuardedAffine _ _ ix dv body -> mergeFV <$> freeVarsIxM ix <*> (delIx dv <$> freeVarsExprM body)
+      modify' (\st -> st {ssExprFVCache = Map.insert dig res (ssExprFVCache st)})
+      pure res
   where
     mergeFV (i1, s1) (i2, s2) = (IS.union i1 i2, IS.union s1 s2)
     emptyFV = (IS.empty, IS.empty)
     delIx v (fi, fs) = (IS.delete v fi, fs)
     delSc v (fi, fs) = (fi, IS.delete v fs)
 
-    goIx :: IxExpr m -> State (Map.Map Digest (IS.IntSet, IS.IntSet), Map.Map Digest (IS.IntSet, IS.IntSet)) (IS.IntSet, IS.IntSet)
-    goIx = \case
-      IxVar v _ -> pure (IS.singleton v, IS.empty)
-      IxConst {} -> pure emptyFV
-      IxPair a b -> mergeFV <$> goIx a <*> goIx b
-      IxFst p -> goIx p
-      IxSnd p -> goIx p
-      IxInL _ a -> goIx a
-      IxInR _ b -> goIx b
-      IxTagE _ a -> goIx a
-      IxUntagE a -> goIx a
-      IxApplyIso _ a -> goIx a
-      IxApplyPrism _ a -> goIx a
-      IxFromOrd _ e -> goExpr e
+freeVarsHExprsM :: HExprArgs ts -> State SubstSt (IS.IntSet, IS.IntSet)
+freeVarsHExprsM HANil = pure (IS.empty, IS.empty)
+freeVarsHExprsM (HACons e rest) = do
+  (i1, s1) <- freeVarsExprM e
+  (i2, s2) <- freeVarsHExprsM rest
+  pure (IS.union i1 i2, IS.union s1 s2)
 
-    goExpr :: RawExpr b -> State (Map.Map Digest (IS.IntSet, IS.IntSet), Map.Map Digest (IS.IntSet, IS.IntSet)) (IS.IntSet, IS.IntSet)
-    goExpr expr = do
-      let dig = rawExprDigest expr
-      mHit <- gets (Map.lookup dig . fst)
-      case mHit of
-        Just r -> pure r
-        Nothing -> do
-          res <- case expr of
-            ELit {} -> pure emptyFV
-            EScalarVar _ v _ -> pure (IS.empty, IS.singleton v)
-            EOrd _ ix -> goIx ix
-            EShapeSize {} -> pure emptyFV
-            EUnOp _ _ x -> goExpr x
-            EBinOp _ _ x y -> mergeFV <$> goExpr x <*> goExpr y
-            ECmp _ _ x y -> mergeFV <$> goExpr x <*> goExpr y
-            ESelect _ c t f -> mergeFV <$> goExpr c <*> (mergeFV <$> goExpr t <*> goExpr f)
-            EIf _ c t f -> mergeFV <$> goExpr c <*> (mergeFV <$> goExpr t <*> goExpr f)
-            ELet _ v rhs body -> mergeFV <$> goExpr rhs <*> (delSc v <$> goExpr body)
-            ECast _ x -> goExpr x
-            EIndex _ n ix -> mergeFV <$> goNode n <*> goIx ix
-            EReduce _ _ _ v body -> delIx v <$> goExpr body
-            EScalarPrim _ _ args -> goHExprs args
-            EAnnotate _ _ x -> goExpr x
-            EReadSTRef {} -> pure emptyFV
-            EReadMTab _ _ _ ix -> goIx ix
-            ERunSTScalar _ (STProgram stms r) -> mergeFV <$> (foldl mergeFV emptyFV <$> mapM goST stms) <*> goExpr r
-            EGuardedAffine _ _ ix dv body -> mergeFV <$> goIx ix <*> (delIx dv <$> goExpr body)
-          modify' (\(em, nm) -> (Map.insert dig res em, nm))
-          pure res
+freeVarsNodeM :: RawNode m b -> State SubstSt (IS.IntSet, IS.IntSet)
+freeVarsNodeM node = do
+  let dig = rawNodeDigest node
+  mHit <- gets (Map.lookup dig . ssNodeFVCache)
+  case mHit of
+    Just r -> pure r
+    Nothing -> do
+      res <- case node of
+        NInput {} -> pure emptyFV
+        NFor _ _ v body -> delIx v <$> freeVarsExprM body
+        NReindex _ _ inner -> freeVarsNodeM inner
+        NScatter _ _ _ _ v dstIx valE -> delIx v <$> (mergeFV <$> freeVarsIxM dstIx <*> freeVarsExprM valE)
+        NRunAccum _ _ _ (AccumProgram stms) -> foldl mergeFV emptyFV <$> mapM freeVarsAccM stms
+        NRunST _ _ (STProgram stms _) -> foldl mergeFV emptyFV <$> mapM freeVarsSTM stms
+        NScan _ _ initE xs cv xv stepE ->
+          mergeFV <$> freeVarsExprM initE <*> (mergeFV <$> freeVarsNodeM xs <*> (delSc cv . delSc xv <$> freeVarsExprM stepE))
+        NAssocScan _ _ _ xs -> freeVarsNodeM xs
+        NContract _ _ spec -> foldl mergeFV emptyFV <$> mapM (\(ContractOperand opN _) -> freeVarsNodeM opN) (csOperands spec)
+        NKernelPrim _ _ args -> freeVarsHNodesM args
+        NAnnotate _ _ inner -> freeVarsNodeM inner
+      modify' (\st -> st {ssNodeFVCache = Map.insert dig res (ssNodeFVCache st)})
+      pure res
+  where
+    mergeFV (i1, s1) (i2, s2) = (IS.union i1 i2, IS.union s1 s2)
+    emptyFV = (IS.empty, IS.empty)
+    delIx v (fi, fs) = (IS.delete v fi, fs)
+    delSc v (fi, fs) = (fi, IS.delete v fs)
 
-    goHExprs :: HExprArgs ts -> State (Map.Map Digest (IS.IntSet, IS.IntSet), Map.Map Digest (IS.IntSet, IS.IntSet)) (IS.IntSet, IS.IntSet)
-    goHExprs HANil = pure emptyFV
-    goHExprs (HACons e rest) = mergeFV <$> goExpr e <*> goHExprs rest
+freeVarsHNodesM :: HNodeArgs shs b -> State SubstSt (IS.IntSet, IS.IntSet)
+freeVarsHNodesM HNNil = pure (IS.empty, IS.empty)
+freeVarsHNodesM (HNCons n rest) = do
+  (i1, s1) <- freeVarsNodeM n
+  (i2, s2) <- freeVarsHNodesM rest
+  pure (IS.union i1 i2, IS.union s1 s2)
 
-    goNode :: RawNode m b -> State (Map.Map Digest (IS.IntSet, IS.IntSet), Map.Map Digest (IS.IntSet, IS.IntSet)) (IS.IntSet, IS.IntSet)
-    goNode node = do
-      let dig = rawNodeDigest node
-      mHit <- gets (Map.lookup dig . snd)
-      case mHit of
-        Just r -> pure r
-        Nothing -> do
-          res <- case node of
-            NInput {} -> pure emptyFV
-            NFor _ _ v body -> delIx v <$> goExpr body
-            NReindex _ _ inner -> goNode inner
-            NScatter _ _ _ _ v dstIx valE -> delIx v <$> (mergeFV <$> goIx dstIx <*> goExpr valE)
-            NRunAccum _ _ _ (AccumProgram stms) -> foldl mergeFV emptyFV <$> mapM goAcc stms
-            NRunST _ _ (STProgram stms _) -> foldl mergeFV emptyFV <$> mapM goST stms
-            NScan _ _ initE xs cv xv stepE ->
-              mergeFV <$> goExpr initE <*> (mergeFV <$> goNode xs <*> (delSc cv . delSc xv <$> goExpr stepE))
-            NAssocScan _ _ _ xs -> goNode xs
-            NContract _ _ spec -> foldl mergeFV emptyFV <$> mapM (\(ContractOperand opN _) -> goNode opN) (csOperands spec)
-            NKernelPrim _ _ args -> goHNodes args
-            NAnnotate _ _ inner -> goNode inner
-          modify' (\(em, nm) -> (em, Map.insert dig res nm))
-          pure res
+freeVarsAccM :: AccumStmt m b -> State SubstSt (IS.IntSet, IS.IntSet)
+freeVarsAccM = \case
+  AccumWrite ix e -> mergeFV <$> freeVarsIxM ix <*> freeVarsExprM e
+  AccumParFor _ v body -> delIx v . foldl mergeFV emptyFV <$> mapM freeVarsAccM body
+  AccumWhen c body -> mergeFV <$> freeVarsExprM c <*> (foldl mergeFV emptyFV <$> mapM freeVarsAccM body)
+  where
+    mergeFV (i1, s1) (i2, s2) = (IS.union i1 i2, IS.union s1 s2)
+    emptyFV = (IS.empty, IS.empty)
+    delIx v (fi, fs) = (IS.delete v fi, fs)
 
-    goHNodes :: HNodeArgs shs b -> State (Map.Map Digest (IS.IntSet, IS.IntSet), Map.Map Digest (IS.IntSet, IS.IntSet)) (IS.IntSet, IS.IntSet)
-    goHNodes HNNil = pure emptyFV
-    goHNodes (HNCons n rest) = mergeFV <$> goNode n <*> goHNodes rest
-
-    goAcc = \case
-      AccumWrite ix e -> mergeFV <$> goIx ix <*> goExpr e
-      AccumParFor _ v body -> delIx v . foldl mergeFV emptyFV <$> mapM goAcc body
-      AccumWhen c body -> mergeFV <$> goExpr c <*> (foldl mergeFV emptyFV <$> mapM goAcc body)
-
-    goST = \case
-      STNewRef _ e -> goExpr e
-      STWriteRef _ e -> goExpr e
-      STNewMTab _ _ n -> goNode n
-      STWriteMTab _ _ ix e -> mergeFV <$> goIx ix <*> goExpr e
-      STFor _ v body -> delIx v . foldl mergeFV emptyFV <$> mapM goST body
-      STWhile c body -> mergeFV <$> goExpr c <*> (foldl mergeFV emptyFV <$> mapM goST body)
-      STWhen c body -> mergeFV <$> goExpr c <*> (foldl mergeFV emptyFV <$> mapM goST body)
+freeVarsSTM :: STStmt -> State SubstSt (IS.IntSet, IS.IntSet)
+freeVarsSTM = \case
+  STNewRef _ e -> freeVarsExprM e
+  STWriteRef _ e -> freeVarsExprM e
+  STNewMTab _ _ n -> freeVarsNodeM n
+  STWriteMTab _ _ ix e -> mergeFV <$> freeVarsIxM ix <*> freeVarsExprM e
+  STFor _ v body -> delIx v . foldl mergeFV emptyFV <$> mapM freeVarsSTM body
+  STWhile c body -> mergeFV <$> freeVarsExprM c <*> (foldl mergeFV emptyFV <$> mapM freeVarsSTM body)
+  STWhen c body -> mergeFV <$> freeVarsExprM c <*> (foldl mergeFV emptyFV <$> mapM freeVarsSTM body)
+  where
+    mergeFV (i1, s1) (i2, s2) = (IS.union i1 i2, IS.union s1 s2)
+    emptyFV = (IS.empty, IS.empty)
+    delIx v (fi, fs) = (IS.delete v fi, fs)
 
 substIxVarInIx :: forall k j. Int -> IxExpr k -> IxExpr j -> IxExpr j
 substIxVarInIx targetVar repl ix0 =
   let initVar = 1 + max targetVar (max (maxVarInIx repl) (maxVarInIx ix0))
       (freeIx, freeSc) = freeVarsInIx repl
-   in evalState (substIxVarInIxM freeIx freeSc (Just targetVar) repl IM.empty IM.empty ix0) (SubstSt initVar Map.empty)
+   in evalState (substIxVarInIxM freeIx freeSc (Just targetVar) repl IM.empty IM.empty ix0) (SubstSt initVar Map.empty Map.empty Map.empty)
 
 substIxVarInIxWithFresh :: forall k j. Int -> IxExpr k -> IxExpr j -> State Int (IxExpr j)
 substIxVarInIxWithFresh targetVar repl ix0 = state $ \nextVar ->
   let startVar = max nextVar (1 + max targetVar (max (maxVarInIx repl) (maxVarInIx ix0)))
       (freeIx, freeSc) = freeVarsInIx repl
-      (res, st') = runState (substIxVarInIxM freeIx freeSc (Just targetVar) repl IM.empty IM.empty ix0) (SubstSt startVar Map.empty)
+      (res, st') = runState (substIxVarInIxM freeIx freeSc (Just targetVar) repl IM.empty IM.empty ix0) (SubstSt startVar Map.empty Map.empty Map.empty)
    in (res, ssNextVar st')
 
 substIxVarInIxM ::
@@ -570,7 +596,7 @@ substIxVar :: forall k a. Int -> IxExpr k -> RawExpr a -> RawExpr a
 substIxVar targetVar repl expr0 =
   let initVar = 1 + max targetVar (max (maxVarInIx repl) (maxVarInRawExpr expr0))
       (freeIx, freeSc) = freeVarsInIx repl
-   in evalState (substIxVarM freeIx freeSc (Just targetVar) repl IM.empty IM.empty expr0) (SubstSt initVar Map.empty)
+   in evalState (substIxVarM freeIx freeSc (Just targetVar) repl IM.empty IM.empty expr0) (SubstSt initVar Map.empty Map.empty Map.empty)
 
 -- | Capture-avoiding index variable substitution threading a caller-supplied
 -- fresh variable counter (used by 'OptILP' cluster reconstruction so
@@ -579,7 +605,7 @@ substIxVarWithFresh :: forall k a. Int -> IxExpr k -> RawExpr a -> State Int (Ra
 substIxVarWithFresh targetVar repl expr0 = state $ \nextVar ->
   let startVar = max nextVar (1 + max targetVar (max (maxVarInIx repl) (maxVarInRawExpr expr0)))
       (freeIx, freeSc) = freeVarsInIx repl
-      (res, st') = runState (substIxVarM freeIx freeSc (Just targetVar) repl IM.empty IM.empty expr0) (SubstSt startVar Map.empty)
+      (res, st') = runState (substIxVarM freeIx freeSc (Just targetVar) repl IM.empty IM.empty expr0) (SubstSt startVar Map.empty Map.empty Map.empty)
    in (res, ssNextVar st')
 
 -- | Capture-avoiding index variable substitution, alpha-renaming any shadowed
@@ -669,20 +695,32 @@ substIxVarM freeIx freeSc mTarget0 repl ixRen0 scRen0 = go mTarget0 ixRen0 scRen
       HACons <$> go mTarget ixRen scRen e <*> goHExprs mTarget ixRen scRen rest
 
     goNode :: forall m b. (TensorScalar b) => Maybe Int -> IM.IntMap Int -> IM.IntMap Int -> RawNode m b -> State SubstSt (RawNode m b)
-    goNode mTarget ixRen scRen node =
-      if substActive mTarget && IM.null ixRen && IM.null scRen
-        then do
-          let dig = rawNodeDigest node
-              sh0 = rawNodeShape node
-          mCached <- gets (Map.lookup dig . ssNodeCache)
-          case mCached of
-            Just (FusedNodeBox sh' (n' :: RawNode m' b'))
-              | Just Refl <- eqT @b @b', Just Refl <- eqSIx sh0 sh' -> pure n'
-            _ -> do
-              res <- computeNode mTarget ixRen scRen node
-              modify' (\st -> st {ssNodeCache = Map.insert dig (FusedNodeBox sh0 res) (ssNodeCache st)})
-              pure res
-        else computeNode mTarget ixRen scRen node
+    goNode mTarget ixRen scRen node = do
+      -- Never gratuitously traverse or alpha-rename a RawNode (such as a closed
+      -- upstream table) that does not mention targetVar or any active renamed
+      -- variable free: preserving its exact Merkle Digest is critical for
+      -- downstream OptILP cluster dependency matching!
+      (nFIx, nFSc) <- freeVarsNodeM node
+      let needsIx =
+            (maybe False (`IS.member` nFIx) mTarget)
+              || any (`IS.member` nFIx) (IM.keys ixRen)
+          needsSc = any (`IS.member` nFSc) (IM.keys scRen)
+      if not needsIx && not needsSc
+        then pure node
+        else
+          if substActive mTarget && IM.null ixRen && IM.null scRen
+            then do
+              let dig = rawNodeDigest node
+                  sh0 = rawNodeShape node
+              mCached <- gets (Map.lookup dig . ssNodeCache)
+              case mCached of
+                Just (FusedNodeBox sh' (n' :: RawNode m' b'))
+                  | Just Refl <- eqT @b @b', Just Refl <- eqSIx sh0 sh' -> pure n'
+                _ -> do
+                  res <- computeNode mTarget ixRen scRen node
+                  modify' (\st -> st {ssNodeCache = Map.insert dig (FusedNodeBox sh0 res) (ssNodeCache st)})
+                  pure res
+            else computeNode mTarget ixRen scRen node
 
     computeNode :: forall m b. (TensorScalar b) => Maybe Int -> IM.IntMap Int -> IM.IntMap Int -> RawNode m b -> State SubstSt (RawNode m b)
     computeNode mTarget ixRen scRen = \case

@@ -76,7 +76,9 @@ data HighsRawProblem = HighsRawProblem
     hrpRowStart :: !(VS.Vector Int32),
     hrpColIndex :: !(VS.Vector Int32),
     hrpNzValue :: !(VS.Vector Double),
-    hrpIntegrality :: !(VS.Vector Int32)
+    hrpIntegrality :: !(VS.Vector Int32),
+    hrpInitSolIndex :: !(VS.Vector Int32),
+    hrpInitSolValue :: !(VS.Vector Double)
   }
   deriving stock (Eq, Show)
 
@@ -107,6 +109,9 @@ foreign import ccall safe "janus_highs_solve_mip"
     Ptr Int32 -> -- a_index
     Ptr Double -> -- a_value
     Ptr Int32 -> -- integrality
+    Int32 -> -- num_init_sol
+    Ptr Int32 -> -- init_sol_idx
+    Ptr Double -> -- init_sol_val
     CDouble -> -- time_limit_sec
     CDouble -> -- mip_rel_gap
     Int32 -> -- num_threads
@@ -136,6 +141,7 @@ solveHighsMip opts prob = do
   let nCol = hrpNumCol prob
       nRow = hrpNumRow prob
       nNz = VS.length (hrpNzValue prob)
+      nInit = min (VS.length (hrpInitSolIndex prob)) (VS.length (hrpInitSolValue prob))
       senseCode :: Int32
       senseCode = case hrpSense prob of
         HighsMinimize -> 1
@@ -150,39 +156,44 @@ solveHighsMip opts prob = do
               withOptVec (hrpColIndex prob) $ \pIdx ->
                 withOptVec (hrpNzValue prob) $ \pVal ->
                   withOptVec (hrpIntegrality prob) $ \pInteg ->
-                    VSM.unsafeWith outMut $ \pOut ->
-                      allocaBytes 16 $ \pRes -> do
-                        _ <-
-                          c_janus_highs_solve_mip
-                            (fromIntegral nCol)
-                            (fromIntegral nRow)
-                            (fromIntegral nNz)
-                            senseCode
-                            (CDouble (hrpOffset prob))
-                            pCost
-                            pColLo
-                            pColHi
-                            pRowLo
-                            pRowHi
-                            pStart
-                            pIdx
-                            pVal
-                            pInteg
-                            (CDouble (hoTimeLimitSec opts))
-                            (CDouble (hoMipRelGap opts))
-                            (fromIntegral (hoThreads opts))
-                            (if hoQuiet opts then 1 else 0)
-                            pOut
-                            pRes
-                        stCode <- peekByteOff pRes 0 :: IO Int32
-                        mStatus <- peekByteOff pRes 4 :: IO Int32
-                        objVal <- peekByteOff pRes 8 :: IO Double
-                        frozen <- VS.unsafeFreeze outMut
-                        let vals = if nCol <= 0 then VS.empty else VS.take nCol frozen
-                        pure
-                          HighsRawSolution
-                            { hrsStatus = decodeStatus stCode,
-                              hrsModelStatus = mStatus,
-                              hrsObjective = objVal,
-                              hrsColValues = vals
-                            }
+                    withOptVec (hrpInitSolIndex prob) $ \pInitIdx ->
+                      withOptVec (hrpInitSolValue prob) $ \pInitVal ->
+                        VSM.unsafeWith outMut $ \pOut ->
+                          allocaBytes 16 $ \pRes -> do
+                            _ <-
+                              c_janus_highs_solve_mip
+                                (fromIntegral nCol)
+                                (fromIntegral nRow)
+                                (fromIntegral nNz)
+                                senseCode
+                                (CDouble (hrpOffset prob))
+                                pCost
+                                pColLo
+                                pColHi
+                                pRowLo
+                                pRowHi
+                                pStart
+                                pIdx
+                                pVal
+                                pInteg
+                                (fromIntegral nInit)
+                                pInitIdx
+                                pInitVal
+                                (CDouble (hoTimeLimitSec opts))
+                                (CDouble (hoMipRelGap opts))
+                                (fromIntegral (hoThreads opts))
+                                (if hoQuiet opts then 1 else 0)
+                                pOut
+                                pRes
+                            stCode <- peekByteOff pRes 0 :: IO Int32
+                            mStatus <- peekByteOff pRes 4 :: IO Int32
+                            objVal <- peekByteOff pRes 8 :: IO Double
+                            frozen <- VS.unsafeFreeze outMut
+                            let vals = if nCol <= 0 then VS.empty else VS.take nCol frozen
+                            pure
+                              HighsRawSolution
+                                { hrsStatus = decodeStatus stCode,
+                                  hrsModelStatus = mStatus,
+                                  hrsObjective = objVal,
+                                  hrsColValues = vals
+                                }

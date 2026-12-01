@@ -194,7 +194,7 @@ exprComputeCost defDyn env = go
       EReduce _ _ sh _ body ->
         let n = fromIntegral (max 1 (evalSIxSafe defDyn env sh))
          in n * (2.0 + go body)
-      EScalarPrim _ _ args -> 12.0 + goArgs args
+      EScalarPrim _ _ args -> 48.0 + goArgs args
       EAnnotate _ _ x -> go x
       EReadSTRef {} -> 1.0
       EReadMTab _ _ _ ix -> 2.0 + ixCost ix

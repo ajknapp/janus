@@ -12,6 +12,7 @@ module Janus.Tensor.Compile.ILP.Solver
     addBinaryVar,
     addIntVar,
     addContVar,
+    setVarHint,
     addObjCoeff,
     setObjOffset,
     addRowLe,
@@ -65,7 +66,8 @@ data BuildState = BuildState
     bsRevVars :: ![VarSpec],
     bsObjCoeffs :: !(IM.IntMap Double),
     bsObjOffset :: !Double,
-    bsRevRows :: ![RowSpec]
+    bsRevRows :: ![RowSpec],
+    bsHints :: !(IM.IntMap Double)
   }
 
 newtype MILPBuilder a = MILPBuilder {unMILPBuilder :: State BuildState a}
@@ -106,6 +108,12 @@ addIntVar lo hi = addVarRaw lo hi True
 
 addContVar :: Double -> Double -> Double -> MILPBuilder VarId
 addContVar lo hi = addVarRaw lo hi False
+
+-- | Supply an optional primal warm-start hint for a variable (passed to HiGHS
+-- via @Highs_setSparseSolution@).
+setVarHint :: VarId -> Double -> MILPBuilder ()
+setVarHint (VarId vid) val = MILPBuilder $
+  modify' (\st -> st {bsHints = IM.insert vid val (bsHints st)})
 
 addObjCoeff :: VarId -> Double -> MILPBuilder ()
 addObjCoeff (VarId vid) c
@@ -151,7 +159,8 @@ runMILPBuilderWith sense builder =
             bsRevVars = [],
             bsObjCoeffs = IM.empty,
             bsObjOffset = 0.0,
-            bsRevRows = []
+            bsRevRows = [],
+            bsHints = IM.empty
           }
       (res, fin) = runState (unMILPBuilder builder) initSt
       nCol = bsNextVar fin
@@ -170,6 +179,9 @@ runMILPBuilderWith sense builder =
       flatTerms = concatMap rsTerms rows
       aIdx = VS.fromList [fromIntegral c | (c, _) <- flatTerms]
       aVal = VS.fromList [v | (_, v) <- flatTerms]
+      hintPairs = IM.toAscList (bsHints fin)
+      initIdx = VS.fromList [fromIntegral c | (c, _) <- hintPairs]
+      initVal = VS.fromList [v | (_, v) <- hintPairs]
       prob =
         MILPProblem
           { mpSense = sense,
@@ -187,7 +199,9 @@ runMILPBuilderWith sense builder =
                   hrpRowStart = aStart,
                   hrpColIndex = aIdx,
                   hrpNzValue = aVal,
-                  hrpIntegrality = colInt
+                  hrpIntegrality = colInt,
+                  hrpInitSolIndex = initIdx,
+                  hrpInitSolValue = initVal
                 }
           }
    in (res, prob)

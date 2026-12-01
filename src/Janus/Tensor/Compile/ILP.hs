@@ -127,7 +127,7 @@ defaultCPUILPConfig =
   ILPConfig
     { ilpCostModel = cpuILPCostModel,
       ilpTimeLimitMs = 500,
-      ilpMipRelGap = 1.0e-6,
+      ilpMipRelGap = 5.0e-2,
       ilpThreads = 1,
       ilpRecognizeContractions = True,
       ilpEnableHorizontalFusion = True,
