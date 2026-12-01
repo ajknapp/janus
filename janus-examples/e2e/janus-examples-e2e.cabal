@@ -1,0 +1,69 @@
+cabal-version:      3.0
+name:               janus-examples-e2e
+version:            0.1.0.0
+synopsis:           Opaque-box 4-tier E2E test suite for janus-examples
+license:            BSD-2-Clause OR Apache-2.0
+build-type:         Simple
+
+common warnings
+    ghc-options:      -Wall -Werror -Wcompat -Wincomplete-uni-patterns -Wincomplete-record-updates -Wredundant-constraints
+
+library
+    import:           warnings
+    hs-source-dirs:   src
+    default-language: Haskell2010
+    exposed-modules:
+        E2E.Types
+        E2E.Parsers
+        E2E.Parsers.PNG
+        E2E.Parsers.PPM
+        E2E.Parsers.SVG
+        E2E.Parsers.CSV
+        E2E.Parsers.Numeric
+        E2E.IsolationCheck
+        E2E.Discovery
+        E2E.Runner
+        E2E.Tiers.Tier1
+        E2E.Tiers.Tier2
+        E2E.Tiers.Tier3
+        E2E.Tiers.Tier4
+        E2E.SelfTest
+        E2E.CLI
+    build-depends:
+        base >=4.20 && <4.22
+      , bytestring >=0.12 && <0.13
+      , containers >=0.7 && <0.8
+      , deepseq >=1.5 && <1.6
+      , directory >=1.3 && <1.4
+      , filepath >=1.5 && <1.6
+      , mtl >=2.3 && <2.4
+      , optparse-applicative >=0.18 && <0.19
+      , process >=1.6 && <1.7
+      , text >=2.1 && <2.2
+      , time >=1.12 && <1.13
+      , unix >=2.8 && <2.9
+      , vector >=0.13 && <0.14
+      , zlib >=0.7 && <0.8
+
+executable janus-examples-e2e
+    import:           warnings
+    main-is:          Main.hs
+    hs-source-dirs:   app
+    default-language: Haskell2010
+    ghc-options:      -threaded -rtsopts -with-rtsopts=-N
+    build-depends:
+        base >=4.20 && <4.22
+      , janus-examples-e2e
+
+test-suite janus-examples-e2e-test
+    import:           warnings
+    type:             exitcode-stdio-1.0
+    main-is:          Main.hs
+    hs-source-dirs:   test
+    default-language: Haskell2010
+    ghc-options:      -threaded -rtsopts -with-rtsopts=-N
+    build-depends:
+        base >=4.20 && <4.22
+      , directory >=1.3 && <1.4
+      , filepath >=1.5 && <1.6
+      , janus-examples-e2e

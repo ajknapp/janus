@@ -1,0 +1,5 @@
+packages:
+  .
+  janus-examples
+
+tests: True

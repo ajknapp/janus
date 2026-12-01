@@ -1,0 +1,182 @@
+cabal-version:      3.0
+name:               janus-examples
+version:            0.1.0.0
+synopsis:           Production examples and documentation for Janus (ported from Dex).
+license:            BSD-2-Clause OR Apache-2.0
+build-type:         Simple
+
+common warnings
+    ghc-options:      -Wall -Werror -fno-ghci-sandbox
+    default-language: Haskell2010
+
+common exe-common
+    import:           warnings
+    -- Do not enable -threaded: Janus parallelizes compiled C kernels internally
+    -- via Argobots pthreads, and GHC threaded RTS teardown can conflict with janus_abt.
+    hs-source-dirs:   app
+    build-depends:    base ^>=4.20
+                    , directory >=1.3 && <1.4
+                    , filepath >=1.5 && <1.6
+                    , janus
+                    , janus-examples
+                    , optparse-applicative >=0.18 && <0.19
+                    , vector >=0.13 && <0.14
+
+library
+    import:           warnings
+    hs-source-dirs:   src
+    exposed-modules:  Janus.Examples.Common.CLI
+                      Janus.Examples.Common.Image
+                      Janus.Examples.Common.Plot
+                      Janus.Examples.Common.PRNG
+                      Janus.Examples.Common.Tensor
+                      Janus.Examples.Mandelbrot
+                      Janus.Examples.Pi
+                      Janus.Examples.Sierpinski
+                      Janus.Examples.RejectionSampler
+                      Janus.Examples.BrownianMotion
+                      Janus.Examples.Dither
+                      Janus.Examples.Regression
+                      Janus.Examples.ParticleSwarmOptimizer
+                      Janus.Examples.SGD
+                      Janus.Examples.NN
+                      Janus.Examples.ManifoldGradients
+                      Janus.Examples.BFGS
+                      Janus.Examples.MCMC
+                      Janus.Examples.CTC
+                      Janus.Examples.ParticleFilter
+                      Janus.Examples.MCTS
+                      Janus.Examples.LevenshteinDistance
+                      Janus.Examples.ODEIntegrator
+                      Janus.Examples.Raytrace
+                      Janus.Examples.FluidSim
+                      Janus.Examples.Quaternions
+                      Janus.Examples.Schrodinger
+                      Janus.Examples.MD
+    build-depends:    base ^>=4.20
+                    , bytestring >=0.12 && <0.13
+                    , containers >=0.7 && <0.8
+                    , deepseq >=1.5 && <1.6
+                    , directory >=1.3 && <1.4
+                    , filepath >=1.5 && <1.6
+                    , janus
+                    , linear >=1.23 && <1.24
+                    , optparse-applicative >=0.18 && <0.19
+                    , random >=1.2 && <1.3
+                    , splitmix >=0.1 && <0.2
+                    , text >=2.1 && <2.2
+                    , time >=1.12 && <1.13
+                    , vector >=0.13 && <0.14
+                    , zlib >=0.7 && <0.8
+
+executable janus-example-mandelbrot
+    import:           exe-common
+    main-is:          mandelbrot/Main.hs
+
+executable janus-example-pi
+    import:           exe-common
+    main-is:          pi/Main.hs
+
+executable janus-example-sierpinski
+    import:           exe-common
+    main-is:          sierpinski/Main.hs
+
+executable janus-example-rejection-sampler
+    import:           exe-common
+    main-is:          rejection-sampler/Main.hs
+
+executable janus-example-brownian_motion
+    import:           exe-common
+    main-is:          brownian_motion/Main.hs
+
+executable janus-example-dither
+    import:           exe-common
+    main-is:          dither/Main.hs
+
+executable janus-example-regression
+    import:           exe-common
+    main-is:          regression/Main.hs
+
+executable janus-example-particle-swarm-optimizer
+    import:           exe-common
+    main-is:          particle-swarm-optimizer/Main.hs
+
+executable janus-example-sgd
+    import:           exe-common
+    main-is:          sgd/Main.hs
+
+executable janus-example-nn
+    import:           exe-common
+    main-is:          nn/Main.hs
+
+executable janus-example-manifold-gradients
+    import:           exe-common
+    main-is:          manifold-gradients/Main.hs
+
+executable janus-example-bfgs
+    import:           exe-common
+    main-is:          bfgs/Main.hs
+
+executable janus-example-mcmc
+    import:           exe-common
+    main-is:          mcmc/Main.hs
+
+executable janus-example-ctc
+    import:           exe-common
+    main-is:          ctc/Main.hs
+
+executable janus-example-particle-filter
+    import:           exe-common
+    main-is:          particle-filter/Main.hs
+
+executable janus-example-mcts
+    import:           exe-common
+    main-is:          mcts/Main.hs
+
+executable janus-example-levenshtein-distance
+    import:           exe-common
+    main-is:          levenshtein-distance/Main.hs
+
+executable janus-example-ode-integrator
+    import:           exe-common
+    main-is:          ode-integrator/Main.hs
+
+executable janus-example-raytrace
+    import:           exe-common
+    main-is:          raytrace/Main.hs
+
+executable janus-example-fluidsim
+    import:           exe-common
+    main-is:          fluidsim/Main.hs
+
+executable janus-example-quaternions
+    import:           exe-common
+    main-is:          quaternions/Main.hs
+
+executable janus-example-schrodinger
+    import:           exe-common
+    main-is:          schrodinger/Main.hs
+
+executable janus-example-md
+    import:           exe-common
+    main-is:          md/Main.hs
+
+test-suite janus-examples-test
+    import:           warnings
+    type:             exitcode-stdio-1.0
+    hs-source-dirs:   test
+    main-is:          Main.hs
+    build-depends:    base ^>=4.20
+                    , bytestring >=0.12 && <0.13
+                    , containers >=0.7 && <0.8
+                    , directory >=1.3 && <1.4
+                    , filepath >=1.5 && <1.6
+                    , hedgehog >=1.5 && <1.6
+                    , janus
+                    , janus-examples
+                    , optparse-applicative >=0.18 && <0.19
+                    , tasty >=1.5 && <1.6
+                    , tasty-hedgehog >=1.4 && <1.5
+                    , tasty-hunit >=0.10 && <0.11
+                    , vector >=0.13 && <0.14
+                    , zlib >=0.7 && <0.8

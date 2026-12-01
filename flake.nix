@@ -153,9 +153,117 @@ substituteInPlace $dev/share/pkgconfig/nvjitlink-12.9.pc --replace "-lnvjitlink"
           testToolDepends = (old.testToolDepends or []) ++ [ pkgs.gcc pkgs.cudaPackages.cudatoolkit ];
         });
 
+        examplesHaskellPackages = haskellPackages.override {
+          overrides = self: super: {
+            janus = pkg;
+          };
+        };
+
+        janusExamplesDerivation =
+          { mkDerivation
+          , lib
+          , base
+          , bytestring
+          , containers
+          , deepseq
+          , directory
+          , filepath
+          , hedgehog
+          , janus
+          , linear
+          , optparse-applicative
+          , random
+          , splitmix
+          , tasty
+          , tasty-hedgehog
+          , tasty-hunit
+          , text
+          , time
+          , vector
+          , zlib
+          }:
+          mkDerivation {
+            pname = "janus-examples";
+            version = "0.1.0.0";
+            src = ./janus-examples;
+            isLibrary = true;
+            isExecutable = true;
+            libraryHaskellDepends = [
+              base
+              bytestring
+              containers
+              deepseq
+              directory
+              filepath
+              janus
+              linear
+              optparse-applicative
+              random
+              splitmix
+              text
+              time
+              vector
+              zlib
+            ];
+            executableHaskellDepends = [
+              base
+              bytestring
+              containers
+              deepseq
+              directory
+              filepath
+              janus
+              linear
+              optparse-applicative
+              random
+              splitmix
+              text
+              time
+              vector
+              zlib
+            ];
+            testHaskellDepends = [
+              base
+              bytestring
+              containers
+              directory
+              filepath
+              hedgehog
+              janus
+              optparse-applicative
+              tasty
+              tasty-hedgehog
+              tasty-hunit
+              vector
+              zlib
+            ];
+            description = "Production examples and documentation for Janus (ported from Dex).";
+            license = [ lib.licenses.bsd2 lib.licenses.asl20 ];
+            hydraPlatforms = lib.platforms.none;
+          };
+
+        janus-examples = pkgs.haskell.lib.overrideCabal
+          (examplesHaskellPackages.callPackage janusExamplesDerivation { })
+          (old: {
+            preBuild = (old.preBuild or "") + ''
+              export ARGOBOTS_PATH=${argobots}
+              export HIGHS_PATH=${pkgs.highs}
+              export SLEEF_PATH=${sleef}
+              export LD_LIBRARY_PATH=${pkgs.lib.makeLibraryPath [ argobots pkgs.highs pkgs.linuxPackages.nvidia_x11 pkgs.cudaPackages.cudatoolkit pkgs.cudaPackages.libnvjitlink.lib sleef ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+            '';
+            preCheck = (old.preCheck or "") + ''
+              export ARGOBOTS_PATH=${argobots}
+              export HIGHS_PATH=${pkgs.highs}
+              export SLEEF_PATH=${sleef}
+              export LD_LIBRARY_PATH=${pkgs.lib.makeLibraryPath [ argobots pkgs.highs pkgs.linuxPackages.nvidia_x11 pkgs.cudaPackages.cudatoolkit pkgs.cudaPackages.libnvjitlink.lib sleef ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+            '';
+            testToolDepends = (old.testToolDepends or []) ++ [ pkgs.gcc pkgs.cudaPackages.cudatoolkit ];
+          });
+
       in {
         packages = {
           ${packageName} = pkg;
+          janus-examples = janus-examples;
           argobots = argobots;
           highs = pkgs.highs;
           sleef = sleef;
@@ -164,12 +272,13 @@ substituteInPlace $dev/share/pkgconfig/nvjitlink-12.9.pc --replace "-lnvjitlink"
         defaultPackage = self.packages.${system}.${packageName};
 
         devShell = haskellPackages.shellFor {
-          packages = p: [ pkg ];
+          packages = p: [ pkg janus-examples ];
           buildInputs = with haskellPackages; pkg.env.buildInputs ++ [
             argobots
             cabal-install
             haskell-language-server
             pkgs.highs
+            pkgs.zlib
             sleef
           ];
           withHoogle = true;
