@@ -31,6 +31,8 @@ module Janus.Tensor.Compile.CSE
   ( cseRawNode,
     cseRawExpr,
     maxVarInRawNode,
+    maxVarInRawExpr,
+    maxVarInIx,
   )
 where
 
@@ -244,6 +246,21 @@ maxVarInRawNode root =
       STFor _ v body -> bumpMax v >> mapM_ goST body
       STWhile c body -> goExpr c >> mapM_ goST body
       STWhen c body -> goExpr c >> mapM_ goST body
+
+maxVarInIx :: IxExpr k -> Int
+maxVarInIx = \case
+  IxVar v _ -> v
+  IxConst {} -> 0
+  IxPair a b -> max (maxVarInIx a) (maxVarInIx b)
+  IxFst p -> maxVarInIx p
+  IxSnd p -> maxVarInIx p
+  IxInL _ a -> maxVarInIx a
+  IxInR _ b -> maxVarInIx b
+  IxTagE _ a -> maxVarInIx a
+  IxUntagE a -> maxVarInIx a
+  IxApplyIso _ a -> maxVarInIx a
+  IxApplyPrism _ a -> maxVarInIx a
+  IxFromOrd _ e -> maxVarInRawExpr e
 
 maxVarInRawExpr :: RawExpr a -> Int
 maxVarInRawExpr root =
@@ -560,18 +577,29 @@ cseBaseLevel dig =
           else 0
    in 10000000000000 + h32 * 1024
 
+-- | Derive a node-unique CSE variable-ID base strictly greater than @minVar@
+-- while ALWAYS preserving the node's 32-bit digest hash slot (by advancing in
+-- multiples of @5e12 > 2^32 * 1024@ instead of clamping to @1 + minVar@).
+cseBaseLevelAbove :: Digest -> Int -> Int
+cseBaseLevelAbove dig minVar =
+  let base = cseBaseLevel dig
+      stride = 5000000000000
+   in if minVar < base
+        then base
+        else base + (((minVar - base) `div` stride) + 1) * stride
+
 -- | Run automatic scalar CSE and reduction/'TensorST' LICM across an entire
 -- 'RawNode' DAG (memoized by Merkle 'Digest' in @O(|V| + |E|)@ time).
 cseRawNode :: (TensorScalar a) => RawNode i a -> RawNode i a
 cseRawNode root =
-  let startVar = max (cseBaseLevel (rawNodeDigest root)) (1 + maxVarInRawNode root)
+  let startVar = cseBaseLevelAbove (rawNodeDigest root) (maxVarInRawNode root)
    in evalState (cseNodeM root) (CSEGlobal startVar Map.empty Map.empty)
 
 -- | Run automatic scalar CSE and reduction/'TensorST' LICM on a single
 -- 'RawExpr'.
 cseRawExpr :: RawExpr a -> RawExpr a
 cseRawExpr expr =
-  let startVar = max (cseBaseLevel (rawExprDigest expr)) (1 + maxVarInRawExpr expr)
+  let startVar = cseBaseLevelAbove (rawExprDigest expr) (maxVarInRawExpr expr)
    in evalState (cseExprScope expr) (CSEGlobal startVar Map.empty Map.empty)
 
 --------------------------------------------------------------------------------
@@ -588,7 +616,7 @@ cseNodeM node = do
       | Just Refl <- eqT @a @b', Just Refl <- eqSIx sh0 sh' -> pure n'
     _ -> do
       savedNextVar <- gets cgNextVar
-      let localStart = max (cseBaseLevel dig) (1 + maxVarInSingleNode node)
+      let localStart = cseBaseLevelAbove dig (maxVarInSingleNode node)
       modify' (\st -> st {cgNextVar = localStart})
       res <- case node of
         n@(NInput {}) -> pure n

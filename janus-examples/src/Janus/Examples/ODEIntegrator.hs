@@ -189,10 +189,10 @@ odeintDopri5 atol rtol maxSteps dyn z0 t0 ts =
   let res = odeintDopri5WithSteps atol rtol maxSteps dyn z0 t0 ts
    in forIx @('IxProd n d) (\ix -> res ! ixInLE ix)
 
-expDynamics :: Tab ('IxFin 1) (Expr Double) -> Expr Double -> Tab ('IxFin 1) (Expr Double)
+expDynamics :: VectorTab 1 (Expr Double) -> Expr Double -> VectorTab 1 (Expr Double)
 expDynamics z _t = z
 
-harmonicDynamics :: Tab ('IxFin 2) (Expr Double) -> Expr Double -> Tab ('IxFin 2) (Expr Double)
+harmonicDynamics :: VectorTab 2 (Expr Double) -> Expr Double -> VectorTab 2 (Expr Double)
 harmonicDynamics z _t =
   let V2 y v = tabToV2 z
    in v2ToTab (V2 v (-y))

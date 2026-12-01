@@ -126,13 +126,13 @@ evalObjective2D ObjSphere = sphere2D
 
 -- | Extract @[gbest_x0, gbest_x1, gbest_val]@ purely functionally using
 -- core 'argminIx' (deterministic lowest-index tie-breaking).
-psoGlobalBest :: Tab PSOState (Expr Double) -> Tab ('IxFin 3) (Expr Double)
+psoGlobalBest :: MatrixTab NParticles 7 (Expr Double) -> VectorTab 3 (Expr Double)
 psoGlobalBest st =
   let bestIx = ixFromOrd @('IxFin NParticles) (argminIx @('IxFin NParticles) (\i -> st ! ixPair i (ixConst 6)))
    in tabFromList [st ! ixPair bestIx (ixConst 4), st ! ixPair bestIx (ixConst 5), st ! ixPair bestIx (ixConst 6)]
 
 -- | Initialize all @NParticles@ positions, velocities, and personal bests.
-psoInitState :: PSOObjective -> Expr Word64 -> Expr Double -> Expr Double -> Tab PSOState (Expr Double)
+psoInitState :: PSOObjective -> Expr Word64 -> Expr Double -> Expr Double -> MatrixTab NParticles 7 (Expr Double)
 psoInitState obj seed lo hi =
   forIx $ \p ->
     let i = ixFst p
@@ -156,7 +156,7 @@ psoStepTensor ::
   Expr Double ->
   Expr Double ->
   Expr Int64 ->
-  Tab PSOState (Expr Double) ->
+  MatrixTab NParticles 7 (Expr Double) ->
   Tab ('IxSum PSOState ('IxFin 3)) (Expr Double)
 psoStepTensor obj seed w c1 c2 lo hi vMax t st =
   let gCur = psoGlobalBest st

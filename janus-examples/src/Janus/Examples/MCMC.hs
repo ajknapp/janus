@@ -84,19 +84,19 @@ data MCMCResult = MCMCResult
   deriving (Eq, Show)
 
 -- | Unnormalized log-density of \(\mathcal{N}([1.5, 2.5], \mathrm{diag}(1.0, 0.05))\).
-logProb :: Tab ('IxFin 2) (Expr Double) -> Expr Double
+logProb :: VectorTab 2 (Expr Double) -> Expr Double
 logProb x =
   let mu = tabFromList @('IxFin 2) [1.5, 2.5]
       prec = tabFromList @('IxFin 2) [1.0, 20.0]
    in (-0.5) * sumIx @('IxFin 2) (\i -> let d = (x ! i) - (mu ! i) in d * d * (prec ! i))
 
 -- | Draw initial 2D state \(x_0 \sim \mathcal{N}(0, I_2)\).
-initStateTensor :: Expr Word64 -> Tab ('IxFin 2) (Expr Double)
+initStateTensor :: Expr Word64 -> VectorTab 2 (Expr Double)
 initStateTensor seed =
   let (x0, x1) = randNormalPair01 (randSplitKey seed (lit 1)) (lit 0)
    in v2ToTab (V2 x0 x1)
 
-packAccept :: Expr Bool -> Tab ('IxFin 2) (Expr Double) -> Tab ('IxFin 2) (Expr Double) -> Tab ('IxFin 3) (Expr Double)
+packAccept :: Expr Bool -> VectorTab 2 (Expr Double) -> VectorTab 2 (Expr Double) -> VectorTab 3 (Expr Double)
 packAccept acc qProp qCur =
   tabFromList
     [ select acc (qProp ! ixConst 0) (qCur ! ixConst 0),
@@ -109,8 +109,8 @@ mhStepTensor ::
   Expr Word64 ->
   Expr Int64 ->
   Expr Double ->
-  Tab ('IxFin 2) (Expr Double) ->
-  Tab ('IxFin 3) (Expr Double)
+  VectorTab 2 (Expr Double) ->
+  VectorTab 3 (Expr Double)
 mhStepTensor seed stepIdx scale qCur =
   let k = randSplitKey seed (castT stepIdx)
       (z0, z1) = randNormalPair01 k (lit 0)
@@ -126,8 +126,8 @@ hmcStepTensor ::
   Expr Word64 ->
   Expr Int64 ->
   Expr Double ->
-  Tab ('IxFin 2) (Expr Double) ->
-  Tab ('IxFin 3) (Expr Double)
+  VectorTab 2 (Expr Double) ->
+  VectorTab 3 (Expr Double)
 hmcStepTensor nsteps seed stepIdx dt q0 =
   let n = max 1 nsteps
       k = randSplitKey seed (castT stepIdx)
@@ -148,15 +148,15 @@ hmcStepTensor nsteps seed stepIdx dt q0 =
    in packAccept acc qL q0
 
 -- | Empirical mean vector of @N x 2@ chain samples.
-meanTensor :: Expr Double -> Tab ('IxProd ('IxDyn "N") ('IxFin 2)) (Expr Double) -> Tab ('IxFin 2) (Expr Double)
+meanTensor :: Expr Double -> Tab ('IxProd ('IxDyn "N") ('IxFin 2)) (Expr Double) -> VectorTab 2 (Expr Double)
 meanTensor invN xs = forIx (\d -> sumIx @('IxDyn "N") (\i -> xs ! ixPair i d) * invN)
 
 -- | Empirical sample covariance matrix of @N x 2@ chain samples.
 covTensor ::
   Expr Double ->
   Tab ('IxProd ('IxDyn "N") ('IxFin 2)) (Expr Double) ->
-  Tab ('IxFin 2) (Expr Double) ->
-  Tab ('IxProd ('IxFin 2) ('IxFin 2)) (Expr Double)
+  VectorTab 2 (Expr Double) ->
+  MatrixTab 2 2 (Expr Double)
 covTensor invNm1 xs mu =
   forIx $ \p ->
     let (a, b) = (ixFst p, ixSnd p)
@@ -171,7 +171,7 @@ runChain ::
   Int ->
   Int ->
   Double ->
-  (Expr Word64 -> Expr Int64 -> Expr Double -> Tab ('IxFin 2) (Expr Double) -> Tab ('IxFin 3) (Expr Double)) ->
+  (Expr Word64 -> Expr Int64 -> Expr Double -> VectorTab 2 (Expr Double) -> VectorTab 3 (Expr Double)) ->
   IO ChainStats
 runChain opts bCfg seed burnIn nSamples param stepFn = do
   q0 <- runTensorWith opts bCfg emptyDimEnv initStateTensor seed

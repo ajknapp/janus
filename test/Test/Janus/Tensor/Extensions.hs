@@ -756,3 +756,26 @@ testAutoLICMAndIfTSafety = do
   grad0C <- runTensorC bCfg serialCfg emptyDimEnv (grad guardedFn) zIn
   assertVecApprox "auto-CSE EIf guard grad at x=0 IO (no NaN)" 1e-12 (VS.fromList [0.0, 6.0]) grad0IO
   assertVecApprox "auto-CSE EIf guard grad at x=0 C (no NaN)" 1e-12 (VS.fromList [0.0, 6.0]) grad0C
+
+  -- (d) Capture-avoiding substIxVar across nested ELet binders during fusion & OptILP inlining:
+  let innerCapture :: Tab ('IxFin 4) (Expr Double) -> Tab ('IxFin 3) (Expr Double)
+      innerCapture xs = forIx @('IxFin 3) $ \i ->
+        letExpr (ixOrd i .< 2) $ \c ->
+          select c (xs ! ixFromOrd (select c (ixOrd i) 0)) (xs ! ixConst 3)
+      outerCapture :: Tab ('IxFin 4) (Expr Double) -> Tab ('IxFin 6) (Expr Double)
+      outerCapture xs =
+        let t = innerCapture xs
+         in forIx @('IxFin 6) $ \j ->
+              letExpr (ixOrd j .< 3) $ \c ->
+                select c (xs ! ixFromOrd (select c (ixOrd j) 0)) (t ! ixFromOrd (select c 0 (ixOrd j - 3)))
+      capIn = VS.fromList [10.0, 20.0, 30.0, 40.0]
+      capRef = VS.fromList [10.0, 20.0, 30.0, 10.0, 20.0, 40.0]
+      ilpCfg = serialCfg {ccOptBackend = OptILP defaultCPUILPConfig}
+  capClassicIO <- runTensorIO serialCfg emptyDimEnv outerCapture capIn
+  capClassicC <- runTensorC bCfg serialCfg emptyDimEnv outerCapture capIn
+  capILPIO <- runTensorIO ilpCfg emptyDimEnv outerCapture capIn
+  capILPC <- runTensorC bCfg ilpCfg emptyDimEnv outerCapture capIn
+  assertVecApprox "capture-avoiding ELet fusion Classic IO" 1e-12 capRef capClassicIO
+  assertVecApprox "capture-avoiding ELet fusion Classic C" 1e-12 capRef capClassicC
+  assertVecApprox "capture-avoiding ELet fusion OptILP IO" 1e-12 capRef capILPIO
+  assertVecApprox "capture-avoiding ELet fusion OptILP C" 1e-12 capRef capILPC

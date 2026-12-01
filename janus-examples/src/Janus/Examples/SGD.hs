@@ -114,11 +114,11 @@ data SGDResult = SGDResult
   }
   deriving (Eq, Show)
 
-trueParams :: Tab ('IxFin NDim) (Expr Double)
+trueParams :: VectorTab NDim (Expr Double)
 trueParams = tabFromList [1.5, -2.0, 0.75, 1.25]
 
 -- | Generate well-conditioned synthetic dataset @(A, y)@ packed as @64 x 5@.
-generateDataset :: Expr Word64 -> Expr Double -> Tab DatasetMat (Expr Double)
+generateDataset :: Expr Word64 -> Expr Double -> MatrixTab NData 5 (Expr Double)
 generateDataset seed sigma =
   let aKey = randSplitKey seed (lit 1)
       yKey = randSplitKey seed (lit 2)
@@ -136,7 +136,7 @@ generateDataset seed sigma =
             cIx = ixFromOrd @('IxFin NDim) (select (c .== 4) 0 c)
          in select (c .== 4) (yNoisy ! r) (aMat ! ixPair r cIx)
 
-unpackDataset :: Tab DatasetMat (Expr Double) -> (Tab ('IxProd ('IxFin NData) ('IxFin NDim)) (Expr Double), Tab ('IxFin NData) (Expr Double))
+unpackDataset :: MatrixTab NData 5 (Expr Double) -> (MatrixTab NData NDim (Expr Double), VectorTab NData (Expr Double))
 unpackDataset ds =
   ( forIx (\p -> ds ! ixPair (ixFst p) (ixFromOrd (ixOrd (ixSnd p)))),
     forIx (\r -> ds ! ixPair r (ixConst 4))
@@ -144,9 +144,9 @@ unpackDataset ds =
 
 -- | Full-batch MSE objective @0.5 / N * ||A x - y||_2^2@.
 fullBatchLoss ::
-  Tab ('IxProd ('IxFin NData) ('IxFin NDim)) (Expr Double) ->
-  Tab ('IxFin NData) (Expr Double) ->
-  Tab ('IxFin NDim) (Expr Double) ->
+  MatrixTab NData NDim (Expr Double) ->
+  VectorTab NData (Expr Double) ->
+  VectorTab NDim (Expr Double) ->
   Expr Double
 fullBatchLoss aMat yVec x =
   0.5 * quadranceT (matvecT aMat x ^-^ yVec) / lit (fromIntegral (natVal (Proxy @NData)))
@@ -155,9 +155,9 @@ fullBatchLoss aMat yVec x =
 minibatchLoss ::
   Expr Word64 ->
   Expr Int64 ->
-  Tab ('IxProd ('IxFin NData) ('IxFin NDim)) (Expr Double) ->
-  Tab ('IxFin NData) (Expr Double) ->
-  Tab ('IxFin NDim) (Expr Double) ->
+  MatrixTab NData NDim (Expr Double) ->
+  VectorTab NData (Expr Double) ->
+  VectorTab NDim (Expr Double) ->
   Expr Double
 minibatchLoss seed iter aMat yVec x =
   let batchKey = randSplitKey seed (castT iter + lit 100)
@@ -202,10 +202,10 @@ sgdStepValueAndGrad stepSize decay lossFunc x m iter =
 
 -- | Full-batch diagnostic row @[full_loss, full_grad_norm, param_error, x0..x3]@.
 evalFullDiagTensor ::
-  Tab ('IxProd ('IxFin NData) ('IxFin NDim)) (Expr Double) ->
-  Tab ('IxFin NData) (Expr Double) ->
-  Tab ('IxFin NDim) (Expr Double) ->
-  Tab SGDDiag (Expr Double)
+  MatrixTab NData NDim (Expr Double) ->
+  VectorTab NData (Expr Double) ->
+  VectorTab NDim (Expr Double) ->
+  VectorTab 7 (Expr Double)
 evalFullDiagTensor aMat yVec x =
   let (fullLoss, fullG) = valueAndGrad (fullBatchLoss aMat yVec) x
       meta = tabFromList @('IxFin 3) [fullLoss, normT fullG, normT (x ^-^ trueParams)]
@@ -219,8 +219,8 @@ sgdStepTensor ::
   Expr Double ->
   Expr Double ->
   Expr Int64 ->
-  Tab DatasetMat (Expr Double) ->
-  Tab SGDState (Expr Double) ->
+  MatrixTab NData 5 (Expr Double) ->
+  MatrixTab 2 NDim (Expr Double) ->
   Tab ('IxSum SGDState SGDDiag) (Expr Double)
 sgdStepTensor seed stepSize decay t ds st =
   let (aMat, yVec) = unpackDataset ds

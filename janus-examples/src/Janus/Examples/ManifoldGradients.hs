@@ -99,7 +99,7 @@ data ManifoldResult = ManifoldResult
 
 -- | Symmetric positive-definite @A = H diag(1, 3, 5, 7, 9) H^T@ with
 -- Householder reflector @H = I - 2 u u^T@.
-targetMatrix :: Tab SphereMat (Expr Double)
+targetMatrix :: MatrixTab SphereDim SphereDim (Expr Double)
 targetMatrix =
   let u = (1.0 / sqrt 8.0) *^ tabFromList @SphereVec [1.0, -1.0, 2.0, -1.0, 1.0]
       hMat = eyeTab ^-^ 2.0 *^ outerT u u
@@ -107,7 +107,7 @@ targetMatrix =
    in matmulT hDiag hMat
 
 -- | Sample initial unit vector @x_0 in S^4@.
-initSpherePoint :: Expr Word64 -> Tab SphereVec (Expr Double)
+initSpherePoint :: Expr Word64 -> VectorTab SphereDim (Expr Double)
 initSpherePoint seed =
   let z = forIx @SphereVec (randNormal01 seed . castT . ixOrd)
       n2 = quadranceT z
@@ -132,7 +132,7 @@ riemannianGradSphere ::
 riemannianGradSphere x g = g ^-^ dotT g x *^ x
 
 -- | Overflow-safe L2 norm @||v||_2@.
-safeNormExpr :: Tab SphereVec (Expr Double) -> Expr Double
+safeNormExpr :: VectorTab SphereDim (Expr Double) -> Expr Double
 safeNormExpr v =
   let m = maxIx @SphereVec (abs . (v !))
       pos = m .> 0.0
@@ -141,7 +141,7 @@ safeNormExpr v =
    in safeM * sqrt (select pos (quadranceT u) 0.0)
 
 -- | Overflow-safe unit-vector normalization with fallback @fb@.
-normalizeSafe :: Tab SphereVec (Expr Double) -> Tab SphereVec (Expr Double) -> Tab SphereVec (Expr Double)
+normalizeSafe :: VectorTab SphereDim (Expr Double) -> VectorTab SphereDim (Expr Double) -> VectorTab SphereDim (Expr Double)
 normalizeSafe fb v =
   let m = maxIx @SphereVec (abs . (v !))
       ok = m .> 1.0e-300
@@ -151,7 +151,7 @@ normalizeSafe fb v =
 
 -- | Spherical retraction @R_x(v) = (x + v) / ||x + v||_2@, overflow-safe for
 -- arbitrarily large finite @v@.
-retractSphere :: Tab SphereVec (Expr Double) -> Tab SphereVec (Expr Double) -> Tab SphereVec (Expr Double)
+retractSphere :: VectorTab SphereDim (Expr Double) -> VectorTab SphereDim (Expr Double) -> VectorTab SphereDim (Expr Double)
 retractSphere x v =
   let isHuge = maxIx @SphereVec (abs . (v !)) .> 1.0e150
       xHuge = normalizeSafe x v
@@ -162,8 +162,8 @@ retractSphere x v =
 riemannianStepTensor ::
   Expr Double ->
   Expr Int64 ->
-  Tab SphereMat (Expr Double) ->
-  Tab SphereVec (Expr Double) ->
+  MatrixTab SphereDim SphereDim (Expr Double) ->
+  VectorTab SphereDim (Expr Double) ->
   Tab ('IxSum SphereVec ManifoldDiagOut) (Expr Double)
 riemannianStepTensor stepSize _ aMat x =
   let (lossVal, eGrad) = valueAndGrad (rayleighQuotient aMat) x
@@ -186,7 +186,7 @@ riemannianStepTensor stepSize _ aMat x =
    in concatTab xNext diag
 
 -- | Diagnostics @[loss, x_norm, grad_norm, tangent_dot]@ at @x@.
-evalManifoldDiagTensor :: Tab SphereMat (Expr Double) -> Tab SphereVec (Expr Double) -> Tab ManifoldDiagOut (Expr Double)
+evalManifoldDiagTensor :: MatrixTab SphereDim SphereDim (Expr Double) -> VectorTab SphereDim (Expr Double) -> VectorTab 4 (Expr Double)
 evalManifoldDiagTensor aMat x =
   let (lossVal, eGrad) = valueAndGrad (rayleighQuotient aMat) x
       rGrad = forIx @SphereVec (riemannianGradSphere x eGrad !)

@@ -48,6 +48,7 @@ import Janus.Examples.Common.CLI
     ExampleBackend (..),
     ensureOutputDir,
     mkCBuildConfig,
+    mkCompileConfig,
     runTensorWith,
   )
 import Janus.Examples.Common.Plot
@@ -294,7 +295,7 @@ runMD opts cfg = do
 
   r0 <- runTensorWith opts bCfg dEnv initPositionsTensor seed boxL colsI
   v0 <- runTensorWith opts bCfg dEnv initVelocitiesTensor seed (mdInitTemp cfg) (1.0 / fromIntegral n)
-  let serialCfg = defaultCompileConfig {ccUseParallel = False}
+  let serialCfg = (mkCompileConfig opts) {ccUseParallel = False}
   initF <- case optBackend opts of
     BackendC -> runTensorC bCfg serialCfg dEnv initForceTensor boxL rc eps sigma r0
     BackendIO -> runTensorIO serialCfg dEnv initForceTensor boxL rc eps sigma r0

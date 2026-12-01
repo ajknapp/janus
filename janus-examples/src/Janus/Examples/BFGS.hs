@@ -66,6 +66,8 @@ import Janus.Examples.Common.CLI
     ExampleBackend (..),
     ensureOutputDir,
     mkCBuildConfig,
+    mkCUDACompileConfig,
+    mkCompileConfig,
     runTensorWith,
   )
 import Janus.Examples.Common.Plot (PlotConfig (..), defaultPlotConfig, writeCSV, writeLineSVGWith)
@@ -88,7 +90,6 @@ type LogRegDim = 12
 type LogRegX = 'IxProd ('IxFin LogRegN) ('IxFin LogRegD)
 type LogRegW = 'IxProd ('IxFin LogRegD) ('IxFin LogRegC)
 type LogRegLabels = 'IxFin LogRegN
-type LogRegParams = 'IxFin LogRegDim
 
 data BFGSConfig = BFGSConfig
   { bfgsGtol :: !Double,
@@ -146,18 +147,18 @@ data BFGSResult = BFGSResult
   deriving (Eq, Show)
 
 -- | 2D Rosenbrock objective @(1 - x0)^2 + 100 * (x1 - x0^2)^2@.
-rosenbrock :: Tab ('IxFin RosenDim) (Expr Double) -> Expr Double
+rosenbrock :: VectorTab RosenDim (Expr Double) -> Expr Double
 rosenbrock x =
   let (x0, x1) = (x ! ixConst 0, x ! ixConst 1)
       (t1, t2) = (1.0 - x0, x1 - x0 * x0)
    in t1 * t1 + 100.0 * t2 * t2
 
-generateLogRegX :: Expr Word64 -> Tab LogRegX (Expr Double)
+generateLogRegX :: Expr Word64 -> MatrixTab LogRegN LogRegD (Expr Double)
 generateLogRegX seed =
   let xKey = randSplitKey seed (lit 1)
    in forIx @LogRegX (\p -> randNormal01 xKey (castT (ixOrd (ixFst p) * 4 + ixOrd (ixSnd p))))
 
-generateLogRegLabels :: Expr Word64 -> Tab LogRegX (Expr Double) -> Tab LogRegLabels (Expr Int64)
+generateLogRegLabels :: Expr Word64 -> MatrixTab LogRegN LogRegD (Expr Double) -> VectorTab LogRegN (Expr Int64)
 generateLogRegLabels seed xMat =
   let wKey = randSplitKey seed (lit 2)
       epsKey = randSplitKey seed (lit 3)
@@ -171,9 +172,9 @@ generateLogRegLabels seed xMat =
 
 multiclassLogRegLoss ::
   Expr Double ->
-  Tab LogRegX (Expr Double) ->
-  Tab LogRegLabels (Expr Int64) ->
-  Tab LogRegParams (Expr Double) ->
+  MatrixTab LogRegN LogRegD (Expr Double) ->
+  VectorTab LogRegN (Expr Int64) ->
+  VectorTab LogRegDim (Expr Double) ->
   Expr Double
 multiclassLogRegLoss l2Reg xMat labels wVec =
   let logits = matmulT xMat (reshapeTab @LogRegW wVec)
@@ -185,10 +186,10 @@ multiclassLogRegLoss l2Reg xMat labels wVec =
    in ceSum / nSamples + 0.5 * l2Reg * quadranceT wVec
 
 evalLogRegAccuracyTensor ::
-  Tab LogRegX (Expr Double) ->
-  Tab LogRegLabels (Expr Int64) ->
-  Tab LogRegParams (Expr Double) ->
-  Tab ('IxFin 1) (Expr Double)
+  MatrixTab LogRegN LogRegD (Expr Double) ->
+  VectorTab LogRegN (Expr Int64) ->
+  VectorTab LogRegDim (Expr Double) ->
+  VectorTab 1 (Expr Double)
 evalLogRegAccuracyTensor xMat labels wVec =
   let logits = matmulT xMat (reshapeTab @LogRegW wVec)
       nSamples = lit (fromIntegral (natVal (Proxy @LogRegN)))
@@ -248,7 +249,22 @@ bfgsMinimizeJanus ::
   e (Ptr Double) ->
   e (Ptr Double) ->
   m ()
-bfgsMinimizeJanus objFn nMaxIters nMaxLS gtol x0Ptr outTrace outSummary outFinalX =
+bfgsMinimizeJanus = bfgsMinimizeJanusWith @i defaultCompileConfig
+
+bfgsMinimizeJanusWith ::
+  forall i m e.
+  (IxSet i, CmdParWorker m e) =>
+  CompileConfig ->
+  (Tab i (Expr Double) -> Expr Double) ->
+  e Int64 ->
+  e Int64 ->
+  e Double ->
+  e (Ptr Double) ->
+  e (Ptr Double) ->
+  e (Ptr Double) ->
+  e (Ptr Double) ->
+  m ()
+bfgsMinimizeJanusWith cCfg objFn nMaxIters nMaxLS gtol x0Ptr outTrace outSummary outFinalX =
   withJanusType @Double @e $
     withJanusType @Int64 @e $ do
       let dimStatic = fromMaybe 0 (sixStaticSize (six @i))
@@ -259,11 +275,11 @@ bfgsMinimizeJanus objFn nMaxIters nMaxLS gtol x0Ptr outTrace outSummary outFinal
             res <- k (fromVoidPtr raw :: e (Ptr Double))
             free raw
             pure res
-          !evalVG = compileTensor defaultCompileConfig emptyDimEnv (evalValueAndGradPacked objFn)
-          !evalDir = compileTensor defaultCompileConfig emptyDimEnv (bfgsSearchDirTensor @i)
-          !evalUpdH = compileTensor defaultCompileConfig emptyDimEnv (bfgsUpdateHTensor @i)
-          !evalNorm = compileTensor defaultCompileConfig emptyDimEnv (normT @i @Double)
-          !evalDot = compileTensor defaultCompileConfig emptyDimEnv (dotT @i @Double)
+          !evalVG = compileTensor cCfg emptyDimEnv (evalValueAndGradPacked objFn)
+          !evalDir = compileTensor cCfg emptyDimEnv (bfgsSearchDirTensor @i)
+          !evalUpdH = compileTensor cCfg emptyDimEnv (bfgsUpdateHTensor @i)
+          !evalNorm = compileTensor cCfg emptyDimEnv (normT @i @Double)
+          !evalDot = compileTensor cCfg emptyDimEnv (dotT @i @Double)
           setEye hP scaleVal =
             rangeM 0 dimE $ \r ->
               rangeM 0 dimE $ \c ->
@@ -410,10 +426,11 @@ bfgsMinimize opts bCfg cfg objFn x0Vec probName = do
                     JanusCCSE (Ptr Double) ->
                     JanusCCSE (Ptr Double) ->
                     JanusCMCSE ()
-                  cLoop = bfgsMinimizeJanus @i objFn
+                  cLoop = bfgsMinimizeJanusWith @i (mkCompileConfig opts) objFn
                in withJanusC @PortableC bCfg cLoop (\fn -> fn maxItersI maxLSI gtol pX0 pTrace pSummary pFinalX)
             BackendIO ->
-              bfgsMinimizeJanus @i
+              bfgsMinimizeJanusWith @i
+                (mkCompileConfig opts)
                 objFn
                 (Identity maxItersI)
                 (Identity maxLSI)
@@ -423,18 +440,19 @@ bfgsMinimize opts bCfg cfg objFn x0Vec probName = do
                 (Identity pSummary)
                 (Identity pFinalX)
             BackendCUDA -> do
-              let vgTab = evalValueAndGradPacked objFn
+              let cudaCfg = mkCUDACompileConfig opts
+                  vgTab = evalValueAndGradPacked objFn
                   l2Norm v = sqrt (VS.sum (VS.map (\z -> z * z) v))
                   isFin z = not (isNaN z || isInfinite z)
                   eyeInit = VS.generate (dimVal * dimVal) (\idx -> if idx `div` dimVal == idx `mod` dimVal then 1.0 else 0.0)
-              vg0 <- runTensorCUDAIO defaultCUDACompileConfig emptyDimEnv vgTab x0Vec
+              vg0 <- runTensorCUDAIO cudaCfg emptyDimEnv vgTab x0Vec
               let f0 = vg0 VS.! 0
                   g0 = VS.slice 1 dimVal vg0
                   lineSearch fCur xCur pCur slope ls alpha
                     | ls > bfgsMaxLineSearch cfg = pure Nothing
                     | otherwise = do
                         let xTry = VS.zipWith (\xk pk -> xk + alpha * pk) xCur pCur
-                        vgTry <- runTensorCUDAIO defaultCUDACompileConfig emptyDimEnv vgTab xTry
+                        vgTry <- runTensorCUDAIO cudaCfg emptyDimEnv vgTab xTry
                         let fTry = vgTry VS.! 0
                         if isFin fTry && fTry <= fCur + 1.0e-4 * alpha * slope
                           then pure (Just (alpha, xTry, fTry, VS.slice 1 dimVal vgTry))
@@ -445,7 +463,7 @@ bfgsMinimize opts bCfg cfg objFn x0Vec probName = do
                   loop it xCur fCur gCur gnCur hCur
                     | it >= maxIters || gnCur <= gtol = finish it xCur fCur gnCur
                     | otherwise = do
-                        pRaw <- runTensorCUDAIO defaultCUDACompileConfig emptyDimEnv (bfgsSearchDirTensor @i) hCur gCur
+                        pRaw <- runTensorCUDAIO cudaCfg emptyDimEnv (bfgsSearchDirTensor @i) hCur gCur
                         let slopeRaw = VS.sum (VS.zipWith (*) gCur pRaw)
                             (hEff, pEff, slopeEff) =
                               if not (isFin slopeRaw) || slopeRaw >= 0.0
@@ -460,7 +478,7 @@ bfgsMinimize opts bCfg cfg objFn x0Vec probName = do
                                 ys = VS.sum (VS.zipWith (*) yVec sVec)
                                 yy = VS.sum (VS.zipWith (*) yVec yVec)
                                 hScaled = if it == 0 && ys > 1.0e-14 && yy > 1.0e-14 then VS.map (* (ys / yy)) eyeInit else hEff
-                            hNext <- runTensorCUDAIO defaultCUDACompileConfig emptyDimEnv (bfgsUpdateHTensor @i) hScaled sVec yVec
+                            hNext <- runTensorCUDAIO cudaCfg emptyDimEnv (bfgsUpdateHTensor @i) hScaled sVec yVec
                             let gnNew = l2Norm gNew
                             mapM_ (uncurry (VSM.write mTrace)) [(3 * it, fNew), (3 * it + 1, gnNew), (3 * it + 2, alphaAcc)]
                             loop (it + 1) xNew fNew gNew gnNew hNext

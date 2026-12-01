@@ -31,7 +31,7 @@ import qualified Data.Vector.Storable.Mutable as VSM
 import Foreign.Ptr (Ptr)
 import Janus.Backend.C (JanusCCSE, JanusCMCSE, PortableC, withJanusC)
 import Janus.Backend.C.Build (CBuildConfig)
-import Janus.Examples.Common.CLI (CommonOpts (..), ExampleBackend (..))
+import Janus.Examples.Common.CLI (CommonOpts (..), ExampleBackend (..), mkCUDACompileConfig, mkCompileConfig)
 import Janus.Tensor
 
 -- | Clamp a scalar expression to @[lo, hi]@.
@@ -67,7 +67,7 @@ runIterateWithCtx opts bCfg dEnv nSteps stepFn ctxVec initVec
       let stSize = sixEvalSize dEnv (six @st)
           diagSize = sixEvalSize dEnv (six @diag)
           nStepsI = fromIntegral nSteps :: Int64
-          stepCfg = defaultCompileConfig {ccUseParallel = False}
+          stepCfg = (mkCompileConfig opts) {ccUseParallel = False}
       mFinal <- VSM.new stSize
       mDiags <- VSM.new (nSteps * diagSize)
       VS.unsafeWith ctxVec $ \pCtx ->
@@ -102,7 +102,7 @@ runIterateWithCtx opts bCfg dEnv nSteps stepFn ctxVec initVec
                         | otherwise = do
                             out <-
                               runTensorCUDAIO
-                                defaultCUDACompileConfig
+                                (mkCUDACompileConfig opts)
                                 dEnv
                                 stepFn
                                 (fromIntegral t :: Int64)

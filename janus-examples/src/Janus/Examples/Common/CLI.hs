@@ -1,11 +1,15 @@
 module Janus.Examples.Common.CLI
   ( ExampleBackend (..),
+    ExampleOpt (..),
     CommonOpts (..),
     parseBackend,
+    parseOpt,
     parseSeed,
     commonOptsParser,
     parseCommonOpts,
     mkCBuildConfig,
+    mkCompileConfig,
+    mkCUDACompileConfig,
     ensureOutputDir,
     runTensorWith,
     runValueAndGradWith,
@@ -28,10 +32,11 @@ import Janus.Tensor.Compile
     runTensorCUDAIO,
     runTensorIO,
   )
+import Janus.Tensor.Compile.ILP (OptBackend (..), defaultCPUILPConfig, defaultGPUILPConfig)
 import Janus.Tensor.IR (Expr, Tab)
 import Janus.Tensor.Index (DimEnv, IxSet)
-import Janus.Tensor.Lower.CPU (defaultCompileConfig)
-import Janus.Tensor.Lower.CUDA (defaultCUDACompileConfig)
+import Janus.Tensor.Lower.CPU (CompileConfig (..), defaultCompileConfig)
+import Janus.Tensor.Lower.CUDA (CUDACompileConfig (..), defaultCUDACompileConfig)
 import Options.Applicative
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory)
 import System.FilePath ((</>))
@@ -44,12 +49,19 @@ data ExampleBackend
   | BackendCUDA
   deriving (Eq, Ord, Show, Read, Bounded, Enum)
 
+-- | Optimizer selectable via @--opt@.
+data ExampleOpt
+  = OptModeClassic
+  | OptModeILP
+  deriving (Eq, Ord, Show, Read, Bounded, Enum)
+
 -- | Common CLI options shared by all Janus example executables.
 data CommonOpts = CommonOpts
   { optOutputDir :: !FilePath,
     optCacheDir :: !FilePath,
     optBackend :: !ExampleBackend,
-    optSeed :: !(Maybe Word64)
+    optSeed :: !(Maybe Word64),
+    optOptimizer :: !ExampleOpt
   }
   deriving (Eq, Show)
 
@@ -61,6 +73,14 @@ parseBackend s =
     "io" -> Right BackendIO
     "cuda" -> Right BackendCUDA
     _ -> Left ("Invalid backend '" ++ s ++ "'. Expected one of: c, io, cuda.")
+
+-- | Case-insensitive parser for 'ExampleOpt'.
+parseOpt :: String -> Either String ExampleOpt
+parseOpt s =
+  case map toLower s of
+    "classic" -> Right OptModeClassic
+    "ilp" -> Right OptModeILP
+    _ -> Left ("Invalid optimizer '" ++ s ++ "'. Expected one of: classic, ilp.")
 
 -- | Parse a non-negative 64-bit unsigned integer seed for @--seed@.
 parseSeed :: String -> Either String Word64
@@ -113,10 +133,20 @@ commonOptsParser defaultCacheDir slug =
               <> help "Optional non-negative deterministic PRNG seed"
           )
       )
+    <*> option
+      (eitherReader parseOpt)
+      ( long "opt"
+          <> metavar "classic|ilp"
+          <> value OptModeClassic
+          <> showDefaultWith renderOpt
+          <> help "Janus tensor optimizer (classic or ilp)"
+      )
   where
     renderBackend BackendC = "c"
     renderBackend BackendIO = "io"
     renderBackend BackendCUDA = "cuda"
+    renderOpt OptModeClassic = "classic"
+    renderOpt OptModeILP = "ilp"
 
 -- | Parse 'CommonOpts' together with an example-specific option parser.
 parseCommonOpts :: String -> Parser a -> IO (CommonOpts, a)
@@ -139,6 +169,20 @@ mkCBuildConfig opts = do
   createDirectoryIfMissing True (optCacheDir opts)
   pure (defaultCBuildConfig { _cBuildConfigCacheDir = optCacheDir opts })
 
+-- | Build the CPU 'CompileConfig' corresponding to 'optOptimizer'.
+mkCompileConfig :: CommonOpts -> CompileConfig
+mkCompileConfig opts =
+  case optOptimizer opts of
+    OptModeClassic -> defaultCompileConfig
+    OptModeILP -> defaultCompileConfig {ccOptBackend = OptILP defaultCPUILPConfig}
+
+-- | Build the CUDA 'CUDACompileConfig' corresponding to 'optOptimizer'.
+mkCUDACompileConfig :: CommonOpts -> CUDACompileConfig
+mkCUDACompileConfig opts =
+  case optOptimizer opts of
+    OptModeClassic -> defaultCUDACompileConfig
+    OptModeILP -> defaultCUDACompileConfig {cudaOptBackend = OptILP defaultGPUILPConfig}
+
 -- | Create the configured output directory if needed and return its path.
 ensureOutputDir :: CommonOpts -> IO FilePath
 ensureOutputDir opts = do
@@ -156,9 +200,9 @@ runTensorWith ::
   TensorHostFn IO f
 runTensorWith opts bCfg dEnv fn =
   case optBackend opts of
-    BackendC -> runTensorC bCfg defaultCompileConfig dEnv fn
-    BackendIO -> runTensorIO defaultCompileConfig dEnv fn
-    BackendCUDA -> runTensorCUDAIO defaultCUDACompileConfig dEnv fn
+    BackendC -> runTensorC bCfg (mkCompileConfig opts) dEnv fn
+    BackendIO -> runTensorIO (mkCompileConfig opts) dEnv fn
+    BackendCUDA -> runTensorCUDAIO (mkCUDACompileConfig opts) dEnv fn
 
 -- | Dispatch reverse-mode value-and-gradient evaluation to the selected backend.
 runValueAndGradWith ::
@@ -171,6 +215,6 @@ runValueAndGradWith ::
   IO (a, VS.Vector a)
 runValueAndGradWith opts bCfg dEnv fn xVec =
   case optBackend opts of
-    BackendC -> runValueAndGradC bCfg defaultCompileConfig dEnv fn xVec
-    BackendIO -> runValueAndGradIO defaultCompileConfig dEnv fn xVec
-    BackendCUDA -> runValueAndGradCUDAIO defaultCUDACompileConfig dEnv fn xVec
+    BackendC -> runValueAndGradC bCfg (mkCompileConfig opts) dEnv fn xVec
+    BackendIO -> runValueAndGradIO (mkCompileConfig opts) dEnv fn xVec
+    BackendCUDA -> runValueAndGradCUDAIO (mkCUDACompileConfig opts) dEnv fn xVec

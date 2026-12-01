@@ -41,7 +41,7 @@ import Janus.Tensor
     IxExpr,
     IxKind (..),
     IxSet,
-    Tab,
+    VectorTab,
     bindDim,
     castT,
     emptyDimEnv,
@@ -91,7 +91,7 @@ mcMeanAndStd ::
   (IxSet nIx) =>
   (IxExpr nIx -> Expr Double) ->
   Expr Double ->
-  Tab ('IxFin 2) (Expr Double)
+  VectorTab 2 (Expr Double)
 mcMeanAndStd sampleAt nF =
   let xs = forIx @nIx sampleAt
       totalSum = sumIx @nIx (xs !)
@@ -103,7 +103,7 @@ mcMeanAndStd sampleAt nF =
    in tabFromList [mean, std]
 
 -- | Monte Carlo dartboard (area) estimator: @4.0 * [x^2 + y^2 < 1.0]@.
-piAreaStats :: Expr Word64 -> Expr Double -> Tab ('IxFin 2) (Expr Double)
+piAreaStats :: Expr Word64 -> Expr Double -> VectorTab 2 (Expr Double)
 piAreaStats seed nF =
   let kArea = randSplitKey seed (lit 1)
       kX = randSplitKey kArea (lit 0)
@@ -118,7 +118,7 @@ piAreaStats seed nF =
         nF
 
 -- | Monte Carlo average-value (integration) estimator: @4.0 * sqrt(1.0 - x^2)@.
-piAvgValStats :: Expr Word64 -> Expr Double -> Tab ('IxFin 2) (Expr Double)
+piAvgValStats :: Expr Word64 -> Expr Double -> VectorTab 2 (Expr Double)
 piAvgValStats seed nF =
   let kAvg = randSplitKey seed (lit 2)
    in mcMeanAndStd @('IxDyn "N")

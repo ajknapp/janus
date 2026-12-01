@@ -135,8 +135,8 @@ normalizeV3E v = (1.0 / sqrt (dot v v + 1.0e-24)) *^ v
 calcNormalAD :: ObjectGeom -> V3 (Expr Double) -> V3 (Expr Double)
 calcNormalAD obj = normalizeV3E . gradRev (sdObject obj)
 
--- | Staged reverse-mode AD unit normal via 'grad' on a 3-vector 'Tab'.
-calcNormalStaged :: ObjectGeom -> Tab ('IxFin 3) (Expr Double) -> Tab ('IxFin 3) (Expr Double)
+-- | Staged reverse-mode AD unit normal via 'grad' on a 3-vector 'VectorTab'.
+calcNormalStaged :: ObjectGeom -> VectorTab 3 (Expr Double) -> VectorTab 3 (Expr Double)
 calcNormalStaged obj pTab =
   let g = grad (sdObject obj . tabToV3) pTab
       invL = 1.0 / sqrt (quadranceT g + 1.0e-24)

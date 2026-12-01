@@ -66,7 +66,7 @@ import Janus.Tensor.Compile.Cluster
     clusterDeps,
     clusterManifestOutputs,
   )
-import Janus.Tensor.Compile.Fuse (substIxVar, substIxVarInIx)
+import Janus.Tensor.Compile.Fuse (substIxVarInIxWithFresh, substIxVarWithFresh)
 import Janus.Tensor.Compile.ILP.Cost
   ( ILPCostModel (..),
     evalSIxSafe,
@@ -1406,11 +1406,11 @@ reconstructClusters cfg fg sol vars =
                       NFor _ sh v body ->
                         case eqSIx (ixExprShape ix') sh of
                           Just Refl -> do
-                            let substBody = substIxVar v ix' body
+                            substBody <- substIxVarWithFresh v ix' body
                             rewriteExpr (fgnId srcN) Nothing IM.empty substBody
-                          Nothing ->
-                            let substBody = substIxVar v (IxFromOrd sh (mkOrd ix')) body
-                             in rewriteExpr (fgnId srcN) Nothing IM.empty substBody
+                          Nothing -> do
+                            substBody <- substIxVarWithFresh v (IxFromOrd sh (mkOrd ix')) body
+                            rewriteExpr (fgnId srcN) Nothing IM.empty substBody
                       NReindex _ morph inner ->
                         case morph of
                           MorphIso iso ->
@@ -1463,9 +1463,9 @@ reconstructClusters cfg fg sol vars =
             ixV = IxVar loopVar loopSh
         case fgnRaw n of
           SomeRawNode (NFor _ sh v body) -> do
-            let bodyAtLoop = case eqSIx loopSh sh of
-                  Just Refl -> substIxVar v ixV body
-                  Nothing -> substIxVar v (IxFromOrd sh (mkOrd ixV)) body
+            bodyAtLoop <- case eqSIx loopSh sh of
+              Just Refl -> substIxVarWithFresh v ixV body
+              Nothing -> substIxVarWithFresh v (IxFromOrd sh (mkOrd ixV)) body
             body' <- rewriteExpr nid (Just loopVar) regMap bodyAtLoop
             pure (SomeClusterBinding dig sVar man nEl eB body', regMap')
           SomeRawNode (NReindex _ morph inner) -> do
@@ -1681,8 +1681,8 @@ reconstructClusters cfg fg sol vars =
                 let replIx = case eqSIx srcSh sj of
                       Just Refl -> ixV
                       Nothing -> IxFromOrd sj (mkOrd ixV)
-                    dstIxSubst = substIxVarInIx v replIx dstIx
-                    valSubst = substIxVar v replIx valE
+                dstIxSubst <- substIxVarInIxWithFresh v replIx dstIx
+                valSubst <- substIxVarWithFresh v replIx valE
                 dstIx' <- rewriteIxOnly nid dstIxSubst
                 valE' <- rewriteExpr nid (Just lv) reg valSubst
                 pure (SomeScatterOp (fgnDigest n) cm dstSh (fgnNumElems n) (fgnElemBytes n) dstIx' valE')

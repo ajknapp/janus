@@ -42,7 +42,9 @@ import Janus.Tensor
   ( AddOp,
     Expr,
     IxKind (..),
+    ScalarTab,
     Tab,
+    VectorTab,
     accumWrite,
     bindDim,
     bnot,
@@ -118,7 +120,7 @@ binomialPMFTab nF p = forIx (binomialPMF nF p . ixOrd)
 binomialSamples :: Expr Word64 -> Expr Double -> Expr Double -> Tab ('IxDyn "N") (Expr Int64)
 binomialSamples seed nF p =
   let pmfTab = binomialPMFTab nF p
-      maxPTab = forIx @'IxUnit (\_ -> maxIx @('IxDyn "K") (pmfTab !))
+      maxPTab = forIx (\_ -> maxIx @('IxDyn "K") (pmfTab !)) :: ScalarTab (Expr Double)
       maxP = maxPTab ! ixConst 0
       nPlus1 = shapeSize @('IxDyn "K")
    in forIx @('IxDyn "N") $ \i ->
@@ -145,7 +147,7 @@ binomialHistogram samples =
       accumWrite acc (ixFromOrd @('IxDyn "K") (samples ! i)) 1.0
 
 -- | Sample @(mean, variance)@ from drawn integer samples via 'sumIx'.
-binomialSampleStats :: Expr Double -> Tab ('IxDyn "N") (Expr Int64) -> Tab ('IxFin 2) (Expr Double)
+binomialSampleStats :: Expr Double -> Tab ('IxDyn "N") (Expr Int64) -> VectorTab 2 (Expr Double)
 binomialSampleStats nSamplesF samples =
   let sTab = forIx @('IxDyn "N") (castT . (samples !)) :: Tab ('IxDyn "N") (Expr Double)
       mean = sumIx @('IxDyn "N") (sTab !) / nSamplesF
@@ -172,7 +174,7 @@ binomialMetrics ::
   Expr Double ->
   Expr Double ->
   Tab ('IxProd ('IxDyn "K") ('IxFin 2)) (Expr Double) ->
-  Tab ('IxFin 6) (Expr Double)
+  VectorTab 6 (Expr Double)
 binomialMetrics nSamplesF nF p histAndPmf =
   let cnt k = histAndPmf ! ixPair k (ixConst 0)
       pmf k = histAndPmf ! ixPair k (ixConst 1)

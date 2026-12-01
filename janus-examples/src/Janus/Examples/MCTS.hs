@@ -100,7 +100,7 @@ data MCTSResult = MCTSResult
   }
   deriving (Eq, Show)
 
-pow4Tab :: Tab ('IxFin NumMoves) (Expr Int64)
+pow4Tab :: VectorTab NumMoves (Expr Int64)
 pow4Tab = tabFromList [lit (4 ^ k) | k <- [0 :: Int .. 8]]
 
 cellAtE :: Expr Int64 -> Expr Int64 -> Expr Int64
@@ -126,7 +126,7 @@ mctsSearchKernel ::
   Expr Int64 ->
   Expr Double ->
   Expr Word64 ->
-  Tab ('IxFin OutLen) (Expr Double)
+  VectorTab OutLen (Expr Double)
 mctsSearchKernel initBoard initPlayer numSims explC seed = runTensorST $ do
   boardTab <- newMTab (forIx @('IxFin MaxNodes) (const (0 :: Expr Int64)))
   playerTab <- newMTab (forIx @('IxFin MaxNodes) (const (1 :: Expr Int64)))

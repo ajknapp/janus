@@ -23,10 +23,12 @@ import Janus.Backend.C.Build (CBuildConfig (..))
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ExampleBackend (..),
+    ExampleOpt (..),
     commonOptsParser,
     ensureOutputDir,
     mkCBuildConfig,
     parseBackend,
+    parseOpt,
     parseSeed,
     runTensorWith,
     runValueAndGradWith,
@@ -73,8 +75,8 @@ import qualified Janus.Examples.MD as MD
 import Janus.Tensor.AD (gradScalar)
 import Janus.Tensor.Compile (runTensorC, runTensorIO)
 import Janus.Tensor.DSL (castT, forIx, ixConst, ixOrd, lit, (!))
-import Janus.Tensor.IR (Expr, Tab)
-import Janus.Tensor.Index (IxKind (..), bindDim, emptyDimEnv)
+import Janus.Tensor.IR (Expr, Tab, VectorTab)
+import Janus.Tensor.Index (bindDim, emptyDimEnv)
 import Janus.Tensor.Lower.CPU (defaultCompileConfig)
 import Options.Applicative
   ( ParserResult (..),
@@ -188,7 +190,7 @@ pngTests =
           Right chunks -> assertFailure ("Unexpected PNG chunks: " ++ show (map fst chunks)),
       testCase "writePNGGray, writePNGRGB, writePNGViridis, and writePPM files" $
         withTempDir "img" $ \dir -> do
-          ensureOutputDir (CommonOpts dir (dir </> "cache") BackendIO Nothing) >>= \_ -> pure ()
+          ensureOutputDir (CommonOpts dir (dir </> "cache") BackendIO Nothing OptModeClassic) >>= \_ -> pure ()
           let grayVals = VS.fromList [-0.5, 0.0, 0.5, 1.0, 1.5, 0.0 / 0.0]
               rgbVals = VS.fromList [0.0, 0.5, 1.0, 1.0, 0.5, 0.0]
               ppmBytes = VS.fromList [10, 20, 30, 40, 50, 60]
@@ -242,7 +244,7 @@ pngTests =
         assertBool "invalid width throws IOError" caught,
       testCase "64-bit Int overflow and >Word32 dims throw IOError without writing file" $
         withTempDir "img-overflow" $ \dir -> do
-          _ <- ensureOutputDir (CommonOpts dir (dir </> "cache") BackendIO Nothing)
+          _ <- ensureOutputDir (CommonOpts dir (dir </> "cache") BackendIO Nothing OptModeClassic)
           let badGray = dir </> "overflow_gray.png"
               badRgb = dir </> "overflow_rgb.png"
               bad32 = dir </> "over32.png"
@@ -296,7 +298,7 @@ plotTests =
           (escapeXML "<tag attr=\"a\" & 'b'>"),
       testCase "writeScatterSVG and writeLineSVG handle empty, NaN, zero-span, and XML chars" $
         withTempDir "plot" $ \dir -> do
-          _ <- ensureOutputDir (CommonOpts dir (dir </> "cache") BackendIO Nothing)
+          _ <- ensureOutputDir (CommonOpts dir (dir </> "cache") BackendIO Nothing OptModeClassic)
           let emptySvg = dir </> "empty.svg"
               constSvg = dir </> "const.svg"
               lineSvg = dir </> "line.svg"
@@ -339,7 +341,7 @@ plotTests =
           assertBool "Custom line no 100%" (not ("100%" `isInfixOf` customLineTxt)),
       testCase "writeStringCSV and writeCSV RFC 4180 quoting" $
         withTempDir "csv" $ \dir -> do
-          _ <- ensureOutputDir (CommonOpts dir (dir </> "cache") BackendIO Nothing)
+          _ <- ensureOutputDir (CommonOpts dir (dir </> "cache") BackendIO Nothing OptModeClassic)
           let strPath = dir </> "strings.csv"
               numPath = dir </> "nums.csv"
           writeStringCSV strPath ["col,1", "plain"] [["a\"b", "ok"], ["line1\nline2", "x"]]
@@ -358,7 +360,7 @@ plotTests =
         assertBool "asciiPlot bordered" ("+--------------------+" `isPrefixOf` out),
       testCase "extreme finite Double spans produce finite SVG coords, concise ticks, and distinct asciiPlot points" $
         withTempDir "plot-extreme" $ \dir -> do
-          _ <- ensureOutputDir (CommonOpts dir (dir </> "cache") BackendIO Nothing)
+          _ <- ensureOutputDir (CommonOpts dir (dir </> "cache") BackendIO Nothing OptModeClassic)
           let widePts = [(-1.0e308, 0.0), (1.0e308, 0.0)]
               singleExtreme = [(1.0e308, -1.0e308)]
               scatterWide = dir </> "scatter_wide.svg"
@@ -400,7 +402,12 @@ cliTests =
         assertEqual "cuda" (Right BackendCUDA) (parseBackend "CuDa")
         case parseBackend "tpu" of
           Left _ -> pure ()
-          Right b -> assertFailure ("Unexpectedly parsed backend: " ++ show b),
+          Right b -> assertFailure ("Unexpectedly parsed backend: " ++ show b)
+        assertEqual "opt classic" (Right OptModeClassic) (parseOpt "Classic")
+        assertEqual "opt ilp" (Right OptModeILP) (parseOpt "ILP")
+        case parseOpt "greedy" of
+          Left _ -> pure ()
+          Right o -> assertFailure ("Unexpectedly parsed opt: " ++ show o),
       testCase "commonOptsParser parses defaults and flags" $ do
         let p = info (commonOptsParser "/tmp/cache" "mandelbrot" <**> helper) mempty
         case execParserPure defaultPrefs p [] of
@@ -409,13 +416,15 @@ cliTests =
             assertEqual "default cache" "/tmp/cache" (optCacheDir opts)
             assertEqual "default backend" BackendC (optBackend opts)
             assertEqual "default seed" Nothing (optSeed opts)
+            assertEqual "default opt" OptModeClassic (optOptimizer opts)
           res -> assertFailure ("Default parse failed: " ++ show res)
-        case execParserPure defaultPrefs p ["-o", "/tmp/out", "--cache-dir", "/tmp/c2", "--backend", "IO", "--seed", "42"] of
+        case execParserPure defaultPrefs p ["-o", "/tmp/out", "--cache-dir", "/tmp/c2", "--backend", "IO", "--seed", "42", "--opt", "ilp"] of
           Success opts -> do
             assertEqual "custom output" "/tmp/out" (optOutputDir opts)
             assertEqual "custom cache" "/tmp/c2" (optCacheDir opts)
             assertEqual "custom backend" BackendIO (optBackend opts)
             assertEqual "custom seed" (Just 42) (optSeed opts)
+            assertEqual "custom opt" OptModeILP (optOptimizer opts)
           res -> assertFailure ("Flag parse failed: " ++ show res),
       testCase "parseSeed and --seed flag accept valid Word64 and reject negative/overflow/non-numeric inputs" $ do
         let p = info (commonOptsParser "/tmp/cache" "mandelbrot" <**> helper) mempty
@@ -439,8 +448,8 @@ cliTests =
         withTempDir "cli" $ \dir -> do
           let outDir = dir </> "out"
               cacheDir = dir </> "cache"
-              optsIO = CommonOpts outDir cacheDir BackendIO (Just 7)
-              optsC = CommonOpts outDir cacheDir BackendC (Just 7)
+              optsIO = CommonOpts outDir cacheDir BackendIO (Just 7) OptModeClassic
+              optsC = CommonOpts outDir cacheDir BackendC (Just 7) OptModeClassic
           createdOut <- ensureOutputDir optsIO
           assertEqual "ensureOutputDir returns path" outDir createdOut
           assertBool "output dir exists" =<< doesDirectoryExist outDir
@@ -448,7 +457,7 @@ cliTests =
           assertEqual "cache dir in CBuildConfig" cacheDir (_cBuildConfigCacheDir bCfg)
           assertBool "cache dir exists" =<< doesDirectoryExist cacheDir
 
-          let prog :: Tab ('IxFin 4) (Expr Double) -> Tab ('IxFin 4) (Expr Double)
+          let prog :: VectorTab 4 (Expr Double) -> VectorTab 4 (Expr Double)
               prog x = forIx (\i -> (x ! i) * 2.0 + 1.0)
               xIn = VS.fromList [1.0, 2.0, 3.0, 4.0]
           yIO <- runTensorWith optsIO bCfg emptyDimEnv prog xIn
@@ -456,7 +465,7 @@ cliTests =
           assertEqual "runTensorWith IO" (VS.fromList [3.0, 5.0, 7.0, 9.0]) yIO
           assertEqual "runTensorWith C" yIO yC
 
-          let lossFn :: Tab ('IxFin 2) (Expr Double) -> Expr Double
+          let lossFn :: VectorTab 2 (Expr Double) -> Expr Double
               lossFn v =
                 let a = v ! ixConst 0
                     b = v ! ixConst 1
@@ -475,8 +484,8 @@ prngTests =
     "PRNG (Janus.Tensor IO & C parity)"
     [ testCase "randUniform01 parity (|io - c| <= 1e-15) and [0, 1) bounds" $
         withTempDir "prng-u01" $ \dir -> do
-          bCfg <- mkCBuildConfig (CommonOpts dir (dir </> "cache") BackendC Nothing)
-          let prog :: Expr Word64 -> Tab ('IxFin 1024) (Expr Double)
+          bCfg <- mkCBuildConfig (CommonOpts dir (dir </> "cache") BackendC Nothing OptModeClassic)
+          let prog :: Expr Word64 -> VectorTab 1024 (Expr Double)
               prog seed = forIx (\i -> randUniform01 seed (castT (ixOrd i)))
               seedVal = 0x123456789abcdef0 :: Word64
           uIO <- runTensorIO defaultCompileConfig emptyDimEnv prog seedVal
@@ -486,8 +495,8 @@ prngTests =
           assertBool "IO vs C parity <= 1e-15" (VS.and (VS.zipWith (\a b -> abs (a - b) <= 1e-15) uIO uC)),
       testCase "randIndex bounds, n <= 0 guard, and IO/C parity" $
         withTempDir "prng-idx" $ \dir -> do
-          bCfg <- mkCBuildConfig (CommonOpts dir (dir </> "cache") BackendC Nothing)
-          let prog :: Expr Word64 -> Expr Int64 -> Tab ('IxFin 256) (Expr Int64)
+          bCfg <- mkCBuildConfig (CommonOpts dir (dir </> "cache") BackendC Nothing OptModeClassic)
+          let prog :: Expr Word64 -> Expr Int64 -> VectorTab 256 (Expr Int64)
               prog seed n = forIx (\i -> randIndex seed (castT (ixOrd i)) n)
           idxIO <- runTensorIO defaultCompileConfig emptyDimEnv prog 99 10
           idxC <- runTensorC bCfg defaultCompileConfig emptyDimEnv prog 99 10
@@ -504,22 +513,22 @@ prngTests =
           assertBool "n=-5 returns 0 in C" (VS.all (== 0) negC),
       testCase "randNormal01 & randNormalPair01 parity, finite stats, and randSplitKey" $
         withTempDir "prng-norm" $ \dir -> do
-          bCfg <- mkCBuildConfig (CommonOpts dir (dir </> "cache") BackendC Nothing)
+          bCfg <- mkCBuildConfig (CommonOpts dir (dir </> "cache") BackendC Nothing OptModeClassic)
           let nSamples = 4096 :: Int
-              prog :: Expr Word64 -> Tab ('IxFin 4096) (Expr Double)
+              prog :: Expr Word64 -> VectorTab 4096 (Expr Double)
               prog seed = forIx (\i -> randNormal01 seed (castT (ixOrd i)))
-              pairProg :: Expr Word64 -> Tab ('IxFin 32) (Expr Double)
+              pairProg :: Expr Word64 -> VectorTab 32 (Expr Double)
               pairProg seed =
                 forIx
                   ( \i ->
                       let (z0, z1) = randNormalPair01 seed (castT (ixOrd i))
                        in z0 + z1
                   )
-              splitProg :: Expr Word64 -> Tab ('IxFin 16) (Expr Word64)
+              splitProg :: Expr Word64 -> VectorTab 16 (Expr Word64)
               splitProg seed =
                 let sub = randSplitKey seed (lit 777)
                  in forIx (\i -> randBits sub (castT (ixOrd i)))
-              baseProg :: Expr Word64 -> Tab ('IxFin 16) (Expr Word64)
+              baseProg :: Expr Word64 -> VectorTab 16 (Expr Word64)
               baseProg seed = forIx (\i -> randBits seed (castT (ixOrd i)))
 
           zIO <- runTensorIO defaultCompileConfig emptyDimEnv prog 424242
@@ -540,7 +549,7 @@ prngTests =
           assertBool "randSplitKey produces distinct stream" (sIO /= bIO),
       testCase "gradScalar with CustomScalarADRule does not abort" $
         withTempDir "prng-ad" $ \dir -> do
-          bCfg <- mkCBuildConfig (CommonOpts dir (dir </> "cache") BackendC Nothing)
+          bCfg <- mkCBuildConfig (CommonOpts dir (dir </> "cache") BackendC Nothing OptModeClassic)
           let gradProg :: Expr Double -> Expr Double
               gradProg x0 =
                 gradScalar (\x -> x * randNormal01 (lit 42) (lit 0)) x0
@@ -556,8 +565,8 @@ prngTests =
           seed <- forAll (Gen.word64 Range.constantBounded)
           (uIO, uC) <- H.evalIO $
             withTempDir ("hh-" ++ show (seed `mod` 1000)) $ \dir -> do
-              bCfg <- mkCBuildConfig (CommonOpts dir (dir </> "cache") BackendC Nothing)
-              let prog :: Expr Word64 -> Tab ('IxFin 16) (Expr Double)
+              bCfg <- mkCBuildConfig (CommonOpts dir (dir </> "cache") BackendC Nothing OptModeClassic)
+              let prog :: Expr Word64 -> VectorTab 16 (Expr Double)
                   prog s = forIx (\i -> randUniform01 s (castT (ixOrd i)))
               a <- runTensorIO defaultCompileConfig emptyDimEnv prog seed
               b <- runTensorC bCfg defaultCompileConfig emptyDimEnv prog seed
@@ -617,7 +626,7 @@ validationAndLoadingTests =
             },
       testCase "FluidSim.floorClampedInt64 handles 2048 without 2047 clamp and oversized grid creates no output dir" $
         withTempDir "fluid-2048" $ \dir -> do
-          bCfg <- mkCBuildConfig (CommonOpts dir (dir </> "cache") BackendC Nothing)
+          bCfg <- mkCBuildConfig (CommonOpts dir (dir </> "cache") BackendC Nothing OptModeClassic)
           let prog :: Expr Double -> Expr Int64
               prog x = FluidSim.floorClampedInt64 (lit 2048) x
           fIO <- runTensorIO defaultCompileConfig emptyDimEnv prog 2048.75
@@ -627,7 +636,7 @@ validationAndLoadingTests =
           let uncreatedOut = dir </> "oversize_out"
           threw <-
             ( FluidSim.runWith
-                (CommonOpts uncreatedOut (dir </> "cache") BackendC Nothing)
+                (CommonOpts uncreatedOut (dir </> "cache") BackendC Nothing OptModeClassic)
                 (FluidSim.defaultFluidConfig {FluidSim.fcWidth = 2052, FluidSim.fcHeight = 4, FluidSim.fcSteps = 2})
                 >> pure False
             )
@@ -636,7 +645,7 @@ validationAndLoadingTests =
           assertBool "oversize_out must not be created" . not =<< doesDirectoryExist uncreatedOut,
       testCase "MD.floorE, MD.wrapBoxE, MD.minImageE, AD ljPotential, and MD.runMD (--dt 2.0/--temp 100.0 and --dt 1e10/--temp 1e14) stay bounded in [0, L) on IO and C" $
         withTempDir "md-wrap" $ \dir -> do
-          bCfg <- mkCBuildConfig (CommonOpts dir (dir </> "cache") BackendC Nothing)
+          bCfg <- mkCBuildConfig (CommonOpts dir (dir </> "cache") BackendC Nothing OptModeClassic)
           let boxL = 6.4 :: Double
               inputs =
                 [ -3.141592653589793e22,
@@ -652,11 +661,11 @@ validationAndLoadingTests =
                   (4.5e15 + 0.5) * boxL,
                   3.141592653589793e22
                 ]
-              floorProg :: Tab ('IxFin 2) (Expr Double) -> Tab ('IxFin 2) (Expr Double)
+              floorProg :: VectorTab 2 (Expr Double) -> VectorTab 2 (Expr Double)
               floorProg ys = forIx (\i -> MD.floorE (ys ! i))
-              wrapProg :: Tab ('IxFin 12) (Expr Double) -> Tab ('IxFin 12) (Expr Double)
+              wrapProg :: VectorTab 12 (Expr Double) -> VectorTab 12 (Expr Double)
               wrapProg xs = forIx (\i -> MD.wrapBoxE (lit boxL) (xs ! i))
-              minImgProg :: Tab ('IxFin 12) (Expr Double) -> Tab ('IxFin 12) (Expr Double)
+              minImgProg :: VectorTab 12 (Expr Double) -> VectorTab 12 (Expr Double)
               minImgProg ds = forIx (\i -> MD.minImageE (lit boxL) (ds ! i))
               floorIn = VS.fromList [4.5e15 + 0.5, -(4.5e15 + 0.5)]
               inVec = VS.fromList inputs
@@ -682,8 +691,8 @@ validationAndLoadingTests =
               epsFd = 1.0e-6
               ljFn :: Tab MD.Pos2D (Expr Double) -> Expr Double
               ljFn = MD.ljPotential (lit boxL) (lit 2.5) (lit 1.0) (lit 1.0)
-          (uPairIO, gPairIO) <- runValueAndGradWith (CommonOpts dir (dir </> "cache") BackendIO Nothing) bCfg dEnv2 ljFn posPair
-          (uPairC, gPairC) <- runValueAndGradWith (CommonOpts dir (dir </> "cache") BackendC Nothing) bCfg dEnv2 ljFn posPair
+          (uPairIO, gPairIO) <- runValueAndGradWith (CommonOpts dir (dir </> "cache") BackendIO Nothing OptModeClassic) bCfg dEnv2 ljFn posPair
+          (uPairC, gPairC) <- runValueAndGradWith (CommonOpts dir (dir </> "cache") BackendC Nothing OptModeClassic) bCfg dEnv2 ljFn posPair
           assertBool "ljPotential IO vs C value" (abs (uPairIO - uPairC) < 1e-12)
           assertBool "ljPotential IO vs C grad" (VS.and (VS.zipWith (\a b -> abs (a - b) < 1e-10) gPairIO gPairC))
           mapM_
@@ -711,8 +720,8 @@ validationAndLoadingTests =
                     MD.mdSteps = 5
                   }
               checkMDRun lbl sub cfg = do
-                resIO <- MD.runMD (CommonOpts (dir </> (sub ++ "-io")) (dir </> "cache") BackendIO (Just 42)) cfg
-                resC <- MD.runMD (CommonOpts (dir </> (sub ++ "-c")) (dir </> "cache") BackendC (Just 42)) cfg
+                resIO <- MD.runMD (CommonOpts (dir </> (sub ++ "-io")) (dir </> "cache") BackendIO (Just 42) OptModeClassic) cfg
+                resC <- MD.runMD (CommonOpts (dir </> (sub ++ "-c")) (dir </> "cache") BackendC (Just 42) OptModeClassic) cfg
                 let checkMDRes tag res = do
                       let ps = MD.mdrFinalPos res
                           recs = MD.mdrRecords res
@@ -745,7 +754,7 @@ validationAndLoadingTests =
         MCTS.validateConfig (base {MCTS.mctsExploration = -1.0}),
       testCase "LevenshteinDistance.cleanDictLines, loadDictionary, and runWithOpts handle CRLF/whitespace, reject invalid --dict, and preserve fallback" $
         withTempDir "lev-dict" $ \dir -> do
-          _ <- ensureOutputDir (CommonOpts dir (dir </> "cache") BackendIO Nothing)
+          _ <- ensureOutputDir (CommonOpts dir (dir </> "cache") BackendIO Nothing OptModeClassic)
           assertEqual
             "cleanDictLines CRLF"
             ["alpha", "beta", "gamma"]
@@ -798,7 +807,7 @@ validationAndLoadingTests =
 
           runThrew <-
             ( Lev.runWithOpts
-                (CommonOpts uncreatedOut (dir </> "uncreated_cache") BackendIO Nothing)
+                (CommonOpts uncreatedOut (dir </> "uncreated_cache") BackendIO Nothing OptModeClassic)
                 (Lev.LevenshteinOpts Nothing Nothing Nothing (Just missingPath))
                 >> pure False
             )

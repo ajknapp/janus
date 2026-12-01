@@ -33,6 +33,7 @@ import Janus.Examples.Common.Image (writePNGGray)
 import Janus.Tensor
   ( Expr,
     IxKind (..),
+    MatrixTab,
     Tab,
     bindDim,
     castT,
@@ -79,7 +80,7 @@ validateConfig cfg =
     ioError (userError ("dither: width and height must be positive, got " ++ show (dcWidth cfg) ++ "x" ++ show (dcHeight cfg)))
 
 -- | Normalized @4x4@ Bayer ordered-dither threshold matrix.
-bayerMatrix :: Tab ('IxProd ('IxFin 4) ('IxFin 4)) (Expr Double)
+bayerMatrix :: MatrixTab 4 4 (Expr Double)
 bayerMatrix =
   tabFromList $
     map (\v -> lit (v / 17.0)) [1, 9, 3, 11, 13, 5, 15, 7, 4, 12, 2, 10, 16, 8, 14, 6]

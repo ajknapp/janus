@@ -112,9 +112,9 @@ rbfKernelExpr ell x1 x2 =
 solveLinearST ::
   forall n.
   (KnownNat n) =>
-  Tab ('IxProd ('IxFin n) ('IxFin n)) (Expr Double) ->
-  Tab ('IxFin n) (Expr Double) ->
-  Tab ('IxFin n) (Expr Double)
+  MatrixTab n n (Expr Double) ->
+  VectorTab n (Expr Double) ->
+  VectorTab n (Expr Double)
 solveLinearST = solveLinear
 
 -- | Generate synthetic training samples @(x_i, y_noisy_i, y_true_i)@ in Janus.
@@ -123,7 +123,7 @@ generateRegressionData ::
   (KnownNat n) =>
   Expr Word64 ->
   Expr Double ->
-  Tab ('IxProd ('IxFin n) ('IxFin 3)) (Expr Double)
+  MatrixTab n 3 (Expr Double)
 generateRegressionData seed sigma =
   let noiseKey = randSplitKey seed (lit 1)
       xs = forIx @('IxFin n) (randUniform01 seed . castT . ixOrd)
@@ -137,9 +137,9 @@ rbfSolveAlpha ::
   (KnownNat n) =>
   Expr Double ->
   Expr Double ->
-  Tab ('IxFin n) (Expr Double) ->
-  Tab ('IxFin n) (Expr Double) ->
-  Tab ('IxFin n) (Expr Double)
+  VectorTab n (Expr Double) ->
+  VectorTab n (Expr Double) ->
+  VectorTab n (Expr Double)
 rbfSolveAlpha ell lambdaRbf xsTrain ysTrain =
   let gram =
         forIx @('IxProd ('IxFin n) ('IxFin n)) $ \p ->
@@ -151,10 +151,10 @@ rbfPredict ::
   forall n m.
   (KnownNat n, KnownNat m) =>
   Expr Double ->
-  Tab ('IxFin n) (Expr Double) ->
-  Tab ('IxFin n) (Expr Double) ->
-  Tab ('IxFin m) (Expr Double) ->
-  Tab ('IxFin m) (Expr Double)
+  VectorTab n (Expr Double) ->
+  VectorTab n (Expr Double) ->
+  VectorTab m (Expr Double) ->
+  VectorTab m (Expr Double)
 rbfPredict ell xsTrain alpha xQuery =
   matvecT (forIx (\p -> rbfKernelExpr ell (xQuery ! ixFst p) (xsTrain ! ixSnd p))) alpha
 
@@ -164,10 +164,10 @@ rbfKernelRidge ::
   (KnownNat n, KnownNat m) =>
   Expr Double ->
   Expr Double ->
-  Tab ('IxFin n) (Expr Double) ->
-  Tab ('IxFin n) (Expr Double) ->
-  Tab ('IxFin m) (Expr Double) ->
-  Tab ('IxFin m) (Expr Double)
+  VectorTab n (Expr Double) ->
+  VectorTab n (Expr Double) ->
+  VectorTab m (Expr Double) ->
+  VectorTab m (Expr Double)
 rbfKernelRidge ell lambdaRbf xsTrain ysTrain =
   rbfPredict ell xsTrain (rbfSolveAlpha ell lambdaRbf xsTrain ysTrain)
 
@@ -176,8 +176,8 @@ rbfKernelRidge ell lambdaRbf xsTrain ysTrain =
 basisDesignMatrix ::
   forall n.
   (KnownNat n) =>
-  Tab ('IxFin n) (Expr Double) ->
-  Tab ('IxProd ('IxFin n) ('IxFin NBasis)) (Expr Double)
+  VectorTab n (Expr Double) ->
+  MatrixTab n NBasis (Expr Double)
 basisDesignMatrix xs =
   forIx $ \p ->
     let x = xs ! ixFst p
@@ -191,9 +191,9 @@ basisSolveWeights ::
   forall n.
   (KnownNat n) =>
   Expr Double ->
-  Tab ('IxFin n) (Expr Double) ->
-  Tab ('IxFin n) (Expr Double) ->
-  Tab ('IxFin NBasis) (Expr Double)
+  VectorTab n (Expr Double) ->
+  VectorTab n (Expr Double) ->
+  VectorTab NBasis (Expr Double)
 basisSolveWeights lambdaBasis xsTrain ysTrain =
   let phi = basisDesignMatrix xsTrain
       phiT = transposeTab phi
@@ -205,9 +205,9 @@ basisSolveWeights lambdaBasis xsTrain ysTrain =
 basisPredict ::
   forall m.
   (KnownNat m) =>
-  Tab ('IxFin NBasis) (Expr Double) ->
-  Tab ('IxFin m) (Expr Double) ->
-  Tab ('IxFin m) (Expr Double)
+  VectorTab NBasis (Expr Double) ->
+  VectorTab m (Expr Double) ->
+  VectorTab m (Expr Double)
 basisPredict weights xQuery = matvecT (basisDesignMatrix xQuery) weights
 
 -- | End-to-end explicit Fourier + linear basis ridge regression on @xQuery@.
@@ -215,25 +215,25 @@ basisRidge ::
   forall n m.
   (KnownNat n, KnownNat m) =>
   Expr Double ->
-  Tab ('IxFin n) (Expr Double) ->
-  Tab ('IxFin n) (Expr Double) ->
-  Tab ('IxFin m) (Expr Double) ->
-  Tab ('IxFin m) (Expr Double)
+  VectorTab n (Expr Double) ->
+  VectorTab n (Expr Double) ->
+  VectorTab m (Expr Double) ->
+  VectorTab m (Expr Double)
 basisRidge lambdaBasis xsTrain ysTrain =
   basisPredict (basisSolveWeights lambdaBasis xsTrain ysTrain)
 
-mseExpr :: forall k. (KnownNat k) => Tab ('IxFin k) (Expr Double) -> Tab ('IxFin k) (Expr Double) -> Expr Double
+mseExpr :: forall k. (KnownNat k) => VectorTab k (Expr Double) -> VectorTab k (Expr Double) -> Expr Double
 mseExpr a b = quadranceT (a ^-^ b) / lit (fromIntegral (natVal (Proxy @k)))
 
 -- | Fit both RBF kernel ridge and Fourier+linear basis ridge models and pack
 -- the @(NEval + 1) x 4@ evaluation + metrics table.
 fitAndEvaluateRegression ::
-  Tab ('IxFin NTrain) (Expr Double) ->
-  Tab ('IxFin NTrain) (Expr Double) ->
+  VectorTab NTrain (Expr Double) ->
+  VectorTab NTrain (Expr Double) ->
   Expr Double ->
   Expr Double ->
   Expr Double ->
-  Tab ('IxProd ('IxFin 201) ('IxFin 4)) (Expr Double)
+  MatrixTab 201 4 (Expr Double)
 fitAndEvaluateRegression xsTrain ysTrain ell lambdaRbf lambdaBasis =
   let xGrid = linspaceTab @('IxFin NEval) 0.0 1.0
       yTrueGrid = forIx @('IxFin NEval) (trueFunctionExpr . (xGrid !))

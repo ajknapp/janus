@@ -68,7 +68,6 @@ type TotalParams = 231
 type ParamVec = 'IxFin TotalParams
 type XMat = 'IxProd ('IxFin NData) ('IxFin NIn)
 type Labels = 'IxFin NData
-type LogitMat = 'IxProd ('IxFin NData) ('IxFin NOut)
 type NNState = 'IxProd ('IxFin 3) ParamVec
 type NNDiag = 'IxFin 3
 
@@ -117,7 +116,7 @@ data NNResult = NNResult
   }
   deriving (Eq, Show)
 
-generateSpiralX :: Expr Word64 -> Tab XMat (Expr Double)
+generateSpiralX :: Expr Word64 -> MatrixTab NData NIn (Expr Double)
 generateSpiralX seed =
   let dataKey = randSplitKey seed (lit 1)
    in forIx @XMat $ \p ->
@@ -128,10 +127,10 @@ generateSpiralX seed =
             theta = castT c * lit (2.0 * pi / 3.0) + lit pi * t + 0.05 * randNormal01 dataKey (castT iOrd)
          in select (ixOrd (ixSnd p) .== 0) (r * cos theta) (r * sin theta)
 
-generateSpiralLabels :: Tab Labels (Expr Int64)
+generateSpiralLabels :: VectorTab NData (Expr Int64)
 generateSpiralLabels = forIx @Labels (\i -> remT (ixOrd i) 3)
 
-initMLPParams :: Expr Word64 -> Tab ParamVec (Expr Double)
+initMLPParams :: Expr Word64 -> VectorTab TotalParams (Expr Double)
 initMLPParams seed =
   let initKey = randSplitKey seed (lit 2)
       s1 = lit (sqrt (2.0 / fromIntegral (natVal (Proxy @NIn))))
@@ -195,7 +194,7 @@ crossEntropyLoss logits labels =
         )
         / nSamples
 
-mlpForward :: Tab ParamVec (Expr Double) -> Tab XMat (Expr Double) -> Tab LogitMat (Expr Double)
+mlpForward :: VectorTab TotalParams (Expr Double) -> MatrixTab NData NIn (Expr Double) -> MatrixTab NData NOut (Expr Double)
 mlpForward params xMat =
   let w1 = reshapeTab @('IxProd ('IxFin NHidden) ('IxFin NIn)) (sliceTab @('IxFin 24) 0 params)
       b1 = sliceTab @('IxFin NHidden) 24 params
@@ -207,11 +206,11 @@ mlpForward params xMat =
       h2 = fmap relu (denseLayer w2 b2 h1)
    in denseLayer w3 b3 h2
 
-mlpLoss :: Expr Double -> Tab XMat (Expr Double) -> Tab Labels (Expr Int64) -> Tab ParamVec (Expr Double) -> Expr Double
+mlpLoss :: Expr Double -> MatrixTab NData NIn (Expr Double) -> VectorTab NData (Expr Int64) -> VectorTab TotalParams (Expr Double) -> Expr Double
 mlpLoss weightDecay xMat labels params =
   crossEntropyLoss (mlpForward params xMat) labels + 0.5 * weightDecay * quadranceT params
 
-mlpAccuracy :: Tab XMat (Expr Double) -> Tab Labels (Expr Int64) -> Tab ParamVec (Expr Double) -> Expr Double
+mlpAccuracy :: MatrixTab NData NIn (Expr Double) -> VectorTab NData (Expr Int64) -> VectorTab TotalParams (Expr Double) -> Expr Double
 mlpAccuracy xMat labels params =
   let logits = mlpForward params xMat
       nSamples = lit (fromIntegral (natVal (Proxy @NData)))
@@ -219,7 +218,7 @@ mlpAccuracy xMat labels params =
         select (argmaxIx @('IxFin NOut) (\c -> logits ! ixPair i c) .== (labels ! i)) 1.0 0.0
    in correct / nSamples
 
-evalNNDiagTensor :: Expr Double -> Tab XMat (Expr Double) -> Tab Labels (Expr Int64) -> Tab ParamVec (Expr Double) -> Tab NNDiag (Expr Double)
+evalNNDiagTensor :: Expr Double -> MatrixTab NData NIn (Expr Double) -> VectorTab NData (Expr Int64) -> VectorTab TotalParams (Expr Double) -> VectorTab 3 (Expr Double)
 evalNNDiagTensor weightDecay xMat labels params =
   let (lossVal, g) = valueAndGrad (mlpLoss weightDecay xMat labels) params
    in tabFromList [lossVal, normT g, mlpAccuracy xMat labels params]
@@ -229,8 +228,8 @@ adamStepTensor ::
   Expr Double ->
   Expr Double ->
   Expr Int64 ->
-  Tab XMat (Expr Double) ->
-  Tab NNState (Expr Double) ->
+  MatrixTab NData NIn (Expr Double) ->
+  MatrixTab 3 TotalParams (Expr Double) ->
   Tab ('IxSum NNState NNDiag) (Expr Double)
 adamStepTensor lr weightDecay t xMat st =
   let labels = generateSpiralLabels
