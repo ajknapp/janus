@@ -25,6 +25,7 @@ module Janus.Tensor.Types
     tensorViewBytes,
     fromJanusTensor,
     toJanusTensor,
+    NatDims,
     ShapeToIx,
 
     -- * Open-World Extensible Attribute Map (`PrimAttrMap`)
@@ -59,7 +60,7 @@ import Foreign.Storable (Storable (sizeOf))
 import GHC.TypeLits (KnownSymbol, Symbol, cmpSymbol, sameSymbol, symbolVal)
 import GHC.TypeNats (Nat)
 import qualified Janus.Data.Tensor as JDT
-import Janus.Tensor.Index (DimEnv, IxKind (..), IxSet (..), SIx (..), emptyDimEnv, sixEvalSize)
+import Janus.Tensor.Index (Dim (..), DimEnv, DimsToIx, IxKind, IxSet (..), SIx (..), emptyDimEnv, sixEvalSize)
 
 --------------------------------------------------------------------------------
 -- 1. Zero-Copy TensorView & Bridge to `Janus.Data.Tensor`
@@ -84,12 +85,14 @@ tensorViewSize tv = sixEvalSize (tvDims tv) (tvShape tv)
 tensorViewBytes :: forall e i a. (Storable a) => TensorView e i a -> Int
 tensorViewBytes tv = tensorViewSize tv * sizeOf (undefined :: a)
 
+-- | Convert a static list of 'Nat' dimensions into a '[Dim]' list of 'Sta' axes.
+type family NatDims (ds :: [Nat]) :: [Dim] where
+  NatDims '[] = '[]
+  NatDims (n ': ns) = Sta n ': NatDims ns
+
 -- | Convert a static list of 'Nat' dimensions (from 'Janus.Data.Tensor.Tensor')
--- into a product 'IxKind'.
-type family ShapeToIx (ds :: [Nat]) :: IxKind where
-  ShapeToIx '[] = 'IxUnit
-  ShapeToIx '[n] = 'IxFin n
-  ShapeToIx (n ': ns) = 'IxProd ('IxFin n) (ShapeToIx ns)
+-- into a product 'IxKind' via 'DimsToIx'.
+type ShapeToIx (ds :: [Nat]) = DimsToIx (NatDims ds)
 
 -- | Zero-copy bridge from an existing 'Janus.Data.Tensor.Tensor' into a 'TensorView'.
 fromJanusTensor ::

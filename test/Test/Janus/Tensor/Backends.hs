@@ -54,7 +54,7 @@ import Janus.Tensor.Algebra
 import Janus.Tensor.Compile
 import Janus.Tensor.Contract.Recognize (contract3)
 import Janus.Tensor.Custom
-import Janus.Tensor.DSL
+import Janus.Tensor.DSL hiding ((:.))
 import Janus.Tensor.IR (Expr, Tab)
 import Janus.Tensor.Index
 import Janus.Tensor.Linear (dotT, matmulT)
@@ -112,7 +112,7 @@ checkFusedAndOpticsParity = do
   let parCfg = defaultCompileConfig {ccParallelThreshold = 1, ccUseParallel = True}
       cuCfg = defaultCUDACompileConfig {cudaBlockSize = 8}
       -- Transpose + special math (lgamma, erf, log1p)
-      prog :: Tab ('IxProd ('IxFin 3) ('IxFin 4)) (Expr Double) -> Tab ('IxProd ('IxFin 4) ('IxFin 3)) (Expr Double)
+      prog :: Tab (IxProd (IxFin 3) (IxFin 4)) (Expr Double) -> Tab (IxProd (IxFin 4) (IxFin 3)) (Expr Double)
       prog x =
         let tr = transposeTab x
          in forIx $ \p ->
@@ -131,10 +131,10 @@ checkFusedAndOpticsParity = do
   assertVecApprox "CUDADejaFu vs IO" 1e-11 vIO vDF
 
   -- Also verify 1D sliding window (IxAffine)
-  let convOut :: Tab ('IxFin 5) (Expr Double) -> Tab ('IxFin 4) (Expr Double)
+  let convOut :: Tab (IxFin 5) (Expr Double) -> Tab (IxFin 4) (Expr Double)
       convOut s =
-        let win = window1DTab @('IxFin 4) @('IxFin 3) @('IxFin 5) 1 1 1 s
-         in forIx $ \o -> sumIx @('IxFin 3) (\k -> (win ! ixPair o k) * (castT (ixOrd k) + 1.0))
+        let win = window1DTab @(IxFin 4) @(IxFin 3) @(IxFin 5) 1 1 1 s
+         in forIx $ \o -> sumIx @(IxFin 3) (\k -> (win ! IxPair o k) * (castT (ixOrd k) + 1.0))
       sVec = VS.fromList [1.0, 2.0, 3.0, 4.0, 5.0 :: Double]
   cIO <- runTensorIO parCfg emptyDimEnv convOut sVec
   cC <- runTensorC bCfg parCfg emptyDimEnv convOut sVec
@@ -164,10 +164,10 @@ checkSemiringContractions = do
       checkSR :: forall sr. (TensorSemiring sr Double) => String -> Proxy sr -> Assertion
       checkSR name pSR = do
         let expr3 ::
-              Tab ('IxProd ('IxFin 3) ('IxFin 4)) (Expr Double) ->
-              Tab ('IxProd ('IxFin 4) ('IxFin 2)) (Expr Double) ->
-              Tab ('IxProd ('IxFin 2) ('IxFin 3)) (Expr Double) ->
-              Tab ('IxProd ('IxFin 3) ('IxFin 3)) (Expr Double)
+              Tab (IxProd (IxFin 3) (IxFin 4)) (Expr Double) ->
+              Tab (IxProd (IxFin 4) (IxFin 2)) (Expr Double) ->
+              Tab (IxProd (IxFin 2) (IxFin 3)) (Expr Double) ->
+              Tab (IxProd (IxFin 3) (IxFin 3)) (Expr Double)
             expr3 = contract3 pSR
         vIO <- runTensorIO parCfg emptyDimEnv expr3 aVec bVec cVec
         vC <- runTensorC bCfg parCfg emptyDimEnv expr3 aVec bVec cVec
@@ -185,9 +185,9 @@ checkSemiringContractions = do
 
   -- Also verify auto-recognized matmulT matches explicit contract
   let mm ::
-        Tab ('IxProd ('IxFin 3) ('IxFin 4)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 4) ('IxFin 2)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 3) ('IxFin 2)) (Expr Double)
+        Tab (IxProd (IxFin 3) (IxFin 4)) (Expr Double) ->
+        Tab (IxProd (IxFin 4) (IxFin 2)) (Expr Double) ->
+        Tab (IxProd (IxFin 3) (IxFin 2)) (Expr Double)
       mm = matmulT
   mIO <- runTensorIO parCfg emptyDimEnv mm aVec bVec
   mC <- runTensorC bCfg parCfg emptyDimEnv mm aVec bVec
@@ -205,8 +205,8 @@ checkAlgebraicAndSTParity = do
   let parCfg = defaultCompileConfig {ccParallelThreshold = 1, ccUseParallel = True}
       cuCfg = defaultCUDACompileConfig {cudaBlockSize = 8}
       -- 1) Numerically stable online LogSumExpOp with +1000 shift (naive exp overflows Double!)
-      lseFn :: Tab ('IxProd ('IxFin 2) ('IxFin 5)) (Expr Double) -> Tab ('IxFin 2) (Expr Double)
-      lseFn mat = forIx $ \r -> logSumExpIx @('IxFin 5) (\c -> mat ! ixPair r c)
+      lseFn :: Tab (IxProd (IxFin 2) (IxFin 5)) (Expr Double) -> Tab (IxFin 2) (Expr Double)
+      lseFn mat = forIx $ \r -> logSumExpIx @(IxFin 5) (\c -> mat ! IxPair r c)
       mVec = VS.fromList [1000.0, 1001.0, 1002.0, 1000.5, 999.0, -500.0, -499.0, -501.0, -500.5, -498.0 :: Double]
   lIO <- runTensorIO parCfg emptyDimEnv lseFn mVec
   lC <- runTensorC bCfg parCfg emptyDimEnv lseFn mVec
@@ -217,9 +217,9 @@ checkAlgebraicAndSTParity = do
 
   -- 2) Parallel AssocScan (AddOp) & sequential Scan
   let xsVec = VS.fromList [1.0, 2.0, 3.0, 4.0, 5.0, 6.0 :: Double]
-      aScan :: Tab ('IxFin 6) (Expr Double) -> Tab ('IxFin 6) (Expr Double)
+      aScan :: Tab (IxFin 6) (Expr Double) -> Tab (IxFin 6) (Expr Double)
       aScan = assocScanIx (Proxy @AddOp)
-      sScan :: Tab ('IxFin 6) (Expr Double) -> Tab ('IxFin 6) (Expr Double)
+      sScan :: Tab (IxFin 6) (Expr Double) -> Tab (IxFin 6) (Expr Double)
       sScan xs = scanIx (0.0 :: Expr Double) xs (\acc v -> acc * 0.5 + v)
   aIO <- runTensorIO parCfg emptyDimEnv aScan xsVec
   aC <- runTensorC bCfg parCfg emptyDimEnv aScan xsVec
@@ -238,11 +238,10 @@ checkAlgebraicAndSTParity = do
   assertVecApprox "Scan CUDAIO" 1e-12 sIO sCU
 
   -- 3) Dex RunAccum (parallel commutative-monoid histogram / accumulation)
-  let accProg :: Tab ('IxFin 6) (Expr Double) -> Tab ('IxFin 3) (Expr Double)
+  let accProg :: Tab (IxFin 6) (Expr Double) -> Tab (IxFin 3) (Expr Double)
       accProg xs = runAccum (Proxy @AddOp) $ \ref ->
-        parForAccum @('IxFin 6) $ \i -> do
-          let bucket = ixFromOrd @('IxFin 3) (remT (ixOrd i) 3)
-          accumWrite ref bucket (xs ! i)
+        parForAccum @(IxFin 6) $ \i@(IxOrd iOrd) -> do
+          accumWrite ref (IxOrd (remT iOrd 3)) (xs ! i)
   rIO <- runTensorIO parCfg emptyDimEnv accProg xsVec
   rC <- runTensorC bCfg parCfg emptyDimEnv accProg xsVec
   rCU <- runTensorCUDAIO cuCfg emptyDimEnv accProg xsVec
@@ -255,11 +254,11 @@ checkAlgebraicAndSTParity = do
   assertVecApprox "RunAccum CUDADejaFu" 1e-12 rIO rDF
 
   -- 4) Rank-2 locally stateful TensorST (in-place prefix-doubling with TRef + MTab + forST_)
-  let stProg :: Tab ('IxFin 6) (Expr Double) -> Tab ('IxFin 6) (Expr Double)
+  let stProg :: Tab (IxFin 6) (Expr Double) -> Tab (IxFin 6) (Expr Double)
       stProg xs = runTensorST $ do
         buf <- newMTab xs
         runSum <- newTRef (0.0 :: Expr Double)
-        forST_ @('IxFin 6) $ \i -> do
+        forST_ @(IxFin 6) $ \i -> do
           v <- readMTab buf i
           modifyTRef runSum (+ v)
           cur <- readTRef runSum
@@ -295,8 +294,8 @@ checkCustomCommMonoidCAS = do
       cuCfg = defaultCUDACompileConfig {cudaBlockSize = 8}
       xsVec = VS.fromList [2.0, 3.0, 4.0, 5.0, 1.5, 2.5, 0.5, 2.0 :: Double]
       -- Scatter-multiply into 2 buckets (even/odd) concurrently using lock-free CAS!
-      scat :: Tab ('IxFin 8) (Expr Double) -> Tab ('IxFin 2) (Expr Double)
-      scat xs = scatterM (Proxy @UserProdOp) (\j -> ixFromOrd @('IxFin 2) (remT (ixOrd j) 2)) (xs !)
+      scat :: Tab (IxFin 8) (Expr Double) -> Tab (IxFin 2) (Expr Double)
+      scat xs = scatterM (Proxy @UserProdOp) (\(IxOrd jOrd) -> IxOrd (remT jOrd 2)) (xs !)
   vIO <- runTensorIO parCfg emptyDimEnv scat xsVec
   vC <- runTensorC bCfg parCfg emptyDimEnv scat xsVec
   vCU <- runTensorCUDAIO cuCfg emptyDimEnv scat xsVec
@@ -315,10 +314,10 @@ checkCustomCommMonoidCAS = do
 checkZeroAllocStaticC :: Assertion
 checkZeroAllocStaticC = do
   let prog ::
-        Tab ('IxProd ('IxFin 4) ('IxFin 6)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 6) ('IxFin 3)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 3) ('IxFin 5)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 4) ('IxFin 5)) (Expr Double)
+        Tab (IxProd (IxFin 4) (IxFin 6)) (Expr Double) ->
+        Tab (IxProd (IxFin 6) (IxFin 3)) (Expr Double) ->
+        Tab (IxProd (IxFin 3) (IxFin 5)) (Expr Double) ->
+        Tab (IxProd (IxFin 4) (IxFin 5)) (Expr Double)
       prog a b c =
         let chain = letTab (contract3 (Proxy @StandardSR) a b c)
          in forIx (\p -> (chain ! p) + 1.0)
@@ -346,11 +345,11 @@ checkBackdoorPrimitives = do
       swishSpec = mkScalarPrim "custom_swish" $ \(HECons z HENil) -> z / (1 + exp (negate z))
 
       -- 2) Custom KernelPrimSpec (both Argobots CPU & CmdCUDA!): scale-and-shift y[i] = 3 * x[i] + 1
-      scaleShiftSpec :: KernelPrimSpec '[ 'IxFin 8] ('IxFin 8) Double
+      scaleShiftSpec :: KernelPrimSpec '[ IxFin 8] (IxFin 8) Double
       scaleShiftSpec =
         mkKernelPrim
           "custom_scale_shift"
-          (six @('IxFin 8))
+          (six @(IxFin 8))
           ( \(HVCons inV HVNil) outV ->
               parallelForRangeM "kprim_cpu" 0 8 2 (LACons (tvPtr inV) (LACons (tvPtr outV) LANil)) $
                 \_ lo hi (LACons pIn (LACons pOut LANil)) ->
@@ -378,7 +377,7 @@ checkBackdoorPrimitives = do
                 pokeElemOff (tvPtr outV) (3.0 * v + 1.0) i
           )
 
-      prog :: Tab ('IxFin 8) (Expr Double) -> Tab ('IxFin 8) (Expr Double)
+      prog :: Tab (IxFin 8) (Expr Double) -> Tab (IxFin 8) (Expr Double)
       prog x =
         let scaled = callKernelPrim scaleShiftSpec (HTCons x HTNil)
          in forIx (\i -> callScalarPrim swishSpec (HDCons (scaled ! i) HDNil))
@@ -414,7 +413,7 @@ checkJanusDataTensorBridge = do
         compileTensor
           defaultCompileConfig
           emptyDimEnv
-          (matmulT @('IxFin 3) @('IxFin 3) @('IxFin 3) @Double)
+          (matmulT @(IxFin 3) @(IxFin 3) @(IxFin 3) @Double)
           (fromJanusTensor tA)
           (fromJanusTensor tB)
           (fromJanusTensor tOut)
@@ -436,7 +435,7 @@ checkJanusDataTensorBridge = do
 
   -- Also verify `compileTensorPtrs` passed DIRECTLY to `withJanusC` with BOTH
   -- a scalar `Expr Double` argument and a scalar `Expr Double` return value!
-  let scaledDot :: Expr Double -> Tab ('IxFin 4) (Expr Double) -> Tab ('IxFin 4) (Expr Double) -> Expr Double
+  let scaledDot :: Expr Double -> Tab (IxFin 4) (Expr Double) -> Tab (IxFin 4) (Expr Double) -> Expr Double
       scaledDot alpha u v = alpha * dotT u v
       uVec = VS.fromList [1.0, 2.0, 3.0, 4.0 :: Double]
       vVec = VS.fromList [5.0, 6.0, 7.0, 8.0 :: Double]
@@ -496,9 +495,9 @@ law_cudaDejaFuKernels = withTests 20 . property $ do
   useNonPreemptive <- forAll Gen.bool
   let cuCfg = defaultCUDACompileConfig {cudaBlockSize = 8, cudaTileDim = 2}
       mm ::
-        Tab ('IxProd ('IxFin 3) ('IxFin 4)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 4) ('IxFin 3)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 3) ('IxFin 3)) (Expr Double)
+        Tab (IxProd (IxFin 3) (IxFin 4)) (Expr Double) ->
+        Tab (IxProd (IxFin 4) (IxFin 3)) (Expr Double) ->
+        Tab (IxProd (IxFin 3) (IxFin 3)) (Expr Double)
       mm = matmulT
       aVec = VS.fromList aList
       bVec = VS.fromList bList
@@ -553,9 +552,9 @@ law_cpuParallelDejaFu = withTests 20 . property $ do
   nWorkers <- forAll $ Gen.int (Range.linear 2 4)
   let parCfg = defaultCompileConfig {ccParallelThreshold = 1, ccUseParallel = True}
       -- Parallel atomic scatter-add into 3 buckets + elementwise transform
-      prog :: Tab ('IxFin 12) (Expr Double) -> Tab ('IxFin 3) (Expr Double)
+      prog :: Tab (IxFin 12) (Expr Double) -> Tab (IxFin 3) (Expr Double)
       prog xs =
-        let scattered = scatterAdd @('IxFin 3) @('IxFin 12) (\j -> ixFromOrd @('IxFin 3) (remT (ixOrd j) 3)) (\j -> (xs ! j) * 2.0)
+        let scattered = scatterAdd @(IxFin 3) @(IxFin 12) (\(IxOrd jOrd) -> IxOrd (remT jOrd 3)) (\j -> (xs ! j) * 2.0)
          in forIx (\i -> (scattered ! i) + 1.0)
       xsVec = VS.fromList xsList
   vIO <- evalIO $ runTensorIO (parCfg {ccUseParallel = False}) emptyDimEnv prog xsVec

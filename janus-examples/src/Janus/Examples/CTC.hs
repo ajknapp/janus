@@ -80,53 +80,51 @@ ctcLoss ::
   forall t v s.
   (IxSet t, IxSet v, IxSet s) =>
   [Int] ->
-  Tab ('IxProd t v) (Expr Double) ->
+  Tab (IxProd t v) (Expr Double) ->
   Expr Double
 ctcLoss targets logits =
   let yPrimeList = expandTargets targets
       yPrimeTab = tabFromList @s (map (lit . fromIntegral) yPrimeList :: [Expr Int64])
       canSkip2Tab = tabFromList @s (map (\b -> if b then trueT else falseT) (canSkip2Flags yPrimeList))
-      logProbs = forIx @('IxProd t v) $ \tv ->
-        (logits ! tv) - logSumExpIx @v (\vIx -> logits ! ixPair (ixFst tv) vIx)
-      emit = forIx @('IxProd t s) $ \ts ->
-        logProbs ! ixPair (ixFst ts) (ixFromOrd @v (yPrimeTab ! ixSnd ts))
+      logProbs = forIx @(IxProd t v) $ \tv@(IxPair tIx _) ->
+        (logits ! tv) - logSumExpIx @v (\vIx -> logits ! IxPair tIx vIx)
+      emit = forIx @(IxProd t s) $ \(IxPair tIx sIx) ->
+        logProbs ! IxPair tIx (IxOrd (yPrimeTab ! sIx))
       tSize = shapeSize @t
       sSize = shapeSize @s
-      dpTab = runTensorST @('IxProd t s) @Double $ do
-        dp <- newMTab (forIx @('IxProd t s) (const (lit negInfSentinel)))
-        forST_ @t $ \tIx -> do
-          let tOrd = ixOrd tIx
+      dpTab = runTensorST @(IxProd t s) @Double $ do
+        dp <- newMTab (forIx @(IxProd t s) (const (lit negInfSentinel)))
+        forST_ @t $ \tIx@(IxOrd tOrd) -> do
           whenST (tOrd .== 0) $ do
-            writeMTab dp (ixPair tIx (ixFromOrd @s 0)) (emit ! ixPair tIx (ixFromOrd @s 0))
+            writeMTab dp (IxPair tIx (IxOrd 0)) (emit ! IxPair tIx (IxOrd 0))
             whenST (sSize .> 1) $
-              writeMTab dp (ixPair tIx (ixFromOrd @s 1)) (emit ! ixPair tIx (ixFromOrd @s 1))
+              writeMTab dp (IxPair tIx (IxOrd 1)) (emit ! IxPair tIx (IxOrd 1))
           whenST (tOrd .> 0) $ do
-            let prevT = ixFromOrd @t (tOrd - 1)
-            forST_ @s $ \sIx -> do
-              let sOrd = ixOrd sIx
-              p0 <- readMTab dp (ixPair prevT sIx)
-              p1 <- readMTab dp (ixPair prevT (ixFromOrd @s (select (sOrd .>= 1) (sOrd - 1) 0)))
-              p2 <- readMTab dp (ixPair prevT (ixFromOrd @s (select (sOrd .>= 2) (sOrd - 2) 0)))
+            let prevT = IxOrd (tOrd - 1)
+            forST_ @s $ \sIx@(IxOrd sOrd) -> do
+              p0 <- readMTab dp (IxPair prevT sIx)
+              p1 <- readMTab dp (IxPair prevT (IxOrd (select (sOrd .>= 1) (sOrd - 1) 0)))
+              p2 <- readMTab dp (IxPair prevT (IxOrd (select (sOrd .>= 2) (sOrd - 2) 0)))
               let s01 = logAddExpT p0 p1
                   prevSum = select (sOrd .== 0) p0 (select (canSkip2Tab ! sIx) (logAddExpT s01 p2) s01)
-                  nextVal = select (prevSum .<= lit deadThreshold) (lit negInfSentinel) (prevSum + (emit ! ixPair tIx sIx))
-              writeMTab dp (ixPair tIx sIx) nextVal
+                  nextVal = select (prevSum .<= lit deadThreshold) (lit negInfSentinel) (prevSum + (emit ! IxPair tIx sIx))
+              writeMTab dp (IxPair tIx sIx) nextVal
         freezeMTab dp
-      lastT = ixFromOrd @t (select (tSize .> 0) (tSize - 1) 0)
-      a1 = dpTab ! ixPair lastT (ixFromOrd @s (select (sSize .> 0) (sSize - 1) 0))
-      a2 = dpTab ! ixPair lastT (ixFromOrd @s (select (sSize .>= 2) (sSize - 2) 0))
+      lastT = IxOrd (select (tSize .> 0) (tSize - 1) 0)
+      a1 = dpTab ! IxPair lastT (IxOrd (select (sSize .> 0) (sSize - 1) 0))
+      a2 = dpTab ! IxPair lastT (IxOrd (select (sSize .>= 2) (sSize - 2) 0))
    in negate (select (sSize .>= 2) (logAddExpT a1 a2) a1)
 
 ctcEval :: CommonOpts -> CBuildConfig -> Int -> Int -> [Int] -> VS.Vector Double -> IO (Double, VS.Vector Double)
 ctcEval opts bCfg nT nV targets =
-  runValueAndGradWith opts bCfg (ctcDimEnv nT nV targets) (ctcLoss @('IxDyn "T") @('IxDyn "V") @('IxDyn "S") targets)
+  runValueAndGradWith opts bCfg (ctcDimEnv nT nV targets) (ctcLoss @(IxDyn "T") @(IxDyn "V") @(IxDyn "S") targets)
 
 ctcFiniteDiffGrad :: CommonOpts -> CBuildConfig -> Int -> Int -> [Int] -> Double -> VS.Vector Double -> IO (VS.Vector Double)
 ctcFiniteDiffGrad opts bCfg nT nV targets eps logits = do
   let dEnv = ctcDimEnv nT nV targets
       evalScalar v =
         (VS.! 0)
-          <$> runTensorWith opts bCfg dEnv (\t -> forIx @'IxUnit (\_ -> ctcLoss @('IxDyn "T") @('IxDyn "V") @('IxDyn "S") targets t)) v
+          <$> runTensorWith opts bCfg dEnv (\t -> forIx @IxUnit (\_ -> ctcLoss @(IxDyn "T") @(IxDyn "V") @(IxDyn "S") targets t)) v
   fmap VS.fromList $
     mapM
       ( \idx -> do

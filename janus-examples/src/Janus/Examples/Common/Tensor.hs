@@ -57,7 +57,7 @@ runIterateWithCtx ::
   CBuildConfig ->
   DimEnv ->
   Int ->
-  (Expr Int64 -> Tab ctx (Expr Double) -> Tab st (Expr Double) -> Tab ('IxSum st diag) (Expr Double)) ->
+  (Expr Int64 -> Tab ctx (Expr Double) -> Tab st (Expr Double) -> Tab (IxSum st diag) (Expr Double)) ->
   VS.Vector Double ->
   VS.Vector Double ->
   IO (VS.Vector Double, VS.Vector Double)
@@ -123,8 +123,8 @@ runIterate ::
   CBuildConfig ->
   DimEnv ->
   Int ->
-  (Expr Int64 -> Tab st (Expr Double) -> Tab ('IxSum st diag) (Expr Double)) ->
+  (Expr Int64 -> Tab st (Expr Double) -> Tab (IxSum st diag) (Expr Double)) ->
   VS.Vector Double ->
   IO (VS.Vector Double, VS.Vector Double)
 runIterate opts bCfg dEnv nSteps stepFn =
-  runIterateWithCtx @'IxUnit opts bCfg dEnv nSteps (\t _ st -> stepFn t st) (VS.singleton 0.0)
+  runIterateWithCtx @IxUnit opts bCfg dEnv nSteps (\t _ st -> stepFn t st) (VS.singleton 0.0)

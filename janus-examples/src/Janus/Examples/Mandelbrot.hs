@@ -28,16 +28,14 @@ import Janus.Examples.Common.CLI
   )
 import Janus.Examples.Common.Image (writePNGGray)
 import Janus.Tensor
-  ( Expr,
-    IxKind (..),
-    Tab,
+  ( Dim (..),
+    Expr,
+    IxExpr (IxOrd, IxPair),
+    TensorTab,
     bindDim,
     castT,
     emptyDimEnv,
     forIx,
-    ixFst,
-    ixOrd,
-    ixSnd,
     select,
     whileScalar,
     (.&&),
@@ -69,10 +67,10 @@ mandelbrotTensor ::
   Expr Double ->
   Expr Double ->
   Expr Double ->
-  Tab ('IxProd ('IxDyn "H") ('IxDyn "W")) (Expr Double)
-mandelbrotTensor hF wF maxIterF = forIx $ \p ->
-  let cr = -2.0 + castT (ixOrd (ixSnd p)) * (3.0 / wF)
-      ci = -1.0 + castT (ixOrd (ixFst p)) * (2.0 / hF)
+  TensorTab '[Dyn "H", Dyn "W"] (Expr Double)
+mandelbrotTensor hF wF maxIterF = forIx $ \(IxPair (IxOrd r) (IxOrd c)) ->
+  let cr = -2.0 + castT c * (3.0 / wF)
+      ci = -1.0 + castT r * (2.0 / hF)
       step (zr, zi, cnt) =
         let zr' = zr * zr - zi * zi + cr
             zi' = 2.0 * zr * zi + ci

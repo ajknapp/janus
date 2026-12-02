@@ -113,13 +113,10 @@ import Janus.Tensor.Algebra
 import Janus.Tensor.Compile.CSE (cseRawNode, maxVarInRawNode)
 import Janus.Tensor.Custom (KernelPrimSpec (..), ScalarPrimSpec (..))
 import Janus.Tensor.DSL
-  ( forIx,
+  ( IxExpr (IxPair, IxUnit),
+    forIx,
     inputTab,
-    ixConst,
-    ixFst,
     ixOrd,
-    ixPair,
-    ixSnd,
     select,
     sumIx,
     (!),
@@ -305,7 +302,7 @@ laplacianDOFPoly f xs =
           seeded = Tab (six @i) $ \ix ->
             let eIx = Tab (six @i) $ \k ->
                   case (ix, k) of
-                    (IxConst a _, IxConst b _) -> if a == b then 1 else 0
+                    (RIxConst a _, RIxConst b _) -> if a == b then 1 else 0
                     _ -> 0
              in DOFJet (xs ! ix) eIx 0 diag1
           DOFJet v g s _ = f seeded
@@ -319,7 +316,7 @@ laplacianDOFPoly f xs =
 
 data DOFTripleNode (r :: IxKind) (i :: IxKind) a = DOFTripleNode
   { dtPrimal :: !(RawNode i a),
-    dtGrad :: !(RawNode ('IxProd r i) a),
+    dtGrad :: !(RawNode (IxProd r i) a),
     dtLap :: !(RawNode i a)
   }
 
@@ -327,7 +324,7 @@ data SomeDOFTriple (r :: IxKind) a where
   SomeDOFTriple :: !(SIx i) -> !(DOFTripleNode r i a) -> SomeDOFTriple r a
 
 data DOFInputSeed (r :: IxKind) a where
-  DOFInputSeed :: !(SIx i) -> !(RawNode ('IxProd r i) a) -> !(RawNode i a) -> DOFInputSeed r a
+  DOFInputSeed :: !(SIx i) -> !(RawNode (IxProd r i) a) -> !(RawNode i a) -> DOFInputSeed r a
 
 data DOFEnv (r :: IxKind) a = DOFEnv
   { deDiagD :: !(Tab r (Expr a)),
@@ -424,7 +421,7 @@ dofNodeM env0 node = do
         (_, gBodyFn, sBody) <- dofExprM env body
         pVar <- allocDOFVar
         let pSh = SIxProd srSh sh
-            gBody = substIxVarExpr v (IxSnd (IxVar pVar pSh)) (gBodyFn (IxFst (IxVar pVar pSh)))
+            gBody = substIxVarExpr v (RIxSnd (RIxVar pVar pSh)) (gBodyFn (RIxFst (RIxVar pVar pSh)))
         pure (DOFTripleNode n (mkFor pSh pVar gBody) (mkFor sh v sBody))
       n@(NReindex _ morph inner) -> do
         DOFTripleNode _ gIn sIn <- dofNodeM env inner
@@ -436,12 +433,12 @@ dofNodeM env0 node = do
             dv <- allocDOFVar
             let srcSh = SIxProd srSh (rawNodeShape n)
                 dstSh = rawNodeShape inner
-                pIx = IxVar pVar srcSh
+                pIx = RIxVar pVar srcSh
             pure
               ( mkFor
                   srcSh
                   pVar
-                  (mkGuardedAffine aff (IxSnd pIx) dv (mkIndex gIn (IxPair (IxFst pIx) (IxVar dv dstSh))))
+                  (mkGuardedAffine aff (RIxSnd pIx) dv (mkIndex gIn (RIxPair (RIxFst pIx) (RIxVar dv dstSh))))
               )
         pure (DOFTripleNode n gOut (mkReindex morph sIn))
       n@(NScatter _ cm si sj v dstIx valE) -> do
@@ -474,41 +471,41 @@ dofNodeM env0 node = do
             tmpGId = 6 -- MTab r a
             tmpSId = 7
             gCRead rIx = mkReadMTab gCId srSh rIx
-            gXRead rIx = mkIndex gXs (IxPair rIx (IxVar ixVar sh))
+            gXRead rIx = mkIndex gXs (RIxPair rIx (RIxVar ixVar sh))
             envStep =
               env
                 { deScalarSeeds =
                     IM.insert cVar (gCRead, mkReadRef @a sCId) $
-                      IM.insert xVar (gXRead, mkIndex sXs (IxVar ixVar sh)) (deScalarSeeds env)
+                      IM.insert xVar (gXRead, mkIndex sXs (RIxVar ixVar sh)) (deScalarSeeds env)
                 }
         (_, gStepFn, sStep0) <- dofExprM envStep stepE
-        let subStep = substScalarVarsInExpr (IM.fromList [(cVar, mkReadRef @a cId), (xVar, mkIndex pXs (IxVar ixVar sh))])
+        let subStep = substScalarVarsInExpr (IM.fromList [(cVar, mkReadRef @a cId), (xVar, mkIndex pXs (RIxVar ixVar sh))])
             stepP = subStep stepE
             stepG rIx = subStep (gStepFn rIx)
             stepS = subStep sStep0
-            initGNode = mkFor srSh rVar (gInitFn (IxVar rVar srSh))
+            initGNode = mkFor srSh rVar (gInitFn (RIxVar rVar srSh))
             stms =
               [ STNewRef cId initE,
                 STNewMTab gCId srSh initGNode,
                 STNewRef sCId sInit,
-                STNewMTab outGId (SIxProd srSh sh) (zeroRawNode (SIxProd srSh sh) :: RawNode ('IxProd r i) a),
+                STNewMTab outGId (SIxProd srSh sh) (zeroRawNode (SIxProd srSh sh) :: RawNode (IxProd r i) a),
                 STNewMTab outSId sh (zeroRawNode sh :: RawNode i a),
                 STNewMTab tmpGId srSh (zeroRawNode srSh :: RawNode r a),
                 STFor
                   sh
                   ixVar
                   [ STNewRef tmpVId stepP,
-                    STFor srSh rVar [STWriteMTab tmpGId srSh (IxVar rVar srSh) (stepG (IxVar rVar srSh))],
+                    STFor srSh rVar [STWriteMTab tmpGId srSh (RIxVar rVar srSh) (stepG (RIxVar rVar srSh))],
                     STNewRef tmpSId stepS,
                     STWriteRef cId (mkReadRef @a tmpVId),
                     STFor
                       srSh
                       rVar
-                      [ STWriteMTab gCId srSh (IxVar rVar srSh) (mkReadMTab tmpGId srSh (IxVar rVar srSh) :: RawExpr a),
-                        STWriteMTab outGId (SIxProd srSh sh) (IxPair (IxVar rVar srSh) (IxVar ixVar sh)) (mkReadMTab tmpGId srSh (IxVar rVar srSh) :: RawExpr a)
+                      [ STWriteMTab gCId srSh (RIxVar rVar srSh) (mkReadMTab tmpGId srSh (RIxVar rVar srSh) :: RawExpr a),
+                        STWriteMTab outGId (SIxProd srSh sh) (RIxPair (RIxVar rVar srSh) (RIxVar ixVar sh)) (mkReadMTab tmpGId srSh (RIxVar rVar srSh) :: RawExpr a)
                       ],
                     STWriteRef sCId (mkReadRef @a tmpSId),
-                    STWriteMTab outSId sh (IxVar ixVar sh) (mkReadRef @a tmpSId)
+                    STWriteMTab outSId sh (RIxVar ixVar sh) (mkReadRef @a tmpSId)
                   ]
               ]
         pure (DOFTripleNode n (mkRunST (SIxProd srSh sh) (STProgram stms outGId)) (mkRunST sh (STProgram stms outSId)))
@@ -540,7 +537,7 @@ dofRunAccumM ::
   SIx i ->
   [AccumStmt i a] ->
   RawNode i a ->
-  DOFM r a (RawNode ('IxProd r i) a, RawNode i a)
+  DOFM r a (RawNode (IxProd r i) a, RawNode i a)
 dofRunAccumM env cm@(SomeCommMonoid (_ :: Proxy op)) sh stms primalOut =
   withIxSet sh $
     withFloatAdd @a (pure (zeroRawNode (SIxProd (six @r) sh), zeroRawNode sh)) $ do
@@ -567,17 +564,17 @@ dofRunAccumM env cm@(SomeCommMonoid (_ :: Proxy op)) sh stms primalOut =
                 pure $
                   tabToRawNode lvl $
                     forIx @i $ \ix ->
-                      (wSumTab ! ix) - sumIx @r (\k -> (diagD ! k) * (gOutTab ! ixPair k ix) * (gOutTab ! ixPair k ix))
+                      (wSumTab ! ix) - sumIx @r (\k -> (diagD ! k) * (gOutTab ! IxPair k ix) * (gOutTab ! IxPair k ix))
               else do
                 sBody <- mapM (dofAccSWeight outTab) stms
                 pure (mkRunAccum (someCommMonoid @AddOp @a) sh (AccumProgram sBody))
       pure (gOut, sOut)
   where
-    dofAccG :: Int -> Tab i (Expr a) -> AccumStmt i a -> DOFM r a (AccumStmt ('IxProd r i) a)
+    dofAccG :: Int -> Tab i (Expr a) -> AccumStmt i a -> DOFM r a (AccumStmt (IxProd r i) a)
     dofAccG rVar outTab = \case
       AccumWrite ix valE -> do
         (pV, gFn, _) <- dofExprM env valE
-        let rIx = IxVar rVar (six @r)
+        let rIx = RIxVar rVar (six @r)
             gV = gFn rIx
             outE =
               if commMonoidIsAdd cm
@@ -585,7 +582,7 @@ dofRunAccumM env cm@(SomeCommMonoid (_ :: Proxy op)) sh stms primalOut =
                 else
                   let w = commMonoidElementWeight cm (rawExprToExpr pV) (outTab ! ix)
                    in mulRawExpr (unExpr w (1 + max rVar (maxVarInExpr pV))) gV
-        pure (AccumWrite (IxPair rIx ix) outE)
+        pure (AccumWrite (RIxPair rIx ix) outE)
       AccumParFor jSh v body -> AccumParFor jSh v <$> mapM (dofAccG rVar outTab) body
       AccumWhen c body -> AccumWhen c <$> mapM (dofAccG rVar outTab) body
 
@@ -639,7 +636,7 @@ dofSTStmtM env = \case
         pure
           [ STNewRef rid pE,
             STNewMTab (rid + deSTGOff env) srSh (zeroRawNode srSh :: RawNode r a),
-            STFor srSh rVar [STWriteMTab (rid + deSTGOff env) srSh (IxVar rVar srSh) (gFn (IxVar rVar srSh))],
+            STFor srSh rVar [STWriteMTab (rid + deSTGOff env) srSh (RIxVar rVar srSh) (gFn (RIxVar rVar srSh))],
             STNewRef (rid + deSTSOff env) sE
           ]
       Nothing -> pure [STNewRef rid e]
@@ -651,7 +648,7 @@ dofSTStmtM env = \case
         let srSh = six @r
         pure
           [ STWriteRef rid pE,
-            STFor srSh rVar [STWriteMTab (rid + deSTGOff env) srSh (IxVar rVar srSh) (gFn (IxVar rVar srSh))],
+            STFor srSh rVar [STWriteMTab (rid + deSTGOff env) srSh (RIxVar rVar srSh) (gFn (RIxVar rVar srSh))],
             STWriteRef (rid + deSTSOff env) sE
           ]
       Nothing -> pure [STWriteRef rid e]
@@ -673,7 +670,7 @@ dofSTStmtM env = \case
         let srSh = six @r
         pure
           [ STWriteMTab tid sh ix pE,
-            STFor srSh rVar [STWriteMTab (tid + deSTGOff env) (SIxProd srSh sh) (IxPair (IxVar rVar srSh) ix) (gFn (IxVar rVar srSh))],
+            STFor srSh rVar [STWriteMTab (tid + deSTGOff env) (SIxProd srSh sh) (RIxPair (RIxVar rVar srSh) ix) (gFn (RIxVar rVar srSh))],
             STWriteMTab (tid + deSTSOff env) sh ix sE
           ]
       Nothing -> pure [STWriteMTab tid sh ix e]
@@ -779,7 +776,7 @@ dofExprM env = \case
   e@(ECast {}) -> pure (e, const zeroRawExpr, zeroRawExpr)
   e@(EIndex _ node ix) -> do
     DOFTripleNode _ gN sN <- dofNodeM env node
-    pure (e, \rIx -> mkIndex gN (IxPair rIx ix), mkIndex sN ix)
+    pure (e, \rIx -> mkIndex gN (RIxPair rIx ix), mkIndex sN ix)
   e@(EReduce _ mon sh v body) -> do
     (pBody, gBodyFn, sBody) <- dofExprM env body
     lvl <- allocDOFVar
@@ -819,7 +816,7 @@ dofExprM env = \case
       then
         pure
           ( e,
-            \rIx -> mkReadMTab (tid + deSTGOff env) (SIxProd (six @r) sh) (IxPair rIx ix),
+            \rIx -> mkReadMTab (tid + deSTGOff env) (SIxProd (six @r) sh) (RIxPair rIx ix),
             mkReadMTab (tid + deSTSOff env) sh ix
           )
       else pure (e, const zeroRawExpr, zeroRawExpr)
@@ -911,8 +908,8 @@ forwardLaplacian ::
   Tab i (Expr a) ->
   (Expr a, Tab i (Expr a), Expr a)
 forwardLaplacian f x =
-  let (vTab, gTab, sTab) = forwardLaplacianTab (\t -> forIx @'IxUnit (\_ -> f t)) x
-   in (vTab ! ixConst 0, forIx @i (\k -> gTab ! ixPair k (ixConst 0)), sTab ! ixConst 0)
+  let (vTab, gTab, sTab) = forwardLaplacianTab (\t -> forIx @IxUnit (\_ -> f t)) x
+   in (vTab ! IxUnit, forIx @i (\k -> gTab ! IxPair k IxUnit), sTab ! IxUnit)
 
 -- | Single-pass Forward Laplacian for vector/tensor-valued functions
 -- @f :: Tab i (Expr a) -> Tab j (Expr a)@, returning
@@ -922,9 +919,9 @@ forwardLaplacianTab ::
   (IxSet i, IxSet j, TensorScalar a, Floating a, Ord a, Show a) =>
   (Tab i (Expr a) -> Tab j (Expr a)) ->
   Tab i (Expr a) ->
-  (Tab j (Expr a), Tab ('IxProd i j) (Expr a), Tab j (Expr a))
+  (Tab j (Expr a), Tab (IxProd i j) (Expr a), Tab j (Expr a))
 forwardLaplacianTab f x =
-  let eyeL = forIx @('IxProd i i) (\p -> select (ixOrd (ixFst p) .== ixOrd (ixSnd p)) 1 0)
+  let eyeL = forIx @(IxProd i i) (\(IxPair a b) -> select (ixOrd a .== ixOrd b) 1 0)
       diag1 = forIx @i (\_ -> 1)
    in forwardDOFTab eyeL diag1 f x
 
@@ -935,24 +932,24 @@ forwardLaplacianTab f x =
 forwardDOF ::
   forall r i a.
   (IxSet r, IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
-  Tab ('IxProd r i) (Expr a) ->
+  Tab (IxProd r i) (Expr a) ->
   Tab r (Expr a) ->
   (Tab i (Expr a) -> Expr a) ->
   Tab i (Expr a) ->
   (Expr a, Tab r (Expr a), Expr a)
 forwardDOF lMat diagD f x =
-  let (vTab, gTab, sTab) = forwardDOFTab lMat diagD (\t -> forIx @'IxUnit (\_ -> f t)) x
-   in (vTab ! ixConst 0, forIx @r (\k -> gTab ! ixPair k (ixConst 0)), sTab ! ixConst 0)
+  let (vTab, gTab, sTab) = forwardDOFTab lMat diagD (\t -> forIx @IxUnit (\_ -> f t)) x
+   in (vTab ! IxUnit, forIx @r (\k -> gTab ! IxPair k IxUnit), sTab ! IxUnit)
 
 -- | General tensor-valued DOF returning @(f(x), L * J_f^T(x) :: r x j, L[f](x) :: j)@.
 forwardDOFTab ::
   forall r i j a.
   (IxSet r, IxSet i, IxSet j, TensorScalar a, Floating a, Ord a, Show a) =>
-  Tab ('IxProd r i) (Expr a) ->
+  Tab (IxProd r i) (Expr a) ->
   Tab r (Expr a) ->
   (Tab i (Expr a) -> Tab j (Expr a)) ->
   Tab i (Expr a) ->
-  (Tab j (Expr a), Tab ('IxProd r j) (Expr a), Tab j (Expr a))
+  (Tab j (Expr a), Tab (IxProd r j) (Expr a), Tab j (Expr a))
 forwardDOFTab lMat diagD f x =
   let xNode = buildNode (materialize x)
       lNode = buildNode (materialize lMat)

@@ -8,11 +8,13 @@
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE PatternSynonyms #-}
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE TypeOperators #-}
 {-# LANGUAGE UndecidableInstances #-}
+{-# LANGUAGE ViewPatterns #-}
 
 -- | Ergonomic purely functional, Dex-inspired, index-first surface DSL for
 -- @Janus.Tensor@.
@@ -53,20 +55,26 @@ module Janus.Tensor.DSL
     expm1T,
     rsqrtT,
 
-    -- * Index Expressions & Dex-Style Tables (`forIx`, `(!)`)
+    -- * Index Expressions, N-Dimensional Patterns & Dex-Style Tables (`forIx`, `(!)`)
     AutoShareTab (..),
+    IxConsShape (..),
+    IxExpr
+      ( IxUnit,
+        IxNil,
+        (:.),
+        IxPair,
+        IxTriple,
+        IxQuad,
+        IxTag,
+        IxOrd,
+        IxConst,
+        IxInL,
+        IxInR
+      ),
     forIx,
+    forDims,
     (!),
     ixOrd,
-    ixConst,
-    ixPair,
-    ixFst,
-    ixSnd,
-    ixInLE,
-    ixInRE,
-    ixTagE,
-    ixUntagE,
-    ixFromOrd,
     ixCase,
     ixSizeExpr,
     shapeSize,
@@ -91,6 +99,7 @@ module Janus.Tensor.DSL
     -- * Open-World Reductions (`TensorMonoid`)
     reduceIx,
     sumIx,
+    sumDims,
     prodIx,
     maxIx,
     minIx,
@@ -126,7 +135,8 @@ import Data.Int (Int64)
 import qualified Data.Kind as K
 import Data.Proxy (Proxy (..))
 import qualified Data.Text as Text
-import GHC.TypeLits (KnownSymbol)
+import Data.Type.Equality ((:~:) (..))
+import GHC.TypeLits (KnownSymbol, sameSymbol)
 import Janus.Tensor.Algebra
   ( AddOp,
     AndOp,
@@ -146,14 +156,19 @@ import Janus.Tensor.IR
   ( Expr (..),
     HExprArgs (..),
     HNodeArgs (..),
+    Ix,
     IxExpr (..),
+    RawExpr (EOrd),
     ScalarBinOp (..),
     ScalarCmpOp (..),
     ScalarUnOp (..),
     TNode (..),
     Tab (..),
+    TensorTab,
     buildExpr,
     fromNode,
+    ixExprDigest,
+    ixExprShape,
     mapExpr1,
     mapExpr2,
     mapExpr3,
@@ -186,13 +201,16 @@ import Janus.Tensor.IR
     unExpr,
   )
 import Janus.Tensor.Index
-  ( IxAffine,
+  ( Dim,
+    DimsToIx,
+    IxAffine,
     IxIso,
     IxKind (..),
     IxMorph (..),
     IxPrism,
     IxSet (..),
     SIx (..),
+    eqSIx,
     ixDiag,
     ixRev,
     ixReshape,
@@ -355,47 +373,170 @@ instance {-# OVERLAPPABLE #-} AutoShareTab a where
 forIx :: forall i a. (IxSet i, AutoShareTab a) => (IxExpr i -> a) -> Tab i a
 forIx = autoShareTab
 
+-- | N-dimensional table builder accepting a @[Dim]@ type application directly,
+-- e.g. @forDims \@[Sta 5, Sta 6, Dyn "n"] $ \\(i :. j :. k :. IxNil) -> ...@.
+forDims :: forall ds a. (IxSet (DimsToIx ds), AutoShareTab a) => (Ix ds -> a) -> TensorTab ds a
+forDims = forIx @(DimsToIx ds)
+
 -- | Dex-style table indexing: @t ! i@.
 (!) :: Tab i a -> IxExpr i -> a
 (!) = tabIndex
 infixl 9 !
 
 ixOrd :: IxExpr i -> Expr Int64
+ixOrd (RIxFromOrd _ e) = ExprConst e
 ixOrd ix = ExprConst (mkOrd ix)
 
-ixConst :: forall i. (IxSet i) => Int -> IxExpr i
-ixConst c = IxConst c (six @i)
+ixFstView :: IxExpr (IxProd i j) -> IxExpr i
+ixFstView (RIxPair a _) = a
+ixFstView p = RIxFst p
 
-ixPair :: IxExpr i -> IxExpr j -> IxExpr ('IxProd i j)
-ixPair = IxPair
+ixSndView :: IxExpr (IxProd i j) -> IxExpr j
+ixSndView (RIxPair _ b) = b
+ixSndView p = RIxSnd p
 
-ixFst :: IxExpr ('IxProd i j) -> IxExpr i
-ixFst = IxFst
+-- | Smart pair constructor with η-collapse: @IxPair (RIxFst p) (RIxSnd p) === p@,
+-- preserving 1-to-1 'RIxVar' identity for fusion, contraction recognition, and ILP.
+mkIxPair :: IxExpr i -> IxExpr j -> IxExpr (IxProd i j)
+mkIxPair (RIxFst p) (RIxSnd q)
+  | Just Refl <- eqSIx (ixExprShape p) (ixExprShape q),
+    ixExprDigest p == ixExprDigest q =
+      p
+mkIxPair a b = RIxPair a b
 
-ixSnd :: IxExpr ('IxProd i j) -> IxExpr j
-ixSnd = IxSnd
+ixUntagView :: IxExpr (IxTagged s i) -> IxExpr i
+ixUntagView (RIxTag _ a) = a
+ixUntagView p = RIxUntag p
 
-ixInLE :: forall i j. (IxSet j) => IxExpr i -> IxExpr ('IxSum i j)
-ixInLE = IxInL (six @j)
+mkIxTag :: (KnownSymbol s) => Proxy s -> IxExpr i -> IxExpr (IxTagged s i)
+mkIxTag p (RIxUntag q)
+  | SIxTagged p' _ <- ixExprShape q,
+    Just Refl <- sameSymbol p p' =
+      q
+mkIxTag p a = RIxTag p a
 
-ixInRE :: forall i j. (IxSet i) => IxExpr j -> IxExpr ('IxSum i j)
-ixInRE = IxInR (six @i)
+mkIxFromOrd :: SIx i -> Expr Int64 -> IxExpr i
+mkIxFromOrd sh (ExprConst (EOrd _ ix))
+  | Just Refl <- eqSIx sh (ixExprShape ix) = ix
+mkIxFromOrd sh e = RIxFromOrd sh (buildExpr e)
 
-ixTagE :: forall s i. (KnownSymbol s) => IxExpr i -> IxExpr ('IxTagged s i)
-ixTagE = IxTagE (Proxy @s)
+ixInLView :: IxExpr (IxSum i j) -> Maybe (IxExpr i)
+ixInLView (RIxInL _ a) = Just a
+ixInLView (RIxConst k (SIxSum sa _))
+  | Just nA <- sixStaticSize sa,
+    k >= 0 && k < nA =
+      Just (RIxConst k sa)
+ixInLView _ = Nothing
 
-ixUntagE :: IxExpr ('IxTagged s i) -> IxExpr i
-ixUntagE = IxUntagE
+ixInRView :: IxExpr (IxSum i j) -> Maybe (IxExpr j)
+ixInRView (RIxInR _ b) = Just b
+ixInRView (RIxConst k (SIxSum sa sb))
+  | Just nA <- sixStaticSize sa,
+    k >= nA =
+      Just (RIxConst (k - nA) sb)
+ixInRView _ = Nothing
 
-ixFromOrd :: forall i. (IxSet i) => Expr Int64 -> IxExpr i
-ixFromOrd e = IxFromOrd (six @i) (buildExpr e)
+-- | Structural cons/uncons witness for N-dimensional indices @Ix (d ': ds)@
+-- over 'DimsToIx' (zero trailing 'IxUnit').
+class IxConsShape (d :: Dim) (ds :: [Dim]) where
+  ixSplitCons :: Ix (d ': ds) -> (Ix '[d], Ix ds)
+  ixMkCons :: Ix '[d] -> Ix ds -> Ix (d ': ds)
+
+instance IxConsShape d '[] where
+  ixSplitCons x = (x, RIxConst 0 SIxUnit)
+  ixMkCons x _ = x
+
+instance IxConsShape d (d2 ': ds) where
+  ixSplitCons p = (ixFstView p, ixSndView p)
+  ixMkCons = mkIxPair
+
+-- | Unit index pattern (bidirectional, exhaustive for @IxExpr IxUnit@).
+pattern IxUnit :: IxExpr IxUnit
+pattern IxUnit <- (const () -> ())
+  where
+    IxUnit = RIxConst 0 SIxUnit
+
+{-# COMPLETE IxUnit :: IxExpr #-}
+
+-- | Empty N-dimensional index terminator @Ix '[]@ (alias for 'IxUnit').
+pattern IxNil :: Ix '[]
+pattern IxNil = IxUnit
+
+{-# COMPLETE IxNil :: IxExpr #-}
+
+-- | N-dimensional index cons/uncons pattern, e.g. @i :. j :. k :. IxNil@ for
+-- @Ix [Sta 5, Sta 6, Dyn "n"]@.
+infixr 5 :.
+
+pattern (:.) :: (IxConsShape d ds) => Ix '[d] -> Ix ds -> Ix (d ': ds)
+pattern x :. xs <- (ixSplitCons -> (x, xs))
+  where
+    x :. xs = ixMkCons x xs
+
+{-# COMPLETE (:.) :: IxExpr #-}
+
+-- | Product pair index pattern (bidirectional, exhaustive for @IxExpr (IxProd i j)@).
+pattern IxPair :: IxExpr i -> IxExpr j -> IxExpr (IxProd i j)
+pattern IxPair a b <- ((\p -> (ixFstView p, ixSndView p)) -> (a, b))
+  where
+    IxPair = mkIxPair
+
+{-# COMPLETE IxPair :: IxExpr #-}
+
+-- | Right-nested 3D index pattern matching 'Tensor3Tab' and @Ix [d1, d2, d3]@.
+pattern IxTriple :: IxExpr i -> IxExpr j -> IxExpr k -> IxExpr (IxProd i (IxProd j k))
+pattern IxTriple i j k = IxPair i (IxPair j k)
+
+{-# COMPLETE IxTriple :: IxExpr #-}
+
+-- | Right-nested 4D index pattern matching 'Tensor4Tab' and @Ix [d1, d2, d3, d4]@.
+pattern IxQuad :: IxExpr i -> IxExpr j -> IxExpr k -> IxExpr l -> IxExpr (IxProd i (IxProd j (IxProd k l)))
+pattern IxQuad i j k l = IxPair i (IxPair j (IxPair k l))
+
+{-# COMPLETE IxQuad :: IxExpr #-}
+
+-- | Tagged index pattern (bidirectional, exhaustive for @IxExpr (IxTagged s i)@).
+pattern IxTag :: (KnownSymbol s) => IxExpr i -> IxExpr (IxTagged s i)
+pattern IxTag a <- (ixUntagView -> a)
+  where
+    IxTag = mkIxTag Proxy
+
+{-# COMPLETE IxTag :: IxExpr #-}
+
+-- | Ordinal @Expr Int64@ view & constructor (bidirectional, exhaustive for any @IxSet i@).
+pattern IxOrd :: (IxSet i) => Expr Int64 -> IxExpr i
+pattern IxOrd e <- (ixOrd -> e)
+  where
+    IxOrd e = mkIxFromOrd six e
+
+{-# COMPLETE IxOrd :: IxExpr #-}
+
+-- | Static constant index literal (bidirectional; partial match for host 'tabulate').
+pattern IxConst :: (IxSet i) => Int -> IxExpr i
+pattern IxConst k <- RIxConst k _
+  where
+    IxConst k = RIxConst k six
+
+-- | Left sum injection (bidirectional for static/const sums; use 'ixCase' for
+-- runtime branching on @IxSum@ loop variables).
+pattern IxInL :: (IxSet j) => IxExpr i -> IxExpr (IxSum i j)
+pattern IxInL a <- (ixInLView -> Just a)
+  where
+    IxInL = RIxInL six
+
+-- | Right sum injection (bidirectional for static/const sums; use 'ixCase' for
+-- runtime branching on @IxSum@ loop variables).
+pattern IxInR :: (IxSet i) => IxExpr j -> IxExpr (IxSum i j)
+pattern IxInR b <- (ixInRView -> Just b)
+  where
+    IxInR = RIxInR six
 
 -- | Eliminator for coproduct index sets @IxSum i j@ (enables pure block concat
 -- and piecewise padding without collective primitives!).
 ixCase ::
   forall i j a.
   (IxSet i, IxSet j, TensorScalar a) =>
-  IxExpr ('IxSum i j) ->
+  IxExpr (IxSum i j) ->
   (IxExpr i -> Expr a) ->
   (IxExpr j -> Expr a) ->
   Expr a
@@ -405,8 +546,8 @@ ixCase ix fL fR =
       o = ixOrd ix
       nA = ixSizeExpr sa
       isL = o .< nA
-      ixL = IxFromOrd sa (buildExpr (select isL o 0))
-      ixR = IxFromOrd sb (buildExpr (select isL 0 (o - nA)))
+      ixL = RIxFromOrd sa (buildExpr (select isL o 0))
+      ixR = RIxFromOrd sb (buildExpr (select isL 0 (o - nA)))
    in select isL (fL ixL) (fR ixR)
 
 ixSizeExpr :: SIx i -> Expr Int64
@@ -446,7 +587,7 @@ reindexPrism = reindex . MorphPrism
 reindexAffine :: (TensorScalar a) => IxAffine i j -> Tab j (Expr a) -> Tab i (Expr a)
 reindexAffine = reindex . MorphAffine
 
-transposeTab :: (IxSet i, IxSet j, TensorScalar a) => Tab ('IxProd i j) (Expr a) -> Tab ('IxProd j i) (Expr a)
+transposeTab :: (IxSet i, IxSet j, TensorScalar a) => Tab (IxProd i j) (Expr a) -> Tab (IxProd j i) (Expr a)
 transposeTab = reindexIso ixSwap
 
 reshapeTab :: (IxSet i, IxSet j, TensorScalar a) => Tab j (Expr a) -> Tab i (Expr a)
@@ -461,7 +602,7 @@ sliceTab off = reindexPrism (ixSlice off)
 strideTab :: (IxSet i, IxSet j, TensorScalar a) => Int -> Int -> Tab j (Expr a) -> Tab i (Expr a)
 strideTab off st = reindexPrism (ixStride off st)
 
-diagTab :: (IxSet i, TensorScalar a) => Tab ('IxProd i i) (Expr a) -> Tab i (Expr a)
+diagTab :: (IxSet i, TensorScalar a) => Tab (IxProd i i) (Expr a) -> Tab i (Expr a)
 diagTab = reindexPrism ixDiag
 
 window1DTab ::
@@ -470,14 +611,14 @@ window1DTab ::
   Int ->
   Int ->
   Tab inp (Expr a) ->
-  Tab ('IxProd o k) (Expr a)
+  Tab (IxProd o k) (Expr a)
 window1DTab st dil pad = reindexAffine (ixWindow1D st dil pad)
 
 concatTab ::
   (IxSet i, IxSet j, TensorScalar a) =>
   Tab i (Expr a) ->
   Tab j (Expr a) ->
-  Tab ('IxSum i j) (Expr a)
+  Tab (IxSum i j) (Expr a)
 concatTab tL tR = forIx $ \ix -> ixCase ix (tL !) (tR !)
 
 --------------------------------------------------------------------------------
@@ -492,11 +633,16 @@ reduceIx ::
   Expr a
 reduceIx _ bodyFn = mkExprOpen $ \lvl ->
   let sh = six @i
-      body = unExpr (bodyFn (IxVar lvl sh)) (lvl + 1)
+      body = unExpr (bodyFn (RIxVar lvl sh)) (lvl + 1)
    in mkReduce (someMonoid @op @a) sh lvl body
 
 sumIx :: (IxSet i, TensorMonoid AddOp a) => (IxExpr i -> Expr a) -> Expr a
 sumIx = reduceIx (Proxy @AddOp)
+
+-- | N-dimensional sum accepting a @[Dim]@ type application directly,
+-- e.g. @sumDims \@[Sta 5, Dyn "n"] $ \\(i :. j :. IxNil) -> ...@.
+sumDims :: forall ds a. (IxSet (DimsToIx ds), TensorMonoid AddOp a) => (Ix ds -> Expr a) -> Expr a
+sumDims = sumIx @(DimsToIx ds)
 
 prodIx :: (IxSet i, TensorMonoid MulOp a) => (IxExpr i -> Expr a) -> Expr a
 prodIx = reduceIx (Proxy @MulOp)
@@ -564,7 +710,7 @@ scatterM ::
 scatterM _ dstIxFn valFn = fromNode $ TNode $ \lvl ->
   let si = six @i
       sj = six @j
-      ixVar = IxVar lvl sj
+      ixVar = RIxVar lvl sj
       dstIx = dstIxFn ixVar
       valE = unExpr (valFn ixVar) (lvl + 1)
    in mkScatter (someCommMonoid @op @a) si sj lvl dstIx valE
@@ -633,7 +779,7 @@ koggeStoneAccum ::
 koggeStoneAccum p xs =
   let scanned = koggeStoneScan p xs
       n = ixSizeExpr (six @i)
-      lastIx = ixFromOrd @i (select (n .> 0) (n - 1) 0)
+      lastIx = IxOrd @i (select (n .> 0) (n - 1) 0)
    in scanned ! lastIx
 
 -- | Purely polymorphic @ceil(log2 n)@-stage Kogge-Stone parallel prefix
@@ -662,11 +808,10 @@ koggeStoneScanPoly share combine sel xs0 =
   where
     step cur d =
       share $
-        Tab (six @i) $ \ix ->
-          let o = ixOrd ix
-              dE = lit (fromIntegral d :: Int64)
+        Tab (six @i) $ \ix@(IxOrd o) ->
+          let dE = lit (fromIntegral d :: Int64)
               hasPrev = o .>= dE
-              prevIx = ixFromOrd @i (select hasPrev (o - dE) 0)
+              prevIx = IxOrd @i (select hasPrev (o - dE) 0)
            in sel hasPrev (combine (cur ! prevIx) (cur ! ix)) (cur ! ix)
 
 -- | Parallel @O(log n)@-depth Kogge-Stone affine recurrence scan computing
@@ -680,17 +825,15 @@ koggeStoneAffineScan ::
   Tab i (Expr a)
 koggeStoneAffineScan as0 bs0 =
   let step (aCur, bCur) d =
-        ( forIx @i $ \ix ->
-            let o = ixOrd ix
-                dE = lit (fromIntegral d :: Int64)
+        ( forIx @i $ \ix@(IxOrd o) ->
+            let dE = lit (fromIntegral d :: Int64)
                 hasPrev = o .>= dE
-                prevIx = ixFromOrd @i (select hasPrev (o - dE) 0)
+                prevIx = IxOrd @i (select hasPrev (o - dE) 0)
              in select hasPrev ((aCur ! ix) * (aCur ! prevIx)) (aCur ! ix),
-          forIx @i $ \ix ->
-            let o = ixOrd ix
-                dE = lit (fromIntegral d :: Int64)
+          forIx @i $ \ix@(IxOrd o) ->
+            let dE = lit (fromIntegral d :: Int64)
                 hasPrev = o .>= dE
-                prevIx = ixFromOrd @i (select hasPrev (o - dE) 0)
+                prevIx = IxOrd @i (select hasPrev (o - dE) 0)
              in select hasPrev ((aCur ! ix) * (bCur ! prevIx) + (bCur ! ix)) (bCur ! ix)
         )
    in case sixStaticSize (six @i) of

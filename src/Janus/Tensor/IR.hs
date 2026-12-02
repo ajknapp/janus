@@ -35,6 +35,7 @@ module Janus.Tensor.IR
 
     -- * Index Expressions
     IxExpr (..),
+    Ix,
     ixExprShape,
     ixExprDigest,
 
@@ -151,7 +152,9 @@ import Janus.Tensor.Algebra
   )
 import Janus.Tensor.Custom (KernelPrimSpec (..), ScalarPrimSpec (..))
 import Janus.Tensor.Index
-  ( DimSpec (..),
+  ( Dim (..),
+    DimSpec (..),
+    DimsToIx,
     IxAffine,
     IxIso,
     IxKind (..),
@@ -170,7 +173,7 @@ import Janus.Tensor.Index
     sixDigest,
     sixStaticSize,
   )
-import Janus.Tensor.Types (PrimAttrMap, ShapeToIx, primAttrKeys)
+import Janus.Tensor.Types (PrimAttrMap, primAttrKeys)
 import Linear.Conjugate (Conjugate (..))
 import Linear.Metric (Metric (..))
 import Linear.Trace (Trace (..))
@@ -208,49 +211,58 @@ mkIRDigest tag imms kids =
 -- 2. Index Expressions (`IxExpr`)
 --------------------------------------------------------------------------------
 
+-- | Internal first-order index expression GADT. Surface DSL code should match
+-- and construct indices via the bidirectional pattern synonyms bundled on
+-- 'IxExpr' in "Janus.Tensor.DSL" ('IxNil', '(:.)', 'IxUnit', 'IxPair',
+-- 'IxTriple', 'IxQuad', 'IxTag', 'IxOrd', 'IxConst', 'IxInL', 'IxInR').
 data IxExpr (i :: IxKind) where
-  IxVar :: !Int -> !(SIx i) -> IxExpr i
-  IxConst :: !Int -> !(SIx i) -> IxExpr i
-  IxPair :: !(IxExpr i) -> !(IxExpr j) -> IxExpr ('IxProd i j)
-  IxFst :: !(IxExpr ('IxProd i j)) -> IxExpr i
-  IxSnd :: !(IxExpr ('IxProd i j)) -> IxExpr j
-  IxInL :: !(SIx j) -> !(IxExpr i) -> IxExpr ('IxSum i j)
-  IxInR :: !(SIx i) -> !(IxExpr j) -> IxExpr ('IxSum i j)
-  IxTagE :: (KnownSymbol s) => !(Proxy s) -> !(IxExpr i) -> IxExpr ('IxTagged s i)
-  IxUntagE :: !(IxExpr ('IxTagged s i)) -> IxExpr i
-  IxApplyIso :: !(IxIso i j) -> !(IxExpr i) -> IxExpr j
-  IxApplyPrism :: !(IxPrism i j) -> !(IxExpr i) -> IxExpr j
-  IxFromOrd :: !(SIx i) -> !(RawExpr Int64) -> IxExpr i
+  RIxVar :: !Int -> !(SIx i) -> IxExpr i
+  RIxConst :: !Int -> !(SIx i) -> IxExpr i
+  RIxPair :: !(IxExpr i) -> !(IxExpr j) -> IxExpr (IxProd i j)
+  RIxFst :: !(IxExpr (IxProd i j)) -> IxExpr i
+  RIxSnd :: !(IxExpr (IxProd i j)) -> IxExpr j
+  RIxInL :: !(SIx j) -> !(IxExpr i) -> IxExpr (IxSum i j)
+  RIxInR :: !(SIx i) -> !(IxExpr j) -> IxExpr (IxSum i j)
+  RIxTag :: (KnownSymbol s) => !(Proxy s) -> !(IxExpr i) -> IxExpr (IxTagged s i)
+  RIxUntag :: !(IxExpr (IxTagged s i)) -> IxExpr i
+  RIxApplyIso :: !(IxIso i j) -> !(IxExpr i) -> IxExpr j
+  RIxApplyPrism :: !(IxPrism i j) -> !(IxExpr i) -> IxExpr j
+  RIxFromOrd :: !(SIx i) -> !(RawExpr Int64) -> IxExpr i
+
+-- | N-dimensional tensor index over a mixed static/dynamic axis list, e.g.
+-- @Ix [Sta 5, Sta 6, Dyn "n"]@ for an index whose axes lie in
+-- @[0, 5) × [0, 6) × [0, n)@.
+type Ix (ds :: [Dim]) = IxExpr (DimsToIx ds)
 
 ixExprShape :: IxExpr i -> SIx i
 ixExprShape = \case
-  IxVar _ s -> s
-  IxConst _ s -> s
-  IxPair a b -> SIxProd (ixExprShape a) (ixExprShape b)
-  IxFst p -> case ixExprShape p of SIxProd a _ -> a
-  IxSnd p -> case ixExprShape p of SIxProd _ b -> b
-  IxInL sb a -> SIxSum (ixExprShape a) sb
-  IxInR sa b -> SIxSum sa (ixExprShape b)
-  IxTagE p a -> SIxTagged p (ixExprShape a)
-  IxUntagE a -> case ixExprShape a of SIxTagged _ s -> s
-  IxApplyIso iso _ -> isoDst iso
-  IxApplyPrism pr _ -> prismDst pr
-  IxFromOrd s _ -> s
+  RIxVar _ s -> s
+  RIxConst _ s -> s
+  RIxPair a b -> SIxProd (ixExprShape a) (ixExprShape b)
+  RIxFst p -> case ixExprShape p of SIxProd a _ -> a
+  RIxSnd p -> case ixExprShape p of SIxProd _ b -> b
+  RIxInL sb a -> SIxSum (ixExprShape a) sb
+  RIxInR sa b -> SIxSum sa (ixExprShape b)
+  RIxTag p a -> SIxTagged p (ixExprShape a)
+  RIxUntag a -> case ixExprShape a of SIxTagged _ s -> s
+  RIxApplyIso iso _ -> isoDst iso
+  RIxApplyPrism pr _ -> prismDst pr
+  RIxFromOrd s _ -> s
 
 ixExprDigest :: IxExpr i -> Digest
 ixExprDigest = \case
-  IxVar v s -> mkIRDigest "IxVar" [encInt v, sixDigest s] []
-  IxConst c s -> mkIRDigest "IxConst" [encInt c, sixDigest s] []
-  IxPair a b -> mkIRDigest "IxPair" [] [ixExprDigest a, ixExprDigest b]
-  IxFst a -> mkIRDigest "IxFst" [] [ixExprDigest a]
-  IxSnd a -> mkIRDigest "IxSnd" [] [ixExprDigest a]
-  IxInL sb a -> mkIRDigest "IxInL" [sixDigest sb] [ixExprDigest a]
-  IxInR sa b -> mkIRDigest "IxInR" [sixDigest sa] [ixExprDigest b]
-  IxTagE p a -> mkIRDigest "IxTag" [encText (Text.pack (symbolVal p))] [ixExprDigest a]
-  IxUntagE a -> mkIRDigest "IxUntag" [] [ixExprDigest a]
-  IxApplyIso iso a -> mkIRDigest "IxIso" [isoDigest iso] [ixExprDigest a]
-  IxApplyPrism pr a -> mkIRDigest "IxPr" [prismDigest pr] [ixExprDigest a]
-  IxFromOrd s e -> mkIRDigest "IxOrd" [sixDigest s] [rawExprDigest e]
+  RIxVar v s -> mkIRDigest "IxVar" [encInt v, sixDigest s] []
+  RIxConst c s -> mkIRDigest "IxConst" [encInt c, sixDigest s] []
+  RIxPair a b -> mkIRDigest "IxPair" [] [ixExprDigest a, ixExprDigest b]
+  RIxFst a -> mkIRDigest "IxFst" [] [ixExprDigest a]
+  RIxSnd a -> mkIRDigest "IxSnd" [] [ixExprDigest a]
+  RIxInL sb a -> mkIRDigest "IxInL" [sixDigest sb] [ixExprDigest a]
+  RIxInR sa b -> mkIRDigest "IxInR" [sixDigest sa] [ixExprDigest b]
+  RIxTag p a -> mkIRDigest "IxTag" [encText (Text.pack (symbolVal p))] [ixExprDigest a]
+  RIxUntag a -> mkIRDigest "IxUntag" [] [ixExprDigest a]
+  RIxApplyIso iso a -> mkIRDigest "IxIso" [isoDigest iso] [ixExprDigest a]
+  RIxApplyPrism pr a -> mkIRDigest "IxPr" [prismDigest pr] [ixExprDigest a]
+  RIxFromOrd s e -> mkIRDigest "IxOrd" [sixDigest s] [rawExprDigest e]
 
 --------------------------------------------------------------------------------
 -- 3. Scalar Operations & Expressions (`RawExpr`, `Expr`)
@@ -683,101 +695,47 @@ data Tab (i :: IxKind) a = Tab
   }
   deriving stock (Functor)
 
--- | Rank-0 (scalar) table synonym, matching @'ShapeToIx' '[]@.
-type ScalarTab a = Tab 'IxUnit a
+-- | Arbitrary-rank N-dimensional tensor table synonym indexed by @Ix ds@,
+-- supporting mixed static ('Sta') and dynamic ('Dyn') axes, e.g.
+-- @TensorTab [Sta 5, Sta 6, Dyn "n"] (Expr Double)@.
+type TensorTab (ds :: [Dim]) a = Tab (DimsToIx ds) a
 
--- | Rank-1 (vector) static table synonym, matching @'ShapeToIx' '[n]@.
-type VectorTab (n :: Nat) a = Tab ('IxFin n) a
+-- | Rank-0 (scalar) table synonym, matching @TensorTab '[]@.
+type ScalarTab a = TensorTab '[] a
 
--- | Rank-2 (matrix) static table synonym, matching @'ShapeToIx' '[n, m]@.
-type MatrixTab (n :: Nat) (m :: Nat) a = Tab ('IxProd ('IxFin n) ('IxFin m)) a
+-- | Rank-1 (vector) static table synonym, matching @TensorTab '[Sta n]@.
+type VectorTab (n :: Nat) a = TensorTab '[Sta n] a
 
--- | Rank-3 static tensor table synonym (right-nested to match 'ShapeToIx').
+-- | Rank-2 (matrix) static table synonym, matching @TensorTab '[Sta n, Sta m]@.
+type MatrixTab (n :: Nat) (m :: Nat) a = TensorTab '[Sta n, Sta m] a
+
+-- | Rank-3 static tensor table synonym (right-nested to match 'DimsToIx').
 type Tensor3Tab (d1 :: Nat) (d2 :: Nat) (d3 :: Nat) a =
-  Tab ('IxProd ('IxFin d1) ('IxProd ('IxFin d2) ('IxFin d3))) a
+  TensorTab '[Sta d1, Sta d2, Sta d3] a
 
--- | Rank-4 static tensor table synonym (right-nested to match 'ShapeToIx').
+-- | Rank-4 static tensor table synonym (right-nested to match 'DimsToIx').
 type Tensor4Tab (d1 :: Nat) (d2 :: Nat) (d3 :: Nat) (d4 :: Nat) a =
-  Tab ('IxProd ('IxFin d1) ('IxProd ('IxFin d2) ('IxProd ('IxFin d3) ('IxFin d4)))) a
+  TensorTab '[Sta d1, Sta d2, Sta d3, Sta d4] a
 
--- | Rank-5 static tensor table synonym (right-nested to match 'ShapeToIx').
+-- | Rank-5 static tensor table synonym (right-nested to match 'DimsToIx').
 type Tensor5Tab (d1 :: Nat) (d2 :: Nat) (d3 :: Nat) (d4 :: Nat) (d5 :: Nat) a =
-  Tab
-    ( 'IxProd
-        ('IxFin d1)
-        ('IxProd ('IxFin d2) ('IxProd ('IxFin d3) ('IxProd ('IxFin d4) ('IxFin d5))))
-    )
-    a
+  TensorTab '[Sta d1, Sta d2, Sta d3, Sta d4, Sta d5] a
 
--- | Rank-6 static tensor table synonym (right-nested to match 'ShapeToIx').
+-- | Rank-6 static tensor table synonym (right-nested to match 'DimsToIx').
 type Tensor6Tab (d1 :: Nat) (d2 :: Nat) (d3 :: Nat) (d4 :: Nat) (d5 :: Nat) (d6 :: Nat) a =
-  Tab
-    ( 'IxProd
-        ('IxFin d1)
-        ( 'IxProd
-            ('IxFin d2)
-            ('IxProd ('IxFin d3) ('IxProd ('IxFin d4) ('IxProd ('IxFin d5) ('IxFin d6))))
-        )
-    )
-    a
+  TensorTab '[Sta d1, Sta d2, Sta d3, Sta d4, Sta d5, Sta d6] a
 
--- | Rank-7 static tensor table synonym (right-nested to match 'ShapeToIx').
+-- | Rank-7 static tensor table synonym (right-nested to match 'DimsToIx').
 type Tensor7Tab (d1 :: Nat) (d2 :: Nat) (d3 :: Nat) (d4 :: Nat) (d5 :: Nat) (d6 :: Nat) (d7 :: Nat) a =
-  Tab
-    ( 'IxProd
-        ('IxFin d1)
-        ( 'IxProd
-            ('IxFin d2)
-            ( 'IxProd
-                ('IxFin d3)
-                ('IxProd ('IxFin d4) ('IxProd ('IxFin d5) ('IxProd ('IxFin d6) ('IxFin d7))))
-            )
-        )
-    )
-    a
+  TensorTab '[Sta d1, Sta d2, Sta d3, Sta d4, Sta d5, Sta d6, Sta d7] a
 
--- | Rank-8 static tensor table synonym (right-nested to match 'ShapeToIx').
+-- | Rank-8 static tensor table synonym (right-nested to match 'DimsToIx').
 type Tensor8Tab (d1 :: Nat) (d2 :: Nat) (d3 :: Nat) (d4 :: Nat) (d5 :: Nat) (d6 :: Nat) (d7 :: Nat) (d8 :: Nat) a =
-  Tab
-    ( 'IxProd
-        ('IxFin d1)
-        ( 'IxProd
-            ('IxFin d2)
-            ( 'IxProd
-                ('IxFin d3)
-                ( 'IxProd
-                    ('IxFin d4)
-                    ('IxProd ('IxFin d5) ('IxProd ('IxFin d6) ('IxProd ('IxFin d7) ('IxFin d8))))
-                )
-            )
-        )
-    )
-    a
+  TensorTab '[Sta d1, Sta d2, Sta d3, Sta d4, Sta d5, Sta d6, Sta d7, Sta d8] a
 
--- | Rank-9 static tensor table synonym (right-nested to match 'ShapeToIx').
+-- | Rank-9 static tensor table synonym (right-nested to match 'DimsToIx').
 type Tensor9Tab (d1 :: Nat) (d2 :: Nat) (d3 :: Nat) (d4 :: Nat) (d5 :: Nat) (d6 :: Nat) (d7 :: Nat) (d8 :: Nat) (d9 :: Nat) a =
-  Tab
-    ( 'IxProd
-        ('IxFin d1)
-        ( 'IxProd
-            ('IxFin d2)
-            ( 'IxProd
-                ('IxFin d3)
-                ( 'IxProd
-                    ('IxFin d4)
-                    ( 'IxProd
-                        ('IxFin d5)
-                        ('IxProd ('IxFin d6) ('IxProd ('IxFin d7) ('IxProd ('IxFin d8) ('IxFin d9))))
-                    )
-                )
-            )
-        )
-    )
-    a
-
--- | Arbitrary-rank static tensor table synonym indexed by a type-level @[Nat]@
--- shape list (matching 'Janus.Data.Tensor.Tensor').
-type TensorTab (ds :: [Nat]) a = Tab (ShapeToIx ds) a
+  TensorTab '[Sta d1, Sta d2, Sta d3, Sta d4, Sta d5, Sta d6, Sta d7, Sta d8, Sta d9] a
 
 instance (IxSet i) => Applicative (Tab i) where
   pure x = Tab (six @i) (const x)
@@ -804,7 +762,7 @@ staticTabIndices :: forall i. (IxSet i) => [IxExpr i]
 staticTabIndices =
   let sh = six @i :: SIx i
    in case sixStaticSize sh of
-        Just n -> [IxConst k sh | k <- [0 .. n - 1]]
+        Just n -> [RIxConst k sh | k <- [0 .. n - 1]]
         Nothing -> error "Janus.Tensor.IR: Linear.Metric.dot / Linear.Trace.trace on dynamic IxDyn requires dotT / traceT"
 
 instance (IxSet i) => Metric (Tab i) where
@@ -882,18 +840,18 @@ nodeIsClosed root =
 
     goIx :: IxExpr k -> State (Map.Map Digest (IS.IntSet, IS.IntSet, Bool), Map.Map Digest (IS.IntSet, IS.IntSet, Bool)) (IS.IntSet, IS.IntSet, Bool)
     goIx = \case
-      IxVar v _ -> pure (IS.singleton v, IS.empty, False)
-      IxConst {} -> pure emptyFV
-      IxPair a b -> mergeFV <$> goIx a <*> goIx b
-      IxFst p -> goIx p
-      IxSnd p -> goIx p
-      IxInL _ a -> goIx a
-      IxInR _ b -> goIx b
-      IxTagE _ a -> goIx a
-      IxUntagE a -> goIx a
-      IxApplyIso _ a -> goIx a
-      IxApplyPrism _ a -> goIx a
-      IxFromOrd _ e -> goExpr e
+      RIxVar v _ -> pure (IS.singleton v, IS.empty, False)
+      RIxConst {} -> pure emptyFV
+      RIxPair a b -> mergeFV <$> goIx a <*> goIx b
+      RIxFst p -> goIx p
+      RIxSnd p -> goIx p
+      RIxInL _ a -> goIx a
+      RIxInR _ b -> goIx b
+      RIxTag _ a -> goIx a
+      RIxUntag a -> goIx a
+      RIxApplyIso _ a -> goIx a
+      RIxApplyPrism _ a -> goIx a
+      RIxFromOrd _ e -> goExpr e
 
     goExpr :: RawExpr b -> State (Map.Map Digest (IS.IntSet, IS.IntSet, Bool), Map.Map Digest (IS.IntSet, IS.IntSet, Bool)) (IS.IntSet, IS.IntSet, Bool)
     goExpr expr = do
@@ -966,16 +924,16 @@ nodeIsClosed root =
           STWhen c b -> chkE c || any chkST b
         chkIx :: IxExpr k -> Bool
         chkIx = \case
-          IxPair a b -> chkIx a || chkIx b
-          IxFst p -> chkIx p
-          IxSnd p -> chkIx p
-          IxInL _ a -> chkIx a
-          IxInR _ b -> chkIx b
-          IxTagE _ a -> chkIx a
-          IxUntagE a -> chkIx a
-          IxApplyIso _ a -> chkIx a
-          IxApplyPrism _ a -> chkIx a
-          IxFromOrd _ e -> chkE e
+          RIxPair a b -> chkIx a || chkIx b
+          RIxFst p -> chkIx p
+          RIxSnd p -> chkIx p
+          RIxInL _ a -> chkIx a
+          RIxInR _ b -> chkIx b
+          RIxTag _ a -> chkIx a
+          RIxUntag a -> chkIx a
+          RIxApplyIso _ a -> chkIx a
+          RIxApplyPrism _ a -> chkIx a
+          RIxFromOrd _ e -> chkE e
           _ -> False
         chkE :: RawExpr c -> Bool
         chkE = \case
@@ -1052,9 +1010,9 @@ fromNode tn =
 -- η-contraction: @forIx (\\i -> n ! i) === n@).
 materialize :: (TensorScalar a) => Tab i (Expr a) -> TNode i a
 materialize (Tab sh f) = TNode $ \lvl ->
-  let body = unExpr (f (IxVar lvl sh)) (lvl + 1)
+  let body = unExpr (f (RIxVar lvl sh)) (lvl + 1)
    in case body of
-        EIndex _ inner (IxVar v s')
+        EIndex _ inner (RIxVar v s')
           | v == lvl, Just Refl <- eqSIx sh s' ->
               inner
         _ -> mkFor sh lvl body

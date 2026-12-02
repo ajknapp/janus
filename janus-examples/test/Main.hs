@@ -77,7 +77,7 @@ import qualified Janus.Examples.MD as MD
 import qualified Janus.Examples.TensorNetwork as TensorNetwork
 import Janus.Tensor.AD (gradScalar)
 import Janus.Tensor.Compile (runTensorC, runTensorIO)
-import Janus.Tensor.DSL (castT, forIx, ixConst, ixOrd, lit, (!))
+import Janus.Tensor.DSL (IxExpr (IxConst), castT, forIx, ixOrd, lit, (!))
 import Janus.Tensor.IR (Expr, Tab, VectorTab)
 import Janus.Tensor.Index (bindDim, emptyDimEnv)
 import Janus.Tensor.Lower.CPU (defaultCompileConfig)
@@ -470,8 +470,8 @@ cliTests =
 
           let lossFn :: VectorTab 2 (Expr Double) -> Expr Double
               lossFn v =
-                let a = v ! ixConst 0
-                    b = v ! ixConst 1
+                let a = v ! IxConst 0
+                    b = v ! IxConst 1
                  in a * a + 3.0 * b * b
           (vIO, gIO) <- runValueAndGradWith optsIO bCfg emptyDimEnv lossFn (VS.fromList [2.0, -1.0])
           (vC, gC) <- runValueAndGradWith optsC bCfg emptyDimEnv lossFn (VS.fromList [2.0, -1.0])

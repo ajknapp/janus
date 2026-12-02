@@ -58,9 +58,9 @@ type NDim = 4
 type NData = 64
 type NBatch = 8
 
-type DatasetMat = 'IxProd ('IxFin NData) ('IxFin 5)
-type SGDState = 'IxProd ('IxFin 2) ('IxFin NDim)
-type SGDDiag = 'IxFin 7
+type DatasetMat = IxProd (IxFin NData) (IxFin 5)
+type SGDState = IxProd (IxFin 2) (IxFin NDim)
+type SGDDiag = IxFin 7
 
 data SGDConfig = SGDConfig
   { sgdStepSize :: !Double,
@@ -122,24 +122,21 @@ generateDataset :: Expr Word64 -> Expr Double -> MatrixTab NData 5 (Expr Double)
 generateDataset seed sigma =
   let aKey = randSplitKey seed (lit 1)
       yKey = randSplitKey seed (lit 2)
-      diagScales = tabFromList @('IxFin NDim) [1.0, 1.5, 2.0, 2.5]
+      diagScales = tabFromList @(IxFin NDim) [1.0, 1.5, 2.0, 2.5]
       aMat =
-        forIx @('IxProd ('IxFin NData) ('IxFin NDim)) $ \p ->
-          let r = ixOrd (ixFst p)
-              c = ixSnd p
-              diagTerm = select (remT r 4 .== ixOrd c) (diagScales ! c) 0.0
-           in diagTerm + 0.25 * randNormal01 aKey (castT (r * 4 + ixOrd c))
+        forIx @(IxProd (IxFin NData) (IxFin NDim)) $ \(IxPair (IxOrd r) c@(IxOrd cOrd)) ->
+          let diagTerm = select (remT r 4 .== cOrd) (diagScales ! c) 0.0
+           in diagTerm + 0.25 * randNormal01 aKey (castT (r * 4 + cOrd))
       yClean = matvecT aMat trueParams
-      yNoisy = forIx @('IxFin NData) (\i -> (yClean ! i) + sigma * randNormal01 yKey (castT (ixOrd i)))
-   in forIx $ \p ->
-        let (r, c) = (ixFst p, ixOrd (ixSnd p))
-            cIx = ixFromOrd @('IxFin NDim) (select (c .== 4) 0 c)
-         in select (c .== 4) (yNoisy ! r) (aMat ! ixPair r cIx)
+      yNoisy = forIx @(IxFin NData) (\i -> (yClean ! i) + sigma * randNormal01 yKey (castT (ixOrd i)))
+   in forIx $ \(IxPair r (IxOrd c)) ->
+        let cIx = IxOrd (select (c .== 4) 0 c)
+         in select (c .== 4) (yNoisy ! r) (aMat ! IxPair r cIx)
 
 unpackDataset :: MatrixTab NData 5 (Expr Double) -> (MatrixTab NData NDim (Expr Double), VectorTab NData (Expr Double))
 unpackDataset ds =
-  ( forIx (\p -> ds ! ixPair (ixFst p) (ixFromOrd (ixOrd (ixSnd p)))),
-    forIx (\r -> ds ! ixPair r (ixConst 4))
+  ( forIx (\(IxPair r (IxOrd cOrd)) -> ds ! IxPair r (IxOrd cOrd)),
+    forIx (\r -> ds ! IxPair r (IxConst 4))
   )
 
 -- | Full-batch MSE objective @0.5 / N * ||A x - y||_2^2@.
@@ -162,9 +159,9 @@ minibatchLoss ::
 minibatchLoss seed iter aMat yVec x =
   let batchKey = randSplitKey seed (castT iter + lit 100)
       nDataI = lit (fromIntegral (natVal (Proxy @NData)) :: Int64)
-      batchSqErr = sumIx @('IxFin NBatch) $ \b ->
-        let rowIdx = ixFromOrd @('IxFin NData) (randIndex batchKey (castT (ixOrd b)) nDataI)
-            predB = sumIx @('IxFin NDim) (\k -> (aMat ! ixPair rowIdx k) * (x ! k))
+      batchSqErr = sumIx @(IxFin NBatch) $ \b ->
+        let rowIdx = IxOrd (randIndex batchKey (castT (ixOrd b)) nDataI)
+            predB = sumIx @(IxFin NDim) (\k -> (aMat ! IxPair rowIdx k) * (x ! k))
             errB = predB - (yVec ! rowIdx)
          in errB * errB
    in 0.5 * batchSqErr / lit (fromIntegral (natVal (Proxy @NBatch)))
@@ -208,10 +205,9 @@ evalFullDiagTensor ::
   VectorTab 7 (Expr Double)
 evalFullDiagTensor aMat yVec x =
   let (fullLoss, fullG) = valueAndGrad (fullBatchLoss aMat yVec) x
-      meta = tabFromList @('IxFin 3) [fullLoss, normT fullG, normT (x ^-^ trueParams)]
-   in forIx @SGDDiag $ \ix ->
-        let o = ixOrd ix
-         in select (o .< 3) (meta ! ixFromOrd (select (o .< 3) o 0)) (x ! ixFromOrd (select (o .>= 3) (o - 3) 0))
+      meta = tabFromList @(IxFin 3) [fullLoss, normT fullG, normT (x ^-^ trueParams)]
+   in forIx @SGDDiag $ \(IxOrd o) ->
+        select (o .< 3) (meta ! IxOrd (select (o .< 3) o 0)) (x ! IxOrd (select (o .>= 3) (o - 3) 0))
 
 -- | Single-step packed stochastic momentum SGD kernel for 'runIterateWithCtx'.
 sgdStepTensor ::
@@ -221,13 +217,13 @@ sgdStepTensor ::
   Expr Int64 ->
   MatrixTab NData 5 (Expr Double) ->
   MatrixTab 2 NDim (Expr Double) ->
-  Tab ('IxSum SGDState SGDDiag) (Expr Double)
+  Tab (IxSum SGDState SGDDiag) (Expr Double)
 sgdStepTensor seed stepSize decay t ds st =
   let (aMat, yVec) = unpackDataset ds
-      x = forIx @('IxFin NDim) (\k -> st ! ixPair (ixConst 0) k)
-      m = forIx @('IxFin NDim) (\k -> st ! ixPair (ixConst 1) k)
+      x = forIx @(IxFin NDim) (\k -> st ! IxPair (IxConst 0) k)
+      m = forIx @(IxFin NDim) (\k -> st ! IxPair (IxConst 1) k)
       (_, newX, newM, _) = sgdStepValueAndGrad stepSize decay (\p it -> minibatchLoss seed it aMat yVec p) x m t
-      nextSt = forIx @SGDState $ \p -> select (ixOrd (ixFst p) .== 0) (newX ! ixSnd p) (newM ! ixSnd p)
+      nextSt = forIx @SGDState $ \(IxPair (IxOrd r) k) -> select (r .== 0) (newX ! k) (newM ! k)
       diag = evalFullDiagTensor aMat yVec newX
    in concatTab nextSt diag
 

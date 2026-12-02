@@ -71,7 +71,7 @@ quatToTab (Quat x y z w) = tabFromList [x, y, z, w]
 
 -- | Unpack a 4-element @VectorTab 4 (Expr Double)@ into a 'Quat'.
 tabToQuat :: VectorTab 4 (Expr Double) -> Quat (Expr Double)
-tabToQuat t = Quat (t ! ixConst 0) (t ! ixConst 1) (t ! ixConst 2) (t ! ixConst 3)
+tabToQuat t = Quat (t ! IxConst 0) (t ! IxConst 1) (t ! IxConst 2) (t ! IxConst 3)
 
 -- | Componentwise sum of two quaternions.
 qAdd :: Quat (Expr Double) -> Quat (Expr Double) -> Quat (Expr Double)
@@ -216,30 +216,29 @@ demoSlerpTrajectory =
   let qStart = qFromAxisAngle (v3ToTab (V3 0.0 0.0 1.0)) 0.2
       qEnd = sampleQuat2
       qs :: MatrixTab 33 4 (Expr Double)
-      qs = forIx $ \kc ->
-        let t = castT (ixOrd (ixFst kc)) / 32.0
-         in quatToTab (qSlerp qStart qEnd t) ! ixSnd kc
-      qRow k = tabToQuat (forIx (\c -> qs ! ixPair k c))
+      qs = forIx $ \(IxPair (IxOrd k) c) ->
+        let t = castT k / 32.0
+         in quatToTab (qSlerp qStart qEnd t) ! c
+      qRow k = tabToQuat (forIx (\c -> qs ! IxPair k c))
       vs :: MatrixTab 33 3 (Expr Double)
-      vs = forIx $ \kc ->
-        qRotateVec (qRow (ixFst kc)) (v3ToTab (V3 1.0 0.0 0.0)) ! ixSnd kc
-      vRow k = forIx @('IxFin 3) (\c -> vs ! ixPair k c)
-   in forIx $ \kc ->
-        let k = ixFst kc
-            (px, py) = projectPoint2D (vRow k)
+      vs = forIx $ \(IxPair k c) ->
+        qRotateVec (qRow k) (v3ToTab (V3 1.0 0.0 0.0)) ! c
+      vRow k = forIx @(IxFin 3) (\c -> vs ! IxPair k c)
+   in forIx $ \(IxPair k c) ->
+        let (px, py) = projectPoint2D (vRow k)
             row =
-              tabFromList @('IxFin 9)
-                [ qs ! ixPair k (ixConst 0),
-                  qs ! ixPair k (ixConst 1),
-                  qs ! ixPair k (ixConst 2),
-                  qs ! ixPair k (ixConst 3),
-                  vs ! ixPair k (ixConst 0),
-                  vs ! ixPair k (ixConst 1),
-                  vs ! ixPair k (ixConst 2),
+              tabFromList @(IxFin 9)
+                [ qs ! IxPair k (IxConst 0),
+                  qs ! IxPair k (IxConst 1),
+                  qs ! IxPair k (IxConst 2),
+                  qs ! IxPair k (IxConst 3),
+                  vs ! IxPair k (IxConst 0),
+                  vs ! IxPair k (IxConst 1),
+                  vs ! IxPair k (IxConst 2),
                   px,
                   py
                 ]
-         in row ! ixSnd kc
+         in row ! c
 
 -- | Rotate the 8 vertices of a centered 3D cube @[-0.5, 0.5]^3@ by the SLERP
 -- midpoint quaternion and project to 2D.
@@ -248,16 +247,14 @@ demoProjectedCube =
   let qStart = qFromAxisAngle (v3ToTab (V3 0.0 0.0 1.0)) 0.2
       qMid = qSlerp qStart sampleQuat2 0.5
       rotVerts :: MatrixTab 8 3 (Expr Double)
-      rotVerts = forIx $ \vc ->
-        let idx = ixOrd (ixFst vc)
-            vx = select (remT idx 2 .== 0) (-0.5) 0.5
+      rotVerts = forIx $ \(IxPair (IxOrd idx) c) ->
+        let vx = select (remT idx 2 .== 0) (-0.5) 0.5
             vy = select (remT (quotT idx 2) 2 .== 0) (-0.5) 0.5
             vz = select (quotT idx 4 .== 0) (-0.5) 0.5
-         in qRotateVec qMid (v3ToTab (V3 vx vy vz)) ! ixSnd vc
-   in forIx $ \vc ->
-        let v = ixFst vc
-            (px, py) = projectPoint2D (forIx (\c -> rotVerts ! ixPair v c))
-         in select (ixOrd (ixSnd vc) .== 0) px py
+         in qRotateVec qMid (v3ToTab (V3 vx vy vz)) ! c
+   in forIx $ \(IxPair v (IxOrd c)) ->
+        let (px, py) = projectPoint2D (forIx (\j -> rotVerts ! IxPair v j))
+         in select (c .== 0) px py
 
 fmtFixed :: Int -> Double -> String
 fmtFixed n x = showFFloat (Just n) (if x == 0.0 then 0.0 else x) ""

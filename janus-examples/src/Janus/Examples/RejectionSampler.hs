@@ -40,10 +40,13 @@ import Janus.Examples.Common.Plot (writeLineSVG, writeStringCSV)
 import Janus.Examples.Common.Tensor (maxE)
 import Janus.Tensor
   ( AddOp,
+    Dim (..),
     Expr,
-    IxKind (..),
+    IxDyn,
+    IxExpr (IxConst, IxOrd, IxPair, IxUnit),
     ScalarTab,
     Tab,
+    TensorTab,
     VectorTab,
     accumWrite,
     bindDim,
@@ -53,12 +56,7 @@ import Janus.Tensor
     falseT,
     forIx,
     ifT,
-    ixConst,
-    ixFromOrd,
-    ixFst,
     ixOrd,
-    ixPair,
-    ixSnd,
     lgammaT,
     lit,
     maxIx,
@@ -112,18 +110,18 @@ binomialPMF nF p k =
        in exp (logChoose + kF * log p + (nF - kF) * log (1.0 - p))
 
 -- | Tabulate the exact @Binomial(n, p)@ PMF over @'IxDyn "K"@ (@K = n + 1@).
-binomialPMFTab :: Expr Double -> Expr Double -> Tab ('IxDyn "K") (Expr Double)
+binomialPMFTab :: Expr Double -> Expr Double -> Tab (IxDyn "K") (Expr Double)
 binomialPMFTab nF p = forIx (binomialPMF nF p . ixOrd)
 
 -- | Draw @N@ independent samples from @Binomial(n, p)@ via parallel 'forIx'
 -- and pure functional 'whileScalar'.
-binomialSamples :: Expr Word64 -> Expr Double -> Expr Double -> Tab ('IxDyn "N") (Expr Int64)
+binomialSamples :: Expr Word64 -> Expr Double -> Expr Double -> Tab (IxDyn "N") (Expr Int64)
 binomialSamples seed nF p =
   let pmfTab = binomialPMFTab nF p
-      maxPTab = forIx (\_ -> maxIx @('IxDyn "K") (pmfTab !)) :: ScalarTab (Expr Double)
-      maxP = maxPTab ! ixConst 0
-      nPlus1 = shapeSize @('IxDyn "K")
-   in forIx @('IxDyn "N") $ \i ->
+      maxPTab = forIx (\_ -> maxIx @(IxDyn "K") (pmfTab !)) :: ScalarTab (Expr Double)
+      maxP = maxPTab ! IxUnit
+      nPlus1 = shapeSize @(IxDyn "K")
+   in forIx @(IxDyn "N") $ \i ->
         let sampleKey = randSplitKey seed (castT (ixOrd i))
             kPropKey = randSplitKey sampleKey (lit 0)
             uAccKey = randSplitKey sampleKey (lit 1)
@@ -131,7 +129,7 @@ binomialSamples seed nF p =
               let ctr = castT iter :: Expr Word64
                   kCand = randIndex kPropKey ctr nPlus1
                   u = randUniform01 uAccKey ctr
-                  hit = (u * maxP) .< (pmfTab ! ixFromOrd @('IxDyn "K") kCand)
+                  hit = (u * maxP) .< (pmfTab ! IxOrd kCand)
                in (select hit kCand res, iter + 1, select hit trueT accepted)
          in whileScalar @Int64
               (0 :: Expr Int64, 0 :: Expr Int64, falseT)
@@ -140,18 +138,18 @@ binomialSamples seed nF p =
               (\(res, _, _) -> res)
 
 -- | Parallel histogram accumulation over bins @0..n@ via 'runAccum' (@AddOp@).
-binomialHistogram :: Tab ('IxDyn "N") (Expr Int64) -> Tab ('IxDyn "K") (Expr Double)
+binomialHistogram :: Tab (IxDyn "N") (Expr Int64) -> Tab (IxDyn "K") (Expr Double)
 binomialHistogram samples =
   runAccum (Proxy @AddOp) $ \acc ->
-    parForAccum @('IxDyn "N") $ \i ->
-      accumWrite acc (ixFromOrd @('IxDyn "K") (samples ! i)) 1.0
+    parForAccum @(IxDyn "N") $ \i ->
+      accumWrite acc (IxOrd (samples ! i)) 1.0
 
 -- | Sample @(mean, variance)@ from drawn integer samples via 'sumIx'.
-binomialSampleStats :: Expr Double -> Tab ('IxDyn "N") (Expr Int64) -> VectorTab 2 (Expr Double)
+binomialSampleStats :: Expr Double -> Tab (IxDyn "N") (Expr Int64) -> VectorTab 2 (Expr Double)
 binomialSampleStats nSamplesF samples =
-  let sTab = forIx @('IxDyn "N") (castT . (samples !)) :: Tab ('IxDyn "N") (Expr Double)
-      mean = sumIx @('IxDyn "N") (sTab !) / nSamplesF
-      sqSum = sumIx @('IxDyn "N") (\i -> let x = sTab ! i in x * x)
+  let sTab = forIx @(IxDyn "N") (castT . (samples !)) :: Tab (IxDyn "N") (Expr Double)
+      mean = sumIx @(IxDyn "N") (sTab !) / nSamplesF
+      sqSum = sumIx @(IxDyn "N") (\i -> let x = sTab ! i in x * x)
       denom = select (nSamplesF .> 1.0) (nSamplesF - 1.0) 1.0
       empVar = maxE 0.0 ((sqSum - nSamplesF * mean * mean) / denom)
    in tabFromList [mean, empVar]
@@ -161,29 +159,29 @@ rejectionSamplerHistAndPMF ::
   Expr Word64 ->
   Expr Double ->
   Expr Double ->
-  Tab ('IxProd ('IxDyn "K") ('IxFin 2)) (Expr Double)
+  TensorTab '[Dyn "K", Sta 2] (Expr Double)
 rejectionSamplerHistAndPMF seed nF p =
   let counts = binomialHistogram (binomialSamples seed nF p)
       pmf = binomialPMFTab nF p
-   in forIx $ \ix ->
-        select (ixOrd (ixSnd ix) .== 0) (counts ! ixFst ix) (pmf ! ixFst ix)
+   in forIx $ \(IxPair k (IxOrd c)) ->
+        select (c .== 0) (counts ! k) (pmf ! k)
 
 -- | Summary metrics @[empMean, empVar, theoMean, theoVar, l1Distance, envelopeM]@.
 binomialMetrics ::
   Expr Double ->
   Expr Double ->
   Expr Double ->
-  Tab ('IxProd ('IxDyn "K") ('IxFin 2)) (Expr Double) ->
+  TensorTab '[Dyn "K", Sta 2] (Expr Double) ->
   VectorTab 6 (Expr Double)
 binomialMetrics nSamplesF nF p histAndPmf =
-  let cnt k = histAndPmf ! ixPair k (ixConst 0)
-      pmf k = histAndPmf ! ixPair k (ixConst 1)
-      empMean = sumIx @('IxDyn "K") (\k -> castT (ixOrd k) * cnt k) / nSamplesF
-      sqSum = sumIx @('IxDyn "K") (\k -> let kf = castT (ixOrd k) :: Expr Double in kf * kf * cnt k)
+  let cnt k = histAndPmf ! IxPair k (IxConst 0)
+      pmf k = histAndPmf ! IxPair k (IxConst 1)
+      empMean = sumIx @(IxDyn "K") (\k -> castT (ixOrd k) * cnt k) / nSamplesF
+      sqSum = sumIx @(IxDyn "K") (\k -> let kf = castT (ixOrd k) :: Expr Double in kf * kf * cnt k)
       denom = select (nSamplesF .> 1.0) (nSamplesF - 1.0) 1.0
       empVar = maxE 0.0 ((sqSum - nSamplesF * empMean * empMean) / denom)
-      l1Dist = sumIx @('IxDyn "K") (\k -> abs (cnt k / nSamplesF - pmf k))
-      envM = castT (shapeSize @('IxDyn "K")) * maxIx @('IxDyn "K") pmf
+      l1Dist = sumIx @(IxDyn "K") (\k -> abs (cnt k / nSamplesF - pmf k))
+      envM = castT (shapeSize @(IxDyn "K")) * maxIx @(IxDyn "K") pmf
    in tabFromList [empMean, empVar, nF * p, nF * p * (1.0 - p), l1Dist, envM]
 
 -- | Run the rejection sampler on the selected backend.

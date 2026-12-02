@@ -108,14 +108,14 @@ checkFourWayHigherOrderHVP = do
       cuCfg = defaultCUDACompileConfig {cudaBlockSize = 8}
       xVec = VS.fromList [0.45, -0.6, 0.85, -0.25 :: Double]
       vVec = VS.fromList [0.3, 0.7, -0.5, 0.4 :: Double]
-      vTab = fromListTab @('IxFin 4) vVec
+      vTab = fromListTab @(IxFin 4) vVec
 
-      f :: Tab ('IxFin 4) (Expr Double) -> Expr Double
+      f :: Tab (IxFin 4) (Expr Double) -> Expr Double
       f t =
-        let a = t ! ixConst 0
-            b = t ! ixConst 1
-            c = t ! ixConst 2
-            d = t ! ixConst 3
+        let a = t ! IxConst 0
+            b = t ! IxConst 1
+            c = t ! IxConst 2
+            d = t ! IxConst 3
          in sin (a * b) * exp (0.4 * c) + log1pT (b * b + d * d) + a * c * d + tanh (a - d)
 
   hvpFR <- runTensorIO parCfg emptyDimEnv (\t -> hvp f t vTab) xVec
@@ -149,14 +149,14 @@ checkThirdOrderAD = do
       xVec = VS.fromList [0.4, -0.5, 0.7 :: Double]
       vVec = VS.fromList [0.6, -0.3, 0.5 :: Double]
       wVec = VS.fromList [-0.2, 0.8, 0.4 :: Double]
-      vTab = fromListTab @('IxFin 3) vVec
-      wTab = fromListTab @('IxFin 3) wVec
+      vTab = fromListTab @(IxFin 3) vVec
+      wTab = fromListTab @(IxFin 3) wVec
 
-      f :: Tab ('IxFin 3) (Expr Double) -> Expr Double
+      f :: Tab (IxFin 3) (Expr Double) -> Expr Double
       f t =
-        let a = t ! ixConst 0
-            b = t ! ixConst 1
-            c = t ! ixConst 2
+        let a = t ! IxConst 0
+            b = t ! IxConst 1
+            c = t ! IxConst 2
          in exp (a * b) + sin (b * c) + a * a * c * c
 
       hvpAt t = hvp f t vTab
@@ -167,8 +167,8 @@ checkThirdOrderAD = do
   assertVecApprox "3rd-order jvp(hvp f) vs FD(hvp)" 1e-4 d3FD d3AD
 
   -- nthDeriv 3 on x -> sin(x^2) and x -> lgamma(x) (tests lgamma -> digamma -> trigamma -> tetragamma!)
-  let d3Sin :: Tab ('IxFin 1) (Expr Double) -> Tab ('IxFin 1) (Expr Double)
-      d3Sin t = forIx @('IxFin 1) (\_ -> nthDeriv 3 (\x -> sin (x * x)) (t ! ixConst 0))
+  let d3Sin :: Tab (IxFin 1) (Expr Double) -> Tab (IxFin 1) (Expr Double)
+      d3Sin t = forIx @(IxFin 1) (\_ -> nthDeriv 3 (\x -> sin (x * x)) (t ! IxConst 0))
       -- d/dx sin(x^2) = 2x cos(x^2)
       -- d2/dx2 = 2 cos(x^2) - 4 x^2 sin(x^2)
       -- d3/dx3 = -12 x sin(x^2) - 8 x^3 cos(x^2)
@@ -180,15 +180,15 @@ checkThirdOrderAD = do
     (approxVal 1e-10 exactD3Sin (resSin VS.! 0))
 
   -- Polygamma ladder: d^3/dx^3 lgamma(x) == tetragamma(x) == d/dx trigamma(x)
-  let d3LGamma :: Tab ('IxFin 1) (Expr Double) -> Tab ('IxFin 1) (Expr Double)
-      d3LGamma t = forIx @('IxFin 1) (\_ -> nthDeriv 3 lgammaT (t ! ixConst 0))
-      directTetra :: Tab ('IxFin 1) (Expr Double) -> Tab ('IxFin 1) (Expr Double)
-      directTetra t = forIx @('IxFin 1) (\_ -> tetragammaT (t ! ixConst 0))
+  let d3LGamma :: Tab (IxFin 1) (Expr Double) -> Tab (IxFin 1) (Expr Double)
+      d3LGamma t = forIx @(IxFin 1) (\_ -> nthDeriv 3 lgammaT (t ! IxConst 0))
+      directTetra :: Tab (IxFin 1) (Expr Double) -> Tab (IxFin 1) (Expr Double)
+      directTetra t = forIx @(IxFin 1) (\_ -> tetragammaT (t ! IxConst 0))
       xG = 2.3 :: Double
   resLG3 <- runTensorIO cfg emptyDimEnv d3LGamma (VS.fromList [xG])
   resTet <- runTensorIO cfg emptyDimEnv directTetra (VS.fromList [xG])
   -- Finite-difference check of trigamma'(xG)
-  let evalTri xv = fmap (VS.! 0) (runTensorIO cfg emptyDimEnv (\(t :: Tab ('IxFin 1) (Expr Double)) -> forIx @'IxUnit (\_ -> trigammaT (t ! ixConst 0))) xv)
+  let evalTri xv = fmap (VS.! 0) (runTensorIO cfg emptyDimEnv (\(t :: Tab (IxFin 1) (Expr Double)) -> forIx @IxUnit (\_ -> trigammaT (t ! IxConst 0))) xv)
   fdTri <- fdJVP 1.0e-5 (\xv -> fmap VS.singleton (evalTri xv)) (VS.fromList [xG]) (VS.fromList [1.0])
   assertBool "nthDeriv 3 lgamma == tetragamma" (approxVal 1e-11 (resTet VS.! 0) (resLG3 VS.! 0))
   assertBool "tetragamma == FD(trigamma)" (approxVal 1e-5 (fdTri VS.! 0) (resTet VS.! 0))
@@ -228,28 +228,28 @@ checkExplicitAndScanCheckpointing = do
       xVec = VS.fromList [0.3, -0.5, 0.7, -0.2, 0.4, 0.6, -0.8, 0.1, 0.5, -0.3, 0.2, -0.4 :: Double]
 
       -- Deep 4-layer residual MLP block, uncheckpointed vs checkpoint/checkpointFn/checkpointExpr
-      layer :: Tab ('IxFin 12) (Expr Double) -> Tab ('IxFin 12) (Expr Double)
-      layer u = forIx @('IxFin 12) $ \i ->
+      layer :: Tab (IxFin 12) (Expr Double) -> Tab (IxFin 12) (Expr Double)
+      layer u = forIx @(IxFin 12) $ \i@(IxOrd iOrd) ->
         let cur = u ! i
-            nxt = u ! ixFromOrd @('IxFin 12) (remT (ixOrd i + 1) 12)
+            nxt = u ! IxOrd (remT (iOrd + 1) 12)
          in cur + 0.25 * tanh (cur * 0.8 - nxt * 0.5 + 0.1)
 
-      unckptLoss :: Tab ('IxFin 12) (Expr Double) -> Expr Double
+      unckptLoss :: Tab (IxFin 12) (Expr Double) -> Expr Double
       unckptLoss x =
         let h1 = layer x
             h2 = layer h1
             h3 = layer h2
             sc = scanIx (0.2 :: Expr Double) h3 (\acc v -> acc * 0.65 + sin v * 0.5 + 0.1 * v * v)
-         in sumIx @('IxFin 12) (\i -> (sc ! i) * (sc ! i) * 0.5)
+         in sumIx @(IxFin 12) (\i -> (sc ! i) * (sc ! i) * 0.5)
 
-      ckptLoss :: Tab ('IxFin 12) (Expr Double) -> Expr Double
+      ckptLoss :: Tab (IxFin 12) (Expr Double) -> Expr Double
       ckptLoss x =
         let h1 = checkpoint (layer x)
             h2 = checkpointFn layer h1
             h3 = checkpointTab (layer h2)
             -- O(sqrt 12) ~= stride 3 segmented scan checkpoint!
             sc = checkpointScanIx 3 (0.2 :: Expr Double) h3 (\acc v -> acc * 0.65 + sin v * 0.5 + 0.1 * v * v)
-         in checkpointExpr (sumIx @('IxFin 12) (\i -> (sc ! i) * (sc ! i) * 0.5))
+         in checkpointExpr (sumIx @(IxFin 12) (\i -> (sc ! i) * (sc ! i) * 0.5))
 
   gPlain <- runTensorIO parCfg emptyDimEnv (grad unckptLoss) xVec
   gCkptIO <- runTensorIO parCfg emptyDimEnv (grad ckptLoss) xVec
@@ -273,28 +273,28 @@ checkCheckmateMemoryBudgetAD = do
   let -- 4-layer matmul + tanh chain over 4x4 matrices (128 bytes/stage);
       -- storing all 4 activations across reverse pass needs >= 512 bytes,
       -- whereas Checkmate MILP rematerialization under a tight budget shrinks scratch!
-      wMat :: Int -> Tab ('IxProd ('IxFin 4) ('IxFin 4)) (Expr Double)
+      wMat :: Int -> Tab (IxProd (IxFin 4) (IxFin 4)) (Expr Double)
       wMat s =
-        fromListTab @('IxProd ('IxFin 4) ('IxFin 4))
+        fromListTab @(IxProd (IxFin 4) (IxFin 4))
           (VS.generate 16 (\i -> fromIntegral ((i * s + 3) `mod` 11 - 5) * 0.12 :: Double))
-      stepLayer :: Int -> Tab ('IxProd ('IxFin 4) ('IxFin 4)) (Expr Double) -> Tab ('IxProd ('IxFin 4) ('IxFin 4)) (Expr Double)
+      stepLayer :: Int -> Tab (IxProd (IxFin 4) (IxFin 4)) (Expr Double) -> Tab (IxProd (IxFin 4) (IxFin 4)) (Expr Double)
       stepLayer s u =
         let m = letTab (matmulT u (wMat s))
          in letTab (forIx (\p -> tanh (m ! p)))
 
-      deepChain :: Tab ('IxProd ('IxFin 4) ('IxFin 4)) (Expr Double) -> Expr Double
+      deepChain :: Tab (IxProd (IxFin 4) (IxFin 4)) (Expr Double) -> Expr Double
       deepChain x0 =
         let x1 = stepLayer 3 x0
             x2 = stepLayer 5 x1
             x3 = stepLayer 7 x2
             x4 = stepLayer 11 x3
-         in sumIx @('IxProd ('IxFin 4) ('IxFin 4)) (\p -> (x4 ! p) * (x4 ! p) * 0.5)
+         in sumIx @(IxProd (IxFin 4) (IxFin 4)) (\p -> (x4 ! p) * (x4 ! p) * 0.5)
 
       xVec = VS.generate 16 (\i -> fromIntegral (i - 8) * 0.08 :: Double)
 
-      xSym = inputTab @('IxProd ('IxFin 4) ('IxFin 4)) @Double "__vg_x"
+      xSym = inputTab @(IxProd (IxFin 4) (IxFin 4)) @Double "__vg_x"
       (valE, gradT) = valueAndGrad deepChain xSym
-      nodes = [SomeRawNode (buildNode (materialize (forIx @'IxUnit (\_ -> valE)))), SomeRawNode (buildNode (materialize gradT))]
+      nodes = [SomeRawNode (buildNode (materialize (forIx @IxUnit (\_ -> valE)))), SomeRawNode (buildNode (materialize gradT))]
 
       ilpFreeCfg =
         defaultCompileConfig

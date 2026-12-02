@@ -354,16 +354,16 @@ classicPlanToClusterPlan dEnv sp =
         NAnnotate _ _ inner ->
           let sh = rawNodeShape inner
               lv = 100000
-           in [ClusterFor cid sh nEl lv [SomeClusterBinding dig (lv + 1) True nEl eB (mkIndex inner (IxVar lv sh))]]
+           in [ClusterFor cid sh nEl lv [SomeClusterBinding dig (lv + 1) True nEl eB (mkIndex inner (RIxVar lv sh))]]
         NFor _ sh v body ->
           [ClusterFor cid sh nEl v [SomeClusterBinding dig (v + 100000) True nEl eB body]]
         NReindex _ morph inner ->
           let sh = morphSrc morph
               lv = 100000
               expr = case morph of
-                MorphIso iso -> mkIndex inner (IxApplyIso iso (IxVar lv sh))
-                MorphPrism pr -> mkIndex inner (IxApplyPrism pr (IxVar lv sh))
-                MorphAffine aff -> mkGuardedAffine aff (IxVar lv sh) (lv + 2) (mkIndex inner (IxVar (lv + 2) (rawNodeShape inner)))
+                MorphIso iso -> mkIndex inner (RIxApplyIso iso (RIxVar lv sh))
+                MorphPrism pr -> mkIndex inner (RIxApplyPrism pr (RIxVar lv sh))
+                MorphAffine aff -> mkGuardedAffine aff (RIxVar lv sh) (lv + 2) (mkIndex inner (RIxVar (lv + 2) (rawNodeShape inner)))
            in [ClusterFor cid sh nEl lv [SomeClusterBinding dig (lv + 1) True nEl eB expr]]
         NScatter _ cm si sj v dstIx valE ->
           [ClusterScatter cid sj (sixEvalSize dEnv sj) v [] [SomeScatterOp dig cm si nEl eB dstIx valE]]
@@ -373,9 +373,9 @@ classicPlanToClusterPlan dEnv sp =
           [ClusterRunST cid (Proxy @b) dig 100000 True sh nEl eB prog IM.empty 100001 [] exB]
         NScan _ sh initE xs cv xv stepE ->
           let lv = max cv xv + 100000
-           in [ClusterScanSeq cid sh nEl lv [SeqStepScan (SomeSeqScan dig (lv + 1) True nEl eB initE (mkIndex xs (IxVar lv sh)) cv xv stepE)]]
+           in [ClusterScanSeq cid sh nEl lv [SeqStepScan (SomeSeqScan dig (lv + 1) True nEl eB initE (mkIndex xs (RIxVar lv sh)) cv xv stepE)]]
         NAssocScan _ mon sh xs ->
-          [ClusterAssocScan cid mon sh nEl 100000 [] (mkIndex xs (IxVar 100000 sh)) dig 100001 True eB [] exB]
+          [ClusterAssocScan cid mon sh nEl 100000 [] (mkIndex xs (RIxVar 100000 sh)) dig 100001 True eB [] exB]
         NContract _ sr spec ->
           case mTree of
             Just tr -> [ClusterContract cid dig 100000 True sr spec tr nEl eB 100001 IM.empty [] exB]

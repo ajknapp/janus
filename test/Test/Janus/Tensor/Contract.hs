@@ -180,9 +180,9 @@ checkRecognize :: Assertion
 checkRecognize = do
   -- 1) matmulT written purely via forIx + sumIx
   let mmFn ::
-        Tab ('IxProd ('IxFin 4) ('IxFin 8)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 8) ('IxFin 3)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 4) ('IxFin 3)) (Expr Double)
+        Tab (IxProd (IxFin 4) (IxFin 8)) (Expr Double) ->
+        Tab (IxProd (IxFin 8) (IxFin 3)) (Expr Double) ->
+        Tab (IxProd (IxFin 4) (IxFin 3)) (Expr Double)
       mmFn = matmulT
       mmNode = recognizeContractions (buildTensorFn mmFn)
   case mmNode of
@@ -192,16 +192,14 @@ checkRecognize = do
     _ -> assertFailure "Expected matmulT to be automatically recognized as NContract"
   -- 2) 3-matrix chain written via nested sumIx
   let chain3 ::
-        Tab ('IxProd ('IxFin 4) ('IxFin 8)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 8) ('IxFin 3)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 3) ('IxFin 6)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 4) ('IxFin 6)) (Expr Double)
-      chain3 a b c = forIx $ \p ->
-        let i = ixFst p
-            l = ixSnd p
-         in sumIx @('IxFin 8) $ \j ->
-              sumIx @('IxFin 3) $ \k ->
-                (a ! ixPair i j) * (b ! ixPair j k) * (c ! ixPair k l)
+        Tab (IxProd (IxFin 4) (IxFin 8)) (Expr Double) ->
+        Tab (IxProd (IxFin 8) (IxFin 3)) (Expr Double) ->
+        Tab (IxProd (IxFin 3) (IxFin 6)) (Expr Double) ->
+        Tab (IxProd (IxFin 4) (IxFin 6)) (Expr Double)
+      chain3 a b c = forIx $ \(IxPair i l) ->
+        sumIx @(IxFin 8) $ \j ->
+          sumIx @(IxFin 3) $ \k ->
+            (a ! IxPair i j) * (b ! IxPair j k) * (c ! IxPair k l)
       c3Node = recognizeContractions (buildTensorFn chain3)
   case c3Node of
     NContract _ _ spec -> do
@@ -210,14 +208,12 @@ checkRecognize = do
     _ -> assertFailure "Expected 3-matrix chain to be automatically recognized as NContract"
   -- 3) Log-space HMM contraction via LogAddExpOp + (+)
   let logChain ::
-        Tab ('IxProd ('IxFin 4) ('IxFin 8)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 8) ('IxFin 3)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 4) ('IxFin 3)) (Expr Double)
-      logChain a b = forIx $ \p ->
-        let i = ixFst p
-            k = ixSnd p
-         in reduceIx (Proxy @LogAddExpOp) $ \j ->
-              (a ! ixPair i j) + (b ! ixPair j k)
+        Tab (IxProd (IxFin 4) (IxFin 8)) (Expr Double) ->
+        Tab (IxProd (IxFin 8) (IxFin 3)) (Expr Double) ->
+        Tab (IxProd (IxFin 4) (IxFin 3)) (Expr Double)
+      logChain a b = forIx $ \(IxPair i k) ->
+        reduceIx (Proxy @LogAddExpOp) $ \j ->
+          (a ! IxPair i j) + (b ! IxPair j k)
       logNode = recognizeContractions (buildTensorFn logChain)
   case logNode of
     NContract _ _ spec ->
@@ -239,10 +235,10 @@ instance TensorSemiring CustomMaxMulSR Double where
 checkCustomSemiring :: Assertion
 checkCustomSemiring = do
   let customFn ::
-        Tab ('IxProd ('IxFin 4) ('IxFin 5)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 5) ('IxFin 3)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 3) ('IxFin 2)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 4) ('IxFin 2)) (Expr Double)
+        Tab (IxProd (IxFin 4) (IxFin 5)) (Expr Double) ->
+        Tab (IxProd (IxFin 5) (IxFin 3)) (Expr Double) ->
+        Tab (IxProd (IxFin 3) (IxFin 2)) (Expr Double) ->
+        Tab (IxProd (IxFin 4) (IxFin 2)) (Expr Double)
       customFn = contract3 (Proxy @CustomMaxMulSR)
       customNode = buildTensorFn customFn
   case customNode of

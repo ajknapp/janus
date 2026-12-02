@@ -180,7 +180,7 @@ forST_ bodyFn = do
   v <- allocSTVar
   let sh = six @i
   st0 <- TensorST $ gets id
-  let (_, st1) = runState (unTensorST (bodyFn (IxVar v sh))) st0 {sbRevStmts = []}
+  let (_, st1) = runState (unTensorST (bodyFn (RIxVar v sh))) st0 {sbRevStmts = []}
   TensorST $ modify' (\st -> st {sbNextId = sbNextId st1, sbNextVar = sbNextVar st1})
   emitST (STFor sh v (reverse (sbRevStmts st1)))
 
@@ -271,7 +271,7 @@ parForAccum bodyFn = do
   st0 <- AccumM (gets id)
   let v = abNextVar st0
       sh = six @j
-      st1 = execState (unAccumM (bodyFn (IxVar v sh))) st0 {abNextVar = v + 1, abRevStmts = []}
+      st1 = execState (unAccumM (bodyFn (RIxVar v sh))) st0 {abNextVar = v + 1, abRevStmts = []}
   AccumM $ modify' (\st -> st {abNextVar = abNextVar st1})
   emitAccum (AccumParFor sh v (reverse (abRevStmts st1)))
 

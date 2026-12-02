@@ -145,16 +145,16 @@ countNodeUses root =
 
     goIx :: IxExpr k -> State (Set.Set Digest, Map.Map Digest Int) ()
     goIx = \case
-      IxPair a b -> goIx a >> goIx b
-      IxFst p -> goIx p
-      IxSnd p -> goIx p
-      IxInL _ a -> goIx a
-      IxInR _ b -> goIx b
-      IxTagE _ a -> goIx a
-      IxUntagE a -> goIx a
-      IxApplyIso _ a -> goIx a
-      IxApplyPrism _ a -> goIx a
-      IxFromOrd _ e -> goE e
+      RIxPair a b -> goIx a >> goIx b
+      RIxFst p -> goIx p
+      RIxSnd p -> goIx p
+      RIxInL _ a -> goIx a
+      RIxInR _ b -> goIx b
+      RIxTag _ a -> goIx a
+      RIxUntag a -> goIx a
+      RIxApplyIso _ a -> goIx a
+      RIxApplyPrism _ a -> goIx a
+      RIxFromOrd _ e -> goE e
       _ -> pure ()
 
     goE :: RawExpr b -> State (Set.Set Digest, Map.Map Digest Int) ()
@@ -259,20 +259,20 @@ fuseNode cfg n0 =
 
     goIx :: IxExpr k -> State (Map.Map Digest FusedNodeBox) (IxExpr k)
     goIx = \case
-      IxPair a b -> IxPair <$> goIx a <*> goIx b
-      IxFst (IxPair a _) -> goIx a
-      IxFst p -> IxFst <$> goIx p
-      IxSnd (IxPair _ b) -> goIx b
-      IxSnd p -> IxSnd <$> goIx p
-      IxInL sb a -> IxInL sb <$> goIx a
-      IxInR sa b -> IxInR sa <$> goIx b
-      IxTagE p a -> IxTagE p <$> goIx a
-      IxUntagE (IxTagE _ a) -> goIx a
-      IxUntagE a -> IxUntagE <$> goIx a
-      IxApplyIso (IsoRefl _) a -> goIx a
-      IxApplyIso iso a -> IxApplyIso iso <$> goIx a
-      IxApplyPrism pr a -> IxApplyPrism pr <$> goIx a
-      IxFromOrd s e -> IxFromOrd s <$> goExpr e
+      RIxPair a b -> RIxPair <$> goIx a <*> goIx b
+      RIxFst (RIxPair a _) -> goIx a
+      RIxFst p -> RIxFst <$> goIx p
+      RIxSnd (RIxPair _ b) -> goIx b
+      RIxSnd p -> RIxSnd <$> goIx p
+      RIxInL sb a -> RIxInL sb <$> goIx a
+      RIxInR sa b -> RIxInR sa <$> goIx b
+      RIxTag p a -> RIxTag p <$> goIx a
+      RIxUntag (RIxTag _ a) -> goIx a
+      RIxUntag a -> RIxUntag <$> goIx a
+      RIxApplyIso (IsoRefl _) a -> goIx a
+      RIxApplyIso iso a -> RIxApplyIso iso <$> goIx a
+      RIxApplyPrism pr a -> RIxApplyPrism pr <$> goIx a
+      RIxFromOrd s e -> RIxFromOrd s <$> goExpr e
       other -> pure other
 
     goExpr :: forall b. RawExpr b -> State (Map.Map Digest FusedNodeBox) (RawExpr b)
@@ -303,7 +303,7 @@ fuseNode cfg n0 =
           -- Iso reindex fusion: indexing a reindex-by-iso directly applies the iso to ix!
           NReindex _ (MorphIso iso) inner
             | fcFuseReindex cfg ->
-                pure (mkIndex inner (IxApplyIso iso ix'))
+                pure (mkIndex inner (RIxApplyIso iso ix'))
           _ -> pure (mkIndex node' ix')
       EReduce _ m s v body -> mkReduce m s v <$> goExpr body
       EScalarPrim _ spec args -> mkScalarPrim spec <$> goHExprs args
@@ -418,18 +418,18 @@ freeVarsInIx rootIx =
 
 freeVarsIxM :: IxExpr m -> State SubstSt (IS.IntSet, IS.IntSet)
 freeVarsIxM = \case
-  IxVar v _ -> pure (IS.singleton v, IS.empty)
-  IxConst {} -> pure (IS.empty, IS.empty)
-  IxPair a b -> mergeFV <$> freeVarsIxM a <*> freeVarsIxM b
-  IxFst p -> freeVarsIxM p
-  IxSnd p -> freeVarsIxM p
-  IxInL _ a -> freeVarsIxM a
-  IxInR _ b -> freeVarsIxM b
-  IxTagE _ a -> freeVarsIxM a
-  IxUntagE a -> freeVarsIxM a
-  IxApplyIso _ a -> freeVarsIxM a
-  IxApplyPrism _ a -> freeVarsIxM a
-  IxFromOrd _ e -> freeVarsExprM e
+  RIxVar v _ -> pure (IS.singleton v, IS.empty)
+  RIxConst {} -> pure (IS.empty, IS.empty)
+  RIxPair a b -> mergeFV <$> freeVarsIxM a <*> freeVarsIxM b
+  RIxFst p -> freeVarsIxM p
+  RIxSnd p -> freeVarsIxM p
+  RIxInL _ a -> freeVarsIxM a
+  RIxInR _ b -> freeVarsIxM b
+  RIxTag _ a -> freeVarsIxM a
+  RIxUntag a -> freeVarsIxM a
+  RIxApplyIso _ a -> freeVarsIxM a
+  RIxApplyPrism _ a -> freeVarsIxM a
+  RIxFromOrd _ e -> freeVarsExprM e
   where
     mergeFV (i1, s1) (i2, s2) = (IS.union i1 i2, IS.union s1 s2)
 
@@ -561,36 +561,36 @@ substIxVarInIxM freeIx freeSc mTarget repl ixRen scRen = go
   where
     go :: forall m. IxExpr m -> State SubstSt (IxExpr m)
     go = \case
-      v@(IxVar vid s)
+      v@(RIxVar vid s)
         | mTarget == Just vid,
           Just Refl <- eqSIx (ixExprShape repl) s ->
             pure repl
         | Just vid' <- IM.lookup vid ixRen ->
-            pure (IxVar vid' s)
+            pure (RIxVar vid' s)
         | otherwise -> pure v
-      c@(IxConst {}) -> pure c
-      IxPair a b -> IxPair <$> go a <*> go b
-      IxFst p -> do
+      c@(RIxConst {}) -> pure c
+      RIxPair a b -> RIxPair <$> go a <*> go b
+      RIxFst p -> do
         p' <- go p
         pure $ case p' of
-          IxPair a _ -> a
-          _ -> IxFst p'
-      IxSnd p -> do
+          RIxPair a _ -> a
+          _ -> RIxFst p'
+      RIxSnd p -> do
         p' <- go p
         pure $ case p' of
-          IxPair _ b -> b
-          _ -> IxSnd p'
-      IxInL sb a -> IxInL sb <$> go a
-      IxInR sa b -> IxInR sa <$> go b
-      IxTagE p a -> IxTagE p <$> go a
-      IxUntagE a -> do
+          RIxPair _ b -> b
+          _ -> RIxSnd p'
+      RIxInL sb a -> RIxInL sb <$> go a
+      RIxInR sa b -> RIxInR sa <$> go b
+      RIxTag p a -> RIxTag p <$> go a
+      RIxUntag a -> do
         a' <- go a
         pure $ case a' of
-          IxTagE _ inner -> inner
-          _ -> IxUntagE a'
-      IxApplyIso iso a -> IxApplyIso iso <$> go a
-      IxApplyPrism pr a -> IxApplyPrism pr <$> go a
-      IxFromOrd s e -> IxFromOrd s <$> substIxVarM freeIx freeSc mTarget repl ixRen scRen e
+          RIxTag _ inner -> inner
+          _ -> RIxUntag a'
+      RIxApplyIso iso a -> RIxApplyIso iso <$> go a
+      RIxApplyPrism pr a -> RIxApplyPrism pr <$> go a
+      RIxFromOrd s e -> RIxFromOrd s <$> substIxVarM freeIx freeSc mTarget repl ixRen scRen e
 
 substIxVar :: forall k a. Int -> IxExpr k -> RawExpr a -> RawExpr a
 substIxVar targetVar repl expr0 =

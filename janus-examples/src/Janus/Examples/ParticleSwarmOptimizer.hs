@@ -55,7 +55,7 @@ type NDims = 2
 type NSteps = 150
 
 -- | Packed swarm state per particle: @[x0, x1, v0, v1, pb0, pb1, pbVal]@.
-type PSOState = 'IxProd ('IxFin NParticles) ('IxFin 7)
+type PSOState = IxProd (IxFin NParticles) (IxFin 7)
 
 data PSOObjective = ObjRosenbrock | ObjSphere
   deriving (Eq, Ord, Show, Read, Bounded, Enum)
@@ -128,21 +128,20 @@ evalObjective2D ObjSphere = sphere2D
 -- core 'argminIx' (deterministic lowest-index tie-breaking).
 psoGlobalBest :: MatrixTab NParticles 7 (Expr Double) -> VectorTab 3 (Expr Double)
 psoGlobalBest st =
-  let bestIx = ixFromOrd @('IxFin NParticles) (argminIx @('IxFin NParticles) (\i -> st ! ixPair i (ixConst 6)))
-   in tabFromList [st ! ixPair bestIx (ixConst 4), st ! ixPair bestIx (ixConst 5), st ! ixPair bestIx (ixConst 6)]
+  let bestIx = IxOrd (argminIx @(IxFin NParticles) (\i -> st ! IxPair i (IxConst 6)))
+   in tabFromList [st ! IxPair bestIx (IxConst 4), st ! IxPair bestIx (IxConst 5), st ! IxPair bestIx (IxConst 6)]
 
 -- | Initialize all @NParticles@ positions, velocities, and personal bests.
 psoInitState :: PSOObjective -> Expr Word64 -> Expr Double -> Expr Double -> MatrixTab NParticles 7 (Expr Double)
 psoInitState obj seed lo hi =
-  forIx $ \p ->
-    let i = ixFst p
-        k = randSplitKey seed (castT (ixOrd i) + lit 1)
+  forIx $ \(IxPair (IxOrd iOrd) col) ->
+    let k = randSplitKey seed (castT iOrd + lit 1)
         x0 = lo + (hi - lo) * randUniform01 k (lit 0)
         v0 = -0.5 + randUniform01 k (lit 1)
         x1 = lo + (hi - lo) * randUniform01 k (lit 2)
         v1 = -0.5 + randUniform01 k (lit 3)
         fx = evalObjective2D obj x0 x1
-     in tabFromList @('IxFin 7) [x0, x1, v0, v1, x0, x1, fx] ! ixSnd p
+     in tabFromList @(IxFin 7) [x0, x1, v0, v1, x0, x1, fx] ! col
 
 -- | Purely functional synchronous PSO update step returning
 -- @concatTab nextState nextGlobalBest@.
@@ -157,22 +156,21 @@ psoStepTensor ::
   Expr Double ->
   Expr Int64 ->
   MatrixTab NParticles 7 (Expr Double) ->
-  Tab ('IxSum PSOState ('IxFin 3)) (Expr Double)
+  Tab (IxSum PSOState (IxFin 3)) (Expr Double)
 psoStepTensor obj seed w c1 c2 lo hi vMax t st =
   let gCur = psoGlobalBest st
-      gb0 = gCur ! ixConst 0
-      gb1 = gCur ! ixConst 1
+      gb0 = gCur ! IxConst 0
+      gb1 = gCur ! IxConst 1
       stepKey = randSplitKey seed (castT (t + 1))
-      nextSt = forIx @PSOState $ \p ->
-        let i = ixFst p
-            k = randSplitKey stepKey (castT (ixOrd i) + lit 1)
-            x0 = st ! ixPair i (ixConst 0)
-            x1 = st ! ixPair i (ixConst 1)
-            v0 = st ! ixPair i (ixConst 2)
-            v1 = st ! ixPair i (ixConst 3)
-            pb0 = st ! ixPair i (ixConst 4)
-            pb1 = st ! ixPair i (ixConst 5)
-            pbv = st ! ixPair i (ixConst 6)
+      nextSt = forIx @PSOState $ \(IxPair i@(IxOrd iOrd) col) ->
+        let k = randSplitKey stepKey (castT iOrd + lit 1)
+            x0 = st ! IxPair i (IxConst 0)
+            x1 = st ! IxPair i (IxConst 1)
+            v0 = st ! IxPair i (IxConst 2)
+            v1 = st ! IxPair i (IxConst 3)
+            pb0 = st ! IxPair i (IxConst 4)
+            pb1 = st ! IxPair i (IxConst 5)
+            pbv = st ! IxPair i (IxConst 6)
             upd d x v pb gb =
               let r1 = randUniform01 k (lit (2 * d))
                   r2 = randUniform01 k (lit (2 * d + 1))
@@ -182,7 +180,7 @@ psoStepTensor obj seed w c1 c2 lo hi vMax t st =
             (nx1, nv1) = upd 1 x1 v1 pb1 gb1
             fx = evalObjective2D obj nx0 nx1
             better = fx .< pbv
-         in tabFromList @('IxFin 7)
+         in tabFromList @(IxFin 7)
               [ nx0,
                 nx1,
                 nv0,
@@ -191,7 +189,7 @@ psoStepTensor obj seed w c1 c2 lo hi vMax t st =
                 select better nx1 pb1,
                 select better fx pbv
               ]
-              ! ixSnd p
+              ! col
       gNext = psoGlobalBest nextSt
    in concatTab nextSt gNext
 
@@ -214,7 +212,7 @@ runPSOWith opts cfg = do
           (lit (psoBoundLow cfg))
           (lit (psoBoundHigh cfg))
           (lit (psoVelMax cfg))
-  (_, diags) <- runIterate @PSOState @('IxFin 3) opts bCfg emptyDimEnv nSteps stepFn st0
+  (_, diags) <- runIterate @PSOState @(IxFin 3) opts bCfg emptyDimEnv nSteps stepFn st0
   let step0 = PSOStep 0 (g0 VS.! 0) (g0 VS.! 1) (g0 VS.! 2)
       steps =
         step0

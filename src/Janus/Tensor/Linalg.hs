@@ -26,14 +26,11 @@ where
 import Data.Int (Int64)
 import Janus.Tensor.Algebra (TensorScalar)
 import Janus.Tensor.DSL
-  ( castT,
+  ( IxExpr (IxConst, IxOrd, IxPair),
+    castT,
     forIx,
-    ixFromOrd,
-    ixFst,
     ixOrd,
-    ixPair,
     ixSizeExpr,
-    ixSnd,
     letTab,
     lit,
     maxIx,
@@ -46,7 +43,7 @@ import Janus.Tensor.DSL
     (.>),
     (.>=),
   )
-import Janus.Tensor.IR (Expr, IxExpr (IxConst), Tab)
+import Janus.Tensor.IR (Expr, Tab)
 import Janus.Tensor.Index (IxKind (..), IxSet (..))
 import Janus.Tensor.ST
   ( forST_,
@@ -70,20 +67,20 @@ import Janus.Tensor.ST
 eyeTab ::
   forall i a.
   (IxSet i, TensorScalar a, Num a, Show a) =>
-  Tab ('IxProd i i) (Expr a)
+  Tab (IxProd i i) (Expr a)
 eyeTab =
-  forIx $ \p ->
-    select (ixOrd (ixFst p) .== ixOrd (ixSnd p)) (lit 1) (lit 0)
+  forIx $ \(IxPair (IxOrd i) (IxOrd j)) ->
+    select (i .== j) (lit 1) (lit 0)
 
 -- | Diagonal matrix with entries from vector @d@ on the main diagonal.
 diagMatTab ::
   forall i a.
   (IxSet i, TensorScalar a, Num a, Show a) =>
   Tab i (Expr a) ->
-  Tab ('IxProd i i) (Expr a)
+  Tab (IxProd i i) (Expr a)
 diagMatTab d =
-  forIx $ \p ->
-    select (ixOrd (ixFst p) .== ixOrd (ixSnd p)) (d ! ixFst p) (lit 0)
+  forIx $ \(IxPair i@(IxOrd io) (IxOrd jo)) ->
+    select (io .== jo) (d ! i) (lit 0)
 
 -- | Evenly spaced inclusive grid over @[start, stop]@ of length @|n|@.
 linspaceTab ::
@@ -95,7 +92,7 @@ linspaceTab ::
 linspaceTab start stop =
   let nE = ixSizeExpr (six @n)
       denom = select (nE .> 1) (castT (nE - 1)) 1.0
-   in forIx @n $ \i -> start + (stop - start) * (castT (ixOrd i) / denom)
+   in forIx @n $ \(IxOrd io) -> start + (stop - start) * (castT io / denom)
 
 -- | Build a small 'Tab' from a non-empty list of scalar expressions using an
 -- @O(log N)@-depth balanced binary 'select' tree.
@@ -107,7 +104,7 @@ tabFromList ::
 tabFromList xs =
   forIx @i $ \ix ->
     case ix of
-      IxConst k _ | k >= 0 && k < length xs -> xs !! k
+      IxConst k | k >= 0 && k < length xs -> xs !! k
       _ -> go 0 (length xs) xs (ixOrd ix)
   where
     go _ _ [] _ = error "Janus.Tensor.Linalg.tabFromList: empty list"
@@ -129,12 +126,12 @@ tabFromList xs =
 solveLinear ::
   forall n.
   (IxSet n) =>
-  Tab ('IxProd n n) (Expr Double) ->
+  Tab (IxProd n n) (Expr Double) ->
   Tab n (Expr Double) ->
   Tab n (Expr Double)
 solveLinear aIn bIn =
   let aShared = letTab aIn
-      maxA = maxIx @('IxProd n n) (\p -> abs (aShared ! p))
+      maxA = maxIx @(IxProd n n) (\p -> abs (aShared ! p))
       tol = select (1.0e-15 * maxA .>= 1.0e-300) (1.0e-15 * maxA) 1.0e-300
       nOrd = ixSizeExpr (six @n)
    in runTensorST $ do
@@ -147,48 +144,47 @@ solveLinear aIn bIn =
             b = liveMTab bVec
             x = liveMTab xVec
         -- Forward elimination with partial pivoting
-        forST_ @n $ \k -> do
-          let kOrd = ixOrd k
-          writeTRef pivValR (abs (a ! ixPair k k))
+        forST_ @n $ \k@(IxOrd kOrd) -> do
+          writeTRef pivValR (abs (a ! IxPair k k))
           writeTRef pivRowR kOrd
-          forST_ @n $ \r ->
-            whenST (ixOrd r .> kOrd) $ do
-              let cand = abs (a ! ixPair r k)
+          forST_ @n $ \r@(IxOrd rOrd) ->
+            whenST (rOrd .> kOrd) $ do
+              let cand = abs (a ! IxPair r k)
               curMax <- readTRef pivValR
               whenST (cand .> curMax) $ do
                 writeTRef pivValR cand
-                writeTRef pivRowR (ixOrd r)
+                writeTRef pivRowR rOrd
           pOrd <- readTRef pivRowR
           whenST (pOrd ./= kOrd) $ do
-            let pIx = ixFromOrd @n pOrd
-            forST_ @n $ \j ->
-              whenST (ixOrd j .>= kOrd) $ do
-                akj <- readMTab aMat (ixPair k j)
-                apj <- readMTab aMat (ixPair pIx j)
-                writeMTab aMat (ixPair k j) apj
-                writeMTab aMat (ixPair pIx j) akj
+            let pIx = IxOrd @n pOrd
+            forST_ @n $ \j@(IxOrd jOrd) ->
+              whenST (jOrd .>= kOrd) $ do
+                akj <- readMTab aMat (IxPair k j)
+                apj <- readMTab aMat (IxPair pIx j)
+                writeMTab aMat (IxPair k j) apj
+                writeMTab aMat (IxPair pIx j) akj
             bk <- readMTab bVec k
             bp <- readMTab bVec pIx
             writeMTab bVec k bp
             writeMTab bVec pIx bk
-          diagVal <- readMTab aMat (ixPair k k)
+          diagVal <- readMTab aMat (IxPair k k)
           whenST (abs diagVal .> tol) $ do
             bk <- readMTab bVec k
-            forST_ @n $ \i ->
-              whenST (ixOrd i .> kOrd) $ do
-                aik <- readMTab aMat (ixPair i k)
+            forST_ @n $ \i@(IxOrd iOrd) ->
+              whenST (iOrd .> kOrd) $ do
+                aik <- readMTab aMat (IxPair i k)
                 let f = aik / diagVal
-                writeMTab aMat (ixPair i k) 0.0
-                forST_ @n $ \j ->
-                  whenST (ixOrd j .> kOrd) $
-                    writeMTab aMat (ixPair i j) ((a ! ixPair i j) - f * (a ! ixPair k j))
+                writeMTab aMat (IxPair i k) 0.0
+                forST_ @n $ \j@(IxOrd jOrd) ->
+                  whenST (jOrd .> kOrd) $
+                    writeMTab aMat (IxPair i j) ((a ! IxPair i j) - f * (a ! IxPair k j))
                 writeMTab bVec i ((b ! i) - f * bk)
         -- Back-substitution using functional sumIx over liveMTab
-        forST_ @n $ \t -> do
-          let iOrd = nOrd - 1 - ixOrd t
-              iIx = ixFromOrd @n iOrd
-              s = sumIx @n (\j -> select (ixOrd j .> iOrd) ((a ! ixPair iIx j) * (x ! j)) 0.0)
-              aii = a ! ixPair iIx iIx
+        forST_ @n $ \(IxOrd tOrd) -> do
+          let iOrd = nOrd - 1 - tOrd
+              iIx = IxOrd @n iOrd
+              s = sumIx @n (\j@(IxOrd jOrd) -> select (jOrd .> iOrd) ((a ! IxPair iIx j) * (x ! j)) 0.0)
+              aii = a ! IxPair iIx iIx
           whenST (abs aii .> tol) $
             writeMTab xVec iIx (((b ! iIx) - s) / aii)
         freezeMTab xVec
@@ -199,32 +195,30 @@ solveLinear aIn bIn =
 cholesky ::
   forall n.
   (IxSet n) =>
-  Tab ('IxProd n n) (Expr Double) ->
-  Tab ('IxProd n n) (Expr Double)
+  Tab (IxProd n n) (Expr Double) ->
+  Tab (IxProd n n) (Expr Double)
 cholesky aIn =
   let aShared = letTab aIn
    in runTensorST $ do
-        lMat <- newMTab (forIx @('IxProd n n) (const 0.0))
+        lMat <- newMTab (forIx @(IxProd n n) (const 0.0))
         let l = liveMTab lMat
-        forST_ @n $ \i -> do
-          let iOrd = ixOrd i
-          forST_ @n $ \j -> do
-            let jOrd = ixOrd j
+        forST_ @n $ \i@(IxOrd iOrd) -> do
+          forST_ @n $ \j@(IxOrd jOrd) -> do
             whenST (jOrd .< iOrd) $ do
-              let s = sumIx @n (\k -> select (ixOrd k .< jOrd) ((l ! ixPair i k) * (l ! ixPair j k)) 0.0)
-                  ljj = l ! ixPair j j
+              let s = sumIx @n (\k@(IxOrd kOrd) -> select (kOrd .< jOrd) ((l ! IxPair i k) * (l ! IxPair j k)) 0.0)
+                  ljj = l ! IxPair j j
               whenST (ljj .> 1.0e-300) $
-                writeMTab lMat (ixPair i j) (((aShared ! ixPair i j) - s) / ljj)
-          let sDiag = sumIx @n (\k -> select (ixOrd k .< iOrd) (let v = l ! ixPair i k in v * v) 0.0)
-              remDiag = (aShared ! ixPair i i) - sDiag
-          writeMTab lMat (ixPair i i) (select (remDiag .> 0.0) (sqrt (select (remDiag .> 0.0) remDiag 0.0)) 0.0)
+                writeMTab lMat (IxPair i j) (((aShared ! IxPair i j) - s) / ljj)
+          let sDiag = sumIx @n (\k@(IxOrd kOrd) -> select (kOrd .< iOrd) (let v = l ! IxPair i k in v * v) 0.0)
+              remDiag = (aShared ! IxPair i i) - sDiag
+          writeMTab lMat (IxPair i i) (select (remDiag .> 0.0) (sqrt (select (remDiag .> 0.0) remDiag 0.0)) 0.0)
         freezeMTab lMat
 
 -- | Forward substitution for lower-triangular system @L y = b@.
 solveLowerTri ::
   forall n.
   (IxSet n) =>
-  Tab ('IxProd n n) (Expr Double) ->
+  Tab (IxProd n n) (Expr Double) ->
   Tab n (Expr Double) ->
   Tab n (Expr Double)
 solveLowerTri lIn bIn =
@@ -233,10 +227,9 @@ solveLowerTri lIn bIn =
    in runTensorST $ do
         yVec <- newMTab (forIx @n (const 0.0))
         let y = liveMTab yVec
-        forST_ @n $ \i -> do
-          let iOrd = ixOrd i
-              s = sumIx @n (\j -> select (ixOrd j .< iOrd) ((lShared ! ixPair i j) * (y ! j)) 0.0)
-              lii = lShared ! ixPair i i
+        forST_ @n $ \i@(IxOrd iOrd) -> do
+          let s = sumIx @n (\j@(IxOrd jOrd) -> select (jOrd .< iOrd) ((lShared ! IxPair i j) * (y ! j)) 0.0)
+              lii = lShared ! IxPair i i
           whenST (abs lii .> 1.0e-300) $
             writeMTab yVec i (((bShared ! i) - s) / lii)
         freezeMTab yVec
@@ -245,7 +238,7 @@ solveLowerTri lIn bIn =
 solveUpperTri ::
   forall n.
   (IxSet n) =>
-  Tab ('IxProd n n) (Expr Double) ->
+  Tab (IxProd n n) (Expr Double) ->
   Tab n (Expr Double) ->
   Tab n (Expr Double)
 solveUpperTri uIn yIn =
@@ -255,11 +248,11 @@ solveUpperTri uIn yIn =
    in runTensorST $ do
         xVec <- newMTab (forIx @n (const 0.0))
         let x = liveMTab xVec
-        forST_ @n $ \t -> do
-          let iOrd = nOrd - 1 - ixOrd t
-              iIx = ixFromOrd @n iOrd
-              s = sumIx @n (\j -> select (ixOrd j .> iOrd) ((uShared ! ixPair iIx j) * (x ! j)) 0.0)
-              uii = uShared ! ixPair iIx iIx
+        forST_ @n $ \(IxOrd tOrd) -> do
+          let iOrd = nOrd - 1 - tOrd
+              iIx = IxOrd @n iOrd
+              s = sumIx @n (\j@(IxOrd jOrd) -> select (jOrd .> iOrd) ((uShared ! IxPair iIx j) * (x ! j)) 0.0)
+              uii = uShared ! IxPair iIx iIx
           whenST (abs uii .> 1.0e-300) $
             writeMTab xVec iIx (((yShared ! iIx) - s) / uii)
         freezeMTab xVec
@@ -269,11 +262,11 @@ solveUpperTri uIn yIn =
 choleskySolve ::
   forall n.
   (IxSet n) =>
-  Tab ('IxProd n n) (Expr Double) ->
+  Tab (IxProd n n) (Expr Double) ->
   Tab n (Expr Double) ->
   Tab n (Expr Double)
 choleskySolve aIn bIn =
   let l = letTab (cholesky aIn)
-      lT = forIx @('IxProd n n) (\p -> l ! ixPair (ixSnd p) (ixFst p))
+      lT = forIx @(IxProd n n) (\(IxPair i j) -> l ! IxPair j i)
       y = letTab (solveLowerTri l bIn)
    in solveUpperTri lT y

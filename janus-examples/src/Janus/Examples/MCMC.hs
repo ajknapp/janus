@@ -86,9 +86,9 @@ data MCMCResult = MCMCResult
 -- | Unnormalized log-density of \(\mathcal{N}([1.5, 2.5], \mathrm{diag}(1.0, 0.05))\).
 logProb :: VectorTab 2 (Expr Double) -> Expr Double
 logProb x =
-  let mu = tabFromList @('IxFin 2) [1.5, 2.5]
-      prec = tabFromList @('IxFin 2) [1.0, 20.0]
-   in (-0.5) * sumIx @('IxFin 2) (\i -> let d = (x ! i) - (mu ! i) in d * d * (prec ! i))
+  let mu = tabFromList @(IxFin 2) [1.5, 2.5]
+      prec = tabFromList @(IxFin 2) [1.0, 20.0]
+   in (-0.5) * sumIx @(IxFin 2) (\i -> let d = (x ! i) - (mu ! i) in d * d * (prec ! i))
 
 -- | Draw initial 2D state \(x_0 \sim \mathcal{N}(0, I_2)\).
 initStateTensor :: Expr Word64 -> VectorTab 2 (Expr Double)
@@ -99,8 +99,8 @@ initStateTensor seed =
 packAccept :: Expr Bool -> VectorTab 2 (Expr Double) -> VectorTab 2 (Expr Double) -> VectorTab 3 (Expr Double)
 packAccept acc qProp qCur =
   tabFromList
-    [ select acc (qProp ! ixConst 0) (qCur ! ixConst 0),
-      select acc (qProp ! ixConst 1) (qCur ! ixConst 1),
+    [ select acc (qProp ! IxConst 0) (qCur ! IxConst 0),
+      select acc (qProp ! IxConst 1) (qCur ! IxConst 1),
       select acc 1.0 0.0
     ]
 
@@ -148,19 +148,18 @@ hmcStepTensor nsteps seed stepIdx dt q0 =
    in packAccept acc qL q0
 
 -- | Empirical mean vector of @N x 2@ chain samples.
-meanTensor :: Expr Double -> Tab ('IxProd ('IxDyn "N") ('IxFin 2)) (Expr Double) -> VectorTab 2 (Expr Double)
-meanTensor invN xs = forIx (\d -> sumIx @('IxDyn "N") (\i -> xs ! ixPair i d) * invN)
+meanTensor :: Expr Double -> TensorTab '[Dyn "N", Sta 2] (Expr Double) -> VectorTab 2 (Expr Double)
+meanTensor invN xs = forIx (\d -> sumIx @(IxDyn "N") (\i -> xs ! IxPair i d) * invN)
 
 -- | Empirical sample covariance matrix of @N x 2@ chain samples.
 covTensor ::
   Expr Double ->
-  Tab ('IxProd ('IxDyn "N") ('IxFin 2)) (Expr Double) ->
+  TensorTab '[Dyn "N", Sta 2] (Expr Double) ->
   VectorTab 2 (Expr Double) ->
   MatrixTab 2 2 (Expr Double)
 covTensor invNm1 xs mu =
-  forIx $ \p ->
-    let (a, b) = (ixFst p, ixSnd p)
-     in sumIx @('IxDyn "N") (\i -> ((xs ! ixPair i a) - (mu ! a)) * ((xs ! ixPair i b) - (mu ! b))) * invNm1
+  forIx $ \(IxPair a b) ->
+    sumIx @(IxDyn "N") (\i -> ((xs ! IxPair i a) - (mu ! a)) * ((xs ! IxPair i b) - (mu ! b))) * invNm1
 
 -- | Execute a burn-in + sampling Markov chain via 'runIterate' and compute
 -- empirical moments in Janus.
@@ -177,9 +176,9 @@ runChain opts bCfg seed burnIn nSamples param stepFn = do
   q0 <- runTensorWith opts bCfg emptyDimEnv initStateTensor seed
   let iterStep t q =
         let res = stepFn (lit seed) t (lit param) q
-            qNext = forIx @('IxFin 2) (\d -> res ! ixFromOrd (ixOrd d))
+            qNext = forIx @(IxFin 2) (\(IxOrd dOrd) -> res ! IxOrd dOrd)
          in concatTab qNext res
-  (_, allDiags) <- runIterate @('IxFin 2) @('IxFin 3) opts bCfg emptyDimEnv (burnIn + nSamples) iterStep q0
+  (_, allDiags) <- runIterate @(IxFin 2) @(IxFin 3) opts bCfg emptyDimEnv (burnIn + nSamples) iterStep q0
   let postSlice = VS.drop (3 * burnIn) allDiags
       samplesVec = VS.generate (2 * nSamples) (\k -> postSlice VS.! (3 * (k `quot` 2) + (k `rem` 2)))
       acceptRate =

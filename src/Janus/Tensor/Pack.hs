@@ -72,14 +72,9 @@ import Janus.Expression.Cast (ExpPtrCast (..))
 import Janus.Tensor.Algebra (TensorScalar (..))
 import Janus.Tensor.Compile (compileTensorPtrs)
 import Janus.Tensor.DSL
-  ( forIx,
+  ( IxExpr (IxConst, IxInL, IxInR, IxOrd, IxPair, IxUnit),
+    forIx,
     ifT,
-    ixConst,
-    ixFromOrd,
-    ixInLE,
-    ixInRE,
-    ixOrd,
-    ixPair,
     ixSizeExpr,
     letTab,
     lit,
@@ -87,8 +82,8 @@ import Janus.Tensor.DSL
     (.<),
     (.==),
   )
-import Janus.Tensor.IR (Expr, IxExpr, Tab)
-import Janus.Tensor.Index (DimEnv, IxKind (..), IxSet (..), sixEvalSize)
+import Janus.Tensor.IR (Expr, Tab)
+import Janus.Tensor.Index (DimEnv, IxFin, IxKind (..), IxSet (..), sixEvalSize)
 import Janus.Tensor.Lower.CPU (CompileConfig)
 import Janus.Tensor.ST
   ( MTab,
@@ -259,9 +254,9 @@ class (TensorScalar a, Show a, IxSet (PackIx a p)) => TensorHomPack a (p :: K.Ty
   unpackTab :: Tab (PackIx a p) (Expr a) -> p
 
 instance (TensorScalar a, Show a) => TensorHomPack a (Expr a) where
-  type PackIx a (Expr a) = 'IxUnit
-  packTab x = forIx @'IxUnit (const x)
-  unpackTab t = t ! ixConst 0
+  type PackIx a (Expr a) = IxUnit
+  packTab x = forIx @IxUnit (const x)
+  unpackTab t = t ! IxUnit
 
 instance (IxSet i, TensorScalar a, Show a) => TensorHomPack a (Tab i (Expr a)) where
   type PackIx a (Tab i (Expr a)) = i
@@ -269,49 +264,48 @@ instance (IxSet i, TensorScalar a, Show a) => TensorHomPack a (Tab i (Expr a)) w
   unpackTab = id
 
 instance (TensorScalar a, Show a) => TensorHomPack a (V2 (Expr a)) where
-  type PackIx a (V2 (Expr a)) = 'IxFin 2
-  packTab (V2 x y) = forIx @('IxFin 2) (\ix -> ifT (ixOrd ix .== 0) x y)
+  type PackIx a (V2 (Expr a)) = IxFin 2
+  packTab (V2 x y) = forIx @(IxFin 2) (\(IxOrd o) -> ifT (o .== 0) x y)
   unpackTab t =
     let s = letTab t
-     in V2 (s ! ixConst 0) (s ! ixConst 1)
+     in V2 (s ! IxConst 0) (s ! IxConst 1)
 
 instance (TensorScalar a, Show a) => TensorHomPack a (V3 (Expr a)) where
-  type PackIx a (V3 (Expr a)) = 'IxFin 3
+  type PackIx a (V3 (Expr a)) = IxFin 3
   packTab (V3 x y z) =
-    forIx @('IxFin 3) (\ix -> ifT (ixOrd ix .== 0) x (ifT (ixOrd ix .== 1) y z))
+    forIx @(IxFin 3) (\(IxOrd o) -> ifT (o .== 0) x (ifT (o .== 1) y z))
   unpackTab t =
     let s = letTab t
-     in V3 (s ! ixConst 0) (s ! ixConst 1) (s ! ixConst 2)
+     in V3 (s ! IxConst 0) (s ! IxConst 1) (s ! IxConst 2)
 
 instance (TensorScalar a, Show a) => TensorHomPack a (V4 (Expr a)) where
-  type PackIx a (V4 (Expr a)) = 'IxFin 4
+  type PackIx a (V4 (Expr a)) = IxFin 4
   packTab (V4 x y z w) =
-    forIx @('IxFin 4) $ \ix ->
-      ifT (ixOrd ix .< 2) (ifT (ixOrd ix .== 0) x y) (ifT (ixOrd ix .== 2) z w)
+    forIx @(IxFin 4) $ \(IxOrd o) ->
+      ifT (o .< 2) (ifT (o .== 0) x y) (ifT (o .== 2) z w)
   unpackTab t =
     let s = letTab t
-     in V4 (s ! ixConst 0) (s ! ixConst 1) (s ! ixConst 2) (s ! ixConst 3)
+     in V4 (s ! IxConst 0) (s ! IxConst 1) (s ! IxConst 2) (s ! IxConst 3)
 
 instance (TensorHomPack a p1, TensorHomPack a p2) => TensorHomPack a (p1, p2) where
-  type PackIx a (p1, p2) = 'IxSum (PackIx a p1) (PackIx a p2)
+  type PackIx a (p1, p2) = IxSum (PackIx a p1) (PackIx a p2)
   packTab (v1, v2) =
     let t1 = packTab @a @p1 v1
         t2 = packTab @a @p2 v2
         n1 = ixSizeExpr (six @(PackIx a p1))
-     in forIx @('IxSum (PackIx a p1) (PackIx a p2)) $ \ix ->
-          let o = ixOrd ix
-           in ifT (o .< n1) (t1 ! ixFromOrd o) (t2 ! ixFromOrd (o - n1))
+     in forIx @(IxSum (PackIx a p1) (PackIx a p2)) $ \(IxOrd o) ->
+          ifT (o .< n1) (t1 ! IxOrd o) (t2 ! IxOrd (o - n1))
   unpackTab t =
     let s = letTab t
-     in ( unpackTab @a @p1 (forIx (\i -> s ! ixInLE i)),
-          unpackTab @a @p2 (forIx (\j -> s ! ixInRE j))
+     in ( unpackTab @a @p1 (forIx (\i -> s ! IxInL i)),
+          unpackTab @a @p2 (forIx (\j -> s ! IxInR j))
         )
 
 instance
   (TensorHomPack a p1, TensorHomPack a p2, TensorHomPack a p3) =>
   TensorHomPack a (p1, p2, p3)
   where
-  type PackIx a (p1, p2, p3) = 'IxSum (PackIx a p1) ('IxSum (PackIx a p2) (PackIx a p3))
+  type PackIx a (p1, p2, p3) = IxSum (PackIx a p1) (IxSum (PackIx a p2) (PackIx a p3))
   packTab (v1, v2, v3) = packTab @a @(p1, (p2, p3)) (v1, (v2, v3))
   unpackTab t =
     let (v1, (v2, v3)) = unpackTab @a @(p1, (p2, p3)) t
@@ -323,7 +317,7 @@ instance
   where
   type
     PackIx a (p1, p2, p3, p4) =
-      'IxSum ('IxSum (PackIx a p1) (PackIx a p2)) ('IxSum (PackIx a p3) (PackIx a p4))
+      IxSum (IxSum (PackIx a p1) (PackIx a p2)) (IxSum (PackIx a p3) (PackIx a p4))
   packTab (v1, v2, v3, v4) = packTab @a @((p1, p2), (p3, p4)) ((v1, v2), (v3, v4))
   unpackTab t =
     let ((v1, v2), (v3, v4)) = unpackTab @a @((p1, p2), (p3, p4)) t
@@ -453,16 +447,16 @@ scanTabIxWith ::
   (IxSet n, TensorPack p, TensorHomPack a r) =>
   p ->
   (IxExpr n -> p -> (p, r)) ->
-  Tab ('IxProd n (PackIx a r)) (Expr a)
+  Tab (IxProd n (PackIx a r)) (Expr a)
 scanTabIxWith initSt step =
   runTensorST $ do
     m <- newPackMut initSt
-    hist <- newMTab (forIx @('IxProd n (PackIx a r)) (const (scalarZeroExpr @a)))
+    hist <- newMTab (forIx @(IxProd n (PackIx a r)) (const (scalarZeroExpr @a)))
     forST_ @n $ \ix -> do
       let (nextSt, emitVal) = step ix (peekPackMut m)
           packed = packTab @a @r emitVal
       commit <- stagePackMut m nextSt
-      forST_ @(PackIx a r) $ \k -> writeMTab hist (ixPair ix k) (packed ! k)
+      forST_ @(PackIx a r) $ \k -> writeMTab hist (IxPair ix k) (packed ! k)
       commit
     freezeMTab hist
 
@@ -473,15 +467,15 @@ scanTabIx ::
   (IxSet n, TensorPack p, TensorHomPack a p) =>
   p ->
   (IxExpr n -> p -> p) ->
-  Tab ('IxProd n (PackIx a p)) (Expr a)
+  Tab (IxProd n (PackIx a p)) (Expr a)
 scanTabIx initSt step =
   runTensorST $ do
     m <- newPackMut initSt
-    hist <- newMTab (forIx @('IxProd n (PackIx a p)) (const (scalarZeroExpr @a)))
+    hist <- newMTab (forIx @(IxProd n (PackIx a p)) (const (scalarZeroExpr @a)))
     forST_ @n $ \ix -> do
       writePackMut m (step ix (peekPackMut m))
       let packed = packTab @a @p (peekPackMut m)
-      forST_ @(PackIx a p) $ \k -> writeMTab hist (ixPair ix k) (packed ! k)
+      forST_ @(PackIx a p) $ \k -> writeMTab hist (IxPair ix k) (packed ! k)
     freezeMTab hist
 
 --------------------------------------------------------------------------------
@@ -503,7 +497,7 @@ iterateStepPtrs ::
   (IxSet ctx, IxSet st, IxSet diag, TensorScalar a, CmdParWorker m e) =>
   CompileConfig ->
   DimEnv ->
-  (Expr Int64 -> Tab ctx (Expr a) -> Tab st (Expr a) -> Tab ('IxSum st diag) (Expr a)) ->
+  (Expr Int64 -> Tab ctx (Expr a) -> Tab st (Expr a) -> Tab (IxSum st diag) (Expr a)) ->
   e Int64 ->
   e (Ptr a) ->
   e (Ptr a) ->

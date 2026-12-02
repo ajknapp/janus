@@ -136,8 +136,8 @@ isTrivialExpr = \case
   EScalarVar {} -> True
   EShapeSize {} -> True
   EReadSTRef {} -> True
-  EOrd _ (IxVar {}) -> True
-  EOrd _ (IxConst {}) -> True
+  EOrd _ (RIxVar {}) -> True
+  EOrd _ (RIxConst {}) -> True
   _ -> False
 
 --------------------------------------------------------------------------------
@@ -189,18 +189,18 @@ maxVarInRawNode root =
 
     goIx :: IxExpr k -> State MaxVarSt ()
     goIx = \case
-      IxVar v _ -> bumpMax v
-      IxConst {} -> pure ()
-      IxPair a b -> goIx a >> goIx b
-      IxFst p -> goIx p
-      IxSnd p -> goIx p
-      IxInL _ a -> goIx a
-      IxInR _ b -> goIx b
-      IxTagE _ a -> goIx a
-      IxUntagE a -> goIx a
-      IxApplyIso _ a -> goIx a
-      IxApplyPrism _ a -> goIx a
-      IxFromOrd _ e -> goExpr e
+      RIxVar v _ -> bumpMax v
+      RIxConst {} -> pure ()
+      RIxPair a b -> goIx a >> goIx b
+      RIxFst p -> goIx p
+      RIxSnd p -> goIx p
+      RIxInL _ a -> goIx a
+      RIxInR _ b -> goIx b
+      RIxTag _ a -> goIx a
+      RIxUntag a -> goIx a
+      RIxApplyIso _ a -> goIx a
+      RIxApplyPrism _ a -> goIx a
+      RIxFromOrd _ e -> goExpr e
 
     goExpr :: RawExpr b -> State MaxVarSt ()
     goExpr e = do
@@ -249,18 +249,18 @@ maxVarInRawNode root =
 
 maxVarInIx :: IxExpr k -> Int
 maxVarInIx = \case
-  IxVar v _ -> v
-  IxConst {} -> 0
-  IxPair a b -> max (maxVarInIx a) (maxVarInIx b)
-  IxFst p -> maxVarInIx p
-  IxSnd p -> maxVarInIx p
-  IxInL _ a -> maxVarInIx a
-  IxInR _ b -> maxVarInIx b
-  IxTagE _ a -> maxVarInIx a
-  IxUntagE a -> maxVarInIx a
-  IxApplyIso _ a -> maxVarInIx a
-  IxApplyPrism _ a -> maxVarInIx a
-  IxFromOrd _ e -> maxVarInRawExpr e
+  RIxVar v _ -> v
+  RIxConst {} -> 0
+  RIxPair a b -> max (maxVarInIx a) (maxVarInIx b)
+  RIxFst p -> maxVarInIx p
+  RIxSnd p -> maxVarInIx p
+  RIxInL _ a -> maxVarInIx a
+  RIxInR _ b -> maxVarInIx b
+  RIxTag _ a -> maxVarInIx a
+  RIxUntag a -> maxVarInIx a
+  RIxApplyIso _ a -> maxVarInIx a
+  RIxApplyPrism _ a -> maxVarInIx a
+  RIxFromOrd _ e -> maxVarInRawExpr e
 
 maxVarInRawExpr :: RawExpr a -> Int
 maxVarInRawExpr root =
@@ -301,18 +301,18 @@ maxVarInRawExpr root =
 
     goIx :: IxExpr k -> State MaxVarSt ()
     goIx = \case
-      IxVar v _ -> bumpMax v
-      IxConst {} -> pure ()
-      IxPair a b -> goIx a >> goIx b
-      IxFst p -> goIx p
-      IxSnd p -> goIx p
-      IxInL _ a -> goIx a
-      IxInR _ b -> goIx b
-      IxTagE _ a -> goIx a
-      IxUntagE a -> goIx a
-      IxApplyIso _ a -> goIx a
-      IxApplyPrism _ a -> goIx a
-      IxFromOrd _ e -> goExpr e
+      RIxVar v _ -> bumpMax v
+      RIxConst {} -> pure ()
+      RIxPair a b -> goIx a >> goIx b
+      RIxFst p -> goIx p
+      RIxSnd p -> goIx p
+      RIxInL _ a -> goIx a
+      RIxInR _ b -> goIx b
+      RIxTag _ a -> goIx a
+      RIxUntag a -> goIx a
+      RIxApplyIso _ a -> goIx a
+      RIxApplyPrism _ a -> goIx a
+      RIxFromOrd _ e -> goExpr e
 
     goST :: STStmt -> State MaxVarSt ()
     goST = \case
@@ -341,16 +341,16 @@ maxSTIdInProg stms mRes =
 
     goIx :: IxExpr k -> State MaxVarSt ()
     goIx = \case
-      IxPair a b -> goIx a >> goIx b
-      IxFst p -> goIx p
-      IxSnd p -> goIx p
-      IxInL _ a -> goIx a
-      IxInR _ b -> goIx b
-      IxTagE _ a -> goIx a
-      IxUntagE a -> goIx a
-      IxApplyIso _ a -> goIx a
-      IxApplyPrism _ a -> goIx a
-      IxFromOrd _ e -> goE e
+      RIxPair a b -> goIx a >> goIx b
+      RIxFst p -> goIx p
+      RIxSnd p -> goIx p
+      RIxInL _ a -> goIx a
+      RIxInR _ b -> goIx b
+      RIxTag _ a -> goIx a
+      RIxUntag a -> goIx a
+      RIxApplyIso _ a -> goIx a
+      RIxApplyPrism _ a -> goIx a
+      RIxFromOrd _ e -> goE e
       _ -> pure ()
 
     goE :: RawExpr b -> State MaxVarSt ()
@@ -518,18 +518,18 @@ analyzeExpr expr = do
   where
     analyzeIx :: IxExpr k -> State (Map.Map Digest ExprInfo) ExprInfo
     analyzeIx = \case
-      IxVar v _ -> pure (emptyExprInfo {eiFreeIx = IS.singleton v})
-      IxConst {} -> pure emptyExprInfo
-      IxPair a b -> mergeExprInfo <$> analyzeIx a <*> analyzeIx b
-      IxFst p -> analyzeIx p
-      IxSnd p -> analyzeIx p
-      IxInL _ a -> analyzeIx a
-      IxInR _ b -> analyzeIx b
-      IxTagE _ a -> analyzeIx a
-      IxUntagE a -> analyzeIx a
-      IxApplyIso _ a -> analyzeIx a
-      IxApplyPrism _ a -> analyzeIx a
-      IxFromOrd _ e -> analyzeExpr e
+      RIxVar v _ -> pure (emptyExprInfo {eiFreeIx = IS.singleton v})
+      RIxConst {} -> pure emptyExprInfo
+      RIxPair a b -> mergeExprInfo <$> analyzeIx a <*> analyzeIx b
+      RIxFst p -> analyzeIx p
+      RIxSnd p -> analyzeIx p
+      RIxInL _ a -> analyzeIx a
+      RIxInR _ b -> analyzeIx b
+      RIxTag _ a -> analyzeIx a
+      RIxUntag a -> analyzeIx a
+      RIxApplyIso _ a -> analyzeIx a
+      RIxApplyPrism _ a -> analyzeIx a
+      RIxFromOrd _ e -> analyzeExpr e
 
     analyzeHExprs :: HExprArgs ts -> State (Map.Map Digest ExprInfo) ExprInfo
     analyzeHExprs HANil = pure emptyExprInfo
@@ -685,16 +685,16 @@ cseHNodes (HNCons n rest) = HNCons <$> cseNodeM n <*> cseHNodes rest
 
 cseIxInOuter :: IxExpr k -> CSEM (IxExpr k)
 cseIxInOuter = \case
-  IxPair a b -> IxPair <$> cseIxInOuter a <*> cseIxInOuter b
-  IxFst p -> IxFst <$> cseIxInOuter p
-  IxSnd p -> IxSnd <$> cseIxInOuter p
-  IxInL sb a -> IxInL sb <$> cseIxInOuter a
-  IxInR sa b -> IxInR sa <$> cseIxInOuter b
-  IxTagE p a -> IxTagE p <$> cseIxInOuter a
-  IxUntagE a -> IxUntagE <$> cseIxInOuter a
-  IxApplyIso iso a -> IxApplyIso iso <$> cseIxInOuter a
-  IxApplyPrism pr a -> IxApplyPrism pr <$> cseIxInOuter a
-  IxFromOrd s e -> IxFromOrd s <$> cseExprScope e
+  RIxPair a b -> RIxPair <$> cseIxInOuter a <*> cseIxInOuter b
+  RIxFst p -> RIxFst <$> cseIxInOuter p
+  RIxSnd p -> RIxSnd <$> cseIxInOuter p
+  RIxInL sb a -> RIxInL sb <$> cseIxInOuter a
+  RIxInR sa b -> RIxInR sa <$> cseIxInOuter b
+  RIxTag p a -> RIxTag p <$> cseIxInOuter a
+  RIxUntag a -> RIxUntag <$> cseIxInOuter a
+  RIxApplyIso iso a -> RIxApplyIso iso <$> cseIxInOuter a
+  RIxApplyPrism pr a -> RIxApplyPrism pr <$> cseIxInOuter a
+  RIxFromOrd s e -> RIxFromOrd s <$> cseExprScope e
   other -> pure other
 
 cseAccumStmt :: AccumStmt i a -> CSEM (AccumStmt i a)
@@ -750,16 +750,16 @@ countScopeEdges root =
 
     goIx :: IxExpr k -> State (Set.Set Digest, Map.Map Digest Int) ()
     goIx = \case
-      IxPair a b -> goIx a >> goIx b
-      IxFst p -> goIx p
-      IxSnd p -> goIx p
-      IxInL _ a -> goIx a
-      IxInR _ b -> goIx b
-      IxTagE _ a -> goIx a
-      IxUntagE a -> goIx a
-      IxApplyIso _ a -> goIx a
-      IxApplyPrism _ a -> goIx a
-      IxFromOrd _ e -> go e
+      RIxPair a b -> goIx a >> goIx b
+      RIxFst p -> goIx p
+      RIxSnd p -> goIx p
+      RIxInL _ a -> goIx a
+      RIxInR _ b -> goIx b
+      RIxTag _ a -> goIx a
+      RIxUntag a -> goIx a
+      RIxApplyIso _ a -> goIx a
+      RIxApplyPrism _ a -> goIx a
+      RIxFromOrd _ e -> go e
       _ -> pure ()
 
     goH :: HExprArgs ts -> State (Set.Set Digest, Map.Map Digest Int) ()
@@ -907,37 +907,37 @@ cseExprScope root = do
 
     rewriteIx :: Map.Map Digest Int -> IxExpr k -> ScopeSt -> CSEM (IxExpr k, ScopeSt)
     rewriteIx counts ix st0 = case ix of
-      IxPair a b -> do
+      RIxPair a b -> do
         (a', st1) <- rewriteIx counts a st0
         (b', st2) <- rewriteIx counts b st1
-        pure (IxPair a' b', st2)
-      IxFst p -> do
+        pure (RIxPair a' b', st2)
+      RIxFst p -> do
         (p', st1) <- rewriteIx counts p st0
-        pure (IxFst p', st1)
-      IxSnd p -> do
+        pure (RIxFst p', st1)
+      RIxSnd p -> do
         (p', st1) <- rewriteIx counts p st0
-        pure (IxSnd p', st1)
-      IxInL sb a -> do
+        pure (RIxSnd p', st1)
+      RIxInL sb a -> do
         (a', st1) <- rewriteIx counts a st0
-        pure (IxInL sb a', st1)
-      IxInR sa b -> do
+        pure (RIxInL sb a', st1)
+      RIxInR sa b -> do
         (b', st1) <- rewriteIx counts b st0
-        pure (IxInR sa b', st1)
-      IxTagE p a -> do
+        pure (RIxInR sa b', st1)
+      RIxTag p a -> do
         (a', st1) <- rewriteIx counts a st0
-        pure (IxTagE p a', st1)
-      IxUntagE a -> do
+        pure (RIxTag p a', st1)
+      RIxUntag a -> do
         (a', st1) <- rewriteIx counts a st0
-        pure (IxUntagE a', st1)
-      IxApplyIso iso a -> do
+        pure (RIxUntag a', st1)
+      RIxApplyIso iso a -> do
         (a', st1) <- rewriteIx counts a st0
-        pure (IxApplyIso iso a', st1)
-      IxApplyPrism pr a -> do
+        pure (RIxApplyIso iso a', st1)
+      RIxApplyPrism pr a -> do
         (a', st1) <- rewriteIx counts a st0
-        pure (IxApplyPrism pr a', st1)
-      IxFromOrd s e -> do
+        pure (RIxApplyPrism pr a', st1)
+      RIxFromOrd s e -> do
         (e', st1) <- rewriteE counts e st0
-        pure (IxFromOrd s e', st1)
+        pure (RIxFromOrd s e', st1)
       other -> pure (other, st0)
 
     rewriteH :: Map.Map Digest Int -> HExprArgs ts -> ScopeSt -> CSEM (HExprArgs ts, ScopeSt)
@@ -1058,37 +1058,37 @@ hoistInvariantReduces allowSpeculate initForbIx initForbSc root = do
       (Map.Map (Digest, IS.IntSet, IS.IntSet) CSEExprBox, Map.Map Digest CSEExprBox, [LetBinding]) ->
       CSEM (IxExpr k, (Map.Map (Digest, IS.IntSet, IS.IntSet) CSEExprBox, Map.Map Digest CSEExprBox, [LetBinding]))
     goIx forbIx forbSc ix st = case ix of
-      IxPair a b -> do
+      RIxPair a b -> do
         (a', st1) <- goIx forbIx forbSc a st
         (b', st2) <- goIx forbIx forbSc b st1
-        pure (IxPair a' b', st2)
-      IxFst p -> do
+        pure (RIxPair a' b', st2)
+      RIxFst p -> do
         (p', st1) <- goIx forbIx forbSc p st
-        pure (IxFst p', st1)
-      IxSnd p -> do
+        pure (RIxFst p', st1)
+      RIxSnd p -> do
         (p', st1) <- goIx forbIx forbSc p st
-        pure (IxSnd p', st1)
-      IxInL sb a -> do
+        pure (RIxSnd p', st1)
+      RIxInL sb a -> do
         (a', st1) <- goIx forbIx forbSc a st
-        pure (IxInL sb a', st1)
-      IxInR sa b -> do
+        pure (RIxInL sb a', st1)
+      RIxInR sa b -> do
         (b', st1) <- goIx forbIx forbSc b st
-        pure (IxInR sa b', st1)
-      IxTagE p a -> do
+        pure (RIxInR sa b', st1)
+      RIxTag p a -> do
         (a', st1) <- goIx forbIx forbSc a st
-        pure (IxTagE p a', st1)
-      IxUntagE a -> do
+        pure (RIxTag p a', st1)
+      RIxUntag a -> do
         (a', st1) <- goIx forbIx forbSc a st
-        pure (IxUntagE a', st1)
-      IxApplyIso iso a -> do
+        pure (RIxUntag a', st1)
+      RIxApplyIso iso a -> do
         (a', st1) <- goIx forbIx forbSc a st
-        pure (IxApplyIso iso a', st1)
-      IxApplyPrism pr a -> do
+        pure (RIxApplyIso iso a', st1)
+      RIxApplyPrism pr a -> do
         (a', st1) <- goIx forbIx forbSc a st
-        pure (IxApplyPrism pr a', st1)
-      IxFromOrd s e -> do
+        pure (RIxApplyPrism pr a', st1)
+      RIxFromOrd s e -> do
         (e', st1) <- go forbIx forbSc e st
-        pure (IxFromOrd s e', st1)
+        pure (RIxFromOrd s e', st1)
       other -> pure (other, st)
 
     goH ::
@@ -1301,16 +1301,16 @@ substAvailInExpr avail
 
     goIx :: IxExpr m -> State (Map.Map Digest CSEExprBox) (IxExpr m)
     goIx = \case
-      IxPair a b -> IxPair <$> goIx a <*> goIx b
-      IxFst p -> IxFst <$> goIx p
-      IxSnd p -> IxSnd <$> goIx p
-      IxInL sb a -> IxInL sb <$> goIx a
-      IxInR sa b -> IxInR sa <$> goIx b
-      IxTagE p a -> IxTagE p <$> goIx a
-      IxUntagE a -> IxUntagE <$> goIx a
-      IxApplyIso iso a -> IxApplyIso iso <$> goIx a
-      IxApplyPrism pr a -> IxApplyPrism pr <$> goIx a
-      IxFromOrd s e -> IxFromOrd s <$> go e
+      RIxPair a b -> RIxPair <$> goIx a <*> goIx b
+      RIxFst p -> RIxFst <$> goIx p
+      RIxSnd p -> RIxSnd <$> goIx p
+      RIxInL sb a -> RIxInL sb <$> goIx a
+      RIxInR sa b -> RIxInR sa <$> goIx b
+      RIxTag p a -> RIxTag p <$> goIx a
+      RIxUntag a -> RIxUntag <$> goIx a
+      RIxApplyIso iso a -> RIxApplyIso iso <$> goIx a
+      RIxApplyPrism pr a -> RIxApplyPrism pr <$> goIx a
+      RIxFromOrd s e -> RIxFromOrd s <$> go e
       other -> pure other
 
     goH :: HExprArgs ts -> State (Map.Map Digest CSEExprBox) (HExprArgs ts)
@@ -1324,16 +1324,16 @@ substAvailInIx avail
   where
     go :: IxExpr m -> IxExpr m
     go = \case
-      IxPair a b -> IxPair (go a) (go b)
-      IxFst p -> IxFst (go p)
-      IxSnd p -> IxSnd (go p)
-      IxInL sb a -> IxInL sb (go a)
-      IxInR sa b -> IxInR sa (go b)
-      IxTagE p a -> IxTagE p (go a)
-      IxUntagE a -> IxUntagE (go a)
-      IxApplyIso iso a -> IxApplyIso iso (go a)
-      IxApplyPrism pr a -> IxApplyPrism pr (go a)
-      IxFromOrd s e -> IxFromOrd s (substAvailInExpr avail e)
+      RIxPair a b -> RIxPair (go a) (go b)
+      RIxFst p -> RIxFst (go p)
+      RIxSnd p -> RIxSnd (go p)
+      RIxInL sb a -> RIxInL sb (go a)
+      RIxInR sa b -> RIxInR sa (go b)
+      RIxTag p a -> RIxTag p (go a)
+      RIxUntag a -> RIxUntag (go a)
+      RIxApplyIso iso a -> RIxApplyIso iso (go a)
+      RIxApplyPrism pr a -> RIxApplyPrism pr (go a)
+      RIxFromOrd s e -> RIxFromOrd s (substAvailInExpr avail e)
       other -> other
 
 -- | Hoist loop-invariant 'STNewRef' statements (containing an 'EReduce') from
@@ -1521,37 +1521,37 @@ hoistSTLoopReduces allowSpeculate initForbIx forbRefs forbMTabs stms startId = d
       (Int, Map.Map (Digest, IS.IntSet, IS.IntSet) CSEExprBox, Map.Map Digest CSEExprBox, [STStmt]) ->
       CSEM (IxExpr k, (Int, Map.Map (Digest, IS.IntSet, IS.IntSet) CSEExprBox, Map.Map Digest CSEExprBox, [STStmt]))
     goIx forbIx forbSc ix st = case ix of
-      IxPair a b -> do
+      RIxPair a b -> do
         (a', st1) <- goIx forbIx forbSc a st
         (b', st2) <- goIx forbIx forbSc b st1
-        pure (IxPair a' b', st2)
-      IxFst p -> do
+        pure (RIxPair a' b', st2)
+      RIxFst p -> do
         (p', st1) <- goIx forbIx forbSc p st
-        pure (IxFst p', st1)
-      IxSnd p -> do
+        pure (RIxFst p', st1)
+      RIxSnd p -> do
         (p', st1) <- goIx forbIx forbSc p st
-        pure (IxSnd p', st1)
-      IxInL sb a -> do
+        pure (RIxSnd p', st1)
+      RIxInL sb a -> do
         (a', st1) <- goIx forbIx forbSc a st
-        pure (IxInL sb a', st1)
-      IxInR sa b -> do
+        pure (RIxInL sb a', st1)
+      RIxInR sa b -> do
         (b', st1) <- goIx forbIx forbSc b st
-        pure (IxInR sa b', st1)
-      IxTagE p a -> do
+        pure (RIxInR sa b', st1)
+      RIxTag p a -> do
         (a', st1) <- goIx forbIx forbSc a st
-        pure (IxTagE p a', st1)
-      IxUntagE a -> do
+        pure (RIxTag p a', st1)
+      RIxUntag a -> do
         (a', st1) <- goIx forbIx forbSc a st
-        pure (IxUntagE a', st1)
-      IxApplyIso iso a -> do
+        pure (RIxUntag a', st1)
+      RIxApplyIso iso a -> do
         (a', st1) <- goIx forbIx forbSc a st
-        pure (IxApplyIso iso a', st1)
-      IxApplyPrism pr a -> do
+        pure (RIxApplyIso iso a', st1)
+      RIxApplyPrism pr a -> do
         (a', st1) <- goIx forbIx forbSc a st
-        pure (IxApplyPrism pr a', st1)
-      IxFromOrd s e -> do
+        pure (RIxApplyPrism pr a', st1)
+      RIxFromOrd s e -> do
         (e', st1) <- goExpr forbIx forbSc e st
-        pure (IxFromOrd s e', st1)
+        pure (RIxFromOrd s e', st1)
       other -> pure (other, st)
 
     goH ::

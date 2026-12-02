@@ -54,13 +54,13 @@ import Numeric (showEFloat, showFFloat)
 import System.FilePath ((</>))
 
 -- | 2D dynamic grid index set @(H, W)@.
-type Grid2D = 'IxProd ('IxDyn "H") ('IxDyn "W")
+type Grid2D = IxProd (IxDyn "H") (IxDyn "W")
 
 -- | Packed 4-field Eulerian state @(ux, uy, dye, pressure)@.
-type FluidState = 'IxProd ('IxFin 4) Grid2D
+type FluidState = IxProd (IxFin 4) Grid2D
 
 -- | Finalized visualization & divergence output: @(uxCenter, uyCenter, vorticity)@ + @postRmsDiv@.
-type FluidFinalOut = 'IxSum ('IxProd ('IxFin 3) Grid2D) 'IxUnit
+type FluidFinalOut = IxSum (IxProd (IxFin 3) Grid2D) IxUnit
 
 -- | Configuration parameters for the 2D Stable Fluids simulation.
 data FluidConfig = FluidConfig
@@ -123,21 +123,21 @@ validateConfig cfg = do
 --------------------------------------------------------------------------------
 
 gridH, gridW :: Expr Int64
-gridH = shapeSize @('IxDyn "H")
-gridW = shapeSize @('IxDyn "W")
+gridH = shapeSize @(IxDyn "H")
+gridW = shapeSize @(IxDyn "W")
 
 clampIx :: Expr Int64 -> Expr Int64 -> Expr Int64
 clampIx hi i = select (i .< 0) 0 (select (i .>= hi) (hi - 1) i)
 
 atGrid :: Tab Grid2D (Expr Double) -> Expr Int64 -> Expr Int64 -> Expr Double
-atGrid tab r c = tab ! ixPair (ixFromOrd (clampIx gridH r)) (ixFromOrd (clampIx gridW c))
+atGrid tab r c = tab ! IxPair (IxOrd (clampIx gridH r)) (IxOrd (clampIx gridW c))
 
 -- | Staggered MAC face velocity lookups (zero on outer solid walls).
 macUxRight, macUxLeft, macUyDown, macUyUp :: Tab Grid2D (Expr Double) -> Expr Int64 -> Expr Int64 -> Expr Double
-macUxRight u r c = select (c .< gridW - 1) (u ! ixPair (ixFromOrd r) (ixFromOrd c)) 0.0
-macUxLeft u r c = select (c .> 0) (u ! ixPair (ixFromOrd r) (ixFromOrd (select (c .> 0) (c - 1) 0))) 0.0
-macUyDown v r c = select (r .< gridH - 1) (v ! ixPair (ixFromOrd r) (ixFromOrd c)) 0.0
-macUyUp v r c = select (r .> 0) (v ! ixPair (ixFromOrd (select (r .> 0) (r - 1) 0)) (ixFromOrd c)) 0.0
+macUxRight u r c = select (c .< gridW - 1) (u ! IxPair (IxOrd r) (IxOrd c)) 0.0
+macUxLeft u r c = select (c .> 0) (u ! IxPair (IxOrd r) (IxOrd (select (c .> 0) (c - 1) 0))) 0.0
+macUyDown v r c = select (r .< gridH - 1) (v ! IxPair (IxOrd r) (IxOrd c)) 0.0
+macUyUp v r c = select (r .> 0) (v ! IxPair (IxOrd (select (r .> 0) (r - 1) 0)) (IxOrd c)) 0.0
 
 -- | Clamped integer @floor(x)@ for @[0, maxIdx]@ using native 'floorT' and 'castT'.
 floorClampedInt64 :: Expr Int64 -> Expr Double -> Expr Int64
@@ -174,33 +174,25 @@ bilinearSample ::
   Expr Double ->
   Expr Double
 bilinearSample hE wE tab =
-  bilinearWith (hE - 1) (wE - 1) (\r c -> tab ! ixPair (ixFromOrd r) (ixFromOrd c))
+  bilinearWith (hE - 1) (wE - 1) (\r c -> tab ! IxPair (IxOrd r) (IxOrd c))
 
 -- | Exact staggered MAC velocity divergence @du_x/dx + du_y/dy@.
 macDivergence :: Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double)
-macDivergence ux uy = forIx @Grid2D $ \p ->
-  let r = ixOrd (ixFst p)
-      c = ixOrd (ixSnd p)
-   in (macUxRight ux r c - macUxLeft ux r c) + (macUyDown uy r c - macUyUp uy r c)
+macDivergence ux uy = forIx @Grid2D $ \(IxPair (IxOrd r) (IxOrd c)) ->
+  (macUxRight ux r c - macUxLeft ux r c) + (macUyDown uy r c - macUyUp uy r c)
 
 -- | Single Jacobi Poisson relaxation sweep: @p' = 0.25 * (sum_neighbors(p) - div)@.
 jacobiStep :: Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double)
-jacobiStep divT pTab = forIx @Grid2D $ \p ->
-  let r = ixOrd (ixFst p)
-      c = ixOrd (ixSnd p)
-      nbrs = atGrid pTab (r + 1) c + atGrid pTab (r - 1) c + atGrid pTab r (c + 1) + atGrid pTab r (c - 1)
+jacobiStep divT pTab = forIx @Grid2D $ \p@(IxPair (IxOrd r) (IxOrd c)) ->
+  let nbrs = atGrid pTab (r + 1) c + atGrid pTab (r - 1) c + atGrid pTab r (c + 1) + atGrid pTab r (c - 1)
    in 0.25 * (nbrs - (divT ! p))
 
 -- | Subtract MAC pressure gradient from staggered @(ux, uy)@ with zero wall normal flow.
 projectUx, projectUy :: Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double)
-projectUx pTab ux = forIx @Grid2D $ \p ->
-  let r = ixOrd (ixFst p)
-      c = ixOrd (ixSnd p)
-   in select (c .< gridW - 1) ((ux ! p) - (atGrid pTab r (c + 1) - (pTab ! p))) 0.0
-projectUy pTab uy = forIx @Grid2D $ \p ->
-  let r = ixOrd (ixFst p)
-      c = ixOrd (ixSnd p)
-   in select (r .< gridH - 1) ((uy ! p) - (atGrid pTab (r + 1) c - (pTab ! p))) 0.0
+projectUx pTab ux = forIx @Grid2D $ \p@(IxPair (IxOrd r) (IxOrd c)) ->
+  select (c .< gridW - 1) ((ux ! p) - (atGrid pTab r (c + 1) - (pTab ! p))) 0.0
+projectUy pTab uy = forIx @Grid2D $ \p@(IxPair (IxOrd r) (IxOrd c)) ->
+  select (r .< gridH - 1) ((uy ! p) - (atGrid pTab (r + 1) c - (pTab ! p))) 0.0
 
 -- | Iterative Jacobi Poisson solver (uses minimal 'TensorST' for dynamic @"JacobiPairs"@).
 jacobiSolve :: Expr Bool -> Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double)
@@ -208,7 +200,7 @@ jacobiSolve active divT pInit = runTensorST $ do
   p0 <- newMTab pInit
   p1 <- newMTab (forIx @Grid2D (const 0.0))
   whenST active $
-    forST_ @('IxDyn "JacobiPairs") $ \_ -> do
+    forST_ @(IxDyn "JacobiPairs") $ \_ -> do
       let step src dst = forST_ @Grid2D (\p -> writeMTab dst p (jacobiStep divT (liveMTab src) ! p))
       step p0 p1
       step p1 p0
@@ -230,24 +222,20 @@ projectVelocity active ux uy p0 =
 
 -- | Semi-Lagrangian backward MAC velocity advection.
 advectMacUx, advectMacUy :: Expr Double -> Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double)
-advectMacUx dt ux uy = forIx @Grid2D $ \p ->
-  let r = ixOrd (ixFst p)
-      c = ixOrd (ixSnd p)
-      c1 = minE (gridW - 1) (c + 1)
+advectMacUx dt ux uy = forIx @Grid2D $ \p@(IxPair (IxOrd r) (IxOrd c)) ->
+  let c1 = minE (gridW - 1) (c + 1)
       uyAtU = 0.25 * (macUyUp uy r c + macUyUp uy r c1 + macUyDown uy r c + macUyDown uy r c1)
       sampleUx ri js =
         let j = js - 1
-         in select (j .>= 0 .&& j .< gridW - 1) (ux ! ixPair (ixFromOrd (clampIx gridH ri)) (ixFromOrd (clampIx (gridW - 1) j))) 0.0
+         in select (j .>= 0 .&& j .< gridW - 1) (ux ! IxPair (IxOrd (clampIx gridH ri)) (IxOrd (clampIx (gridW - 1) j))) 0.0
       uAdv = bilinearWith (gridH - 1) gridW sampleUx (castT r - dt * uyAtU) (castT (c + 1) - dt * (ux ! p))
    in select (c .< gridW - 1) uAdv 0.0
-advectMacUy dt ux uy = forIx @Grid2D $ \p ->
-  let r = ixOrd (ixFst p)
-      c = ixOrd (ixSnd p)
-      r1 = minE (gridH - 1) (r + 1)
+advectMacUy dt ux uy = forIx @Grid2D $ \p@(IxPair (IxOrd r) (IxOrd c)) ->
+  let r1 = minE (gridH - 1) (r + 1)
       uxAtV = 0.25 * (macUxLeft ux r c + macUxRight ux r c + macUxLeft ux r1 c + macUxRight ux r1 c)
       sampleUy is ci =
         let i = is - 1
-         in select (i .>= 0 .&& i .< gridH - 1) (uy ! ixPair (ixFromOrd (clampIx (gridH - 1) i)) (ixFromOrd (clampIx gridW ci))) 0.0
+         in select (i .>= 0 .&& i .< gridH - 1) (uy ! IxPair (IxOrd (clampIx (gridH - 1) i)) (IxOrd (clampIx gridW ci))) 0.0
       vAdv = bilinearWith gridH (gridW - 1) sampleUy (castT (r + 1) - dt * (uy ! p)) (castT c - dt * uxAtV)
    in select (r .< gridH - 1) vAdv 0.0
 
@@ -260,20 +248,16 @@ vanLeerSlope a b =
    in select ok ((2.0 * ab) / select ok denom 1.0) 0.0
 
 vanLeerFluxX, vanLeerFluxY :: Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double)
-vanLeerFluxX ux dye = forIx @Grid2D $ \p ->
-  let r = ixOrd (ixFst p)
-      c = ixOrd (ixSnd p)
-      dL2 = atGrid dye r (c - 1)
+vanLeerFluxX ux dye = forIx @Grid2D $ \p@(IxPair (IxOrd r) (IxOrd c)) ->
+  let dL2 = atGrid dye r (c - 1)
       dL1 = dye ! p
       dR1 = atGrid dye r (c + 1)
       dR2 = atGrid dye r (c + 2)
       uF = ux ! p
       dFace = select (uF .>= 0.0) (dL1 + 0.5 * vanLeerSlope (dL1 - dL2) (dR1 - dL1)) (dR1 - 0.5 * vanLeerSlope (dR1 - dL1) (dR2 - dR1))
    in select (c .< gridW - 1) (uF * dFace) 0.0
-vanLeerFluxY uy dye = forIx @Grid2D $ \p ->
-  let r = ixOrd (ixFst p)
-      c = ixOrd (ixSnd p)
-      dT2 = atGrid dye (r - 1) c
+vanLeerFluxY uy dye = forIx @Grid2D $ \p@(IxPair (IxOrd r) (IxOrd c)) ->
+  let dT2 = atGrid dye (r - 1) c
       dT1 = dye ! p
       dB1 = atGrid dye (r + 1) c
       dB2 = atGrid dye (r + 2) c
@@ -282,20 +266,16 @@ vanLeerFluxY uy dye = forIx @Grid2D $ \p ->
    in select (r .< gridH - 1) (vF * dFace) 0.0
 
 fvUpdate :: Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double) -> Expr Double -> Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double)
-fvUpdate fx fy dtStep src = forIx @Grid2D $ \p ->
-  let r = ixOrd (ixFst p)
-      c = ixOrd (ixSnd p)
-      divF = (macUxRight fx r c - macUxLeft fx r c) + (macUyDown fy r c - macUyUp fy r c)
+fvUpdate fx fy dtStep src = forIx @Grid2D $ \p@(IxPair (IxOrd r) (IxOrd c)) ->
+  let divF = (macUxRight fx r c - macUxLeft fx r c) + (macUyDown fy r c - macUyUp fy r c)
    in (src ! p) - dtStep * divF
 
 -- | Conservative finite-volume SSP-RK2 dye advection with adaptive CFL substepping.
 advectDyeCFL :: Expr Double -> Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double)
 advectDyeCFL dt ux uy dyeInit =
   let maxOut =
-        maxIx @Grid2D $ \p ->
-          let r = ixOrd (ixFst p)
-              c = ixOrd (ixSnd p)
-              pos z = maxE 0.0 z
+        maxIx @Grid2D $ \(IxPair (IxOrd r) (IxOrd c)) ->
+          let pos z = maxE 0.0 z
            in pos (macUxRight ux r c) + pos (-macUxLeft ux r c) + pos (macUyDown uy r c) + pos (-macUyUp uy r c)
    in runTensorST $ do
         dye <- newMTab dyeInit
@@ -335,10 +315,8 @@ jetGaussians y x =
    in (g1, g2)
 
 initStateTensor :: Expr Double -> Tab FluidState (Expr Double)
-initStateTensor injectStepsD = forIx $ \ix ->
-  let ch = ixOrd (ixFst ix)
-      p = ixSnd ix
-      (g1, g2) = jetGaussians (castT (ixOrd (ixFst p))) (castT (ixOrd (ixSnd p)))
+initStateTensor injectStepsD = forIx $ \(IxTriple (IxOrd ch) (IxOrd r) (IxOrd c)) ->
+  let (g1, g2) = jetGaussians (castT r) (castT c)
       dye0 = select (injectStepsD .<= 0.0) (g1 + g2) 0.0
    in select (ch .== 2) dye0 0.0
 
@@ -349,9 +327,9 @@ fluidStepTensor ::
   Expr Double ->
   Expr Int64 ->
   Tab FluidState (Expr Double) ->
-  Tab ('IxSum FluidState ('IxFin 2)) (Expr Double)
+  Tab (IxSum FluidState (IxFin 2)) (Expr Double)
 fluidStepTensor dt forceMag injectStepsD stepIdx st =
-  let plane k = forIx @Grid2D (\p -> st ! ixPair (ixConst k) p)
+  let plane k = forIx @Grid2D (\p -> st ! IxPair (IxConst k) p)
       ux0 = plane 0
       uy0 = plane 1
       dye0 = plane 2
@@ -360,16 +338,16 @@ fluidStepTensor dt forceMag injectStepsD stepIdx st =
       fScale = forceMag * (castT gridW / 64.0)
 
       -- 1. Optional opposing jet forcing & dye injection + projection.
-      uxForced = forIx @Grid2D $ \p ->
-        let (g1, g2) = jetGaussians (castT (ixOrd (ixFst p))) (castT (ixOrd (ixSnd p)) + 0.5)
+      uxForced = forIx @Grid2D $ \p@(IxPair (IxOrd r) (IxOrd c)) ->
+        let (g1, g2) = jetGaussians (castT r) (castT c + 0.5)
             uNew = (ux0 ! p) + fScale * (g1 - g2)
-         in select isInj (select (ixOrd (ixSnd p) .< gridW - 1) uNew 0.0) (ux0 ! p)
-      uyForced = forIx @Grid2D $ \p ->
-        let (g1, g2) = jetGaussians (castT (ixOrd (ixFst p)) + 0.5) (castT (ixOrd (ixSnd p)))
+         in select isInj (select (c .< gridW - 1) uNew 0.0) (ux0 ! p)
+      uyForced = forIx @Grid2D $ \p@(IxPair (IxOrd r) (IxOrd c)) ->
+        let (g1, g2) = jetGaussians (castT r + 0.5) (castT c)
             vNew = (uy0 ! p) + 0.20 * fScale * (g1 - g2)
-         in select isInj (select (ixOrd (ixFst p) .< gridH - 1) vNew 0.0) (uy0 ! p)
-      dye1 = forIx @Grid2D $ \p ->
-        let (g1, g2) = jetGaussians (castT (ixOrd (ixFst p))) (castT (ixOrd (ixSnd p)))
+         in select isInj (select (r .< gridH - 1) vNew 0.0) (uy0 ! p)
+      dye1 = forIx @Grid2D $ \p@(IxPair (IxOrd r) (IxOrd c)) ->
+        let (g1, g2) = jetGaussians (castT r) (castT c)
          in select isInj ((dye0 ! p) + 0.14 * (g1 + g2)) (dye0 ! p)
       (ux1, uy1, p1, _) = projectVelocity isInj uxForced uyForced p0
 
@@ -384,28 +362,26 @@ fluidStepTensor dt forceMag injectStepsD stepIdx st =
       nCells = castT (gridH * gridW)
       preRmsDiv = sqrt (sumIx @Grid2D (\p -> let d = preDiv ! p in d * d) / nCells)
       dyeMass = sumIx @Grid2D (\p -> dye2 ! p)
-      nextSt = forIx @FluidState $ \ix ->
-        tabFromList @('IxFin 4) [ux2 ! ixSnd ix, uy2 ! ixSnd ix, dye2 ! ixSnd ix, p2 ! ixSnd ix] ! ixFst ix
-      diags = tabFromList @('IxFin 2) [preRmsDiv, dyeMass]
+      nextSt = forIx @FluidState $ \(IxPair ch p) ->
+        tabFromList @(IxFin 4) [ux2 ! p, uy2 ! p, dye2 ! p, p2 ! p] ! ch
+      diags = tabFromList @(IxFin 2) [preRmsDiv, dyeMass]
    in forIx (\ix -> ixCase ix (nextSt !) (diags !))
 
 -- | Compute cell-centered velocities, vorticity, and post-projection RMS divergence.
 fluidFinalizeTensor :: Tab FluidState (Expr Double) -> Tab FluidFinalOut (Expr Double)
 fluidFinalizeTensor st =
-  let ux = forIx @Grid2D (\p -> st ! ixPair (ixConst 0) p)
-      uy = forIx @Grid2D (\p -> st ! ixPair (ixConst 1) p)
-      uxC = forIx @Grid2D (\p -> 0.5 * (macUxRight ux (ixOrd (ixFst p)) (ixOrd (ixSnd p)) + macUxLeft ux (ixOrd (ixFst p)) (ixOrd (ixSnd p))))
-      uyC = forIx @Grid2D (\p -> 0.5 * (macUyDown uy (ixOrd (ixFst p)) (ixOrd (ixSnd p)) + macUyUp uy (ixOrd (ixFst p)) (ixOrd (ixSnd p))))
-      vort = forIx @Grid2D $ \p ->
-        let r = ixOrd (ixFst p)
-            c = ixOrd (ixSnd p)
-         in 0.5 * (atGrid uyC r (c + 1) - atGrid uyC r (c - 1)) - 0.5 * (atGrid uxC (r + 1) c - atGrid uxC (r - 1) c)
+  let ux = forIx @Grid2D (\p -> st ! IxPair (IxConst 0) p)
+      uy = forIx @Grid2D (\p -> st ! IxPair (IxConst 1) p)
+      uxC = forIx @Grid2D (\(IxPair (IxOrd r) (IxOrd c)) -> 0.5 * (macUxRight ux r c + macUxLeft ux r c))
+      uyC = forIx @Grid2D (\(IxPair (IxOrd r) (IxOrd c)) -> 0.5 * (macUyDown uy r c + macUyUp uy r c))
+      vort = forIx @Grid2D $ \(IxPair (IxOrd r) (IxOrd c)) ->
+        0.5 * (atGrid uyC r (c + 1) - atGrid uyC r (c - 1)) - 0.5 * (atGrid uxC (r + 1) c - atGrid uxC (r - 1) c)
       postDiv = macDivergence ux uy
       postRms = sqrt (sumIx @Grid2D (\p -> let d = postDiv ! p in d * d) / castT (gridH * gridW))
    in forIx $ \ix ->
         ixCase
           ix
-          (\cp -> tabFromList @('IxFin 3) [uxC ! ixSnd cp, uyC ! ixSnd cp, vort ! ixSnd cp] ! ixFst cp)
+          (\(IxPair ch p) -> tabFromList @(IxFin 3) [uxC ! p, uyC ! p, vort ! p] ! ch)
           (const postRms)
 
 --------------------------------------------------------------------------------
@@ -425,12 +401,12 @@ runFluidSim opts cfg = do
 
   initSt <- runTensorWith opts bCfg dEnv initStateTensor injD
   (finalSt, diags) <-
-    runIterateWithCtx @('IxFin 3) @FluidState @('IxFin 2)
+    runIterateWithCtx @(IxFin 3) @FluidState @(IxFin 2)
       opts
       bCfg
       dEnv
       (fcSteps cfg)
-      (\t ctx st -> fluidStepTensor (ctx ! ixConst 0) (ctx ! ixConst 1) (ctx ! ixConst 2) t st)
+      (\t ctx st -> fluidStepTensor (ctx ! IxConst 0) (ctx ! IxConst 1) (ctx ! IxConst 2) t st)
       (VS.fromList [fcDt cfg, fcForceMag cfg, injD])
       initSt
   finOut <- runTensorWith opts bCfg dEnv fluidFinalizeTensor finalSt

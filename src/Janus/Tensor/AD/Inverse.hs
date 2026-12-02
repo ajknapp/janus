@@ -94,12 +94,10 @@ import Janus.Tensor.AD.Types
   )
 import Janus.Tensor.Algebra (AddOp, SomeMonoid (..), TensorMonoid, TensorScalar)
 import Janus.Tensor.DSL
-  ( forIx,
+  ( IxExpr (IxConst, IxOrd, IxPair),
+    forIx,
     inputTab,
-    ixConst,
-    ixFromOrd,
     ixOrd,
-    ixPair,
     select,
     sumIx,
     transposeTab,
@@ -136,7 +134,8 @@ import Janus.Tensor.IR
     unExpr,
   )
 import Janus.Tensor.Index
-  ( IxKind (..),
+  ( IxFin,
+    IxKind (..),
     IxMorph (..),
     IxSet (..),
     SIx (..),
@@ -244,7 +243,7 @@ tryBlockInverse isTranspose targetNm node u = go node u
                 diffTab = forIx @j $ \ix ->
                   let o = ixOrd ix
                       isFirst = o .== 0
-                      prevIx = ixFromOrd @j (select isFirst 0 (o - 1))
+                      prevIx = IxOrd @j (select isFirst 0 (o - 1))
                    in select isFirst (uTab ! ix) ((uTab ! ix) - (uTab ! prevIx))
                 nextU = buildNode (materialize diffTab)
              in go inner nextU
@@ -259,7 +258,7 @@ tryBlockInverse isTranspose targetNm node u = go node u
                       else
                         -- Compute exact pointwise derivative df/dz via jvpNode with unit tangent on inner!
                         let innerNm = "__ad_inv_blk"
-                            bodyWithStub = replaceNodeInExpr (rawNodeDigest inner) (mkFor sh v (mkIndex (buildNode (materialize (inputTab @j @a innerNm))) (IxVar v sh))) body
+                            bodyWithStub = replaceNodeInExpr (rawNodeDigest inner) (mkFor sh v (mkIndex (buildNode (materialize (inputTab @j @a innerNm))) (RIxVar v sh))) body
                             stubNode = mkFor sh v bodyWithStub
                             (_, dfNode0) = jvpNode (Map.singleton innerNm (RawNodeDyn sh (mkFor sh 0 (mkLit 1)))) stubNode
                             dfNode = substInputNode (Map.singleton innerNm (RawNodeDyn sh inner)) dfNode0
@@ -309,7 +308,7 @@ tryBlockForwardInverse targetNm root uIn = go root
                 diffTab = forIx @j $ \ix ->
                   let o = ixOrd ix
                       isLast = o .== (nE - 1)
-                      nextIx = ixFromOrd @j (select isLast 0 (o + 1))
+                      nextIx = IxOrd @j (select isLast 0 (o + 1))
                    in select isLast (wTab ! ix) ((wTab ! ix) - (wTab ! nextIx))
             pure (buildNode (materialize diffTab))
       NFor _ sh v body ->
@@ -321,7 +320,7 @@ tryBlockForwardInverse targetNm root uIn = go root
                   then pure wInner
                   else
                     let innerNm = "__ad_inv_fblk"
-                        bodyWithStub = replaceNodeInExpr (rawNodeDigest inner) (mkFor sh v (mkIndex (buildNode (materialize (inputTab @j @a innerNm))) (IxVar v sh))) body
+                        bodyWithStub = replaceNodeInExpr (rawNodeDigest inner) (mkFor sh v (mkIndex (buildNode (materialize (inputTab @j @a innerNm))) (RIxVar v sh))) body
                         stubNode = mkFor sh v bodyWithStub
                         (_, dfNode0) = jvpNode (Map.singleton innerNm (RawNodeDyn sh (mkFor sh 0 (mkLit 1)))) stubNode
                         dfNode = substInputNode (Map.singleton innerNm (RawNodeDyn sh inner)) dfNode0
@@ -391,7 +390,7 @@ findSinglePointwiseInner targetNm v sh body =
             case (eqT @a @b, eqSIx sh (rawNodeShape n)) of
               (Just Refl, Just Refl) ->
                 case ix of
-                  IxVar v' _ | v' == v -> [(n, True)]
+                  RIxVar v' _ | v' == v -> [(n, True)]
                   _ -> [(n, False)]
               _ -> [(zeroRawNode sh, False)]
         | otherwise -> []
@@ -472,7 +471,7 @@ tryBuildSparseSSATrace n targetNm rootNode =
   let inSlots = [0 .. n - 1]
       initSt = TraceState {tsNextSlot = n, tsCache = Map.empty, tsRevDefs = []}
       -- Try tracing each output element k in [0..n-1]
-      res = evalTrace initSt [mkIndex rootNode (IxConst k (six @i)) | k <- [0 .. n - 1]]
+      res = evalTrace initSt [mkIndex rootNode (RIxConst k (six @i)) | k <- [0 .. n - 1]]
    in case res of
         Nothing -> Nothing
         Just (outSlots, finalSt) ->
@@ -538,7 +537,7 @@ tryBuildSparseSSATrace n targetNm rootNode =
       NFor _ sh v body ->
         case evalConstIx ix of
           Just k ->
-            let bodyAtK = substConstIx v (IxConst k sh) body
+            let bodyAtK = substConstIx v (RIxConst k sh) body
              in traceExpr st bodyAtK
           Nothing -> Nothing
       NAnnotate _ _ inner -> traceIndex st inner ix
@@ -557,26 +556,26 @@ tryBuildSparseSSATrace n targetNm rootNode =
 
     evalConstIx :: IxExpr j -> Maybe Int
     evalConstIx = \case
-      IxConst k _ -> Just k
-      IxPair a b -> do
+      RIxConst k _ -> Just k
+      RIxPair a b -> do
         oa <- evalConstIx a
         ob <- evalConstIx b
         sb <- sixStaticSize (ixExprShape b)
         pure (oa * sb + ob)
-      IxFst p -> do
+      RIxFst p -> do
         op <- evalConstIx p
         case ixExprShape p of
           SIxProd _ sb -> do
             nb <- sixStaticSize sb
             pure (op `quot` nb)
-      IxSnd p -> do
+      RIxSnd p -> do
         op <- evalConstIx p
         case ixExprShape p of
           SIxProd _ sb -> do
             nb <- sixStaticSize sb
             pure (op `rem` nb)
-      IxTagE _ a -> evalConstIx a
-      IxUntagE a -> evalConstIx a
+      RIxTag _ a -> evalConstIx a
+      RIxUntag a -> evalConstIx a
       _ -> Nothing
 
     substConstIx :: Int -> IxExpr j -> RawExpr a -> RawExpr a
@@ -666,14 +665,14 @@ compilePreimageInverseST pivotEps _n totalSlots maxD inSlots outSlots steps vTab
                 withIxSetW dSh $
                   runTensorST $ do
                     -- p[w]: particular solution vector
-                    pTab <- newMTab (forIx @('IxFin wNat) (\_ -> 0 :: Expr a))
+                    pTab <- newMTab (forIx @(IxFin wNat) (\_ -> 0 :: Expr a))
                     -- nMat[w, d]: null-space basis columns N
-                    nMat <- newMTab (forIx @('IxProd ('IxFin wNat) ('IxFin dNat)) (\_ -> 0 :: Expr a))
+                    nMat <- newMTab (forIx @(IxProd (IxFin wNat) (IxFin dNat)) (\_ -> 0 :: Expr a))
                     -- colActive[d]: 1.0 if column c is currently active, 0.0 if free
-                    colAct <- newMTab (forIx @('IxFin dNat) (\_ -> 0 :: Expr a))
+                    colAct <- newMTab (forIx @(IxFin dNat) (\_ -> 0 :: Expr a))
                     -- Initialize p[outSlots[k]] = v[k]
                     mapM_
-                      (\(k, oSlot) -> writeMTab pTab (ixConst oSlot) (vTab ! ixConst k))
+                      (\(k, oSlot) -> writeMTab pTab (IxConst oSlot) (vTab ! IxConst k))
                       (zip [0 :: Int ..] outSlots)
                     -- Execute steps in REVERSE order (Reverse-Inverse Accumulation!)
                     mapM_ (execStepRev pTab nMat colAct) (reverse steps)
@@ -681,8 +680,8 @@ compilePreimageInverseST pivotEps _n totalSlots maxD inSlots outSlots steps vTab
                     outM <- newMTab (forIx @i (\_ -> 0 :: Expr a))
                     mapM_
                       ( \(k, iSlot) -> do
-                          val <- readMTab pTab (ixConst iSlot)
-                          writeMTab outM (ixConst k) val
+                          val <- readMTab pTab (IxConst iSlot)
+                          writeMTab outM (IxConst k) val
                       )
                       (zip [0 :: Int ..] inSlots)
                     freezeMTab outM
@@ -699,7 +698,7 @@ compilePreimageInverseST pivotEps _n totalSlots maxD inSlots outSlots steps vTab
       forall w d s.
       (IxSet w, IxSet d) =>
       MTab s w a ->
-      MTab s ('IxProd w d) a ->
+      MTab s (IxProd w d) a ->
       MTab s d a ->
       ElemStep a ->
       TensorST s ()
@@ -708,60 +707,60 @@ compilePreimageInverseST pivotEps _n totalSlots maxD inSlots outSlots steps vTab
         -- Division-free inverse of unit-diagonal shear:
         --   p[k]    -= sum_j w_j * p[j]
         --   N[k, c] -= sum_j w_j * N[j, c]
-        pk0 <- readMTab pTab (ixConst k)
+        pk0 <- readMTab pTab (IxConst k)
         dpRef <- newTRef pk0
         mapM_
           ( \(j, wj) -> do
-              pj <- readMTab pTab (ixConst j)
+              pj <- readMTab pTab (IxConst j)
               cur <- readTRef dpRef
               writeTRef dpRef (cur - wj * pj)
           )
           terms
         dpFin <- readTRef dpRef
-        writeMTab pTab (ixConst k) dpFin
+        writeMTab pTab (IxConst k) dpFin
         forST_ @d $ \cIx -> do
           act <- readMTab colAct cIx
           whenST (act .> 0.5) $ do
-            nkc0 <- readMTab nMat (ixPair (ixConst k) cIx)
+            nkc0 <- readMTab nMat (IxPair (IxConst k) cIx)
             dnRef <- newTRef nkc0
             mapM_
               ( \(j, wj) -> do
-                  njc <- readMTab nMat (ixPair (ixConst j) cIx)
+                  njc <- readMTab nMat (IxPair (IxConst j) cIx)
                   cur <- readTRef dnRef
                   writeTRef dnRef (cur - wj * njc)
               )
               terms
             dnFin <- readTRef dnRef
-            writeMTab nMat (ixPair (ixConst k) cIx) dnFin
+            writeMTab nMat (IxPair (IxConst k) cIx) dnFin
       StepInPlace k gk terms -> do
         -- Sparsity-invariant rank-1 elemental inverse:
         --   p[k]    = (p[k] - sum_j g_j * p[j]) / g_k
         --   N[k, c] = (N[k, c] - sum_j g_j * N[j, c]) / g_k
-        pk0 <- readMTab pTab (ixConst k)
+        pk0 <- readMTab pTab (IxConst k)
         dpRef <- newTRef pk0
         mapM_
           ( \(j, gj) -> do
-              pj <- readMTab pTab (ixConst j)
+              pj <- readMTab pTab (IxConst j)
               cur <- readTRef dpRef
               writeTRef dpRef (cur - gj * pj)
           )
           terms
         dpFin <- readTRef dpRef
-        writeMTab pTab (ixConst k) (dpFin / gk)
+        writeMTab pTab (IxConst k) (dpFin / gk)
         forST_ @d $ \cIx -> do
           act <- readMTab colAct cIx
           whenST (act .> 0.5) $ do
-            nkc0 <- readMTab nMat (ixPair (ixConst k) cIx)
+            nkc0 <- readMTab nMat (IxPair (IxConst k) cIx)
             dnRef <- newTRef nkc0
             mapM_
               ( \(j, gj) -> do
-                  njc <- readMTab nMat (ixPair (ixConst j) cIx)
+                  njc <- readMTab nMat (IxPair (IxConst j) cIx)
                   cur <- readTRef dnRef
                   writeTRef dnRef (cur - gj * njc)
               )
               terms
             dnFin <- readTRef dnRef
-            writeMTab nMat (ixPair (ixConst k) cIx) (dnFin / gk)
+            writeMTab nMat (IxPair (IxConst k) cIx) (dnFin / gk)
       StepDrop deadSlot -> do
         -- Moving backward through a drop: introduce one free parameter alpha_c
         -- in the first inactive column c of N with N[deadSlot, c] = 1!
@@ -774,20 +773,20 @@ compilePreimageInverseST pivotEps _n totalSlots maxD inSlots outSlots steps vTab
             writeTRef foundRef 1
             writeTRef freeColRef (ixOrd cIx)
         cOrd <- readTRef freeColRef
-        let cIx = ixFromOrd @d cOrd
+        let cIx = IxOrd @d cOrd
         writeMTab colAct cIx 1
-        writeMTab pTab (ixConst deadSlot) 0
+        writeMTab pTab (IxConst deadSlot) 0
         forST_ @w $ \wIx ->
-          writeMTab nMat (ixPair wIx cIx) (select (ixOrd wIx .== fromIntegral deadSlot) 1 0)
+          writeMTab nMat (IxPair wIx cIx) (select (ixOrd wIx .== fromIntegral deadSlot) 1 0)
       StepCreate newSlot terms -> do
         -- Moving backward through a creation v[newSlot] = sum_j g_j v[j]:
         -- Constraint: (p[new] - sum g_j p[j]) + sum_c (N[new,c] - sum g_j N[j,c]) alpha_c = 0.
         -- Perform partial-pivoted rank-1 Schur-complement elimination of pivot column q!
-        pNew <- readMTab pTab (ixConst newSlot)
+        pNew <- readMTab pTab (IxConst newSlot)
         rpRef <- newTRef pNew
         mapM_
           ( \(j, gj) -> do
-              pj <- readMTab pTab (ixConst j)
+              pj <- readMTab pTab (IxConst j)
               cur <- readTRef rpRef
               writeTRef rpRef (cur - gj * pj)
           )
@@ -800,11 +799,11 @@ compilePreimageInverseST pivotEps _n totalSlots maxD inSlots outSlots steps vTab
         forST_ @d $ \cIx -> do
           act <- readMTab colAct cIx
           whenST (act .> 0.5) $ do
-            nNewC <- readMTab nMat (ixPair (ixConst newSlot) cIx)
+            nNewC <- readMTab nMat (IxPair (IxConst newSlot) cIx)
             rcRef <- newTRef nNewC
             mapM_
               ( \(j, gj) -> do
-                  njc <- readMTab nMat (ixPair (ixConst j) cIx)
+                  njc <- readMTab nMat (IxPair (IxConst j) cIx)
                   cur <- readTRef rcRef
                   writeTRef rcRef (cur - gj * njc)
               )
@@ -818,11 +817,11 @@ compilePreimageInverseST pivotEps _n totalSlots maxD inSlots outSlots steps vTab
         bestA <- readTRef bestAbsRef
         whenST (bestA .> realToFrac pivotEps) $ do
           qOrd <- readTRef bestColRef
-          let qIx = ixFromOrd @d qOrd
+          let qIx = IxOrd @d qOrd
           rq <- readMTab rRow qIx
           -- Eliminate alpha_q from every row wIx of pTab and every active column cIx /= qIx of nMat!
           forST_ @w $ \wIx -> do
-            nwq <- readMTab nMat (ixPair wIx qIx)
+            nwq <- readMTab nMat (IxPair wIx qIx)
             let ratio = nwq / rq
             pw <- readMTab pTab wIx
             writeMTab pTab wIx (pw - ratio * rp)
@@ -830,8 +829,8 @@ compilePreimageInverseST pivotEps _n totalSlots maxD inSlots outSlots steps vTab
               act <- readMTab colAct cIx
               whenST (act .> 0.5) $ do
                 rc <- readMTab rRow cIx
-                nwc <- readMTab nMat (ixPair wIx cIx)
-                writeMTab nMat (ixPair wIx cIx) (select (ixOrd cIx .== qOrd) 0 (nwc - ratio * rc))
+                nwc <- readMTab nMat (IxPair wIx cIx)
+                writeMTab nMat (IxPair wIx cIx) (select (ixOrd cIx .== qOrd) 0 (nwc - ratio * rc))
           writeMTab colAct qIx 0
 
 --------------------------------------------------------------------------------
@@ -859,7 +858,7 @@ solveLinearizedST isTranspose pivotEps f x vTab =
   --   If isTranspose == False: A[r, c] = J[r, c]
   --   If isTranspose == True:  A[r, c] = J[c, r]
   let jac0 = jacobianFwd f x
-      jacMat :: Tab ('IxProd i i) (Expr a)
+      jacMat :: Tab (IxProd i i) (Expr a)
       jacMat = if isTranspose then transposeTab jac0 else jac0
    in runTensorST $ do
         aMat <- newMTab jacMat
@@ -872,35 +871,35 @@ solveLinearizedST isTranspose pivotEps f x vTab =
           pivAbsRef <- newTRef (0 :: Expr a)
           forST_ @i $ \rIx -> do
             whenST (ixOrd rIx .> (kOrd - 1)) $ do
-              val <- readMTab aMat (ixPair rIx kIx)
+              val <- readMTab aMat (IxPair rIx kIx)
               curMax <- readTRef pivAbsRef
               whenST (abs val .> curMax) $ do
                 writeTRef pivAbsRef (abs val)
                 writeTRef pivRowRef (ixOrd rIx)
           pOrd <- readTRef pivRowRef
-          let pIx = ixFromOrd @i pOrd
+          let pIx = IxOrd @i pOrd
           -- Swap row k and row p in A and rhs
           forST_ @i $ \cIx -> do
-            vk <- readMTab aMat (ixPair kIx cIx)
-            vp <- readMTab aMat (ixPair pIx cIx)
-            writeMTab aMat (ixPair kIx cIx) vp
-            writeMTab aMat (ixPair pIx cIx) vk
+            vk <- readMTab aMat (IxPair kIx cIx)
+            vp <- readMTab aMat (IxPair pIx cIx)
+            writeMTab aMat (IxPair kIx cIx) vp
+            writeMTab aMat (IxPair pIx cIx) vk
           bk <- readMTab rhs kIx
           bp <- readMTab rhs pIx
           writeMTab rhs kIx bp
           writeMTab rhs pIx bk
           -- Eliminate below pivot
-          pivVal <- readMTab aMat (ixPair kIx kIx)
+          pivVal <- readMTab aMat (IxPair kIx kIx)
           whenST (abs pivVal .> realToFrac pivotEps) $
             forST_ @i $ \rIx ->
               whenST (ixOrd rIx .> kOrd) $ do
-                ark <- readMTab aMat (ixPair rIx kIx)
+                ark <- readMTab aMat (IxPair rIx kIx)
                 let factor = ark / pivVal
                 forST_ @i $ \cIx ->
                   whenST (ixOrd cIx .> (kOrd - 1)) $ do
-                    akc <- readMTab aMat (ixPair kIx cIx)
-                    arc <- readMTab aMat (ixPair rIx cIx)
-                    writeMTab aMat (ixPair rIx cIx) (arc - factor * akc)
+                    akc <- readMTab aMat (IxPair kIx cIx)
+                    arc <- readMTab aMat (IxPair rIx cIx)
+                    writeMTab aMat (IxPair rIx cIx) (arc - factor * akc)
                 br <- readMTab rhs rIx
                 bkNow <- readMTab rhs kIx
                 writeMTab rhs rIx (br - factor * bkNow)
@@ -909,17 +908,17 @@ solveLinearizedST isTranspose pivotEps f x vTab =
         let nE = ExprConst (mkShapeSize (six @i))
         forST_ @i $ \stepIx -> do
           let rOrd = (nE - 1) - ixOrd stepIx
-              rIx = ixFromOrd @i rOrd
+              rIx = IxOrd @i rOrd
           bVal <- readMTab rhs rIx
           accRef <- newTRef bVal
           forST_ @i $ \cIx ->
             whenST (ixOrd cIx .> rOrd) $ do
-              arc <- readMTab aMat (ixPair rIx cIx)
+              arc <- readMTab aMat (IxPair rIx cIx)
               xc <- readMTab outM cIx
               cur <- readTRef accRef
               writeTRef accRef (cur - arc * xc)
           num <- readTRef accRef
-          diag <- readMTab aMat (ixPair rIx rIx)
+          diag <- readMTab aMat (IxPair rIx rIx)
           writeMTab outM rIx (select (abs diag .> realToFrac pivotEps) (num / diag) 0)
         freezeMTab outM
 
@@ -1101,8 +1100,8 @@ ihvpCG nIters damping f x vTab =
          in rawNodeToTab raw
       shareScalar :: Expr a -> Expr a
       shareScalar e =
-        let raw = buildNode (materialize (forIx @'IxUnit (\_ -> e)))
-         in rawNodeToTab raw ! ixConst 0
+        let raw = buildNode (materialize (forIx @IxUnit (\_ -> e)))
+         in rawNodeToTab raw ! IxConst 0
       dampingS = shareScalar damping
       hvpFn :: Tab i (Expr a) -> Tab i (Expr a)
       hvpFn pTab =

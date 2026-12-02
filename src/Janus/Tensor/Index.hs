@@ -13,7 +13,9 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE StandaloneDeriving #-}
 {-# LANGUAGE TypeApplications #-}
+{-# LANGUAGE TypeData #-}
 {-# LANGUAGE TypeFamilies #-}
+{-# LANGUAGE TypeFamilyDependencies #-}
 {-# LANGUAGE TypeOperators #-}
 {-# LANGUAGE UndecidableInstances #-}
 
@@ -26,7 +28,11 @@
 -- runtime 'DimEnv'.
 module Janus.Tensor.Index
   ( -- * Index Set Kinds & Singletons
+    Dim (..),
     IxKind (..),
+    IxFin,
+    IxDyn,
+    DimsToIx,
     DimSpec (..),
     DimEnv,
     emptyDimEnv,
@@ -119,15 +125,34 @@ import Janus.Typed (JanusTyped)
 -- 1. Index Set Kinds, Dimensions, & Singletons
 --------------------------------------------------------------------------------
 
--- | Type-level descriptor for finite algebraic index sets.
-data IxKind
+-- | Single tensor axis bound: statically known 'Nat' or dynamically bound
+-- 'Symbol' resolved via 'DimEnv'.
+type data Dim
+  = Sta Nat
+  | Dyn Symbol
+
+-- | Type-level descriptor for finite algebraic index sets (type-only
+-- constructors via @TypeData@, keeping value/pattern namespaces clean for
+-- 'Janus.Tensor.DSL' pattern synonyms).
+type data IxKind
   = IxUnit
-  | IxFin Nat
-  | IxDyn Symbol
+  | IxDim Dim
   | IxProd IxKind IxKind
   | IxSum IxKind IxKind
   | IxTagged Symbol IxKind
-  deriving stock (Typeable)
+
+-- | Static finite axis @0 .. n-1@ (convenience alias for @IxDim (Sta n)@).
+type IxFin (n :: Nat) = IxDim (Sta n)
+
+-- | Dynamic branded axis @0 .. dim(s)-1@ (convenience alias for @IxDim (Dyn s)@).
+type IxDyn (s :: Symbol) = IxDim (Dyn s)
+
+-- | Injective mapping from an N-dimensional axis list @[Dim]@ to its canonical
+-- right-nested 'IxKind' (zero trailing 'IxUnit', matching 'VectorTab'..'Tensor9Tab').
+type family DimsToIx (ds :: [Dim]) = (r :: IxKind) | r -> ds where
+  DimsToIx '[] = IxUnit
+  DimsToIx '[d] = IxDim d
+  DimsToIx (d ': d2 ': ds) = IxProd (IxDim d) (DimsToIx (d2 ': ds))
 
 -- | Dimension specification for flat shape reporting and contraction planning.
 data DimSpec
@@ -152,12 +177,12 @@ lookupDim name env =
 
 -- | Singleton witness carrying the structure and cardinality of an 'IxKind'.
 data SIx (i :: IxKind) where
-  SIxUnit :: SIx 'IxUnit
-  SIxFin :: (KnownNat n) => !(Proxy n) -> SIx ('IxFin n)
-  SIxDyn :: (KnownSymbol s) => !(Proxy s) -> SIx ('IxDyn s)
-  SIxProd :: !(SIx i) -> !(SIx j) -> SIx ('IxProd i j)
-  SIxSum :: !(SIx i) -> !(SIx j) -> SIx ('IxSum i j)
-  SIxTagged :: (KnownSymbol s) => !(Proxy s) -> !(SIx i) -> SIx ('IxTagged s i)
+  SIxUnit :: SIx IxUnit
+  SIxFin :: (KnownNat n) => !(Proxy n) -> SIx (IxDim (Sta n))
+  SIxDyn :: (KnownSymbol s) => !(Proxy s) -> SIx (IxDim (Dyn s))
+  SIxProd :: !(SIx i) -> !(SIx j) -> SIx (IxProd i j)
+  SIxSum :: !(SIx i) -> !(SIx j) -> SIx (IxSum i j)
+  SIxTagged :: (KnownSymbol s) => !(Proxy s) -> !(SIx i) -> SIx (IxTagged s i)
 
 data SomeSIx where
   SomeSIx :: !(SIx i) -> SomeSIx
@@ -178,22 +203,22 @@ instance Show SomeSIx where
 class (Typeable i) => IxSet (i :: IxKind) where
   six :: SIx i
 
-instance IxSet 'IxUnit where
+instance IxSet IxUnit where
   six = SIxUnit
 
-instance (KnownNat n) => IxSet ('IxFin n) where
+instance (KnownNat n) => IxSet (IxDim (Sta n)) where
   six = SIxFin (Proxy @n)
 
-instance (KnownSymbol s) => IxSet ('IxDyn s) where
+instance (KnownSymbol s) => IxSet (IxDim (Dyn s)) where
   six = SIxDyn (Proxy @s)
 
-instance (IxSet i, IxSet j) => IxSet ('IxProd i j) where
+instance (IxSet i, IxSet j) => IxSet (IxProd i j) where
   six = SIxProd six six
 
-instance (IxSet i, IxSet j) => IxSet ('IxSum i j) where
+instance (IxSet i, IxSet j) => IxSet (IxSum i j) where
   six = SIxSum six six
 
-instance (KnownSymbol s, IxSet i) => IxSet ('IxTagged s i) where
+instance (KnownSymbol s, IxSet i) => IxSet (IxTagged s i) where
   six = SIxTagged (Proxy @s) six
 
 -- | Compile-time cardinality when all dimensions in @i@ are static.
@@ -278,20 +303,20 @@ sixDigest = SHA256.hashlazy . BSB.toLazyByteString . sixBuilder
 -- pure coalesced views with zero copies and zero atomics.
 data IxIso (i :: IxKind) (j :: IxKind) where
   IsoRefl :: !(SIx i) -> IxIso i i
-  IsoSwap :: !(SIx i) -> !(SIx j) -> IxIso ('IxProd i j) ('IxProd j i)
-  IsoAssocL :: !(SIx i) -> !(SIx j) -> !(SIx k) -> IxIso ('IxProd i ('IxProd j k)) ('IxProd ('IxProd i j) k)
-  IsoAssocR :: !(SIx i) -> !(SIx j) -> !(SIx k) -> IxIso ('IxProd ('IxProd i j) k) ('IxProd i ('IxProd j k))
-  IsoUnitL :: !(SIx i) -> IxIso ('IxProd 'IxUnit i) i
-  IsoUnitLInv :: !(SIx i) -> IxIso i ('IxProd 'IxUnit i)
-  IsoUnitR :: !(SIx i) -> IxIso ('IxProd i 'IxUnit) i
-  IsoUnitRInv :: !(SIx i) -> IxIso i ('IxProd i 'IxUnit)
+  IsoSwap :: !(SIx i) -> !(SIx j) -> IxIso (IxProd i j) (IxProd j i)
+  IsoAssocL :: !(SIx i) -> !(SIx j) -> !(SIx k) -> IxIso (IxProd i (IxProd j k)) (IxProd (IxProd i j) k)
+  IsoAssocR :: !(SIx i) -> !(SIx j) -> !(SIx k) -> IxIso (IxProd (IxProd i j) k) (IxProd i (IxProd j k))
+  IsoUnitL :: !(SIx i) -> IxIso (IxProd IxUnit i) i
+  IsoUnitLInv :: !(SIx i) -> IxIso i (IxProd IxUnit i)
+  IsoUnitR :: !(SIx i) -> IxIso (IxProd i IxUnit) i
+  IsoUnitRInv :: !(SIx i) -> IxIso i (IxProd i IxUnit)
   IsoRev :: !(SIx i) -> IxIso i i
   IsoShift :: !(SIx i) -> !Int -> IxIso i i
   IsoReshape :: !(SIx i) -> !(SIx j) -> IxIso i j
-  IsoTag :: (KnownSymbol s) => !(Proxy s) -> !(SIx i) -> IxIso i ('IxTagged s i)
-  IsoUntag :: (KnownSymbol s) => !(Proxy s) -> !(SIx i) -> IxIso ('IxTagged s i) i
-  IsoProd :: !(IxIso i1 j1) -> !(IxIso i2 j2) -> IxIso ('IxProd i1 i2) ('IxProd j1 j2)
-  IsoSum :: !(IxIso i1 j1) -> !(IxIso i2 j2) -> IxIso ('IxSum i1 i2) ('IxSum j1 j2)
+  IsoTag :: (KnownSymbol s) => !(Proxy s) -> !(SIx i) -> IxIso i (IxTagged s i)
+  IsoUntag :: (KnownSymbol s) => !(Proxy s) -> !(SIx i) -> IxIso (IxTagged s i) i
+  IsoProd :: !(IxIso i1 j1) -> !(IxIso i2 j2) -> IxIso (IxProd i1 i2) (IxProd j1 j2)
+  IsoSum :: !(IxIso i1 j1) -> !(IxIso i2 j2) -> IxIso (IxSum i1 i2) (IxSum j1 j2)
   IsoComp :: !(IxIso j k) -> !(IxIso i j) -> IxIso i k
 
 isoSrc :: IxIso i j -> SIx i
@@ -355,13 +380,13 @@ invIso = \case
 ixId :: (IxSet i) => IxIso i i
 ixId = IsoRefl six
 
-ixSwap :: (IxSet i, IxSet j) => IxIso ('IxProd i j) ('IxProd j i)
+ixSwap :: (IxSet i, IxSet j) => IxIso (IxProd i j) (IxProd j i)
 ixSwap = IsoSwap six six
 
-ixAssocL :: (IxSet i, IxSet j, IxSet k) => IxIso ('IxProd i ('IxProd j k)) ('IxProd ('IxProd i j) k)
+ixAssocL :: (IxSet i, IxSet j, IxSet k) => IxIso (IxProd i (IxProd j k)) (IxProd (IxProd i j) k)
 ixAssocL = IsoAssocL six six six
 
-ixAssocR :: (IxSet i, IxSet j, IxSet k) => IxIso ('IxProd ('IxProd i j) k) ('IxProd i ('IxProd j k))
+ixAssocR :: (IxSet i, IxSet j, IxSet k) => IxIso (IxProd (IxProd i j) k) (IxProd i (IxProd j k))
 ixAssocR = IsoAssocR six six six
 
 ixRev :: (IxSet i) => IxIso i i
@@ -391,10 +416,10 @@ ixReshape =
                   <> ")"
         _ -> IsoReshape sa sb
 
-ixTag :: forall s i. (KnownSymbol s, IxSet i) => IxIso i ('IxTagged s i)
+ixTag :: forall s i. (KnownSymbol s, IxSet i) => IxIso i (IxTagged s i)
 ixTag = IsoTag (Proxy @s) six
 
-ixUntag :: forall s i. (KnownSymbol s, IxSet i) => IxIso ('IxTagged s i) i
+ixUntag :: forall s i. (KnownSymbol s, IxSet i) => IxIso (IxTagged s i) i
 ixUntag = IsoUntag (Proxy @s) six
 
 -- | Smart composition simplifying identity and self-inverse chains.
@@ -435,10 +460,10 @@ data IxPrism (i :: IxKind) (j :: IxKind) where
   PrismIso :: !(IxIso i j) -> IxPrism i j
   PrismSlice :: !(SIx i) -> !(SIx j) -> !Int -> IxPrism i j
   PrismStride :: !(SIx i) -> !(SIx j) -> !Int -> !Int -> IxPrism i j
-  PrismInL :: !(SIx i) -> !(SIx j) -> IxPrism i ('IxSum i j)
-  PrismInR :: !(SIx i) -> !(SIx j) -> IxPrism j ('IxSum i j)
-  PrismDiag :: !(SIx i) -> IxPrism i ('IxProd i i)
-  PrismProd :: !(IxPrism i1 j1) -> !(IxPrism i2 j2) -> IxPrism ('IxProd i1 i2) ('IxProd j1 j2)
+  PrismInL :: !(SIx i) -> !(SIx j) -> IxPrism i (IxSum i j)
+  PrismInR :: !(SIx i) -> !(SIx j) -> IxPrism j (IxSum i j)
+  PrismDiag :: !(SIx i) -> IxPrism i (IxProd i i)
+  PrismProd :: !(IxPrism i1 j1) -> !(IxPrism i2 j2) -> IxPrism (IxProd i1 i2) (IxProd j1 j2)
   PrismComp :: !(IxPrism j k) -> !(IxPrism i j) -> IxPrism i k
 
 prismSrc :: IxPrism i j -> SIx i
@@ -489,13 +514,13 @@ ixStride off stride
                   error $ "ixStride: strided range exceeds target size " <> show n
             _ -> PrismStride sa sb off stride
 
-ixInL :: (IxSet i, IxSet j) => IxPrism i ('IxSum i j)
+ixInL :: (IxSet i, IxSet j) => IxPrism i (IxSum i j)
 ixInL = PrismInL six six
 
-ixInR :: (IxSet i, IxSet j) => IxPrism j ('IxSum i j)
+ixInR :: (IxSet i, IxSet j) => IxPrism j (IxSum i j)
 ixInR = PrismInR six six
 
-ixDiag :: (IxSet i) => IxPrism i ('IxProd i i)
+ixDiag :: (IxSet i) => IxPrism i (IxProd i i)
 ixDiag = PrismDiag six
 
 ixCompPrism :: IxPrism j k -> IxPrism i j -> IxPrism i k
@@ -526,7 +551,7 @@ prismDigest = SHA256.hashlazy . BSB.toLazyByteString . prismBuilder
 -- sliding convolution windows).
 data IxAffine (i :: IxKind) (j :: IxKind) where
   -- | Constant broadcast @i -> 1@.
-  AffineBroadcast :: !(SIx i) -> IxAffine i 'IxUnit
+  AffineBroadcast :: !(SIx i) -> IxAffine i IxUnit
   -- | 1D sliding window @(out, ker) -> stride * out + dilation * ker - pad@.
   -- Out-of-bounds indices evaluate to invalid (zero-padded).
   AffineWindow1D ::
@@ -536,8 +561,8 @@ data IxAffine (i :: IxKind) (j :: IxKind) where
     !Int -> -- stride
     !Int -> -- dilation
     !Int -> -- pad
-    IxAffine ('IxProd outIx kerIx) inIx
-  AffineProd :: !(IxAffine i1 j1) -> !(IxAffine i2 j2) -> IxAffine ('IxProd i1 i2) ('IxProd j1 j2)
+    IxAffine (IxProd outIx kerIx) inIx
+  AffineProd :: !(IxAffine i1 j1) -> !(IxAffine i2 j2) -> IxAffine (IxProd i1 i2) (IxProd j1 j2)
 
 affineSrc :: IxAffine i j -> SIx i
 affineSrc = \case
@@ -551,10 +576,10 @@ affineDst = \case
   AffineWindow1D _ _ inp _ _ _ -> inp
   AffineProd f g -> SIxProd (affineDst f) (affineDst g)
 
-ixBroadcast :: (IxSet i) => IxAffine i 'IxUnit
+ixBroadcast :: (IxSet i) => IxAffine i IxUnit
 ixBroadcast = AffineBroadcast six
 
-ixWindow1D :: (IxSet o, IxSet k, IxSet inp) => Int -> Int -> Int -> IxAffine ('IxProd o k) inp
+ixWindow1D :: (IxSet o, IxSet k, IxSet inp) => Int -> Int -> Int -> IxAffine (IxProd o k) inp
 ixWindow1D = AffineWindow1D six six six
 
 affineBuilder :: IxAffine i j -> BSB.Builder

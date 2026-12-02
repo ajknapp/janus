@@ -65,11 +65,11 @@ type NOut = 3
 type NData = 75
 type TotalParams = 231
 
-type ParamVec = 'IxFin TotalParams
-type XMat = 'IxProd ('IxFin NData) ('IxFin NIn)
-type Labels = 'IxFin NData
-type NNState = 'IxProd ('IxFin 3) ParamVec
-type NNDiag = 'IxFin 3
+type ParamVec = IxFin TotalParams
+type XMat = IxProd (IxFin NData) (IxFin NIn)
+type Labels = IxFin NData
+type NNState = IxProd (IxFin 3) ParamVec
+type NNDiag = IxFin 3
 
 data NNConfig = NNConfig
   { nnLearningRate :: !Double,
@@ -119,13 +119,12 @@ data NNResult = NNResult
 generateSpiralX :: Expr Word64 -> MatrixTab NData NIn (Expr Double)
 generateSpiralX seed =
   let dataKey = randSplitKey seed (lit 1)
-   in forIx @XMat $ \p ->
-        let iOrd = ixOrd (ixFst p)
-            c = remT iOrd 3
+   in forIx @XMat $ \(IxPair (IxOrd iOrd) (IxOrd col)) ->
+        let c = remT iOrd 3
             t = (castT (quotT iOrd 3) + 0.5) / 25.0
             r = 0.25 + 0.75 * t
             theta = castT c * lit (2.0 * pi / 3.0) + lit pi * t + 0.05 * randNormal01 dataKey (castT iOrd)
-         in select (ixOrd (ixSnd p) .== 0) (r * cos theta) (r * sin theta)
+         in select (col .== 0) (r * cos theta) (r * sin theta)
 
 generateSpiralLabels :: VectorTab NData (Expr Int64)
 generateSpiralLabels = forIx @Labels (\i -> remT (ixOrd i) 3)
@@ -152,13 +151,13 @@ tanhAct = tanh
 
 denseLayer ::
   (IxSet n, IxSet dIn, IxSet dOut, TensorScalar a, TensorMonoid AddOp a, Num a, Show a) =>
-  Tab ('IxProd dOut dIn) (Expr a) ->
+  Tab (IxProd dOut dIn) (Expr a) ->
   Tab dOut (Expr a) ->
-  Tab ('IxProd n dIn) (Expr a) ->
-  Tab ('IxProd n dOut) (Expr a)
+  Tab (IxProd n dIn) (Expr a) ->
+  Tab (IxProd n dOut) (Expr a)
 denseLayer w b xBatch =
   let lin = matmulT xBatch (transposeTab w)
-   in forIx (\p -> (lin ! p) + (b ! ixSnd p))
+   in forIx (\p@(IxPair _ j) -> (lin ! p) + (b ! j))
 
 softmax ::
   (IxSet c, TensorScalar a, Floating a, Show a, TensorMonoid MaxOp a, TensorMonoid AddOp a) =>
@@ -181,27 +180,27 @@ logSoftmax logits =
 crossEntropyLoss ::
   forall n c.
   (IxSet n, IxSet c) =>
-  Tab ('IxProd n c) (Expr Double) ->
+  Tab (IxProd n c) (Expr Double) ->
   Tab n (Expr Int64) ->
   Expr Double
 crossEntropyLoss logits labels =
   let nSamples = lit (fromIntegral (fromMaybe 1 (sixStaticSize (six @n))))
    in sumIx @n
         ( \i ->
-            let lse = logSumExpIx @c (\k -> logits ! ixPair i k)
+            let lse = logSumExpIx @c (\k -> logits ! IxPair i k)
                 y = labels ! i
-             in lse - sumIx @c (\k -> select (ixOrd k .== y) (logits ! ixPair i k) 0.0)
+             in lse - sumIx @c (\k -> select (ixOrd k .== y) (logits ! IxPair i k) 0.0)
         )
         / nSamples
 
 mlpForward :: VectorTab TotalParams (Expr Double) -> MatrixTab NData NIn (Expr Double) -> MatrixTab NData NOut (Expr Double)
 mlpForward params xMat =
-  let w1 = reshapeTab @('IxProd ('IxFin NHidden) ('IxFin NIn)) (sliceTab @('IxFin 24) 0 params)
-      b1 = sliceTab @('IxFin NHidden) 24 params
-      w2 = reshapeTab @('IxProd ('IxFin NHidden) ('IxFin NHidden)) (sliceTab @('IxFin 144) 36 params)
-      b2 = sliceTab @('IxFin NHidden) 180 params
-      w3 = reshapeTab @('IxProd ('IxFin NOut) ('IxFin NHidden)) (sliceTab @('IxFin 36) 192 params)
-      b3 = sliceTab @('IxFin NOut) 228 params
+  let w1 = reshapeTab @(IxProd (IxFin NHidden) (IxFin NIn)) (sliceTab @(IxFin 24) 0 params)
+      b1 = sliceTab @(IxFin NHidden) 24 params
+      w2 = reshapeTab @(IxProd (IxFin NHidden) (IxFin NHidden)) (sliceTab @(IxFin 144) 36 params)
+      b2 = sliceTab @(IxFin NHidden) 180 params
+      w3 = reshapeTab @(IxProd (IxFin NOut) (IxFin NHidden)) (sliceTab @(IxFin 36) 192 params)
+      b3 = sliceTab @(IxFin NOut) 228 params
       h1 = fmap relu (denseLayer w1 b1 xMat)
       h2 = fmap relu (denseLayer w2 b2 h1)
    in denseLayer w3 b3 h2
@@ -214,8 +213,8 @@ mlpAccuracy :: MatrixTab NData NIn (Expr Double) -> VectorTab NData (Expr Int64)
 mlpAccuracy xMat labels params =
   let logits = mlpForward params xMat
       nSamples = lit (fromIntegral (natVal (Proxy @NData)))
-      correct = sumIx @('IxFin NData) $ \i ->
-        select (argmaxIx @('IxFin NOut) (\c -> logits ! ixPair i c) .== (labels ! i)) 1.0 0.0
+      correct = sumIx @(IxFin NData) $ \i ->
+        select (argmaxIx @(IxFin NOut) (\c -> logits ! IxPair i c) .== (labels ! i)) 1.0 0.0
    in correct / nSamples
 
 evalNNDiagTensor :: Expr Double -> MatrixTab NData NIn (Expr Double) -> VectorTab NData (Expr Int64) -> VectorTab TotalParams (Expr Double) -> VectorTab 3 (Expr Double)
@@ -230,12 +229,12 @@ adamStepTensor ::
   Expr Int64 ->
   MatrixTab NData NIn (Expr Double) ->
   MatrixTab 3 TotalParams (Expr Double) ->
-  Tab ('IxSum NNState NNDiag) (Expr Double)
+  Tab (IxSum NNState NNDiag) (Expr Double)
 adamStepTensor lr weightDecay t xMat st =
   let labels = generateSpiralLabels
-      params = forIx @ParamVec (\i -> st ! ixPair (ixConst 0) i)
-      m = forIx @ParamVec (\i -> st ! ixPair (ixConst 1) i)
-      v = forIx @ParamVec (\i -> st ! ixPair (ixConst 2) i)
+      params = forIx @ParamVec (\i -> st ! IxPair (IxConst 0) i)
+      m = forIx @ParamVec (\i -> st ! IxPair (IxConst 1) i)
+      v = forIx @ParamVec (\i -> st ! IxPair (IxConst 2) i)
       (_, g) = valueAndGrad (mlpLoss weightDecay xMat labels) params
       tF = castT (t + 1) :: Expr Double
       (b1, b2) = (0.9 :: Expr Double, 0.999 :: Expr Double)
@@ -247,10 +246,8 @@ adamStepTensor lr weightDecay t xMat st =
         forIx @ParamVec $ \i ->
             (params ! i) - lr * ((newM ! i) * invBc1) / (sqrt ((newV ! i) * invBc2) + 1.0e-8)
       nextSt =
-        forIx @NNState $ \p ->
-          let k = ixOrd (ixFst p)
-              j = ixSnd p
-           in select (k .== 0) (newParams ! j) (select (k .== 1) (newM ! j) (newV ! j))
+        forIx @NNState $ \(IxPair (IxOrd k) j) ->
+          select (k .== 0) (newParams ! j) (select (k .== 1) (newM ! j) (newV ! j))
       diag = evalNNDiagTensor weightDecay xMat labels newParams
    in concatTab nextSt diag
 

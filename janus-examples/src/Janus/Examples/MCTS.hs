@@ -104,10 +104,10 @@ pow4Tab :: VectorTab NumMoves (Expr Int64)
 pow4Tab = tabFromList [lit (4 ^ k) | k <- [0 :: Int .. 8]]
 
 cellAtE :: Expr Int64 -> Expr Int64 -> Expr Int64
-cellAtE b k = remT (quotT b (pow4Tab ! ixFromOrd k)) 4
+cellAtE b k = remT (quotT b (pow4Tab ! IxOrd k)) 4
 
 setCellE :: Expr Int64 -> Expr Int64 -> Expr Int64 -> Expr Int64
-setCellE b k p = b + p * (pow4Tab ! ixFromOrd k)
+setCellE b k p = b + p * (pow4Tab ! IxOrd k)
 
 -- | Terminal status of a base-4 packed 3x3 board: 0=ongoing, 1=X, 2=O, 3=draw.
 checkTerminalE :: Expr Int64 -> Expr Int64
@@ -128,16 +128,16 @@ mctsSearchKernel ::
   Expr Word64 ->
   VectorTab OutLen (Expr Double)
 mctsSearchKernel initBoard initPlayer numSims explC seed = runTensorST $ do
-  boardTab <- newMTab (forIx @('IxFin MaxNodes) (const (0 :: Expr Int64)))
-  playerTab <- newMTab (forIx @('IxFin MaxNodes) (const (1 :: Expr Int64)))
-  parentTab <- newMTab (forIx @('IxFin MaxNodes) (const (-1 :: Expr Int64)))
-  visitsTab <- newMTab (forIx @('IxFin MaxNodes) (const (0 :: Expr Int64)))
-  winsTab <- newMTab (forIx @('IxFin MaxNodes) (const (0.0 :: Expr Double)))
-  terminalTab <- newMTab (forIx @('IxFin MaxNodes) (const (0 :: Expr Int64)))
-  childrenTab <- newMTab (forIx @('IxProd ('IxFin MaxNodes) ('IxFin NumMoves)) (const (-1 :: Expr Int64)))
-  untriedBuf <- newMTab (forIx @('IxFin NumMoves) (const (0 :: Expr Int64)))
-  legalBuf <- newMTab (forIx @('IxFin NumMoves) (const (0 :: Expr Int64)))
-  outTab <- newMTab (forIx @('IxFin OutLen) (const (0.0 :: Expr Double)))
+  boardTab <- newMTab (forIx @(IxFin MaxNodes) (const (0 :: Expr Int64)))
+  playerTab <- newMTab (forIx @(IxFin MaxNodes) (const (1 :: Expr Int64)))
+  parentTab <- newMTab (forIx @(IxFin MaxNodes) (const (-1 :: Expr Int64)))
+  visitsTab <- newMTab (forIx @(IxFin MaxNodes) (const (0 :: Expr Int64)))
+  winsTab <- newMTab (forIx @(IxFin MaxNodes) (const (0.0 :: Expr Double)))
+  terminalTab <- newMTab (forIx @(IxFin MaxNodes) (const (0 :: Expr Int64)))
+  childrenTab <- newMTab (forIx @(IxProd (IxFin MaxNodes) (IxFin NumMoves)) (const (-1 :: Expr Int64)))
+  untriedBuf <- newMTab (forIx @(IxFin NumMoves) (const (0 :: Expr Int64)))
+  legalBuf <- newMTab (forIx @(IxFin NumMoves) (const (0 :: Expr Int64)))
+  outTab <- newMTab (forIx @(IxFin OutLen) (const (0.0 :: Expr Double)))
 
   let safePlayer = select (initPlayer .== 2) 2 1
       safeSims = select (numSims .< 1) 1 numSims
@@ -146,9 +146,9 @@ mctsSearchKernel initBoard initPlayer numSims explC seed = runTensorST $ do
       (boards, players, parents, visits, wins, terms, children) =
         (liveMTab boardTab, liveMTab playerTab, liveMTab parentTab, liveMTab visitsTab, liveMTab winsTab, liveMTab terminalTab, liveMTab childrenTab)
 
-  writeMTab boardTab (ixConst 0) initBoard
-  writeMTab playerTab (ixConst 0) safePlayer
-  writeMTab terminalTab (ixConst 0) (checkTerminalE initBoard)
+  writeMTab boardTab (IxConst 0) initBoard
+  writeMTab playerTab (IxConst 0) safePlayer
+  writeMTab terminalTab (IxConst 0) (checkTerminalE initBoard)
 
   simR <- newTRef (0 :: Expr Int64)
   nodeCountR <- newTRef (1 :: Expr Int64)
@@ -175,21 +175,21 @@ mctsSearchKernel initBoard initPlayer numSims explC seed = runTensorST $ do
         writeTRef bestMoveR (-1)
         writeTRef bestVisitsR (-1)
         writeTRef bestQR (-2.0)
-        forST_ @('IxFin NumMoves) $ \m -> do
-          let cid = children ! ixPair (ixConst 0) m
+        forST_ @(IxFin NumMoves) $ \m@(IxOrd mOrd) -> do
+          let cid = children ! IxPair (IxConst 0) m
           whenST (cid .>= 0) $ do
-            let cv = visits ! ixFromOrd cid
-                cw = wins ! ixFromOrd cid
+            let cv = visits ! IxOrd cid
+                cw = wins ! IxOrd cid
                 cq = select (cv .> 0) (cw / castT cv) 0.0
             when recordStats $ do
-              writeMTab outTab (ixFromOrd (ixOrd m)) (castT cv)
-              writeMTab outTab (ixFromOrd (9 + ixOrd m)) cw
+              writeMTab outTab (IxOrd mOrd) (castT cv)
+              writeMTab outTab (IxOrd (9 + mOrd)) cw
             curBV <- readTRef bestVisitsR
             curBQ <- readTRef bestQR
             whenST (cv .> curBV .|| (cv .== curBV .&& cq .> curBQ)) $ do
               writeTRef bestVisitsR cv
               writeTRef bestQR cq
-              writeTRef bestMoveR (ixOrd m)
+              writeTRef bestMoveR mOrd
 
   whileSTM (pure (peekTRef simR .< safeSims)) $ do
     -- Phase 1 & 2: UCT Selection and single-child Expansion.
@@ -198,7 +198,7 @@ mctsSearchKernel initBoard initPlayer numSims explC seed = runTensorST $ do
     writeTRef depthR 0
     whileSTM (pure (bnot (peekTRef selDoneR) .&& peekTRef depthR .< 10)) $ do
       cur <- readTRef curNodeR
-      let curIx = ixFromOrd cur
+      let curIx = IxOrd cur
           curTerm = terms ! curIx
       whenST (curTerm ./= 0) (writeTRef selDoneR trueT)
       whenST (curTerm .== 0) $ do
@@ -209,17 +209,17 @@ mctsSearchKernel initBoard initPlayer numSims explC seed = runTensorST $ do
         writeTRef nUntriedR 0
         writeTRef bestChildR (-1)
         writeTRef bestUctR (-1.0e30)
-        forST_ @('IxFin NumMoves) $ \m ->
-          whenST (cellAtE curBoard (ixOrd m) .== 0) $ do
-            let cid = children ! ixPair curIx m
+        forST_ @(IxFin NumMoves) $ \m@(IxOrd mOrd) ->
+          whenST (cellAtE curBoard mOrd .== 0) $ do
+            let cid = children ! IxPair curIx m
             whenST (cid .< 0) $ do
               nu <- readTRef nUntriedR
-              writeMTab untriedBuf (ixFromOrd nu) (ixOrd m)
+              writeMTab untriedBuf (IxOrd nu) mOrd
               writeTRef nUntriedR (nu + 1)
             whenST (cid .>= 0) $ do
-              let cv = visits ! ixFromOrd cid
+              let cv = visits ! IxOrd cid
                   safeCv = castT (select (cv .< 1) 1 cv) :: Expr Double
-                  uct = (wins ! ixFromOrd cid) / safeCv + safeExplC * sqrt (logParent / safeCv)
+                  uct = (wins ! IxOrd cid) / safeCv + safeExplC * sqrt (logParent / safeCv)
               bUct <- readTRef bestUctR
               whenST (uct .> bUct) $ do
                 writeTRef bestUctR uct
@@ -229,16 +229,16 @@ mctsSearchKernel initBoard initPlayer numSims explC seed = runTensorST $ do
         whenST (nu .> 0) $ do
           whenST (nc .< 1024) $ do
             sim <- readTRef simR
-            chosenMove <- readMTab untriedBuf (ixFromOrd (randIndex seed (castT (sim * 256)) nu))
+            chosenMove <- readMTab untriedBuf (IxOrd (randIndex seed (castT (sim * 256)) nu))
             let nextBoard = setCellE curBoard chosenMove curPlayer
-                ncIx = ixFromOrd nc
+                ncIx = IxOrd nc
             writeMTab boardTab ncIx nextBoard
             writeMTab playerTab ncIx (3 - curPlayer)
             writeMTab parentTab ncIx cur
             writeMTab visitsTab ncIx 0
             writeMTab winsTab ncIx 0.0
             writeMTab terminalTab ncIx (checkTerminalE nextBoard)
-            writeMTab childrenTab (ixPair curIx (ixFromOrd chosenMove)) nc
+            writeMTab childrenTab (IxPair curIx (IxOrd chosenMove)) nc
             writeTRef nodeCountR (nc + 1)
             writeTRef curNodeR nc
             writeTRef selDoneR trueT
@@ -250,7 +250,7 @@ mctsSearchKernel initBoard initPlayer numSims explC seed = runTensorST $ do
 
     -- Phase 3: Random Rollout from leafNode to terminal state.
     leafNode <- readTRef curNodeR
-    let leafIx = ixFromOrd leafNode
+    let leafIx = IxOrd leafNode
         leafPlayer = players ! leafIx
     writeTRef rollBoardR (boards ! leafIx)
     writeTRef rollPlayerR leafPlayer
@@ -262,14 +262,14 @@ mctsSearchKernel initBoard initPlayer numSims explC seed = runTensorST $ do
       rStep <- readTRef rollStepR
       sim <- readTRef simR
       writeTRef nLegalR 0
-      forST_ @('IxFin NumMoves) $ \m ->
-        whenST (cellAtE rb (ixOrd m) .== 0) $ do
+      forST_ @(IxFin NumMoves) $ \(IxOrd mOrd) ->
+        whenST (cellAtE rb mOrd .== 0) $ do
           nl <- readTRef nLegalR
-          writeMTab legalBuf (ixFromOrd nl) (ixOrd m)
+          writeMTab legalBuf (IxOrd nl) mOrd
           writeTRef nLegalR (nl + 1)
       nl <- readTRef nLegalR
       whenST (nl .> 0) $ do
-        rMove <- readMTab legalBuf (ixFromOrd (randIndex seed (castT (sim * 256 + 1 + rStep)) nl))
+        rMove <- readMTab legalBuf (IxOrd (randIndex seed (castT (sim * 256 + 1 + rStep)) nl))
         let rb' = setCellE rb rMove rp
         writeTRef rollBoardR rb'
         writeTRef rollPlayerR (3 - rp)
@@ -286,7 +286,7 @@ mctsSearchKernel initBoard initPlayer numSims explC seed = runTensorST $ do
     whileSTM (pure (peekTRef bpNodeR .>= 0 .&& peekTRef bpGuardR .< 16)) $ do
       bn <- readTRef bpNodeR
       bv <- readTRef bpValR
-      let bnIx = ixFromOrd bn
+      let bnIx = IxOrd bn
       writeMTab visitsTab bnIx ((visits ! bnIx) + 1)
       writeMTab winsTab bnIx ((wins ! bnIx) + bv)
       writeTRef bpNodeR (parents ! bnIx)
@@ -303,10 +303,10 @@ mctsSearchKernel initBoard initPlayer numSims explC seed = runTensorST $ do
         bm <- readTRef bestMoveR
         bq <- readTRef bestQR
         let base = 24 + ck * 4
-        writeMTab outTab (ixFromOrd base) (castT sim1)
-        writeMTab outTab (ixFromOrd (base + 1)) (castT (select (bm .< 0) 0 bm))
-        writeMTab outTab (ixFromOrd (base + 2)) (select (bm .< 0) 0.0 bq)
-        writeMTab outTab (ixFromOrd (base + 3)) (castT (visits ! ixConst 0))
+        writeMTab outTab (IxOrd base) (castT sim1)
+        writeMTab outTab (IxOrd (base + 1)) (castT (select (bm .< 0) 0 bm))
+        writeMTab outTab (IxOrd (base + 2)) (select (bm .< 0) 0.0 bq)
+        writeMTab outTab (IxOrd (base + 3)) (castT (visits ! IxConst 0))
         writeTRef ckptCountR (ck + 1)
 
     modifyTRef simR (+ 1)
@@ -317,12 +317,12 @@ mctsSearchKernel initBoard initPlayer numSims explC seed = runTensorST $ do
   finBQ <- readTRef bestQR
   finNC <- readTRef nodeCountR
   finCK <- readTRef ckptCountR
-  writeMTab outTab (ixConst 18) (castT (visits ! ixConst 0))
-  writeMTab outTab (ixConst 19) (wins ! ixConst 0)
-  writeMTab outTab (ixConst 20) (castT (select (finBM .< 0) 0 finBM))
-  writeMTab outTab (ixConst 21) (select (finBM .< 0) 0.0 finBQ)
-  writeMTab outTab (ixConst 22) (castT finNC)
-  writeMTab outTab (ixConst 23) (castT finCK)
+  writeMTab outTab (IxConst 18) (castT (visits ! IxConst 0))
+  writeMTab outTab (IxConst 19) (wins ! IxConst 0)
+  writeMTab outTab (IxConst 20) (castT (select (finBM .< 0) 0 finBM))
+  writeMTab outTab (IxConst 21) (select (finBM .< 0) 0.0 finBQ)
+  writeMTab outTab (IxConst 22) (castT finNC)
+  writeMTab outTab (IxConst 23) (castT finCK)
   freezeMTab outTab
 
 encodeBoard :: [Int] -> Int64

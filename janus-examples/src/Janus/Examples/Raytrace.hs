@@ -57,7 +57,7 @@ import Numeric (showFFloat)
 import System.FilePath ((</>))
 
 -- | 2D pixel grid index set @(H, W)@.
-type Grid2D = 'IxProd ('IxDyn "H") ('IxDyn "W")
+type Grid2D = IxProd (IxDyn "H") (IxDyn "W")
 
 data RaytraceConfig = RaytraceConfig
   { rcWidth :: !Int,
@@ -182,10 +182,8 @@ raytracePacked ::
   Expr Double ->
   Expr Int64 ->
   Tab Grid2D (Expr Int64)
-raytracePacked seedE hF wF samplesF maxStepsE = forIx $ \p ->
-  let row = ixOrd (ixFst p)
-      col = ixOrd (ixSnd p)
-      pixKey = randSplitKey seedE (castT (ixOrd p) + 1)
+raytracePacked seedE hF wF samplesF maxStepsE = forIx $ \p@(IxPair (IxOrd row) (IxOrd col)) ->
+  let pixKey = randSplitKey seedE (castT (ixOrd p) + 1)
       (leR, leG, leB) = lightEmission
       lightEmit = V3 (lit leR) (lit leG) (lit leB)
       lightC = fmap lit lightCenter
@@ -248,7 +246,7 @@ raytracePacked seedE hF wF samplesF maxStepsE = forIx $ \p ->
               writeTRef s1Ref (1.0 / sqrt (dot cur cur + 1.0e-24))
               writePackMut ref (peekTRef s1Ref *^ cur)
 
-        forST_ @('IxDyn "Samples") $ \sIx -> do
+        forST_ @(IxDyn "Samples") $ \sIx -> do
           let sKey = randSplitKey pixKey (castT (ixOrd sIx) + 1)
           writeTRef u1Ref (-0.3 + ((castT col + randUniform01 sKey 0) / wF) * 0.6)
           writeTRef u2Ref (0.3 - ((castT row + randUniform01 sKey 1) / hF) * 0.6)
@@ -258,7 +256,7 @@ raytracePacked seedE hF wF samplesF maxStepsE = forIx $ \p ->
           writeTRef alive trueT
           writeTRef lastSpec trueT
 
-          forST_ @('IxDyn "Bounces") $ \bIx -> do
+          forST_ @(IxDyn "Bounces") $ \bIx -> do
             isAlive <- readTRef alive
             whenST isAlive $ do
               rO <- readPackMut roRef
@@ -399,12 +397,11 @@ raytraceTensor ::
   Expr Double ->
   Expr Double ->
   Expr Int64 ->
-  Tab ('IxProd Grid2D ('IxFin 3)) (Expr Double)
+  Tab (IxProd Grid2D (IxFin 3)) (Expr Double)
 raytraceTensor seedE hF wF samplesF maxStepsE =
   let packed = raytracePacked seedE hF wF samplesF maxStepsE
-   in forIx @('IxProd Grid2D ('IxFin 3)) $ \ix ->
-        let pk = packed ! ixFst ix
-            ch = ixOrd (ixSnd ix)
+   in forIx @(IxProd Grid2D (IxFin 3)) $ \(IxPair gridIx (IxOrd ch)) ->
+        let pk = packed ! gridIx
             b20 = remT pk 1048576
             rg = quotT pk 1048576
             g20 = remT rg 1048576

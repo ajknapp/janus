@@ -122,12 +122,12 @@ checkAllScalarOpsAD = do
       vVec = VS.fromList [0.3, -0.5, 0.8, -0.2 :: Double]
 
       -- Scalar objective combining every unary/binary/special-math op & select
-      bigScalar :: Tab ('IxFin 4) (Expr Double) -> Expr Double
+      bigScalar :: Tab (IxFin 4) (Expr Double) -> Expr Double
       bigScalar t =
-        let x0 = t ! ixConst 0
-            x1 = t ! ixConst 1
-            x2 = t ! ixConst 2
-            x3 = t ! ixConst 3
+        let x0 = t ! IxConst 0
+            x1 = t ! IxConst 1
+            x2 = t ! IxConst 2
+            x3 = t ! IxConst 3
             p1 = sin x0 + cos x1 + tan (x2 * 0.5) + exp (x3 * 0.4)
             p2 = log (x0 + 1.0) + sqrt (x1 + 1.0) + abs (x2 - 0.1) + tanh x3
             p3 = sinh x0 + cosh x1 + asin (x2 * 0.8) + acos (x3 * 0.8)
@@ -140,12 +140,12 @@ checkAllScalarOpsAD = do
 
       evalS :: VS.Vector Double -> IO Double
       evalS xv = do
-        out <- runTensorIO cfg emptyDimEnv (\t -> forIx @'IxUnit (\_ -> bigScalar t)) xv
+        out <- runTensorIO cfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> bigScalar t)) xv
         pure (out VS.! 0)
 
   gFD <- fdGrad 1.0e-6 evalS xVec
   gRev <- runTensorIO cfg emptyDimEnv (grad bigScalar) xVec
-  jvpOut <- runTensorIO cfg emptyDimEnv (\t -> forIx @'IxUnit (\_ -> snd (jvpScalar bigScalar t (fromListTab vVec)))) xVec
+  jvpOut <- runTensorIO cfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> snd (jvpScalar bigScalar t (fromListTab vVec)))) xVec
   let dotGradV = VS.sum (VS.zipWith (*) gRev vVec)
 
   assertVecApprox "grad bigScalar vs FD" 1.0e-5 gFD gRev
@@ -154,13 +154,13 @@ checkAllScalarOpsAD = do
     (approxVal 1.0e-9 dotGradV (jvpOut VS.! 0))
 
   -- Also check jacobianFwd == jacobianRev on vector-to-vector map
-  let vecFn :: Tab ('IxFin 4) (Expr Double) -> Tab ('IxFin 3) (Expr Double)
+  let vecFn :: Tab (IxFin 4) (Expr Double) -> Tab (IxFin 3) (Expr Double)
       vecFn t =
-        let a = t ! ixConst 0
-            b = t ! ixConst 1
-            c = t ! ixConst 2
-            d = t ! ixConst 3
-         in forIx @('IxFin 3) $ \k ->
+        let a = t ! IxConst 0
+            b = t ! IxConst 1
+            c = t ! IxConst 2
+            d = t ! IxConst 3
+         in forIx @(IxFin 3) $ \k ->
                 select
                   (ixOrd k .== 0)
                   (sin (a * b) + lgammaT (c + 1.5))
@@ -191,26 +191,26 @@ checkOpticsAD :: Assertion
 checkOpticsAD = do
   let cfg = defaultCompileConfig
       -- Transpose + slice + pad + Conv1D window1DTab
-      opticsLoss :: Tab ('IxFin 5) (Expr Double) -> Expr Double
+      opticsLoss :: Tab (IxFin 5) (Expr Double) -> Expr Double
       opticsLoss s =
-        let win = window1DTab @('IxFin 4) @('IxFin 3) @('IxFin 5) 1 1 1 s
-            conv = forIx @('IxFin 4) $ \o ->
-              sumIx @('IxFin 3) (\k -> (win ! ixPair o k) * (castT (ixOrd k) + 1.5))
-            sliced = sliceTab @('IxFin 3) @('IxFin 4) 1 conv
-            mat2x2 = reshapeTab @('IxProd ('IxFin 2) ('IxFin 2)) @('IxFin 4) conv
+        let win = window1DTab @(IxFin 4) @(IxFin 3) @(IxFin 5) 1 1 1 s
+            conv = forIx @(IxFin 4) $ \o ->
+              sumIx @(IxFin 3) (\k -> (win ! IxPair o k) * (castT (ixOrd k) + 1.5))
+            sliced = sliceTab @(IxFin 3) @(IxFin 4) 1 conv
+            mat2x2 = reshapeTab @(IxProd (IxFin 2) (IxFin 2)) @(IxFin 4) conv
             matT = transposeTab mat2x2
-         in sumIx @('IxFin 3) (\i -> (sliced ! i) * (sliced ! i))
-              + sumIx @('IxProd ('IxFin 2) ('IxFin 2)) (\p -> sin (matT ! p) * (castT (ixOrd (ixFst p)) + 1.0))
+         in sumIx @(IxFin 3) (\i -> (sliced ! i) * (sliced ! i))
+              + sumIx @(IxProd (IxFin 2) (IxFin 2)) (\p@(IxPair (IxOrd r) _) -> sin (matT ! p) * (castT r + 1.0))
 
       sVec = VS.fromList [0.4, -0.8, 1.3, 0.2, -0.5 :: Double]
       vVec = VS.fromList [0.2, 0.7, -0.3, 0.5, -0.1 :: Double]
       evalS xv = do
-        out <- runTensorIO cfg emptyDimEnv (\t -> forIx @'IxUnit (\_ -> opticsLoss t)) xv
+        out <- runTensorIO cfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> opticsLoss t)) xv
         pure (out VS.! 0)
 
   gFD <- fdGrad 1.0e-6 evalS sVec
   gRev <- runTensorIO cfg emptyDimEnv (grad opticsLoss) sVec
-  jvpS <- runTensorIO cfg emptyDimEnv (\t -> forIx @'IxUnit (\_ -> snd (jvpScalar opticsLoss t (fromListTab vVec)))) sVec
+  jvpS <- runTensorIO cfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> snd (jvpScalar opticsLoss t (fromListTab vVec)))) sVec
   assertVecApprox "optics grad vs FD" 1.0e-6 gFD gRev
   assertBool
     "optics jvpScalar == <grad, v>"
@@ -321,9 +321,9 @@ checkCustomPrimADRules = do
       spSpec = attachScalarADRule spRule spSpecBase
 
       -- Custom kernel op: cubic elementwise y[i] = x[i]^3 with exact JVP/VJP rules
-      kSpecBase :: KernelPrimSpec '[ 'IxFin 4] ('IxFin 4) Double
+      kSpecBase :: KernelPrimSpec '[ IxFin 4] (IxFin 4) Double
       kSpecBase =
-        mkKernelPrimCPU "custom_cube4" (six @('IxFin 4)) $ \(HVCons inV HVNil) outV ->
+        mkKernelPrimCPU "custom_cube4" (six @(IxFin 4)) $ \(HVCons inV HVNil) outV ->
           forM_ [0 .. 3 :: Int64] $ \idx -> do
             v <- peekElemOff (tvPtr inV) (fromIntegral idx)
             pokeElemOff (tvPtr outV) (v * v * v) (fromIntegral idx)
@@ -334,11 +334,11 @@ checkCustomPrimADRules = do
               let go :: forall j. (IxSet j) => RawNode j a
                   go = case (args, dargs) of
                     ([SomeRawNodeBox nX], [SomeRawNodeBox nDX]) ->
-                      case (eqSIx (six @('IxFin 4)) (rawNodeShape nX), eqSIx (six @('IxFin 4)) (rawNodeShape nDX), eqSIx (six @('IxFin 4)) (six @j)) of
+                      case (eqSIx (six @(IxFin 4)) (rawNodeShape nX), eqSIx (six @(IxFin 4)) (rawNodeShape nDX), eqSIx (six @(IxFin 4)) (six @j)) of
                         (Just Refl, Just Refl, Just Refl) ->
                           let xT = rawNodeToTab nX
                               dxT = rawNodeToTab nDX
-                              resT = forIx @('IxFin 4) (\i -> 3 * (xT ! i) * (xT ! i) * (dxT ! i))
+                              resT = forIx @(IxFin 4) (\i -> 3 * (xT ! i) * (xT ! i) * (dxT ! i))
                            in buildNode (materialize resT)
                         _ -> zeroRawNode (six @j)
                     _ -> zeroRawNode (six @j)
@@ -346,11 +346,11 @@ checkCustomPrimADRules = do
             ckadVJP = \args cot ->
               case args of
                 [SomeRawNodeBox nX] ->
-                  case (eqSIx (six @('IxFin 4)) (rawNodeShape nX), eqSIx (six @('IxFin 4)) (rawNodeShape cot)) of
+                  case (eqSIx (six @(IxFin 4)) (rawNodeShape nX), eqSIx (six @(IxFin 4)) (rawNodeShape cot)) of
                     (Just Refl, Just Refl) ->
                       let xT = rawNodeToTab nX
                           cotT = rawNodeToTab cot
-                          gT = forIx @('IxFin 4) (\i -> 3 * (xT ! i) * (xT ! i) * (cotT ! i))
+                          gT = forIx @(IxFin 4) (\i -> 3 * (xT ! i) * (xT ! i) * (cotT ! i))
                        in [SomeRawNodeBox (buildNode (materialize gT))]
                     _ -> []
                 _ -> []
@@ -360,20 +360,20 @@ checkCustomPrimADRules = do
       xVec = VS.fromList [0.2, -0.5, 0.9, -0.3 :: Double]
       vVec = VS.fromList [0.5, -0.4, 0.2, 0.7 :: Double]
 
-      spFn :: Tab ('IxFin 4) (Expr Double) -> Expr Double
-      spFn t = sumIx @('IxFin 4) (\i -> callScalarPrim spSpec (HDCons (t ! i) HDNil))
+      spFn :: Tab (IxFin 4) (Expr Double) -> Expr Double
+      spFn t = sumIx @(IxFin 4) (\i -> callScalarPrim spSpec (HDCons (t ! i) HDNil))
 
-      kFn :: Tab ('IxFin 4) (Expr Double) -> Expr Double
+      kFn :: Tab (IxFin 4) (Expr Double) -> Expr Double
       kFn t =
         let y = callKernelPrim kSpec (HTCons t HTNil)
-         in sumIx @('IxFin 4) (\i -> y ! i)
+         in sumIx @(IxFin 4) (\i -> y ! i)
 
   -- Check ScalarPrimSpec: grad, jvp, and forwardLaplacian!
-  let evalSP xv = fmap (VS.! 0) (runTensorIO cfg emptyDimEnv (\t -> forIx @'IxUnit (\_ -> spFn t)) xv)
+  let evalSP xv = fmap (VS.! 0) (runTensorIO cfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> spFn t)) xv)
   gSP_FD <- fdGrad 1.0e-6 evalSP xVec
   gSP <- runTensorIO cfg emptyDimEnv (grad spFn) xVec
-  jvpSP <- runTensorIO cfg emptyDimEnv (\t -> forIx @'IxUnit (\_ -> snd (jvpScalar spFn t (fromListTab vVec)))) xVec
-  lapSP <- runTensorIO cfg emptyDimEnv (\t -> forIx @'IxUnit (\_ -> laplacian spFn t)) xVec
+  jvpSP <- runTensorIO cfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> snd (jvpScalar spFn t (fromListTab vVec)))) xVec
+  lapSP <- runTensorIO cfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> laplacian spFn t)) xVec
   let expectedLapSP =
         sum
           [ let sig = 1 / (1 + exp (negate (2 * x))) in 2 * sig * (1 - sig)
@@ -385,7 +385,7 @@ checkCustomPrimADRules = do
 
   -- Check KernelPrimSpec: grad and jvp!
   gK <- runTensorIO cfg emptyDimEnv (grad kFn) xVec
-  jvpK <- runTensorIO cfg emptyDimEnv (\t -> forIx @'IxUnit (\_ -> snd (jvpScalar kFn t (fromListTab vVec)))) xVec
+  jvpK <- runTensorIO cfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> snd (jvpScalar kFn t (fromListTab vVec)))) xVec
   let expectedGK = VS.map (\x -> 3 * x * x) xVec
   assertVecApprox "custom KernelPrimSpec grad" 1.0e-12 expectedGK gK
   assertBool "custom KernelPrimSpec jvp" (approxVal 1e-12 (VS.sum (VS.zipWith (*) expectedGK vVec)) (jvpK VS.! 0))
@@ -402,10 +402,10 @@ checkFourWayADParity = do
       xVec = VS.fromList [0.4, -0.7, 1.1, 0.2, -0.3, 0.8 :: Double]
       vVec = VS.fromList [0.5, 0.2, -0.6, 0.3, 0.9, -0.4 :: Double]
 
-      lossFn :: Tab ('IxFin 6) (Expr Double) -> Expr Double
+      lossFn :: Tab (IxFin 6) (Expr Double) -> Expr Double
       lossFn t =
-        let sq = forIx @('IxFin 6) (\i -> let x = t ! i in sin x + 0.5 * x * x + log1pT (abs x + 0.2))
-         in sumIx @('IxFin 6) (\i -> (sq ! i) * (castT (ixOrd i) * 0.25 + 1.0))
+        let sq = forIx @(IxFin 6) (\i -> let x = t ! i in sin x + 0.5 * x * x + log1pT (abs x + 0.2))
+         in sumIx @(IxFin 6) (\i -> (sq ! i) * (castT (ixOrd i) * 0.25 + 1.0))
 
   -- 4-way parity on grad
   gIO <- runTensorIO parCfg emptyDimEnv (grad lossFn) xVec
@@ -418,7 +418,7 @@ checkFourWayADParity = do
   assertVecApprox "grad CUDADejaFu vs IO" 1e-11 gIO gDF
 
   -- 4-way parity on jvp
-  let jvpProg t = snd (jvp (\u -> forIx @('IxFin 6) (\i -> tanh (u ! i) + (u ! i) * (u ! i))) t (fromListTab vVec))
+  let jvpProg t = snd (jvp (\u -> forIx @(IxFin 6) (\i -> tanh (u ! i) + (u ! i) * (u ! i))) t (fromListTab vVec))
   jIO <- runTensorIO parCfg emptyDimEnv jvpProg xVec
   jC <- runTensorC bCfg parCfg emptyDimEnv jvpProg xVec
   jCU <- runTensorCUDAIO cuCfg emptyDimEnv jvpProg xVec
@@ -454,13 +454,13 @@ law_jvpVjpAdjointness = withTests 25 $ property $ do
   let xVec = VS.fromList xs
       vVec = VS.fromList vs
       uVec = VS.fromList us
-      f :: Tab ('IxFin 4) (Expr Double) -> Tab ('IxFin 3) (Expr Double)
+      f :: Tab (IxFin 4) (Expr Double) -> Tab (IxFin 3) (Expr Double)
       f t =
-        let a = t ! ixConst 0
-            b = t ! ixConst 1
-            c = t ! ixConst 2
-            d = t ! ixConst 3
-         in forIx @('IxFin 3) $ \k ->
+        let a = t ! IxConst 0
+            b = t ! IxConst 1
+            c = t ! IxConst 2
+            d = t ! IxConst 3
+         in forIx @(IxFin 3) $ \k ->
               select
                 (ixOrd k .== 0)
                 (sin (a + b) + exp (c * 0.4) * d)

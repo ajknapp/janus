@@ -73,19 +73,19 @@ generateTrajectoryTensor ::
   Expr Word64 ->
   Expr Double ->
   Expr Double ->
-  Tab ('IxProd ('IxDyn "T") ('IxFin 2)) (Expr Double)
+  Tab (IxProd (IxDyn "T") (IxFin 2)) (Expr Double)
 generateTrajectoryTensor seed procNoise obsNoise =
-  let innovations = forIx @('IxDyn "T") $ \t ->
+  let innovations = forIx @(IxDyn "T") $ \t ->
         let kStep = randSplitKey seed (castT (ixOrd t))
          in 0.3 * sin (0.2 * castT (ixOrd t)) + procNoise * randNormal01 kStep (lit 0)
       xTrue = scanIx 0.0 innovations (\xPrev u -> 0.95 * xPrev + u)
-      yObs = forIx @('IxDyn "T") $ \t ->
+      yObs = forIx @(IxDyn "T") $ \t ->
         let kStep = randSplitKey seed (castT (ixOrd t))
          in (xTrue ! t) + obsNoise * randNormal01 kStep (lit 1)
-   in forIx $ \p -> select (ixOrd (ixSnd p) .== 0) (xTrue ! ixFst p) (yObs ! ixFst p)
+   in forIx $ \(IxPair i (IxOrd c)) -> select (c .== 0) (xTrue ! i) (yObs ! i)
 
 -- | Sample initial particle ensemble \(x_{-1}^{(i)} \sim \mathcal{N}(0, \sigma_0^2)\).
-pfInitParticlesTensor :: Expr Word64 -> Expr Double -> Tab ('IxDyn "Np") (Expr Double)
+pfInitParticlesTensor :: Expr Word64 -> Expr Double -> Tab (IxDyn "Np") (Expr Double)
 pfInitParticlesTensor seed priorSigma =
   let kInit = randSplitKey seed (lit 0x10)
    in forIx (\i -> priorSigma * randNormal01 kInit (castT (ixOrd i)))
@@ -97,31 +97,30 @@ pfPredictAndLogWeightsTensor ::
   Expr Double ->
   Expr Double ->
   Expr Double ->
-  Tab ('IxDyn "Np") (Expr Double) ->
-  Tab ('IxProd ('IxDyn "Np") ('IxFin 2)) (Expr Double)
+  Tab (IxDyn "Np") (Expr Double) ->
+  Tab (IxProd (IxDyn "Np") (IxFin 2)) (Expr Double)
 pfPredictAndLogWeightsTensor seed stepIdx procNoise obsNoise yObs particles =
   let kStep = randSplitKey (randSplitKey seed (lit 0x20)) (castT stepIdx)
       drift = 0.3 * sin (0.2 * castT stepIdx)
       invObs = 1.0 / obsNoise
-   in forIx $ \p ->
-        let i = ixFst p
-            xPred = 0.95 * (particles ! i) + drift + procNoise * randNormal01 kStep (castT (ixOrd i))
+   in forIx $ \(IxPair i@(IxOrd iOrd) (IxOrd c)) ->
+        let xPred = 0.95 * (particles ! i) + drift + procNoise * randNormal01 kStep (castT iOrd)
             d = (yObs - xPred) * invObs
-         in select (ixOrd (ixSnd p) .== 0) xPred ((-0.5) * d * d)
+         in select (c .== 0) xPred ((-0.5) * d * d)
 
 -- | Numerically stable softmax normalization via 'maxIx' and 'logSumExpIx'.
-pfNormalizeWeightsTensor :: Tab ('IxDyn "Np") (Expr Double) -> Tab ('IxDyn "Np") (Expr Double)
+pfNormalizeWeightsTensor :: Tab (IxDyn "Np") (Expr Double) -> Tab (IxDyn "Np") (Expr Double)
 pfNormalizeWeightsTensor logW =
-  let mx = maxIx @('IxDyn "Np") (logW !)
-      shifted = forIx @('IxDyn "Np") (\i -> (logW ! i) - mx)
-      lse = logSumExpIx @('IxDyn "Np") (shifted !)
-   in forIx @('IxDyn "Np") (\i -> exp ((shifted ! i) - lse))
+  let mx = maxIx @(IxDyn "Np") (logW !)
+      shifted = forIx @(IxDyn "Np") (\i -> (logW ! i) - mx)
+      lse = logSumExpIx @(IxDyn "Np") (shifted !)
+   in forIx @(IxDyn "Np") (\i -> exp ((shifted ! i) - lse))
 
-pfEstimateMeanTensor :: Tab ('IxDyn "Np") (Expr Double) -> Tab ('IxDyn "Np") (Expr Double) -> Expr Double
+pfEstimateMeanTensor :: Tab (IxDyn "Np") (Expr Double) -> Tab (IxDyn "Np") (Expr Double) -> Expr Double
 pfEstimateMeanTensor = dotT
 
-pfWeightSumTensor :: Tab ('IxDyn "Np") (Expr Double) -> Expr Double
-pfWeightSumTensor weights = sumIx @('IxDyn "Np") (weights !)
+pfWeightSumTensor :: Tab (IxDyn "Np") (Expr Double) -> Expr Double
+pfWeightSumTensor weights = sumIx @(IxDyn "Np") (weights !)
 
 -- | Purely functional parallel systematic resampling via 'assocScanIx' ('AddOp')
 -- prefix-sum CDF and 'sumIx' inverse-CDF rank counting.
@@ -130,17 +129,17 @@ pfResampleTensor ::
   Expr Int64 ->
   Expr Int64 ->
   Expr Double ->
-  Tab ('IxDyn "Np") (Expr Double) ->
-  Tab ('IxDyn "Np") (Expr Double) ->
-  Tab ('IxDyn "Np") (Expr Double)
+  Tab (IxDyn "Np") (Expr Double) ->
+  Tab (IxDyn "Np") (Expr Double) ->
+  Tab (IxDyn "Np") (Expr Double)
 pfResampleTensor seed stepIdx nParticlesI invNpD weights xPred =
   let kResamp = randSplitKey (randSplitKey seed (lit 0x30)) (castT stepIdx)
       cdf = assocScanIx (Proxy @AddOp) weights
       u0 = randUniform01 kResamp (lit 0) * invNpD
-   in forIx @('IxDyn "Np") $ \i ->
+   in forIx @(IxDyn "Np") $ \i ->
         let u = u0 + castT (ixOrd i) * invNpD
-            idx = minE (nParticlesI - 1) (sumIx @('IxDyn "Np") (\j -> select ((cdf ! j) .< u) (1 :: Expr Int64) 0))
-         in xPred ! ixFromOrd @('IxDyn "Np") idx
+            idx = minE (nParticlesI - 1) (sumIx @(IxDyn "Np") (\j -> select ((cdf ! j) .< u) (1 :: Expr Int64) 0))
+         in xPred ! IxOrd idx
 
 -- | Single bootstrap filter step returning @concatTab resampled [est, wSum]@.
 pfFilterStepTensor ::
@@ -148,24 +147,24 @@ pfFilterStepTensor ::
   Expr Double ->
   Expr Double ->
   Expr Int64 ->
-  Tab ('IxDyn "T") (Expr Double) ->
-  Tab ('IxDyn "Np") (Expr Double) ->
-  Tab ('IxSum ('IxDyn "Np") ('IxFin 2)) (Expr Double)
+  Tab (IxDyn "T") (Expr Double) ->
+  Tab (IxDyn "Np") (Expr Double) ->
+  Tab (IxSum (IxDyn "Np") (IxFin 2)) (Expr Double)
 pfFilterStepTensor seed procNoise obsNoise t yObsTab particles =
-  let nP = shapeSize @('IxDyn "Np")
+  let nP = shapeSize @(IxDyn "Np")
       invNp = 1.0 / castT nP
-      yObs = yObsTab ! ixFromOrd @('IxDyn "T") t
+      yObs = yObsTab ! IxOrd t
       kStep = randSplitKey (randSplitKey seed (lit 0x20)) (castT t)
       drift = 0.3 * sin (0.2 * castT t)
-      xPred = forIx @('IxDyn "Np") (\i -> 0.95 * (particles ! i) + drift + procNoise * randNormal01 kStep (castT (ixOrd i)))
-      logW = forIx @('IxDyn "Np") (\i -> let d = (yObs - (xPred ! i)) / obsNoise in (-0.5) * d * d)
+      xPred = forIx @(IxDyn "Np") (\i -> 0.95 * (particles ! i) + drift + procNoise * randNormal01 kStep (castT (ixOrd i)))
+      logW = forIx @(IxDyn "Np") (\i -> let d = (yObs - (xPred ! i)) / obsNoise in (-0.5) * d * d)
       wNorm = pfNormalizeWeightsTensor logW
       est = pfEstimateMeanTensor wNorm xPred
       wSum = pfWeightSumTensor wNorm
       resampled = pfResampleTensor seed t nP invNp wNorm xPred
    in concatTab resampled (tabFromList [est, wSum])
 
-rmseTensor :: Expr Double -> Tab ('IxDyn "T") (Expr Double) -> Tab ('IxDyn "T") (Expr Double) -> Expr Double
+rmseTensor :: Expr Double -> Tab (IxDyn "T") (Expr Double) -> Tab (IxDyn "T") (Expr Double) -> Expr Double
 rmseTensor invT a b = sqrt (quadranceT (a ^-^ b) * invT)
 
 validatePFOpts :: PFOpts -> IO ()
@@ -193,7 +192,7 @@ runWithOpts opts pOpts = do
       yObs = VS.generate nSteps (\t -> trajMat VS.! (2 * t + 1))
   p0 <- runTensorWith opts bCfg dEnvBoth pfInitParticlesTensor seed 0.5
   (_, diags) <-
-    runIterateWithCtx @('IxDyn "T") @('IxDyn "Np") @('IxFin 2)
+    runIterateWithCtx @(IxDyn "T") @(IxDyn "Np") @(IxFin 2)
       opts
       bCfg
       dEnvBoth

@@ -96,10 +96,10 @@ data IxAxis (i :: IxKind) = IxAxis
 
 -- | Type-safe shape witness matching a tensor's 'IxKind' to its 'IxAxis' handles.
 data AxisShape (i :: IxKind) where
-  AxisUnit :: AxisShape 'IxUnit
+  AxisUnit :: AxisShape IxUnit
   Axis1 :: !(IxAxis i) -> AxisShape i
-  AxisProd :: !(AxisShape i) -> !(AxisShape j) -> AxisShape ('IxProd i j)
-  AxisTag :: !(Proxy s) -> !(AxisShape i) -> AxisShape ('IxTagged s i)
+  AxisProd :: !(AxisShape i) -> !(AxisShape j) -> AxisShape (IxProd i j)
+  AxisTag :: !(Proxy s) -> !(AxisShape i) -> AxisShape (IxTagged s i)
 
 axisShapeLabels :: AxisShape i -> [Int]
 axisShapeLabels AxisUnit = []
@@ -179,10 +179,10 @@ contract3 ::
   forall sr i j k l a.
   (IxSet i, IxSet j, IxSet k, IxSet l, TensorSemiring sr a) =>
   Proxy sr ->
-  Tab ('IxProd i j) (Expr a) ->
-  Tab ('IxProd j k) (Expr a) ->
-  Tab ('IxProd k l) (Expr a) ->
-  Tab ('IxProd i l) (Expr a)
+  Tab (IxProd i j) (Expr a) ->
+  Tab (IxProd j k) (Expr a) ->
+  Tab (IxProd k l) (Expr a) ->
+  Tab (IxProd i l) (Expr a)
 contract3 p a b c = buildContract p $ do
   i <- freshAxis @i
   j <- freshAxis @j
@@ -198,11 +198,11 @@ contract4 ::
   forall sr i j k l m a.
   (IxSet i, IxSet j, IxSet k, IxSet l, IxSet m, TensorSemiring sr a) =>
   Proxy sr ->
-  Tab ('IxProd i j) (Expr a) ->
-  Tab ('IxProd j k) (Expr a) ->
-  Tab ('IxProd k l) (Expr a) ->
-  Tab ('IxProd l m) (Expr a) ->
-  Tab ('IxProd i m) (Expr a)
+  Tab (IxProd i j) (Expr a) ->
+  Tab (IxProd j k) (Expr a) ->
+  Tab (IxProd k l) (Expr a) ->
+  Tab (IxProd l m) (Expr a) ->
+  Tab (IxProd i m) (Expr a)
 contract4 p a b c d = buildContract p $ do
   i <- freshAxis @i
   j <- freshAxis @j
@@ -419,38 +419,38 @@ resolveIxLabels :: IM.IntMap (SomeSIxBox, [Int]) -> IxExpr j -> Maybe [Int]
 resolveIxLabels varMap = go
   where
     go :: IxExpr k -> Maybe [Int]
-    go (IxVar v _) = snd <$> IM.lookup v varMap
-    go (IxPair a b) = (<>) <$> go a <*> go b
-    go (IxFst p) = do
+    go (RIxVar v _) = snd <$> IM.lookup v varMap
+    go (RIxPair a b) = (<>) <$> go a <*> go b
+    go (RIxFst p) = do
       (shL, ls) <- goWithSplit p
       pure (take (length (sixFlatDims shL)) ls)
-    go (IxSnd p) = do
+    go (RIxSnd p) = do
       (shL, ls) <- goWithSplit p
       pure (drop (length (sixFlatDims shL)) ls)
-    go (IxTagE _ a) = go a
-    go (IxUntagE a) = go a
+    go (RIxTag _ a) = go a
+    go (RIxUntag a) = go a
     go _ = Nothing
 
-    goWithSplit :: IxExpr ('IxProd a b) -> Maybe (SIx a, [Int])
-    goWithSplit (IxVar v (SIxProd shL _)) = do
+    goWithSplit :: IxExpr (IxProd a b) -> Maybe (SIx a, [Int])
+    goWithSplit (RIxVar v (SIxProd shL _)) = do
       (_, ls) <- IM.lookup v varMap
       pure (shL, ls)
-    goWithSplit (IxPair a b) = do
+    goWithSplit (RIxPair a b) = do
       lsA <- go a
       lsB <- go b
       pure (ixExprShape' a, lsA <> lsB)
     goWithSplit _ = Nothing
 
     ixExprShape' :: IxExpr k -> SIx k
-    ixExprShape' (IxVar _ s) = s
-    ixExprShape' (IxConst _ s) = s
-    ixExprShape' (IxPair a b) = SIxProd (ixExprShape' a) (ixExprShape' b)
-    ixExprShape' (IxFst p) = case ixExprShape' p of SIxProd a _ -> a
-    ixExprShape' (IxSnd p) = case ixExprShape' p of SIxProd _ b -> b
-    ixExprShape' (IxInL sb a) = SIxSum (ixExprShape' a) sb
-    ixExprShape' (IxInR sa b) = SIxSum sa (ixExprShape' b)
-    ixExprShape' (IxTagE p a) = SIxTagged p (ixExprShape' a)
-    ixExprShape' (IxUntagE a) = case ixExprShape' a of SIxTagged _ s -> s
-    ixExprShape' (IxApplyIso _ _) = error "resolveIxLabels: IxApplyIso not directly contracted"
-    ixExprShape' (IxApplyPrism _ _) = error "resolveIxLabels: IxApplyPrism not directly contracted"
-    ixExprShape' (IxFromOrd s _) = s
+    ixExprShape' (RIxVar _ s) = s
+    ixExprShape' (RIxConst _ s) = s
+    ixExprShape' (RIxPair a b) = SIxProd (ixExprShape' a) (ixExprShape' b)
+    ixExprShape' (RIxFst p) = case ixExprShape' p of SIxProd a _ -> a
+    ixExprShape' (RIxSnd p) = case ixExprShape' p of SIxProd _ b -> b
+    ixExprShape' (RIxInL sb a) = SIxSum (ixExprShape' a) sb
+    ixExprShape' (RIxInR sa b) = SIxSum sa (ixExprShape' b)
+    ixExprShape' (RIxTag p a) = SIxTagged p (ixExprShape' a)
+    ixExprShape' (RIxUntag a) = case ixExprShape' a of SIxTagged _ s -> s
+    ixExprShape' (RIxApplyIso _ _) = error "resolveIxLabels: RIxApplyIso not directly contracted"
+    ixExprShape' (RIxApplyPrism _ _) = error "resolveIxLabels: RIxApplyPrism not directly contracted"
+    ixExprShape' (RIxFromOrd s _) = s

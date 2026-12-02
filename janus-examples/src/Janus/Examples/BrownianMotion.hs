@@ -39,17 +39,18 @@ import Janus.Examples.Common.CLI
 import Janus.Examples.Common.Image (writePNGViridis)
 import Janus.Examples.Common.Plot (writeCSV, writeLineSVG)
 import Janus.Tensor
-  ( Expr,
-    IxKind (..),
+  ( Dim (..),
+    Expr,
+    IxDyn,
+    IxExpr (IxPair),
     IxSet,
     Tab,
+    TensorTab,
     bindDim,
     emptyDimEnv,
     foldScalarIx,
     forIx,
     ifT,
-    ixFst,
-    ixSnd,
     linspaceTab,
     lit,
     randNormal01,
@@ -108,10 +109,10 @@ sampleBridge1D :: forall lvlIx. (IxSet lvlIx) => Expr Word64 -> Expr Double -> E
 sampleBridge1D = dyadicBridge @lvlIx (`randNormal01` lit 0)
 
 -- | Tabulate the 1D virtual Brownian bridge over inclusive @linspaceTab 0 1@.
-brownianMotion1D :: Expr Word64 -> Expr Double -> Tab ('IxDyn "N1D") (Expr Double)
+brownianMotion1D :: Expr Word64 -> Expr Double -> Tab (IxDyn "N1D") (Expr Double)
 brownianMotion1D seed _ =
   let k1D = randSplitKey seed (lit 0x3144424d)
-   in fmap (sampleBridge1D @('IxDyn "L1D") k1D) (linspaceTab @('IxDyn "N1D") 0.0 1.0)
+   in fmap (sampleBridge1D @(IxDyn "L1D") k1D) (linspaceTab @(IxDyn "N1D") 0.0 1.0)
 
 -- | 2D Faber-Schauder interior pillow obtained by composing 'dyadicBridge'
 -- with 'sampleBridge1D' (a bridge of 1D bridges).
@@ -129,9 +130,9 @@ sampleSheet2DAt :: Expr Word64 -> Expr Double -> Expr Double -> Expr Double
 sampleSheet2DAt seed s t =
   let k2D = randSplitKey seed (lit 0x3244424d)
       zCorner = randNormal01 (randSplitKey k2D (lit 0x434f524e)) (lit 0)
-      bx = sampleBridge1D @('IxDyn "L2D") (randSplitKey k2D (lit 0x45444758)) s
-      by = sampleBridge1D @('IxDyn "L2D") (randSplitKey k2D (lit 0x45444759)) t
-      pillow = brownianPillow2DAt @('IxDyn "L2D") (randSplitKey k2D (lit 0x50494c4c)) s t
+      bx = sampleBridge1D @(IxDyn "L2D") (randSplitKey k2D (lit 0x45444758)) s
+      by = sampleBridge1D @(IxDyn "L2D") (randSplitKey k2D (lit 0x45444759)) t
+      pillow = brownianPillow2DAt @(IxDyn "L2D") (randSplitKey k2D (lit 0x50494c4c)) s t
    in s * t * zCorner + t * bx + s * by + pillow
 
 -- | Tabulate the 2D Brownian sheet @W(s, t)@ over @[H, W]@, automatically
@@ -140,19 +141,18 @@ brownianSheet2D ::
   Expr Word64 ->
   Expr Double ->
   Expr Double ->
-  Tab ('IxProd ('IxDyn "H") ('IxDyn "W")) (Expr Double)
+  TensorTab '[Dyn "H", Dyn "W"] (Expr Double)
 brownianSheet2D seed _ _ =
   let k2D = randSplitKey seed (lit 0x3244424d)
       zCorner = randNormal01 (randSplitKey k2D (lit 0x434f524e)) (lit 0)
-      sGrid = linspaceTab @('IxDyn "W") 0.0 1.0
-      tGrid = linspaceTab @('IxDyn "H") 0.0 1.0
-      bxTab = forIx @('IxDyn "W") (sampleBridge1D @('IxDyn "L2D") (randSplitKey k2D (lit 0x45444758)) . (sGrid !))
-      byTab = forIx @('IxDyn "H") (sampleBridge1D @('IxDyn "L2D") (randSplitKey k2D (lit 0x45444759)) . (tGrid !))
+      sGrid = linspaceTab @(IxDyn "W") 0.0 1.0
+      tGrid = linspaceTab @(IxDyn "H") 0.0 1.0
+      bxTab = forIx @(IxDyn "W") (sampleBridge1D @(IxDyn "L2D") (randSplitKey k2D (lit 0x45444758)) . (sGrid !))
+      byTab = forIx @(IxDyn "H") (sampleBridge1D @(IxDyn "L2D") (randSplitKey k2D (lit 0x45444759)) . (tGrid !))
       kPillow = randSplitKey k2D (lit 0x50494c4c)
-   in forIx $ \p ->
-        let (i, j) = (ixFst p, ixSnd p)
-            (s, t) = (sGrid ! j, tGrid ! i)
-         in s * t * zCorner + t * (bxTab ! j) + s * (byTab ! i) + brownianPillow2DAt @('IxDyn "L2D") kPillow s t
+   in forIx $ \(IxPair i j) ->
+        let (s, t) = (sGrid ! j, tGrid ! i)
+         in s * t * zCorner + t * (bxTab ! j) + s * (byTab ! i) + brownianPillow2DAt @(IxDyn "L2D") kPillow s t
 
 -- | Min-max normalize a vector into @[0, 1]@ for PNG colormap rendering.
 normalize01 :: VS.Vector Double -> VS.Vector Double

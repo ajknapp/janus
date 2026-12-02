@@ -65,16 +65,16 @@ import Numeric (showEFloat, showFFloat)
 import System.FilePath ((</>))
 
 -- | 2D particle coordinates\/velocities\/accelerations @(N, 2)@.
-type Pos2D = 'IxProd ('IxDyn "N") ('IxFin 2)
+type Pos2D = IxProd (IxDyn "N") (IxFin 2)
 
 -- | Packed Velocity-Verlet state @(r, v, a)@.
-type MDState = 'IxProd ('IxFin 3) Pos2D
+type MDState = IxProd (IxFin 3) Pos2D
 
 -- | Output of 'verletStepTensor': @(rNext, vNext, aNext)@ plus @[U, K, px, py]@.
-type StepOut = 'IxSum MDState ('IxFin 4)
+type StepOut = IxSum MDState (IxFin 4)
 
 -- | Output of 'initForceTensor': initial acceleration @a0@ plus scalar @u0@.
-type InitForceOut = 'IxSum Pos2D 'IxUnit
+type InitForceOut = IxSum Pos2D IxUnit
 
 data MDConfig = MDConfig
   { mdParticles :: !Int,
@@ -183,22 +183,22 @@ ljPotential boxL rc eps sigma pos =
       vAtRc = 4.0 * eps * (invRc12 - invRc6)
       dvDrAtRc = (-24.0 * eps / rc) * (2.0 * invRc12 - invRc6)
       diffCoord c =
-        forIx @('IxProd ('IxDyn "N") ('IxDyn "N")) $ \ij ->
-          minImageE boxL ((pos ! ixPair (ixFst ij) c) - (pos ! ixPair (ixSnd ij) c))
-      dxTab = diffCoord (ixConst 0)
-      dyTab = diffCoord (ixConst 1)
+        forIx @(IxProd (IxDyn "N") (IxDyn "N")) $ \(IxPair i j) ->
+          minImageE boxL ((pos ! IxPair i c) - (pos ! IxPair j c))
+      dxTab = diffCoord (IxConst 0)
+      dyTab = diffCoord (IxConst 1)
       r2Tab = forIx (\ij -> let dx = dxTab ! ij; dy = dyTab ! ij in dx * dx + dy * dy)
-      active ij = ixOrd (ixFst ij) .< ixOrd (ixSnd ij) .&& (r2Tab ! ij) .< rc2
+      active ij@(IxPair (IxOrd i) (IxOrd j)) = i .< j .&& (r2Tab ! ij) .< rc2
       r2SafeTab = forIx (\ij -> select (active ij) (maxE 1.0e-12 (r2Tab ! ij)) rc2)
       vPairTab =
-        forIx @('IxProd ('IxDyn "N") ('IxDyn "N")) $ \ij ->
+        forIx @(IxProd (IxDyn "N") (IxDyn "N")) $ \ij ->
           let r2Safe = r2SafeTab ! ij
               u2 = (sigma * sigma) / r2Safe
               u6 = u2 * u2 * u2
               r = sqrt r2Safe
               vPair = 4.0 * eps * (u6 * u6 - u6) - vAtRc - (r - rc) * dvDrAtRc
            in select (active ij) vPair 0.0
-   in sumIx @('IxProd ('IxDyn "N") ('IxDyn "N")) (vPairTab !)
+   in sumIx @(IxProd (IxDyn "N") (IxDyn "N")) (vPairTab !)
 
 -- | Interatomic forces \(\mathbf{F}(\mathbf{R}) = -\nabla_{\mathbf{R}} U(\mathbf{R})\) via AD.
 ljForces ::
@@ -215,10 +215,8 @@ initPositionsTensor :: Expr Word64 -> Expr Double -> Expr Int64 -> Tab Pos2D (Ex
 initPositionsTensor seed boxL cols =
   let k = randSplitKey seed (lit 0x11)
       spacing = boxL / castT cols
-   in forIx @Pos2D $ \ix ->
-        let i = ixOrd (ixFst ix)
-            d = ixOrd (ixSnd ix)
-            gridCoord = select (d .== 0) (i `remT` cols) (i `quotT` cols)
+   in forIx @Pos2D $ \(IxPair (IxOrd i) (IxOrd d)) ->
+        let gridCoord = select (d .== 0) (i `remT` cols) (i `quotT` cols)
             jitter = 0.08 * spacing * (randUniform01 k (castT (2 * i + d)) - 0.5)
          in wrapBoxE boxL ((castT gridCoord + 0.5) * spacing + jitter)
 
@@ -227,12 +225,12 @@ initVelocitiesTensor :: Expr Word64 -> Expr Double -> Expr Double -> Tab Pos2D (
 initVelocitiesTensor seed temp invN =
   let k = randSplitKey seed (lit 0x22)
       sigmaV = sqrt (maxE 0.0 temp)
-      rawV = forIx @Pos2D $ \ix ->
-        let (zx, zy) = randNormalPair01 k (castT (ixOrd (ixFst ix)))
-         in sigmaV * select (ixOrd (ixSnd ix) .== 0) zx zy
-      meanVx = sumIx @('IxDyn "N") (\i -> rawV ! ixPair i (ixConst 0)) * invN
-      meanVy = sumIx @('IxDyn "N") (\i -> rawV ! ixPair i (ixConst 1)) * invN
-   in forIx @Pos2D (\ix -> (rawV ! ix) - select (ixOrd (ixSnd ix) .== 0) meanVx meanVy)
+      rawV = forIx @Pos2D $ \(IxPair (IxOrd i) (IxOrd d)) ->
+        let (zx, zy) = randNormalPair01 k (castT i)
+         in sigmaV * select (d .== 0) zx zy
+      meanVx = sumIx @(IxDyn "N") (\i -> rawV ! IxPair i (IxConst 0)) * invN
+      meanVy = sumIx @(IxDyn "N") (\i -> rawV ! IxPair i (IxConst 1)) * invN
+   in forIx @Pos2D (\ix@(IxPair _ (IxOrd d)) -> (rawV ! ix) - select (d .== 0) meanVx meanVy)
 
 -- | Initial potential energy and AD forces in a single 'valueAndGrad' pass.
 initForceTensor ::
@@ -264,13 +262,13 @@ verletStepTensor boxL rc eps sigma dt rCur vCur aCur =
       aNext = forIx @Pos2D (\ix -> negate (gNext ! ix))
       vNext = forIx @Pos2D (\ix -> (vCur ! ix) + 0.5 * dt * ((aCur ! ix) + (aNext ! ix)))
       keNext = 0.5 * quadranceT vNext
-      pxNext = sumIx @('IxDyn "N") (\i -> vNext ! ixPair i (ixConst 0))
-      pyNext = sumIx @('IxDyn "N") (\i -> vNext ! ixPair i (ixConst 1))
-      diags = tabFromList @('IxFin 4) [uNext, keNext, pxNext, pyNext]
+      pxNext = sumIx @(IxDyn "N") (\i -> vNext ! IxPair i (IxConst 0))
+      pyNext = sumIx @(IxDyn "N") (\i -> vNext ! IxPair i (IxConst 1))
+      diags = tabFromList @(IxFin 4) [uNext, keNext, pxNext, pyNext]
    in forIx @StepOut $ \ix ->
         ixCase
           ix
-          (\p -> tabFromList @('IxFin 3) [rNext ! ixSnd p, vNext ! ixSnd p, aNext ! ixSnd p] ! ixFst p)
+          (\(IxPair ch p) -> tabFromList @(IxFin 3) [rNext ! p, vNext ! p, aNext ! p] ! ch)
           (diags !)
 
 --------------------------------------------------------------------------------
@@ -307,19 +305,19 @@ runMD opts cfg = do
       px0 = sum [v0 VS.! (2 * i) | i <- [0 .. n - 1]]
       py0 = sum [v0 VS.! (2 * i + 1) | i <- [0 .. n - 1]]
       stepFn _t ctx st =
-        let plane k = forIx @Pos2D (\ix -> st ! ixPair (ixConst k) ix)
+        let plane k = forIx @Pos2D (\ix -> st ! IxPair (IxConst k) ix)
          in verletStepTensor
-              (ctx ! ixConst 0)
-              (ctx ! ixConst 1)
-              (ctx ! ixConst 2)
-              (ctx ! ixConst 3)
-              (ctx ! ixConst 4)
+              (ctx ! IxConst 0)
+              (ctx ! IxConst 1)
+              (ctx ! IxConst 2)
+              (ctx ! IxConst 3)
+              (ctx ! IxConst 4)
               (plane 0)
               (plane 1)
               (plane 2)
       ctxVec = VS.fromList [boxL, rc, eps, sigma, dt]
 
-  (finalSt, stepDiags) <- runIterateWithCtx @('IxFin 5) @MDState @('IxFin 4) opts bCfg dEnv nSteps stepFn ctxVec (VS.concat [r0, v0, a0])
+  (finalSt, stepDiags) <- runIterateWithCtx @(IxFin 5) @MDState @(IxFin 4) opts bCfg dEnv nSteps stepFn ctxVec (VS.concat [r0, v0, a0])
 
   let posVec = VS.slice 0 nCoord finalSt
       velVec = VS.slice nCoord nCoord finalSt

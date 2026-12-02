@@ -109,12 +109,10 @@ import Janus.Tensor.Algebra
 import Janus.Tensor.Compile.CSE (cseRawNode, maxVarInRawNode)
 import Janus.Tensor.Custom (KernelPrimSpec (..), ScalarPrimSpec (..))
 import Janus.Tensor.DSL
-  ( forIx,
+  ( IxExpr (IxPair, IxUnit),
+    forIx,
     inputTab,
-    ixConst,
-    ixFst,
     ixOrd,
-    ixSnd,
     lit,
     select,
     (!),
@@ -360,10 +358,10 @@ jvpNodeM env0 node = do
               env
                 { feScalarTangents =
                     IM.insert cVar (mkReadRef @a dcRefId) $
-                      IM.insert xVar (mkIndex dXs (IxVar ixVar sh)) (feScalarTangents env)
+                      IM.insert xVar (mkIndex dXs (RIxVar ixVar sh)) (feScalarTangents env)
                 }
         -- Rewrite cVar -> EReadSTRef cRefId, xVar -> EIndex pXs (IxVar ixVar sh)
-        let substStep = substScalarVarsInExpr (IM.fromList [(cVar, mkReadRef @a cRefId), (xVar, mkIndex pXs (IxVar ixVar sh))])
+        let substStep = substScalarVarsInExpr (IM.fromList [(cVar, mkReadRef @a cRefId), (xVar, mkIndex pXs (RIxVar ixVar sh))])
             stepP = substStep stepE
         (_, stepD0) <- jvpExprM envStep stepE
         let stepD = substStep stepD0
@@ -380,7 +378,7 @@ jvpNodeM env0 node = do
                           STNewRef 4 stepD,
                           STWriteRef cRefId (mkReadRef @a 3),
                           STWriteRef dcRefId (mkReadRef @a 4),
-                          STWriteMTab outTabId sh (IxVar ixVar sh) (mkReadRef @a 4)
+                          STWriteMTab outTabId sh (RIxVar ixVar sh) (mkReadRef @a 4)
                         ]
                     ],
                   stResult = outTabId
@@ -724,16 +722,16 @@ substScalarVarsInExpr m = go
     goH (HACons e rest) = HACons (go e) (goH rest)
     goIx :: IxExpr k -> IxExpr k
     goIx = \case
-      IxPair x y -> IxPair (goIx x) (goIx y)
-      IxFst p -> IxFst (goIx p)
-      IxSnd p -> IxSnd (goIx p)
-      IxInL s x -> IxInL s (goIx x)
-      IxInR s x -> IxInR s (goIx x)
-      IxTagE p x -> IxTagE p (goIx x)
-      IxUntagE x -> IxUntagE (goIx x)
-      IxApplyIso iso x -> IxApplyIso iso (goIx x)
-      IxApplyPrism pr x -> IxApplyPrism pr (goIx x)
-      IxFromOrd s e -> IxFromOrd s (go e)
+      RIxPair x y -> RIxPair (goIx x) (goIx y)
+      RIxFst p -> RIxFst (goIx p)
+      RIxSnd p -> RIxSnd (goIx p)
+      RIxInL s x -> RIxInL s (goIx x)
+      RIxInR s x -> RIxInR s (goIx x)
+      RIxTag p x -> RIxTag p (goIx x)
+      RIxUntag x -> RIxUntag (goIx x)
+      RIxApplyIso iso x -> RIxApplyIso iso (goIx x)
+      RIxApplyPrism pr x -> RIxApplyPrism pr (goIx x)
+      RIxFromOrd s e -> RIxFromOrd s (go e)
       other -> other
     goST = \case
       STNewRef r e -> STNewRef r (go e)
@@ -749,19 +747,19 @@ substIxVarExpr targetVar repl = goE
   where
     goIx :: forall j. IxExpr j -> IxExpr j
     goIx = \case
-      v@(IxVar vid s)
+      v@(RIxVar vid s)
         | vid == targetVar, Just Refl <- eqSIx (ixExprShape repl) s -> repl
         | otherwise -> v
-      IxPair x y -> IxPair (goIx x) (goIx y)
-      IxFst p -> IxFst (goIx p)
-      IxSnd p -> IxSnd (goIx p)
-      IxInL s x -> IxInL s (goIx x)
-      IxInR s x -> IxInR s (goIx x)
-      IxTagE p x -> IxTagE p (goIx x)
-      IxUntagE x -> IxUntagE (goIx x)
-      IxApplyIso iso x -> IxApplyIso iso (goIx x)
-      IxApplyPrism pr x -> IxApplyPrism pr (goIx x)
-      IxFromOrd s e -> IxFromOrd s (goE e)
+      RIxPair x y -> RIxPair (goIx x) (goIx y)
+      RIxFst p -> RIxFst (goIx p)
+      RIxSnd p -> RIxSnd (goIx p)
+      RIxInL s x -> RIxInL s (goIx x)
+      RIxInR s x -> RIxInR s (goIx x)
+      RIxTag p x -> RIxTag p (goIx x)
+      RIxUntag x -> RIxUntag (goIx x)
+      RIxApplyIso iso x -> RIxApplyIso iso (goIx x)
+      RIxApplyPrism pr x -> RIxApplyPrism pr (goIx x)
+      RIxFromOrd s e -> RIxFromOrd s (goE e)
       other -> other
 
     goE :: forall b. RawExpr b -> RawExpr b
@@ -883,16 +881,16 @@ substInputNode repls rootNode
 
     goIx :: IxExpr k -> State (Map.Map Digest SubstNodeBox) (IxExpr k)
     goIx = \case
-      IxPair x y -> IxPair <$> goIx x <*> goIx y
-      IxFst p -> IxFst <$> goIx p
-      IxSnd p -> IxSnd <$> goIx p
-      IxInL s x -> IxInL s <$> goIx x
-      IxInR s x -> IxInR s <$> goIx x
-      IxTagE p x -> IxTagE p <$> goIx x
-      IxUntagE x -> IxUntagE <$> goIx x
-      IxApplyIso iso x -> IxApplyIso iso <$> goIx x
-      IxApplyPrism pr x -> IxApplyPrism pr <$> goIx x
-      IxFromOrd s e -> IxFromOrd s <$> goE e
+      RIxPair x y -> RIxPair <$> goIx x <*> goIx y
+      RIxFst p -> RIxFst <$> goIx p
+      RIxSnd p -> RIxSnd <$> goIx p
+      RIxInL s x -> RIxInL s <$> goIx x
+      RIxInR s x -> RIxInR s <$> goIx x
+      RIxTag p x -> RIxTag p <$> goIx x
+      RIxUntag x -> RIxUntag <$> goIx x
+      RIxApplyIso iso x -> RIxApplyIso iso <$> goIx x
+      RIxApplyPrism pr x -> RIxApplyPrism pr <$> goIx x
+      RIxFromOrd s e -> RIxFromOrd s <$> goE e
       other -> pure other
 
     goAcc :: AccumStmt k b -> State (Map.Map Digest SubstNodeBox) (AccumStmt k b)
@@ -920,7 +918,7 @@ substInputExpr ::
 substInputExpr repls expr =
   case substInputNode repls (mkFor SIxUnit 0 expr) of
     NFor _ _ _ body -> body
-    other -> mkIndex other (IxConst 0 SIxUnit)
+    other -> mkIndex other (RIxConst 0 SIxUnit)
 
 --------------------------------------------------------------------------------
 -- 4. Pure High-Level Surface Forward-Mode AD API
@@ -1008,16 +1006,16 @@ collectInputNamesNode root =
 
     goIx :: IxExpr k -> State (Set.Set Digest, Set.Set Text.Text) ()
     goIx = \case
-      IxPair x y -> goIx x >> goIx y
-      IxFst p -> goIx p
-      IxSnd p -> goIx p
-      IxInL _ x -> goIx x
-      IxInR _ x -> goIx x
-      IxTagE _ x -> goIx x
-      IxUntagE x -> goIx x
-      IxApplyIso _ x -> goIx x
-      IxApplyPrism _ x -> goIx x
-      IxFromOrd _ e -> goE e
+      RIxPair x y -> goIx x >> goIx y
+      RIxFst p -> goIx p
+      RIxSnd p -> goIx p
+      RIxInL _ x -> goIx x
+      RIxInR _ x -> goIx x
+      RIxTag _ x -> goIx x
+      RIxUntag x -> goIx x
+      RIxApplyIso _ x -> goIx x
+      RIxApplyPrism _ x -> goIx x
+      RIxFromOrd _ e -> goE e
       _ -> pure ()
 
 -- | Jacobian-vector product @(f(x), J_f(x) * dx)@ for any pure Tensor DSL
@@ -1051,8 +1049,8 @@ jvpScalar ::
   Tab i (Expr a) ->
   (Expr a, Expr a)
 jvpScalar f x dx =
-  let (pTab, dTab) = jvp (\t -> forIx @'IxUnit (\_ -> f t)) x dx
-   in (pTab ! ixConst 0, dTab ! ixConst 0)
+  let (pTab, dTab) = jvp (\t -> forIx @IxUnit (\_ -> f t)) x dx
+   in (pTab ! IxUnit, dTab ! IxUnit)
 
 -- | Scalar-to-scalar JVP @(f(x), f'(x) * dx)@.
 jvpScalar1 ::
@@ -1063,7 +1061,7 @@ jvpScalar1 ::
   Expr a ->
   (Expr a, Expr a)
 jvpScalar1 f x dx =
-  jvpScalar (\t -> f (t ! ixConst 0)) (forIx @'IxUnit (\_ -> x)) (forIx @'IxUnit (\_ -> dx))
+  jvpScalar (\t -> f (t ! IxUnit)) (forIx @IxUnit (\_ -> x)) (forIx @IxUnit (\_ -> dx))
 
 -- | Two-argument tensor JVP @(f(x, y), J_x f * dx + J_y f * dy)@.
 jvp2 ::
@@ -1096,8 +1094,8 @@ jvp2Scalar ::
   (Tab i (Expr a), Tab j (Expr a)) ->
   (Expr a, Expr a)
 jvp2Scalar f xy dxy =
-  let (pTab, dTab) = jvp2 (\a b -> forIx @'IxUnit (\_ -> f a b)) xy dxy
-   in (pTab ! ixConst 0, dTab ! ixConst 0)
+  let (pTab, dTab) = jvp2 (\a b -> forIx @IxUnit (\_ -> f a b)) xy dxy
+   in (pTab ! IxUnit, dTab ! IxUnit)
 
 -- | Directional derivative @J_f(x) * v@ (discarding the primal value).
 directionalDeriv ::
@@ -1117,7 +1115,7 @@ jacobianFwd ::
   (IxSet i, IxSet j, TensorScalar a, Floating a, Ord a, Show a) =>
   (Tab i (Expr a) -> Tab j (Expr a)) ->
   Tab i (Expr a) ->
-  Tab ('IxProd j i) (Expr a)
+  Tab (IxProd j i) (Expr a)
 jacobianFwd f x =
   case sixStaticSize (six @i) of
     Just n ->
@@ -1129,21 +1127,18 @@ jacobianFwd f x =
           (_, d0) = jvpNode (Map.singleton nmX (RawNodeDyn (six @i) (buildNode (materialize (inputTab @i @a nmV))))) rawOut
           dOutSym = substInputNode (Map.singleton nmX (RawNodeDyn (six @i) xNode)) d0
           oneHot c =
-            mkFor (six @i) 0 (mkSelect (mkCmp CEq (mkOrd (IxVar 0 (six @i))) (mkLit (fromIntegral c :: Int64))) (mkLit 1) (mkLit 0))
+            mkFor (six @i) 0 (mkSelect (mkCmp CEq (mkOrd (RIxVar 0 (six @i))) (mkLit (fromIntegral c :: Int64))) (mkLit 1) (mkLit 0))
           cols =
             [ rawNodeToTab (substInputNode (Map.singleton nmV (RawNodeDyn (six @i) (oneHot c))) dOutSym)
               | c <- [0 .. n - 1]
             ]
-       in forIx @('IxProd j i) $ \p ->
-            let jIx = ixFst p
-                iOrd = ixOrd (ixSnd p)
+       in forIx @(IxProd j i) $ \(IxPair jIx iIx) ->
+            let iOrd = ixOrd iIx
              in foldr
                   (\(c, colTab) acc -> select (iOrd .== lit (fromIntegral c :: Int64)) (colTab ! jIx) acc)
                   0
                   (zip [0 :: Int ..] cols)
     Nothing ->
-      forIx @('IxProd j i) $ \p ->
-        let jIx = ixFst p
-            iIx = ixSnd p
-            basis = forIx @i (\k -> select (ixOrd k .== ixOrd iIx) 1 0)
+      forIx @(IxProd j i) $ \(IxPair jIx iIx) ->
+        let basis = forIx @i (\k -> select (ixOrd k .== ixOrd iIx) 1 0)
          in snd (jvp f x basis) ! jIx

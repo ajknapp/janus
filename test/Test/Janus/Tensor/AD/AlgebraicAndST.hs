@@ -27,7 +27,7 @@ import Janus.Tensor.Compile
   )
 import Janus.Tensor.Contract.Recognize (contract3, contract4)
 import Janus.Tensor.DSL
-import Janus.Tensor.IR (AccumProgram (..), AccumStmt (..), Expr, RawExpr (..), RawNode (..), STProgram (..), STStmt (..), Tab, buildNode, materialize)
+import Janus.Tensor.IR (AccumProgram (..), AccumStmt (..), Expr, Ix, RawExpr (..), RawNode (..), STProgram (..), STStmt (..), Tab, buildNode, materialize)
 import Janus.Tensor.Index
 import Janus.Tensor.Lower.CPU
   ( AssocScanMode (..),
@@ -123,7 +123,7 @@ checkKoggeStoneBackends = do
       cuMultiCfg = defaultCUDACompileConfig {cudaBlockSize = 8}
       xs64 = VS.generate 64 (\k -> fromIntegral ((k * 7 + 3) `mod` 13) * 0.25 - 1.0 :: Double)
 
-      ksProg :: Tab ('IxFin 64) (Expr Double) -> Tab ('IxFin 64) (Expr Double)
+      ksProg :: Tab (IxFin 64) (Expr Double) -> Tab (IxFin 64) (Expr Double)
       ksProg = koggeStoneScan (Proxy @AddOp)
 
   rIO <- runTensorIO serialCfg emptyDimEnv ksProg xs64
@@ -139,15 +139,15 @@ checkKoggeStoneBackends = do
   assertVecApprox "Kogge-Stone Multi-Block CUDADejaFu vs IO" 1e-11 rIO rDF
 
   -- Also verify koggeStoneAccum & koggeStoneScanPoly
-  accVal <- runTensorC bCfg ksCfg emptyDimEnv (\(t :: Tab ('IxFin 64) (Expr Double)) -> forIx @'IxUnit (\_ -> koggeStoneAccum (Proxy @AddOp) t)) xs64
+  accVal <- runTensorC bCfg ksCfg emptyDimEnv (\(t :: Tab (IxFin 64) (Expr Double)) -> forIx @IxUnit (\_ -> koggeStoneAccum (Proxy @AddOp) t)) xs64
   assertBool "koggeStoneAccum == sum" (approxVal 1e-11 (VS.sum xs64) (accVal VS.! 0))
-  polyRes <- runTensorIO ksCfg emptyDimEnv (koggeStoneScanPoly @('IxFin 5) letTab (+) select) (VS.fromList [1.0, 2.0, 3.0, 4.0, 5.0 :: Double])
+  polyRes <- runTensorIO ksCfg emptyDimEnv (koggeStoneScanPoly @(IxFin 5) letTab (+) select) (VS.fromList [1.0, 2.0, 3.0, 4.0, 5.0 :: Double])
   assertVecApprox "koggeStoneScanPoly" 1e-12 (VS.fromList [1.0, 3.0, 6.0, 10.0, 15.0]) polyRes
 
   -- Verify koggeStoneAffineScan: x_t = a_t * x_{t-1} + b_t
   let aVec = VS.fromList [0.5, 0.8, -0.3, 1.2, 0.4, 0.9 :: Double]
       bVec = VS.fromList [1.0, 2.0, -1.0, 0.5, 3.0, -0.5 :: Double]
-      affProg :: Tab ('IxFin 6) (Expr Double) -> Tab ('IxFin 6) (Expr Double) -> Tab ('IxFin 6) (Expr Double)
+      affProg :: Tab (IxFin 6) (Expr Double) -> Tab (IxFin 6) (Expr Double) -> Tab (IxFin 6) (Expr Double)
       affProg = koggeStoneAffineScan
   affIO <- runTensorIO ksCfg emptyDimEnv affProg aVec bVec
   affC <- runTensorC bCfg ksCfg emptyDimEnv affProg aVec bVec
@@ -164,20 +164,20 @@ checkKoggeStoneBackends = do
 -- 2. AD of Kogge-Stone AssocScan & Reduce across Monoids
 --------------------------------------------------------------------------------
 
-checkAllScanModes :: String -> (Tab ('IxFin 6) (Expr Double) -> Expr Double) -> VS.Vector Double -> Assertion
+checkAllScanModes :: String -> (Tab (IxFin 6) (Expr Double) -> Expr Double) -> VS.Vector Double -> Assertion
 checkAllScanModes label f pt = do
   bCfg <- getBuildCfg
   let ksCfg = defaultCompileConfig {ccUseParallel = True, ccParallelThreshold = 1, ccAssocScanMode = AssocScanKoggeStone}
       cuCfg = defaultCUDACompileConfig {cudaBlockSize = 4}
       vVec = VS.fromList [0.4, 0.1, -0.3, 0.5, 0.2, -0.6 :: Double]
-      vTab = fromListTab @('IxFin 6) vVec
-      evalS xv = fmap (VS.! 0) (runTensorIO ksCfg emptyDimEnv (\t -> forIx @'IxUnit (\_ -> f t)) xv)
+      vTab = fromListTab @(IxFin 6) vVec
+      evalS xv = fmap (VS.! 0) (runTensorIO ksCfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> f t)) xv)
   gFD <- fdGrad 1.0e-6 evalS pt
   gRev <- runTensorIO ksCfg emptyDimEnv (grad f) pt
   gC <- runTensorC bCfg ksCfg emptyDimEnv (grad f) pt
   gCU <- runTensorCUDAIO cuCfg emptyDimEnv (grad f) pt
-  jvpS <- runTensorIO ksCfg emptyDimEnv (\t -> forIx @'IxUnit (\_ -> snd (jvpScalar f t vTab))) pt
-  lapS <- runTensorIO ksCfg emptyDimEnv (\t -> forIx @'IxUnit (\_ -> laplacian f t)) pt
+  jvpS <- runTensorIO ksCfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> snd (jvpScalar f t vTab))) pt
+  lapS <- runTensorIO ksCfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> laplacian f t)) pt
   hMat <- runTensorIO ksCfg emptyDimEnv (hessian f) pt
   let trH = sum [hMat VS.! (k * 6 + k) | k <- [0 .. 5]]
   assertVecApprox (label <> " grad vs FD") 1e-5 gFD gRev
@@ -190,11 +190,11 @@ checkKoggeStoneAddMulAD :: Assertion
 checkKoggeStoneAddMulAD = do
   let ksCfg = defaultCompileConfig {ccUseParallel = True, ccParallelThreshold = 1, ccAssocScanMode = AssocScanKoggeStone}
       xVec = VS.fromList [1.2, 0.8, 1.5, 0.6, 2.1, 0.9 :: Double]
-      wTab = fromListTab @('IxFin 6) (VS.fromList [0.3, -0.5, 0.7, 0.2, -0.4, 0.6 :: Double])
-  checkAllScanModes "koggeStoneScan AddOp" (\t -> let s = koggeStoneScan (Proxy @AddOp) t in sumIx @('IxFin 6) (\i -> (wTab ! i) * sin (s ! i))) xVec
-  checkAllScanModes "koggeStoneScan MulOp" (\t -> let s = koggeStoneScan (Proxy @MulOp) t in sumIx @('IxFin 6) (\i -> (wTab ! i) * (s ! i))) xVec
+      wTab = fromListTab @(IxFin 6) (VS.fromList [0.3, -0.5, 0.7, 0.2, -0.4, 0.6 :: Double])
+  checkAllScanModes "koggeStoneScan AddOp" (\t -> let s = koggeStoneScan (Proxy @AddOp) t in sumIx @(IxFin 6) (\i -> (wTab ! i) * sin (s ! i))) xVec
+  checkAllScanModes "koggeStoneScan MulOp" (\t -> let s = koggeStoneScan (Proxy @MulOp) t in sumIx @(IxFin 6) (\i -> (wTab ! i) * (s ! i))) xVec
   let xWithZero = VS.fromList [1.5, 0.0, 2.0, -0.5, 3.0, 0.4 :: Double]
-      mulRed :: Tab ('IxFin 6) (Expr Double) -> Expr Double
+      mulRed :: Tab (IxFin 6) (Expr Double) -> Expr Double
       mulRed t = reduceIx (Proxy @MulOp) (\i -> t ! i)
   gMulZero <- runTensorIO ksCfg emptyDimEnv (grad mulRed) xWithZero
   assertVecApprox "reduceIx MulOp with zero element" 1e-11 (VS.fromList [0, -1.8, 0, 0, 0, 0]) gMulZero
@@ -202,19 +202,19 @@ checkKoggeStoneAddMulAD = do
 checkKoggeStoneExtremumLseAD :: Assertion
 checkKoggeStoneExtremumLseAD = do
   let xVec = VS.fromList [1.2, 0.8, 1.5, 0.6, 2.1, 0.9 :: Double]
-      wTab = fromListTab @('IxFin 6) (VS.fromList [0.3, -0.5, 0.7, 0.2, -0.4, 0.6 :: Double])
-  checkAllScanModes "koggeStoneScan MaxOp" (\t -> let s = koggeStoneScan (Proxy @MaxOp) t in sumIx @('IxFin 6) (\i -> (wTab ! i) * (s ! i))) xVec
-  checkAllScanModes "koggeStoneScan MinOp" (\t -> let s = koggeStoneScan (Proxy @MinOp) t in sumIx @('IxFin 6) (\i -> (wTab ! i) * (s ! i))) xVec
-  checkAllScanModes "koggeStoneScan LogSumExpOp" (\t -> let s = koggeStoneScan (Proxy @LogSumExpOp) t in sumIx @('IxFin 6) (\i -> (wTab ! i) * (s ! i))) xVec
-  checkAllScanModes "reduceIx LogSumExpOp" (\t -> logSumExpIx @('IxFin 6) (\i -> (t ! i) * (t ! i) * 0.3 + (t ! i))) xVec
+      wTab = fromListTab @(IxFin 6) (VS.fromList [0.3, -0.5, 0.7, 0.2, -0.4, 0.6 :: Double])
+  checkAllScanModes "koggeStoneScan MaxOp" (\t -> let s = koggeStoneScan (Proxy @MaxOp) t in sumIx @(IxFin 6) (\i -> (wTab ! i) * (s ! i))) xVec
+  checkAllScanModes "koggeStoneScan MinOp" (\t -> let s = koggeStoneScan (Proxy @MinOp) t in sumIx @(IxFin 6) (\i -> (wTab ! i) * (s ! i))) xVec
+  checkAllScanModes "koggeStoneScan LogSumExpOp" (\t -> let s = koggeStoneScan (Proxy @LogSumExpOp) t in sumIx @(IxFin 6) (\i -> (wTab ! i) * (s ! i))) xVec
+  checkAllScanModes "reduceIx LogSumExpOp" (\t -> logSumExpIx @(IxFin 6) (\i -> (t ! i) * (t ! i) * 0.3 + (t ! i))) xVec
 
 checkKoggeStoneAffineAD :: Assertion
 checkKoggeStoneAffineAD = do
   let xVec = VS.fromList [1.2, 0.8, 1.5, 0.6, 2.1, 0.9 :: Double]
-      wTab = fromListTab @('IxFin 6) (VS.fromList [0.3, -0.5, 0.7, 0.2, -0.4, 0.6 :: Double])
-      aConst = fromListTab @('IxFin 6) (VS.fromList [0.7, -0.4, 0.9, 0.5, -0.6, 0.8])
-  checkAllScanModes "koggeStoneAffineScan w.r.t. b" (\b -> let s = koggeStoneAffineScan aConst b in sumIx @('IxFin 6) (\i -> (wTab ! i) * (s ! i) * (s ! i))) xVec
-  checkAllScanModes "koggeStoneAffineScan w.r.t. a" (\a -> let s = koggeStoneAffineScan a wTab in sumIx @('IxFin 6) (\i -> sin (s ! i))) xVec
+      wTab = fromListTab @(IxFin 6) (VS.fromList [0.3, -0.5, 0.7, 0.2, -0.4, 0.6 :: Double])
+      aConst = fromListTab @(IxFin 6) (VS.fromList [0.7, -0.4, 0.9, 0.5, -0.6, 0.8])
+  checkAllScanModes "koggeStoneAffineScan w.r.t. b" (\b -> let s = koggeStoneAffineScan aConst b in sumIx @(IxFin 6) (\i -> (wTab ! i) * (s ! i) * (s ! i))) xVec
+  checkAllScanModes "koggeStoneAffineScan w.r.t. a" (\a -> let s = koggeStoneAffineScan a wTab in sumIx @(IxFin 6) (\i -> sin (s ! i))) xVec
 
 --------------------------------------------------------------------------------
 -- 3. AD of AccumM (NRunAccum) & NScatter across Commutative Monoids
@@ -227,65 +227,69 @@ checkAccumAndScatterAD = do
       cuCfg = defaultCUDACompileConfig {cudaBlockSize = 8}
       xVec = VS.fromList [1.1, 0.6, 1.8, 0.9, 1.4, 0.5 :: Double]
       vVec = VS.fromList [0.2, -0.3, 0.5, 0.1, -0.4, 0.6 :: Double]
-      vTab = fromListTab @('IxFin 6) vVec
+      vTab = fromListTab @(IxFin 6) vVec
 
       -- AddOp AccumM histogram with collisions: buckets 0,1,2,0,1,2
-      accumAddLoss :: Tab ('IxFin 6) (Expr Double) -> Expr Double
+      accumAddLoss :: Tab (IxFin 6) (Expr Double) -> Expr Double
       accumAddLoss xs =
         let hist = runAccum (Proxy @AddOp) $ \ref ->
-              parForAccum @('IxFin 6) $ \i -> do
-                let b = ixFromOrd @('IxFin 3) (remT (ixOrd i) 3)
+              parForAccum @(IxFin 6) $ \i@(IxOrd iOrd) -> do
+                let b :: Ix '[Sta 3]
+                    b = IxOrd (remT iOrd 3)
                 accumWrite ref b (sin (xs ! i) + (xs ! i) * (xs ! i))
-         in sumIx @('IxFin 3) (\b -> (hist ! b) * (hist ! b) * (castT (ixOrd b) + 1.0))
+         in sumIx @(IxFin 3) (\b -> (hist ! b) * (hist ! b) * (castT (ixOrd b) + 1.0))
 
       -- LogAddExpOp AccumM
-      accumLseLoss :: Tab ('IxFin 6) (Expr Double) -> Expr Double
+      accumLseLoss :: Tab (IxFin 6) (Expr Double) -> Expr Double
       accumLseLoss xs =
         let hist = runAccum (Proxy @LogAddExpOp) $ \ref ->
-              parForAccum @('IxFin 6) $ \i -> do
-                let b = ixFromOrd @('IxFin 3) (remT (ixOrd i) 3)
+              parForAccum @(IxFin 6) $ \i@(IxOrd iOrd) -> do
+                let b :: Ix '[Sta 3]
+                    b = IxOrd (remT iOrd 3)
                 accumWrite ref b (xs ! i)
-         in sumIx @('IxFin 3) (\b -> (hist ! b) * (castT (ixOrd b) + 0.5))
+         in sumIx @(IxFin 3) (\b -> (hist ! b) * (castT (ixOrd b) + 0.5))
 
       -- MaxOp AccumM (strictly distinct per bucket: 1.1 vs 0.9, 0.6 vs 1.4, 1.8 vs 0.5)
-      accumMaxLoss :: Tab ('IxFin 6) (Expr Double) -> Expr Double
+      accumMaxLoss :: Tab (IxFin 6) (Expr Double) -> Expr Double
       accumMaxLoss xs =
         let hist = runAccum (Proxy @MaxOp) $ \ref ->
-              parForAccum @('IxFin 6) $ \i -> do
-                let b = ixFromOrd @('IxFin 3) (remT (ixOrd i) 3)
+              parForAccum @(IxFin 6) $ \i@(IxOrd iOrd) -> do
+                let b :: Ix '[Sta 3]
+                    b = IxOrd (remT iOrd 3)
                 accumWrite ref b (xs ! i)
-         in sumIx @('IxFin 3) (\b -> (hist ! b) * (castT (ixOrd b) + 1.0))
+         in sumIx @(IxFin 3) (\b -> (hist ! b) * (castT (ixOrd b) + 1.0))
 
       -- MulOp AccumM
-      accumMulLoss :: Tab ('IxFin 6) (Expr Double) -> Expr Double
+      accumMulLoss :: Tab (IxFin 6) (Expr Double) -> Expr Double
       accumMulLoss xs =
         let hist = runAccum (Proxy @MulOp) $ \ref ->
-              parForAccum @('IxFin 6) $ \i -> do
-                let b = ixFromOrd @('IxFin 3) (remT (ixOrd i) 3)
+              parForAccum @(IxFin 6) $ \i@(IxOrd iOrd) -> do
+                let b :: Ix '[Sta 3]
+                    b = IxOrd (remT iOrd 3)
                 accumWrite ref b (xs ! i)
-         in sumIx @('IxFin 3) (\b -> (hist ! b) * (castT (ixOrd b) + 1.0))
+         in sumIx @(IxFin 3) (\b -> (hist ! b) * (castT (ixOrd b) + 1.0))
 
       -- NScatter AddOp
-      scatterLoss :: Tab ('IxFin 6) (Expr Double) -> Expr Double
+      scatterLoss :: Tab (IxFin 6) (Expr Double) -> Expr Double
       scatterLoss xs =
         let sc =
-              scatterM @AddOp @('IxFin 3) @('IxFin 6)
+              scatterM @AddOp @(IxFin 3) @(IxFin 6)
                 (Proxy @AddOp)
-                (\i -> ixFromOrd @('IxFin 3) (remT (ixOrd i) 3))
+                (\(IxOrd iOrd) -> IxOrd (remT iOrd 3))
                 (\i -> (xs ! i) * (xs ! i))
-         in sumIx @('IxFin 3) (\b -> sin (sc ! b) + (sc ! b))
+         in sumIx @(IxFin 3) (\b -> sin (sc ! b) + (sc ! b))
 
-      checkLoss :: String -> (Tab ('IxFin 6) (Expr Double) -> Expr Double) -> Assertion
+      checkLoss :: String -> (Tab (IxFin 6) (Expr Double) -> Expr Double) -> Assertion
       checkLoss name f = do
-        let evalS xv = fmap (VS.! 0) (runTensorIO parCfg emptyDimEnv (\t -> forIx @'IxUnit (\_ -> f t)) xv)
+        let evalS xv = fmap (VS.! 0) (runTensorIO parCfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> f t)) xv)
         gFD <- fdGrad 1.0e-6 evalS xVec
         gIO <- runTensorIO parCfg emptyDimEnv (grad f) xVec
         gC <- runTensorC bCfg parCfg emptyDimEnv (grad f) xVec
         gCU <- runTensorCUDAIO cuCfg emptyDimEnv (grad f) xVec
         (eDF, _) <- runTensorCUDADejaFu cuCfg emptyDimEnv (grad f) xVec
         gDF <- either (\c -> assertFailure (name <> " CUDADejaFu failed: " <> show c)) pure eDF
-        jvpS <- runTensorIO parCfg emptyDimEnv (\t -> forIx @'IxUnit (\_ -> snd (jvpScalar f t vTab))) xVec
-        lapS <- runTensorIO parCfg emptyDimEnv (\t -> forIx @'IxUnit (\_ -> laplacian f t)) xVec
+        jvpS <- runTensorIO parCfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> snd (jvpScalar f t vTab))) xVec
+        lapS <- runTensorIO parCfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> laplacian f t)) xVec
         hMat <- runTensorIO parCfg emptyDimEnv (hessian f) xVec
         let trH = sum [hMat VS.! (k * 6 + k) | k <- [0 .. 5]]
         assertVecApprox (name <> " grad vs FD") 1e-5 gFD gIO
@@ -352,25 +356,25 @@ checkSemiringContractAD = do
       bVec = VS.fromList [0.6, 1.3, -0.2, 0.9, -0.4, 0.7 :: Double] -- 3x2
       cVec = VS.fromList [0.5, -0.3, 1.2, 0.8 :: Double] -- 2x2
       dVec = VS.fromList [0.9, 0.4, -0.6, 1.1 :: Double] -- 2x2
-      bTab = fromListTab @('IxProd ('IxFin 3) ('IxFin 2)) bVec
-      cTab = fromListTab @('IxProd ('IxFin 2) ('IxFin 2)) cVec
-      dTab = fromListTab @('IxProd ('IxFin 2) ('IxFin 2)) dVec
+      bTab = fromListTab @(IxProd (IxFin 3) (IxFin 2)) bVec
+      cTab = fromListTab @(IxProd (IxFin 2) (IxFin 2)) cVec
+      dTab = fromListTab @(IxProd (IxFin 2) (IxFin 2)) dVec
       vVec = VS.fromList [0.3, -0.2, 0.5, 0.1, -0.4, 0.7 :: Double]
-      vTab = fromListTab @('IxProd ('IxFin 2) ('IxFin 3)) vVec
+      vTab = fromListTab @(IxProd (IxFin 2) (IxFin 3)) vVec
 
       checkSR :: forall sr. (TensorSemiring sr Double) => String -> Proxy sr -> Assertion
       checkSR name pSR = do
-        let loss3 :: Tab ('IxProd ('IxFin 2) ('IxFin 3)) (Expr Double) -> Expr Double
+        let loss3 :: Tab (IxProd (IxFin 2) (IxFin 3)) (Expr Double) -> Expr Double
             loss3 a =
               let res = contract3 pSR a bTab cTab
-               in sumIx @('IxProd ('IxFin 2) ('IxFin 2)) (\p -> (res ! p) * (res ! p) * 0.5 + (res ! p))
-            evalS xv = fmap (VS.! 0) (runTensorIO parCfg emptyDimEnv (\t -> forIx @'IxUnit (\_ -> loss3 t)) xv)
+               in sumIx @(IxProd (IxFin 2) (IxFin 2)) (\p -> (res ! p) * (res ! p) * 0.5 + (res ! p))
+            evalS xv = fmap (VS.! 0) (runTensorIO parCfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> loss3 t)) xv)
         gFD <- fdGrad 1.0e-6 evalS aVec
         gIO <- runTensorIO parCfg emptyDimEnv (grad loss3) aVec
         gC <- runTensorC bCfg parCfg emptyDimEnv (grad loss3) aVec
         gCU <- runTensorCUDAIO cuCfg emptyDimEnv (grad loss3) aVec
-        jvpS <- runTensorIO parCfg emptyDimEnv (\t -> forIx @'IxUnit (\_ -> snd (jvpScalar loss3 t vTab))) aVec
-        lapS <- runTensorIO parCfg emptyDimEnv (\t -> forIx @'IxUnit (\_ -> laplacian loss3 t)) aVec
+        jvpS <- runTensorIO parCfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> snd (jvpScalar loss3 t vTab))) aVec
+        lapS <- runTensorIO parCfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> laplacian loss3 t)) aVec
         hMat <- runTensorIO parCfg emptyDimEnv (hessian loss3) aVec
         let trH = sum [hMat VS.! (k * 6 + k) | k <- [0 .. 5]]
         assertVecApprox (name <> " 3-way contract grad vs FD") 1e-5 gFD gIO
@@ -385,14 +389,14 @@ checkSemiringContractAD = do
   checkSR "TropicalMinSR" (Proxy @TropicalMinSR)
 
   -- Verify StandardSR 4-way contraction AD and that the emitted adjoint IR uses NContract!
-  let loss4 :: Tab ('IxProd ('IxFin 2) ('IxFin 3)) (Expr Double) -> Expr Double
+  let loss4 :: Tab (IxProd (IxFin 2) (IxFin 3)) (Expr Double) -> Expr Double
       loss4 a =
         let res = contract4 (Proxy @StandardSR) a bTab cTab dTab
-         in sumIx @('IxProd ('IxFin 2) ('IxFin 2)) (\p -> res ! p)
-      grad4Node = buildNode (materialize (grad loss4 (inputTab @('IxProd ('IxFin 2) ('IxFin 3)) @Double "A")))
+         in sumIx @(IxProd (IxFin 2) (IxFin 2)) (\p -> res ! p)
+      grad4Node = buildNode (materialize (grad loss4 (inputTab @(IxProd (IxFin 2) (IxFin 3)) @Double "A")))
   assertBool "StandardSR adjoint must emit NContract (feeds back into contraction planner!)" (hasContractNode grad4Node)
 
-  let eval4 xv = fmap (VS.! 0) (runTensorIO parCfg emptyDimEnv (\t -> forIx @'IxUnit (\_ -> loss4 t)) xv)
+  let eval4 xv = fmap (VS.! 0) (runTensorIO parCfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> loss4 t)) xv)
   g4FD <- fdGrad 1.0e-6 eval4 aVec
   g4IO <- runTensorIO parCfg emptyDimEnv (grad loss4) aVec
   assertVecApprox "StandardSR 4-way contract grad vs FD" 1e-5 g4FD g4IO
@@ -408,22 +412,21 @@ checkTensorSTAD = do
       cuCfg = defaultCUDACompileConfig {cudaBlockSize = 8}
       xVec = VS.fromList [0.6, -0.4, 0.9, 0.3 :: Double]
       vVec = VS.fromList [0.5, -0.2, 0.4, 0.7 :: Double]
-      vTab = fromListTab @('IxFin 4) vVec
+      vTab = fromListTab @(IxFin 4) vVec
 
       -- Stateful TensorST program exercising TRef, MTab, forST_, whenST, and bounded whileST!
-      stTabProg :: Tab ('IxFin 4) (Expr Double) -> Tab ('IxFin 4) (Expr Double)
+      stTabProg :: Tab (IxFin 4) (Expr Double) -> Tab (IxFin 4) (Expr Double)
       stTabProg xs = runTensorST $ do
         accRef <- newTRef (0.5 :: Expr Double)
         buf <- newMTab xs
         -- Loop 1: forST_ updating both TRef and MTab with whenST branch
-        forST_ @('IxFin 4) $ \i -> do
+        forST_ @(IxFin 4) $ \i -> do
           cur <- readMTab buf i
           prevAcc <- readTRef accRef
           let nxt = prevAcc * 0.6 + sin cur + cur * cur * 0.25
           writeTRef accRef nxt
           whenST (ixOrd i .> 0) $ do
-            let prevIx = ixFromOrd @('IxFin 4) (ixOrd i - 1)
-            pVal <- readMTab buf prevIx
+            pVal <- readMTab buf (IxOrd (ixOrd i - 1))
             writeMTab buf i (cur + 0.3 * pVal + 0.2 * nxt)
         -- Loop 2: bounded whileST (3 iterations of nonlinear relaxation on accRef)
         iterRef@(TRef iterId) <- newTRef (0 :: Expr Int64)
@@ -433,24 +436,24 @@ checkTensorSTAD = do
           writeTRef accRef (aVal * 0.75 + cos aVal * 0.2)
           writeTRef iterRef (k + 1)
         finAcc <- readTRef accRef
-        forST_ @('IxFin 4) $ \i -> do
+        forST_ @(IxFin 4) $ \i -> do
           cur <- readMTab buf i
           writeMTab buf i (cur + 0.5 * finAcc)
         freezeMTab buf
 
-      stLoss :: Tab ('IxFin 4) (Expr Double) -> Expr Double
+      stLoss :: Tab (IxFin 4) (Expr Double) -> Expr Double
       stLoss xs =
         let out = stTabProg xs
             -- Also include ERunSTScalar!
             sc = runTensorSTScalar $ do
-              r <- newTRef (xs ! ixConst 0)
-              forST_ @('IxFin 4) $ \i -> do
+              r <- newTRef (xs ! IxConst 0)
+              forST_ @(IxFin 4) $ \i -> do
                 v <- readTRef r
                 writeTRef r (v * 0.5 + (xs ! i) * (xs ! i))
               readTRef r
-         in sumIx @('IxFin 4) (\i -> (out ! i) * (out ! i) * 0.5) + sc
+         in sumIx @(IxFin 4) (\i -> (out ! i) * (out ! i) * 0.5) + sc
 
-      evalS xv = fmap (VS.! 0) (runTensorIO parCfg emptyDimEnv (\t -> forIx @'IxUnit (\_ -> stLoss t)) xv)
+      evalS xv = fmap (VS.! 0) (runTensorIO parCfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> stLoss t)) xv)
 
   gFD <- fdGrad 1.0e-6 evalS xVec
   gIO <- runTensorIO parCfg emptyDimEnv (grad stLoss) xVec
@@ -459,8 +462,8 @@ checkTensorSTAD = do
   (eDF, _) <- runTensorCUDADejaFu cuCfg emptyDimEnv (grad stLoss) xVec
   gDF <- either (\c -> assertFailure ("TensorST grad CUDADejaFu failed: " <> show c)) pure eDF
 
-  jvpS <- runTensorIO parCfg emptyDimEnv (\t -> forIx @'IxUnit (\_ -> snd (jvpScalar stLoss t vTab))) xVec
-  lapS <- runTensorIO parCfg emptyDimEnv (\t -> forIx @'IxUnit (\_ -> laplacian stLoss t)) xVec
+  jvpS <- runTensorIO parCfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> snd (jvpScalar stLoss t vTab))) xVec
+  lapS <- runTensorIO parCfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> laplacian stLoss t)) xVec
   hMat <- runTensorIO parCfg emptyDimEnv (hessian stLoss) xVec
   let trH = sum [hMat VS.! (k * 4 + k) | k <- [0 .. 3]]
 

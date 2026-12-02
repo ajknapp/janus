@@ -74,9 +74,9 @@ assertVecApprox msg tol expected actual = do
 testLetExprAndAD :: Assertion
 testLetExprAndAD = do
   bCfg <- mkTestBuildCfg
-  let fn :: Tab ('IxFin 3) (Expr Double) -> Expr Double
+  let fn :: Tab (IxFin 3) (Expr Double) -> Expr Double
       fn xs =
-        sumIx @('IxFin 3) $ \i ->
+        sumIx @(IxFin 3) $ \i ->
           letExpr (sin (xs ! i) + 0.5 * (xs ! i) * (xs ! i)) $ \u ->
             letExpr (u * u + exp (0.25 * u)) $ \v ->
               v + 0.1 * u * v
@@ -87,7 +87,7 @@ testLetExprAndAD = do
   assertApprox "letExpr IO vs C" 1e-12 valIO valC
 
   -- Reverse-mode grad vs central finite differences
-  let gradFn :: Tab ('IxFin 3) (Expr Double) -> Tab ('IxFin 3) (Expr Double)
+  let gradFn :: Tab (IxFin 3) (Expr Double) -> Tab (IxFin 3) (Expr Double)
       gradFn = grad fn
   gIO <- runTensorIO serialCfg emptyDimEnv gradFn xVec
   gC <- runTensorC bCfg serialCfg emptyDimEnv gradFn xVec
@@ -102,8 +102,8 @@ testLetExprAndAD = do
     assertApprox ("letExpr grad vs FD[" <> show k <> "]") 1e-6 fd (gIO VS.! k)
 
   -- Forward-mode jvp vs dot(grad, v)
-  let jvpFn :: Tab ('IxFin 3) (Expr Double) -> Tab ('IxFin 3) (Expr Double) -> Expr Double
-      jvpFn x v = snd (jvp (\t -> forIx @'IxUnit (const (fn t))) x v) ! ixConst 0
+  let jvpFn :: Tab (IxFin 3) (Expr Double) -> Tab (IxFin 3) (Expr Double) -> Expr Double
+      jvpFn x v = snd (jvp (\t -> forIx @IxUnit (const (fn t))) x v) ! IxUnit
   jIO <- runTensorIO serialCfg emptyDimEnv jvpFn xVec vVec
   jC <- runTensorC bCfg serialCfg emptyDimEnv jvpFn xVec vVec
   let dotGV = VS.sum (VS.zipWith (*) gIO vVec)
@@ -111,7 +111,7 @@ testLetExprAndAD = do
   assertApprox "letExpr jvp IO vs C" 1e-11 jIO jC
 
   -- Laplacian vs 2nd-order finite differences
-  let lapFn :: Tab ('IxFin 3) (Expr Double) -> Expr Double
+  let lapFn :: Tab (IxFin 3) (Expr Double) -> Expr Double
       lapFn = laplacian fn
   lapIO <- runTensorIO serialCfg emptyDimEnv lapFn xVec
   lapC <- runTensorC bCfg serialCfg emptyDimEnv lapFn xVec
@@ -134,12 +134,12 @@ testMemoizedLetTab = do
   bCfg <- mkTestBuildCfg
   -- 30-stage closed letTab chain: without memoization, building the IR would
   -- take O(2^30) steps; with memoized letTab it takes O(30) steps.
-  let chain30 :: Tab ('IxFin 4) (Expr Double) -> Tab ('IxFin 4) (Expr Double)
+  let chain30 :: Tab (IxFin 4) (Expr Double) -> Tab (IxFin 4) (Expr Double)
       chain30 x0 = go (30 :: Int) (letTab x0)
         where
           go 0 t = t
           go n t =
-            let next = letTab $ forIx @('IxFin 4) $ \i -> 0.5 * (t ! i) + 0.5 * (t ! ixFromOrd (remT (ixOrd i + 1) 4))
+            let next = letTab $ forIx @(IxFin 4) $ \i@(IxOrd iOrd) -> 0.5 * (t ! i) + 0.5 * (t ! IxOrd (remT (iOrd + 1) 4))
              in go (n - 1) next
       xVec = VS.fromList [1.0, 2.0, 3.0, 4.0]
   rIO <- runTensorIO serialCfg emptyDimEnv chain30 xVec
@@ -149,10 +149,10 @@ testMemoizedLetTab = do
   assertApprox "letTab 30-stage sum conservation" 1e-11 (VS.sum xVec) (VS.sum rIO)
 
   -- Open letTab inside forIx capturing outer index variable
-  let openFn :: Tab ('IxFin 4) (Expr Double) -> Tab ('IxFin 4) (Expr Double)
-      openFn xs = forIx @('IxFin 4) $ \i ->
-        let localT = letTab $ forIx @('IxFin 4) $ \j -> (xs ! j) + castT (ixOrd i)
-         in sumIx @('IxFin 4) (\j -> (localT ! j) * (localT ! j))
+  let openFn :: Tab (IxFin 4) (Expr Double) -> Tab (IxFin 4) (Expr Double)
+      openFn xs = forIx @(IxFin 4) $ \i ->
+        let localT = letTab $ forIx @(IxFin 4) $ \j -> (xs ! j) + castT (ixOrd i)
+         in sumIx @(IxFin 4) (\j -> (localT ! j) * (localT ! j))
   oIO <- runTensorIO serialCfg emptyDimEnv openFn xVec
   oC <- runTensorC bCfg serialCfg emptyDimEnv openFn xVec
   assertVecApprox "open letTab IO vs C" 1e-12 oIO oC
@@ -179,8 +179,8 @@ testShortCircuitIfT = do
   assertApprox "ifT safeInv(2) C" 1e-15 0.5 v2C
 
   -- NaN-free reverse & forward AD at singularity x = 0 and x = -4
-  let safeSqrtSum :: Tab ('IxFin 3) (Expr Double) -> Expr Double
-      safeSqrtSum xs = sumIx @('IxFin 3) $ \i -> condT (xs ! i .> 0.0) (sqrt (xs ! i)) 0.0
+  let safeSqrtSum :: Tab (IxFin 3) (Expr Double) -> Expr Double
+      safeSqrtSum xs = sumIx @(IxFin 3) $ \i -> condT (xs ! i .> 0.0) (sqrt (xs ! i)) 0.0
       xVec = VS.fromList [0.0, -4.0, 4.0]
       vVec = VS.fromList [1.0, 1.0, 1.0]
   gIO <- runTensorIO serialCfg emptyDimEnv (grad safeSqrtSum) xVec
@@ -188,8 +188,8 @@ testShortCircuitIfT = do
   assertVecApprox "ifT grad NaN-free IO" 1e-12 (VS.fromList [0.0, 0.0, 0.25]) gIO
   assertVecApprox "ifT grad NaN-free C" 1e-12 (VS.fromList [0.0, 0.0, 0.25]) gC
 
-  let jvpSqrt :: Tab ('IxFin 3) (Expr Double) -> Tab ('IxFin 3) (Expr Double) -> Expr Double
-      jvpSqrt x v = snd (jvp (\t -> forIx @'IxUnit (const (safeSqrtSum t))) x v) ! ixConst 0
+  let jvpSqrt :: Tab (IxFin 3) (Expr Double) -> Tab (IxFin 3) (Expr Double) -> Expr Double
+      jvpSqrt x v = snd (jvp (\t -> forIx @IxUnit (const (safeSqrtSum t))) x v) ! IxUnit
   jIO <- runTensorIO serialCfg emptyDimEnv jvpSqrt xVec vVec
   jC <- runTensorC bCfg serialCfg emptyDimEnv jvpSqrt xVec vVec
   assertApprox "ifT jvp NaN-free IO" 1e-12 0.25 jIO
@@ -203,13 +203,13 @@ testRoundingFModCast :: Assertion
 testRoundingFModCast = do
   bCfg <- mkTestBuildCfg
   let xs = VS.fromList [-2.7, -2.5, -0.5, 0.0, 0.5, 2.5, 2.7, 4.5e15]
-      fFloor :: Tab ('IxFin 8) (Expr Double) -> Tab ('IxFin 8) (Expr Double)
+      fFloor :: Tab (IxFin 8) (Expr Double) -> Tab (IxFin 8) (Expr Double)
       fFloor = fmap floorT
-      fCeil :: Tab ('IxFin 8) (Expr Double) -> Tab ('IxFin 8) (Expr Double)
+      fCeil :: Tab (IxFin 8) (Expr Double) -> Tab (IxFin 8) (Expr Double)
       fCeil = fmap ceilT
-      fTrunc :: Tab ('IxFin 8) (Expr Double) -> Tab ('IxFin 8) (Expr Double)
+      fTrunc :: Tab (IxFin 8) (Expr Double) -> Tab (IxFin 8) (Expr Double)
       fTrunc = fmap truncT
-      fRound :: Tab ('IxFin 8) (Expr Double) -> Tab ('IxFin 8) (Expr Double)
+      fRound :: Tab (IxFin 8) (Expr Double) -> Tab (IxFin 8) (Expr Double)
       fRound = fmap roundT
   flIO <- runTensorIO serialCfg emptyDimEnv fFloor xs
   flC <- runTensorC bCfg serialCfg emptyDimEnv fFloor xs
@@ -273,10 +273,10 @@ testRoundingFModCast = do
   assertEqual "castT Float->Word32 C" 77 w32C
 
   -- AD through periodic wrap (x - L * floorT (x / L)) and fmodT
-  let wrapFn :: Tab ('IxFin 2) (Expr Double) -> Expr Double
+  let wrapFn :: Tab (IxFin 2) (Expr Double) -> Expr Double
       wrapFn t =
-        let x = t ! ixConst 0
-            boxL = t ! ixConst 1
+        let x = t ! IxConst 0
+            boxL = t ! IxConst 1
             w = x - boxL * floorT (x / boxL)
          in 0.5 * w * w + fmodT x boxL
       inVec = VS.fromList [7.3, 3.0]
@@ -295,16 +295,16 @@ testZeroSizedIxDyn :: Assertion
 testZeroSizedIxDyn = do
   bCfg <- mkTestBuildCfg
   let env0 = bindDim "N" 0 emptyDimEnv
-      mkVec :: Tab ('IxDyn "N") (Expr Double)
-      mkVec = forIx @('IxDyn "N") (\i -> castT (ixOrd i) + 1.0)
+      mkVec :: Tab (IxDyn "N") (Expr Double)
+      mkVec = forIx @(IxDyn "N") (\i -> castT (ixOrd i) + 1.0)
       mkSum :: Expr Double
-      mkSum = sumIx @('IxDyn "N") (\i -> castT (ixOrd i) + 1.0)
+      mkSum = sumIx @(IxDyn "N") (\i -> castT (ixOrd i) + 1.0)
       mkArgmin :: Expr Int64
-      mkArgmin = argminIx @('IxDyn "N") (\i -> castT (ixOrd i) :: Expr Double)
-      mkProdL :: Tab ('IxProd ('IxDyn "N") ('IxFin 3)) (Expr Double)
-      mkProdL = forIx (\p -> castT (ixOrd (ixFst p) + ixOrd (ixSnd p)))
-      mkProdR :: Tab ('IxProd ('IxFin 3) ('IxDyn "N")) (Expr Double)
-      mkProdR = forIx (\p -> castT (ixOrd (ixFst p) + ixOrd (ixSnd p)))
+      mkArgmin = argminIx @(IxDyn "N") (\i -> castT (ixOrd i) :: Expr Double)
+      mkProdL :: Tab (IxProd (IxDyn "N") (IxFin 3)) (Expr Double)
+      mkProdL = forIx (\(IxPair (IxOrd a) (IxOrd b)) -> castT (a + b))
+      mkProdR :: Tab (IxProd (IxFin 3) (IxDyn "N")) (Expr Double)
+      mkProdR = forIx (\(IxPair (IxOrd a) (IxOrd b)) -> castT (a + b))
   vIO <- runTensorIO serialCfg env0 mkVec
   vC <- runTensorC bCfg serialCfg env0 mkVec
   assertEqual "0-sized IxDyn vec IO len" 0 (VS.length vIO)
@@ -358,16 +358,16 @@ testTensorSTScopingAndWhile = do
   assertEqual "nested TensorST scoping C" 135 rC
 
   -- liveMTab with whileSTM
-  let liveFn :: Tab ('IxFin 5) (Expr Double) -> Tab ('IxFin 5) (Expr Double)
+  let liveFn :: Tab (IxFin 5) (Expr Double) -> Tab (IxFin 5) (Expr Double)
       liveFn xs = runTensorST $ do
         mt <- newMTab xs
         let live = liveMTab mt
         idxR <- newTRef (1 :: Expr Int64)
         whileSTM (pure (peekTRef idxR .< 5)) $ do
           k <- readTRef idxR
-          let prev = live ! ixFromOrd @('IxFin 5) (k - 1)
-              cur = live ! ixFromOrd @('IxFin 5) k
-          writeMTab mt (ixFromOrd @('IxFin 5) k) (prev + cur)
+          let prev = live ! IxOrd (k - 1)
+              cur = live ! IxOrd k
+          writeMTab mt (IxOrd k) (prev + cur)
           writeTRef idxR (k + 1)
         freezeMTab mt
       inV = VS.fromList [1, 2, 3, 4, 5]
@@ -385,10 +385,10 @@ testArgminArgmax = do
   bCfg <- mkTestBuildCfg
   let env5 = bindDim "N" 5 emptyDimEnv
       v = VS.fromList [3.0, -2.5, 4.0, -2.5, 4.0]
-      fnMin :: Tab ('IxDyn "N") (Expr Double) -> Expr Int64
-      fnMin t = argminIx @('IxDyn "N") (t !)
-      fnMax :: Tab ('IxDyn "N") (Expr Double) -> Expr Int64
-      fnMax t = argmaxIx @('IxDyn "N") (t !)
+      fnMin :: Tab (IxDyn "N") (Expr Double) -> Expr Int64
+      fnMin t = argminIx @(IxDyn "N") (t !)
+      fnMax :: Tab (IxDyn "N") (Expr Double) -> Expr Int64
+      fnMax t = argmaxIx @(IxDyn "N") (t !)
   minIO <- runTensorIO serialCfg env5 fnMin v
   minC <- runTensorC bCfg serialCfg env5 fnMin v
   maxIO <- runTensorIO serialCfg env5 fnMax v
@@ -407,9 +407,9 @@ testTensorPackLoops :: Assertion
 testTensorPackLoops = do
   bCfg <- mkTestBuildCfg
   -- (a) Atomic simultaneous swap (x, y) -> (y, x) via foldTabIx
-  let swapFn :: Expr Double -> Expr Double -> Tab ('IxSum 'IxUnit 'IxUnit) (Expr Double)
+  let swapFn :: Expr Double -> Expr Double -> Tab (IxSum IxUnit IxUnit) (Expr Double)
       swapFn a b =
-        let (x, y) = foldTabIx @('IxFin 3) @Double (a, b) (\_ (u, v) -> (v, u + 1.0))
+        let (x, y) = foldTabIx @(IxFin 3) @Double (a, b) (\_ (u, v) -> (v, u + 1.0))
          in packTab @Double (x, y)
   -- step 0: (a, b) -> (b, a+1)
   -- step 1: -> (a+1, b+1)
@@ -420,11 +420,11 @@ testTensorPackLoops = do
   assertVecApprox "foldTabIx atomic swap C" 1e-12 (VS.fromList [21.0, 12.0]) sC
 
   -- (b) Double-buffered stencil via iterateTab (verifies zero in-place aliasing)
-  let stencilFn :: Tab ('IxFin 4) (Expr Double) -> Tab ('IxFin 4) (Expr Double)
+  let stencilFn :: Tab (IxFin 4) (Expr Double) -> Tab (IxFin 4) (Expr Double)
       stencilFn x0 =
-        iterateTab @('IxFin 2) @Double x0 $ \_ cur ->
-          forIx @('IxFin 4) $ \i ->
-            cur ! ixFromOrd (remT (ixOrd i + 1) 4)
+        iterateTab @(IxFin 2) @Double x0 $ \_ cur ->
+          forIx @(IxFin 4) $ \(IxOrd iOrd) ->
+            cur ! IxOrd (remT (iOrd + 1) 4)
       inV = VS.fromList [10, 20, 30, 40]
   stIO <- runTensorIO serialCfg emptyDimEnv stencilFn inV
   stC <- runTensorC bCfg serialCfg emptyDimEnv stencilFn inV
@@ -432,8 +432,8 @@ testTensorPackLoops = do
   assertVecApprox "iterateTab cyclic shift C" 1e-12 (VS.fromList [30, 40, 10, 20]) stC
 
   -- (c) Heterogeneous whileScalar nested inside forIx
-  let escapeFn :: Tab ('IxFin 3) (Expr Double) -> Tab ('IxFin 3) (Expr Int64)
-      escapeFn cs = forIx @('IxFin 3) $ \i ->
+  let escapeFn :: Tab (IxFin 3) (Expr Double) -> Tab (IxFin 3) (Expr Int64)
+      escapeFn cs = forIx @(IxFin 3) $ \i ->
         let c = cs ! i
          in whileScalar @Int64
               (0.0 :: Expr Double, 0 :: Expr Int64)
@@ -448,9 +448,9 @@ testTensorPackLoops = do
   assertEqual "whileScalar inside forIx C" (VS.fromList [20, 2, 1]) eC
 
   -- (d) scanTabIx with V3 (Expr Double)
-  let v3Scan :: Expr Double -> Tab ('IxProd ('IxFin 3) ('IxFin 3)) (Expr Double)
+  let v3Scan :: Expr Double -> Tab (IxProd (IxFin 3) (IxFin 3)) (Expr Double)
       v3Scan step =
-        scanTabIx @('IxFin 3) @Double (V3 (0.0 :: Expr Double) 1.0 2.0) $ \_ (V3 x y z) ->
+        scanTabIx @(IxFin 3) @Double (V3 (0.0 :: Expr Double) 1.0 2.0) $ \_ (V3 x y z) ->
           V3 (x + step) (y * 2.0) (z + x)
   scIO <- runTensorIO serialCfg emptyDimEnv v3Scan 1.5
   scC <- runTensorC bCfg serialCfg emptyDimEnv v3Scan 1.5
@@ -463,13 +463,13 @@ testTensorPackLoops = do
   -- (e) iterateStepPtrs on IO vs C via withJanusC
   let stepFn ::
         Expr Int64 ->
-        Tab ('IxFin 1) (Expr Double) ->
-        Tab ('IxFin 2) (Expr Double) ->
-        Tab ('IxSum ('IxFin 2) ('IxFin 1)) (Expr Double)
+        Tab (IxFin 1) (Expr Double) ->
+        Tab (IxFin 2) (Expr Double) ->
+        Tab (IxSum (IxFin 2) (IxFin 1)) (Expr Double)
       stepFn t ctx st =
-        let rate = ctx ! ixConst 0
-            nextSt = forIx @('IxFin 2) (\i -> (st ! i) + rate * (castT t + 1.0))
-            diag = forIx @('IxFin 1) (const (sumIx @('IxFin 2) (nextSt !)))
+        let rate = ctx ! IxConst 0
+            nextSt = forIx @(IxFin 2) (\i -> (st ! i) + rate * (castT t + 1.0))
+            diag = forIx @(IxFin 1) (const (sumIx @(IxFin 2) (nextSt !)))
          in packTab @Double (nextSt, diag)
       ctxV = VS.fromList [0.5]
       initV = VS.fromList [1.0, 2.0]
@@ -480,7 +480,7 @@ testTensorPackLoops = do
     VS.unsafeWith initV $ \initP ->
       VSM.unsafeWith mFinIO $ \finP ->
         VSM.unsafeWith mDiagIO $ \diagP ->
-          iterateStepPtrs @('IxFin 1) @('IxFin 2) @('IxFin 1) @Double @IO @Identity
+          iterateStepPtrs @(IxFin 1) @(IxFin 2) @(IxFin 1) @Double @IO @Identity
             serialCfg
             emptyDimEnv
             stepFn
@@ -496,7 +496,7 @@ testTensorPackLoops = do
   mDiagC <- VSM.new nSteps
   withJanusC @PortableC
     bCfg
-    ( (iterateStepPtrs @('IxFin 1) @('IxFin 2) @('IxFin 1) @Double @JanusCMCSE @JanusCCSE serialCfg emptyDimEnv stepFn) ::
+    ( (iterateStepPtrs @(IxFin 1) @(IxFin 2) @(IxFin 1) @Double @JanusCMCSE @JanusCCSE serialCfg emptyDimEnv stepFn) ::
         JanusCCSE Int64 ->
         JanusCCSE (Ptr Double) ->
         JanusCCSE (Ptr Double) ->
@@ -528,7 +528,7 @@ testLinalg = do
   let aVec = VS.fromList [0, 2, 1, 1, -2, -3, -1, 1, 2]
       bVec = VS.fromList [-8, 0, 3]
       -- True solution: x = [-4, -5, 2] -> check: 2*(-5)+2 = -8; -4+10-6 = 0; 4-5+4 = 3
-      solve3 :: Tab ('IxProd ('IxFin 3) ('IxFin 3)) (Expr Double) -> Tab ('IxFin 3) (Expr Double) -> Tab ('IxFin 3) (Expr Double)
+      solve3 :: Tab (IxProd (IxFin 3) (IxFin 3)) (Expr Double) -> Tab (IxFin 3) (Expr Double) -> Tab (IxFin 3) (Expr Double)
       solve3 = solveLinear
   xIO <- runTensorIO serialCfg emptyDimEnv solve3 aVec bVec
   xC <- runTensorC bCfg serialCfg emptyDimEnv solve3 aVec bVec
@@ -545,11 +545,11 @@ testLinalg = do
             0, 0.5, 1, 7
           ]
       rhs4 = VS.fromList [1, 2, 3, 4]
-      solveDyn :: Tab ('IxProd ('IxDyn "N") ('IxDyn "N")) (Expr Double) -> Tab ('IxDyn "N") (Expr Double) -> Tab ('IxDyn "N") (Expr Double)
+      solveDyn :: Tab (IxProd (IxDyn "N") (IxDyn "N")) (Expr Double) -> Tab (IxDyn "N") (Expr Double) -> Tab (IxDyn "N") (Expr Double)
       solveDyn = solveLinear
-      cholDyn :: Tab ('IxProd ('IxDyn "N") ('IxDyn "N")) (Expr Double) -> Tab ('IxDyn "N") (Expr Double) -> Tab ('IxDyn "N") (Expr Double)
+      cholDyn :: Tab (IxProd (IxDyn "N") (IxDyn "N")) (Expr Double) -> Tab (IxDyn "N") (Expr Double) -> Tab (IxDyn "N") (Expr Double)
       cholDyn = choleskySolve
-      verifyRes :: Tab ('IxProd ('IxDyn "N") ('IxDyn "N")) (Expr Double) -> Tab ('IxDyn "N") (Expr Double) -> Tab ('IxDyn "N") (Expr Double)
+      verifyRes :: Tab (IxProd (IxDyn "N") (IxDyn "N")) (Expr Double) -> Tab (IxDyn "N") (Expr Double) -> Tab (IxDyn "N") (Expr Double)
       verifyRes = matvecT
   xDynIO <- runTensorIO serialCfg env4 solveDyn spdVec rhs4
   xDynC <- runTensorC bCfg serialCfg env4 solveDyn spdVec rhs4
@@ -562,7 +562,7 @@ testLinalg = do
   assertVecApprox "choleskySolve A*x == b" 1e-11 rhs4 axIO
 
   -- linspaceTab, eyeTab, diagMatTab, tabFromList
-  let gridFn :: Tab ('IxFin 5) (Expr Double)
+  let gridFn :: Tab (IxFin 5) (Expr Double)
       gridFn = linspaceTab 0.0 1.0
   gIO <- runTensorIO serialCfg emptyDimEnv gridFn
   assertVecApprox "linspaceTab" 1e-12 (VS.fromList [0.0, 0.25, 0.5, 0.75, 1.0]) gIO
@@ -575,10 +575,10 @@ testPRNG :: Assertion
 testPRNG = do
   bCfg <- mkTestBuildCfg
   let seed = 0x123456789abcdef0 :: Word64
-      uFn :: Expr Word64 -> Tab ('IxFin 8) (Expr Double)
-      uFn k = forIx @('IxFin 8) (randUniform01 k . castT . ixOrd)
-      nFn :: Expr Word64 -> Tab ('IxFin 8) (Expr Double)
-      nFn k = forIx @('IxFin 8) (randNormal01 k . castT . ixOrd)
+      uFn :: Expr Word64 -> Tab (IxFin 8) (Expr Double)
+      uFn k = forIx @(IxFin 8) (randUniform01 k . castT . ixOrd)
+      nFn :: Expr Word64 -> Tab (IxFin 8) (Expr Double)
+      nFn k = forIx @(IxFin 8) (randNormal01 k . castT . ixOrd)
   uIO <- runTensorIO serialCfg emptyDimEnv uFn seed
   uC <- runTensorC bCfg serialCfg emptyDimEnv uFn seed
   nIO <- runTensorIO serialCfg emptyDimEnv nFn seed
@@ -588,9 +588,9 @@ testPRNG = do
   assertBool "PRNG uniform01 in [0, 1)" (VS.all (\u -> u >= 0.0 && u < 1.0) uIO)
 
   -- AD through stochastic objective (reparameterization trick)
-  let stochLoss :: Tab ('IxFin 4) (Expr Double) -> Expr Double
+  let stochLoss :: Tab (IxFin 4) (Expr Double) -> Expr Double
       stochLoss theta =
-        sumIx @('IxFin 4) $ \i ->
+        sumIx @(IxFin 4) $ \i ->
           let eps = randUniform01 (lit seed) (castT (ixOrd i))
            in (theta ! i) * eps
       theta0 = VS.fromList [1.0, 2.0, 3.0, 4.0]
@@ -608,13 +608,13 @@ testAutoTableSharing = do
   bCfg <- mkTestBuildCfg
   -- 30-stage chain where every stage reads the previous stage TWICE,
   -- using ONLY plain `forIx` (ZERO manual `letTab`)!
-  let chain30 :: Tab ('IxFin 4) (Expr Double) -> Tab ('IxFin 4) (Expr Double)
+  let chain30 :: Tab (IxFin 4) (Expr Double) -> Tab (IxFin 4) (Expr Double)
       chain30 x0 = go (30 :: Int) x0
         where
           go 0 t = t
           go k t =
-            let next = forIx @('IxFin 4) $ \i ->
-                  let j = ixFromOrd (remT (ixOrd i + 1) 4)
+            let next = forIx @(IxFin 4) $ \i@(IxOrd iOrd) ->
+                  let j = IxOrd (remT (iOrd + 1) 4)
                    in 0.5 * ((t ! i) + (t ! j)) + 0.01
              in go (k - 1) next
       xVec = VS.fromList [1.0, 2.0, 3.0, 4.0]
@@ -636,14 +636,14 @@ testAutoScalarCSEAndAD = do
   -- Without ExprConst + cseRawNode this would be a 2^30 AST explosion.
   let stepD :: (Floating a) => a -> a
       stepD v = 0.5 * sin v + 0.25 * v * v + 0.1
-      chainScalar :: Tab ('IxFin 2) (Expr Double) -> Expr Double
+      chainScalar :: Tab (IxFin 2) (Expr Double) -> Expr Double
       chainScalar xs =
         let go :: Int -> Expr Double -> Expr Double
             go 0 v = v
             go k v =
               let vNext = stepD v
                in go (k - 1) vNext
-         in go 30 (xs ! ixConst 0) + go 30 (xs ! ixConst 1)
+         in go 30 (xs ! IxConst 0) + go 30 (xs ! IxConst 1)
       refScalar x = iterate stepD x !! 30
       x0 = VS.fromList [0.4, -0.3]
       dx = VS.fromList [1.0, -0.5]
@@ -659,7 +659,7 @@ testAutoScalarCSEAndAD = do
   assertApprox "auto-CSE 30-step scalar IO" 1e-12 refVal vIO
   assertApprox "auto-CSE 30-step scalar C" 1e-12 refVal vC
 
-  let jvpFn t dt = snd (jvp (\u -> forIx @'IxUnit (\_ -> chainScalar u)) t dt) ! ixConst 0
+  let jvpFn t dt = snd (jvp (\u -> forIx @IxUnit (\_ -> chainScalar u)) t dt) ! IxUnit
   jvpIO <- runTensorIO serialCfg emptyDimEnv jvpFn x0 dx
   jvpC <- runTensorC bCfg serialCfg emptyDimEnv jvpFn x0 dx
   assertApprox "auto-CSE 30-step forward AD (jvp) IO" 1e-7 (fd0 * 1.0 + fd1 * (-0.5)) jvpIO
@@ -675,14 +675,14 @@ testAutoScalarCSEAndAD = do
 
   -- Also verify 30-step plain Haskell `let` chain starting from an `ExprOpen`
   -- leaf (`sumIx`), ensuring `ExprOpen` level-memoization prevents 2^30 blowup.
-  let openChainScalar :: Tab ('IxFin 2) (Expr Double) -> Expr Double
+  let openChainScalar :: Tab (IxFin 2) (Expr Double) -> Expr Double
       openChainScalar xs =
         let go :: Int -> Expr Double -> Expr Double
             go 0 v = v
             go k v =
               let vNext = stepD v
                in go (k - 1) vNext
-         in go 30 (sumIx @('IxFin 2) (xs !))
+         in go 30 (sumIx @(IxFin 2) (xs !))
       refOpen = refScalar (0.4 + (-0.3))
   openIO <- runTensorIO serialCfg emptyDimEnv openChainScalar x0
   openC <- runTensorC bCfg serialCfg emptyDimEnv openChainScalar x0
@@ -694,10 +694,10 @@ testAutoLICMAndIfTSafety = do
   bCfg <- mkTestBuildCfg
   -- (a) Nested EReduce LICM: plain `let best = minIx ... in minIx (\i -> select (x!i <= best) ...)`
   -- without manual `letExpr` must hoist the inner `EReduce` into an outer `ELet`!
-  let plainArgmin :: Tab ('IxFin 8) (Expr Double) -> Expr Int64
+  let plainArgmin :: Tab (IxFin 8) (Expr Double) -> Expr Int64
       plainArgmin xs =
-        let best = minIx @('IxFin 8) (xs !)
-         in minIx @('IxFin 8) (\i -> select ((xs ! i) .<= best) (ixOrd i) 8)
+        let best = minIx @(IxFin 8) (xs !)
+         in minIx @(IxFin 8) (\i -> select ((xs ! i) .<= best) (ixOrd i) 8)
       cseArgminNode = cseRawNode (buildTensorFn plainArgmin)
   case cseArgminNode of
     NFor _ SIxUnit _ (ELet _ _ (EReduce {}) (EReduce {})) -> pure ()
@@ -710,13 +710,13 @@ testAutoLICMAndIfTSafety = do
 
   -- (b) TensorST STFor/STWhile LICM (FluidSim advectDyeCFL pattern without manual TRef hoisting!):
   -- `maxIx` reading immutable input inside `forST_` inside `whileST` must be hoisted BEFORE `STWhile`!
-  let stLoopFn :: Tab ('IxFin 8) (Expr Double) -> Tab ('IxFin 8) (Expr Double)
-      stLoopFn xs = runTensorST @('IxFin 8) $ do
-        outM <- newMTab (forIx @('IxFin 8) (const (0.0 :: Expr Double)))
+  let stLoopFn :: Tab (IxFin 8) (Expr Double) -> Tab (IxFin 8) (Expr Double)
+      stLoopFn xs = runTensorST @(IxFin 8) $ do
+        outM <- newMTab (forIx @(IxFin 8) (const (0.0 :: Expr Double)))
         stepRef <- newTRef (0 :: Expr Int64)
         whileST (peekTRef stepRef .< 3) $ do
-          let mx = maxIx @('IxFin 8) (xs !)
-          forST_ @('IxFin 8) $ \i -> do
+          let mx = maxIx @(IxFin 8) (xs !)
+          forST_ @(IxFin 8) $ \i -> do
             cur <- readMTab outM i
             writeMTab outM i (cur + (xs ! i) / (mx + 1.0))
           modifyTRef stepRef (+ 1)
@@ -737,10 +737,10 @@ testAutoLICMAndIfTSafety = do
   assertVecApprox "LICM TensorST STWhile/STFor C" 1e-12 refST stC
 
   -- (c) EIf safety under auto-CSE: repeated `1/x` inside then-branch must NOT be hoisted above EIf!
-  let guardedFn :: Tab ('IxFin 2) (Expr Double) -> Expr Double
+  let guardedFn :: Tab (IxFin 2) (Expr Double) -> Expr Double
       guardedFn xs =
-        let x = xs ! ixConst 0
-            y = xs ! ixConst 1
+        let x = xs ! IxConst 0
+            y = xs ! IxConst 1
          in ifT (x ./= 0.0) (1.0 / x + 1.0 / x + y * y) (y * y)
       zIn = VS.fromList [0.0, 3.0]
       nzIn = VS.fromList [2.0, 3.0]
@@ -758,16 +758,16 @@ testAutoLICMAndIfTSafety = do
   assertVecApprox "auto-CSE EIf guard grad at x=0 C (no NaN)" 1e-12 (VS.fromList [0.0, 6.0]) grad0C
 
   -- (d) Capture-avoiding substIxVar across nested ELet binders during fusion & OptILP inlining:
-  let innerCapture :: Tab ('IxFin 4) (Expr Double) -> Tab ('IxFin 3) (Expr Double)
-      innerCapture xs = forIx @('IxFin 3) $ \i ->
-        letExpr (ixOrd i .< 2) $ \c ->
-          select c (xs ! ixFromOrd (select c (ixOrd i) 0)) (xs ! ixConst 3)
-      outerCapture :: Tab ('IxFin 4) (Expr Double) -> Tab ('IxFin 6) (Expr Double)
+  let innerCapture :: Tab (IxFin 4) (Expr Double) -> Tab (IxFin 3) (Expr Double)
+      innerCapture xs = forIx @(IxFin 3) $ \(IxOrd iOrd) ->
+        letExpr (iOrd .< 2) $ \c ->
+          select c (xs ! IxOrd (select c iOrd 0)) (xs ! IxConst 3)
+      outerCapture :: Tab (IxFin 4) (Expr Double) -> Tab (IxFin 6) (Expr Double)
       outerCapture xs =
         let t = innerCapture xs
-         in forIx @('IxFin 6) $ \j ->
-              letExpr (ixOrd j .< 3) $ \c ->
-                select c (xs ! ixFromOrd (select c (ixOrd j) 0)) (t ! ixFromOrd (select c 0 (ixOrd j - 3)))
+         in forIx @(IxFin 6) $ \(IxOrd jOrd) ->
+              letExpr (jOrd .< 3) $ \c ->
+                select c (xs ! IxOrd (select c jOrd 0)) (t ! IxOrd (select c 0 (jOrd - 3)))
       capIn = VS.fromList [10.0, 20.0, 30.0, 40.0]
       capRef = VS.fromList [10.0, 20.0, 30.0, 10.0, 20.0, 40.0]
       ilpCfg = serialCfg {ccOptBackend = OptILP defaultCPUILPConfig}

@@ -70,7 +70,7 @@ import Janus.Tensor.Compile.ILP (OptBackend (..), planScratchBytesILP)
 import Janus.Tensor.Compile.Schedule (ScratchPolicy (..), planScratchBytes)
 import Janus.Tensor.Contract.Hypergraph (ContractionTree)
 import Janus.Tensor.Contract.Plan (PlanConfig)
-import Janus.Tensor.DSL (forIx, inputTab, ixConst, (!))
+import Janus.Tensor.DSL (IxExpr (IxUnit), forIx, inputTab, (!))
 import Janus.Tensor.IR (Expr, RawNode, Tab, buildNode, materialize)
 import Janus.Tensor.Index (DimEnv, IxKind (..), IxSet (..), SIx (..))
 import Janus.Tensor.Lower.CPU
@@ -324,7 +324,7 @@ instance (TensorScalar a) => TensorFn (Expr a) where
   type TensorHostFn m (Expr a) = m a
   type TensorDejaFuFn (Expr a) = IO (Either Condition a, Trace)
   type TensorDejaFuWithFn s (Expr a) = IO (Either Condition a, s, Trace)
-  type TensorOutShape (Expr a) = 'IxUnit
+  type TensorOutShape (Expr a) = IxUnit
   type TensorOutElem (Expr a) = a
 
   compileTensorGo ::
@@ -337,7 +337,7 @@ instance (TensorScalar a) => TensorFn (Expr a) where
     InputMap e ->
     [(Text.Text, SomeExp e)] ->
     Maybe (e (Ptr Word8)) ->
-    PreparedNode 'IxUnit a ->
+    PreparedNode IxUnit a ->
     m (e a)
   compileTensorGo _ cfg mTree dEnv inMap scalars mScratch prep =
     withJanusType @a @e $
@@ -350,46 +350,46 @@ instance (TensorScalar a) => TensorFn (Expr a) where
   compileTensorPtrsGo = compileTensorGo @(Expr a)
 
   prepareTensorFnGo _ cfg dEnv expr =
-    prepareNodeCPU cfg dEnv (buildNode (materialize (forIx @'IxUnit (\_ -> expr))))
+    prepareNodeCPU cfg dEnv (buildNode (materialize (forIx @IxUnit (\_ -> expr))))
 
   runTensorIOGo _ cfg dEnv hIn expr = do
-    v <- evalTensorIO cfg dEnv hIn (forIx @'IxUnit (\_ -> expr))
+    v <- evalTensorIO cfg dEnv hIn (forIx @IxUnit (\_ -> expr))
     pure (v VS.! 0)
 
   runTensorCGo _ bCfg cfg mTree dEnv hIn expr = do
-    v <- evalTensorCWithTree bCfg cfg mTree dEnv hIn (forIx @'IxUnit (\_ -> expr))
+    v <- evalTensorCWithTree bCfg cfg mTree dEnv hIn (forIx @IxUnit (\_ -> expr))
     pure (v VS.! 0)
 
   runTensorDejaFuGo _ cfg nWorkers dEnv hIn expr = do
-    (eRes, tr) <- evalTensorDejaFu cfg nWorkers dEnv hIn (forIx @'IxUnit (\_ -> expr))
+    (eRes, tr) <- evalTensorDejaFu cfg nWorkers dEnv hIn (forIx @IxUnit (\_ -> expr))
     pure (fmap (VS.! 0) eRes, tr)
 
   runTensorCUDAIOGo _ cfg dEnv hIn expr = do
-    v <- evalTensorCUDAIO cfg dEnv hIn (forIx @'IxUnit (\_ -> expr))
+    v <- evalTensorCUDAIO cfg dEnv hIn (forIx @IxUnit (\_ -> expr))
     pure (v VS.! 0)
 
   runTensorCUDADejaFuGo _ cfg dEnv hIn expr = do
-    (eRes, tr) <- evalTensorCUDADejaFu cfg dEnv hIn (forIx @'IxUnit (\_ -> expr))
+    (eRes, tr) <- evalTensorCUDADejaFu cfg dEnv hIn (forIx @IxUnit (\_ -> expr))
     pure (fmap (VS.! 0) eRes, tr)
 
   runTensorCUDADejaFuWithGo _ sched mem s0 cfg dEnv hIn expr = do
-    (eRes, s1, tr) <- evalTensorCUDADejaFuWith sched mem s0 cfg dEnv hIn (forIx @'IxUnit (\_ -> expr))
+    (eRes, s1, tr) <- evalTensorCUDADejaFuWith sched mem s0 cfg dEnv hIn (forIx @IxUnit (\_ -> expr))
     pure (fmap (VS.! 0) eRes, s1, tr)
 
   showTensorFnCGo _ cfg dEnv revSpecs fnName expr =
-    showTensorC cfg dEnv (reverse revSpecs) fnName (forIx @'IxUnit (\_ -> expr))
+    showTensorC cfg dEnv (reverse revSpecs) fnName (forIx @IxUnit (\_ -> expr))
 
   planFnScratchBytesGo _ pCfg dEnv expr =
-    planScratchBytes pCfg dEnv (buildNode (materialize (forIx @'IxUnit (\_ -> expr))))
+    planScratchBytes pCfg dEnv (buildNode (materialize (forIx @IxUnit (\_ -> expr))))
 
   planFnScratchBytesWithGo _ cfg dEnv expr =
-    let raw = buildNode (materialize (forIx @'IxUnit (\_ -> expr)))
+    let raw = buildNode (materialize (forIx @IxUnit (\_ -> expr)))
      in case ccOptBackend cfg of
           OptClassic -> planScratchBytes (ccPlanConfig cfg) dEnv (fuseNode (ccFuseConfig cfg) raw)
           OptILP ilpCfg -> planScratchBytesILP ilpCfg (ccPlanConfig cfg) dEnv raw
 
   buildTensorFnGo _ expr =
-    buildNode (materialize (forIx @'IxUnit (\_ -> expr)))
+    buildNode (materialize (forIx @IxUnit (\_ -> expr)))
 
 -- | Recursive case: tensor parameter @Tab i (Expr a) -> r@.
 instance (IxSet i, TensorScalar a, TensorFn r) => TensorFn (Tab i (Expr a) -> r) where
@@ -474,58 +474,58 @@ instance (TensorScalar a, TensorFn r) => TensorFn (Expr a -> r) where
 
   prepareTensorFnGo idx cfg dEnv fn =
     let nm = argName idx
-        argExpr = inputTab @'IxUnit @a nm ! ixConst 0
+        argExpr = inputTab @IxUnit @a nm ! IxUnit
      in prepareTensorFnGo (idx + 1) cfg dEnv (fn argExpr)
 
   runTensorIOGo idx cfg dEnv hIn fn scalarVal =
     let nm = argName idx
-        argExpr = inputTab @'IxUnit @a nm ! ixConst 0
-     in runTensorIOGo (idx + 1) cfg dEnv (bindHostInput @'IxUnit nm (VS.singleton scalarVal) hIn) (fn argExpr)
+        argExpr = inputTab @IxUnit @a nm ! IxUnit
+     in runTensorIOGo (idx + 1) cfg dEnv (bindHostInput @IxUnit nm (VS.singleton scalarVal) hIn) (fn argExpr)
 
   runTensorCGo idx bCfg cfg mTree dEnv hIn fn scalarVal =
     let nm = argName idx
-        argExpr = inputTab @'IxUnit @a nm ! ixConst 0
-     in runTensorCGo (idx + 1) bCfg cfg mTree dEnv (bindHostInput @'IxUnit nm (VS.singleton scalarVal) hIn) (fn argExpr)
+        argExpr = inputTab @IxUnit @a nm ! IxUnit
+     in runTensorCGo (idx + 1) bCfg cfg mTree dEnv (bindHostInput @IxUnit nm (VS.singleton scalarVal) hIn) (fn argExpr)
 
   runTensorDejaFuGo idx cfg nWorkers dEnv hIn fn scalarVal =
     let nm = argName idx
-        argExpr = inputTab @'IxUnit @a nm ! ixConst 0
-     in runTensorDejaFuGo (idx + 1) cfg nWorkers dEnv (bindHostInput @'IxUnit nm (VS.singleton scalarVal) hIn) (fn argExpr)
+        argExpr = inputTab @IxUnit @a nm ! IxUnit
+     in runTensorDejaFuGo (idx + 1) cfg nWorkers dEnv (bindHostInput @IxUnit nm (VS.singleton scalarVal) hIn) (fn argExpr)
 
   runTensorCUDAIOGo idx cfg dEnv hIn fn scalarVal =
     let nm = argName idx
-        argExpr = inputTab @'IxUnit @a nm ! ixConst 0
-     in runTensorCUDAIOGo (idx + 1) cfg dEnv (bindHostInput @'IxUnit nm (VS.singleton scalarVal) hIn) (fn argExpr)
+        argExpr = inputTab @IxUnit @a nm ! IxUnit
+     in runTensorCUDAIOGo (idx + 1) cfg dEnv (bindHostInput @IxUnit nm (VS.singleton scalarVal) hIn) (fn argExpr)
 
   runTensorCUDADejaFuGo idx cfg dEnv hIn fn scalarVal =
     let nm = argName idx
-        argExpr = inputTab @'IxUnit @a nm ! ixConst 0
-     in runTensorCUDADejaFuGo (idx + 1) cfg dEnv (bindHostInput @'IxUnit nm (VS.singleton scalarVal) hIn) (fn argExpr)
+        argExpr = inputTab @IxUnit @a nm ! IxUnit
+     in runTensorCUDADejaFuGo (idx + 1) cfg dEnv (bindHostInput @IxUnit nm (VS.singleton scalarVal) hIn) (fn argExpr)
 
   runTensorCUDADejaFuWithGo idx sched mem s0 cfg dEnv hIn fn scalarVal =
     let nm = argName idx
-        argExpr = inputTab @'IxUnit @a nm ! ixConst 0
-     in runTensorCUDADejaFuWithGo (idx + 1) sched mem s0 cfg dEnv (bindHostInput @'IxUnit nm (VS.singleton scalarVal) hIn) (fn argExpr)
+        argExpr = inputTab @IxUnit @a nm ! IxUnit
+     in runTensorCUDADejaFuWithGo (idx + 1) sched mem s0 cfg dEnv (bindHostInput @IxUnit nm (VS.singleton scalarVal) hIn) (fn argExpr)
 
   showTensorFnCGo idx cfg dEnv revSpecs fnName fn =
     let nm = argName idx
-        argExpr = inputTab @'IxUnit @a nm ! ixConst 0
+        argExpr = inputTab @IxUnit @a nm ! IxUnit
         spec = (nm, SomeSIxSpec SIxUnit (Proxy @a))
      in showTensorFnCGo (idx + 1) cfg dEnv (spec : revSpecs) fnName (fn argExpr)
 
   planFnScratchBytesGo idx pCfg dEnv fn =
     let nm = argName idx
-        argExpr = inputTab @'IxUnit @a nm ! ixConst 0
+        argExpr = inputTab @IxUnit @a nm ! IxUnit
      in planFnScratchBytesGo (idx + 1) pCfg dEnv (fn argExpr)
 
   planFnScratchBytesWithGo idx cfg dEnv fn =
     let nm = argName idx
-        argExpr = inputTab @'IxUnit @a nm ! ixConst 0
+        argExpr = inputTab @IxUnit @a nm ! IxUnit
      in planFnScratchBytesWithGo (idx + 1) cfg dEnv (fn argExpr)
 
   buildTensorFnGo idx fn =
     let nm = argName idx
-        argExpr = inputTab @'IxUnit @a nm ! ixConst 0
+        argExpr = inputTab @IxUnit @a nm ! IxUnit
      in buildTensorFnGo (idx + 1) (fn argExpr)
 
 --------------------------------------------------------------------------------

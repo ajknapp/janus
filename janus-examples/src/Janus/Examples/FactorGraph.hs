@@ -57,7 +57,8 @@ import Janus.Examples.Common.Plot (PlotConfig (..), defaultPlotConfig, writeLine
 import Janus.Tensor
   ( AxisShape (..),
     Expr,
-    IxKind (..),
+    IxExpr (IxConst, IxOrd, IxPair, IxUnit),
+    IxFin,
     LogSR,
     MatrixTab,
     ScalarTab,
@@ -70,11 +71,6 @@ import Janus.Tensor
     emptyDimEnv,
     forIx,
     freshAxis,
-    ixConst,
-    ixFst,
-    ixOrd,
-    ixPair,
-    ixSnd,
     select,
     useOperand,
     (!),
@@ -166,7 +162,7 @@ sliceUnary ::
   Int ->
   MatrixTab NNodes NStates (Expr Double) ->
   VectorTab NStates (Expr Double)
-sliceUnary k unaries = forIx (\s -> unaries ! ixPair (ixConst k) s)
+sliceUnary k unaries = forIx (\s -> unaries ! IxPair (IxConst k) s)
 
 -- | Polymorphic 8-factor hypergraph contraction over any commutative semiring:
 --
@@ -185,10 +181,10 @@ contractFactorGraph ::
   ScalarTab (Expr Double)
 contractFactorGraph pSR unaries psi01 psi12 psi23 theta012 =
   buildContract pSR $ do
-    x0 <- freshAxis @('IxFin NStates)
-    x1 <- freshAxis @('IxFin NStates)
-    x2 <- freshAxis @('IxFin NStates)
-    x3 <- freshAxis @('IxFin NStates)
+    x0 <- freshAxis @(IxFin NStates)
+    x1 <- freshAxis @(IxFin NStates)
+    x2 <- freshAxis @(IxFin NStates)
+    x3 <- freshAxis @(IxFin NStates)
     useOperand (sliceUnary 0 unaries) (Axis1 x0)
     useOperand (sliceUnary 1 unaries) (Axis1 x1)
     useOperand (sliceUnary 2 unaries) (Axis1 x2)
@@ -216,10 +212,10 @@ contractSingleMarginal ::
   VectorTab NStates (Expr Double)
 contractSingleMarginal pSR nodeIdx unaries psi01 psi12 psi23 theta012 =
   buildContract pSR $ do
-    x0 <- freshAxis @('IxFin NStates)
-    x1 <- freshAxis @('IxFin NStates)
-    x2 <- freshAxis @('IxFin NStates)
-    x3 <- freshAxis @('IxFin NStates)
+    x0 <- freshAxis @(IxFin NStates)
+    x1 <- freshAxis @(IxFin NStates)
+    x2 <- freshAxis @(IxFin NStates)
+    x3 <- freshAxis @(IxFin NStates)
     useOperand (sliceUnary 0 unaries) (Axis1 x0)
     useOperand (sliceUnary 1 unaries) (Axis1 x1)
     useOperand (sliceUnary 2 unaries) (Axis1 x2)
@@ -251,13 +247,11 @@ contractNodeMarginals pSR unaries psi01 psi12 psi23 theta012 =
       m1 = contractSingleMarginal pSR 1 unaries psi01 psi12 psi23 theta012
       m2 = contractSingleMarginal pSR 2 unaries psi01 psi12 psi23 theta012
       m3 = contractSingleMarginal pSR 3 unaries psi01 psi12 psi23 theta012
-   in forIx $ \p ->
-        let t = ixOrd (ixFst p)
-            s = ixSnd p
-         in select
-              (t .== 0)
-              (m0 ! s)
-              (select (t .== 1) (m1 ! s) (select (t .== 2) (m2 ! s) (m3 ! s)))
+   in forIx $ \(IxPair (IxOrd t) s) ->
+        select
+          (t .== 0)
+          (m0 ! s)
+          (select (t .== 1) (m1 ! s) (select (t .== 2) (m2 ! s) (m3 ! s)))
 
 -- | Exact marginal probabilities @P(x_t = s) = d(log Z) / d(phi_t(s))@ computed
 -- via reverse-mode AD directly through the 8-operand @NContract \@LogSR@ node!
@@ -270,7 +264,7 @@ logPartitionAndAdMarginals ::
   MatrixTab NNodes NStates (Expr Double)
 logPartitionAndAdMarginals unaries psi01 psi12 psi23 theta012 =
   grad
-    (\u -> contractFactorGraph (Proxy @LogSR) u psi01 psi12 psi23 theta012 ! ixConst 0)
+    (\u -> contractFactorGraph (Proxy @LogSR) u psi01 psi12 psi23 theta012 ! IxUnit)
     unaries
 
 -- | Brute-force enumeration over all @6^4 = 1296@ joint assignments as an

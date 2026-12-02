@@ -28,6 +28,7 @@ import Janus.CBits.HiGHS (HighsSense (..), HighsSolveStatus (..), highsVersion)
 import Janus.Tensor
 import Janus.Tensor.Compile.ILP.Schedule (scheduleClustersAndPack)
 import Janus.Tensor.DSL (inputTab)
+import Janus.Tensor.IR (IxExpr (RIxVar))
 import Janus.Tensor.Compile.ILP.Solver
   ( SolverConfig (..),
     addBinaryVar,
@@ -140,10 +141,10 @@ checkGatherAndStencilFusion :: Assertion
 checkGatherAndStencilFusion = do
   bCfg <- getBuildCfg
   -- 2A) Cheap window1DTab Conv1D: OptILP fuses window1DTab directly via EGuardedAffine -> 0 scratch bytes!
-  let conv1D :: Tab ('IxFin 6) (Expr Double) -> Tab ('IxFin 5) (Expr Double)
+  let conv1D :: Tab (IxFin 6) (Expr Double) -> Tab (IxFin 5) (Expr Double)
       conv1D s =
-        let win = window1DTab @('IxFin 5) @('IxFin 3) @('IxFin 6) 1 1 1 s
-         in forIx $ \o -> sumIx @('IxFin 3) (\k -> (win ! ixPair o k) * (castT (ixOrd k) + 1.0))
+        let win = window1DTab @(IxFin 5) @(IxFin 3) @(IxFin 6) 1 1 1 s
+         in forIx $ \o -> sumIx @(IxFin 3) (\k -> (win ! IxPair o k) * (castT (ixOrd k) + 1.0))
       rawConv = buildTensorFn conv1D
       classicBytes = planFnScratchBytes defaultPlanConfig emptyDimEnv conv1D
       ilpPlan = optimizeToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv rawConv
@@ -166,20 +167,20 @@ checkGatherAndStencilFusion = do
 
   -- 2B) Expensive special-math producer feeding a wide 15-tap stencil:
   --     OptILP chooses to materialize the expensive producer once instead of recomputing 15x!
-  let heavyStencil :: Tab ('IxFin 32) (Expr Double) -> Tab ('IxFin 32) (Expr Double)
+  let heavyStencil :: Tab (IxFin 32) (Expr Double) -> Tab (IxFin 32) (Expr Double)
       heavyStencil x =
         let heavy = letTab $ forIx $ \i ->
               let v = abs (x ! i) + 1.5
                in lgammaT v + digammaT v + trigammaT v + erfT v + erfcT v + erfinvT (0.1 * sin v)
-            win = window1DTab @('IxFin 32) @('IxFin 15) @('IxFin 32) 1 1 7 heavy
-         in forIx $ \o -> sumIx @('IxFin 15) (\k -> win ! ixPair o k)
+            win = window1DTab @(IxFin 32) @(IxFin 15) @(IxFin 32) 1 1 7 heavy
+         in forIx $ \o -> sumIx @(IxFin 15) (\k -> win ! IxPair o k)
       heavyPlan = optimizeToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn heavyStencil)
   assertBool
     ("expected expensive heavy producer to be materialized (numManifest >= 1), got " <> show (cpStats heavyPlan))
     (isNumManifestBuffers (cpStats heavyPlan) >= 1)
 
   -- 2C) IxPrism (sliceTab + strideTab + diagTab) zero-copy fusion parity
-  let prismProg :: Tab ('IxProd ('IxFin 4) ('IxFin 4)) (Expr Double) -> Tab ('IxFin 4) (Expr Double)
+  let prismProg :: Tab (IxProd (IxFin 4) (IxFin 4)) (Expr Double) -> Tab (IxFin 4) (Expr Double)
       prismProg m =
         let d = diagTab m
          in forIx (\i -> (d ! i) * 3.0 + 1.0)
@@ -201,10 +202,10 @@ checkHorizontalAndDiagonalFusion = do
   bCfg <- getBuildCfg
   -- 3A) Two independent expensive reductions over the same input -> combined by a root consumer.
   --     Horizontal fusion merges both sibling loops into 1 ClusterFor!
-  let horizProg :: Tab ('IxProd ('IxFin 8) ('IxFin 6)) (Expr Double) -> Tab ('IxFin 8) (Expr Double)
+  let horizProg :: Tab (IxProd (IxFin 8) (IxFin 6)) (Expr Double) -> Tab (IxFin 8) (Expr Double)
       horizProg mat =
-        let rowSum = letTab $ forIx (\r -> sumIx @('IxFin 6) (\c -> mat ! ixPair r c))
-            rowMax = letTab $ forIx (\r -> maxIx @('IxFin 6) (\c -> mat ! ixPair r c))
+        let rowSum = letTab $ forIx (\r -> sumIx @(IxFin 6) (\c -> mat ! IxPair r c))
+            rowMax = letTab $ forIx (\r -> maxIx @(IxFin 6) (\c -> mat ! IxPair r c))
          in forIx (\r -> (rowSum ! r) + (rowMax ! r))
       hPlan = optimizeToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn horizProg)
   assertEqual "Horizontal + vertical fusion collapses rowSum + rowMax + add into 1 cluster" 1 (length (cpClusters hPlan))
@@ -220,9 +221,9 @@ checkHorizontalAndDiagonalFusion = do
   -- 3B) Diagonal fusion: shared producer `u` feeds BOTH a same-domain `forIx` (`v`)
   --     AND an infusible `NContract` (`matmulT u w`)!
   let diagProg ::
-        Tab ('IxProd ('IxFin 4) ('IxFin 4)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 4) ('IxFin 4)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 4) ('IxFin 4)) (Expr Double)
+        Tab (IxProd (IxFin 4) (IxFin 4)) (Expr Double) ->
+        Tab (IxProd (IxFin 4) (IxFin 4)) (Expr Double) ->
+        Tab (IxProd (IxFin 4) (IxFin 4)) (Expr Double)
       diagProg x w =
         let u = letTab $ forIx (\p -> lgammaT (abs (x ! p) + 2.0) + erfT (x ! p))
             v = letTab $ forIx (\p -> (u ! p) * 2.0 + 1.0)
@@ -248,7 +249,7 @@ checkScanFusion = do
   let xsVec = VS.fromList [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0 :: Double]
 
       -- 4A) map -> assocScanIx -> map collapses into 1 ClusterAssocScan!
-      assocPipe :: Tab ('IxFin 8) (Expr Double) -> Tab ('IxFin 8) (Expr Double)
+      assocPipe :: Tab (IxFin 8) (Expr Double) -> Tab (IxFin 8) (Expr Double)
       assocPipe xs =
         let pre = letTab $ forIx (\i -> (xs ! i) * 2.0 + 1.0)
             sc = assocScanIx (Proxy @AddOp) pre
@@ -269,7 +270,7 @@ checkScanFusion = do
   assertVecApprox "AssocScan pipeline CUDADejaFu vs Classic" 1e-12 aClassic aIlpDF
 
   -- 4B) map -> sequential scanIx -> map collapses into 1 ClusterScanSeq!
-  let seqPipe :: Tab ('IxFin 8) (Expr Double) -> Tab ('IxFin 8) (Expr Double)
+  let seqPipe :: Tab (IxFin 8) (Expr Double) -> Tab (IxFin 8) (Expr Double)
       seqPipe xs =
         let pre = letTab $ forIx (\i -> (xs ! i) + 0.25)
             sc = scanIx (0.0 :: Expr Double) pre (\acc v -> acc * 0.5 + v)
@@ -291,11 +292,11 @@ checkScatterFusion = do
   bCfg <- getBuildCfg
   let xsVec = VS.fromList [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0 :: Double]
       -- Two sibling scatters sharing a pointwise producer over the same source domain `Fin 12`!
-      scatProg :: Tab ('IxFin 12) (Expr Double) -> Tab ('IxFin 3) (Expr Double)
+      scatProg :: Tab (IxFin 12) (Expr Double) -> Tab (IxFin 3) (Expr Double)
       scatProg xs =
         let vals = letTab $ forIx (\j -> (xs ! j) * 2.0 + 1.0)
-            s1 = scatterAdd @('IxFin 3) @('IxFin 12) (\j -> ixFromOrd @('IxFin 3) (remT (ixOrd j) 3)) (vals !)
-            s2 = scatterAdd @('IxFin 3) @('IxFin 12) (\j -> ixFromOrd @('IxFin 3) (remT (ixOrd j + 1) 3)) (\j -> (vals ! j) * 0.5)
+            s1 = scatterAdd @(IxFin 3) @(IxFin 12) (\(IxOrd jOrd) -> IxOrd (remT jOrd 3)) (vals !)
+            s2 = scatterAdd @(IxFin 3) @(IxFin 12) (\(IxOrd jOrd) -> IxOrd (remT (jOrd + 1) 3)) (\j -> (vals ! j) * 0.5)
          in forIx (\i -> (s1 ! i) + (s2 ! i))
       scPlan = optimizeToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn scatProg)
   assertBool
@@ -323,13 +324,13 @@ checkContractionFusion = do
   bCfg <- getBuildCfg
   -- matmulT (transposeTab x) w + bias + exp epilogue!
   let gemmEpi ::
-        Tab ('IxProd ('IxFin 3) ('IxFin 4)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 3) ('IxFin 5)) (Expr Double) ->
-        Tab ('IxFin 5) (Expr Double) ->
-        Tab ('IxProd ('IxFin 4) ('IxFin 5)) (Expr Double)
+        Tab (IxProd (IxFin 3) (IxFin 4)) (Expr Double) ->
+        Tab (IxProd (IxFin 3) (IxFin 5)) (Expr Double) ->
+        Tab (IxFin 5) (Expr Double) ->
+        Tab (IxProd (IxFin 4) (IxFin 5)) (Expr Double)
       gemmEpi x w bias =
         let mm = letTab (matmulT (transposeTab x) w)
-         in forIx (\p -> exp (((mm ! p) + (bias ! ixSnd p)) * 0.1))
+         in forIx (\p@(IxPair _ j) -> exp (((mm ! p) + (bias ! j)) * 0.1))
       gPlan = optimizeToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn gemmEpi)
   assertEqual "transposeTab absorbed + epilogue fused -> 1 ClusterContract!" 1 (length (cpClusters gPlan))
   assertEqual "0 intermediate scratchpad bytes for fused transposed GEMM + epilogue!" 0 (cpScratchBytes gPlan)
@@ -350,9 +351,9 @@ checkContractionFusion = do
 
   -- Also test canonical 2D tiled GEMM + bias epilogue on CUDA (exercises cudaTiledMatmulEpilogueKernel!)
   let tiledEpi ::
-        Tab ('IxProd ('IxFin 4) ('IxFin 4)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 4) ('IxFin 4)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 4) ('IxFin 4)) (Expr Double)
+        Tab (IxProd (IxFin 4) (IxFin 4)) (Expr Double) ->
+        Tab (IxProd (IxFin 4) (IxFin 4)) (Expr Double) ->
+        Tab (IxProd (IxFin 4) (IxFin 4)) (Expr Double)
       tiledEpi a b =
         let mm = letTab (matmulT a b)
          in forIx (\p -> (mm ! p) * 2.0 + 1.0)
@@ -375,13 +376,13 @@ checkRunSTAndAnnotate :: Assertion
 checkRunSTAndAnnotate = do
   bCfg <- getBuildCfg
   let xsVec = VS.fromList [1.0, 2.0, 3.0, 4.0, 5.0, 6.0 :: Double]
-      stPipe :: Tab ('IxFin 6) (Expr Double) -> Tab ('IxFin 6) (Expr Double)
+      stPipe :: Tab (IxFin 6) (Expr Double) -> Tab (IxFin 6) (Expr Double)
       stPipe xs =
         let initT = letTab $ forIx (\i -> (xs ! i) * 2.0)
             stRes = runTensorST $ do
               buf <- newMTab initT
               acc <- newTRef (0.0 :: Expr Double)
-              forST_ @('IxFin 6) $ \i -> do
+              forST_ @(IxFin 6) $ \i -> do
                 v <- readMTab buf i
                 modifyTRef acc (+ v)
                 s <- readTRef acc
@@ -409,10 +410,10 @@ checkPeakMemoryScheduling = do
   -- whereas Phase-2 min-peak scheduling evaluates the heavy subtree FIRST!
   -- Using NAssocScan barriers so intermediate buffers are genuinely manifest.
   let asymProg ::
-        Tab ('IxFin 512) (Expr Double) ->
-        Tab ('IxFin 512) (Expr Double) ->
-        Tab ('IxFin 512) (Expr Double) ->
-        Tab ('IxFin 512) (Expr Double)
+        Tab (IxFin 512) (Expr Double) ->
+        Tab (IxFin 512) (Expr Double) ->
+        Tab (IxFin 512) (Expr Double) ->
+        Tab (IxFin 512) (Expr Double)
       asymProg a b c =
         -- Left branch: single small-footprint scan of `a` (4 KiB live while right runs in DFS!)
         let leftBuf = assocScanIx (Proxy @AddOp) a
@@ -459,20 +460,18 @@ checkFullDSLAndBench = do
   bCfg <- getBuildCfg
   -- 9A) Causal self-attention (matmul + causal mask + rowLSE + softmax + matmul)
   let causalAttn ::
-        Tab ('IxProd ('IxFin 4) ('IxFin 3)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 4) ('IxFin 3)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 4) ('IxFin 3)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 4) ('IxFin 3)) (Expr Double)
+        Tab (IxProd (IxFin 4) (IxFin 3)) (Expr Double) ->
+        Tab (IxProd (IxFin 4) (IxFin 3)) (Expr Double) ->
+        Tab (IxProd (IxFin 4) (IxFin 3)) (Expr Double) ->
+        Tab (IxProd (IxFin 4) (IxFin 3)) (Expr Double)
       causalAttn q k v =
         let scale = lit (1.0 / sqrt 3.0 :: Double)
             negInf = lit (-1.0e30 :: Double)
-            scores = letTab $ forIx @('IxProd ('IxFin 4) ('IxFin 4)) $ \p ->
-              let qi = ixFst p
-                  ki = ixSnd p
-                  raw = sumIx @('IxFin 3) (\d -> (q ! ixPair qi d) * (k ! ixPair ki d)) * scale
+            scores = letTab $ forIx @(IxProd (IxFin 4) (IxFin 4)) $ \(IxPair qi ki) ->
+              let raw = sumIx @(IxFin 3) (\d -> (q ! IxPair qi d) * (k ! IxPair ki d)) * scale
                in select (ixOrd qi .>= ixOrd ki) raw negInf
-            rowLse = letTab $ forIx @('IxFin 4) $ \qi -> logSumExpIx @('IxFin 4) (\ki -> scores ! ixPair qi ki)
-            attnWeights = letTab $ forIx @('IxProd ('IxFin 4) ('IxFin 4)) $ \p -> exp ((scores ! p) - (rowLse ! ixFst p))
+            rowLse = letTab $ forIx @(IxFin 4) $ \qi -> logSumExpIx @(IxFin 4) (\ki -> scores ! IxPair qi ki)
+            attnWeights = letTab $ forIx @(IxProd (IxFin 4) (IxFin 4)) $ \p@(IxPair qi _) -> exp ((scores ! p) - (rowLse ! qi))
          in matmulT attnWeights v
       qVec = VS.generate 12 (\i -> fromIntegral (i + 1) * 0.1 :: Double)
       kVec = VS.generate 12 (\i -> fromIntegral (12 - i) * 0.1 :: Double)
@@ -489,14 +488,14 @@ checkFullDSLAndBench = do
 
   -- 9B) Dynamic branded dimensions (IxDyn) under OptILP
   let dynProg ::
-        Tab ('IxProd ('IxDyn "B") ('IxDyn "K")) (Expr Double) ->
-        Tab ('IxProd ('IxDyn "K") ('IxDyn "D")) (Expr Double) ->
-        Tab ('IxDyn "B") (Expr Double) ->
-        Tab ('IxDyn "D") (Expr Double) ->
-        Tab ('IxSum ('IxDyn "B") ('IxDyn "D")) (Expr Double)
+        Tab (IxProd (IxDyn "B") (IxDyn "K")) (Expr Double) ->
+        Tab (IxProd (IxDyn "K") (IxDyn "D")) (Expr Double) ->
+        Tab (IxDyn "B") (Expr Double) ->
+        Tab (IxDyn "D") (Expr Double) ->
+        Tab (IxSum (IxDyn "B") (IxDyn "D")) (Expr Double)
       dynProg a b biasL biasR =
         let mm = matmulT a b
-            rowLSE = forIx (\i -> logSumExpIx @('IxDyn "D") (\j -> mm ! ixPair i j) + (biasL ! i))
+            rowLSE = forIx (\i -> logSumExpIx @(IxDyn "D") (\j -> mm ! IxPair i j) + (biasL ! i))
          in concatTab rowLSE biasR
       dEnv = bindDim "B" 3 . bindDim "K" 4 . bindDim "D" 2 $ emptyDimEnv
       aVec = VS.generate 12 (\i -> fromIntegral (i + 1) * 0.2 :: Double)
@@ -521,14 +520,14 @@ checkPhase2DecompositionScaling :: Assertion
 checkPhase2DecompositionScaling = do
   let sh = SIxFin (Proxy @16)
       mkDag k edges sizesElems =
-        let nodes = [mkFor sh 0 (mkLit (fromIntegral i :: Float)) :: RawNode ('IxFin 16) Float | i <- [0 .. k - 1]]
+        let nodes = [mkFor sh 0 (mkLit (fromIntegral i :: Float)) :: RawNode (IxFin 16) Float | i <- [0 .. k - 1]]
             digs = map rawNodeDigest nodes
             inAdj = foldl' (\m (u, v) -> IM.insertWith (++) v [u] m) IM.empty edges
             mkBody [] = mkLit (1.0 :: Float)
             mkBody (p : ps) =
               foldl'
-                (\acc q -> mkBinOp BAdd acc (mkIndex (nodes !! q) (IxVar 0 sh)))
-                (mkIndex (nodes !! p) (IxVar 0 sh))
+                (\acc q -> mkBinOp BAdd acc (mkIndex (nodes !! q) (RIxVar 0 sh)))
+                (mkIndex (nodes !! p) (RIxVar 0 sh))
                 ps
             cls =
               [ ClusterFor
@@ -616,14 +615,14 @@ checkBayesianAndADLadderScheduling :: Assertion
 checkBayesianAndADLadderScheduling = do
   let sh = SIxFin (Proxy @16)
       mkDag k edges sizesElems =
-        let nodes = [mkFor sh 0 (mkLit (fromIntegral i :: Float)) :: RawNode ('IxFin 16) Float | i <- [0 .. k - 1]]
+        let nodes = [mkFor sh 0 (mkLit (fromIntegral i :: Float)) :: RawNode (IxFin 16) Float | i <- [0 .. k - 1]]
             digs = map rawNodeDigest nodes
             inAdj = foldl' (\m (u, v) -> IM.insertWith (++) v [u] m) IM.empty edges
             mkBody [] = mkLit (1.0 :: Float)
             mkBody (p : ps) =
               foldl'
-                (\acc q -> mkBinOp BAdd acc (mkIndex (nodes !! q) (IxVar 0 sh)))
-                (mkIndex (nodes !! p) (IxVar 0 sh))
+                (\acc q -> mkBinOp BAdd acc (mkIndex (nodes !! q) (RIxVar 0 sh)))
+                (mkIndex (nodes !! p) (RIxVar 0 sh))
                 ps
             cls =
               [ ClusterFor
@@ -737,17 +736,17 @@ checkMultiOutputDirectWriteAD = do
   bCfg <- getBuildCfg
   -- 2-layer MLP forward + exact manual reverse-mode AD returning (loss, dW1, dW2)
   -- directly to separate caller buffers!
-  let xTab :: Tab ('IxProd ('IxFin 4) ('IxFin 4)) (Expr Double)
-      xTab = inputTab @('IxProd ('IxFin 4) ('IxFin 4)) "X"
-      w1Tab :: Tab ('IxProd ('IxFin 4) ('IxFin 4)) (Expr Double)
-      w1Tab = inputTab @('IxProd ('IxFin 4) ('IxFin 4)) "W1"
-      w2Tab :: Tab ('IxProd ('IxFin 4) ('IxFin 4)) (Expr Double)
-      w2Tab = inputTab @('IxProd ('IxFin 4) ('IxFin 4)) "W2"
+  let xTab :: Tab (IxProd (IxFin 4) (IxFin 4)) (Expr Double)
+      xTab = inputTab @(IxProd (IxFin 4) (IxFin 4)) "X"
+      w1Tab :: Tab (IxProd (IxFin 4) (IxFin 4)) (Expr Double)
+      w1Tab = inputTab @(IxProd (IxFin 4) (IxFin 4)) "W1"
+      w2Tab :: Tab (IxProd (IxFin 4) (IxFin 4)) (Expr Double)
+      w2Tab = inputTab @(IxProd (IxFin 4) (IxFin 4)) "W2"
       h1 = letTab $ matmulT xTab w1Tab
       a1 = letTab $ forIx (\ij -> (h1 ! ij) * (h1 ! ij))
       y = letTab $ matmulT a1 w2Tab
       -- loss = 0.5 * sum(y^2)
-      lossTab :: Tab 'IxUnit (Expr Double)
+      lossTab :: Tab IxUnit (Expr Double)
       lossTab = forIx (\_ -> 0.5 * sumIx (\ij -> (y ! ij) * (y ! ij)))
       -- dY = y
       dW2Tab = matmulT (transposeTab a1) y
@@ -771,9 +770,9 @@ checkMultiOutputDirectWriteAD = do
       w1Vec = VS.generate 16 (\i -> fromIntegral ((i * 5 + 1) `mod` 9) * 0.1 - 0.3 :: Double)
       w2Vec = VS.generate 16 (\i -> fromIntegral ((i * 7 + 2) `mod` 11) * 0.08 - 0.2 :: Double)
       hIn =
-        bindHostInput @('IxProd ('IxFin 4) ('IxFin 4)) "X" xVec
-          . bindHostInput @('IxProd ('IxFin 4) ('IxFin 4)) "W1" w1Vec
-          . bindHostInput @('IxProd ('IxFin 4) ('IxFin 4)) "W2" w2Vec
+        bindHostInput @(IxProd (IxFin 4) (IxFin 4)) "X" xVec
+          . bindHostInput @(IxProd (IxFin 4) (IxFin 4)) "W1" w1Vec
+          . bindHostInput @(IxProd (IxFin 4) (IxFin 4)) "W2" w2Vec
           $ emptyHostInputs
 
   -- Reference single-output IO oracle
@@ -812,13 +811,13 @@ checkCheckmateRematerialization = do
   -- clusters (512 B each). Without rematerialization all 4 saved activations
   -- coexist at b4 (2560 B); with a tight ilpMemoryBudgetBytes, Checkmate
   -- discards h1/h2 during forward and rematerializes them during backward!
-  let sh :: SIx ('IxProd ('IxFin 8) ('IxFin 8))
-      sh = six @('IxProd ('IxFin 8) ('IxFin 8))
-      xN = mkInput "X" sh :: RawNode ('IxProd ('IxFin 8) ('IxFin 8)) Double
-      w1N = mkInput "W1" sh :: RawNode ('IxProd ('IxFin 8) ('IxFin 8)) Double
-      w2N = mkInput "W2" sh :: RawNode ('IxProd ('IxFin 8) ('IxFin 8)) Double
-      w3N = mkInput "W3" sh :: RawNode ('IxProd ('IxFin 8) ('IxFin 8)) Double
-      w4N = mkInput "W4" sh :: RawNode ('IxProd ('IxFin 8) ('IxFin 8)) Double
+  let sh :: SIx (IxProd (IxFin 8) (IxFin 8))
+      sh = six @(IxProd (IxFin 8) (IxFin 8))
+      xN = mkInput "X" sh :: RawNode (IxProd (IxFin 8) (IxFin 8)) Double
+      w1N = mkInput "W1" sh :: RawNode (IxProd (IxFin 8) (IxFin 8)) Double
+      w2N = mkInput "W2" sh :: RawNode (IxProd (IxFin 8) (IxFin 8)) Double
+      w3N = mkInput "W3" sh :: RawNode (IxProd (IxFin 8) (IxFin 8)) Double
+      w4N = mkInput "W4" sh :: RawNode (IxProd (IxFin 8) (IxFin 8)) Double
       mkMM a b =
         mkContract
           (SomeSemiring (Proxy @StandardSR))
@@ -829,7 +828,7 @@ checkCheckmateRematerialization = do
               csOutLabels = [0, 2]
             }
       mkAdd a b =
-        mkFor sh 0 (mkBinOp BAdd (mkIndex a (IxVar 0 sh)) (mkIndex b (IxVar 0 sh)))
+        mkFor sh 0 (mkBinOp BAdd (mkIndex a (RIxVar 0 sh)) (mkIndex b (RIxVar 0 sh)))
       h1 = mkMM xN w1N
       h2 = mkMM h1 w2N
       h3 = mkMM h2 w3N
@@ -838,7 +837,7 @@ checkCheckmateRematerialization = do
       b3 = mkMM (mkAdd b4 h3) w3N
       b2 = mkMM (mkAdd b3 h2) w2N
       raw = mkAdd b2 h1
-      progTab :: Tab ('IxProd ('IxFin 8) ('IxFin 8)) (Expr Double)
+      progTab :: Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double)
       progTab = fromNode (liftRawNode raw)
 
       basePlan = optimizeToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv raw
@@ -860,11 +859,11 @@ checkCheckmateRematerialization = do
   -- 4-way exact numerical parity under Checkmate rematerialization
   let mkM s = VS.generate 64 (\i -> fromIntegral ((i * s + 3) `mod` 13) * 0.05 - 0.25 :: Double)
       hIn =
-        bindHostInput @('IxProd ('IxFin 8) ('IxFin 8)) "X" (mkM 3)
-          . bindHostInput @('IxProd ('IxFin 8) ('IxFin 8)) "W1" (mkM 5)
-          . bindHostInput @('IxProd ('IxFin 8) ('IxFin 8)) "W2" (mkM 7)
-          . bindHostInput @('IxProd ('IxFin 8) ('IxFin 8)) "W3" (mkM 11)
-          . bindHostInput @('IxProd ('IxFin 8) ('IxFin 8)) "W4" (mkM 13)
+        bindHostInput @(IxProd (IxFin 8) (IxFin 8)) "X" (mkM 3)
+          . bindHostInput @(IxProd (IxFin 8) (IxFin 8)) "W1" (mkM 5)
+          . bindHostInput @(IxProd (IxFin 8) (IxFin 8)) "W2" (mkM 7)
+          . bindHostInput @(IxProd (IxFin 8) (IxFin 8)) "W3" (mkM 11)
+          . bindHostInput @(IxProd (IxFin 8) (IxFin 8)) "W4" (mkM 13)
           $ emptyHostInputs
       rematCpuCfg = ilpCpuCfg {ccOptBackend = OptILP rematIlpCfg}
       rematGpuCfg = ilpGpuCfg {cudaOptBackend = OptILP (defaultGPUILPConfig {ilpMemoryBudgetBytes = Just tightBudget})}
@@ -893,14 +892,14 @@ law_ilpMatchesClassic = withTests 15 . property $ do
       yVec = VS.fromList ys
       -- Combined pipeline exercising horizontal fusion, window1DTab affine gather,
       -- assocScanIx, and scatterAdd in one graph!
-      pipeline :: Tab ('IxFin 8) (Expr Double) -> Tab ('IxFin 8) (Expr Double) -> Tab ('IxFin 4) (Expr Double)
+      pipeline :: Tab (IxFin 8) (Expr Double) -> Tab (IxFin 8) (Expr Double) -> Tab (IxFin 4) (Expr Double)
       pipeline a b =
         let p1 = letTab $ forIx (\i -> (a ! i) + (b ! i))
             p2 = letTab $ forIx (\i -> (a ! i) * (b ! i))
-            win = window1DTab @('IxFin 8) @('IxFin 3) @('IxFin 8) 1 1 1 p1
-            conv = forIx (\o -> sumIx @('IxFin 3) (\k -> win ! ixPair o k))
+            win = window1DTab @(IxFin 8) @(IxFin 3) @(IxFin 8) 1 1 1 p1
+            conv = forIx (\o -> sumIx @(IxFin 3) (\k -> win ! IxPair o k))
             sc = assocScanIx (Proxy @AddOp) (forIx (\i -> (conv ! i) + (p2 ! i)))
-         in scatterAdd @('IxFin 4) @('IxFin 8) (\j -> ixFromOrd @('IxFin 4) (remT (ixOrd j) 4)) (sc !)
+         in scatterAdd @(IxFin 4) @(IxFin 8) (\(IxOrd jOrd) -> IxOrd (remT jOrd 4)) (sc !)
   vClassic <- evalIO $ runTensorIO defaultCompileConfig emptyDimEnv pipeline xVec yVec
   vIlpIO <- evalIO $ runTensorIO ilpCpuCfg emptyDimEnv pipeline xVec yVec
   vIlpCU <- evalIO $ runTensorCUDAIO ilpGpuCfg emptyDimEnv pipeline xVec yVec

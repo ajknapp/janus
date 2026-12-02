@@ -87,9 +87,9 @@ type LogRegD = 4
 type LogRegC = 3
 type LogRegDim = 12
 
-type LogRegX = 'IxProd ('IxFin LogRegN) ('IxFin LogRegD)
-type LogRegW = 'IxProd ('IxFin LogRegD) ('IxFin LogRegC)
-type LogRegLabels = 'IxFin LogRegN
+type LogRegX = IxProd (IxFin LogRegN) (IxFin LogRegD)
+type LogRegW = IxProd (IxFin LogRegD) (IxFin LogRegC)
+type LogRegLabels = IxFin LogRegN
 
 data BFGSConfig = BFGSConfig
   { bfgsGtol :: !Double,
@@ -149,24 +149,23 @@ data BFGSResult = BFGSResult
 -- | 2D Rosenbrock objective @(1 - x0)^2 + 100 * (x1 - x0^2)^2@.
 rosenbrock :: VectorTab RosenDim (Expr Double) -> Expr Double
 rosenbrock x =
-  let (x0, x1) = (x ! ixConst 0, x ! ixConst 1)
+  let (x0, x1) = (x ! IxConst 0, x ! IxConst 1)
       (t1, t2) = (1.0 - x0, x1 - x0 * x0)
    in t1 * t1 + 100.0 * t2 * t2
 
 generateLogRegX :: Expr Word64 -> MatrixTab LogRegN LogRegD (Expr Double)
 generateLogRegX seed =
   let xKey = randSplitKey seed (lit 1)
-   in forIx @LogRegX (\p -> randNormal01 xKey (castT (ixOrd (ixFst p) * 4 + ixOrd (ixSnd p))))
+   in forIx @LogRegX (\(IxPair (IxOrd r) (IxOrd c)) -> randNormal01 xKey (castT (r * 4 + c)))
 
 generateLogRegLabels :: Expr Word64 -> MatrixTab LogRegN LogRegD (Expr Double) -> VectorTab LogRegN (Expr Int64)
 generateLogRegLabels seed xMat =
   let wKey = randSplitKey seed (lit 2)
       epsKey = randSplitKey seed (lit 3)
-      wTrue = forIx @LogRegW (\p -> 1.2 * randNormal01 wKey (castT (ixOrd (ixFst p) * 3 + ixOrd (ixSnd p))))
+      wTrue = forIx @LogRegW (\(IxPair (IxOrd r) (IxOrd c)) -> 1.2 * randNormal01 wKey (castT (r * 3 + c)))
       logits = matmulT xMat wTrue
-   in forIx @LogRegLabels $ \i ->
-        let iOrd = ixOrd i
-            z c = (logits ! ixPair i (ixConst c)) + 0.15 * randNormal01 epsKey (castT (iOrd * 3 + lit (fromIntegral c)))
+   in forIx @LogRegLabels $ \i@(IxOrd iOrd) ->
+        let z c = (logits ! IxPair i (IxConst c)) + 0.15 * randNormal01 epsKey (castT (iOrd * 3 + lit (fromIntegral c)))
             (z0, z1, z2) = (z 0, z 1, z 2)
          in select (z0 .>= z1 .&& z0 .>= z2) (0 :: Expr Int64) (select (z1 .>= z2) 1 2)
 
@@ -179,10 +178,10 @@ multiclassLogRegLoss ::
 multiclassLogRegLoss l2Reg xMat labels wVec =
   let logits = matmulT xMat (reshapeTab @LogRegW wVec)
       nSamples = lit (fromIntegral (natVal (Proxy @LogRegN)))
-      ceSum = sumIx @('IxFin LogRegN) $ \i ->
-        let lse = logSumExpIx @('IxFin LogRegC) (\c -> logits ! ixPair i c)
+      ceSum = sumIx @(IxFin LogRegN) $ \i ->
+        let lse = logSumExpIx @(IxFin LogRegC) (\c -> logits ! IxPair i c)
             y = labels ! i
-         in lse - sumIx @('IxFin LogRegC) (\c -> select (ixOrd c .== y) (logits ! ixPair i c) 0.0)
+         in lse - sumIx @(IxFin LogRegC) (\c -> select (ixOrd c .== y) (logits ! IxPair i c) 0.0)
    in ceSum / nSamples + 0.5 * l2Reg * quadranceT wVec
 
 evalLogRegAccuracyTensor ::
@@ -193,27 +192,27 @@ evalLogRegAccuracyTensor ::
 evalLogRegAccuracyTensor xMat labels wVec =
   let logits = matmulT xMat (reshapeTab @LogRegW wVec)
       nSamples = lit (fromIntegral (natVal (Proxy @LogRegN)))
-      correct = sumIx @('IxFin LogRegN) $ \i ->
-        let (z0, z1, z2) = (logits ! ixPair i (ixConst 0), logits ! ixPair i (ixConst 1), logits ! ixPair i (ixConst 2))
+      correct = sumIx @(IxFin LogRegN) $ \i ->
+        let (z0, z1, z2) = (logits ! IxPair i (IxConst 0), logits ! IxPair i (IxConst 1), logits ! IxPair i (IxConst 2))
             predCls = select (z0 .>= z1 .&& z0 .>= z2) (0 :: Expr Int64) (select (z1 .>= z2) 1 2)
          in select (predCls .== (labels ! i)) 1.0 0.0
-   in forIx @('IxFin 1) (const (correct / nSamples))
+   in forIx @(IxFin 1) (const (correct / nSamples))
 
 -- | Pack @[f(x), grad f(x)]@ via 'concatTab' and 'valueAndGrad'.
 evalValueAndGradPacked ::
   (IxSet i) =>
   (Tab i (Expr Double) -> Expr Double) ->
   Tab i (Expr Double) ->
-  Tab ('IxSum 'IxUnit i) (Expr Double)
+  Tab (IxSum IxUnit i) (Expr Double)
 evalValueAndGradPacked objFn x =
   let (fVal, g) = valueAndGrad objFn x
-   in concatTab (forIx @'IxUnit (const fVal)) g
+   in concatTab (forIx @IxUnit (const fVal)) g
 
-eyeTensor :: (IxSet i) => Tab ('IxProd i i) (Expr Double)
+eyeTensor :: (IxSet i) => Tab (IxProd i i) (Expr Double)
 eyeTensor = eyeTab
 
 -- | Quasi-Newton search direction @p = -H g@.
-bfgsSearchDirTensor :: (IxSet i) => Tab ('IxProd i i) (Expr Double) -> Tab i (Expr Double) -> Tab i (Expr Double)
+bfgsSearchDirTensor :: (IxSet i) => Tab (IxProd i i) (Expr Double) -> Tab i (Expr Double) -> Tab i (Expr Double)
 bfgsSearchDirTensor hMat g = fmap negate (matvecT hMat g)
 
 -- | Symmetrized, curvature-guarded BFGS inverse Hessian update using pure
@@ -221,10 +220,10 @@ bfgsSearchDirTensor hMat g = fmap negate (matvecT hMat g)
 bfgsUpdateHTensor ::
   forall i.
   (IxSet i) =>
-  Tab ('IxProd i i) (Expr Double) ->
+  Tab (IxProd i i) (Expr Double) ->
   Tab i (Expr Double) ->
   Tab i (Expr Double) ->
-  Tab ('IxProd i i) (Expr Double)
+  Tab (IxProd i i) (Expr Double)
 bfgsUpdateHTensor hMat s y =
   let ys = dotT y s
       valid = ys .> 1.0e-14 .&& ys .> 1.0e-14 * normT s * normT y
@@ -295,10 +294,10 @@ bfgsMinimizeJanusWith cCfg objFn nMaxIters nMaxLS gtol x0Ptr outTrace outSummary
                     withBuf (dimE * dimE) $ \hNewPtr ->
                       withBuf (dimE + 1) $ \vgPtr -> do
                         let mkV = mkTensorView (six @i)
-                            mkM = mkTensorView (six @('IxProd i i))
+                            mkM = mkTensorView (six @(IxProd i i))
                             (xV, xTryV, gV, pV, sV, yV) = (mkV xPtr, mkV xTryPtr, mkV gPtr, mkV pPtr, mkV sPtr, mkV yPtr)
                             (hV, hNewV) = (mkM hPtr, mkM hNewPtr)
-                            vgV = mkTensorView (six @('IxSum 'IxUnit i)) vgPtr
+                            vgV = mkTensorView (six @(IxSum IxUnit i)) vgPtr
                         copyBuf dimE x0Ptr xPtr
                         setEye hPtr 1.0
                         evalVG xV vgV

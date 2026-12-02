@@ -55,10 +55,10 @@ import Numeric (showEFloat, showFFloat)
 import System.FilePath ((</>))
 
 -- | 2D square dynamic spatial\/spectral grid @(N, N)@.
-type Grid2D = 'IxProd ('IxDyn "N") ('IxDyn "N")
+type Grid2D = IxProd (IxDyn "N") (IxDyn "N")
 
 -- | Stacked complex 2D grid @(2, N, N)@ storing @(Re, Im)@ planes.
-type ComplexGrid2D = 'IxProd ('IxFin 2) Grid2D
+type ComplexGrid2D = IxProd (IxFin 2) Grid2D
 
 -- | Pair of real and imaginary @Grid2D@ tables.
 type Complex2D = (Tab Grid2D (Expr Double), Tab Grid2D (Expr Double))
@@ -154,10 +154,10 @@ bitRevI64 :: Expr Int64 -> Expr Int64 -> Expr Int64
 bitRevI64 logN x = callScalarPrim bitRevPrim (HDCons logN (HDCons x HDNil))
 
 packComplex :: Complex2D -> Tab ComplexGrid2D (Expr Double)
-packComplex (re, im) = forIx (\ix -> select (ixOrd (ixFst ix) .== 0) (re ! ixSnd ix) (im ! ixSnd ix))
+packComplex (re, im) = forIx (\(IxPair (IxOrd ch) p) -> select (ch .== 0) (re ! p) (im ! p))
 
 unpackComplex :: Tab ComplexGrid2D (Expr Double) -> Complex2D
-unpackComplex z = (forIx (\p -> z ! ixPair (ixConst 0) p), forIx (\p -> z ! ixPair (ixConst 1) p))
+unpackComplex z = (forIx (\p -> z ! IxPair (IxConst 0) p), forIx (\p -> z ! IxPair (IxConst 1) p))
 
 cmul :: Complex2D -> Complex2D -> Complex2D
 cmul (ar, ai) (br, bi) =
@@ -168,27 +168,25 @@ cmul (ar, ai) (br, bi) =
 -- | Pure functional 1D radix-2 Cooley-Tukey FFT along rows via 'foldl'' over stages.
 fft1dRows :: Int -> Expr Double -> Complex2D -> Complex2D
 fft1dRows logN signVal (re0, im0) =
-  let nE = shapeSize @('IxDyn "N")
+  let nE = shapeSize @(IxDyn "N")
       twoPi = 2.0 * lit pi
-      revTab = forIx @('IxDyn "N") (\i -> bitRevI64 (lit (fromIntegral logN)) (ixOrd i))
-      twCos = forIx @('IxDyn "N") (\m -> cos (twoPi * castT (ixOrd m) / castT nE))
-      twSin = forIx @('IxDyn "N") (\m -> signVal * sin (twoPi * castT (ixOrd m) / castT nE))
+      revTab = forIx @(IxDyn "N") (\i -> bitRevI64 (lit (fromIntegral logN)) (ixOrd i))
+      twCos = forIx @(IxDyn "N") (\m -> cos (twoPi * castT (ixOrd m) / castT nE))
+      twSin = forIx @(IxDyn "N") (\m -> signVal * sin (twoPi * castT (ixOrd m) / castT nE))
       -- Bit-reversal is an involution, so gather is exact.
-      perm t = forIx @Grid2D (\p -> t ! ixPair (ixFst p) (ixFromOrd (revTab ! ixSnd p)))
+      perm t = forIx @Grid2D (\(IxPair r c) -> t ! IxPair r (IxOrd (revTab ! c)))
       butterfly (re, im) s =
         let half = lit (2 ^ s :: Int64)
             step = lit (2 ^ (s + 1) :: Int64)
             stride = nE `quotT` step
-            evalPair p f =
-              let r = ixFst p
-                  c = ixOrd (ixSnd p)
-                  pos = c `remT` step
+            evalPair (IxPair r (IxOrd c)) f =
+              let pos = c `remT` step
                   isUp = pos .< half
                   j = select isUp pos (pos - half)
                   base = (c `quotT` step) * step + j
-                  ix0 = ixPair r (ixFromOrd base)
-                  ix1 = ixPair r (ixFromOrd (base + half))
-                  mIx = ixFromOrd (j * stride)
+                  ix0 = IxPair r (IxOrd base)
+                  ix1 = IxPair r (IxOrd (base + half))
+                  mIx = IxOrd (j * stride)
                   wr = twCos ! mIx
                   wi = twSin ! mIx
                   u0r = re ! ix0
@@ -211,7 +209,7 @@ fft2dJanus logN = transposeComplex . fft1dRows logN (-1.0) . transposeComplex . 
 -- | Pure functional 2D inverse complex FFT with @1 / N^2@ normalization.
 ifft2dJanus :: Int -> Complex2D -> Complex2D
 ifft2dJanus logN z =
-  let nE = shapeSize @('IxDyn "N")
+  let nE = shapeSize @(IxDyn "N")
       invN2 = 1.0 / castT (nE * nE)
       (re, im) = transposeComplex . fft1dRows logN 1.0 . transposeComplex . fft1dRows logN 1.0 $ z
    in (forIx (\p -> (re ! p) * invN2), forIx (\p -> (im ! p) * invN2))
@@ -220,24 +218,24 @@ ifft2dJanus logN z =
 -- TDSE Potential, Initial Wavepacket, and Strang-Split Propagation
 --------------------------------------------------------------------------------
 
-coordOf :: Expr Double -> IxExpr ('IxDyn "N") -> Expr Double
-coordOf domainLen i = (-0.5) * domainLen + castT (ixOrd i) * (domainLen / castT (shapeSize @('IxDyn "N")))
+coordOf :: Expr Double -> IxExpr (IxDyn "N") -> Expr Double
+coordOf domainLen i = (-0.5) * domainLen + castT (ixOrd i) * (domainLen / castT (shapeSize @(IxDyn "N")))
 
 potentialField :: Expr Double -> Expr Double -> Tab Grid2D (Expr Double)
-potentialField domainLen barrierH = forIx @Grid2D $ \p ->
-  let x = coordOf domainLen (ixSnd p)
-      y = coordOf domainLen (ixFst p)
+potentialField domainLen barrierH = forIx @Grid2D $ \(IxPair r c) ->
+  let x = coordOf domainLen c
+      y = coordOf domainLen r
    in select (abs x .< 0.35) (select (abs y .>= 0.9 .&& abs y .<= 2.2) 0.0 barrierH) 0.0
 
 initWavepacketTensor :: Expr Double -> Tab ComplexGrid2D (Expr Double)
 initWavepacketTensor domainLen =
-  let rawRe = forIx @Grid2D $ \p ->
-        let x = coordOf domainLen (ixSnd p)
-            y = coordOf domainLen (ixFst p)
+  let rawRe = forIx @Grid2D $ \(IxPair r c) ->
+        let x = coordOf domainLen c
+            y = coordOf domainLen r
          in exp (-((x + 2.6) * (x + 2.6) + y * y) / (2.0 * 1.1 * 1.1)) * cos (4.6 * x)
-      rawIm = forIx @Grid2D $ \p ->
-        let x = coordOf domainLen (ixSnd p)
-            y = coordOf domainLen (ixFst p)
+      rawIm = forIx @Grid2D $ \(IxPair r c) ->
+        let x = coordOf domainLen c
+            y = coordOf domainLen r
          in exp (-((x + 2.6) * (x + 2.6) + y * y) / (2.0 * 1.1 * 1.1)) * sin (4.6 * x)
       invNorm = 1.0 / sqrt (sumIx @Grid2D (\p -> (rawRe ! p) * (rawRe ! p) + (rawIm ! p) * (rawIm ! p)))
    in packComplex (fmap (* invNorm) rawRe, fmap (* invNorm) rawIm)
@@ -250,9 +248,9 @@ strangStepTensor ::
   Expr Double ->
   Expr Int64 ->
   Tab ComplexGrid2D (Expr Double) ->
-  Tab ('IxSum ComplexGrid2D 'IxUnit) (Expr Double)
+  Tab (IxSum ComplexGrid2D IxUnit) (Expr Double)
 strangStepTensor logN domainLen dt barrierH _t psiTab =
-  let nE = shapeSize @('IxDyn "N")
+  let nE = shapeSize @(IxDyn "N")
       vTab = potentialField domainLen barrierH
       potHalf =
         ( forIx @Grid2D (\p -> cos (0.5 * dt * (vTab ! p))),
@@ -261,9 +259,9 @@ strangStepTensor logN domainLen dt barrierH _t psiTab =
       freqK kIdx =
         let halfN = nE `quotT` 2
          in (2.0 * lit pi / domainLen) * castT (select (kIdx .< halfN) kIdx (kIdx - nE))
-      k2HalfDt p =
-        let ky = freqK (ixOrd (ixFst p))
-            kx = freqK (ixOrd (ixSnd p))
+      k2HalfDt (IxPair (IxOrd r) (IxOrd c)) =
+        let ky = freqK r
+            kx = freqK c
          in 0.5 * (kx * kx + ky * ky) * dt
       kinFull =
         ( forIx @Grid2D (cos . k2HalfDt),
@@ -295,7 +293,7 @@ runSchrodinger opts cfg = do
   psi0 <- runTensorWith opts bCfg dEnv initWavepacketTensor (scDomainLen cfg)
   potVec <- runTensorWith opts bCfg dEnv potentialField (scDomainLen cfg) (scBarrierHeight cfg)
   (psiFin, stepNorms) <-
-    runIterate @ComplexGrid2D @'IxUnit
+    runIterate @ComplexGrid2D @IxUnit
       opts
       bCfg
       dEnv

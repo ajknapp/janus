@@ -62,7 +62,7 @@ import Janus.Tensor.Contract.Plan
 import Janus.Tensor.Contract.Recognize
 import Janus.Tensor.Custom
 import Janus.Tensor.DSL hiding (inputNode, inputTab)
-import Janus.Tensor.IR hiding (mkScalarPrim)
+import Janus.Tensor.IR hiding (IxExpr (..), mkScalarPrim)
 import Janus.Tensor.Index
 import Janus.Tensor.Linalg
 import Janus.Tensor.Linear

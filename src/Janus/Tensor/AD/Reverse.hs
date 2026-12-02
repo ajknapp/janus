@@ -162,12 +162,10 @@ import Janus.Tensor.Compile.CSE (cseRawNode)
 import Janus.Tensor.Compile.ILP (SomeRawNode (..))
 import Janus.Tensor.Custom (KernelPrimSpec (..), ScalarPrimSpec (..))
 import Janus.Tensor.DSL
-  ( forIx,
+  ( IxExpr (IxPair, IxUnit),
+    forIx,
     inputTab,
-    ixConst,
-    ixFst,
     ixOrd,
-    ixSnd,
     lit,
     select,
     (!),
@@ -347,16 +345,16 @@ collectTopoNodes root =
 
     visitIx :: IxExpr k -> State (Set.Set Digest, [SomeTopoNode a]) ()
     visitIx = \case
-      IxPair x y -> visitIx x >> visitIx y
-      IxFst p -> visitIx p
-      IxSnd p -> visitIx p
-      IxInL _ x -> visitIx x
-      IxInR _ x -> visitIx x
-      IxTagE _ x -> visitIx x
-      IxUntagE x -> visitIx x
-      IxApplyIso _ x -> visitIx x
-      IxApplyPrism _ x -> visitIx x
-      IxFromOrd _ e -> visitExpr e
+      RIxPair x y -> visitIx x >> visitIx y
+      RIxFst p -> visitIx p
+      RIxSnd p -> visitIx p
+      RIxInL _ x -> visitIx x
+      RIxInR _ x -> visitIx x
+      RIxTag _ x -> visitIx x
+      RIxUntag x -> visitIx x
+      RIxApplyIso _ x -> visitIx x
+      RIxApplyPrism _ x -> visitIx x
+      RIxFromOrd _ e -> visitExpr e
       _ -> pure ()
 
     visitExpr :: forall b. RawExpr b -> State (Set.Set Digest, [SomeTopoNode a]) ()
@@ -492,7 +490,7 @@ backpropNode ::
 backpropNode cfg addAdj node cot = case node of
   NInput {} -> pure ()
   NFor _ sh v body ->
-    let cotE = mkIndex cot (IxVar v sh)
+    let cotE = mkIndex cot (RIxVar v sh)
      in backpropExpr addAdj [(SomeSIx sh, v)] [] body cotE
   NReindex _ morph inner ->
     addAdj inner (backpropReindex morph cot)
@@ -593,7 +591,7 @@ backpropReindex morph cot =
                       [ AccumParFor
                           srcSh
                           lvl
-                          [ AccumWrite (IxApplyPrism pr (IxVar lvl srcSh)) (mkIndex cot (IxVar lvl srcSh))
+                          [ AccumWrite (RIxApplyPrism pr (RIxVar lvl srcSh)) (mkIndex cot (RIxVar lvl srcSh))
                           ]
                       ]
                   )
@@ -601,7 +599,7 @@ backpropReindex morph cot =
                 case aff of
                   AffineBroadcast _ ->
                     -- Adjoint of broadcast i -> 1 is exact sum over i!
-                    mkFor SIxUnit (lvl + 1) (mkReduce (someMonoidAdd @a) srcSh lvl (mkIndex cot (IxVar lvl srcSh)))
+                    mkFor SIxUnit (lvl + 1) (mkReduce (someMonoidAdd @a) srcSh lvl (mkIndex cot (RIxVar lvl srcSh)))
                   _ ->
                     -- General affine/stencil adjoint (e.g., transposed conv1d for AffineWindow1D!)
                     -- Evaluates (ok, dstOrd) = evalAffineForwardOrdE aff srcOrd using Expr!
@@ -610,12 +608,12 @@ backpropReindex morph cot =
                           [ AccumParFor
                               srcSh
                               lvl
-                              ( let srcOrd = ExprConst (mkOrd (IxVar lvl srcSh))
+                              ( let srcOrd = ExprConst (mkOrd (RIxVar lvl srcSh))
                                     (okE, dstOrdE) = evalAffineForwardOrdExpr aff srcOrd
-                                    dstIx = IxFromOrd dstSh (unExpr (select okE dstOrdE 0) (lvl + 1))
+                                    dstIx = RIxFromOrd dstSh (unExpr (select okE dstOrdE 0) (lvl + 1))
                                  in [ AccumWhen
                                         (unExpr okE (lvl + 1))
-                                        [AccumWrite dstIx (unExpr (cotTab ! IxVar lvl srcSh) (lvl + 1))]
+                                        [AccumWrite dstIx (unExpr (cotTab ! RIxVar lvl srcSh) (lvl + 1))]
                                     ]
                               )
                           ]
@@ -697,16 +695,16 @@ backpropExpr addAdj loops conds rootExpr cotRoot
     wrapLetsIx :: [(Int, SomeRawExpr)] -> IxExpr k -> IxExpr k
     wrapLetsIx [] ix = ix
     wrapLetsIx lets ix = case ix of
-      IxPair x y -> IxPair (wrapLetsIx lets x) (wrapLetsIx lets y)
-      IxFst p -> IxFst (wrapLetsIx lets p)
-      IxSnd p -> IxSnd (wrapLetsIx lets p)
-      IxInL s x -> IxInL s (wrapLetsIx lets x)
-      IxInR s x -> IxInR s (wrapLetsIx lets x)
-      IxTagE p x -> IxTagE p (wrapLetsIx lets x)
-      IxUntagE x -> IxUntagE (wrapLetsIx lets x)
-      IxApplyIso iso x -> IxApplyIso iso (wrapLetsIx lets x)
-      IxApplyPrism pr x -> IxApplyPrism pr (wrapLetsIx lets x)
-      IxFromOrd s e -> IxFromOrd s (wrapLets lets e)
+      RIxPair x y -> RIxPair (wrapLetsIx lets x) (wrapLetsIx lets y)
+      RIxFst p -> RIxFst (wrapLetsIx lets p)
+      RIxSnd p -> RIxSnd (wrapLetsIx lets p)
+      RIxInL s x -> RIxInL s (wrapLetsIx lets x)
+      RIxInR s x -> RIxInR s (wrapLetsIx lets x)
+      RIxTag p x -> RIxTag p (wrapLetsIx lets x)
+      RIxUntag x -> RIxUntag (wrapLetsIx lets x)
+      RIxApplyIso iso x -> RIxApplyIso iso (wrapLetsIx lets x)
+      RIxApplyPrism pr x -> RIxApplyPrism pr (wrapLetsIx lets x)
+      RIxFromOrd s e -> RIxFromOrd s (wrapLets lets e)
       other -> other
 
     go ::
@@ -777,7 +775,7 @@ backpropExpr addAdj loops conds rootExpr cotRoot
       EReduce _ mon rSh rVar rBody ->
         let lvl = 1 + maximum [lvlBase, rVar, maxVarInExpr rBody]
             fFn ix = rawExprToExpr (substIxVarExpr rVar ix rBody)
-            w = unExpr (vjpReduceWeightIR mon rSh fFn (rawExprToExpr expr) (IxVar rVar rSh)) lvl
+            w = unExpr (vjpReduceWeightIR mon rSh fFn (rawExprToExpr expr) (RIxVar rVar rSh)) lvl
          in go (curLoops <> [(SomeSIx rSh, rVar)]) curConds curLets letCots rBody (mulRawExpr c w)
       EScalarPrim _ spec args ->
         case lookupPrimAttr scalarADRuleKey (spAttrs spec) of
@@ -801,7 +799,7 @@ backpropExpr addAdj loops conds rootExpr cotRoot
             (okE, dstOrdE) = evalAffineForwardOrdExpr aff srcOrd
             lvl = 1 + maximum [lvlBase, dv, maxVarInIx ix, maxVarInExpr body]
             dstSh = morphDst (MorphAffine aff)
-            dstIx = IxFromOrd dstSh (unExpr (select okE dstOrdE 0) lvl)
+            dstIx = RIxFromOrd dstSh (unExpr (select okE dstOrdE 0) lvl)
             okRaw = unExpr okE lvl
             bodySubst = substIxVarExpr dv dstIx body
          in go curLoops (okRaw : curConds) curLets letCots bodySubst (mkSelect okRaw c zeroRawExpr)
@@ -833,11 +831,11 @@ emitIndexedCot loops conds targetSh dstIx valE =
         foldl' (\acc cond -> mkIf cond acc zeroRawExpr) valE conds
    in case (loops, dstIx) of
         -- Fast path 1: single loop variable matches target index directly (zero atomics!)
-        ([(SomeSIx sh, v)], IxVar v' _)
+        ([(SomeSIx sh, v)], RIxVar v' _)
           | v == v', Just Refl <- eqSIx sh targetSh ->
               mkFor targetSh v guardedVal
         -- Fast path 2: single loop variable mapped through an IxIso (zero atomics!)
-        ([(SomeSIx sh, v)], IxApplyIso iso (IxVar v' _))
+        ([(SomeSIx sh, v)], RIxApplyIso iso (RIxVar v' _))
           | v == v', Just Refl <- eqSIx sh (morphSrc (MorphIso iso)) ->
               mkReindex (MorphIso (invIso iso)) (mkFor sh v guardedVal)
         -- General case: Dex-style parallel commutative-monoid AccumM!
@@ -1032,10 +1030,10 @@ buildDirectScanRev sh initE xs primalYs cot cVar xVar dStepDc dStepDx nExpr lvl 
   let barCId = 0
       barXId = 1
       kVar = lvl
-      tOrd = mkBinOp BSub (mkBinOp BSub nExpr (mkLit (1 :: Int64))) (mkOrd (IxVar kVar sh))
-      tIx = IxFromOrd sh tOrd
+      tOrd = mkBinOp BSub (mkBinOp BSub nExpr (mkLit (1 :: Int64))) (mkOrd (RIxVar kVar sh))
+      tIx = RIxFromOrd sh tOrd
       isZero = mkCmp CEq tOrd (mkLit (0 :: Int64))
-      prevIx = IxFromOrd sh (mkSelect isZero (mkLit (0 :: Int64)) (mkBinOp BSub tOrd (mkLit (1 :: Int64))))
+      prevIx = RIxFromOrd sh (mkSelect isZero (mkLit (0 :: Int64)) (mkBinOp BSub tOrd (mkLit (1 :: Int64))))
       cPrev = mkSelect isZero initE (mkIndex primalYs prevIx)
       xCur = mkIndex xs tIx
       envSub = IM.fromList [(cVar, cPrev), (xVar, xCur)]
@@ -1094,10 +1092,10 @@ buildCheckpointedScanRev stride sh initE xs _primalYs cot cVar xVar stepE dStepD
                   bVar = lvl
                   jVar = lvl + 1
                   -- Forward pass saving ONLY every b-th carry into ckptId!
-                  fwdBlockOrd = mkOrd (IxVar bVar nbSh)
-                  fwdStepOrd = mkBinOp BAdd (mkBinOp BMul fwdBlockOrd (mkLit (fromIntegral b :: Int64))) (mkOrd (IxVar jVar bSh))
+                  fwdBlockOrd = mkOrd (RIxVar bVar nbSh)
+                  fwdStepOrd = mkBinOp BAdd (mkBinOp BMul fwdBlockOrd (mkLit (fromIntegral b :: Int64))) (mkOrd (RIxVar jVar bSh))
                   inRangeFwd = mkCmp CLt fwdStepOrd nExpr
-                  fwdIx = IxFromOrd sh (mkSelect inRangeFwd fwdStepOrd (mkLit (0 :: Int64)))
+                  fwdIx = RIxFromOrd sh (mkSelect inRangeFwd fwdStepOrd (mkLit (0 :: Int64)))
                   fwdStepSub = substScalarVarsInExpr (IM.fromList [(cVar, mkReadRef @a curCId), (xVar, mkIndex xs fwdIx)]) stepE
                   fwdStms =
                     [ STNewRef curCId initE,
@@ -1105,7 +1103,7 @@ buildCheckpointedScanRev stride sh initE xs _primalYs cot cVar xVar stepE dStepD
                       STFor
                         nbSh
                         bVar
-                        [ STWriteMTab ckptId nbSh (IxVar bVar nbSh) (mkReadRef @a curCId),
+                        [ STWriteMTab ckptId nbSh (RIxVar bVar nbSh) (mkReadRef @a curCId),
                           STFor
                             bSh
                             jVar
@@ -1118,18 +1116,18 @@ buildCheckpointedScanRev stride sh initE xs _primalYs cot cVar xVar stepE dStepD
                         ]
                     ]
                   -- Reverse pass over blocks: rematerialize local segment segId of size b, then backprop!
-                  revBOrd = mkBinOp BSub (mkLit (fromIntegral (nBlocks - 1) :: Int64)) (mkOrd (IxVar bVar nbSh))
-                  revBIx = IxFromOrd nbSh revBOrd
+                  revBOrd = mkBinOp BSub (mkLit (fromIntegral (nBlocks - 1) :: Int64)) (mkOrd (RIxVar bVar nbSh))
+                  revBIx = RIxFromOrd nbSh revBOrd
                   segStartOrd = mkBinOp BMul revBOrd (mkLit (fromIntegral b :: Int64))
-                  rematOrd = mkBinOp BAdd segStartOrd (mkOrd (IxVar jVar bSh))
+                  rematOrd = mkBinOp BAdd segStartOrd (mkOrd (RIxVar jVar bSh))
                   inRangeRemat = mkCmp CLt rematOrd nExpr
-                  rematIx = IxFromOrd sh (mkSelect inRangeRemat rematOrd (mkLit (0 :: Int64)))
+                  rematIx = RIxFromOrd sh (mkSelect inRangeRemat rematOrd (mkLit (0 :: Int64)))
                   rematStepSub = substScalarVarsInExpr (IM.fromList [(cVar, mkReadRef @a curCId), (xVar, mkIndex xs rematIx)]) stepE
-                  revJOrd = mkBinOp BSub (mkLit (fromIntegral (b - 1) :: Int64)) (mkOrd (IxVar jVar bSh))
-                  revJIx = IxFromOrd bSh revJOrd
+                  revJOrd = mkBinOp BSub (mkLit (fromIntegral (b - 1) :: Int64)) (mkOrd (RIxVar jVar bSh))
+                  revJIx = RIxFromOrd bSh revJOrd
                   revGlobalOrd = mkBinOp BAdd segStartOrd revJOrd
                   inRangeRev = mkCmp CLt revGlobalOrd nExpr
-                  revGlobalIx = IxFromOrd sh (mkSelect inRangeRev revGlobalOrd (mkLit (0 :: Int64)))
+                  revGlobalIx = RIxFromOrd sh (mkSelect inRangeRev revGlobalOrd (mkLit (0 :: Int64)))
                   cPrevHere = mkReadMTabA @a segId bSh revJIx
                   xHere = mkIndex xs revGlobalIx
                   revSub = IM.fromList [(cVar, cPrevHere), (xVar, xHere)]
@@ -1148,7 +1146,7 @@ buildCheckpointedScanRev stride sh initE xs _primalYs cot cVar xVar stepE dStepD
                           STFor
                             bSh
                             jVar
-                            [ STWriteMTab segId bSh (IxVar jVar bSh) (mkReadRef @a curCId),
+                            [ STWriteMTab segId bSh (RIxVar jVar bSh) (mkReadRef @a curCId),
                               STWhen
                                 inRangeRemat
                                 [ STNewRef 6 rematStepSub,
@@ -1187,10 +1185,10 @@ buildScanBarInit ::
 buildScanBarInit sh initE xs primalYs cot cVar xVar dStepDc nExpr lvl =
   let barCId = 0
       kVar = lvl
-      tOrd = mkBinOp BSub (mkBinOp BSub nExpr (mkLit (1 :: Int64))) (mkOrd (IxVar kVar sh))
-      tIx = IxFromOrd sh tOrd
+      tOrd = mkBinOp BSub (mkBinOp BSub nExpr (mkLit (1 :: Int64))) (mkOrd (RIxVar kVar sh))
+      tIx = RIxFromOrd sh tOrd
       isZero = mkCmp CEq tOrd (mkLit (0 :: Int64))
-      prevIx = IxFromOrd sh (mkSelect isZero (mkLit (0 :: Int64)) (mkBinOp BSub tOrd (mkLit (1 :: Int64))))
+      prevIx = RIxFromOrd sh (mkSelect isZero (mkLit (0 :: Int64)) (mkBinOp BSub tOrd (mkLit (1 :: Int64))))
       cPrev = mkSelect isZero initE (mkIndex primalYs prevIx)
       xCur = mkIndex xs tIx
       dcE = substScalarVarsInExpr (IM.fromList [(cVar, cPrev), (xVar, xCur)]) dStepDc
@@ -1230,16 +1228,16 @@ collectSTExtDeps = foldl' goStmt Map.empty
       STWhen c body -> foldl' goStmt (goE m c) body
     goIx :: forall k. Map.Map Digest (STExtDep a) -> IxExpr k -> Map.Map Digest (STExtDep a)
     goIx m = \case
-      IxPair x y -> goIx (goIx m x) y
-      IxFst p -> goIx m p
-      IxSnd p -> goIx m p
-      IxInL _ x -> goIx m x
-      IxInR _ x -> goIx m x
-      IxTagE _ x -> goIx m x
-      IxUntagE x -> goIx m x
-      IxApplyIso _ x -> goIx m x
-      IxApplyPrism _ x -> goIx m x
-      IxFromOrd _ e -> goE m e
+      RIxPair x y -> goIx (goIx m x) y
+      RIxFst p -> goIx m p
+      RIxSnd p -> goIx m p
+      RIxInL _ x -> goIx m x
+      RIxInR _ x -> goIx m x
+      RIxTag _ x -> goIx m x
+      RIxUntag x -> goIx m x
+      RIxApplyIso _ x -> goIx m x
+      RIxApplyPrism _ x -> goIx m x
+      RIxFromOrd _ e -> goE m e
       _ -> m
     goE :: forall b. Map.Map Digest (STExtDep a) -> RawExpr b -> Map.Map Digest (STExtDep a)
     goE m = \case
@@ -1303,7 +1301,7 @@ data HistCtx where
 extendHist :: HistCtx -> SIx l -> IxExpr l -> IxExpr l -> HistCtx
 extendHist HistEmpty lSh fIx rIx = HistLoop lSh fIx rIx
 extendHist (HistLoop hSh hFIx hRIx) lSh fIx rIx =
-  HistLoop (SIxProd hSh lSh) (IxPair hFIx fIx) (IxPair hRIx rIx)
+  HistLoop (SIxProd hSh lSh) (RIxPair hFIx fIx) (RIxPair hRIx rIx)
 
 -- | Reverse-mode AD for 'NRunST' ('TensorST'): executes a taped forward pass
 -- saving overwritten 'TRef'/'MTab' values and 'STWhile' trip counts, seeds the
@@ -1354,7 +1352,7 @@ backpropRunST cfg addAdj _outSh (STProgram stms resId) cot = do
           [ STFor
               (rawNodeShape cot)
               seedVar
-              [ STWriteMTab (resId + barOff) (rawNodeShape cot) (IxVar seedVar (rawNodeShape cot)) (mkIndex cot (IxVar seedVar (rawNodeShape cot)))
+              [ STWriteMTab (resId + barOff) (rawNodeShape cot) (RIxVar seedVar (rawNodeShape cot)) (mkIndex cot (RIxVar seedVar (rawNodeShape cot)))
               ]
           ]
         -- After reverse pass, fold each STNewMTab's final barMTab into its initNode's extBarMTab!
@@ -1363,7 +1361,7 @@ backpropRunST cfg addAdj _outSh (STProgram stms resId) cot = do
             [ case (IM.lookup tid (tbRefShapes stFinal), Map.lookup initDig extBarMap) of
                 (Just (SomeSIx mSh), Just extBarId) ->
                   let v = tbNextVar stFinal + 1 + tid
-                      ix = IxVar v mSh
+                      ix = RIxVar v mSh
                       prevE = mkReadMTabA @a extBarId mSh ix
                       barE = mkReadMTabA @a (tid + barOff) mSh ix
                    in [ STFor mSh v [STWriteMTab extBarId mSh ix (addRawExpr prevE barE)] ]
@@ -1402,7 +1400,7 @@ backpropRunSTScalar cfg addAdj loops conds (STProgram stms resE) cotScalar0 = do
           loops
       closeUnitE :: forall b. RawExpr b -> RawExpr b
       closeUnitE e =
-        foldl' (\acc v0 -> substIxVarExpr v0 (IxConst 0 SIxUnit) acc) e unitVars
+        foldl' (\acc v0 -> substIxVarExpr v0 (RIxConst 0 SIxUnit) acc) e unitVars
       cotScalar = closeUnitE cotScalar0
       conds' = map closeUnitE conds
   let extDeps = collectSTExtDeps @a (stms <> [STNewRef (-1) resE])
@@ -1444,7 +1442,7 @@ backpropRunSTScalar cfg addAdj loops conds (STProgram stms resE) cotScalar0 = do
             [ case (IM.lookup tid (tbRefShapes stFinal), Map.lookup initDig extBarMap) of
                 (Just (SomeSIx mSh), Just extBarId) ->
                   let v = tbNextVar stFinal + 1 + tid
-                      ix = IxVar v mSh
+                      ix = RIxVar v mSh
                       prevE = mkReadMTabA @a extBarId mSh ix
                       barE = mkReadMTabA @a (tid + barOff) mSh ix
                    in [ STFor mSh v [STWriteMTab extBarId mSh ix (addRawExpr prevE barE)] ]
@@ -1462,8 +1460,8 @@ backpropRunSTScalar cfg addAdj loops conds (STProgram stms resE) cotScalar0 = do
                 else
                   withAddComm @a (pure ()) $ do
                     let v = 1 + maximum (0 : map snd nonUnitLoops)
-                        val = mkIndex innerNode (IxVar v sh)
-                        base = foldr (\c acc -> [AccumWhen c acc]) [AccumWrite (IxVar v sh) val] conds'
+                        val = mkIndex innerNode (RIxVar v sh)
+                        base = foldr (\c acc -> [AccumWhen c acc]) [AccumWrite (RIxVar v sh) val] conds'
                         wrapped =
                           foldr
                             (\(SomeSIx lSh, lVar) acc -> [AccumParFor lSh lVar acc])
@@ -1565,9 +1563,9 @@ compileOneST cfg hist stmt = do
     STFor sh v body -> do
       revLoopVar <- allocTBVar
       let nExpr = mkShapeSize sh
-          revOrd = mkBinOp BSub (mkBinOp BSub nExpr (mkLit (1 :: Int64))) (mkOrd (IxVar revLoopVar sh))
-          revIx = IxFromOrd sh revOrd
-          hist' = extendHist hist sh (IxVar v sh) revIx
+          revOrd = mkBinOp BSub (mkBinOp BSub nExpr (mkLit (1 :: Int64))) (mkOrd (RIxVar revLoopVar sh))
+          revIx = RIxFromOrd sh revOrd
+          hist' = extendHist hist sh (RIxVar v sh) revIx
       (fBody, rBody0) <- compileSTPair cfg hist' body
       -- Substitute loop variable v -> revIx in the reverse body!
       let rBody = map (substIxVarInSTStmt v revIx) rBody0
@@ -1589,11 +1587,11 @@ compileOneST cfg hist stmt = do
           (saveCntFwd, restoreCntRev) <- saveInt64Tape hist cntRefId
           revKVar <- allocTBVar
           let curIter = mkReadRef @Int64 cntRefId
-              fwdIterIx = IxFromOrd wSh curIter
+              fwdIterIx = RIxFromOrd wSh curIter
               revCnt = mkReadRef @Int64 cntRefId
-              revIterOrd = mkBinOp BSub (mkBinOp BSub revCnt (mkLit (1 :: Int64))) (mkOrd (IxVar revKVar wSh))
-              inBoundsRev = mkCmp CLt (mkOrd (IxVar revKVar wSh)) revCnt
-              revIterIx = IxFromOrd wSh (mkSelect inBoundsRev revIterOrd (mkLit (0 :: Int64)))
+              revIterOrd = mkBinOp BSub (mkBinOp BSub revCnt (mkLit (1 :: Int64))) (mkOrd (RIxVar revKVar wSh))
+              inBoundsRev = mkCmp CLt (mkOrd (RIxVar revKVar wSh)) revCnt
+              revIterIx = RIxFromOrd wSh (mkSelect inBoundsRev revIterOrd (mkLit (0 :: Int64)))
               hist' = extendHist hist wSh fwdIterIx revIterIx
           (fBody, rBody) <- compileSTPair cfg hist' body
           let guardCond = mkBinOp BAnd cond (mkCmp CLt curIter (mkLit (fromIntegral maxW :: Int64)))
@@ -1669,7 +1667,7 @@ saveMTabElemTape HistEmpty tid sh ix = do
   snapOrdId <- allocTBId
   emitTBInit (STNewRef snapValId (mkLit (0 :: a)))
   emitTBInit (STNewRef snapOrdId (mkLit (0 :: Int64)))
-  let revIx = IxFromOrd sh (mkReadRef @Int64 snapOrdId)
+  let revIx = RIxFromOrd sh (mkReadRef @Int64 snapOrdId)
   pure
     ( [ STWriteRef snapOrdId (mkOrd ix),
         STWriteRef snapValId (mkReadMTabA @a tid sh ix)
@@ -1684,7 +1682,7 @@ saveMTabElemTape (HistLoop hSh fIx rIx) tid sh ix = do
   emitTBInit (STNewMTab tapeValId hSh (zeroNodeA @a hSh))
   emitTBInit (STNewMTab tapeOrdId hSh (mkFor hSh 0 (mkLit (0 :: Int64))))
   let revOrd = mkReadMTabA @Int64 tapeOrdId hSh rIx
-      revIx = IxFromOrd sh revOrd
+      revIx = RIxFromOrd sh revOrd
       revVal = mkReadMTabA @a tapeValId hSh rIx
   pure
     ( [ STWriteMTab tapeOrdId hSh fIx (mkOrd ix),
@@ -1751,7 +1749,7 @@ backpropSTExprM expr0 cot0 = do
         EReduce _ mon rSh rVar rBody -> do
           let l = 1 + max rVar (maxVarInExpr rBody)
               fFn ix = rawExprToExpr (substIxVarExpr rVar ix rBody)
-              w = unExpr (vjpReduceWeightIR mon rSh fFn (rawExprToExpr expr) (IxVar rVar rSh)) l
+              w = unExpr (vjpReduceWeightIR mon rSh fFn (rawExprToExpr expr) (RIxVar rVar rSh)) l
           inner <- go rBody (mulRawExpr c w)
           pure [STFor rSh rVar inner]
         EAnnotate _ _ x -> go x c
@@ -1763,19 +1761,19 @@ substIxVarInSTStmt targetVar repl = goST
   where
     goIx :: forall j. IxExpr j -> IxExpr j
     goIx = \case
-      v@(IxVar vid s)
+      v@(RIxVar vid s)
         | vid == targetVar, Just Refl <- eqSIx (ixExprShape repl) s -> repl
         | otherwise -> v
-      IxPair x y -> IxPair (goIx x) (goIx y)
-      IxFst p -> IxFst (goIx p)
-      IxSnd p -> IxSnd (goIx p)
-      IxInL s x -> IxInL s (goIx x)
-      IxInR s x -> IxInR s (goIx x)
-      IxTagE p x -> IxTagE p (goIx x)
-      IxUntagE x -> IxUntagE (goIx x)
-      IxApplyIso iso x -> IxApplyIso iso (goIx x)
-      IxApplyPrism pr x -> IxApplyPrism pr (goIx x)
-      IxFromOrd s e -> IxFromOrd s (substIxVarExpr targetVar repl e)
+      RIxPair x y -> RIxPair (goIx x) (goIx y)
+      RIxFst p -> RIxFst (goIx p)
+      RIxSnd p -> RIxSnd (goIx p)
+      RIxInL s x -> RIxInL s (goIx x)
+      RIxInR s x -> RIxInR s (goIx x)
+      RIxTag p x -> RIxTag p (goIx x)
+      RIxUntag x -> RIxUntag (goIx x)
+      RIxApplyIso iso x -> RIxApplyIso iso (goIx x)
+      RIxApplyPrism pr x -> RIxApplyPrism pr (goIx x)
+      RIxFromOrd s e -> RIxFromOrd s (substIxVarExpr targetVar repl e)
       other -> other
 
     goST = \case
@@ -1837,8 +1835,8 @@ vjpScalarWith ::
   Expr a ->
   (Expr a, Tab i (Expr a))
 vjpScalarWith cfg f x dy =
-  let (pTab, gTab) = vjpWith cfg (\t -> forIx @'IxUnit (\_ -> f t)) x (forIx @'IxUnit (\_ -> dy))
-   in (pTab ! ixConst 0, gTab)
+  let (pTab, gTab) = vjpWith cfg (\t -> forIx @IxUnit (\_ -> f t)) x (forIx @IxUnit (\_ -> dy))
+   in (pTab ! IxUnit, gTab)
 
 vjpScalar ::
   forall i a.
@@ -1897,7 +1895,7 @@ gradScalar ::
   Expr a ->
   Expr a
 gradScalar f x =
-  grad (\t -> f (t ! ixConst 0)) (forIx @'IxUnit (\_ -> x)) ! ixConst 0
+  grad (\t -> f (t ! IxUnit)) (forIx @IxUnit (\_ -> x)) ! IxUnit
 
 -- | Two-argument reverse-mode VJP @(f(x, y), (bar_x, bar_y))@.
 vjp2 ::
@@ -1936,7 +1934,7 @@ grad2 ::
   Tab j (Expr a) ->
   (Tab i (Expr a), Tab j (Expr a))
 grad2 f x y =
-  snd (vjp2 (\a b -> forIx @'IxUnit (\_ -> f a b)) (x, y) (forIx @'IxUnit (\_ -> 1)))
+  snd (vjp2 (\a b -> forIx @IxUnit (\_ -> f a b)) (x, y) (forIx @IxUnit (\_ -> 1)))
 
 -- | Full reverse-mode Jacobian @J[j, i] = d(f(x)[j]) / d(x[i])@ computed by
 -- sweeping unit cotangents over output index @j@.
@@ -1945,7 +1943,7 @@ jacobianRev ::
   (IxSet i, IxSet j, TensorScalar a, Floating a, Ord a, Show a) =>
   (Tab i (Expr a) -> Tab j (Expr a)) ->
   Tab i (Expr a) ->
-  Tab ('IxProd j i) (Expr a)
+  Tab (IxProd j i) (Expr a)
 jacobianRev f x =
   case sixStaticSize (six @j) of
     Just m ->
@@ -1961,23 +1959,20 @@ jacobianRev f x =
             _ -> zeroRawNode (six @i)
           gSym = substInputNode (Map.singleton nmX (RawNodeDyn (six @i) xNode)) gSym0
           oneHot r =
-            mkFor (six @j) 0 (mkSelect (mkCmp CEq (mkOrd (IxVar 0 (six @j))) (mkLit (fromIntegral r :: Int64))) (mkLit 1) (mkLit 0))
+            mkFor (six @j) 0 (mkSelect (mkCmp CEq (mkOrd (RIxVar 0 (six @j))) (mkLit (fromIntegral r :: Int64))) (mkLit 1) (mkLit 0))
           rows =
             [ rawNodeToTab (substInputNode (Map.singleton nmC (RawNodeDyn (six @j) (oneHot r))) gSym)
               | r <- [0 .. m - 1]
             ]
-       in forIx @('IxProd j i) $ \p ->
-            let jOrd = ixOrd (ixFst p)
-                iIx = ixSnd p
+       in forIx @(IxProd j i) $ \(IxPair jIx iIx) ->
+            let jOrd = ixOrd jIx
              in foldr
                   (\(r, rowTab) acc -> select (jOrd .== lit (fromIntegral r :: Int64)) (rowTab ! iIx) acc)
                   0
                   (zip [0 :: Int ..] rows)
     Nothing ->
-      forIx @('IxProd j i) $ \p ->
-        let jIx = ixFst p
-            iIx = ixSnd p
-            cotBasis = forIx @j (\k -> select (ixOrd k .== ixOrd jIx) 1 0)
+      forIx @(IxProd j i) $ \(IxPair jIx iIx) ->
+        let cotBasis = forIx @j (\k -> select (ixOrd k .== ixOrd jIx) 1 0)
          in snd (vjp f x cotBasis) ! iIx
 
 --------------------------------------------------------------------------------
@@ -1993,7 +1988,7 @@ buildJointValueAndGradNodes ::
 buildJointValueAndGradNodes cfg f =
   let xTab = inputTab @i @a "__vg_x"
       (valE, gradTab) = valueAndGradWith cfg f xTab
-      valNode = buildNode (materialize (forIx @'IxUnit (\_ -> valE)))
+      valNode = buildNode (materialize (forIx @IxUnit (\_ -> valE)))
       gradNode = buildNode (materialize gradTab)
    in [SomeRawNode valNode, SomeRawNode gradNode]
 

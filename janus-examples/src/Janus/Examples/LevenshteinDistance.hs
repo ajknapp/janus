@@ -65,7 +65,7 @@ encodeStringPadded s = encodeString s <> VS.singleton 0
 -- | Single Wagner-Fischer cell update @dp[i, j] = min(del+1, ins+1, sub+cost)@.
 dpUpdateCell ::
   (IxSet r, IxSet c) =>
-  MTab s ('IxProd r c) Int32 ->
+  MTab s (IxProd r c) Int32 ->
   IxExpr r ->
   IxExpr r ->
   IxExpr c ->
@@ -76,51 +76,51 @@ dpUpdateCell ::
 dpUpdateCell dp i iPrev j jPrev chA chB = do
   let m = liveMTab dp
       cost = select (chA .== chB) (0 :: Expr Int32) 1
-      del = (m ! ixPair iPrev j) + 1
-      ins = (m ! ixPair i jPrev) + 1
-      sub = (m ! ixPair iPrev jPrev) + cost
-  writeMTab dp (ixPair i j) (minE (minE del ins) sub)
+      del = (m ! IxPair iPrev j) + 1
+      ins = (m ! IxPair i jPrev) + 1
+      sub = (m ! IxPair iPrev jPrev) + cost
+  writeMTab dp (IxPair i j) (minE (minE del ins) sub)
 
 -- | Full @(m + 1) x (n + 1)@ Levenshtein DP table in 'TensorST', accepting
--- exact 0-or-more-length dynamic string tables @'IxDyn "M"@ and @'IxDyn "N"@.
+-- exact 0-or-more-length dynamic string tables @IxDyn "M"@ and @IxDyn "N"@.
 levenshteinPairDP ::
-  Tab ('IxDyn "M") (Expr Int32) ->
-  Tab ('IxDyn "N") (Expr Int32) ->
-  Tab ('IxProd ('IxDyn "M1") ('IxDyn "N1")) (Expr Int32)
+  Tab (IxDyn "M") (Expr Int32) ->
+  Tab (IxDyn "N") (Expr Int32) ->
+  TensorTab '[Dyn "M1", Dyn "N1"] (Expr Int32)
 levenshteinPairDP strA strB = runTensorST $ do
-  dp <- newMTab (forIx (\p -> select (ixOrd (ixFst p) .== 0) (castT (ixOrd (ixSnd p))) (select (ixOrd (ixSnd p) .== 0) (castT (ixOrd (ixFst p))) 0)))
-  forST_ @('IxDyn "M1") $ \i ->
-    whenST (ixOrd i .> 0) $ do
-      let iPrev = ixFromOrd @('IxDyn "M1") (ixOrd i - 1)
-          chA = strA ! ixFromOrd @('IxDyn "M") (ixOrd i - 1)
-      forST_ @('IxDyn "N1") $ \j ->
-        whenST (ixOrd j .> 0) $
-          let jPrev = ixFromOrd @('IxDyn "N1") (ixOrd j - 1)
-              chB = strB ! ixFromOrd @('IxDyn "N") (ixOrd j - 1)
+  dp <- newMTab (forIx (\(IxPair (IxOrd r) (IxOrd c)) -> select (r .== 0) (castT c) (select (c .== 0) (castT r) 0)))
+  forST_ @(IxDyn "M1") $ \i@(IxOrd iOrd) ->
+    whenST (iOrd .> 0) $ do
+      let iPrev = IxOrd (iOrd - 1)
+          chA = strA ! IxOrd (iOrd - 1)
+      forST_ @(IxDyn "N1") $ \j@(IxOrd jOrd) ->
+        whenST (jOrd .> 0) $
+          let jPrev = IxOrd (jOrd - 1)
+              chB = strB ! IxOrd (jOrd - 1)
            in dpUpdateCell dp i iPrev j jPrev chA chB
   freezeMTab dp
 
 -- | Batched dictionary Levenshtein distances from a query to @K@ words.
 levenshteinBatch ::
-  Tab ('IxDyn "Q") (Expr Int32) ->
-  Tab ('IxProd ('IxDyn "K") ('IxDyn "W")) (Expr Int32) ->
-  Tab ('IxDyn "K") (Expr Int64) ->
-  Tab ('IxDyn "K") (Expr Int32)
+  Tab (IxDyn "Q") (Expr Int32) ->
+  TensorTab '[Dyn "K", Dyn "W"] (Expr Int32) ->
+  Tab (IxDyn "K") (Expr Int64) ->
+  Tab (IxDyn "K") (Expr Int32)
 levenshteinBatch queryTab dictTab dictLens = runTensorST $ do
-  dists <- newMTab (forIx @('IxDyn "K") (const (0 :: Expr Int32)))
-  dp <- newMTab (forIx (\p -> select (ixOrd (ixFst p) .== 0) (castT (ixOrd (ixSnd p))) (select (ixOrd (ixSnd p) .== 0) (castT (ixOrd (ixFst p))) 0)))
-  let lastQ = ixFromOrd @('IxDyn "Q1") (shapeSize @('IxDyn "Q1") - 1)
-  forST_ @('IxDyn "K") $ \k -> do
+  dists <- newMTab (forIx @(IxDyn "K") (const (0 :: Expr Int32)))
+  dp <- newMTab (forIx (\(IxPair (IxOrd r) (IxOrd c)) -> select (r .== 0) (castT c) (select (c .== 0) (castT r) 0)))
+  let lastQ = IxOrd (shapeSize @(IxDyn "Q1") - 1)
+  forST_ @(IxDyn "K") $ \k -> do
     let nK = dictLens ! k
-    forST_ @('IxDyn "Q1") $ \i ->
-      whenST (ixOrd i .> 0) $ do
-        let iPrev = ixFromOrd @('IxDyn "Q1") (ixOrd i - 1)
-            qCh = queryTab ! ixFromOrd @('IxDyn "Q") (ixOrd i - 1)
-        forST_ @('IxDyn "W1") $ \j ->
-          whenST (ixOrd j .> 0 .&& ixOrd j .<= nK) $
-            let jPrev = ixFromOrd @('IxDyn "W1") (ixOrd j - 1)
-             in dpUpdateCell dp i iPrev j jPrev qCh (dictTab ! ixPair k (ixFromOrd @('IxDyn "W") (ixOrd j - 1)))
-    writeMTab dists k (liveMTab dp ! ixPair lastQ (ixFromOrd nK))
+    forST_ @(IxDyn "Q1") $ \i@(IxOrd iOrd) ->
+      whenST (iOrd .> 0) $ do
+        let iPrev = IxOrd (iOrd - 1)
+            qCh = queryTab ! IxOrd (iOrd - 1)
+        forST_ @(IxDyn "W1") $ \j@(IxOrd jOrd) ->
+          whenST (jOrd .> 0 .&& jOrd .<= nK) $
+            let jPrev = IxOrd (jOrd - 1)
+             in dpUpdateCell dp i iPrev j jPrev qCh (dictTab ! IxPair k (IxOrd (jOrd - 1)))
+    writeMTab dists k (liveMTab dp ! IxPair lastQ (IxOrd nK))
   freezeMTab dists
 
 levenshteinDistance :: CommonOpts -> CBuildConfig -> String -> String -> IO Int

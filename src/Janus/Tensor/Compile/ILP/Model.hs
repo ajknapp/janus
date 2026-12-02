@@ -572,18 +572,18 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
 
     collectIxDeps :: Maybe Int -> Double -> IxExpr k -> State ExtractState [(Int, Bool, Bool, Double, Double, EdgeRole)]
     collectIxDeps mLoop mult = \case
-      IxVar v _ -> bumpMaxVar v >> pure []
-      IxPair a b -> (<>) <$> collectIxDeps mLoop mult a <*> collectIxDeps mLoop mult b
-      IxFst p -> collectIxDeps mLoop mult p
-      IxSnd p -> collectIxDeps mLoop mult p
-      IxInL _ a -> collectIxDeps mLoop mult a
-      IxInR _ b -> collectIxDeps mLoop mult b
-      IxTagE _ a -> collectIxDeps mLoop mult a
-      IxUntagE a -> collectIxDeps mLoop mult a
-      IxApplyIso _ a -> collectIxDeps mLoop mult a
-      IxApplyPrism _ a -> collectIxDeps mLoop mult a
-      IxFromOrd _ e -> collectExprDeps mLoop mult e
-      IxConst {} -> pure []
+      RIxVar v _ -> bumpMaxVar v >> pure []
+      RIxPair a b -> (<>) <$> collectIxDeps mLoop mult a <*> collectIxDeps mLoop mult b
+      RIxFst p -> collectIxDeps mLoop mult p
+      RIxSnd p -> collectIxDeps mLoop mult p
+      RIxInL _ a -> collectIxDeps mLoop mult a
+      RIxInR _ b -> collectIxDeps mLoop mult b
+      RIxTag _ a -> collectIxDeps mLoop mult a
+      RIxUntag a -> collectIxDeps mLoop mult a
+      RIxApplyIso _ a -> collectIxDeps mLoop mult a
+      RIxApplyPrism _ a -> collectIxDeps mLoop mult a
+      RIxFromOrd _ e -> collectExprDeps mLoop mult e
+      RIxConst {} -> pure []
 
     collectExprDeps :: Maybe Int -> Double -> RawExpr b -> State ExtractState [(Int, Bool, Bool, Double, Double, EdgeRole)]
     collectExprDeps mLoop mult = \case
@@ -1536,16 +1536,16 @@ reconstructClusters cfg fg sol vars =
 
           goIx :: forall k. Maybe Int -> IxExpr k -> State Int (IxExpr k)
           goIx mLV = \case
-            IxPair a b -> IxPair <$> goIx mLV a <*> goIx mLV b
-            IxFst p -> IxFst <$> goIx mLV p
-            IxSnd p -> IxSnd <$> goIx mLV p
-            IxInL sb a -> IxInL sb <$> goIx mLV a
-            IxInR sa b -> IxInR sa <$> goIx mLV b
-            IxTagE p a -> IxTagE p <$> goIx mLV a
-            IxUntagE a -> IxUntagE <$> goIx mLV a
-            IxApplyIso iso a -> IxApplyIso iso <$> goIx mLV a
-            IxApplyPrism pr a -> IxApplyPrism pr <$> goIx mLV a
-            IxFromOrd s e -> IxFromOrd s <$> go mLV e
+            RIxPair a b -> RIxPair <$> goIx mLV a <*> goIx mLV b
+            RIxFst p -> RIxFst <$> goIx mLV p
+            RIxSnd p -> RIxSnd <$> goIx mLV p
+            RIxInL sb a -> RIxInL sb <$> goIx mLV a
+            RIxInR sa b -> RIxInR sa <$> goIx mLV b
+            RIxTag p a -> RIxTag p <$> goIx mLV a
+            RIxUntag a -> RIxUntag <$> goIx mLV a
+            RIxApplyIso iso a -> RIxApplyIso iso <$> goIx mLV a
+            RIxApplyPrism pr a -> RIxApplyPrism pr <$> goIx mLV a
+            RIxFromOrd s e -> RIxFromOrd s <$> go mLV e
             other -> pure other
 
           goST :: STStmt -> State Int STStmt
@@ -1573,39 +1573,39 @@ reconstructClusters cfg fg sol vars =
                             substBody <- substIxVarWithFresh v ix' body
                             rewriteExpr (fgnId srcN) Nothing IM.empty substBody
                           Nothing -> do
-                            substBody <- substIxVarWithFresh v (IxFromOrd sh (mkOrd ix')) body
+                            substBody <- substIxVarWithFresh v (RIxFromOrd sh (mkOrd ix')) body
                             rewriteExpr (fgnId srcN) Nothing IM.empty substBody
                       NReindex _ morph inner ->
                         case morph of
                           MorphIso iso ->
                             case eqSIx (ixExprShape ix') (rawNodeShape rawSrc) of
                               Just Refl ->
-                                rewriteExpr (fgnId srcN) Nothing IM.empty (mkIndex inner (IxApplyIso iso ix'))
+                                rewriteExpr (fgnId srcN) Nothing IM.empty (mkIndex inner (RIxApplyIso iso ix'))
                               Nothing ->
-                                let ixCast = IxFromOrd (rawNodeShape rawSrc) (mkOrd ix')
-                                 in rewriteExpr (fgnId srcN) Nothing IM.empty (mkIndex inner (IxApplyIso iso ixCast))
+                                let ixCast = RIxFromOrd (rawNodeShape rawSrc) (mkOrd ix')
+                                 in rewriteExpr (fgnId srcN) Nothing IM.empty (mkIndex inner (RIxApplyIso iso ixCast))
                           MorphPrism pr ->
                             case eqSIx (ixExprShape ix') (rawNodeShape rawSrc) of
                               Just Refl ->
-                                rewriteExpr (fgnId srcN) Nothing IM.empty (mkIndex inner (IxApplyPrism pr ix'))
+                                rewriteExpr (fgnId srcN) Nothing IM.empty (mkIndex inner (RIxApplyPrism pr ix'))
                               Nothing ->
-                                let ixCast = IxFromOrd (rawNodeShape rawSrc) (mkOrd ix')
-                                 in rewriteExpr (fgnId srcN) Nothing IM.empty (mkIndex inner (IxApplyPrism pr ixCast))
+                                let ixCast = RIxFromOrd (rawNodeShape rawSrc) (mkOrd ix')
+                                 in rewriteExpr (fgnId srcN) Nothing IM.empty (mkIndex inner (RIxApplyPrism pr ixCast))
                           MorphAffine aff -> do
                             dv <- freshVar
                             let dstSh = rawNodeShape inner
-                                innerIdxExpr = mkIndex inner (IxVar dv dstSh)
+                                innerIdxExpr = mkIndex inner (RIxVar dv dstSh)
                             innerRewritten <- rewriteExpr (fgnId srcN) Nothing IM.empty innerIdxExpr
                             case eqSIx (ixExprShape ix') (rawNodeShape rawSrc) of
                               Just Refl ->
                                 pure (mkGuardedAffine aff ix' dv innerRewritten)
                               Nothing ->
-                                let ixCast = IxFromOrd (rawNodeShape rawSrc) (mkOrd ix')
+                                let ixCast = RIxFromOrd (rawNodeShape rawSrc) (mkOrd ix')
                                  in pure (mkGuardedAffine aff ixCast dv innerRewritten)
                       _ ->
                         case eqSIx (ixExprShape ix') (rawNodeShape rawSrc) of
                           Just Refl -> pure (mkIndex rawSrc ix')
-                          Nothing -> pure (mkIndex rawSrc (IxFromOrd (rawNodeShape rawSrc) (mkOrd ix')))
+                          Nothing -> pure (mkIndex rawSrc (RIxFromOrd (rawNodeShape rawSrc) (mkOrd ix')))
 
       -- Convert a single NFor or NReindex node into a ClusterBinding inside a loop
       -- parameterized by (loopShape, loopVar)
@@ -1624,32 +1624,32 @@ reconstructClusters cfg fg sol vars =
             nEl = fgnNumElems n
             eB = fgnElemBytes n
             dig = fgnDigest n
-            ixV = IxVar loopVar loopSh
+            ixV = RIxVar loopVar loopSh
         case fgnRaw n of
           SomeRawNode (NFor _ sh v body) -> do
             bodyAtLoop <- case eqSIx loopSh sh of
               Just Refl -> substIxVarWithFresh v ixV body
-              Nothing -> substIxVarWithFresh v (IxFromOrd sh (mkOrd ixV)) body
+              Nothing -> substIxVarWithFresh v (RIxFromOrd sh (mkOrd ixV)) body
             body' <- rewriteExpr nid (Just loopVar) regMap bodyAtLoop
             pure (SomeClusterBinding dig sVar man nEl eB body', regMap')
           SomeRawNode (NReindex _ morph inner) -> do
             expr' <- case morph of
               MorphIso iso ->
                 let rawExpr = case eqSIx loopSh (rawNodeShape (mkReindexTmp morph inner)) of
-                      Just Refl -> mkIndex inner (IxApplyIso iso ixV)
-                      Nothing -> mkIndex inner (IxApplyIso iso (IxFromOrd (rawNodeShape (mkReindexTmp morph inner)) (mkOrd ixV)))
+                      Just Refl -> mkIndex inner (RIxApplyIso iso ixV)
+                      Nothing -> mkIndex inner (RIxApplyIso iso (RIxFromOrd (rawNodeShape (mkReindexTmp morph inner)) (mkOrd ixV)))
                  in rewriteExpr nid (Just loopVar) regMap rawExpr
               MorphPrism pr ->
                 let rawExpr = case eqSIx loopSh (rawNodeShape (mkReindexTmp morph inner)) of
-                      Just Refl -> mkIndex inner (IxApplyPrism pr ixV)
-                      Nothing -> mkIndex inner (IxApplyPrism pr (IxFromOrd (rawNodeShape (mkReindexTmp morph inner)) (mkOrd ixV)))
+                      Just Refl -> mkIndex inner (RIxApplyPrism pr ixV)
+                      Nothing -> mkIndex inner (RIxApplyPrism pr (RIxFromOrd (rawNodeShape (mkReindexTmp morph inner)) (mkOrd ixV)))
                  in rewriteExpr nid (Just loopVar) regMap rawExpr
               MorphAffine aff -> do
                 dv <- freshVar
                 let ixArg = case eqSIx loopSh (rawNodeShape (mkReindexTmp morph inner)) of
                       Just Refl -> ixV
-                      Nothing -> IxFromOrd (rawNodeShape (mkReindexTmp morph inner)) (mkOrd ixV)
-                innerE <- rewriteExpr nid Nothing regMap (mkIndex inner (IxVar dv (rawNodeShape inner)))
+                      Nothing -> RIxFromOrd (rawNodeShape (mkReindexTmp morph inner)) (mkOrd ixV)
+                innerE <- rewriteExpr nid Nothing regMap (mkIndex inner (RIxVar dv (rawNodeShape inner)))
                 pure (mkGuardedAffine aff ixArg dv innerE)
             pure (SomeClusterBinding dig sVar man nEl eB expr', regMap')
           _ -> error "reconstructClusters.buildBinding: unexpected non-For/Reindex node"
@@ -1723,16 +1723,16 @@ reconstructClusters cfg fg sol vars =
 
       rewriteIxOnly :: forall k. Int -> IxExpr k -> State Int (IxExpr k)
       rewriteIxOnly nid = \case
-        IxPair a b -> IxPair <$> rewriteIxOnly nid a <*> rewriteIxOnly nid b
-        IxFst p -> IxFst <$> rewriteIxOnly nid p
-        IxSnd p -> IxSnd <$> rewriteIxOnly nid p
-        IxInL sb a -> IxInL sb <$> rewriteIxOnly nid a
-        IxInR sa b -> IxInR sa <$> rewriteIxOnly nid b
-        IxTagE p a -> IxTagE p <$> rewriteIxOnly nid a
-        IxUntagE a -> IxUntagE <$> rewriteIxOnly nid a
-        IxApplyIso iso a -> IxApplyIso iso <$> rewriteIxOnly nid a
-        IxApplyPrism pr a -> IxApplyPrism pr <$> rewriteIxOnly nid a
-        IxFromOrd s e -> IxFromOrd s <$> rewriteExpr nid Nothing IM.empty e
+        RIxPair a b -> RIxPair <$> rewriteIxOnly nid a <*> rewriteIxOnly nid b
+        RIxFst p -> RIxFst <$> rewriteIxOnly nid p
+        RIxSnd p -> RIxSnd <$> rewriteIxOnly nid p
+        RIxInL sb a -> RIxInL sb <$> rewriteIxOnly nid a
+        RIxInR sa b -> RIxInR sa <$> rewriteIxOnly nid b
+        RIxTag p a -> RIxTag p <$> rewriteIxOnly nid a
+        RIxUntag a -> RIxUntag <$> rewriteIxOnly nid a
+        RIxApplyIso iso a -> RIxApplyIso iso <$> rewriteIxOnly nid a
+        RIxApplyPrism pr a -> RIxApplyPrism pr <$> rewriteIxOnly nid a
+        RIxFromOrd s e -> RIxFromOrd s <$> rewriteExpr nid Nothing IM.empty e
         other -> pure other
 
       -- Split non-anchor nodes into (preNodes, postNodes) relative to anchor set using reachability
@@ -1771,20 +1771,20 @@ reconstructClusters cfg fg sol vars =
             then do
               sVar <- freshVar
               let reg' = IM.insert nid sVar reg
-                  ixV = IxVar lv loopSh
+                  ixV = RIxVar lv loopSh
               op <- case fgnRaw n of
                 SomeRawNode (NScan _ sh initE xs cv xv stepE) -> do
                   initE' <- rewriteExpr nid Nothing reg initE
                   let rawIn = case eqSIx loopSh sh of
                         Just Refl -> mkIndex xs ixV
-                        Nothing -> mkIndex xs (IxFromOrd sh (mkOrd ixV))
+                        Nothing -> mkIndex xs (RIxFromOrd sh (mkOrd ixV))
                   inE' <- rewriteExpr nid (Just lv) reg rawIn
                   stepE' <- rewriteExpr nid Nothing reg stepE
                   pure (SomeSeqScan (fgnDigest n) sVar (isManifest nid) (fgnNumElems n) (fgnElemBytes n) initE' inE' cv xv stepE')
                 SomeRawNode (NAssocScan _ mon sh xs) -> do
                   let rawIn = case eqSIx loopSh sh of
                         Just Refl -> mkIndex xs ixV
-                        Nothing -> mkIndex xs (IxFromOrd sh (mkOrd ixV))
+                        Nothing -> mkIndex xs (RIxFromOrd sh (mkOrd ixV))
                   inE' <- rewriteExpr nid (Just lv) reg rawIn
                   pure (SomeSeqAssocScan (fgnDigest n) sVar (isManifest nid) (fgnNumElems n) (fgnElemBytes n) mon inE')
                 _ -> error "buildSeqSteps: expected scan node"
@@ -1803,7 +1803,7 @@ reconstructClusters cfg fg sol vars =
               SomeRawNode (NAssocScan _ mon sh xs) -> do
                 lv <- freshVar
                 (preBs, reg1) <- buildBindingsSeq sh lv IM.empty preIds
-                inE' <- rewriteExpr aid (Just lv) reg1 (mkIndex xs (IxVar lv sh))
+                inE' <- rewriteExpr aid (Just lv) reg1 (mkIndex xs (RIxVar lv sh))
                 sVar <- freshVar
                 let reg2 = IM.insert aid sVar reg1
                 (postBs, _) <- buildBindingsSeq sh lv reg2 postIds
@@ -1839,12 +1839,12 @@ reconstructClusters cfg fg sol vars =
           buildOneScatter :: forall dom. SIx dom -> Int -> IM.IntMap Int -> Int -> State Int SomeScatterOp
           buildOneScatter srcSh lv reg nid = do
             let n = nodeMap IM.! nid
-                ixV = IxVar lv srcSh
+                ixV = RIxVar lv srcSh
             case fgnRaw n of
               SomeRawNode (NScatter _ cm dstSh sj v dstIx valE) -> do
                 let replIx = case eqSIx srcSh sj of
                       Just Refl -> ixV
-                      Nothing -> IxFromOrd sj (mkOrd ixV)
+                      Nothing -> RIxFromOrd sj (mkOrd ixV)
                 dstIxSubst <- substIxVarInIxWithFresh v replIx dstIx
                 valSubst <- substIxVarWithFresh v replIx valE
                 dstIx' <- rewriteIxOnly nid dstIxSubst
@@ -1871,7 +1871,7 @@ reconstructClusters cfg fg sol vars =
                                 | isInlined (fgnId srcN) aid -> do
                                     lv <- freshVar
                                     let sh = rawNodeShape opN
-                                    e' <- rewriteExpr aid Nothing IM.empty (mkIndex opN (IxVar lv sh))
+                                    e' <- rewriteExpr aid Nothing IM.empty (mkIndex opN (RIxVar lv sh))
                                     pure [(eid, SomeLeafPrologue sh lv e')]
                               _ -> pure []
                         )
@@ -1942,7 +1942,7 @@ reconstructClusters cfg fg sol vars =
                 Just srcN
                   | isInlined (fgnId srcN) aid -> do
                       lv <- freshVar
-                      e' <- rewriteExpr aid Nothing IM.empty (mkIndex initN (IxVar lv mSh))
+                      e' <- rewriteExpr aid Nothing IM.empty (mkIndex initN (RIxVar lv mSh))
                       pure (s, IM.singleton tid (SomeSTInit mSh lv e'))
                 _ -> pure (s, IM.empty)
             STWriteMTab t s ix e -> do

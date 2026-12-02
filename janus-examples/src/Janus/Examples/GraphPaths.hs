@@ -64,6 +64,7 @@ import Janus.Tensor
   ( AxisShape (..),
     BooleanSR,
     Expr,
+    IxDyn,
     IxKind (..),
     MaxOp,
     MinOp,
@@ -98,7 +99,7 @@ instance TensorSemiring WidestPathSR Double where
   semiringOne _ _ = 1 / 0
   semiringMul _ = commMonoidCombineVal (Proxy @MinOp)
 
-type DynMat a = Tab ('IxProd ('IxDyn "V") ('IxDyn "V")) a
+type DynMat a = Tab (IxProd (IxDyn "V") (IxDyn "V")) a
 
 data GraphPathsConfig = GraphPathsConfig
   { gpVertices :: !Int,
@@ -220,9 +221,9 @@ semiringMatMul ::
   DynMat (Expr a)
 semiringMatMul pSR a b =
   buildContract pSR $ do
-    i <- freshAxis @('IxDyn "V")
-    k <- freshAxis @('IxDyn "V")
-    j <- freshAxis @('IxDyn "V")
+    i <- freshAxis @(IxDyn "V")
+    k <- freshAxis @(IxDyn "V")
+    j <- freshAxis @(IxDyn "V")
     useOperand a (AxisProd (Axis1 i) (Axis1 k))
     useOperand b (AxisProd (Axis1 k) (Axis1 j))
     pure (AxisProd (Axis1 i) (Axis1 j))

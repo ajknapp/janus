@@ -126,10 +126,10 @@ generateRegressionData ::
   MatrixTab n 3 (Expr Double)
 generateRegressionData seed sigma =
   let noiseKey = randSplitKey seed (lit 1)
-      xs = forIx @('IxFin n) (randUniform01 seed . castT . ixOrd)
+      xs = forIx @(IxFin n) (randUniform01 seed . castT . ixOrd)
       ysTrue = fmap trueFunctionExpr xs
-      ysNoisy = forIx @('IxFin n) (\i -> (ysTrue ! i) + sigma * randNormal01 noiseKey (castT (ixOrd i)))
-   in forIx $ \p -> tabFromList @('IxFin 3) [xs ! ixFst p, ysNoisy ! ixFst p, ysTrue ! ixFst p] ! ixSnd p
+      ysNoisy = forIx @(IxFin n) (\i -> (ysTrue ! i) + sigma * randNormal01 noiseKey (castT (ixOrd i)))
+   in forIx $ \(IxPair i c) -> tabFromList @(IxFin 3) [xs ! i, ysNoisy ! i, ysTrue ! i] ! c
 
 -- | Solve for dual RBF kernel ridge weights @alpha = (K + lambda I)^(-1) y@.
 rbfSolveAlpha ::
@@ -142,8 +142,8 @@ rbfSolveAlpha ::
   VectorTab n (Expr Double)
 rbfSolveAlpha ell lambdaRbf xsTrain ysTrain =
   let gram =
-        forIx @('IxProd ('IxFin n) ('IxFin n)) $ \p ->
-          rbfKernelExpr ell (xsTrain ! ixFst p) (xsTrain ! ixSnd p) + lambdaRbf * (eyeTab ! p)
+        forIx @(IxProd (IxFin n) (IxFin n)) $ \p@(IxPair i j) ->
+          rbfKernelExpr ell (xsTrain ! i) (xsTrain ! j) + lambdaRbf * (eyeTab ! p)
    in solveLinearST gram ysTrain
 
 -- | Evaluate RBF kernel ridge predictions at query points @xQuery@.
@@ -156,7 +156,7 @@ rbfPredict ::
   VectorTab m (Expr Double) ->
   VectorTab m (Expr Double)
 rbfPredict ell xsTrain alpha xQuery =
-  matvecT (forIx (\p -> rbfKernelExpr ell (xQuery ! ixFst p) (xsTrain ! ixSnd p))) alpha
+  matvecT (forIx (\(IxPair i j) -> rbfKernelExpr ell (xQuery ! i) (xsTrain ! j))) alpha
 
 -- | End-to-end RBF kernel ridge regression on query grid @xQuery@.
 rbfKernelRidge ::
@@ -179,9 +179,8 @@ basisDesignMatrix ::
   VectorTab n (Expr Double) ->
   MatrixTab n NBasis (Expr Double)
 basisDesignMatrix xs =
-  forIx $ \p ->
-    let x = xs ! ixFst p
-        j = ixOrd (ixSnd p)
+  forIx $ \(IxPair i (IxOrd j)) ->
+    let x = xs ! i
         angle = pi * castT (quotT j 2) * x
         trigFeat = select (remT j 2 .== 0) (sin angle) (cos angle)
      in select (j .== 0) 1.0 (select (j .== 1) x trigFeat)
@@ -235,8 +234,8 @@ fitAndEvaluateRegression ::
   Expr Double ->
   MatrixTab 201 4 (Expr Double)
 fitAndEvaluateRegression xsTrain ysTrain ell lambdaRbf lambdaBasis =
-  let xGrid = linspaceTab @('IxFin NEval) 0.0 1.0
-      yTrueGrid = forIx @('IxFin NEval) (trueFunctionExpr . (xGrid !))
+  let xGrid = linspaceTab @(IxFin NEval) 0.0 1.0
+      yTrueGrid = forIx @(IxFin NEval) (trueFunctionExpr . (xGrid !))
       alpha = rbfSolveAlpha ell lambdaRbf xsTrain ysTrain
       weights = basisSolveWeights lambdaBasis xsTrain ysTrain
       yRbfGrid = rbfPredict ell xsTrain alpha xGrid
@@ -244,18 +243,16 @@ fitAndEvaluateRegression xsTrain ysTrain ell lambdaRbf lambdaBasis =
       yRbfTrain = rbfPredict ell xsTrain alpha xsTrain
       yBasisTrain = basisPredict weights xsTrain
       metrics =
-        tabFromList @('IxFin 4)
+        tabFromList @(IxFin 4)
           [ sqrt (mseExpr yRbfGrid yTrueGrid),
             sqrt (mseExpr yBasisGrid yTrueGrid),
             mseExpr yRbfTrain ysTrain,
             mseExpr yBasisTrain ysTrain
           ]
       nEvalOrd = lit (fromIntegral (natVal (Proxy @NEval)) :: Int64)
-   in forIx $ \p ->
-        let rOrd = ixOrd (ixFst p)
-            cIx = ixSnd p
-            mIx = ixFromOrd @('IxFin NEval) (select (rOrd .< nEvalOrd) rOrd 0)
-            gridRow = tabFromList @('IxFin 4) [xGrid ! mIx, yRbfGrid ! mIx, yBasisGrid ! mIx, yTrueGrid ! mIx]
+   in forIx $ \(IxPair (IxOrd rOrd) cIx) ->
+        let mIx = IxOrd (select (rOrd .< nEvalOrd) rOrd 0)
+            gridRow = tabFromList @(IxFin 4) [xGrid ! mIx, yRbfGrid ! mIx, yBasisGrid ! mIx, yTrueGrid ! mIx]
          in select (rOrd .< nEvalOrd) (gridRow ! cIx) (metrics ! cIx)
 
 runRegressionWith :: CommonOpts -> RegressionConfig -> IO RegressionResult

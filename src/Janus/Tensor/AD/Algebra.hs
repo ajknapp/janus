@@ -110,13 +110,9 @@ import Janus.Tensor.Algebra
     someSemiring,
   )
 import Janus.Tensor.DSL
-  ( forIx,
-    ixConst,
-    ixFromOrd,
-    ixFst,
+  ( IxExpr (IxConst, IxOrd, IxPair),
+    forIx,
     ixOrd,
-    ixPair,
-    ixSnd,
     koggeStoneAffineScan,
     koggeStoneScan,
     lit,
@@ -253,7 +249,7 @@ shiftRightTab padVal xs =
   forIx @i $ \ix ->
     let o = ixOrd ix
         isFirst = o .== 0
-        prevIx = ixFromOrd @i (select isFirst 0 (o - 1))
+        prevIx = IxOrd @i (select isFirst 0 (o - 1))
      in select isFirst padVal (xs ! prevIx)
 
 -- | Shift a 1D/flat table left by 1 position, inserting @padVal@ at ordinal @n-1@.
@@ -268,7 +264,7 @@ shiftLeftTab padVal xs =
    in forIx @i $ \ix ->
         let o = ixOrd ix
             isLast = o .== (n - 1)
-            nextIx = ixFromOrd @i (select isLast 0 (o + 1))
+            nextIx = IxOrd @i (select isLast 0 (o + 1))
          in select isLast padVal (xs ! nextIx)
 
 -- | Solve @h[t] = a[t] * h[t-1] + b[t]@ with @h[-1] = 0@ using parallel
@@ -289,7 +285,7 @@ affineScanGeneral as bs =
         forST_ @i $ \ix -> do
           let o = ixOrd ix
               isFirst = o .== 0
-              prevIx = ixFromOrd @i (select isFirst 0 (o - 1))
+              prevIx = IxOrd @i (select isFirst 0 (o - 1))
           prev <- readMTab out prevIx
           let hPrev = select isFirst 0 prev
           writeMTab out ix ((as ! ix) * hPrev + (bs ! ix))
@@ -726,12 +722,12 @@ dofReduceIR (SomeMonoid (_ :: Proxy op)) sh diagD fv fg fs outV =
                     then
                       -- Zero-safe exact product DOF via prefix recurrence
                       let xsTab = forIx @i fv
-                          gTab = forIx @('IxProd r i) (\p -> fg (ixFst p) (ixSnd p))
+                          gTab = forIx @(IxProd r i) (\(IxPair a b) -> fg a b)
                           sTab = forIx @i fs
                           (_, gScan, sScan) = dofMulScanRecurrence diagD xsTab gTab sTab
                           n = ExprConst (mkShapeSize sh)
-                          lastIx = ixFromOrd @i (select (n .> 0) (n - 1) 0)
-                       in ( forIx @r (\k -> gScan ! ixPair k lastIx),
+                          lastIx = IxOrd @i (select (n .> 0) (n - 1) 0)
+                       in ( forIx @r (\k -> gScan ! IxPair k lastIx),
                             sScan ! lastIx
                           )
                     else error "dofReduceIR: unsupported TensorMonoid for DOF"
@@ -747,53 +743,50 @@ mapRowScan ::
   forall r i a.
   (IxSet r, IxSet i, TensorScalar a, Num a, Show a) =>
   (Tab i (Expr a) -> Tab i (Expr a)) ->
-  Tab ('IxProd r i) (Expr a) ->
-  Tab ('IxProd r i) (Expr a)
+  Tab (IxProd r i) (Expr a) ->
+  Tab (IxProd r i) (Expr a)
 mapRowScan scanSlice mat =
   case sixStaticSize (six @r) of
     Just rN ->
       let matClosed = rawNodeToTab (buildNode (materialize mat))
           rows =
-            [ rawNodeToTab (buildNode (materialize (scanSlice (forIx @i (\u -> matClosed ! ixPair (ixConst c) u)))))
+            [ rawNodeToTab (buildNode (materialize (scanSlice (forIx @i (\u -> matClosed ! IxPair (IxConst c) u)))))
               | c <- [0 .. rN - 1]
             ]
-       in forIx @('IxProd r i) $ \p ->
-            let rOrd = ixOrd (ixFst p)
-                tIx = ixSnd p
+       in forIx @(IxProd r i) $ \(IxPair rIx tIx) ->
+            let rOrd = ixOrd rIx
              in foldr
                   (\(c, rowTab) acc -> select (rOrd .== lit (fromIntegral c :: Int64)) (rowTab ! tIx) acc)
                   0
                   (zip [0 :: Int ..] rows)
     Nothing ->
-      forIx @('IxProd r i) $ \p ->
-        let k = ixFst p
-            t = ixSnd p
-         in scanSlice (forIx @i (\u -> mat ! ixPair k u)) ! t
+      forIx @(IxProd r i) $ \(IxPair k t) ->
+        scanSlice (forIx @i (\u -> mat ! IxPair k u)) ! t
 
 dofMulScanRecurrence ::
   forall r i a.
   (IxSet r, IxSet i, TensorScalar a, TensorMonoid AddOp a, TensorMonoid MulOp a, Floating a, Ord a, Show a) =>
   Tab r (Expr a) ->
   Tab i (Expr a) ->
-  Tab ('IxProd r i) (Expr a) ->
+  Tab (IxProd r i) (Expr a) ->
   Tab i (Expr a) ->
-  (Tab i (Expr a), Tab ('IxProd r i) (Expr a), Tab i (Expr a))
+  (Tab i (Expr a), Tab (IxProd r i) (Expr a), Tab i (Expr a))
 dofMulScanRecurrence diagD xs gXs sXs =
   let vTab = koggeStoneScan (Proxy @MulOp) xs
       vPrev = shiftRightTab 1 vTab
       -- For each r-slice k, g_k[t] = x[t] * g_k[t-1] + vPrev[t] * gX[k, t]
-      bAll = forIx @('IxProd r i) (\p -> (vPrev ! ixSnd p) * (gXs ! p))
+      bAll = forIx @(IxProd r i) (\p@(IxPair _ tIx) -> (vPrev ! tIx) * (gXs ! p))
       gOut = mapRowScan (affineScanGeneral xs) bAll
       -- s[t] = x[t] * s[t-1] + vPrev[t] * sX[t] + 2 * <gOut[:, t-1], gX[:, t]>_D
       sB = forIx @i $ \ix ->
         let o = ixOrd ix
             isFirst = o .== 0
-            prevIx = ixFromOrd @i (select isFirst 0 (o - 1))
+            prevIx = IxOrd @i (select isFirst 0 (o - 1))
             cross =
               select
                 isFirst
                 0
-                (sumIx @r (\k -> (diagD ! k) * (gOut ! ixPair k prevIx) * (gXs ! ixPair k ix)))
+                (sumIx @r (\k -> (diagD ! k) * (gOut ! IxPair k prevIx) * (gXs ! IxPair k ix)))
          in (vPrev ! ix) * (sXs ! ix) + 2 * cross
       sOut = affineScanGeneral xs sB
    in (vTab, gOut, sOut)
@@ -854,9 +847,9 @@ dofAssocScanIR ::
   Tab r (Expr a) ->
   RawNode i a ->
   RawNode i a ->
-  RawNode ('IxProd r i) a ->
+  RawNode (IxProd r i) a ->
   RawNode i a ->
-  (RawNode ('IxProd r i) a, RawNode i a)
+  (RawNode (IxProd r i) a, RawNode i a)
 dofAssocScanIR (SomeMonoid (_ :: Proxy op)) sh diagD xsNode ysNode gXsNode sXsNode =
   withIxSet sh $
     withFloatAddMonoid @a (zeroRawNode (SIxProd (six @r) sh), zeroRawNode sh) $
@@ -886,18 +879,18 @@ dofAssocScanIR (SomeMonoid (_ :: Proxy op)) sh diagD xsNode ysNode gXsNode sXsNo
                       let yPrev = shiftRightTab 0 ys
                           alpha = forIx @i (\t -> select (ixOrd t .== 0) 0 (exp ((yPrev ! t) - (ys ! t))))
                           beta = forIx @i (\t -> exp ((xs ! t) - (ys ! t)))
-                          bAll = forIx @('IxProd r i) (\p -> (beta ! ixSnd p) * (gXs ! p))
+                          bAll = forIx @(IxProd r i) (\p@(IxPair _ tIx) -> (beta ! tIx) * (gXs ! p))
                           gOut = mapRowScan (affineScanGeneral alpha) bAll
                           sB = forIx @i $ \t ->
                             let o = ixOrd t
                                 isFirst = o .== 0
-                                prevIx = ixFromOrd @i (select isFirst 0 (o - 1))
+                                prevIx = IxOrd @i (select isFirst 0 (o - 1))
                                 diffNorm2 =
                                   select
                                     isFirst
                                     0
                                     ( sumIx @r $ \k ->
-                                        let diff = (gOut ! ixPair k prevIx) - (gXs ! ixPair k t)
+                                        let diff = (gOut ! IxPair k prevIx) - (gXs ! IxPair k t)
                                          in (diagD ! k) * diff * diff
                                     )
                              in (beta ! t) * (sXs ! t) + (alpha ! t) * (beta ! t) * diffNorm2
@@ -1092,7 +1085,7 @@ dofScatterIR ::
   (IxExpr r -> RawExpr a) ->
   RawExpr a ->
   RawNode i a ->
-  (RawNode ('IxProd r i) a, RawNode i a)
+  (RawNode (IxProd r i) a, RawNode i a)
 dofScatterIR cm@(SomeCommMonoid (_ :: Proxy op)) si sj diagD srcVar dstIx valE gValFn sValE primalOut =
   withIxSet si $
     withIxSet sj $
@@ -1113,12 +1106,12 @@ dofScatterIR cm@(SomeCommMonoid (_ :: Proxy op)) si sj diagD srcVar dstIx valE g
                             sj
                             srcVar
                             [ AccumWrite
-                                (IxPair (IxVar rVar sr) dstIx)
+                                (RIxPair (RIxVar rVar sr) dstIx)
                                 ( if isOp @op @AddOp
-                                    then gValFn (IxVar rVar sr)
+                                    then gValFn (RIxVar rVar sr)
                                     else
                                       let w = vjpScatterWeightsIR cm si sj srcVar dstIx valE primalOut
-                                       in mkBinOp BMul w (gValFn (IxVar rVar sr))
+                                       in mkBinOp BMul w (gValFn (RIxVar rVar sr))
                                 )
                             ]
                         ]
@@ -1153,7 +1146,7 @@ dofScatterIR cm@(SomeCommMonoid (_ :: Proxy op)) si sj diagD srcVar dstIx valE g
                       wSumTab = rawNodeToTab wSumNode
                    in tabToRawNode (lvl + 2) $
                         forIx @i $ \ix ->
-                          (wSumTab ! ix) - sumIx @r (\k -> (diagD ! k) * (gOutTab ! ixPair k ix) * (gOutTab ! ixPair k ix))
+                          (wSumTab ! ix) - sumIx @r (\k -> (diagD ! k) * (gOutTab ! IxPair k ix) * (gOutTab ! IxPair k ix))
               | otherwise =
                   let w = vjpScatterWeightsIR cm si sj srcVar dstIx valE primalOut
                    in mkRunAccum (someCommMonoid @AddOp @a) si (AccumProgram [AccumParFor sj srcVar [AccumWrite dstIx (mkBinOp BMul w sValE)]])
@@ -1197,7 +1190,7 @@ labelsToIxExpr coordMap sh ls =
           )
           (0 :: Expr Int64)
           ls
-   in withIxSet sh (ixFromOrd flatOrd)
+   in withIxSet sh (IxOrd flatOrd)
 
 -- | Decompose a flat ordinal over an ordered list of labels into per-label
 -- @(coord, dimSize)@ pairs.
@@ -1466,7 +1459,7 @@ dofContractIR ::
   RawNode i a ->
   -- | Per-operand @(gradNode :: RawNode ('IxProd r j) a, lapNode :: RawNode j a)@
   [(ContractOperand a, ContractOperand a)] ->
-  (RawNode ('IxProd r i) a, RawNode i a)
+  (RawNode (IxProd r i) a, RawNode i a)
 dofContractIR (SomeSemiring (_ :: Proxy sr)) spec diagD primalOut opDOFs =
   let outSh = csOutShape spec
       outLs = csOutLabels spec
@@ -1556,7 +1549,7 @@ dofLogOrTropicalContract ::
   Tab r (Expr a) ->
   RawNode i a ->
   [(ContractOperand a, ContractOperand a)] ->
-  (RawNode ('IxProd r i) a, RawNode i a)
+  (RawNode (IxProd r i) a, RawNode i a)
 dofLogOrTropicalContract isLog spec diagD primalOut opDOFs =
   let outLs = csOutLabels spec
       verts = csVertices spec
@@ -1569,10 +1562,8 @@ dofLogOrTropicalContract isLog spec diagD primalOut opDOFs =
         SomeSIx (kSh :: SIx kIxK) ->
           withIxSet kSh $
             let gOutTab =
-                  forIx @('IxProd r i) $ \p ->
-                    let rIx = ixFst p
-                        outIx = ixSnd p
-                        outCoords = decomposeLabelsOrd verts outLs (ixOrd outIx)
+                  forIx @(IxProd r i) $ \(IxPair rIx outIx) ->
+                    let outCoords = decomposeLabelsOrd verts outLs (ixOrd outIx)
                         outV = outTab ! outIx
                         ties =
                           if isLog
@@ -1593,7 +1584,7 @@ dofLogOrTropicalContract isLog spec diagD primalOut opDOFs =
                                   [ case rawNodeShape gN of
                                       SIxProd sr' opSh
                                         | Just Refl <- eqSIx (six @r) sr' ->
-                                            rawNodeToTab gN ! ixPair rIx (labelsToIxExpr coords opSh gLs)
+                                            rawNodeToTab gN ! IxPair rIx (labelsToIxExpr coords opSh gLs)
                                       _ -> 0
                                     | (ContractOperand gN gLs, _) <- opDOFs,
                                       not (isZeroRawNode gN)
@@ -1635,7 +1626,7 @@ dofLogOrTropicalContract isLog spec diagD primalOut opDOFs =
                                             [ case rawNodeShape gN of
                                                 SIxProd sr' opSh
                                                   | Just Refl <- eqSIx (six @r) sr' ->
-                                                      rawNodeToTab gN ! ixPair rIx (labelsToIxExpr coords opSh gLs)
+                                                      rawNodeToTab gN ! IxPair rIx (labelsToIxExpr coords opSh gLs)
                                                 _ -> 0
                                               | (ContractOperand gN gLs, _) <- opDOFs,
                                                 not (isZeroRawNode gN)
@@ -1645,7 +1636,7 @@ dofLogOrTropicalContract isLog spec diagD primalOut opDOFs =
                            in w * (sSum + gNorm2)
                         gOutNorm2 =
                           if isLog
-                            then sumIx @r (\rIx -> (diagD ! rIx) * (gOutTab ! ixPair rIx outIx) * (gOutTab ! ixPair rIx outIx))
+                            then sumIx @r (\rIx -> (diagD ! rIx) * (gOutTab ! IxPair rIx outIx) * (gOutTab ! IxPair rIx outIx))
                             else 0
                      in weighted - gOutNorm2
              in (tabToRawNode lvl gOutTab, tabToRawNode (lvl + 1) sOutTab)

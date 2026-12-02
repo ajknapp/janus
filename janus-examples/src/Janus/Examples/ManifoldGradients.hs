@@ -52,9 +52,9 @@ import Numeric (showEFloat, showFFloat)
 import System.FilePath ((</>))
 
 type SphereDim = 5
-type SphereMat = 'IxProd ('IxFin SphereDim) ('IxFin SphereDim)
-type SphereVec = 'IxFin SphereDim
-type ManifoldDiagOut = 'IxFin 4
+type SphereMat = IxProd (IxFin SphereDim) (IxFin SphereDim)
+type SphereVec = IxFin SphereDim
+type ManifoldDiagOut = IxFin 4
 
 data ManifoldConfig = ManifoldConfig
   { mgStepSize :: !Double,
@@ -103,7 +103,7 @@ targetMatrix :: MatrixTab SphereDim SphereDim (Expr Double)
 targetMatrix =
   let u = (1.0 / sqrt 8.0) *^ tabFromList @SphereVec [1.0, -1.0, 2.0, -1.0, 1.0]
       hMat = eyeTab ^-^ 2.0 *^ outerT u u
-      hDiag = forIx @SphereMat (\p -> (hMat ! p) * (1.0 + 2.0 * castT (ixOrd (ixSnd p))))
+      hDiag = forIx @SphereMat (\p@(IxPair _ (IxOrd c)) -> (hMat ! p) * (1.0 + 2.0 * castT c))
    in matmulT hDiag hMat
 
 -- | Sample initial unit vector @x_0 in S^4@.
@@ -118,7 +118,7 @@ initSpherePoint seed =
 -- | Rayleigh quotient @f(x) = x^T A x@.
 rayleighQuotient ::
   (IxSet i, TensorScalar a, TensorMonoid AddOp a, Num a, Show a) =>
-  Tab ('IxProd i i) (Expr a) ->
+  Tab (IxProd i i) (Expr a) ->
   Tab i (Expr a) ->
   Expr a
 rayleighQuotient aMat x = dotT x (matvecT aMat x)
@@ -164,7 +164,7 @@ riemannianStepTensor ::
   Expr Int64 ->
   MatrixTab SphereDim SphereDim (Expr Double) ->
   VectorTab SphereDim (Expr Double) ->
-  Tab ('IxSum SphereVec ManifoldDiagOut) (Expr Double)
+  Tab (IxSum SphereVec ManifoldDiagOut) (Expr Double)
 riemannianStepTensor stepSize _ aMat x =
   let (lossVal, eGrad) = valueAndGrad (rayleighQuotient aMat) x
       rGrad = forIx @SphereVec (riemannianGradSphere x eGrad !)

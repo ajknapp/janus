@@ -773,7 +773,7 @@ addRawNode a b
   | otherwise =
       let sh = rawNodeShape a
           v = 1 + max (maxVarInNode a) (maxVarInNode b)
-       in mkFor sh v (mkBinOp BAdd (mkIndex a (IxVar v sh)) (mkIndex b (IxVar v sh)))
+       in mkFor sh v (mkBinOp BAdd (mkIndex a (RIxVar v sh)) (mkIndex b (RIxVar v sh)))
 
 scaleRawNode :: (TensorScalar a, Num a, Show a) => RawExpr a -> RawNode i a -> RawNode i a
 scaleRawNode s a
@@ -782,7 +782,7 @@ scaleRawNode s a
   | otherwise =
       let sh = rawNodeShape a
           v = 1 + max (maxVarInExpr s) (maxVarInNode a)
-       in mkFor sh v (mkBinOp BMul s (mkIndex a (IxVar v sh)))
+       in mkFor sh v (mkBinOp BMul s (mkIndex a (RIxVar v sh)))
 
 maxVarInIx :: IxExpr i -> Int
 maxVarInIx ix = snd (execState (goIx ix) (Set.empty, -1))
@@ -795,18 +795,18 @@ bumpMV v = modify' (\(s, m) -> if v > m then (s, v) else (s, m))
 
 goIx :: IxExpr i -> State (Set.Set Digest, Int) ()
 goIx = \case
-  IxVar v _ -> bumpMV v
-  IxConst {} -> pure ()
-  IxPair a b -> goIx a >> goIx b
-  IxFst a -> goIx a
-  IxSnd a -> goIx a
-  IxInL _ a -> goIx a
-  IxInR _ a -> goIx a
-  IxTagE _ a -> goIx a
-  IxUntagE a -> goIx a
-  IxApplyIso _ a -> goIx a
-  IxApplyPrism _ a -> goIx a
-  IxFromOrd _ e -> goExpr e
+  RIxVar v _ -> bumpMV v
+  RIxConst {} -> pure ()
+  RIxPair a b -> goIx a >> goIx b
+  RIxFst a -> goIx a
+  RIxSnd a -> goIx a
+  RIxInL _ a -> goIx a
+  RIxInR _ a -> goIx a
+  RIxTag _ a -> goIx a
+  RIxUntag a -> goIx a
+  RIxApplyIso _ a -> goIx a
+  RIxApplyPrism _ a -> goIx a
+  RIxFromOrd _ e -> goExpr e
 
 goExpr :: RawExpr a -> State (Set.Set Digest, Int) ()
 goExpr expr = do

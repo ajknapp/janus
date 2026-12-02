@@ -38,8 +38,8 @@ import Janus.Examples.Common.Plot (writeStringCSV)
 import Janus.Examples.Common.Tensor (maxE)
 import Janus.Tensor
   ( Expr,
+    IxDyn,
     IxExpr,
-    IxKind (..),
     IxSet,
     VectorTab,
     bindDim,
@@ -108,7 +108,7 @@ piAreaStats seed nF =
   let kArea = randSplitKey seed (lit 1)
       kX = randSplitKey kArea (lit 0)
       kY = randSplitKey kArea (lit 1)
-   in mcMeanAndStd @('IxDyn "N")
+   in mcMeanAndStd @(IxDyn "N")
         ( \i ->
             let ctr = castT (ixOrd i) :: Expr Word64
                 x = randUniform01 kX ctr
@@ -121,7 +121,7 @@ piAreaStats seed nF =
 piAvgValStats :: Expr Word64 -> Expr Double -> VectorTab 2 (Expr Double)
 piAvgValStats seed nF =
   let kAvg = randSplitKey seed (lit 2)
-   in mcMeanAndStd @('IxDyn "N")
+   in mcMeanAndStd @(IxDyn "N")
         ( \i ->
             let x = randUniform01 kAvg (castT (ixOrd i))
              in 4.0 * sqrt (1.0 - x * x)

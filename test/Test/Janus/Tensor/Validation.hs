@@ -77,14 +77,14 @@ checkDynamicDimensions = do
       -- Define a single pure shape-polymorphic function over branded dynamic
       -- dimensions (no `inputTab` or string names required!):
       dynProg ::
-        Tab ('IxProd ('IxDyn "B") ('IxDyn "K")) (Expr Double) ->
-        Tab ('IxProd ('IxDyn "K") ('IxDyn "D")) (Expr Double) ->
-        Tab ('IxDyn "B") (Expr Double) ->
-        Tab ('IxDyn "D") (Expr Double) ->
-        Tab ('IxSum ('IxDyn "B") ('IxDyn "D")) (Expr Double)
+        Tab (IxProd (IxDyn "B") (IxDyn "K")) (Expr Double) ->
+        Tab (IxProd (IxDyn "K") (IxDyn "D")) (Expr Double) ->
+        Tab (IxDyn "B") (Expr Double) ->
+        Tab (IxDyn "D") (Expr Double) ->
+        Tab (IxSum (IxDyn "B") (IxDyn "D")) (Expr Double)
       dynProg a b biasL biasR =
         let mm = matmulT a b
-            rowLSE = forIx (\i -> logSumExpIx @('IxDyn "D") (\j -> mm ! ixPair i j) + (biasL ! i))
+            rowLSE = forIx (\i -> logSumExpIx @(IxDyn "D") (\j -> mm ! IxPair i j) + (biasL ! i))
          in concatTab rowLSE biasR
 
   -- Run the EXACT SAME function at two different runtime DimEnvs!
@@ -118,7 +118,7 @@ checkBayesianExpressiveness = do
       cuCfg = defaultCUDACompileConfig {cudaBlockSize = 8, cudaTileDim = 2}
 
   -- 2A) Gamma + Gaussian log-density using lgammaT, log, scalar Expr parameters
-  let logGammaDens :: Expr Double -> Expr Double -> Tab ('IxFin 4) (Expr Double) -> Tab ('IxFin 4) (Expr Double)
+  let logGammaDens :: Expr Double -> Expr Double -> Tab (IxFin 4) (Expr Double) -> Tab (IxFin 4) (Expr Double)
       logGammaDens alpha beta xs = forIx $ \i ->
         let x = xs ! i
          in alpha * log beta - lgammaT alpha + (alpha - 1.0) * log x - beta * x
@@ -136,10 +136,10 @@ checkBayesianExpressiveness = do
       t2Vec = VS.fromList [-0.4, -0.9, -1.2, -0.5, -0.7, -0.2 :: Double]
       hmmLogMarg,
         hmmViterbi ::
-          Tab ('IxProd ('IxFin 2) ('IxFin 3)) (Expr Double) ->
-          Tab ('IxProd ('IxFin 3) ('IxFin 3)) (Expr Double) ->
-          Tab ('IxProd ('IxFin 3) ('IxFin 2)) (Expr Double) ->
-          Tab ('IxProd ('IxFin 2) ('IxFin 2)) (Expr Double)
+          Tab (IxProd (IxFin 2) (IxFin 3)) (Expr Double) ->
+          Tab (IxProd (IxFin 3) (IxFin 3)) (Expr Double) ->
+          Tab (IxProd (IxFin 3) (IxFin 2)) (Expr Double) ->
+          Tab (IxProd (IxFin 2) (IxFin 2)) (Expr Double)
       hmmLogMarg = contract3 (Proxy @LogSR)
       hmmViterbi = contract3 (Proxy @TropicalMaxSR)
   mIO <- runTensorIO parCfg emptyDimEnv hmmLogMarg t0Vec t1Vec t2Vec
@@ -178,14 +178,14 @@ checkBayesianExpressiveness = do
   -- Verifies Hamiltonian energy H(q,p) = 0.5*(q^2 + p^2) stays conserved over 10 steps!
   let hmcFinalEnergy ::
         Expr Double ->
-        Tab ('IxFin 4) (Expr Double) ->
-        Tab ('IxFin 4) (Expr Double) ->
-        Tab ('IxFin 4) (Expr Double)
+        Tab (IxFin 4) (Expr Double) ->
+        Tab (IxFin 4) (Expr Double) ->
+        Tab (IxFin 4) (Expr Double)
       hmcFinalEnergy eps q0 p0 = forIx $ \chain ->
         runTensorSTScalar $ do
           qR <- newTRef (q0 ! chain)
           pR <- newTRef (p0 ! chain)
-          forST_ @('IxFin 10) $ \_ -> do
+          forST_ @(IxFin 10) $ \_ -> do
             q <- readTRef qR
             p <- readTRef pR
             let pHalf = p - 0.5 * eps * q
@@ -236,23 +236,21 @@ checkNNExpressiveness = do
 
   -- 3A) Causal Scaled Dot-Product Self-Attention (Q, K, V: 4x3) using pure index ops!
   let causalAttn ::
-        Tab ('IxProd ('IxFin 4) ('IxFin 3)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 4) ('IxFin 3)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 4) ('IxFin 3)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 4) ('IxFin 3)) (Expr Double)
+        Tab (IxProd (IxFin 4) (IxFin 3)) (Expr Double) ->
+        Tab (IxProd (IxFin 4) (IxFin 3)) (Expr Double) ->
+        Tab (IxProd (IxFin 4) (IxFin 3)) (Expr Double) ->
+        Tab (IxProd (IxFin 4) (IxFin 3)) (Expr Double)
       causalAttn q k v =
         let scale = lit (1.0 / sqrt 3.0 :: Double)
             negInf = lit (-1.0e30 :: Double)
-            scores :: Tab ('IxProd ('IxFin 4) ('IxFin 4)) (Expr Double)
-            scores = letTab $ forIx $ \p ->
-              let qi = ixFst p
-                  ki = ixSnd p
-                  raw = sumIx @('IxFin 3) (\d -> (q ! ixPair qi d) * (k ! ixPair ki d)) * scale
+            scores :: Tab (IxProd (IxFin 4) (IxFin 4)) (Expr Double)
+            scores = letTab $ forIx $ \(IxPair qi ki) ->
+              let raw = sumIx @(IxFin 3) (\d -> (q ! IxPair qi d) * (k ! IxPair ki d)) * scale
                in select (ixOrd qi .>= ixOrd ki) raw negInf
-            rowLse :: Tab ('IxFin 4) (Expr Double)
-            rowLse = letTab $ forIx $ \qi -> logSumExpIx @('IxFin 4) (\ki -> scores ! ixPair qi ki)
-            attnWeights :: Tab ('IxProd ('IxFin 4) ('IxFin 4)) (Expr Double)
-            attnWeights = letTab $ forIx $ \p -> exp ((scores ! p) - (rowLse ! ixFst p))
+            rowLse :: Tab (IxFin 4) (Expr Double)
+            rowLse = letTab $ forIx $ \qi -> logSumExpIx @(IxFin 4) (\ki -> scores ! IxPair qi ki)
+            attnWeights :: Tab (IxProd (IxFin 4) (IxFin 4)) (Expr Double)
+            attnWeights = letTab $ forIx $ \p@(IxPair qi _) -> exp ((scores ! p) - (rowLse ! qi))
          in matmulT attnWeights v
 
       qVec = VS.generate 12 (\i -> fromIntegral (i + 1) * 0.1) :: VS.Vector Double
@@ -271,9 +269,9 @@ checkNNExpressiveness = do
 
   -- 3B) Non-commutative SSM / EMA parallel AssocScan (matches sequential Scan!)
   let uVec = VS.fromList [1.0, 2.0, 0.5, 4.0, -1.0, 3.0 :: Double]
-      seqRec :: Tab ('IxFin 6) (Expr Double) -> Tab ('IxFin 6) (Expr Double)
+      seqRec :: Tab (IxFin 6) (Expr Double) -> Tab (IxFin 6) (Expr Double)
       seqRec us = scanIx (0.0 :: Expr Double) us (\h u -> 0.5 * h + u)
-      parRec :: Tab ('IxFin 6) (Expr Double) -> Tab ('IxFin 6) (Expr Double)
+      parRec :: Tab (IxFin 6) (Expr Double) -> Tab (IxFin 6) (Expr Double)
       parRec = assocScanIx (Proxy @DiscountedEMAOp)
   sIO <- runTensorIO parCfg emptyDimEnv seqRec uVec
   pIO <- runTensorIO parCfg emptyDimEnv parRec uVec
@@ -298,9 +296,9 @@ checkDifferentialClosure = do
   --    without Janus.Tensor knowing anything about AD!
   let attrs = insertPrimAttr (primAttrKey @"external_ad_hint") "custom_vjp_rule_v1" emptyPrimAttrs
       annotatedFn ::
-        Tab ('IxProd ('IxFin 3) ('IxFin 4)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 4) ('IxFin 5)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 3) ('IxFin 5)) (Expr Double)
+        Tab (IxProd (IxFin 3) (IxFin 4)) (Expr Double) ->
+        Tab (IxProd (IxFin 4) (IxFin 5)) (Expr Double) ->
+        Tab (IxProd (IxFin 3) (IxFin 5)) (Expr Double)
       annotatedFn x w = annotateTab attrs (matmulT x w)
   case buildTensorFn annotatedFn of
     NAnnotate _ m _ ->
@@ -314,9 +312,9 @@ checkDifferentialClosure = do
   --    joint adjoint contraction (dW = X^T * dOut) that plugs directly into
   --    Janus.Tensor's optimal contraction planner and multi-backend compiler!
   let dWFn ::
-        Tab ('IxProd ('IxFin 3) ('IxFin 4)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 3) ('IxFin 5)) (Expr Double) ->
-        Tab ('IxProd ('IxFin 4) ('IxFin 5)) (Expr Double)
+        Tab (IxProd (IxFin 3) (IxFin 4)) (Expr Double) ->
+        Tab (IxProd (IxFin 3) (IxFin 5)) (Expr Double) ->
+        Tab (IxProd (IxFin 4) (IxFin 5)) (Expr Double)
       dWFn x cot = matmulT (transposeTab x) cot
       dWNode = fuseNode defaultFuseConfig (buildTensorFn dWFn)
   case dWNode of

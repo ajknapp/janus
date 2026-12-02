@@ -384,41 +384,41 @@ evalIxE env = go
     dEnv = leDimEnv env
     go :: forall k. IxExpr k -> m (e Int64)
     go = \case
-      IxVar v _ ->
+      RIxVar v _ ->
         case IM.lookup v (leIxVars env) of
           Just x -> pure x
           Nothing -> error ("evalIxE: unbound index variable " <> show v)
-      IxConst c _ -> pure (fromIntegral c)
-      IxPair a b -> do
+      RIxConst c _ -> pure (fromIntegral c)
+      RIxPair a b -> do
         oa <- go a
         ob <- go b
         let sb = fromIntegral (sixEvalSize dEnv (ixExprShape b)) :: e Int64
         pure (oa * sb + ob)
-      IxFst p -> do
+      RIxFst p -> do
         op <- go p
         case ixExprShape p of
           SIxProd _ sb ->
             let nb = fromIntegral (max 1 (sixEvalSize dEnv sb)) :: e Int64
              in pure (op `quotient` nb)
-      IxSnd p -> do
+      RIxSnd p -> do
         op <- go p
         case ixExprShape p of
           SIxProd _ sb ->
             let nb = fromIntegral (max 1 (sixEvalSize dEnv sb)) :: e Int64
              in pure (op `remainder` nb)
-      IxInL _ a -> go a
-      IxInR sa b -> do
+      RIxInL _ a -> go a
+      RIxInR sa b -> do
         ob <- go b
         pure (fromIntegral (sixEvalSize dEnv sa) + ob)
-      IxTagE _ a -> go a
-      IxUntagE a -> go a
-      IxApplyIso iso a -> do
+      RIxTag _ a -> go a
+      RIxUntag a -> go a
+      RIxApplyIso iso a -> do
         oa <- go a
         pure (evalIsoOrdE dEnv iso oa)
-      IxApplyPrism pr a -> do
+      RIxApplyPrism pr a -> do
         oa <- go a
         pure (evalPrismForwardOrdE dEnv pr oa)
-      IxFromOrd _ expr -> evalExprE env expr
+      RIxFromOrd _ expr -> evalExprE env expr
 
 -- | Evaluate a 'RawExpr a' into a Janus expression @e a@ inside any 'CmdJanus'
 -- backend (CPU C, IO, ParallelDejaFu, CUDA C++, CUDAIO, CUDADejaFu!).
@@ -946,16 +946,16 @@ scopeLocalSTIds baseOff stms0 res0 =
 
     goIx :: IM.IntMap Int -> IM.IntMap Int -> IxExpr k -> IxExpr k
     goIx rm mm = \case
-      IxPair a b -> IxPair (goIx rm mm a) (goIx rm mm b)
-      IxFst p -> IxFst (goIx rm mm p)
-      IxSnd p -> IxSnd (goIx rm mm p)
-      IxInL s a -> IxInL s (goIx rm mm a)
-      IxInR s b -> IxInR s (goIx rm mm b)
-      IxTagE p a -> IxTagE p (goIx rm mm a)
-      IxUntagE a -> IxUntagE (goIx rm mm a)
-      IxApplyIso iso a -> IxApplyIso iso (goIx rm mm a)
-      IxApplyPrism pr a -> IxApplyPrism pr (goIx rm mm a)
-      IxFromOrd s e -> IxFromOrd s (goE rm mm e)
+      RIxPair a b -> RIxPair (goIx rm mm a) (goIx rm mm b)
+      RIxFst p -> RIxFst (goIx rm mm p)
+      RIxSnd p -> RIxSnd (goIx rm mm p)
+      RIxInL s a -> RIxInL s (goIx rm mm a)
+      RIxInR s b -> RIxInR s (goIx rm mm b)
+      RIxTag p a -> RIxTag p (goIx rm mm a)
+      RIxUntag a -> RIxUntag (goIx rm mm a)
+      RIxApplyIso iso a -> RIxApplyIso iso (goIx rm mm a)
+      RIxApplyPrism pr a -> RIxApplyPrism pr (goIx rm mm a)
+      RIxFromOrd s e -> RIxFromOrd s (goE rm mm e)
       other -> other
 
     goH :: IM.IntMap Int -> IM.IntMap Int -> HExprArgs ts -> HExprArgs ts

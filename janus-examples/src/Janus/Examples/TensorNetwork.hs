@@ -58,7 +58,7 @@ import Janus.Examples.Common.Plot (PlotConfig (..), defaultPlotConfig, writeLine
 import Janus.Tensor
   ( AxisShape (..),
     Expr,
-    IxKind (..),
+    IxFin,
     LogSR,
     MatrixTab,
     PlanConfig (..),
@@ -177,12 +177,12 @@ tuckerReconstruct ::
   Tensor3Tab 8 7 6 (Expr Double)
 tuckerReconstruct core u v w =
   buildContract (Proxy @StandardSR) $ do
-    i <- freshAxis @('IxFin 4)
-    j <- freshAxis @('IxFin 5)
-    k <- freshAxis @('IxFin 6)
-    a <- freshAxis @('IxFin 8)
-    b <- freshAxis @('IxFin 7)
-    c <- freshAxis @('IxFin 6)
+    i <- freshAxis @(IxFin 4)
+    j <- freshAxis @(IxFin 5)
+    k <- freshAxis @(IxFin 6)
+    a <- freshAxis @(IxFin 8)
+    b <- freshAxis @(IxFin 7)
+    c <- freshAxis @(IxFin 6)
     useOperand core (AxisProd (Axis1 i) (AxisProd (Axis1 j) (Axis1 k)))
     useOperand u (AxisProd (Axis1 a) (Axis1 i))
     useOperand v (AxisProd (Axis1 b) (Axis1 j))
@@ -222,10 +222,10 @@ contractSpinChain ::
   ScalarTab (Expr Double)
 contractSpinChain pSR bLeft t01 t12 t23 bRight =
   buildContract pSR $ do
-    s0 <- freshAxis @('IxFin 4)
-    s1 <- freshAxis @('IxFin 4)
-    s2 <- freshAxis @('IxFin 4)
-    s3 <- freshAxis @('IxFin 4)
+    s0 <- freshAxis @(IxFin 4)
+    s1 <- freshAxis @(IxFin 4)
+    s2 <- freshAxis @(IxFin 4)
+    s3 <- freshAxis @(IxFin 4)
     useOperand bLeft (Axis1 s0)
     useOperand t01 (AxisProd (Axis1 s0) (Axis1 s1))
     useOperand t12 (AxisProd (Axis1 s1) (Axis1 s2))

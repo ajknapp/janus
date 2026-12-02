@@ -295,16 +295,16 @@ scheduleNode planCfg env root =
 
     visitIx :: IxExpr k -> State CollectState [Digest]
     visitIx = \case
-      IxPair a b -> (<>) <$> visitIx a <*> visitIx b
-      IxFst p -> visitIx p
-      IxSnd p -> visitIx p
-      IxInL _ a -> visitIx a
-      IxInR _ b -> visitIx b
-      IxTagE _ a -> visitIx a
-      IxUntagE a -> visitIx a
-      IxApplyIso _ a -> visitIx a
-      IxApplyPrism _ a -> visitIx a
-      IxFromOrd _ e -> visitExpr e
+      RIxPair a b -> (<>) <$> visitIx a <*> visitIx b
+      RIxFst p -> visitIx p
+      RIxSnd p -> visitIx p
+      RIxInL _ a -> visitIx a
+      RIxInR _ b -> visitIx b
+      RIxTag _ a -> visitIx a
+      RIxUntag a -> visitIx a
+      RIxApplyIso _ a -> visitIx a
+      RIxApplyPrism _ a -> visitIx a
+      RIxFromOrd _ e -> visitExpr e
       _ -> pure []
 
     visitExpr :: RawExpr b -> State CollectState [Digest]

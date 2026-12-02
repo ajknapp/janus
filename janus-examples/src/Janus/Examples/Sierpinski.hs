@@ -35,16 +35,16 @@ import Janus.Examples.Common.Plot
     writeScatterSVGWith,
   )
 import Janus.Tensor
-  ( Expr,
-    IxKind (..),
-    Tab,
+  ( Dim (..),
+    Expr,
+    IxDyn,
+    IxExpr (IxOrd, IxPair),
+    TensorTab,
     bindDim,
     castT,
     emptyDimEnv,
     forIx,
-    ixFst,
     ixOrd,
-    ixSnd,
     lit,
     randIndex,
     scanIx,
@@ -72,17 +72,17 @@ validateConfig cfg =
 -- | Purely functional Chaos Game trajectory @[N, 2]@ via 'scanIx'.
 sierpinskiPoints ::
   Expr Word64 ->
-  Tab ('IxProd ('IxDyn "N") ('IxFin 2)) (Expr Double)
+  TensorTab '[Dyn "N", Sta 2] (Expr Double)
 sierpinskiPoints seed =
-  let choices = forIx @('IxDyn "N") $ \t -> randIndex seed (castT (ixOrd t)) (lit 3)
-      vx = forIx @('IxDyn "N") $ \t ->
+  let choices = forIx @(IxDyn "N") $ \t -> randIndex seed (castT (ixOrd t)) (lit 3)
+      vx = forIx @(IxDyn "N") $ \t ->
         let idx = choices ! t
          in select (idx .== 0) 0.0 (select (idx .== 1) 1.0 0.5)
-      vy = forIx @('IxDyn "N") $ \t ->
+      vy = forIx @(IxDyn "N") $ \t ->
         select ((choices ! t) .== 2) (lit (sqrt 0.75)) 0.0
       xs = scanIx 0.0 vx (\p v -> 0.5 * (p + v))
       ys = scanIx 0.0 vy (\p v -> 0.5 * (p + v))
-   in forIx $ \p -> select (ixOrd (ixSnd p) .== 0) (xs ! ixFst p) (ys ! ixFst p)
+   in forIx $ \(IxPair i (IxOrd c)) -> select (c .== 0) (xs ! i) (ys ! i)
 
 -- | Execute 'sierpinskiPoints' on the backend selected by 'CommonOpts'.
 runSierpinski :: CommonOpts -> SierpinskiConfig -> IO (VS.Vector Double)

@@ -31,19 +31,16 @@ import Janus.Examples.Common.CLI
   )
 import Janus.Examples.Common.Image (writePNGGray)
 import Janus.Tensor
-  ( Expr,
-    IxKind (..),
+  ( Dim (..),
+    Expr,
+    IxExpr (IxOrd, IxPair),
     MatrixTab,
-    Tab,
+    TensorTab,
     bindDim,
     castT,
     emptyDimEnv,
     forIx,
-    ixFromOrd,
-    ixFst,
     ixOrd,
-    ixPair,
-    ixSnd,
     lit,
     randUniform01,
     remT,
@@ -86,33 +83,31 @@ bayerMatrix =
     map (\v -> lit (v / 17.0)) [1, 9, 3, 11, 13, 5, 15, 7, 4, 12, 2, 10, 16, 8, 14, 6]
 
 -- | Diagonal gradient @img[i, j] = (i + j) / (H + W)@.
-gradientImage :: Expr Double -> Expr Double -> Tab ('IxProd ('IxDyn "H") ('IxDyn "W")) (Expr Double)
-gradientImage hF wF = forIx $ \p ->
-  (castT (ixOrd (ixFst p)) + castT (ixOrd (ixSnd p))) / (hF + wF)
+gradientImage :: Expr Double -> Expr Double -> TensorTab '[Dyn "H", Dyn "W"] (Expr Double)
+gradientImage hF wF = forIx $ \(IxPair (IxOrd r) (IxOrd c)) ->
+  (castT r + castT c) / (hF + wF)
 
 -- | Fixed @0.5@ threshold dithering via 'fmap' on 'Tab'.
 ditherThreshold ::
-  Tab ('IxProd ('IxDyn "H") ('IxDyn "W")) (Expr Double) ->
-  Tab ('IxProd ('IxDyn "H") ('IxDyn "W")) (Expr Double)
+  TensorTab '[Dyn "H", Dyn "W"] (Expr Double) ->
+  TensorTab '[Dyn "H", Dyn "W"] (Expr Double)
 ditherThreshold = fmap (\x -> select (x .> 0.5) 1.0 0.0)
 
 -- | Random-noise dithering via counter-based stateless PRNG 'randUniform01'.
 ditherNoise ::
   Expr Word64 ->
-  Tab ('IxProd ('IxDyn "H") ('IxDyn "W")) (Expr Double) ->
-  Tab ('IxProd ('IxDyn "H") ('IxDyn "W")) (Expr Double)
+  TensorTab '[Dyn "H", Dyn "W"] (Expr Double) ->
+  TensorTab '[Dyn "H", Dyn "W"] (Expr Double)
 ditherNoise key img = forIx $ \p ->
   select ((img ! p) .> randUniform01 key (castT (ixOrd p))) 1.0 0.0
 
 -- | Ordered @4x4@ Bayer dithering: @img[i, j] > bayer[i mod 4, j mod 4]@.
 ditherOrdered ::
-  Tab ('IxProd ('IxDyn "H") ('IxDyn "W")) (Expr Double) ->
-  Tab ('IxProd ('IxDyn "H") ('IxDyn "W")) (Expr Double)
+  TensorTab '[Dyn "H", Dyn "W"] (Expr Double) ->
+  TensorTab '[Dyn "H", Dyn "W"] (Expr Double)
 ditherOrdered img =
-  forIx $ \p ->
-    let r = ixFromOrd (remT (ixOrd (ixFst p)) 4)
-        c = ixFromOrd (remT (ixOrd (ixSnd p)) 4)
-     in select ((img ! p) .> (bayerMatrix ! ixPair r c)) 1.0 0.0
+  forIx $ \p@(IxPair (IxOrd r) (IxOrd c)) ->
+    select ((img ! p) .> (bayerMatrix ! IxPair (IxOrd (remT r 4)) (IxOrd (remT c 4)))) 1.0 0.0
 
 -- | Compute all four dither images on the selected backend.
 renderDithers :: CommonOpts -> DitherConfig -> IO DitherOutputs

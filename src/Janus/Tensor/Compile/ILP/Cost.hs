@@ -208,18 +208,18 @@ exprComputeCost defDyn env = go
 
     ixCost :: IxExpr k -> Double
     ixCost = \case
-      IxVar {} -> 0.0
-      IxConst {} -> 0.0
-      IxPair a b -> 2.0 + ixCost a + ixCost b
-      IxFst p -> 2.0 + ixCost p
-      IxSnd p -> 2.0 + ixCost p
-      IxInL _ a -> ixCost a
-      IxInR _ b -> 1.0 + ixCost b
-      IxTagE _ a -> ixCost a
-      IxUntagE a -> ixCost a
-      IxApplyIso _ a -> 2.0 + ixCost a
-      IxApplyPrism _ a -> 2.0 + ixCost a
-      IxFromOrd _ e -> go e
+      RIxVar {} -> 0.0
+      RIxConst {} -> 0.0
+      RIxPair a b -> 2.0 + ixCost a + ixCost b
+      RIxFst p -> 2.0 + ixCost p
+      RIxSnd p -> 2.0 + ixCost p
+      RIxInL _ a -> ixCost a
+      RIxInR _ b -> 1.0 + ixCost b
+      RIxTag _ a -> ixCost a
+      RIxUntag a -> ixCost a
+      RIxApplyIso _ a -> 2.0 + ixCost a
+      RIxApplyPrism _ a -> 2.0 + ixCost a
+      RIxFromOrd _ e -> go e
 
     stCost :: STStmt -> Double
     stCost = \case
@@ -263,16 +263,16 @@ exprContainsReduce = go
 
     goIx :: IxExpr k -> Bool
     goIx = \case
-      IxPair a b -> goIx a || goIx b
-      IxFst p -> goIx p
-      IxSnd p -> goIx p
-      IxInL _ a -> goIx a
-      IxInR _ b -> goIx b
-      IxTagE _ a -> goIx a
-      IxUntagE a -> goIx a
-      IxApplyIso _ a -> goIx a
-      IxApplyPrism _ a -> goIx a
-      IxFromOrd _ e -> go e
+      RIxPair a b -> goIx a || goIx b
+      RIxFst p -> goIx p
+      RIxSnd p -> goIx p
+      RIxInL _ a -> goIx a
+      RIxInR _ b -> goIx b
+      RIxTag _ a -> goIx a
+      RIxUntag a -> goIx a
+      RIxApplyIso _ a -> goIx a
+      RIxApplyPrism _ a -> goIx a
+      RIxFromOrd _ e -> go e
       _ -> False
 
 exprContainsST :: RawExpr a -> Bool
@@ -306,26 +306,26 @@ exprContainsST = go
 
     goIx :: IxExpr k -> Bool
     goIx = \case
-      IxPair a b -> goIx a || goIx b
-      IxFst p -> goIx p
-      IxSnd p -> goIx p
-      IxInL _ a -> goIx a
-      IxInR _ b -> goIx b
-      IxTagE _ a -> goIx a
-      IxUntagE a -> goIx a
-      IxApplyIso _ a -> goIx a
-      IxApplyPrism _ a -> goIx a
-      IxFromOrd _ e -> go e
+      RIxPair a b -> goIx a || goIx b
+      RIxFst p -> goIx p
+      RIxSnd p -> goIx p
+      RIxInL _ a -> goIx a
+      RIxInR _ b -> goIx b
+      RIxTag _ a -> goIx a
+      RIxUntag a -> goIx a
+      RIxApplyIso _ a -> goIx a
+      RIxApplyPrism _ a -> goIx a
+      RIxFromOrd _ e -> go e
       _ -> False
 
 -- | Check whether an index expression is a direct, contiguous reference to the
 -- given loop variable (possibly wrapped only in zero-cost tags).
 ixIsSimpleVar :: Int -> IxExpr k -> Bool
 ixIsSimpleVar v = \case
-  IxVar vid _ -> vid == v
-  IxTagE _ a -> ixIsSimpleVar v a
-  IxUntagE a -> ixIsSimpleVar v a
-  IxApplyIso (IsoRefl _) a -> ixIsSimpleVar v a
+  RIxVar vid _ -> vid == v
+  RIxTag _ a -> ixIsSimpleVar v a
+  RIxUntag a -> ixIsSimpleVar v a
+  RIxApplyIso (IsoRefl _) a -> ixIsSimpleVar v a
   _ -> False
 
 -- | Estimate relative strided/non-coalesced gather penalty factor (0.0 = contiguous,
@@ -382,15 +382,15 @@ ixGatherInfo loopVar ix
   where
     go :: IxExpr m -> Double
     go = \case
-      IxVar {} -> 0.0
-      IxConst {} -> 0.0
-      IxPair a b -> max (go a) (go b)
-      IxFst p -> max 0.25 (go p)
-      IxSnd p -> max 0.1 (go p)
-      IxInL _ a -> go a
-      IxInR _ b -> go b
-      IxTagE _ a -> go a
-      IxUntagE a -> go a
-      IxApplyIso iso a -> min 1.0 (morphGatherPenalty (MorphIso iso) + go a)
-      IxApplyPrism pr a -> min 1.0 (morphGatherPenalty (MorphPrism pr) + go a)
-      IxFromOrd {} -> 0.75
+      RIxVar {} -> 0.0
+      RIxConst {} -> 0.0
+      RIxPair a b -> max (go a) (go b)
+      RIxFst p -> max 0.25 (go p)
+      RIxSnd p -> max 0.1 (go p)
+      RIxInL _ a -> go a
+      RIxInR _ b -> go b
+      RIxTag _ a -> go a
+      RIxUntag a -> go a
+      RIxApplyIso iso a -> min 1.0 (morphGatherPenalty (MorphIso iso) + go a)
+      RIxApplyPrism pr a -> min 1.0 (morphGatherPenalty (MorphPrism pr) + go a)
+      RIxFromOrd {} -> 0.75

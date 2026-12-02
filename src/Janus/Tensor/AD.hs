@@ -55,7 +55,7 @@ import Janus.Tensor.AD.Laplacian
 import Janus.Tensor.AD.Reverse
 import Janus.Tensor.AD.Types
 import Janus.Tensor.Algebra (TensorScalar)
-import Janus.Tensor.DSL (forIx, ixPair, (!))
+import Janus.Tensor.DSL (IxExpr (IxPair), forIx, (!))
 import Janus.Tensor.IR (Expr, Tab)
 import Janus.Tensor.Index (IxKind (..), IxSet)
 
@@ -96,7 +96,7 @@ hessian ::
   (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
   (Tab i (Expr a) -> Expr a) ->
   Tab i (Expr a) ->
-  Tab ('IxProd i i) (Expr a)
+  Tab (IxProd i i) (Expr a)
 hessian f = jacobianFwd (grad f)
 
 -- | Diagonal of the Hessian @diag(H_f(x))@.
@@ -108,7 +108,7 @@ hessianDiag ::
   Tab i (Expr a)
 hessianDiag f x =
   let h = hessian f x
-   in forIx @i (\ix -> h ! ixPair ix ix)
+   in forIx @i (\ix -> h ! IxPair ix ix)
 
 -- | Fast single-pass Laplacian @Delta f(x) = tr(H_f(x))@ via Forward Laplacian
 -- / DOF (<https://arxiv.org/abs/2402.09730>).

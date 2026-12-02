@@ -368,16 +368,16 @@ clusterDeps aliases cl =
 
     ixDeps :: IxExpr k -> Set.Set Digest
     ixDeps = \case
-      IxPair a b -> ixDeps a <> ixDeps b
-      IxFst p -> ixDeps p
-      IxSnd p -> ixDeps p
-      IxInL _ a -> ixDeps a
-      IxInR _ b -> ixDeps b
-      IxTagE _ a -> ixDeps a
-      IxUntagE a -> ixDeps a
-      IxApplyIso _ a -> ixDeps a
-      IxApplyPrism _ a -> ixDeps a
-      IxFromOrd _ e -> exprDeps e
+      RIxPair a b -> ixDeps a <> ixDeps b
+      RIxFst p -> ixDeps p
+      RIxSnd p -> ixDeps p
+      RIxInL _ a -> ixDeps a
+      RIxInR _ b -> ixDeps b
+      RIxTag _ a -> ixDeps a
+      RIxUntag a -> ixDeps a
+      RIxApplyIso _ a -> ixDeps a
+      RIxApplyPrism _ a -> ixDeps a
+      RIxFromOrd _ e -> exprDeps e
       _ -> Set.empty
 
     exprDeps :: RawExpr b -> Set.Set Digest

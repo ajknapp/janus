@@ -72,17 +72,17 @@ odeintDopri5WithSteps ::
   Tab d (Expr Double) ->
   Expr Double ->
   Tab n (Expr Double) ->
-  Tab ('IxSum ('IxProd n d) 'IxUnit) (Expr Double)
+  Tab (IxSum (IxProd n d) IxUnit) (Expr Double)
 odeintDopri5WithSteps atol rtol maxSteps dyn z0 t0 ts = runTensorST $ do
   let nEvalE = shapeSize @n
       dSizeE = shapeSize @d
       lastEvalIdx = select (nEvalE .> 0) (nEvalE - 1) 0
-      tFinal = ts ! ixFromOrd lastEvalIdx
+      tFinal = ts ! IxOrd lastEvalIdx
       spanT = tFinal - t0
       initDt = select (spanT .> 0.0) (select (spanT * 0.05 .< 0.1) (spanT * 0.05) 0.1) 0.0
       zerosD = forIx @d (const 0.0)
 
-  outTab <- newMTab (forIx @('IxSum ('IxProd n d) 'IxUnit) (const 0.0))
+  outTab <- newMTab (forIx @(IxSum (IxProd n d) IxUnit) (const 0.0))
   yCur <- newMTab z0
   fCur <- newMTab (dyn z0 t0)
   yNext <- newMTab z0
@@ -123,9 +123,9 @@ odeintDopri5WithSteps atol rtol maxSteps dyn z0 t0 ts = runTensorST $ do
         ]
 
   -- Record any initial evaluation times matching t0.
-  whileSTM (pure (peekTRef idxRef .< nEvalE .&& (ts ! ixFromOrd safeEvalIdx) .<= peekTRef tRef)) $ do
+  whileSTM (pure (peekTRef idxRef .< nEvalE .&& (ts ! IxOrd safeEvalIdx) .<= peekTRef tRef)) $ do
     curIdx <- readTRef idxRef
-    forST_ @d (\i -> writeMTab outTab (ixInLE (ixPair (ixFromOrd curIdx) i)) (liveMTab yCur ! i))
+    forST_ @d (\i -> writeMTab outTab (IxInL (IxPair (IxOrd curIdx) i)) (liveMTab yCur ! i))
     writeTRef idxRef (curIdx + 1)
 
   -- Dormand-Prince RK5(4) adaptive integration loop.
@@ -158,11 +158,11 @@ odeintDopri5WithSteps atol rtol maxSteps dyn z0 t0 ts = runTensorST $ do
 
     whenST (errRatio .<= 1.0) $ do
       writeD yMid (liveMTab yCur ^+^ linComb dt midWeights)
-      whileSTM (pure (peekTRef idxRef .< nEvalE .&& (ts ! ixFromOrd safeEvalIdx) .<= tNext)) $ do
+      whileSTM (pure (peekTRef idxRef .< nEvalE .&& (ts ! IxOrd safeEvalIdx) .<= tNext)) $ do
         curIdx <- readTRef idxRef
-        let theta = select (dt .> 1.0e-15) (clampE 0.0 1.0 (((ts ! ixFromOrd curIdx) - tCur) / dt)) 1.0
+        let theta = select (dt .> 1.0e-15) (clampE 0.0 1.0 (((ts ! IxOrd curIdx) - tCur) / dt)) 1.0
             interp = fit4thOrderPoly (liveMTab yCur) (liveMTab yNext) (liveMTab yMid) (liveMTab fCur) (liveMTab fNext) dt theta
-        forST_ @d (\i -> writeMTab outTab (ixInLE (ixPair (ixFromOrd curIdx) i)) (interp ! i))
+        forST_ @d (\i -> writeMTab outTab (IxInL (IxPair (IxOrd curIdx) i)) (interp ! i))
         writeTRef idxRef (curIdx + 1)
       writeD yCur (liveMTab yNext)
       writeD fCur (liveMTab fNext)
@@ -171,7 +171,7 @@ odeintDopri5WithSteps atol rtol maxSteps dyn z0 t0 ts = runTensorST $ do
     writeTRef dtRef (dt * select (errRatio .<= 1.0) (clampE 0.2 5.0 rawFactor) (clampE 0.2 0.9 rawFactor))
 
   finSteps <- readTRef stepRef
-  writeMTab outTab (ixInRE (ixConst @'IxUnit 0)) (castT finSteps)
+  writeMTab outTab (IxInR IxUnit) (castT finSteps)
   freezeMTab outTab
 
 odeintDopri5 ::
@@ -184,10 +184,10 @@ odeintDopri5 ::
   Tab d (Expr Double) ->
   Expr Double ->
   Tab n (Expr Double) ->
-  Tab ('IxProd n d) (Expr Double)
+  Tab (IxProd n d) (Expr Double)
 odeintDopri5 atol rtol maxSteps dyn z0 t0 ts =
   let res = odeintDopri5WithSteps atol rtol maxSteps dyn z0 t0 ts
-   in forIx @('IxProd n d) (\ix -> res ! ixInLE ix)
+   in forIx @(IxProd n d) (\ix -> res ! IxInL ix)
 
 expDynamics :: VectorTab 1 (Expr Double) -> Expr Double -> VectorTab 1 (Expr Double)
 expDynamics z _t = z
@@ -197,17 +197,17 @@ harmonicDynamics z _t =
   let V2 y v = tabToV2 z
    in v2ToTab (V2 v (-y))
 
-solveExpE :: Tab ('IxSum ('IxProd ('IxFin 1) ('IxFin 1)) 'IxUnit) (Expr Double)
+solveExpE :: Tab (IxSum (IxProd (IxFin 1) (IxFin 1)) IxUnit) (Expr Double)
 solveExpE = odeintDopri5WithSteps 1.0e-8 1.0e-6 10000 expDynamics (tabFromList [1.0]) 0.0 (tabFromList [1.0])
 
-solveHarmonic :: Tab ('IxSum ('IxProd ('IxFin 101) ('IxFin 2)) 'IxUnit) (Expr Double)
+solveHarmonic :: Tab (IxSum (IxProd (IxFin 101) (IxFin 2)) IxUnit) (Expr Double)
 solveHarmonic =
-  odeintDopri5WithSteps 1.0e-8 1.0e-6 10000 harmonicDynamics (v2ToTab (V2 1.0 0.0)) 0.0 (linspaceTab @('IxFin 101) 0.0 (4.0 * lit pi))
+  odeintDopri5WithSteps 1.0e-8 1.0e-6 10000 harmonicDynamics (v2ToTab (V2 1.0 0.0)) 0.0 (linspaceTab @(IxFin 101) 0.0 (4.0 * lit pi))
 
-harmonicEnergies :: forall n. (IxSet n) => Tab ('IxProd n ('IxFin 2)) (Expr Double) -> Tab n (Expr Double)
+harmonicEnergies :: forall n. (IxSet n) => Tab (IxProd n (IxFin 2)) (Expr Double) -> Tab n (Expr Double)
 harmonicEnergies traj = forIx @n $ \k ->
-  let y = traj ! ixPair k (ixConst 0)
-      v = traj ! ixPair k (ixConst 1)
+  let y = traj ! IxPair k (IxConst 0)
+      v = traj ! IxPair k (IxConst 1)
    in 0.5 * (y * y + v * v)
 
 fmtFixed, fmtSci :: Int -> Double -> String
