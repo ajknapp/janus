@@ -240,8 +240,8 @@ adamStepTensor lr weightDecay t xMat st =
       (b1, b2) = (0.9 :: Expr Double, 0.999 :: Expr Double)
       invBc1 = 1.0 / (1.0 - b1 ** tF)
       invBc2 = 1.0 / (1.0 - b2 ** tF)
-      newM = b1 *^ m ^+^ (1.0 - b1) *^ g
-      newV = b2 *^ v ^+^ (1.0 - b2) *^ fmap (\x -> x * x) g
+      newM = liftA2 (\mi gi -> b1 * mi + (1.0 - b1) * gi) m g
+      newV = liftA2 (\vi gi -> b2 * vi + (1.0 - b2) * gi * gi) v g
       newParams =
         forIx @ParamVec $ \i ->
             (params ! i) - lr * ((newM ! i) * invBc1) / (sqrt ((newV ! i) * invBc2) + 1.0e-8)

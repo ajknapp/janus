@@ -49,7 +49,7 @@ test_tensor_core =
       testCase "Merkle digest determinism, beta-reduction & eta-contraction" checkMerkleAndBetaEta,
       testCase "Rank-indexed static/dynamic table synonyms (ScalarTab..Tensor9Tab & TensorTab)" checkRankTabSynonyms,
       testCase "N-dimensional Ix [Sta 5, Sta 6, Dyn \"n\"] & bidirectional pattern synonyms" checkIxPatternsAndNDim,
-      testCase "Kmett linear Representable/Additive/Metric/Trace & V2..V4/M33/V interop" checkLinearInterop,
+      testCase "Kmett Representable/Applicative/Distributive, dotT/traceT & V2..V4/M33/V interop" checkLinearInterop,
       testCase "TensorST and AccumM construct well-typed Merkle-hashed IR nodes" checkStAndAccumIR
     ]
 
@@ -373,17 +373,14 @@ checkIxPatternsAndNDim = do
 
 checkLinearInterop :: Assertion
 checkLinearInterop = do
-  -- Representable + Additive on Tab (IxFin 3)
+  -- Representable + Applicative on Tab (IxFin 3)
   let u = v3ToTab (V3 (1 :: Expr Double) 2 3)
       v = v3ToTab (V3 (4 :: Expr Double) 5 6)
-      w = (2 :: Expr Double) *^ u ^+^ v ^-^ zero
-      -- Metric.dot on host Tab (IxFin 3) Double
+      w = liftA2 (+) (fmap (2 *) u) (liftA2 (-) v (pure 0))
+      -- Host Tab Representable + Distributive check
       uHost = tabulate (\ix -> case ix of IxConst k -> fromIntegral (k + 1 :: Int); _ -> 0) :: Tab (IxFin 3) Double
       vHost = tabulate (\ix -> case ix of IxConst k -> fromIntegral (k + 4 :: Int); _ -> 0) :: Tab (IxFin 3) Double
-  assertEqual "Linear.Metric.dot on host Tab" (1 * 4 + 2 * 5 + 3 * 6 :: Double) (dot uHost vHost)
-  -- Trace on host Tab (IxFin 3) (Tab (IxFin 3) Double)
-  let mHost = tabulate (\i -> tabulate (\j -> case (i, j) of (IxConst r, IxConst c) -> fromIntegral (r * 3 + c + 1 :: Int); _ -> 0)) :: Tab (IxFin 3) (Tab (IxFin 3) Double)
-  assertEqual "Linear.Trace.trace on host Tab" (1 + 5 + 9 :: Double) (trace mHost)
+  assertEqual "Representable index on host Tab" (2 + 5 :: Double) ((liftA2 (+) uHost vHost) ! IxConst 1)
   -- Embedded dotT / matmulT / traceT produce O(1) Reduce nodes
   let dNode = buildExpr (dotT u v)
   case dNode of

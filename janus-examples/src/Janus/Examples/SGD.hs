@@ -146,7 +146,7 @@ fullBatchLoss ::
   VectorTab NDim (Expr Double) ->
   Expr Double
 fullBatchLoss aMat yVec x =
-  0.5 * quadranceT (matvecT aMat x ^-^ yVec) / lit (fromIntegral (natVal (Proxy @NData)))
+  0.5 * quadranceT (liftA2 (-) (matvecT aMat x) yVec) / lit (fromIntegral (natVal (Proxy @NData)))
 
 -- | Stochastic minibatch MSE over @NBatch = 8@ random rows.
 minibatchLoss ::
@@ -177,8 +177,8 @@ sgdStep ::
   Expr Int64 ->
   (Tab i (Expr a), Tab i (Expr a))
 sgdStep stepSize decay gradFunc x m iter =
-  let newM = decay *^ m ^+^ gradFunc x iter
-      newX = x ^-^ stepSize *^ newM
+  let newM = liftA2 (\mi gi -> decay * mi + gi) m (gradFunc x iter)
+      newX = liftA2 (\xi mi -> xi - stepSize * mi) x newM
    in (newX, newM)
 
 -- | Joint value-and-gradient momentum SGD step via 'valueAndGrad'.
@@ -193,8 +193,8 @@ sgdStepValueAndGrad ::
   (Expr a, Tab i (Expr a), Tab i (Expr a), Expr a)
 sgdStepValueAndGrad stepSize decay lossFunc x m iter =
   let (lossVal, g) = valueAndGrad (\p -> lossFunc p iter) x
-      newM = decay *^ m ^+^ g
-      newX = x ^-^ stepSize *^ newM
+      newM = liftA2 (\mi gi -> decay * mi + gi) m g
+      newX = liftA2 (\xi mi -> xi - stepSize * mi) x newM
    in (lossVal, newX, newM, normT g)
 
 -- | Full-batch diagnostic row @[full_loss, full_grad_norm, param_error, x0..x3]@.
@@ -205,7 +205,7 @@ evalFullDiagTensor ::
   VectorTab 7 (Expr Double)
 evalFullDiagTensor aMat yVec x =
   let (fullLoss, fullG) = valueAndGrad (fullBatchLoss aMat yVec) x
-      meta = tabFromList @(IxFin 3) [fullLoss, normT fullG, normT (x ^-^ trueParams)]
+      meta = tabFromList @(IxFin 3) [fullLoss, normT fullG, normT (liftA2 (-) x trueParams)]
    in forIx @SGDDiag $ \(IxOrd o) ->
         select (o .< 3) (meta ! IxOrd (select (o .< 3) o 0)) (x ! IxOrd (select (o .>= 3) (o - 3) 0))
 

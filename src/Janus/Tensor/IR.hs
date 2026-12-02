@@ -171,13 +171,9 @@ import Janus.Tensor.Index
     prismDigest,
     prismDst,
     sixDigest,
-    sixStaticSize,
   )
 import Janus.Tensor.Types (PrimAttrMap, primAttrKeys)
 import Linear.Conjugate (Conjugate (..))
-import Linear.Metric (Metric (..))
-import Linear.Trace (Trace (..))
-import Linear.Vector (Additive (..))
 
 --------------------------------------------------------------------------------
 -- 1. Merkle SHA-256 Digests
@@ -686,9 +682,9 @@ liftRawNode n = TNode (const n)
 
 -- | Purely functional Dex-style table @i => a@.
 --
--- Forms a genuine 'Functor', 'Applicative', 'Distributive', 'Representable',
--- and Kmett @linear@ 'Linear.Vector.Additive' functor! All elementwise maps,
--- zips, vector-space ops, and indexing fuse automatically via β-reduction.
+-- Forms a genuine 'Functor', 'Applicative', 'Distributive', and 'Representable'
+-- functor! All elementwise maps, zips, and indexing fuse automatically via
+-- β-reduction.
 data Tab (i :: IxKind) a = Tab
   { tabShape :: !(SIx i),
     tabIndex :: IxExpr i -> a
@@ -748,29 +744,6 @@ instance (IxSet i) => Representable (Tab i) where
   type Rep (Tab i) = IxExpr i
   tabulate = Tab (six @i)
   index = tabIndex
-
-instance (IxSet i) => Additive (Tab i) where
-  zero = pure 0
-  liftU2 = liftA2
-  liftI2 = liftA2
-
--- | Static-size host index enumeration used only when @Linear.Metric.dot@ or
--- @Linear.Trace.trace@ is invoked polymorphically over host @Num a@ (for
--- embedded @Expr a@ on large/dynamic tensors, prefer 'Janus.Tensor.Linear.dotT'
--- and 'Janus.Tensor.Linear.traceT' which emit O(1) IR 'EReduce' nodes).
-staticTabIndices :: forall i. (IxSet i) => [IxExpr i]
-staticTabIndices =
-  let sh = six @i :: SIx i
-   in case sixStaticSize sh of
-        Just n -> [RIxConst k sh | k <- [0 .. n - 1]]
-        Nothing -> error "Janus.Tensor.IR: Linear.Metric.dot / Linear.Trace.trace on dynamic IxDyn requires dotT / traceT"
-
-instance (IxSet i) => Metric (Tab i) where
-  dot u v = sum [tabIndex u ix * tabIndex v ix | ix <- staticTabIndices @i]
-
-instance (IxSet i) => Trace (Tab i) where
-  diagonal m = Tab (six @i) (\ix -> tabIndex (tabIndex m ix) ix)
-  trace m = sum [tabIndex (tabIndex m ix) ix | ix <- staticTabIndices @i]
 
 instance (TensorScalar a, Num a, Show a) => Num (Expr a) where
   fromInteger n = ExprConst (mkLit (fromInteger n))

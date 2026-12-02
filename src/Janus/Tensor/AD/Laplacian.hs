@@ -159,23 +159,29 @@ import Janus.Tensor.IR
   )
 import Janus.Tensor.Index (IxIso (..), IxKind (..), IxMorph (..), IxPrism (..), IxSet (..), SIx (..), eqSIx, sixStaticSize)
 import Janus.Tensor.Types (lookupPrimAttr)
-import Linear.Metric (dot)
 
 --------------------------------------------------------------------------------
 -- 1. Polymorphic Value-Level DOF Jet (`DOFJet s r a`)
 --------------------------------------------------------------------------------
 
 -- | Weighted inner product @<u, v>_D = sum_{k in r} D_k * u_k * v_k@
--- specialized to O(1)-IR 'sumIx' for staged 'Expr's and finite 'dot' for host
--- scalars.
+-- specialized to O(1)-IR 'sumIx' for staged 'Expr's and static host summation
+-- for host scalars.
 class (IxSet r, Num a) => DOFInner (r :: IxKind) a where
   dofDotD :: Tab r a -> Tab r a -> Tab r a -> a
 
+hostDofDotD :: forall r a. (IxSet r, Num a) => Tab r a -> Tab r a -> Tab r a -> a
+hostDofDotD d u v =
+  let sh = six @r :: SIx r
+   in case sixStaticSize sh of
+        Just n -> sum [let ix = RIxConst k sh in tabIndex d ix * tabIndex u ix * tabIndex v ix | k <- [0 .. n - 1]]
+        Nothing -> error "Janus.Tensor.AD.Laplacian: host DOFJet requires statically-sized index set"
+
 instance (IxSet r) => DOFInner r Double where
-  dofDotD d u v = dot ((\a b c -> a * b * c) <$> d <*> u <*> v) (pure 1)
+  dofDotD = hostDofDotD
 
 instance (IxSet r) => DOFInner r Float where
-  dofDotD d u v = dot ((\a b c -> a * b * c) <$> d <*> u <*> v) (pure 1)
+  dofDotD = hostDofDotD
 
 instance (IxSet r) => DOFInner r (Expr Double) where
   dofDotD d u v = sumIx @r (\k -> (d ! k) * (u ! k) * (v ! k))

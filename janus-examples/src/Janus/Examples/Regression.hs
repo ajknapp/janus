@@ -196,7 +196,7 @@ basisSolveWeights ::
 basisSolveWeights lambdaBasis xsTrain ysTrain =
   let phi = basisDesignMatrix xsTrain
       phiT = transposeTab phi
-      gram = matmulT phiT phi ^+^ lambdaBasis *^ eyeTab
+      gram = liftA2 (+) (matmulT phiT phi) (fmap (lambdaBasis *) eyeTab)
       rhs = matvecT phiT ysTrain
    in solveLinearST gram rhs
 
@@ -222,7 +222,7 @@ basisRidge lambdaBasis xsTrain ysTrain =
   basisPredict (basisSolveWeights lambdaBasis xsTrain ysTrain)
 
 mseExpr :: forall k. (KnownNat k) => VectorTab k (Expr Double) -> VectorTab k (Expr Double) -> Expr Double
-mseExpr a b = quadranceT (a ^-^ b) / lit (fromIntegral (natVal (Proxy @k)))
+mseExpr a b = quadranceT (liftA2 (-) a b) / lit (fromIntegral (natVal (Proxy @k)))
 
 -- | Fit both RBF kernel ridge and Fourier+linear basis ridge models and pack
 -- the @(NEval + 1) x 4@ evaluation + metrics table.

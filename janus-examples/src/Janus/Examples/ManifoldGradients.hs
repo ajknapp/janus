@@ -101,8 +101,8 @@ data ManifoldResult = ManifoldResult
 -- Householder reflector @H = I - 2 u u^T@.
 targetMatrix :: MatrixTab SphereDim SphereDim (Expr Double)
 targetMatrix =
-  let u = (1.0 / sqrt 8.0) *^ tabFromList @SphereVec [1.0, -1.0, 2.0, -1.0, 1.0]
-      hMat = eyeTab ^-^ 2.0 *^ outerT u u
+  let u = fmap ((1.0 / sqrt 8.0) *) (tabFromList @SphereVec [1.0, -1.0, 2.0, -1.0, 1.0])
+      hMat = liftA2 (-) eyeTab (fmap (2.0 *) (outerT u u))
       hDiag = forIx @SphereMat (\p@(IxPair _ (IxOrd c)) -> (hMat ! p) * (1.0 + 2.0 * castT c))
    in matmulT hDiag hMat
 
@@ -129,7 +129,7 @@ riemannianGradSphere ::
   Tab i (Expr a) ->
   Tab i (Expr a) ->
   Tab i (Expr a)
-riemannianGradSphere x g = g ^-^ dotT g x *^ x
+riemannianGradSphere x g = liftA2 (-) g (fmap (dotT g x *) x)
 
 -- | Overflow-safe L2 norm @||v||_2@.
 safeNormExpr :: VectorTab SphereDim (Expr Double) -> Expr Double
@@ -155,7 +155,7 @@ retractSphere :: VectorTab SphereDim (Expr Double) -> VectorTab SphereDim (Expr 
 retractSphere x v =
   let isHuge = maxIx @SphereVec (abs . (v !)) .> 1.0e150
       xHuge = normalizeSafe x v
-      xNorm = normalizeSafe x (x ^+^ fmap (select isHuge 0.0) v)
+      xNorm = normalizeSafe x (liftA2 (+) x (fmap (select isHuge 0.0) v))
    in forIx @SphereVec (\i -> select isHuge (xHuge ! i) (xNorm ! i))
 
 -- | Single Riemannian gradient descent step returning @concatTab xNext diag@.

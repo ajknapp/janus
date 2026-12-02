@@ -165,7 +165,7 @@ pfFilterStepTensor seed procNoise obsNoise t yObsTab particles =
    in concatTab resampled (tabFromList [est, wSum])
 
 rmseTensor :: Expr Double -> Tab (IxDyn "T") (Expr Double) -> Tab (IxDyn "T") (Expr Double) -> Expr Double
-rmseTensor invT a b = sqrt (quadranceT (a ^-^ b) * invT)
+rmseTensor invT a b = sqrt (quadranceT (liftA2 (-) a b) * invT)
 
 validatePFOpts :: PFOpts -> IO ()
 validatePFOpts pOpts

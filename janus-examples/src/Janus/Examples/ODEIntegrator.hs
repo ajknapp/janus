@@ -139,11 +139,11 @@ odeintDopri5WithSteps atol rtol maxSteps dyn z0 t0 ts = runTensorST $ do
 
     -- 5 intermediate Butcher stages via forM_
     forM_ tableau $ \(kTarget, cStage, weights) -> do
-      writeD yTmp (liveMTab yCur ^+^ linComb dt weights)
+      writeD yTmp (liftA2 (+) (liveMTab yCur) (linComb dt weights))
       writeD kTarget (dyn (liveMTab yTmp) (if cStage == 1.0 then tNext else tCur + lit cStage * dt))
 
     -- 5th-order candidate yNext and FSAL derivative fNext
-    writeD yNext (liveMTab yCur ^+^ linComb dt solWeights)
+    writeD yNext (liftA2 (+) (liveMTab yCur) (linComb dt solWeights))
     writeD fNext (dyn (liveMTab yNext) tNext)
 
     -- Functional RMS normalized error estimate
@@ -157,7 +157,7 @@ odeintDopri5WithSteps atol rtol maxSteps dyn z0 t0 ts = runTensorST $ do
         rawFactor = select (errRatio .<= 1.0e-16) 5.0 (0.9 * (safeErr ** (-0.2)))
 
     whenST (errRatio .<= 1.0) $ do
-      writeD yMid (liveMTab yCur ^+^ linComb dt midWeights)
+      writeD yMid (liftA2 (+) (liveMTab yCur) (linComb dt midWeights))
       whileSTM (pure (peekTRef idxRef .< nEvalE .&& (ts ! IxOrd safeEvalIdx) .<= tNext)) $ do
         curIdx <- readTRef idxRef
         let theta = select (dt .> 1.0e-15) (clampE 0.0 1.0 (((ts ! IxOrd curIdx) - tCur) / dt)) 1.0

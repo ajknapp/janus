@@ -8,7 +8,7 @@
 -- representable functors, optics, and @linear@ library:
 --
 -- * **Index-first tables (`Tab i a`)**: 'Functor', 'Applicative',
---   'Distributive', 'Representable', 'Additive', 'Metric', and 'Trace' over
+--   'Distributive', and 'Representable' over
 --   both static ('IxFin') and dynamic branded ('IxDyn') index sets.
 -- * **Open-world algebraic hierarchy**: 'TensorMonoid' (reductions &
 --   associative scans), 'TensorCommMonoid' (Dex 'AccumM' & generalized

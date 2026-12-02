@@ -115,7 +115,7 @@ mhStepTensor seed stepIdx scale qCur =
   let k = randSplitKey seed (castT stepIdx)
       (z0, z1) = randNormalPair01 k (lit 0)
       uSafe = maxE 1.0e-300 (randUniform01 k (lit 1))
-      qProp = qCur ^+^ scale *^ v2ToTab (V2 z0 z1)
+      qProp = liftA2 (+) qCur (fmap (scale *) (v2ToTab (V2 z0 z1)))
       acc = log uSafe .<= (logProb qProp - logProb qCur)
    in packAccept acc qProp qCur
 

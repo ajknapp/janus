@@ -230,8 +230,12 @@ bfgsUpdateHTensor hMat s y =
       rho = 1.0 / select valid ys 1.0
       hy = matvecT hMat y
       sHy = outerT s hy
-      hRaw = hMat ^+^ (rho * (rho * dotT y hy + 1.0)) *^ outerT s s ^-^ rho *^ (sHy ^+^ transposeTab sHy)
-      hSym = 0.5 *^ (hRaw ^+^ transposeTab hRaw)
+      ss = outerT s s
+      sHyT = transposeTab sHy
+      cSS = rho * (rho * dotT y hy + 1.0)
+      hRaw = forIx (\p -> (hMat ! p) + cSS * (ss ! p) - rho * ((sHy ! p) + (sHyT ! p)))
+      hRawT = transposeTab hRaw
+      hSym = forIx (\p -> 0.5 * ((hRaw ! p) + (hRawT ! p)))
    in forIx (\p -> select valid (hSym ! p) (hMat ! p))
 
 -- | Nocedal & Wright BFGS with Armijo backtracking line search compiled via

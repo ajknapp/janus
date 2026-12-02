@@ -14,13 +14,13 @@
 -- @distributive@, and @linear@ libraries:
 --
 -- * 'Applicative', 'Distributive', and 'Representable' instances on @'Tab' i@
---   with @'Rep' ('Tab' i) = 'IxExpr' i@ (Dex's @for@/@!@ = Kmett's @tabulate@/@index@!).
--- * 'Linear.Vector.Additive', 'Linear.Metric.Metric', and 'Linear.Trace.Trace'
---   instances directly on @'Tab' i@, plus 'Linear.Conjugate.Conjugate' on @'Expr' a@.
+--   with @'Rep' ('Tab' i) = 'IxExpr' i@ (Dex's @for@/@!@ = Kmett's @tabulate@/@index@!),
+--   plus 'Linear.Conjugate.Conjugate' on @'Expr' a@.
 -- * Zero-boilerplate converters between @'Tab' ('IxFin' n) ('Expr' a)@ and
 --   @linear@'s 'V2', 'V3', 'V4', 'M22', 'M33', 'M44', and 'Linear.V.V'.
--- * Contraction-backed matrix/vector operators ('dotT', '(!*!)', '(!*)',
---   '(*!)', 'outerT', 'traceT') that never unroll large dimensions in Haskell.
+-- * Contraction-backed matrix/vector operators ('dotT', 'quadranceT', 'normT',
+--   'matmulT', 'matvecT', 'vecmatT', 'outerT', 'traceT') that never unroll large
+--   dimensions in Haskell.
 module Janus.Tensor.Linear
   ( -- * Re-exported Kmett Algebra & `linear` Classes
     Distributive (..),
@@ -95,8 +95,8 @@ import Linear.Vector (Additive (..), negated, sumV, (*^), (^*), (^/))
 
 --------------------------------------------------------------------------------
 -- 1. O(1)-IR Zero-Unroll Tensor Linear Algebra Operators
--- (Non-orphan Applicative, Distributive, Representable, Additive, Metric,
--- Trace, and Conjugate instances for `Tab` and `Expr` live in `Janus.Tensor.IR`.)
+-- (Non-orphan Applicative, Distributive, and Representable instances for `Tab`,
+-- and Conjugate for `Expr`, live in `Janus.Tensor.IR`.)
 --------------------------------------------------------------------------------
 
 -- | Embedded inner product lowering directly to a single 'Reduce AddOp' node

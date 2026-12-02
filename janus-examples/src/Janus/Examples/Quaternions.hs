@@ -192,7 +192,7 @@ demoInvariants =
         [ qNorm q1,
           abs (normT rp1 - normT p),
           qNorm conjDiff,
-          normT (rp12Seq ^-^ rp12Mul),
+          normT (liftA2 (-) rp12Seq rp12Mul),
           qNorm (qSub slerpSame q1),
           qNorm (qSub slerpAnti q1)
         ]
