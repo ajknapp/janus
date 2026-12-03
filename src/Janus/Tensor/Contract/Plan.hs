@@ -26,7 +26,7 @@ where
 import Data.Bits (popCount, shiftL, testBit, xor, (.&.))
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
-import Data.List (sortOn)
+import Data.List (nub, sortOn)
 import qualified Data.Set as Set
 import Data.Word (Word64)
 import Janus.Tensor.Contract.Hypergraph
@@ -111,7 +111,7 @@ survivingLabels hg allIds subsetIds =
         else case IS.toList subsetIds of
           -- Preserve exact input axis order for single leaves (zero-copy, no spurious transpose!)
           [singleEid] ->
-            [v | v <- heLabels (hgEdges hg IM.! singleEid), IS.member v kept]
+            nub [v | v <- heLabels (hgEdges hg IM.! singleEid), IS.member v kept]
           _ -> IS.toAscList kept
 
 dedupTopK :: Int -> [(Double, ContractionTree)] -> [(Double, ContractionTree)]

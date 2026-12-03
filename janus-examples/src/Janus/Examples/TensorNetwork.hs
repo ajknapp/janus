@@ -17,7 +17,7 @@
 --    FLOP count, verifies parity against explicit pairwise @matmulT@, and
 --    checks reverse-mode AD through @NContract \@StandardSR@ against finite
 --    differences.
--- 2. __4-Operand 3D Tucker Reconstruction (@buildContract \@StandardSR@)__:
+-- 2. __4-Operand 3D Tucker Reconstruction (@contract@)__:
 --    contracts a core tensor @G[4,5,6]@ with three factor matrices @U[8,4]@,
 --    @V[7,5]@, @W[6,6]@ in a single Einstein hypergraph and verifies AD
 --    gradients w.r.t. the core tensor.
@@ -45,7 +45,6 @@ where
 
 import Control.Monad (forM, when)
 import Data.Maybe (fromMaybe)
-import Data.Proxy (Proxy (..))
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
 import Janus.Examples.Common.CLI
@@ -56,35 +55,33 @@ import Janus.Examples.Common.CLI
   )
 import Janus.Examples.Common.Plot (PlotConfig (..), defaultPlotConfig, writeLineSVGWith, writeStringCSV)
 import Janus.Tensor
-  ( AxisShape (..),
-    Expr,
-    IxFin,
+  ( Expr,
     LogSR,
     MatrixTab,
     PlanConfig (..),
     PlanMetrics (..),
     RawNode (..),
-    ScalarTab,
     StandardSR,
     Tensor3Tab,
     TensorSemiring,
     TropicalMaxSR,
     VectorTab,
-    buildContract,
     buildTensorFn,
+    contract,
     contract4,
+    contractScalarWith,
     defaultPlanConfig,
     emptyDimEnv,
     evalTreeMetrics,
     flopCostModel,
-    freshAxis,
     fromContractSpec,
     matmulT,
     planContraction,
     sumIx,
     treePretty,
-    useOperand,
     (!),
+    (==>),
+    (@:),
   )
 import Janus.Tensor.AD (grad)
 import System.FilePath ((</>))
@@ -140,7 +137,7 @@ chainContract4 ::
   MatrixTab 64 4 (Expr a) ->
   MatrixTab 4 32 (Expr a) ->
   MatrixTab 32 32 (Expr a)
-chainContract4 = contract4 (Proxy @StandardSR)
+chainContract4 = contract4 @StandardSR
 
 -- | Explicit left-to-right binary @matmulT@ baseline for parity verification.
 chainContract4Manual ::
@@ -176,18 +173,8 @@ tuckerReconstruct ::
   MatrixTab 6 6 (Expr Double) ->
   Tensor3Tab 8 7 6 (Expr Double)
 tuckerReconstruct core u v w =
-  buildContract (Proxy @StandardSR) $ do
-    i <- freshAxis @(IxFin 4)
-    j <- freshAxis @(IxFin 5)
-    k <- freshAxis @(IxFin 6)
-    a <- freshAxis @(IxFin 8)
-    b <- freshAxis @(IxFin 7)
-    c <- freshAxis @(IxFin 6)
-    useOperand core (AxisProd (Axis1 i) (AxisProd (Axis1 j) (Axis1 k)))
-    useOperand u (AxisProd (Axis1 a) (Axis1 i))
-    useOperand v (AxisProd (Axis1 b) (Axis1 j))
-    useOperand w (AxisProd (Axis1 c) (Axis1 k))
-    pure (AxisProd (Axis1 a) (AxisProd (Axis1 b) (Axis1 c)))
+  contract $ \i j k a b c ->
+    [core @: (i, j, k), u @: (a, i), v @: (b, j), w @: (c, k)] ==> (a, b, c)
 
 -- | Reverse-mode AD gradient of @0.5 * ||T||_F^2@ w.r.t. the Tucker core @G@.
 tuckerLossGradCore ::
@@ -207,31 +194,21 @@ tuckerLossGradCore core u v w =
 -- | Polymorphic 4-site open 1D Potts/Ising spin-chain transfer-matrix tensor
 -- network (@q = 4@ states per site):
 --
--- * @Proxy \@LogSR@         -> exact @log Z(beta)@
--- * @Proxy \@StandardSR@    -> exact @Z(beta)@ (given @exp@ transfer matrices)
--- * @Proxy \@TropicalMaxSR@ -> exact @-beta * E_0 = max_s (-beta * E(s))@
+-- * @\@LogSR@         -> exact @log Z(beta)@
+-- * @\@StandardSR@    -> exact @Z(beta)@ (given @exp@ transfer matrices)
+-- * @\@TropicalMaxSR@ -> exact @-beta * E_0 = max_s (-beta * E(s))@
 contractSpinChain ::
   forall sr.
   (TensorSemiring sr Double) =>
-  Proxy sr ->
   VectorTab 4 (Expr Double) ->
   MatrixTab 4 4 (Expr Double) ->
   MatrixTab 4 4 (Expr Double) ->
   MatrixTab 4 4 (Expr Double) ->
   VectorTab 4 (Expr Double) ->
-  ScalarTab (Expr Double)
-contractSpinChain pSR bLeft t01 t12 t23 bRight =
-  buildContract pSR $ do
-    s0 <- freshAxis @(IxFin 4)
-    s1 <- freshAxis @(IxFin 4)
-    s2 <- freshAxis @(IxFin 4)
-    s3 <- freshAxis @(IxFin 4)
-    useOperand bLeft (Axis1 s0)
-    useOperand t01 (AxisProd (Axis1 s0) (Axis1 s1))
-    useOperand t12 (AxisProd (Axis1 s1) (Axis1 s2))
-    useOperand t23 (AxisProd (Axis1 s2) (Axis1 s3))
-    useOperand bRight (Axis1 s3)
-    pure AxisUnit
+  Expr Double
+contractSpinChain bLeft t01 t12 t23 bRight =
+  contractScalarWith @sr $ \s0 s1 s2 s3 ->
+    [bLeft @: s0, t01 @: (s0, s1), t12 @: (s1, s2), t23 @: (s2, s3), bRight @: s3]
 
 sampleVec :: Word64 -> Int -> (VS.Vector Double, Word64)
 sampleVec seed n =
@@ -341,7 +318,7 @@ runTensorNetwork opts cfg = do
       jCoup = tnCouplingJ cfg
       hFld = tnFieldH cfg
       stdSpinFn bl t01 t12 t23 br =
-        contractSpinChain (Proxy @StandardSR) (fmap exp bl) (fmap exp t01) (fmap exp t12) (fmap exp t23) (fmap exp br)
+        contractSpinChain @StandardSR (fmap exp bl) (fmap exp t01) (fmap exp t12) (fmap exp t23) (fmap exp br)
 
   sweep <- forM betas $ \beta -> do
     let bVecS = VS.fromList [beta * 0.5 * hFld * magOf s | s <- [0 .. 3]]
@@ -351,13 +328,12 @@ runTensorNetwork opts cfg = do
               | sA <- [0 .. 3],
                 sB <- [0 .. 3]
             ]
-    lzVec <- runTensorWith opts bCfg emptyDimEnv (contractSpinChain (Proxy @LogSR)) bVecS tMat tMat tMat bVecS
-    zStdVec <- runTensorWith opts bCfg emptyDimEnv stdSpinFn bVecS tMat tMat tMat bVecS
-    mapVec <- runTensorWith opts bCfg emptyDimEnv (contractSpinChain (Proxy @TropicalMaxSR)) bVecS tMat tMat tMat bVecS
-    let lz = lzVec VS.! 0
-        lzStd = log (zStdVec VS.! 0)
+    lz <- runTensorWith opts bCfg emptyDimEnv (contractSpinChain @LogSR) bVecS tMat tMat tMat bVecS
+    zStd <- runTensorWith opts bCfg emptyDimEnv stdSpinFn bVecS tMat tMat tMat bVecS
+    mapVal <- runTensorWith opts bCfg emptyDimEnv (contractSpinChain @TropicalMaxSR) bVecS tMat tMat tMat bVecS
+    let lzStd = log zStd
         freeE = negate lz / beta
-        groundE = negate (mapVec VS.! 0) / beta
+        groundE = negate mapVal / beta
     pure
       IsingPoint
         { ipBeta = beta,

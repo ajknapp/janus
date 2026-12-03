@@ -169,6 +169,7 @@ library
                       Janus.Tensor.Compile.ILP.Schedule
                       Janus.Tensor.Compile.ILP.Solver
                       Janus.Tensor.Compile.Schedule
+                      Janus.Tensor.Contract
                       Janus.Tensor.Contract.Hypergraph
                       Janus.Tensor.Contract.Plan
                       Janus.Tensor.Contract.Recognize

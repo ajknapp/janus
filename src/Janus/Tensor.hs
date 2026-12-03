@@ -34,9 +34,7 @@ module Janus.Tensor
     module Janus.Tensor.Linalg,
     module Janus.Tensor.Pack,
     module Janus.Tensor.PRNG,
-    module Janus.Tensor.Contract.Hypergraph,
-    module Janus.Tensor.Contract.Plan,
-    module Janus.Tensor.Contract.Recognize,
+    module Janus.Tensor.Contract,
     module Janus.Tensor.Bench,
     module Janus.Tensor.Compile,
     module Janus.Tensor.Compile.CSE,
@@ -57,9 +55,7 @@ import Janus.Tensor.Compile.Cluster
 import Janus.Tensor.Compile.Fuse
 import Janus.Tensor.Compile.ILP
 import Janus.Tensor.Compile.Schedule
-import Janus.Tensor.Contract.Hypergraph
-import Janus.Tensor.Contract.Plan
-import Janus.Tensor.Contract.Recognize
+import Janus.Tensor.Contract
 import Janus.Tensor.Custom
 import Janus.Tensor.DSL hiding (inputNode, inputTab)
 import Janus.Tensor.IR hiding (IxExpr (..), mkScalarPrim)

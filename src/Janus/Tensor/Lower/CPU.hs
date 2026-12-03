@@ -85,6 +85,7 @@ import Data.Functor.Identity (Identity (..))
 import Data.Int (Int32, Int64)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.Kind as K
+import Data.List (nub)
 import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
 import qualified Data.Text as Text
@@ -1591,7 +1592,7 @@ lowerContractTreeCPU cfg pSR hg spec rootTree extraBuf finalOutPtr env = do
                   -- Local trace / transpose / copy when single operand
                   let rawStrides = axisStrides verts rawLs
                       outStrides = axisStrides verts survLs
-                      contracted = [v | v <- rawLs, v `notElem` survLs]
+                      contracted = nub [v | v <- rawLs, v `notElem` survLs]
                       cStrides = axisStrides verts contracted
                       totalC = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 contracted
                   () <- withJanusType @a @e $
@@ -2044,7 +2045,7 @@ lowerContractClusterCPU cfg pSR hg spec rootTree prols dig sVar isMan ixVar post
                       fromVoidPtr (toVoidPtr (ptrAdd extraBuf (fromIntegral off)))
                   rawStrides = axisStrides verts rawLs
                   outStrides = axisStrides verts survLs
-                  contracted = [v | v <- rawLs, v `notElem` survLs]
+                  contracted = nub [v | v <- rawLs, v `notElem` survLs]
                   cStrides = axisStrides verts contracted
                   totalC = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 contracted
               () <- withJanusType @a @e $

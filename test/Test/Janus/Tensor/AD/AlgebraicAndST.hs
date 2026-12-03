@@ -25,7 +25,7 @@ import Janus.Tensor.Compile
     runTensorCUDAIO,
     runTensorIO,
   )
-import Janus.Tensor.Contract.Recognize (contract3, contract4)
+import Janus.Tensor.Contract (contract3, contract4)
 import Janus.Tensor.DSL
 import Janus.Tensor.IR (AccumProgram (..), AccumStmt (..), Expr, Ix, RawExpr (..), RawNode (..), STProgram (..), STStmt (..), Tab, buildNode, materialize)
 import Janus.Tensor.Index
@@ -363,10 +363,10 @@ checkSemiringContractAD = do
       vTab = fromListTab @(IxProd (IxFin 2) (IxFin 3)) vVec
 
       checkSR :: forall sr. (TensorSemiring sr Double) => String -> Proxy sr -> Assertion
-      checkSR name pSR = do
+      checkSR name _ = do
         let loss3 :: Tab (IxProd (IxFin 2) (IxFin 3)) (Expr Double) -> Expr Double
             loss3 a =
-              let res = contract3 pSR a bTab cTab
+              let res = contract3 @sr a bTab cTab
                in sumIx @(IxProd (IxFin 2) (IxFin 2)) (\p -> (res ! p) * (res ! p) * 0.5 + (res ! p))
             evalS xv = fmap (VS.! 0) (runTensorIO parCfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> loss3 t)) xv)
         gFD <- fdGrad 1.0e-6 evalS aVec
@@ -391,7 +391,7 @@ checkSemiringContractAD = do
   -- Verify StandardSR 4-way contraction AD and that the emitted adjoint IR uses NContract!
   let loss4 :: Tab (IxProd (IxFin 2) (IxFin 3)) (Expr Double) -> Expr Double
       loss4 a =
-        let res = contract4 (Proxy @StandardSR) a bTab cTab dTab
+        let res = contract4 @StandardSR a bTab cTab dTab
          in sumIx @(IxProd (IxFin 2) (IxFin 2)) (\p -> res ! p)
       grad4Node = buildNode (materialize (grad loss4 (inputTab @(IxProd (IxFin 2) (IxFin 3)) @Double "A")))
   assertBool "StandardSR adjoint must emit NContract (feeds back into contraction planner!)" (hasContractNode grad4Node)

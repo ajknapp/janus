@@ -1,33 +1,16 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE DataKinds #-}
-{-# LANGUAGE DerivingStrategies #-}
-{-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE GADTs #-}
-{-# LANGUAGE GeneralizedNewtypeDeriving #-}
-{-# LANGUAGE KindSignatures #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
 
--- | Typed Einstein tensor contraction combinators (strictly index-binder /
--- hypergraph-based with NO @Symbol@ string sugar!) and automatic IR pass
--- ('recognizeContractions') that lifts nested @For@ + @Reduce@ + semiring
--- product expressions into multi-tensor 'NContract' hypergraphs.
+-- | Automatic IR pass ('recognizeContractions') that lifts nested @For@ +
+-- @Reduce@ + semiring product expressions into multi-tensor 'NContract'
+-- hypergraphs.
 module Janus.Tensor.Contract.Recognize
-  ( -- * Typed Hypergraph Contraction Builder (No String Sugar!)
-    IxAxis (..),
-    AxisShape (..),
-    ContractBuilder,
-    freshAxis,
-    useOperand,
-    buildContract,
-    buildContractNode,
-    contract2,
-    contract3,
-    contract4,
-
-    -- * Automatic IR Contraction Recognition
+  ( -- * Automatic IR Contraction Recognition
     recognizeContractions,
   )
 where
@@ -35,12 +18,12 @@ where
 import Control.Monad.State.Strict (State, gets, modify', runState)
 import Data.Int (Int32, Int64)
 import qualified Data.IntMap.Strict as IM
-import qualified Data.Kind as K
 import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
 import Data.Typeable (eqT, (:~:) (..))
 import Janus.Tensor.Algebra
   ( AddOp,
+    BooleanSR,
     LogAddExpOp,
     LogSR,
     MaxOp,
@@ -50,25 +33,18 @@ import Janus.Tensor.Algebra
     SomeSemiring (..),
     StandardSR,
     TensorScalar,
-    TensorSemiring,
     TropicalMaxSR,
     TropicalMinSR,
-    BooleanSR,
     someSemiring,
   )
 import Janus.Tensor.IR
   ( ContractOperand (..),
     ContractSpec (..),
-    Expr (..),
     HNodeArgs (..),
     IxExpr (..),
     RawExpr (..),
     RawNode (..),
     ScalarBinOp (..),
-    TNode (..),
-    Tab (..),
-    fromNode,
-    materialize,
     mkAnnotateNode,
     mkAssocScan,
     mkContract,
@@ -79,144 +55,12 @@ import Janus.Tensor.IR
 import Janus.Tensor.Index
   ( DimSpec,
     IxKind (..),
-    IxSet (..),
     SIx (..),
     sixFlatDims,
   )
 
 --------------------------------------------------------------------------------
--- 1. Typed Hypergraph Contraction Builder (Zero String Sugar)
---------------------------------------------------------------------------------
-
--- | Typed handle to a contraction axis in 'ContractBuilder'.
-data IxAxis (i :: IxKind) = IxAxis
-  { axIds :: ![Int],
-    axShape :: !(SIx i)
-  }
-
--- | Type-safe shape witness matching a tensor's 'IxKind' to its 'IxAxis' handles.
-data AxisShape (i :: IxKind) where
-  AxisUnit :: AxisShape IxUnit
-  Axis1 :: !(IxAxis i) -> AxisShape i
-  AxisProd :: !(AxisShape i) -> !(AxisShape j) -> AxisShape (IxProd i j)
-  AxisTag :: !(Proxy s) -> !(AxisShape i) -> AxisShape (IxTagged s i)
-
-axisShapeLabels :: AxisShape i -> [Int]
-axisShapeLabels AxisUnit = []
-axisShapeLabels (Axis1 ax) = axIds ax
-axisShapeLabels (AxisProd a b) = axisShapeLabels a <> axisShapeLabels b
-axisShapeLabels (AxisTag _ a) = axisShapeLabels a
-
-data CBState a = CBState
-  { cbNextId :: !Int,
-    cbVerts :: !(Map.Map Int DimSpec),
-    cbRevOperands :: ![ContractOperand a],
-    cbLevel :: !Int
-  }
-
-newtype ContractBuilder (a :: K.Type) r = ContractBuilder {unCB :: State (CBState a) r}
-  deriving newtype (Functor, Applicative, Monad)
-
--- | Allocate a fresh typed contraction axis (for either an output or contracted index).
-freshAxis :: forall i a. (IxSet i) => ContractBuilder a (IxAxis i)
-freshAxis = ContractBuilder $ do
-  let sh = six @i
-      dims = sixFlatDims sh
-  start <- gets cbNextId
-  let ids = [start .. start + length dims - 1]
-      newVerts = Map.fromList (zip ids dims)
-  modify' (\st -> st {cbNextId = start + length dims, cbVerts = Map.union newVerts (cbVerts st)})
-  pure (IxAxis ids sh)
-
--- | Register a tensor operand with its typed axis assignments.
-useOperand :: (TensorScalar a) => Tab i (Expr a) -> AxisShape i -> ContractBuilder a ()
-useOperand tab axes = ContractBuilder $ do
-  lvl <- gets cbLevel
-  let node = unTNode (materialize tab) lvl
-      op = ContractOperand node (axisShapeLabels axes)
-  modify' (\st -> st {cbRevOperands = op : cbRevOperands st})
-
-buildContractNode ::
-  forall sr i a.
-  (IxSet i, TensorSemiring sr a) =>
-  Proxy sr ->
-  ContractBuilder a (AxisShape i) ->
-  TNode i a
-buildContractNode _ builder = TNode $ \lvl ->
-  let initSt = CBState {cbNextId = 0, cbVerts = Map.empty, cbRevOperands = [], cbLevel = lvl}
-      (outAxes, finalSt) = runState (unCB builder) initSt
-      spec =
-        ContractSpec
-          { csOutShape = six @i,
-            csOutLabels = axisShapeLabels outAxes,
-            csVertices = cbVerts finalSt,
-            csOperands = reverse (cbRevOperands finalSt)
-          }
-   in mkContract (someSemiring @sr @a) spec
-
--- | Build an unplanned N-ary Einstein tensor contraction over ANY open-world
--- 'TensorSemiring' using strictly typed 'IxAxis' binders.
-buildContract ::
-  forall sr i a.
-  (IxSet i, TensorSemiring sr a) =>
-  Proxy sr ->
-  ContractBuilder a (AxisShape i) ->
-  Tab i (Expr a)
-buildContract p = fromNode . buildContractNode p
-
--- | Ergonomic binary Einstein contraction over any 'TensorSemiring'.
-contract2 ::
-  forall sr i a.
-  (IxSet i, TensorSemiring sr a) =>
-  Proxy sr ->
-  ContractBuilder a (AxisShape i) ->
-  Tab i (Expr a)
-contract2 = buildContract
-
--- | Ergonomic 3-way matrix-chain / tensor contraction builder:
--- @contract3 (Proxy \@StandardSR) (\\i j k l -> ...)@
-contract3 ::
-  forall sr i j k l a.
-  (IxSet i, IxSet j, IxSet k, IxSet l, TensorSemiring sr a) =>
-  Proxy sr ->
-  Tab (IxProd i j) (Expr a) ->
-  Tab (IxProd j k) (Expr a) ->
-  Tab (IxProd k l) (Expr a) ->
-  Tab (IxProd i l) (Expr a)
-contract3 p a b c = buildContract p $ do
-  i <- freshAxis @i
-  j <- freshAxis @j
-  k <- freshAxis @k
-  l <- freshAxis @l
-  useOperand a (AxisProd (Axis1 i) (Axis1 j))
-  useOperand b (AxisProd (Axis1 j) (Axis1 k))
-  useOperand c (AxisProd (Axis1 k) (Axis1 l))
-  pure (AxisProd (Axis1 i) (Axis1 l))
-
--- | Ergonomic 4-way matrix-chain contraction builder @(i,j),(j,k),(k,l),(l,m) -> (i,m)@.
-contract4 ::
-  forall sr i j k l m a.
-  (IxSet i, IxSet j, IxSet k, IxSet l, IxSet m, TensorSemiring sr a) =>
-  Proxy sr ->
-  Tab (IxProd i j) (Expr a) ->
-  Tab (IxProd j k) (Expr a) ->
-  Tab (IxProd k l) (Expr a) ->
-  Tab (IxProd l m) (Expr a) ->
-  Tab (IxProd i m) (Expr a)
-contract4 p a b c d = buildContract p $ do
-  i <- freshAxis @i
-  j <- freshAxis @j
-  k <- freshAxis @k
-  l <- freshAxis @l
-  m <- freshAxis @m
-  useOperand a (AxisProd (Axis1 i) (Axis1 j))
-  useOperand b (AxisProd (Axis1 j) (Axis1 k))
-  useOperand c (AxisProd (Axis1 k) (Axis1 l))
-  useOperand d (AxisProd (Axis1 l) (Axis1 m))
-  pure (AxisProd (Axis1 i) (Axis1 m))
-
---------------------------------------------------------------------------------
--- 2. Automatic IR Contraction Recognition Pass
+-- Automatic IR Contraction Recognition Pass
 --------------------------------------------------------------------------------
 
 -- | Walk a 'RawNode' DAG and automatically lift nested @NFor@ + @EReduce@ +

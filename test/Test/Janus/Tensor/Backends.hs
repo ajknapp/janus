@@ -52,7 +52,7 @@ import Janus.Expression.Cast (ExpIntegralCast (..), ExpPtrCast (..))
 import Janus.Expression.Ord (ExpOrd (..))
 import Janus.Tensor.Algebra
 import Janus.Tensor.Compile
-import Janus.Tensor.Contract.Recognize (contract3)
+import Janus.Tensor.Contract (contract3)
 import Janus.Tensor.Custom
 import Janus.Tensor.DSL hiding ((:.))
 import Janus.Tensor.IR (Expr, Tab)
@@ -162,13 +162,13 @@ checkSemiringContractions = do
       cVec = VS.generate 6 (\i -> fromIntegral (i + 1) * 0.3) :: VS.Vector Double
 
       checkSR :: forall sr. (TensorSemiring sr Double) => String -> Proxy sr -> Assertion
-      checkSR name pSR = do
+      checkSR name _ = do
         let expr3 ::
               Tab (IxProd (IxFin 3) (IxFin 4)) (Expr Double) ->
               Tab (IxProd (IxFin 4) (IxFin 2)) (Expr Double) ->
               Tab (IxProd (IxFin 2) (IxFin 3)) (Expr Double) ->
               Tab (IxProd (IxFin 3) (IxFin 3)) (Expr Double)
-            expr3 = contract3 pSR
+            expr3 = contract3 @sr
         vIO <- runTensorIO parCfg emptyDimEnv expr3 aVec bVec cVec
         vC <- runTensorC bCfg parCfg emptyDimEnv expr3 aVec bVec cVec
         vCU <- runTensorCUDAIO cuCfg emptyDimEnv expr3 aVec bVec cVec
@@ -319,7 +319,7 @@ checkZeroAllocStaticC = do
         Tab (IxProd (IxFin 3) (IxFin 5)) (Expr Double) ->
         Tab (IxProd (IxFin 4) (IxFin 5)) (Expr Double)
       prog a b c =
-        let chain = letTab (contract3 (Proxy @StandardSR) a b c)
+        let chain = letTab (contract3 @StandardSR a b c)
          in forIx (\p -> (chain ! p) + 1.0)
       scratchB = planFnScratchBytes (ccPlanConfig defaultCompileConfig) emptyDimEnv prog
   assertBool ("expected positive static scratchpad bytes <= 64KiB, got " <> show scratchB) (scratchB > 0 && scratchB <= 65536)

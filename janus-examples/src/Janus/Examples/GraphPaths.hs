@@ -11,16 +11,16 @@
 -- @Janus.Tensor@.
 --
 -- Exercises four commutative semirings over the /same/ directed weighted graph
--- (with dynamic vertex count @IxDyn "V"@) using @buildContract@ and
+-- (with dynamic vertex count @IxDyn "V"@) using @contract2@ and
 -- @contract3@:
 --
 -- 1. __@TropicalMinSR@ @(min, +)@__: All-Pairs Shortest Paths (APSP) via
 --    repeated tropical matrix squaring and 3-hop shortest paths via
---    @contract3 (Proxy \@TropicalMinSR)@.
+--    @contract3 \@TropicalMinSR@.
 -- 2. __@BooleanSR@ @(||, &&)@__: Transitive closure (all-pairs reachability)
 --    and 3-hop support masks via native @Bool@ contractions.
 -- 3. __@StandardSR@ over @Int64@ @(+, *)@__: Exact 3-hop directed walk
---    counting via @contract3 (Proxy \@StandardSR)@, cross-checked against the
+--    counting via @contract3 \@StandardSR@, cross-checked against the
 --    @BooleanSR@ 3-hop support mask (@(walks3 > 0) == reach3@).
 -- 4. __Custom open-world @WidestPathSR@ @(max, min)@__: User-defined
 --    bottleneck/bandwidth semiring implementing 'TensorSemiring' directly in
@@ -61,8 +61,7 @@ import Janus.Examples.Common.CLI
 import Janus.Examples.Common.Image (writePNGViridis)
 import Janus.Examples.Common.Plot (writeStringCSV)
 import Janus.Tensor
-  ( AxisShape (..),
-    BooleanSR,
+  ( BooleanSR,
     Expr,
     IxDyn,
     IxKind (..),
@@ -73,14 +72,12 @@ import Janus.Tensor
     TensorSemiring (..),
     TropicalMinSR,
     bindDim,
-    buildContract,
     commMonoidCombineVal,
+    contract2,
     contract3,
     emptyDimEnv,
     forIx,
-    freshAxis,
     select,
-    useOperand,
     (!),
     (./=),
   )
@@ -211,63 +208,54 @@ generateGraph seed cfg =
         }
 
 -- | Polymorphic semiring matrix product @(i, k) x (k, j) -> (i, j)@ via
--- 'buildContract'.
+-- 'contract2'.
 semiringMatMul ::
   forall sr a.
   (TensorSemiring sr a) =>
-  Proxy sr ->
   DynMat (Expr a) ->
   DynMat (Expr a) ->
   DynMat (Expr a)
-semiringMatMul pSR a b =
-  buildContract pSR $ do
-    i <- freshAxis @(IxDyn "V")
-    k <- freshAxis @(IxDyn "V")
-    j <- freshAxis @(IxDyn "V")
-    useOperand a (AxisProd (Axis1 i) (Axis1 k))
-    useOperand b (AxisProd (Axis1 k) (Axis1 j))
-    pure (AxisProd (Axis1 i) (Axis1 j))
+semiringMatMul = contract2 @sr
 
 -- | Compute the transitive closure @M^(2^rounds)@ via @rounds@ repeated
 -- semiring matrix squarings over any commutative semiring.
 semiringClosure ::
   forall sr a.
   (TensorSemiring sr a) =>
-  Proxy sr ->
   Int ->
   DynMat (Expr a) ->
   DynMat (Expr a)
-semiringClosure pSR rounds mat0 = go rounds mat0
+semiringClosure rounds mat0 = go rounds mat0
   where
     go r m
       | r <= 0 = m
-      | otherwise = go (r - 1) (semiringMatMul pSR m m)
+      | otherwise = go (r - 1) (semiringMatMul @sr m m)
 
 -- | Boolean transitive closure via native 'BooleanSR' contractions over @Bool@
 -- (with @Int64@ 0/1 FFI boundary).
 boolClosureFromMask :: Int -> DynMat (Expr Int64) -> DynMat (Expr Int64)
 boolClosureFromMask rounds maskTab =
   let b0 = forIx (\ix -> (maskTab ! ix) ./= 0)
-      bStar = semiringClosure (Proxy @BooleanSR) rounds b0
+      bStar = semiringClosure @BooleanSR rounds b0
    in forIx (\ix -> select (bStar ! ix) 1 0)
 
 -- | Exact 3-hop reachability mask via 3-way 'BooleanSR' contraction
--- (@contract3 (Proxy \@BooleanSR)@).
+-- (@contract3 \@BooleanSR@).
 boolThreeHopFromMask :: DynMat (Expr Int64) -> DynMat (Expr Int64)
 boolThreeHopFromMask maskTab =
   let b0 = forIx (\ix -> (maskTab ! ix) ./= 0)
-      b3 = contract3 (Proxy @BooleanSR) b0 b0 b0
+      b3 = contract3 @BooleanSR b0 b0 b0
    in forIx (\ix -> select (b3 ! ix) 1 0)
 
 -- | Exact 3-hop directed walk count matrix via 3-way @StandardSR@ contraction
--- over @Int64@ (@contract3 (Proxy \@StandardSR)@).
+-- over @Int64@ (@contract3 \@StandardSR@).
 walkCountThreeHop :: DynMat (Expr Int64) -> DynMat (Expr Int64)
-walkCountThreeHop adj = contract3 (Proxy @StandardSR) adj adj adj
+walkCountThreeHop adj = contract3 @StandardSR adj adj adj
 
 -- | Exact 3-hop shortest path distances via 3-way @TropicalMinSR@ contraction
--- (@contract3 (Proxy \@TropicalMinSR)@).
+-- (@contract3 \@TropicalMinSR@).
 shortestThreeHop :: DynMat (Expr Double) -> DynMat (Expr Double)
-shortestThreeHop w = contract3 (Proxy @TropicalMinSR) w w w
+shortestThreeHop w = contract3 @TropicalMinSR w w w
 
 -- | Reference Floyd-Warshall APSP oracle in plain Haskell.
 floydWarshallOracle :: Int -> VS.Vector Double -> VS.Vector Double
@@ -330,7 +318,7 @@ runGraphPaths opts cfg = do
       nRounds = max 1 (ceiling (logBase (2.0 :: Double) (fromIntegral (max 2 (n - 1)))))
 
   -- 1) TropicalMinSR: APSP via repeated squaring + 3-hop shortest paths via contract3
-  apsp <- runTensorWith opts bCfg dEnv (semiringClosure (Proxy @TropicalMinSR) nRounds) (gdWeights gd)
+  apsp <- runTensorWith opts bCfg dEnv (semiringClosure @TropicalMinSR nRounds) (gdWeights gd)
   dist3 <- runTensorWith opts bCfg dEnv shortestThreeHop (gdWeightsNoLoop gd)
 
   -- 2) BooleanSR: Transitive closure + 3-hop reachability support mask
@@ -341,7 +329,7 @@ runGraphPaths opts cfg = do
   walks3 <- runTensorWith opts bCfg dEnv walkCountThreeHop (gdAdjMask gd)
 
   -- 4) Custom WidestPathSR (max, min): All-Pairs Maximum-Capacity Paths
-  widest <- runTensorWith opts bCfg dEnv (semiringClosure (Proxy @WidestPathSR) nRounds) (gdCapacities gd)
+  widest <- runTensorWith opts bCfg dEnv (semiringClosure @WidestPathSR nRounds) (gdCapacities gd)
 
   -- Cross-checks against textbook oracles and algebraic semiring correspondences
   let apspOracle = floydWarshallOracle n (gdWeights gd)

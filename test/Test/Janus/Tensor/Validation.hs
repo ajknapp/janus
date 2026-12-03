@@ -140,8 +140,8 @@ checkBayesianExpressiveness = do
           Tab (IxProd (IxFin 3) (IxFin 3)) (Expr Double) ->
           Tab (IxProd (IxFin 3) (IxFin 2)) (Expr Double) ->
           Tab (IxProd (IxFin 2) (IxFin 2)) (Expr Double)
-      hmmLogMarg = contract3 (Proxy @LogSR)
-      hmmViterbi = contract3 (Proxy @TropicalMaxSR)
+      hmmLogMarg = contract3 @LogSR
+      hmmViterbi = contract3 @TropicalMaxSR
   mIO <- runTensorIO parCfg emptyDimEnv hmmLogMarg t0Vec t1Vec t2Vec
   mC <- runTensorC bCfg parCfg emptyDimEnv hmmLogMarg t0Vec t1Vec t2Vec
   vIO <- runTensorIO parCfg emptyDimEnv hmmViterbi t0Vec t1Vec t2Vec

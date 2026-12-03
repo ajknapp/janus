@@ -44,7 +44,6 @@ where
 import Control.Monad (when)
 import Data.List (intercalate)
 import Data.Maybe (fromMaybe)
-import Data.Proxy (Proxy (..))
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
 import Janus.Examples.Common.CLI
@@ -55,26 +54,27 @@ import Janus.Examples.Common.CLI
   )
 import Janus.Examples.Common.Plot (PlotConfig (..), defaultPlotConfig, writeLineSVGWith, writeStringCSV)
 import Janus.Tensor
-  ( AxisShape (..),
+  ( Axis,
     Expr,
-    IxExpr (IxConst, IxOrd, IxPair, IxUnit),
+    Factors,
+    IxExpr (IxConst, IxOrd, IxPair),
     IxFin,
     LogSR,
     MatrixTab,
-    ScalarTab,
     StandardSR,
     Tensor3Tab,
     TensorSemiring,
     TropicalMaxSR,
     VectorTab,
-    buildContract,
+    contractScalarWith,
+    contractWith,
     emptyDimEnv,
     forIx,
-    freshAxis,
     select,
-    useOperand,
     (!),
     (.==),
+    (==>),
+    (@:),
   )
 import Janus.Tensor.AD (grad)
 import System.FilePath ((</>))
@@ -164,45 +164,53 @@ sliceUnary ::
   VectorTab NStates (Expr Double)
 sliceUnary k unaries = forIx (\s -> unaries ! IxPair (IxConst k) s)
 
--- | Polymorphic 8-factor hypergraph contraction over any commutative semiring:
---
--- * @Proxy \@LogSR@         -> exact log-partition function @log Z@
--- * @Proxy \@TropicalMaxSR@ -> exact Viterbi / MAP joint log-score
--- * @Proxy \@StandardSR@    -> exact partition function @Z@ (on @exp@-potentials)
-contractFactorGraph ::
-  forall sr.
-  (TensorSemiring sr Double) =>
-  Proxy sr ->
+-- | Shared 8-factor hypergraph (4 unaries + 3 pairwise couplings + 1 ternary clique).
+factorGraph ::
   MatrixTab NNodes NStates (Expr Double) ->
   MatrixTab NStates NStates (Expr Double) ->
   MatrixTab NStates NStates (Expr Double) ->
   MatrixTab NStates NStates (Expr Double) ->
   Tensor3Tab NStates NStates NStates (Expr Double) ->
-  ScalarTab (Expr Double)
-contractFactorGraph pSR unaries psi01 psi12 psi23 theta012 =
-  buildContract pSR $ do
-    x0 <- freshAxis @(IxFin NStates)
-    x1 <- freshAxis @(IxFin NStates)
-    x2 <- freshAxis @(IxFin NStates)
-    x3 <- freshAxis @(IxFin NStates)
-    useOperand (sliceUnary 0 unaries) (Axis1 x0)
-    useOperand (sliceUnary 1 unaries) (Axis1 x1)
-    useOperand (sliceUnary 2 unaries) (Axis1 x2)
-    useOperand (sliceUnary 3 unaries) (Axis1 x3)
-    useOperand psi01 (AxisProd (Axis1 x0) (Axis1 x1))
-    useOperand psi12 (AxisProd (Axis1 x1) (Axis1 x2))
-    useOperand psi23 (AxisProd (Axis1 x2) (Axis1 x3))
-    useOperand theta012 (AxisProd (Axis1 x0) (AxisProd (Axis1 x1) (Axis1 x2)))
-    pure AxisUnit
+  Axis (IxFin NStates) ->
+  Axis (IxFin NStates) ->
+  Axis (IxFin NStates) ->
+  Axis (IxFin NStates) ->
+  [Factors Double]
+factorGraph unaries psi01 psi12 psi23 theta012 x0 x1 x2 x3 =
+  [ sliceUnary 0 unaries @: x0,
+    sliceUnary 1 unaries @: x1,
+    sliceUnary 2 unaries @: x2,
+    sliceUnary 3 unaries @: x3,
+    psi01 @: (x0, x1),
+    psi12 @: (x1, x2),
+    psi23 @: (x2, x3),
+    theta012 @: (x0, x1, x2)
+  ]
+
+-- | Polymorphic 8-factor hypergraph contraction over any commutative semiring:
+--
+-- * @\@LogSR@         -> exact log-partition function @log Z@
+-- * @\@TropicalMaxSR@ -> exact Viterbi / MAP joint log-score
+-- * @\@StandardSR@    -> exact partition function @Z@ (on @exp@-potentials)
+contractFactorGraph ::
+  forall sr.
+  (TensorSemiring sr Double) =>
+  MatrixTab NNodes NStates (Expr Double) ->
+  MatrixTab NStates NStates (Expr Double) ->
+  MatrixTab NStates NStates (Expr Double) ->
+  MatrixTab NStates NStates (Expr Double) ->
+  Tensor3Tab NStates NStates NStates (Expr Double) ->
+  Expr Double
+contractFactorGraph unaries psi01 psi12 psi23 theta012 =
+  contractScalarWith @sr $ factorGraph unaries psi01 psi12 psi23 theta012
 
 -- | Open-axis factor-graph contraction leaving variable @nodeIdx@ uncontracted.
 --
--- * @Proxy \@LogSR@         -> unnormalized log-marginal @log P~(x_k = s)@
--- * @Proxy \@TropicalMaxSR@ -> max-marginal @max_{x_{-k}} log P~(x_k = s, x_{-k})@
+-- * @\@LogSR@         -> unnormalized log-marginal @log P~(x_k = s)@
+-- * @\@TropicalMaxSR@ -> max-marginal @max_{x_{-k}} log P~(x_k = s, x_{-k})@
 contractSingleMarginal ::
   forall sr.
   (TensorSemiring sr Double) =>
-  Proxy sr ->
   Int ->
   MatrixTab NNodes NStates (Expr Double) ->
   MatrixTab NStates NStates (Expr Double) ->
@@ -210,43 +218,31 @@ contractSingleMarginal ::
   MatrixTab NStates NStates (Expr Double) ->
   Tensor3Tab NStates NStates NStates (Expr Double) ->
   VectorTab NStates (Expr Double)
-contractSingleMarginal pSR nodeIdx unaries psi01 psi12 psi23 theta012 =
-  buildContract pSR $ do
-    x0 <- freshAxis @(IxFin NStates)
-    x1 <- freshAxis @(IxFin NStates)
-    x2 <- freshAxis @(IxFin NStates)
-    x3 <- freshAxis @(IxFin NStates)
-    useOperand (sliceUnary 0 unaries) (Axis1 x0)
-    useOperand (sliceUnary 1 unaries) (Axis1 x1)
-    useOperand (sliceUnary 2 unaries) (Axis1 x2)
-    useOperand (sliceUnary 3 unaries) (Axis1 x3)
-    useOperand psi01 (AxisProd (Axis1 x0) (Axis1 x1))
-    useOperand psi12 (AxisProd (Axis1 x1) (Axis1 x2))
-    useOperand psi23 (AxisProd (Axis1 x2) (Axis1 x3))
-    useOperand theta012 (AxisProd (Axis1 x0) (AxisProd (Axis1 x1) (Axis1 x2)))
-    pure $ case nodeIdx of
-      0 -> Axis1 x0
-      1 -> Axis1 x1
-      2 -> Axis1 x2
-      _ -> Axis1 x3
+contractSingleMarginal nodeIdx unaries psi01 psi12 psi23 theta012 =
+  contractWith @sr $ \x0 x1 x2 x3 ->
+    factorGraph unaries psi01 psi12 psi23 theta012 x0 x1 x2 x3
+      ==> case nodeIdx of
+        0 -> x0
+        1 -> x1
+        2 -> x2
+        _ -> x3
 
 -- | Stack all 4 single-variable unnormalized marginals (or max-marginals) into
 -- a single @[4, 6]@ matrix via polymorphic semiring contractions.
 contractNodeMarginals ::
   forall sr.
   (TensorSemiring sr Double) =>
-  Proxy sr ->
   MatrixTab NNodes NStates (Expr Double) ->
   MatrixTab NStates NStates (Expr Double) ->
   MatrixTab NStates NStates (Expr Double) ->
   MatrixTab NStates NStates (Expr Double) ->
   Tensor3Tab NStates NStates NStates (Expr Double) ->
   MatrixTab NNodes NStates (Expr Double)
-contractNodeMarginals pSR unaries psi01 psi12 psi23 theta012 =
-  let m0 = contractSingleMarginal pSR 0 unaries psi01 psi12 psi23 theta012
-      m1 = contractSingleMarginal pSR 1 unaries psi01 psi12 psi23 theta012
-      m2 = contractSingleMarginal pSR 2 unaries psi01 psi12 psi23 theta012
-      m3 = contractSingleMarginal pSR 3 unaries psi01 psi12 psi23 theta012
+contractNodeMarginals unaries psi01 psi12 psi23 theta012 =
+  let m0 = contractSingleMarginal @sr 0 unaries psi01 psi12 psi23 theta012
+      m1 = contractSingleMarginal @sr 1 unaries psi01 psi12 psi23 theta012
+      m2 = contractSingleMarginal @sr 2 unaries psi01 psi12 psi23 theta012
+      m3 = contractSingleMarginal @sr 3 unaries psi01 psi12 psi23 theta012
    in forIx $ \(IxPair (IxOrd t) s) ->
         select
           (t .== 0)
@@ -264,7 +260,7 @@ logPartitionAndAdMarginals ::
   MatrixTab NNodes NStates (Expr Double)
 logPartitionAndAdMarginals unaries psi01 psi12 psi23 theta012 =
   grad
-    (\u -> contractFactorGraph (Proxy @LogSR) u psi01 psi12 psi23 theta012 ! IxUnit)
+    (\u -> contractFactorGraph @LogSR u psi01 psi12 psi23 theta012)
     unaries
 
 -- | Brute-force enumeration over all @6^4 = 1296@ joint assignments as an
@@ -329,30 +325,27 @@ runFactorGraph opts cfg = do
       thVec = fgpTheta012 fgp
 
   -- 1) LogSR: exact log Z and open-axis unnormalized log-marginals
-  logZVec <- runTensorWith opts bCfg emptyDimEnv (contractFactorGraph (Proxy @LogSR)) uVec p01Vec p12Vec p23Vec thVec
-  let logZ = logZVec VS.! 0
-  unnormLogMargs <- runTensorWith opts bCfg emptyDimEnv (contractNodeMarginals (Proxy @LogSR)) uVec p01Vec p12Vec p23Vec thVec
+  logZ <- runTensorWith opts bCfg emptyDimEnv (contractFactorGraph @LogSR) uVec p01Vec p12Vec p23Vec thVec
+  unnormLogMargs <- runTensorWith opts bCfg emptyDimEnv (contractNodeMarginals @LogSR) uVec p01Vec p12Vec p23Vec thVec
   let margsContract = VS.map (\lm -> exp (lm - logZ)) unnormLogMargs
 
   -- 2) Reverse-mode AD through NContract @LogSR: d(log Z)/d(phi_t(s)) = P(x_t = s)
   margsAD <- runTensorWith opts bCfg emptyDimEnv logPartitionAndAdMarginals uVec p01Vec p12Vec p23Vec thVec
 
   -- 3) TropicalMaxSR: exact Viterbi / MAP joint score and max-marginals
-  mapScoreVec <- runTensorWith opts bCfg emptyDimEnv (contractFactorGraph (Proxy @TropicalMaxSR)) uVec p01Vec p12Vec p23Vec thVec
-  let mapScore = mapScoreVec VS.! 0
-  maxMargs <- runTensorWith opts bCfg emptyDimEnv (contractNodeMarginals (Proxy @TropicalMaxSR)) uVec p01Vec p12Vec p23Vec thVec
+  mapScore <- runTensorWith opts bCfg emptyDimEnv (contractFactorGraph @TropicalMaxSR) uVec p01Vec p12Vec p23Vec thVec
+  maxMargs <- runTensorWith opts bCfg emptyDimEnv (contractNodeMarginals @TropicalMaxSR) uVec p01Vec p12Vec p23Vec thVec
 
   -- 4) StandardSR: exact probability-space Z on exponentiated potentials
   let stdFn u p01 p12 p23 th =
-        contractFactorGraph
-          (Proxy @StandardSR)
+        contractFactorGraph @StandardSR
           (fmap exp u)
           (fmap exp p01)
           (fmap exp p12)
           (fmap exp p23)
           (fmap exp th)
-  zStdVec <- runTensorWith opts bCfg emptyDimEnv stdFn uVec p01Vec p12Vec p23Vec thVec
-  let logZStd = log (zStdVec VS.! 0)
+  zStd <- runTensorWith opts bCfg emptyDimEnv stdFn uVec p01Vec p12Vec p23Vec thVec
+  let logZStd = log zStd
 
   -- Decode MAP states from max-marginals and verify global MAP score consistency
   let decodeNode t =
