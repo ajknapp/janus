@@ -111,6 +111,7 @@ import Janus.CBits.Argobots
     withArgobotsXstreams,
   )
 import Janus.Command.Case (CmdCase (..))
+import Janus.Command.Goto (CmdComputedGoto (..))
 import Janus.Command.Cond (CmdCond (..))
 import Janus.Command.Format (CmdFormat (..), CmdPutString (..), CmdString (..))
 import Janus.Command.IO (CmdIO (..))
@@ -492,6 +493,16 @@ instance CmdCase ParallelDejaFuM ParallelDejaFu where
   switchCase_ _ [] def = def
   switchCase_ i' ((i, c) : cs) def =
     if fromIntegral (getParallelDejaFu i') == i then c else switchCase_ i' cs def
+
+instance CmdComputedGoto ParallelDejaFuM ParallelDejaFu where
+  computedGoto (ParallelDejaFu initIdx) blocks = go (fromIntegral initIdx)
+    where
+      n = length blocks
+      go idx
+        | idx < 0 || idx >= n = pure ()
+        | otherwise = do
+            ParallelDejaFu nxt <- blocks !! idx
+            go (fromIntegral nxt)
 
 instance CmdCond ParallelDejaFuM ParallelDejaFu where
   ifThenElseM_ (ParallelDejaFu b) t f = if b then t else f

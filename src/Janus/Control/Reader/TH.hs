@@ -37,6 +37,7 @@ import GHC.Float (expm1, log1p)
 import GHC.TypeNats (natVal)
 import Janus.Backend.C.Raw (JanusCMT, JanusCT, JanusCTyped (..))
 import Janus.Command.Case (CmdCase (..))
+import Janus.Command.Goto (CmdComputedGoto (..))
 import Janus.Command.Cond (CmdCond (..))
 import Janus.Command.Format (CmdFormat (..), CmdPutString (..), CmdString (..))
 import Janus.Command.IO (CmdIO (..))
@@ -655,6 +656,10 @@ deriveJanusReader spec = do
       instance (CmdCase $mQ $eQ) => CmdCase $mTyQ $eTyQ where
         switchCase_ tag cases def =
           $mkM (switchCase_ ($unE tag) [(k, $unM act) | (k, act) <- cases] ($unM def))
+
+      instance (CmdComputedGoto $mQ $eQ) => CmdComputedGoto $mTyQ $eTyQ where
+        computedGoto initIdx arms =
+          $mkM (computedGoto ($unE initIdx) [fmap $unE ($unM arm) | arm <- arms])
 
       instance (Monad $mQ, CmdMem $mQ $eQ) => CmdMem $mTyQ $eTyQ where
         malloc sz = $mkM ($mkE <$> malloc ($unE sz))

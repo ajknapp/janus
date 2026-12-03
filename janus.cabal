@@ -70,6 +70,7 @@ library
                       Janus.Command.Case
                       Janus.Command.Cond
                       Janus.Command.Format
+                      Janus.Command.Goto
                       Janus.Command.IO
                       Janus.Command.Memory
                       Janus.Command.Parallel
@@ -81,6 +82,7 @@ library
                       Janus.Control.CSV
                       Janus.Control.Drain
                       Janus.Control.Fold
+                      Janus.Control.Mealy
                       Janus.Control.Pipe
                       Janus.Control.Reader
                       Janus.Control.Step
@@ -308,7 +310,9 @@ test-suite janus-test
                       Test.Janus.Backend.C.TH
                       Test.Janus.Backend.C.THDefs
                       Test.Janus.Backend.C.THOther
+                      Test.Janus.Command.Goto
                       Test.Janus.Command.Parallel
+                      Test.Janus.Control.Mealy
                       Test.Janus.Control.StreamPipe
                       Test.Janus.Expression.Let
                       Test.Janus.Expression.SIMD

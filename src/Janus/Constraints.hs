@@ -95,6 +95,7 @@ import Janus.Backend.C.Raw (JanusCMT, JanusCT, JanusCTyped)
 import Janus.Command.Case (CmdCase)
 import Janus.Command.Cond (CmdCond)
 import Janus.Command.Format (CmdFormat, CmdPutString, CmdString)
+import Janus.Command.Goto (CmdComputedGoto)
 import Janus.Command.IO (CmdIO)
 import Janus.Command.Memory
   ( CmdDynamicAligned,
@@ -587,6 +588,7 @@ class
     CmdWhile m e,
     CmdRange m e,
     CmdCase m e,
+    CmdComputedGoto m e,
     CmdMem m e,
     CmdMemCopy m e,
     CmdDynamicAligned m e,

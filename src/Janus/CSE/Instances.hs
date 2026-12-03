@@ -67,6 +67,7 @@ import Janus.CSE.Interpret (interpretCSEExp)
 import Janus.CSE.Optimize (CSEExpParamLeaf (..), SomeCSEExp (..), TargetExpElem, cseExp, cseM)
 import Janus.CSE.Types
 import Janus.Command.Case (CmdCase (..))
+import Janus.Command.Goto (CmdComputedGoto (..))
 import Janus.Command.Cond (CmdCond (..))
 import Janus.Command.Format (CmdFormat (..), CmdPutString (..), CmdString (..))
 import Janus.Command.IO (CmdIO (..))
@@ -2290,6 +2291,14 @@ instance (CmdCase m e) => CmdCase (CSEM m e) (CSEExp e) where
         defBlk = progTreeUnitToBlock defTree
      in (n2, ProgLinear (Seq.singleton (ItemStm (StmSwitch tag caseBlks defBlk))) ())
 
+instance (CmdComputedGoto m e) => CmdComputedGoto (CSEM m e) (CSEExp e) where
+  computedGoto initIdx arms = CSEM $ \tfm n0 ->
+    let stepArm (n, acc) act =
+          let (n', tree) = unCSEM act tfm n
+           in (n', tree : acc)
+        (n1, revTrees) = foldl stepArm (n0, []) arms
+     in (n1, ProgLinear (Seq.singleton (ItemStm (StmComputedGoto initIdx (reverse revTrees)))) ())
+
 instance (CmdMem m e) => CmdMem (CSEM m e) (CSEExp e) where
   malloc sz =
     emitEffectVal
@@ -2526,10 +2535,15 @@ instance
         StmRange l u vid b -> StmRange (substCUDAInExp sub l) (substCUDAInExp sub u) vid (substCUDAInBlk sub b)
         StmSwitch tag cs defB ->
           StmSwitch (substCUDAInExp sub tag) [(k, substCUDAInBlk sub b) | (k, b) <- cs] (substCUDAInBlk sub defB)
+        StmComputedGoto initIdx arms ->
+          StmComputedGoto
+            (substCUDAInExp sub initIdx)
+            [fmap (substCUDAInExp sub) (substCUDAInTree sub t) | t <- arms]
         StmCUDAAsk ti -> StmCUDAAsk ti
         StmFixCall vid mfd args ->
           StmFixCall vid mfd (runIdentity (mapHArgsM (Identity . substCUDAInExp sub) args))
 
+      substCUDAInTree :: forall r. Map.Map VarKey (SomeCSEExp e) -> ProgTree m e r -> ProgTree m e r
       substCUDAInTree sub = \case
         ProgLinear b r -> ProgLinear (substCUDAInBlk sub b) r
         ProgOptimalGang tr b2 b4 b8 b16 b32 ->

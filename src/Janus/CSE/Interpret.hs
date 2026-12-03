@@ -54,6 +54,7 @@ import Janus.CSE.Optimize
 import Janus.CSE.Types
 import Janus.Command.Case (CmdCase (..))
 import Janus.Command.Cond (CmdCond (..))
+import Janus.Command.Goto (CmdComputedGoto (..))
 import Janus.Command.Format (CmdString (..))
 import Janus.Command.Memory (CmdRefPtr (..), CmdStackArray (..))
 import Janus.Command.Range (CmdRange (..))
@@ -255,17 +256,15 @@ interpretCSEMWithEnvAndFeatures tfm env0 mAct =
     env0
     mAct
 
-interpCSEMWith ::
+interpProgTreeWith ::
   forall m e res out.
   (Monad m, CmdRef m e, CSETargetExp e) =>
   TargetFeatureMap ->
   (CSEEnv m e -> res -> out) ->
   CSEEnv m e ->
-  CSEM m e res ->
+  ProgTree m e res ->
   m out
-interpCSEMWith tfm finish env0 (CSEM buildFn) =
-  let (_, tree) = buildFn tfm 0
-   in interpTree env0 tree
+interpProgTreeWith tfm finish = interpTree
   where
     interpTree :: CSEEnv m e -> ProgTree m e res -> m out
     interpTree env = \case
@@ -280,6 +279,18 @@ interpCSEMWith tfm finish env0 (CSEM buildFn) =
             8 -> interpTree env b8
             16 -> interpTree env b16
             _ -> interpTree env b32
+
+interpCSEMWith ::
+  forall m e res out.
+  (Monad m, CmdRef m e, CSETargetExp e) =>
+  TargetFeatureMap ->
+  (CSEEnv m e -> res -> out) ->
+  CSEEnv m e ->
+  CSEM m e res ->
+  m out
+interpCSEMWith tfm finish env0 (CSEM buildFn) =
+  let (_, tree) = buildFn tfm 0
+   in interpProgTreeWith tfm finish env0 tree
 
 interpBlock ::
   forall m e.
@@ -382,6 +393,14 @@ interpStm tfm env = \case
     let tagVal = interpretCSEExpWithEnv env tag
         tgtCases = [(k, interpBlock tfm env b >> pure ()) | (k, b) <- cases]
     switchCase_ tagVal tgtCases (interpBlock tfm env defBlk >> pure ())
+    pure env
+  StmComputedGoto initIdx arms -> do
+    let initVal = interpretCSEExpWithEnv env initIdx
+        tgtArms =
+          [ interpProgTreeWith tfm interpretCSEExpWithEnv env arm
+            | arm <- arms
+          ]
+    computedGoto initVal tgtArms
     pure env
   StmCUDAAsk tiVars -> do
     tiVals <- ask

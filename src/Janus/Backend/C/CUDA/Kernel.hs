@@ -35,6 +35,7 @@ import Janus.Backend.C.Target
 import qualified Janus.Command.Memory as M
 import Janus.Command.Case
 import Janus.Command.Cond
+import Janus.Command.Goto
 import Janus.Command.Format
 import Janus.Command.IO
 import Janus.Command.Range
@@ -190,6 +191,10 @@ instance (JanusCTyped a) => M.CmdRefPtr JanusCUDAM JanusCUDA a where
 
 instance CmdCase JanusCUDAM JanusCUDA where
   switchCase_ tag cases def = JanusCUDAM $ lift $ switchCase_ (getJanusCUDA tag) (fmap (\(i, m) -> (i, runJanusCUDAM m)) cases) (runJanusCUDAM def)
+
+instance CmdComputedGoto JanusCUDAM JanusCUDA where
+  computedGoto initIdx arms =
+    JanusCUDAM $ lift $ computedGoto (getJanusCUDA initIdx) [fmap getJanusCUDA (runJanusCUDAM arm) | arm <- arms]
 
 instance CmdCond JanusCUDAM JanusCUDA where
   ifThenElseM_ b t f = JanusCUDAM $ lift $ ifThenElseM_ (getJanusCUDA b) (runJanusCUDAM t) (runJanusCUDAM f)

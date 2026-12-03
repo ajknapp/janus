@@ -1,29 +1,68 @@
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
 
 module Test.Janus.Control.StreamPipe where
 
 import Control.Applicative (Alternative (..))
+import Control.Arrow (Arrow (..), ArrowPlus (..), ArrowZero (..))
 import Control.Category ((>>>))
 import Control.Lens ((&), (.~))
 import Data.Functor.Identity (Identity (..))
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Int (Int64)
+import GHC.Generics (Generic)
 import Janus.Backend.C (JanusCCSE, JanusCMCSE, withJanusC)
 import Janus.Backend.C.Build (cBuildConfigCacheDir, defaultCBuildConfig)
+import Janus.Command.Case (CmdCase)
 import Janus.Command.Cond (CmdCond)
--- import qualified Janus.Command.Memory as M
 import Janus.Command.Ref (CmdRef, modifyRef, newRef, readRef)
 import Janus.Command.While (CmdWhile)
 import Janus.Control.Drain (drainFold, drainLength, drainSum, runDrain)
-import Janus.Control.Pipe (delayP, dropP, filterP, pipeM, runPipe, takeP)
-import Janus.Control.Stream (Stream, bracketS, dropS, filterS, rangeS, runStream, scanS, streamM, takeS, zipWithS)
+import Janus.Control.Fold (lengthF, sumF)
+import Janus.Control.Mealy
+  ( Finite (..),
+    FiniteEnum (..),
+    MealyC,
+    liftMealyC,
+    mealy,
+    unsafeTag,
+    (~>),
+  )
+import Janus.Control.Pipe
+  ( Pipe,
+    branchPipe,
+    decodePipe,
+    delayP,
+    dropP,
+    equalizerPipe,
+    fiberProductPipe,
+    filterP,
+    foldToDrain,
+    hyloPipe,
+    mealyToPipe,
+    mealyToPipeRef,
+    onStopP,
+    onYieldP,
+    parallelPipe,
+    pipeM,
+    premapPipeD,
+    productPipe,
+    pullbackPipe,
+    runPipe,
+    switchPipe,
+    takeP,
+    tapPipe,
+  )
+import Janus.Control.Stream (Stream, bracketS, dropS, filterS, rangeS, runStream, scanS, streamM, takeS, zipS, zipWithS)
 import Janus.Expression.Bool (ExpBool)
-import Janus.Expression.Eq (eq)
+import Janus.Expression.Eq (ExpEq, eq)
 import Janus.Expression.Integral (ExpIntegral, remainder)
-import Janus.Expression.Ord (ExpOrd)
+import Janus.Expression.Ord (ExpOrd, lt)
 import Janus.Typed (JanusTyped)
 import System.Environment (getEnv)
 import Test.Tasty.HUnit ((@?=))
@@ -249,3 +288,180 @@ unit_stream_alternative = do
   wasRelRight <- readIORef relRight
   wasRelLeft @?= True
   wasRelRight @?= True
+
+--------------------------------------------------------------------------------
+-- Pipe Typeclasses, Categorical Combinators, & MealyC / Fold Bridges
+--------------------------------------------------------------------------------
+
+data Lane3 = Lane0 | Lane1 | Lane2
+  deriving (Eq, Ord, Enum, Bounded, Show, Generic)
+  deriving (Finite) via FiniteEnum Lane3
+
+pipeCategoricalKernel ::
+  forall m e.
+  ( Monad m,
+    CmdRef m e,
+    CmdCond m e,
+    CmdCase m e,
+    CmdWhile m e,
+    ExpBool e,
+    ExpEq e Int64,
+    ExpOrd e Int64,
+    ExpIntegral e Int64,
+    Num (e Int64),
+    JanusTyped e Int64,
+    JanusTyped e Bool
+  ) =>
+  e Int64 ->
+  m (e Int64)
+pipeCategoricalKernel n = do
+  -- 1. ArrowPlus (<+>) fallback on Skip + zeroArrow + Num lifting (negate, *, +)
+  let classified :: Pipe m (e Int64) (e Int64)
+      classified =
+        zeroArrow
+          <+> (filterP (\x -> (x `remainder` 3) `eq` 0) >>> arr (* 100))
+          <+> (filterP (\x -> (x `remainder` 2) `eq` 0) >>> arr (* 10))
+          <+> (arr (+ 1) * 2 - negate (pure 1))
+  -- For x in [0..5]:
+  -- 0 -> 0; 1 -> (2*2 - (-1))=5; 2 -> 20; 3 -> 300; 4 -> 40; 5 -> (6*2 - (-1))=13 => sum = 378
+  s1 <- hyloPipe classified sumF (rangeS 0 n)
+
+  -- 2. branchPipe with stateful branches: untouched branch MUST NOT advance its state!
+  let branched :: Pipe m (e Int64) (e Int64)
+      branched =
+        branchPipe
+          (\x -> (x `remainder` 2) `eq` 0)
+          (delayP 10)
+          (delayP 100)
+  -- For x in [0..5]:
+  -- 0 (even) -> 10 (state=0); 1 (odd) -> 100 (state=1); 2 (even) -> 0 (state=2);
+  -- 3 (odd) -> 1 (state=3); 4 (even) -> 2 (state=4); 5 (odd) -> 3 (state=5) => sum = 116
+  s2 <- runDrain (premapPipeD branched (foldToDrain sumF)) (rangeS 0 n)
+
+  -- 3. switchPipe over Finite Lane3 with stateful arm + tapPipe/onYieldP/onStopP hooks
+  yieldedSum <- newRef (0 :: e Int64)
+  stoppedCount <- newRef (0 :: e Int64)
+  let switched :: Pipe m (e Int64) (e Int64)
+      switched =
+        onStopP (modifyRef stoppedCount (+ 1)) $
+          onYieldP (\y -> modifyRef yieldedSum (+ y)) $
+            tapPipe (\_ _ -> pure ()) $
+              switchPipe (\x -> unsafeTag (x `remainder` 3)) $ \case
+                Lane0 -> arr (* 1)
+                Lane1 -> delayP 7
+                Lane2 -> arr (+ 20)
+  -- For x in [0..5]:
+  -- 0 (L0)->0; 1 (L1)->7 (st=1); 2 (L2)->22; 3 (L0)->3; 4 (L1)->1 (st=4); 5 (L2)->25 => sum = 58
+  s3 <- hyloPipe switched sumF (rangeS 0 n)
+  ySum <- readRef yieldedSum
+  stCnt <- readRef stoppedCount
+
+  -- 4. equalizerPipe: agrees where (x `rem` 2) == (x `rem` 3) -> x = 0 (0==0), x = 1 (1==1) => sum = 1
+  let eqP = equalizerPipe eq (arr (`remainder` 2)) (arr (`remainder` 3))
+  s4 <- hyloPipe eqP sumF (rangeS 0 n)
+
+  -- 5. pullbackPipe & fiberProductPipe on paired streams (x, y) where x in [0..5], y in [2..7]
+  -- Agree when (x `rem` 3) == (y `rem` 2):
+  -- (0,2):0==0 -> c=0, x+y=2; (1,3):1==1 -> c=1, x+y=4; (2,4):2!=0; (3,5):0!=1; (4,6):1!=0; (5,7):2!=1
+  let pairs = zipS (rangeS 0 n) (rangeS 2 (n + 2))
+      pb = pullbackPipe eq (arr (`remainder` 3)) (arr (`remainder` 2))
+      fp = fiberProductPipe eq (arr (`remainder` 3)) (arr (`remainder` 2)) >>> arr (uncurry (+))
+  s5 <- hyloPipe pb sumF pairs
+  s6 <- hyloPipe fp sumF pairs
+
+  -- 6. productPipe & parallelPipe lockstep pairing
+  -- productPipe (arr (+1)) (arr (*2)) on [0..5]: sum of (x+1 + 2x) = sum (3x+1) = 45 + 6 = 51
+  s7 <- hyloPipe (productPipe (arr (+ 1)) (arr (* 2)) >>> arr (uncurry (+))) sumF (rangeS 0 n)
+  -- parallelPipe (arr (+1)) (arr (*10)) on (0,2)..(5,7): sum of (x+1 + 10*(x+2)) = 21 + 270 = 291
+  -- Wait: sum_{x=0}^5 (x+1) = 21; sum_{x=0}^5 10*(x+2) = 10*(2+3+4+5+6+7) = 270 => 291
+  s8 <- hyloPipe (parallelPipe (arr (+ 1)) (arr (* 10)) >>> arr (uncurry (+))) sumF pairs
+
+  -- Count check via foldToDrain lengthF on equalizer (2 elements)
+  eqLen <- hyloPipe eqP lengthF (rangeS 0 n)
+
+  pure (s1 + s2 + s3 + ySum + stCnt * 1000 + s4 + s5 + s6 + s7 + s8 + eqLen * 10000)
+
+unit_pipe_categorical_and_typeclasses :: IO ()
+unit_pipe_categorical_and_typeclasses = do
+  -- Expected for n = 6:
+  -- s1=378, s2=116, s3=58, ySum=58, stCnt=1 (1000), s4=1, s5=1, s6=6, s7=51, s8=291, eqLen=2 (20000)
+  -- Total = 378+116+58+58+1000+1+1+6+51+291+20000 = 21960
+  let expected = 21960 :: Int64
+  Identity resIO <- pipeCategoricalKernel @IO @Identity 6
+  resIO @?= expected
+
+  tmpdir <- getEnv "TMPDIR"
+  let cfg = defaultCBuildConfig & cBuildConfigCacheDir .~ tmpdir
+  resC <- withJanusC cfg (pipeCategoricalKernel @JanusCMCSE @JanusCCSE) (\f -> f 6)
+  resC @?= expected
+
+data Toggle = T0 | T1
+  deriving (Eq, Ord, Enum, Bounded, Show, Generic)
+  deriving (Finite) via FiniteEnum Toggle
+
+pipeMealyBridgeKernel ::
+  forall m e.
+  ( Monad m,
+    CmdRef m e,
+    CmdCond m e,
+    CmdCase m e,
+    CmdWhile m e,
+    ExpBool e,
+    ExpEq e Int64,
+    ExpOrd e Int64,
+    ExpIntegral e Int64,
+    Num (e Int64),
+    JanusTyped e Int64,
+    JanusTyped e Bool
+  ) =>
+  e Int64 ->
+  e Int64 ->
+  m (e Int64)
+pipeMealyBridgeKernel initSt n = do
+  let parityMachine :: MealyC m e Toggle (e Int64)
+      parityMachine = liftMealyC $ mealy $ \s inp -> case (s, inp) of
+        (T0, T0) -> 0 ~> T0
+        (T0, T1) -> 1 ~> T1
+        (T1, T0) -> 1 ~> T1
+        (T1, T1) -> 0 ~> T0
+
+  -- 1. Embed MealyC inside a Pipe with filterP + takeP + decodePipe + mealyToPipeRef
+  stRef <- newRef initSt
+  let pipe1 :: Pipe m (e Int64) (e Int64)
+      pipe1 =
+        filterP (\x -> x `lt` 8)
+          >>> takeP 5
+          >>> decodePipe (\x -> unsafeTag (x `remainder` 2))
+          >>> mealyToPipeRef stRef parityMachine
+  -- Inputs [0..n-1] for n=10 -> filter (<8): 0..7 -> rem 2: 0,1,0,1,0,1,0,1 -> take 5: 0,1,0,1,0
+  -- Starting from T0 (0): 0->(0,T0), 1->(1,T1), 0->(1,T1), 1->(0,T0), 0->(0,T0) => sum = 2, finalSt = 0
+  -- Starting from T1 (1): 0->(1,T1), 1->(0,T0), 0->(0,T0), 1->(1,T1), 0->(1,T1) => sum = 3, finalSt = 1
+  total1 <- hyloPipe pipe1 sumF (rangeS 0 n)
+  finalSt <- readRef stRef
+
+  -- 2. Convenience mealyToPipe (self-allocated Ref) over dynamic inputs (no decodePipe needed!)
+  let dynParity :: MealyC m e (e Int64) (e Int64)
+      dynParity = liftMealyC $ mealy $ \s x -> case s of
+        T0 -> x ~> T1
+        T1 -> (x * 10) ~> T0
+  -- For [0..4] (takeP 5) starting from T0: 0, 10, 2, 30, 4 => sum = 46
+  total2 <- hyloPipe (takeP 5 >>> mealyToPipe 0 dynParity) sumF (rangeS 0 n)
+
+  pure (finalSt * 10000 + total1 * 100 + total2)
+
+unit_pipe_mealy_bridge :: IO ()
+unit_pipe_mealy_bridge = do
+  tmpdir <- getEnv "TMPDIR"
+  let cfg = defaultCBuildConfig & cBuildConfigCacheDir .~ tmpdir
+  withJanusC cfg (pipeMealyBridgeKernel @JanusCMCSE @JanusCCSE) $ \fC -> do
+    -- initSt = 0 -> finalSt=0, total1=2, total2=46 => 246
+    Identity rIO0 <- pipeMealyBridgeKernel @IO @Identity 0 10
+    rC0 <- fC 0 10
+    rIO0 @?= 246
+    rC0 @?= 246
+
+    -- initSt = 1 -> finalSt=1, total1=3, total2=46 => 10346
+    Identity rIO1 <- pipeMealyBridgeKernel @IO @Identity 1 10
+    rC1 <- fC 1 10
+    rIO1 @?= 10346
+    rC1 @?= 10346

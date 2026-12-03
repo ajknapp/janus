@@ -268,6 +268,16 @@ cudaSwitchCase_ i' ((i, c) : cs) def =
     then c
     else cudaSwitchCase_ i' cs def
 
+cudaComputedGoto :: (Monad m) => Identity Int64 -> [CUDAM m (Identity Int64)] -> CUDAM m ()
+cudaComputedGoto (Identity initIdx) blocks = go (fromIntegral initIdx)
+  where
+    n = length blocks
+    go idx
+      | idx < 0 || idx >= n = pure ()
+      | otherwise = do
+          Identity nxt <- blocks !! idx
+          go (fromIntegral nxt)
+
 cudaIfThenElseM_ :: (Monad m) => Identity Bool -> CUDAM m () -> CUDAM m () -> CUDAM m ()
 cudaIfThenElseM_ (Identity p) a b = if p then a else b
 

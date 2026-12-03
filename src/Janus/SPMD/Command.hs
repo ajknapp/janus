@@ -30,6 +30,7 @@ import qualified Janus.Command.Memory as M
 import Janus.Command.Case (CmdCase (..))
 import Janus.Command.Cond (CmdCond (..), whenM_)
 import Janus.Command.Format (CmdFormat (..), CmdPutString (..), CmdString (..))
+import Janus.Command.Goto (CmdComputedGoto (..))
 import Janus.Command.IO (CmdIO (..))
 import Janus.Command.Range (CmdRange)
 import Janus.Command.Ref (Cell (..), CmdRef (..), RefCell (..))
@@ -40,7 +41,7 @@ import Janus.Expression.Bool (ExpBool (..))
 import Janus.Expression.Cast (ExpPtrCast (..))
 import Janus.Expression.Cond (ExpCond (..))
 import Janus.Expression.Eq (ExpEq (..))
-import Janus.Expression.Ord (ExpOrd)
+import Janus.Expression.Ord (ExpOrd (..))
 import Janus.Expression.SIMD
   ( CPUSIMDElem,
     CmdSIMDMem (..),
@@ -202,6 +203,35 @@ instance
           whenM_ (manyOf hitM) (runReaderT (getSPMDM act) (SPMDMask hitM))
           step (SPMDMask missM) rest
     liftSPMD (step cur cases)
+
+-- CmdComputedGoto: per-lane masked state loop over switchCase_
+instance
+  ( Monad m,
+    CmdWhile (SPMDM n m e) (SPMD n e),
+    CmdCase (SPMDM n m e) (SPMD n e),
+    CmdRef (SPMDM n m e) (SPMD n e),
+    ExpOrd (SPMD n e) Int64,
+    ExpBool (SPMD n e),
+    Num (SPMD n e Int64),
+    JanusTyped (SPMD n e) Int64,
+    JanusTyped (SPMD n e) Bool
+  ) =>
+  CmdComputedGoto (SPMDM n m e) (SPMD n e)
+  where
+  computedGoto initLabel blocks = do
+    let n = fromIntegral (length blocks)
+        inRange s = (s `ge` 0) `land` (s `lt` n)
+    stateRef <- newRef initLabel
+    whileM (inRange initLabel) $ \contRef -> do
+      curState <- readRef stateRef
+      switchCase_
+        curState
+        [ (k, act >>= writeRef stateRef)
+          | (k, act) <- zip [0 :: Int ..] blocks
+        ]
+        (writeRef stateRef (-1))
+      nxtState <- readRef stateRef
+      writeRef contRef (inRange nxtState)
 
 -- CmdMem: masked per-lane heap allocations (enables per-lane newTensor / freeTensor)
 instance

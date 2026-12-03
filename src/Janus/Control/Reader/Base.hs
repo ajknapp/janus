@@ -52,6 +52,7 @@ import GHC.Float (expm1, log1p)
 import Janus.Backend.C.Raw (JanusCMT, JanusCT (..), JanusCTyped (..), RVal (..))
 import Janus.Backend.C.CUDA.Types (CUDADejaFu (..), CUDAIO (..), CmdSync (..), JanusCUDA (..))
 import Janus.Command.Case (CmdCase (..))
+import Janus.Command.Goto (CmdComputedGoto (..))
 import Janus.Command.Cond (CmdCond (..))
 import Janus.Command.Format (CmdFormat (..), CmdPutString (..), CmdString (..))
 import Janus.Command.IO (CmdIO (..))
@@ -667,6 +668,13 @@ instance (CmdCase m e) => CmdCase (ReaderT r m) (ReaderExp r e) where
         tag
         [(k, runReaderT act env) | (k, act) <- cases]
         (runReaderT def env)
+
+instance (CmdComputedGoto m e) => CmdComputedGoto (ReaderT r m) (ReaderExp r e) where
+  computedGoto (ReaderExp initIdx) arms =
+    ReaderT $ \env ->
+      computedGoto
+        initIdx
+        [fmap getReaderExp (runReaderT arm env) | arm <- arms]
 
 instance (Monad m, CmdMem m e) => CmdMem (ReaderT r m) (ReaderExp r e) where
   malloc (ReaderExp sz) = lift (ReaderExp <$> malloc sz)

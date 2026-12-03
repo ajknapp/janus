@@ -211,9 +211,22 @@ normalizeStm = \case
   StmRange lo hi vid bodyBlk -> StmRange (normalizeExp lo) (normalizeExp hi) vid (normalizeBlock bodyBlk)
   StmSwitch tag cases defBlk ->
     StmSwitch (normalizeExp tag) [(k, normalizeBlock b) | (k, b) <- cases] (normalizeBlock defBlk)
+  StmComputedGoto initIdx arms ->
+    StmComputedGoto (normalizeExp initIdx) (map normalizeExpTree arms)
   StmCUDAAsk ti -> StmCUDAAsk ti
   StmFixCall vid mfd args ->
     StmFixCall vid mfd (runIdentity (mapHArgsM (Identity . normalizeExp) args))
+  where
+    normalizeExpTree = \case
+      ProgLinear blk retExp -> ProgLinear (normalizeBlock blk) (normalizeExp retExp)
+      ProgOptimalGang tr b2 b4 b8 b16 b32 ->
+        ProgOptimalGang
+          tr
+          (normalizeExpTree b2)
+          (normalizeExpTree b4)
+          (normalizeExpTree b8)
+          (normalizeExpTree b16)
+          (normalizeExpTree b32)
 
 --------------------------------------------------------------------------------
 -- Scope Tree & Deduplicated Merkle DAG Construction
@@ -602,6 +615,16 @@ registerItem sid idx item =
             sDef <- allocScope sid idx SKBlock
             registerBlock sDef defBlk
             addExhaustiveGroup sid (caseScopes <> [sDef])
+          StmComputedGoto initIdx arms -> do
+            registerExpAt site initIdx
+            let regArm = \case
+                  ProgLinear blk retExp -> do
+                    sArm <- allocScope sid idx SKBlock
+                    registerBlock sArm blk
+                    registerExpAt (UseSite sArm (Seq.length blk)) retExp
+                  ProgOptimalGang _ b2 b4 b8 b16 b32 ->
+                    mapM_ regArm [b2, b4, b8, b16, b32]
+            mapM_ regArm arms
           StmCUDAAsk _ -> pure ()
           StmFixCall vids _ args -> do
             registerHArgsAt site args
@@ -1017,6 +1040,32 @@ rewriteItem cs siteIdx act site@(UseSite sid idx) item =
                         (_, defBlk') = emitBlockCSE cs siteIdx act sDef defBlk
                      in (act, ItemStm (StmSwitch tag' cases' defBlk'))
                   _ -> error "Janus.CSE.Optimize: StmSwitch scope mismatch"
+          StmComputedGoto initIdx arms ->
+            let initIdx' = rewriteExp cs siteIdx act site initIdx
+                goArm scs = \case
+                  ProgLinear blk retExp ->
+                    case scs of
+                      (sArm : rest) ->
+                        let (actAfterArm, blk') = emitBlockCSE cs siteIdx act sArm blk
+                            retSite = UseSite sArm (Seq.length blk)
+                            retExp' = rewriteExp cs siteIdx actAfterArm retSite retExp
+                         in (ProgLinear blk' retExp', rest)
+                      [] -> error "Janus.CSE.Optimize: StmComputedGoto scope mismatch"
+                  ProgOptimalGang tr b2 b4 b8 b16 b32 ->
+                    let (b2', s1) = goArm scs b2
+                        (b4', s2) = goArm s1 b4
+                        (b8', s3) = goArm s2 b8
+                        (b16', s4) = goArm s3 b16
+                        (b32', s5) = goArm s4 b32
+                     in (ProgOptimalGang tr b2' b4' b8' b16' b32', s5)
+                goArms scs [] = ([], scs)
+                goArms scs (a : as) =
+                  let (a', scs1) = goArm scs a
+                      (as', scs2) = goArms scs1 as
+                   in (a' : as', scs2)
+             in case goArms blockChildren arms of
+                  (arms', []) -> (act, ItemStm (StmComputedGoto initIdx' arms'))
+                  _ -> error "Janus.CSE.Optimize: StmComputedGoto scope mismatch"
           StmCUDAAsk ti -> (act, ItemStm (StmCUDAAsk ti))
           StmFixCall vid mfd args ->
             (act, ItemStm (StmFixCall vid mfd (rewriteHArgs cs siteIdx act site args)))
@@ -1288,6 +1337,14 @@ copyPropBlock sub0 cuda0 blk =
           let cases' = [(k, thd3 (copyPropBlock sub cudaSeen b)) | (k, b) <- cases]
               (_, _, defBlk') = copyPropBlock sub cudaSeen defBlk
            in (sub, cudaSeen, out Seq.|> ItemStm (StmSwitch (substExp sub tag) cases' defBlk'))
+        StmComputedGoto initIdx arms ->
+          let cpTree = \case
+                ProgLinear armBlk retExp ->
+                  let (subArm, _, armBlk') = copyPropBlock sub cudaSeen armBlk
+                   in ProgLinear armBlk' (substExp subArm retExp)
+                ProgOptimalGang tr b2 b4 b8 b16 b32 ->
+                  ProgOptimalGang tr (cpTree b2) (cpTree b4) (cpTree b8) (cpTree b16) (cpTree b32)
+           in (sub, cudaSeen, out Seq.|> ItemStm (StmComputedGoto (substExp sub initIdx) (map cpTree arms)))
         StmCUDAAsk ti
           | cudaSeen -> (sub, True, out)
           | otherwise -> (sub, True, out Seq.|> ItemStm (StmCUDAAsk ti))
@@ -1449,6 +1506,12 @@ maxCSEVarInTree = \case
         StmRange l u _ b -> maximum [maxCSEVarInExp l, maxCSEVarInExp u, maxCSEBlk b]
         StmSwitch tag cs defB ->
           maximum (maxCSEVarInExp tag : maxCSEBlk defB : [maxCSEBlk b | (_, b) <- cs])
+        StmComputedGoto initIdx arms ->
+          let maxArm = \case
+                ProgLinear blk retExp -> max (maxCSEBlk blk) (maxCSEVarInExp retExp)
+                ProgOptimalGang _ b2 b4 b8 b16 b32 ->
+                  maximum [maxArm b2, maxArm b4, maxArm b8, maxArm b16, maxArm b32]
+           in maximum (maxCSEVarInExp initIdx : map maxArm arms)
         StmCUDAAsk _ -> -1
         StmFixCall _ _ args -> maxCSEHArgs args
       ItemWithRefPtr _ _ b -> maxCSEBlk b
@@ -1541,6 +1604,18 @@ instantiateOptTree sub baseCounter countUsed tree
             StmWhile c ref b -> StmWhile (remapExp c) (remapRef ref) (remapBlk b)
             StmRange l u vid b -> StmRange (remapExp l) (remapExp u) (remapVid vid) (remapBlk b)
             StmSwitch tag cs defB -> StmSwitch (remapExp tag) [(k, remapBlk b) | (k, b) <- cs] (remapBlk defB)
+            StmComputedGoto initIdx arms ->
+              let remapExpTree = \case
+                    ProgLinear blk retExp -> ProgLinear (remapBlk blk) (remapExp retExp)
+                    ProgOptimalGang tr b2 b4 b8 b16 b32 ->
+                      ProgOptimalGang
+                        tr
+                        (remapExpTree b2)
+                        (remapExpTree b4)
+                        (remapExpTree b8)
+                        (remapExpTree b16)
+                        (remapExpTree b32)
+               in StmComputedGoto (remapExp initIdx) (map remapExpTree arms)
             StmCUDAAsk ti -> StmCUDAAsk (mapCUDAThreadInfo remapVid ti)
             StmFixCall vids mfd args ->
               StmFixCall

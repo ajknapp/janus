@@ -146,6 +146,7 @@ import Janus.Backend.C.LinuxX86_64.SIMD.Base ()
 import Janus.Backend.C.LinuxX86_64.Types (LinuxX86_64C)
 import Janus.Backend.C.Target (TargetFeatureMap, cudaFeatureKey, x86FeatureKey)
 import Janus.Command.Case (CmdCase)
+import Janus.Command.Goto (CmdComputedGoto)
 import Janus.Command.Cond (CmdCond)
 import Janus.Command.Format (CmdString)
 import Janus.Command.Memory (CmdRefPtr, CmdStackArray)
@@ -1105,6 +1106,14 @@ data Stm (m :: K.Type -> K.Type) (e :: K.Type -> K.Type) where
     ![(Int, Block m e)] ->
     -- | Default fallback block executed when no explicit case tag matches.
     !(Block m e) ->
+    Stm m e
+  -- | Structured computed-goto dispatch ('Janus.Command.Goto.computedGoto').
+  StmComputedGoto ::
+    (CmdComputedGoto m e) =>
+    -- | Initial label index evaluated in the enclosing block.
+    !(CSEExp e Int64) ->
+    -- | Dense labeled arm program trees @[0 .. n - 1]@, each yielding the next label index.
+    ![ProgTree m e (CSEExp e Int64)] ->
     Stm m e
   -- | Snapshot the ambient CUDA thread/grid coordinates
   -- ('Control.Monad.Reader.ask') into SSA variables.

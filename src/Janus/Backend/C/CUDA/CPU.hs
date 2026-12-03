@@ -31,6 +31,7 @@ import Janus.Backend.C.CUDA.Types
 import qualified Janus.Command.Memory as M
 import Janus.Command.Case
 import Janus.Command.Cond
+import Janus.Command.Goto
 import Janus.Command.Format
 import Janus.Command.IO
 import Janus.Command.Range
@@ -211,6 +212,10 @@ $( let mkCUDACPUBackend expTy monadTy refTy baseM =
            instance CmdCase $monadTy $expTy where
              switchCase_ :: $expTy Int64 -> [(Int, $monadTy ())] -> $monadTy () -> $monadTy ()
              switchCase_ = coerce (cudaSwitchCase_ @($baseM))
+
+           instance CmdComputedGoto $monadTy $expTy where
+             computedGoto :: $expTy Int64 -> [$monadTy ($expTy Int64)] -> $monadTy ()
+             computedGoto = coerce (cudaComputedGoto @($baseM))
 
            instance CmdCond $monadTy $expTy where
              ifThenElseM_ :: $expTy Bool -> $monadTy () -> $monadTy () -> $monadTy ()
