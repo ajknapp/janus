@@ -56,9 +56,9 @@ import Janus.Examples.Common.Plot (PlotConfig (..), defaultPlotConfig, writeLine
 import Janus.Tensor
   ( Axis,
     Expr,
-    Factors,
     IxExpr (IxConst, IxOrd, IxPair),
     IxFin,
+    IxTerm,
     LogSR,
     MatrixTab,
     StandardSR,
@@ -70,11 +70,12 @@ import Janus.Tensor
     contractWith,
     emptyDimEnv,
     forIx,
+    ind,
     select,
+    sumOver,
     (!),
+    (.*),
     (.==),
-    (==>),
-    (@:),
   )
 import Janus.Tensor.AD (grad)
 import System.FilePath ((</>))
@@ -175,17 +176,16 @@ factorGraph ::
   Axis (IxFin NStates) ->
   Axis (IxFin NStates) ->
   Axis (IxFin NStates) ->
-  [Factors Double]
+  IxTerm Double
 factorGraph unaries psi01 psi12 psi23 theta012 x0 x1 x2 x3 =
-  [ sliceUnary 0 unaries @: x0,
-    sliceUnary 1 unaries @: x1,
-    sliceUnary 2 unaries @: x2,
-    sliceUnary 3 unaries @: x3,
-    psi01 @: (x0, x1),
-    psi12 @: (x1, x2),
-    psi23 @: (x2, x3),
-    theta012 @: (x0, x1, x2)
-  ]
+  ind (sliceUnary 0 unaries) x0
+    .* ind (sliceUnary 1 unaries) x1
+    .* ind (sliceUnary 2 unaries) x2
+    .* ind (sliceUnary 3 unaries) x3
+    .* ind psi01 x0 x1
+    .* ind psi12 x1 x2
+    .* ind psi23 x2 x3
+    .* ind theta012 x0 x1 x2
 
 -- | Polymorphic 8-factor hypergraph contraction over any commutative semiring:
 --
@@ -202,7 +202,8 @@ contractFactorGraph ::
   Tensor3Tab NStates NStates NStates (Expr Double) ->
   Expr Double
 contractFactorGraph unaries psi01 psi12 psi23 theta012 =
-  contractScalarWith @sr $ factorGraph unaries psi01 psi12 psi23 theta012
+  contractScalarWith @sr $
+    sumOver $ factorGraph unaries psi01 psi12 psi23 theta012
 
 -- | Open-axis factor-graph contraction leaving variable @nodeIdx@ uncontracted.
 --
@@ -219,13 +220,12 @@ contractSingleMarginal ::
   Tensor3Tab NStates NStates NStates (Expr Double) ->
   VectorTab NStates (Expr Double)
 contractSingleMarginal nodeIdx unaries psi01 psi12 psi23 theta012 =
-  contractWith @sr $ \x0 x1 x2 x3 ->
-    factorGraph unaries psi01 psi12 psi23 theta012 x0 x1 x2 x3
-      ==> case nodeIdx of
-        0 -> x0
-        1 -> x1
-        2 -> x2
-        _ -> x3
+  let fg = factorGraph unaries psi01 psi12 psi23 theta012
+   in contractWith @sr $ \x -> case nodeIdx of
+        0 -> sumOver $ \x1 x2 x3 -> fg x x1 x2 x3
+        1 -> sumOver $ \x0 x2 x3 -> fg x0 x x2 x3
+        2 -> sumOver $ \x0 x1 x3 -> fg x0 x1 x x3
+        _ -> sumOver $ \x0 x1 x2 -> fg x0 x1 x2 x
 
 -- | Stack all 4 single-variable unnormalized marginals (or max-marginals) into
 -- a single @[4, 6]@ matrix via polymorphic semiring contractions.

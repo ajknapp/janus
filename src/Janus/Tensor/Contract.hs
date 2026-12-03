@@ -3,7 +3,6 @@
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE FlexibleInstances #-}
-{-# LANGUAGE GeneralizedNewtypeDeriving #-}
 {-# LANGUAGE KindSignatures #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
@@ -11,23 +10,32 @@
 {-# LANGUAGE TypeOperators #-}
 {-# LANGUAGE UndecidableInstances #-}
 
--- | Ergonomic, strictly typed Einstein tensor contraction DSL for
--- @Janus.Tensor@ (zero string sugar, full bidirectional type inference).
+-- | Indicial Einstein tensor contraction DSL for @Janus.Tensor@, inspired by
+-- Bernardy & Jansson's /Albert/ (<https://arxiv.org/abs/2312.02664>):
 --
--- Contraction axes are bound via ordinary Haskell lambdas and indexed with
--- tuples matching 'ScalarTab', 'VectorTab', 'MatrixTab', and
--- 'Tensor3Tab'..'Tensor9Tab':
+-- * **Curried indicial indexing ('ind')**: lift any 'Tab' into a curried
+--   function of its axes (@ind core i j k@, @ind psi01 x0 x1@, @ind s@).
+-- * **Free (output) indices = outer lambdas ('contract' \/ 'contractWith')**:
+--   @contract $ \\a b c -> ...@ builds a 3D 'Tab' directly.
+-- * **Contracted (dummy) indices = local summation binders ('sumOver')**:
+--   @sumOver $ \\i j k -> ...@ binds contracted axes locally and flattens
+--   nested sums into a single optimal 'NContract' hypergraph.
+-- * **Algebraic factor product ('(.*)')**: combines indexed 'IxTerm's across
+--   any open-world 'TensorSemiring' ('StandardSR', 'LogSR', 'TropicalMaxSR',
+--   'TropicalMinSR', 'BooleanSR', and custom semirings).
 --
 -- @
 -- -- 3D Tucker reconstruction (StandardSR default):
 -- tucker core u v w =
---   contract $ \\i j k a b c ->
---     [core \@: (i, j, k), u \@: (a, i), v \@: (b, j), w \@: (c, k)] ==> (a, b, c)
+--   contract $ \\a b c ->
+--     sumOver $ \\i j k ->
+--       ind core i j k .* ind u a i .* ind v b j .* ind w c k
 --
--- -- Polymorphic semiring scalar contraction (omitting ==> defaults to IxUnit):
+-- -- Polymorphic semiring factor-graph scalar contraction:
 -- factorGraphZ \@sr u0 u1 psi01 =
---   contractScalarWith \@sr $ \\x0 x1 ->
---     [u0 \@: x0, u1 \@: x1, psi01 \@: (x0, x1)]
+--   contractScalarWith \@sr $
+--     sumOver $ \\x0 x1 ->
+--       ind u0 x0 .* ind u1 x1 .* ind psi01 x0 x1
 -- @
 --
 -- Also re-exports the contraction hypergraph model, exact DP \/ heuristic
@@ -38,21 +46,28 @@ module Janus.Tensor.Contract
     module Janus.Tensor.Contract.Plan,
     module Janus.Tensor.Contract.Recognize,
 
-    -- * Typed Contraction Axes & Tuple Indexing
+    -- * Typed Contraction Axes
     Axis (..),
-    TaggedAxis (..),
     tagAxis,
-    ToAxis (..),
+    untagAxis,
+    pairAxis,
+    splitAxis,
 
-    -- * Operand Factors & Output Specification
-    Factors (..),
-    ToFactors (..),
-    (@:),
-    ContractBody (..),
-    (==>),
+    -- * Indicial Scalar Terms & Curried Indexing
+    IxTerm (..),
+    (.*),
+    Indicial,
+    IndicialTab (..),
+    ind,
+    ind1,
+    ind2,
 
-    -- * Lambda-Bound Einstein Contractions
-    ContractFn (..),
+    -- * Local Dummy-Index Summation Binder
+    SumFn (..),
+    sumOver,
+
+    -- * Free Output-Index Contraction Entry Points
+    OutFn (..),
     contract,
     contractWith,
     contractScalar,
@@ -63,21 +78,12 @@ module Janus.Tensor.Contract
     contract2,
     contract3,
     contract4,
-
-    -- * Dynamic-Arity Monadic Escape Hatch
-    ContractBuilder,
-    freshAxis,
-    addFactors,
-    buildContract,
-    buildContractWith,
-    buildContractNodeWith,
   )
 where
 
 import Control.Monad.State.Strict (State, gets, modify', runState)
 import qualified Data.Kind as K
 import qualified Data.Map.Strict as Map
-import GHC.TypeLits (KnownSymbol, Symbol)
 import Janus.Tensor.Algebra
   ( StandardSR,
     TensorScalar,
@@ -107,7 +113,7 @@ import Janus.Tensor.Index
   )
 
 --------------------------------------------------------------------------------
--- 1. Typed Contraction Axes & Tuple Indexing
+-- 1. Typed Contraction Axes & Internal Hypergraph Builder State
 --------------------------------------------------------------------------------
 
 -- | Typed handle to a contraction axis (or composite axis) of shape @i@.
@@ -116,201 +122,23 @@ newtype Axis (i :: IxKind) = Axis
   }
   deriving stock (Eq, Ord, Show)
 
--- | Wrap an axis expression with a phantom 'IxTagged' label @s@.
-newtype TaggedAxis (s :: Symbol) ax = TaggedAxis ax
+-- | Tag an axis with a phantom 'IxTagged' symbol @s@.
+tagAxis :: forall s i. Axis i -> Axis (IxTagged s i)
+tagAxis (Axis ls) = Axis ls
 
--- | Tag a contraction axis expression with a type-level symbol @s@ so it can
--- match an 'IxTagged' tensor dimension.
-tagAxis :: forall s ax. ax -> TaggedAxis s ax
-tagAxis = TaggedAxis
+-- | Strip a phantom 'IxTagged' symbol from an axis.
+untagAxis :: Axis (IxTagged s i) -> Axis i
+untagAxis (Axis ls) = Axis ls
 
--- | Class of axis expressions convertible to a flat list of hypergraph vertex
--- labels matching a tensor's 'IxKind'.
---
--- Supports @()@ ('IxUnit'), single 'Axis', 'TaggedAxis', and right-nested
--- tuples up to 9 elements (matching 'MatrixTab' through 'Tensor9Tab' and
--- 'DimsToIx'); 2-tuples are recursive so arbitrary nesting and rank > 9 work
--- out of the box.
-class ToAxis ax where
-  type AxisIx ax :: IxKind
-  toAxisLabels :: ax -> [Int]
+-- | Combine two axes into a composite 'IxProd' axis.
+pairAxis :: Axis i -> Axis j -> Axis (IxProd i j)
+pairAxis (Axis a) (Axis b) = Axis (a <> b)
 
-instance ToAxis () where
-  type AxisIx () = IxUnit
-  toAxisLabels () = []
-
-instance ToAxis (Axis i) where
-  type AxisIx (Axis i) = i
-  toAxisLabels = axisLabels
-
-instance (KnownSymbol s, ToAxis ax) => ToAxis (TaggedAxis s ax) where
-  type AxisIx (TaggedAxis s ax) = IxTagged s (AxisIx ax)
-  toAxisLabels (TaggedAxis ax) = toAxisLabels ax
-
-instance (ToAxis a, ToAxis b) => ToAxis (a, b) where
-  type AxisIx (a, b) = IxProd (AxisIx a) (AxisIx b)
-  toAxisLabels (a, b) = toAxisLabels a <> toAxisLabels b
-
-instance (ToAxis a, ToAxis b, ToAxis c) => ToAxis (a, b, c) where
-  type AxisIx (a, b, c) = IxProd (AxisIx a) (IxProd (AxisIx b) (AxisIx c))
-  toAxisLabels (a, b, c) = toAxisLabels a <> toAxisLabels b <> toAxisLabels c
-
-instance (ToAxis a, ToAxis b, ToAxis c, ToAxis d) => ToAxis (a, b, c, d) where
-  type
-    AxisIx (a, b, c, d) =
-      IxProd (AxisIx a) (IxProd (AxisIx b) (IxProd (AxisIx c) (AxisIx d)))
-  toAxisLabels (a, b, c, d) =
-    toAxisLabels a <> toAxisLabels b <> toAxisLabels c <> toAxisLabels d
-
-instance (ToAxis a, ToAxis b, ToAxis c, ToAxis d, ToAxis e) => ToAxis (a, b, c, d, e) where
-  type
-    AxisIx (a, b, c, d, e) =
-      IxProd (AxisIx a) (IxProd (AxisIx b) (IxProd (AxisIx c) (IxProd (AxisIx d) (AxisIx e))))
-  toAxisLabels (a, b, c, d, e) =
-    toAxisLabels a
-      <> toAxisLabels b
-      <> toAxisLabels c
-      <> toAxisLabels d
-      <> toAxisLabels e
-
-instance (ToAxis a, ToAxis b, ToAxis c, ToAxis d, ToAxis e, ToAxis f) => ToAxis (a, b, c, d, e, f) where
-  type
-    AxisIx (a, b, c, d, e, f) =
-      IxProd (AxisIx a) (IxProd (AxisIx b) (IxProd (AxisIx c) (IxProd (AxisIx d) (IxProd (AxisIx e) (AxisIx f)))))
-  toAxisLabels (a, b, c, d, e, f) =
-    toAxisLabels a
-      <> toAxisLabels b
-      <> toAxisLabels c
-      <> toAxisLabels d
-      <> toAxisLabels e
-      <> toAxisLabels f
-
-instance (ToAxis a, ToAxis b, ToAxis c, ToAxis d, ToAxis e, ToAxis f, ToAxis g) => ToAxis (a, b, c, d, e, f, g) where
-  type
-    AxisIx (a, b, c, d, e, f, g) =
-      IxProd
-        (AxisIx a)
-        (IxProd (AxisIx b) (IxProd (AxisIx c) (IxProd (AxisIx d) (IxProd (AxisIx e) (IxProd (AxisIx f) (AxisIx g))))))
-  toAxisLabels (a, b, c, d, e, f, g) =
-    toAxisLabels a
-      <> toAxisLabels b
-      <> toAxisLabels c
-      <> toAxisLabels d
-      <> toAxisLabels e
-      <> toAxisLabels f
-      <> toAxisLabels g
-
-instance
-  (ToAxis a, ToAxis b, ToAxis c, ToAxis d, ToAxis e, ToAxis f, ToAxis g, ToAxis h) =>
-  ToAxis (a, b, c, d, e, f, g, h)
-  where
-  type
-    AxisIx (a, b, c, d, e, f, g, h) =
-      IxProd
-        (AxisIx a)
-        ( IxProd
-            (AxisIx b)
-            (IxProd (AxisIx c) (IxProd (AxisIx d) (IxProd (AxisIx e) (IxProd (AxisIx f) (IxProd (AxisIx g) (AxisIx h))))))
-        )
-  toAxisLabels (a, b, c, d, e, f, g, h) =
-    toAxisLabels a
-      <> toAxisLabels b
-      <> toAxisLabels c
-      <> toAxisLabels d
-      <> toAxisLabels e
-      <> toAxisLabels f
-      <> toAxisLabels g
-      <> toAxisLabels h
-
-instance
-  (ToAxis a, ToAxis b, ToAxis c, ToAxis d, ToAxis e, ToAxis f, ToAxis g, ToAxis h, ToAxis k) =>
-  ToAxis (a, b, c, d, e, f, g, h, k)
-  where
-  type
-    AxisIx (a, b, c, d, e, f, g, h, k) =
-      IxProd
-        (AxisIx a)
-        ( IxProd
-            (AxisIx b)
-            ( IxProd
-                (AxisIx c)
-                (IxProd (AxisIx d) (IxProd (AxisIx e) (IxProd (AxisIx f) (IxProd (AxisIx g) (IxProd (AxisIx h) (AxisIx k))))))
-            )
-        )
-  toAxisLabels (a, b, c, d, e, f, g, h, k) =
-    toAxisLabels a
-      <> toAxisLabels b
-      <> toAxisLabels c
-      <> toAxisLabels d
-      <> toAxisLabels e
-      <> toAxisLabels f
-      <> toAxisLabels g
-      <> toAxisLabels h
-      <> toAxisLabels k
-
---------------------------------------------------------------------------------
--- 2. Operand Factors & Output Specification
---------------------------------------------------------------------------------
-
--- | One or more indexed tensor operands in an Einstein contraction hypergraph.
--- Composes via 'Semigroup' ('<>') or plain Haskell lists via 'ToFactors'.
-newtype Factors (a :: K.Type) = Factors
-  { unFactors :: Int -> [ContractOperand a]
-  }
-
-instance Semigroup (Factors a) where
-  Factors f <> Factors g = Factors (\lvl -> f lvl <> g lvl)
-
-instance Monoid (Factors a) where
-  mempty = Factors (const [])
-
--- | Class allowing both @Factors a@ (including single operands and @<>@
--- products) and @[Factors a]@ lists to be passed directly to '(==>)',
--- 'contract', 'contractWith', and 'addFactors'.
-class ToFactors fs where
-  type FactorsElem fs :: K.Type
-  toFactors :: fs -> Factors (FactorsElem fs)
-
-instance ToFactors (Factors a) where
-  type FactorsElem (Factors a) = a
-  toFactors = id
-
-instance ToFactors [Factors a] where
-  type FactorsElem [Factors a] = a
-  toFactors = mconcat
-
-infixl 9 @:
-
--- | Index a tensor operand with typed contraction axes, e.g. @a \@: (i, k)@.
-(@:) ::
-  (TensorScalar a, ToAxis ax, AxisIx ax ~ i) =>
-  Tab i (Expr a) ->
-  ax ->
-  Factors a
-tab @: ax =
-  let ls = toAxisLabels ax
-   in Factors $ \lvl -> [ContractOperand (unTNode (materialize tab) lvl) ls]
-
--- | Completed contraction body pairing operand factors with output axis labels.
-data ContractBody (i :: IxKind) (a :: K.Type) = ContractBody
-  { cbOutLabels :: ![Int],
-    cbFactors :: !(Factors a)
-  }
-
-infix 1 ==>
-
--- | Specify the output axes of a contraction in Einstein left-to-right order,
--- e.g. @[a \@: (i, k), b \@: (k, j)] ==> (i, j)@.
-(==>) ::
-  (ToFactors fs, ToAxis out) =>
-  fs ->
-  out ->
-  ContractBody (AxisIx out) (FactorsElem fs)
-fs ==> out = ContractBody (toAxisLabels out) (toFactors fs)
-
---------------------------------------------------------------------------------
--- 3. Lambda-Bound Einstein Contractions (`ContractFn`)
---------------------------------------------------------------------------------
+-- | Split a composite 'IxProd' axis into its left and right components.
+splitAxis :: forall i j. (IxSet i) => Axis (IxProd i j) -> (Axis i, Axis j)
+splitAxis (Axis ls) =
+  let n = length (sixFlatDims (six @i))
+   in (Axis (take n ls), Axis (drop n ls))
 
 data CBState a = CBState
   { cbNextId :: !Int,
@@ -328,97 +156,204 @@ allocAxis = do
   modify' (\st -> st {cbNextId = start + length dims, cbVerts = Map.union newVerts (cbVerts st)})
   pure (Axis ids)
 
-appendFactors :: Factors a -> State (CBState a) ()
-appendFactors (Factors mkOps) = do
+emitOperand :: (TensorScalar a) => Tab i (Expr a) -> [Int] -> IxTerm a
+emitOperand tab ls = IxTerm $ do
   lvl <- gets cbLevel
-  let ops = mkOps lvl
-  modify' (\st -> st {cbRevOperands = reverse ops <> cbRevOperands st})
+  let op = ContractOperand (unTNode (materialize tab) lvl) ls
+  modify' (\st -> st {cbRevOperands = op : cbRevOperands st})
 
--- | Curried contraction-specification functions taking any number of
--- lambda-bound 'Axis' arguments and returning either a 'ContractBody'
--- (via '(==>)') or scalar 'Factors' \/ @['Factors' a]@ (defaulting output
--- shape to 'IxUnit').
-class ContractFn (f :: K.Type) where
-  type ContractOut f :: IxKind
-  type ContractElem f :: K.Type
-  evalContractFn :: f -> State (CBState (ContractElem f)) [Int]
+--------------------------------------------------------------------------------
+-- 2. Indicial Scalar Terms & Curried Indexing
+--------------------------------------------------------------------------------
 
-instance (arg ~ Axis j, IxSet j, ContractFn r) => ContractFn (arg -> r) where
-  type ContractOut (arg -> r) = ContractOut r
-  type ContractElem (arg -> r) = ContractElem r
-  evalContractFn f = allocAxis @j >>= evalContractFn . f
+-- | An indexed scalar term inside an Einstein contraction hypergraph.
+-- Combines via semiring tensor multiplication '(.*)' (or 'Semigroup' '<>')
+-- and supports nested 'sumOver' contractions that flatten automatically into
+-- a single optimal 'NContract' hypergraph.
+newtype IxTerm (a :: K.Type) = IxTerm
+  { evalIxTerm :: State (CBState a) ()
+  }
 
-instance ContractFn (ContractBody i a) where
-  type ContractOut (ContractBody i a) = i
-  type ContractElem (ContractBody i a) = a
-  evalContractFn (ContractBody outLs fs) = appendFactors fs >> pure outLs
+instance Semigroup (IxTerm a) where
+  IxTerm m1 <> IxTerm m2 = IxTerm (m1 >> m2)
 
-instance ContractFn (Factors a) where
-  type ContractOut (Factors a) = IxUnit
-  type ContractElem (Factors a) = a
-  evalContractFn fs = appendFactors fs >> pure []
+instance Monoid (IxTerm a) where
+  mempty = IxTerm (pure ())
 
-instance ContractFn [Factors a] where
-  type ContractOut [Factors a] = IxUnit
-  type ContractElem [Factors a] = a
-  evalContractFn fs = evalContractFn (mconcat fs)
+infixl 7 .*
+
+-- | Semiring tensor product of two indexed terms (works across all
+-- 'TensorSemiring' instances including 'StandardSR', 'LogSR',
+-- 'TropicalMaxSR', 'TropicalMinSR', 'BooleanSR', and custom semirings).
+(.*) :: IxTerm a -> IxTerm a -> IxTerm a
+(.*) = (<>)
+
+-- | Curried indicial function type corresponding to an index shape @i@:
+-- flattens both right- and left-nested 'IxProd' trees into curried 'Axis'
+-- arguments of arbitrary rank.
+type family Indicial (i :: IxKind) (r :: K.Type) :: K.Type where
+  Indicial IxUnit r = r
+  Indicial (IxDim d) r = Axis (IxDim d) -> r
+  Indicial (IxSum i j) r = Axis (IxSum i j) -> r
+  Indicial (IxTagged s i) r = Axis (IxTagged s i) -> r
+  Indicial (IxProd i j) r = Indicial i (Indicial j r)
+
+-- | Reifies curried indicial application for any concrete 'IxKind' shape @i@.
+class IndicialTab (i :: IxKind) where
+  indicialApply :: ([Int] -> r) -> Indicial i r
+
+instance IndicialTab IxUnit where
+  indicialApply k = k []
+
+instance IndicialTab (IxDim d) where
+  indicialApply k ax = k (axisLabels ax)
+
+instance IndicialTab (IxSum i j) where
+  indicialApply k ax = k (axisLabels ax)
+
+instance IndicialTab (IxTagged s i) where
+  indicialApply k ax = k (axisLabels ax)
+
+instance (IndicialTab i, IndicialTab j) => IndicialTab (IxProd i j) where
+  indicialApply k = indicialApply @i (\ls1 -> indicialApply @j (\ls2 -> k (ls1 <> ls2)))
+
+-- | Lift a 'Tab' into curried indicial form:
+--
+-- * @ScalarTab@ -> @IxTerm a@ (0 args: @ind s@)
+-- * @VectorTab@ -> @Axis i -> IxTerm a@ (1 arg: @ind v i@)
+-- * @MatrixTab@ -> @Axis i -> Axis j -> IxTerm a@ (2 args: @ind m i j@)
+-- * @Tensor3Tab@ -> @Axis i -> Axis j -> Axis k -> IxTerm a@ (3 args: @ind t i j k@)
+-- * Works for arbitrary rank and both right- and left-nested 'IxProd' shapes.
+ind :: forall i a. (TensorScalar a, IndicialTab i) => Tab i (Expr a) -> Indicial i (IxTerm a)
+ind tab = indicialApply @i (emitOperand tab)
+
+-- | Index a 'Tab' with a single (possibly polymorphic or composite 'IxProd') 'Axis'.
+ind1 :: (TensorScalar a) => Tab i (Expr a) -> Axis i -> IxTerm a
+ind1 tab ax = emitOperand tab (axisLabels ax)
+
+-- | Index a 2-factor product @Tab (IxProd i j)@ with two polymorphic 'Axis' arguments.
+ind2 :: (TensorScalar a) => Tab (IxProd i j) (Expr a) -> Axis i -> Axis j -> IxTerm a
+ind2 tab ax1 ax2 = emitOperand tab (axisLabels ax1 <> axisLabels ax2)
+
+--------------------------------------------------------------------------------
+-- 3. Local Dummy-Index Summation Binder (`SumFn`, `sumOver`)
+--------------------------------------------------------------------------------
+
+-- | Curried functions binding any number of contracted (dummy) 'Axis'
+-- variables over an 'IxTerm'.
+class SumFn (f :: K.Type) where
+  type SumElem f :: K.Type
+  evalSumFn :: f -> State (CBState (SumElem f)) ()
+
+instance SumFn (IxTerm a) where
+  type SumElem (IxTerm a) = a
+  evalSumFn = evalIxTerm
+
+instance (arg ~ Axis j, IxSet j, SumFn r) => SumFn (arg -> r) where
+  type SumElem (arg -> r) = SumElem r
+  evalSumFn f = allocAxis @j >>= evalSumFn . f
+
+-- | Bind one or more dummy (contracted) indices over a semiring product of
+-- indexed tensors, e.g. @sumOver $ \\i j k -> ind g i j k .* ind u a i ...@.
+-- May be nested arbitrarily (e.g. for recursive runtime-length chains);
+-- all nested sums flatten into a single optimal 'NContract' hypergraph.
+sumOver :: (SumFn f) => f -> IxTerm (SumElem f)
+sumOver = IxTerm . evalSumFn
+
+--------------------------------------------------------------------------------
+-- 4. Free Output-Index Contraction Entry Points (`OutFn`)
+--------------------------------------------------------------------------------
+
+-- | Extract the 'IxKind' carried by an 'Axis' argument type.
+type family AxisOf (arg :: K.Type) :: IxKind where
+  AxisOf (Axis i) = i
+
+-- | Curried functions binding 0 or more free (output) 'Axis' variables and
+-- returning an 'IxTerm'. Multi-argument lambdas build right-nested 'IxProd'
+-- shapes matching 'ScalarTab', 'VectorTab', 'MatrixTab', 'Tensor3Tab'..
+-- 'Tensor9Tab', and 'DimsToIx'.
+class OutFn (f :: K.Type) where
+  type OutIx f :: IxKind
+  type OutElem f :: K.Type
+  evalOutFn :: f -> State (CBState (OutElem f)) [Int]
+
+instance OutFn (IxTerm a) where
+  type OutIx (IxTerm a) = IxUnit
+  type OutElem (IxTerm a) = a
+  evalOutFn t = evalIxTerm t >> pure []
+
+instance (arg ~ Axis j, IxSet j) => OutFn (arg -> IxTerm a) where
+  type OutIx (arg -> IxTerm a) = AxisOf arg
+  type OutElem (arg -> IxTerm a) = a
+  evalOutFn f = do
+    ax <- allocAxis @j
+    evalIxTerm (f ax)
+    pure (axisLabels ax)
+
+instance (arg ~ Axis j, IxSet j, OutFn (arg2 -> rest)) => OutFn (arg -> arg2 -> rest) where
+  type OutIx (arg -> arg2 -> rest) = IxProd (AxisOf arg) (OutIx (arg2 -> rest))
+  type OutElem (arg -> arg2 -> rest) = OutElem (arg2 -> rest)
+  evalOutFn f = do
+    ax <- allocAxis @j
+    restLs <- evalOutFn (f ax)
+    pure (axisLabels ax <> restLs)
 
 -- | Build an unplanned N-ary 'NContract' IR node over any open-world
 -- 'TensorSemiring' @sr@.
 contractNodeWith ::
   forall sr f.
-  (ContractFn f, IxSet (ContractOut f), TensorSemiring sr (ContractElem f)) =>
+  (OutFn f, IxSet (OutIx f), TensorSemiring sr (OutElem f)) =>
   f ->
-  TNode (ContractOut f) (ContractElem f)
+  TNode (OutIx f) (OutElem f)
 contractNodeWith fn = TNode $ \lvl ->
   let initSt = CBState {cbNextId = 0, cbVerts = Map.empty, cbRevOperands = [], cbLevel = lvl}
-      (outLabels, finalSt) = runState (evalContractFn fn) initSt
+      (outLabels, finalSt) = runState (evalOutFn fn) initSt
       spec =
         ContractSpec
-          { csOutShape = six @(ContractOut f),
+          { csOutShape = six @(OutIx f),
             csOutLabels = outLabels,
             csVertices = cbVerts finalSt,
             csOperands = reverse (cbRevOperands finalSt)
           }
-   in mkContract (someSemiring @sr @(ContractElem f)) spec
+   in mkContract (someSemiring @sr @(OutElem f)) spec
 
 -- | Build an N-ary Einstein tensor contraction over any open-world
 -- 'TensorSemiring' @sr@ via visible type application (e.g. @contractWith \@LogSR@).
 contractWith ::
   forall sr f.
-  (ContractFn f, IxSet (ContractOut f), TensorSemiring sr (ContractElem f)) =>
+  (OutFn f, IxSet (OutIx f), TensorSemiring sr (OutElem f)) =>
   f ->
-  Tab (ContractOut f) (Expr (ContractElem f))
+  Tab (OutIx f) (Expr (OutElem f))
 contractWith = fromNode . contractNodeWith @sr
 
 -- | Build an N-ary Einstein tensor contraction over 'StandardSR' @(+, *)@.
 contract ::
   forall f.
-  (ContractFn f, IxSet (ContractOut f), TensorSemiring StandardSR (ContractElem f)) =>
+  (OutFn f, IxSet (OutIx f), TensorSemiring StandardSR (OutElem f)) =>
   f ->
-  Tab (ContractOut f) (Expr (ContractElem f))
+  Tab (OutIx f) (Expr (OutElem f))
 contract = contractWith @StandardSR
 
 -- | Build a scalar-valued N-ary Einstein contraction returning @Expr a@
 -- directly over any open-world 'TensorSemiring' @sr@.
 contractScalarWith ::
-  forall sr f.
-  (ContractFn f, ContractOut f ~ IxUnit, TensorSemiring sr (ContractElem f)) =>
-  f ->
-  Expr (ContractElem f)
-contractScalarWith fn = tabIndex (contractWith @sr fn) (RIxConst 0 SIxUnit)
+  forall sr a.
+  (TensorSemiring sr a) =>
+  IxTerm a ->
+  Expr a
+contractScalarWith term = tabIndex (contractWith @sr term) (RIxConst 0 SIxUnit)
 
 -- | Build a scalar-valued N-ary Einstein contraction returning @Expr a@
 -- directly over 'StandardSR' @(+, *)@.
 contractScalar ::
-  forall f.
-  (ContractFn f, ContractOut f ~ IxUnit, TensorSemiring StandardSR (ContractElem f)) =>
-  f ->
-  Expr (ContractElem f)
+  forall a.
+  (TensorSemiring StandardSR a) =>
+  IxTerm a ->
+  Expr a
 contractScalar = contractScalarWith @StandardSR
 
 --------------------------------------------------------------------------------
--- 4. Matrix-Chain Convenience Combinators
+-- 5. Matrix-Chain Convenience Combinators
 --------------------------------------------------------------------------------
 
 -- | 2-way semiring matrix contraction @(i, j) × (j, k) -> (i, k)@.
@@ -428,7 +363,7 @@ contract2 ::
   Tab (IxProd i j) (Expr a) ->
   Tab (IxProd j k) (Expr a) ->
   Tab (IxProd i k) (Expr a)
-contract2 a b = contractWith @sr $ \i j k -> [a @: (i, j), b @: (j, k)] ==> (i, k)
+contract2 a b = contractWith @sr $ \i k -> sumOver $ \j -> ind2 a i j .* ind2 b j k
 
 -- | 3-way semiring matrix-chain contraction @(i, j) × (j, k) × (k, l) -> (i, l)@.
 contract3 ::
@@ -439,8 +374,9 @@ contract3 ::
   Tab (IxProd k l) (Expr a) ->
   Tab (IxProd i l) (Expr a)
 contract3 a b c =
-  contractWith @sr $ \i j k l ->
-    [a @: (i, j), b @: (j, k), c @: (k, l)] ==> (i, l)
+  contractWith @sr $ \i l ->
+    sumOver $ \j k ->
+      ind2 a i j .* ind2 b j k .* ind2 c k l
 
 -- | 4-way semiring matrix-chain contraction @(i, j) × (j, k) × (k, l) × (l, m) -> (i, m)@.
 contract4 ::
@@ -452,59 +388,6 @@ contract4 ::
   Tab (IxProd l m) (Expr a) ->
   Tab (IxProd i m) (Expr a)
 contract4 a b c d =
-  contractWith @sr $ \i j k l m ->
-    [a @: (i, j), b @: (j, k), c @: (k, l), d @: (l, m)] ==> (i, m)
-
---------------------------------------------------------------------------------
--- 5. Dynamic-Arity Monadic Escape Hatch (`ContractBuilder`)
---------------------------------------------------------------------------------
-
--- | Monadic contraction builder for hypergraphs whose number of axes is only
--- known at runtime (e.g. contracting an arbitrary-length list of tensors via
--- 'Control.Monad.replicateM' and 'freshAxis').
-newtype ContractBuilder (a :: K.Type) r = ContractBuilder {unCB :: State (CBState a) r}
-  deriving newtype (Functor, Applicative, Monad)
-
--- | Allocate a fresh typed contraction axis inside 'ContractBuilder'.
-freshAxis :: forall i a. (IxSet i) => ContractBuilder a (Axis i)
-freshAxis = ContractBuilder (allocAxis @i)
-
--- | Add one or more indexed tensor factors inside 'ContractBuilder'.
-addFactors :: (ToFactors fs) => fs -> ContractBuilder (FactorsElem fs) ()
-addFactors = ContractBuilder . appendFactors . toFactors
-
--- | Lower a 'ContractBuilder' action returning any 'ToAxis' output into a
--- 'TNode' over any open-world 'TensorSemiring' @sr@.
-buildContractNodeWith ::
-  forall sr out a.
-  (ToAxis out, IxSet (AxisIx out), TensorSemiring sr a) =>
-  ContractBuilder a out ->
-  TNode (AxisIx out) a
-buildContractNodeWith builder = TNode $ \lvl ->
-  let initSt = CBState {cbNextId = 0, cbVerts = Map.empty, cbRevOperands = [], cbLevel = lvl}
-      (outAxes, finalSt) = runState (unCB builder) initSt
-      spec =
-        ContractSpec
-          { csOutShape = six @(AxisIx out),
-            csOutLabels = toAxisLabels outAxes,
-            csVertices = cbVerts finalSt,
-            csOperands = reverse (cbRevOperands finalSt)
-          }
-   in mkContract (someSemiring @sr @a) spec
-
--- | Build an N-ary contraction from a 'ContractBuilder' over any open-world
--- 'TensorSemiring' @sr@.
-buildContractWith ::
-  forall sr out a.
-  (ToAxis out, IxSet (AxisIx out), TensorSemiring sr a) =>
-  ContractBuilder a out ->
-  Tab (AxisIx out) (Expr a)
-buildContractWith = fromNode . buildContractNodeWith @sr
-
--- | Build an N-ary contraction from a 'ContractBuilder' over 'StandardSR'.
-buildContract ::
-  forall out a.
-  (ToAxis out, IxSet (AxisIx out), TensorSemiring StandardSR a) =>
-  ContractBuilder a out ->
-  Tab (AxisIx out) (Expr a)
-buildContract = buildContractWith @StandardSR
+  contractWith @sr $ \i m ->
+    sumOver $ \j k l ->
+      ind2 a i j .* ind2 b j k .* ind2 c k l .* ind2 d l m

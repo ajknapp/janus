@@ -75,13 +75,14 @@ import Janus.Tensor
     evalTreeMetrics,
     flopCostModel,
     fromContractSpec,
+    ind,
     matmulT,
     planContraction,
     sumIx,
+    sumOver,
     treePretty,
     (!),
-    (==>),
-    (@:),
+    (.*),
   )
 import Janus.Tensor.AD (grad)
 import System.FilePath ((</>))
@@ -173,8 +174,9 @@ tuckerReconstruct ::
   MatrixTab 6 6 (Expr Double) ->
   Tensor3Tab 8 7 6 (Expr Double)
 tuckerReconstruct core u v w =
-  contract $ \i j k a b c ->
-    [core @: (i, j, k), u @: (a, i), v @: (b, j), w @: (c, k)] ==> (a, b, c)
+  contract $ \a b c ->
+    sumOver $ \i j k ->
+      ind core i j k .* ind u a i .* ind v b j .* ind w c k
 
 -- | Reverse-mode AD gradient of @0.5 * ||T||_F^2@ w.r.t. the Tucker core @G@.
 tuckerLossGradCore ::
@@ -207,8 +209,9 @@ contractSpinChain ::
   VectorTab 4 (Expr Double) ->
   Expr Double
 contractSpinChain bLeft t01 t12 t23 bRight =
-  contractScalarWith @sr $ \s0 s1 s2 s3 ->
-    [bLeft @: s0, t01 @: (s0, s1), t12 @: (s1, s2), t23 @: (s2, s3), bRight @: s3]
+  contractScalarWith @sr $
+    sumOver $ \s0 s1 s2 s3 ->
+      ind bLeft s0 .* ind t01 s0 s1 .* ind t12 s1 s2 .* ind t23 s2 s3 .* ind bRight s3
 
 sampleVec :: Word64 -> Int -> (VS.Vector Double, Word64)
 sampleVec seed n =

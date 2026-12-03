@@ -12,7 +12,6 @@ module Test.Janus.Tensor.Contract
 where
 
 import Control.Exception (bracket)
-import Control.Monad (replicateM, zipWithM_)
 import Data.Functor.Identity (Identity (..))
 import Data.Int (Int64)
 import qualified Data.IntMap.Strict as IM
@@ -57,7 +56,7 @@ test_tensor_contract =
       testCase "planHeuristic scales cleanly to 20-operand networks and beats left-to-right order" checkHeuristic20,
       testCase "recognizeContractions lifts Dex forIx/sumIx and LogAddExpOp into NContract" checkRecognize,
       testCase "open-world custom TensorSemiring works with contract3" checkCustomSemiring,
-      testCase "ergonomic contraction DSL (lambdas, tuples, Semigroup, scalars, tags, dynamic dims, ContractBuilder)" checkContractDSL,
+      testCase "indicial contraction DSL (ind, sumOver, .*, transpose, diag, trace, nested sumOver, tags, dynamic dims, recursive chain)" checkContractDSL,
       testCase "Janus.Tensor.Bench top-K benchmarking, CSV output, persistence, and runProduction" checkBenchTopK
     ]
 
@@ -278,8 +277,9 @@ checkContractDSL = do
         MatrixTab 2 2 (Expr Double) ->
         Tensor3Tab 4 3 2 (Expr Double)
       tuckerFn core u v w =
-        contract $ \i j k a b c ->
-          [core @: (i, j, k), u @: (a, i), v @: (b, j), w @: (c, k)] ==> (a, b, c)
+        contract $ \a b c ->
+          sumOver $ \i j k ->
+            ind core i j k .* ind u a i .* ind v b j .* ind w c k
       tuckerRef ::
         Tensor3Tab 2 3 2 (Expr Double) ->
         MatrixTab 4 2 (Expr Double) ->
@@ -300,65 +300,85 @@ checkContractDSL = do
   tRef <- runTensorIO cfg emptyDimEnv tuckerRef gV uV vV wV
   assertVecApprox "Tucker 3D contract" 1e-11 tRef tOut
 
-  -- 2) Scalar contractions: bare trace, Semigroup (<>), list [...], composite Axis (IxProd i j)
-  let traceFn :: MatrixTab 3 3 (Expr Double) -> Expr Double
-      traceFn m = contractScalar $ \i -> m @: (i, i)
-      dotSemi :: VectorTab 4 (Expr Double) -> VectorTab 4 (Expr Double) -> Expr Double
-      dotSemi x y = contractScalar $ \i -> x @: i <> y @: i
-      dotList :: VectorTab 4 (Expr Double) -> VectorTab 4 (Expr Double) -> Expr Double
-      dotList x y = contractScalar $ \i -> [x @: i, y @: i]
+  -- 2) Single-operand unannotated transpose, diagonal, trace, dot, composite ind1 Frobenius
+  let transposeFn :: MatrixTab 2 3 (Expr Double) -> MatrixTab 3 2 (Expr Double)
+      transposeFn m = contract $ \j i -> ind m i j
+      diagFn :: MatrixTab 3 3 (Expr Double) -> VectorTab 3 (Expr Double)
+      diagFn m = contract $ \i -> ind m i i
+      traceFn :: MatrixTab 3 3 (Expr Double) -> Expr Double
+      traceFn m = contractScalar $ sumOver $ \i -> ind m i i
+      dotFn :: VectorTab 4 (Expr Double) -> VectorTab 4 (Expr Double) -> Expr Double
+      dotFn x y = contractScalar $ sumOver $ \i -> ind x i .* ind y i
       frobComposite :: MatrixTab 2 3 (Expr Double) -> MatrixTab 2 3 (Expr Double) -> Expr Double
-      frobComposite a b = contractScalar $ \ij -> a @: ij <> b @: ij
+      frobComposite a b = contractScalar $ sumOver $ \ij -> ind1 a ij .* ind1 b ij
       m3 = VS.fromList [1, 2, 3, 4, 5, 6, 7, 8, 9 :: Double]
       x4 = VS.fromList [1, 2, 3, 4 :: Double]
       y4 = VS.fromList [5, 6, 7, 8 :: Double]
       m23a = VS.fromList [1, 2, 3, 4, 5, 6 :: Double]
       m23b = VS.fromList [6, 5, 4, 3, 2, 1 :: Double]
+  trpOut <- runTensorIO cfg emptyDimEnv transposeFn m23a
+  assertVecApprox "indicial transpose" 1e-12 (VS.fromList [1, 4, 2, 5, 3, 6]) trpOut
+  dgOut <- runTensorIO cfg emptyDimEnv diagFn m3
+  assertVecApprox "indicial diagonal" 1e-12 (VS.fromList [1, 5, 9]) dgOut
   trVal <- runTensorIO cfg emptyDimEnv traceFn m3
-  assertApprox "trace scalar" 1e-12 15.0 trVal
-  dSemi <- runTensorIO cfg emptyDimEnv dotSemi x4 y4
-  dList <- runTensorIO cfg emptyDimEnv dotList x4 y4
-  assertApprox "Semigroup dot" 1e-12 70.0 dSemi
-  assertApprox "List dot" 1e-12 70.0 dList
+  assertApprox "indicial trace scalar" 1e-12 15.0 trVal
+  dVal <- runTensorIO cfg emptyDimEnv dotFn x4 y4
+  assertApprox "indicial dot" 1e-12 70.0 dVal
   fVal <- runTensorIO cfg emptyDimEnv frobComposite m23a m23b
-  assertApprox "composite Axis Frobenius" 1e-12 56.0 fVal
+  assertApprox "composite ind1 Frobenius" 1e-12 56.0 fVal
 
-  -- 3) 0D scalar operand, 4D tuple, nested pair ((a, b), c), and IxTagged via tagAxis
+  -- 3) Nested sumOver flattens automatically into a single NContract hypergraph
+  let nestedSum ::
+        VectorTab 3 (Expr Double) ->
+        MatrixTab 3 3 (Expr Double) ->
+        VectorTab 3 (Expr Double) ->
+        ScalarTab (Expr Double)
+      nestedSum u psi v =
+        contract $
+          sumOver $ \i ->
+            ind u i .* (sumOver $ \j -> ind psi i j .* ind v j)
+  case buildTensorFn nestedSum of
+    NContract _ _ spec -> do
+      assertEqual "nested sumOver flattens to 3 operands" 3 (length (csOperands spec))
+      assertEqual "nested sumOver flattens to 2 vertices" 2 (length (csVertices spec))
+    _ -> assertFailure "Expected nested sumOver to flatten into a single NContract node"
+
+  -- 4) 0D scalar operand, 4D tensor, left-nested IxProd, and IxTagged via tagAxis
   let scaleVec :: ScalarTab (Expr Double) -> VectorTab 4 (Expr Double) -> VectorTab 4 (Expr Double)
-      scaleVec s v = contract $ \i -> [s @: (), v @: i] ==> i
+      scaleVec s v = contract $ \i -> ind s .* ind v i
       t4Sum :: Tensor4Tab 2 2 2 2 (Expr Double) -> MatrixTab 2 2 (Expr Double)
-      t4Sum t = contract $ \a b c d -> t @: (a, b, c, d) ==> (a, d)
+      t4Sum t = contract $ \a d -> sumOver $ \b c -> ind t a b c d
       leftNested ::
         Tab (IxProd (IxProd (IxFin 2) (IxFin 3)) (IxFin 2)) (Expr Double) ->
         VectorTab 3 (Expr Double) ->
         MatrixTab 2 2 (Expr Double)
-      leftNested t v = contract $ \a b c -> [t @: ((a, b), c), v @: b] ==> (a, c)
+      leftNested t v = contract $ \a c -> sumOver $ \b -> ind t a b c .* ind v b
       taggedDot ::
         Tab (IxTagged "row" (IxFin 4)) (Expr Double) ->
         VectorTab 4 (Expr Double) ->
         Expr Double
-      taggedDot a b = contractScalar $ \i -> a @: tagAxis @"row" i <> b @: i
+      taggedDot a b = contractScalar $ sumOver $ \i -> ind a (tagAxis @"row" i) .* ind b i
   scOut <- runTensorIO cfg emptyDimEnv scaleVec (VS.singleton 3.0) x4
   assertVecApprox "0D scalar operand" 1e-12 (VS.map (* 3.0) x4) scOut
   t4Out <- runTensorIO cfg emptyDimEnv t4Sum (VS.replicate 16 1.0)
-  assertVecApprox "4D tuple contraction" 1e-12 (VS.replicate 4 4.0) t4Out
+  assertVecApprox "4D indicial contraction" 1e-12 (VS.replicate 4 4.0) t4Out
   lnOut <- runTensorIO cfg emptyDimEnv leftNested (VS.replicate 12 2.0) (VS.fromList [1, 2, 3])
-  assertVecApprox "left-nested ((a,b),c)" 1e-12 (VS.replicate 4 12.0) lnOut
+  assertVecApprox "left-nested IxProd" 1e-12 (VS.replicate 4 12.0) lnOut
   tgVal <- runTensorIO cfg emptyDimEnv taggedDot x4 y4
   assertApprox "tagAxis IxTagged" 1e-12 70.0 tgVal
 
-  -- 4) Shared factor list across LogSR / TropicalMaxSR scalar + open-axis marginal
+  -- 5) Shared IxTerm across TropicalMaxSR joint scalar + open-axis marginal
   let pairFactors ::
         VectorTab 3 (Expr Double) ->
         MatrixTab 3 3 (Expr Double) ->
         Axis (IxFin 3) ->
         Axis (IxFin 3) ->
-        [Factors Double]
-      pairFactors u psi x0 x1 = [u @: x0, psi @: (x0, x1)]
+        IxTerm Double
+      pairFactors u psi x0 x1 = ind u x0 .* ind psi x0 x1
       maxJoint :: VectorTab 3 (Expr Double) -> MatrixTab 3 3 (Expr Double) -> Expr Double
-      maxJoint u psi = contractScalarWith @TropicalMaxSR $ pairFactors u psi
+      maxJoint u psi = contractScalarWith @TropicalMaxSR $ sumOver $ pairFactors u psi
       maxMarg0 :: VectorTab 3 (Expr Double) -> MatrixTab 3 3 (Expr Double) -> VectorTab 3 (Expr Double)
-      maxMarg0 u psi = contractWith @TropicalMaxSR $ \x0 x1 -> pairFactors u psi x0 x1 ==> x0
+      maxMarg0 u psi = contractWith @TropicalMaxSR $ \x0 -> sumOver $ \x1 -> pairFactors u psi x0 x1
       u3 = VS.fromList [0.5, 1.0, -0.5 :: Double]
       psi3 = VS.fromList [1.0, 2.0, 0.0, 0.5, 3.0, 1.5, 4.0, 0.0, 2.0 :: Double]
   mj <- runTensorIO cfg emptyDimEnv maxJoint u3 psi3
@@ -366,7 +386,7 @@ checkContractDSL = do
   assertApprox "TropicalMaxSR joint" 1e-12 4.0 mj
   assertVecApprox "TropicalMaxSR open marginal" 1e-12 (VS.fromList [2.5, 4.0, 3.5]) mm0
 
-  -- 5) Dynamic dimensions + contract2
+  -- 6) Dynamic dimensions + contract2
   let dynMM ::
         Tab (IxProd (IxDyn "M") (IxDyn "K")) (Expr Double) ->
         Tab (IxProd (IxDyn "K") (IxDyn "N")) (Expr Double) ->
@@ -382,30 +402,23 @@ checkContractDSL = do
   dRef <- runTensorIO cfg dEnv dynRef m23a m23b
   assertVecApprox "dynamic contract2" 1e-12 dRef dOut
 
-  -- 6) Dynamic-arity monadic ContractBuilder escape hatch (runtime list of 3 matrices)
+  -- 7) Recursive runtime-length matrix chain via nested sumOver (no monadic builder needed!)
   let chainDynamic ::
         MatrixTab 2 2 (Expr Double) ->
         MatrixTab 2 2 (Expr Double) ->
         MatrixTab 2 2 (Expr Double) ->
         MatrixTab 2 2 (Expr Double)
-      chainDynamic a b c =
-        let mats = [a, b, c]
-         in buildContract $ do
-              xs <- replicateM (length mats + 1) (freshAxis @(IxFin 2))
-              zipWithM_ (\m (i, j) -> addFactors (m @: (i, j))) mats (zip xs (drop 1 xs))
-              pure (head' xs, last' xs)
+      chainDynamic a b c = contract $ \i j -> go i [a, b, c] j
+        where
+          go prev [mLast] end = ind mLast prev end
+          go prev (m : rest) end = sumOver $ \mid -> ind m prev mid .* go mid rest end
+          go _ [] _ = mempty
       m2a = VS.fromList [1, 2, 3, 4 :: Double]
       m2b = VS.fromList [2, 0, 1, 3 :: Double]
       m2c = VS.fromList [0, 1, 2, 1 :: Double]
   cdOut <- runTensorIO cfg emptyDimEnv chainDynamic m2a m2b m2c
   cdRef <- runTensorIO cfg emptyDimEnv (contract3 @StandardSR @(IxFin 2) @(IxFin 2) @(IxFin 2) @(IxFin 2)) m2a m2b m2c
-  assertVecApprox "monadic buildContract dynamic chain" 1e-12 cdRef cdOut
-  where
-    head' (x : _) = x
-    head' [] = error "empty"
-    last' [x] = x
-    last' (_ : xs) = last' xs
-    last' [] = error "empty"
+  assertVecApprox "recursive nested sumOver dynamic chain" 1e-12 cdRef cdOut
 
 --------------------------------------------------------------------------------
 -- 6. Janus.Tensor.Bench Top-K Empirical Selection & Persistence
