@@ -19,6 +19,8 @@ import Control.Monad.Trans
 import Data.Functor.Alt
 import Data.Functor.Identity ()
 import Data.Int
+import qualified Data.Semialign as SA
+import Data.These
 import Janus.Command.Case (CmdCase (..))
 import Janus.Command.Cond
 import Janus.Command.Format
@@ -88,6 +90,49 @@ instance (Monad m, CmdCond m e, CmdWhile m e, JanusTyped e Bool) => Alternative 
 instance (Monad m, CmdCond m e, CmdWhile m e, JanusTyped e Bool) => MonadPlus (Stream m) where
   mzero = empty
   mplus = (<|>)
+
+-- | Pointwise union alignment of single-step pull streams ('Skip'-invariant
+-- and stop-safe).
+instance (CmdCond m e, CmdWhile m e, JanusTyped e Bool) => SA.Semialign (Stream m) where
+  align = theseS
+  alignWith = alignWithS
+
+-- | Unit of 'SA.align': the empty stream ('empty').
+instance (CmdCond m e, CmdWhile m e, JanusTyped e Bool) => SA.Align (Stream m) where
+  nil = empty
+
+-- | Pointwise intersection zip of single-step pull streams ('Skip'-invariant
+-- and stop-safe, satisfying absorption and distributivity with 'SA.Semialign').
+instance (CmdCond m e, CmdWhile m e, JanusTyped e Bool) => SA.Zip (Stream m) where
+  zipWith f (Stream sa) (Stream sb) = Stream $ do
+    done <- lift (newRef false)
+    bodyA <- sa
+    bodyB <- sb
+    let pullOne body onYield onStop =
+          whileM true $ \keep ->
+            runContT body $ \case
+              Yield x -> writeRef keep false >> onYield x
+              Skip -> pure ()
+              Stop -> writeRef keep false >> writeRef done true >> onStop
+    pure $ ContT $ \k -> do
+      isDone <- readRef done
+      ifThenElseM_
+        isDone
+        (k Stop)
+        ( pullOne
+            bodyA
+            (\a -> pullOne bodyB (\b -> k (Yield (f a b))) (k Stop))
+            (k Stop)
+        )
+
+-- | Unit of 'SA.zip': an infinite constant stream ('repeatS').
+instance (CmdCond m e, CmdWhile m e, JanusTyped e Bool) => SA.Repeat (Stream m) where
+  repeat = repeatS
+
+-- | Right inverse of 'SA.zip' via 'SA.unzipDefault'.
+instance (CmdCond m e, CmdWhile m e, JanusTyped e Bool) => SA.Unzip (Stream m) where
+  unzip = SA.unzipDefault
+  unzipWith f s = ((\c -> fst (f c)) <$> s, (\c -> snd (f c)) <$> s)
 
 -- | Produce an infinite stream that yields @a@ on every iteration.
 repeatS :: (Applicative m) => a -> Stream m a
@@ -340,20 +385,62 @@ streamM (Stream s) f = Stream $ do
       Skip -> pure Skip
       Stop -> pure Stop
 
--- | Zip two streams in lockstep.
+-- | Align two single-step pull streams pointwise up to the length of the longer
+-- stream ('Semialign' \/ lax symmetric monoidal structure for @('These', Void)@).
 --
--- Both streams' 'Codensity' layers are sequenced (setting up and
--- tearing down both), then their inner 'ContT' bodies are run on each
--- iteration and the 'Step' results are combined via 'Step''s
--- 'Applicative' (which threads 'Skip' and 'Stop').
-zipWithS :: (Monad m) => (a -> b -> c) -> Stream m a -> Stream m b -> Stream m c
-zipWithS f (Stream sa) (Stream sb) = Stream $ do
-  a <- sa
-  b <- sb
-  pure $ liftA2 f <$> a <*> b
+-- Advances past any 'Skip' ticks from either side before combining, so 'Skip'
+-- never desynchronizes the two streams (preserving 'Skip'-invariance), and
+-- tracks per-side termination so neither input stream is ever polled again
+-- after emitting 'Stop'.  Preserves single-step pull semantics without
+-- requiring 'RefCell' on the element types, so nested alignments such as
+-- @theseS (theseS s1 s2) s3@ work for arbitrary types @a@ and @b@.
+theseS ::
+  (CmdCond m e, CmdWhile m e, JanusTyped e Bool) =>
+  Stream m a ->
+  Stream m b ->
+  Stream m (These a b)
+theseS (Stream sa) (Stream sb) = Stream $ do
+  aDone <- lift (newRef false)
+  bDone <- lift (newRef false)
+  bodyA <- sa
+  bodyB <- sb
+  let pullNext doneRef body onYield onStop = do
+        done <- readRef doneRef
+        ifThenElseM_
+          done
+          onStop
+          ( whileM true $ \keep ->
+              runContT body $ \case
+                Yield x -> writeRef keep false >> onYield x
+                Skip -> pure ()
+                Stop -> writeRef keep false >> writeRef doneRef true >> onStop
+          )
+  pure $ ContT $ \k ->
+    pullNext
+      aDone
+      bodyA
+      ( \a ->
+          pullNext
+            bDone
+            bodyB
+            (\b -> k (Yield (These a b)))
+            (k (Yield (This a)))
+      )
+      ( pullNext
+          bDone
+          bodyB
+          (\b -> k (Yield (That b)))
+          (k Stop)
+      )
 
-zipS :: (Monad m) => Stream m a -> Stream m b -> Stream m (a, b)
-zipS = zipWithS (,)
+-- | Align two streams pointwise with a combining function on @'These' a b@.
+alignWithS ::
+  (CmdCond m e, CmdWhile m e, JanusTyped e Bool) =>
+  (These a b -> c) ->
+  Stream m a ->
+  Stream m b ->
+  Stream m c
+alignWithS f sa sb = f <$> theseS sa sb
 
 -- | Construct a stream with explicit setup and teardown.
 --

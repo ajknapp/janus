@@ -15,6 +15,9 @@ import Control.Lens ((&), (.~))
 import Data.Functor.Identity (Identity (..))
 import Data.IORef (modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Int (Int64)
+import qualified Data.Semialign as SA
+import Data.These (These (..))
+import Data.Zip (zip, zipWith, Zippy (..))
 import GHC.Generics (Generic)
 import Janus.Backend.C (JanusCCSE, JanusCMCSE, withJanusC)
 import Janus.Backend.C.Build (cBuildConfigCacheDir, defaultCBuildConfig)
@@ -58,12 +61,25 @@ import Janus.Control.Pipe
     takeP,
     tapPipe,
   )
-import Janus.Control.Stream (Stream, bracketS, dropS, filterS, rangeS, runStream, scanS, streamM, takeS, zipS, zipWithS)
+import Janus.Control.Stream
+  ( Stream,
+    alignWithS,
+    bracketS,
+    dropS,
+    filterS,
+    rangeS,
+    runStream,
+    scanS,
+    streamM,
+    takeS,
+    theseS,
+  )
 import Janus.Expression.Bool (ExpBool)
 import Janus.Expression.Eq (ExpEq, eq)
 import Janus.Expression.Integral (ExpIntegral, remainder)
 import Janus.Expression.Ord (ExpOrd, lt)
 import Janus.Typed (JanusTyped)
+import Prelude hiding (zip, zipWith)
 import System.Environment (getEnv)
 import Test.Tasty.HUnit ((@?=))
 
@@ -144,8 +160,8 @@ unit_stream_combinators_and_bracket = do
   Identity lenEmpty <- runDrain drainLength (dropS 10 evens)
   lenEmpty @?= 0
 
-  -- zipWithS + scanS + delayP
-  let zipped = zipWithS (+) (rangeS (1 :: Identity Int64) 5) (scanS 0 (+) (rangeS 1 5))
+  -- zipWith + scanS + delayP
+  let zipped = zipWith (+) (rangeS (1 :: Identity Int64) 5) (scanS 0 (+) (rangeS 1 5))
   -- range: 1,2,3,4; scan: 1,3,6,10; zipped: 2,5,9,14 -> delayP 100: 100,2,5,9 -> sum = 116
   Identity s2 <- runDrain drainSum (runPipe (delayP 100) zipped)
   s2 @?= 116
@@ -217,7 +233,7 @@ alternativeZipSum ::
 alternativeZipSum n =
   let lhs = empty <|> rangeS 1 3 <|> empty <|> rangeS 3 n <|> empty
       rhs = rangeS 10 20
-   in runDrain drainSum $ zipWithS (\a b -> 100 * a + b) lhs rhs
+   in runDrain drainSum $ zipWith (\a b -> 100 * a + b) lhs rhs
 
 unit_stream_alternative :: IO ()
 unit_stream_alternative = do
@@ -242,7 +258,7 @@ unit_stream_alternative = do
   bindC <- withJanusC cfg (alternativeBindDigest @JanusCMCSE @JanusCCSE) (\f -> f 5)
   bindC @?= 122356
 
-  -- Lockstep zipWithS across (<|>) and empty transitions (no spurious Skip ticks) in IO and C:
+  -- Lockstep zipWith across (<|>) and empty transitions (no spurious Skip ticks) in IO and C:
   -- n = 5 -> (1,10), (2,11), (3,12), (4,13) -> 110 + 211 + 312 + 413 = 1046
   Identity zipIO <- alternativeZipSum @IO @Identity 5
   zipIO @?= 1046
@@ -250,20 +266,20 @@ unit_stream_alternative = do
   zipC <- withJanusC cfg (alternativeZipSum @JanusCMCSE @JanusCCSE) (\f -> f 5)
   zipC @?= 1046
 
-  -- Step-level Alternative laws under lockstep zipWithS
+  -- Step-level Alternative laws under lockstep zipWith
   let s1 = rangeS (1 :: Identity Int64) 3 -- 1, 2
       s2 = rangeS 3 6 -- 3, 4, 5
       s3 = rangeS 6 8 -- 6, 7
       sRef = rangeS (10 :: Identity Int64) 30
       foldDigits = runDrain (drainFold 0 (\acc x -> acc * 10 + x))
-  Identity baseZip <- foldDigits (zipWithS (+) s1 sRef)
-  Identity leftIdZip <- foldDigits (zipWithS (+) (empty <|> s1) sRef)
-  Identity rightIdZip <- foldDigits (zipWithS (+) (s1 <|> empty) sRef)
+  Identity baseZip <- foldDigits (zipWith (+) s1 sRef)
+  Identity leftIdZip <- foldDigits (zipWith (+) (empty <|> s1) sRef)
+  Identity rightIdZip <- foldDigits (zipWith (+) (s1 <|> empty) sRef)
   leftIdZip @?= baseZip
   rightIdZip @?= baseZip
 
-  Identity assocL <- foldDigits (zipWithS (+) ((s1 <|> s2) <|> s3) sRef)
-  Identity assocR <- foldDigits (zipWithS (+) (s1 <|> (s2 <|> s3)) sRef)
+  Identity assocL <- foldDigits (zipWith (+) ((s1 <|> s2) <|> s3) sRef)
+  Identity assocR <- foldDigits (zipWith (+) (s1 <|> (s2 <|> s3)) sRef)
   assocL @?= assocR
 
   -- dropS 1 >>> takeS 3 across s1 (1, 2) <|> s2 (3, 4, 5) -> 2, 3, 4 -> 234
@@ -363,7 +379,7 @@ pipeCategoricalKernel n = do
   -- 5. pullbackPipe & fiberProductPipe on paired streams (x, y) where x in [0..5], y in [2..7]
   -- Agree when (x `rem` 3) == (y `rem` 2):
   -- (0,2):0==0 -> c=0, x+y=2; (1,3):1==1 -> c=1, x+y=4; (2,4):2!=0; (3,5):0!=1; (4,6):1!=0; (5,7):2!=1
-  let pairs = zipS (rangeS 0 n) (rangeS 2 (n + 2))
+  let pairs = zip (rangeS 0 n) (rangeS 2 (n + 2))
       pb = pullbackPipe eq (arr (`remainder` 3)) (arr (`remainder` 2))
       fp = fiberProductPipe eq (arr (`remainder` 3)) (arr (`remainder` 2)) >>> arr (uncurry (+))
   s5 <- hyloPipe pb sumF pairs
@@ -465,3 +481,135 @@ unit_pipe_mealy_bridge = do
     rC1 <- fC 1 10
     rIO1 @?= 10346
     rC1 @?= 10346
+
+--------------------------------------------------------------------------------
+-- `theseS` / `alignWithS`: Skip-Invariance, Stop-Safety, & Semialign Laws
+--------------------------------------------------------------------------------
+
+theseKernel ::
+  forall m e.
+  ( Monad m,
+    CmdRef m e,
+    CmdCond m e,
+    CmdWhile m e,
+    ExpBool e,
+    ExpEq e Int64,
+    ExpOrd e Int64,
+    ExpIntegral e Int64,
+    Num (e Int64),
+    JanusTyped e Int64,
+    JanusTyped e Bool
+  ) =>
+  e Int64 ->
+  m (e Int64)
+theseKernel n = do
+  let encode :: These (e Int64) (e Int64) -> e Int64
+      encode = \case
+        This a -> 100 + a
+        That b -> 200 + b
+        These a b -> 300 + a * 10 + b
+      digest :: Stream m (e Int64) -> m (e Int64)
+      digest = runDrain (drainFold 0 (\acc x -> acc * 1000 + x))
+
+  -- 1. Skip-invariance: [0, 1] aligned with filterS isEven [1..4] = [2, 4]
+  -- Expected: [These 0 2, These 1 4] -> [302, 314] -> digest = 302314
+  let evens = filterS (\x -> (x `remainder` 2) `eq` 0) (rangeS 1 (n + 1))
+  dSkip <- digest (alignWithS encode (rangeS 0 2) evens)
+
+  -- 2. Right longer than left with Skips on left:
+  -- dropS 2 [0..3] = [2, 3] aligned with [10, 11, 12]
+  -- Expected: [These 2 10, These 3 11, That 12] -> [330, 341, 212] -> digest = 330341212
+  dRightLonger <- digest (alignWithS encode (dropS 2 (rangeS 0 n)) (rangeS 10 13))
+
+  -- 3. Left longer than right + never re-poll stopped right stream!
+  rightPolls <- newRef (0 :: e Int64)
+  let shortRight =
+        takeS 1 $
+          streamM (rangeS 5 15) (\x -> modifyRef rightPolls (+ 1) >> pure x)
+  -- [1, 2, 3] aligned with [5]: [These 1 5, This 2, This 3] -> [315, 102, 103] -> digest = 315102103
+  -- shortRight must be polled only twice (once to yield 5, once to emit Stop), NEVER on elements 2 & 3!
+  dLeftLonger <- digest (alignWithS encode (rangeS 1 n) shortRight)
+  polls <- readRef rightPolls
+
+  -- 4. Semialign associativity on nested `theseS` (no RefCell needed on `These`!):
+  let s1 = filterS (\x -> (x `remainder` 2) `eq` 0) (rangeS 0 n) -- [0, 2]
+      s2 = rangeS 1 4 -- [1, 2, 3]
+      s3 = dropS 1 (rangeS 0 2) -- [1]
+      enc3L = \case
+        These (These a b) c -> 1000 + a * 100 + b * 10 + c
+        These (This a) c -> 2000 + a * 100 + c
+        These (That b) c -> 3000 + b * 10 + c
+        This (These a b) -> 4000 + a * 100 + b * 10
+        This (This a) -> 5000 + a * 100
+        This (That b) -> 6000 + b * 10
+        That c -> 7000 + c
+      enc3R = \case
+        These a (These b c) -> 1000 + a * 100 + b * 10 + c
+        These a (That c) -> 2000 + a * 100 + c
+        That (These b c) -> 3000 + b * 10 + c
+        These a (This b) -> 4000 + a * 100 + b * 10
+        This a -> 5000 + a * 100
+        That (This b) -> 6000 + b * 10
+        That (That c) -> 7000 + c
+  assocL <- runDrain drainSum (enc3L <$> theseS (theseS s1 s2) s3)
+  assocR <- runDrain drainSum (enc3R <$> theseS s1 (theseS s2 s3))
+
+  -- 5. Align (`nil`), Repeat (`repeat`), Zip (`Skip`-invariant `zip`/`zipWith`), Unzip, Zippy, & Absorption law
+  idL <- runDrain drainSum (SA.alignWith encode SA.nil s2)
+  idR <- runDrain drainSum (SA.alignWith encode s2 SA.nil)
+  symDiff <-
+    (-)
+      <$> runDrain drainSum (SA.alignWith encode s1 s2)
+      <*> runDrain drainSum (SA.alignWith (encode . swapThese) s2 s1)
+
+  -- Skip-invariant Data.Semialign.zipWith: [0, 2] zipped with [1, 2, 3] -> [1, 4] -> sum = 5
+  zSkip <- runDrain drainSum (SA.zipWith (+) s1 s2)
+  -- Absorption law: fst <$> zip s1 (align s1 s2) == s1 -> sum [0, 2] = 2
+  absL <- runDrain drainSum (fst <$> SA.zip s1 (SA.align s1 s2))
+  -- Repeat unit + Zippy Applicative: (+) <$> Zippy s1 <*> Zippy (SA.repeat 10) -> [10, 12] -> sum = 22
+  zippySum <- runDrain drainSum (getZippy ((+) <$> Zippy s1 <*> Zippy (SA.repeat 10)))
+  -- Unzip right-inverse: uncurry SA.zip (SA.unzip (SA.zip s1 s2)) -> [(0,1), (2,2)] -> sum of a+b = 5
+  let (uA, uB) = SA.unzip (SA.zip s1 s2)
+  unzipSum <- runDrain drainSum (SA.zipWith (+) uA uB)
+
+  pure
+    ( dSkip
+        + dRightLonger
+        + dLeftLonger
+        + polls * 1000000000
+        + (assocL - assocR)
+        + idL
+        + idR
+        + symDiff
+        + zSkip
+        + absL
+        + zippySum
+        + unzipSum
+    )
+  where
+    swapThese = \case
+      This a -> That a
+      That b -> This b
+      These a b -> These b a
+
+unit_stream_these_semialign :: IO ()
+unit_stream_these_semialign = do
+  -- For n = 4:
+  -- dSkip = 302314
+  -- dRightLonger = 330341212
+  -- dLeftLonger = 315102103
+  -- polls = 2 -> 2000000000
+  -- assocL - assocR = 0
+  -- idL = (201 + 202 + 203) = 606
+  -- idR = (101 + 102 + 103) = 306
+  -- symDiff = 0
+  -- zSkip = 5, absL = 2, zippySum = 22, unzipSum = 5 => +34
+  -- Total = 2645746541 + 34 = 2645746575
+  let expected = 2645746575 :: Int64
+  Identity resIO <- theseKernel @IO @Identity 4
+  resIO @?= expected
+
+  tmpdir <- getEnv "TMPDIR"
+  let cfg = defaultCBuildConfig & cBuildConfigCacheDir .~ tmpdir
+  resC <- withJanusC cfg (theseKernel @JanusCMCSE @JanusCCSE) (\f -> f 4)
+  resC @?= expected

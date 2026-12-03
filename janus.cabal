@@ -274,6 +274,7 @@ library
                     , monad-control
                     , process
                     , profunctors
+                    , semialign
                     , semigroupoids
                     , rock
                     , semilattices
@@ -282,6 +283,7 @@ library
                     , stm
                     , template-haskell
                     , text
+                    , these
                     , transformers
                     , unix
                     , vector
@@ -369,11 +371,13 @@ test-suite janus-test
                     , lens
                     , linear
                     , mtl
+                    , semialign
                     , semilattices
                     , tasty
                     , tasty-dejafu
                     , tasty-hedgehog
                     , tasty-hunit
                     , template-haskell
+                    , these
                     , transformers
                     , vector
