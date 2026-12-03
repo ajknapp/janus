@@ -38,7 +38,7 @@ import Janus.Command.Range (CmdRange, rangeM)
 import Janus.Command.Ref (CmdRef, modifyRef, newRef, readRef, writeRef)
 import Janus.Command.While (CmdWhile, whileM)
 import Janus.Control.Drain (drainSum, runDrain)
-import Janus.Control.Fold (drain, maximumF, minimumF, sumF)
+import Janus.Control.Fold (hyloUnfoldFold, maximumF, minimumF, sumF)
 import Janus.Control.Pipe (delayP, dropP, filterP, pipeM, runPipe, takeP)
 import Janus.Control.Stream (rangeS)
 import Janus.Control.Unfold (range)
@@ -710,7 +710,7 @@ spmdUnfoldFoldStats ::
   m (e Int64)
 spmdUnfoldFoldStats l u = do
   let combined = (\s mn mx -> s + mn * 10 + mx * 100) <$> sumF <*> minimumF <*> maximumF
-  drain (range l u) combined
+  hyloUnfoldFold (range l u) combined
 
 data SampleRecord e = SampleRecord
   { srId :: e Int64,

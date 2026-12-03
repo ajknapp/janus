@@ -142,8 +142,8 @@ preweldF m (Fold finit fread fstep fwrite fextract) = Fold finit fread (\s a -> 
 postweldF :: Monad m => (b -> m c) -> Fold m a b -> Fold m a c
 postweldF m (Fold finit fread fstep fwrite fextract) = Fold finit fread fstep fwrite (fextract >=> m)
 
-drain :: (Monad m, CmdWhile m e, JanusTyped e Bool) => Unfold m e a -> Fold m a b -> m b
-drain (Unfold uinit ucont uread ustep uwrite) (Fold finit fread fstep fwrite fextract) = do
+hyloUnfoldFold :: (Monad m, CmdWhile m e, JanusTyped e Bool) => Unfold m e a -> Fold m a b -> m b
+hyloUnfoldFold (Unfold uinit ucont uread ustep uwrite) (Fold finit fread fstep fwrite fextract) = do
   ur <- uinit
   fr <- finit
   ui <- uread ur
