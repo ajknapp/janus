@@ -163,44 +163,60 @@ instance (SIMDShape n a) => CmdSIMDMem ParallelDejaFuM ParallelDejaFu n a where
 -- 2. SIMD-Capable Parallel Worker Bundle (`CmdParSIMD`)
 --------------------------------------------------------------------------------
 
--- | Full x86-64 SSE2\/AVX2 floating-point SIMD capability bundle (128-bit and
--- 256-bit 'Float' and 'Double' registers, FMA, masked loads\/stores, and
--- horizontal shuffle-tree reductions).
+-- | Full x86-64 SSE2\/AVX2\/AVX-512 floating-point SIMD capability bundle
+-- (128-bit, 256-bit, and 512-bit 'Float' and 'Double' registers, FMA, masked
+-- loads\/stores, and horizontal shuffle-tree reductions).
 type CPUSIMDCaps m e =
   ( CmdParWorker m e,
     ExpSIMD e,
     JanusTyped e (SIMDVector e 4 Float),
     JanusTyped e (SIMDVector e 8 Float),
+    JanusTyped e (SIMDVector e 16 Float),
     JanusTyped e (SIMDVector e 2 Double),
     JanusTyped e (SIMDVector e 4 Double),
+    JanusTyped e (SIMDVector e 8 Double),
     ExpSIMDVec e 4 Float,
     ExpSIMDVec e 8 Float,
+    ExpSIMDVec e 16 Float,
     ExpSIMDVec e 2 Double,
     ExpSIMDVec e 4 Double,
+    ExpSIMDVec e 8 Double,
     ExpSIMDMask e 4 Float,
     ExpSIMDMask e 8 Float,
+    ExpSIMDMask e 16 Float,
     ExpSIMDMask e 2 Double,
     ExpSIMDMask e 4 Double,
+    ExpSIMDMask e 8 Double,
     ExpSIMDCmp e 4 Float,
     ExpSIMDCmp e 8 Float,
+    ExpSIMDCmp e 16 Float,
     ExpSIMDCmp e 2 Double,
     ExpSIMDCmp e 4 Double,
+    ExpSIMDCmp e 8 Double,
     ExpSIMDArith e 4 Float,
     ExpSIMDArith e 8 Float,
+    ExpSIMDArith e 16 Float,
     ExpSIMDArith e 2 Double,
     ExpSIMDArith e 4 Double,
+    ExpSIMDArith e 8 Double,
     ExpSIMDFloat e 4 Float,
     ExpSIMDFloat e 8 Float,
+    ExpSIMDFloat e 16 Float,
     ExpSIMDFloat e 2 Double,
     ExpSIMDFloat e 4 Double,
+    ExpSIMDFloat e 8 Double,
     ExpSIMDReduce e 4 Float,
     ExpSIMDReduce e 8 Float,
+    ExpSIMDReduce e 16 Float,
     ExpSIMDReduce e 2 Double,
     ExpSIMDReduce e 4 Double,
+    ExpSIMDReduce e 8 Double,
     CmdSIMDMem m e 4 Float,
     CmdSIMDMem m e 8 Float,
+    CmdSIMDMem m e 16 Float,
     CmdSIMDMem m e 2 Double,
-    CmdSIMDMem m e 4 Double
+    CmdSIMDMem m e 4 Double,
+    CmdSIMDMem m e 8 Double
   )
 
 type CmdParSIMDWorker m e = (CPUSIMDCaps m e, CmdParSIMD m e)

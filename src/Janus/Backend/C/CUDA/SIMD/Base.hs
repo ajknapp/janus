@@ -83,6 +83,15 @@ cudaSIMDType = do
               FieldGroup hspec [Field (Just (Id "hi" noLoc)) (Just (DeclRoot noLoc)) Nothing noLoc] noLoc
             ]
       pure $ JCType (DeclSpec [] [] (Tstruct Nothing (Just fgs) [] noLoc) noLoc) (DeclRoot noLoc)
+    64 -> do
+      let JCType hspec _ = cuNamedType (cu16BVecName (Proxy @a))
+          fgs =
+            [ FieldGroup hspec [Field (Just (Id "v0" noLoc)) (Just (DeclRoot noLoc)) Nothing noLoc] noLoc,
+              FieldGroup hspec [Field (Just (Id "v1" noLoc)) (Just (DeclRoot noLoc)) Nothing noLoc] noLoc,
+              FieldGroup hspec [Field (Just (Id "v2" noLoc)) (Just (DeclRoot noLoc)) Nothing noLoc] noLoc,
+              FieldGroup hspec [Field (Just (Id "v3" noLoc)) (Just (DeclRoot noLoc)) Nothing noLoc] noLoc
+            ]
+      pure $ JCType (DeclSpec [] [] (Tstruct Nothing (Just fgs) [] noLoc) noLoc) (DeclRoot noLoc)
     _ -> error "cudaSIMDType: unsupported byte size"
 
 cudaMaskType :: forall n a. (SIMDShape n a) => JanusCM JCType
@@ -98,6 +107,15 @@ cudaMaskType = do
           fgs =
             [ FieldGroup hspec [Field (Just (Id "lo" noLoc)) (Just (DeclRoot noLoc)) Nothing noLoc] noLoc,
               FieldGroup hspec [Field (Just (Id "hi" noLoc)) (Just (DeclRoot noLoc)) Nothing noLoc] noLoc
+            ]
+      pure $ JCType (DeclSpec [] [] (Tstruct Nothing (Just fgs) [] noLoc) noLoc) (DeclRoot noLoc)
+    64 -> do
+      let JCType hspec _ = cuNamedType "uint4"
+          fgs =
+            [ FieldGroup hspec [Field (Just (Id "v0" noLoc)) (Just (DeclRoot noLoc)) Nothing noLoc] noLoc,
+              FieldGroup hspec [Field (Just (Id "v1" noLoc)) (Just (DeclRoot noLoc)) Nothing noLoc] noLoc,
+              FieldGroup hspec [Field (Just (Id "v2" noLoc)) (Just (DeclRoot noLoc)) Nothing noLoc] noLoc,
+              FieldGroup hspec [Field (Just (Id "v3" noLoc)) (Just (DeclRoot noLoc)) Nothing noLoc] noLoc
             ]
       pure $ JCType (DeclSpec [] [] (Tstruct Nothing (Just fgs) [] noLoc) noLoc) (DeclRoot noLoc)
     _ -> error "cudaMaskType: unsupported byte size"

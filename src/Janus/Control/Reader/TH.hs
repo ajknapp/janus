@@ -670,6 +670,8 @@ deriveJanusReader spec = do
 
       instance (Monad $mQ, CmdDynamicAligned $mQ $eQ) => CmdDynamicAligned $mTyQ $eTyQ where
         alignedMalloc sz al = $mkM ($mkE <$> alignedMalloc ($unE sz) ($unE al))
+        scratchAcquire sz = $mkM ($mkE <$> scratchAcquire ($unE sz))
+        scratchRelease p = $mkM (scratchRelease ($unE p))
 
       instance (Monad $mQ, CmdMemCopy $mQ $eQ) => CmdMemCopy $mTyQ $eTyQ where
         cmdMemcpy = coerce (cmdMemcpy @($rMonQ) @($rExpQ))

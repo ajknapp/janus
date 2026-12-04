@@ -22,8 +22,13 @@ extern "C" {
 #define JANUS_X86_AVX2    (1ULL << 11)
 #define JANUS_X86_BMI1    (1ULL << 12)
 #define JANUS_X86_BMI2    (1ULL << 13)
-#define JANUS_X86_LZCNT   (1ULL << 14)
-#define JANUS_X86_MOVBE   (1ULL << 15)
+#define JANUS_X86_LZCNT    (1ULL << 14)
+#define JANUS_X86_MOVBE    (1ULL << 15)
+#define JANUS_X86_AVX512F  (1ULL << 16)
+#define JANUS_X86_AVX512DQ (1ULL << 17)
+#define JANUS_X86_AVX512CD (1ULL << 18)
+#define JANUS_X86_AVX512BW (1ULL << 19)
+#define JANUS_X86_AVX512VL (1ULL << 20)
 
 /* Element type tags */
 enum JanusSimdElem {

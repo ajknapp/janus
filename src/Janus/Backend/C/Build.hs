@@ -48,7 +48,11 @@ import Foreign.Storable
 import GHC.Generics
 import Janus.Backend.C.CUDA.Foreign
 import Janus.Backend.C.Target
-import Janus.CBits.Argobots (c_janus_abt_parallel_for_addr)
+import Janus.CBits.Argobots
+  ( c_janus_abt_parallel_for_addr,
+    c_janus_abt_scratch_acquire_addr,
+    c_janus_abt_scratch_release_addr,
+  )
 import qualified Rock
 import System.Directory
 import System.Exit
@@ -349,14 +353,19 @@ acquireJanusCDLWithConfig config extraCFlags extraLDFlags cfiles = do
   case result of
     Just sofile -> do
       dl <- dlopen sofile [RTLD_LAZY, RTLD_LOCAL]
-      -- If the compiled shared object uses Argobots `CmdParallel`, bind its
-      -- weak `janus_abt_pfor_hook` slot to `janus-cbits`'s `janus_abt_parallel_for`
+      -- If the compiled shared object uses Argobots `CmdParallel` or the
+      -- persistent scratch buffer pool, bind its weak hook slots to `janus-cbits`
       -- so runtime `dlopen` works even when the host executable lacks `-rdynamic`.
-      mHook <- try @SomeException (dlsym dl "janus_abt_pfor_hook")
-      case mHook of
-        Right fp | fp /= nullFunPtr ->
-          poke (castFunPtrToPtr fp :: Ptr (Ptr ())) (castFunPtrToPtr c_janus_abt_parallel_for_addr)
-        _ -> pure ()
+      let bindWeakHook :: String -> FunPtr a -> IO ()
+          bindWeakHook symName targetAddr = do
+            mHook <- try @SomeException (dlsym dl symName)
+            case mHook of
+              Right fp | fp /= nullFunPtr ->
+                poke (castFunPtrToPtr fp :: Ptr (Ptr ())) (castFunPtrToPtr targetAddr)
+              _ -> pure ()
+      bindWeakHook "janus_abt_pfor_hook" c_janus_abt_parallel_for_addr
+      bindWeakHook "janus_abt_scratch_acquire_hook" c_janus_abt_scratch_acquire_addr
+      bindWeakHook "janus_abt_scratch_release_hook" c_janus_abt_scratch_release_addr
       pure dl
     Nothing -> error "withJanusDL: compilation failed!"
 

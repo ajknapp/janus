@@ -48,10 +48,11 @@ maskBinX86 ::
   (SIMDShape n a) =>
   (Exp -> Exp -> Exp) ->
   (Proxy a -> Exp -> Exp -> Exp) ->
+  (Exp -> Exp -> Exp) ->
   LinuxX86_64C (SIMDMask LinuxX86_64C n a) ->
   LinuxX86_64C (SIMDMask LinuxX86_64C n a) ->
   LinuxX86_64C (SIMDMask LinuxX86_64C n a)
-maskBinX86 op128i op256 (JanusC ma) (JanusC mb) =
+maskBinX86 op128i op256 op512i (JanusC ma) (JanusC mb) =
   JanusC $ do
     ty <- getJanusCType (Proxy @(SIMDMask LinuxX86_64C n a))
     fs <- askX86Features
@@ -61,13 +62,23 @@ maskBinX86 op128i op256 (JanusC ma) (JanusC mb) =
     eb <- emitLocalVal ty eb0
     let b = simdBytes (Proxy @n) (Proxy @a)
         pa = Proxy @a
+        bin256Half ty256 x y =
+          if x86Has256Reg fs pa
+            then emitLocalVal ty256 (op256 pa x y)
+            else do
+              rlo <- fromXMM128 @a 16 (fromM128i pa (op128i (asM128i pa (cMember x "lo")) (asM128i pa (cMember y "lo"))))
+              rhi <- fromXMM128 @a 16 (fromM128i pa (op128i (asM128i pa (cMember x "hi")) (asM128i pa (cMember y "hi"))))
+              emitPairStruct ty256 rlo rhi
     r <- case b of
-      32
-        | x86Has256Reg fs pa -> emitLocalVal ty (op256 pa ea eb)
+      64
+        | x86Has512Reg fs pa ->
+            emitLocalVal ty (fromM512i pa (op512i (asM512i pa ea) (asM512i pa eb)))
         | otherwise -> do
-            rlo <- fromXMM128 @a 16 (fromM128i pa (op128i (asM128i pa (cMember ea "lo")) (asM128i pa (cMember eb "lo"))))
-            rhi <- fromXMM128 @a 16 (fromM128i pa (op128i (asM128i pa (cMember ea "hi")) (asM128i pa (cMember eb "hi"))))
+            ty256 <- getX86Half256Type pa
+            rlo <- bin256Half ty256 (cMember ea "lo") (cMember eb "lo")
+            rhi <- bin256Half ty256 (cMember ea "hi") (cMember eb "hi")
             emitPairStruct ty rlo rhi
+      32 -> bin256Half ty ea eb
       _ -> do
         xa <- toXMM128 @a b ea
         xb <- toXMM128 @a b eb
@@ -79,14 +90,23 @@ instance (SIMDShape n a) => ExpSIMDMask LinuxX86_64C n a where
     ty <- getJanusCType (Proxy @(SIMDMask LinuxX86_64C n a))
     fs <- askX86Features
     let b = simdBytes (Proxy @n) (Proxy @a)
+        pa = Proxy @a
+        zero256 ty256 =
+          if x86Has256Reg fs pa
+            then emitLocalVal ty256 (x86Zero256 @a)
+            else do
+              z <- emitLocalVal (namedCType (x86128RegName pa)) (x86Zero128 @a)
+              emitPairStruct ty256 z z
     r <- case b of
       4 -> emitLocalVal ty (unsignedIntConst (0 :: Word32))
       8 -> emitLocalVal ty (unsignedIntConst (0 :: Word64))
       16 -> emitLocalVal ty (x86Zero128 @a)
-      32
-        | x86Has256Reg fs (Proxy @a) -> emitLocalVal ty (x86Zero256 @a)
+      32 -> zero256 ty
+      64
+        | x86Has512Reg fs pa -> emitLocalVal ty (x86Zero512 @a)
         | otherwise -> do
-            z <- emitLocalVal (namedCType (x86128RegName (Proxy @a))) (x86Zero128 @a)
+            ty256 <- getX86Half256Type pa
+            z <- zero256 ty256
             emitPairStruct ty z z
       _ -> error "mfalse: invalid size"
     pure (RVal r)
@@ -98,22 +118,31 @@ instance (SIMDShape n a) => ExpSIMDMask LinuxX86_64C n a where
         pa = Proxy @a
         ones128 = fromM128i pa (cCall "_mm_set1_epi32" [signedIntConst (-1 :: Int32)])
         ones256 = fromM256i pa (cCall "_mm256_set1_epi32" [signedIntConst (-1 :: Int32)])
+        ones512 = fromM512i pa (cCall "_mm512_set1_epi32" [signedIntConst (-1 :: Int32)])
+        mkOnes256 ty256 =
+          if x86Has256Reg fs pa
+            then emitLocalVal ty256 ones256
+            else do
+              o <- emitLocalVal (namedCType (x86128RegName pa)) ones128
+              emitPairStruct ty256 o o
     r <- case b of
       4 -> emitLocalVal ty (unsignedIntConst (0xFFFFFFFF :: Word32))
       8 -> emitLocalVal ty (unsignedIntConst (0xFFFFFFFFFFFFFFFF :: Word64))
       16 -> emitLocalVal ty ones128
-      32
-        | x86Has256Reg fs pa -> emitLocalVal ty ones256
+      32 -> mkOnes256 ty
+      64
+        | x86Has512Reg fs pa -> emitLocalVal ty ones512
         | otherwise -> do
-            o <- emitLocalVal (namedCType (x86128RegName pa)) ones128
+            ty256 <- getX86Half256Type pa
+            o <- mkOnes256 ty256
             emitPairStruct ty o o
       _ -> error "mtrue: invalid size"
     pure (RVal r)
 
-  mand = maskBinX86 (\x y -> cCall "_mm_and_si128" [x, y]) (\p x y -> case simdElemTag p of JanusElemFloat -> cCall "_mm256_and_ps" [x, y]; JanusElemDouble -> cCall "_mm256_and_pd" [x, y]; _ -> cCall "_mm256_and_si256" [x, y])
-  mor = maskBinX86 (\x y -> cCall "_mm_or_si128" [x, y]) (\p x y -> case simdElemTag p of JanusElemFloat -> cCall "_mm256_or_ps" [x, y]; JanusElemDouble -> cCall "_mm256_or_pd" [x, y]; _ -> cCall "_mm256_or_si256" [x, y])
-  mxor = maskBinX86 (\x y -> cCall "_mm_xor_si128" [x, y]) (\p x y -> case simdElemTag p of JanusElemFloat -> cCall "_mm256_xor_ps" [x, y]; JanusElemDouble -> cCall "_mm256_xor_pd" [x, y]; _ -> cCall "_mm256_xor_si256" [x, y])
-  mandnot = maskBinX86 (\x y -> cCall "_mm_andnot_si128" [x, y]) (\p x y -> case simdElemTag p of JanusElemFloat -> cCall "_mm256_andnot_ps" [x, y]; JanusElemDouble -> cCall "_mm256_andnot_pd" [x, y]; _ -> cCall "_mm256_andnot_si256" [x, y])
+  mand = maskBinX86 (\x y -> cCall "_mm_and_si128" [x, y]) (\p x y -> case simdElemTag p of JanusElemFloat -> cCall "_mm256_and_ps" [x, y]; JanusElemDouble -> cCall "_mm256_and_pd" [x, y]; _ -> cCall "_mm256_and_si256" [x, y]) (\x y -> cCall "_mm512_and_si512" [x, y])
+  mor = maskBinX86 (\x y -> cCall "_mm_or_si128" [x, y]) (\p x y -> case simdElemTag p of JanusElemFloat -> cCall "_mm256_or_ps" [x, y]; JanusElemDouble -> cCall "_mm256_or_pd" [x, y]; _ -> cCall "_mm256_or_si256" [x, y]) (\x y -> cCall "_mm512_or_si512" [x, y])
+  mxor = maskBinX86 (\x y -> cCall "_mm_xor_si128" [x, y]) (\p x y -> case simdElemTag p of JanusElemFloat -> cCall "_mm256_xor_ps" [x, y]; JanusElemDouble -> cCall "_mm256_xor_pd" [x, y]; _ -> cCall "_mm256_xor_si256" [x, y]) (\x y -> cCall "_mm512_xor_si512" [x, y])
+  mandnot = maskBinX86 (\x y -> cCall "_mm_andnot_si128" [x, y]) (\p x y -> case simdElemTag p of JanusElemFloat -> cCall "_mm256_andnot_ps" [x, y]; JanusElemDouble -> cCall "_mm256_andnot_pd" [x, y]; _ -> cCall "_mm256_andnot_si256" [x, y]) (\x y -> cCall "_mm512_andnot_si512" [x, y])
   mnot m = mxor m mtrue
 
   vselect (JanusC mm) (JanusC mt) (JanusC mf) =
@@ -141,18 +170,31 @@ instance (SIMDShape n a) => ExpSIMDMask LinuxX86_64C n a where
                     [ cCall "_mm_and_si128" [asM128i pa xm, asM128i pa xt],
                       cCall "_mm_andnot_si128" [asM128i pa xm, asM128i pa xf]
                     ]
+          sel256Half ty256 xm xt xf =
+            if x86Has256Reg fs pa
+              then
+                let e256 = case simdElemTag pa of
+                      JanusElemFloat -> cCall "_mm256_blendv_ps" [xf, xt, xm]
+                      JanusElemDouble -> cCall "_mm256_blendv_pd" [xf, xt, xm]
+                      _ -> cCall "_mm256_blendv_epi8" [xf, xt, xm]
+                 in emitLocalVal ty256 e256
+              else do
+                rlo <- fromXMM128 @a 16 (sel128 (cMember xm "lo") (cMember xt "lo") (cMember xf "lo"))
+                rhi <- fromXMM128 @a 16 (sel128 (cMember xm "hi") (cMember xt "hi") (cMember xf "hi"))
+                emitPairStruct ty256 rlo rhi
       r <- case b of
-        32
-          | x86Has256Reg fs pa -> do
-              let e256 = case simdElemTag pa of
-                    JanusElemFloat -> cCall "_mm256_blendv_ps" [ef, et, em]
-                    JanusElemDouble -> cCall "_mm256_blendv_pd" [ef, et, em]
-                    _ -> cCall "_mm256_blendv_epi8" [ef, et, em]
-              emitLocalVal ty e256
+        64
+          | x86Has512Reg fs pa -> do
+              ty256 <- getX86Half256Type pa
+              rlo <- sel256Half ty256 (extractLo512 pa em) (extractLo512 pa et) (extractLo512 pa ef)
+              rhi <- sel256Half ty256 (extractHi512 pa em) (extractHi512 pa et) (extractHi512 pa ef)
+              emitLocalVal ty (combine512 pa rlo rhi)
           | otherwise -> do
-              rlo <- fromXMM128 @a 16 (sel128 (cMember em "lo") (cMember et "lo") (cMember ef "lo"))
-              rhi <- fromXMM128 @a 16 (sel128 (cMember em "hi") (cMember et "hi") (cMember ef "hi"))
+              ty256 <- getX86Half256Type pa
+              rlo <- sel256Half ty256 (cMember em "lo") (cMember et "lo") (cMember ef "lo")
+              rhi <- sel256Half ty256 (cMember em "hi") (cMember et "hi") (cMember ef "hi")
               emitPairStruct ty rlo rhi
+        32 -> sel256Half ty em et ef
         _ -> do
           xm <- toXMM128 @a b em
           xt <- toXMM128 @a b et

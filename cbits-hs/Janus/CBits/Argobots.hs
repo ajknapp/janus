@@ -12,13 +12,17 @@ module Janus.CBits.Argobots
     c_janus_abt_parallel_for,
     c_janus_abt_parallel_for_addr,
     c_janus_abt_query_libdir,
+    c_janus_abt_scratch_acquire,
+    c_janus_abt_scratch_release,
+    c_janus_abt_scratch_acquire_addr,
+    c_janus_abt_scratch_release_addr,
   )
 where
 
 import Control.Exception (bracket)
 import Data.Int (Int32, Int64)
 import Foreign.C.String (CString)
-import Foreign.C.Types (CInt (..))
+import Foreign.C.Types (CInt (..), CSize (..))
 import Foreign.Ptr (FunPtr, Ptr)
 
 type JanusAbtWorkerFn = Int32 -> Int64 -> Int64 -> Ptr () -> IO ()
@@ -50,6 +54,18 @@ foreign import ccall "&janus_abt_parallel_for"
 
 foreign import ccall unsafe "janus_abt_query_libdir"
   c_janus_abt_query_libdir :: CString -> CInt -> IO CInt
+
+foreign import ccall unsafe "janus_abt_scratch_acquire"
+  c_janus_abt_scratch_acquire :: CSize -> IO (Ptr ())
+
+foreign import ccall unsafe "janus_abt_scratch_release"
+  c_janus_abt_scratch_release :: Ptr () -> IO ()
+
+foreign import ccall "&janus_abt_scratch_acquire"
+  c_janus_abt_scratch_acquire_addr :: FunPtr (CSize -> IO (Ptr ()))
+
+foreign import ccall "&janus_abt_scratch_release"
+  c_janus_abt_scratch_release_addr :: FunPtr (Ptr () -> IO ())
 
 janusAbtInit :: Int -> IO Int
 janusAbtInit n = fromIntegral <$> c_janus_abt_init (fromIntegral n)

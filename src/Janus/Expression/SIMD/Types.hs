@@ -312,6 +312,18 @@ instance SIMDShape 4 Int64
 instance SIMDShape 4 Word64
 instance SIMDShape 4 Double
 
+-- 512-bit (64 bytes, AVX-512)
+instance SIMDShape 64 Int8
+instance SIMDShape 64 Word8
+instance SIMDShape 32 Int16
+instance SIMDShape 32 Word16
+instance SIMDShape 16 Int32
+instance SIMDShape 16 Word32
+instance SIMDShape 16 Float
+instance SIMDShape 8 Int64
+instance SIMDShape 8 Word64
+instance SIMDShape 8 Double
+
 --------------------------------------------------------------------------------
 -- RawSIMD & RawMask Storage
 --------------------------------------------------------------------------------
@@ -334,13 +346,13 @@ instance (SIMDShape n a) => Show (RawMask n a) where
 
 instance (SIMDShape n a) => Storable (RawSIMD n a) where
   sizeOf _ = simdBytes (Proxy @n) (Proxy @a)
-  alignment _ = min 32 (simdBytes (Proxy @n) (Proxy @a))
+  alignment _ = min 64 (simdBytes (Proxy @n) (Proxy @a))
   peek p = RawSIMD <$> peekByteBufBytes (simdBytes (Proxy @n) (Proxy @a)) p
   poke p (RawSIMD bb) = pokeByteBufBytes (simdBytes (Proxy @n) (Proxy @a)) p bb
 
 instance (SIMDShape n a) => Storable (RawMask n a) where
   sizeOf _ = simdBytes (Proxy @n) (Proxy @a)
-  alignment _ = min 32 (simdBytes (Proxy @n) (Proxy @a))
+  alignment _ = min 64 (simdBytes (Proxy @n) (Proxy @a))
   peek p = RawMask <$> peekByteBufBytes (simdBytes (Proxy @n) (Proxy @a)) p
   poke p (RawMask bb) = pokeByteBufBytes (simdBytes (Proxy @n) (Proxy @a)) p bb
 

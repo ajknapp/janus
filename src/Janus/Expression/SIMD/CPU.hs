@@ -160,13 +160,13 @@ cpuMaskFromRaw = CPUMask . rawMaskToBools
 
 instance (SIMDShape n a) => Storable (CPUSIMD n a) where
   sizeOf _ = simdBytes (Proxy @n) (Proxy @a)
-  alignment _ = min 32 (simdBytes (Proxy @n) (Proxy @a))
+  alignment _ = min 64 (simdBytes (Proxy @n) (Proxy @a))
   peek p = cpuSIMDFromRaw <$> peek (castPtr p :: Ptr (RawSIMD n a))
   poke p v = poke (castPtr p :: Ptr (RawSIMD n a)) (cpuSIMDToRaw v)
 
 instance (SIMDShape n a) => Storable (CPUMask n a) where
   sizeOf _ = simdBytes (Proxy @n) (Proxy @a)
-  alignment _ = min 32 (simdBytes (Proxy @n) (Proxy @a))
+  alignment _ = min 64 (simdBytes (Proxy @n) (Proxy @a))
   peek p = cpuMaskFromRaw <$> peek (castPtr p :: Ptr (RawMask n a))
   poke p m = poke (castPtr p :: Ptr (RawMask n a)) (cpuMaskToRaw m)
 

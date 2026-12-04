@@ -147,15 +147,18 @@ import Janus.Fix (ExpFix (..), LocalArgs (..), localArgsTypeReps)
 import Janus.SPMD.Types (ExpPair (..))
 import Janus.Typed (IdConstraint, JanusTyped, KnownJanusType)
 import Language.C.Quote
-  ( Decl (..),
+  ( BlockItem (..),
+    Decl (..),
     DeclSpec (..),
     Definition (..),
     Exp (..),
     Field (..),
     FieldGroup (..),
     Id (..),
+    Init (..),
     InitGroup (..),
     Initializer (..),
+    TypeQual (..),
     TypeSpec (..),
     Typedef (..),
     UnOp (..),
@@ -280,11 +283,27 @@ buildCtxStructFields idx (LACons (_ :: JanusCT t a) rest) = do
   fgs <- buildCtxStructFields (idx + 1) rest
   pure (fg : fgs)
 
-unpackCtxArgs :: forall t ts. Exp -> Int -> LocalArgs (JanusCT t) ts -> LocalArgs (JanusCT t) ts
-unpackCtxArgs _ _ LANil = LANil
-unpackCtxArgs pctxExp idx (LACons (_ :: JanusCT t a) rest) =
-  let fld = PtrMember pctxExp (Id ("f_" <> show idx) noLoc) noLoc
-   in LACons (JanusCT (pure (RVal fld))) (unpackCtxArgs pctxExp (idx + 1) rest)
+addRestrictToPtr :: Decl -> Decl
+addRestrictToPtr (Ptr tqs inner loc) = Ptr (tqs <> [T__restrict noLoc]) inner loc
+addRestrictToPtr d = d
+
+unpackCtxArgs :: forall t ts. Exp -> Int -> LocalArgs (JanusCT t) ts -> JanusCMT t (LocalArgs (JanusCT t) ts)
+unpackCtxArgs _ _ LANil = pure LANil
+unpackCtxArgs pctxExp idx (LACons (_ :: JanusCT t a) rest) = do
+  JCType spec dec <- liftJanusCM (getJanusCType (Proxy @a))
+  let localId = Id ("par_arg_" <> show idx) noLoc
+      fld = PtrMember pctxExp (Id ("f_" <> show idx) noLoc) noLoc
+      decR = addRestrictToPtr dec
+      declItem =
+        BlockDecl $
+          InitGroup
+            spec
+            []
+            [Init localId decR Nothing (Just (ExpInitializer fld noLoc)) [] noLoc]
+            noLoc
+  [jcStms| $item:declItem |]
+  restArgs <- unpackCtxArgs pctxExp (idx + 1) rest
+  pure (LACons (JanusCT (pure (RVal (Var localId noLoc)))) restArgs)
 
 instance CmdParallel (JanusCMT t) (JanusCT t) where
   parallelForRangeM label lo hi grain actualArgs body =
@@ -334,7 +353,7 @@ emitArgobotsParallelFor label (JanusCT mlo) (JanusCT mhi) (JanusCT mgrain) actua
                 pure actualArgs
               else do
                 [jcStms| typename $id:ctxStructName *pctx = (typename $id:ctxStructName *)raw_ctx; |]
-                pure (unpackCtxArgs (Var (Id "pctx" noLoc) noLoc) 0 actualArgs)
+                unpackCtxArgs (Var (Id "pctx" noLoc) noLoc) 0 actualArgs
           body widE loE hiE formalArgs
     [jcFuncs|
       #include <stdint.h>

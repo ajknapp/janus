@@ -687,6 +687,8 @@ instance (Monad m, CmdMem m e) => CmdMem (ReaderT r m) (ReaderExp r e) where
 
 instance (Monad m, CmdDynamicAligned m e) => CmdDynamicAligned (ReaderT r m) (ReaderExp r e) where
   alignedMalloc (ReaderExp sz) (ReaderExp al) = lift (ReaderExp <$> alignedMalloc sz al)
+  scratchAcquire (ReaderExp sz) = lift (ReaderExp <$> scratchAcquire sz)
+  scratchRelease (ReaderExp p) = lift (scratchRelease p)
 
 instance (Monad m, CmdMemCopy m e) => CmdMemCopy (ReaderT r m) (ReaderExp r e) where
   cmdMemcpy (ReaderExp dst) (ReaderExp src) (ReaderExp n) = lift (cmdMemcpy dst src n)

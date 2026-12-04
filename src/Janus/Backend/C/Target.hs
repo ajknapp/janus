@@ -55,6 +55,8 @@ module Janus.Backend.C.Target
     x86AVX,
     x86AVX2,
     x86_64_v3,
+    x86AVX512,
+    x86_64_v4,
 
     -- * x86-64 Host Observation & Scoped FFI Dispatch
     observeHostX86Features,
@@ -173,6 +175,11 @@ data X86Feature
   | X86_BMI2
   | X86_LZCNT
   | X86_MOVBE
+  | X86_AVX512F
+  | X86_AVX512DQ
+  | X86_AVX512CD
+  | X86_AVX512BW
+  | X86_AVX512VL
   deriving stock (Eq, Ord, Enum, Bounded, Show, Read, Generic, TH.Lift)
 
 instance Hashable X86Feature
@@ -207,7 +214,18 @@ normalizeX86Features :: Word64 -> X86Features
 normalizeX86Features raw0 = X86Features (go (raw0 .&. allKnownMask .|. x86FeatureBit X86_SSE2))
   where
     step m =
-      let m1 = if testBit m (fromEnum X86_AVX2) then m .|. x86FeatureBit X86_AVX else m
+      let m0a =
+            if testBit m (fromEnum X86_AVX512DQ)
+              || testBit m (fromEnum X86_AVX512CD)
+              || testBit m (fromEnum X86_AVX512BW)
+              || testBit m (fromEnum X86_AVX512VL)
+              then m .|. x86FeatureBit X86_AVX512F
+              else m
+          m0 =
+            if testBit m0a (fromEnum X86_AVX512F)
+              then m0a .|. x86FeatureBit X86_AVX2 .|. x86FeatureBit X86_FMA .|. x86FeatureBit X86_F16C
+              else m0a
+          m1 = if testBit m0 (fromEnum X86_AVX2) then m0 .|. x86FeatureBit X86_AVX else m0
           m2 = if testBit m1 (fromEnum X86_FMA) then m1 .|. x86FeatureBit X86_AVX else m1
           m3 = if testBit m2 (fromEnum X86_F16C) then m2 .|. x86FeatureBit X86_AVX else m2
           m4 = if testBit m3 (fromEnum X86_AVX) then m3 .|. x86FeatureBit X86_SSE4_2 else m3
@@ -236,7 +254,15 @@ stripDependents raw0 = X86Features (go ((raw0 .&. allKnownMask) .|. x86FeatureBi
             if not (has m4 X86_AVX)
               then clr (clr (clr m4 X86_AVX2) X86_FMA) X86_F16C
               else m4
-       in m5
+          m6 =
+            if not (has m5 X86_AVX2) || not (has m5 X86_FMA) || not (has m5 X86_F16C)
+              then clr m5 X86_AVX512F
+              else m5
+          m7 =
+            if not (has m6 X86_AVX512F)
+              then clr (clr (clr (clr m6 X86_AVX512DQ) X86_AVX512CD) X86_AVX512BW) X86_AVX512VL
+              else m6
+       in m7
     go m =
       let m' = step m
        in if m' == m then m else go m'
@@ -291,7 +317,7 @@ ensureX86Admitted observed requested =
   unless (admitsX86Features observed requested) $
     throwIO (UnsupportedX86Target requested observed)
 
-x86Baseline, x86_64_v1, x86SSE3, x86SSSE3, x86SSE4_1, x86SSE4_2, x86_64_v2, x86AVX, x86AVX2, x86_64_v3 :: X86Features
+x86Baseline, x86_64_v1, x86SSE3, x86SSSE3, x86SSE4_1, x86SSE4_2, x86_64_v2, x86AVX, x86AVX2, x86_64_v3, x86AVX512, x86_64_v4 :: X86Features
 x86Baseline = x86Feature X86_SSE2
 x86_64_v1 = x86Baseline
 x86SSE3 = x86Feature X86_SSE3
@@ -312,12 +338,29 @@ x86AVX2 =
       X86_POPCNT
     ]
 x86_64_v3 = x86AVX2
+x86AVX512 =
+  x86FeaturesFromList
+    [ X86_AVX512F,
+      X86_AVX512DQ,
+      X86_AVX512CD,
+      X86_AVX512BW,
+      X86_AVX512VL,
+      X86_AVX2,
+      X86_FMA,
+      X86_F16C,
+      X86_BMI1,
+      X86_BMI2,
+      X86_LZCNT,
+      X86_MOVBE,
+      X86_POPCNT
+    ]
+x86_64_v4 = x86AVX512
 
 -- | Exact GCC/Clang target flags for compiling a translation unit strictly to
 -- the requested 'X86Features' level without leaking higher host instructions.
 x86CompilerFlags :: X86Features -> [String]
 x86CompilerFlags fs =
-  enabledFlags <> disabledFlags <> ["-mno-avx512f"]
+  enabledFlags <> disabledFlags
   where
     flagPair = \case
       X86_SSE2 -> ("-msse2", "-mno-sse2")
@@ -336,6 +379,11 @@ x86CompilerFlags fs =
       X86_BMI2 -> ("-mbmi2", "-mno-bmi2")
       X86_LZCNT -> ("-mlzcnt", "-mno-lzcnt")
       X86_MOVBE -> ("-mmovbe", "-mno-movbe")
+      X86_AVX512F -> ("-mavx512f", "-mno-avx512f")
+      X86_AVX512DQ -> ("-mavx512dq", "-mno-avx512dq")
+      X86_AVX512CD -> ("-mavx512cd", "-mno-avx512cd")
+      X86_AVX512BW -> ("-mavx512bw", "-mno-avx512bw")
+      X86_AVX512VL -> ("-mavx512vl", "-mno-avx512vl")
     allFeats = [minBound .. maxBound :: X86Feature]
     enabledFlags = [fst (flagPair f) | f <- allFeats, hasX86Feature fs f]
     disabledFlags = [snd (flagPair f) | f <- allFeats, not (hasX86Feature fs f)]

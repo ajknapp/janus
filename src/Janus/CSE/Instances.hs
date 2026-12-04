@@ -2332,6 +2332,16 @@ instance (CmdDynamicAligned m e) => CmdDynamicAligned (CSEM m e) (CSEExp e) wher
       (Just BindVoidPtr)
       (HCons sz (HCons al HNil))
       (\(HCons vsz (HCons val HNil)) -> alignedMalloc vsz val)
+  scratchAcquire sz =
+    emitEffectVal
+      (TR.typeRep @(Ptr ()))
+      (Just BindVoidPtr)
+      (HCons sz HNil)
+      (\(HCons vsz HNil) -> scratchAcquire vsz)
+  scratchRelease p =
+    emitEffectUnit
+      (HCons p HNil)
+      (\(HCons vp HNil) -> scratchRelease vp)
 
 instance (CmdMemCopy m e) => CmdMemCopy (CSEM m e) (CSEExp e) where
   cmdMemcpy dst src n =
@@ -2710,6 +2720,10 @@ instance (CmdPrefetch m e) => CmdPrefetch (CSEM m e) (CSEExp e) where
     emitEffectUnit
       (HCons p HNil)
       (\(HCons p' HNil) -> prefetchRead loc p')
+  prefetchWrite loc p =
+    emitEffectUnit
+      (HCons p HNil)
+      (\(HCons p' HNil) -> prefetchWrite loc p')
 
 instance (CmdWMMA m e) => CmdWMMA (CSEM m e) (CSEExp e) where
   wmmaMmaTileFP16 acc pa lda pb ldb pc ldc =

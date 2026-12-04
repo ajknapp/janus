@@ -175,11 +175,51 @@ instance {-# OVERLAPPING #-} (SIMDShape n a, CPUSIMDElem a, JanusLitC a) => Num 
     pure (RVal r)
   fromInteger k = vsplat (fromInteger k)
 
+x86Add512 :: forall a. (SIMDElem a) => X86Features -> Exp -> Exp -> JanusCM Exp
+x86Add512 _ a b = pure $ case simdElemTag (Proxy @a) of
+  JanusElemInt8 -> cCall "_mm512_add_epi8" [a, b]
+  JanusElemWord8 -> cCall "_mm512_add_epi8" [a, b]
+  JanusElemInt16 -> cCall "_mm512_add_epi16" [a, b]
+  JanusElemWord16 -> cCall "_mm512_add_epi16" [a, b]
+  JanusElemInt32 -> cCall "_mm512_add_epi32" [a, b]
+  JanusElemWord32 -> cCall "_mm512_add_epi32" [a, b]
+  JanusElemInt64 -> cCall "_mm512_add_epi64" [a, b]
+  JanusElemWord64 -> cCall "_mm512_add_epi64" [a, b]
+  JanusElemFloat -> cCall "_mm512_add_ps" [a, b]
+  JanusElemDouble -> cCall "_mm512_add_pd" [a, b]
+
+x86Sub512 :: forall a. (SIMDElem a) => X86Features -> Exp -> Exp -> JanusCM Exp
+x86Sub512 _ a b = pure $ case simdElemTag (Proxy @a) of
+  JanusElemInt8 -> cCall "_mm512_sub_epi8" [a, b]
+  JanusElemWord8 -> cCall "_mm512_sub_epi8" [a, b]
+  JanusElemInt16 -> cCall "_mm512_sub_epi16" [a, b]
+  JanusElemWord16 -> cCall "_mm512_sub_epi16" [a, b]
+  JanusElemInt32 -> cCall "_mm512_sub_epi32" [a, b]
+  JanusElemWord32 -> cCall "_mm512_sub_epi32" [a, b]
+  JanusElemInt64 -> cCall "_mm512_sub_epi64" [a, b]
+  JanusElemWord64 -> cCall "_mm512_sub_epi64" [a, b]
+  JanusElemFloat -> cCall "_mm512_sub_ps" [a, b]
+  JanusElemDouble -> cCall "_mm512_sub_pd" [a, b]
+
+x86Mul512 :: forall a. (SIMDElem a) => X86Features -> Exp -> Exp -> JanusCM Exp
+x86Mul512 fs a b = case simdElemTag (Proxy @a) of
+  JanusElemFloat -> pure $ cCall "_mm512_mul_ps" [a, b]
+  JanusElemDouble -> pure $ cCall "_mm512_mul_pd" [a, b]
+  JanusElemInt16 -> pure $ cCall "_mm512_mullo_epi16" [a, b]
+  JanusElemWord16 -> pure $ cCall "_mm512_mullo_epi16" [a, b]
+  JanusElemInt32 -> pure $ cCall "_mm512_mullo_epi32" [a, b]
+  JanusElemWord32 -> pure $ cCall "_mm512_mullo_epi32" [a, b]
+  _ -> do
+    let pa = Proxy @a
+    rlo <- x86Mul256 @a fs (extractLo512 pa a) (extractLo512 pa b)
+    rhi <- x86Mul256 @a fs (extractHi512 pa a) (extractHi512 pa b)
+    pure (combine512 pa rlo rhi)
+
 -- 4. ExpSIMDArith
 instance (SIMDShape n a, CPUSIMDElem a) => ExpSIMDArith LinuxX86_64C n a where
-  vadd = liftX86Bin @n @a (x86Add128 @a) (Just (x86Add256 @a))
-  vsub = liftX86Bin @n @a (x86Sub128 @a) (Just (x86Sub256 @a))
-  vmul = liftX86Bin @n @a (x86Mul128 @a) (Just (x86Mul256 @a))
+  vadd = liftX86Bin512 @n @a (x86Add128 @a) (Just (x86Add256 @a)) (Just (x86Add512 @a))
+  vsub = liftX86Bin512 @n @a (x86Sub128 @a) (Just (x86Sub256 @a)) (Just (x86Sub512 @a))
+  vmul = liftX86Bin512 @n @a (x86Mul128 @a) (Just (x86Mul256 @a)) (Just (x86Mul512 @a))
   vneg v
     | simdElemIsFloat (Proxy @a) =
         let signMask128 _ x =

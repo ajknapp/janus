@@ -33,7 +33,7 @@ where
 
 import Control.Exception (try)
 import Control.Lens ((&), (.~))
-import Control.Monad (forM_)
+import Control.Monad (forM_, when)
 import Data.List (isInfixOf, nub, sort)
 import Data.Maybe (isJust, isNothing)
 import Data.Proxy (Proxy (..))
@@ -478,14 +478,28 @@ testCPUBLISAndCodegen =
       Right v -> assertVecApprox "2-pass O(N) DejaFu scan" 1e-9 refScan v
       Left cond -> assertFailure ("2-pass scan DejaFu failed: " <> show cond)
 
-    -- 5. Codegen assertions: LinuxX86_64 C code contains SIMD intrinsics + pragmas + prefetch!
+    -- 5. Codegen assertions: LinuxX86_64 C code contains SIMD intrinsics + pragmas + prefetch + restrict + scratch pool!
     let gemm64 :: Tab (IxProd (IxFin 64) (IxFin 64)) (Expr Float) -> Tab (IxProd (IxFin 64) (IxFin 64)) (Expr Float) -> Tab (IxProd (IxFin 64) (IxFin 64)) (Expr Float)
         gemm64 = matmulT
     cSrc <- showTensorFnC ilpCpu emptyDimEnv "blis_gemm" gemm64
     assertBool "showTensorFnC emits <immintrin.h>" ("immintrin.h" `isInfixOf` cSrc)
-    assertBool "showTensorFnC emits SIMD FMA intrinsic" ("_mm256_fmadd_ps" `isInfixOf` cSrc || "_mm_fmadd_ps" `isInfixOf` cSrc || "_mm256_mul_ps" `isInfixOf` cSrc)
+    assertBool "showTensorFnC emits SIMD FMA intrinsic" ("_mm512_fmadd_ps" `isInfixOf` cSrc || "_mm256_fmadd_ps" `isInfixOf` cSrc || "_mm_fmadd_ps" `isInfixOf` cSrc || "_mm256_mul_ps" `isInfixOf` cSrc)
     assertBool "showTensorFnC emits #pragma GCC ivdep" ("ivdep" `isInfixOf` cSrc)
-    assertBool "showTensorFnC emits __builtin_prefetch" ("__builtin_prefetch" `isInfixOf` cSrc)
+    assertBool "showTensorFnC emits __builtin_prefetch (write-intent RFO)" ("__builtin_prefetch" `isInfixOf` cSrc)
+    assertBool "showTensorFnC uses persistent scratch pool" ("janus_abt_scratch_acquire" `isInfixOf` cSrc)
+    assertBool "showTensorFnC unpacks parallel worker pointers with __restrict" ("__restrict" `isInfixOf` cSrc)
+
+    -- 6. AVX-512 512-bit ZMM codegen & native parity (when host supports AVX-512F)
+    hostCpu <- observeHostCPUProfile
+    when (cpuSimdBytes hostCpu >= 64) $ do
+      let avx512Cfg = ilpCpu {ccHardwareProfile = hostCpu}
+      cSrc512 <- showTensorFnC avx512Cfg emptyDimEnv "blis_gemm_avx512" gemm64
+      assertBool "AVX-512 showTensorFnC emits _mm512_fmadd_ps" ("_mm512_fmadd_ps" `isInfixOf` cSrc512)
+      let a64 = VS.generate (64 * 64) (\k -> fromIntegral ((k * 7) `mod` 13 - 6) * 0.25 :: Float)
+          b64 = VS.generate (64 * 64) (\k -> fromIntegral ((k * 11) `mod` 15 - 7) * 0.25 :: Float)
+      ref64 <- runTensorIO defaultCompileConfig emptyDimEnv gemm64 a64 b64
+      out64 <- runTensorC bCfg avx512Cfg emptyDimEnv gemm64 a64 b64
+      assertVecApprox "AVX-512 64x64 Float BLIS GEMM parity" 1e-3 ref64 out64
 
 --------------------------------------------------------------------------------
 -- 6. Full-Program CUDA C++ Inspection & Native GPU Execution (evalTensorCUDA)

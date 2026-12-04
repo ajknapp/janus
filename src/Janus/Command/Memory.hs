@@ -41,9 +41,10 @@ import qualified Foreign.Marshal.Utils as MarshalUtils
 import Foreign.Ptr (Ptr, castPtr, plusPtr)
 import qualified Foreign.Ptr as Ptr
 import qualified Foreign.Storable as Storable
-import Janus.Backend.C.Quote (freshCId, freshCVar, getCType, jcStms)
+import Janus.Backend.C.Quote (freshCId, freshCVar, getCType, jcFuncs, jcStms)
 import Janus.Backend.C.Raw
 import Janus.CBits ()
+import Janus.CBits.Argobots (c_janus_abt_scratch_acquire, c_janus_abt_scratch_release)
 import Janus.Command.Ref (CmdRef (..), JanusCRefT (..))
 import Janus.Typed (JanusTyped)
 import Language.C.Quote
@@ -242,15 +243,25 @@ instance CmdMem (JanusCMT t) (JanusCT t) where
       JC -> janusCFFICall (Just "stdlib.h") "free" p
 
 -- | Janus memory primitive supporting arbitrary power-of-2 alignments @>= 64@
--- paired with Janus 'free'.
+-- paired with Janus 'free', plus persistent 64-byte-aligned scratch buffers
+-- ('scratchAcquire'\/'scratchRelease') that reuse mapped virtual pages across
+-- calls to avoid per-invocation @mmap@\/@munmap@ soft page faults.
 class (CmdMem m e) => CmdDynamicAligned m e | m -> e, e -> m where
   alignedMalloc :: e Int64 -> e Int64 -> m (e (Ptr ()))
+  scratchAcquire :: e Int64 -> m (e (Ptr ()))
+  scratchAcquire = malloc
+  scratchRelease :: e (Ptr ()) -> m ()
+  scratchRelease = free
 
 instance CmdDynamicAligned IO Identity where
   alignedMalloc (Identity sz) (Identity al) =
     let effAl = max (fromIntegral janusSIMDAlignment) al
         rawSz = max 0 sz
      in Identity <$> c_janus_aligned_alloc (fromIntegral effAl) (fromIntegral rawSz)
+  scratchAcquire (Identity sz) =
+    Identity <$> c_janus_abt_scratch_acquire (fromIntegral (max 0 sz))
+  scratchRelease (Identity p) =
+    c_janus_abt_scratch_release p
 
 instance CmdDynamicAligned (JanusCMT t) (JanusCT t) where
   alignedMalloc (JanusC msz) (JanusC mal) = do
@@ -276,6 +287,62 @@ instance CmdDynamicAligned (JanusCMT t) (JanusCT t) where
           }
         |]
         pure (JanusC (pure (RVal pExp)))
+  scratchAcquire (JanusC msz) = do
+    backend <- asks _jcfiBackend
+    case backend of
+      JCUDA -> malloc (JanusC msz)
+      JC -> do
+        RVal szE <- liftJanusCM msz
+        (pId, pExp) <- freshCVar "scratch"
+        let align = fromIntegral janusSIMDAlignment :: Word
+            mask = fromIntegral (janusSIMDAlignment - 1) :: Word
+        [jcFuncs|
+          #include <stddef.h>
+          extern void *janus_abt_scratch_acquire(size_t) __attribute__((weak));
+          void *(*janus_abt_scratch_acquire_hook)(size_t) __attribute__((weak)) = NULL;
+        |]
+        [jcStms|
+          #include <stdlib.h>
+          #include <stddef.h>
+          void *$id:pId;
+          {
+            size_t janus_sz = (size_t)$exp:szE;
+            if (janus_abt_scratch_acquire_hook != NULL) {
+              $id:pId = janus_abt_scratch_acquire_hook(janus_sz);
+            } else if (janus_abt_scratch_acquire != NULL) {
+              $id:pId = janus_abt_scratch_acquire(janus_sz);
+            } else {
+              size_t janus_alloc_sz = janus_sz == 0U ? $uint:align : ((janus_sz + $uint:mask) & ~$uint:mask);
+              $id:pId = aligned_alloc($uint:align, janus_alloc_sz);
+            }
+          }
+        |]
+        pure (JanusC (pure (RVal pExp)))
+  scratchRelease (JanusC mp) = do
+    backend <- asks _jcfiBackend
+    case backend of
+      JCUDA -> free (JanusC mp)
+      JC -> do
+        RVal pE <- liftJanusCM mp
+        [jcFuncs|
+          #include <stddef.h>
+          extern void janus_abt_scratch_release(void *) __attribute__((weak));
+          void (*janus_abt_scratch_release_hook)(void *) __attribute__((weak)) = NULL;
+        |]
+        [jcStms|
+          #include <stdlib.h>
+          #include <stddef.h>
+          {
+            void *janus_rel_p = $exp:pE;
+            if (janus_abt_scratch_release_hook != NULL) {
+              janus_abt_scratch_release_hook(janus_rel_p);
+            } else if (janus_abt_scratch_release != NULL) {
+              janus_abt_scratch_release(janus_rel_p);
+            } else {
+              free(janus_rel_p);
+            }
+          }
+        |]
 
 class (CmdMem m e) => CmdMemCopy m e | m -> e, e -> m where
   cmdMemcpy :: e (Ptr ()) -> e (Ptr ()) -> e Int64 -> m ()
@@ -401,6 +468,8 @@ instance CmdStackArray (JanusCMT t) (JanusCT t) where
 class (Monad m) => CmdPrefetch m e | m -> e, e -> m where
   prefetchRead :: Int -> e (Ptr a) -> m ()
   prefetchRead _ _ = pure ()
+  prefetchWrite :: Int -> e (Ptr a) -> m ()
+  prefetchWrite _ _ = pure ()
 
 instance CmdPrefetch IO Identity
 
@@ -411,3 +480,9 @@ instance CmdPrefetch (JanusCMT t) (JanusCT t) where
       RVal pExp <- liftJanusCM mp
       let locVal = max 0 (min 3 locality)
       [jcStms| __builtin_prefetch((const void *)$exp:pExp, 0, $int:locVal); |]
+  prefetchWrite locality (JanusC mp) = do
+    backend <- asks _jcfiBackend
+    when (backend == JC) $ do
+      RVal pExp <- liftJanusCM mp
+      let locVal = max 0 (min 3 locality)
+      [jcStms| __builtin_prefetch((const void *)$exp:pExp, 1, $int:locVal); |]

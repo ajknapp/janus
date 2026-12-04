@@ -424,7 +424,7 @@ solvePhase3CPUContractionTopK cfg cpu maxK cd =
       -- Constraint 2: Exact L1d working set (packed B micro-panel KC*NR + A micro-panel MR*KC)
       -- Allow soft slack when even minimum tiles exceed L1d (never infeasible).
       let minL1Need = fromIntegral (minimum kcCands * (minimum mrCands + minimum nrCands) * eb) :: Double
-          l1Budget = max minL1Need (0.75 * fromIntegral l1Cap)
+          l1Budget = max minL1Need (0.85 * fromIntegral l1Cap)
       addRowLe
         ( [(w, fromIntegral (kc * nr * eb)) | ((kc, nr), w) <- wKNR]
             <> [(w, fromIntegral (kc * mr * eb)) | ((kc, mr), w) <- wKMR]
@@ -623,7 +623,7 @@ solvePhase3CPUContractionTopK cfg cpu maxK cd =
 fallbackCPUContractionSchedule :: CPUProfile -> ContractionDims -> CPUMicroSchedule
 fallbackCPUContractionSchedule cpu cd =
   let vecW = simdLanesCPU cpu (cdElemTag cd) (cdElemBytes cd)
-      mr = min (max 1 (cdM cd)) 6
+      mr = min (max 1 (cdM cd)) (if cpuNumVecRegs cpu >= 32 then 12 else 6)
       nr = min (max 1 (cdN cd)) (max 1 (2 * vecW))
       kc = min (max 1 (cdK cd)) 128
       mc = min (max 1 (cdM cd)) 96

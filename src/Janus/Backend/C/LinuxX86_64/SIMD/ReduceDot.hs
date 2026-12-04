@@ -103,6 +103,36 @@ emitX86FloatShuffleReduce opName fallbackComb v@(JanusC mv) = JanusC $ do
       v1 <- emitLocalVal (namedCType "__m128d") (cCall ("_mm_" <> opName <> "_sd") [v128, sh])
       res <- emitLocalVal (namedCType "double") (cCall "_mm_cvtsd_f64" [v1])
       pure (RVal res)
+    (JanusElemFloat, 64) | hasX86Feature fs X86_AVX512F -> do
+      addHeader "immintrin.h"
+      RVal ev0 <- mv
+      v512 <- emitLocalVal (namedCType "__m512") ev0
+      lo256 <- emitLocalVal (namedCType "__m256") (extractLo512 (Proxy @Float) v512)
+      hi256 <- emitLocalVal (namedCType "__m256") (extractHi512 (Proxy @Float) v512)
+      v256 <- emitLocalVal (namedCType "__m256") (cCall ("_mm256_" <> opName <> "_ps") [lo256, hi256])
+      lo <- emitLocalVal (namedCType "__m128") (cCall "_mm256_castps256_ps128" [v256])
+      hi <- emitLocalVal (namedCType "__m128") (cCall "_mm256_extractf128_ps" [v256, cInt 1])
+      v128 <- emitLocalVal (namedCType "__m128") (cCall ("_mm_" <> opName <> "_ps") [lo, hi])
+      sh1 <- emitLocalVal (namedCType "__m128") (cCall "_mm_movehl_ps" [v128, v128])
+      v2 <- emitLocalVal (namedCType "__m128") (cCall ("_mm_" <> opName <> "_ps") [v128, sh1])
+      sh2 <- emitLocalVal (namedCType "__m128") (cCall "_mm_shuffle_ps" [v2, v2, cInt 1])
+      v1 <- emitLocalVal (namedCType "__m128") (cCall ("_mm_" <> opName <> "_ss") [v2, sh2])
+      res <- emitLocalVal (namedCType "float") (cCall "_mm_cvtss_f32" [v1])
+      pure (RVal res)
+    (JanusElemDouble, 64) | hasX86Feature fs X86_AVX512F -> do
+      addHeader "immintrin.h"
+      RVal ev0 <- mv
+      v512 <- emitLocalVal (namedCType "__m512d") ev0
+      lo256 <- emitLocalVal (namedCType "__m256d") (extractLo512 (Proxy @Double) v512)
+      hi256 <- emitLocalVal (namedCType "__m256d") (extractHi512 (Proxy @Double) v512)
+      v256 <- emitLocalVal (namedCType "__m256d") (cCall ("_mm256_" <> opName <> "_pd") [lo256, hi256])
+      lo <- emitLocalVal (namedCType "__m128d") (cCall "_mm256_castpd256_pd128" [v256])
+      hi <- emitLocalVal (namedCType "__m128d") (cCall "_mm256_extractf128_pd" [v256, cInt 1])
+      v128 <- emitLocalVal (namedCType "__m128d") (cCall ("_mm_" <> opName <> "_pd") [lo, hi])
+      sh <- emitLocalVal (namedCType "__m128d") (cCall "_mm_unpackhi_pd" [v128, v128])
+      v1 <- emitLocalVal (namedCType "__m128d") (cCall ("_mm_" <> opName <> "_sd") [v128, sh])
+      res <- emitLocalVal (namedCType "double") (cCall "_mm_cvtsd_f64" [v1])
+      pure (RVal res)
     _ -> getJanusC (emitX86Reduce fallbackComb v)
 
 instance (SIMDShape n a, CPUSIMDElem a, JanusCTyped a) => ExpSIMDReduce LinuxX86_64C n a where

@@ -429,9 +429,11 @@ observeHostCPUProfile = do
   fs <- observeHostX86Features
   hw <- queryHostCPUHwInfo
   let nCores = max 1 (hwNumPhysicalCores hw)
+      hasAvx512 = hasX86Feature fs X86_AVX512F
       hasAvx2 = hasX86Feature fs X86_AVX2
       hasAvx = hasX86Feature fs X86_AVX
-      simdB = if hasAvx || hasAvx2 then 32 else 16
+      simdB = if hasAvx512 then 64 else if hasAvx || hasAvx2 then 32 else 16
+      numVecRegs = if hasAvx512 then 32 else 16
       fmaUnits = if hasX86Feature fs X86_FMA then 2 else 1
       clk = max 1.0 (hwClockGHz hw)
       l1Bw = fromIntegral simdB * 2.0 * clk * 1.0e9
@@ -443,7 +445,7 @@ observeHostCPUProfile = do
         cpuX86Features = fs,
         cpuNumCores = nCores,
         cpuSimdBytes = simdB,
-        cpuNumVecRegs = 16,
+        cpuNumVecRegs = numVecRegs,
         cpuFmaUnitsPerCore = fmaUnits,
         cpuFmaLatency = 4,
         cpuClockGHz = clk,

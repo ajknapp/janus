@@ -129,12 +129,13 @@ x86FmaOp ::
   (SIMDShape n a, CPUSIMDElem a) =>
   String ->
   String ->
+  String ->
   (Exp -> Exp -> Exp -> Exp) ->
   LinuxX86_64C (SIMDVector LinuxX86_64C n a) ->
   LinuxX86_64C (SIMDVector LinuxX86_64C n a) ->
   LinuxX86_64C (SIMDVector LinuxX86_64C n a) ->
   LinuxX86_64C (SIMDVector LinuxX86_64C n a)
-x86FmaOp fn128 fn256 scalarFallback (JanusC ma) (JanusC mb) (JanusC mc) =
+x86FmaOp fn128 fn256 fn512 scalarFallback (JanusC ma) (JanusC mb) (JanusC mc) =
   JanusC $ do
     addHeader "math.h"
     ty <- getJanusCType (Proxy @(SIMDVector LinuxX86_64C n a))
@@ -146,13 +147,23 @@ x86FmaOp fn128 fn256 scalarFallback (JanusC ma) (JanusC mb) (JanusC mc) =
     eb <- emitLocalVal ty eb0
     ec <- emitLocalVal ty ec0
     let b = simdBytes (Proxy @n) (Proxy @a)
+        pa = Proxy @a
+        fma256Half ty256 x y z =
+          if x86Has256Reg fs pa
+            then emitLocalVal ty256 (cCall fn256 [x, y, z])
+            else do
+              rlo <- fromXMM128 @a 16 (cCall fn128 [cMember x "lo", cMember y "lo", cMember z "lo"])
+              rhi <- fromXMM128 @a 16 (cCall fn128 [cMember x "hi", cMember y "hi", cMember z "hi"])
+              emitPairStruct ty256 rlo rhi
     if hasX86Feature fs X86_FMA
       then case b of
-        32 | x86Has256Reg fs (Proxy @a) -> RVal <$> emitLocalVal ty (cCall fn256 [ea, eb, ec])
-        32 -> do
-          rlo <- fromXMM128 @a 16 (cCall fn128 [cMember ea "lo", cMember eb "lo", cMember ec "lo"])
-          rhi <- fromXMM128 @a 16 (cCall fn128 [cMember ea "hi", cMember eb "hi", cMember ec "hi"])
+        64 | x86Has512Reg fs pa -> RVal <$> emitLocalVal ty (cCall fn512 [ea, eb, ec])
+        64 -> do
+          ty256 <- getX86Half256Type pa
+          rlo <- fma256Half ty256 (cMember ea "lo") (cMember eb "lo") (cMember ec "lo")
+          rhi <- fma256Half ty256 (cMember ea "hi") (cMember eb "hi") (cMember ec "hi")
           RVal <$> emitPairStruct ty rlo rhi
+        32 -> RVal <$> fma256Half ty ea eb ec
         _ -> do
           xa <- toXMM128 @a b ea
           xb <- toXMM128 @a b eb
@@ -190,13 +201,15 @@ instance (SIMDShape n a, CPUSIMDElem a, Floating a, FMA a) => ExpSIMDFloat Linux
               pure $ cCall "_mm_div_ps" [x, if simdBytes (Proxy @n) (Proxy @a) == 8 then paddedY2 else paddedY]
           | otherwise = pure $ cCall (if isF32 then "_mm_div_ps" else "_mm_div_pd") [x, y]
         div256 _ x y = pure $ cCall (if isF32 then "_mm256_div_ps" else "_mm256_div_pd") [x, y]
-     in liftX86Bin @n @a div128 (Just div256) a b
+        div512 _ x y = pure $ cCall (if isF32 then "_mm512_div_ps" else "_mm512_div_pd") [x, y]
+     in liftX86Bin512 @n @a div128 (Just div256) (Just div512) a b
 
   vsqrt =
     let isF32 = simdElemTag (Proxy @a) == JanusElemFloat
-     in liftX86Un @n @a
+     in liftX86Un512 @n @a
           (\_ x -> pure $ cCall (if isF32 then "_mm_sqrt_ps" else "_mm_sqrt_pd") [x])
           (Just (\_ x -> pure $ cCall (if isF32 then "_mm256_sqrt_ps" else "_mm256_sqrt_pd") [x]))
+          (Just (\_ x -> pure $ cCall (if isF32 then "_mm512_sqrt_ps" else "_mm512_sqrt_pd") [x]))
 
   vrsqrtApprox v
     | simdElemTag (Proxy @a) == JanusElemFloat =
@@ -215,22 +228,22 @@ instance (SIMDShape n a, CPUSIMDElem a, Floating a, FMA a) => ExpSIMDFloat Linux
   vfma =
     let isF32 = simdElemTag (Proxy @a) == JanusElemFloat
         cFma = if isF32 then "fmaf" else "fma"
-     in x86FmaOp @n @a (if isF32 then "_mm_fmadd_ps" else "_mm_fmadd_pd") (if isF32 then "_mm256_fmadd_ps" else "_mm256_fmadd_pd") (\x y z -> cCall cFma [x, y, z])
+     in x86FmaOp @n @a (if isF32 then "_mm_fmadd_ps" else "_mm_fmadd_pd") (if isF32 then "_mm256_fmadd_ps" else "_mm256_fmadd_pd") (if isF32 then "_mm512_fmadd_ps" else "_mm512_fmadd_pd") (\x y z -> cCall cFma [x, y, z])
 
   vfms =
     let isF32 = simdElemTag (Proxy @a) == JanusElemFloat
         cFma = if isF32 then "fmaf" else "fma"
-     in x86FmaOp @n @a (if isF32 then "_mm_fmsub_ps" else "_mm_fmsub_pd") (if isF32 then "_mm256_fmsub_ps" else "_mm256_fmsub_pd") (\x y z -> cCall cFma [x, y, UnOp Negate z noLoc])
+     in x86FmaOp @n @a (if isF32 then "_mm_fmsub_ps" else "_mm_fmsub_pd") (if isF32 then "_mm256_fmsub_ps" else "_mm256_fmsub_pd") (if isF32 then "_mm512_fmsub_ps" else "_mm512_fmsub_pd") (\x y z -> cCall cFma [x, y, UnOp Negate z noLoc])
 
   vfnma =
     let isF32 = simdElemTag (Proxy @a) == JanusElemFloat
         cFma = if isF32 then "fmaf" else "fma"
-     in x86FmaOp @n @a (if isF32 then "_mm_fnmadd_ps" else "_mm_fnmadd_pd") (if isF32 then "_mm256_fnmadd_ps" else "_mm256_fnmadd_pd") (\x y z -> cCall cFma [UnOp Negate x noLoc, y, z])
+     in x86FmaOp @n @a (if isF32 then "_mm_fnmadd_ps" else "_mm_fnmadd_pd") (if isF32 then "_mm256_fnmadd_ps" else "_mm256_fnmadd_pd") (if isF32 then "_mm512_fnmadd_ps" else "_mm512_fnmadd_pd") (\x y z -> cCall cFma [UnOp Negate x noLoc, y, z])
 
   vfnms =
     let isF32 = simdElemTag (Proxy @a) == JanusElemFloat
         cFma = if isF32 then "fmaf" else "fma"
-     in x86FmaOp @n @a (if isF32 then "_mm_fnmsub_ps" else "_mm_fnmsub_pd") (if isF32 then "_mm256_fnmsub_ps" else "_mm256_fnmsub_pd") (\x y z -> cCall cFma [UnOp Negate x noLoc, y, UnOp Negate z noLoc])
+     in x86FmaOp @n @a (if isF32 then "_mm_fnmsub_ps" else "_mm_fnmsub_pd") (if isF32 then "_mm256_fnmsub_ps" else "_mm256_fnmsub_pd") (if isF32 then "_mm512_fnmsub_ps" else "_mm512_fnmsub_pd") (\x y z -> cCall cFma [UnOp Negate x noLoc, y, UnOp Negate z noLoc])
 
   vmulAdd a b c =
     JanusC $ do

@@ -83,10 +83,13 @@ uint64_t janus_query_x86_features(void) {
 
   int osxsave = (ecx & (1u << 27)) != 0;
   int os_ymm = 0;
+  int os_zmm = 0;
   if (osxsave) {
     unsigned int xcr0_lo = 0, xcr0_hi = 0;
     __asm__ __volatile__("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
     os_ymm = ((xcr0_lo & 0x6u) == 0x6u);
+    /* XCR0 bits 1 (XMM), 2 (YMM), 5 (opmask), 6 (ZMM_Hi256), 7 (Hi16_ZMM) = 0xE6 */
+    os_zmm = ((xcr0_lo & 0xe6u) == 0xe6u);
   }
 
   if (os_ymm && (ecx & (1u << 28))) {
@@ -102,6 +105,13 @@ uint64_t janus_query_x86_features(void) {
     if (ebx7 & (1u << 8)) feat |= JANUS_X86_BMI2;
     if (os_ymm && (feat & JANUS_X86_AVX) && (ebx7 & (1u << 5))) {
       feat |= JANUS_X86_AVX2;
+    }
+    if (os_zmm && (feat & JANUS_X86_AVX2) && (ebx7 & (1u << 16))) {
+      feat |= JANUS_X86_AVX512F;
+      if (ebx7 & (1u << 17)) feat |= JANUS_X86_AVX512DQ;
+      if (ebx7 & (1u << 28)) feat |= JANUS_X86_AVX512CD;
+      if (ebx7 & (1u << 30)) feat |= JANUS_X86_AVX512BW;
+      if (ebx7 & (1u << 31)) feat |= JANUS_X86_AVX512VL;
     }
   }
 
