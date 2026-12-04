@@ -36,17 +36,21 @@ module Janus.Tensor
     module Janus.Tensor.PRNG,
     module Janus.Tensor.Contract,
     module Janus.Tensor.Bench,
+    module Janus.Backend.C.Hardware,
     module Janus.Tensor.Compile,
     module Janus.Tensor.Compile.CSE,
     module Janus.Tensor.Compile.Cluster,
     module Janus.Tensor.Compile.Fuse,
     module Janus.Tensor.Compile.ILP,
+    module Janus.Tensor.Compile.Layout,
+    module Janus.Tensor.Compile.LoopSchedule,
     module Janus.Tensor.Compile.Schedule,
     module Janus.Tensor.Lower.CPU,
     module Janus.Tensor.Lower.CUDA,
   )
 where
 
+import Janus.Backend.C.Hardware
 import Janus.Tensor.Algebra
 import Janus.Tensor.Bench
 import Janus.Tensor.Compile
@@ -54,6 +58,8 @@ import Janus.Tensor.Compile.CSE
 import Janus.Tensor.Compile.Cluster
 import Janus.Tensor.Compile.Fuse
 import Janus.Tensor.Compile.ILP
+import Janus.Tensor.Compile.Layout
+import Janus.Tensor.Compile.LoopSchedule
 import Janus.Tensor.Compile.Schedule
 import Janus.Tensor.Contract
 import Janus.Tensor.Custom

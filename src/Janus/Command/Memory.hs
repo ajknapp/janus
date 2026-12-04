@@ -22,6 +22,7 @@ module Janus.Command.Memory
     CmdStorable (..),
     CmdRefPtr (..),
     CmdStackArray (..),
+    CmdPrefetch (..),
   )
 where
 
@@ -386,11 +387,27 @@ instance CmdStackArray IO Identity where
 
 instance CmdStackArray (JanusCMT t) (JanusCT t) where
   withStackBytes nBytes k = do
-    let nWords = max 1 ((max 8 nBytes + 7) `div` 8)
+    let sz = max 64 (((max 1 nBytes + 63) `div` 64) * 64)
     w8PtrTy <- getCType (Proxy @(Ptr Word8))
     vid <- freshCId "stack_buf"
     [jcStms|
       #include <stdint.h>
-      uint64_t $id:vid[$int:nWords];
+      __attribute__((aligned(64))) uint8_t $id:vid[$int:sz];
     |]
     k (JanusC (pure (RVal (Cast w8PtrTy (Var vid noLoc) noLoc))))
+
+-- | Optional software cache-line prefetching (emits @__builtin_prefetch@ on
+-- CPU C targets; clean no-op on interpreters/simulators/CUDA).
+class (Monad m) => CmdPrefetch m e | m -> e, e -> m where
+  prefetchRead :: Int -> e (Ptr a) -> m ()
+  prefetchRead _ _ = pure ()
+
+instance CmdPrefetch IO Identity
+
+instance CmdPrefetch (JanusCMT t) (JanusCT t) where
+  prefetchRead locality (JanusC mp) = do
+    backend <- asks _jcfiBackend
+    when (backend == JC) $ do
+      RVal pExp <- liftJanusCM mp
+      let locVal = max 0 (min 3 locality)
+      [jcStms| __builtin_prefetch((const void *)$exp:pExp, 0, $int:locVal); |]

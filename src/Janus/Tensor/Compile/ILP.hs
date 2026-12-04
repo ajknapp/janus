@@ -45,6 +45,12 @@ import qualified Data.IntMap.Strict as IM
 import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
 import qualified Data.Set as Set
+import Janus.Backend.C.Hardware
+  ( HardwareProfile (..),
+    MathPrecisionPolicy (..),
+    a100Profile,
+    defaultCPUProfile,
+  )
 import Janus.Tensor.Algebra (TensorScalar)
 import Janus.Tensor.Compile.Cluster
   ( ClusterPlan (..),
@@ -54,6 +60,7 @@ import Janus.Tensor.Compile.Cluster
     SomeClusterBinding (..),
     SomeScatterOp (..),
     SomeSeqScanOp (..),
+    clusterId,
     clusterManifestOutputs,
   )
 import Janus.Tensor.Compile.Fuse (defaultFuseConfig, fuseNode)
@@ -62,6 +69,10 @@ import Janus.Tensor.Compile.ILP.Cost
     cpuILPCostModel,
     gpuILPCostModel,
     memoryFirstILPCostModel,
+  )
+import Janus.Tensor.Compile.ILP.LoopModel
+  ( Phase3Config (..),
+    solvePhase3ForCluster,
   )
 import Janus.Tensor.Compile.ILP.Model
   ( FusionGraph (..),
@@ -72,8 +83,13 @@ import Janus.Tensor.Compile.ILP.Model
     solvePhase1Fusion,
   )
 import Janus.Tensor.Compile.ILP.Remat (RematResult (..), rematerializeForBudget)
-import Janus.Tensor.Compile.ILP.Schedule (scheduleClustersAndPackMulti)
+import Janus.Tensor.Compile.ILP.Schedule (scheduleClustersAndPackMultiWithLayouts)
 import Janus.Tensor.Compile.ILP.Solver (SolverConfig (..), defaultSolverConfig)
+import Janus.Tensor.Compile.LoopSchedule
+  ( scheduleIsTiled,
+    scheduleIsVectorized,
+    scheduleUsesWMMA,
+  )
 import Janus.Tensor.Compile.Schedule
   ( ScheduledPlan (..),
     SomeStage (..),
@@ -103,12 +119,16 @@ data OptBackend
 
 data ILPConfig = ILPConfig
   { ilpCostModel :: !ILPCostModel,
+    ilpHardwareProfile :: !HardwareProfile,
+    ilpPrecisionPolicy :: !MathPrecisionPolicy,
     ilpTimeLimitMs :: !Int,
     ilpMipRelGap :: !Double,
     ilpThreads :: !Int,
     ilpRecognizeContractions :: !Bool,
     ilpEnableHorizontalFusion :: !Bool,
     ilpEnableDiagonalFusion :: !Bool,
+    ilpEnableLayoutOpt :: !Bool,
+    ilpEnableLoopSchedule :: !Bool,
     ilpEnablePeakMemSchedule :: !Bool,
     ilpMaxClusterSize :: !Int,
     ilpMaxHorizDegree :: !Int,
@@ -126,12 +146,16 @@ defaultCPUILPConfig :: ILPConfig
 defaultCPUILPConfig =
   ILPConfig
     { ilpCostModel = cpuILPCostModel,
+      ilpHardwareProfile = HWProfileCPU defaultCPUProfile,
+      ilpPrecisionPolicy = PrecisionRelaxedAssoc,
       ilpTimeLimitMs = 500,
       ilpMipRelGap = 5.0e-2,
       ilpThreads = 1,
       ilpRecognizeContractions = True,
       ilpEnableHorizontalFusion = True,
       ilpEnableDiagonalFusion = True,
+      ilpEnableLayoutOpt = True,
+      ilpEnableLoopSchedule = True,
       ilpEnablePeakMemSchedule = True,
       ilpMaxClusterSize = 16,
       ilpMaxHorizDegree = 16,
@@ -144,6 +168,7 @@ defaultGPUILPConfig :: ILPConfig
 defaultGPUILPConfig =
   defaultCPUILPConfig
     { ilpCostModel = gpuILPCostModel,
+      ilpHardwareProfile = HWProfileGPU a100Profile,
       ilpTargetCUDA = True
     }
 
@@ -195,12 +220,18 @@ optimizeMultiNodeILP cfg planCfg dEnv roots0 = do
             scThreads = ilpThreads cfg,
             scQuiet = True
           }
+      effHw = case (ilpTargetCUDA cfg, ilpHardwareProfile cfg) of
+        (True, HWProfileCPU _) -> HWProfileGPU a100Profile
+        (False, HWProfileGPU _) -> HWProfileCPU defaultCPUProfile
+        (_, hw) -> hw
       p1Cfg =
         ILPPhase1Config
           { p1CostModel = ilpCostModel cfg,
+            p1HardwareProfile = effHw,
             p1SolverConfig = solverCfg,
             p1EnableHorizontal = ilpEnableHorizontalFusion cfg,
             p1EnableDiagonal = ilpEnableDiagonalFusion cfg,
+            p1EnableLayoutOpt = ilpEnableLayoutOpt cfg,
             p1MaxClusterSize = ilpMaxClusterSize cfg,
             p1MaxHorizDegree = ilpMaxHorizDegree cfg,
             p1TargetCUDA = ilpTargetCUDA cfg
@@ -218,8 +249,12 @@ optimizeMultiNodeILP cfg planCfg dEnv roots0 = do
       rootDig = case rawDigs of (d : _) -> d; [] -> error "optimizeMultiNodeILP: impossible"
       outDigSet = Set.fromList rawDigs
   p1Sol <- solvePhase1Fusion p1Cfg fg
-  let (ordered0, slotMap0, totalScratch0) =
-        scheduleClustersAndPackMulti
+  let layouts = p1Layouts p1Sol
+      layoutDims = p1LayoutDims p1Sol
+      (ordered0, slotMap0, totalScratch0) =
+        scheduleClustersAndPackMultiWithLayouts
+          layouts
+          layoutDims
           (ilpEnablePeakMemSchedule cfg)
           solverCfg
           outDigSet
@@ -243,6 +278,27 @@ optimizeMultiNodeILP cfg planCfg dEnv roots0 = do
               (d, _, _) <- clusterManifestOutputs cl,
               not (Set.member d outDigSet)
           ]
+      p3Cfg =
+        Phase3Config
+          { p3Hardware = effHw,
+            p3Precision = ilpPrecisionPolicy cfg,
+            p3SolverConfig =
+              solverCfg
+                { scTimeLimitMs = min 100 (max 20 (ilpTimeLimitMs cfg `div` 4)),
+                  scMipRelGap = 1.0e-3
+                }
+          }
+      schedules =
+        if not (ilpEnableLoopSchedule cfg)
+          then IM.empty
+          else
+            IM.fromList
+              [ (clusterId cl, solvePhase3ForCluster p3Cfg dEnv cl)
+                | cl <- finalClusters
+              ]
+      nTiled = length [() | s <- IM.elems schedules, scheduleIsTiled s]
+      nVec = length [() | s <- IM.elems schedules, scheduleIsVectorized s]
+      nWmma = length [() | s <- IM.elems schedules, scheduleUsesWMMA s]
       stats =
         ILPStats
           { isNumIRNodes = IM.size (fgNodes fg),
@@ -253,6 +309,10 @@ optimizeMultiNodeILP cfg planCfg dEnv roots0 = do
             isPhase1Objective = p1Objective p1Sol,
             isPhase2PeakBytes = finalScratch,
             isNumRematClusters = nRemats,
+            isNumNonDefaultLayouts = Map.size layouts,
+            isNumTiledClusters = nTiled,
+            isNumVectorizedClusters = nVec,
+            isNumWMMAClusters = nWmma,
             isUsedFallback = False
           }
   pure
@@ -264,6 +324,10 @@ optimizeMultiNodeILP cfg planCfg dEnv roots0 = do
         cpClusters = finalClusters,
         cpSlots = finalSlotMap,
         cpStepSlots = finalStepSlots,
+        cpLayouts = layouts,
+        cpLayoutDims = layoutDims,
+        cpSchedules = schedules,
+        cpHardware = Just effHw,
         cpScratchBytes = finalScratch,
         cpIsStatic = fgAllStatic fg,
         cpStats = stats
@@ -332,6 +396,10 @@ classicPlanToClusterPlan dEnv sp =
             isPhase1Objective = 0.0,
             isPhase2PeakBytes = spScratchBytes sp,
             isNumRematClusters = 0,
+            isNumNonDefaultLayouts = 0,
+            isNumTiledClusters = 0,
+            isNumVectorizedClusters = 0,
+            isNumWMMAClusters = 0,
             isUsedFallback = True
           }
    in ClusterPlan
@@ -342,6 +410,10 @@ classicPlanToClusterPlan dEnv sp =
           cpClusters = clusters,
           cpSlots = spSlots sp,
           cpStepSlots = IM.empty,
+          cpLayouts = Map.empty,
+          cpLayoutDims = Map.empty,
+          cpSchedules = IM.empty,
+          cpHardware = Nothing,
           cpScratchBytes = spScratchBytes sp,
           cpIsStatic = spIsStatic sp,
           cpStats = stats

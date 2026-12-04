@@ -209,6 +209,12 @@ $( let mkCUDACPUBackend expTy monadTy refTy baseM =
              withRefPtr :: forall b. $refTy a -> ($expTy (Ptr a) -> $monadTy b) -> $monadTy b
              withRefPtr = coerce (cudaWithRefPtr @($baseM) @a @b)
 
+           instance M.CmdStackArray $monadTy $expTy where
+             withStackBytes :: forall b. Int -> ($expTy (Ptr Word8) -> $monadTy b) -> $monadTy b
+             withStackBytes = coerce (cudaWithStackBytes @($baseM) @b)
+
+           instance M.CmdPrefetch $monadTy $expTy
+
            instance CmdCase $monadTy $expTy where
              switchCase_ :: $expTy Int64 -> [(Int, $monadTy ())] -> $monadTy () -> $monadTy ()
              switchCase_ = coerce (cudaSwitchCase_ @($baseM))

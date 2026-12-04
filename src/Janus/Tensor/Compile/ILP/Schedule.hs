@@ -25,9 +25,11 @@
 module Janus.Tensor.Compile.ILP.Schedule
   ( scheduleClustersAndPack,
     scheduleClustersAndPackMulti,
+    scheduleClustersAndPackMultiWithLayouts,
     orderClustersMinPeak,
     orderClustersMinPeakMulti,
     packClusterOrderMulti,
+    packClusterOrderMultiWithLayouts,
   )
 where
 
@@ -58,6 +60,7 @@ import Janus.Tensor.Compile.ILP.Solver
     solveMILP,
     varBool,
   )
+import Janus.Tensor.Compile.Layout (TensorLayout, layoutPhysicalSize)
 import Janus.Tensor.Compile.Schedule (BufferSlot (..), align64, packIntervals)
 import Janus.Tensor.IR (Digest)
 
@@ -69,7 +72,19 @@ packClusterOrderMulti ::
   Map.Map Digest Digest ->
   [FusedCluster] ->
   (Map.Map Digest BufferSlot, Int)
-packClusterOrderMulti outputDigs aliases ordered =
+packClusterOrderMulti = packClusterOrderMultiWithLayouts Map.empty Map.empty
+
+-- | Layout-aware variant of 'packClusterOrderMulti' sizing every intermediate
+-- buffer using 'layoutPhysicalSize' when a non-default 'TensorLayout' is chosen
+-- (enabling 2x-k! smaller packed triangular / banded buffers and safe padded slots).
+packClusterOrderMultiWithLayouts ::
+  Map.Map Digest TensorLayout ->
+  Map.Map Digest [Int] ->
+  Set.Set Digest ->
+  Map.Map Digest Digest ->
+  [FusedCluster] ->
+  (Map.Map Digest BufferSlot, Int)
+packClusterOrderMultiWithLayouts layouts layoutDims outputDigs aliases ordered =
   let stepDeps =
         [ (idx, clusterDeps aliases cl)
           | (idx, cl) <- zip [0 :: Int ..] ordered
@@ -81,12 +96,16 @@ packClusterOrderMulti outputDigs aliases ordered =
           )
           Map.empty
           stepDeps
+      physElems dig nEl =
+        case (Map.lookup dig layouts, Map.lookup dig layoutDims) of
+          (Just lay, Just ds) -> layoutPhysicalSize ds lay
+          _ -> nEl
       intermediates =
         [ ( idx,
             Map.findWithDefault idx dig lastUseMap,
             dig,
-            align64 (nEl * eB),
-            nEl,
+            align64 (physElems dig nEl * eB),
+            physElems dig nEl,
             eB
           )
           | (idx, cl) <- zip [0 :: Int ..] ordered,
@@ -119,12 +138,23 @@ scheduleClustersAndPackMulti ::
   Map.Map Digest Digest ->
   [FusedCluster] ->
   ([FusedCluster], Map.Map Digest BufferSlot, Int)
-scheduleClustersAndPackMulti enableMilp solverCfg outputDigs aliases clusters0 =
+scheduleClustersAndPackMulti = scheduleClustersAndPackMultiWithLayouts Map.empty Map.empty
+
+scheduleClustersAndPackMultiWithLayouts ::
+  Map.Map Digest TensorLayout ->
+  Map.Map Digest [Int] ->
+  Bool ->
+  SolverConfig ->
+  Set.Set Digest ->
+  Map.Map Digest Digest ->
+  [FusedCluster] ->
+  ([FusedCluster], Map.Map Digest BufferSlot, Int)
+scheduleClustersAndPackMultiWithLayouts layouts layoutDims enableMilp solverCfg outputDigs aliases clusters0 =
   let ordered =
         if enableMilp && length clusters0 > 2
           then orderClustersMinPeakMulti solverCfg outputDigs aliases clusters0
           else topoSortDeterministic aliases clusters0
-      (slotMap, totalScratch) = packClusterOrderMulti outputDigs aliases ordered
+      (slotMap, totalScratch) = packClusterOrderMultiWithLayouts layouts layoutDims outputDigs aliases ordered
    in (ordered, slotMap, totalScratch)
 
 -- | Build producer map and directed cluster dependency edges @(srcIdx, dstIdx)@.

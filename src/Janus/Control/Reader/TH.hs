@@ -652,6 +652,7 @@ deriveJanusReader spec = do
 
       instance (CmdRange $mQ $eQ) => CmdRange $mTyQ $eTyQ where
         rangeM = coerce (rangeM @($rMonQ) @($rExpQ))
+        rangeHintM = coerce (rangeHintM @($rMonQ) @($rExpQ))
 
       instance (CmdCase $mQ $eQ) => CmdCase $mTyQ $eTyQ where
         switchCase_ tag cases def =

@@ -1,4 +1,5 @@
 {-# LANGUAGE ConstraintKinds #-}
+{-# LANGUAGE DataKinds #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE KindSignatures #-}
@@ -15,6 +16,8 @@ module Janus.Backend.C.CUDA
     module Janus.Backend.C.CUDA.Runtime,
     module Janus.Backend.C.CUDA.SharedMem,
     module Janus.Backend.C.CUDA.Warp,
+    module Janus.Backend.C.CUDA.WMMA,
+    module Janus.Backend.C.CUDA.AsyncCopy,
     module Janus.Backend.C.CUDA.Atomic,
     module Janus.Backend.C.CUDA.CPUSIMD,
     module Janus.Backend.C.CUDA.SIMD.Base,
@@ -55,6 +58,7 @@ import Data.Functor.Identity (Identity (..))
 import Data.Int (Int32, Int64)
 import Data.Word (Word32, Word64)
 import Janus.Backend.C.Build (CBuildConfig)
+import Janus.Backend.C.CUDA.AsyncCopy
 import Janus.Backend.C.CUDA.Atomic
 import Janus.Backend.C.CUDA.CPU ()
 import Janus.Backend.C.CUDA.CPUSIMD
@@ -73,9 +77,13 @@ import Janus.Backend.C.CUDA.SIMD.Mem ()
 import Janus.Backend.C.CUDA.SIMD.ReduceDot
 import Janus.Backend.C.CUDA.SIMD.Shuffle ()
 import Janus.Backend.C.CUDA.Types
+import Janus.Backend.C.CUDA.WMMA
 import Janus.Backend.C.CUDA.Warp
+import Janus.Command.Memory (CmdPrefetch, CmdStackArray)
 import Janus.Constraints (CmdJanus)
+import Janus.Expression.SIMD (CmdSIMDMem, ExpSIMD, ExpSIMDArith, ExpSIMDFloat, ExpSIMDVec)
 import Janus.Expression.SpecialMath (ExpSpecialMath)
+import Janus.SPMD.Gang (CmdOptimalGang)
 import Janus.SPMD.Types (ExpPair)
 import Janus.Backend.C.Target (CUDAFeatures, TargetFeatureMap, cudaFeatureKey, cudaSM80, observeCUDAFeatures)
 import Janus.CSE
@@ -92,6 +100,20 @@ import Janus.CSE
 -- 'JanusCUDAMCSE'/'JanusCUDACSE', 'CUDAIOM'/'CUDAIO', and 'CUDADejaFuM'/'CUDADejaFu').
 type CmdCUDA m e =
   ( CmdJanus m e,
+    CmdStackArray m e,
+    CmdPrefetch m e,
+    CmdOptimalGang m e,
+    CmdWMMA m e,
+    CmdAsyncCopy m e,
+    ExpSIMD e,
+    ExpSIMDVec e 4 Float,
+    ExpSIMDArith e 4 Float,
+    ExpSIMDFloat e 4 Float,
+    CmdSIMDMem m e 4 Float,
+    ExpSIMDVec e 2 Double,
+    ExpSIMDArith e 2 Double,
+    ExpSIMDFloat e 2 Double,
+    CmdSIMDMem m e 2 Double,
     ExpPair e,
     ExpSpecialMath e Float,
     ExpSpecialMath e Double,

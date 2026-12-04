@@ -52,6 +52,7 @@ module Janus.Tensor.Lower.CPU
     evalSTStmtE,
     evalSTStmtsWithInits,
     evalSTProgScalarE,
+    axisStrides,
     lowerBinaryContractLoops,
     lowerBinaryContractWithFns,
     withPackedPtrs,
@@ -60,10 +61,13 @@ module Janus.Tensor.Lower.CPU
     PreparedNode,
     prepareNodeCPU,
     lowerPreparedNodeCPU,
+    lowerPreparedNodeCPUSIMD,
     lowerNodeCPU,
     lowerNodeCPUWithOverride,
     lowerMultiNodesCPU,
+    lowerMultiNodesCPUSIMD,
     lowerTensorCPU,
+    lowerTensorCPUSIMD,
     lowerTensorCPUWithScratch,
 
     -- * Convenience Runners & C Code Inspection
@@ -74,9 +78,11 @@ module Janus.Tensor.Lower.CPU
     evalTensorDejaFu,
     evalTensorC,
     evalTensorCWithTree,
+    evalTensorCPortable,
     evalMultiTensorIO,
     evalMultiTensorC,
     showTensorC,
+    showTensorCPortable,
   )
 where
 
@@ -97,6 +103,13 @@ import Foreign.Ptr (Ptr, castPtr)
 import Foreign.Storable (Storable (sizeOf))
 import Janus.Backend.C (JanusCCSE, JanusCMCSE, PortableC, showJanusC, withJanusC)
 import Janus.Backend.C.Build (CBuildConfig)
+import Janus.Backend.C.Hardware
+  ( CPUProfile (..),
+    HardwareProfile (..),
+    MathPrecisionPolicy (..),
+    defaultCPUProfile,
+  )
+import Janus.Backend.C.LinuxX86_64 (LinuxX86_64, LinuxX86_64CCSE, LinuxX86_64CMCSE)
 import Janus.Command.Cond (CmdCond (..), whenM_)
 import Janus.Command.Memory
   ( CmdDynamicAligned (..),
@@ -112,7 +125,8 @@ import Janus.Command.Parallel
     ParallelDejaFu (..),
     runParallelDejaFuM,
   )
-import Janus.Command.Range (CmdRange (..))
+import Janus.Command.Parallel.SIMD (CmdParSIMDWorker)
+import Janus.Command.Range (CmdRange (..), LoopHint (..))
 import Janus.Command.Ref (CmdRef (..), Ref)
 import Janus.Command.While (CmdWhile (..))
 import Janus.Constraints (CmdJanus, ExpJanus, LocalArgs (..), withJanusType)
@@ -142,22 +156,38 @@ import Janus.Tensor.Compile.Cluster
     SomeSTInit (..),
     SomeScatterOp (..),
     SomeSeqScanOp (..),
+    clusterId,
   )
 import Janus.Tensor.Compile.Fuse (FuseConfig (..), defaultFuseConfig, fuseNode)
 import Janus.Tensor.Compile.ILP
-  ( OptBackend (..),
+  ( ILPConfig (..),
+    OptBackend (..),
     SomeRawNode (..),
     defaultCPUILPConfig,
     optimizeMultiToClusterPlan,
     optimizeToClusterPlan,
   )
+import Janus.Tensor.Compile.Layout
+  ( LayoutAddrE (..),
+    TensorLayout,
+    decomposeFlatRowMajorE,
+    evalLayoutAddrE,
+    layoutRequiresMasking,
+  )
+import Janus.Tensor.Compile.LoopSchedule
+  ( CPUMicroSchedule (..),
+    ClusterSchedule (..),
+  )
 import Janus.Tensor.Compile.Schedule
   ( BufferSlot (..),
+    ContractScratchPlan (..),
     ScheduledPlan (..),
     ScratchPolicy (..),
     SomeStage (..),
     defaultScratchPolicy,
+    planContractScratch,
     scheduleNode,
+    stStmtsExtraBytes,
   )
 import Janus.Tensor.Contract.Hypergraph
   ( BinaryStepMeta (..),
@@ -194,6 +224,7 @@ import Janus.Tensor.IR
   )
 import Janus.Tensor.Index
   ( DimEnv,
+    IxIso (..),
     IxKind,
     IxMorph (..),
     IxSet (..),
@@ -202,6 +233,12 @@ import Janus.Tensor.Index
     evalIsoOrdE,
     evalPrismForwardOrdE,
     sixEvalSize,
+  )
+import Janus.Tensor.Lower.CPU.BLIS
+  ( lowerBLISContractGeneric,
+    lowerBLISContractSIMD,
+    lowerTiledTransposeCPU,
+    lowerTwoPassAssocScanCPU,
   )
 import Janus.Tensor.Types (TensorView (..), mkTensorView)
 import Test.DejaFu.Conc (Condition, Trace)
@@ -231,7 +268,12 @@ data CompileConfig = CompileConfig
     ccUseParallel :: !Bool,
     ccAssocScanMode :: !AssocScanMode,
     ccFuseConfig :: !FuseConfig,
-    ccOptBackend :: !OptBackend
+    ccOptBackend :: !OptBackend,
+    ccHardwareProfile :: !CPUProfile,
+    ccPrecisionPolicy :: !MathPrecisionPolicy,
+    ccEnableSIMD :: !Bool,
+    ccEnableTiling :: !Bool,
+    ccScheduleOverride :: !(Maybe ClusterSchedule)
   }
 
 defaultCompileConfig :: CompileConfig
@@ -243,8 +285,21 @@ defaultCompileConfig =
       ccUseParallel = True,
       ccAssocScanMode = AssocScanAuto,
       ccFuseConfig = defaultFuseConfig,
-      ccOptBackend = OptClassic
+      ccOptBackend = OptClassic,
+      ccHardwareProfile = defaultCPUProfile,
+      ccPrecisionPolicy = PrecisionRelaxedAssoc,
+      ccEnableSIMD = True,
+      ccEnableTiling = True,
+      ccScheduleOverride = Nothing
     }
+
+-- | Optional runtime witness of explicit x86-64 AVX2\/SSE2 SIMD capability,
+-- allowing 'lowerTensorCPU' to remain polymorphic over 'CmdParWorker'
+-- (including 'PortableC') while 'evalTensorC', 'evalTensorIO',
+-- 'evalTensorDejaFu', and 'lowerTensorCPUSIMD' unlock BLIS AVX2 microkernels.
+data CPUSIMDDict (m :: K.Type -> K.Type) (e :: K.Type -> K.Type) where
+  NoCPUSIMD :: CPUSIMDDict m e
+  HasCPUSIMD :: (CmdParSIMDWorker m e) => CPUSIMDDict m e
 
 data SomeTensorView (e :: K.Type -> K.Type) where
   SomeTensorView :: (TensorScalar a) => !(TensorView e i a) -> SomeTensorView e
@@ -293,6 +348,9 @@ data LowerEnv (m :: K.Type -> K.Type) (e :: K.Type -> K.Type) = LowerEnv
     leRootOut :: !(e (Ptr Word8)),
     -- | Direct-write caller-owned output buffers for multi-output AD graphs.
     leExtraOuts :: !(Map.Map Digest (e (Ptr Word8))),
+    -- | Physical N-D buffer layouts & concrete axis extents from Phase-1 MILP.
+    leLayouts :: !(Map.Map Digest TensorLayout),
+    leLayoutDims :: !(Map.Map Digest [Int]),
     leIxVars :: !(IM.IntMap (e Int64)),
     leScalarVars :: !(IM.IntMap (SomeExp e)),
     leSTRefs :: !(IM.IntMap (SomeRef m e)),
@@ -376,7 +434,7 @@ withPackedPtrs (p : ps) k =
 -- | Evaluate a structured 'IxExpr' into its flat row-major @e Int64@ ordinal.
 evalIxE ::
   forall m e i.
-  (CmdJanus m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double) =>
+  (CmdJanus m e, CmdStackArray m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double) =>
   LowerEnv m e ->
   IxExpr i ->
   m (e Int64)
@@ -425,7 +483,7 @@ evalIxE env = go
 -- backend (CPU C, IO, ParallelDejaFu, CUDA C++, CUDAIO, CUDADejaFu!).
 evalExprE ::
   forall m e a.
-  (CmdJanus m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double) =>
+  (CmdJanus m e, CmdStackArray m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double) =>
   LowerEnv m e ->
   RawExpr a ->
   m (e a)
@@ -480,8 +538,7 @@ evalExprE env = \case
   EIndex _ node ix ->
     withJanusType @a @e $ do
       ord <- evalIxE env ix
-      let ptr = lookupNodePtr node env
-      peekElemOff ptr ord
+      readNodeElemE env node ord
   EReduce _ (SomeMonoid (pOp :: Proxy op)) s v body ->
     withJanusType @(MonoidAcc op a) @e $ do
       let n = fromIntegral (sixEvalSize (leDimEnv env) s) :: e Int64
@@ -532,12 +589,64 @@ evalExprE env = \case
     evalHArgs HANil = pure HENil
     evalHArgs (HACons e rest) = HECons <$> evalExprE env e <*> evalHArgs rest
 
+-- | Read a scalar element from a 'RawNode' at logical flat row-major ordinal
+-- @flatOrd@, transparently applying any non-default physical 'TensorLayout'
+-- (Morton, Hilbert, tiled, diagonal/banded, packed triangular/symmetric,
+-- interleaved, or hierarchical) recorded in 'leLayouts'.
+readNodeElemE ::
+  forall i a m e.
+  (CmdJanus m e, TensorScalar a) =>
+  LowerEnv m e ->
+  RawNode i a ->
+  e Int64 ->
+  m (e a)
+readNodeElemE env node flatOrd =
+  withJanusType @a @e $
+    let ptr = lookupNodePtr node env
+        d = resolveEnvAlias (leAliases env) (rawNodeDigest node)
+     in case (Map.lookup d (leLayouts env), Map.lookup d (leLayoutDims env)) of
+          (Just lay, Just dims) ->
+            let coords = decomposeFlatRowMajorE dims flatOrd
+                addr = evalLayoutAddrE dims lay coords
+             in if not (layoutRequiresMasking lay)
+                  then peekElemOff ptr (laeOffset addr)
+                  else do
+                    resRef <- newRef (ifThenElse (laeIsImplicitUnit addr) (scalarOneE (Proxy @a)) (scalarZeroE (Proxy @a)))
+                    whenM_ (laeInMemory addr) $ do
+                      v <- peekElemOff ptr (laeOffset addr)
+                      writeRef resRef v
+                    readRef resRef
+          _ -> peekElemOff ptr flatOrd
+
+-- | Write a scalar element to a manifest buffer @dig@ at logical flat row-major
+-- ordinal @flatOrd@, honoring any non-default physical 'TensorLayout'.
+writeDigestElemE ::
+  forall a m e.
+  (CmdJanus m e, TensorScalar a) =>
+  LowerEnv m e ->
+  Digest ->
+  e a ->
+  e Int64 ->
+  m ()
+writeDigestElemE env dig val flatOrd =
+  withJanusType @a @e $
+    let dstP = lookupDigestPtr @a dig env
+        d = resolveEnvAlias (leAliases env) dig
+     in case (Map.lookup d (leLayouts env), Map.lookup d (leLayoutDims env)) of
+          (Just lay, Just dims) ->
+            let coords = decomposeFlatRowMajorE dims flatOrd
+                addr = evalLayoutAddrE dims lay coords
+             in if not (layoutRequiresMasking lay)
+                  then pokeElemOff dstP val (laeOffset addr)
+                  else whenM_ (laeInMemory addr) (pokeElemOff dstP val (laeOffset addr))
+          _ -> pokeElemOff dstP val flatOrd
+
 -- | Evaluate a sequence of fused 'SomeClusterBinding's for a single flat
 -- iteration index @idx@, writing manifest outputs to memory and binding every
 -- computed scalar into @leScalarVars@ for downstream cluster consumers.
 evalClusterBindings ::
   forall m e.
-  (CmdJanus m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double) =>
+  (CmdJanus m e, CmdStackArray m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double) =>
   LowerEnv m e ->
   e Int64 ->
   [SomeClusterBinding] ->
@@ -546,9 +655,8 @@ evalClusterBindings env _ [] = pure env
 evalClusterBindings env idx (SomeClusterBinding dig sVar isMan _ _ (expr :: RawExpr b) : rest) =
   withJanusType @b @e $ do
     val <- evalExprE env expr
-    when isMan $ do
-      let dstP = lookupDigestPtr @b dig env
-      pokeElemOff dstP val idx
+    when isMan $
+      writeDigestElemE @b env dig val idx
     let env' = env {leScalarVars = IM.insert sVar (SomeExp val) (leScalarVars env)}
     evalClusterBindings env' idx rest
 
@@ -771,7 +879,7 @@ evalCastE x
 
 evalSTStmtE ::
   forall m e.
-  (CmdJanus m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double) =>
+  (CmdJanus m e, CmdStackArray m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double) =>
   e (Ptr Word8) ->
   Int ->
   LowerEnv m e ->
@@ -834,7 +942,7 @@ evalSTStmtE extraBuf extraOff env = \case
 
 evalSTStmtsE ::
   forall m e.
-  (CmdJanus m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double) =>
+  (CmdJanus m e, CmdStackArray m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double) =>
   e (Ptr Word8) ->
   Int ->
   LowerEnv m e ->
@@ -846,7 +954,7 @@ evalSTStmtsE extraBuf off env = evalSTStmtsWithInits extraBuf off env IM.empty
 -- 'ClusterRunST' initializes mutable tables directly without an intermediate buffer.
 evalSTStmtsWithInits ::
   forall m e.
-  (CmdJanus m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double) =>
+  (CmdJanus m e, CmdStackArray m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double) =>
   e (Ptr Word8) ->
   Int ->
   LowerEnv m e ->
@@ -897,7 +1005,7 @@ evalSTStmtsWithInits extraBuf off env inits (s : ss) = do
 
 evalSTProgScalarE ::
   forall m e a.
-  (CmdJanus m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double) =>
+  (CmdJanus m e, CmdStackArray m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double) =>
   LowerEnv m e ->
   STProgram (RawExpr a) ->
   m (e a)
@@ -908,8 +1016,15 @@ evalSTProgScalarE env (STProgram stms resE) = do
         if baseOff <= 0
           then (stms, resE)
           else scopeLocalSTIds baseOff stms resE
-  (env', _) <- evalSTStmtsE (leScratch env) 0 env stms'
-  evalExprE env' resE'
+      localBytes = stStmtsExtraBytes (leDimEnv env) stms'
+  if localBytes <= 0
+    then do
+      (env', _) <- evalSTStmtsE nullPtr 0 env stms'
+      evalExprE env' resE'
+    else
+      withStackBytes localBytes $ \localBuf -> do
+        (env', _) <- evalSTStmtsE localBuf 0 env stms'
+        evalExprE env' resE'
 
 -- | Lexically freshen locally-allocated 'STNewRef' / 'STNewMTab' IDs inside a
 -- nested 'ERunSTScalar' block by @+baseOff@ so inner allocations never shadow
@@ -1154,7 +1269,8 @@ dispatchRangeCPU cfg label totalElems env chunkBody =
           extraOutDigs = map fst extraOutPairs
           nExtra = length extraOutPairs
           allPtrs = leScratch env : leRootOut env : map snd extraOutPairs <> map snd inputPairs
-          grain = max 1 (totalElems `div` 16)
+          nCores = max 1 (cpuNumCores (ccHardwareProfile cfg))
+          grain = max 1 (min (max 64 (totalElems `div` (4 * nCores))) (max 1 (totalElems `div` max 1 nCores)))
       withPackedPtrs allPtrs $ \packedArgs unpackArgs ->
         parallelForRangeM label 0 (fromIntegral totalElems) (fromIntegral grain) packedArgs $
           \_ lo hi wArgs ->
@@ -1171,6 +1287,8 @@ dispatchRangeCPU cfg label totalElems env chunkBody =
                           leRootDigest = leRootDigest env,
                           leRootOut = wRootOut,
                           leExtraOuts = Map.fromList (zip extraOutDigs wExtraPtrs),
+                          leLayouts = leLayouts env,
+                          leLayoutDims = leLayoutDims env,
                           leIxVars = IM.empty,
                           leScalarVars = IM.empty,
                           leSTRefs = IM.empty,
@@ -1184,13 +1302,14 @@ dispatchRangeCPU cfg label totalElems env chunkBody =
 lowerStageCPU ::
   forall m e.
   (CmdParWorker m e) =>
+  CPUSIMDDict m e ->
   CompileConfig ->
   Maybe ContractionTree ->
   Int ->
   LowerEnv m e ->
   SomeStage ->
   m ()
-lowerStageCPU cfg mTreeOverride extraBaseOff env (SomeStage dig node nElems _ mPlannedTree _) =
+lowerStageCPU simdDict cfg mTreeOverride extraBaseOff env (SomeStage dig node nElems _ mPlannedTree _) =
   case node of
     NInput {} -> pure ()
     NAnnotate _ _ inner -> do
@@ -1207,23 +1326,47 @@ lowerStageCPU cfg mTreeOverride extraBaseOff env (SomeStage dig node nElems _ mP
         let outPtr = lookupNodePtr node wEnv
          in lowerForSlice outPtr v body wEnv lo hi
     NReindex _ morph inner ->
-      dispatchRangeCPU cfg "tensor_reindex" nElems env $ \wEnv lo hi ->
-        let srcPtr = lookupNodePtr inner wEnv
-            dstPtr = lookupNodePtr node wEnv
-         in lowerReindexSlice (leDimEnv wEnv) morph srcPtr dstPtr lo hi
+      case (ccEnableTiling cfg, morph) of
+        (True, MorphIso (IsoSwap sa sb))
+          | sixEvalSize (leDimEnv env) sa >= 16 && sixEvalSize (leDimEnv env) sb >= 16 ->
+              -- MorphIso (IsoSwap sa sb): dst[i, j] = src[j, i], where dst has shape (sa, sb)
+              -- and src has shape (sb, sa) (rows = sb, cols = sa)!
+              lowerTiledTransposeCPU
+                (ccUseParallel cfg)
+                (ccParallelThreshold cfg)
+                32
+                (sixEvalSize (leDimEnv env) sb)
+                (sixEvalSize (leDimEnv env) sa)
+                (lookupNodePtr inner env)
+                (lookupNodePtr node env)
+        _ ->
+          dispatchRangeCPU cfg "tensor_reindex" nElems env $ \wEnv lo hi ->
+            let srcPtr = lookupNodePtr inner wEnv
+                dstPtr = lookupNodePtr node wEnv
+             in lowerReindexSlice (leDimEnv wEnv) morph srcPtr dstPtr lo hi
     NScatter _ (SomeCommMonoid (pOp :: Proxy op)) _ sj v dstIx valE -> do
-      -- Zero-initialize output with commMonoidZeroVal, then parallel atomic scatter!
+      -- Zero-initialize output with commMonoidZeroVal, then scatter (eliding atomics on serial path!).
       let initOut :: forall m0 e0. (CmdParWorker m0 e0) => LowerEnv m0 e0 -> e0 Int64 -> e0 Int64 -> m0 ()
           initOut wEnv lo hi = lowerFillZero pOp (lookupNodePtr node wEnv) lo hi
       dispatchRangeCPU cfg "tensor_scat_init" nElems env initOut
       let nSrc = sixEvalSize (leDimEnv env) sj
-      dispatchRangeCPU cfg "tensor_scat" nSrc env $ \wEnv lo hi ->
-        let outPtr = lookupNodePtr node wEnv
-         in rangeM lo hi $ \j -> do
-              let wEnv' = wEnv {leIxVars = IM.insert v j (leIxVars wEnv)}
-              dstOrd <- evalIxE wEnv' dstIx
-              val <- evalExprE wEnv' valE
-              monoidAtomicUpdate pOp (ptrIndex outPtr dstOrd) val
+          isPar = ccUseParallel cfg && nSrc >= ccParallelThreshold cfg
+      if isPar
+        then dispatchRangeCPU cfg "tensor_scat" nSrc env $ \wEnv lo hi ->
+          let outPtr = lookupNodePtr node wEnv
+           in rangeM lo hi $ \j -> do
+                let wEnv' = wEnv {leIxVars = IM.insert v j (leIxVars wEnv)}
+                dstOrd <- evalIxE wEnv' dstIx
+                val <- evalExprE wEnv' valE
+                monoidAtomicUpdate pOp (ptrIndex outPtr dstOrd) val
+        else
+          let outPtr = lookupNodePtr node env
+           in rangeM 0 (fromIntegral nSrc) $ \j -> do
+                let env' = env {leIxVars = IM.insert v j (leIxVars env)}
+                dstOrd <- evalIxE env' dstIx
+                val <- evalExprE env' valE
+                cur <- peekElemOff outPtr dstOrd
+                pokeElemOff outPtr (commMonoidCombineVal pOp cur val) dstOrd
     NRunAccum _ (SomeCommMonoid (pOp :: Proxy op)) _ (AccumProgram stms) -> do
       dispatchRangeCPU cfg "tensor_acc_init" nElems env $ \wEnv lo hi ->
         lowerFillZero pOp (lookupNodePtr node wEnv) lo hi
@@ -1251,7 +1394,10 @@ lowerStageCPU cfg mTreeOverride extraBaseOff env (SomeStage dig node nElems _ mP
               Just t -> t
               Nothing -> error "lowerStageCPU: missing contraction tree"
           extraBuf = ptrAdd (leScratch env) (fromIntegral extraBaseOff)
-      lowerContractTreeCPU cfg pSR hg spec tree extraBuf (lookupNodePtr node env) env
+          mSched = case ccScheduleOverride cfg of
+            Just (ClusterScheduleCPU cs) -> Just cs
+            _ -> Nothing
+      lowerContractTreeCPU simdDict cfg mSched pSR hg spec tree extraBuf (lookupNodePtr node env) env
     NKernelPrim _ spec args ->
       let hViews = gatherHViews env args
           outView = mkTensorView (kpOutShape spec) (lookupNodePtr node env)
@@ -1260,13 +1406,13 @@ lowerStageCPU cfg mTreeOverride extraBaseOff env (SomeStage dig node nElems _ mP
 copySlice :: forall a m e. (CmdJanus m e, TensorScalar a) => e (Ptr a) -> e (Ptr a) -> e Int64 -> e Int64 -> m ()
 copySlice src dst lo hi =
   withJanusType @a @e $
-    rangeM lo hi $ \i -> do
+    rangeHintM (LoopHint {lhUnroll = Just 4, lhIvdep = True, lhStep = 1}) lo hi $ \i -> do
       v <- peekElemOff src i
       pokeElemOff dst v i
 
 lowerForSlice ::
   forall a m e.
-  (CmdJanus m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double, TensorScalar a) =>
+  (CmdJanus m e, CmdStackArray m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double, TensorScalar a) =>
   e (Ptr a) ->
   Int ->
   RawExpr a ->
@@ -1276,7 +1422,7 @@ lowerForSlice ::
   m ()
 lowerForSlice outPtr v body env lo hi =
   withJanusType @a @e $
-    rangeM lo hi $ \i -> do
+    rangeHintM (LoopHint {lhUnroll = Nothing, lhIvdep = True, lhStep = 1}) lo hi $ \i -> do
       let env' = env {leIxVars = IM.insert v i (leIxVars env)}
       val <- evalExprE env' body
       pokeElemOff outPtr val i
@@ -1405,7 +1551,7 @@ copyFrozenMTab resId dstPtr env nElems =
 
 lowerScanSerial ::
   forall a m e.
-  (CmdJanus m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double, TensorScalar a) =>
+  (CmdJanus m e, CmdStackArray m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double, TensorScalar a) =>
   RawExpr a ->
   e (Ptr a) ->
   e (Ptr a) ->
@@ -1459,7 +1605,7 @@ lowerAssocScanCPUSerial pOp srcPtr dstPtr nElems =
         writeRef accRef nxt
         pokeElemOff dstPtr (monoidFinalize @op @a pOp nxt) i
 
--- | Double-buffered parallel Kogge-Stone inclusive prefix scan over ANY
+-- | Work-efficient \(O(N)\) 2-pass parallel inclusive prefix scan over ANY
 -- open-world 'TensorMonoid' (order-preserving for non-commutative monoids,
 -- using zero-heap-allocation scratchpad workspace and Argobots parallelism).
 lowerAssocScanCPUKoggeStone ::
@@ -1473,77 +1619,9 @@ lowerAssocScanCPUKoggeStone ::
   Int ->
   m ()
 lowerAssocScanCPUKoggeStone cfg pOp srcPtr dstPtr extraBuf nElems =
-  withJanusType @a @e $
-    withJanusType @(MonoidAcc op a) @e $ do
-      let align64 n = if n <= 0 then 0 else ((n + 63) `div` 64) * 64
-          accBytes = align64 (nElems * sizeOf (undefined :: MonoidAcc op a))
-          bufARaw = extraBuf
-          bufBRaw = ptrAdd extraBuf (fromIntegral accBytes)
-          usePar = ccUseParallel cfg && (ccAssocScanMode cfg == AssocScanKoggeStone || nElems >= ccParallelThreshold cfg)
-          grain = max 1 (nElems `div` 16)
-          runPar2 ::
-            String ->
-            e (Ptr Word8) ->
-            e (Ptr Word8) ->
-            (forall m0 e0. (CmdParWorker m0 e0) => e0 (Ptr Word8) -> e0 (Ptr Word8) -> e0 Int64 -> e0 Int64 -> m0 ()) ->
-            m ()
-          runPar2 lbl p0 p1 body =
-            if usePar
-              then withPackedPtrs [p0, p1] $ \packed unpack ->
-                parallelForRangeM lbl 0 (fromIntegral nElems) (fromIntegral grain) packed $
-                  \_ lo hi wArgs ->
-                    case unpack wArgs of
-                      [w0, w1] -> body w0 w1 lo hi
-                      _ -> error "lowerAssocScanCPUKoggeStone: unpack mismatch"
-              else body p0 p1 0 (fromIntegral nElems)
-
-      -- Stage 0: inject input elements into bufA
-      runPar2 "tensor_ks_inj" (fromVoidPtr (toVoidPtr srcPtr)) bufARaw $ \(_wSrc :: e0 (Ptr Word8)) _wDst lo hi ->
-        withJanusType @a @e0 $
-          withJanusType @(MonoidAcc op a) @e0 $ do
-            let sP = fromVoidPtr (toVoidPtr _wSrc) :: e0 (Ptr a)
-                dP = fromVoidPtr (toVoidPtr _wDst) :: e0 (Ptr (MonoidAcc op a))
-            rangeM lo hi $ \i -> do
-              v <- peekElemOff sP i
-              pokeElemOff dP (monoidInject @op @a pOp v) i
-
-      -- Stages 1..ceil(log2 n): double-buffered Kogge-Stone prefix doubling
-      let offsets = takeWhile (< nElems) (iterate (* 2) (1 :: Int))
-          goSteps :: Bool -> [Int] -> m Bool
-          goSteps inA [] = pure inA
-          goSteps inA (off : rest) = do
-            let sRaw = if inA then bufARaw else bufBRaw
-                dRaw = if inA then bufBRaw else bufARaw
-                offI = fromIntegral off :: Int64
-            runPar2 "tensor_ks_step" sRaw dRaw $ \(_wSrc :: e0 (Ptr Word8)) _wDst lo hi ->
-              withJanusType @(MonoidAcc op a) @e0 $
-                withJanusType @Bool @e0 $ do
-                  let sP = fromVoidPtr (toVoidPtr _wSrc) :: e0 (Ptr (MonoidAcc op a))
-                      dP = fromVoidPtr (toVoidPtr _wDst) :: e0 (Ptr (MonoidAcc op a))
-                      offE = fromIntegral offI :: e0 Int64
-                  rangeM lo hi $ \i -> do
-                    cur <- peekElemOff sP i
-                    ifThenElseM_
-                      (i `ge` offE)
-                      ( do
-                          prev <- peekElemOff sP (i - offE)
-                          pokeElemOff dP (monoidCombine @op @a pOp prev cur) i
-                      )
-                      (pokeElemOff dP cur i)
-            goSteps (not inA) rest
-
-      finalInA <- goSteps True offsets
-      let finalRaw = if finalInA then bufARaw else bufBRaw
-
-      -- Finalize from MonoidAcc back to output element type
-      runPar2 "tensor_ks_fin" finalRaw (fromVoidPtr (toVoidPtr dstPtr)) $ \(_wSrc :: e0 (Ptr Word8)) _wDst lo hi ->
-        withJanusType @a @e0 $
-          withJanusType @(MonoidAcc op a) @e0 $ do
-            let sP = fromVoidPtr (toVoidPtr _wSrc) :: e0 (Ptr (MonoidAcc op a))
-                dP = fromVoidPtr (toVoidPtr _wDst) :: e0 (Ptr a)
-            rangeM lo hi $ \i -> do
-              accVal <- peekElemOff sP i
-              pokeElemOff dP (monoidFinalize @op @a pOp accVal) i
+  if ccUseParallel cfg && nElems >= 2
+    then lowerTwoPassAssocScanCPU pOp srcPtr dstPtr extraBuf nElems
+    else lowerAssocScanCPUSerial pOp srcPtr dstPtr nElems
 
 gatherHViews ::
   forall shs a m e.
@@ -1557,10 +1635,14 @@ gatherHViews env (HNCons n rest) =
 
 -- | Execute a planned binary 'ContractionTree' using scratchpad buffers for
 -- internal nodes and writing the final result directly to @finalOutPtr@.
+-- Dispatches eligible steps to the pure-Janus BLIS 5-loop SIMD\/cache-blocked
+-- engine ('lowerBLISContractSIMD' \/ 'lowerBLISContractGeneric').
 lowerContractTreeCPU ::
   forall sr i a m e.
   (CmdParWorker m e, TensorSemiring sr a) =>
+  CPUSIMDDict m e ->
   CompileConfig ->
+  Maybe CPUMicroSchedule ->
   Proxy sr ->
   Hypergraph ->
   ContractSpec i a ->
@@ -1569,26 +1651,28 @@ lowerContractTreeCPU ::
   e (Ptr a) ->
   LowerEnv m e ->
   m ()
-lowerContractTreeCPU cfg pSR hg spec rootTree extraBuf finalOutPtr env = do
+lowerContractTreeCPU simdDict cfg mSched pSR hg spec rootTree extraBuf finalOutPtr env = do
   _ <- go True 0 rootTree
   pure ()
   where
     opArr = IM.fromList (zip [0 ..] (csOperands spec))
     verts = hgVerts hg
-    align64 n = if n <= 0 then 0 else ((n + 63) `div` 64) * 64
+    scratchPlan = planContractScratch hg rootTree
+    slotPtr stId =
+      let byteOff = IM.findWithDefault 0 stId (cspOffsets scratchPlan)
+       in withJanusType @a @e (fromVoidPtr (toVoidPtr (ptrAdd extraBuf (fromIntegral byteOff))))
 
     go :: Bool -> Int -> ContractionTree -> m (e (Ptr a), Int)
-    go isRoot off (CLeaf eid survLs) =
+    go isRoot st0 (CLeaf eid survLs) =
       case IM.lookup eid opArr of
         Nothing -> error ("lowerContractTreeCPU: missing operand " <> show eid)
         Just (ContractOperand opNode rawLs) ->
           let srcPtr = lookupNodePtr opNode env
            in if not isRoot && rawLs == survLs
-                then pure (srcPtr, off)
+                then pure (srcPtr, st0 + 1)
                 else do
-                  let dstPtr = if isRoot then finalOutPtr else fromVoidPtr (toVoidPtr (ptrAdd extraBuf (fromIntegral off)))
+                  let dstPtr = if isRoot then finalOutPtr else slotPtr st0
                       nOut = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 survLs
-                      sz = align64 (nOut * sizeOf (undefined :: a))
                   -- Local trace / transpose / copy when single operand
                   let rawStrides = axisStrides verts rawLs
                       outStrides = axisStrides verts survLs
@@ -1627,44 +1711,71 @@ lowerContractTreeCPU cfg pSR hg spec rootTree extraBuf finalOutPtr env = do
                               writeRef accRef (semiringAdd pSR cur val)
                             fin <- readRef accRef
                             pokeElemOff dstPtr fin outIdx
-                  pure (dstPtr, if isRoot then off else off + sz)
-    go isRoot off (CBinary meta lTree rTree) = do
-      (lhsPtr, off1) <- go False off lTree
-      (rhsPtr, off2) <- go False off1 rTree
+                  pure (dstPtr, st0 + 1)
+    go isRoot st0 (CBinary meta lTree rTree) = do
+      (lhsPtr, st1) <- go False st0 lTree
+      (rhsPtr, st2) <- go False st1 rTree
       let nOut = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 (bsOutLabels meta)
-          sz = align64 (nOut * sizeOf (undefined :: a))
-          dstPtr =
-            withJanusType @a @e $
-              if isRoot then finalOutPtr else fromVoidPtr (toVoidPtr (ptrAdd extraBuf (fromIntegral off2)))
-      if ccUseParallel cfg && nOut >= ccParallelThreshold cfg
-        then do
-          let grain = max 1 (nOut `div` 16)
-              ptrs =
-                withJanusType @a @e $
-                  [ fromVoidPtr (toVoidPtr lhsPtr),
-                    fromVoidPtr (toVoidPtr rhsPtr),
-                    fromVoidPtr (toVoidPtr dstPtr)
-                  ]
-          withPackedPtrs ptrs $ \packed unpack ->
-            parallelForRangeM "tensor_contract" 0 (fromIntegral nOut) (fromIntegral grain) packed $
-              \(_ :: e0 Int32) lo hi wArgs ->
-                withJanusType @a @e0 $
-                  case unpack wArgs of
-                    [wL, wR, wO] ->
-                      lowerBinaryContractLoops
-                        @sr
-                        @a
-                        pSR
-                        verts
-                        meta
-                        (fromVoidPtr (toVoidPtr wL))
-                        (fromVoidPtr (toVoidPtr wR))
-                        (fromVoidPtr (toVoidPtr wO))
-                        lo
-                        hi
-                    _ -> error "lowerContractTreeCPU: unpack mismatch"
-        else lowerBinaryContractLoops @sr @a pSR verts meta lhsPtr rhsPtr dstPtr 0 (fromIntegral nOut)
-      pure (dstPtr, if isRoot then off else off2 + sz)
+          dstPtr = if isRoot then finalOutPtr else slotPtr st2
+          hasK = not (null (bsK meta))
+          mDim = product [IM.findWithDefault 1 v verts | v <- bsM meta]
+          nDim = product [IM.findWithDefault 1 v verts | v <- bsN meta]
+          kDim = product [IM.findWithDefault 1 v verts | v <- bsK meta]
+          useBlis = ccEnableTiling cfg && hasK && mDim >= 4 && nDim >= 4 && kDim >= 4
+      if useBlis
+        then case (ccEnableSIMD cfg, simdDict) of
+          (True, HasCPUSIMD) ->
+            lowerBLISContractSIMD @sr @a
+              (ccUseParallel cfg)
+              (ccParallelThreshold cfg)
+              mSched
+              pSR
+              verts
+              meta
+              lhsPtr
+              rhsPtr
+              dstPtr
+          _ ->
+            lowerBLISContractGeneric @sr @a
+              (ccUseParallel cfg)
+              (ccParallelThreshold cfg)
+              mSched
+              pSR
+              verts
+              meta
+              lhsPtr
+              rhsPtr
+              dstPtr
+        else
+          if ccUseParallel cfg && nOut >= ccParallelThreshold cfg
+            then do
+              let grain = max 1 (nOut `div` 16)
+                  ptrs =
+                    withJanusType @a @e $
+                      [ fromVoidPtr (toVoidPtr lhsPtr),
+                        fromVoidPtr (toVoidPtr rhsPtr),
+                        fromVoidPtr (toVoidPtr dstPtr)
+                      ]
+              withPackedPtrs ptrs $ \packed unpack ->
+                parallelForRangeM "tensor_contract" 0 (fromIntegral nOut) (fromIntegral grain) packed $
+                  \(_ :: e0 Int32) lo hi wArgs ->
+                    withJanusType @a @e0 $
+                      case unpack wArgs of
+                        [wL, wR, wO] ->
+                          lowerBinaryContractLoops
+                            @sr
+                            @a
+                            pSR
+                            verts
+                            meta
+                            (fromVoidPtr (toVoidPtr wL))
+                            (fromVoidPtr (toVoidPtr wR))
+                            (fromVoidPtr (toVoidPtr wO))
+                            lo
+                            hi
+                        _ -> error "lowerContractTreeCPU: unpack mismatch"
+            else lowerBinaryContractLoops @sr @a pSR verts meta lhsPtr rhsPtr dstPtr 0 (fromIntegral nOut)
+      pure (dstPtr, st2 + 1)
 
 --------------------------------------------------------------------------------
 -- 6B. Multi-Output ILP Cluster Lowering on CPU (IO / Argobots C / DejaFu!)
@@ -1677,19 +1788,28 @@ data SomeScanRef (m :: K.Type -> K.Type) (e :: K.Type -> K.Type) where
 lowerClusterCPU ::
   forall m e.
   (CmdParWorker m e) =>
+  CPUSIMDDict m e ->
   CompileConfig ->
+  Maybe ClusterSchedule ->
   Maybe ContractionTree ->
   Int ->
   LowerEnv m e ->
   FusedCluster ->
   m ()
-lowerClusterCPU cfg mTreeOverride extraBaseOff env = \case
+lowerClusterCPU simdDict cfg mClSched mTreeOverride extraBaseOff env = \case
   ClusterFor _ _ nElems ixVar bindings ->
-    dispatchRangeCPU cfg "tensor_cfor" nElems env $ \wEnv lo hi ->
-      rangeM lo hi $ \i -> do
-        let wEnv' = wEnv {leIxVars = IM.insert ixVar i (leIxVars wEnv)}
-        _ <- evalClusterBindings wEnv' i bindings
-        pure ()
+    let mCpuSched = case mClSched of
+          Just (ClusterScheduleCPU cs) -> Just cs
+          _ -> Nothing
+        unrollF = case mCpuSched >>= \cs -> case cmsUnroll cs of ((_, u) : _) -> Just u; [] -> Nothing of
+          Just u | u > 1 -> Just (min 4 u)
+          _ -> Nothing
+        hint = LoopHint {lhUnroll = unrollF, lhIvdep = True, lhStep = 1}
+     in dispatchRangeCPU cfg "tensor_cfor" nElems env $ \wEnv lo hi ->
+          rangeHintM hint lo hi $ \i -> do
+            let wEnv' = wEnv {leIxVars = IM.insert ixVar i (leIxVars wEnv)}
+            _ <- evalClusterBindings wEnv' i bindings
+            pure ()
   ClusterScanSeq _ _ nElems ixVar steps -> do
     -- Allocate carry refs for all scans upfront, then step through topologically interleaved steps
     let indexedSteps = zip [0 :: Int ..] steps
@@ -1707,88 +1827,118 @@ lowerClusterCPU cfg mTreeOverride extraBaseOff env = \case
       _ <- execSeqSteps i env0 refMap indexedSteps
       pure ()
   ClusterAssocScan _ (SomeMonoid (pOp :: Proxy op)) _ nElems ixVar preBs (inE :: RawExpr elemA) dig sVar isMan _ postBs _ ->
-    if shouldUseKoggeStoneCPU cfg nElems
+    if shouldUseKoggeStoneCPU cfg nElems && ccUseParallel cfg && nElems >= 2
       then withJanusType @(MonoidAcc op elemA) @e $
-        withJanusType @elemA @e $ do
-          let align64 n = if n <= 0 then 0 else ((n + 63) `div` 64) * 64
-              accBytes = align64 (nElems * sizeOf (undefined :: MonoidAcc op elemA))
-              extraBuf = ptrAdd (leScratch env) (fromIntegral extraBaseOff)
-              bufARaw = extraBuf
-              bufBRaw = ptrAdd extraBuf (fromIntegral accBytes)
-              usePar = ccUseParallel cfg && (ccAssocScanMode cfg == AssocScanKoggeStone || nElems >= ccParallelThreshold cfg)
-              grain = max 1 (nElems `div` 16)
-              runPar2 ::
-                String ->
-                e (Ptr Word8) ->
-                e (Ptr Word8) ->
-                (forall m0 e0. (CmdParWorker m0 e0) => e0 (Ptr Word8) -> e0 (Ptr Word8) -> e0 Int64 -> e0 Int64 -> m0 ()) ->
-                m ()
-              runPar2 lbl p0 p1 body =
-                if usePar
-                  then withPackedPtrs [p0, p1] $ \packed unpack ->
-                    parallelForRangeM lbl 0 (fromIntegral nElems) (fromIntegral grain) packed $
-                      \_ lo hi wArgs ->
-                        case unpack wArgs of
-                          [w0, w1] -> body w0 w1 lo hi
-                          _ -> error "ClusterAssocScan(KoggeStone): unpack mismatch"
-                  else body p0 p1 0 (fromIntegral nElems)
+        withJanusType @elemA @e $
+          withJanusType @Int64 @e $ do
+            -- Work-efficient O(N) 2-pass parallel scan with fused pre-map (Pass 1)
+            -- and fused post-map (Pass 3)!
+            let nChunks = max 2 (min 64 (nElems `div` 256))
+                chunkSz = (nElems + nChunks - 1) `div` nChunks
+                actualChunks = (nElems + chunkSz - 1) `div` chunkSz
+                align64 n = if n <= 0 then 0 else ((n + 63) `div` 64) * 64
+                accBytes = align64 (nElems * sizeOf (undefined :: MonoidAcc op elemA))
+                accOff = extraBaseOff
+                totOff = extraBaseOff + accBytes
+                blkTotPtr = fromVoidPtr (toVoidPtr (ptrAdd (leScratch env) (fromIntegral totOff))) :: e (Ptr (MonoidAcc op elemA))
 
-          -- Phase 1: fused pre-map + inject into bufA
-          dispatchRangeCPU cfg "tensor_cks_inj" nElems env $ \(wEnv :: LowerEnv m0 e0) lo hi ->
-            withJanusType @(MonoidAcc op elemA) @e0 $
-              withJanusType @elemA @e0 $ do
-                let wBufA = fromVoidPtr (toVoidPtr (ptrAdd (leScratch wEnv) (fromIntegral extraBaseOff))) :: e0 (Ptr (MonoidAcc op elemA))
-                rangeM lo hi $ \i -> do
-                  let wEnv0 = wEnv {leIxVars = IM.insert ixVar i (leIxVars wEnv)}
-                  wEnv1 <- evalClusterBindings wEnv0 i preBs
-                  x <- evalExprE wEnv1 inE
-                  pokeElemOff wBufA (monoidInject @op @elemA pOp x) i
+            -- Pass 1: Parallel fused pre-map + chunk-local inclusive scan
+            let inputPairs = Map.toAscList (leInputs env)
+                inputNames = map fst inputPairs
+                extraOutPairs = Map.toAscList (leExtraOuts env)
+                extraOutDigs = map fst extraOutPairs
+                nExtra = length extraOutPairs
+                allPtrs = leScratch env : leRootOut env : map snd extraOutPairs <> map snd inputPairs
+                withWorkerEnv ::
+                  String ->
+                  (forall m0 e0. (CmdParWorker m0 e0) => LowerEnv m0 e0 -> e0 Int64 -> e0 Int64 -> m0 ()) ->
+                  m ()
+                withWorkerEnv lbl chunkBody =
+                  withPackedPtrs allPtrs $ \packedArgs unpackArgs ->
+                    parallelForRangeM lbl 0 (fromIntegral actualChunks) 1 packedArgs $
+                      \_ cLo cHi wArgs ->
+                        case unpackArgs wArgs of
+                          (wScratch : wRootOut : wRest) ->
+                            let (wExtraPtrs, wInPtrs) = splitAt nExtra wRest
+                                wEnv =
+                                  LowerEnv
+                                    { leDimEnv = leDimEnv env,
+                                      leInputs = Map.fromList (zip inputNames wInPtrs),
+                                      leScratch = wScratch,
+                                      leSlots = leSlots env,
+                                      leAliases = leAliases env,
+                                      leRootDigest = leRootDigest env,
+                                      leRootOut = wRootOut,
+                                      leExtraOuts = Map.fromList (zip extraOutDigs wExtraPtrs),
+                                      leLayouts = leLayouts env,
+                                      leLayoutDims = leLayoutDims env,
+                                      leIxVars = IM.empty,
+                                      leScalarVars = IM.empty,
+                                      leSTRefs = IM.empty,
+                                      leSTMTabs = IM.empty
+                                    }
+                             in chunkBody wEnv cLo cHi
+                          _ -> error "ClusterAssocScan(2pass): packed pointer unpack mismatch"
 
-          -- Phase 2: ceil(log2 n) double-buffered Kogge-Stone stages
-          let offsets = takeWhile (< nElems) (iterate (* 2) (1 :: Int))
-              goSteps :: Bool -> [Int] -> m Bool
-              goSteps inA [] = pure inA
-              goSteps inA (off : rest) = do
-                let sRaw = if inA then bufARaw else bufBRaw
-                    dRaw = if inA then bufBRaw else bufARaw
-                    offI = fromIntegral off :: Int64
-                runPar2 "tensor_cks_step" sRaw dRaw $ \(_wSrc :: e0 (Ptr Word8)) _wDst lo hi ->
-                  withJanusType @(MonoidAcc op elemA) @e0 $
-                    withJanusType @Bool @e0 $ do
-                      let sP = fromVoidPtr (toVoidPtr _wSrc) :: e0 (Ptr (MonoidAcc op elemA))
-                          dP = fromVoidPtr (toVoidPtr _wDst) :: e0 (Ptr (MonoidAcc op elemA))
-                          offE = fromIntegral offI :: e0 Int64
-                      rangeM lo hi $ \i -> do
-                        cur <- peekElemOff sP i
-                        ifThenElseM_
-                          (i `ge` offE)
-                          ( do
-                              prev <- peekElemOff sP (i - offE)
-                              pokeElemOff dP (monoidCombine @op @elemA pOp prev cur) i
-                          )
-                          (pokeElemOff dP cur i)
-                goSteps (not inA) rest
+            withWorkerEnv "tensor_cscan_p1" $ \(wEnv :: LowerEnv m0 e0) cLo cHi ->
+              withJanusType @(MonoidAcc op elemA) @e0 $
+                withJanusType @elemA @e0 $
+                  withJanusType @Int64 @e0 $ do
+                    let wAcc = fromVoidPtr (toVoidPtr (ptrAdd (leScratch wEnv) (fromIntegral accOff))) :: e0 (Ptr (MonoidAcc op elemA))
+                        wTot = fromVoidPtr (toVoidPtr (ptrAdd (leScratch wEnv) (fromIntegral totOff))) :: e0 (Ptr (MonoidAcc op elemA))
+                        nE0 = fromIntegral nElems :: e0 Int64
+                        cSz0 = fromIntegral chunkSz :: e0 Int64
+                    rangeM cLo cHi $ \c -> do
+                      let iLo = c * cSz0
+                          iHiRaw = iLo + cSz0
+                          iHi = ifThenElse (iHiRaw `lt` nE0) iHiRaw nE0
+                      accRef <- newRef (monoidEmpty pOp (Proxy @elemA))
+                      rangeM iLo iHi $ \i -> do
+                        let wEnv0 = wEnv {leIxVars = IM.insert ixVar i (leIxVars wEnv)}
+                        wEnv1 <- evalClusterBindings wEnv0 i preBs
+                        x <- evalExprE wEnv1 inE
+                        cur <- readRef accRef
+                        let nxt = monoidCombine @op @elemA pOp cur (monoidInject @op @elemA pOp x)
+                        writeRef accRef nxt
+                        pokeElemOff wAcc nxt i
+                      fin <- readRef accRef
+                      pokeElemOff wTot fin c
 
-          finalInA <- goSteps True offsets
-          let finalOff = if finalInA then extraBaseOff else extraBaseOff + accBytes
+            -- Pass 2: Serial exclusive prefix over <= 64 chunk totals
+            runRef <- newRef (monoidEmpty pOp (Proxy @elemA))
+            rangeM 0 (fromIntegral actualChunks) $ \c -> do
+              tot <- peekElemOff blkTotPtr c
+              prev <- readRef runRef
+              pokeElemOff blkTotPtr prev c
+              writeRef runRef (monoidCombine @op @elemA pOp prev tot)
 
-          -- Phase 3: finalize + fused post-map
-          dispatchRangeCPU cfg "tensor_cks_fin" nElems env $ \(wEnv :: LowerEnv m0 e0) lo hi ->
-            withJanusType @(MonoidAcc op elemA) @e0 $
-              withJanusType @elemA @e0 $ do
-                let wFin = fromVoidPtr (toVoidPtr (ptrAdd (leScratch wEnv) (fromIntegral finalOff))) :: e0 (Ptr (MonoidAcc op elemA))
-                rangeM lo hi $ \i -> do
-                  accVal <- peekElemOff wFin i
-                  let fin = monoidFinalize @op @elemA pOp accVal
-                  when isMan $
-                    pokeElemOff (lookupDigestPtr @elemA dig wEnv) fin i
-                  let wEnv1 =
-                        wEnv
-                          { leIxVars = IM.insert ixVar i (leIxVars wEnv),
-                            leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars wEnv)
-                          }
-                  _ <- evalClusterBindings wEnv1 i postBs
-                  pure ()
+            -- Pass 3: Parallel left-combine prefix + finalize + fused post-map
+            withWorkerEnv "tensor_cscan_p3" $ \(wEnv :: LowerEnv m0 e0) cLo cHi ->
+              withJanusType @(MonoidAcc op elemA) @e0 $
+                withJanusType @elemA @e0 $
+                  withJanusType @Int64 @e0 $ do
+                    let wAcc = fromVoidPtr (toVoidPtr (ptrAdd (leScratch wEnv) (fromIntegral accOff))) :: e0 (Ptr (MonoidAcc op elemA))
+                        wOff = fromVoidPtr (toVoidPtr (ptrAdd (leScratch wEnv) (fromIntegral totOff))) :: e0 (Ptr (MonoidAcc op elemA))
+                        nE0 = fromIntegral nElems :: e0 Int64
+                        cSz0 = fromIntegral chunkSz :: e0 Int64
+                    rangeM cLo cHi $ \c -> do
+                      let iLo = c * cSz0
+                          iHiRaw = iLo + cSz0
+                          iHi = ifThenElse (iHiRaw `lt` nE0) iHiRaw nE0
+                      prefix <- peekElemOff wOff c
+                      rangeM iLo iHi $ \i -> do
+                        loc <- peekElemOff wAcc i
+                        let comb = ifThenElse (c `eq` 0) loc (monoidCombine @op @elemA pOp prefix loc)
+                            fin = monoidFinalize @op @elemA pOp comb
+                        when isMan $
+                          pokeElemOff (lookupDigestPtr @elemA dig wEnv) fin i
+                        let wEnv1 =
+                              wEnv
+                                { leIxVars = IM.insert ixVar i (leIxVars wEnv),
+                                  leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars wEnv)
+                                }
+                        _ <- evalClusterBindings wEnv1 i postBs
+                        pure ()
       else withJanusType @(MonoidAcc op elemA) @e $
         withJanusType @elemA @e $ do
           accRef <- newRef (monoidEmpty pOp (Proxy @elemA))
@@ -1809,17 +1959,32 @@ lowerClusterCPU cfg mTreeOverride extraBaseOff env = \case
     forM_ scats $ \(SomeScatterOp sDig (SomeCommMonoid (pOp :: Proxy op)) _ nDst _ _ (_ :: RawExpr scA)) ->
       dispatchRangeCPU cfg "tensor_cscat_init" nDst env $ \wEnv lo hi ->
         lowerFillZero @op @scA pOp (lookupDigestPtr @scA sDig wEnv) lo hi
-    dispatchRangeCPU cfg "tensor_cscat" nSrc env $ \(wEnv :: LowerEnv m0 e0) lo hi ->
-      rangeM lo hi $ \j -> do
-        let wEnv0 = wEnv {leIxVars = IM.insert srcVar j (leIxVars wEnv)}
-        wEnv1 <- evalClusterBindings wEnv0 j preBs
+    if ccUseParallel cfg && nSrc >= ccParallelThreshold cfg
+      then dispatchRangeCPU cfg "tensor_cscat" nSrc env $ \(wEnv :: LowerEnv m0 e0) lo hi ->
+        rangeM lo hi $ \j -> do
+          let wEnv0 = wEnv {leIxVars = IM.insert srcVar j (leIxVars wEnv)}
+          wEnv1 <- evalClusterBindings wEnv0 j preBs
+          mapM_
+            ( (\(SomeScatterOp sDig (SomeCommMonoid (pOp :: Proxy op)) _ _ _ dstIx (valE :: RawExpr scA)) ->
+                withJanusType @scA @e0 $ do
+                  dstOrd <- evalIxE wEnv1 dstIx
+                  val <- evalExprE wEnv1 valE
+                  monoidAtomicUpdate @op @scA pOp (ptrIndex (lookupDigestPtr @scA sDig wEnv1) dstOrd) val
+              ) :: SomeScatterOp -> m0 ()
+            )
+            scats
+      else rangeM 0 (fromIntegral nSrc) $ \j -> do
+        let env0 = env {leIxVars = IM.insert srcVar j (leIxVars env)}
+        env1 <- evalClusterBindings env0 j preBs
         mapM_
           ( (\(SomeScatterOp sDig (SomeCommMonoid (pOp :: Proxy op)) _ _ _ dstIx (valE :: RawExpr scA)) ->
-              withJanusType @scA @e0 $ do
-                dstOrd <- evalIxE wEnv1 dstIx
-                val <- evalExprE wEnv1 valE
-                monoidAtomicUpdate @op @scA pOp (ptrIndex (lookupDigestPtr @scA sDig wEnv1) dstOrd) val
-            ) :: SomeScatterOp -> m0 ()
+              withJanusType @scA @e $ do
+                dstOrd <- evalIxE env1 dstIx
+                val <- evalExprE env1 valE
+                let dstP = lookupDigestPtr @scA sDig env1
+                cur <- peekElemOff dstP dstOrd
+                pokeElemOff dstP (commMonoidCombineVal pOp cur val) dstOrd
+            ) :: SomeScatterOp -> m ()
           )
           scats
   ClusterContract _ dig sVar isMan (SomeSemiring (pSR :: Proxy sr)) spec plannedTree _ _ ixVar prols postBs _ -> do
@@ -1828,9 +1993,12 @@ lowerClusterCPU cfg mTreeOverride extraBaseOff env = \case
           Just t | dig == leRootDigest env -> t
           _ -> plannedTree
         extraBuf = ptrAdd (leScratch env) (fromIntegral extraBaseOff)
+        mCpuSched = case mClSched of
+          Just (ClusterScheduleCPU cs) -> Just cs
+          _ -> Nothing
     if IM.null prols && null postBs
-      then lowerContractTreeCPU cfg pSR hg spec tree extraBuf (lookupDigestPtr dig env) env
-      else lowerContractClusterCPU cfg pSR hg spec tree prols dig sVar isMan ixVar postBs extraBuf env
+      then lowerContractTreeCPU simdDict cfg mCpuSched pSR hg spec tree extraBuf (lookupDigestPtr dig env) env
+      else lowerContractClusterCPU simdDict cfg mCpuSched pSR hg spec tree prols dig sVar isMan ixVar postBs extraBuf env
   ClusterRunAccum _ dig (SomeCommMonoid (pOp :: Proxy op)) _ nElems _ (AccumProgram (stms :: [AccumStmt accI accA])) -> do
     dispatchRangeCPU cfg "tensor_cacc_init" nElems env $ \wEnv lo hi ->
       lowerFillZero @op @accA pOp (lookupDigestPtr @accA dig wEnv) lo hi
@@ -1935,7 +2103,7 @@ lowerAccumStmtsClusterCPU cfg pOp dig env = mapM_ go
 
 copyFrozenMTabWithPost ::
   forall a m e.
-  (CmdJanus m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double, TensorScalar a) =>
+  (CmdJanus m e, CmdStackArray m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double, TensorScalar a) =>
   Int ->
   Digest ->
   Int ->
@@ -1969,7 +2137,9 @@ copyFrozenMTabWithPost resId dig sVar isMan ixVar postBs env nElems =
 lowerContractClusterCPU ::
   forall sr i a m e.
   (CmdParWorker m e, TensorSemiring sr a) =>
+  CPUSIMDDict m e ->
   CompileConfig ->
+  Maybe CPUMicroSchedule ->
   Proxy sr ->
   Hypergraph ->
   ContractSpec i a ->
@@ -1983,13 +2153,16 @@ lowerContractClusterCPU ::
   e (Ptr Word8) ->
   LowerEnv m e ->
   m ()
-lowerContractClusterCPU cfg pSR hg spec rootTree prols dig sVar isMan ixVar postBs extraBuf env = do
+lowerContractClusterCPU simdDict cfg mSched pSR hg spec rootTree prols dig sVar isMan ixVar postBs extraBuf env = do
   _ <- go True 0 rootTree
   pure ()
   where
     opArr = IM.fromList (zip [0 ..] (csOperands spec))
     verts = hgVerts hg
-    align64 n = if n <= 0 then 0 else ((n + 63) `div` 64) * 64
+    scratchPlan = planContractScratch hg rootTree
+    slotPtr stId =
+      let byteOff = IM.findWithDefault 0 stId (cspOffsets scratchPlan)
+       in withJanusType @a @e (fromVoidPtr (toVoidPtr (ptrAdd extraBuf (fromIntegral byteOff))))
 
     writeRootOut ::
       forall m0 e0.
@@ -2028,21 +2201,18 @@ lowerContractClusterCPU cfg pSR hg spec rootTree prols dig sVar isMan ixVar post
 
     -- Represent a child contraction result as either a materialized pointer OR a zero-copy leaf ID!
     go :: Bool -> Int -> ContractionTree -> m (Either Int (e (Ptr a)), Int)
-    go isRoot off (CLeaf eid survLs) =
+    go isRoot st0 (CLeaf eid survLs) =
       case IM.lookup eid opArr of
         Nothing -> error ("lowerContractClusterCPU: missing operand " <> show eid)
         Just (ContractOperand opNode rawLs) ->
           if not isRoot && rawLs == survLs
             then
               if IM.member eid prols
-                then pure (Left eid, off)
-                else pure (Right (lookupNodePtr opNode env), off)
+                then pure (Left eid, st0 + 1)
+                else pure (Right (lookupNodePtr opNode env), st0 + 1)
             else do
               let nOut = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 survLs
-                  sz = align64 (nOut * sizeOf (undefined :: a))
-                  dstPtr =
-                    withJanusType @a @e $
-                      fromVoidPtr (toVoidPtr (ptrAdd extraBuf (fromIntegral off)))
+                  dstPtr = slotPtr st0
                   rawStrides = axisStrides verts rawLs
                   outStrides = axisStrides verts survLs
                   contracted = nub [v | v <- rawLs, v `notElem` survLs]
@@ -2083,15 +2253,23 @@ lowerContractClusterCPU cfg pSR hg spec rootTree prols dig sVar isMan ixVar post
                   if isRoot
                     then writeRootOut env outIdx valOut
                     else pokeElemOff dstPtr valOut outIdx
-              pure (Right dstPtr, if isRoot then off else off + sz)
-    go isRoot off (CBinary meta lTree rTree) = do
-      (lhsSrc, off1) <- go False off lTree
-      (rhsSrc, off2) <- go False off1 rTree
+              pure (Right dstPtr, st0 + 1)
+    go isRoot st0 (CBinary meta lTree rTree) = do
+      (lhsSrc, st1) <- go False st0 lTree
+      (rhsSrc, st2) <- go False st1 rTree
       let nOut = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 (bsOutLabels meta)
-          sz = align64 (nOut * sizeOf (undefined :: a))
-          dstPtr =
-            withJanusType @a @e $
-              fromVoidPtr (toVoidPtr (ptrAdd extraBuf (fromIntegral off2)))
+          dstPtr = slotPtr st2
+          hasK = not (null (bsK meta))
+          mDim = product [IM.findWithDefault 1 v verts | v <- bsM meta]
+          nDim = product [IM.findWithDefault 1 v verts | v <- bsN meta]
+          kDim = product [IM.findWithDefault 1 v verts | v <- bsK meta]
+          canBlis = ccEnableTiling cfg && hasK && mDim >= 4 && nDim >= 4 && kDim >= 4
+          runBlisPtrs lP rP oP =
+            case (ccEnableSIMD cfg, simdDict) of
+              (True, HasCPUSIMD) ->
+                lowerBLISContractSIMD @sr @a (ccUseParallel cfg) (ccParallelThreshold cfg) mSched pSR verts meta lP rP oP
+              _ ->
+                lowerBLISContractGeneric @sr @a (ccUseParallel cfg) (ccParallelThreshold cfg) mSched pSR verts meta lP rP oP
           -- When both sides are materialized pointers and this is non-root, use fast pointer path
           runWithEnv ::
             forall m0 e0.
@@ -2108,6 +2286,22 @@ lowerContractClusterCPU cfg pSR hg spec rootTree prols dig sVar isMan ixVar post
       if isRoot
         then do
           case (lhsSrc, rhsSrc) of
+            (Right lP, Right rP)
+              | canBlis && isMan -> do
+                  let rootMatPtr = lookupDigestPtr @a dig env
+                  runBlisPtrs lP rP rootMatPtr
+                  when (not (null postBs)) $
+                    dispatchRangeCPU cfg "tensor_cepilogue" nOut env $ \(wEnv :: LowerEnv m0 e0) lo hi ->
+                      withJanusType @a @e0 $
+                        rangeHintM (LoopHint {lhUnroll = Nothing, lhIvdep = True, lhStep = 1}) lo hi $ \outIdx -> do
+                          val <- peekElemOff (lookupDigestPtr @a dig wEnv) outIdx
+                          let wEnv1 =
+                                wEnv
+                                  { leIxVars = IM.insert ixVar outIdx (leIxVars wEnv),
+                                    leScalarVars = IM.insert sVar (SomeExp val) (leScalarVars wEnv)
+                                  }
+                          _ <- evalClusterBindings wEnv1 outIdx postBs
+                          pure ()
             (Left lEid, Left rEid)
               | ccUseParallel cfg && nOut >= ccParallelThreshold cfg ->
                   dispatchRangeCPU cfg "tensor_ccontract" nOut env $ \wEnv lo hi ->
@@ -2120,17 +2314,21 @@ lowerContractClusterCPU cfg pSR hg spec rootTree prols dig sVar isMan ixVar post
                     Left eid -> evalLeafAt env eid
                     Right p -> withJanusType @a @e (peekElemOff p)
                in runWithEnv env rdL rdR (writeRootOut env) 0 (fromIntegral nOut)
-          pure (Right dstPtr, off)
+          pure (Right dstPtr, st2 + 1)
         else do
-          let rdL = case lhsSrc of
-                Left eid -> evalLeafAt env eid
-                Right p -> withJanusType @a @e (peekElemOff p)
-              rdR = case rhsSrc of
-                Left eid -> evalLeafAt env eid
-                Right p -> withJanusType @a @e (peekElemOff p)
-              wrO outIdx val = withJanusType @a @e (pokeElemOff dstPtr val outIdx)
-          runWithEnv env rdL rdR wrO 0 (fromIntegral nOut)
-          pure (Right dstPtr, off2 + sz)
+          case (lhsSrc, rhsSrc) of
+            (Right lP, Right rP)
+              | canBlis -> runBlisPtrs lP rP dstPtr
+            _ ->
+              let rdL = case lhsSrc of
+                    Left eid -> evalLeafAt env eid
+                    Right p -> withJanusType @a @e (peekElemOff p)
+                  rdR = case rhsSrc of
+                    Left eid -> evalLeafAt env eid
+                    Right p -> withJanusType @a @e (peekElemOff p)
+                  wrO outIdx val = withJanusType @a @e (pokeElemOff dstPtr val outIdx)
+               in runWithEnv env rdL rdR wrO 0 (fromIntegral nOut)
+          pure (Right dstPtr, st2 + 1)
 
 --------------------------------------------------------------------------------
 -- 7. Top-Level Direct In-Janus Lowering & Convenience Runners
@@ -2161,17 +2359,22 @@ prepareNodeCPU cfg dEnv rawRoot =
           !extraBaseOff = ((interPeak + 63) `div` 64) * 64
        in PreparedClassic plan extraBaseOff
     OptILP ilpCfg ->
-      let !cplan = optimizeToClusterPlan ilpCfg (ccPlanConfig cfg) dEnv rawRoot
+      let ilpCfg' =
+            ilpCfg
+              { ilpHardwareProfile = HWProfileCPU (ccHardwareProfile cfg),
+                ilpPrecisionPolicy = ccPrecisionPolicy cfg
+              }
+          !cplan = optimizeToClusterPlan ilpCfg' (ccPlanConfig cfg) dEnv rawRoot
           !allSlots = Map.elems (cpSlots cplan) <> concatMap Map.elems (IM.elems (cpStepSlots cplan))
           !interPeak =
             foldl (\acc s -> max acc (bsOffsetBytes s + bsSizeBytes s)) 0 allSlots
           !extraBaseOff = ((interPeak + 63) `div` 64) * 64
        in PreparedILP cplan extraBaseOff
 
--- | Lower a pre-built 'PreparedNode' into caller-supplied input\/output views.
-lowerPreparedNodeCPU ::
+lowerPreparedNodeCPUWithSIMD ::
   forall i a m e.
   (CmdParWorker m e, TensorScalar a) =>
+  CPUSIMDDict m e ->
   CompileConfig ->
   Maybe ContractionTree ->
   DimEnv ->
@@ -2180,7 +2383,7 @@ lowerPreparedNodeCPU ::
   PreparedNode i a ->
   TensorView e i a ->
   m ()
-lowerPreparedNodeCPU cfg mTreeOverride dEnv inputs mCallerScratch prep outView =
+lowerPreparedNodeCPUWithSIMD simdDict cfg mTreeOverride dEnv inputs mCallerScratch prep outView =
   let rawInputs =
         Map.map
           (\(SomeTensorView (tv :: TensorView e s b)) -> withJanusType @b @e (fromVoidPtr (toVoidPtr (tvPtr tv))))
@@ -2199,6 +2402,8 @@ lowerPreparedNodeCPU cfg mTreeOverride dEnv inputs mCallerScratch prep outView =
                       leRootDigest = spRootDigest plan,
                       leRootOut = rootOutPtr,
                       leExtraOuts = Map.empty,
+                      leLayouts = Map.empty,
+                      leLayoutDims = Map.empty,
                       leIxVars = IM.empty,
                       leScalarVars = IM.empty,
                       leSTRefs = IM.empty,
@@ -2206,7 +2411,7 @@ lowerPreparedNodeCPU cfg mTreeOverride dEnv inputs mCallerScratch prep outView =
                     }
             forM_ (spStages plan) $ \stg ->
               let ov = if stDigest stg == spRootDigest plan then mTreeOverride else Nothing
-               in lowerStageCPU cfg ov extraBaseOff env stg
+               in lowerStageCPU simdDict cfg ov extraBaseOff env stg
         PreparedILP cplan extraBaseOff ->
           withScratchBytes (ccScratchPolicy cfg) (cpIsStatic cplan) (cpScratchBytes cplan) mCallerScratch $ \scratchPtr -> do
             let env =
@@ -2219,6 +2424,8 @@ lowerPreparedNodeCPU cfg mTreeOverride dEnv inputs mCallerScratch prep outView =
                       leRootDigest = cpRootDigest cplan,
                       leRootOut = rootOutPtr,
                       leExtraOuts = Map.empty,
+                      leLayouts = cpLayouts cplan,
+                      leLayoutDims = cpLayoutDims cplan,
                       leIxVars = IM.empty,
                       leScalarVars = IM.empty,
                       leSTRefs = IM.empty,
@@ -2226,7 +2433,40 @@ lowerPreparedNodeCPU cfg mTreeOverride dEnv inputs mCallerScratch prep outView =
                     }
             forM_ (zip [0 :: Int ..] (cpClusters cplan)) $ \(stepIdx, cl) ->
               let stepEnv = env {leSlots = IM.findWithDefault (cpSlots cplan) stepIdx (cpStepSlots cplan)}
-               in lowerClusterCPU cfg mTreeOverride extraBaseOff stepEnv cl
+                  clSched = case ccScheduleOverride cfg of
+                    Just ov -> Just ov
+                    Nothing -> IM.lookup (clusterId cl) (cpSchedules cplan)
+               in lowerClusterCPU simdDict cfg clSched mTreeOverride extraBaseOff stepEnv cl
+
+-- | Lower a pre-built 'PreparedNode' into caller-supplied input\/output views
+-- (polymorphic over any 'CmdParWorker', including 'PortableC').
+lowerPreparedNodeCPU ::
+  forall i a m e.
+  (CmdParWorker m e, TensorScalar a) =>
+  CompileConfig ->
+  Maybe ContractionTree ->
+  DimEnv ->
+  InputMap e ->
+  Maybe (e (Ptr Word8)) ->
+  PreparedNode i a ->
+  TensorView e i a ->
+  m ()
+lowerPreparedNodeCPU = lowerPreparedNodeCPUWithSIMD NoCPUSIMD
+
+-- | Lower a pre-built 'PreparedNode' with explicit AVX2\/SSE2 BLIS SIMD
+-- microkernels ('CmdParSIMDWorker': 'IO', 'ParallelDejaFuM', 'LinuxX86_64CMCSE').
+lowerPreparedNodeCPUSIMD ::
+  forall i a m e.
+  (CmdParSIMDWorker m e, TensorScalar a) =>
+  CompileConfig ->
+  Maybe ContractionTree ->
+  DimEnv ->
+  InputMap e ->
+  Maybe (e (Ptr Word8)) ->
+  PreparedNode i a ->
+  TensorView e i a ->
+  m ()
+lowerPreparedNodeCPUSIMD = lowerPreparedNodeCPUWithSIMD HasCPUSIMD
 
 lowerNodeCPUWithOverride ::
   forall i a m e.
@@ -2242,22 +2482,25 @@ lowerNodeCPUWithOverride ::
 lowerNodeCPUWithOverride cfg mTreeOverride dEnv inputs mCallerScratch rawRoot outView =
   lowerPreparedNodeCPU cfg mTreeOverride dEnv inputs mCallerScratch (prepareNodeCPU cfg dEnv rawRoot) outView
 
--- | Lower a multi-output 'RawNode' DAG (e.g., reverse-mode AD @(loss, dW_1, ..., dW_L)@)
--- jointly via HiGHS ILP, writing every requested output directly into its
--- caller-provided 'TensorView' without occupying scratchpad memory.
-lowerMultiNodesCPU ::
+lowerMultiNodesCPUWithSIMD ::
   forall m e.
   (CmdParWorker m e) =>
+  CPUSIMDDict m e ->
   CompileConfig ->
   DimEnv ->
   InputMap e ->
   [(SomeRawNode, SomeTensorView e)] ->
   m ()
-lowerMultiNodesCPU _ _ _ [] = pure ()
-lowerMultiNodesCPU cfg dEnv inputs outs = do
-  let ilpCfg = case ccOptBackend cfg of
+lowerMultiNodesCPUWithSIMD _ _ _ _ [] = pure ()
+lowerMultiNodesCPUWithSIMD simdDict cfg dEnv inputs outs = do
+  let ilpCfg0 = case ccOptBackend cfg of
         OptILP ic -> ic
         OptClassic -> defaultCPUILPConfig
+      ilpCfg =
+        ilpCfg0
+          { ilpHardwareProfile = HWProfileCPU (ccHardwareProfile cfg),
+            ilpPrecisionPolicy = ccPrecisionPolicy cfg
+          }
       rawRoots = map fst outs
       cplan = optimizeMultiToClusterPlan ilpCfg (ccPlanConfig cfg) dEnv rawRoots
       allSlots = Map.elems (cpSlots cplan) <> concatMap Map.elems (IM.elems (cpStepSlots cplan))
@@ -2289,6 +2532,8 @@ lowerMultiNodesCPU cfg dEnv inputs outs = do
               leRootDigest = primaryDig,
               leRootOut = primaryPtr,
               leExtraOuts = extraOutMap,
+              leLayouts = cpLayouts cplan,
+              leLayoutDims = cpLayoutDims cplan,
               leIxVars = IM.empty,
               leScalarVars = IM.empty,
               leSTRefs = IM.empty,
@@ -2296,7 +2541,34 @@ lowerMultiNodesCPU cfg dEnv inputs outs = do
             }
     forM_ (zip [0 :: Int ..] (cpClusters cplan)) $ \(stepIdx, cl) ->
       let stepEnv = env {leSlots = IM.findWithDefault (cpSlots cplan) stepIdx (cpStepSlots cplan)}
-       in lowerClusterCPU cfg Nothing extraBaseOff stepEnv cl
+          clSched = case ccScheduleOverride cfg of
+            Just ov -> Just ov
+            Nothing -> IM.lookup (clusterId cl) (cpSchedules cplan)
+       in lowerClusterCPU simdDict cfg clSched Nothing extraBaseOff stepEnv cl
+
+-- | Lower a multi-output 'RawNode' DAG (e.g., reverse-mode AD @(loss, dW_1, ..., dW_L)@)
+-- jointly via HiGHS ILP, writing every requested output directly into its
+-- caller-provided 'TensorView' without occupying scratchpad memory.
+lowerMultiNodesCPU ::
+  forall m e.
+  (CmdParWorker m e) =>
+  CompileConfig ->
+  DimEnv ->
+  InputMap e ->
+  [(SomeRawNode, SomeTensorView e)] ->
+  m ()
+lowerMultiNodesCPU = lowerMultiNodesCPUWithSIMD NoCPUSIMD
+
+-- | SIMD-accelerated multi-output DAG lowering ('CmdParSIMDWorker').
+lowerMultiNodesCPUSIMD ::
+  forall m e.
+  (CmdParSIMDWorker m e) =>
+  CompileConfig ->
+  DimEnv ->
+  InputMap e ->
+  [(SomeRawNode, SomeTensorView e)] ->
+  m ()
+lowerMultiNodesCPUSIMD = lowerMultiNodesCPUWithSIMD HasCPUSIMD
 
 lowerNodeCPU ::
   forall i a m e.
@@ -2322,6 +2594,20 @@ lowerTensorCPU ::
   m ()
 lowerTensorCPU cfg dEnv inputs tab =
   lowerNodeCPU cfg dEnv inputs (buildNode (materialize tab))
+
+-- | SIMD-accelerated in-Janus lowering unlocking explicit AVX2\/SSE2 BLIS
+-- register microkernels ('IO', 'ParallelDejaFuM', 'LinuxX86_64CMCSE').
+lowerTensorCPUSIMD ::
+  forall i a m e.
+  (CmdParSIMDWorker m e, IxSet i, TensorScalar a) =>
+  CompileConfig ->
+  DimEnv ->
+  InputMap e ->
+  Tab i (Expr a) ->
+  TensorView e i a ->
+  m ()
+lowerTensorCPUSIMD cfg dEnv inputs tab outView =
+  lowerPreparedNodeCPUSIMD cfg Nothing dEnv inputs Nothing (prepareNodeCPU cfg dEnv (buildNode (materialize tab))) outView
 
 -- | Zero-heap-allocation lowering using a caller-provided scratch buffer of
 -- size @planScratchBytes@.
@@ -2376,7 +2662,7 @@ evalTensorIO cfg dEnv hostInputs tab = do
                 | (nm, p) <- inPtrs
               ]
           outView = mkTensorView (six @i) (Identity outP)
-      lowerTensorCPU cfg dEnv inMap tab outView
+      lowerTensorCPUSIMD cfg dEnv inMap tab outView
       VS.generateM nOut (\k -> peekElemOff @IO @Identity (Identity outP) (Identity (fromIntegral k)) >>= \(Identity v) -> pure v)
 
 -- | Execute a @Janus.Tensor@ program under DejaFu ('ParallelDejaFuM') to
@@ -2405,16 +2691,16 @@ evalTensorDejaFu cfg nWorkers dEnv hostInputs tab = do
                 | (nm, p) <- inPtrs
               ]
           outView = mkTensorView (six @i) (ParallelDejaFu outP)
-      (res, tr) <- runParallelDejaFuM nWorkers (lowerTensorCPU cfg dEnv inMap tab outView)
+      (res, tr) <- runParallelDejaFuM nWorkers (lowerTensorCPUSIMD cfg dEnv inMap tab outView)
       case res of
         Left cond -> pure (Left cond, tr)
         Right () -> do
           vec <- VS.generateM nOut (\k -> peekElemOff @IO @Identity (Identity outP) (Identity (fromIntegral k)) >>= \(Identity v) -> pure v)
           pure (Right vec, tr)
 
--- | Render the generated C source code for a @Janus.Tensor@ program (going
--- through 'Janus.CSE' + Argobots + zero-alloc stack scratchpad!).
--- Accepts an array of input @void*@ pointers + output @a*@ pointer.
+-- | Render the generated x86-64 C source code (with AVX2\/SSE2 SIMD
+-- intrinsics, BLIS microkernels, Argobots, 'Janus.CSE', and zero-alloc stack
+-- scratchpad) for a @Janus.Tensor@ program.
 showTensorC ::
   forall i a.
   (IxSet i, TensorScalar a) =>
@@ -2425,6 +2711,23 @@ showTensorC ::
   Tab i (Expr a) ->
   IO String
 showTensorC cfg dEnv inputSpecs fnName tab =
+  showJanusC @LinuxX86_64 fnName $ \(inPtrArr :: LinuxX86_64CCSE (Ptr (Ptr Word8))) (outRaw :: LinuxX86_64CCSE (Ptr Word8)) -> do
+    inMap <- buildCInputMap inputSpecs inPtrArr
+    let outP = withJanusType @a @LinuxX86_64CCSE (fromVoidPtr (toVoidPtr outRaw))
+    lowerTensorCPUSIMD cfg dEnv inMap tab (mkTensorView (six @i) outP)
+
+-- | Render portable C99 source code (no x86 SIMD intrinsics) for a
+-- @Janus.Tensor@ program.
+showTensorCPortable ::
+  forall i a.
+  (IxSet i, TensorScalar a) =>
+  CompileConfig ->
+  DimEnv ->
+  [(Text.Text, SomeSIxSpec)] ->
+  String ->
+  Tab i (Expr a) ->
+  IO String
+showTensorCPortable cfg dEnv inputSpecs fnName tab =
   showJanusC @PortableC fnName $ \(inPtrArr :: JanusCCSE (Ptr (Ptr Word8))) (outRaw :: JanusCCSE (Ptr Word8)) -> do
     inMap <- buildCInputMap inputSpecs inPtrArr
     let outP = withJanusType @a @JanusCCSE (fromVoidPtr (toVoidPtr outRaw))
@@ -2450,8 +2753,9 @@ buildCInputMap specs ptrArr = do
       (zip [0 :: Int ..] specs)
   pure (Map.fromList pairs)
 
--- | Compile and execute a @Janus.Tensor@ program via native C ('JanusCMCSE' +
--- Argobots + 'Janus.CSE') with an optional explicit 'ContractionTree' override!
+-- | Compile and execute a @Janus.Tensor@ program via native x86-64 C
+-- ('LinuxX86_64CMCSE' + AVX2\/SSE2 BLIS + Argobots + 'Janus.CSE') with an
+-- optional explicit 'ContractionTree' override!
 evalTensorCWithTree ::
   forall i a.
   (IxSet i, TensorScalar a) =>
@@ -2469,6 +2773,37 @@ evalTensorCWithTree buildCfg cfg mTreeOverride dEnv hostInputs tab = do
         [ (nm, SomeSIxSpec sh (Proxy @b))
           | (nm, HostInput sh (_ :: VS.Vector b)) <- inputList
         ]
+      prep = prepareNodeCPU cfg dEnv (buildNode (materialize tab))
+  withHostInputPtrs hostInputs $ \inPtrs ->
+    allocaAligned @(Ptr Word8) (max 1 (length inPtrs)) $ \ptrArr -> do
+      forM_ (zip [0 :: Int ..] (map snd inPtrs)) $ \(k, p) ->
+        pokeElemOff @IO @Identity (Identity ptrArr) (Identity (castPtr p)) (Identity (fromIntegral k))
+      allocaAligned @a (max 1 nOut) $ \outP -> do
+        let cKernel :: LinuxX86_64CCSE (Ptr (Ptr Word8)) -> LinuxX86_64CCSE (Ptr Word8) -> LinuxX86_64CMCSE ()
+            cKernel pArr oRaw = do
+              inMap <- buildCInputMap inputSpecs pArr
+              let oP = withJanusType @a @LinuxX86_64CCSE (fromVoidPtr (toVoidPtr oRaw))
+              lowerPreparedNodeCPUSIMD cfg mTreeOverride dEnv inMap Nothing prep (mkTensorView (six @i) oP)
+        withJanusC @LinuxX86_64 buildCfg cKernel (\fn -> fn ptrArr (castPtr outP))
+        VS.generateM nOut (\k -> peekElemOff @IO @Identity (Identity outP) (Identity (fromIntegral k)) >>= \(Identity v) -> pure v)
+
+-- | Compile and execute a @Janus.Tensor@ program via portable C99 ('PortableC').
+evalTensorCPortable ::
+  forall i a.
+  (IxSet i, TensorScalar a) =>
+  CBuildConfig ->
+  CompileConfig ->
+  DimEnv ->
+  HostInputMap ->
+  Tab i (Expr a) ->
+  IO (VS.Vector a)
+evalTensorCPortable buildCfg cfg dEnv hostInputs tab = do
+  let nOut = sixEvalSize dEnv (six @i)
+      inputList = Map.toAscList hostInputs
+      inputSpecs =
+        [ (nm, SomeSIxSpec sh (Proxy @b))
+          | (nm, HostInput sh (_ :: VS.Vector b)) <- inputList
+        ]
   withHostInputPtrs hostInputs $ \inPtrs ->
     allocaAligned @(Ptr Word8) (max 1 (length inPtrs)) $ \ptrArr -> do
       forM_ (zip [0 :: Int ..] (map snd inPtrs)) $ \(k, p) ->
@@ -2478,12 +2813,12 @@ evalTensorCWithTree buildCfg cfg mTreeOverride dEnv hostInputs tab = do
             cKernel pArr oRaw = do
               inMap <- buildCInputMap inputSpecs pArr
               let oP = withJanusType @a @JanusCCSE (fromVoidPtr (toVoidPtr oRaw))
-              lowerNodeCPUWithOverride cfg mTreeOverride dEnv inMap Nothing (buildNode (materialize tab)) (mkTensorView (six @i) oP)
+              lowerNodeCPUWithOverride cfg Nothing dEnv inMap Nothing (buildNode (materialize tab)) (mkTensorView (six @i) oP)
         withJanusC @PortableC buildCfg cKernel (\fn -> fn ptrArr (castPtr outP))
         VS.generateM nOut (\k -> peekElemOff @IO @Identity (Identity outP) (Identity (fromIntegral k)) >>= \(Identity v) -> pure v)
 
--- | Compile and execute a @Janus.Tensor@ program via native C ('JanusCMCSE' +
--- Argobots + 'Janus.CSE').
+-- | Compile and execute a @Janus.Tensor@ program via native x86-64 C
+-- ('LinuxX86_64CMCSE' + AVX2\/SSE2 BLIS + Argobots + 'Janus.CSE').
 evalTensorC ::
   forall i a.
   (IxSet i, TensorScalar a) =>
@@ -2554,11 +2889,12 @@ evalMultiTensorIO cfg dEnv hostInputs nodes =
             [ (sn, SomeTensorView (mkTensorView (rawNodeShape n) (Identity (castPtr rawP :: Ptr b))))
               | (sn@(SomeRawNode (n :: RawNode sh b)), rawP) <- outBufs
             ]
-      lowerMultiNodesCPU cfg dEnv inMap outViews
+      lowerMultiNodesCPUSIMD cfg dEnv inMap outViews
       readMultiOutBuffers dEnv outBufs
 
--- | Compiled native C ('JanusCMCSE' + Argobots) multi-output evaluator writing
--- all outputs directly to caller buffers (zero scratchpad allocation for outputs).
+-- | Compiled native x86-64 C ('LinuxX86_64CMCSE' + AVX2\/SSE2 BLIS + Argobots)
+-- multi-output evaluator writing all outputs directly to caller buffers (zero
+-- scratchpad allocation for outputs).
 evalMultiTensorC ::
   CBuildConfig ->
   CompileConfig ->
@@ -2580,17 +2916,17 @@ evalMultiTensorC buildCfg cfg dEnv hostInputs nodes = do
         allocaAligned @(Ptr Word8) (max 1 (length outBufs)) $ \outPtrArr -> do
           forM_ (zip [0 :: Int ..] (map snd outBufs)) $ \(k, p) ->
             pokeElemOff @IO @Identity (Identity outPtrArr) (Identity p) (Identity (fromIntegral k))
-          let cKernel :: JanusCCSE (Ptr (Ptr Word8)) -> JanusCCSE (Ptr (Ptr Word8)) -> JanusCMCSE ()
+          let cKernel :: LinuxX86_64CCSE (Ptr (Ptr Word8)) -> LinuxX86_64CCSE (Ptr (Ptr Word8)) -> LinuxX86_64CMCSE ()
               cKernel pInArr pOutArr = do
                 inMap <- buildCInputMap inputSpecs pInArr
                 outViews <-
                   mapM
                     ( \(idx, sn@(SomeRawNode (n :: RawNode sh b))) ->
-                        withJanusType @b @JanusCCSE $ do
+                        withJanusType @b @LinuxX86_64CCSE $ do
                           rawP <- peekElemOff pOutArr (fromIntegral idx)
-                          pure (sn, SomeTensorView (mkTensorView (rawNodeShape n) (fromVoidPtr (toVoidPtr rawP) :: JanusCCSE (Ptr b))))
+                          pure (sn, SomeTensorView (mkTensorView (rawNodeShape n) (fromVoidPtr (toVoidPtr rawP) :: LinuxX86_64CCSE (Ptr b))))
                     )
                     (zip [0 :: Int ..] nodes)
-                lowerMultiNodesCPU cfg dEnv inMap outViews
-          withJanusC @PortableC buildCfg cKernel (\fn -> fn inPtrArr outPtrArr)
+                lowerMultiNodesCPUSIMD cfg dEnv inMap outViews
+          withJanusC @LinuxX86_64 buildCfg cKernel (\fn -> fn inPtrArr outPtrArr)
           readMultiOutBuffers dEnv outBufs

@@ -28,7 +28,7 @@ import Data.Word (Word64, Word8)
 import Foreign.C (CChar, CFile, CInt, CString, newCString)
 import qualified Foreign.Marshal.Alloc
 import Foreign.Marshal.Alloc (callocBytes, malloc)
-import Foreign.Ptr (Ptr)
+import Foreign.Ptr (Ptr, castPtr)
 import Foreign.Storable (Storable (peek, poke))
 import Janus.Backend.C.CUDA.Foreign
 import Janus.Backend.C.CUDA.Types
@@ -260,6 +260,18 @@ cudaWithRefPtr r f = do
     b <- f (Identity p)
     liftIO (peek p >>= writeIORef r)
     pure b
+
+cudaWithStackBytes ::
+  (Catch.MonadMask m, MonadIO m) =>
+  Int ->
+  (Identity (Ptr Word8) -> CUDAM m b) ->
+  CUDAM m b
+cudaWithStackBytes nBytes f = do
+  let sz = fromIntegral (max 64 (((max 1 nBytes + 63) `div` 64) * 64)) :: Int64
+  Catch.bracket
+    (liftIO (M.alignedMalloc @IO @Identity (Identity sz) (Identity 64)))
+    (liftIO . M.free @IO @Identity)
+    (\(Identity p) -> f (Identity (castPtr p)))
 
 cudaSwitchCase_ :: (Monad m) => Identity Int64 -> [(Int, CUDAM m ())] -> CUDAM m () -> CUDAM m ()
 cudaSwitchCase_ _ [] def = def

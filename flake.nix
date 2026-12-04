@@ -68,6 +68,7 @@
           , distributive
           , exceptions
           , gcc
+          , half
           , hashable
           , highs
           , hkd
@@ -111,6 +112,7 @@
                 dependent-sum-template
                 distributive
                 exceptions
+                half
                 hashable
                 hkd
                 lens

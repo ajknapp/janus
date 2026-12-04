@@ -30,6 +30,7 @@ library janus-cbits
     pkgconfig-depends:   argobots, highs, nvjitlink, sleef
     exposed-modules:  Janus.CBits
                       Janus.CBits.Argobots
+                      Janus.CBits.Hardware
                       Janus.CBits.HiGHS
                       Janus.Backend.C.CUDA.Foreign
     build-depends:    base ^>=4.20
@@ -38,6 +39,7 @@ library janus-cbits
     hs-source-dirs:   cbits-hs
     c-sources:        cbits/janus_abt.c
                       cbits/janus_highs.c
+                      cbits/janus_hw.c
                       cbits/janus_simd.c
                       cbits/janus.c
     include-dirs:     cbits/
@@ -58,9 +60,12 @@ library
                       Janus.Backend.C
                       Janus.Backend.C.Build
                       Janus.Backend.C.CUDA
+                      Janus.Backend.C.CUDA.AsyncCopy
                       Janus.Backend.C.CUDA.Atomic
                       Janus.Backend.C.CUDA.SharedMem
+                      Janus.Backend.C.CUDA.WMMA
                       Janus.Backend.C.CUDA.Warp
+                      Janus.Backend.C.Hardware
                       Janus.Backend.C.LinuxX86_64
                       Janus.Backend.C.Quote
                       Janus.Backend.C.TH
@@ -74,6 +79,7 @@ library
                       Janus.Command.IO
                       Janus.Command.Memory
                       Janus.Command.Parallel
+                      Janus.Command.Parallel.SIMD
                       Janus.Command.Range
                       Janus.Command.Ref
                       Janus.Command.TicToc
@@ -104,6 +110,7 @@ library
                       Janus.Data.FlatMap
                       Janus.Data.FlatSet
                       Janus.Data.HKD
+                      Janus.Data.Half
                       Janus.Data.HashMap
                       Janus.Data.HashSet
                       Janus.Data.IndexMap
@@ -164,10 +171,13 @@ library
                       Janus.Tensor.Compile.Fuse
                       Janus.Tensor.Compile.ILP
                       Janus.Tensor.Compile.ILP.Cost
+                      Janus.Tensor.Compile.ILP.LoopModel
                       Janus.Tensor.Compile.ILP.Model
                       Janus.Tensor.Compile.ILP.Remat
                       Janus.Tensor.Compile.ILP.Schedule
                       Janus.Tensor.Compile.ILP.Solver
+                      Janus.Tensor.Compile.Layout
+                      Janus.Tensor.Compile.LoopSchedule
                       Janus.Tensor.Compile.Schedule
                       Janus.Tensor.Contract
                       Janus.Tensor.Contract.Hypergraph
@@ -180,7 +190,9 @@ library
                       Janus.Tensor.Linalg
                       Janus.Tensor.Linear
                       Janus.Tensor.Lower.CPU
+                      Janus.Tensor.Lower.CPU.BLIS
                       Janus.Tensor.Lower.CUDA
+                      Janus.Tensor.Lower.CUDA.Kernels
                       Janus.Tensor.PRNG
                       Janus.Tensor.Pack
                       Janus.Tensor.ST
@@ -262,6 +274,7 @@ library
                     , directory
                     , distributive
                     , exceptions
+                    , half
                     , hashable
                     , hkd
                     , filepath
@@ -338,6 +351,7 @@ test-suite janus-test
                       Test.Janus.Tensor.Backends
                       Test.Janus.Tensor.Extensions
                       Test.Janus.Tensor.ILP
+                      Test.Janus.Tensor.Optimize
                       Test.Janus.Tensor.Validation
                       Test.Janus.Tensor.AD.ForwardReverse
                       Test.Janus.Tensor.AD.AlgebraicAndST

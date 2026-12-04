@@ -150,7 +150,7 @@ import Janus.Command.Goto (CmdComputedGoto)
 import Janus.Command.Cond (CmdCond)
 import Janus.Command.Format (CmdString)
 import Janus.Command.Memory (CmdRefPtr, CmdStackArray)
-import Janus.Command.Range (CmdRange)
+import Janus.Command.Range (CmdRange, LoopHint)
 import Janus.Command.Ref (CmdRef (..))
 import Janus.Command.While (CmdWhile)
 import Janus.Control.Reader.Base (ExpNewtype (..), ReaderExp (..), SIMDMask (..), SIMDVector (..))
@@ -1088,6 +1088,7 @@ data Stm (m :: K.Type -> K.Type) (e :: K.Type -> K.Type) where
   -- | Half-open @[lo, hi)@ counted loop ('Janus.Command.Range.rangeM').
   StmRange ::
     (CmdRange m e) =>
+    !LoopHint ->
     -- | Inclusive lower bound expression evaluated in the enclosing block.
     !(CSEExp e Int64) ->
     -- | Exclusive upper bound expression evaluated in the enclosing block.

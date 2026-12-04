@@ -2,6 +2,7 @@
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE KindSignatures #-}
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE StandaloneDeriving #-}
@@ -23,9 +24,14 @@ module Janus.Tensor.Bench
     tcCpuParallel,
     tcVectorize,
 
-    -- * Top-K Contraction & Optimizer Backend Candidate Generators for `Janus.Bench`
+    -- * Top-K Contraction, Phase-3 Loop-Schedule, & Optimizer Backend Candidate Generators for `Janus.Bench`
     topKContractionChoices,
     topKSimpleChoiceSpace,
+    topKScheduleChoices,
+    topKScheduleChoiceSpace,
+    topKCPUContractionChoices,
+    topKGPUContractionChoices,
+    describeClusterSchedule,
     optBackendChoices,
     optBackendChoiceSpace,
     tensorChoiceSpace,
@@ -84,14 +90,29 @@ import Janus.Bench
     saveSelection,
     simpleImpl,
   )
+import Janus.Backend.C.Hardware (CPUProfile, GPUProfile)
+import Janus.Tensor.Compile.Cluster (FusedCluster)
 import Janus.Tensor.Compile.ILP
   ( OptBackend (..),
     defaultCPUILPConfig,
     defaultGPUILPConfig,
     defaultMemoryFirstILPConfig,
   )
+import Janus.Tensor.Compile.ILP.LoopModel
+  ( ContractionDims,
+    Phase3Config,
+    solvePhase3CPUContractionTopK,
+    solvePhase3GPUContractionTopK,
+    solvePhase3TopK,
+  )
+import Janus.Tensor.Compile.LoopSchedule
+  ( CPUMicroSchedule (..),
+    ClusterSchedule (..),
+    GPUMicroSchedule (..),
+  )
 import Janus.Tensor.Contract.Hypergraph (ContractionTree, Hypergraph)
 import Janus.Tensor.Contract.Plan (PlanCandidate (..), PlanConfig (..), planTopK)
+import Janus.Tensor.Index (DimEnv)
 
 --------------------------------------------------------------------------------
 -- 1. Tile Configuration & HKD Choice Record (`TensorTuneChoices`)
@@ -243,3 +264,98 @@ tensorChoiceSpace cfg hg tiles parFlags vecFlags =
 defaultTensorChoiceSpace :: PlanConfig -> Hypergraph -> ChoiceSpace TensorTuneChoices
 defaultTensorChoiceSpace cfg hg =
   tensorChoiceSpace cfg hg defaultTileConfigs [True, False] [True, False]
+
+--------------------------------------------------------------------------------
+-- 3. Phase-3 Top-K MILP Schedule Candidate Generators (No-Good Cuts)
+--------------------------------------------------------------------------------
+
+-- | Concise human-readable description of a Phase-3 'ClusterSchedule'.
+describeClusterSchedule :: ClusterSchedule -> String
+describeClusterSchedule = \case
+  ClusterScheduleDefault -> "default"
+  ClusterScheduleCPU c ->
+    "cpu_reg"
+      <> show (cmsRegTile c)
+      <> "_L1"
+      <> show (cmsTileL1 c)
+      <> "_L2"
+      <> show (cmsTileL2 c)
+      <> "_L3"
+      <> show (cmsTileL3 c)
+      <> "_vec"
+      <> show (cmsVecWidth c)
+      <> "_trav"
+      <> show (cmsTileTraversal c)
+  ClusterScheduleGPU g ->
+    "gpu_cta"
+      <> show (gmsGridTile g)
+      <> "_blk"
+      <> show (gmsBlockDims g)
+      <> "_thr"
+      <> show (gmsThreadTile g)
+      <> "_bk"
+      <> show (gmsKTile g)
+      <> (if gmsDoubleBuffer g then "_db" else "")
+      <> (if gmsUseCpAsync g then "_cpasync" else "")
+      <> (maybe "" (const "_wmma") (gmsUseWMMA g))
+
+-- | Generate top-@K@ distinct Phase-3 schedules for any 'FusedCluster' via
+-- HiGHS binary no-good cuts and wrap them as 'Candidates' for "Janus.Bench".
+topKScheduleChoices ::
+  Phase3Config ->
+  DimEnv ->
+  Int ->
+  FusedCluster ->
+  Candidates ClusterSchedule
+topKScheduleChoices cfg dEnv k cl =
+  candidates
+    [ implWithId
+        ("sched_rank_" <> show rank)
+        ("rank " <> show rank <> " (est=" <> show (round obj :: Int) <> "ns): " <> describeClusterSchedule sched)
+        sched
+      | (rank, (obj, sched)) <- zip [0 :: Int ..] (solvePhase3TopK cfg dEnv k cl)
+    ]
+
+-- | Single-dimension 'ChoiceSpace' over the top-@K@ Phase-3 schedules for a cluster.
+topKScheduleChoiceSpace ::
+  Phase3Config ->
+  DimEnv ->
+  Int ->
+  FusedCluster ->
+  ChoiceSpace (SimpleChoice ClusterSchedule)
+topKScheduleChoiceSpace cfg dEnv k cl =
+  SimpleChoice (topKScheduleChoices cfg dEnv k cl)
+
+-- | Direct top-@K@ CPU contraction (BLIS) schedule candidates for empirical tuning.
+topKCPUContractionChoices ::
+  Phase3Config ->
+  CPUProfile ->
+  Int ->
+  ContractionDims ->
+  Candidates ClusterSchedule
+topKCPUContractionChoices cfg cpu k cd =
+  candidates
+    [ let sched = ClusterScheduleCPU s
+       in implWithId
+            ("cpu_blis_rank_" <> show rank)
+            ("rank " <> show rank <> " (est=" <> show (round obj :: Int) <> "ns): " <> describeClusterSchedule sched)
+            sched
+      | (rank, (obj, s)) <- zip [0 :: Int ..] (solvePhase3CPUContractionTopK cfg cpu k cd)
+    ]
+
+-- | Direct top-@K@ GPU contraction schedule candidates for empirical tuning.
+topKGPUContractionChoices ::
+  Phase3Config ->
+  GPUProfile ->
+  Int ->
+  ContractionDims ->
+  Candidates ClusterSchedule
+topKGPUContractionChoices cfg gpu k cd =
+  candidates
+    [ let sched = ClusterScheduleGPU s
+       in implWithId
+            ("gpu_gemm_rank_" <> show rank)
+            ("rank " <> show rank <> " (est=" <> show (round obj :: Int) <> "ns): " <> describeClusterSchedule sched)
+            sched
+      | (rank, (obj, s)) <- zip [0 :: Int ..] (solvePhase3GPUContractionTopK cfg gpu k cd)
+    ]

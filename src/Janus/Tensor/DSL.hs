@@ -128,6 +128,7 @@ module Janus.Tensor.DSL
     callKernelPrim,
     annotateExpr,
     annotateTab,
+    withLayoutHint,
   )
 where
 
@@ -151,6 +152,7 @@ import Janus.Tensor.Algebra
     someCommMonoid,
     someMonoid,
   )
+import Janus.Tensor.Compile.Layout (TensorLayout, layoutHintAttrKey)
 import Janus.Tensor.Custom (KernelPrimSpec, ScalarPrimSpec)
 import Janus.Tensor.IR
   ( Expr (..),
@@ -220,7 +222,7 @@ import Janus.Tensor.Index
     ixWindow1D,
     sixStaticSize,
   )
-import Janus.Tensor.Types (PrimAttrMap)
+import Janus.Tensor.Types (PrimAttrMap, emptyPrimAttrs, insertPrimAttr)
 
 --------------------------------------------------------------------------------
 -- 1. Scalar Literals (Num / Fractional / Floating instances live in Janus.Tensor.IR)
@@ -891,3 +893,9 @@ annotateExpr attrs = mapExpr1 (mkAnnotateExpr attrs)
 
 annotateTab :: (TensorScalar a) => PrimAttrMap -> Tab i (Expr a) -> Tab i (Expr a)
 annotateTab attrs tab = fromNode $ TNode (\l -> mkAnnotateNode attrs (unTNode (materialize tab) l))
+
+-- | Attach an explicit physical 'TensorLayout' hint (e.g., Morton Z-order,
+-- N-D Hilbert, tiled, diagonal, packed triangular, interleaved, or
+-- hierarchical) to an intermediate table for the ILP optimizer and lowerings.
+withLayoutHint :: (TensorScalar a) => TensorLayout -> Tab i (Expr a) -> Tab i (Expr a)
+withLayoutHint lay = annotateTab (insertPrimAttr layoutHintAttrKey lay emptyPrimAttrs)

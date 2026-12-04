@@ -23,7 +23,11 @@ module Janus.Tensor.Compile.Schedule
     planScratchBytes,
     align64,
     packIntervals,
+    ContractScratchPlan (..),
+    planContractScratch,
     contractInternalScratchBytes,
+    stStmtsExtraBytes,
+    assocScanScratchBytes,
     stageExtraBytes,
   )
 where
@@ -33,9 +37,10 @@ import qualified Data.IntMap.Strict as IM
 import Data.List (sortOn)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust)
+import Data.Proxy (Proxy)
 import qualified Data.Set as Set
 import Foreign.Storable (Storable (sizeOf))
-import Janus.Tensor.Algebra (TensorScalar)
+import Janus.Tensor.Algebra (SomeMonoid (..), TensorMonoid (..), TensorScalar)
 import Janus.Tensor.Contract.Hypergraph
   ( BinaryStepMeta (..),
     ContractionTree (..),
@@ -118,28 +123,101 @@ data ScheduledPlan = ScheduledPlan
 align64 :: Int -> Int
 align64 n = if n <= 0 then 0 else ((n + 63) `div` 64) * 64
 
--- | Compute the exact internal scratch bytes needed by the monotonic bump
--- allocator in 'lowerContractTreeCPU' / 'launchContractTreeCUDA' while
--- executing a binary 'ContractionTree' (excluding the final root output, which
--- is written into the stage's own destination buffer).
+-- | Exact post-order interval-colored scratchpad plan for all intermediate
+-- tensors inside a binary 'ContractionTree'. Dead child buffers are reclaimed
+-- immediately after their parent 'CBinary' step completes, reducing peak
+-- contraction scratch from O(depth) monotonic bumping to the exact live peak.
+data ContractScratchPlan = ContractScratchPlan
+  { -- | Byte offset within the contraction's @extraBuf@ for each non-root
+    -- materialized subtree (keyed by post-order node index @0, 1, ...@).
+    cspOffsets :: !(IM.IntMap Int),
+    -- | Exact peak bytes needed across all concurrent live subtrees.
+    cspPeakBytes :: !Int
+  }
+  deriving (Eq, Show)
+
+-- | Compute an exact reclaimed scratchpad layout for a 'ContractionTree'.
+-- Post-order traversal assigns each materialized non-root node a liveness
+-- interval @(defStep, parentStep)@ and packs them with 64-byte alignment via
+-- 'packIntervals'.
+planContractScratch :: Hypergraph -> ContractionTree -> ContractScratchPlan
+planContractScratch hg rootTree =
+  let verts = hgVerts hg
+      elemB = hgElemBytes hg
+      spanBytes ls =
+        let nOut = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 ls
+         in align64 (nOut * elemB)
+      -- Post-order collect: returns (nextStep, mSelfStepAndSize, accIntervals)
+      go :: Bool -> Int -> ContractionTree -> (Int, Maybe (Int, Int), [(Int, Int, Int, Int)])
+      go isRoot st0 (CLeaf eid survLs) =
+        let rawLs = maybe [] heLabels (IM.lookup eid (hgEdges hg))
+            needsBuf = not isRoot && rawLs /= survLs
+            sz = spanBytes survLs
+         in if needsBuf
+              then (st0 + 1, Just (st0, sz), [])
+              else (st0 + 1, Nothing, [])
+      go isRoot st0 (CBinary m l r) =
+        let (st1, mL, ivsL) = go False st0 l
+            (st2, mR, ivsR) = go False st1 r
+            parentStep = st2
+            childIvs =
+              [ (defS, parentStep, defS, sz) | Just (defS, sz) <- [mL, mR] ]
+            allIvs = ivsL <> ivsR <> childIvs
+            outSz = spanBytes (bsOutLabels m)
+         in if isRoot
+              then (parentStep + 1, Nothing, allIvs)
+              else (parentStep + 1, Just (parentStep, outSz), allIvs)
+      (_, _, rawIvs) = go True 0 rootTree
+      -- First-fit 64-byte aligned interval coloring over integer step IDs
+      sorted = sortOn (\(defI, _, _, _) -> defI) rawIvs
+      packStep [] _ acc peak = (acc, peak)
+      packStep ((defI, endI, nid, sz) : rest) active acc peak =
+        let live = filter (\(_, _, e) -> e >= defI) active
+            off = findFree 0 sz (sortOn (\(o, _, _) -> o) live)
+            newPeak = max peak (off + sz)
+         in packStep rest ((off, off + sz, endI) : live) (IM.insert nid off acc) newPeak
+      findFree cand _ [] = align64 cand
+      findFree cand sz ((o, oEnd, _) : more)
+        | align64 cand + sz <= o = align64 cand
+        | otherwise = findFree (max cand oEnd) sz more
+      (offMap, peakB) = packStep sorted [] IM.empty 0
+   in ContractScratchPlan offMap peakB
+
+-- | Compute the exact internal scratch bytes needed while executing a binary
+-- 'ContractionTree' with post-order dead-buffer reclamation (excluding the
+-- final root output, which is written into the stage's own destination buffer).
 contractInternalScratchBytes :: Hypergraph -> ContractionTree -> Int
-contractInternalScratchBytes hg = go True
+contractInternalScratchBytes hg = cspPeakBytes . planContractScratch hg
+
+-- | Recursively compute exact 64-byte-aligned scratchpad bytes required by all
+-- 'STNewMTab' allocations inside a list of 'STStmt's (including nested
+-- 'STFor', 'STWhile', and 'STWhen' blocks, using exact element sizes).
+stStmtsExtraBytes :: DimEnv -> [STStmt] -> Int
+stStmtsExtraBytes env = sum . map go
   where
-    verts = hgVerts hg
-    elemB = hgElemBytes hg
-    spanBytes ls =
-      let nOut = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 ls
-       in align64 (nOut * elemB)
-    go isRoot (CLeaf eid survLs) =
-      let rawLs = maybe [] heLabels (IM.lookup eid (hgEdges hg))
-       in if not isRoot && rawLs /= survLs
-            then spanBytes survLs
-            else 0
-    go isRoot (CBinary m l r) =
-      let bL = go False l
-          bR = go False r
-          outB = if isRoot then 0 else spanBytes (bsOutLabels m)
-       in bL + bR + outB
+    go = \case
+      STNewMTab _ s (_ :: RawNode j b) ->
+        align64 (sixEvalSize env s * sizeOf (undefined :: b))
+      STFor _ _ body -> stStmtsExtraBytes env body
+      STWhile _ body -> stStmtsExtraBytes env body
+      STWhen _ body -> stStmtsExtraBytes env body
+      _ -> 0
+
+-- | Compute exact 64-byte-aligned scratchpad bytes required for multi-block
+-- associative scan (double buffer + recursive block-total/prefix pyramid)
+-- assuming block capacity @>= 4@.
+assocScanScratchBytes :: Int -> Int -> Int
+assocScanScratchBytes accElemBytes nElems
+  | nElems <= 0 = 0
+  | otherwise =
+      let base = 2 * align64 (nElems * accElemBytes)
+          goBlocks m
+            | m <= 1 = 0
+            | otherwise =
+                let lv = 2 * align64 (m * accElemBytes)
+                    nextM = (m + 3) `div` 4
+                 in lv + if m <= 4 then 0 else goBlocks nextM
+       in base + goBlocks ((nElems + 3) `div` 4)
 
 -- | Compute extra internal scratchpad bytes needed inside a stage (e.g. local
 -- 'MTab' buffers inside 'NRunST', or intermediate contraction tensors inside
@@ -151,11 +229,9 @@ stageExtraBytes env node mTree = case node of
       Just tr -> contractInternalScratchBytes (fromContractSpec env spec) tr
       Nothing -> 0
   NRunST _ _ (STProgram stms _) ->
-    sum [align64 (sixEvalSize env s * sizeOf (undefined :: Double)) | STNewMTab _ s _ <- stms]
-  NAssocScan _ _ s _ ->
-    -- Double-buffer workspace + multi-block prefix workspace for parallel
-    -- Kogge-Stone scan (up to 16 bytes/elem for SIMDPair Double)
-    3 * align64 (sixEvalSize env s * 16)
+    stStmtsExtraBytes env stms
+  NAssocScan _ (SomeMonoid (_ :: Proxy op)) s _ ->
+    assocScanScratchBytes (sizeOf (undefined :: MonoidAcc op a)) (sixEvalSize env s)
   _ -> 0
 
 --------------------------------------------------------------------------------

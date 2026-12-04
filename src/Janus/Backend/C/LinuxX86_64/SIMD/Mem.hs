@@ -105,7 +105,7 @@ instance (SIMDShape n a, Typeable a, JanusCTyped a) => CmdSIMDMem LinuxX86_64CM 
 
   vloadMasked (JanusC mm) (JanusC mfb) (JanusC mp) =
     liftJanusCM $ do
-      addHeader "string.h"
+      fs <- askX86Features
       mty <- getJanusCType (Proxy @(SIMDMask LinuxX86_64C n a))
       vty <- getJanusCType (Proxy @(SIMDVector LinuxX86_64C n a))
       pty <- getJanusCType (Proxy @(Ptr a))
@@ -118,22 +118,45 @@ instance (SIMDShape n a, Typeable a, JanusCTyped a) => CmdSIMDMem LinuxX86_64CM 
       let lanes = simdLanes (Proxy @n) (Proxy @a)
           sz = simdElemBytes (Proxy @a)
           bytes = lanes * sz
-          JCType espec _ = namedCType (simdElemCTypeName (Proxy @a))
-          arrDec = Array [] (ArraySize False (signedIntConst lanes) noLoc) (DeclRoot noLoc) noLoc
-      arr <- emitUninitLocal (JCType espec arrDec)
-      out <- emitUninitLocal vty
-      emitStmt $ Exp (Just $ cCall "memcpy" [arr, UnOp AddrOf efb noLoc, signedIntConst bytes]) noLoc
-      let maskBytes = cConstPtrCast "uint8_t" (UnOp AddrOf em noLoc)
-      forM_ [0 .. lanes - 1] $ \i -> do
-        let active = BinOp And (Index maskBytes (signedIntConst (i * sz + (sz - 1))) noLoc) (unsignedIntConst (0x80 :: Word32)) noLoc
-            assignLoad = BlockStm $ Exp (Just $ Assign (Index arr (signedIntConst i) noLoc) JustAssign (Index ep (signedIntConst i) noLoc) noLoc) noLoc
-        emitStmt $ If active (Block [assignLoad] noLoc) Nothing noLoc
-      emitStmt $ Exp (Just $ cCall "memcpy" [UnOp AddrOf out noLoc, arr, signedIntConst bytes]) noLoc
-      pure (JanusC (pure (RVal out)))
+          tag = simdElemTag (Proxy @a)
+      if bytes == 32 && hasX86Feature fs X86_AVX2 && (sz == 4 || sz == 8)
+        then do
+          addHeader "immintrin.h"
+          let loadedExp = case tag of
+                JanusElemFloat ->
+                  cCall "_mm256_maskload_ps" [cConstPtrCast "float" ep, cCall "_mm256_castps_si256" [em]]
+                JanusElemDouble ->
+                  cCall "_mm256_maskload_pd" [cConstPtrCast "double" ep, cCall "_mm256_castpd_si256" [em]]
+                JanusElemInt32 ->
+                  cCall "_mm256_maskload_epi32" [cConstPtrCast "int" ep, em]
+                JanusElemWord32 ->
+                  cCall "_mm256_maskload_epi32" [cConstPtrCast "int" ep, em]
+                _ ->
+                  cCall "_mm256_maskload_epi64" [cConstPtrCast "long long" ep, em]
+              blendedExp = case tag of
+                JanusElemFloat -> cCall "_mm256_blendv_ps" [efb, loadedExp, em]
+                JanusElemDouble -> cCall "_mm256_blendv_pd" [efb, loadedExp, em]
+                _ -> cCall "_mm256_blendv_epi8" [efb, loadedExp, em]
+          out <- emitLocalVal vty blendedExp
+          pure (JanusC (pure (RVal out)))
+        else do
+          addHeader "string.h"
+          let JCType espec _ = namedCType (simdElemCTypeName (Proxy @a))
+              arrDec = Array [] (ArraySize False (signedIntConst lanes) noLoc) (DeclRoot noLoc) noLoc
+          arr <- emitUninitLocal (JCType espec arrDec)
+          out <- emitUninitLocal vty
+          emitStmt $ Exp (Just $ cCall "memcpy" [arr, UnOp AddrOf efb noLoc, signedIntConst bytes]) noLoc
+          let maskBytes = cConstPtrCast "uint8_t" (UnOp AddrOf em noLoc)
+          forM_ [0 .. lanes - 1] $ \i -> do
+            let active = BinOp And (Index maskBytes (signedIntConst (i * sz + (sz - 1))) noLoc) (unsignedIntConst (0x80 :: Word32)) noLoc
+                assignLoad = BlockStm $ Exp (Just $ Assign (Index arr (signedIntConst i) noLoc) JustAssign (Index ep (signedIntConst i) noLoc) noLoc) noLoc
+            emitStmt $ If active (Block [assignLoad] noLoc) Nothing noLoc
+          emitStmt $ Exp (Just $ cCall "memcpy" [UnOp AddrOf out noLoc, arr, signedIntConst bytes]) noLoc
+          pure (JanusC (pure (RVal out)))
 
   vstoreMasked (JanusC mm) (JanusC mp) (JanusC mv) =
     liftJanusCM $ do
-      addHeader "string.h"
+      fs <- askX86Features
       mty <- getJanusCType (Proxy @(SIMDMask LinuxX86_64C n a))
       vty <- getJanusCType (Proxy @(SIMDVector LinuxX86_64C n a))
       pty <- getJanusCType (Proxy @(Ptr a))
@@ -146,15 +169,33 @@ instance (SIMDShape n a, Typeable a, JanusCTyped a) => CmdSIMDMem LinuxX86_64CM 
       let lanes = simdLanes (Proxy @n) (Proxy @a)
           sz = simdElemBytes (Proxy @a)
           bytes = lanes * sz
-          JCType espec _ = namedCType (simdElemCTypeName (Proxy @a))
-          arrDec = Array [] (ArraySize False (signedIntConst lanes) noLoc) (DeclRoot noLoc) noLoc
-      arr <- emitUninitLocal (JCType espec arrDec)
-      emitStmt $ Exp (Just $ cCall "memcpy" [arr, UnOp AddrOf ev noLoc, signedIntConst bytes]) noLoc
-      let maskBytes = cConstPtrCast "uint8_t" (UnOp AddrOf em noLoc)
-      forM_ [0 .. lanes - 1] $ \i -> do
-        let active = BinOp And (Index maskBytes (signedIntConst (i * sz + (sz - 1))) noLoc) (unsignedIntConst (0x80 :: Word32)) noLoc
-            assignStore = BlockStm $ Exp (Just $ Assign (Index ep (signedIntConst i) noLoc) JustAssign (Index arr (signedIntConst i) noLoc) noLoc) noLoc
-        emitStmt $ If active (Block [assignStore] noLoc) Nothing noLoc
+          tag = simdElemTag (Proxy @a)
+      if bytes == 32 && hasX86Feature fs X86_AVX2 && (sz == 4 || sz == 8)
+        then do
+          addHeader "immintrin.h"
+          let storeCall = case tag of
+                JanusElemFloat ->
+                  cCall "_mm256_maskstore_ps" [cPtrCast "float" ep, cCall "_mm256_castps_si256" [em], ev]
+                JanusElemDouble ->
+                  cCall "_mm256_maskstore_pd" [cPtrCast "double" ep, cCall "_mm256_castpd_si256" [em], ev]
+                JanusElemInt32 ->
+                  cCall "_mm256_maskstore_epi32" [cPtrCast "int" ep, em, ev]
+                JanusElemWord32 ->
+                  cCall "_mm256_maskstore_epi32" [cPtrCast "int" ep, em, ev]
+                _ ->
+                  cCall "_mm256_maskstore_epi64" [cPtrCast "long long" ep, em, ev]
+          emitStmt (Exp (Just storeCall) noLoc)
+        else do
+          addHeader "string.h"
+          let JCType espec _ = namedCType (simdElemCTypeName (Proxy @a))
+              arrDec = Array [] (ArraySize False (signedIntConst lanes) noLoc) (DeclRoot noLoc) noLoc
+          arr <- emitUninitLocal (JCType espec arrDec)
+          emitStmt $ Exp (Just $ cCall "memcpy" [arr, UnOp AddrOf ev noLoc, signedIntConst bytes]) noLoc
+          let maskBytes = cConstPtrCast "uint8_t" (UnOp AddrOf em noLoc)
+          forM_ [0 .. lanes - 1] $ \i -> do
+            let active = BinOp And (Index maskBytes (signedIntConst (i * sz + (sz - 1))) noLoc) (unsignedIntConst (0x80 :: Word32)) noLoc
+                assignStore = BlockStm $ Exp (Just $ Assign (Index ep (signedIntConst i) noLoc) JustAssign (Index arr (signedIntConst i) noLoc) noLoc) noLoc
+            emitStmt $ If active (Block [assignStore] noLoc) Nothing noLoc
 
   vgather (JanusC mp) (JanusC midx) =
     liftJanusCM $ do

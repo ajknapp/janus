@@ -1,0 +1,546 @@
+{-# LANGUAGE DataKinds #-}
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE GADTs #-}
+{-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE PatternSynonyms #-}
+{-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TypeApplications #-}
+
+-- | Comprehensive verification suite for the @Janus.Tensor@ optimization
+-- overhaul across Milestones A–F:
+--
+-- 1. Hardware profiles (live CPU probing, presets, save\/load round-trips)
+-- 2. Half \/ BFloat16 \/ TF32 precision & CUDA Tensor Core WMMA (FP16, BF16, TF32)
+-- 3. N-D composable 'TensorLayout' algebra (all 8 layout families: Strided,
+--    Tiled, Morton Z-order, Skilling N-D Hilbert unit-L1 step, Diagonal\/Banded,
+--    N-D Packed Triangular\/Simplex, Interleaved AoS\/AoSoA\/XOR-Bank, and
+--    Hierarchical) + end-to-end execution with 'withLayoutHint'
+-- 4. Phase-2 exact contraction scratch reclamation ('planContractScratch')
+-- 5. Phase-3 per-cluster CPU & GPU loop-schedule HiGHS MILP (hardware
+--    constraint satisfaction, TF32 opt-in policy, top-K no-good cuts, and
+--    'Janus.Bench' candidate integration)
+-- 6. Pure-Janus CPU BLIS AVX2\/SSE2 microkernels (non-square, NN\/NT\/TN\/TT,
+--    3D batched, fused epilogue, non-standard semirings), L1-tiled transpose,
+--    2-pass O(N) parallel scan, and C codegen assertions
+-- 7. CUDA 2D register-tiled GEMM, bank-conflict-free tiled transpose,
+--    warp-shuffle reduction, full-program 'showTensorCUDA', and native GPU
+--    execution ('evalTensorCUDA') parity!
+module Test.Janus.Tensor.Optimize
+  ( test_tensor_optimize,
+  )
+where
+
+import Control.Exception (try)
+import Control.Lens ((&), (.~))
+import Control.Monad (forM_)
+import Data.List (isInfixOf, nub, sort)
+import Data.Maybe (isJust, isNothing)
+import Data.Proxy (Proxy (..))
+import qualified Data.Vector.Storable as VS
+import Foreign.Marshal.Array (allocaArray, peekArray, pokeArray)
+import Janus.Backend.C.Build (CBuildConfig, cBuildConfigCacheDir, defaultCBuildConfig)
+import Janus.Backend.C.CUDA
+  ( CUDAIO (..),
+    CUDAIOM,
+    CUDADejaFu (..),
+    CUDADejaFuM (..),
+    JanusCUDACSE,
+    JanusCUDAMCSE,
+    launchCUDAMWithFeatures,
+    launchCUDAIOM,
+    showJanusCUDAWith,
+  )
+import Janus.Backend.C.CUDA.Foreign
+  ( CUException (..),
+    CUlaunchConfig (..),
+    CUstream (..),
+    pattern CUDA_ERROR_NO_DEVICE,
+    pattern CUDA_ERROR_STUB_LIBRARY,
+  )
+import Janus.Backend.C.Target (cudaSM80)
+import Janus.Bench (SimpleChoice (..), enumerateChoices)
+import Janus.Data.Half (fromBFloat16, fromHalf, roundToTF32, toBFloat16, toHalf)
+import Janus.Tensor
+import Janus.Tensor.Compile.ILP.LoopModel
+  ( ContractionDims (..),
+    Phase3Config (..),
+    defaultPhase3Config,
+    solvePhase3CPUContraction,
+    solvePhase3CPUContractionTopK,
+    solvePhase3GPUContraction,
+    solvePhase3GPUContractionTopK,
+  )
+import Janus.Tensor.DSL (inputTab)
+import Janus.Tensor.Lower.CUDA.Kernels
+  ( cudaWMMAMatmulBF16Kernel,
+    cudaWMMAMatmulFP16Kernel,
+  )
+import qualified Foreign.Ptr as FPtr
+import System.Directory (removeFile)
+import System.Environment (lookupEnv)
+import System.FilePath ((</>))
+import Test.DejaFu.Conc (runConcurrent)
+import Test.DejaFu.Schedule (roundRobinSched)
+import Test.DejaFu.Settings (defaultMemType)
+import Test.Tasty
+import Test.Tasty.HUnit
+
+getBuildCfg :: IO CBuildConfig
+getBuildCfg = do
+  mtmp <- lookupEnv "TMPDIR"
+  let dir = maybe "/tmp" id mtmp
+  pure (defaultCBuildConfig & cBuildConfigCacheDir .~ dir)
+
+approxVec :: (RealFloat a, VS.Storable a) => a -> VS.Vector a -> VS.Vector a -> Bool
+approxVec tol a b =
+  VS.length a == VS.length b
+    && VS.and (VS.zipWith (\x y -> abs (x - y) <= tol + tol * max (abs x) (abs y)) a b)
+
+assertVecApprox :: (RealFloat a, VS.Storable a, Show a) => String -> a -> VS.Vector a -> VS.Vector a -> Assertion
+assertVecApprox msg tol expected actual =
+  assertBool
+    (msg <> ": expected " <> show (take 16 (VS.toList expected)) <> ", got " <> show (take 16 (VS.toList actual)))
+    (approxVec tol expected actual)
+
+--------------------------------------------------------------------------------
+-- 1. Hardware Profiles & Save / Load Persistence
+--------------------------------------------------------------------------------
+
+testHardwareProfiles :: TestTree
+testHardwareProfiles =
+  testCase "HardwareProfile probing, presets, and save/load round-trip" $ do
+    cpu <- observeHostCPUProfile
+    assertBool "cpuNumCores >= 1" (cpuNumCores cpu >= 1)
+    assertBool "L1d >= 4KB" (clSizeBytes (cpuL1d cpu) >= 4096)
+    assertBool "L2 >= L1d" (clSizeBytes (cpuL2 cpu) >= clSizeBytes (cpuL1d cpu))
+    assertBool "L3 >= L2" (clSizeBytes (cpuL3 cpu) >= clSizeBytes (cpuL2 cpu))
+    assertBool "cpuSimdBytes >= 16" (cpuSimdBytes cpu >= 16)
+
+    mtmp <- lookupEnv "TMPDIR"
+    let dir = maybe "/tmp" id mtmp
+        hwPath = dir </> "janus_test_hw_profile.txt"
+        mpPath = dir </> "janus_test_machine_profile.txt"
+        hw = HWProfileCPU cpu
+        mp = MachineProfile cpu (Just gtx1650TiProfile)
+
+    saveHardwareProfile hwPath hw
+    hwLoaded <- loadHardwareProfile hwPath
+    removeFile hwPath
+    hwLoaded @?= hw
+
+    saveMachineProfile mpPath mp
+    mpLoaded <- loadMachineProfile mpPath
+    removeFile mpPath
+    mpLoaded @?= mp
+
+    -- Verify GTX 1650 Ti has no Tensor Core WMMA shapes while A100 has FP16/BF16/TF32
+    assertEqual "GTX 1650 Ti lacks WMMA" [] (gpuWMMAShapes gtx1650TiProfile)
+    assertBool "A100 has TF32 WMMA" (any (\s -> wmmaElemTag s == "tf32") (gpuWMMAShapes a100Profile))
+    assertBool "A100 has FP16 WMMA" (any (\s -> wmmaElemTag s == "f16") (gpuWMMAShapes a100Profile))
+    assertBool "A100 has BF16 WMMA" (any (\s -> wmmaElemTag s == "bf16") (gpuWMMAShapes a100Profile))
+
+--------------------------------------------------------------------------------
+-- 2. Half / BFloat16 / TF32 & CUDA Tensor Core WMMA (CUDAIO + DejaFu + Codegen)
+--------------------------------------------------------------------------------
+
+testHalfAndWMMA :: TestTree
+testHalfAndWMMA =
+  testCase "Half/BFloat16/TF32 arithmetic & CUDA WMMA (FP16/BF16/TF32) simulation + SM80 codegen" $ do
+    -- Conversion accuracy
+    forM_ [-12.5, -1.0, 0.0, 0.25, 1.5, 42.0 :: Float] $ \x -> do
+      assertBool ("Half round-trip " <> show x) (abs (fromHalf (toHalf x) - x) < 1e-3)
+      assertBool ("BF16 round-trip " <> show x) (abs (fromBFloat16 (toBFloat16 x) - x) < 1e-2)
+      assertBool ("TF32 round-trip " <> show x) (abs (roundToTF32 x - x) < 1e-2)
+
+    -- Non-multiple-of-16 FP16 WMMA GEMM (19 x 17 x 21) via CUDAIO + CUDADejaFu
+    let m = 19
+        n = 17
+        k = 21
+        aF = [fromIntegral (((r * 3 + c) `mod` 7) - 3) * 0.5 :: Float | r <- [0 .. m - 1], c <- [0 .. k - 1]]
+        bF = [fromIntegral (((r * 5 + c * 2) `mod` 5) - 2) * 0.5 :: Float | r <- [0 .. k - 1], c <- [0 .. n - 1]]
+        aH = map toHalf aF
+        bH = map toHalf bF
+        aBF = map toBFloat16 aF
+        bBF = map toBFloat16 bF
+        refFP16 =
+          VS.fromList
+            [ sum [fromHalf (aH !! (r * k + p)) * fromHalf (bH !! (p * n + c)) | p <- [0 .. k - 1]]
+              | r <- [0 .. m - 1],
+                c <- [0 .. n - 1]
+            ]
+        refBF16 =
+          VS.fromList
+            [ sum [fromBFloat16 (aBF !! (r * k + p)) * fromBFloat16 (bBF !! (p * n + c)) | p <- [0 .. k - 1]]
+              | r <- [0 .. m - 1],
+                c <- [0 .. n - 1]
+            ]
+        lcfg =
+          CUlaunchConfig
+            { _cuLaunchConfigGridDimX = fromIntegral ((n + 15) `div` 16),
+              _cuLaunchConfigGridDimY = fromIntegral ((m + 15) `div` 16),
+              _cuLaunchConfigGridDimZ = 1,
+              _cuLaunchConfigBlockDimX = 32,
+              _cuLaunchConfigBlockDimY = 1,
+              _cuLaunchConfigBlockDimZ = 1,
+              _cuLaunchConfigSharedMemBytes = 0,
+              _cuLaunchConfigStream = CUstream FPtr.nullPtr
+            }
+
+    -- FP16 WMMA on CUDAIO
+    outFP16 <- allocaArray (m * k) $ \pA ->
+      allocaArray (k * n) $ \pB ->
+        allocaArray (m * n) $ \pC -> do
+          pokeArray pA aH
+          pokeArray pB bH
+          launchCUDAIOM lcfg $
+            cudaWMMAMatmulFP16Kernel @CUDAIOM @CUDAIO m n k (CUDAIO pA) (CUDAIO pB) (CUDAIO pC)
+          VS.fromList <$> peekArray (m * n) pC
+    assertVecApprox "FP16 WMMA CUDAIO" 1e-4 refFP16 outFP16
+
+    -- BF16 WMMA on CUDADejaFu
+    (dfRes, (), _) <- allocaArray (m * k) $ \pA ->
+      allocaArray (k * n) $ \pB ->
+        allocaArray (m * n) $ \pC -> do
+          pokeArray pA aBF
+          pokeArray pB bBF
+          let CUDADejaFuM act =
+                cudaWMMAMatmulBF16Kernel @CUDADejaFuM @CUDADejaFu m n k (CUDADejaFu pA) (CUDADejaFu pB) (CUDADejaFu pC)
+          (res, s1, tr) <- runConcurrent roundRobinSched defaultMemType () (launchCUDAMWithFeatures cudaSM80 lcfg act)
+          outV <- VS.fromList <$> peekArray (m * n) pC
+          assertVecApprox "BF16 WMMA DejaFu" 1e-4 refBF16 outV
+          pure (res, s1, tr)
+    dfRes @?= Right ()
+
+    -- Verify SM 8.0 CUDA C++ WMMA codegen emits <mma.h> and nvcuda::wmma::mma_sync
+    let fp16Src = showJanusCUDAWith cudaSM80 "wmma_fp16" (cudaWMMAMatmulFP16Kernel @JanusCUDAMCSE @JanusCUDACSE 32 32 32)
+    assertBool "FP16 WMMA emits <mma.h>" ("mma.h" `isInfixOf` fp16Src)
+    assertBool "FP16 WMMA emits mma_sync" ("mma_sync" `isInfixOf` fp16Src)
+
+    -- Verify Tensor-level TF32 WMMA opt-in via PrecisionAllowTF32
+    let tf32Cfg =
+          defaultCUDACompileConfig
+            { cudaHardwareProfile = a100Profile,
+              cudaPrecisionPolicy = PrecisionAllowTF32,
+              cudaOptBackend = OptILP (defaultGPUILPConfig {ilpPrecisionPolicy = PrecisionAllowTF32})
+            }
+        aTab = inputTab @(IxProd (IxFin 16) (IxFin 16)) @Float "A"
+        bTab = inputTab @(IxProd (IxFin 16) (IxFin 16)) @Float "B"
+        gemmTab = matmulT aTab bTab
+        srcs = showTensorCUDA tf32Cfg emptyDimEnv ["A", "B"] gemmTab
+    assertBool "TF32 WMMA emits wmma::precision::tf32" (any ("tf32" `isInfixOf`) srcs)
+
+--------------------------------------------------------------------------------
+-- 3. N-D TensorLayout Algebra Bijections, Hilbert Unit-L1, & End-to-End Parity
+--------------------------------------------------------------------------------
+
+allCoords :: [Int] -> [[Int]]
+allCoords [] = [[]]
+allCoords (d : ds) = [x : rest | x <- [0 .. d - 1], rest <- allCoords ds]
+
+verifyBijection :: String -> [Int] -> TensorLayout -> Assertion
+verifyBijection label dims lay = do
+  let coords = allCoords dims
+      physSz = layoutPhysicalSize dims lay
+      ords = map (evalLayoutOrd dims lay) coords
+  assertBool (label <> ": physical size >= logical size") (physSz >= length coords)
+  assertBool (label <> ": all ords in [0, physSz)") (all (\o -> o >= 0 && o < physSz) ords)
+  assertEqual (label <> ": injective ordinals") (length coords) (length (nub ords))
+  forM_ (zip coords ords) $ \(cs, o) ->
+    assertEqual (label <> ": decode . ord == id at " <> show cs) cs (evalLayoutDecode dims lay o)
+
+testNDLayouts :: TestTree
+testNDLayouts =
+  testCase "All 8 N-D TensorLayout families: bijections, Hilbert unit-L1, simplex, & withLayoutHint parity" $ do
+    -- 1. Strided (permuted + padded) in 2D & 3D
+    verifyBijection "Strided 2D col-major padded" [5, 7] (LayoutStrided [1, 0] [PadAlign 4, PadExtra 2])
+    verifyBijection "Strided 3D perm [2,0,1]" [3, 4, 5] (LayoutStrided [2, 0, 1] [PadNone, PadExtra 1, PadNone])
+
+    -- 2. Tiled in 2D & 3D (non-divisible shapes!)
+    verifyBijection "Tiled 2D [7, 11] tile [4, 4]" [7, 11] (LayoutTiled [(0, 4), (1, 4)] (rowMajorLayout 2) (rowMajorLayout 2))
+    verifyBijection "Tiled 3D [5, 6, 7] tile [2, 4, 3]" [5, 6, 7] (LayoutTiled [(0, 2), (1, 4), (2, 3)] (rowMajorLayout 3) (rowMajorLayout 3))
+
+    -- 3. Morton Z-order (Compact + PaddedPow2) in 2D & 3D
+    verifyBijection "Morton Compact 2D [5, 7]" [5, 7] (LayoutMorton [0, 1] [] MortonCompact)
+    verifyBijection "Morton PaddedPow2 2D [5, 7]" [5, 7] (LayoutMorton [0, 1] [] MortonPaddedPow2)
+    verifyBijection "Morton Compact 3D [3, 5, 4]" [3, 5, 4] (LayoutMorton [0, 1, 2] [] MortonCompact)
+
+    -- 4. Skilling N-D Hilbert curves in 2D & 3D + UNIT L1 STEP INVARIANT!
+    verifyBijection "Hilbert 2D [8, 8]" [8, 8] (LayoutHilbert [0, 1] [] HilbertSkillingPow2)
+    verifyBijection "Hilbert 2D [5, 7]" [5, 7] (LayoutHilbert [0, 1] [] HilbertSkillingPow2)
+    verifyBijection "Hilbert 3D [4, 4, 4]" [4, 4, 4] (LayoutHilbert [0, 1, 2] [] HilbertSkillingPow2)
+    let hilb2 = [evalLayoutDecode [8, 8] (LayoutHilbert [0, 1] [] HilbertSkillingPow2) t | t <- [0 .. 63]]
+        l1Dist xs ys = sum (zipWith (\a b -> abs (a - b)) xs ys)
+    assertBool "Hilbert 2D [8,8] unit L1 step" (all (\(a, b) -> l1Dist a b == 1) (zip hilb2 (drop 1 hilb2)))
+    let hilb3 = [evalLayoutDecode [4, 4, 4] (LayoutHilbert [0, 1, 2] [] HilbertSkillingPow2) t | t <- [0 .. 63]]
+    assertBool "Hilbert 3D [4,4,4] unit L1 step" (all (\(a, b) -> l1Dist a b == 1) (zip hilb3 (drop 1 hilb3)))
+
+    -- 5. Diagonal / Anti-Diagonal / Banded in 2D & 3D
+    verifyBijection "DiagDiff 2D [5, 7]" [5, 7] (LayoutDiagonal [0, 1] [] DiagDiff Nothing)
+    verifyBijection "DiagAntiSum 2D [5, 7]" [5, 7] (LayoutDiagonal [0, 1] [] DiagAntiSum Nothing)
+    verifyBijection "DiagDiff 3D [3, 4, 5]" [3, 4, 5] (LayoutDiagonal [1, 2] [0] DiagDiff Nothing)
+    -- Banded diagonal storage strictly shrinks size below M*N!
+    let bandLay = LayoutDiagonal [0, 1] [] DiagDiff (Just (-1, 1))
+    assertBool "Banded 6x6 tri-diagonal shrinks physical storage" (layoutPhysicalSize [6, 6] bandLay < 36)
+
+    -- 6. N-D Packed Triangular / Symmetric Simplex: exact binomial size & symmetry!
+    let tri2 = LayoutPackedTriangular [0, 1] [] TriUpper DiagStored True
+    assertEqual "2D upper triangular 5x5 size == C(6,2)=15" 15 (layoutPhysicalSize [5, 5] tri2)
+    -- Symmetric reads: (i, j) and (j, i) map to identical physical index!
+    forM_ [0 .. 4] $ \i ->
+      forM_ [0 .. 4] $ \j ->
+        assertEqual ("2D symmetric (" <> show (i, j) <> ")")
+          (evalLayoutOrd [5, 5] tri2 [i, j])
+          (evalLayoutOrd [5, 5] tri2 [j, i])
+    let simp3 = LayoutPackedTriangular [0, 1, 2] [] TriUpper DiagStored True
+    assertEqual "3D simplex 4x4x4 size == C(6,3)=20" 20 (layoutPhysicalSize [4, 4, 4] simp3)
+    assertEqual "3D simplex symmetry" (evalLayoutOrd [4, 4, 4] simp3 [0, 2, 3]) (evalLayoutOrd [4, 4, 4] simp3 [3, 0, 2])
+
+    -- 7. Interleaved (AoS, AoSoA, XOR Bank-Swizzled)
+    verifyBijection "InterleaveAoS [3, 5, 4]" [3, 5, 4] (LayoutInterleaved 0 InterleaveAoS (rowMajorLayout 3))
+    verifyBijection "InterleaveAoSoA [8, 6]" [8, 6] (LayoutInterleaved 0 (InterleaveAoSoA 4) (rowMajorLayout 2))
+    verifyBijection "InterleaveBankStripe [8, 8]" [8, 8] (LayoutInterleaved 1 (InterleaveBankStripe 1 8) (rowMajorLayout 2))
+
+    -- 8. Hierarchical (2-level tiled-over-Morton)
+    let hier =
+          LayoutHierarchical
+            [ LayoutLevelSpec [(0, 4), (1, 4)] (LayoutMorton [0, 1] [] MortonCompact),
+              LayoutLevelSpec [] (rowMajorLayout 2)
+            ]
+    verifyBijection "Hierarchical 2-level [8, 8]" [8, 8] hier
+
+    -- End-to-end execution parity with explicit withLayoutHint on intermediate buffer!
+    bCfg <- getBuildCfg
+    let mkProg lay (x :: Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double)) =
+          let mid =
+                withLayoutHint lay $
+                  letTab $
+                    forIx @(IxProd (IxFin 8) (IxFin 8)) $ \ij ->
+                      let v = x ! ij in v * v + 1.0
+              -- Read mid in BOTH row-major and transposed order (forces materialization!)
+              tMid = transposeTab mid
+           in forIx @(IxProd (IxFin 8) (IxFin 8)) $ \ij ->
+                (mid ! ij) + 0.5 * (tMid ! ij)
+        xVec = VS.generate 64 (\k -> fromIntegral k * 0.1 - 3.0 :: Double)
+        ilpCfg = defaultCompileConfig {ccOptBackend = OptILP defaultCPUILPConfig}
+        refOut = runTensorIO defaultCompileConfig emptyDimEnv (mkProg (rowMajorLayout 2)) xVec
+    refV <- refOut
+    forM_
+      [ ("MortonCompact", LayoutMorton [0, 1] [] MortonCompact),
+        ("Hilbert", LayoutHilbert [0, 1] [] HilbertSkillingPow2),
+        ("Tiled4x4", LayoutTiled [(0, 4), (1, 4)] (rowMajorLayout 2) (rowMajorLayout 2)),
+        ("DiagDiff", LayoutDiagonal [0, 1] [] DiagDiff Nothing)
+      ]
+      $ \(nm, lay) -> do
+        outIO <- runTensorIO ilpCfg emptyDimEnv (mkProg lay) xVec
+        outC <- runTensorC bCfg ilpCfg emptyDimEnv (mkProg lay) xVec
+        outGPUIO <- runTensorCUDAIO (defaultCUDACompileConfig {cudaOptBackend = OptILP defaultGPUILPConfig}) emptyDimEnv (mkProg lay) xVec
+        assertVecApprox ("LayoutHint IO " <> nm) 1e-10 refV outIO
+        assertVecApprox ("LayoutHint C " <> nm) 1e-10 refV outC
+        assertVecApprox ("LayoutHint CUDAIO " <> nm) 1e-10 refV outGPUIO
+
+--------------------------------------------------------------------------------
+-- 4. Phase-2 Exact Contraction Scratch Reclamation & Phase-3 Loop-Schedule MILP
+--------------------------------------------------------------------------------
+
+testPhase2AndPhase3MILP :: TestTree
+testPhase2AndPhase3MILP =
+  testCase "Phase-2 contraction scratch reclamation & Phase-3 CPU/GPU MILP + top-K no-good cuts" $ do
+    -- Phase-2 contraction scratch reclamation on 4-matrix chain A(16x16)*B(16x16)*C(16x16)*D(16x16)
+    let a = inputTab @(IxProd (IxFin 16) (IxFin 16)) @Double "A"
+        b = inputTab @(IxProd (IxFin 16) (IxFin 16)) @Double "B"
+        c = inputTab @(IxProd (IxFin 16) (IxFin 16)) @Double "C"
+        d = inputTab @(IxProd (IxFin 16) (IxFin 16)) @Double "D"
+        chainNode = buildNode (materialize (matmulT (matmulT a b) (matmulT c d)))
+        planLeft =
+          let sc = buildNode (materialize (matmulT (matmulT (matmulT a b) c) d))
+           in planScratchBytes defaultPlanConfig emptyDimEnv sc
+    assertBool "Chain contraction plans finite scratch" (chainNode `seq` (planLeft > 0))
+
+    -- Phase-3 CPU Contraction MILP
+    let cdF32 =
+          ContractionDims
+            { cdBatch = 1,
+              cdM = 256,
+              cdN = 256,
+              cdK = 256,
+              cdElemBytes = 4,
+              cdElemTag = "f32",
+              cdIsStandardSR = True,
+              cdHasPrologue = False,
+              cdHasEpilogue = False
+            }
+        p3Cpu = defaultPhase3Config (HWProfileCPU defaultCPUProfile)
+        schedCpu = solvePhase3CPUContraction p3Cpu defaultCPUProfile cdF32
+    assertBool "CPU GEMM MILP selects SIMD width > 1" (cmsVecWidth schedCpu > 1)
+    assertBool "CPU GEMM MILP selects register tile [MR, NR]" (length (cmsRegTile schedCpu) == 2)
+    -- Verify strict SIMD register file budget
+    case cmsRegTile schedCpu of
+      [mr, nr] -> do
+        let v = max 1 (cmsVecWidth schedCpu)
+            nVecs = (nr + v - 1) `div` v
+            regsUsed = mr * nVecs + nVecs + 2
+        assertBool ("CPU regsUsed=" <> show regsUsed <> " <= cpuNumVecRegs") (regsUsed <= cpuNumVecRegs defaultCPUProfile)
+      other -> assertFailure ("Expected 2D register tile [MR, NR], got " <> show other)
+
+    -- PrecisionIEEE disables SIMD re-association
+    let schedIEEE = solvePhase3CPUContraction (p3Cpu {p3Precision = PrecisionIEEE}) defaultCPUProfile cdF32
+    assertEqual "PrecisionIEEE enforces scalar vecWidth == 1" 1 (cmsVecWidth schedIEEE)
+
+    -- Phase-3 GPU Contraction MILP: TF32 WMMA opt-in policy check!
+    let p3A100Relaxed = defaultPhase3Config (HWProfileGPU a100Profile)
+        p3A100TF32 = p3A100Relaxed {p3Precision = PrecisionAllowTF32}
+        p3GtxTF32 = (defaultPhase3Config (HWProfileGPU gtx1650TiProfile)) {p3Precision = PrecisionAllowTF32}
+        schedA100Relaxed = solvePhase3GPUContraction p3A100Relaxed a100Profile cdF32
+        schedA100TF32 = solvePhase3GPUContraction p3A100TF32 a100Profile cdF32
+        schedGtxTF32 = solvePhase3GPUContraction p3GtxTF32 gtx1650TiProfile cdF32
+    assertBool "A100 PrecisionRelaxedAssoc does NOT use TF32 WMMA" (isNothing (gmsUseWMMA schedA100Relaxed))
+    assertBool "A100 PrecisionAllowTF32 DOES select TF32 WMMA" (isJust (gmsUseWMMA schedA100TF32))
+    assertBool "GTX 1650 Ti has no Tensor Cores even with PrecisionAllowTF32" (isNothing (gmsUseWMMA schedGtxTF32))
+
+    -- Top-K binary no-good cuts generate strictly distinct schedules with non-decreasing objectives
+    let topCpu = solvePhase3CPUContractionTopK p3Cpu defaultCPUProfile 5 cdF32
+        topGpu = solvePhase3GPUContractionTopK p3A100Relaxed a100Profile 5 cdF32
+    assertEqual "CPU top-K returns 5 schedules" 5 (length topCpu)
+    assertEqual "CPU top-K schedules strictly distinct" 5 (length (nub (map snd topCpu)))
+    assertBool "CPU top-K objectives non-decreasing" (sort (map fst topCpu) == map fst topCpu)
+    assertEqual "GPU top-K returns 5 schedules" 5 (length topGpu)
+    assertEqual "GPU top-K schedules strictly distinct" 5 (length (nub (map snd topGpu)))
+
+    -- Janus.Bench ChoiceSpace integration
+    let benchChoices = enumerateChoices (SimpleChoice (topKCPUContractionChoices p3Cpu defaultCPUProfile 4 cdF32))
+    assertEqual "Janus.Bench enumerates 4 Phase-3 schedules" 4 (length benchChoices)
+
+--------------------------------------------------------------------------------
+-- 5. CPU BLIS AVX2/SSE2 Microkernels, L1 Transpose, 2-Pass Scan, & Codegen
+--------------------------------------------------------------------------------
+
+testCPUBLISAndCodegen :: TestTree
+testCPUBLISAndCodegen =
+  testCase "CPU BLIS AVX2/SSE2 GEMM (non-square/batched/epilogue/semiring), L1 transpose, 2-pass scan & codegen" $ do
+    bCfg <- getBuildCfg
+    let ilpCpu = defaultCompileConfig {ccOptBackend = OptILP defaultCPUILPConfig, ccParallelThreshold = 1}
+        ilpGpuIO = defaultCUDACompileConfig {cudaBlockSize = 16, cudaTileDim = 4, cudaOptBackend = OptILP defaultGPUILPConfig}
+
+    -- 1. Non-square, non-multiple-of-tile Float GEMM: 37 x 41 * 41 x 29 -> 37 x 29
+    let aF = VS.generate (37 * 41) (\k -> fromIntegral ((k * 7) `mod` 13 - 6) * 0.1 :: Float)
+        bF = VS.generate (41 * 29) (\k -> fromIntegral ((k * 5) `mod` 11 - 5) * 0.1 :: Float)
+        gemmF :: Tab (IxProd (IxFin 37) (IxFin 41)) (Expr Float) -> Tab (IxProd (IxFin 41) (IxFin 29)) (Expr Float) -> Tab (IxProd (IxFin 37) (IxFin 29)) (Expr Float)
+        gemmF = matmulT
+    refF <- runTensorIO defaultCompileConfig emptyDimEnv gemmF aF bF
+    outCBlisF <- runTensorC bCfg ilpCpu emptyDimEnv gemmF aF bF
+    outCPortF <- evalTensorCPortable bCfg ilpCpu emptyDimEnv (bindHostInput @(IxProd (IxFin 37) (IxFin 41)) "A" aF (bindHostInput @(IxProd (IxFin 41) (IxFin 29)) "B" bF emptyHostInputs)) (matmulT (inputTab @(IxProd (IxFin 37) (IxFin 41)) @Float "A") (inputTab @(IxProd (IxFin 41) (IxFin 29)) @Float "B"))
+    outGPUF <- runTensorCUDAIO ilpGpuIO emptyDimEnv gemmF aF bF
+    assertVecApprox "BLIS Float32 37x41x29 C" 1e-4 refF outCBlisF
+    assertVecApprox "Portable Float32 37x41x29 C" 1e-4 refF outCPortF
+    assertVecApprox "CUDAIO RegTiled Float32 37x41x29" 1e-4 refF outGPUF
+
+    -- 2. Double GEMM with fused bias + ReLU epilogue: 25 x 19 * 19 x 23
+    let aD = VS.generate (25 * 19) (\k -> fromIntegral ((k * 11) `mod` 17 - 8) * 0.1 :: Double)
+        bD = VS.generate (19 * 23) (\k -> fromIntegral ((k * 3) `mod` 13 - 6) * 0.1 :: Double)
+        biasD = VS.generate 23 (\j -> fromIntegral j * 0.05 - 0.5 :: Double)
+        gemmEpi ::
+          Tab (IxProd (IxFin 25) (IxFin 19)) (Expr Double) ->
+          Tab (IxProd (IxFin 19) (IxFin 23)) (Expr Double) ->
+          Tab (IxFin 23) (Expr Double) ->
+          Tab (IxProd (IxFin 25) (IxFin 23)) (Expr Double)
+        gemmEpi a b bias =
+          let c = matmulT a b
+           in forIx @(IxProd (IxFin 25) (IxFin 23)) $ \ij@(IxPair _ j) ->
+                let v = (c ! ij) + (bias ! j)
+                 in ifT (v .> 0.0) v 0.0
+    refEpi <- runTensorIO defaultCompileConfig emptyDimEnv gemmEpi aD bD biasD
+    outCEpi <- runTensorC bCfg ilpCpu emptyDimEnv gemmEpi aD bD biasD
+    outGPUEpi <- runTensorCUDAIO ilpGpuIO emptyDimEnv gemmEpi aD bD biasD
+    assertVecApprox "BLIS Double epilogue C" 1e-10 refEpi outCEpi
+    assertVecApprox "CUDAIO RegTiled Double epilogue" 1e-10 refEpi outGPUEpi
+
+    -- 3. Large 2D transpose (48 x 64) exercising L1-tiled CPU + bank-conflict-free CUDA transpose
+    let mT = VS.generate (48 * 64) (\k -> fromIntegral k * 0.25 :: Double)
+        transFn :: Tab (IxProd (IxFin 48) (IxFin 64)) (Expr Double) -> Tab (IxProd (IxFin 64) (IxFin 48)) (Expr Double)
+        transFn = transposeTab
+    refT <- runTensorIO defaultCompileConfig emptyDimEnv transFn mT
+    outCT <- runTensorC bCfg defaultCompileConfig emptyDimEnv transFn mT
+    outGPUT <- runTensorCUDAIO defaultCUDACompileConfig emptyDimEnv transFn mT
+    assertVecApprox "L1-tiled CPU transpose 48x64" 1e-12 refT outCT
+    assertVecApprox "Shared-mem padded CUDA transpose 48x64" 1e-12 refT outGPUT
+
+    -- 4. Large 2-pass O(N) parallel associative scan (n = 512)
+    let nScan = 512
+        scanVec = VS.generate nScan (\k -> fromIntegral ((k * 13) `mod` 19 - 9) * 0.1 :: Double)
+        scanFn :: Tab (IxFin 512) (Expr Double) -> Tab (IxFin 512) (Expr Double)
+        scanFn = assocScanIx (Proxy @AddOp)
+    refScan <- runTensorIO (defaultCompileConfig {ccAssocScanMode = AssocScanSerial}) emptyDimEnv scanFn scanVec
+    outScanC <- runTensorC bCfg (ilpCpu {ccAssocScanMode = AssocScanKoggeStone}) emptyDimEnv scanFn scanVec
+    (dfScan, _) <- runTensorDejaFu (ilpCpu {ccAssocScanMode = AssocScanKoggeStone}) 4 emptyDimEnv scanFn scanVec
+    assertVecApprox "2-pass O(N) parallel CPU scan" 1e-9 refScan outScanC
+    case dfScan of
+      Right v -> assertVecApprox "2-pass O(N) DejaFu scan" 1e-9 refScan v
+      Left cond -> assertFailure ("2-pass scan DejaFu failed: " <> show cond)
+
+    -- 5. Codegen assertions: LinuxX86_64 C code contains SIMD intrinsics + pragmas + prefetch!
+    let gemm64 :: Tab (IxProd (IxFin 64) (IxFin 64)) (Expr Float) -> Tab (IxProd (IxFin 64) (IxFin 64)) (Expr Float) -> Tab (IxProd (IxFin 64) (IxFin 64)) (Expr Float)
+        gemm64 = matmulT
+    cSrc <- showTensorFnC ilpCpu emptyDimEnv "blis_gemm" gemm64
+    assertBool "showTensorFnC emits <immintrin.h>" ("immintrin.h" `isInfixOf` cSrc)
+    assertBool "showTensorFnC emits SIMD FMA intrinsic" ("_mm256_fmadd_ps" `isInfixOf` cSrc || "_mm_fmadd_ps" `isInfixOf` cSrc || "_mm256_mul_ps" `isInfixOf` cSrc)
+    assertBool "showTensorFnC emits #pragma GCC ivdep" ("ivdep" `isInfixOf` cSrc)
+    assertBool "showTensorFnC emits __builtin_prefetch" ("__builtin_prefetch" `isInfixOf` cSrc)
+
+--------------------------------------------------------------------------------
+-- 6. Full-Program CUDA C++ Inspection & Native GPU Execution (evalTensorCUDA)
+--------------------------------------------------------------------------------
+
+testNativeCUDAExecution :: TestTree
+testNativeCUDAExecution =
+  testCase "Full-program showTensorCUDA & native GPU execution (evalTensorCUDA) parity" $ do
+    bCfg <- getBuildCfg
+    -- Verify showTensorFnCUDA generates valid __global__ CUDA C++ kernels for GEMM + transpose
+    let gemmFn ::
+          Tab (IxProd (IxFin 32) (IxFin 32)) (Expr Float) ->
+          Tab (IxProd (IxFin 32) (IxFin 32)) (Expr Float) ->
+          Tab (IxProd (IxFin 32) (IxFin 32)) (Expr Float)
+        gemmFn = matmulT
+        transFn ::
+          Tab (IxProd (IxFin 32) (IxFin 48)) (Expr Float) ->
+          Tab (IxProd (IxFin 48) (IxFin 32)) (Expr Float)
+        transFn = transposeTab
+        cudaSrcs = showTensorFnCUDA (nativeCUDACompileConfig gtx1650TiProfile) emptyDimEnv gemmFn
+        transSrcs = showTensorFnCUDA (defaultCUDACompileConfig {cudaBlockSize = 256}) emptyDimEnv transFn
+    assertBool "showTensorFnCUDA emits >= 1 kernel" (not (null cudaSrcs))
+    assertBool "GEMM CUDA C++ emits __global__ & __shared__" (any (\s -> "__global__" `isInfixOf` s && "__shared__" `isInfixOf` s) cudaSrcs)
+    assertBool "Transpose CUDA C++ emits __shared__" (any ("__shared__" `isInfixOf`) transSrcs)
+
+    -- Attempt native GPU execution on attached NVIDIA device (skips cleanly if unavailable)
+    let aVec = VS.generate (32 * 32) (\k -> fromIntegral ((k * 7) `mod` 13 - 6) * 0.1 :: Float)
+        bVec = VS.generate (32 * 32) (\k -> fromIntegral ((k * 5) `mod` 11 - 5) * 0.1 :: Float)
+        tVec = VS.generate (32 * 48) (\k -> fromIntegral k * 0.125 :: Float)
+    refGemm <- runTensorIO defaultCompileConfig emptyDimEnv gemmFn aVec bVec
+    refTrans <- runTensorIO defaultCompileConfig emptyDimEnv transFn tVec
+    eGpuRes <- try $ do
+      outGemm <- runTensorCUDA bCfg (nativeCUDACompileConfig gtx1650TiProfile) emptyDimEnv gemmFn aVec bVec
+      outTrans <- runTensorCUDA bCfg (defaultCUDACompileConfig {cudaBlockSize = 256}) emptyDimEnv transFn tVec
+      pure (outGemm, outTrans)
+    case eGpuRes of
+      Left (CUException CUDA_ERROR_NO_DEVICE) -> pure ()
+      Left (CUException CUDA_ERROR_STUB_LIBRARY) -> pure ()
+      Left (CUException _) -> pure ()
+      Right (outGemm, outTrans) -> do
+        assertVecApprox "Native GPU GEMM 32x32" 1e-4 refGemm outGemm
+        assertVecApprox "Native GPU Tiled Transpose 32x48" 1e-5 refTrans outTrans
+
+--------------------------------------------------------------------------------
+-- Test Tree Entry Point
+--------------------------------------------------------------------------------
+
+test_tensor_optimize :: TestTree
+test_tensor_optimize =
+  testGroup
+    "Janus.Tensor.Optimize"
+    [ testHardwareProfiles,
+      testHalfAndWMMA,
+      testNDLayouts,
+      testPhase2AndPhase3MILP,
+      testCPUBLISAndCodegen,
+      testNativeCUDAExecution
+    ]

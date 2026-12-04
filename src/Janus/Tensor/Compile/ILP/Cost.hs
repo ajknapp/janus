@@ -11,6 +11,8 @@ module Janus.Tensor.Compile.ILP.Cost
     cpuILPCostModel,
     gpuILPCostModel,
     memoryFirstILPCostModel,
+    ilpCostModelFromHardware,
+    layoutAccessPenalty,
     evalSIxSafe,
     exprComputeCost,
     exprContainsReduce,
@@ -25,6 +27,19 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Text as Text
 import GHC.TypeLits (symbolVal)
 import GHC.TypeNats (natVal)
+import Janus.Backend.C.Hardware
+  ( CPUProfile (..),
+    GPUProfile (..),
+    HardwareProfile (..),
+    hardwareLaunchLatencySec,
+    hardwareMemBandwidth,
+    hardwarePeakFlops,
+  )
+import Janus.Tensor.Compile.Layout
+  ( InterleaveStyle (..),
+    TensorLayout (..),
+    layoutInnermostUnitAxis,
+  )
 import Janus.Tensor.IR
   ( HExprArgs (..),
     IxExpr (..),
@@ -108,6 +123,69 @@ memoryFirstILPCostModel =
       icReadWeight = 2.0,
       icDefaultDynExtent = 64
     }
+
+-- | Derive a calibrated Phase-1 'ILPCostModel' directly from a concrete
+-- 'HardwareProfile' (probed host CPU/GPU or loaded saved profile).
+ilpCostModelFromHardware :: HardwareProfile -> ILPCostModel
+ilpCostModelFromHardware hw =
+  case hw of
+    HWProfileCPU cp ->
+      ILPCostModel
+        { icName = "CPU-ILP[" <> cpuName cp <> "]",
+          icPeakFlops = max 1.0e9 (hardwarePeakFlops hw),
+          icMemBandwidth = max 1.0e9 (hardwareMemBandwidth hw),
+          icLaunchLatency = max 1.0e-8 (hardwareLaunchLatencySec hw),
+          icStridedGatherPenalty = 2.0e-10,
+          icWriteWeight = 1.0,
+          icReadWeight = 1.0,
+          icDefaultDynExtent = 64
+        }
+    HWProfileGPU gp ->
+      ILPCostModel
+        { icName = "GPU-ILP[" <> gpuName gp <> "]",
+          icPeakFlops = max 1.0e10 (hardwarePeakFlops hw),
+          icMemBandwidth = max 1.0e10 (hardwareMemBandwidth hw),
+          icLaunchLatency = max 1.0e-7 (hardwareLaunchLatencySec hw),
+          icStridedGatherPenalty = 1.5e-10,
+          icWriteWeight = 1.0,
+          icReadWeight = 1.0,
+          icDefaultDynExtent = 64
+        }
+
+-- | Relative memory-traffic / cache-miss penalty multiplier for reading a
+-- buffer stored in @layout@ when the consumer accesses along preferred unit
+-- axis @mPrefAxis@ (@Nothing@ = multi-axis / strided / transposed access).
+-- Returns a multiplier >= 1.0 (1.0 = ideal unit-stride coalesced/SIMD access).
+layoutAccessPenalty :: HardwareProfile -> [Int] -> TensorLayout -> Maybe Int -> Double
+layoutAccessPenalty hw dims lay mPrefAxis =
+  let d = length dims
+      unitAx = layoutInnermostUnitAxis d lay
+      stridedFactor = case hw of
+        HWProfileCPU _ -> 2.4
+        HWProfileGPU _ -> 3.5
+   in case lay of
+        LayoutHierarchical _ ->
+          -- Hierarchical Morton/Hilbert-of-tiles gives near-optimal locality along ALL axes!
+          case (mPrefAxis, unitAx) of
+            (Just p, Just u) | p == u -> 1.02
+            _ -> 1.12
+        LayoutMorton {} -> 1.18
+        LayoutHilbert {} -> 1.15
+        LayoutTiled {} ->
+          case (mPrefAxis, unitAx) of
+            (Just p, Just u) | p == u -> 1.0
+            _ -> 1.25
+        LayoutPackedTriangular {} -> 1.05
+        LayoutDiagonal {} -> 1.10
+        LayoutInterleaved ax (InterleaveAoSoA _) _ ->
+          case mPrefAxis of
+            Just p | p == ax -> 1.0
+            _ -> 1.15
+        _ ->
+          case (mPrefAxis, unitAx) of
+            (Just p, Just u) | p == u -> 1.0
+            (Just _, _) -> stridedFactor
+            (Nothing, _) -> 1.45
 
 -- | Evaluate a 'SIx' shape cardinality safely using 'DimEnv', falling back to
 -- @defaultDyn@ when an 'IxDyn' axis is not bound in @dEnv@.

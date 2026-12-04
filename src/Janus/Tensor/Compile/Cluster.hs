@@ -52,7 +52,10 @@ import qualified Data.Kind as K
 import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy)
 import qualified Data.Set as Set
+import Janus.Backend.C.Hardware (HardwareProfile)
 import Janus.Tensor.Algebra (SomeCommMonoid, SomeMonoid, SomeSemiring, TensorScalar)
+import Janus.Tensor.Compile.Layout (TensorLayout)
+import Janus.Tensor.Compile.LoopSchedule (ClusterSchedule)
 import Janus.Tensor.Compile.Schedule (BufferSlot)
 import Janus.Tensor.Contract.Hypergraph (ContractionTree)
 import Janus.Tensor.Custom (KernelPrimSpec (..), PrimPurity (..))
@@ -461,6 +464,10 @@ data ILPStats = ILPStats
     isPhase1Objective :: !Double,
     isPhase2PeakBytes :: !Int,
     isNumRematClusters :: !Int,
+    isNumNonDefaultLayouts :: !Int,
+    isNumTiledClusters :: !Int,
+    isNumVectorizedClusters :: !Int,
+    isNumWMMAClusters :: !Int,
     isUsedFallback :: !Bool
   }
   deriving stock (Eq, Show)
@@ -476,6 +483,10 @@ emptyILPStats =
       isPhase1Objective = 0.0,
       isPhase2PeakBytes = 0,
       isNumRematClusters = 0,
+      isNumNonDefaultLayouts = 0,
+      isNumTiledClusters = 0,
+      isNumVectorizedClusters = 0,
+      isNumWMMAClusters = 0,
       isUsedFallback = False
     }
 
@@ -495,6 +506,16 @@ data ClusterPlan = ClusterPlan
     -- rematerialization executes a cluster more than once with distinct
     -- scratchpad lifetimes. Empty for single-execution plans.
     cpStepSlots :: !(IM.IntMap (Map.Map Digest BufferSlot)),
+    -- | Selected physical N-D 'TensorLayout' for each manifest buffer whose
+    -- layout differs from canonical row-major (or was explicitly hinted).
+    cpLayouts :: !(Map.Map Digest TensorLayout),
+    -- | Resolved concrete axis extents @[Int]@ for buffers in 'cpLayouts'.
+    cpLayoutDims :: !(Map.Map Digest [Int]),
+    -- | Per-cluster Phase-3 loop, tiling, vectorization, memory-hierarchy,
+    -- and WMMA schedules keyed by @clusterId@.
+    cpSchedules :: !(IM.IntMap ClusterSchedule),
+    -- | Hardware profile used to synthesize this plan.
+    cpHardware :: !(Maybe HardwareProfile),
     cpScratchBytes :: !Int,
     cpIsStatic :: !Bool,
     cpStats :: !ILPStats

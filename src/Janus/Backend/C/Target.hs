@@ -1,6 +1,7 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE DeriveLift #-}
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE GADTs #-}
@@ -71,6 +72,10 @@ module Janus.Backend.C.Target
     cudaHasDP4A,
     cudaHasDP2A,
     cudaHas128BitVecMem,
+    cudaHasWMMAFP16,
+    cudaHasWMMABF16,
+    cudaHasWMMATF32,
+    cudaHasCpAsync,
     admitsCUDAFeatures,
     ensureCUDAAdmitted,
 
@@ -116,6 +121,8 @@ import Foreign.Marshal.Alloc (allocaBytes, free, malloc)
 import Foreign.Storable (peek)
 import GHC.Generics (Generic)
 import GHC.TypeLits (KnownSymbol, Symbol, cmpSymbol, sameSymbol, symbolVal)
+import qualified Language.Haskell.TH.Syntax as TH
+import Text.Read (Lexeme (..), lexP, parens, prec, readPrec)
 import Janus.CBits ()
 import Janus.CBits.Argobots (c_janus_abt_query_libdir)
 import System.Directory (doesDirectoryExist)
@@ -166,7 +173,7 @@ data X86Feature
   | X86_BMI2
   | X86_LZCNT
   | X86_MOVBE
-  deriving stock (Eq, Ord, Enum, Bounded, Show, Read, Generic)
+  deriving stock (Eq, Ord, Enum, Bounded, Show, Read, Generic, TH.Lift)
 
 instance Hashable X86Feature
 
@@ -176,13 +183,19 @@ x86FeatureBit f = bit (fromEnum f)
 -- | Downward-closed set of x86-64 ISA extensions above the architectural SSE2
 -- baseline. Forms a distributive bounded lattice under '(\/)' and '(/\)'.
 newtype X86Features = X86Features {unX86Features :: Word64}
-  deriving stock (Eq, Ord, Generic)
+  deriving stock (Eq, Ord, Generic, TH.Lift)
   deriving newtype (Hashable)
 
 instance Show X86Features where
   showsPrec d fs =
     showParen (d > 10) $
       showString "x86FeaturesFromList " . shows (x86FeaturesToList fs)
+
+instance Read X86Features where
+  readPrec = parens . prec 10 $ do
+    Ident "x86FeaturesFromList" <- lexP
+    fs <- readPrec
+    pure (x86FeaturesFromList fs)
 
 allKnownMask :: Word64
 allKnownMask =
@@ -438,7 +451,7 @@ data CUDAFeatures = CUDAFeatures
   { _cudaSMMajor :: !Int,
     _cudaSMMinor :: !Int
   }
-  deriving stock (Eq, Ord, Show, Read, Generic)
+  deriving stock (Eq, Ord, Show, Read, Generic, TH.Lift)
 
 instance Hashable CUDAFeatures
 
@@ -477,6 +490,18 @@ cudaHasDP2A f = f >= cudaSM 6 1
 
 cudaHas128BitVecMem :: CUDAFeatures -> Bool
 cudaHas128BitVecMem (CUDAFeatures maj _) = maj >= 3
+
+cudaHasWMMAFP16 :: CUDAFeatures -> Bool
+cudaHasWMMAFP16 f = f >= cudaSM 7 0
+
+cudaHasWMMABF16 :: CUDAFeatures -> Bool
+cudaHasWMMABF16 f = f >= cudaSM 8 0
+
+cudaHasWMMATF32 :: CUDAFeatures -> Bool
+cudaHasWMMATF32 f = f >= cudaSM 8 0
+
+cudaHasCpAsync :: CUDAFeatures -> Bool
+cudaHasCpAsync f = f >= cudaSM 8 0
 
 admitsCUDAFeatures :: CUDAFeatures -> CUDAFeatures -> Bool
 admitsCUDAFeatures observed requested = observed >= requested

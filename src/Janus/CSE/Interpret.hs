@@ -382,10 +382,10 @@ interpStm tfm env = \case
       _ <- interpBlock tfm (insertEnvRef cseRef tgtLoopRef env) bodyBlk
       pure ()
     pure env
-  StmRange lo hi vid bodyBlk -> do
+  StmRange hint lo hi vid bodyBlk -> do
     let loVal = interpretCSEExpWithEnv env lo
         hiVal = interpretCSEExpWithEnv env hi
-    rangeM loVal hiVal $ \tgtIdx -> do
+    rangeHintM hint loVal hiVal $ \tgtIdx -> do
       _ <- interpBlock tfm (insertEnvVar vid tgtIdx env) bodyBlk
       pure ()
     pure env

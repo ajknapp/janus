@@ -59,8 +59,10 @@ import Janus.Backend.C.CUDA.Atomic
     CmdAtomicBits (..),
     CmdAtomicMinMax (..),
   )
+import Janus.Backend.C.CUDA.AsyncCopy (CmdAsyncCopy (..))
 import Janus.Backend.C.CUDA.SharedMem (CmdSharedMem (..))
 import Janus.Backend.C.CUDA.Types (CUDAThreadInfo (..), CmdSync (..), mapCUDAThreadInfo)
+import Janus.Backend.C.CUDA.WMMA (CmdWMMA (..))
 import Janus.Backend.C.CUDA.Warp (CmdWarpShuffle (..))
 import Janus.Backend.C.Raw (JanusCTyped)
 import Janus.CSE.Interpret (interpretCSEExp)
@@ -76,13 +78,14 @@ import Janus.Command.Memory
   ( CmdDynamicAligned (..),
     CmdMem (..),
     CmdMemCopy (..),
+    CmdPrefetch (..),
     CmdRefPtr (..),
     CmdStackArray (..),
     CmdStorable (..),
     ExpPtr (..),
     ExpSized (..),
   )
-import Janus.Command.Range (CmdRange (..))
+import Janus.Command.Range (CmdRange (..), defaultLoopHint)
 import Janus.Command.Ref (Cell (..), CmdRef (..), RefCell (..))
 import Janus.Command.TicToc (CmdTicToc (..), Tic (..), Toc (..))
 import Janus.Command.While (CmdWhile (..))
@@ -2274,11 +2277,12 @@ instance (CmdWhile m e) => CmdWhile (CSEM m e) (CSEExp e) where
      in (n1, ProgLinear (Seq.singleton (ItemStm (StmWhile cond loopRef bodyBlk))) ())
 
 instance (CmdRange m e) => CmdRange (CSEM m e) (CSEExp e) where
-  rangeM lo hi bodyFn = CSEM $ \tfm n0 ->
+  rangeM = rangeHintM defaultLoopHint
+  rangeHintM hint lo hi bodyFn = CSEM $ \tfm n0 ->
     let vid = VarId (VarSSA n0) (TR.typeRep @Int64) (Just BindInt64)
         (n1, bTree) = unCSEM (bodyFn (mkExpVar vid)) tfm (n0 + 1)
         bodyBlk = progTreeUnitToBlock bTree
-     in (n1, ProgLinear (Seq.singleton (ItemStm (StmRange lo hi vid bodyBlk))) ())
+     in (n1, ProgLinear (Seq.singleton (ItemStm (StmRange hint lo hi vid bodyBlk))) ())
 
 instance (CmdCase m e) => CmdCase (CSEM m e) (CSEExp e) where
   switchCase_ tag cases defAct = CSEM $ \tfm n0 ->
@@ -2532,7 +2536,7 @@ instance
         StmWriteRef ref val -> StmWriteRef ref (substCUDAInExp sub val)
         StmIf c t f -> StmIf (substCUDAInExp sub c) (substCUDAInBlk sub t) (substCUDAInBlk sub f)
         StmWhile c ref b -> StmWhile (substCUDAInExp sub c) ref (substCUDAInBlk sub b)
-        StmRange l u vid b -> StmRange (substCUDAInExp sub l) (substCUDAInExp sub u) vid (substCUDAInBlk sub b)
+        StmRange h l u vid b -> StmRange h (substCUDAInExp sub l) (substCUDAInExp sub u) vid (substCUDAInBlk sub b)
         StmSwitch tag cs defB ->
           StmSwitch (substCUDAInExp sub tag) [(k, substCUDAInBlk sub b) | (k, b) <- cs] (substCUDAInBlk sub defB)
         StmComputedGoto initIdx arms ->
@@ -2700,6 +2704,34 @@ parLocalArgsToHArgs (LACons x rest) = HCons x (parLocalArgsToHArgs rest)
 parRebuildLocalArgs :: LocalArgs proxy ts -> HArgs f ts -> LocalArgs f ts
 parRebuildLocalArgs LANil HNil = LANil
 parRebuildLocalArgs (LACons _ pRest) (HCons x rest) = LACons x (parRebuildLocalArgs pRest rest)
+
+instance (CmdPrefetch m e) => CmdPrefetch (CSEM m e) (CSEExp e) where
+  prefetchRead loc p =
+    emitEffectUnit
+      (HCons p HNil)
+      (\(HCons p' HNil) -> prefetchRead loc p')
+
+instance (CmdWMMA m e) => CmdWMMA (CSEM m e) (CSEExp e) where
+  wmmaMmaTileFP16 acc pa lda pb ldb pc ldc =
+    emitEffectUnit
+      (HCons pa (HCons lda (HCons pb (HCons ldb (HCons pc (HCons ldc HNil))))))
+      (\(HCons pa' (HCons lda' (HCons pb' (HCons ldb' (HCons pc' (HCons ldc' HNil)))))) -> wmmaMmaTileFP16 acc pa' lda' pb' ldb' pc' ldc')
+  wmmaMmaTileBF16 acc pa lda pb ldb pc ldc =
+    emitEffectUnit
+      (HCons pa (HCons lda (HCons pb (HCons ldb (HCons pc (HCons ldc HNil))))))
+      (\(HCons pa' (HCons lda' (HCons pb' (HCons ldb' (HCons pc' (HCons ldc' HNil)))))) -> wmmaMmaTileBF16 acc pa' lda' pb' ldb' pc' ldc')
+  wmmaMmaTileTF32 acc pa lda pb ldb pc ldc =
+    emitEffectUnit
+      (HCons pa (HCons lda (HCons pb (HCons ldb (HCons pc (HCons ldc HNil))))))
+      (\(HCons pa' (HCons lda' (HCons pb' (HCons ldb' (HCons pc' (HCons ldc' HNil)))))) -> wmmaMmaTileTF32 acc pa' lda' pb' ldb' pc' ldc')
+
+instance (CmdAsyncCopy m e) => CmdAsyncCopy (CSEM m e) (CSEExp e) where
+  cpAsyncBytes dst src n =
+    emitEffectUnit
+      (HCons dst (HCons src HNil))
+      (\(HCons dst' (HCons src' HNil)) -> cpAsyncBytes dst' src' n)
+  cpAsyncCommit = emitEffectUnit HNil (\HNil -> cpAsyncCommit)
+  cpAsyncWaitGroup n = emitEffectUnit HNil (\HNil -> cpAsyncWaitGroup n)
 
 instance
   ( CmdParallel m e,

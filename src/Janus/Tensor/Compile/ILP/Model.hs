@@ -53,6 +53,7 @@ import qualified Data.Text as Text
 import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (eqT)
 import Foreign.Storable (Storable (sizeOf))
+import Janus.Backend.C.Hardware (HardwareProfile (..))
 import Janus.CBits.HiGHS (HighsSense (..))
 import Janus.Tensor.Algebra (TensorScalar)
 import Janus.Tensor.Compile.Cluster
@@ -74,6 +75,7 @@ import Janus.Tensor.Compile.ILP.Cost
     exprContainsST,
     ixGatherInfo,
     ixIsSimpleVar,
+    layoutAccessPenalty,
     morphGatherPenalty,
   )
 import Janus.Tensor.Compile.ILP.Solver
@@ -84,6 +86,7 @@ import Janus.Tensor.Compile.ILP.Solver
     addBinaryVar,
     addContVar,
     addObjCoeff,
+    addRowEq,
     addRowGe,
     addRowLe,
     runMILPBuilderWith,
@@ -91,6 +94,14 @@ import Janus.Tensor.Compile.ILP.Solver
     solveMILP,
     varBool,
     varValue,
+  )
+import Janus.Tensor.Compile.Layout
+  ( TensorLayout (..),
+    candidateLayoutsForShape,
+    layoutHintAttrKey,
+    layoutIsRowMajor,
+    layoutPhysicalSize,
+    rowMajorLayout,
   )
 import Janus.Tensor.Compile.Schedule (stageExtraBytes)
 import Janus.Tensor.Contract.Hypergraph
@@ -136,6 +147,7 @@ import Janus.Tensor.IR
   )
 import Janus.Tensor.Index
   ( DimEnv,
+    DimSpec (..),
     IxIso (..),
     IxMorph (..),
     SIx (..),
@@ -145,6 +157,7 @@ import Janus.Tensor.Index
     sixFlatDims,
     sixStaticSize,
   )
+import Janus.Tensor.Types (lookupPrimAttr)
 
 --------------------------------------------------------------------------------
 -- 1. Phase-1 Configuration & Fusion Graph Representation
@@ -152,9 +165,11 @@ import Janus.Tensor.Index
 
 data ILPPhase1Config = ILPPhase1Config
   { p1CostModel :: !ILPCostModel,
+    p1HardwareProfile :: !HardwareProfile,
     p1SolverConfig :: !SolverConfig,
     p1EnableHorizontal :: !Bool,
     p1EnableDiagonal :: !Bool,
+    p1EnableLayoutOpt :: !Bool,
     p1MaxClusterSize :: !Int,
     p1MaxHorizDegree :: !Int,
     p1TargetCUDA :: !Bool
@@ -197,6 +212,8 @@ data FGNode = FGNode
     fgnDigest :: !Digest,
     fgnRaw :: !SomeRawNode,
     fgnShape :: !SomeSIx,
+    fgnDims :: ![Int],
+    fgnLayoutHint :: !(Maybe TensorLayout),
     fgnDomain :: !DomainKey,
     fgnNumElems :: !Int,
     fgnElemBytes :: !Int,
@@ -234,15 +251,22 @@ data FusionGraph = FusionGraph
 -- 2. Preprocessing: Zero-Copy NAnnotate Aliasing & IsoSwap Contraction Absorption
 --------------------------------------------------------------------------------
 
--- | Strip outer 'NAnnotate' layers, returning the underlying node and recorded aliases.
-stripAnnotate :: RawNode i a -> (RawNode i a, [(Digest, Digest)])
-stripAnnotate = go []
+-- | Strip outer 'NAnnotate' layers, returning the underlying node, recorded
+-- aliases, and the outermost explicit 'TensorLayout' hint (if any).
+stripAnnotateWithLayout :: RawNode i a -> (RawNode i a, [(Digest, Digest)], Maybe TensorLayout)
+stripAnnotateWithLayout = go [] Nothing
   where
-    go acc (NAnnotate d _ inner) =
-      let (base, more) = go acc inner
+    go acc mLay (NAnnotate d attrs inner) =
+      let mLay' = case mLay of
+            Just _ -> mLay
+            Nothing -> lookupPrimAttr layoutHintAttrKey attrs
+          (base, more, finLay) = go acc mLay' inner
           baseD = rawNodeDigest base
-       in (base, (d, baseD) : more)
-    go acc n = (n, acc)
+       in (base, (d, baseD) : more, finLay)
+    go acc mLay n = (n, acc, mLay)
+
+stripAnnotate :: RawNode i a -> (RawNode i a, [(Digest, Digest)])
+stripAnnotate n = let (b, a, _) = stripAnnotateWithLayout n in (b, a)
 
 -- | Attempt to absorb a bijective 'IxIso' reindex directly into a
 -- 'ContractOperand''s axis label list at zero runtime copy cost!
@@ -442,7 +466,7 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
 
     visitNode :: forall j b. (TensorScalar b) => RawNode j b -> State ExtractState Int
     visitNode raw0 = do
-      let (node0, annAliases) = stripAnnotate raw0
+      let (node0, annAliases, mLayoutHint) = stripAnnotateWithLayout raw0
       forM_ annAliases (uncurry recordAlias)
       -- Absorb zero-copy IsoSwap / IsoReshape into NContract operands
       let node = case node0 of
@@ -534,12 +558,19 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
           nid <- gets esNextId
           let domKey = case domSh of
                 SomeSIx dsh -> DomainKey domElems (sixDigest dsh)
+              evalDimSpec (DimStatic k) = max 1 k
+              evalDimSpec (DimDyn nm) = max 1 (Map.findWithDefault defDyn nm dEnv)
+              nodeDims = case map evalDimSpec (sixFlatDims sh) of
+                [] -> [1]
+                ds -> ds
               fgNode =
                 FGNode
                   { fgnId = nid,
                     fgnDigest = dig,
                     fgnRaw = SomeRawNode node,
                     fgnShape = domSh,
+                    fgnDims = nodeDims,
+                    fgnLayoutHint = mLayoutHint,
                     fgnDomain = domKey,
                     fgnNumElems = nElems,
                     fgnElemBytes = elemB,
@@ -677,7 +708,8 @@ data Phase1Vars = Phase1Vars
     pvPi :: !(IM.IntMap VarId), -- cluster topological rank pi_u
     pvTau :: !(IM.IntMap VarId), -- earliest inlined-body rank tau_u
     pvEval :: !(IM.IntMap VarId), -- total element evaluations e_u
-    pvEdgeEval :: !(Map.Map (Int, Int) VarId) -- per-inlined-edge evaluations evals_uv
+    pvEdgeEval :: !(Map.Map (Int, Int) VarId), -- per-inlined-edge evaluations evals_uv
+    pvLayout :: !(IM.IntMap [(TensorLayout, VarId)]) -- one-hot N-D physical layout choice l_{u,p}
   }
 
 -- | Anchor category for mutual-exclusion checks within a shared domain.
@@ -1191,6 +1223,27 @@ buildPhase1MILP cfg fg = do
         -- ordV == 0 => pi2 >= pi1 + 1
         addRowGe [(pi2, 1.0), (pi1, -1.0), (ordV, bigM)] 1.0
 
+  -- 7b. Cross-AssocScan barrier manifestness: in parallel CPU and multi-block
+  --     CUDA ClusterAssocScan, preBs executes in Phase 1 and postBs executes
+  --     in Phase 3 (a separate loop/kernel). Any edge (u, v) crossing an
+  --     NKAssocScan anchor in the same domain (u not downstream of a, v
+  --     downstream of a) cannot rely on unmaterialized scalar forwarding, so
+  --     u must be either manifest (m_u = 1) or inlined into v (r_uv = 1).
+  let assocScanIds = [fgnId n | n <- nodes, fgnKind n == NKAssocScan]
+  forM_ assocScanIds $ \aid -> do
+    let aDom = fgnDomain (fgNodes fg IM.! aid)
+        aDesc = IM.findWithDefault IS.empty aid reachMap
+    forM_ edges $ \e -> do
+      let u = fgeSrc e
+          v = fgeDst e
+          nu = fgNodes fg IM.! u
+          nv = fgNodes fg IM.! v
+      when (u /= aid && fgnDomain nu == aDom && fgnDomain nv == aDom && not (IS.member u aDesc) && IS.member v aDesc) $ do
+        let mU = mMap IM.! u
+        case Map.lookup (u, v) rMap of
+          Just rV -> addRowGe [(mU, 1.0), (rV, 1.0)] 1.0
+          Nothing -> addRowGe [(mU, 1.0)] 1.0
+
   -- 8. Effectful NKernelPrim precedence ordering
   let effectfulIds = sort [fgnId n | n <- nodes, fgnIsEffectful n]
   forM_ (zip effectfulIds (drop 1 effectfulIds)) $ \(e1, e2) ->
@@ -1292,6 +1345,102 @@ buildPhase1MILP cfg fg = do
   forM_ (Map.elems hMap) $ \hV ->
     setVarHint hV 1.0
 
+  -- 11. Joint N-D Physical Data Layout Selection (one-hot l_{u,p} + exact
+  --     continuous McCormick edge-layout activation q_{u,v,p} >= l_{u,p} + x_uv - r_uv - 1)
+  let hw = p1HardwareProfile cfg
+      edgePrefAxis :: FGNode -> FGEdge -> Maybe Int
+      edgePrefAxis srcN e =
+        let d = length (fgnDims srcN)
+            dstN = fgNodes fg IM.! fgeDst e
+         in case fgnKind dstN of
+              NKReindex
+                | fgeStridePenalty e >= 0.8 && d >= 2 -> Just (d - 2)
+                | otherwise -> Just (max 0 (d - 1))
+              NKContract ->
+                if fgeStridePenalty e >= 0.5 && d >= 2 then Just (d - 2) else Just (max 0 (d - 1))
+              _ ->
+                if fgeStridePenalty e >= 0.35 then Nothing else Just (max 0 (d - 1))
+  layoutPairs <- fmap IM.fromList $ forM_nodes nodes $ \n -> do
+    let nid = fgnId n
+        dims = fgnDims n
+        d = length dims
+        outEs = IM.findWithDefault [] nid outAdjAll
+        isExtBoundary = fgnKind n == NKInput || IS.member nid rootIds
+        -- Only optimize physical layout automatically when producer & all
+        -- consumers go through layout-aware read/write lowering (ClusterFor /
+        -- NReindex), OR when explicitly requested via withLayoutHint.
+        allConsumersLayoutAware =
+          all (\e -> fgnKind (fgNodes fg IM.! fgeDst e) `elem` [NKFor, NKReindex]) outEs
+        producerLayoutAware = fgnKind n `elem` [NKFor, NKReindex]
+        cands =
+          case fgnLayoutHint n of
+            Just pinned | not isExtBoundary -> [pinned]
+            _ ->
+              if isExtBoundary || not (p1EnableLayoutOpt cfg) || d <= 1 || not (producerLayoutAware && allConsumersLayoutAware)
+                then [rowMajorLayout d]
+                else
+                  let hasMulti =
+                        any (\e -> fgeStridePenalty e >= 0.35) outEs
+                          || length outEs >= 2 && any (\e -> edgePrefAxis n e /= Just (d - 1)) outEs
+                      feedsContract = any (\e -> fgnKind (fgNodes fg IM.! fgeDst e) == NKContract) outEs
+                   in candidateLayoutsForShape hw dims (fgnElemBytes n) hasMulti feedsContract Nothing
+    case cands of
+      [] -> pure (nid, [])
+      [onlyLay] -> do
+        v <- addContVar 1.0 1.0 0.0
+        pure (nid, [(onlyLay, v)])
+      _ -> do
+        layVars <- sequence
+          [ do
+              v <- addBinaryVar 0.0
+              setVarHint v (if idx == (0 :: Int) then 1.0 else 0.0)
+              -- Incremental write-traffic delta relative to canonical row-major
+              let physElems = layoutPhysicalSize dims lay
+                  deltaElems = fromIntegral (physElems - fgnNumElems n) :: Double
+                  deltaWriteC =
+                    timeScale
+                      * icWriteWeight cm
+                      * (deltaElems * fromIntegral (fgnElemBytes n) / max 1.0 (icMemBandwidth cm))
+              when (abs deltaWriteC > 1.0e-9) $ do
+                -- mLay >= l_{u,p} + m_u - 1 (exact when deltaWriteC > 0; bounded <= l_{u,p} when < 0)
+                if deltaWriteC > 0.0
+                  then do
+                    mLay <- addContVar 0.0 1.0 deltaWriteC
+                    addRowGe [(mLay, 1.0), (v, -1.0), (mMap IM.! nid, -1.0)] (-1.0)
+                  else do
+                    mLay <- addContVar 0.0 1.0 deltaWriteC
+                    addRowLe [(mLay, 1.0), (v, -1.0)] 0.0
+                    addRowLe [(mLay, 1.0), (mMap IM.! nid, -1.0)] 0.0
+              pure (lay, v)
+            | (idx, lay) <- zip [0 ..] cands
+          ]
+        -- Exactly one layout chosen: sum_p l_{u,p} == 1
+        addRowEq [(v, 1.0) | (_, v) <- layVars] 1.0
+        -- Edge read-locality cost for each outgoing edge (u, v) and candidate layout p
+        forM_ outEs $ \e -> do
+          let dstId = fgeDst e
+              dstN = fgNodes fg IM.! dstId
+              prefAx = edgePrefAxis n e
+              baseReadC = readCostOf n dstN (fgeMult e)
+              mX = Map.lookup (nid, dstId) xMap
+              mR = Map.lookup (nid, dstId) rMap
+          forM_ layVars $ \(lay, lVar) -> do
+            let penFactor = max 0.0 (layoutAccessPenalty hw dims lay prefAx - 1.0)
+                penCost = penFactor * baseReadC
+            when (penCost > 1.0e-9) $ do
+              -- q_{u,v,p} >= l_{u,p} + x_uv - r_uv - 1  (with x_uv = 1 if non-clusterable, r_uv = 0 if non-inlinable)
+              qVar <- addContVar 0.0 1.0 penCost
+              case (mX, mR) of
+                (Just xV, Just rV) ->
+                  addRowGe [(qVar, 1.0), (lVar, -1.0), (xV, -1.0), (rV, 1.0)] (-1.0)
+                (Just xV, Nothing) ->
+                  addRowGe [(qVar, 1.0), (lVar, -1.0), (xV, -1.0)] (-1.0)
+                (Nothing, Just rV) ->
+                  addRowGe [(qVar, 1.0), (lVar, -1.0), (rV, 1.0)] 0.0
+                (Nothing, Nothing) ->
+                  addRowGe [(qVar, 1.0), (lVar, -1.0)] 0.0
+        pure (nid, layVars)
+
   pure
     Phase1Vars
       { pvX = xMap,
@@ -1302,7 +1451,8 @@ buildPhase1MILP cfg fg = do
         pvPi = piMap,
         pvTau = tauMap,
         pvEval = evalMap,
-        pvEdgeEval = edgeEvalMap
+        pvEdgeEval = edgeEvalMap,
+        pvLayout = layoutPairs
       }
   where
     forM_nodes :: [FGNode] -> (FGNode -> MILPBuilder b) -> MILPBuilder [b]
@@ -1333,6 +1483,8 @@ computeReachability fg =
 
 data Phase1Solution = Phase1Solution
   { p1Clusters :: ![FusedCluster],
+    p1Layouts :: !(Map.Map Digest TensorLayout),
+    p1LayoutDims :: !(Map.Map Digest [Int]),
     p1Objective :: !Double,
     p1NumInlined :: !Int,
     p1NumFused :: !Int
@@ -1354,11 +1506,30 @@ solvePhase1Fusion cfg fg = do
       numFused =
         length [() | v <- Map.elems (pvX vars), not (varBool sol v)]
           + length [() | v <- Map.elems (pvH vars), not (varBool sol v)]
+      chosenLayoutsList =
+        [ (fgnDigest n, fgnDims n, lay)
+          | n <- IM.elems (fgNodes fg),
+            let nid = fgnId n,
+            Set.member (fgnDigest n) written,
+            let layOpts = IM.findWithDefault [] nid (pvLayout vars),
+            Just lay <- [pickChosen layOpts],
+            not (layoutIsRowMajor (length (fgnDims n)) lay) || isJust (fgnLayoutHint n)
+        ]
+      pickChosen [] = Nothing
+      pickChosen [(l, _)] = Just l
+      pickChosen opts@((l0, _) : _) =
+        case [l | (l, v) <- opts, varBool sol v] of
+          (l : _) -> Just l
+          [] -> Just l0
+      chosenLayouts = Map.fromList [(d, l) | (d, _, l) <- chosenLayoutsList]
+      chosenDims = Map.fromList [(d, ds) | (d, ds, _) <- chosenLayoutsList]
   if Set.null missing
     then
       pure
         Phase1Solution
           { p1Clusters = clusters,
+            p1Layouts = chosenLayouts,
+            p1LayoutDims = chosenDims,
             p1Objective = msObjective sol,
             p1NumInlined = numInl,
             p1NumFused = numFused
@@ -1805,7 +1976,11 @@ reconstructClusters cfg fg sol vars =
                 (preBs, reg1) <- buildBindingsSeq sh lv IM.empty preIds
                 inE' <- rewriteExpr aid (Just lv) reg1 (mkIndex xs (RIxVar lv sh))
                 sVar <- freshVar
-                let reg2 = IM.insert aid sVar reg1
+                -- Only bind the scan's own result scalar var for postBs: preBs
+                -- runs in Phase 1 while postBs runs in Phase 3 (separate kernel
+                -- / parallel loop), so any preBs node referenced by postBs is
+                -- guaranteed manifest (via constraint 7b) and read from memory!
+                let reg2 = IM.singleton aid sVar
                 (postBs, _) <- buildBindingsSeq sh lv reg2 postIds
                 pure $
                   ClusterAssocScan

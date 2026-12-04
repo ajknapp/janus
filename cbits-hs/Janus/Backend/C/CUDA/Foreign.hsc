@@ -440,10 +440,59 @@ pattern CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = CUdevice_attribute #{cons
 pattern CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR :: CUdevice_attribute
 pattern CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR = CUdevice_attribute #{const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR}
 
+pattern CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK :: CUdevice_attribute
+pattern CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK = CUdevice_attribute #{const CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK}
+
+pattern CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK :: CUdevice_attribute
+pattern CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK = CUdevice_attribute #{const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK}
+
+pattern CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN :: CUdevice_attribute
+pattern CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN = CUdevice_attribute #{const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN}
+
+pattern CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR :: CUdevice_attribute
+pattern CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR = CUdevice_attribute #{const CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR}
+
+pattern CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK :: CUdevice_attribute
+pattern CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK = CUdevice_attribute #{const CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_BLOCK}
+
+pattern CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR :: CUdevice_attribute
+pattern CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR = CUdevice_attribute #{const CU_DEVICE_ATTRIBUTE_MAX_REGISTERS_PER_MULTIPROCESSOR}
+
+pattern CU_DEVICE_ATTRIBUTE_WARP_SIZE :: CUdevice_attribute
+pattern CU_DEVICE_ATTRIBUTE_WARP_SIZE = CUdevice_attribute #{const CU_DEVICE_ATTRIBUTE_WARP_SIZE}
+
+pattern CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT :: CUdevice_attribute
+pattern CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT = CUdevice_attribute #{const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT}
+
+pattern CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR :: CUdevice_attribute
+pattern CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR = CUdevice_attribute #{const CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_MULTIPROCESSOR}
+
+pattern CU_DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR :: CUdevice_attribute
+pattern CU_DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR = CUdevice_attribute #{const CU_DEVICE_ATTRIBUTE_MAX_BLOCKS_PER_MULTIPROCESSOR}
+
+pattern CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE :: CUdevice_attribute
+pattern CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE = CUdevice_attribute #{const CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE}
+
+pattern CU_DEVICE_ATTRIBUTE_CLOCK_RATE :: CUdevice_attribute
+pattern CU_DEVICE_ATTRIBUTE_CLOCK_RATE = CUdevice_attribute #{const CU_DEVICE_ATTRIBUTE_CLOCK_RATE}
+
+pattern CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE :: CUdevice_attribute
+pattern CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE = CUdevice_attribute #{const CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE}
+
+pattern CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH :: CUdevice_attribute
+pattern CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH = CUdevice_attribute #{const CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH}
+
 foreign import ccall unsafe #{cuda_sym cuDeviceGetAttribute} c_cuDeviceGetAttribute :: Ptr CInt -> CUdevice_attribute -> CUdevice -> IO CUresult
 
 cuDeviceGetAttribute :: Ptr CInt -> CUdevice_attribute -> CUdevice -> IO ()
 cuDeviceGetAttribute i a d = cudaCheck (c_cuDeviceGetAttribute i a d)
+
+foreign import ccall unsafe #{cuda_sym cuDeviceGetName} c_cuDeviceGetName :: CString -> CInt -> CUdevice -> IO CUresult
+
+cuDeviceGetName :: CUdevice -> IO String
+cuDeviceGetName dev = allocaBytes 256 $ \buf -> do
+  cudaCheck (c_cuDeviceGetName buf 256 dev)
+  peekCString buf
 
 data CUctx_st
 

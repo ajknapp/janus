@@ -115,7 +115,8 @@ data JCFuncInfo = JCFuncInfo
   { _jcfiName :: String,
     _jcfiBackend :: JanusCBackend,
     _jcfiIsLocal :: Bool,
-    _jcfiTargetFeatures :: TargetFeatureMap
+    _jcfiTargetFeatures :: TargetFeatureMap,
+    _jcfiLaunchBounds :: Maybe (Int, Int)
   }
   deriving (Eq, Ord, Show)
 
@@ -127,8 +128,13 @@ mkJCFuncInfo name backend isLocal =
     { _jcfiName = name,
       _jcfiBackend = backend,
       _jcfiIsLocal = isLocal,
-      _jcfiTargetFeatures = DHM.empty
+      _jcfiTargetFeatures = DHM.empty,
+      _jcfiLaunchBounds = Nothing
     }
+
+withLaunchBounds :: Int -> Int -> JanusCMT t a -> JanusCMT t a
+withLaunchBounds maxThr minBlks =
+  local (\info -> info {_jcfiLaunchBounds = Just (maxThr, minBlks)})
 
 setTargetFeature :: TargetFeatureKey f -> f -> JCFuncInfo -> JCFuncInfo
 setTargetFeature k f info =
@@ -195,8 +201,16 @@ instance (MonadTargetFeatures m) => MonadTargetFeatures (ReaderT r m) where
 
 jcTypeQuals :: JCFuncInfo -> [TypeQual]
 jcTypeQuals JCFuncInfo {_jcfiBackend = JC} = []
-jcTypeQuals JCFuncInfo {_jcfiBackend = JCUDA, _jcfiIsLocal = isLocal} =
-  if isLocal then [TCUDAdevice noLoc] else [TCUDAglobal noLoc]
+jcTypeQuals JCFuncInfo {_jcfiBackend = JCUDA, _jcfiIsLocal = isLocal, _jcfiLaunchBounds = mLb} =
+  if isLocal
+    then [TCUDAdevice noLoc]
+    else
+      case mLb of
+        Nothing -> [TCUDAglobal noLoc]
+        Just (maxThr, minBlks) ->
+          [ TCUDAglobal noLoc,
+            EscTypeQual ("__launch_bounds__(" <> show maxThr <> ", " <> show minBlks <> ")") noLoc
+          ]
 
 askTypeQuals :: JanusCMT t [TypeQual]
 askTypeQuals = asks jcTypeQuals
@@ -1045,10 +1059,24 @@ instance JanusCTyped Double where
 instance JanusCTyped CDouble where
   jctype _ = pure $ JCType (DeclSpec [] [] (Tdouble noLoc) noLoc) (DeclRoot noLoc)
 
+-- | Non-aliasing pointer wrapper that emits @T * __restrict__@ in generated C/CUDA
+-- ABI parameters (preserving identical runtime ABI to 'Ptr a').
+newtype RestrictPtr a = RestrictPtr {unRestrictPtr :: Ptr a}
+  deriving (Eq, Ord, Show, Storable.Storable)
+
+instance (Typeable a) => FFIArg (RestrictPtr a) where
+  arg (RestrictPtr p) = arg p
+  ffiTHParamSpec _ = ffiTHParamSpec (Proxy @(Ptr a))
+
 instance (JanusCTyped a) => JanusCTyped (Ptr a) where
   jctype _ =
     getJanusCType (Proxy @a) >>= \case
       JCType spec dec -> pure $ JCType spec (Ptr [] dec noLoc)
+
+instance (JanusCTyped a) => JanusCTyped (RestrictPtr a) where
+  jctype _ =
+    getJanusCType (Proxy @a) >>= \case
+      JCType spec dec -> pure $ JCType spec (Ptr [T__restrict noLoc] dec noLoc)
 
 voidPtrType :: JCType
 voidPtrType = JCType (DeclSpec [] [] (Tvoid noLoc) noLoc) (Ptr [] (DeclRoot noLoc) noLoc)

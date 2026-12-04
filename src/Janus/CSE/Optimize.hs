@@ -208,7 +208,7 @@ normalizeStm = \case
   StmWriteRef ref val -> StmWriteRef ref (normalizeExp val)
   StmIf c tBlk fBlk -> StmIf (normalizeExp c) (normalizeBlock tBlk) (normalizeBlock fBlk)
   StmWhile c ref bodyBlk -> StmWhile (normalizeExp c) ref (normalizeBlock bodyBlk)
-  StmRange lo hi vid bodyBlk -> StmRange (normalizeExp lo) (normalizeExp hi) vid (normalizeBlock bodyBlk)
+  StmRange h lo hi vid bodyBlk -> StmRange h (normalizeExp lo) (normalizeExp hi) vid (normalizeBlock bodyBlk)
   StmSwitch tag cases defBlk ->
     StmSwitch (normalizeExp tag) [(k, normalizeBlock b) | (k, b) <- cases] (normalizeBlock defBlk)
   StmComputedGoto initIdx arms ->
@@ -603,7 +603,7 @@ registerItem sid idx item =
             registerExpAt site cond
             sB <- allocScope sid idx SKBlock
             registerBlock sB bodyBlk
-          StmRange lo hi vid bodyBlk -> do
+          StmRange _ lo hi vid bodyBlk -> do
             registerExpAt site lo
             registerExpAt site hi
             sB <- allocScope sid idx SKBlock
@@ -1020,14 +1020,14 @@ rewriteItem cs siteIdx act site@(UseSite sid idx) item =
                   _ -> error "Janus.CSE.Optimize: StmWhile scope mismatch"
                 (_, bodyBlk') = emitBlockCSE cs siteIdx act sB bodyBlk
              in (act, ItemStm (StmWhile cond' ref bodyBlk'))
-          StmRange lo hi vid bodyBlk ->
+          StmRange h lo hi vid bodyBlk ->
             let lo' = rewriteExp cs siteIdx act site lo
                 hi' = rewriteExp cs siteIdx act site hi
                 sB = case blockChildren of
                   [a] -> a
                   _ -> error "Janus.CSE.Optimize: StmRange scope mismatch"
                 (_, bodyBlk') = emitBlockCSE cs siteIdx act sB bodyBlk
-             in (act, ItemStm (StmRange lo' hi' vid bodyBlk'))
+             in (act, ItemStm (StmRange h lo' hi' vid bodyBlk'))
           StmSwitch tag cases defBlk ->
             let tag' = rewriteExp cs siteIdx act site tag
              in case splitAt (length cases) blockChildren of
@@ -1330,9 +1330,9 @@ copyPropBlock sub0 cuda0 blk =
         StmWhile cond ref bodyBlk ->
           let (_, _, bodyBlk') = copyPropBlock sub cudaSeen bodyBlk
            in (sub, cudaSeen, out Seq.|> ItemStm (StmWhile (substExp sub cond) ref bodyBlk'))
-        StmRange lo hi vid bodyBlk ->
+        StmRange h lo hi vid bodyBlk ->
           let (_, _, bodyBlk') = copyPropBlock sub cudaSeen bodyBlk
-           in (sub, cudaSeen, out Seq.|> ItemStm (StmRange (substExp sub lo) (substExp sub hi) vid bodyBlk'))
+           in (sub, cudaSeen, out Seq.|> ItemStm (StmRange h (substExp sub lo) (substExp sub hi) vid bodyBlk'))
         StmSwitch tag cases defBlk ->
           let cases' = [(k, thd3 (copyPropBlock sub cudaSeen b)) | (k, b) <- cases]
               (_, _, defBlk') = copyPropBlock sub cudaSeen defBlk
@@ -1503,7 +1503,7 @@ maxCSEVarInTree = \case
         StmWriteRef _ val -> maxCSEVarInExp val
         StmIf c t f -> maximum [maxCSEVarInExp c, maxCSEBlk t, maxCSEBlk f]
         StmWhile c _ b -> max (maxCSEVarInExp c) (maxCSEBlk b)
-        StmRange l u _ b -> maximum [maxCSEVarInExp l, maxCSEVarInExp u, maxCSEBlk b]
+        StmRange _ l u _ b -> maximum [maxCSEVarInExp l, maxCSEVarInExp u, maxCSEBlk b]
         StmSwitch tag cs defB ->
           maximum (maxCSEVarInExp tag : maxCSEBlk defB : [maxCSEBlk b | (_, b) <- cs])
         StmComputedGoto initIdx arms ->
@@ -1602,7 +1602,7 @@ instantiateOptTree sub baseCounter countUsed tree
             StmWriteRef ref val -> StmWriteRef (remapRef ref) (remapExp val)
             StmIf c t f -> StmIf (remapExp c) (remapBlk t) (remapBlk f)
             StmWhile c ref b -> StmWhile (remapExp c) (remapRef ref) (remapBlk b)
-            StmRange l u vid b -> StmRange (remapExp l) (remapExp u) (remapVid vid) (remapBlk b)
+            StmRange h l u vid b -> StmRange h (remapExp l) (remapExp u) (remapVid vid) (remapBlk b)
             StmSwitch tag cs defB -> StmSwitch (remapExp tag) [(k, remapBlk b) | (k, b) <- cs] (remapBlk defB)
             StmComputedGoto initIdx arms ->
               let remapExpTree = \case

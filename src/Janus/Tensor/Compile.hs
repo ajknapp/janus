@@ -43,10 +43,12 @@ module Janus.Tensor.Compile
     runTensorC,
     runTensorCWithTree,
     runTensorDejaFu,
+    runTensorCUDA,
     runTensorCUDAIO,
     runTensorCUDADejaFu,
     runTensorCUDADejaFuWith,
     showTensorFnC,
+    showTensorFnCUDA,
     planFnScratchBytes,
     planFnScratchBytesWith,
     buildTensorFn,
@@ -93,9 +95,11 @@ import Janus.Tensor.Lower.CPU
   )
 import Janus.Tensor.Lower.CUDA
   ( CUDACompileConfig,
+    evalTensorCUDA,
     evalTensorCUDADejaFu,
     evalTensorCUDADejaFuWith,
     evalTensorCUDAIO,
+    showTensorCUDA,
   )
 import Janus.Tensor.Types (TensorView, mkTensorView)
 import Test.DejaFu.Conc (Condition, MemType, Trace)
@@ -208,6 +212,15 @@ class TensorFn (f :: K.Type) where
     f ->
     TensorDejaFuFn f
 
+  runTensorCUDAGo ::
+    Int ->
+    CBuildConfig ->
+    CUDACompileConfig ->
+    DimEnv ->
+    HostInputMap ->
+    f ->
+    TensorHostFn IO f
+
   runTensorCUDAIOGo ::
     Int ->
     CUDACompileConfig ->
@@ -243,6 +256,14 @@ class TensorFn (f :: K.Type) where
     String ->
     f ->
     IO String
+
+  showTensorFnCUDAGo ::
+    Int ->
+    CUDACompileConfig ->
+    DimEnv ->
+    [Text.Text] ->
+    f ->
+    [String]
 
   planFnScratchBytesGo ::
     Int ->
@@ -293,6 +314,9 @@ instance (IxSet i, TensorScalar a) => TensorFn (Tab i (Expr a)) where
   runTensorDejaFuGo _ cfg nWorkers dEnv hIn tab =
     evalTensorDejaFu cfg nWorkers dEnv hIn tab
 
+  runTensorCUDAGo _ bCfg cfg dEnv hIn tab =
+    evalTensorCUDA bCfg cfg dEnv hIn tab
+
   runTensorCUDAIOGo _ cfg dEnv hIn tab =
     evalTensorCUDAIO cfg dEnv hIn tab
 
@@ -304,6 +328,9 @@ instance (IxSet i, TensorScalar a) => TensorFn (Tab i (Expr a)) where
 
   showTensorFnCGo _ cfg dEnv revSpecs fnName tab =
     showTensorC cfg dEnv (reverse revSpecs) fnName tab
+
+  showTensorFnCUDAGo _ cfg dEnv revNames tab =
+    showTensorCUDA cfg dEnv (reverse revNames) tab
 
   planFnScratchBytesGo _ pCfg dEnv tab =
     planScratchBytes pCfg dEnv (fuseNode defaultFuseConfig (buildNode (materialize tab)))
@@ -364,6 +391,10 @@ instance (TensorScalar a) => TensorFn (Expr a) where
     (eRes, tr) <- evalTensorDejaFu cfg nWorkers dEnv hIn (forIx @IxUnit (\_ -> expr))
     pure (fmap (VS.! 0) eRes, tr)
 
+  runTensorCUDAGo _ bCfg cfg dEnv hIn expr = do
+    v <- evalTensorCUDA bCfg cfg dEnv hIn (forIx @IxUnit (\_ -> expr))
+    pure (v VS.! 0)
+
   runTensorCUDAIOGo _ cfg dEnv hIn expr = do
     v <- evalTensorCUDAIO cfg dEnv hIn (forIx @IxUnit (\_ -> expr))
     pure (v VS.! 0)
@@ -378,6 +409,9 @@ instance (TensorScalar a) => TensorFn (Expr a) where
 
   showTensorFnCGo _ cfg dEnv revSpecs fnName expr =
     showTensorC cfg dEnv (reverse revSpecs) fnName (forIx @IxUnit (\_ -> expr))
+
+  showTensorFnCUDAGo _ cfg dEnv revNames expr =
+    showTensorCUDA cfg dEnv (reverse revNames) (forIx @IxUnit (\_ -> expr))
 
   planFnScratchBytesGo _ pCfg dEnv expr =
     planScratchBytes pCfg dEnv (buildNode (materialize (forIx @IxUnit (\_ -> expr))))
@@ -425,6 +459,10 @@ instance (IxSet i, TensorScalar a, TensorFn r) => TensorFn (Tab i (Expr a) -> r)
     let nm = argName idx
      in runTensorDejaFuGo (idx + 1) cfg nWorkers dEnv (bindHostInput @i nm vec hIn) (fn (inputTab @i @a nm))
 
+  runTensorCUDAGo idx bCfg cfg dEnv hIn fn vec =
+    let nm = argName idx
+     in runTensorCUDAGo (idx + 1) bCfg cfg dEnv (bindHostInput @i nm vec hIn) (fn (inputTab @i @a nm))
+
   runTensorCUDAIOGo idx cfg dEnv hIn fn vec =
     let nm = argName idx
      in runTensorCUDAIOGo (idx + 1) cfg dEnv (bindHostInput @i nm vec hIn) (fn (inputTab @i @a nm))
@@ -441,6 +479,10 @@ instance (IxSet i, TensorScalar a, TensorFn r) => TensorFn (Tab i (Expr a) -> r)
     let nm = argName idx
         spec = (nm, SomeSIxSpec (six @i) (Proxy @a))
      in showTensorFnCGo (idx + 1) cfg dEnv (spec : revSpecs) fnName (fn (inputTab @i @a nm))
+
+  showTensorFnCUDAGo idx cfg dEnv revNames fn =
+    let nm = argName idx
+     in showTensorFnCUDAGo (idx + 1) cfg dEnv (nm : revNames) (fn (inputTab @i @a nm))
 
   planFnScratchBytesGo idx pCfg dEnv fn =
     let nm = argName idx
@@ -492,6 +534,11 @@ instance (TensorScalar a, TensorFn r) => TensorFn (Expr a -> r) where
         argExpr = inputTab @IxUnit @a nm ! IxUnit
      in runTensorDejaFuGo (idx + 1) cfg nWorkers dEnv (bindHostInput @IxUnit nm (VS.singleton scalarVal) hIn) (fn argExpr)
 
+  runTensorCUDAGo idx bCfg cfg dEnv hIn fn scalarVal =
+    let nm = argName idx
+        argExpr = inputTab @IxUnit @a nm ! IxUnit
+     in runTensorCUDAGo (idx + 1) bCfg cfg dEnv (bindHostInput @IxUnit nm (VS.singleton scalarVal) hIn) (fn argExpr)
+
   runTensorCUDAIOGo idx cfg dEnv hIn fn scalarVal =
     let nm = argName idx
         argExpr = inputTab @IxUnit @a nm ! IxUnit
@@ -512,6 +559,11 @@ instance (TensorScalar a, TensorFn r) => TensorFn (Expr a -> r) where
         argExpr = inputTab @IxUnit @a nm ! IxUnit
         spec = (nm, SomeSIxSpec SIxUnit (Proxy @a))
      in showTensorFnCGo (idx + 1) cfg dEnv (spec : revSpecs) fnName (fn argExpr)
+
+  showTensorFnCUDAGo idx cfg dEnv revNames fn =
+    let nm = argName idx
+        argExpr = inputTab @IxUnit @a nm ! IxUnit
+     in showTensorFnCUDAGo (idx + 1) cfg dEnv (nm : revNames) (fn argExpr)
 
   planFnScratchBytesGo idx pCfg dEnv fn =
     let nm = argName idx
@@ -619,6 +671,9 @@ runTensorCWithTree bCfg cfg mTree dEnv = runTensorCGo 0 bCfg cfg mTree dEnv empt
 runTensorDejaFu :: (TensorFn f) => CompileConfig -> Int -> DimEnv -> f -> TensorDejaFuFn f
 runTensorDejaFu cfg nWorkers dEnv = runTensorDejaFuGo 0 cfg nWorkers dEnv emptyHostInputs
 
+runTensorCUDA :: (TensorFn f) => CBuildConfig -> CUDACompileConfig -> DimEnv -> f -> TensorHostFn IO f
+runTensorCUDA bCfg cfg dEnv = runTensorCUDAGo 0 bCfg cfg dEnv emptyHostInputs
+
 runTensorCUDAIO :: (TensorFn f) => CUDACompileConfig -> DimEnv -> f -> TensorHostFn IO f
 runTensorCUDAIO cfg dEnv = runTensorCUDAIOGo 0 cfg dEnv emptyHostInputs
 
@@ -645,6 +700,9 @@ runTensorCUDADejaFu cfg dEnv = runTensorCUDADejaFuGo 0 cfg dEnv emptyHostInputs
 
 showTensorFnC :: (TensorFn f) => CompileConfig -> DimEnv -> String -> f -> IO String
 showTensorFnC cfg dEnv = showTensorFnCGo 0 cfg dEnv []
+
+showTensorFnCUDA :: (TensorFn f) => CUDACompileConfig -> DimEnv -> f -> [String]
+showTensorFnCUDA cfg dEnv = showTensorFnCUDAGo 0 cfg dEnv []
 
 planFnScratchBytes :: (TensorFn f) => PlanConfig -> DimEnv -> f -> Int
 planFnScratchBytes pCfg dEnv = planFnScratchBytesGo 0 pCfg dEnv

@@ -660,6 +660,9 @@ instance (CmdRange m e) => CmdRange (ReaderT r m) (ReaderExp r e) where
   rangeM (ReaderExp l) (ReaderExp u) body =
     ReaderT $ \env ->
       rangeM l u (\i -> runReaderT (body (ReaderExp i)) env)
+  rangeHintM hint (ReaderExp l) (ReaderExp u) body =
+    ReaderT $ \env ->
+      rangeHintM hint l u (\i -> runReaderT (body (ReaderExp i)) env)
 
 instance (CmdCase m e) => CmdCase (ReaderT r m) (ReaderExp r e) where
   switchCase_ (ReaderExp tag) cases def =

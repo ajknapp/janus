@@ -69,6 +69,7 @@ data CBuildConfig = CBuildConfig
     _cBuildConfigCFlags :: [String],
     _cBuildConfigSharedCFlags :: [String],
     _cBuildConfigLDFlags :: [String],
+    _cBuildConfigNVCCFlags :: [String],
     _cBuildConfigTargetFeatures :: TargetFeatureMap
   }
   deriving (Eq, Ord, Show, Generic)
@@ -91,6 +92,7 @@ defaultCBuildConfig =
       _cBuildConfigCFlags = ["-O3", "-fPIC"],
       _cBuildConfigSharedCFlags = ["-flto"],
       _cBuildConfigLDFlags = ["-shared"],
+      _cBuildConfigNVCCFlags = [],
       _cBuildConfigTargetFeatures = DHM.empty
     }
 
@@ -105,8 +107,8 @@ data Query a where
   CacheDir :: FilePath -> Query (Maybe FilePath)
   CObjectFile :: FilePath -> JanusCC -> FilePath -> [String] -> Query (Maybe FilePath)
   CSharedLibrary :: FilePath -> JanusCC -> FilePath -> [FilePath] -> [String] -> [String] -> Query (Maybe FilePath)
-  CUPTXFile :: FilePath -> FilePath -> Int -> Int -> Query (Maybe FilePath)
-  CUBinFile :: FilePath -> FilePath -> [FilePath] -> Int -> Int -> Query (Maybe FilePath)
+  CUPTXFile :: FilePath -> FilePath -> Int -> Int -> [String] -> Query (Maybe FilePath)
+  CUBinFile :: FilePath -> FilePath -> [FilePath] -> Int -> Int -> [String] -> Query (Maybe FilePath)
 
 deriving instance Show (Query a)
 
@@ -122,12 +124,12 @@ instance Hashable (Query a) where
         hashWithSalt salt (hashWithSalt (hashWithSalt (hashWithSalt salt (dir </> fp)) cc) cflags + 1)
       CSharedLibrary dir cc sofile fps cflags ldflags ->
         hashWithSalt salt (hashWithSalt (hashWithSalt (hashWithSalt (hashWithSalt salt (dir : sofile : fps)) cc) cflags) ldflags + 2)
-      CUPTXFile dir ptxfile major minor ->
-        let h1 = hashWithSalt salt [dir, ptxfile]
+      CUPTXFile dir ptxfile major minor nvFlags ->
+        let h1 = hashWithSalt salt (dir : ptxfile : nvFlags)
             h2 = hashWithSalt salt (hashWithSalt h1 major)
         in hashWithSalt salt (hashWithSalt h2 minor)
-      CUBinFile dir cubinfile ptxfiles major minor ->
-        let h1 = hashWithSalt salt (dir:cubinfile:ptxfiles)
+      CUBinFile dir cubinfile ptxfiles major minor nvFlags ->
+        let h1 = hashWithSalt salt (dir : cubinfile : ptxfiles <> nvFlags)
             h2 = hashWithSalt salt (hashWithSalt h1 major)
         in hashWithSalt salt (hashWithSalt h2 minor)
 
@@ -192,11 +194,12 @@ janusRules key = do
                   ExitSuccess -> renameFile tmpPath sofilePath >> pure (Just sofilePath)
                   _exitFailure -> removePathForcibly tmpPath >> pure Nothing
 
-    CUPTXFile dir cufile major minor -> do
+    CUPTXFile dir cufile major minor nvFlags -> do
       Rock.fetch (CacheDir dir) >>= \case
         Just _ -> do
           let (root, _) = splitExtension cufile
-              ptxfile = root <> "_sm_" <> show major <> show minor <> ".ptx"
+              flagTag = if null nvFlags then "" else "_" <> unpack (B16.encode (SHA256.hash (Text.encodeUtf8 (Text.pack (unwords nvFlags)))))
+              ptxfile = root <> "_sm_" <> show major <> show minor <> flagTag <> ".ptx"
               ptxfilePath = dir </> ptxfile
           liftIO $ do
             ptxFileExists <- doesPathExist ptxfilePath
@@ -209,14 +212,14 @@ janusRules key = do
                   $ \(tmpPath, hndl) -> do
                     hClose hndl
                     let arch = "-arch=sm_" <> show major <> show minor
-                    p <- spawnProcess "nvcc" ["-O3", "-rdc=true", "--ptx", arch, "-o", tmpPath, dir </> cufile]
+                    p <- spawnProcess "nvcc" (["-O3", "-rdc=true", "--ptx", arch] <> nvFlags <> ["-o", tmpPath, dir </> cufile])
                     waitForProcess p >>= \case
                       ExitSuccess -> renameFile tmpPath ptxfilePath >> pure (Just ptxfilePath)
                       _exitFailure -> removePathForcibly tmpPath >> pure Nothing
         Nothing -> pure Nothing
 
-    CUBinFile dir cubinfile cufiles major minor -> do
-      ptxfiles <- fetchConcurrently (fmap (\cf -> CUPTXFile dir cf major minor) cufiles)
+    CUBinFile dir cubinfile cufiles major minor nvFlags -> do
+      ptxfiles <- fetchConcurrently (fmap (\cf -> CUPTXFile dir cf major minor nvFlags) cufiles)
       let success = all isJust ptxfiles
           cubinfilePath = dir </> cubinfile
       if not success then pure Nothing else liftIO $ do
@@ -366,16 +369,20 @@ acquireJanusCFunPtr :: FilePath -> [FilePath] -> String -> IO (ForeignPtr ())
 acquireJanusCFunPtr dir = acquireJanusCFunPtrWithFlags dir [] []
 
 acquireJanusCUmoduleWithFeatures :: CUDAFeatures -> CUdevice -> CUctx -> FilePath -> [FilePath] -> IO (Ptr CUmodule)
-acquireJanusCUmoduleWithFeatures reqFeatures dev _ctx dir cfiles = do
+acquireJanusCUmoduleWithFeatures reqFeatures dev ctx dir cfiles =
+  acquireJanusCUmoduleWithFlags reqFeatures [] dev ctx dir cfiles
+
+acquireJanusCUmoduleWithFlags :: CUDAFeatures -> [String] -> CUdevice -> CUctx -> FilePath -> [FilePath] -> IO (Ptr CUmodule)
+acquireJanusCUmoduleWithFlags reqFeatures nvFlags dev _ctx dir cfiles = do
   observed <- observeCUDAFeatures dev
   ensureCUDAAdmitted observed reqFeatures
   let major = cudaSMMajor reqFeatures
       minor = cudaSMMinor reqFeatures
   memoVar <- newIORef mempty
-  let hashPayload = foldMap Text.pack cfiles <> Text.pack ("|sm_" <> show major <> show minor)
+  let hashPayload = foldMap Text.pack cfiles <> Text.pack ("|sm_" <> show major <> show minor <> "|" <> unwords nvFlags)
       filesHash = B16.encode (SHA256.hash $ Text.encodeUtf8 hashPayload)
       cubinfile_ = unpack filesHash <> ".cubin"
-  result <- Rock.runTask (Rock.memoise memoVar janusRules) . Rock.fetch $ CUBinFile dir cubinfile_ cfiles major minor
+  result <- Rock.runTask (Rock.memoise memoVar janusRules) . Rock.fetch $ CUBinFile dir cubinfile_ cfiles major minor nvFlags
   case result of
     Just cubinfile -> do
       cubin <- BS.readFile cubinfile

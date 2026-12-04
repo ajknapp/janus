@@ -189,6 +189,13 @@ instance (JanusCTyped a) => M.CmdRefPtr JanusCUDAM JanusCUDA a where
     JanusCUDAM $ ReaderT $ \env ->
       M.withRefPtr r (\p -> runReaderT (getJanusCUDAM (f (JanusCUDA p))) env)
 
+instance M.CmdStackArray JanusCUDAM JanusCUDA where
+  withStackBytes nBytes f =
+    JanusCUDAM $ ReaderT $ \env ->
+      M.withStackBytes nBytes (\p -> runReaderT (getJanusCUDAM (f (JanusCUDA p))) env)
+
+instance M.CmdPrefetch JanusCUDAM JanusCUDA
+
 instance CmdCase JanusCUDAM JanusCUDA where
   switchCase_ tag cases def = JanusCUDAM $ lift $ switchCase_ (getJanusCUDA tag) (fmap (\(i, m) -> (i, runJanusCUDAM m)) cases) (runJanusCUDAM def)
 
@@ -232,6 +239,7 @@ instance (JanusCTyped a) => RefCell JanusCUDAM JanusCUDA (JanusCUDA a) where
 
 instance CmdRange JanusCUDAM JanusCUDA where
   rangeM l u f = JanusCUDAM $ lift $ rangeM (getJanusCUDA l) (getJanusCUDA u) (runJanusCUDAM . f . JanusCUDA)
+  rangeHintM hint l u f = JanusCUDAM $ lift $ rangeHintM hint (getJanusCUDA l) (getJanusCUDA u) (runJanusCUDAM . f . JanusCUDA)
 
 instance CmdWhile JanusCUDAM JanusCUDA where
   whileM i f = JanusCUDAM $ lift $ whileM (getJanusCUDA i) (runJanusCUDAM . f . JanusCUDARef)

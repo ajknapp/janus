@@ -47,6 +47,64 @@ emitX86Reduce combine (JanusC mv) = JanusC $ do
     emitStmt $ Exp (Just $ Assign acc JustAssign (combine acc (Index arr (signedIntConst i) noLoc)) noLoc) noLoc
   pure (RVal acc)
 
+-- Register-only SIMD shuffle-tree horizontal reduction for 128-bit and 256-bit
+-- Float/Double vectors (eliminates stack memcpy for hot reduction loops!).
+emitX86FloatShuffleReduce ::
+  forall n a.
+  (SIMDShape n a) =>
+  String -> -- "add", "min", or "max"
+  (Exp -> Exp -> Exp) ->
+  LinuxX86_64C (SIMDVector LinuxX86_64C n a) ->
+  LinuxX86_64C a
+emitX86FloatShuffleReduce opName fallbackComb v@(JanusC mv) = JanusC $ do
+  fs <- askX86Features
+  let b = simdBytes (Proxy @n) (Proxy @a)
+      tag = simdElemTag (Proxy @a)
+  case (tag, b) of
+    (JanusElemFloat, 16) -> do
+      addHeader "immintrin.h"
+      RVal ev0 <- mv
+      v128 <- emitLocalVal (namedCType "__m128") ev0
+      sh1 <- emitLocalVal (namedCType "__m128") (cCall "_mm_movehl_ps" [v128, v128])
+      v2 <- emitLocalVal (namedCType "__m128") (cCall ("_mm_" <> opName <> "_ps") [v128, sh1])
+      sh2 <- emitLocalVal (namedCType "__m128") (cCall "_mm_shuffle_ps" [v2, v2, cInt 1])
+      v1 <- emitLocalVal (namedCType "__m128") (cCall ("_mm_" <> opName <> "_ss") [v2, sh2])
+      res <- emitLocalVal (namedCType "float") (cCall "_mm_cvtss_f32" [v1])
+      pure (RVal res)
+    (JanusElemFloat, 32) | hasX86Feature fs X86_AVX -> do
+      addHeader "immintrin.h"
+      RVal ev0 <- mv
+      v256 <- emitLocalVal (namedCType "__m256") ev0
+      lo <- emitLocalVal (namedCType "__m128") (cCall "_mm256_castps256_ps128" [v256])
+      hi <- emitLocalVal (namedCType "__m128") (cCall "_mm256_extractf128_ps" [v256, cInt 1])
+      v128 <- emitLocalVal (namedCType "__m128") (cCall ("_mm_" <> opName <> "_ps") [lo, hi])
+      sh1 <- emitLocalVal (namedCType "__m128") (cCall "_mm_movehl_ps" [v128, v128])
+      v2 <- emitLocalVal (namedCType "__m128") (cCall ("_mm_" <> opName <> "_ps") [v128, sh1])
+      sh2 <- emitLocalVal (namedCType "__m128") (cCall "_mm_shuffle_ps" [v2, v2, cInt 1])
+      v1 <- emitLocalVal (namedCType "__m128") (cCall ("_mm_" <> opName <> "_ss") [v2, sh2])
+      res <- emitLocalVal (namedCType "float") (cCall "_mm_cvtss_f32" [v1])
+      pure (RVal res)
+    (JanusElemDouble, 16) -> do
+      addHeader "immintrin.h"
+      RVal ev0 <- mv
+      v128 <- emitLocalVal (namedCType "__m128d") ev0
+      hi <- emitLocalVal (namedCType "__m128d") (cCall "_mm_unpackhi_pd" [v128, v128])
+      v1 <- emitLocalVal (namedCType "__m128d") (cCall ("_mm_" <> opName <> "_sd") [v128, hi])
+      res <- emitLocalVal (namedCType "double") (cCall "_mm_cvtsd_f64" [v1])
+      pure (RVal res)
+    (JanusElemDouble, 32) | hasX86Feature fs X86_AVX -> do
+      addHeader "immintrin.h"
+      RVal ev0 <- mv
+      v256 <- emitLocalVal (namedCType "__m256d") ev0
+      lo <- emitLocalVal (namedCType "__m128d") (cCall "_mm256_castpd256_pd128" [v256])
+      hi <- emitLocalVal (namedCType "__m128d") (cCall "_mm256_extractf128_pd" [v256, cInt 1])
+      v128 <- emitLocalVal (namedCType "__m128d") (cCall ("_mm_" <> opName <> "_pd") [lo, hi])
+      sh <- emitLocalVal (namedCType "__m128d") (cCall "_mm_unpackhi_pd" [v128, v128])
+      v1 <- emitLocalVal (namedCType "__m128d") (cCall ("_mm_" <> opName <> "_sd") [v128, sh])
+      res <- emitLocalVal (namedCType "double") (cCall "_mm_cvtsd_f64" [v1])
+      pure (RVal res)
+    _ -> getJanusC (emitX86Reduce fallbackComb v)
+
 instance (SIMDShape n a, CPUSIMDElem a, JanusCTyped a) => ExpSIMDReduce LinuxX86_64C n a where
   vreduceAdd =
     let bits = simdElemBytes (Proxy @a) * 8
@@ -54,9 +112,9 @@ instance (SIMDShape n a, CPUSIMDElem a, JanusCTyped a) => ExpSIMDReduce LinuxX86
         comb x y
           | simdElemIsFloat (Proxy @a) = BinOp Add x y noLoc
           | otherwise = cCast (simdElemCTypeName (Proxy @a)) (BinOp Add (cCast uTy x) (cCast uTy y) noLoc)
-     in emitX86Reduce comb
-  vreduceMin = emitX86Reduce (\x y -> Cond (BinOp Lt x y noLoc) x y noLoc)
-  vreduceMax = emitX86Reduce (\x y -> Cond (BinOp Gt x y noLoc) x y noLoc)
+     in emitX86FloatShuffleReduce "add" comb
+  vreduceMin = emitX86FloatShuffleReduce "min" (\x y -> Cond (BinOp Lt x y noLoc) x y noLoc)
+  vreduceMax = emitX86FloatShuffleReduce "max" (\x y -> Cond (BinOp Gt x y noLoc) x y noLoc)
   vreduceAnd v = JanusC $ do
     addHeader "string.h"
     ty <- getJanusCType (Proxy @(SIMDVector LinuxX86_64C n a))

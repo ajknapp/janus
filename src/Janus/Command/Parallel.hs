@@ -33,6 +33,9 @@ module Janus.Command.Parallel
   ( -- * Worker Capability Bundle & Core Class
     CmdParWorker,
     CmdParallel (..),
+    partitionChunks,
+    emitArgobotsParallelFor,
+    runParallelDejaFuChunks,
 
     -- * Argobots Runtime Controls (Re-exported from @Janus.CBits.Argobots@)
     janusAbtInit,
@@ -171,6 +174,7 @@ type CmdParWorker m e =
   ( CmdJanus m e,
     CmdParallel m e,
     M.CmdStackArray m e,
+    M.CmdPrefetch m e,
     ExpPair e,
     ExpSpecialMath e Float,
     ExpSpecialMath e Double,
@@ -283,7 +287,18 @@ unpackCtxArgs pctxExp idx (LACons (_ :: JanusCT t a) rest) =
    in LACons (JanusCT (pure (RVal fld))) (unpackCtxArgs pctxExp (idx + 1) rest)
 
 instance CmdParallel (JanusCMT t) (JanusCT t) where
-  parallelForRangeM label (JanusCT mlo) (JanusCT mhi) (JanusCT mgrain) actualArgs body = do
+  parallelForRangeM label lo hi grain actualArgs body =
+    emitArgobotsParallelFor label lo hi grain actualArgs body
+
+emitArgobotsParallelFor ::
+  String ->
+  JanusCT t Int64 ->
+  JanusCT t Int64 ->
+  JanusCT t Int64 ->
+  LocalArgs (JanusCT t) ts ->
+  (JanusCT t Int32 -> JanusCT t Int64 -> JanusCT t Int64 -> LocalArgs (JanusCT t) ts -> JanusCMT t ()) ->
+  JanusCMT t ()
+emitArgobotsParallelFor label (JanusCT mlo) (JanusCT mhi) (JanusCT mgrain) actualArgs body = do
     RVal loExp <- liftJanusCM mlo
     RVal hiExp <- liftJanusCM mhi
     RVal grainExp <- liftJanusCM mgrain
@@ -655,8 +670,20 @@ instance M.CmdStackArray ParallelDejaFuM ParallelDejaFu where
     M.free p
     pure r
 
+instance M.CmdPrefetch ParallelDejaFuM ParallelDejaFu
+
 instance CmdParallel ParallelDejaFuM ParallelDejaFu where
-  parallelForRangeM _ (ParallelDejaFu lo) (ParallelDejaFu hi) (ParallelDejaFu minGrain) args body = do
+  parallelForRangeM _ lo hi minGrain args body =
+    runParallelDejaFuChunks lo hi minGrain args body
+
+runParallelDejaFuChunks ::
+  ParallelDejaFu Int64 ->
+  ParallelDejaFu Int64 ->
+  ParallelDejaFu Int64 ->
+  LocalArgs ParallelDejaFu ts ->
+  (ParallelDejaFu Int32 -> ParallelDejaFu Int64 -> ParallelDejaFu Int64 -> LocalArgs ParallelDejaFu ts -> ParallelDejaFuM ()) ->
+  ParallelDejaFuM ()
+runParallelDejaFuChunks (ParallelDejaFu lo) (ParallelDejaFu hi) (ParallelDejaFu minGrain) args body = do
     env <- ask
     let chunks = partitionChunks (_pdfNumWorkers env) lo hi minGrain
     case chunks of

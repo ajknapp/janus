@@ -67,6 +67,7 @@ import Janus.Command.Memory
   )
 import Janus.Command.Parallel (CmdParWorker)
 import Janus.Command.Range (CmdRange (..))
+import Janus.Command.Ref (CmdRef (..))
 import Janus.Constraints (withJanusType)
 import Janus.Expression.Cast (ExpPtrCast (..))
 import Janus.Tensor.Algebra (TensorScalar (..))
@@ -512,20 +513,26 @@ iterateStepPtrs cfg dEnv stepFn nSteps ctxPtr initPtr finalPtr diagsPtr =
           stE = fromIntegral (fromIntegral stSize :: Int64) :: e Int64
           diagE = fromIntegral (fromIntegral diagSize :: Int64) :: e Int64
           elemBytes = sizeOf (Proxy @a)
-          stBytes = fromIntegral (max 1 stSize) * elemBytes
-          outBytes = fromIntegral (max 1 (stSize + diagSize)) * elemBytes
+          bufBytes = fromIntegral (max 1 (stSize + diagSize)) * elemBytes
           simdAlign = 64 :: e Int64
           !compiledStep = compileTensorPtrs cfg dEnv stepFn
-      curVoid <- alignedMalloc stBytes simdAlign
-      outVoid <- alignedMalloc outBytes simdAlign
-      let curPtr = fromVoidPtr curVoid :: e (Ptr a)
-          outPtr = fromVoidPtr outVoid :: e (Ptr a)
-      rangeM 0 stE $ \k -> peekElemOff initPtr k >>= \v -> pokeElemOff curPtr v k
+      bufAVoid <- alignedMalloc bufBytes simdAlign
+      bufBVoid <- alignedMalloc bufBytes simdAlign
+      let bufAPtr = fromVoidPtr bufAVoid :: e (Ptr a)
+          bufBPtr = fromVoidPtr bufBVoid :: e (Ptr a)
+      rangeM 0 stE $ \k -> peekElemOff initPtr k >>= \v -> pokeElemOff bufAPtr v k
+      curRef <- newRef bufAPtr
+      nxtRef <- newRef bufBPtr
       rangeM 0 nSteps $ \t -> do
-        compiledStep t ctxPtr curPtr outPtr
-        rangeM 0 stE $ \k -> peekElemOff outPtr k >>= \v -> pokeElemOff curPtr v k
+        curPtr <- readRef curRef
+        nxtPtr <- readRef nxtRef
+        compiledStep t ctxPtr curPtr nxtPtr
         let rowBase = t * diagE
-        rangeM 0 diagE $ \k -> peekElemOff outPtr (stE + k) >>= \v -> pokeElemOff diagsPtr v (rowBase + k)
-      rangeM 0 stE $ \k -> peekElemOff curPtr k >>= \v -> pokeElemOff finalPtr v k
-      free curVoid
-      free outVoid
+        rangeM 0 diagE $ \k -> peekElemOff nxtPtr (stE + k) >>= \v -> pokeElemOff diagsPtr v (rowBase + k)
+        -- O(1) pointer ping-pong swap (eliminates O(stSize) state copy per iteration!)
+        writeRef curRef nxtPtr
+        writeRef nxtRef curPtr
+      finPtr <- readRef curRef
+      rangeM 0 stE $ \k -> peekElemOff finPtr k >>= \v -> pokeElemOff finalPtr v k
+      free bufAVoid
+      free bufBVoid
