@@ -34,6 +34,7 @@ import Data.ByteString.Char8 (unpack)
 import Data.Char (isAlphaNum)
 import Data.Coerce
 import Data.Complex
+import Data.Data (Data, gmapQ)
 import qualified Data.Dependent.HashMap as DHM
 import Data.Int
 import qualified Data.Kind as K
@@ -246,6 +247,149 @@ dedupTypedefs = go Set.empty
       | Set.member (jcTypedefName td) seen = go seen rest
       | otherwise = td : go (Set.insert (jcTypedefName td) seen) rest
 
+-- | Collect all referenced C variable identifiers in an AST fragment
+-- (including identifiers appearing inside escaped raw C/CUDA strings).
+collectUsedCIds :: (Data a) => a -> Set.Set String
+collectUsedCIds x =
+  let self =
+        case cast x :: Maybe Exp of
+          Just (Var (Id nm _) _) -> Set.singleton nm
+          Just (EscExp raw _) -> tokenizeCIds raw
+          _ ->
+            case cast x :: Maybe Stm of
+              Just (EscStm raw _) -> tokenizeCIds raw
+              _ -> Set.empty
+   in Set.unions (self : gmapQ collectUsedCIds x)
+  where
+    tokenizeCIds :: String -> Set.Set String
+    tokenizeCIds = go Set.empty
+      where
+        isIdChar c = isAlphaNum c || c == '_'
+        go acc [] = acc
+        go acc s =
+          let rest = dropWhile (not . isIdChar) s
+              (tok, remS) = span isIdChar rest
+           in if null tok then acc else go (Set.insert tok acc) remS
+
+-- | Conservatively determine whether an expression is free of observable side
+-- effects (so an unused local variable initialized to it may be dropped).
+cExpIsPure :: Exp -> Bool
+cExpIsPure = \case
+  Var {} -> True
+  C.Const {} -> True
+  BinOp _ a b _ -> cExpIsPure a && cExpIsPure b
+  UnOp uop a _ ->
+    case uop of
+      Lnot -> cExpIsPure a
+      Not -> cExpIsPure a
+      Positive -> cExpIsPure a
+      Negate -> cExpIsPure a
+      AddrOf -> cExpIsPure a
+      Deref -> False
+  SizeofExp {} -> True
+  SizeofType {} -> True
+  Cast _ a _ -> cExpIsPure a
+  Cond c t f _ -> cExpIsPure c && cExpIsPure t && cExpIsPure f
+  Member a _ _ -> cExpIsPure a
+  PtrMember a _ _ -> cExpIsPure a
+  Index a b _ -> cExpIsPure a && cExpIsPure b
+  _ -> False
+
+-- | Check whether a 'DeclSpec' describes a plain automatic local variable
+-- (no @static@, @extern@, @typedef@, @volatile@, or CUDA @__shared__@).
+declSpecIsAutoLocal :: DeclSpec -> Bool
+declSpecIsAutoLocal (DeclSpec storage tquals _ _) =
+  null storage
+    && all
+      ( \case
+          Tconst {} -> True
+          Trestrict {} -> True
+          T__restrict {} -> True
+          TCUDArestrict {} -> True
+          _ -> False
+      )
+      tquals
+declSpecIsAutoLocal _ = False
+
+-- | Eliminate unused local variable declarations (dropping pure initializers
+-- and rewriting side-effecting initializers like @atomicAdd@ to @(void)(rhs);@)
+-- and silence unused function parameters with @(void)param;@ so generated C
+-- and CUDA code compiles cleanly under @-Wall -Wextra -Wpointer-arith@ and @nvcc@.
+cleanupFuncBlock :: Params -> [BlockItem] -> [BlockItem]
+cleanupFuncBlock (Params ps _ _) items0 =
+  let cleaned = iteratePrune (8 :: Int) items0
+      usedFinal = collectUsedCIds cleaned
+      unusedParamStms =
+        [ BlockStm (Exp (Just (Cast voidTy (Var (Id pnm noLoc) noLoc) noLoc)) noLoc)
+          | Param (Just (Id pnm _)) _ _ _ <- ps,
+            not (Set.member pnm usedFinal)
+        ]
+   in unusedParamStms <> cleaned
+  where
+    voidTy = Type (DeclSpec [] [] (Tvoid noLoc) noLoc) (DeclRoot noLoc) noLoc
+
+    iteratePrune :: Int -> [BlockItem] -> [BlockItem]
+    iteratePrune 0 xs = xs
+    iteratePrune n xs =
+      let used = collectUsedCIds xs
+          (xs', changed) = pruneItems used xs
+       in if changed then iteratePrune (n - 1) xs' else xs'
+
+    pruneItems :: Set.Set String -> [BlockItem] -> ([BlockItem], Bool)
+    pruneItems _ [] = ([], False)
+    pruneItems used (it : rest) =
+      let (rest', cRest) = pruneItems used rest
+       in case it of
+            BlockDecl (InitGroup spec [] [Init (Id nm _) _ Nothing (Just (ExpInitializer rhs _)) [] _] _)
+              | declSpecIsAutoLocal spec && not (Set.member nm used) ->
+                  if cExpIsPure rhs
+                    then (rest', True)
+                    else (BlockStm (Exp (Just (Cast voidTy rhs noLoc)) noLoc) : rest', True)
+            BlockStm stm ->
+              let (stm', cStm) = pruneStm used stm
+               in (BlockStm stm' : rest', cStm || cRest)
+            _ -> (it : rest', cRest)
+
+    pruneStm :: Set.Set String -> Stm -> (Stm, Bool)
+    pruneStm used = \case
+      Block bs loc ->
+        let (bs', c) = pruneItems used bs
+         in (Block bs' loc, c)
+      If cond tStm mFStm loc ->
+        let (t', ct) = pruneStm used tStm
+            (mf', cf) = case mFStm of
+              Just fStm -> let (f', c) = pruneStm used fStm in (Just f', c)
+              Nothing -> (Nothing, False)
+         in (If cond t' mf' loc, ct || cf)
+      While cond body loc ->
+        let (body', c) = pruneStm used body
+         in (While cond body' loc, c)
+      DoWhile body cond loc ->
+        let (body', c) = pruneStm used body
+         in (DoWhile body' cond loc, c)
+      For ini cond step body loc ->
+        let (body', c) = pruneStm used body
+         in (For ini cond step body' loc, c)
+      Switch cond body loc ->
+        let (body', c) = pruneStm used body
+         in (Switch cond body' loc, c)
+      Label lid attrs body loc ->
+        let (body', c) = pruneStm used body
+         in (Label lid attrs body' loc, c)
+      Case e body loc ->
+        let (body', c) = pruneStm used body
+         in (Case e body' loc, c)
+      CaseRange e1 e2 body loc ->
+        let (body', c) = pruneStm used body
+         in (CaseRange e1 e2 body' loc, c)
+      C.Default body loc ->
+        let (body', c) = pruneStm used body
+         in (C.Default body' loc, c)
+      Comment s body loc ->
+        let (body', c) = pruneStm used body
+         in (Comment s body' loc, c)
+      other -> (other, False)
+
 renderJCFunc :: JCFunc -> String
 renderJCFunc (JCFunc fname headerSet typedefList _ funcSet (Just (JCType spec dec)) params block e _) =
   let headers = foldMap (\h -> "#include <" <> h <> ">\n") headerSet
@@ -272,7 +416,8 @@ renderJCFunc (JCFunc fname headerSet typedefList _ funcSet (Just (JCType spec de
       block' = case e of
         Just _ -> appendBlock block [BlockStm $ Return e noLoc]
         Nothing -> block
-      body = pretty 120 $ ppr $ Func spec (Id fname noLoc) dec params (appEndo block' []) noLoc
+      itemsClean = cleanupFuncBlock params (appEndo block' [])
+      body = pretty 120 $ ppr $ Func spec (Id fname noLoc) dec params itemsClean noLoc
       externCBegin = "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n"
       externCEnd = "\n\n#ifdef __cplusplus\n}\n#endif\n"
    in headers <> ['\n' | not (null headers)] <> externCBegin <> typedefs <> ['\n' | not (null typedefs)] <> protos <> ['\n' | not (null protos)] <> body <> externCEnd
@@ -327,7 +472,8 @@ renderJCProgram entryName funcs =
             block' = case e of
               Just _ -> appendBlock block [BlockStm $ Return e noLoc]
               Nothing -> block
-         in pretty 120 $ ppr $ Func spec' (Id fname noLoc) dec params (appEndo block' []) noLoc
+            itemsClean = cleanupFuncBlock params (appEndo block' [])
+         in pretty 120 $ ppr $ Func spec' (Id fname noLoc) dec params itemsClean noLoc
       renderBody _ = error "renderJCProgram: function has no type specified!"
       bodies = intercalate "\n\n" (map renderBody orderedFuncs)
       externCBegin = "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n"

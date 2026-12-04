@@ -149,7 +149,7 @@ defaultCPUILPConfig =
       ilpHardwareProfile = HWProfileCPU defaultCPUProfile,
       ilpPrecisionPolicy = PrecisionRelaxedAssoc,
       ilpTimeLimitMs = 500,
-      ilpMipRelGap = 5.0e-2,
+      ilpMipRelGap = 1.0e-4,
       ilpThreads = 1,
       ilpRecognizeContractions = True,
       ilpEnableHorizontalFusion = True,
@@ -453,7 +453,7 @@ classicPlanToClusterPlan dEnv sp =
             Just tr -> [ClusterContract cid dig 100000 True sr spec tr nEl eB 100001 IM.empty [] exB]
             Nothing -> error "classicPlanToClusterPlan: missing ContractionTree"
         NKernelPrim _ spec args ->
-          [ClusterKernelPrim cid dig spec args nEl eB]
+          [ClusterKernelPrim cid dig spec args nEl eB 0]
 
 -- | Compute the exact peak scratchpad size in bytes required under HiGHS ILP
 -- optimization (matching 'planScratchBytes' for 'OptClassic').

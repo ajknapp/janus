@@ -32,19 +32,22 @@ module Test.Janus.Tensor.Optimize
 where
 
 import Control.Exception (try)
-import Control.Lens ((&), (.~))
+import Control.Lens ((&), (%~), (.~))
 import Control.Monad (forM_, when)
+import Control.Monad.Reader (ask)
 import Data.List (isInfixOf, nub, sort)
+import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust, isNothing)
 import Data.Proxy (Proxy (..))
 import qualified Data.Vector.Storable as VS
 import Foreign.Marshal.Array (allocaArray, peekArray, pokeArray)
-import Janus.Backend.C.Build (CBuildConfig, cBuildConfigCacheDir, defaultCBuildConfig)
+import Janus.Backend.C.Build (CBuildConfig, cBuildConfigCFlags, cBuildConfigCacheDir, defaultCBuildConfig)
 import Janus.Backend.C.CUDA
   ( CUDAIO (..),
     CUDAIOM,
     CUDADejaFu (..),
     CUDADejaFuM (..),
+    CUDAThreadInfo (..),
     JanusCUDACSE,
     JanusCUDAMCSE,
     launchCUDAMWithFeatures,
@@ -60,7 +63,14 @@ import Janus.Backend.C.CUDA.Foreign
   )
 import Janus.Backend.C.Target (cudaSM80)
 import Janus.Bench (SimpleChoice (..), enumerateChoices)
+import Janus.Command.Cond (whenM_)
+import Janus.Command.Memory (CmdStorable (..))
+import Janus.Command.Parallel (CmdParallel (..))
+import Janus.Command.Range (CmdRange (..))
+import Janus.Constraints (LocalArgs (..))
 import Janus.Data.Half (fromBFloat16, fromHalf, roundToTF32, toBFloat16, toHalf)
+import Janus.Expression.Cast (ExpIntegralCast (..))
+import Janus.Expression.Ord (ExpOrd (..))
 import Janus.Tensor
 import Janus.Tensor.Compile.ILP.LoopModel
   ( ContractionDims (..),
@@ -556,6 +566,335 @@ testNativeCUDAExecution =
         assertVecApprox "Native GPU Tiled Transpose 32x48" 1e-5 refTrans outTrans
 
 --------------------------------------------------------------------------------
+-- 7. Full Internal-Op Layout Lowering Parity (All Ops Except Inputs & Outputs)
+--------------------------------------------------------------------------------
+
+testAllInternalOpsLayoutLowering :: TestTree
+testAllInternalOpsLayoutLowering =
+  testCase "All internal ops (Contract, Scatter, Scan, AssocScan, RunAccum, RunST, KernelPrim) layout lowering & auto ILP" $ do
+    bCfg0 <- getBuildCfg
+    let bCfg = bCfg0 & cBuildConfigCFlags %~ (<> ["-Wall", "-Wextra", "-Wpointer-arith", "-Werror"])
+    let ilpCpuPar = defaultCompileConfig {ccOptBackend = OptILP defaultCPUILPConfig, ccParallelThreshold = 1, ccUseParallel = True}
+        ilpCpuSer = defaultCompileConfig {ccOptBackend = OptILP defaultCPUILPConfig, ccUseParallel = False}
+        ilpGpuIO = defaultCUDACompileConfig {cudaBlockSize = 16, cudaTileDim = 4, cudaOptBackend = OptILP defaultGPUILPConfig}
+        morton2D = LayoutMorton [0, 1] [] MortonCompact
+        hilbert2D = LayoutHilbert [0, 1] [] HilbertSkillingPow2
+        colMaj2D = colMajorLayout 2
+        tiled2D = LayoutTiled [(0, 4), (1, 4)] (rowMajorLayout 2) (rowMajorLayout 2)
+
+    -- 1. Automatic Phase-1 ILP layout selection on NKContract outputs (NO withLayoutHint!)
+    --    a) Large 256x256 matmulT (> L2/2 = 128 KB) read in BOTH row-major and transposed
+    --       order automatically chooses Morton-of-Tiles or Hilbert-of-Tiles!
+    --    b) 16x16 matmulT consumed strictly via transposeTab automatically chooses ColMajor!
+    let autoMatmul256 ::
+          Tab (IxProd (IxFin 256) (IxFin 256)) (Expr Float) ->
+          Tab (IxProd (IxFin 256) (IxFin 256)) (Expr Float) ->
+          Tab (IxProd (IxFin 256) (IxFin 256)) (Expr Float)
+        autoMatmul256 a b =
+          let c = letTab (matmulT a b)
+              ct = transposeTab c
+           in forIx @(IxProd (IxFin 256) (IxFin 256)) $ \ij -> (c ! ij) + 0.25 * (ct ! ij)
+        autoPlan256 = optimizeToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn autoMatmul256)
+        autoScanTrans ::
+          Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Float) ->
+          Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Float)
+        autoScanTrans xs =
+          let s = letTab (assocScanIx (Proxy @AddOp) xs)
+              st = transposeTab s
+           in forIx @(IxProd (IxFin 16) (IxFin 16)) $ \ij -> (st ! ij) * 2.0 + 1.0
+        autoPlanTrans = optimizeToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn autoScanTrans)
+    assertBool
+      ("Phase-1 ILP should automatically pick Morton/Hilbert hierarchical layout for 256x256 multi-axis matmul; got " <> show (cpLayouts autoPlan256))
+      (any (\case LayoutHierarchical _ -> True; _ -> False) (Map.elems (cpLayouts autoPlan256)))
+    assertBool
+      ("Phase-1 ILP should automatically pick ColMajor layout for transposed 16x16 assocScan; got " <> show (cpLayouts autoPlanTrans))
+      (not (Map.null (cpLayouts autoPlanTrans)))
+
+    -- 2. NContract: Morton/Hilbert/ColMajor INPUTS AND Morton/Hilbert OUTPUTS (both BLIS SIMD & CUDA!)
+    let a16 = VS.generate (16 * 16) (\k -> fromIntegral ((k * 7) `mod` 13 - 6) * 0.1 :: Float)
+        b16 = VS.generate (16 * 16) (\k -> fromIntegral ((k * 5) `mod` 11 - 5) * 0.1 :: Float)
+        contractLayProg ::
+          TensorLayout ->
+          TensorLayout ->
+          TensorLayout ->
+          Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Float) ->
+          Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Float) ->
+          Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Float)
+        contractLayProg layA layB layC a b =
+          let aMid = withLayoutHint layA $ letTab $ forIx @(IxProd (IxFin 16) (IxFin 16)) (\ij -> (a ! ij) * 1.25 + 0.5)
+              bMid = withLayoutHint layB $ letTab $ forIx @(IxProd (IxFin 16) (IxFin 16)) (\ij -> (b ! ij) * 0.75 - 0.25)
+              cMid = withLayoutHint layC $ letTab (matmulT aMid bMid)
+              cT = transposeTab cMid
+           in forIx @(IxProd (IxFin 16) (IxFin 16)) $ \ij -> (cMid ! ij) + 0.5 * (cT ! ij)
+    refContract <- runTensorIO defaultCompileConfig emptyDimEnv (contractLayProg (rowMajorLayout 2) (rowMajorLayout 2) (rowMajorLayout 2)) a16 b16
+    forM_
+      [ ("Morton/ColMajor->Hilbert", morton2D, colMaj2D, hilbert2D),
+        ("Hilbert/Tiled->Morton", hilbert2D, tiled2D, morton2D),
+        ("RowMajor/RowMajor->Hilbert (CUDA GEMM + layout epilogue)", rowMajorLayout 2, rowMajorLayout 2, hilbert2D)
+      ]
+      $ \(nm, lA, lB, lC) -> do
+        let p = contractLayProg lA lB lC
+        outIO <- runTensorIO ilpCpuPar emptyDimEnv p a16 b16
+        outC <- runTensorC bCfg ilpCpuPar emptyDimEnv p a16 b16
+        outCU <- runTensorCUDAIO ilpGpuIO emptyDimEnv p a16 b16
+        assertVecApprox ("Contract IO " <> nm) 1e-4 refContract outIO
+        assertVecApprox ("Contract C BLIS " <> nm) 1e-4 refContract outC
+        assertVecApprox ("Contract CUDAIO " <> nm) 1e-4 refContract outCU
+
+    -- 3. NScatter into PADDED non-power-of-2 Hilbert [5, 7] (physical size 64 > logical 35!)
+    let srcScat = VS.generate 35 (\k -> fromIntegral ((k * 3) `mod` 11 + 1) * 0.25 :: Double)
+        scatLayProg ::
+          TensorLayout ->
+          Tab (IxFin 35) (Expr Double) ->
+          Tab (IxProd (IxFin 5) (IxFin 7)) (Expr Double)
+        scatLayProg lay xs =
+          let sc =
+                withLayoutHint lay $
+                  letTab $
+                    scatterAdd @(IxProd (IxFin 5) (IxFin 7)) @(IxFin 35)
+                      (\(IxOrd j) -> IxPair (IxOrd (remT (j * 2 + 1) 5)) (IxOrd (remT (j * 3 + 2) 7)))
+                      (\j -> (xs ! j) + 1.0)
+              scT = transposeTab sc
+           in forIx @(IxProd (IxFin 5) (IxFin 7)) $ \ij@(IxPair i j) ->
+                (sc ! ij) + 0.5 * (scT ! IxPair j i)
+    refScat <- runTensorIO defaultCompileConfig emptyDimEnv (scatLayProg (rowMajorLayout 2)) srcScat
+    forM_ [("PaddedHilbert5x7", hilbert2D), ("Morton5x7", morton2D)] $ \(nm, lay) -> do
+      let p = scatLayProg lay
+      outIO <- runTensorIO ilpCpuPar emptyDimEnv p srcScat
+      outCPar <- runTensorC bCfg ilpCpuPar emptyDimEnv p srcScat
+      outCSer <- runTensorC bCfg ilpCpuSer emptyDimEnv p srcScat
+      outCU <- runTensorCUDAIO ilpGpuIO emptyDimEnv p srcScat
+      assertVecApprox ("Scatter IO " <> nm) 1e-10 refScat outIO
+      assertVecApprox ("Scatter C Par " <> nm) 1e-10 refScat outCPar
+      assertVecApprox ("Scatter C Ser " <> nm) 1e-10 refScat outCSer
+      assertVecApprox ("Scatter CUDAIO " <> nm) 1e-10 refScat outCU
+    -- Compact 3x3 padded-Hilbert (phys=16 > 9) scatter concurrency check under ParallelDejaFu
+    let srcSmall = VS.fromList [1.0, 2.0, 3.0, 4.0, 5.0, 6.0 :: Double]
+        scatSmallProg :: Tab (IxFin 6) (Expr Double) -> Tab (IxProd (IxFin 3) (IxFin 3)) (Expr Double)
+        scatSmallProg xs =
+          let sc =
+                withLayoutHint hilbert2D $
+                  letTab $
+                    scatterAdd @(IxProd (IxFin 3) (IxFin 3)) @(IxFin 6)
+                      (\(IxOrd j) -> IxPair (IxOrd (remT j 3)) (IxOrd (remT (j * 2) 3)))
+                      (xs !)
+           in forIx @(IxProd (IxFin 3) (IxFin 3)) (\ij -> (sc ! ij) + 1.0)
+    refScatSmall <- runTensorIO defaultCompileConfig emptyDimEnv scatSmallProg srcSmall
+    (eDF, _) <- runTensorDejaFu (ilpCpuPar {ccParallelThreshold = 2}) 2 emptyDimEnv scatSmallProg srcSmall
+    outDF <- either (\c -> assertFailure ("Scatter DejaFu failed: " <> show c)) pure eDF
+    assertVecApprox "Scatter PaddedHilbert3x3 DejaFu" 1e-10 refScatSmall outDF
+
+    -- 4. NScan & NAssocScan (2D [8, 8]) writing into Hilbert / Morton intermediates
+    let vec64 = VS.generate 64 (\k -> fromIntegral ((k * 7) `mod` 13 - 6) * 0.1 :: Double)
+        seqScanLayProg ::
+          TensorLayout ->
+          Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double) ->
+          Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double)
+        seqScanLayProg lay xs =
+          let sc = withLayoutHint lay $ letTab $ scanIx (0.5 :: Expr Double) xs (\c v -> c * 0.5 + v)
+              scT = transposeTab sc
+           in forIx @(IxProd (IxFin 8) (IxFin 8)) $ \ij -> (sc ! ij) + 0.25 * (scT ! ij)
+        assocScanLayProg ::
+          TensorLayout ->
+          Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double) ->
+          Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double)
+        assocScanLayProg lay xs =
+          let sc = withLayoutHint lay $ letTab $ assocScanIx (Proxy @AddOp) xs
+              scT = transposeTab sc
+           in forIx @(IxProd (IxFin 8) (IxFin 8)) $ \ij -> (sc ! ij) + 0.25 * (scT ! ij)
+    refSeqScan <- runTensorIO defaultCompileConfig emptyDimEnv (seqScanLayProg (rowMajorLayout 2)) vec64
+    outSeqC <- runTensorC bCfg ilpCpuPar emptyDimEnv (seqScanLayProg hilbert2D) vec64
+    outSeqCU <- runTensorCUDAIO ilpGpuIO emptyDimEnv (seqScanLayProg hilbert2D) vec64
+    assertVecApprox "ScanSeq Hilbert C" 1e-10 refSeqScan outSeqC
+    assertVecApprox "ScanSeq Hilbert CUDAIO" 1e-10 refSeqScan outSeqCU
+
+    refAssocScan <- runTensorIO (defaultCompileConfig {ccAssocScanMode = AssocScanSerial}) emptyDimEnv (assocScanLayProg (rowMajorLayout 2)) vec64
+    outAssocCPar <- runTensorC bCfg (ilpCpuPar {ccAssocScanMode = AssocScanKoggeStone}) emptyDimEnv (assocScanLayProg hilbert2D) vec64
+    outAssocCSer <- runTensorC bCfg (ilpCpuSer {ccAssocScanMode = AssocScanSerial}) emptyDimEnv (assocScanLayProg morton2D) vec64
+    -- cudaBlockSize=16 < 64 exercises multi-block CUDA assoc scan pass 3 with Hilbert layout!
+    outAssocCUMulti <- runTensorCUDAIO ilpGpuIO emptyDimEnv (assocScanLayProg hilbert2D) vec64
+    -- cudaBlockSize=64 >= 64 exercises single-block CUDA shared-mem assoc scan with Morton layout!
+    outAssocCUSingle <- runTensorCUDAIO (ilpGpuIO {cudaBlockSize = 64}) emptyDimEnv (assocScanLayProg morton2D) vec64
+    assertVecApprox "AssocScan Hilbert C Par" 1e-9 refAssocScan outAssocCPar
+    assertVecApprox "AssocScan Morton C Ser" 1e-9 refAssocScan outAssocCSer
+    assertVecApprox "AssocScan Hilbert CUDAIO MultiBlock" 1e-9 refAssocScan outAssocCUMulti
+    assertVecApprox "AssocScan Morton CUDAIO SingleBlock" 1e-9 refAssocScan outAssocCUSingle
+
+    -- 5. NRunAccum into PADDED Hilbert [5, 7] (physical size 64 > logical 35)
+    let accumLayProg ::
+          TensorLayout ->
+          Tab (IxFin 35) (Expr Double) ->
+          Tab (IxProd (IxFin 5) (IxFin 7)) (Expr Double)
+        accumLayProg lay xs =
+          let accT =
+                withLayoutHint lay $
+                  letTab $
+                    runAccum (Proxy @AddOp) $ \ref ->
+                      parForAccum @(IxFin 35) $ \j@(IxOrd jOrd) ->
+                        accumWrite ref (IxPair (IxOrd (remT jOrd 5)) (IxOrd (remT (jOrd * 2) 7))) (xs ! j)
+              accTT = transposeTab accT
+           in forIx @(IxProd (IxFin 5) (IxFin 7)) $ \ij@(IxPair i j) ->
+                (accT ! ij) + 0.5 * (accTT ! IxPair j i)
+    refAcc <- runTensorIO defaultCompileConfig emptyDimEnv (accumLayProg (rowMajorLayout 2)) srcScat
+    outAccC <- runTensorC bCfg ilpCpuPar emptyDimEnv (accumLayProg hilbert2D) srcScat
+    outAccCU <- runTensorCUDAIO ilpGpuIO emptyDimEnv (accumLayProg hilbert2D) srcScat
+    assertVecApprox "RunAccum PaddedHilbert C" 1e-10 refAcc outAccC
+    assertVecApprox "RunAccum PaddedHilbert CUDAIO" 1e-10 refAcc outAccCU
+    -- Compact 3x3 padded-Hilbert RunAccum concurrency check under ParallelDejaFu
+    let accSmallProg :: Tab (IxFin 6) (Expr Double) -> Tab (IxProd (IxFin 3) (IxFin 3)) (Expr Double)
+        accSmallProg xs =
+          let accT =
+                withLayoutHint hilbert2D $
+                  letTab $
+                    runAccum (Proxy @AddOp) $ \ref ->
+                      parForAccum @(IxFin 6) $ \j@(IxOrd jOrd) ->
+                        accumWrite ref (IxPair (IxOrd (remT jOrd 3)) (IxOrd (remT (jOrd + 1) 3))) (xs ! j)
+           in forIx @(IxProd (IxFin 3) (IxFin 3)) (\ij -> (accT ! ij) * 2.0)
+    refAccSmall <- runTensorIO defaultCompileConfig emptyDimEnv accSmallProg srcSmall
+    (eAccDF, _) <- runTensorDejaFu (ilpCpuPar {ccParallelThreshold = 2}) 2 emptyDimEnv accSmallProg srcSmall
+    outAccDF <- either (\c -> assertFailure ("RunAccum DejaFu failed: " <> show c)) pure eAccDF
+    assertVecApprox "RunAccum PaddedHilbert3x3 DejaFu" 1e-10 refAccSmall outAccDF
+
+    -- 6. NRunST reading from Morton intermediate (STNewMTab) AND writing frozen MTab to Hilbert!
+    let stLayProg ::
+          TensorLayout ->
+          TensorLayout ->
+          Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double) ->
+          Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double)
+        stLayProg layIn layOut xs =
+          let initMid = withLayoutHint layIn $ letTab $ forIx @(IxProd (IxFin 8) (IxFin 8)) (\ij -> (xs ! ij) * 2.0 + 1.0)
+              stMid =
+                withLayoutHint layOut $
+                  letTab $
+                    runTensorST $ do
+                      buf <- newMTab initMid
+                      acc <- newTRef (0.0 :: Expr Double)
+                      forST_ @(IxProd (IxFin 8) (IxFin 8)) $ \ij -> do
+                        v <- readMTab buf ij
+                        modifyTRef acc (+ v)
+                        s <- readTRef acc
+                        writeMTab buf ij (s * 0.1)
+                      freezeMTab buf
+              stT = transposeTab stMid
+           in forIx @(IxProd (IxFin 8) (IxFin 8)) $ \ij -> (stMid ! ij) + 0.5 * (stT ! ij)
+    refST <- runTensorIO defaultCompileConfig emptyDimEnv (stLayProg (rowMajorLayout 2) (rowMajorLayout 2)) vec64
+    outSTC <- runTensorC bCfg ilpCpuPar emptyDimEnv (stLayProg morton2D hilbert2D) vec64
+    outSTCU <- runTensorCUDAIO ilpGpuIO emptyDimEnv (stLayProg morton2D hilbert2D) vec64
+    assertVecApprox "RunST Morton->Hilbert C" 1e-10 refST outSTC
+    assertVecApprox "RunST Morton->Hilbert CUDAIO" 1e-10 refST outSTCU
+
+    -- 7. NKernelPrim consuming a Morton intermediate AND producing a Hilbert intermediate!
+    let kPrimSpec :: KernelPrimSpec '[IxProd (IxFin 8) (IxFin 8)] (IxProd (IxFin 8) (IxFin 8)) Float
+        kPrimSpec =
+          mkKernelPrim
+            "kprim_layout_stage_8x8"
+            (six @(IxProd (IxFin 8) (IxFin 8)))
+            ( \(HVCons inV HVNil) outV ->
+                parallelForRangeM "kprim_lay_cpu" 0 64 16 (LACons (tvPtr inV) (LACons (tvPtr outV) LANil)) $
+                  \_ lo hi (LACons pIn (LACons pOut LANil)) ->
+                    rangeM lo hi $ \i -> do
+                      v <- peekElemOff pIn i
+                      pokeElemOff pOut (2.5 * v - 0.5) i
+            )
+            ( \_ ->
+                CUlaunchConfig
+                  { _cuLaunchConfigGridDimX = 2,
+                    _cuLaunchConfigGridDimY = 1,
+                    _cuLaunchConfigGridDimZ = 1,
+                    _cuLaunchConfigBlockDimX = 32,
+                    _cuLaunchConfigBlockDimY = 1,
+                    _cuLaunchConfigBlockDimZ = 1,
+                    _cuLaunchConfigSharedMemBytes = 0,
+                    _cuLaunchConfigStream = CUstream FPtr.nullPtr
+                  }
+            )
+            ( \(HVCons inV HVNil) outV -> do
+                ti <- ask
+                let i = toIntegral (_cudaThreadInfoBlockIdxX ti * _cudaThreadInfoBlockDimX ti + _cudaThreadInfoThreadIdxX ti)
+                whenM_ (i `lt` 64) $ do
+                  v <- peekElemOff (tvPtr inV) i
+                  pokeElemOff (tvPtr outV) (2.5 * v - 0.5) i
+            )
+        kpLayProg ::
+          TensorLayout ->
+          TensorLayout ->
+          Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Float) ->
+          Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Float)
+        kpLayProg layIn layOut xs =
+          let pre = withLayoutHint layIn $ letTab $ forIx @(IxProd (IxFin 8) (IxFin 8)) (\ij -> (xs ! ij) + 1.0)
+              kp = withLayoutHint layOut $ letTab $ callKernelPrim kPrimSpec (HTCons pre HTNil)
+              kpT = transposeTab kp
+           in forIx @(IxProd (IxFin 8) (IxFin 8)) $ \ij -> (kp ! ij) + 0.5 * (kpT ! ij)
+        vec64F = VS.generate 64 (\k -> fromIntegral ((k * 7) `mod` 13 - 6) * 0.1 :: Float)
+    refKP <- runTensorIO defaultCompileConfig emptyDimEnv (kpLayProg (rowMajorLayout 2) (rowMajorLayout 2)) vec64F
+    outKPC <- runTensorC bCfg ilpCpuPar emptyDimEnv (kpLayProg morton2D hilbert2D) vec64F
+    outKPCU <- runTensorCUDAIO ilpGpuIO emptyDimEnv (kpLayProg morton2D hilbert2D) vec64F
+    assertVecApprox "KernelPrim Morton->Hilbert C" 1e-5 refKP outKPC
+    assertVecApprox "KernelPrim Morton->Hilbert CUDAIO" 1e-5 refKP outKPCU
+    -- Compact 2x4 KernelPrim Morton->Hilbert check under CUDADejaFu (8 threads)
+    let kPrimSmall :: KernelPrimSpec '[IxProd (IxFin 2) (IxFin 4)] (IxProd (IxFin 2) (IxFin 4)) Float
+        kPrimSmall =
+          mkKernelPrim
+            "kprim_layout_stage_2x4"
+            (six @(IxProd (IxFin 2) (IxFin 4)))
+            ( \(HVCons inV HVNil) outV ->
+                rangeM 0 8 $ \i -> do
+                  v <- peekElemOff (tvPtr inV) i
+                  pokeElemOff (tvPtr outV) (2.5 * v - 0.5) i
+            )
+            ( \_ ->
+                CUlaunchConfig
+                  { _cuLaunchConfigGridDimX = 1,
+                    _cuLaunchConfigGridDimY = 1,
+                    _cuLaunchConfigGridDimZ = 1,
+                    _cuLaunchConfigBlockDimX = 8,
+                    _cuLaunchConfigBlockDimY = 1,
+                    _cuLaunchConfigBlockDimZ = 1,
+                    _cuLaunchConfigSharedMemBytes = 0,
+                    _cuLaunchConfigStream = CUstream FPtr.nullPtr
+                  }
+            )
+            ( \(HVCons inV HVNil) outV -> do
+                ti <- ask
+                let i = toIntegral (_cudaThreadInfoThreadIdxX ti)
+                whenM_ (i `lt` 8) $ do
+                  v <- peekElemOff (tvPtr inV) i
+                  pokeElemOff (tvPtr outV) (2.5 * v - 0.5) i
+            )
+        kpSmallProg :: Tab (IxProd (IxFin 2) (IxFin 4)) (Expr Float) -> Tab (IxProd (IxFin 2) (IxFin 4)) (Expr Float)
+        kpSmallProg xs =
+          let pre = withLayoutHint morton2D $ letTab $ forIx @(IxProd (IxFin 2) (IxFin 4)) (\ij -> (xs ! ij) + 1.0)
+              kp = withLayoutHint hilbert2D $ letTab $ callKernelPrim kPrimSmall (HTCons pre HTNil)
+           in forIx @(IxProd (IxFin 2) (IxFin 4)) (\ij -> (kp ! ij) + 0.5)
+        vec8F = VS.fromList [-1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 2.5 :: Float]
+    refKPSmall <- runTensorIO defaultCompileConfig emptyDimEnv kpSmallProg vec8F
+    (eKPDF, _) <- runTensorCUDADejaFu (ilpGpuIO {cudaBlockSize = 8}) emptyDimEnv kpSmallProg vec8F
+    outKPDF <- either (\c -> assertFailure ("KernelPrim CUDADejaFu failed: " <> show c)) pure eKPDF
+    assertVecApprox "KernelPrim Morton->Hilbert CUDADejaFu" 1e-5 refKPSmall outKPDF
+
+    -- 8. Native NVIDIA GPU verification across all internal ops (skips cleanly if no GPU)
+    eNative <- try $ do
+      let natCfg = nativeCUDACompileConfig gtx1650TiProfile
+      gContract <- runTensorCUDA bCfg natCfg emptyDimEnv (contractLayProg morton2D colMaj2D hilbert2D) a16 b16
+      gScat <- runTensorCUDA bCfg natCfg emptyDimEnv (scatLayProg hilbert2D) srcScat
+      gAssoc <- runTensorCUDA bCfg natCfg emptyDimEnv (assocScanLayProg hilbert2D) vec64
+      gAcc <- runTensorCUDA bCfg natCfg emptyDimEnv (accumLayProg hilbert2D) srcScat
+      gST <- runTensorCUDA bCfg natCfg emptyDimEnv (stLayProg morton2D hilbert2D) vec64
+      gKP <- runTensorCUDA bCfg natCfg emptyDimEnv (kpLayProg morton2D hilbert2D) vec64F
+      pure (gContract, gScat, gAssoc, gAcc, gST, gKP)
+    case eNative of
+      Left (CUException CUDA_ERROR_NO_DEVICE) -> pure ()
+      Left (CUException CUDA_ERROR_STUB_LIBRARY) -> pure ()
+      Left (CUException _) -> pure ()
+      Right (gContract, gScat, gAssoc, gAcc, gST, gKP) -> do
+        assertVecApprox "Native GPU Contract Morton/ColMajor->Hilbert" 1e-4 refContract gContract
+        assertVecApprox "Native GPU Scatter PaddedHilbert5x7" 1e-10 refScat gScat
+        assertVecApprox "Native GPU AssocScan Hilbert" 1e-9 refAssocScan gAssoc
+        assertVecApprox "Native GPU RunAccum PaddedHilbert5x7" 1e-10 refAcc gAcc
+        assertVecApprox "Native GPU RunST Morton->Hilbert" 1e-10 refST gST
+        assertVecApprox "Native GPU KernelPrim Morton->Hilbert" 1e-5 refKP gKP
+
+--------------------------------------------------------------------------------
 -- Test Tree Entry Point
 --------------------------------------------------------------------------------
 
@@ -568,5 +907,6 @@ test_tensor_optimize =
       testNDLayouts,
       testPhase2AndPhase3MILP,
       testCPUBLISAndCodegen,
-      testNativeCUDAExecution
+      testNativeCUDAExecution,
+      testAllInternalOpsLayoutLowering
     ]

@@ -75,12 +75,14 @@ module Janus.Tensor.Compile.Layout
     evalLayoutOrd,
     evalLayoutDecode,
 
-    -- * Embedded Janus Codegen (`ExpJanus e`)
+    -- * Embedded Janus Codegen (`ExpJanus e` & Linear-AST `CmdJanus m e`)
     LayoutAddrE (..),
     evalLayoutAddrE,
+    evalLayoutAddrM,
     evalLayoutOrdE,
     evalLayoutDecodeE,
     decomposeFlatRowMajorE,
+    decomposeFlatRowMajorM,
 
     -- * N-D Space-Filling Primitives (Host & Embedded)
     mortonEncodeHost,
@@ -97,6 +99,7 @@ module Janus.Tensor.Compile.Layout
   )
 where
 
+import Control.Monad (forM_, when)
 import Data.Bits (Bits (..))
 import Data.Hashable (Hashable)
 import Data.Int (Int64)
@@ -104,8 +107,9 @@ import Data.List (sort)
 import qualified Data.Text as Text
 import Data.Word (Word64)
 import GHC.Generics (Generic)
-import Janus.Backend.C.Hardware (HardwareProfile (..), CPUProfile (..), GPUProfile (..))
-import Janus.Constraints (ExpJanus)
+import Janus.Backend.C.Hardware (HardwareProfile (..), CPUProfile (..), CacheLevel (..), GPUProfile (..))
+import Janus.Command.Ref (CmdRef (..))
+import Janus.Constraints (CmdJanus, ExpJanus, withJanusType)
 import Janus.Expression.Bits (ExpBits (..))
 import Janus.Expression.Bool (ExpBool (..))
 import Janus.Expression.Cast (ExpIntegralCast (..))
@@ -1465,6 +1469,205 @@ evalLayoutAddrE dims lay coords = case lay of
 evalLayoutOrdE :: (ExpJanus e) => [Int] -> TensorLayout -> [e Int64] -> e Int64
 evalLayoutOrdE dims lay = laeOffset . evalLayoutAddrE dims lay
 
+-- | Linear-AST monadic decomposition of a flat row-major ordinal into
+-- Ref-bound multi-dimensional coordinates so downstream layouts never duplicate
+-- quotient/remainder sub-expressions.
+decomposeFlatRowMajorM ::
+  forall m e.
+  (CmdJanus m e) =>
+  [Int] ->
+  e Int64 ->
+  m [e Int64]
+decomposeFlatRowMajorM dims flatOrd =
+  withJanusType @Int64 @e $ do
+    ordRef <- newRef flatOrd
+    ordV <- readRef ordRef
+    let strides = drop 1 (scanr (*) 1 dims)
+    mapM
+      ( \(d, st) ->
+          if d <= 1
+            then pure 0
+            else do
+              r <- newRef ((ordV `quotient` fromIntegral st) `remainder` fromIntegral d)
+              readRef r
+      )
+      (zip dims strides)
+
+-- | Linear-AST monadic N-D Morton encoder ($O(p \cdot k)$ statements).
+mortonEncodeM ::
+  forall m e.
+  (CmdJanus m e) =>
+  [Int] ->
+  MortonMode ->
+  [e Int64] ->
+  m (e Int64)
+mortonEncodeM curveDims mode coords =
+  withJanusType @Word64 @e $
+    withJanusType @Int64 @e $ do
+      let sched = mortonBitSchedule curveDims mode
+      uVals <- mapM (\c -> newRef (toIntegral c :: e Word64) >>= readRef) coords
+      resRef <- newRef (0 :: e Word64)
+      forM_ sched $ \(ax, srcB, dstB) -> do
+        let bVal = ((uVals !! ax) `rshift` fromIntegral srcB) `iand` 1
+        cur <- readRef resRef
+        writeRef resRef (cur `ior` (bVal `lshift` fromIntegral dstB))
+      toIntegral <$> readRef resRef
+
+-- | Linear-AST monadic N-D Skilling Gray-code Hilbert encoder ($O(p \cdot k)$
+-- statements, completely avoiding the $O(5^{p \cdot k})$ pure expression-tree
+-- blowup on large bit depths $p \ge 4$).
+hilbertEncodeM ::
+  forall m e.
+  (CmdJanus m e) =>
+  [Int] ->
+  [e Int64] ->
+  m (e Int64)
+hilbertEncodeM curveDims coords0
+  | null curveDims = pure 0
+  | [c0] <- coords0, length curveDims == 1 = pure c0
+  | otherwise =
+      withJanusType @Word64 @e $
+        withJanusType @Int64 @e $ do
+          let k = length curveDims
+              p = hilbertBitDepth curveDims
+              mMax = 1 `shiftL` (p - 1) :: Int
+              qsDown = takeWhile (>= 2) (iterate (`shiftR` 1) mMax)
+          refs <- mapM (\c -> newRef (toIntegral c :: e Word64)) coords0
+          let r0 = case refs of (x : _) -> x; [] -> error "hilbertEncodeM: empty coords"
+          forM_ qsDown $ \q -> do
+            let qE = fromIntegral q :: e Word64
+                pE = fromIntegral (q - 1) :: e Word64
+            forM_ (zip [0 .. k - 1] refs) $ \(i, ri) -> do
+              x0 <- readRef r0
+              xi <- readRef ri
+              let cond = (xi `iand` qE) `ne` 0
+              tRef <- newRef ((x0 `ieor` xi) `iand` pE)
+              t <- readRef tRef
+              writeRef r0 (ifThenElse cond (x0 `ieor` pE) (x0 `ieor` t))
+              when (i /= 0) $
+                writeRef ri (ifThenElse cond xi (xi `ieor` t))
+          forM_ [1 .. k - 1] $ \i -> do
+            prev <- readRef (refs !! (i - 1))
+            cur <- readRef (refs !! i)
+            writeRef (refs !! i) (cur `ieor` prev)
+          lastX <- readRef (refs !! (k - 1))
+          tFinRef <- newRef (0 :: e Word64)
+          forM_ qsDown $ \q -> do
+            let qE = fromIntegral q :: e Word64
+                pE = fromIntegral (q - 1) :: e Word64
+            tCur <- readRef tFinRef
+            writeRef tFinRef (ifThenElse ((lastX `iand` qE) `ne` 0) (tCur `ieor` pE) tCur)
+          tFin <- readRef tFinRef
+          xsTrans <- mapM (\r -> do v <- readRef r; nr <- newRef (v `ieor` tFin); readRef nr) refs
+          resRef <- newRef (0 :: e Word64)
+          forM_ [0 .. p - 1] $ \b ->
+            forM_ (zip [0 .. k - 1] xsTrans) $ \(a, xa) -> do
+              let dstBit = b * k + (k - 1 - a)
+                  bVal = (xa `rshift` fromIntegral b) `iand` 1
+              curRes <- readRef resRef
+              writeRef resRef (curRes `ior` (bVal `lshift` fromIntegral dstBit))
+          toIntegral <$> readRef resRef
+
+-- | Linear-AST monadic variant of 'evalLayoutAddrE'. Binds intermediate
+-- coordinates and space-filling curve states in local 'Ref's so Morton,
+-- Hilbert, and hierarchical Morton/Hilbert-of-Tiles layouts generate compact
+-- $O(p \cdot k)$ C/CUDA statements with zero AST blowup at any tensor size.
+evalLayoutAddrM ::
+  forall m e.
+  (CmdJanus m e) =>
+  [Int] ->
+  TensorLayout ->
+  [e Int64] ->
+  m (LayoutAddrE e)
+evalLayoutAddrM dims lay coords = case lay of
+  LayoutStrided {} -> pure (evalLayoutAddrE dims lay coords)
+  LayoutTiled tiles outerL innerL ->
+    withJanusType @Int64 @e $ do
+      let outerDims =
+            [ case lookup a tiles of
+                Just t | t > 0 -> (d + t - 1) `div` t
+                _ -> d
+              | (a, d) <- zip [0 ..] dims
+            ]
+          innerDims = [max 1 t | (_, t) <- tiles]
+          innerSz = fromIntegral (layoutPhysicalSize innerDims innerL) :: e Int64
+      outerCoords <-
+        mapM
+          ( \(a, c) ->
+              case lookup a tiles of
+                Just t | t > 0 -> newRef (c `quotient` fromIntegral t) >>= readRef
+                _ -> pure c
+          )
+          (zip [0 ..] coords)
+      innerCoords <-
+        mapM
+          (\(a, t) -> newRef ((coords !! a) `remainder` fromIntegral (max 1 t)) >>= readRef)
+          tiles
+      oA <- evalLayoutAddrM outerDims outerL outerCoords
+      iA <- evalLayoutAddrM innerDims innerL innerCoords
+      pure $
+        LayoutAddrE
+          (laeOffset oA * innerSz + laeOffset iA)
+          (laeInMemory oA `land` laeInMemory iA)
+          (laeIsImplicitUnit oA `lor` laeIsImplicitUnit iA)
+  LayoutMorton cAxes bAxes mode -> do
+    let bDims = [dims !! a | a <- bAxes]
+        bCoords = [coords !! a | a <- bAxes]
+        cDims = [dims !! a | a <- cAxes]
+        cCoords = [coords !! a | a <- cAxes]
+        cSz = fromIntegral (mortonPhysicalSize cDims mode) :: e Int64
+    mOrd <- mortonEncodeM cDims mode cCoords
+    pure (LayoutAddrE (rowMajorIndexE bDims bCoords * cSz + mOrd) true false)
+  LayoutHilbert cAxes bAxes _ -> do
+    let bDims = [dims !! a | a <- bAxes]
+        bCoords = [coords !! a | a <- bAxes]
+        cDims = [dims !! a | a <- cAxes]
+        cCoords = [coords !! a | a <- cAxes]
+        cSz = fromIntegral (hilbertPhysicalSize cDims) :: e Int64
+    hOrd <- hilbertEncodeM cDims cCoords
+    pure (LayoutAddrE (rowMajorIndexE bDims bCoords * cSz + hOrd) true false)
+  LayoutInterleaved ax style baseL ->
+    case style of
+      InterleaveAoS ->
+        let otherAxes = [a | a <- [0 .. length dims - 1], a /= ax]
+            perm = otherAxes <> [ax]
+         in pure (evalLayoutAddrE dims (LayoutStrided perm (replicate (length dims) PadNone)) coords)
+      InterleaveAoSoA w ->
+        withJanusType @Int64 @e $ do
+          let w' = max 1 w
+              dAx = dims !! ax
+              outerDims = replaceAt ax ((dAx + w' - 1) `div` w') dims
+          qC <- newRef ((coords !! ax) `quotient` fromIntegral w') >>= readRef
+          lane <- newRef ((coords !! ax) `remainder` fromIntegral w') >>= readRef
+          oA <- evalLayoutAddrM outerDims baseL (replaceAt ax qC coords)
+          pure (oA {laeOffset = laeOffset oA * fromIntegral w' + lane})
+      InterleaveBankStripe stripeW nBanks ->
+        withJanusType @Int64 @e $ do
+          let sw = max 1 stripeW
+              nb = max 1 nBanks
+              rowAx = if ax > 0 then ax - 1 else if length dims > 1 then 1 else 0
+              rowVal = if rowAx < length coords then coords !! rowAx else 0
+              cVal = coords !! ax
+              dAx = dims !! ax
+              nBlks = dAx `div` sw
+          swizzledC <-
+            if nb > 1 && nBlks >= nb && (nb .&. (nb - 1)) == 0
+              then do
+                blk <- newRef (cVal `quotient` fromIntegral sw) >>= readRef
+                inBlk <- newRef (cVal `remainder` fromIntegral sw) >>= readRef
+                let fullBlks = (nBlks `div` nb) * nb
+                    swBlk = blk `ieor` (rowVal `iand` fromIntegral (nb - 1))
+                newRef (ifThenElse (blk `lt` fromIntegral fullBlks) (swBlk * fromIntegral sw + inBlk) cVal) >>= readRef
+              else pure cVal
+          evalLayoutAddrM dims baseL (replaceAt ax swizzledC coords)
+  LayoutHierarchical [] -> pure (LayoutAddrE (rowMajorIndexE dims coords) true false)
+  LayoutHierarchical [LayoutLevelSpec [] subLay] -> evalLayoutAddrM dims subLay coords
+  LayoutHierarchical (LayoutLevelSpec tiles subLay : rest) ->
+    if null tiles
+      then evalLayoutAddrM dims subLay coords
+      else evalLayoutAddrM dims (LayoutTiled tiles subLay (LayoutHierarchical rest)) coords
+  _ -> pure (evalLayoutAddrE dims lay coords)
+
 -- | Embedded Janus decoder mapping a physical buffer index back to logical coordinates
 -- (supports Strided, Tiled, Morton, Hilbert, Interleaved, and Hierarchical layouts!).
 evalLayoutDecodeE :: forall e. (ExpJanus e) => [Int] -> TensorLayout -> e Int64 -> [e Int64]
@@ -1574,7 +1777,7 @@ candidateLayoutsForShape hw dims elemB hasMultiAxis feedsContract mHint =
             HWProfileCPU cp -> max 1 (cpuSimdBytes cp `div` max 1 elemB)
             HWProfileGPU _ -> max 1 (16 `div` max 1 elemB)
           l2Bytes = case hw of
-            HWProfileCPU cp -> 256 * 1024 `max` (cpuL2 cp `seq` 256 * 1024)
+            HWProfileCPU cp -> max (64 * 1024) (clSizeBytes (cpuL2 cp))
             HWProfileGPU gp -> gpuL2Bytes gp
           totalBytes = product dims * elemB
           -- 1. Column-major / swapped inner-2 axes for 2D/3D transposes & contractions

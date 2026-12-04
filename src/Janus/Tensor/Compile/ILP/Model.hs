@@ -1366,17 +1366,15 @@ buildPhase1MILP cfg fg = do
         d = length dims
         outEs = IM.findWithDefault [] nid outAdjAll
         isExtBoundary = fgnKind n == NKInput || IS.member nid rootIds
-        -- Only optimize physical layout automatically when producer & all
-        -- consumers go through layout-aware read/write lowering (ClusterFor /
-        -- NReindex), OR when explicitly requested via withLayoutHint.
-        allConsumersLayoutAware =
-          all (\e -> fgnKind (fgNodes fg IM.! fgeDst e) `elem` [NKFor, NKReindex]) outEs
-        producerLayoutAware = fgnKind n `elem` [NKFor, NKReindex]
+        -- Every internal tensor operation (everything except external inputs
+        -- and program output roots) has full layout-aware lowering on CPU and
+        -- CUDA, so Phase-1 ILP can freely optimize physical data layouts for
+        -- all internal intermediates.
         cands =
           case fgnLayoutHint n of
             Just pinned | not isExtBoundary -> [pinned]
             _ ->
-              if isExtBoundary || not (p1EnableLayoutOpt cfg) || d <= 1 || not (producerLayoutAware && allConsumersLayoutAware)
+              if isExtBoundary || not (p1EnableLayoutOpt cfg) || d <= 1
                 then [rowMajorLayout d]
                 else
                   let hasMulti =
@@ -1395,8 +1393,14 @@ buildPhase1MILP cfg fg = do
               v <- addBinaryVar 0.0
               setVarHint v (if idx == (0 :: Int) then 1.0 else 0.0)
               -- Incremental write-traffic delta relative to canonical row-major
+              -- (plus 1x staging pack cost if an opaque NKKernelPrim writes a
+              -- custom layout).
               let physElems = layoutPhysicalSize dims lay
-                  deltaElems = fromIntegral (physElems - fgnNumElems n) :: Double
+                  stagingExtraElems =
+                    if fgnKind n == NKKernelPrim && not (layoutIsRowMajor d lay)
+                      then fgnNumElems n
+                      else 0
+                  deltaElems = fromIntegral (physElems - fgnNumElems n + stagingExtraElems) :: Double
                   deltaWriteC =
                     timeScale
                       * icWriteWeight cm
@@ -1425,7 +1429,16 @@ buildPhase1MILP cfg fg = do
               mX = Map.lookup (nid, dstId) xMap
               mR = Map.lookup (nid, dstId) rMap
           forM_ layVars $ \(lay, lVar) -> do
-            let penFactor = max 0.0 (layoutAccessPenalty hw dims lay prefAx - 1.0)
+            let isNonRow = not (layoutIsRowMajor d lay)
+                -- Opaque KernelPrim inputs require a 1x flat staging unpack;
+                -- CUDA Contract operands disable warp-tiled/WMMA fast paths if
+                -- non-row-major (CPU BLIS packs on the fly at full SIMD speed).
+                opExtraPen
+                  | not isNonRow = 0.0
+                  | fgnKind dstN == NKKernelPrim = 1.0
+                  | fgnKind dstN == NKContract && p1TargetCUDA cfg = 4.0
+                  | otherwise = 0.0
+                penFactor = max 0.0 (layoutAccessPenalty hw dims lay prefAx - 1.0) + opExtraPen
                 penCost = penFactor * baseReadC
             when (penCost > 1.0e-9) $ do
               -- q_{u,v,p} >= l_{u,p} + x_uv - r_uv - 1  (with x_uv = 1 if non-clusterable, r_uv = 0 if non-inlinable)
@@ -1523,11 +1536,33 @@ solvePhase1Fusion cfg fg = do
           [] -> Just l0
       chosenLayouts = Map.fromList [(d, l) | (d, _, l) <- chosenLayoutsList]
       chosenDims = Map.fromList [(d, ds) | (d, ds, _) <- chosenLayoutsList]
+      align64 x = ((x + 63) `div` 64) * 64
+      resolveAlias0 d =
+        case Map.lookup d (fgAliases fg) of
+          Just d' | d' /= d -> resolveAlias0 d'
+          _ -> d
+      customCanonicalElems d =
+        let d' = resolveAlias0 d
+         in case (Map.lookup d' chosenLayouts, Map.lookup d' chosenDims) of
+              (Just lay, Just ds) | not (layoutIsRowMajor (length ds) lay) -> Just (product ds)
+              _ -> Nothing
+      argsStageBytes :: forall shs b. Int -> HNodeArgs shs b -> Int
+      argsStageBytes _ HNNil = 0
+      argsStageBytes eb (HNCons argN rest) =
+        let b = maybe 0 (\nEl -> align64 (nEl * eb)) (customCanonicalElems (rawNodeDigest argN))
+         in b + argsStageBytes eb rest
+      patchKernelPrimScratch = \case
+        ClusterKernelPrim cid dig spec args nEl eb _ ->
+          let outB = maybe 0 (\outN -> align64 (outN * eb)) (customCanonicalElems dig)
+              inB = argsStageBytes eb args
+           in ClusterKernelPrim cid dig spec args nEl eb (outB + inB)
+        cl -> cl
+      clustersPatched = map patchKernelPrimScratch clusters
   if Set.null missing
     then
       pure
         Phase1Solution
-          { p1Clusters = clusters,
+          { p1Clusters = clustersPatched,
             p1Layouts = chosenLayouts,
             p1LayoutDims = chosenDims,
             p1Objective = msObjective sol,
@@ -1860,7 +1895,7 @@ reconstructClusters cfg fg sol vars =
                   [n] | fgnKind n == NKKernelPrim ->
                     case fgnRaw n of
                       SomeRawNode (NKernelPrim _ spec args) ->
-                        pure (ClusterKernelPrim cid (fgnDigest n) spec args (fgnNumElems n) (fgnElemBytes n))
+                        pure (ClusterKernelPrim cid (fgnDigest n) spec args (fgnNumElems n) (fgnElemBytes n) 0)
                       _ -> error "buildCluster: expected NKernelPrim"
                   (firstN : _) ->
                     -- Pure ClusterFor over shared domain!

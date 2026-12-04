@@ -46,6 +46,14 @@ module Janus.Tensor.Lower.CPU
     lookupInputPtr,
     lookupDigestPtr,
     lookupNodePtr,
+    digestLayoutInfo,
+    nodeLayoutInfo,
+    digestPhysicalSize,
+    readNodeElemE,
+    readDigestElemE,
+    writeDigestElemE,
+    atomicUpdateDigestElemE,
+    serialUpdateDigestElemE,
     evalIxE,
     evalExprE,
     evalClusterBindings,
@@ -140,7 +148,8 @@ import Janus.Expression.Ord (ExpOrd (..))
 import Janus.Expression.SpecialMath (ExpSpecialMath (..))
 import Janus.SPMD.Types (ExpPair (..))
 import Janus.Tensor.Algebra
-  ( SomeCommMonoid (..),
+  ( CmdAtomicAll,
+    SomeCommMonoid (..),
     SomeMonoid (..),
     SomeSemiring (..),
     TensorCommMonoid (..),
@@ -171,8 +180,10 @@ import Janus.Tensor.Compile.ILP
 import Janus.Tensor.Compile.Layout
   ( LayoutAddrE (..),
     TensorLayout,
-    decomposeFlatRowMajorE,
-    evalLayoutAddrE,
+    decomposeFlatRowMajorM,
+    evalLayoutAddrM,
+    layoutIsRowMajor,
+    layoutPhysicalSize,
     layoutRequiresMasking,
   )
 import Janus.Tensor.Compile.LoopSchedule
@@ -236,10 +247,12 @@ import Janus.Tensor.Index
     sixEvalSize,
   )
 import Janus.Tensor.Lower.CPU.BLIS
-  ( lowerBLISContractGeneric,
-    lowerBLISContractSIMD,
+  ( lowerBLISContractGenericWithLayouts,
+    lowerBLISContractSIMDWithLayouts,
     lowerTiledTransposeCPU,
     lowerTwoPassAssocScanCPU,
+    readPtrWithLayout,
+    writePtrWithLayout,
   )
 import Janus.Tensor.Types (TensorView (..), mkTensorView)
 import Test.DejaFu.Conc (Condition, Trace)
@@ -590,6 +603,27 @@ evalExprE env = \case
     evalHArgs HANil = pure HENil
     evalHArgs (HACons e rest) = HECons <$> evalExprE env e <*> evalHArgs rest
 
+-- | Look up any non-row-major physical 'TensorLayout' and canonical dimensions
+-- associated with @dig@ in 'LowerEnv'. Returns 'Nothing' when canonical row-major.
+digestLayoutInfo :: LowerEnv m e -> Digest -> Maybe (TensorLayout, [Int])
+digestLayoutInfo env dig =
+  let d = resolveEnvAlias (leAliases env) dig
+   in case (Map.lookup d (leLayouts env), Map.lookup d (leLayoutDims env)) of
+        (Just lay, Just dims) | not (layoutIsRowMajor (length dims) lay) -> Just (lay, dims)
+        _ -> Nothing
+
+-- | Look up any non-row-major physical 'TensorLayout' for a 'RawNode'.
+nodeLayoutInfo :: LowerEnv m e -> RawNode i a -> Maybe (TensorLayout, [Int])
+nodeLayoutInfo env node = digestLayoutInfo env (rawNodeDigest node)
+
+-- | Physical allocated element count for @dig@ (accounting for layout padding
+-- such as power-of-2 Hilbert\/Morton or bank-padded strides).
+digestPhysicalSize :: LowerEnv m e -> Digest -> Int -> Int
+digestPhysicalSize env dig nLogical =
+  case digestLayoutInfo env dig of
+    Just (lay, dims) -> layoutPhysicalSize dims lay
+    Nothing -> nLogical
+
 -- | Read a scalar element from a 'RawNode' at logical flat row-major ordinal
 -- @flatOrd@, transparently applying any non-default physical 'TensorLayout'
 -- (Morton, Hilbert, tiled, diagonal/banded, packed triangular/symmetric,
@@ -602,22 +636,19 @@ readNodeElemE ::
   e Int64 ->
   m (e a)
 readNodeElemE env node flatOrd =
-  withJanusType @a @e $
-    let ptr = lookupNodePtr node env
-        d = resolveEnvAlias (leAliases env) (rawNodeDigest node)
-     in case (Map.lookup d (leLayouts env), Map.lookup d (leLayoutDims env)) of
-          (Just lay, Just dims) ->
-            let coords = decomposeFlatRowMajorE dims flatOrd
-                addr = evalLayoutAddrE dims lay coords
-             in if not (layoutRequiresMasking lay)
-                  then peekElemOff ptr (laeOffset addr)
-                  else do
-                    resRef <- newRef (ifThenElse (laeIsImplicitUnit addr) (scalarOneE (Proxy @a)) (scalarZeroE (Proxy @a)))
-                    whenM_ (laeInMemory addr) $ do
-                      v <- peekElemOff ptr (laeOffset addr)
-                      writeRef resRef v
-                    readRef resRef
-          _ -> peekElemOff ptr flatOrd
+  readPtrWithLayout (nodeLayoutInfo env node) (lookupNodePtr node env) flatOrd
+
+-- | Read a scalar element from a manifest buffer @dig@ at logical flat row-major
+-- ordinal @flatOrd@, honoring any non-default physical 'TensorLayout'.
+readDigestElemE ::
+  forall a m e.
+  (CmdJanus m e, TensorScalar a) =>
+  LowerEnv m e ->
+  Digest ->
+  e Int64 ->
+  m (e a)
+readDigestElemE env dig flatOrd =
+  readPtrWithLayout (digestLayoutInfo env dig) (lookupDigestPtr @a dig env) flatOrd
 
 -- | Write a scalar element to a manifest buffer @dig@ at logical flat row-major
 -- ordinal @flatOrd@, honoring any non-default physical 'TensorLayout'.
@@ -630,17 +661,57 @@ writeDigestElemE ::
   e Int64 ->
   m ()
 writeDigestElemE env dig val flatOrd =
+  writePtrWithLayout (digestLayoutInfo env dig) (lookupDigestPtr @a dig env) val flatOrd
+
+-- | Atomically accumulate @val@ into manifest buffer @dig@ at logical flat
+-- row-major ordinal @flatOrd@ using commutative monoid @op@, honoring any
+-- non-default physical 'TensorLayout' (and skipping out-of-memory masked cells).
+atomicUpdateDigestElemE ::
+  forall op a m e.
+  (CmdJanus m e, CmdAtomicAll m e, TensorCommMonoid op a) =>
+  Proxy op ->
+  LowerEnv m e ->
+  Digest ->
+  e Int64 ->
+  e a ->
+  m ()
+atomicUpdateDigestElemE pOp env dig flatOrd val =
   withJanusType @a @e $
     let dstP = lookupDigestPtr @a dig env
-        d = resolveEnvAlias (leAliases env) dig
-     in case (Map.lookup d (leLayouts env), Map.lookup d (leLayoutDims env)) of
-          (Just lay, Just dims) ->
-            let coords = decomposeFlatRowMajorE dims flatOrd
-                addr = evalLayoutAddrE dims lay coords
-             in if not (layoutRequiresMasking lay)
-                  then pokeElemOff dstP val (laeOffset addr)
-                  else whenM_ (laeInMemory addr) (pokeElemOff dstP val (laeOffset addr))
-          _ -> pokeElemOff dstP val flatOrd
+     in case digestLayoutInfo env dig of
+          Just (lay, dims) -> do
+            coords <- decomposeFlatRowMajorM dims flatOrd
+            addr <- evalLayoutAddrM dims lay coords
+            if not (layoutRequiresMasking lay)
+              then monoidAtomicUpdate @op @a pOp (ptrIndex dstP (laeOffset addr)) val
+              else whenM_ (laeInMemory addr) (monoidAtomicUpdate @op @a pOp (ptrIndex dstP (laeOffset addr)) val)
+          Nothing -> monoidAtomicUpdate @op @a pOp (ptrIndex dstP flatOrd) val
+
+-- | Non-atomic serial accumulation @dst[flatOrd] = dst[flatOrd] <> val@ into
+-- manifest buffer @dig@, honoring any non-default physical 'TensorLayout'.
+serialUpdateDigestElemE ::
+  forall op a m e.
+  (CmdJanus m e, ExpPair e, TensorCommMonoid op a) =>
+  Proxy op ->
+  LowerEnv m e ->
+  Digest ->
+  e Int64 ->
+  e a ->
+  m ()
+serialUpdateDigestElemE pOp env dig flatOrd val =
+  withJanusType @a @e $
+    let dstP = lookupDigestPtr @a dig env
+        updAt off = do
+          cur <- peekElemOff dstP off
+          pokeElemOff dstP (commMonoidCombineVal pOp cur val) off
+     in case digestLayoutInfo env dig of
+          Just (lay, dims) -> do
+            coords <- decomposeFlatRowMajorM dims flatOrd
+            addr <- evalLayoutAddrM dims lay coords
+            if not (layoutRequiresMasking lay)
+              then updAt (laeOffset addr)
+              else whenM_ (laeInMemory addr) (updAt (laeOffset addr))
+          Nothing -> updAt flatOrd
 
 -- | Evaluate a sequence of fused 'SomeClusterBinding's for a single flat
 -- iteration index @idx@, writing manifest outputs to memory and binding every
@@ -905,10 +976,9 @@ evalSTStmtE extraBuf extraOff env = \case
     withJanusType @b @e $ do
       let n = sixEvalSize (leDimEnv env) sh
           szAligned = ((n * sizeOf (undefined :: b) + 63) `div` 64) * 64
-          srcPtr = lookupNodePtr initNode env
           dstPtr = fromVoidPtr (toVoidPtr (ptrAdd extraBuf (fromIntegral extraOff))) :: e (Ptr b)
       rangeM 0 (fromIntegral n) $ \i -> do
-        v <- peekElemOff srcPtr i
+        v <- readNodeElemE env initNode i
         pokeElemOff dstPtr v i
       pure (env {leSTMTabs = IM.insert tid (SomeMTabPtr sh dstPtr) (leSTMTabs env)}, extraOff + szAligned)
   STWriteMTab tid _ ix (valE :: RawExpr b) ->
@@ -1399,7 +1469,7 @@ lowerStageCPU simdDict cfg mTreeOverride extraBaseOff env (SomeStage dig node nE
           mSched = case ccScheduleOverride cfg of
             Just (ClusterScheduleCPU cs) -> Just cs
             _ -> Nothing
-      lowerContractTreeCPU simdDict cfg mSched pSR hg spec tree extraBuf (lookupNodePtr node env) env
+      lowerContractTreeCPU simdDict cfg mSched pSR hg spec tree extraBuf Nothing (lookupNodePtr node env) env
     NKernelPrim _ spec args ->
       let hViews = gatherHViews env args
           outView = mkTensorView (kpOutShape spec) (lookupNodePtr node env)
@@ -1531,6 +1601,30 @@ lowerAccumSerial pOp outPtr env = mapM_ go
         cond <- evalExprE env c
         whenM_ cond (mapM_ go body)
 
+lowerAccumSerialDigest ::
+  forall op i a m e.
+  (CmdParWorker m e, TensorCommMonoid op a) =>
+  Proxy op ->
+  Digest ->
+  LowerEnv m e ->
+  [AccumStmt i a] ->
+  m ()
+lowerAccumSerialDigest pOp dig env = mapM_ go
+  where
+    go = \case
+      AccumWrite ix valE ->
+        withJanusType @a @e $ do
+          ord <- evalIxE env ix
+          val <- evalExprE env valE
+          atomicUpdateDigestElemE @op @a pOp env dig ord val
+      AccumParFor sh v body -> do
+        let n = fromIntegral (sixEvalSize (leDimEnv env) sh) :: e Int64
+        rangeM 0 n $ \j ->
+          lowerAccumSerialDigest pOp dig (env {leIxVars = IM.insert v j (leIxVars env)}) body
+      AccumWhen c body -> do
+        cond <- evalExprE env c
+        whenM_ cond (mapM_ go body)
+
 copyFrozenMTab ::
   forall a m e.
   (CmdJanus m e, TensorScalar a) =>
@@ -1650,30 +1744,34 @@ lowerContractTreeCPU ::
   ContractSpec i a ->
   ContractionTree ->
   e (Ptr Word8) ->
+  Maybe Digest ->
   e (Ptr a) ->
   LowerEnv m e ->
   m ()
-lowerContractTreeCPU simdDict cfg mSched pSR hg spec rootTree extraBuf finalOutPtr env = do
+lowerContractTreeCPU simdDict cfg mSched pSR hg spec rootTree extraBuf mOutDig finalOutPtr env = do
   _ <- go True 0 rootTree
   pure ()
   where
     opArr = IM.fromList (zip [0 ..] (csOperands spec))
     verts = hgVerts hg
     scratchPlan = planContractScratch hg rootTree
+    rootOutLay = mOutDig >>= digestLayoutInfo env
     slotPtr stId =
       let byteOff = IM.findWithDefault 0 stId (cspOffsets scratchPlan)
        in withJanusType @a @e (fromVoidPtr (toVoidPtr (ptrAdd extraBuf (fromIntegral byteOff))))
 
-    go :: Bool -> Int -> ContractionTree -> m (e (Ptr a), Int)
+    go :: Bool -> Int -> ContractionTree -> m (e (Ptr a), Maybe (TensorLayout, [Int]), Int)
     go isRoot st0 (CLeaf eid survLs) =
       case IM.lookup eid opArr of
         Nothing -> error ("lowerContractTreeCPU: missing operand " <> show eid)
         Just (ContractOperand opNode rawLs) ->
           let srcPtr = lookupNodePtr opNode env
+              srcLay = nodeLayoutInfo env opNode
            in if not isRoot && rawLs == survLs
-                then pure (srcPtr, st0 + 1)
+                then pure (srcPtr, srcLay, st0 + 1)
                 else do
                   let dstPtr = if isRoot then finalOutPtr else slotPtr st0
+                      dstLay = if isRoot then rootOutLay else Nothing
                       nOut = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 survLs
                   -- Local trace / transpose / copy when single operand
                   let rawStrides = axisStrides verts rawLs
@@ -1694,7 +1792,7 @@ lowerContractTreeCPU simdDict cfg mSched pSR hg spec rootTree extraBuf finalOutP
                                 (0 :: e Int64)
                                 survLs
                         if null contracted
-                          then peekElemOff srcPtr baseSrc >>= \val -> pokeElemOff dstPtr val outIdx
+                          then readPtrWithLayout srcLay srcPtr baseSrc >>= \val -> writePtrWithLayout dstLay dstPtr val outIdx
                           else do
                             accRef <- newRef (semiringZero pSR (Proxy @a))
                             rangeM 0 (fromIntegral totalC) $ \cIdx -> do
@@ -1708,17 +1806,18 @@ lowerContractTreeCPU simdDict cfg mSched pSR hg spec rootTree extraBuf finalOutP
                                       )
                                       (0 :: e Int64)
                                       contracted
-                              val <- peekElemOff srcPtr (baseSrc + cOff)
+                              val <- readPtrWithLayout srcLay srcPtr (baseSrc + cOff)
                               cur <- readRef accRef
                               writeRef accRef (semiringAdd pSR cur val)
                             fin <- readRef accRef
-                            pokeElemOff dstPtr fin outIdx
-                  pure (dstPtr, st0 + 1)
+                            writePtrWithLayout dstLay dstPtr fin outIdx
+                  pure (dstPtr, dstLay, st0 + 1)
     go isRoot st0 (CBinary meta lTree rTree) = do
-      (lhsPtr, st1) <- go False st0 lTree
-      (rhsPtr, st2) <- go False st1 rTree
+      (lhsPtr, lhsLay, st1) <- go False st0 lTree
+      (rhsPtr, rhsLay, st2) <- go False st1 rTree
       let nOut = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 (bsOutLabels meta)
           dstPtr = if isRoot then finalOutPtr else slotPtr st2
+          dstLay = if isRoot then rootOutLay else Nothing
           hasK = not (null (bsK meta))
           mDim = product [IM.findWithDefault 1 v verts | v <- bsM meta]
           nDim = product [IM.findWithDefault 1 v verts | v <- bsN meta]
@@ -1727,7 +1826,7 @@ lowerContractTreeCPU simdDict cfg mSched pSR hg spec rootTree extraBuf finalOutP
       if useBlis
         then case (ccEnableSIMD cfg, simdDict) of
           (True, HasCPUSIMD) ->
-            lowerBLISContractSIMD @sr @a
+            lowerBLISContractSIMDWithLayouts @sr @a
               (ccUseParallel cfg)
               (ccParallelThreshold cfg)
               (cpuNumCores (ccHardwareProfile cfg))
@@ -1736,17 +1835,23 @@ lowerContractTreeCPU simdDict cfg mSched pSR hg spec rootTree extraBuf finalOutP
               pSR
               verts
               meta
+              lhsLay
+              rhsLay
+              dstLay
               lhsPtr
               rhsPtr
               dstPtr
           _ ->
-            lowerBLISContractGeneric @sr @a
+            lowerBLISContractGenericWithLayouts @sr @a
               (ccUseParallel cfg)
               (ccParallelThreshold cfg)
               mSched
               pSR
               verts
               meta
+              lhsLay
+              rhsLay
+              dstLay
               lhsPtr
               rhsPtr
               dstPtr
@@ -1766,20 +1871,34 @@ lowerContractTreeCPU simdDict cfg mSched pSR hg spec rootTree extraBuf finalOutP
                     withJanusType @a @e0 $
                       case unpack wArgs of
                         [wL, wR, wO] ->
-                          lowerBinaryContractLoops
-                            @sr
-                            @a
-                            pSR
-                            verts
-                            meta
-                            (fromVoidPtr (toVoidPtr wL))
-                            (fromVoidPtr (toVoidPtr wR))
-                            (fromVoidPtr (toVoidPtr wO))
-                            lo
-                            hi
+                          let lP = fromVoidPtr (toVoidPtr wL)
+                              rP = fromVoidPtr (toVoidPtr wR)
+                              oP = fromVoidPtr (toVoidPtr wO)
+                           in lowerBinaryContractWithFns
+                                @sr
+                                @a
+                                pSR
+                                verts
+                                meta
+                                (readPtrWithLayout lhsLay lP)
+                                (readPtrWithLayout rhsLay rP)
+                                (\i v -> writePtrWithLayout dstLay oP v i)
+                                lo
+                                hi
                         _ -> error "lowerContractTreeCPU: unpack mismatch"
-            else lowerBinaryContractLoops @sr @a pSR verts meta lhsPtr rhsPtr dstPtr 0 (fromIntegral nOut)
-      pure (dstPtr, st2 + 1)
+            else
+              lowerBinaryContractWithFns
+                @sr
+                @a
+                pSR
+                verts
+                meta
+                (readPtrWithLayout lhsLay lhsPtr)
+                (readPtrWithLayout rhsLay rhsPtr)
+                (\i v -> writePtrWithLayout dstLay dstPtr v i)
+                0
+                (fromIntegral nOut)
+      pure (dstPtr, dstLay, st2 + 1)
 
 --------------------------------------------------------------------------------
 -- 6B. Multi-Output ILP Cluster Lowering on CPU (IO / Argobots C / DejaFu!)
@@ -1935,7 +2054,7 @@ lowerClusterCPU simdDict cfg mClSched mTreeOverride extraBaseOff env = \case
                         let comb = ifThenElse (c `eq` 0) loc (monoidCombine @op @elemA pOp prefix loc)
                             fin = monoidFinalize @op @elemA pOp comb
                         when isMan $
-                          pokeElemOff (lookupDigestPtr @elemA dig wEnv) fin i
+                          writeDigestElemE @elemA wEnv dig fin i
                         let wEnv1 =
                               wEnv
                                 { leIxVars = IM.insert ixVar i (leIxVars wEnv),
@@ -1955,14 +2074,15 @@ lowerClusterCPU simdDict cfg mClSched mTreeOverride extraBaseOff env = \case
             writeRef accRef nxt
             let fin = monoidFinalize @op @elemA pOp nxt
             when isMan $
-              pokeElemOff (lookupDigestPtr @elemA dig env1) fin i
+              writeDigestElemE @elemA env1 dig fin i
             let env2 = env1 {leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars env1)}
             _ <- evalClusterBindings env2 i postBs
             pure ()
   ClusterScatter _ _ nSrc srcVar preBs scats -> do
     forM_ scats $ \(SomeScatterOp sDig (SomeCommMonoid (pOp :: Proxy op)) _ nDst _ _ (_ :: RawExpr scA)) ->
-      dispatchRangeCPU cfg "tensor_cscat_init" nDst env $ \wEnv lo hi ->
-        lowerFillZero @op @scA pOp (lookupDigestPtr @scA sDig wEnv) lo hi
+      let physDst = digestPhysicalSize env sDig nDst
+       in dispatchRangeCPU cfg "tensor_cscat_init" physDst env $ \wEnv lo hi ->
+            lowerFillZero @op @scA pOp (lookupDigestPtr @scA sDig wEnv) lo hi
     if ccUseParallel cfg && nSrc >= ccParallelThreshold cfg
       then dispatchRangeCPU cfg "tensor_cscat" nSrc env $ \(wEnv :: LowerEnv m0 e0) lo hi ->
         rangeM lo hi $ \j -> do
@@ -1973,7 +2093,7 @@ lowerClusterCPU simdDict cfg mClSched mTreeOverride extraBaseOff env = \case
                 withJanusType @scA @e0 $ do
                   dstOrd <- evalIxE wEnv1 dstIx
                   val <- evalExprE wEnv1 valE
-                  monoidAtomicUpdate @op @scA pOp (ptrIndex (lookupDigestPtr @scA sDig wEnv1) dstOrd) val
+                  atomicUpdateDigestElemE @op @scA pOp wEnv1 sDig dstOrd val
               ) :: SomeScatterOp -> m0 ()
             )
             scats
@@ -1985,9 +2105,7 @@ lowerClusterCPU simdDict cfg mClSched mTreeOverride extraBaseOff env = \case
               withJanusType @scA @e $ do
                 dstOrd <- evalIxE env1 dstIx
                 val <- evalExprE env1 valE
-                let dstP = lookupDigestPtr @scA sDig env1
-                cur <- peekElemOff dstP dstOrd
-                pokeElemOff dstP (commMonoidCombineVal pOp cur val) dstOrd
+                serialUpdateDigestElemE @op @scA pOp env1 sDig dstOrd val
             ) :: SomeScatterOp -> m ()
           )
           scats
@@ -2001,20 +2119,53 @@ lowerClusterCPU simdDict cfg mClSched mTreeOverride extraBaseOff env = \case
           Just (ClusterScheduleCPU cs) -> Just cs
           _ -> Nothing
     if IM.null prols && null postBs
-      then lowerContractTreeCPU simdDict cfg mCpuSched pSR hg spec tree extraBuf (lookupDigestPtr dig env) env
+      then lowerContractTreeCPU simdDict cfg mCpuSched pSR hg spec tree extraBuf (Just dig) (lookupDigestPtr dig env) env
       else lowerContractClusterCPU simdDict cfg mCpuSched pSR hg spec tree prols dig sVar isMan ixVar postBs extraBuf env
   ClusterRunAccum _ dig (SomeCommMonoid (pOp :: Proxy op)) _ nElems _ (AccumProgram (stms :: [AccumStmt accI accA])) -> do
-    dispatchRangeCPU cfg "tensor_cacc_init" nElems env $ \wEnv lo hi ->
+    let physElems = digestPhysicalSize env dig nElems
+    dispatchRangeCPU cfg "tensor_cacc_init" physElems env $ \wEnv lo hi ->
       lowerFillZero @op @accA pOp (lookupDigestPtr @accA dig wEnv) lo hi
     lowerAccumStmtsClusterCPU @op @accI @accA cfg pOp dig env stms
   ClusterRunST _ (_ :: Proxy stA) dig sVar isMan _ nElems _ (STProgram stms resId) inits ixVar postBs _ -> do
     let extraBuf = ptrAdd (leScratch env) (fromIntegral extraBaseOff)
     (env', _) <- evalSTStmtsWithInits extraBuf 0 env inits stms
     copyFrozenMTabWithPost @stA resId dig sVar isMan ixVar postBs env' nElems
-  ClusterKernelPrim _ dig spec args _ _ ->
-    let hViews = gatherHViews env args
-        outView = mkTensorView (kpOutShape spec) (lookupDigestPtr dig env)
-     in kpLowerCPU spec hViews outView
+  ClusterKernelPrim _ dig (spec :: KernelPrimSpec inShs kpI kpA) args nElems elemBytes _ -> do
+    let extraBuf = ptrAdd (leScratch env) (fromIntegral extraBaseOff)
+        align64 x = ((x + 63) `div` 64) * 64
+        stageArgs ::
+          forall shs.
+          Int ->
+          HNodeArgs shs kpA ->
+          m (HViews e shs kpA, Int)
+        stageArgs off HNNil = pure (HVNil, off)
+        stageArgs off (HNCons argN rest) =
+          case nodeLayoutInfo env argN of
+            Nothing -> do
+              (vs, off') <- stageArgs off rest
+              pure (HVCons (mkTensorView (rawNodeShape argN) (lookupNodePtr argN env)) vs, off')
+            Just _ -> do
+              let nEl = sixEvalSize (leDimEnv env) (rawNodeShape argN)
+                  tmpPtr = withJanusType @kpA @e (fromVoidPtr (toVoidPtr (ptrAdd extraBuf (fromIntegral off))) :: e (Ptr kpA))
+              () <- withJanusType @kpA @e $
+                rangeM 0 (fromIntegral nEl) $ \i -> do
+                  val <- readNodeElemE env argN i
+                  pokeElemOff tmpPtr val i
+              (vs, off') <- stageArgs (off + align64 (nEl * elemBytes)) rest
+              pure (HVCons (mkTensorView (rawNodeShape argN) tmpPtr) vs, off')
+    (hViews, offAfterArgs) <- stageArgs 0 args
+    case digestLayoutInfo env dig of
+      Nothing ->
+        let outView = mkTensorView (kpOutShape spec) (lookupDigestPtr dig env)
+         in kpLowerCPU spec hViews outView
+      Just _ -> do
+        let tmpOut = withJanusType @kpA @e (fromVoidPtr (toVoidPtr (ptrAdd extraBuf (fromIntegral offAfterArgs))) :: e (Ptr kpA))
+            outView = mkTensorView (kpOutShape spec) tmpOut
+        kpLowerCPU spec hViews outView
+        withJanusType @kpA @e $
+          rangeM 0 (fromIntegral nElems) $ \i -> do
+            val <- peekElemOff tmpOut i
+            writeDigestElemE @kpA env dig val i
   where
     initScanRef :: SomeSeqScanOp -> m (SomeScanRef m e)
     initScanRef = \case
@@ -2052,7 +2203,7 @@ lowerClusterCPU simdDict cfg mClSched mTreeOverride extraBaseOff env = \case
                       }
               nxt <- evalExprE stepEnv stepE
               writeRef r nxt
-              when isMan $ pokeElemOff (lookupDigestPtr @b dig curEnv) nxt i
+              when isMan $ writeDigestElemE @b curEnv dig nxt i
               stepScans i (curEnv {leScalarVars = IM.insert sVar (SomeExp nxt) (leScalarVars curEnv)}) rest
           Nothing -> error "lowerClusterCPU: scan ref type mismatch"
       (SomeSeqAssocScan dig sVar isMan _ _ (SomeMonoid (pOp1 :: Proxy op1)) (inE :: RawExpr scA), SomeAssocRef (_ :: Proxy op2) (_ :: Proxy scB) r) ->
@@ -2065,7 +2216,7 @@ lowerClusterCPU simdDict cfg mClSched mTreeOverride extraBaseOff env = \case
                 let nxt = monoidCombine @op1 @scA pOp1 cur (monoidInject @op1 @scA pOp1 x)
                 writeRef r nxt
                 let fin = monoidFinalize @op1 @scA pOp1 nxt
-                when isMan $ pokeElemOff (lookupDigestPtr @scA dig curEnv) fin i
+                when isMan $ writeDigestElemE @scA curEnv dig fin i
                 stepScans i (curEnv {leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars curEnv)}) rest
           _ -> error "lowerClusterCPU: assoc scan monoid/type mismatch"
       _ -> error "lowerClusterCPU: mismatched scan ref"
@@ -2081,26 +2232,24 @@ lowerAccumStmtsClusterCPU ::
   m ()
 lowerAccumStmtsClusterCPU cfg pOp dig env = mapM_ go
   where
-    outPtr = lookupDigestPtr @a dig env
     go :: AccumStmt i a -> m ()
     go = \case
       AccumWrite ix valE ->
         withJanusType @a @e $ do
           ord <- evalIxE env ix
           val <- evalExprE env valE
-          monoidAtomicUpdate pOp (ptrIndex outPtr ord) val
+          atomicUpdateDigestElemE @op @a pOp env dig ord val
       AccumParFor sh v body -> do
         let n = sixEvalSize (leDimEnv env) sh
         if IM.null (leIxVars env) && ccUseParallel cfg && n >= ccParallelThreshold cfg
           then dispatchRangeCPU cfg "tensor_cacc_par" n env $ \(wEnv :: LowerEnv m0 e0) lo hi ->
             withJanusType @a @e0 $
-              let wOut = lookupDigestPtr @a dig wEnv
-               in rangeM lo hi $ \j ->
-                    let wEnv' = wEnv {leIxVars = IM.insert v j (leIxVars wEnv)}
-                     in lowerAccumSerial pOp wOut wEnv' body
+              rangeM lo hi $ \j ->
+                let wEnv' = wEnv {leIxVars = IM.insert v j (leIxVars wEnv)}
+                 in lowerAccumSerialDigest pOp dig wEnv' body
           else rangeM 0 (fromIntegral n) $ \j ->
             let env' = env {leIxVars = IM.insert v j (leIxVars env)}
-             in lowerAccumSerial pOp outPtr env' body
+             in lowerAccumSerialDigest pOp dig env' body
       AccumWhen c body -> do
         cond <- evalExprE env c
         whenM_ cond (mapM_ go body)
@@ -2125,7 +2274,7 @@ copyFrozenMTabWithPost resId dig sVar isMan ixVar postBs env nElems =
           Just Refl ->
             rangeM 0 (fromIntegral nElems) $ \i -> do
               v <- peekElemOff srcPtr i
-              when isMan $ pokeElemOff (lookupDigestPtr @a dig env) v i
+              when isMan $ writeDigestElemE @a env dig v i
               let env1 =
                     env
                       { leIxVars = IM.insert ixVar i (leIxVars env),
@@ -2177,7 +2326,7 @@ lowerContractClusterCPU simdDict cfg mSched pSR hg spec rootTree prols dig sVar 
       m0 ()
     writeRootOut wEnv outIdx val =
       withJanusType @a @e0 $ do
-        when isMan $ pokeElemOff (lookupDigestPtr @a dig wEnv) val outIdx
+        when isMan $ writeDigestElemE @a wEnv dig val outIdx
         let wEnv1 =
               wEnv
                 { leIxVars = IM.insert ixVar outIdx (leIxVars wEnv),
@@ -2200,11 +2349,12 @@ lowerContractClusterCPU simdDict cfg mSched pSR hg spec rootTree prols dig sVar 
         Nothing ->
           case IM.lookup eid opArr of
             Just (ContractOperand opN _) ->
-              withJanusType @a @e0 $ peekElemOff (lookupNodePtr opN wEnv) idx
+              readNodeElemE wEnv opN idx
             Nothing -> error ("lowerContractClusterCPU: missing operand " <> show eid)
 
-    -- Represent a child contraction result as either a materialized pointer OR a zero-copy leaf ID!
-    go :: Bool -> Int -> ContractionTree -> m (Either Int (e (Ptr a)), Int)
+    -- Represent a child contraction result as either a materialized pointer
+    -- (with optional physical TensorLayout) OR a zero-copy leaf ID!
+    go :: Bool -> Int -> ContractionTree -> m (Either Int (e (Ptr a), Maybe (TensorLayout, [Int])), Int)
     go isRoot st0 (CLeaf eid survLs) =
       case IM.lookup eid opArr of
         Nothing -> error ("lowerContractClusterCPU: missing operand " <> show eid)
@@ -2213,7 +2363,7 @@ lowerContractClusterCPU simdDict cfg mSched pSR hg spec rootTree prols dig sVar 
             then
               if IM.member eid prols
                 then pure (Left eid, st0 + 1)
-                else pure (Right (lookupNodePtr opNode env), st0 + 1)
+                else pure (Right (lookupNodePtr opNode env, nodeLayoutInfo env opNode), st0 + 1)
             else do
               let nOut = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 survLs
                   dstPtr = slotPtr st0
@@ -2257,7 +2407,7 @@ lowerContractClusterCPU simdDict cfg mSched pSR hg spec rootTree prols dig sVar 
                   if isRoot
                     then writeRootOut env outIdx valOut
                     else pokeElemOff dstPtr valOut outIdx
-              pure (Right dstPtr, st0 + 1)
+              pure (Right (dstPtr, Nothing), st0 + 1)
     go isRoot st0 (CBinary meta lTree rTree) = do
       (lhsSrc, st1) <- go False st0 lTree
       (rhsSrc, st2) <- go False st1 rTree
@@ -2268,12 +2418,12 @@ lowerContractClusterCPU simdDict cfg mSched pSR hg spec rootTree prols dig sVar 
           nDim = product [IM.findWithDefault 1 v verts | v <- bsN meta]
           kDim = product [IM.findWithDefault 1 v verts | v <- bsK meta]
           canBlis = ccEnableTiling cfg && hasK && mDim >= 4 && nDim >= 4 && kDim >= 4
-          runBlisPtrs lP rP oP =
+          runBlisPtrs mLayL mLayR mLayO lP rP oP =
             case (ccEnableSIMD cfg, simdDict) of
               (True, HasCPUSIMD) ->
-                lowerBLISContractSIMD @sr @a (ccUseParallel cfg) (ccParallelThreshold cfg) (cpuNumCores (ccHardwareProfile cfg)) (clSizeBytes (cpuL2 (ccHardwareProfile cfg))) mSched pSR verts meta lP rP oP
+                lowerBLISContractSIMDWithLayouts @sr @a (ccUseParallel cfg) (ccParallelThreshold cfg) (cpuNumCores (ccHardwareProfile cfg)) (clSizeBytes (cpuL2 (ccHardwareProfile cfg))) mSched pSR verts meta mLayL mLayR mLayO lP rP oP
               _ ->
-                lowerBLISContractGeneric @sr @a (ccUseParallel cfg) (ccParallelThreshold cfg) mSched pSR verts meta lP rP oP
+                lowerBLISContractGenericWithLayouts @sr @a (ccUseParallel cfg) (ccParallelThreshold cfg) mSched pSR verts meta mLayL mLayR mLayO lP rP oP
           -- When both sides are materialized pointers and this is non-root, use fast pointer path
           runWithEnv ::
             forall m0 e0.
@@ -2290,15 +2440,16 @@ lowerContractClusterCPU simdDict cfg mSched pSR hg spec rootTree prols dig sVar 
       if isRoot
         then do
           case (lhsSrc, rhsSrc) of
-            (Right lP, Right rP)
+            (Right (lP, mLayL), Right (rP, mLayR))
               | canBlis && isMan -> do
                   let rootMatPtr = lookupDigestPtr @a dig env
-                  runBlisPtrs lP rP rootMatPtr
+                      rootLay = digestLayoutInfo env dig
+                  runBlisPtrs mLayL mLayR rootLay lP rP rootMatPtr
                   when (not (null postBs)) $
                     dispatchRangeCPU cfg "tensor_cepilogue" nOut env $ \(wEnv :: LowerEnv m0 e0) lo hi ->
                       withJanusType @a @e0 $
                         rangeHintM (LoopHint {lhUnroll = Nothing, lhIvdep = True, lhStep = 1}) lo hi $ \outIdx -> do
-                          val <- peekElemOff (lookupDigestPtr @a dig wEnv) outIdx
+                          val <- readDigestElemE @a wEnv dig outIdx
                           let wEnv1 =
                                 wEnv
                                   { leIxVars = IM.insert ixVar outIdx (leIxVars wEnv),
@@ -2313,26 +2464,26 @@ lowerContractClusterCPU simdDict cfg mSched pSR hg spec rootTree prols dig sVar 
             _ ->
               let rdL = case lhsSrc of
                     Left eid -> evalLeafAt env eid
-                    Right p -> withJanusType @a @e (peekElemOff p)
+                    Right (p, mLay) -> readPtrWithLayout mLay p
                   rdR = case rhsSrc of
                     Left eid -> evalLeafAt env eid
-                    Right p -> withJanusType @a @e (peekElemOff p)
+                    Right (p, mLay) -> readPtrWithLayout mLay p
                in runWithEnv env rdL rdR (writeRootOut env) 0 (fromIntegral nOut)
-          pure (Right dstPtr, st2 + 1)
+          pure (Right (dstPtr, Nothing), st2 + 1)
         else do
           case (lhsSrc, rhsSrc) of
-            (Right lP, Right rP)
-              | canBlis -> runBlisPtrs lP rP dstPtr
+            (Right (lP, mLayL), Right (rP, mLayR))
+              | canBlis -> runBlisPtrs mLayL mLayR Nothing lP rP dstPtr
             _ ->
               let rdL = case lhsSrc of
                     Left eid -> evalLeafAt env eid
-                    Right p -> withJanusType @a @e (peekElemOff p)
+                    Right (p, mLay) -> readPtrWithLayout mLay p
                   rdR = case rhsSrc of
                     Left eid -> evalLeafAt env eid
-                    Right p -> withJanusType @a @e (peekElemOff p)
+                    Right (p, mLay) -> readPtrWithLayout mLay p
                   wrO outIdx val = withJanusType @a @e (pokeElemOff dstPtr val outIdx)
                in runWithEnv env rdL rdR wrO 0 (fromIntegral nOut)
-          pure (Right dstPtr, st2 + 1)
+          pure (Right (dstPtr, Nothing), st2 + 1)
 
 --------------------------------------------------------------------------------
 -- 7. Top-Level Direct In-Janus Lowering & Convenience Runners

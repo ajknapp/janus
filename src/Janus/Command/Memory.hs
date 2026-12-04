@@ -90,9 +90,19 @@ instance (JanusCTyped a) => ExpPtr (JanusCT t) a where
   ptrAdd (JanusC p) (JanusC i) = JanusC $ do
     RVal p' <- p
     RVal i' <- i
-    let JCType spec dec = voidPtrType
+    let charPtrSpec = DeclSpec [] [] (Tchar Nothing noLoc) noLoc
+        charPtrDec = Ptr [] (DeclRoot noLoc) noLoc
     JCType spec' dec' <- getJanusCType (Proxy @(Ptr a))
-    pure $ RVal $ Cast (Type spec' dec' noLoc) (BinOp Add (Cast (Type spec dec noLoc) p' noLoc) i' noLoc) noLoc
+    let isZeroLit = case i' of
+          Const (IntConst _ _ 0 _) _ -> True
+          Const (LongIntConst _ _ 0 _) _ -> True
+          Const (LongLongIntConst _ _ 0 _) _ -> True
+          _ -> False
+        resExp =
+          if isZeroLit
+            then Cast (Type spec' dec' noLoc) p' noLoc
+            else Cast (Type spec' dec' noLoc) (BinOp Add (Cast (Type charPtrSpec charPtrDec noLoc) p' noLoc) i' noLoc) noLoc
+    pure $ RVal resExp
   ptrIndex (JanusC p) (JanusC i) = JanusC $ do
     RVal p' <- p
     RVal i' <- i

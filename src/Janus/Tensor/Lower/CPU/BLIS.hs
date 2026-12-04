@@ -26,7 +26,13 @@
 module Janus.Tensor.Lower.CPU.BLIS
   ( -- * BLIS 5-Loop Contraction Microkernels
     lowerBLISContractSIMD,
+    lowerBLISContractSIMDWithLayouts,
     lowerBLISContractGeneric,
+    lowerBLISContractGenericWithLayouts,
+
+    -- * Layout-Aware Element Read / Write Helpers
+    readPtrWithLayout,
+    writePtrWithLayout,
 
     -- * L1-Tiled 2D Transpose
     lowerTiledTransposeCPU,
@@ -43,6 +49,7 @@ where
 import Control.Monad (forM_, when)
 import Data.Int (Int32, Int64)
 import qualified Data.IntMap.Strict as IM
+import Data.Maybe (isNothing)
 import Data.Proxy (Proxy (..))
 import Data.Typeable ((:~:) (Refl), eqT)
 import Data.Word (Word8)
@@ -80,8 +87,15 @@ import Janus.Fix (LocalArgs (..))
 import Janus.Tensor.Algebra
   ( StandardSR,
     TensorMonoid (..),
-    TensorScalar,
+    TensorScalar (..),
     TensorSemiring (..),
+  )
+import Janus.Tensor.Compile.Layout
+  ( LayoutAddrE (..),
+    TensorLayout,
+    decomposeFlatRowMajorM,
+    evalLayoutAddrM,
+    layoutRequiresMasking,
   )
 import Janus.Tensor.Compile.LoopSchedule (CPUMicroSchedule (..))
 import Janus.Tensor.Contract.Hypergraph (BinaryStepMeta (..), IndexId)
@@ -98,6 +112,54 @@ computeAxisStrides verts labels =
       go _ [] = []
       go stride ((v, d) : rest) = (v, stride) : go (stride * d) rest
    in IM.fromListWith (+) (go 1 revDims)
+
+-- | Read a scalar from @ptr@ at logical flat row-major ordinal @flatOrd@,
+-- transparently applying any non-default physical 'TensorLayout'. When
+-- @Nothing@, compiles directly to @peekElemOff ptr flatOrd@ with zero overhead.
+readPtrWithLayout ::
+  forall a m e.
+  (CmdJanus m e, TensorScalar a) =>
+  Maybe (TensorLayout, [Int]) ->
+  e (Ptr a) ->
+  e Int64 ->
+  m (e a)
+readPtrWithLayout mLay ptr flatOrd =
+  withJanusType @a @e $
+    case mLay of
+      Just (lay, dims) -> do
+        coords <- decomposeFlatRowMajorM dims flatOrd
+        addr <- evalLayoutAddrM dims lay coords
+        if not (layoutRequiresMasking lay)
+          then peekElemOff ptr (laeOffset addr)
+          else do
+            resRef <- newRef (ifThenElse (laeIsImplicitUnit addr) (scalarOneE (Proxy @a)) (scalarZeroE (Proxy @a)))
+            whenM_ (laeInMemory addr) $ do
+              v <- peekElemOff ptr (laeOffset addr)
+              writeRef resRef v
+            readRef resRef
+      Nothing -> peekElemOff ptr flatOrd
+
+-- | Write a scalar to @ptr@ at logical flat row-major ordinal @flatOrd@,
+-- transparently applying any non-default physical 'TensorLayout'. When
+-- @Nothing@, compiles directly to @pokeElemOff ptr val flatOrd@ with zero overhead.
+writePtrWithLayout ::
+  forall a m e.
+  (CmdJanus m e, TensorScalar a) =>
+  Maybe (TensorLayout, [Int]) ->
+  e (Ptr a) ->
+  e a ->
+  e Int64 ->
+  m ()
+writePtrWithLayout mLay dstP val flatOrd =
+  withJanusType @a @e $
+    case mLay of
+      Just (lay, dims) -> do
+        coords <- decomposeFlatRowMajorM dims flatOrd
+        addr <- evalLayoutAddrM dims lay coords
+        if not (layoutRequiresMasking lay)
+          then pokeElemOff dstP val (laeOffset addr)
+          else whenM_ (laeInMemory addr) (pokeElemOff dstP val (laeOffset addr))
+      Nothing -> pokeElemOff dstP val flatOrd
 
 -- | Allocate a 64-byte-aligned panel buffer: uses stack storage via
 -- 'withStackBytes' when @<= 4096@ bytes (safe inside Argobots ULTs), and the
@@ -542,6 +604,45 @@ lowerBLISContractSIMD ::
   e (Ptr a) -> -- outPtr
   m ()
 lowerBLISContractSIMD usePar parThresh numCores0 l2Bytes0 mSched pSR verts meta lhsPtr rhsPtr outPtr =
+  lowerBLISContractSIMDWithLayouts
+    usePar
+    parThresh
+    numCores0
+    l2Bytes0
+    mSched
+    pSR
+    verts
+    meta
+    Nothing
+    Nothing
+    Nothing
+    lhsPtr
+    rhsPtr
+    outPtr
+
+-- | Layout-aware variant of 'lowerBLISContractSIMD'. When LHS/RHS have custom
+-- physical 'TensorLayout's (e.g., Morton/Hilbert/ColMajor/Tiled), @packA@ and
+-- @packB@ unpack on the fly in \(O(MK + KN)\) so 100% of the \(O(MNK)\)
+-- compute still runs on the full AVX-512\/AVX2\/SSE2 BLIS microkernel.
+lowerBLISContractSIMDWithLayouts ::
+  forall sr a m e.
+  (CmdParSIMDWorker m e, TensorSemiring sr a) =>
+  Bool -> -- useParallel
+  Int -> -- parallelThreshold
+  Int -> -- physical core count
+  Int -> -- private L2 cache size in bytes
+  Maybe CPUMicroSchedule ->
+  Proxy sr ->
+  IM.IntMap Int ->
+  BinaryStepMeta ->
+  Maybe (TensorLayout, [Int]) -> -- optional LHS layout
+  Maybe (TensorLayout, [Int]) -> -- optional RHS layout
+  Maybe (TensorLayout, [Int]) -> -- optional output layout
+  e (Ptr a) -> -- lhsPtr
+  e (Ptr a) -> -- rhsPtr
+  e (Ptr a) -> -- outPtr
+  m ()
+lowerBLISContractSIMDWithLayouts usePar parThresh numCores0 l2Bytes0 mSched pSR verts meta mLayA mLayB mLayC lhsPtr rhsPtr outPtr =
   let bDim = product [IM.findWithDefault 1 v verts | v <- bsBatch meta]
       mDim = product [IM.findWithDefault 1 v verts | v <- bsM meta]
       nDim = product [IM.findWithDefault 1 v verts | v <- bsN meta]
@@ -553,21 +654,21 @@ lowerBLISContractSIMD usePar parThresh numCores0 l2Bytes0 mSched pSR verts meta 
         (True, Just Refl, Just Refl, _) ->
           let vw = maybe 8 cmsVecWidth mSched
            in if vw >= 16
-                then runBLISSIMD BLISFloat16 usePar parThresh numCores l2Bytes mSched verts meta bDim mDim nDim kDim lhsPtr rhsPtr outPtr
+                then runBLISSIMD BLISFloat16 usePar parThresh numCores l2Bytes mSched verts meta mLayA mLayB mLayC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
                 else
                   if vw >= 8
-                    then runBLISSIMD BLISFloat8 usePar parThresh numCores l2Bytes mSched verts meta bDim mDim nDim kDim lhsPtr rhsPtr outPtr
-                    else runBLISSIMD BLISFloat4 usePar parThresh numCores l2Bytes mSched verts meta bDim mDim nDim kDim lhsPtr rhsPtr outPtr
+                    then runBLISSIMD BLISFloat8 usePar parThresh numCores l2Bytes mSched verts meta mLayA mLayB mLayC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
+                    else runBLISSIMD BLISFloat4 usePar parThresh numCores l2Bytes mSched verts meta mLayA mLayB mLayC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
         (True, Just Refl, _, Just Refl) ->
           let vw = maybe 4 cmsVecWidth mSched
            in if vw >= 8
-                then runBLISSIMD BLISDouble8 usePar parThresh numCores l2Bytes mSched verts meta bDim mDim nDim kDim lhsPtr rhsPtr outPtr
+                then runBLISSIMD BLISDouble8 usePar parThresh numCores l2Bytes mSched verts meta mLayA mLayB mLayC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
                 else
                   if vw >= 4
-                    then runBLISSIMD BLISDouble4 usePar parThresh numCores l2Bytes mSched verts meta bDim mDim nDim kDim lhsPtr rhsPtr outPtr
-                    else runBLISSIMD BLISDouble2 usePar parThresh numCores l2Bytes mSched verts meta bDim mDim nDim kDim lhsPtr rhsPtr outPtr
+                    then runBLISSIMD BLISDouble4 usePar parThresh numCores l2Bytes mSched verts meta mLayA mLayB mLayC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
+                    else runBLISSIMD BLISDouble2 usePar parThresh numCores l2Bytes mSched verts meta mLayA mLayB mLayC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
         _ ->
-          lowerBLISContractGeneric usePar parThresh mSched pSR verts meta lhsPtr rhsPtr outPtr
+          lowerBLISContractGenericWithLayouts usePar parThresh mSched pSR verts meta mLayA mLayB mLayC lhsPtr rhsPtr outPtr
 
 runBLISSIMD ::
   forall v a m e.
@@ -584,6 +685,9 @@ runBLISSIMD ::
   Maybe CPUMicroSchedule ->
   IM.IntMap Int ->
   BinaryStepMeta ->
+  Maybe (TensorLayout, [Int]) ->
+  Maybe (TensorLayout, [Int]) ->
+  Maybe (TensorLayout, [Int]) ->
   Int ->
   Int ->
   Int ->
@@ -592,7 +696,7 @@ runBLISSIMD ::
   e (Ptr a) ->
   e (Ptr a) ->
   m ()
-runBLISSIMD shape usePar parThresh numCores l2Bytes mSched verts meta bDim mDim nDim kDim lhsPtr rhsPtr outPtr =
+runBLISSIMD shape usePar parThresh numCores l2Bytes mSched verts meta mLayA mLayB mLayC bDim mDim nDim kDim lhsPtr rhsPtr outPtr =
   withJanusType @a @e $
     withJanusType @Int64 @e $ do
       let vInt = fromIntegral (natVal (Proxy @v)) :: Int
@@ -639,7 +743,8 @@ runBLISSIMD shape usePar parThresh numCores l2Bytes mSched verts meta bDim mDim 
           outStrides = computeAxisStrides verts (bsOutLabels meta)
           -- Contiguity flags for vectorized packB / pointer-hoisted packA / direct C stores
           aContigK =
-            length (bsM meta) <= 1
+            isNothing mLayA
+              && length (bsM meta) <= 1
               && length (bsK meta) <= 1
               && (null (bsK meta) || IM.findWithDefault 0 (headDef 0 (bsK meta)) lhsStrides == 1)
           aStrideM =
@@ -647,7 +752,8 @@ runBLISSIMD shape usePar parThresh numCores l2Bytes mSched verts meta bDim mDim 
               then 0
               else IM.findWithDefault kDim (headDef 0 (bsM meta)) lhsStrides
           bContigN =
-            length (bsK meta) <= 1
+            isNothing mLayB
+              && length (bsK meta) <= 1
               && length (bsN meta) <= 1
               && (null (bsN meta) || IM.findWithDefault 0 (headDef 0 (bsN meta)) rhsStrides == 1)
           bStrideK =
@@ -655,7 +761,8 @@ runBLISSIMD shape usePar parThresh numCores l2Bytes mSched verts meta bDim mDim 
               then 0
               else IM.findWithDefault nDim (headDef 0 (bsK meta)) rhsStrides
           cContig =
-            length (bsM meta) <= 1
+            isNothing mLayC
+              && length (bsM meta) <= 1
               && length (bsN meta) <= 1
               && (null (bsN meta) || IM.findWithDefault 0 (headDef 0 (bsN meta)) outStrides == 1)
           cStrideM =
@@ -740,7 +847,7 @@ runBLISSIMD shape usePar parThresh numCores l2Bytes mSched verts meta bDim mDim 
                                           wBBatch
                                             + linearizeComposite verts (bsK meta) rhsStrides kI
                                             + linearizeComposite verts (bsN meta) rhsStrides nI
-                                     in peekElemOff wR off
+                                     in readPtrWithLayout mLayB wR off
                                in packBPanelRangeSIMD
                                     (Proxy @v)
                                     0
@@ -827,7 +934,7 @@ runBLISSIMD shape usePar parThresh numCores l2Bytes mSched verts meta bDim mDim 
                                               wABatch
                                                 + linearizeComposite verts (bsM meta) lhsStrides mI
                                                 + linearizeComposite verts (bsK meta) lhsStrides kI
-                                         in peekElemOff wL off
+                                         in readPtrWithLayout mLayA wL off
                                   rangeM 0 nMcChunks $ \icChunk -> do
                                     let cIrLo = irLo + icChunk * mcPEW
                                         cIrHi = minW irHi (cIrLo + mcPEW)
@@ -1060,7 +1167,7 @@ runBLISSIMD shape usePar parThresh numCores l2Bytes mSched verts meta bDim mDim 
                                                   aBatchOff
                                                     + linearizeComposite verts (bsM meta) lhsStrides mI
                                                     + linearizeComposite verts (bsK meta) lhsStrides kI
-                                             in peekElemOff lP off
+                                             in readPtrWithLayout mLayA lP off
                                       packAPanelRange mr 0 aContigK aStrideM aBatchOff lP mE curKc p0 0 (fromIntegral nIrTotal) readA0 packAAllBuf
                                       let nGrain =
                                             let g = (nJr + numCoresE - 1) `quotient` numCoresE
@@ -1134,9 +1241,9 @@ runBLISSIMD shape usePar parThresh numCores l2Bytes mSched verts meta bDim mDim 
                             bBatchOff = linearizeComposite verts (bsBatch meta) rhsStrides bIdx
                             cBatchOff = linearizeComposite verts (bsBatch meta) outStrides bIdx
                             readA mI kI =
-                              peekElemOff lP (aBatchOff + linearizeComposite verts (bsM meta) lhsStrides mI + linearizeComposite verts (bsK meta) lhsStrides kI)
+                              readPtrWithLayout mLayA lP (aBatchOff + linearizeComposite verts (bsM meta) lhsStrides mI + linearizeComposite verts (bsK meta) lhsStrides kI)
                             readB kI nI =
-                              peekElemOff rP (bBatchOff + linearizeComposite verts (bsK meta) rhsStrides kI + linearizeComposite verts (bsN meta) rhsStrides nI)
+                              readPtrWithLayout mLayB rP (bBatchOff + linearizeComposite verts (bsK meta) rhsStrides kI + linearizeComposite verts (bsN meta) rhsStrides nI)
                         rangeM 0 (fromIntegral nNcTiles) $ \jcIdx -> do
                           let j0 = jcIdx * ncE
                               curNc = minI ncE (nE - j0)
@@ -1165,7 +1272,7 @@ runBLISSIMD shape usePar parThresh numCores l2Bytes mSched verts meta bDim mDim 
                                     cBatchOff
                                       + linearizeComposite verts (bsM meta) outStrides (i0 + r)
                                       + linearizeComposite verts (bsN meta) outStrides (j0 + c)
-                              pokeElemOff oP val outOff
+                              writePtrWithLayout mLayC oP val outOff
 
       let dispatchNC ::
             forall m0 e0.
@@ -1245,6 +1352,38 @@ lowerBLISContractGeneric ::
   e (Ptr a) ->
   m ()
 lowerBLISContractGeneric usePar parThresh mSched pSR verts meta lhsPtr rhsPtr outPtr =
+  lowerBLISContractGenericWithLayouts
+    usePar
+    parThresh
+    mSched
+    pSR
+    verts
+    meta
+    Nothing
+    Nothing
+    Nothing
+    lhsPtr
+    rhsPtr
+    outPtr
+
+-- | Layout-aware variant of 'lowerBLISContractGeneric'.
+lowerBLISContractGenericWithLayouts ::
+  forall sr a m e.
+  (CmdParWorker m e, TensorSemiring sr a) =>
+  Bool ->
+  Int ->
+  Maybe CPUMicroSchedule ->
+  Proxy sr ->
+  IM.IntMap Int ->
+  BinaryStepMeta ->
+  Maybe (TensorLayout, [Int]) ->
+  Maybe (TensorLayout, [Int]) ->
+  Maybe (TensorLayout, [Int]) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  m ()
+lowerBLISContractGenericWithLayouts usePar parThresh mSched pSR verts meta mLayA mLayB mLayC lhsPtr rhsPtr outPtr =
   withJanusType @a @e $
     withJanusType @Int64 @e $ do
       let bDim = product [IM.findWithDefault 1 v verts | v <- bsBatch meta]
@@ -1300,7 +1439,8 @@ lowerBLISContractGeneric usePar parThresh mSched pSR verts meta lhsPtr rhsPtr ou
                         jHi = minI nE (j0 + tNE)
                     -- Zero-initialize C[b, m, j0..jHi)
                     rangeM j0 jHi $ \j ->
-                      pokeElemOff
+                      writePtrWithLayout
+                        mLayC
                         oP
                         (semiringZero pSR (Proxy @a))
                         (cBase + linearizeComposite verts (bsN meta) outStrides j)
@@ -1311,14 +1451,14 @@ lowerBLISContractGeneric usePar parThresh mSched pSR verts meta lhsPtr rhsPtr ou
                       rangeM j0 jHi $ \j -> do
                         let bNBase = bBatch + linearizeComposite verts (bsN meta) rhsStrides j
                             cOff = cBase + linearizeComposite verts (bsN meta) outStrides j
-                        accRef <- newRef =<< peekElemOff oP cOff
+                        accRef <- newRef =<< readPtrWithLayout mLayC oP cOff
                         rangeHintM kHint p0 pHi $ \k -> do
-                          va <- peekElemOff lP (aBase + linearizeComposite verts (bsK meta) lhsStrides k)
-                          vb <- peekElemOff rP (bNBase + linearizeComposite verts (bsK meta) rhsStrides k)
+                          va <- readPtrWithLayout mLayA lP (aBase + linearizeComposite verts (bsK meta) lhsStrides k)
+                          vb <- readPtrWithLayout mLayB rP (bNBase + linearizeComposite verts (bsK meta) rhsStrides k)
                           cur <- readRef accRef
                           writeRef accRef (semiringFMA pSR cur va vb)
                         fin <- readRef accRef
-                        pokeElemOff oP fin cOff
+                        writePtrWithLayout mLayC oP fin cOff
 
       if doPar
         then do

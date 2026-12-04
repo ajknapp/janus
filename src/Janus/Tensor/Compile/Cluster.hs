@@ -258,7 +258,8 @@ data FusedCluster where
       ckpSpec :: !(KernelPrimSpec inShapes i a),
       ckpArgs :: !(HNodeArgs inShapes a),
       ckpNumElems :: !Int,
-      ckpElemBytes :: !Int
+      ckpElemBytes :: !Int,
+      ckpExtraScratchBytes :: !Int
     } ->
     FusedCluster
 
@@ -307,6 +308,7 @@ clusterExtraScratchBytes = \case
   ClusterAssocScan {casExtraScratchBytes = b} -> b
   ClusterContract {ccExtraScratchBytes = b} -> b
   ClusterRunST {crstExtraScratchBytes = b} -> b
+  ClusterKernelPrim {ckpExtraScratchBytes = b} -> b
   _ -> 0
 
 -- | Collect all external buffer 'Digest's read by a cluster (excluding inputs
