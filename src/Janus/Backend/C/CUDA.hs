@@ -41,10 +41,13 @@ module Janus.Backend.C.CUDA
     mkCUDAFeatureMap,
 
     -- * CSE-Backed CUDA Inspection & Kernel Launch Entrypoints
+    showJanusCUDAWithBounds,
     showJanusCUDAWith,
     showJanusCUDA,
     printJanusCUDAWith,
     printJanusCUDA,
+    withJanusCUDAFnWithBounds,
+    withJanusCUDAWithBounds,
     withJanusCUDAFnWith,
     withJanusCUDAWith,
     withJanusCUDAFn,
@@ -172,9 +175,12 @@ type JanusCUDACSEEval r = JanusCUDAEval (CSETarget r)
 mkCUDAFeatureMap :: CUDAFeatures -> TargetFeatureMap
 mkCUDAFeatureMap fs = DHM.singleton cudaFeatureKey (Identity fs)
 
+showJanusCUDAWithBounds :: forall r. (JanusCUDACSEParam r) => CUDAFeatures -> Maybe (Int, Int) -> Bool -> String -> r -> String
+showJanusCUDAWithBounds fs mBounds restrictPtrs name a =
+  showRawJanusCUDAWithBounds fs mBounds restrictPtrs name (withCSEWithFeatures (mkCUDAFeatureMap fs) a)
+
 showJanusCUDAWith :: forall r. (JanusCUDACSEParam r) => CUDAFeatures -> String -> r -> String
-showJanusCUDAWith fs name a =
-  showRawJanusCUDAWith fs name (withCSEWithFeatures (mkCUDAFeatureMap fs) a)
+showJanusCUDAWith fs = showJanusCUDAWithBounds fs Nothing False
 
 showJanusCUDA :: forall r. (JanusCUDACSEParam r) => String -> r -> String
 showJanusCUDA = showJanusCUDAWith cudaSM80
@@ -184,6 +190,43 @@ printJanusCUDAWith fs = putStrLn . showJanusCUDAWith fs "janus_main"
 
 printJanusCUDA :: (JanusCUDACSEParam r) => r -> IO ()
 printJanusCUDA = putStrLn . showJanusCUDA "janus_main"
+
+withJanusCUDAFnWithBounds ::
+  forall r a.
+  (JanusCUDACSEEvaluate r) =>
+  CUDAFeatures ->
+  Maybe (Int, Int) ->
+  Bool ->
+  CUdevice ->
+  CUctx ->
+  CBuildConfig ->
+  r ->
+  (CUfunction -> (CUlaunchConfig -> JanusCUDACSEEval r) -> IO a) ->
+  IO a
+withJanusCUDAFnWithBounds reqFeatures mBounds restrictPtrs dev ctx config f k =
+  withRawJanusCUDAFnWithBounds
+    reqFeatures
+    mBounds
+    restrictPtrs
+    dev
+    ctx
+    config
+    (withCSEWithFeatures (mkCUDAFeatureMap reqFeatures) f)
+    k
+
+withJanusCUDAWithBounds ::
+  (JanusCUDACSEEvaluate r) =>
+  CUDAFeatures ->
+  Maybe (Int, Int) ->
+  Bool ->
+  CUdevice ->
+  CUctx ->
+  CBuildConfig ->
+  r ->
+  ((CUlaunchConfig -> JanusCUDACSEEval r) -> IO a) ->
+  IO a
+withJanusCUDAWithBounds fs mBounds restrictPtrs dev ctx config f k =
+  withJanusCUDAFnWithBounds fs mBounds restrictPtrs dev ctx config f (const k)
 
 withJanusCUDAFnWith ::
   forall r a.
@@ -195,14 +238,7 @@ withJanusCUDAFnWith ::
   r ->
   (CUfunction -> (CUlaunchConfig -> JanusCUDACSEEval r) -> IO a) ->
   IO a
-withJanusCUDAFnWith reqFeatures dev ctx config f k =
-  withRawJanusCUDAFnWith
-    reqFeatures
-    dev
-    ctx
-    config
-    (withCSEWithFeatures (mkCUDAFeatureMap reqFeatures) f)
-    k
+withJanusCUDAFnWith reqFeatures = withJanusCUDAFnWithBounds reqFeatures Nothing False
 
 withJanusCUDAWith ::
   (JanusCUDACSEEvaluate r) =>

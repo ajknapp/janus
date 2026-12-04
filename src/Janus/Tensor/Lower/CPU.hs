@@ -105,6 +105,7 @@ import Janus.Backend.C (JanusCCSE, JanusCMCSE, PortableC, showJanusC, withJanusC
 import Janus.Backend.C.Build (CBuildConfig)
 import Janus.Backend.C.Hardware
   ( CPUProfile (..),
+    CacheLevel (..),
     HardwareProfile (..),
     MathPrecisionPolicy (..),
     defaultCPUProfile,
@@ -1334,6 +1335,7 @@ lowerStageCPU simdDict cfg mTreeOverride extraBaseOff env (SomeStage dig node nE
               lowerTiledTransposeCPU
                 (ccUseParallel cfg)
                 (ccParallelThreshold cfg)
+                (cpuNumCores (ccHardwareProfile cfg))
                 32
                 (sixEvalSize (leDimEnv env) sb)
                 (sixEvalSize (leDimEnv env) sa)
@@ -1620,7 +1622,7 @@ lowerAssocScanCPUKoggeStone ::
   m ()
 lowerAssocScanCPUKoggeStone cfg pOp srcPtr dstPtr extraBuf nElems =
   if ccUseParallel cfg && nElems >= 2
-    then lowerTwoPassAssocScanCPU pOp srcPtr dstPtr extraBuf nElems
+    then lowerTwoPassAssocScanCPU pOp (cpuNumCores (ccHardwareProfile cfg)) srcPtr dstPtr extraBuf nElems
     else lowerAssocScanCPUSerial pOp srcPtr dstPtr nElems
 
 gatherHViews ::
@@ -1728,6 +1730,8 @@ lowerContractTreeCPU simdDict cfg mSched pSR hg spec rootTree extraBuf finalOutP
             lowerBLISContractSIMD @sr @a
               (ccUseParallel cfg)
               (ccParallelThreshold cfg)
+              (cpuNumCores (ccHardwareProfile cfg))
+              (clSizeBytes (cpuL2 (ccHardwareProfile cfg)))
               mSched
               pSR
               verts
@@ -2267,7 +2271,7 @@ lowerContractClusterCPU simdDict cfg mSched pSR hg spec rootTree prols dig sVar 
           runBlisPtrs lP rP oP =
             case (ccEnableSIMD cfg, simdDict) of
               (True, HasCPUSIMD) ->
-                lowerBLISContractSIMD @sr @a (ccUseParallel cfg) (ccParallelThreshold cfg) mSched pSR verts meta lP rP oP
+                lowerBLISContractSIMD @sr @a (ccUseParallel cfg) (ccParallelThreshold cfg) (cpuNumCores (ccHardwareProfile cfg)) (clSizeBytes (cpuL2 (ccHardwareProfile cfg))) mSched pSR verts meta lP rP oP
               _ ->
                 lowerBLISContractGeneric @sr @a (ccUseParallel cfg) (ccParallelThreshold cfg) mSched pSR verts meta lP rP oP
           -- When both sides are materialized pointers and this is non-root, use fast pointer path

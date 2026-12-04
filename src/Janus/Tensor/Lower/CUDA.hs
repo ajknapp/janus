@@ -102,9 +102,9 @@ import Janus.Backend.C.CUDA
     launchCUDAMWithFeatures,
     launchCUDAIOM,
     showJanusCUDA,
-    showJanusCUDAWith,
+    showJanusCUDAWithBounds,
     withCuDeviceArray,
-    withJanusCUDAWith,
+    withJanusCUDAWithBounds,
   )
 import Janus.Backend.C.CUDA.Foreign
   ( CUctx,
@@ -239,10 +239,12 @@ import Janus.Tensor.Lower.CPU
   )
 import Janus.Tensor.Lower.CUDA.Kernels
   ( GemmStrides (..),
+    canUseWarpTiledGemmFP32,
     cudaRegTiledGemmKernel,
     cudaTiledTransposeKernel,
     cudaVecCopyKernel,
     cudaWMMAGemmTF32Kernel,
+    cudaWarpTiledGemmFP32Kernel,
     cudaWarpReduceVal,
   )
 import Janus.Tensor.Types (mkTensorView)
@@ -350,6 +352,7 @@ type TensorCUDAKernel m e =
 newtype CUDARunner baseM = CUDARunner
   { crLaunch ::
       CUlaunchConfig ->
+      Maybe (Int, Int) ->
       (forall cudaM e. (CmdCUDA cudaM e) => TensorCUDAKernel cudaM e) ->
       baseM ()
   }
@@ -440,6 +443,21 @@ resolveBufRef env = \case
     withJanusType @a @e $
       fromVoidPtr (toVoidPtr (ptrAdd (leScratch env) (fromIntegral byteOff)))
 
+-- | Helper launching a kernel body that receives the reconstructed 'LowerEnv'
+-- with explicit @__launch_bounds__(maxThreadsPerBlock, minBlocksPerSM)@ hints.
+launchWithEnvBounds ::
+  (Monad baseM) =>
+  CUDARunner baseM ->
+  CUDAEnvSpec ->
+  CUlaunchConfig ->
+  Maybe (Int, Int) ->
+  (forall cudaM e. (CmdCUDA cudaM e) => LowerEnv cudaM e -> cudaM ()) ->
+  baseM ()
+launchWithEnvBounds runner envSpec lcfg mBounds body =
+  crLaunch runner lcfg mBounds $ \inArr scratchP outArr -> do
+    env <- buildCUDAEnv envSpec inArr scratchP outArr
+    body env
+
 -- | Helper launching a kernel body that receives the reconstructed 'LowerEnv'.
 launchWithEnv ::
   (Monad baseM) =>
@@ -448,10 +466,7 @@ launchWithEnv ::
   CUlaunchConfig ->
   (forall cudaM e. (CmdCUDA cudaM e) => LowerEnv cudaM e -> cudaM ()) ->
   baseM ()
-launchWithEnv runner envSpec lcfg body =
-  crLaunch runner lcfg $ \inArr scratchP outArr -> do
-    env <- buildCUDAEnv envSpec inArr scratchP outArr
-    body env
+launchWithEnv runner envSpec lcfg = launchWithEnvBounds runner envSpec lcfg Nothing
 
 --------------------------------------------------------------------------------
 -- 2. Polymorphic `CmdCUDA` Kernel Templates (Native GPU + CUDAIO + CUDADejaFu!)
@@ -787,11 +802,12 @@ launchGemmStepCUDA ::
   GemmStrides ->
   CUDABufRef -> -- A buffer
   CUDABufRef -> -- B buffer
+  Maybe CUDABufRef -> -- Optional direct output buffer (enables STG.E.128)
   (forall cudaM e. (CmdCUDA cudaM e) => LowerEnv cudaM e -> e Int64 -> e Int64 -> e Int64 -> e a -> cudaM ()) -> -- writeOut(env, b, m, n, val)
   baseM ()
-launchGemmStepCUDA runner envSpec cfg mSched pSR gs lhsRef rhsRef writeOut = do
+launchGemmStepCUDA runner envSpec cfg mSched pSR gs lhsRef rhsRef mDirectOutRef writeOut = do
   let gpu = cudaHardwareProfile cfg
-      trav = maybe TravRowMajor gmsTileTraversal mSched
+      trav = maybe TravMortonZ gmsTileTraversal mSched
       hasTf32Shape = any (\s -> wmmaElemTag s == "tf32") (gpuWMMAShapes gpu)
       wantWmmaTf32 =
         cudaEnableWMMA cfg
@@ -800,8 +816,12 @@ launchGemmStepCUDA runner envSpec cfg mSched pSR gs lhsRef rhsRef writeOut = do
           && gsM gs >= 8
           && gsN gs >= 8
           && gsK gs >= 8
-  case (wantWmmaTf32, eqT @sr @StandardSR, eqT @a @Float) of
-    (True, Just Refl, Just Refl) -> do
+      wantWarpTiledFP32 =
+        cudaBlockSize cfg >= 256
+          && cudaEnableVectorLoads cfg
+          && canUseWarpTiledGemmFP32 gs
+  case (wantWmmaTf32, wantWarpTiledFP32, eqT @sr @StandardSR, eqT @a @Float) of
+    (True, _, Just Refl, Just Refl) -> do
       let gX = max 1 ((gsN gs + 15) `div` 16)
           gY = max 1 ((gsM gs + 15) `div` 16)
           gZ = max 1 (gsBatch gs)
@@ -813,15 +833,29 @@ launchGemmStepCUDA runner envSpec cfg mSched pSR gs lhsRef rhsRef writeOut = do
           (resolveBufRef @Float env lhsRef)
           (resolveBufRef @Float env rhsRef)
           (writeOut env)
+    (False, True, Just Refl, Just Refl) -> do
+      let gX = max 1 ((gsN gs + 127) `div` 128)
+          gY = max 1 ((gsM gs + 127) `div` 128)
+          gZ = max 1 (gsBatch gs)
+          lcfg = mkLaunch3D gX gY gZ 256 1 1
+      launchWithEnvBounds runner envSpec lcfg (Just (256, 2)) $ \env ->
+        cudaWarpTiledGemmFP32Kernel
+          trav
+          gs
+          (resolveBufRef @Float env lhsRef)
+          (resolveBufRef @Float env rhsRef)
+          (fmap (resolveBufRef @Float env) mDirectOutRef)
+          (writeOut env)
     _ -> do
       -- Derive register-tiled geometry from Phase-3 GPUMicroSchedule, clamped
       -- by cudaBlockSize cfg so simulator/DejaFu configs stay fast while native
-      -- GPU configs unlock full 16x16 (256-thread) / 64x64 register-tiled CTAs!
+      -- GPU configs unlock full 16x16 (256-thread) register-tiled CTAs!
       let maxThreads = max 4 (cudaBlockSize cfg)
           (rawBx, rawBy) = maybe (min 16 (max 2 (cudaTileDim cfg)), min 16 (max 2 (cudaTileDim cfg))) (\(x, y, _) -> (x, y)) (gmsBlockDims <$> mSched)
           (bx, by) = clampBlock2D maxThreads rawBx rawBy
+          maxRegT = if maxThreads >= 128 then 8 else 4
           (tmRaw, tnRaw) = case gmsThreadTile <$> mSched of
-            Just (t0 : t1 : _) -> (max 1 (min 4 t0), max 1 (min 4 t1))
+            Just (t0 : t1 : _) -> (max 1 (min maxRegT t0), max 1 (min maxRegT t1))
             _ -> if maxThreads >= 64 then (4, 4) else (2, 2)
           tm = if gsM gs < by * tmRaw then max 1 (min tmRaw ((gsM gs + by - 1) `div` by)) else tmRaw
           tn = if gsN gs < bx * tnRaw then max 1 (min tnRaw ((gsN gs + bx - 1) `div` bx)) else tnRaw
@@ -1385,7 +1419,7 @@ launchContractTreeCUDA runner envSpec cfg mSched pSR hg spec rootTree extraBaseO
           dstRef = if isRoot then finalOutRef else slotRef st2
       case (cudaEnableRegisterTiling cfg, extractGemmStrides verts meta) of
         (True, Just gs) ->
-          launchGemmStepCUDA @sr @a runner envSpec cfg mSched pSR gs lhsRef rhsRef $ \(env :: LowerEnv cudaM e) bIdx mIdx nIdx val ->
+          launchGemmStepCUDA @sr @a runner envSpec cfg mSched pSR gs lhsRef rhsRef (Just dstRef) $ \(env :: LowerEnv cudaM e) bIdx mIdx nIdx val ->
             withJanusType @a @e $ do
               let dstP = resolveBufRef @a env dstRef
                   outOff =
@@ -1948,14 +1982,18 @@ launchContractClusterCUDA runner envSpec cfg mSched pSR hg spec rootTree prols d
           dstRef = slotRef st2
       case (cudaEnableRegisterTiling cfg, lhsSrc, rhsSrc, extractGemmStrides verts meta) of
         (True, Right lhsRef, Right rhsRef, Just gs) ->
-          launchGemmStepCUDA @sr @a runner envSpec cfg mSched pSR gs lhsRef rhsRef $ \(env :: LowerEnv cudaM e) bIdx mIdx nIdx val ->
-            let outOff =
-                  bIdx * fromIntegral (gsStrideCB gs)
-                    + mIdx * fromIntegral (gsStrideCM gs)
-                    + nIdx * fromIntegral (gsStrideCN gs)
-             in if isRoot
-                  then writeRoot env outOff val
-                  else withJanusType @a @e (JM.pokeElemOff (resolveBufRef @a env dstRef) val outOff)
+          let mDirectRef =
+                if not isRoot
+                  then Just dstRef
+                  else if null postBs && isMan then Just (BufDigest dig) else Nothing
+           in launchGemmStepCUDA @sr @a runner envSpec cfg mSched pSR gs lhsRef rhsRef mDirectRef $ \(env :: LowerEnv cudaM e) bIdx mIdx nIdx val ->
+                let outOff =
+                      bIdx * fromIntegral (gsStrideCB gs)
+                        + mIdx * fromIntegral (gsStrideCM gs)
+                        + nIdx * fromIntegral (gsStrideCN gs)
+                 in if isRoot
+                      then writeRoot env outOff val
+                      else withJanusType @a @e (JM.pokeElemOff (resolveBufRef @a env dstRef) val outOff)
         _ ->
           launchWithEnv runner envSpec (mkLaunch1D (cudaBlockSize cfg) nOut) $ \(env :: LowerEnv cudaM e) -> do
             (tid0, stride) <- globalThreadId1D
@@ -2054,19 +2092,19 @@ mkNativeGPURunner ::
   CUdeviceptr ->
   CUDARunner IO
 mkNativeGPURunner feats dev ctx buildCfg dInArr dScratch dOutArr =
-  CUDARunner $ \lcfg kernel ->
-    withJanusCUDAWith feats dev ctx buildCfg (kernel @JanusCUDAMCSE @JanusCUDACSE) $ \launchFn -> do
+  CUDARunner $ \lcfg mBounds kernel ->
+    withJanusCUDAWithBounds feats mBounds True dev ctx buildCfg (kernel @JanusCUDAMCSE @JanusCUDACSE) $ \launchFn -> do
       launchFn lcfg dInArr dScratch dOutArr
       cuCtxSynchronize
 
 mkCUDAIORunner :: Ptr (Ptr Word8) -> Ptr Word8 -> Ptr (Ptr Word8) -> CUDARunner IO
 mkCUDAIORunner inArr scratchP outArr =
-  CUDARunner $ \lcfg kernel ->
+  CUDARunner $ \lcfg _ kernel ->
     launchCUDAIOM lcfg (kernel @CUDAIOM @CUDAIO (CUDAIO inArr) (CUDAIO scratchP) (CUDAIO outArr))
 
 mkCUDADejaFuRunner :: CUDAFeatures -> Ptr (Ptr Word8) -> Ptr Word8 -> Ptr (Ptr Word8) -> CUDARunner ConcIO
 mkCUDADejaFuRunner feats inArr scratchP outArr =
-  CUDARunner $ \lcfg kernel ->
+  CUDARunner $ \lcfg _ kernel ->
     let CUDADejaFuM act = kernel @CUDADejaFuM @CUDADejaFu (CUDADejaFu inArr) (CUDADejaFu scratchP) (CUDADejaFu outArr)
      in launchCUDAMWithFeatures feats lcfg act
 
@@ -2206,8 +2244,8 @@ showTensorCUDA cfg dEnv inputNames tab =
       rawNode = buildNode (materialize tab)
       runner :: CUDARunner (Writer [(Int, String)])
       runner =
-        CUDARunner $ \_ kernel ->
-          let src = showJanusCUDAWith feats "janus_tensor_kernel" (kernel @JanusCUDAMCSE @JanusCUDACSE)
+        CUDARunner $ \_ mBounds kernel ->
+          let src = showJanusCUDAWithBounds feats mBounds True "janus_tensor_kernel" (kernel @JanusCUDAMCSE @JanusCUDACSE)
            in tell [(0, src)]
       rendered =
         execWriter $

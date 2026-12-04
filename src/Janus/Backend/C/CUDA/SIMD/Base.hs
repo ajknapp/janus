@@ -273,82 +273,129 @@ emitCUDALaneUn fn ea0 = do
   cuStmt $ Exp (Just $ cuCall "memcpy" [UnOp AddrOf res noLoc, ar, signedIntConst bytes]) noLoc
   pure res
 
+-- | For native CUDA built-in vector types (@float2@, @float4@, @double2@,
+-- @int2@, @int4@), return the constructor name and field names so lane
+-- extraction/insertion/construction compiles to direct @.x/.y/.z/.w@ register
+-- operations with zero @memcpy@ or address-taken locals.
+cuDirectVecInfo :: forall n a. (SIMDShape n a) => Proxy n -> Proxy a -> Maybe (String, [String])
+cuDirectVecInfo pn pa = case (simdBytes pn pa, simdLanes pn pa, simdElemTag pa) of
+  (8, 2, JanusElemFloat) -> Just ("make_float2", ["x", "y"])
+  (16, 4, JanusElemFloat) -> Just ("make_float4", ["x", "y", "z", "w"])
+  (16, 2, JanusElemDouble) -> Just ("make_double2", ["x", "y"])
+  (8, 2, JanusElemInt32) -> Just ("make_int2", ["x", "y"])
+  (16, 4, JanusElemInt32) -> Just ("make_int4", ["x", "y", "z", "w"])
+  _ -> Nothing
+
 -- 1. ExpSIMDVec JanusCUDA
 instance (SIMDShape n a, CPUSIMDElem a) => ExpSIMDVec JanusCUDA n a where
   vzero = JanusCUDA $ JanusC $ do
-    addHeader "string.h"
     ty <- getJanusCType (Proxy @(SIMDVector JanusCUDA n a))
-    out <- cuUninit ty
-    cuStmt $ Exp (Just $ cuCall "memset" [UnOp AddrOf out noLoc, cuInt 0, signedIntConst (simdBytes (Proxy @n) (Proxy @a))]) noLoc
-    pure (RVal out)
+    case cuDirectVecInfo (Proxy @n) (Proxy @a) of
+      Just (mkFn, flds) -> do
+        let z = cuCast (simdElemCTypeName (Proxy @a)) (cuInt 0)
+        out <- emitLocalVal ty (cuCall mkFn (replicate (length flds) z))
+        pure (RVal out)
+      Nothing -> do
+        addHeader "string.h"
+        out <- cuUninit ty
+        cuStmt $ Exp (Just $ cuCall "memset" [UnOp AddrOf out noLoc, cuInt 0, signedIntConst (simdBytes (Proxy @n) (Proxy @a))]) noLoc
+        pure (RVal out)
 
   vsplat (JanusCUDA (JanusC ms)) = JanusCUDA $ JanusC $ do
-    addHeader "string.h"
     ty <- getJanusCType (Proxy @(SIMDVector JanusCUDA n a))
     RVal s0 <- ms
     s <- emitLocalVal (cuNamedType (simdElemCTypeName (Proxy @a))) s0
-    let lanes = simdLanes (Proxy @n) (Proxy @a)
-        bytes = simdBytes (Proxy @n) (Proxy @a)
-        JCType espec _ = cuNamedType (simdElemCTypeName (Proxy @a))
-        arrDec = Array [] (ArraySize False (signedIntConst lanes) noLoc) (DeclRoot noLoc) noLoc
-    arr <- cuUninit (JCType espec arrDec)
-    forM_ [0 .. lanes - 1] $ \i ->
-      cuStmt $ Exp (Just $ Assign (Index arr (signedIntConst i) noLoc) JustAssign s noLoc) noLoc
-    out <- cuUninit ty
-    cuStmt $ Exp (Just $ cuCall "memcpy" [UnOp AddrOf out noLoc, arr, signedIntConst bytes]) noLoc
-    pure (RVal out)
+    case cuDirectVecInfo (Proxy @n) (Proxy @a) of
+      Just (mkFn, flds) -> do
+        out <- emitLocalVal ty (cuCall mkFn (replicate (length flds) s))
+        pure (RVal out)
+      Nothing -> do
+        addHeader "string.h"
+        let lanes = simdLanes (Proxy @n) (Proxy @a)
+            bytes = simdBytes (Proxy @n) (Proxy @a)
+            JCType espec _ = cuNamedType (simdElemCTypeName (Proxy @a))
+            arrDec = Array [] (ArraySize False (signedIntConst lanes) noLoc) (DeclRoot noLoc) noLoc
+        arr <- cuUninit (JCType espec arrDec)
+        forM_ [0 .. lanes - 1] $ \i ->
+          cuStmt $ Exp (Just $ Assign (Index arr (signedIntConst i) noLoc) JustAssign s noLoc) noLoc
+        out <- cuUninit ty
+        cuStmt $ Exp (Just $ cuCall "memcpy" [UnOp AddrOf out noLoc, arr, signedIntConst bytes]) noLoc
+        pure (RVal out)
 
   viota = JanusCUDA $ JanusC $ do
-    addHeader "string.h"
     ty <- getJanusCType (Proxy @(SIMDVector JanusCUDA n a))
-    let lanes = simdLanes (Proxy @n) (Proxy @a)
-        bytes = simdBytes (Proxy @n) (Proxy @a)
-        JCType espec _ = cuNamedType (simdElemCTypeName (Proxy @a))
-        arrDec = Array [] (ArraySize False (signedIntConst lanes) noLoc) (DeclRoot noLoc) noLoc
-    arr <- cuUninit (JCType espec arrDec)
-    forM_ [0 .. lanes - 1] $ \i ->
-      cuStmt $ Exp (Just $ Assign (Index arr (signedIntConst i) noLoc) JustAssign (cuCast (simdElemCTypeName (Proxy @a)) (signedIntConst i)) noLoc) noLoc
-    out <- cuUninit ty
-    cuStmt $ Exp (Just $ cuCall "memcpy" [UnOp AddrOf out noLoc, arr, signedIntConst bytes]) noLoc
-    pure (RVal out)
+    case cuDirectVecInfo (Proxy @n) (Proxy @a) of
+      Just (mkFn, flds) -> do
+        let vals = [cuCast (simdElemCTypeName (Proxy @a)) (signedIntConst i) | i <- [0 .. length flds - 1]]
+        out <- emitLocalVal ty (cuCall mkFn vals)
+        pure (RVal out)
+      Nothing -> do
+        addHeader "string.h"
+        let lanes = simdLanes (Proxy @n) (Proxy @a)
+            bytes = simdBytes (Proxy @n) (Proxy @a)
+            JCType espec _ = cuNamedType (simdElemCTypeName (Proxy @a))
+            arrDec = Array [] (ArraySize False (signedIntConst lanes) noLoc) (DeclRoot noLoc) noLoc
+        arr <- cuUninit (JCType espec arrDec)
+        forM_ [0 .. lanes - 1] $ \i ->
+          cuStmt $ Exp (Just $ Assign (Index arr (signedIntConst i) noLoc) JustAssign (cuCast (simdElemCTypeName (Proxy @a)) (signedIntConst i)) noLoc) noLoc
+        out <- cuUninit ty
+        cuStmt $ Exp (Just $ cuCall "memcpy" [UnOp AddrOf out noLoc, arr, signedIntConst bytes]) noLoc
+        pure (RVal out)
 
   vfromLanes es = JanusCUDA $ JanusC $ do
-    addHeader "string.h"
     ty <- getJanusCType (Proxy @(SIMDVector JanusCUDA n a))
     let lanes = simdLanes (Proxy @n) (Proxy @a)
-        bytes = simdBytes (Proxy @n) (Proxy @a)
-        JCType espec _ = cuNamedType (simdElemCTypeName (Proxy @a))
-        arrDec = Array [] (ArraySize False (signedIntConst lanes) noLoc) (DeclRoot noLoc) noLoc
     when (length es /= lanes) $ error "vfromLanes: lane count mismatch"
-    arr <- cuUninit (JCType espec arrDec)
-    forM_ (zip [0 :: Int ..] es) $ \(i, JanusCUDA (JanusC me)) -> do
-      RVal ev <- me
-      cuStmt $ Exp (Just $ Assign (Index arr (signedIntConst i) noLoc) JustAssign ev noLoc) noLoc
-    out <- cuUninit ty
-    cuStmt $ Exp (Just $ cuCall "memcpy" [UnOp AddrOf out noLoc, arr, signedIntConst bytes]) noLoc
-    pure (RVal out)
+    case cuDirectVecInfo (Proxy @n) (Proxy @a) of
+      Just (mkFn, _) -> do
+        evs <- mapM (\(JanusCUDA (JanusC me)) -> (\(RVal v) -> v) <$> me) es
+        out <- emitLocalVal ty (cuCall mkFn evs)
+        pure (RVal out)
+      Nothing -> do
+        addHeader "string.h"
+        let bytes = simdBytes (Proxy @n) (Proxy @a)
+            JCType espec _ = cuNamedType (simdElemCTypeName (Proxy @a))
+            arrDec = Array [] (ArraySize False (signedIntConst lanes) noLoc) (DeclRoot noLoc) noLoc
+        arr <- cuUninit (JCType espec arrDec)
+        forM_ (zip [0 :: Int ..] es) $ \(i, JanusCUDA (JanusC me)) -> do
+          RVal ev <- me
+          cuStmt $ Exp (Just $ Assign (Index arr (signedIntConst i) noLoc) JustAssign ev noLoc) noLoc
+        out <- cuUninit ty
+        cuStmt $ Exp (Just $ cuCall "memcpy" [UnOp AddrOf out noLoc, arr, signedIntConst bytes]) noLoc
+        pure (RVal out)
 
   vextractLane p (JanusCUDA (JanusC mv)) = JanusCUDA $ JanusC $ do
-    addHeader "string.h"
     ty <- getJanusCType (Proxy @(SIMDVector JanusCUDA n a))
     RVal ev0 <- mv
     ev <- emitLocalVal ty ev0
     let idx = fromIntegral (natVal p) :: Int
-        sz = simdElemBytes (Proxy @a)
-    out <- cuUninit (cuNamedType (simdElemCTypeName (Proxy @a)))
-    let srcPtr = BinOp Add (cuConstPtrCast "uint8_t" (UnOp AddrOf ev noLoc)) (signedIntConst (idx * sz)) noLoc
-    cuStmt $ Exp (Just $ cuCall "memcpy" [UnOp AddrOf out noLoc, srcPtr, signedIntConst sz]) noLoc
-    pure (RVal out)
+    case cuDirectVecInfo (Proxy @n) (Proxy @a) of
+      Just (_, flds)
+        | idx >= 0 && idx < length flds ->
+            pure (RVal (cuMem ev (flds !! idx)))
+      _ -> do
+        addHeader "string.h"
+        let sz = simdElemBytes (Proxy @a)
+        out <- cuUninit (cuNamedType (simdElemCTypeName (Proxy @a)))
+        let srcPtr = BinOp Add (cuConstPtrCast "uint8_t" (UnOp AddrOf ev noLoc)) (signedIntConst (idx * sz)) noLoc
+        cuStmt $ Exp (Just $ cuCall "memcpy" [UnOp AddrOf out noLoc, srcPtr, signedIntConst sz]) noLoc
+        pure (RVal out)
 
   vinsertLane p (JanusCUDA (JanusC mx)) (JanusCUDA (JanusC mv)) = JanusCUDA $ JanusC $ do
-    addHeader "string.h"
     ty <- getJanusCType (Proxy @(SIMDVector JanusCUDA n a))
     RVal ex <- mx
     RVal ev0 <- mv
     res <- emitLocalVal ty ev0
     sx <- emitLocalVal (cuNamedType (simdElemCTypeName (Proxy @a))) ex
     let idx = fromIntegral (natVal p) :: Int
-        sz = simdElemBytes (Proxy @a)
-        dstPtr = BinOp Add (cuPtrCast "uint8_t" (UnOp AddrOf res noLoc)) (signedIntConst (idx * sz)) noLoc
-    cuStmt $ Exp (Just $ cuCall "memcpy" [dstPtr, UnOp AddrOf sx noLoc, signedIntConst sz]) noLoc
-    pure (RVal res)
+    case cuDirectVecInfo (Proxy @n) (Proxy @a) of
+      Just (_, flds)
+        | idx >= 0 && idx < length flds -> do
+            cuStmt $ Exp (Just $ Assign (cuMem res (flds !! idx)) JustAssign sx noLoc) noLoc
+            pure (RVal res)
+      _ -> do
+        addHeader "string.h"
+        let sz = simdElemBytes (Proxy @a)
+            dstPtr = BinOp Add (cuPtrCast "uint8_t" (UnOp AddrOf res noLoc)) (signedIntConst (idx * sz)) noLoc
+        cuStmt $ Exp (Just $ cuCall "memcpy" [dstPtr, UnOp AddrOf sx noLoc, signedIntConst sz]) noLoc
+        pure (RVal res)

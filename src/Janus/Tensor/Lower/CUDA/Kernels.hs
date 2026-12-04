@@ -39,6 +39,8 @@ module Janus.Tensor.Lower.CUDA.Kernels
     -- * Generalized 2D Register-Tiled / Double-Buffered / cp.async GEMM
     GemmStrides (..),
     cudaRegTiledGemmKernel,
+    canUseWarpTiledGemmFP32,
+    cudaWarpTiledGemmFP32Kernel,
 
     -- * CUDA Tensor Core WMMA GEMM Kernels (TF32 / FP16 / BF16)
     cudaWMMAGemmTF32Kernel,
@@ -78,14 +80,15 @@ import Janus.Command.Range (CmdRange (..), LoopHint (..))
 import Janus.Command.Ref (CmdRef (..))
 import Janus.Constraints (withJanusType)
 import Janus.Data.Half (BFloat16, Half)
+import Janus.Expression.Bits (ExpBits (..))
 import Janus.Expression.Bool (ExpBool (..))
 import Janus.Expression.Cast (ExpIntegralCast (..), ExpPtrCast (..))
 import Janus.Expression.Cond (ExpCond (..))
 import Janus.Expression.Integral (ExpIntegral (..))
 import Janus.Expression.Ord (ExpOrd (..))
-import Janus.Expression.SIMD (CmdSIMDMem (..))
+import Janus.Expression.SIMD (CmdSIMDMem (..), ExpSIMD (..), ExpSIMDVec (..))
 import Janus.SPMD.Types (ExpPair (..), SIMDPair)
-import Janus.Tensor.Algebra (TensorMonoid (..), TensorScalar, TensorSemiring (..))
+import Janus.Tensor.Algebra (StandardSR, TensorMonoid (..), TensorScalar, TensorSemiring (..))
 import Janus.Tensor.Compile.LoopSchedule (TileTraversalOrder (..))
 import Janus.Typed (JanusTyped)
 
@@ -112,8 +115,8 @@ cudaSwizzleTileCoords2D trav gX gY bx by =
     _
       | gX < 4 || gY < 4 -> (bx, by)
       | otherwise ->
-          -- Swizzle into 4-wide vertical groups along M (standard CUTLASS / Triton L2 swizzle)
-          let groupM = 4 :: Int
+          -- Swizzle into 4- or 8-wide vertical groups along M (CUTLASS / Triton L2 swizzle)
+          let groupM = if gX >= 8 && gY >= 8 then 8 :: Int else 4 :: Int
               gME = fromIntegral groupM :: e Int64
               gXE = fromIntegral gX :: e Int64
               gYE = fromIntegral gY :: e Int64
@@ -359,31 +362,29 @@ cudaRegTiledGemmKernel pSR pSmemA pSmemB trav bxDim byDim tm tn bk smemPad useDo
                         (pokeElemOff sB zeroV dstOff)
                   when canCpAsync cpAsyncCommit
 
-                computeStage :: e Int64 -> e Int64 -> m ()
-                computeStage stageIdx tileIdx = do
+                computeStage :: e Int64 -> m ()
+                computeStage stageIdx = do
                   let aStageOff = stageIdx * stageASize
                       bStageOff = stageIdx * stageBSize
-                      kStart = tileIdx * bkE
                       kHint = LoopHint {lhUnroll = Just (min 8 bk), lhIvdep = True, lhStep = 1}
                   rangeHintM kHint 0 bkE $ \kk -> do
-                    let globalK = kStart + kk
-                    whenM_ (globalK `lt` kE) $ do
-                      -- Load TM A-values and TN B-values into thread registers
-                      aVals <-
-                        sequence
-                          [ peekElemOff sA (aStageOff + (ty * tmE + fromIntegral r) * padAE + kk)
-                            | r <- [0 .. tm - 1]
-                          ]
-                      bVals <-
-                        sequence
-                          [ peekElemOff sB (bStageOff + kk * padBE + (tx * tnE + fromIntegral c))
-                            | c <- [0 .. tn - 1]
-                          ]
-                      -- Outer product TM x TN FMA in registers!
-                      forM_ (zip aVals accRefs) $ \(av, rowRefs) ->
-                        forM_ (zip bVals rowRefs) $ \(bv, accR) -> do
-                          cur <- readRef accR
-                          writeRef accR (semiringFMA pSR cur av bv)
+                    -- Out-of-bounds K entries are already zero-padded in loadStage,
+                    -- so no branch is needed inside the hot inner loop!
+                    aVals <-
+                      sequence
+                        [ peekElemOff sA (aStageOff + (ty * tmE + fromIntegral r) * padAE + kk)
+                          | r <- [0 .. tm - 1]
+                        ]
+                    bVals <-
+                      sequence
+                        [ peekElemOff sB (bStageOff + kk * padBE + (tx * tnE + fromIntegral c))
+                          | c <- [0 .. tn - 1]
+                        ]
+                    -- Outer product TM x TN FMA in registers!
+                    forM_ (zip aVals accRefs) $ \(av, rowRefs) ->
+                      forM_ (zip bVals rowRefs) $ \(bv, accR) -> do
+                        cur <- readRef accR
+                        writeRef accR (semiringFMA pSR cur av bv)
 
             if useDoubleBuf && nKTiles >= 2
               then do
@@ -398,7 +399,7 @@ cudaRegTiledGemmKernel pSR pSmemA pSmemB trav bxDim byDim tm tn bk smemPad useDo
                       hasNext = (tileIdx + 1) `lt` fromIntegral nKTiles
                   whenM_ hasNext $
                     loadStage nxtStage (tileIdx + 1)
-                  computeStage curStage tileIdx
+                  computeStage curStage
                   whenM_ hasNext $ do
                     when canCpAsync (cpAsyncWaitGroup 0)
                     syncBlock
@@ -407,7 +408,7 @@ cudaRegTiledGemmKernel pSR pSmemA pSmemB trav bxDim byDim tm tn bk smemPad useDo
                   loadStage 0 tileIdx
                   when canCpAsync (cpAsyncWaitGroup 0)
                   syncBlock
-                  computeStage 0 tileIdx
+                  computeStage 0
                   syncBlock
 
             -- Write TM x TN register tile back to global memory (or fused epilogue!)
@@ -420,6 +421,309 @@ cudaRegTiledGemmKernel pSR pSmemA pSmemB trav bxDim byDim tm tn bk smemPad useDo
                 whenM_ ((gM `lt` mE) `land` (gN `lt` nE)) $ do
                   fin <- readRef accR
                   writeOut bz gM gN fin
+
+-- | Check whether a 'Float' 'StandardSR' GEMM matches the alignment and stride
+-- requirements for 'cudaWarpTiledGemmFP32Kernel' (@128×128×8@ CTA tile,
+-- 256 threads, 128-bit @float4@ @LDG.E.128@\/@LDS.128@\/@STS.128@\/@STG.E.128@).
+-- Supports all four standard BLAS layouts (@NN@, @NT@, @TN@, @TT@) as well as
+-- 3D batched contractions whenever the contiguous inner dimension and outer
+-- strides are multiples of 4 floats (16-byte aligned).
+canUseWarpTiledGemmFP32 :: GemmStrides -> Bool
+canUseWarpTiledGemmFP32 gs =
+  let vecAK = gsStrideAK gs == 1 && gsK gs `mod` 4 == 0 && gsStrideAM gs `mod` 4 == 0 && gsStrideAB gs `mod` 4 == 0
+      vecAM = gsStrideAM gs == 1 && gsM gs `mod` 4 == 0 && gsStrideAK gs `mod` 4 == 0 && gsStrideAB gs `mod` 4 == 0
+      vecBN = gsStrideBN gs == 1 && gsN gs `mod` 4 == 0 && gsStrideBK gs `mod` 4 == 0 && gsStrideBB gs `mod` 4 == 0
+      vecBK = gsStrideBK gs == 1 && gsK gs `mod` 4 == 0 && gsStrideBN gs `mod` 4 == 0 && gsStrideBB gs `mod` 4 == 0
+   in gsM gs >= 64
+        && gsN gs >= 64
+        && gsK gs >= 8
+        && (vecAK || vecAM)
+        && (vecBN || vecBK)
+
+-- | High-throughput pure-Janus warp-tiled, two-level software-pipelined FP32
+-- SGEMM kernel (@128×128×8@ CTA tile, 256 threads = 8 warps of @32×64@, @8×8@
+-- = 64 FP32 register accumulators per thread):
+--
+-- * **128-bit @float4@ loads & stores** ('vloadAligned' / 'vstoreAligned'):
+--   single @LDG.E.128@ per thread for @A@ and @B@, bank-conflict-free
+--   transposed @sA[2][8][132]@ and @sB[2][8][132]@ (16-byte aligned + 4-float
+--   skew), @LDS.128@ fragment loads (4 @LDS.128@ feeding 64 @FFMA@ = 16 FMAs
+--   per @LDS@), and coalesced @STG.E.128@ writeback when direct-storing.
+-- * **Two-level software pipelining**: global @LDG.E.128@ for @tileIdx + 1@ is
+--   issued into registers BEFORE computing @curStage@ (overlapping DRAM\/L2
+--   latency with 512 @FFMA@s), and inside the unrolled @BK = 8@ loop, @LDS.128@
+--   for @kk + 1@ is issued BEFORE the 64 @FFMA@s of @kk@.
+-- * **Zero-branch fast path** for exact multiples of @128×128×8@, with exact
+--   predicated edge handling for non-multiple dimensions.
+--
+-- Launch with @grid = (ceil(N/128), ceil(M/128), B)@, @block = (256, 1, 1)@.
+cudaWarpTiledGemmFP32Kernel ::
+  forall m e.
+  (CmdCUDA m e) =>
+  TileTraversalOrder ->
+  GemmStrides ->
+  e (Ptr Float) -> -- A pointer
+  e (Ptr Float) -> -- B pointer
+  Maybe (e (Ptr Float)) -> -- Direct C pointer (enables STG.E.128 when aligned)
+  (e Int64 -> e Int64 -> e Int64 -> e Float -> m ()) -> -- General/epilogue writeOut(b, m, n, val)
+  m ()
+cudaWarpTiledGemmFP32Kernel trav gs aPtr bPtr mDirectOut writeOut =
+  withJanusType @Float @e $
+    withJanusType @Int32 @e $
+      withJanusType @Int64 @e $
+        withJanusType @Bool @e $ do
+          ti <- ask
+          let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int32
+              rawBx = toIntegral (_cudaThreadInfoBlockIdxX ti) :: e Int64
+              rawBy = toIntegral (_cudaThreadInfoBlockIdxY ti) :: e Int64
+              bz = toIntegral (_cudaThreadInfoBlockIdxZ ti) :: e Int64
+              gX = (gsN gs + 127) `div` 128
+              gY = (gsM gs + 127) `div` 128
+              (bx, by) = cudaSwizzleTileCoords2D trav gX gY rawBx rawBy
+              rowBase = by * 128
+              colBase = bx * 128
+              mE = fromIntegral (gsM gs) :: e Int64
+              nE = fromIntegral (gsN gs) :: e Int64
+              kE = fromIntegral (gsK gs) :: e Int64
+              aBatchBase = bz * fromIntegral (gsStrideAB gs)
+              bBatchBase = bz * fromIntegral (gsStrideBB gs)
+              cBatchBase = bz * fromIntegral (gsStrideCB gs)
+              sAM = fromIntegral (gsStrideAM gs) :: e Int64
+              sAK = fromIntegral (gsStrideAK gs) :: e Int64
+              sBK = fromIntegral (gsStrideBK gs) :: e Int64
+              sBN = fromIntegral (gsStrideBN gs) :: e Int64
+              sCM = fromIntegral (gsStrideCM gs) :: e Int64
+              nKTiles = (gsK gs + 7) `div` 8
+              exactM = gsM gs `mod` 128 == 0
+              exactN = gsN gs `mod` 128 == 0
+              exactK = gsK gs `mod` 8 == 0
+              vecAK = gsStrideAK gs == 1 && gsK gs `mod` 4 == 0 && gsStrideAM gs `mod` 4 == 0 && gsStrideAB gs `mod` 4 == 0
+              vecBN = gsStrideBN gs == 1 && gsN gs `mod` 4 == 0 && gsStrideBK gs `mod` 4 == 0 && gsStrideBB gs `mod` 4 == 0
+              -- 4x2 warps of 32x64; each warp is 4x8 lanes computing two 4x4 quadrants
+              warpId = tid `rshift` 5
+              laneId = tid `iand` 31
+              warpRow = warpId `rshift` 1
+              warpCol = warpId `iand` 1
+              laneRow = laneId `rshift` 3
+              laneCol = laneId `iand` 7
+              m0 = (warpRow `lshift` 5) + (laneRow `lshift` 2)
+              m1 = m0 + 16
+              n0 = (warpCol `lshift` 6) + (laneCol `lshift` 2)
+              n1 = n0 + 32
+              -- Cooperative global load coordinates
+              aRow = if vecAK then tid `rshift` 1 else (tid `iand` 31) `lshift` 2
+              aCol = if vecAK then (tid `iand` 1) `lshift` 2 else tid `rshift` 5
+              bRow = if vecBN then tid `rshift` 5 else (tid `iand` 1) `lshift` 2
+              bCol = if vecBN then (tid `iand` 31) `lshift` 2 else tid `rshift` 1
+              gMA = rowBase + toIntegral aRow
+              gNB = colBase + toIntegral bCol
+              aThreadBase = ptrIndex aPtr (aBatchBase + gMA * sAM + toIntegral aCol * sAK)
+              bThreadBase = ptrIndex bPtr (bBatchBase + toIntegral bRow * sBK + gNB * sBN)
+              kStepA = fromIntegral (8 * gsStrideAK gs) :: e Int64
+              kStepB = fromIntegral (8 * gsStrideBK gs) :: e Int64
+              aRowOk = gMA `lt` mE
+              bColOk = gNB `lt` nE
+              -- Shared memory stride = 132 (16-byte aligned + 4-float bank skew)
+              padS = 132 :: e Int32
+              stageElems = 1056 :: e Int32 -- 8 * 132
+
+          withSharedArray (Proxy @2112) $ \(sA :: e (Ptr Float)) ->
+            withSharedArray (Proxy @2112) $ \(sB :: e (Ptr Float)) -> do
+              -- 8x8 = 64 FP32 register accumulators
+              accRefs <-
+                sequence
+                  [ sequence [newRef (0.0 :: e Float) | _ <- [0 :: Int .. 7]]
+                    | _ <- [0 :: Int .. 7]
+                  ]
+
+              let loadVec4Guarded :: e Bool -> e (Ptr Float) -> m (e (SIMDVector e 4 Float))
+                  loadVec4Guarded cond p = do
+                    r0 <- newRef (0.0 :: e Float)
+                    r1 <- newRef (0.0 :: e Float)
+                    r2 <- newRef (0.0 :: e Float)
+                    r3 <- newRef (0.0 :: e Float)
+                    whenM_ cond $ do
+                      v <- vloadAligned @m @e @4 @Float p
+                      writeRef r0 (vextractLane (Proxy @0) v)
+                      writeRef r1 (vextractLane (Proxy @1) v)
+                      writeRef r2 (vextractLane (Proxy @2) v)
+                      writeRef r3 (vextractLane (Proxy @3) v)
+                    vfromLanes @e @4 @Float <$> sequence [readRef r0, readRef r1, readRef r2, readRef r3]
+
+                  loadGlobalA :: e Int64 -> m (e (SIMDVector e 4 Float))
+                  loadGlobalA t64 =
+                    let p = ptrIndex aThreadBase (t64 * kStepA)
+                     in if exactM && exactK
+                          then vloadAligned @m @e @4 @Float p
+                          else
+                            let gK = (t64 `lshift` 3) + toIntegral aCol
+                                cond =
+                                  if exactM
+                                    then gK `lt` kE
+                                    else if exactK then aRowOk else aRowOk `land` (gK `lt` kE)
+                             in loadVec4Guarded cond p
+
+                  loadGlobalB :: e Int64 -> m (e (SIMDVector e 4 Float))
+                  loadGlobalB t64 =
+                    let p = ptrIndex bThreadBase (t64 * kStepB)
+                     in if exactN && exactK
+                          then vloadAligned @m @e @4 @Float p
+                          else
+                            let gK = (t64 `lshift` 3) + toIntegral bRow
+                                cond =
+                                  if exactN
+                                    then gK `lt` kE
+                                    else if exactK then bColOk else bColOk `land` (gK `lt` kE)
+                             in loadVec4Guarded cond p
+
+                  storeSharedA :: e Int32 -> e (SIMDVector e 4 Float) -> m ()
+                  storeSharedA stIdx v =
+                    let base = stIdx * stageElems + aCol * padS + aRow
+                     in if vecAK
+                          then do
+                            pokeElemOff sA (vextractLane (Proxy @0) v) (toIntegral base)
+                            pokeElemOff sA (vextractLane (Proxy @1) v) (toIntegral (base + padS))
+                            pokeElemOff sA (vextractLane (Proxy @2) v) (toIntegral (base + 2 * padS))
+                            pokeElemOff sA (vextractLane (Proxy @3) v) (toIntegral (base + 3 * padS))
+                          else vstoreAligned @m @e @4 @Float (ptrIndex sA (toIntegral base)) v
+
+                  storeSharedB :: e Int32 -> e (SIMDVector e 4 Float) -> m ()
+                  storeSharedB stIdx v =
+                    let base = stIdx * stageElems + bRow * padS + bCol
+                     in if vecBN
+                          then vstoreAligned @m @e @4 @Float (ptrIndex sB (toIntegral base)) v
+                          else do
+                            pokeElemOff sB (vextractLane (Proxy @0) v) (toIntegral base)
+                            pokeElemOff sB (vextractLane (Proxy @1) v) (toIntegral (base + padS))
+                            pokeElemOff sB (vextractLane (Proxy @2) v) (toIntegral (base + 2 * padS))
+                            pokeElemOff sB (vextractLane (Proxy @3) v) (toIntegral (base + 3 * padS))
+
+                  outerProduct64 ::
+                    ( e (SIMDVector e 4 Float),
+                      e (SIMDVector e 4 Float),
+                      e (SIMDVector e 4 Float),
+                      e (SIMDVector e 4 Float)
+                    ) ->
+                    m ()
+                  outerProduct64 (fA0, fA1, fB0, fB1) = do
+                    let aLanes =
+                          [ vextractLane (Proxy @0) fA0,
+                            vextractLane (Proxy @1) fA0,
+                            vextractLane (Proxy @2) fA0,
+                            vextractLane (Proxy @3) fA0,
+                            vextractLane (Proxy @0) fA1,
+                            vextractLane (Proxy @1) fA1,
+                            vextractLane (Proxy @2) fA1,
+                            vextractLane (Proxy @3) fA1
+                          ]
+                        bLanes =
+                          [ vextractLane (Proxy @0) fB0,
+                            vextractLane (Proxy @1) fB0,
+                            vextractLane (Proxy @2) fB0,
+                            vextractLane (Proxy @3) fB0,
+                            vextractLane (Proxy @0) fB1,
+                            vextractLane (Proxy @1) fB1,
+                            vextractLane (Proxy @2) fB1,
+                            vextractLane (Proxy @3) fB1
+                          ]
+                        bIndexed = zip [0 :: Int ..] bLanes
+                    -- Snake traversal across columns for register-bank reuse
+                    forM_ (zip3 [0 :: Int ..] aLanes accRefs) $ \(rIdx, av, rowRefs) -> do
+                      let cols = if even rIdx then zip bIndexed rowRefs else reverse (zip bIndexed rowRefs)
+                      forM_ cols $ \((_, bv), accR) -> do
+                        cur <- readRef accR
+                        writeRef accR (semiringFMA (Proxy @StandardSR) cur av bv)
+
+                  computeStage :: e Int32 -> m ()
+                  computeStage stIdx = do
+                    let stOff = stIdx * stageElems
+                        pA0 = ptrIndex sA (toIntegral (stOff + m0))
+                        pA1 = ptrIndex sA (toIntegral (stOff + m1))
+                        pB0 = ptrIndex sB (toIntegral (stOff + n0))
+                        pB1 = ptrIndex sB (toIntegral (stOff + n1))
+                        loadFrags :: Int -> m (e (SIMDVector e 4 Float), e (SIMDVector e 4 Float), e (SIMDVector e 4 Float), e (SIMDVector e 4 Float))
+                        loadFrags kk = do
+                          let off = fromIntegral (kk * 132) :: e Int64
+                          fA0 <- vloadAligned @m @e @4 @Float (ptrIndex pA0 off)
+                          fA1 <- vloadAligned @m @e @4 @Float (ptrIndex pA1 off)
+                          fB0 <- vloadAligned @m @e @4 @Float (ptrIndex pB0 off)
+                          fB1 <- vloadAligned @m @e @4 @Float (ptrIndex pB1 off)
+                          pure (fA0, fA1, fB0, fB1)
+                        goK :: Int -> (e (SIMDVector e 4 Float), e (SIMDVector e 4 Float), e (SIMDVector e 4 Float), e (SIMDVector e 4 Float)) -> m ()
+                        goK kk curFrags
+                          | kk < 7 = do
+                              nxtFrags <- loadFrags (kk + 1)
+                              outerProduct64 curFrags
+                              goK (kk + 1) nxtFrags
+                          | otherwise = outerProduct64 curFrags
+                    frags0 <- loadFrags 0
+                    goK 0 frags0
+
+              -- Prologue: load tile 0 into stage 0
+              initA <- loadGlobalA 0
+              initB <- loadGlobalB 0
+              storeSharedA 0 initA
+              storeSharedB 0 initB
+              syncBlock
+
+              -- Main software-pipelined K-loop (peeled last tile -> ZERO hasNext branch!)
+              when (nKTiles >= 2) $
+                rangeM (0 :: e Int64) (fromIntegral (nKTiles - 1)) $ \tileIdx -> do
+                  let curSt = toIntegral (tileIdx `iand` 1) :: e Int32
+                      nxtSt = 1 - curSt
+                  -- Issue global LDG.E.128 into registers BEFORE computing curSt!
+                  prefA <- loadGlobalA (tileIdx + 1)
+                  prefB <- loadGlobalB (tileIdx + 1)
+                  computeStage curSt
+                  storeSharedA nxtSt prefA
+                  storeSharedB nxtSt prefB
+                  syncBlock
+
+              -- Epilogue: compute final K-tile
+              computeStage (fromIntegral ((nKTiles - 1) `mod` 2))
+
+              -- Write back 8x8 register tile (coalesced STG.E.128 when direct & aligned)
+              let rowCoords =
+                    [rowBase + toIntegral m0 + fromIntegral r | r <- [0 :: Int .. 3]]
+                      ++ [rowBase + toIntegral m1 + fromIntegral r | r <- [0 :: Int .. 3]]
+                  col0 = colBase + toIntegral n0
+                  col1 = colBase + toIntegral n1
+                  canDirectVecC =
+                    gsStrideCN gs == 1
+                      && gsN gs `mod` 4 == 0
+                      && gsStrideCM gs `mod` 4 == 0
+                      && gsStrideCB gs `mod` 4 == 0
+              case (mDirectOut, canDirectVecC) of
+                (Just outPtr, True) ->
+                  forM_ (zip rowCoords accRefs) $ \(gM, rowRefs) -> do
+                    let doRow = do
+                          vals <- mapM readRef rowRefs
+                          case vals of
+                            [c0, c1, c2, c3, c4, c5, c6, c7] -> do
+                              let v0 = vfromLanes @e @4 @Float [c0, c1, c2, c3]
+                                  v1 = vfromLanes @e @4 @Float [c4, c5, c6, c7]
+                                  rowPtr = ptrIndex outPtr (cBatchBase + gM * sCM)
+                              if exactN
+                                then do
+                                  vstoreAligned @m @e @4 @Float (ptrIndex rowPtr col0) v0
+                                  vstoreAligned @m @e @4 @Float (ptrIndex rowPtr col1) v1
+                                else do
+                                  whenM_ (col0 `lt` nE) $
+                                    vstoreAligned @m @e @4 @Float (ptrIndex rowPtr col0) v0
+                                  whenM_ (col1 `lt` nE) $
+                                    vstoreAligned @m @e @4 @Float (ptrIndex rowPtr col1) v1
+                            _ -> pure ()
+                    if exactM then doRow else whenM_ (gM `lt` mE) doRow
+                _ ->
+                  let colCoords =
+                        [col0 + fromIntegral c | c <- [0 :: Int .. 3]]
+                          ++ [col1 + fromIntegral c | c <- [0 :: Int .. 3]]
+                   in forM_ (zip rowCoords accRefs) $ \(gM, rowRefs) ->
+                        forM_ (zip colCoords rowRefs) $ \(gN, accR) -> do
+                          let doElem = readRef accR >>= writeOut bz gM gN
+                          if exactM && exactN
+                            then doElem
+                            else whenM_ ((gM `lt` mE) `land` (gN `lt` nE)) doElem
 
 --------------------------------------------------------------------------------
 -- 4. CUDA Tensor Core WMMA GEMM Kernels (TF32 / FP16 / BF16)

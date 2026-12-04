@@ -219,29 +219,50 @@ janusRules key = do
         Nothing -> pure Nothing
 
     CUBinFile dir cubinfile cufiles major minor nvFlags -> do
-      ptxfiles <- fetchConcurrently (fmap (\cf -> CUPTXFile dir cf major minor nvFlags) cufiles)
-      let success = all isJust ptxfiles
-          cubinfilePath = dir </> cubinfile
-      if not success then pure Nothing else liftIO $ do
-        cubinExists <- doesPathExist cubinfilePath
-        if cubinExists then pure (Just cubinfilePath) else do
-          let arch = "sm_" <> show major <> show minor
-          bracket malloc free $ \h -> withCString "-O3" $ \o3 -> withCString ("-arch=" <> arch) $ \arch' -> withArray [o3,arch'] $ \nvargs -> do
-            withNvJitLink h 2 nvargs $ \nvjh -> do
-              traverse_ (\s -> withCString s $ \s' -> nvJitLinkAddFile nvjh NVJITLINK_INPUT_PTX s') (catMaybes ptxfiles)
-              nvJitLinkComplete nvjh
-              sz <- nvJitLinkGetLinkedCubinSize nvjh
-              bracket (mallocBytes (fromIntegral sz)) free $ \cubin -> do
-                nvJitLinkGetLinkedCubin nvjh cubin
-                bs <- BS.unsafePackCStringLen (castPtr cubin, fromIntegral sz)
-                bracketOnError
-                  (openBinaryTempFile dir "janus_cubin.cubin")
-                  (\(tmpPath, hndl) -> hClose hndl >> removePathForcibly tmpPath)
-                  $ \(tmpPath, hndl) -> do
-                    BS.hPut hndl bs
-                    hClose hndl
-                    renameFile tmpPath cubinfilePath
-                pure (Just cubinfilePath)
+      let cubinfilePath = dir </> cubinfile
+      case cufiles of
+        [singleCu] ->
+          Rock.fetch (CacheDir dir) >>= \case
+            Nothing -> pure Nothing
+            Just _ -> liftIO $ do
+              cubinExists <- doesPathExist cubinfilePath
+              if cubinExists
+                then pure (Just cubinfilePath)
+                else
+                  bracketOnError
+                    (openBinaryTempFile dir "janus_cubin.cubin")
+                    (\(tmpPath, hndl) -> hClose hndl >> removePathForcibly tmpPath)
+                    $ \(tmpPath, hndl) -> do
+                      hClose hndl
+                      let arch = "-arch=sm_" <> show major <> show minor
+                      -- Single-TU CUDA kernels avoid -rdc=true ABI register-spill overhead.
+                      p <- spawnProcess "nvcc" (["-O3", "--cubin", arch] <> nvFlags <> ["-o", tmpPath, dir </> singleCu])
+                      waitForProcess p >>= \case
+                        ExitSuccess -> renameFile tmpPath cubinfilePath >> pure (Just cubinfilePath)
+                        _exitFailure -> removePathForcibly tmpPath >> pure Nothing
+        _ -> do
+          ptxfiles <- fetchConcurrently (fmap (\cf -> CUPTXFile dir cf major minor nvFlags) cufiles)
+          let success = all isJust ptxfiles
+          if not success then pure Nothing else liftIO $ do
+            cubinExists <- doesPathExist cubinfilePath
+            if cubinExists then pure (Just cubinfilePath) else do
+              let arch = "sm_" <> show major <> show minor
+              bracket malloc free $ \h -> withCString "-O3" $ \o3 -> withCString ("-arch=" <> arch) $ \arch' -> withArray [o3,arch'] $ \nvargs -> do
+                withNvJitLink h 2 nvargs $ \nvjh -> do
+                  traverse_ (\s -> withCString s $ \s' -> nvJitLinkAddFile nvjh NVJITLINK_INPUT_PTX s') (catMaybes ptxfiles)
+                  nvJitLinkComplete nvjh
+                  sz <- nvJitLinkGetLinkedCubinSize nvjh
+                  bracket (mallocBytes (fromIntegral sz)) free $ \cubin -> do
+                    nvJitLinkGetLinkedCubin nvjh cubin
+                    bs <- BS.unsafePackCStringLen (castPtr cubin, fromIntegral sz)
+                    bracketOnError
+                      (openBinaryTempFile dir "janus_cubin.cubin")
+                      (\(tmpPath, hndl) -> hClose hndl >> removePathForcibly tmpPath)
+                      $ \(tmpPath, hndl) -> do
+                        BS.hPut hndl bs
+                        hClose hndl
+                        renameFile tmpPath cubinfilePath
+                    pure (Just cubinfilePath)
 
 fetchConcurrently :: (Traversable g, Hashable (Some f), GEq f) => g (f a) -> Rock.Task f (g a)
 fetchConcurrently queries = do

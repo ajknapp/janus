@@ -324,57 +324,71 @@ instance CmdJanusIO JanusCUDAM JanusCUDA
 --------------------------------------------------------------------------------
 
 class JanusCUDAParam r where
-  jcudaparamWithFeatures :: CUDAFeatures -> String -> Int -> JanusCUDAM [Param] -> r -> [JCFunc]
+  jcudaparamWithBounds :: CUDAFeatures -> Maybe (Int, Int) -> Bool -> String -> Int -> JanusCUDAM [Param] -> r -> [JCFunc]
+
+jcudaparamWithFeatures :: (JanusCUDAParam r) => CUDAFeatures -> String -> Int -> JanusCUDAM [Param] -> r -> [JCFunc]
+jcudaparamWithFeatures fs = jcudaparamWithBounds fs Nothing False
 
 jcudaparam :: (JanusCUDAParam r) => String -> Int -> JanusCUDAM [Param] -> JanusCBackend -> r -> [JCFunc]
 jcudaparam name n params _ = jcudaparamWithFeatures cudaSM80 name n params
 
+mkCUDAFuncInfoWithBounds :: CUDAFeatures -> Maybe (Int, Int) -> String -> JCFuncInfo
+mkCUDAFuncInfoWithBounds fs mBounds name =
+  (mkCUDAFuncInfo fs name) {_jcfiLaunchBounds = mBounds}
+
+addRestrictDecl :: Bool -> Decl -> Decl
+addRestrictDecl True (Ptr tqs inner loc) = Ptr (tqs <> [EscTypeQual "__restrict__" noLoc]) inner loc
+addRestrictDecl _ d = d
+
 instance (JanusCTyped a) => JanusCUDAParam (JanusCUDA a) where
-  jcudaparamWithFeatures fs name _ params (JanusCUDA a) =
-    runJCCodegen (mkCUDAFuncInfo fs name) $ do
+  jcudaparamWithBounds fs mBounds _ name _ params (JanusCUDA a) =
+    runJCCodegen (mkCUDAFuncInfoWithBounds fs mBounds name) $ do
       ps <- runJanusCUDAM params
       finishFunction a
       modify $ \s -> s & ix name . jcfParams .~ Params (reverse ps) False noLoc
 
 instance (JanusCTyped a) => JanusCUDAParam (JanusCUDAM (JanusCUDA a)) where
-  jcudaparamWithFeatures fs name _ params ma =
-    runJCCodegen (mkCUDAFuncInfo fs name) $ do
+  jcudaparamWithBounds fs mBounds _ name _ params ma =
+    runJCCodegen (mkCUDAFuncInfoWithBounds fs mBounds name) $ do
       ps <- runJanusCUDAM params
       JanusCUDA a <- runJanusCUDAM ma
       finishFunction a
       modify $ \s -> s & ix name . jcfParams .~ Params (reverse ps) False noLoc
 
 instance JanusCUDAParam (JanusCUDAM ()) where
-  jcudaparamWithFeatures fs name _ params ma =
-    runJCCodegen (mkCUDAFuncInfo fs name) $ do
+  jcudaparamWithBounds fs mBounds _ name _ params ma =
+    runJCCodegen (mkCUDAFuncInfoWithBounds fs mBounds name) $ do
       ps <- runJanusCUDAM params
       runJanusCUDAM ma
       finishFunction_
       modify $ \s -> s & ix name . jcfParams .~ Params (reverse ps) False noLoc
 
 instance (JanusCTyped a, JanusCUDAParam r) => JanusCUDAParam (JanusCUDA a -> r) where
-  jcudaparamWithFeatures fs name n params f =
+  jcudaparamWithBounds fs mBounds restrictPtrs name n params f =
     let aid = mkArgId n
         params' = do
           ps <- params
           JCType spec dec <- JanusCUDAM (lift (getJanusCType (Proxy @a)))
-          pure (Param (Just aid) spec dec noLoc : ps)
+          pure (Param (Just aid) spec (addRestrictDecl restrictPtrs dec) noLoc : ps)
         argExp = JanusCUDA (JanusC (pure (RVal (Var aid noLoc))))
-     in jcudaparamWithFeatures fs name (n + 1) params' (f argExp)
+     in jcudaparamWithBounds fs mBounds restrictPtrs name (n + 1) params' (f argExp)
 
 type family JanusCUDAEval r where
   JanusCUDAEval (JanusCUDAM ()) = IO ()
   JanusCUDAEval (JanusCUDA a -> r) = JanusCUDAEval' a -> JanusCUDAEval r
 
-showRawJanusCUDAWith :: forall a. (JanusCUDAParam a) => CUDAFeatures -> String -> a -> String
-showRawJanusCUDAWith fs name a =
-  let jcs = jcudaparamWithFeatures fs name 0 (pure []) a
+showRawJanusCUDAWithBounds :: forall a. (JanusCUDAParam a) => CUDAFeatures -> Maybe (Int, Int) -> Bool -> String -> a -> String
+showRawJanusCUDAWithBounds fs mBounds restrictPtrs name a =
+  let jcs = jcudaparamWithBounds fs mBounds restrictPtrs name 0 (pure []) a
       banner = "/* janus-cuda-target: sm_" <> show (cudaSMMajor fs) <> show (cudaSMMinor fs) <> " */\n"
       strChar 0 = '\n'
       strChar 81 = '\n'
       strChar _ = '-'
       str = fmap strChar [0 .. 81 :: Int]
    in banner <> foldMap ((<> str) . renderJCFunc) jcs
+
+showRawJanusCUDAWith :: forall a. (JanusCUDAParam a) => CUDAFeatures -> String -> a -> String
+showRawJanusCUDAWith fs = showRawJanusCUDAWithBounds fs Nothing False
 
 showRawJanusCUDA :: forall a. (JanusCUDAParam a) => String -> a -> String
 showRawJanusCUDA = showRawJanusCUDAWith cudaSM80
@@ -433,6 +447,30 @@ instance (Storable (JanusCUDAEval' a), JanusCUDAEvaluate r) => JanusCUDAEvaluate
             pokeElemOff argPtrs nptrs (castPtr pa)
             pack
 
+withRawJanusCUDAFnWithBounds ::
+  (JanusCUDAParam r, JanusCUDAEvaluate r) =>
+  CUDAFeatures ->
+  Maybe (Int, Int) ->
+  Bool ->
+  CUdevice ->
+  CUctx ->
+  CBuildConfig ->
+  r ->
+  (CUfunction -> (CUlaunchConfig -> JanusCUDAEval r) -> IO a) ->
+  IO a
+withRawJanusCUDAFnWithBounds reqFeatures mBounds restrictPtrs dev ctx config f k = do
+  observed <- observeCUDAFeatures dev
+  ensureCUDAAdmitted observed reqFeatures
+  let dir = config ^. cBuildConfigCacheDir
+  cufiles <- writeJanusCFiles JCUDA dir (jcudaparamWithBounds reqFeatures mBounds restrictPtrs "janus_main" 0 (pure []) f)
+  withJanusCUmoduleWithFeatures reqFeatures dev ctx dir cufiles $ \pmod ->
+    bracket (mallocBytes cudaArgMaxSize) free $ \argbuf ->
+      bracket (mallocBytes (cudaArgMaxSize * sizeOf (undefined :: Ptr ()))) free $ \argPtrs ->
+        alloca $ \pfn -> withCString "janus_main" $ \s -> do
+          m <- peek pmod
+          fn <- cuModuleGetFunction pfn m s >> peek pfn
+          k fn (\kernelArgs -> jcudaeval fn argbuf 0 argPtrs 0 (pure ()) kernelArgs f)
+
 withRawJanusCUDAFnWith ::
   (JanusCUDAParam r, JanusCUDAEvaluate r) =>
   CUDAFeatures ->
@@ -442,18 +480,21 @@ withRawJanusCUDAFnWith ::
   r ->
   (CUfunction -> (CUlaunchConfig -> JanusCUDAEval r) -> IO a) ->
   IO a
-withRawJanusCUDAFnWith reqFeatures dev ctx config f k = do
-  observed <- observeCUDAFeatures dev
-  ensureCUDAAdmitted observed reqFeatures
-  let dir = config ^. cBuildConfigCacheDir
-  cufiles <- writeJanusCFiles JCUDA dir (jcudaparamWithFeatures reqFeatures "janus_main" 0 (pure []) f)
-  withJanusCUmoduleWithFeatures reqFeatures dev ctx dir cufiles $ \pmod ->
-    bracket (mallocBytes cudaArgMaxSize) free $ \argbuf ->
-      bracket (mallocBytes (cudaArgMaxSize * sizeOf (undefined :: Ptr ()))) free $ \argPtrs ->
-        alloca $ \pfn -> withCString "janus_main" $ \s -> do
-          m <- peek pmod
-          fn <- cuModuleGetFunction pfn m s >> peek pfn
-          k fn (\kernelArgs -> jcudaeval fn argbuf 0 argPtrs 0 (pure ()) kernelArgs f)
+withRawJanusCUDAFnWith reqFeatures = withRawJanusCUDAFnWithBounds reqFeatures Nothing False
+
+withRawJanusCUDAWithBounds ::
+  (JanusCUDAParam r, JanusCUDAEvaluate r) =>
+  CUDAFeatures ->
+  Maybe (Int, Int) ->
+  Bool ->
+  CUdevice ->
+  CUctx ->
+  CBuildConfig ->
+  r ->
+  ((CUlaunchConfig -> JanusCUDAEval r) -> IO a) ->
+  IO a
+withRawJanusCUDAWithBounds fs mBounds restrictPtrs dev ctx config f k =
+  withRawJanusCUDAFnWithBounds fs mBounds restrictPtrs dev ctx config f (const k)
 
 withRawJanusCUDAWith ::
   (JanusCUDAParam r, JanusCUDAEvaluate r) =>

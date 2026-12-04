@@ -505,28 +505,40 @@ testNativeCUDAExecution =
           Tab (IxProd (IxFin 32) (IxFin 48)) (Expr Float) ->
           Tab (IxProd (IxFin 48) (IxFin 32)) (Expr Float)
         transFn = transposeTab
+        gemm128Fn ::
+          Tab (IxProd (IxFin 128) (IxFin 128)) (Expr Float) ->
+          Tab (IxProd (IxFin 128) (IxFin 128)) (Expr Float) ->
+          Tab (IxProd (IxFin 128) (IxFin 128)) (Expr Float)
+        gemm128Fn = matmulT
         cudaSrcs = showTensorFnCUDA (nativeCUDACompileConfig gtx1650TiProfile) emptyDimEnv gemmFn
+        warpSrcs = showTensorFnCUDA (nativeCUDACompileConfig gtx1650TiProfile) emptyDimEnv gemm128Fn
         transSrcs = showTensorFnCUDA (defaultCUDACompileConfig {cudaBlockSize = 256}) emptyDimEnv transFn
     assertBool "showTensorFnCUDA emits >= 1 kernel" (not (null cudaSrcs))
     assertBool "GEMM CUDA C++ emits __global__ & __shared__" (any (\s -> "__global__" `isInfixOf` s && "__shared__" `isInfixOf` s) cudaSrcs)
+    assertBool "Warp-tiled 128x128 GEMM emits __launch_bounds__(256, 2), __restrict__, & float4" (any (\s -> "__launch_bounds__(256, 2)" `isInfixOf` s && "__restrict__" `isInfixOf` s && "float4" `isInfixOf` s) warpSrcs)
     assertBool "Transpose CUDA C++ emits __shared__" (any ("__shared__" `isInfixOf`) transSrcs)
 
     -- Attempt native GPU execution on attached NVIDIA device (skips cleanly if unavailable)
     let aVec = VS.generate (32 * 32) (\k -> fromIntegral ((k * 7) `mod` 13 - 6) * 0.1 :: Float)
         bVec = VS.generate (32 * 32) (\k -> fromIntegral ((k * 5) `mod` 11 - 5) * 0.1 :: Float)
+        a128 = VS.generate (128 * 128) (\k -> fromIntegral ((k * 7) `mod` 19 - 9) * 0.05 :: Float)
+        b128 = VS.generate (128 * 128) (\k -> fromIntegral ((k * 3) `mod` 17 - 8) * 0.05 :: Float)
         tVec = VS.generate (32 * 48) (\k -> fromIntegral k * 0.125 :: Float)
     refGemm <- runTensorIO defaultCompileConfig emptyDimEnv gemmFn aVec bVec
+    refGemm128 <- runTensorC bCfg defaultCompileConfig emptyDimEnv gemm128Fn a128 b128
     refTrans <- runTensorIO defaultCompileConfig emptyDimEnv transFn tVec
     eGpuRes <- try $ do
       outGemm <- runTensorCUDA bCfg (nativeCUDACompileConfig gtx1650TiProfile) emptyDimEnv gemmFn aVec bVec
+      outGemm128 <- runTensorCUDA bCfg (nativeCUDACompileConfig gtx1650TiProfile) emptyDimEnv gemm128Fn a128 b128
       outTrans <- runTensorCUDA bCfg (defaultCUDACompileConfig {cudaBlockSize = 256}) emptyDimEnv transFn tVec
-      pure (outGemm, outTrans)
+      pure (outGemm, outGemm128, outTrans)
     case eGpuRes of
       Left (CUException CUDA_ERROR_NO_DEVICE) -> pure ()
       Left (CUException CUDA_ERROR_STUB_LIBRARY) -> pure ()
       Left (CUException _) -> pure ()
-      Right (outGemm, outTrans) -> do
+      Right (outGemm, outGemm128, outTrans) -> do
         assertVecApprox "Native GPU GEMM 32x32" 1e-4 refGemm outGemm
+        assertVecApprox "Native GPU WarpTiled GEMM 128x128" 1e-4 refGemm128 outGemm128
         assertVecApprox "Native GPU Tiled Transpose 32x48" 1e-5 refTrans outTrans
 
 --------------------------------------------------------------------------------
