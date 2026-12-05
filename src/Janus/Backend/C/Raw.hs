@@ -1233,10 +1233,16 @@ instance JanusCTyped CFile where
     pure $ JCType (DeclSpec [] [] (Tnamed (Id "FILE" noLoc) [] noLoc) noLoc) (DeclRoot noLoc)
 
 instance JanusCTyped (Complex Float) where
-  jctype _ = pure $ JCType (DeclSpec [] [] (Tfloat_Complex noLoc) noLoc) (DeclRoot noLoc)
+  jctype _ =
+    asks _jcfiBackend >>= \case
+      JCUDA -> pure $ JCType (DeclSpec [] [] (Tnamed (Id "float2" noLoc) [] noLoc) noLoc) (DeclRoot noLoc)
+      JC -> pure $ JCType (DeclSpec [] [] (Tfloat_Complex noLoc) noLoc) (DeclRoot noLoc)
 
 instance JanusCTyped (Complex Double) where
-  jctype _ = pure $ JCType (DeclSpec [] [] (Tdouble_Complex noLoc) noLoc) (DeclRoot noLoc)
+  jctype _ =
+    asks _jcfiBackend >>= \case
+      JCUDA -> pure $ JCType (DeclSpec [] [] (Tnamed (Id "double2" noLoc) [] noLoc) noLoc) (DeclRoot noLoc)
+      JC -> pure $ JCType (DeclSpec [] [] (Tdouble_Complex noLoc) noLoc) (DeclRoot noLoc)
 
 class JanusLitC a where
   jlitc :: a -> JanusCM Exp
@@ -1353,17 +1359,23 @@ instance JanusLitC CDouble where
 
 instance JanusLitC (Complex Float) where
   jlitc a = do
-    addHeader "complex.h"
     r <- jlitc (realPart a)
     i <- jlitc (imagPart a)
-    pure $ FnCall (Var (Id "CMPLX" noLoc) noLoc) [r, i] noLoc
+    asks _jcfiBackend >>= \case
+      JCUDA -> pure $ FnCall (Var (Id "make_float2" noLoc) noLoc) [r, i] noLoc
+      JC -> do
+        addHeader "complex.h"
+        pure $ FnCall (Var (Id "CMPLXF" noLoc) noLoc) [r, i] noLoc
 
 instance JanusLitC (Complex Double) where
   jlitc a = do
-    addHeader "complex.h"
     r <- jlitc (realPart a)
     i <- jlitc (imagPart a)
-    pure $ FnCall (Var (Id "CMPLX" noLoc) noLoc) [r, i] noLoc
+    asks _jcfiBackend >>= \case
+      JCUDA -> pure $ FnCall (Var (Id "make_double2" noLoc) noLoc) [r, i] noLoc
+      JC -> do
+        addHeader "complex.h"
+        pure $ FnCall (Var (Id "CMPLX" noLoc) noLoc) [r, i] noLoc
 
 --------------------------------------------------------------------------------
 -- Portable C Operators, Math, & Semilattice Instances on JanusCT t

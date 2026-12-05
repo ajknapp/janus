@@ -14,7 +14,7 @@
 -- 1. __Optimal 4-Way Rectangular Chain (@StandardSR@ on @Double@ & @Float@)__:
 --    contracts @(32x4) * (4x64) * (64x4) * (4x32)@ via @contract4@, prints the
 --    optimal DP contraction tree ('planContraction') vs. naive left-to-right
---    FLOP count, verifies parity against explicit pairwise @matmulT@, and
+--    FLOP count, verifies parity against explicit pairwise @matmul@, and
 --    checks reverse-mode AD through @NContract \@StandardSR@ against finite
 --    differences.
 -- 2. __4-Operand 3D Tucker Reconstruction (@contract@)__:
@@ -76,7 +76,7 @@ import Janus.Tensor
     flopCostModel,
     fromContractSpec,
     ind,
-    matmulT,
+    matmul,
     planContraction,
     sumIx,
     sumOver,
@@ -140,14 +140,14 @@ chainContract4 ::
   MatrixTab 32 32 (Expr a)
 chainContract4 = contract4 @StandardSR
 
--- | Explicit left-to-right binary @matmulT@ baseline for parity verification.
+-- | Explicit left-to-right binary @matmul@ baseline for parity verification.
 chainContract4Manual ::
   MatrixTab 32 4 (Expr Double) ->
   MatrixTab 4 64 (Expr Double) ->
   MatrixTab 64 4 (Expr Double) ->
   MatrixTab 4 32 (Expr Double) ->
   MatrixTab 32 32 (Expr Double)
-chainContract4Manual a b c d = ((a `matmulT` b) `matmulT` c) `matmulT` d
+chainContract4Manual a b c d = ((a `matmul` b) `matmul` c) `matmul` d
 
 -- | Reverse-mode AD gradient of @0.5 * ||A*B*C*D||_F^2@ w.r.t. @A@ through
 -- @NContract \@StandardSR@.
@@ -270,7 +270,7 @@ runTensorNetwork opts cfg = do
              in (treePretty tree, pmFlops mets)
           _ -> ("(not NContract)", 0.0)
 
-  -- 1) 4-way chain in Double & Float + parity vs manual binary matmulT
+  -- 1) 4-way chain in Double & Float + parity vs manual binary matmul
   outOpt64 <- runTensorWith opts bCfg emptyDimEnv (chainContract4 @Double) aVec bVec cVec dVec
   outMan64 <- runTensorWith opts bCfg emptyDimEnv chainContract4Manual aVec bVec cVec dVec
   let chainF64Err = VS.maximum (VS.zipWith (\x y -> abs (x - y)) outOpt64 outMan64)

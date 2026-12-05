@@ -123,7 +123,7 @@ qMul (Quat x1 y1 z1 w1) (Quat x2 y2 z2 w2) =
 qFromAxisAngle :: VectorTab 3 (Expr Double) -> Expr Double -> Quat (Expr Double)
 qFromAxisAngle axis angle =
   let V3 ax ay az = tabToV3 axis
-      n = normT axis
+      n = norm axis
       isZero = n .< 1.0e-15
       safeN = select isZero 1.0 n
       half = 0.5 * angle
@@ -190,9 +190,9 @@ demoInvariants =
       slerpAnti = qSlerp q1 (qNeg q1) 0.5
    in tabFromList
         [ qNorm q1,
-          abs (normT rp1 - normT p),
+          abs (norm rp1 - norm p),
           qNorm conjDiff,
-          normT (liftA2 (-) rp12Seq rp12Mul),
+          norm (liftA2 (-) rp12Seq rp12Mul),
           qNorm (qSub slerpSame q1),
           qNorm (qSub slerpAnti q1)
         ]

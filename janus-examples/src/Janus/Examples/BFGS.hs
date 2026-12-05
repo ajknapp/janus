@@ -10,8 +10,8 @@
 -- from Dex @bfgs.dx@).
 --
 -- Evaluates values and gradients via reverse-mode AD ('valueAndGrad') and
--- updates the inverse Hessian via pure tensor contractions ('matvecT', 'dotT',
--- 'outerT', 'transposeTab'). Uses 'compileTensor' inside 'CmdParWorker' to
+-- updates the inverse Hessian via pure tensor contractions ('matvec', 'dot',
+-- 'outer', 'transposeTab'). Uses 'compileTensor' inside 'CmdParWorker' to
 -- avoid manual IR building/lowering boilerplate.
 module Janus.Examples.BFGS
   ( RosenDim,
@@ -163,7 +163,7 @@ generateLogRegLabels seed xMat =
   let wKey = randSplitKey seed (lit 2)
       epsKey = randSplitKey seed (lit 3)
       wTrue = forIx @LogRegW (\(IxPair (IxOrd r) (IxOrd c)) -> 1.2 * randNormal01 wKey (castT (r * 3 + c)))
-      logits = matmulT xMat wTrue
+      logits = matmul xMat wTrue
    in forIx @LogRegLabels $ \i@(IxOrd iOrd) ->
         let z c = (logits ! IxPair i (IxConst c)) + 0.15 * randNormal01 epsKey (castT (iOrd * 3 + lit (fromIntegral c)))
             (z0, z1, z2) = (z 0, z 1, z 2)
@@ -176,13 +176,13 @@ multiclassLogRegLoss ::
   VectorTab LogRegDim (Expr Double) ->
   Expr Double
 multiclassLogRegLoss l2Reg xMat labels wVec =
-  let logits = matmulT xMat (reshapeTab @LogRegW wVec)
+  let logits = matmul xMat (reshapeTab @LogRegW wVec)
       nSamples = lit (fromIntegral (natVal (Proxy @LogRegN)))
       ceSum = sumIx @(IxFin LogRegN) $ \i ->
         let lse = logSumExpIx @(IxFin LogRegC) (\c -> logits ! IxPair i c)
             y = labels ! i
          in lse - sumIx @(IxFin LogRegC) (\c -> select (ixOrd c .== y) (logits ! IxPair i c) 0.0)
-   in ceSum / nSamples + 0.5 * l2Reg * quadranceT wVec
+   in ceSum / nSamples + 0.5 * l2Reg * quadrance wVec
 
 evalLogRegAccuracyTensor ::
   MatrixTab LogRegN LogRegD (Expr Double) ->
@@ -190,7 +190,7 @@ evalLogRegAccuracyTensor ::
   VectorTab LogRegDim (Expr Double) ->
   VectorTab 1 (Expr Double)
 evalLogRegAccuracyTensor xMat labels wVec =
-  let logits = matmulT xMat (reshapeTab @LogRegW wVec)
+  let logits = matmul xMat (reshapeTab @LogRegW wVec)
       nSamples = lit (fromIntegral (natVal (Proxy @LogRegN)))
       correct = sumIx @(IxFin LogRegN) $ \i ->
         let (z0, z1, z2) = (logits ! IxPair i (IxConst 0), logits ! IxPair i (IxConst 1), logits ! IxPair i (IxConst 2))
@@ -213,10 +213,10 @@ eyeTensor = eyeTab
 
 -- | Quasi-Newton search direction @p = -H g@.
 bfgsSearchDirTensor :: (IxSet i) => Tab (IxProd i i) (Expr Double) -> Tab i (Expr Double) -> Tab i (Expr Double)
-bfgsSearchDirTensor hMat g = fmap negate (matvecT hMat g)
+bfgsSearchDirTensor hMat g = fmap negate (matvec hMat g)
 
 -- | Symmetrized, curvature-guarded BFGS inverse Hessian update using pure
--- contractions ('dotT', 'matvecT', 'outerT', 'transposeTab').
+-- contractions ('dot', 'matvec', 'outer', 'transposeTab').
 bfgsUpdateHTensor ::
   forall i.
   (IxSet i) =>
@@ -225,14 +225,14 @@ bfgsUpdateHTensor ::
   Tab i (Expr Double) ->
   Tab (IxProd i i) (Expr Double)
 bfgsUpdateHTensor hMat s y =
-  let ys = dotT y s
-      valid = ys .> 1.0e-14 .&& ys .> 1.0e-14 * normT s * normT y
+  let ys = dot y s
+      valid = ys .> 1.0e-14 .&& ys .> 1.0e-14 * norm s * norm y
       rho = 1.0 / select valid ys 1.0
-      hy = matvecT hMat y
-      sHy = outerT s hy
-      ss = outerT s s
+      hy = matvec hMat y
+      sHy = outer s hy
+      ss = outer s s
       sHyT = transposeTab sHy
-      cSS = rho * (rho * dotT y hy + 1.0)
+      cSS = rho * (rho * dot y hy + 1.0)
       hRaw = forIx (\p -> (hMat ! p) + cSS * (ss ! p) - rho * ((sHy ! p) + (sHyT ! p)))
       hRawT = transposeTab hRaw
       hSym = forIx (\p -> 0.5 * ((hRaw ! p) + (hRawT ! p)))
@@ -281,8 +281,8 @@ bfgsMinimizeJanusWith cCfg objFn nMaxIters nMaxLS gtol x0Ptr outTrace outSummary
           !evalVG = compileTensor cCfg emptyDimEnv (evalValueAndGradPacked objFn)
           !evalDir = compileTensor cCfg emptyDimEnv (bfgsSearchDirTensor @i)
           !evalUpdH = compileTensor cCfg emptyDimEnv (bfgsUpdateHTensor @i)
-          !evalNorm = compileTensor cCfg emptyDimEnv (normT @i @Double)
-          !evalDot = compileTensor cCfg emptyDimEnv (dotT @i @Double)
+          !evalNorm = compileTensor cCfg emptyDimEnv (norm @i @Double)
+          !evalDot = compileTensor cCfg emptyDimEnv (dot @i @Double)
           setEye hP scaleVal =
             rangeM 0 dimE $ \r ->
               rangeM 0 dimE $ \c ->

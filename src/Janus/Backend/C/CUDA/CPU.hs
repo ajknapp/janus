@@ -138,6 +138,8 @@ $( let mkCUDACPUBackend expTy monadTy refTy baseM =
              rePart = coerce (rePart @Identity @a)
              imPart :: $expTy (Complex a) -> $expTy a
              imPart = coerce (imPart @Identity @a)
+             mkComplex :: $expTy a -> $expTy a -> $expTy (Complex a)
+             mkComplex = coerce (mkComplex @Identity @a)
 
            instance (ExpMurmurHash Identity (Identity a)) => ExpMurmurHash $expTy ($expTy a) where
              murmurHashWithSalt :: $expTy Word64 -> $expTy a -> $expTy Word64

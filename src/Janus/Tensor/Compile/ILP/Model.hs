@@ -103,7 +103,7 @@ import Janus.Tensor.Compile.Layout
     layoutPhysicalSize,
     rowMajorLayout,
   )
-import Janus.Tensor.Compile.Schedule (stageExtraBytes)
+import Janus.Tensor.Compile.Schedule (align64, kernelOutEntries, stageExtraBytes)
 import Janus.Tensor.Contract.Hypergraph
   ( BinaryStepMeta (..),
     ContractionTree (..),
@@ -120,10 +120,12 @@ import Janus.Tensor.IR
     HExprArgs (..),
     HNodeArgs (..),
     IxExpr (..),
+    KernelCall (..),
     RawExpr (..),
     RawNode (..),
     STProgram (..),
     STStmt (..),
+    kernelAllOutDigests,
     mkAnnotateExpr,
     mkBinOp,
     mkCast,
@@ -131,10 +133,13 @@ import Janus.Tensor.IR
     mkContract,
     mkGuardedAffine,
     mkIf,
+    mkImagPart,
     mkIndex,
     mkLet,
+    mkMkComplex,
     mkOrd,
     mkReadMTab,
+    mkRealPart,
     mkReduce,
     mkRunSTScalar,
     mkScalarPrim,
@@ -244,7 +249,8 @@ data FusionGraph = FusionGraph
     fgRootIds :: !IS.IntSet,
     fgAliases :: !(Map.Map Digest Digest),
     fgAllStatic :: !Bool,
-    fgMaxVarId :: !Int
+    fgMaxVarId :: !Int,
+    fgDimEnv :: !DimEnv
   }
 
 --------------------------------------------------------------------------------
@@ -419,7 +425,8 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
           fgRootIds = IS.fromList rootIds,
           fgAliases = esAliases finSt,
           fgAllStatic = esAllStatic finSt,
-          fgMaxVarId = esMaxVar finSt
+          fgMaxVarId = esMaxVar finSt,
+          fgDimEnv = dEnv
         }
   where
     defDyn = icDefaultDynExtent (p1CostModel cfg)
@@ -548,11 +555,13 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
                     )
                     (zip [0 ..] (csOperands spec))
                 pure (SomeSIx sh, nElems, NKContract, False, False, 16.0, Just tree, ex, opEdges)
-              NKernelPrim _ spec args -> do
-                argIds <- visitHNodeArgs args
-                let es = [(aid, False, False, 1.0, 0.0, RoleKernelArg) | aid <- argIds]
+              NKernelPrim _ call _ -> do
+                argIds <- visitHNodeArgs (kcArgs call)
+                let spec = kcSpec call
+                    es = [(aid, False, False, 1.0, 0.0, RoleKernelArg) | aid <- argIds]
                     eff = kpPurity spec == PrimEffectful
-                pure (SomeSIx sh, nElems, NKKernelPrim, False, eff, 16.0, Nothing, 0, es)
+                    ex = align64 (kpExtraScratchBytes spec dEnv)
+                pure (SomeSIx sh, nElems, NKKernelPrim, False, eff, 16.0, Nothing, ex, es)
               NAnnotate {} -> error "extractFusionGraph: impossible stripped NAnnotate"
 
           nid <- gets esNextId
@@ -582,17 +591,20 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
                     fgnContractTree = mTree,
                     fgnExtraScratch = extraB
                   }
+              allDigs = case node of
+                NKernelPrim _ call _ -> dig : kernelAllOutDigests call
+                _ -> [dig]
           modify' $ \st ->
             st
               { esNextId = nid + 1,
-                esDigestToId = Map.insert dig nid (esDigestToId st),
+                esDigestToId = foldl' (\m d' -> Map.insert d' nid m) (esDigestToId st) allDigs,
                 esNodes = IM.insert nid fgNode (esNodes st)
               }
           forM_ pendingEdges $ \(srcId, canC, canI, mult, sp, role) ->
             addEdgeInfo srcId nid canC canI mult sp role
           pure nid
 
-    visitHNodeArgs :: (TensorScalar b) => HNodeArgs shs b -> State ExtractState [Int]
+    visitHNodeArgs :: HNodeArgs specs -> State ExtractState [Int]
     visitHNodeArgs HNNil = pure []
     visitHNodeArgs (HNCons n rest) = (:) <$> visitNode n <*> visitHNodeArgs rest
 
@@ -641,6 +653,9 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
         e2 <- collectExprDeps mLoop mult body
         pure (e1 <> e2)
       ECast _ x -> collectExprDeps mLoop mult x
+      ERealPart _ x -> collectExprDeps mLoop mult x
+      EImagPart _ x -> collectExprDeps mLoop mult x
+      EMkComplex _ r i -> (<>) <$> collectExprDeps mLoop mult r <*> collectExprDeps mLoop mult i
       EIndex _ n ix -> do
         srcId <- visitNode n
         ixEs <- collectIxDeps mLoop mult ix
@@ -1536,7 +1551,6 @@ solvePhase1Fusion cfg fg = do
           [] -> Just l0
       chosenLayouts = Map.fromList [(d, l) | (d, _, l) <- chosenLayoutsList]
       chosenDims = Map.fromList [(d, ds) | (d, ds, _) <- chosenLayoutsList]
-      align64 x = ((x + 63) `div` 64) * 64
       resolveAlias0 d =
         case Map.lookup d (fgAliases fg) of
           Just d' | d' /= d -> resolveAlias0 d'
@@ -1546,16 +1560,16 @@ solvePhase1Fusion cfg fg = do
          in case (Map.lookup d' chosenLayouts, Map.lookup d' chosenDims) of
               (Just lay, Just ds) | not (layoutIsRowMajor (length ds) lay) -> Just (product ds)
               _ -> Nothing
-      argsStageBytes :: forall shs b. Int -> HNodeArgs shs b -> Int
-      argsStageBytes _ HNNil = 0
-      argsStageBytes eb (HNCons argN rest) =
-        let b = maybe 0 (\nEl -> align64 (nEl * eb)) (customCanonicalElems (rawNodeDigest argN))
-         in b + argsStageBytes eb rest
+      argsStageBytes :: HNodeArgs specs -> Int
+      argsStageBytes HNNil = 0
+      argsStageBytes (HNCons (argN :: RawNode sh b) rest) =
+        let b = maybe 0 (\nEl -> align64 (nEl * sizeOf (undefined :: b))) (customCanonicalElems (rawNodeDigest argN))
+         in b + argsStageBytes rest
       patchKernelPrimScratch = \case
-        ClusterKernelPrim cid dig spec args nEl eb _ ->
-          let outB = maybe 0 (\outN -> align64 (outN * eb)) (customCanonicalElems dig)
-              inB = argsStageBytes eb args
-           in ClusterKernelPrim cid dig spec args nEl eb (outB + inB)
+        ClusterKernelPrim cid callD call outs baseExtra ->
+          let outB = sum [maybe 0 (\outN -> align64 (outN * eb)) (customCanonicalElems d) | (d, _, eb) <- outs]
+              inB = argsStageBytes (kcArgs call)
+           in ClusterKernelPrim cid callD call outs (baseExtra + outB + inB)
         cl -> cl
       clustersPatched = map patchKernelPrimScratch clusters
   if Set.null missing
@@ -1707,6 +1721,9 @@ reconstructClusters cfg fg sol vars =
             EIf _ c t f -> mkIf <$> go mLV c <*> go mLV t <*> go mLV f
             ELet _ v rhs body -> mkLet v <$> go mLV rhs <*> go mLV body
             ECast _ x -> mkCast <$> go mLV x
+            ERealPart _ x -> mkRealPart <$> go mLV x
+            EImagPart _ x -> mkImagPart <$> go mLV x
+            EMkComplex _ r i -> mkMkComplex <$> go mLV r <*> go mLV i
             EIndex _ (rawN :: RawNode j c) ix -> do
               ix' <- goIx mLV ix
               let dig = resolveAliasDig (rawNodeDigest rawN)
@@ -1894,8 +1911,9 @@ reconstructClusters cfg fg sol vars =
                       _ -> error "buildCluster: expected NRunAccum"
                   [n] | fgnKind n == NKKernelPrim ->
                     case fgnRaw n of
-                      SomeRawNode (NKernelPrim _ spec args) ->
-                        pure (ClusterKernelPrim cid (fgnDigest n) spec args (fgnNumElems n) (fgnElemBytes n) 0)
+                      SomeRawNode (NKernelPrim _ call _) ->
+                        let outs = kernelOutEntries (fgDimEnv fg) call
+                         in pure (ClusterKernelPrim cid (kcDigest call) call outs (fgnExtraScratch n))
                       _ -> error "buildCluster: expected NKernelPrim"
                   (firstN : _) ->
                     -- Pure ClusterFor over shared domain!

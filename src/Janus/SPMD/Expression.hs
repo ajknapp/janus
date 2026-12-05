@@ -749,3 +749,4 @@ instance
   where
   rePart (SPMD mz) = SPMD (fmap fstPair mz)
   imPart (SPMD mz) = SPMD (fmap sndPair mz)
+  mkComplex (SPMD mr) (SPMD mi) = SPMD (mkPair <$> mr <*> mi)

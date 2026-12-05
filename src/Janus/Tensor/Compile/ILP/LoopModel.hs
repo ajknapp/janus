@@ -1320,6 +1320,9 @@ scanExpr = \case
   EIf _ c t f -> ExprStats 1.0 0 False False False <> scanExpr c <> scanExpr t <> scanExpr f
   ELet _ _ r b -> scanExpr r <> scanExpr b
   ECast _ x -> scanExpr x
+  ERealPart _ x -> scanExpr x
+  EImagPart _ x -> scanExpr x
+  EMkComplex _ r i -> scanExpr r <> scanExpr i
   EIndex _ _ ix -> ExprStats 0.0 1 (ixHasSwap ix) False False <> scanIx ix
   EReduce _ _ _ _ b -> ExprStats 8.0 0 False True False <> scanExpr b
   EScalarPrim _ _ args -> ExprStats 4.0 0 False False False <> scanHArgs args

@@ -195,7 +195,7 @@ import Janus.Tensor.Contract.Hypergraph
     fromContractSpec,
   )
 import Janus.Tensor.Contract.Plan (PlanConfig, defaultPlanConfig)
-import Janus.Tensor.Custom (CUDAKernelLowering (..), HViews (..), KernelPrimSpec (..))
+import Janus.Tensor.Custom (CUDAKernelLowering (..), HShapes (..), HViews (..), KernelPrimSpec (..))
 import Janus.Tensor.IR
   ( AccumProgram (..),
     AccumStmt (..),
@@ -205,12 +205,14 @@ import Janus.Tensor.IR
     Expr,
     HNodeArgs (..),
     IxExpr,
+    KernelCall (..),
     RawExpr,
     RawNode (..),
     STProgram (..),
     STStmt,
     Tab,
     buildNode,
+    kernelOutDigest,
     materialize,
     rawNodeDigest,
     rawNodeShape,
@@ -221,6 +223,7 @@ import Janus.Tensor.Index
     IxKind,
     IxMorph (..),
     IxSet (..),
+    SIx,
     evalAffineForwardOrdE,
     evalIsoOrdE,
     evalPrismForwardOrdE,
@@ -259,7 +262,7 @@ import Janus.Tensor.Lower.CUDA.Kernels
     cudaWarpTiledGemmFP32Kernel,
     cudaWarpReduceVal,
   )
-import Janus.Tensor.Types (mkTensorView)
+import Janus.Tensor.Types (mkTensorViewWithDims)
 import Test.DejaFu.Conc (ConcIO, Condition, MemType, Trace, runConcurrent)
 import Test.DejaFu.Schedule (Scheduler, roundRobinSched)
 import Test.DejaFu.Settings (defaultMemType)
@@ -1000,6 +1003,15 @@ launchStage ::
   Int ->
   SomeStage ->
   baseM ()
+launchStage runner envSpec _ dEnv extraBaseOff (SomeKernelStage callD call _ _) =
+  let spec = kcSpec call
+   in case kpLowerCUDA spec of
+        Just (CUDAKernelLowering mkL body) ->
+          launchWithEnv runner envSpec (mkL dEnv) $ \env ->
+            let extraBuf = ptrAdd (leScratch env) (fromIntegral extraBaseOff)
+             in body extraBuf (gatherHViewsCUDA env (kcArgs call)) (gatherOutHViewsCUDA env callD (kpOutShapes spec))
+        Nothing ->
+          error ("launchStage: KernelPrimSpec " <> Text.unpack (kpName spec) <> " has no CUDA lowering")
 launchStage runner envSpec cfg dEnv extraBaseOff (SomeStage _ node nElems _ mTree _) =
   case node of
     NInput {} -> pure ()
@@ -1084,13 +1096,15 @@ launchStage runner envSpec cfg dEnv extraBaseOff (SomeStage _ node nElems _ mTre
             Just (ClusterScheduleGPU gs) -> Just gs
             _ -> Nothing
        in launchContractTreeCUDA runner envSpec cfg mGpuSched pSR hg spec tree extraBaseOff (bufRefOfNode node)
-    NKernelPrim _ spec args ->
-      case kpLowerCUDA spec of
-        Just (CUDAKernelLowering mkL body) ->
-          launchWithEnv runner envSpec (mkL dEnv) $ \env ->
-            body (gatherHViewsCUDA env args) (mkTensorView (kpOutShape spec) (lookupNodePtr node env))
-        Nothing ->
-          error ("launchStage: KernelPrimSpec " <> Text.unpack (kpName spec) <> " has no CUDA lowering")
+    NKernelPrim _ call _ ->
+      let spec = kcSpec call
+       in case kpLowerCUDA spec of
+            Just (CUDAKernelLowering mkL body) ->
+              launchWithEnv runner envSpec (mkL dEnv) $ \env ->
+                let extraBuf = ptrAdd (leScratch env) (fromIntegral extraBaseOff)
+                 in body extraBuf (gatherHViewsCUDA env (kcArgs call)) (gatherOutHViewsCUDA env (kcDigest call) (kpOutShapes spec))
+            Nothing ->
+              error ("launchStage: KernelPrimSpec " <> Text.unpack (kpName spec) <> " has no CUDA lowering")
 
 nextPow2 :: Int -> Int
 nextPow2 n = go 1
@@ -1390,10 +1404,19 @@ cudaScanSerialKernel nElems initE srcP dstP cVar xVar stepE env =
       writeRef carryRef nxt
       JM.pokeElemOff dstP nxt i
 
-gatherHViewsCUDA :: (CmdCUDA m e, TensorScalar a) => LowerEnv m e -> HNodeArgs shs a -> HViews e shs a
+gatherHViewsCUDA :: (CmdCUDA m e) => LowerEnv m e -> HNodeArgs specs -> HViews e specs
 gatherHViewsCUDA _ HNNil = HVNil
 gatherHViewsCUDA env (HNCons n rest) =
-  HVCons (mkTensorView (rawNodeShape n) (lookupNodePtr n env)) (gatherHViewsCUDA env rest)
+  HVCons (mkTensorViewWithDims (rawNodeShape n) (leDimEnv env) (lookupNodePtr n env)) (gatherHViewsCUDA env rest)
+
+gatherOutHViewsCUDA :: forall m e outSpecs. (CmdCUDA m e) => LowerEnv m e -> Digest -> HShapes outSpecs -> HViews e outSpecs
+gatherOutHViewsCUDA env callD = go 0
+  where
+    go :: forall os. Int -> HShapes os -> HViews e os
+    go _ HSNil = HVNil
+    go k (HSCons sh rest) =
+      let d = kernelOutDigest callD k
+       in HVCons (mkTensorViewWithDims sh (leDimEnv env) (lookupDigestPtr d env)) (go (k + 1) rest)
 
 launchContractTreeCUDA ::
   forall sr i a baseM.
@@ -1856,63 +1879,87 @@ launchClusterCUDA runner envSpec cfg mClSched dEnv extraBaseOff = \case
       let extraBuf = ptrAdd (leScratch env) (fromIntegral extraBaseOff)
       (env', _) <- evalSTStmtsWithInits extraBuf 0 env inits stms
       copyMTabCUDAWithPost @stA resId dig sVar isMan ixVar postBs env' nElems
-  ClusterKernelPrim _ dig (spec :: KernelPrimSpec inShs kpI kpA) args nElems elemBytes _ ->
-    case kpLowerCUDA spec of
-      Just (CUDAKernelLowering mkL body) -> do
-        let align64 x = ((x + 63) `div` 64) * 64
-            stageArgsCUDA ::
-              forall shs.
-              Int ->
-              HNodeArgs shs kpA ->
-              baseM (StagedCUDAArgs shs kpA, Int)
-            stageArgsCUDA off HNNil = pure (SCNil, off)
-            stageArgsCUDA off (HNCons argN rest) =
-              case specDigestLayoutInfo envSpec (rawNodeDigest argN) of
-                Nothing -> do
-                  (restStaged, off') <- stageArgsCUDA off rest
-                  pure (SCCons argN Nothing restStaged, off')
-                Just _ -> do
-                  let nEl = sixEvalSize dEnv (rawNodeShape argN)
-                      dstOff = extraBaseOff + off
-                  launchWithEnv runner envSpec (mkLaunch1D (cudaBlockSize cfg) nEl) $ \(env :: LowerEnv cudaM e) ->
-                    withJanusType @kpA @e $ do
-                      let tmpPtr = resolveBufRef @kpA env (BufScratchOff dstOff)
-                      (tid0, stride) <- globalThreadId1D
-                      let nE = fromIntegral nEl :: e Int64
-                          iters = (nE + stride - 1) `quotient` stride
-                      rangeM 0 iters $ \k -> do
-                        let i = tid0 + k * stride
-                        whenM_ (i `lt` nE) $ do
-                          val <- readNodeElemE env argN i
-                          JM.pokeElemOff tmpPtr val i
-                  (restStaged, off') <- stageArgsCUDA (off + align64 (nEl * elemBytes)) rest
-                  pure (SCCons argN (Just dstOff) restStaged, off')
-        (stagedArgs, offAfterArgs) <- stageArgsCUDA 0 args
-        let mOutOff =
-              case specDigestLayoutInfo envSpec dig of
-                Just _ -> Just (extraBaseOff + offAfterArgs)
-                Nothing -> Nothing
-        launchWithEnv runner envSpec (mkL dEnv) $ \env ->
-          let outPtr = case mOutOff of
-                Just outOff -> resolveBufRef @kpA env (BufScratchOff outOff)
-                Nothing -> lookupDigestPtr dig env
-           in body (gatherStagedHViewsCUDA env stagedArgs) (mkTensorView (kpOutShape spec) outPtr)
-        case mOutOff of
-          Nothing -> pure ()
-          Just outOff ->
-            launchWithEnv runner envSpec (mkLaunch1D (cudaBlockSize cfg) nElems) $ \(env :: LowerEnv cudaM e) ->
-              withJanusType @kpA @e $ do
-                let tmpOut = resolveBufRef @kpA env (BufScratchOff outOff)
-                (tid0, stride) <- globalThreadId1D
-                let nE = fromIntegral nElems :: e Int64
-                    iters = (nE + stride - 1) `quotient` stride
-                rangeM 0 iters $ \k -> do
-                  let i = tid0 + k * stride
-                  whenM_ (i `lt` nE) $ do
-                    val <- JM.peekElemOff tmpOut i
-                    writeDigestElemE @kpA env dig val i
-      Nothing ->
-        error ("launchClusterCUDA: KernelPrimSpec " <> Text.unpack (kpName spec) <> " has no CUDA lowering")
+  ClusterKernelPrim _ callD call _ _ ->
+    let spec = kcSpec call
+     in case kpLowerCUDA spec of
+          Just (CUDAKernelLowering mkL body) -> do
+            let align64 x = ((x + 63) `div` 64) * 64
+                stageArgsCUDA ::
+                  forall specs.
+                  Int ->
+                  HNodeArgs specs ->
+                  baseM (StagedCUDAArgs specs, Int)
+                stageArgsCUDA off HNNil = pure (SCNil, off)
+                stageArgsCUDA off (HNCons (argN :: RawNode sh b) rest) =
+                  case specDigestLayoutInfo envSpec (rawNodeDigest argN) of
+                    Nothing -> do
+                      (restStaged, off') <- stageArgsCUDA off rest
+                      pure (SCCons argN Nothing restStaged, off')
+                    Just _ -> do
+                      let nEl = sixEvalSize dEnv (rawNodeShape argN)
+                          elemBytes = sizeOf (undefined :: b)
+                          dstOff = extraBaseOff + off
+                      launchWithEnv runner envSpec (mkLaunch1D (cudaBlockSize cfg) nEl) $ \(env :: LowerEnv cudaM e) ->
+                        withJanusType @b @e $ do
+                          let tmpPtr = resolveBufRef @b env (BufScratchOff dstOff)
+                          (tid0, stride) <- globalThreadId1D
+                          let nE = fromIntegral nEl :: e Int64
+                              iters = (nE + stride - 1) `quotient` stride
+                          rangeM 0 iters $ \k -> do
+                            let i = tid0 + k * stride
+                            whenM_ (i `lt` nE) $ do
+                              val <- readNodeElemE env argN i
+                              JM.pokeElemOff tmpPtr val i
+                      (restStaged, off') <- stageArgsCUDA (off + align64 (nEl * elemBytes)) rest
+                      pure (SCCons argN (Just dstOff) restStaged, off')
+                planOutsCUDA ::
+                  forall os.
+                  Int ->
+                  Int ->
+                  HShapes os ->
+                  (StagedCUDAOuts os, Int, baseM ())
+                planOutsCUDA _ off HSNil = (SONil, off, pure ())
+                planOutsCUDA k off h@(HSCons {}) = planOutsCUDACons k off h
+                planOutsCUDACons ::
+                  forall sh b rs.
+                  (TensorScalar b) =>
+                  Int ->
+                  Int ->
+                  HShapes ('(sh, b) ': rs) ->
+                  (StagedCUDAOuts ('(sh, b) ': rs), Int, baseM ())
+                planOutsCUDACons k off (HSCons sh rest) =
+                  let d = kernelOutDigest callD k
+                   in case specDigestLayoutInfo envSpec d of
+                        Nothing ->
+                          let (rOuts, off', wbRest) = planOutsCUDA (k + 1) off rest
+                           in (SOCons sh d Nothing rOuts, off', wbRest)
+                        Just _ ->
+                          let nEl = sixEvalSize dEnv sh
+                              elemBytes = sizeOf (undefined :: b)
+                              outOff = extraBaseOff + off
+                              (rOuts, off', wbRest) = planOutsCUDA (k + 1) (off + align64 (nEl * elemBytes)) rest
+                              wbThis =
+                                launchWithEnv runner envSpec (mkLaunch1D (cudaBlockSize cfg) nEl) $ \(env :: LowerEnv cudaM e) ->
+                                  withJanusType @b @e $ do
+                                    let tmpOut = resolveBufRef @b env (BufScratchOff outOff)
+                                    (tid0, stride) <- globalThreadId1D
+                                    let nE = fromIntegral nEl :: e Int64
+                                        iters = (nE + stride - 1) `quotient` stride
+                                    rangeM 0 iters $ \idxK -> do
+                                      let i = tid0 + idxK * stride
+                                      whenM_ (i `lt` nE) $ do
+                                        val <- JM.peekElemOff tmpOut i
+                                        writeDigestElemE @b env d val i
+                           in (SOCons sh d (Just outOff) rOuts, off', wbThis >> wbRest)
+            (stagedArgs, offAfterArgs) <- stageArgsCUDA 0 (kcArgs call)
+            let (stagedOuts, offAfterOuts, writeBackOuts) = planOutsCUDA 0 offAfterArgs (kpOutShapes spec)
+                kernelScratchOff = extraBaseOff + offAfterOuts
+            launchWithEnv runner envSpec (mkL dEnv) $ \env ->
+              let extraBuf = ptrAdd (leScratch env) (fromIntegral kernelScratchOff)
+               in body extraBuf (gatherStagedHViewsCUDA env stagedArgs) (gatherStagedOutHViewsCUDA env stagedOuts)
+            writeBackOuts
+          Nothing ->
+            error ("launchClusterCUDA: KernelPrimSpec " <> Text.unpack (kpName spec) <> " has no CUDA lowering")
   where
     initRef :: forall cudaM e. (CmdCUDA cudaM e) => LowerEnv cudaM e -> SomeSeqScanOp -> cudaM (SomeCUDAScanRef cudaM e)
     initRef env = \case
@@ -1968,22 +2015,46 @@ launchClusterCUDA runner envSpec cfg mClSched dEnv extraBaseOff = \case
           _ -> error "launchClusterCUDA: assoc scan monoid/type mismatch"
       _ -> error "launchClusterCUDA: mismatched scan ref"
 
-data StagedCUDAArgs (shs :: [IxKind]) (a :: K.Type) where
-  SCNil :: StagedCUDAArgs '[] a
-  SCCons :: !(RawNode sh a) -> !(Maybe Int) -> !(StagedCUDAArgs shs a) -> StagedCUDAArgs (sh ': shs) a
+data StagedCUDAArgs (specs :: [(IxKind, K.Type)]) where
+  SCNil :: StagedCUDAArgs '[]
+  SCCons :: (TensorScalar a) => !(RawNode sh a) -> !(Maybe Int) -> !(StagedCUDAArgs rest) -> StagedCUDAArgs ('(sh, a) ': rest)
 
 gatherStagedHViewsCUDA ::
-  forall shs a m e.
-  (CmdCUDA m e, TensorScalar a) =>
+  forall specs m e.
+  (CmdCUDA m e) =>
   LowerEnv m e ->
-  StagedCUDAArgs shs a ->
-  HViews e shs a
+  StagedCUDAArgs specs ->
+  HViews e specs
 gatherStagedHViewsCUDA _ SCNil = HVNil
-gatherStagedHViewsCUDA env (SCCons argN mOff rest) =
+gatherStagedHViewsCUDA env (SCCons (argN :: RawNode sh a) mOff rest) =
   let ptr = case mOff of
         Just off -> resolveBufRef @a env (BufScratchOff off)
         Nothing -> lookupNodePtr argN env
-   in HVCons (mkTensorView (rawNodeShape argN) ptr) (gatherStagedHViewsCUDA env rest)
+   in HVCons (mkTensorViewWithDims (rawNodeShape argN) (leDimEnv env) ptr) (gatherStagedHViewsCUDA env rest)
+
+data StagedCUDAOuts (specs :: [(IxKind, K.Type)]) where
+  SONil :: StagedCUDAOuts '[]
+  SOCons :: (TensorScalar a) => !(SIx sh) -> !Digest -> !(Maybe Int) -> !(StagedCUDAOuts rest) -> StagedCUDAOuts ('(sh, a) ': rest)
+
+gatherStagedOutHViewsCUDA ::
+  forall specs m e.
+  (CmdCUDA m e) =>
+  LowerEnv m e ->
+  StagedCUDAOuts specs ->
+  HViews e specs
+gatherStagedOutHViewsCUDA _ SONil = HVNil
+gatherStagedOutHViewsCUDA env s@(SOCons {}) = gatherCons s
+  where
+    gatherCons ::
+      forall sh a rs.
+      (TensorScalar a) =>
+      StagedCUDAOuts ('(sh, a) ': rs) ->
+      HViews e ('(sh, a) ': rs)
+    gatherCons (SOCons sh dig mOff rest) =
+      let ptr = case mOff of
+            Just off -> resolveBufRef @a env (BufScratchOff off)
+            Nothing -> lookupDigestPtr @a dig env
+       in HVCons (mkTensorViewWithDims sh (leDimEnv env) ptr) (gatherStagedOutHViewsCUDA env rest)
 
 copyMTabCUDAWithPost ::
   forall a m e.

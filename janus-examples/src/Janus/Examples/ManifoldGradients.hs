@@ -102,15 +102,15 @@ data ManifoldResult = ManifoldResult
 targetMatrix :: MatrixTab SphereDim SphereDim (Expr Double)
 targetMatrix =
   let u = fmap ((1.0 / sqrt 8.0) *) (tabFromList @SphereVec [1.0, -1.0, 2.0, -1.0, 1.0])
-      hMat = liftA2 (-) eyeTab (fmap (2.0 *) (outerT u u))
+      hMat = liftA2 (-) eyeTab (fmap (2.0 *) (outer u u))
       hDiag = forIx @SphereMat (\p@(IxPair _ (IxOrd c)) -> (hMat ! p) * (1.0 + 2.0 * castT c))
-   in matmulT hDiag hMat
+   in matmul hDiag hMat
 
 -- | Sample initial unit vector @x_0 in S^4@.
 initSpherePoint :: Expr Word64 -> VectorTab SphereDim (Expr Double)
 initSpherePoint seed =
   let z = forIx @SphereVec (randNormal01 seed . castT . ixOrd)
-      n2 = quadranceT z
+      n2 = quadrance z
       valid = n2 .> 1.0e-30
       safeNorm = sqrt (select valid n2 1.0)
    in forIx @SphereVec $ \i -> select valid ((z ! i) / safeNorm) (select (ixOrd i .== 0) 1.0 0.0)
@@ -121,7 +121,7 @@ rayleighQuotient ::
   Tab (IxProd i i) (Expr a) ->
   Tab i (Expr a) ->
   Expr a
-rayleighQuotient aMat x = dotT x (matvecT aMat x)
+rayleighQuotient aMat x = dot x (matvec aMat x)
 
 -- | Tangent-space projection @grad_R f(x) = g - (g . x) x@.
 riemannianGradSphere ::
@@ -129,7 +129,7 @@ riemannianGradSphere ::
   Tab i (Expr a) ->
   Tab i (Expr a) ->
   Tab i (Expr a)
-riemannianGradSphere x g = liftA2 (-) g (fmap (dotT g x *) x)
+riemannianGradSphere x g = liftA2 (-) g (fmap (dot g x *) x)
 
 -- | Overflow-safe L2 norm @||v||_2@.
 safeNormExpr :: VectorTab SphereDim (Expr Double) -> Expr Double
@@ -138,7 +138,7 @@ safeNormExpr v =
       pos = m .> 0.0
       safeM = select pos m 1.0
       u = fmap (/ safeM) v
-   in safeM * sqrt (select pos (quadranceT u) 0.0)
+   in safeM * sqrt (select pos (quadrance u) 0.0)
 
 -- | Overflow-safe unit-vector normalization with fallback @fb@.
 normalizeSafe :: VectorTab SphereDim (Expr Double) -> VectorTab SphereDim (Expr Double) -> VectorTab SphereDim (Expr Double)
@@ -146,7 +146,7 @@ normalizeSafe fb v =
   let m = maxIx @SphereVec (abs . (v !))
       ok = m .> 1.0e-300
       u = forIx @SphereVec (\i -> (v ! i) / select ok m 1.0)
-      n = sqrt (select ok (quadranceT u) 1.0)
+      n = sqrt (select ok (quadrance u) 1.0)
    in forIx @SphereVec (\i -> select ok ((u ! i) / n) (fb ! i))
 
 -- | Spherical retraction @R_x(v) = (x + v) / ||x + v||_2@, overflow-safe for
@@ -182,7 +182,7 @@ riemannianStepTensor stepSize _ aMat x =
       xRetract = retractSphere x negStep
       xHugeGrad = normalizeSafe x (fmap negate rGrad)
       xNext = forIx @SphereVec (\i -> select over150 (xHugeGrad ! i) (xRetract ! i))
-      diag = tabFromList @ManifoldDiagOut [lossVal, safeNormExpr x, safeNormExpr rGrad, dotT rGrad x]
+      diag = tabFromList @ManifoldDiagOut [lossVal, safeNormExpr x, safeNormExpr rGrad, dot rGrad x]
    in concatTab xNext diag
 
 -- | Diagnostics @[loss, x_norm, grad_norm, tangent_dot]@ at @x@.
@@ -190,7 +190,7 @@ evalManifoldDiagTensor :: MatrixTab SphereDim SphereDim (Expr Double) -> VectorT
 evalManifoldDiagTensor aMat x =
   let (lossVal, eGrad) = valueAndGrad (rayleighQuotient aMat) x
       rGrad = forIx @SphereVec (riemannianGradSphere x eGrad !)
-   in tabFromList [lossVal, safeNormExpr x, safeNormExpr rGrad, dotT rGrad x]
+   in tabFromList [lossVal, safeNormExpr x, safeNormExpr rGrad, dot rGrad x]
 
 runManifoldWith :: CommonOpts -> ManifoldConfig -> IO ManifoldResult
 runManifoldWith opts cfg = do

@@ -550,7 +550,7 @@ testLinalg = do
       cholDyn :: Tab (IxProd (IxDyn "N") (IxDyn "N")) (Expr Double) -> Tab (IxDyn "N") (Expr Double) -> Tab (IxDyn "N") (Expr Double)
       cholDyn = choleskySolve
       verifyRes :: Tab (IxProd (IxDyn "N") (IxDyn "N")) (Expr Double) -> Tab (IxDyn "N") (Expr Double) -> Tab (IxDyn "N") (Expr Double)
-      verifyRes = matvecT
+      verifyRes = matvec
   xDynIO <- runTensorIO serialCfg env4 solveDyn spdVec rhs4
   xDynC <- runTensorC bCfg serialCfg env4 solveDyn spdVec rhs4
   xCholIO <- runTensorIO serialCfg env4 cholDyn spdVec rhs4

@@ -54,6 +54,12 @@ module Janus.Tensor.DSL
     log1pT,
     expm1T,
     rsqrtT,
+    conjT,
+    realPartT,
+    imagPartT,
+    mkComplexT,
+    magSqT,
+    magT,
 
     -- * Index Expressions, N-Dimensional Patterns & Dex-Style Tables (`forIx`, `(!)`)
     AutoShareTab (..),
@@ -81,6 +87,8 @@ module Janus.Tensor.DSL
     inputNode,
     inputTab,
     letTab,
+    curryTab,
+    uncurryTab,
 
     -- * Structured Optic Views (`Reindex`)
     reindex,
@@ -126,12 +134,17 @@ module Janus.Tensor.DSL
     HNodesDSL (..),
     callScalarPrim,
     callKernelPrim,
+    callKernelPrimOut,
+    callKernelPrim2,
+    callKernelPrim3,
     annotateExpr,
     annotateTab,
     withLayoutHint,
   )
 where
 
+import Data.Complex (Complex)
+import Data.Functor.Rep (Representable (..))
 import Data.Int (Int64)
 import qualified Data.Kind as K
 import Data.Proxy (Proxy (..))
@@ -153,7 +166,7 @@ import Janus.Tensor.Algebra
     someMonoid,
   )
 import Janus.Tensor.Compile.Layout (TensorLayout, layoutHintAttrKey)
-import Janus.Tensor.Custom (KernelPrimSpec, ScalarPrimSpec)
+import Janus.Tensor.Custom (KernelPrimSpec, OutIdx (..), ScalarPrimSpec)
 import Janus.Tensor.IR
   ( Expr (..),
     HExprArgs (..),
@@ -184,12 +197,17 @@ import Janus.Tensor.IR
     mkCast,
     mkCmp,
     mkIf,
+    mkImagPart,
     mkIndex,
     mkInput,
+    mkKernelCall,
     mkKernelPrimNode,
+    mkKernelPrimOut,
     mkLet,
     mkLit,
+    mkMkComplex,
     mkOrd,
+    mkRealPart,
     mkReduce,
     mkReindex,
     mkScalarPrim,
@@ -246,6 +264,34 @@ erfinvT = mapExpr1 (mkUnOp UErfInv)
 log1pT = mapExpr1 (mkUnOp ULog1p)
 expm1T = mapExpr1 (mkUnOp UExpm1)
 rsqrtT = mapExpr1 (mkUnOp URsqrt)
+
+-- | Complex conjugate (identity on real\/integral scalars, complex conjugate
+-- on 'Complex Float' and 'Complex Double').
+conjT :: (TensorScalar a) => Expr a -> Expr a
+conjT = mapExpr1 (mkUnOp UConj)
+
+-- | Real part of a staged complex scalar expression.
+realPartT :: (TensorScalar (Complex a), TensorScalar a) => Expr (Complex a) -> Expr a
+realPartT = mapExpr1 mkRealPart
+
+-- | Imaginary part of a staged complex scalar expression.
+imagPartT :: (TensorScalar (Complex a), TensorScalar a) => Expr (Complex a) -> Expr a
+imagPartT = mapExpr1 mkImagPart
+
+-- | Construct a staged complex scalar expression @r :+ i@.
+mkComplexT :: (TensorScalar (Complex a), TensorScalar a) => Expr a -> Expr a -> Expr (Complex a)
+mkComplexT = mapExpr2 mkMkComplex
+
+-- | Squared magnitude @|z|^2 = re(z)^2 + im(z)^2@ of a complex scalar.
+magSqT :: (TensorScalar (Complex a), TensorScalar a, Num a, Show a) => Expr (Complex a) -> Expr a
+magSqT z =
+  let r = realPartT z
+      i = imagPartT z
+   in r * r + i * i
+
+-- | Magnitude @|z| = sqrt(re(z)^2 + im(z)^2)@ of a complex scalar.
+magT :: (TensorScalar (Complex a), TensorScalar a, Floating a, Show a) => Expr (Complex a) -> Expr a
+magT = sqrt . magSqT
 
 -- | Branch-free unrolled recurrence + Bernoulli asymptotic series for the
 -- tetragamma function @psi_2(x) = d/dx trigamma(x)@ for @x > 0@ (accurate to
@@ -863,11 +909,11 @@ evalHExprsDSLConst HDNil = Just HANil
 evalHExprsDSLConst (HDCons (ExprConst r) rest) = HACons r <$> evalHExprsDSLConst rest
 evalHExprsDSLConst (HDCons (ExprOpen _) _) = Nothing
 
-data HNodesDSL (shapes :: [IxKind]) a where
-  HTNil :: HNodesDSL '[] a
-  HTCons :: !(Tab sh (Expr a)) -> !(HNodesDSL shs a) -> HNodesDSL (sh ': shs) a
+data HNodesDSL (specs :: [(IxKind, K.Type)]) where
+  HTNil :: HNodesDSL '[]
+  HTCons :: (TensorScalar a) => !(Tab sh (Expr a)) -> !(HNodesDSL rest) -> HNodesDSL ('(sh, a) ': rest)
 
-evalHNodesDSL :: (TensorScalar a) => Int -> HNodesDSL shs a -> HNodeArgs shs a
+evalHNodesDSL :: Int -> HNodesDSL specs -> HNodeArgs specs
 evalHNodesDSL _ HTNil = HNNil
 evalHNodesDSL l (HTCons t rest) = HNCons (unTNode (materialize t) l) (evalHNodesDSL l rest)
 
@@ -881,12 +927,58 @@ callScalarPrim spec args =
     Just rArgs -> ExprConst (mkScalarPrim spec rArgs)
     Nothing -> mkExprOpen (\l -> mkScalarPrim spec (evalHExprsDSL l args))
 
+-- | Invoke a single-output 'KernelPrimSpec'.
 callKernelPrim ::
   (TensorScalar a) =>
-  KernelPrimSpec inShapes outShape a ->
-  HNodesDSL inShapes a ->
+  KernelPrimSpec inSpecs '[ '(outShape, a)] ->
+  HNodesDSL inSpecs ->
   Tab outShape (Expr a)
 callKernelPrim spec args = fromNode $ TNode (\l -> mkKernelPrimNode spec (evalHNodesDSL l args))
+
+-- | Project output @idx@ from a multi-output 'KernelPrimSpec'. Multiple
+-- projections of the same @(spec, args)@ share one canonical Merkle-hashed
+-- 'KernelCall' and execute the kernel ONCE.
+callKernelPrimOut ::
+  (TensorScalar a) =>
+  KernelPrimSpec inSpecs outSpecs ->
+  HNodesDSL inSpecs ->
+  OutIdx outSpecs outShape a ->
+  Tab outShape (Expr a)
+callKernelPrimOut spec args idx =
+  fromNode $ TNode (\l -> mkKernelPrimOut (mkKernelCall spec (evalHNodesDSL l args)) idx)
+
+-- | Invoke a 2-output 'KernelPrimSpec', returning both typed output tables
+-- backed by a single shared 'KernelCall'.
+callKernelPrim2 ::
+  (TensorScalar a1, TensorScalar a2) =>
+  KernelPrimSpec inSpecs '[ '(sh1, a1), '(sh2, a2)] ->
+  HNodesDSL inSpecs ->
+  (Tab sh1 (Expr a1), Tab sh2 (Expr a2))
+callKernelPrim2 spec args =
+  ( callKernelPrimOut spec args OZ,
+    callKernelPrimOut spec args (OS OZ)
+  )
+
+-- | Invoke a 3-output 'KernelPrimSpec', returning all three typed output
+-- tables backed by a single shared 'KernelCall'.
+callKernelPrim3 ::
+  (TensorScalar a1, TensorScalar a2, TensorScalar a3) =>
+  KernelPrimSpec inSpecs '[ '(sh1, a1), '(sh2, a2), '(sh3, a3)] ->
+  HNodesDSL inSpecs ->
+  (Tab sh1 (Expr a1), Tab sh2 (Expr a2), Tab sh3 (Expr a3))
+callKernelPrim3 spec args =
+  ( callKernelPrimOut spec args OZ,
+    callKernelPrimOut spec args (OS OZ),
+    callKernelPrimOut spec args (OS (OS OZ))
+  )
+
+-- | Curry a 2D table @Tab (IxProd i j) a@ into @Tab i (Tab j a)@.
+curryTab :: (IxSet i, IxSet j) => Tab (IxProd i j) a -> Tab i (Tab j a)
+curryTab t = tabulate (\i -> tabulate (\j -> t ! IxPair i j))
+
+-- | Uncurry a nested table @Tab i (Tab j a)@ into @Tab (IxProd i j) a@.
+uncurryTab :: (IxSet i, IxSet j) => Tab i (Tab j a) -> Tab (IxProd i j) a
+uncurryTab t = tabulate (\(IxPair i j) -> (t ! i) ! j)
 
 annotateExpr :: (TensorScalar a) => PrimAttrMap -> Expr a -> Expr a
 annotateExpr attrs = mapExpr1 (mkAnnotateExpr attrs)

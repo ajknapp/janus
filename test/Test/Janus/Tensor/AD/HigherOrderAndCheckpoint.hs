@@ -34,7 +34,7 @@ import Janus.Tensor.Contract.Plan (defaultPlanConfig)
 import Janus.Tensor.DSL
 import Janus.Tensor.IR (Expr, Tab, buildNode, materialize)
 import Janus.Tensor.Index
-import Janus.Tensor.Linear (matmulT)
+import Janus.Tensor.Linalg (matmul)
 import Janus.Tensor.Lower.CPU (CompileConfig (..), defaultCompileConfig)
 import Janus.Tensor.Lower.CUDA
   ( CUDACompileConfig (..),
@@ -279,7 +279,7 @@ checkCheckmateMemoryBudgetAD = do
           (VS.generate 16 (\i -> fromIntegral ((i * s + 3) `mod` 11 - 5) * 0.12 :: Double))
       stepLayer :: Int -> Tab (IxProd (IxFin 4) (IxFin 4)) (Expr Double) -> Tab (IxProd (IxFin 4) (IxFin 4)) (Expr Double)
       stepLayer s u =
-        let m = letTab (matmulT u (wMat s))
+        let m = letTab (matmul u (wMat s))
          in letTab (forIx (\p -> tanh (m ! p)))
 
       deepChain :: Tab (IxProd (IxFin 4) (IxFin 4)) (Expr Double) -> Expr Double

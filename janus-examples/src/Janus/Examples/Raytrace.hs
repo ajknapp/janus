@@ -52,6 +52,7 @@ import Janus.Examples.Common.Tensor (clampE, maxE)
 import Janus.Tensor
 import Janus.Tensor.AD (grad)
 import Janus.Tensor.AD.Reverse (gradRev)
+import qualified Linear.Metric as LM
 import Linear.V3 (cross)
 import Numeric (showFFloat)
 import System.FilePath ((</>))
@@ -115,10 +116,10 @@ minA a b = 0.5 * (a + b - abs (a - b))
 -- | Polymorphic SDF for 'Wall', 'Block', and 'Sphere' (smooth @abs@-based
 -- @min@/@max@ and @+ 1e-24@ in @sqrt@ keep reverse-mode AD NaN-free).
 sdObject :: (Floating a) => ObjectGeom -> V3 a -> a
-sdObject (Wall n d) p = dot p (fmap realToFrac n) + realToFrac d
+sdObject (Wall n d) p = LM.dot p (fmap realToFrac n) + realToFrac d
 sdObject (Sphere c r) p =
   let d = p ^-^ fmap realToFrac c
-   in sqrt (dot d d + 1.0e-24) - realToFrac r
+   in sqrt (LM.dot d d + 1.0e-24) - realToFrac r
 sdObject (Block c h angle) p =
   let V3 qx qy qz = p ^-^ fmap realToFrac c
       cA = realToFrac (cos angle)
@@ -126,10 +127,10 @@ sdObject (Block c h angle) p =
       qRot = V3 (cA * qx + sA * qz) qy (-sA * qx + cA * qz)
       V3 dx dy dz = fmap abs qRot ^-^ fmap realToFrac h
       o = V3 (maxA dx 0.0) (maxA dy 0.0) (maxA dz 0.0)
-   in sqrt (dot o o + 1.0e-24) + minA (maxA dx (maxA dy dz)) 0.0
+   in sqrt (LM.dot o o + 1.0e-24) + minA (maxA dx (maxA dy dz)) 0.0
 
 normalizeV3E :: V3 (Expr Double) -> V3 (Expr Double)
-normalizeV3E v = (1.0 / sqrt (dot v v + 1.0e-24)) *^ v
+normalizeV3E v = (1.0 / sqrt (LM.dot v v + 1.0e-24)) *^ v
 
 -- | Exact unit surface normal via reverse-mode AD ('gradRev').
 calcNormalAD :: ObjectGeom -> V3 (Expr Double) -> V3 (Expr Double)
@@ -139,7 +140,7 @@ calcNormalAD obj = normalizeV3E . gradRev (sdObject obj)
 calcNormalStaged :: ObjectGeom -> VectorTab 3 (Expr Double) -> VectorTab 3 (Expr Double)
 calcNormalStaged obj pTab =
   let g = grad (sdObject obj . tabToV3) pTab
-      invL = 1.0 / sqrt (quadranceT g + 1.0e-24)
+      invL = 1.0 / sqrt (quadrance g + 1.0e-24)
    in fmap (* invL) g
 
 cornellObjects :: [SceneObj]
@@ -243,7 +244,7 @@ raytracePacked seedE hF wF samplesF maxStepsE = forIx $ \p@(IxPair (IxOrd row) (
             normalizeInto ref v = do
               writePackMut ref v
               let cur = peekPackMut ref
-              writeTRef s1Ref (1.0 / sqrt (dot cur cur + 1.0e-24))
+              writeTRef s1Ref (1.0 / sqrt (LM.dot cur cur + 1.0e-24))
               writePackMut ref (peekTRef s1Ref *^ cur)
 
         forST_ @(IxDyn "Samples") $ \sIx -> do
@@ -306,7 +307,7 @@ raytracePacked seedE hF wF samplesF maxStepsE = forIx $ \p@(IxPair (IxOrd row) (
                     writeTRef isMirRef (case soMat obj of Mirror -> trueT; Matte -> falseT)
 
                 normalizeInto normRef (peekPackMut normRef)
-                whenST (dot (peekPackMut normRef) rD .> 0.0) $
+                whenST (LM.dot (peekPackMut normRef) rD .> 0.0) $
                   writePackMut normRef (negate (peekPackMut normRef))
 
                 let nVec = peekPackMut normRef
@@ -317,7 +318,7 @@ raytracePacked seedE hF wF samplesF maxStepsE = forIx $ \p@(IxPair (IxOrd row) (
 
                 -- Mirror specular reflection
                 whenST (peekTRef isMirRef) $ do
-                  writeTRef s1Ref (dot rD nVec)
+                  writeTRef s1Ref (LM.dot rD nVec)
                   writePackMut roRef shO
                   normalizeInto rdRef (rD ^-^ ((2.0 * peekTRef s1Ref) *^ nVec))
                   writePackMut tpRef (curTp * alb)
@@ -334,13 +335,13 @@ raytracePacked seedE hF wF samplesF maxStepsE = forIx $ \p@(IxPair (IxOrd row) (
                   writePackMut nlRef (V3 (sinTL * cos phiL) (-cosTL) (sinTL * sin phiL))
                   writePackMut v1Ref ((lightC ^+^ rL *^ peekPackMut nlRef) ^-^ shO)
                   let toL = peekPackMut v1Ref
-                  writeTRef s1Ref (dot toL toL)
+                  writeTRef s1Ref (LM.dot toL toL)
                   writeTRef s2Ref (sqrt (peekTRef s1Ref + 1.0e-24))
                   let dL = peekTRef s2Ref
                   writePackMut wiRef ((1.0 / dL) *^ toL)
                   let wi = peekPackMut wiRef
-                  writeTRef cosSurfRef (dot nVec wi)
-                  writeTRef cosLightRef (negate (dot (peekPackMut nlRef) wi))
+                  writeTRef cosSurfRef (LM.dot nVec wi)
+                  writeTRef cosLightRef (negate (LM.dot (peekPackMut nlRef) wi))
 
                   whenST (peekTRef cosSurfRef .> 0.0 .&& peekTRef cosLightRef .> 0.0) $ do
                     writeTRef shT 0.0

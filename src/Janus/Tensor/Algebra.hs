@@ -31,6 +31,7 @@
 --    and any user-defined semiring).
 module Janus.Tensor.Algebra
   ( -- * Scalar & Atomic Capability Bundles
+    RealPart,
     TensorScalar (..),
     CmdAtomicAll,
     genericAtomicCAS32Update,
@@ -78,6 +79,7 @@ where
 
 import qualified Crypto.Hash.SHA256 as SHA256
 import qualified Data.ByteString as BS
+import Data.Complex (Complex (..))
 import Data.Int (Int32, Int64)
 import qualified Data.Kind as K
 import Data.Proxy (Proxy (..))
@@ -95,7 +97,7 @@ import Janus.Backend.C.CUDA.Atomic
   )
 import Janus.Backend.C.Raw (JanusCTyped)
 import Janus.Command.Cond (CmdCond (..))
-import Janus.Command.Memory (CmdRefPtr (..), CmdStorable (..))
+import Janus.Command.Memory (CmdRefPtr (..), CmdStorable (..), ExpPtr (..))
 import Janus.Command.Ref (CmdRef (..))
 import Janus.Command.While (CmdWhile (..))
 import Janus.Constraints (CmdJanus, ExpJanus, withJanusType)
@@ -104,7 +106,7 @@ import Janus.Expression.Cast (ExpPtrCast (..))
 import Janus.Expression.Cond (ExpCond (..))
 import Janus.Expression.Eq (ExpEq (..))
 import Janus.Expression.Let (ExpLet (..))
-import Janus.Expression.Math (FMA (..))
+import Janus.Expression.Math (ExpComplex (..), FMA (..))
 import Janus.Expression.Ord (ExpOrd (..))
 import Janus.SPMD.Types (ExpPair (..), SIMDPair)
 
@@ -136,11 +138,26 @@ type CmdAtomicAll m e =
     CmdAtomicBits m e Word64
   )
 
+-- | Underlying real scalar type for any 'TensorScalar' (@Float@ for
+-- @Complex Float@, @Double@ for @Complex Double@, identity for real/integral).
+type family RealPart (a :: K.Type) :: K.Type where
+  RealPart Float = Float
+  RealPart Double = Double
+  RealPart (Complex Float) = Float
+  RealPart (Complex Double) = Double
+  RealPart Int32 = Int32
+  RealPart Int64 = Int64
+  RealPart Word32 = Word32
+  RealPart Word64 = Word64
+  RealPart Bool = Bool
+
 -- | Scalar types supported as tensor storage elements across all Janus backends.
 class (Typeable a, Storable a, JanusCTyped a, Eq a) => TensorScalar a where
   scalarName :: Proxy a -> Text.Text
   scalarZeroE :: (ExpJanus e) => Proxy a -> e a
   scalarOneE :: (ExpJanus e) => Proxy a -> e a
+  scalarConjE :: (ExpJanus e) => Proxy a -> e a -> e a
+  scalarConjE _ = id
   scalarDefaultAtomic ::
     (CmdAtomicAll m e) =>
     (forall e0. (ExpJanus e0) => e0 a -> e0 a -> e0 a) ->
@@ -257,6 +274,23 @@ instance TensorScalar Bool where
   scalarOneE _ = true
   scalarDefaultAtomic combine p v = do
     -- Bool is 1 byte; combine directly (OR/AND overrides use atomicOr/atomicAnd on word or CAS)
+    cur <- peek p
+    poke p (combine cur v)
+
+instance TensorScalar (Complex Float) where
+  scalarName _ = "cf32"
+  scalarZeroE _ = 0
+  scalarOneE _ = 1
+  scalarConjE _ = conjE
+  scalarDefaultAtomic combine p v = genericAtomicCAS64Update combine p v
+
+instance TensorScalar (Complex Double) where
+  scalarName _ = "cf64"
+  scalarZeroE _ = 0
+  scalarOneE _ = 1
+  scalarConjE _ = conjE
+  scalarDefaultAtomic combine p v = do
+    -- Complex Double is 16 bytes; AddOp overrides with lock-free dual-Double atomicAdd.
     cur <- peek p
     poke p (combine cur v)
 
@@ -485,6 +519,33 @@ instance TensorMonoid AddOp Word64 where
 instance TensorCommMonoid AddOp Word64 where
   monoidAtomicUpdate _ p v = atomicAddPtr p v >> pure ()
 
+atomicAddComplex ::
+  forall r m e.
+  (CmdAtomicAll m e, CmdAtomicAdd m e r, ExpComplex e r, Storable r, JanusCTyped r, Storable (Complex r), JanusCTyped (Complex r)) =>
+  e (Ptr (Complex r)) ->
+  e (Complex r) ->
+  m ()
+atomicAddComplex p v =
+  withJanusType @r @e $ do
+    let pR = fromVoidPtr (toVoidPtr p) :: e (Ptr r)
+    _ <- atomicAddPtr pR (rePart v)
+    _ <- atomicAddPtr (ptrIndex pR 1) (imPart v)
+    pure ()
+
+instance TensorMonoid AddOp (Complex Float) where
+  monoidTag _ _ = "Add:cf32"
+  monoidEmpty _ _ = 0
+  monoidCombine _ = (+)
+instance TensorCommMonoid AddOp (Complex Float) where
+  monoidAtomicUpdate _ = atomicAddComplex @Float
+
+instance TensorMonoid AddOp (Complex Double) where
+  monoidTag _ _ = "Add:cf64"
+  monoidEmpty _ _ = 0
+  monoidCombine _ = (+)
+instance TensorCommMonoid AddOp (Complex Double) where
+  monoidAtomicUpdate _ = atomicAddComplex @Double
+
 -- MulOp (uses generic lock-free CAS fallback for monoidAtomicUpdate!)
 instance TensorMonoid MulOp Float where
   monoidTag _ _ = "Mul:f32"
@@ -509,6 +570,18 @@ instance TensorMonoid MulOp Int64 where
   monoidEmpty _ _ = 1
   monoidCombine _ = (*)
 instance TensorCommMonoid MulOp Int64
+
+instance TensorMonoid MulOp (Complex Float) where
+  monoidTag _ _ = "Mul:cf32"
+  monoidEmpty _ _ = 1
+  monoidCombine _ = (*)
+instance TensorCommMonoid MulOp (Complex Float)
+
+instance TensorMonoid MulOp (Complex Double) where
+  monoidTag _ _ = "Mul:cf64"
+  monoidEmpty _ _ = 1
+  monoidCombine _ = (*)
+instance TensorCommMonoid MulOp (Complex Double)
 
 maxE ::
   forall e a.
@@ -699,6 +772,30 @@ instance TensorSemiring StandardSR Int32 where
 instance TensorSemiring StandardSR Int64 where
   type SemiringAdd StandardSR = AddOp
   semiringTag _ _ = "StandardSR:i64"
+  semiringOne _ _ = 1
+  semiringMul _ = (*)
+
+instance TensorSemiring StandardSR Word32 where
+  type SemiringAdd StandardSR = AddOp
+  semiringTag _ _ = "StandardSR:u32"
+  semiringOne _ _ = 1
+  semiringMul _ = (*)
+
+instance TensorSemiring StandardSR Word64 where
+  type SemiringAdd StandardSR = AddOp
+  semiringTag _ _ = "StandardSR:u64"
+  semiringOne _ _ = 1
+  semiringMul _ = (*)
+
+instance TensorSemiring StandardSR (Complex Float) where
+  type SemiringAdd StandardSR = AddOp
+  semiringTag _ _ = "StandardSR:cf32"
+  semiringOne _ _ = 1
+  semiringMul _ = (*)
+
+instance TensorSemiring StandardSR (Complex Double) where
+  type SemiringAdd StandardSR = AddOp
+  semiringTag _ _ = "StandardSR:cf64"
   semiringOne _ _ = 1
   semiringMul _ = (*)
 

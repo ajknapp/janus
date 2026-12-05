@@ -33,8 +33,10 @@ module Janus.Tensor.AD.Types
 
     -- * Verified First- and Second-Order Scalar Derivative Tables
     unOpDeriv1,
+    unOpDeriv1Diff,
     unOpDeriv2,
     binOpDeriv1,
+    binOpDeriv1Diff,
     binOpDeriv2,
     scalarUnOp1,
     scalarUnOp2,
@@ -54,10 +56,15 @@ module Janus.Tensor.AD.Types
 
     -- * Typed Singleton & IR Helpers
     SomeRawNodeBox (..),
+    SomeRawNodeAny (..),
     RawNodeDyn (..),
     withIxSet,
     isFloatScalar,
     withFloatScalar,
+    isDiffScalar,
+    withDiffScalar,
+    conjRawExpr,
+    conjRawNode,
     zeroRawExpr,
     oneRawExpr,
     zeroRawNode,
@@ -79,13 +86,15 @@ module Janus.Tensor.AD.Types
 where
 
 import Control.Monad.State.Strict (State, execState, gets, modify')
+import Data.Complex (Complex)
 import Data.Functor.Identity (Identity (..))
-import Data.Int (Int64)
+import Data.Int (Int32, Int64)
 import qualified Data.Set as Set
 import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (eqT)
+import Data.Word (Word32, Word64)
 import Janus.Expression.SpecialMath (ExpSpecialMath (..))
-import Janus.Tensor.Algebra (TensorScalar)
+import Janus.Tensor.Algebra (AddOp, MulOp, TensorCommMonoid, TensorScalar)
 import Janus.Tensor.Custom (KernelPrimSpec (..), ScalarPrimSpec (..))
 import Janus.Tensor.DSL
   ( digammaT,
@@ -129,6 +138,7 @@ import Janus.Tensor.IR
     mkFor,
     mkIndex,
     mkLit,
+    mkUnOp,
     rawExprDigest,
     rawNodeShape,
   )
@@ -377,7 +387,46 @@ unOpDeriv1 op x = case op of
   UCeil -> 0
   UTrunc -> 0
   URound -> 0
+  UConj -> 1
   UNot -> error "unOpDeriv1: UNot is not differentiable"
+
+-- | Holomorphic first derivative @f'(x)@ for any 'ScalarUnOp' on real OR
+-- complex differentiable scalars (no 'Ord a' required; falls back to
+-- 'unOpDeriv1' on real scalars for real-only special functions).
+unOpDeriv1Diff ::
+  forall a.
+  (TensorScalar a, Floating a, Show a) =>
+  ScalarUnOp a ->
+  Expr a ->
+  Expr a
+unOpDeriv1Diff op x =
+  withFloatScalar @a
+    ( case op of
+        UNeg -> negate 1
+        USignum -> 0
+        URecip -> negate (1 / (x * x))
+        UExp -> exp x
+        ULog -> 1 / x
+        USqrt -> 0.5 / sqrt x
+        USin -> cos x
+        UCos -> negate (sin x)
+        UTan -> let t = tan x in 1 + t * t
+        UAsin -> 1 / sqrt (1 - x * x)
+        UAcos -> negate (1 / sqrt (1 - x * x))
+        UAtan -> 1 / (1 + x * x)
+        USinh -> cosh x
+        UCosh -> sinh x
+        UTanh -> let t = tanh x in 1 - t * t
+        UAsinh -> 1 / sqrt (1 + x * x)
+        UAcosh -> 1 / sqrt (x * x - 1)
+        UAtanh -> 1 / (1 - x * x)
+        ULog1p -> 1 / (1 + x)
+        UExpm1 -> exp x
+        URsqrt -> let r = 1 / sqrt x in negate 0.5 * r * r * r
+        UConj -> 1
+        _ -> error "unOpDeriv1Diff: non-holomorphic or real-only unary op on complex scalar"
+    )
+    (unOpDeriv1 op x)
 
 -- | Second derivative @f''(x)@ for any 'ScalarUnOp' at staged primal @x@
 -- (used directly by Forward Laplacian / DOF).
@@ -444,6 +493,7 @@ unOpDeriv2 op x = case op of
   UCeil -> 0
   UTrunc -> 0
   URound -> 0
+  UConj -> 0
   UNot -> error "unOpDeriv2: UNot is not differentiable"
 
 -- | First partial derivatives @(df/dx, df/dy)@ for any 'ScalarBinOp'.
@@ -468,6 +518,27 @@ binOpDeriv1 op x y = case op of
   BRem -> (0, 0)
   BAnd -> error "binOpDeriv1: BAnd is not differentiable"
   BOr -> error "binOpDeriv1: BOr is not differentiable"
+
+-- | Holomorphic first partial derivatives @(df/dx, df/dy)@ for real OR complex
+-- differentiable scalars (no 'Ord a' required).
+binOpDeriv1Diff ::
+  forall a.
+  (TensorScalar a, Floating a, Show a) =>
+  ScalarBinOp a ->
+  Expr a ->
+  Expr a ->
+  (Expr a, Expr a)
+binOpDeriv1Diff op x y =
+  withFloatScalar @a
+    ( case op of
+        BAdd -> (1, 1)
+        BSub -> (1, negate 1)
+        BMul -> (y, x)
+        BDiv -> (1 / y, negate x / (y * y))
+        BPow -> (y * (x ** (y - 1)), (x ** y) * log x)
+        _ -> error "binOpDeriv1Diff: unsupported binary op on complex scalar"
+    )
+    (binOpDeriv1 op x y)
 
 -- | Second partial derivatives @(d2f/dx2, d2f/dxdy, d2f/dy2)@ for any 'ScalarBinOp'.
 binOpDeriv2 ::
@@ -633,21 +704,23 @@ type instance PrimAttrOf "ad_scalar_rule" = CustomScalarADRule
 scalarADRuleKey :: PrimAttrKey CustomScalarADRule
 scalarADRuleKey = primAttrKey @"ad_scalar_rule"
 
--- | Open-world custom AD rule for a 'KernelPrimSpec' attached via
+-- | Open-world custom AD rule for a (single- or multi-output, possibly
+-- heterogeneous-scalar) 'KernelPrimSpec' attached via
 -- 'PrimAttrOf' @"ad_kernel_rule"@.
 data CustomKernelADRule = CustomKernelADRule
-  { ckadJVP ::
-      forall i a.
-      (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
-      [SomeRawNodeBox a] ->
-      [SomeRawNodeBox a] ->
-      RawNode i a,
+  { -- | Forward-mode JVP: given primal input nodes and tangent input nodes,
+    -- return one tangent node per output of the kernel call.
+    ckadJVP ::
+      [SomeRawNodeAny] ->
+      [SomeRawNodeAny] ->
+      [SomeRawNodeAny],
+    -- | Reverse-mode VJP: given primal input nodes and one accumulated
+    -- cotangent node per output of the kernel call, return one cotangent
+    -- contribution per input.
     ckadVJP ::
-      forall i a.
-      (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
-      [SomeRawNodeBox a] ->
-      RawNode i a ->
-      [SomeRawNodeBox a]
+      [SomeRawNodeAny] ->
+      [SomeRawNodeAny] ->
+      [SomeRawNodeAny]
   }
 
 type instance PrimAttrOf "ad_kernel_rule" = CustomKernelADRule
@@ -659,7 +732,7 @@ attachScalarADRule :: CustomScalarADRule -> ScalarPrimSpec args ret -> ScalarPri
 attachScalarADRule rule spec =
   spec {spAttrs = insertPrimAttr scalarADRuleKey rule (spAttrs spec)}
 
-attachKernelADRule :: CustomKernelADRule -> KernelPrimSpec inShapes outShape a -> KernelPrimSpec inShapes outShape a
+attachKernelADRule :: CustomKernelADRule -> KernelPrimSpec inSpecs outSpecs -> KernelPrimSpec inSpecs outSpecs
 attachKernelADRule rule spec =
   spec {kpAttrs = insertPrimAttr kernelADRuleKey rule (kpAttrs spec)}
 
@@ -669,6 +742,11 @@ attachKernelADRule rule spec =
 
 data SomeRawNodeBox a where
   SomeRawNodeBox :: !(RawNode i a) -> SomeRawNodeBox a
+
+-- | Heterogeneous existential 'RawNode' carrying both shape and 'TensorScalar'
+-- witnesses (used by multi-output 'CustomKernelADRule' and mixed real/complex AD).
+data SomeRawNodeAny where
+  SomeRawNodeAny :: (TensorScalar b) => !(SIx i) -> !(RawNode i b) -> SomeRawNodeAny
 
 -- | Existential tangent/cotangent tensor binding indexed by shape @i@.
 data RawNodeDyn a where
@@ -706,38 +784,91 @@ withFloatScalar fallback k =
       Just Refl -> k
       Nothing -> fallback
 
+-- | Check whether a 'TensorScalar' is differentiable ('Float', 'Double',
+-- 'Complex Float', or 'Complex Double').
+isDiffScalar :: forall a. (TensorScalar a) => Bool
+isDiffScalar = withDiffScalar @a False True
+
+-- | Recover @(Floating a, Show a, TensorCommMonoid AddOp a, TensorCommMonoid MulOp a)@
+-- for real and complex floating-point scalars.
+withDiffScalar ::
+  forall a r.
+  (TensorScalar a) =>
+  r ->
+  ((Floating a, Show a, TensorCommMonoid AddOp a, TensorCommMonoid MulOp a) => r) ->
+  r
+withDiffScalar fallback k =
+  case (eqT @a @Double, eqT @a @Float, eqT @a @(Complex Double), eqT @a @(Complex Float)) of
+    (Just Refl, _, _, _) -> k
+    (_, Just Refl, _, _) -> k
+    (_, _, Just Refl, _) -> k
+    (_, _, _, Just Refl) -> k
+    _ -> fallback
+
+-- | Complex conjugate of a 'RawExpr a' (identity for real scalars).
+conjRawExpr :: forall a. (TensorScalar a) => RawExpr a -> RawExpr a
+conjRawExpr e =
+  case (eqT @a @(Complex Double), eqT @a @(Complex Float)) of
+    (Just Refl, _) -> mkUnOp UConj e
+    (_, Just Refl) -> mkUnOp UConj e
+    _ -> e
+
+-- | Elementwise complex conjugate of a 'RawNode i a' (zero-cost identity for real scalars).
+conjRawNode :: forall i a. (TensorScalar a) => RawNode i a -> RawNode i a
+conjRawNode n =
+  case (eqT @a @(Complex Double), eqT @a @(Complex Float)) of
+    (Just Refl, _) ->
+      let sh = rawNodeShape n
+          v = 1 + maxVarInNode n
+       in mkFor sh v (mkUnOp UConj (mkIndex n (RIxVar v sh)))
+    (_, Just Refl) ->
+      let sh = rawNodeShape n
+          v = 1 + maxVarInNode n
+       in mkFor sh v (mkUnOp UConj (mkIndex n (RIxVar v sh)))
+    _ -> n
+
 zeroRawExpr :: forall a. (TensorScalar a) => RawExpr a
 zeroRawExpr =
-  withFloatScalar @a
-    ( case eqT @a @Bool of
-        Just Refl -> mkLit False
-        Nothing ->
-          case eqT @a @Int64 of
-            Just Refl -> mkLit 0
-            Nothing -> error "zeroRawExpr: unsupported non-floating TensorScalar"
+  withDiffScalar @a
+    ( case (eqT @a @Bool, eqT @a @Int64, eqT @a @Int32, eqT @a @Word32, eqT @a @Word64) of
+        (Just Refl, _, _, _, _) -> mkLit False
+        (_, Just Refl, _, _, _) -> mkLit 0
+        (_, _, Just Refl, _, _) -> mkLit 0
+        (_, _, _, Just Refl, _) -> mkLit 0
+        (_, _, _, _, Just Refl) -> mkLit 0
+        _ -> error "zeroRawExpr: unsupported TensorScalar"
     )
     (mkLit 0)
 
 oneRawExpr :: forall a. (TensorScalar a) => RawExpr a
 oneRawExpr =
-  withFloatScalar @a
-    ( case eqT @a @Bool of
-        Just Refl -> mkLit True
-        Nothing ->
-          case eqT @a @Int64 of
-            Just Refl -> mkLit 1
-            Nothing -> error "oneRawExpr: unsupported non-floating TensorScalar"
+  withDiffScalar @a
+    ( case (eqT @a @Bool, eqT @a @Int64, eqT @a @Int32, eqT @a @Word32, eqT @a @Word64) of
+        (Just Refl, _, _, _, _) -> mkLit True
+        (_, Just Refl, _, _, _) -> mkLit 1
+        (_, _, Just Refl, _, _) -> mkLit 1
+        (_, _, _, Just Refl, _) -> mkLit 1
+        (_, _, _, _, Just Refl) -> mkLit 1
+        _ -> error "oneRawExpr: unsupported TensorScalar"
     )
     (mkLit 1)
 
 isZeroRawExpr :: forall a. (TensorScalar a) => RawExpr a -> Bool
 isZeroRawExpr (ELit _ v) =
-  withFloatScalar @a False (v == 0)
+  withDiffScalar @a
+    ( case (eqT @a @Int64, eqT @a @Int32, eqT @a @Word32, eqT @a @Word64) of
+        (Just Refl, _, _, _) -> v == 0
+        (_, Just Refl, _, _) -> v == 0
+        (_, _, Just Refl, _) -> v == 0
+        (_, _, _, Just Refl) -> v == 0
+        _ -> False
+    )
+    (v == 0)
 isZeroRawExpr _ = False
 
 isOneRawExpr :: forall a. (TensorScalar a) => RawExpr a -> Bool
 isOneRawExpr (ELit _ v) =
-  withFloatScalar @a False (v == 1)
+  withDiffScalar @a False (v == 1)
 isOneRawExpr _ = False
 
 isZeroRawNode :: forall i a. (TensorScalar a) => RawNode i a -> Bool
@@ -822,6 +953,9 @@ goExpr expr = do
         EOrd _ ix -> goIx ix
         EShapeSize {} -> pure ()
         EUnOp _ _ x -> goExpr x
+        ERealPart _ x -> goExpr x
+        EImagPart _ x -> goExpr x
+        EMkComplex _ re im -> goExpr re >> goExpr im
         EBinOp _ _ x y -> goExpr x >> goExpr y
         ECmp _ _ x y -> goExpr x >> goExpr y
         ESelect _ c t f -> goExpr c >> goExpr t >> goExpr f

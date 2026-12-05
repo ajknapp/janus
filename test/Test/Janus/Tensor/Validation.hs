@@ -83,7 +83,7 @@ checkDynamicDimensions = do
         Tab (IxDyn "D") (Expr Double) ->
         Tab (IxSum (IxDyn "B") (IxDyn "D")) (Expr Double)
       dynProg a b biasL biasR =
-        let mm = matmulT a b
+        let mm = matmul a b
             rowLSE = forIx (\i -> logSumExpIx @(IxDyn "D") (\j -> mm ! IxPair i j) + (biasL ! i))
          in concatTab rowLSE biasR
 
@@ -251,7 +251,7 @@ checkNNExpressiveness = do
             rowLse = letTab $ forIx $ \qi -> logSumExpIx @(IxFin 4) (\ki -> scores ! IxPair qi ki)
             attnWeights :: Tab (IxProd (IxFin 4) (IxFin 4)) (Expr Double)
             attnWeights = letTab $ forIx $ \p@(IxPair qi _) -> exp ((scores ! p) - (rowLse ! qi))
-         in matmulT attnWeights v
+         in matmul attnWeights v
 
       qVec = VS.generate 12 (\i -> fromIntegral (i + 1) * 0.1) :: VS.Vector Double
       kVec = VS.generate 12 (\i -> fromIntegral (12 - i) * 0.1) :: VS.Vector Double
@@ -299,7 +299,7 @@ checkDifferentialClosure = do
         Tab (IxProd (IxFin 3) (IxFin 4)) (Expr Double) ->
         Tab (IxProd (IxFin 4) (IxFin 5)) (Expr Double) ->
         Tab (IxProd (IxFin 3) (IxFin 5)) (Expr Double)
-      annotatedFn x w = annotateTab attrs (matmulT x w)
+      annotatedFn x w = annotateTab attrs (matmul x w)
   case buildTensorFn annotatedFn of
     NAnnotate _ m _ ->
       assertEqual
@@ -315,7 +315,7 @@ checkDifferentialClosure = do
         Tab (IxProd (IxFin 3) (IxFin 4)) (Expr Double) ->
         Tab (IxProd (IxFin 3) (IxFin 5)) (Expr Double) ->
         Tab (IxProd (IxFin 4) (IxFin 5)) (Expr Double)
-      dWFn x cot = matmulT (transposeTab x) cot
+      dWFn x cot = matmul (transposeTab x) cot
       dWNode = fuseNode defaultFuseConfig (buildTensorFn dWFn)
   case dWNode of
     NContract _ _ spec ->

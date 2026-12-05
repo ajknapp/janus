@@ -7,7 +7,7 @@
 --
 -- Fits both RBF Kernel Ridge Regression and explicit Fourier + Linear Basis
 -- Ridge Regression to noisy samples of @f(x) = x + sin(20 * x)@ using pure
--- index-first contractions ('matmulT', 'matvecT', 'transposeTab', 'sumIx')
+-- index-first contractions ('matmul', 'matvec', 'transposeTab', 'sumIx')
 -- and a compact partial-pivoting 'solveLinearST' solver.
 module Janus.Examples.Regression
   ( NTrain,
@@ -156,7 +156,7 @@ rbfPredict ::
   VectorTab m (Expr Double) ->
   VectorTab m (Expr Double)
 rbfPredict ell xsTrain alpha xQuery =
-  matvecT (forIx (\(IxPair i j) -> rbfKernelExpr ell (xQuery ! i) (xsTrain ! j))) alpha
+  matvec (forIx (\(IxPair i j) -> rbfKernelExpr ell (xQuery ! i) (xsTrain ! j))) alpha
 
 -- | End-to-end RBF kernel ridge regression on query grid @xQuery@.
 rbfKernelRidge ::
@@ -196,8 +196,8 @@ basisSolveWeights ::
 basisSolveWeights lambdaBasis xsTrain ysTrain =
   let phi = basisDesignMatrix xsTrain
       phiT = transposeTab phi
-      gram = liftA2 (+) (matmulT phiT phi) (fmap (lambdaBasis *) eyeTab)
-      rhs = matvecT phiT ysTrain
+      gram = liftA2 (+) (matmul phiT phi) (fmap (lambdaBasis *) eyeTab)
+      rhs = matvec phiT ysTrain
    in solveLinearST gram rhs
 
 -- | Predict with explicit Fourier + linear basis weights @w@ on @xQuery@.
@@ -207,7 +207,7 @@ basisPredict ::
   VectorTab NBasis (Expr Double) ->
   VectorTab m (Expr Double) ->
   VectorTab m (Expr Double)
-basisPredict weights xQuery = matvecT (basisDesignMatrix xQuery) weights
+basisPredict weights xQuery = matvec (basisDesignMatrix xQuery) weights
 
 -- | End-to-end explicit Fourier + linear basis ridge regression on @xQuery@.
 basisRidge ::
@@ -222,7 +222,7 @@ basisRidge lambdaBasis xsTrain ysTrain =
   basisPredict (basisSolveWeights lambdaBasis xsTrain ysTrain)
 
 mseExpr :: forall k. (KnownNat k) => VectorTab k (Expr Double) -> VectorTab k (Expr Double) -> Expr Double
-mseExpr a b = quadranceT (liftA2 (-) a b) / lit (fromIntegral (natVal (Proxy @k)))
+mseExpr a b = quadrance (liftA2 (-) a b) / lit (fromIntegral (natVal (Proxy @k)))
 
 -- | Fit both RBF kernel ridge and Fourier+linear basis ridge models and pack
 -- the @(NEval + 1) x 4@ evaluation + metrics table.

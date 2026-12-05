@@ -27,7 +27,7 @@ import Janus.Tensor.Compile
 import Janus.Tensor.DSL
 import Janus.Tensor.IR (Expr, Tab)
 import Janus.Tensor.Index
-import Janus.Tensor.Linear (matmulT)
+import Janus.Tensor.Linalg (matmul)
 import Janus.Tensor.Lower.CPU (CompileConfig (..), defaultCompileConfig)
 import Janus.Tensor.Lower.CUDA
   ( CUDACompileConfig (..),
@@ -141,12 +141,12 @@ checkForwardLaplacian = do
   assertVecApprox "forwardLaplacian CUDAIO vs IO" 1e-10 tIO tCU
   assertVecApprox "forwardLaplacian CUDADejaFu vs IO" 1e-10 tIO tDF
 
-  -- Also check forwardLaplacianTab on a vector output using matmulT!
+  -- Also check forwardLaplacianTab on a vector output using matmul!
   let vecModel :: Tab (IxFin 4) (Expr Double) -> Tab (IxFin 2) (Expr Double)
       vecModel x =
         let xCol = reshapeTab @(IxProd (IxFin 4) (IxFin 1)) @(IxFin 4) x
             w2x4 = fromListTab @(IxProd (IxFin 2) (IxFin 4)) (VS.fromList [0.7, -0.4, 0.5, 0.2, -0.3, 0.8, -0.6, 0.9])
-            lin = matmulT w2x4 xCol
+            lin = matmul w2x4 xCol
          in forIx @(IxFin 2) (\r@(IxOrd rOrd) -> tanh (lin ! IxPair r (IxConst 0)) + 0.5 * (x ! IxOrd rOrd) * (x ! IxOrd rOrd))
   lapVec <- runTensorIO parCfg emptyDimEnv (\t -> let (_, _, l) = forwardLaplacianTab vecModel t in l) xVec
   lap0 <- runTensorIO parCfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> laplacian (\u -> vecModel u ! IxConst 0) t)) xVec

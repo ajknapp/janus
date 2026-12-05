@@ -117,7 +117,7 @@ pfNormalizeWeightsTensor logW =
    in forIx @(IxDyn "Np") (\i -> exp ((shifted ! i) - lse))
 
 pfEstimateMeanTensor :: Tab (IxDyn "Np") (Expr Double) -> Tab (IxDyn "Np") (Expr Double) -> Expr Double
-pfEstimateMeanTensor = dotT
+pfEstimateMeanTensor = dot
 
 pfWeightSumTensor :: Tab (IxDyn "Np") (Expr Double) -> Expr Double
 pfWeightSumTensor weights = sumIx @(IxDyn "Np") (weights !)
@@ -165,7 +165,7 @@ pfFilterStepTensor seed procNoise obsNoise t yObsTab particles =
    in concatTab resampled (tabFromList [est, wSum])
 
 rmseTensor :: Expr Double -> Tab (IxDyn "T") (Expr Double) -> Tab (IxDyn "T") (Expr Double) -> Expr Double
-rmseTensor invT a b = sqrt (quadranceT (liftA2 (-) a b) * invT)
+rmseTensor invT a b = sqrt (quadrance (liftA2 (-) a b) * invT)
 
 validatePFOpts :: PFOpts -> IO ()
 validatePFOpts pOpts

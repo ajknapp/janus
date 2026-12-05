@@ -236,7 +236,7 @@ testHalfAndWMMA =
             }
         aTab = inputTab @(IxProd (IxFin 16) (IxFin 16)) @Float "A"
         bTab = inputTab @(IxProd (IxFin 16) (IxFin 16)) @Float "B"
-        gemmTab = matmulT aTab bTab
+        gemmTab = matmul aTab bTab
         srcs = showTensorCUDA tf32Cfg emptyDimEnv ["A", "B"] gemmTab
     assertBool "TF32 WMMA emits wmma::precision::tf32" (any ("tf32" `isInfixOf`) srcs)
 
@@ -361,9 +361,9 @@ testPhase2AndPhase3MILP =
         b = inputTab @(IxProd (IxFin 16) (IxFin 16)) @Double "B"
         c = inputTab @(IxProd (IxFin 16) (IxFin 16)) @Double "C"
         d = inputTab @(IxProd (IxFin 16) (IxFin 16)) @Double "D"
-        chainNode = buildNode (materialize (matmulT (matmulT a b) (matmulT c d)))
+        chainNode = buildNode (materialize (matmul (matmul a b) (matmul c d)))
         planLeft =
-          let sc = buildNode (materialize (matmulT (matmulT (matmulT a b) c) d))
+          let sc = buildNode (materialize (matmul (matmul (matmul a b) c) d))
            in planScratchBytes defaultPlanConfig emptyDimEnv sc
     assertBool "Chain contraction plans finite scratch" (chainNode `seq` (planLeft > 0))
 
@@ -436,10 +436,10 @@ testCPUBLISAndCodegen =
     let aF = VS.generate (37 * 41) (\k -> fromIntegral ((k * 7) `mod` 13 - 6) * 0.1 :: Float)
         bF = VS.generate (41 * 29) (\k -> fromIntegral ((k * 5) `mod` 11 - 5) * 0.1 :: Float)
         gemmF :: Tab (IxProd (IxFin 37) (IxFin 41)) (Expr Float) -> Tab (IxProd (IxFin 41) (IxFin 29)) (Expr Float) -> Tab (IxProd (IxFin 37) (IxFin 29)) (Expr Float)
-        gemmF = matmulT
+        gemmF = matmul
     refF <- runTensorIO defaultCompileConfig emptyDimEnv gemmF aF bF
     outCBlisF <- runTensorC bCfg ilpCpu emptyDimEnv gemmF aF bF
-    outCPortF <- evalTensorCPortable bCfg ilpCpu emptyDimEnv (bindHostInput @(IxProd (IxFin 37) (IxFin 41)) "A" aF (bindHostInput @(IxProd (IxFin 41) (IxFin 29)) "B" bF emptyHostInputs)) (matmulT (inputTab @(IxProd (IxFin 37) (IxFin 41)) @Float "A") (inputTab @(IxProd (IxFin 41) (IxFin 29)) @Float "B"))
+    outCPortF <- evalTensorCPortable bCfg ilpCpu emptyDimEnv (bindHostInput @(IxProd (IxFin 37) (IxFin 41)) "A" aF (bindHostInput @(IxProd (IxFin 41) (IxFin 29)) "B" bF emptyHostInputs)) (matmul (inputTab @(IxProd (IxFin 37) (IxFin 41)) @Float "A") (inputTab @(IxProd (IxFin 41) (IxFin 29)) @Float "B"))
     outGPUF <- runTensorCUDAIO ilpGpuIO emptyDimEnv gemmF aF bF
     assertVecApprox "BLIS Float32 37x41x29 C" 1e-4 refF outCBlisF
     assertVecApprox "Portable Float32 37x41x29 C" 1e-4 refF outCPortF
@@ -455,7 +455,7 @@ testCPUBLISAndCodegen =
           Tab (IxFin 23) (Expr Double) ->
           Tab (IxProd (IxFin 25) (IxFin 23)) (Expr Double)
         gemmEpi a b bias =
-          let c = matmulT a b
+          let c = matmul a b
            in forIx @(IxProd (IxFin 25) (IxFin 23)) $ \ij@(IxPair _ j) ->
                 let v = (c ! ij) + (bias ! j)
                  in ifT (v .> 0.0) v 0.0
@@ -490,7 +490,7 @@ testCPUBLISAndCodegen =
 
     -- 5. Codegen assertions: LinuxX86_64 C code contains SIMD intrinsics + pragmas + prefetch + restrict + scratch pool!
     let gemm64 :: Tab (IxProd (IxFin 64) (IxFin 64)) (Expr Float) -> Tab (IxProd (IxFin 64) (IxFin 64)) (Expr Float) -> Tab (IxProd (IxFin 64) (IxFin 64)) (Expr Float)
-        gemm64 = matmulT
+        gemm64 = matmul
     cSrc <- showTensorFnC ilpCpu emptyDimEnv "blis_gemm" gemm64
     assertBool "showTensorFnC emits <immintrin.h>" ("immintrin.h" `isInfixOf` cSrc)
     assertBool "showTensorFnC emits SIMD FMA intrinsic" ("_mm512_fmadd_ps" `isInfixOf` cSrc || "_mm256_fmadd_ps" `isInfixOf` cSrc || "_mm_fmadd_ps" `isInfixOf` cSrc || "_mm256_mul_ps" `isInfixOf` cSrc)
@@ -524,7 +524,7 @@ testNativeCUDAExecution =
           Tab (IxProd (IxFin 32) (IxFin 32)) (Expr Float) ->
           Tab (IxProd (IxFin 32) (IxFin 32)) (Expr Float) ->
           Tab (IxProd (IxFin 32) (IxFin 32)) (Expr Float)
-        gemmFn = matmulT
+        gemmFn = matmul
         transFn ::
           Tab (IxProd (IxFin 32) (IxFin 48)) (Expr Float) ->
           Tab (IxProd (IxFin 48) (IxFin 32)) (Expr Float)
@@ -533,7 +533,7 @@ testNativeCUDAExecution =
           Tab (IxProd (IxFin 128) (IxFin 128)) (Expr Float) ->
           Tab (IxProd (IxFin 128) (IxFin 128)) (Expr Float) ->
           Tab (IxProd (IxFin 128) (IxFin 128)) (Expr Float)
-        gemm128Fn = matmulT
+        gemm128Fn = matmul
         cudaSrcs = showTensorFnCUDA (nativeCUDACompileConfig gtx1650TiProfile) emptyDimEnv gemmFn
         warpSrcs = showTensorFnCUDA (nativeCUDACompileConfig gtx1650TiProfile) emptyDimEnv gemm128Fn
         transSrcs = showTensorFnCUDA (defaultCUDACompileConfig {cudaBlockSize = 256}) emptyDimEnv transFn
@@ -583,15 +583,15 @@ testAllInternalOpsLayoutLowering =
         tiled2D = LayoutTiled [(0, 4), (1, 4)] (rowMajorLayout 2) (rowMajorLayout 2)
 
     -- 1. Automatic Phase-1 ILP layout selection on NKContract outputs (NO withLayoutHint!)
-    --    a) Large 256x256 matmulT (> L2/2 = 128 KB) read in BOTH row-major and transposed
+    --    a) Large 256x256 matmul (> L2/2 = 128 KB) read in BOTH row-major and transposed
     --       order automatically chooses Morton-of-Tiles or Hilbert-of-Tiles!
-    --    b) 16x16 matmulT consumed strictly via transposeTab automatically chooses ColMajor!
+    --    b) 16x16 matmul consumed strictly via transposeTab automatically chooses ColMajor!
     let autoMatmul256 ::
           Tab (IxProd (IxFin 256) (IxFin 256)) (Expr Float) ->
           Tab (IxProd (IxFin 256) (IxFin 256)) (Expr Float) ->
           Tab (IxProd (IxFin 256) (IxFin 256)) (Expr Float)
         autoMatmul256 a b =
-          let c = letTab (matmulT a b)
+          let c = letTab (matmul a b)
               ct = transposeTab c
            in forIx @(IxProd (IxFin 256) (IxFin 256)) $ \ij -> (c ! ij) + 0.25 * (ct ! ij)
         autoPlan256 = optimizeToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn autoMatmul256)
@@ -623,7 +623,7 @@ testAllInternalOpsLayoutLowering =
         contractLayProg layA layB layC a b =
           let aMid = withLayoutHint layA $ letTab $ forIx @(IxProd (IxFin 16) (IxFin 16)) (\ij -> (a ! ij) * 1.25 + 0.5)
               bMid = withLayoutHint layB $ letTab $ forIx @(IxProd (IxFin 16) (IxFin 16)) (\ij -> (b ! ij) * 0.75 - 0.25)
-              cMid = withLayoutHint layC $ letTab (matmulT aMid bMid)
+              cMid = withLayoutHint layC $ letTab (matmul aMid bMid)
               cT = transposeTab cMid
            in forIx @(IxProd (IxFin 16) (IxFin 16)) $ \ij -> (cMid ! ij) + 0.5 * (cT ! ij)
     refContract <- runTensorIO defaultCompileConfig emptyDimEnv (contractLayProg (rowMajorLayout 2) (rowMajorLayout 2) (rowMajorLayout 2)) a16 b16
@@ -784,7 +784,7 @@ testAllInternalOpsLayoutLowering =
     assertVecApprox "RunST Morton->Hilbert CUDAIO" 1e-10 refST outSTCU
 
     -- 7. NKernelPrim consuming a Morton intermediate AND producing a Hilbert intermediate!
-    let kPrimSpec :: KernelPrimSpec '[IxProd (IxFin 8) (IxFin 8)] (IxProd (IxFin 8) (IxFin 8)) Float
+    let kPrimSpec :: KernelPrimSpec '[ '(IxProd (IxFin 8) (IxFin 8), Float)] '[ '(IxProd (IxFin 8) (IxFin 8), Float)]
         kPrimSpec =
           mkKernelPrim
             "kprim_layout_stage_8x8"
@@ -832,7 +832,7 @@ testAllInternalOpsLayoutLowering =
     assertVecApprox "KernelPrim Morton->Hilbert C" 1e-5 refKP outKPC
     assertVecApprox "KernelPrim Morton->Hilbert CUDAIO" 1e-5 refKP outKPCU
     -- Compact 2x4 KernelPrim Morton->Hilbert check under CUDADejaFu (8 threads)
-    let kPrimSmall :: KernelPrimSpec '[IxProd (IxFin 2) (IxFin 4)] (IxProd (IxFin 2) (IxFin 4)) Float
+    let kPrimSmall :: KernelPrimSpec '[ '(IxProd (IxFin 2) (IxFin 4), Float)] '[ '(IxProd (IxFin 2) (IxFin 4), Float)]
         kPrimSmall =
           mkKernelPrim
             "kprim_layout_stage_2x4"

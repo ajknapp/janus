@@ -131,6 +131,7 @@ import Janus.Tensor.IR
     Expr (..),
     HExprArgs (..),
     IxExpr (..),
+    KernelCall (..),
     RawExpr (..),
     RawNode (..),
     STProgram (..),
@@ -529,8 +530,8 @@ dofNodeM env0 node = do
             (csOperands spec)
         let (gOut, sOut) = dofContractIR sr spec diagD n opDOFs
         pure (DOFTripleNode n gOut sOut)
-      NKernelPrim _ spec _ ->
-        error ("dofNode: KernelPrimSpec " <> Text.unpack (kpName spec) <> " not directly supported in DOF")
+      NKernelPrim _ call _ ->
+        error ("dofNode: KernelPrimSpec " <> Text.unpack (kpName (kcSpec call)) <> " not directly supported in DOF")
       NAnnotate _ attrs inner -> do
         DOFTripleNode pIn gIn sIn <- dofNodeM env inner
         pure (DOFTripleNode (mkAnnotateNode attrs pIn) gIn sIn)
@@ -714,6 +715,9 @@ dofExprM env = \case
         gOut rIx = mulRawExpr fp (gx rIx)
         sOut = addRawExpr (mulRawExpr fp sx) (mulRawExpr fpp g2)
     pure (e, gOut, sOut)
+  ERealPart {} -> error "dofExprM: complex scalars are not supported in real Forward Laplacian (DOF)"
+  EImagPart {} -> error "dofExprM: complex scalars are not supported in real Forward Laplacian (DOF)"
+  EMkComplex {} -> error "dofExprM: complex scalars are not supported in real Forward Laplacian (DOF)"
   e@(EBinOp _ op x y) -> do
     (px, gx, sx) <- dofExprM env x
     (py, gy, sy) <- dofExprM env y

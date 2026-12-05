@@ -156,7 +156,7 @@ denseLayer ::
   Tab (IxProd n dIn) (Expr a) ->
   Tab (IxProd n dOut) (Expr a)
 denseLayer w b xBatch =
-  let lin = matmulT xBatch (transposeTab w)
+  let lin = matmul xBatch (transposeTab w)
    in forIx (\p@(IxPair _ j) -> (lin ! p) + (b ! j))
 
 softmax ::
@@ -207,7 +207,7 @@ mlpForward params xMat =
 
 mlpLoss :: Expr Double -> MatrixTab NData NIn (Expr Double) -> VectorTab NData (Expr Int64) -> VectorTab TotalParams (Expr Double) -> Expr Double
 mlpLoss weightDecay xMat labels params =
-  crossEntropyLoss (mlpForward params xMat) labels + 0.5 * weightDecay * quadranceT params
+  crossEntropyLoss (mlpForward params xMat) labels + 0.5 * weightDecay * quadrance params
 
 mlpAccuracy :: MatrixTab NData NIn (Expr Double) -> VectorTab NData (Expr Int64) -> VectorTab TotalParams (Expr Double) -> Expr Double
 mlpAccuracy xMat labels params =
@@ -220,7 +220,7 @@ mlpAccuracy xMat labels params =
 evalNNDiagTensor :: Expr Double -> MatrixTab NData NIn (Expr Double) -> VectorTab NData (Expr Int64) -> VectorTab TotalParams (Expr Double) -> VectorTab 3 (Expr Double)
 evalNNDiagTensor weightDecay xMat labels params =
   let (lossVal, g) = valueAndGrad (mlpLoss weightDecay xMat labels) params
-   in tabFromList [lossVal, normT g, mlpAccuracy xMat labels params]
+   in tabFromList [lossVal, norm g, mlpAccuracy xMat labels params]
 
 -- | Single bias-corrected Adam step returning @concatTab nextState diag@.
 adamStepTensor ::

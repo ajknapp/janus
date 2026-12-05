@@ -127,7 +127,7 @@ generateDataset seed sigma =
         forIx @(IxProd (IxFin NData) (IxFin NDim)) $ \(IxPair (IxOrd r) c@(IxOrd cOrd)) ->
           let diagTerm = select (remT r 4 .== cOrd) (diagScales ! c) 0.0
            in diagTerm + 0.25 * randNormal01 aKey (castT (r * 4 + cOrd))
-      yClean = matvecT aMat trueParams
+      yClean = matvec aMat trueParams
       yNoisy = forIx @(IxFin NData) (\i -> (yClean ! i) + sigma * randNormal01 yKey (castT (ixOrd i)))
    in forIx $ \(IxPair r (IxOrd c)) ->
         let cIx = IxOrd (select (c .== 4) 0 c)
@@ -146,7 +146,7 @@ fullBatchLoss ::
   VectorTab NDim (Expr Double) ->
   Expr Double
 fullBatchLoss aMat yVec x =
-  0.5 * quadranceT (liftA2 (-) (matvecT aMat x) yVec) / lit (fromIntegral (natVal (Proxy @NData)))
+  0.5 * quadrance (liftA2 (-) (matvec aMat x) yVec) / lit (fromIntegral (natVal (Proxy @NData)))
 
 -- | Stochastic minibatch MSE over @NBatch = 8@ random rows.
 minibatchLoss ::
@@ -195,7 +195,7 @@ sgdStepValueAndGrad stepSize decay lossFunc x m iter =
   let (lossVal, g) = valueAndGrad (\p -> lossFunc p iter) x
       newM = liftA2 (\mi gi -> decay * mi + gi) m g
       newX = liftA2 (\xi mi -> xi - stepSize * mi) x newM
-   in (lossVal, newX, newM, normT g)
+   in (lossVal, newX, newM, norm g)
 
 -- | Full-batch diagnostic row @[full_loss, full_grad_norm, param_error, x0..x3]@.
 evalFullDiagTensor ::
@@ -205,7 +205,7 @@ evalFullDiagTensor ::
   VectorTab 7 (Expr Double)
 evalFullDiagTensor aMat yVec x =
   let (fullLoss, fullG) = valueAndGrad (fullBatchLoss aMat yVec) x
-      meta = tabFromList @(IxFin 3) [fullLoss, normT fullG, normT (liftA2 (-) x trueParams)]
+      meta = tabFromList @(IxFin 3) [fullLoss, norm fullG, norm (liftA2 (-) x trueParams)]
    in forIx @SGDDiag $ \(IxOrd o) ->
         select (o .< 3) (meta ! IxOrd (select (o .< 3) o 0)) (x ! IxOrd (select (o .>= 3) (o - 3) 0))
 

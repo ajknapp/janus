@@ -1,6 +1,9 @@
+{-# LANGUAGE BangPatterns #-}
+{-# LANGUAGE DataKinds #-}
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TypeOperators #-}
 
 -- | Topological DAG scheduling, liveness-interval buffer coloring, and
 -- zero-allocation static scratchpad planning for @Janus.Tensor@.
@@ -17,6 +20,10 @@ module Janus.Tensor.Compile.Schedule
 
     -- * Scheduled Stages & Buffer Slots
     SomeStage (..),
+    stageOutputs,
+    stageExtraScratch,
+    stageKeyDigest,
+    kernelOutEntries,
     BufferSlot (..),
     ScheduledPlan (..),
     scheduleNode,
@@ -49,6 +56,7 @@ import Janus.Tensor.Contract.Hypergraph
     fromContractSpec,
   )
 import Janus.Tensor.Contract.Plan (PlanConfig, planContraction)
+import Janus.Tensor.Custom (HShapes (..), KernelPrimSpec (..))
 import Janus.Tensor.IR
   ( AccumProgram (..),
     AccumStmt (..),
@@ -58,10 +66,13 @@ import Janus.Tensor.IR
     HExprArgs (..),
     HNodeArgs (..),
     IxExpr (..),
+    KernelCall (..),
     RawExpr (..),
     RawNode (..),
     STProgram (..),
     STStmt (..),
+    kernelAllOutDigests,
+    kernelOutDigest,
     rawNodeDigest,
     rawNodeShape,
   )
@@ -102,6 +113,38 @@ data SomeStage where
       stExtraScratchBytes :: !Int
     } ->
     SomeStage
+  SomeKernelStage ::
+    { sksCallDigest :: !Digest,
+      sksCall :: !(KernelCall inSpecs outSpecs),
+      sksOutputs :: ![(Digest, Int, Int)],
+      sksExtraScratchBytes :: !Int
+    } ->
+    SomeStage
+
+stageKeyDigest :: SomeStage -> Digest
+stageKeyDigest (SomeStage {stDigest = d}) = d
+stageKeyDigest (SomeKernelStage {sksCallDigest = d}) = d
+
+stageOutputs :: SomeStage -> [(Digest, Int, Int)]
+stageOutputs (SomeStage {stDigest = d, stNumElems = n, stElemBytes = eb}) = [(d, n, eb)]
+stageOutputs (SomeKernelStage {sksOutputs = outs}) = outs
+
+stageExtraScratch :: SomeStage -> Int
+stageExtraScratch (SomeStage {stExtraScratchBytes = b}) = b
+stageExtraScratch (SomeKernelStage {sksExtraScratchBytes = b}) = b
+
+-- | Compute @(outDigest, numElems, elemBytes)@ for every output of a
+-- multi-output 'KernelCall'.
+kernelOutEntries :: DimEnv -> KernelCall inSpecs outSpecs -> [(Digest, Int, Int)]
+kernelOutEntries env call = go 0 (kpOutShapes (kcSpec call))
+  where
+    callD = kcDigest call
+    go :: forall os. Int -> HShapes os -> [(Digest, Int, Int)]
+    go _ HSNil = []
+    go !k h@(HSCons {}) = goCons k h
+    goCons :: forall sh b rs. (TensorScalar b) => Int -> HShapes ('(sh, b) ': rs) -> [(Digest, Int, Int)]
+    goCons !k (HSCons sh rest) =
+      (kernelOutDigest callD k, sixEvalSize env sh, sizeOf (undefined :: b)) : go (k + 1) rest
 
 data BufferSlot = BufferSlot
   { bsDigest :: !Digest,
@@ -232,6 +275,8 @@ stageExtraBytes env node mTree = case node of
     stStmtsExtraBytes env stms
   NAssocScan _ (SomeMonoid (_ :: Proxy op)) s _ ->
     assocScanScratchBytes (sizeOf (undefined :: MonoidAcc op a)) (sixEvalSize env s)
+  NKernelPrim _ call _ ->
+    align64 (kpExtraScratchBytes (kcSpec call) env)
   _ -> 0
 
 --------------------------------------------------------------------------------
@@ -272,7 +317,7 @@ scheduleNode planCfg env root =
       lastUseMap =
         foldl
           ( \acc (idx, stg) ->
-              let d = stDigest stg
+              let d = stageKeyDigest stg
                   deps = Map.findWithDefault [] d (csDeps finalSt)
                in foldl (\m dep -> Map.insertWith max dep idx m) acc deps
           )
@@ -283,19 +328,19 @@ scheduleNode planCfg env root =
         [ ( idx,
             Map.findWithDefault idx d lastUseMap,
             d,
-            align64 (stNumElems stg * stElemBytes stg),
-            stNumElems stg,
-            stElemBytes stg
+            align64 (nEl * eB),
+            nEl,
+            eB
           )
           | (idx, stg) <- zip [0 :: Int ..] stages,
-            let d = stDigest stg,
-            d /= rootD,
-            not (isInputStage stg)
+            not (isInputStage stg),
+            (d, nEl, eB) <- stageOutputs stg,
+            d /= rootD
         ]
       -- Linear-scan interval coloring for intermediate buffers
       (slotMap, interPeak) = packIntervals intermediates
       -- Plus maximum extra per-stage scratch (non-overlapping across sequential stages!)
-      maxExtra = foldl max 0 (map stExtraScratchBytes stages)
+      maxExtra = foldl max 0 (map stageExtraScratch stages)
       totalScratch = align64 (interPeak + maxExtra)
    in ScheduledPlan
         { spRootDigest = rootD,
@@ -308,54 +353,78 @@ scheduleNode planCfg env root =
     isInputStage (SomeStage _ (NInput {}) _ _ _ _) = True
     isInputStage _ = False
 
-    visitNode :: forall j b. (TensorScalar b) => RawNode j b -> State CollectState Digest
-    visitNode node = do
-      let d = rawNodeDigest node
-      seen <- gets (Set.member d . csVisited)
-      if seen
-        then pure d
-        else do
-          modify' (\st -> st {csVisited = Set.insert d (csVisited st)})
-          let sh = rawNodeShape node
-              isSt = isJust (sixStaticSize sh)
-          modify' (\st -> st {csAllStatic = csAllStatic st && isSt})
-          deps <- case node of
-            NInput {} -> pure []
-            NFor _ _ _ body -> visitExpr body
-            NReindex _ _ inner -> (: []) <$> visitNode inner
-            NScatter _ _ _ _ _ dstIx valE -> do
-              d1 <- visitIx dstIx
-              d2 <- visitExpr valE
-              pure (d1 <> d2)
-            NRunAccum _ _ _ (AccumProgram stms) -> concat <$> mapM visitAccStmt stms
-            NRunST _ _ (STProgram stms _) -> concat <$> mapM visitSTStmt stms
-            NScan _ _ initE xs _ _ stepE -> do
-              d1 <- visitExpr initE
-              d2 <- visitNode xs
-              d3 <- visitExpr stepE
-              pure (d1 <> (d2 : d3))
-            NAssocScan _ _ _ xs -> (: []) <$> visitNode xs
-            NContract _ _ spec ->
-              mapM (\(ContractOperand opN _) -> visitNode opN) (csOperands spec)
-            NKernelPrim _ _ args -> visitHNodes args
-            NAnnotate _ _ inner -> (: []) <$> visitNode inner
-          let mTree = case node of
-                NContract _ _ spec ->
-                  let hg = fromContractSpec env spec
-                   in Just (planContraction planCfg hg)
-                _ -> Nothing
-              nElems = sixEvalSize env sh
-              elemB = sizeOf (undefined :: b)
-              extraB = stageExtraBytes env node mTree
-              stg = SomeStage d node nElems elemB mTree extraB
-          modify' $ \st ->
-            st
-              { csRevStages = stg : csRevStages st,
-                csDeps = Map.insert d deps (csDeps st)
-              }
-          pure d
+    allOutShapesStatic :: HShapes os -> Bool
+    allOutShapesStatic HSNil = True
+    allOutShapesStatic (HSCons sh rest) = isJust (sixStaticSize sh) && allOutShapesStatic rest
 
-    visitHNodes :: forall shs b. (TensorScalar b) => HNodeArgs shs b -> State CollectState [Digest]
+    visitNode :: forall j b. (TensorScalar b) => RawNode j b -> State CollectState Digest
+    visitNode node = case node of
+      NKernelPrim outDig call _ -> do
+        let callD = kcDigest call
+        seen <- gets (Set.member callD . csVisited)
+        if seen
+          then pure outDig
+          else do
+            let outDigs = kernelAllOutDigests call
+            modify' (\st -> st {csVisited = foldl (flip Set.insert) (Set.insert callD (csVisited st)) outDigs})
+            let isSt = allOutShapesStatic (kpOutShapes (kcSpec call))
+            modify' (\st -> st {csAllStatic = csAllStatic st && isSt})
+            deps <- visitHNodes (kcArgs call)
+            let outs = kernelOutEntries env call
+                extraB = align64 (kpExtraScratchBytes (kcSpec call) env)
+                stg = SomeKernelStage callD call outs extraB
+            modify' $ \st ->
+              st
+                { csRevStages = stg : csRevStages st,
+                  csDeps = Map.insert callD deps (csDeps st)
+                }
+            pure outDig
+      _ -> do
+        let d = rawNodeDigest node
+        seen <- gets (Set.member d . csVisited)
+        if seen
+          then pure d
+          else do
+            modify' (\st -> st {csVisited = Set.insert d (csVisited st)})
+            let sh = rawNodeShape node
+                isSt = isJust (sixStaticSize sh)
+            modify' (\st -> st {csAllStatic = csAllStatic st && isSt})
+            deps <- case node of
+              NInput {} -> pure []
+              NFor _ _ _ body -> visitExpr body
+              NReindex _ _ inner -> (: []) <$> visitNode inner
+              NScatter _ _ _ _ _ dstIx valE -> do
+                d1 <- visitIx dstIx
+                d2 <- visitExpr valE
+                pure (d1 <> d2)
+              NRunAccum _ _ _ (AccumProgram stms) -> concat <$> mapM visitAccStmt stms
+              NRunST _ _ (STProgram stms _) -> concat <$> mapM visitSTStmt stms
+              NScan _ _ initE xs _ _ stepE -> do
+                d1 <- visitExpr initE
+                d2 <- visitNode xs
+                d3 <- visitExpr stepE
+                pure (d1 <> (d2 : d3))
+              NAssocScan _ _ _ xs -> (: []) <$> visitNode xs
+              NContract _ _ spec ->
+                mapM (\(ContractOperand opN _) -> visitNode opN) (csOperands spec)
+              NAnnotate _ _ inner -> (: []) <$> visitNode inner
+            let mTree = case node of
+                  NContract _ _ spec ->
+                    let hg = fromContractSpec env spec
+                     in Just (planContraction planCfg hg)
+                  _ -> Nothing
+                nElems = sixEvalSize env sh
+                elemB = sizeOf (undefined :: b)
+                extraB = stageExtraBytes env node mTree
+                stg = SomeStage d node nElems elemB mTree extraB
+            modify' $ \st ->
+              st
+                { csRevStages = stg : csRevStages st,
+                  csDeps = Map.insert d deps (csDeps st)
+                }
+            pure d
+
+    visitHNodes :: HNodeArgs specs -> State CollectState [Digest]
     visitHNodes HNNil = pure []
     visitHNodes (HNCons n rest) = do
       d <- visitNode n
@@ -404,6 +473,9 @@ scheduleNode planCfg env root =
         pure (d1 <> d2 <> d3)
       ELet _ _ rhs body -> (<>) <$> visitExpr rhs <*> visitExpr body
       ECast _ x -> visitExpr x
+      ERealPart _ x -> visitExpr x
+      EImagPart _ x -> visitExpr x
+      EMkComplex _ r i -> (<>) <$> visitExpr r <*> visitExpr i
       EIndex _ n ix -> do
         dn <- visitNode n
         di <- visitIx ix

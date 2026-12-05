@@ -121,10 +121,14 @@ foreign import ccall unsafe "hypotf" c_hypotf :: CFloat -> CFloat -> CFloat
 class ExpComplex e a where
   rePart :: e (Complex a) -> e a
   imPart :: e (Complex a) -> e a
+  mkComplex :: e a -> e a -> e (Complex a)
+  conjE :: (Num (e a)) => e (Complex a) -> e (Complex a)
+  conjE z = mkComplex (rePart z) (negate (imPart z))
 
 instance ExpComplex Identity a where
   rePart = Identity . realPart . runIdentity
   imPart = Identity . imagPart . runIdentity
+  mkComplex (Identity r) (Identity i) = Identity (r :+ i)
 
 instance ExpComplex (JanusCT t) Float where
   rePart (JanusC z) = JanusC $ do
@@ -135,6 +139,15 @@ instance ExpComplex (JanusCT t) Float where
     addHeader "complex.h"
     RVal z' <- z
     pure $ RVal $ FnCall (Var (Id "cimagf" noLoc) noLoc) [z'] noLoc
+  mkComplex (JanusC r) (JanusC i) = JanusC $ do
+    addHeader "complex.h"
+    RVal r' <- r
+    RVal i' <- i
+    pure $ RVal $ FnCall (Var (Id "CMPLXF" noLoc) noLoc) [r', i'] noLoc
+  conjE (JanusC z) = JanusC $ do
+    addHeader "complex.h"
+    RVal z' <- z
+    pure $ RVal $ FnCall (Var (Id "conjf" noLoc) noLoc) [z'] noLoc
 
 instance ExpComplex (JanusCT t) Double where
   rePart (JanusC z) = JanusC $ do
@@ -145,6 +158,15 @@ instance ExpComplex (JanusCT t) Double where
     addHeader "complex.h"
     RVal z' <- z
     pure $ RVal $ FnCall (Var (Id "cimag" noLoc) noLoc) [z'] noLoc
+  mkComplex (JanusC r) (JanusC i) = JanusC $ do
+    addHeader "complex.h"
+    RVal r' <- r
+    RVal i' <- i
+    pure $ RVal $ FnCall (Var (Id "CMPLX" noLoc) noLoc) [r', i'] noLoc
+  conjE (JanusC z) = JanusC $ do
+    addHeader "complex.h"
+    RVal z' <- z
+    pure $ RVal $ FnCall (Var (Id "conj" noLoc) noLoc) [z'] noLoc
 
 extractComplex :: ExpComplex e a => e (Complex a) -> Complex (e a)
 extractComplex z = rePart z :+ imPart z

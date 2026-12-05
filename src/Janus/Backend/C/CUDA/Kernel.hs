@@ -88,12 +88,28 @@ deriving via JanusC (Complex Float) instance Floating (JanusCUDA (Complex Float)
 deriving via JanusC (Complex Double) instance Floating (JanusCUDA (Complex Double))
 
 instance ExpComplex JanusCUDA Float where
-  rePart = coerce (rePart @JanusC @Float)
-  imPart = coerce (imPart @JanusC @Float)
+  rePart (JanusCUDA (JanusC z)) = JanusCUDA $ JanusC $ do
+    RVal z' <- z
+    pure $ RVal $ Member z' (Id "x" noLoc) noLoc
+  imPart (JanusCUDA (JanusC z)) = JanusCUDA $ JanusC $ do
+    RVal z' <- z
+    pure $ RVal $ Member z' (Id "y" noLoc) noLoc
+  mkComplex (JanusCUDA (JanusC r)) (JanusCUDA (JanusC i)) = JanusCUDA $ JanusC $ do
+    RVal r' <- r
+    RVal i' <- i
+    pure $ RVal $ FnCall (Var (Id "make_float2" noLoc) noLoc) [r', i'] noLoc
 
 instance ExpComplex JanusCUDA Double where
-  rePart = coerce (rePart @JanusC @Double)
-  imPart = coerce (imPart @JanusC @Double)
+  rePart (JanusCUDA (JanusC z)) = JanusCUDA $ JanusC $ do
+    RVal z' <- z
+    pure $ RVal $ Member z' (Id "x" noLoc) noLoc
+  imPart (JanusCUDA (JanusC z)) = JanusCUDA $ JanusC $ do
+    RVal z' <- z
+    pure $ RVal $ Member z' (Id "y" noLoc) noLoc
+  mkComplex (JanusCUDA (JanusC r)) (JanusCUDA (JanusC i)) = JanusCUDA $ JanusC $ do
+    RVal r' <- r
+    RVal i' <- i
+    pure $ RVal $ FnCall (Var (Id "make_double2" noLoc) noLoc) [r', i'] noLoc
 
 deriving via JanusC instance ExpBool JanusCUDA
 

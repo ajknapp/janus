@@ -235,6 +235,7 @@ unOpCost = \case
   UCeil -> 2.0
   UTrunc -> 2.0
   URound -> 2.0
+  UConj -> 1.0
   UNot -> 1.0
 
 binOpCost :: ScalarBinOp a -> Double
@@ -268,6 +269,9 @@ exprComputeCost defDyn env = go
       EIf _ c t f -> 2.0 + go c + 0.5 * (go t + go f)
       ELet _ _ rhs body -> 0.5 + go rhs + go body
       ECast _ x -> 1.0 + go x
+      ERealPart _ x -> 0.5 + go x
+      EImagPart _ x -> 0.5 + go x
+      EMkComplex _ r i -> 1.0 + go r + go i
       EIndex _ _ ix -> 1.0 + ixCost ix
       EReduce _ _ sh _ body ->
         let n = fromIntegral (max 1 (evalSIxSafe defDyn env sh))
@@ -326,6 +330,9 @@ exprContainsReduce = go
       EIf _ c t f -> go c || go t || go f
       ELet _ _ rhs body -> go rhs || go body
       ECast _ x -> go x
+      ERealPart _ x -> go x
+      EImagPart _ x -> go x
+      EMkComplex _ r i -> go r || go i
       EIndex _ _ ix -> goIx ix
       EReduce {} -> True
       EScalarPrim _ _ args -> goArgs args
@@ -369,6 +376,9 @@ exprContainsST = go
       EIf _ c t f -> go c || go t || go f
       ELet _ _ rhs body -> go rhs || go body
       ECast _ x -> go x
+      ERealPart _ x -> go x
+      EImagPart _ x -> go x
+      EMkComplex _ r i -> go r || go i
       EIndex _ _ ix -> goIx ix
       EReduce _ _ _ _ body -> go body
       EScalarPrim _ _ args -> goArgs args

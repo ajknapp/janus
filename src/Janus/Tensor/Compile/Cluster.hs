@@ -68,6 +68,7 @@ import Janus.Tensor.IR
     HExprArgs (..),
     HNodeArgs (..),
     IxExpr (..),
+    KernelCall (..),
     RawExpr (..),
     RawNode (..),
     STProgram (..),
@@ -252,13 +253,10 @@ data FusedCluster where
     } ->
     FusedCluster
   ClusterKernelPrim ::
-    (TensorScalar a) =>
     { ckpId :: !Int,
-      ckpDigest :: !Digest,
-      ckpSpec :: !(KernelPrimSpec inShapes i a),
-      ckpArgs :: !(HNodeArgs inShapes a),
-      ckpNumElems :: !Int,
-      ckpElemBytes :: !Int,
+      ckpCallDigest :: !Digest,
+      ckpCall :: !(KernelCall inSpecs outSpecs),
+      ckpOutputs :: ![(Digest, Int, Int)],
       ckpExtraScratchBytes :: !Int
     } ->
     FusedCluster
@@ -291,8 +289,8 @@ clusterManifestOutputs = \case
     [(d, n, eb)]
   ClusterRunST {crstDigest = d, crstManifest = m, crstNumElems = n, crstElemBytes = eb, crstPostBindings = post} ->
     [(d, n, eb) | m] <> bindingOuts post
-  ClusterKernelPrim {ckpDigest = d, ckpNumElems = n, ckpElemBytes = eb} ->
-    [(d, n, eb)]
+  ClusterKernelPrim {ckpOutputs = outs} ->
+    outs
   where
     bindingOuts bs =
       [(cbDigest b, cbNumElems b, cbElemBytes b) | b <- bs, cbManifest b]
@@ -338,8 +336,8 @@ clusterDeps aliases cl =
           foldMap accStmtDeps stms
         ClusterRunST {crstProgram = STProgram stms _, crstInlinedInits = inits, crstPostBindings = post} ->
           foldMap (stStmtDeps inits) stms <> foldMap bindingDeps post
-        ClusterKernelPrim {ckpArgs = args} ->
-          hNodeDeps args
+        ClusterKernelPrim {ckpCall = call} ->
+          hNodeDeps (kcArgs call)
    in Set.difference rawDeps ownOuts
   where
     resolveAlias d =
@@ -363,7 +361,7 @@ clusterDeps aliases cl =
     scatterDeps (SomeScatterOp {scDstIx = ix, scValExpr = vE}) =
       ixDeps ix <> exprDeps vE
 
-    hNodeDeps :: HNodeArgs shs b -> Set.Set Digest
+    hNodeDeps :: HNodeArgs specs -> Set.Set Digest
     hNodeDeps HNNil = Set.empty
     hNodeDeps (HNCons n rest) = nodeDep n <> hNodeDeps rest
 
@@ -398,6 +396,9 @@ clusterDeps aliases cl =
       EIf _ c t f -> exprDeps c <> exprDeps t <> exprDeps f
       ELet _ _ rhs body -> exprDeps rhs <> exprDeps body
       ECast _ x -> exprDeps x
+      ERealPart _ x -> exprDeps x
+      EImagPart _ x -> exprDeps x
+      EMkComplex _ r i -> exprDeps r <> exprDeps i
       EIndex _ n ix -> nodeDep n <> ixDeps ix
       EReduce _ _ _ _ body -> exprDeps body
       EScalarPrim _ _ args -> hExprDeps args
@@ -431,7 +432,7 @@ clusterDeps aliases cl =
 -- Checkmate-style activation checkpointing).
 clusterIsPureForRemat :: FusedCluster -> Bool
 clusterIsPureForRemat = \case
-  ClusterKernelPrim {ckpSpec = spec} -> kpPurity spec == PrimPure
+  ClusterKernelPrim {ckpCall = call} -> kpPurity (kcSpec call) == PrimPure
   _ -> True
 
 -- | Approximate relative compute work (element-ops) of a cluster for weighting
@@ -453,8 +454,8 @@ clusterApproxWork = \case
     fromIntegral (max 1 n) * 4.0
   ClusterRunST {crstNumElems = n} ->
     fromIntegral (max 1 n) * 8.0
-  ClusterKernelPrim {ckpNumElems = n} ->
-    fromIntegral (max 1 n) * 16.0
+  ClusterKernelPrim {ckpOutputs = outs} ->
+    fromIntegral (max 1 (sum [n | (_, n, _) <- outs])) * 16.0
 
 -- | Diagnostics and optimization statistics from the HiGHS ILP backend.
 data ILPStats = ILPStats

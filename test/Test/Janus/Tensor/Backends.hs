@@ -57,7 +57,7 @@ import Janus.Tensor.Custom
 import Janus.Tensor.DSL hiding ((:.))
 import Janus.Tensor.IR (Expr, Tab)
 import Janus.Tensor.Index
-import Janus.Tensor.Linear (dotT, matmulT)
+import Janus.Tensor.Linalg (dot, matmul)
 import Janus.Tensor.Lower.CPU
 import Janus.Tensor.Lower.CUDA
 import Janus.Tensor.ST
@@ -183,17 +183,17 @@ checkSemiringContractions = do
   checkSR "TropicalMaxSR" (Proxy @TropicalMaxSR)
   checkSR "TropicalMinSR" (Proxy @TropicalMinSR)
 
-  -- Also verify auto-recognized matmulT matches explicit contract
+  -- Also verify auto-recognized matmul matches explicit contract
   let mm ::
         Tab (IxProd (IxFin 3) (IxFin 4)) (Expr Double) ->
         Tab (IxProd (IxFin 4) (IxFin 2)) (Expr Double) ->
         Tab (IxProd (IxFin 3) (IxFin 2)) (Expr Double)
-      mm = matmulT
+      mm = matmul
   mIO <- runTensorIO parCfg emptyDimEnv mm aVec bVec
   mC <- runTensorC bCfg parCfg emptyDimEnv mm aVec bVec
   mCU <- runTensorCUDAIO cuCfg emptyDimEnv mm aVec bVec
-  assertVecApprox "matmulT C vs IO" 1e-12 mIO mC
-  assertVecApprox "matmulT CUDAIO vs IO" 1e-12 mIO mCU
+  assertVecApprox "matmul C vs IO" 1e-12 mIO mC
+  assertVecApprox "matmul CUDAIO vs IO" 1e-12 mIO mCU
 
 --------------------------------------------------------------------------------
 -- 3. 4-Way Parity: LogSumExpOp, AssocScan, Scan, RunAccum, RunST
@@ -345,7 +345,7 @@ checkBackdoorPrimitives = do
       swishSpec = mkScalarPrim "custom_swish" $ \(HECons z HENil) -> z / (1 + exp (negate z))
 
       -- 2) Custom KernelPrimSpec (both Argobots CPU & CmdCUDA!): scale-and-shift y[i] = 3 * x[i] + 1
-      scaleShiftSpec :: KernelPrimSpec '[ IxFin 8] (IxFin 8) Double
+      scaleShiftSpec :: KernelPrimSpec '[ '(IxFin 8, Double)] '[ '(IxFin 8, Double)]
       scaleShiftSpec =
         mkKernelPrim
           "custom_scale_shift"
@@ -402,7 +402,7 @@ checkJanusDataTensorBridge = do
   bCfg <- getBuildCfg
   let bounds = reifyTensorBounds (Proxy @'[3, 3])
       -- Build a larger Janus C function that takes Janus.Data.Tensor pointers,
-      -- compiles a pure Haskell tensor function (`matmulT`) directly into the
+      -- compiles a pure Haskell tensor function (`matmul`) directly into the
       -- Janus monad via `compileTensor` (zero `inputTab`!), and reads back
       -- the trace using `Janus.Data.Tensor.readTensor`!
       cProg :: JanusCCSE (Ptr Double) -> JanusCCSE (Ptr Double) -> JanusCCSE (Ptr Double) -> JanusCMCSE (JanusCCSE Double)
@@ -413,7 +413,7 @@ checkJanusDataTensorBridge = do
         compileTensor
           defaultCompileConfig
           emptyDimEnv
-          (matmulT @(IxFin 3) @(IxFin 3) @(IxFin 3) @Double)
+          (matmul @(IxFin 3) @(IxFin 3) @(IxFin 3) @Double)
           (fromJanusTensor tA)
           (fromJanusTensor tB)
           (fromJanusTensor tOut)
@@ -436,7 +436,7 @@ checkJanusDataTensorBridge = do
   -- Also verify `compileTensorPtrs` passed DIRECTLY to `withJanusC` with BOTH
   -- a scalar `Expr Double` argument and a scalar `Expr Double` return value!
   let scaledDot :: Expr Double -> Tab (IxFin 4) (Expr Double) -> Tab (IxFin 4) (Expr Double) -> Expr Double
-      scaledDot alpha u v = alpha * dotT u v
+      scaledDot alpha u v = alpha * dot u v
       uVec = VS.fromList [1.0, 2.0, 3.0, 4.0 :: Double]
       vVec = VS.fromList [5.0, 6.0, 7.0, 8.0 :: Double]
       -- 2.5 * (1*5 + 2*6 + 3*7 + 4*8) = 2.5 * 70 = 175.0
@@ -498,7 +498,7 @@ law_cudaDejaFuKernels = withTests 20 . property $ do
         Tab (IxProd (IxFin 3) (IxFin 4)) (Expr Double) ->
         Tab (IxProd (IxFin 4) (IxFin 3)) (Expr Double) ->
         Tab (IxProd (IxFin 3) (IxFin 3)) (Expr Double)
-      mm = matmulT
+      mm = matmul
       aVec = VS.fromList aList
       bVec = VS.fromList bList
       sched = if useNonPreemptive then roundRobinSchedNP else roundRobinSched

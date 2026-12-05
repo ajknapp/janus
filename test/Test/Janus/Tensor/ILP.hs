@@ -219,7 +219,7 @@ checkHorizontalAndDiagonalFusion = do
   assertVecApprox "Horizontal fusion CUDA vs Classic" 1e-12 hClassic hIlpCU
 
   -- 3B) Diagonal fusion: shared producer `u` feeds BOTH a same-domain `forIx` (`v`)
-  --     AND an infusible `NContract` (`matmulT u w`)!
+  --     AND an infusible `NContract` (`matmul u w`)!
   let diagProg ::
         Tab (IxProd (IxFin 4) (IxFin 4)) (Expr Double) ->
         Tab (IxProd (IxFin 4) (IxFin 4)) (Expr Double) ->
@@ -227,7 +227,7 @@ checkHorizontalAndDiagonalFusion = do
       diagProg x w =
         let u = letTab $ forIx (\p -> lgammaT (abs (x ! p) + 2.0) + erfT (x ! p))
             v = letTab $ forIx (\p -> (u ! p) * 2.0 + 1.0)
-            mm = matmulT u w
+            mm = matmul u w
          in forIx (\p -> (v ! p) + (mm ! p))
       xVec = VS.generate 16 (\k -> fromIntegral (k + 1) * 0.1 :: Double)
       wVec = VS.generate 16 (\k -> fromIntegral (16 - k) * 0.1 :: Double)
@@ -322,14 +322,14 @@ checkScatterFusion = do
 checkContractionFusion :: Assertion
 checkContractionFusion = do
   bCfg <- getBuildCfg
-  -- matmulT (transposeTab x) w + bias + exp epilogue!
+  -- matmul (transposeTab x) w + bias + exp epilogue!
   let gemmEpi ::
         Tab (IxProd (IxFin 3) (IxFin 4)) (Expr Double) ->
         Tab (IxProd (IxFin 3) (IxFin 5)) (Expr Double) ->
         Tab (IxFin 5) (Expr Double) ->
         Tab (IxProd (IxFin 4) (IxFin 5)) (Expr Double)
       gemmEpi x w bias =
-        let mm = letTab (matmulT (transposeTab x) w)
+        let mm = letTab (matmul (transposeTab x) w)
          in forIx (\p@(IxPair _ j) -> exp (((mm ! p) + (bias ! j)) * 0.1))
       gPlan = optimizeToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn gemmEpi)
   assertEqual "transposeTab absorbed + epilogue fused -> 1 ClusterContract!" 1 (length (cpClusters gPlan))
@@ -355,7 +355,7 @@ checkContractionFusion = do
         Tab (IxProd (IxFin 4) (IxFin 4)) (Expr Double) ->
         Tab (IxProd (IxFin 4) (IxFin 4)) (Expr Double)
       tiledEpi a b =
-        let mm = letTab (matmulT a b)
+        let mm = letTab (matmul a b)
          in forIx (\p -> (mm ! p) * 2.0 + 1.0)
       tPlan = optimizeToClusterPlan defaultGPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn tiledEpi)
   assertEqual "Tiled 2D GEMM + epilogue fuses into 1 ClusterContract on GPU" 1 (length (cpClusters tPlan))
@@ -472,7 +472,7 @@ checkFullDSLAndBench = do
                in select (ixOrd qi .>= ixOrd ki) raw negInf
             rowLse = letTab $ forIx @(IxFin 4) $ \qi -> logSumExpIx @(IxFin 4) (\ki -> scores ! IxPair qi ki)
             attnWeights = letTab $ forIx @(IxProd (IxFin 4) (IxFin 4)) $ \p@(IxPair qi _) -> exp ((scores ! p) - (rowLse ! qi))
-         in matmulT attnWeights v
+         in matmul attnWeights v
       qVec = VS.generate 12 (\i -> fromIntegral (i + 1) * 0.1 :: Double)
       kVec = VS.generate 12 (\i -> fromIntegral (12 - i) * 0.1 :: Double)
       vVec = VS.generate 12 (\i -> fromIntegral (i + 1) * 0.25 :: Double)
@@ -494,7 +494,7 @@ checkFullDSLAndBench = do
         Tab (IxDyn "D") (Expr Double) ->
         Tab (IxSum (IxDyn "B") (IxDyn "D")) (Expr Double)
       dynProg a b biasL biasR =
-        let mm = matmulT a b
+        let mm = matmul a b
             rowLSE = forIx (\i -> logSumExpIx @(IxDyn "D") (\j -> mm ! IxPair i j) + (biasL ! i))
          in concatTab rowLSE biasR
       dEnv = bindDim "B" 3 . bindDim "K" 4 . bindDim "D" 2 $ emptyDimEnv
@@ -742,17 +742,17 @@ checkMultiOutputDirectWriteAD = do
       w1Tab = inputTab @(IxProd (IxFin 4) (IxFin 4)) "W1"
       w2Tab :: Tab (IxProd (IxFin 4) (IxFin 4)) (Expr Double)
       w2Tab = inputTab @(IxProd (IxFin 4) (IxFin 4)) "W2"
-      h1 = letTab $ matmulT xTab w1Tab
+      h1 = letTab $ matmul xTab w1Tab
       a1 = letTab $ forIx (\ij -> (h1 ! ij) * (h1 ! ij))
-      y = letTab $ matmulT a1 w2Tab
+      y = letTab $ matmul a1 w2Tab
       -- loss = 0.5 * sum(y^2)
       lossTab :: Tab IxUnit (Expr Double)
       lossTab = forIx (\_ -> 0.5 * sumIx (\ij -> (y ! ij) * (y ! ij)))
       -- dY = y
-      dW2Tab = matmulT (transposeTab a1) y
-      dA1 = letTab $ matmulT y (transposeTab w2Tab)
+      dW2Tab = matmul (transposeTab a1) y
+      dA1 = letTab $ matmul y (transposeTab w2Tab)
       dH1 = letTab $ forIx (\ij -> 2.0 * (h1 ! ij) * (dA1 ! ij))
-      dW1Tab = matmulT (transposeTab xTab) dH1
+      dW1Tab = matmul (transposeTab xTab) dH1
 
       lossN = buildNode (materialize lossTab)
       dW1N = buildNode (materialize dW1Tab)

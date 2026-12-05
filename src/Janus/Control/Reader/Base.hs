@@ -268,6 +268,7 @@ instance (ExpLet e) => ExpLet (ReaderExp r e) where
 instance (ExpComplex e a) => ExpComplex (ReaderExp r e) a where
   rePart (ReaderExp z) = ReaderExp (rePart z)
   imPart (ReaderExp z) = ReaderExp (imPart z)
+  mkComplex (ReaderExp r) (ReaderExp i) = ReaderExp (mkComplex r i)
 
 instance (ExpMurmurHash e (e a)) => ExpMurmurHash (ReaderExp r e) (ReaderExp r e a) where
   murmurHashWithSalt (ReaderExp salt) (ReaderExp x) = ReaderExp (murmurHashWithSalt salt x)

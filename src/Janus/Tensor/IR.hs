@@ -57,6 +57,10 @@ module Janus.Tensor.IR
 
     -- * Table Nodes (`RawNode` & Level-Indexed `TNode`)
     HNodeArgs (..),
+    KernelCall (..),
+    mkKernelCall,
+    kernelOutDigest,
+    kernelAllOutDigests,
     ContractOperand (..),
     ContractSpec (..),
     STStmt (..),
@@ -100,6 +104,9 @@ module Janus.Tensor.IR
     mkIf,
     mkLet,
     mkCast,
+    mkRealPart,
+    mkImagPart,
+    mkMkComplex,
     mkIndex,
     mkReduce,
     mkScalarPrim,
@@ -117,6 +124,7 @@ module Janus.Tensor.IR
     mkScan,
     mkAssocScan,
     mkContract,
+    mkKernelPrimOut,
     mkKernelPrimNode,
     mkAnnotateNode,
   )
@@ -129,6 +137,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Base16 as B16
 import qualified Data.ByteString.Builder as BSB
 import qualified Data.ByteString.Char8 as BS8
+import Data.Complex (Complex)
 import Data.Distributive (Distributive (..))
 import Data.Functor.Rep (Representable (..), distributeRep)
 import Data.Int (Int64)
@@ -150,7 +159,14 @@ import Janus.Tensor.Algebra
     monoidDigest,
     semiringDigest,
   )
-import Janus.Tensor.Custom (KernelPrimSpec (..), ScalarPrimSpec (..))
+import Janus.Tensor.Custom
+  ( HShapes (..),
+    KernelPrimSpec (..),
+    OutIdx (..),
+    ScalarPrimSpec (..),
+    outIdxInt,
+    outIdxShape,
+  )
 import Janus.Tensor.Index
   ( Dim (..),
     DimSpec (..),
@@ -297,6 +313,7 @@ data ScalarUnOp a where
   UCeil :: (Floating a) => ScalarUnOp a
   UTrunc :: (Floating a) => ScalarUnOp a
   URound :: (Floating a) => ScalarUnOp a
+  UConj :: (TensorScalar a) => ScalarUnOp a
   UNot :: ScalarUnOp Bool
 
 unOpTag :: ScalarUnOp a -> BS.ByteString
@@ -333,6 +350,7 @@ unOpTag = \case
   UCeil -> "ceil"
   UTrunc -> "trunc"
   URound -> "round"
+  UConj -> "conj"
   UNot -> "not"
 
 data ScalarBinOp a where
@@ -397,6 +415,9 @@ data RawExpr (a :: K.Type) where
   -- variable @vid@ (referenced via 'EScalarVar'), and evaluates @body@.
   ELet :: (TensorScalar a, TensorScalar b) => !Digest -> !Int -> !(RawExpr a) -> !(RawExpr b) -> RawExpr b
   ECast :: (TensorScalar a, TensorScalar b) => !Digest -> !(RawExpr a) -> RawExpr b
+  ERealPart :: (TensorScalar (Complex a), TensorScalar a) => !Digest -> !(RawExpr (Complex a)) -> RawExpr a
+  EImagPart :: (TensorScalar (Complex a), TensorScalar a) => !Digest -> !(RawExpr (Complex a)) -> RawExpr a
+  EMkComplex :: (TensorScalar (Complex a), TensorScalar a) => !Digest -> !(RawExpr a) -> !(RawExpr a) -> RawExpr (Complex a)
   EIndex :: (TensorScalar a) => !Digest -> !(RawNode i a) -> !(IxExpr i) -> RawExpr a
   EReduce :: (TensorScalar a) => !Digest -> !(SomeMonoid a) -> !(SIx i) -> !Int -> !(RawExpr a) -> RawExpr a
   EScalarPrim :: (TensorScalar ret) => !Digest -> !(ScalarPrimSpec args ret) -> !(HExprArgs args) -> RawExpr ret
@@ -422,6 +443,9 @@ rawExprDigest = \case
   EIf d _ _ _ -> d
   ELet d _ _ _ -> d
   ECast d _ -> d
+  ERealPart d _ -> d
+  EImagPart d _ -> d
+  EMkComplex d _ _ -> d
   EIndex d _ _ -> d
   EReduce d _ _ _ _ -> d
   EScalarPrim d _ _ -> d
@@ -496,13 +520,48 @@ mapExpr3 f ex ey ez = mkExprOpen (\l -> f (unExpr ex l) (unExpr ey l) (unExpr ez
 -- 4. Table Nodes (`RawNode`, `TNode`), `STProgram`, `AccumProgram`, & `ContractSpec`
 --------------------------------------------------------------------------------
 
-data HNodeArgs (shapes :: [IxKind]) (a :: K.Type) where
-  HNNil :: HNodeArgs '[] a
-  HNCons :: !(RawNode sh a) -> !(HNodeArgs shs a) -> HNodeArgs (sh ': shs) a
+data HNodeArgs (specs :: [(IxKind, K.Type)]) where
+  HNNil :: HNodeArgs '[]
+  HNCons :: (TensorScalar a) => !(RawNode sh a) -> !(HNodeArgs rest) -> HNodeArgs ('(sh, a) ': rest)
 
-hNodeArgsDigests :: HNodeArgs shs a -> [Digest]
+hNodeArgsDigests :: HNodeArgs specs -> [Digest]
 hNodeArgsDigests HNNil = []
 hNodeArgsDigests (HNCons n rest) = rawNodeDigest n : hNodeArgsDigests rest
+
+-- | Shared multi-output kernel invocation carrying a single canonical Merkle
+-- SHA-256 call 'Digest'. Multiple 'NKernelPrim' projections sharing the same
+-- 'KernelCall' execute the kernel ONCE and materialize all outputs cleanly.
+data KernelCall (inSpecs :: [(IxKind, K.Type)]) (outSpecs :: [(IxKind, K.Type)]) = KernelCall
+  { kcDigest :: !Digest,
+    kcSpec :: !(KernelPrimSpec inSpecs outSpecs),
+    kcArgs :: !(HNodeArgs inSpecs)
+  }
+
+mkKernelCall ::
+  KernelPrimSpec inSpecs outSpecs ->
+  HNodeArgs inSpecs ->
+  KernelCall inSpecs outSpecs
+mkKernelCall spec args =
+  let outImms = goOut (kpOutShapes spec)
+      dig = mkIRDigest "KCall" (encText (kpName spec) : outImms) (hNodeArgsDigests args)
+   in KernelCall dig spec args
+  where
+    goOut :: forall os. HShapes os -> [BS.ByteString]
+    goOut HSNil = []
+    goOut h@(HSCons {}) = goOutCons h
+    goOutCons :: forall sh a rs. (TensorScalar a) => HShapes ('(sh, a) ': rs) -> [BS.ByteString]
+    goOutCons (HSCons sh rest) = sixDigest sh : encText (scalarName (Proxy @a)) : goOut rest
+
+kernelOutDigest :: Digest -> Int -> Digest
+kernelOutDigest callDig idx = mkIRDigest "KOut" [encInt idx] [callDig]
+
+kernelAllOutDigests :: KernelCall inSpecs outSpecs -> [Digest]
+kernelAllOutDigests call =
+  go 0 (kpOutShapes (kcSpec call))
+  where
+    go :: Int -> HShapes os -> [Digest]
+    go _ HSNil = []
+    go !k (HSCons _ rest) = kernelOutDigest (kcDigest call) k : go (k + 1) rest
 
 -- | Single operand inside an unplanned N-ary Einstein contraction hypergraph.
 data ContractOperand (a :: K.Type) where
@@ -630,8 +689,8 @@ data RawNode (i :: IxKind) (a :: K.Type) where
   NKernelPrim ::
     (TensorScalar a) =>
     !Digest ->
-    !(KernelPrimSpec inShapes i a) ->
-    !(HNodeArgs inShapes a) ->
+    !(KernelCall inSpecs outSpecs) ->
+    !(OutIdx outSpecs i a) ->
     RawNode i a
   NAnnotate ::
     (TensorScalar a) =>
@@ -665,7 +724,7 @@ rawNodeShape = \case
   NScan _ s _ _ _ _ _ -> s
   NAssocScan _ _ s _ -> s
   NContract _ _ cs -> csOutShape cs
-  NKernelPrim _ spec _ -> kpOutShape spec
+  NKernelPrim _ call idx -> outIdxShape (kpOutShapes (kcSpec call)) idx
   NAnnotate _ _ n -> rawNodeShape n
 
 newtype TNode (i :: IxKind) (a :: K.Type) = TNode {unTNode :: Int -> RawNode i a}
@@ -779,7 +838,7 @@ instance (TensorScalar a, Floating a, Show a) => Floating (Expr a) where
   atanh = mapExpr1 (mkUnOp UAtanh)
 
 instance (TensorScalar a, Num a, Show a) => Conjugate (Expr a) where
-  conjugate = id
+  conjugate = mapExpr1 (mkUnOp UConj)
 
 letTabProbeLevel :: Int
 letTabProbeLevel = 100000
@@ -845,6 +904,9 @@ nodeIsClosed root =
             EIf _ c t f -> mergeFV <$> goExpr c <*> (mergeFV <$> goExpr t <*> goExpr f)
             ELet _ v rhs body -> mergeFV <$> goExpr rhs <*> (delSc v <$> goExpr body)
             ECast _ x -> goExpr x
+            ERealPart _ x -> goExpr x
+            EImagPart _ x -> goExpr x
+            EMkComplex _ r i -> mergeFV <$> goExpr r <*> goExpr i
             EIndex _ n ix -> mergeFV <$> goNode n <*> goIx ix
             EReduce _ _ _ v body -> delIx v <$> goExpr body
             EScalarPrim _ _ args -> goHExprs args
@@ -860,7 +922,7 @@ nodeIsClosed root =
     goHExprs HANil = pure emptyFV
     goHExprs (HACons e rest) = mergeFV <$> goExpr e <*> goHExprs rest
 
-    goHNodes :: HNodeArgs shs b -> State (Map.Map Digest (IS.IntSet, IS.IntSet, Bool), Map.Map Digest (IS.IntSet, IS.IntSet, Bool)) (IS.IntSet, IS.IntSet, Bool)
+    goHNodes :: HNodeArgs specs -> State (Map.Map Digest (IS.IntSet, IS.IntSet, Bool), Map.Map Digest (IS.IntSet, IS.IntSet, Bool)) (IS.IntSet, IS.IntSet, Bool)
     goHNodes HNNil = pure emptyFV
     goHNodes (HNCons n rest) = mergeFV <$> goNode n <*> goHNodes rest
 
@@ -918,6 +980,9 @@ nodeIsClosed root =
           EIf _ c t f -> chkE c || chkE t || chkE f
           ELet _ _ rhs body -> chkE rhs || chkE body
           ECast _ x -> chkE x
+          ERealPart _ x -> chkE x
+          EImagPart _ x -> chkE x
+          EMkComplex _ r i -> chkE r || chkE i
           EIndex _ _ ix -> chkIx ix
           EReduce _ _ _ _ body -> chkE body
           EScalarPrim _ _ args -> chkH args
@@ -954,7 +1019,7 @@ nodeIsClosed root =
               mergeFV <$> goExpr initE <*> (mergeFV <$> goNode xs <*> (delSc cv . delSc xv <$> goExpr stepE))
             NAssocScan _ _ _ xs -> goNode xs
             NContract _ _ spec -> foldl mergeFV emptyFV <$> mapM (\(ContractOperand n _) -> goNode n) (csOperands spec)
-            NKernelPrim _ _ args -> goHNodes args
+            NKernelPrim _ call _ -> goHNodes (kcArgs call)
             NAnnotate _ _ inner -> goNode inner
           modify' (\(em, nm) -> (em, Map.insert dig res nm))
           pure res
@@ -1032,6 +1097,15 @@ mkLet vid rhs body =
 mkCast :: forall a b. (TensorScalar a, TensorScalar b) => RawExpr a -> RawExpr b
 mkCast x = ECast (mkIRDigest "Cast" [encText (scalarName (Proxy @a)), encText (scalarName (Proxy @b))] [rawExprDigest x]) x
 
+mkRealPart :: forall a. (TensorScalar (Complex a), TensorScalar a) => RawExpr (Complex a) -> RawExpr a
+mkRealPart x = ERealPart (mkIRDigest "Re" [encText (scalarName (Proxy @a))] [rawExprDigest x]) x
+
+mkImagPart :: forall a. (TensorScalar (Complex a), TensorScalar a) => RawExpr (Complex a) -> RawExpr a
+mkImagPart x = EImagPart (mkIRDigest "Im" [encText (scalarName (Proxy @a))] [rawExprDigest x]) x
+
+mkMkComplex :: forall a. (TensorScalar (Complex a), TensorScalar a) => RawExpr a -> RawExpr a -> RawExpr (Complex a)
+mkMkComplex r i = EMkComplex (mkIRDigest "MkC" [encText (scalarName (Proxy @a))] [rawExprDigest r, rawExprDigest i]) r i
+
 mkIndex :: forall i a. (TensorScalar a) => RawNode i a -> IxExpr i -> RawExpr a
 mkIndex n ix = EIndex (mkIRDigest "Idx" [encText (scalarName (Proxy @a))] [rawNodeDigest n, ixExprDigest ix]) n ix
 
@@ -1100,9 +1174,23 @@ mkContract :: forall i a. (TensorScalar a) => SomeSemiring a -> ContractSpec i a
 mkContract sr spec =
   NContract (mkIRDigest "Cont" [semiringDigest sr] [contractSpecDigest spec]) sr spec
 
-mkKernelPrimNode :: forall inShapes i a. (TensorScalar a) => KernelPrimSpec inShapes i a -> HNodeArgs inShapes a -> RawNode i a
+mkKernelPrimOut ::
+  forall inSpecs outSpecs i a.
+  (TensorScalar a) =>
+  KernelCall inSpecs outSpecs ->
+  OutIdx outSpecs i a ->
+  RawNode i a
+mkKernelPrimOut call idx =
+  NKernelPrim (kernelOutDigest (kcDigest call) (outIdxInt idx)) call idx
+
+mkKernelPrimNode ::
+  forall inSpecs i a.
+  (TensorScalar a) =>
+  KernelPrimSpec inSpecs '[ '(i, a)] ->
+  HNodeArgs inSpecs ->
+  RawNode i a
 mkKernelPrimNode spec args =
-  NKernelPrim (mkIRDigest "KPrim" [encText (kpName spec), sixDigest (kpOutShape spec)] (hNodeArgsDigests args)) spec args
+  mkKernelPrimOut (mkKernelCall spec args) OZ
 
 mkAnnotateNode :: (TensorScalar a) => PrimAttrMap -> RawNode i a -> RawNode i a
 mkAnnotateNode attrs n = NAnnotate (mkIRDigest "AnnN" (map encText (primAttrKeys attrs)) [rawNodeDigest n]) attrs n

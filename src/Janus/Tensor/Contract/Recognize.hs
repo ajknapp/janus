@@ -42,13 +42,15 @@ import Janus.Tensor.IR
     ContractSpec (..),
     HNodeArgs (..),
     IxExpr (..),
+    KernelCall (..),
     RawExpr (..),
     RawNode (..),
     ScalarBinOp (..),
     mkAnnotateNode,
     mkAssocScan,
     mkContract,
-    mkKernelPrimNode,
+    mkKernelCall,
+    mkKernelPrimOut,
     mkReindex,
     mkScan,
   )
@@ -83,10 +85,10 @@ recognizeContractions = \case
   NContract _ sr spec ->
     let ops' = [ContractOperand (recognizeContractions opN) ls | ContractOperand opN ls <- csOperands spec]
      in mkContract sr (spec {csOperands = ops'})
-  NKernelPrim _ spec args -> mkKernelPrimNode spec (mapHNodes recognizeContractions args)
+  NKernelPrim _ call idx -> mkKernelPrimOut (mkKernelCall (kcSpec call) (mapHNodes recognizeContractions (kcArgs call))) idx
   NAnnotate _ attrs inner -> mkAnnotateNode attrs (recognizeContractions inner)
 
-mapHNodes :: (forall s. RawNode s a -> RawNode s a) -> HNodeArgs shs a -> HNodeArgs shs a
+mapHNodes :: (forall s b. RawNode s b -> RawNode s b) -> HNodeArgs specs -> HNodeArgs specs
 mapHNodes _ HNNil = HNNil
 mapHNodes f (HNCons n rest) = HNCons (f n) (mapHNodes f rest)
 

@@ -39,7 +39,7 @@ import Janus.Tensor.Contract
 import Janus.Tensor.DSL
 import Janus.Tensor.IR
 import Janus.Tensor.Index
-import Janus.Tensor.Linear (matmulT)
+import Janus.Tensor.Linalg (matmul)
 import Janus.Tensor.Lower.CPU (defaultCompileConfig)
 import System.Directory (createDirectoryIfMissing, doesFileExist, getTemporaryDirectory, removeDirectoryRecursive)
 import System.FilePath ((</>))
@@ -179,18 +179,18 @@ checkHeuristic20 = do
 
 checkRecognize :: Assertion
 checkRecognize = do
-  -- 1) matmulT written purely via forIx + sumIx
+  -- 1) matmul written purely via forIx + sumIx
   let mmFn ::
         Tab (IxProd (IxFin 4) (IxFin 8)) (Expr Double) ->
         Tab (IxProd (IxFin 8) (IxFin 3)) (Expr Double) ->
         Tab (IxProd (IxFin 4) (IxFin 3)) (Expr Double)
-      mmFn = matmulT
+      mmFn = matmul
       mmNode = recognizeContractions (buildTensorFn mmFn)
   case mmNode of
     NContract _ _ spec -> do
-      assertEqual "matmulT recognized with 2 operands" 2 (length (csOperands spec))
-      assertEqual "matmulT recognized with 2 output labels" 2 (length (csOutLabels spec))
-    _ -> assertFailure "Expected matmulT to be automatically recognized as NContract"
+      assertEqual "matmul recognized with 2 operands" 2 (length (csOperands spec))
+      assertEqual "matmul recognized with 2 output labels" 2 (length (csOutLabels spec))
+    _ -> assertFailure "Expected matmul to be automatically recognized as NContract"
   -- 2) 3-matrix chain written via nested sumIx
   let chain3 ::
         Tab (IxProd (IxFin 4) (IxFin 8)) (Expr Double) ->
@@ -396,7 +396,7 @@ checkContractDSL = do
         Tab (IxProd (IxDyn "M") (IxDyn "K")) (Expr Double) ->
         Tab (IxProd (IxDyn "K") (IxDyn "N")) (Expr Double) ->
         Tab (IxProd (IxDyn "M") (IxDyn "N")) (Expr Double)
-      dynRef = matmulT
+      dynRef = matmul
       dEnv = bindDim "M" 2 (bindDim "K" 3 (bindDim "N" 2 emptyDimEnv))
   dOut <- runTensorIO cfg dEnv dynMM m23a m23b
   dRef <- runTensorIO cfg dEnv dynRef m23a m23b

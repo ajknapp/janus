@@ -1,66 +1,269 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE GADTs #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
+{-# LANGUAGE TypeFamilies #-}
+{-# LANGUAGE TypeOperators #-}
 
--- | Core dense linear algebra and structured table constructors for
+-- | Core dense linear algebra, BLIS-backed vector\/matrix operators, structured
+-- table constructors, and BLIS\/LAPACK factorization & solver kernels for
 -- @Janus.Tensor@ (polymorphic over both static 'IxFin' and dynamic 'IxDyn'
--- index sets).
+-- index sets, and over @Float@, @Double@, @Complex Float@, and @Complex Double@):
+--
+-- * **Structured table constructors**: 'eyeTab', 'diagMatTab', 'linspaceTab',
+--   'tabFromList'.
+-- * **BLIS-routed vector & matrix contractions**: 'dot', 'vdot', 'quadrance',
+--   'norm', 'trace', 'outer', 'matmul', 'matvec', 'vecmat' (automatically
+--   emitting 'NContract' targeting BLIS Level-1\/2\/3 SIMD kernels when
+--   operands are closed, and fusing inline when capturing open loop variables).
+-- * **Triangular linear solve ('TRSM' \/ 'TRSV')**: 'trsm',
+--   'solveTriangularLeft', 'solveTriangularRight', 'solveTriangularVec',
+--   'solveLowerTri', 'solveUpperTri'.
+-- * **Cholesky decomposition ('POTRF')**: 'cholesky', 'choleskyWith',
+--   'choleskySolve', 'choleskySolveMat'.
+-- * **LU decomposition with partial pivoting ('GETRF')**: 'luFactor', 'lu',
+--   'luSolve', 'luSolveMat', 'solveLinear', 'solveLinearMat'.
+-- * **Symmetric \/ Hermitian eigensolver ('SYEV' \/ 'HEEV')**: 'eigh',
+--   'eigvalsh'.
+--
+-- Every factorization and solver kernel lowers to:
+-- 1. BLIS-blocked AVX-512\/AVX2\/SSE2 + Argobots CPU microkernels,
+-- 2. Portable scalar CPU fallback ('PortableC' \/ 'IO' \/ 'ParallelDejaFu'),
+-- 3. Polymorphic 'CmdCUDA' kernels (native GPU + 'CUDAIO' + 'CUDADejaFu'), and
+-- 4. Analytic real & Wirtinger complex JVP\/VJP automatic differentiation rules.
 module Janus.Tensor.Linalg
-  ( -- * Structured Table Constructors
+  ( -- * BLAS-3 / LAPACK Option Enums & Scalar Class
+    TriSide (..),
+    TriUplo (..),
+    TriTrans (..),
+    TriDiag (..),
+    LinalgScalar,
+
+    -- * Structured Table Constructors
     eyeTab,
     diagMatTab,
     linspaceTab,
     tabFromList,
 
-    -- * Dense Linear Solvers & Factorizations
-    solveLinear,
-    cholesky,
+    -- * BLIS-Routed Vector & Matrix Operators
+    dot,
+    vdot,
+    quadrance,
+    norm,
+    trace,
+    outer,
+    matmul,
+    matvec,
+    vecmat,
+
+    -- * Triangular Linear Solve (TRSM / TRSV)
+    trsm,
+    solveTriangularLeft,
+    solveTriangularRight,
+    solveTriangularVec,
     solveLowerTri,
     solveUpperTri,
+
+    -- * Cholesky Decomposition (POTRF)
+    choleskyWith,
+    cholesky,
     choleskySolve,
+    choleskySolveMat,
+
+    -- * LU Decomposition with Partial Pivoting (GETRF)
+    luFactor,
+    lu,
+    luSolve,
+    luSolveMat,
+    solveLinear,
+    solveLinearMat,
+
+    -- * Symmetric / Hermitian Eigensolver (SYEV / HEEV)
+    eigh,
+    eigvalsh,
   )
 where
 
-import Data.Int (Int64)
-import Janus.Tensor.Algebra (TensorScalar)
+import Data.Complex (Complex)
+import Data.Int (Int32, Int64)
+import qualified Data.Map.Strict as Map
+import Data.Proxy (Proxy (..))
+import qualified Data.Text as Text
+import Data.Type.Equality ((:~:) (..))
+import Data.Typeable (eqT)
+import Data.Word (Word32, Word64)
+import Foreign.Storable (Storable (sizeOf))
+import Janus.Tensor.AD.Linalg
+  ( choleskyADRule,
+    eighADRule,
+    eigvalshADRule,
+    luFactorADRule,
+    trsmADRule,
+  )
+import Janus.Tensor.AD.Types (attachKernelADRule)
+import Janus.Tensor.Algebra
+  ( AddOp,
+    RealPart,
+    StandardSR,
+    TensorCommMonoid,
+    TensorMonoid,
+    TensorScalar (..),
+    TensorSemiring,
+    someSemiring,
+  )
+import Janus.Tensor.Custom
+  ( HShapes (..),
+    HViews (..),
+    mkMultiKernelPrimFull,
+  )
 import Janus.Tensor.DSL
-  ( IxExpr (IxConst, IxOrd, IxPair),
+  ( HNodesDSL (..),
+    IxExpr (IxConst, IxOrd, IxPair, IxUnit),
+    callKernelPrim,
+    callKernelPrim2,
     castT,
+    conjT,
     forIx,
     ixOrd,
     ixSizeExpr,
-    letTab,
     lit,
-    maxIx,
     select,
     sumIx,
     (!),
-    (./=),
     (.<),
     (.==),
     (.>),
     (.>=),
   )
-import Janus.Tensor.IR (Expr, Tab)
-import Janus.Tensor.Index (IxKind (..), IxSet (..))
-import Janus.Tensor.ST
-  ( forST_,
-    freezeMTab,
-    liveMTab,
-    newMTab,
-    newTRef,
-    readMTab,
-    readTRef,
-    runTensorST,
-    whenST,
-    writeMTab,
-    writeTRef,
+import Janus.Tensor.IR
+  ( ContractOperand (..),
+    ContractSpec (..),
+    Expr (..),
+    Tab,
+    fromNode,
+    liftRawNode,
+    materialize,
+    memoClosedNode,
+    mkContract,
+    mkIndex,
   )
+import Janus.Tensor.Index
+  ( IxFin,
+    IxKind (..),
+    IxSet (..),
+    SIx (..),
+    sixEvalSize,
+    sixFlatDims,
+  )
+import Janus.Tensor.Lower.CPU.Linalg
+  ( TriDiag (..),
+    TriSide (..),
+    TriTrans (..),
+    TriUplo (..),
+    eighExtraScratchBytes,
+    lowerCholeskyCPUGeneric,
+    lowerCholeskyCPUSIMD,
+    lowerLUCPUGeneric,
+    lowerLUCPUSIMD,
+    lowerSymEighCPUGeneric,
+    lowerSymEighCPUSIMD,
+    lowerTrsmCPUGeneric,
+    lowerTrsmCPUSIMD,
+    luExtraScratchBytes,
+  )
+import Janus.Tensor.Lower.CUDA.Linalg
+  ( cudaCholeskyKernel,
+    cudaCholeskyLaunch,
+    cudaLUKernel,
+    cudaLULaunch,
+    cudaSymEighKernel,
+    cudaSymEighLaunch,
+    cudaTrsmKernel,
+    cudaTrsmLaunch,
+  )
+import Janus.Tensor.Types (TensorView (..))
 
 --------------------------------------------------------------------------------
--- 1. Structured Table Constructors
+-- 1. Scalar Class for Dense Linear Algebra Kernels
+--------------------------------------------------------------------------------
+
+-- | Floating-point real and complex scalar types supported by the BLIS\/LAPACK
+-- dense linear algebra kernels ('Float', 'Double', @Complex Float@, and
+-- @Complex Double@).
+class
+  ( TensorScalar a,
+    TensorScalar (RealPart a),
+    Floating a,
+    Show a,
+    Floating (RealPart a),
+    Ord (RealPart a),
+    Show (RealPart a),
+    TensorMonoid AddOp a,
+    TensorCommMonoid AddOp a,
+    TensorSemiring StandardSR a
+  ) =>
+  LinalgScalar a
+
+instance LinalgScalar Float
+
+instance LinalgScalar Double
+
+instance LinalgScalar (Complex Float)
+
+instance LinalgScalar (Complex Double)
+
+withLinalgReal ::
+  forall a r.
+  (LinalgScalar a) =>
+  ((RealPart a ~ Float) => r) ->
+  ((RealPart a ~ Double) => r) ->
+  r
+withLinalgReal kF kD =
+  case (eqT @(RealPart a) @Float, eqT @(RealPart a) @Double) of
+    (Just Refl, _) -> kF
+    (_, Just Refl) -> kD
+    _ -> error "Janus.Tensor.Linalg: unexpected RealPart type"
+
+withStandardSR ::
+  forall a r.
+  (TensorScalar a) =>
+  r ->
+  ((TensorSemiring StandardSR a) => r) ->
+  r
+withStandardSR fb k =
+  case ( eqT @a @Float,
+         eqT @a @Double,
+         eqT @a @(Complex Float),
+         eqT @a @(Complex Double),
+         eqT @a @Int32,
+         eqT @a @Int64,
+         eqT @a @Word32,
+         eqT @a @Word64
+       ) of
+    (Just Refl, _, _, _, _, _, _, _) -> k
+    (_, Just Refl, _, _, _, _, _, _) -> k
+    (_, _, Just Refl, _, _, _, _, _) -> k
+    (_, _, _, Just Refl, _, _, _, _) -> k
+    (_, _, _, _, Just Refl, _, _, _) -> k
+    (_, _, _, _, _, Just Refl, _, _) -> k
+    (_, _, _, _, _, _, Just Refl, _) -> k
+    (_, _, _, _, _, _, _, Just Refl) -> k
+    _ -> fb
+
+conjAny :: forall a. (TensorScalar a) => Expr a -> Expr a
+conjAny e =
+  case (eqT @a @(Complex Float), eqT @a @(Complex Double)) of
+    (Just Refl, _) -> conjT e
+    (_, Just Refl) -> conjT e
+    _ -> e
+
+--------------------------------------------------------------------------------
+-- 2. Structured Table Constructors
 --------------------------------------------------------------------------------
 
 -- | Identity matrix @I@ over @i × i@.
@@ -116,157 +319,633 @@ tabFromList xs =
        in select (ordE .< midOrd) (go lo mid lPart ordE) (go (lo + mid) (len - mid) rPart ordE)
 
 --------------------------------------------------------------------------------
--- 2. Dense Linear Solvers & Factorizations
+-- 3. BLIS-Routed Vector & Matrix Operators
 --------------------------------------------------------------------------------
 
--- | Solve a dense linear system @A x = b@ via Gaussian elimination with
--- partial pivoting inside 'TensorST'. Works uniformly for both static
--- ('IxFin') and dynamic ('IxDyn') index sets; singular pivots below relative
--- tolerance @max(1e-300, 1e-15 * max |A_ij|)@ are skipped safely without NaN.
-solveLinear ::
-  forall n.
-  (IxSet n) =>
-  Tab (IxProd n n) (Expr Double) ->
-  Tab n (Expr Double) ->
-  Tab n (Expr Double)
-solveLinear aIn bIn =
-  let aShared = letTab aIn
-      maxA = maxIx @(IxProd n n) (\p -> abs (aShared ! p))
-      tol = select (1.0e-15 * maxA .>= 1.0e-300) (1.0e-15 * maxA) 1.0e-300
-      nOrd = ixSizeExpr (six @n)
-   in runTensorST $ do
-        aMat <- newMTab aShared
-        bVec <- newMTab bIn
-        xVec <- newMTab (forIx @n (const 0.0))
-        pivValR <- newTRef (0.0 :: Expr Double)
-        pivRowR <- newTRef (0 :: Expr Int64)
-        let a = liveMTab aMat
-            b = liveMTab bVec
-            x = liveMTab xVec
-        -- Forward elimination with partial pivoting
-        forST_ @n $ \k@(IxOrd kOrd) -> do
-          writeTRef pivValR (abs (a ! IxPair k k))
-          writeTRef pivRowR kOrd
-          forST_ @n $ \r@(IxOrd rOrd) ->
-            whenST (rOrd .> kOrd) $ do
-              let cand = abs (a ! IxPair r k)
-              curMax <- readTRef pivValR
-              whenST (cand .> curMax) $ do
-                writeTRef pivValR cand
-                writeTRef pivRowR rOrd
-          pOrd <- readTRef pivRowR
-          whenST (pOrd ./= kOrd) $ do
-            let pIx = IxOrd @n pOrd
-            forST_ @n $ \j@(IxOrd jOrd) ->
-              whenST (jOrd .>= kOrd) $ do
-                akj <- readMTab aMat (IxPair k j)
-                apj <- readMTab aMat (IxPair pIx j)
-                writeMTab aMat (IxPair k j) apj
-                writeMTab aMat (IxPair pIx j) akj
-            bk <- readMTab bVec k
-            bp <- readMTab bVec pIx
-            writeMTab bVec k bp
-            writeMTab bVec pIx bk
-          diagVal <- readMTab aMat (IxPair k k)
-          whenST (abs diagVal .> tol) $ do
-            bk <- readMTab bVec k
-            forST_ @n $ \i@(IxOrd iOrd) ->
-              whenST (iOrd .> kOrd) $ do
-                aik <- readMTab aMat (IxPair i k)
-                let f = aik / diagVal
-                writeMTab aMat (IxPair i k) 0.0
-                forST_ @n $ \j@(IxOrd jOrd) ->
-                  whenST (jOrd .> kOrd) $
-                    writeMTab aMat (IxPair i j) ((a ! IxPair i j) - f * (a ! IxPair k j))
-                writeMTab bVec i ((b ! i) - f * bk)
-        -- Back-substitution using functional sumIx over liveMTab
-        forST_ @n $ \(IxOrd tOrd) -> do
-          let iOrd = nOrd - 1 - tOrd
-              iIx = IxOrd @n iOrd
-              s = sumIx @n (\j@(IxOrd jOrd) -> select (jOrd .> iOrd) ((a ! IxPair iIx j) * (x ! j)) 0.0)
-              aii = a ! IxPair iIx iIx
-          whenST (abs aii .> tol) $
-            writeMTab xVec iIx (((b ! iIx) - s) / aii)
-        freezeMTab xVec
+-- | Bilinear dot product @sum_i (u ! i) * (v ! i)@ over any 'IxSet' @i@.
+-- Automatically lowers via a BLIS Level-1 SIMD 'NContract' when operands are
+-- closed, and fuses inline via 'sumIx' when capturing open loop\/ST variables.
+dot ::
+  forall i a.
+  (IxSet i, TensorScalar a, TensorMonoid AddOp a, Num a, Show a) =>
+  Tab i (Expr a) ->
+  Tab i (Expr a) ->
+  Expr a
+dot u v =
+  withStandardSR @a fallback $
+    case (memoClosedNode (materialize u), memoClosedNode (materialize v)) of
+      (Left uRaw, Left vRaw) ->
+        let iDs = sixFlatDims (six @i)
+            iLs = [0 .. length iDs - 1]
+            spec =
+              ContractSpec
+                { csOutShape = SIxUnit,
+                  csOutLabels = [],
+                  csVertices = Map.fromList (zip iLs iDs),
+                  csOperands =
+                    [ ContractOperand uRaw iLs,
+                      ContractOperand vRaw iLs
+                    ]
+                }
+            cNode = mkContract (someSemiring @StandardSR @a) spec
+         in ExprConst (mkIndex cNode IxUnit)
+      _ -> fallback
+  where
+    fallback = sumIx @i (\ix -> (u ! ix) * (v ! ix))
 
--- | Lower-triangular Cholesky factorization @A = L L^T@ for a symmetric
--- positive-definite matrix @A@. Non-positive diagonal remainders are clamped
--- to @0@ to prevent @NaN@.
-cholesky ::
-  forall n.
-  (IxSet n) =>
-  Tab (IxProd n n) (Expr Double) ->
-  Tab (IxProd n n) (Expr Double)
-cholesky aIn =
-  let aShared = letTab aIn
-   in runTensorST $ do
-        lMat <- newMTab (forIx @(IxProd n n) (const 0.0))
-        let l = liveMTab lMat
-        forST_ @n $ \i@(IxOrd iOrd) -> do
-          forST_ @n $ \j@(IxOrd jOrd) -> do
-            whenST (jOrd .< iOrd) $ do
-              let s = sumIx @n (\k@(IxOrd kOrd) -> select (kOrd .< jOrd) ((l ! IxPair i k) * (l ! IxPair j k)) 0.0)
-                  ljj = l ! IxPair j j
-              whenST (ljj .> 1.0e-300) $
-                writeMTab lMat (IxPair i j) (((aShared ! IxPair i j) - s) / ljj)
-          let sDiag = sumIx @n (\k@(IxOrd kOrd) -> select (kOrd .< iOrd) (let v = l ! IxPair i k in v * v) 0.0)
-              remDiag = (aShared ! IxPair i i) - sDiag
-          writeMTab lMat (IxPair i i) (select (remDiag .> 0.0) (sqrt (select (remDiag .> 0.0) remDiag 0.0)) 0.0)
-        freezeMTab lMat
+-- | Hermitian (sesquilinear) inner product @sum_i conj(u ! i) * (v ! i)@.
+-- Identical to 'dot' on real scalars; conjugates the first argument on complex
+-- scalars (matching BLAS @DOTC@ \/ NumPy @vdot@).
+vdot ::
+  forall i a.
+  (IxSet i, TensorScalar a, TensorMonoid AddOp a, Num a, Show a) =>
+  Tab i (Expr a) ->
+  Tab i (Expr a) ->
+  Expr a
+vdot u v = dot (forIx @i (\ix -> conjAny (u ! ix))) v
+
+-- | Squared Euclidean \/ Hermitian norm @vdot u u = sum_i |u ! i|^2@.
+quadrance ::
+  forall i a.
+  (IxSet i, TensorScalar a, TensorMonoid AddOp a, Num a, Show a) =>
+  Tab i (Expr a) ->
+  Expr a
+quadrance u = vdot u u
+
+-- | Euclidean \/ Hermitian L2 norm @sqrt (quadrance u)@.
+norm ::
+  forall i a.
+  (IxSet i, TensorScalar a, TensorMonoid AddOp a, Floating a, Show a) =>
+  Tab i (Expr a) ->
+  Expr a
+norm u = sqrt (quadrance u)
+
+-- | Matrix trace @sum_i m ! (i, i)@ over any square 'Tab' @Tab (IxProd i i) (Expr a)@.
+-- Emits a BLIS SIMD trace 'NContract' when @m@ is closed, and fuses inline via
+-- 'sumIx' when capturing open enclosing loop\/ST variables.
+trace ::
+  forall i a.
+  (IxSet i, TensorScalar a, TensorMonoid AddOp a, Num a, Show a) =>
+  Tab (IxProd i i) (Expr a) ->
+  Expr a
+trace m =
+  withStandardSR @a fallback $
+    case memoClosedNode (materialize m) of
+      Left mRaw ->
+        let iDs = sixFlatDims (six @i)
+            iLs = [0 .. length iDs - 1]
+            spec =
+              ContractSpec
+                { csOutShape = SIxUnit,
+                  csOutLabels = [],
+                  csVertices = Map.fromList (zip iLs iDs),
+                  csOperands = [ContractOperand mRaw (iLs <> iLs)]
+                }
+            cNode = mkContract (someSemiring @StandardSR @a) spec
+         in ExprConst (mkIndex cNode IxUnit)
+      _ -> fallback
+  where
+    fallback = sumIx @i (\ix -> m ! IxPair ix ix)
+
+-- | Outer product @(u ⊗ v) ! (i, j) = (u ! i) * (v ! j)@.
+outer ::
+  (IxSet i, IxSet j, TensorScalar a, Num a, Show a) =>
+  Tab i (Expr a) ->
+  Tab j (Expr a) ->
+  Tab (IxProd i j) (Expr a)
+outer u v = forIx (\(IxPair i j) -> (u ! i) * (v ! j))
+
+-- | Matrix multiplication @C[i, k] = sum_j A[i, j] * B[j, k]@ routing directly
+-- through BLIS Level-3 SIMD 'NContract' when operands are closed, and falling
+-- back to inline 'forIx'\/'sumIx' when capturing open enclosing variables.
+matmul ::
+  forall i j k a.
+  (IxSet i, IxSet j, IxSet k, TensorScalar a, TensorMonoid AddOp a, Num a, Show a) =>
+  Tab (IxProd i j) (Expr a) ->
+  Tab (IxProd j k) (Expr a) ->
+  Tab (IxProd i k) (Expr a)
+matmul a b =
+  withStandardSR @a fallback $
+    case (memoClosedNode (materialize a), memoClosedNode (materialize b)) of
+      (Left aRaw, Left bRaw) ->
+        let iDs = sixFlatDims (six @i)
+            jDs = sixFlatDims (six @j)
+            kDs = sixFlatDims (six @k)
+            iLs = [0 .. length iDs - 1]
+            jStart = length iDs
+            jLs = [jStart .. jStart + length jDs - 1]
+            kStart = jStart + length jDs
+            kLs = [kStart .. kStart + length kDs - 1]
+            spec =
+              ContractSpec
+                { csOutShape = SIxProd (six @i) (six @k),
+                  csOutLabels = iLs <> kLs,
+                  csVertices = Map.fromList (zip iLs iDs <> zip jLs jDs <> zip kLs kDs),
+                  csOperands =
+                    [ ContractOperand aRaw (iLs <> jLs),
+                      ContractOperand bRaw (jLs <> kLs)
+                    ]
+                }
+         in fromNode (liftRawNode (mkContract (someSemiring @StandardSR @a) spec))
+      _ -> fallback
+  where
+    fallback = forIx (\(IxPair i k) -> sumIx @j (\j -> (a ! IxPair i j) * (b ! IxPair j k)))
+
+-- | Matrix-vector product @(A x) ! i = sum_j A[i, j] * x[j]@ routing directly
+-- through BLIS Level-2 SIMD 'NContract' ('GEMV') when operands are closed.
+matvec ::
+  forall i j a.
+  (IxSet i, IxSet j, TensorScalar a, TensorMonoid AddOp a, Num a, Show a) =>
+  Tab (IxProd i j) (Expr a) ->
+  Tab j (Expr a) ->
+  Tab i (Expr a)
+matvec a x =
+  withStandardSR @a fallback $
+    case (memoClosedNode (materialize a), memoClosedNode (materialize x)) of
+      (Left aRaw, Left xRaw) ->
+        let iDs = sixFlatDims (six @i)
+            jDs = sixFlatDims (six @j)
+            iLs = [0 .. length iDs - 1]
+            jStart = length iDs
+            jLs = [jStart .. jStart + length jDs - 1]
+            spec =
+              ContractSpec
+                { csOutShape = six @i,
+                  csOutLabels = iLs,
+                  csVertices = Map.fromList (zip iLs iDs <> zip jLs jDs),
+                  csOperands =
+                    [ ContractOperand aRaw (iLs <> jLs),
+                      ContractOperand xRaw jLs
+                    ]
+                }
+         in fromNode (liftRawNode (mkContract (someSemiring @StandardSR @a) spec))
+      _ -> fallback
+  where
+    fallback = forIx (\i -> sumIx @j (\j -> (a ! IxPair i j) * (x ! j)))
+
+-- | Vector-matrix product @(x^T A) ! j = sum_i x[i] * A[i, j]@ routing directly
+-- through BLIS Level-2 SIMD 'NContract' ('GEVM') when operands are closed.
+vecmat ::
+  forall i j a.
+  (IxSet i, IxSet j, TensorScalar a, TensorMonoid AddOp a, Num a, Show a) =>
+  Tab i (Expr a) ->
+  Tab (IxProd i j) (Expr a) ->
+  Tab j (Expr a)
+vecmat x a =
+  withStandardSR @a fallback $
+    case (memoClosedNode (materialize x), memoClosedNode (materialize a)) of
+      (Left xRaw, Left aRaw) ->
+        let iDs = sixFlatDims (six @i)
+            jDs = sixFlatDims (six @j)
+            iLs = [0 .. length iDs - 1]
+            jStart = length iDs
+            jLs = [jStart .. jStart + length jDs - 1]
+            spec =
+              ContractSpec
+                { csOutShape = six @j,
+                  csOutLabels = jLs,
+                  csVertices = Map.fromList (zip iLs iDs <> zip jLs jDs),
+                  csOperands =
+                    [ ContractOperand xRaw iLs,
+                      ContractOperand aRaw (iLs <> jLs)
+                    ]
+                }
+         in fromNode (liftRawNode (mkContract (someSemiring @StandardSR @a) spec))
+      _ -> fallback
+  where
+    fallback = forIx (\j -> sumIx @i (\i -> (x ! i) * (a ! IxPair i j)))
+
+--------------------------------------------------------------------------------
+-- 4. Kernel Name Tags
+--------------------------------------------------------------------------------
+
+sideTag :: TriSide -> Text.Text
+sideTag SideLeft = "L"
+sideTag SideRight = "R"
+
+uploTag :: TriUplo -> Text.Text
+uploTag LowerTri = "L"
+uploTag UpperTri = "U"
+
+transTag :: TriTrans -> Text.Text
+transTag NoTrans = "N"
+transTag Trans = "T"
+transTag ConjTrans = "C"
+
+diagTag :: TriDiag -> Text.Text
+diagTag NonUnitDiag = "N"
+diagTag UnitDiag = "U"
+
+--------------------------------------------------------------------------------
+-- 5. Triangular Linear Solve (TRSM / TRSV)
+--------------------------------------------------------------------------------
+
+-- | General blocked triangular matrix solve:
+--
+-- * 'SideLeft': solves @op(A) * X = B@ where @A :: m × m@ and @B, X :: m × n@.
+-- * 'SideRight': solves @X * op(A) = B@ where @A :: n × n@ and @B, X :: m × n@.
+--
+-- Supports 'Float', 'Double', @Complex Float@, and @Complex Double@, static and
+-- dynamic index sets, BLIS SIMD CPU, portable CPU, CUDA, and analytic JVP\/VJP AD.
+trsm ::
+  forall k m n a.
+  (IxSet k, IxSet m, IxSet n, LinalgScalar a) =>
+  TriSide ->
+  TriUplo ->
+  TriTrans ->
+  TriDiag ->
+  Tab (IxProd k k) (Expr a) ->
+  Tab (IxProd m n) (Expr a) ->
+  Tab (IxProd m n) (Expr a)
+trsm side uplo trans diag a b =
+  let mSh = six @m
+      nSh = six @n
+      outSh = SIxProd mSh nSh
+      nm =
+        "blis_trsm_"
+          <> sideTag side
+          <> "_"
+          <> uploTag uplo
+          <> "_"
+          <> transTag trans
+          <> "_"
+          <> diagTag diag
+          <> "_"
+          <> scalarName (Proxy @a)
+      spec0 =
+        mkMultiKernelPrimFull
+          nm
+          (HSCons outSh HSNil)
+          (const 0)
+          ( \_ (HVCons aV (HVCons bV HVNil)) (HVCons xV HVNil) ->
+              let mDim = sixEvalSize (tvDims bV) mSh
+                  nDim = sixEvalSize (tvDims bV) nSh
+               in lowerTrsmCPUGeneric side uplo trans diag mDim nDim (tvPtr aV) (tvPtr bV) (tvPtr xV)
+          )
+          ( \ctx _ (HVCons aV (HVCons bV HVNil)) (HVCons xV HVNil) ->
+              let mDim = sixEvalSize (tvDims bV) mSh
+                  nDim = sixEvalSize (tvDims bV) nSh
+               in lowerTrsmCPUSIMD ctx side uplo trans diag mDim nDim (tvPtr aV) (tvPtr bV) (tvPtr xV)
+          )
+          (\env -> cudaTrsmLaunch side (sixEvalSize env mSh) (sixEvalSize env nSh))
+          ( \_ (HVCons aV (HVCons bV HVNil)) (HVCons xV HVNil) ->
+              let mDim = sixEvalSize (tvDims bV) mSh
+                  nDim = sixEvalSize (tvDims bV) nSh
+               in cudaTrsmKernel side uplo trans diag mDim nDim (tvPtr aV) (tvPtr bV) (tvPtr xV)
+          )
+      spec = attachKernelADRule (trsmADRule @k @m @n @a side uplo trans diag trsm) spec0
+   in callKernelPrim spec (HTCons a (HTCons b HTNil))
+
+-- | Solve @op(A) * X = B@ where @A :: m × m@ is triangular and @B :: m × n@.
+solveTriangularLeft ::
+  forall m n a.
+  (IxSet m, IxSet n, LinalgScalar a) =>
+  TriUplo ->
+  TriTrans ->
+  TriDiag ->
+  Tab (IxProd m m) (Expr a) ->
+  Tab (IxProd m n) (Expr a) ->
+  Tab (IxProd m n) (Expr a)
+solveTriangularLeft = trsm SideLeft
+
+-- | Solve @X * op(A) = B@ where @A :: n × n@ is triangular and @B :: m × n@.
+solveTriangularRight ::
+  forall m n a.
+  (IxSet m, IxSet n, LinalgScalar a) =>
+  TriUplo ->
+  TriTrans ->
+  TriDiag ->
+  Tab (IxProd n n) (Expr a) ->
+  Tab (IxProd m n) (Expr a) ->
+  Tab (IxProd m n) (Expr a)
+solveTriangularRight = trsm SideRight
+
+-- | Solve triangular matrix-vector system @op(A) * x = b@ ('TRSV').
+solveTriangularVec ::
+  forall n a.
+  (IxSet n, LinalgScalar a) =>
+  TriUplo ->
+  TriTrans ->
+  TriDiag ->
+  Tab (IxProd n n) (Expr a) ->
+  Tab n (Expr a) ->
+  Tab n (Expr a)
+solveTriangularVec uplo trans diag a b =
+  let bMat = forIx @(IxProd n (IxFin 1)) (\(IxPair i _) -> b ! i)
+      xMat = solveTriangularLeft uplo trans diag a bMat
+   in forIx @n (\i -> xMat ! IxPair i (IxConst 0))
 
 -- | Forward substitution for lower-triangular system @L y = b@.
 solveLowerTri ::
-  forall n.
-  (IxSet n) =>
-  Tab (IxProd n n) (Expr Double) ->
-  Tab n (Expr Double) ->
-  Tab n (Expr Double)
-solveLowerTri lIn bIn =
-  let lShared = letTab lIn
-      bShared = letTab bIn
-   in runTensorST $ do
-        yVec <- newMTab (forIx @n (const 0.0))
-        let y = liveMTab yVec
-        forST_ @n $ \i@(IxOrd iOrd) -> do
-          let s = sumIx @n (\j@(IxOrd jOrd) -> select (jOrd .< iOrd) ((lShared ! IxPair i j) * (y ! j)) 0.0)
-              lii = lShared ! IxPair i i
-          whenST (abs lii .> 1.0e-300) $
-            writeMTab yVec i (((bShared ! i) - s) / lii)
-        freezeMTab yVec
+  forall n a.
+  (IxSet n, LinalgScalar a) =>
+  Tab (IxProd n n) (Expr a) ->
+  Tab n (Expr a) ->
+  Tab n (Expr a)
+solveLowerTri = solveTriangularVec LowerTri NoTrans NonUnitDiag
 
 -- | Back-substitution for upper-triangular system @U x = y@.
 solveUpperTri ::
-  forall n.
-  (IxSet n) =>
-  Tab (IxProd n n) (Expr Double) ->
-  Tab n (Expr Double) ->
-  Tab n (Expr Double)
-solveUpperTri uIn yIn =
-  let uShared = letTab uIn
-      yShared = letTab yIn
-      nOrd = ixSizeExpr (six @n)
-   in runTensorST $ do
-        xVec <- newMTab (forIx @n (const 0.0))
-        let x = liveMTab xVec
-        forST_ @n $ \(IxOrd tOrd) -> do
-          let iOrd = nOrd - 1 - tOrd
-              iIx = IxOrd @n iOrd
-              s = sumIx @n (\j@(IxOrd jOrd) -> select (jOrd .> iOrd) ((uShared ! IxPair iIx j) * (x ! j)) 0.0)
-              uii = uShared ! IxPair iIx iIx
-          whenST (abs uii .> 1.0e-300) $
-            writeMTab xVec iIx (((yShared ! iIx) - s) / uii)
-        freezeMTab xVec
+  forall n a.
+  (IxSet n, LinalgScalar a) =>
+  Tab (IxProd n n) (Expr a) ->
+  Tab n (Expr a) ->
+  Tab n (Expr a)
+solveUpperTri = solveTriangularVec UpperTri NoTrans NonUnitDiag
 
--- | Solve SPD linear system @A x = b@ via Cholesky factorization
--- @A = L L^T@, forward substitution @L y = b@, and back-substitution @L^T x = y@.
+--------------------------------------------------------------------------------
+-- 6. Cholesky Decomposition (POTRF)
+--------------------------------------------------------------------------------
+
+-- | Blocked Cholesky factorization for symmetric \/ Hermitian positive-definite
+-- matrices:
+--
+-- * 'LowerTri': returns lower triangular @L@ with @L * L^H = A@.
+-- * 'UpperTri': returns upper triangular @U@ with @U^H * U = A@.
+choleskyWith ::
+  forall n a.
+  (IxSet n, LinalgScalar a) =>
+  TriUplo ->
+  Tab (IxProd n n) (Expr a) ->
+  Tab (IxProd n n) (Expr a)
+choleskyWith uplo a =
+  let nSh = six @n
+      outSh = SIxProd nSh nSh
+      nm = "blis_potrf_" <> uploTag uplo <> "_" <> scalarName (Proxy @a)
+      spec0 =
+        mkMultiKernelPrimFull
+          nm
+          (HSCons outSh HSNil)
+          (const 0)
+          ( \_ (HVCons aV HVNil) (HVCons outV HVNil) ->
+              let nDim = sixEvalSize (tvDims aV) nSh
+               in lowerCholeskyCPUGeneric uplo nDim (tvPtr aV) (tvPtr outV)
+          )
+          ( \ctx _ (HVCons aV HVNil) (HVCons outV HVNil) ->
+              let nDim = sixEvalSize (tvDims aV) nSh
+               in lowerCholeskyCPUSIMD ctx uplo nDim (tvPtr aV) (tvPtr outV)
+          )
+          (\env -> cudaCholeskyLaunch (sixEvalSize env nSh))
+          ( \_ (HVCons aV HVNil) (HVCons outV HVNil) ->
+              let nDim = sixEvalSize (tvDims aV) nSh
+               in cudaCholeskyKernel uplo nDim (tvPtr aV) (tvPtr outV)
+          )
+      spec = attachKernelADRule (choleskyADRule @n @a uplo (choleskyWith uplo) trsm) spec0
+   in callKernelPrim spec (HTCons a HTNil)
+
+-- | Lower-triangular Cholesky factorization @A = L * L^H@ (real: @L * L^T@).
+cholesky ::
+  forall n a.
+  (IxSet n, LinalgScalar a) =>
+  Tab (IxProd n n) (Expr a) ->
+  Tab (IxProd n n) (Expr a)
+cholesky = choleskyWith LowerTri
+
+-- | Solve SPD \/ HPD linear system @A x = b@ via Cholesky factorization
+-- @A = L L^H@, forward substitution @L y = b@, and conjugate-transpose
+-- back-substitution @L^H x = y@.
 choleskySolve ::
-  forall n.
-  (IxSet n) =>
-  Tab (IxProd n n) (Expr Double) ->
-  Tab n (Expr Double) ->
-  Tab n (Expr Double)
-choleskySolve aIn bIn =
-  let l = letTab (cholesky aIn)
-      lT = forIx @(IxProd n n) (\(IxPair i j) -> l ! IxPair j i)
-      y = letTab (solveLowerTri l bIn)
-   in solveUpperTri lT y
+  forall n a.
+  (IxSet n, LinalgScalar a) =>
+  Tab (IxProd n n) (Expr a) ->
+  Tab n (Expr a) ->
+  Tab n (Expr a)
+choleskySolve a b =
+  let l = cholesky a
+      y = solveTriangularVec LowerTri NoTrans NonUnitDiag l b
+   in solveTriangularVec LowerTri ConjTrans NonUnitDiag l y
+
+-- | Solve SPD \/ HPD multi-RHS system @A X = B@ via Cholesky factorization.
+choleskySolveMat ::
+  forall n k a.
+  (IxSet n, IxSet k, LinalgScalar a) =>
+  Tab (IxProd n n) (Expr a) ->
+  Tab (IxProd n k) (Expr a) ->
+  Tab (IxProd n k) (Expr a)
+choleskySolveMat a bMat =
+  let l = cholesky a
+      y = solveTriangularLeft LowerTri NoTrans NonUnitDiag l bMat
+   in solveTriangularLeft LowerTri ConjTrans NonUnitDiag l y
+
+--------------------------------------------------------------------------------
+-- 7. LU Decomposition with Partial Pivoting (GETRF)
+--------------------------------------------------------------------------------
+
+-- | Blocked LU factorization with partial pivoting returning packed
+-- @(LU, perm :: Tab n (Expr Int64))@ in a single multi-output 'NKernelPrim'
+-- kernel call such that @(P * A)[i, j] = A[perm[i], j] = (L * U)[i, j]@.
+luFactor ::
+  forall n a.
+  (IxSet n, LinalgScalar a) =>
+  Tab (IxProd n n) (Expr a) ->
+  (Tab (IxProd n n) (Expr a), Tab n (Expr Int64))
+luFactor a =
+  let nSh = six @n
+      nnSh = SIxProd nSh nSh
+      nm = "blis_getrf_" <> scalarName (Proxy @a)
+      spec0 =
+        mkMultiKernelPrimFull
+          nm
+          (HSCons nnSh (HSCons nSh HSNil))
+          (\env -> luExtraScratchBytes (sixEvalSize env nSh))
+          ( \extraBuf (HVCons aV HVNil) (HVCons luV (HVCons permV HVNil)) ->
+              let nDim = sixEvalSize (tvDims aV) nSh
+               in lowerLUCPUGeneric nDim extraBuf (tvPtr aV) (tvPtr luV) (tvPtr permV)
+          )
+          ( \ctx extraBuf (HVCons aV HVNil) (HVCons luV (HVCons permV HVNil)) ->
+              let nDim = sixEvalSize (tvDims aV) nSh
+               in lowerLUCPUSIMD ctx nDim extraBuf (tvPtr aV) (tvPtr luV) (tvPtr permV)
+          )
+          (\env -> cudaLULaunch (sixEvalSize env nSh))
+          ( \extraBuf (HVCons aV HVNil) (HVCons luV (HVCons permV HVNil)) ->
+              let nDim = sixEvalSize (tvDims aV) nSh
+               in cudaLUKernel nDim extraBuf (tvPtr aV) (tvPtr luV) (tvPtr permV)
+          )
+      spec = attachKernelADRule (luFactorADRule @n @a luFactor trsm) spec0
+   in callKernelPrim2 spec (HTCons a HTNil)
+
+-- | Explicit @(L, U, perm)@ LU factorization with unit lower-triangular @L@,
+-- upper-triangular @U@, and row permutation @perm@ satisfying @P A = L U@.
+lu ::
+  forall n a.
+  (IxSet n, LinalgScalar a) =>
+  Tab (IxProd n n) (Expr a) ->
+  (Tab (IxProd n n) (Expr a), Tab (IxProd n n) (Expr a), Tab n (Expr Int64))
+lu a =
+  let (luPacked, perm) = luFactor a
+      lMat =
+        forIx @(IxProd n n) $ \(IxPair i j) ->
+          select (ixOrd j .< ixOrd i) (luPacked ! IxPair i j) (select (ixOrd j .== ixOrd i) 1 0)
+      uMat =
+        forIx @(IxProd n n) $ \(IxPair i j) ->
+          select (ixOrd j .>= ixOrd i) (luPacked ! IxPair i j) 0
+   in (lMat, uMat, perm)
+
+-- | Solve @A x = b@ given packed @(LU, perm)@ from 'luFactor'.
+luSolve ::
+  forall n a.
+  (IxSet n, LinalgScalar a) =>
+  Tab (IxProd n n) (Expr a) ->
+  Tab n (Expr Int64) ->
+  Tab n (Expr a) ->
+  Tab n (Expr a)
+luSolve luPacked perm b =
+  let pb = forIx @n (\i -> b ! IxOrd (perm ! i))
+      y = solveTriangularVec LowerTri NoTrans UnitDiag luPacked pb
+   in solveTriangularVec UpperTri NoTrans NonUnitDiag luPacked y
+
+-- | Solve multi-RHS @A X = B@ given packed @(LU, perm)@ from 'luFactor'.
+luSolveMat ::
+  forall n k a.
+  (IxSet n, IxSet k, LinalgScalar a) =>
+  Tab (IxProd n n) (Expr a) ->
+  Tab n (Expr Int64) ->
+  Tab (IxProd n k) (Expr a) ->
+  Tab (IxProd n k) (Expr a)
+luSolveMat luPacked perm bMat =
+  let pb = forIx @(IxProd n k) (\(IxPair i j) -> bMat ! IxPair (IxOrd (perm ! i)) j)
+      y = solveTriangularLeft LowerTri NoTrans UnitDiag luPacked pb
+   in solveTriangularLeft UpperTri NoTrans NonUnitDiag luPacked y
+
+-- | Solve a dense linear system @A x = b@ via blocked LU factorization with
+-- partial pivoting. Works for 'Float', 'Double', @Complex Float@, and
+-- @Complex Double@ across both static and dynamic index sets.
+solveLinear ::
+  forall n a.
+  (IxSet n, LinalgScalar a) =>
+  Tab (IxProd n n) (Expr a) ->
+  Tab n (Expr a) ->
+  Tab n (Expr a)
+solveLinear a b =
+  let (luPacked, perm) = luFactor a
+   in luSolve luPacked perm b
+
+-- | Solve a multi-RHS dense linear system @A X = B@ via blocked LU factorization.
+solveLinearMat ::
+  forall n k a.
+  (IxSet n, IxSet k, LinalgScalar a) =>
+  Tab (IxProd n n) (Expr a) ->
+  Tab (IxProd n k) (Expr a) ->
+  Tab (IxProd n k) (Expr a)
+solveLinearMat a bMat =
+  let (luPacked, perm) = luFactor a
+   in luSolveMat luPacked perm bMat
+
+--------------------------------------------------------------------------------
+-- 8. Symmetric / Hermitian Eigensolver (SYEV / HEEV)
+--------------------------------------------------------------------------------
+
+-- | Symmetric \/ Hermitian eigendecomposition returning @(w, Q)@ in a single
+-- multi-output 'NKernelPrim' kernel call:
+--
+-- * @w :: Tab n (Expr (RealPart a))@: real eigenvalues in ascending order.
+-- * @Q :: Tab (IxProd n n) (Expr a)@: orthonormal eigenvectors as columns
+--   satisfying @A * Q = Q * diag(w)@ and @Q^H * Q = I@.
+--
+-- Reads only the lower triangle of @A@ (treating @A@ as symmetric\/Hermitian).
+eigh ::
+  forall n a.
+  (IxSet n, LinalgScalar a) =>
+  Tab (IxProd n n) (Expr a) ->
+  (Tab n (Expr (RealPart a)), Tab (IxProd n n) (Expr a))
+eigh a =
+  let nSh = six @n
+      nnSh = SIxProd nSh nSh
+      elemB = sizeOf (undefined :: a)
+      realB = sizeOf (undefined :: RealPart a)
+      nm = "blis_eigh_" <> scalarName (Proxy @a)
+      spec0 =
+        withLinalgReal @a
+          ( mkMultiKernelPrimFull
+              nm
+              (HSCons nSh (HSCons nnSh HSNil))
+              (\env -> eighExtraScratchBytes (sixEvalSize env nSh) elemB realB True)
+              ( \extraBuf (HVCons aV HVNil) (HVCons wV (HVCons qV HVNil)) ->
+                  let nDim = sixEvalSize (tvDims aV) nSh
+                   in lowerSymEighCPUGeneric nDim True extraBuf (tvPtr aV) (tvPtr wV) (tvPtr qV)
+              )
+              ( \ctx extraBuf (HVCons aV HVNil) (HVCons wV (HVCons qV HVNil)) ->
+                  let nDim = sixEvalSize (tvDims aV) nSh
+                   in lowerSymEighCPUSIMD ctx nDim True extraBuf (tvPtr aV) (tvPtr wV) (tvPtr qV)
+              )
+              (\env -> cudaSymEighLaunch (sixEvalSize env nSh))
+              ( \extraBuf (HVCons aV HVNil) (HVCons wV (HVCons qV HVNil)) ->
+                  let nDim = sixEvalSize (tvDims aV) nSh
+                   in cudaSymEighKernel nDim True extraBuf (tvPtr aV) (tvPtr wV) (tvPtr qV)
+              )
+          )
+          ( mkMultiKernelPrimFull
+              nm
+              (HSCons nSh (HSCons nnSh HSNil))
+              (\env -> eighExtraScratchBytes (sixEvalSize env nSh) elemB realB True)
+              ( \extraBuf (HVCons aV HVNil) (HVCons wV (HVCons qV HVNil)) ->
+                  let nDim = sixEvalSize (tvDims aV) nSh
+                   in lowerSymEighCPUGeneric nDim True extraBuf (tvPtr aV) (tvPtr wV) (tvPtr qV)
+              )
+              ( \ctx extraBuf (HVCons aV HVNil) (HVCons wV (HVCons qV HVNil)) ->
+                  let nDim = sixEvalSize (tvDims aV) nSh
+                   in lowerSymEighCPUSIMD ctx nDim True extraBuf (tvPtr aV) (tvPtr wV) (tvPtr qV)
+              )
+              (\env -> cudaSymEighLaunch (sixEvalSize env nSh))
+              ( \extraBuf (HVCons aV HVNil) (HVCons wV (HVCons qV HVNil)) ->
+                  let nDim = sixEvalSize (tvDims aV) nSh
+                   in cudaSymEighKernel nDim True extraBuf (tvPtr aV) (tvPtr wV) (tvPtr qV)
+              )
+          )
+      spec = attachKernelADRule (eighADRule @n @a eigh) spec0
+   in callKernelPrim2 spec (HTCons a HTNil)
+
+-- | Eigenvalues-only symmetric \/ Hermitian eigensolver returning real
+-- eigenvalues @w :: Tab n (Expr (RealPart a))@ in ascending order (skips
+-- eigenvector accumulation at primal time; invokes 'eigh' lazily only when
+-- differentiated).
+eigvalsh ::
+  forall n a.
+  (IxSet n, LinalgScalar a) =>
+  Tab (IxProd n n) (Expr a) ->
+  Tab n (Expr (RealPart a))
+eigvalsh a =
+  let nSh = six @n
+      elemB = sizeOf (undefined :: a)
+      realB = sizeOf (undefined :: RealPart a)
+      nm = "blis_eigvalsh_" <> scalarName (Proxy @a)
+      spec0 =
+        withLinalgReal @a
+          ( mkMultiKernelPrimFull
+              nm
+              (HSCons nSh HSNil)
+              (\env -> eighExtraScratchBytes (sixEvalSize env nSh) elemB realB False)
+              ( \extraBuf (HVCons aV HVNil) (HVCons wV HVNil) ->
+                  let nDim = sixEvalSize (tvDims aV) nSh
+                   in lowerSymEighCPUGeneric nDim False extraBuf (tvPtr aV) (tvPtr wV) (tvPtr aV)
+              )
+              ( \ctx extraBuf (HVCons aV HVNil) (HVCons wV HVNil) ->
+                  let nDim = sixEvalSize (tvDims aV) nSh
+                   in lowerSymEighCPUSIMD ctx nDim False extraBuf (tvPtr aV) (tvPtr wV) (tvPtr aV)
+              )
+              (\env -> cudaSymEighLaunch (sixEvalSize env nSh))
+              ( \extraBuf (HVCons aV HVNil) (HVCons wV HVNil) ->
+                  let nDim = sixEvalSize (tvDims aV) nSh
+                   in cudaSymEighKernel nDim False extraBuf (tvPtr aV) (tvPtr wV) (tvPtr aV)
+              )
+          )
+          ( mkMultiKernelPrimFull
+              nm
+              (HSCons nSh HSNil)
+              (\env -> eighExtraScratchBytes (sixEvalSize env nSh) elemB realB False)
+              ( \extraBuf (HVCons aV HVNil) (HVCons wV HVNil) ->
+                  let nDim = sixEvalSize (tvDims aV) nSh
+                   in lowerSymEighCPUGeneric nDim False extraBuf (tvPtr aV) (tvPtr wV) (tvPtr aV)
+              )
+              ( \ctx extraBuf (HVCons aV HVNil) (HVCons wV HVNil) ->
+                  let nDim = sixEvalSize (tvDims aV) nSh
+                   in lowerSymEighCPUSIMD ctx nDim False extraBuf (tvPtr aV) (tvPtr wV) (tvPtr aV)
+              )
+              (\env -> cudaSymEighLaunch (sixEvalSize env nSh))
+              ( \extraBuf (HVCons aV HVNil) (HVCons wV HVNil) ->
+                  let nDim = sixEvalSize (tvDims aV) nSh
+                   in cudaSymEighKernel nDim False extraBuf (tvPtr aV) (tvPtr wV) (tvPtr aV)
+              )
+          )
+      spec = attachKernelADRule (eigvalshADRule @n @a eigh) spec0
+   in callKernelPrim spec (HTCons a HTNil)

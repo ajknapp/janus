@@ -322,6 +322,7 @@ deriveJanusReader spec = do
       instance (ExpComplex $eQ $aQ) => ExpComplex $eTyQ $aQ where
         rePart = coerce (rePart @($rExpQ) @($aQ))
         imPart = coerce (imPart @($rExpQ) @($aQ))
+        mkComplex = coerce (mkComplex @($rExpQ) @($aQ))
 
       instance (ExpMurmurHash $eQ ($eQ $aQ)) => ExpMurmurHash $eTyQ ($eTyQ $aQ) where
         murmurHashWithSalt = coerce (murmurHashWithSalt @($rExpQ) @($rExpQ $aQ))

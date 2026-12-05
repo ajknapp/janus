@@ -95,12 +95,14 @@ module Janus.Tensor.Lower.CPU
 where
 
 import Control.Monad (forM_, when)
+import Data.Complex (Complex (..))
 import Data.Functor.Identity (Identity (..))
 import Data.Int (Int32, Int64)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.Kind as K
 import Data.List (nub)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (isJust, isNothing)
 import Data.Proxy (Proxy (..))
 import qualified Data.Text as Text
 import Data.Type.Equality ((:~:) (..))
@@ -144,6 +146,7 @@ import Janus.Expression.Cast (ExpBoolCast (..), ExpFloatingCast (..), ExpIntegra
 import Janus.Expression.Cond (ExpCond (..))
 import Janus.Expression.Eq (ExpEq (..))
 import Janus.Expression.Integral (ExpIntegral (..))
+import Janus.Expression.Math (ExpComplex (..))
 import Janus.Expression.Ord (ExpOrd (..))
 import Janus.Expression.SpecialMath (ExpSpecialMath (..))
 import Janus.SPMD.Types (ExpPair (..))
@@ -152,6 +155,7 @@ import Janus.Tensor.Algebra
     SomeCommMonoid (..),
     SomeMonoid (..),
     SomeSemiring (..),
+    StandardSR,
     TensorCommMonoid (..),
     TensorMonoid (..),
     TensorScalar (..),
@@ -209,7 +213,15 @@ import Janus.Tensor.Contract.Hypergraph
     fromContractSpec,
   )
 import Janus.Tensor.Contract.Plan (PlanConfig, defaultPlanConfig)
-import Janus.Tensor.Custom (HExprs (..), HViews (..), KernelPrimSpec (..), ScalarPrimSpec (..))
+import Janus.Tensor.Custom
+  ( CPUKernelSIMDLowering (..),
+    CPULowerCtx (..),
+    HExprs (..),
+    HShapes (..),
+    HViews (..),
+    KernelPrimSpec (..),
+    ScalarPrimSpec (..),
+  )
 import Janus.Tensor.IR
   ( AccumProgram (..),
     AccumStmt (..),
@@ -220,6 +232,7 @@ import Janus.Tensor.IR
     HExprArgs (..),
     HNodeArgs (..),
     IxExpr (..),
+    KernelCall (..),
     RawExpr (..),
     RawNode (..),
     STProgram (..),
@@ -230,6 +243,7 @@ import Janus.Tensor.IR
     Tab (..),
     buildNode,
     ixExprShape,
+    kernelOutDigest,
     materialize,
     rawNodeDigest,
     rawNodeShape,
@@ -249,12 +263,13 @@ import Janus.Tensor.Index
 import Janus.Tensor.Lower.CPU.BLIS
   ( lowerBLISContractGenericWithLayouts,
     lowerBLISContractSIMDWithLayouts,
+    lowerBLISTraceSIMD,
     lowerTiledTransposeCPU,
     lowerTwoPassAssocScanCPU,
     readPtrWithLayout,
     writePtrWithLayout,
   )
-import Janus.Tensor.Types (TensorView (..), mkTensorView)
+import Janus.Tensor.Types (TensorView (..), mkTensorView, mkTensorViewWithDims)
 import Test.DejaFu.Conc (Condition, Trace)
 
 --------------------------------------------------------------------------------
@@ -549,6 +564,16 @@ evalExprE env = \case
   ECast _ x -> do
     vx <- evalExprE env x
     pure (evalCastE vx)
+  ERealPart _ x -> do
+    vx <- evalExprE env x
+    pure (evalRealPartE vx)
+  EImagPart _ x -> do
+    vx <- evalExprE env x
+    pure (evalImagPartE vx)
+  EMkComplex _ r i -> do
+    vr <- evalExprE env r
+    vi <- evalExprE env i
+    pure (evalMkComplexE vr vi)
   EIndex _ node ix ->
     withJanusType @a @e $ do
       ord <- evalIxE env ix
@@ -736,12 +761,32 @@ evalLitE :: forall e a. (ExpJanus e, TensorScalar a) => a -> e a
 evalLitE v
   | Just Refl <- eqT @a @Float = realToFrac v
   | Just Refl <- eqT @a @Double = realToFrac v
+  | Just Refl <- eqT @a @(Complex Float) = let r :+ im = v in mkComplex (realToFrac r) (realToFrac im)
+  | Just Refl <- eqT @a @(Complex Double) = let r :+ im = v in mkComplex (realToFrac r) (realToFrac im)
   | Just Refl <- eqT @a @Int32 = fromIntegral v
   | Just Refl <- eqT @a @Int64 = fromIntegral v
   | Just Refl <- eqT @a @Word32 = fromIntegral v
   | Just Refl <- eqT @a @Word64 = fromIntegral v
   | Just Refl <- eqT @a @Bool = if v then true else false
   | otherwise = error "evalLitE: unsupported TensorScalar"
+
+evalRealPartE :: forall e a. (ExpJanus e, TensorScalar a) => e (Complex a) -> e a
+evalRealPartE z
+  | Just Refl <- eqT @a @Float = rePart z
+  | Just Refl <- eqT @a @Double = rePart z
+  | otherwise = error "evalRealPartE: unsupported complex base scalar"
+
+evalImagPartE :: forall e a. (ExpJanus e, TensorScalar a) => e (Complex a) -> e a
+evalImagPartE z
+  | Just Refl <- eqT @a @Float = imPart z
+  | Just Refl <- eqT @a @Double = imPart z
+  | otherwise = error "evalImagPartE: unsupported complex base scalar"
+
+evalMkComplexE :: forall e a. (ExpJanus e, TensorScalar a) => e a -> e a -> e (Complex a)
+evalMkComplexE r i
+  | Just Refl <- eqT @a @Float = mkComplex r i
+  | Just Refl <- eqT @a @Double = mkComplex r i
+  | otherwise = error "evalMkComplexE: unsupported complex base scalar"
 
 evalUnOpE ::
   forall e a.
@@ -782,12 +827,15 @@ evalUnOpE op x = case op of
   UCeil -> withSpec ceilE
   UTrunc -> withSpec truncE
   URound -> withSpec roundE
+  UConj -> scalarConjE (Proxy @a) x
   UNot -> lnot x
   where
     withNum :: (forall b. (Num (e b)) => e b -> e b) -> e a
     withNum f
       | Just Refl <- eqT @a @Float = f x
       | Just Refl <- eqT @a @Double = f x
+      | Just Refl <- eqT @a @(Complex Float) = f x
+      | Just Refl <- eqT @a @(Complex Double) = f x
       | Just Refl <- eqT @a @Int32 = f x
       | Just Refl <- eqT @a @Int64 = f x
       | Just Refl <- eqT @a @Word32 = f x
@@ -797,11 +845,15 @@ evalUnOpE op x = case op of
     withFrac f
       | Just Refl <- eqT @a @Float = f x
       | Just Refl <- eqT @a @Double = f x
+      | Just Refl <- eqT @a @(Complex Float) = f x
+      | Just Refl <- eqT @a @(Complex Double) = f x
       | otherwise = error "evalUnOpE: non-Fractional scalar"
     withFloat :: (forall b. (Floating (e b)) => e b -> e b) -> e a
     withFloat f
       | Just Refl <- eqT @a @Float = f x
       | Just Refl <- eqT @a @Double = f x
+      | Just Refl <- eqT @a @(Complex Float) = f x
+      | Just Refl <- eqT @a @(Complex Double) = f x
       | otherwise = error "evalUnOpE: non-Floating scalar"
     withSpec :: (forall b. (ExpSpecialMath e b) => e b -> e b) -> e a
     withSpec f
@@ -837,6 +889,8 @@ evalBinOpE op x y = case op of
     withNum f
       | Just Refl <- eqT @a @Float = f x y
       | Just Refl <- eqT @a @Double = f x y
+      | Just Refl <- eqT @a @(Complex Float) = f x y
+      | Just Refl <- eqT @a @(Complex Double) = f x y
       | Just Refl <- eqT @a @Int32 = f x y
       | Just Refl <- eqT @a @Int64 = f x y
       | Just Refl <- eqT @a @Word32 = f x y
@@ -846,11 +900,15 @@ evalBinOpE op x y = case op of
     withFrac f
       | Just Refl <- eqT @a @Float = f x y
       | Just Refl <- eqT @a @Double = f x y
+      | Just Refl <- eqT @a @(Complex Float) = f x y
+      | Just Refl <- eqT @a @(Complex Double) = f x y
       | otherwise = error "evalBinOpE: non-Fractional scalar"
     withFloat :: (forall b. (Floating (e b)) => e b -> e b -> e b) -> e a
     withFloat f
       | Just Refl <- eqT @a @Float = f x y
       | Just Refl <- eqT @a @Double = f x y
+      | Just Refl <- eqT @a @(Complex Float) = f x y
+      | Just Refl <- eqT @a @(Complex Double) = f x y
       | otherwise = error "evalBinOpE: non-Floating scalar"
     withInt :: (forall b. (ExpIntegral e b) => e b -> e b -> e b) -> e a
     withInt f
@@ -912,6 +970,15 @@ evalCastE x
   -- Float <-> Double
   | Just Refl <- eqT @a @Float, Just Refl <- eqT @b @Double = toFloating x
   | Just Refl <- eqT @a @Double, Just Refl <- eqT @b @Float = toFloating x
+  -- Real <-> Complex & Complex Float <-> Complex Double
+  | Just Refl <- eqT @a @Float, Just Refl <- eqT @b @(Complex Float) = mkComplex x 0
+  | Just Refl <- eqT @a @Double, Just Refl <- eqT @b @(Complex Double) = mkComplex x 0
+  | Just Refl <- eqT @a @Float, Just Refl <- eqT @b @(Complex Double) = mkComplex (toFloating x) 0
+  | Just Refl <- eqT @a @Double, Just Refl <- eqT @b @(Complex Float) = mkComplex (toFloating x) 0
+  | Just Refl <- eqT @a @(Complex Float), Just Refl <- eqT @b @(Complex Double) = mkComplex (toFloating (rePart x)) (toFloating (imPart x))
+  | Just Refl <- eqT @a @(Complex Double), Just Refl <- eqT @b @(Complex Float) = mkComplex (toFloating (rePart x)) (toFloating (imPart x))
+  | Just Refl <- eqT @a @(Complex Float), Just Refl <- eqT @b @Float = rePart x
+  | Just Refl <- eqT @a @(Complex Double), Just Refl <- eqT @b @Double = rePart x
   -- Float/Double -> Int/Word (C-style truncation toward zero)
   | Just Refl <- eqT @a @Double, Just Refl <- eqT @b @Int64 = truncToInt64E x
   | Just Refl <- eqT @a @Double, Just Refl <- eqT @b @Int32 = truncToInt32E x
@@ -1380,6 +1447,11 @@ lowerStageCPU ::
   LowerEnv m e ->
   SomeStage ->
   m ()
+lowerStageCPU simdDict cfg _ extraBaseOff env (SomeKernelStage callD call _ _) =
+  let hInViews = gatherHViews env (kcArgs call)
+      hOutViews = gatherOutHViews env callD (kpOutShapes (kcSpec call))
+      extraPtr = ptrAdd (leScratch env) (fromIntegral extraBaseOff)
+   in invokeKernelCPU simdDict cfg extraPtr call hInViews hOutViews
 lowerStageCPU simdDict cfg mTreeOverride extraBaseOff env (SomeStage dig node nElems _ mPlannedTree _) =
   case node of
     NInput {} -> pure ()
@@ -1470,10 +1542,11 @@ lowerStageCPU simdDict cfg mTreeOverride extraBaseOff env (SomeStage dig node nE
             Just (ClusterScheduleCPU cs) -> Just cs
             _ -> Nothing
       lowerContractTreeCPU simdDict cfg mSched pSR hg spec tree extraBuf Nothing (lookupNodePtr node env) env
-    NKernelPrim _ spec args ->
-      let hViews = gatherHViews env args
-          outView = mkTensorView (kpOutShape spec) (lookupNodePtr node env)
-       in kpLowerCPU spec hViews outView
+    NKernelPrim _ call _ ->
+      let hInViews = gatherHViews env (kcArgs call)
+          hOutViews = gatherOutHViews env (kcDigest call) (kpOutShapes (kcSpec call))
+          extraPtr = ptrAdd (leScratch env) (fromIntegral extraBaseOff)
+       in invokeKernelCPU simdDict cfg extraPtr call hInViews hOutViews
 
 copySlice :: forall a m e. (CmdJanus m e, TensorScalar a) => e (Ptr a) -> e (Ptr a) -> e Int64 -> e Int64 -> m ()
 copySlice src dst lo hi =
@@ -1720,14 +1793,54 @@ lowerAssocScanCPUKoggeStone cfg pOp srcPtr dstPtr extraBuf nElems =
     else lowerAssocScanCPUSerial pOp srcPtr dstPtr nElems
 
 gatherHViews ::
-  forall shs a m e.
-  (ExpJanus e, TensorScalar a) =>
+  forall specs m e.
+  (ExpJanus e) =>
   LowerEnv m e ->
-  HNodeArgs shs a ->
-  HViews e shs a
+  HNodeArgs specs ->
+  HViews e specs
 gatherHViews _ HNNil = HVNil
 gatherHViews env (HNCons n rest) =
-  HVCons (mkTensorView (rawNodeShape n) (lookupNodePtr n env)) (gatherHViews env rest)
+  HVCons (mkTensorViewWithDims (rawNodeShape n) (leDimEnv env) (lookupNodePtr n env)) (gatherHViews env rest)
+
+gatherOutHViews ::
+  forall outSpecs m e.
+  (ExpJanus e) =>
+  LowerEnv m e ->
+  Digest ->
+  HShapes outSpecs ->
+  HViews e outSpecs
+gatherOutHViews env callD = go 0
+  where
+    go :: forall os. Int -> HShapes os -> HViews e os
+    go _ HSNil = HVNil
+    go !k (HSCons sh rest) =
+      let d = kernelOutDigest callD k
+       in HVCons (mkTensorViewWithDims sh (leDimEnv env) (lookupDigestPtr d env)) (go (k + 1) rest)
+
+invokeKernelCPU ::
+  forall inSpecs outSpecs m e.
+  (CmdParWorker m e) =>
+  CPUSIMDDict m e ->
+  CompileConfig ->
+  e (Ptr Word8) ->
+  KernelCall inSpecs outSpecs ->
+  HViews e inSpecs ->
+  HViews e outSpecs ->
+  m ()
+invokeKernelCPU simdDict cfg extraPtr call hInViews hOutViews =
+  let spec = kcSpec call
+   in case (ccEnableSIMD cfg, simdDict, kpLowerCPUSIMD spec) of
+        (True, HasCPUSIMD, Just (CPUKernelSIMDLowering simdBody)) ->
+          let ctx =
+                CPULowerCtx
+                  { clcUseParallel = ccUseParallel cfg,
+                    clcParallelThreshold = ccParallelThreshold cfg,
+                    clcNumCores = cpuNumCores (ccHardwareProfile cfg),
+                    clcL2Bytes = clSizeBytes (cpuL2 (ccHardwareProfile cfg)),
+                    clcHardwareProfile = ccHardwareProfile cfg
+                  }
+           in simdBody ctx extraPtr hInViews hOutViews
+        _ -> kpLowerCPU spec extraPtr hInViews hOutViews
 
 -- | Execute a planned binary 'ContractionTree' using scratchpad buffers for
 -- internal nodes and writing the final result directly to @finalOutPtr@.
@@ -1779,8 +1892,25 @@ lowerContractTreeCPU simdDict cfg mSched pSR hg spec rootTree extraBuf mOutDig f
                       contracted = nub [v | v <- rawLs, v `notElem` survLs]
                       cStrides = axisStrides verts contracted
                       totalC = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 contracted
-                  () <- withJanusType @a @e $
-                    rangeM 0 (fromIntegral nOut) $ \outIdx -> do
+                      isFastTrace =
+                        null survLs
+                          && length contracted == 1
+                          && totalC >= 4
+                          && isNothing srcLay
+                          && isNothing dstLay
+                          && isJust (eqT @sr @StandardSR)
+                          && ( isJust (eqT @a @Float)
+                                 || isJust (eqT @a @Double)
+                                 || isJust (eqT @a @(Complex Float))
+                                 || isJust (eqT @a @(Complex Double))
+                             )
+                  if isFastTrace
+                    then
+                      let cAx = case contracted of (v0 : _) -> v0; [] -> 0
+                          diagStride = IM.findWithDefault 1 cAx rawStrides
+                       in lowerBLISTraceSIMD (ccUseParallel cfg) (ccParallelThreshold cfg) (cpuNumCores (ccHardwareProfile cfg)) totalC diagStride srcPtr dstPtr
+                    else withJanusType @a @e $
+                      rangeM 0 (fromIntegral nOut) $ \outIdx -> do
                         let baseSrc =
                               foldr
                                 ( \v acc ->
@@ -1822,7 +1952,7 @@ lowerContractTreeCPU simdDict cfg mSched pSR hg spec rootTree extraBuf mOutDig f
           mDim = product [IM.findWithDefault 1 v verts | v <- bsM meta]
           nDim = product [IM.findWithDefault 1 v verts | v <- bsN meta]
           kDim = product [IM.findWithDefault 1 v verts | v <- bsK meta]
-          useBlis = ccEnableTiling cfg && hasK && mDim >= 4 && nDim >= 4 && kDim >= 4
+          useBlis = ccEnableTiling cfg && hasK && (kDim >= 4 || (mDim >= 2 && nDim >= 2 && kDim >= 2 && (isJust (eqT @a @(Complex Float)) || isJust (eqT @a @(Complex Double)))))
       if useBlis
         then case (ccEnableSIMD cfg, simdDict) of
           (True, HasCPUSIMD) ->
@@ -2130,42 +2260,70 @@ lowerClusterCPU simdDict cfg mClSched mTreeOverride extraBaseOff env = \case
     let extraBuf = ptrAdd (leScratch env) (fromIntegral extraBaseOff)
     (env', _) <- evalSTStmtsWithInits extraBuf 0 env inits stms
     copyFrozenMTabWithPost @stA resId dig sVar isMan ixVar postBs env' nElems
-  ClusterKernelPrim _ dig (spec :: KernelPrimSpec inShs kpI kpA) args nElems elemBytes _ -> do
+  ClusterKernelPrim _ callD call _ _ -> do
     let extraBuf = ptrAdd (leScratch env) (fromIntegral extraBaseOff)
         align64 x = ((x + 63) `div` 64) * 64
         stageArgs ::
-          forall shs.
+          forall specs.
           Int ->
-          HNodeArgs shs kpA ->
-          m (HViews e shs kpA, Int)
+          HNodeArgs specs ->
+          m (HViews e specs, Int)
         stageArgs off HNNil = pure (HVNil, off)
-        stageArgs off (HNCons argN rest) =
+        stageArgs off (HNCons (argN :: RawNode sh b) rest) =
           case nodeLayoutInfo env argN of
             Nothing -> do
               (vs, off') <- stageArgs off rest
-              pure (HVCons (mkTensorView (rawNodeShape argN) (lookupNodePtr argN env)) vs, off')
+              pure (HVCons (mkTensorViewWithDims (rawNodeShape argN) (leDimEnv env) (lookupNodePtr argN env)) vs, off')
             Just _ -> do
               let nEl = sixEvalSize (leDimEnv env) (rawNodeShape argN)
-                  tmpPtr = withJanusType @kpA @e (fromVoidPtr (toVoidPtr (ptrAdd extraBuf (fromIntegral off))) :: e (Ptr kpA))
-              () <- withJanusType @kpA @e $
+                  elemBytes = sizeOf (undefined :: b)
+                  tmpPtr = withJanusType @b @e (fromVoidPtr (toVoidPtr (ptrAdd extraBuf (fromIntegral off))) :: e (Ptr b))
+              () <- withJanusType @b @e $
                 rangeM 0 (fromIntegral nEl) $ \i -> do
                   val <- readNodeElemE env argN i
                   pokeElemOff tmpPtr val i
               (vs, off') <- stageArgs (off + align64 (nEl * elemBytes)) rest
-              pure (HVCons (mkTensorView (rawNodeShape argN) tmpPtr) vs, off')
-    (hViews, offAfterArgs) <- stageArgs 0 args
-    case digestLayoutInfo env dig of
-      Nothing ->
-        let outView = mkTensorView (kpOutShape spec) (lookupDigestPtr dig env)
-         in kpLowerCPU spec hViews outView
-      Just _ -> do
-        let tmpOut = withJanusType @kpA @e (fromVoidPtr (toVoidPtr (ptrAdd extraBuf (fromIntegral offAfterArgs))) :: e (Ptr kpA))
-            outView = mkTensorView (kpOutShape spec) tmpOut
-        kpLowerCPU spec hViews outView
-        withJanusType @kpA @e $
-          rangeM 0 (fromIntegral nElems) $ \i -> do
-            val <- peekElemOff tmpOut i
-            writeDigestElemE @kpA env dig val i
+              pure (HVCons (mkTensorViewWithDims (rawNodeShape argN) (leDimEnv env) tmpPtr) vs, off')
+        stageOuts ::
+          forall os.
+          Int ->
+          Int ->
+          HShapes os ->
+          m (HViews e os, Int, m ())
+        stageOuts _ off HSNil = pure (HVNil, off, pure ())
+        stageOuts !k off h@(HSCons {}) = stageOutsCons k off h
+        stageOutsCons ::
+          forall sh b rs.
+          (TensorScalar b) =>
+          Int ->
+          Int ->
+          HShapes ('(sh, b) ': rs) ->
+          m (HViews e ('(sh, b) ': rs), Int, m ())
+        stageOutsCons !k off (HSCons sh rest) = do
+          let d = kernelOutDigest callD k
+          case digestLayoutInfo env d of
+            Nothing -> do
+              let tv = mkTensorViewWithDims sh (leDimEnv env) (lookupDigestPtr @b d env)
+              (vs, off', wbRest) <- stageOuts (k + 1) off rest
+              pure (HVCons tv vs, off', wbRest)
+            Just _ -> do
+              let nEl = sixEvalSize (leDimEnv env) sh
+                  elemBytes = sizeOf (undefined :: b)
+                  tmpOut = withJanusType @b @e (fromVoidPtr (toVoidPtr (ptrAdd extraBuf (fromIntegral off))) :: e (Ptr b))
+                  tv = mkTensorViewWithDims sh (leDimEnv env) tmpOut
+                  wbThis :: m ()
+                  wbThis =
+                    withJanusType @b @e $
+                      rangeM 0 (fromIntegral nEl) $ \i -> do
+                        val <- peekElemOff tmpOut i
+                        writeDigestElemE @b env d val i
+              (vs, off', wbRest) <- stageOuts (k + 1) (off + align64 (nEl * elemBytes)) rest
+              pure (HVCons tv vs, off', wbThis >> wbRest)
+    (hInViews, offAfterArgs) <- stageArgs 0 (kcArgs call)
+    (hOutViews, offAfterOuts, writeBackOuts) <- stageOuts 0 offAfterArgs (kpOutShapes (kcSpec call))
+    let kernelScratch = ptrAdd extraBuf (fromIntegral offAfterOuts)
+    invokeKernelCPU simdDict cfg kernelScratch call hInViews hOutViews
+    writeBackOuts
   where
     initScanRef :: SomeSeqScanOp -> m (SomeScanRef m e)
     initScanRef = \case
@@ -2417,7 +2575,7 @@ lowerContractClusterCPU simdDict cfg mSched pSR hg spec rootTree prols dig sVar 
           mDim = product [IM.findWithDefault 1 v verts | v <- bsM meta]
           nDim = product [IM.findWithDefault 1 v verts | v <- bsN meta]
           kDim = product [IM.findWithDefault 1 v verts | v <- bsK meta]
-          canBlis = ccEnableTiling cfg && hasK && mDim >= 4 && nDim >= 4 && kDim >= 4
+          canBlis = ccEnableTiling cfg && hasK && (kDim >= 4 || (mDim >= 2 && nDim >= 2 && kDim >= 2 && (isJust (eqT @a @(Complex Float)) || isJust (eqT @a @(Complex Double)))))
           runBlisPtrs mLayL mLayR mLayO lP rP oP =
             case (ccEnableSIMD cfg, simdDict) of
               (True, HasCPUSIMD) ->

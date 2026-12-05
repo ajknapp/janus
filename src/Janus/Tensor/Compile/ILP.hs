@@ -93,6 +93,7 @@ import Janus.Tensor.Compile.LoopSchedule
 import Janus.Tensor.Compile.Schedule
   ( ScheduledPlan (..),
     SomeStage (..),
+    kernelOutEntries,
     scheduleNode,
   )
 import Janus.Tensor.Compile.CSE (cseRawNode)
@@ -100,6 +101,7 @@ import Janus.Tensor.Contract.Plan (PlanConfig)
 import Janus.Tensor.Contract.Recognize (recognizeContractions)
 import Janus.Tensor.IR
   ( IxExpr (..),
+    KernelCall (..),
     RawNode (..),
     mkGuardedAffine,
     mkIndex,
@@ -420,6 +422,8 @@ classicPlanToClusterPlan dEnv sp =
         }
   where
     stageToCluster :: (Int, SomeStage) -> [FusedCluster]
+    stageToCluster (cid, SomeKernelStage callD call outs exB) =
+      [ClusterKernelPrim cid callD call outs exB]
     stageToCluster (cid, SomeStage dig (node :: RawNode sh b) nEl eB mTree exB) =
       case node of
         NInput {} -> []
@@ -452,8 +456,8 @@ classicPlanToClusterPlan dEnv sp =
           case mTree of
             Just tr -> [ClusterContract cid dig 100000 True sr spec tr nEl eB 100001 IM.empty [] exB]
             Nothing -> error "classicPlanToClusterPlan: missing ContractionTree"
-        NKernelPrim _ spec args ->
-          [ClusterKernelPrim cid dig spec args nEl eB 0]
+        NKernelPrim _ call _ ->
+          [ClusterKernelPrim cid (kcDigest call) call (kernelOutEntries dEnv call) exB]
 
 -- | Compute the exact peak scratchpad size in bytes required under HiGHS ILP
 -- optimization (matching 'planScratchBytes' for 'OptClassic').

@@ -29,6 +29,7 @@ import Janus.Tensor.Compile.ILP (OptBackend (..), defaultCPUILPConfig)
 import Janus.Tensor.DSL
 import Janus.Tensor.IR
 import Janus.Tensor.Index
+import Janus.Tensor.Linalg
 import Janus.Tensor.Linear
 import Janus.Tensor.Lower.CPU (CompileConfig (..), defaultCompileConfig)
 import Janus.Tensor.Lower.CUDA (defaultCUDACompileConfig)
@@ -49,7 +50,7 @@ test_tensor_core =
       testCase "Merkle digest determinism, beta-reduction & eta-contraction" checkMerkleAndBetaEta,
       testCase "Rank-indexed static/dynamic table synonyms (ScalarTab..Tensor9Tab & TensorTab)" checkRankTabSynonyms,
       testCase "N-dimensional Ix [Sta 5, Sta 6, Dyn \"n\"] & bidirectional pattern synonyms" checkIxPatternsAndNDim,
-      testCase "Kmett Representable/Applicative/Distributive, dotT/traceT & V2..V4/M33/V interop" checkLinearInterop,
+      testCase "Kmett Representable/Applicative/Distributive, dot/trace & V2..V4/M33/V interop" checkLinearInterop,
       testCase "TensorST and AccumM construct well-typed Merkle-hashed IR nodes" checkStAndAccumIR
     ]
 
@@ -381,16 +382,20 @@ checkLinearInterop = do
       uHost = tabulate (\ix -> case ix of IxConst k -> fromIntegral (k + 1 :: Int); _ -> 0) :: Tab (IxFin 3) Double
       vHost = tabulate (\ix -> case ix of IxConst k -> fromIntegral (k + 4 :: Int); _ -> 0) :: Tab (IxFin 3) Double
   assertEqual "Representable index on host Tab" (2 + 5 :: Double) ((liftA2 (+) uHost vHost) ! IxConst 1)
-  -- Embedded dotT / matmulT / traceT produce O(1) Reduce nodes
-  let dNode = buildExpr (dotT u v)
+  -- Closed dot / trace emit O(1) BLIS NContract nodes; open dot / trace fall back to EReduce!
+  let dNode = buildExpr (dot u v)
   case dNode of
-    EReduce {} -> pure ()
-    _ -> assertFailure "Expected dotT to emit a single EReduce node"
+    EIndex _ (NContract {}) _ -> pure ()
+    _ -> assertFailure "Expected closed dot to emit an NContract node"
+  let openDot = buildNode (materialize (forIx @(IxFin 2) (\k -> dot (forIx @(IxFin 3) (\i -> (u ! i) + castT (ixOrd k))) v)))
+  case openDot of
+    NFor _ _ _ (EReduce {}) -> pure ()
+    _ -> assertFailure "Expected open dot inside forIx to fuse via EReduce"
   let m33 = m33ToTab (V3 (V3 1 0 0) (V3 0 2 0) (V3 0 0 3) :: M33 (Expr Double))
-      trNode = buildExpr (traceT m33)
+      trNode = buildExpr (trace m33)
   case trNode of
-    EReduce {} -> pure ()
-    _ -> assertFailure "Expected traceT to emit a single EReduce node"
+    EIndex _ (NContract {}) _ -> pure ()
+    _ -> assertFailure "Expected closed trace to emit an NContract node"
   -- Linear.V.V interop round-trip shape check
   let lv = LV.V (V.fromList [1 :: Expr Double, 2, 3, 4, 5]) :: LV.V 5 (Expr Double)
       t5 = linearVToTab lv

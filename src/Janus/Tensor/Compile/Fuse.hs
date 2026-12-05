@@ -42,6 +42,7 @@ import Janus.Tensor.IR
     HExprArgs (..),
     HNodeArgs (..),
     IxExpr (..),
+    KernelCall (..),
     RawExpr (..),
     RawNode (..),
     STProgram (..),
@@ -56,12 +57,16 @@ import Janus.Tensor.IR
     mkContract,
     mkFor,
     mkGuardedAffine,
+    mkImagPart,
     mkIndex,
-    mkKernelPrimNode,
+    mkKernelCall,
+    mkKernelPrimOut,
     mkIf,
     mkLet,
+    mkMkComplex,
     mkOrd,
     mkReadMTab,
+    mkRealPart,
     mkReduce,
     mkReindex,
     mkRunAccum,
@@ -132,10 +137,10 @@ countNodeUses root =
             NScan _ _ initE xs _ _ stepE -> goE initE >> visitChild xs >> goE stepE
             NAssocScan _ _ _ xs -> visitChild xs
             NContract _ _ spec -> mapM_ (\(ContractOperand opN _) -> visitChild opN) (csOperands spec)
-            NKernelPrim _ _ args -> goHNodes args
+            NKernelPrim _ call _ -> goHNodes (kcArgs call)
             NAnnotate _ _ inner -> visitChild inner
 
-    goHNodes :: HNodeArgs shs b -> State (Set.Set Digest, Map.Map Digest Int) ()
+    goHNodes :: HNodeArgs specs -> State (Set.Set Digest, Map.Map Digest Int) ()
     goHNodes HNNil = pure ()
     goHNodes (HNCons n rest) = visitChild n >> goHNodes rest
 
@@ -167,6 +172,9 @@ countNodeUses root =
       EIf _ c t f -> goE c >> goE t >> goE f
       ELet _ _ rhs body -> goE rhs >> goE body
       ECast _ x -> goE x
+      ERealPart _ x -> goE x
+      EImagPart _ x -> goE x
+      EMkComplex _ r i -> goE r >> goE i
       EIndex _ n ix -> visitChild n >> goIx ix
       EReduce _ _ _ _ body -> goE body
       EScalarPrim _ _ args -> goHExprs args
@@ -244,12 +252,12 @@ fuseNode cfg n0 =
       NContract _ sr spec -> do
         ops' <- mapM (\(ContractOperand opN ls) -> (`ContractOperand` ls) <$> goNode opN) (csOperands spec)
         pure (mkContract sr (spec {csOperands = ops'}))
-      NKernelPrim _ spec args ->
-        mkKernelPrimNode spec <$> goHNodes args
+      NKernelPrim _ call idx ->
+        (\args' -> mkKernelPrimOut (mkKernelCall (kcSpec call) args') idx) <$> goHNodes (kcArgs call)
       NAnnotate _ attrs inner ->
         mkAnnotateNode attrs <$> goNode inner
 
-    goHNodes :: (TensorScalar b) => HNodeArgs shs b -> State (Map.Map Digest FusedNodeBox) (HNodeArgs shs b)
+    goHNodes :: HNodeArgs specs -> State (Map.Map Digest FusedNodeBox) (HNodeArgs specs)
     goHNodes HNNil = pure HNNil
     goHNodes (HNCons n rest) = HNCons <$> goNode n <*> goHNodes rest
 
@@ -288,6 +296,9 @@ fuseNode cfg n0 =
       EIf _ c t f -> mkIf <$> goExpr c <*> goExpr t <*> goExpr f
       ELet _ v rhs body -> mkLet v <$> goExpr rhs <*> goExpr body
       ECast _ x -> mkCast <$> goExpr x
+      ERealPart _ x -> mkRealPart <$> goExpr x
+      EImagPart _ x -> mkImagPart <$> goExpr x
+      EMkComplex _ r i -> mkMkComplex <$> goExpr r <*> goExpr i
       EIndex _ node ix -> do
         node' <- goNode node
         ix' <- goIx ix
@@ -376,6 +387,12 @@ isCheapPointwise e0 = maybe False (<= 24) (cheapCost 24 e0)
         cb <- cheapCost (budget - 1 - cr) body
         pure (1 + cr + cb)
       ECast _ x -> (+ 1) <$> cheapCost (budget - 1) x
+      ERealPart _ x -> (+ 1) <$> cheapCost (budget - 1) x
+      EImagPart _ x -> (+ 1) <$> cheapCost (budget - 1) x
+      EMkComplex _ r i -> do
+        cr <- cheapCost (budget - 1) r
+        ci <- cheapCost (budget - 1 - cr) i
+        pure (1 + cr + ci)
       EIndex {} -> Just 2
       EReduce {} -> Nothing
       EScalarPrim _ _ args -> cheapArgs (budget - 1) args
@@ -452,6 +469,9 @@ freeVarsExprM expr = do
         EIf _ c t f -> mergeFV <$> freeVarsExprM c <*> (mergeFV <$> freeVarsExprM t <*> freeVarsExprM f)
         ELet _ v rhs body -> mergeFV <$> freeVarsExprM rhs <*> (delSc v <$> freeVarsExprM body)
         ECast _ x -> freeVarsExprM x
+        ERealPart _ x -> freeVarsExprM x
+        EImagPart _ x -> freeVarsExprM x
+        EMkComplex _ r i -> mergeFV <$> freeVarsExprM r <*> freeVarsExprM i
         EIndex _ n ix -> mergeFV <$> freeVarsNodeM n <*> freeVarsIxM ix
         EReduce _ _ _ v body -> delIx v <$> freeVarsExprM body
         EScalarPrim _ _ args -> freeVarsHExprsM args
@@ -493,7 +513,7 @@ freeVarsNodeM node = do
           mergeFV <$> freeVarsExprM initE <*> (mergeFV <$> freeVarsNodeM xs <*> (delSc cv . delSc xv <$> freeVarsExprM stepE))
         NAssocScan _ _ _ xs -> freeVarsNodeM xs
         NContract _ _ spec -> foldl mergeFV emptyFV <$> mapM (\(ContractOperand opN _) -> freeVarsNodeM opN) (csOperands spec)
-        NKernelPrim _ _ args -> freeVarsHNodesM args
+        NKernelPrim _ call _ -> freeVarsHNodesM (kcArgs call)
         NAnnotate _ _ inner -> freeVarsNodeM inner
       modify' (\st -> st {ssNodeFVCache = Map.insert dig res (ssNodeFVCache st)})
       pure res
@@ -503,7 +523,7 @@ freeVarsNodeM node = do
     delIx v (fi, fs) = (IS.delete v fi, fs)
     delSc v (fi, fs) = (fi, IS.delete v fs)
 
-freeVarsHNodesM :: HNodeArgs shs b -> State SubstSt (IS.IntSet, IS.IntSet)
+freeVarsHNodesM :: HNodeArgs specs -> State SubstSt (IS.IntSet, IS.IntSet)
 freeVarsHNodesM HNNil = pure (IS.empty, IS.empty)
 freeVarsHNodesM (HNCons n rest) = do
   (i1, s1) <- freeVarsNodeM n
@@ -667,6 +687,9 @@ substIxVarM freeIx freeSc mTarget0 repl ixRen0 scRen0 = go mTarget0 ixRen0 scRen
         body' <- go mTarget ixRen scRen' body
         pure (mkLet v' rhs' body')
       ECast _ x -> mkCast <$> go mTarget ixRen scRen x
+      ERealPart _ x -> mkRealPart <$> go mTarget ixRen scRen x
+      EImagPart _ x -> mkImagPart <$> go mTarget ixRen scRen x
+      EMkComplex _ r i -> mkMkComplex <$> go mTarget ixRen scRen r <*> go mTarget ixRen scRen i
       EIndex _ node ix -> mkIndex <$> goNode mTarget ixRen scRen node <*> goIx mTarget ixRen scRen ix
       EReduce _ m s v body ->
         if mTarget == Just v && IM.null ixRen && IM.null scRen
@@ -753,10 +776,10 @@ substIxVarM freeIx freeSc mTarget0 repl ixRen0 scRen0 = go mTarget0 ixRen0 scRen
       NContract _ sr spec -> do
         ops' <- mapM (\(ContractOperand opN ls) -> (`ContractOperand` ls) <$> goNode mTarget ixRen scRen opN) (csOperands spec)
         pure (mkContract sr (spec {csOperands = ops'}))
-      NKernelPrim _ spec args -> mkKernelPrimNode spec <$> goHNodes mTarget ixRen scRen args
+      NKernelPrim _ call idx -> (\args' -> mkKernelPrimOut (mkKernelCall (kcSpec call) args') idx) <$> goHNodes mTarget ixRen scRen (kcArgs call)
       NAnnotate _ attrs inner -> mkAnnotateNode attrs <$> goNode mTarget ixRen scRen inner
 
-    goHNodes :: (TensorScalar b) => Maybe Int -> IM.IntMap Int -> IM.IntMap Int -> HNodeArgs shs b -> State SubstSt (HNodeArgs shs b)
+    goHNodes :: Maybe Int -> IM.IntMap Int -> IM.IntMap Int -> HNodeArgs specs -> State SubstSt (HNodeArgs specs)
     goHNodes _ _ _ HNNil = pure HNNil
     goHNodes mTarget ixRen scRen (HNCons n rest) =
       HNCons <$> goNode mTarget ixRen scRen n <*> goHNodes mTarget ixRen scRen rest

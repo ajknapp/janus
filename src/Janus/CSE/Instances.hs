@@ -34,6 +34,7 @@ where
 import Control.Monad.Reader (MonadReader (..))
 import qualified Data.ByteString as BS
 import Data.Coerce (Coercible)
+import Data.Complex (Complex)
 import Data.Functor.Identity (Identity (..))
 import Data.Int (Int32, Int64, Int8)
 import qualified Data.Kind as K
@@ -409,9 +410,10 @@ instance (ExpIntegral e a, CSETyped e a) => ExpIntegral (CSEExp e) a where
   quotient = binOpTyped "ExpIntegral.quotient" [] True quotient
   remainder = binOpTyped "ExpIntegral.remainder" [] True remainder
 
-instance (ExpComplex e a, CSETyped e a) => ExpComplex (CSEExp e) a where
+instance (ExpComplex e a, CSETyped e a, CSETyped e (Complex a)) => ExpComplex (CSEExp e) a where
   rePart = unOpTyped "ExpComplex.rePart" [] False rePart
   imPart = unOpTyped "ExpComplex.imPart" [] False imPart
+  mkComplex = binOpTyped "ExpComplex.mkComplex" [] False mkComplex
 
 instance (ExpMurmurHash e (e a)) => ExpMurmurHash (CSEExp e) (CSEExp e a) where
   murmurHashWithSalt salt x =

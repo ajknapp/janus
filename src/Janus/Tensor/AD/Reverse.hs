@@ -84,6 +84,7 @@ import Control.Monad.ST (ST, runST)
 import Control.Monad.State.Strict (State, execState, gets, modify', runState)
 import Control.Monad.Trans.Class (MonadTrans (..))
 import Control.Monad.Trans.Cont (ContT (..), evalContT)
+import Data.Complex (Complex)
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Int (Int64)
 import qualified Data.IntMap.Strict as IM
@@ -123,11 +124,13 @@ import Janus.Tensor.AD.Types
     CustomKernelADRule (..),
     CustomScalarADRule (..),
     RawNodeDyn (..),
-    SomeRawNodeBox (..),
+    SomeRawNodeAny (..),
     addRawExpr,
     addRawNode,
     binOpDeriv1,
+    binOpDeriv1Diff,
     checkpointAttrKey,
+    conjRawExpr,
     defaultADConfig,
     isZeroRawExpr,
     isZeroRawNode,
@@ -142,6 +145,9 @@ import Janus.Tensor.AD.Types
     scalarUnOp1,
     subRawExpr,
     unOpDeriv1,
+    unOpDeriv1Diff,
+    withDiffScalar,
+    withFloatScalar,
     withIxSet,
     zeroRawExpr,
     zeroRawNode,
@@ -160,7 +166,7 @@ import Janus.Tensor.Algebra
   )
 import Janus.Tensor.Compile.CSE (cseRawNode)
 import Janus.Tensor.Compile.ILP (SomeRawNode (..))
-import Janus.Tensor.Custom (KernelPrimSpec (..), ScalarPrimSpec (..))
+import Janus.Tensor.Custom (HShapes (..), KernelPrimSpec (..), ScalarPrimSpec (..))
 import Janus.Tensor.DSL
   ( IxExpr (IxPair, IxUnit),
     forIx,
@@ -182,26 +188,32 @@ import Janus.Tensor.IR
     HExprArgs (..),
     HNodeArgs (..),
     IxExpr (..),
+    KernelCall (..),
     RawExpr (..),
     RawNode (..),
     STProgram (..),
     STStmt (..),
     ScalarBinOp (..),
     ScalarCmpOp (..),
+    ScalarUnOp (..),
     Tab (..),
     buildNode,
     ixExprShape,
+    kernelAllOutDigests,
     mapExpr2,
     materialize,
     mkBinOp,
     mkCmp,
+    mkMkComplex,
     mkFor,
     mkIf,
+    mkImagPart,
     mkIndex,
     mkLet,
     mkLit,
     mkOrd,
     mkReadMTab,
+    mkRealPart,
     mkReduce,
     mkReindex,
     mkRunAccum,
@@ -210,7 +222,6 @@ import Janus.Tensor.IR
     mkSelect,
     mkShapeSize,
     mkUnOp,
-    ScalarUnOp (..),
     rawNodeDigest,
     rawNodeShape,
     unExpr,
@@ -289,43 +300,39 @@ resetRev = resetRevT . unRevM
 -- 2. Staged Whole-Tensor IR Reverse Mode (`vjpNodeWith`, Pure `ST` + `ContT`)
 --------------------------------------------------------------------------------
 
-data SomeTopoNode a where
-  SomeTopoNode :: !(SIx i) -> !(RawNode i a) -> SomeTopoNode a
+data SomeTopoNodeAny where
+  SomeTopoNodeAny :: (TensorScalar b) => !(SIx i) -> !(RawNode i b) -> SomeTopoNodeAny
 
-data SomeAdjRef s a where
-  SomeAdjRef :: !(SIx i) -> !(STRef s (Maybe (RawNode i a))) -> SomeAdjRef s a
+data SomeAdjRefAny s where
+  SomeAdjRefAny :: (TensorScalar b) => !(SIx i) -> !(STRef s (Maybe (RawNode i b))) -> SomeAdjRefAny s
 
--- | Collect reachable 'RawNode's in topological order (parents before children),
--- stopping at 'CheckpointRegion' boundaries so interior activations are not
--- retained in the outer scope and are instead rematerialized during backprop.
+-- | Collect reachable 'RawNode's across all scalar types in topological order
+-- (parents before children), stopping at 'CheckpointRegion' boundaries so
+-- interior activations are not retained in the outer scope and are instead
+-- rematerialized during backprop.
 collectTopoNodes ::
   forall a i.
   (TensorScalar a) =>
   RawNode i a ->
-  [SomeTopoNode a]
+  [SomeTopoNodeAny]
 collectTopoNodes root =
   reverse (snd (execState (visitNode root) (Set.empty, [])))
   where
-    visitNode :: forall j b. (TensorScalar b) => RawNode j b -> State (Set.Set Digest, [SomeTopoNode a]) ()
+    visitNode :: forall j b. (TensorScalar b) => RawNode j b -> State (Set.Set Digest, [SomeTopoNodeAny]) ()
     visitNode n = do
       let d = rawNodeDigest n
       seen <- gets (Set.member d . fst)
       when (not seen) $ do
         modify' (\(s, acc) -> (Set.insert d s, acc))
-        case eqT @a @b of
-          Just Refl -> do
-            case isCheckpointNode n of
-              Just CheckpointRegion ->
-                -- Checkpoint boundary: visit only the external boundary inputs
-                -- of the inner subgraph, NOT its internal intermediate nodes!
-                case n of
-                  NAnnotate _ _ inner -> mapM_ (\(SomeTopoNode _ dep) -> visitNode dep) (collectBoundaryDeps inner)
-                  _ -> pure ()
-              _ -> visitChildren n
-            modify' (\(s, acc) -> (s, SomeTopoNode (rawNodeShape n) n : acc))
-          Nothing -> pure ()
+        case isCheckpointNode n of
+          Just CheckpointRegion ->
+            case n of
+              NAnnotate _ _ inner -> mapM_ (\(SomeTopoNodeAny _ dep) -> visitNode dep) (collectBoundaryDeps inner)
+              _ -> pure ()
+          _ -> visitChildren n
+        modify' (\(s, acc) -> (s, SomeTopoNodeAny (rawNodeShape n) n : acc))
 
-    visitChildren :: forall j. RawNode j a -> State (Set.Set Digest, [SomeTopoNode a]) ()
+    visitChildren :: forall j b. (TensorScalar b) => RawNode j b -> State (Set.Set Digest, [SomeTopoNodeAny]) ()
     visitChildren = \case
       NInput {} -> pure ()
       NFor _ _ _ body -> visitExpr body
@@ -336,14 +343,14 @@ collectTopoNodes root =
       NScan _ _ initE xs _ _ stepE -> visitExpr initE >> visitNode xs >> visitExpr stepE
       NAssocScan _ _ _ xs -> visitNode xs
       NContract _ _ spec -> mapM_ (\(ContractOperand opN _) -> visitNode opN) (csOperands spec)
-      NKernelPrim _ _ args -> visitHNodes args
+      NKernelPrim _ call _ -> visitHNodes (kcArgs call)
       NAnnotate _ _ inner -> visitNode inner
 
-    visitHNodes :: HNodeArgs shs a -> State (Set.Set Digest, [SomeTopoNode a]) ()
+    visitHNodes :: HNodeArgs specs -> State (Set.Set Digest, [SomeTopoNodeAny]) ()
     visitHNodes HNNil = pure ()
     visitHNodes (HNCons n rest) = visitNode n >> visitHNodes rest
 
-    visitIx :: IxExpr k -> State (Set.Set Digest, [SomeTopoNode a]) ()
+    visitIx :: IxExpr k -> State (Set.Set Digest, [SomeTopoNodeAny]) ()
     visitIx = \case
       RIxPair x y -> visitIx x >> visitIx y
       RIxFst p -> visitIx p
@@ -357,10 +364,13 @@ collectTopoNodes root =
       RIxFromOrd _ e -> visitExpr e
       _ -> pure ()
 
-    visitExpr :: forall b. RawExpr b -> State (Set.Set Digest, [SomeTopoNode a]) ()
+    visitExpr :: forall b. RawExpr b -> State (Set.Set Digest, [SomeTopoNodeAny]) ()
     visitExpr = \case
       EOrd _ ix -> visitIx ix
       EUnOp _ _ x -> visitExpr x
+      ERealPart _ x -> visitExpr x
+      EImagPart _ x -> visitExpr x
+      EMkComplex _ re im -> visitExpr re >> visitExpr im
       EBinOp _ _ x y -> visitExpr x >> visitExpr y
       ECmp _ _ x y -> visitExpr x >> visitExpr y
       ESelect _ c t f -> visitExpr c >> visitExpr t >> visitExpr f
@@ -376,17 +386,17 @@ collectTopoNodes root =
       EGuardedAffine _ _ ix _ body -> visitIx ix >> visitExpr body
       _ -> pure ()
 
-    visitHExprs :: HExprArgs ts -> State (Set.Set Digest, [SomeTopoNode a]) ()
+    visitHExprs :: HExprArgs ts -> State (Set.Set Digest, [SomeTopoNodeAny]) ()
     visitHExprs HANil = pure ()
     visitHExprs (HACons e rest) = visitExpr e >> visitHExprs rest
 
-    visitAcc :: AccumStmt k b -> State (Set.Set Digest, [SomeTopoNode a]) ()
+    visitAcc :: AccumStmt k b -> State (Set.Set Digest, [SomeTopoNodeAny]) ()
     visitAcc = \case
       AccumWrite ix e -> visitIx ix >> visitExpr e
       AccumParFor _ _ body -> mapM_ visitAcc body
       AccumWhen c body -> visitExpr c >> mapM_ visitAcc body
 
-    visitST :: STStmt -> State (Set.Set Digest, [SomeTopoNode a]) ()
+    visitST :: STStmt -> State (Set.Set Digest, [SomeTopoNodeAny]) ()
     visitST = \case
       STNewRef _ e -> visitExpr e
       STWriteRef _ e -> visitExpr e
@@ -401,16 +411,18 @@ collectBoundaryDeps ::
   forall a i.
   (TensorScalar a) =>
   RawNode i a ->
-  [SomeTopoNode a]
+  [SomeTopoNodeAny]
 collectBoundaryDeps root =
-  [ tn | tn@(SomeTopoNode _ (NInput {})) <- collectTopoNodes root ]
+  [ tn | tn@(SomeTopoNodeAny _ (NInput {})) <- collectTopoNodes root ]
 
 -- | Core pure-'ST' reverse-mode AD over a 'RawNode' DAG using Wang et al.'s
--- 'shiftRev' / 'resetRev' delimited continuation callbacks.
+-- 'shiftRev' / 'resetRev' delimited continuation callbacks. Supports mixed
+-- real\/complex subgraphs (Wirtinger convention) and multi-output 'NKernelPrim'
+-- calls (firing 'ckadVJP' once after all output cotangents accumulate).
 -- Returns @(primalRoot, Map inputName cotangentNode)@.
 vjpNodeWith ::
   forall i a.
-  (TensorScalar a, Floating a, Ord a, Show a) =>
+  (TensorScalar a, Floating a, Show a) =>
   ADConfig ->
   RawNode i a ->
   RawNode i a ->
@@ -421,56 +433,116 @@ vjpNodeWith cfg root0 cotRoot =
    in (root, grads)
   where
     root = cseRawNode root0
-    runRevST :: forall s. [SomeTopoNode a] -> ST s (Map.Map Text.Text (RawNodeDyn a))
+    runRevST :: forall s. [SomeTopoNodeAny] -> ST s (Map.Map Text.Text (RawNodeDyn a))
     runRevST topo = do
       -- Allocate one STRef adjoint accumulator per node in topological order
       adjMap <-
         fmap Map.fromList $
           mapM
-            ( \(SomeTopoNode (sh :: SIx shK) n) -> do
-                r <- newSTRef (Nothing :: Maybe (RawNode shK a))
-                pure (rawNodeDigest n, SomeAdjRef sh r)
+            ( \(SomeTopoNodeAny (sh :: SIx shK) (n :: RawNode shK b)) -> do
+                r <- newSTRef (Nothing :: Maybe (RawNode shK b))
+                pure (rawNodeDigest n, SomeAdjRefAny sh r)
             )
             topo
-      let addAdj :: forall j. RawNode j a -> RawNode j a -> ST s ()
+      -- For each multi-output KernelCall, find the earliest index in topo
+      -- (the LAST one visited during the reverse walk) so ckadVJP fires ONCE
+      -- after all downstream consumers of every output have accumulated!
+      let earliestKernelIdx :: Map.Map Digest Int
+          earliestKernelIdx =
+            foldl'
+              ( \acc (idx, SomeTopoNodeAny _ n) ->
+                  case n of
+                    NKernelPrim _ call _ ->
+                      Map.insertWith min (kcDigest call) idx acc
+                    _ -> acc
+              )
+              Map.empty
+              (zip [0 :: Int ..] topo)
+
+      let addAdj :: forall j b. (TensorScalar b) => RawNode j b -> RawNode j b -> ST s ()
           addAdj target contrib
             | isZeroRawNode contrib = pure ()
             | otherwise =
-                case Map.lookup (rawNodeDigest target) adjMap of
-                  Just (SomeAdjRef sh' r)
-                    | Just Refl <- eqSIx (rawNodeShape target) sh' ->
-                        modifySTRef' r $ \case
-                          Nothing -> Just contrib
-                          Just prev -> Just (addRawNode prev contrib)
-                  _ -> pure ()
+                withDiffScalar @b (pure ()) $
+                  case Map.lookup (rawNodeDigest target) adjMap of
+                    Just (SomeAdjRefAny sh' (r :: STRef s (Maybe (RawNode j' b'))))
+                      | Just Refl <- eqT @b @b', Just Refl <- eqSIx (rawNodeShape target) sh' ->
+                          modifySTRef' r $ \case
+                            Nothing -> Just contrib
+                            Just prev -> Just (addRawNode prev contrib)
+                    _ -> pure ()
 
-          readAdj :: forall j. RawNode j a -> ST s (Maybe (RawNode j a))
+          readAdj :: forall j b. (TensorScalar b) => RawNode j b -> ST s (Maybe (RawNode j b))
           readAdj target =
             case Map.lookup (rawNodeDigest target) adjMap of
-              Just (SomeAdjRef sh' r)
-                | Just Refl <- eqSIx (rawNodeShape target) sh' -> readSTRef r
+              Just (SomeAdjRefAny sh' (r :: STRef s (Maybe (RawNode j' b'))))
+                | Just Refl <- eqT @b @b', Just Refl <- eqSIx (rawNodeShape target) sh' -> readSTRef r
               _ -> pure Nothing
+
+          readKernelOutCots ::
+            forall outSpecs.
+            HShapes outSpecs ->
+            [Digest] ->
+            ST s (Bool, [SomeRawNodeAny])
+          readKernelOutCots HSNil _ = pure (False, [])
+          readKernelOutCots h@(HSCons {}) ds = readKernelOutCotsCons h ds
+
+          readKernelOutCotsCons ::
+            forall osh ob rs.
+            (TensorScalar ob) =>
+            HShapes ('(osh, ob) ': rs) ->
+            [Digest] ->
+            ST s (Bool, [SomeRawNodeAny])
+          readKernelOutCotsCons (HSCons sh rest) (d : ds) = do
+            (anyRest, restCots) <- readKernelOutCots rest ds
+            mFound <- case Map.lookup d adjMap of
+              Just (SomeAdjRefAny sh' (r :: STRef s (Maybe (RawNode osh' ob'))))
+                | Just Refl <- eqT @ob @ob', Just Refl <- eqSIx sh sh' -> do
+                    mv <- readSTRef r
+                    pure (fmap (SomeRawNodeAny sh') mv)
+              _ -> pure Nothing
+            case mFound of
+              Just box -> pure (True, box : restCots)
+              Nothing -> pure (anyRest, SomeRawNodeAny sh (zeroRawNode sh :: RawNode osh ob) : restCots)
+          readKernelOutCotsCons (HSCons sh rest) [] = do
+            (anyRest, restCots) <- readKernelOutCots rest []
+            pure (anyRest, SomeRawNodeAny sh (zeroRawNode sh :: RawNode osh ob) : restCots)
 
           -- Wang et al. (1803.10228) shift/reset walk over topological order:
           -- pushing each node's pullback as a delimited continuation callback!
           walk [] = liftSTRev (addAdj root cotRoot)
-          walk (SomeTopoNode _ n : rest) = do
+          walk ((idx, SomeTopoNodeAny _ (n :: RawNode shK b)) : rest) = do
             shiftRev $ \k -> do
               k ()
-              mCot <- readAdj n
-              case mCot of
-                Nothing -> pure ()
-                Just cot -> backpropNode cfg addAdj n cot
+              case n of
+                NKernelPrim _ call _ ->
+                  when (Map.lookup (kcDigest call) earliestKernelIdx == Just idx) $ do
+                    let spec = kcSpec call
+                    (hasAny, outCots) <- readKernelOutCots (kpOutShapes spec) (kernelAllOutDigests call)
+                    when hasAny $
+                      case lookupPrimAttr kernelADRuleKey (kpAttrs spec) of
+                        Just rule -> do
+                          let pBoxes = hNodeArgsToAny (kcArgs call)
+                              barBoxes = ckadVJP rule pBoxes outCots
+                          addHNodeAny addAdj (kcArgs call) barBoxes
+                        Nothing ->
+                          error ("vjpNode: KernelPrimSpec " <> Text.unpack (kpName spec) <> " has no ad_kernel_rule in PrimAttrMap")
+                _ ->
+                  withDiffScalar @b (pure ()) $ do
+                    mCot <- readAdj n
+                    case mCot of
+                      Nothing -> pure ()
+                      Just cot -> backpropNode cfg addAdj n cot
             walk rest
 
-      resetRev (walk topo)
+      resetRev (walk (zip [0 :: Int ..] topo))
 
-      -- Extract accumulated input gradients
+      -- Extract accumulated input gradients matching output scalar type `a`
       fmap Map.fromList $
         fmap concat $
           mapM
-            ( \(SomeTopoNode sh n) -> case n of
-                NInput _ nm _ -> do
+            ( \(SomeTopoNodeAny sh (n :: RawNode shK b)) -> case (n, eqT @a @b) of
+                (NInput _ nm _, Just Refl) -> do
                   mG <- readAdj n
                   let g = maybe (zeroRawNode sh) id mG
                   pure [(nm, RawNodeDyn sh g)]
@@ -481,9 +553,9 @@ vjpNodeWith cfg root0 cotRoot =
 -- | Backpropagate a node's accumulated cotangent into its direct parents.
 backpropNode ::
   forall i a s.
-  (TensorScalar a, Floating a, Ord a, Show a) =>
+  (TensorScalar a, Floating a, Show a, TensorCommMonoid AddOp a, TensorCommMonoid MulOp a) =>
   ADConfig ->
-  (forall j. RawNode j a -> RawNode j a -> ST s ()) ->
+  (forall j b. (TensorScalar b) => RawNode j b -> RawNode j b -> ST s ()) ->
   RawNode i a ->
   RawNode i a ->
   ST s ()
@@ -497,14 +569,18 @@ backpropNode cfg addAdj node cot = case node of
   NScatter _ cm si sj v dstIx valE -> do
     let w = vjpScatterWeightsIR cm si sj v dstIx valE node
         cotAtDst = mkIndex cot dstIx
-        scCot = mulRawExpr cotAtDst w
+        scCot = mulRawExpr cotAtDst (conjRawExpr w)
     backpropExpr addAdj [(SomeSIx sj, v)] [] valE scCot
   NRunAccum _ cm sh (AccumProgram stms) ->
     backpropRunAccum addAdj cm sh stms node cot
   NRunST _ sh prog ->
-    backpropRunST cfg addAdj sh prog cot
+    withFloatScalar @a
+      (pure ())
+      (backpropRunST cfg addAdj sh prog cot)
   NScan _ sh initE xs cVar xVar stepE ->
-    backpropScan cfg Nothing addAdj sh initE xs cVar xVar stepE node cot
+    withFloatScalar @a
+      (pure ())
+      (backpropScan cfg Nothing addAdj sh initE xs cVar xVar stepE node cot)
   NAssocScan _ mon sh xs ->
     addAdj xs (vjpAssocScanIR mon sh xs node cot)
   NContract _ sr spec -> do
@@ -513,24 +589,17 @@ backpropNode cfg addAdj node cot = case node of
       case eqSIx (rawNodeShape opN) (rawNodeShape barN) of
         Just Refl -> addAdj opN barN
         Nothing -> pure ()
-  NKernelPrim _ spec args ->
-    case lookupPrimAttr kernelADRuleKey (kpAttrs spec) of
-      Just rule -> do
-        let pBoxes = hNodeArgsToBoxes args
-            barBoxes = withIxSet (kpOutShape spec) (ckadVJP rule pBoxes cot)
-        addHNodeBoxes addAdj args barBoxes
-      Nothing ->
-        error ("vjpNode: KernelPrimSpec " <> Text.unpack (kpName spec) <> " has no ad_kernel_rule in PrimAttrMap")
+  NKernelPrim {} ->
+    -- Handled collectively once per KernelCall in runRevST!
+    pure ()
   NAnnotate _ attrs inner ->
     case lookupPrimAttr checkpointAttrKey attrs of
       Just CheckpointRegion -> do
-        -- Explicit checkpoint rematerialization: re-run nested reverse AD on
-        -- the inner subgraph locally and scatter cotangents to boundary deps!
         let boundaryDeps = collectBoundaryDeps inner
             (_, localGrads) = vjpNodeWith cfg inner cot
-        forM_ boundaryDeps $ \(SomeTopoNode bSh depN) ->
-          case depN of
-            NInput _ nm _ ->
+        forM_ boundaryDeps $ \(SomeTopoNodeAny bSh (depN :: RawNode dSh db)) ->
+          case (depN, eqT @a @db) of
+            (NInput _ nm _, Just Refl) ->
               case Map.lookup nm localGrads of
                 Just (RawNodeDyn sh' gN)
                   | Just Refl <- eqSIx bSh sh' -> addAdj depN gN
@@ -539,27 +608,29 @@ backpropNode cfg addAdj node cot = case node of
       Just (CheckpointScan stride) ->
         case inner of
           NScan _ sh initE xs cVar xVar stepE ->
-            backpropScan cfg (Just stride) addAdj sh initE xs cVar xVar stepE inner cot
+            withFloatScalar @a
+              (addAdj inner cot)
+              (backpropScan cfg (Just stride) addAdj sh initE xs cVar xVar stepE inner cot)
           _ -> addAdj inner cot
       Nothing ->
         addAdj inner cot
 
-hNodeArgsToBoxes :: HNodeArgs shs a -> [SomeRawNodeBox a]
-hNodeArgsToBoxes HNNil = []
-hNodeArgsToBoxes (HNCons n rest) = SomeRawNodeBox n : hNodeArgsToBoxes rest
+hNodeArgsToAny :: HNodeArgs specs -> [SomeRawNodeAny]
+hNodeArgsToAny HNNil = []
+hNodeArgsToAny (HNCons n rest) = SomeRawNodeAny (rawNodeShape n) n : hNodeArgsToAny rest
 
-addHNodeBoxes ::
-  (forall j. RawNode j a -> RawNode j a -> ST s ()) ->
-  HNodeArgs shs a ->
-  [SomeRawNodeBox a] ->
+addHNodeAny ::
+  (forall j b. (TensorScalar b) => RawNode j b -> RawNode j b -> ST s ()) ->
+  HNodeArgs specs ->
+  [SomeRawNodeAny] ->
   ST s ()
-addHNodeBoxes _ HNNil _ = pure ()
-addHNodeBoxes _ _ [] = pure ()
-addHNodeBoxes addAdj (HNCons n rest) (SomeRawNodeBox bN : bs) = do
-  case eqSIx (rawNodeShape n) (rawNodeShape bN) of
-    Just Refl -> addAdj n bN
-    Nothing -> pure ()
-  addHNodeBoxes addAdj rest bs
+addHNodeAny _ HNNil _ = pure ()
+addHNodeAny _ _ [] = pure ()
+addHNodeAny addAdj (HNCons (n :: RawNode j a) rest) (SomeRawNodeAny _ (bN :: RawNode j' b) : bs) = do
+  case (eqT @a @b, eqSIx (rawNodeShape n) (rawNodeShape bN)) of
+    (Just Refl, Just Refl) -> addAdj n bN
+    _ -> pure ()
+  addHNodeAny addAdj rest bs
 
 --------------------------------------------------------------------------------
 -- 2A. Reindex Pullbacks (`IxIso`, `IxPrism`, `IxAffine`)
@@ -567,7 +638,7 @@ addHNodeBoxes addAdj (HNCons n rest) (SomeRawNodeBox bN : bs) = do
 
 backpropReindex ::
   forall i j a.
-  (TensorScalar a, Floating a, Ord a, Show a) =>
+  (TensorScalar a, Floating a, Show a) =>
   IxMorph i j ->
   RawNode i a ->
   RawNode j a
@@ -653,12 +724,7 @@ withAddComm ::
   r ->
   ((TensorCommMonoid AddOp a, TensorCommMonoid MulOp a) => r) ->
   r
-withAddComm fb k =
-  case eqT @a @Double of
-    Just Refl -> k
-    Nothing -> case eqT @a @Float of
-      Just Refl -> k
-      Nothing -> fb
+withAddComm fb k = withDiffScalar @a fb k
 
 someMonoidAdd :: forall a. (TensorCommMonoid AddOp a) => SomeMonoid a
 someMonoidAdd = someMonoid @AddOp @a
@@ -670,14 +736,17 @@ someMonoidAdd = someMonoid @AddOp @a
 data SomeRawExpr where
   SomeRawExpr :: (TensorScalar b) => !(RawExpr b) -> SomeRawExpr
 
+data SomeExprRef s where
+  SomeExprRef :: (TensorScalar b) => !(STRef s (RawExpr b)) -> SomeExprRef s
+
 -- | Backpropagate a scalar cotangent @cotE@ through a 'RawExpr' inside an
 -- enclosing list of parallel loop binders @loops = [(sh, varId)]@ and guard
 -- conditions @conds@, emitting cotangent updates into every indexed parent
--- 'RawNode'.
+-- 'RawNode' (supporting mixed real\/complex Wirtinger pullbacks).
 backpropExpr ::
   forall a s.
-  (TensorScalar a, Floating a, Ord a, Show a) =>
-  (forall j. RawNode j a -> RawNode j a -> ST s ()) ->
+  (TensorScalar a, Floating a, Show a) =>
+  (forall j b. (TensorScalar b) => RawNode j b -> RawNode j b -> ST s ()) ->
   [(SomeSIx, Int)] ->
   [RawExpr Bool] ->
   RawExpr a ->
@@ -708,46 +777,64 @@ backpropExpr addAdj loops conds rootExpr cotRoot
       other -> other
 
     go ::
+      forall b.
+      (TensorScalar b, Floating b, Show b) =>
       [(SomeSIx, Int)] ->
       [RawExpr Bool] ->
       [(Int, SomeRawExpr)] ->
-      IM.IntMap (Int, Int, STRef s (RawExpr a)) ->
-      RawExpr a ->
-      RawExpr a ->
+      IM.IntMap (Int, Int, SomeExprRef s) ->
+      RawExpr b ->
+      RawExpr b ->
       ST s ()
     go _ _ _ _ _ c | isZeroRawExpr c = pure ()
     go curLoops curConds curLets letCots expr c = case expr of
       ELit {} -> pure ()
       EScalarVar _ vid _ ->
         case IM.lookup vid letCots of
-          Just (nLoops, nConds, cotRef) ->
-            let extraLoops = drop nLoops curLoops
-                extraConds = take (length curConds - nConds) curConds
-                innerLets = case dropWhile ((/= vid) . fst) curLets of
-                  (_ : rest) -> rest
-                  [] -> []
-                cLet = wrapLets innerLets c
-                cCond = foldl' (\acc cond -> mkIf (wrapLets innerLets cond) acc zeroRawExpr) cLet extraConds
-                cRed =
-                  withAddComm @a cCond $
-                    foldr (\(SomeSIx rSh, rVar) acc -> mkReduce (someMonoidAdd @a) rSh rVar acc) cCond extraLoops
-             in modifySTRef' cotRef (`addRawExpr` cRed)
-          Nothing -> pure ()
+          Just (nLoops, nConds, SomeExprRef (cotRef :: STRef s (RawExpr b')))
+            | Just Refl <- eqT @b @b' ->
+                let extraLoops = drop nLoops curLoops
+                    extraConds = take (length curConds - nConds) curConds
+                    innerLets = case dropWhile ((/= vid) . fst) curLets of
+                      (_ : rest) -> rest
+                      [] -> []
+                    cLet = wrapLets innerLets c
+                    cCond = foldl' (\acc cond -> mkIf (wrapLets innerLets cond) acc zeroRawExpr) cLet extraConds
+                    cRed =
+                      withAddComm @b cCond $
+                        foldr (\(SomeSIx rSh, rVar) acc -> mkReduce (someMonoidAdd @b) rSh rVar acc) cCond extraLoops
+                 in modifySTRef' cotRef (`addRawExpr` cRed)
+          _ -> pure ()
       EOrd {} -> pure ()
       EShapeSize {} -> pure ()
       EUnOp _ op x ->
-        let fp = unExpr (unOpDeriv1 op (rawExprToExpr x)) (1 + max lvlBase (maxVarInExpr x))
-         in go curLoops curConds curLets letCots x (mulRawExpr c fp)
+        case op of
+          UConj -> go curLoops curConds curLets letCots x (mkUnOp UConj c)
+          _ ->
+            let fp = unExpr (unOpDeriv1Diff op (rawExprToExpr x)) (1 + max lvlBase (maxVarInExpr x))
+             in go curLoops curConds curLets letCots x (mulRawExpr c (conjRawExpr fp))
+      ERealPart _ (z :: RawExpr (Complex b)) ->
+        withDiffScalar @(Complex b) (pure ()) $
+          go curLoops curConds curLets letCots z (mkMkComplex c zeroRawExpr)
+      EImagPart _ (z :: RawExpr (Complex b)) ->
+        withDiffScalar @(Complex b) (pure ()) $
+          go curLoops curConds curLets letCots z (mkMkComplex zeroRawExpr c)
+      EMkComplex _ (re :: RawExpr r) im ->
+        withDiffScalar @r (pure ()) $ do
+          go curLoops curConds curLets letCots re (mkRealPart c)
+          go curLoops curConds curLets letCots im (mkImagPart c)
       EBinOp _ op x y -> case op of
         BAdd -> go curLoops curConds curLets letCots x c >> go curLoops curConds curLets letCots y c
         BSub -> go curLoops curConds curLets letCots x c >> go curLoops curConds curLets letCots y (subRawExpr zeroRawExpr c)
-        BMul -> go curLoops curConds curLets letCots x (mulRawExpr c y) >> go curLoops curConds curLets letCots y (mulRawExpr c x)
+        BMul ->
+          go curLoops curConds curLets letCots x (mulRawExpr c (conjRawExpr y))
+            >> go curLoops curConds curLets letCots y (mulRawExpr c (conjRawExpr x))
         _ ->
           let lvl = 1 + maximum [lvlBase, maxVarInExpr x, maxVarInExpr y]
-              (fxE, fyE) = binOpDeriv1 op (rawExprToExpr x) (rawExprToExpr y)
+              (fxE, fyE) = binOpDeriv1Diff op (rawExprToExpr x) (rawExprToExpr y)
            in do
-                go curLoops curConds curLets letCots x (mulRawExpr c (unExpr fxE lvl))
-                go curLoops curConds curLets letCots y (mulRawExpr c (unExpr fyE lvl))
+                go curLoops curConds curLets letCots x (mulRawExpr c (conjRawExpr (unExpr fxE lvl)))
+                go curLoops curConds curLets letCots y (mulRawExpr c (conjRawExpr (unExpr fyE lvl)))
       ECmp {} -> pure ()
       ESelect _ cond t f -> do
         go curLoops (cond : curConds) curLets letCots t (mkSelect cond c zeroRawExpr)
@@ -756,17 +843,17 @@ backpropExpr addAdj loops conds rootExpr cotRoot
       EIf _ cond t f -> do
         go curLoops (cond : curConds) curLets letCots t c
         go curLoops (mkUnOp UNot cond : curConds) curLets letCots f c
-      ELet _ vid (rhs :: RawExpr b) body ->
+      ELet _ vid (rhs :: RawExpr c) body ->
         let curLets' = curLets <> [(vid, SomeRawExpr rhs)]
-         in case eqT @a @b of
-              Just Refl -> do
-                vCotRef <- newSTRef zeroRawExpr
-                let letCots' = IM.insert vid (length curLoops, length curConds, vCotRef) letCots
-                go curLoops curConds curLets' letCots' body c
-                vCot <- readSTRef vCotRef
-                go curLoops curConds curLets letCots rhs (mkLet vid rhs vCot)
-              Nothing ->
-                go curLoops curConds curLets' letCots body c
+         in withDiffScalar @c
+              (go curLoops curConds curLets' letCots body c)
+              ( do
+                  vCotRef <- newSTRef (zeroRawExpr :: RawExpr c)
+                  let letCots' = IM.insert vid (length curLoops, length curConds, SomeExprRef vCotRef) letCots
+                  go curLoops curConds curLets' letCots' body c
+                  vCot <- readSTRef vCotRef
+                  go curLoops curConds curLets letCots rhs (mkLet vid rhs vCot)
+              )
       ECast {} -> pure ()
       EIndex _ parentNode ix ->
         addAdj
@@ -776,25 +863,28 @@ backpropExpr addAdj loops conds rootExpr cotRoot
         let lvl = 1 + maximum [lvlBase, rVar, maxVarInExpr rBody]
             fFn ix = rawExprToExpr (substIxVarExpr rVar ix rBody)
             w = unExpr (vjpReduceWeightIR mon rSh fFn (rawExprToExpr expr) (RIxVar rVar rSh)) lvl
-         in go (curLoops <> [(SomeSIx rSh, rVar)]) curConds curLets letCots rBody (mulRawExpr c w)
+         in go (curLoops <> [(SomeSIx rSh, rVar)]) curConds curLets letCots rBody (mulRawExpr c (conjRawExpr w))
       EScalarPrim _ spec args ->
         case lookupPrimAttr scalarADRuleKey (spAttrs spec) of
           Just rule ->
-            let (pEs, matchArgs) = extractSameScalarArgs args
-                cots = csadVJP rule pEs (rawExprToExpr c)
-                lvl = 1 + max lvlBase (maxVarInExpr expr)
-             in forM_ (zip matchArgs cots) $ \(argExpr, argCot) ->
-                  go curLoops curConds curLets letCots argExpr (unExpr argCot lvl)
+            withFloatScalar @b
+              (error ("vjpExpr: ScalarPrimSpec " <> Text.unpack (spName spec) <> " not supported on complex scalar"))
+              ( let (pEs, matchArgs) = extractSameScalarArgs args
+                    cots = csadVJP rule pEs (rawExprToExpr c)
+                    lvl = 1 + max lvlBase (maxVarInExpr expr)
+                 in forM_ (zip matchArgs cots) $ \(argExpr, argCot) ->
+                      go curLoops curConds curLets letCots argExpr (unExpr argCot lvl)
+              )
           Nothing ->
             error ("vjpExpr: ScalarPrimSpec " <> Text.unpack (spName spec) <> " has no ad_scalar_rule in PrimAttrMap")
       EAnnotate _ _ x -> go curLoops curConds curLets letCots x c
       EReadSTRef {} -> pure ()
       EReadMTab {} -> pure ()
       ERunSTScalar _ prog ->
-        -- Scalar ST program inside a For/Expr body: emit per-external-node cotangents!
-        backpropRunSTScalar defaultADConfig addAdj curLoops (map (wrapLets curLets) curConds) prog (wrapLets curLets c)
+        withFloatScalar @b
+          (pure ())
+          (backpropRunSTScalar defaultADConfig addAdj curLoops (map (wrapLets curLets) curConds) prog (wrapLets curLets c))
       EGuardedAffine _ aff ix dv body ->
-        -- Guarded affine gather: bind dv to dstOrd and guard by inBounds
         let srcOrd = ExprConst (mkOrd ix)
             (okE, dstOrdE) = evalAffineForwardOrdExpr aff srcOrd
             lvl = 1 + maximum [lvlBase, dv, maxVarInIx ix, maxVarInExpr body]
@@ -804,11 +894,11 @@ backpropExpr addAdj loops conds rootExpr cotRoot
             bodySubst = substIxVarExpr dv dstIx body
          in go curLoops (okRaw : curConds) curLets letCots bodySubst (mkSelect okRaw c zeroRawExpr)
 
-    extractSameScalarArgs :: HExprArgs ts -> ([Expr a], [RawExpr a])
+    extractSameScalarArgs :: forall b ts. (TensorScalar b) => HExprArgs ts -> ([Expr b], [RawExpr b])
     extractSameScalarArgs HANil = ([], [])
-    extractSameScalarArgs (HACons (e :: RawExpr b) rest) =
+    extractSameScalarArgs (HACons (e :: RawExpr c) rest) =
       let (es, rs) = extractSameScalarArgs rest
-       in case eqT @a @b of
+       in case eqT @b @c of
             Just Refl -> (rawExprToExpr e : es, e : rs)
             Nothing -> (es, rs)
 
@@ -819,7 +909,7 @@ backpropExpr addAdj loops conds rootExpr cotRoot
 -- parallel 'NRunAccum AddOp' ('AccumM') in the general case!
 emitIndexedCot ::
   forall j a.
-  (TensorScalar a, Floating a, Ord a, Show a) =>
+  (TensorScalar a, Floating a, Show a) =>
   [(SomeSIx, Int)] ->
   [RawExpr Bool] ->
   SIx j ->
@@ -859,8 +949,8 @@ emitIndexedCot loops conds targetSh dstIx valE =
 
 backpropRunAccum ::
   forall i a s.
-  (TensorScalar a, Floating a, Ord a, Show a) =>
-  (forall j. RawNode j a -> RawNode j a -> ST s ()) ->
+  (TensorScalar a, Floating a, Show a) =>
+  (forall j b. (TensorScalar b) => RawNode j b -> RawNode j b -> ST s ()) ->
   SomeCommMonoid a ->
   SIx i ->
   [AccumStmt i a] ->
@@ -870,32 +960,36 @@ backpropRunAccum ::
 backpropRunAccum addAdj cm@(SomeCommMonoid (_ :: Proxy op)) sh stms primalOut cot =
   withIxSet sh $
     withAddComm @a (pure ()) $ do
-      -- Precompute tie counts / non-zero product for Max/Min/Mul if needed
       let outTab = rawNodeToTab primalOut
           cotTab = rawNodeToTab cot
           weightOf :: IxExpr i -> RawExpr a -> RawExpr a
           weightOf ix vE
             | commMonoidIsAdd cm = mkLit 1
-            | isSameOpT @op @MaxOp || isSameOpT @op @MinOp =
-                let lvl = 1 + max (maxVarInIx ix) (maxVarInExpr vE)
-                    cntStms = map (mapAcc (\i0 v0 -> unExpr (select (rawExprToExpr v0 .== (outTab ! i0)) 1 0) (1 + maxVarInExpr v0))) stms
-                    cntTab = rawNodeToTab (mkRunAccum (someCommMonoid @AddOp @a) sh (AccumProgram cntStms))
-                    c = cntTab ! ix
-                 in unExpr (select (rawExprToExpr vE .== (outTab ! ix)) (1 / select (c .> 0) c 1) 0) lvl
-            | isSameOpT @op @MulOp =
-                let lvl = 1 + max (maxVarInIx ix) (maxVarInExpr vE)
-                    nzStms = map (mapAcc (\_ v0 -> unExpr (select (rawExprToExpr v0 .== 0) 1 (rawExprToExpr v0)) (1 + maxVarInExpr v0))) stms
-                    zcStms = map (mapAcc (\_ v0 -> unExpr (select (rawExprToExpr v0 .== 0) 1 0) (1 + maxVarInExpr v0))) stms
-                    nzTab = rawNodeToTab (mkRunAccum (someCommMonoid @MulOp @a) sh (AccumProgram nzStms))
-                    zcTab = rawNodeToTab (mkRunAccum (someCommMonoid @AddOp @a) sh (AccumProgram zcStms))
-                    ve = rawExprToExpr vE
-                    nzP = nzTab ! ix
-                    zc = zcTab ! ix
-                    andB = mapExpr2 (mkBinOp BAnd)
-                 in unExpr (select (zc .== 0) (nzP / select (ve .== 0) 1 ve) (select ((zc .== 1) `andB` (ve .== 0)) nzP 0)) lvl
             | otherwise =
-                let lvl = 1 + max (maxVarInIx ix) (maxVarInExpr vE)
-                 in unExpr (commMonoidElementWeight cm (rawExprToExpr vE) (outTab ! ix)) lvl
+                withFloatScalar @a (mkLit 1) $
+                  if isSameOpT @op @MaxOp || isSameOpT @op @MinOp
+                    then
+                      let lvl = 1 + max (maxVarInIx ix) (maxVarInExpr vE)
+                          cntStms = map (mapAcc (\i0 v0 -> unExpr (select (rawExprToExpr v0 .== (outTab ! i0)) 1 0) (1 + maxVarInExpr v0))) stms
+                          cntTab = rawNodeToTab (mkRunAccum (someCommMonoid @AddOp @a) sh (AccumProgram cntStms))
+                          c = cntTab ! ix
+                       in unExpr (select (rawExprToExpr vE .== (outTab ! ix)) (1 / select (c .> 0) c 1) 0) lvl
+                    else
+                      if isSameOpT @op @MulOp
+                        then
+                          let lvl = 1 + max (maxVarInIx ix) (maxVarInExpr vE)
+                              nzStms = map (mapAcc (\_ v0 -> unExpr (select (rawExprToExpr v0 .== 0) 1 (rawExprToExpr v0)) (1 + maxVarInExpr v0))) stms
+                              zcStms = map (mapAcc (\_ v0 -> unExpr (select (rawExprToExpr v0 .== 0) 1 0) (1 + maxVarInExpr v0))) stms
+                              nzTab = rawNodeToTab (mkRunAccum (someCommMonoid @MulOp @a) sh (AccumProgram nzStms))
+                              zcTab = rawNodeToTab (mkRunAccum (someCommMonoid @AddOp @a) sh (AccumProgram zcStms))
+                              ve = rawExprToExpr vE
+                              nzP = nzTab ! ix
+                              zc = zcTab ! ix
+                              andB = mapExpr2 (mkBinOp BAnd)
+                           in unExpr (select (zc .== 0) (nzP / select (ve .== 0) 1 ve) (select ((zc .== 1) `andB` (ve .== 0)) nzP 0)) lvl
+                        else
+                          let lvl = 1 + max (maxVarInIx ix) (maxVarInExpr vE)
+                           in unExpr (commMonoidElementWeight cm (rawExprToExpr vE) (outTab ! ix)) lvl
 
           goStms loops conds = mapM_ (goStmt loops conds)
           goStmt loops conds = \case
@@ -903,7 +997,7 @@ backpropRunAccum addAdj cm@(SomeCommMonoid (_ :: Proxy op)) sh stms primalOut co
               let lvl = 1 + max (maxVarInIx ix) (maxVarInExpr valE)
                   cAtIx = unExpr (cotTab ! ix) lvl
                   w = weightOf ix valE
-               in backpropExpr addAdj loops conds valE (mulRawExpr cAtIx w)
+               in backpropExpr addAdj loops conds valE (mulRawExpr cAtIx (conjRawExpr w))
             AccumParFor jSh v body ->
               goStms (loops <> [(SomeSIx jSh, v)]) conds body
             AccumWhen cond body ->
@@ -929,7 +1023,7 @@ backpropScan ::
   (TensorScalar a, Floating a, Ord a, Show a) =>
   ADConfig ->
   Maybe Int -> -- explicit CheckpointScan stride override
-  (forall j. RawNode j a -> RawNode j a -> ST s ()) ->
+  (forall j b. (TensorScalar b) => RawNode j b -> RawNode j b -> ST s ()) ->
   SIx i ->
   RawExpr a ->
   RawNode i a ->
@@ -1243,6 +1337,9 @@ collectSTExtDeps = foldl' goStmt Map.empty
     goE m = \case
       EOrd _ ix -> goIx m ix
       EUnOp _ _ x -> goE m x
+      ERealPart _ x -> goE m x
+      EImagPart _ x -> goE m x
+      EMkComplex _ re im -> goE (goE m re) im
       EBinOp _ _ x y -> goE (goE m x) y
       ECmp _ _ x y -> goE (goE m x) y
       ESelect _ c t f -> goE (goE (goE m c) t) f
@@ -1312,7 +1409,7 @@ backpropRunST ::
   forall i a s.
   (TensorScalar a, Floating a, Ord a, Show a) =>
   ADConfig ->
-  (forall j. RawNode j a -> RawNode j a -> ST s ()) ->
+  (forall j b. (TensorScalar b) => RawNode j b -> RawNode j b -> ST s ()) ->
   SIx i ->
   STProgram Int ->
   RawNode i a ->
@@ -1380,7 +1477,7 @@ backpropRunSTScalar ::
   forall a s.
   (TensorScalar a, Floating a, Ord a, Show a) =>
   ADConfig ->
-  (forall j. RawNode j a -> RawNode j a -> ST s ()) ->
+  (forall j b. (TensorScalar b) => RawNode j b -> RawNode j b -> ST s ()) ->
   [(SomeSIx, Int)] ->
   [RawExpr Bool] ->
   STProgram (RawExpr a) ->
@@ -1793,7 +1890,7 @@ substIxVarInSTStmt targetVar repl = goST
 -- | Vector-Jacobian product @(f(x), J_f(x)^T * dy)@ with custom 'ADConfig'.
 vjpWith ::
   forall i j a.
-  (IxSet i, IxSet j, TensorScalar a, Floating a, Ord a, Show a) =>
+  (IxSet i, IxSet j, TensorScalar a, Floating a, Show a) =>
   ADConfig ->
   (Tab i (Expr a) -> Tab j (Expr a)) ->
   Tab i (Expr a) ->
@@ -1819,7 +1916,7 @@ vjpWith cfg f x dy =
 -- function @f :: Tab i (Expr a) -> Tab j (Expr a)@.
 vjp ::
   forall i j a.
-  (IxSet i, IxSet j, TensorScalar a, Floating a, Ord a, Show a) =>
+  (IxSet i, IxSet j, TensorScalar a, Floating a, Show a) =>
   (Tab i (Expr a) -> Tab j (Expr a)) ->
   Tab i (Expr a) ->
   Tab j (Expr a) ->
@@ -1828,7 +1925,7 @@ vjp = vjpWith defaultADConfig
 
 vjpScalarWith ::
   forall i a.
-  (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
+  (IxSet i, TensorScalar a, Floating a, Show a) =>
   ADConfig ->
   (Tab i (Expr a) -> Expr a) ->
   Tab i (Expr a) ->
@@ -1840,7 +1937,7 @@ vjpScalarWith cfg f x dy =
 
 vjpScalar ::
   forall i a.
-  (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
+  (IxSet i, TensorScalar a, Floating a, Show a) =>
   (Tab i (Expr a) -> Expr a) ->
   Tab i (Expr a) ->
   Expr a ->
@@ -1850,7 +1947,7 @@ vjpScalar = vjpScalarWith defaultADConfig
 -- | Value and gradient @(f(x), nabla f(x))@ with custom 'ADConfig'.
 valueAndGradWith ::
   forall i a.
-  (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
+  (IxSet i, TensorScalar a, Floating a, Show a) =>
   ADConfig ->
   (Tab i (Expr a) -> Expr a) ->
   Tab i (Expr a) ->
@@ -1860,7 +1957,7 @@ valueAndGradWith cfg f x = vjpScalarWith cfg f x 1
 -- | Value and gradient @(f(x), nabla f(x))@ of a pure scalar-valued tensor function.
 valueAndGrad ::
   forall i a.
-  (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
+  (IxSet i, TensorScalar a, Floating a, Show a) =>
   (Tab i (Expr a) -> Expr a) ->
   Tab i (Expr a) ->
   (Expr a, Tab i (Expr a))
@@ -1869,7 +1966,7 @@ valueAndGrad = valueAndGradWith defaultADConfig
 -- | Gradient @nabla f(x)@ with custom 'ADConfig'.
 gradWith ::
   forall i a.
-  (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
+  (IxSet i, TensorScalar a, Floating a, Show a) =>
   ADConfig ->
   (Tab i (Expr a) -> Expr a) ->
   Tab i (Expr a) ->
@@ -1881,7 +1978,7 @@ gradWith cfg f x = snd (valueAndGradWith cfg f x)
 -- 'forwardLaplacian', and 'ihvp'!
 grad ::
   forall i a.
-  (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
+  (IxSet i, TensorScalar a, Floating a, Show a) =>
   (Tab i (Expr a) -> Expr a) ->
   Tab i (Expr a) ->
   Tab i (Expr a)
@@ -1890,7 +1987,7 @@ grad = gradWith defaultADConfig
 -- | Scalar-to-scalar reverse-mode derivative @f'(x)@.
 gradScalar ::
   forall a.
-  (TensorScalar a, Floating a, Ord a, Show a) =>
+  (TensorScalar a, Floating a, Show a) =>
   (Expr a -> Expr a) ->
   Expr a ->
   Expr a
@@ -1900,7 +1997,7 @@ gradScalar f x =
 -- | Two-argument reverse-mode VJP @(f(x, y), (bar_x, bar_y))@.
 vjp2 ::
   forall i j k a.
-  (IxSet i, IxSet j, IxSet k, TensorScalar a, Floating a, Ord a, Show a) =>
+  (IxSet i, IxSet j, IxSet k, TensorScalar a, Floating a, Show a) =>
   (Tab i (Expr a) -> Tab j (Expr a) -> Tab k (Expr a)) ->
   (Tab i (Expr a), Tab j (Expr a)) ->
   Tab k (Expr a) ->
@@ -1928,7 +2025,7 @@ vjp2 f (x, y) dy =
 -- | Two-argument scalar-output gradient @(dL/dx, dL/dy)@.
 grad2 ::
   forall i j a.
-  (IxSet i, IxSet j, TensorScalar a, Floating a, Ord a, Show a) =>
+  (IxSet i, IxSet j, TensorScalar a, Floating a, Show a) =>
   (Tab i (Expr a) -> Tab j (Expr a) -> Expr a) ->
   Tab i (Expr a) ->
   Tab j (Expr a) ->
@@ -1940,7 +2037,7 @@ grad2 f x y =
 -- sweeping unit cotangents over output index @j@.
 jacobianRev ::
   forall i j a.
-  (IxSet i, IxSet j, TensorScalar a, Floating a, Ord a, Show a) =>
+  (IxSet i, IxSet j, TensorScalar a, Floating a, Show a) =>
   (Tab i (Expr a) -> Tab j (Expr a)) ->
   Tab i (Expr a) ->
   Tab (IxProd j i) (Expr a)

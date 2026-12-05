@@ -55,6 +55,7 @@ import Janus.Tensor.IR
     HExprArgs (..),
     HNodeArgs (..),
     IxExpr (..),
+    KernelCall (..),
     RawExpr (..),
     RawNode (..),
     STProgram (..),
@@ -71,12 +72,16 @@ import Janus.Tensor.IR
     mkFor,
     mkGuardedAffine,
     mkIf,
+    mkImagPart,
     mkIndex,
-    mkKernelPrimNode,
+    mkKernelCall,
+    mkKernelPrimOut,
     mkLet,
+    mkMkComplex,
     mkOrd,
     mkReadMTab,
     mkReadSTRef,
+    mkRealPart,
     mkReduce,
     mkReindex,
     mkRunAccum,
@@ -120,6 +125,9 @@ withExprScalar expr k = case expr of
   EIf {} -> k
   ELet {} -> k
   ECast {} -> k
+  ERealPart {} -> k
+  EImagPart {} -> k
+  EMkComplex {} -> k
   EIndex {} -> k
   EReduce {} -> k
   EScalarPrim {} -> k
@@ -176,10 +184,10 @@ maxVarInRawNode root =
               bumpMax cv >> bumpMax xv >> goExpr initE >> goNode xs >> goExpr stepE
             NAssocScan _ _ _ xs -> goNode xs
             NContract _ _ spec -> mapM_ (\(ContractOperand opN _) -> goNode opN) (csOperands spec)
-            NKernelPrim _ _ args -> goHNodes args
+            NKernelPrim _ call _ -> goHNodes (kcArgs call)
             NAnnotate _ _ inner -> goNode inner
 
-    goHNodes :: HNodeArgs shs b -> State MaxVarSt ()
+    goHNodes :: HNodeArgs specs -> State MaxVarSt ()
     goHNodes HNNil = pure ()
     goHNodes (HNCons n rest) = goNode n >> goHNodes rest
 
@@ -222,6 +230,9 @@ maxVarInRawNode root =
             EIf _ c t f -> goExpr c >> goExpr t >> goExpr f
             ELet _ v rhs body -> bumpMax v >> goExpr rhs >> goExpr body
             ECast _ x -> goExpr x
+            ERealPart _ x -> goExpr x
+            EImagPart _ x -> goExpr x
+            EMkComplex _ r i -> goExpr r >> goExpr i
             EIndex _ n ix -> goNode n >> goIx ix
             EReduce _ _ _ v body -> bumpMax v >> goExpr body
             EScalarPrim _ _ args -> goHExprs args
@@ -286,6 +297,9 @@ maxVarInRawExpr root =
             EIf _ c t f -> goExpr c >> goExpr t >> goExpr f
             ELet _ v rhs body -> bumpMax v >> goExpr rhs >> goExpr body
             ECast _ x -> goExpr x
+            ERealPart _ x -> goExpr x
+            EImagPart _ x -> goExpr x
+            EMkComplex _ r i -> goExpr r >> goExpr i
             EIndex _ n ix -> bumpMax (maxVarInRawNode n) >> goIx ix
             EReduce _ _ _ v body -> bumpMax v >> goExpr body
             EScalarPrim _ _ args -> goHExprs args
@@ -372,6 +386,9 @@ maxSTIdInProg stms mRes =
             EIf _ c t f -> goE c >> goE t >> goE f
             ELet _ _ rhs body -> goE rhs >> goE body
             ECast _ x -> goE x
+            ERealPart _ x -> goE x
+            EImagPart _ x -> goE x
+            EMkComplex _ r i -> goE r >> goE i
             EIndex _ _ ix -> goIx ix
             EReduce _ _ _ _ body -> goE body
             EScalarPrim _ _ args -> goH args
@@ -444,6 +461,7 @@ unOpSpecSafe = \case
   UCeil -> True
   UTrunc -> True
   URound -> True
+  UConj -> True
   UNot -> True
   _ -> False
 
@@ -493,6 +511,9 @@ analyzeExpr expr = do
           ib <- analyzeExpr body
           pure (mergeExprInfo ir (ib {eiFreeSc = IS.delete v (eiFreeSc ib)}))
         ECast _ x -> analyzeExpr x
+        ERealPart _ x -> analyzeExpr x
+        EImagPart _ x -> analyzeExpr x
+        EMkComplex _ r i -> mergeExprInfo <$> analyzeExpr r <*> analyzeExpr i
         -- RawNodes referenced via EIndex are closed tables (or outer-level tables),
         -- so indexing only depends on `ix`'s free variables / ST reads.
         EIndex _ _ ix -> analyzeIx ix
@@ -639,7 +660,7 @@ cseNodeM node = do
         NContract _ sr spec -> do
           ops' <- mapM (\(ContractOperand opN ls) -> (`ContractOperand` ls) <$> cseNodeM opN) (csOperands spec)
           pure (mkContract sr (spec {csOperands = ops'}))
-        NKernelPrim _ spec args -> mkKernelPrimNode spec <$> cseHNodes args
+        NKernelPrim _ call idx -> (\args' -> mkKernelPrimOut (mkKernelCall (kcSpec call) args') idx) <$> cseHNodes (kcArgs call)
         NAnnotate _ attrs inner -> mkAnnotateNode attrs <$> cseNodeM inner
       modify'
         ( \st ->
@@ -679,7 +700,7 @@ maxVarInSingleNode = \case
       STWhile c b -> foldl max (maxVarInRawExpr c) (map maxST b)
       STWhen c b -> foldl max (maxVarInRawExpr c) (map maxST b)
 
-cseHNodes :: (TensorScalar a) => HNodeArgs shs a -> CSEM (HNodeArgs shs a)
+cseHNodes :: HNodeArgs specs -> CSEM (HNodeArgs specs)
 cseHNodes HNNil = pure HNNil
 cseHNodes (HNCons n rest) = HNCons <$> cseNodeM n <*> cseHNodes rest
 
@@ -737,6 +758,9 @@ countScopeEdges root =
             -- Let body binds `v`, so only RHS belongs to the outer scope!
             ELet _ _ rhs _ -> go rhs
             ECast _ x -> go x
+            ERealPart _ x -> go x
+            EImagPart _ x -> go x
+            EMkComplex _ r i -> go r >> go i
             EIndex _ _ ix -> goIx ix
             -- Reduction body binds `v` and runs in a loop: do not descend.
             EReduce {} -> pure ()
@@ -864,6 +888,16 @@ cseExprScope root = do
       ECast _ x -> do
         (x', st1) <- rewriteE counts x st0
         pure (mkCast x', st1)
+      ERealPart _ x -> do
+        (x', st1) <- rewriteE counts x st0
+        pure (mkRealPart x', st1)
+      EImagPart _ x -> do
+        (x', st1) <- rewriteE counts x st0
+        pure (mkImagPart x', st1)
+      EMkComplex _ r i -> do
+        (r', st1) <- rewriteE counts r st0
+        (i', st2) <- rewriteE counts i st1
+        pure (mkMkComplex r' i', st2)
       EIndex _ node ix -> do
         node' <- cseNodeM node
         (ix', st1) <- rewriteIx counts ix st0
@@ -1035,6 +1069,16 @@ hoistInvariantReduces allowSpeculate initForbIx initForbSc root = do
                 ECast _ x -> do
                   (x', st1) <- go forbIx forbSc x st
                   pure (mkCast x', st1)
+                ERealPart _ x -> do
+                  (x', st1) <- go forbIx forbSc x st
+                  pure (mkRealPart x', st1)
+                EImagPart _ x -> do
+                  (x', st1) <- go forbIx forbSc x st
+                  pure (mkImagPart x', st1)
+                EMkComplex _ r i -> do
+                  (r', st1) <- go forbIx forbSc r st
+                  (i', st2) <- go forbIx forbSc i st1
+                  pure (mkMkComplex r' i', st2)
                 EIndex _ n ix -> do
                   (ix', st1) <- goIx forbIx forbSc ix st
                   pure (mkIndex n ix', st1)
@@ -1289,6 +1333,9 @@ substAvailInExpr avail
                 EIf _ c t f -> mkIf <$> go c <*> go t <*> go f
                 ELet _ v rhs body -> mkLet v <$> go rhs <*> go body
                 ECast _ x -> mkCast <$> go x
+                ERealPart _ x -> mkRealPart <$> go x
+                EImagPart _ x -> mkImagPart <$> go x
+                EMkComplex _ r i -> mkMkComplex <$> go r <*> go i
                 EIndex _ n ix -> mkIndex n <$> goIx ix
                 EReduce _ mon sh v body -> mkReduce mon sh v <$> go body
                 EScalarPrim _ spec args -> mkScalarPrim spec <$> goH args
@@ -1498,6 +1545,16 @@ hoistSTLoopReduces allowSpeculate initForbIx forbRefs forbMTabs stms startId = d
                 ECast _ x -> do
                   (x', st1) <- goExpr forbIx forbSc x st
                   pure (mkCast x', st1)
+                ERealPart _ x -> do
+                  (x', st1) <- goExpr forbIx forbSc x st
+                  pure (mkRealPart x', st1)
+                EImagPart _ x -> do
+                  (x', st1) <- goExpr forbIx forbSc x st
+                  pure (mkImagPart x', st1)
+                EMkComplex _ r i -> do
+                  (r', st1) <- goExpr forbIx forbSc r st
+                  (i', st2) <- goExpr forbIx forbSc i st1
+                  pure (mkMkComplex r' i', st2)
                 EIndex _ n ix -> do
                   (ix', st1) <- goIx forbIx forbSc ix st
                   pure (mkIndex n ix', st1)

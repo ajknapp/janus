@@ -469,6 +469,7 @@ instance (Integral a) => ExpIntegral ParallelDejaFu a where
 instance ExpComplex ParallelDejaFu a where
   rePart = coerce (rePart @Identity @a)
   imPart = coerce (imPart @Identity @a)
+  mkComplex = coerce (mkComplex @Identity @a)
 
 instance (ExpMurmurHash Identity (Identity a)) => ExpMurmurHash ParallelDejaFu (ParallelDejaFu a) where
   murmurHashWithSalt = coerce (murmurHashWithSalt @Identity @(Identity a))

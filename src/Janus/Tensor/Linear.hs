@@ -10,24 +10,18 @@
 {-# LANGUAGE TypeOperators #-}
 {-# LANGUAGE UndecidableInstances #-}
 
--- | Integration of @Janus.Tensor@ with Edward Kmett's @adjunctions@,
--- @distributive@, and @linear@ libraries:
+-- | Interop bridges between @Janus.Tensor@ tables ('Tab') and Edward Kmett's
+-- @linear@ fixed-size vector\/matrix types ('V2', 'V3', 'V4', 'M22', 'M33',
+-- 'M44', 'Linear.V.V'), together with non-clashing @adjunctions@\/@distributive@\/
+-- @linear@ typeclasses and datatypes.
 --
--- * 'Applicative', 'Distributive', and 'Representable' instances on @'Tab' i@
---   with @'Rep' ('Tab' i) = 'IxExpr' i@ (Dex's @for@/@!@ = Kmett's @tabulate@/@index@!),
---   plus 'Linear.Conjugate.Conjugate' on @'Expr' a@.
--- * Zero-boilerplate converters between @'Tab' ('IxFin' n) ('Expr' a)@ and
---   @linear@'s 'V2', 'V3', 'V4', 'M22', 'M33', 'M44', and 'Linear.V.V'.
--- * Contraction-backed matrix/vector operators ('dotT', 'quadranceT', 'normT',
---   'matmulT', 'matvecT', 'vecmatT', 'outerT', 'traceT') that never unroll large
---   dimensions in Haskell.
+-- Tensor linear algebra operators ('dot', 'vdot', 'quadrance', 'norm', 'trace',
+-- 'outer', 'matmul', 'matvec', 'vecmat') live in "Janus.Tensor.Linalg".
 module Janus.Tensor.Linear
-  ( -- * Re-exported Kmett Algebra & `linear` Classes
+  ( -- * Re-exported Kmett Algebra & `linear` Types
     Distributive (..),
     Representable (..),
     Additive (..),
-    Metric (..),
-    Trace (..),
     Conjugate (..),
     (*^),
     (^*),
@@ -41,18 +35,6 @@ module Janus.Tensor.Linear
     M33,
     M44,
     Quaternion (..),
-
-    -- * Zero-Unroll Tensor Linear Algebra Operators
-    dotT,
-    quadranceT,
-    normT,
-    traceT,
-    outerT,
-    matmulT,
-    matvecT,
-    vecmatT,
-    curryTab,
-    uncurryTab,
 
     -- * Interop Bridges: `Tab` <-> `linear` Fixed-Size Vectors & Matrices
     v2ToTab,
@@ -78,15 +60,13 @@ import Data.Int (Int64)
 import Data.Proxy (Proxy (..))
 import qualified Data.Vector as V
 import GHC.TypeNats (KnownNat, natVal)
-import Janus.Tensor.Algebra (AddOp, TensorMonoid, TensorScalar)
-import Janus.Tensor.DSL (IxExpr (IxConst, IxOrd, IxPair), forIx, letTab, select, sumIx, (!), (.==))
+import Janus.Tensor.Algebra (TensorScalar)
+import Janus.Tensor.DSL (IxExpr (IxConst, IxOrd, IxPair), curryTab, forIx, select, (!), (.==))
 import Janus.Tensor.IR (Expr, Tab (..))
-import Janus.Tensor.Index (IxFin, IxKind (..), IxSet (..))
+import Janus.Tensor.Index (IxFin, IxKind (..))
 import Linear.Conjugate (Conjugate (..))
 import Linear.Matrix (M22, M33, M44)
-import Linear.Metric (Metric (..))
 import Linear.Quaternion (Quaternion (..))
-import Linear.Trace (Trace (..))
 import qualified Linear.V as LV
 import Linear.V2 (V2 (..))
 import Linear.V3 (V3 (..))
@@ -94,87 +74,7 @@ import Linear.V4 (V4 (..))
 import Linear.Vector (Additive (..), negated, sumV, (*^), (^*), (^/))
 
 --------------------------------------------------------------------------------
--- 1. O(1)-IR Zero-Unroll Tensor Linear Algebra Operators
--- (Non-orphan Applicative, Distributive, and Representable instances for `Tab`,
--- and Conjugate for `Expr`, live in `Janus.Tensor.IR`.)
---------------------------------------------------------------------------------
-
--- | Embedded inner product lowering directly to a single 'Reduce AddOp' node
--- (automatically recognized as a contraction by the contraction planner!).
-dotT ::
-  (IxSet i, TensorMonoid AddOp a, Num (Expr a)) =>
-  Tab i (Expr a) ->
-  Tab i (Expr a) ->
-  Expr a
-dotT u v = sumIx (\ix -> u ! ix * v ! ix)
-
-quadranceT ::
-  (IxSet i, TensorMonoid AddOp a, Num (Expr a)) =>
-  Tab i (Expr a) ->
-  Expr a
-quadranceT u = dotT u u
-
-normT ::
-  (IxSet i, TensorMonoid AddOp a, Floating (Expr a)) =>
-  Tab i (Expr a) ->
-  Expr a
-normT = sqrt . quadranceT
-
-traceT ::
-  (IxSet i, TensorMonoid AddOp a) =>
-  Tab (IxProd i i) (Expr a) ->
-  Expr a
-traceT m = sumIx (\ix -> m ! IxPair ix ix)
-
-outerT ::
-  (IxSet i, IxSet j, TensorScalar a, Num (Expr a)) =>
-  Tab i (Expr a) ->
-  Tab j (Expr a) ->
-  Tab (IxProd i j) (Expr a)
-outerT u v =
-  let u' = letTab u
-      v' = letTab v
-   in forIx (\(IxPair i j) -> u' ! i * v' ! j)
-
-matmulT ::
-  (IxSet m, IxSet k, IxSet n, TensorMonoid AddOp a, Num (Expr a)) =>
-  Tab (IxProd m k) (Expr a) ->
-  Tab (IxProd k n) (Expr a) ->
-  Tab (IxProd m n) (Expr a)
-matmulT a b =
-  let a' = letTab a
-      b' = letTab b
-   in forIx $ \(IxPair i j) ->
-        sumIx $ \k -> a' ! IxPair i k * b' ! IxPair k j
-
-matvecT ::
-  (IxSet m, IxSet k, TensorMonoid AddOp a, Num (Expr a)) =>
-  Tab (IxProd m k) (Expr a) ->
-  Tab k (Expr a) ->
-  Tab m (Expr a)
-matvecT a x =
-  let a' = letTab a
-      x' = letTab x
-   in forIx $ \i -> sumIx $ \k -> a' ! IxPair i k * x' ! k
-
-vecmatT ::
-  (IxSet k, IxSet n, TensorMonoid AddOp a, Num (Expr a)) =>
-  Tab k (Expr a) ->
-  Tab (IxProd k n) (Expr a) ->
-  Tab n (Expr a)
-vecmatT x a =
-  let x' = letTab x
-      a' = letTab a
-   in forIx $ \j -> sumIx $ \k -> x' ! k * a' ! IxPair k j
-
-curryTab :: (IxSet i, IxSet j) => Tab (IxProd i j) a -> Tab i (Tab j a)
-curryTab t = tabulate (\i -> tabulate (\j -> t ! IxPair i j))
-
-uncurryTab :: (IxSet i, IxSet j) => Tab i (Tab j a) -> Tab (IxProd i j) a
-uncurryTab t = tabulate (\(IxPair i j) -> (t ! i) ! j)
-
---------------------------------------------------------------------------------
--- 4. Interop Bridges: `Tab` <-> `linear` V2 / V3 / V4 / M22 / M33 / M44 / V n
+-- Interop Bridges: `Tab` <-> `linear` V2 / V3 / V4 / M22 / M33 / M44 / V n
 --------------------------------------------------------------------------------
 
 v2ToTab :: (TensorScalar a) => V2 (Expr a) -> Tab (IxFin 2) (Expr a)

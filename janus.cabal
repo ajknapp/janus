@@ -161,6 +161,7 @@ library
                       Janus.Tensor.AD.Forward
                       Janus.Tensor.AD.Inverse
                       Janus.Tensor.AD.Laplacian
+                      Janus.Tensor.AD.Linalg
                       Janus.Tensor.AD.Reverse
                       Janus.Tensor.AD.Types
                       Janus.Tensor.Algebra
@@ -191,8 +192,10 @@ library
                       Janus.Tensor.Linear
                       Janus.Tensor.Lower.CPU
                       Janus.Tensor.Lower.CPU.BLIS
+                      Janus.Tensor.Lower.CPU.Linalg
                       Janus.Tensor.Lower.CUDA
                       Janus.Tensor.Lower.CUDA.Kernels
+                      Janus.Tensor.Lower.CUDA.Linalg
                       Janus.Tensor.PRNG
                       Janus.Tensor.Pack
                       Janus.Tensor.ST
@@ -351,6 +354,7 @@ test-suite janus-test
                       Test.Janus.Tensor.Backends
                       Test.Janus.Tensor.Extensions
                       Test.Janus.Tensor.ILP
+                      Test.Janus.Tensor.Linalg
                       Test.Janus.Tensor.Optimize
                       Test.Janus.Tensor.Validation
                       Test.Janus.Tensor.AD.ForwardReverse

@@ -119,13 +119,16 @@ import Janus.Tensor.IR
     materialize,
     mkAnnotateExpr,
     mkBinOp,
+    mkMkComplex,
     mkFor,
+    mkIf,
+    mkImagPart,
     mkIndex,
+    mkLet,
     mkLit,
+    mkRealPart,
     mkReindex,
     mkSelect,
-    mkIf,
-    mkLet,
     mkShapeSize,
     mkUnOp,
     rawExprDigest,
@@ -369,6 +372,9 @@ findSinglePointwiseInner targetNm v sh body =
     exprHasTarget :: RawExpr b -> Bool
     exprHasTarget = \case
       EUnOp _ _ x -> exprHasTarget x
+      ERealPart _ x -> exprHasTarget x
+      EImagPart _ x -> exprHasTarget x
+      EMkComplex _ re im -> exprHasTarget re || exprHasTarget im
       EBinOp _ _ x y -> exprHasTarget x || exprHasTarget y
       ESelect _ c t f -> exprHasTarget c || exprHasTarget t || exprHasTarget f
       EIf _ c t f -> exprHasTarget c || exprHasTarget t || exprHasTarget f
@@ -381,6 +387,9 @@ findSinglePointwiseInner targetNm v sh body =
     collectDepNodes :: RawExpr b -> [(RawNode j a, Bool)]
     collectDepNodes = \case
       EUnOp _ _ x -> collectDepNodes x
+      ERealPart _ x -> collectDepNodes x
+      EImagPart _ x -> collectDepNodes x
+      EMkComplex _ re im -> mergeDeps (collectDepNodes re) (collectDepNodes im)
       EBinOp _ _ x y -> mergeDeps (collectDepNodes x) (collectDepNodes y)
       ESelect _ _ t f -> mergeDeps (collectDepNodes t) (collectDepNodes f)
       EIf _ _ t f -> mergeDeps (collectDepNodes t) (collectDepNodes f)
@@ -416,6 +425,9 @@ replaceNodeInExpr targetDig repl = go
     go :: forall b. RawExpr b -> RawExpr b
     go = \case
       EUnOp _ op x -> mkUnOp op (go x)
+      ERealPart _ x -> mkRealPart (go x)
+      EImagPart _ x -> mkImagPart (go x)
+      EMkComplex _ re im -> mkMkComplex (go re) (go im)
       EBinOp _ op x y -> mkBinOp op (go x) (go y)
       ESelect _ c t f -> mkSelect c (go t) (go f)
       EIf _ c t f -> mkIf c (go t) (go f)

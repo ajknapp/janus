@@ -34,7 +34,7 @@ import Janus.Tensor.Compile
   )
 import Janus.Tensor.Custom
 import Janus.Tensor.DSL
-import Janus.Tensor.IR (Expr, RawNode, Tab, buildNode, materialize, rawNodeShape)
+import Janus.Tensor.IR (Expr, RawNode, Tab, buildNode, materialize)
 import Janus.Tensor.Index
 import Janus.Tensor.Lower.CPU (CompileConfig (..), defaultCompileConfig)
 import Janus.Tensor.Lower.CUDA
@@ -321,7 +321,7 @@ checkCustomPrimADRules = do
       spSpec = attachScalarADRule spRule spSpecBase
 
       -- Custom kernel op: cubic elementwise y[i] = x[i]^3 with exact JVP/VJP rules
-      kSpecBase :: KernelPrimSpec '[ IxFin 4] (IxFin 4) Double
+      kSpecBase :: KernelPrimSpec '[ '(IxFin 4, Double)] '[ '(IxFin 4, Double)]
       kSpecBase =
         mkKernelPrimCPU "custom_cube4" (six @(IxFin 4)) $ \(HVCons inV HVNil) outV ->
           forM_ [0 .. 3 :: Int64] $ \idx -> do
@@ -330,29 +330,29 @@ checkCustomPrimADRules = do
       kRule :: CustomKernelADRule
       kRule =
         CustomKernelADRule
-          { ckadJVP = \(args :: [SomeRawNodeBox a]) dargs ->
-              let go :: forall j. (IxSet j) => RawNode j a
-                  go = case (args, dargs) of
-                    ([SomeRawNodeBox nX], [SomeRawNodeBox nDX]) ->
-                      case (eqSIx (six @(IxFin 4)) (rawNodeShape nX), eqSIx (six @(IxFin 4)) (rawNodeShape nDX), eqSIx (six @(IxFin 4)) (six @j)) of
-                        (Just Refl, Just Refl, Just Refl) ->
-                          let xT = rawNodeToTab nX
-                              dxT = rawNodeToTab nDX
-                              resT = forIx @(IxFin 4) (\i -> 3 * (xT ! i) * (xT ! i) * (dxT ! i))
-                           in buildNode (materialize resT)
-                        _ -> zeroRawNode (six @j)
-                    _ -> zeroRawNode (six @j)
-               in go,
-            ckadVJP = \args cot ->
-              case args of
-                [SomeRawNodeBox nX] ->
-                  case (eqSIx (six @(IxFin 4)) (rawNodeShape nX), eqSIx (six @(IxFin 4)) (rawNodeShape cot)) of
-                    (Just Refl, Just Refl) ->
+          { ckadJVP = \args dargs ->
+              case (args, dargs) of
+                ([SomeRawNodeAny shX (nX :: RawNode shXK bX)], [SomeRawNodeAny shDX (nDX :: RawNode shDXK bDX)])
+                  | Just Refl <- eqT @Double @bX,
+                    Just Refl <- eqT @Double @bDX,
+                    Just Refl <- eqSIx (six @(IxFin 4)) shX,
+                    Just Refl <- eqSIx (six @(IxFin 4)) shDX ->
+                      let xT = rawNodeToTab nX
+                          dxT = rawNodeToTab nDX
+                          resT = forIx @(IxFin 4) (\i -> 3 * (xT ! i) * (xT ! i) * (dxT ! i))
+                       in [SomeRawNodeAny (six @(IxFin 4)) (buildNode (materialize resT))]
+                _ -> [],
+            ckadVJP = \args cots ->
+              case (args, cots) of
+                ([SomeRawNodeAny shX (nX :: RawNode shXK bX)], [SomeRawNodeAny shC (cot :: RawNode shCK bC)])
+                  | Just Refl <- eqT @Double @bX,
+                    Just Refl <- eqT @Double @bC,
+                    Just Refl <- eqSIx (six @(IxFin 4)) shX,
+                    Just Refl <- eqSIx (six @(IxFin 4)) shC ->
                       let xT = rawNodeToTab nX
                           cotT = rawNodeToTab cot
                           gT = forIx @(IxFin 4) (\i -> 3 * (xT ! i) * (xT ! i) * (cotT ! i))
-                       in [SomeRawNodeBox (buildNode (materialize gT))]
-                    _ -> []
+                       in [SomeRawNodeAny (six @(IxFin 4)) (buildNode (materialize gT))]
                 _ -> []
           }
       kSpec = attachKernelADRule kRule kSpecBase
