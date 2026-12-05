@@ -119,6 +119,7 @@ import Janus.Tensor.Algebra
 import Janus.Tensor.Custom
   ( HShapes (..),
     HViews (..),
+    KernelPrimSpec (..),
     mkMultiKernelPrimFull,
   )
 import Janus.Tensor.DSL
@@ -132,6 +133,7 @@ import Janus.Tensor.DSL
     ixOrd,
     ixSizeExpr,
     lit,
+    reshapeTab,
     select,
     sumIx,
     (!),
@@ -573,26 +575,28 @@ trsm side uplo trans diag a b =
           <> "_"
           <> scalarName (Proxy @a)
       spec0 =
-        mkMultiKernelPrimFull
-          nm
-          (HSCons outSh HSNil)
-          (const 0)
-          ( \_ (HVCons aV (HVCons bV HVNil)) (HVCons xV HVNil) ->
-              let mDim = sixEvalSize (tvDims bV) mSh
-                  nDim = sixEvalSize (tvDims bV) nSh
-               in lowerTrsmCPUGeneric side uplo trans diag mDim nDim (tvPtr aV) (tvPtr bV) (tvPtr xV)
-          )
-          ( \ctx _ (HVCons aV (HVCons bV HVNil)) (HVCons xV HVNil) ->
-              let mDim = sixEvalSize (tvDims bV) mSh
-                  nDim = sixEvalSize (tvDims bV) nSh
-               in lowerTrsmCPUSIMD ctx side uplo trans diag mDim nDim (tvPtr aV) (tvPtr bV) (tvPtr xV)
-          )
-          (\env -> cudaTrsmLaunch side (sixEvalSize env mSh) (sixEvalSize env nSh))
-          ( \_ (HVCons aV (HVCons bV HVNil)) (HVCons xV HVNil) ->
-              let mDim = sixEvalSize (tvDims bV) mSh
-                  nDim = sixEvalSize (tvDims bV) nSh
-               in cudaTrsmKernel side uplo trans diag mDim nDim (tvPtr aV) (tvPtr bV) (tvPtr xV)
-          )
+        ( mkMultiKernelPrimFull
+            nm
+            (HSCons outSh HSNil)
+            (const 0)
+            ( \_ (HVCons aV (HVCons bV HVNil)) (HVCons xV HVNil) ->
+                let mDim = sixEvalSize (tvDims bV) mSh
+                    nDim = sixEvalSize (tvDims bV) nSh
+                 in lowerTrsmCPUGeneric side uplo trans diag mDim nDim (tvPtr aV) (tvPtr bV) (tvPtr xV)
+            )
+            ( \ctx _ (HVCons aV (HVCons bV HVNil)) (HVCons xV HVNil) ->
+                let mDim = sixEvalSize (tvDims bV) mSh
+                    nDim = sixEvalSize (tvDims bV) nSh
+                 in lowerTrsmCPUSIMD ctx side uplo trans diag mDim nDim (tvPtr aV) (tvPtr bV) (tvPtr xV)
+            )
+            (\env -> cudaTrsmLaunch side (sixEvalSize env mSh) (sixEvalSize env nSh))
+            ( \_ (HVCons aV (HVCons bV HVNil)) (HVCons xV HVNil) ->
+                let mDim = sixEvalSize (tvDims bV) mSh
+                    nDim = sixEvalSize (tvDims bV) nSh
+                 in cudaTrsmKernel side uplo trans diag mDim nDim (tvPtr aV) (tvPtr bV) (tvPtr xV)
+            )
+        )
+          { kpInPlaceInitFrom = [(1, 0)] }
       spec = attachKernelADRule (trsmADRule @k @m @n @a side uplo trans diag trsm) spec0
    in callKernelPrim spec (HTCons a (HTCons b HTNil))
 
@@ -631,9 +635,9 @@ solveTriangularVec ::
   Tab n (Expr a) ->
   Tab n (Expr a)
 solveTriangularVec uplo trans diag a b =
-  let bMat = forIx @(IxProd n (IxFin 1)) (\(IxPair i _) -> b ! i)
+  let bMat = reshapeTab @(IxProd n (IxFin 1)) b
       xMat = solveTriangularLeft uplo trans diag a bMat
-   in forIx @n (\i -> xMat ! IxPair i (IxConst 0))
+   in reshapeTab @n xMat
 
 -- | Forward substitution for lower-triangular system @L y = b@.
 solveLowerTri ::
@@ -673,23 +677,25 @@ choleskyWith uplo a =
       outSh = SIxProd nSh nSh
       nm = "blis_potrf_" <> uploTag uplo <> "_" <> scalarName (Proxy @a)
       spec0 =
-        mkMultiKernelPrimFull
-          nm
-          (HSCons outSh HSNil)
-          (const 0)
-          ( \_ (HVCons aV HVNil) (HVCons outV HVNil) ->
-              let nDim = sixEvalSize (tvDims aV) nSh
-               in lowerCholeskyCPUGeneric uplo nDim (tvPtr aV) (tvPtr outV)
-          )
-          ( \ctx _ (HVCons aV HVNil) (HVCons outV HVNil) ->
-              let nDim = sixEvalSize (tvDims aV) nSh
-               in lowerCholeskyCPUSIMD ctx uplo nDim (tvPtr aV) (tvPtr outV)
-          )
-          (\env -> cudaCholeskyLaunch (sixEvalSize env nSh))
-          ( \_ (HVCons aV HVNil) (HVCons outV HVNil) ->
-              let nDim = sixEvalSize (tvDims aV) nSh
-               in cudaCholeskyKernel uplo nDim (tvPtr aV) (tvPtr outV)
-          )
+        ( mkMultiKernelPrimFull
+            nm
+            (HSCons outSh HSNil)
+            (const 0)
+            ( \_ (HVCons aV HVNil) (HVCons outV HVNil) ->
+                let nDim = sixEvalSize (tvDims aV) nSh
+                 in lowerCholeskyCPUGeneric uplo nDim (tvPtr aV) (tvPtr outV)
+            )
+            ( \ctx _ (HVCons aV HVNil) (HVCons outV HVNil) ->
+                let nDim = sixEvalSize (tvDims aV) nSh
+                 in lowerCholeskyCPUSIMD ctx uplo nDim (tvPtr aV) (tvPtr outV)
+            )
+            (\env -> cudaCholeskyLaunch (sixEvalSize env nSh))
+            ( \_ (HVCons aV HVNil) (HVCons outV HVNil) ->
+                let nDim = sixEvalSize (tvDims aV) nSh
+                 in cudaCholeskyKernel uplo nDim (tvPtr aV) (tvPtr outV)
+            )
+        )
+          { kpInPlaceInitFrom = [(0, 0)] }
       spec = attachKernelADRule (choleskyADRule @n @a uplo (choleskyWith uplo) trsm) spec0
    in callKernelPrim spec (HTCons a HTNil)
 
@@ -744,23 +750,25 @@ luFactor a =
       nnSh = SIxProd nSh nSh
       nm = "blis_getrf_" <> scalarName (Proxy @a)
       spec0 =
-        mkMultiKernelPrimFull
-          nm
-          (HSCons nnSh (HSCons nSh HSNil))
-          (\env -> luExtraScratchBytes (sixEvalSize env nSh))
-          ( \extraBuf (HVCons aV HVNil) (HVCons luV (HVCons permV HVNil)) ->
-              let nDim = sixEvalSize (tvDims aV) nSh
-               in lowerLUCPUGeneric nDim extraBuf (tvPtr aV) (tvPtr luV) (tvPtr permV)
-          )
-          ( \ctx extraBuf (HVCons aV HVNil) (HVCons luV (HVCons permV HVNil)) ->
-              let nDim = sixEvalSize (tvDims aV) nSh
-               in lowerLUCPUSIMD ctx nDim extraBuf (tvPtr aV) (tvPtr luV) (tvPtr permV)
-          )
-          (\env -> cudaLULaunch (sixEvalSize env nSh))
-          ( \extraBuf (HVCons aV HVNil) (HVCons luV (HVCons permV HVNil)) ->
-              let nDim = sixEvalSize (tvDims aV) nSh
-               in cudaLUKernel nDim extraBuf (tvPtr aV) (tvPtr luV) (tvPtr permV)
-          )
+        ( mkMultiKernelPrimFull
+            nm
+            (HSCons nnSh (HSCons nSh HSNil))
+            (\env -> luExtraScratchBytes (sixEvalSize env nSh))
+            ( \extraBuf (HVCons aV HVNil) (HVCons luV (HVCons permV HVNil)) ->
+                let nDim = sixEvalSize (tvDims aV) nSh
+                 in lowerLUCPUGeneric nDim extraBuf (tvPtr aV) (tvPtr luV) (tvPtr permV)
+            )
+            ( \ctx extraBuf (HVCons aV HVNil) (HVCons luV (HVCons permV HVNil)) ->
+                let nDim = sixEvalSize (tvDims aV) nSh
+                 in lowerLUCPUSIMD ctx nDim extraBuf (tvPtr aV) (tvPtr luV) (tvPtr permV)
+            )
+            (\env -> cudaLULaunch (sixEvalSize env nSh))
+            ( \extraBuf (HVCons aV HVNil) (HVCons luV (HVCons permV HVNil)) ->
+                let nDim = sixEvalSize (tvDims aV) nSh
+                 in cudaLUKernel nDim extraBuf (tvPtr aV) (tvPtr luV) (tvPtr permV)
+            )
+        )
+          { kpInPlaceInitFrom = [(0, 0)] }
       spec = attachKernelADRule (luFactorADRule @n @a luFactor trsm) spec0
    in callKernelPrim2 spec (HTCons a HTNil)
 
@@ -892,7 +900,7 @@ eigh a =
                    in cudaSymEighKernel nDim True extraBuf (tvPtr aV) (tvPtr wV) (tvPtr qV)
               )
           )
-      spec = attachKernelADRule (eighADRule @n @a eigh) spec0
+      spec = attachKernelADRule (eighADRule @n @a eigh) (spec0 {kpInPlaceInitFrom = [(0, 1)]})
    in callKernelPrim2 spec (HTCons a HTNil)
 
 -- | Eigenvalues-only symmetric \/ Hermitian eigensolver returning real

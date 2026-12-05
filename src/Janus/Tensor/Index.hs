@@ -53,6 +53,7 @@ module Janus.Tensor.Index
     isoSrc,
     isoDst,
     isoDigest,
+    isOrdinalIdentityIso,
     ixId,
     ixSwap,
     ixAssocL,
@@ -678,6 +679,28 @@ evalIsoOrd env = \case
      in \idx ->
           if idx < na1 then ef idx else na2 + eg (idx - na1)
   IsoComp g f -> evalIsoOrd env g . evalIsoOrd env f
+
+-- | True iff @evalIsoOrdE env iso idx == idx@ identically for all indices.
+-- Any 'NReindex' wrapping a bijective 'IxIso' satisfying this predicate is a
+-- zero-copy flat-buffer alias under canonical row-major layout.
+isOrdinalIdentityIso :: IxIso i j -> Bool
+isOrdinalIdentityIso = \case
+  IsoRefl _ -> True
+  IsoAssocL {} -> True
+  IsoAssocR {} -> True
+  IsoUnitL _ -> True
+  IsoUnitLInv _ -> True
+  IsoUnitR _ -> True
+  IsoUnitRInv _ -> True
+  IsoReshape {} -> True
+  IsoTag {} -> True
+  IsoUntag {} -> True
+  IsoProd f g -> isOrdinalIdentityIso f && isOrdinalIdentityIso g
+  IsoSum f g -> isOrdinalIdentityIso f && isOrdinalIdentityIso g
+  IsoComp g f -> isOrdinalIdentityIso f && isOrdinalIdentityIso g
+  IsoSwap {} -> False
+  IsoRev {} -> False
+  IsoShift {} -> False
 
 evalIsoOrdE ::
   ( Num (e Int64),

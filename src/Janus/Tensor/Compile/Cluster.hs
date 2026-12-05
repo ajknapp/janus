@@ -29,6 +29,7 @@ module Janus.Tensor.Compile.Cluster
     SeqScanStep (..),
     SomeScatterOp (..),
     SomeLeafPrologue (..),
+    SomeKernelArgPrologue (..),
     SomeSTInit (..),
 
     -- * Executable Fused Clusters
@@ -44,6 +45,10 @@ module Janus.Tensor.Compile.Cluster
     ILPStats (..),
     emptyILPStats,
     ClusterPlan (..),
+
+    -- * Fused 2D Tiled Transpose Matcher
+    FusedSwap2DMatch (..),
+    matchFusedSwap2D,
   )
 where
 
@@ -52,6 +57,7 @@ import qualified Data.Kind as K
 import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy)
 import qualified Data.Set as Set
+import Data.Type.Equality ((:~:) (..))
 import Janus.Backend.C.Hardware (HardwareProfile)
 import Janus.Tensor.Algebra (SomeCommMonoid, SomeMonoid, SomeSemiring, TensorScalar)
 import Janus.Tensor.Compile.Layout (TensorLayout)
@@ -73,9 +79,26 @@ import Janus.Tensor.IR
     RawNode (..),
     STProgram (..),
     STStmt (..),
+    mkAnnotateExpr,
+    mkBinOp,
+    mkCast,
+    mkCmp,
+    mkGuardedAffine,
+    mkIf,
+    mkImagPart,
+    mkIndex,
+    mkLet,
+    mkMkComplex,
+    mkOrd,
+    mkReadMTab,
+    mkRealPart,
+    mkReduce,
+    mkScalarPrim,
+    mkSelect,
+    mkUnOp,
     rawNodeDigest,
   )
-import Janus.Tensor.Index (SIx)
+import Janus.Tensor.Index (DimEnv, IxIso (..), IxKind (..), IxMorph (..), SIx (..), eqSIx, isOrdinalIdentityIso, sixEvalSize)
 
 -- | A single scalar computation evaluated inside a fused loop body.
 --
@@ -152,6 +175,19 @@ data SomeLeafPrologue (a :: K.Type) where
       lpExpr :: !(RawExpr a)
     } ->
     SomeLeafPrologue a
+
+-- | An inlined pointwise\/reindex expression fused directly into a copy-in
+-- 'ClusterKernelPrim' input argument (evaluated in-place into target output
+-- buffer @kapTargetOutIdx@ with zero intermediate scratch allocation).
+data SomeKernelArgPrologue where
+  SomeKernelArgPrologue ::
+    (TensorScalar a) =>
+    { kapShape :: !(SIx j),
+      kapIxVar :: !Int,
+      kapExpr :: !(RawExpr a),
+      kapTargetOutIdx :: !Int
+    } ->
+    SomeKernelArgPrologue
 
 -- | An inlined producer expression fused directly into an 'STNewMTab' copy loop.
 data SomeSTInit where
@@ -257,6 +293,7 @@ data FusedCluster where
       ckpCallDigest :: !Digest,
       ckpCall :: !(KernelCall inSpecs outSpecs),
       ckpOutputs :: ![(Digest, Int, Int)],
+      ckpArgPrologues :: !(IM.IntMap SomeKernelArgPrologue),
       ckpExtraScratchBytes :: !Int
     } ->
     FusedCluster
@@ -336,8 +373,8 @@ clusterDeps aliases cl =
           foldMap accStmtDeps stms
         ClusterRunST {crstProgram = STProgram stms _, crstInlinedInits = inits, crstPostBindings = post} ->
           foldMap (stStmtDeps inits) stms <> foldMap bindingDeps post
-        ClusterKernelPrim {ckpCall = call} ->
-          hNodeDeps (kcArgs call)
+        ClusterKernelPrim {ckpCall = call, ckpArgPrologues = argProls} ->
+          hNodeDepsWithProls argProls 0 (kcArgs call)
    in Set.difference rawDeps ownOuts
   where
     resolveAlias d =
@@ -346,8 +383,11 @@ clusterDeps aliases cl =
         _ -> d
 
     nodeDep :: RawNode k b -> Set.Set Digest
-    nodeDep (NInput {}) = Set.empty
-    nodeDep n = Set.singleton (resolveAlias (rawNodeDigest n))
+    nodeDep = \case
+      NInput {} -> Set.empty
+      NAnnotate d _ inner | Map.member d aliases -> nodeDep inner
+      NReindex d (MorphIso iso) inner | isOrdinalIdentityIso iso && Map.member d aliases -> nodeDep inner
+      n -> Set.singleton (resolveAlias (rawNodeDigest n))
 
     bindingDeps (SomeClusterBinding {cbExpr = e}) = exprDeps e
 
@@ -361,9 +401,13 @@ clusterDeps aliases cl =
     scatterDeps (SomeScatterOp {scDstIx = ix, scValExpr = vE}) =
       ixDeps ix <> exprDeps vE
 
-    hNodeDeps :: HNodeArgs specs -> Set.Set Digest
-    hNodeDeps HNNil = Set.empty
-    hNodeDeps (HNCons n rest) = nodeDep n <> hNodeDeps rest
+    hNodeDepsWithProls :: IM.IntMap SomeKernelArgPrologue -> Int -> HNodeArgs specs -> Set.Set Digest
+    hNodeDepsWithProls _ _ HNNil = Set.empty
+    hNodeDepsWithProls prols idx (HNCons n rest) =
+      let thisDep = case IM.lookup idx prols of
+            Just (SomeKernelArgPrologue _ _ e _) -> exprDeps e
+            Nothing -> nodeDep n
+       in thisDep <> hNodeDepsWithProls prols (idx + 1) rest
 
     hExprDeps :: HExprArgs ts -> Set.Set Digest
     hExprDeps HANil = Set.empty
@@ -523,3 +567,147 @@ data ClusterPlan = ClusterPlan
     cpIsStatic :: !Bool,
     cpStats :: !ILPStats
   }
+
+--------------------------------------------------------------------------------
+-- Fused 2D Tiled Transpose Matcher (IsoSwap with Optional Virtual Producer/Consumer)
+--------------------------------------------------------------------------------
+
+-- | Matched 2D transpose cluster over destination domain @SIxProd sa sb@
+-- (@cols = size sa@, @rows = size sb@) whose primary binding reads its source
+-- strictly through @IsoSwap sa sb@ (allowing an arbitrary virtual 'NFor'
+-- producer in @fsmSrcExpr@ and arbitrary same-domain epilogue bindings in
+-- @fsmPostBindings@!).
+data FusedSwap2DMatch where
+  FusedSwap2DMatch ::
+    (TensorScalar a) =>
+    { fsmRows :: !Int, -- size sb (src rows / dst cols)
+      fsmCols :: !Int, -- size sa (src cols / dst rows)
+      fsmSrcVar :: !Int, -- fresh index variable bound to src flat ordinal r*cols+c
+      fsmSrcExpr :: !(RawExpr a), -- producer expression in src coordinates
+      fsmDigest :: !Digest,
+      fsmScalarVar :: !Int,
+      fsmManifest :: !Bool,
+      fsmPostBindings :: ![SomeClusterBinding]
+    } ->
+    FusedSwap2DMatch
+
+matchFusedSwap2D ::
+  forall i.
+  DimEnv ->
+  SIx i ->
+  Int ->
+  [SomeClusterBinding] ->
+  Maybe FusedSwap2DMatch
+matchFusedSwap2D dEnv sh ixVar = \case
+  (SomeClusterBinding dig0 sVar0 man0 _ _ expr0 : postBs) ->
+    case sh of
+      SIxProd sa sb ->
+        let cols = sixEvalSize dEnv sa
+            rows = sixEvalSize dEnv sb
+            srcSh = SIxProd sb sa
+            srcVar = ixVar + 900001
+         in if rows >= 16 && cols >= 16
+              then case rewriteExprSwap sa sb srcSh srcVar expr0 of
+                Just (exprSrc, True) ->
+                  Just (FusedSwap2DMatch rows cols srcVar exprSrc dig0 sVar0 man0 postBs)
+                _ -> Nothing
+              else Nothing
+      _ -> Nothing
+  _ -> Nothing
+  where
+    rewriteExprSwap ::
+      forall a b c.
+      SIx a ->
+      SIx b ->
+      SIx (IxProd b a) ->
+      Int ->
+      RawExpr c ->
+      Maybe (RawExpr c, Bool)
+    rewriteExprSwap sa sb srcSh srcVar = goE
+      where
+        goE :: forall t. RawExpr t -> Maybe (RawExpr t, Bool)
+        goE = \case
+          e@(ELit {}) -> Just (e, False)
+          e@(EScalarVar {}) -> Just (e, False)
+          EOrd _ ix -> (\(ix', h) -> (mkOrd ix', h)) <$> goIx ix
+          e@(EShapeSize {}) -> Just (e, False)
+          EUnOp _ op x -> (\(x', h) -> (mkUnOp op x', h)) <$> goE x
+          EBinOp _ op x y -> do
+            (x', h1) <- goE x
+            (y', h2) <- goE y
+            Just (mkBinOp op x' y', h1 || h2)
+          ECmp _ op x y -> do
+            (x', h1) <- goE x
+            (y', h2) <- goE y
+            Just (mkCmp op x' y', h1 || h2)
+          ESelect _ c t f -> do
+            (c', h1) <- goE c
+            (t', h2) <- goE t
+            (f', h3) <- goE f
+            Just (mkSelect c' t' f', h1 || h2 || h3)
+          EIf _ c t f -> do
+            (c', h1) <- goE c
+            (t', h2) <- goE t
+            (f', h3) <- goE f
+            Just (mkIf c' t' f', h1 || h2 || h3)
+          ELet _ v rhs body -> do
+            (r', h1) <- goE rhs
+            (b', h2) <- goE body
+            Just (mkLet v r' b', h1 || h2)
+          ECast _ x -> (\(x', h) -> (mkCast x', h)) <$> goE x
+          ERealPart _ x -> (\(x', h) -> (mkRealPart x', h)) <$> goE x
+          EImagPart _ x -> (\(x', h) -> (mkImagPart x', h)) <$> goE x
+          EMkComplex _ r im -> do
+            (r', h1) <- goE r
+            (i', h2) <- goE im
+            Just (mkMkComplex r' i', h1 || h2)
+          EIndex _ n ix -> (\(ix', h) -> (mkIndex n ix', h)) <$> goIx ix
+          EReduce _ m s v body ->
+            if v == ixVar
+              then Just (mkReduce m s v body, False)
+              else (\(b', h) -> (mkReduce m s v b', h)) <$> goE body
+          EScalarPrim _ spec args -> (\(a', h) -> (mkScalarPrim spec a', h)) <$> goH args
+          EAnnotate _ attrs x -> (\(x', h) -> (mkAnnotateExpr attrs x', h)) <$> goE x
+          e@(EReadSTRef {}) -> Just (e, False)
+          EReadMTab _ tid s ix -> (\(ix', h) -> (mkReadMTab tid s ix', h)) <$> goIx ix
+          ERunSTScalar {} -> Nothing
+          EGuardedAffine _ aff ix dv body -> do
+            (ix', h1) <- goIx ix
+            if dv == ixVar
+              then Just (mkGuardedAffine aff ix' dv body, h1)
+              else do
+                (b', h2) <- goE body
+                Just (mkGuardedAffine aff ix' dv b', h1 || h2)
+
+        goH :: HExprArgs ts -> Maybe (HExprArgs ts, Bool)
+        goH HANil = Just (HANil, False)
+        goH (HACons e rest) = do
+          (e', h1) <- goE e
+          (r', h2) <- goH rest
+          Just (HACons e' r', h1 || h2)
+
+        goIx :: forall k. IxExpr k -> Maybe (IxExpr k, Bool)
+        goIx = \case
+          ix@(RIxVar v _) ->
+            if v == ixVar then Nothing else Just (ix, False)
+          ix@(RIxConst {}) -> Just (ix, False)
+          RIxPair x y -> do
+            (x', h1) <- goIx x
+            (y', h2) <- goIx y
+            Just (RIxPair x' y', h1 || h2)
+          RIxFst p -> (\(p', h) -> (RIxFst p', h)) <$> goIx p
+          RIxSnd p -> (\(p', h) -> (RIxSnd p', h)) <$> goIx p
+          RIxInL s x -> (\(x', h) -> (RIxInL s x', h)) <$> goIx x
+          RIxInR s y -> (\(y', h) -> (RIxInR s y', h)) <$> goIx y
+          RIxTag p x -> (\(x', h) -> (RIxTag p x', h)) <$> goIx x
+          RIxUntag x -> (\(x', h) -> (RIxUntag x', h)) <$> goIx x
+          RIxApplyIso iso inner ->
+            case (iso, inner) of
+              (IsoSwap sa' sb', RIxVar v _)
+                | v == ixVar,
+                  Just Refl <- eqSIx sa sa',
+                  Just Refl <- eqSIx sb sb' ->
+                    Just (RIxVar srcVar srcSh, True)
+              _ -> (\(x', h) -> (RIxApplyIso iso x', h)) <$> goIx inner
+          RIxApplyPrism pr inner -> (\(x', h) -> (RIxApplyPrism pr x', h)) <$> goIx inner
+          RIxFromOrd s e -> (\(e', h) -> (RIxFromOrd s e', h)) <$> goE e

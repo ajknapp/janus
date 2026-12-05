@@ -181,6 +181,12 @@ data KernelPrimSpec (inSpecs :: [(IxKind, K.Type)]) (outSpecs :: [(IxKind, K.Typ
     kpPurity :: !PrimPurity,
     kpOutShapes :: !(HShapes outSpecs),
     kpExtraScratchBytes :: !(DimEnv -> Int),
+    -- | Optional pairs @(inIdx, outIdx)@ declaring that the kernel's first step
+    -- copies input @inIdx@ 1-to-1 into output @outIdx@, and that the kernel
+    -- handles @inPtr == outPtr@ safely in-place. Allows @OptILP@ to evaluate
+    -- virtual 'NFor' input prologues directly into output buffer @outIdx@ with
+    -- zero intermediate scratch allocation and zero copy pass.
+    kpInPlaceInitFrom :: ![(Int, Int)],
     kpLowerCPU ::
       forall m e.
       (CmdParWorker m e) =>
@@ -206,6 +212,7 @@ mkKernelPrimCPU name outSh cpuLower =
       kpPurity = PrimPure,
       kpOutShapes = HSCons outSh HSNil,
       kpExtraScratchBytes = const 0,
+      kpInPlaceInitFrom = [],
       kpLowerCPU = \_ ins (HVCons outV HVNil) -> cpuLower ins outV,
       kpLowerCPUSIMD = Nothing,
       kpLowerCUDA = Nothing,
@@ -227,6 +234,7 @@ mkKernelPrim name outSh cpuLower mkLaunch cudaLower =
       kpPurity = PrimPure,
       kpOutShapes = HSCons outSh HSNil,
       kpExtraScratchBytes = const 0,
+      kpInPlaceInitFrom = [],
       kpLowerCPU = \_ ins (HVCons outV HVNil) -> cpuLower ins outV,
       kpLowerCPUSIMD = Nothing,
       kpLowerCUDA = Just (CUDAKernelLowering mkLaunch (\_ ins (HVCons outV HVNil) -> cudaLower ins outV)),
@@ -245,6 +253,7 @@ mkMultiKernelPrimCPU name outShs cpuLower =
       kpPurity = PrimPure,
       kpOutShapes = outShs,
       kpExtraScratchBytes = const 0,
+      kpInPlaceInitFrom = [],
       kpLowerCPU = \_ -> cpuLower,
       kpLowerCPUSIMD = Nothing,
       kpLowerCUDA = Nothing,
@@ -265,6 +274,7 @@ mkMultiKernelPrim name outShs cpuLower mkLaunch cudaLower =
       kpPurity = PrimPure,
       kpOutShapes = outShs,
       kpExtraScratchBytes = const 0,
+      kpInPlaceInitFrom = [],
       kpLowerCPU = \_ -> cpuLower,
       kpLowerCPUSIMD = Nothing,
       kpLowerCUDA = Just (CUDAKernelLowering mkLaunch (\_ -> cudaLower)),
@@ -288,6 +298,7 @@ mkMultiKernelPrimFull name outShs scratchFn cpuLower simdLower mkLaunch cudaLowe
       kpPurity = PrimPure,
       kpOutShapes = outShs,
       kpExtraScratchBytes = scratchFn,
+      kpInPlaceInitFrom = [],
       kpLowerCPU = cpuLower,
       kpLowerCPUSIMD = Just (CPUKernelSIMDLowering simdLower),
       kpLowerCUDA = Just (CUDAKernelLowering mkLaunch cudaLower),

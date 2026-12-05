@@ -16,6 +16,7 @@ module Janus.Tensor.Compile.Fuse
   ( FuseConfig (..),
     defaultFuseConfig,
     fuseNode,
+    absorbIsoOperand,
     substIxVar,
     substIxVarInIx,
     substIxVarWithFresh,
@@ -87,8 +88,10 @@ import Janus.Tensor.Index
     IxMorph (..),
     SIx,
     eqSIx,
+    isoSrc,
     ixCompIso,
     ixCompPrism,
+    sixFlatDims,
   )
 
 data FuseConfig = FuseConfig
@@ -250,7 +253,7 @@ fuseNode cfg n0 =
       NAssocScan _ m s xs ->
         mkAssocScan m s <$> goNode xs
       NContract _ sr spec -> do
-        ops' <- mapM (\(ContractOperand opN ls) -> (`ContractOperand` ls) <$> goNode opN) (csOperands spec)
+        ops' <- mapM (\(ContractOperand opN ls) -> (\n' -> let op = ContractOperand n' ls in if fcFuseReindex cfg then absorbIsoOperand op else op) <$> goNode opN) (csOperands spec)
         pure (mkContract sr (spec {csOperands = ops'}))
       NKernelPrim _ call idx ->
         (\args' -> mkKernelPrimOut (mkKernelCall (kcSpec call) args') idx) <$> goHNodes (kcArgs call)
@@ -809,3 +812,56 @@ substIxVarM freeIx freeSc mTarget0 repl ixRen0 scRen0 = go mTarget0 ixRen0 scRen
             STFor s v' <$> mapM (goSTStmt mTarget' ixRen' scRen) body
       STWhile c body -> STWhile <$> go mTarget ixRen scRen c <*> mapM (goSTStmt mTarget ixRen scRen) body
       STWhen c body -> STWhen <$> go mTarget ixRen scRen c <*> mapM (goSTStmt mTarget ixRen scRen) body
+
+-- | Attempt to absorb a bijective 'IxIso' reindex (including 'IsoSwap',
+-- nested 'IsoProd' batched transposes, 'IsoAssocL'/'IsoAssocR', 'IsoUnit*',
+-- 'IsoTag'/'IsoUntag', and same-rank 'IsoReshape') directly into a
+-- 'ContractOperand''s axis label list at zero runtime copy cost!
+absorbIsoOperand ::
+  forall a.
+  (TensorScalar a) =>
+  ContractOperand a ->
+  ContractOperand a
+absorbIsoOperand op@(ContractOperand rawN labels) =
+  case stripAnn rawN of
+    NReindex _ (MorphIso iso) inner ->
+      case transformLabels iso labels of
+        Just labels' -> absorbIsoOperand (ContractOperand inner labels')
+        Nothing -> op
+    _ -> op
+  where
+    stripAnn :: RawNode j b -> RawNode j b
+    stripAnn (NAnnotate _ _ inner) = stripAnn inner
+    stripAnn n = n
+
+    transformLabels :: IxIso p q -> [Int] -> Maybe [Int]
+    transformLabels iso ls = case iso of
+      IsoRefl _ -> Just ls
+      IsoAssocL {} -> Just ls
+      IsoAssocR {} -> Just ls
+      IsoUnitL {} -> Just ls
+      IsoUnitLInv {} -> Just ls
+      IsoUnitR {} -> Just ls
+      IsoUnitRInv {} -> Just ls
+      IsoTag {} -> Just ls
+      IsoUntag {} -> Just ls
+      IsoReshape sSrc sDst ->
+        if sixFlatDims sSrc == sixFlatDims sDst then Just ls else Nothing
+      IsoSwap sA _ ->
+        let k = length (sixFlatDims sA)
+         in if k <= length ls
+              then let (aLs, bLs) = splitAt k ls in Just (bLs <> aLs)
+              else Nothing
+      IsoProd f g ->
+        let k = length (sixFlatDims (isoSrc f))
+         in if k <= length ls
+              then do
+                let (ls1, ls2) = splitAt k ls
+                ls1' <- transformLabels f ls1
+                ls2' <- transformLabels g ls2
+                Just (ls1' <> ls2')
+              else Nothing
+      IsoComp g f -> do
+        ls1 <- transformLabels f ls
+        transformLabels g ls1
+      _ -> Nothing

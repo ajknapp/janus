@@ -357,6 +357,7 @@ test-suite janus-test
                       Test.Janus.Tensor.Linalg
                       Test.Janus.Tensor.Optimize
                       Test.Janus.Tensor.Validation
+                      Test.Janus.Tensor.VirtualFusion
                       Test.Janus.Tensor.AD.ForwardReverse
                       Test.Janus.Tensor.AD.AlgebraicAndST
                       Test.Janus.Tensor.AD.LaplacianAndInverse

@@ -39,6 +39,7 @@ module Janus.Tensor.Compile.ILP.Model
   )
 where
 
+import Control.Applicative ((<|>))
 import Control.Monad (forM_, when)
 import Control.Monad.State.Strict (State, gets, modify', runState)
 import qualified Data.ByteString as BS
@@ -46,7 +47,7 @@ import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
 import Data.List (sort, sortOn)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isJust)
+import Data.Maybe (isJust, isNothing)
 import Data.Proxy (Proxy (..))
 import qualified Data.Set as Set
 import qualified Data.Text as Text
@@ -60,6 +61,7 @@ import Janus.Tensor.Compile.Cluster
   ( FusedCluster (..),
     SeqScanStep (..),
     SomeClusterBinding (..),
+    SomeKernelArgPrologue (..),
     SomeLeafPrologue (..),
     SomeSTInit (..),
     SomeScatterOp (..),
@@ -67,7 +69,7 @@ import Janus.Tensor.Compile.Cluster
     clusterDeps,
     clusterManifestOutputs,
   )
-import Janus.Tensor.Compile.Fuse (substIxVarInIxWithFresh, substIxVarWithFresh)
+import Janus.Tensor.Compile.Fuse (absorbIsoOperand, substIxVarInIxWithFresh, substIxVarWithFresh)
 import Janus.Tensor.Compile.ILP.Cost
   ( ILPCostModel (..),
     evalSIxSafe,
@@ -107,6 +109,7 @@ import Janus.Tensor.Compile.Schedule (align64, kernelOutEntries, stageExtraBytes
 import Janus.Tensor.Contract.Hypergraph
   ( BinaryStepMeta (..),
     ContractionTree (..),
+    Hypergraph (..),
     fromContractSpec,
   )
 import Janus.Tensor.Contract.Plan (PlanConfig, planContraction)
@@ -153,11 +156,11 @@ import Janus.Tensor.IR
 import Janus.Tensor.Index
   ( DimEnv,
     DimSpec (..),
-    IxIso (..),
     IxMorph (..),
     SIx (..),
     SomeSIx (..),
     eqSIx,
+    isOrdinalIdentityIso,
     sixDigest,
     sixFlatDims,
     sixStaticSize,
@@ -209,7 +212,7 @@ data EdgeRole
   | RoleScanInput
   | RoleContractOp !Int
   | RoleSTInit !Int
-  | RoleKernelArg
+  | RoleKernelArg !Int
   deriving stock (Eq, Ord, Show)
 
 data FGNode = FGNode
@@ -248,78 +251,97 @@ data FusionGraph = FusionGraph
     fgRootId :: !Int,
     fgRootIds :: !IS.IntSet,
     fgAliases :: !(Map.Map Digest Digest),
+    fgRowMajorLocked :: !(Set.Set Digest),
     fgAllStatic :: !Bool,
     fgMaxVarId :: !Int,
     fgDimEnv :: !DimEnv
   }
 
 --------------------------------------------------------------------------------
--- 2. Preprocessing: Zero-Copy NAnnotate Aliasing & IsoSwap Contraction Absorption
+-- 2. Preprocessing: Zero-Copy NAnnotate & Identity-Iso Aliasing
 --------------------------------------------------------------------------------
 
--- | Strip outer 'NAnnotate' layers, returning the underlying node, recorded
--- aliases, and the outermost explicit 'TensorLayout' hint (if any).
-stripAnnotateWithLayout :: RawNode i a -> (RawNode i a, [(Digest, Digest)], Maybe TensorLayout)
-stripAnnotateWithLayout = go [] Nothing
-  where
-    go acc mLay (NAnnotate d attrs inner) =
-      let mLay' = case mLay of
-            Just _ -> mLay
-            Nothing -> lookupPrimAttr layoutHintAttrKey attrs
-          (base, more, finLay) = go acc mLay' inner
-          baseD = rawNodeDigest base
-       in (base, (d, baseD) : more, finLay)
-    go acc mLay n = (n, acc, mLay)
+data SomeTypedNode a where
+  SomeTypedNode :: !(RawNode j a) -> SomeTypedNode a
 
-stripAnnotate :: RawNode i a -> (RawNode i a, [(Digest, Digest)])
-stripAnnotate n = let (b, a, _) = stripAnnotateWithLayout n in (b, a)
+isNInputNode :: RawNode j a -> Bool
+isNInputNode (NInput {}) = True
+isNInputNode _ = False
 
--- | Attempt to absorb a bijective 'IxIso' reindex directly into a
--- 'ContractOperand''s axis label list at zero runtime copy cost!
-absorbIsoOperand ::
-  forall a.
+-- | Strip outer 'NAnnotate' layers AND zero-copy ordinal-identity 'NReindex'
+-- views ('IsoRefl', 'IsoAssocL'/'R', 'IsoUnit*', 'IsoTag'/'Untag', 'IsoReshape',
+-- and 'IsoProd'/'IsoSum'/'IsoComp' of identity isos), returning the underlying
+-- node, recorded aliases, outermost explicit 'TensorLayout' hint, and any base
+-- digests whose physical layout must stay canonical row-major because a
+-- shape-changing reshape/unit-iso aliases them.
+stripZeroCopyViews ::
+  forall i a.
   (TensorScalar a) =>
-  ContractOperand a ->
-  ContractOperand a
-absorbIsoOperand op@(ContractOperand rawN labels) =
-  let (n0, _) = stripAnnotate rawN
-   in case n0 of
-        NReindex _ (MorphIso iso) inner ->
-          case transformLabels iso labels of
-            Just labels' -> absorbIsoOperand (ContractOperand inner labels')
-            Nothing -> op
-        _ -> op
+  Bool -> -- isRoot (never strip NReindex directly wrapping NInput at root!)
+  RawNode i a ->
+  (SomeTypedNode a, [(Digest, Digest)], Maybe TensorLayout, [Digest])
+stripZeroCopyViews isRoot = go isRoot Nothing
   where
-    transformLabels :: IxIso p q -> [Int] -> Maybe [Int]
-    transformLabels iso ls = case iso of
-      IsoRefl _ -> Just ls
-      IsoAssocL {} -> Just ls
-      IsoAssocR {} -> Just ls
-      IsoUnitL {} -> Just ls
-      IsoUnitLInv {} -> Just ls
-      IsoUnitR {} -> Just ls
-      IsoUnitRInv {} -> Just ls
-      IsoTag {} -> Just ls
-      IsoUntag {} -> Just ls
-      IsoSwap sA _ ->
-        let k = length (sixFlatDims sA)
-         in if k <= length ls
-              then let (aLs, bLs) = splitAt k ls in Just (bLs <> aLs)
-              else Nothing
-      IsoComp g f -> do
-        ls1 <- transformLabels f ls
-        transformLabels g ls1
-      _ -> Nothing
+    go :: forall j. Bool -> Maybe TensorLayout -> RawNode j a -> (SomeTypedNode a, [(Digest, Digest)], Maybe TensorLayout, [Digest])
+    go atRoot mLay n = case n of
+      NAnnotate d attrs inner ->
+        let mLay' = case mLay of
+              Just _ -> mLay
+              Nothing -> lookupPrimAttr layoutHintAttrKey attrs
+         in case go atRoot mLay' inner of
+              (base@(SomeTypedNode baseN), more, finLay, locked) ->
+                (base, (d, rawNodeDigest baseN) : more, finLay, locked)
+      NReindex d (MorphIso iso) inner
+        | isOrdinalIdentityIso iso,
+          isNothing mLay ->
+            case go False Nothing inner of
+              (base@(SomeTypedNode baseN), more, innerLay, locked) ->
+                let baseIsRowMajOk = case innerLay of
+                      Nothing -> True
+                      Just lay -> layoutIsRowMajor (length (sixFlatDims (rawNodeShape baseN))) lay
+                 in if baseIsRowMajOk && not (atRoot && isNInputNode baseN)
+                      then
+                        let baseD = rawNodeDigest baseN
+                            dimsChanged = sixFlatDims (rawNodeShape n) /= sixFlatDims (rawNodeShape baseN)
+                            locked' = if dimsChanged then baseD : locked else locked
+                         in (base, (d, baseD) : more, innerLay, locked')
+                      else (SomeTypedNode n, [], mLay, [])
+      _ -> (SomeTypedNode n, [], mLay, [])
 
--- | Check whether a planned contraction tree's root step is a canonical 2D
--- tiled GEMM @A[m,k] * B[k,n] -> C[m,n]@ (which prefers manifest pointers on GPU).
-isCanonicalTiled2D :: ContractionTree -> Bool
-isCanonicalTiled2D (CBinary meta (CLeaf _ _) (CLeaf _ _)) =
-  case (bsBatch meta, bsM meta, bsN meta, bsK meta, bsLhsLabels meta, bsRhsLabels meta, bsOutLabels meta) of
-    ([], [mAx], [nAx], [kAx], [l0, l1], [r0, r1], [o0, o1]) ->
-      l0 == mAx && l1 == kAx && r0 == kAx && r1 == nAx && o0 == mAx && o1 == nAx
-    _ -> False
-isCanonicalTiled2D _ = False
+-- | Compute the true tiled evaluation reuse factor of leaf operand @targetEid@
+-- inside a planned 'ContractionTree' (how many times each element of that leaf
+-- is evaluated when packed into CPU BLIS L1/L2 panels or CUDA @__shared__@ tiles).
+leafTiledReuse :: Bool -> IM.IntMap Int -> ContractionTree -> Int -> Double
+leafTiledReuse isCUDA verts tr targetEid =
+  case findLeafStep tr of
+    Nothing -> 1.0
+    Just (isLhs, meta) ->
+      let mDim = product [IM.findWithDefault 1 v verts | v <- bsM meta]
+          nDim = product [IM.findWithDefault 1 v verts | v <- bsN meta]
+          kDim = product [IM.findWithDefault 1 v verts | v <- bsK meta]
+       in if null (bsK meta)
+            then 1.0
+            else
+              if isCUDA
+                then
+                  let (bm, bn) =
+                        if mDim >= 64 && nDim >= 64 && kDim >= 8
+                          then (128, 128)
+                          else (32, 32)
+                   in if isLhs
+                        then fromIntegral (max 1 ((nDim + bn - 1) `div` bn))
+                        else fromIntegral (max 1 ((mDim + bm - 1) `div` bm))
+                else
+                  if isLhs && mDim >= 2 && nDim >= 2 && kDim >= 2
+                    then fromIntegral (max 1 ((nDim + 255) `div` 256))
+                    else 1.0
+  where
+    findLeafStep (CLeaf _ _) = Nothing
+    findLeafStep (CBinary meta l r) =
+      case (l, r) of
+        (CLeaf eid _, _) | eid == targetEid -> Just (True, meta)
+        (_, CLeaf eid _) | eid == targetEid -> Just (False, meta)
+        _ -> findLeafStep l <|> findLeafStep r
 
 --------------------------------------------------------------------------------
 -- 3. Fusion Graph Extraction
@@ -331,6 +353,7 @@ data ExtractState = ExtractState
     esNodes :: !(IM.IntMap FGNode),
     esEdgeMap :: !(Map.Map (Int, Int) FGEdge),
     esAliases :: !(Map.Map Digest Digest),
+    esRowMajorLocked :: !(Set.Set Digest),
     esAllStatic :: !Bool,
     esMaxVar :: !Int
   }
@@ -409,10 +432,11 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
             esNodes = IM.empty,
             esEdgeMap = Map.empty,
             esAliases = Map.empty,
+            esRowMajorLocked = Set.empty,
             esAllStatic = True,
             esMaxVar = 0
           }
-      (rootIds, finSt) = runState (mapM (\(SomeRawNode n) -> visitNode n) roots0) initSt
+      (rootIds, finSt) = runState (mapM (\(SomeRawNode n) -> visitNodeWith True n) roots0) initSt
       primaryRoot = case rootIds of
         (r : _) -> r
         [] -> error "extractFusionGraphMulti: empty root list"
@@ -424,6 +448,7 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
           fgRootId = primaryRoot,
           fgRootIds = IS.fromList rootIds,
           fgAliases = esAliases finSt,
+          fgRowMajorLocked = esRowMajorLocked finSt,
           fgAllStatic = esAllStatic finSt,
           fgMaxVarId = esMaxVar finSt,
           fgDimEnv = dEnv
@@ -463,19 +488,30 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
           canInl =
             fgeCanInline e
               && fgnInlinable srcN
-              && fgnKind dstN /= NKKernelPrim
-              && ( case fgnKind dstN of
-                     NKContract ->
-                       not (p1TargetCUDA cfg && maybe False isCanonicalTiled2D (fgnContractTree dstN))
-                     _ -> True
-                 )
        in e {fgeCanCluster = canClus, fgeCanInline = canInl}
 
     visitNode :: forall j b. (TensorScalar b) => RawNode j b -> State ExtractState Int
-    visitNode raw0 = do
-      let (node0, annAliases, mLayoutHint) = stripAnnotateWithLayout raw0
+    visitNode = visitNodeWith False
+
+    visitNodeWith :: forall j b. (TensorScalar b) => Bool -> RawNode j b -> State ExtractState Int
+    visitNodeWith isRoot raw0 =
+      case stripZeroCopyViews isRoot raw0 of
+        (SomeTypedNode node0, annAliases, mLayoutHint, lockedDigs) ->
+          visitUnwrapped node0 annAliases mLayoutHint lockedDigs
+
+    visitUnwrapped ::
+      forall j b.
+      (TensorScalar b) =>
+      RawNode j b ->
+      [(Digest, Digest)] ->
+      Maybe TensorLayout ->
+      [Digest] ->
+      State ExtractState Int
+    visitUnwrapped node0 annAliases mLayoutHint lockedDigs = do
       forM_ annAliases (uncurry recordAlias)
-      -- Absorb zero-copy IsoSwap / IsoReshape into NContract operands
+      forM_ lockedDigs $ \ld ->
+        modify' (\st -> st {esRowMajorLocked = Set.insert ld (esRowMajorLocked st)})
+      -- Absorb zero-copy IsoSwap / IsoProd / IsoReshape into NContract operands
       let node = case node0 of
             NContract _ sr spec ->
               let ops' = map absorbIsoOperand (csOperands spec)
@@ -550,15 +586,25 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
                     ( \(eid, ContractOperand opN _) -> do
                         srcId <- visitNode opN
                         let srcElems = max 1 (evalSIxSafe defDyn dEnv (rawNodeShape opN))
-                            mult = max 1.0 (fromIntegral nElems / fromIntegral srcElems)
-                        pure (srcId, False, True, mult, 0.25, RoleContractOp eid)
+                            -- True tiled panel/CTA reuse factor (so relEdgeMult == reuse
+                            -- and readCostOf accounts for exact physical bytes read!).
+                            reuse = leafTiledReuse (p1TargetCUDA cfg) (hgVerts hg) tree eid
+                            mult = reuse * (fromIntegral srcElems / fromIntegral (max 1 nElems))
+                        pure (srcId, False, True, mult, 0.0, RoleContractOp eid)
                     )
                     (zip [0 ..] (csOperands spec))
                 pure (SomeSIx sh, nElems, NKContract, False, False, 16.0, Just tree, ex, opEdges)
               NKernelPrim _ call _ -> do
                 argIds <- visitHNodeArgs (kcArgs call)
+                curNodes <- gets esNodes
                 let spec = kcSpec call
-                    es = [(aid, False, False, 1.0, 0.0, RoleKernelArg) | aid <- argIds]
+                    inPlaceSet = IS.fromList (map fst (kpInPlaceInitFrom spec))
+                    es =
+                      [ let srcSz = fromIntegral (max 1 (fgnNumElems (curNodes IM.! aid))) :: Double
+                            mult = srcSz / fromIntegral (max 1 nElems)
+                         in (aid, False, IS.member idx inPlaceSet, mult, 0.0, RoleKernelArg idx)
+                        | (idx, aid) <- zip [0 ..] argIds
+                      ]
                     eff = kpPurity spec == PrimEffectful
                     ex = align64 (kpExtraScratchBytes spec dEnv)
                 pure (SomeSIx sh, nElems, NKKernelPrim, False, eff, 16.0, Nothing, ex, es)
@@ -660,7 +706,9 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
         srcId <- visitNode n
         ixEs <- collectIxDeps mLoop mult ix
         let (is1to1, sp) = case mLoop of
-              Just lv -> ixGatherInfo lv ix
+              Just lv -> case rawNodeShape n of
+                SIxUnit -> (True, 0.0)
+                _ -> ixGatherInfo lv ix
               Nothing -> (False, 0.25)
             -- Only allow cluster-fusion when we are NOT nested inside an inner reduction/loop (mult == 1.0)
             canC = is1to1 && mult == 1.0
@@ -1381,15 +1429,16 @@ buildPhase1MILP cfg fg = do
         d = length dims
         outEs = IM.findWithDefault [] nid outAdjAll
         isExtBoundary = fgnKind n == NKInput || IS.member nid rootIds
+        isRowMajLocked = Set.member (fgnDigest n) (fgRowMajorLocked fg)
         -- Every internal tensor operation (everything except external inputs
         -- and program output roots) has full layout-aware lowering on CPU and
         -- CUDA, so Phase-1 ILP can freely optimize physical data layouts for
         -- all internal intermediates.
         cands =
           case fgnLayoutHint n of
-            Just pinned | not isExtBoundary -> [pinned]
+            Just pinned | not isExtBoundary && not isRowMajLocked -> [pinned]
             _ ->
-              if isExtBoundary || not (p1EnableLayoutOpt cfg) || d <= 1
+              if isExtBoundary || isRowMajLocked || not (p1EnableLayoutOpt cfg) || d <= 1
                 then [rowMajorLayout d]
                 else
                   let hasMulti =
@@ -1486,10 +1535,6 @@ buildPhase1MILP cfg fg = do
     forM_nodes :: [FGNode] -> (FGNode -> MILPBuilder b) -> MILPBuilder [b]
     forM_nodes xs f = mapM f xs
 
-    (<|>) :: Maybe a -> Maybe a -> Maybe a
-    Just a <|> _ = Just a
-    Nothing <|> b = b
-
 computeReachability :: FusionGraph -> IM.IntMap IS.IntSet
 computeReachability fg =
   let nodes = IM.elems (fgNodes fg)
@@ -1560,16 +1605,19 @@ solvePhase1Fusion cfg fg = do
          in case (Map.lookup d' chosenLayouts, Map.lookup d' chosenDims) of
               (Just lay, Just ds) | not (layoutIsRowMajor (length ds) lay) -> Just (product ds)
               _ -> Nothing
-      argsStageBytes :: HNodeArgs specs -> Int
-      argsStageBytes HNNil = 0
-      argsStageBytes (HNCons (argN :: RawNode sh b) rest) =
-        let b = maybe 0 (\nEl -> align64 (nEl * sizeOf (undefined :: b))) (customCanonicalElems (rawNodeDigest argN))
-         in b + argsStageBytes rest
+      argsStageBytes :: IM.IntMap SomeKernelArgPrologue -> Int -> HNodeArgs specs -> Int
+      argsStageBytes _ _ HNNil = 0
+      argsStageBytes argProls idx (HNCons (argN :: RawNode sh b) rest) =
+        let b =
+              if IM.member idx argProls
+                then 0
+                else maybe 0 (\nEl -> align64 (nEl * sizeOf (undefined :: b))) (customCanonicalElems (rawNodeDigest argN))
+         in b + argsStageBytes argProls (idx + 1) rest
       patchKernelPrimScratch = \case
-        ClusterKernelPrim cid callD call outs baseExtra ->
+        ClusterKernelPrim cid callD call outs argProls baseExtra ->
           let outB = sum [maybe 0 (\outN -> align64 (outN * eb)) (customCanonicalElems d) | (d, _, eb) <- outs]
-              inB = argsStageBytes (kcArgs call)
-           in ClusterKernelPrim cid callD call outs (baseExtra + outB + inB)
+              inB = argsStageBytes argProls 0 (kcArgs call)
+           in ClusterKernelPrim cid callD call outs argProls (baseExtra + outB + inB)
         cl -> cl
       clustersPatched = map patchKernelPrimScratch clusters
   if Set.null missing
@@ -1735,7 +1783,7 @@ reconstructClusters cfg fg sol vars =
                         then inlineNodeAt srcN ix'
                         else case (IM.lookup srcId regMap, mLV) of
                           (Just sVar, Just lv)
-                            | ixIsSimpleVar lv ix' ->
+                            | (case rawNodeShape rawN of SIxUnit -> True; _ -> False) || ixIsSimpleVar lv ix' ->
                                 -- Vertical/diagonal register fusion!
                                 pure (mkScalarVar sVar (Text.pack ("fused_" <> show srcId)))
                           _ -> pure (mkIndex rawN ix')
@@ -1911,9 +1959,23 @@ reconstructClusters cfg fg sol vars =
                       _ -> error "buildCluster: expected NRunAccum"
                   [n] | fgnKind n == NKKernelPrim ->
                     case fgnRaw n of
-                      SomeRawNode (NKernelPrim _ call _) ->
+                      SomeRawNode (NKernelPrim _ call _) -> do
                         let outs = kernelOutEntries (fgDimEnv fg) call
-                         in pure (ClusterKernelPrim cid (kcDigest call) call outs (fgnExtraScratch n))
+                            inPlaceMap = kpInPlaceInitFrom (kcSpec call)
+                            collectArgProls :: Int -> HNodeArgs specs -> State Int (IM.IntMap SomeKernelArgPrologue)
+                            collectArgProls _ HNNil = pure IM.empty
+                            collectArgProls idx (HNCons (argN :: RawNode sh b) rest) = do
+                              restMap <- collectArgProls (idx + 1) rest
+                              case (lookup idx inPlaceMap, lookupByDigest (rawNodeDigest argN)) of
+                                (Just targetOutIdx, Just srcN)
+                                  | isInlined (fgnId srcN) (fgnId n) -> do
+                                      lv <- freshVar
+                                      let sh = rawNodeShape argN
+                                      e' <- rewriteExpr (fgnId n) Nothing IM.empty (mkIndex argN (RIxVar lv sh))
+                                      pure (IM.insert idx (SomeKernelArgPrologue sh lv e' targetOutIdx) restMap)
+                                _ -> pure restMap
+                        argProls <- collectArgProls 0 (kcArgs call)
+                        pure (ClusterKernelPrim cid (kcDigest call) call outs argProls (fgnExtraScratch n))
                       _ -> error "buildCluster: expected NKernelPrim"
                   (firstN : _) ->
                     -- Pure ClusterFor over shared domain!
