@@ -16,6 +16,7 @@ module Janus.Tensor.Compile.Fuse
   ( FuseConfig (..),
     defaultFuseConfig,
     fuseNode,
+    canonicalizeForILP,
     absorbIsoOperand,
     substIxVar,
     substIxVarInIx,
@@ -30,7 +31,7 @@ import qualified Data.IntSet as IS
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import Data.Type.Equality ((:~:) (..))
-import Data.Typeable (eqT)
+import Data.Typeable (Typeable, eqT)
 import Janus.Tensor.Algebra (TensorScalar)
 import Janus.Tensor.Compile.CSE (cseRawNode, maxVarInIx, maxVarInRawExpr)
 import Janus.Tensor.Contract.Recognize (recognizeContractions)
@@ -48,6 +49,7 @@ import Janus.Tensor.IR
     RawNode (..),
     STProgram (..),
     STStmt (..),
+    ScalarUnOp (..),
     ixExprShape,
     mkAnnotateExpr,
     mkAnnotateNode,
@@ -347,10 +349,171 @@ fuseNode cfg n0 =
 simplifyReindex :: (TensorScalar a) => IxMorph i j -> RawNode j a -> RawNode i a
 simplifyReindex (MorphIso (IsoRefl _)) inner = inner
 simplifyReindex (MorphIso iso1) (NReindex _ (MorphIso iso2) inner) =
-  mkReindex (MorphIso (ixCompIso iso2 iso1)) inner
+  case ixCompIso iso2 iso1 of
+    IsoRefl _ -> inner
+    comp -> mkReindex (MorphIso comp) inner
 simplifyReindex (MorphPrism p1) (NReindex _ (MorphPrism p2) inner) =
   mkReindex (MorphPrism (ixCompPrism p2 p1)) inner
 simplifyReindex m inner = mkReindex m inner
+
+-- | Pure, non-inlining pre-ILP IR canonicalization pass (memoized in @O(|V|+|E|)@):
+-- collapses chained 'NReindex' optics (e.g., @IsoSwap . IsoSwap = id@),
+-- simplifies index projections ('RIxFst'/'RIxSnd'/'RIxUntag'/'IsoSwap' on pairs),
+-- folds pure constant-literal tables, and applies exact algebraic/boolean
+-- identities without preempting Phase-1 HiGHS fusion decisions.
+data CanonExprBox where
+  CanonExprBox :: (Typeable b) => !(RawExpr b) -> CanonExprBox
+
+type CanonState = (Map.Map Digest FusedNodeBox, Map.Map Digest CanonExprBox)
+
+canonicalizeForILP :: (TensorScalar a) => RawNode i a -> RawNode i a
+canonicalizeForILP root = evalState (goNode root) (Map.empty, Map.empty)
+  where
+    goNode :: forall j b. (TensorScalar b) => RawNode j b -> State CanonState (RawNode j b)
+    goNode node = do
+      let dig = rawNodeDigest node
+          sh0 = rawNodeShape node
+      mHit <- gets (Map.lookup dig . fst)
+      case mHit of
+        Just (FusedNodeBox sh' (n' :: RawNode j' b'))
+          | Just Refl <- eqT @b @b', Just Refl <- eqSIx sh0 sh' -> pure n'
+        _ -> do
+          res <- canonNode node
+          modify' (\(nm, em) -> (Map.insert dig (FusedNodeBox sh0 res) nm, em))
+          pure res
+
+    canonNode :: forall j b. (TensorScalar b) => RawNode j b -> State CanonState (RawNode j b)
+    canonNode = \case
+      n@(NInput {}) -> pure n
+      NFor _ s v body -> mkFor s v <$> goExpr body
+      NReindex _ m inner -> simplifyReindex m <$> goNode inner
+      NScatter _ cm si sj v dstIx valE -> mkScatter cm si sj v <$> goIx dstIx <*> goExpr valE
+      NRunAccum _ cm s (AccumProgram stms) -> mkRunAccum cm s . AccumProgram <$> mapM goAcc stms
+      NRunST _ s (STProgram stms res) -> mkRunST s . (`STProgram` res) <$> mapM goST stms
+      NScan _ s initE xs cv xv stepE -> (\ie xn se -> mkScan s ie xn cv xv se) <$> goExpr initE <*> goNode xs <*> goExpr stepE
+      NAssocScan _ m s xs -> mkAssocScan m s <$> goNode xs
+      NContract _ sr spec -> do
+        ops' <- mapM (\(ContractOperand opN ls) -> absorbIsoOperand . (`ContractOperand` ls) <$> goNode opN) (csOperands spec)
+        pure (mkContract sr (spec {csOperands = ops'}))
+      NKernelPrim _ call idx -> (\args' -> mkKernelPrimOut (mkKernelCall (kcSpec call) args') idx) <$> goHNodes (kcArgs call)
+      NAnnotate _ attrs inner -> mkAnnotateNode attrs <$> goNode inner
+
+    goHNodes :: HNodeArgs specs -> State CanonState (HNodeArgs specs)
+    goHNodes HNNil = pure HNNil
+    goHNodes (HNCons n rest) = HNCons <$> goNode n <*> goHNodes rest
+
+    goHExprs :: HExprArgs ts -> State CanonState (HExprArgs ts)
+    goHExprs HANil = pure HANil
+    goHExprs (HACons e rest) = HACons <$> goExpr e <*> goHExprs rest
+
+    goIx :: IxExpr k -> State CanonState (IxExpr k)
+    goIx = \case
+      RIxPair a b -> RIxPair <$> goIx a <*> goIx b
+      RIxFst p -> do
+        p' <- goIx p
+        pure $ case p' of
+          RIxPair a _ -> a
+          _ -> RIxFst p'
+      RIxSnd p -> do
+        p' <- goIx p
+        pure $ case p' of
+          RIxPair _ b -> b
+          _ -> RIxSnd p'
+      RIxInL sb a -> RIxInL sb <$> goIx a
+      RIxInR sa b -> RIxInR sa <$> goIx b
+      RIxTag p a -> RIxTag p <$> goIx a
+      RIxUntag a -> do
+        a' <- goIx a
+        pure $ case a' of
+          RIxTag _ inner -> inner
+          _ -> RIxUntag a'
+      RIxApplyIso iso a -> do
+        a' <- goIx a
+        pure $ case (iso, a') of
+          (IsoRefl _, _) -> a'
+          (IsoSwap _ _, RIxPair x y) -> RIxPair y x
+          _ -> RIxApplyIso iso a'
+      RIxApplyPrism pr a -> RIxApplyPrism pr <$> goIx a
+      RIxFromOrd s e -> RIxFromOrd s <$> goExpr e
+      other -> pure other
+
+    goExpr :: forall b. (Typeable b) => RawExpr b -> State CanonState (RawExpr b)
+    goExpr expr = do
+      let dig = rawExprDigest expr
+      mHit <- gets (Map.lookup dig . snd)
+      case mHit of
+        Just (CanonExprBox (e' :: RawExpr b'))
+          | Just Refl <- eqT @b @b' -> pure e'
+        _ -> do
+          res <- goExprWork expr
+          modify' (\(nm, em) -> (nm, Map.insert dig (CanonExprBox res) em))
+          pure res
+
+    goExprWork :: forall b. RawExpr b -> State CanonState (RawExpr b)
+    goExprWork = \case
+      e@(ELit {}) -> pure e
+      e@(EScalarVar {}) -> pure e
+      EOrd _ ix -> mkOrd <$> goIx ix
+      e@(EShapeSize {}) -> pure e
+      EUnOp _ op x -> do
+        x' <- goExpr x
+        pure $ case (op, x') of
+          (UNeg, EUnOp _ UNeg inner) -> inner
+          (UNot, EUnOp _ UNot inner) -> inner
+          _ -> mkUnOp op x'
+      EBinOp _ op x y -> mkBinOp op <$> goExpr x <*> goExpr y
+      ECmp _ op x y -> mkCmp op <$> goExpr x <*> goExpr y
+      ESelect _ c t f -> do
+        c' <- goExpr c
+        t' <- goExpr t
+        f' <- goExpr f
+        pure $ case c' of
+          ELit _ b -> if b then t' else f'
+          _ -> mkSelect c' t' f'
+      EIf _ c t f -> do
+        c' <- goExpr c
+        t' <- goExpr t
+        f' <- goExpr f
+        pure $ case c' of
+          ELit _ b -> if b then t' else f'
+          _ -> mkIf c' t' f'
+      ELet _ v rhs body -> mkLet v <$> goExpr rhs <*> goExpr body
+      ECast _ x -> mkCast <$> goExpr x
+      ERealPart _ x -> mkRealPart <$> goExpr x
+      EImagPart _ x -> mkImagPart <$> goExpr x
+      EMkComplex _ r i -> mkMkComplex <$> goExpr r <*> goExpr i
+      EIndex _ node ix -> do
+        node' <- goNode node
+        ix' <- goIx ix
+        case node' of
+          -- Zero-cost folding of pure literal constant tables (no work duplication)
+          NFor _ _ _ e@(ELit {}) -> pure e
+          -- Collapse IsoRefl / direct Iso reindex into the index expression
+          NReindex _ (MorphIso (IsoRefl _)) inner -> pure (mkIndex inner ix')
+          _ -> pure (mkIndex node' ix')
+      EReduce _ m s v body -> mkReduce m s v <$> goExpr body
+      EScalarPrim _ spec args -> mkScalarPrim spec <$> goHExprs args
+      EAnnotate _ attrs e -> mkAnnotateExpr attrs <$> goExpr e
+      e@(EReadSTRef {}) -> pure e
+      EReadMTab _ tid s ix -> mkReadMTab tid s <$> goIx ix
+      ERunSTScalar _ (STProgram stms r) -> mkRunSTScalar <$> (STProgram <$> mapM goST stms <*> goExpr r)
+      EGuardedAffine _ aff ix dv body -> (\ix' b' -> mkGuardedAffine aff ix' dv b') <$> goIx ix <*> goExpr body
+
+    goAcc :: (Typeable b) => AccumStmt k b -> State CanonState (AccumStmt k b)
+    goAcc = \case
+      AccumWrite ix e -> AccumWrite <$> goIx ix <*> goExpr e
+      AccumParFor s v body -> AccumParFor s v <$> mapM goAcc body
+      AccumWhen c body -> AccumWhen <$> goExpr c <*> mapM goAcc body
+
+    goST :: STStmt -> State CanonState STStmt
+    goST = \case
+      STNewRef r e -> STNewRef r <$> goExpr e
+      STWriteRef r e -> STWriteRef r <$> goExpr e
+      STNewMTab t s n -> STNewMTab t s <$> goNode n
+      STWriteMTab t s ix e -> STWriteMTab t s <$> goIx ix <*> goExpr e
+      STFor s v body -> STFor s v <$> mapM goST body
+      STWhile c body -> STWhile <$> goExpr c <*> mapM goST body
+      STWhen c body -> STWhen <$> goExpr c <*> mapM goST body
 
 -- | Heuristic: an 'NFor' body is safe and profitable to β-inline into a
 -- consumer when it contains no inner reductions or local-ST loops AND its AST

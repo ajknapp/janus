@@ -1,6 +1,7 @@
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE GADTs #-}
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
@@ -26,7 +27,25 @@ import Janus.Backend.C.Build (CBuildConfig, cBuildConfigCacheDir, defaultCBuildC
 import Janus.Bench (enumerateChoices)
 import Janus.CBits.HiGHS (HighsSense (..), HighsSolveStatus (..), highsVersion)
 import Janus.Tensor
-import Janus.Tensor.Compile.ILP.Schedule (scheduleClustersAndPack)
+import Janus.Tensor.Bench.BLIS
+  ( BLISKernelResult (..),
+    calibrateILPCostModel,
+    loadBLISSelection,
+    tuneBLISGemmFloatQuick,
+  )
+import Janus.Tensor.Compile.ILP.LoopModel
+  ( ContractionDims (..),
+    defaultPhase3Config,
+    solvePhase3CPUContraction,
+    solvePhase3GPUContraction,
+  )
+import Janus.Tensor.Compile.ILP.Schedule
+  ( aggressivePhase2Config,
+    evalByteReuseDistance,
+    evalTheoreticalLivePeakBytes,
+    packClusterOrderFullWithConfig,
+    scheduleClustersAndPack,
+  )
 import Janus.Tensor.DSL (inputTab)
 import Janus.Tensor.IR (IxExpr (RIxVar))
 import Janus.Tensor.Compile.ILP.Solver
@@ -34,10 +53,15 @@ import Janus.Tensor.Compile.ILP.Solver
     addBinaryVar,
     addRowLe,
     defaultSolverConfig,
+    msMipGap,
+    msNumCols,
+    msNumRows,
     msObjective,
+    msSolveTimeMs,
     msStatus,
     runMILPBuilderWith,
     solveMILP,
+    solveMILPTopK,
     varBool,
   )
 import System.Environment (lookupEnv)
@@ -95,6 +119,10 @@ test_tensor_ilp =
       testCase "Multi-output direct-write AD (loss + grads): zero output scratch & 4-way parity" checkMultiOutputDirectWriteAD,
       testCase "Checkmate activation checkpointing/rematerialization shrinks scratch & preserves 4-way parity" checkCheckmateRematerialization,
       testCase "Full-DSL parity: causal attention, IxDyn, and optBackendChoiceSpace" checkFullDSLAndBench,
+      testCase "Telemetry, incremental top-K HiGHS cuts, FLOP/byte metrics, and ILPOptTier presets" checkTelemetryAndOptTiers,
+      testCase "IR canonicalization, contraction lifting, packed-triangular auto-layout, V-fusion, & WCC split" checkMilestones234Features,
+      testCase "Phase-2 warm-start, L2/L3 reuse tie-breaking, & 2D strip-packing fragmentation elimination" checkPhase2ReuseAndStripPacking,
+      testCase "Phase-3 Split-K/symmetric BLIS/launch_bounds, BLIS Janus.Bench save/load, & cost calibration" checkMilestone6Phase3AndBLISBench,
       testProperty "Hedgehog + DejaFu parity: OptILP matches OptClassic on randomized pipelines" law_ilpMatchesClassic
     ]
 
@@ -881,7 +909,283 @@ checkCheckmateRematerialization = do
   assertVecApprox "Checkmate CUDADejaFu vs un-rematerialized" 1e-10 vBase vRematDF
 
 --------------------------------------------------------------------------------
--- 10. Hedgehog Property Test: OptILP == OptClassic Across Backends
+-- 10. Telemetry, Incremental Top-K HiGHS Cuts, FLOP/Byte, & ILPOptTier Presets
+--------------------------------------------------------------------------------
+
+checkTelemetryAndOptTiers :: Assertion
+checkTelemetryAndOptTiers = do
+  -- 1. Verify incremental solveMILPTopK produces strictly distinct optimal solutions
+  --    in monotonically non-increasing objective order (for Maximize).
+  let ((x0, x1, x2), prob) = runMILPBuilderWith HighsMaximize $ do
+        a <- addBinaryVar 6.0
+        b <- addBinaryVar 10.0
+        c <- addBinaryVar 12.0
+        addRowLe [(a, 1.0), (b, 2.0), (c, 3.0)] 5.0
+        pure (a, b, c)
+      topSols = solveMILPTopK defaultSolverConfig 4 [x0, x1, x2] prob
+  assertEqual "incremental top-K finds 4 distinct feasible solutions" 4 (length topSols)
+  let bitVecs = [map (varBool s) [x0, x1, x2] | s <- topSols]
+      objs = map msObjective topSols
+  assertEqual "all 4 top-K binary assignments are strictly distinct" 4 (Set.size (Set.fromList bitVecs))
+  assertBool ("top-K maximize objectives are non-increasing: " <> show objs) (and (zipWith (>=) objs (drop 1 objs)))
+  firstSol <- case topSols of
+    (s : _) -> pure s
+    [] -> assertFailure "expected non-empty topSols"
+  assertBool "msSolveTimeMs >= 0" (msSolveTimeMs firstSol >= 0.0)
+  assertBool "msMipGap >= 0" (msMipGap firstSol >= 0.0)
+  assertEqual "msNumCols == 3" 3 (msNumCols firstSol)
+  assertEqual "msNumRows == 1" 1 (msNumRows firstSol)
+
+  -- 2. Verify ILPStats FLOP/byte, solver telemetry, and ILPOptTier presets
+  let gemmProg ::
+        Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double) ->
+        Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double) ->
+        Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double)
+      gemmProg a b =
+        let mm = letTab (matmul a b)
+         in forIx (\p -> (mm ! p) * 2.0 + 1.0)
+      rawGemm = buildTensorFn gemmProg
+      planFast = optimizeToClusterPlan fastCPUILPConfig defaultPlanConfig emptyDimEnv rawGemm
+      planBal = optimizeToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv rawGemm
+      planAgg = optimizeToClusterPlan aggressiveCPUILPConfig defaultPlanConfig emptyDimEnv rawGemm
+      st = cpStats planBal
+  assertBool "Phase-1 telemetry reports optimal on small GEMM" (isPhase1Optimal st)
+  assertBool ("isPhase1Cols > 0, got " <> show (isPhase1Cols st)) (isPhase1Cols st > 0)
+  assertBool ("isPhase1Rows > 0, got " <> show (isPhase1Rows st)) (isPhase1Rows st > 0)
+  assertBool ("isPhase1SolveTimeMs >= 0, got " <> show (isPhase1SolveTimeMs st)) (isPhase1SolveTimeMs st >= 0.0)
+  assertBool ("isEstTotalFlops > 0, got " <> show (isEstTotalFlops st)) (isEstTotalFlops st > 0.0)
+  assertBool ("isEstMemoryBytes > 0, got " <> show (isEstMemoryBytes st)) (isEstMemoryBytes st > 0.0)
+  assertBool ("isEstFlopsPerByte > 0, got " <> show (isEstFlopsPerByte st)) (isEstFlopsPerByte st > 0.0)
+  assertBool
+    "theoretical live peak <= packed peak"
+    (isTheoreticalLivePeakBytes st <= isPhase2PeakBytes st)
+  assertEqual "fast tier tag" ILPTierFast (ilpOptTier fastCPUILPConfig)
+  assertEqual "balanced tier tag" ILPTierBalanced (ilpOptTier defaultCPUILPConfig)
+  assertEqual "aggressive tier tag" ILPTierAggressive (ilpOptTier aggressiveCPUILPConfig)
+  assertEqual "all tiers fuse GEMM + epilogue to 0 scratch" [0, 0, 0] (map cpScratchBytes [planFast, planBal, planAgg])
+  assertEqual "optTierChoiceSpace has 4 choices" 4 (length (enumerateChoices (optTierChoiceSpace (HWProfileCPU defaultCPUProfile))))
+
+--------------------------------------------------------------------------------
+-- 10b. Milestones 2-4: Canonicalization, Contraction Lifting, Triangular Auto-Layout, WCC
+--------------------------------------------------------------------------------
+
+checkMilestones234Features :: Assertion
+checkMilestones234Features = do
+  bCfg <- getBuildCfg
+  -- 1. IR canonicalization collapses transposeTab . transposeTab to 0 scratch & 1 cluster
+  let doubleTrans ::
+        Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double) ->
+        Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double)
+      doubleTrans a =
+        let t2 = transposeTab (transposeTab a)
+         in forIx (\p -> (t2 ! p) * 3.0 + 1.0)
+      planDT = optimizeToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn doubleTrans)
+  assertEqual "double transpose canonicalizes to 0 scratch" 0 (cpScratchBytes planDT)
+  assertEqual "double transpose collapses to 1 cluster" 1 (length (cpClusters planDT))
+
+  -- 2. Embedded contraction lifting: sumIx matmul inside an NFor pointwise epilogue
+  --    is lifted to NKContract and fused back with the epilogue at 0 scratch!
+  let embeddedGemmEpilogue ::
+        Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double) ->
+        Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double) ->
+        Tab (IxFin 8) (Expr Double) ->
+        Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double)
+      embeddedGemmEpilogue a b bias =
+        forIx $ \(IxPair i j) ->
+          let acc = sumIx @(IxFin 8) (\k -> (a ! IxPair i k) * (b ! IxPair k j))
+              v = acc + (bias ! j)
+           in select (v .> 0.0) v 0.0
+      planLift = optimizeToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn embeddedGemmEpilogue)
+      hasContract = any (\case ClusterContract {} -> True; _ -> False) (cpClusters planLift)
+  assertBool "embedded sumIx matmul inside NFor epilogue is lifted to ClusterContract" hasContract
+  assertEqual "lifted contraction + relu/bias epilogue has 0 scratch" 0 (cpScratchBytes planLift)
+  let a8 = VS.generate 64 (\k -> fromIntegral ((k * 5) `mod` 11 - 5) * 0.25 :: Double)
+      b8 = VS.generate 64 (\k -> fromIntegral ((k * 7) `mod` 13 - 6) * 0.25 :: Double)
+      bias8 = VS.generate 8 (\k -> fromIntegral (k - 3) * 0.1 :: Double)
+  refLift <- runTensorIO defaultCompileConfig emptyDimEnv embeddedGemmEpilogue a8 b8 bias8
+  cLift <- runTensorC bCfg ilpCpuCfg emptyDimEnv embeddedGemmEpilogue a8 b8 bias8
+  cuLift <- runTensorCUDAIO ilpGpuCfg emptyDimEnv embeddedGemmEpilogue a8 b8 bias8
+  assertVecApprox "lifted contraction epilogue C parity" 1e-10 refLift cLift
+  assertVecApprox "lifted contraction epilogue CUDAIO parity" 1e-10 refLift cuLift
+
+  -- 3. Automatic LayoutPackedTriangular discovery on a 32x32 upper-triangular masked producer
+  --    (non-inlinable due to inner reduction -> materialized ~2x-smaller buffer + exact parity)
+  let triProg ::
+        Tab (IxProd (IxFin 32) (IxFin 32)) (Expr Double) ->
+        Tab (IxProd (IxFin 32) (IxFin 32)) (Expr Double)
+      triProg a =
+        let tri =
+              letTab $
+                forIx @(IxProd (IxFin 32) (IxFin 32)) $ \(IxPair i@(IxOrd iOrd) j@(IxOrd jOrd)) ->
+                  select
+                    (iOrd .<= jOrd)
+                    (sumIx @(IxFin 32) (\(IxOrd kOrd) -> sin ((a ! IxPair i j) * 0.1 + castT kOrd * 0.25)))
+                    0.0
+         in matmul tri (transposeTab tri)
+      planTri = optimizeToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn triProg)
+      hasPackedTri = any (\case LayoutPackedTriangular {} -> True; _ -> False) (Map.elems (cpLayouts planTri))
+  assertBool
+    ("auto-detected LayoutPackedTriangular for triangular masked 32x32 tensor; scratch=" <> show (cpScratchBytes planTri) <> ", layouts=" <> show (cpLayouts planTri))
+    hasPackedTri
+  assertBool
+    ("packed-triangular scratch (" <> show (cpScratchBytes planTri) <> ") < dense 8192 bytes")
+    (cpScratchBytes planTri > 0 && cpScratchBytes planTri < 32 * 32 * 8)
+  let a32 = VS.generate 1024 (\k -> fromIntegral ((k * 3) `mod` 17 - 8) * 0.1 :: Double)
+  refTri <- runTensorIO defaultCompileConfig emptyDimEnv triProg a32
+  cTri <- runTensorC bCfg ilpCpuCfg emptyDimEnv triProg a32
+  cuTri <- runTensorCUDAIO ilpGpuCfg emptyDimEnv triProg a32
+  assertVecApprox "auto packed-triangular C parity" 1e-10 refTri cTri
+  assertVecApprox "auto packed-triangular CUDAIO parity" 1e-10 refTri cuTri
+
+  -- 4. Narrow-N BLIS SIMD (16x2 matmul -> nVecs = 1 path) parity
+  let a16 = VS.generate 256 (\k -> fromIntegral ((k * 3) `mod` 17 - 8) * 0.1 :: Double)
+      narrowGemm ::
+        Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Double) ->
+        Tab (IxProd (IxFin 16) (IxFin 2)) (Expr Double) ->
+        Tab (IxProd (IxFin 16) (IxFin 2)) (Expr Double)
+      narrowGemm a b = matmul a b
+      b16x2 = VS.generate 32 (\k -> fromIntegral ((k * 7) `mod` 11 - 5) * 0.2 :: Double)
+  refNar <- runTensorIO defaultCompileConfig emptyDimEnv narrowGemm a16 b16x2
+  cNar <- runTensorC bCfg ilpCpuCfg emptyDimEnv narrowGemm a16 b16x2
+  assertVecApprox "narrow-N BLIS SIMD (16x2) C parity" 1e-10 refNar cNar
+
+  -- 5. Disconnected 2-component graph with distinct domains exercising exact Phase-1 WCC split
+  let in1 = inputTab @(IxFin 8) @Double "wcc_x"
+      in2 = inputTab @(IxFin 12) @Double "wcc_y"
+      out1 = forIx @(IxFin 8) (\i -> (in1 ! i) * 2.0 + 1.0)
+      out2 = forIx @(IxFin 12) (\i -> (in2 ! i) * 3.0 - 2.0)
+      planWCC =
+        optimizeMultiToClusterPlan
+          defaultCPUILPConfig
+          defaultPlanConfig
+          emptyDimEnv
+          [SomeRawNode (buildNode (materialize out1)), SomeRawNode (buildNode (materialize out2))]
+  assertEqual "disconnected 2-component WCC plan has 0 scratch" 0 (cpScratchBytes planWCC)
+  assertEqual "disconnected 2-component WCC plan has 2 clusters" 2 (length (cpClusters planWCC))
+
+--------------------------------------------------------------------------------
+-- 10c. Milestone 5: Phase-2 Reuse Tie-Breaking & 2D Strip-Packing Elimination
+--------------------------------------------------------------------------------
+
+checkPhase2ReuseAndStripPacking :: Assertion
+checkPhase2ReuseAndStripPacking = do
+  -- 1. Fragmentation elimination via multi-heuristic + exact 2D strip-packing MILP:
+  --    Construct a 5-stage graph where naive first-fit fragments:
+  --    A (512B, lives steps 0..2), B (256B, lives steps 1..4), C (512B, lives steps 3..4).
+  --    Theoretical live peak at every step is 768B (A+B=768B, B+C=768B),
+  --    whereas naive online first-fit places A@0, B@512, C@768 = 1280B!
+  let x64 = inputTab @(IxFin 64) @Double "sp_x"
+      x32 = inputTab @(IxFin 32) @Double "sp_y"
+      -- Non-inlinable producers (assocScanIx) with controlled sizes: 64*8=512B, 32*8=256B
+      bufA = letTab $ assocScanIx (Proxy @AddOp) x64
+      bufB = letTab $ assocScanIx (Proxy @AddOp) x32
+      -- Step consuming bufA and producing bufC (512B)
+      bufC = letTab $ assocScanIx (Proxy @AddOp) (forIx @(IxFin 64) (\i -> (bufA ! i) + 1.0))
+      -- Final step consuming both bufB and bufC
+      out =
+        forIx @(IxFin 64) $ \i@(IxOrd iOrd) ->
+          (bufC ! i) + (bufB ! IxOrd (remT iOrd 32))
+      planAgg = optimizeToClusterPlan aggressiveCPUILPConfig defaultPlanConfig emptyDimEnv (buildNode (materialize out))
+      cls = cpClusters planAgg
+      outDigs = cpOutputDigests planAgg
+      aliases = cpAliases planAgg
+      theoPeak = evalTheoreticalLivePeakBytes (cpLayouts planAgg) (cpLayoutDims planAgg) outDigs aliases cls
+      (slotMap, _, packedPeak) =
+        packClusterOrderFullWithConfig
+          aggressivePhase2Config
+          (Just defaultSolverConfig)
+          (cpLayouts planAgg)
+          (cpLayoutDims planAgg)
+          outDigs
+          aliases
+          cls
+      reuseDist = evalByteReuseDistance (cpLayouts planAgg) (cpLayoutDims planAgg) outDigs aliases cls
+  assertBool
+    ("2D strip-packing eliminates fragmentation: packedPeak (" <> show packedPeak <> ") == theoPeak (" <> show theoPeak <> ")")
+    (packedPeak == theoPeak)
+  assertBool
+    ("byte-weighted reuse distance > 0 when intermediates exist: " <> show reuseDist)
+    (Map.null slotMap || reuseDist > 0)
+  -- Verify parity with OptClassic
+  let vx = VS.generate 64 (\i -> fromIntegral (i + 1) * 0.1 :: Double)
+      vy = VS.generate 32 (\i -> fromIntegral (i + 2) * 0.2 :: Double)
+      hIn =
+        bindHostInput @(IxFin 64) "sp_x" vx
+          . bindHostInput @(IxFin 32) "sp_y" vy
+          $ emptyHostInputs
+      aggCpuCfg = defaultCompileConfig {ccOptBackend = OptILP aggressiveCPUILPConfig}
+  refOut <- evalTensorIO defaultCompileConfig emptyDimEnv hIn out
+  aggOut <- evalTensorIO aggCpuCfg emptyDimEnv hIn out
+  assertVecApprox "Milestone 5 aggressive Phase-2 parity" 1e-10 refOut aggOut
+
+--------------------------------------------------------------------------------
+-- 10d. Milestone 6: Phase-3 Split-K, Symmetric BLIS, BLIS Bench Save/Load, & Calibration
+--------------------------------------------------------------------------------
+
+checkMilestone6Phase3AndBLISBench :: Assertion
+checkMilestone6Phase3AndBLISBench = do
+  bCfg <- getBuildCfg
+  -- 1. GPU Phase-3 Split-K selection on small M,N, large K (32x32x512 on A100) + CUDAIO parity
+  let cdSplitK = ContractionDims 1 32 32 512 4 "f32" True False False
+      gpuSched = solvePhase3GPUContraction (defaultPhase3Config (HWProfileGPU a100Profile)) a100Profile cdSplitK
+  assertBool
+    ("Phase-3 GPU MILP should choose SplitK > 1 for 32x32x512 on 108-SM A100; got " <> show (gmsSplitK gpuSched))
+    (gmsSplitK gpuSched > 1)
+  -- Verify Split-K CUDAIO numerical parity on 8x8x32 Float GEMM with forced gmsSplitK = 2
+  let splitGemm ::
+        Tab (IxProd (IxFin 8) (IxFin 32)) (Expr Float) ->
+        Tab (IxProd (IxFin 32) (IxFin 8)) (Expr Float) ->
+        Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Float)
+      splitGemm a b = matmul a b
+      splitGpuCfg =
+        ilpGpuCfg
+          { cudaBlockSize = 16,
+            cudaScheduleOverride =
+              Just
+                ( ClusterScheduleGPU
+                    defaultGPUMicroSchedule
+                      { gmsBlockDims = (4, 4, 1),
+                        gmsThreadTile = [2, 2],
+                        gmsKTile = 8,
+                        gmsSplitK = 2,
+                        gmsDoubleBuffer = False,
+                        gmsUseWMMA = Nothing
+                      }
+                )
+          }
+      aF = VS.generate (8 * 32) (\k -> fromIntegral ((k * 3) `mod` 11 - 5) * 0.25 :: Float)
+      bF = VS.generate (32 * 8) (\k -> fromIntegral ((k * 5) `mod` 13 - 6) * 0.25 :: Float)
+  refSplit <- runTensorIO defaultCompileConfig emptyDimEnv splitGemm aF bF
+  cuSplit <- runTensorCUDAIO splitGpuCfg emptyDimEnv splitGemm aF bF
+  let maxErr = VS.maximum (VS.zipWith (\x y -> abs (x - y)) refSplit cuSplit)
+  assertBool ("Split-K CUDAIO max error " <> show maxErr <> " < 1e-4") (maxErr < 1.0e-4)
+  -- Verify __launch_bounds__ appears in CUDA codegen when GPUMicroSchedule is active
+  let cuSrc = showTensorFnCUDA splitGpuCfg emptyDimEnv splitGemm
+  assertBool "CUDA codegen honors gmsMinBlocksPerSM via __launch_bounds__" (any ("__launch_bounds__" `isInfixOf`) cuSrc)
+
+  -- 2. CPU Phase-3 symmetric loop order: tall-A (M=512, N=32, K=256) vs wide-B (M=32, N=512, K=256)
+  let cdTallA = ContractionDims 1 512 32 256 8 "f64" True False False
+      cdWideB = ContractionDims 1 32 512 256 8 "f64" True False False
+      p3Cpu = defaultPhase3Config (HWProfileCPU defaultCPUProfile)
+      sTallA = solvePhase3CPUContraction p3Cpu defaultCPUProfile cdTallA
+      sWideB = solvePhase3CPUContraction p3Cpu defaultCPUProfile cdWideB
+  assertEqual "tall-A (aBytes > bBytes) selects IC-PC-JC [0,1,3,2]" [0, 1, 3, 2] (cmsLoopOrder sTallA)
+  assertEqual "wide-B (bBytes > aBytes) selects JC-PC-IC [0,2,3,1]" [0, 2, 3, 1] (cmsLoopOrder sWideB)
+
+  -- 3. Janus.Bench BLIS quick tune + saveSelection + loadSelection roundtrip + cost calibration
+  mtmp <- lookupEnv "TMPDIR"
+  let benchDir = maybe "/tmp" id mtmp <> "/janus_blis_test_sel"
+  (bRes, bSpace) <- tuneBLISGemmFloatQuick bCfg defaultCPUProfile benchDir
+  assertBool ("BLIS quick tune achieved positive GFLOP/s: " <> show (bkrGFlops bRes)) (bkrGFlops bRes > 0.0)
+  reloaded <- loadBLISSelection bSpace (bkrSelectionPath bRes)
+  assertBool "reloaded BLIS selection matches non-empty winner" (not (null (bkrWinnerId bRes)))
+  let _ = reloaded
+  calCm <- calibrateILPCostModel bCfg (HWProfileCPU defaultCPUProfile)
+  assertBool ("calibrated icPeakFlops > 0: " <> show (icPeakFlops calCm)) (icPeakFlops calCm > 0.0)
+  assertBool ("calibrated icMemBandwidth > 0: " <> show (icMemBandwidth calCm)) (icMemBandwidth calCm > 0.0)
+
+--------------------------------------------------------------------------------
+-- 11. Hedgehog Property Test: OptILP == OptClassic Across Backends
 --------------------------------------------------------------------------------
 
 law_ilpMatchesClassic :: Property

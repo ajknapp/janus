@@ -83,6 +83,7 @@ import Janus.Tensor.Compile.Cluster
   ( FusedCluster (..),
     SomeClusterBinding (..),
   )
+import Janus.Tensor.Compile.ILP.Cost (exprComputeCost)
 import Janus.Tensor.Compile.ILP.Solver
   ( MILPBuilder,
     MILPSolution,
@@ -97,7 +98,7 @@ import Janus.Tensor.Compile.ILP.Solver
     msObjective,
     runMILPBuilderWith,
     setVarHint,
-    solveMILP,
+    solveMILPTopK,
     varBool,
   )
 import Janus.Tensor.Compile.LoopSchedule
@@ -228,40 +229,21 @@ addBilinearPairing xs ys = do
     safeHead [] = Nothing
     safeHead (h : _) = Just h
 
--- | Add a binary no-good cut excluding a previously found binary assignment
--- @prev@ (list of @(varId, wasOne)@):
--- \(\sum_{v \in O} v - \sum_{v \in Z} v \le |O| - 1\).
-addNoGoodCut :: [(VarId, Bool)] -> MILPBuilder ()
-addNoGoodCut [] = pure ()
-addNoGoodCut assignment = do
-  let nOnes = length [() | (_, True) <- assignment]
-      terms = [(v, if isOne then 1.0 else -1.0) | (v, isOne) <- assignment]
-  addRowLe terms (fromIntegral (nOnes - 1))
-
--- | Solve a parameterized MILP up to @k@ times, adding a binary no-good cut
--- after each feasible solution so each returned candidate is strictly distinct.
+-- | Solve a parameterized MILP up to @k@ times incrementally on a single HiGHS
+-- model instance using exact binary no-good cuts via @Highs_addRow@.
 solveTopKLoop ::
   SolverConfig ->
   Int ->
-  ([[Bool]] -> MILPBuilder (a, [VarId])) ->
+  MILPBuilder (a, [VarId]) ->
   (a -> MILPSolution -> b) ->
   [(Double, b)]
-solveTopKLoop solverCfg maxK buildWithCuts decode =
-  go (max 1 maxK) [] []
-  where
-    go 0 _ acc = reverse acc
-    go remK cuts acc =
-      let ((handle, binVars), prob) = runMILPBuilderWith HighsMinimize (buildWithCuts cuts)
-       in case solveMILP solverCfg prob of
-            Left _ -> reverse acc
-            Right sol ->
-              let decoded = decode handle sol
-                  obj = msObjective sol
-                  bits = map (varBool sol) binVars
-                  nextCuts = if null binVars then cuts else bits : cuts
-               in if null binVars
-                    then reverse ((obj, decoded) : acc)
-                    else go (remK - 1) nextCuts ((obj, decoded) : acc)
+solveTopKLoop solverCfg maxK buildProb decode =
+  let ((handle, binVars), prob) = runMILPBuilderWith HighsMinimize buildProb
+      -- When enumerating top-K distinct schedules, require exact optimality
+      -- (0 gap) so returned objectives are strictly monotonically non-decreasing.
+      effCfg = if maxK > 1 then solverCfg {scMipRelGap = 0.0} else solverCfg
+      sols = solveMILPTopK effCfg (max 1 maxK) binVars prob
+   in [(msObjective sol, decode handle sol) | sol <- sols]
 
 -- | Extract the unique chosen element from a one-hot family.
 pickOneHot :: MILPSolution -> [(a, VarId)] -> a
@@ -392,8 +374,8 @@ solvePhase3CPUContractionTopK cfg cpu maxK cd =
     totalFlops = 2.0 * fromIntegral bDim * fromIntegral mDim * fromIntegral nDim * fromIntegral kDim
     baseCompTime = timeScale * (totalFlops / peakFlops)
 
-    build :: [[Bool]] -> MILPBuilder (CPUContractHandles, [VarId])
-    build cuts = do
+    build :: MILPBuilder (CPUContractHandles, [VarId])
+    build = do
       mrVars <- addOneHot (max 0 (length mrCands - 2)) mrCands
       nrVars <- addOneHot (min 1 (max 0 (length nrCands - 1))) nrCands
       mcVars <- addOneHot (length mcCands `div` 2) mcCands
@@ -413,6 +395,8 @@ solvePhase3CPUContractionTopK cfg cpu maxK cd =
       wKN <- addBilinearPairing kcVars ncVars
       wKMR <- addBilinearPairing kcVars mrVars
       wKNR <- addBilinearPairing kcVars nrVars
+      wNNc <- addBilinearPairing nrVars ncVars
+      wMcNc <- addBilinearPairing mcVars ncVars
 
       -- Constraint 1: Exact SIMD vector register file capacity
       -- Need MR * ceil(NR/V) accumulators + ceil(NR/V) B-vectors + 2 A-broadcast/tmp regs <= R_simd
@@ -456,9 +440,11 @@ solvePhase3CPUContractionTopK cfg cpu maxK cd =
           0.0
 
       -- Linearized Roofline Component Times
-      -- T_compute: accounts for FMA latency hiding (MR * ceil(NR/V) >= fmaPipes) + edge waste + K-unroll overhead
+      -- T_compute: accounts for FMA latency hiding (MR * ceil(NR/V) >= fmaPipes),
+      -- edge waste, multi-core tile parallelism balance, and K-unroll overhead.
       tComp <- addContVar 0.0 1.0e18 0.0
-      let regEff (mr, nr) =
+      let nCores = max 1 (cpuNumCores cpu)
+          regEff (mr, nr) =
             let nVecs = ceilDiv nr vecW
                 accRegs = fromIntegral (mr * nVecs) :: Double
                 pipeEff = min 1.0 (accRegs / fromIntegral fmaPipes)
@@ -467,11 +453,19 @@ solvePhase3CPUContractionTopK cfg cpu maxK cd =
                 edgeN = fromIntegral (ceilDiv nDim nr * nr) / fromIntegral nDim
                 eff = max 0.05 (pipeEff * simdEff / (edgeM * edgeN))
              in baseCompTime / eff
+          -- Penalize coarse (MC, NC) tiles that under-populate available CPU cores
+          parBalancePen (mc, nc) =
+            let activeTiles = bDim * ceilDiv mDim mc * ceilDiv nDim nc
+                parEff = min 1.0 (fromIntegral activeTiles / fromIntegral nCores)
+             in if nCores > 1 && mDim * nDim >= 64 * 64 && parEff < 1.0
+                  then baseCompTime * (1.0 / max 0.25 parEff - 1.0) * 0.35
+                  else 0.0
           unrollPen uk =
             baseCompTime * (if uk == 1 then 0.08 else if uk == 2 then 0.02 else 0.0)
       addRowEq
         ( (tComp, -1.0)
             : [(w, regEff pair) | (pair, w) <- wReg]
+            <> [(w, parBalancePen pair) | (pair, w) <- wMcNc]
             <> [(v, unrollPen uk) | (uk, v) <- ukVars]
         )
         0.0
@@ -486,7 +480,7 @@ solvePhase3CPUContractionTopK cfg cpu maxK cd =
         )
         0.0
 
-      -- T_L2: A-panel reuse across JR + B-panel reads + C updates per KC strip
+      -- T_L2: Exact (NR, NC) A-panel reuse across JR + B-panel reads + C updates per KC strip
       tL2 <- addContVar 0.0 1.0e18 0.0
       let aBytes = fromIntegral (bDim * mDim * kDim * eb) :: Double
           bBytes = fromIntegral (bDim * kDim * nDim * eb) :: Double
@@ -494,7 +488,7 @@ solvePhase3CPUContractionTopK cfg cpu maxK cd =
           l2Scale = timeScale / bwL2
       addRowEq
         ( (tL2, -1.0)
-            : [(v, l2Scale * aBytes * fromIntegral (ceilDiv nDim nr) / fromIntegral (max 1 (ceilDiv nDim (maximum ncCands)))) | (nr, v) <- nrVars]
+            : [(w, l2Scale * aBytes * fromIntegral (ceilDiv nc nr)) | ((nr, nc), w) <- wNNc]
             <> [(v, l2Scale * bBytes * fromIntegral (ceilDiv mDim mc)) | (mc, v) <- mcVars]
             <> [(v, l2Scale * 2.0 * cBytes * fromIntegral (ceilDiv kDim kc)) | (kc, v) <- kcVars]
         )
@@ -542,7 +536,13 @@ solvePhase3CPUContractionTopK cfg cpu maxK cd =
                  (pB, packCostB - packBenefitB)
                ]
             <> [(v, travDelta tr) | (tr, v) <- travVars]
-            <> [(v, if o == 0 then 0.0 else 0.02 * dramScale * bBytes) | (o, v) <- ordVars]
+            <> [ ( v,
+                   if aBytes > bBytes
+                     then if o == 1 then 0.0 else 0.03 * dramScale * aBytes
+                     else if o == 0 then 0.0 else 0.03 * dramScale * bBytes
+                 )
+                 | (o, v) <- ordVars
+               ]
         )
         (negate (packBenefitA + packBenefitB))
 
@@ -570,8 +570,6 @@ solvePhase3CPUContractionTopK cfg cpu maxK cd =
                 [v | length travVars > 1, (_, v) <- travVars],
                 [v | length ordVars > 1, (_, v) <- ordVars]
               ]
-      forM_ cuts $ \prevBits ->
-        addNoGoodCut (zip binVars prevBits)
 
       let handles =
             CPUContractHandles
@@ -712,8 +710,8 @@ solvePhase3GPUContractionTopK cfg gpu maxK cd =
     timeScale = 1.0e9 :: Double
     totalFlops = 2.0 * fromIntegral bDim * fromIntegral mDim * fromIntegral nDim * fromIntegral kDim
 
-    build :: [[Bool]] -> MILPBuilder (GPUContractHandles, [VarId])
-    build cuts = do
+    build :: MILPBuilder (GPUContractHandles, [VarId])
+    build = do
       bxVars <- addOneHot 1 bxCands
       byVars <- addOneHot 2 byCands
       tmVars <- addOneHot (min 1 (length tmCands - 1)) tmCands
@@ -739,10 +737,11 @@ solvePhase3GPUContractionTopK cfg gpu maxK cd =
       wM <- addBilinearPairing byVars tmVars -- BM = BY * TM
       wN <- addBilinearPairing bxVars tnVars -- BN = BX * TN
       wReg <- addBilinearPairing tmVars tnVars -- regs/thread = TM*TN + TM + TN + 16
-      -- Pair (BM_pair, BK_db) and (BN_pair, BK_db) for EXACT shared memory bytes
+      -- Pair (BM_pair, BK_db), (BN_pair, BK_db), and (BM/BN, SplitK) for exact smem & SM wave fill
       wMBK <- addBilinearPairing wM bkdbVars
       wNBK <- addBilinearPairing wN bkdbVars
-      -- Pair (BM, BN) indirectly via cost terms on wM and wN!
+      wMsk <- addBilinearPairing wM skVars
+      wNsk <- addBilinearPairing wN skVars
 
       -- Constraint 1: Threads per CTA in [32, maxThrBlk]
       addRowGe [(w, fromIntegral (bx * by)) | ((bx, by), w) <- wThr] 32.0
@@ -752,7 +751,7 @@ solvePhase3GPUContractionTopK cfg gpu maxK cd =
       let regsPerThr (tm, tn) = fromIntegral (tm * tn + tm + tn + 16) :: Double
       addRowLe [(w, regsPerThr pair) | (pair, w) <- wReg] (fromIntegral maxRegsThr)
 
-      -- Constraint 3: Exact shared memory per CTA <= gpuSmemPerBlockBytes
+      -- Constraint 3: Exact total shared memory per CTA (smemA + smemB) <= gpuSmemPerBlockBytes
       let smemA ((by, tm), (bk, db)) =
             let bm = by * tm
                 stages = if db then 2 else 1
@@ -761,30 +760,43 @@ solvePhase3GPUContractionTopK cfg gpu maxK cd =
             let bn = bx * tn
                 stages = if db then 2 else 1
              in fromIntegral (stages * bk * (bn + smemPad) * eb) :: Double
-      addRowLe
-        ([(w, smemA p) | (p, w) <- wMBK] <> [(w, smemB p) | (p, w) <- wNBK])
-        (fromIntegral smemLimit)
+      smemTotal <- addContVar 0.0 (fromIntegral smemLimit) 0.0
+      addRowEq
+        ((smemTotal, -1.0) : [(w, smemA p) | (p, w) <- wMBK] <> [(w, smemB p) | (p, w) <- wNBK])
+        0.0
+      -- Exact occupancy slack over total (smemA + smemB) exceeding smemPerSM / 2
+      smemOverHalf <- addContVar 0.0 (fromIntegral (2 * smemLimit)) 0.0
+      addRowGe [(smemOverHalf, 1.0), (smemTotal, -2.0)] (negate (fromIntegral smemPerSM))
 
       -- Constraint 4: cp.async requires double buffering
       let dbVars = [v | ((_, True), v) <- bkdbVars]
       addRowLe ((useCpAsync, 1.0) : [(v, -1.0) | v <- dbVars]) 0.0
 
-      -- Constraint 5: WMMA tile divisibility / minimum size requirements
+      -- Constraint 5: WMMA tile minimum size AND exact warp-tile divisibility
       case mWmma of
         Nothing -> pure ()
         Just ws -> do
-          -- When useWMMA == 1: BM >= wmmaM, BN >= wmmaN, BK >= wmmaK
+          let wm = max 1 (wmmaM ws)
+              wn = max 1 (wmmaN ws)
+              wk = max 1 (wmmaK ws)
           addRowGe
-            ([(w, fromIntegral (by * tm)) | ((by, tm), w) <- wM] <> [(useWMMA, negate (fromIntegral (wmmaM ws)))])
+            ([(w, fromIntegral (by * tm)) | ((by, tm), w) <- wM] <> [(useWMMA, negate (fromIntegral wm))])
             0.0
           addRowGe
-            ([(w, fromIntegral (bx * tn)) | ((bx, tn), w) <- wN] <> [(useWMMA, negate (fromIntegral (wmmaN ws)))])
+            ([(w, fromIntegral (bx * tn)) | ((bx, tn), w) <- wN] <> [(useWMMA, negate (fromIntegral wn))])
             0.0
           addRowGe
-            ([(v, fromIntegral bk) | ((bk, _), v) <- bkdbVars] <> [(useWMMA, negate (fromIntegral (wmmaK ws)))])
+            ([(v, fromIntegral bk) | ((bk, _), v) <- bkdbVars] <> [(useWMMA, negate (fromIntegral wk))])
             0.0
+          -- Divisibility cuts: forbid non-divisible (BM, BN, BK) when useWMMA == 1
+          let badM = [(w, 1.0) | ((by, tm), w) <- wM, (by * tm) `mod` wm /= 0]
+              badN = [(w, 1.0) | ((bx, tn), w) <- wN, (bx * tn) `mod` wn /= 0]
+              badK = [(v, 1.0) | ((bk, _), v) <- bkdbVars, bk `mod` wk /= 0]
+          when (not (null badM)) $ addRowLe ((useWMMA, 1.0) : badM) 1.0
+          when (not (null badN)) $ addRowLe ((useWMMA, 1.0) : badN) 1.0
+          when (not (null badK)) $ addRowLe ((useWMMA, 1.0) : badK) 1.0
 
-      -- Roofline Component 1: Compute time (standard vs Tensor Core speedup)
+      -- Roofline Component 1: Compute time (standard vs Tensor Core + SM wave quantization!)
       tComp <- addContVar 0.0 1.0e18 0.0
       let baseStdComp = timeScale * (totalFlops / peakFp32)
           wmmaSaving =
@@ -802,16 +814,34 @@ solvePhase3GPUContractionTopK cfg gpu maxK cd =
              in if t < 64
                   then baseStdComp * 0.6
                   else if t < 128 then baseStdComp * 0.15 else 0.0
-          -- Reward double buffering & cp.async latency hiding
-          pipeBonus (_, db) = if db then negate (0.08 * baseStdComp) else 0.0
-          cpAsyncBonus = if gpuSupportsCpAsync gpu then negate (0.06 * baseStdComp) else 0.0
+          -- SM wave-quantization & under-population penalty coupled to (BM, BN, SplitK):
+          -- when Split-K is active (large K, small M*N), strongly reward filling idle SMs
+          -- without overriding Tensor Core WMMA selection on tiny K < 256 matmuls.
+          estNTiles = max 1 (ceilDiv nDim 32)
+          estMTiles = max 1 (ceilDiv mDim 32)
+          minSmFill = 1.0 / fromIntegral (max 1 numSMs)
+          hasSplitK = length splitKCands > 1
+          wavePenM ((by, tm), sk) =
+            if not hasSplitK
+              then 0.0
+              else
+                let ctas = bDim * ceilDiv mDim (by * tm) * estNTiles * sk
+                    smFill = min 1.0 (fromIntegral ctas / fromIntegral numSMs)
+                 in baseStdComp * (1.0 / max minSmFill smFill - 1.0) * 0.5
+          wavePenN ((bx, tn), sk) =
+            if not hasSplitK
+              then 0.0
+              else
+                let ctas = bDim * estMTiles * ceilDiv nDim (bx * tn) * sk
+                    smFill = min 1.0 (fromIntegral ctas / fromIntegral numSMs)
+                 in baseStdComp * (1.0 / max minSmFill smFill - 1.0) * 0.5
       addRowGe
         ( (tComp, 1.0)
             : (useWMMA, wmmaSaving)
-            : (useCpAsync, negate cpAsyncBonus)
             : [(w, negate (regOccPen p)) | (p, w) <- wReg]
             <> [(w, negate (thrPen p)) | (p, w) <- wThr]
-            <> [(v, negate (pipeBonus p)) | (p, v) <- bkdbVars]
+            <> [(w, negate (wavePenM p)) | (p, w) <- wMsk]
+            <> [(w, negate (wavePenN p)) | (p, w) <- wNsk]
         )
         baseStdComp
 
@@ -825,29 +855,32 @@ solvePhase3GPUContractionTopK cfg gpu maxK cd =
         )
         0.0
 
-      -- Roofline Component 3: HBM traffic = (B*M*K*ceil(N/BN) + B*K*N*ceil(M/BM) + 2*B*M*N*splitK) * eb / bwHbm
+      -- Roofline Component 3: HBM traffic + double-buffer/cp.async latency hiding + total-smem occupancy
       tHbm <- addContVar 0.0 1.0e18 0.0
       let aBytes = fromIntegral (bDim * mDim * kDim * eb) :: Double
           bBytes = fromIntegral (bDim * kDim * nDim * eb) :: Double
           cBytes = fromIntegral (bDim * mDim * nDim * eb) :: Double
           hbmScale = timeScale / bwHbm
+          baseHbmIo = hbmScale * (aBytes + bBytes)
           l2Big = aBytes + bBytes > fromIntegral (gpuL2Bytes gpu)
           travPen tr = case tr of
-            TravRowMajor -> if l2Big then 0.05 * hbmScale * (aBytes + bBytes) else 0.0
-            TravMortonZ -> if l2Big then 0.0 else 0.01 * hbmScale * (aBytes + bBytes)
-            TravHilbert -> if l2Big then 0.005 * hbmScale * (aBytes + bBytes) else 0.02 * hbmScale * (aBytes + bBytes)
-            TravWavefront -> 0.06 * hbmScale * (aBytes + bBytes)
-          -- Wave-quantization / under-occupancy penalty if BM/BN are huge relative to M/N
-          smemOccPen ((by, tm), (bk, db)) =
-            let sBytes = (if db then 2 else 1) * (by * tm) * (bk + smemPad) * eb
-             in if sBytes * 2 > smemPerSM then 0.05 * hbmScale * (aBytes + bBytes) else 0.0
-      addRowEq
-        ( (tHbm, -1.0)
-            : [(w, hbmScale * aBytes * fromIntegral (ceilDiv nDim (bx * tn))) | ((bx, tn), w) <- wN]
-            <> [(w, hbmScale * bBytes * fromIntegral (ceilDiv mDim (by * tm))) | ((by, tm), w) <- wM]
-            <> [(v, hbmScale * 2.0 * cBytes * fromIntegral sk) | (sk, v) <- skVars]
-            <> [(v, travPen tr) | (tr, v) <- travVars]
-            <> [(w, smemOccPen p) | (p, w) <- wMBK]
+            TravRowMajor -> if l2Big then 0.05 * baseHbmIo else 0.0
+            TravMortonZ -> if l2Big then 0.0 else 0.01 * baseHbmIo
+            TravHilbert -> if l2Big then 0.005 * baseHbmIo else 0.02 * baseHbmIo
+            TravWavefront -> 0.06 * baseHbmIo
+          -- Double buffering & cp.async hide HBM memory latency directly on tHbm
+          pipeHbmBonus (_, db) = if db then negate (0.08 * baseHbmIo) else 0.0
+          cpAsyncHbmBonus = if gpuSupportsCpAsync gpu then negate (0.06 * baseHbmIo) else 0.0
+          smemOccSlope = 0.08 * baseHbmIo / fromIntegral (max 1 smemPerSM)
+      addRowGe
+        ( (tHbm, 1.0)
+            : (useCpAsync, negate cpAsyncHbmBonus)
+            : (smemOverHalf, negate smemOccSlope)
+            : [(w, negate (hbmScale * aBytes * fromIntegral (ceilDiv nDim (bx * tn)))) | ((bx, tn), w) <- wN]
+            <> [(w, negate (hbmScale * bBytes * fromIntegral (ceilDiv mDim (by * tm)))) | ((by, tm), w) <- wM]
+            <> [(v, negate (hbmScale * 2.0 * cBytes * fromIntegral sk)) | (sk, v) <- skVars]
+            <> [(v, negate (travPen tr)) | (tr, v) <- travVars]
+            <> [(v, negate (pipeHbmBonus p)) | (p, v) <- bkdbVars]
         )
         0.0
 
@@ -871,8 +904,6 @@ solvePhase3GPUContractionTopK cfg gpu maxK cd =
                 [useWMMA | Just _ <- [mWmma]],
                 [v | length travVars > 1, (_, v) <- travVars]
               ]
-      forM_ cuts $ \prevBits ->
-        addNoGoodCut (zip binVars prevBits)
 
       let handles =
             GPUContractHandles
@@ -1007,8 +1038,8 @@ solvePhase3CPUElementwiseTopK cfg cpu maxK ep =
     lastDim [x] = max 1 x
     lastDim (_ : xs) = lastDim xs
 
-    build :: [[Bool]] -> MILPBuilder (CPUElemHandles, [VarId])
-    build cuts = do
+    build :: MILPBuilder (CPUElemHandles, [VarId])
+    build = do
       tileVars <- addOneHot (max 0 (length tileCands - 2)) tileCands
       unrollVars <- addOneHot (max 0 (length unrollCands - 1)) unrollCands
       vecVars <- addOneHot (length vecCands - 1) vecCands
@@ -1059,8 +1090,6 @@ solvePhase3CPUElementwiseTopK cfg cpu maxK ep =
                 [v | length vecVars > 1, (_, v) <- vecVars],
                 [v | length travVars > 1, (_, v) <- travVars]
               ]
-      forM_ cuts $ \prevBits ->
-        addNoGoodCut (zip binVars prevBits)
 
       pure (CPUElemHandles tileVars unrollVars vecVars travVars, binVars)
 
@@ -1137,8 +1166,8 @@ solvePhase3GPUElementwiseTopK cfg gpu maxK ep =
     tileCands = if isTransp then [16, 32] else [0]
     travCands = if isTransp && totalElems >= 16384 then [TravRowMajor, TravMortonZ] else [TravRowMajor]
 
-    build :: [[Bool]] -> MILPBuilder (GPUElemHandles, [VarId])
-    build cuts = do
+    build :: MILPBuilder (GPUElemHandles, [VarId])
+    build = do
       blkVars <- addOneHot (min 2 (length blkCands - 1)) blkCands
       vecVars <- addOneHot (length vecCands - 1) vecCands
       tileVars <- addOneHot (length tileCands - 1) tileCands
@@ -1184,8 +1213,6 @@ solvePhase3GPUElementwiseTopK cfg gpu maxK ep =
                 [v | length tileVars > 1, (_, v) <- tileVars],
                 [v | length travVars > 1, (_, v) <- travVars]
               ]
-      forM_ cuts $ \prevBits ->
-        addNoGoodCut (zip binVars prevBits)
 
       pure (GPUElemHandles blkVars vecVars tileVars travVars, binVars)
 
@@ -1281,53 +1308,69 @@ extractElementwiseProfile dEnv = \case
             (b, scalarName (Proxy @a))
           [] -> (8, "f64")
         stats = mconcat [scanExpr ex | SomeClusterBinding {cbExpr = ex} <- bs]
+        trueFlops = sum [exprComputeCost 64 dEnv ex | SomeClusterBinding {cbExpr = ex} <- bs]
         nStores = length [() | b <- bs, cbManifest b]
      in Just
           ElementwiseProfile
             { epDims = if null dims then [1] else dims,
               epElemBytes = eb,
               epElemTag = eTag,
-              epFlopsPerElem = max 1.0 (esFlops stats),
+              epFlopsPerElem = max 1.0 trueFlops,
               epNumLoads = max 1 (esLoads stats),
               epNumStores = max 1 nStores,
               epHasTranspose = esTranspose stats,
               epHasInnerReduce = esReduce stats,
               epHasStencil = esStencil stats
             }
+  ClusterAssocScan {casShape = sh, casElemBytes = eb, casPreBindings = preBs, casPostBindings = postBs} ->
+    let dims = sixDimsLocal dEnv sh
+        preFlops = sum [exprComputeCost 64 dEnv ex | SomeClusterBinding {cbExpr = ex} <- preBs]
+        postFlops = sum [exprComputeCost 64 dEnv ex | SomeClusterBinding {cbExpr = ex} <- postBs]
+     in Just
+          ElementwiseProfile
+            { epDims = if null dims then [1] else dims,
+              epElemBytes = eb,
+              epElemTag = if eb == 4 then "f32" else "f64",
+              epFlopsPerElem = max 2.0 (2.0 + preFlops + postFlops),
+              epNumLoads = 2,
+              epNumStores = 2,
+              epHasTranspose = False,
+              epHasInnerReduce = True,
+              epHasStencil = False
+            }
   _ -> Nothing
 
 data ExprStats = ExprStats
-  { esFlops :: !Double,
-    esLoads :: !Int,
+  { esLoads :: !Int,
     esTranspose :: !Bool,
     esReduce :: !Bool,
     esStencil :: !Bool
   }
 
 instance Semigroup ExprStats where
-  ExprStats f1 l1 t1 r1 s1 <> ExprStats f2 l2 t2 r2 s2 =
-    ExprStats (f1 + f2) (l1 + l2) (t1 || t2) (r1 || r2) (s1 || s2)
+  ExprStats l1 t1 r1 s1 <> ExprStats l2 t2 r2 s2 =
+    ExprStats (l1 + l2) (t1 || t2) (r1 || r2) (s1 || s2)
 
 instance Monoid ExprStats where
-  mempty = ExprStats 0.0 0 False False False
+  mempty = ExprStats 0 False False False
 
 scanExpr :: RawExpr a -> ExprStats
 scanExpr = \case
-  EUnOp _ _ x -> ExprStats 2.0 0 False False False <> scanExpr x
-  EBinOp _ _ x y -> ExprStats 1.0 0 False False False <> scanExpr x <> scanExpr y
-  ECmp _ _ x y -> ExprStats 1.0 0 False False False <> scanExpr x <> scanExpr y
-  ESelect _ c t f -> ExprStats 1.0 0 False False False <> scanExpr c <> scanExpr t <> scanExpr f
-  EIf _ c t f -> ExprStats 1.0 0 False False False <> scanExpr c <> scanExpr t <> scanExpr f
+  EUnOp _ _ x -> scanExpr x
+  EBinOp _ _ x y -> scanExpr x <> scanExpr y
+  ECmp _ _ x y -> scanExpr x <> scanExpr y
+  ESelect _ c t f -> scanExpr c <> scanExpr t <> scanExpr f
+  EIf _ c t f -> scanExpr c <> scanExpr t <> scanExpr f
   ELet _ _ r b -> scanExpr r <> scanExpr b
   ECast _ x -> scanExpr x
   ERealPart _ x -> scanExpr x
   EImagPart _ x -> scanExpr x
   EMkComplex _ r i -> scanExpr r <> scanExpr i
-  EIndex _ _ ix -> ExprStats 0.0 1 (ixHasSwap ix) False False <> scanIx ix
-  EReduce _ _ _ _ b -> ExprStats 8.0 0 False True False <> scanExpr b
-  EScalarPrim _ _ args -> ExprStats 4.0 0 False False False <> scanHArgs args
+  EIndex _ _ ix -> ExprStats 1 (ixHasSwap ix) False False <> scanIx ix
+  EReduce _ _ _ _ b -> ExprStats 0 False True False <> scanExpr b
+  EScalarPrim _ _ args -> scanHArgs args
   EAnnotate _ _ x -> scanExpr x
-  EGuardedAffine _ _ ix _ b -> ExprStats 1.0 0 False False True <> scanIx ix <> scanExpr b
+  EGuardedAffine _ _ ix _ b -> ExprStats 0 False False True <> scanIx ix <> scanExpr b
   _ -> mempty
 
 scanHArgs :: HExprArgs ts -> ExprStats
@@ -1397,6 +1440,12 @@ solvePhase3TopK cfg dEnv maxK cl =
             HWProfileGPU gpu ->
               [(o, ClusterScheduleGPU s) | (o, s) <- solvePhase3GPUContractionTopK cfg gpu maxK cd]
     ClusterFor {} ->
+      solveElemCluster
+    ClusterAssocScan {} ->
+      solveElemCluster
+    _ -> [(0.0, ClusterScheduleDefault)]
+  where
+    solveElemCluster =
       case extractElementwiseProfile dEnv cl of
         Nothing -> [(0.0, ClusterScheduleDefault)]
         Just ep ->
@@ -1405,4 +1454,3 @@ solvePhase3TopK cfg dEnv maxK cl =
               [(o, ClusterScheduleCPU s) | (o, s) <- solvePhase3CPUElementwiseTopK cfg cpu maxK ep]
             HWProfileGPU gpu ->
               [(o, ClusterScheduleGPU s) | (o, s) <- solvePhase3GPUElementwiseTopK cfg gpu maxK ep]
-    _ -> [(0.0, ClusterScheduleDefault)]

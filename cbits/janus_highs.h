@@ -27,6 +27,9 @@ typedef struct {
   int32_t status;
   int32_t model_status;
   double  objective;
+  double  mip_gap;
+  double  solve_time_ms;
+  int64_t mip_node_count;
 } janus_highs_result;
 
 /* Solve an LP or MILP specified in Compressed Sparse Row (CSR) format using HiGHS.
@@ -62,6 +65,42 @@ int32_t janus_highs_solve_mip(
     int32_t quiet,
     double *out_col_value,
     janus_highs_result *out_result);
+
+/* Incrementally solve for up to max_k distinct solutions over binary variables
+ * cut_var_idx[0 .. num_cut_vars-1] by adding binary no-good cuts via
+ * Highs_addRow on a single HiGHS model instance.
+ *
+ * - out_col_values has length max_k * num_col (row-major by solution k)
+ * - out_results has length max_k
+ * Returns the number of feasible solutions found in [0, max_k], or -1 on error.
+ */
+int32_t janus_highs_solve_mip_topk(
+    int32_t num_col,
+    int32_t num_row,
+    int32_t num_nz,
+    int32_t sense,
+    double offset,
+    const double *col_cost,
+    const double *col_lower,
+    const double *col_upper,
+    const double *row_lower,
+    const double *row_upper,
+    const int32_t *a_start,
+    const int32_t *a_index,
+    const double *a_value,
+    const int32_t *integrality,
+    int32_t num_init_sol,
+    const int32_t *init_sol_idx,
+    const double *init_sol_val,
+    int32_t max_k,
+    int32_t num_cut_vars,
+    const int32_t *cut_var_idx,
+    double time_limit_sec,
+    double mip_rel_gap,
+    int32_t num_threads,
+    int32_t quiet,
+    double *out_col_values,
+    janus_highs_result *out_results);
 
 const char *janus_highs_version(void);
 

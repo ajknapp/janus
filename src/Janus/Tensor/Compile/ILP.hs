@@ -13,12 +13,18 @@
 -- absorption & prologue/epilogue fusion, 'NKernelPrim', and zero-copy
 -- 'NAnnotate'), plus Phase-2 exact minimum-peak-memory cluster scheduling.
 module Janus.Tensor.Compile.ILP
-  ( -- * Optimizer Backend Selection
+  ( -- * Optimizer Backend Selection & Tiers
     OptBackend (..),
+    ILPOptTier (..),
     ILPConfig (..),
+    ilpConfigForTier,
     defaultILPConfig,
     defaultCPUILPConfig,
+    fastCPUILPConfig,
+    aggressiveCPUILPConfig,
     defaultGPUILPConfig,
+    fastGPUILPConfig,
+    aggressiveGPUILPConfig,
     defaultMemoryFirstILPConfig,
 
     -- * Re-exported Cost Models & Diagnostics
@@ -42,9 +48,11 @@ module Janus.Tensor.Compile.ILP
 where
 
 import qualified Data.IntMap.Strict as IM
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
 import qualified Data.Set as Set
+import qualified Data.Text as Text
 import Janus.Backend.C.Hardware
   ( HardwareProfile (..),
     MathPrecisionPolicy (..),
@@ -63,11 +71,12 @@ import Janus.Tensor.Compile.Cluster
     clusterId,
     clusterManifestOutputs,
   )
-import Janus.Tensor.Compile.Fuse (defaultFuseConfig, fuseNode)
+import Janus.Tensor.Compile.Fuse (canonicalizeForILP, defaultFuseConfig, fuseNode)
 import Janus.Tensor.Compile.ILP.Cost
   ( ILPCostModel (..),
     cpuILPCostModel,
     gpuILPCostModel,
+    ilpCostModelFromHardware,
     memoryFirstILPCostModel,
   )
 import Janus.Tensor.Compile.ILP.LoopModel
@@ -82,8 +91,14 @@ import Janus.Tensor.Compile.ILP.Model
     extractFusionGraphMulti,
     solvePhase1Fusion,
   )
-import Janus.Tensor.Compile.ILP.Remat (RematResult (..), rematerializeForBudget)
-import Janus.Tensor.Compile.ILP.Schedule (scheduleClustersAndPackMultiWithLayouts)
+import Janus.Tensor.Compile.ILP.Remat (RematResult (..), rematerializeForBudgetWithLayouts)
+import Janus.Tensor.Compile.ILP.Schedule
+  ( aggressivePhase2Config,
+    defaultPhase2Config,
+    evalTheoreticalLivePeakBytes,
+    fastPhase2Config,
+    scheduleClustersAndPackWithConfig,
+  )
 import Janus.Tensor.Compile.ILP.Solver (SolverConfig (..), defaultSolverConfig)
 import Janus.Tensor.Compile.LoopSchedule
   ( scheduleIsTiled,
@@ -97,10 +112,12 @@ import Janus.Tensor.Compile.Schedule
     scheduleNode,
   )
 import Janus.Tensor.Compile.CSE (cseRawNode)
-import Janus.Tensor.Contract.Plan (PlanConfig)
+import Janus.Tensor.Contract.Hypergraph (CostModel (..))
+import Janus.Tensor.Contract.Plan (PlanConfig (..))
 import Janus.Tensor.Contract.Recognize (recognizeContractions)
 import Janus.Tensor.IR
-  ( IxExpr (..),
+  ( Digest,
+    IxExpr (..),
     KernelCall (..),
     RawNode (..),
     mkGuardedAffine,
@@ -109,6 +126,7 @@ import Janus.Tensor.IR
     rawNodeShape,
   )
 import Janus.Tensor.Index (DimEnv, IxMorph (..), morphSrc, sixEvalSize)
+import System.IO.Unsafe (unsafePerformIO)
 
 -- | Selectable graph optimization backend for @Janus.Tensor@.
 data OptBackend
@@ -119,8 +137,26 @@ data OptBackend
     OptILP !ILPConfig
   deriving stock (Eq, Ord, Show)
 
+-- | Optimization tier governing HiGHS solver budgets, optimality gaps, and
+-- search depth while keeping bounded compile-time timeouts.
+data ILPOptTier
+  = -- | Interactive / JIT tier (~150 ms budget, 1% MIP gap, fast heuristics).
+    ILPTierFast
+  | -- | Default balanced tier (~500 ms budget, 0.01% MIP gap, exact Phase 1/2/3).
+    ILPTierBalanced
+  | -- | AOT / peak-performance tier (~2000 ms budget, 0.001% MIP gap, exact 2D
+    -- offset strip-packing, wider horizontal fusion, multi-pass windowing, and
+    -- top-K contraction-tree co-scoring).
+    ILPTierAggressive
+  deriving stock (Eq, Ord, Show, Read, Enum, Bounded)
+
 data ILPConfig = ILPConfig
-  { ilpCostModel :: !ILPCostModel,
+  { ilpOptTier :: !ILPOptTier,
+    ilpCostModel :: !ILPCostModel,
+    -- | When 'True', automatically calibrate the Phase-1 cost model from
+    -- 'ilpHardwareProfile' via 'ilpCostModelFromHardware' (set to 'False' for
+    -- custom models like 'memoryFirstILPCostModel').
+    ilpAutoCalibrateCostModel :: !Bool,
     ilpHardwareProfile :: !HardwareProfile,
     ilpPrecisionPolicy :: !MathPrecisionPolicy,
     ilpTimeLimitMs :: !Int,
@@ -135,6 +171,7 @@ data ILPConfig = ILPConfig
     ilpMaxClusterSize :: !Int,
     ilpMaxHorizDegree :: !Int,
     ilpTargetCUDA :: !Bool,
+    ilpUseParallel :: !Bool,
     -- | Optional scratchpad memory budget (bytes). When @Just budget@ and the
     -- Phase-2 schedule exceeds @budget@, runs Checkmate-style HiGHS MILP
     -- activation checkpointing/rematerialization to trade recomputation for
@@ -144,40 +181,80 @@ data ILPConfig = ILPConfig
   }
   deriving stock (Eq, Ord, Show)
 
+-- | Build an 'ILPConfig' calibrated for a target 'HardwareProfile' and
+-- 'ILPOptTier'.
+ilpConfigForTier :: HardwareProfile -> ILPOptTier -> ILPConfig
+ilpConfigForTier hw tier =
+  let isGpu = case hw of
+        HWProfileGPU _ -> True
+        HWProfileCPU _ -> False
+      base =
+        ILPConfig
+          { ilpOptTier = tier,
+            ilpCostModel = if isGpu then gpuILPCostModel else cpuILPCostModel,
+            ilpAutoCalibrateCostModel = True,
+            ilpHardwareProfile = hw,
+            ilpPrecisionPolicy = PrecisionRelaxedAssoc,
+            ilpTimeLimitMs = 500,
+            ilpMipRelGap = 1.0e-4,
+            ilpThreads = 1,
+            ilpRecognizeContractions = True,
+            ilpEnableHorizontalFusion = True,
+            ilpEnableDiagonalFusion = True,
+            ilpEnableLayoutOpt = True,
+            ilpEnableLoopSchedule = True,
+            ilpEnablePeakMemSchedule = True,
+            ilpMaxClusterSize = 16,
+            ilpMaxHorizDegree = 16,
+            ilpTargetCUDA = isGpu,
+            ilpUseParallel = True,
+            ilpMemoryBudgetBytes = Nothing,
+            ilpFallbackOnTimeout = True
+          }
+   in case tier of
+        ILPTierFast ->
+          base
+            { ilpTimeLimitMs = 150,
+              ilpMipRelGap = 1.0e-2,
+              ilpMaxHorizDegree = 8
+            }
+        ILPTierBalanced ->
+          base
+            { ilpTimeLimitMs = 500,
+              ilpMipRelGap = 1.0e-4,
+              ilpMaxHorizDegree = 16
+            }
+        ILPTierAggressive ->
+          base
+            { ilpTimeLimitMs = 2000,
+              ilpMipRelGap = 1.0e-5,
+              ilpMaxClusterSize = 24,
+              ilpMaxHorizDegree = 24
+            }
+
 defaultCPUILPConfig :: ILPConfig
-defaultCPUILPConfig =
-  ILPConfig
-    { ilpCostModel = cpuILPCostModel,
-      ilpHardwareProfile = HWProfileCPU defaultCPUProfile,
-      ilpPrecisionPolicy = PrecisionRelaxedAssoc,
-      ilpTimeLimitMs = 500,
-      ilpMipRelGap = 1.0e-4,
-      ilpThreads = 1,
-      ilpRecognizeContractions = True,
-      ilpEnableHorizontalFusion = True,
-      ilpEnableDiagonalFusion = True,
-      ilpEnableLayoutOpt = True,
-      ilpEnableLoopSchedule = True,
-      ilpEnablePeakMemSchedule = True,
-      ilpMaxClusterSize = 16,
-      ilpMaxHorizDegree = 16,
-      ilpTargetCUDA = False,
-      ilpMemoryBudgetBytes = Nothing,
-      ilpFallbackOnTimeout = True
-    }
+defaultCPUILPConfig = ilpConfigForTier (HWProfileCPU defaultCPUProfile) ILPTierBalanced
+
+fastCPUILPConfig :: ILPConfig
+fastCPUILPConfig = ilpConfigForTier (HWProfileCPU defaultCPUProfile) ILPTierFast
+
+aggressiveCPUILPConfig :: ILPConfig
+aggressiveCPUILPConfig = ilpConfigForTier (HWProfileCPU defaultCPUProfile) ILPTierAggressive
 
 defaultGPUILPConfig :: ILPConfig
-defaultGPUILPConfig =
-  defaultCPUILPConfig
-    { ilpCostModel = gpuILPCostModel,
-      ilpHardwareProfile = HWProfileGPU a100Profile,
-      ilpTargetCUDA = True
-    }
+defaultGPUILPConfig = ilpConfigForTier (HWProfileGPU a100Profile) ILPTierBalanced
+
+fastGPUILPConfig :: ILPConfig
+fastGPUILPConfig = ilpConfigForTier (HWProfileGPU a100Profile) ILPTierFast
+
+aggressiveGPUILPConfig :: ILPConfig
+aggressiveGPUILPConfig = ilpConfigForTier (HWProfileGPU a100Profile) ILPTierAggressive
 
 defaultMemoryFirstILPConfig :: ILPConfig
 defaultMemoryFirstILPConfig =
   defaultCPUILPConfig
-    { ilpCostModel = memoryFirstILPCostModel
+    { ilpCostModel = memoryFirstILPCostModel,
+      ilpAutoCalibrateCostModel = False
     }
 
 defaultILPConfig :: ILPConfig
@@ -196,6 +273,43 @@ optimizeNodeILP ::
 optimizeNodeILP cfg planCfg dEnv raw0 =
   optimizeMultiNodeILP cfg planCfg dEnv [SomeRawNode raw0]
 
+data PlanCacheKey = PlanCacheKey
+  { pckRoots :: ![Digest],
+    pckDimEnv :: !DimEnv,
+    pckILPConfig :: !ILPConfig,
+    pckCostModelName :: !Text.Text,
+    pckCostMemWeight :: !Double,
+    pckMaxMemBytes :: !(Maybe Double),
+    pckExactThresh :: !Int,
+    pckTopK :: !Int,
+    pckRestarts :: !Int
+  }
+  deriving stock (Eq, Ord)
+
+-- | Thread-safe bounded deterministic cache of solved 'ClusterPlan's so
+-- repeated compilations of identical graphs avoid redundant HiGHS solves.
+clusterPlanCacheRef :: IORef (Map.Map PlanCacheKey ClusterPlan)
+clusterPlanCacheRef = unsafePerformIO (newIORef Map.empty)
+{-# NOINLINE clusterPlanCacheRef #-}
+
+lookupOrComputePlan ::
+  PlanCacheKey ->
+  Either String ClusterPlan ->
+  Either String ClusterPlan
+lookupOrComputePlan key compute = unsafePerformIO $ do
+  m <- readIORef clusterPlanCacheRef
+  case Map.lookup key m of
+    Just hit -> pure (Right hit)
+    Nothing ->
+      case compute of
+        Left err -> pure (Left err)
+        Right plan -> do
+          atomicModifyIORef' clusterPlanCacheRef $ \mp ->
+            let mp' = if Map.size mp >= 256 then Map.singleton key plan else Map.insert key plan mp
+             in (mp', ())
+          pure (Right plan)
+{-# NOINLINE lookupOrComputePlan #-}
+
 -- | Optimize a multi-output 'RawNode' DAG (e.g., reverse-mode AD
 -- @[loss, dW_1, ..., dW_L]@) jointly using HiGHS ILP. All requested outputs are
 -- kept manifest and written directly to caller-owned output buffers (occupying
@@ -207,9 +321,35 @@ optimizeMultiNodeILP ::
   [SomeRawNode] ->
   Either String ClusterPlan
 optimizeMultiNodeILP _ _ _ [] = Left "optimizeMultiNodeILP: empty output root list"
-optimizeMultiNodeILP cfg planCfg dEnv roots0 = do
+optimizeMultiNodeILP cfg planCfg0 dEnv roots0 =
+  let planCfg =
+        case (ilpMemoryBudgetBytes cfg, pcMaxMemoryBytes planCfg0) of
+          (Just b, Nothing) -> planCfg0 {pcMaxMemoryBytes = Just (fromIntegral b)}
+          _ -> planCfg0
+      cacheKey =
+        PlanCacheKey
+          { pckRoots = [rawNodeDigest n | SomeRawNode n <- roots0],
+            pckDimEnv = dEnv,
+            pckILPConfig = cfg,
+            pckCostModelName = cmName (pcCostModel planCfg),
+            pckCostMemWeight = cmMemoryWeight (pcCostModel planCfg),
+            pckMaxMemBytes = pcMaxMemoryBytes planCfg,
+            pckExactThresh = pcExactThreshold planCfg,
+            pckTopK = pcTopK planCfg,
+            pckRestarts = pcNumGreedyRestarts planCfg
+          }
+   in lookupOrComputePlan cacheKey (optimizeMultiNodeILPUncached cfg planCfg dEnv roots0)
+
+optimizeMultiNodeILPUncached ::
+  ILPConfig ->
+  PlanConfig ->
+  DimEnv ->
+  [SomeRawNode] ->
+  Either String ClusterPlan
+optimizeMultiNodeILPUncached cfg planCfg dEnv roots0 = do
   let roots1 =
-        [ let nCSE = cseRawNode n
+        [ let nCan = canonicalizeForILP n
+              nCSE = cseRawNode nCan
            in if ilpRecognizeContractions cfg
                 then SomeRawNode (recognizeContractions nCSE)
                 else SomeRawNode nCSE
@@ -226,17 +366,23 @@ optimizeMultiNodeILP cfg planCfg dEnv roots0 = do
         (True, HWProfileCPU _) -> HWProfileGPU a100Profile
         (False, HWProfileGPU _) -> HWProfileCPU defaultCPUProfile
         (_, hw) -> hw
+      effCostModel =
+        if ilpAutoCalibrateCostModel cfg
+          then ilpCostModelFromHardware effHw
+          else ilpCostModel cfg
       p1Cfg =
         ILPPhase1Config
-          { p1CostModel = ilpCostModel cfg,
+          { p1CostModel = effCostModel,
             p1HardwareProfile = effHw,
             p1SolverConfig = solverCfg,
             p1EnableHorizontal = ilpEnableHorizontalFusion cfg,
             p1EnableDiagonal = ilpEnableDiagonalFusion cfg,
             p1EnableLayoutOpt = ilpEnableLayoutOpt cfg,
+            p1EnableTriangleCuts = ilpOptTier cfg /= ILPTierFast,
             p1MaxClusterSize = ilpMaxClusterSize cfg,
             p1MaxHorizDegree = ilpMaxHorizDegree cfg,
-            p1TargetCUDA = ilpTargetCUDA cfg
+            p1TargetCUDA = ilpTargetCUDA cfg,
+            p1UseParallel = ilpUseParallel cfg
           }
       fg = extractFusionGraphMulti p1Cfg planCfg dEnv roots1
       rawDigs = [resolveAlias (fgAliases fg) (rawNodeDigest n) | SomeRawNode n <- roots1]
@@ -253,8 +399,13 @@ optimizeMultiNodeILP cfg planCfg dEnv roots0 = do
   p1Sol <- solvePhase1Fusion p1Cfg fg
   let layouts = p1Layouts p1Sol
       layoutDims = p1LayoutDims p1Sol
-      (ordered0, slotMap0, totalScratch0) =
-        scheduleClustersAndPackMultiWithLayouts
+      p2Cfg = case ilpOptTier cfg of
+        ILPTierFast -> fastPhase2Config
+        ILPTierBalanced -> defaultPhase2Config
+        ILPTierAggressive -> aggressivePhase2Config
+      (ordered0, slotMap0, extraOffs0, totalScratch0) =
+        scheduleClustersAndPackWithConfig
+          p2Cfg
           layouts
           layoutDims
           (ilpEnablePeakMemSchedule cfg)
@@ -263,16 +414,16 @@ optimizeMultiNodeILP cfg planCfg dEnv roots0 = do
           allAliases
           (p1Clusters p1Sol)
       -- Optional Checkmate-style activation checkpointing / rematerialization
-      (finalClusters, finalSlotMap, finalStepSlots, finalScratch, nRemats) =
+      (finalClusters, finalSlotMap, finalStepSlots, finalExtraOffs, finalScratch, nRemats) =
         case ilpMemoryBudgetBytes cfg of
           Just budget ->
-            case rematerializeForBudget solverCfg budget outDigSet allAliases ordered0 totalScratch0 of
+            case rematerializeForBudgetWithLayouts layouts layoutDims solverCfg budget outDigSet allAliases ordered0 totalScratch0 of
               Just rr ->
-                (rrClusters rr, rrFallbackSlots rr, rrStepSlots rr, rrScratchBytes rr, rrNumRemats rr)
+                (rrClusters rr, rrFallbackSlots rr, rrStepSlots rr, rrExtraOffsets rr, rrScratchBytes rr, rrNumRemats rr)
               Nothing ->
-                (ordered0, slotMap0, IM.empty, totalScratch0, 0)
+                (ordered0, slotMap0, IM.empty, extraOffs0, totalScratch0, 0)
           Nothing ->
-            (ordered0, slotMap0, IM.empty, totalScratch0, 0)
+            (ordered0, slotMap0, IM.empty, extraOffs0, totalScratch0, 0)
       numManifest =
         length
           [ ()
@@ -301,6 +452,10 @@ optimizeMultiNodeILP cfg planCfg dEnv roots0 = do
       nTiled = length [() | s <- IM.elems schedules, scheduleIsTiled s]
       nVec = length [() | s <- IM.elems schedules, scheduleIsVectorized s]
       nWmma = length [() | s <- IM.elems schedules, scheduleUsesWMMA s]
+      theoLivePeak = evalTheoreticalLivePeakBytes layouts layoutDims outDigSet allAliases finalClusters
+      estFlops = p1EstTotalFlops p1Sol
+      estBytes = p1EstMemoryBytes p1Sol
+      estAI = if estBytes > 0.0 then estFlops / estBytes else 0.0
       stats =
         ILPStats
           { isNumIRNodes = IM.size (fgNodes fg),
@@ -309,7 +464,16 @@ optimizeMultiNodeILP cfg planCfg dEnv roots0 = do
             isNumInlinedEdges = p1NumInlined p1Sol,
             isNumFusedEdges = p1NumFused p1Sol,
             isPhase1Objective = p1Objective p1Sol,
+            isPhase1SolveTimeMs = p1SolveTimeMs p1Sol,
+            isPhase1MipGap = p1MipGap p1Sol,
+            isPhase1Cols = p1NumCols p1Sol,
+            isPhase1Rows = p1NumRows p1Sol,
+            isPhase1Optimal = p1IsOptimal p1Sol,
             isPhase2PeakBytes = finalScratch,
+            isTheoreticalLivePeakBytes = theoLivePeak,
+            isEstTotalFlops = estFlops,
+            isEstMemoryBytes = estBytes,
+            isEstFlopsPerByte = estAI,
             isNumRematClusters = nRemats,
             isNumNonDefaultLayouts = Map.size layouts,
             isNumTiledClusters = nTiled,
@@ -326,6 +490,7 @@ optimizeMultiNodeILP cfg planCfg dEnv roots0 = do
         cpClusters = finalClusters,
         cpSlots = finalSlotMap,
         cpStepSlots = finalStepSlots,
+        cpExtraOffsets = finalExtraOffs,
         cpLayouts = layouts,
         cpLayoutDims = layoutDims,
         cpSchedules = schedules,
@@ -396,7 +561,16 @@ classicPlanToClusterPlan dEnv sp =
             isNumInlinedEdges = 0,
             isNumFusedEdges = 0,
             isPhase1Objective = 0.0,
+            isPhase1SolveTimeMs = 0.0,
+            isPhase1MipGap = 0.0,
+            isPhase1Cols = 0,
+            isPhase1Rows = 0,
+            isPhase1Optimal = False,
             isPhase2PeakBytes = spScratchBytes sp,
+            isTheoreticalLivePeakBytes = spScratchBytes sp,
+            isEstTotalFlops = 0.0,
+            isEstMemoryBytes = 0.0,
+            isEstFlopsPerByte = 0.0,
             isNumRematClusters = 0,
             isNumNonDefaultLayouts = 0,
             isNumTiledClusters = 0,
@@ -412,6 +586,7 @@ classicPlanToClusterPlan dEnv sp =
           cpClusters = clusters,
           cpSlots = spSlots sp,
           cpStepSlots = IM.empty,
+          cpExtraOffsets = IM.empty,
           cpLayouts = Map.empty,
           cpLayoutDims = Map.empty,
           cpSchedules = IM.empty,

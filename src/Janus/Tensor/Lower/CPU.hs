@@ -213,9 +213,10 @@ import Janus.Tensor.Contract.Hypergraph
     ContractionTree (..),
     Hypergraph (..),
     IndexId,
+    cpuCostModel,
     fromContractSpec,
   )
-import Janus.Tensor.Contract.Plan (PlanConfig, defaultPlanConfig)
+import Janus.Tensor.Contract.Plan (PlanConfig (..), defaultPlanConfig)
 import Janus.Tensor.Custom
   ( CPUKernelSIMDLowering (..),
     CPULowerCtx (..),
@@ -318,7 +319,7 @@ data CompileConfig = CompileConfig
 defaultCompileConfig :: CompileConfig
 defaultCompileConfig =
   CompileConfig
-    { ccPlanConfig = defaultPlanConfig,
+    { ccPlanConfig = defaultPlanConfig {pcCostModel = cpuCostModel},
       ccScratchPolicy = defaultScratchPolicy,
       ccParallelThreshold = 256,
       ccUseParallel = True,
@@ -2134,11 +2135,17 @@ lowerClusterCPU simdDict cfg mClSched mTreeOverride extraBaseOff env = \case
                             }
                     _ <- evalClusterBindings wEnv1 dstIdx postBs
                     pure ()
+                tileSz = case mClSched of
+                  Just (ClusterScheduleCPU cs) ->
+                    case cmsTileL1 cs of
+                      (t : _) | t >= 4 -> min 64 t
+                      _ -> 16
+                  _ -> 16
              in lowerTiledTransposeCPUWithIO @elemA
                   (ccUseParallel cfg)
                   (ccParallelThreshold cfg)
                   (cpuNumCores (ccHardwareProfile cfg))
-                  16
+                  tileSz
                   rows
                   cols
                   envArgs
@@ -2850,7 +2857,8 @@ prepareNodeCPU cfg dEnv rawRoot =
       let ilpCfg' =
             ilpCfg
               { ilpHardwareProfile = HWProfileCPU (ccHardwareProfile cfg),
-                ilpPrecisionPolicy = ccPrecisionPolicy cfg
+                ilpPrecisionPolicy = ccPrecisionPolicy cfg,
+                ilpUseParallel = ccUseParallel cfg
               }
           !cplan = optimizeToClusterPlan ilpCfg' (ccPlanConfig cfg) dEnv rawRoot
           !allSlots = Map.elems (cpSlots cplan) <> concatMap Map.elems (IM.elems (cpStepSlots cplan))
@@ -2921,10 +2929,11 @@ lowerPreparedNodeCPUWithSIMD simdDict cfg mTreeOverride dEnv inputs mCallerScrat
                     }
             forM_ (zip [0 :: Int ..] (cpClusters cplan)) $ \(stepIdx, cl) ->
               let stepEnv = env {leSlots = IM.findWithDefault (cpSlots cplan) stepIdx (cpStepSlots cplan)}
+                  stepExtraOff = IM.findWithDefault extraBaseOff stepIdx (cpExtraOffsets cplan)
                   clSched = case ccScheduleOverride cfg of
                     Just ov -> Just ov
                     Nothing -> IM.lookup (clusterId cl) (cpSchedules cplan)
-               in lowerClusterCPU simdDict cfg clSched mTreeOverride extraBaseOff stepEnv cl
+               in lowerClusterCPU simdDict cfg clSched mTreeOverride stepExtraOff stepEnv cl
 
 -- | Lower a pre-built 'PreparedNode' into caller-supplied input\/output views
 -- (polymorphic over any 'CmdParWorker', including 'PortableC').
@@ -2987,7 +2996,8 @@ lowerMultiNodesCPUWithSIMD simdDict cfg dEnv inputs outs = do
       ilpCfg =
         ilpCfg0
           { ilpHardwareProfile = HWProfileCPU (ccHardwareProfile cfg),
-            ilpPrecisionPolicy = ccPrecisionPolicy cfg
+            ilpPrecisionPolicy = ccPrecisionPolicy cfg,
+            ilpUseParallel = ccUseParallel cfg
           }
       rawRoots = map fst outs
       cplan = optimizeMultiToClusterPlan ilpCfg (ccPlanConfig cfg) dEnv rawRoots
@@ -3029,10 +3039,11 @@ lowerMultiNodesCPUWithSIMD simdDict cfg dEnv inputs outs = do
             }
     forM_ (zip [0 :: Int ..] (cpClusters cplan)) $ \(stepIdx, cl) ->
       let stepEnv = env {leSlots = IM.findWithDefault (cpSlots cplan) stepIdx (cpStepSlots cplan)}
+          stepExtraOff = IM.findWithDefault extraBaseOff stepIdx (cpExtraOffsets cplan)
           clSched = case ccScheduleOverride cfg of
             Just ov -> Just ov
             Nothing -> IM.lookup (clusterId cl) (cpSchedules cplan)
-       in lowerClusterCPU simdDict cfg clSched Nothing extraBaseOff stepEnv cl
+       in lowerClusterCPU simdDict cfg clSched Nothing stepExtraOff stepEnv cl
 
 -- | Lower a multi-output 'RawNode' DAG (e.g., reverse-mode AD @(loss, dW_1, ..., dW_L)@)
 -- jointly via HiGHS ILP, writing every requested output directly into its

@@ -509,7 +509,16 @@ data ILPStats = ILPStats
     isNumInlinedEdges :: !Int,
     isNumFusedEdges :: !Int,
     isPhase1Objective :: !Double,
+    isPhase1SolveTimeMs :: !Double,
+    isPhase1MipGap :: !Double,
+    isPhase1Cols :: !Int,
+    isPhase1Rows :: !Int,
+    isPhase1Optimal :: !Bool,
     isPhase2PeakBytes :: !Int,
+    isTheoreticalLivePeakBytes :: !Int,
+    isEstTotalFlops :: !Double,
+    isEstMemoryBytes :: !Double,
+    isEstFlopsPerByte :: !Double,
     isNumRematClusters :: !Int,
     isNumNonDefaultLayouts :: !Int,
     isNumTiledClusters :: !Int,
@@ -528,7 +537,16 @@ emptyILPStats =
       isNumInlinedEdges = 0,
       isNumFusedEdges = 0,
       isPhase1Objective = 0.0,
+      isPhase1SolveTimeMs = 0.0,
+      isPhase1MipGap = 0.0,
+      isPhase1Cols = 0,
+      isPhase1Rows = 0,
+      isPhase1Optimal = False,
       isPhase2PeakBytes = 0,
+      isTheoreticalLivePeakBytes = 0,
+      isEstTotalFlops = 0.0,
+      isEstMemoryBytes = 0.0,
+      isEstFlopsPerByte = 0.0,
       isNumRematClusters = 0,
       isNumNonDefaultLayouts = 0,
       isNumTiledClusters = 0,
@@ -553,6 +571,10 @@ data ClusterPlan = ClusterPlan
     -- rematerialization executes a cluster more than once with distinct
     -- scratchpad lifetimes. Empty for single-execution plans.
     cpStepSlots :: !(IM.IntMap (Map.Map Digest BufferSlot)),
+    -- | Per-step byte offsets inside the shared scratchpad for each cluster's
+    -- transient workspace ('clusterExtraScratchBytes'), interval-packed
+    -- alongside intermediate buffers so workspace overlaps freed slots.
+    cpExtraOffsets :: !(IM.IntMap Int),
     -- | Selected physical N-D 'TensorLayout' for each manifest buffer whose
     -- layout differs from canonical row-major (or was explicitly hinted).
     cpLayouts :: !(Map.Map Digest TensorLayout),

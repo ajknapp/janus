@@ -13,8 +13,10 @@ module Janus.Tensor.Compile.ILP.Cost
     memoryFirstILPCostModel,
     ilpCostModelFromHardware,
     layoutAccessPenalty,
+    layoutIndexAluFlops,
     evalSIxSafe,
     exprComputeCost,
+    exprRegPressure,
     exprContainsReduce,
     exprContainsST,
     ixIsSimpleVar,
@@ -23,6 +25,7 @@ module Janus.Tensor.Compile.ILP.Cost
   )
 where
 
+import Control.Monad.State.Strict (State, evalState, gets, modify')
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as Text
 import GHC.TypeLits (symbolVal)
@@ -37,17 +40,20 @@ import Janus.Backend.C.Hardware
   )
 import Janus.Tensor.Compile.Layout
   ( InterleaveStyle (..),
+    LayoutLevelSpec (..),
     TensorLayout (..),
     layoutInnermostUnitAxis,
   )
 import Janus.Tensor.IR
-  ( HExprArgs (..),
+  ( Digest,
+    HExprArgs (..),
     IxExpr (..),
     RawExpr (..),
     STProgram (..),
     STStmt (..),
     ScalarBinOp (..),
     ScalarUnOp (..),
+    rawExprDigest,
   )
 import Janus.Tensor.Index
   ( DimEnv,
@@ -187,6 +193,77 @@ layoutAccessPenalty hw dims lay mPrefAxis =
             (Just _, _) -> stridedFactor
             (Nothing, _) -> 1.45
 
+-- | Estimated per-element address-calculation ALU cost (effective FP-equivalent
+-- FLOPs, accounting for integer ALU overlap and tile-level amortization in
+-- hierarchical layouts) for indexing a buffer stored in @layout@. Used by
+-- Phase-1 MILP so complex space-filling layouts (Morton/Hilbert) are only
+-- chosen when cache-locality savings genuinely exceed their addressing overhead.
+layoutIndexAluFlops :: TensorLayout -> Double
+layoutIndexAluFlops = \case
+  LayoutStrided {} -> 0.0
+  LayoutTiled {} -> 0.5
+  LayoutInterleaved _ InterleaveAoS _ -> 0.0
+  LayoutInterleaved _ (InterleaveAoSoA _) _ -> 0.5
+  LayoutInterleaved _ (InterleaveBankStripe _ _) _ -> 0.5
+  LayoutDiagonal {} -> 1.0
+  LayoutPackedTriangular {} -> 1.5
+  LayoutMorton {} -> 3.0
+  LayoutHilbert {} -> 6.0
+  LayoutHierarchical ls ->
+    -- Outer space-filling levels are computed once per inner tile, amortizing
+    -- their bit-interleaving cost by the volume of the inner levels.
+    let innerVols = scanr (\l acc -> max 1 (product (map snd (llTileExtents l))) * acc) (1 :: Int) (drop 1 ls)
+     in 0.5 + sum [layoutIndexAluFlops (llLevelLayout l) / fromIntegral vol | (l, vol) <- zip ls innerVols]
+
+-- | Estimate the scalar register pressure (approximate peak live scalar
+-- temporaries / accumulators) required to evaluate a 'RawExpr' inside a fused
+-- loop body. Memoized by 'rawExprDigest' for strictly @O(|V| + |E|)@ time.
+exprRegPressure :: RawExpr a -> Int
+exprRegPressure root = max 1 (evalState (go root) Map.empty)
+  where
+    go :: RawExpr b -> State (Map.Map Digest Int) Int
+    go expr = do
+      let dig = rawExprDigest expr
+      mHit <- gets (Map.lookup dig)
+      case mHit of
+        Just r -> pure r
+        Nothing -> do
+          r <- goWork expr
+          modify' (Map.insert dig r)
+          pure r
+
+    goWork :: RawExpr b -> State (Map.Map Digest Int) Int
+    goWork = \case
+      ELit {} -> pure 1
+      EScalarVar {} -> pure 1
+      EOrd {} -> pure 1
+      EShapeSize {} -> pure 1
+      EUnOp _ _ x -> max 2 <$> go x
+      EBinOp _ _ x y -> do
+        rx <- go x
+        ry <- go y
+        pure (if rx == ry then rx + 1 else max rx ry)
+      ECmp _ _ x y -> (\rx ry -> max rx ry + 1) <$> go x <*> go y
+      ESelect _ c t f -> (\rc rt rf -> maximum [rc, rt, rf] + 1) <$> go c <*> go t <*> go f
+      EIf _ c t f -> (\rc rt rf -> maximum [rc, rt, rf] + 1) <$> go c <*> go t <*> go f
+      ELet _ _ rhs body -> (\rr rb -> max rr (rb + 1)) <$> go rhs <*> go body
+      ECast _ x -> go x
+      ERealPart _ x -> go x
+      EImagPart _ x -> go x
+      EMkComplex _ r i -> (\rr ri -> max rr ri + 1) <$> go r <*> go i
+      EIndex {} -> pure 2
+      EReduce _ _ _ _ body -> (+ 4) <$> go body
+      EScalarPrim _ _ args -> (+ 4) <$> goArgs args
+      EAnnotate _ _ x -> go x
+      EReadSTRef {} -> pure 1
+      EReadMTab {} -> pure 2
+      ERunSTScalar {} -> pure 8
+      EGuardedAffine _ _ _ _ body -> (+ 2) <$> go body
+
+    goArgs :: HExprArgs ts -> State (Map.Map Digest Int) Int
+    goArgs HANil = pure 0
+    goArgs (HACons e rest) = (\re rr -> max re (rr + 1)) <$> go e <*> goArgs rest
+
 -- | Evaluate a 'SIx' shape cardinality safely using 'DimEnv', falling back to
 -- @defaultDyn@ when an 'IxDyn' axis is not bound in @dEnv@.
 evalSIxSafe :: Int -> DimEnv -> SIx i -> Int
@@ -253,66 +330,88 @@ binOpCost = \case
 
 -- | Estimate the effective FLOP cost of a single evaluation of a 'RawExpr'
 -- (counting only the expression's own work, not upstream 'EIndex' producers).
+-- Memoized by 'rawExprDigest' for strictly @O(|V| + |E|)@ time on shared DAGs.
 exprComputeCost :: Int -> DimEnv -> RawExpr a -> Double
-exprComputeCost defDyn env = go
+exprComputeCost defDyn env root = evalState (go root) Map.empty
   where
-    go :: RawExpr b -> Double
-    go = \case
-      ELit {} -> 0.25
-      EScalarVar {} -> 0.25
+    go :: RawExpr b -> State (Map.Map Digest Double) Double
+    go expr = do
+      let dig = rawExprDigest expr
+      mHit <- gets (Map.lookup dig)
+      case mHit of
+        Just c -> pure c
+        Nothing -> do
+          c <- goWork expr
+          modify' (Map.insert dig c)
+          pure c
+
+    goWork :: RawExpr b -> State (Map.Map Digest Double) Double
+    goWork = \case
+      ELit {} -> pure 0.25
+      EScalarVar {} -> pure 0.25
       EOrd _ ix -> ixCost ix
-      EShapeSize {} -> 0.25
-      EUnOp _ op x -> unOpCost op + go x
-      EBinOp _ op x y -> binOpCost op + go x + go y
-      ECmp _ _ x y -> 1.0 + go x + go y
-      ESelect _ c t f -> 1.5 + go c + go t + go f
-      EIf _ c t f -> 2.0 + go c + 0.5 * (go t + go f)
-      ELet _ _ rhs body -> 0.5 + go rhs + go body
-      ECast _ x -> 1.0 + go x
-      ERealPart _ x -> 0.5 + go x
-      EImagPart _ x -> 0.5 + go x
-      EMkComplex _ r i -> 1.0 + go r + go i
-      EIndex _ _ ix -> 1.0 + ixCost ix
-      EReduce _ _ sh _ body ->
+      EShapeSize {} -> pure 0.25
+      EUnOp _ op x -> (unOpCost op +) <$> go x
+      EBinOp _ op x y -> (\cx cy -> binOpCost op + cx + cy) <$> go x <*> go y
+      ECmp _ _ x y -> (\cx cy -> 1.0 + cx + cy) <$> go x <*> go y
+      ESelect _ c t f -> (\cc ct cf -> 1.5 + cc + ct + cf) <$> go c <*> go t <*> go f
+      EIf _ c t f -> (\cc ct cf -> 2.0 + cc + 0.5 * (ct + cf)) <$> go c <*> go t <*> go f
+      ELet _ _ rhs body -> (\cr cb -> 0.5 + cr + cb) <$> go rhs <*> go body
+      ECast _ x -> (1.0 +) <$> go x
+      ERealPart _ x -> (0.5 +) <$> go x
+      EImagPart _ x -> (0.5 +) <$> go x
+      EMkComplex _ r i -> (\cr ci -> 1.0 + cr + ci) <$> go r <*> go i
+      EIndex _ _ ix -> (1.0 +) <$> ixCost ix
+      EReduce _ _ sh _ body -> do
         let n = fromIntegral (max 1 (evalSIxSafe defDyn env sh))
-         in n * (2.0 + go body)
-      EScalarPrim _ _ args -> 48.0 + goArgs args
+        cb <- go body
+        pure (n * (2.0 + cb))
+      EScalarPrim _ _ args -> (48.0 +) <$> goArgs args
       EAnnotate _ _ x -> go x
-      EReadSTRef {} -> 1.0
-      EReadMTab _ _ _ ix -> 2.0 + ixCost ix
-      ERunSTScalar _ (STProgram stms res) ->
-        sum (map stCost stms) + go res
-      EGuardedAffine _ _ ix _ body -> 3.0 + ixCost ix + go body
+      EReadSTRef {} -> pure 1.0
+      EReadMTab _ _ _ ix -> (2.0 +) <$> ixCost ix
+      ERunSTScalar _ (STProgram stms res) -> do
+        sc <- sum <$> mapM stCost stms
+        rc <- go res
+        pure (sc + rc)
+      EGuardedAffine _ _ ix _ body -> (\ic bc -> 3.0 + ic + bc) <$> ixCost ix <*> go body
 
-    goArgs :: HExprArgs ts -> Double
-    goArgs HANil = 0.0
-    goArgs (HACons e rest) = go e + goArgs rest
+    goArgs :: HExprArgs ts -> State (Map.Map Digest Double) Double
+    goArgs HANil = pure 0.0
+    goArgs (HACons e rest) = (+) <$> go e <*> goArgs rest
 
-    ixCost :: IxExpr k -> Double
+    ixCost :: IxExpr k -> State (Map.Map Digest Double) Double
     ixCost = \case
-      RIxVar {} -> 0.0
-      RIxConst {} -> 0.0
-      RIxPair a b -> 2.0 + ixCost a + ixCost b
-      RIxFst p -> 2.0 + ixCost p
-      RIxSnd p -> 2.0 + ixCost p
+      RIxVar {} -> pure 0.0
+      RIxConst {} -> pure 0.0
+      RIxPair a b -> (\ca cb -> 2.0 + ca + cb) <$> ixCost a <*> ixCost b
+      RIxFst p -> (2.0 +) <$> ixCost p
+      RIxSnd p -> (2.0 +) <$> ixCost p
       RIxInL _ a -> ixCost a
-      RIxInR _ b -> 1.0 + ixCost b
+      RIxInR _ b -> (1.0 +) <$> ixCost b
       RIxTag _ a -> ixCost a
       RIxUntag a -> ixCost a
-      RIxApplyIso _ a -> 2.0 + ixCost a
-      RIxApplyPrism _ a -> 2.0 + ixCost a
+      RIxApplyIso _ a -> (2.0 +) <$> ixCost a
+      RIxApplyPrism _ a -> (2.0 +) <$> ixCost a
       RIxFromOrd _ e -> go e
 
-    stCost :: STStmt -> Double
+    stCost :: STStmt -> State (Map.Map Digest Double) Double
     stCost = \case
-      STNewRef _ e -> 1.0 + go e
-      STWriteRef _ e -> 1.0 + go e
-      STNewMTab _ sh _ -> fromIntegral (max 1 (evalSIxSafe defDyn env sh)) * 2.0
-      STWriteMTab _ _ ix e -> 2.0 + ixCost ix + go e
-      STFor sh _ body ->
-        fromIntegral (max 1 (evalSIxSafe defDyn env sh)) * (1.0 + sum (map stCost body))
-      STWhile c body -> 16.0 * (1.0 + go c + sum (map stCost body))
-      STWhen c body -> 1.0 + go c + sum (map stCost body)
+      STNewRef _ e -> (1.0 +) <$> go e
+      STWriteRef _ e -> (1.0 +) <$> go e
+      STNewMTab _ sh _ -> pure (fromIntegral (max 1 (evalSIxSafe defDyn env sh)) * 2.0)
+      STWriteMTab _ _ ix e -> (\ic ec -> 2.0 + ic + ec) <$> ixCost ix <*> go e
+      STFor sh _ body -> do
+        bc <- sum <$> mapM stCost body
+        pure (fromIntegral (max 1 (evalSIxSafe defDyn env sh)) * (1.0 + bc))
+      STWhile c body -> do
+        cc <- go c
+        bc <- sum <$> mapM stCost body
+        pure (16.0 * (1.0 + cc + bc))
+      STWhen c body -> do
+        cc <- go c
+        bc <- sum <$> mapM stCost body
+        pure (1.0 + cc + bc)
 
 exprContainsReduce :: RawExpr a -> Bool
 exprContainsReduce = go

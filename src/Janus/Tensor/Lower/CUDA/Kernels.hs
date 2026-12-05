@@ -46,6 +46,7 @@ module Janus.Tensor.Lower.CUDA.Kernels
     GemmStrides (..),
     cudaRegTiledGemmKernel,
     cudaRegTiledGemmKernelWithIO,
+    cudaRegTiledGemmKernelWithSplitK,
     canUseWarpTiledGemmFP32,
     cudaWarpTiledGemmFP32Kernel,
     cudaWarpTiledGemmFP32KernelWithIO,
@@ -390,6 +391,42 @@ cudaRegTiledGemmKernelWithIO ::
   (e Int64 -> e Int64 -> e Int64 -> e a -> m ()) -> -- writeOut(b, m, n, val)
   m ()
 cudaRegTiledGemmKernelWithIO pSR pSmemA pSmemB trav bxDim byDim tm tn bk smemPad useDoubleBuf useCpAsync mDim nDim kDim aMap bMap aSrc bSrc writeOut =
+  cudaRegTiledGemmKernelWithSplitK pSR pSmemA pSmemB trav bxDim byDim tm tn bk (min 8 bk) 1 smemPad useDoubleBuf useCpAsync mDim nDim kDim aMap bMap aSrc bSrc writeOut
+
+-- | Split-K and configurable K-unroll variant of 'cudaRegTiledGemmKernelWithIO'.
+-- When @splitK > 1@, launch @gridDim.z = bDim * splitK@ and provide an atomic
+-- accumulator callback in @writeOut@.
+cudaRegTiledGemmKernelWithSplitK ::
+  forall sr a smemAElems smemBElems m e.
+  ( CmdCUDA m e,
+    TensorSemiring sr a,
+    KnownNat smemAElems,
+    KnownNat smemBElems
+  ) =>
+  Proxy sr ->
+  Proxy smemAElems ->
+  Proxy smemBElems ->
+  TileTraversalOrder ->
+  Int -> -- bx (blockDim.x)
+  Int -> -- by (blockDim.y)
+  Int -> -- tm (thread rows)
+  Int -> -- tn (thread cols)
+  Int -> -- bk (K strip width)
+  Int -> -- unrollK (inner K-loop unroll factor)
+  Int -> -- splitK (number of K-slices along blockIdx.z)
+  Int -> -- smemPad (elements)
+  Bool -> -- useDoubleBuf
+  Bool -> -- useCpAsync
+  Int -> -- mDim
+  Int -> -- nDim
+  Int -> -- kDim
+  CUDAIndexMap e -> -- A index map (batch, m, k)
+  CUDAIndexMap e -> -- B index map (batch, k, n)
+  CUDAInputSource m e a -> -- A source
+  CUDAInputSource m e a -> -- B source
+  (e Int64 -> e Int64 -> e Int64 -> e a -> m ()) -> -- writeOut(b, m, n, val)
+  m ()
+cudaRegTiledGemmKernelWithSplitK pSR pSmemA pSmemB trav bxDim byDim tm tn bk unrollK splitK0 smemPad useDoubleBuf useCpAsync mDim nDim kDim aMap bMap aSrc bSrc writeOut =
   withJanusType @a @e $
     withJanusType @Int64 @e $
       withJanusType @Bool @e $ do
@@ -398,7 +435,11 @@ cudaRegTiledGemmKernelWithIO pSR pSmemA pSmemB trav bxDim byDim tm tn bk smemPad
             ty = toIntegral (_cudaThreadInfoThreadIdxY ti) :: e Int64
             rawBx = toIntegral (_cudaThreadInfoBlockIdxX ti) :: e Int64
             rawBy = toIntegral (_cudaThreadInfoBlockIdxY ti) :: e Int64
-            bz = toIntegral (_cudaThreadInfoBlockIdxZ ti) :: e Int64
+            rawBz = toIntegral (_cudaThreadInfoBlockIdxZ ti) :: e Int64
+            sk = max 1 splitK0
+            skE = fromIntegral sk :: e Int64
+            bz = if sk == 1 then rawBz else rawBz `quotient` skE
+            skIdx = if sk == 1 then 0 else rawBz `remainder` skE
             bm = byDim * tm
             bn = bxDim * tn
             gX = (nDim + bn - 1) `div` bn
@@ -424,6 +465,11 @@ cudaRegTiledGemmKernelWithIO pSR pSmemA pSmemB trav bxDim byDim tm tn bk smemPad
             aLoadsPerThr = (aTileTotal + bxDim * byDim - 1) `div` (bxDim * byDim)
             bLoadsPerThr = (bTileTotal + bxDim * byDim - 1) `div` (bxDim * byDim)
             nKTiles = (kDim + bk - 1) `div` bk
+            tilesPerSlice = (nKTiles + sk - 1) `div` sk
+            tileLo = if sk == 1 then 0 else skIdx * fromIntegral tilesPerSlice
+            tileHiRaw = if sk == 1 then fromIntegral nKTiles else (skIdx + 1) * fromIntegral tilesPerSlice
+            tileHi = ifThenElse (tileHiRaw `lt` fromIntegral nKTiles) tileHiRaw (fromIntegral nKTiles)
+            nSliceTiles = ifThenElse (tileLo `lt` tileHi) (tileHi - tileLo) 0
             aBatchBase = cimBatchOff aMap bz
             bBatchBase = cimBatchOff bMap bz
             elemBytes = sizeOf (undefined :: a)
@@ -506,7 +552,7 @@ cudaRegTiledGemmKernelWithIO pSR pSmemA pSmemB trav bxDim byDim tm tn bk smemPad
                 computeStage stageIdx = do
                   let aStageOff = stageIdx * stageASize
                       bStageOff = stageIdx * stageBSize
-                      kHint = LoopHint {lhUnroll = Just (min 8 bk), lhIvdep = True, lhStep = 1}
+                      kHint = LoopHint {lhUnroll = Just (max 1 (min 8 unrollK)), lhIvdep = True, lhStep = 1}
                   rangeHintM kHint 0 bkE $ \kk -> do
                     aVals <-
                       sequence
@@ -523,28 +569,30 @@ cudaRegTiledGemmKernelWithIO pSR pSmemA pSmemB trav bxDim byDim tm tn bk smemPad
                         cur <- readRef accR
                         writeRef accR (semiringFMA pSR cur av bv)
 
-            if useDoubleBuf && nKTiles >= 2
-              then do
-                loadStage 0 0
-                when anyCpAsync (cpAsyncWaitGroup 0)
-                syncBlock
-                rangeM 0 (fromIntegral nKTiles) $ \tileIdx -> do
-                  let curStage = tileIdx `remainder` 2
-                      nxtStage = 1 - curStage
-                      hasNext = (tileIdx + 1) `lt` fromIntegral nKTiles
-                  whenM_ hasNext $
-                    loadStage nxtStage (tileIdx + 1)
-                  computeStage curStage
-                  whenM_ hasNext $ do
-                    when anyCpAsync (cpAsyncWaitGroup 0)
-                    syncBlock
-              else
-                rangeM 0 (fromIntegral nKTiles) $ \tileIdx -> do
-                  loadStage 0 tileIdx
+            whenM_ (nSliceTiles `gt` 0) $ do
+              if useDoubleBuf && tilesPerSlice >= 2
+                then do
+                  loadStage 0 tileLo
                   when anyCpAsync (cpAsyncWaitGroup 0)
                   syncBlock
-                  computeStage 0
-                  syncBlock
+                  rangeM 0 nSliceTiles $ \relIdx -> do
+                    let tileIdx = tileLo + relIdx
+                        curStage = relIdx `remainder` 2
+                        nxtStage = 1 - curStage
+                        hasNext = (relIdx + 1) `lt` nSliceTiles
+                    whenM_ hasNext $
+                      loadStage nxtStage (tileIdx + 1)
+                    computeStage curStage
+                    whenM_ hasNext $ do
+                      when anyCpAsync (cpAsyncWaitGroup 0)
+                      syncBlock
+                else
+                  rangeM tileLo tileHi $ \tileIdx -> do
+                    loadStage 0 tileIdx
+                    when anyCpAsync (cpAsyncWaitGroup 0)
+                    syncBlock
+                    computeStage 0
+                    syncBlock
 
             -- Write TM x TN register tile back to global memory (or fused epilogue!)
             let rowTileBase = by * bmE + ty * tmE

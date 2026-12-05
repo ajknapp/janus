@@ -26,3 +26,4 @@ cabal.project.local~
 .direnv
 _cache/
 /.agent-shell/
+bench/blis_selections

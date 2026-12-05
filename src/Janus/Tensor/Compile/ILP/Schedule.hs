@@ -23,13 +23,24 @@
 --    (@K' <= 40@), guarded by @min(milp, greedy, topo)@ so a timeout can never
 --    regress below the greedy/topological baseline.
 module Janus.Tensor.Compile.ILP.Schedule
-  ( scheduleClustersAndPack,
+  ( Phase2Config (..),
+    defaultPhase2Config,
+    fastPhase2Config,
+    aggressivePhase2Config,
+    scheduleClustersAndPack,
     scheduleClustersAndPackMulti,
     scheduleClustersAndPackMultiWithLayouts,
+    scheduleClustersAndPackFullWithLayouts,
+    scheduleClustersAndPackWithConfig,
     orderClustersMinPeak,
     orderClustersMinPeakMulti,
+    orderClustersMinPeakMultiWithLayouts,
     packClusterOrderMulti,
     packClusterOrderMultiWithLayouts,
+    packClusterOrderFullWithLayouts,
+    packClusterOrderFullWithConfig,
+    evalTheoreticalLivePeakBytes,
+    evalByteReuseDistance,
   )
 where
 
@@ -57,12 +68,79 @@ import Janus.Tensor.Compile.ILP.Solver
     addRowGe,
     addRowLe,
     runMILPBuilderWith,
+    setVarHint,
     solveMILP,
     varBool,
+    varValue,
   )
 import Janus.Tensor.Compile.Layout (TensorLayout, layoutPhysicalSize)
-import Janus.Tensor.Compile.Schedule (BufferSlot (..), align64, packIntervals)
+import Janus.Tensor.Compile.Schedule (BufferSlot (..), align64)
 import Janus.Tensor.IR (Digest)
+
+-- | Tuning knobs for Phase-2 peak-memory scheduling and 2D strip packing.
+data Phase2Config = Phase2Config
+  { -- | Maximum irreducible macro-node count solved exactly without lossy contraction.
+    p2ExactThreshold :: !Int,
+    -- | Number of alternating forward/backward sweeps for Pass D sliding-window MILP.
+    p2WindowSweeps :: !Int,
+    -- | Add tiny byte-weighted L2/L3 reuse-distance tie-breaker preserving exact min peak.
+    p2EnableReuseTieBreak :: !Bool,
+    -- | Enable exact 2D offset strip-packing MILP when heuristic fragmentation exceeds ratio.
+    p2EnableStripPackMilp :: !Bool,
+    -- | Trigger 2D strip-packing MILP when @heuristicPeak > ratio * theoreticalLivePeak@.
+    p2StripPackFragRatio :: !Double,
+    -- | Maximum number of intervals for 2D strip-packing MILP.
+    p2StripPackMaxIntervals :: !Int
+  }
+  deriving stock (Eq, Ord, Show)
+
+defaultPhase2Config :: Phase2Config
+defaultPhase2Config =
+  Phase2Config
+    { p2ExactThreshold = 24,
+      p2WindowSweeps = 2,
+      p2EnableReuseTieBreak = True,
+      p2EnableStripPackMilp = True,
+      p2StripPackFragRatio = 1.05,
+      p2StripPackMaxIntervals = 24
+    }
+
+fastPhase2Config :: Phase2Config
+fastPhase2Config =
+  Phase2Config
+    { p2ExactThreshold = 14,
+      p2WindowSweeps = 1,
+      p2EnableReuseTieBreak = True,
+      p2EnableStripPackMilp = False,
+      p2StripPackFragRatio = 1.10,
+      p2StripPackMaxIntervals = 16
+    }
+
+aggressivePhase2Config :: Phase2Config
+aggressivePhase2Config =
+  Phase2Config
+    { p2ExactThreshold = 32,
+      p2WindowSweeps = 3,
+      p2EnableReuseTieBreak = True,
+      p2EnableStripPackMilp = True,
+      p2StripPackFragRatio = 1.02,
+      p2StripPackMaxIntervals = 32
+    }
+
+-- | Compute physical byte size (64-byte aligned) of a manifest buffer,
+-- respecting any chosen non-default 'TensorLayout'.
+physBufBytes ::
+  Map.Map Digest TensorLayout ->
+  Map.Map Digest [Int] ->
+  Digest ->
+  Int ->
+  Int ->
+  Int
+physBufBytes layouts layoutDims dig nEl eB =
+  let physEl = case (Map.lookup dig layouts, Map.lookup dig layoutDims) of
+        (Just lay, Just ds) -> layoutPhysicalSize ds lay
+        _ -> nEl
+   in align64 (physEl * eB)
 
 -- | Pack all intermediate manifest buffers (excluding caller-owned direct-write
 -- outputs in @outputDigs@) for a given cluster execution order into
@@ -85,6 +163,45 @@ packClusterOrderMultiWithLayouts ::
   [FusedCluster] ->
   (Map.Map Digest BufferSlot, Int)
 packClusterOrderMultiWithLayouts layouts layoutDims outputDigs aliases ordered =
+  let (slotMap, _, totalScratch) =
+        packClusterOrderFullWithLayouts layouts layoutDims outputDigs aliases ordered
+   in (slotMap, totalScratch)
+
+-- | Unified layout-aware interval packer that packs BOTH intermediate manifest
+-- buffers AND per-step transient cluster workspaces ('clusterExtraScratchBytes',
+-- lifetime @[stepIdx, stepIdx]@) into the same 64-byte-aligned scratchpad,
+-- returning @(slotMap, extraOffsetsByStep, totalScratchBytes)@.
+packClusterOrderFullWithLayouts ::
+  Map.Map Digest TensorLayout ->
+  Map.Map Digest [Int] ->
+  Set.Set Digest ->
+  Map.Map Digest Digest ->
+  [FusedCluster] ->
+  (Map.Map Digest BufferSlot, IM.IntMap Int, Int)
+packClusterOrderFullWithLayouts layouts layoutDims outputDigs aliases ordered =
+  packClusterOrderFullWithConfig
+    (defaultPhase2Config {p2EnableStripPackMilp = False})
+    Nothing
+    layouts
+    layoutDims
+    outputDigs
+    aliases
+    ordered
+
+-- | Configurable unified layout-aware interval packer combining a 4-heuristic
+-- portfolio (first-fit, best-fit, largest-size-first, largest-area-first) with
+-- an optional exact 2D offset strip-packing HiGHS MILP when fragmentation
+-- exceeds @p2StripPackFragRatio@.
+packClusterOrderFullWithConfig ::
+  Phase2Config ->
+  Maybe SolverConfig ->
+  Map.Map Digest TensorLayout ->
+  Map.Map Digest [Int] ->
+  Set.Set Digest ->
+  Map.Map Digest Digest ->
+  [FusedCluster] ->
+  (Map.Map Digest BufferSlot, IM.IntMap Int, Int)
+packClusterOrderFullWithConfig p2Cfg mSolverCfg layouts layoutDims outputDigs aliases ordered =
   let stepDeps =
         [ (idx, clusterDeps aliases cl)
           | (idx, cl) <- zip [0 :: Int ..] ordered
@@ -100,22 +217,279 @@ packClusterOrderMultiWithLayouts layouts layoutDims outputDigs aliases ordered =
         case (Map.lookup dig layouts, Map.lookup dig layoutDims) of
           (Just lay, Just ds) -> layoutPhysicalSize ds lay
           _ -> nEl
-      intermediates =
+      bufIntervals =
         [ ( idx,
             Map.findWithDefault idx dig lastUseMap,
-            dig,
-            align64 (physElems dig nEl * eB),
-            physElems dig nEl,
-            eB
+            Left (dig, physElems dig nEl, eB),
+            align64 (physElems dig nEl * eB)
           )
           | (idx, cl) <- zip [0 :: Int ..] ordered,
             (dig, nEl, eB) <- clusterManifestOutputs cl,
             not (Set.member dig outputDigs)
         ]
-      (slotMap, interPeak) = packIntervals intermediates
-      maxExtra = foldl' max 0 (map clusterExtraScratchBytes ordered)
-      totalScratch = align64 (interPeak + maxExtra)
-   in (slotMap, totalScratch)
+      extraIntervals =
+        [ ( idx,
+            idx,
+            Right idx,
+            align64 exB
+          )
+          | (idx, cl) <- zip [0 :: Int ..] ordered,
+            let exB = clusterExtraScratchBytes cl,
+            exB > 0
+        ]
+      rawIntervals = zip [0 :: Int ..] (bufIntervals <> extraIntervals)
+      -- Theoretical zero-fragmentation lower bound over all intervals
+      maxStep = foldl' (\acc (_, (_, e, _, _)) -> max acc e) (-1) rawIntervals
+      theoPeak =
+        if maxStep < 0
+          then 0
+          else
+            foldl'
+              max
+              0
+              [ sum [sz | (_, (d, e, _, sz)) <- rawIntervals, t >= d && t <= e]
+                | t <- [0 .. maxStep]
+              ]
+      -- 4-heuristic offline/online 2D strip-packing portfolio
+      ordDef = sortOn (\(_, (d, _, _, sz)) -> (d, Down sz)) rawIntervals
+      ordSize = sortOn (\(_, (d, _, _, sz)) -> (Down sz, d)) rawIntervals
+      ordArea = sortOn (\(_, (d, e, _, sz)) -> (Down (sz * (e - d + 1)), Down sz, d)) rawIntervals
+      hCands =
+        [ packIntervalsWith False ordDef,
+          packIntervalsWith True ordDef,
+          packIntervalsWith False ordSize,
+          packIntervalsWith False ordArea
+        ]
+      (bestOffMap, bestPeak0) = minimumBy (comparing snd) hCands
+      -- Optional exact 2D offset strip-packing MILP when heuristic fragmentation > threshold
+      (finalOffMap, finalPeak) =
+        case mSolverCfg of
+          Just sCfg
+            | p2EnableStripPackMilp p2Cfg,
+              theoPeak > 0,
+              length rawIntervals >= 3,
+              length rawIntervals <= p2StripPackMaxIntervals p2Cfg,
+              fromIntegral bestPeak0 > p2StripPackFragRatio p2Cfg * fromIntegral theoPeak ->
+                case pack2DStripMilp sCfg theoPeak bestPeak0 bestOffMap rawIntervals of
+                  Just (milpOffs, milpPeak) | milpPeak < bestPeak0 -> (milpOffs, milpPeak)
+                  _ -> (bestOffMap, bestPeak0)
+          _ -> (bestOffMap, bestPeak0)
+      (slotMap, extraMap) =
+        foldl'
+          ( \(sl, ex) (iid, (_, _, tag, sz)) ->
+              let off = IM.findWithDefault 0 iid finalOffMap
+               in case tag of
+                    Left (dig, nEl, eB) ->
+                      (Map.insert dig (BufferSlot dig off sz nEl eB) sl, ex)
+                    Right stepIdx ->
+                      (sl, IM.insert stepIdx off ex)
+          )
+          (Map.empty, IM.empty)
+          rawIntervals
+   in (slotMap, extraMap, align64 finalPeak)
+
+-- | General interval packer supporting arbitrary placement orderings (online or
+-- offline) with either first-fit (@useBestFit = False@) or tightest-gap
+-- best-fit (@useBestFit = True@). Checks overlap against ALL already-placed
+-- intervals whose lifetime intersects @[defI, endI]@.
+packIntervalsWith ::
+  Bool ->
+  [(Int, (Int, Int, Either (Digest, Int, Int) Int, Int))] ->
+  (IM.IntMap Int, Int)
+packIntervalsWith useBestFit = go [] IM.empty 0
+  where
+    go _ offs peak [] = (offs, peak)
+    go placed offs peak ((iid, (defI, endI, _, sz)) : rest) =
+      let overlapping =
+            sortOn
+              (\(o, _, _, _) -> o)
+              [ p
+                | p@(_, _, d, e) <- placed,
+                  d <= endI && defI <= e
+              ]
+          off =
+            if useBestFit
+              then bestFit overlapping sz
+              else firstFit 0 overlapping sz
+          peak' = max peak (off + sz)
+       in go ((off, off + sz, defI, endI) : placed) (IM.insert iid off offs) peak' rest
+
+    firstFit cand [] _ = align64 cand
+    firstFit cand ((o, oEnd, _, _) : xs) need
+      | align64 cand + need <= o = align64 cand
+      | otherwise = firstFit (max cand oEnd) xs need
+
+    bestFit ovs need =
+      let scan cand [] mBest =
+            case mBest of
+              Just (_, bOff) -> bOff
+              Nothing -> align64 cand
+          scan cand ((o, oEnd, _, _) : xs) mBest =
+            let c = align64 cand
+                mBest' =
+                  if c + need <= o
+                    then
+                      let gap = o - (c + need)
+                       in case mBest of
+                            Nothing -> Just (gap, c)
+                            Just (bg, _) | gap < bg -> Just (gap, c)
+                            _ -> mBest
+                    else mBest
+             in scan (max cand oEnd) xs mBest'
+       in scan 0 ovs Nothing
+
+-- | Exact 2D offset strip-packing HiGHS MILP in 64-byte cache-line units.
+-- Eliminates memory fragmentation on lifetime-overlapping buffers, warm-started
+-- from the best heuristic placement and verified for zero pairwise overlap.
+pack2DStripMilp ::
+  SolverConfig ->
+  Int ->
+  Int ->
+  IM.IntMap Int ->
+  [(Int, (Int, Int, Either (Digest, Int, Int) Int, Int))] ->
+  Maybe (IM.IntMap Int, Int)
+pack2DStripMilp solverCfg theoPeak bestPeak hintOffs rawIntervals =
+  let n = length rawIntervals
+      arr = IM.fromList rawIntervals
+      unit = 64 :: Int
+      bigM = fromIntegral (bestPeak `div` unit) :: Double
+      loPeak = fromIntegral (theoPeak `div` unit) :: Double
+      hiPeak = bigM
+      sizeU i =
+        let (_, _, _, sz) = arr IM.! i
+         in fromIntegral (sz `div` unit) :: Double
+      overlaps i j =
+        let (di, ei, _, _) = arr IM.! i
+            (dj, ej, _, _) = arr IM.! j
+         in di <= ej && dj <= ei
+      sameSpec i j =
+        let (di, ei, _, szi) = arr IM.! i
+            (dj, ej, _, szj) = arr IM.! j
+         in di == dj && ei == ej && szi == szj
+      ovPairs = [(i, j) | i <- [0 .. n - 1], j <- [i + 1 .. n - 1], overlaps i j]
+      stripCfg =
+        solverCfg
+          { scTimeLimitMs = min 100 (scTimeLimitMs solverCfg),
+            scMipRelGap = 1.0e-3
+          }
+      buildStrip = do
+        pVar <- addContVar loPeak hiPeak 1.0
+        offVars <- fmap IM.fromList $
+          sequence
+            [ do
+                let s = sizeU i
+                v <- addContVar 0.0 (max 0.0 (hiPeak - s)) 0.0
+                let hOff = fromIntegral (IM.findWithDefault 0 i hintOffs `div` unit) :: Double
+                setVarHint v hOff
+                addRowGe [(pVar, 1.0), (v, -1.0)] s
+                pure (i, v)
+              | i <- [0 .. n - 1]
+            ]
+        forM_ ovPairs $ \(i, j) -> do
+          let oi = offVars IM.! i
+              oj = offVars IM.! j
+              si = sizeU i
+              sj = sizeU j
+          if sameSpec i j
+            then -- Symmetry break: i strictly below j
+              addRowGe [(oj, 1.0), (oi, -1.0)] si
+            else do
+              y <- addBinaryVar 0.0
+              let hi = IM.findWithDefault 0 i hintOffs
+                  hj = IM.findWithDefault 0 j hintOffs
+              setVarHint y (if hi < hj then 1.0 else 0.0)
+              -- y = 1 => oj >= oi + si  <=>  oj - oi - M*y >= si - M
+              addRowGe [(oj, 1.0), (oi, -1.0), (y, negate bigM)] (si - bigM)
+              -- y = 0 => oi >= oj + sj  <=>  oi - oj + M*y >= sj
+              addRowGe [(oi, 1.0), (oj, -1.0), (y, bigM)] sj
+        pure offVars
+      (offVarsMap, prob) = runMILPBuilderWith HighsMinimize buildStrip
+   in case solveMILP stripCfg prob of
+        Left _ -> Nothing
+        Right sol ->
+          let offMap =
+                IM.fromList
+                  [ (i, max 0 (round (varValue sol (offVarsMap IM.! i)) * unit))
+                    | i <- [0 .. n - 1]
+                  ]
+              noOverlapOk =
+                all
+                  ( \(i, j) ->
+                      let (_, _, _, szi) = arr IM.! i
+                          (_, _, _, szj) = arr IM.! j
+                          oi = offMap IM.! i
+                          oj = offMap IM.! j
+                       in oi + szi <= oj || oj + szj <= oi
+                  )
+                  ovPairs
+              pk =
+                foldl'
+                  max
+                  0
+                  [ let (_, _, _, sz) = arr IM.! i
+                     in (offMap IM.! i) + sz
+                    | i <- [0 .. n - 1]
+                  ]
+           in if noOverlapOk && pk < bestPeak
+                then Just (offMap, align64 pk)
+                else Nothing
+
+-- | Evaluate total byte-weighted buffer reuse distance
+-- @sum_b size_b * (lastUse_b - def_b + 1)@ for a scheduled cluster order.
+-- Smaller values keep produced buffers hotter in L1/L2/L3 cache.
+evalByteReuseDistance ::
+  Map.Map Digest TensorLayout ->
+  Map.Map Digest [Int] ->
+  Set.Set Digest ->
+  Map.Map Digest Digest ->
+  [FusedCluster] ->
+  Int
+evalByteReuseDistance layouts layoutDims outputDigs aliases ordered =
+  let stepDeps = [(idx, clusterDeps aliases cl) | (idx, cl) <- zip [0 :: Int ..] ordered]
+      lastUseMap =
+        foldl'
+          (\acc (idx, deps) -> foldl' (\m dep -> Map.insertWith max dep idx m) acc (Set.toList deps))
+          Map.empty
+          stepDeps
+   in sum
+        [ physBufBytes layouts layoutDims dig nEl eB * (Map.findWithDefault idx dig lastUseMap - idx + 1)
+          | (idx, cl) <- zip [0 :: Int ..] ordered,
+            (dig, nEl, eB) <- clusterManifestOutputs cl,
+            not (Set.member dig outputDigs)
+        ]
+
+-- | Compute the theoretical lower-bound peak live scratchpad bytes across all
+-- execution steps (zero fragmentation) for a scheduled cluster order.
+evalTheoreticalLivePeakBytes ::
+  Map.Map Digest TensorLayout ->
+  Map.Map Digest [Int] ->
+  Set.Set Digest ->
+  Map.Map Digest Digest ->
+  [FusedCluster] ->
+  Int
+evalTheoreticalLivePeakBytes layouts layoutDims outputDigs aliases ordered =
+  let stepDeps = [(idx, clusterDeps aliases cl) | (idx, cl) <- zip [0 :: Int ..] ordered]
+      lastUseMap =
+        foldl'
+          (\acc (idx, deps) -> foldl' (\m dep -> Map.insertWith max dep idx m) acc (Set.toList deps))
+          Map.empty
+          stepDeps
+      physElems dig nEl =
+        case (Map.lookup dig layouts, Map.lookup dig layoutDims) of
+          (Just lay, Just ds) -> layoutPhysicalSize ds lay
+          _ -> nEl
+      intervals =
+        [ (idx, Map.findWithDefault idx dig lastUseMap, align64 (physElems dig nEl * eB))
+          | (idx, cl) <- zip [0 :: Int ..] ordered,
+            (dig, nEl, eB) <- clusterManifestOutputs cl,
+            not (Set.member dig outputDigs)
+        ]
+   in foldl'
+        max
+        0
+        [ sum [sz | (dI, lI, sz) <- intervals, t >= dI && t <= lI] + clusterExtraScratchBytes cl
+          | (t, cl) <- zip [0 :: Int ..] ordered
+        ]
 
 -- | Single-root convenience wrapper around 'scheduleClustersAndPackMulti'.
 scheduleClustersAndPack ::
@@ -150,12 +524,48 @@ scheduleClustersAndPackMultiWithLayouts ::
   [FusedCluster] ->
   ([FusedCluster], Map.Map Digest BufferSlot, Int)
 scheduleClustersAndPackMultiWithLayouts layouts layoutDims enableMilp solverCfg outputDigs aliases clusters0 =
+  let (ordered, slotMap, _, totalScratch) =
+        scheduleClustersAndPackFullWithLayouts layouts layoutDims enableMilp solverCfg outputDigs aliases clusters0
+   in (ordered, slotMap, totalScratch)
+
+scheduleClustersAndPackFullWithLayouts ::
+  Map.Map Digest TensorLayout ->
+  Map.Map Digest [Int] ->
+  Bool ->
+  SolverConfig ->
+  Set.Set Digest ->
+  Map.Map Digest Digest ->
+  [FusedCluster] ->
+  ([FusedCluster], Map.Map Digest BufferSlot, IM.IntMap Int, Int)
+scheduleClustersAndPackFullWithLayouts =
+  scheduleClustersAndPackWithConfig defaultPhase2Config
+
+-- | Full Phase-2 scheduler and 2D strip packer parameterized by 'Phase2Config'.
+scheduleClustersAndPackWithConfig ::
+  Phase2Config ->
+  Map.Map Digest TensorLayout ->
+  Map.Map Digest [Int] ->
+  Bool ->
+  SolverConfig ->
+  Set.Set Digest ->
+  Map.Map Digest Digest ->
+  [FusedCluster] ->
+  ([FusedCluster], Map.Map Digest BufferSlot, IM.IntMap Int, Int)
+scheduleClustersAndPackWithConfig p2Cfg layouts layoutDims enableMilp solverCfg outputDigs aliases clusters0 =
   let ordered =
         if enableMilp && length clusters0 > 2
-          then orderClustersMinPeakMulti solverCfg outputDigs aliases clusters0
+          then orderClustersMinPeakWithConfig p2Cfg layouts layoutDims solverCfg outputDigs aliases clusters0
           else topoSortDeterministic aliases clusters0
-      (slotMap, totalScratch) = packClusterOrderMultiWithLayouts layouts layoutDims outputDigs aliases ordered
-   in (ordered, slotMap, totalScratch)
+      (slotMap, extraMap, totalScratch) =
+        packClusterOrderFullWithConfig
+          p2Cfg
+          (if enableMilp then Just solverCfg else Nothing)
+          layouts
+          layoutDims
+          outputDigs
+          aliases
+          ordered
+   in (ordered, slotMap, extraMap, totalScratch)
 
 -- | Build producer map and directed cluster dependency edges @(srcIdx, dstIdx)@.
 buildClusterGraph ::
@@ -234,26 +644,52 @@ orderClustersMinPeakMulti ::
   Map.Map Digest Digest ->
   [FusedCluster] ->
   [FusedCluster]
-orderClustersMinPeakMulti solverCfg outputDigs aliases clusters
+orderClustersMinPeakMulti = orderClustersMinPeakMultiWithLayouts Map.empty Map.empty
+
+orderClustersMinPeakMultiWithLayouts ::
+  Map.Map Digest TensorLayout ->
+  Map.Map Digest [Int] ->
+  SolverConfig ->
+  Set.Set Digest ->
+  Map.Map Digest Digest ->
+  [FusedCluster] ->
+  [FusedCluster]
+orderClustersMinPeakMultiWithLayouts =
+  orderClustersMinPeakWithConfig defaultPhase2Config
+
+orderClustersMinPeakWithConfig ::
+  Phase2Config ->
+  Map.Map Digest TensorLayout ->
+  Map.Map Digest [Int] ->
+  SolverConfig ->
+  Set.Set Digest ->
+  Map.Map Digest Digest ->
+  [FusedCluster] ->
+  [FusedCluster]
+orderClustersMinPeakWithConfig p2Cfg layouts layoutDims solverCfg outputDigs aliases clusters
   | length clusters <= 2 = topoSortDeterministic aliases clusters
   | otherwise =
-      let candidate = orderSubgraph solverCfg outputDigs aliases Set.empty clusters
+      let candidate = orderSubgraph p2Cfg bufSz solverCfg outputDigs aliases Set.empty clusters
        in if isValidTopoOrder aliases clusters candidate
             then
-              let (_, candPacked) = packClusterOrderMulti outputDigs aliases candidate
-               in if candPacked <= bestBaselinePacked
+              let (_, candPacked) = packClusterOrderMultiWithLayouts layouts layoutDims outputDigs aliases candidate
+                  candReuse = evalByteReuseDistance layouts layoutDims outputDigs aliases candidate
+               in if (candPacked, candReuse) <= (bestBaselinePacked, bestBaselineReuse)
                     then candidate
                     else bestBaseline
             else bestBaseline
   where
-    greedyOrder = greedyMinPeakOrderMulti outputDigs aliases clusters
+    bufSz = physBufBytes layouts layoutDims
+    greedyOrder = greedyMinPeakOrderMulti bufSz outputDigs aliases clusters
     topoOrder = topoSortDeterministic aliases clusters
-    (_, greedyPacked) = packClusterOrderMulti outputDigs aliases greedyOrder
-    (_, topoPacked) = packClusterOrderMulti outputDigs aliases topoOrder
-    (bestBaseline, bestBaselinePacked) =
-      if greedyPacked <= topoPacked
-        then (greedyOrder, greedyPacked)
-        else (topoOrder, topoPacked)
+    (_, greedyPacked) = packClusterOrderMultiWithLayouts layouts layoutDims outputDigs aliases greedyOrder
+    (_, topoPacked) = packClusterOrderMultiWithLayouts layouts layoutDims outputDigs aliases topoOrder
+    greedyReuse = evalByteReuseDistance layouts layoutDims outputDigs aliases greedyOrder
+    topoReuse = evalByteReuseDistance layouts layoutDims outputDigs aliases topoOrder
+    (bestBaseline, bestBaselinePacked, bestBaselineReuse) =
+      if (greedyPacked, greedyReuse) <= (topoPacked, topoReuse)
+        then (greedyOrder, greedyPacked, greedyReuse)
+        else (topoOrder, topoPacked, topoReuse)
 
 -- | Verify that @candidate@ is a permutation of @clusters@ respecting all DAG
 -- dependency edges.
@@ -284,12 +720,13 @@ isValidTopoOrder aliases clusters candidate
 -- of clusters, where buffers in @extConsumed@ remain live until the sequence
 -- completes and caller-owned outputs in @outputDigs@ take zero scratchpad.
 evalStepPeakBytes ::
+  (Digest -> Int -> Int -> Int) ->
   Set.Set Digest ->
   Map.Map Digest Digest ->
   Set.Set Digest ->
   [FusedCluster] ->
   (Int, Int)
-evalStepPeakBytes outputDigs aliases extConsumed ordered =
+evalStepPeakBytes bufSz outputDigs aliases extConsumed ordered =
   let k = length ordered
       stepDeps = [(i, clusterDeps aliases cl) | (i, cl) <- zip [0 :: Int ..] ordered]
       lastUseMap =
@@ -302,7 +739,7 @@ evalStepPeakBytes outputDigs aliases extConsumed ordered =
             if Set.member d extConsumed
               then k - 1
               else Map.findWithDefault i d lastUseMap,
-            align64 (nEl * eB),
+            bufSz d nEl eB,
             Set.member d extConsumed
           )
           | (i, cl) <- zip [0 :: Int ..] ordered,
@@ -363,20 +800,22 @@ computeReachability k adj =
 -- splitting) followed by Pass C/D (macro-node contraction + cumulative or
 -- sliding-window HiGHS MILP).
 orderSubgraph ::
+  Phase2Config ->
+  (Digest -> Int -> Int -> Int) ->
   SolverConfig ->
   Set.Set Digest ->
   Map.Map Digest Digest ->
   Set.Set Digest ->
   [FusedCluster] ->
   [FusedCluster]
-orderSubgraph solverCfg outputDigs aliases extConsumed clusters
+orderSubgraph p2Cfg bufSz solverCfg outputDigs aliases extConsumed clusters
   | k <= 2 = topoSortDeterministic aliases clusters
   -- Pass A1: Disconnected weakly connected components (exact Sethi-Ullman order)
   | length wccs >= 2 =
       let solved =
             [ let subCls = map (clArr IM.!) comp
-                  ordSub = orderSubgraph solverCfg outputDigs aliases extConsumed subCls
-                  (pk, outB) = evalStepPeakBytes outputDigs aliases extConsumed ordSub
+                  ordSub = orderSubgraph p2Cfg bufSz solverCfg outputDigs aliases extConsumed subCls
+                  (pk, outB) = evalStepPeakBytes bufSz outputDigs aliases extConsumed ordSub
                in (Down (pk - outB), minimum (map clusterId subCls), ordSub)
               | comp <- wccs
             ]
@@ -388,8 +827,8 @@ orderSubgraph solverCfg outputDigs aliases extConsumed clusters
           ext' = Set.union extConsumed (clusterDeps aliases rCl)
           solved =
             [ let subCls = map (clArr IM.!) comp
-                  ordSub = orderSubgraph solverCfg outputDigs aliases ext' subCls
-                  (pk, outB) = evalStepPeakBytes outputDigs aliases ext' ordSub
+                  ordSub = orderSubgraph p2Cfg bufSz solverCfg outputDigs aliases ext' subCls
+                  (pk, outB) = evalStepPeakBytes bufSz outputDigs aliases ext' ordSub
                in (Down (pk - outB), minimum (map clusterId subCls), ordSub)
               | comp <- rootRemovedWccs
             ]
@@ -406,8 +845,8 @@ orderSubgraph solverCfg outputDigs aliases extConsumed clusters
           ext' = maybe extConsumed (\r -> Set.union extConsumed (clusterDeps aliases (clArr IM.! r))) mSink
           solved =
             [ let subCls = map (clArr IM.!) comp
-                  ordSub = orderSubgraph solverCfg outputDigs aliases ext' subCls
-                  (pk, outB) = evalStepPeakBytes outputDigs aliases ext' ordSub
+                  ordSub = orderSubgraph p2Cfg bufSz solverCfg outputDigs aliases ext' subCls
+                  (pk, outB) = evalStepPeakBytes bufSz outputDigs aliases ext' ordSub
                in (Down (pk - outB), minimum (map clusterId subCls), ordSub)
               | comp <- srcRemovedWccs
             ]
@@ -425,18 +864,16 @@ orderSubgraph solverCfg outputDigs aliases extConsumed clusters
           leftCls = map (clArr IM.!) (IS.toList (ancMap IM.! cutV) <> [cutV])
           rightCls = map (clArr IM.!) (cutV : IS.toList (descMap IM.! cutV))
           leftOrd =
-            orderSubgraph solverCfg outputDigs aliases (Set.union extConsumed cutOutDigs) leftCls
+            orderSubgraph p2Cfg bufSz solverCfg outputDigs aliases (Set.union extConsumed cutOutDigs) leftCls
           rightOrd =
-            orderSubgraph solverCfg outputDigs aliases extConsumed rightCls
+            orderSubgraph p2Cfg bufSz solverCfg outputDigs aliases extConsumed rightCls
        in filter (\c -> clusterId c /= cutCid) leftOrd <> rightOrd
-  -- Pass C/D: Irreducible component -> macro-node contraction + cumulative/windowed MILP
+  -- Pass C/D: Irreducible component -> exact valley-preserving contraction,
+  -- optional lossy contraction only above p2ExactThreshold, then cumulative/windowed MILP
   | otherwise =
-      let initMacros = buildInitialMacroNodes outputDigs aliases extConsumed clusters
-          macros =
-            if k <= 12
-              then initMacros
-              else contractMacroGraph outputDigs aliases extConsumed initMacros
-       in solveMacroSchedule solverCfg outputDigs aliases extConsumed macros
+      let initMacros = buildInitialMacroNodes bufSz outputDigs aliases extConsumed clusters
+          macros = contractMacroGraph (p2ExactThreshold p2Cfg) bufSz outputDigs aliases extConsumed initMacros
+       in solveMacroSchedule p2Cfg bufSz solverCfg outputDigs aliases extConsumed macros
   where
     k = length clusters
     clArr = IM.fromList (zip [0 :: Int ..] clusters)
@@ -461,7 +898,7 @@ orderSubgraph solverCfg outputDigs aliases extConsumed clusters
         _ -> []
     outBytesOfCl cl =
       sum
-        [ align64 (nEl * eB)
+        [ bufSz d nEl eB
           | (d, nEl, eB) <- clusterManifestOutputs cl,
             not (Set.member d outputDigs)
         ]
@@ -502,13 +939,14 @@ data SchedNode = SchedNode
   }
 
 mkSchedNode ::
+  (Digest -> Int -> Int -> Int) ->
   Set.Set Digest ->
   Map.Map Digest Digest ->
   Set.Set Digest ->
   [FusedCluster] ->
   SchedNode
-mkSchedNode outputDigs aliases extDigs cls =
-  let (pk, outB) = evalStepPeakBytes outputDigs aliases extDigs cls
+mkSchedNode bufSz outputDigs aliases extDigs cls =
+  let (pk, outB) = evalStepPeakBytes bufSz outputDigs aliases extDigs cls
    in SchedNode
         { snClusters = cls,
           snOutBytes = outB,
@@ -517,14 +955,15 @@ mkSchedNode outputDigs aliases extDigs cls =
         }
 
 buildInitialMacroNodes ::
+  (Digest -> Int -> Int -> Int) ->
   Set.Set Digest ->
   Map.Map Digest Digest ->
   Set.Set Digest ->
   [FusedCluster] ->
   [SchedNode]
-buildInitialMacroNodes outputDigs aliases extConsumed clusters =
+buildInitialMacroNodes bufSz outputDigs aliases extConsumed clusters =
   let allDeps = Set.unions (extConsumed : map (clusterDeps aliases) clusters)
-   in [mkSchedNode outputDigs aliases allDeps [cl] | cl <- clusters]
+   in [mkSchedNode bufSz outputDigs aliases allDeps [cl] | cl <- clusters]
 
 -- | Build dependency graph over macro-nodes: @(outAdj, inAdj, uniqEdges, extDigsOfNode)@.
 buildMacroGraph ::
@@ -565,48 +1004,53 @@ buildMacroGraph aliases extConsumed nodes =
 -- | Recompute accurate 'snOutBytes' / 'snInternalPeak' / 'snExtraAtExec' for
 -- every macro-node given its current external consumers.
 refreshMacroNodes ::
+  (Digest -> Int -> Int -> Int) ->
   Set.Set Digest ->
   Map.Map Digest Digest ->
   Set.Set Digest ->
   [SchedNode] ->
   [SchedNode]
-refreshMacroNodes outputDigs aliases extConsumed nodes =
+refreshMacroNodes bufSz outputDigs aliases extConsumed nodes =
   let (_, _, _, extMap) = buildMacroGraph aliases extConsumed nodes
-   in [ mkSchedNode outputDigs aliases (IM.findWithDefault extConsumed i extMap) (snClusters nd)
+   in [ mkSchedNode bufSz outputDigs aliases (IM.findWithDefault extConsumed i extMap) (snClusters nd)
         | (i, nd) <- zip [0 :: Int ..] nodes
       ]
 
 -- | Iteratively apply:
--- 1. Valley-preserving 1-out/1-in chain contraction.
--- 2. Shallowest-valley relaxation if macro count still exceeds 12.
+-- 1. Exact valley-preserving 1-out/1-in chain contraction (zero optimality loss).
+-- 2. Shallowest-valley relaxation only if macro count still exceeds @exactThresh@.
 -- 3. Identical-predecessor sibling fan-in contraction (ordered by decreasing
---    @peak - out@) if macro count still exceeds 10.
+--    @peak - out@) only if macro count still exceeds @max 12 (exactThresh - 4)@.
 contractMacroGraph ::
+  Int ->
+  (Digest -> Int -> Int -> Int) ->
   Set.Set Digest ->
   Map.Map Digest Digest ->
   Set.Set Digest ->
   [SchedNode] ->
   [SchedNode]
-contractMacroGraph outputDigs aliases extConsumed =
-  refreshMacroNodes outputDigs aliases extConsumed
+contractMacroGraph exactThresh bufSz outputDigs aliases extConsumed =
+  refreshMacroNodes bufSz outputDigs aliases extConsumed
     . loopSibling
     . loopRelaxedChains
     . loopValleyChains
   where
+    sibThresh = max 12 (exactThresh - 4)
+
     loopValleyChains nodes =
       case findChainMerge True nodes of
         Nothing -> nodes
         Just nodes' -> loopValleyChains nodes'
 
     loopRelaxedChains nodes
-      | length nodes <= 12 = nodes
+      | length nodes <= exactThresh = nodes
       | otherwise =
           case findChainMerge False nodes of
             Nothing -> nodes
             Just nodes' -> loopRelaxedChains nodes'
 
     loopSibling nodes
-      | length nodes <= 10 = nodes
+      | length nodes <= sibThresh = nodes
       | otherwise =
           case findSiblingMerge nodes of
             Nothing -> nodes
@@ -614,7 +1058,7 @@ contractMacroGraph outputDigs aliases extConsumed =
 
     findChainMerge :: Bool -> [SchedNode] -> Maybe [SchedNode]
     findChainMerge respectValleys nodes =
-      let refreshed = refreshMacroNodes outputDigs aliases extConsumed nodes
+      let refreshed = refreshMacroNodes bufSz outputDigs aliases extConsumed nodes
           nArr = IM.fromList (zip [0 :: Int ..] refreshed)
           (outAdj, inAdj, edges, extMap) = buildMacroGraph aliases extConsumed refreshed
           candidates =
@@ -641,7 +1085,7 @@ contractMacroGraph outputDigs aliases extConsumed =
             [] -> Nothing
             ((_, u, v) : _) ->
               let extUV = Set.union (IM.findWithDefault extConsumed v extMap) extConsumed
-                  merged = mkSchedNode outputDigs aliases extUV (snClusters (nArr IM.! u) <> snClusters (nArr IM.! v))
+                  merged = mkSchedNode bufSz outputDigs aliases extUV (snClusters (nArr IM.! u) <> snClusters (nArr IM.! v))
                   kept =
                     [ if i == u then merged else nd
                       | (i, nd) <- zip [0 :: Int ..] refreshed,
@@ -651,7 +1095,7 @@ contractMacroGraph outputDigs aliases extConsumed =
 
     findSiblingMerge :: [SchedNode] -> Maybe [SchedNode]
     findSiblingMerge nodes =
-      let refreshed = refreshMacroNodes outputDigs aliases extConsumed nodes
+      let refreshed = refreshMacroNodes bufSz outputDigs aliases extConsumed nodes
           nArr = IM.fromList (zip [0 :: Int ..] refreshed)
           (outAdj, inAdj, _, extMap) = buildMacroGraph aliases extConsumed refreshed
           groups =
@@ -679,7 +1123,7 @@ contractMacroGraph outputDigs aliases extConsumed =
                     Set.unions
                       (extConsumed : [IM.findWithDefault extConsumed p extMap | p <- sibs])
                   mergedCls = concatMap (\p -> snClusters (nArr IM.! p)) orderedSibs
-                  merged = mkSchedNode outputDigs aliases extMerged mergedCls
+                  merged = mkSchedNode bufSz outputDigs aliases extMerged mergedCls
                   kept =
                     [ if i == keepIdx then merged else nd
                       | (i, nd) <- zip [0 :: Int ..] refreshed,
@@ -706,7 +1150,14 @@ data MacroBuf = MacroBuf
 -- | Core cumulative time-indexed MILP over @n@ local macro-nodes (@0 .. n - 1@),
 -- returning @Just orderedLocalIdxs@ if HiGHS finds a valid permutation with
 -- peak @<= upperBoundKiB@.
+--
+-- Supports primal warm-start hints (@mHintOrder@) and an optional strictly
+-- subordinate L2/L3 cache-reuse tie-breaker (@enableReuse@) whose total weight
+-- across all buffers and steps is bounded below @0.01 KiB < 64 B@, guaranteeing
+-- zero peak-memory regression.
 solveMacroMilpCore ::
+  Bool ->
+  Maybe [Int] ->
   SolverConfig ->
   Int ->
   [(Int, Int)] ->
@@ -714,7 +1165,7 @@ solveMacroMilpCore ::
   IM.IntMap Double ->
   Double ->
   Maybe [Int]
-solveMacroMilpCore solverCfg n edges buffers extraArr upperBoundKiB
+solveMacroMilpCore enableReuse mHintOrder solverCfg n edges buffers extraArr upperBoundKiB
   | n <= 1 = Just [0 .. n - 1]
   | otherwise =
       let outAdj = foldl' (\mp (u, v) -> IM.insertWith (++) u [v] mp) IM.empty edges
@@ -729,6 +1180,11 @@ solveMacroMilpCore solverCfg n edges buffers extraArr upperBoundKiB
                 not (any (\w -> IS.member v (descMap IM.! w)) (IM.findWithDefault [] u outAdj))
             ]
           numFreeVars = sum [lstOf c - estOf c | c <- [0 .. n - 1]]
+          hintStepMap =
+            case mHintOrder of
+              Just ord | length ord == n ->
+                Just (IM.fromList [(c, s) | (s, c) <- zip [0 :: Int ..] ord])
+              _ -> Nothing
        in if numFreeVars == 0
             then Just (sortOn estOf [0 .. n - 1])
             else
@@ -739,12 +1195,51 @@ solveMacroMilpCore solverCfg n edges buffers extraArr upperBoundKiB
                           Nothing -> not (mbPinned b) && not (null (mbCons b))
                           Just _ -> mbPinned b || not (null (mbCons b))
                     ]
+                  -- Strictly subordinate byte-weighted cache-reuse objective scale:
+                  -- total secondary contribution across all buffers & steps <= 0.01 KiB (< 64 B).
+                  totalReuseUpperKiB =
+                    fromIntegral n
+                      * sum [fromIntegral (mbSizeBytes b) / 1024.0 | b <- activeBufs]
+                  reuseEps =
+                    if enableReuse && totalReuseUpperKiB > 0.0
+                      then 0.01 / totalReuseUpperKiB
+                      else 0.0
+                  -- Per-node p_{c,t} reuse-distance linear weights:
+                  -- step_c = n - sum_t p_{c,t}, so minimizing (step_v - step_u) adds
+                  -- +w on p_{u,t} (delay producer) and -w on p_{v,t} (pull consumer earlier).
+                  pReuseWeight =
+                    if reuseEps <= 0.0
+                      then IM.empty
+                      else
+                        foldl'
+                          ( \acc b ->
+                              let w = reuseEps * (fromIntegral (mbSizeBytes b) / 1024.0)
+                               in if mbPinned b
+                                    then case mbProd b of
+                                      Just u -> IM.insertWith (+) u w acc
+                                      Nothing -> acc
+                                    else case mbCons b of
+                                      [v] ->
+                                        let acc1 = IM.insertWith (+) v (negate w) acc
+                                         in case mbProd b of
+                                              Just u -> IM.insertWith (+) u w acc1
+                                              Nothing -> acc1
+                                      _ -> acc
+                          )
+                          IM.empty
+                          activeBufs
                   buildSchedule = do
                     pVars <-
                       fmap Map.fromList $
                         sequence
                           [ do
-                              v <- addBinaryVar 0.0
+                              let objCoeff = IM.findWithDefault 0.0 c pReuseWeight
+                              v <- addBinaryVar objCoeff
+                              case hintStepMap of
+                                Just hs ->
+                                  let sc = IM.findWithDefault (lstOf c) c hs
+                                   in setVarHint v (if sc <= t then 1.0 else 0.0)
+                                Nothing -> pure ()
                               pure ((c, t), v)
                             | c <- [0 .. n - 1],
                               t <- [estOf c .. lstOf c - 1]
@@ -784,7 +1279,7 @@ solveMacroMilpCore solverCfg n edges buffers extraArr upperBoundKiB
                           addRowLe ts (negate cst)
                     -- Peak variable P (KiB)
                     peakVar <- addContVar 0.0 (upperBoundKiB + 1.0e-3) 1.0
-                    -- Multi-consumer non-pinned buffer liveness variables
+                    -- Multi-consumer non-pinned buffer liveness variables (with reuse tie-breaker weight)
                     let multiBufs =
                           [ b
                             | b <- activeBufs,
@@ -795,7 +1290,8 @@ solveMacroMilpCore solverCfg n edges buffers extraArr upperBoundKiB
                       fmap Map.fromList $
                         sequence
                           [ do
-                              v <- addContVar 0.0 1.0 0.0
+                              let lObj = reuseEps * (fromIntegral (mbSizeBytes b) / 1024.0)
+                              v <- addContVar 0.0 1.0 lObj
                               pure ((mbId b, t), v)
                             | b <- multiBufs,
                               let maxLst = maximum (map lstOf (mbCons b)),
@@ -875,13 +1371,15 @@ solveMacroMilpCore solverCfg n edges buffers extraArr upperBoundKiB
 -- (for @M <= 40@; Pass D sliding-window exact MILP for @M > 40@) and flatten
 -- to '[FusedCluster]'.
 solveMacroSchedule ::
+  Phase2Config ->
+  (Digest -> Int -> Int -> Int) ->
   SolverConfig ->
   Set.Set Digest ->
   Map.Map Digest Digest ->
   Set.Set Digest ->
   [SchedNode] ->
   [FusedCluster]
-solveMacroSchedule solverCfg outputDigs aliases extConsumed macros
+solveMacroSchedule p2Cfg bufSz solverCfg outputDigs aliases extConsumed macros
   | m <= 1 = concatMap snClusters macros
   | otherwise =
       let mArr = IM.fromList (zip [0 :: Int ..] macros)
@@ -900,7 +1398,7 @@ solveMacroSchedule solverCfg outputDigs aliases extConsumed macros
                   mbProd = Just prodIdx,
                   mbCons = consIdxs,
                   mbPinned = isPinned,
-                  mbSizeBytes = align64 (nEl * eB)
+                  mbSizeBytes = bufSz dig nEl eB
                 }
               | (bid, (dig, prodIdx, nEl, eB)) <-
                   zip
@@ -922,99 +1420,132 @@ solveMacroSchedule solverCfg outputDigs aliases extConsumed macros
             IM.fromList
               [(i, fromIntegral (snExtraAtExec (mArr IM.! i)) :: Double) | i <- [0 .. m - 1]]
           baseMacroIdxs = greedyMacroOrderIdxs macros
-          evalOrderPeakKiB ordIdxs bufs exMap =
+          evalOrderMetrics ordIdxs bufs exMap =
             let n = length ordIdxs
                 stepOf = IM.fromList [(mi, s) | (s, mi) <- zip [0 :: Int ..] ordIdxs]
-             in maximum $
-                  0.0
-                    : [ let liveKiB =
-                              sum
-                                [ fromIntegral (mbSizeBytes b) / 1024.0
-                                  | b <- bufs,
-                                    let tu = maybe 0 (stepOf IM.!) (mbProd b),
-                                    let lastC =
-                                          if mbPinned b
-                                            then n - 1
-                                            else case mbCons b of
-                                              [] -> tu
-                                              cs -> maximum (map (stepOf IM.!) cs),
-                                    t >= tu && t <= lastC
-                                ]
-                            exKiB =
-                              sum
-                                [ IM.findWithDefault 0.0 c exMap / 1024.0
-                                  | c <- ordIdxs,
-                                    stepOf IM.! c == t
-                                ]
-                         in liveKiB + exKiB
-                        | t <- [0 .. n - 1]
-                      ]
+                pk =
+                  maximum $
+                    0.0
+                      : [ let liveKiB =
+                                sum
+                                  [ fromIntegral (mbSizeBytes b) / 1024.0
+                                    | b <- bufs,
+                                      let tu = maybe 0 (stepOf IM.!) (mbProd b),
+                                      let lastC =
+                                            if mbPinned b
+                                              then n - 1
+                                              else case mbCons b of
+                                                [] -> tu
+                                                cs -> maximum (map (stepOf IM.!) cs),
+                                      t >= tu && t <= lastC
+                                  ]
+                              exKiB =
+                                sum
+                                  [ IM.findWithDefault 0.0 c exMap / 1024.0
+                                    | c <- ordIdxs,
+                                      stepOf IM.! c == t
+                                  ]
+                           in liveKiB + exKiB
+                          | t <- [0 .. n - 1]
+                        ]
+                reuse =
+                  sum
+                    [ mbSizeBytes b * max 1 (lastC - tu + 1)
+                      | b <- bufs,
+                        let tu = maybe 0 (stepOf IM.!) (mbProd b),
+                        let lastC =
+                              if mbPinned b
+                                then n - 1
+                                else case mbCons b of
+                                  [] -> tu
+                                  cs -> maximum (map (stepOf IM.!) cs)
+                    ]
+             in (pk, reuse)
+          enableReuse = p2EnableReuseTieBreak p2Cfg
        in if m <= 40
             then
-              let basePeak = evalOrderPeakKiB baseMacroIdxs globalBufs extraArr
+              let (basePeak, _) = evalOrderMetrics baseMacroIdxs globalBufs extraArr
                   chosen =
-                    case solveMacroMilpCore solverCfg m edges globalBufs extraArr basePeak of
+                    case solveMacroMilpCore enableReuse (Just baseMacroIdxs) solverCfg m edges globalBufs extraArr basePeak of
                       Just ord -> ord
                       Nothing -> baseMacroIdxs
                in concatMap (\i -> snClusters (mArr IM.! i)) chosen
             else
-              -- Pass D: Sliding-window exact cumulative MILP for irreducible
-              -- deep graphs (e.g., deep reverse-mode AD ladders with M > 40).
+              -- Pass D: Multi-pass alternating forward/backward sliding-window exact
+              -- cumulative MILP (warm-started from current window order, early-stopping
+              -- at a fixed point) for irreducible deep DAGs with M > 40.
               let winSize = 24
                   winStride = 12
                   winCfg = solverCfg {scTimeLimitMs = min (scTimeLimitMs solverCfg) 150}
-                  slideWindow ordCur wStart
-                    | wStart >= m - 2 = ordCur
+                  maxSweeps = max 1 (p2WindowSweeps p2Cfg)
+                  fwdStarts = [0, winStride .. max 0 (m - 3)]
+                  bwdStarts =
+                    let topStart = max 0 (m - winSize)
+                     in if topStart == 0
+                          then [0]
+                          else [topStart, topStart - winStride .. 0]
+                  optWindow ordCur wStart =
+                    let wEnd = min m (wStart + winSize)
+                        prefix = take wStart ordCur
+                        winIdxs = take (wEnd - wStart) (drop wStart ordCur)
+                        suffix = drop wEnd ordCur
+                        wLen = length winIdxs
+                     in if wLen <= 2
+                          then ordCur
+                          else
+                            let preSet = IS.fromList prefix
+                                postSet = IS.fromList suffix
+                                g2l = IM.fromList (zip winIdxs [0 :: Int ..])
+                                l2g = IM.fromList (zip [0 :: Int ..] winIdxs)
+                                localEdges =
+                                  [ (lu, lv)
+                                    | (u, v) <- edges,
+                                      Just lu <- [IM.lookup u g2l],
+                                      Just lv <- [IM.lookup v g2l]
+                                  ]
+                                localBufs =
+                                  [ b'
+                                    | b <- globalBufs,
+                                      Just prodG <- [mbProd b],
+                                      let consInWin = [lv | v <- mbCons b, Just lv <- [IM.lookup v g2l]],
+                                      let consAfter = mbPinned b || any (`IS.member` postSet) (mbCons b),
+                                      Just b' <-
+                                        [ if IS.member prodG preSet
+                                            then
+                                              if not consAfter && not (null consInWin)
+                                                then Just b {mbProd = Nothing, mbCons = consInWin, mbPinned = False}
+                                                else Nothing
+                                            else case IM.lookup prodG g2l of
+                                              Just lu ->
+                                                if consAfter || not (null consInWin)
+                                                  then Just b {mbProd = Just lu, mbCons = consInWin, mbPinned = consAfter}
+                                                  else Nothing
+                                              Nothing -> Nothing
+                                        ]
+                                  ]
+                                localExtra =
+                                  IM.fromList
+                                    [(li, IM.findWithDefault 0.0 (l2g IM.! li) extraArr) | li <- [0 .. wLen - 1]]
+                                (curWinPeak, curWinReuse) = evalOrderMetrics [0 .. wLen - 1] localBufs localExtra
+                             in case solveMacroMilpCore enableReuse (Just [0 .. wLen - 1]) winCfg wLen localEdges localBufs localExtra curWinPeak of
+                                  Just newLocal ->
+                                    let (newWinPeak, newWinReuse) = evalOrderMetrics newLocal localBufs localExtra
+                                        better =
+                                          newWinPeak < curWinPeak - 1.0e-6
+                                            || (abs (newWinPeak - curWinPeak) <= 1.0e-6 && newWinReuse < curWinReuse)
+                                     in if better
+                                          then prefix <> map (l2g IM.!) newLocal <> suffix
+                                          else ordCur
+                                  Nothing -> ordCur
+                  runSweeps sIdx ordCur
+                    | sIdx >= maxSweeps = ordCur
                     | otherwise =
-                        let wEnd = min m (wStart + winSize)
-                            prefix = take wStart ordCur
-                            winIdxs = take (wEnd - wStart) (drop wStart ordCur)
-                            suffix = drop wEnd ordCur
-                            wLen = length winIdxs
-                            preSet = IS.fromList prefix
-                            postSet = IS.fromList suffix
-                            g2l = IM.fromList (zip winIdxs [0 :: Int ..])
-                            l2g = IM.fromList (zip [0 :: Int ..] winIdxs)
-                            localEdges =
-                              [ (lu, lv)
-                                | (u, v) <- edges,
-                                  Just lu <- [IM.lookup u g2l],
-                                  Just lv <- [IM.lookup v g2l]
-                              ]
-                            localBufs =
-                              [ b'
-                                | b <- globalBufs,
-                                  Just prodG <- [mbProd b],
-                                  let consInWin = [lv | v <- mbCons b, Just lv <- [IM.lookup v g2l]],
-                                  let consAfter = mbPinned b || any (`IS.member` postSet) (mbCons b),
-                                  Just b' <-
-                                    [ if IS.member prodG preSet
-                                        then
-                                          if not consAfter && not (null consInWin)
-                                            then Just b {mbProd = Nothing, mbCons = consInWin, mbPinned = False}
-                                            else Nothing
-                                        else case IM.lookup prodG g2l of
-                                          Just lu ->
-                                            if consAfter || not (null consInWin)
-                                              then Just b {mbProd = Just lu, mbCons = consInWin, mbPinned = consAfter}
-                                              else Nothing
-                                          Nothing -> Nothing
-                                    ]
-                              ]
-                            localExtra =
-                              IM.fromList
-                                [(li, IM.findWithDefault 0.0 (l2g IM.! li) extraArr) | li <- [0 .. wLen - 1]]
-                            curWinPeak = evalOrderPeakKiB [0 .. wLen - 1] localBufs localExtra
-                            ordNext =
-                              case solveMacroMilpCore winCfg wLen localEdges localBufs localExtra curWinPeak of
-                                Just newLocal ->
-                                  let newWinPeak = evalOrderPeakKiB newLocal localBufs localExtra
-                                   in if newWinPeak <= curWinPeak + 1.0e-6
-                                        then prefix <> map (l2g IM.!) newLocal <> suffix
-                                        else ordCur
-                                Nothing -> ordCur
-                         in slideWindow ordNext (wStart + winStride)
-                  finalOrd = slideWindow baseMacroIdxs 0
+                        let starts = if even sIdx then fwdStarts else bwdStarts
+                            ordNext = foldl' optWindow ordCur starts
+                         in if ordNext == ordCur
+                              then ordNext
+                              else runSweeps (sIdx + 1) ordNext
+                  finalOrd = runSweeps (0 :: Int) baseMacroIdxs
                in concatMap (\i -> snClusters (mArr IM.! i)) finalOrd
   where
     m = length macros
@@ -1058,11 +1589,12 @@ solveMacroSchedule solverCfg outputDigs aliases extConsumed macros
 -- | Greedy minimum-peak-memory topological scheduler (O(K^2), used as baseline
 -- guard and initial order for Pass D sliding-window MILP).
 greedyMinPeakOrderMulti ::
+  (Digest -> Int -> Int -> Int) ->
   Set.Set Digest ->
   Map.Map Digest Digest ->
   [FusedCluster] ->
   [FusedCluster]
-greedyMinPeakOrderMulti outputDigs aliases clusters =
+greedyMinPeakOrderMulti bufSz outputDigs aliases clusters =
   let k = length clusters
       clArr = IM.fromList (zip [0 ..] clusters)
       (outAdj, edges, _) = buildClusterGraph aliases clusters
@@ -1073,7 +1605,7 @@ greedyMinPeakOrderMulti outputDigs aliases clusters =
           edges
       outBytesOf i =
         sum
-          [ align64 (nEl * eB)
+          [ bufSz d nEl eB
             | (d, nEl, eB) <- clusterManifestOutputs (clArr IM.! i),
               not (Set.member d outputDigs)
           ]

@@ -32,7 +32,15 @@ import Janus.Tensor.Compile
     runTensorCUDAIO,
     runTensorIO,
   )
-import Janus.Tensor.Compile.ILP (OptBackend (..), defaultCPUILPConfig, defaultGPUILPConfig)
+import Janus.Tensor.Compile.ILP
+  ( OptBackend (..),
+    aggressiveCPUILPConfig,
+    aggressiveGPUILPConfig,
+    defaultCPUILPConfig,
+    defaultGPUILPConfig,
+    fastCPUILPConfig,
+    fastGPUILPConfig,
+  )
 import Janus.Tensor.IR (Expr, Tab)
 import Janus.Tensor.Index (DimEnv, IxSet)
 import Janus.Tensor.Lower.CPU (CompileConfig (..), defaultCompileConfig)
@@ -53,6 +61,8 @@ data ExampleBackend
 data ExampleOpt
   = OptModeClassic
   | OptModeILP
+  | OptModeILPFast
+  | OptModeILPAggressive
   deriving (Eq, Ord, Show, Read, Bounded, Enum)
 
 -- | Common CLI options shared by all Janus example executables.
@@ -80,7 +90,9 @@ parseOpt s =
   case map toLower s of
     "classic" -> Right OptModeClassic
     "ilp" -> Right OptModeILP
-    _ -> Left ("Invalid optimizer '" ++ s ++ "'. Expected one of: classic, ilp.")
+    "ilp-fast" -> Right OptModeILPFast
+    "ilp-aggressive" -> Right OptModeILPAggressive
+    _ -> Left ("Invalid optimizer '" ++ s ++ "'. Expected one of: classic, ilp, ilp-fast, ilp-aggressive.")
 
 -- | Parse a non-negative 64-bit unsigned integer seed for @--seed@.
 parseSeed :: String -> Either String Word64
@@ -136,10 +148,10 @@ commonOptsParser defaultCacheDir slug =
     <*> option
       (eitherReader parseOpt)
       ( long "opt"
-          <> metavar "classic|ilp"
+          <> metavar "classic|ilp|ilp-fast|ilp-aggressive"
           <> value OptModeClassic
           <> showDefaultWith renderOpt
-          <> help "Janus tensor optimizer (classic or ilp)"
+          <> help "Janus tensor optimizer (classic, ilp, ilp-fast, or ilp-aggressive)"
       )
   where
     renderBackend BackendC = "c"
@@ -147,6 +159,8 @@ commonOptsParser defaultCacheDir slug =
     renderBackend BackendCUDA = "cuda"
     renderOpt OptModeClassic = "classic"
     renderOpt OptModeILP = "ilp"
+    renderOpt OptModeILPFast = "ilp-fast"
+    renderOpt OptModeILPAggressive = "ilp-aggressive"
 
 -- | Parse 'CommonOpts' together with an example-specific option parser.
 parseCommonOpts :: String -> Parser a -> IO (CommonOpts, a)
@@ -175,6 +189,8 @@ mkCompileConfig opts =
   case optOptimizer opts of
     OptModeClassic -> defaultCompileConfig
     OptModeILP -> defaultCompileConfig {ccOptBackend = OptILP defaultCPUILPConfig}
+    OptModeILPFast -> defaultCompileConfig {ccOptBackend = OptILP fastCPUILPConfig}
+    OptModeILPAggressive -> defaultCompileConfig {ccOptBackend = OptILP aggressiveCPUILPConfig}
 
 -- | Build the CUDA 'CUDACompileConfig' corresponding to 'optOptimizer'.
 mkCUDACompileConfig :: CommonOpts -> CUDACompileConfig
@@ -182,6 +198,8 @@ mkCUDACompileConfig opts =
   case optOptimizer opts of
     OptModeClassic -> defaultCUDACompileConfig
     OptModeILP -> defaultCUDACompileConfig {cudaOptBackend = OptILP defaultGPUILPConfig}
+    OptModeILPFast -> defaultCUDACompileConfig {cudaOptBackend = OptILP fastGPUILPConfig}
+    OptModeILPAggressive -> defaultCUDACompileConfig {cudaOptBackend = OptILP aggressiveGPUILPConfig}
 
 -- | Create the configured output directory if needed and return its path.
 ensureOutputDir :: CommonOpts -> IO FilePath

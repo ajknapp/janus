@@ -24,6 +24,8 @@ module Janus.Tensor.Compile.ILP.Solver
     MILPSolution (..),
     solveMILPIO,
     solveMILP,
+    solveMILPTopKIO,
+    solveMILPTopK,
     varValue,
     varBool,
     varInt,
@@ -31,7 +33,7 @@ module Janus.Tensor.Compile.ILP.Solver
 where
 
 import Control.Monad.State.Strict (State, gets, modify', runState)
-import Data.Int (Int32)
+import Data.Int (Int32, Int64)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.Vector.Storable as VS
 import Janus.CBits.HiGHS
@@ -41,6 +43,7 @@ import Janus.CBits.HiGHS
     HighsSense (..),
     HighsSolveStatus (..),
     solveHighsMip,
+    solveHighsMipTopK,
   )
 import System.IO.Unsafe (unsafePerformIO)
 
@@ -230,37 +233,53 @@ defaultSolverConfig =
 data MILPSolution = MILPSolution
   { msStatus :: !HighsSolveStatus,
     msObjective :: !Double,
+    msMipGap :: !Double,
+    msSolveTimeMs :: !Double,
+    msMipNodes :: !Int64,
+    msNumCols :: !Int,
+    msNumRows :: !Int,
     msValues :: !(VS.Vector Double)
   }
-  deriving stock (Eq, Show)
+  deriving stock (Show)
+
+-- | Deterministic mathematical solution equality (ignoring wall-clock 'msSolveTimeMs').
+instance Eq MILPSolution where
+  a == b =
+    msStatus a == msStatus b
+      && msObjective a == msObjective b
+      && msNumCols a == msNumCols b
+      && msNumRows a == msNumRows b
+      && msValues a == msValues b
+
+toMILPSolution :: HighsRawProblem -> HighsRawSolution -> MILPSolution
+toMILPSolution rawProb rawSol =
+  MILPSolution
+    { msStatus = hrsStatus rawSol,
+      msObjective = hrsObjective rawSol,
+      msMipGap = hrsMipGap rawSol,
+      msSolveTimeMs = hrsSolveTimeMs rawSol,
+      msMipNodes = hrsMipNodes rawSol,
+      msNumCols = hrpNumCol rawProb,
+      msNumRows = hrpNumRow rawProb,
+      msValues = hrsColValues rawSol
+    }
+
+toHighsOptions :: SolverConfig -> HighsOptions
+toHighsOptions cfg =
+  HighsOptions
+    { hoTimeLimitSec = fromIntegral (max 1 (scTimeLimitMs cfg)) / 1000.0,
+      hoMipRelGap = scMipRelGap cfg,
+      hoThreads = max 1 (scThreads cfg),
+      hoQuiet = scQuiet cfg
+    }
 
 solveMILPIO :: SolverConfig -> MILPProblem -> IO (Either String MILPSolution)
 solveMILPIO cfg prob = do
-  let opts =
-        HighsOptions
-          { hoTimeLimitSec = fromIntegral (max 1 (scTimeLimitMs cfg)) / 1000.0,
-            hoMipRelGap = scMipRelGap cfg,
-            hoThreads = max 1 (scThreads cfg),
-            hoQuiet = scQuiet cfg
-          }
-  rawSol <- solveHighsMip opts (mpRaw prob)
+  let rawProb = mpRaw prob
+  rawSol <- solveHighsMip (toHighsOptions cfg) rawProb
   case hrsStatus rawSol of
-    HighsOptimal ->
-      pure $
-        Right
-          MILPSolution
-            { msStatus = HighsOptimal,
-              msObjective = hrsObjective rawSol,
-              msValues = hrsColValues rawSol
-            }
-    HighsTimeLimitFeasible ->
-      pure $
-        Right
-          MILPSolution
-            { msStatus = HighsTimeLimitFeasible,
-              msObjective = hrsObjective rawSol,
-              msValues = hrsColValues rawSol
-            }
+    HighsOptimal -> pure (Right (toMILPSolution rawProb rawSol))
+    HighsTimeLimitFeasible -> pure (Right (toMILPSolution rawProb rawSol))
     HighsInfeasible -> pure (Left "HiGHS: MILP model is infeasible")
     HighsUnbounded -> pure (Left "HiGHS: MILP model is unbounded")
     HighsTimeLimitNoSolution -> pure (Left "HiGHS: time limit reached without a feasible solution")
@@ -272,6 +291,19 @@ solveMILPIO cfg prob = do
 solveMILP :: SolverConfig -> MILPProblem -> Either String MILPSolution
 solveMILP cfg prob = unsafePerformIO (solveMILPIO cfg prob)
 {-# NOINLINE solveMILP #-}
+
+-- | Incrementally solve for up to @maxK@ distinct solutions over binary
+-- variables @cutVars@ using @Highs_addRow@ on a single HiGHS model instance.
+solveMILPTopKIO :: SolverConfig -> Int -> [VarId] -> MILPProblem -> IO [MILPSolution]
+solveMILPTopKIO cfg maxK cutVars prob = do
+  let rawProb = mpRaw prob
+      cutVec = VS.fromList [fromIntegral (unVarId v) | v <- cutVars]
+  rawSols <- solveHighsMipTopK (toHighsOptions cfg) maxK cutVec rawProb
+  pure (map (toMILPSolution rawProb) rawSols)
+
+solveMILPTopK :: SolverConfig -> Int -> [VarId] -> MILPProblem -> [MILPSolution]
+solveMILPTopK cfg maxK cutVars prob = unsafePerformIO (solveMILPTopKIO cfg maxK cutVars prob)
+{-# NOINLINE solveMILPTopK #-}
 
 varValue :: MILPSolution -> VarId -> Double
 varValue sol (VarId i) = msValues sol VS.! i

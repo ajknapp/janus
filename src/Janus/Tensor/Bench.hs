@@ -34,6 +34,8 @@ module Janus.Tensor.Bench
     describeClusterSchedule,
     optBackendChoices,
     optBackendChoiceSpace,
+    optTierChoices,
+    optTierChoiceSpace,
     tensorChoiceSpace,
     defaultTensorChoiceSpace,
 
@@ -90,13 +92,15 @@ import Janus.Bench
     saveSelection,
     simpleImpl,
   )
-import Janus.Backend.C.Hardware (CPUProfile, GPUProfile)
+import Janus.Backend.C.Hardware (CPUProfile, GPUProfile, HardwareProfile)
 import Janus.Tensor.Compile.Cluster (FusedCluster)
 import Janus.Tensor.Compile.ILP
-  ( OptBackend (..),
+  ( ILPOptTier (..),
+    OptBackend (..),
     defaultCPUILPConfig,
     defaultGPUILPConfig,
     defaultMemoryFirstILPConfig,
+    ilpConfigForTier,
   )
 import Janus.Tensor.Compile.ILP.LoopModel
   ( ContractionDims,
@@ -227,6 +231,20 @@ optBackendChoices =
 -- optimization backends ('OptClassic' vs 'OptILP' presets).
 optBackendChoiceSpace :: ChoiceSpace (SimpleChoice OptBackend)
 optBackendChoiceSpace = SimpleChoice optBackendChoices
+
+-- | Empirical benchmark candidates comparing 'OptClassic' against all three
+-- explicit 'ILPOptTier' optimization tiers for a target 'HardwareProfile'.
+optTierChoices :: HardwareProfile -> Candidates OptBackend
+optTierChoices hw =
+  candidates
+    [ implWithId "opt_classic" "Classic local beta-fusion + DFS schedule" OptClassic,
+      implWithId "opt_ilp_fast" "HiGHS ILP (Fast tier, 150ms)" (OptILP (ilpConfigForTier hw ILPTierFast)),
+      implWithId "opt_ilp_balanced" "HiGHS ILP (Balanced tier, 500ms)" (OptILP (ilpConfigForTier hw ILPTierBalanced)),
+      implWithId "opt_ilp_aggressive" "HiGHS ILP (Aggressive tier, 2000ms)" (OptILP (ilpConfigForTier hw ILPTierAggressive))
+    ]
+
+optTierChoiceSpace :: HardwareProfile -> ChoiceSpace (SimpleChoice OptBackend)
+optTierChoiceSpace = SimpleChoice . optTierChoices
 
 -- | Full multi-dimensional tensor tuning 'ChoiceSpace' combining the top-@K@
 -- contraction trees with tile sizes, Argobots CPU parallelism, and SIMD

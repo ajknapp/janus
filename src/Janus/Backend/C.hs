@@ -1,4 +1,5 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE FunctionalDependencies #-}
@@ -65,7 +66,9 @@ import qualified Data.Dependent.HashMap as DHM
 import Data.Functor.Identity (Identity (..))
 import qualified Data.Kind as K
 import Data.Proxy (Proxy (..))
+import Data.Word (Word64)
 import Foreign.ForeignPtr (ForeignPtr)
+import GHC.Clock (getMonotonicTimeNSec)
 import Janus.Backend.C.Build (CBuildConfig)
 import Janus.Backend.C.Raw
 import Janus.Backend.C.Target (TargetFeatureMap)
@@ -81,6 +84,8 @@ import Janus.CSE
 import Janus.Command.Ref ()
 import Janus.SPMD.Host ()
 import Janus.SPMD.Types (SPMD, SPMDM)
+import System.Environment (lookupEnv)
+import Text.Read (readMaybe)
 
 --------------------------------------------------------------------------------
 -- CSE-Backed C Expression, Command, & Reference Type Aliases
@@ -308,6 +313,7 @@ compileJanusC ::
 compileJanusC = compileJanusCNamed "janus_main"
 
 withJanusCNamedWith ::
+  forall t r a.
   (JanusCCSEEvaluate t r) =>
   String ->
   CTargetFeatures t ->
@@ -315,10 +321,68 @@ withJanusCNamedWith ::
   r ->
   (JanusCCSEEval r -> IO a) ->
   IO a
-withJanusCNamedWith name fs config a k =
-  compileJanusCNamedWith name fs config a >>= k
+withJanusCNamedWith name fs config a k = do
+  mLogPath <- lookupEnv "JANUS_EXEC_TIMING_FILE"
+  case mLogPath of
+    Nothing -> compileJanusCNamedWith name fs config a >>= k
+    Just "" -> compileJanusCNamedWith name fs config a >>= k
+    Just logPath -> do
+      tC0 <- getMonotonicTimeNSec
+      fn <- compileJanusCNamedWith name fs config a
+      tC1 <- getMonotonicTimeNSec
+      mWarmup <- lookupEnv "JANUS_EXEC_TIMING_WARMUP"
+      mTargetMs <- lookupEnv "JANUS_EXEC_TIMING_TARGET_MS"
+      warmupNs <- case mWarmup of
+        Just "1" -> do
+          tW0 <- getMonotonicTimeNSec
+          !_ <- k fn
+          tW1 <- getMonotonicTimeNSec
+          pure (tW1 - tW0)
+        _ -> pure 0
+      let targetNs :: Word64
+          targetNs = case mTargetMs >>= readMaybe of
+            Just ms | ms > 0 -> fromIntegral (ms :: Int) * 1000000
+            _ -> 0
+          nIters :: Int
+          nIters
+            | targetNs == 0 = 1
+            | warmupNs >= targetNs = 1
+            | otherwise =
+                let est = fromIntegral (targetNs `div` max 1000 warmupNs) :: Int
+                 in max 1 (min 200 est)
+      tE0 <- getMonotonicTimeNSec
+      res <- runIters nIters (k fn)
+      tE1 <- getMonotonicTimeNSec
+      let compileNs = tC1 - tC0
+          totalExecNs = tE1 - tE0
+          avgExecNs :: Double
+          avgExecNs = fromIntegral totalExecNs / fromIntegral nIters
+      appendFile
+        logPath
+        ( name
+            ++ ","
+            ++ show compileNs
+            ++ ","
+            ++ show totalExecNs
+            ++ ","
+            ++ show nIters
+            ++ ","
+            ++ show avgExecNs
+            ++ "\n"
+        )
+      pure res
+  where
+    runIters :: Int -> IO a -> IO a
+    runIters n act
+      | n <= 1 = do
+          !r <- act
+          pure r
+      | otherwise = do
+          !_ <- act
+          runIters (n - 1) act
 
 withJanusCWith ::
+  forall t r a.
   (JanusCCSEEvaluate t r) =>
   CTargetFeatures t ->
   CBuildConfig ->
@@ -328,16 +392,19 @@ withJanusCWith ::
 withJanusCWith = withJanusCNamedWith "janus_main"
 
 withJanusCNamed ::
+  forall t r a.
   (JanusCCSEEvaluate t r) =>
   String ->
   CBuildConfig ->
   r ->
   (JanusCCSEEval r -> IO a) ->
   IO a
-withJanusCNamed name config a k =
-  compileJanusCNamed name config a >>= k
+withJanusCNamed name config a k = do
+  fs <- resolveCTargetFeatures (Proxy @t) config
+  withJanusCNamedWith name fs config a k
 
 withJanusC ::
+  forall t r a.
   (JanusCCSEEvaluate t r) =>
   CBuildConfig ->
   r ->

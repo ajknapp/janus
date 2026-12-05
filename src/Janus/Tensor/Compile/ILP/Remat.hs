@@ -15,7 +15,9 @@
 module Janus.Tensor.Compile.ILP.Remat
   ( RematResult (..),
     packStepSlots,
+    packStepSlotsWithLayouts,
     rematerializeForBudget,
+    rematerializeForBudgetWithLayouts,
   )
 where
 
@@ -24,6 +26,7 @@ import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
 import Data.List (sortOn)
 import qualified Data.Map.Strict as Map
+import Data.Ord (Down (..))
 import qualified Data.Set as Set
 import Janus.CBits.HiGHS (HighsSense (..))
 import Janus.Tensor.Compile.Cluster
@@ -43,6 +46,7 @@ import Janus.Tensor.Compile.ILP.Solver
     solveMILP,
     varBool,
   )
+import Janus.Tensor.Compile.Layout (TensorLayout, layoutPhysicalSize)
 import Janus.Tensor.Compile.Schedule (BufferSlot (..), align64)
 import Janus.Tensor.IR (Digest)
 
@@ -51,30 +55,45 @@ data RematResult = RematResult
   { rrClusters :: ![FusedCluster],
     rrStepSlots :: !(IM.IntMap (Map.Map Digest BufferSlot)),
     rrFallbackSlots :: !(Map.Map Digest BufferSlot),
+    rrExtraOffsets :: !(IM.IntMap Int),
     rrScratchBytes :: !Int,
     rrNumRemats :: !Int
   }
 
+physElemsOf ::
+  Map.Map Digest TensorLayout ->
+  Map.Map Digest [Int] ->
+  Digest ->
+  Int ->
+  Int
+physElemsOf layouts layoutDims dig nEl =
+  case (Map.lookup dig layouts, Map.lookup dig layoutDims) of
+    (Just lay, Just ds) -> layoutPhysicalSize ds lay
+    _ -> nEl
+
 -- | Pack a multi-occurrence execution trace of clusters into 64-byte-aligned
 -- scratchpad slots, returning @(stepSlots, fallbackSlots, totalScratchBytes)@.
---
--- Each execution step @t@ that writes a manifest intermediate digest @d@ starts
--- a fresh live interval @[t, lastUse]@ covering all downstream reads of @d@ up
--- to (and excluding) any later step @t' > t@ that rematerializes @d@.
 packStepSlots ::
   Set.Set Digest ->
   Map.Map Digest Digest ->
   [FusedCluster] ->
   (IM.IntMap (Map.Map Digest BufferSlot), Map.Map Digest BufferSlot, Int)
 packStepSlots outputDigs aliases trace =
-  let -- Pass 1: Walk trace in order to assign each written intermediate a unique
-      -- occurrence ID and track the latest active occurrence ID per digest.
-      -- Record:
-      --   * occMeta: occId -> (defStep, digest, sizeBytes, numElems, elemBytes)
-      --   * readOccs: step -> [(digest, occId)]
-      --   * writeOccs: step -> [(digest, occId)]
-      --   * lastUse: occId -> lastStep
-      stepWalk (nextOcc, activeDig, occMeta, readMap, writeMap, lastUse) (t, cl) =
+  let (ss, fb, _, total) = packStepSlotsWithLayouts Map.empty Map.empty outputDigs aliases trace
+   in (ss, fb, total)
+
+-- | Layout-aware variant of 'packStepSlots' that sizes every manifest buffer
+-- using 'layoutPhysicalSize' AND packs transient per-step workspaces
+-- ('clusterExtraScratchBytes') alongside intermediate slots.
+packStepSlotsWithLayouts ::
+  Map.Map Digest TensorLayout ->
+  Map.Map Digest [Int] ->
+  Set.Set Digest ->
+  Map.Map Digest Digest ->
+  [FusedCluster] ->
+  (IM.IntMap (Map.Map Digest BufferSlot), Map.Map Digest BufferSlot, IM.IntMap Int, Int)
+packStepSlotsWithLayouts layouts layoutDims outputDigs aliases trace =
+  let stepWalk (nextOcc, activeDig, occMeta, readMap, writeMap, lastUse) (t, cl) =
         let deps = Set.toList (clusterDeps aliases cl)
             readsHere =
               [ (d, oid)
@@ -85,7 +104,7 @@ packStepSlots outputDigs aliases trace =
             lastUse' =
               foldl' (\m (_, oid) -> IM.insertWith max oid t m) lastUse readsHere
             outs =
-              [ (d, nEl, eB)
+              [ (d, physElemsOf layouts layoutDims d nEl, eB)
                 | (d, nEl, eB) <- clusterManifestOutputs cl,
                   not (Set.member d outputDigs)
               ]
@@ -115,16 +134,23 @@ packStepSlots outputDigs aliases trace =
           (0 :: Int, Map.empty, IM.empty, IM.empty, IM.empty, IM.empty)
           (zip [0 :: Int ..] trace)
 
-      -- Pass 2: Linear-scan 64-byte-aligned interval packing over occurrences
+      -- Pass 2: Unified 64-byte-aligned interval packing over occurrences + per-step extra workspaces
+      occIntervals =
+        [ (defS, IM.findWithDefault defS oid lastUseFinal, Left (oid, dig, nEl, eB), sz)
+          | (oid, (defS, dig, sz, nEl, eB)) <- IM.toList occMetaFinal
+        ]
+      extraIntervals =
+        [ (t, t, Right t, align64 exB)
+          | (t, cl) <- zip [0 :: Int ..] trace,
+            let exB = clusterExtraScratchBytes cl,
+            exB > 0
+        ]
       intervals =
         sortOn
-          (\(defS, lastS, oid, _, _, _, _) -> (defS, lastS, oid))
-          [ (defS, IM.findWithDefault defS oid lastUseFinal, oid, dig, sz, nEl, eB)
-            | (oid, (defS, dig, sz, nEl, eB)) <- IM.toList occMetaFinal
-          ]
-      (occSlotMap, interPeak) = packOccIntervals intervals
-      maxExtra = foldl' max 0 (map clusterExtraScratchBytes trace)
-      totalScratch = align64 (interPeak + maxExtra)
+          (\(defS, _, _, sz) -> (defS, Down sz))
+          (occIntervals <> extraIntervals)
+      (occSlotMap, extraMap, totalPeak) = packOccAndExtraIntervals intervals
+      totalScratch = align64 totalPeak
 
       -- Pass 3: Build per-step active slot map (reads + writes for step t)
       stepSlots =
@@ -146,39 +172,54 @@ packStepSlots outputDigs aliases trace =
           [ (d, occSlotMap IM.! oid)
             | (oid, (_, d, _, _, _)) <- IM.toList occMetaFinal
           ]
-   in (stepSlots, fallbackSlots, totalScratch)
+   in (stepSlots, fallbackSlots, extraMap, totalScratch)
 
--- | 64-byte-aligned linear-scan interval packer keyed by unique occurrence ID.
-packOccIntervals ::
-  [(Int, Int, Int, Digest, Int, Int, Int)] ->
-  (IM.IntMap BufferSlot, Int)
-packOccIntervals = go [] IM.empty 0
+packOccAndExtraIntervals ::
+  [(Int, Int, Either (Int, Digest, Int, Int) Int, Int)] ->
+  (IM.IntMap BufferSlot, IM.IntMap Int, Int)
+packOccAndExtraIntervals = go [] IM.empty IM.empty 0
   where
-    go _ acc peak [] = (acc, peak)
-    go active acc peak ((defS, lastS, oid, dig, sz, nEl, eB) : rest) =
-      let live = filter (\(_, endS, _, _) -> endS >= defS) active
-          off = firstFit 0 (sortOn (\(o, _, _, _) -> o) live) sz
-          slot =
-            BufferSlot
-              { bsDigest = dig,
-                bsOffsetBytes = off,
-                bsSizeBytes = sz,
-                bsNumElems = nEl,
-                bsElemBytes = eB
-              }
+    go _ acc ex peak [] = (acc, ex, peak)
+    go active acc ex peak ((defS, lastS, tag, sz) : rest) =
+      let live = filter (\(_, endS, _) -> endS >= defS) active
+          off = firstFit 0 (sortOn (\(o, _, _) -> o) live) sz
           peak' = max peak (off + sz)
-          live' = (off, lastS, sz, oid) : live
-       in go live' (IM.insert oid slot acc) peak' rest
+          live' = (off, lastS, sz) : live
+       in case tag of
+            Left (oid, dig, nEl, eB) ->
+              let slot =
+                    BufferSlot
+                      { bsDigest = dig,
+                        bsOffsetBytes = off,
+                        bsSizeBytes = sz,
+                        bsNumElems = nEl,
+                        bsElemBytes = eB
+                      }
+               in go live' (IM.insert oid slot acc) ex peak' rest
+            Right stepIdx ->
+              go live' acc (IM.insert stepIdx off ex) peak' rest
 
     firstFit cand [] _ = align64 cand
-    firstFit cand ((o, _, s, _) : xs) need
+    firstFit cand ((o, _, s) : xs) need
       | align64 cand + need <= o = align64 cand
       | otherwise = firstFit (max cand (o + s)) xs need
 
 -- | Apply Checkmate-style activation checkpointing / rematerialization when
--- @curScratchBytes > budgetBytes@. Returns @Nothing@ if already within budget
--- or if rematerialization cannot strictly reduce scratchpad bytes.
+-- @curScratchBytes > budgetBytes@.
 rematerializeForBudget ::
+  SolverConfig ->
+  Int ->
+  Set.Set Digest ->
+  Map.Map Digest Digest ->
+  [FusedCluster] ->
+  Int ->
+  Maybe RematResult
+rematerializeForBudget = rematerializeForBudgetWithLayouts Map.empty Map.empty
+
+-- | Layout-aware variant of 'rematerializeForBudget'.
+rematerializeForBudgetWithLayouts ::
+  Map.Map Digest TensorLayout ->
+  Map.Map Digest [Int] ->
   SolverConfig ->
   Int -> -- ^ Target scratchpad memory budget in bytes
   Set.Set Digest -> -- ^ Caller-owned direct-write output digests
@@ -186,20 +227,21 @@ rematerializeForBudget ::
   [FusedCluster] -> -- ^ Phase-2 topologically ordered clusters
   Int -> -- ^ Current scratchpad bytes without rematerialization
   Maybe RematResult
-rematerializeForBudget solverCfg budgetBytes outputDigs aliases clusters curScratchBytes
+rematerializeForBudgetWithLayouts layouts layoutDims solverCfg budgetBytes outputDigs aliases clusters curScratchBytes
   | curScratchBytes <= budgetBytes = Nothing
   | k <= 3 = Nothing
   | otherwise =
       let mTrace =
             if k <= 32
-              then solveCheckmateMilp solverCfg budgetBytes outputDigs aliases clusters
-              else Just (greedyRematTrace budgetBytes outputDigs aliases clusters)
+              then solveCheckmateMilp layouts layoutDims solverCfg budgetBytes outputDigs aliases clusters
+              else Just (greedyRematTrace layouts layoutDims budgetBytes outputDigs aliases clusters)
        in case mTrace of
             Nothing -> Nothing
             Just trace
               | length trace <= k -> Nothing
               | otherwise ->
-                  let (stepSlots, fallbackSlots, newScratch) = packStepSlots outputDigs aliases trace
+                  let (stepSlots, fallbackSlots, extraOffs, newScratch) =
+                        packStepSlotsWithLayouts layouts layoutDims outputDigs aliases trace
                    in if newScratch < curScratchBytes
                         then
                           Just
@@ -207,6 +249,7 @@ rematerializeForBudget solverCfg budgetBytes outputDigs aliases clusters curScra
                               { rrClusters = trace,
                                 rrStepSlots = stepSlots,
                                 rrFallbackSlots = fallbackSlots,
+                                rrExtraOffsets = extraOffs,
                                 rrScratchBytes = newScratch,
                                 rrNumRemats = length trace - k
                               }
@@ -218,13 +261,15 @@ rematerializeForBudget solverCfg budgetBytes outputDigs aliases clusters curScra
 -- checkpoint (@S_{t,i}@) vs. rematerialize (@R_{t,i}@) at each stage @t@ to
 -- satisfy @budgetBytes@ while minimizing total recomputation work.
 solveCheckmateMilp ::
+  Map.Map Digest TensorLayout ->
+  Map.Map Digest [Int] ->
   SolverConfig ->
   Int ->
   Set.Set Digest ->
   Map.Map Digest Digest ->
   [FusedCluster] ->
   Maybe [FusedCluster]
-solveCheckmateMilp solverCfg budgetBytes outputDigs aliases clusters =
+solveCheckmateMilp layouts layoutDims solverCfg budgetBytes outputDigs aliases clusters =
   let k = length clusters
       clArr = IM.fromList (zip [0 :: Int ..] clusters)
       prodMap =
@@ -246,7 +291,7 @@ solveCheckmateMilp solverCfg budgetBytes outputDigs aliases clusters =
       edges = [(p, j) | j <- [0 .. k - 1], p <- predsOf j]
       outBytesOf i =
         sum
-          [ align64 (nEl * eB)
+          [ align64 (physElemsOf layouts layoutDims d nEl * eB)
             | (d, nEl, eB) <- clusterManifestOutputs (clArr IM.! i),
               not (Set.member d outputDigs)
           ]
@@ -370,19 +415,21 @@ solveCheckmateMilp solverCfg budgetBytes outputDigs aliases clusters =
 -- step whose next consumer is far ahead and whose minimal recomputation cone
 -- fits, inserting its recomputation immediately before that consumer.
 greedyRematTrace ::
+  Map.Map Digest TensorLayout ->
+  Map.Map Digest [Int] ->
   Int ->
   Set.Set Digest ->
   Map.Map Digest Digest ->
   [FusedCluster] ->
   [FusedCluster]
-greedyRematTrace budgetBytes outputDigs aliases clusters0 =
+greedyRematTrace layouts layoutDims budgetBytes outputDigs aliases clusters0 =
   go (0 :: Int) clusters0
   where
     maxIters = 16
     go iter trace
       | iter >= maxIters = trace
       | otherwise =
-          let (_, _, curScratch) = packStepSlots outputDigs aliases trace
+          let (_, _, _, curScratch) = packStepSlotsWithLayouts layouts layoutDims outputDigs aliases trace
            in if curScratch <= budgetBytes
                 then trace
                 else case tryDropOne trace curScratch of
@@ -392,10 +439,9 @@ greedyRematTrace budgetBytes outputDigs aliases clusters0 =
     tryDropOne trace curScratch =
       let n = length trace
           clArr = IM.fromList (zip [0 :: Int ..] trace)
-          -- Find each step's manifest outputs and all downstream uses up to any re-def
           readsAt t = Set.difference (clusterDeps aliases (clArr IM.! t)) outputDigs
           writesAt t =
-            [ (d, align64 (nEl * eB))
+            [ (d, align64 (physElemsOf layouts layoutDims d nEl * eB))
               | (d, nEl, eB) <- clusterManifestOutputs (clArr IM.! t),
                 not (Set.member d outputDigs)
             ]
@@ -430,5 +476,5 @@ greedyRematTrace budgetBytes outputDigs aliases clusters0 =
             ((_, u, insertBefore) : _) ->
               let (pre, post) = splitAt insertBefore trace
                   trace' = pre <> [clArr IM.! u] <> post
-                  (_, _, newScratch) = packStepSlots outputDigs aliases trace'
+                  (_, _, _, newScratch) = packStepSlotsWithLayouts layouts layoutDims outputDigs aliases trace'
                in if newScratch < curScratch then Just trace' else Nothing

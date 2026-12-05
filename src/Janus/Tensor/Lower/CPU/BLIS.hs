@@ -212,6 +212,29 @@ writePtrWithLayout mLay dstP val flatOrd =
           else whenM_ (laeInMemory addr) (pokeElemOff dstP val (laeOffset addr))
       Nothing -> pokeElemOff dstP val flatOrd
 
+-- | Allocate a 64-byte-aligned panel buffer with an explicit stack-size limit:
+-- uses stack storage via 'withStackBytes' when @<= stackLimitBytes@, and the
+-- persistent mapped scratch pool ('scratchAcquire'\/'scratchRelease') for
+-- larger cache panels to eliminate per-call @mmap@\/@munmap@ soft page faults.
+withPanelBufferWithLimit ::
+  forall a m e r.
+  (CmdJanus m e, CmdStackArray m e, Storable a, TensorScalar a) =>
+  Int ->
+  Int ->
+  (e (Ptr a) -> m r) ->
+  m r
+withPanelBufferWithLimit stackLimitBytes nElems k =
+  withJanusType @a @e $ do
+    let nBytes = max 64 (nElems * sizeOf (undefined :: a))
+    if nBytes <= stackLimitBytes
+      then withStackBytes nBytes $ \raw ->
+        k (fromVoidPtr (toVoidPtr raw))
+      else do
+        raw <- scratchAcquire (fromIntegral nBytes)
+        res <- k (fromVoidPtr raw)
+        scratchRelease raw
+        pure res
+
 -- | Allocate a 64-byte-aligned panel buffer: uses stack storage via
 -- 'withStackBytes' when @<= 4096@ bytes (safe inside Argobots ULTs), and the
 -- persistent mapped scratch pool ('scratchAcquire'\/'scratchRelease') for
@@ -222,17 +245,7 @@ withPanelBuffer ::
   Int ->
   (e (Ptr a) -> m r) ->
   m r
-withPanelBuffer nElems k =
-  withJanusType @a @e $ do
-    let nBytes = max 64 (nElems * sizeOf (undefined :: a))
-    if nBytes <= 4096
-      then withStackBytes nBytes $ \raw ->
-        k (fromVoidPtr (toVoidPtr raw))
-      else do
-        raw <- scratchAcquire (fromIntegral nBytes)
-        res <- k (fromVoidPtr raw)
-        scratchRelease raw
-        pure res
+withPanelBuffer = withPanelBufferWithLimit 4096
 
 -- | Decompose a flattened composite coordinate into source linear offset
 -- given axis dimensions and strides. When there is a single axis (the 99%
@@ -285,25 +298,27 @@ blisSimdMicroKernel ::
     CmdSIMDMem m e v a
   ) =>
   Proxy v ->
-  Int -> -- mr (compile-time unrolled rows, e.g. 4 or 6)
+  Int -> -- mr (compile-time unrolled rows, e.g. 4, 6, 8, 12)
+  Int -> -- nVecs (compile-time unrolled vector columns: nr = nVecs * v, 1..4)
   Int -> -- unrollK
   Int -> -- prefetchDist (elements ahead; 0 disables)
   e Int64 -> -- kc (actual K panel length)
   e Int64 -> -- actualM (<= mr)
-  e Int64 -> -- actualN (<= 2*v)
+  e Int64 -> -- actualN (<= nVecs*v)
   e (Ptr a) -> -- packA: layout [k * mr + r], contiguous
-  e (Ptr a) -> -- packB: layout [k * nr + c], contiguous (nr = 2*v)
+  e (Ptr a) -> -- packB: layout [k * nr + c], contiguous (nr = nVecs*v)
   e (Ptr a) -> -- cTilePtr: pointer to C[i0, j0]
   e Int64 -> -- ldc: row stride of C in elements
   Bool -> -- accumulate into existing C (True when pc > 0)
   Bool -> -- knownFullTile (True on interior tiles: eliminates branch & stack spill buf)
   m ()
-blisSimdMicroKernel pV mr _unrollK prefDist kc actualM actualN packA packB cTilePtr ldc accumC knownFullTile =
+blisSimdMicroKernel pV mr nVecsRaw _unrollK prefDist kc actualM actualN packA packB cTilePtr ldc accumC knownFullTile =
   withJanusType @a @e $
     withJanusType @Int64 @e $
       withJanusType @Bool @e $ do
         let vInt = fromIntegral (natVal pV) :: Int
-            nr = 2 * vInt
+            nVecs = max 1 (min 4 nVecsRaw)
+            nr = nVecs * vInt
             vE = fromIntegral vInt :: e Int64
             nrE = fromIntegral nr :: e Int64
             mrE = fromIntegral mr :: e Int64
@@ -316,51 +331,44 @@ blisSimdMicroKernel pV mr _unrollK prefDist kc actualM actualN packA packB cTile
           if knownFullTile
             then emitPrefetchC
             else whenM_ isFullTile emitPrefetchC
-        -- Allocate 2 * MR vector accumulator registers
+        -- Allocate nVecs * MR vector accumulator registers
         accRefs <-
           sequence
-            [ do
-                r0 <- newRef (vzero @e @v @a)
-                r1 <- newRef (vzero @e @v @a)
-                pure (r0, r1)
+            [ sequence [newRef (vzero @e @v @a) | _ <- [0 .. nVecs - 1]]
               | _ <- [0 .. mr - 1]
             ]
-        -- Clean 1-step K-loop (no manual K-unroll, no pragma unroll): keeps all
-        -- 2*MR vector accumulators permanently pinned in hardware YMM/ZMM registers
-        -- using pure vfmadd231ps/vfmadd231pd with ZERO vmovaps register copies!
-        -- Both packA and packB are strictly contiguous stride-1 panels, so the
-        -- hardware L1/L2 stream prefetcher handles them with zero load-port overhead.
+        -- Clean 1-step K-loop keeping all nVecs*MR vector accumulators pinned
+        -- in hardware YMM/ZMM registers using pure vfmadd231ps/vfmadd231pd.
         let stepK :: e Int64 -> m ()
             stepK k = do
               let aBase = k * mrE
                   bBase = k * nrE
-              b0 <- vloadAligned @m @e @v @a (ptrIndex packB bBase)
-              b1 <- vloadAligned @m @e @v @a (ptrIndex packB (bBase + vE))
-              forM_ (zip [0 :: Int ..] accRefs) $ \(rIdx, (r0, r1)) -> do
+              bVecs <-
+                sequence
+                  [ vloadAligned @m @e @v @a (ptrIndex packB (bBase + fromIntegral cIdx * vE))
+                    | cIdx <- [0 .. nVecs - 1]
+                  ]
+              forM_ (zip [0 :: Int ..] accRefs) $ \(rIdx, rowRefs) -> do
                 aScalar <- peekElemOff packA (aBase + fromIntegral rIdx)
                 let aVec = vsplat @e @v @a aScalar
-                c0 <- readRef r0
-                c1 <- readRef r1
-                writeRef r0 (vfma aVec b0 c0)
-                writeRef r1 (vfma aVec b1 c1)
+                forM_ (zip rowRefs bVecs) $ \(rRef, bV) -> do
+                  cV <- readRef rRef
+                  writeRef rRef (vfma aVec bV cV)
             kHint = LoopHint {lhUnroll = Nothing, lhIvdep = True, lhStep = 1}
         rangeHintM kHint 0 kc stepK
 
         -- Writeback: interior tiles skip the runtime check & stack buffer completely.
         let emitFullWriteback =
-              forM_ (zip [0 :: Int ..] accRefs) $ \(rIdx, (r0, r1)) -> do
+              forM_ (zip [0 :: Int ..] accRefs) $ \(rIdx, rowRefs) -> do
                 let rowPtr = ptrIndex cTilePtr (fromIntegral rIdx * ldc)
-                v0 <- readRef r0
-                v1 <- readRef r1
-                if accumC
-                  then do
-                    old0 <- vload @m @e @v @a rowPtr
-                    old1 <- vload @m @e @v @a (ptrIndex rowPtr vE)
-                    vstore @m @e @v @a rowPtr (vadd old0 v0)
-                    vstore @m @e @v @a (ptrIndex rowPtr vE) (vadd old1 v1)
-                  else do
-                    vstore @m @e @v @a rowPtr v0
-                    vstore @m @e @v @a (ptrIndex rowPtr vE) v1
+                forM_ (zip [0 :: Int ..] rowRefs) $ \(cIdx, rRef) -> do
+                  v <- readRef rRef
+                  let dstP = ptrIndex rowPtr (fromIntegral cIdx * vE)
+                  if accumC
+                    then do
+                      old <- vload @m @e @v @a dstP
+                      vstore @m @e @v @a dstP (vadd old v)
+                    else vstore @m @e @v @a dstP v
         if knownFullTile
           then emitFullWriteback
           else
@@ -370,12 +378,11 @@ blisSimdMicroKernel pV mr _unrollK prefDist kc actualM actualN packA packB cTile
               ( -- Stack-spill tiny MR x NR buffer to scatter boundary edge cleanly
                 withStackBytes (mr * nr * sizeOf (undefined :: a)) $ \tmpRaw -> do
                   let tmpP = fromVoidPtr (toVoidPtr tmpRaw) :: e (Ptr a)
-                  forM_ (zip [0 :: Int ..] accRefs) $ \(rIdx, (r0, r1)) -> do
+                  forM_ (zip [0 :: Int ..] accRefs) $ \(rIdx, rowRefs) -> do
                     let tRow = ptrIndex tmpP (fromIntegral rIdx * nrE)
-                    v0 <- readRef r0
-                    v1 <- readRef r1
-                    vstore @m @e @v @a tRow v0
-                    vstore @m @e @v @a (ptrIndex tRow vE) v1
+                    forM_ (zip [0 :: Int ..] rowRefs) $ \(cIdx, rRef) -> do
+                      v <- readRef rRef
+                      vstore @m @e @v @a (ptrIndex tRow (fromIntegral cIdx * vE)) v
                   rangeM 0 actualM $ \r ->
                     rangeM 0 actualN $ \c -> do
                       val <- peekElemOff tmpP (r * nrE + c)
@@ -494,6 +501,7 @@ packBPanelRangeSIMD ::
     CmdSIMDMem m e v a
   ) =>
   Proxy v ->
+  Int -> -- nVecs (nr = nVecs * v)
   e a -> -- zero element
   Bool -> -- bContigN (single K & N axes, stride N == 1)
   Int -> -- bStrideK (valid when bContigN)
@@ -508,12 +516,13 @@ packBPanelRangeSIMD ::
   (e Int64 -> e Int64 -> m (e a)) -> -- fallback readB(kGlobal, nGlobal)
   e (Ptr a) -> -- packB destination
   m ()
-packBPanelRangeSIMD pV zeroE bContigN bStrideK bBatchOff rP kc curNc p0 j0 npLo npHi readB packB =
+packBPanelRangeSIMD pV nVecsRaw zeroE bContigN bStrideK bBatchOff rP kc curNc p0 j0 npLo npHi readB packB =
   withJanusType @a @e $
     withJanusType @Int64 @e $
       withJanusType @Bool @e $ do
         let vInt = fromIntegral (natVal pV) :: Int
-            nr = 2 * vInt
+            nVecs = max 1 (min 4 nVecsRaw)
+            nr = nVecs * vInt
             vE = fromIntegral vInt :: e Int64
             nrE = fromIntegral nr :: e Int64
             bStrideKE = fromIntegral bStrideK :: e Int64
@@ -530,10 +539,10 @@ packBPanelRangeSIMD pV zeroE bContigN bStrideK bBatchOff rP kc curNc p0 j0 npLo 
                   rangeHintM hint 0 kc $ \k -> do
                     let srcP = ptrIndex rP (colBase + k * bStrideKE)
                         dstP = ptrIndex packB (panelBase + k * nrE)
-                    v0 <- vload @m @e @v @a srcP
-                    v1 <- vload @m @e @v @a (ptrIndex srcP vE)
-                    vstoreAligned @m @e @v @a dstP v0
-                    vstoreAligned @m @e @v @a (ptrIndex dstP vE) v1
+                    forM_ [0 .. nVecs - 1] $ \cIdx -> do
+                      let offE = fromIntegral cIdx * vE
+                      v <- vload @m @e @v @a (ptrIndex srcP offE)
+                      vstoreAligned @m @e @v @a (ptrIndex dstP offE) v
                 else
                   rangeHintM (LoopHint (Just 2) True 1) 0 kc $ \k -> do
                     let dstBase = panelBase + k * nrE
@@ -869,11 +878,11 @@ lowerBLISContractSIMDWithIO usePar parThresh numCores0 l2Bytes0 mSched pSR verts
           | canBlisComplexGemm ->
               let vw = maybe 8 cmsVecWidth mSched
                in if vw >= 16
-                    then runBLISComplexContract BLISFloat16 usePar parThresh numCores l2Bytes verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
+                    then runBLISComplexContract BLISFloat16 usePar parThresh numCores l2Bytes mSched verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
                     else
                       if vw >= 8
-                        then runBLISComplexContract BLISFloat8 usePar parThresh numCores l2Bytes verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
-                        else runBLISComplexContract BLISFloat4 usePar parThresh numCores l2Bytes verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
+                        then runBLISComplexContract BLISFloat8 usePar parThresh numCores l2Bytes mSched verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
+                        else runBLISComplexContract BLISFloat4 usePar parThresh numCores l2Bytes mSched verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
           | canBlisL12 && bDim == 1 && mDim == 1 && nDim == 1 && length (bsK meta) == 1 ->
               runBLISDotComplex @Float usePar parThresh numCores verts meta envArgs inA inB outC kDim lhsPtr rhsPtr outPtr
           | canBlisL12 && bDim == 1 && nDim == 1 && mDim >= 1 && length (bsM meta) <= 1 && length (bsK meta) == 1 ->
@@ -882,11 +891,11 @@ lowerBLISContractSIMDWithIO usePar parThresh numCores0 l2Bytes0 mSched pSR verts
           | canBlisComplexGemm ->
               let vw = maybe 4 cmsVecWidth mSched
                in if vw >= 8
-                    then runBLISComplexContract BLISDouble8 usePar parThresh numCores l2Bytes verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
+                    then runBLISComplexContract BLISDouble8 usePar parThresh numCores l2Bytes mSched verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
                     else
                       if vw >= 4
-                        then runBLISComplexContract BLISDouble4 usePar parThresh numCores l2Bytes verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
-                        else runBLISComplexContract BLISDouble2 usePar parThresh numCores l2Bytes verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
+                        then runBLISComplexContract BLISDouble4 usePar parThresh numCores l2Bytes mSched verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
+                        else runBLISComplexContract BLISDouble2 usePar parThresh numCores l2Bytes mSched verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
           | canBlisL12 && bDim == 1 && mDim == 1 && nDim == 1 && length (bsK meta) == 1 ->
               runBLISDotComplex @Double usePar parThresh numCores verts meta envArgs inA inB outC kDim lhsPtr rhsPtr outPtr
           | canBlisL12 && bDim == 1 && nDim == 1 && mDim >= 1 && length (bsM meta) <= 1 && length (bsK meta) == 1 ->
@@ -925,20 +934,22 @@ runBLISSIMD shape usePar parThresh numCores l2Bytes mSched verts meta envArgs0 i
   withJanusType @a @e $
     withJanusType @Int64 @e $ do
       let vInt = fromIntegral (natVal (Proxy @v)) :: Int
-          nr = 2 * vInt
           elemBytes = sizeOf (undefined :: a)
           isAvx512Shape = vInt * elemBytes >= 64
-          -- Select MR from Phase-3 schedule:
-          --   AVX-512 (32 ZMM regs): MR = 12, NR = 2*V (24 ZMM accumulators + 2 B + 2 A-bcast = 28/32)
-          --   AVX2    (16 YMM regs): MR = 6,  NR = 2*V (12 YMM accumulators + 2 B + 2 A-bcast = 16/16)
-          --   SSE2    (16 XMM regs): MR = 4,  NR = 2*V
+          maxVecRegs = if isAvx512Shape then 32 else 16
+          -- Select NR = nVecs * V from Phase-3 schedule (clamped to [1..4] and
+          -- defaulting to 1 when N <= V to avoid wasted SIMD lanes & edge spills).
+          nVecsRaw = case mSched >>= \cs -> case cmsRegTile cs of (_ : nrS : _) -> Just ((nrS + vInt - 1) `div` vInt); _ -> Nothing of
+            Just nv -> max 1 (min 4 nv)
+            Nothing -> if nDim <= vInt then 1 else 2
+          nVecs = max 1 (min 4 nVecsRaw)
+          nr = nVecs * vInt
+          -- Select MR from Phase-3 schedule, respecting exact register file budget
+          -- mr * nVecs + nVecs + 2 <= maxVecRegs:
+          maxSafeMr = max 1 ((maxVecRegs - nVecs - 2) `div` nVecs)
           mrSched = case mSched >>= safeHead . cmsRegTile of
-            Just r | isAvx512Shape && r >= 12 -> 12
-            Just r | isAvx512Shape && r >= 8 -> 8
-            Just r | r >= 6 -> 6
-            Just r | r >= 4 -> 4
-            Just r | r >= 2 -> 2
-            _ -> if isAvx512Shape then 12 else if vInt >= 8 then 6 else 4
+            Just r | r >= 1 -> min maxSafeMr r
+            _ -> min maxSafeMr (if isAvx512Shape then 12 else if vInt >= 8 then 6 else 4)
           mr = min mrSched (max 1 mDim)
           mcRaw = case mSched >>= safeHead . cmsTileL2 of
             Just x | x >= mr -> x
@@ -949,16 +960,17 @@ runBLISSIMD shape usePar parThresh numCores l2Bytes mSched verts meta envArgs0 i
           ncRaw = case mSched >>= safeHead . cmsTileL3 of
             Just x | x >= nr -> x
             _ -> 512
-          -- Cache-optimal L1/L2/L3 blocking calibrated to private L2 size:
-          --   KC <= 256 (<= 192 for AVX-512 f64) keeps MR*KC + KC*NR inside 48 KB L1d.
-          --   NC sized to <= L2/2 keeps BOTH packB and per-core packA hot inside each
-          --   core's private L2 cache, avoiding 4-core L3 bandwidth contention on 1024^3/2048^3+!
+          -- Cache-optimal L1/L2/L3 blocking honoring Phase-3 schedule (clamped to private L2 budget):
+          -- Round up to a multiple of nr/mr before clamping to nDim/mDim so non-multiple
+          -- dimensions (e.g. N=5 with NR=4) stay in a single macrokernel tile instead of
+          -- splitting into 4+1 and duplicating packA/packB work.
+          roundUpMult k x = ((x + k - 1) `div` k) * k
           kcCap = if isAvx512Shape && elemBytes >= 8 then 192 else 256
           kc = min kDim (max 8 (min kcCap kcRaw))
           maxNcL2 = max nr ((((l2Bytes `div` 2) `div` max 1 (kc * elemBytes)) `div` nr) * nr)
-          nc = min nDim (max nr (min maxNcL2 ((max ncRaw maxNcL2 `div` nr) * nr)))
+          nc = min nDim (max nr (min maxNcL2 (roundUpMult nr (max nr ncRaw))))
           mcMaxL2 = min 264 (max mr ((((l2Bytes `div` 4) `div` max 1 (kc * elemBytes)) `div` mr) * mr))
-          mc = min mDim (max mr (min mcMaxL2 ((max mcRaw mcMaxL2 `div` mr) * mr)))
+          mc = min mDim (max mr (min mcMaxL2 (roundUpMult mr (max mr mcRaw))))
           unrollK = case mSched >>= lookup 3 . cmsUnroll of
             Just u -> max 1 (min 4 u)
             Nothing -> 4
@@ -1077,6 +1089,7 @@ runBLISSIMD shape usePar parThresh numCores l2Bytes mSched verts meta envArgs0 i
                                      in readBLISInput inB wEnv wR off
                                in packBPanelRangeSIMD
                                     (Proxy @v)
+                                    nVecs
                                     0
                                     bContigN
                                     bStrideK
@@ -1198,6 +1211,7 @@ runBLISSIMD shape usePar parThresh numCores l2Bytes mSched verts meta envArgs0 i
                                         blisSimdMicroKernel
                                           (Proxy @v)
                                           mr
+                                          nVecs
                                           unrollK
                                           prefDist
                                           wCurKc
@@ -1219,6 +1233,7 @@ runBLISSIMD shape usePar parThresh numCores l2Bytes mSched verts meta envArgs0 i
                                         blisSimdMicroKernel
                                           (Proxy @v)
                                           mr
+                                          nVecs
                                           unrollK
                                           prefDist
                                           wCurKc
@@ -1244,6 +1259,7 @@ runBLISSIMD shape usePar parThresh numCores l2Bytes mSched verts meta envArgs0 i
                                         blisSimdMicroKernel
                                           (Proxy @v)
                                           mr
+                                          nVecs
                                           unrollK
                                           prefDist
                                           wCurKc
@@ -1299,6 +1315,7 @@ runBLISSIMD shape usePar parThresh numCores l2Bytes mSched verts meta envArgs0 i
                                       blisSimdMicroKernel
                                         (Proxy @v)
                                         mr
+                                        nVecs
                                         unrollK
                                         prefDist
                                         wCurKc
@@ -1318,6 +1335,7 @@ runBLISSIMD shape usePar parThresh numCores l2Bytes mSched verts meta envArgs0 i
                                       blisSimdMicroKernel
                                         (Proxy @v)
                                         mr
+                                        nVecs
                                         unrollK
                                         prefDist
                                         wCurKc
@@ -1342,6 +1360,7 @@ runBLISSIMD shape usePar parThresh numCores l2Bytes mSched verts meta envArgs0 i
                                       blisSimdMicroKernel
                                         (Proxy @v)
                                         mr
+                                        nVecs
                                         unrollK
                                         prefDist
                                         wCurKc
@@ -1494,7 +1513,7 @@ runBLISSIMD shape usePar parThresh numCores l2Bytes mSched verts meta envArgs0 i
                                       let ir = irIdx * mrE
                                           curMr = minI mrE (curMc - ir)
                                           aPanelPtr = ptrIndex packA (irIdx * mrE * curKc)
-                                      blisSimdMicroKernel (Proxy @v) mr unrollK prefDist curKc curMr curNr aPanelPtr bPanelPtr (ptrIndex cStage (ir * curNc + jr)) curNc accFlag False
+                                      blisSimdMicroKernel (Proxy @v) mr nVecs unrollK prefDist curKc curMr curNr aPanelPtr bPanelPtr (ptrIndex cStage (ir * curNc + jr)) curNc accFlag False
                             ifThenElseM_ (pcIdx `eq` 0) (emitMicro False) (emitMicro True)
                           rangeM 0 curMc $ \r ->
                             rangeM 0 curNc $ \c -> do
@@ -1704,56 +1723,114 @@ lowerBLISContractGenericWithIO usePar parThresh mSched pSR verts meta envArgs0 i
                     minI x y = ifThenElse (x `lt` y) x y
                     kHint = LoopHint {lhUnroll = if unrollK > 1 then Just unrollK else Nothing, lhIvdep = True, lhStep = 1}
                     zeroV = semiringZero pSR (Proxy @a)
-                if useTilePack
+                if mDim == 1 && nDim == 1
                   then
-                    withPanelBuffer @a (tileM * tileK) $ \pA ->
-                      withPanelBuffer @a (tileK * tileN) $ \pB ->
-                        withPanelBuffer @a (tileM * tileN) $ \cBuf ->
-                          rangeM jobLo jobHi $ \job -> do
-                            let bIdx = job `quotient` nME
-                                mTile = job `remainder` nME
-                                i0 = mTile * tME
-                                curM = minI tME (mE - i0)
-                                aBatch = linearizeComposite verts (bsBatch meta) lhsStrides bIdx
-                                bBatch = linearizeComposite verts (bsBatch meta) rhsStrides bIdx
-                                cBatch = linearizeComposite verts (bsBatch meta) outStrides bIdx
-                            rangeM 0 (fromIntegral nNTiles) $ \jn -> do
-                              let j0 = jn * tNE
-                                  curN = minI tNE (nE - j0)
-                              rangeM 0 (curM * curN) $ \idx ->
-                                pokeElemOff cBuf zeroV idx
-                              rangeM 0 (fromIntegral nKTiles) $ \pk -> do
-                                let p0 = pk * tKE
-                                    curK = minI tKE (kE - p0)
-                                -- Pack A[i0..i0+curM, p0..p0+curK] once into L1 pA
-                                rangeM 0 curM $ \r -> do
-                                  let aRow = aBatch + linearizeComposite verts (bsM meta) lhsStrides (i0 + r)
-                                  rangeM 0 curK $ \k -> do
-                                    va <- readBLISInput inA wEnv lP (aRow + linearizeComposite verts (bsK meta) lhsStrides (p0 + k))
-                                    pokeElemOff pA va (r * curK + k)
-                                -- Pack B[p0..p0+curK, j0..j0+curN] once into L1 pB
-                                rangeM 0 curK $ \k -> do
-                                  let bRow = bBatch + linearizeComposite verts (bsK meta) rhsStrides (p0 + k)
-                                  rangeM 0 curN $ \c -> do
-                                    vb <- readBLISInput inB wEnv rP (bRow + linearizeComposite verts (bsN meta) rhsStrides (j0 + c))
-                                    pokeElemOff pB vb (k * curN + c)
-                                -- Accumulate from L1-resident pA & pB into L1-resident cBuf
-                                rangeM 0 curM $ \r ->
-                                  rangeM 0 curN $ \c -> do
-                                    accRef <- newRef =<< peekElemOff cBuf (r * curN + c)
-                                    rangeHintM kHint 0 curK $ \k -> do
-                                      va <- peekElemOff pA (r * curK + k)
-                                      vb <- peekElemOff pB (k * curN + c)
-                                      cur <- readRef accRef
-                                      writeRef accRef (semiringFMA pSR cur va vb)
-                                    fin <- readRef accRef
-                                    pokeElemOff cBuf fin (r * curN + c)
-                              -- Drain final tile directly into outC / fused epilogue!
-                              rangeM 0 curM $ \r -> do
-                                let cRow = cBatch + linearizeComposite verts (bsM meta) outStrides (i0 + r)
-                                rangeM 0 curN $ \c -> do
-                                  val <- peekElemOff cBuf (r * curN + c)
-                                  writeBLISOutput outC wEnv oP val (cRow + linearizeComposite verts (bsN meta) outStrides (j0 + c))
+                    -- Dot-product fast path (M=1, N=1): zero reuse of A or B, so evaluate
+                    -- inputs directly into a scalar accumulator with zero panel buffers.
+                    rangeM jobLo jobHi $ \bIdx -> do
+                      let aBatch = linearizeComposite verts (bsBatch meta) lhsStrides bIdx
+                          bBatch = linearizeComposite verts (bsBatch meta) rhsStrides bIdx
+                          cBatch = linearizeComposite verts (bsBatch meta) outStrides bIdx
+                      accRef <- newRef zeroV
+                      rangeHintM kHint 0 kE $ \k -> do
+                        va <- readBLISInput inA wEnv lP (aBatch + linearizeComposite verts (bsK meta) lhsStrides k)
+                        vb <- readBLISInput inB wEnv rP (bBatch + linearizeComposite verts (bsK meta) rhsStrides k)
+                        cur <- readRef accRef
+                        writeRef accRef (semiringFMA pSR cur va vb)
+                      fin <- readRef accRef
+                      writeBLISOutput outC wEnv oP fin cBatch
+                  else
+                    if useTilePack
+                  then
+                    -- On the main OS thread (not doPar), allow up to 16 KiB stack panels to
+                    -- avoid per-iteration heap acquire/release inside iterative training loops.
+                    let panelStackLim = if doPar then 4096 else 16384
+                     in withPanelBufferWithLimit @a panelStackLim (tileM * tileK) $ \pA ->
+                          withPanelBufferWithLimit @a panelStackLim (tileK * tileN) $ \pB ->
+                            if nKTiles == 1
+                              then
+                                rangeM jobLo jobHi $ \job -> do
+                                  let bIdx = job `quotient` nME
+                                      mTile = job `remainder` nME
+                                      i0 = mTile * tME
+                                      curM = minI tME (mE - i0)
+                                      aBatch = linearizeComposite verts (bsBatch meta) lhsStrides bIdx
+                                      bBatch = linearizeComposite verts (bsBatch meta) rhsStrides bIdx
+                                      cBatch = linearizeComposite verts (bsBatch meta) outStrides bIdx
+                                  -- Pack A[i0..i0+curM, 0..kDim] once into L1 pA (unit-stride in k)
+                                  rangeM 0 curM $ \r -> do
+                                    let aRow = aBatch + linearizeComposite verts (bsM meta) lhsStrides (i0 + r)
+                                    rangeM 0 kE $ \k -> do
+                                      va <- readBLISInput inA wEnv lP (aRow + linearizeComposite verts (bsK meta) lhsStrides k)
+                                      pokeElemOff pA va (r * kE + k)
+                                  rangeM 0 (fromIntegral nNTiles) $ \jn -> do
+                                    let j0 = jn * tNE
+                                        curN = minI tNE (nE - j0)
+                                    -- Pack B transposed [curN, kDim] into L1 pB so inner k-loop is unit-stride in BOTH pA and pB!
+                                    rangeM 0 kE $ \k -> do
+                                      let bRow = bBatch + linearizeComposite verts (bsK meta) rhsStrides k
+                                      rangeM 0 curN $ \c -> do
+                                        vb <- readBLISInput inB wEnv rP (bRow + linearizeComposite verts (bsN meta) rhsStrides (j0 + c))
+                                        pokeElemOff pB vb (c * kE + k)
+                                    -- Accumulate directly from unit-stride L1 pA & pB and write straight to outC (zero cBuf!)
+                                    rangeM 0 curM $ \r -> do
+                                      let cRow = cBatch + linearizeComposite verts (bsM meta) outStrides (i0 + r)
+                                      rangeM 0 curN $ \c -> do
+                                        accRef <- newRef zeroV
+                                        rangeHintM kHint 0 kE $ \k -> do
+                                          va <- peekElemOff pA (r * kE + k)
+                                          vb <- peekElemOff pB (c * kE + k)
+                                          cur <- readRef accRef
+                                          writeRef accRef (semiringFMA pSR cur va vb)
+                                        fin <- readRef accRef
+                                        writeBLISOutput outC wEnv oP fin (cRow + linearizeComposite verts (bsN meta) outStrides (j0 + c))
+                              else
+                                withPanelBufferWithLimit @a panelStackLim (tileM * tileN) $ \cBuf ->
+                                  rangeM jobLo jobHi $ \job -> do
+                                    let bIdx = job `quotient` nME
+                                        mTile = job `remainder` nME
+                                        i0 = mTile * tME
+                                        curM = minI tME (mE - i0)
+                                        aBatch = linearizeComposite verts (bsBatch meta) lhsStrides bIdx
+                                        bBatch = linearizeComposite verts (bsBatch meta) rhsStrides bIdx
+                                        cBatch = linearizeComposite verts (bsBatch meta) outStrides bIdx
+                                    rangeM 0 (fromIntegral nNTiles) $ \jn -> do
+                                      let j0 = jn * tNE
+                                          curN = minI tNE (nE - j0)
+                                      rangeM 0 (curM * curN) $ \idx ->
+                                        pokeElemOff cBuf zeroV idx
+                                      rangeM 0 (fromIntegral nKTiles) $ \pk -> do
+                                        let p0 = pk * tKE
+                                            curK = minI tKE (kE - p0)
+                                        -- Pack A[i0..i0+curM, p0..p0+curK] once into L1 pA
+                                        rangeM 0 curM $ \r -> do
+                                          let aRow = aBatch + linearizeComposite verts (bsM meta) lhsStrides (i0 + r)
+                                          rangeM 0 curK $ \k -> do
+                                            va <- readBLISInput inA wEnv lP (aRow + linearizeComposite verts (bsK meta) lhsStrides (p0 + k))
+                                            pokeElemOff pA va (r * curK + k)
+                                        -- Pack B transposed [curN, curK] into L1 pB for unit-stride inner k-loop!
+                                        rangeM 0 curK $ \k -> do
+                                          let bRow = bBatch + linearizeComposite verts (bsK meta) rhsStrides (p0 + k)
+                                          rangeM 0 curN $ \c -> do
+                                            vb <- readBLISInput inB wEnv rP (bRow + linearizeComposite verts (bsN meta) rhsStrides (j0 + c))
+                                            pokeElemOff pB vb (c * curK + k)
+                                        -- Accumulate from unit-stride L1-resident pA & pB into L1-resident cBuf
+                                        rangeM 0 curM $ \r ->
+                                          rangeM 0 curN $ \c -> do
+                                            accRef <- newRef =<< peekElemOff cBuf (r * curN + c)
+                                            rangeHintM kHint 0 curK $ \k -> do
+                                              va <- peekElemOff pA (r * curK + k)
+                                              vb <- peekElemOff pB (c * curK + k)
+                                              cur <- readRef accRef
+                                              writeRef accRef (semiringFMA pSR cur va vb)
+                                            fin <- readRef accRef
+                                            pokeElemOff cBuf fin (r * curN + c)
+                                      -- Drain final tile directly into outC / fused epilogue!
+                                      rangeM 0 curM $ \r -> do
+                                        let cRow = cBatch + linearizeComposite verts (bsM meta) outStrides (i0 + r)
+                                        rangeM 0 curN $ \c -> do
+                                          val <- peekElemOff cBuf (r * curN + c)
+                                          writeBLISOutput outC wEnv oP val (cRow + linearizeComposite verts (bsN meta) outStrides (j0 + c))
                   else
                     rangeM jobLo jobHi $ \job -> do
                       let bIdx = job `quotient` nME
@@ -2886,6 +2963,7 @@ runBLISComplexContract ::
   Int ->
   Int ->
   Int ->
+  Maybe CPUMicroSchedule ->
   IM.IntMap Int ->
   BinaryStepMeta ->
   LocalArgs e envTs ->
@@ -2900,18 +2978,36 @@ runBLISComplexContract ::
   e (Ptr (Complex r)) ->
   e (Ptr (Complex r)) ->
   m ()
-runBLISComplexContract shape usePar parThresh numCores _l2Bytes verts meta envArgs0 inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr =
+runBLISComplexContract shape usePar parThresh numCores l2Bytes mSched verts meta envArgs0 inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr =
   withJanusType @r @e $
     withJanusType @(Complex r) @e $
       withJanusType @Int64 @e $ do
         let vInt = fromIntegral (natVal (Proxy @v)) :: Int
             nr = 2 * vInt
             elemBytes = sizeOf (undefined :: r)
+            cElemBytes = 2 * elemBytes
             isAvx512 = vInt * elemBytes >= 64
-            mr = min (if isAvx512 then 6 else if vInt >= 8 then 3 else 2) (max 1 mDim)
-            mc = min mDim (max mr ((64 `div` mr) * mr))
-            kc = min kDim 128
-            nc = min nDim (max nr ((128 `div` nr) * nr))
+            maxComplexMr = if isAvx512 then 6 else if vInt >= 8 then 3 else 2
+            headMaybe [] = Nothing
+            headMaybe (x : _) = Just x
+            mrSched = case mSched >>= headMaybe . cmsRegTile of
+              Just r | r >= 1 -> min maxComplexMr r
+              _ -> maxComplexMr
+            mr = min mrSched (max 1 mDim)
+            kcRaw = case mSched >>= headMaybe . cmsTileL1 of
+              Just x | x >= 8 -> x
+              _ -> 128
+            kc = min kDim (max 8 (min 192 kcRaw))
+            mcRaw = case mSched >>= headMaybe . cmsTileL2 of
+              Just x | x >= mr -> x
+              _ -> 64
+            mcMaxL2 = min 192 (max mr ((((l2Bytes `div` 4) `div` max 1 (kc * cElemBytes)) `div` mr) * mr))
+            mc = min mDim (max mr (min mcMaxL2 ((max mr mcRaw `div` mr) * mr)))
+            ncRaw = case mSched >>= headMaybe . cmsTileL3 of
+              Just x | x >= nr -> x
+              _ -> 128
+            ncMaxL2 = max nr ((((l2Bytes `div` 2) `div` max 1 (kc * cElemBytes)) `div` nr) * nr)
+            nc = min nDim (max nr (min ncMaxL2 ((max nr ncRaw `div` nr) * nr)))
             mcPad = ((mc + mr - 1) `div` mr) * mr
             ncPad = ((nc + nr - 1) `div` nr) * nr
             nMcTiles = (mDim + mc - 1) `div` mc
