@@ -33,6 +33,9 @@ module Janus.Tensor.AD.Forward
     diffDual,
     jvpDual1,
     jvpDual,
+    customPrimDualScalar,
+    customPrimDual2Scalar,
+    customPrimDual,
 
     -- * Staged Whole-Tensor IR Forward Mode (Pure `Tab` / `Expr` Functions)
     jvp,
@@ -77,17 +80,24 @@ import Janus.Tensor.AD.Algebra
 import Janus.Tensor.AD.Types
   ( ADScalar (..),
     CustomKernelADRule (..),
+    CustomNodeADAttr (..),
+    CustomNodeADCall (..),
     CustomScalarADRule (..),
     RawNodeDyn (..),
     SomeRawNodeAny (..),
     addRawExpr,
     binOpDeriv1Diff,
+    computeCustomADCallId,
+    customNodeADKey,
     kernelADRuleKey,
     maxVarInExpr,
     maxVarInNode,
+    mkCustomNodeADAttrs,
     mulRawExpr,
+    normalizeCustomADNode,
     rawExprToExpr,
     rawNodeToTab,
+    rebuildCustomAnnotatedOuts,
     scalarADRuleKey,
     scalarUnOp1,
     subRawExpr,
@@ -271,6 +281,60 @@ jvpDual f xs dxs =
   let res = f (Dual <$> xs <*> dxs)
    in (fmap dPrimal res, fmap dTangent res)
 
+-- | Custom forward-mode AD primitive over a container @f (Dual s a)@ returning
+-- a single scalar @Dual s a@, given primal @fwd@ and JVP @jvpFn(x, y, dx) -> dy@.
+customPrimDualScalar ::
+  (Functor f) =>
+  (f a -> a) ->
+  (f a -> a -> f a -> a) ->
+  f (Dual s a) ->
+  Dual s a
+customPrimDualScalar fwd jvpFn xs =
+  let px = fmap dPrimal xs
+      dx = fmap dTangent xs
+      y = fwd px
+   in Dual y (jvpFn px y dx)
+
+-- | Custom two-input forward-mode AD primitive returning a single scalar @Dual s a@.
+customPrimDual2Scalar ::
+  (Functor f, Functor g) =>
+  (f a -> g a -> a) ->
+  (f a -> g a -> a -> f a -> g a -> a) ->
+  f (Dual s a) ->
+  g (Dual s a) ->
+  Dual s a
+customPrimDual2Scalar fwd jvpFn xs ys =
+  let px = fmap dPrimal xs
+      py = fmap dPrimal ys
+      dx = fmap dTangent xs
+      dy = fmap dTangent ys
+      out = fwd px py
+   in Dual out (jvpFn px py out dx dy)
+
+-- | Custom multi-output forward-mode AD primitive mapping @f (Dual s a) -> g (Dual s a)@.
+customPrimDual ::
+  (Functor f, Traversable g) =>
+  (f a -> g a) ->
+  (f a -> g a -> f a -> g a) ->
+  f (Dual s a) ->
+  g (Dual s a)
+customPrimDual fwd jvpFn xs =
+  let px = fmap dPrimal xs
+      dx = fmap dTangent xs
+      py = fwd px
+      dy = jvpFn px py dx
+   in zipDualContainer py dy
+  where
+    zipDualContainer :: (Traversable g) => g a -> g a -> g (Dual s a)
+    zipDualContainer ps ts =
+      let tList = foldr (:) [] ts
+          step p = do
+            remTs <- gets id
+            case remTs of
+              (t : rest) -> modify' (const rest) >> pure (Dual p t)
+              [] -> error "customPrimDual: tangent output length mismatch"
+       in evalState (traverse step ps) tList
+
 --------------------------------------------------------------------------------
 -- 2. Staged Whole-Tensor IR Forward Mode (`jvpNode`)
 --------------------------------------------------------------------------------
@@ -291,7 +355,8 @@ data FwdEnv = FwdEnv
 data FwdState = FwdState
   { fsNextVar :: !Int,
     fsDualNodes :: !(Map.Map Digest SomeDualNodeAny),
-    fsKernelJVP :: !(Map.Map Digest [SomeRawNodeAny])
+    fsKernelJVP :: !(Map.Map Digest [SomeRawNodeAny]),
+    fsCustomJVP :: !(Map.Map Digest [SomeRawNodeAny])
   }
 
 type FwdM = State FwdState
@@ -312,10 +377,16 @@ jvpNode ::
   RawNode i a ->
   (RawNode i a, RawNode i a)
 jvpNode tangents root0 =
-  let root = cseRawNode root0
+  let root = normalizeCustomADNode cseRawNode (cseRawNode root0)
       tangAny = Map.map (\(RawNodeDyn sh n) -> SomeRawNodeAny sh n) tangents
       initEnv = FwdEnv {feInputTangents = tangAny, feScalarTangents = IM.empty, feSTOffset = 0}
-      initSt = FwdState {fsNextVar = 1 + maxVarInRawNode root, fsDualNodes = Map.empty, fsKernelJVP = Map.empty}
+      initSt =
+        FwdState
+          { fsNextVar = 1 + maxVarInRawNode root,
+            fsDualNodes = Map.empty,
+            fsKernelJVP = Map.empty,
+            fsCustomJVP = Map.empty
+          }
       (pOut, dOut) = evalState (jvpNodeM initEnv root) initSt
    in (pOut, cseRawNode dOut)
 
@@ -447,9 +518,35 @@ jvpNodeM env0 node = do
                   )
           Nothing ->
             error ("jvpNode: KernelPrimSpec " <> Text.unpack (kpName spec) <> " has no ad_kernel_rule in PrimAttrMap")
-      NAnnotate _ attrs inner -> do
-        (pInner, dInner) <- jvpNodeM env inner
-        pure (mkAnnotateNode attrs pInner, dInner)
+      n@(NAnnotate _ attrs inner) ->
+        case lookupPrimAttr customNodeADKey attrs of
+          Just (CustomNodeADAttr call outIdx)
+            | Just jvpFn <- cnacJVP call -> do
+                let cDig = cnacId call
+                    outSh = rawNodeShape n
+                mOuts <- gets (Map.lookup cDig . fsCustomJVP)
+                dOuts <- case mOuts of
+                  Just outs -> pure outs
+                  Nothing -> do
+                    (pBoxes, dBoxes) <- jvpSomeRawListM env (cnacInputs call)
+                    let pOuts = rebuildCustomAnnotatedOuts call
+                        outs = jvpFn pBoxes pOuts dBoxes
+                    modify' (\st -> st {fsCustomJVP = Map.insert cDig outs (fsCustomJVP st)})
+                    pure outs
+                case drop outIdx dOuts of
+                  (SomeRawNodeAny sh' (dN :: RawNode i' b') : _)
+                    | Just Refl <- eqT @a @b', Just Refl <- eqSIx outSh sh' -> pure (n, dN)
+                  _ ->
+                    error
+                      ( "jvpNode: CustomNodeADCall "
+                          <> Text.unpack (cnacName call)
+                          <> " output #"
+                          <> show outIdx
+                          <> " shape/scalar mismatch"
+                      )
+          _ -> do
+            (pInner, dInner) <- jvpNodeM env inner
+            pure (mkAnnotateNode attrs pInner, dInner)
 
 mkReadRef :: (TensorScalar a) => Int -> RawExpr a
 mkReadRef = mkReadSTRef
@@ -462,6 +559,16 @@ jvpHNodeArgsM _ HNNil = pure ([], [])
 jvpHNodeArgsM env (HNCons n rest) = do
   (pN, dN) <- jvpNodeM env n
   (pR, dR) <- jvpHNodeArgsM env rest
+  pure (SomeRawNodeAny (rawNodeShape pN) pN : pR, SomeRawNodeAny (rawNodeShape dN) dN : dR)
+
+jvpSomeRawListM ::
+  FwdEnv ->
+  [SomeRawNodeAny] ->
+  FwdM ([SomeRawNodeAny], [SomeRawNodeAny])
+jvpSomeRawListM _ [] = pure ([], [])
+jvpSomeRawListM env (SomeRawNodeAny _ n : rest) = do
+  (pN, dN) <- jvpNodeM env n
+  (pR, dR) <- jvpSomeRawListM env rest
   pure (SomeRawNodeAny (rawNodeShape pN) pN : pR, SomeRawNodeAny (rawNodeShape dN) dN : dR)
 
 -- | Dualize a 'NRunAccum' ('AccumM') block over any differentiable 'TensorCommMonoid'.
@@ -925,7 +1032,17 @@ substInputNode repls rootNode
       NKernelPrim _ call idx -> do
         args' <- goHNodes (kcArgs call)
         pure (mkKernelPrimOut (mkKernelCall (kcSpec call) args') idx)
-      NAnnotate _ attrs inner -> mkAnnotateNode attrs <$> goN inner
+      NAnnotate _ attrs inner -> do
+        inner' <- goN inner
+        case lookupPrimAttr customNodeADKey attrs of
+          Nothing -> pure (mkAnnotateNode attrs inner')
+          Just (CustomNodeADAttr call outIdx) -> do
+            ins' <- mapM (\(SomeRawNodeAny _ n) -> (\n' -> SomeRawNodeAny (rawNodeShape n') n') <$> goN n) (cnacInputs call)
+            outs' <- mapM (\(SomeRawNodeAny _ n) -> (\n' -> SomeRawNodeAny (rawNodeShape n') n') <$> goN n) (cnacOutputs call)
+            let newId = computeCustomADCallId (cnacName call) ins' (length outs')
+                call' = call {cnacId = newId, cnacInputs = ins', cnacOutputs = outs'}
+                attrs' = mkCustomNodeADAttrs call' outIdx attrs
+            pure (mkAnnotateNode attrs' inner')
 
     goHNodes :: HNodeArgs specs -> State (Map.Map Digest SubstNodeBox) (HNodeArgs specs)
     goHNodes HNNil = pure HNNil
@@ -1032,7 +1149,12 @@ collectInputNamesNode root =
             NAssocScan _ _ _ xs -> goN xs
             NContract _ _ spec -> mapM_ (\(ContractOperand n _) -> goN n) (csOperands spec)
             NKernelPrim _ call _ -> goHNodes (kcArgs call)
-            NAnnotate _ _ inner -> goN inner
+            NAnnotate _ attrs inner -> do
+              goN inner
+              case lookupPrimAttr customNodeADKey attrs of
+                Just (CustomNodeADAttr call _) ->
+                  mapM_ (\(SomeRawNodeAny _ n) -> goN n) (cnacInputs call)
+                Nothing -> pure ()
 
     goHNodes :: HNodeArgs specs -> State (Set.Set Digest, Set.Set Text.Text) ()
     goHNodes HNNil = pure ()

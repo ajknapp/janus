@@ -72,19 +72,26 @@ module Janus.Tensor.AD.Reverse
     revConst,
     gradRev,
     gradRev1,
+    gradRevWithStats,
     vjpRev,
+    customPrimRevScalar,
+    customPrimRev2Scalar,
+    customPrimRev,
 
     -- * Low-Level IR Reverse Transformation
     vjpNodeWith,
+    topoNodeCount,
   )
 where
 
 import Control.Monad (forM_, when)
 import Control.Monad.ST (ST, runST)
-import Control.Monad.State.Strict (State, execState, gets, modify', runState)
+import Control.Monad.State.Strict (State, evalStateT, execState, get, gets, modify', put, runState)
 import Control.Monad.Trans.Class (MonadTrans (..))
 import Control.Monad.Trans.Cont (ContT (..), evalContT)
 import Data.Complex (Complex)
+import Data.Foldable (toList, traverse_)
+import Data.Functor.Product (Product (..))
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Int (Int64)
 import qualified Data.IntMap.Strict as IM
@@ -122,6 +129,8 @@ import Janus.Tensor.AD.Types
     ADScalar (..),
     CheckpointAttr (..),
     CustomKernelADRule (..),
+    CustomNodeADAttr (..),
+    CustomNodeADCall (..),
     CustomScalarADRule (..),
     RawNodeDyn (..),
     SomeRawNodeAny (..),
@@ -131,6 +140,8 @@ import Janus.Tensor.AD.Types
     binOpDeriv1Diff,
     checkpointAttrKey,
     conjRawExpr,
+    customNodeADKey,
+    customNodeAllOutDigests,
     defaultADConfig,
     isZeroRawExpr,
     isZeroRawNode,
@@ -139,8 +150,10 @@ import Janus.Tensor.AD.Types
     maxVarInIx,
     maxVarInNode,
     mulRawExpr,
+    normalizeCustomADNode,
     rawExprToExpr,
     rawNodeToTab,
+    rebuildCustomAnnotatedOuts,
     scalarADRuleKey,
     scalarUnOp1,
     subRawExpr,
@@ -324,12 +337,18 @@ collectTopoNodes root =
       seen <- gets (Set.member d . fst)
       when (not seen) $ do
         modify' (\(s, acc) -> (Set.insert d s, acc))
-        case isCheckpointNode n of
-          Just CheckpointRegion ->
-            case n of
-              NAnnotate _ _ inner -> mapM_ (\(SomeTopoNodeAny _ dep) -> visitNode dep) (collectBoundaryDeps inner)
-              _ -> pure ()
-          _ -> visitChildren n
+        case n of
+          NAnnotate _ attrs _
+            | Just (CustomNodeADAttr call _) <- lookupPrimAttr customNodeADKey attrs,
+              Just _ <- cnacVJP call ->
+                mapM_ (\(SomeRawNodeAny _ dep) -> visitNode dep) (cnacInputs call)
+          _ ->
+            case isCheckpointNode n of
+              Just CheckpointRegion ->
+                case n of
+                  NAnnotate _ _ inner -> mapM_ (\(SomeTopoNodeAny _ dep) -> visitNode dep) (collectBoundaryDeps inner)
+                  _ -> pure ()
+              _ -> visitChildren n
         modify' (\(s, acc) -> (s, SomeTopoNodeAny (rawNodeShape n) n : acc))
 
     visitChildren :: forall j b. (TensorScalar b) => RawNode j b -> State (Set.Set Digest, [SomeTopoNodeAny]) ()
@@ -415,10 +434,17 @@ collectBoundaryDeps ::
 collectBoundaryDeps root =
   [ tn | tn@(SomeTopoNodeAny _ (NInput {})) <- collectTopoNodes root ]
 
+-- | Count the number of IR nodes placed on the reverse-mode AD tape
+-- ('collectTopoNodes') for a given 'RawNode' after CSE + custom AD
+-- normalization (useful for verifying O(1) atomic custom AD boundaries).
+topoNodeCount :: (TensorScalar a) => RawNode i a -> Int
+topoNodeCount root0 =
+  length (collectTopoNodes (normalizeCustomADNode cseRawNode (cseRawNode root0)))
+
 -- | Core pure-'ST' reverse-mode AD over a 'RawNode' DAG using Wang et al.'s
 -- 'shiftRev' / 'resetRev' delimited continuation callbacks. Supports mixed
 -- real\/complex subgraphs (Wirtinger convention) and multi-output 'NKernelPrim'
--- calls (firing 'ckadVJP' once after all output cotangents accumulate).
+-- / 'CustomNodeADCall' calls (firing VJP once after all output cotangents accumulate).
 -- Returns @(primalRoot, Map inputName cotangentNode)@.
 vjpNodeWith ::
   forall i a.
@@ -432,7 +458,7 @@ vjpNodeWith cfg root0 cotRoot =
       grads = Map.map (\(RawNodeDyn sh g) -> RawNodeDyn sh (cseRawNode g)) (runST (runRevST topo))
    in (root, grads)
   where
-    root = cseRawNode root0
+    root = normalizeCustomADNode cseRawNode (cseRawNode root0)
     runRevST :: forall s. [SomeTopoNodeAny] -> ST s (Map.Map Text.Text (RawNodeDyn a))
     runRevST topo = do
       -- Allocate one STRef adjoint accumulator per node in topological order
@@ -454,6 +480,20 @@ vjpNodeWith cfg root0 cotRoot =
                   case n of
                     NKernelPrim _ call _ ->
                       Map.insertWith min (kcDigest call) idx acc
+                    _ -> acc
+              )
+              Map.empty
+              (zip [0 :: Int ..] topo)
+
+          earliestCustomIdx :: Map.Map Digest Int
+          earliestCustomIdx =
+            foldl'
+              ( \acc (idx, SomeTopoNodeAny _ n) ->
+                  case n of
+                    NAnnotate _ attrs _
+                      | Just (CustomNodeADAttr call _) <- lookupPrimAttr customNodeADKey attrs,
+                        Just _ <- cnacVJP call ->
+                          Map.insertWith min (cnacId call) idx acc
                     _ -> acc
               )
               Map.empty
@@ -508,6 +548,26 @@ vjpNodeWith cfg root0 cotRoot =
             (anyRest, restCots) <- readKernelOutCots rest []
             pure (anyRest, SomeRawNodeAny sh (zeroRawNode sh :: RawNode osh ob) : restCots)
 
+          readCustomOutCots ::
+            [SomeRawNodeAny] ->
+            [Digest] ->
+            ST s (Bool, [SomeRawNodeAny])
+          readCustomOutCots [] _ = pure (False, [])
+          readCustomOutCots (SomeRawNodeAny (sh :: SIx osh) (_ :: RawNode osh ob) : rest) ds = do
+            let (mDig, restDs) = case ds of
+                  (d : ds') -> (Just d, ds')
+                  [] -> (Nothing, [])
+            (anyRest, restCots) <- readCustomOutCots rest restDs
+            mFound <- case mDig >>= (`Map.lookup` adjMap) of
+              Just (SomeAdjRefAny sh' (r :: STRef s (Maybe (RawNode osh' ob'))))
+                | Just Refl <- eqT @ob @ob', Just Refl <- eqSIx sh sh' -> do
+                    mv <- readSTRef r
+                    pure (fmap (SomeRawNodeAny sh') mv)
+              _ -> pure Nothing
+            case mFound of
+              Just box -> pure (True, box : restCots)
+              Nothing -> pure (anyRest, SomeRawNodeAny sh (zeroRawNode sh :: RawNode osh ob) : restCots)
+
           -- Wang et al. (1803.10228) shift/reset walk over topological order:
           -- pushing each node's pullback as a delimited continuation callback!
           walk [] = liftSTRev (addAdj root cotRoot)
@@ -527,6 +587,16 @@ vjpNodeWith cfg root0 cotRoot =
                           addHNodeAny addAdj (kcArgs call) barBoxes
                         Nothing ->
                           error ("vjpNode: KernelPrimSpec " <> Text.unpack (kpName spec) <> " has no ad_kernel_rule in PrimAttrMap")
+                NAnnotate _ attrs _
+                  | Just (CustomNodeADAttr call _) <- lookupPrimAttr customNodeADKey attrs,
+                    Just vjpFn <- cnacVJP call ->
+                      when (Map.lookup (cnacId call) earliestCustomIdx == Just idx) $ do
+                        let pOuts = rebuildCustomAnnotatedOuts call
+                            outDigs = customNodeAllOutDigests call
+                        (hasAny, outCots) <- readCustomOutCots pOuts outDigs
+                        when hasAny $ do
+                          let barBoxes = vjpFn (cnacInputs call) pOuts outCots
+                          addSomeRawList addAdj (cnacInputs call) barBoxes
                 _ ->
                   withDiffScalar @b (pure ()) $ do
                     mCot <- readAdj n
@@ -631,6 +701,19 @@ addHNodeAny addAdj (HNCons (n :: RawNode j a) rest) (SomeRawNodeAny _ (bN :: Raw
     (Just Refl, Just Refl) -> addAdj n bN
     _ -> pure ()
   addHNodeAny addAdj rest bs
+
+addSomeRawList ::
+  (forall j b. (TensorScalar b) => RawNode j b -> RawNode j b -> ST s ()) ->
+  [SomeRawNodeAny] ->
+  [SomeRawNodeAny] ->
+  ST s ()
+addSomeRawList _ [] _ = pure ()
+addSomeRawList _ _ [] = pure ()
+addSomeRawList addAdj (SomeRawNodeAny _ (n :: RawNode j a) : ns) (SomeRawNodeAny _ (bN :: RawNode j' b) : bs) = do
+  case (eqT @a @b, eqSIx (rawNodeShape n) (rawNodeShape bN)) of
+    (Just Refl, Just Refl) -> addAdj n bN
+    _ -> pure ()
+  addSomeRawList addAdj ns bs
 
 --------------------------------------------------------------------------------
 -- 2A. Reindex Pullbacks (`IxIso`, `IxPrism`, `IxAffine`)
@@ -2380,3 +2463,139 @@ vjpRev f xs cots =
     sequence_ cbs
     grads <- traverse (readIORef . snd) inVars
     pure (fmap revPrimalVal outs, grads)
+
+-- | Gradient plus diagnostic statistics @(primalValue, gradient, tapeEntries)@
+-- for a polymorphic 'Rev' function, reporting the exact number of callbacks
+-- recorded on 'RevTape' during the forward pass.
+{-# NOINLINE gradRevWithStats #-}
+gradRevWithStats :: (Traversable f, Num a) => (forall s. f (Rev s a) -> Rev s a) -> f a -> (a, f a, Int)
+gradRevWithStats f xs =
+  unsafePerformIO $ do
+    cbsRef <- newIORef []
+    let tape = RevTape cbsRef
+    inVars <-
+      traverse
+        ( \x -> do
+            r <- newIORef 0
+            pure (RevVar x r tape, r)
+        )
+        xs
+    let !out = f (fmap fst inVars)
+    cbs <- readIORef cbsRef
+    let !tapeLen = length cbs
+    case out of
+      RevConst v -> pure (v, fmap (const 0) xs, tapeLen)
+      RevVar v outRef _ -> do
+        writeIORef outRef 1
+        sequence_ cbs
+        grads <- traverse (readIORef . snd) inVars
+        pure (v, grads, tapeLen)
+
+-- | Strictly force every element of a 'Foldable' container of 'Rev' values to
+-- WHNF (preserving topological callback order under Haskell laziness) and
+-- return the shared 'RevTape' if at least one element is an active 'RevVar'.
+forceRevTape :: (Foldable f) => f (Rev s a) -> Maybe (RevTape s a)
+forceRevTape = foldl' step Nothing
+  where
+    step !acc r = case r of
+      RevConst _ -> acc
+      RevVar _ _ t -> case acc of
+        Nothing -> Just t
+        Just _ -> acc
+
+accumulateRevCots :: (Traversable f, Num a) => f (Rev s a) -> f a -> IO ()
+accumulateRevCots xs cots =
+  evalStateT (traverse_ step xs) (toList cots)
+  where
+    step (RevConst _) = do
+      cs <- get
+      case cs of
+        (_ : rest) -> put rest
+        [] -> pure ()
+    step (RevVar _ ref _) = do
+      cs <- get
+      case cs of
+        (c : rest) -> do
+          put rest
+          lift (modifyIORef' ref (+ c))
+        [] -> pure ()
+
+-- | Define a custom scalar-output reverse-mode AD primitive on 'Rev s a':
+--
+-- * Evaluates @fwd :: f a -> a@ on plain primals (recording ZERO intermediate
+--   operations on 'RevTape').
+-- * Stores ONLY ONE scalar ('RevVar') and ONE pullback callback on 'RevTape'.
+-- * During backpropagation, invokes @bwd :: f a -> a -> a -> f a@ with
+--   @(primalInputs, primalOutput, outCotangent)@ and accumulates the resulting
+--   cotangents into all active input 'RevVar's.
+-- * Composes freely with nested 'Dual' and 'Rev' because @a@ is polymorphic.
+{-# NOINLINE customPrimRevScalar #-}
+customPrimRevScalar ::
+  (Traversable f, Num a) =>
+  (f a -> a) ->
+  (f a -> a -> a -> f a) ->
+  f (Rev s a) ->
+  Rev s a
+customPrimRevScalar fwd bwd xs =
+  case forceRevTape xs of
+    Nothing -> RevConst (fwd (fmap revPrimalVal xs))
+    Just tape@(RevTape cbsRef) ->
+      let !primals = fmap revPrimalVal xs
+          !outVal = fwd primals
+       in unsafePerformIO $ do
+            outRef <- newIORef 0
+            modifyIORef' cbsRef $ (:) $ do
+              dz <- readIORef outRef
+              let !inCots = bwd primals outVal dz
+              accumulateRevCots xs inCots
+            pure (RevVar outVal outRef tape)
+
+-- | Two-container scalar-output reverse-mode AD primitive on 'Rev s a'
+-- (e.g., matrix @A@ and vector @x@ for @x^T A^{-1} x@), recording strictly ONE
+-- scalar and ONE callback on 'RevTape'.
+{-# NOINLINE customPrimRev2Scalar #-}
+customPrimRev2Scalar ::
+  (Traversable f, Traversable g, Num a) =>
+  (f a -> g a -> a) ->
+  (f a -> g a -> a -> a -> (f a, g a)) ->
+  f (Rev s a) ->
+  g (Rev s a) ->
+  Rev s a
+customPrimRev2Scalar fwd bwd xs ys =
+  customPrimRevScalar
+    (\(Pair px py) -> fwd px py)
+    ( \(Pair px py) outVal dz ->
+        let (bx, by) = bwd px py outVal dz
+         in Pair bx by
+    )
+    (Pair xs ys)
+
+-- | Multi-output custom reverse-mode AD primitive mapping @f (Rev s a) -> g (Rev s a)@.
+-- Allocates one adjoint scalar per output element and pushes ONE collective
+-- pullback callback onto 'RevTape'.
+{-# NOINLINE customPrimRev #-}
+customPrimRev ::
+  (Traversable f, Traversable g, Num a) =>
+  (f a -> g a) ->
+  (f a -> g a -> g a -> f a) ->
+  f (Rev s a) ->
+  g (Rev s a)
+customPrimRev fwd bwd xs =
+  case forceRevTape xs of
+    Nothing -> fmap RevConst (fwd (fmap revPrimalVal xs))
+    Just tape@(RevTape cbsRef) ->
+      let !primals = fmap revPrimalVal xs
+          !outVals = fwd primals
+       in unsafePerformIO $ do
+            outPairs <-
+              traverse
+                ( \v -> do
+                    r <- newIORef 0
+                    pure (RevVar v r tape, r)
+                )
+                outVals
+            modifyIORef' cbsRef $ (:) $ do
+              outCots <- traverse (readIORef . snd) outPairs
+              let !inCots = bwd primals outVals outCots
+              accumulateRevCots xs inCots
+            pure (fmap fst outPairs)

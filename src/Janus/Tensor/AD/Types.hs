@@ -48,11 +48,22 @@ module Janus.Tensor.AD.Types
     CustomScalarDOFRule (..),
     CustomScalarADRule (..),
     CustomKernelADRule (..),
+    CustomKernelDOFRule (..),
+    CustomNodeADCall (..),
+    CustomNodeADAttr (..),
     checkpointAttrKey,
     scalarADRuleKey,
     kernelADRuleKey,
+    kernelDOFRuleKey,
+    customNodeADKey,
     attachScalarADRule,
     attachKernelADRule,
+    attachKernelDOFRule,
+    computeCustomADCallId,
+    mkCustomNodeADAttrs,
+    rebuildCustomAnnotatedOuts,
+    customNodeAllOutDigests,
+    normalizeCustomADNode,
 
     -- * Typed Singleton & IR Helpers
     SomeRawNodeBox (..),
@@ -85,11 +96,15 @@ module Janus.Tensor.AD.Types
   )
 where
 
-import Control.Monad.State.Strict (State, execState, gets, modify')
+import Control.Monad.State.Strict (State, evalState, execState, gets, modify')
+import qualified Data.ByteString.Char8 as BS8
 import Data.Complex (Complex)
 import Data.Functor.Identity (Identity (..))
 import Data.Int (Int32, Int64)
+import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
+import qualified Data.Text as Text
+import qualified Data.Text.Encoding as Text
 import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (eqT)
 import Data.Word (Word32, Word64)
@@ -118,10 +133,14 @@ import Janus.Tensor.DSL
 import Janus.Tensor.IR
   ( AccumProgram (..),
     AccumStmt (..),
+    ContractOperand (..),
+    ContractSpec (..),
     Digest,
     Expr (..),
     HExprArgs (..),
+    HNodeArgs (..),
     IxExpr (..),
+    KernelCall (..),
     RawExpr (..),
     RawNode (..),
     STProgram (..),
@@ -134,20 +153,51 @@ import Janus.Tensor.IR
     liftRawExpr,
     liftRawNode,
     materialize,
+    mkAnnotateExpr,
+    mkAnnotateNode,
+    mkAssocScan,
     mkBinOp,
+    mkCast,
+    mkCmp,
+    mkContract,
     mkFor,
+    mkGuardedAffine,
+    mkIRDigest,
+    mkIf,
+    mkImagPart,
     mkIndex,
+    mkKernelCall,
+    mkKernelPrimOut,
+    mkLet,
     mkLit,
+    mkMkComplex,
+    mkOrd,
+    mkReadMTab,
+    mkRealPart,
+    mkReduce,
+    mkReindex,
+    mkRunAccum,
+    mkRunST,
+    mkRunSTScalar,
+    mkScalarPrim,
+    mkScan,
+    mkScatter,
+    mkSelect,
     mkUnOp,
     rawExprDigest,
+    rawNodeDigest,
     rawNodeShape,
   )
-import Janus.Tensor.Index (IxSet (..), SIx (..))
+import Janus.Tensor.Index (IxSet (..), SIx (..), eqSIx)
 import Janus.Tensor.Types
   ( PrimAttrKey,
+    PrimAttrMap,
     PrimAttrOf,
+    emptyPrimAttrs,
     insertPrimAttr,
+    lookupPrimAttr,
     primAttrKey,
+    primTagAttrKey,
   )
 
 --------------------------------------------------------------------------------
@@ -736,6 +786,207 @@ attachKernelADRule :: CustomKernelADRule -> KernelPrimSpec inSpecs outSpecs -> K
 attachKernelADRule rule spec =
   spec {kpAttrs = insertPrimAttr kernelADRuleKey rule (kpAttrs spec)}
 
+-- | Optional second-order Forward-Laplacian / DOF rule for a 'KernelPrimSpec'
+-- or pure-DSL 'CustomNodeADCall', attached to a kernel via
+-- 'PrimAttrOf' @"ad_kernel_dof_rule"@.
+newtype CustomKernelDOFRule = CustomKernelDOFRule
+  { runCustomKernelDOF ::
+      forall r a.
+      (IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
+      Tab r (Expr a) -> -- ^ Diagonal metric @D :: Tab r (Expr a)@
+      [SomeRawNodeAny] -> -- ^ Primal input nodes
+      [SomeRawNodeAny] -> -- ^ Input first-order gradients (shape @r × inShape@)
+      [SomeRawNodeAny] -> -- ^ Input second-order Laplacians (shape @inShape@)
+      ([SomeRawNodeAny], [SomeRawNodeAny]) -- ^ @(output gradients, output Laplacians)@
+  }
+
+type instance PrimAttrOf "ad_kernel_dof_rule" = CustomKernelDOFRule
+
+kernelDOFRuleKey :: PrimAttrKey CustomKernelDOFRule
+kernelDOFRuleKey = primAttrKey @"ad_kernel_dof_rule"
+
+attachKernelDOFRule :: CustomKernelDOFRule -> KernelPrimSpec inSpecs outSpecs -> KernelPrimSpec inSpecs outSpecs
+attachKernelDOFRule rule spec =
+  spec {kpAttrs = insertPrimAttr kernelDOFRuleKey rule (kpAttrs spec)}
+
+-- | Shared single- or multi-output pure-DSL custom AD primitive invocation
+-- attached to 'NAnnotate' via 'PrimAttrOf' @"ad_custom_node_rule"@.
+--
+-- During compilation, 'NAnnotate' is a zero-copy alias to its wrapped primal
+-- node; during AD, the engine treats the call atomically over 'cnacInputs'
+-- without traversing into the wrapped primal subgraph.
+data CustomNodeADCall = CustomNodeADCall
+  { cnacId :: !Digest,
+    cnacName :: !Text.Text,
+    cnacInputs :: ![SomeRawNodeAny],
+    -- | Unwrapped primal output nodes (acyclic; annotated outputs are rebuilt on
+    -- demand via 'rebuildCustomAnnotatedOuts').
+    cnacOutputs :: ![SomeRawNodeAny],
+    -- | Optional forward-mode JVP: @(primalIns, primalOuts, tangentIns) -> tangentOuts@.
+    cnacJVP :: !(Maybe ([SomeRawNodeAny] -> [SomeRawNodeAny] -> [SomeRawNodeAny] -> [SomeRawNodeAny])),
+    -- | Optional reverse-mode VJP: @(primalIns, primalOuts, outCotangents) -> inCotangents@.
+    cnacVJP :: !(Maybe ([SomeRawNodeAny] -> [SomeRawNodeAny] -> [SomeRawNodeAny] -> [SomeRawNodeAny])),
+    -- | Optional second-order DOF rule.
+    cnacDOF :: !(Maybe CustomKernelDOFRule)
+  }
+
+data CustomNodeADAttr = CustomNodeADAttr
+  { cnaCall :: !CustomNodeADCall,
+    cnaOutIdx :: !Int
+  }
+
+type instance PrimAttrOf "ad_custom_node_rule" = CustomNodeADAttr
+
+customNodeADKey :: PrimAttrKey CustomNodeADAttr
+customNodeADKey = primAttrKey @"ad_custom_node_rule"
+
+-- | Deterministic Merkle SHA-256 identity for a 'CustomNodeADCall'.
+computeCustomADCallId :: Text.Text -> [SomeRawNodeAny] -> Int -> Digest
+computeCustomADCallId nm ins numOuts =
+  mkIRDigest
+    "CustomADCall"
+    [Text.encodeUtf8 nm, BS8.pack (show numOuts)]
+    [rawNodeDigest n | SomeRawNodeAny _ n <- ins]
+
+-- | Build the 'PrimAttrMap' for output @outIdx@ of a 'CustomNodeADCall',
+-- including a unique 'primTagAttrKey' so distinct rules never collide in Merkle
+-- digests.
+mkCustomNodeADAttrs :: CustomNodeADCall -> Int -> PrimAttrMap -> PrimAttrMap
+mkCustomNodeADAttrs call outIdx base =
+  let tag = cnacName call <> ":" <> Text.pack (show (cnacId call)) <> ":" <> Text.pack (show outIdx)
+   in insertPrimAttr primTagAttrKey tag $
+        insertPrimAttr customNodeADKey (CustomNodeADAttr call outIdx) base
+
+-- | Reconstruct the annotated primal output nodes for a 'CustomNodeADCall'
+-- (preserving higher-order AD if a VJP/JVP rule differentiates through outputs).
+rebuildCustomAnnotatedOuts :: CustomNodeADCall -> [SomeRawNodeAny]
+rebuildCustomAnnotatedOuts call =
+  [ SomeRawNodeAny sh (mkAnnotateNode (mkCustomNodeADAttrs call k emptyPrimAttrs) n)
+    | (k, SomeRawNodeAny sh n) <- zip [0 :: Int ..] (cnacOutputs call)
+  ]
+
+-- | Digests of all annotated outputs of a 'CustomNodeADCall' in output order.
+customNodeAllOutDigests :: CustomNodeADCall -> [Digest]
+customNodeAllOutDigests call =
+  [rawNodeDigest n | SomeRawNodeAny _ n <- rebuildCustomAnnotatedOuts call]
+
+-- | Synchronize 'cnacInputs' and 'cnacOutputs' inside any 'CustomNodeADAttr'
+-- annotations with a bottom-up node normalizer (e.g. 'cseRawNode') so input
+-- digests inside custom AD attributes match the CSE'd parent nodes in the DAG.
+normalizeCustomADNode ::
+  forall i a.
+  (TensorScalar a) =>
+  (forall k b. (TensorScalar b) => RawNode k b -> RawNode k b) ->
+  RawNode i a ->
+  RawNode i a
+normalizeCustomADNode normFn rootNode = evalState (goN rootNode) Map.empty
+  where
+    goBox :: SomeRawNodeAny -> State (Map.Map Digest SomeRawNodeAny) SomeRawNodeAny
+    goBox (SomeRawNodeAny _ n) = do
+      n' <- goN (normFn n)
+      pure (SomeRawNodeAny (rawNodeShape n') n')
+
+    goN :: forall k b. (TensorScalar b) => RawNode k b -> State (Map.Map Digest SomeRawNodeAny) (RawNode k b)
+    goN node = do
+      let dig = rawNodeDigest node
+          sh0 = rawNodeShape node
+      mCached <- gets (Map.lookup dig)
+      case mCached of
+        Just (SomeRawNodeAny sh' (n' :: RawNode k' b'))
+          | Just Refl <- eqT @b @b', Just Refl <- eqSIx sh0 sh' -> pure n'
+        _ -> do
+          res <- computeN node
+          modify' (Map.insert dig (SomeRawNodeAny sh0 res))
+          pure res
+
+    computeN :: forall k b. (TensorScalar b) => RawNode k b -> State (Map.Map Digest SomeRawNodeAny) (RawNode k b)
+    computeN = \case
+      n@(NInput {}) -> pure n
+      NFor _ s v body -> mkFor s v <$> goE body
+      NReindex _ m inner -> mkReindex m <$> goN inner
+      NScatter _ cm si sj v ix e -> mkScatter cm si sj v <$> goIxN ix <*> goE e
+      NRunAccum _ cm s (AccumProgram stms) -> mkRunAccum cm s . AccumProgram <$> mapM goAccN stms
+      NRunST _ s (STProgram stms r) -> mkRunST s . (`STProgram` r) <$> mapM goSTN stms
+      NScan _ s initE xs cv xv stepE -> (\ie xn se -> mkScan s ie xn cv xv se) <$> goE initE <*> goN xs <*> goE stepE
+      NAssocScan _ m s xs -> mkAssocScan m s <$> goN xs
+      NContract _ sr spec -> do
+        ops' <- mapM (\(ContractOperand n ls) -> (`ContractOperand` ls) <$> goN n) (csOperands spec)
+        pure (mkContract sr (spec {csOperands = ops'}))
+      NKernelPrim _ call idx -> do
+        args' <- goHNodes (kcArgs call)
+        pure (mkKernelPrimOut (mkKernelCall (kcSpec call) args') idx)
+      NAnnotate _ attrs inner -> do
+        inner' <- goN inner
+        case lookupPrimAttr customNodeADKey attrs of
+          Nothing -> pure (mkAnnotateNode attrs inner')
+          Just (CustomNodeADAttr call outIdx) -> do
+            ins' <- mapM goBox (cnacInputs call)
+            outs' <- mapM goBox (cnacOutputs call)
+            let newId = computeCustomADCallId (cnacName call) ins' (length outs')
+                call' = call {cnacId = newId, cnacInputs = ins', cnacOutputs = outs'}
+                attrs' = mkCustomNodeADAttrs call' outIdx attrs
+            pure (mkAnnotateNode attrs' inner')
+
+    goHNodes :: HNodeArgs specs -> State (Map.Map Digest SomeRawNodeAny) (HNodeArgs specs)
+    goHNodes HNNil = pure HNNil
+    goHNodes (HNCons n rest) = HNCons <$> goN n <*> goHNodes rest
+
+    goE :: forall b. RawExpr b -> State (Map.Map Digest SomeRawNodeAny) (RawExpr b)
+    goE = \case
+      EOrd _ ix -> mkOrd <$> goIxN ix
+      EUnOp _ op x -> mkUnOp op <$> goE x
+      ERealPart _ x -> mkRealPart <$> goE x
+      EImagPart _ x -> mkImagPart <$> goE x
+      EMkComplex _ re im -> mkMkComplex <$> goE re <*> goE im
+      EBinOp _ op x y -> mkBinOp op <$> goE x <*> goE y
+      ECmp _ op x y -> mkCmp op <$> goE x <*> goE y
+      ESelect _ c t f -> mkSelect <$> goE c <*> goE t <*> goE f
+      EIf _ c t f -> mkIf <$> goE c <*> goE t <*> goE f
+      ELet _ v rhs body -> mkLet v <$> goE rhs <*> goE body
+      ECast _ x -> mkCast <$> goE x
+      EIndex _ n ix -> mkIndex <$> goN n <*> goIxN ix
+      EReduce _ mon s v body -> mkReduce mon s v <$> goE body
+      EScalarPrim _ spec args -> mkScalarPrim spec <$> goHExprs args
+      EAnnotate _ attrs x -> mkAnnotateExpr attrs <$> goE x
+      EReadMTab _ tid s ix -> mkReadMTab tid s <$> goIxN ix
+      ERunSTScalar _ (STProgram stms r) -> mkRunSTScalar <$> (STProgram <$> mapM goSTN stms <*> goE r)
+      EGuardedAffine _ aff ix dv body -> (\ix' b' -> mkGuardedAffine aff ix' dv b') <$> goIxN ix <*> goE body
+      other -> pure other
+
+    goHExprs :: HExprArgs ts -> State (Map.Map Digest SomeRawNodeAny) (HExprArgs ts)
+    goHExprs HANil = pure HANil
+    goHExprs (HACons e rest) = HACons <$> goE e <*> goHExprs rest
+
+    goIxN :: IxExpr k -> State (Map.Map Digest SomeRawNodeAny) (IxExpr k)
+    goIxN = \case
+      RIxPair x y -> RIxPair <$> goIxN x <*> goIxN y
+      RIxFst p -> RIxFst <$> goIxN p
+      RIxSnd p -> RIxSnd <$> goIxN p
+      RIxInL s x -> RIxInL s <$> goIxN x
+      RIxInR s x -> RIxInR s <$> goIxN x
+      RIxTag p x -> RIxTag p <$> goIxN x
+      RIxUntag x -> RIxUntag <$> goIxN x
+      RIxApplyIso iso x -> RIxApplyIso iso <$> goIxN x
+      RIxApplyPrism pr x -> RIxApplyPrism pr <$> goIxN x
+      RIxFromOrd s e -> RIxFromOrd s <$> goE e
+      other -> pure other
+
+    goAccN :: AccumStmt k b -> State (Map.Map Digest SomeRawNodeAny) (AccumStmt k b)
+    goAccN = \case
+      AccumWrite ix e -> AccumWrite <$> goIxN ix <*> goE e
+      AccumParFor s v body -> AccumParFor s v <$> mapM goAccN body
+      AccumWhen c body -> AccumWhen <$> goE c <*> mapM goAccN body
+
+    goSTN :: STStmt -> State (Map.Map Digest SomeRawNodeAny) STStmt
+    goSTN = \case
+      STNewRef r e -> STNewRef r <$> goE e
+      STWriteRef r e -> STWriteRef r <$> goE e
+      STNewMTab t s n -> STNewMTab t s <$> goN n
+      STWriteMTab t s ix e -> STWriteMTab t s <$> goIxN ix <*> goE e
+      STFor s v body -> STFor s v <$> mapM goSTN body
+      STWhile c body -> STWhile <$> goE c <*> mapM goSTN body
+      STWhen c body -> STWhen <$> goE c <*> mapM goSTN body
+
 --------------------------------------------------------------------------------
 -- 5. Typed Singleton & IR Helpers
 --------------------------------------------------------------------------------
@@ -994,6 +1245,7 @@ goAcc = \case
 maxVarInNode :: RawNode i a -> Int
 maxVarInNode node = snd (execState (goN node) (Set.empty, -1))
   where
+    goN :: forall k b. RawNode k b -> State (Set.Set Digest, Int) ()
     goN = \case
       NInput {} -> pure ()
       NFor _ _ v body -> bumpMV v >> goExpr body
@@ -1005,7 +1257,12 @@ maxVarInNode node = snd (execState (goN node) (Set.empty, -1))
       NAssocScan {} -> pure ()
       NContract {} -> pure ()
       NKernelPrim {} -> pure ()
-      NAnnotate _ _ inner -> goN inner
+      NAnnotate _ attrs inner -> do
+        goN inner
+        case lookupPrimAttr customNodeADKey attrs of
+          Just (CustomNodeADAttr call _) ->
+            mapM_ (\(SomeRawNodeAny _ n) -> goN n) (cnacInputs call)
+          Nothing -> pure ()
 
 rawExprToExpr :: RawExpr a -> Expr a
 rawExprToExpr = liftRawExpr

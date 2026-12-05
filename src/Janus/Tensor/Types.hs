@@ -32,6 +32,7 @@ module Janus.Tensor.Types
     PrimAttrOf,
     PrimAttrKey (..),
     primAttrKey,
+    primTagAttrKey,
     PrimAttrMap,
     emptyPrimAttrs,
     insertPrimAttr,
@@ -188,3 +189,11 @@ lookupPrimAttr k m = runIdentity <$> DHM.lookup k m
 primAttrKeys :: PrimAttrMap -> [Text.Text]
 primAttrKeys m =
   sort [Text.pack (symbolVal p) | (PrimAttrKey p :=> _) <- DHM.toList m]
+
+-- | Generic AD-agnostic digest-distinguishing tag stored in a 'PrimAttrMap'.
+-- Included in the Merkle SHA-256 digest of 'EAnnotate' / 'NAnnotate' nodes so
+-- distinct annotations wrapping structurally identical IR nodes never collide.
+type instance PrimAttrOf "prim_tag" = Text.Text
+
+primTagAttrKey :: PrimAttrKey Text.Text
+primTagAttrKey = primAttrKey @"prim_tag"

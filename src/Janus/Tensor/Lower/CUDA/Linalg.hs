@@ -22,12 +22,14 @@ module Janus.Tensor.Lower.CUDA.Linalg
   ( -- * Launch Config Helpers
     cudaTrsmLaunch,
     cudaCholeskyLaunch,
+    cudaInvQuadFormLaunch,
     cudaLULaunch,
     cudaSymEighLaunch,
 
     -- * Polymorphic CmdCUDA Kernels
     cudaTrsmKernel,
     cudaCholeskyKernel,
+    cudaInvQuadFormKernel,
     cudaLUKernel,
     cudaSymEighKernel,
   )
@@ -83,6 +85,9 @@ cudaTrsmLaunch SideRight m _n = mkCoopLaunch m
 
 cudaCholeskyLaunch :: Int -> CUlaunchConfig
 cudaCholeskyLaunch = mkCoopLaunch
+
+cudaInvQuadFormLaunch :: Int -> CUlaunchConfig
+cudaInvQuadFormLaunch = mkCoopLaunch
 
 cudaLULaunch :: Int -> CUlaunchConfig
 cudaLULaunch = mkCoopLaunch
@@ -648,6 +653,89 @@ cudaCholeskyComplex uplo nDim aR outR =
                 si <- readRef accI
                 pokeC outR ((aijr - sr) * invDiag, (aiji - si) * invDiag) (i * nE + j)
               syncBlock
+
+--------------------------------------------------------------------------------
+-- 3B. CUDA Fused Inverse Quadratic Form (x^H A^{-1} x -> scalar)
+--------------------------------------------------------------------------------
+
+-- | Polymorphic 'CmdCUDA' fused inverse quadratic form kernel (@x^H A^{-1} x@).
+-- Uses transient @extraBuf@ for Cholesky factor and solved vector @y@, writing
+-- only the single scalar output to @outPtr[0]@.
+cudaInvQuadFormKernel ::
+  forall a m e.
+  (CmdCUDA m e, TensorScalar a) =>
+  TriUplo ->
+  Int ->
+  e (Ptr Word8) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  e (Ptr (RealPart a)) ->
+  m ()
+cudaInvQuadFormKernel uplo nDim extraBuf aPtr xPtr outPtr =
+  withJanusType @Int64 @e $ do
+    ti <- ask
+    let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+        nE = fromIntegral nDim :: e Int64
+        elemB = sizeOf (undefined :: a)
+        n' = max 1 nDim
+        facBytes = align64 (n' * n' * elemB)
+        facPtr = fromVoidPtr (toVoidPtr extraBuf) :: e (Ptr a)
+        yPtr = fromVoidPtr (toVoidPtr (ptrIndex extraBuf (fromIntegral facBytes))) :: e (Ptr a)
+        trTrans = case uplo of
+          LowerTri -> NoTrans
+          UpperTri -> ConjTrans
+    if nDim <= 0
+      then whenM_ (tid `eq` 0) $
+        case getScalarTag @a of
+          TagFloat -> withJanusType @Float @e $ pokeElemOff outPtr 0 0
+          TagDouble -> withJanusType @Double @e $ pokeElemOff outPtr 0 0
+          TagCFloat -> withJanusType @Float @e $ pokeElemOff outPtr 0 0
+          TagCDouble -> withJanusType @Double @e $ pokeElemOff outPtr 0 0
+      else do
+        cudaCholeskyKernel uplo nDim aPtr facPtr
+        syncBlock
+        cudaTrsmKernel SideLeft uplo trTrans NonUnitDiag nDim 1 facPtr xPtr yPtr
+        syncBlock
+        whenM_ (tid `eq` 0) $
+          case getScalarTag @a of
+            TagFloat -> sumSqReal @Float nE yPtr outPtr
+            TagDouble -> sumSqReal @Double nE yPtr outPtr
+            TagCFloat -> sumSqComplex @Float nE (fromVoidPtr (toVoidPtr yPtr)) outPtr
+            TagCDouble -> sumSqComplex @Double nE (fromVoidPtr (toVoidPtr yPtr)) outPtr
+  where
+    sumSqReal ::
+      forall r.
+      (TensorScalar r, Num (e r)) =>
+      e Int64 ->
+      e (Ptr r) ->
+      e (Ptr r) ->
+      m ()
+    sumSqReal nE yP outP =
+      withJanusType @r @e $ do
+        acc <- newRef (0 :: e r)
+        rangeM 0 nE $ \i -> do
+          v <- peekElemOff yP i
+          cur <- readRef acc
+          writeRef acc (cur + v * v)
+        s <- readRef acc
+        pokeElemOff outP s 0
+
+    sumSqComplex ::
+      forall r.
+      (TensorScalar r, Num (e r)) =>
+      e Int64 ->
+      e (Ptr r) ->
+      e (Ptr r) ->
+      m ()
+    sumSqComplex nE yR outP =
+      withJanusType @r @e $ do
+        acc <- newRef (0 :: e r)
+        rangeM 0 nE $ \i -> do
+          (vr, vi) <- peekC yR i
+          cur <- readRef acc
+          writeRef acc (cur + vr * vr + vi * vi)
+        s <- readRef acc
+        pokeElemOff outP s 0
 
 --------------------------------------------------------------------------------
 -- 4. CUDA LU Decomposition with Partial Pivoting (GETRF)

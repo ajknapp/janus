@@ -76,15 +76,22 @@ import Janus.Tensor.AD.Forward
   )
 import Janus.Tensor.AD.Types
   ( ADScalar (..),
+    CustomKernelDOFRule (..),
+    CustomNodeADAttr (..),
+    CustomNodeADCall (..),
     CustomScalarADRule (..),
     CustomScalarDOFRule (..),
     RawNodeDyn (..),
+    SomeRawNodeAny (..),
     addRawExpr,
     binOpDeriv1,
     binOpDeriv2,
+    customNodeADKey,
+    kernelDOFRuleKey,
     maxVarInExpr,
     maxVarInIx,
     mulRawExpr,
+    normalizeCustomADNode,
     rawExprToExpr,
     rawNodeToTab,
     scalarADRuleKey,
@@ -111,7 +118,7 @@ import Janus.Tensor.Algebra
     someCommMonoid,
   )
 import Janus.Tensor.Compile.CSE (cseRawNode, maxVarInRawNode)
-import Janus.Tensor.Custom (KernelPrimSpec (..), ScalarPrimSpec (..))
+import Janus.Tensor.Custom (KernelPrimSpec (..), ScalarPrimSpec (..), outIdxInt)
 import Janus.Tensor.DSL
   ( IxExpr (IxPair, IxUnit),
     forIx,
@@ -130,6 +137,7 @@ import Janus.Tensor.IR
     Digest,
     Expr (..),
     HExprArgs (..),
+    HNodeArgs (..),
     IxExpr (..),
     KernelCall (..),
     RawExpr (..),
@@ -347,12 +355,18 @@ data DOFEnv (r :: IxKind) a = DOFEnv
     deSTSOff :: !Int
   }
 
-type DOFM r a = State (Int, Map.Map Digest (SomeDOFTriple r a))
+data DOFState r a = DOFState
+  { dsNextVar :: !Int,
+    dsNodeCache :: !(Map.Map Digest (SomeDOFTriple r a)),
+    dsMultiCache :: !(Map.Map Digest ([SomeRawNodeAny], [SomeRawNodeAny]))
+  }
+
+type DOFM r a = State (DOFState r a)
 
 allocDOFVar :: DOFM r a Int
 allocDOFVar = do
-  v <- gets fst
-  modify' (\(_, m) -> (v + 1, m))
+  v <- gets dsNextVar
+  modify' (\st -> st {dsNextVar = v + 1})
   pure v
 
 wrapLetGrads ::
@@ -374,7 +388,7 @@ dofNode ::
   RawNode i a ->
   DOFTripleNode r i a
 dofNode diagD seeds root =
-  let rootCSE = cseRawNode root
+  let rootCSE = normalizeCustomADNode cseRawNode (cseRawNode root)
       initEnv =
         DOFEnv
           { deDiagD = diagD,
@@ -390,7 +404,13 @@ dofNode diagD seeds root =
           0
           (Map.elems seeds)
       initNextVar = max 200000 (1 + max (maxVarInRawNode rootCSE) seedMaxVar)
-      DOFTripleNode pOut gOut sOut = evalState (dofNodeM initEnv rootCSE) (initNextVar, Map.empty)
+      initSt =
+        DOFState
+          { dsNextVar = initNextVar,
+            dsNodeCache = Map.empty,
+            dsMultiCache = Map.empty
+          }
+      DOFTripleNode pOut gOut sOut = evalState (dofNodeM initEnv rootCSE) initSt
    in DOFTripleNode pOut (cseRawNode gOut) (cseRawNode sOut)
 
 dofNodeM ::
@@ -402,13 +422,13 @@ dofNodeM ::
 dofNodeM env0 node = do
   let dig = rawNodeDigest node
       sh = rawNodeShape node
-  mCached <- gets (Map.lookup dig . snd)
+  mCached <- gets (Map.lookup dig . dsNodeCache)
   case mCached of
     Just (SomeDOFTriple sh' tr)
       | Just Refl <- eqSIx sh sh' -> pure tr
     _ -> do
       tr <- computeDOFNode node
-      modify' (\(nv, m) -> (nv, Map.insert dig (SomeDOFTriple sh tr) m))
+      modify' (\st -> st {dsNodeCache = Map.insert dig (SomeDOFTriple sh tr) (dsNodeCache st)})
       pure tr
   where
     -- A RawNode is an independent table scope: never leak an enclosing
@@ -530,11 +550,90 @@ dofNodeM env0 node = do
             (csOperands spec)
         let (gOut, sOut) = dofContractIR sr spec diagD n opDOFs
         pure (DOFTripleNode n gOut sOut)
-      NKernelPrim _ call _ ->
-        error ("dofNode: KernelPrimSpec " <> Text.unpack (kpName (kcSpec call)) <> " not directly supported in DOF")
-      NAnnotate _ attrs inner -> do
-        DOFTripleNode pIn gIn sIn <- dofNodeM env inner
-        pure (DOFTripleNode (mkAnnotateNode attrs pIn) gIn sIn)
+      n@(NKernelPrim _ call idx) -> do
+        let spec = kcSpec call
+            cDig = kcDigest call
+            outSh = rawNodeShape n
+            k = outIdxInt idx
+        case lookupPrimAttr kernelDOFRuleKey (kpAttrs spec) of
+          Just dofRule -> do
+            (gOuts, sOuts) <- evalMultiDOFCall env cDig dofRule (hNodeArgsToAnyDOF (kcArgs call))
+            projectMultiDOF ("KernelPrimSpec " <> Text.unpack (kpName spec)) n outSh k gOuts sOuts
+          Nothing ->
+            error ("dofNode: KernelPrimSpec " <> Text.unpack (kpName spec) <> " has no ad_kernel_dof_rule in PrimAttrMap")
+      n@(NAnnotate _ attrs inner) ->
+        case lookupPrimAttr customNodeADKey attrs of
+          Just (CustomNodeADAttr call outIdx)
+            | Just dofRule <- cnacDOF call -> do
+                let cDig = cnacId call
+                    outSh = rawNodeShape n
+                (gOuts, sOuts) <- evalMultiDOFCall env cDig dofRule (cnacInputs call)
+                projectMultiDOF ("CustomNodeADCall " <> Text.unpack (cnacName call)) n outSh outIdx gOuts sOuts
+          _ -> do
+            DOFTripleNode pIn gIn sIn <- dofNodeM env inner
+            pure (DOFTripleNode (mkAnnotateNode attrs pIn) gIn sIn)
+
+hNodeArgsToAnyDOF :: HNodeArgs specs -> [SomeRawNodeAny]
+hNodeArgsToAnyDOF HNNil = []
+hNodeArgsToAnyDOF (HNCons n rest) = SomeRawNodeAny (rawNodeShape n) n : hNodeArgsToAnyDOF rest
+
+evalMultiDOFCall ::
+  forall r a.
+  (IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
+  DOFEnv r a ->
+  Digest ->
+  CustomKernelDOFRule ->
+  [SomeRawNodeAny] ->
+  DOFM r a ([SomeRawNodeAny], [SomeRawNodeAny])
+evalMultiDOFCall env cDig dofRule inBoxes = do
+  mCached <- gets (Map.lookup cDig . dsMultiCache)
+  case mCached of
+    Just res -> pure res
+    Nothing -> do
+      (pIns, gIns, sIns) <- collectInDOFs inBoxes
+      let res = runCustomKernelDOF dofRule (deDiagD env) pIns gIns sIns
+      modify' (\st -> st {dsMultiCache = Map.insert cDig res (dsMultiCache st)})
+      pure res
+  where
+    srSh = six @r
+    collectInDOFs [] = pure ([], [], [])
+    collectInDOFs (SomeRawNodeAny sh (inN :: RawNode ish ib) : rest) = do
+      (pR, gR, sR) <- collectInDOFs rest
+      case eqT @a @ib of
+        Just Refl -> do
+          DOFTripleNode pN gN sN <- dofNodeM env inN
+          pure
+            ( SomeRawNodeAny sh pN : pR,
+              SomeRawNodeAny (SIxProd srSh sh) gN : gR,
+              SomeRawNodeAny sh sN : sR
+            )
+        Nothing ->
+          pure
+            ( SomeRawNodeAny sh inN : pR,
+              SomeRawNodeAny (SIxProd srSh sh) (zeroRawNode (SIxProd srSh sh) :: RawNode (IxProd r ish) ib) : gR,
+              SomeRawNodeAny sh (zeroRawNode sh :: RawNode ish ib) : sR
+            )
+
+projectMultiDOF ::
+  forall r i a.
+  (IxSet r, TensorScalar a) =>
+  String ->
+  RawNode i a ->
+  SIx i ->
+  Int ->
+  [SomeRawNodeAny] ->
+  [SomeRawNodeAny] ->
+  DOFM r a (DOFTripleNode r i a)
+projectMultiDOF label primalNode outSh k gOuts sOuts =
+  case (drop k gOuts, drop k sOuts) of
+    (SomeRawNodeAny gSh (gN :: RawNode gK gb) : _, SomeRawNodeAny sSh (sN :: RawNode sK sb) : _)
+      | Just Refl <- eqT @a @gb,
+        Just Refl <- eqT @a @sb,
+        Just Refl <- eqSIx (SIxProd (six @r) outSh) gSh,
+        Just Refl <- eqSIx outSh sSh ->
+          pure (DOFTripleNode primalNode gN sN)
+    _ ->
+      error ("dofNode: " <> label <> " DOF rule output #" <> show k <> " shape/scalar mismatch")
 
 dofRunAccumM ::
   forall r i a.

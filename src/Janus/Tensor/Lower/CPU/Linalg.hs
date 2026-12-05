@@ -38,6 +38,7 @@ module Janus.Tensor.Lower.CPU.Linalg
     -- * Scratch Sizing Helpers
     eighExtraScratchBytes,
     luExtraScratchBytes,
+    invQuadFormExtraScratchBytes,
 
     -- * Triangular Linear Solve (TRSM / TRSV)
     lowerTrsmCPUSIMD,
@@ -46,6 +47,10 @@ module Janus.Tensor.Lower.CPU.Linalg
     -- * Cholesky Decomposition (POTRF)
     lowerCholeskyCPUSIMD,
     lowerCholeskyCPUGeneric,
+
+    -- * Fused Inverse Quadratic Form (x^H A^{-1} x)
+    lowerInvQuadFormCPUSIMD,
+    lowerInvQuadFormCPUGeneric,
 
     -- * LU Decomposition with Partial Pivoting (GETRF)
     lowerLUCPUSIMD,
@@ -133,6 +138,17 @@ eighExtraScratchBytes n elemBytes realBytes _needVecs =
 -- cooperative broadcast slot).
 luExtraScratchBytes :: Int -> Int
 luExtraScratchBytes n = align64 (max 64 n * sizeOf (undefined :: Int64)) + 64
+
+-- | Pre-planned 64-byte-aligned transient scratch bytes required by
+-- 'lowerInvQuadFormCPUSIMD', 'lowerInvQuadFormCPUGeneric', and
+-- 'cudaInvQuadFormKernel': holds the Cholesky factor @(n × n)@ and solved
+-- vector @y (n)@, reclaimed immediately after producing the scalar output.
+invQuadFormExtraScratchBytes :: Int -> Int -> Int
+invQuadFormExtraScratchBytes n elemBytes =
+  let n' = max 1 n
+      facBytes = align64 (n' * n' * elemBytes)
+      vecBytes = align64 (n' * elemBytes)
+   in facBytes + vecBytes
 
 data ScalarTag a where
   TagFloat :: ScalarTag Float
@@ -949,6 +965,109 @@ lowerCholeskyCPUSIMD ::
   e (Ptr a) ->
   m ()
 lowerCholeskyCPUSIMD ctx = choleskyBlocked (simdLevel3Ops ctx)
+
+--------------------------------------------------------------------------------
+-- 3B. Fused Inverse Quadratic Form (x^H A^{-1} x -> scalar, transient Cholesky)
+--------------------------------------------------------------------------------
+
+invQuadFormBlocked ::
+  forall a m e.
+  (CmdParWorker m e, TensorScalar a) =>
+  Level3Ops m e a ->
+  TriUplo ->
+  Int ->
+  e (Ptr Word8) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  e (Ptr (RealPart a)) ->
+  m ()
+invQuadFormBlocked ops uplo nDim extraBuf aPtr xPtr outPtr =
+  withJanusType @Int64 @e $ do
+    let nE = fromIntegral nDim :: e Int64
+        elemB = sizeOf (undefined :: a)
+        n' = max 1 nDim
+        facBytes = align64 (n' * n' * elemB)
+        facPtr = fromVoidPtr (toVoidPtr extraBuf) :: e (Ptr a)
+        yPtr = fromVoidPtr (toVoidPtr (ptrIndex extraBuf (fromIntegral facBytes))) :: e (Ptr a)
+        trTrans = case uplo of
+          LowerTri -> NoTrans
+          UpperTri -> ConjTrans
+    if nDim <= 0
+      then case getScalarTag @a of
+        TagFloat -> withJanusType @Float @e $ pokeElemOff outPtr 0 0
+        TagDouble -> withJanusType @Double @e $ pokeElemOff outPtr 0 0
+        TagCFloat -> withJanusType @Float @e $ pokeElemOff outPtr 0 0
+        TagCDouble -> withJanusType @Double @e $ pokeElemOff outPtr 0 0
+      else do
+        choleskyBlocked ops uplo nDim aPtr facPtr
+        copyMatrixFlat nE xPtr yPtr
+        trsmBlockedInPlace ops SideLeft uplo trTrans NonUnitDiag nE 1 facPtr nE yPtr 1
+        case getScalarTag @a of
+          TagFloat -> sumSqReal @Float nE yPtr outPtr
+          TagDouble -> sumSqReal @Double nE yPtr outPtr
+          TagCFloat -> sumSqComplex @Float nE (fromVoidPtr (toVoidPtr yPtr)) outPtr
+          TagCDouble -> sumSqComplex @Double nE (fromVoidPtr (toVoidPtr yPtr)) outPtr
+  where
+    sumSqReal ::
+      forall r.
+      (TensorScalar r, Num (e r)) =>
+      e Int64 ->
+      e (Ptr r) ->
+      e (Ptr r) ->
+      m ()
+    sumSqReal nE yP outP =
+      withJanusType @r @e $ do
+        acc <- newRef (0 :: e r)
+        rangeM 0 nE $ \i -> do
+          v <- peekElemOff yP i
+          cur <- readRef acc
+          writeRef acc (cur + v * v)
+        s <- readRef acc
+        pokeElemOff outP s 0
+
+    sumSqComplex ::
+      forall r.
+      (TensorScalar r, Num (e r)) =>
+      e Int64 ->
+      e (Ptr r) ->
+      e (Ptr r) ->
+      m ()
+    sumSqComplex nE yR outP =
+      withJanusType @r @e $ do
+        acc <- newRef (0 :: e r)
+        rangeM 0 nE $ \i -> do
+          (vr, vi) <- peekC yR i
+          cur <- readRef acc
+          writeRef acc (cur + vr * vr + vi * vi)
+        s <- readRef acc
+        pokeElemOff outP s 0
+
+-- | Portable blocked CPU fused inverse quadratic form kernel (@x^H A^{-1} x@).
+lowerInvQuadFormCPUGeneric ::
+  forall a m e.
+  (CmdParWorker m e, TensorScalar a) =>
+  TriUplo ->
+  Int ->
+  e (Ptr Word8) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  e (Ptr (RealPart a)) ->
+  m ()
+lowerInvQuadFormCPUGeneric = invQuadFormBlocked genericLevel3Ops
+
+-- | SIMD + Argobots BLIS-blocked CPU fused inverse quadratic form kernel.
+lowerInvQuadFormCPUSIMD ::
+  forall a m e.
+  (CmdParSIMDWorker m e, TensorScalar a) =>
+  CPULowerCtx ->
+  TriUplo ->
+  Int ->
+  e (Ptr Word8) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  e (Ptr (RealPart a)) ->
+  m ()
+lowerInvQuadFormCPUSIMD ctx = invQuadFormBlocked (simdLevel3Ops ctx)
 
 --------------------------------------------------------------------------------
 -- 4. Blocked LU Decomposition with Partial Pivoting (GETRF)

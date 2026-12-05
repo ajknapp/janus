@@ -188,7 +188,7 @@ import Janus.Tensor.Index
     prismDst,
     sixDigest,
   )
-import Janus.Tensor.Types (PrimAttrMap, primAttrKeys)
+import Janus.Tensor.Types (PrimAttrMap, lookupPrimAttr, primAttrKeys, primTagAttrKey)
 import Linear.Conjugate (Conjugate (..))
 
 --------------------------------------------------------------------------------
@@ -1117,8 +1117,13 @@ mkScalarPrim :: forall args ret. (TensorScalar ret) => ScalarPrimSpec args ret -
 mkScalarPrim spec args =
   EScalarPrim (mkIRDigest "SPrim" [encText (spName spec), encText (scalarName (Proxy @ret))] (hExprArgsDigests args)) spec args
 
+annotateAttrImms :: PrimAttrMap -> [BS.ByteString]
+annotateAttrImms attrs =
+  map encText (primAttrKeys attrs)
+    <> maybe [] (\t -> [encText ("tag:" <> t)]) (lookupPrimAttr primTagAttrKey attrs)
+
 mkAnnotateExpr :: (TensorScalar a) => PrimAttrMap -> RawExpr a -> RawExpr a
-mkAnnotateExpr attrs e = EAnnotate (mkIRDigest "AnnE" (map encText (primAttrKeys attrs)) [rawExprDigest e]) attrs e
+mkAnnotateExpr attrs e = EAnnotate (mkIRDigest "AnnE" (annotateAttrImms attrs) [rawExprDigest e]) attrs e
 
 mkReadSTRef :: forall a. (TensorScalar a) => Int -> RawExpr a
 mkReadSTRef rid =
@@ -1193,4 +1198,4 @@ mkKernelPrimNode spec args =
   mkKernelPrimOut (mkKernelCall spec args) OZ
 
 mkAnnotateNode :: (TensorScalar a) => PrimAttrMap -> RawNode i a -> RawNode i a
-mkAnnotateNode attrs n = NAnnotate (mkIRDigest "AnnN" (map encText (primAttrKeys attrs)) [rawNodeDigest n]) attrs n
+mkAnnotateNode attrs n = NAnnotate (mkIRDigest "AnnN" (annotateAttrImms attrs) [rawNodeDigest n]) attrs n

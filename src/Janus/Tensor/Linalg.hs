@@ -75,6 +75,10 @@ module Janus.Tensor.Linalg
     choleskySolve,
     choleskySolveMat,
 
+    -- * Symmetric Positive Definite / Hermitian Positive Definite Inverse Quadratic Forms
+    invQuadFormWith,
+    invQuadForm,
+
     -- * LU Decomposition with Partial Pivoting (GETRF)
     luFactor,
     lu,
@@ -96,15 +100,18 @@ import Data.Proxy (Proxy (..))
 import qualified Data.Text as Text
 import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (eqT)
+-- import qualified Data.Vector as V
 import Data.Word (Word32, Word64)
 import Foreign.Storable (Storable (sizeOf))
 import Janus.Tensor.AD.Linalg
   ( choleskyADRule,
     eighADRule,
     eigvalshADRule,
+    invQuadFormADSpec,
     luFactorADRule,
     trsmADRule,
   )
+import Janus.Tensor.AD.Prim (attachTypedKernelAD)
 import Janus.Tensor.AD.Types (attachKernelADRule)
 import Janus.Tensor.Algebra
   ( AddOp,
@@ -168,8 +175,11 @@ import Janus.Tensor.Lower.CPU.Linalg
     TriTrans (..),
     TriUplo (..),
     eighExtraScratchBytes,
+    invQuadFormExtraScratchBytes,
     lowerCholeskyCPUGeneric,
     lowerCholeskyCPUSIMD,
+    lowerInvQuadFormCPUGeneric,
+    lowerInvQuadFormCPUSIMD,
     lowerLUCPUGeneric,
     lowerLUCPUSIMD,
     lowerSymEighCPUGeneric,
@@ -181,6 +191,8 @@ import Janus.Tensor.Lower.CPU.Linalg
 import Janus.Tensor.Lower.CUDA.Linalg
   ( cudaCholeskyKernel,
     cudaCholeskyLaunch,
+    cudaInvQuadFormKernel,
+    cudaInvQuadFormLaunch,
     cudaLUKernel,
     cudaLULaunch,
     cudaSymEighKernel,
@@ -732,6 +744,63 @@ choleskySolveMat a bMat =
   let l = cholesky a
       y = solveTriangularLeft LowerTri NoTrans NonUnitDiag l bMat
    in solveTriangularLeft LowerTri ConjTrans NonUnitDiag l y
+
+-- | Fused inverse quadratic form @x^T A^{-1} x@ (real) or @x^H A^{-1} x@
+-- (complex, returning @RealPart a@) for an SPD\/HPD matrix @A@ (reading the
+-- triangle selected by 'TriUplo') and vector @x@.
+--
+-- Implemented as a single atomic AD primitive via 'attachTypedKernelAD':
+--
+-- * Uses pre-planned transient scratchpad memory (@kpExtraScratchBytes@) for
+--   the Cholesky factor @L@ and vector @y = L^{-1} x@, emitting ONLY the
+--   1-scalar output (@IxUnit@) onto the AD tape.
+-- * Supports portable CPU, BLIS SIMD CPU, CUDA, analytic JVP\/VJP, higher-order
+--   AD ('hvp', 'hessian'), and single-pass Forward Laplacian ('forwardLaplacian').
+invQuadFormWith ::
+  forall n a.
+  (IxSet n, LinalgScalar a) =>
+  TriUplo ->
+  Tab (IxProd n n) (Expr a) ->
+  Tab n (Expr a) ->
+  Expr (RealPart a)
+invQuadFormWith uplo a x =
+  let nSh = six @n
+      elemB = sizeOf (undefined :: a)
+      nm = "blis_inv_quad_" <> uploTag uplo <> "_" <> scalarName (Proxy @a)
+      mkSpec ::
+        (TensorScalar (RealPart a)) =>
+        KernelPrimSpec '[ '(IxProd n n, a), '(n, a)] '[ '(IxUnit, RealPart a)]
+      mkSpec =
+        mkMultiKernelPrimFull
+          nm
+          (HSCons SIxUnit HSNil)
+          (\env -> invQuadFormExtraScratchBytes (sixEvalSize env nSh) elemB)
+          ( \extraBuf (HVCons aV (HVCons xV HVNil)) (HVCons outV HVNil) ->
+              let nDim = sixEvalSize (tvDims aV) nSh
+               in lowerInvQuadFormCPUGeneric uplo nDim extraBuf (tvPtr aV) (tvPtr xV) (tvPtr outV)
+          )
+          ( \ctx extraBuf (HVCons aV (HVCons xV HVNil)) (HVCons outV HVNil) ->
+              let nDim = sixEvalSize (tvDims aV) nSh
+               in lowerInvQuadFormCPUSIMD ctx uplo nDim extraBuf (tvPtr aV) (tvPtr xV) (tvPtr outV)
+          )
+          (\env -> cudaInvQuadFormLaunch (sixEvalSize env nSh))
+          ( \extraBuf (HVCons aV (HVCons xV HVNil)) (HVCons outV HVNil) ->
+              let nDim = sixEvalSize (tvDims aV) nSh
+               in cudaInvQuadFormKernel uplo nDim extraBuf (tvPtr aV) (tvPtr xV) (tvPtr outV)
+          )
+      spec0 = withLinalgReal @a mkSpec mkSpec
+      spec = attachTypedKernelAD (invQuadFormADSpec @n @a uplo (choleskyWith uplo) (\s u t d -> trsm @n @n s u t d)) spec0
+   in callKernelPrim spec (HTCons a (HTCons x HTNil)) ! IxUnit
+
+-- | Lower-triangular fused inverse quadratic form @x^T A^{-1} x@ (real) or
+-- @x^H A^{-1} x@ (complex) for SPD\/HPD @A@.
+invQuadForm ::
+  forall n a.
+  (IxSet n, LinalgScalar a) =>
+  Tab (IxProd n n) (Expr a) ->
+  Tab n (Expr a) ->
+  Expr (RealPart a)
+invQuadForm = invQuadFormWith LowerTri
 
 --------------------------------------------------------------------------------
 -- 7. LU Decomposition with Partial Pivoting (GETRF)

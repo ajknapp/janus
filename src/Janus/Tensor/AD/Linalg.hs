@@ -3,6 +3,7 @@
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE KindSignatures #-}
+{-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
@@ -27,6 +28,7 @@
 module Janus.Tensor.AD.Linalg
   ( trsmADRule,
     choleskyADRule,
+    invQuadFormADSpec,
     luFactorADRule,
     eighADRule,
     eigvalshADRule,
@@ -39,8 +41,10 @@ import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
 import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (eqT)
+import Janus.Tensor.AD.Prim (ADPrimSpec (..), mkADPrimSpec)
 import Janus.Tensor.AD.Types
   ( CustomKernelADRule (..),
+    CustomKernelDOFRule (..),
     SomeRawNodeAny (..),
     isZeroRawNode,
     rawNodeToTab,
@@ -56,13 +60,16 @@ import Janus.Tensor.Algebra
     someSemiring,
   )
 import Janus.Tensor.DSL
-  ( IxExpr (IxOrd, IxPair),
+  ( HNodesDSL (..),
+    IxExpr (IxOrd, IxPair, IxUnit),
     conjT,
     forIx,
     ixOrd,
     mkComplexT,
     realPartT,
+    reshapeTab,
     select,
+    sumIx,
     (!),
     (.<),
     (.<=),
@@ -81,7 +88,7 @@ import Janus.Tensor.IR
     mkContract,
     rawNodeShape,
   )
-import Janus.Tensor.Index (IxKind (..), IxSet (..), SIx (..), eqSIx, sixFlatDims)
+import Janus.Tensor.Index (IxFin, IxKind (..), IxSet (..), SIx (..), eqSIx, sixFlatDims)
 import Janus.Tensor.Lower.CPU.BLIS (TriDiag (..), TriSide (..), TriTrans (..), TriUplo (..))
 import Janus.Tensor.ST (accumWrite, parForAccum, runAccum)
 
@@ -717,3 +724,150 @@ eigvalshADRule eighFn =
                    in [toRawBox barA]
             _ -> error "eigvalshADRule(VJP): arity or type mismatch"
       }
+
+--------------------------------------------------------------------------------
+-- 6. Inverse Quadratic Form (x^H A^{-1} x) Typed AD Primitive Specification
+--------------------------------------------------------------------------------
+
+-- | Strongly-typed 'ADPrimSpec' (JVP, VJP, and second-order Forward-Laplacian
+-- DOF rule) for the fused inverse quadratic form @invQuadFormWith uplo A x = x^H A^{-1} x@.
+--
+-- * Forward pass emits ONLY the 1-scalar output @q@ (@IxUnit@) using transient
+--   Cholesky scratchpad memory.
+-- * VJP transiently solves @A v = x@ via Cholesky + two @O(n^2)@ triangular
+--   vector solves and returns @bar_x = 2 * bar_q * v@ and
+--   @bar_A = symAdjoint(-bar_q * v v^H)@.
+-- * DOF computes @(g_q, s_q)@ in a single pass using one Cholesky + one
+--   blocked Level-3 @trsm@ over all @r@ directional derivatives.
+invQuadFormADSpec ::
+  forall n a.
+  (IxSet n, TensorScalar a) =>
+  TriUplo ->
+  -- | Primal @choleskyWith uplo@
+  (Tab (IxProd n n) (Expr a) -> Tab (IxProd n n) (Expr a)) ->
+  -- | Polymorphic @trsm@ for single-RHS vector solves and multi-RHS DOF solves
+  ( forall m'.
+    (IxSet m') =>
+    TriSide ->
+    TriUplo ->
+    TriTrans ->
+    TriDiag ->
+    Tab (IxProd n n) (Expr a) ->
+    Tab (IxProd n m') (Expr a) ->
+    Tab (IxProd n m') (Expr a)
+  ) ->
+  ADPrimSpec '[ '(IxProd n n, a), '(n, a)] '[ '(IxUnit, RealPart a)]
+invQuadFormADSpec uplo cholFn trsmFn =
+  withLinalgDict @a $
+    let solveWithFactor ::
+          Tab (IxProd n n) (Expr a) ->
+          Tab n (Expr a) ->
+          Tab n (Expr a)
+        solveWithFactor fac xTab =
+          let xMat = reshapeTab @(IxProd n (IxFin 1)) xTab
+              vMat = case uplo of
+                LowerTri ->
+                  let yMat = trsmFn @(IxFin 1) SideLeft LowerTri NoTrans NonUnitDiag fac xMat
+                   in trsmFn @(IxFin 1) SideLeft LowerTri ConjTrans NonUnitDiag fac yMat
+                UpperTri ->
+                  let yMat = trsmFn @(IxFin 1) SideLeft UpperTri ConjTrans NonUnitDiag fac xMat
+                   in trsmFn @(IxFin 1) SideLeft UpperTri NoTrans NonUnitDiag fac yMat
+           in reshapeTab @n vMat
+
+        symByUplo :: Tab (IxProd n n) (Expr a) -> Tab (IxProd n n) (Expr a)
+        symByUplo = case uplo of
+          LowerTri -> symFromLowerAD
+          UpperTri -> symFromUpperAD
+
+        symAdjointByUplo :: Tab (IxProd n n) (Expr a) -> Tab (IxProd n n) (Expr a)
+        symAdjointByUplo = case uplo of
+          LowerTri -> trilSymAdjointAD
+          UpperTri -> triuSymAdjointAD
+
+        jvpRule ::
+          HNodesDSL '[ '(IxProd n n, a), '(n, a)] ->
+          HNodesDSL '[ '(IxUnit, RealPart a)] ->
+          HNodesDSL '[ '(IxProd n n, a), '(n, a)] ->
+          HNodesDSL '[ '(IxUnit, RealPart a)]
+        jvpRule (HTCons aTab (HTCons xTab HTNil)) _ (HTCons daTab (HTCons dxTab HTNil)) =
+          let fac = cholFn aTab
+              v = solveWithFactor fac xTab
+              daH = symByUplo daTab
+              vDotDx = sumIx @n (\i -> conjExprA (v ! i) * (dxTab ! i))
+              daHv = forIx @n (\i -> sumIx @n (\j -> (daH ! IxPair i j) * (v ! j)))
+              vDotDAv = sumIx @n (\i -> conjExprA (v ! i) * (daHv ! i))
+              dq = 2 * realPartExprA vDotDx - realPartExprA vDotDAv
+           in HTCons (forIx @IxUnit (\_ -> dq)) HTNil
+
+        vjpRule ::
+          HNodesDSL '[ '(IxProd n n, a), '(n, a)] ->
+          HNodesDSL '[ '(IxUnit, RealPart a)] ->
+          HNodesDSL '[ '(IxUnit, RealPart a)] ->
+          HNodesDSL '[ '(IxProd n n, a), '(n, a)]
+        vjpRule (HTCons aTab (HTCons xTab HTNil)) _ (HTCons barQTab HTNil) =
+          let fac = cholFn aTab
+              v = solveWithFactor fac xTab
+              qBar = liftRealExprA @a (barQTab ! IxUnit)
+              barX = forIx @n (\i -> 2 * qBar * (v ! i))
+              sMat = forIx @(IxProd n n) (\(IxPair i j) -> negate qBar * (v ! i) * conjExprA (v ! j))
+              barA = symAdjointByUplo sMat
+           in HTCons barA (HTCons barX HTNil)
+
+        dofRule :: CustomKernelDOFRule
+        dofRule = CustomKernelDOFRule $ \(diagD :: Tab r (Expr b)) pIns gIns sIns ->
+          case (pIns, gIns, sIns) of
+            ( [SomeRawNodeAny shA (nA :: RawNode shAK bA), SomeRawNodeAny shX (nX :: RawNode shXK bX)],
+              [SomeRawNodeAny shGA (nGA :: RawNode shGAK bGA), SomeRawNodeAny shGX (nGX :: RawNode shGXK bGX)],
+              [SomeRawNodeAny shSA (nSA :: RawNode shSAK bSA), SomeRawNodeAny shSX (nSX :: RawNode shSXK bSX)]
+              )
+                | Just Refl <- eqT @a @b,
+                  Just Refl <- eqT @a @bA,
+                  Just Refl <- eqT @a @bX,
+                  Just Refl <- eqT @a @bGA,
+                  Just Refl <- eqT @a @bGX,
+                  Just Refl <- eqT @a @bSA,
+                  Just Refl <- eqT @a @bSX,
+                  Just Refl <- eqT @(RealPart a) @a,
+                  Just Refl <- eqSIx (SIxProd (six @n) (six @n)) shA,
+                  Just Refl <- eqSIx (six @n) shX,
+                  Just Refl <- eqSIx (SIxProd (six @r) shA) shGA,
+                  Just Refl <- eqSIx (SIxProd (six @r) shX) shGX,
+                  Just Refl <- eqSIx shA shSA,
+                  Just Refl <- eqSIx shX shSX ->
+                    let aTab = rawNodeToTab nA
+                        xTab = rawNodeToTab nX
+                        gATab = rawNodeToTab nGA
+                        gXTab = rawNodeToTab nGX
+                        sATab = rawNodeToTab nSA
+                        sXTab = rawNodeToTab nSX
+                        fac = cholFn aTab
+                        v = solveWithFactor fac xTab
+                        symGA k i j = case uplo of
+                          LowerTri -> select (ixOrd j .<= ixOrd i) (gATab ! IxPair k (IxPair i j)) (gATab ! IxPair k (IxPair j i))
+                          UpperTri -> select (ixOrd j .>= ixOrd i) (gATab ! IxPair k (IxPair i j)) (gATab ! IxPair k (IxPair j i))
+                        -- wMat[i, k] = gX[k, i] - sum_j (symGA k i j) * v[j]
+                        wMat :: Tab (IxProd n r) (Expr a)
+                        wMat = forIx @(IxProd n r) $ \(IxPair i k) ->
+                          (gXTab ! IxPair k i) - sumIx @n (\j -> symGA k i j * (v ! j))
+                        -- gQ[k, ()] = 2 v^T gX_k - v^T gA_k v = v^T (gX_k + w_k)
+                        gQ :: Tab (IxProd r IxUnit) (Expr a)
+                        gQ = forIx @(IxProd r IxUnit) $ \(IxPair k _) ->
+                          sumIx @n (\i -> (v ! i) * ((gXTab ! IxPair k i) + (wMat ! IxPair i k)))
+                        trTrans = case uplo of
+                          LowerTri -> NoTrans
+                          UpperTri -> ConjTrans
+                        zMat :: Tab (IxProd n r) (Expr a)
+                        zMat = trsmFn @r SideLeft uplo trTrans NonUnitDiag fac wMat
+                        sAH = symByUplo sATab
+                        quadTerm =
+                          sumIx @r $ \k ->
+                            (diagD ! k) * sumIx @n (\i -> let z = zMat ! IxPair i k in z * z)
+                        sQVal =
+                          2 * sumIx @n (\i -> (v ! i) * (sXTab ! i))
+                            - sumIx @n (\i -> (v ! i) * sumIx @n (\j -> (sAH ! IxPair i j) * (v ! j)))
+                            + 2 * quadTerm
+                        sQ :: Tab IxUnit (Expr a)
+                        sQ = forIx @IxUnit (\_ -> sQVal)
+                     in ([toRawBox gQ], [toRawBox sQ])
+            _ -> error "invQuadFormADSpec(DOF): arity, scalar, or shape mismatch"
+     in (mkADPrimSpec "inv_quad_form" jvpRule vjpRule) {adpDOF = Just dofRule}

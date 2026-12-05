@@ -162,6 +162,7 @@ library
                       Janus.Tensor.AD.Inverse
                       Janus.Tensor.AD.Laplacian
                       Janus.Tensor.AD.Linalg
+                      Janus.Tensor.AD.Prim
                       Janus.Tensor.AD.Reverse
                       Janus.Tensor.AD.Types
                       Janus.Tensor.Algebra

@@ -106,6 +106,7 @@ test_tensor_ad_forward_reverse =
       testCase "Optics (IxIso transpose, IxPrism slice/pad, IxAffine window1D Conv1D) forward & reverse AD" checkOpticsAD,
       testCase "Polymorphic Dual & Rev (arXiv:1803.10228) + RevT MonadTrans + perturbation confusion immunity" checkPolymorphicDualAndRev,
       testCase "Custom open-world ScalarPrimSpec & KernelPrimSpec AD rules" checkCustomPrimADRules,
+      testCase "General Pure-DSL & Typed Kernel AD Primitives (customAD1/2, multi-out, residuals, O(1) tape)" checkGeneralPureDSLADPrimitives,
       testCase "4-way backend parity (IO = Argobots C = CUDAIO = CUDADejaFu) for jvp, vjp, grad & joint runValueAndGrad" checkFourWayADParity,
       testProperty "Hedgehog: jvp/vjp inner-product adjointness <J*v, u> == <v, J^T*u> on random nonlinear graphs" law_jvpVjpAdjointness
     ]
@@ -479,3 +480,171 @@ law_jvpVjpAdjointness = withTests 25 $ property $ do
       rhs = VS.sum (VS.zipWith (*) vVec jtu)
   diff lhs (\a b -> approxVal 1.0e-10 a b) rhs
   assert (approxVec 1.0e-5 fdJv jv)
+
+--------------------------------------------------------------------------------
+-- 7. General Pure-DSL & Typed Kernel AD Primitives
+--------------------------------------------------------------------------------
+
+checkGeneralPureDSLADPrimitives :: Assertion
+checkGeneralPureDSLADPrimitives = do
+  let cfg = defaultCompileConfig
+      xVec = VS.fromList [0.4, -0.7, 1.2, -0.3 :: Double]
+      vVec = VS.fromList [0.5, -0.2, 0.8, 0.3 :: Double]
+      vTab = fromListTab @(IxFin 4) vVec
+
+      -- 1) Straight-through estimator (STE) via customAD1:
+      --    primal = roundT(x), JVP = dx, VJP = barY (proves AD uses custom rule, not roundT's 0 derivative!)
+      steRound :: Tab (IxFin 4) (Expr Double) -> Tab (IxFin 4) (Expr Double)
+      steRound =
+        customAD1
+          "ste_round"
+          (\t -> forIx @(IxFin 4) (\i -> roundT (t ! i)))
+          (\_ _ dx -> dx)
+          (\_ _ barY -> barY)
+
+      steLoss :: Tab (IxFin 4) (Expr Double) -> Expr Double
+      steLoss t =
+        let y = steRound t
+         in sumIx @(IxFin 4) (\i -> (castT (ixOrd i) + 1.0) * (y ! i))
+
+  steVal <- runTensorIO cfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> steLoss t)) xVec
+  steGrad <- runTensorIO cfg emptyDimEnv (grad steLoss) xVec
+  steJvp <- runTensorIO cfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> snd (jvpScalar steLoss t vTab))) xVec
+  -- round([0.4, -0.7, 1.2, -0.3]) = [0, -1, 1, 0] => weighted sum = 1*0 + 2*(-1) + 3*1 + 4*0 = 1.0
+  assertBool "STE primal value" (approxVal 1e-12 1.0 (steVal VS.! 0))
+  assertVecApprox "STE custom VJP gradient" 1e-12 (VS.fromList [1.0, 2.0, 3.0, 4.0]) steGrad
+  assertBool "STE custom JVP" (approxVal 1e-12 (1 * 0.5 + 2 * (-0.2) + 3 * 0.8 + 4 * 0.3) (steJvp VS.! 0))
+
+  -- 2) Pure-DSL customAD2Scalar with interior multi-stage primal: verify exact JVP, VJP, 2nd-order HVP,
+  --    AND verify topoNodeCount does NOT include interior primal nodes!
+  let multiStagePrimal :: Tab (IxFin 4) (Expr Double) -> Tab (IxFin 4) (Expr Double) -> Expr Double
+      multiStagePrimal u w =
+        let h1 = letTab (forIx @(IxFin 4) (\i -> (u ! i) * (u ! i) + 1.0))
+            h2 = letTab (forIx @(IxFin 4) (\i -> sqrt (h1 ! i)))
+            h3 = letTab (forIx @(IxFin 4) (\i -> (h2 ! i) * (w ! i)))
+         in sumIx @(IxFin 4) (\i -> h3 ! i)
+
+      customWeightedHypot :: Tab (IxFin 4) (Expr Double) -> Tab (IxFin 4) (Expr Double) -> Expr Double
+      customWeightedHypot =
+        customAD2Scalar
+          "weighted_hypot"
+          multiStagePrimal
+          ( \u w _ du dw ->
+              sumIx @(IxFin 4) $ \i ->
+                let ui = u ! i
+                    wi = w ! i
+                    r = sqrt (ui * ui + 1.0)
+                 in (wi * ui / r) * (du ! i) + r * (dw ! i)
+          )
+          ( \u w _ barQ ->
+              let barU = forIx @(IxFin 4) (\i -> let ui = u ! i in barQ * (w ! i) * ui / sqrt (ui * ui + 1.0))
+                  barW = forIx @(IxFin 4) (\i -> let ui = u ! i in barQ * sqrt (ui * ui + 1.0))
+               in (barU, barW)
+          )
+
+      wConst = fromListTab @(IxFin 4) (VS.fromList [1.5, -0.5, 2.0, 0.75])
+      plainFn t = multiStagePrimal t wConst
+      customFn t = customWeightedHypot t wConst
+
+      -- Check AD tape node count: customAD2Scalar hides h1, h2, h3 from collectTopoNodes!
+      symX = inputTab @(IxFin 4) @Double "__tape_x"
+      plainTopo = topoNodeCount (buildNode (materialize (forIx @IxUnit (\_ -> plainFn symX))))
+      customTopo = topoNodeCount (buildNode (materialize (forIx @IxUnit (\_ -> customFn symX))))
+
+  assertBool
+    ("customAD2Scalar should reduce AD tape nodes (plain=" <> show plainTopo <> ", custom=" <> show customTopo <> ")")
+    (customTopo < plainTopo)
+
+  gPlain <- runTensorIO cfg emptyDimEnv (grad plainFn) xVec
+  gCustom <- runTensorIO cfg emptyDimEnv (grad customFn) xVec
+  jPlain <- runTensorIO cfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> snd (jvpScalar plainFn t vTab))) xVec
+  jCustom <- runTensorIO cfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> snd (jvpScalar customFn t vTab))) xVec
+  hvpPlain <- runTensorIO cfg emptyDimEnv (\t -> hvp plainFn t vTab) xVec
+  hvpCustom <- runTensorIO cfg emptyDimEnv (\t -> hvp customFn t vTab) xVec
+  assertVecApprox "customAD2Scalar grad == plain" 1e-12 gPlain gCustom
+  assertBool "customAD2Scalar jvp == plain" (approxVal 1e-12 (jPlain VS.! 0) (jCustom VS.! 0))
+  assertVecApprox "customAD2Scalar 2nd-order HVP == plain" 1e-11 hvpPlain hvpCustom
+
+  -- 3) Multi-output pure-DSL custom primitive (callADPrim2): f(x) = (sin x, cos x)
+  let sinCosSpec :: ADPrimSpec '[ '(IxFin 4, Double)] '[ '(IxFin 4, Double), '(IxFin 4, Double)]
+      sinCosSpec =
+        mkADPrimSpec
+          "sincos_pair"
+          ( \(HTCons _ HTNil) (HTCons sOut (HTCons cOut HTNil)) (HTCons dx HTNil) ->
+              HTCons
+                (forIx @(IxFin 4) (\i -> (cOut ! i) * (dx ! i)))
+                (HTCons (forIx @(IxFin 4) (\i -> negate (sOut ! i) * (dx ! i))) HTNil)
+          )
+          ( \(HTCons _ HTNil) (HTCons sOut (HTCons cOut HTNil)) (HTCons barS (HTCons barC HTNil)) ->
+              HTCons (forIx @(IxFin 4) (\i -> (cOut ! i) * (barS ! i) - (sOut ! i) * (barC ! i))) HTNil
+          )
+      sinCosCustom :: Tab (IxFin 4) (Expr Double) -> (Tab (IxFin 4) (Expr Double), Tab (IxFin 4) (Expr Double))
+      sinCosCustom x =
+        callADPrim2
+          sinCosSpec
+          (\(HTCons px HTNil) -> (forIx @(IxFin 4) (\i -> sin (px ! i)), forIx @(IxFin 4) (\i -> cos (px ! i))))
+          (HTCons x HTNil)
+      sinCosLoss t =
+        let (s, c) = sinCosCustom t
+         in sumIx @(IxFin 4) (\i -> (castT (ixOrd i) + 1.0) * (s ! i) + 0.5 * (c ! i) * (c ! i))
+      sinCosRef t =
+        sumIx @(IxFin 4) (\i -> (castT (ixOrd i) + 1.0) * sin (t ! i) + 0.5 * cos (t ! i) * cos (t ! i))
+
+  gSC_Ref <- runTensorIO cfg emptyDimEnv (grad sinCosRef) xVec
+  gSC_Cus <- runTensorIO cfg emptyDimEnv (grad sinCosLoss) xVec
+  jSC_Ref <- runTensorIO cfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> snd (jvpScalar sinCosRef t vTab))) xVec
+  jSC_Cus <- runTensorIO cfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> snd (jvpScalar sinCosLoss t vTab))) xVec
+  hSC_Ref <- runTensorIO cfg emptyDimEnv (\t -> hvp sinCosRef t vTab) xVec
+  hSC_Cus <- runTensorIO cfg emptyDimEnv (\t -> hvp sinCosLoss t vTab) xVec
+  assertVecApprox "callADPrim2 multi-out grad" 1e-12 gSC_Ref gSC_Cus
+  assertBool "callADPrim2 multi-out jvp" (approxVal 1e-12 (jSC_Ref VS.! 0) (jSC_Cus VS.! 0))
+  assertVecApprox "callADPrim2 multi-out 2nd-order HVP" 1e-11 hSC_Ref hSC_Cus
+
+  -- 4) customVJPWithResiduals (JAX custom_vjp style): softmax-like normalized exp saving only log-sum-exp scalar!
+  let normExpRes :: Tab (IxFin 4) (Expr Double) -> Tab (IxFin 4) (Expr Double)
+      normExpRes =
+        customVJPWithResiduals
+          "norm_exp_res"
+          ( \x ->
+              let ex = forIx @(IxFin 4) (\i -> exp (x ! i))
+                  s = sumIx @(IxFin 4) (ex !)
+                  y = forIx @(IxFin 4) (\i -> (ex ! i) / s)
+               in (y, y)
+          )
+          ( \y barY ->
+              let dotYB = sumIx @(IxFin 4) (\i -> (y ! i) * (barY ! i))
+               in forIx @(IxFin 4) (\i -> (y ! i) * ((barY ! i) - dotYB))
+          )
+      normExpLoss t =
+        let y = normExpRes t
+         in sumIx @(IxFin 4) (\i -> (castT (ixOrd i) + 1.0) * (y ! i) * (y ! i))
+      normExpRef t =
+        let ex = forIx @(IxFin 4) (\i -> exp (t ! i))
+            s = sumIx @(IxFin 4) (ex !)
+            y = forIx @(IxFin 4) (\i -> (ex ! i) / s)
+         in sumIx @(IxFin 4) (\i -> (castT (ixOrd i) + 1.0) * (y ! i) * (y ! i))
+
+  gNE_Ref <- runTensorIO cfg emptyDimEnv (grad normExpRef) xVec
+  gNE_Cus <- runTensorIO cfg emptyDimEnv (grad normExpLoss) xVec
+  hNE_Ref <- runTensorIO cfg emptyDimEnv (\t -> hvp normExpRef t vTab) xVec
+  hNE_Cus <- runTensorIO cfg emptyDimEnv (\t -> hvp normExpLoss t vTab) xVec
+  assertVecApprox "customVJPWithResiduals grad" 1e-12 gNE_Ref gNE_Cus
+  assertVecApprox "customVJPWithResiduals 2nd-order HVP" 1e-11 hNE_Ref hNE_Cus
+
+  -- 5) Typed attachKernelAD1 (zero SomeRawNodeAny / eqT / eqSIx boilerplate!)
+  let typedKSpec :: KernelPrimSpec '[ '(IxFin 4, Double)] '[ '(IxFin 4, Double)]
+      typedKSpec =
+        attachKernelAD1
+          "typed_cube4"
+          (\x _ dx -> forIx @(IxFin 4) (\i -> 3 * (x ! i) * (x ! i) * (dx ! i)))
+          (\x _ barY -> forIx @(IxFin 4) (\i -> 3 * (x ! i) * (x ! i) * (barY ! i)))
+          ( mkKernelPrimCPU "typed_cube4" (six @(IxFin 4)) $ \(HVCons inV HVNil) outV ->
+              forM_ [0 .. 3 :: Int64] $ \idx -> do
+                v <- peekElemOff (tvPtr inV) (fromIntegral idx)
+                pokeElemOff (tvPtr outV) (v * v * v) (fromIntegral idx)
+          )
+      typedKFn t = sumIx @(IxFin 4) (\i -> callKernelPrim typedKSpec (HTCons t HTNil) ! i)
+  gTK <- runTensorIO cfg emptyDimEnv (grad typedKFn) xVec
+  jTK <- runTensorIO cfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> snd (jvpScalar typedKFn t vTab))) xVec
+  assertVecApprox "attachKernelAD1 grad" 1e-12 (VS.map (\x -> 3 * x * x) xVec) gTK
+  assertBool "attachKernelAD1 jvp" (approxVal 1e-12 (VS.sum (VS.zipWith (\x d -> 3 * x * x * d) xVec vVec)) (jTK VS.! 0))
