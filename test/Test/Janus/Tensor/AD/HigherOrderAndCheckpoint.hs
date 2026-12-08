@@ -34,7 +34,7 @@ import Janus.Tensor.Contract.Plan (defaultPlanConfig)
 import Janus.Tensor.DSL
 import Janus.Tensor.IR (Expr, Tab, buildNode, materialize)
 import Janus.Tensor.Index
-import Janus.Tensor.Linalg (matmul)
+import Janus.Tensor.Linalg (cholesky, eyeTab, matmul, quadrance, solveLowerTri, tabFromList)
 import Janus.Tensor.Lower.CPU (CompileConfig (..), defaultCompileConfig)
 import Janus.Tensor.Lower.CUDA
   ( CUDACompileConfig (..),
@@ -94,6 +94,7 @@ test_tensor_ad_higher_order_checkpoint =
       testCase "3rd-order derivatives: jvp(hvp f) == FD(hvp) & nthDeriv 3 (incl. lgamma -> digamma -> trigamma -> tetragamma)" checkThirdOrderAD,
       testCase "Nested polymorphic AD: Dual(Dual), Dual(Rev), Rev(Dual), Rev(Rev)" checkNestedPolymorphicAD,
       testCase "Explicit checkpoint / checkpointTab / checkpointExpr / checkpointFn & O(sqrt T) checkpointScanIx (4-way parity)" checkExplicitAndScanCheckpointing,
+      testCase "Scoped remat (remat1/2/Out2) + O(K) nested CheckpointRegion + automatic fwd/bwd CSE scratchpad isolation" checkScopedRematAndCSEIsolation,
       testCase "Joint valueAndGrad with Checkmate MILP memory budget shrinks scratchpad & preserves 4-way parity" checkCheckmateMemoryBudgetAD
     ]
 
@@ -345,3 +346,171 @@ checkCheckmateMemoryBudgetAD = do
   assertVecApprox "Checkmate grad C vs free" 1e-10 gFree gC
   assertVecApprox "Checkmate grad CUDA vs free" 1e-10 gFree gCU
   assertVecApprox "Checkmate grad CUDADejaFu vs free" 1e-10 gFree gDF
+
+--------------------------------------------------------------------------------
+-- 6. Scoped Rematerialization (`remat*`), O(K) Nested Checkpoint & CSE Isolation
+--------------------------------------------------------------------------------
+
+checkScopedRematAndCSEIsolation :: Assertion
+checkScopedRematAndCSEIsolation = do
+  bCfg <- getBuildCfg
+  let cfg = defaultCompileConfig {ccUseParallel = True, ccParallelThreshold = 1}
+      ilpCfg = defaultCompileConfig {ccOptBackend = OptILP defaultCPUILPConfig, ccUseParallel = True}
+      cuCfg = defaultCUDACompileConfig {cudaBlockSize = 8}
+      xVec = VS.fromList [0.35, -0.55, 0.72, -0.25 :: Double]
+      vVec = VS.fromList [0.4, -0.3, 0.6, 0.2 :: Double]
+      vTab = fromListTab @(IxFin 4) vVec
+
+      -- 1) Parity of remat1, remat1Scalar, remat2, remat2Scalar, rematOut2 across
+      --    grad, jvp, 2nd-order HVP (hvp == vhp == hvpRevOverRev), DOF & 4 backends
+      blockFn :: Tab (IxFin 4) (Expr Double) -> Tab (IxFin 4) (Expr Double)
+      blockFn u =
+        let h1 = letTab (forIx @(IxFin 4) (\i -> sin (u ! i) + 0.3 * (u ! i) * (u ! i)))
+         in letTab (forIx @(IxFin 4) (\i -> exp (0.4 * (h1 ! i)) + cos (u ! i)))
+
+      pairFn :: Tab (IxFin 4) (Expr Double) -> (Tab (IxFin 4) (Expr Double), Tab (IxFin 4) (Expr Double))
+      pairFn u =
+        let h = blockFn u
+         in (forIx @(IxFin 4) (\i -> (h ! i) * 0.7 + (u ! i)), forIx @(IxFin 4) (\i -> tanh (h ! i)))
+
+      plainLoss :: Tab (IxFin 4) (Expr Double) -> Expr Double
+      plainLoss x =
+        let h = blockFn x
+            (p1, p2) = pairFn h
+         in sumIx @(IxFin 4) (\i -> (p1 ! i) * (p2 ! i) + 0.5 * (p2 ! i) * (p2 ! i))
+
+      rematLoss :: Tab (IxFin 4) (Expr Double) -> Expr Double
+      rematLoss x =
+        let h = remat1 "blk" blockFn x
+            (p1, p2) = rematOut2 "pair" (\(HTCons u HTNil) -> pairFn u) (HTCons h HTNil)
+         in remat2Scalar "combine" (\a b -> sumIx @(IxFin 4) (\i -> (a ! i) * (b ! i) + 0.5 * (b ! i) * (b ! i))) p1 p2
+
+  gPlain <- runTensorIO cfg emptyDimEnv (grad plainLoss) xVec
+  gRemIO <- runTensorIO cfg emptyDimEnv (grad rematLoss) xVec
+  gRemC <- runTensorC bCfg ilpCfg emptyDimEnv (grad rematLoss) xVec
+  gRemCU <- runTensorCUDAIO cuCfg emptyDimEnv (grad rematLoss) xVec
+  (eDF, _) <- runTensorCUDADejaFu cuCfg emptyDimEnv (grad rematLoss) xVec
+  gRemDF <- either (\c -> assertFailure ("remat grad CUDADejaFu failed: " <> show c)) pure eDF
+
+  assertVecApprox "remat grad IO == plain" 1e-11 gPlain gRemIO
+  assertVecApprox "remat grad C == plain" 1e-11 gPlain gRemC
+  assertVecApprox "remat grad CUDA == plain" 1e-11 gPlain gRemCU
+  assertVecApprox "remat grad CUDADejaFu == plain" 1e-11 gPlain gRemDF
+
+  -- JVP, 2nd-order HVP (3-way), and Forward Laplacian DOF through remat
+  jPlain <- runTensorIO cfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> snd (jvpScalar plainLoss t vTab))) xVec
+  jRem <- runTensorIO cfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> snd (jvpScalar rematLoss t vTab))) xVec
+  assertBool "remat jvp == plain" (approxVal 1e-11 (jPlain VS.! 0) (jRem VS.! 0))
+
+  hvpPlain <- runTensorIO cfg emptyDimEnv (\t -> hvp plainLoss t vTab) xVec
+  hvpFR <- runTensorIO cfg emptyDimEnv (\t -> hvp rematLoss t vTab) xVec
+  hvpRF <- runTensorIO cfg emptyDimEnv (\t -> vhp rematLoss t vTab) xVec
+  hvpRR <- runTensorIO cfg emptyDimEnv (\t -> hvpRevOverRev rematLoss t vTab) xVec
+  assertVecApprox "remat hvp == plain" 1e-10 hvpPlain hvpFR
+  assertVecApprox "remat vhp == hvp" 1e-10 hvpFR hvpRF
+  assertVecApprox "remat hvpRevOverRev == hvp" 1e-10 hvpFR hvpRR
+
+  lapPlain <- runTensorIO cfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> laplacian plainLoss t)) xVec
+  lapRem <- runTensorIO cfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> laplacian rematLoss t)) xVec
+  assertBool "remat DOF laplacian == plain" (approxVal 1e-10 (lapPlain VS.! 0) (lapRem VS.! 0))
+
+  -- 2) Mixed scalar type checkpoint & remat (Complex Double inputs -> Double output)
+  let cplxPlain :: Tab (IxFin 4) (Expr Double) -> Expr Double
+      cplxPlain r =
+        let z = forIx @(IxFin 4) (\i -> mkComplexT (r ! i) (0.5 * (r ! i) + 0.1))
+            w = forIx @(IxFin 4) (\i -> (z ! i) * (z ! i) + conjT (z ! i))
+         in sumIx @(IxFin 4) (\i -> realPartT ((w ! i) * conjT (w ! i)))
+
+      cplxRemat :: Tab (IxFin 4) (Expr Double) -> Expr Double
+      cplxRemat r =
+        let z = forIx @(IxFin 4) (\i -> mkComplexT (r ! i) (0.5 * (r ! i) + 0.1))
+         in remat1Scalar "cplx_norm" (\zt ->
+              let w = letTab (forIx @(IxFin 4) (\i -> (zt ! i) * (zt ! i) + conjT (zt ! i)))
+               in sumIx @(IxFin 4) (\i -> realPartT ((w ! i) * conjT (w ! i)))) z
+
+      cplxCkpt :: Tab (IxFin 4) (Expr Double) -> Expr Double
+      cplxCkpt r =
+        let z = forIx @(IxFin 4) (\i -> mkComplexT (r ! i) (0.5 * (r ! i) + 0.1))
+            qTab = checkpoint (forIx @IxUnit (\_ ->
+              let w = letTab (forIx @(IxFin 4) (\i -> (z ! i) * (z ! i) + conjT (z ! i)))
+               in sumIx @(IxFin 4) (\i -> realPartT ((w ! i) * conjT (w ! i)))))
+         in qTab ! IxUnit
+
+  gCP <- runTensorIO cfg emptyDimEnv (grad cplxPlain) xVec
+  gCR <- runTensorIO cfg emptyDimEnv (grad cplxRemat) xVec
+  gCC <- runTensorIO cfg emptyDimEnv (grad cplxCkpt) xVec
+  assertVecApprox "mixed real/complex remat1Scalar grad == plain" 1e-11 gCP gCR
+  assertVecApprox "mixed real/complex CheckpointRegion grad == plain" 1e-11 gCP gCC
+
+  -- 3) Automatic fwd/bwd CSE isolation & tape/scratchpad reduction WITHOUT withMemoryBudget!
+  --    Wrap naive cholesky + solveLowerTri + quadrance in remat2Scalar across a 4-step 16x16 chain:
+  let nM = 16 :: Int
+      spd16 =
+        VS.generate (nM * nM) $ \idx ->
+          let i = idx `div` nM
+              j = idx `mod` nM
+              off = 0.08 * sin (fromIntegral (i + j + 1) * 0.31)
+           in if i == j then fromIntegral nM + 1.5 + 0.1 * fromIntegral i else off
+      x16Const = tabFromList @(IxFin 16) [lit (sin (fromIntegral (i + 1) * 0.23) + 0.2) | i <- [0 .. nM - 1]]
+      eye16 :: Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Double)
+      eye16 = eyeTab
+
+      stepMat :: Int -> Expr Double -> Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Double) -> Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Double)
+      stepMat k qPrev a =
+        let shift = lit (0.15 * fromIntegral k) + 0.02 * sin qPrev
+         in forIx @(IxProd (IxFin 16) (IxFin 16)) (\ij -> (a ! ij) + shift * (eye16 ! ij))
+
+      evalNaive mat xv =
+        let l = cholesky mat
+            y = solveLowerTri l xv
+         in quadrance y
+
+      chainNaive a =
+        let q0 = evalNaive a x16Const
+            q1 = evalNaive (stepMat 1 q0 a) x16Const
+            q2 = evalNaive (stepMat 2 q1 a) x16Const
+            q3 = evalNaive (stepMat 3 q2 a) x16Const
+         in q0 + q1 + q2 + q3
+
+      chainRemat a =
+        let q0 = remat2Scalar "s0" evalNaive a x16Const
+            q1 = remat2Scalar "s1" evalNaive (stepMat 1 q0 a) x16Const
+            q2 = remat2Scalar "s2" evalNaive (stepMat 2 q1 a) x16Const
+            q3 = remat2Scalar "s3" evalNaive (stepMat 3 q2 a) x16Const
+         in q0 + q1 + q2 + q3
+
+      symA16 = inputTab @(IxProd (IxFin 16) (IxFin 16)) @Double "__remat_a16"
+      topoNaive = topoNodeCount (buildNode (materialize (forIx @IxUnit (\_ -> chainNaive symA16))))
+      topoRemat = topoNodeCount (buildNode (materialize (forIx @IxUnit (\_ -> chainRemat symA16))))
+
+      (vN, gN) = valueAndGrad chainNaive symA16
+      (vR, gR) = valueAndGrad chainRemat symA16
+      planN =
+        optimizeMultiToClusterPlan
+          defaultCPUILPConfig
+          defaultPlanConfig
+          emptyDimEnv
+          [SomeRawNode (buildNode (materialize (forIx @IxUnit (\_ -> vN)))), SomeRawNode (buildNode (materialize gN))]
+      planR =
+        optimizeMultiToClusterPlan
+          defaultCPUILPConfig
+          defaultPlanConfig
+          emptyDimEnv
+          [SomeRawNode (buildNode (materialize (forIx @IxUnit (\_ -> vR)))), SomeRawNode (buildNode (materialize gR))]
+
+  assertBool
+    ("remat2Scalar tape node count (" <> show topoRemat <> ") should be strictly smaller than naive (" <> show topoNaive <> ")")
+    (topoRemat < topoNaive)
+  assertBool
+    ( "remat2Scalar joint valueAndGrad scratchpad WITHOUT memory budget ("
+        <> show (cpScratchBytes planR)
+        <> " B) should be strictly smaller than naive ("
+        <> show (cpScratchBytes planN)
+        <> " B)"
+    )
+    (cpScratchBytes planR < cpScratchBytes planN)
+
+  (vNaiveC, gNaiveC) <- runValueAndGradC bCfg ilpCfg emptyDimEnv chainNaive spd16
+  (vRematC, gRematC) <- runValueAndGradC bCfg ilpCfg emptyDimEnv chainRemat spd16
+  assertBool "remat2Scalar chain value == naive (C ILP)" (approxVal 1e-11 vNaiveC vRematC)
+  assertVecApprox "remat2Scalar chain grad == naive (C ILP)" 1e-10 gNaiveC gRematC

@@ -22,15 +22,29 @@ module Janus.Tensor.Lower.CUDA.Linalg
   ( -- * Launch Config Helpers
     cudaTrsmLaunch,
     cudaCholeskyLaunch,
+    cudaCholeskySolveLaunch,
     cudaInvQuadFormLaunch,
+    cudaInvBilinearFormLaunch,
+    cudaInvQuadFormMatLaunch,
+    cudaTraceInvQuadFormLaunch,
+    cudaLogdetSPDLaunch,
+    cudaLogdetAndInvQuadFormLaunch,
     cudaLULaunch,
+    cudaSolveLinearLaunch,
     cudaSymEighLaunch,
 
     -- * Polymorphic CmdCUDA Kernels
     cudaTrsmKernel,
     cudaCholeskyKernel,
+    cudaCholeskySolveKernel,
     cudaInvQuadFormKernel,
+    cudaInvBilinearFormKernel,
+    cudaInvQuadFormMatKernel,
+    cudaTraceInvQuadFormKernel,
+    cudaLogdetSPDKernel,
+    cudaLogdetAndInvQuadFormKernel,
     cudaLUKernel,
+    cudaSolveLinearKernel,
     cudaSymEighKernel,
   )
 where
@@ -86,11 +100,32 @@ cudaTrsmLaunch SideRight m _n = mkCoopLaunch m
 cudaCholeskyLaunch :: Int -> CUlaunchConfig
 cudaCholeskyLaunch = mkCoopLaunch
 
+cudaCholeskySolveLaunch :: Int -> Int -> CUlaunchConfig
+cudaCholeskySolveLaunch n k = mkCoopLaunch (max n k)
+
 cudaInvQuadFormLaunch :: Int -> CUlaunchConfig
 cudaInvQuadFormLaunch = mkCoopLaunch
 
+cudaInvBilinearFormLaunch :: Int -> CUlaunchConfig
+cudaInvBilinearFormLaunch = mkCoopLaunch
+
+cudaInvQuadFormMatLaunch :: Int -> Int -> CUlaunchConfig
+cudaInvQuadFormMatLaunch n k = mkCoopLaunch (max n (k * k))
+
+cudaTraceInvQuadFormLaunch :: Int -> Int -> CUlaunchConfig
+cudaTraceInvQuadFormLaunch n k = mkCoopLaunch (max n k)
+
+cudaLogdetSPDLaunch :: Int -> CUlaunchConfig
+cudaLogdetSPDLaunch = mkCoopLaunch
+
+cudaLogdetAndInvQuadFormLaunch :: Int -> CUlaunchConfig
+cudaLogdetAndInvQuadFormLaunch = mkCoopLaunch
+
 cudaLULaunch :: Int -> CUlaunchConfig
 cudaLULaunch = mkCoopLaunch
+
+cudaSolveLinearLaunch :: Int -> Int -> CUlaunchConfig
+cudaSolveLinearLaunch n k = mkCoopLaunch (max n k)
 
 cudaSymEighLaunch :: Int -> CUlaunchConfig
 cudaSymEighLaunch = mkCoopLaunch
@@ -738,6 +773,300 @@ cudaInvQuadFormKernel uplo nDim extraBuf aPtr xPtr outPtr =
         pokeElemOff outP s 0
 
 --------------------------------------------------------------------------------
+-- 3C. CUDA Atomic Cholesky Solve (POSV), Matrix/Trace Quadratic Forms & LogDet
+--------------------------------------------------------------------------------
+
+cudaSumSqFlat ::
+  forall a m e.
+  (CmdCUDA m e, TensorScalar a) =>
+  e Int64 ->
+  e (Ptr a) ->
+  e (Ptr (RealPart a)) ->
+  m ()
+cudaSumSqFlat len yPtr outPtr =
+  withJanusType @Int64 @e $
+    case getScalarTag @a of
+      TagFloat -> goReal @Float len yPtr outPtr
+      TagDouble -> goReal @Double len yPtr outPtr
+      TagCFloat -> goComplex @Float len (fromVoidPtr (toVoidPtr yPtr)) outPtr
+      TagCDouble -> goComplex @Double len (fromVoidPtr (toVoidPtr yPtr)) outPtr
+  where
+    goReal :: forall r. (TensorScalar r, Num (e r)) => e Int64 -> e (Ptr r) -> e (Ptr r) -> m ()
+    goReal nE yP outP =
+      withJanusType @r @e $ do
+        acc <- newRef (0 :: e r)
+        rangeM 0 nE $ \i -> do
+          v <- peekElemOff yP i
+          cur <- readRef acc
+          writeRef acc (cur + v * v)
+        s <- readRef acc
+        pokeElemOff outP s 0
+
+    goComplex :: forall r. (TensorScalar r, Num (e r)) => e Int64 -> e (Ptr r) -> e (Ptr r) -> m ()
+    goComplex nE yR outP =
+      withJanusType @r @e $ do
+        acc <- newRef (0 :: e r)
+        rangeM 0 nE $ \i -> do
+          (vr, vi) <- peekC yR i
+          cur <- readRef acc
+          writeRef acc (cur + vr * vr + vi * vi)
+        s <- readRef acc
+        pokeElemOff outP s 0
+
+cudaLogdetFromCholeskyDiag ::
+  forall a m e.
+  (CmdCUDA m e, TensorScalar a) =>
+  e Int64 ->
+  e (Ptr a) ->
+  e (Ptr (RealPart a)) ->
+  m ()
+cudaLogdetFromCholeskyDiag nE facPtr outPtr =
+  withJanusType @Int64 @e $
+    case getScalarTag @a of
+      TagFloat -> goReal @Float nE facPtr outPtr
+      TagDouble -> goReal @Double nE facPtr outPtr
+      TagCFloat -> goComplex @Float nE (fromVoidPtr (toVoidPtr facPtr)) outPtr
+      TagCDouble -> goComplex @Double nE (fromVoidPtr (toVoidPtr facPtr)) outPtr
+  where
+    goReal :: forall r. (TensorScalar r, Floating (e r)) => e Int64 -> e (Ptr r) -> e (Ptr r) -> m ()
+    goReal len fP outP =
+      withJanusType @r @e $ do
+        acc <- newRef (0 :: e r)
+        rangeM 0 len $ \i -> do
+          d <- peekElemOff fP (i * len + i)
+          cur <- readRef acc
+          writeRef acc (cur + log d)
+        s <- readRef acc
+        pokeElemOff outP (2 * s) 0
+
+    goComplex :: forall r. (TensorScalar r, Floating (e r)) => e Int64 -> e (Ptr r) -> e (Ptr r) -> m ()
+    goComplex len fR outP =
+      withJanusType @r @e $ do
+        acc <- newRef (0 :: e r)
+        rangeM 0 len $ \i -> do
+          (d, _) <- peekC fR (i * len + i)
+          cur <- readRef acc
+          writeRef acc (cur + log d)
+        s <- readRef acc
+        pokeElemOff outP (2 * s) 0
+
+cudaZeroRealPart ::
+  forall a m e.
+  (CmdCUDA m e, TensorScalar a) =>
+  e (Ptr (RealPart a)) ->
+  m ()
+cudaZeroRealPart outPtr =
+  case getScalarTag @a of
+    TagFloat -> withJanusType @Float @e $ pokeElemOff outPtr 0 0
+    TagDouble -> withJanusType @Double @e $ pokeElemOff outPtr 0 0
+    TagCFloat -> withJanusType @Float @e $ pokeElemOff outPtr 0 0
+    TagCDouble -> withJanusType @Double @e $ pokeElemOff outPtr 0 0
+
+cudaCholeskySolveKernel ::
+  forall a m e.
+  (CmdCUDA m e, TensorScalar a) =>
+  TriUplo ->
+  Int -> -- n
+  Int -> -- k
+  e (Ptr Word8) ->
+  e (Ptr a) -> -- A
+  e (Ptr a) -> -- B
+  e (Ptr a) -> -- X
+  m ()
+cudaCholeskySolveKernel uplo nDim kDim extraBuf aPtr bPtr xPtr =
+  withJanusType @Int64 @e $ do
+    let nE = fromIntegral nDim :: e Int64
+        kE = fromIntegral kDim :: e Int64
+        facPtr = fromVoidPtr (toVoidPtr extraBuf) :: e (Ptr a)
+    whenM_ ((nE `gt` 0) `land` (kE `gt` 0)) $ do
+      cudaCholeskyKernel uplo nDim aPtr facPtr
+      syncBlock
+      case uplo of
+        LowerTri -> do
+          cudaTrsmKernel SideLeft LowerTri NoTrans NonUnitDiag nDim kDim facPtr bPtr xPtr
+          syncBlock
+          cudaTrsmKernel SideLeft LowerTri ConjTrans NonUnitDiag nDim kDim facPtr xPtr xPtr
+          syncBlock
+        UpperTri -> do
+          cudaTrsmKernel SideLeft UpperTri ConjTrans NonUnitDiag nDim kDim facPtr bPtr xPtr
+          syncBlock
+          cudaTrsmKernel SideLeft UpperTri NoTrans NonUnitDiag nDim kDim facPtr xPtr xPtr
+          syncBlock
+
+cudaInvQuadFormMatKernel ::
+  forall a m e.
+  (CmdCUDA m e, TensorScalar a) =>
+  TriUplo ->
+  Int -> -- n
+  Int -> -- k
+  e (Ptr Word8) ->
+  e (Ptr a) -> -- A (n x n)
+  e (Ptr a) -> -- B (n x k)
+  e (Ptr a) -> -- Q (k x k)
+  m ()
+cudaInvQuadFormMatKernel uplo nDim kDim extraBuf aPtr bPtr qPtr =
+  withJanusType @Word8 @e $
+    withJanusType @Int64 @e $ do
+      ti <- ask
+      let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+          bdim = toIntegral (_cudaThreadInfoBlockDimX ti) :: e Int64
+          nE = fromIntegral nDim :: e Int64
+          kE = fromIntegral kDim :: e Int64
+          elemB = sizeOf (undefined :: a)
+          n' = max 1 nDim
+          facBytes = align64 (n' * n' * elemB)
+          facPtr = fromVoidPtr (toVoidPtr extraBuf) :: e (Ptr a)
+          yPtr = fromVoidPtr (toVoidPtr (ptrIndex extraBuf (fromIntegral facBytes))) :: e (Ptr a)
+          trTrans = case uplo of
+            LowerTri -> NoTrans
+            UpperTri -> ConjTrans
+      whenM_ (kE `gt` 0) $
+        if nDim <= 0
+          then forThreadRange tid bdim 0 (kE * kE) $ \idx ->
+            case getScalarTag @a of
+              TagFloat -> withJanusType @Float @e $ pokeElemOff qPtr 0 idx
+              TagDouble -> withJanusType @Double @e $ pokeElemOff qPtr 0 idx
+              TagCFloat -> withJanusType @Float @e $ pokeC (fromVoidPtr (toVoidPtr qPtr) :: e (Ptr Float)) (0, 0) idx
+              TagCDouble -> withJanusType @Double @e $ pokeC (fromVoidPtr (toVoidPtr qPtr) :: e (Ptr Double)) (0, 0) idx
+          else do
+            cudaCholeskyKernel uplo nDim aPtr facPtr
+            syncBlock
+            cudaTrsmKernel SideLeft uplo trTrans NonUnitDiag nDim kDim facPtr bPtr yPtr
+            syncBlock
+            forThreadRange tid bdim 0 (kE * kE) $ \idx -> do
+              let p = idx `quotient` kE
+                  q = idx `remainder` kE
+              case getScalarTag @a of
+                TagFloat -> dotColReal @Float nE kE p q yPtr qPtr idx
+                TagDouble -> dotColReal @Double nE kE p q yPtr qPtr idx
+                TagCFloat -> dotColComplex @Float nE kE p q (fromVoidPtr (toVoidPtr yPtr)) (fromVoidPtr (toVoidPtr qPtr)) idx
+                TagCDouble -> dotColComplex @Double nE kE p q (fromVoidPtr (toVoidPtr yPtr)) (fromVoidPtr (toVoidPtr qPtr)) idx
+  where
+    dotColReal :: forall r. (TensorScalar r, Num (e r)) => e Int64 -> e Int64 -> e Int64 -> e Int64 -> e (Ptr r) -> e (Ptr r) -> e Int64 -> m ()
+    dotColReal nE kE p q yP qP idx =
+      withJanusType @r @e $ do
+        acc <- newRef (0 :: e r)
+        rangeM 0 nE $ \i -> do
+          yip <- peekElemOff yP (i * kE + p)
+          yiq <- peekElemOff yP (i * kE + q)
+          cur <- readRef acc
+          writeRef acc (cur + yip * yiq)
+        s <- readRef acc
+        pokeElemOff qP s idx
+
+    dotColComplex :: forall r. (TensorScalar r, Num (e r)) => e Int64 -> e Int64 -> e Int64 -> e Int64 -> e (Ptr r) -> e (Ptr r) -> e Int64 -> m ()
+    dotColComplex nE kE p q yR qR idx =
+      withJanusType @r @e $ do
+        accR <- newRef (0 :: e r)
+        accI <- newRef (0 :: e r)
+        rangeM 0 nE $ \i -> do
+          yip <- peekC yR (i * kE + p)
+          yiq <- peekC yR (i * kE + q)
+          let (pr, pi_) = cConjMulE yip yiq
+          cr <- readRef accR
+          ci <- readRef accI
+          writeRef accR (cr + pr)
+          writeRef accI (ci + pi_)
+        sr <- readRef accR
+        si <- readRef accI
+        pokeC qR (sr, si) idx
+
+cudaTraceInvQuadFormKernel ::
+  forall a m e.
+  (CmdCUDA m e, TensorScalar a) =>
+  TriUplo ->
+  Int -> -- n
+  Int -> -- k
+  e (Ptr Word8) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  e (Ptr (RealPart a)) ->
+  m ()
+cudaTraceInvQuadFormKernel uplo nDim kDim extraBuf aPtr bPtr outPtr =
+  withJanusType @Word8 @e $
+    withJanusType @Int64 @e $ do
+      ti <- ask
+      let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+          nE = fromIntegral nDim :: e Int64
+          kE = fromIntegral kDim :: e Int64
+          elemB = sizeOf (undefined :: a)
+          n' = max 1 nDim
+          facBytes = align64 (n' * n' * elemB)
+          facPtr = fromVoidPtr (toVoidPtr extraBuf) :: e (Ptr a)
+          yPtr = fromVoidPtr (toVoidPtr (ptrIndex extraBuf (fromIntegral facBytes))) :: e (Ptr a)
+          trTrans = case uplo of
+            LowerTri -> NoTrans
+            UpperTri -> ConjTrans
+      if nDim <= 0 || kDim <= 0
+        then whenM_ (tid `eq` 0) (cudaZeroRealPart @a outPtr)
+        else do
+          cudaCholeskyKernel uplo nDim aPtr facPtr
+          syncBlock
+          cudaTrsmKernel SideLeft uplo trTrans NonUnitDiag nDim kDim facPtr bPtr yPtr
+          syncBlock
+          whenM_ (tid `eq` 0) (cudaSumSqFlat (nE * kE) yPtr outPtr)
+
+cudaLogdetSPDKernel ::
+  forall a m e.
+  (CmdCUDA m e, TensorScalar a) =>
+  TriUplo ->
+  Int ->
+  e (Ptr Word8) ->
+  e (Ptr a) ->
+  e (Ptr (RealPart a)) ->
+  m ()
+cudaLogdetSPDKernel uplo nDim extraBuf aPtr outPtr =
+  withJanusType @Int64 @e $ do
+    ti <- ask
+    let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+        nE = fromIntegral nDim :: e Int64
+        facPtr = fromVoidPtr (toVoidPtr extraBuf) :: e (Ptr a)
+    if nDim <= 0
+      then whenM_ (tid `eq` 0) (cudaZeroRealPart @a outPtr)
+      else do
+        cudaCholeskyKernel uplo nDim aPtr facPtr
+        syncBlock
+        whenM_ (tid `eq` 0) (cudaLogdetFromCholeskyDiag nE facPtr outPtr)
+
+cudaLogdetAndInvQuadFormKernel ::
+  forall a m e.
+  (CmdCUDA m e, TensorScalar a) =>
+  TriUplo ->
+  Int ->
+  e (Ptr Word8) ->
+  e (Ptr a) -> -- A
+  e (Ptr a) -> -- x
+  e (Ptr (RealPart a)) -> -- logdet out
+  e (Ptr (RealPart a)) -> -- quad out
+  m ()
+cudaLogdetAndInvQuadFormKernel uplo nDim extraBuf aPtr xPtr logdetOutPtr quadOutPtr =
+  withJanusType @Word8 @e $
+    withJanusType @Int64 @e $ do
+      ti <- ask
+      let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+          nE = fromIntegral nDim :: e Int64
+          elemB = sizeOf (undefined :: a)
+          n' = max 1 nDim
+          facBytes = align64 (n' * n' * elemB)
+          facPtr = fromVoidPtr (toVoidPtr extraBuf) :: e (Ptr a)
+          yPtr = fromVoidPtr (toVoidPtr (ptrIndex extraBuf (fromIntegral facBytes))) :: e (Ptr a)
+          trTrans = case uplo of
+            LowerTri -> NoTrans
+            UpperTri -> ConjTrans
+      if nDim <= 0
+        then whenM_ (tid `eq` 0) $ do
+          cudaZeroRealPart @a logdetOutPtr
+          cudaZeroRealPart @a quadOutPtr
+        else do
+          cudaCholeskyKernel uplo nDim aPtr facPtr
+          syncBlock
+          cudaTrsmKernel SideLeft uplo trTrans NonUnitDiag nDim 1 facPtr xPtr yPtr
+          syncBlock
+          whenM_ (tid `eq` 0) $ do
+            cudaLogdetFromCholeskyDiag nE facPtr logdetOutPtr
+            cudaSumSqFlat nE yPtr quadOutPtr
+
+--------------------------------------------------------------------------------
 -- 4. CUDA LU Decomposition with Partial Pivoting (GETRF)
 --------------------------------------------------------------------------------
 
@@ -897,6 +1226,123 @@ cudaLUComplex nDim extraBuf aR luR permPtr =
                 aic <- peekC luR (i * nE + c)
                 pokeC luR (cSubE aic (cMulE lik ukc)) (i * nE + c)
           syncBlock
+
+--------------------------------------------------------------------------------
+-- 4B. CUDA Atomic General Linear Solve (GESV) & Inverse Bilinear Form
+--------------------------------------------------------------------------------
+
+cudaSolveLinearKernel ::
+  forall a m e.
+  (CmdCUDA m e, TensorScalar a) =>
+  Int -> -- n
+  Int -> -- k
+  e (Ptr Word8) ->
+  e (Ptr a) -> -- A (n x n)
+  e (Ptr a) -> -- B (n x k)
+  e (Ptr a) -> -- X (n x k)
+  m ()
+cudaSolveLinearKernel nDim kDim extraBuf aPtr bPtr xPtr =
+  withJanusType @a @e $
+    withJanusType @Word8 @e $
+      withJanusType @Int64 @e $ do
+        ti <- ask
+        let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+            bdim = toIntegral (_cudaThreadInfoBlockDimX ti) :: e Int64
+            nE = fromIntegral nDim :: e Int64
+            kE = fromIntegral kDim :: e Int64
+            elemB = sizeOf (undefined :: a)
+            n' = max 1 nDim
+            luBytes = align64 (n' * n' * elemB)
+            permBytes = align64 (n' * sizeOf (undefined :: Int64))
+            luPtr = fromVoidPtr (toVoidPtr extraBuf) :: e (Ptr a)
+            permPtr = fromVoidPtr (toVoidPtr (ptrIndex extraBuf (fromIntegral luBytes))) :: e (Ptr Int64)
+            luWork = ptrIndex extraBuf (fromIntegral (luBytes + permBytes))
+        whenM_ ((nE `gt` 0) `land` (kE `gt` 0)) $ do
+          cudaLUKernel nDim luWork aPtr luPtr permPtr
+          syncBlock
+          forThreadRange tid bdim 0 (nE * kE) $ \idx -> do
+            let r = idx `quotient` kE
+                c = idx `remainder` kE
+            pr <- peekElemOff permPtr r
+            case getScalarTag @a of
+              TagFloat -> withJanusType @Float @e $ peekElemOff bPtr (pr * kE + c) >>= \v -> pokeElemOff xPtr v idx
+              TagDouble -> withJanusType @Double @e $ peekElemOff bPtr (pr * kE + c) >>= \v -> pokeElemOff xPtr v idx
+              TagCFloat -> withJanusType @Float @e $ peekC (fromVoidPtr (toVoidPtr bPtr) :: e (Ptr Float)) (pr * kE + c) >>= \v -> pokeC (fromVoidPtr (toVoidPtr xPtr) :: e (Ptr Float)) v idx
+              TagCDouble -> withJanusType @Double @e $ peekC (fromVoidPtr (toVoidPtr bPtr) :: e (Ptr Double)) (pr * kE + c) >>= \v -> pokeC (fromVoidPtr (toVoidPtr xPtr) :: e (Ptr Double)) v idx
+          syncBlock
+          cudaTrsmKernel SideLeft LowerTri NoTrans UnitDiag nDim kDim luPtr xPtr xPtr
+          syncBlock
+          cudaTrsmKernel SideLeft UpperTri NoTrans NonUnitDiag nDim kDim luPtr xPtr xPtr
+          syncBlock
+
+cudaInvBilinearFormKernel ::
+  forall a m e.
+  (CmdCUDA m e, TensorScalar a) =>
+  Int ->
+  e (Ptr Word8) ->
+  e (Ptr a) -> -- A (n x n)
+  e (Ptr a) -> -- x (n)
+  e (Ptr a) -> -- y (n)
+  e (Ptr a) -> -- out (1)
+  m ()
+cudaInvBilinearFormKernel nDim extraBuf aPtr xPtr yPtr outPtr =
+  withJanusType @Word8 @e $
+    withJanusType @Int64 @e $ do
+      ti <- ask
+      let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+          nE = fromIntegral nDim :: e Int64
+          elemB = sizeOf (undefined :: a)
+          n' = max 1 nDim
+          luBytes = align64 (n' * n' * elemB)
+          permBytes = align64 (n' * sizeOf (undefined :: Int64))
+          luWorkBytes = align64 (max 64 nDim * sizeOf (undefined :: Int64)) + 64
+          solveBytes = luBytes + permBytes + luWorkBytes
+          vPtr = fromVoidPtr (toVoidPtr (ptrIndex extraBuf (fromIntegral solveBytes))) :: e (Ptr a)
+      if nDim <= 0
+        then whenM_ (tid `eq` 0) $
+          case getScalarTag @a of
+            TagFloat -> withJanusType @Float @e $ pokeElemOff outPtr 0 0
+            TagDouble -> withJanusType @Double @e $ pokeElemOff outPtr 0 0
+            TagCFloat -> withJanusType @Float @e $ pokeC (fromVoidPtr (toVoidPtr outPtr) :: e (Ptr Float)) (0, 0) 0
+            TagCDouble -> withJanusType @Double @e $ pokeC (fromVoidPtr (toVoidPtr outPtr) :: e (Ptr Double)) (0, 0) 0
+        else do
+          cudaSolveLinearKernel nDim 1 extraBuf aPtr yPtr vPtr
+          syncBlock
+          whenM_ (tid `eq` 0) $
+            case getScalarTag @a of
+              TagFloat -> vdotReal @Float nE xPtr vPtr outPtr
+              TagDouble -> vdotReal @Double nE xPtr vPtr outPtr
+              TagCFloat -> vdotComplex @Float nE (fromVoidPtr (toVoidPtr xPtr)) (fromVoidPtr (toVoidPtr vPtr)) (fromVoidPtr (toVoidPtr outPtr))
+              TagCDouble -> vdotComplex @Double nE (fromVoidPtr (toVoidPtr xPtr)) (fromVoidPtr (toVoidPtr vPtr)) (fromVoidPtr (toVoidPtr outPtr))
+  where
+    vdotReal :: forall r. (TensorScalar r, Num (e r)) => e Int64 -> e (Ptr r) -> e (Ptr r) -> e (Ptr r) -> m ()
+    vdotReal len xP vP outP =
+      withJanusType @r @e $ do
+        acc <- newRef (0 :: e r)
+        rangeM 0 len $ \i -> do
+          xv <- peekElemOff xP i
+          vv <- peekElemOff vP i
+          cur <- readRef acc
+          writeRef acc (cur + xv * vv)
+        s <- readRef acc
+        pokeElemOff outP s 0
+
+    vdotComplex :: forall r. (TensorScalar r, Num (e r)) => e Int64 -> e (Ptr r) -> e (Ptr r) -> e (Ptr r) -> m ()
+    vdotComplex len xR vR outR =
+      withJanusType @r @e $ do
+        accR <- newRef (0 :: e r)
+        accI <- newRef (0 :: e r)
+        rangeM 0 len $ \i -> do
+          xv <- peekC xR i
+          vv <- peekC vR i
+          let (pr, pi_) = cConjMulE xv vv
+          cr <- readRef accR
+          ci <- readRef accI
+          writeRef accR (cr + pr)
+          writeRef accI (ci + pi_)
+        sr <- readRef accR
+        si <- readRef accI
+        pokeC outR (sr, si) 0
 
 --------------------------------------------------------------------------------
 -- 5. CUDA Symmetric / Hermitian Eigensolver (SYEV / HEEV)

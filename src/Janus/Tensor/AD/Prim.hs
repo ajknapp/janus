@@ -3,12 +3,14 @@
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE GADTs #-}
+{-# LANGUAGE InstanceSigs #-}
 {-# LANGUAGE KindSignatures #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
+{-# LANGUAGE TypeFamilies #-}
 {-# LANGUAGE TypeOperators #-}
 
 -- | General, strongly-typed mechanism for defining new automatic
@@ -36,11 +38,23 @@
 --      @x^T A^{-1} x@ with strictly **1 scalar** recorded on 'RevTape'.
 module Janus.Tensor.AD.Prim
   ( -- * Typed Heterogeneous IR Tensor Lists
+    LiftGrad,
     HShapesIx (..),
 
     -- * Staged Tensor IR Typed AD Primitive Specification
     ADPrimSpec (..),
+    TypedDOFRule (..),
     mkADPrimSpec,
+    compileTypedDOFRule,
+    withTypedDOF,
+
+    -- * Heterogeneous Multi-Input Staged AD Helpers
+    jvpH,
+    jvpHAt,
+    vjpH,
+    vjpHAt,
+    dofH,
+    dofHAt,
 
     -- * Typed KernelPrimSpec AD Attachment (CPU / SIMD / CUDA Fused Primitives)
     attachTypedKernelAD,
@@ -68,18 +82,29 @@ where
 
 import Data.Functor.Product (Product (..))
 import qualified Data.Kind as K
+import qualified Data.Map.Strict as Map
 import qualified Data.Text as Text
 import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (eqT)
 import Janus.Tensor.AD.Forward
   ( Dual (..),
+    collectInputNamesNode,
     customPrimDual,
     customPrimDualScalar,
+    freshADInputName,
+    jvpNodeHetero,
+    substInputNodeHetero,
+  )
+import Janus.Tensor.AD.Laplacian
+  ( DOFInputSeed (..),
+    DOFTripleNode (..),
+    dofNode,
   )
 import Janus.Tensor.AD.Reverse
   ( Rev (..),
     customPrimRev,
     customPrimRevScalar,
+    vjpNodeHeteroWith,
   )
 import Janus.Tensor.AD.Types
   ( CustomKernelADRule (..),
@@ -89,8 +114,10 @@ import Janus.Tensor.AD.Types
     attachKernelADRule,
     attachKernelDOFRule,
     computeCustomADCallId,
+    defaultADConfig,
     mkCustomNodeADAttrs,
     rawNodeToTab,
+    zeroRawNode,
   )
 import Janus.Tensor.Algebra (TensorScalar)
 import Janus.Tensor.Custom (HShapes (..), KernelPrimSpec (..), OutIdx (..))
@@ -100,15 +127,22 @@ import Janus.Tensor.DSL
     annotateTab,
     callKernelPrimOut,
     forIx,
+    inputTab,
     (!),
   )
 import Janus.Tensor.IR (Expr, RawNode, Tab, buildNode, materialize, rawNodeShape)
-import Janus.Tensor.Index (IxKind (..), IxSet (..), eqSIx)
+import Janus.Tensor.Index (IxKind (..), IxSet (..), SIx (..), eqSIx)
 import Janus.Tensor.Types (emptyPrimAttrs)
 
 --------------------------------------------------------------------------------
 -- 1. Typed Heterogeneous IR Tensor List Conversion (`HShapesIx`)
 --------------------------------------------------------------------------------
+
+-- | Lift every tensor shape @sh@ in a heterogeneous spec list to @IxProd r sh@,
+-- representing its @r@-directional first-order gradient in Forward Laplacian / DOF.
+type family LiftGrad (r :: IxKind) (specs :: [(IxKind, K.Type)]) :: [(IxKind, K.Type)] where
+  LiftGrad _ '[] = '[]
+  LiftGrad r ('(sh, a) ': rest) = '(IxProd r sh, a) ': LiftGrad r rest
 
 -- | Witness that every @(shape, scalar)@ entry in a heterogeneous tensor list
 -- satisfies 'IxSet' and 'TensorScalar', enabling automatic, type-safe
@@ -117,12 +151,30 @@ class HShapesIx (specs :: [(IxKind, K.Type)]) where
   hShapesReify :: HShapes specs
   fromSomeRawNodes :: String -> [SomeRawNodeAny] -> HNodesDSL specs
   toSomeRawNodes :: HNodesDSL specs -> [SomeRawNodeAny]
+  fromSomeRawNodesGrad :: (IxSet r) => String -> [SomeRawNodeAny] -> HNodesDSL (LiftGrad r specs)
+  toSomeRawNodesGrad :: (IxSet r) => HNodesDSL (LiftGrad r specs) -> [SomeRawNodeAny]
+  mkSymbolicHNodes :: Text.Text -> [Text.Text] -> (HNodesDSL specs, [Text.Text])
+  extractGradHNodes :: Map.Map Text.Text SomeRawNodeAny -> [Text.Text] -> HNodesDSL specs
+  substHNodes :: Map.Map Text.Text SomeRawNodeAny -> HNodesDSL specs -> HNodesDSL specs
+  mkDOFSeedMap ::
+    (IxSet r, TensorScalar a) =>
+    [Text.Text] ->
+    HNodesDSL (LiftGrad r specs) ->
+    HNodesDSL specs ->
+    Map.Map Text.Text (DOFInputSeed r a)
 
 instance HShapesIx '[] where
   hShapesReify = HSNil
   fromSomeRawNodes _ [] = HTNil
   fromSomeRawNodes lbl _ = error (lbl <> ": unexpected extra tensor arguments")
   toSomeRawNodes HTNil = []
+  fromSomeRawNodesGrad _ [] = HTNil
+  fromSomeRawNodesGrad lbl _ = error (lbl <> ": unexpected extra gradient tensor arguments")
+  toSomeRawNodesGrad HTNil = []
+  mkSymbolicHNodes _ _ = (HTNil, [])
+  extractGradHNodes _ _ = HTNil
+  substHNodes _ HTNil = HTNil
+  mkDOFSeedMap _ HTNil HTNil = Map.empty
 
 instance (IxSet sh, TensorScalar a, HShapesIx rest) => HShapesIx ('(sh, a) ': rest) where
   hShapesReify = HSCons (six @sh) (hShapesReify @rest)
@@ -136,10 +188,94 @@ instance (IxSet sh, TensorScalar a, HShapesIx rest) => HShapesIx ('(sh, a) ': re
   toSomeRawNodes (HTCons t rest) =
     let n = buildNode (materialize t)
      in SomeRawNodeAny (rawNodeShape n) n : toSomeRawNodes rest
+  fromSomeRawNodesGrad ::
+    forall r.
+    (IxSet r) =>
+    String ->
+    [SomeRawNodeAny] ->
+    HNodesDSL (LiftGrad r ('(sh, a) ': rest))
+  fromSomeRawNodesGrad lbl (SomeRawNodeAny sh' (n :: RawNode sh' b) : rest)
+    | Just Refl <- eqT @a @b,
+      Just Refl <- eqSIx (SIxProd (six @r) (six @sh)) sh' =
+        HTCons (rawNodeToTab n) (fromSomeRawNodesGrad @rest @r lbl rest)
+    | otherwise =
+        error (lbl <> ": gradient tensor shape or scalar type mismatch")
+  fromSomeRawNodesGrad lbl [] = error (lbl <> ": too few gradient tensor arguments")
+  toSomeRawNodesGrad ::
+    forall r.
+    (IxSet r) =>
+    HNodesDSL (LiftGrad r ('(sh, a) ': rest)) ->
+    [SomeRawNodeAny]
+  toSomeRawNodesGrad (HTCons t rest) =
+    let n = buildNode (materialize t)
+     in SomeRawNodeAny (rawNodeShape n) n : toSomeRawNodesGrad @rest @r rest
+  mkSymbolicHNodes prefix used =
+    let nm = freshADInputName prefix used
+        (restTabs, restNms) = mkSymbolicHNodes @rest prefix (nm : used)
+     in (HTCons (inputTab @sh @a nm) restTabs, nm : restNms)
+  extractGradHNodes gMap (nm : nms) =
+    let gTab = case Map.lookup nm gMap of
+          Just (SomeRawNodeAny sh' (gN :: RawNode sh' b))
+            | Just Refl <- eqT @a @b, Just Refl <- eqSIx (six @sh) sh' -> rawNodeToTab gN
+          _ -> rawNodeToTab (zeroRawNode (six @sh))
+     in HTCons gTab (extractGradHNodes @rest gMap nms)
+  extractGradHNodes _ [] =
+    HTCons (rawNodeToTab (zeroRawNode (six @sh))) (extractGradHNodes @rest Map.empty [])
+  substHNodes repl (HTCons t rest) =
+    let n' = substInputNodeHetero repl (buildNode (materialize t))
+     in HTCons (rawNodeToTab n') (substHNodes @rest repl rest)
+  mkDOFSeedMap ::
+    forall r c.
+    (IxSet r, TensorScalar c) =>
+    [Text.Text] ->
+    HNodesDSL (LiftGrad r ('(sh, a) ': rest)) ->
+    HNodesDSL ('(sh, a) ': rest) ->
+    Map.Map Text.Text (DOFInputSeed r c)
+  mkDOFSeedMap (nm : nms) (HTCons gTab gRest) (HTCons sTab sRest) =
+    let restMap = mkDOFSeedMap @rest @r @c nms gRest sRest
+     in case eqT @a @c of
+          Just Refl ->
+            Map.insert
+              nm
+              (DOFInputSeed (six @sh) (buildNode (materialize gTab)) (buildNode (materialize sTab)))
+              restMap
+          Nothing -> restMap
+  mkDOFSeedMap [] _ _ = Map.empty
 
 --------------------------------------------------------------------------------
 -- 2. Staged Tensor IR Typed AD Primitive Specification (`ADPrimSpec`)
 --------------------------------------------------------------------------------
+
+-- | Strongly-typed second-order Forward-Laplacian / DOF rule for a custom AD
+-- primitive, eliminating all manual @SomeRawNodeAny@ / @eqT@ / @eqSIx@
+-- boilerplate.
+newtype TypedDOFRule (inSpecs :: [(IxKind, K.Type)]) (outSpecs :: [(IxKind, K.Type)]) = TypedDOFRule
+  { runTypedDOF ::
+      forall r a.
+      (IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
+      Tab r (Expr a) ->
+      HNodesDSL inSpecs ->
+      HNodesDSL (LiftGrad r inSpecs) ->
+      HNodesDSL inSpecs ->
+      (HNodesDSL (LiftGrad r outSpecs), HNodesDSL outSpecs)
+  }
+
+-- | Compile a strongly-typed 'TypedDOFRule' into the low-level existential
+-- 'CustomKernelDOFRule' stored in 'PrimAttrMap'.
+compileTypedDOFRule ::
+  forall inSpecs outSpecs.
+  (HShapesIx inSpecs, HShapesIx outSpecs) =>
+  Text.Text ->
+  TypedDOFRule inSpecs outSpecs ->
+  CustomKernelDOFRule
+compileTypedDOFRule nm (TypedDOFRule f) =
+  CustomKernelDOFRule $ \(diagD :: Tab r (Expr a)) pInsRaw gInsRaw sInsRaw ->
+    let lbl = Text.unpack nm
+        pIns = fromSomeRawNodes @inSpecs (lbl <> "(DOF primalIns)") pInsRaw
+        gIns = fromSomeRawNodesGrad @inSpecs @r (lbl <> "(DOF gradIns)") gInsRaw
+        sIns = fromSomeRawNodes @inSpecs (lbl <> "(DOF lapIns)") sInsRaw
+        (gOuts, sOuts) = f diagD pIns gIns sIns
+     in (toSomeRawNodesGrad @outSpecs @r gOuts, toSomeRawNodes @outSpecs sOuts)
 
 -- | Strongly-typed specification of a custom AD primitive over staged Tensor IR
 -- tables, usable with BOTH fused 'KernelPrimSpec's ('attachTypedKernelAD') and
@@ -150,12 +286,13 @@ data ADPrimSpec (inSpecs :: [(IxKind, K.Type)]) (outSpecs :: [(IxKind, K.Type)])
     adpJVP :: !(Maybe (HNodesDSL inSpecs -> HNodesDSL outSpecs -> HNodesDSL inSpecs -> HNodesDSL outSpecs)),
     -- | Optional reverse-mode VJP: @(primalIns, primalOuts, outCotangents) -> inCotangents@.
     adpVJP :: !(Maybe (HNodesDSL inSpecs -> HNodesDSL outSpecs -> HNodesDSL outSpecs -> HNodesDSL inSpecs)),
-    -- | Optional second-order Forward-Laplacian / DOF rule.
+    -- | Optional second-order Forward-Laplacian / DOF rule (attach strongly-typed
+    -- rules via 'withTypedDOF').
     adpDOF :: !(Maybe CustomKernelDOFRule)
   }
 
 -- | Construct an 'ADPrimSpec' with typed JVP and VJP rules (and optional DOF
--- rule via record update).
+-- rule via 'withTypedDOF').
 mkADPrimSpec ::
   Text.Text ->
   (HNodesDSL inSpecs -> HNodesDSL outSpecs -> HNodesDSL inSpecs -> HNodesDSL outSpecs) ->
@@ -168,6 +305,149 @@ mkADPrimSpec nm jvpFn vjpFn =
       adpVJP = Just vjpFn,
       adpDOF = Nothing
     }
+
+-- | Attach a strongly-typed 'TypedDOFRule' to an 'ADPrimSpec'.
+withTypedDOF ::
+  forall inSpecs outSpecs.
+  (HShapesIx inSpecs, HShapesIx outSpecs) =>
+  TypedDOFRule inSpecs outSpecs ->
+  ADPrimSpec inSpecs outSpecs ->
+  ADPrimSpec inSpecs outSpecs
+withTypedDOF dofRule spec =
+  spec {adpDOF = Just (compileTypedDOFRule @inSpecs @outSpecs (adpName spec) dofRule)}
+
+--------------------------------------------------------------------------------
+-- 2B. Heterogeneous Multi-Input Staged AD Helpers (`jvpH`, `vjpH`, `dofH`)
+--------------------------------------------------------------------------------
+
+collectInputNamesBoxes :: [SomeRawNodeAny] -> [Text.Text]
+collectInputNamesBoxes = concatMap (\(SomeRawNodeAny _ n) -> collectInputNamesNode n)
+
+-- | Heterogeneous multi-input JVP holding an auxiliary parameter @z@ constant
+-- during 1st-order differentiation (zero traversal into @z@), while keeping
+-- @z@ substituted in the returned IR so higher-order AD differentiates through
+-- @z(p)@ automatically.
+jvpHAt ::
+  forall inSpecs zSh zA o b.
+  (HShapesIx inSpecs, IxSet zSh, TensorScalar zA, IxSet o, TensorScalar b, Floating b, Show b) =>
+  (HNodesDSL inSpecs -> Tab zSh (Expr zA) -> Tab o (Expr b)) ->
+  HNodesDSL inSpecs ->
+  Tab zSh (Expr zA) ->
+  HNodesDSL inSpecs ->
+  (Tab o (Expr b), Tab o (Expr b))
+jvpHAt f pIns zTab dIns =
+  let pBoxes = toSomeRawNodes pIns
+      dBoxes = toSomeRawNodes dIns
+      zNode = buildNode (materialize zTab)
+      used = collectInputNamesBoxes pBoxes <> collectInputNamesBoxes dBoxes <> collectInputNamesNode zNode
+      (symIns, inNms) = mkSymbolicHNodes @inSpecs "__ad_jh" used
+      nmZ = freshADInputName "__ad_jhz" (inNms <> used)
+      rawOut = buildNode (materialize (f symIns (inputTab @zSh @zA nmZ)))
+      tangMap = Map.fromList (zip inNms dBoxes)
+      (pOut0, dOut0) = jvpNodeHetero tangMap rawOut
+      replMap = Map.insert nmZ (SomeRawNodeAny (six @zSh) zNode) (Map.fromList (zip inNms pBoxes))
+   in ( rawNodeToTab (substInputNodeHetero replMap pOut0),
+        rawNodeToTab (substInputNodeHetero replMap dOut0)
+      )
+
+-- | Heterogeneous multi-input JVP @(f(p), J_f(p) * dp)@.
+jvpH ::
+  forall inSpecs o b.
+  (HShapesIx inSpecs, IxSet o, TensorScalar b, Floating b, Show b) =>
+  (HNodesDSL inSpecs -> Tab o (Expr b)) ->
+  HNodesDSL inSpecs ->
+  HNodesDSL inSpecs ->
+  (Tab o (Expr b), Tab o (Expr b))
+jvpH f pIns dIns =
+  jvpHAt (\p _ -> f p) pIns (forIx @IxUnit (\_ -> (0 :: Expr Double))) dIns
+
+-- | Heterogeneous multi-input VJP holding an auxiliary parameter @z@ constant
+-- during 1st-order reverse differentiation (zero traversal into @z@), while
+-- substituting @z@ back into the resulting gradient IR so higher-order AD
+-- differentiates through @z(p)@ automatically.
+vjpHAt ::
+  forall inSpecs zSh zA o b.
+  (HShapesIx inSpecs, IxSet zSh, TensorScalar zA, IxSet o, TensorScalar b, Floating b, Show b) =>
+  (HNodesDSL inSpecs -> Tab zSh (Expr zA) -> Tab o (Expr b)) ->
+  HNodesDSL inSpecs ->
+  Tab zSh (Expr zA) ->
+  Tab o (Expr b) ->
+  (Tab o (Expr b), HNodesDSL inSpecs)
+vjpHAt f pIns zTab barOut =
+  let pBoxes = toSomeRawNodes pIns
+      zNode = buildNode (materialize zTab)
+      barNode = buildNode (materialize barOut)
+      used = collectInputNamesBoxes pBoxes <> collectInputNamesNode zNode <> collectInputNamesNode barNode
+      (symIns, inNms) = mkSymbolicHNodes @inSpecs "__ad_vh" used
+      nmZ = freshADInputName "__ad_vhz" (inNms <> used)
+      rawOut = buildNode (materialize (f symIns (inputTab @zSh @zA nmZ)))
+      (pOut0, grads0) = vjpNodeHeteroWith defaultADConfig rawOut barNode
+      replMap = Map.insert nmZ (SomeRawNodeAny (six @zSh) zNode) (Map.fromList (zip inNms pBoxes))
+      pOut = rawNodeToTab (substInputNodeHetero replMap pOut0)
+      barIns0 = extractGradHNodes @inSpecs grads0 inNms
+      barIns = substHNodes @inSpecs replMap barIns0
+   in (pOut, barIns)
+
+-- | Heterogeneous multi-input VJP @(f(p), J_f(p)^H * barOut)@ supporting mixed
+-- real/complex inputs and outputs.
+vjpH ::
+  forall inSpecs o b.
+  (HShapesIx inSpecs, IxSet o, TensorScalar b, Floating b, Show b) =>
+  (HNodesDSL inSpecs -> Tab o (Expr b)) ->
+  HNodesDSL inSpecs ->
+  Tab o (Expr b) ->
+  (Tab o (Expr b), HNodesDSL inSpecs)
+vjpH f pIns barOut =
+  vjpHAt (\p _ -> f p) pIns (forIx @IxUnit (\_ -> (0 :: Expr Double))) barOut
+
+-- | Heterogeneous multi-input 2nd-order Forward-Laplacian / DOF propagation
+-- holding an auxiliary parameter @z@ constant (zero gradient and zero Laplacian)
+-- while substituting @z@ back into the output triple.
+dofHAt ::
+  forall inSpecs zSh zA r o a.
+  (HShapesIx inSpecs, IxSet zSh, TensorScalar zA, IxSet r, IxSet o, TensorScalar a, Floating a, Ord a, Show a) =>
+  Tab r (Expr a) ->
+  (HNodesDSL inSpecs -> Tab zSh (Expr zA) -> Tab o (Expr a)) ->
+  HNodesDSL inSpecs ->
+  Tab zSh (Expr zA) ->
+  HNodesDSL (LiftGrad r inSpecs) ->
+  HNodesDSL inSpecs ->
+  (Tab o (Expr a), Tab (IxProd r o) (Expr a), Tab o (Expr a))
+dofHAt diagD f pIns zTab gIns sIns =
+  let pBoxes = toSomeRawNodes pIns
+      gBoxes = toSomeRawNodesGrad @inSpecs @r gIns
+      sBoxes = toSomeRawNodes sIns
+      zNode = buildNode (materialize zTab)
+      dNode = buildNode (materialize diagD)
+      used =
+        collectInputNamesBoxes pBoxes
+          <> collectInputNamesBoxes gBoxes
+          <> collectInputNamesBoxes sBoxes
+          <> collectInputNamesNode zNode
+          <> collectInputNamesNode dNode
+      (symIns, inNms) = mkSymbolicHNodes @inSpecs "__ad_dh" used
+      nmZ = freshADInputName "__ad_dhz" (inNms <> used)
+      rawOut = buildNode (materialize (f symIns (inputTab @zSh @zA nmZ)))
+      seedMap = mkDOFSeedMap @inSpecs @r @a inNms gIns sIns
+      DOFTripleNode pOut0 gOut0 sOut0 = dofNode diagD seedMap rawOut
+      replMap = Map.insert nmZ (SomeRawNodeAny (six @zSh) zNode) (Map.fromList (zip inNms pBoxes))
+   in ( rawNodeToTab (substInputNodeHetero replMap pOut0),
+        rawNodeToTab (substInputNodeHetero replMap gOut0),
+        rawNodeToTab (substInputNodeHetero replMap sOut0)
+      )
+
+-- | Heterogeneous multi-input 2nd-order Forward-Laplacian / DOF propagation.
+dofH ::
+  forall inSpecs r o a.
+  (HShapesIx inSpecs, IxSet r, IxSet o, TensorScalar a, Floating a, Ord a, Show a) =>
+  Tab r (Expr a) ->
+  (HNodesDSL inSpecs -> Tab o (Expr a)) ->
+  HNodesDSL inSpecs ->
+  HNodesDSL (LiftGrad r inSpecs) ->
+  HNodesDSL inSpecs ->
+  (Tab o (Expr a), Tab (IxProd r o) (Expr a), Tab o (Expr a))
+dofH diagD f pIns gIns sIns =
+  dofHAt diagD (\p _ -> f p) pIns (forIx @IxUnit (\_ -> (0 :: Expr Double))) gIns sIns
 
 --------------------------------------------------------------------------------
 -- 3. Typed `KernelPrimSpec` AD Attachment

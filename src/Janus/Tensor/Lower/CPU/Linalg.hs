@@ -38,23 +38,42 @@ module Janus.Tensor.Lower.CPU.Linalg
     -- * Scratch Sizing Helpers
     eighExtraScratchBytes,
     luExtraScratchBytes,
+    choleskySolveExtraScratchBytes,
+    solveLinearExtraScratchBytes,
     invQuadFormExtraScratchBytes,
+    invBilinearFormExtraScratchBytes,
+    invQuadFormMatExtraScratchBytes,
+    logdetSPDExtraScratchBytes,
 
     -- * Triangular Linear Solve (TRSM / TRSV)
     lowerTrsmCPUSIMD,
     lowerTrsmCPUGeneric,
 
-    -- * Cholesky Decomposition (POTRF)
+    -- * Cholesky Decomposition (POTRF) & Atomic SPD Solve (POSV)
     lowerCholeskyCPUSIMD,
     lowerCholeskyCPUGeneric,
+    lowerCholeskySolveCPUSIMD,
+    lowerCholeskySolveCPUGeneric,
 
-    -- * Fused Inverse Quadratic Form (x^H A^{-1} x)
+    -- * Fused Inverse Quadratic, Bilinear, Matrix Quadratic, Trace & LogDet Forms
     lowerInvQuadFormCPUSIMD,
     lowerInvQuadFormCPUGeneric,
+    lowerInvBilinearFormCPUSIMD,
+    lowerInvBilinearFormCPUGeneric,
+    lowerInvQuadFormMatCPUSIMD,
+    lowerInvQuadFormMatCPUGeneric,
+    lowerTraceInvQuadFormCPUSIMD,
+    lowerTraceInvQuadFormCPUGeneric,
+    lowerLogdetSPDCPUSIMD,
+    lowerLogdetSPDCPUGeneric,
+    lowerLogdetAndInvQuadFormCPUSIMD,
+    lowerLogdetAndInvQuadFormCPUGeneric,
 
-    -- * LU Decomposition with Partial Pivoting (GETRF)
+    -- * LU Decomposition with Partial Pivoting (GETRF) & Atomic General Solve (GESV)
     lowerLUCPUSIMD,
     lowerLUCPUGeneric,
+    lowerSolveLinearCPUSIMD,
+    lowerSolveLinearCPUGeneric,
 
     -- * Symmetric / Hermitian Eigensolver (SYEV / HEEV)
     lowerSymEighCPUSIMD,
@@ -140,6 +159,23 @@ luExtraScratchBytes :: Int -> Int
 luExtraScratchBytes n = align64 (max 64 n * sizeOf (undefined :: Int64)) + 64
 
 -- | Pre-planned 64-byte-aligned transient scratch bytes required by
+-- 'lowerCholeskySolveCPUSIMD' \/ 'lowerCholeskySolveCPUGeneric' \/ CUDA POSV.
+choleskySolveExtraScratchBytes :: Int -> Int -> Int
+choleskySolveExtraScratchBytes n elemBytes =
+  let n' = max 1 n
+   in align64 (n' * n' * elemBytes)
+
+-- | Pre-planned 64-byte-aligned transient scratch bytes required by
+-- 'lowerSolveLinearCPUSIMD' \/ 'lowerSolveLinearCPUGeneric' \/ CUDA GESV:
+-- transient @LU (n × n)@, @perm (n × Int64)@, and LU pivot scratch.
+solveLinearExtraScratchBytes :: Int -> Int -> Int
+solveLinearExtraScratchBytes n elemBytes =
+  let n' = max 1 n
+   in align64 (n' * n' * elemBytes)
+        + align64 (n' * sizeOf (undefined :: Int64))
+        + luExtraScratchBytes n
+
+-- | Pre-planned 64-byte-aligned transient scratch bytes required by
 -- 'lowerInvQuadFormCPUSIMD', 'lowerInvQuadFormCPUGeneric', and
 -- 'cudaInvQuadFormKernel': holds the Cholesky factor @(n × n)@ and solved
 -- vector @y (n)@, reclaimed immediately after producing the scalar output.
@@ -149,6 +185,24 @@ invQuadFormExtraScratchBytes n elemBytes =
       facBytes = align64 (n' * n' * elemBytes)
       vecBytes = align64 (n' * elemBytes)
    in facBytes + vecBytes
+
+-- | Pre-planned transient scratch bytes for 'lowerInvBilinearForm*' (@x^H A^{-1} y@).
+invBilinearFormExtraScratchBytes :: Int -> Int -> Int
+invBilinearFormExtraScratchBytes n elemBytes =
+  let n' = max 1 n
+   in solveLinearExtraScratchBytes n elemBytes + align64 (n' * elemBytes)
+
+-- | Pre-planned transient scratch bytes for 'lowerInvQuadFormMat*' (@B^H A^{-1} B@)
+-- and 'lowerTraceInvQuadForm*' (@tr(B^H A^{-1} B)@).
+invQuadFormMatExtraScratchBytes :: Int -> Int -> Int -> Int
+invQuadFormMatExtraScratchBytes n k elemBytes =
+  let n' = max 1 n
+      k' = max 1 k
+   in align64 (n' * n' * elemBytes) + align64 (n' * k' * elemBytes)
+
+-- | Pre-planned transient scratch bytes for 'lowerLogdetSPD*' (@log det A@).
+logdetSPDExtraScratchBytes :: Int -> Int -> Int
+logdetSPDExtraScratchBytes = choleskySolveExtraScratchBytes
 
 data ScalarTag a where
   TagFloat :: ScalarTag Float
@@ -1070,6 +1124,381 @@ lowerInvQuadFormCPUSIMD ::
 lowerInvQuadFormCPUSIMD ctx = invQuadFormBlocked (simdLevel3Ops ctx)
 
 --------------------------------------------------------------------------------
+-- 3C. Atomic Cholesky Solve (POSV), Matrix/Trace Quadratic Forms & LogDet
+--------------------------------------------------------------------------------
+
+choleskySolveBlocked ::
+  forall a m e.
+  (CmdParWorker m e, TensorScalar a) =>
+  Level3Ops m e a ->
+  TriUplo ->
+  Int -> -- n
+  Int -> -- k
+  e (Ptr Word8) ->
+  e (Ptr a) -> -- A (n x n)
+  e (Ptr a) -> -- B (n x k)
+  e (Ptr a) -> -- X (n x k)
+  m ()
+choleskySolveBlocked ops uplo nDim kDim extraBuf aPtr bPtr xPtr =
+  withJanusType @Int64 @e $ do
+    let nE = fromIntegral nDim :: e Int64
+        kE = fromIntegral kDim :: e Int64
+        facPtr = fromVoidPtr (toVoidPtr extraBuf) :: e (Ptr a)
+    whenM_ ((nE `gt` 0) `land` (kE `gt` 0)) $ do
+      choleskyBlocked ops uplo nDim aPtr facPtr
+      copyMatrixFlat (nE * kE) bPtr xPtr
+      case uplo of
+        LowerTri -> do
+          trsmBlockedInPlace ops SideLeft LowerTri NoTrans NonUnitDiag nE kE facPtr nE xPtr kE
+          trsmBlockedInPlace ops SideLeft LowerTri ConjTrans NonUnitDiag nE kE facPtr nE xPtr kE
+        UpperTri -> do
+          trsmBlockedInPlace ops SideLeft UpperTri ConjTrans NonUnitDiag nE kE facPtr nE xPtr kE
+          trsmBlockedInPlace ops SideLeft UpperTri NoTrans NonUnitDiag nE kE facPtr nE xPtr kE
+
+lowerCholeskySolveCPUGeneric ::
+  forall a m e.
+  (CmdParWorker m e, TensorScalar a) =>
+  TriUplo ->
+  Int ->
+  Int ->
+  e (Ptr Word8) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  m ()
+lowerCholeskySolveCPUGeneric = choleskySolveBlocked genericLevel3Ops
+
+lowerCholeskySolveCPUSIMD ::
+  forall a m e.
+  (CmdParSIMDWorker m e, TensorScalar a) =>
+  CPULowerCtx ->
+  TriUplo ->
+  Int ->
+  Int ->
+  e (Ptr Word8) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  m ()
+lowerCholeskySolveCPUSIMD ctx = choleskySolveBlocked (simdLevel3Ops ctx)
+
+sumSqFlat ::
+  forall a m e.
+  (CmdJanus m e, TensorScalar a) =>
+  e Int64 ->
+  e (Ptr a) ->
+  e (Ptr (RealPart a)) ->
+  m ()
+sumSqFlat total yPtr outPtr =
+  withJanusType @Int64 @e $
+    case getScalarTag @a of
+      TagFloat -> goReal @Float total yPtr outPtr
+      TagDouble -> goReal @Double total yPtr outPtr
+      TagCFloat -> goComplex @Float total (fromVoidPtr (toVoidPtr yPtr)) outPtr
+      TagCDouble -> goComplex @Double total (fromVoidPtr (toVoidPtr yPtr)) outPtr
+  where
+    goReal :: forall r. (TensorScalar r, Num (e r)) => e Int64 -> e (Ptr r) -> e (Ptr r) -> m ()
+    goReal len yP outP =
+      withJanusType @r @e $ do
+        acc <- newRef (0 :: e r)
+        rangeM 0 len $ \i -> do
+          v <- peekElemOff yP i
+          cur <- readRef acc
+          writeRef acc (cur + v * v)
+        s <- readRef acc
+        pokeElemOff outP s 0
+
+    goComplex :: forall r. (TensorScalar r, Num (e r)) => e Int64 -> e (Ptr r) -> e (Ptr r) -> m ()
+    goComplex len yR outP =
+      withJanusType @r @e $ do
+        acc <- newRef (0 :: e r)
+        rangeM 0 len $ \i -> do
+          (vr, vi) <- peekC yR i
+          cur <- readRef acc
+          writeRef acc (cur + vr * vr + vi * vi)
+        s <- readRef acc
+        pokeElemOff outP s 0
+
+logdetFromCholeskyDiag ::
+  forall a m e.
+  (CmdJanus m e, TensorScalar a) =>
+  e Int64 ->
+  e (Ptr a) ->
+  e (Ptr (RealPart a)) ->
+  m ()
+logdetFromCholeskyDiag nE facPtr outPtr =
+  withJanusType @Int64 @e $
+    case getScalarTag @a of
+      TagFloat -> goReal @Float nE facPtr outPtr
+      TagDouble -> goReal @Double nE facPtr outPtr
+      TagCFloat -> goComplex @Float nE (fromVoidPtr (toVoidPtr facPtr)) outPtr
+      TagCDouble -> goComplex @Double nE (fromVoidPtr (toVoidPtr facPtr)) outPtr
+  where
+    goReal :: forall r. (TensorScalar r, Floating (e r)) => e Int64 -> e (Ptr r) -> e (Ptr r) -> m ()
+    goReal len fP outP =
+      withJanusType @r @e $ do
+        acc <- newRef (0 :: e r)
+        rangeM 0 len $ \i -> do
+          d <- peekElemOff fP (i * len + i)
+          cur <- readRef acc
+          writeRef acc (cur + log d)
+        s <- readRef acc
+        pokeElemOff outP (2 * s) 0
+
+    goComplex :: forall r. (TensorScalar r, Floating (e r)) => e Int64 -> e (Ptr r) -> e (Ptr r) -> m ()
+    goComplex len fR outP =
+      withJanusType @r @e $ do
+        acc <- newRef (0 :: e r)
+        rangeM 0 len $ \i -> do
+          (d, _) <- peekC fR (i * len + i)
+          cur <- readRef acc
+          writeRef acc (cur + log d)
+        s <- readRef acc
+        pokeElemOff outP (2 * s) 0
+
+zeroScalarRealPart ::
+  forall a m e.
+  (CmdJanus m e, TensorScalar a) =>
+  e (Ptr (RealPart a)) ->
+  m ()
+zeroScalarRealPart outPtr =
+  case getScalarTag @a of
+    TagFloat -> withJanusType @Float @e $ pokeElemOff outPtr 0 0
+    TagDouble -> withJanusType @Double @e $ pokeElemOff outPtr 0 0
+    TagCFloat -> withJanusType @Float @e $ pokeElemOff outPtr 0 0
+    TagCDouble -> withJanusType @Double @e $ pokeElemOff outPtr 0 0
+
+invQuadFormMatBlocked ::
+  forall a m e.
+  (CmdParWorker m e, TensorScalar a) =>
+  Level3Ops m e a ->
+  TriUplo ->
+  Int -> -- n
+  Int -> -- k
+  e (Ptr Word8) ->
+  e (Ptr a) -> -- A (n x n)
+  e (Ptr a) -> -- B (n x k)
+  e (Ptr a) -> -- Q (k x k)
+  m ()
+invQuadFormMatBlocked ops uplo nDim kDim extraBuf aPtr bPtr qPtr =
+  withJanusType @Word8 @e $
+    withJanusType @Int64 @e $ do
+      let nE = fromIntegral nDim :: e Int64
+          kE = fromIntegral kDim :: e Int64
+          elemB = sizeOf (undefined :: a)
+          n' = max 1 nDim
+          facBytes = align64 (n' * n' * elemB)
+          facPtr = fromVoidPtr (toVoidPtr extraBuf) :: e (Ptr a)
+          yPtr = fromVoidPtr (toVoidPtr (ptrIndex extraBuf (fromIntegral facBytes))) :: e (Ptr a)
+          trTrans = case uplo of
+            LowerTri -> NoTrans
+            UpperTri -> ConjTrans
+      whenM_ (kE `gt` 0) $
+        if nDim <= 0
+          then case getScalarTag @a of
+            TagFloat -> withJanusType @Float @e $ rangeM 0 (kE * kE) (\i -> pokeElemOff qPtr 0 i)
+            TagDouble -> withJanusType @Double @e $ rangeM 0 (kE * kE) (\i -> pokeElemOff qPtr 0 i)
+            TagCFloat -> withJanusType @Float @e $ rangeM 0 (2 * kE * kE) (\i -> pokeElemOff (fromVoidPtr (toVoidPtr qPtr) :: e (Ptr Float)) 0 i)
+            TagCDouble -> withJanusType @Double @e $ rangeM 0 (2 * kE * kE) (\i -> pokeElemOff (fromVoidPtr (toVoidPtr qPtr) :: e (Ptr Double)) 0 i)
+          else do
+            choleskyBlocked ops uplo nDim aPtr facPtr
+            copyMatrixFlat (nE * kE) bPtr yPtr
+            trsmBlockedInPlace ops SideLeft uplo trTrans NonUnitDiag nE kE facPtr nE yPtr kE
+            l3Gemm ops ConjTrans NoTrans WBStore kE kE nE yPtr kE yPtr kE qPtr kE
+
+lowerInvQuadFormMatCPUGeneric ::
+  forall a m e.
+  (CmdParWorker m e, TensorScalar a) =>
+  TriUplo ->
+  Int ->
+  Int ->
+  e (Ptr Word8) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  m ()
+lowerInvQuadFormMatCPUGeneric = invQuadFormMatBlocked genericLevel3Ops
+
+lowerInvQuadFormMatCPUSIMD ::
+  forall a m e.
+  (CmdParSIMDWorker m e, TensorScalar a) =>
+  CPULowerCtx ->
+  TriUplo ->
+  Int ->
+  Int ->
+  e (Ptr Word8) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  m ()
+lowerInvQuadFormMatCPUSIMD ctx = invQuadFormMatBlocked (simdLevel3Ops ctx)
+
+traceInvQuadFormBlocked ::
+  forall a m e.
+  (CmdParWorker m e, TensorScalar a) =>
+  Level3Ops m e a ->
+  TriUplo ->
+  Int -> -- n
+  Int -> -- k
+  e (Ptr Word8) ->
+  e (Ptr a) -> -- A (n x n)
+  e (Ptr a) -> -- B (n x k)
+  e (Ptr (RealPart a)) -> -- out (1)
+  m ()
+traceInvQuadFormBlocked ops uplo nDim kDim extraBuf aPtr bPtr outPtr =
+  withJanusType @Word8 @e $
+    withJanusType @Int64 @e $ do
+      let nE = fromIntegral nDim :: e Int64
+          kE = fromIntegral kDim :: e Int64
+          elemB = sizeOf (undefined :: a)
+          n' = max 1 nDim
+          facBytes = align64 (n' * n' * elemB)
+          facPtr = fromVoidPtr (toVoidPtr extraBuf) :: e (Ptr a)
+          yPtr = fromVoidPtr (toVoidPtr (ptrIndex extraBuf (fromIntegral facBytes))) :: e (Ptr a)
+          trTrans = case uplo of
+            LowerTri -> NoTrans
+            UpperTri -> ConjTrans
+      if nDim <= 0 || kDim <= 0
+        then zeroScalarRealPart @a outPtr
+        else do
+          choleskyBlocked ops uplo nDim aPtr facPtr
+          copyMatrixFlat (nE * kE) bPtr yPtr
+          trsmBlockedInPlace ops SideLeft uplo trTrans NonUnitDiag nE kE facPtr nE yPtr kE
+          sumSqFlat (nE * kE) yPtr outPtr
+
+lowerTraceInvQuadFormCPUGeneric ::
+  forall a m e.
+  (CmdParWorker m e, TensorScalar a) =>
+  TriUplo ->
+  Int ->
+  Int ->
+  e (Ptr Word8) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  e (Ptr (RealPart a)) ->
+  m ()
+lowerTraceInvQuadFormCPUGeneric = traceInvQuadFormBlocked genericLevel3Ops
+
+lowerTraceInvQuadFormCPUSIMD ::
+  forall a m e.
+  (CmdParSIMDWorker m e, TensorScalar a) =>
+  CPULowerCtx ->
+  TriUplo ->
+  Int ->
+  Int ->
+  e (Ptr Word8) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  e (Ptr (RealPart a)) ->
+  m ()
+lowerTraceInvQuadFormCPUSIMD ctx = traceInvQuadFormBlocked (simdLevel3Ops ctx)
+
+logdetSPDBlocked ::
+  forall a m e.
+  (CmdParWorker m e, TensorScalar a) =>
+  Level3Ops m e a ->
+  TriUplo ->
+  Int ->
+  e (Ptr Word8) ->
+  e (Ptr a) ->
+  e (Ptr (RealPart a)) ->
+  m ()
+logdetSPDBlocked ops uplo nDim extraBuf aPtr outPtr =
+  withJanusType @Int64 @e $ do
+    let nE = fromIntegral nDim :: e Int64
+        facPtr = fromVoidPtr (toVoidPtr extraBuf) :: e (Ptr a)
+    if nDim <= 0
+      then zeroScalarRealPart @a outPtr
+      else do
+        choleskyBlocked ops uplo nDim aPtr facPtr
+        logdetFromCholeskyDiag nE facPtr outPtr
+
+lowerLogdetSPDCPUGeneric ::
+  forall a m e.
+  (CmdParWorker m e, TensorScalar a) =>
+  TriUplo ->
+  Int ->
+  e (Ptr Word8) ->
+  e (Ptr a) ->
+  e (Ptr (RealPart a)) ->
+  m ()
+lowerLogdetSPDCPUGeneric = logdetSPDBlocked genericLevel3Ops
+
+lowerLogdetSPDCPUSIMD ::
+  forall a m e.
+  (CmdParSIMDWorker m e, TensorScalar a) =>
+  CPULowerCtx ->
+  TriUplo ->
+  Int ->
+  e (Ptr Word8) ->
+  e (Ptr a) ->
+  e (Ptr (RealPart a)) ->
+  m ()
+lowerLogdetSPDCPUSIMD ctx = logdetSPDBlocked (simdLevel3Ops ctx)
+
+logdetAndInvQuadFormBlocked ::
+  forall a m e.
+  (CmdParWorker m e, TensorScalar a) =>
+  Level3Ops m e a ->
+  TriUplo ->
+  Int ->
+  e (Ptr Word8) ->
+  e (Ptr a) -> -- A
+  e (Ptr a) -> -- x
+  e (Ptr (RealPart a)) -> -- logdet out
+  e (Ptr (RealPart a)) -> -- quad out
+  m ()
+logdetAndInvQuadFormBlocked ops uplo nDim extraBuf aPtr xPtr logdetOutPtr quadOutPtr =
+  withJanusType @Word8 @e $
+    withJanusType @Int64 @e $ do
+      let nE = fromIntegral nDim :: e Int64
+          elemB = sizeOf (undefined :: a)
+          n' = max 1 nDim
+          facBytes = align64 (n' * n' * elemB)
+          facPtr = fromVoidPtr (toVoidPtr extraBuf) :: e (Ptr a)
+          yPtr = fromVoidPtr (toVoidPtr (ptrIndex extraBuf (fromIntegral facBytes))) :: e (Ptr a)
+          trTrans = case uplo of
+            LowerTri -> NoTrans
+            UpperTri -> ConjTrans
+      if nDim <= 0
+        then do
+          zeroScalarRealPart @a logdetOutPtr
+          zeroScalarRealPart @a quadOutPtr
+        else do
+          choleskyBlocked ops uplo nDim aPtr facPtr
+          logdetFromCholeskyDiag nE facPtr logdetOutPtr
+          copyMatrixFlat nE xPtr yPtr
+          trsmBlockedInPlace ops SideLeft uplo trTrans NonUnitDiag nE 1 facPtr nE yPtr 1
+          sumSqFlat nE yPtr quadOutPtr
+
+lowerLogdetAndInvQuadFormCPUGeneric ::
+  forall a m e.
+  (CmdParWorker m e, TensorScalar a) =>
+  TriUplo ->
+  Int ->
+  e (Ptr Word8) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  e (Ptr (RealPart a)) ->
+  e (Ptr (RealPart a)) ->
+  m ()
+lowerLogdetAndInvQuadFormCPUGeneric = logdetAndInvQuadFormBlocked genericLevel3Ops
+
+lowerLogdetAndInvQuadFormCPUSIMD ::
+  forall a m e.
+  (CmdParSIMDWorker m e, TensorScalar a) =>
+  CPULowerCtx ->
+  TriUplo ->
+  Int ->
+  e (Ptr Word8) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  e (Ptr (RealPart a)) ->
+  e (Ptr (RealPart a)) ->
+  m ()
+lowerLogdetAndInvQuadFormCPUSIMD ctx = logdetAndInvQuadFormBlocked (simdLevel3Ops ctx)
+
+--------------------------------------------------------------------------------
 -- 4. Blocked LU Decomposition with Partial Pivoting (GETRF)
 --------------------------------------------------------------------------------
 
@@ -1272,6 +1701,154 @@ lowerLUCPUSIMD ::
   e (Ptr Int64) ->
   m ()
 lowerLUCPUSIMD ctx = luBlocked (simdLevel3Ops ctx)
+
+--------------------------------------------------------------------------------
+-- 4B. Atomic General Linear Solve (GESV) & Inverse Bilinear Form (x^H A^{-1} y)
+--------------------------------------------------------------------------------
+
+solveLinearBlocked ::
+  forall a m e.
+  (CmdParWorker m e, TensorScalar a) =>
+  Level3Ops m e a ->
+  Int -> -- n
+  Int -> -- k
+  e (Ptr Word8) ->
+  e (Ptr a) -> -- A (n x n)
+  e (Ptr a) -> -- B (n x k)
+  e (Ptr a) -> -- X (n x k)
+  m ()
+solveLinearBlocked ops nDim kDim extraBuf aPtr bPtr xPtr =
+  withJanusType @a @e $
+    withJanusType @Word8 @e $
+      withJanusType @Int64 @e $ do
+        let nE = fromIntegral nDim :: e Int64
+            kE = fromIntegral kDim :: e Int64
+            elemB = sizeOf (undefined :: a)
+            n' = max 1 nDim
+            luBytes = align64 (n' * n' * elemB)
+            permBytes = align64 (n' * sizeOf (undefined :: Int64))
+            luPtr = fromVoidPtr (toVoidPtr extraBuf) :: e (Ptr a)
+            permPtr = fromVoidPtr (toVoidPtr (ptrIndex extraBuf (fromIntegral luBytes))) :: e (Ptr Int64)
+            luWork = ptrIndex extraBuf (fromIntegral (luBytes + permBytes))
+        whenM_ ((nE `gt` 0) `land` (kE `gt` 0)) $ do
+          luBlocked ops nDim luWork aPtr luPtr permPtr
+          -- Permute rows: X[i, :] = B[perm[i], :]
+          rangeM 0 nE $ \i -> do
+            pi_ <- peekElemOff permPtr i
+            copyMatrixFlat kE (ptrIndex bPtr (pi_ * kE)) (ptrIndex xPtr (i * kE))
+          trsmBlockedInPlace ops SideLeft LowerTri NoTrans UnitDiag nE kE luPtr nE xPtr kE
+          trsmBlockedInPlace ops SideLeft UpperTri NoTrans NonUnitDiag nE kE luPtr nE xPtr kE
+
+lowerSolveLinearCPUGeneric ::
+  forall a m e.
+  (CmdParWorker m e, TensorScalar a) =>
+  Int ->
+  Int ->
+  e (Ptr Word8) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  m ()
+lowerSolveLinearCPUGeneric = solveLinearBlocked genericLevel3Ops
+
+lowerSolveLinearCPUSIMD ::
+  forall a m e.
+  (CmdParSIMDWorker m e, TensorScalar a) =>
+  CPULowerCtx ->
+  Int ->
+  Int ->
+  e (Ptr Word8) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  m ()
+lowerSolveLinearCPUSIMD ctx = solveLinearBlocked (simdLevel3Ops ctx)
+
+invBilinearFormBlocked ::
+  forall a m e.
+  (CmdParWorker m e, TensorScalar a) =>
+  Level3Ops m e a ->
+  Int ->
+  e (Ptr Word8) ->
+  e (Ptr a) -> -- A (n x n)
+  e (Ptr a) -> -- x (n)
+  e (Ptr a) -> -- y (n)
+  e (Ptr a) -> -- out (1)
+  m ()
+invBilinearFormBlocked ops nDim extraBuf aPtr xPtr yPtr outPtr =
+  withJanusType @Word8 @e $
+    withJanusType @Int64 @e $ do
+      let nE = fromIntegral nDim :: e Int64
+          elemB = sizeOf (undefined :: a)
+          solveBytes = solveLinearExtraScratchBytes nDim elemB
+          vPtr = fromVoidPtr (toVoidPtr (ptrIndex extraBuf (fromIntegral solveBytes))) :: e (Ptr a)
+      if nDim <= 0
+        then case getScalarTag @a of
+          TagFloat -> withJanusType @Float @e $ pokeElemOff outPtr 0 0
+          TagDouble -> withJanusType @Double @e $ pokeElemOff outPtr 0 0
+          TagCFloat -> withJanusType @Float @e $ pokeC (fromVoidPtr (toVoidPtr outPtr) :: e (Ptr Float)) (0, 0) 0
+          TagCDouble -> withJanusType @Double @e $ pokeC (fromVoidPtr (toVoidPtr outPtr) :: e (Ptr Double)) (0, 0) 0
+        else do
+          solveLinearBlocked ops nDim 1 extraBuf aPtr yPtr vPtr
+          case getScalarTag @a of
+            TagFloat -> vdotReal @Float nE xPtr vPtr outPtr
+            TagDouble -> vdotReal @Double nE xPtr vPtr outPtr
+            TagCFloat -> vdotComplex @Float nE (fromVoidPtr (toVoidPtr xPtr)) (fromVoidPtr (toVoidPtr vPtr)) (fromVoidPtr (toVoidPtr outPtr))
+            TagCDouble -> vdotComplex @Double nE (fromVoidPtr (toVoidPtr xPtr)) (fromVoidPtr (toVoidPtr vPtr)) (fromVoidPtr (toVoidPtr outPtr))
+  where
+    vdotReal :: forall r. (TensorScalar r, Num (e r)) => e Int64 -> e (Ptr r) -> e (Ptr r) -> e (Ptr r) -> m ()
+    vdotReal len xP vP outP =
+      withJanusType @r @e $ do
+        acc <- newRef (0 :: e r)
+        rangeM 0 len $ \i -> do
+          xv <- peekElemOff xP i
+          vv <- peekElemOff vP i
+          cur <- readRef acc
+          writeRef acc (cur + xv * vv)
+        s <- readRef acc
+        pokeElemOff outP s 0
+
+    vdotComplex :: forall r. (TensorScalar r, Num (e r)) => e Int64 -> e (Ptr r) -> e (Ptr r) -> e (Ptr r) -> m ()
+    vdotComplex len xR vR outR =
+      withJanusType @r @e $ do
+        accR <- newRef (0 :: e r)
+        accI <- newRef (0 :: e r)
+        rangeM 0 len $ \i -> do
+          xv <- peekC xR i
+          vv <- peekC vR i
+          let (pr, pi_) = cConjMulE xv vv
+          cr <- readRef accR
+          ci <- readRef accI
+          writeRef accR (cr + pr)
+          writeRef accI (ci + pi_)
+        sr <- readRef accR
+        si <- readRef accI
+        pokeC outR (sr, si) 0
+
+lowerInvBilinearFormCPUGeneric ::
+  forall a m e.
+  (CmdParWorker m e, TensorScalar a) =>
+  Int ->
+  e (Ptr Word8) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  m ()
+lowerInvBilinearFormCPUGeneric = invBilinearFormBlocked genericLevel3Ops
+
+lowerInvBilinearFormCPUSIMD ::
+  forall a m e.
+  (CmdParSIMDWorker m e, TensorScalar a) =>
+  CPULowerCtx ->
+  Int ->
+  e (Ptr Word8) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  m ()
+lowerInvBilinearFormCPUSIMD ctx = invBilinearFormBlocked (simdLevel3Ops ctx)
 
 --------------------------------------------------------------------------------
 -- 5. Blocked Symmetric / Hermitian Eigensolver (SYEV / HEEV)

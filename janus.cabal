@@ -159,6 +159,7 @@ library
                       Janus.Tensor.AD.Algebra
                       Janus.Tensor.AD.Checkpoint
                       Janus.Tensor.AD.Forward
+                      Janus.Tensor.AD.Implicit
                       Janus.Tensor.AD.Inverse
                       Janus.Tensor.AD.Laplacian
                       Janus.Tensor.AD.Linalg

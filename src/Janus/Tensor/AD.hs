@@ -36,6 +36,7 @@ module Janus.Tensor.AD
     module Janus.Tensor.AD.Laplacian,
     module Janus.Tensor.AD.Inverse,
     module Janus.Tensor.AD.Prim,
+    module Janus.Tensor.AD.Implicit,
 
     -- * Composable Higher-Order AD Combinators
     hvp,
@@ -51,6 +52,7 @@ where
 import Janus.Tensor.AD.Algebra
 import Janus.Tensor.AD.Checkpoint
 import Janus.Tensor.AD.Forward
+import Janus.Tensor.AD.Implicit
 import Janus.Tensor.AD.Inverse
 import Janus.Tensor.AD.Laplacian
 import Janus.Tensor.AD.Prim

@@ -1195,7 +1195,7 @@ testInvQuadFormADAndTapeSavings = do
   --        matrix-matrix TRSM intermediates inside choleskyADRule!
   --      * Fused invQuadForm keeps ONLY the 4 scalars q_0..q_3 live across
   --        fwd->bwd and reuses a single transient Cholesky workspace!
-  let nM = 16
+  let nM = 16 :: Int
       spd16 = mkRealSPD nM :: VS.Vector Double
       x16Const = tabFromList @(IxFin 16) [lit (sin (fromIntegral (i + 1) * 0.23) + 0.2) | i <- [0 .. nM - 1]]
       eye16 :: Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Double)
@@ -1264,6 +1264,490 @@ testInvQuadFormADAndTapeSavings = do
   assertVecCloseD "sequential chain invQuadForm grad == naive" 1e-10 gNaiveC gFusedC
 
 --------------------------------------------------------------------------------
+-- 9. Atomic Solves (`choleskySolve*`, `solveLinear*`) & Broader Inverse Forms
+--    (`invBilinearForm`, `invQuadFormMat`, `traceInvQuadForm`, `logdetSPD`,
+--    `logdetAndInvQuadForm`): All Backends, Real/Complex AD, HVP, DOF & Tape
+--------------------------------------------------------------------------------
+
+testAtomicSolvesAndInverseFormsBackends :: Assertion
+testAtomicSolvesAndInverseFormsBackends = do
+  bCfg <- getBuildCfg
+  let n4 = 4
+      k3 = 3
+      aSPD = mkRealSPD n4 :: VS.Vector Double
+      aHPD = mkComplexHPD n4 :: VS.Vector (Complex Double)
+      aGen = mkRealGeneral n4 :: VS.Vector Double
+      aCGen = mkComplexGeneral n4 :: VS.Vector (Complex Double)
+      x4 = VS.fromList [0.7, -1.2, 0.45, 0.9 :: Double]
+      y4 = VS.fromList [-0.5, 0.85, 1.1, -0.35 :: Double]
+      xC4 = VS.fromList [0.7 :+ (-0.2), (-1.1) :+ 0.5, 0.4 :+ 0.8, (-0.3) :+ (-0.6) :: Complex Double]
+      yC4 = VS.fromList [(-0.4) :+ 0.6, 0.9 :+ (-0.3), (-0.2) :+ (-0.7), 0.5 :+ 0.4 :: Complex Double]
+      bMatR = VS.generate (n4 * k3) (\i -> sin (fromIntegral (i + 1) * 0.47) * 1.1 :: Double)
+      bMatC = VS.generate (n4 * k3) (\i -> sin (fromIntegral (i + 1) * 0.47) :+ cos (fromIntegral (i + 1) * 0.31) :: Complex Double)
+
+      inpSPD =
+        bindHostInput @(IxProd (IxFin 4) (IxFin 4)) "A" aSPD $
+          bindHostInput @(IxProd (IxFin 4) (IxFin 3)) "B" bMatR $
+            bindHostInput @(IxFin 4) "x" x4 emptyHostInputs
+      inpHPD =
+        bindHostInput @(IxProd (IxFin 4) (IxFin 4)) "A" aHPD $
+          bindHostInput @(IxProd (IxFin 4) (IxFin 3)) "B" bMatC $
+            bindHostInput @(IxFin 4) "x" xC4 emptyHostInputs
+      inpGen =
+        bindHostInput @(IxProd (IxFin 4) (IxFin 4)) "A" aGen $
+          bindHostInput @(IxProd (IxFin 4) (IxFin 3)) "B" bMatR $
+            bindHostInput @(IxFin 4) "x" x4 $
+              bindHostInput @(IxFin 4) "y" y4 emptyHostInputs
+      inpCGen =
+        bindHostInput @(IxProd (IxFin 4) (IxFin 4)) "A" aCGen $
+          bindHostInput @(IxProd (IxFin 4) (IxFin 3)) "B" bMatC $
+            bindHostInput @(IxFin 4) "x" xC4 $
+              bindHostInput @(IxFin 4) "y" yC4 emptyHostInputs
+
+      aDT = inputTab @(IxProd (IxFin 4) (IxFin 4)) @Double "A"
+      bDT = inputTab @(IxProd (IxFin 4) (IxFin 3)) @Double "B"
+      xDT = inputTab @(IxFin 4) @Double "x"
+      yDT = inputTab @(IxFin 4) @Double "y"
+
+      aCT = inputTab @(IxProd (IxFin 4) (IxFin 4)) @(Complex Double) "A"
+      bCT = inputTab @(IxProd (IxFin 4) (IxFin 3)) @(Complex Double) "B"
+      xCT = inputTab @(IxFin 4) @(Complex Double) "x"
+      yCT = inputTab @(IxFin 4) @(Complex Double) "y"
+
+      -- Reference computations via explicit factorizations
+      refCholMatD =
+        let l = cholesky aDT
+         in solveTriangularLeft LowerTri ConjTrans NonUnitDiag l (solveTriangularLeft LowerTri NoTrans NonUnitDiag l bDT)
+      refCholMatC =
+        let l = cholesky aCT
+         in solveTriangularLeft LowerTri ConjTrans NonUnitDiag l (solveTriangularLeft LowerTri NoTrans NonUnitDiag l bCT)
+      refGenMatD =
+        let (luP, perm) = luFactor aDT
+         in luSolveMat luP perm bDT
+      refGenMatC =
+        let (luP, perm) = luFactor aCT
+         in luSolveMat luP perm bCT
+      refBilinD = forIx @IxUnit (\_ -> let (luP, perm) = luFactor aDT in dot xDT (luSolve luP perm yDT))
+      refBilinC = forIx @IxUnit (\_ -> let (luP, perm) = luFactor aCT in vdot xCT (luSolve luP perm yCT))
+      refQMatD = matmul (forIx @(IxProd (IxFin 3) (IxFin 4)) (\(IxPair j i) -> bDT ! IxPair i j)) refCholMatD
+      refQMatC = matmul (forIx @(IxProd (IxFin 3) (IxFin 4)) (\(IxPair j i) -> conjT (bCT ! IxPair i j))) refCholMatC
+      refTrQD = forIx @IxUnit (\_ -> trace refQMatD)
+      refTrQC = forIx @IxUnit (\_ -> realPartT (trace refQMatC))
+      refLogDetD = forIx @IxUnit (\_ -> let l = cholesky aDT in 2 * sumIx @(IxFin 4) (\i -> log (l ! IxPair i i)))
+      refLogDetC = forIx @IxUnit (\_ -> let l = cholesky aCT in 2 * sumIx @(IxFin 4) (\i -> log (realPartT (l ! IxPair i i))))
+      refIQFD = forIx @IxUnit (\_ -> invQuadForm aDT xDT)
+      refIQFC = forIx @IxUnit (\_ -> invQuadForm aCT xCT)
+
+  refCM_D <- evalTensorIO classicCfg emptyDimEnv inpSPD refCholMatD
+  refCM_C <- evalTensorIO classicCfg emptyDimEnv inpHPD refCholMatC
+  refGM_D <- evalTensorIO classicCfg emptyDimEnv inpGen refGenMatD
+  refGM_C <- evalTensorIO classicCfg emptyDimEnv inpCGen refGenMatC
+  refBi_D <- fmap (VS.! 0) (evalTensorIO classicCfg emptyDimEnv inpGen refBilinD)
+  refBi_C <- fmap (VS.! 0) (evalTensorIO classicCfg emptyDimEnv inpCGen refBilinC)
+  refQM_D <- evalTensorIO classicCfg emptyDimEnv inpSPD refQMatD
+  refQM_C <- evalTensorIO classicCfg emptyDimEnv inpHPD refQMatC
+  refTQ_D <- fmap (VS.! 0) (evalTensorIO classicCfg emptyDimEnv inpSPD refTrQD)
+  refTQ_C <- fmap (VS.! 0) (evalTensorIO classicCfg emptyDimEnv inpHPD refTrQC)
+  refLD_D <- fmap (VS.! 0) (evalTensorIO classicCfg emptyDimEnv inpSPD refLogDetD)
+  refLD_C <- fmap (VS.! 0) (evalTensorIO classicCfg emptyDimEnv inpHPD refLogDetC)
+  refQ_D <- fmap (VS.! 0) (evalTensorIO classicCfg emptyDimEnv inpSPD refIQFD)
+  refQ_C <- fmap (VS.! 0) (evalTensorIO classicCfg emptyDimEnv inpHPD refIQFC)
+
+  let checkAllBackendsD ::
+        forall sh.
+        (IxSet sh) =>
+        String ->
+        HostInputMap ->
+        VS.Vector Double ->
+        Tab sh (Expr Double) ->
+        Assertion
+      checkAllBackendsD lbl inp expected tab = do
+        vIO <- evalTensorIO classicCfg emptyDimEnv inp tab
+        vC <- evalTensorC bCfg ilpCfg emptyDimEnv inp tab
+        vPort <- evalTensorCPortable bCfg classicCfg emptyDimEnv inp tab
+        vCU <- evalTensorCUDAIO cuCfg emptyDimEnv inp tab
+        (eDF, _) <- evalTensorCUDADejaFu cuCfg emptyDimEnv inp tab
+        vDF <- either (\c -> assertFailure (lbl <> " CUDADejaFu failed: " <> show c)) pure eDF
+        assertVecCloseD (lbl <> " IO") 1e-10 expected vIO
+        assertVecCloseD (lbl <> " C ILP") 1e-10 expected vC
+        assertVecCloseD (lbl <> " Portable") 1e-10 expected vPort
+        assertVecCloseD (lbl <> " CUDAIO") 1e-10 expected vCU
+        assertVecCloseD (lbl <> " CUDADejaFu") 1e-10 expected vDF
+
+      checkAllBackendsC ::
+        forall sh.
+        (IxSet sh) =>
+        String ->
+        HostInputMap ->
+        VS.Vector (Complex Double) ->
+        Tab sh (Expr (Complex Double)) ->
+        Assertion
+      checkAllBackendsC lbl inp expected tab = do
+        vIO <- evalTensorIO classicCfg emptyDimEnv inp tab
+        vC <- evalTensorC bCfg ilpCfg emptyDimEnv inp tab
+        vPort <- evalTensorCPortable bCfg classicCfg emptyDimEnv inp tab
+        vCU <- evalTensorCUDAIO cuCfg emptyDimEnv inp tab
+        (eDF, _) <- evalTensorCUDADejaFu cuCfg emptyDimEnv inp tab
+        vDF <- either (\c -> assertFailure (lbl <> " CUDADejaFu failed: " <> show c)) pure eDF
+        assertVecCloseCD (lbl <> " IO") 1e-10 expected vIO
+        assertVecCloseCD (lbl <> " C ILP") 1e-10 expected vC
+        assertVecCloseCD (lbl <> " Portable") 1e-10 expected vPort
+        assertVecCloseCD (lbl <> " CUDAIO") 1e-10 expected vCU
+        assertVecCloseCD (lbl <> " CUDADejaFu") 1e-10 expected vDF
+
+  -- SPD / HPD family across LowerTri & UpperTri, Real & Complex, 5 backends + CUDADejaFu
+  forM_ [LowerTri, UpperTri] $ \uplo -> do
+    checkAllBackendsD ("choleskySolveMat Real " <> show uplo) inpSPD refCM_D (choleskySolveMatWith uplo aDT bDT)
+    checkAllBackendsC ("choleskySolveMat Complex " <> show uplo) inpHPD refCM_C (choleskySolveMatWith uplo aCT bCT)
+    checkAllBackendsD ("invQuadFormMat Real " <> show uplo) inpSPD refQM_D (invQuadFormMatWith uplo aDT bDT)
+    checkAllBackendsC ("invQuadFormMat Complex " <> show uplo) inpHPD refQM_C (invQuadFormMatWith uplo aCT bCT)
+    checkAllBackendsD ("traceInvQuadForm Real " <> show uplo) inpSPD (VS.singleton refTQ_D) (forIx @IxUnit (\_ -> traceInvQuadFormWith uplo aDT bDT))
+    checkAllBackendsD ("traceInvQuadForm Complex " <> show uplo) inpHPD (VS.singleton refTQ_C) (forIx @IxUnit (\_ -> traceInvQuadFormWith uplo aCT bCT))
+    checkAllBackendsD ("logdetSPD Real " <> show uplo) inpSPD (VS.singleton refLD_D) (forIx @IxUnit (\_ -> logdetSPDWith uplo aDT))
+    checkAllBackendsD ("logdetSPD Complex " <> show uplo) inpHPD (VS.singleton refLD_C) (forIx @IxUnit (\_ -> logdetSPDWith uplo aCT))
+    let (ldD, qD) = logdetAndInvQuadFormWith uplo aDT xDT
+        (ldC, qC) = logdetAndInvQuadFormWith uplo aCT xCT
+    checkAllBackendsD ("logdetAndInvQuadForm Real " <> show uplo) inpSPD (VS.fromList [refLD_D, refQ_D]) (tabFromList @(IxFin 2) [ldD, qD])
+    checkAllBackendsD ("logdetAndInvQuadForm Complex " <> show uplo) inpHPD (VS.fromList [refLD_C, refQ_C]) (tabFromList @(IxFin 2) [ldC, qC])
+
+  -- General (non-symmetric) LU family across Real & Complex, 5 backends + CUDADejaFu
+  checkAllBackendsD "solveLinearMat Real" inpGen refGM_D (solveLinearMat aDT bDT)
+  checkAllBackendsC "solveLinearMat Complex" inpCGen refGM_C (solveLinearMat aCT bCT)
+  checkAllBackendsD "invBilinearForm Real" inpGen (VS.singleton refBi_D) (forIx @IxUnit (\_ -> invBilinearForm aDT xDT yDT))
+  checkAllBackendsC "invBilinearForm Complex" inpCGen (VS.singleton refBi_C) (forIx @IxUnit (\_ -> invBilinearForm aCT xCT yCT))
+
+  -- Dynamic IxDyn + blocked n=48 smoke checks on C ILP & CUDAIO
+  let dEnv = bindDim "N" 4 (bindDim "K" 3 emptyDimEnv)
+      aDyn = inputTab @(IxProd (IxDyn "N") (IxDyn "N")) @Double "A"
+      bDyn = inputTab @(IxProd (IxDyn "N") (IxDyn "K")) @Double "B"
+      xDyn = inputTab @(IxDyn "N") @Double "x"
+      yDyn = inputTab @(IxDyn "N") @Double "y"
+  dynPosvC <- evalTensorC bCfg ilpCfg dEnv inpSPD (choleskySolveMat aDyn bDyn)
+  dynGesvC <- evalTensorC bCfg ilpCfg dEnv inpGen (solveLinearMat aDyn bDyn)
+  dynBiC <- fmap (VS.! 0) (evalTensorC bCfg ilpCfg dEnv inpGen (forIx @IxUnit (\_ -> invBilinearForm aDyn xDyn yDyn)))
+  dynQmC <- evalTensorC bCfg ilpCfg dEnv inpSPD (invQuadFormMat aDyn bDyn)
+  dynLdC <- fmap (VS.! 0) (evalTensorC bCfg ilpCfg dEnv inpSPD (forIx @IxUnit (\_ -> logdetSPD aDyn)))
+  assertVecCloseD "choleskySolveMat IxDyn C" 1e-10 refCM_D dynPosvC
+  assertVecCloseD "solveLinearMat IxDyn C" 1e-10 refGM_D dynGesvC
+  assertCloseD "invBilinearForm IxDyn C" 1e-10 refBi_D dynBiC
+  assertVecCloseD "invQuadFormMat IxDyn C" 1e-10 refQM_D dynQmC
+  assertCloseD "logdetSPD IxDyn C" 1e-10 refLD_D dynLdC
+
+  -- Blocked n=48 check on C ILP (tests blocked POTRF/GETRF + TRSM + GEMM path!)
+  let n48 = 48
+      a48 = mkRealSPD n48 :: VS.Vector Double
+      b48 = VS.generate (n48 * 3) (\i -> sin (fromIntegral (i + 1) * 0.29) :: Double)
+      inp48 =
+        bindHostInput @(IxProd (IxFin 48) (IxFin 48)) "A" a48 $
+          bindHostInput @(IxProd (IxFin 48) (IxFin 3)) "B" b48 emptyHostInputs
+      a48T = inputTab @(IxProd (IxFin 48) (IxFin 48)) @Double "A"
+      b48T = inputTab @(IxProd (IxFin 48) (IxFin 3)) @Double "B"
+  x48Posv <- evalTensorC bCfg ilpCfg emptyDimEnv inp48 (choleskySolveMat a48T b48T)
+  x48Gesv <- evalTensorC bCfg ilpCfg emptyDimEnv inp48 (solveLinearMat a48T b48T)
+  assertVecCloseD "blocked 48x3 choleskySolveMat == solveLinearMat" 1e-9 x48Posv x48Gesv
+
+testAtomicSolvesAndInverseFormsADAndTape :: Assertion
+testAtomicSolvesAndInverseFormsADAndTape = do
+  bCfg <- getBuildCfg
+  -- 1) Real 1st-order JVP & VJP w.r.t. BOTH matrix and vector/RHS inputs
+  let spd3 = mkRealSPD 3 :: VS.Vector Double
+      gen3 = mkRealGeneral 3 :: VS.Vector Double
+      x3 = VS.fromList [0.7, -1.1, 0.5 :: Double]
+      y3 = VS.fromList [-0.4, 0.9, 0.6 :: Double]
+      b3x2 = VS.fromList [0.6, -0.5, 0.8, 0.4, -0.7, 0.9 :: Double]
+      packSPD12 = spd3 VS.++ x3
+      v12 = VS.generate 12 (\i -> sin (fromIntegral (i + 1) * 0.43) * 0.2 :: Double)
+      packSPD15 = spd3 VS.++ b3x2
+      v15 = VS.generate 15 (\i -> cos (fromIntegral (i + 1) * 0.37) * 0.2 :: Double)
+      packGen15 = gen3 VS.++ x3 VS.++ y3
+      vG15 = VS.generate 15 (\i -> sin (fromIntegral (i + 1) * 0.51) * 0.2 :: Double)
+
+      unA3_12 :: Tab (IxFin 12) (Expr Double) -> Tab (IxProd (IxFin 3) (IxFin 3)) (Expr Double)
+      unA3_12 p = forIx @(IxProd (IxFin 3) (IxFin 3)) (\(IxPair i j) -> p ! IxOrd (ixOrd i * 3 + ixOrd j))
+      unA3_15 :: Tab (IxFin 15) (Expr Double) -> Tab (IxProd (IxFin 3) (IxFin 3)) (Expr Double)
+      unA3_15 p = forIx @(IxProd (IxFin 3) (IxFin 3)) (\(IxPair i j) -> p ! IxOrd (ixOrd i * 3 + ixOrd j))
+      unV3_12 :: Int -> Tab (IxFin 12) (Expr Double) -> Tab (IxFin 3) (Expr Double)
+      unV3_12 off p = forIx @(IxFin 3) (\i -> p ! IxOrd (lit (fromIntegral off) + ixOrd i))
+      unV3_15 :: Int -> Tab (IxFin 15) (Expr Double) -> Tab (IxFin 3) (Expr Double)
+      unV3_15 off p = forIx @(IxFin 3) (\i -> p ! IxOrd (lit (fromIntegral off) + ixOrd i))
+      unB3x2 :: Tab (IxFin 15) (Expr Double) -> Tab (IxProd (IxFin 3) (IxFin 2)) (Expr Double)
+      unB3x2 p = forIx @(IxProd (IxFin 3) (IxFin 2)) (\(IxPair i j) -> p ! IxOrd (9 + ixOrd i * 2 + ixOrd j))
+
+      w2x2 = tabFromList @(IxProd (IxFin 2) (IxFin 2)) [lit 1.2, lit (-0.4), lit 0.7, lit 1.5]
+      w3x2 = tabFromList @(IxProd (IxFin 3) (IxFin 2)) [lit 0.8, lit (-0.5), lit 1.1, lit 0.3, lit (-0.6), lit 0.9]
+
+  forM_ [LowerTri, UpperTri] $ \uplo -> do
+    checkGradAndJVP
+      bCfg
+      ("AD choleskySolveWith " <> show uplo)
+      1e-5
+      (\p -> let v = choleskySolveWith uplo (unA3_12 p) (unV3_12 9 p) in sumIx @(IxFin 3) (\i -> (castT (ixOrd i) + 1.0) * (v ! i) * (v ! i)))
+      packSPD12
+      v12
+    checkGradAndJVP
+      bCfg
+      ("AD choleskySolveMatWith " <> show uplo)
+      1e-5
+      (\p -> let x = choleskySolveMatWith uplo (unA3_15 p) (unB3x2 p) in sumIx @(IxProd (IxFin 3) (IxFin 2)) (\ij -> (w3x2 ! ij) * (x ! ij)))
+      packSPD15
+      v15
+    checkGradAndJVP
+      bCfg
+      ("AD invQuadFormMatWith " <> show uplo)
+      1e-5
+      (\p -> let q = invQuadFormMatWith uplo (unA3_15 p) (unB3x2 p) in sumIx @(IxProd (IxFin 2) (IxFin 2)) (\ij -> (w2x2 ! ij) * (q ! ij)))
+      packSPD15
+      v15
+    checkGradAndJVP
+      bCfg
+      ("AD traceInvQuadFormWith " <> show uplo)
+      1e-5
+      (\p -> let tq = traceInvQuadFormWith uplo (unA3_15 p) (unB3x2 p) in sin tq + 0.2 * tq * tq)
+      packSPD15
+      v15
+    checkGradAndJVP
+      bCfg
+      ("AD logdetSPDWith " <> show uplo)
+      1e-5
+      (\p -> let ld = logdetSPDWith uplo (unA3_12 p) in ld + 0.3 * ld * ld)
+      packSPD12
+      v12
+    checkGradAndJVP
+      bCfg
+      ("AD logdetAndInvQuadFormWith both " <> show uplo)
+      1e-5
+      (\p -> let (ld, q) = logdetAndInvQuadFormWith uplo (unA3_12 p) (unV3_12 9 p) in 0.5 * (ld + q) + 0.1 * ld * q)
+      packSPD12
+      v12
+    -- Quad-only fast path (barLogDet == 0 skips A^{-1}!)
+    checkGradAndJVP
+      bCfg
+      ("AD logdetAndInvQuadFormWith quad-only " <> show uplo)
+      1e-5
+      (\p -> let (_, q) = logdetAndInvQuadFormWith uplo (unA3_12 p) (unV3_12 9 p) in sin q + 0.25 * q * q)
+      packSPD12
+      v12
+
+  checkGradAndJVP
+    bCfg
+    "AD solveLinearMat (general)"
+    1e-5
+    (\p -> let x = solveLinearMat (unA3_15 p) (unB3x2 p) in sumIx @(IxProd (IxFin 3) (IxFin 2)) (\ij -> (w3x2 ! ij) * (x ! ij)))
+    (gen3 VS.++ b3x2)
+    v15
+  checkGradAndJVP
+    bCfg
+    "AD invBilinearForm (general)"
+    1e-5
+    (\p -> let b = invBilinearForm (unA3_15 p) (unV3_15 9 p) (unV3_15 12 p) in sin b + 0.3 * b * b)
+    packGen15
+    vG15
+
+  -- 2) Complex Wirtinger AD for all new/refactored primitives!
+  let theta30 =
+        VS.fromList
+          ( [ 3.5, 0.2, -0.3,
+              0.2, 5.2, 0.25,
+              -0.3, 0.25, 7.8,
+              0.0, 0.4, -0.25,
+              -0.4, 0.0, 0.35,
+              0.25, -0.35, 0.0
+            ]
+              <> [0.6, -0.9, 0.4, -0.3, 0.7, -0.5]
+              <> [-0.5, 0.8, -0.2, 0.4, -0.6, 0.3 :: Double]
+          )
+      v30 = VS.generate 30 (\i -> cos (fromIntegral (i + 1) * 0.49) * 0.18 :: Double)
+      mkHermC30 :: Tab (IxFin 30) (Expr Double) -> Tab (IxProd (IxFin 3) (IxFin 3)) (Expr (Complex Double))
+      mkHermC30 th =
+        let m = forIx @(IxProd (IxFin 3) (IxFin 3)) $ \(IxPair i j) ->
+              let k = ixOrd i * 3 + ixOrd j
+               in mkComplexT (th ! IxOrd k) (th ! IxOrd (k + 9))
+         in forIx @(IxProd (IxFin 3) (IxFin 3)) (\(IxPair i j) -> 0.5 * ((m ! IxPair i j) + conjT (m ! IxPair j i)))
+      mkGenC30 :: Tab (IxFin 30) (Expr Double) -> Tab (IxProd (IxFin 3) (IxFin 3)) (Expr (Complex Double))
+      mkGenC30 th =
+        forIx @(IxProd (IxFin 3) (IxFin 3)) $ \(IxPair i j) ->
+          let k = ixOrd i * 3 + ixOrd j
+           in mkComplexT ((th ! IxOrd k) + select (ixOrd i .== ixOrd j) 1.5 (0.25 * castT (ixOrd i))) (th ! IxOrd (k + 9) + 0.1 * castT (ixOrd j))
+      mkVecC30 :: Int -> Tab (IxFin 30) (Expr Double) -> Tab (IxFin 3) (Expr (Complex Double))
+      mkVecC30 off th = forIx @(IxFin 3) (\i -> mkComplexT (th ! IxOrd (lit (fromIntegral off) + ixOrd i)) (th ! IxOrd (lit (fromIntegral (off + 3)) + ixOrd i)))
+      mkMatC30 :: Tab (IxFin 30) (Expr Double) -> Tab (IxProd (IxFin 3) (IxFin 2)) (Expr (Complex Double))
+      mkMatC30 th =
+        forIx @(IxProd (IxFin 3) (IxFin 2)) $ \(IxPair i j) ->
+          let v0 = mkVecC30 18 th ! i
+              v1 = mkVecC30 24 th ! i
+           in select (ixOrd j .== 0) v0 v1
+
+  checkGradAndJVP
+    bCfg
+    "Wirtinger AD Complex choleskySolveMat"
+    1e-5
+    (\th -> let x = choleskySolveMat (mkHermC30 th) (mkMatC30 th) in sumIx @(IxProd (IxFin 3) (IxFin 2)) (\ij -> magSqT (x ! ij)))
+    theta30
+    v30
+  checkGradAndJVP
+    bCfg
+    "Wirtinger AD Complex invBilinearForm"
+    1e-5
+    (\th -> let b = invBilinearForm (mkGenC30 th) (mkVecC30 18 th) (mkVecC30 24 th) in realPartT b + 0.4 * magSqT b)
+    theta30
+    v30
+  checkGradAndJVP
+    bCfg
+    "Wirtinger AD Complex invQuadFormMat"
+    1e-5
+    (\th -> let q = invQuadFormMat (mkHermC30 th) (mkMatC30 th) in sumIx @(IxProd (IxFin 2) (IxFin 2)) (\ij -> realPartT (q ! ij) + 0.2 * magSqT (q ! ij)))
+    theta30
+    v30
+  checkGradAndJVP
+    bCfg
+    "Wirtinger AD Complex traceInvQuadForm"
+    1e-5
+    (\th -> let tq = traceInvQuadForm (mkHermC30 th) (mkMatC30 th) in log1pT tq + 0.2 * tq * tq)
+    theta30
+    v30
+  checkGradAndJVP
+    bCfg
+    "Wirtinger AD Complex logdetSPD"
+    1e-5
+    (\th -> let ld = logdetSPD (mkHermC30 th) in ld + 0.2 * ld * ld)
+    theta30
+    v30
+  checkGradAndJVP
+    bCfg
+    "Wirtinger AD Complex logdetAndInvQuadForm"
+    1e-5
+    (\th -> let (ld, q) = logdetAndInvQuadForm (mkHermC30 th) (mkVecC30 18 th) in 0.5 * (ld + q) + 0.1 * ld * q)
+    theta30
+    v30
+
+  -- 3) 2nd-order HVP (hvp == vhp == hvpRevOverRev == FD) & 2nd-order Forward Laplacian DOF (== tr(H))!
+  let z0 = VS.fromList [0.35, -0.45, 0.25 :: Double]
+      vz0 = VS.fromList [0.5, -0.3, 0.7 :: Double]
+      vzTab = tabFromList @(IxFin 3) (map lit (VS.toList vz0))
+      baseSPD3 = tabFromList @(IxProd (IxFin 3) (IxFin 3)) (map lit (VS.toList spd3))
+      baseGen3 = tabFromList @(IxProd (IxFin 3) (IxFin 3)) (map lit (VS.toList gen3))
+      mkASPD z =
+        forIx @(IxProd (IxFin 3) (IxFin 3)) $ \(IxPair i j) ->
+          (baseSPD3 ! IxPair i j) + 0.15 * (z ! i) * (z ! j) + select (ixOrd i .== ixOrd j) (0.2 * exp (0.3 * (z ! i))) 0
+      mkAGen z =
+        forIx @(IxProd (IxFin 3) (IxFin 3)) $ \(IxPair i j) ->
+          (baseGen3 ! IxPair i j) + 0.18 * (z ! i) * cos (z ! j) + select (ixOrd i .== ixOrd j) (0.25 * (z ! i) * (z ! i)) 0
+      mkXZ z = forIx @(IxFin 3) (\i -> sin (z ! i) + 0.5 * (z ! i) * (z ! i) + 0.4)
+      mkYZ z = forIx @(IxFin 3) (\i -> cos (z ! i) - 0.3 * (z ! i) + 0.2)
+      mkBZ z =
+        forIx @(IxProd (IxFin 3) (IxFin 2)) $ \(IxPair i j) ->
+          select (ixOrd j .== 0) (mkXZ z ! i) (mkYZ z ! i)
+
+      checkHVPAndDOF :: String -> (Tab (IxFin 3) (Expr Double) -> Expr Double) -> Assertion
+      checkHVPAndDOF lbl fn = do
+        hvpFR <- runTensorIO classicCfg emptyDimEnv (\z -> hvp fn z vzTab) z0
+        hvpRF <- runTensorIO classicCfg emptyDimEnv (\z -> vhp fn z vzTab) z0
+        hvpRR <- runTensorIO classicCfg emptyDimEnv (\z -> hvpRevOverRev fn z vzTab) z0
+        let eps2 = 1.0e-5
+            zP = VS.zipWith (\a d -> a + eps2 * d) z0 vz0
+            zM = VS.zipWith (\a d -> a - eps2 * d) z0 vz0
+        gP <- runTensorIO classicCfg emptyDimEnv (grad fn) zP
+        gM <- runTensorIO classicCfg emptyDimEnv (grad fn) zM
+        let hvpFD = VS.zipWith (\p m -> (p - m) / (2 * eps2)) gP gM
+        assertVecCloseD (lbl <> " 2nd-order hvp vs FD") 1e-4 hvpFD hvpFR
+        assertVecCloseD (lbl <> " 2nd-order vhp == hvp") 1e-9 hvpFR hvpRF
+        assertVecCloseD (lbl <> " 2nd-order hvpRevOverRev == hvp") 1e-9 hvpFR hvpRR
+        hMat <- runTensorIO classicCfg emptyDimEnv (hessian fn) z0
+        let trHess = sum [hMat VS.! (i * 3 + i) | i <- [0 .. 2]]
+        lapIO <- fmap (VS.! 0) (runTensorIO classicCfg emptyDimEnv (\z -> forIx @IxUnit (\_ -> laplacian fn z)) z0)
+        lapC <- fmap (VS.! 0) (runTensorC bCfg ilpCfg emptyDimEnv (\z -> forIx @IxUnit (\_ -> laplacian fn z)) z0)
+        assertCloseD (lbl <> " Forward Laplacian DOF IO vs tr(H)") 1e-9 trHess lapIO
+        assertCloseD (lbl <> " Forward Laplacian DOF C vs tr(H)") 1e-9 trHess lapC
+
+  checkHVPAndDOF "choleskySolve" (\z -> let v = choleskySolve (mkASPD z) (mkXZ z) in sumIx @(IxFin 3) (\i -> (castT (ixOrd i) + 1.0) * (v ! i) * (v ! i)))
+  checkHVPAndDOF "solveLinear" (\z -> let v = solveLinear (mkAGen z) (mkXZ z) in sumIx @(IxFin 3) (\i -> (castT (ixOrd i) + 1.0) * (v ! i) * (v ! i)))
+  checkHVPAndDOF "invBilinearForm" (\z -> invBilinearForm (mkAGen z) (mkXZ z) (mkYZ z))
+  checkHVPAndDOF "invQuadFormMat" (\z -> let q = invQuadFormMat (mkASPD z) (mkBZ z) in sumIx @(IxProd (IxFin 2) (IxFin 2)) (\ij -> (w2x2 ! ij) * (q ! ij)))
+  checkHVPAndDOF "traceInvQuadForm" (\z -> traceInvQuadForm (mkASPD z) (mkBZ z))
+  checkHVPAndDOF "logdetSPD" (\z -> logdetSPD (mkASPD z))
+  checkHVPAndDOF "logdetAndInvQuadForm" (\z -> let (ld, q) = logdetAndInvQuadForm (mkASPD z) (mkXZ z) in 0.5 * (ld + q))
+
+  -- 4) Quantitative tape & scratchpad savings vs naive factorization composition on 16x16 chains!
+  let nM = 16 :: Int
+      x16Const = tabFromList @(IxFin 16) [lit (sin (fromIntegral (i + 1) * 0.23) + 0.2) | i <- [0 .. nM - 1]]
+      y16Const = tabFromList @(IxFin 16) [lit (cos (fromIntegral (i + 1) * 0.31) - 0.1) | i <- [0 .. nM - 1]]
+      eye16 :: Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Double)
+      eye16 = eyeTab
+      stepMat :: Int -> Expr Double -> Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Double) -> Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Double)
+      stepMat k qPrev a =
+        let shift = lit (0.15 * fromIntegral k) + 0.02 * sin qPrev
+         in forIx @(IxProd (IxFin 16) (IxFin 16)) (\ij -> (a ! ij) + shift * (eye16 ! ij))
+      symA16 = inputTab @(IxProd (IxFin 16) (IxFin 16)) @Double "__gen_a16"
+
+      checkTapeAndScratch ::
+        String ->
+        Bool ->
+        (Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Double) -> Expr Double) ->
+        (Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Double) -> Expr Double) ->
+        Assertion
+      checkTapeAndScratch lbl strictTopo fusedFn naiveFn = do
+        let topoF = topoNodeCount (buildNode (materialize (forIx @IxUnit (\_ -> fusedFn symA16))))
+            topoN = topoNodeCount (buildNode (materialize (forIx @IxUnit (\_ -> naiveFn symA16))))
+            (vF, gF) = valueAndGrad fusedFn symA16
+            (vN, gN) = valueAndGrad naiveFn symA16
+            pF =
+              optimizeMultiToClusterPlan
+                defaultCPUILPConfig
+                defaultPlanConfig
+                emptyDimEnv
+                [SomeRawNode (buildNode (materialize (forIx @IxUnit (\_ -> vF)))), SomeRawNode (buildNode (materialize gF))]
+            pN =
+              optimizeMultiToClusterPlan
+                defaultCPUILPConfig
+                defaultPlanConfig
+                emptyDimEnv
+                [SomeRawNode (buildNode (materialize (forIx @IxUnit (\_ -> vN)))), SomeRawNode (buildNode (materialize gN))]
+        assertBool
+          (lbl <> " AD tape node count (" <> show topoF <> ") vs naive (" <> show topoN <> ")")
+          (if strictTopo then topoF < topoN else topoF <= topoN)
+        assertBool
+          (lbl <> " joint valueAndGrad scratchpad (" <> show (cpScratchBytes pF) <> " B) < naive (" <> show (cpScratchBytes pN) <> " B)")
+          (cpScratchBytes pF < cpScratchBytes pN)
+
+      mkChain stepE a =
+        let q0 = stepE a
+            q1 = stepE (stepMat 1 q0 a)
+            q2 = stepE (stepMat 2 q1 a)
+            q3 = stepE (stepMat 3 q2 a)
+         in q0 + q1 + q2 + q3
+
+      b16x2Const :: Tab (IxProd (IxFin 16) (IxFin 2)) (Expr Double)
+      b16x2Const =
+        forIx @(IxProd (IxFin 16) (IxFin 2)) $ \(IxPair i j) ->
+          select (ixOrd j .== 0) (x16Const ! i) (y16Const ! i)
+
+  checkTapeAndScratch
+    "choleskySolve"
+    True
+    (mkChain (\m -> dot x16Const (choleskySolve m x16Const)))
+    (mkChain (\m -> let l = cholesky m; y = solveLowerTri l x16Const; v = solveTriangularVec LowerTri ConjTrans NonUnitDiag l y in dot x16Const v))
+  checkTapeAndScratch
+    "invBilinearForm"
+    True
+    (mkChain (\m -> invBilinearForm m x16Const y16Const))
+    (mkChain (\m -> let (luP, perm) = luFactor m in dot x16Const (luSolve luP perm y16Const)))
+  checkTapeAndScratch
+    "traceInvQuadForm"
+    True
+    (mkChain (\m -> traceInvQuadForm m b16x2Const))
+    (mkChain (\m -> let l = cholesky m; y = solveTriangularLeft LowerTri NoTrans NonUnitDiag l b16x2Const in sumIx @(IxProd (IxFin 16) (IxFin 2)) (\ij -> (y ! ij) * (y ! ij))))
+  checkTapeAndScratch
+    "logdetSPD"
+    False
+    (mkChain logdetSPD)
+    (mkChain (\m -> let l = cholesky m in 2 * sumIx @(IxFin 16) (\i -> log (l ! IxPair i i))))
+  checkTapeAndScratch
+    "logdetAndInvQuadForm"
+    True
+    (mkChain (\m -> let (ld, q) = logdetAndInvQuadForm m x16Const in ld + q))
+    (mkChain (\m -> let l = cholesky m; y = solveLowerTri l x16Const in 2 * sumIx @(IxFin 16) (\i -> log (l ! IxPair i i)) + quadrance y))
+
+--------------------------------------------------------------------------------
 -- Test Tree
 --------------------------------------------------------------------------------
 
@@ -1281,5 +1765,7 @@ test_tensor_linalg =
       testCase "Analytic JVP, VJP & 2nd-order HVP AD for TRSM, Cholesky, LU, eigh/eigvalsh (Real)" testRealLinalgAD,
       testCase "Analytic Complex Wirtinger JVP & VJP AD for TRSM, Cholesky, LU, eigh/eigvalsh" testComplexWirtingerAD,
       testCase "Fused Inverse Quadratic Form (invQuadForm): Lower/Upper, Real/Complex, Float/Double, blocked 48, IxDyn, CUDADejaFu" testInvQuadFormAllBackends,
-      testCase "Fused Inverse Quadratic Form AD: Real/Complex JVP+VJP, 2nd-order HVP, Forward Laplacian DOF & O(1) tape savings" testInvQuadFormADAndTapeSavings
+      testCase "Fused Inverse Quadratic Form AD: Real/Complex JVP+VJP, 2nd-order HVP, Forward Laplacian DOF & O(1) tape savings" testInvQuadFormADAndTapeSavings,
+      testCase "Atomic Solves (choleskySolve*, solveLinear*) & Inverse Forms (invBilinearForm, invQuadFormMat, traceInvQuadForm, logdetSPD, logdetAndInvQuadForm): All Backends" testAtomicSolvesAndInverseFormsBackends,
+      testCase "Atomic Solves & Inverse Forms AD: Real/Complex JVP+VJP, 2nd-order HVP, Forward Laplacian DOF & tape/scratchpad savings" testAtomicSolvesAndInverseFormsADAndTape
     ]

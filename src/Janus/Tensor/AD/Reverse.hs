@@ -80,6 +80,7 @@ module Janus.Tensor.AD.Reverse
 
     -- * Low-Level IR Reverse Transformation
     vjpNodeWith,
+    vjpNodeHeteroWith,
     topoNodeCount,
   )
 where
@@ -114,13 +115,14 @@ import Janus.Tensor.AD.Algebra
     vjpReduceWeightIR,
     vjpScatterWeightsIR,
   )
-import Janus.Tensor.AD.Checkpoint (isCheckpointNode)
 import Janus.Tensor.AD.Forward
   ( collectInputNamesNode,
     freshADInputName,
     maxSTId,
     mkReadRef,
+    replaceNodesByDigest,
     substInputNode,
+    substInputNodeHetero,
     substIxVarExpr,
     substScalarVarsInExpr,
   )
@@ -143,12 +145,14 @@ import Janus.Tensor.AD.Types
     customNodeADKey,
     customNodeAllOutDigests,
     defaultADConfig,
+    isCheckpointNode,
     isZeroRawExpr,
     isZeroRawNode,
     kernelADRuleKey,
     maxVarInExpr,
     maxVarInIx,
     maxVarInNode,
+    mkRematBarrierAttrs,
     mulRawExpr,
     normalizeCustomADNode,
     rawExprToExpr,
@@ -215,6 +219,7 @@ import Janus.Tensor.IR
     kernelAllOutDigests,
     mapExpr2,
     materialize,
+    mkAnnotateNode,
     mkBinOp,
     mkCmp,
     mkMkComplex,
@@ -222,6 +227,7 @@ import Janus.Tensor.IR
     mkIf,
     mkImagPart,
     mkIndex,
+    mkInput,
     mkLet,
     mkLit,
     mkOrd,
@@ -425,14 +431,109 @@ collectTopoNodes root =
       STWhile c body -> visitExpr c >> mapM_ visitST body
       STWhen c body -> visitExpr c >> mapM_ visitST body
 
--- | Collect all leaf 'NInput' nodes reachable from a checkpointed subgraph.
+-- | Collect all boundary dependencies reachable from a checkpointed subgraph,
+-- stopping at 'NInput' leaves, nested 'CheckpointRegion' boundaries, and
+-- atomic 'CustomNodeADAttr' boundaries (ensuring @O(K)@ rather than @O(K^2)@
+-- recomputation for chained checkpoints!).
 collectBoundaryDeps ::
   forall a i.
   (TensorScalar a) =>
   RawNode i a ->
   [SomeTopoNodeAny]
 collectBoundaryDeps root =
-  [ tn | tn@(SomeTopoNodeAny _ (NInput {})) <- collectTopoNodes root ]
+  reverse (snd (execState (goNode root) (Set.empty, [])))
+  where
+    goNode :: forall j b. (TensorScalar b) => RawNode j b -> State (Set.Set Digest, [SomeTopoNodeAny]) ()
+    goNode n = do
+      let d = rawNodeDigest n
+      seen <- gets (Set.member d . fst)
+      when (not seen) $ do
+        modify' (\(s, acc) -> (Set.insert d s, acc))
+        let isBoundary = case n of
+              NInput {} -> True
+              NAnnotate _ attrs _
+                | Just CheckpointRegion <- lookupPrimAttr checkpointAttrKey attrs -> True
+                | Just (CustomNodeADAttr call _) <- lookupPrimAttr customNodeADKey attrs,
+                  Just _ <- cnacVJP call ->
+                    True
+              _ -> False
+        if isBoundary
+          then modify' (\(s, acc) -> (s, SomeTopoNodeAny (rawNodeShape n) n : acc))
+          else goChildren n
+
+    goChildren :: forall j b. (TensorScalar b) => RawNode j b -> State (Set.Set Digest, [SomeTopoNodeAny]) ()
+    goChildren = \case
+      NInput {} -> pure ()
+      NFor _ _ _ body -> goExpr body
+      NReindex _ _ inner -> goNode inner
+      NScatter _ _ _ _ _ ix e -> goIx ix >> goExpr e
+      NRunAccum _ _ _ (AccumProgram stms) -> mapM_ goAcc stms
+      NRunST _ _ (STProgram stms _) -> mapM_ goST stms
+      NScan _ _ initE xs _ _ stepE -> goExpr initE >> goNode xs >> goExpr stepE
+      NAssocScan _ _ _ xs -> goNode xs
+      NContract _ _ spec -> mapM_ (\(ContractOperand opN _) -> goNode opN) (csOperands spec)
+      NKernelPrim _ call _ -> goHNodes (kcArgs call)
+      NAnnotate _ _ inner -> goNode inner
+
+    goHNodes :: HNodeArgs specs -> State (Set.Set Digest, [SomeTopoNodeAny]) ()
+    goHNodes HNNil = pure ()
+    goHNodes (HNCons n rest) = goNode n >> goHNodes rest
+
+    goIx :: IxExpr k -> State (Set.Set Digest, [SomeTopoNodeAny]) ()
+    goIx = \case
+      RIxPair x y -> goIx x >> goIx y
+      RIxFst p -> goIx p
+      RIxSnd p -> goIx p
+      RIxInL _ x -> goIx x
+      RIxInR _ x -> goIx x
+      RIxTag _ x -> goIx x
+      RIxUntag x -> goIx x
+      RIxApplyIso _ x -> goIx x
+      RIxApplyPrism _ x -> goIx x
+      RIxFromOrd _ e -> goExpr e
+      _ -> pure ()
+
+    goExpr :: forall b. RawExpr b -> State (Set.Set Digest, [SomeTopoNodeAny]) ()
+    goExpr = \case
+      EOrd _ ix -> goIx ix
+      EUnOp _ _ x -> goExpr x
+      ERealPart _ x -> goExpr x
+      EImagPart _ x -> goExpr x
+      EMkComplex _ re im -> goExpr re >> goExpr im
+      EBinOp _ _ x y -> goExpr x >> goExpr y
+      ECmp _ _ x y -> goExpr x >> goExpr y
+      ESelect _ c t f -> goExpr c >> goExpr t >> goExpr f
+      EIf _ c t f -> goExpr c >> goExpr t >> goExpr f
+      ELet _ _ rhs body -> goExpr rhs >> goExpr body
+      ECast _ x -> goExpr x
+      EIndex _ n ix -> goNode n >> goIx ix
+      EReduce _ _ _ _ body -> goExpr body
+      EScalarPrim _ _ args -> goHExprs args
+      EAnnotate _ _ x -> goExpr x
+      EReadMTab _ _ _ ix -> goIx ix
+      ERunSTScalar _ (STProgram stms r) -> mapM_ goST stms >> goExpr r
+      EGuardedAffine _ _ ix _ body -> goIx ix >> goExpr body
+      _ -> pure ()
+
+    goHExprs :: HExprArgs ts -> State (Set.Set Digest, [SomeTopoNodeAny]) ()
+    goHExprs HANil = pure ()
+    goHExprs (HACons e rest) = goExpr e >> goHExprs rest
+
+    goAcc :: AccumStmt k b -> State (Set.Set Digest, [SomeTopoNodeAny]) ()
+    goAcc = \case
+      AccumWrite ix e -> goIx ix >> goExpr e
+      AccumParFor _ _ body -> mapM_ goAcc body
+      AccumWhen c body -> goExpr c >> mapM_ goAcc body
+
+    goST :: STStmt -> State (Set.Set Digest, [SomeTopoNodeAny]) ()
+    goST = \case
+      STNewRef _ e -> goExpr e
+      STWriteRef _ e -> goExpr e
+      STNewMTab _ _ n -> goNode n
+      STWriteMTab _ _ ix e -> goIx ix >> goExpr e
+      STFor _ _ body -> mapM_ goST body
+      STWhile c body -> goExpr c >> mapM_ goST body
+      STWhen c body -> goExpr c >> mapM_ goST body
 
 -- | Count the number of IR nodes placed on the reverse-mode AD tape
 -- ('collectTopoNodes') for a given 'RawNode' after CSE + custom AD
@@ -445,21 +546,21 @@ topoNodeCount root0 =
 -- 'shiftRev' / 'resetRev' delimited continuation callbacks. Supports mixed
 -- real\/complex subgraphs (Wirtinger convention) and multi-output 'NKernelPrim'
 -- / 'CustomNodeADCall' calls (firing VJP once after all output cotangents accumulate).
--- Returns @(primalRoot, Map inputName cotangentNode)@.
-vjpNodeWith ::
+-- Returns @(primalRoot, Map inputName cotangentNode)@ across ALL input scalar types.
+vjpNodeHeteroWith ::
   forall i a.
   (TensorScalar a, Floating a, Show a) =>
   ADConfig ->
   RawNode i a ->
   RawNode i a ->
-  (RawNode i a, Map.Map Text.Text (RawNodeDyn a))
-vjpNodeWith cfg root0 cotRoot =
+  (RawNode i a, Map.Map Text.Text SomeRawNodeAny)
+vjpNodeHeteroWith cfg root0 cotRoot =
   let topo = collectTopoNodes root
-      grads = Map.map (\(RawNodeDyn sh g) -> RawNodeDyn sh (cseRawNode g)) (runST (runRevST topo))
+      grads = Map.map (\(SomeRawNodeAny sh g) -> SomeRawNodeAny sh (cseRawNode g)) (runST (runRevST topo))
    in (root, grads)
   where
     root = normalizeCustomADNode cseRawNode (cseRawNode root0)
-    runRevST :: forall s. [SomeTopoNodeAny] -> ST s (Map.Map Text.Text (RawNodeDyn a))
+    runRevST :: forall s. [SomeTopoNodeAny] -> ST s (Map.Map Text.Text SomeRawNodeAny)
     runRevST topo = do
       -- Allocate one STRef adjoint accumulator per node in topological order
       adjMap <-
@@ -498,6 +599,22 @@ vjpNodeWith cfg root0 cotRoot =
               )
               Map.empty
               (zip [0 :: Int ..] topo)
+
+          -- Map each CustomNodeADCall id to the exact topo node digests of its
+          -- outputs (by output index), immune to any CSE variable-renumbering shifts.
+          customOutDigMap :: Map.Map Digest (IM.IntMap Digest)
+          customOutDigMap =
+            foldl'
+              ( \acc (SomeTopoNodeAny _ n) ->
+                  case n of
+                    NAnnotate _ attrs _
+                      | Just (CustomNodeADAttr call outIdx) <- lookupPrimAttr customNodeADKey attrs,
+                        Just _ <- cnacVJP call ->
+                          Map.insertWith IM.union (cnacId call) (IM.singleton outIdx (rawNodeDigest n)) acc
+                    _ -> acc
+              )
+              Map.empty
+              topo
 
       let addAdj :: forall j b. (TensorScalar b) => RawNode j b -> RawNode j b -> ST s ()
           addAdj target contrib
@@ -592,7 +709,12 @@ vjpNodeWith cfg root0 cotRoot =
                     Just vjpFn <- cnacVJP call ->
                       when (Map.lookup (cnacId call) earliestCustomIdx == Just idx) $ do
                         let pOuts = rebuildCustomAnnotatedOuts call
-                            outDigs = customNodeAllOutDigests call
+                            fallbackDigs = customNodeAllOutDigests call
+                            topoOutMap = Map.findWithDefault IM.empty (cnacId call) customOutDigMap
+                            outDigs =
+                              [ IM.findWithDefault fb outK topoOutMap
+                                | (outK, fb) <- zip [0 :: Int ..] fallbackDigs
+                              ]
                         (hasAny, outCots) <- readCustomOutCots pOuts outDigs
                         when hasAny $ do
                           let barBoxes = vjpFn (cnacInputs call) pOuts outCots
@@ -607,18 +729,38 @@ vjpNodeWith cfg root0 cotRoot =
 
       resetRev (walk (zip [0 :: Int ..] topo))
 
-      -- Extract accumulated input gradients matching output scalar type `a`
+      -- Extract accumulated input gradients across all scalar types
       fmap Map.fromList $
         fmap concat $
           mapM
-            ( \(SomeTopoNodeAny sh (n :: RawNode shK b)) -> case (n, eqT @a @b) of
-                (NInput _ nm _, Just Refl) -> do
+            ( \(SomeTopoNodeAny sh (n :: RawNode shK b)) -> case n of
+                NInput _ nm _ -> do
                   mG <- readAdj n
                   let g = maybe (zeroRawNode sh) id mG
-                  pure [(nm, RawNodeDyn sh g)]
+                  pure [(nm, SomeRawNodeAny sh g)]
                 _ -> pure []
             )
             topo
+
+-- | Same-scalar wrapper around 'vjpNodeHeteroWith' returning gradients matching
+-- the output scalar type @a@.
+vjpNodeWith ::
+  forall i a.
+  (TensorScalar a, Floating a, Show a) =>
+  ADConfig ->
+  RawNode i a ->
+  RawNode i a ->
+  (RawNode i a, Map.Map Text.Text (RawNodeDyn a))
+vjpNodeWith cfg root0 cotRoot =
+  let (root, gradsAny) = vjpNodeHeteroWith cfg root0 cotRoot
+      grads =
+        Map.mapMaybe
+          ( \(SomeRawNodeAny sh (g :: RawNode shK b)) -> case eqT @a @b of
+              Just Refl -> Just (RawNodeDyn sh g)
+              Nothing -> Nothing
+          )
+          gradsAny
+   in (root, grads)
 
 -- | Backpropagate a node's accumulated cotangent into its direct parents.
 backpropNode ::
@@ -666,14 +808,36 @@ backpropNode cfg addAdj node cot = case node of
     case lookupPrimAttr checkpointAttrKey attrs of
       Just CheckpointRegion -> do
         let boundaryDeps = collectBoundaryDeps inner
-            (_, localGrads) = vjpNodeWith cfg inner cot
-        forM_ boundaryDeps $ \(SomeTopoNodeAny bSh (depN :: RawNode dSh db)) ->
-          case (depN, eqT @a @db) of
-            (NInput _ nm _, Just Refl) ->
-              case Map.lookup nm localGrads of
-                Just (RawNodeDyn sh' gN)
-                  | Just Refl <- eqSIx bSh sh' -> addAdj depN gN
-                _ -> pure ()
+            used =
+              collectInputNamesNode inner
+                <> collectInputNamesNode cot
+                <> concatMap (\(SomeTopoNodeAny _ dep) -> collectInputNamesNode dep) boundaryDeps
+            allocNames [] _ = []
+            allocNames (SomeTopoNodeAny bSh (dep :: RawNode dSh db) : rest) u =
+              let nm = freshADInputName "__ad_ckpt" u
+                  symN = mkInput nm bSh :: RawNode dSh db
+               in (rawNodeDigest dep, nm, SomeRawNodeAny bSh dep, SomeRawNodeAny bSh symN)
+                    : allocNames rest (nm : u)
+            entries = allocNames boundaryDeps used
+            toSymMap = Map.fromList [(d, symBox) | (d, _, _, symBox) <- entries]
+            innerSym = replaceNodesByDigest toSymMap inner
+            (_, localGrads) = vjpNodeHeteroWith cfg innerSym cot
+            scopeTag = Text.pack (show (rawNodeDigest node))
+            toTaggedMap =
+              Map.fromList
+                [ ( nm,
+                    case depBox of
+                      SomeRawNodeAny sh depN ->
+                        SomeRawNodeAny sh (mkAnnotateNode (mkRematBarrierAttrs (scopeTag <> ":" <> nm)) depN)
+                  )
+                  | (_, nm, depBox, _) <- entries
+                ]
+        forM_ entries $ \(_, nm, SomeRawNodeAny bSh (depN :: RawNode dSh db), _) ->
+          case Map.lookup nm localGrads of
+            Just (SomeRawNodeAny sh' (gN :: RawNode gSh gb))
+              | Just Refl <- eqT @db @gb,
+                Just Refl <- eqSIx bSh sh' ->
+                  addAdj depN (substInputNodeHetero toTaggedMap gN)
             _ -> pure ()
       Just (CheckpointScan stride) ->
         case inner of
@@ -1007,6 +1171,35 @@ emitIndexedCot loops conds targetSh dstIx valE =
         ([(SomeSIx sh, v)], RIxVar v' _)
           | v == v', Just Refl <- eqSIx sh targetSh ->
               mkFor targetSh v guardedVal
+        -- Fast path 1A: single product loop variable indexed as (fst v, snd v) or (snd v, fst v)
+        ([(SomeSIx sh, v)], RIxPair (RIxFst (RIxVar v1 _)) (RIxSnd (RIxVar v2 _)))
+          | v == v1, v == v2, Just Refl <- eqSIx sh targetSh ->
+              mkFor targetSh v guardedVal
+        ([(SomeSIx (SIxProd sh1 sh2), v)], RIxPair (RIxSnd (RIxVar v1 _)) (RIxFst (RIxVar v2 _)))
+          | v == v1,
+            v == v2,
+            Just Refl <- eqSIx (SIxProd sh2 sh1) targetSh ->
+              let pVar = 1 + max (maxVarInExpr guardedVal) v
+                  pIx = RIxVar pVar targetSh
+                  body' = substIxVarExpr v (RIxPair (RIxSnd pIx) (RIxFst pIx)) guardedVal
+               in mkFor targetSh pVar body'
+        -- Fast path 1B: 2-nested loops match IxProd target index directly (zero atomics!)
+        ([(SomeSIx sh2, v2), (SomeSIx sh1, v1)], RIxPair (RIxVar v1' _) (RIxVar v2' _))
+          | v1 == v1',
+            v2 == v2',
+            Just Refl <- eqSIx (SIxProd sh1 sh2) targetSh ->
+              let pVar = 1 + maximum [maxVarInExpr guardedVal, v1, v2]
+                  pIx = RIxVar pVar targetSh
+                  body' = substIxVarExpr v2 (RIxSnd pIx) (substIxVarExpr v1 (RIxFst pIx) guardedVal)
+               in mkFor targetSh pVar body'
+        ([(SomeSIx sh2, v2), (SomeSIx sh1, v1)], RIxPair (RIxVar v2' _) (RIxVar v1' _))
+          | v1 == v1',
+            v2 == v2',
+            Just Refl <- eqSIx (SIxProd sh2 sh1) targetSh ->
+              let pVar = 1 + maximum [maxVarInExpr guardedVal, v1, v2]
+                  pIx = RIxVar pVar targetSh
+                  body' = substIxVarExpr v1 (RIxSnd pIx) (substIxVarExpr v2 (RIxFst pIx) guardedVal)
+               in mkFor targetSh pVar body'
         -- Fast path 2: single loop variable mapped through an IxIso (zero atomics!)
         ([(SomeSIx sh, v)], RIxApplyIso iso (RIxVar v' _))
           | v == v', Just Refl <- eqSIx sh (morphSrc (MorphIso iso)) ->

@@ -36,6 +36,7 @@ import Janus.Tensor.Custom
 import Janus.Tensor.DSL
 import Janus.Tensor.IR (Expr, RawNode, Tab, buildNode, materialize)
 import Janus.Tensor.Index
+import Janus.Tensor.ST (forST_, newTRef, readTRef, runTensorSTScalar, writeTRef)
 import Janus.Tensor.Lower.CPU (CompileConfig (..), defaultCompileConfig)
 import Janus.Tensor.Lower.CUDA
   ( CUDACompileConfig (..),
@@ -107,6 +108,7 @@ test_tensor_ad_forward_reverse =
       testCase "Polymorphic Dual & Rev (arXiv:1803.10228) + RevT MonadTrans + perturbation confusion immunity" checkPolymorphicDualAndRev,
       testCase "Custom open-world ScalarPrimSpec & KernelPrimSpec AD rules" checkCustomPrimADRules,
       testCase "General Pure-DSL & Typed Kernel AD Primitives (customAD1/2, multi-out, residuals, O(1) tape)" checkGeneralPureDSLADPrimitives,
+      testCase "General Implicit Function Theorem (implicitDiff), Envelope Theorem (stationaryValue) & TypedDOFRule" checkImplicitAndStationaryAD,
       testCase "4-way backend parity (IO = Argobots C = CUDAIO = CUDADejaFu) for jvp, vjp, grad & joint runValueAndGrad" checkFourWayADParity,
       testProperty "Hedgehog: jvp/vjp inner-product adjointness <J*v, u> == <v, J^T*u> on random nonlinear graphs" law_jvpVjpAdjointness
     ]
@@ -648,3 +650,218 @@ checkGeneralPureDSLADPrimitives = do
   jTK <- runTensorIO cfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> snd (jvpScalar typedKFn t vTab))) xVec
   assertVecApprox "attachKernelAD1 grad" 1e-12 (VS.map (\x -> 3 * x * x) xVec) gTK
   assertBool "attachKernelAD1 jvp" (approxVal 1e-12 (VS.sum (VS.zipWith (\x d -> 3 * x * x * d) xVec vVec)) (jTK VS.! 0))
+
+--------------------------------------------------------------------------------
+-- 8. General Implicit Function Theorem (`implicitDiff`), Envelope Theorem
+--    (`stationaryValue`), and Strongly-Typed DOF (`withTypedDOF`)
+--------------------------------------------------------------------------------
+
+checkImplicitAndStationaryAD :: Assertion
+checkImplicitAndStationaryAD = do
+  bCfg <- getBuildCfg
+  let cfg = defaultCompileConfig
+      cuCfg = defaultCUDACompileConfig {cudaBlockSize = 8}
+      pVec = VS.fromList [0.6, -0.4, 0.85, -0.3 :: Double]
+      vVec = VS.fromList [0.3, 0.7, -0.5, 0.25 :: Double]
+      vTab = fromListTab @(IxFin 4) vVec
+
+      -- 1) Nonlinear Implicit Root-Finding via `implicitDiff1`:
+      --    F(p, z)_i = z_i^3 + (1 + p_i^2) z_i - p_{(i+1) mod 4} = 0
+      --    Primal solver runs 12 TensorST Newton iterations (opaque to AD tape!).
+      cubicResidual :: Tab (IxFin 4) (Expr Double) -> Tab (IxFin 4) (Expr Double) -> Tab (IxFin 4) (Expr Double)
+      cubicResidual p z =
+        forIx @(IxFin 4) $ \i@(IxOrd iOrd) ->
+          let zi = z ! i
+              pi_ = p ! i
+              pNext = p ! IxOrd (remT (iOrd + 1) 4)
+           in zi * zi * zi + (1 + pi_ * pi_) * zi - pNext
+
+      cubicNewtonSolve :: Tab (IxFin 4) (Expr Double) -> Tab (IxFin 4) (Expr Double)
+      cubicNewtonSolve p =
+        forIx @(IxFin 4) $ \i@(IxOrd iOrd) ->
+          let pi_ = p ! i
+              pNext = p ! IxOrd (remT (iOrd + 1) 4)
+              aCoeff = 1 + pi_ * pi_
+           in runTensorSTScalar $ do
+                zRef <- newTRef (pNext / aCoeff)
+                forST_ @(IxFin 12) $ \_ -> do
+                  z <- readTRef zRef
+                  let fz = z * z * z + aCoeff * z - pNext
+                      dfz = 3 * z * z + aCoeff
+                  writeTRef zRef (z - fz / dfz)
+                readTRef zRef
+
+      -- Diagonal Jacobian dF/dz = diag(3 z_i^2 + 1 + p_i^2)
+      cubicLinSolve ::
+        Tab (IxFin 4) (Expr Double) ->
+        Tab (IxFin 4) (Expr Double) ->
+        Tab (IxFin 4) (Expr Double) ->
+        Tab (IxFin 4) (Expr Double)
+      cubicLinSolve p z rhs =
+        forIx @(IxFin 4) $ \i ->
+          let zi = z ! i
+              pi_ = p ! i
+           in (rhs ! i) / (3 * zi * zi + 1 + pi_ * pi_)
+
+      cubicRootImplicit :: Tab (IxFin 4) (Expr Double) -> Tab (IxFin 4) (Expr Double)
+      cubicRootImplicit =
+        implicitDiff1 "cubic_root" cubicNewtonSolve cubicResidual cubicLinSolve cubicLinSolve
+
+      implicitLoss :: Tab (IxFin 4) (Expr Double) -> Expr Double
+      implicitLoss p =
+        let z = cubicRootImplicit p
+         in sumIx @(IxFin 4) (\i -> (castT (ixOrd i) + 1.0) * (z ! i) * (z ! i) + 0.3 * sin (z ! i))
+
+      evalImpLoss pv = fmap (VS.! 0) (runTensorIO cfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> implicitLoss t)) pv)
+      evalImpGrad pv = runTensorIO cfg emptyDimEnv (grad implicitLoss) pv
+
+  -- Verify residual vanishes at solution
+  resNorm <- runTensorIO cfg emptyDimEnv (\p -> cubicResidual p (cubicRootImplicit p)) pVec
+  assertVecApprox "implicitDiff1 Newton residual == 0" 1e-12 (VS.replicate 4 0) resNorm
+
+  -- JVP, VJP/grad vs finite differences across IO, C, CUDAIO
+  fdG <- fdGrad 1e-6 evalImpLoss pVec
+  gImpIO <- evalImpGrad pVec
+  gImpC <- runTensorC bCfg cfg emptyDimEnv (grad implicitLoss) pVec
+  gImpCU <- runTensorCUDAIO cuCfg emptyDimEnv (grad implicitLoss) pVec
+  jImp <- fmap (VS.! 0) (runTensorIO cfg emptyDimEnv (\p -> forIx @IxUnit (\_ -> snd (jvpScalar implicitLoss p vTab))) pVec)
+  assertVecApprox "implicitDiff1 grad IO vs FD" 1e-5 fdG gImpIO
+  assertVecApprox "implicitDiff1 grad C == IO" 1e-10 gImpIO gImpC
+  assertVecApprox "implicitDiff1 grad CUDA == IO" 1e-10 gImpIO gImpCU
+  assertBool "implicitDiff1 jvp == <grad, v>" (approxVal 1e-10 (VS.sum (VS.zipWith (*) gImpIO vVec)) jImp)
+
+  -- 2nd-order HVP (hvp == vhp == hvpRevOverRev == FD) & 2nd-order Forward Laplacian DOF (== tr(H))!
+  hvpFD <- fdJVP 1e-5 evalImpGrad pVec vVec
+  hvpFR <- runTensorIO cfg emptyDimEnv (\p -> hvp implicitLoss p vTab) pVec
+  hvpRF <- runTensorIO cfg emptyDimEnv (\p -> vhp implicitLoss p vTab) pVec
+  hvpRR <- runTensorIO cfg emptyDimEnv (\p -> hvpRevOverRev implicitLoss p vTab) pVec
+  assertVecApprox "implicitDiff1 2nd-order hvp vs FD" 1e-4 hvpFD hvpFR
+  assertVecApprox "implicitDiff1 2nd-order vhp == hvp" 1e-9 hvpFR hvpRF
+  assertVecApprox "implicitDiff1 2nd-order hvpRevOverRev == hvp" 1e-9 hvpFR hvpRR
+
+  hessImp <- runTensorIO cfg emptyDimEnv (hessian implicitLoss) pVec
+  let trHessImp = sum [hessImp VS.! (i * 4 + i) | i <- [0 .. 3]]
+  lapImpIO <- fmap (VS.! 0) (runTensorIO cfg emptyDimEnv (\p -> forIx @IxUnit (\_ -> laplacian implicitLoss p)) pVec)
+  lapImpC <- fmap (VS.! 0) (runTensorC bCfg cfg emptyDimEnv (\p -> forIx @IxUnit (\_ -> laplacian implicitLoss p)) pVec)
+  assertBool
+    ("implicitDiff1 Forward Laplacian DOF IO vs tr(H): tr=" <> show trHessImp <> ", dof=" <> show lapImpIO)
+    (approxVal 1e-9 trHessImp lapImpIO)
+  assertBool
+    ("implicitDiff1 Forward Laplacian DOF C vs tr(H): tr=" <> show trHessImp <> ", dof=" <> show lapImpC)
+    (approxVal 1e-9 trHessImp lapImpC)
+
+  -- 2) Nonlinear Variational / Envelope Theorem via `stationaryValue1Scalar`:
+  --    q(p) = min_z L(p, z) where L(p, z) = sum_i [0.5*(2 + p_i^2)*z_i^2 - p_i*z_i + 0.4*log(cosh z_i)]
+  --    Note: grad_z L is auto-derived via vjp (sdofGradZ = Nothing)!
+  let varObj :: Tab (IxFin 4) (Expr Double) -> Tab (IxFin 4) (Expr Double) -> Expr Double
+      varObj p z =
+        sumIx @(IxFin 4) $ \i ->
+          let pi_ = p ! i
+              zi = z ! i
+           in 0.5 * (2 + pi_ * pi_) * zi * zi - pi_ * zi + 0.4 * log (cosh zi)
+
+      varGradZ :: Tab (IxFin 4) (Expr Double) -> Tab (IxFin 4) (Expr Double) -> Tab (IxFin 4) (Expr Double)
+      varGradZ p z =
+        forIx @(IxFin 4) $ \i ->
+          let pi_ = p ! i
+              zi = z ! i
+           in (2 + pi_ * pi_) * zi - pi_ + 0.4 * tanh zi
+
+      varHessDiag :: Tab (IxFin 4) (Expr Double) -> Tab (IxFin 4) (Expr Double) -> Tab (IxFin 4) (Expr Double)
+      varHessDiag p z =
+        forIx @(IxFin 4) $ \i ->
+          let pi_ = p ! i
+              zi = z ! i
+              th = tanh zi
+           in (2 + pi_ * pi_) + 0.4 * (1 - th * th)
+
+      varSolve :: Tab (IxFin 4) (Expr Double) -> Tab (IxFin 4) (Expr Double)
+      varSolve =
+        implicitDiff1
+          "var_newton_zstar"
+          ( \p ->
+              forIx @(IxFin 4) $ \i ->
+                let pi_ = p ! i
+                    aC = 2 + pi_ * pi_
+                 in runTensorSTScalar $ do
+                      zRef <- newTRef (pi_ / aC)
+                      forST_ @(IxFin 12) $ \_ -> do
+                        z <- readTRef zRef
+                        let th = tanh z
+                            g = aC * z - pi_ + 0.4 * th
+                            h = aC + 0.4 * (1 - th * th)
+                        writeTRef zRef (z - g / h)
+                      readTRef zRef
+          )
+          varGradZ
+          (\p z rhs -> let h = varHessDiag p z in forIx @(IxFin 4) (\i -> (rhs ! i) / (h ! i)))
+          (\p z rhs -> let h = varHessDiag p z in forIx @(IxFin 4) (\i -> (rhs ! i) / (h ! i)))
+
+      -- Stationary value: L is convex (H_zz > 0), so (-H_zz)^{-1} w = - w / H_zz!
+      varDOF :: StationaryDOFSpec '[ '(IxFin 4, Double)] (IxFin 4) Double IxUnit Double
+      varDOF =
+        StationaryDOFScalar
+          { sdofGradZ = Nothing, -- auto-derived via reverse-mode vjp!
+            sdofBatchNegHessSolve = \(HTCons p HTNil) z w ->
+              let h = varHessDiag p z
+               in forIx (\pIx@(IxPair _ i) -> negate (w ! pIx) / (h ! i))
+          }
+
+      varEnergy :: Tab (IxFin 4) (Expr Double) -> Expr Double
+      varEnergy = stationaryValue1Scalar "nonlinear_variational" varObj varSolve (Just varDOF)
+
+      evalVarE pv = fmap (VS.! 0) (runTensorIO cfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> varEnergy t)) pv)
+      evalVarG pv = runTensorIO cfg emptyDimEnv (grad varEnergy) pv
+
+  fdGV <- fdGrad 1e-6 evalVarE pVec
+  gVarIO <- evalVarG pVec
+  jVar <- fmap (VS.! 0) (runTensorIO cfg emptyDimEnv (\p -> forIx @IxUnit (\_ -> snd (jvpScalar varEnergy p vTab))) pVec)
+  assertVecApprox "stationaryValue1Scalar grad vs FD" 1e-5 fdGV gVarIO
+  assertBool "stationaryValue1Scalar jvp == <grad, v>" (approxVal 1e-10 (VS.sum (VS.zipWith (*) gVarIO vVec)) jVar)
+
+  hvpVarFD <- fdJVP 1e-5 evalVarG pVec vVec
+  hvpVarFR <- runTensorIO cfg emptyDimEnv (\p -> hvp varEnergy p vTab) pVec
+  hvpVarRF <- runTensorIO cfg emptyDimEnv (\p -> vhp varEnergy p vTab) pVec
+  hvpVarRR <- runTensorIO cfg emptyDimEnv (\p -> hvpRevOverRev varEnergy p vTab) pVec
+  assertVecApprox "stationaryValue1Scalar 2nd-order hvp vs FD" 1e-4 hvpVarFD hvpVarFR
+  assertVecApprox "stationaryValue1Scalar 2nd-order vhp == hvp" 1e-9 hvpVarFR hvpVarRF
+  assertVecApprox "stationaryValue1Scalar 2nd-order hvpRevOverRev == hvp" 1e-9 hvpVarFR hvpVarRR
+
+  hessVar <- runTensorIO cfg emptyDimEnv (hessian varEnergy) pVec
+  let trHessVar = sum [hessVar VS.! (i * 4 + i) | i <- [0 .. 3]]
+  lapVarIO <- fmap (VS.! 0) (runTensorIO cfg emptyDimEnv (\p -> forIx @IxUnit (\_ -> laplacian varEnergy p)) pVec)
+  lapVarC <- fmap (VS.! 0) (runTensorC bCfg cfg emptyDimEnv (\p -> forIx @IxUnit (\_ -> laplacian varEnergy p)) pVec)
+  assertBool
+    ("stationaryValue1Scalar Forward Laplacian DOF IO vs tr(H): tr=" <> show trHessVar <> ", dof=" <> show lapVarIO)
+    (approxVal 1e-9 trHessVar lapVarIO)
+  assertBool
+    ("stationaryValue1Scalar Forward Laplacian DOF C vs tr(H): tr=" <> show trHessVar <> ", dof=" <> show lapVarC)
+    (approxVal 1e-9 trHessVar lapVarC)
+
+  -- 3) Direct TypedDOFRule (`withTypedDOF`) on a pure-DSL custom primitive: f(x)_i = x_i^3
+  let cubeTypedSpec :: ADPrimSpec '[ '(IxFin 4, Double)] '[ '(IxFin 4, Double)]
+      cubeTypedSpec =
+        withTypedDOF
+          ( TypedDOFRule $ \(diagD :: Tab r (Expr b)) (HTCons x HTNil) (HTCons gx HTNil) (HTCons sx HTNil) ->
+              case eqT @Double @b of
+                Just Refl ->
+                  let gy = forIx @(IxProd r (IxFin 4)) (\(IxPair k i) -> 3 * (x ! i) * (x ! i) * (gx ! IxPair k i))
+                      sy =
+                        forIx @(IxFin 4) $ \i ->
+                          3 * (x ! i) * (x ! i) * (sx ! i)
+                            + 6 * (x ! i) * sumIx @r (\k -> (diagD ! k) * (gx ! IxPair k i) * (gx ! IxPair k i))
+                   in (HTCons gy HTNil, HTCons sy HTNil)
+                Nothing -> error "cubeTypedSpec(DOF): expected Double"
+          )
+          ( mkADPrimSpec
+              "typed_dof_cube"
+              (\(HTCons x HTNil) _ (HTCons dx HTNil) -> HTCons (forIx @(IxFin 4) (\i -> 3 * (x ! i) * (x ! i) * (dx ! i))) HTNil)
+              (\(HTCons x HTNil) _ (HTCons barY HTNil) -> HTCons (forIx @(IxFin 4) (\i -> 3 * (x ! i) * (x ! i) * (barY ! i))) HTNil)
+          )
+      cubeTypedFn p =
+        let y = callADPrim cubeTypedSpec (\(HTCons x HTNil) -> forIx @(IxFin 4) (\i -> (x ! i) * (x ! i) * (x ! i))) (HTCons p HTNil)
+         in sumIx @(IxFin 4) (\i -> (y ! i) * (castT (ixOrd i) + 1.0))
+      cubeRefFn p = sumIx @(IxFin 4) (\i -> (p ! i) * (p ! i) * (p ! i) * (castT (ixOrd i) + 1.0))
+  lapCubeRef <- fmap (VS.! 0) (runTensorIO cfg emptyDimEnv (\p -> forIx @IxUnit (\_ -> laplacian cubeRefFn p)) pVec)
+  lapCubeTyped <- fmap (VS.! 0) (runTensorIO cfg emptyDimEnv (\p -> forIx @IxUnit (\_ -> laplacian cubeTypedFn p)) pVec)
+  assertBool "withTypedDOF Forward Laplacian == reference" (approxVal 1e-11 lapCubeRef lapCubeTyped)

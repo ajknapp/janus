@@ -46,6 +46,7 @@ module Janus.Tensor.AD.Laplacian
 
     -- * Low-Level IR DOF Transformation
     DOFTripleNode (..),
+    DOFInputSeed (..),
     dofNode,
   )
 where

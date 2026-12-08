@@ -61,6 +61,9 @@ module Janus.Tensor.AD.Types
     attachKernelDOFRule,
     computeCustomADCallId,
     mkCustomNodeADAttrs,
+    mkRematBarrierAttrs,
+    isCheckpointNode,
+    isCheckpointExpr,
     rebuildCustomAnnotatedOuts,
     customNodeAllOutDigests,
     normalizeCustomADNode,
@@ -713,6 +716,26 @@ type instance PrimAttrOf "ad_checkpoint" = CheckpointAttr
 checkpointAttrKey :: PrimAttrKey CheckpointAttr
 checkpointAttrKey = primAttrKey @"ad_checkpoint"
 
+-- | Check whether a 'RawNode' carries an AD checkpoint annotation.
+isCheckpointNode :: RawNode i a -> Maybe CheckpointAttr
+isCheckpointNode (NAnnotate _ attrs _) = lookupPrimAttr checkpointAttrKey attrs
+isCheckpointNode _ = Nothing
+
+-- | Check whether a 'RawExpr' carries an AD checkpoint annotation.
+isCheckpointExpr :: RawExpr a -> Maybe CheckpointAttr
+isCheckpointExpr (EAnnotate _ attrs _) = lookupPrimAttr checkpointAttrKey attrs
+isCheckpointExpr _ = Nothing
+
+-- | Zero-copy 'NAnnotate' attribute map carrying a unique rematerialization
+-- barrier tag in 'primTagAttrKey'. Wrapping boundary inputs with this tag
+-- during backward rematerialization gives recomputed interior nodes distinct
+-- Merkle SHA-256 digests from their forward-pass twins (preventing CSE from
+-- re-merging fwd/bwd activations and keeping forward buffers alive), while
+-- compilation strips the wrapper as a zero-copy alias.
+mkRematBarrierAttrs :: Text.Text -> PrimAttrMap
+mkRematBarrierAttrs tag =
+  insertPrimAttr primTagAttrKey ("remat_bwd:" <> tag) emptyPrimAttrs
+
 -- | Wrapper avoiding impredicative polymorphism inside 'Maybe' for custom
 -- scalar DOF rules.
 newtype CustomScalarDOFRule = CustomScalarDOFRule
@@ -921,8 +944,12 @@ normalizeCustomADNode normFn rootNode = evalState (goN rootNode) Map.empty
           Nothing -> pure (mkAnnotateNode attrs inner')
           Just (CustomNodeADAttr call outIdx) -> do
             ins' <- mapM goBox (cnacInputs call)
-            outs' <- mapM goBox (cnacOutputs call)
-            let newId = computeCustomADCallId (cnacName call) ins' (length outs')
+            outs0 <- mapM goBox (cnacOutputs call)
+            let outs' =
+                  [ if k == outIdx then SomeRawNodeAny (rawNodeShape inner') inner' else box
+                    | (k, box) <- zip [0 :: Int ..] outs0
+                  ]
+                newId = computeCustomADCallId (cnacName call) ins' (length outs')
                 call' = call {cnacId = newId, cnacInputs = ins', cnacOutputs = outs'}
                 attrs' = mkCustomNodeADAttrs call' outIdx attrs
             pure (mkAnnotateNode attrs' inner')

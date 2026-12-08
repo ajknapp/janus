@@ -48,7 +48,10 @@ module Janus.Tensor.AD.Forward
 
     -- * Low-Level IR Transformation & Substitution Utilities
     jvpNode,
+    jvpNodeHetero,
     substInputNode,
+    substInputNodeHetero,
+    replaceNodesByDigest,
     substInputExpr,
     collectInputNamesNode,
     freshADInputName,
@@ -367,18 +370,18 @@ allocFwdVar = do
   modify' (\st -> st {fsNextVar = v + 1})
   pure v
 
--- | Differentiate a 'RawNode' DAG in dual-number semantics, memoizing by Merkle
--- 'Digest' so shared subgraphs (including multi-output 'NKernelPrim' calls and
--- mixed real\/complex subgraphs) are differentiated exactly once.
-jvpNode ::
+-- | Differentiate a 'RawNode' DAG in dual-number semantics with heterogeneous
+-- input tangent types, memoizing by Merkle 'Digest' so shared subgraphs
+-- (including multi-output 'NKernelPrim' calls and mixed real\/complex
+-- subgraphs) are differentiated exactly once.
+jvpNodeHetero ::
   forall i a.
   (TensorScalar a, Floating a, Show a) =>
-  Map.Map Text.Text (RawNodeDyn a) ->
+  Map.Map Text.Text SomeRawNodeAny ->
   RawNode i a ->
   (RawNode i a, RawNode i a)
-jvpNode tangents root0 =
+jvpNodeHetero tangAny root0 =
   let root = normalizeCustomADNode cseRawNode (cseRawNode root0)
-      tangAny = Map.map (\(RawNodeDyn sh n) -> SomeRawNodeAny sh n) tangents
       initEnv = FwdEnv {feInputTangents = tangAny, feScalarTangents = IM.empty, feSTOffset = 0}
       initSt =
         FwdState
@@ -389,6 +392,18 @@ jvpNode tangents root0 =
           }
       (pOut, dOut) = evalState (jvpNodeM initEnv root) initSt
    in (pOut, cseRawNode dOut)
+
+-- | Differentiate a 'RawNode' DAG in dual-number semantics, memoizing by Merkle
+-- 'Digest' so shared subgraphs (including multi-output 'NKernelPrim' calls and
+-- mixed real\/complex subgraphs) are differentiated exactly once.
+jvpNode ::
+  forall i a.
+  (TensorScalar a, Floating a, Show a) =>
+  Map.Map Text.Text (RawNodeDyn a) ->
+  RawNode i a ->
+  (RawNode i a, RawNode i a)
+jvpNode tangents =
+  jvpNodeHetero (Map.map (\(RawNodeDyn sh n) -> SomeRawNodeAny sh n) tangents)
 
 jvpNodeM ::
   forall i a.
@@ -983,18 +998,65 @@ data SubstNodeBox where
   SubstNodeBox :: (TensorScalar b) => !(SIx k) -> !(RawNode k b) -> SubstNodeBox
 
 -- | Replace every occurrence of @NInput nm@ inside a 'RawNode' DAG with a
--- concrete 'RawNode', memoized by Merkle 'Digest' so shared DAGs (such as
--- Kogge-Stone networks and higher-order AD graphs) are rewritten in strict
--- @O(|V| + |E|)@ time!
+-- concrete 'RawNode', memoized by Merkle 'Digest' so shared DAGs are rewritten
+-- in strict @O(|V| + |E|)@ time.
 substInputNode ::
   forall a j.
   (TensorScalar a) =>
   Map.Map Text.Text (RawNodeDyn a) ->
   RawNode j a ->
   RawNode j a
-substInputNode repls rootNode
+substInputNode repls =
+  substInputNodeHetero (Map.map (\(RawNodeDyn sh n) -> SomeRawNodeAny sh n) repls)
+
+-- | Replace every occurrence of @NInput nm@ inside a 'RawNode' DAG with a
+-- concrete 'RawNode' (supporting heterogeneous scalar types), memoized by
+-- Merkle 'Digest' so shared DAGs are rewritten in strict @O(|V| + |E|)@ time!
+substInputNodeHetero ::
+  forall a j.
+  (TensorScalar a) =>
+  Map.Map Text.Text SomeRawNodeAny ->
+  RawNode j a ->
+  RawNode j a
+substInputNodeHetero repls rootNode
   | Map.null repls = rootNode
-  | otherwise = evalState (goN rootNode) Map.empty
+  | otherwise = rewriteNodesHetero matchInput rootNode
+  where
+    matchInput :: forall k b. (TensorScalar b) => RawNode k b -> Maybe (RawNode k b)
+    matchInput (NInput _ nm sh) =
+      case Map.lookup nm repls of
+        Just (SomeRawNodeAny sh' (replN :: RawNode k' b'))
+          | Just Refl <- eqT @b @b', Just Refl <- eqSIx sh sh' -> Just replN
+        _ -> Nothing
+    matchInput _ = Nothing
+
+-- | Replace any subnode whose Merkle 'Digest' appears in @repls@ with the
+-- corresponding replacement node (stopping recursion at matched nodes),
+-- memoized in @O(|V| + |E|)@ time.
+replaceNodesByDigest ::
+  forall a j.
+  (TensorScalar a) =>
+  Map.Map Digest SomeRawNodeAny ->
+  RawNode j a ->
+  RawNode j a
+replaceNodesByDigest repls rootNode
+  | Map.null repls = rootNode
+  | otherwise = rewriteNodesHetero matchDigest rootNode
+  where
+    matchDigest :: forall k b. (TensorScalar b) => RawNode k b -> Maybe (RawNode k b)
+    matchDigest node =
+      case Map.lookup (rawNodeDigest node) repls of
+        Just (SomeRawNodeAny sh' (replN :: RawNode k' b'))
+          | Just Refl <- eqT @b @b', Just Refl <- eqSIx (rawNodeShape node) sh' -> Just replN
+        _ -> Nothing
+
+rewriteNodesHetero ::
+  forall a j.
+  (TensorScalar a) =>
+  (forall k b. (TensorScalar b) => RawNode k b -> Maybe (RawNode k b)) ->
+  RawNode j a ->
+  RawNode j a
+rewriteNodesHetero matchRepl rootNode = evalState (goN rootNode) Map.empty
   where
     goN :: forall k b. (TensorScalar b) => RawNode k b -> State (Map.Map Digest SubstNodeBox) (RawNode k b)
     goN node = do
@@ -1005,20 +1067,15 @@ substInputNode repls rootNode
         Just (SubstNodeBox sh' (n' :: RawNode k' b'))
           | Just Refl <- eqT @b @b', Just Refl <- eqSIx sh0 sh' -> pure n'
         _ -> do
-          res <- computeN node
+          res <- case matchRepl node of
+            Just replN -> pure replN
+            Nothing -> computeN node
           modify' (Map.insert dig (SubstNodeBox sh0 res))
           pure res
 
     computeN :: forall k b. (TensorScalar b) => RawNode k b -> State (Map.Map Digest SubstNodeBox) (RawNode k b)
     computeN = \case
-      n@(NInput _ nm sh) ->
-        case eqT @a @b of
-          Just Refl ->
-            case Map.lookup nm repls of
-              Just (RawNodeDyn sh' replN)
-                | Just Refl <- eqSIx sh sh' -> pure replN
-              _ -> pure n
-          Nothing -> pure n
+      n@(NInput {}) -> pure n
       NFor _ s v body -> mkFor s v <$> goE body
       NReindex _ m inner -> mkReindex m <$> goN inner
       NScatter _ cm si sj v ix e -> mkScatter cm si sj v <$> goIx ix <*> goE e
