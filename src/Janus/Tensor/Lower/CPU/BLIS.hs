@@ -112,6 +112,7 @@ import Janus.Expression.SIMD
     SIMDShape,
   )
 import Janus.Fix (LocalArgs (..))
+import Janus.SPMD.Types (ExpPair)
 import Janus.Tensor.Algebra
   ( ExpSemiringSIMD (..),
     StandardSR,
@@ -203,7 +204,7 @@ computeAxisStrides verts labels =
 -- @Nothing@, compiles directly to @peekElemOff ptr flatOrd@ with zero overhead.
 readPtrWithLayout ::
   forall a m e.
-  (CmdJanus m e, TensorScalar a) =>
+  (CmdJanus m e, ExpPair e, TensorScalar a) =>
   Maybe (TensorLayout, [Int]) ->
   e (Ptr a) ->
   e Int64 ->

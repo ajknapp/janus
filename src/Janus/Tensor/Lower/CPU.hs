@@ -773,7 +773,7 @@ digestPhysicalSize env dig nLogical =
 -- interleaved, or hierarchical) recorded in 'leLayouts'.
 readNodeElemE ::
   forall i a m e.
-  (CmdJanus m e, TensorScalar a) =>
+  (CmdJanus m e, ExpPair e, TensorScalar a) =>
   LowerEnv m e ->
   RawNode i a ->
   e Int64 ->
@@ -785,7 +785,7 @@ readNodeElemE env node flatOrd =
 -- ordinal @flatOrd@, honoring any non-default physical 'TensorLayout'.
 readDigestElemE ::
   forall a m e.
-  (CmdJanus m e, TensorScalar a) =>
+  (CmdJanus m e, ExpPair e, TensorScalar a) =>
   LowerEnv m e ->
   Digest ->
   e Int64 ->
@@ -2326,7 +2326,7 @@ lowerForSlice outPtr v body env lo hi =
 
 lowerReindexSlice ::
   forall i j a m e.
-  (CmdJanus m e, TensorScalar a) =>
+  (CmdJanus m e, ExpPair e, TensorScalar a) =>
   DimEnv ->
   IxMorph i j ->
   e (Ptr a) ->

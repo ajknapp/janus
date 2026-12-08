@@ -1,8 +1,12 @@
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE StandaloneDeriving #-}
 {-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE TypeFamilies #-}
 {-# OPTIONS_GHC -Wno-orphans #-}
@@ -29,10 +33,14 @@ module Test.Janus.Tensor.Validation
 where
 
 import Control.Lens ((&), (.~))
+import Data.Functor.Identity (Identity)
 import Data.Proxy (Proxy (..))
 import qualified Data.Vector.Storable as VS
+import GHC.Generics (Generic)
 import Janus.Backend.C.Build (CBuildConfig, cBuildConfigCacheDir, defaultCBuildConfig)
-import Janus.SPMD (ExpPair (..), SIMDPair)
+import Janus.Constraints (ExpJanus)
+import Janus.Expression.Cond (ExpCond (..))
+import Janus.Expression.Ord (ExpOrd (..))
 import Janus.Tensor
 import System.Environment (lookupEnv)
 import Test.Tasty
@@ -62,7 +70,8 @@ test_tensor_validation =
     [ testCase "Dynamic branded dimensions (IxDyn): 4-way parity across multiple runtime shapes" checkDynamicDimensions,
       testCase "Bayesian expressiveness: Gamma/Gaussian log-density, HMC leapfrog, LogSR HMM & TropicalMaxSR Viterbi" checkBayesianExpressiveness,
       testCase "Neural network expressiveness: causal self-attention, non-commutative AssocScan & sparse scatter" checkNNExpressiveness,
-      testCase "Differential closure: external-AD IR inspection, PrimAttrMap metadata, & joint primal+adjoint planning" checkDifferentialClosure
+      testCase "Differential closure: external-AD IR inspection, PrimAttrMap metadata, & joint primal+adjoint planning" checkDifferentialClosure,
+      testCase "HKD CStruct TensorMonoid: nested higher-kinded record AssocScan across IO, C classic, C ILP, CUDAIO & CUDADejaFu" checkHKDStructMonoidScan
     ]
 
 --------------------------------------------------------------------------------
@@ -326,3 +335,100 @@ checkDifferentialClosure = do
   vIO <- runTensorIO defaultCompileConfig emptyDimEnv dWFn xVec cotVec
   vCU <- runTensorCUDAIO defaultCUDACompileConfig emptyDimEnv dWFn xVec cotVec
   assertVecApprox "Adjoint dW CUDA vs IO" 1e-11 vIO vCU
+
+--------------------------------------------------------------------------------
+-- 5. Nested Higher-Kinded CStruct TensorMonoid Validation
+--------------------------------------------------------------------------------
+
+data InnerPair f = InnerPair
+  { ipSum :: !(f Double),
+    ipMax :: !(f Double)
+  }
+  deriving stock (Generic)
+
+deriving stock instance Eq (InnerPair Identity)
+
+deriving stock instance Show (InnerPair Identity)
+
+instance JanusStruct InnerPair
+
+data OuterStats f = OuterStats
+  { osInner :: !(InnerPair f),
+    osAffA :: !(f Double),
+    osAffB :: !(f Double)
+  }
+  deriving stock (Generic)
+
+deriving stock instance Eq (OuterStats Identity)
+
+deriving stock instance Show (OuterStats Identity)
+
+instance JanusStruct OuterStats
+
+data HKDStatsOp
+
+emptyOuterStats :: (ExpJanus e) => OuterStats e
+emptyOuterStats =
+  OuterStats
+    { osInner = InnerPair {ipSum = 0.0, ipMax = negate (1.0 / 0.0)},
+      osAffA = 1.0,
+      osAffB = 0.0
+    }
+
+combineOuterStats :: (ExpJanus e) => OuterStats e -> OuterStats e -> OuterStats e
+combineOuterStats l r =
+  let li = osInner l
+      ri = osInner r
+      mx = ifThenElse (ipMax li `gt` ipMax ri) (ipMax li) (ipMax ri)
+   in OuterStats
+        { osInner = InnerPair {ipSum = ipSum li + ipSum ri, ipMax = mx},
+          osAffA = osAffA r * osAffA l,
+          osAffB = osAffA r * osAffB l + osAffB r
+        }
+
+instance TensorMonoid HKDStatsOp (CStruct OuterStats) where
+  monoidTag _ _ = "HKDStatsNested:f64x4"
+  monoidEmpty _ _ = packStruct emptyOuterStats
+  monoidCombine _ = combineStruct combineOuterStats
+
+checkHKDStructMonoidScan :: Assertion
+checkHKDStructMonoidScan = do
+  bCfg <- getBuildCfg
+  let parCfg = defaultCompileConfig {ccParallelThreshold = 1, ccUseParallel = True}
+      ilpCfg = parCfg {ccOptBackend = OptILP defaultCPUILPConfig}
+      cuCfg = defaultCUDACompileConfig {cudaBlockSize = 8}
+      xsVec = VS.fromList [1.5, -0.5, 3.0, 2.0, -2.5, 4.0, 0.25, 1.0 :: Double]
+      scanFn :: Tab (IxFin 8) (Expr Double) -> Tab (IxProd (IxFin 3) (IxFin 8)) (Expr Double)
+      scanFn xs =
+        let pkts :: Tab (IxFin 8) (Expr (CStruct OuterStats))
+            pkts = forIx @(IxFin 8) $ \i ->
+              let x = xs ! i
+               in packStructE
+                    OuterStats
+                      { osInner = InnerPair {ipSum = x, ipMax = x},
+                        osAffA = 0.5,
+                        osAffB = x
+                      }
+            scanned = koggeStoneScan (Proxy @HKDStatsOp) pkts
+         in forIx @(IxProd (IxFin 3) (IxFin 8)) $ \(IxPair (IxOrd k) i) ->
+              let st = unpackStructE (scanned ! i)
+               in select
+                    (k .== 0)
+                    (ipSum (osInner st))
+                    (select (k .== 1) (ipMax (osInner st)) (osAffB st))
+      xsL = VS.toList xsVec
+      refSum = drop 1 (scanl (+) 0.0 xsL)
+      refMax = scanl1 max xsL
+      refEma = drop 1 (scanl (\h x -> 0.5 * h + x) 0.0 xsL)
+      expected = VS.fromList (refSum <> refMax <> refEma)
+  rIO <- runTensorIO parCfg emptyDimEnv scanFn xsVec
+  rC <- runTensorC bCfg parCfg emptyDimEnv scanFn xsVec
+  rILP <- runTensorC bCfg ilpCfg emptyDimEnv scanFn xsVec
+  rCU <- runTensorCUDAIO cuCfg emptyDimEnv scanFn xsVec
+  (eDF, _) <- runTensorCUDADejaFu cuCfg emptyDimEnv scanFn xsVec
+  rDF <- either (\c -> assertFailure ("HKD CStruct CUDADejaFu failed: " <> show c)) pure eDF
+  assertVecApprox "HKD CStruct scan IO vs expected" 1e-12 expected rIO
+  assertVecApprox "HKD CStruct scan C classic vs expected" 1e-12 expected rC
+  assertVecApprox "HKD CStruct scan C ILP vs expected" 1e-12 expected rILP
+  assertVecApprox "HKD CStruct scan CUDAIO vs expected" 1e-12 expected rCU
+  assertVecApprox "HKD CStruct scan CUDADejaFu vs expected" 1e-12 expected rDF

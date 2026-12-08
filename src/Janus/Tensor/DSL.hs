@@ -133,6 +133,13 @@ module Janus.Tensor.DSL
     HExprsDSL (..),
     HNodesDSL (..),
     callScalarPrim,
+    mkPairE,
+    fstPairE,
+    sndPairE,
+    GStructPackDSL (..),
+    GStructUnpackDSL (..),
+    packStructE,
+    unpackStructE,
     callKernelPrim,
     callKernelPrimOut,
     callKernelPrim2,
@@ -144,13 +151,25 @@ module Janus.Tensor.DSL
 where
 
 import Data.Complex (Complex)
+import Data.Functor.Identity (Identity (..))
 import Data.Functor.Rep (Representable (..))
 import Data.Int (Int64)
 import qualified Data.Kind as K
 import Data.Proxy (Proxy (..))
 import qualified Data.Text as Text
 import Data.Type.Equality ((:~:) (..))
-import GHC.TypeLits (KnownSymbol, sameSymbol)
+import qualified GHC.Generics as G
+import GHC.TypeLits (KnownSymbol, sameSymbol, symbolVal)
+import Janus.Constraints (ExpJanus, withJanusType)
+import Janus.Data.HKD
+  ( CStruct (..),
+    ExpStructVal (..),
+    GJanusStructBuild (..),
+    GStructPackTypes,
+    HStructFields (..),
+    JanusStruct,
+  )
+import Janus.SPMD.Types (ExpPair (..), SIMDPair)
 import Janus.Tensor.Algebra
   ( AddOp,
     AndOp,
@@ -161,12 +180,13 @@ import Janus.Tensor.Algebra
     OrOp,
     TensorCommMonoid,
     TensorMonoid,
-    TensorScalar,
+    TensorScalar (..),
     someCommMonoid,
     someMonoid,
   )
 import Janus.Tensor.Compile.Layout (TensorLayout, layoutHintAttrKey)
-import Janus.Tensor.Custom (KernelPrimSpec, OutIdx (..), ScalarPrimSpec)
+import Janus.Tensor.Custom (HExprs (..), KernelPrimSpec, OutIdx (..), ScalarPrimSpec)
+import qualified Janus.Tensor.Custom as Custom
 import Janus.Tensor.IR
   ( Expr (..),
     HExprArgs (..),
@@ -926,6 +946,201 @@ callScalarPrim spec args =
   case evalHExprsDSLConst args of
     Just rArgs -> ExprConst (mkScalarPrim spec rArgs)
     Nothing -> mkExprOpen (\l -> mkScalarPrim spec (evalHExprsDSL l args))
+
+-- | Pack two scalar expressions into a fused 'SIMDPair' tensor element.
+mkPairE ::
+  forall a b.
+  (TensorScalar a, TensorScalar b) =>
+  Expr a ->
+  Expr b ->
+  Expr (SIMDPair a b)
+mkPairE ea eb =
+  callScalarPrim
+    (Custom.mkScalarPrim "pair_mk" lowerPairMk)
+    (HDCons ea (HDCons eb HDNil))
+  where
+    lowerPairMk :: forall e. (ExpJanus e, ExpPair e) => HExprs e '[a, b] -> e (SIMDPair a b)
+    lowerPairMk (HECons a (HECons b HENil)) = withJanusType @a @e (withJanusType @b @e (mkPair a b))
+
+-- | Project the first component from a 'SIMDPair' tensor element.
+fstPairE ::
+  forall a b.
+  (TensorScalar a, TensorScalar b) =>
+  Expr (SIMDPair a b) ->
+  Expr a
+fstPairE ep =
+  callScalarPrim
+    (Custom.mkScalarPrim "pair_fst" lowerPairFst)
+    (HDCons ep HDNil)
+  where
+    lowerPairFst :: forall e. (ExpJanus e, ExpPair e) => HExprs e '[SIMDPair a b] -> e a
+    lowerPairFst (HECons p HENil) = withJanusType @a @e (withJanusType @b @e (fstPair p))
+
+-- | Project the second component from a 'SIMDPair' tensor element.
+sndPairE ::
+  forall a b.
+  (TensorScalar a, TensorScalar b) =>
+  Expr (SIMDPair a b) ->
+  Expr b
+sndPairE ep =
+  callScalarPrim
+    (Custom.mkScalarPrim "pair_snd" lowerPairSnd)
+    (HDCons ep HDNil)
+  where
+    lowerPairSnd :: forall e. (ExpJanus e, ExpPair e) => HExprs e '[SIMDPair a b] -> e b
+    lowerPairSnd (HECons p HENil) = withJanusType @a @e (withJanusType @b @e (sndPair p))
+
+hExprsToStructFields :: [String] -> HExprs e ts -> HStructFields e ts
+hExprsToStructFields _ HENil = HSFNil
+hExprsToStructFields (nm : nms) (HECons x rest) = HSFCons nm x (hExprsToStructFields nms rest)
+hExprsToStructFields [] (HECons _ _) = error "Janus.Tensor.DSL.hExprsToStructFields: missing field name"
+
+-- | Generic packer collecting an HKD record @s Expr@ into a single
+-- 'ScalarPrimSpec' call constructing @Expr (CStruct s)@.
+class (GJanusStructBuild repId) => GStructPackDSL (repId :: K.Type -> K.Type) (repE :: K.Type -> K.Type) where
+  gPackDSLFields ::
+    String ->
+    repE p ->
+    ([String], HExprsDSL rest) ->
+    ([String], HExprsDSL (GStructPackTypes repId rest))
+
+instance (GStructPackDSL fId fE) => GStructPackDSL (G.D1 c fId) (G.D1 c fE) where
+  gPackDSLFields nm (G.M1 x) = gPackDSLFields @fId @fE nm x
+
+instance (GStructPackDSL fId fE) => GStructPackDSL (G.C1 c fId) (G.C1 c fE) where
+  gPackDSLFields nm (G.M1 x) = gPackDSLFields @fId @fE nm x
+
+instance
+  (KnownSymbol name, GStructPackDSL fId fE) =>
+  GStructPackDSL (G.S1 ('G.MetaSel ('Just name) u s l) fId) (G.S1 ('G.MetaSel ('Just name) u s l) fE)
+  where
+  gPackDSLFields _ (G.M1 x) = gPackDSLFields @fId @fE (symbolVal (Proxy @name)) x
+
+instance
+  (GStructPackDSL fId fE, GStructPackDSL gId gE) =>
+  GStructPackDSL (fId G.:*: gId) (fE G.:*: gE)
+  where
+  gPackDSLFields nm (fx G.:*: gx) acc =
+    gPackDSLFields @fId @fE nm fx (gPackDSLFields @gId @gE nm gx acc)
+
+instance (TensorScalar a) => GStructPackDSL (G.K1 i (Identity a)) (G.K1 i (Expr a)) where
+  gPackDSLFields fname (G.K1 x) (nms, rest) = (fname : nms, HDCons x rest)
+
+instance
+  ( JanusStruct sub,
+    TensorScalar (CStruct sub),
+    G.Generic (sub Expr),
+    GStructPackDSL (G.Rep (sub Identity)) (G.Rep (sub Expr))
+  ) =>
+  GStructPackDSL (G.K1 i (sub Identity)) (G.K1 i (sub Expr))
+  where
+  gPackDSLFields fname (G.K1 subVal) (nms, rest) = (fname : nms, HDCons (packStructE subVal) rest)
+
+-- | Pack a higher-kinded tensor record @s Expr@ into a single by-value
+-- @Expr (CStruct s)@ (fuses directly inside @forIx@ / @ClusterAssocScan@!).
+packStructE ::
+  forall s.
+  ( JanusStruct s,
+    TensorScalar (CStruct s),
+    G.Generic (s Expr),
+    GStructPackDSL (G.Rep (s Identity)) (G.Rep (s Expr))
+  ) =>
+  s Expr ->
+  Expr (CStruct s)
+packStructE val =
+  let (fnames, hArgs) = gPackDSLFields @(G.Rep (s Identity)) @(G.Rep (s Expr)) "" (G.from val) ([], HDNil)
+      build :: HStructFields Identity (GStructPackTypes (G.Rep (s Identity)) '[]) -> s Identity
+      build fs = G.to (fst (gBuildStructId @(G.Rep (s Identity)) @'[] fs))
+      lowerPack ::
+        forall e.
+        (ExpJanus e, ExpPair e) =>
+        HExprs e (GStructPackTypes (G.Rep (s Identity)) '[]) ->
+        e (CStruct s)
+      lowerPack hs = withJanusType @(CStruct s) @e (mkStructVal build (hExprsToStructFields fnames hs))
+   in callScalarPrim
+        (Custom.mkScalarPrim ("struct_pack:" <> scalarName (Proxy @(CStruct s))) lowerPack)
+        hArgs
+
+structFieldE ::
+  forall s a.
+  (JanusStruct s, TensorScalar (CStruct s), TensorScalar a) =>
+  (s Identity -> a) ->
+  String ->
+  Expr (CStruct s) ->
+  Expr a
+structFieldE getter fname es =
+  callScalarPrim
+    (Custom.mkScalarPrim ("struct_field:" <> scalarName (Proxy @(CStruct s)) <> "." <> Text.pack fname) lowerField)
+    (HDCons es HDNil)
+  where
+    lowerField :: forall e. (ExpJanus e, ExpPair e) => HExprs e '[CStruct s] -> e a
+    lowerField (HECons sVal HENil) =
+      withJanusType @(CStruct s) @e $
+        withJanusType @a @e $
+          structFieldVal sVal getter fname
+
+-- | Generic unpacker lazily projecting @Expr (CStruct s)@ into @s Expr@.
+class GStructUnpackDSL (s :: (K.Type -> K.Type) -> K.Type) (repId :: K.Type -> K.Type) (repE :: K.Type -> K.Type) where
+  gUnpackDSLFields ::
+    Expr (CStruct s) ->
+    (s Identity -> repId ()) ->
+    String ->
+    repE ()
+
+instance (GStructUnpackDSL s fId fE) => GStructUnpackDSL s (G.D1 c fId) (G.D1 c fE) where
+  gUnpackDSLFields es get nm = G.M1 (gUnpackDSLFields @s @fId @fE es (G.unM1 . get) nm)
+
+instance (GStructUnpackDSL s fId fE) => GStructUnpackDSL s (G.C1 c fId) (G.C1 c fE) where
+  gUnpackDSLFields es get nm = G.M1 (gUnpackDSLFields @s @fId @fE es (G.unM1 . get) nm)
+
+instance
+  (KnownSymbol name, GStructUnpackDSL s fId fE) =>
+  GStructUnpackDSL s (G.S1 ('G.MetaSel ('Just name) u ss l) fId) (G.S1 ('G.MetaSel ('Just name) u ss l) fE)
+  where
+  gUnpackDSLFields es get _ =
+    G.M1 (gUnpackDSLFields @s @fId @fE es (G.unM1 . get) (symbolVal (Proxy @name)))
+
+instance
+  (GStructUnpackDSL s fId fE, GStructUnpackDSL s gId gE) =>
+  GStructUnpackDSL s (fId G.:*: gId) (fE G.:*: gE)
+  where
+  gUnpackDSLFields es get nm =
+    gUnpackDSLFields @s @fId @fE es ((\(x G.:*: _) -> x) . get) nm
+      G.:*: gUnpackDSLFields @s @gId @gE es ((\(_ G.:*: y) -> y) . get) nm
+
+instance
+  (JanusStruct s, TensorScalar (CStruct s), TensorScalar a) =>
+  GStructUnpackDSL s (G.K1 i (Identity a)) (G.K1 i (Expr a))
+  where
+  gUnpackDSLFields es get fname =
+    G.K1 (structFieldE (runIdentity . G.unK1 . get) fname es)
+
+instance
+  ( JanusStruct s,
+    JanusStruct sub,
+    TensorScalar (CStruct s),
+    TensorScalar (CStruct sub),
+    G.Generic (sub Expr),
+    GStructUnpackDSL sub (G.Rep (sub Identity)) (G.Rep (sub Expr))
+  ) =>
+  GStructUnpackDSL s (G.K1 i (sub Identity)) (G.K1 i (sub Expr))
+  where
+  gUnpackDSLFields es get fname =
+    let subE = structFieldE (CStruct . G.unK1 . get) fname es :: Expr (CStruct sub)
+     in G.K1 (unpackStructE subE)
+
+-- | Lazily unpack @Expr (CStruct s)@ into a higher-kinded tensor record @s Expr@.
+-- Unused fields emit zero IR or C instructions.
+unpackStructE ::
+  forall s.
+  ( JanusStruct s,
+    TensorScalar (CStruct s),
+    G.Generic (s Expr),
+    GStructUnpackDSL s (G.Rep (s Identity)) (G.Rep (s Expr))
+  ) =>
+  Expr (CStruct s) ->
+  s Expr
+unpackStructE es = G.to (gUnpackDSLFields @s @(G.Rep (s Identity)) @(G.Rep (s Expr)) es G.from "")
 
 -- | Invoke a single-output 'KernelPrimSpec'.
 callKernelPrim ::

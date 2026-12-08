@@ -39,7 +39,7 @@ import Janus.Command.Ref
 import Janus.Command.TicToc
 import Janus.Command.While
 import Janus.Constraints (CmdJanus, CmdJanusIO, CmdLocalFun (..), ExpJanus)
-import Janus.Data.HKD (ExpPtrWord (..), ExpStructPtr (..))
+import Janus.Data.HKD (ExpPtrWord (..), ExpStructPtr (..), ExpStructVal (..), mapHStructFields)
 import Janus.Expression.Bits
 import Janus.Expression.Cast
 import Janus.Expression.Cond
@@ -72,6 +72,10 @@ $( let mkCUDACPUBackend expTy monadTy refTy baseM =
            instance ExpStructPtr $expTy where
              structFieldPtr :: forall structTy field. (JanusTyped $expTy field) => $expTy (Ptr structTy) -> Int -> String -> $expTy (Ptr field)
              structFieldPtr = coerce (structFieldPtr @Identity @structTy @field)
+
+           instance ExpStructVal $expTy where
+             mkStructVal build fields = coerce (mkStructVal @Identity build (mapHStructFields coerce fields))
+             structFieldVal s getter fname = coerce (structFieldVal @Identity (coerce s) getter fname)
 
            deriving via Identity a instance (Num a) => Num ($expTy a)
 

@@ -92,7 +92,17 @@ import Janus.Command.TicToc (CmdTicToc (..), Tic (..), Toc (..))
 import Janus.Command.While (CmdWhile (..))
 import Janus.Constraints (CmdJanus, CmdJanusIO, CmdLocalFun (..), ExpJanus, LocalArgs (..), withJanusType)
 import Janus.Control.Reader.Base (ExpNewtype (..), ReaderExp (..))
-import Janus.Data.HKD (ExpPtrWord (..), ExpStructPtr (..), HKD (..), PtrOf (..), PtrStruct (..))
+import Janus.Data.HKD
+  ( CStruct,
+    ExpPtrWord (..),
+    ExpStructPtr (..),
+    ExpStructVal (..),
+    HKD (..),
+    HStructFields (..),
+    JanusStruct,
+    PtrOf (..),
+    PtrStruct (..),
+  )
 import Janus.Expression.Bits (ExpBits (..))
 import Janus.Expression.Bool (ExpBool (..))
 import Janus.Expression.Cast
@@ -502,6 +512,46 @@ instance (ExpStructPtr e) => ExpStructPtr (CSEExp e) where
       (Just (TR.typeRep @(Ptr field), BindPtrOf (BindDirect @e @field)))
       (HCons p HNil)
       (\(HCons vp HNil) -> structFieldPtr vp off fname)
+
+hStructFieldsToHArgs :: HStructFields f ts -> HArgs f ts
+hStructFieldsToHArgs HSFNil = HNil
+hStructFieldsToHArgs (HSFCons _ x rest) = HCons x (hStructFieldsToHArgs rest)
+
+hStructFieldsRebuild :: HStructFields f ts -> HArgs g ts -> HStructFields g ts
+hStructFieldsRebuild HSFNil HNil = HSFNil
+hStructFieldsRebuild (HSFCons nm _ rest) (HCons v vRest) = HSFCons nm v (hStructFieldsRebuild rest vRest)
+
+instance (ExpStructVal e) => ExpStructVal (CSEExp e) where
+  mkStructVal ::
+    forall s ts.
+    (JanusStruct s, CSETyped e (CStruct s)) =>
+    (HStructFields Identity ts -> s Identity) ->
+    HStructFields (CSEExp e) ts ->
+    CSEExp e (CStruct s)
+  mkStructVal build fields =
+    mkExpOp
+      "ExpStructVal.mkStructVal"
+      [encodeTypeRep (TR.typeRep @(CStruct s))]
+      False
+      (Just (TR.typeRep @(CStruct s), BindDirect @e @(CStruct s)))
+      (hStructFieldsToHArgs fields)
+      (\hVals -> mkStructVal build (hStructFieldsRebuild fields hVals))
+
+  structFieldVal ::
+    forall s field.
+    (JanusStruct s, TR.Typeable field, CSETyped e (CStruct s), CSETyped e field) =>
+    CSEExp e (CStruct s) ->
+    (s Identity -> field) ->
+    String ->
+    CSEExp e field
+  structFieldVal s getter fname =
+    mkExpOp
+      "ExpStructVal.structFieldVal"
+      [encodeTypeRep (TR.typeRep @(CStruct s)), encodeTypeRep (TR.typeRep @field), encodeStr fname]
+      False
+      (Just (TR.typeRep @field, BindDirect @e @field))
+      (HCons s HNil)
+      (\(HCons vs HNil) -> structFieldVal vs getter fname)
 
 instance (ExpPair e) => ExpPair (CSEExp e) where
   mkPair ::

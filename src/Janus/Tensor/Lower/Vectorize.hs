@@ -65,6 +65,7 @@ import Janus.Expression.SIMD
     ExpSIMDVec (..),
     SIMDShape,
   )
+import Janus.SPMD.Types (ExpPair)
 import Janus.Tensor.Algebra (AddOp, MaxOp, MinOp, SomeMonoid (..), TensorMonoid (..), TensorScalar (..))
 import Janus.Tensor.Compile.Cluster (SomeClusterBinding (..))
 import Janus.Tensor.IR
@@ -538,6 +539,7 @@ analyzeClusterForVec dEnv hasCustomLay cfSh nElems ixVar bindings =
 emitClusterForVecStep ::
   forall v a m e.
   ( CmdJanus m e,
+    ExpPair e,
     SIMDShape v a,
     KnownNat v,
     TensorScalar a,
@@ -1345,6 +1347,7 @@ checkSingleVecExpr _ hasCustomLay redVar flatMode = goV IS.empty IS.empty IS.emp
 emitReduceBodyVecStep ::
   forall v a m e.
   ( CmdJanus m e,
+    ExpPair e,
     SIMDShape v a,
     KnownNat v,
     TensorScalar a,

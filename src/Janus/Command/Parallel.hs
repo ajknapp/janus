@@ -124,7 +124,7 @@ import Janus.Command.Ref (Cell (..), CmdRef (..), RefCell (..))
 import Janus.Command.TicToc (CmdTicToc (..), Tic (..), Toc (..))
 import Janus.Command.While (CmdWhile (..))
 import Janus.Constraints (CmdJanus, CmdJanusIO, CmdLocalFun (..), ExpJanus)
-import Janus.Data.HKD (ExpPtrWord (..), ExpStructPtr (..))
+import Janus.Data.HKD (ExpPtrWord (..), ExpStructPtr (..), ExpStructVal (..), mapHStructFields)
 import Janus.Expression.Bits (ExpBits (..))
 import Janus.Expression.Bool (ExpBool (..))
 import Janus.Expression.Cast
@@ -433,6 +433,10 @@ instance ExpPtrWord ParallelDejaFu where
 instance ExpStructPtr ParallelDejaFu where
   structFieldPtr :: forall structTy field. (JanusTyped ParallelDejaFu field) => ParallelDejaFu (Ptr structTy) -> Int -> String -> ParallelDejaFu (Ptr field)
   structFieldPtr = coerce (structFieldPtr @Identity @structTy @field)
+
+instance ExpStructVal ParallelDejaFu where
+  mkStructVal build fields = coerce (mkStructVal @Identity build (mapHStructFields coerce fields))
+  structFieldVal s getter fname = coerce (structFieldVal @Identity (coerce s) getter fname)
 
 instance (Bits a, Integral a) => ExpBits ParallelDejaFu a where
   iand = coerce (iand @Identity @a)

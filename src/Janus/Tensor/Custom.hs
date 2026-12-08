@@ -60,6 +60,7 @@ import Janus.Backend.C.Hardware (CPUProfile)
 import Janus.Command.Parallel (CmdParWorker)
 import Janus.Command.Parallel.SIMD (CmdParSIMDWorker)
 import Janus.Constraints (ExpJanus)
+import Janus.SPMD.Types (ExpPair)
 import Janus.Tensor.Algebra (TensorScalar)
 import Janus.Tensor.Index (DimEnv, IxKind, SIx)
 import Janus.Tensor.Types (PrimAttrMap, TensorView, emptyPrimAttrs)
@@ -113,13 +114,13 @@ outIdxShape shs = \case
 -- Fuses cleanly inside @For@, @Reduce@, @Scan@, and @TensorST@ loops.
 data ScalarPrimSpec (args :: [K.Type]) (ret :: K.Type) = ScalarPrimSpec
   { spName :: !Text.Text,
-    spLower :: forall e. (ExpJanus e) => HExprs e args -> e ret,
+    spLower :: forall e. (ExpJanus e, ExpPair e) => HExprs e args -> e ret,
     spAttrs :: !PrimAttrMap
   }
 
 mkScalarPrim ::
   Text.Text ->
-  (forall e. (ExpJanus e) => HExprs e args -> e ret) ->
+  (forall e. (ExpJanus e, ExpPair e) => HExprs e args -> e ret) ->
   ScalarPrimSpec args ret
 mkScalarPrim name lower =
   ScalarPrimSpec

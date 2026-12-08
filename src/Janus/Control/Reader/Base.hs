@@ -70,7 +70,7 @@ import Janus.Command.Ref (Cell (..), CmdRef (..), RefCell (..))
 import Janus.Command.TicToc (CmdTicToc (..), Tic (..), Toc (..))
 import Janus.Command.While (CmdWhile (..))
 import Janus.Constraints (CmdJanus, CmdJanusIO, CmdLocalFun (..), ExpJanus)
-import Janus.Data.HKD (ExpPtrWord (..), ExpStructPtr (..))
+import Janus.Data.HKD (ExpPtrWord (..), ExpStructPtr (..), ExpStructVal (..), mapHStructFields)
 import Janus.Expression.Bits (ExpBits (..))
 import Janus.Expression.Bool (ExpBool (..))
 import Janus.Expression.Cast
@@ -288,6 +288,10 @@ instance (ExpPtrWord e) => ExpPtrWord (ReaderExp r e) where
 
 instance (ExpStructPtr e) => ExpStructPtr (ReaderExp r e) where
   structFieldPtr (ReaderExp p) off fname = ReaderExp (structFieldPtr p off fname)
+
+instance (ExpStructVal e) => ExpStructVal (ReaderExp r e) where
+  mkStructVal build fields = ReaderExp (mkStructVal build (mapHStructFields getReaderExp fields))
+  structFieldVal (ReaderExp s) getter fname = ReaderExp (structFieldVal s getter fname)
 
 instance (ExpPair e) => ExpPair (ReaderExp r e) where
   mkPair (ReaderExp a) (ReaderExp b) = ReaderExp (mkPair a b)

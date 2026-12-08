@@ -109,7 +109,7 @@ import Janus.Command.Memory
 import Janus.Command.Range (CmdRange)
 import Janus.Command.Ref (CmdRef, RefCell)
 import Janus.Command.While (CmdWhile)
-import Janus.Data.HKD (ExpPtrWord, ExpStructPtr)
+import Janus.Data.HKD (ExpPtrWord, ExpStructPtr, ExpStructVal)
 import Janus.Expression.Bits (ExpBits)
 import Janus.Expression.Bool (ExpBool)
 import Janus.Expression.Cast
@@ -534,6 +534,7 @@ class
     ExpPtrCast e,
     ExpPtrWord e,
     ExpStructPtr e,
+    ExpStructVal e,
     ExpPrimitives e,
     forall x. (Storable x, JanusCTyped x) => KnownJanusType e x,
     forall x. (Storable x, JanusCTyped x) => ExpSized e x,

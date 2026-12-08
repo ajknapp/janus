@@ -33,6 +33,16 @@ module Janus.Tensor.Algebra
   ( -- * Scalar & Atomic Capability Bundles
     RealPart,
     TensorScalar (..),
+    GStructTensorScalar (..),
+    CStruct (..),
+    JanusStruct (..),
+    ExpStructVal (..),
+    packStruct,
+    unpackStruct,
+    letStruct,
+    combineStruct,
+    ExpPair (..),
+    SIMDPair (..),
     CmdAtomicAll,
     genericAtomicCAS32Update,
     genericAtomicCAS64Update,
@@ -84,6 +94,7 @@ where
 import qualified Crypto.Hash.SHA256 as SHA256
 import qualified Data.ByteString as BS
 import Data.Complex (Complex (..))
+import Data.Functor.Identity (Identity (..))
 import Data.Int (Int32, Int64)
 import qualified Data.Kind as K
 import Data.Proxy (Proxy (..))
@@ -93,6 +104,8 @@ import Data.Typeable (Typeable)
 import Data.Word (Word32, Word64)
 import Foreign.Ptr (Ptr)
 import Foreign.Storable (Storable (sizeOf))
+import GHC.Generics (C1, D1, Generic (..), K1 (..), Meta (..), S1, (:*:) (..))
+import GHC.TypeLits (KnownSymbol, symbolVal)
 import GHC.TypeNats (Nat)
 import Janus.Backend.C.CUDA.Atomic
   ( CmdAtomic (..),
@@ -106,6 +119,18 @@ import Janus.Command.Memory (CmdRefPtr (..), CmdStorable (..), ExpPtr (..))
 import Janus.Command.Ref (CmdRef (..))
 import Janus.Command.While (CmdWhile (..))
 import Janus.Constraints (CmdJanus, ExpJanus, withJanusType)
+import Janus.Data.HKD
+  ( CStruct (..),
+    ExpStructVal (..),
+    GJanusStructBuild (..),
+    GStructPackTypes,
+    HStructFields (..),
+    JanusStruct (..),
+    combineStruct,
+    letStruct,
+    packStruct,
+    unpackStruct,
+  )
 import Janus.Expression.Bool (ExpBool (..))
 import Janus.Expression.Cast (ExpPtrCast (..))
 import Janus.Expression.Cond (ExpCond (..))
@@ -120,7 +145,7 @@ import Janus.Expression.SIMD
     ExpSIMDReduce (..),
     ExpSIMDVec (..),
   )
-import Janus.SPMD.Types (ExpPair (..), SIMDPair)
+import Janus.SPMD.Types (ExpPair (..), SIMDPair (..))
 
 --------------------------------------------------------------------------------
 -- 1. Scalar Element Witnesses & Atomic Capability Bundle
@@ -166,8 +191,8 @@ type family RealPart (a :: K.Type) :: K.Type where
 -- | Scalar types supported as tensor storage elements across all Janus backends.
 class (Typeable a, Storable a, JanusCTyped a, Eq a) => TensorScalar a where
   scalarName :: Proxy a -> Text.Text
-  scalarZeroE :: (ExpJanus e) => Proxy a -> e a
-  scalarOneE :: (ExpJanus e) => Proxy a -> e a
+  scalarZeroE :: (ExpJanus e, ExpPair e) => Proxy a -> e a
+  scalarOneE :: (ExpJanus e, ExpPair e) => Proxy a -> e a
   scalarConjE :: (ExpJanus e) => Proxy a -> e a -> e a
   scalarConjE _ = id
   scalarDefaultAtomic ::
@@ -303,6 +328,116 @@ instance TensorScalar (Complex Double) where
   scalarConjE _ = conjE
   scalarDefaultAtomic combine p v = do
     -- Complex Double is 16 bytes; AddOp overrides with lock-free dual-Double atomicAdd.
+    cur <- peek p
+    poke p (combine cur v)
+
+-- | Product storage pairs ('SIMDPair') are first-class tensor elements,
+-- enabling fused multi-component 'TensorMonoid' parallel prefix scans and
+-- reductions over composite state without separate passes.
+instance (TensorScalar a, TensorScalar b) => TensorScalar (SIMDPair a b) where
+  scalarName _ = "pair(" <> scalarName (Proxy @a) <> "," <> scalarName (Proxy @b) <> ")"
+  scalarZeroE _ = go
+    where
+      go :: forall e. (ExpJanus e, ExpPair e) => e (SIMDPair a b)
+      go =
+        withJanusType @a @e $
+          withJanusType @b @e $
+            mkPair (scalarZeroE (Proxy @a)) (scalarZeroE (Proxy @b))
+  scalarOneE _ = go
+    where
+      go :: forall e. (ExpJanus e, ExpPair e) => e (SIMDPair a b)
+      go =
+        withJanusType @a @e $
+          withJanusType @b @e $
+            mkPair (scalarOneE (Proxy @a)) (scalarOneE (Proxy @b))
+  scalarConjE _ = id
+  scalarDefaultAtomic combine p v = do
+    cur <- peek p
+    poke p (combine cur v)
+
+-- | Generic 'TensorScalar' witness over a 'JanusStruct' @Rep (s Identity)@.
+class (GJanusStructBuild repId) => GStructTensorScalar (repId :: K.Type -> K.Type) where
+  gStructScalarFields :: Proxy repId -> String -> [Text.Text]
+  gStructScalarZeroFields ::
+    (ExpJanus e, ExpPair e) =>
+    Proxy repId ->
+    String ->
+    HStructFields e rest ->
+    HStructFields e (GStructPackTypes repId rest)
+  gStructScalarOneFields ::
+    (ExpJanus e, ExpPair e) =>
+    Proxy repId ->
+    String ->
+    HStructFields e rest ->
+    HStructFields e (GStructPackTypes repId rest)
+
+instance (GStructTensorScalar fId) => GStructTensorScalar (D1 c fId) where
+  gStructScalarFields _ = gStructScalarFields (Proxy @fId)
+  gStructScalarZeroFields _ = gStructScalarZeroFields (Proxy @fId)
+  gStructScalarOneFields _ = gStructScalarOneFields (Proxy @fId)
+
+instance (GStructTensorScalar fId) => GStructTensorScalar (C1 c fId) where
+  gStructScalarFields _ = gStructScalarFields (Proxy @fId)
+  gStructScalarZeroFields _ = gStructScalarZeroFields (Proxy @fId)
+  gStructScalarOneFields _ = gStructScalarOneFields (Proxy @fId)
+
+instance
+  (KnownSymbol name, GStructTensorScalar fId) =>
+  GStructTensorScalar (S1 ('MetaSel ('Just name) u s l) fId)
+  where
+  gStructScalarFields _ _ = gStructScalarFields (Proxy @fId) (symbolVal (Proxy @name))
+  gStructScalarZeroFields _ _ = gStructScalarZeroFields (Proxy @fId) (symbolVal (Proxy @name))
+  gStructScalarOneFields _ _ = gStructScalarOneFields (Proxy @fId) (symbolVal (Proxy @name))
+
+instance (GStructTensorScalar fId, GStructTensorScalar gId) => GStructTensorScalar (fId :*: gId) where
+  gStructScalarFields _ nm = gStructScalarFields (Proxy @fId) nm <> gStructScalarFields (Proxy @gId) nm
+  gStructScalarZeroFields _ nm rest =
+    gStructScalarZeroFields (Proxy @fId) nm (gStructScalarZeroFields (Proxy @gId) nm rest)
+  gStructScalarOneFields _ nm rest =
+    gStructScalarOneFields (Proxy @fId) nm (gStructScalarOneFields (Proxy @gId) nm rest)
+
+instance (TensorScalar a) => GStructTensorScalar (K1 i (Identity a)) where
+  gStructScalarFields _ fname = [Text.pack fname <> ":" <> scalarName (Proxy @a)]
+  gStructScalarZeroFields _ fname rest = HSFCons fname (scalarZeroE (Proxy @a)) rest
+  gStructScalarOneFields _ fname rest = HSFCons fname (scalarOneE (Proxy @a)) rest
+
+instance (TensorScalar (CStruct sub)) => GStructTensorScalar (K1 i (sub Identity)) where
+  gStructScalarFields _ fname = [Text.pack fname <> ":" <> scalarName (Proxy @(CStruct sub))]
+  gStructScalarZeroFields _ fname rest = HSFCons fname (scalarZeroE (Proxy @(CStruct sub))) rest
+  gStructScalarOneFields _ fname rest = HSFCons fname (scalarOneE (Proxy @(CStruct sub))) rest
+
+-- | Any higher-kinded 'JanusStruct' record whose fields are 'TensorScalar's is
+-- automatically a first-class 'TensorScalar' (@CStruct s@), enabling fused
+-- single-pass 'TensorMonoid' parallel scans and reductions with named record fields.
+instance
+  ( JanusStruct s,
+    Eq (s Identity),
+    GStructTensorScalar (Rep (s Identity))
+  ) =>
+  TensorScalar (CStruct s)
+  where
+  scalarName _ =
+    "struct(" <> Text.intercalate "," (gStructScalarFields (Proxy @(Rep (s Identity))) "") <> ")"
+  scalarZeroE _ = go
+    where
+      go :: forall e. (ExpJanus e, ExpPair e) => e (CStruct s)
+      go =
+        withJanusType @(CStruct s) @e $
+          let fields = gStructScalarZeroFields (Proxy @(Rep (s Identity))) "" HSFNil
+              build :: HStructFields Identity (GStructPackTypes (Rep (s Identity)) '[]) -> s Identity
+              build fs = to (fst (gBuildStructId @(Rep (s Identity)) @'[] fs))
+           in mkStructVal build fields
+  scalarOneE _ = go
+    where
+      go :: forall e. (ExpJanus e, ExpPair e) => e (CStruct s)
+      go =
+        withJanusType @(CStruct s) @e $
+          let fields = gStructScalarOneFields (Proxy @(Rep (s Identity))) "" HSFNil
+              build :: HStructFields Identity (GStructPackTypes (Rep (s Identity)) '[]) -> s Identity
+              build fs = to (fst (gBuildStructId @(Rep (s Identity)) @'[] fs))
+           in mkStructVal build fields
+  scalarConjE _ = id
+  scalarDefaultAtomic combine p v = do
     cur <- peek p
     poke p (combine cur v)
 

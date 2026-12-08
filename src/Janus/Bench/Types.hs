@@ -114,7 +114,7 @@ import Janus.Command.TicToc (CmdTicToc (..), Tic (..), Toc (..))
 import Janus.Command.While (CmdWhile (..))
 import Janus.Control.Reader.Base (ExpNewtype, ReaderExp (..), ReaderRef (..))
 import Janus.Control.Reader.TH (JanusReaderSpec (..))
-import Janus.Data.HKD (ExpPtrWord, ExpStructPtr, ptrToWord64Expr)
+import Janus.Data.HKD (ExpPtrWord, ExpStructPtr, ExpStructVal (..), mapHStructFields, ptrToWord64Expr)
 import Janus.Expression.Bits (ExpBits (..))
 import Janus.Expression.Bool (ExpBool (..))
 import Janus.Expression.Cast (ExpIntegralCast (..), ExpPtrCast (..))
@@ -549,6 +549,10 @@ newtype Bench (c :: (K.Type -> K.Type) -> K.Type) (e :: K.Type -> K.Type) (a :: 
     )
 
 type instance JanusTyped (Bench c e) = JanusTyped e
+
+instance (ExpStructVal e) => ExpStructVal (Bench c e) where
+  mkStructVal build fields = Bench (mkStructVal build (mapHStructFields unBench fields))
+  structFieldVal (Bench s) getter fname = Bench (structFieldVal s getter fname)
 
 -- | Unwrap a @'Bench' c e a@ expression into the underlying @e a@.
 getBench :: Bench c e a -> e a

@@ -42,7 +42,7 @@ import Janus.Command.Range
 import Janus.Command.Ref
 import Janus.Command.While
 import Janus.Constraints (CmdJanus, CmdJanusIO, CmdLocalFun (..), ExpJanus)
-import Janus.Data.HKD (ExpPtrWord (..), ExpStructPtr (..))
+import Janus.Data.HKD (ExpPtrWord (..), ExpStructPtr (..), ExpStructVal (..), mapHStructFields)
 import Janus.Expression.Bits
 import Janus.Expression.Bool
 import Janus.Expression.Cast
@@ -141,6 +141,10 @@ instance ExpPtrWord JanusCUDA where
 
 instance ExpStructPtr JanusCUDA where
   structFieldPtr (JanusCUDA p) off fname = JanusCUDA (structFieldPtr p off fname)
+
+instance ExpStructVal JanusCUDA where
+  mkStructVal build fields = JanusCUDA (mkStructVal build (mapHStructFields (\(JanusCUDA x) -> x) fields))
+  structFieldVal (JanusCUDA s) getter fname = JanusCUDA (structFieldVal s getter fname)
 
 instance (ExpEq JanusC a) => ExpEq JanusCUDA a where
   eq = coerce (eq @JanusC @a)

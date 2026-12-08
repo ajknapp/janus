@@ -5,6 +5,7 @@
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE GADTs #-}
 {-# LANGUAGE GeneralizedNewtypeDeriving #-}
 {-# LANGUAGE InstanceSigs #-}
 {-# LANGUAGE KindSignatures #-}
@@ -37,7 +38,18 @@ module Janus.Data.HKD
 
     -- * Generic C-ABI Struct Layout, Storable, Codegen & Field Addressing
     ExpStructPtr (..),
+    HStructFields (..),
+    mapHStructFields,
+    ExpStructVal (..),
     JanusStruct (..),
+    GStructPackTypes,
+    GJanusStructBuild (..),
+    GJanusStructPack (..),
+    GJanusStructUnpack (..),
+    packStruct,
+    unpackStruct,
+    letStruct,
+    combineStruct,
     GJanusStructLayout (..),
     GJanusStructProject (..),
     GJanusStructVal (..),
@@ -85,6 +97,7 @@ import Janus.Command.Memory (CmdStorable (..), ExpPtr (..))
 import Janus.Command.Ref (Cell (..), CmdRef, RefCell (..))
 import Janus.Expression.Bits (ExpBits (..))
 import Janus.Expression.Cast (ExpPtrCast (..))
+import Janus.Expression.Let (ExpLet (..))
 import Janus.FFI.Arg (FFIArg (..), THParamMode (..), THParamSpec (..), typeRepToTHType)
 import Janus.FFI.Ret (THRetEffect (..), THRetMode (..), THRetSpec (..))
 import Janus.Fix
@@ -98,10 +111,13 @@ import Language.C.Quote
   ( ArraySize (ArraySize),
     Decl (Array, DeclRoot),
     DeclSpec (DeclSpec),
-    Exp (Cast, Member, PtrMember, UnOp, Var),
+    Designation (Designation),
+    Designator (MemberDesignator),
+    Exp (Cast, CompoundLit, Member, PtrMember, UnOp, Var),
     Field (Field),
     FieldGroup (FieldGroup),
     Id (Id),
+    Initializer (ExpInitializer),
     Param (Param),
     Type (Type),
     TypeSpec (Tnamed, Tstruct),
@@ -224,6 +240,289 @@ instance ExpStructPtr (JanusCT t) where
   structFieldPtr (JanusC mp) _ fname = JanusC $ do
     RVal p <- mp
     pure $ RVal $ UnOp AddrOf (cPtrMemberLVal p fname) noLoc
+
+--------------------------------------------------------------------------------
+-- Pure By-Value Struct Packing & Field Projection (`s e <-> e (CStruct s)`)
+--------------------------------------------------------------------------------
+
+-- | Heterogeneous list of named struct field expressions, carrying C-ABI
+-- storage witnesses for each leaf field.
+data HStructFields (e :: K.Type -> K.Type) (ts :: [K.Type]) where
+  HSFNil :: HStructFields e '[]
+  HSFCons ::
+    (Typeable a, Storable.Storable a, JanusCTyped a) =>
+    !String ->
+    !(e a) ->
+    !(HStructFields e ts) ->
+    HStructFields e (a ': ts)
+
+-- | Natural transformation over 'HStructFields'.
+mapHStructFields ::
+  (forall a. e a -> e' a) ->
+  HStructFields e ts ->
+  HStructFields e' ts
+mapHStructFields _ HSFNil = HSFNil
+mapHStructFields f (HSFCons nm x rest) = HSFCons nm (f x) (mapHStructFields f rest)
+
+-- | Pure by-value struct expression operations complementary to 'ExpStructPtr':
+-- packs named leaf expressions into @e (CStruct s)@ (C\/CUDA compound literal)
+-- and projects individual fields by value (@s.fname@).
+class (ExpStructPtr e) => ExpStructVal (e :: K.Type -> K.Type) where
+  mkStructVal ::
+    forall s ts.
+    (JanusStruct s, JanusTyped e (CStruct s)) =>
+    (HStructFields Identity ts -> s Identity) ->
+    HStructFields e ts ->
+    e (CStruct s)
+
+  structFieldVal ::
+    forall s field.
+    (JanusStruct s, Typeable field, JanusTyped e (CStruct s), JanusTyped e field) =>
+    e (CStruct s) ->
+    (s Identity -> field) ->
+    String ->
+    e field
+
+instance ExpStructVal Identity where
+  mkStructVal build fields = Identity (CStruct (build fields))
+  structFieldVal (Identity (CStruct s)) getter _ = Identity (getter s)
+
+emitStructFieldInits ::
+  HStructFields (JanusCT t) ts ->
+  JanusCM [(Maybe Designation, Initializer)]
+emitStructFieldInits HSFNil = pure []
+emitStructFieldInits (HSFCons fname (JanusCT ma) rest) = do
+  RVal a <- ma
+  restInits <- emitStructFieldInits rest
+  let ini = (Just (Designation [MemberDesignator (Id fname noLoc) noLoc] noLoc), ExpInitializer a noLoc)
+  pure (ini : restInits)
+
+instance ExpStructVal (JanusCT t) where
+  mkStructVal ::
+    forall s ts.
+    (JanusStruct s, JanusCTyped (CStruct s)) =>
+    (HStructFields Identity ts -> s Identity) ->
+    HStructFields (JanusCT t) ts ->
+    JanusCT t (CStruct s)
+  mkStructVal _ fields = JanusCT $ do
+    inits <- emitStructFieldInits fields
+    ty@(JCType spec dec) <- getJanusCType (Proxy @(CStruct s))
+    let lit = CompoundLit (Type spec dec noLoc) inits noLoc
+    RVal <$> emitLocalVal ty lit
+
+  structFieldVal (JanusCT ms) _ fname = JanusCT $ do
+    RVal s <- ms
+    pure $ RVal $ Member s (Id fname noLoc) noLoc
+
+-- | Right-associated type-level list of leaf C-ABI field types for a
+-- 'JanusStruct' generic representation (difference-list style so @:*:@ needs
+-- zero type-level append proofs).
+type family GStructPackTypes (rep :: K.Type -> K.Type) (rest :: [K.Type]) :: [K.Type] where
+  GStructPackTypes (M1 _ _ f) rest = GStructPackTypes f rest
+  GStructPackTypes (f :*: g) rest = GStructPackTypes f (GStructPackTypes g rest)
+  GStructPackTypes (K1 _ (Identity a)) rest = a ': rest
+  GStructPackTypes (K1 _ (sub Identity)) rest = CStruct sub ': rest
+
+-- | Host-side generic builder reconstructing @repId p@ from a flat
+-- @HStructFields Identity (GStructPackTypes repId rest)@.
+class GJanusStructBuild (repId :: K.Type -> K.Type) where
+  gBuildStructId ::
+    forall rest p.
+    HStructFields Identity (GStructPackTypes repId rest) ->
+    (repId p, HStructFields Identity rest)
+
+instance (GJanusStructBuild fId) => GJanusStructBuild (M1 i c fId) where
+  gBuildStructId ::
+    forall rest p.
+    HStructFields Identity (GStructPackTypes (M1 i c fId) rest) ->
+    (M1 i c fId p, HStructFields Identity rest)
+  gBuildStructId fs =
+    let (x, rest) = gBuildStructId @fId @rest fs
+     in (M1 x, rest)
+
+instance (GJanusStructBuild fId, GJanusStructBuild gId) => GJanusStructBuild (fId :*: gId) where
+  gBuildStructId ::
+    forall rest p.
+    HStructFields Identity (GStructPackTypes (fId :*: gId) rest) ->
+    ((fId :*: gId) p, HStructFields Identity rest)
+  gBuildStructId fs0 =
+    let (fx, fs1) = gBuildStructId @fId @(GStructPackTypes gId rest) fs0
+        (gx, fs2) = gBuildStructId @gId @rest fs1
+     in (fx :*: gx, fs2)
+
+instance GJanusStructBuild (K1 i (Identity a)) where
+  gBuildStructId (HSFCons _ (Identity a) rest) = (K1 (Identity a), rest)
+
+instance GJanusStructBuild (K1 i (sub Identity)) where
+  gBuildStructId (HSFCons _ (Identity (CStruct subVal)) rest) = (K1 subVal, rest)
+
+-- | Generic packer collecting an HKD record @s e@ into named 'HStructFields'.
+class (GJanusStructBuild repId) => GJanusStructPack (e :: K.Type -> K.Type) (repId :: K.Type -> K.Type) (repE :: K.Type -> K.Type) where
+  gPackStructFields ::
+    String ->
+    repE p ->
+    HStructFields e rest ->
+    HStructFields e (GStructPackTypes repId rest)
+
+instance (GJanusStructPack e fId fE) => GJanusStructPack e (D1 c fId) (D1 c fE) where
+  gPackStructFields nm (M1 x) = gPackStructFields @e @fId @fE nm x
+
+instance (GJanusStructPack e fId fE) => GJanusStructPack e (C1 c fId) (C1 c fE) where
+  gPackStructFields nm (M1 x) = gPackStructFields @e @fId @fE nm x
+
+instance
+  (KnownSymbol name, GJanusStructPack e fId fE) =>
+  GJanusStructPack e (S1 ('MetaSel ('Just name) u s l) fId) (S1 ('MetaSel ('Just name) u s l) fE)
+  where
+  gPackStructFields _ (M1 x) = gPackStructFields @e @fId @fE (symbolVal (Proxy @name)) x
+
+instance
+  (GJanusStructPack e fId fE, GJanusStructPack e gId gE) =>
+  GJanusStructPack e (fId :*: gId) (fE :*: gE)
+  where
+  gPackStructFields nm (fx :*: gx) rest =
+    gPackStructFields @e @fId @fE nm fx (gPackStructFields @e @gId @gE nm gx rest)
+
+instance
+  (Typeable a, Storable.Storable a, JanusCTyped a) =>
+  GJanusStructPack e (K1 i (Identity a)) (K1 i (e a))
+  where
+  gPackStructFields fname (K1 x) rest = HSFCons fname x rest
+
+instance
+  ( JanusStruct sub,
+    ExpStructVal e,
+    KnownJanusType e (CStruct sub),
+    Generic (sub e),
+    GJanusStructPack e (Rep (sub Identity)) (Rep (sub e))
+  ) =>
+  GJanusStructPack e (K1 i (sub Identity)) (K1 i (sub e))
+  where
+  gPackStructFields fname (K1 subVal) rest = HSFCons fname (packStruct subVal) rest
+
+-- | Generic unpacker lazily projecting @e (CStruct s)@ into an HKD record @s e@.
+class GJanusStructUnpack (e :: K.Type -> K.Type) (s :: (K.Type -> K.Type) -> K.Type) (repId :: K.Type -> K.Type) (repE :: K.Type -> K.Type) where
+  gUnpackStructFields ::
+    e (CStruct s) ->
+    (s Identity -> repId ()) ->
+    String ->
+    repE ()
+
+instance (GJanusStructUnpack e s fId fE) => GJanusStructUnpack e s (D1 c fId) (D1 c fE) where
+  gUnpackStructFields sVal get nm = M1 (gUnpackStructFields @e @s @fId @fE sVal (unM1 . get) nm)
+
+instance (GJanusStructUnpack e s fId fE) => GJanusStructUnpack e s (C1 c fId) (C1 c fE) where
+  gUnpackStructFields sVal get nm = M1 (gUnpackStructFields @e @s @fId @fE sVal (unM1 . get) nm)
+
+instance
+  (KnownSymbol name, GJanusStructUnpack e s fId fE) =>
+  GJanusStructUnpack e s (S1 ('MetaSel ('Just name) u ss l) fId) (S1 ('MetaSel ('Just name) u ss l) fE)
+  where
+  gUnpackStructFields sVal get _ =
+    M1 (gUnpackStructFields @e @s @fId @fE sVal (unM1 . get) (symbolVal (Proxy @name)))
+
+instance
+  (GJanusStructUnpack e s fId fE, GJanusStructUnpack e s gId gE) =>
+  GJanusStructUnpack e s (fId :*: gId) (fE :*: gE)
+  where
+  gUnpackStructFields sVal get nm =
+    gUnpackStructFields @e @s @fId @fE sVal ((\(x :*: _) -> x) . get) nm
+      :*: gUnpackStructFields @e @s @gId @gE sVal ((\(_ :*: y) -> y) . get) nm
+
+instance
+  ( JanusStruct s,
+    ExpStructVal e,
+    Typeable a,
+    KnownJanusType e (CStruct s),
+    KnownJanusType e a
+  ) =>
+  GJanusStructUnpack e s (K1 i (Identity a)) (K1 i (e a))
+  where
+  gUnpackStructFields sVal get fname =
+    K1 (structFieldVal sVal (runIdentity . unK1 . get) fname)
+
+instance
+  ( JanusStruct s,
+    JanusStruct sub,
+    ExpStructVal e,
+    KnownJanusType e (CStruct s),
+    KnownJanusType e (CStruct sub),
+    Generic (sub e),
+    GJanusStructUnpack e sub (Rep (sub Identity)) (Rep (sub e))
+  ) =>
+  GJanusStructUnpack e s (K1 i (sub Identity)) (K1 i (sub e))
+  where
+  gUnpackStructFields sVal get fname =
+    let subVal = structFieldVal sVal (CStruct . unK1 . get) fname :: e (CStruct sub)
+     in K1 (unpackStruct subVal)
+
+-- | Pack a higher-kinded record @s e@ into a by-value @e (CStruct s)@.
+packStruct ::
+  forall s e.
+  ( JanusStruct s,
+    ExpStructVal e,
+    KnownJanusType e (CStruct s),
+    Generic (s e),
+    GJanusStructPack e (Rep (s Identity)) (Rep (s e))
+  ) =>
+  s e ->
+  e (CStruct s)
+packStruct val =
+  let fields = gPackStructFields @e @(Rep (s Identity)) @(Rep (s e)) "" (from val) HSFNil
+      build :: HStructFields Identity (GStructPackTypes (Rep (s Identity)) '[]) -> s Identity
+      build fs = to (fst (gBuildStructId @(Rep (s Identity)) @'[] fs))
+   in mkStructVal build fields
+
+-- | Lazily unpack a by-value @e (CStruct s)@ into a higher-kinded record @s e@.
+unpackStruct ::
+  forall s e.
+  ( JanusStruct s,
+    ExpStructVal e,
+    KnownJanusType e (CStruct s),
+    Generic (s e),
+    GJanusStructUnpack e s (Rep (s Identity)) (Rep (s e))
+  ) =>
+  e (CStruct s) ->
+  s e
+unpackStruct sVal = to (gUnpackStructFields @e @s @(Rep (s Identity)) @(Rep (s e)) sVal from "")
+
+-- | Bind @e (CStruct s)@ once via 'let_' and pass its unpacked HKD record @s e@
+-- to the continuation (preventing recomputation across multiple field reads).
+letStruct ::
+  forall s e b.
+  ( JanusStruct s,
+    ExpStructVal e,
+    ExpLet e,
+    KnownJanusType e (CStruct s),
+    KnownJanusType e b,
+    Generic (s e),
+    GJanusStructUnpack e s (Rep (s Identity)) (Rep (s e))
+  ) =>
+  e (CStruct s) ->
+  (s e -> e b) ->
+  e b
+letStruct sVal k = let_ sVal (k . unpackStruct)
+
+-- | Lift a binary HKD record combinator @s e -> s e -> s e@ to
+-- @e (CStruct s) -> e (CStruct s) -> e (CStruct s)@ with 'let_'-shared inputs.
+combineStruct ::
+  forall s e.
+  ( JanusStruct s,
+    ExpStructVal e,
+    ExpLet e,
+    KnownJanusType e (CStruct s),
+    Generic (s e),
+    GJanusStructPack e (Rep (s Identity)) (Rep (s e)),
+    GJanusStructUnpack e s (Rep (s Identity)) (Rep (s e))
+  ) =>
+  (s e -> s e -> s e) ->
+  e (CStruct s) ->
+  e (CStruct s) ->
+  e (CStruct s)
+combineStruct f lhs rhs =
+  let_ lhs $ \lVal ->
+    let_ rhs $ \rVal ->
+      packStruct (f (unpackStruct lVal) (unpackStruct rVal))
 
 --------------------------------------------------------------------------------
 -- Generic C-ABI Struct Layout, Storable, C Typedef, & Pointer Projection
