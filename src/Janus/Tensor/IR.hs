@@ -63,8 +63,19 @@ module Janus.Tensor.IR
     kernelAllOutDigests,
     ContractOperand (..),
     ContractSpec (..),
+    STUpdateMode (..),
+    STSliceOp (..),
+    STTriMask (..),
+    STMTabSlice (..),
     STStmt (..),
     STProgram (..),
+    STOutSpecs (..),
+    stOutSpecsShapes,
+    stOutSpecsIds,
+    STMultiCall (..),
+    mkSTMultiCall,
+    stMultiOutDigest,
+    stMultiAllOutDigests,
     AccumStmt (..),
     AccumProgram (..),
     RawNode (..),
@@ -121,6 +132,7 @@ module Janus.Tensor.IR
     mkScatter,
     mkRunAccum,
     mkRunST,
+    mkRunSTOut,
     mkScan,
     mkAssocScan,
     mkContract,
@@ -594,6 +606,52 @@ contractSpecDigest cs =
         ([sixDigest (csOutShape cs), encInt (length (csOutLabels cs))] <> map encInt (csOutLabels cs) <> vertBytes <> opLabels)
         opDigests
 
+-- | Update mode for in-place 'STContractUpdate' writes into the destination slice.
+data STUpdateMode
+  = STAssign
+  | STAddAssign
+  | STSubAssign
+  deriving stock (Eq, Ord, Show, Read, Enum, Bounded)
+
+-- | Transpose \/ conjugate-transpose modifier on an 'STMTabSlice' operand.
+data STSliceOp
+  = STOpNoTrans
+  | STOpTrans
+  | STOpConjTrans
+  deriving stock (Eq, Ord, Show, Read, Enum, Bounded)
+
+-- | Optional triangular update mask for 'STContractUpdate' (enables SYRK\/HERK
+-- and SYR2K\/HER2K tile skipping).
+data STTriMask
+  = STTriNone
+  | STTriLower
+  | STTriUpper
+  deriving stock (Eq, Ord, Show, Read, Enum, Bounded)
+
+-- | 2D strided sub-matrix view into a mutable 'MTab' with dynamic runtime
+-- offsets, logical dimensions (after 'smsOp'), and physical row stride.
+data STMTabSlice a = STMTabSlice
+  { smsTabId :: !Int,
+    smsRowOff :: !(RawExpr Int64),
+    smsColOff :: !(RawExpr Int64),
+    smsRows :: !(RawExpr Int64),
+    smsCols :: !(RawExpr Int64),
+    smsRowStride :: !(RawExpr Int64),
+    smsOp :: !STSliceOp
+  }
+
+stMTabSliceDigest :: STMTabSlice a -> Digest
+stMTabSliceDigest s =
+  mkIRDigest
+    "STSlice"
+    [encInt (smsTabId s), encInt (fromEnum (smsOp s))]
+    [ rawExprDigest (smsRowOff s),
+      rawExprDigest (smsColOff s),
+      rawExprDigest (smsRows s),
+      rawExprDigest (smsCols s),
+      rawExprDigest (smsRowStride s)
+    ]
+
 -- | Structured statements inside a rank-2 locally stateful 'RunST' computation.
 data STStmt where
   STNewRef :: (TensorScalar a) => !Int -> !(RawExpr a) -> STStmt
@@ -603,6 +661,24 @@ data STStmt where
   STFor :: !(SIx i) -> !Int -> ![STStmt] -> STStmt
   STWhile :: !(RawExpr Bool) -> ![STStmt] -> STStmt
   STWhen :: !(RawExpr Bool) -> ![STStmt] -> STStmt
+  -- | Data-parallel loop over disjoint iterations (Argobots on CPU; cooperative
+  -- multi-thread CTA on CUDA).
+  STParFor :: !(SIx i) -> !Int -> ![STStmt] -> STStmt
+  -- | Parallel monoid reduction over @SIx i@ writing the finalized scalar into
+  -- an existing 'TRef' (@refId@).
+  STReduce :: (TensorScalar a) => !(SomeMonoid a) -> !(SIx i) -> !Int -> !(RawExpr a) -> !Int -> STStmt
+  -- | In-place strided 2D sub-matrix contraction update:
+  -- @C {:=, +=, -=} op(A) * op(B)@ with optional triangular mask, dispatching
+  -- directly to BLIS-3 SIMD (CPU) and cooperative tiled GEMM (CUDA).
+  STContractUpdate ::
+    (TensorScalar a) =>
+    !(SomeSemiring a) ->
+    !STUpdateMode ->
+    !(STMTabSlice a) ->
+    !(STMTabSlice a) ->
+    !(STMTabSlice a) ->
+    !STTriMask ->
+    STStmt
 
 stStmtDigest :: STStmt -> Digest
 stStmtDigest = \case
@@ -613,11 +689,62 @@ stStmtDigest = \case
   STFor s v body -> mkIRDigest "STFor" [sixDigest s, encInt v] (map stStmtDigest body)
   STWhile c body -> mkIRDigest "STWhile" [] (rawExprDigest c : map stStmtDigest body)
   STWhen c body -> mkIRDigest "STWhen" [] (rawExprDigest c : map stStmtDigest body)
+  STParFor s v body -> mkIRDigest "STParFor" [sixDigest s, encInt v] (map stStmtDigest body)
+  STReduce m s v body rid -> mkIRDigest "STRed" [monoidDigest m, sixDigest s, encInt v, encInt rid] [rawExprDigest body]
+  STContractUpdate sr mode sA sB sC tri ->
+    mkIRDigest
+      "STContUpd"
+      [semiringDigest sr, encInt (fromEnum mode), encInt (fromEnum tri)]
+      [stMTabSliceDigest sA, stMTabSliceDigest sB, stMTabSliceDigest sC]
 
 data STProgram res = STProgram
   { stStmts :: ![STStmt],
     stResult :: !res
   }
+
+-- | Heterogeneous list of output @(shape, frozen MTab ID)@ specifications for a
+-- multi-output 'NRunSTOut' call.
+data STOutSpecs (outs :: [(IxKind, K.Type)]) where
+  STONil :: STOutSpecs '[]
+  STOCons :: (TensorScalar a) => !(SIx i) -> !Int -> !(STOutSpecs rest) -> STOutSpecs ('(i, a) ': rest)
+
+stOutSpecsShapes :: STOutSpecs outs -> HShapes outs
+stOutSpecsShapes STONil = HSNil
+stOutSpecsShapes (STOCons sh _ rest) = HSCons sh (stOutSpecsShapes rest)
+
+stOutSpecsIds :: STOutSpecs outs -> [Int]
+stOutSpecsIds STONil = []
+stOutSpecsIds (STOCons _ rid rest) = rid : stOutSpecsIds rest
+
+stOutSpecsDigest :: STOutSpecs outs -> [BS.ByteString]
+stOutSpecsDigest STONil = []
+stOutSpecsDigest (STOCons sh rid rest) = sixDigest sh : encInt rid : stOutSpecsDigest rest
+
+-- | Shared multi-output 'TensorST' call referenced by sibling 'NRunSTOut'
+-- projections (executes once and freezes all output 'MTab's in a single pass).
+data STMultiCall (outs :: [(IxKind, K.Type)]) = STMultiCall
+  { smcDigest :: !Digest,
+    smcStmts :: ![STStmt],
+    smcOuts :: !(STOutSpecs outs)
+  }
+
+mkSTMultiCall :: [STStmt] -> STOutSpecs outs -> STMultiCall outs
+mkSTMultiCall stms outs =
+  STMultiCall
+    { smcDigest = mkIRDigest "STMulti" (stOutSpecsDigest outs) (map stStmtDigest stms),
+      smcStmts = stms,
+      smcOuts = outs
+    }
+
+stMultiOutDigest :: Digest -> Int -> Digest
+stMultiOutDigest callD idx = mkIRDigest "STOut" [encInt idx] [callD]
+
+stMultiAllOutDigests :: STMultiCall outs -> [Digest]
+stMultiAllOutDigests call = go 0 (smcOuts call)
+  where
+    go :: Int -> STOutSpecs os -> [Digest]
+    go _ STONil = []
+    go k (STOCons _ _ rest) = stMultiOutDigest (smcDigest call) k : go (k + 1) rest
 
 -- | Write-only statements inside a Dex-style commutative-monoid 'RunAccum'.
 data AccumStmt (i :: IxKind) (a :: K.Type) where
@@ -663,6 +790,12 @@ data RawNode (i :: IxKind) (a :: K.Type) where
     !(SIx i) ->
     !(STProgram Int) -> -- ^ returns the frozen MTab ID of shape @i@
     RawNode i a
+  NRunSTOut ::
+    (TensorScalar a) =>
+    !Digest ->
+    !(STMultiCall outs) ->
+    !(OutIdx outs i a) ->
+    RawNode i a
   NScan ::
     (TensorScalar a) =>
     !Digest ->
@@ -707,6 +840,7 @@ rawNodeDigest = \case
   NScatter d _ _ _ _ _ _ -> d
   NRunAccum d _ _ _ -> d
   NRunST d _ _ -> d
+  NRunSTOut d _ _ -> d
   NScan d _ _ _ _ _ _ -> d
   NAssocScan d _ _ _ -> d
   NContract d _ _ -> d
@@ -721,6 +855,7 @@ rawNodeShape = \case
   NScatter _ _ s _ _ _ _ -> s
   NRunAccum _ _ s _ -> s
   NRunST _ s _ -> s
+  NRunSTOut _ call idx -> outIdxShape (stOutSpecsShapes (smcOuts call)) idx
   NScan _ s _ _ _ _ _ -> s
   NAssocScan _ _ s _ -> s
   NContract _ _ cs -> csOutShape cs
@@ -926,9 +1061,24 @@ nodeIsClosed root =
     goHNodes HNNil = pure emptyFV
     goHNodes (HNCons n rest) = mergeFV <$> goNode n <*> goHNodes rest
 
+    collectAllSTBinders :: [STStmt] -> (IS.IntSet, IS.IntSet)
+    collectAllSTBinders = foldl' go (IS.empty, IS.empty)
+      where
+        go (br, bm) = \case
+          STNewRef rid _ -> (IS.insert rid br, bm)
+          STNewMTab tid _ _ -> (br, IS.insert tid bm)
+          STFor _ _ body -> let (br', bm') = collectAllSTBinders body in (IS.union br br', IS.union bm bm')
+          STParFor _ _ body -> let (br', bm') = collectAllSTBinders body in (IS.union br br', IS.union bm bm')
+          STWhile _ body -> let (br', bm') = collectAllSTBinders body in (IS.union br br', IS.union bm bm')
+          STWhen _ body -> let (br', bm') = collectAllSTBinders body in (IS.union br br', IS.union bm bm')
+          _ -> (br, bm)
+
     goSTBlock stms mRes =
-      let boundRefs = IS.fromList [rid | STNewRef rid _ <- stms]
-          boundMTabs = IS.fromList [tid | STNewMTab tid _ _ <- stms]
+      let (boundRefs, boundMTabs) = collectAllSTBinders stms
+          goSlice :: forall c. STMTabSlice c -> State (Map.Map Digest (IS.IntSet, IS.IntSet, Bool), Map.Map Digest (IS.IntSet, IS.IntSet, Bool)) (IS.IntSet, IS.IntSet, Bool)
+          goSlice s =
+            mergeFV (IS.empty, IS.empty, not (IS.member (smsTabId s) boundMTabs))
+              <$> (foldl mergeFV emptyFV <$> mapM goExpr [smsRowOff s, smsColOff s, smsRows s, smsCols s, smsRowStride s])
           goST = \case
             STNewRef _ e -> goExpr e
             STWriteRef rid e ->
@@ -939,6 +1089,11 @@ nodeIsClosed root =
             STFor _ v body -> delIx v . foldl mergeFV emptyFV <$> mapM goST body
             STWhile c body -> mergeFV <$> goExpr c <*> (foldl mergeFV emptyFV <$> mapM goST body)
             STWhen c body -> mergeFV <$> goExpr c <*> (foldl mergeFV emptyFV <$> mapM goST body)
+            STParFor _ v body -> delIx v . foldl mergeFV emptyFV <$> mapM goST body
+            STReduce _ _ v body rid ->
+              mergeFV (IS.empty, IS.empty, not (IS.member rid boundRefs)) . delIx v <$> goExpr body
+            STContractUpdate _ _ sA sB sC _ ->
+              foldl mergeFV emptyFV <$> mapM goSlice [sA, sB, sC]
        in do
             sRes <- foldl mergeFV emptyFV <$> mapM goST stms
             rRes <- maybe (pure emptyFV) goExpr mRes
@@ -949,6 +1104,10 @@ nodeIsClosed root =
     anyFreeST :: IS.IntSet -> IS.IntSet -> [STStmt] -> Maybe (RawExpr b) -> Bool
     anyFreeST br bm stms mRes = any chkST stms || maybe False chkE mRes
       where
+        chkSlice :: forall c. STMTabSlice c -> Bool
+        chkSlice s =
+          not (IS.member (smsTabId s) bm)
+            || any chkE [smsRowOff s, smsColOff s, smsRows s, smsCols s, smsRowStride s]
         chkST = \case
           STNewRef _ e -> chkE e
           STWriteRef r e -> not (IS.member r br) || chkE e
@@ -957,6 +1116,9 @@ nodeIsClosed root =
           STFor _ _ b -> any chkST b
           STWhile c b -> chkE c || any chkST b
           STWhen c b -> chkE c || any chkST b
+          STParFor _ _ b -> any chkST b
+          STReduce _ _ _ body rid -> not (IS.member rid br) || chkE body
+          STContractUpdate _ _ sA sB sC _ -> chkSlice sA || chkSlice sB || chkSlice sC
         chkIx :: IxExpr k -> Bool
         chkIx = \case
           RIxPair a b -> chkIx a || chkIx b
@@ -1015,6 +1177,7 @@ nodeIsClosed root =
             NScatter _ _ _ _ v dstIx valE -> delIx v <$> (mergeFV <$> goIx dstIx <*> goExpr valE)
             NRunAccum _ _ _ (AccumProgram stms) -> foldl mergeFV emptyFV <$> mapM goAcc stms
             NRunST _ _ (STProgram stms _) -> goSTBlock stms (Nothing :: Maybe (RawExpr Int64))
+            NRunSTOut _ call _ -> goSTBlock (smcStmts call) (Nothing :: Maybe (RawExpr Int64))
             NScan _ _ initE xs cv xv stepE ->
               mergeFV <$> goExpr initE <*> (mergeFV <$> goNode xs <*> (delSc cv . delSc xv <$> goExpr stepE))
             NAssocScan _ _ _ xs -> goNode xs
@@ -1166,6 +1329,10 @@ mkRunAccum cm s prog =
 mkRunST :: forall i a. (TensorScalar a) => SIx i -> STProgram Int -> RawNode i a
 mkRunST s prog =
   NRunST (mkIRDigest "ST" [sixDigest s, encInt (stResult prog)] (map stStmtDigest (stStmts prog))) s prog
+
+mkRunSTOut :: forall outs i a. (TensorScalar a) => STMultiCall outs -> OutIdx outs i a -> RawNode i a
+mkRunSTOut call idx =
+  NRunSTOut (stMultiOutDigest (smcDigest call) (outIdxInt idx)) call idx
 
 mkScan :: forall i a. (TensorScalar a) => SIx i -> RawExpr a -> RawNode i a -> Int -> Int -> RawExpr a -> RawNode i a
 mkScan s initE xs cVar xVar stepE =

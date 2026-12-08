@@ -24,6 +24,7 @@ module Janus.Tensor.ST
     MTab (..),
     TensorST,
     runTensorST,
+    runTensorST2,
     runTensorSTScalar,
     newTRef,
     readTRef,
@@ -36,6 +37,11 @@ module Janus.Tensor.ST
     writeMTab,
     freezeMTab,
     forST_,
+    parForST_,
+    reduceST,
+    STSlice (..),
+    mtabSlice2D,
+    contractUpdateST,
     whileST,
     whileSTM,
     whenST,
@@ -52,31 +58,42 @@ module Janus.Tensor.ST
 where
 
 import Control.Monad.State.Strict (State, execState, gets, modify', runState)
+import Data.Int (Int64)
 import qualified Data.Kind as K
 import Data.Proxy (Proxy (..))
-import Janus.Tensor.Algebra (TensorCommMonoid, TensorScalar, someCommMonoid)
+import Janus.Tensor.Algebra (TensorCommMonoid, TensorMonoid, TensorScalar, TensorSemiring, someCommMonoid, someMonoid, someSemiring)
+import Janus.Tensor.Custom (OutIdx (..))
 import Janus.Tensor.IR
   ( AccumProgram (..),
     AccumStmt (..),
     Expr (..),
     IxExpr (..),
     RawExpr (..),
+    STMTabSlice (..),
+    STOutSpecs (..),
     STProgram (..),
+    STSliceOp (..),
     STStmt (..),
+    STTriMask (..),
+    STUpdateMode (..),
     TNode (..),
     Tab (..),
     fromNode,
+    liftRawNode,
     materialize,
+    memoClosedNode,
     mkExprOpen,
     mkLit,
     mkReadMTab,
     mkReadSTRef,
     mkRunAccum,
     mkRunST,
+    mkRunSTOut,
     mkRunSTScalar,
+    mkSTMultiCall,
     unExpr,
   )
-import Janus.Tensor.Index (IxKind, IxSet (..), SIx)
+import Janus.Tensor.Index (IxKind (..), IxSet (..), SIx)
 
 --------------------------------------------------------------------------------
 -- 1. Rank-2 Locally Stateful `TensorST`
@@ -184,6 +201,84 @@ forST_ bodyFn = do
   TensorST $ modify' (\st -> st {sbNextId = sbNextId st1, sbNextVar = sbNextVar st1})
   emitST (STFor sh v (reverse (sbRevStmts st1)))
 
+-- | Data-parallel loop over disjoint iterations inside 'TensorST' (lowers to
+-- Argobots multi-threaded execution on CPU and cooperative multi-thread CTA
+-- execution on CUDA).
+parForST_ :: forall i s. (IxSet i) => (IxExpr i -> TensorST s ()) -> TensorST s ()
+parForST_ bodyFn = do
+  v <- allocSTVar
+  let sh = six @i
+  st0 <- TensorST $ gets id
+  let (_, st1) = runState (unTensorST (bodyFn (RIxVar v sh))) st0 {sbRevStmts = []}
+  TensorST $ modify' (\st -> st {sbNextId = sbNextId st1, sbNextVar = sbNextVar st1})
+  emitST (STParFor sh v (reverse (sbRevStmts st1)))
+
+-- | Parallel monoid reduction over @i@ writing the finalized result into an
+-- existing 'TRef' inside 'TensorST' (SIMD horizontal reduction on CPU;
+-- cooperative warp\/block reduction on CUDA).
+reduceST ::
+  forall op i a s.
+  (IxSet i, TensorMonoid op a) =>
+  Proxy op ->
+  TRef s a ->
+  (IxExpr i -> Expr a) ->
+  TensorST s ()
+reduceST _ (TRef rid) bodyFn = do
+  v <- allocSTVar
+  let sh = six @i
+      bodyE = unExpr (bodyFn (RIxVar v sh)) (v + 1)
+  emitST (STReduce (someMonoid @op @a) sh v bodyE rid)
+
+-- | 2D strided sub-matrix view into a mutable 'MTab' inside 'TensorST'.
+data STSlice s (a :: K.Type) = STSlice
+  { stSliceTabId :: !Int,
+    stSliceRowOff :: !(Expr Int64),
+    stSliceColOff :: !(Expr Int64),
+    stSliceRows :: !(Expr Int64),
+    stSliceCols :: !(Expr Int64),
+    stSliceRowStride :: !(Expr Int64),
+    stSliceOp :: !STSliceOp
+  }
+
+-- | Construct a 2D strided sub-matrix slice over an @MTab s (IxProd r c) a@.
+mtabSlice2D ::
+  MTab s (IxProd r c) a ->
+  Expr Int64 -> -- row offset
+  Expr Int64 -> -- col offset
+  Expr Int64 -> -- logical rows (after op)
+  Expr Int64 -> -- logical cols (after op)
+  Expr Int64 -> -- physical row stride (lda)
+  STSliceOp ->
+  STSlice s a
+mtabSlice2D (MTab tid _) = STSlice tid
+
+-- | In-place strided 2D sub-matrix contraction update inside 'TensorST':
+-- @C {:=, +=, -=} op(A) * op(B)@ with optional triangular mask, dispatching
+-- directly to BLIS-3 SIMD (CPU) and cooperative tiled GEMM (CUDA).
+contractUpdateST ::
+  forall sr a s.
+  (TensorSemiring sr a) =>
+  Proxy sr ->
+  STUpdateMode ->
+  STSlice s a ->
+  STSlice s a ->
+  STSlice s a ->
+  STTriMask ->
+  TensorST s ()
+contractUpdateST _ mode sA sB sC tri = do
+  lvl <- currentSTVar
+  let toRaw s =
+        STMTabSlice
+          { smsTabId = stSliceTabId s,
+            smsRowOff = unExpr (stSliceRowOff s) lvl,
+            smsColOff = unExpr (stSliceColOff s) lvl,
+            smsRows = unExpr (stSliceRows s) lvl,
+            smsCols = unExpr (stSliceCols s) lvl,
+            smsRowStride = unExpr (stSliceRowStride s) lvl,
+            smsOp = stSliceOp s
+          }
+  emitST (STContractUpdate (someSemiring @sr @a) mode (toRaw sA) (toRaw sB) (toRaw sC) tri)
+
 whileST :: Expr Bool -> TensorST s () -> TensorST s ()
 whileST cond body = do
   lvl <- currentSTVar
@@ -221,11 +316,35 @@ runTensorST ::
   (forall s. TensorST s (MTab s i a)) ->
   Tab i (Expr a)
 runTensorST act =
-  fromNode $ TNode $ \lvl ->
-    let initSt = STBuildState {sbNextId = 0, sbNextVar = lvl, sbRevStmts = []}
-        (MTab resId sh, finalSt) = runState (unTensorST act) initSt
-        prog = STProgram {stStmts = reverse (sbRevStmts finalSt), stResult = resId}
-     in mkRunST sh prog
+  let tn = TNode $ \lvl ->
+        let initSt = STBuildState {sbNextId = 0, sbNextVar = lvl, sbRevStmts = []}
+            (MTab resId sh, finalSt) = runState (unTensorST act) initSt
+            prog = STProgram {stStmts = reverse (sbRevStmts finalSt), stResult = resId}
+         in mkRunST sh prog
+   in fromNode (either liftRawNode TNode (memoClosedNode tn))
+
+-- | Execute a rank-2 locally stateful computation returning TWO pure immutable
+-- tables @(Tab i1 (Expr a1), Tab i2 (Expr a2))@ from a SINGLE shared
+-- 'STMultiCall' execution (e.g., @(LU, perm)@ or @(w, Q)@).
+runTensorST2 ::
+  forall i1 a1 i2 a2.
+  (IxSet i1, TensorScalar a1, IxSet i2, TensorScalar a2) =>
+  (forall s. TensorST s (MTab s i1 a1, MTab s i2 a2)) ->
+  (Tab i1 (Expr a1), Tab i2 (Expr a2))
+runTensorST2 act =
+  let buildCall lvl =
+        let initSt = STBuildState {sbNextId = 0, sbNextVar = lvl, sbRevStmts = []}
+            ((MTab id1 sh1, MTab id2 sh2), finalSt) = runState (unTensorST act) initSt
+            outs = STOCons sh1 id1 (STOCons sh2 id2 STONil)
+         in mkSTMultiCall (reverse (sbRevStmts finalSt)) outs
+      tn1 = TNode $ \lvl -> mkRunSTOut (buildCall lvl) OZ
+      tn2 = TNode $ \lvl -> mkRunSTOut (buildCall lvl) (OS OZ)
+   in case memoClosedNode tn1 of
+        Left _ ->
+          let call0 = buildCall 1000000
+           in (fromNode (liftRawNode (mkRunSTOut call0 OZ)), fromNode (liftRawNode (mkRunSTOut call0 (OS OZ))))
+        Right _ ->
+          (fromNode tn1, fromNode tn2)
 
 -- | Execute a rank-2 locally stateful computation returning a pure scalar 'Expr a'.
 runTensorSTScalar ::

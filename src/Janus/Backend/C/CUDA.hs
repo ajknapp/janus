@@ -84,10 +84,11 @@ import Janus.Backend.C.CUDA.WMMA
 import Janus.Backend.C.CUDA.Warp
 import Janus.Command.Memory (CmdPrefetch, CmdStackArray)
 import Janus.Constraints (CmdJanus)
-import Janus.Expression.SIMD (CmdSIMDMem, ExpSIMD, ExpSIMDArith, ExpSIMDFloat, ExpSIMDVec)
+import Janus.Expression.SIMD (CmdSIMDMem, ExpSIMD (..), ExpSIMDArith, ExpSIMDCmp, ExpSIMDFloat, ExpSIMDMask, ExpSIMDVec)
 import Janus.Expression.SpecialMath (ExpSpecialMath)
 import Janus.SPMD.Gang (CmdOptimalGang)
 import Janus.SPMD.Types (ExpPair)
+import Janus.Typed (JanusTyped)
 import Janus.Backend.C.Target (CUDAFeatures, TargetFeatureMap, cudaFeatureKey, cudaSM80, observeCUDAFeatures)
 import Janus.CSE
   ( CSEExp,
@@ -109,13 +110,21 @@ type CmdCUDA m e =
     CmdWMMA m e,
     CmdAsyncCopy m e,
     ExpSIMD e,
+    JanusTyped e (SIMDVector e 4 Float),
     ExpSIMDVec e 4 Float,
+    ExpSIMDMask e 4 Float,
+    ExpSIMDCmp e 4 Float,
     ExpSIMDArith e 4 Float,
     ExpSIMDFloat e 4 Float,
+    Floating (e (SIMDVector e 4 Float)),
     CmdSIMDMem m e 4 Float,
+    JanusTyped e (SIMDVector e 2 Double),
     ExpSIMDVec e 2 Double,
+    ExpSIMDMask e 2 Double,
+    ExpSIMDCmp e 2 Double,
     ExpSIMDArith e 2 Double,
     ExpSIMDFloat e 2 Double,
+    Floating (e (SIMDVector e 2 Double)),
     CmdSIMDMem m e 2 Double,
     ExpPair e,
     ExpSpecialMath e Float,

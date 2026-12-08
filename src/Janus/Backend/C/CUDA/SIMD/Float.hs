@@ -13,6 +13,7 @@ module Janus.Backend.C.CUDA.SIMD.Float where
 import Control.Monad (forM_)
 import Data.Loc
 import Data.Proxy
+import GHC.Float (Floating (expm1, log1p))
 import Janus.Backend.C.Raw
 import Janus.Backend.C.CUDA.Kernel ()
 import Janus.Backend.C.CUDA.SIMD.Arith ()
@@ -48,6 +49,8 @@ instance (SIMDShape n Float) => Floating (JanusCUDA (SIMDVector JanusCUDA n Floa
   asinh (JanusCUDA (JanusC m)) = JanusCUDA $ JanusC $ m >>= \(RVal e) -> RVal <$> emitCUDALaneUn @n @Float (\x -> cuCall "asinhf" [x]) e
   acosh (JanusCUDA (JanusC m)) = JanusCUDA $ JanusC $ m >>= \(RVal e) -> RVal <$> emitCUDALaneUn @n @Float (\x -> cuCall "acoshf" [x]) e
   atanh (JanusCUDA (JanusC m)) = JanusCUDA $ JanusC $ m >>= \(RVal e) -> RVal <$> emitCUDALaneUn @n @Float (\x -> cuCall "atanhf" [x]) e
+  log1p (JanusCUDA (JanusC m)) = JanusCUDA $ JanusC $ m >>= \(RVal e) -> RVal <$> emitCUDALaneUn @n @Float (\x -> cuCall "log1pf" [x]) e
+  expm1 (JanusCUDA (JanusC m)) = JanusCUDA $ JanusC $ m >>= \(RVal e) -> RVal <$> emitCUDALaneUn @n @Float (\x -> cuCall "expm1f" [x]) e
 
 instance (SIMDShape n Double) => Floating (JanusCUDA (SIMDVector JanusCUDA n Double)) where
   pi = vsplat pi
@@ -70,6 +73,8 @@ instance (SIMDShape n Double) => Floating (JanusCUDA (SIMDVector JanusCUDA n Dou
   asinh (JanusCUDA (JanusC m)) = JanusCUDA $ JanusC $ m >>= \(RVal e) -> RVal <$> emitCUDALaneUn @n @Double (\x -> cuCall "asinh" [x]) e
   acosh (JanusCUDA (JanusC m)) = JanusCUDA $ JanusC $ m >>= \(RVal e) -> RVal <$> emitCUDALaneUn @n @Double (\x -> cuCall "acosh" [x]) e
   atanh (JanusCUDA (JanusC m)) = JanusCUDA $ JanusC $ m >>= \(RVal e) -> RVal <$> emitCUDALaneUn @n @Double (\x -> cuCall "atanh" [x]) e
+  log1p (JanusCUDA (JanusC m)) = JanusCUDA $ JanusC $ m >>= \(RVal e) -> RVal <$> emitCUDALaneUn @n @Double (\x -> cuCall "log1p" [x]) e
+  expm1 (JanusCUDA (JanusC m)) = JanusCUDA $ JanusC $ m >>= \(RVal e) -> RVal <$> emitCUDALaneUn @n @Double (\x -> cuCall "expm1" [x]) e
 
 instance {-# OVERLAPPING #-} (SIMDShape n a, CPUSIMDElem a, Floating a, FMA a, JanusLitC a) => FMA (JanusCUDA (SIMDVector JanusCUDA n a)) where
   fma = vfma

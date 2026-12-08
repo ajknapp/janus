@@ -535,8 +535,15 @@ testKernelPrimInPlaceVirtualInit =
         planCholGpu = optimizeToClusterPlan defaultGPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn cholVirt)
     assertEqual "cholesky virtual input fuses into 1 cluster (CPU)" 1 (length (cpClusters planChol))
     assertEqual "cholesky virtual input fuses into 1 cluster (GPU)" 1 (length (cpClusters planCholGpu))
-    assertBool "cholesky virtual input has non-empty ckpArgPrologues" $
-      any (\case ClusterKernelPrim {ckpArgPrologues = ps} -> not (IM.null ps); _ -> False) (cpClusters planChol)
+    assertBool "cholesky virtual input has non-empty fused in-place init" $
+      any
+        ( \case
+            ClusterKernelPrim {ckpArgPrologues = ps} -> not (IM.null ps)
+            ClusterRunST {crstInlinedInits = ps} -> not (IM.null ps)
+            ClusterRunSTMulti {crsmInlinedInits = ps} -> not (IM.null ps)
+            _ -> False
+        )
+        (cpClusters planChol)
     assertBool "cholesky virtual input allocates 0 intermediate slots" (Map.null (cpSlots planChol))
     refChol <- runTensorIO classicCfg emptyDimEnv cholVirt a8
     cChol <- runTensorC bCfg ilpCpuCfg emptyDimEnv cholVirt a8

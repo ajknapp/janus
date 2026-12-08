@@ -29,6 +29,7 @@ module Janus.Tensor.Contract.Hypergraph
     flopCostModel,
     cpuCostModel,
     gpuRooflineCostModel,
+    costModelFromHardware,
     evalTreeMetrics,
   )
 where
@@ -39,6 +40,12 @@ import Data.List (intercalate, nub)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as Text
 import Foreign.Storable (Storable (sizeOf))
+import Janus.Backend.C.Hardware
+  ( HardwareProfile (..),
+    hardwareLaunchLatencySec,
+    hardwareMemBandwidth,
+    hardwarePeakFlops,
+  )
 import Janus.Tensor.IR (ContractOperand (..), ContractSpec (..))
 import Janus.Tensor.Index (DimEnv, DimSpec (..), lookupDim)
 
@@ -243,6 +250,24 @@ gpuRooflineCostModel =
       cmMemoryWeight = 1.0e-12
     }
 
+-- | Hardware-profile-calibrated Roofline cost model for contraction planning.
+costModelFromHardware :: HardwareProfile -> CostModel
+costModelFromHardware hw =
+  let peak = max 1.0 (hardwarePeakFlops hw)
+      bw = max 1.0 (hardwareMemBandwidth hw)
+      lat = max 0.0 (hardwareLaunchLatencySec hw)
+      nm = case hw of
+        HWProfileCPU _ -> "CPU-Hardware-Roofline"
+        HWProfileGPU _ -> "GPU-Hardware-Roofline"
+   in CostModel
+        { cmName = nm,
+          cmStepScore = \m ->
+            let computeTime = bsFlops m / peak
+                memTime = bsIoBytes m / bw
+             in max computeTime memTime + lat,
+          cmMemoryWeight = 1.0e-12
+        }
+
 -- | Compute exact FLOPs, total I/O bytes, peak live intermediate bytes, and
 -- total cost-model score for a 'ContractionTree'.
 evalTreeMetrics :: CostModel -> Hypergraph -> ContractionTree -> PlanMetrics
@@ -262,6 +287,8 @@ evalTreeMetrics cm hg tree =
       let (fL, bL, pL, sL, liveL) = go l
           (fR, bR, pR, sR, liveR) = go r
           outB = bsOutBytes m
-          peakHere = maximum [pL, liveL + pR, liveL + liveR + outB]
+          peakLeftFirst = max pL (liveL + pR)
+          peakRightFirst = max pR (liveR + pL)
+          peakHere = max (min peakLeftFirst peakRightFirst) (liveL + liveR + outB)
           sc = sL + sR + cmStepScore cm m
        in (fL + fR + bsFlops m, bL + bR + bsIoBytes m, peakHere, sc, outB)

@@ -55,6 +55,10 @@ module Janus.Tensor.Algebra
     someSemiring,
     semiringDigest,
 
+    -- * SIMD-Accelerated Semirings & Monoids
+    ExpSemiringSIMD (..),
+    ExpMonoidSIMD (..),
+
     -- * Built-in Monoid & Semiring Tag Types
     AddOp,
     MulOp,
@@ -89,6 +93,7 @@ import Data.Typeable (Typeable)
 import Data.Word (Word32, Word64)
 import Foreign.Ptr (Ptr)
 import Foreign.Storable (Storable (sizeOf))
+import GHC.TypeNats (Nat)
 import Janus.Backend.C.CUDA.Atomic
   ( CmdAtomic (..),
     CmdAtomicAdd (..),
@@ -108,6 +113,13 @@ import Janus.Expression.Eq (ExpEq (..))
 import Janus.Expression.Let (ExpLet (..))
 import Janus.Expression.Math (ExpComplex (..), FMA (..))
 import Janus.Expression.Ord (ExpOrd (..))
+import Janus.Expression.SIMD
+  ( ExpSIMD (..),
+    ExpSIMDArith (..),
+    ExpSIMDFloat (..),
+    ExpSIMDReduce (..),
+    ExpSIMDVec (..),
+  )
 import Janus.SPMD.Types (ExpPair (..), SIMDPair)
 
 --------------------------------------------------------------------------------
@@ -844,3 +856,55 @@ instance TensorSemiring BooleanSR Bool where
   semiringTag _ _ = "BooleanSR:bool"
   semiringOne _ _ = true
   semiringMul _ = land
+
+--------------------------------------------------------------------------------
+-- 6. SIMD-Accelerated Semirings & Monoids (`ExpSemiringSIMD`, `ExpMonoidSIMD`)
+--------------------------------------------------------------------------------
+
+-- | Lane-parallel SIMD semiring operations parameterizing the BLIS register
+-- microkernel so 'StandardSR', 'TropicalMaxSR', and 'TropicalMinSR' all lower
+-- through one unified AVX-512\/AVX2\/SSE2 contraction engine.
+class (TensorSemiring sr a, ExpSIMDVec e v a) => ExpSemiringSIMD (sr :: K.Type) (e :: K.Type -> K.Type) (v :: Nat) (a :: K.Type) where
+  vSrZero :: Proxy sr -> Proxy v -> Proxy a -> e (SIMDVector e v a)
+  vSrAdd :: Proxy sr -> e (SIMDVector e v a) -> e (SIMDVector e v a) -> e (SIMDVector e v a)
+  vSrMul :: Proxy sr -> e (SIMDVector e v a) -> e (SIMDVector e v a) -> e (SIMDVector e v a)
+  vSrFma :: Proxy sr -> e (SIMDVector e v a) -> e (SIMDVector e v a) -> e (SIMDVector e v a) -> e (SIMDVector e v a)
+  vSrFma pSR a b acc = vSrAdd pSR acc (vSrMul pSR a b)
+
+instance (TensorSemiring StandardSR a, ExpSIMDFloat e v a) => ExpSemiringSIMD StandardSR e v a where
+  vSrZero _ _ _ = vzero
+  vSrAdd _ = vadd
+  vSrMul _ = vmul
+  vSrFma _ = vfma
+
+instance (TensorSemiring TropicalMaxSR a, ExpSIMDArith e v a, Fractional (e a)) => ExpSemiringSIMD TropicalMaxSR e v a where
+  vSrZero _ _ _ = vsplat (negate (1 / 0))
+  vSrAdd _ = vmax
+  vSrMul _ = vadd
+
+instance (TensorSemiring TropicalMinSR a, ExpSIMDArith e v a, Fractional (e a)) => ExpSemiringSIMD TropicalMinSR e v a where
+  vSrZero _ _ _ = vsplat (1 / 0)
+  vSrAdd _ = vmin
+  vSrMul _ = vadd
+
+-- | Lane-parallel SIMD reduction monoid operations powering unified CPU SIMD
+-- inner 'EReduce' and 'CLeaf' reduction lowering.
+class (TensorMonoid op a, ExpSIMDVec e v a) => ExpMonoidSIMD (op :: K.Type) (e :: K.Type -> K.Type) (v :: Nat) (a :: K.Type) where
+  vMonEmpty :: Proxy op -> Proxy v -> Proxy a -> e (SIMDVector e v a)
+  vMonCombine :: Proxy op -> e (SIMDVector e v a) -> e (SIMDVector e v a) -> e (SIMDVector e v a)
+  vMonReduce :: Proxy op -> e (SIMDVector e v a) -> e a
+
+instance (TensorMonoid AddOp a, ExpSIMDArith e v a, ExpSIMDReduce e v a) => ExpMonoidSIMD AddOp e v a where
+  vMonEmpty _ _ _ = vzero
+  vMonCombine _ = vadd
+  vMonReduce _ = vreduceAdd
+
+instance (TensorMonoid MaxOp a, ExpSIMDArith e v a, ExpSIMDReduce e v a, Fractional (e a)) => ExpMonoidSIMD MaxOp e v a where
+  vMonEmpty _ _ _ = vsplat (negate (1 / 0))
+  vMonCombine _ = vmax
+  vMonReduce _ = vreduceMax
+
+instance (TensorMonoid MinOp a, ExpSIMDArith e v a, ExpSIMDReduce e v a, Fractional (e a)) => ExpMonoidSIMD MinOp e v a where
+  vMonEmpty _ _ _ = vsplat (1 / 0)
+  vMonCombine _ = vmin
+  vMonReduce _ = vreduceMin

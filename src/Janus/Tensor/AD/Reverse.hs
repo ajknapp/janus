@@ -183,7 +183,7 @@ import Janus.Tensor.Algebra
   )
 import Janus.Tensor.Compile.CSE (cseRawNode)
 import Janus.Tensor.Compile.ILP (SomeRawNode (..))
-import Janus.Tensor.Custom (HShapes (..), KernelPrimSpec (..), ScalarPrimSpec (..))
+import Janus.Tensor.Custom (HShapes (..), KernelPrimSpec (..), ScalarPrimSpec (..), outIdxInt)
 import Janus.Tensor.DSL
   ( IxExpr (IxPair, IxUnit),
     forIx,
@@ -208,6 +208,8 @@ import Janus.Tensor.IR
     KernelCall (..),
     RawExpr (..),
     RawNode (..),
+    STMTabSlice (..),
+    STMultiCall (..),
     STProgram (..),
     STStmt (..),
     ScalarBinOp (..),
@@ -243,6 +245,7 @@ import Janus.Tensor.IR
     mkUnOp,
     rawNodeDigest,
     rawNodeShape,
+    stOutSpecsIds,
     unExpr,
   )
 import Janus.Tensor.Index
@@ -365,6 +368,7 @@ collectTopoNodes root =
       NScatter _ _ _ _ _ ix e -> visitIx ix >> visitExpr e
       NRunAccum _ _ _ (AccumProgram stms) -> mapM_ visitAcc stms
       NRunST _ _ (STProgram stms _) -> mapM_ visitST stms
+      NRunSTOut _ call _ -> mapM_ visitST (smcStmts call)
       NScan _ _ initE xs _ _ stepE -> visitExpr initE >> visitNode xs >> visitExpr stepE
       NAssocScan _ _ _ xs -> visitNode xs
       NContract _ _ spec -> mapM_ (\(ContractOperand opN _) -> visitNode opN) (csOperands spec)
@@ -421,6 +425,14 @@ collectTopoNodes root =
       AccumParFor _ _ body -> mapM_ visitAcc body
       AccumWhen c body -> visitExpr c >> mapM_ visitAcc body
 
+    visitSlice :: STMTabSlice b -> State (Set.Set Digest, [SomeTopoNodeAny]) ()
+    visitSlice s =
+      visitExpr (smsRowOff s)
+        >> visitExpr (smsColOff s)
+        >> visitExpr (smsRows s)
+        >> visitExpr (smsCols s)
+        >> visitExpr (smsRowStride s)
+
     visitST :: STStmt -> State (Set.Set Digest, [SomeTopoNodeAny]) ()
     visitST = \case
       STNewRef _ e -> visitExpr e
@@ -430,6 +442,9 @@ collectTopoNodes root =
       STFor _ _ body -> mapM_ visitST body
       STWhile c body -> visitExpr c >> mapM_ visitST body
       STWhen c body -> visitExpr c >> mapM_ visitST body
+      STParFor _ _ body -> mapM_ visitST body
+      STReduce _ _ _ body _ -> visitExpr body
+      STContractUpdate _ _ sA sB sC _ -> visitSlice sA >> visitSlice sB >> visitSlice sC
 
 -- | Collect all boundary dependencies reachable from a checkpointed subgraph,
 -- stopping at 'NInput' leaves, nested 'CheckpointRegion' boundaries, and
@@ -469,6 +484,7 @@ collectBoundaryDeps root =
       NScatter _ _ _ _ _ ix e -> goIx ix >> goExpr e
       NRunAccum _ _ _ (AccumProgram stms) -> mapM_ goAcc stms
       NRunST _ _ (STProgram stms _) -> mapM_ goST stms
+      NRunSTOut _ call _ -> mapM_ goST (smcStmts call)
       NScan _ _ initE xs _ _ stepE -> goExpr initE >> goNode xs >> goExpr stepE
       NAssocScan _ _ _ xs -> goNode xs
       NContract _ _ spec -> mapM_ (\(ContractOperand opN _) -> goNode opN) (csOperands spec)
@@ -525,6 +541,14 @@ collectBoundaryDeps root =
       AccumParFor _ _ body -> mapM_ goAcc body
       AccumWhen c body -> goExpr c >> mapM_ goAcc body
 
+    goSlice :: STMTabSlice b -> State (Set.Set Digest, [SomeTopoNodeAny]) ()
+    goSlice s =
+      goExpr (smsRowOff s)
+        >> goExpr (smsColOff s)
+        >> goExpr (smsRows s)
+        >> goExpr (smsCols s)
+        >> goExpr (smsRowStride s)
+
     goST :: STStmt -> State (Set.Set Digest, [SomeTopoNodeAny]) ()
     goST = \case
       STNewRef _ e -> goExpr e
@@ -534,6 +558,9 @@ collectBoundaryDeps root =
       STFor _ _ body -> mapM_ goST body
       STWhile c body -> goExpr c >> mapM_ goST body
       STWhen c body -> goExpr c >> mapM_ goST body
+      STParFor _ _ body -> mapM_ goST body
+      STReduce _ _ _ body _ -> goExpr body
+      STContractUpdate _ _ sA sB sC _ -> goSlice sA >> goSlice sB >> goSlice sC
 
 -- | Count the number of IR nodes placed on the reverse-mode AD tape
 -- ('collectTopoNodes') for a given 'RawNode' after CSE + custom AD
@@ -600,9 +627,10 @@ vjpNodeHeteroWith cfg root0 cotRoot =
               Map.empty
               (zip [0 :: Int ..] topo)
 
-          -- Map each CustomNodeADCall id to the exact topo node digests of its
-          -- outputs (by output index), immune to any CSE variable-renumbering shifts.
-          customOutDigMap :: Map.Map Digest (IM.IntMap Digest)
+          -- Map each CustomNodeADCall id to ALL topo node digests of its outputs
+          -- (by output index), so alpha-equivalent copies at different nesting
+          -- depths all contribute their accumulated cotangents.
+          customOutDigMap :: Map.Map Digest (IM.IntMap [Digest])
           customOutDigMap =
             foldl'
               ( \acc (SomeTopoNodeAny _ n) ->
@@ -610,7 +638,7 @@ vjpNodeHeteroWith cfg root0 cotRoot =
                     NAnnotate _ attrs _
                       | Just (CustomNodeADAttr call outIdx) <- lookupPrimAttr customNodeADKey attrs,
                         Just _ <- cnacVJP call ->
-                          Map.insertWith IM.union (cnacId call) (IM.singleton outIdx (rawNodeDigest n)) acc
+                          Map.insertWith (IM.unionWith (<>)) (cnacId call) (IM.singleton outIdx [rawNodeDigest n]) acc
                     _ -> acc
               )
               Map.empty
@@ -667,23 +695,34 @@ vjpNodeHeteroWith cfg root0 cotRoot =
 
           readCustomOutCots ::
             [SomeRawNodeAny] ->
-            [Digest] ->
+            [[Digest]] ->
             ST s (Bool, [SomeRawNodeAny])
           readCustomOutCots [] _ = pure (False, [])
           readCustomOutCots (SomeRawNodeAny (sh :: SIx osh) (_ :: RawNode osh ob) : rest) ds = do
-            let (mDig, restDs) = case ds of
-                  (d : ds') -> (Just d, ds')
-                  [] -> (Nothing, [])
+            let (digs, restDs) = case ds of
+                  (dList : ds') -> (dList, ds')
+                  [] -> ([], [])
+                uniqDigs = Set.toList (Set.fromList digs)
             (anyRest, restCots) <- readCustomOutCots rest restDs
-            mFound <- case mDig >>= (`Map.lookup` adjMap) of
-              Just (SomeAdjRefAny sh' (r :: STRef s (Maybe (RawNode osh' ob'))))
-                | Just Refl <- eqT @ob @ob', Just Refl <- eqSIx sh sh' -> do
-                    mv <- readSTRef r
-                    pure (fmap (SomeRawNodeAny sh') mv)
-              _ -> pure Nothing
-            case mFound of
-              Just box -> pure (True, box : restCots)
-              Nothing -> pure (anyRest, SomeRawNodeAny sh (zeroRawNode sh :: RawNode osh ob) : restCots)
+            (foundList :: [RawNode osh ob]) <-
+              fmap concat $
+                mapM
+                  ( \d -> case Map.lookup d adjMap of
+                      Just (SomeAdjRefAny sh' (r :: STRef s (Maybe (RawNode osh' ob'))))
+                        | Just Refl <- eqT @ob @ob', Just Refl <- eqSIx sh sh' -> do
+                            mv <- readSTRef r
+                            pure (maybe [] (: []) mv)
+                      _ -> pure []
+                  )
+                  uniqDigs
+            case foundList of
+              [] -> pure (anyRest, SomeRawNodeAny sh (zeroRawNode sh :: RawNode osh ob) : restCots)
+              [single] -> pure (True, SomeRawNodeAny sh single : restCots)
+              (c0 : cs) ->
+                let summed =
+                      withDiffScalar @ob c0 $
+                        foldl' addRawNode c0 cs
+                 in pure (True, SomeRawNodeAny sh summed : restCots)
 
           -- Wang et al. (1803.10228) shift/reset walk over topological order:
           -- pushing each node's pullback as a delimited continuation callback!
@@ -712,7 +751,7 @@ vjpNodeHeteroWith cfg root0 cotRoot =
                             fallbackDigs = customNodeAllOutDigests call
                             topoOutMap = Map.findWithDefault IM.empty (cnacId call) customOutDigMap
                             outDigs =
-                              [ IM.findWithDefault fb outK topoOutMap
+                              [ fb : IM.findWithDefault [] outK topoOutMap
                                 | (outK, fb) <- zip [0 :: Int ..] fallbackDigs
                               ]
                         (hasAny, outCots) <- readCustomOutCots pOuts outDigs
@@ -789,6 +828,12 @@ backpropNode cfg addAdj node cot = case node of
     withFloatScalar @a
       (pure ())
       (backpropRunST cfg addAdj sh prog cot)
+  NRunSTOut _ call idx ->
+    withFloatScalar @a
+      (pure ())
+      ( let resId = stOutSpecsIds (smcOuts call) !! outIdxInt idx
+         in backpropRunST cfg addAdj (rawNodeShape node) (STProgram (smcStmts call) resId) cot
+      )
   NScan _ sh initE xs cVar xVar stepE ->
     withFloatScalar @a
       (pure ())
@@ -1596,6 +1641,10 @@ collectSTExtDeps = foldl' goStmt Map.empty
       STFor _ _ body -> foldl' goStmt m body
       STWhile c body -> foldl' goStmt (goE m c) body
       STWhen c body -> foldl' goStmt (goE m c) body
+      STParFor _ _ body -> foldl' goStmt m body
+      STReduce _ _ _ body _ -> goE m body
+      STContractUpdate _ _ sA sB sC _ ->
+        foldl' goE m (concatMap (\s -> [smsRowOff s, smsColOff s, smsRows s, smsCols s, smsRowStride s]) [sA, sB, sC])
     goIx :: forall k. Map.Map Digest (STExtDep a) -> IxExpr k -> Map.Map Digest (STExtDep a)
     goIx m = \case
       RIxPair x y -> goIx (goIx m x) y
@@ -1982,6 +2031,12 @@ compileOneST cfg hist stmt = do
                 ]
                   <> restoreCntRev
           pure (fwd, rev)
+    STParFor sh v body ->
+      compileSTPair cfg hist [STFor sh v body]
+    STReduce mon sh v body rid ->
+      compileSTPair cfg hist [STWriteRef rid (mkReduce mon sh v body)]
+    STContractUpdate {} ->
+      error "Janus.Tensor.AD.Reverse: direct reverse-mode AD through STContractUpdate requires a custom AD boundary (callADPrim)"
 
 saveRefTape ::
   forall a.
@@ -2149,6 +2204,17 @@ substIxVarInSTStmt targetVar repl = goST
       RIxFromOrd s e -> RIxFromOrd s (substIxVarExpr targetVar repl e)
       other -> other
 
+    goSlice :: forall b. STMTabSlice b -> STMTabSlice b
+    goSlice s =
+      STMTabSlice
+        (smsTabId s)
+        (substIxVarExpr targetVar repl (smsRowOff s))
+        (substIxVarExpr targetVar repl (smsColOff s))
+        (substIxVarExpr targetVar repl (smsRows s))
+        (substIxVarExpr targetVar repl (smsCols s))
+        (substIxVarExpr targetVar repl (smsRowStride s))
+        (smsOp s)
+
     goST = \case
       STNewRef r e -> STNewRef r (substIxVarExpr targetVar repl e)
       STWriteRef r e -> STWriteRef r (substIxVarExpr targetVar repl e)
@@ -2158,6 +2224,12 @@ substIxVarInSTStmt targetVar repl = goST
         if v == targetVar then STFor s v body else STFor s v (map goST body)
       STWhile c body -> STWhile (substIxVarExpr targetVar repl c) (map goST body)
       STWhen c body -> STWhen (substIxVarExpr targetVar repl c) (map goST body)
+      STParFor s v body ->
+        if v == targetVar then STParFor s v body else STParFor s v (map goST body)
+      STReduce m s v body rid ->
+        if v == targetVar then STReduce m s v body rid else STReduce m s v (substIxVarExpr targetVar repl body) rid
+      STContractUpdate sr mode sA sB sC tri ->
+        STContractUpdate sr mode (goSlice sA) (goSlice sB) (goSlice sC) tri
 
 --------------------------------------------------------------------------------
 -- 3. Pure High-Level Surface Reverse-Mode AD API (Composable & Higher-Order!)

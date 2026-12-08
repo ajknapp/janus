@@ -65,6 +65,8 @@ module Janus.Tensor.AD.Prim
     -- * Pure Tensor-DSL Custom AD Primitives (Zero C/CUDA Boilerplate)
     callADPrim,
     callADPrim2,
+    callKernelADRule1,
+    callKernelADRule2,
     customAD1,
     customAD1Scalar,
     customAD2,
@@ -639,6 +641,62 @@ callADPrim2 ::
 callADPrim2 spec primalFn inTabs =
   let (o1, o2) = primalFn inTabs
       call = buildCustomCall spec inTabs (HTCons o1 (HTCons o2 HTNil))
+   in ( annotateTab (mkCustomNodeADAttrs call 0 emptyPrimAttrs) o1,
+        annotateTab (mkCustomNodeADAttrs call 1 emptyPrimAttrs) o2
+      )
+
+-- | Wrap a single-output pure Tensor-DSL computation in an 'NAnnotate' atomic
+-- AD boundary backed by an existing 'CustomKernelADRule' (JVP + VJP).
+callKernelADRule1 ::
+  forall inSpecs outSh b.
+  (HShapesIx inSpecs, IxSet outSh, TensorScalar b) =>
+  Text.Text ->
+  CustomKernelADRule ->
+  (HNodesDSL inSpecs -> Tab outSh (Expr b)) ->
+  HNodesDSL inSpecs ->
+  Tab outSh (Expr b)
+callKernelADRule1 nm rule primalFn inTabs =
+  let outTab = primalFn inTabs
+      inBoxes = toSomeRawNodes inTabs
+      outBoxes = toSomeRawNodes (HTCons outTab HTNil)
+      cid = computeCustomADCallId nm inBoxes 1
+      call =
+        CustomNodeADCall
+          { cnacId = cid,
+            cnacName = nm,
+            cnacInputs = inBoxes,
+            cnacOutputs = outBoxes,
+            cnacJVP = Just (\pIns _ dIns -> ckadJVP rule pIns dIns),
+            cnacVJP = Just (\pIns _ outCots -> ckadVJP rule pIns outCots),
+            cnacDOF = Nothing
+          }
+   in annotateTab (mkCustomNodeADAttrs call 0 emptyPrimAttrs) outTab
+
+-- | Wrap a 2-output pure Tensor-DSL computation in a shared 'NAnnotate' atomic
+-- AD boundary backed by an existing 'CustomKernelADRule' (JVP + VJP).
+callKernelADRule2 ::
+  forall inSpecs sh1 b1 sh2 b2.
+  (HShapesIx inSpecs, IxSet sh1, TensorScalar b1, IxSet sh2, TensorScalar b2) =>
+  Text.Text ->
+  CustomKernelADRule ->
+  (HNodesDSL inSpecs -> (Tab sh1 (Expr b1), Tab sh2 (Expr b2))) ->
+  HNodesDSL inSpecs ->
+  (Tab sh1 (Expr b1), Tab sh2 (Expr b2))
+callKernelADRule2 nm rule primalFn inTabs =
+  let (o1, o2) = primalFn inTabs
+      inBoxes = toSomeRawNodes inTabs
+      outBoxes = toSomeRawNodes (HTCons o1 (HTCons o2 HTNil))
+      cid = computeCustomADCallId nm inBoxes 2
+      call =
+        CustomNodeADCall
+          { cnacId = cid,
+            cnacName = nm,
+            cnacInputs = inBoxes,
+            cnacOutputs = outBoxes,
+            cnacJVP = Just (\pIns _ dIns -> ckadJVP rule pIns dIns),
+            cnacVJP = Just (\pIns _ outCots -> ckadVJP rule pIns outCots),
+            cnacDOF = Nothing
+          }
    in ( annotateTab (mkCustomNodeADAttrs call 0 emptyPrimAttrs) o1,
         annotateTab (mkCustomNodeADAttrs call 1 emptyPrimAttrs) o2
       )

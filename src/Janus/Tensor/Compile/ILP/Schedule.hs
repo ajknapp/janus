@@ -39,6 +39,7 @@ module Janus.Tensor.Compile.ILP.Schedule
     packClusterOrderMultiWithLayouts,
     packClusterOrderFullWithLayouts,
     packClusterOrderFullWithConfig,
+    packIntervalsWith,
     evalTheoreticalLivePeakBytes,
     evalByteReuseDistance,
   )
@@ -294,7 +295,7 @@ packClusterOrderFullWithConfig p2Cfg mSolverCfg layouts layoutDims outputDigs al
 -- intervals whose lifetime intersects @[defI, endI]@.
 packIntervalsWith ::
   Bool ->
-  [(Int, (Int, Int, Either (Digest, Int, Int) Int, Int))] ->
+  [(Int, (Int, Int, tag, Int))] ->
   (IM.IntMap Int, Int)
 packIntervalsWith useBestFit = go [] IM.empty 0
   where

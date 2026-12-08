@@ -68,6 +68,7 @@ import Data.HKD
     FZip (..),
   )
 import qualified Data.Kind as K
+import Data.List (intercalate)
 import GHC.Generics (Generic)
 import Janus.Bench
   ( BenchConfig (..),
@@ -316,6 +317,10 @@ describeClusterSchedule = \case
       <> (if gmsDoubleBuffer g then "_db" else "")
       <> (if gmsUseCpAsync g then "_cpasync" else "")
       <> (maybe "" (const "_wmma") (gmsUseWMMA g))
+  ClusterScheduleContract steps ->
+    "contract["
+      <> intercalate "," [show sid <> ":" <> describeClusterSchedule sc | (sid, sc) <- steps]
+      <> "]"
 
 -- | Generate top-@K@ distinct Phase-3 schedules for any 'FusedCluster' via
 -- HiGHS binary no-good cuts and wrap them as 'Candidates' for "Janus.Bench".

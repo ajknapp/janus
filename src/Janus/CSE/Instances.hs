@@ -2740,6 +2740,24 @@ instance (CmdWMMA m e) => CmdWMMA (CSEM m e) (CSEExp e) where
     emitEffectUnit
       (HCons pa (HCons lda (HCons pb (HCons ldb (HCons pc (HCons ldc HNil))))))
       (\(HCons pa' (HCons lda' (HCons pb' (HCons ldb' (HCons pc' (HCons ldc' HNil)))))) -> wmmaMmaTileTF32 acc pa' lda' pb' ldb' pc' ldc')
+  wmmaAccInit slot k =
+    emitEffectUnit HNil (\HNil -> wmmaAccInit slot k)
+  wmmaAccMmaFP16 slot pa lda pb ldb =
+    emitEffectUnit
+      (HCons pa (HCons lda (HCons pb (HCons ldb HNil))))
+      (\(HCons pa' (HCons lda' (HCons pb' (HCons ldb' HNil)))) -> wmmaAccMmaFP16 slot pa' lda' pb' ldb')
+  wmmaAccMmaBF16 slot pa lda pb ldb =
+    emitEffectUnit
+      (HCons pa (HCons lda (HCons pb (HCons ldb HNil))))
+      (\(HCons pa' (HCons lda' (HCons pb' (HCons ldb' HNil)))) -> wmmaAccMmaBF16 slot pa' lda' pb' ldb')
+  wmmaAccMmaTF32 slot pa lda pb ldb =
+    emitEffectUnit
+      (HCons pa (HCons lda (HCons pb (HCons ldb HNil))))
+      (\(HCons pa' (HCons lda' (HCons pb' (HCons ldb' HNil)))) -> wmmaAccMmaTF32 slot pa' lda' pb' ldb')
+  wmmaAccStore slot pc ldc =
+    emitEffectUnit
+      (HCons pc (HCons ldc HNil))
+      (\(HCons pc' (HCons ldc' HNil)) -> wmmaAccStore slot pc' ldc')
 
 instance (CmdAsyncCopy m e) => CmdAsyncCopy (CSEM m e) (CSEExp e) where
   cpAsyncBytes dst src n =

@@ -143,6 +143,7 @@ import Janus.Tensor.IR
     KernelCall (..),
     RawExpr (..),
     RawNode (..),
+    STMultiCall (..),
     STProgram (..),
     STStmt (..),
     ScalarBinOp (..),
@@ -157,6 +158,7 @@ import Janus.Tensor.IR
     mkLet,
     mkLit,
     mkReadMTab,
+    mkReduce,
     mkReindex,
     mkRunAccum,
     mkRunST,
@@ -165,6 +167,7 @@ import Janus.Tensor.IR
     mkSelect,
     rawNodeDigest,
     rawNodeShape,
+    stOutSpecsIds,
     unExpr,
   )
 import Janus.Tensor.Index (IxIso (..), IxKind (..), IxMorph (..), IxPrism (..), IxSet (..), SIx (..), eqSIx, sixStaticSize)
@@ -485,6 +488,18 @@ dofNodeM env0 node = do
         let gNode = mkRunST (SIxProd srSh sh) (STProgram stms' (resId + gOff))
             sNode = mkRunST sh (STProgram stms' (resId + sOff))
         pure (DOFTripleNode n gNode sNode)
+      n@(NRunSTOut _ call idx) -> do
+        let stms = smcStmts call
+            sh = rawNodeShape n
+            resId = stOutSpecsIds (smcOuts call) !! outIdxInt idx
+            baseOff = 1 + maxSTId stms
+            gOff = baseOff
+            sOff = 2 * baseOff
+            envST = env {deSTGOff = gOff, deSTSOff = sOff}
+        stms' <- concat <$> mapM (dofSTStmtM envST) stms
+        let gNode = mkRunST (SIxProd srSh sh) (STProgram stms' (resId + gOff))
+            sNode = mkRunST sh (STProgram stms' (resId + sOff))
+        pure (DOFTripleNode n gNode sNode)
       n@(NScan _ sh initE xs cVar xVar stepE) -> do
         (_, gInitFn, sInit) <- dofExprM env initE
         DOFTripleNode pXs gXs sXs <- dofNodeM env xs
@@ -790,6 +805,13 @@ dofSTStmtM env = \case
   STWhen cond body -> do
     body' <- concat <$> mapM (dofSTStmtM env) body
     pure [STWhen cond body']
+  STParFor sh v body -> do
+    body' <- concat <$> mapM (dofSTStmtM env) body
+    pure [STParFor sh v body']
+  STReduce mon sh v body rid ->
+    dofSTStmtM env (STWriteRef rid (mkReduce mon sh v body))
+  STContractUpdate {} ->
+    error "Janus.Tensor.AD.Laplacian: direct DOF through STContractUpdate requires a custom AD boundary (callADPrim)"
 
 -- | Scalar DOF propagation returning @(primal, rIx -> grad[rIx], laplacian)@.
 dofExprM ::

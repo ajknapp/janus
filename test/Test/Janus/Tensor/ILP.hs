@@ -14,6 +14,8 @@ module Test.Janus.Tensor.ILP
 where
 
 import Control.Lens ((&), (.~))
+import Data.Complex (Complex (..), magnitude)
+import Data.Functor.Identity (Identity (..))
 import qualified Data.IntMap.Strict as IM
 import Data.List (isInfixOf)
 import qualified Data.Map.Strict as Map
@@ -33,11 +35,16 @@ import Janus.Tensor.Bench.BLIS
     loadBLISSelection,
     tuneBLISGemmFloatQuick,
   )
+import Janus.Tensor.Compile.ILP.Cost
+  ( layoutAccessPenalty,
+    layoutIndexAluFlops,
+  )
 import Janus.Tensor.Compile.ILP.LoopModel
   ( ContractionDims (..),
     defaultPhase3Config,
     solvePhase3CPUContraction,
     solvePhase3GPUContraction,
+    solvePhase3LinalgBlockSize,
   )
 import Janus.Tensor.Compile.ILP.Schedule
   ( aggressivePhase2Config,
@@ -123,6 +130,10 @@ test_tensor_ilp =
       testCase "IR canonicalization, contraction lifting, packed-triangular auto-layout, V-fusion, & WCC split" checkMilestones234Features,
       testCase "Phase-2 warm-start, L2/L3 reuse tie-breaking, & 2D strip-packing fragmentation elimination" checkPhase2ReuseAndStripPacking,
       testCase "Phase-3 Split-K/symmetric BLIS/launch_bounds, BLIS Janus.Bench save/load, & cost calibration" checkMilestone6Phase3AndBLISBench,
+      testCase "Tier 1 ILP fidelity: complex SIMD, hierarchical/padded layout cost, pass order, epilogue BLIS, PrecisionIEEE, & CUDA env trim" checkTier1FidelityFixes,
+      testCase "Tier 2 pipeline upgrades: algebraic/DCE canonicalization, general LICM, complex/chained contraction, planTopK co-opt, layouts/decode, & per-step Phase-3" checkTier2PipelineUpgrades,
+      testCase "Tier 3 kernel synthesis: ClusterFor SIMD/SLEEF/float4, N-D transpose, 1D stencil halo, BLIS tropical/complex/affine/tri, CUDA WMMA/Split-K/4D, & reductions/scans/serial accum" checkTier3KernelSynthesis,
+      testCase "Tier 4 structured LAPACK & TensorST: Merkle CSE Cholesky sharing, parForST/reduceST/contractUpdateST/runTensorST2, Phase-3 nb, & zero NKernelPrim LAPACK" checkTier4StructuredLinalgAndST,
       testProperty "Hedgehog + DejaFu parity: OptILP matches OptClassic on randomized pipelines" law_ilpMatchesClassic
     ]
 
@@ -1183,6 +1194,726 @@ checkMilestone6Phase3AndBLISBench = do
   calCm <- calibrateILPCostModel bCfg (HWProfileCPU defaultCPUProfile)
   assertBool ("calibrated icPeakFlops > 0: " <> show (icPeakFlops calCm)) (icPeakFlops calCm > 0.0)
   assertBool ("calibrated icMemBandwidth > 0: " <> show (icMemBandwidth calCm)) (icMemBandwidth calCm > 0.0)
+
+--------------------------------------------------------------------------------
+-- 10e. Tier 1 Correctness & Model-to-Lowering Fidelity Regression Tests
+--------------------------------------------------------------------------------
+
+checkTier1FidelityFixes :: Assertion
+checkTier1FidelityFixes = do
+  bCfg <- getBuildCfg
+  -- 1. Complex 4M SIMD lanes & register budget in Phase-3 (no SSE2 downgrade!)
+  let p3Cpu = defaultPhase3Config (HWProfileCPU defaultCPUProfile)
+      cdC64 = ContractionDims 1 64 64 64 16 "cf64" True False False
+      cdC32 = ContractionDims 1 64 64 64 8 "cf32" True False False
+      sC64 = solvePhase3CPUContraction p3Cpu defaultCPUProfile cdC64
+      sC32 = solvePhase3CPUContraction p3Cpu defaultCPUProfile cdC32
+  assertEqual "AVX2 Complex Double uses 4 real SIMD lanes" 4 (cmsVecWidth sC64)
+  assertEqual "AVX2 Complex Float uses 8 real SIMD lanes" 8 (cmsVecWidth sC32)
+  assertBool ("Complex Double MR <= 3 on 16-reg AVX2: " <> show (cmsRegTile sC64)) (all (<= 3) (take 1 (cmsRegTile sC64)))
+
+  -- 2. GPU Split-K enabled for Float/Double (incl. fused epilogues), disabled for unsupported types / non-standard SR
+  let p3Gpu = defaultPhase3Config (HWProfileGPU a100Profile)
+      cdF64Sk = ContractionDims 1 32 32 512 8 "f64" True False False
+      cdEpiSk = ContractionDims 1 32 32 512 4 "f32" True False True
+      cdC64Sk = ContractionDims 1 32 32 512 16 "cf64" True False False
+      cdNonStdSk = ContractionDims 1 32 32 512 4 "f32" False False False
+  assertBool "Double contraction enables Split-K (Tier 3)" (gmsSplitK (solvePhase3GPUContraction p3Gpu a100Profile cdF64Sk) > 1)
+  assertBool "Fused-epilogue contraction enables 2-stage Split-K (Tier 3)" (gmsSplitK (solvePhase3GPUContraction p3Gpu a100Profile cdEpiSk) > 1)
+  assertEqual "Complex contraction disables Split-K" 1 (gmsSplitK (solvePhase3GPUContraction p3Gpu a100Profile cdC64Sk))
+  assertEqual "Non-standard semiring contraction disables Split-K" 1 (gmsSplitK (solvePhase3GPUContraction p3Gpu a100Profile cdNonStdSk))
+
+  -- 3. Hierarchical layout ALU amortization & PadAlign access benefit
+  let mortonTile = mortonOfTilesLayout 2 [(0, 16), (1, 16)]
+      aluFlops = layoutIndexAluFlops mortonTile
+  assertBool ("hierarchical Morton ALU amortized < 1.0 FLOP/elem, got " <> show aluFlops) (aluFlops < 1.0)
+  let unalPen = layoutAccessPenalty (HWProfileCPU defaultCPUProfile) [64, 65] (rowMajorLayout 2) (Just 1)
+      padPen = layoutAccessPenalty (HWProfileCPU defaultCPUProfile) [64, 65] (paddedRowMajorLayout 2 8) (Just 1)
+  assertBool ("paddedRowMajor lowers access penalty on unaligned inner dim: " <> show (padPen, unalPen)) (padPen < unalPen)
+
+  -- 4. Pre-ILP pass order: repeated EIndex factor inside sumIx still recognized as NContract!
+  let sqMat ::
+        Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double) ->
+        Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double) ->
+        Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double)
+      sqMat a b =
+        forIx $ \(IxPair i j) ->
+          sumIx @(IxFin 8) (\k -> (a ! IxPair i k) * (a ! IxPair i k) * (b ! IxPair k j))
+      planSq = optimizeToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn sqMat)
+      hasContract = any (\case ClusterContract {} -> True; _ -> False) (cpClusters planSq)
+  assertBool "recognizeContractions runs before cseRawNode (repeated factor recognized as ClusterContract)" hasContract
+
+  -- 5. Fused GEMM + bias + ReLU (BLISOutputEpilogue) parity for both nKcTiles==1 (K=32) and nKcTiles>1 (K=320)
+  let gemmBiasRelu32 ::
+        Tab (IxProd (IxFin 16) (IxFin 32)) (Expr Double) ->
+        Tab (IxProd (IxFin 32) (IxFin 16)) (Expr Double) ->
+        Tab (IxFin 16) (Expr Double) ->
+        Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Double)
+      gemmBiasRelu32 a b bias =
+        let c = matmul a b
+         in forIx $ \(IxPair i j) ->
+              let v = (c ! IxPair i j) + (bias ! j)
+               in select (v .> 0.0) v 0.0
+      a32 = VS.generate (16 * 32) (\k -> fromIntegral ((k * 7) `mod` 13 - 6) * 0.1 :: Double)
+      b32 = VS.generate (32 * 16) (\k -> fromIntegral ((k * 5) `mod` 11 - 5) * 0.1 :: Double)
+      bias16 = VS.generate 16 (\k -> fromIntegral (k - 7) * 0.05 :: Double)
+  ref32 <- runTensorIO defaultCompileConfig emptyDimEnv gemmBiasRelu32 a32 b32 bias16
+  ilpC32 <- runTensorC bCfg ilpCpuCfg emptyDimEnv gemmBiasRelu32 a32 b32 bias16
+  assertVecApprox "Fused GEMM+bias+ReLU (nKcTiles==1) native C parity" 1e-10 ref32 ilpC32
+
+  let gemmBiasRelu320 ::
+        Tab (IxProd (IxFin 12) (IxFin 320)) (Expr Double) ->
+        Tab (IxProd (IxFin 320) (IxFin 12)) (Expr Double) ->
+        Tab (IxFin 12) (Expr Double) ->
+        Tab (IxProd (IxFin 12) (IxFin 12)) (Expr Double)
+      gemmBiasRelu320 a b bias =
+        let c = matmul a b
+         in forIx $ \(IxPair i j) ->
+              let v = (c ! IxPair i j) + (bias ! j)
+               in select (v .> 0.0) v 0.0
+      a320 = VS.generate (12 * 320) (\k -> fromIntegral ((k * 7) `mod` 13 - 6) * 0.05 :: Double)
+      b320 = VS.generate (320 * 12) (\k -> fromIntegral ((k * 5) `mod` 11 - 5) * 0.05 :: Double)
+      bias12 = VS.generate 12 (\k -> fromIntegral (k - 5) * 0.05 :: Double)
+  ref320 <- runTensorIO defaultCompileConfig emptyDimEnv gemmBiasRelu320 a320 b320 bias12
+  ilpC320 <- runTensorC bCfg ilpCpuCfg emptyDimEnv gemmBiasRelu320 a320 b320 bias12
+  assertVecApprox "Fused GEMM+bias+ReLU (nKcTiles>1 multi-K) native C parity" 1e-9 ref320 ilpC320
+
+  -- 6. PrecisionIEEE in BLIS routes to scalar non-SIMD path (no FMA intrinsics)
+  let ieeeILP = defaultCPUILPConfig {ilpPrecisionPolicy = PrecisionIEEE}
+      ieeeCfg = defaultCompileConfig {ccOptBackend = OptILP ieeeILP, ccPrecisionPolicy = PrecisionIEEE}
+      gemm8 ::
+        Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double) ->
+        Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double) ->
+        Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double)
+      gemm8 = matmul
+  ieeeCSrc <- showTensorFnC ieeeCfg emptyDimEnv "ieee_gemm8" gemm8
+  assertBool "PrecisionIEEE emits scalar generic contraction (no _mm256_fmadd)" (not ("_mm256_fmadd" `isInfixOf` ieeeCSrc))
+  let a8 = VS.generate 64 (\k -> fromIntegral (k + 1) * 0.1 :: Double)
+      b8 = VS.generate 64 (\k -> fromIntegral (64 - k) * 0.1 :: Double)
+  ref8 <- runTensorIO defaultCompileConfig emptyDimEnv gemm8 a8 b8
+  ieee8 <- runTensorC bCfg ieeeCfg emptyDimEnv gemm8 a8 b8
+  assertVecApprox "PrecisionIEEE BLIS native C parity" 1e-12 ref8 ieee8
+
+  -- 7. CUDA buildCUDAEnv pointer trimming on multi-cluster graph
+  let twoStage ::
+        Tab (IxFin 16) (Expr Double) ->
+        Tab (IxFin 16) (Expr Double) ->
+        Tab (IxFin 16) (Expr Double)
+      twoStage x y =
+        let s = letTab $ assocScanIx (Proxy @AddOp) x
+         in forIx (\i -> (s ! i) + (y ! i))
+      vx = VS.generate 16 (\i -> fromIntegral (i + 1) * 0.25 :: Double)
+      vy = VS.generate 16 (\i -> fromIntegral (16 - i) * 0.5 :: Double)
+  refTwo <- runTensorIO defaultCompileConfig emptyDimEnv twoStage vx vy
+  cuTwo <- runTensorCUDAIO ilpGpuCfg emptyDimEnv twoStage vx vy
+  assertVecApprox "CUDA trimmed buildCUDAEnv multi-cluster parity" 1e-10 refTwo cuTwo
+
+--------------------------------------------------------------------------------
+-- 10f. Tier 2 Pipeline Generalization & Co-Optimization Tests
+--------------------------------------------------------------------------------
+
+checkTier2PipelineUpgrades :: Assertion
+checkTier2PipelineUpgrades = do
+  bCfg <- getBuildCfg
+
+  -- 1. Algebraic identity / constant folding & dead-ELet elimination in canonicalizeForILP
+  let algFn :: Tab (IxFin 8) (Expr Double) -> Tab (IxFin 8) (Expr Double)
+      algFn x =
+        forIx $ \i ->
+          letExpr ((x ! i) * 99.0) $ \_dead ->
+            ((x ! i + 0.0) * 1.0 - 0.0) + (2.0 + 3.0)
+      rawAlg = canonicalizeForILP (buildTensorFn algFn)
+      vx8 = VS.generate 8 (\k -> fromIntegral (k + 1) * 0.5 :: Double)
+  refAlg <- runTensorIO defaultCompileConfig emptyDimEnv algFn vx8
+  ilpAlg <- runTensorC bCfg ilpCpuCfg emptyDimEnv algFn vx8
+  assertVecApprox "Algebraic folding & dead-ELet native C parity" 1e-12 refAlg ilpAlg
+  -- Dead ELet must be eliminated (no ELet node in canonicalized body)
+  let exprHasLet :: RawExpr b -> Bool
+      exprHasLet = \case
+        ELet {} -> True
+        EUnOp _ _ a -> exprHasLet a
+        EBinOp _ _ a b -> exprHasLet a || exprHasLet b
+        _ -> False
+      algHasLet = case rawAlg of
+        NFor _ _ _ b -> exprHasLet b
+        _ -> False
+  assertBool "canonicalizeForILP eliminates pure dead ELet bindings" (not algHasLet)
+
+  -- 2. General scalar LICM (exp hoisted out of EReduce) & NFor-level closed EReduce hoisting
+  let licmReduceFn ::
+        Tab (IxFin 8) (Expr Double) ->
+        Tab (IxFin 8) (Expr Double) ->
+        Tab (IxFin 8) (Expr Double)
+      licmReduceFn x y =
+        forIx $ \i -> sumIx @(IxFin 8) (\k -> exp (x ! i) * (y ! k))
+      cseLicm = cseRawNode (buildTensorFn licmReduceFn)
+      hasHoistedLet = case cseLicm of
+        NFor _ _ _ (ELet {}) -> True
+        _ -> False
+  assertBool "cseRawNode hoists loop-invariant exp(x!i) out of EReduce via ELet" hasHoistedLet
+  let vy8 = VS.generate 8 (\k -> fromIntegral (8 - k) * 0.25 :: Double)
+  refLicm <- runTensorIO defaultCompileConfig emptyDimEnv licmReduceFn vx8 vy8
+  ilpLicm <- runTensorC bCfg ilpCpuCfg emptyDimEnv licmReduceFn vx8 vy8
+  assertVecApprox "General scalar LICM native C parity" 1e-10 refLicm ilpLicm
+
+  let nforClosedRed :: Tab (IxFin 16) (Expr Double) -> Tab (IxFin 16) (Expr Double)
+      nforClosedRed x =
+        forIx $ \i -> (x ! i) / sumIx @(IxFin 16) (\k -> exp (x ! k))
+      planClosed = optimizeToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn nforClosedRed)
+  assertBool
+    ("NFor closed EReduce hoisted into separate scalar cluster (>=2 clusters), got " <> show (length (cpClusters planClosed)))
+    (length (cpClusters planClosed) >= 2)
+  let vx16 = VS.generate 16 (\k -> fromIntegral (k + 1) * 0.1 :: Double)
+  refClosed <- runTensorIO defaultCompileConfig emptyDimEnv nforClosedRed vx16
+  ilpClosed <- runTensorC bCfg ilpCpuCfg emptyDimEnv nforClosedRed vx16
+  assertVecApprox "NFor closed EReduce hoisting native C parity" 1e-10 refClosed ilpClosed
+
+  -- 3. Expanded recognizeContractions: Complex Double, scalar factor peeling + conj lifting, & chained merging
+  let cplxGemm ::
+        Tab (IxProd (IxFin 8) (IxFin 8)) (Expr (Complex Double)) ->
+        Tab (IxProd (IxFin 8) (IxFin 8)) (Expr (Complex Double)) ->
+        Tab (IxProd (IxFin 8) (IxFin 8)) (Expr (Complex Double))
+      cplxGemm a b =
+        forIx $ \(IxPair i j) ->
+          sumIx @(IxFin 8) (\k -> lit (2.0 :+ 0.0) * conjT (a ! IxPair i k) * (b ! IxPair k j))
+      planCplx = optimizeToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn cplxGemm)
+      hasCplxContract = any (\case ClusterContract {} -> True; _ -> False) (cpClusters planCplx)
+  assertBool "Complex Double scaled conj contraction recognized as ClusterContract" hasCplxContract
+  let cA = VS.generate 64 (\k -> fromIntegral ((k * 3) `mod` 7 - 3) * 0.25 :+ fromIntegral ((k * 5) `mod` 7 - 3) * 0.2 :: Complex Double)
+      cB = VS.generate 64 (\k -> fromIntegral ((k * 7) `mod` 9 - 4) * 0.2 :+ fromIntegral ((k * 2) `mod` 5 - 2) * 0.15 :: Complex Double)
+  refCplx <- runTensorIO defaultCompileConfig emptyDimEnv cplxGemm cA cB
+  ilpCplx <- runTensorC bCfg ilpCpuCfg emptyDimEnv cplxGemm cA cB
+  let cErr = VS.maximum (VS.zipWith (\u v -> magnitude (u - v)) refCplx ilpCplx)
+  assertBool ("Complex scaled conj contraction C parity err=" <> show cErr) (cErr < 1e-10)
+
+  -- 4. Chained (A @ B) @ C merging into single 3-operand NContract + planTopK co-opt + per-step Phase-3!
+  let chainABC ::
+        Tab (IxProd (IxFin 32) (IxFin 4)) (Expr Double) ->
+        Tab (IxProd (IxFin 4) (IxFin 64)) (Expr Double) ->
+        Tab (IxProd (IxFin 64) (IxFin 8)) (Expr Double) ->
+        Tab (IxProd (IxFin 32) (IxFin 8)) (Expr Double)
+      chainABC a b c =
+        let ab = letTab $ forIx @(IxProd (IxFin 32) (IxFin 64)) $ \(IxPair i j) ->
+              sumIx @(IxFin 4) (\k -> (a ! IxPair i k) * (b ! IxPair k j))
+         in forIx @(IxProd (IxFin 32) (IxFin 8)) $ \(IxPair i l) ->
+              sumIx @(IxFin 64) (\j -> (ab ! IxPair i j) * (c ! IxPair j l))
+      planBal = optimizeToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn chainABC)
+      planAgg = optimizeToClusterPlan aggressiveCPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn chainABC)
+      contractClusters = [cl | cl@(ClusterContract {}) <- cpClusters planBal]
+  assertEqual "Chained (A@B)@C merges into exactly 1 ClusterContract" 1 (length contractClusters)
+  case contractClusters of
+    [cl@(ClusterContract {ccSpec = sp})] -> do
+      assertEqual "Merged contraction has 3 operands" 3 (length (csOperands sp))
+      -- Optimal parenthesization A @ (B @ C) has ~4096 FLOPs vs (A @ B) @ C ~49152 FLOPs!
+      assertBool
+        ("Optimal merged tree flops < 10000 (chose A@(B@C)), got " <> show (isEstTotalFlops (cpStats planBal)))
+        (isEstTotalFlops (cpStats planBal) < 10000.0)
+      -- Per-step Phase-3 schedule must produce ClusterScheduleContract with 2 binary steps!
+      case IM.lookup (clusterId cl) (cpSchedules planBal) of
+        Just (ClusterScheduleContract stepScheds) ->
+          assertEqual "Multi-step ContractionTree receives 2 independent Phase-3 step schedules" 2 (length stepScheds)
+        other ->
+          assertFailure ("Expected ClusterScheduleContract with 2 steps, got " <> show other)
+    _ -> assertFailure "Expected 1 merged ClusterContract"
+  assertEqual "Aggressive tier (K=6) also merges (A@B)@C into 1 ClusterContract" 1 (length [() | ClusterContract {} <- cpClusters planAgg])
+  let vA = VS.generate (32 * 4) (\k -> fromIntegral ((k * 3) `mod` 11 - 5) * 0.1 :: Double)
+      vB = VS.generate (4 * 64) (\k -> fromIntegral ((k * 5) `mod` 13 - 6) * 0.1 :: Double)
+      vC = VS.generate (64 * 8) (\k -> fromIntegral ((k * 7) `mod` 9 - 4) * 0.1 :: Double)
+  refChain <- runTensorIO defaultCompileConfig emptyDimEnv chainABC vA vB vC
+  ilpChainC <- runTensorC bCfg ilpCpuCfg emptyDimEnv chainABC vA vB vC
+  ilpChainCU <- runTensorCUDAIO ilpGpuCfg emptyDimEnv chainABC vA vB vC
+  assertVecApprox "Merged 3-operand chainABC native C parity" 1e-10 refChain ilpChainC
+  assertVecApprox "Merged 3-operand chainABC CUDAIO parity" 1e-10 refChain ilpChainCU
+
+  -- 5. Exact evalLayoutDecodeE for LayoutDiagonal & LayoutPackedTriangular + expanded candidate layouts
+  let checkDecodeRoundTrip :: String -> [Int] -> TensorLayout -> Assertion
+      checkDecodeRoundTrip lbl dims lay =
+        let sz = layoutPhysicalSize dims lay
+         in mapM_
+              ( \pIdx ->
+                  let coords = map (fromIntegral . runIdentity) (evalLayoutDecodeE @Identity dims lay (Identity (fromIntegral pIdx)))
+                      -- Only check in-bounds decoded coords (banded diagonals have padding slots near corners)
+                      inBounds = length coords == length dims && and (zipWith (\c d -> c >= 0 && c < d) coords dims)
+                   in if inBounds
+                        then case evalLayoutAddr dims lay coords of
+                          AddrSlot pIdx' ->
+                            assertEqual (lbl <> " slot " <> show pIdx <> " coords=" <> show coords) pIdx pIdx'
+                          other ->
+                            assertFailure (lbl <> " slot " <> show pIdx <> " decoded to non-slot " <> show other)
+                        else pure ()
+              )
+              [0 .. sz - 1]
+  checkDecodeRoundTrip "bandedDiagonal(-1,2)" [6, 6] (bandedDiagonalLayout [0, 1] [] (-1) 2)
+  checkDecodeRoundTrip "unbandedDiagDiff" [5, 7] (diagonalLayout [0, 1] [] DiagDiff)
+  checkDecodeRoundTrip "antiDiag2D" [5, 6] (diagonalLayout [0, 1] [] DiagAntiSum)
+  checkDecodeRoundTrip "packedUpperStored" [6, 6] (packedUpperTriLayout [0, 1] [] DiagStored)
+  checkDecodeRoundTrip "packedLowerImplicitZero" [6, 6] (packedLowerTriLayout [0, 1] [] DiagImplicitZero)
+  checkDecodeRoundTrip "packed3DBatchedUnit" [2, 5, 5] (packedUpperTriLayout [1, 2] [0] DiagImplicitUnit)
+
+  -- Consumer-preferred axis permutations & LayoutTiled candidate generation
+  let prefCands =
+        candidateLayoutsForShapeWithPrefs
+          (HWProfileCPU defaultCPUProfile)
+          [16, 16, 16]
+          8
+          True
+          True
+          [0]
+          Nothing
+  assertBool
+    "candidateLayoutsForShapeWithPrefs places consumer-preferred axis 0 innermost"
+    (permutedLayout [1, 2, 0] `elem` prefCands)
+  assertBool
+    "candidateLayoutsForShapeWithPrefs proposes LayoutTiled for multi-axis tensor >= 4 KiB"
+    (any (\case LayoutTiled {} -> True; _ -> False) prefCands)
+
+  -- Structural layout auto-detection: banded diagonal + unit-diagonal triangular
+  let bandFn :: Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Double) -> Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Double)
+      bandFn m =
+        let bMat = letTab $ forIx @(IxProd (IxFin 16) (IxFin 16)) $ \(IxPair i j) ->
+              select
+                (abs (ixOrd i - ixOrd j) .<= 1)
+                (sumIx @(IxFin 16) (\(IxOrd kOrd) -> sin ((m ! IxPair i j) * 0.1 + castT kOrd * 0.25)))
+                0.0
+         in matmul bMat (transposeTab bMat)
+      planBand = optimizeToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn bandFn)
+      hasBandLay = any (\case LayoutDiagonal {} -> True; _ -> False) (Map.elems (cpLayouts planBand))
+  assertBool
+    ("Phase-1 auto-detects banded LayoutDiagonal on tridiagonal producer; layouts=" <> show (cpLayouts planBand))
+    hasBandLay
+  assertBool
+    ("banded diagonal scratch (" <> show (cpScratchBytes planBand) <> ") < dense 2048 B")
+    (cpScratchBytes planBand > 0 && cpScratchBytes planBand < 16 * 16 * 8)
+  let m16 = VS.generate 256 (\k -> fromIntegral ((k * 3) `mod` 11 - 5) * 0.1 :: Double)
+  refBand <- runTensorIO defaultCompileConfig emptyDimEnv bandFn m16
+  ilpBand <- runTensorC bCfg ilpCpuCfg emptyDimEnv bandFn m16
+  assertVecApprox "Auto-detected banded LayoutDiagonal native C parity" 1e-10 refBand ilpBand
+
+  let unitTriFn :: Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Double) -> Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Double)
+      unitTriFn m =
+        let uMat = letTab $ forIx @(IxProd (IxFin 16) (IxFin 16)) $ \(IxPair i j) ->
+              select
+                (ixOrd i .< ixOrd j)
+                (sumIx @(IxFin 16) (\(IxOrd kOrd) -> cos ((m ! IxPair i j) * 0.1 + castT kOrd * 0.25)))
+                (select (ixOrd i .== ixOrd j) 1.0 0.0)
+         in matmul uMat (transposeTab uMat)
+      planUnit = optimizeToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn unitTriFn)
+      hasUnitLay =
+        any
+          (\case LayoutPackedTriangular {lptDiagMode = DiagImplicitUnit} -> True; _ -> False)
+          (Map.elems (cpLayouts planUnit))
+  assertBool
+    ("Phase-1 auto-detects DiagImplicitUnit LayoutPackedTriangular; layouts=" <> show (cpLayouts planUnit))
+    hasUnitLay
+  assertBool
+    ("unit-diag triangular scratch (" <> show (cpScratchBytes planUnit) <> ") < dense 2048 B")
+    (cpScratchBytes planUnit > 0 && cpScratchBytes planUnit < 16 * 16 * 8)
+  refUnit <- runTensorIO defaultCompileConfig emptyDimEnv unitTriFn m16
+  ilpUnit <- runTensorC bCfg ilpCpuCfg emptyDimEnv unitTriFn m16
+  assertVecApprox "Auto-detected DiagImplicitUnit native C parity" 1e-10 refUnit ilpUnit
+
+--------------------------------------------------------------------------------
+-- 10g. Tier 3 General Kernel Synthesis & Codegen Upgrades
+--------------------------------------------------------------------------------
+
+checkTier3KernelSynthesis :: Assertion
+checkTier3KernelSynthesis = do
+  bCfg <- getBuildCfg
+  let approxVecF :: Float -> VS.Vector Float -> VS.Vector Float -> Bool
+      approxVecF tol a b =
+        VS.length a == VS.length b
+          && VS.and (VS.zipWith (\x y -> abs (x - y) <= tol + tol * max (abs x) (abs y)) a b)
+      assertVecApproxF :: String -> Float -> VS.Vector Float -> VS.Vector Float -> Assertion
+      assertVecApproxF msg tol expected actual =
+        assertBool
+          (msg <> ": expected " <> show (VS.toList expected) <> ", got " <> show (VS.toList actual))
+          (approxVecF tol expected actual)
+      hasCpuSimd :: String -> Bool
+      hasCpuSimd s = "_mm256_" `isInfixOf` s || "_mm512_" `isInfixOf` s || "_mm_" `isInfixOf` s
+
+  -- 1. Pointwise ClusterFor SIMD (CPU AVX/SLEEF & CUDA float4/double2) + 4-way parity
+  let pwFloat :: Tab (IxFin 32) (Expr Float) -> Tab (IxFin 32) (Expr Float) -> Tab (IxFin 32) (Expr Float)
+      pwFloat x y = forIx $ \i ->
+        let v = exp ((x ! i) * 0.25) + sin (y ! i) * 2.0 - 0.5
+         in select (v .> 0.0) v 0.0
+      pwDouble :: Tab (IxFin 32) (Expr Double) -> Tab (IxFin 32) (Expr Double) -> Tab (IxFin 32) (Expr Double)
+      pwDouble x y = forIx $ \i -> exp ((x ! i) * 0.25) + cos (y ! i) * 2.0
+      vx32f = VS.generate 32 (\k -> fromIntegral (k - 16) * 0.1 :: Float)
+      vy32f = VS.generate 32 (\k -> fromIntegral (16 - k) * 0.1 :: Float)
+      vx32d = VS.generate 32 (\k -> fromIntegral (k - 16) * 0.1 :: Double)
+      vy32d = VS.generate 32 (\k -> fromIntegral (16 - k) * 0.1 :: Double)
+  pwCSrc <- showTensorFnC ilpCpuCfg emptyDimEnv "pw_float" pwFloat
+  assertBool "ClusterFor Float emits CPU SIMD intrinsics" (hasCpuSimd pwCSrc)
+  assertBool "ClusterFor Float emits SLEEF transcendental vector calls" ("Sleef_" `isInfixOf` pwCSrc)
+  let pwCudaSrcs = unlines (showTensorFnCUDA ilpGpuCfg emptyDimEnv pwFloat)
+      pwCudaDSrcs = unlines (showTensorFnCUDA ilpGpuCfg emptyDimEnv pwDouble)
+  assertBool "ClusterFor Float emits CUDA float4 vectorization" ("float4" `isInfixOf` pwCudaSrcs)
+  assertBool "ClusterFor Double emits CUDA double2 vectorization" ("double2" `isInfixOf` pwCudaDSrcs)
+  refPwF <- runTensorIO defaultCompileConfig emptyDimEnv pwFloat vx32f vy32f
+  cPwF <- runTensorC bCfg ilpCpuCfg emptyDimEnv pwFloat vx32f vy32f
+  cuPwF <- runTensorCUDAIO ilpGpuCfg emptyDimEnv pwFloat vx32f vy32f
+  (eDfPwF, _) <- runTensorCUDADejaFu ilpGpuCfg emptyDimEnv pwFloat vx32f vy32f
+  assertVecApproxF "ClusterFor Float SIMD native C parity" 1e-5 refPwF cPwF
+  assertVecApproxF "ClusterFor Float SIMD CUDAIO parity" 1e-5 refPwF cuPwF
+  case eDfPwF of
+    Left cond -> assertFailure ("ClusterFor Float CUDADejaFu failed: " <> show cond)
+    Right dfPwF -> assertVecApproxF "ClusterFor Float SIMD CUDADejaFu parity" 1e-5 refPwF dfPwF
+  refPwD <- runTensorIO defaultCompileConfig emptyDimEnv pwDouble vx32d vy32d
+  cPwD <- runTensorC bCfg ilpCpuCfg emptyDimEnv pwDouble vx32d vy32d
+  cuPwD <- runTensorCUDAIO ilpGpuCfg emptyDimEnv pwDouble vx32d vy32d
+  assertVecApprox "ClusterFor Double SIMD native C parity" 1e-10 refPwD cPwD
+  assertVecApprox "ClusterFor Double SIMD CUDAIO parity" 1e-10 refPwD cuPwD
+
+  -- 2. N-D Batched Transpose Tiling (3D [4, 16, 24] -> [4, 24, 16] with fused scaling epilogue)
+  let batchTrans ::
+        Tab (IxProd (IxFin 4) (IxProd (IxFin 16) (IxFin 24))) (Expr Double) ->
+        Tab (IxProd (IxFin 4) (IxProd (IxFin 24) (IxFin 16))) (Expr Double)
+      batchTrans x =
+        forIx $ \(IxPair b (IxPair j i)) -> (x ! IxPair b (IxPair i j)) * 1.5 + 0.25
+      vBt = VS.generate (4 * 16 * 24) (\k -> fromIntegral ((k * 7) `mod` 31 - 15) * 0.1 :: Double)
+      btGpuCfg = ilpGpuCfg {cudaBlockSize = 64}
+      btCudaSrc = unlines (showTensorFnCUDA btGpuCfg emptyDimEnv batchTrans)
+  assertBool "3D batched transpose emits CUDA __shared__ tiled transpose" ("__shared__" `isInfixOf` btCudaSrc && "__syncthreads()" `isInfixOf` btCudaSrc)
+  refBt <- runTensorIO defaultCompileConfig emptyDimEnv batchTrans vBt
+  cBt <- runTensorC bCfg ilpCpuCfg emptyDimEnv batchTrans vBt
+  cuBt <- runTensorCUDAIO btGpuCfg emptyDimEnv batchTrans vBt
+  assertVecApprox "3D batched tiled transpose native C parity" 1e-12 refBt cBt
+  assertVecApprox "3D batched tiled transpose CUDAIO parity" 1e-12 refBt cuBt
+
+  -- 3. 1D Stencil Halo Tiling (window1DTab Conv1D, outN = 32)
+  let conv1dHalo :: Tab (IxFin 32) (Expr Double) -> Tab (IxFin 32) (Expr Double)
+      conv1dHalo x =
+        let win = window1DTab @(IxFin 32) @(IxFin 3) @(IxFin 32) 1 1 1 x
+         in forIx $ \o ->
+              0.25 * (win ! IxPair o (IxOrd 0))
+                + 0.5 * (win ! IxPair o (IxOrd 1))
+                + 0.25 * (win ! IxPair o (IxOrd 2))
+      haloGpuCfg = ilpGpuCfg {cudaBlockSize = 32}
+      haloCudaSrc = unlines (showTensorFnCUDA haloGpuCfg emptyDimEnv conv1dHalo)
+  assertBool "1D stencil emits CUDA __shared__ halo staging" ("__shared__" `isInfixOf` haloCudaSrc)
+  refHalo <- runTensorIO defaultCompileConfig emptyDimEnv conv1dHalo vx32d
+  cHalo <- runTensorC bCfg ilpCpuCfg emptyDimEnv conv1dHalo vx32d
+  cuHalo <- runTensorCUDAIO haloGpuCfg emptyDimEnv conv1dHalo vx32d
+  (eDfHalo, _) <- runTensorCUDADejaFu haloGpuCfg emptyDimEnv conv1dHalo vx32d
+  assertVecApprox "1D stencil halo tiling native C parity" 1e-12 refHalo cHalo
+  assertVecApprox "1D stencil halo tiling CUDAIO parity" 1e-12 refHalo cuHalo
+  case eDfHalo of
+    Left cond -> assertFailure ("1D stencil CUDADejaFu failed: " <> show cond)
+    Right dfHalo -> assertVecApprox "1D stencil halo tiling CUDADejaFu parity" 1e-12 refHalo dfHalo
+
+  -- 4. CPU BLIS Tropical Semirings SIMD, Complex L1/L2 SIMD, & Affine LayoutStrided Fast Path
+  let tropMax16 ::
+        Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Double) ->
+        Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Double) ->
+        Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Double)
+      tropMax16 a b = contractWith @TropicalMaxSR $ \i j -> sumOver $ \k -> ind a i k .* ind b k j
+      tropMin16 ::
+        Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Float) ->
+        Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Float) ->
+        Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Float)
+      tropMin16 a b = contractWith @TropicalMinSR $ \i j -> sumOver $ \k -> ind a i k .* ind b k j
+      m16a = VS.generate 256 (\k -> fromIntegral ((k * 7) `mod` 19 - 9) * 0.25 :: Double)
+      m16b = VS.generate 256 (\k -> fromIntegral ((k * 5) `mod` 17 - 8) * 0.25 :: Double)
+      m16af = VS.generate 256 (\k -> fromIntegral ((k * 7) `mod` 19 - 9) * 0.25 :: Float)
+      m16bf = VS.generate 256 (\k -> fromIntegral ((k * 5) `mod` 17 - 8) * 0.25 :: Float)
+  tropMaxCSrc <- showTensorFnC ilpCpuCfg emptyDimEnv "trop_max_16" tropMax16
+  assertBool "TropicalMaxSR Double BLIS emits SIMD max intrinsics" ("_mm256_max_pd" `isInfixOf` tropMaxCSrc || "_mm512_max_pd" `isInfixOf` tropMaxCSrc)
+  refTMax <- runTensorIO defaultCompileConfig emptyDimEnv tropMax16 m16a m16b
+  cTMax <- runTensorC bCfg ilpCpuCfg emptyDimEnv tropMax16 m16a m16b
+  cuTMax <- runTensorCUDAIO ilpGpuCfg emptyDimEnv tropMax16 m16a m16b
+  assertVecApprox "TropicalMaxSR Double SIMD BLIS C parity" 1e-12 refTMax cTMax
+  assertVecApprox "TropicalMaxSR Double CUDAIO parity" 1e-12 refTMax cuTMax
+  refTMin <- runTensorIO defaultCompileConfig emptyDimEnv tropMin16 m16af m16bf
+  cTMin <- runTensorC bCfg ilpCpuCfg emptyDimEnv tropMin16 m16af m16bf
+  assertVecApproxF "TropicalMinSR Float SIMD BLIS C parity" 1e-5 refTMin cTMin
+
+  -- Complex L1/L2 SIMD: dot, gemv, gevm
+  let cDot64 :: Tab (IxFin 64) (Expr (Complex Double)) -> Tab (IxFin 64) (Expr (Complex Double)) -> Tab (IxFin 1) (Expr (Complex Double))
+      cDot64 x y = forIx (\_ -> dot x y)
+      cGemv16 :: Tab (IxProd (IxFin 16) (IxFin 16)) (Expr (Complex Double)) -> Tab (IxFin 16) (Expr (Complex Double)) -> Tab (IxFin 16) (Expr (Complex Double))
+      cGemv16 = matvec
+      cGevm16 :: Tab (IxFin 16) (Expr (Complex Double)) -> Tab (IxProd (IxFin 16) (IxFin 16)) (Expr (Complex Double)) -> Tab (IxFin 16) (Expr (Complex Double))
+      cGevm16 = vecmat
+      cv64a = VS.generate 64 (\k -> fromIntegral (k `mod` 7 - 3) * 0.25 :+ fromIntegral ((k * 3) `mod` 5 - 2) * 0.2 :: Complex Double)
+      cv64b = VS.generate 64 (\k -> fromIntegral ((k * 5) `mod` 9 - 4) * 0.2 :+ fromIntegral (k `mod` 6 - 3) * 0.15 :: Complex Double)
+      cm16 = VS.generate 256 (\k -> fromIntegral ((k * 3) `mod` 11 - 5) * 0.15 :+ fromIntegral ((k * 7) `mod` 7 - 3) * 0.1 :: Complex Double)
+      cv16 = VS.generate 16 (\k -> fromIntegral (k - 7) * 0.2 :+ fromIntegral (8 - k) * 0.1 :: Complex Double)
+      assertCplxApprox msg tol ex ac =
+        let err = VS.maximum (VS.zipWith (\u v -> magnitude (u - v)) ex ac)
+         in assertBool (msg <> " err=" <> show err) (err <= tol)
+  refCDot <- runTensorIO defaultCompileConfig emptyDimEnv cDot64 cv64a cv64b
+  cCDot <- runTensorC bCfg ilpCpuCfg emptyDimEnv cDot64 cv64a cv64b
+  assertCplxApprox "Complex SIMD dot native C parity" 1e-10 refCDot cCDot
+  refCGemv <- runTensorIO defaultCompileConfig emptyDimEnv cGemv16 cm16 cv16
+  cCGemv <- runTensorC bCfg ilpCpuCfg emptyDimEnv cGemv16 cm16 cv16
+  assertCplxApprox "Complex SIMD gemv native C parity" 1e-10 refCGemv cCGemv
+  refCGevm <- runTensorIO defaultCompileConfig emptyDimEnv cGevm16 cv16 cm16
+  cCGevm <- runTensorC bCfg ilpCpuCfg emptyDimEnv cGevm16 cv16 cm16
+  assertCplxApprox "Complex SIMD gevm native C parity" 1e-10 refCGevm cCGevm
+
+  -- 5. Triangular Tile-Skipping (CPU BLIS & CUDA GEMM with Upper/Lower triangular outputs)
+  let upperGram :: Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Double) -> Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Double)
+      upperGram a =
+        let g = matmul a (transposeTab a)
+         in forIx $ \(IxPair i j) -> select (ixOrd i .<= ixOrd j) (g ! IxPair i j) 0.0
+      lowerGram :: Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Double) -> Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Double)
+      lowerGram a =
+        let g = matmul a (transposeTab a)
+         in forIx $ \(IxPair i j) -> select (ixOrd i .>= ixOrd j) (g ! IxPair i j) 0.0
+  refUpG <- runTensorIO defaultCompileConfig emptyDimEnv upperGram m16a
+  cUpG <- runTensorC bCfg ilpCpuCfg emptyDimEnv upperGram m16a
+  cuUpG <- runTensorCUDAIO ilpGpuCfg emptyDimEnv upperGram m16a
+  assertVecApprox "Upper triangular Gram CPU C parity" 1e-10 refUpG cUpG
+  assertVecApprox "Upper triangular Gram CUDAIO parity" 1e-10 refUpG cuUpG
+  refLoG <- runTensorIO defaultCompileConfig emptyDimEnv lowerGram m16a
+  cLoG <- runTensorC bCfg ilpCpuCfg emptyDimEnv lowerGram m16a
+  cuLoG <- runTensorCUDAIO ilpGpuCfg emptyDimEnv lowerGram m16a
+  assertVecApprox "Lower triangular Gram CPU C parity" 1e-10 refLoG cLoG
+  assertVecApprox "Lower triangular Gram CUDAIO parity" 1e-10 refLoG cuLoG
+
+  -- 6. CUDA Multi-Warp WMMA, 4D Attention Multi-Axis GEMM, & Generalized Split-K (Double + Fused Epilogue)
+  let gemm32f ::
+        Tab (IxProd (IxFin 32) (IxFin 16)) (Expr Float) ->
+        Tab (IxProd (IxFin 16) (IxFin 32)) (Expr Float) ->
+        Tab (IxProd (IxFin 32) (IxFin 32)) (Expr Float)
+      gemm32f = matmul
+      wmmaSched =
+        defaultGPUMicroSchedule
+          { gmsUseWMMA = Just (WMMAShape 16 16 8 "tf32"),
+            gmsBlockDims = (32, 4, 1),
+            gmsKTile = 16
+          }
+      wmmaGpuCfg =
+        ilpGpuCfg
+          { cudaBlockSize = 128,
+            cudaEnableWMMA = True,
+            cudaPrecisionPolicy = PrecisionAllowTF32,
+            cudaScheduleOverride = Just (ClusterScheduleGPU wmmaSched)
+          }
+      wmmaSrc = unlines (showTensorFnCUDA wmmaGpuCfg emptyDimEnv gemm32f)
+  assertBool "Multi-warp TF32 WMMA emits wmma::fill_fragment" ("wmma::fill_fragment" `isInfixOf` wmmaSrc)
+  assertBool "Multi-warp TF32 WMMA emits wmma::mma_sync" ("wmma::mma_sync" `isInfixOf` wmmaSrc)
+  assertBool "Multi-warp TF32 WMMA emits register-persistent accumulator _janus_wmma_c_0" ("_janus_wmma_c_0" `isInfixOf` wmmaSrc)
+  let m32x16f = VS.generate (32 * 16) (\k -> fromIntegral ((k * 3) `mod` 11 - 5) * 0.1 :: Float)
+      m16x32f = VS.generate (16 * 32) (\k -> fromIntegral ((k * 5) `mod` 13 - 6) * 0.1 :: Float)
+  refWmma <- runTensorIO defaultCompileConfig emptyDimEnv gemm32f m32x16f m16x32f
+  cuWmma <- runTensorCUDAIO wmmaGpuCfg emptyDimEnv gemm32f m32x16f m16x32f
+  assertVecApproxF "Multi-warp TF32 WMMA CUDAIO parity" 2e-3 refWmma cuWmma
+
+  -- 4D attention batched GEMM [2, 2, 16, 16] x [2, 2, 16, 16] -> [2, 2, 16, 16]
+  let attn4D ::
+        Tab (IxProd (IxFin 2) (IxProd (IxFin 2) (IxProd (IxFin 16) (IxFin 16)))) (Expr Float) ->
+        Tab (IxProd (IxFin 2) (IxProd (IxFin 2) (IxProd (IxFin 16) (IxFin 16)))) (Expr Float) ->
+        Tab (IxProd (IxFin 2) (IxProd (IxFin 2) (IxProd (IxFin 16) (IxFin 16)))) (Expr Float)
+      attn4D q kMat =
+        forIx $ \(IxPair b (IxPair h (IxPair i j))) ->
+          sumIx @(IxFin 16) (\d -> (q ! IxPair b (IxPair h (IxPair i d))) * (kMat ! IxPair b (IxPair h (IxPair d j))))
+      vQ4 = VS.generate (2 * 2 * 16 * 16) (\k -> fromIntegral ((k * 7) `mod` 13 - 6) * 0.1 :: Float)
+      vK4 = VS.generate (2 * 2 * 16 * 16) (\k -> fromIntegral ((k * 5) `mod` 11 - 5) * 0.1 :: Float)
+  refAttn4 <- runTensorIO defaultCompileConfig emptyDimEnv attn4D vQ4 vK4
+  cAttn4 <- runTensorC bCfg ilpCpuCfg emptyDimEnv attn4D vQ4 vK4
+  cuAttn4 <- runTensorCUDAIO ilpGpuCfg emptyDimEnv attn4D vQ4 vK4
+  assertVecApproxF "4D attention batched GEMM native C parity" 1e-4 refAttn4 cAttn4
+  assertVecApproxF "4D attention batched GEMM CUDAIO parity" 1e-4 refAttn4 cuAttn4
+
+  -- Generalized Split-K: Double direct + Float fused-epilogue (ReLU)
+  let gemm16x32d ::
+        Tab (IxProd (IxFin 16) (IxFin 32)) (Expr Double) ->
+        Tab (IxProd (IxFin 32) (IxFin 16)) (Expr Double) ->
+        Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Double)
+      gemm16x32d = matmul
+      gemmRelu16x32f ::
+        Tab (IxProd (IxFin 16) (IxFin 32)) (Expr Float) ->
+        Tab (IxProd (IxFin 32) (IxFin 16)) (Expr Float) ->
+        Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Float)
+      gemmRelu16x32f a b =
+        let c = matmul a b
+         in forIx $ \ij -> let v = c ! ij in select (v .> 0.0) v 0.0
+      skSched =
+        defaultGPUMicroSchedule
+          { gmsBlockDims = (8, 4, 1),
+            gmsThreadTile = [2, 2],
+            gmsKTile = 8,
+            gmsSplitK = 2
+          }
+      skGpuCfg =
+        ilpGpuCfg
+          { cudaBlockSize = 32,
+            cudaScheduleOverride = Just (ClusterScheduleGPU skSched)
+          }
+      m16x32d = VS.generate (16 * 32) (\k -> fromIntegral ((k * 7) `mod` 13 - 6) * 0.1 :: Double)
+      m32x16d = VS.generate (32 * 16) (\k -> fromIntegral ((k * 5) `mod` 11 - 5) * 0.1 :: Double)
+  refSkD <- runTensorIO defaultCompileConfig emptyDimEnv gemm16x32d m16x32d m32x16d
+  cuSkD <- runTensorCUDAIO skGpuCfg emptyDimEnv gemm16x32d m16x32d m32x16d
+  assertVecApprox "Double Split-K (splitK=2) CUDAIO parity" 1e-10 refSkD cuSkD
+  refSkEpi <- runTensorIO defaultCompileConfig emptyDimEnv gemmRelu16x32f m16x32f m32x16f
+  cuSkEpi <- runTensorCUDAIO skGpuCfg emptyDimEnv gemmRelu16x32f m16x32f m32x16f
+  assertVecApproxF "Fused-epilogue Float Split-K (splitK=2) CUDAIO parity" 1e-4 refSkEpi cuSkEpi
+
+  -- 7. Unified Parallel Reductions (CPU SIMD + CUDA __shfl_down_sync), Work-Efficient Scans (__shfl_up_sync), & Serial RunAccum
+  let rowMaxSum ::
+        Tab (IxProd (IxFin 8) (IxFin 32)) (Expr Float) ->
+        Tab (IxFin 8) (Expr Float)
+      rowMaxSum x =
+        let m = letTab $ forIx $ \i -> reduceIx (Proxy @MaxOp) (\j -> x ! IxPair i j)
+         in forIx $ \i -> sumIx @(IxFin 32) (\j -> exp ((x ! IxPair i j) - (m ! i)))
+      scalarSum64 :: Tab (IxFin 64) (Expr Double) -> Tab (IxFin 1) (Expr Double)
+      scalarSum64 x = forIx (\_ -> sumIx @(IxFin 64) (\i -> (x ! i) * (x ! i)))
+      redGpuCfg = ilpGpuCfg {cudaBlockSize = 64}
+      redCudaSrc = unlines (showTensorFnCUDA redGpuCfg emptyDimEnv scalarSum64)
+      rowCudaSrc = unlines (showTensorFnCUDA redGpuCfg emptyDimEnv rowMaxSum)
+  assertBool "CUDA scalar EReduce emits __shfl_down_sync" ("__shfl_down_sync" `isInfixOf` redCudaSrc)
+  assertBool "CUDA row EReduce emits __shfl_down_sync" ("__shfl_down_sync" `isInfixOf` rowCudaSrc)
+  redCSrc <- showTensorFnC ilpCpuCfg emptyDimEnv "scalar_sum64" scalarSum64
+  assertBool "CPU EReduce emits SIMD intrinsics" (hasCpuSimd redCSrc)
+  let v8x32f = VS.generate (8 * 32) (\k -> fromIntegral ((k * 7) `mod` 19 - 9) * 0.1 :: Float)
+      v64d = VS.generate 64 (\k -> fromIntegral (k - 32) * 0.05 :: Double)
+  refRow <- runTensorIO defaultCompileConfig emptyDimEnv rowMaxSum v8x32f
+  cRow <- runTensorC bCfg ilpCpuCfg emptyDimEnv rowMaxSum v8x32f
+  cuRow <- runTensorCUDAIO redGpuCfg emptyDimEnv rowMaxSum v8x32f
+  assertVecApproxF "Row EReduce native C parity" 1e-4 refRow cRow
+  assertVecApproxF "Row EReduce CUDAIO parity" 1e-4 refRow cuRow
+  refRed <- runTensorIO defaultCompileConfig emptyDimEnv scalarSum64 v64d
+  cRed <- runTensorC bCfg ilpCpuCfg emptyDimEnv scalarSum64 v64d
+  cuRed <- runTensorCUDAIO redGpuCfg emptyDimEnv scalarSum64 v64d
+  assertVecApprox "Scalar EReduce CPU SIMD C parity" 1e-10 refRed cRed
+  assertVecApprox "Scalar EReduce CUDA warp-shuffle parity" 1e-10 refRed cuRed
+
+  -- Work-efficient AssocScan (CPU 2-pass zero-wAcc & CUDA __shfl_up_sync)
+  let scan64 :: Tab (IxFin 64) (Expr Double) -> Tab (IxFin 64) (Expr Double)
+      scan64 x = assocScanIx (Proxy @AddOp) (forIx (\i -> (x ! i) * 2.0 + 1.0))
+      scanGpuCfg = ilpGpuCfg {cudaBlockSize = 64}
+      scanCudaSrc = unlines (showTensorFnCUDA scanGpuCfg emptyDimEnv scan64)
+  assertBool "CUDA ClusterAssocScan emits warp-shuffle __shfl_up_sync" ("__shfl_up_sync" `isInfixOf` scanCudaSrc)
+  refSc <- runTensorIO defaultCompileConfig emptyDimEnv scan64 v64d
+  cSc <- runTensorC bCfg ilpCpuCfg emptyDimEnv scan64 v64d
+  cuSc <- runTensorCUDAIO scanGpuCfg emptyDimEnv scan64 v64d
+  (eDfSc, _) <- runTensorCUDADejaFu scanGpuCfg emptyDimEnv scan64 v64d
+  assertVecApprox "2-pass zero-wAcc AssocScan native C parity" 1e-10 refSc cSc
+  assertVecApprox "Warp-shuffle AssocScan CUDAIO parity" 1e-10 refSc cuSc
+  case eDfSc of
+    Left cond -> assertFailure ("Warp-shuffle AssocScan CUDADejaFu failed: " <> show cond)
+    Right dfSc -> assertVecApprox "Warp-shuffle AssocScan CUDADejaFu parity" 1e-10 refSc dfSc
+
+  -- Serial ClusterRunAccum (non-atomic direct load-combine-store when serial)
+  let histAccum :: Tab (IxFin 16) (Expr Double) -> Tab (IxFin 4) (Expr Double)
+      histAccum x = runAccum (Proxy @AddOp) $ \acc ->
+        parForAccum @(IxFin 16) $ \i@(IxOrd iOrd) ->
+          accumWrite acc (IxOrd (remT iOrd 4)) (x ! i)
+      serIlpCfg = ilpCpuCfg {ccUseParallel = False}
+  serAccCSrc <- showTensorFnC serIlpCfg emptyDimEnv "serial_accum" histAccum
+  assertBool "Serial ClusterRunAccum emits zero __atomic_ intrinsics" (not ("__atomic_" `isInfixOf` serAccCSrc))
+  let v16d = VS.generate 16 (\k -> fromIntegral (k + 1) * 0.5 :: Double)
+  refAcc <- runTensorIO defaultCompileConfig emptyDimEnv histAccum v16d
+  cAcc <- runTensorC bCfg serIlpCfg emptyDimEnv histAccum v16d
+  cuAcc <- runTensorCUDAIO ilpGpuCfg emptyDimEnv histAccum v16d
+  assertVecApprox "Serial ClusterRunAccum native C parity" 1e-12 refAcc cAcc
+  assertVecApprox "ClusterRunAccum CUDAIO parity" 1e-12 refAcc cuAcc
+
+--------------------------------------------------------------------------------
+-- 10b. Tier 4: Structured LAPACK in High-Level IR & Upgraded TensorST
+--------------------------------------------------------------------------------
+
+checkTier4StructuredLinalgAndST :: Assertion
+checkTier4StructuredLinalgAndST = do
+  bCfg <- getBuildCfg
+  let hasCpuSimd src =
+        any (`isInfixOf` src) ["_mm256_", "_mm512_", "_mm_add_pd", "_mm_mul_pd", "_mm_fmadd_", "_mm_loadu_", "vaddpd", "vfmadd"]
+
+  -- 1. Phase-3 hardware-calibrated block sizing (CPU L1d & GPU shared memory)
+  let nbCpuF32 = solvePhase3LinalgBlockSize (HWProfileCPU defaultCPUProfile) 256 4
+      nbCpuF64 = solvePhase3LinalgBlockSize (HWProfileCPU defaultCPUProfile) 256 8
+      nbCpuC64 = solvePhase3LinalgBlockSize (HWProfileCPU defaultCPUProfile) 256 16
+      nbGpuF32 = solvePhase3LinalgBlockSize (HWProfileGPU a100Profile) 256 4
+      nbGpuC64 = solvePhase3LinalgBlockSize (HWProfileGPU a100Profile) 256 16
+  assertBool ("CPU f32 nb in [16,64]: " <> show nbCpuF32) (nbCpuF32 >= 16 && nbCpuF32 <= 64)
+  assertBool ("CPU f64 nb in [16,64]: " <> show nbCpuF64) (nbCpuF64 >= 16 && nbCpuF64 <= 64)
+  assertBool ("CPU c64 nb <= CPU f32 nb: " <> show (nbCpuC64, nbCpuF32)) (nbCpuC64 >= 16 && nbCpuC64 <= nbCpuF32)
+  assertBool ("GPU c64 nb <= GPU f32 nb: " <> show (nbGpuC64, nbGpuF32)) (nbGpuC64 >= 16 && nbGpuC64 <= nbGpuF32)
+
+  -- 2. Merkle CSE sharing of cholesky across logdetSPD + invQuadForm AND zero NKernelPrim clusters
+  let jointLogLik ::
+        Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double) ->
+        Tab (IxFin 8) (Expr Double) ->
+        Tab IxUnit (Expr Double)
+      jointLogLik a x =
+        forIx @IxUnit (\_ -> logdetSPD a + invQuadForm a x)
+      planJoint = optimizeToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn jointLogLik)
+      nKernelPrims = length [() | ClusterKernelPrim {} <- cpClusters planJoint]
+      nRunSTs = length [() | ClusterRunST {} <- cpClusters planJoint]
+  assertEqual "logdetSPD + invQuadForm emits 0 ClusterKernelPrim barriers" 0 nKernelPrims
+  -- 1 shared cholesky + 1 trsm (for invQuadForm) = 2 ClusterRunSTs (NOT 3!)
+  assertEqual "logdetSPD + invQuadForm shares ONE cholesky via Merkle CSE" 2 nRunSTs
+
+  let mkSPD8 :: VS.Vector Double
+      mkSPD8 = VS.generate 64 $ \k ->
+        let i = k `div` 8
+            j = k `mod` 8
+         in if i == j then 10.0 + fromIntegral i * 0.5 else 0.15 * cos (fromIntegral (i + j + 1))
+      x8 = VS.generate 8 (\i -> sin (fromIntegral (i + 1) * 0.4) + 0.3 :: Double)
+  refJL <- runTensorIO defaultCompileConfig emptyDimEnv jointLogLik mkSPD8 x8
+  cJL <- runTensorC bCfg ilpCpuCfg emptyDimEnv jointLogLik mkSPD8 x8
+  cuJL <- runTensorCUDAIO ilpGpuCfg emptyDimEnv jointLogLik mkSPD8 x8
+  assertVecApprox "Shared-Cholesky logdet+invQuadForm C parity" 1e-10 refJL cJL
+  assertVecApprox "Shared-Cholesky logdet+invQuadForm CUDAIO parity" 1e-10 refJL cuJL
+
+  -- 3. Upgraded TensorST: STParFor + STReduce + STContractUpdate (GEMM & SYRK) + runTensorST2
+  let stBenchFn ::
+        Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double) ->
+        Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double) ->
+        Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double)
+      stBenchFn a b =
+        let (outC, outScale) = runTensorST2 $ do
+              aM <- newMTab (forIx (\ij -> (a ! ij) * 1.5))
+              bM <- newMTab b
+              cM <- newMTab (forIx @(IxProd (IxFin 8) (IxFin 8)) (\_ -> 0.5 :: Expr Double))
+              sM <- newMTab (forIx @(IxFin 8) (\_ -> 0.0 :: Expr Double))
+              -- Full BLIS GEMM update: C += A * B^T
+              let sA = mtabSlice2D aM 0 0 8 8 8 STOpNoTrans
+                  sBT = mtabSlice2D bM 0 0 8 8 8 STOpTrans
+                  sC = mtabSlice2D cM 0 0 8 8 8 STOpNoTrans
+              contractUpdateST (Proxy @StandardSR) STAddAssign sA sBT sC STTriNone
+              -- Lower-triangular BLIS SYRK update: C_lower -= A * A^T
+              let sAT = mtabSlice2D aM 0 0 8 8 8 STOpTrans
+              contractUpdateST (Proxy @StandardSR) STSubAssign sA sAT sC STTriLower
+              -- Parallel reduction into TRef + parForST_ scaling
+              rSum <- newTRef (0.0 :: Expr Double)
+              reduceST (Proxy @AddOp) rSum (\(i :: IxExpr (IxFin 8)) -> liveMTab cM ! IxPair i i)
+              trVal <- readTRef rSum
+              parForST_ @(IxFin 8) $ \i ->
+                writeMTab sM i (trVal * 0.01 + (liveMTab cM ! IxPair i i))
+              pure (cM, sM)
+         in forIx @(IxProd (IxFin 8) (IxFin 8)) $ \ij@(IxPair i _) ->
+              (outC ! ij) + (outScale ! i)
+      planST2 = optimizeToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn stBenchFn)
+  assertBool "runTensorST2 emits ClusterRunSTMulti with fused virtual init" $
+    any (\case ClusterRunSTMulti {crsmInlinedInits = m} -> not (IM.null m); _ -> False) (cpClusters planST2)
+  stCSrc <- showTensorFnC ilpCpuCfg emptyDimEnv "tier4_st_contract" stBenchFn
+  assertBool "CPU STContractUpdate emits BLIS SIMD intrinsics" (hasCpuSimd stCSrc)
+  let stCudaSrc = unlines (showTensorFnCUDA ilpGpuCfg emptyDimEnv stBenchFn)
+  assertBool "CUDA parallel TensorST emits __syncthreads" ("__syncthreads" `isInfixOf` stCudaSrc)
+  let a8 = VS.generate 64 (\k -> sin (fromIntegral (k + 1) * 0.37) * 0.6 :: Double)
+      b8 = VS.generate 64 (\k -> cos (fromIntegral (k + 1) * 0.51) * 0.5 :: Double)
+  refST <- runTensorIO defaultCompileConfig emptyDimEnv stBenchFn a8 b8
+  cST <- runTensorC bCfg ilpCpuCfg emptyDimEnv stBenchFn a8 b8
+  cuST <- runTensorCUDAIO ilpGpuCfg emptyDimEnv stBenchFn a8 b8
+  (eDfST, _) <- runTensorCUDADejaFu ilpGpuCfg emptyDimEnv stBenchFn a8 b8
+  assertVecApprox "Tier 4 TensorST (parFor/reduce/GEMM/SYRK/ST2) native C parity" 1e-10 refST cST
+  assertVecApprox "Tier 4 TensorST (parFor/reduce/GEMM/SYRK/ST2) CUDAIO parity" 1e-10 refST cuST
+  case eDfST of
+    Left cond -> assertFailure ("Tier 4 TensorST CUDADejaFu failed: " <> show cond)
+    Right dfST -> assertVecApprox "Tier 4 TensorST CUDADejaFu parity" 1e-10 refST dfST
+
+  -- 4. Core blocked LAPACK factorizations (cholesky, luFactor, eigh) emit 0 ClusterKernelPrim
+  let planChol = optimizeToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn (cholesky @(IxFin 8) @Double))
+      planLu = optimizeToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn (fst . luFactor @(IxFin 8) @Double))
+      planEigh = optimizeToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn (fst . eigh @(IxFin 8) @Double))
+  assertEqual "cholesky emits 0 ClusterKernelPrim" 0 (length [() | ClusterKernelPrim {} <- cpClusters planChol])
+  assertEqual "luFactor emits 0 ClusterKernelPrim" 0 (length [() | ClusterKernelPrim {} <- cpClusters planLu])
+  assertEqual "eigh emits 0 ClusterKernelPrim" 0 (length [() | ClusterKernelPrim {} <- cpClusters planEigh])
+  let eighCudaSrc = unlines (showTensorFnCUDA ilpGpuCfg emptyDimEnv (fst . eigh @(IxFin 8) @(Complex Double)))
+  assertBool "Complex TensorST eigh CUDA emits __syncthreads" ("__syncthreads" `isInfixOf` eighCudaSrc)
+  assertBool "Complex TensorST eigh CUDA avoids C11 _Complex" (not ("_Complex" `isInfixOf` eighCudaSrc))
 
 --------------------------------------------------------------------------------
 -- 11. Hedgehog Property Test: OptILP == OptClassic Across Backends

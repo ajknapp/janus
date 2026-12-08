@@ -113,7 +113,6 @@ import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (eqT)
 -- import qualified Data.Vector as V
 import Data.Word (Word32, Word64)
-import Foreign.Storable (Storable (sizeOf))
 import Janus.Tensor.AD.Linalg
   ( choleskyADRule,
     choleskySolveMatADSpec,
@@ -129,8 +128,7 @@ import Janus.Tensor.AD.Linalg
     traceInvQuadFormADSpec,
     trsmADRule,
   )
-import Janus.Tensor.AD.Prim (attachTypedKernelAD)
-import Janus.Tensor.AD.Types (attachKernelADRule)
+import Janus.Tensor.AD.Prim (callADPrim, callADPrim2, callKernelADRule1, callKernelADRule2)
 import Janus.Tensor.Algebra
   ( AddOp,
     RealPart,
@@ -141,23 +139,17 @@ import Janus.Tensor.Algebra
     TensorSemiring,
     someSemiring,
   )
-import Janus.Tensor.Custom
-  ( HShapes (..),
-    HViews (..),
-    KernelPrimSpec (..),
-    mkMultiKernelPrimFull,
-  )
 import Janus.Tensor.DSL
   ( HNodesDSL (..),
     IxExpr (IxConst, IxOrd, IxPair, IxUnit),
-    callKernelPrim,
-    callKernelPrim2,
     castT,
     conjT,
     forIx,
     ixOrd,
     ixSizeExpr,
     lit,
+    magSqT,
+    realPartT,
     reshapeTab,
     select,
     sumIx,
@@ -184,74 +176,21 @@ import Janus.Tensor.Index
     IxKind (..),
     IxSet (..),
     SIx (..),
-    sixEvalSize,
     sixFlatDims,
   )
-import Janus.Tensor.Lower.CPU.Linalg
+import Janus.Tensor.Linalg.BlockedST
+  ( choleskyBlockedST,
+    eighBlockedST,
+    eigvalshBlockedST,
+    luFactorBlockedST,
+    trsmBlockedST,
+  )
+import Janus.Tensor.Lower.CPU.BLIS
   ( TriDiag (..),
     TriSide (..),
     TriTrans (..),
     TriUplo (..),
-    choleskySolveExtraScratchBytes,
-    eighExtraScratchBytes,
-    invBilinearFormExtraScratchBytes,
-    invQuadFormExtraScratchBytes,
-    invQuadFormMatExtraScratchBytes,
-    logdetSPDExtraScratchBytes,
-    lowerCholeskyCPUGeneric,
-    lowerCholeskyCPUSIMD,
-    lowerCholeskySolveCPUGeneric,
-    lowerCholeskySolveCPUSIMD,
-    lowerInvBilinearFormCPUGeneric,
-    lowerInvBilinearFormCPUSIMD,
-    lowerInvQuadFormCPUGeneric,
-    lowerInvQuadFormCPUSIMD,
-    lowerInvQuadFormMatCPUGeneric,
-    lowerInvQuadFormMatCPUSIMD,
-    lowerLUCPUGeneric,
-    lowerLUCPUSIMD,
-    lowerLogdetAndInvQuadFormCPUGeneric,
-    lowerLogdetAndInvQuadFormCPUSIMD,
-    lowerLogdetSPDCPUGeneric,
-    lowerLogdetSPDCPUSIMD,
-    lowerSolveLinearCPUGeneric,
-    lowerSolveLinearCPUSIMD,
-    lowerSymEighCPUGeneric,
-    lowerSymEighCPUSIMD,
-    lowerTraceInvQuadFormCPUGeneric,
-    lowerTraceInvQuadFormCPUSIMD,
-    lowerTrsmCPUGeneric,
-    lowerTrsmCPUSIMD,
-    luExtraScratchBytes,
-    solveLinearExtraScratchBytes,
   )
-import Janus.Tensor.Lower.CUDA.Linalg
-  ( cudaCholeskyKernel,
-    cudaCholeskyLaunch,
-    cudaCholeskySolveKernel,
-    cudaCholeskySolveLaunch,
-    cudaInvBilinearFormKernel,
-    cudaInvBilinearFormLaunch,
-    cudaInvQuadFormKernel,
-    cudaInvQuadFormLaunch,
-    cudaInvQuadFormMatKernel,
-    cudaInvQuadFormMatLaunch,
-    cudaLUKernel,
-    cudaLULaunch,
-    cudaLogdetAndInvQuadFormKernel,
-    cudaLogdetAndInvQuadFormLaunch,
-    cudaLogdetSPDKernel,
-    cudaLogdetSPDLaunch,
-    cudaSolveLinearKernel,
-    cudaSolveLinearLaunch,
-    cudaSymEighKernel,
-    cudaSymEighLaunch,
-    cudaTraceInvQuadFormKernel,
-    cudaTraceInvQuadFormLaunch,
-    cudaTrsmKernel,
-    cudaTrsmLaunch,
-  )
-import Janus.Tensor.Types (TensorView (..))
 
 --------------------------------------------------------------------------------
 -- 1. Scalar Class for Dense Linear Algebra Kernels
@@ -326,6 +265,24 @@ conjAny e =
     (Just Refl, _) -> conjT e
     (_, Just Refl) -> conjT e
     _ -> e
+
+realPartAny :: forall a. (LinalgScalar a) => Expr a -> Expr (RealPart a)
+realPartAny e =
+  case (eqT @a @Float, eqT @a @Double, eqT @a @(Complex Float), eqT @a @(Complex Double)) of
+    (Just Refl, _, _, _) -> e
+    (_, Just Refl, _, _) -> e
+    (_, _, Just Refl, _) -> realPartT e
+    (_, _, _, Just Refl) -> realPartT e
+    _ -> error "Janus.Tensor.Linalg.realPartAny: unexpected scalar type"
+
+magSqRealAny :: forall a. (LinalgScalar a) => Expr a -> Expr (RealPart a)
+magSqRealAny e =
+  case (eqT @a @Float, eqT @a @Double, eqT @a @(Complex Float), eqT @a @(Complex Double)) of
+    (Just Refl, _, _, _) -> e * e
+    (_, Just Refl, _, _) -> e * e
+    (_, _, Just Refl, _) -> magSqT e
+    (_, _, _, Just Refl) -> magSqT e
+    _ -> error "Janus.Tensor.Linalg.magSqRealAny: unexpected scalar type"
 
 --------------------------------------------------------------------------------
 -- 2. Structured Table Constructors
@@ -623,10 +580,7 @@ trsm ::
   Tab (IxProd m n) (Expr a) ->
   Tab (IxProd m n) (Expr a)
 trsm side uplo trans diag a b =
-  let mSh = six @m
-      nSh = six @n
-      outSh = SIxProd mSh nSh
-      nm =
+  let nm =
         "blis_trsm_"
           <> sideTag side
           <> "_"
@@ -637,31 +591,11 @@ trsm side uplo trans diag a b =
           <> diagTag diag
           <> "_"
           <> scalarName (Proxy @a)
-      spec0 =
-        ( mkMultiKernelPrimFull
-            nm
-            (HSCons outSh HSNil)
-            (const 0)
-            ( \_ (HVCons aV (HVCons bV HVNil)) (HVCons xV HVNil) ->
-                let mDim = sixEvalSize (tvDims bV) mSh
-                    nDim = sixEvalSize (tvDims bV) nSh
-                 in lowerTrsmCPUGeneric side uplo trans diag mDim nDim (tvPtr aV) (tvPtr bV) (tvPtr xV)
-            )
-            ( \ctx _ (HVCons aV (HVCons bV HVNil)) (HVCons xV HVNil) ->
-                let mDim = sixEvalSize (tvDims bV) mSh
-                    nDim = sixEvalSize (tvDims bV) nSh
-                 in lowerTrsmCPUSIMD ctx side uplo trans diag mDim nDim (tvPtr aV) (tvPtr bV) (tvPtr xV)
-            )
-            (\env -> cudaTrsmLaunch side (sixEvalSize env mSh) (sixEvalSize env nSh))
-            ( \_ (HVCons aV (HVCons bV HVNil)) (HVCons xV HVNil) ->
-                let mDim = sixEvalSize (tvDims bV) mSh
-                    nDim = sixEvalSize (tvDims bV) nSh
-                 in cudaTrsmKernel side uplo trans diag mDim nDim (tvPtr aV) (tvPtr bV) (tvPtr xV)
-            )
-        )
-          { kpInPlaceInitFrom = [(1, 0)] }
-      spec = attachKernelADRule (trsmADRule @k @m @n @a side uplo trans diag trsm) spec0
-   in callKernelPrim spec (HTCons a (HTCons b HTNil))
+   in callKernelADRule1
+        nm
+        (trsmADRule @k @m @n @a side uplo trans diag trsm)
+        (\(HTCons a' (HTCons b' HTNil)) -> trsmBlockedST side uplo trans diag a' b')
+        (HTCons a (HTCons b HTNil))
 
 -- | Solve @op(A) * X = B@ where @A :: m × m@ is triangular and @B :: m × n@.
 solveTriangularLeft ::
@@ -736,31 +670,12 @@ choleskyWith ::
   Tab (IxProd n n) (Expr a) ->
   Tab (IxProd n n) (Expr a)
 choleskyWith uplo a =
-  let nSh = six @n
-      outSh = SIxProd nSh nSh
-      nm = "blis_potrf_" <> uploTag uplo <> "_" <> scalarName (Proxy @a)
-      spec0 =
-        ( mkMultiKernelPrimFull
-            nm
-            (HSCons outSh HSNil)
-            (const 0)
-            ( \_ (HVCons aV HVNil) (HVCons outV HVNil) ->
-                let nDim = sixEvalSize (tvDims aV) nSh
-                 in lowerCholeskyCPUGeneric uplo nDim (tvPtr aV) (tvPtr outV)
-            )
-            ( \ctx _ (HVCons aV HVNil) (HVCons outV HVNil) ->
-                let nDim = sixEvalSize (tvDims aV) nSh
-                 in lowerCholeskyCPUSIMD ctx uplo nDim (tvPtr aV) (tvPtr outV)
-            )
-            (\env -> cudaCholeskyLaunch (sixEvalSize env nSh))
-            ( \_ (HVCons aV HVNil) (HVCons outV HVNil) ->
-                let nDim = sixEvalSize (tvDims aV) nSh
-                 in cudaCholeskyKernel uplo nDim (tvPtr aV) (tvPtr outV)
-            )
-        )
-          { kpInPlaceInitFrom = [(0, 0)] }
-      spec = attachKernelADRule (choleskyADRule @n @a uplo (choleskyWith uplo) trsm) spec0
-   in callKernelPrim spec (HTCons a HTNil)
+  let nm = "blis_potrf_" <> uploTag uplo <> "_" <> scalarName (Proxy @a)
+   in callKernelADRule1
+        nm
+        (choleskyADRule @n @a uplo (choleskyWith uplo) trsm)
+        (\(HTCons a' HTNil) -> choleskyBlockedST uplo a')
+        (HTCons a HTNil)
 
 -- | Lower-triangular Cholesky factorization @A = L * L^H@ (real: @L * L^T@).
 cholesky ::
@@ -770,13 +685,16 @@ cholesky ::
   Tab (IxProd n n) (Expr a)
 cholesky = choleskyWith LowerTri
 
--- | Atomic SPD \/ HPD multi-RHS linear solve @A X = B@ reading only the
--- triangle selected by 'TriUplo'.
+-- | SPD \/ HPD multi-RHS linear solve @A X = B@ reading only the triangle
+-- selected by 'TriUplo'.
 --
--- Keeps the Cholesky factor @L@\/@U@ purely in transient pre-planned scratchpad
--- memory ('kpExtraScratchBytes'), emitting ONLY @X :: n × k@ onto the AD tape,
--- and differentiates via the Implicit Function Theorem ('implicitDiffSpec')
--- without differentiating through Cholesky factorization.
+-- Expressed transparently in high-level Janus IR ('choleskyWith' + two
+-- 'solveTriangularLeft' solves) wrapped in an 'NAnnotate' custom-AD boundary
+-- ('callADPrim'): CSE\/Merkle hashing shares @choleskyWith uplo A@ across
+-- sibling solvers, Phase-2 immediately reuses the factor scratchpad, Phase-1
+-- can fuse downstream epilogues, and AD differentiates via the Implicit
+-- Function Theorem ('choleskySolveMatADSpec') with only @X :: n × k@ on the
+-- reverse-mode tape.
 choleskySolveMatWith ::
   forall n k a.
   (IxSet n, IxSet k, LinalgScalar a) =>
@@ -785,39 +703,22 @@ choleskySolveMatWith ::
   Tab (IxProd n k) (Expr a) ->
   Tab (IxProd n k) (Expr a)
 choleskySolveMatWith uplo a bMat =
-  let nSh = six @n
-      kSh = six @k
-      outSh = SIxProd nSh kSh
-      elemB = sizeOf (undefined :: a)
-      nm = "blis_posv_" <> uploTag uplo <> "_" <> scalarName (Proxy @a)
-      spec0 =
-        ( mkMultiKernelPrimFull
-            nm
-            (HSCons outSh HSNil)
-            (\env -> choleskySolveExtraScratchBytes (sixEvalSize env nSh) elemB)
-            ( \extraBuf (HVCons aV (HVCons bV HVNil)) (HVCons xV HVNil) ->
-                let nDim = sixEvalSize (tvDims bV) nSh
-                    kDim = sixEvalSize (tvDims bV) kSh
-                 in lowerCholeskySolveCPUGeneric uplo nDim kDim extraBuf (tvPtr aV) (tvPtr bV) (tvPtr xV)
-            )
-            ( \ctx extraBuf (HVCons aV (HVCons bV HVNil)) (HVCons xV HVNil) ->
-                let nDim = sixEvalSize (tvDims bV) nSh
-                    kDim = sixEvalSize (tvDims bV) kSh
-                 in lowerCholeskySolveCPUSIMD ctx uplo nDim kDim extraBuf (tvPtr aV) (tvPtr bV) (tvPtr xV)
-            )
-            (\env -> cudaCholeskySolveLaunch (sixEvalSize env nSh) (sixEvalSize env kSh))
-            ( \extraBuf (HVCons aV (HVCons bV HVNil)) (HVCons xV HVNil) ->
-                let nDim = sixEvalSize (tvDims bV) nSh
-                    kDim = sixEvalSize (tvDims bV) kSh
-                 in cudaCholeskySolveKernel uplo nDim kDim extraBuf (tvPtr aV) (tvPtr bV) (tvPtr xV)
-            )
-        )
-          { kpInPlaceInitFrom = [(1, 0)] }
-      spec = attachTypedKernelAD (choleskySolveMatADSpec @n @k @a uplo (choleskySolveMatWith @n uplo)) spec0
-   in callKernelPrim spec (HTCons a (HTCons bMat HTNil))
+  callADPrim
+    (choleskySolveMatADSpec @n @k @a uplo (choleskySolveMatWith @n uplo))
+    ( \(HTCons a' (HTCons b' HTNil)) ->
+        let fac = choleskyWith uplo a'
+         in case uplo of
+              LowerTri ->
+                let y = solveTriangularLeft LowerTri NoTrans NonUnitDiag fac b'
+                 in solveTriangularLeft LowerTri ConjTrans NonUnitDiag fac y
+              UpperTri ->
+                let y = solveTriangularLeft UpperTri ConjTrans NonUnitDiag fac b'
+                 in solveTriangularLeft UpperTri NoTrans NonUnitDiag fac y
+    )
+    (HTCons a (HTCons bMat HTNil))
 
--- | Solve SPD \/ HPD multi-RHS system @A X = B@ via lower-triangular atomic
--- Cholesky solve (transient factor scratchpad + implicit AD).
+-- | Solve SPD \/ HPD multi-RHS system @A X = B@ via lower-triangular Cholesky
+-- solve with transparent IR + implicit AD boundary.
 choleskySolveMat ::
   forall n k a.
   (IxSet n, IxSet k, LinalgScalar a) =>
@@ -827,7 +728,7 @@ choleskySolveMat ::
 choleskySolveMat = choleskySolveMatWith LowerTri
 
 -- | Solve SPD \/ HPD linear system @A x = b@ reading only the triangle
--- selected by 'TriUplo' (transient factor scratchpad + implicit AD).
+-- selected by 'TriUplo' (transparent IR + implicit AD boundary).
 choleskySolveWith ::
   forall n a.
   (IxSet n, LinalgScalar a) =>
@@ -838,8 +739,8 @@ choleskySolveWith ::
 choleskySolveWith uplo a b =
   reshapeTab @n (choleskySolveMatWith uplo a (reshapeTab @(IxProd n (IxFin 1)) b))
 
--- | Solve SPD \/ HPD linear system @A x = b@ via lower-triangular atomic
--- Cholesky solve (transient factor scratchpad + implicit AD).
+-- | Solve SPD \/ HPD linear system @A x = b@ via lower-triangular Cholesky
+-- solve (transparent IR + implicit AD boundary).
 choleskySolve ::
   forall n a.
   (IxSet n, LinalgScalar a) =>
@@ -848,13 +749,14 @@ choleskySolve ::
   Tab n (Expr a)
 choleskySolve = choleskySolveWith LowerTri
 
--- | Fused inverse quadratic form @x^T A^{-1} x@ (real) or @x^H A^{-1} x@
--- (complex, returning @RealPart a@) for an SPD\/HPD matrix @A@ (reading the
--- triangle selected by 'TriUplo') and vector @x@.
+-- | Inverse quadratic form @x^T A^{-1} x@ (real) or @x^H A^{-1} x@ (complex,
+-- returning @RealPart a@) for an SPD\/HPD matrix @A@ (reading the triangle
+-- selected by 'TriUplo') and vector @x@.
 --
--- Uses a fused transient-scratchpad primal kernel emitting ONLY 1 scalar
--- (@IxUnit@) onto the AD tape, with JVP\/VJP\/higher-order AD\/DOF derived
--- automatically via 'Janus.Tensor.AD.Implicit.stationaryValueSpec'.
+-- Expressed transparently in high-level IR ('choleskyWith' + triangular solve +
+-- squared-norm reduction) wrapped in an 'NAnnotate' custom-AD boundary
+-- ('callADPrim'), emitting ONLY 1 scalar (@IxUnit@) onto the AD tape with
+-- JVP\/VJP\/HVP\/DOF derived automatically via 'stationaryValueSpec'.
 invQuadFormWith ::
   forall n a.
   (IxSet n, LinalgScalar a) =>
@@ -863,35 +765,22 @@ invQuadFormWith ::
   Tab n (Expr a) ->
   Expr (RealPart a)
 invQuadFormWith uplo a x =
-  let nSh = six @n
-      elemB = sizeOf (undefined :: a)
-      nm = "blis_inv_quad_" <> uploTag uplo <> "_" <> scalarName (Proxy @a)
-      mkSpec ::
-        (TensorScalar (RealPart a)) =>
-        KernelPrimSpec '[ '(IxProd n n, a), '(n, a)] '[ '(IxUnit, RealPart a)]
-      mkSpec =
-        mkMultiKernelPrimFull
-          nm
-          (HSCons SIxUnit HSNil)
-          (\env -> invQuadFormExtraScratchBytes (sixEvalSize env nSh) elemB)
-          ( \extraBuf (HVCons aV (HVCons xV HVNil)) (HVCons outV HVNil) ->
-              let nDim = sixEvalSize (tvDims aV) nSh
-               in lowerInvQuadFormCPUGeneric uplo nDim extraBuf (tvPtr aV) (tvPtr xV) (tvPtr outV)
-          )
-          ( \ctx extraBuf (HVCons aV (HVCons xV HVNil)) (HVCons outV HVNil) ->
-              let nDim = sixEvalSize (tvDims aV) nSh
-               in lowerInvQuadFormCPUSIMD ctx uplo nDim extraBuf (tvPtr aV) (tvPtr xV) (tvPtr outV)
-          )
-          (\env -> cudaInvQuadFormLaunch (sixEvalSize env nSh))
-          ( \extraBuf (HVCons aV (HVCons xV HVNil)) (HVCons outV HVNil) ->
-              let nDim = sixEvalSize (tvDims aV) nSh
-               in cudaInvQuadFormKernel uplo nDim extraBuf (tvPtr aV) (tvPtr xV) (tvPtr outV)
-          )
-      spec0 = withLinalgReal @a mkSpec mkSpec
-      spec = attachTypedKernelAD (invQuadFormADSpec @n @a uplo (choleskySolveMatWith @n uplo)) spec0
-   in callKernelPrim spec (HTCons a (HTCons x HTNil)) ! IxUnit
+  withLinalgReal @a go go ! IxUnit
+  where
+    go :: (TensorMonoid AddOp (RealPart a)) => Tab IxUnit (Expr (RealPart a))
+    go =
+      callADPrim
+        (invQuadFormADSpec @n @a uplo (choleskySolveMatWith @n uplo))
+        ( \(HTCons a' (HTCons x' HTNil)) ->
+            let fac = choleskyWith uplo a'
+                y = case uplo of
+                  LowerTri -> solveTriangularVec LowerTri NoTrans NonUnitDiag fac x'
+                  UpperTri -> solveTriangularVec UpperTri ConjTrans NonUnitDiag fac x'
+             in forIx @IxUnit (\_ -> sumIx @n (\i -> magSqRealAny (y ! i)))
+        )
+        (HTCons a (HTCons x HTNil))
 
--- | Lower-triangular fused inverse quadratic form @x^T A^{-1} x@ (real) or
+-- | Lower-triangular inverse quadratic form @x^T A^{-1} x@ (real) or
 -- @x^H A^{-1} x@ (complex) for SPD\/HPD @A@.
 invQuadForm ::
   forall n a.
@@ -901,11 +790,12 @@ invQuadForm ::
   Expr (RealPart a)
 invQuadForm = invQuadFormWith LowerTri
 
--- | Fused general (non-symmetric) inverse bilinear form @x^T A^{-1} y@ (real)
--- or @x^H A^{-1} y@ (complex) for an invertible matrix @A@ and vectors @x, y@.
+-- | General (non-symmetric) inverse bilinear form @x^T A^{-1} y@ (real) or
+-- @x^H A^{-1} y@ (complex) for an invertible matrix @A@ and vectors @x, y@.
 --
--- Emits ONLY 1 scalar (@IxUnit@) onto the AD tape using transient LU + solve
--- scratchpad memory, and differentiates via saddle-point 'stationaryValueSpec'.
+-- Expressed transparently in high-level IR ('luFactor' + 'luSolve' + 'vdot')
+-- wrapped in 'callADPrim', emitting ONLY 1 scalar (@IxUnit@) onto the AD tape
+-- and differentiating via saddle-point 'stationaryValueSpec'.
 invBilinearForm ::
   forall n a.
   (IxSet n, LinalgScalar a) =>
@@ -914,35 +804,22 @@ invBilinearForm ::
   Tab n (Expr a) ->
   Expr a
 invBilinearForm a x y =
-  let nSh = six @n
-      elemB = sizeOf (undefined :: a)
-      nm = "blis_inv_bilin_" <> scalarName (Proxy @a)
-      spec0 =
-        mkMultiKernelPrimFull
-          nm
-          (HSCons SIxUnit HSNil)
-          (\env -> invBilinearFormExtraScratchBytes (sixEvalSize env nSh) elemB)
-          ( \extraBuf (HVCons aV (HVCons xV (HVCons yV HVNil))) (HVCons outV HVNil) ->
-              let nDim = sixEvalSize (tvDims aV) nSh
-               in lowerInvBilinearFormCPUGeneric nDim extraBuf (tvPtr aV) (tvPtr xV) (tvPtr yV) (tvPtr outV)
-          )
-          ( \ctx extraBuf (HVCons aV (HVCons xV (HVCons yV HVNil))) (HVCons outV HVNil) ->
-              let nDim = sixEvalSize (tvDims aV) nSh
-               in lowerInvBilinearFormCPUSIMD ctx nDim extraBuf (tvPtr aV) (tvPtr xV) (tvPtr yV) (tvPtr outV)
-          )
-          (\env -> cudaInvBilinearFormLaunch (sixEvalSize env nSh))
-          ( \extraBuf (HVCons aV (HVCons xV (HVCons yV HVNil))) (HVCons outV HVNil) ->
-              let nDim = sixEvalSize (tvDims aV) nSh
-               in cudaInvBilinearFormKernel nDim extraBuf (tvPtr aV) (tvPtr xV) (tvPtr yV) (tvPtr outV)
-          )
-      spec = attachTypedKernelAD (invBilinearFormADSpec @n @a (solveLinearMat @n)) spec0
-   in callKernelPrim spec (HTCons a (HTCons x (HTCons y HTNil))) ! IxUnit
+  callADPrim
+    (invBilinearFormADSpec @n @a (solveLinearMat @n))
+    ( \(HTCons a' (HTCons x' (HTCons y' HTNil))) ->
+        let (luP, perm) = luFactor a'
+            z = luSolve luP perm y'
+         in forIx @IxUnit (\_ -> vdot x' z)
+    )
+    (HTCons a (HTCons x (HTCons y HTNil)))
+    ! IxUnit
 
--- | Fused matrix inverse quadratic form @B^H A^{-1} B :: k × k@ for SPD\/HPD
+-- | Matrix inverse quadratic form @B^H A^{-1} B :: k × k@ for SPD\/HPD
 -- @A :: n × n@ (reading the triangle selected by 'TriUplo') and @B :: n × k@.
 --
--- Keeps @L (n × n)@ and @Y = L^{-1} B (n × k)@ purely in transient scratchpad
--- memory, emitting ONLY @Q (k × k)@ onto the AD tape.
+-- Expressed transparently in high-level IR ('choleskyWith' + single triangular
+-- solve + BLIS 'matmul' @Y^H Y@) wrapped in 'callADPrim', emitting ONLY
+-- @Q (k × k)@ onto the AD tape.
 invQuadFormMatWith ::
   forall n k a.
   (IxSet n, IxSet k, LinalgScalar a) =>
@@ -951,36 +828,19 @@ invQuadFormMatWith ::
   Tab (IxProd n k) (Expr a) ->
   Tab (IxProd k k) (Expr a)
 invQuadFormMatWith uplo a bMat =
-  let nSh = six @n
-      kSh = six @k
-      outSh = SIxProd kSh kSh
-      elemB = sizeOf (undefined :: a)
-      nm = "blis_inv_quad_mat_" <> uploTag uplo <> "_" <> scalarName (Proxy @a)
-      spec0 =
-        mkMultiKernelPrimFull
-          nm
-          (HSCons outSh HSNil)
-          (\env -> invQuadFormMatExtraScratchBytes (sixEvalSize env nSh) (sixEvalSize env kSh) elemB)
-          ( \extraBuf (HVCons aV (HVCons bV HVNil)) (HVCons qV HVNil) ->
-              let nDim = sixEvalSize (tvDims bV) nSh
-                  kDim = sixEvalSize (tvDims bV) kSh
-               in lowerInvQuadFormMatCPUGeneric uplo nDim kDim extraBuf (tvPtr aV) (tvPtr bV) (tvPtr qV)
-          )
-          ( \ctx extraBuf (HVCons aV (HVCons bV HVNil)) (HVCons qV HVNil) ->
-              let nDim = sixEvalSize (tvDims bV) nSh
-                  kDim = sixEvalSize (tvDims bV) kSh
-               in lowerInvQuadFormMatCPUSIMD ctx uplo nDim kDim extraBuf (tvPtr aV) (tvPtr bV) (tvPtr qV)
-          )
-          (\env -> cudaInvQuadFormMatLaunch (sixEvalSize env nSh) (sixEvalSize env kSh))
-          ( \extraBuf (HVCons aV (HVCons bV HVNil)) (HVCons qV HVNil) ->
-              let nDim = sixEvalSize (tvDims bV) nSh
-                  kDim = sixEvalSize (tvDims bV) kSh
-               in cudaInvQuadFormMatKernel uplo nDim kDim extraBuf (tvPtr aV) (tvPtr bV) (tvPtr qV)
-          )
-      spec = attachTypedKernelAD (invQuadFormMatADSpec @n @k @a uplo (choleskySolveMatWith @n uplo)) spec0
-   in callKernelPrim spec (HTCons a (HTCons bMat HTNil))
+  callADPrim
+    (invQuadFormMatADSpec @n @k @a uplo (choleskySolveMatWith @n uplo))
+    ( \(HTCons a' (HTCons b' HTNil)) ->
+        let fac = choleskyWith uplo a'
+            y = case uplo of
+              LowerTri -> solveTriangularLeft LowerTri NoTrans NonUnitDiag fac b'
+              UpperTri -> solveTriangularLeft UpperTri ConjTrans NonUnitDiag fac b'
+            yH = forIx @(IxProd k n) (\(IxPair j i) -> conjAny (y ! IxPair i j))
+         in matmul yH y
+    )
+    (HTCons a (HTCons bMat HTNil))
 
--- | Lower-triangular fused matrix inverse quadratic form @B^H A^{-1} B@.
+-- | Lower-triangular matrix inverse quadratic form @B^H A^{-1} B@.
 invQuadFormMat ::
   forall n k a.
   (IxSet n, IxSet k, LinalgScalar a) =>
@@ -989,9 +849,10 @@ invQuadFormMat ::
   Tab (IxProd k k) (Expr a)
 invQuadFormMat = invQuadFormMatWith LowerTri
 
--- | Fused scalar trace inverse quadratic form @tr(B^H A^{-1} B) = ||L^{-1} B||_F^2@
--- for SPD\/HPD @A :: n × n@ and @B :: n × k@, emitting ONLY 1 scalar (@IxUnit@)
--- onto the AD tape.
+-- | Scalar trace inverse quadratic form @tr(B^H A^{-1} B) = ||L^{-1} B||_F^2@
+-- for SPD\/HPD @A :: n × n@ and @B :: n × k@, expressed transparently in
+-- high-level IR wrapped in 'callADPrim' (emitting ONLY 1 scalar onto the AD
+-- tape).
 traceInvQuadFormWith ::
   forall n k a.
   (IxSet n, IxSet k, LinalgScalar a) =>
@@ -1000,39 +861,22 @@ traceInvQuadFormWith ::
   Tab (IxProd n k) (Expr a) ->
   Expr (RealPart a)
 traceInvQuadFormWith uplo a bMat =
-  let nSh = six @n
-      kSh = six @k
-      elemB = sizeOf (undefined :: a)
-      nm = "blis_trace_inv_quad_" <> uploTag uplo <> "_" <> scalarName (Proxy @a)
-      mkSpec ::
-        (TensorScalar (RealPart a)) =>
-        KernelPrimSpec '[ '(IxProd n n, a), '(IxProd n k, a)] '[ '(IxUnit, RealPart a)]
-      mkSpec =
-        mkMultiKernelPrimFull
-          nm
-          (HSCons SIxUnit HSNil)
-          (\env -> invQuadFormMatExtraScratchBytes (sixEvalSize env nSh) (sixEvalSize env kSh) elemB)
-          ( \extraBuf (HVCons aV (HVCons bV HVNil)) (HVCons outV HVNil) ->
-              let nDim = sixEvalSize (tvDims bV) nSh
-                  kDim = sixEvalSize (tvDims bV) kSh
-               in lowerTraceInvQuadFormCPUGeneric uplo nDim kDim extraBuf (tvPtr aV) (tvPtr bV) (tvPtr outV)
-          )
-          ( \ctx extraBuf (HVCons aV (HVCons bV HVNil)) (HVCons outV HVNil) ->
-              let nDim = sixEvalSize (tvDims bV) nSh
-                  kDim = sixEvalSize (tvDims bV) kSh
-               in lowerTraceInvQuadFormCPUSIMD ctx uplo nDim kDim extraBuf (tvPtr aV) (tvPtr bV) (tvPtr outV)
-          )
-          (\env -> cudaTraceInvQuadFormLaunch (sixEvalSize env nSh) (sixEvalSize env kSh))
-          ( \extraBuf (HVCons aV (HVCons bV HVNil)) (HVCons outV HVNil) ->
-              let nDim = sixEvalSize (tvDims bV) nSh
-                  kDim = sixEvalSize (tvDims bV) kSh
-               in cudaTraceInvQuadFormKernel uplo nDim kDim extraBuf (tvPtr aV) (tvPtr bV) (tvPtr outV)
-          )
-      spec0 = withLinalgReal @a mkSpec mkSpec
-      spec = attachTypedKernelAD (traceInvQuadFormADSpec @n @k @a uplo (choleskySolveMatWith @n uplo)) spec0
-   in callKernelPrim spec (HTCons a (HTCons bMat HTNil)) ! IxUnit
+  withLinalgReal @a go go ! IxUnit
+  where
+    go :: (TensorMonoid AddOp (RealPart a)) => Tab IxUnit (Expr (RealPart a))
+    go =
+      callADPrim
+        (traceInvQuadFormADSpec @n @k @a uplo (choleskySolveMatWith @n uplo))
+        ( \(HTCons a' (HTCons b' HTNil)) ->
+            let fac = choleskyWith uplo a'
+                y = case uplo of
+                  LowerTri -> solveTriangularLeft LowerTri NoTrans NonUnitDiag fac b'
+                  UpperTri -> solveTriangularLeft UpperTri ConjTrans NonUnitDiag fac b'
+             in forIx @IxUnit (\_ -> sumIx @(IxProd n k) (\ij -> magSqRealAny (y ! ij)))
+        )
+        (HTCons a (HTCons bMat HTNil))
 
--- | Lower-triangular fused scalar trace inverse quadratic form @tr(B^H A^{-1} B)@.
+-- | Lower-triangular scalar trace inverse quadratic form @tr(B^H A^{-1} B)@.
 traceInvQuadForm ::
   forall n k a.
   (IxSet n, IxSet k, LinalgScalar a) =>
@@ -1041,9 +885,10 @@ traceInvQuadForm ::
   Expr (RealPart a)
 traceInvQuadForm = traceInvQuadFormWith LowerTri
 
--- | Fused log-determinant @log det(A) = 2 sum_i log(Re(L_{ii}))@ for SPD\/HPD
--- @A :: n × n@, emitting ONLY 1 scalar (@IxUnit@) onto the AD tape with
--- transient Cholesky scratchpad memory.
+-- | Log-determinant @log det(A) = 2 sum_i log(Re(L_{ii}))@ for SPD\/HPD
+-- @A :: n × n@, expressed transparently in high-level IR ('choleskyWith' +
+-- diagonal log sum) wrapped in 'callADPrim' (emitting ONLY 1 scalar onto the
+-- AD tape; Merkle-shares @choleskyWith uplo A@ with sibling SPD solvers).
 logdetSPDWith ::
   forall n a.
   (IxSet n, LinalgScalar a) =>
@@ -1051,35 +896,19 @@ logdetSPDWith ::
   Tab (IxProd n n) (Expr a) ->
   Expr (RealPart a)
 logdetSPDWith uplo a =
-  let nSh = six @n
-      elemB = sizeOf (undefined :: a)
-      nm = "blis_logdet_spd_" <> uploTag uplo <> "_" <> scalarName (Proxy @a)
-      mkSpec ::
-        (TensorScalar (RealPart a)) =>
-        KernelPrimSpec '[ '(IxProd n n, a)] '[ '(IxUnit, RealPart a)]
-      mkSpec =
-        mkMultiKernelPrimFull
-          nm
-          (HSCons SIxUnit HSNil)
-          (\env -> logdetSPDExtraScratchBytes (sixEvalSize env nSh) elemB)
-          ( \extraBuf (HVCons aV HVNil) (HVCons outV HVNil) ->
-              let nDim = sixEvalSize (tvDims aV) nSh
-               in lowerLogdetSPDCPUGeneric uplo nDim extraBuf (tvPtr aV) (tvPtr outV)
-          )
-          ( \ctx extraBuf (HVCons aV HVNil) (HVCons outV HVNil) ->
-              let nDim = sixEvalSize (tvDims aV) nSh
-               in lowerLogdetSPDCPUSIMD ctx uplo nDim extraBuf (tvPtr aV) (tvPtr outV)
-          )
-          (\env -> cudaLogdetSPDLaunch (sixEvalSize env nSh))
-          ( \extraBuf (HVCons aV HVNil) (HVCons outV HVNil) ->
-              let nDim = sixEvalSize (tvDims aV) nSh
-               in cudaLogdetSPDKernel uplo nDim extraBuf (tvPtr aV) (tvPtr outV)
-          )
-      spec0 = withLinalgReal @a mkSpec mkSpec
-      spec = attachTypedKernelAD (logdetSPDADSpec @n @a uplo (choleskySolveMatWith @n uplo)) spec0
-   in callKernelPrim spec (HTCons a HTNil) ! IxUnit
+  withLinalgReal @a go go ! IxUnit
+  where
+    go :: (TensorMonoid AddOp (RealPart a)) => Tab IxUnit (Expr (RealPart a))
+    go =
+      callADPrim
+        (logdetSPDADSpec @n @a uplo (choleskySolveMatWith @n uplo))
+        ( \(HTCons a' HTNil) ->
+            let fac = choleskyWith uplo a'
+             in forIx @IxUnit (\_ -> 2 * sumIx @n (\i -> log (realPartAny (fac ! IxPair i i))))
+        )
+        (HTCons a HTNil)
 
--- | Lower-triangular fused log-determinant @log det(A)@ for SPD\/HPD @A@.
+-- | Lower-triangular log-determinant @log det(A)@ for SPD\/HPD @A@.
 logdetSPD ::
   forall n a.
   (IxSet n, LinalgScalar a) =>
@@ -1087,9 +916,9 @@ logdetSPD ::
   Expr (RealPart a)
 logdetSPD = logdetSPDWith LowerTri
 
--- | Fused Gaussian\/GP log-likelihood core returning @(log det(A), x^H A^{-1} x)@
--- from a SINGLE transient Cholesky factorization, emitting ONLY 2 scalars onto
--- the AD tape.
+-- | Gaussian\/GP log-likelihood core returning @(log det(A), x^H A^{-1} x)@
+-- from a SINGLE Merkle-shared Cholesky factorization in transparent high-level
+-- IR wrapped in 'callADPrim2' (emitting ONLY 2 scalars onto the AD tape).
 logdetAndInvQuadFormWith ::
   forall n a.
   (IxSet n, LinalgScalar a) =>
@@ -1098,36 +927,25 @@ logdetAndInvQuadFormWith ::
   Tab n (Expr a) ->
   (Expr (RealPart a), Expr (RealPart a))
 logdetAndInvQuadFormWith uplo a x =
-  let nSh = six @n
-      elemB = sizeOf (undefined :: a)
-      nm = "blis_logdet_inv_quad_" <> uploTag uplo <> "_" <> scalarName (Proxy @a)
-      mkSpec ::
-        (TensorScalar (RealPart a)) =>
-        KernelPrimSpec '[ '(IxProd n n, a), '(n, a)] '[ '(IxUnit, RealPart a), '(IxUnit, RealPart a)]
-      mkSpec =
-        mkMultiKernelPrimFull
-          nm
-          (HSCons SIxUnit (HSCons SIxUnit HSNil))
-          (\env -> invQuadFormExtraScratchBytes (sixEvalSize env nSh) elemB)
-          ( \extraBuf (HVCons aV (HVCons xV HVNil)) (HVCons ldV (HVCons qV HVNil)) ->
-              let nDim = sixEvalSize (tvDims aV) nSh
-               in lowerLogdetAndInvQuadFormCPUGeneric uplo nDim extraBuf (tvPtr aV) (tvPtr xV) (tvPtr ldV) (tvPtr qV)
-          )
-          ( \ctx extraBuf (HVCons aV (HVCons xV HVNil)) (HVCons ldV (HVCons qV HVNil)) ->
-              let nDim = sixEvalSize (tvDims aV) nSh
-               in lowerLogdetAndInvQuadFormCPUSIMD ctx uplo nDim extraBuf (tvPtr aV) (tvPtr xV) (tvPtr ldV) (tvPtr qV)
-          )
-          (\env -> cudaLogdetAndInvQuadFormLaunch (sixEvalSize env nSh))
-          ( \extraBuf (HVCons aV (HVCons xV HVNil)) (HVCons ldV (HVCons qV HVNil)) ->
-              let nDim = sixEvalSize (tvDims aV) nSh
-               in cudaLogdetAndInvQuadFormKernel uplo nDim extraBuf (tvPtr aV) (tvPtr xV) (tvPtr ldV) (tvPtr qV)
-          )
-      spec0 = withLinalgReal @a mkSpec mkSpec
-      spec = attachTypedKernelAD (logdetAndInvQuadFormADSpec @n @a uplo (choleskySolveMatWith @n uplo)) spec0
-      (ldTab, qTab) = callKernelPrim2 spec (HTCons a (HTCons x HTNil))
+  let (ldTab, qTab) = withLinalgReal @a go go
    in (ldTab ! IxUnit, qTab ! IxUnit)
+  where
+    go :: (TensorMonoid AddOp (RealPart a)) => (Tab IxUnit (Expr (RealPart a)), Tab IxUnit (Expr (RealPart a)))
+    go =
+      callADPrim2
+        (logdetAndInvQuadFormADSpec @n @a uplo (choleskySolveMatWith @n uplo))
+        ( \(HTCons a' (HTCons x' HTNil)) ->
+            let fac = choleskyWith uplo a'
+                ldTab = forIx @IxUnit (\_ -> 2 * sumIx @n (\i -> log (realPartAny (fac ! IxPair i i))))
+                y = case uplo of
+                  LowerTri -> solveTriangularVec LowerTri NoTrans NonUnitDiag fac x'
+                  UpperTri -> solveTriangularVec UpperTri ConjTrans NonUnitDiag fac x'
+                qTab = forIx @IxUnit (\_ -> sumIx @n (\i -> magSqRealAny (y ! i)))
+             in (ldTab, qTab)
+        )
+        (HTCons a (HTCons x HTNil))
 
--- | Lower-triangular fused @(log det(A), x^H A^{-1} x)@ for SPD\/HPD @A@.
+-- | Lower-triangular @(log det(A), x^H A^{-1} x)@ for SPD\/HPD @A@.
 logdetAndInvQuadForm ::
   forall n a.
   (IxSet n, LinalgScalar a) =>
@@ -1149,31 +967,12 @@ luFactor ::
   Tab (IxProd n n) (Expr a) ->
   (Tab (IxProd n n) (Expr a), Tab n (Expr Int64))
 luFactor a =
-  let nSh = six @n
-      nnSh = SIxProd nSh nSh
-      nm = "blis_getrf_" <> scalarName (Proxy @a)
-      spec0 =
-        ( mkMultiKernelPrimFull
-            nm
-            (HSCons nnSh (HSCons nSh HSNil))
-            (\env -> luExtraScratchBytes (sixEvalSize env nSh))
-            ( \extraBuf (HVCons aV HVNil) (HVCons luV (HVCons permV HVNil)) ->
-                let nDim = sixEvalSize (tvDims aV) nSh
-                 in lowerLUCPUGeneric nDim extraBuf (tvPtr aV) (tvPtr luV) (tvPtr permV)
-            )
-            ( \ctx extraBuf (HVCons aV HVNil) (HVCons luV (HVCons permV HVNil)) ->
-                let nDim = sixEvalSize (tvDims aV) nSh
-                 in lowerLUCPUSIMD ctx nDim extraBuf (tvPtr aV) (tvPtr luV) (tvPtr permV)
-            )
-            (\env -> cudaLULaunch (sixEvalSize env nSh))
-            ( \extraBuf (HVCons aV HVNil) (HVCons luV (HVCons permV HVNil)) ->
-                let nDim = sixEvalSize (tvDims aV) nSh
-                 in cudaLUKernel nDim extraBuf (tvPtr aV) (tvPtr luV) (tvPtr permV)
-            )
-        )
-          { kpInPlaceInitFrom = [(0, 0)] }
-      spec = attachKernelADRule (luFactorADRule @n @a luFactor trsm) spec0
-   in callKernelPrim2 spec (HTCons a HTNil)
+  let nm = "blis_getrf_" <> scalarName (Proxy @a)
+   in callKernelADRule2
+        nm
+        (luFactorADRule @n @a luFactor trsm)
+        (\(HTCons a' HTNil) -> luFactorBlockedST a')
+        (HTCons a HTNil)
 
 -- | Explicit @(L, U, perm)@ LU factorization with unit lower-triangular @L@,
 -- upper-triangular @U@, and row permutation @perm@ satisfying @P A = L U@.
@@ -1218,11 +1017,12 @@ luSolveMat luPacked perm bMat =
       y = solveTriangularLeft LowerTri NoTrans UnitDiag luPacked pb
    in solveTriangularLeft UpperTri NoTrans NonUnitDiag luPacked y
 
--- | Atomic multi-RHS dense linear solve @A X = B@ via transient blocked LU
--- factorization with partial pivoting ('kpExtraScratchBytes').
+-- | Multi-RHS dense linear solve @A X = B@ via blocked LU factorization with
+-- partial pivoting in transparent high-level IR ('luFactor' + 'luSolveMat')
+-- wrapped in 'callADPrim'.
 --
 -- Emits ONLY @X :: n × k@ onto the AD tape and differentiates via the Implicit
--- Function Theorem ('implicitDiffSpec') without differentiating through LU.
+-- Function Theorem ('solveLinearMatADSpec') without differentiating through LU.
 solveLinearMat ::
   forall n k a.
   (IxSet n, IxSet k, LinalgScalar a) =>
@@ -1230,34 +1030,13 @@ solveLinearMat ::
   Tab (IxProd n k) (Expr a) ->
   Tab (IxProd n k) (Expr a)
 solveLinearMat a bMat =
-  let nSh = six @n
-      kSh = six @k
-      outSh = SIxProd nSh kSh
-      elemB = sizeOf (undefined :: a)
-      nm = "blis_gesv_" <> scalarName (Proxy @a)
-      spec0 =
-        mkMultiKernelPrimFull
-          nm
-          (HSCons outSh HSNil)
-          (\env -> solveLinearExtraScratchBytes (sixEvalSize env nSh) elemB)
-          ( \extraBuf (HVCons aV (HVCons bV HVNil)) (HVCons xV HVNil) ->
-              let nDim = sixEvalSize (tvDims bV) nSh
-                  kDim = sixEvalSize (tvDims bV) kSh
-               in lowerSolveLinearCPUGeneric nDim kDim extraBuf (tvPtr aV) (tvPtr bV) (tvPtr xV)
-          )
-          ( \ctx extraBuf (HVCons aV (HVCons bV HVNil)) (HVCons xV HVNil) ->
-              let nDim = sixEvalSize (tvDims bV) nSh
-                  kDim = sixEvalSize (tvDims bV) kSh
-               in lowerSolveLinearCPUSIMD ctx nDim kDim extraBuf (tvPtr aV) (tvPtr bV) (tvPtr xV)
-          )
-          (\env -> cudaSolveLinearLaunch (sixEvalSize env nSh) (sixEvalSize env kSh))
-          ( \extraBuf (HVCons aV (HVCons bV HVNil)) (HVCons xV HVNil) ->
-              let nDim = sixEvalSize (tvDims bV) nSh
-                  kDim = sixEvalSize (tvDims bV) kSh
-               in cudaSolveLinearKernel nDim kDim extraBuf (tvPtr aV) (tvPtr bV) (tvPtr xV)
-          )
-      spec = attachTypedKernelAD (solveLinearMatADSpec @n @k @a (solveLinearMat @n)) spec0
-   in callKernelPrim spec (HTCons a (HTCons bMat HTNil))
+  callADPrim
+    (solveLinearMatADSpec @n @k @a (solveLinearMat @n))
+    ( \(HTCons a' (HTCons b' HTNil)) ->
+        let (luP, perm) = luFactor a'
+         in luSolveMat luP perm b'
+    )
+    (HTCons a (HTCons bMat HTNil))
 
 -- | Solve a dense linear system @A x = b@ via atomic transient-scratchpad LU
 -- solve with implicit AD. Works for 'Float', 'Double', @Complex Float@, and
@@ -1289,51 +1068,12 @@ eigh ::
   Tab (IxProd n n) (Expr a) ->
   (Tab n (Expr (RealPart a)), Tab (IxProd n n) (Expr a))
 eigh a =
-  let nSh = six @n
-      nnSh = SIxProd nSh nSh
-      elemB = sizeOf (undefined :: a)
-      realB = sizeOf (undefined :: RealPart a)
-      nm = "blis_eigh_" <> scalarName (Proxy @a)
-      spec0 =
-        withLinalgReal @a
-          ( mkMultiKernelPrimFull
-              nm
-              (HSCons nSh (HSCons nnSh HSNil))
-              (\env -> eighExtraScratchBytes (sixEvalSize env nSh) elemB realB True)
-              ( \extraBuf (HVCons aV HVNil) (HVCons wV (HVCons qV HVNil)) ->
-                  let nDim = sixEvalSize (tvDims aV) nSh
-                   in lowerSymEighCPUGeneric nDim True extraBuf (tvPtr aV) (tvPtr wV) (tvPtr qV)
-              )
-              ( \ctx extraBuf (HVCons aV HVNil) (HVCons wV (HVCons qV HVNil)) ->
-                  let nDim = sixEvalSize (tvDims aV) nSh
-                   in lowerSymEighCPUSIMD ctx nDim True extraBuf (tvPtr aV) (tvPtr wV) (tvPtr qV)
-              )
-              (\env -> cudaSymEighLaunch (sixEvalSize env nSh))
-              ( \extraBuf (HVCons aV HVNil) (HVCons wV (HVCons qV HVNil)) ->
-                  let nDim = sixEvalSize (tvDims aV) nSh
-                   in cudaSymEighKernel nDim True extraBuf (tvPtr aV) (tvPtr wV) (tvPtr qV)
-              )
-          )
-          ( mkMultiKernelPrimFull
-              nm
-              (HSCons nSh (HSCons nnSh HSNil))
-              (\env -> eighExtraScratchBytes (sixEvalSize env nSh) elemB realB True)
-              ( \extraBuf (HVCons aV HVNil) (HVCons wV (HVCons qV HVNil)) ->
-                  let nDim = sixEvalSize (tvDims aV) nSh
-                   in lowerSymEighCPUGeneric nDim True extraBuf (tvPtr aV) (tvPtr wV) (tvPtr qV)
-              )
-              ( \ctx extraBuf (HVCons aV HVNil) (HVCons wV (HVCons qV HVNil)) ->
-                  let nDim = sixEvalSize (tvDims aV) nSh
-                   in lowerSymEighCPUSIMD ctx nDim True extraBuf (tvPtr aV) (tvPtr wV) (tvPtr qV)
-              )
-              (\env -> cudaSymEighLaunch (sixEvalSize env nSh))
-              ( \extraBuf (HVCons aV HVNil) (HVCons wV (HVCons qV HVNil)) ->
-                  let nDim = sixEvalSize (tvDims aV) nSh
-                   in cudaSymEighKernel nDim True extraBuf (tvPtr aV) (tvPtr wV) (tvPtr qV)
-              )
-          )
-      spec = attachKernelADRule (eighADRule @n @a eigh) (spec0 {kpInPlaceInitFrom = [(0, 1)]})
-   in callKernelPrim2 spec (HTCons a HTNil)
+  let nm = "blis_eigh_" <> scalarName (Proxy @a)
+   in callKernelADRule2
+        nm
+        (eighADRule @n @a eigh)
+        (\(HTCons a' HTNil) -> eighBlockedST a')
+        (HTCons a HTNil)
 
 -- | Eigenvalues-only symmetric \/ Hermitian eigensolver returning real
 -- eigenvalues @w :: Tab n (Expr (RealPart a))@ in ascending order (skips
@@ -1345,47 +1085,9 @@ eigvalsh ::
   Tab (IxProd n n) (Expr a) ->
   Tab n (Expr (RealPart a))
 eigvalsh a =
-  let nSh = six @n
-      elemB = sizeOf (undefined :: a)
-      realB = sizeOf (undefined :: RealPart a)
-      nm = "blis_eigvalsh_" <> scalarName (Proxy @a)
-      spec0 =
-        withLinalgReal @a
-          ( mkMultiKernelPrimFull
-              nm
-              (HSCons nSh HSNil)
-              (\env -> eighExtraScratchBytes (sixEvalSize env nSh) elemB realB False)
-              ( \extraBuf (HVCons aV HVNil) (HVCons wV HVNil) ->
-                  let nDim = sixEvalSize (tvDims aV) nSh
-                   in lowerSymEighCPUGeneric nDim False extraBuf (tvPtr aV) (tvPtr wV) (tvPtr aV)
-              )
-              ( \ctx extraBuf (HVCons aV HVNil) (HVCons wV HVNil) ->
-                  let nDim = sixEvalSize (tvDims aV) nSh
-                   in lowerSymEighCPUSIMD ctx nDim False extraBuf (tvPtr aV) (tvPtr wV) (tvPtr aV)
-              )
-              (\env -> cudaSymEighLaunch (sixEvalSize env nSh))
-              ( \extraBuf (HVCons aV HVNil) (HVCons wV HVNil) ->
-                  let nDim = sixEvalSize (tvDims aV) nSh
-                   in cudaSymEighKernel nDim False extraBuf (tvPtr aV) (tvPtr wV) (tvPtr aV)
-              )
-          )
-          ( mkMultiKernelPrimFull
-              nm
-              (HSCons nSh HSNil)
-              (\env -> eighExtraScratchBytes (sixEvalSize env nSh) elemB realB False)
-              ( \extraBuf (HVCons aV HVNil) (HVCons wV HVNil) ->
-                  let nDim = sixEvalSize (tvDims aV) nSh
-                   in lowerSymEighCPUGeneric nDim False extraBuf (tvPtr aV) (tvPtr wV) (tvPtr aV)
-              )
-              ( \ctx extraBuf (HVCons aV HVNil) (HVCons wV HVNil) ->
-                  let nDim = sixEvalSize (tvDims aV) nSh
-                   in lowerSymEighCPUSIMD ctx nDim False extraBuf (tvPtr aV) (tvPtr wV) (tvPtr aV)
-              )
-              (\env -> cudaSymEighLaunch (sixEvalSize env nSh))
-              ( \extraBuf (HVCons aV HVNil) (HVCons wV HVNil) ->
-                  let nDim = sixEvalSize (tvDims aV) nSh
-                   in cudaSymEighKernel nDim False extraBuf (tvPtr aV) (tvPtr wV) (tvPtr aV)
-              )
-          )
-      spec = attachKernelADRule (eigvalshADRule @n @a eigh) spec0
-   in callKernelPrim spec (HTCons a HTNil)
+  let nm = "blis_eigvalsh_" <> scalarName (Proxy @a)
+   in callKernelADRule1
+        nm
+        (eigvalshADRule @n @a eigh)
+        (\(HTCons a' HTNil) -> eigvalshBlockedST a')
+        (HTCons a HTNil)

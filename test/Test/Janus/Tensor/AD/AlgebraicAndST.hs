@@ -27,7 +27,7 @@ import Janus.Tensor.Compile
   )
 import Janus.Tensor.Contract (contract3, contract4)
 import Janus.Tensor.DSL
-import Janus.Tensor.IR (AccumProgram (..), AccumStmt (..), Expr, Ix, RawExpr (..), RawNode (..), STProgram (..), STStmt (..), Tab, buildNode, materialize)
+import Janus.Tensor.IR (AccumProgram (..), AccumStmt (..), Expr, Ix, RawExpr (..), RawNode (..), STMultiCall (..), STProgram (..), STStmt (..), Tab, buildNode, materialize)
 import Janus.Tensor.Index
 import Janus.Tensor.Lower.CPU
   ( AssocScanMode (..),
@@ -320,6 +320,7 @@ hasContractNode = \case
   NScatter _ _ _ _ _ _ valE -> hasContractExpr valE
   NRunAccum _ _ _ (AccumProgram stmts) -> any hasContractAccum stmts
   NRunST _ _ (STProgram stms _) -> any hasContractST stms
+  NRunSTOut _ call _ -> any hasContractST (smcStmts call)
   NKernelPrim _ _ _ -> False
   NInput {} -> False
   where
@@ -344,6 +345,9 @@ hasContractNode = \case
       STNewMTab _ _ n -> hasContractNode n
       STWriteMTab _ _ _ e -> hasContractExpr e
       STFor _ _ ss -> any hasContractST ss
+      STParFor _ _ ss -> any hasContractST ss
+      STReduce _ _ _ e _ -> hasContractExpr e
+      STContractUpdate {} -> True
       STWhen _ ss -> any hasContractST ss
       STWhile c ss -> hasContractExpr c || any hasContractST ss
 

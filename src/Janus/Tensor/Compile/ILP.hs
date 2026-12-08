@@ -91,7 +91,7 @@ import Janus.Tensor.Compile.ILP.Model
     extractFusionGraphMulti,
     solvePhase1Fusion,
   )
-import Janus.Tensor.Compile.ILP.Remat (RematResult (..), rematerializeForBudgetWithLayouts)
+import Janus.Tensor.Compile.ILP.Remat (RematResult (..), rematerializeForBudgetWithWork)
 import Janus.Tensor.Compile.ILP.Schedule
   ( aggressivePhase2Config,
     defaultPhase2Config,
@@ -110,6 +110,7 @@ import Janus.Tensor.Compile.Schedule
     SomeStage (..),
     kernelOutEntries,
     scheduleNode,
+    stMultiOutEntries,
   )
 import Janus.Tensor.Compile.CSE (cseRawNode)
 import Janus.Tensor.Contract.Hypergraph (CostModel (..))
@@ -120,6 +121,7 @@ import Janus.Tensor.IR
     IxExpr (..),
     KernelCall (..),
     RawNode (..),
+    STMultiCall (..),
     mkGuardedAffine,
     mkIndex,
     rawNodeDigest,
@@ -349,10 +351,11 @@ optimizeMultiNodeILPUncached ::
 optimizeMultiNodeILPUncached cfg planCfg dEnv roots0 = do
   let roots1 =
         [ let nCan = canonicalizeForILP n
-              nCSE = cseRawNode nCan
-           in if ilpRecognizeContractions cfg
-                then SomeRawNode (recognizeContractions nCSE)
-                else SomeRawNode nCSE
+              nRec =
+                if ilpRecognizeContractions cfg
+                  then recognizeContractions nCan
+                  else nCan
+           in SomeRawNode (cseRawNode nRec)
           | SomeRawNode n <- roots0
         ]
       solverCfg =
@@ -379,6 +382,10 @@ optimizeMultiNodeILPUncached cfg planCfg dEnv roots0 = do
             p1EnableDiagonal = ilpEnableDiagonalFusion cfg,
             p1EnableLayoutOpt = ilpEnableLayoutOpt cfg,
             p1EnableTriangleCuts = ilpOptTier cfg /= ILPTierFast,
+            p1ContractTopK = case ilpOptTier cfg of
+              ILPTierFast -> 1
+              ILPTierBalanced -> 3
+              ILPTierAggressive -> 6,
             p1MaxClusterSize = ilpMaxClusterSize cfg,
             p1MaxHorizDegree = ilpMaxHorizDegree cfg,
             p1TargetCUDA = ilpTargetCUDA cfg,
@@ -417,7 +424,7 @@ optimizeMultiNodeILPUncached cfg planCfg dEnv roots0 = do
       (finalClusters, finalSlotMap, finalStepSlots, finalExtraOffs, finalScratch, nRemats) =
         case ilpMemoryBudgetBytes cfg of
           Just budget ->
-            case rematerializeForBudgetWithLayouts layouts layoutDims solverCfg budget outDigSet allAliases ordered0 totalScratch0 of
+            case rematerializeForBudgetWithWork (p1ClusterWork p1Sol) layouts layoutDims solverCfg budget outDigSet allAliases ordered0 totalScratch0 of
               Just rr ->
                 (rrClusters rr, rrFallbackSlots rr, rrStepSlots rr, rrExtraOffsets rr, rrScratchBytes rr, rrNumRemats rr)
               Nothing ->
@@ -599,6 +606,8 @@ classicPlanToClusterPlan dEnv sp =
     stageToCluster :: (Int, SomeStage) -> [FusedCluster]
     stageToCluster (cid, SomeKernelStage callD call outs exB) =
       [ClusterKernelPrim cid callD call outs IM.empty exB]
+    stageToCluster (cid, SomeSTMultiStage callD call outs exB) =
+      [ClusterRunSTMulti cid callD call outs IM.empty exB]
     stageToCluster (cid, SomeStage dig (node :: RawNode sh b) nEl eB mTree exB) =
       case node of
         NInput {} -> []
@@ -622,6 +631,8 @@ classicPlanToClusterPlan dEnv sp =
           [ClusterRunAccum cid dig cm sh nEl eB prog]
         NRunST _ sh prog ->
           [ClusterRunST cid (Proxy @b) dig 100000 True sh nEl eB prog IM.empty 100001 [] exB]
+        NRunSTOut _ call _ ->
+          [ClusterRunSTMulti cid (smcDigest call) call (stMultiOutEntries dEnv call) IM.empty exB]
         NScan _ sh initE xs cv xv stepE ->
           let lv = max cv xv + 100000
            in [ClusterScanSeq cid sh nEl lv [SeqStepScan (SomeSeqScan dig (lv + 1) True nEl eB initE (mkIndex xs (RIxVar lv sh)) cv xv stepE)]]

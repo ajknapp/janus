@@ -76,6 +76,9 @@ instance ExpSIMD ParallelDejaFu where
 
 deriving newtype instance (SIMDShape n a) => Storable (SIMDVector ParallelDejaFu n a)
 deriving newtype instance (SIMDShape n a) => Storable (SIMDMask ParallelDejaFu n a)
+deriving newtype instance (SIMDShape n a, Num a) => Num (SIMDVector ParallelDejaFu n a)
+deriving newtype instance (SIMDShape n a, Fractional a) => Fractional (SIMDVector ParallelDejaFu n a)
+deriving newtype instance (SIMDShape n a, Floating a) => Floating (SIMDVector ParallelDejaFu n a)
 
 instance (SIMDShape n a, Num a) => ExpSIMDVec ParallelDejaFu n a where
   vzero = coerce (vzero @Identity @n @a)
@@ -205,6 +208,12 @@ type CPUSIMDCaps m e =
     ExpSIMDFloat e 2 Double,
     ExpSIMDFloat e 4 Double,
     ExpSIMDFloat e 8 Double,
+    Floating (e (SIMDVector e 4 Float)),
+    Floating (e (SIMDVector e 8 Float)),
+    Floating (e (SIMDVector e 16 Float)),
+    Floating (e (SIMDVector e 2 Double)),
+    Floating (e (SIMDVector e 4 Double)),
+    Floating (e (SIMDVector e 8 Double)),
     ExpSIMDReduce e 4 Float,
     ExpSIMDReduce e 8 Float,
     ExpSIMDReduce e 16 Float,

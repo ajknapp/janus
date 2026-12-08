@@ -718,7 +718,7 @@ tuneAllBLISKernels buildCfg benchCfg cpu outDir = do
       (64 * 64)
       (\k -> fromIntegral k * inject (0.1 :+ 0.05))
       matmul
-      (blisContractionChoiceSpace cpu 3 (ContractionDims 1 64 64 64 16 "c64" True False False))
+      (blisContractionChoiceSpace cpu 3 (ContractionDims 1 64 64 64 16 "cf64" True False False))
 
   -- Family 3b: runBLISDotComplex (Complex Double, 4096)
   let cDotTab :: Tab (IxFin 4096) (Expr (Complex Double)) -> Tab (IxFin 4096) (Expr (Complex Double)) -> Tab (IxFin 1) (Expr (Complex Double))

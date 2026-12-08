@@ -146,6 +146,8 @@ import Janus.Tensor.IR
     KernelCall (..),
     RawExpr (..),
     RawNode (..),
+    STMTabSlice (..),
+    STMultiCall (..),
     STProgram (..),
     STStmt (..),
     ScalarBinOp (..),
@@ -181,7 +183,9 @@ import Janus.Tensor.IR
     mkReindex,
     mkRunAccum,
     mkRunST,
+    mkRunSTOut,
     mkRunSTScalar,
+    mkSTMultiCall,
     mkScalarPrim,
     mkScan,
     mkScatter,
@@ -930,6 +934,7 @@ normalizeCustomADNode normFn rootNode = evalState (goN rootNode) Map.empty
       NScatter _ cm si sj v ix e -> mkScatter cm si sj v <$> goIxN ix <*> goE e
       NRunAccum _ cm s (AccumProgram stms) -> mkRunAccum cm s . AccumProgram <$> mapM goAccN stms
       NRunST _ s (STProgram stms r) -> mkRunST s . (`STProgram` r) <$> mapM goSTN stms
+      NRunSTOut _ call idx -> (\stms' -> mkRunSTOut (mkSTMultiCall stms' (smcOuts call)) idx) <$> mapM goSTN (smcStmts call)
       NScan _ s initE xs cv xv stepE -> (\ie xn se -> mkScan s ie xn cv xv se) <$> goE initE <*> goN xs <*> goE stepE
       NAssocScan _ m s xs -> mkAssocScan m s <$> goN xs
       NContract _ sr spec -> do
@@ -1004,6 +1009,16 @@ normalizeCustomADNode normFn rootNode = evalState (goN rootNode) Map.empty
       AccumParFor s v body -> AccumParFor s v <$> mapM goAccN body
       AccumWhen c body -> AccumWhen <$> goE c <*> mapM goAccN body
 
+    goSliceN :: STMTabSlice b -> State (Map.Map Digest SomeRawNodeAny) (STMTabSlice b)
+    goSliceN s =
+      STMTabSlice (smsTabId s)
+        <$> goE (smsRowOff s)
+        <*> goE (smsColOff s)
+        <*> goE (smsRows s)
+        <*> goE (smsCols s)
+        <*> goE (smsRowStride s)
+        <*> pure (smsOp s)
+
     goSTN :: STStmt -> State (Map.Map Digest SomeRawNodeAny) STStmt
     goSTN = \case
       STNewRef r e -> STNewRef r <$> goE e
@@ -1013,6 +1028,10 @@ normalizeCustomADNode normFn rootNode = evalState (goN rootNode) Map.empty
       STFor s v body -> STFor s v <$> mapM goSTN body
       STWhile c body -> STWhile <$> goE c <*> mapM goSTN body
       STWhen c body -> STWhen <$> goE c <*> mapM goSTN body
+      STParFor s v body -> STParFor s v <$> mapM goSTN body
+      STReduce m s v body rid -> STReduce m s v <$> goE body <*> pure rid
+      STContractUpdate sr mode sA sB sC tri ->
+        STContractUpdate sr mode <$> goSliceN sA <*> goSliceN sB <*> goSliceN sC <*> pure tri
 
 --------------------------------------------------------------------------------
 -- 5. Typed Singleton & IR Helpers
@@ -1253,6 +1272,14 @@ goExpr expr = do
     goHExpr HANil = pure ()
     goHExpr (HACons e rest) = goExpr e >> goHExpr rest
 
+goSliceMV :: STMTabSlice b -> State (Set.Set Digest, Int) ()
+goSliceMV s =
+  goExpr (smsRowOff s)
+    >> goExpr (smsColOff s)
+    >> goExpr (smsRows s)
+    >> goExpr (smsCols s)
+    >> goExpr (smsRowStride s)
+
 goST :: STStmt -> State (Set.Set Digest, Int) ()
 goST = \case
   STNewRef _ e -> goExpr e
@@ -1262,6 +1289,9 @@ goST = \case
   STFor _ v body -> bumpMV v >> mapM_ goST body
   STWhile c body -> goExpr c >> mapM_ goST body
   STWhen c body -> goExpr c >> mapM_ goST body
+  STParFor _ v body -> bumpMV v >> mapM_ goST body
+  STReduce _ _ v body _ -> bumpMV v >> goExpr body
+  STContractUpdate _ _ sA sB sC _ -> goSliceMV sA >> goSliceMV sB >> goSliceMV sC
 
 goAcc :: AccumStmt i a -> State (Set.Set Digest, Int) ()
 goAcc = \case
@@ -1280,6 +1310,7 @@ maxVarInNode node = snd (execState (goN node) (Set.empty, -1))
       NScatter _ _ _ _ v ix e -> bumpMV v >> goIx ix >> goExpr e
       NRunAccum _ _ _ (AccumProgram stms) -> mapM_ goAcc stms
       NRunST _ _ (STProgram stms _) -> mapM_ goST stms
+      NRunSTOut _ call _ -> mapM_ goST (smcStmts call)
       NScan _ _ initE _ cv xv stepE -> bumpMV cv >> bumpMV xv >> goExpr initE >> goExpr stepE
       NAssocScan {} -> pure ()
       NContract {} -> pure ()

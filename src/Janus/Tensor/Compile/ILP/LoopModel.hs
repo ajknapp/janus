@@ -50,9 +50,11 @@ module Janus.Tensor.Compile.ILP.LoopModel
 
     -- * Cluster-Level Entry Points
     extractRootContractionDims,
+    extractAllContractionDims,
     extractElementwiseProfile,
     solvePhase3ForCluster,
     solvePhase3TopK,
+    solvePhase3LinalgBlockSize,
   )
 where
 
@@ -274,10 +276,14 @@ pruneTileCands dim base =
     lastSafe (_ : xs) = lastSafe xs
 
 -- | Native SIMD vector lanes for a scalar byte width on a CPU profile.
+-- Complex types (@cf32@, @cf64@) use 4M SoA microkernels over real-component
+-- SIMD vectors of width @elemBytes / 2@.
 simdLanesCPU :: CPUProfile -> Text.Text -> Int -> Int
 simdLanesCPU cpu elemTag elemBytes
   | elemTag `elem` ["f32", "f64", "i32", "i64", "u32", "u64"] =
       max 1 (cpuSimdBytes cpu `div` max 1 elemBytes)
+  | elemTag `elem` ["cf32", "cf64", "c32", "c64"] =
+      max 1 (cpuSimdBytes cpu `div` max 1 (elemBytes `div` 2))
   | otherwise = 1
 
 -- | Eligible WMMA tile shape for a contraction given GPU profile & precision policy.
@@ -341,7 +347,8 @@ solvePhase3CPUContractionTopK cfg cpu maxK cd =
     nDim = max 1 (cdN cd)
     kDim = max 1 (cdK cd)
     eb = max 1 (cdElemBytes cd)
-    canSimd = cdIsStandardSR cd && p3Precision cfg /= PrecisionIEEE
+    isComplex = cdElemTag cd `elem` ["cf32", "cf64", "c32", "c64"]
+    canSimd = (cdIsStandardSR cd || cdElemTag cd == "f32" || cdElemTag cd == "f64") && p3Precision cfg /= PrecisionIEEE
     vecW = if canSimd then simdLanesCPU cpu (cdElemTag cd) eb else 1
     nVecRegs = max 8 (cpuNumVecRegs cpu)
     fmaPipes = max 1 (cpuFmaUnitsPerCore cpu * cpuFmaLatency cpu)
@@ -354,13 +361,19 @@ solvePhase3CPUContractionTopK cfg cpu maxK cd =
     bwDram = max 1.0e9 (cpuDramBandwidth cpu)
     peakFlops =
       max 1.0e9 $
-        if eb <= 4 then cpuPeakFlopsFloat cpu else cpuPeakFlopsDouble cpu
+        if eb <= 4 || cdElemTag cd == "cf32" then cpuPeakFlopsFloat cpu else cpuPeakFlopsDouble cpu
 
-    mrCands = pruneTileCands mDim [1, 2, 4, 6, 8, 12]
+    mrCands =
+      if isComplex
+        then pruneTileCands mDim [1, 2, 3, 4, 6]
+        else pruneTileCands mDim [1, 2, 4, 6, 8, 12]
     nrCands =
-      let raw = if vecW > 1 then [vecW, 2 * vecW, 3 * vecW, 4 * vecW] else [1, 2, 4, 8]
-          pruned = filter (\nr -> nr <= max vecW nDim && ceilDiv nr vecW <= max 1 (nVecRegs - 3)) raw
-       in if null pruned then [min nDim (max 1 vecW)] else nub pruned
+      let raw =
+            if isComplex
+              then if vecW > 1 then [2 * vecW] else [1, 2, 4]
+              else if vecW > 1 then [vecW, 2 * vecW, 3 * vecW, 4 * vecW] else [1, 2, 4, 8]
+          pruned = filter (\nr -> nr <= max (if isComplex then 2 * vecW else vecW) nDim && ceilDiv nr vecW <= max 1 (nVecRegs - 3)) raw
+       in if null pruned then [min nDim (max 1 (if isComplex then 2 * vecW else vecW))] else nub pruned
     mcCands = pruneTileCands mDim [8, 16, 32, 48, 64, 96, 128, 192, 256, 384]
     kcCands = pruneTileCands kDim [8, 16, 32, 64, 128, 256, 384, 512]
     ncCands = pruneTileCands nDim [16, 32, 64, 128, 256, 512, 1024, 2048]
@@ -399,10 +412,12 @@ solvePhase3CPUContractionTopK cfg cpu maxK cd =
       wMcNc <- addBilinearPairing mcVars ncVars
 
       -- Constraint 1: Exact SIMD vector register file capacity
-      -- Need MR * ceil(NR/V) accumulators + ceil(NR/V) B-vectors + 2 A-broadcast/tmp regs <= R_simd
+      -- Real: MR * ceil(NR/V) accumulators + ceil(NR/V) B-vectors + 2 A-broadcast/tmp regs <= R_simd
+      -- Complex 4M SoA: 2 * MR * ceil(NR/V) (re+im) accumulators + ceil(NR/V) B-vectors + 2 A-broadcast/tmp regs <= R_simd
       let regUsage (mr, nr) =
             let nVecs = ceilDiv nr vecW
-             in fromIntegral (mr * nVecs + nVecs + 2) :: Double
+                accMult = if isComplex then 2 else 1
+             in fromIntegral (accMult * mr * nVecs + nVecs + 2) :: Double
       addRowLe [(w, regUsage pair) | (pair, w) <- wReg] (fromIntegral nVecRegs)
 
       -- Constraint 2: Exact L1d working set (packed B micro-panel KC*NR + A micro-panel MR*KC)
@@ -702,7 +717,13 @@ solvePhase3GPUContractionTopK cfg gpu maxK cd =
     tnCands = pruneTileCands nDim [1, 2, 4, 8]
     bkRaw = pruneTileCands kDim [8, 16, 32]
     bkdbCands = [(bk, db) | bk <- bkRaw, db <- [False, True]]
-    splitKCands = if kDim >= 256 && bDim * mDim * nDim < numSMs * 4096 then [1, 2, 4] else [1]
+    splitKCands =
+      if cdIsStandardSR cd
+        && (cdElemTag cd == "f32" || cdElemTag cd == "f64")
+        && kDim >= 256
+        && bDim * mDim * nDim < numSMs * 4096
+        then [1, 2, 4]
+        else [1]
     travCands = [TravRowMajor, TravMortonZ, TravHilbert]
 
     -- Bank-conflict padding in elements (e.g. 4 bytes / eb or 1..4 elems)
@@ -1232,7 +1253,7 @@ solvePhase3GPUElementwiseTopK cfg gpu maxK ep =
               gmsThreadTile = if isTransp then [max 1 (t `div` min 8 t), 1] else [vw],
               gmsKTile = 1,
               gmsSplitK = 1,
-              gmsUseShared = isTransp,
+              gmsUseShared = isTransp || epHasStencil ep,
               gmsSmemPad = if isTransp then 1 else 0,
               gmsDoubleBuffer = False,
               gmsUseCpAsync = False,
@@ -1296,6 +1317,49 @@ extractRootContractionDims dEnv = \case
        in case sortOn (negate . length . bsK) cands of
             (best : _) -> Just best
             [] -> Nothing
+
+-- | Extract per-step contraction dimensions @(stepId, ContractionDims)@ for
+-- every 'CBinary' node in a 'ClusterContract''s 'ContractionTree', using the
+-- exact post-order step numbering shared by 'planContractScratch',
+-- 'lowerContractTreeCPU', 'lowerContractClusterCPU', 'launchContractTreeCUDA',
+-- and 'launchContractClusterCUDA'.
+extractAllContractionDims :: DimEnv -> FusedCluster -> [(Int, ContractionDims)]
+extractAllContractionDims dEnv = \case
+  ClusterContract
+    { ccSemiring = SomeSemiring (_ :: Proxy sr),
+      ccSpec = (spec :: ContractSpec i a),
+      ccTree = tree,
+      ccElemBytes = eb,
+      ccLeafPrologues = prols,
+      ccPostBindings = postBs
+    } ->
+      let hg = fromContractSpec dEnv spec
+          verts = hgVerts hg
+          dimOf ls = product [max 1 (IM.findWithDefault 1 v verts) | v <- ls]
+          isStd = isJust (eqT @sr @StandardSR)
+          eTag = scalarName (Proxy @a)
+          hasProl (CLeaf eid _) = IM.member eid prols
+          hasProl (CBinary {}) = False
+          collect :: Bool -> Int -> ContractionTree -> ([(Int, ContractionDims)], Int)
+          collect _ st0 (CLeaf _ _) = ([], st0 + 1)
+          collect isRoot st0 (CBinary meta l r) =
+            let (ls, st1) = collect False st0 l
+                (rs, st2) = collect False st1 r
+                cd =
+                  ContractionDims
+                    { cdBatch = dimOf (bsBatch meta),
+                      cdM = dimOf (bsM meta),
+                      cdN = dimOf (bsN meta),
+                      cdK = dimOf (bsK meta),
+                      cdElemBytes = eb,
+                      cdElemTag = eTag,
+                      cdIsStandardSR = isStd,
+                      cdHasPrologue = hasProl l || hasProl r,
+                      cdHasEpilogue = isRoot && not (null postBs)
+                    }
+             in (ls <> rs <> [(st2, cd)], st2 + 1)
+       in fst (collect True 0 tree)
+  _ -> []
 
 -- | Inspect a 'ClusterFor' to characterize its access pattern (transpose,
 -- inner reduction, stencil, flops\/elem, load\/store counts).
@@ -1431,20 +1495,49 @@ solvePhase3TopK ::
 solvePhase3TopK cfg dEnv maxK cl =
   case cl of
     ClusterContract {} ->
-      case extractRootContractionDims dEnv cl of
-        Nothing -> [(0.0, ClusterScheduleDefault)]
-        Just cd ->
-          case p3Hardware cfg of
-            HWProfileCPU cpu ->
-              [(o, ClusterScheduleCPU s) | (o, s) <- solvePhase3CPUContractionTopK cfg cpu maxK cd]
-            HWProfileGPU gpu ->
-              [(o, ClusterScheduleGPU s) | (o, s) <- solvePhase3GPUContractionTopK cfg gpu maxK cd]
+      case extractAllContractionDims dEnv cl of
+        [] -> [(0.0, ClusterScheduleDefault)]
+        [(_, cd)] -> solveSingleContract maxK cd
+        steps ->
+          let stepFlops (_, cd) =
+                fromIntegral (cdBatch cd)
+                  * fromIntegral (cdM cd)
+                  * fromIntegral (cdN cd)
+                  * fromIntegral (max 1 (cdK cd)) :: Double
+              domSid = case sortOn (negate . stepFlops) steps of
+                ((sid, _) : _) -> sid
+                [] -> 0
+              solvedSteps =
+                [ (sid, solveSingleContract (if sid == domSid then maxK else 1) cd)
+                  | (sid, cd) <- steps
+                ]
+              domCands = case lookup domSid solvedSteps of
+                Just cs@(_ : _) -> cs
+                _ -> [(0.0, ClusterScheduleDefault)]
+              otherBest =
+                [ (sid, case cs of ((o, s) : _) -> (o, s); [] -> (0.0, ClusterScheduleDefault))
+                  | (sid, cs) <- solvedSteps,
+                    sid /= domSid
+                ]
+              otherObjSum = sum [o | (_, (o, _)) <- otherBest]
+           in [ ( otherObjSum + domObj,
+                  ClusterScheduleContract
+                    (sortOn fst ((domSid, domSched) : [(sid, sc) | (sid, (_, sc)) <- otherBest]))
+                )
+                | (domObj, domSched) <- domCands
+              ]
     ClusterFor {} ->
       solveElemCluster
     ClusterAssocScan {} ->
       solveElemCluster
     _ -> [(0.0, ClusterScheduleDefault)]
   where
+    solveSingleContract k cd =
+      case p3Hardware cfg of
+        HWProfileCPU cpu ->
+          [(o, ClusterScheduleCPU s) | (o, s) <- solvePhase3CPUContractionTopK cfg cpu k cd]
+        HWProfileGPU gpu ->
+          [(o, ClusterScheduleGPU s) | (o, s) <- solvePhase3GPUContractionTopK cfg gpu k cd]
     solveElemCluster =
       case extractElementwiseProfile dEnv cl of
         Nothing -> [(0.0, ClusterScheduleDefault)]
@@ -1454,3 +1547,31 @@ solvePhase3TopK cfg dEnv maxK cl =
               [(o, ClusterScheduleCPU s) | (o, s) <- solvePhase3CPUElementwiseTopK cfg cpu maxK ep]
             HWProfileGPU gpu ->
               [(o, ClusterScheduleGPU s) | (o, s) <- solvePhase3GPUElementwiseTopK cfg gpu maxK ep]
+
+-- | Compute a hardware-calibrated blocked linear-algebra panel size @nb@ from
+-- the target 'HardwareProfile' (L1d cache capacity and SIMD width on CPU;
+-- per-block shared-memory capacity and warp width on GPU), clamped cleanly to
+-- @[16, 64]@ (and @<= n@ when @n > 0@).
+solvePhase3LinalgBlockSize ::
+  HardwareProfile ->
+  Int -> -- ^ Matrix dimension @n@ (0 if dynamic\/unconstrained)
+  Int -> -- ^ Element size in bytes (e.g., 4 for Float, 8 for Double, 16 for Complex Double)
+  Int
+solvePhase3LinalgBlockSize hw n elemBytes =
+  let eb = max 4 elemBytes
+      rawNb = case hw of
+        HWProfileCPU cpu ->
+          let l1Bytes = max 16384 (clSizeBytes (cpuL1d cpu))
+              -- Target 3 panel tiles fitting in ~60% of L1d: 3 * nb^2 * eb <= 0.6 * l1Bytes
+              budgetElems = max 256 ((l1Bytes * 3) `div` (5 * 3 * eb))
+              nbCache = floor (sqrt (fromIntegral budgetElems :: Double))
+              alignW = max 8 (cpuSimdBytes cpu `div` min 8 eb)
+           in (nbCache `div` alignW) * alignW
+        HWProfileGPU gpu ->
+          let smemBytes = max 16384 (gpuSmemPerBlockBytes gpu)
+              -- Target 2 panel tiles fitting in 50% of block shared memory, aligned to half-warp (16)
+              budgetElems = max 256 (smemBytes `div` (4 * eb))
+              nbSmem = floor (sqrt (fromIntegral budgetElems :: Double))
+           in (nbSmem `div` 16) * 16
+      clamped = max 16 (min 64 rawNb)
+   in if n <= 0 then clamped else max 1 (min n clamped)

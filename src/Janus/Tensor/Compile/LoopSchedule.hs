@@ -19,6 +19,8 @@ module Janus.Tensor.Compile.LoopSchedule
     -- * Smart Constructors & Inspection Helpers
     defaultCPUMicroSchedule,
     defaultGPUMicroSchedule,
+    lookupStepCPUSchedule,
+    lookupStepGPUSchedule,
     scheduleIsTiled,
     scheduleIsVectorized,
     scheduleUsesWMMA,
@@ -114,9 +116,13 @@ data GPUMicroSchedule = GPUMicroSchedule
   deriving stock (Eq, Ord, Show, Read, Lift)
 
 -- | Unified per-cluster Phase-3 schedule attached to a 'ClusterPlan'.
+-- For multi-step 'ContractionTree's (3+ operands), 'ClusterScheduleContract'
+-- attaches an independent Phase-3 micro-schedule keyed by each 'CBinary' node's
+-- post-order step index.
 data ClusterSchedule
   = ClusterScheduleCPU !CPUMicroSchedule
   | ClusterScheduleGPU !GPUMicroSchedule
+  | ClusterScheduleContract ![(Int, ClusterSchedule)]
   | ClusterScheduleDefault
   deriving stock (Eq, Ord, Show, Read, Lift)
 
@@ -159,6 +165,28 @@ defaultGPUMicroSchedule =
       gmsMinBlocksPerSM = 2
     }
 
+-- | Extract the CPU micro-schedule for contraction step @stepId@ (falling back
+-- to a single cluster-wide 'ClusterScheduleCPU' when not per-step).
+lookupStepCPUSchedule :: Int -> Maybe ClusterSchedule -> Maybe CPUMicroSchedule
+lookupStepCPUSchedule stepId = \case
+  Just (ClusterScheduleCPU cs) -> Just cs
+  Just (ClusterScheduleContract steps) ->
+    case lookup stepId steps of
+      Just (ClusterScheduleCPU cs) -> Just cs
+      _ -> Nothing
+  _ -> Nothing
+
+-- | Extract the GPU micro-schedule for contraction step @stepId@ (falling back
+-- to a single cluster-wide 'ClusterScheduleGPU' when not per-step).
+lookupStepGPUSchedule :: Int -> Maybe ClusterSchedule -> Maybe GPUMicroSchedule
+lookupStepGPUSchedule stepId = \case
+  Just (ClusterScheduleGPU gs) -> Just gs
+  Just (ClusterScheduleContract steps) ->
+    case lookup stepId steps of
+      Just (ClusterScheduleGPU gs) -> Just gs
+      _ -> Nothing
+  _ -> Nothing
+
 -- | Returns 'True' when a schedule performs explicit cache or shared-memory tiling.
 scheduleIsTiled :: ClusterSchedule -> Bool
 scheduleIsTiled = \case
@@ -166,6 +194,8 @@ scheduleIsTiled = \case
     not (null (cmsTileL1 c)) || not (null (cmsTileL2 c)) || not (null (cmsTileL3 c))
   ClusterScheduleGPU g ->
     gmsUseShared g || not (null (gmsGridTile g))
+  ClusterScheduleContract steps ->
+    any (scheduleIsTiled . snd) steps
   ClusterScheduleDefault -> False
 
 -- | Returns 'True' when a schedule enables explicit SIMD vectorization or
@@ -174,10 +204,14 @@ scheduleIsVectorized :: ClusterSchedule -> Bool
 scheduleIsVectorized = \case
   ClusterScheduleCPU c -> cmsVecWidth c > 1
   ClusterScheduleGPU g -> gmsVecLoadWidth g > 1
+  ClusterScheduleContract steps ->
+    any (scheduleIsVectorized . snd) steps
   ClusterScheduleDefault -> False
 
 -- | Returns 'True' when a schedule uses CUDA Tensor Core WMMA.
 scheduleUsesWMMA :: ClusterSchedule -> Bool
 scheduleUsesWMMA = \case
   ClusterScheduleGPU g -> isJust (gmsUseWMMA g)
+  ClusterScheduleContract steps ->
+    any (scheduleUsesWMMA . snd) steps
   _ -> False

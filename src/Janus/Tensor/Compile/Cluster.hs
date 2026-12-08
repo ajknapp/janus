@@ -38,6 +38,7 @@ module Janus.Tensor.Compile.Cluster
     clusterManifestOutputs,
     clusterExtraScratchBytes,
     clusterDeps,
+    clusterInputNames,
     clusterIsPureForRemat,
     clusterApproxWork,
 
@@ -57,6 +58,7 @@ import qualified Data.Kind as K
 import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy)
 import qualified Data.Set as Set
+import qualified Data.Text as Text
 import Data.Type.Equality ((:~:) (..))
 import Janus.Backend.C.Hardware (HardwareProfile)
 import Janus.Tensor.Algebra (SomeCommMonoid, SomeMonoid, SomeSemiring, TensorScalar)
@@ -77,6 +79,8 @@ import Janus.Tensor.IR
     KernelCall (..),
     RawExpr (..),
     RawNode (..),
+    STMTabSlice (..),
+    STMultiCall (..),
     STProgram (..),
     STStmt (..),
     mkAnnotateExpr,
@@ -288,6 +292,15 @@ data FusedCluster where
       crstExtraScratchBytes :: !Int
     } ->
     FusedCluster
+  ClusterRunSTMulti ::
+    { crsmId :: !Int,
+      crsmCallDigest :: !Digest,
+      crsmCall :: !(STMultiCall outs),
+      crsmOutputs :: ![(Digest, Int, Int)],
+      crsmInlinedInits :: !(IM.IntMap SomeSTInit),
+      crsmExtraScratchBytes :: !Int
+    } ->
+    FusedCluster
   ClusterKernelPrim ::
     { ckpId :: !Int,
       ckpCallDigest :: !Digest,
@@ -307,6 +320,7 @@ clusterId = \case
   ClusterContract {ccId = i} -> i
   ClusterRunAccum {craId = i} -> i
   ClusterRunST {crstId = i} -> i
+  ClusterRunSTMulti {crsmId = i} -> i
   ClusterKernelPrim {ckpId = i} -> i
 
 -- | Return all manifest buffer outputs @(digest, numElems, elemBytes)@ written
@@ -326,6 +340,8 @@ clusterManifestOutputs = \case
     [(d, n, eb)]
   ClusterRunST {crstDigest = d, crstManifest = m, crstNumElems = n, crstElemBytes = eb, crstPostBindings = post} ->
     [(d, n, eb) | m] <> bindingOuts post
+  ClusterRunSTMulti {crsmOutputs = outs} ->
+    outs
   ClusterKernelPrim {ckpOutputs = outs} ->
     outs
   where
@@ -343,6 +359,7 @@ clusterExtraScratchBytes = \case
   ClusterAssocScan {casExtraScratchBytes = b} -> b
   ClusterContract {ccExtraScratchBytes = b} -> b
   ClusterRunST {crstExtraScratchBytes = b} -> b
+  ClusterRunSTMulti {crsmExtraScratchBytes = b} -> b
   ClusterKernelPrim {ckpExtraScratchBytes = b} -> b
   _ -> 0
 
@@ -373,6 +390,8 @@ clusterDeps aliases cl =
           foldMap accStmtDeps stms
         ClusterRunST {crstProgram = STProgram stms _, crstInlinedInits = inits, crstPostBindings = post} ->
           foldMap (stStmtDeps inits) stms <> foldMap bindingDeps post
+        ClusterRunSTMulti {crsmCall = call, crsmInlinedInits = inits} ->
+          foldMap (stStmtDeps inits) (smcStmts call)
         ClusterKernelPrim {ckpCall = call, ckpArgPrologues = argProls} ->
           hNodeDepsWithProls argProls 0 (kcArgs call)
    in Set.difference rawDeps ownOuts
@@ -459,6 +478,10 @@ clusterDeps aliases cl =
       AccumParFor _ _ body -> foldMap accStmtDeps body
       AccumWhen c body -> exprDeps c <> foldMap accStmtDeps body
 
+    sliceDeps :: STMTabSlice b -> Set.Set Digest
+    sliceDeps s =
+      foldMap exprDeps [smsRowOff s, smsColOff s, smsRows s, smsCols s, smsRowStride s]
+
     stStmtDeps :: IM.IntMap SomeSTInit -> STStmt -> Set.Set Digest
     stStmtDeps inits = \case
       STNewRef _ e -> exprDeps e
@@ -471,6 +494,135 @@ clusterDeps aliases cl =
       STFor _ _ body -> foldMap (stStmtDeps inits) body
       STWhile c body -> exprDeps c <> foldMap (stStmtDeps inits) body
       STWhen c body -> exprDeps c <> foldMap (stStmtDeps inits) body
+      STParFor _ _ body -> foldMap (stStmtDeps inits) body
+      STReduce _ _ _ body _ -> exprDeps body
+      STContractUpdate _ _ sA sB sC _ -> sliceDeps sA <> sliceDeps sB <> sliceDeps sC
+
+-- | Collect all external 'NInput' tensor names directly referenced by a
+-- cluster (used by CUDA lowering to avoid loading unused device pointers).
+clusterInputNames :: Map.Map Digest Digest -> FusedCluster -> Set.Set Text.Text
+clusterInputNames aliases = \case
+  ClusterFor {cfBindings = bs} -> foldMap bindingIns bs
+  ClusterScanSeq {cssSteps = steps} -> foldMap stepIns steps
+  ClusterAssocScan {casPreBindings = pre, casInputExpr = inpE, casPostBindings = post} ->
+    foldMap bindingIns pre <> exprIns inpE <> foldMap bindingIns post
+  ClusterScatter {cscPreBindings = pre, cscScatters = scs} ->
+    foldMap bindingIns pre <> foldMap scatterIns scs
+  ClusterContract {ccSpec = spec, ccLeafPrologues = prols, ccPostBindings = post} ->
+    let opIns =
+          foldMap
+            ( \(eid, ContractOperand opN _) ->
+                case IM.lookup eid prols of
+                  Just (SomeLeafPrologue _ _ e) -> exprIns e
+                  Nothing -> nodeIns opN
+            )
+            (zip [0 ..] (csOperands spec))
+     in opIns <> foldMap bindingIns post
+  ClusterRunAccum {craProgram = AccumProgram stms} ->
+    foldMap accStmtIns stms
+  ClusterRunST {crstProgram = STProgram stms _, crstInlinedInits = inits, crstPostBindings = post} ->
+    foldMap (stStmtIns inits) stms <> foldMap bindingIns post
+  ClusterRunSTMulti {crsmCall = call, crsmInlinedInits = inits} ->
+    foldMap (stStmtIns inits) (smcStmts call)
+  ClusterKernelPrim {ckpCall = call, ckpArgPrologues = argProls} ->
+    hNodeIns argProls 0 (kcArgs call)
+  where
+    nodeIns :: RawNode k b -> Set.Set Text.Text
+    nodeIns = \case
+      NInput _ nm _ -> Set.singleton nm
+      NAnnotate d _ inner | Map.member d aliases -> nodeIns inner
+      NReindex d (MorphIso iso) inner | isOrdinalIdentityIso iso && Map.member d aliases -> nodeIns inner
+      _ -> Set.empty
+
+    bindingIns (SomeClusterBinding {cbExpr = e}) = exprIns e
+
+    stepIns (SeqStepBind b) = bindingIns b
+    stepIns (SeqStepScan s) = scanIns s
+
+    scanIns (SomeSeqScan {ssInitExpr = iE, ssInputExpr = xE, ssStepExpr = sE}) =
+      exprIns iE <> exprIns xE <> exprIns sE
+    scanIns (SomeSeqAssocScan {sasInputExpr = xE}) = exprIns xE
+
+    scatterIns (SomeScatterOp {scDstIx = ix, scValExpr = vE}) =
+      ixIns ix <> exprIns vE
+
+    hNodeIns :: IM.IntMap SomeKernelArgPrologue -> Int -> HNodeArgs specs -> Set.Set Text.Text
+    hNodeIns _ _ HNNil = Set.empty
+    hNodeIns prols idx (HNCons n rest) =
+      let thisIn = case IM.lookup idx prols of
+            Just (SomeKernelArgPrologue _ _ e _) -> exprIns e
+            Nothing -> nodeIns n
+       in thisIn <> hNodeIns prols (idx + 1) rest
+
+    hExprIns :: HExprArgs ts -> Set.Set Text.Text
+    hExprIns HANil = Set.empty
+    hExprIns (HACons e rest) = exprIns e <> hExprIns rest
+
+    ixIns :: IxExpr k -> Set.Set Text.Text
+    ixIns = \case
+      RIxPair a b -> ixIns a <> ixIns b
+      RIxFst p -> ixIns p
+      RIxSnd p -> ixIns p
+      RIxInL _ a -> ixIns a
+      RIxInR _ b -> ixIns b
+      RIxTag _ a -> ixIns a
+      RIxUntag a -> ixIns a
+      RIxApplyIso _ a -> ixIns a
+      RIxApplyPrism _ a -> ixIns a
+      RIxFromOrd _ e -> exprIns e
+      _ -> Set.empty
+
+    exprIns :: RawExpr b -> Set.Set Text.Text
+    exprIns = \case
+      ELit {} -> Set.empty
+      EScalarVar {} -> Set.empty
+      EOrd _ ix -> ixIns ix
+      EShapeSize {} -> Set.empty
+      EUnOp _ _ x -> exprIns x
+      EBinOp _ _ x y -> exprIns x <> exprIns y
+      ECmp _ _ x y -> exprIns x <> exprIns y
+      ESelect _ c t f -> exprIns c <> exprIns t <> exprIns f
+      EIf _ c t f -> exprIns c <> exprIns t <> exprIns f
+      ELet _ _ rhs body -> exprIns rhs <> exprIns body
+      ECast _ x -> exprIns x
+      ERealPart _ x -> exprIns x
+      EImagPart _ x -> exprIns x
+      EMkComplex _ r i -> exprIns r <> exprIns i
+      EIndex _ n ix -> nodeIns n <> ixIns ix
+      EReduce _ _ _ _ body -> exprIns body
+      EScalarPrim _ _ args -> hExprIns args
+      EAnnotate _ _ x -> exprIns x
+      EReadSTRef {} -> Set.empty
+      EReadMTab _ _ _ ix -> ixIns ix
+      ERunSTScalar _ (STProgram stms r) ->
+        foldMap (stStmtIns IM.empty) stms <> exprIns r
+      EGuardedAffine _ _ ix _ body -> ixIns ix <> exprIns body
+
+    accStmtIns :: AccumStmt k b -> Set.Set Text.Text
+    accStmtIns = \case
+      AccumWrite ix e -> ixIns ix <> exprIns e
+      AccumParFor _ _ body -> foldMap accStmtIns body
+      AccumWhen c body -> exprIns c <> foldMap accStmtIns body
+
+    sliceIns :: STMTabSlice b -> Set.Set Text.Text
+    sliceIns s =
+      foldMap exprIns [smsRowOff s, smsColOff s, smsRows s, smsCols s, smsRowStride s]
+
+    stStmtIns :: IM.IntMap SomeSTInit -> STStmt -> Set.Set Text.Text
+    stStmtIns inits = \case
+      STNewRef _ e -> exprIns e
+      STWriteRef _ e -> exprIns e
+      STNewMTab tid _ n ->
+        case IM.lookup tid inits of
+          Just (SomeSTInit _ _ e) -> exprIns e
+          Nothing -> nodeIns n
+      STWriteMTab _ _ ix e -> ixIns ix <> exprIns e
+      STFor _ _ body -> foldMap (stStmtIns inits) body
+      STWhile c body -> exprIns c <> foldMap (stStmtIns inits) body
+      STWhen c body -> exprIns c <> foldMap (stStmtIns inits) body
+      STParFor _ _ body -> foldMap (stStmtIns inits) body
+      STReduce _ _ _ body _ -> exprIns body
+      STContractUpdate _ _ sA sB sC _ -> sliceIns sA <> sliceIns sB <> sliceIns sC
 
 -- | Whether a cluster is pure and deterministic (safe to rematerialize during
 -- Checkmate-style activation checkpointing).
@@ -498,6 +650,8 @@ clusterApproxWork = \case
     fromIntegral (max 1 n) * 4.0
   ClusterRunST {crstNumElems = n} ->
     fromIntegral (max 1 n) * 8.0
+  ClusterRunSTMulti {crsmOutputs = outs} ->
+    fromIntegral (max 1 (sum [n | (_, n, _) <- outs])) * 12.0
   ClusterKernelPrim {ckpOutputs = outs} ->
     fromIntegral (max 1 (sum [n | (_, n, _) <- outs])) * 16.0
 

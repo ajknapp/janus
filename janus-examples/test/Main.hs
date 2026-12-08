@@ -6,6 +6,7 @@
 module Main (main) where
 
 import Control.Exception (SomeException, evaluate, try)
+import Control.Monad (when)
 import qualified Codec.Compression.Zlib as Zlib
 import Data.Bits (shiftL, (.|.))
 import qualified Data.ByteString as BS
@@ -710,7 +711,11 @@ validationAndLoadingTests =
             )
             [0 .. 3]
 
-          let hotCfg =
+          let stableCfg =
+                MD.defaultMDConfig
+                  { MD.mdSteps = 5
+                  }
+              hotCfg =
                 MD.defaultMDConfig
                   { MD.mdDt = 2.0,
                     MD.mdInitTemp = 100.0,
@@ -722,21 +727,31 @@ validationAndLoadingTests =
                     MD.mdInitTemp = 1.0e14,
                     MD.mdSteps = 5
                   }
-              checkMDRun lbl sub cfg = do
+              checkMDRes tag res = do
+                let ps = MD.mdrFinalPos res
+                    recs = MD.mdrRecords res
+                assertBool (tag ++ " finalPos all finite in [0, 6.4)") (VS.all (\v -> not (isNaN v || isInfinite v) && v >= 0.0 && v < boxL) ps)
+                assertBool (tag ++ " records all finite") (all (\r -> not (isNaN (MD.mrPotential r) || isInfinite (MD.mrPotential r) || isNaN (MD.mrKinetic r) || isInfinite (MD.mrKinetic r))) recs)
+              checkMDRun checkIOParity lbl sub cfg = do
                 resIO <- MD.runMD (CommonOpts (dir </> (sub ++ "-io")) (dir </> "cache") BackendIO (Just 42) OptModeClassic) cfg
                 resC <- MD.runMD (CommonOpts (dir </> (sub ++ "-c")) (dir </> "cache") BackendC (Just 42) OptModeClassic) cfg
-                let checkMDRes tag res = do
-                      let ps = MD.mdrFinalPos res
-                          recs = MD.mdrRecords res
-                      assertBool (tag ++ " finalPos all finite in [0, 6.4)") (VS.all (\v -> not (isNaN v || isInfinite v) && v >= 0.0 && v < boxL) ps)
-                      assertBool (tag ++ " records all finite") (all (\r -> not (isNaN (MD.mrPotential r) || isInfinite (MD.mrPotential r) || isNaN (MD.mrKinetic r) || isInfinite (MD.mrKinetic r))) recs)
+                resILP <- MD.runMD (CommonOpts (dir </> (sub ++ "-ilp")) (dir </> "cache") BackendC (Just 42) OptModeILP) cfg
                 checkMDRes (lbl ++ " IO") resIO
                 checkMDRes (lbl ++ " C") resC
+                checkMDRes (lbl ++ " C-ILP") resILP
                 assertBool
-                  (lbl ++ " IO vs C parity")
-                  (VS.and (VS.zipWith (\a b -> abs (a - b) < 1e-8) (MD.mdrFinalPos resIO) (MD.mdrFinalPos resC)))
-          checkMDRun "MD hot" "hot" hotCfg
-          checkMDRun "MD extreme" "extreme" extremeCfg,
+                  (lbl ++ " C classic vs ILP parity")
+                  (VS.and (VS.zipWith (\a b -> abs (a - b) < 1e-8) (MD.mdrFinalPos resC) (MD.mdrFinalPos resILP)))
+                when checkIOParity $
+                  assertBool
+                    (lbl ++ " IO vs C parity")
+                    (VS.and (VS.zipWith (\a b -> abs (a - b) < 1e-8) (MD.mdrFinalPos resIO) (MD.mdrFinalPos resC)))
+          -- Well-conditioned NVE run checks full IO vs C parity; extreme/chaotic runs
+          -- (K ~ 1e36 / v*dt ~ 1e17) amplify 1-ULP hardware FMA contraction (-mfma)
+          -- by ~1e18 across periodic wrapping, so verify boundedness + C classic/ILP parity.
+          checkMDRun True "MD stable" "stable" stableCfg
+          checkMDRun False "MD hot" "hot" hotCfg
+          checkMDRun False "MD extreme" "extreme" extremeCfg,
       testCase "MCTS.validateConfig rejects simulations <= 0 and non-finite exploration; allows finite negative exploration" $ do
         let assertRejects label cfg = do
               threw <- (MCTS.validateConfig cfg >> pure False) `catchIOError` (\_ -> pure True)

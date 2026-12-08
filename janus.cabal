@@ -192,13 +192,13 @@ library
                       Janus.Tensor.IR
                       Janus.Tensor.Index
                       Janus.Tensor.Linalg
+                      Janus.Tensor.Linalg.BlockedST
                       Janus.Tensor.Linear
                       Janus.Tensor.Lower.CPU
                       Janus.Tensor.Lower.CPU.BLIS
-                      Janus.Tensor.Lower.CPU.Linalg
                       Janus.Tensor.Lower.CUDA
                       Janus.Tensor.Lower.CUDA.Kernels
-                      Janus.Tensor.Lower.CUDA.Linalg
+                      Janus.Tensor.Lower.Vectorize
                       Janus.Tensor.PRNG
                       Janus.Tensor.Pack
                       Janus.Tensor.ST

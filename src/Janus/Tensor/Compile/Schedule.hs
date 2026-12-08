@@ -24,6 +24,7 @@ module Janus.Tensor.Compile.Schedule
     stageExtraScratch,
     stageKeyDigest,
     kernelOutEntries,
+    stMultiOutEntries,
     BufferSlot (..),
     ScheduledPlan (..),
     scheduleNode,
@@ -69,12 +70,18 @@ import Janus.Tensor.IR
     KernelCall (..),
     RawExpr (..),
     RawNode (..),
+    STMTabSlice (..),
+    STMultiCall (..),
+    STOutSpecs (..),
     STProgram (..),
     STStmt (..),
     kernelAllOutDigests,
     kernelOutDigest,
     rawNodeDigest,
     rawNodeShape,
+    stMultiAllOutDigests,
+    stMultiOutDigest,
+    stOutSpecsShapes,
   )
 import Janus.Tensor.Index (DimEnv, sixEvalSize, sixStaticSize)
 
@@ -120,18 +127,41 @@ data SomeStage where
       sksExtraScratchBytes :: !Int
     } ->
     SomeStage
+  SomeSTMultiStage ::
+    { sstsCallDigest :: !Digest,
+      sstsCall :: !(STMultiCall outs),
+      sstsOutputs :: ![(Digest, Int, Int)],
+      sstsExtraScratchBytes :: !Int
+    } ->
+    SomeStage
 
 stageKeyDigest :: SomeStage -> Digest
 stageKeyDigest (SomeStage {stDigest = d}) = d
 stageKeyDigest (SomeKernelStage {sksCallDigest = d}) = d
+stageKeyDigest (SomeSTMultiStage {sstsCallDigest = d}) = d
 
 stageOutputs :: SomeStage -> [(Digest, Int, Int)]
 stageOutputs (SomeStage {stDigest = d, stNumElems = n, stElemBytes = eb}) = [(d, n, eb)]
 stageOutputs (SomeKernelStage {sksOutputs = outs}) = outs
+stageOutputs (SomeSTMultiStage {sstsOutputs = outs}) = outs
 
 stageExtraScratch :: SomeStage -> Int
 stageExtraScratch (SomeStage {stExtraScratchBytes = b}) = b
 stageExtraScratch (SomeKernelStage {sksExtraScratchBytes = b}) = b
+stageExtraScratch (SomeSTMultiStage {sstsExtraScratchBytes = b}) = b
+
+-- | Compute @(outDigest, numElems, elemBytes)@ for every output of a
+-- multi-output 'STMultiCall'.
+stMultiOutEntries :: DimEnv -> STMultiCall outs -> [(Digest, Int, Int)]
+stMultiOutEntries env call = go 0 (smcOuts call)
+  where
+    callD = smcDigest call
+    go :: forall os. Int -> STOutSpecs os -> [(Digest, Int, Int)]
+    go _ STONil = []
+    go !k h@(STOCons {}) = goCons k h
+    goCons :: forall sh b rs. (TensorScalar b) => Int -> STOutSpecs ('(sh, b) ': rs) -> [(Digest, Int, Int)]
+    goCons !k (STOCons sh _ rest) =
+      (stMultiOutDigest callD k, sixEvalSize env sh, sizeOf (undefined :: b)) : go (k + 1) rest
 
 -- | Compute @(outDigest, numElems, elemBytes)@ for every output of a
 -- multi-output 'KernelCall'.
@@ -244,6 +274,7 @@ stStmtsExtraBytes env = sum . map go
       STFor _ _ body -> stStmtsExtraBytes env body
       STWhile _ body -> stStmtsExtraBytes env body
       STWhen _ body -> stStmtsExtraBytes env body
+      STParFor _ _ body -> stStmtsExtraBytes env body
       _ -> 0
 
 -- | Compute exact 64-byte-aligned scratchpad bytes required for multi-block
@@ -273,6 +304,8 @@ stageExtraBytes env node mTree = case node of
       Nothing -> 0
   NRunST _ _ (STProgram stms _) ->
     stStmtsExtraBytes env stms
+  NRunSTOut _ call _ ->
+    stStmtsExtraBytes env (smcStmts call)
   NAssocScan _ (SomeMonoid (_ :: Proxy op)) s _ ->
     assocScanScratchBytes (sizeOf (undefined :: MonoidAcc op a)) (sixEvalSize env s)
   NKernelPrim _ call _ ->
@@ -373,6 +406,26 @@ scheduleNode planCfg env root =
             let outs = kernelOutEntries env call
                 extraB = align64 (kpExtraScratchBytes (kcSpec call) env)
                 stg = SomeKernelStage callD call outs extraB
+            modify' $ \st ->
+              st
+                { csRevStages = stg : csRevStages st,
+                  csDeps = Map.insert callD deps (csDeps st)
+                }
+            pure outDig
+      NRunSTOut outDig call _ -> do
+        let callD = smcDigest call
+        seen <- gets (Set.member callD . csVisited)
+        if seen
+          then pure outDig
+          else do
+            let outDigs = stMultiAllOutDigests call
+            modify' (\st -> st {csVisited = foldl (flip Set.insert) (Set.insert callD (csVisited st)) outDigs})
+            let isSt = allOutShapesStatic (stOutSpecsShapes (smcOuts call))
+            modify' (\st -> st {csAllStatic = csAllStatic st && isSt})
+            deps <- concat <$> mapM visitSTStmt (smcStmts call)
+            let outs = stMultiOutEntries env call
+                extraB = stStmtsExtraBytes env (smcStmts call)
+                stg = SomeSTMultiStage callD call outs extraB
             modify' $ \st ->
               st
                 { csRevStages = stg : csRevStages st,
@@ -500,6 +553,10 @@ scheduleNode planCfg env root =
       AccumParFor _ _ body -> concat <$> mapM visitAccStmt body
       AccumWhen c body -> (<>) <$> visitExpr c <*> (concat <$> mapM visitAccStmt body)
 
+    visitSlice :: STMTabSlice b -> State CollectState [Digest]
+    visitSlice s =
+      concat <$> mapM visitExpr [smsRowOff s, smsColOff s, smsRows s, smsCols s, smsRowStride s]
+
     visitSTStmt :: STStmt -> State CollectState [Digest]
     visitSTStmt = \case
       STNewRef _ e -> visitExpr e
@@ -509,6 +566,9 @@ scheduleNode planCfg env root =
       STFor _ _ body -> concat <$> mapM visitSTStmt body
       STWhile c body -> (<>) <$> visitExpr c <*> (concat <$> mapM visitSTStmt body)
       STWhen c body -> (<>) <$> visitExpr c <*> (concat <$> mapM visitSTStmt body)
+      STParFor _ _ body -> concat <$> mapM visitSTStmt body
+      STReduce _ _ _ body _ -> visitExpr body
+      STContractUpdate _ _ sA sB sC _ -> concat <$> mapM visitSlice [sA, sB, sC]
 
 -- | First-fit interval packing of @(defIdx, lastUseIdx, digest, sizeBytes, nElems, elemB)@
 -- into a single contiguous byte buffer.

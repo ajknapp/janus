@@ -38,15 +38,17 @@ module Janus.Tensor.Lower.CUDA.Kernels
     CUDAIndexMap (..),
     gemmStridesToIndexMaps,
 
-    -- * Bank-Conflict-Free Tiled 2D Transpose
+    -- * Bank-Conflict-Free Tiled 2D / Batched N-D Transpose
     cudaTiledTransposeKernel,
     cudaTiledTransposeKernelWithIO,
+    cudaTiledTransposeBatchedKernelWithIO,
 
     -- * Generalized 2D Register-Tiled / Double-Buffered / cp.async GEMM
     GemmStrides (..),
     cudaRegTiledGemmKernel,
     cudaRegTiledGemmKernelWithIO,
     cudaRegTiledGemmKernelWithSplitK,
+    cudaRegTiledGemmKernelFull,
     canUseWarpTiledGemmFP32,
     cudaWarpTiledGemmFP32Kernel,
     cudaWarpTiledGemmFP32KernelWithIO,
@@ -54,13 +56,17 @@ module Janus.Tensor.Lower.CUDA.Kernels
     -- * CUDA Tensor Core WMMA GEMM Kernels (TF32 / FP16 / BF16)
     cudaWMMAGemmTF32Kernel,
     cudaWMMAGemmTF32KernelWithIO,
+    cudaWMMAGemmTF32MultiWarpWithIO,
     cudaWMMAMatmulFP16Kernel,
     cudaWMMAMatmulFP16KernelWithIO,
     cudaWMMAMatmulBF16Kernel,
     cudaWMMAMatmulBF16KernelWithIO,
 
-    -- * Real Warp-Shuffle Reductions (Scalars & SIMDPair)
+    -- * Real Warp-Shuffle Reductions & Scans (Scalars & SIMDPair)
+    monoidSupportsWarpShfl,
     cudaWarpReduceVal,
+    cudaWarpScanInclusiveVal,
+    cudaWarpBlockScanAcc,
 
     -- * Coalesced 128-bit float4 / double2 Copy
     cudaVecCopyKernel,
@@ -72,11 +78,11 @@ import Control.Monad.Reader (ask)
 import Data.Int (Int32, Int64)
 import Data.Proxy (Proxy (..))
 import Data.Type.Equality ((:~:) (Refl))
-import Data.Typeable (eqT)
+import Data.Typeable (Typeable, eqT)
 import Data.Word (Word16, Word32, Word64)
 import Foreign.Ptr (Ptr)
 import Foreign.Storable (Storable (sizeOf))
-import GHC.TypeNats (KnownNat)
+import GHC.TypeNats (KnownNat, natVal)
 import Janus.Backend.C.CUDA
   ( CUDAThreadInfo (..),
     CmdAsyncCopy (..),
@@ -96,11 +102,13 @@ import Janus.Expression.Bits (ExpBits (..))
 import Janus.Expression.Bool (ExpBool (..))
 import Janus.Expression.Cast (ExpIntegralCast (..), ExpPtrCast (..))
 import Janus.Expression.Cond (ExpCond (..))
+import Janus.Expression.Eq (ExpEq (..))
 import Janus.Expression.Integral (ExpIntegral (..))
 import Janus.Expression.Ord (ExpOrd (..))
 import Janus.Expression.SIMD (CmdSIMDMem (..), ExpSIMD (..), ExpSIMDVec (..))
 import Janus.SPMD.Types (ExpPair (..), SIMDPair)
 import Janus.Tensor.Algebra (StandardSR, TensorMonoid (..), TensorScalar, TensorSemiring (..))
+import Janus.Tensor.Compile.Layout (TriOrder (..))
 import Janus.Tensor.Compile.LoopSchedule (TileTraversalOrder (..))
 import Janus.Typed (JanusTyped)
 
@@ -230,6 +238,25 @@ cudaTiledTransposeKernelWithIO ::
   (e Int64 -> e a -> m ()) -> -- writeDst(dstFlatIdx, val)
   m ()
 cudaTiledTransposeKernelWithIO pSmem trav tDim blkRows rows cols srcIn writeDst =
+  cudaTiledTransposeBatchedKernelWithIO pSmem trav 1 tDim blkRows rows cols srcIn writeDst
+
+-- | Batched N-D bank-conflict-free @__shared__@ tiled transpose using
+-- @blockIdx.z@ as the outer batch index (@dst[b, j, i] = src[b, i, j]@),
+-- honoring @smemPad@ from Phase-3 'GPUMicroSchedule'.
+cudaTiledTransposeBatchedKernelWithIO ::
+  forall a smemElems m e.
+  (CmdCUDA m e, TensorScalar a, KnownNat smemElems) =>
+  Proxy smemElems ->
+  TileTraversalOrder ->
+  Int -> -- smemPad (>= 1 for bank-conflict elimination)
+  Int -> -- tile size T (8, 16, or 32)
+  Int -> -- blockRows (<= T, e.g. 8 or 16)
+  Int -> -- src rows (dst cols)
+  Int -> -- src cols (dst rows)
+  CUDAInputSource m e a -> -- src (ptr or virtual prologue)
+  (e Int64 -> e a -> m ()) -> -- writeDst(dstFlatIdx, val)
+  m ()
+cudaTiledTransposeBatchedKernelWithIO pSmem trav smemPad0 tDim blkRows rows cols srcIn writeDst =
   withJanusType @a @e $
     withJanusType @Int64 @e $
       withJanusType @Bool @e $ do
@@ -238,14 +265,16 @@ cudaTiledTransposeKernelWithIO pSmem trav tDim blkRows rows cols srcIn writeDst 
             ty = toIntegral (_cudaThreadInfoThreadIdxY ti) :: e Int64
             rawBx = toIntegral (_cudaThreadInfoBlockIdxX ti) :: e Int64
             rawBy = toIntegral (_cudaThreadInfoBlockIdxY ti) :: e Int64
+            bz = toIntegral (_cudaThreadInfoBlockIdxZ ti) :: e Int64
             gX = (cols + tDim - 1) `div` tDim
             gY = (rows + tDim - 1) `div` tDim
             (bx, by) = cudaSwizzleTileCoords2D trav gX gY rawBx rawBy
             tE = fromIntegral tDim :: e Int64
-            padStride = fromIntegral (tDim + 1) :: e Int64
+            padStride = fromIntegral (tDim + max 1 smemPad0) :: e Int64
             brE = fromIntegral blkRows :: e Int64
             rowsE = fromIntegral rows :: e Int64
             colsE = fromIntegral cols :: e Int64
+            batchOff = bz * rowsE * colsE
             steps = (tDim + blkRows - 1) `div` blkRows
             hint = LoopHint {lhUnroll = if steps > 1 then Just steps else Nothing, lhIvdep = True, lhStep = 1}
             readSrc off = case srcIn of
@@ -260,7 +289,7 @@ cudaTiledTransposeKernelWithIO pSmem trav tDim blkRows rows cols srcIn writeDst 
                 yLocal = ty + dy
                 inY = inY0 + dy
             whenM_ ((yLocal `lt` tE) `land` (inY `lt` rowsE) `land` (inX `lt` colsE)) $ do
-              v <- readSrc (inY * colsE + inX)
+              v <- readSrc (batchOff + inY * colsE + inX)
               pokeElemOff sTile v (yLocal * padStride + tx)
           syncBlock
           -- Coalesced transposed store (or fused epilogue) from padded shared tile
@@ -272,7 +301,7 @@ cudaTiledTransposeKernelWithIO pSmem trav tDim blkRows rows cols srcIn writeDst 
                 outY = outY0 + dy
             whenM_ ((yLocal `lt` tE) `land` (outY `lt` colsE) `land` (outX `lt` rowsE)) $ do
               v <- peekElemOff sTile (tx * padStride + yLocal)
-              writeDst (outY * rowsE + outX) v
+              writeDst (batchOff + outY * rowsE + outX) v
 
 --------------------------------------------------------------------------------
 -- 3. Generalized 2D Register-Tiled + Double-Buffered + cp.async GEMM
@@ -427,6 +456,70 @@ cudaRegTiledGemmKernelWithSplitK ::
   (e Int64 -> e Int64 -> e Int64 -> e a -> m ()) -> -- writeOut(b, m, n, val)
   m ()
 cudaRegTiledGemmKernelWithSplitK pSR pSmemA pSmemB trav bxDim byDim tm tn bk unrollK splitK0 smemPad useDoubleBuf useCpAsync mDim nDim kDim aMap bMap aSrc bSrc writeOut =
+  cudaRegTiledGemmKernelFull
+    pSR
+    pSmemA
+    pSmemB
+    trav
+    Nothing
+    bxDim
+    byDim
+    tm
+    tn
+    bk
+    unrollK
+    splitK0
+    smemPad
+    useDoubleBuf
+    useCpAsync
+    mDim
+    nDim
+    kDim
+    aMap
+    bMap
+    aSrc
+    bSrc
+    (\_ b m n v -> writeOut b m n v)
+
+-- | Full-featured 2D register-tiled GEMM supporting:
+--
+-- * 16-byte @cp.async.cg@ staging when contiguous and 16-byte aligned (falling
+--   back to element-wide @cp.async@ or scalar loads otherwise),
+-- * Triangular output CTA skipping ('Maybe TriOrder') for packed triangular
+--   symmetric contractions (~2× FLOP & memory reduction),
+-- * Both atomic and 2-stage partial-buffer Split-K (passes @skIdx@ to @writeOut@).
+cudaRegTiledGemmKernelFull ::
+  forall sr a smemAElems smemBElems m e.
+  ( CmdCUDA m e,
+    TensorSemiring sr a,
+    KnownNat smemAElems,
+    KnownNat smemBElems
+  ) =>
+  Proxy sr ->
+  Proxy smemAElems ->
+  Proxy smemBElems ->
+  TileTraversalOrder ->
+  Maybe TriOrder -> -- Optional packed-triangular CTA + element skip
+  Int -> -- bx (blockDim.x)
+  Int -> -- by (blockDim.y)
+  Int -> -- tm (thread rows)
+  Int -> -- tn (thread cols)
+  Int -> -- bk (K strip width)
+  Int -> -- unrollK (inner K-loop unroll factor)
+  Int -> -- splitK (number of K-slices along blockIdx.z)
+  Int -> -- smemPad (elements)
+  Bool -> -- useDoubleBuf
+  Bool -> -- useCpAsync
+  Int -> -- mDim
+  Int -> -- nDim
+  Int -> -- kDim
+  CUDAIndexMap e -> -- A index map (batch, m, k)
+  CUDAIndexMap e -> -- B index map (batch, k, n)
+  CUDAInputSource m e a -> -- A source
+  CUDAInputSource m e a -> -- B source
+  (e Int64 -> e Int64 -> e Int64 -> e Int64 -> e a -> m ()) -> -- writeOut(skIdx, b, m, n, val)
+  m ()
+cudaRegTiledGemmKernelFull pSR pSmemA pSmemB trav mTriOut bxDim byDim tm tn bk unrollK splitK0 smemPad useDoubleBuf useCpAsync mDim nDim kDim aMap bMap aSrc bSrc writeOut =
   withJanusType @a @e $
     withJanusType @Int64 @e $
       withJanusType @Bool @e $ do
@@ -454,156 +547,239 @@ cudaRegTiledGemmKernelWithSplitK pSR pSmemA pSmemB trav bxDim byDim tm tn bk unr
             mE = fromIntegral mDim :: e Int64
             nE = fromIntegral nDim :: e Int64
             kE = fromIntegral kDim :: e Int64
-            padAE = fromIntegral (bk + smemPad) :: e Int64
-            padBE = fromIntegral (bn + smemPad) :: e Int64
-            stageASize = bmE * padAE
-            stageBSize = bkE * padBE
-            tidFlat = ty * bxE + tx
-            nThreads = fromIntegral (bxDim * byDim) :: e Int64
-            aTileTotal = bm * bk
-            bTileTotal = bk * bn
-            aLoadsPerThr = (aTileTotal + bxDim * byDim - 1) `div` (bxDim * byDim)
-            bLoadsPerThr = (bTileTotal + bxDim * byDim - 1) `div` (bxDim * byDim)
-            nKTiles = (kDim + bk - 1) `div` bk
-            tilesPerSlice = (nKTiles + sk - 1) `div` sk
-            tileLo = if sk == 1 then 0 else skIdx * fromIntegral tilesPerSlice
-            tileHiRaw = if sk == 1 then fromIntegral nKTiles else (skIdx + 1) * fromIntegral tilesPerSlice
-            tileHi = ifThenElse (tileHiRaw `lt` fromIntegral nKTiles) tileHiRaw (fromIntegral nKTiles)
-            nSliceTiles = ifThenElse (tileLo `lt` tileHi) (tileHi - tileLo) 0
-            aBatchBase = cimBatchOff aMap bz
-            bBatchBase = cimBatchOff bMap bz
-            elemBytes = sizeOf (undefined :: a)
-            zeroV = semiringZero pSR (Proxy @a)
-            canCpAsyncA = case aSrc of CUDAPtr _ -> useCpAsync && (elemBytes == 4 || elemBytes == 8); CUDAVirtual _ -> False
-            canCpAsyncB = case bSrc of CUDAPtr _ -> useCpAsync && (elemBytes == 4 || elemBytes == 8); CUDAVirtual _ -> False
-            anyCpAsync = canCpAsyncA || canCpAsyncB
+            ctaActive = case mTriOut of
+              Nothing -> true
+              Just TriUpper -> (by * bmE) `lt` (bx * bnE + bnE)
+              Just TriLower -> (bx * bnE) `lt` (by * bmE + bmE)
+        whenM_ ctaActive $ do
+          let padAE = fromIntegral (bk + smemPad) :: e Int64
+              padBE = fromIntegral (bn + smemPad) :: e Int64
+              stageASize = bmE * padAE
+              stageBSize = bkE * padBE
+              tidFlat = ty * bxE + tx
+              nThreads = fromIntegral (bxDim * byDim) :: e Int64
+              aTileTotal = bm * bk
+              bTileTotal = bk * bn
+              aLoadsPerThr = (aTileTotal + bxDim * byDim - 1) `div` (bxDim * byDim)
+              bLoadsPerThr = (bTileTotal + bxDim * byDim - 1) `div` (bxDim * byDim)
+              nKTiles = (kDim + bk - 1) `div` bk
+              tilesPerSlice = (nKTiles + sk - 1) `div` sk
+              tileLo = if sk == 1 then 0 else skIdx * fromIntegral tilesPerSlice
+              tileHiRaw = if sk == 1 then fromIntegral nKTiles else (skIdx + 1) * fromIntegral tilesPerSlice
+              tileHi = ifThenElse (tileHiRaw `lt` fromIntegral nKTiles) tileHiRaw (fromIntegral nKTiles)
+              nSliceTiles = ifThenElse (tileLo `lt` tileHi) (tileHi - tileLo) 0
+              aBatchBase = cimBatchOff aMap bz
+              bBatchBase = cimBatchOff bMap bz
+              elemBytes = sizeOf (undefined :: a)
+              vec16Elems = if elemBytes > 0 && 16 `mod` elemBytes == 0 then 16 `div` elemBytes else 0
+              zeroV = semiringZero pSR (Proxy @a)
+              canCpAsyncA = case aSrc of CUDAPtr _ -> useCpAsync && (elemBytes == 4 || elemBytes == 8); CUDAVirtual _ -> False
+              canCpAsyncB = case bSrc of CUDAPtr _ -> useCpAsync && (elemBytes == 4 || elemBytes == 8); CUDAVirtual _ -> False
+              -- 16-byte cp.async.cg eligibility: contiguous inner axis & 16-byte aligned tiles/strides
+              canCpAsync16A =
+                canCpAsyncA
+                  && vec16Elems >= 2
+                  && bk `mod` vec16Elems == 0
+                  && (bk + smemPad) `mod` vec16Elems == 0
+                  && kDim `mod` vec16Elems == 0
+                  && case cimAffine aMap of
+                    Just (sB, sR, 1) -> sB `mod` vec16Elems == 0 && sR `mod` vec16Elems == 0
+                    _ -> False
+              canCpAsync16B =
+                canCpAsyncB
+                  && vec16Elems >= 2
+                  && bn `mod` vec16Elems == 0
+                  && (bn + smemPad) `mod` vec16Elems == 0
+                  && nDim `mod` vec16Elems == 0
+                  && case cimAffine bMap of
+                    Just (sB, sR, 1) -> sB `mod` vec16Elems == 0 && sR `mod` vec16Elems == 0
+                    _ -> False
+              anyCpAsync = canCpAsyncA || canCpAsyncB
+              aVecChunks = if vec16Elems > 0 then aTileTotal `div` vec16Elems else 0
+              bVecChunks = if vec16Elems > 0 then bTileTotal `div` vec16Elems else 0
+              aVecLoadsPerThr = (aVecChunks + bxDim * byDim - 1) `div` (bxDim * byDim)
+              bVecLoadsPerThr = (bVecChunks + bxDim * byDim - 1) `div` (bxDim * byDim)
 
-        withSharedArray pSmemA $ \(sA :: e (Ptr a)) ->
-          withSharedArray pSmemB $ \(sB :: e (Ptr a)) -> do
-            -- Allocate TM x TN register accumulator array
-            accRefs <-
-              sequence
-                [ sequence [newRef zeroV | _ <- [0 .. tn - 1]]
-                  | _ <- [0 .. tm - 1]
-                ]
+          withSharedArray pSmemA $ \(sA :: e (Ptr a)) ->
+            withSharedArray pSmemB $ \(sB :: e (Ptr a)) -> do
+              -- Allocate TM x TN register accumulator array
+              accRefs <-
+                sequence
+                  [ sequence [newRef zeroV | _ <- [0 .. tn - 1]]
+                    | _ <- [0 .. tm - 1]
+                  ]
 
-            let loadStage :: e Int64 -> e Int64 -> m ()
-                loadStage stageIdx tileIdx = do
-                  let aStageOff = stageIdx * stageASize
-                      bStageOff = stageIdx * stageBSize
-                      kStart = tileIdx * bkE
-                      rowBase = by * bmE
-                      colBase = bx * bnE
-                  -- Cooperative load (or virtual prologue eval) of A tile [bm, bk]
-                  forM_ [0 .. aLoadsPerThr - 1] $ \lIdx -> do
-                    let idx = tidFlat + fromIntegral lIdx * nThreads
-                    whenM_ (idx `lt` fromIntegral aTileTotal) $ do
-                      let r = idx `quotient` bkE
-                          c = idx `remainder` bkE
-                          gM = rowBase + r
-                          gK = kStart + c
-                          dstOff = aStageOff + r * padAE + c
-                      ifThenElseM_
-                        ((gM `lt` mE) `land` (gK `lt` kE))
-                        ( do
-                            let srcOff = aBatchBase + cimRowOff aMap gM + cimColOff aMap gK
-                            case aSrc of
-                              CUDAPtr aPtr ->
-                                if canCpAsyncA
-                                  then
-                                    cpAsyncBytes
-                                      (fromVoidPtr (toVoidPtr (ptrIndex sA dstOff)))
-                                      (fromVoidPtr (toVoidPtr (ptrIndex aPtr srcOff)))
-                                      elemBytes
-                                  else peekElemOff aPtr srcOff >>= \v -> pokeElemOff sA v dstOff
-                              CUDAVirtual readA ->
-                                readA srcOff >>= \v -> pokeElemOff sA v dstOff
-                        )
-                        (pokeElemOff sA zeroV dstOff)
-                  -- Cooperative load (or virtual prologue eval) of B tile [bk, bn]
-                  forM_ [0 .. bLoadsPerThr - 1] $ \lIdx -> do
-                    let idx = tidFlat + fromIntegral lIdx * nThreads
-                    whenM_ (idx `lt` fromIntegral bTileTotal) $ do
-                      let r = idx `quotient` bnE
-                          c = idx `remainder` bnE
-                          gK = kStart + r
-                          gN = colBase + c
-                          dstOff = bStageOff + r * padBE + c
-                      ifThenElseM_
-                        ((gK `lt` kE) `land` (gN `lt` nE))
-                        ( do
-                            let srcOff = bBatchBase + cimRowOff bMap gK + cimColOff bMap gN
-                            case bSrc of
-                              CUDAPtr bPtr ->
-                                if canCpAsyncB
-                                  then
-                                    cpAsyncBytes
-                                      (fromVoidPtr (toVoidPtr (ptrIndex sB dstOff)))
-                                      (fromVoidPtr (toVoidPtr (ptrIndex bPtr srcOff)))
-                                      elemBytes
-                                  else peekElemOff bPtr srcOff >>= \v -> pokeElemOff sB v dstOff
-                              CUDAVirtual readB ->
-                                readB srcOff >>= \v -> pokeElemOff sB v dstOff
-                        )
-                        (pokeElemOff sB zeroV dstOff)
-                  when anyCpAsync cpAsyncCommit
+              let loadStage :: e Int64 -> e Int64 -> m ()
+                  loadStage stageIdx tileIdx = do
+                    let aStageOff = stageIdx * stageASize
+                        bStageOff = stageIdx * stageBSize
+                        kStart = tileIdx * bkE
+                        rowBase = by * bmE
+                        colBase = bx * bnE
+                    -- Cooperative load (16-byte cp.async.cg, scalar cp.async, or virtual prologue) of A [bm, bk]
+                    case (canCpAsync16A, aSrc) of
+                      (True, CUDAPtr aPtr) ->
+                        let vE = fromIntegral vec16Elems :: e Int64
+                            bkVecE = fromIntegral (bk `div` vec16Elems) :: e Int64
+                         in forM_ [0 .. aVecLoadsPerThr - 1] $ \lIdx -> do
+                              let chunkIdx = tidFlat + fromIntegral lIdx * nThreads
+                              whenM_ (chunkIdx `lt` fromIntegral aVecChunks) $ do
+                                let r = chunkIdx `quotient` bkVecE
+                                    c = (chunkIdx `remainder` bkVecE) * vE
+                                    gM = rowBase + r
+                                    gK = kStart + c
+                                    dstOff = aStageOff + r * padAE + c
+                                ifThenElseM_
+                                  ((gM `lt` mE) `land` (gK `lt` kE))
+                                  ( do
+                                      let srcOff = aBatchBase + cimRowOff aMap gM + cimColOff aMap gK
+                                      cpAsyncBytes
+                                        (fromVoidPtr (toVoidPtr (ptrIndex sA dstOff)))
+                                        (fromVoidPtr (toVoidPtr (ptrIndex aPtr srcOff)))
+                                        16
+                                  )
+                                  ( forM_ [0 .. vec16Elems - 1] $ \lane ->
+                                      pokeElemOff sA zeroV (dstOff + fromIntegral lane)
+                                  )
+                      _ ->
+                        forM_ [0 .. aLoadsPerThr - 1] $ \lIdx -> do
+                          let idx = tidFlat + fromIntegral lIdx * nThreads
+                          whenM_ (idx `lt` fromIntegral aTileTotal) $ do
+                            let r = idx `quotient` bkE
+                                c = idx `remainder` bkE
+                                gM = rowBase + r
+                                gK = kStart + c
+                                dstOff = aStageOff + r * padAE + c
+                            ifThenElseM_
+                              ((gM `lt` mE) `land` (gK `lt` kE))
+                              ( do
+                                  let srcOff = aBatchBase + cimRowOff aMap gM + cimColOff aMap gK
+                                  case aSrc of
+                                    CUDAPtr aPtr ->
+                                      if canCpAsyncA
+                                        then
+                                          cpAsyncBytes
+                                            (fromVoidPtr (toVoidPtr (ptrIndex sA dstOff)))
+                                            (fromVoidPtr (toVoidPtr (ptrIndex aPtr srcOff)))
+                                            elemBytes
+                                        else peekElemOff aPtr srcOff >>= \v -> pokeElemOff sA v dstOff
+                                    CUDAVirtual readA ->
+                                      readA srcOff >>= \v -> pokeElemOff sA v dstOff
+                              )
+                              (pokeElemOff sA zeroV dstOff)
+                    -- Cooperative load (16-byte cp.async.cg, scalar cp.async, or virtual prologue) of B [bk, bn]
+                    case (canCpAsync16B, bSrc) of
+                      (True, CUDAPtr bPtr) ->
+                        let vE = fromIntegral vec16Elems :: e Int64
+                            bnVecE = fromIntegral (bn `div` vec16Elems) :: e Int64
+                         in forM_ [0 .. bVecLoadsPerThr - 1] $ \lIdx -> do
+                              let chunkIdx = tidFlat + fromIntegral lIdx * nThreads
+                              whenM_ (chunkIdx `lt` fromIntegral bVecChunks) $ do
+                                let r = chunkIdx `quotient` bnVecE
+                                    c = (chunkIdx `remainder` bnVecE) * vE
+                                    gK = kStart + r
+                                    gN = colBase + c
+                                    dstOff = bStageOff + r * padBE + c
+                                ifThenElseM_
+                                  ((gK `lt` kE) `land` (gN `lt` nE))
+                                  ( do
+                                      let srcOff = bBatchBase + cimRowOff bMap gK + cimColOff bMap gN
+                                      cpAsyncBytes
+                                        (fromVoidPtr (toVoidPtr (ptrIndex sB dstOff)))
+                                        (fromVoidPtr (toVoidPtr (ptrIndex bPtr srcOff)))
+                                        16
+                                  )
+                                  ( forM_ [0 .. vec16Elems - 1] $ \lane ->
+                                      pokeElemOff sB zeroV (dstOff + fromIntegral lane)
+                                  )
+                      _ ->
+                        forM_ [0 .. bLoadsPerThr - 1] $ \lIdx -> do
+                          let idx = tidFlat + fromIntegral lIdx * nThreads
+                          whenM_ (idx `lt` fromIntegral bTileTotal) $ do
+                            let r = idx `quotient` bnE
+                                c = idx `remainder` bnE
+                                gK = kStart + r
+                                gN = colBase + c
+                                dstOff = bStageOff + r * padBE + c
+                            ifThenElseM_
+                              ((gK `lt` kE) `land` (gN `lt` nE))
+                              ( do
+                                  let srcOff = bBatchBase + cimRowOff bMap gK + cimColOff bMap gN
+                                  case bSrc of
+                                    CUDAPtr bPtr ->
+                                      if canCpAsyncB
+                                        then
+                                          cpAsyncBytes
+                                            (fromVoidPtr (toVoidPtr (ptrIndex sB dstOff)))
+                                            (fromVoidPtr (toVoidPtr (ptrIndex bPtr srcOff)))
+                                            elemBytes
+                                        else peekElemOff bPtr srcOff >>= \v -> pokeElemOff sB v dstOff
+                                    CUDAVirtual readB ->
+                                      readB srcOff >>= \v -> pokeElemOff sB v dstOff
+                              )
+                              (pokeElemOff sB zeroV dstOff)
+                    when anyCpAsync cpAsyncCommit
 
-                computeStage :: e Int64 -> m ()
-                computeStage stageIdx = do
-                  let aStageOff = stageIdx * stageASize
-                      bStageOff = stageIdx * stageBSize
-                      kHint = LoopHint {lhUnroll = Just (max 1 (min 8 unrollK)), lhIvdep = True, lhStep = 1}
-                  rangeHintM kHint 0 bkE $ \kk -> do
-                    aVals <-
-                      sequence
-                        [ peekElemOff sA (aStageOff + (ty * tmE + fromIntegral r) * padAE + kk)
-                          | r <- [0 .. tm - 1]
-                        ]
-                    bVals <-
-                      sequence
-                        [ peekElemOff sB (bStageOff + kk * padBE + (tx * tnE + fromIntegral c))
-                          | c <- [0 .. tn - 1]
-                        ]
-                    forM_ (zip aVals accRefs) $ \(av, rowRefs) ->
-                      forM_ (zip bVals rowRefs) $ \(bv, accR) -> do
-                        cur <- readRef accR
-                        writeRef accR (semiringFMA pSR cur av bv)
+                  computeStage :: e Int64 -> m ()
+                  computeStage stageIdx = do
+                    let aStageOff = stageIdx * stageASize
+                        bStageOff = stageIdx * stageBSize
+                        kHint = LoopHint {lhUnroll = Just (max 1 (min 8 unrollK)), lhIvdep = True, lhStep = 1}
+                    rangeHintM kHint 0 bkE $ \kk -> do
+                      aVals <-
+                        sequence
+                          [ peekElemOff sA (aStageOff + (ty * tmE + fromIntegral r) * padAE + kk)
+                            | r <- [0 .. tm - 1]
+                          ]
+                      bVals <-
+                        sequence
+                          [ peekElemOff sB (bStageOff + kk * padBE + (tx * tnE + fromIntegral c))
+                            | c <- [0 .. tn - 1]
+                          ]
+                      forM_ (zip aVals accRefs) $ \(av, rowRefs) ->
+                        forM_ (zip bVals rowRefs) $ \(bv, accR) -> do
+                          cur <- readRef accR
+                          writeRef accR (semiringFMA pSR cur av bv)
 
-            whenM_ (nSliceTiles `gt` 0) $ do
-              if useDoubleBuf && tilesPerSlice >= 2
-                then do
-                  loadStage 0 tileLo
-                  when anyCpAsync (cpAsyncWaitGroup 0)
-                  syncBlock
-                  rangeM 0 nSliceTiles $ \relIdx -> do
-                    let tileIdx = tileLo + relIdx
-                        curStage = relIdx `remainder` 2
-                        nxtStage = 1 - curStage
-                        hasNext = (relIdx + 1) `lt` nSliceTiles
-                    whenM_ hasNext $
-                      loadStage nxtStage (tileIdx + 1)
-                    computeStage curStage
-                    whenM_ hasNext $ do
-                      when anyCpAsync (cpAsyncWaitGroup 0)
-                      syncBlock
-                else
-                  rangeM tileLo tileHi $ \tileIdx -> do
-                    loadStage 0 tileIdx
+              whenM_ (nSliceTiles `gt` 0) $ do
+                if useDoubleBuf && tilesPerSlice >= 2
+                  then do
+                    loadStage 0 tileLo
                     when anyCpAsync (cpAsyncWaitGroup 0)
                     syncBlock
-                    computeStage 0
-                    syncBlock
+                    rangeM 0 nSliceTiles $ \relIdx -> do
+                      let tileIdx = tileLo + relIdx
+                          curStage = relIdx `remainder` 2
+                          nxtStage = 1 - curStage
+                          hasNext = (relIdx + 1) `lt` nSliceTiles
+                      whenM_ hasNext $
+                        loadStage nxtStage (tileIdx + 1)
+                      computeStage curStage
+                      whenM_ hasNext $ do
+                        when anyCpAsync (cpAsyncWaitGroup 0)
+                        syncBlock
+                  else
+                    rangeM tileLo tileHi $ \tileIdx -> do
+                      loadStage 0 tileIdx
+                      when anyCpAsync (cpAsyncWaitGroup 0)
+                      syncBlock
+                      computeStage 0
+                      syncBlock
 
-            -- Write TM x TN register tile back to global memory (or fused epilogue!)
-            let rowTileBase = by * bmE + ty * tmE
-                colTileBase = bx * bnE + tx * tnE
-            forM_ (zip [0 :: Int ..] accRefs) $ \(r, rowRefs) ->
-              forM_ (zip [0 :: Int ..] rowRefs) $ \(c, accR) -> do
-                let gM = rowTileBase + fromIntegral r
-                    gN = colTileBase + fromIntegral c
-                whenM_ ((gM `lt` mE) `land` (gN `lt` nE)) $ do
-                  fin <- readRef accR
-                  writeOut bz gM gN fin
+              -- Write TM x TN register tile back to global memory (or fused epilogue!)
+              let rowTileBase = by * bmE + ty * tmE
+                  colTileBase = bx * bnE + tx * tnE
+              forM_ (zip [0 :: Int ..] accRefs) $ \(r, rowRefs) ->
+                forM_ (zip [0 :: Int ..] rowRefs) $ \(c, accR) -> do
+                  let gM = rowTileBase + fromIntegral r
+                      gN = colTileBase + fromIntegral c
+                      triCellOk = case mTriOut of
+                        Nothing -> true
+                        Just TriUpper -> gM `le` gN
+                        Just TriLower -> gM `ge` gN
+                  whenM_ ((gM `lt` mE) `land` (gN `lt` nE) `land` triCellOk) $ do
+                    fin <- readRef accR
+                    writeOut skIdx bz gM gN fin
 
 -- | Check whether a 'Float' 'StandardSR' GEMM matches the alignment and stride
 -- requirements for 'cudaWarpTiledGemmFP32Kernel' (@128×128×8@ CTA tile,
@@ -981,7 +1157,9 @@ cudaWMMAGemmTF32Kernel trav gs aPtr bPtr writeOut =
   let (aMap, bMap) = gemmStridesToIndexMaps gs
    in cudaWMMAGemmTF32KernelWithIO trav (gsM gs) (gsN gs) (gsK gs) aMap bMap (CUDAPtr aPtr) (CUDAPtr bPtr) writeOut
 
--- | Virtual-I\/O & multi-axis CUDA Tensor Core TF32 (@16×16×8@) GEMM kernel.
+-- | Virtual-I\/O & multi-axis CUDA Tensor Core TF32 (@16×16×8@) GEMM kernel
+-- holding the accumulator fragment in Tensor Core registers across the entire
+-- K-loop (1 warp\/CTA; see 'cudaWMMAGemmTF32MultiWarpWithIO' for multi-warp CTAs).
 cudaWMMAGemmTF32KernelWithIO ::
   forall m e.
   (CmdCUDA m e) =>
@@ -996,73 +1174,227 @@ cudaWMMAGemmTF32KernelWithIO ::
   (e Int64 -> e Int64 -> e Int64 -> e Float -> m ()) ->
   m ()
 cudaWMMAGemmTF32KernelWithIO trav mDim nDim kDim aMap bMap aSrc bSrc writeOut =
+  cudaWMMAGemmTF32MultiWarpWithIO
+    (Proxy @128)
+    (Proxy @128)
+    (Proxy @256)
+    trav
+    Nothing
+    1
+    1
+    1
+    0
+    False
+    False
+    mDim
+    nDim
+    kDim
+    aMap
+    bMap
+    aSrc
+    bSrc
+    writeOut
+
+-- | Multi-warp CTA CUDA Tensor Core TF32 GEMM kernel with:
+--
+-- * @warpsM × warpsN@ warps per CTA covering @BM = 16 * warpsM@ by
+--   @BN = 16 * warpsN@ (sharing @sA@ across @warpsN@ warps and @sB@ across
+--   @warpsM@ warps),
+-- * Register-persistent @nvcuda::wmma::accumulator@ across the ENTIRE K-loop
+--   ('wmmaAccInit' \/ 'wmmaAccMmaTF32' \/ 'wmmaAccStore' — zero @sC@ traffic
+--   inside the K-loop!),
+-- * Multi-step @BK = 8 * bkSteps@ shared-memory tiling with optional 2-stage
+--   double buffering and @cp.async@,
+-- * Optional packed-triangular CTA + element skipping ('Maybe TriOrder').
+--
+-- Launch with @grid = (ceil(N/(16*warpsN)), ceil(M/(16*warpsM)), B)@,
+-- @block = (32 * warpsM * warpsN, 1, 1)@.
+cudaWMMAGemmTF32MultiWarpWithIO ::
+  forall smemAElems smemBElems smemCElems m e.
+  ( CmdCUDA m e,
+    KnownNat smemAElems,
+    KnownNat smemBElems,
+    KnownNat smemCElems
+  ) =>
+  Proxy smemAElems ->
+  Proxy smemBElems ->
+  Proxy smemCElems ->
+  TileTraversalOrder ->
+  Maybe TriOrder ->
+  Int -> -- warpsM (>= 1; BM = 16 * warpsM)
+  Int -> -- warpsN (>= 1; BN = 16 * warpsN)
+  Int -> -- bkSteps (>= 1; BK = 8 * bkSteps)
+  Int -> -- smemPad (must be multiple of 4 for 16-byte WMMA row alignment!)
+  Bool -> -- useDoubleBuf
+  Bool -> -- useCpAsync
+  Int -> -- M
+  Int -> -- N
+  Int -> -- K
+  CUDAIndexMap e ->
+  CUDAIndexMap e ->
+  CUDAInputSource m e Float ->
+  CUDAInputSource m e Float ->
+  (e Int64 -> e Int64 -> e Int64 -> e Float -> m ()) ->
+  m ()
+cudaWMMAGemmTF32MultiWarpWithIO pSmemA pSmemB pSmemC trav mTriOut warpsM0 warpsN0 bkSteps0 smemPad0 useDoubleBuf useCpAsync mDim nDim kDim aMap bMap aSrc bSrc writeOut =
   withJanusType @Float @e $
     withJanusType @Int64 @e $
       withJanusType @Bool @e $ do
         ti <- ask
-        let lane = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+        let warpsM = max 1 warpsM0
+            warpsN = max 1 warpsN0
+            nWarps = warpsM * warpsN
+            bkSteps = max 1 bkSteps0
+            bm = 16 * warpsM
+            bn = 16 * warpsN
+            bk = 8 * bkSteps
+            smemPad = (max 0 smemPad0 `div` 4) * 4
+            nThreadsInt = 32 * nWarps
+            tx = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+            warpId = tx `quotient` 32
+            lane = tx `remainder` 32
+            warpM = warpId `quotient` fromIntegral warpsN
+            warpN = warpId `remainder` fromIntegral warpsN
             rawBx = toIntegral (_cudaThreadInfoBlockIdxX ti) :: e Int64
             rawBy = toIntegral (_cudaThreadInfoBlockIdxY ti) :: e Int64
             bz = toIntegral (_cudaThreadInfoBlockIdxZ ti) :: e Int64
-            gX = (nDim + 15) `div` 16
-            gY = (mDim + 15) `div` 16
+            gX = (nDim + bn - 1) `div` bn
+            gY = (mDim + bm - 1) `div` bm
             (bx, by) = cudaSwizzleTileCoords2D trav gX gY rawBx rawBy
+            bmE = fromIntegral bm :: e Int64
+            bnE = fromIntegral bn :: e Int64
+            bkE = fromIntegral bk :: e Int64
             mE = fromIntegral mDim :: e Int64
             nE = fromIntegral nDim :: e Int64
             kE = fromIntegral kDim :: e Int64
-            aBatchBase = cimBatchOff aMap bz
-            bBatchBase = cimBatchOff bMap bz
-            nKTiles = (kDim + 7) `div` 8
-            readA off = case aSrc of CUDAPtr p -> peekElemOff p off; CUDAVirtual f -> f off
-            readB off = case bSrc of CUDAPtr p -> peekElemOff p off; CUDAVirtual f -> f off
-        withSharedArray (Proxy @128) $ \(sA :: e (Ptr Float)) ->
-          withSharedArray (Proxy @128) $ \(sB :: e (Ptr Float)) ->
-            withSharedArray (Proxy @256) $ \(sC :: e (Ptr Float)) -> do
-              -- Zero sC[16x16] cooperatively across 32 lanes (8 elems/lane)
-              forM_ [0 :: Int .. 7] $ \k ->
-                pokeElemOff sC 0 (lane + fromIntegral (k * 32))
-              syncBlock
-              rangeM 0 (fromIntegral nKTiles) $ \tileIdx -> do
-                let kStart = tileIdx * 8
-                -- Load sA[16x8] (128 elems = 4 elems/lane)
-                forM_ [0 :: Int .. 3] $ \k -> do
-                  let idx = lane + fromIntegral (k * 32)
-                      r = idx `quotient` 8
-                      c = idx `remainder` 8
-                      gM = by * 16 + r
-                      gK = kStart + c
-                  ifThenElseM_
-                    ((gM `lt` mE) `land` (gK `lt` kE))
-                    (readA (aBatchBase + cimRowOff aMap gM + cimColOff aMap gK) >>= \v -> pokeElemOff sA v idx)
-                    (pokeElemOff sA 0 idx)
-                -- Load sB[8x16] (128 elems = 4 elems/lane)
-                forM_ [0 :: Int .. 3] $ \k -> do
+            ctaActive = case mTriOut of
+              Nothing -> true
+              Just TriUpper -> (by * bmE) `lt` (bx * bnE + bnE)
+              Just TriLower -> (bx * bnE) `lt` (by * bmE + bmE)
+        whenM_ ctaActive $ do
+          let padAE = fromIntegral (bk + smemPad) :: e Int64
+              padBE = fromIntegral (bn + smemPad) :: e Int64
+              stageASize = bmE * padAE
+              stageBSize = bkE * padBE
+              aTileTotal = bm * bk
+              bTileTotal = bk * bn
+              aLoads = (aTileTotal + nThreadsInt - 1) `div` nThreadsInt
+              bLoads = (bTileTotal + nThreadsInt - 1) `div` nThreadsInt
+              nThreadsE = fromIntegral nThreadsInt :: e Int64
+              aBatchBase = cimBatchOff aMap bz
+              bBatchBase = cimBatchOff bMap bz
+              nKTiles = (kDim + bk - 1) `div` bk
+              canCpA = case aSrc of CUDAPtr _ -> useCpAsync; CUDAVirtual _ -> False
+              canCpB = case bSrc of CUDAPtr _ -> useCpAsync; CUDAVirtual _ -> False
+              anyCp = canCpA || canCpB
+              readA off = case aSrc of CUDAPtr p -> peekElemOff p off; CUDAVirtual f -> f off
+              readB off = case bSrc of CUDAPtr p -> peekElemOff p off; CUDAVirtual f -> f off
+          withSharedArray pSmemA $ \(sA :: e (Ptr Float)) ->
+            withSharedArray pSmemB $ \(sB :: e (Ptr Float)) ->
+              withSharedArray pSmemC $ \(sC :: e (Ptr Float)) -> do
+                -- Pin 16x16 FP32 accumulator fragment in Tensor Core registers for the entire K-loop!
+                wmmaAccInit 0 8
+                let loadStage :: e Int64 -> e Int64 -> m ()
+                    loadStage stIdx tileIdx = do
+                      let aStOff = stIdx * stageASize
+                          bStOff = stIdx * stageBSize
+                          kStart = tileIdx * bkE
+                      forM_ [0 .. aLoads - 1] $ \lIdx -> do
+                        let idx = tx + fromIntegral lIdx * nThreadsE
+                        whenM_ (idx `lt` fromIntegral aTileTotal) $ do
+                          let r = idx `quotient` bkE
+                              c = idx `remainder` bkE
+                              gM = by * bmE + r
+                              gK = kStart + c
+                              dstOff = aStOff + r * padAE + c
+                          ifThenElseM_
+                            ((gM `lt` mE) `land` (gK `lt` kE))
+                            ( do
+                                let srcOff = aBatchBase + cimRowOff aMap gM + cimColOff aMap gK
+                                case aSrc of
+                                  CUDAPtr aPtr | canCpA ->
+                                    cpAsyncBytes
+                                      (fromVoidPtr (toVoidPtr (ptrIndex sA dstOff)))
+                                      (fromVoidPtr (toVoidPtr (ptrIndex aPtr srcOff)))
+                                      4
+                                  _ -> readA srcOff >>= \v -> pokeElemOff sA v dstOff
+                            )
+                            (pokeElemOff sA 0 dstOff)
+                      forM_ [0 .. bLoads - 1] $ \lIdx -> do
+                        let idx = tx + fromIntegral lIdx * nThreadsE
+                        whenM_ (idx `lt` fromIntegral bTileTotal) $ do
+                          let r = idx `quotient` bnE
+                              c = idx `remainder` bnE
+                              gK = kStart + r
+                              gN = bx * bnE + c
+                              dstOff = bStOff + r * padBE + c
+                          ifThenElseM_
+                            ((gK `lt` kE) `land` (gN `lt` nE))
+                            ( do
+                                let srcOff = bBatchBase + cimRowOff bMap gK + cimColOff bMap gN
+                                case bSrc of
+                                  CUDAPtr bPtr | canCpB ->
+                                    cpAsyncBytes
+                                      (fromVoidPtr (toVoidPtr (ptrIndex sB dstOff)))
+                                      (fromVoidPtr (toVoidPtr (ptrIndex bPtr srcOff)))
+                                      4
+                                  _ -> readB srcOff >>= \v -> pokeElemOff sB v dstOff
+                            )
+                            (pokeElemOff sB 0 dstOff)
+                      when anyCp cpAsyncCommit
+
+                    computeStage :: e Int64 -> m ()
+                    computeStage stIdx = do
+                      let aStOff = stIdx * stageASize
+                          bStOff = stIdx * stageBSize
+                      forM_ [0 .. bkSteps - 1] $ \ks -> do
+                        let kOff = fromIntegral (ks * 8) :: e Int64
+                            aTilePtr = ptrIndex sA (aStOff + warpM * 16 * padAE + kOff)
+                            bTilePtr = ptrIndex sB (bStOff + kOff * padBE + warpN * 16)
+                        wmmaAccMmaTF32 0 aTilePtr padAE bTilePtr padBE
+
+                if useDoubleBuf && nKTiles >= 2
+                  then do
+                    loadStage 0 0
+                    when anyCp (cpAsyncWaitGroup 0)
+                    syncBlock
+                    rangeM 0 (fromIntegral nKTiles) $ \tileIdx -> do
+                      let curSt = tileIdx `remainder` 2
+                          nxtSt = 1 - curSt
+                          hasNext = (tileIdx + 1) `lt` fromIntegral nKTiles
+                      whenM_ hasNext $ loadStage nxtSt (tileIdx + 1)
+                      computeStage curSt
+                      whenM_ hasNext $ do
+                        when anyCp (cpAsyncWaitGroup 0)
+                        syncBlock
+                  else
+                    rangeM 0 (fromIntegral nKTiles) $ \tileIdx -> do
+                      loadStage 0 tileIdx
+                      when anyCp (cpAsyncWaitGroup 0)
+                      syncBlock
+                      computeStage 0
+                      syncBlock
+
+                -- Store register-resident 16x16 accumulator ONCE into warp's private sC slice
+                let warpSC = ptrIndex sC (warpId * 256)
+                wmmaAccStore 0 warpSC 16
+                syncWarp
+                forM_ [0 :: Int .. 7] $ \k -> do
                   let idx = lane + fromIntegral (k * 32)
                       r = idx `quotient` 16
                       c = idx `remainder` 16
-                      gK = kStart + r
-                      gN = bx * 16 + c
-                  ifThenElseM_
-                    ((gK `lt` kE) `land` (gN `lt` nE))
-                    (readB (bBatchBase + cimRowOff bMap gK + cimColOff bMap gN) >>= \v -> pokeElemOff sB v idx)
-                    (pokeElemOff sB 0 idx)
-                syncBlock
-                -- Execute Tensor Core 16x16x8 TF32 MMA!
-                wmmaMmaTileTF32 True sA 8 sB 16 sC 16
-                syncBlock
-              -- Store sC[16x16] to global memory / fused epilogue (8 elems/lane)
-              forM_ [0 :: Int .. 7] $ \k -> do
-                let idx = lane + fromIntegral (k * 32)
-                    r = idx `quotient` 16
-                    c = idx `remainder` 16
-                    gM = by * 16 + r
-                    gN = bx * 16 + c
-                whenM_ ((gM `lt` mE) `land` (gN `lt` nE)) $ do
-                  val <- peekElemOff sC idx
-                  writeOut bz gM gN val
+                      gM = by * bmE + warpM * 16 + r
+                      gN = bx * bnE + warpN * 16 + c
+                      triCellOk = case mTriOut of
+                        Nothing -> true
+                        Just TriUpper -> gM `le` gN
+                        Just TriLower -> gM `ge` gN
+                  whenM_ ((gM `lt` mE) `land` (gN `lt` nE) `land` triCellOk) $ do
+                    val <- peekElemOff warpSC idx
+                    writeOut bz gM gN val
 
 -- | CUDA Tensor Core FP16 (@16×16×16@ -> FP32) GEMM kernel using
--- 'wmmaMmaTileFP16' (@Numeric.Half.Half@ inputs, @Float@ accumulator/output).
+-- 'wmmaAccMmaFP16' (@Numeric.Half.Half@ inputs, register-resident FP32 accumulator).
 -- Launch with @grid = (ceil(N/16), ceil(M/16), 1)@, @block = (32, 1, 1)@.
 cudaWMMAMatmulFP16Kernel ::
   forall m e.
@@ -1083,7 +1415,8 @@ cudaWMMAMatmulFP16Kernel mDim nDim kDim aPtr bPtr cPtr =
     (CUDAPtr bPtr)
     (\gM gN v -> withJanusType @Float @e (pokeElemOff cPtr v (gM * fromIntegral nDim + gN)))
 
--- | Virtual-I\/O & fused-epilogue FP16 Tensor Core GEMM kernel.
+-- | Virtual-I\/O & fused-epilogue FP16 Tensor Core GEMM kernel with
+-- register-persistent accumulator across the entire K-loop.
 cudaWMMAMatmulFP16KernelWithIO ::
   forall m e.
   (CmdCUDA m e) =>
@@ -1113,9 +1446,7 @@ cudaWMMAMatmulFP16KernelWithIO mDim nDim kDim aSrc bSrc writeOut =
           withSharedArray (Proxy @256) $ \(sA :: e (Ptr Half)) ->
             withSharedArray (Proxy @256) $ \(sB :: e (Ptr Half)) ->
               withSharedArray (Proxy @256) $ \(sC :: e (Ptr Float)) -> do
-                forM_ [0 :: Int .. 7] $ \k ->
-                  pokeElemOff sC 0 (lane + fromIntegral (k * 32))
-                syncBlock
+                wmmaAccInit 0 16
                 rangeM 0 (fromIntegral nKTiles) $ \tileIdx -> do
                   let kStart = tileIdx * 16
                   forM_ [0 :: Int .. 7] $ \k -> do
@@ -1137,8 +1468,10 @@ cudaWMMAMatmulFP16KernelWithIO mDim nDim kDim aSrc bSrc writeOut =
                       (readB (gK2 * nE + gN) >>= \v -> pokeElemOff sB v idx)
                       (pokeElemOff sBU16 0 idx)
                   syncBlock
-                  wmmaMmaTileFP16 True sA 16 sB 16 sC 16
+                  wmmaAccMmaFP16 0 sA 16 sB 16
                   syncBlock
+                wmmaAccStore 0 sC 16
+                syncWarp
                 forM_ [0 :: Int .. 7] $ \k -> do
                   let idx = lane + fromIntegral (k * 32)
                       r = idx `quotient` 16
@@ -1149,7 +1482,7 @@ cudaWMMAMatmulFP16KernelWithIO mDim nDim kDim aSrc bSrc writeOut =
                     peekElemOff sC idx >>= writeOut gM gN
 
 -- | CUDA Tensor Core BF16 (@16×16×16@ -> FP32) GEMM kernel using
--- 'wmmaMmaTileBF16' (@BFloat16@ inputs, @Float@ accumulator/output).
+-- 'wmmaAccMmaBF16' (@BFloat16@ inputs, register-resident FP32 accumulator).
 cudaWMMAMatmulBF16Kernel ::
   forall m e.
   (CmdCUDA m e) =>
@@ -1169,7 +1502,8 @@ cudaWMMAMatmulBF16Kernel mDim nDim kDim aPtr bPtr cPtr =
     (CUDAPtr bPtr)
     (\gM gN v -> withJanusType @Float @e (pokeElemOff cPtr v (gM * fromIntegral nDim + gN)))
 
--- | Virtual-I\/O & fused-epilogue BF16 Tensor Core GEMM kernel.
+-- | Virtual-I\/O & fused-epilogue BF16 Tensor Core GEMM kernel with
+-- register-persistent accumulator across the entire K-loop.
 cudaWMMAMatmulBF16KernelWithIO ::
   forall m e.
   (CmdCUDA m e) =>
@@ -1199,9 +1533,7 @@ cudaWMMAMatmulBF16KernelWithIO mDim nDim kDim aSrc bSrc writeOut =
           withSharedArray (Proxy @256) $ \(sA :: e (Ptr BFloat16)) ->
             withSharedArray (Proxy @256) $ \(sB :: e (Ptr BFloat16)) ->
               withSharedArray (Proxy @256) $ \(sC :: e (Ptr Float)) -> do
-                forM_ [0 :: Int .. 7] $ \k ->
-                  pokeElemOff sC 0 (lane + fromIntegral (k * 32))
-                syncBlock
+                wmmaAccInit 0 16
                 rangeM 0 (fromIntegral nKTiles) $ \tileIdx -> do
                   let kStart = tileIdx * 16
                   forM_ [0 :: Int .. 7] $ \k -> do
@@ -1223,8 +1555,10 @@ cudaWMMAMatmulBF16KernelWithIO mDim nDim kDim aSrc bSrc writeOut =
                       (readB (gK2 * nE + gN) >>= \v -> pokeElemOff sB v idx)
                       (pokeElemOff sBU16 0 idx)
                   syncBlock
-                  wmmaMmaTileBF16 True sA 16 sB 16 sC 16
+                  wmmaAccMmaBF16 0 sA 16 sB 16
                   syncBlock
+                wmmaAccStore 0 sC 16
+                syncWarp
                 forM_ [0 :: Int .. 7] $ \k -> do
                   let idx = lane + fromIntegral (k * 32)
                       r = idx `quotient` 16
@@ -1237,6 +1571,33 @@ cudaWMMAMatmulBF16KernelWithIO mDim nDim kDim aSrc bSrc writeOut =
 --------------------------------------------------------------------------------
 -- 5. Real Warp-Shuffle Butterfly Reduction (__shfl_down_sync)
 --------------------------------------------------------------------------------
+
+-- | Pure type-level check for whether a 'TensorMonoid' accumulator type
+-- supports hardware @__shfl_down_sync@ \/ @__shfl_up_sync@ warp primitives.
+monoidSupportsWarpShfl ::
+  forall op a.
+  (TensorMonoid op a, Typeable (MonoidAcc op a)) =>
+  Proxy op ->
+  Proxy a ->
+  Bool
+monoidSupportsWarpShfl _ _ =
+  case eqT @(MonoidAcc op a) @Float of
+    Just Refl -> True
+    Nothing -> case eqT @(MonoidAcc op a) @Double of
+      Just Refl -> True
+      Nothing -> case eqT @(MonoidAcc op a) @Int32 of
+        Just Refl -> True
+        Nothing -> case eqT @(MonoidAcc op a) @Int64 of
+          Just Refl -> True
+          Nothing -> case eqT @(MonoidAcc op a) @Word32 of
+            Just Refl -> True
+            Nothing -> case eqT @(MonoidAcc op a) @Word64 of
+              Just Refl -> True
+              Nothing -> case eqT @(MonoidAcc op a) @(SIMDPair Float Float) of
+                Just Refl -> True
+                Nothing -> case eqT @(MonoidAcc op a) @(SIMDPair Double Double) of
+                  Just Refl -> True
+                  Nothing -> False
 
 -- | Warp-level synchronous butterfly reduction using @__shfl_down_sync@
 -- across all 32 lanes of a warp. Supports all native hardware shuffle scalars
@@ -1298,6 +1659,140 @@ cudaWarpReduceVal pOp v0 =
               o2 <- shflDownSync fullMask (sndPair acc) (fromIntegral d)
               go (monoidCombine @op @a pOp acc (mkPair o1 o2)) ds
          in go val0 deltas
+
+-- | Warp-level inclusive associative scan using @__shfl_up_sync@ across all 32
+-- lanes of a warp (preserves strict left-to-right order for non-commutative
+-- monoids; 5 register instructions and zero shared memory or block barriers).
+cudaWarpScanInclusiveVal ::
+  forall op a m e.
+  (CmdCUDA m e, TensorMonoid op a) =>
+  Proxy op ->
+  e Int64 -> -- lane ID (0..31)
+  e (MonoidAcc op a) ->
+  m (Bool, e (MonoidAcc op a))
+cudaWarpScanInclusiveVal pOp lane v0 =
+  withJanusType @(MonoidAcc op a) @e $
+    case eqT @(MonoidAcc op a) @Float of
+      Just Refl -> (,) True <$> shflScanScalar v0
+      Nothing -> case eqT @(MonoidAcc op a) @Double of
+        Just Refl -> (,) True <$> shflScanScalar v0
+        Nothing -> case eqT @(MonoidAcc op a) @Int32 of
+          Just Refl -> (,) True <$> shflScanScalar v0
+          Nothing -> case eqT @(MonoidAcc op a) @Int64 of
+            Just Refl -> (,) True <$> shflScanScalar v0
+            Nothing -> case eqT @(MonoidAcc op a) @Word32 of
+              Just Refl -> (,) True <$> shflScanScalar v0
+              Nothing -> case eqT @(MonoidAcc op a) @Word64 of
+                Just Refl -> (,) True <$> shflScanScalar v0
+                Nothing -> case eqT @(MonoidAcc op a) @(SIMDPair Float Float) of
+                  Just Refl -> (,) True <$> shflScanPair @Float v0
+                  Nothing -> case eqT @(MonoidAcc op a) @(SIMDPair Double Double) of
+                    Just Refl -> (,) True <$> shflScanPair @Double v0
+                    Nothing -> pure (False, v0)
+  where
+    fullMask = 0xffffffff :: e Word32
+    deltas = [1, 2, 4, 8, 16 :: Int32]
+
+    shflScanScalar ::
+      (CmdWarpShuffle m e (MonoidAcc op a)) =>
+      e (MonoidAcc op a) ->
+      m (e (MonoidAcc op a))
+    shflScanScalar val0 = go val0 deltas
+      where
+        go acc [] = pure acc
+        go acc (d : ds) = do
+          other <- shflUpSync fullMask acc (fromIntegral d)
+          let nxt = ifThenElse (lane `ge` fromIntegral d) (monoidCombine @op @a pOp other acc) acc
+          go nxt ds
+
+    shflScanPair ::
+      forall s.
+      (MonoidAcc op a ~ SIMDPair s s, TensorScalar s, CmdWarpShuffle m e s) =>
+      e (SIMDPair s s) ->
+      m (e (SIMDPair s s))
+    shflScanPair val0 =
+      withJanusType @s @e $
+        let go acc [] = pure acc
+            go acc (d : ds) = do
+              o1 <- shflUpSync fullMask (fstPair acc) (fromIntegral d)
+              o2 <- shflUpSync fullMask (sndPair acc) (fromIntegral d)
+              let comb = monoidCombine @op @a pOp (mkPair o1 o2) acc
+                  nxt = ifThenElse (lane `ge` fromIntegral d) comb acc
+              go nxt ds
+         in go val0 deltas
+
+-- | Work-efficient warp-shuffle + bank-conflict-padded block inclusive scan
+-- over @cap@ threads (1 element\/thread).
+--
+-- When @cap >= 32 && cap \`mod\` 32 == 0 && cap <= 1024@ and the accumulator
+-- supports hardware @__shfl_up_sync@, performs:
+-- 1. Intra-warp inclusive scan in registers (5 @__shfl_up_sync@ instructions),
+-- 2. Warp-totals scan in warp 0 using a tiny 33-element bank-padded @__shared__@
+--    array (only 2 @__syncthreads()@ barriers total instead of @log2(cap)@!),
+-- 3. Single left-combine of each warp's exclusive prefix.
+--
+-- Falls back automatically to Kogge-Stone in shared memory for sub-warp blocks
+-- (@cap < 32@) or non-shuffleable custom monoid accumulators.
+cudaWarpBlockScanAcc ::
+  forall op a n m e.
+  (CmdCUDA m e, TensorMonoid op a, KnownNat n) =>
+  Proxy op ->
+  Proxy a ->
+  Proxy n ->
+  e Int64 -> -- threadIdx.x
+  e (MonoidAcc op a) -> -- this thread's input accumulator
+  m (e (MonoidAcc op a))
+cudaWarpBlockScanAcc pOp pA pCap tid valIn =
+  withJanusType @(MonoidAcc op a) @e $ do
+    let cap = fromIntegral (natVal pCap) :: Int
+        nWarps = cap `div` 32
+    if cap >= 32 && cap `mod` 32 == 0 && nWarps <= 32 && monoidSupportsWarpShfl pOp pA
+      then do
+        let lane = tid `remainder` 32
+            warpId = tid `quotient` 32
+        (_, warpVal) <- cudaWarpScanInclusiveVal @op @a pOp lane valIn
+        if nWarps == 1
+          then pure warpVal
+          else withSharedArray (Proxy @33) $ \(sWarps :: e (Ptr (MonoidAcc op a))) -> do
+            whenM_ (lane `eq` 31) $
+              pokeElemOff sWarps warpVal warpId
+            syncBlock
+            whenM_ (warpId `eq` 0) $ do
+              wRef <- newRef (monoidEmpty pOp pA)
+              whenM_ (lane `lt` fromIntegral nWarps) $
+                peekElemOff sWarps lane >>= writeRef wRef
+              wv <- readRef wRef
+              (_, wScanned) <- cudaWarpScanInclusiveVal @op @a pOp lane wv
+              whenM_ (lane `lt` fromIntegral nWarps) $
+                pokeElemOff sWarps wScanned lane
+            syncBlock
+            outRef <- newRef warpVal
+            whenM_ (warpId `gt` 0) $ do
+              pref <- peekElemOff sWarps (warpId - 1)
+              writeRef outRef (monoidCombine @op @a pOp pref warpVal)
+            readRef outRef
+      else
+        withSharedArray pCap $ \(sA :: e (Ptr (MonoidAcc op a))) ->
+          withSharedArray pCap $ \(sB :: e (Ptr (MonoidAcc op a))) -> do
+            pokeElemOff sA valIn tid
+            syncBlock
+            let offsets = takeWhile (< cap) (iterate (* 2) (1 :: Int))
+                goSteps inA [] = pure inA
+                goSteps inA (off : rest) = do
+                  let srcS = if inA then sA else sB
+                      dstS = if inA then sB else sA
+                  cur <- peekElemOff srcS tid
+                  ifThenElseM_
+                    (tid `ge` fromIntegral off)
+                    ( do
+                        prev <- peekElemOff srcS (tid - fromIntegral off)
+                        pokeElemOff dstS (monoidCombine @op @a pOp prev cur) tid
+                    )
+                    (pokeElemOff dstS cur tid)
+                  syncBlock
+                  goSteps (not inA) rest
+            finalInA <- goSteps True offsets
+            if finalInA then peekElemOff sA tid else peekElemOff sB tid
 
 --------------------------------------------------------------------------------
 -- 6. Coalesced 128-bit Vectorized Global Copy (float4 / double2)

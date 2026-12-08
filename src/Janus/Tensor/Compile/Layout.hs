@@ -96,6 +96,7 @@ module Janus.Tensor.Compile.Layout
     -- * User Layout Annotation Key & Candidate Generator for Phase-1 MILP
     layoutHintAttrKey,
     candidateLayoutsForShape,
+    candidateLayoutsForShapeWithPrefs,
   )
 where
 
@@ -1749,7 +1750,139 @@ evalLayoutDecodeE dims lay idx = case lay of
     if null tiles
       then evalLayoutDecodeE dims subLay idx
       else evalLayoutDecodeE dims (LayoutTiled tiles subLay (LayoutHierarchical rest)) idx
-  _ -> decomposeFlatRowMajorE dims idx
+  LayoutDiagonal dAxes bAxes kind mBand ->
+    let bDims = [dims !! a | a <- bAxes]
+        dDims = [dims !! a | a <- dAxes]
+        innerSzI = case kind of
+          DiagDiff -> diagDiffPhysicalSize dDims mBand
+          DiagAntiSum -> product dDims
+        innerSz = fromIntegral (max 1 innerSzI) :: e Int64
+        bCoords = decomposeFlatRowMajorE bDims (idx `quotient` innerSz)
+        remI = idx `remainder` innerSz
+        dCoords = case kind of
+          DiagAntiSum -> antiDiagDecodeE dDims remI
+          DiagDiff -> case (dDims, mBand) of
+            ([m, n], Nothing) -> decodeDiagDiff2DE m n remI
+            (d0 : ds, Just (lo, hi)) ->
+              let bandW = max 1 (hi - lo + 1)
+                  d0E = fromIntegral (max 1 d0) :: e Int64
+                  diagId = remI `quotient` d0E
+                  c0 = remI `remainder` d0E
+                  shifted = decomposeFlatRowMajorE (replicate (length ds) bandW) diagId
+               in c0 : [c0 + s + fromIntegral lo | s <- shifted]
+            (d0 : ds, Nothing) ->
+              let shiftedDims = [d0 + dr - 1 | dr <- ds]
+                  d0E = fromIntegral (max 1 d0) :: e Int64
+                  diagId = remI `quotient` d0E
+                  c0 = remI `remainder` d0E
+                  shifted = decomposeFlatRowMajorE shiftedDims diagId
+               in c0 : [c0 + s - fromIntegral (d0 - 1) | s <- shifted]
+            _ -> []
+        coordMap = zip bAxes bCoords <> zip dAxes dCoords
+     in [maybe 0 id (lookup a coordMap) | a <- [0 .. length dims - 1]]
+  LayoutPackedTriangular sAxes bAxes triOrd dMode _ ->
+    let k = length sAxes
+        d = if null sAxes then 1 else minimum [dims !! a | a <- sAxes]
+        bDims = [dims !! a | a <- bAxes]
+        simpSzI = case dMode of
+          DiagStored -> max 1 (binomialInt (d + k - 1) k)
+          _ -> max 1 (binomialInt d k)
+        simpSz = fromIntegral simpSzI :: e Int64
+        bCoords = decomposeFlatRowMajorE bDims (idx `quotient` simpSz)
+        remI = idx `remainder` simpSz
+        rawSimp = case dMode of
+          DiagStored -> simplexDecodeE k d remI
+          _ -> zipWith (\c r -> c + fromIntegral r) (simplexDecodeE k (max 1 (d - k + 1)) remI) [0 :: Int ..]
+        sCoords = case triOrd of
+          TriUpper -> rawSimp
+          TriLower -> reverse rawSimp
+        coordMap = zip bAxes bCoords <> zip sAxes sCoords
+     in [maybe 0 id (lookup a coordMap) | a <- [0 .. length dims - 1]]
+
+-- | Balanced binary search over a sorted @(value, threshold)@ table:
+-- returns the largest @value@ whose @threshold <= x@.
+bsearchTableE :: (ExpJanus e) => [(Int, Int)] -> e Int64 -> e Int64
+bsearchTableE [] _ = 0
+bsearchTableE [(v, _)] _ = fromIntegral v
+bsearchTableE xs x =
+  let mid = length xs `div` 2
+      (lo, hi) = splitAt mid xs
+   in case hi of
+        [] -> bsearchTableE lo x
+        ((_, midThresh) : _) ->
+          ifThenElse (x `lt` fromIntegral midThresh) (bsearchTableE lo x) (bsearchTableE hi x)
+
+-- | Embedded Janus exact inverse of 'simplexEncodeE' for k-dimensional simplex.
+simplexDecodeE :: forall e. (ExpJanus e) => Int -> Int -> e Int64 -> [e Int64]
+simplexDecodeE k d ord0 = reverse (go k ord0)
+  where
+    go 0 _ = []
+    go 1 remOrd = [remOrd]
+    go r remOrd =
+      let tbl = [(x, binomialInt (x + r - 1) r) | x <- [0 .. max 0 (d - 1)]]
+          c = bsearchTableE tbl remOrd
+          rem' = remOrd - binomialE c (r - 1) r
+       in c : go (r - 1) rem'
+
+-- | Embedded Janus exact inverse of 2D unbanded diagonal-difference encoding.
+decodeDiagDiff2DE :: forall e. (ExpJanus e) => Int -> Int -> e Int64 -> [e Int64]
+decodeDiagDiff2DE m n remI =
+  let tbl = [(d, diagDiff2DPrefix m n d) | d <- [-(m - 1) .. n - 1]]
+      dE = bsearchTableE tbl remI
+      mE = fromIntegral m :: e Int64
+      nE = fromIntegral n :: e Int64
+      u = dE + (mE - 1)
+      minMN = fromIntegral (min m n) :: e Int64
+      maxMN = fromIntegral (max m n) :: e Int64
+      p1 = (u * (u + 1)) `quotient` 2
+      p2 = (minMN * (minMN + 1)) `quotient` 2 + (u - minMN) * minMN
+      remT = (mE + nE - 1) - u
+      p3 = mE * nE - (remT * (remT + 1)) `quotient` 2
+      pref = ifThenElse (u `le` minMN) p1 (ifThenElse (u `le` maxMN) p2 p3)
+      pos = remI - pref
+      i = max' 0 (0 - dE) + pos
+      j = i + dE
+   in [i, j]
+
+-- | Embedded Janus exact inverse of N-D anti-diagonal wavefront encoding.
+antiDiagDecodeE :: forall e. (ExpJanus e) => [Int] -> e Int64 -> [e Int64]
+antiDiagDecodeE [] _ = []
+antiDiagDecodeE [_] idx = [idx]
+antiDiagDecodeE [m, n] remI =
+  let counts = antiDiagHyperplaneCounts [m, n]
+      prefixes = scanl (+) 0 counts
+      tbl = zip [0 .. length counts - 1] prefixes
+      sE = bsearchTableE tbl remI
+      mE = fromIntegral m :: e Int64
+      nE = fromIntegral n :: e Int64
+      minMN = fromIntegral (min m n) :: e Int64
+      maxMN = fromIntegral (max m n) :: e Int64
+      pref1 = (sE * (sE + 1)) `quotient` 2
+      pref2 = (minMN * (minMN + 1)) `quotient` 2 + (sE - minMN) * minMN
+      remTail = (mE + nE - 1) - sE
+      pref3 = mE * nE - (remTail * (remTail + 1)) `quotient` 2
+      pref = ifThenElse (sE `le` minMN) pref1 (ifThenElse (sE `le` maxMN) pref2 pref3)
+      iMin = max' 0 (sE - (nE - 1))
+      i = iMin + (remI - pref)
+      j = sE - i
+   in [i, j]
+antiDiagDecodeE dims remI =
+  let total = product dims
+      tbl = [antiDiagDecodeHost dims k | k <- [0 .. max 0 (total - 1)]]
+      lookupCoord ax =
+        bsearchOrLookup ax remI
+      bsearchOrLookup ax x =
+        go [(k, row !! ax) | (k, row) <- zip [0 :: Int ..] tbl] x
+      go [] _ = 0
+      go [(_, v)] _ = fromIntegral v
+      go xs x =
+        let mid = length xs `div` 2
+            (lo, hi) = splitAt mid xs
+         in case hi of
+              [] -> go lo x
+              ((midK, _) : _) ->
+                ifThenElse (x `lt` fromIntegral midK) (go lo x) (go hi x)
+   in [lookupCoord ax | ax <- [0 .. length dims - 1]]
 
 --------------------------------------------------------------------------------
 -- 11. Compact Candidate Layout Generator for Phase-1 Joint Fusion + Layout MILP
@@ -1767,7 +1900,22 @@ candidateLayoutsForShape ::
   Bool -> -- ^ Feeds contraction operand?
   Maybe TensorLayout -> -- ^ Optional explicit user hint
   [TensorLayout]
-candidateLayoutsForShape hw dims elemB hasMultiAxis feedsContract mHint =
+candidateLayoutsForShape hw dims elemB hasMultiAxis feedsContract =
+  candidateLayoutsForShapeWithPrefs hw dims elemB hasMultiAxis feedsContract []
+
+-- | Like 'candidateLayoutsForShape', additionally accepting consumer-preferred
+-- innermost axes (e.g. from contraction operands or gathers on 3D/4D tensors)
+-- and proposing cache-blocked 'LayoutTiled' candidates for multi-axis tensors.
+candidateLayoutsForShapeWithPrefs ::
+  HardwareProfile ->
+  [Int] ->
+  Int ->
+  Bool -> -- ^ Has transposed / IsoSwap / multi-axis consumer?
+  Bool -> -- ^ Feeds contraction operand?
+  [Int] -> -- ^ Consumer-preferred innermost axes (0 <= ax < rank)
+  Maybe TensorLayout -> -- ^ Optional explicit user hint
+  [TensorLayout]
+candidateLayoutsForShapeWithPrefs hw dims elemB hasMultiAxis feedsContract prefAxes mHint =
   case mHint of
     Just pinned -> [pinned]
     Nothing ->
@@ -1780,7 +1928,13 @@ candidateLayoutsForShape hw dims elemB hasMultiAxis feedsContract mHint =
             HWProfileCPU cp -> max (64 * 1024) (clSizeBytes (cpuL2 cp))
             HWProfileGPU gp -> gpuL2Bytes gp
           totalBytes = product dims * elemB
-          -- 1. Column-major / swapped inner-2 axes for 2D/3D transposes & contractions
+          -- 1. Consumer-preferred axis permutations (placing each preferred axis innermost)
+          prefPerms =
+            [ permutedLayout ([a | a <- [0 .. d - 1], a /= ax] <> [ax])
+              | ax <- prefAxes,
+                ax >= 0 && ax < d && ax /= d - 1
+            ]
+          -- 1b. Column-major / swapped inner-2 axes for 2D/3D transposes & contractions
           transCand =
             if d == 2 && (hasMultiAxis || feedsContract)
               then [colMajorLayout 2]
@@ -1798,7 +1952,19 @@ candidateLayoutsForShape hw dims elemB hasMultiAxis feedsContract mHint =
             if d >= 3 && (dims !! 1) >= simdW
               then [aosoaLayout d 1 simdW]
               else []
-          -- 4. Hierarchical Morton-of-Tiles / Hilbert-of-Tiles for large multi-axis tensors (> L2/2)
+          -- 4. Single-level cache-blocked LayoutTiled for multi-axis tensors >= 4 KiB
+          tiledCand =
+            if d >= 2
+              && hasMultiAxis
+              && totalBytes >= 4096
+              && dims !! (d - 2) > 4
+              && dims !! (d - 1) > 4
+              then
+                let tTile = if elemB >= 8 then 16 else 32
+                    last2 = [(d - 2, min tTile (dims !! (d - 2))), (d - 1, min tTile (dims !! (d - 1)))]
+                 in [tiledLayout d last2]
+              else []
+          -- 5. Hierarchical Morton-of-Tiles / Hilbert-of-Tiles for large multi-axis tensors (> L2/2)
           spaceFillCand =
             if d >= 2 && hasMultiAxis && totalBytes >= (l2Bytes `div` 2)
               then
@@ -1806,7 +1972,7 @@ candidateLayoutsForShape hw dims elemB hasMultiAxis feedsContract mHint =
                     last2 = [(d - 2, min tTile (dims !! (d - 2))), (d - 1, min tTile (dims !! (d - 1)))]
                  in [mortonOfTilesLayout d last2, hilbertOfTilesLayout d last2]
               else []
-       in dedupList (rm : transCand <> padCand <> aosoaCand <> spaceFillCand)
+       in dedupList (rm : prefPerms <> transCand <> padCand <> aosoaCand <> tiledCand <> spaceFillCand)
   where
     dedupList = go []
       where

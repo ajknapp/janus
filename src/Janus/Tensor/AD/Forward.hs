@@ -147,8 +147,11 @@ import Janus.Tensor.IR
     KernelCall (..),
     RawExpr (..),
     RawNode (..),
+    STMTabSlice (..),
+    STMultiCall (..),
     STProgram (..),
     STStmt (..),
+    STUpdateMode (..),
     ScalarBinOp (..),
     ScalarCmpOp (..),
     ScalarUnOp (..),
@@ -182,7 +185,9 @@ import Janus.Tensor.IR
     mkReindex,
     mkRunAccum,
     mkRunST,
+    mkRunSTOut,
     mkRunSTScalar,
+    mkSTMultiCall,
     mkScalarPrim,
     mkScalarVar,
     mkScan,
@@ -192,6 +197,7 @@ import Janus.Tensor.IR
     rawExprDigest,
     rawNodeDigest,
     rawNodeShape,
+    stOutSpecsIds,
     unExpr,
   )
 import Janus.Tensor.Index (IxKind (..), IxSet (..), SIx (..), eqSIx, sixStaticSize)
@@ -456,6 +462,13 @@ jvpNodeM env0 node = do
             envST = env {feSTOffset = off}
         stms' <- concat <$> mapM (jvpSTStmtM envST) stms
         pure (n, mkRunST sh (STProgram stms' (resId + off)))
+      n@(NRunSTOut _ call idx) -> do
+        let stms = smcStmts call
+            off = 1 + maxSTId stms
+            envST = env {feSTOffset = off}
+            resId = stOutSpecsIds (smcOuts call) !! outIdxInt idx
+        stms' <- concat <$> mapM (jvpSTStmtM envST) stms
+        pure (n, mkRunST (rawNodeShape n) (STProgram stms' (resId + off)))
       n@(NScan _ sh initE xs cVar xVar stepE) -> do
         (_, dInitE) <- jvpExprM env initE
         (pXs, dXs) <- jvpNodeM env xs
@@ -722,6 +735,33 @@ jvpSTStmtM env = \case
   STWhen cond body -> do
     body' <- concat <$> mapM (jvpSTStmtM env) body
     pure [STWhen cond body']
+  STParFor sh v body -> do
+    body' <- concat <$> mapM (jvpSTStmtM env) body
+    pure [STParFor sh v body']
+  STReduce mon sh v (body :: RawExpr b) rid ->
+    withDiffScalar @b
+      (pure [STReduce mon sh v body rid])
+      ( do
+          (pE, dE) <- jvpExprM env (mkReduce mon sh v body)
+          pure [STWriteRef rid pE, STWriteRef (rid + feSTOffset env) dE]
+      )
+  stm@(STContractUpdate sr mode (sA :: STMTabSlice b) sB sC tri) ->
+    withDiffScalar @b
+      (pure [stm])
+      ( let off = feSTOffset env
+            dA = sA {smsTabId = smsTabId sA + off}
+            dB = sB {smsTabId = smsTabId sB + off}
+            dC = sC {smsTabId = smsTabId sC + off}
+            secondMode = case mode of
+              STAssign -> STAddAssign
+              STAddAssign -> STAddAssign
+              STSubAssign -> STSubAssign
+         in pure
+              [ stm,
+                STContractUpdate sr mode dA sB dC tri,
+                STContractUpdate sr secondMode sA dB dC tri
+              ]
+      )
 
 maxSTId :: [STStmt] -> Int
 maxSTId = foldl' (\acc s -> max acc (go s)) 0
@@ -734,6 +774,9 @@ maxSTId = foldl' (\acc s -> max acc (go s)) 0
       STFor _ _ body -> maxSTId body
       STWhile _ body -> maxSTId body
       STWhen _ body -> maxSTId body
+      STParFor _ _ body -> maxSTId body
+      STReduce _ _ _ _ rid -> rid
+      STContractUpdate _ _ sA sB sC _ -> maximum [smsTabId sA, smsTabId sB, smsTabId sC]
 
 -- | Dual-number abstract interpretation of a scalar 'RawExpr a'.
 jvpExprM ::
@@ -925,6 +968,9 @@ substScalarVarsInExpr m = go
       RIxApplyPrism pr x -> RIxApplyPrism pr (goIx x)
       RIxFromOrd s e -> RIxFromOrd s (go e)
       other -> other
+    goSlice :: forall c. STMTabSlice c -> STMTabSlice c
+    goSlice s =
+      STMTabSlice (smsTabId s) (go (smsRowOff s)) (go (smsColOff s)) (go (smsRows s)) (go (smsCols s)) (go (smsRowStride s)) (smsOp s)
     goST = \case
       STNewRef r e -> STNewRef r (go e)
       STWriteRef r e -> STWriteRef r (go e)
@@ -932,6 +978,9 @@ substScalarVarsInExpr m = go
       STFor s v body -> STFor s v (map goST body)
       STWhile c body -> STWhile (go c) (map goST body)
       STWhen c body -> STWhen (go c) (map goST body)
+      STParFor s v body -> STParFor s v (map goST body)
+      STReduce mon s v body rid -> STReduce mon s v (go body) rid
+      STContractUpdate sr mode sA sB sC tri -> STContractUpdate sr mode (goSlice sA) (goSlice sB) (goSlice sC) tri
       other -> other
 
 substIxVarExpr :: forall k a. Int -> IxExpr k -> RawExpr a -> RawExpr a
@@ -984,6 +1033,9 @@ substIxVarExpr targetVar repl = goE
     goH HANil = HANil
     goH (HACons e rest) = HACons (goE e) (goH rest)
 
+    goSlice :: forall c. STMTabSlice c -> STMTabSlice c
+    goSlice s =
+      STMTabSlice (smsTabId s) (goE (smsRowOff s)) (goE (smsColOff s)) (goE (smsRows s)) (goE (smsCols s)) (goE (smsRowStride s)) (smsOp s)
     goST = \case
       STNewRef r e -> STNewRef r (goE e)
       STWriteRef r e -> STWriteRef r (goE e)
@@ -992,6 +1044,11 @@ substIxVarExpr targetVar repl = goE
         if v == targetVar then STFor s v body else STFor s v (map goST body)
       STWhile c body -> STWhile (goE c) (map goST body)
       STWhen c body -> STWhen (goE c) (map goST body)
+      STParFor s v body ->
+        if v == targetVar then STParFor s v body else STParFor s v (map goST body)
+      STReduce m s v body rid ->
+        if v == targetVar then STReduce m s v body rid else STReduce m s v (goE body) rid
+      STContractUpdate sr mode sA sB sC tri -> STContractUpdate sr mode (goSlice sA) (goSlice sB) (goSlice sC) tri
       other -> other
 
 data SubstNodeBox where
@@ -1081,6 +1138,7 @@ rewriteNodesHetero matchRepl rootNode = evalState (goN rootNode) Map.empty
       NScatter _ cm si sj v ix e -> mkScatter cm si sj v <$> goIx ix <*> goE e
       NRunAccum _ cm s (AccumProgram stms) -> mkRunAccum cm s . AccumProgram <$> mapM goAcc stms
       NRunST _ s (STProgram stms r) -> mkRunST s . (`STProgram` r) <$> mapM goST stms
+      NRunSTOut _ call idx -> (\stms' -> mkRunSTOut (mkSTMultiCall stms' (smcOuts call)) idx) <$> mapM goST (smcStmts call)
       NScan _ s initE xs cv xv stepE -> (\ie xn se -> mkScan s ie xn cv xv se) <$> goE initE <*> goN xs <*> goE stepE
       NAssocScan _ m s xs -> mkAssocScan m s <$> goN xs
       NContract _ sr spec -> do
@@ -1151,6 +1209,16 @@ rewriteNodesHetero matchRepl rootNode = evalState (goN rootNode) Map.empty
       AccumParFor s v body -> AccumParFor s v <$> mapM goAcc body
       AccumWhen c body -> AccumWhen <$> goE c <*> mapM goAcc body
 
+    goSlice :: STMTabSlice b -> State (Map.Map Digest SubstNodeBox) (STMTabSlice b)
+    goSlice s =
+      STMTabSlice (smsTabId s)
+        <$> goE (smsRowOff s)
+        <*> goE (smsColOff s)
+        <*> goE (smsRows s)
+        <*> goE (smsCols s)
+        <*> goE (smsRowStride s)
+        <*> pure (smsOp s)
+
     goST :: STStmt -> State (Map.Map Digest SubstNodeBox) STStmt
     goST = \case
       STNewRef r e -> STNewRef r <$> goE e
@@ -1160,6 +1228,10 @@ rewriteNodesHetero matchRepl rootNode = evalState (goN rootNode) Map.empty
       STFor s v body -> STFor s v <$> mapM goST body
       STWhile c body -> STWhile <$> goE c <*> mapM goST body
       STWhen c body -> STWhen <$> goE c <*> mapM goST body
+      STParFor s v body -> STParFor s v <$> mapM goST body
+      STReduce m s v body rid -> STReduce m s v <$> goE body <*> pure rid
+      STContractUpdate sr mode sA sB sC tri ->
+        STContractUpdate sr mode <$> goSlice sA <*> goSlice sB <*> goSlice sC <*> pure tri
 
 substInputExpr ::
   forall a.
@@ -1202,6 +1274,7 @@ collectInputNamesNode root =
             NScatter _ _ _ _ _ ix e -> goIx ix >> goE e
             NRunAccum _ _ _ (AccumProgram stms) -> mapM_ goAcc stms
             NRunST _ _ (STProgram stms _) -> mapM_ goST stms
+            NRunSTOut _ call _ -> mapM_ goST (smcStmts call)
             NScan _ _ initE xs _ _ stepE -> goE initE >> goN xs >> goE stepE
             NAssocScan _ _ _ xs -> goN xs
             NContract _ _ spec -> mapM_ (\(ContractOperand n _) -> goN n) (csOperands spec)
@@ -1222,6 +1295,10 @@ collectInputNamesNode root =
     goAcc (AccumParFor _ _ b) = mapM_ goAcc b
     goAcc (AccumWhen c b) = goE c >> mapM_ goAcc b
 
+    goSlice :: STMTabSlice b -> State (Set.Set Digest, Set.Set Text.Text) ()
+    goSlice s =
+      goE (smsRowOff s) >> goE (smsColOff s) >> goE (smsRows s) >> goE (smsCols s) >> goE (smsRowStride s)
+
     goST :: STStmt -> State (Set.Set Digest, Set.Set Text.Text) ()
     goST (STNewRef _ e) = goE e
     goST (STWriteRef _ e) = goE e
@@ -1230,6 +1307,9 @@ collectInputNamesNode root =
     goST (STFor _ _ b) = mapM_ goST b
     goST (STWhile c b) = goE c >> mapM_ goST b
     goST (STWhen c b) = goE c >> mapM_ goST b
+    goST (STParFor _ _ b) = mapM_ goST b
+    goST (STReduce _ _ _ b _) = goE b
+    goST (STContractUpdate _ _ sA sB sC _) = goSlice sA >> goSlice sB >> goSlice sC
 
     goE :: RawExpr b -> State (Set.Set Digest, Set.Set Text.Text) ()
     goE expr = do

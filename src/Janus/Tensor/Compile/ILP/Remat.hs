@@ -18,15 +18,16 @@ module Janus.Tensor.Compile.ILP.Remat
     packStepSlotsWithLayouts,
     rematerializeForBudget,
     rematerializeForBudgetWithLayouts,
+    rematerializeForBudgetWithWork,
   )
 where
 
 import Control.Monad (forM_, when)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
-import Data.List (sortOn)
+import Data.List (minimumBy, sortOn)
 import qualified Data.Map.Strict as Map
-import Data.Ord (Down (..))
+import Data.Ord (Down (..), comparing)
 import qualified Data.Set as Set
 import Janus.CBits.HiGHS (HighsSense (..))
 import Janus.Tensor.Compile.Cluster
@@ -34,9 +35,11 @@ import Janus.Tensor.Compile.Cluster
     clusterApproxWork,
     clusterDeps,
     clusterExtraScratchBytes,
+    clusterId,
     clusterIsPureForRemat,
     clusterManifestOutputs,
   )
+import Janus.Tensor.Compile.ILP.Schedule (packIntervalsWith)
 import Janus.Tensor.Compile.ILP.Solver
   ( SolverConfig,
     addBinaryVar,
@@ -134,7 +137,8 @@ packStepSlotsWithLayouts layouts layoutDims outputDigs aliases trace =
           (0 :: Int, Map.empty, IM.empty, IM.empty, IM.empty, IM.empty)
           (zip [0 :: Int ..] trace)
 
-      -- Pass 2: Unified 64-byte-aligned interval packing over occurrences + per-step extra workspaces
+      -- Pass 2: Unified 64-byte-aligned 4-heuristic interval packing portfolio
+      -- over occurrences + per-step extra workspaces (matching Phase-2 Schedule.hs)
       occIntervals =
         [ (defS, IM.findWithDefault defS oid lastUseFinal, Left (oid, dig, nEl, eB), sz)
           | (oid, (defS, dig, sz, nEl, eB)) <- IM.toList occMetaFinal
@@ -145,11 +149,37 @@ packStepSlotsWithLayouts layouts layoutDims outputDigs aliases trace =
             let exB = clusterExtraScratchBytes cl,
             exB > 0
         ]
-      intervals =
-        sortOn
-          (\(defS, _, _, sz) -> (defS, Down sz))
-          (occIntervals <> extraIntervals)
-      (occSlotMap, extraMap, totalPeak) = packOccAndExtraIntervals intervals
+      rawIntervals = zip [0 :: Int ..] (occIntervals <> extraIntervals)
+      ordDef = sortOn (\(_, (d, _, _, sz)) -> (d, Down sz)) rawIntervals
+      ordSize = sortOn (\(_, (d, _, _, sz)) -> (Down sz, d)) rawIntervals
+      ordArea = sortOn (\(_, (d, e, _, sz)) -> (Down (sz * (e - d + 1)), Down sz, d)) rawIntervals
+      hCands =
+        [ packIntervalsWith False ordDef,
+          packIntervalsWith True ordDef,
+          packIntervalsWith False ordSize,
+          packIntervalsWith False ordArea
+        ]
+      (bestOffMap, totalPeak) = minimumBy (comparing snd) hCands
+      (occSlotMap, extraMap) =
+        foldl'
+          ( \(acc, ex) (iid, (_, _, tag, sz)) ->
+              let off = IM.findWithDefault 0 iid bestOffMap
+               in case tag of
+                    Left (oid, dig, nEl, eB) ->
+                      let slot =
+                            BufferSlot
+                              { bsDigest = dig,
+                                bsOffsetBytes = off,
+                                bsSizeBytes = sz,
+                                bsNumElems = nEl,
+                                bsElemBytes = eB
+                              }
+                       in (IM.insert oid slot acc, ex)
+                    Right stepIdx ->
+                      (acc, IM.insert stepIdx off ex)
+          )
+          (IM.empty, IM.empty)
+          rawIntervals
       totalScratch = align64 totalPeak
 
       -- Pass 3: Build per-step active slot map (reads + writes for step t)
@@ -174,36 +204,6 @@ packStepSlotsWithLayouts layouts layoutDims outputDigs aliases trace =
           ]
    in (stepSlots, fallbackSlots, extraMap, totalScratch)
 
-packOccAndExtraIntervals ::
-  [(Int, Int, Either (Int, Digest, Int, Int) Int, Int)] ->
-  (IM.IntMap BufferSlot, IM.IntMap Int, Int)
-packOccAndExtraIntervals = go [] IM.empty IM.empty 0
-  where
-    go _ acc ex peak [] = (acc, ex, peak)
-    go active acc ex peak ((defS, lastS, tag, sz) : rest) =
-      let live = filter (\(_, endS, _) -> endS >= defS) active
-          off = firstFit 0 (sortOn (\(o, _, _) -> o) live) sz
-          peak' = max peak (off + sz)
-          live' = (off, lastS, sz) : live
-       in case tag of
-            Left (oid, dig, nEl, eB) ->
-              let slot =
-                    BufferSlot
-                      { bsDigest = dig,
-                        bsOffsetBytes = off,
-                        bsSizeBytes = sz,
-                        bsNumElems = nEl,
-                        bsElemBytes = eB
-                      }
-               in go live' (IM.insert oid slot acc) ex peak' rest
-            Right stepIdx ->
-              go live' acc (IM.insert stepIdx off ex) peak' rest
-
-    firstFit cand [] _ = align64 cand
-    firstFit cand ((o, _, s) : xs) need
-      | align64 cand + need <= o = align64 cand
-      | otherwise = firstFit (max cand (o + s)) xs need
-
 -- | Apply Checkmate-style activation checkpointing / rematerialization when
 -- @curScratchBytes > budgetBytes@.
 rematerializeForBudget ::
@@ -227,13 +227,30 @@ rematerializeForBudgetWithLayouts ::
   [FusedCluster] -> -- ^ Phase-2 topologically ordered clusters
   Int -> -- ^ Current scratchpad bytes without rematerialization
   Maybe RematResult
-rematerializeForBudgetWithLayouts layouts layoutDims solverCfg budgetBytes outputDigs aliases clusters curScratchBytes
+rematerializeForBudgetWithLayouts = rematerializeForBudgetWithWork IM.empty
+
+-- | Layout- and Phase-1-work-aware Checkmate rematerialization. Uses exact
+-- Phase-1 FLOP/work estimates (keyed by 'clusterId') when available and models
+-- per-stage transient workspaces @extraKiB(t)@ instead of subtracting a global
+-- worst-case workspace from every stage.
+rematerializeForBudgetWithWork ::
+  IM.IntMap Double -> -- ^ Phase-1 per-cluster work estimates (keyed by clusterId)
+  Map.Map Digest TensorLayout ->
+  Map.Map Digest [Int] ->
+  SolverConfig ->
+  Int -> -- ^ Target scratchpad memory budget in bytes
+  Set.Set Digest -> -- ^ Caller-owned direct-write output digests
+  Map.Map Digest Digest -> -- ^ Zero-copy alias map
+  [FusedCluster] -> -- ^ Phase-2 topologically ordered clusters
+  Int -> -- ^ Current scratchpad bytes without rematerialization
+  Maybe RematResult
+rematerializeForBudgetWithWork workMap layouts layoutDims solverCfg budgetBytes outputDigs aliases clusters curScratchBytes
   | curScratchBytes <= budgetBytes = Nothing
   | k <= 3 = Nothing
   | otherwise =
       let mTrace =
             if k <= 32
-              then solveCheckmateMilp layouts layoutDims solverCfg budgetBytes outputDigs aliases clusters
+              then solveCheckmateMilp workMap layouts layoutDims solverCfg budgetBytes outputDigs aliases clusters
               else Just (greedyRematTrace layouts layoutDims budgetBytes outputDigs aliases clusters)
        in case mTrace of
             Nothing -> Nothing
@@ -261,6 +278,7 @@ rematerializeForBudgetWithLayouts layouts layoutDims solverCfg budgetBytes outpu
 -- checkpoint (@S_{t,i}@) vs. rematerialize (@R_{t,i}@) at each stage @t@ to
 -- satisfy @budgetBytes@ while minimizing total recomputation work.
 solveCheckmateMilp ::
+  IM.IntMap Double ->
   Map.Map Digest TensorLayout ->
   Map.Map Digest [Int] ->
   SolverConfig ->
@@ -269,7 +287,7 @@ solveCheckmateMilp ::
   Map.Map Digest Digest ->
   [FusedCluster] ->
   Maybe [FusedCluster]
-solveCheckmateMilp layouts layoutDims solverCfg budgetBytes outputDigs aliases clusters =
+solveCheckmateMilp workMap layouts layoutDims solverCfg budgetBytes outputDigs aliases clusters =
   let k = length clusters
       clArr = IM.fromList (zip [0 :: Int ..] clusters)
       prodMap =
@@ -299,9 +317,12 @@ solveCheckmateMilp layouts layoutDims solverCfg budgetBytes outputDigs aliases c
         any (\(d, _, _) -> Set.member d outputDigs) (clusterManifestOutputs (clArr IM.! i))
       canRemat i =
         clusterIsPureForRemat (clArr IM.! i) && not (writesCallerOut i) && outBytesOf i > 0
-      workOf i = max 1.0 (clusterApproxWork (clArr IM.! i))
-      maxExtraKiB = fromIntegral (foldl' max 0 (map clusterExtraScratchBytes clusters)) / 1024.0
-      budgetKiB = max 0.0 (fromIntegral budgetBytes / 1024.0 - maxExtraKiB)
+      workOf i =
+        let cl = clArr IM.! i
+            fallbackW = clusterApproxWork cl
+         in max 1.0 (IM.findWithDefault fallbackW (clusterId cl) workMap)
+      budgetKiB = fromIntegral budgetBytes / 1024.0
+      stageExtraKiB i = fromIntegral (clusterExtraScratchBytes (clArr IM.! i)) / 1024.0
       -- Slack penalty exceeds total recomputation work so HiGHS strictly
       -- prioritizes meeting the memory budget while staying well-conditioned.
       slackPenalty = 100.0 * max 1.0 (sum [workOf i | i <- [0 .. k - 1]])
@@ -377,23 +398,25 @@ solveCheckmateMilp layouts layoutDims solverCfg budgetBytes outputDigs aliases c
                    in when (not (null lhs)) $
                         addRowLe lhs rhs
 
-        -- 4. Stage memory budget constraint:
-        --    sum_{i < t} sz_i * S_{t, i} + sum_{i <= t} sz_i * R_{t, i} - slack <= budgetKiB
+        -- 4. Stage memory budget constraint (per-stage transient workspace extraKiB(t)):
+        --    sum_{i < t} sz_i * S_{t, i} + sum_{i < t} (sz_i + max(0, extra_i - extra_t)) * R_{t, i}
+        --    - slack <= budgetKiB - selfKiB(t) - extraKiB(t)
         forM_ [0 .. k - 1] $ \t -> do
-          let sContribs =
+          let exT = stageExtraKiB t
+              sContribs =
                 [ (sv, fromIntegral (outBytesOf i) / 1024.0)
                   | i <- [0 .. t - 1],
                     outBytesOf i > 0,
                     Just sv <- [Map.lookup (t, i) sVars]
                 ]
               rContribs =
-                [ (rv, fromIntegral (outBytesOf i) / 1024.0)
+                [ (rv, fromIntegral (outBytesOf i) / 1024.0 + max 0.0 (stageExtraKiB i - exT))
                   | i <- [0 .. t - 1],
                     outBytesOf i > 0,
                     Just rv <- [Map.lookup (t, i) rVars]
                 ]
               selfKiB = fromIntegral (outBytesOf t) / 1024.0
-          addRowLe ((slackVar, -1.0) : sContribs <> rContribs) (budgetKiB - selfKiB)
+          addRowLe ((slackVar, -1.0) : sContribs <> rContribs) (budgetKiB - selfKiB - exT)
 
         pure rVars
 

@@ -41,6 +41,7 @@ import Janus.Backend.C.Hardware
 import Janus.Tensor.Compile.Layout
   ( InterleaveStyle (..),
     LayoutLevelSpec (..),
+    PadSpec (..),
     TensorLayout (..),
     layoutInnermostUnitAxis,
   )
@@ -187,6 +188,24 @@ layoutAccessPenalty hw dims lay mPrefAxis =
           case mPrefAxis of
             Just p | p == ax -> 1.0
             _ -> 1.15
+        LayoutStrided perm pads ->
+          case (mPrefAxis, unitAx) of
+            (Just p, Just u) | p == u ->
+              let innerDim = if u >= 0 && u < d then dims !! u else 1
+                  innerPos = length perm - 1
+                  innerPad = if innerPos >= 0 && innerPos < length pads then pads !! innerPos else PadNone
+                  simdElems = case hw of
+                    HWProfileCPU cp -> max 4 (cpuSimdBytes cp `div` 4)
+                    HWProfileGPU _ -> 4
+                  unaligned = d >= 2 && innerDim > simdElems && (innerDim `mod` simdElems /= 0)
+               in case innerPad of
+                    PadNone | unaligned ->
+                      case hw of
+                        HWProfileCPU _ -> 1.06
+                        HWProfileGPU _ -> 1.12
+                    _ -> 1.0
+            (Just _, _) -> stridedFactor
+            (Nothing, _) -> 1.45
         _ ->
           case (mPrefAxis, unitAx) of
             (Just p, Just u) | p == u -> 1.0
@@ -211,9 +230,13 @@ layoutIndexAluFlops = \case
   LayoutHilbert {} -> 6.0
   LayoutHierarchical ls ->
     -- Outer space-filling levels are computed once per inner tile, amortizing
-    -- their bit-interleaving cost by the volume of the inner levels.
-    let innerVols = scanr (\l acc -> max 1 (product (map snd (llTileExtents l))) * acc) (1 :: Int) (drop 1 ls)
-     in 0.5 + sum [layoutIndexAluFlops (llLevelLayout l) / fromIntegral vol | (l, vol) <- zip ls innerVols]
+    -- their bit-interleaving cost by the product of tile extents at levels >= i.
+    case ls of
+      [] -> 0.0
+      _ ->
+        let levelVols = map (max 1 . product . map snd . llTileExtents) ls
+            amortVols = scanr1 (*) levelVols
+         in 0.5 + sum [layoutIndexAluFlops (llLevelLayout l) / fromIntegral vol | (l, vol) <- zip ls amortVols]
 
 -- | Estimate the scalar register pressure (approximate peak live scalar
 -- temporaries / accumulators) required to evaluate a 'RawExpr' inside a fused
@@ -412,6 +435,16 @@ exprComputeCost defDyn env root = evalState (go root) Map.empty
         cc <- go c
         bc <- sum <$> mapM stCost body
         pure (1.0 + cc + bc)
+      STParFor sh _ body -> do
+        bc <- sum <$> mapM stCost body
+        pure (fromIntegral (max 1 (evalSIxSafe defDyn env sh)) * (1.0 + bc))
+      STReduce _ sh _ body _ -> do
+        let n = fromIntegral (max 1 (evalSIxSafe defDyn env sh))
+        bc <- go body
+        pure (n * (2.0 + bc))
+      STContractUpdate _ _ _ _ _ _ ->
+        -- Blocked BLAS-3 sub-matrix update inside ST (heavy work!)
+        pure 4096.0
 
 exprContainsReduce :: RawExpr a -> Bool
 exprContainsReduce = go
