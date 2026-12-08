@@ -56,6 +56,32 @@ library
                       Janus.Examples.FactorGraph
                       Janus.Examples.GraphPaths
                       Janus.Examples.TensorNetwork
+                      Janus.Examples.GaussianProcess
+                      Janus.Examples.SpectralClustering
+                      Janus.Examples.QuantumSpinChain
+                      Janus.Examples.KalmanFilter
+                      Janus.Examples.ElasticTruss
+                      Janus.Examples.PCAWhitening
+                      Janus.Examples.PINNPoisson
+                      Janus.Examples.WaveDOF
+                      Janus.Examples.ImplicitEquilibrium
+                      Janus.Examples.BilevelRidge
+                      Janus.Examples.InverseNewton
+                      Janus.Examples.NeuralQuantumState
+                      Janus.Examples.HessianSaddle
+                      Janus.Examples.CheckpointedRNN
+                      Janus.Examples.SSMParallelScan
+                      Janus.Examples.PrefixScanFinance
+                      Janus.Examples.TaylorSensitivity
+                      Janus.Examples.ReactionDiffusion
+                      Janus.Examples.ConjugateGradientPDE
+                      Janus.Examples.HistogramKDE
+                      Janus.Examples.KMeansEM
+                      Janus.Examples.BayesianVI
+                      Janus.Examples.LQRControl
+                      Janus.Examples.OptimalTransport
+                      Janus.Examples.FFTConvDeblur
+                      Janus.Examples.HeatInverse
     build-depends:    base ^>=4.20
                     , bytestring >=0.12 && <0.13
                     , containers >=0.7 && <0.8
@@ -175,6 +201,110 @@ executable janus-example-graph-paths
 executable janus-example-tensor-network
     import:           exe-common
     main-is:          tensor-network/Main.hs
+
+executable janus-example-gaussian-process
+    import:           exe-common
+    main-is:          gaussian-process/Main.hs
+
+executable janus-example-spectral-clustering
+    import:           exe-common
+    main-is:          spectral-clustering/Main.hs
+
+executable janus-example-quantum-spin-chain
+    import:           exe-common
+    main-is:          quantum-spin-chain/Main.hs
+
+executable janus-example-kalman-filter
+    import:           exe-common
+    main-is:          kalman-filter/Main.hs
+
+executable janus-example-elastic-truss
+    import:           exe-common
+    main-is:          elastic-truss/Main.hs
+
+executable janus-example-pca-whitening
+    import:           exe-common
+    main-is:          pca-whitening/Main.hs
+
+executable janus-example-pinn-poisson
+    import:           exe-common
+    main-is:          pinn-poisson/Main.hs
+
+executable janus-example-wave-dof
+    import:           exe-common
+    main-is:          wave-dof/Main.hs
+
+executable janus-example-implicit-equilibrium
+    import:           exe-common
+    main-is:          implicit-equilibrium/Main.hs
+
+executable janus-example-bilevel-ridge
+    import:           exe-common
+    main-is:          bilevel-ridge/Main.hs
+
+executable janus-example-inverse-newton
+    import:           exe-common
+    main-is:          inverse-newton/Main.hs
+
+executable janus-example-neural-quantum-state
+    import:           exe-common
+    main-is:          neural-quantum-state/Main.hs
+
+executable janus-example-hessian-saddle
+    import:           exe-common
+    main-is:          hessian-saddle/Main.hs
+
+executable janus-example-checkpointed-rnn
+    import:           exe-common
+    main-is:          checkpointed-rnn/Main.hs
+
+executable janus-example-ssm-parallel-scan
+    import:           exe-common
+    main-is:          ssm-parallel-scan/Main.hs
+
+executable janus-example-prefix-scan-finance
+    import:           exe-common
+    main-is:          prefix-scan-finance/Main.hs
+
+executable janus-example-taylor-sensitivity
+    import:           exe-common
+    main-is:          taylor-sensitivity/Main.hs
+
+executable janus-example-reaction-diffusion
+    import:           exe-common
+    main-is:          reaction-diffusion/Main.hs
+
+executable janus-example-conjugate-gradient-pde
+    import:           exe-common
+    main-is:          conjugate-gradient-pde/Main.hs
+
+executable janus-example-histogram-kde
+    import:           exe-common
+    main-is:          histogram-kde/Main.hs
+
+executable janus-example-kmeans-em
+    import:           exe-common
+    main-is:          kmeans-em/Main.hs
+
+executable janus-example-bayesian-vi
+    import:           exe-common
+    main-is:          bayesian-vi/Main.hs
+
+executable janus-example-lqr-control
+    import:           exe-common
+    main-is:          lqr-control/Main.hs
+
+executable janus-example-optimal-transport
+    import:           exe-common
+    main-is:          optimal-transport/Main.hs
+
+executable janus-example-fft-conv-deblur
+    import:           exe-common
+    main-is:          fft-conv-deblur/Main.hs
+
+executable janus-example-heat-inverse
+    import:           exe-common
+    main-is:          heat-inverse/Main.hs
 
 test-suite janus-examples-test
     import:           warnings

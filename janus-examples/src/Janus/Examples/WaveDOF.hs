@@ -1,0 +1,312 @@
+{-# LANGUAGE DataKinds #-}
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TypeApplications #-}
+
+-- | General Second-Order Differential Operators via Forward DOF Propagation
+-- ('forwardDOF', 'decomposeSymOperator', arXiv:2402.09730) in @Janus.Tensor@.
+--
+-- Demonstrates non-isotropic and indefinite symmetric 2nd-order differential
+-- operators @L[u] = sum_{a,b} A_{ab} d^2 u / (dx_a dx_b)@ factored as
+-- @A = L^T D L@ and propagated in a single forward pass without materializing
+-- a Hessian:
+--
+-- 1. __Indefinite 1+1D D'Alembert Wave Operator__ (@Box u = u_tt - c^2 u_xx@,
+--    Lorentzian metric @D = diag(+1, -1)@): trains a neural standing-wave
+--    ansatz @u_theta(t, x) = sin(pi x) + t^2 x (1 - x) MLP_theta(t, x)@
+--    satisfying exact ICs @u(0,x) = sin(pi x)@, @u_t(0,x) = 0@ and Dirichlet
+--    BCs @u(t,0) = u(t,1) = 0@, minimizing @||Box u_theta||^2@ against the
+--    exact D'Alembert solution @u*(t, x) = cos(pi c t) sin(pi x)@.
+-- 2. __Anisotropic Cross-Derivative Operator__ (@A = [[1.4, 0.6], [0.6, 0.9]]@):
+--    factors @A = L^T D L@ via 'decomposeSymOperator' and verifies single-pass
+--    'forwardDOF' against explicit @tr(A * hessian u)@ to machine precision.
+module Janus.Examples.WaveDOF
+  ( NParams,
+    WaveDOFConfig (..),
+    defaultWaveDOFConfig,
+    WaveDOFResult (..),
+    waveAnsatz,
+    wavePDELoss,
+    runWaveDOF,
+    runWith,
+    run,
+  )
+where
+
+import Data.Int (Int64)
+import Data.Maybe (fromMaybe)
+import qualified Data.Vector.Storable as VS
+import Data.Word (Word64)
+import Janus.Examples.Common.CLI
+  ( CommonOpts (..),
+    ensureOutputDir,
+    mkCBuildConfig,
+    runTensorWith,
+  )
+import Janus.Examples.Common.Image (writePNGViridis)
+import Janus.Examples.Common.Plot
+  ( PlotConfig (..),
+    defaultPlotConfig,
+    writeCSV,
+    writeLineSVGWith,
+  )
+import Janus.Examples.Common.Tensor (runIterate)
+import Janus.Tensor
+  ( Expr,
+    IxExpr (IxConst, IxOrd, IxPair),
+    IxFin,
+    IxProd,
+    IxSum,
+    IxUnit,
+    MatrixTab,
+    Tab,
+    VectorTab,
+    castT,
+    concatTab,
+    emptyDimEnv,
+    forIx,
+    lit,
+    norm,
+    select,
+    sumIx,
+    tabFromList,
+    (!),
+    (.==),
+  )
+import Janus.Tensor.AD (decomposeSymOperator, forwardDOF, forwardDOFTab, hessian, valueAndGrad)
+import System.FilePath ((</>))
+import System.Random.SplitMix (mkSMGen, nextDouble)
+import Text.Printf (printf)
+
+type NHid = 8
+
+type NParams = 33
+
+type ParamIx = IxFin NParams
+
+type WaveState = IxProd (IxFin 3) ParamIx
+
+type WaveDiag = IxFin 2
+
+data WaveDOFConfig = WaveDOFConfig
+  { wdWaveSpeed :: !Double,
+    wdSteps :: !Int,
+    wdLearningRate :: !Double
+  }
+  deriving (Eq, Show)
+
+defaultWaveDOFConfig :: WaveDOFConfig
+defaultWaveDOFConfig =
+  WaveDOFConfig
+    { wdWaveSpeed = 0.75,
+      wdSteps = 140,
+      wdLearningRate = 0.04
+    }
+
+data WaveDOFResult = WaveDOFResult
+  { wdrInitialLoss :: !Double,
+    wdrFinalLoss :: !Double,
+    wdrL2Error :: !Double,
+    wdrWaveOperatorParityErr :: !Double,
+    wdrAnisoOperatorParityErr :: !Double,
+    wdrFieldGrid :: !(VS.Vector Double), -- 32x32
+    wdrTrace :: ![(Int, Double, Double)]
+  }
+  deriving (Eq, Show)
+
+-- | Hard-IC & Hard-BC standing wave ansatz on @(t, x) in [0, 1]^2@:
+-- @u_theta(t, x) = sin(pi x) + t^2 * x * (1 - x) * MLP_theta(t, x)@.
+waveAnsatz ::
+  VectorTab NParams (Expr Double) ->
+  VectorTab 2 (Expr Double) ->
+  Expr Double
+waveAnsatz params tx =
+  let t = tx ! IxConst 0
+      x = tx ! IxConst 1
+      tn = 2.0 * t - 1.0
+      xn = 2.0 * x - 1.0
+      mlpOut =
+        (params ! IxConst 32)
+          + sumIx @(IxFin NHid)
+            ( \(IxOrd hOrd) ->
+                let w1t = params ! IxOrd (2 * hOrd)
+                    w1x = params ! IxOrd (2 * hOrd + 1)
+                    b1 = params ! IxOrd (16 + hOrd)
+                    w2 = params ! IxOrd (24 + hOrd)
+                 in w2 * tanh (w1t * tn + w1x * xn + b1)
+            )
+   in sin (lit pi * x) + t * t * x * (1.0 - x) * mlpOut
+
+-- | Indefinite Lorentzian wave operator @A = diag(1, -c^2) = L^T D L@ with
+-- @L = diag(1, c)@, @D = [1, -1]@.
+waveFactorL :: Expr Double -> MatrixTab 2 2 (Expr Double)
+waveFactorL c =
+  forIx @(IxProd (IxFin 2) (IxFin 2)) $ \(IxPair (IxOrd r) (IxOrd k)) ->
+    select (r .== 0) (select (k .== 0) 1.0 0.0) (select (k .== 1) c 0.0)
+
+waveMetricD :: VectorTab 2 (Expr Double)
+waveMetricD = tabFromList @(IxFin 2) [1.0, -1.0]
+
+-- | Mean-squared D'Alembert PDE residual over @7 x 7 = 49@ space-time points
+-- computed in ONE batched pass via 'forwardDOFTab' over a 2D shift @delta = [0, 0]@.
+wavePDELoss :: Expr Double -> VectorTab NParams (Expr Double) -> Expr Double
+wavePDELoss c params =
+  let lWave = waveFactorL c
+      dWave = waveMetricD
+      evalBatch :: VectorTab 2 (Expr Double) -> MatrixTab 7 7 (Expr Double)
+      evalBatch delta =
+        let dtShift = delta ! IxConst 0
+            dxShift = delta ! IxConst 1
+         in forIx @(IxProd (IxFin 7) (IxFin 7)) $ \(IxPair (IxOrd it) (IxOrd ix)) ->
+              let t = (castT it + 0.5) / 7.0 + dtShift
+                  x = (castT ix + 1.0) / 8.0 + dxShift
+               in waveAnsatz params (tabFromList @(IxFin 2) [t, x])
+      (_, _, boxGrid) = forwardDOFTab lWave dWave evalBatch (tabFromList @(IxFin 2) [0.0, 0.0])
+      totalSq = sumIx @(IxProd (IxFin 7) (IxFin 7)) (\ij -> let b = boxGrid ! ij in b * b)
+   in totalSq / 49.0
+
+waveAdamStep ::
+  Expr Double ->
+  Expr Double ->
+  Expr Int64 ->
+  Tab WaveState (Expr Double) ->
+  Tab (IxSum WaveState WaveDiag) (Expr Double)
+waveAdamStep c lr t st =
+  let params = forIx @ParamIx (\i -> st ! IxPair (IxConst 0) i)
+      m = forIx @ParamIx (\i -> st ! IxPair (IxConst 1) i)
+      v = forIx @ParamIx (\i -> st ! IxPair (IxConst 2) i)
+      (lossVal, g) = valueAndGrad (wavePDELoss c) params
+      tF = castT (t + 1) :: Expr Double
+      (b1, b2) = (0.9 :: Expr Double, 0.999 :: Expr Double)
+      invBc1 = 1.0 / (1.0 - b1 ** tF)
+      invBc2 = 1.0 / (1.0 - b2 ** tF)
+      newM = forIx @ParamIx (\i -> b1 * (m ! i) + (1.0 - b1) * (g ! i))
+      newV = forIx @ParamIx (\i -> b2 * (v ! i) + (1.0 - b2) * (g ! i) * (g ! i))
+      newParams =
+        forIx @ParamIx $ \i ->
+          (params ! i) - lr * ((newM ! i) * invBc1) / (sqrt ((newV ! i) * invBc2) + 1.0e-8)
+      nextSt =
+        forIx @WaveState $ \(IxPair (IxOrd k) j) ->
+          select (k .== 0) (newParams ! j) (select (k .== 1) (newM ! j) (newV ! j))
+      diag = tabFromList @WaveDiag [lossVal, norm g]
+   in concatTab nextSt diag
+
+evalWaveGrid32 :: VectorTab NParams (Expr Double) -> MatrixTab 32 32 (Expr Double)
+evalWaveGrid32 params =
+  forIx @(IxProd (IxFin 32) (IxFin 32)) $ \(IxPair (IxOrd row) (IxOrd col)) ->
+    let t = castT row / 31.0
+        x = castT col / 31.0
+     in waveAnsatz params (tabFromList @(IxFin 2) [t, x])
+
+initWaveParams :: Word64 -> VS.Vector Double
+initWaveParams seed =
+  let go (0 :: Int) _ acc = reverse acc
+      go k g acc =
+        let (u, g') = nextDouble g
+         in go (k - 1) g' ((0.4 * (2.0 * u - 1.0)) : acc)
+   in VS.fromList (go 33 (mkSMGen seed) [])
+
+runWaveDOF :: CommonOpts -> WaveDOFConfig -> IO WaveDOFResult
+runWaveDOF opts cfg = do
+  bCfg <- mkCBuildConfig opts
+  let seed = fromMaybe 42 (optSeed opts)
+      cVal = wdWaveSpeed cfg
+      p0 = initWaveParams seed
+      st0 = p0 VS.++ VS.replicate (2 * 33) 0.0
+      probeTX = VS.fromList [0.43, 0.62 :: Double]
+
+  -- 1. Verify indefinite Lorentzian wave operator via decomposeSymOperator + forwardDOF vs tr(A * H)
+  let aWaveList = [1.0, 0.0, 0.0, -(cVal * cVal)]
+      (_, lWaveList, dWaveList) = decomposeSymOperator 2 1.0e-12 aWaveList
+      aAnisoList = [1.4, 0.6, 0.6, 0.9]
+      (_, lAnisoList, dAnisoList) = decomposeSymOperator 2 1.0e-12 aAnisoList
+      evalDOF lVec dVec =
+        fmap (VS.! 0) $
+          runTensorWith
+            opts
+            bCfg
+            emptyDimEnv
+            (\lM dV p tx -> forIx @IxUnit (\_ -> let (_, _, s) = forwardDOF @(IxFin 2) lM dV (waveAnsatz p) tx in s))
+            (VS.fromList lVec)
+            (VS.fromList dVec)
+            p0
+            probeTX
+
+  dofWave <- evalDOF lWaveList dWaveList
+  dofAniso <- evalDOF lAnisoList dAnisoList
+  hessMat <- runTensorWith opts bCfg emptyDimEnv (\p tx -> hessian (waveAnsatz p) tx) p0 probeTX
+  let trAH aList = sum [aList !! k * (hessMat VS.! k) | k <- [0 .. 3]]
+      waveParityErr = abs (dofWave - trAH aWaveList)
+      anisoParityErr = abs (dofAniso - trAH aAnisoList)
+
+  -- 2. Train 1+1D standing wave via compiled Adam on forwardDOF loss
+  (finalSt, diags) <-
+    runIterate @WaveState @WaveDiag
+      opts
+      bCfg
+      emptyDimEnv
+      (wdSteps cfg)
+      (waveAdamStep (lit cVal) (lit (wdLearningRate cfg)))
+      st0
+
+  let finalParams = VS.slice 0 33 finalSt
+  finalLoss <-
+    fmap (VS.! 0) $
+      runTensorWith opts bCfg emptyDimEnv (\p -> forIx @IxUnit (\_ -> wavePDELoss (lit cVal) p)) finalParams
+  fieldGrid <- runTensorWith opts bCfg emptyDimEnv evalWaveGrid32 finalParams
+
+  let exactGrid =
+        VS.generate (32 * 32) $ \idx ->
+          let row = idx `div` 32
+              col = idx `mod` 32
+              t = fromIntegral row / 31.0
+              x = fromIntegral col / 31.0
+           in cos (pi * cVal * t) * sin (pi * x)
+      l2Err =
+        sqrt $
+          VS.sum (VS.zipWith (\a b -> (a - b) * (a - b)) fieldGrid exactGrid)
+            / fromIntegral (VS.length exactGrid)
+      trace =
+        [(s, diags VS.! (2 * s), diags VS.! (2 * s + 1)) | s <- [0 .. wdSteps cfg - 1]]
+          ++ [(wdSteps cfg, finalLoss, 0.0)]
+      initLoss = case trace of
+        ((_, l0, _) : _) -> l0
+        [] -> finalLoss
+
+  pure
+    WaveDOFResult
+      { wdrInitialLoss = initLoss,
+        wdrFinalLoss = finalLoss,
+        wdrL2Error = l2Err,
+        wdrWaveOperatorParityErr = waveParityErr,
+        wdrAnisoOperatorParityErr = anisoParityErr,
+        wdrFieldGrid = fieldGrid,
+        wdrTrace = trace
+      }
+
+runWith :: CommonOpts -> WaveDOFConfig -> IO ()
+runWith opts cfg = do
+  outDir <- ensureOutputDir opts
+  res <- runWaveDOF opts cfg
+  writeCSV
+    (outDir </> "wave_dof_training.csv")
+    ["iter", "pde_loss", "grad_norm"]
+    [[fromIntegral i, l, g] | (i, l, g) <- wdrTrace res]
+  let fMin = VS.minimum (wdrFieldGrid res)
+      fMax = VS.maximum (wdrFieldGrid res)
+      spanF = max 1.0e-12 (fMax - fMin)
+  writePNGViridis (outDir </> "wave_field.png") 32 32 (VS.map (\v -> (v - fMin) / spanF) (wdrFieldGrid res))
+  writeLineSVGWith
+    (outDir </> "wave_dof_training.svg")
+    (defaultPlotConfig {plotTitle = "1+1D Wave Equation PINN via Forward DOF", plotXLabel = "Step", plotYLabel = "D'Alembert PDE Loss"})
+    [("Wave PDE Loss", "#1f77b4", [(fromIntegral i, l) | (i, l, _) <- wdrTrace res])]
+  putStrLn "=== Janus Example: Indefinite Wave & Anisotropic Operators (forwardDOF + decomposeSymOperator) ==="
+  printf "wave_operator_dof_vs_trAH_err = %.3e\n" (wdrWaveOperatorParityErr res)
+  printf "aniso_operator_dof_vs_trAH_err = %.3e\n" (wdrAnisoOperatorParityErr res)
+  printf "initial_pde_loss = %.6f\n" (wdrInitialLoss res)
+  printf "final_pde_loss = %.6e\n" (wdrFinalLoss res)
+  printf "l2_error_vs_dalembert_exact = %.6e\n" (wdrL2Error res)
+
+run :: CommonOpts -> IO ()
+run opts = runWith opts defaultWaveDOFConfig

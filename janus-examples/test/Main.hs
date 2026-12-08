@@ -69,13 +69,39 @@ import Janus.Examples.Common.Plot
     writeScatterSVGWith,
     writeStringCSV,
   )
+import qualified Janus.Examples.BayesianVI as BayesianVI
+import qualified Janus.Examples.BilevelRidge as BilevelRidge
+import qualified Janus.Examples.CheckpointedRNN as CheckpointedRNN
+import qualified Janus.Examples.ConjugateGradientPDE as ConjugateGradientPDE
+import qualified Janus.Examples.ElasticTruss as ElasticTruss
+import qualified Janus.Examples.FFTConvDeblur as FFTConvDeblur
 import qualified Janus.Examples.FactorGraph as FactorGraph
 import qualified Janus.Examples.FluidSim as FluidSim
+import qualified Janus.Examples.GaussianProcess as GaussianProcess
 import qualified Janus.Examples.GraphPaths as GraphPaths
+import qualified Janus.Examples.HeatInverse as HeatInverse
+import qualified Janus.Examples.HessianSaddle as HessianSaddle
+import qualified Janus.Examples.HistogramKDE as HistogramKDE
+import qualified Janus.Examples.ImplicitEquilibrium as ImplicitEquilibrium
+import qualified Janus.Examples.InverseNewton as InverseNewton
+import qualified Janus.Examples.KMeansEM as KMeansEM
+import qualified Janus.Examples.KalmanFilter as KalmanFilter
+import qualified Janus.Examples.LQRControl as LQRControl
 import qualified Janus.Examples.LevenshteinDistance as Lev
 import qualified Janus.Examples.MCTS as MCTS
 import qualified Janus.Examples.MD as MD
+import qualified Janus.Examples.NeuralQuantumState as NeuralQuantumState
+import qualified Janus.Examples.OptimalTransport as OptimalTransport
+import qualified Janus.Examples.PCAWhitening as PCAWhitening
+import qualified Janus.Examples.PINNPoisson as PINNPoisson
+import qualified Janus.Examples.PrefixScanFinance as PrefixScanFinance
+import qualified Janus.Examples.QuantumSpinChain as QuantumSpinChain
+import qualified Janus.Examples.ReactionDiffusion as ReactionDiffusion
+import qualified Janus.Examples.SSMParallelScan as SSMParallelScan
+import qualified Janus.Examples.SpectralClustering as SpectralClustering
+import qualified Janus.Examples.TaylorSensitivity as TaylorSensitivity
 import qualified Janus.Examples.TensorNetwork as TensorNetwork
+import qualified Janus.Examples.WaveDOF as WaveDOF
 import Janus.Tensor.AD (gradScalar)
 import Janus.Tensor.Compile (runTensorC, runTensorIO)
 import Janus.Tensor.DSL (IxExpr (IxConst), castT, forIx, ixOrd, lit, (!))
@@ -897,6 +923,477 @@ semiringContractionTests =
             [("IO", resIO), ("C-Classic", resC), ("C-ILP", resILP), ("CUDA", resCU)]
     ]
 
+linalgAndComplexTests :: TestTree
+linalgAndComplexTests =
+  testGroup
+    "Batch 2 Group A: Dense Linalg, Spectral & Complex/Wirtinger AD"
+    [ testCase "GaussianProcess (logdetAndInvQuadForm + AD + Cholesky posterior) across IO, C classic, C ILP & CUDA" $
+        withTempDir "gp-test" $ \dir -> do
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+              cfg = GaussianProcess.defaultGPConfig {GaussianProcess.gpSteps = 20}
+          resIO <- GaussianProcess.runGaussianProcess (mkOpts BackendIO OptModeClassic) cfg
+          resC <- GaussianProcess.runGaussianProcess (mkOpts BackendC OptModeClassic) cfg
+          resILP <- GaussianProcess.runGaussianProcess (mkOpts BackendC OptModeILP) cfg
+          resCU <- GaussianProcess.runGaussianProcess (mkOpts BackendCUDA OptModeClassic) cfg
+          mapM_
+            ( \(lbl, r) -> do
+                assertBool (lbl ++ ": AD grad vs FD") (GaussianProcess.gprAdGradErr r < 1e-4)
+                assertBool (lbl ++ ": MLL improved") (GaussianProcess.gprFinalNegMLL r < GaussianProcess.gprInitialNegMLL r)
+                assertBool (lbl ++ ": predictive RMSE") (GaussianProcess.gprPredictiveRMSE r < 0.25)
+                assertBool (lbl ++ ": parity vs IO") (abs (GaussianProcess.gprFinalNegMLL r - GaussianProcess.gprFinalNegMLL resIO) < 1e-6)
+            )
+            [("IO", resIO), ("C-Classic", resC), ("C-ILP", resILP), ("CUDA", resCU)],
+      testCase "SpectralClustering (eigh + TensorST + AccumM) across IO, C classic, C ILP & CUDA" $
+        withTempDir "spectral-test" $ \dir -> do
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+              cfg = SpectralClustering.defaultSpectralConfig
+          resIO <- SpectralClustering.runSpectralClustering (mkOpts BackendIO OptModeClassic) cfg
+          resC <- SpectralClustering.runSpectralClustering (mkOpts BackendC OptModeClassic) cfg
+          resILP <- SpectralClustering.runSpectralClustering (mkOpts BackendC OptModeILP) cfg
+          resCU <- SpectralClustering.runSpectralClustering (mkOpts BackendCUDA OptModeClassic) cfg
+          mapM_
+            ( \(lbl, r) -> do
+                assertBool (lbl ++ ": eigen residual") (SpectralClustering.srEigenResidual r < 1e-9)
+                assertBool (lbl ++ ": ortho error") (SpectralClustering.srOrthoErr r < 1e-9)
+                assertBool (lbl ++ ": Fiedler gap > 0") (SpectralClustering.srFiedlerGap r > 0.01)
+                assertBool (lbl ++ ": accuracy >= 0.95") (SpectralClustering.srAccuracy r >= 0.95)
+                assertBool (lbl ++ ": lambda_1 parity vs IO") (abs ((SpectralClustering.srEigenvalues r VS.! 1) - (SpectralClustering.srEigenvalues resIO VS.! 1)) < 1e-8)
+            )
+            [("IO", resIO), ("C-Classic", resC), ("C-ILP", resILP), ("CUDA", resCU)],
+      testCase "QuantumSpinChain (Complex eigh + Wirtinger Hellmann-Feynman AD) across IO, C classic, C ILP & CUDA" $
+        withTempDir "spin-chain-test" $ \dir -> do
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+              cfg = QuantumSpinChain.defaultSpinChainConfig {QuantumSpinChain.sccSweepPoints = 3}
+          resIO <- QuantumSpinChain.runQuantumSpinChain (mkOpts BackendIO OptModeClassic) cfg
+          resC <- QuantumSpinChain.runQuantumSpinChain (mkOpts BackendC OptModeClassic) cfg
+          resILP <- QuantumSpinChain.runQuantumSpinChain (mkOpts BackendC OptModeILP) cfg
+          resCU <- QuantumSpinChain.runQuantumSpinChain (mkOpts BackendCUDA OptModeClassic) cfg
+          mapM_
+            ( \(lbl, r) -> do
+                assertBool (lbl ++ ": Hermitian eigen residual") (QuantumSpinChain.scrEigenResidual r < 1e-9)
+                assertBool (lbl ++ ": unitarity ortho error") (QuantumSpinChain.scrOrthoErr r < 1e-9)
+                assertBool (lbl ++ ": Hellmann-Feynman AD error") (QuantumSpinChain.scrHellmannFeynmanErr r < 1e-7)
+                assertBool (lbl ++ ": E0 parity vs IO") (abs (QuantumSpinChain.scrGroundEnergy r - QuantumSpinChain.scrGroundEnergy resIO) < 1e-9)
+            )
+            [("IO", resIO), ("C-Classic", resC), ("C-ILP", resILP), ("CUDA", resCU)],
+      testCase "KalmanFilter (choleskySolveMat + logdetAndInvQuadForm + AD) across IO, C classic, C ILP & CUDA" $
+        withTempDir "kalman-test" $ \dir -> do
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+              cfg = KalmanFilter.defaultKalmanConfig
+          resIO <- KalmanFilter.runKalmanFilter (mkOpts BackendIO OptModeClassic) cfg
+          resC <- KalmanFilter.runKalmanFilter (mkOpts BackendC OptModeClassic) cfg
+          resILP <- KalmanFilter.runKalmanFilter (mkOpts BackendC OptModeILP) cfg
+          resCU <- KalmanFilter.runKalmanFilter (mkOpts BackendCUDA OptModeClassic) cfg
+          mapM_
+            ( \(lbl, r) -> do
+                assertBool (lbl ++ ": filtered RMSE < 0.85 * obs RMSE") (KalmanFilter.krFilteredRMSE r < 0.85 * KalmanFilter.krObsRMSE r)
+                assertBool (lbl ++ ": AD grad error") (KalmanFilter.krAdGradErr r < 1e-4)
+                assertBool (lbl ++ ": NLL parity vs IO") (abs (KalmanFilter.krTotalNegLogLik r - KalmanFilter.krTotalNegLogLik resIO) < 1e-7)
+            )
+            [("IO", resIO), ("C-Classic", resC), ("C-ILP", resILP), ("CUDA", resCU)],
+      testCase "ElasticTruss (AccumM + choleskySolve + AD sizing) across IO, C classic, C ILP & CUDA" $
+        withTempDir "truss-test" $ \dir -> do
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+              cfg = ElasticTruss.defaultTrussConfig {ElasticTruss.tcSteps = 15}
+          resIO <- ElasticTruss.runElasticTruss (mkOpts BackendIO OptModeClassic) cfg
+          resC <- ElasticTruss.runElasticTruss (mkOpts BackendC OptModeClassic) cfg
+          resILP <- ElasticTruss.runElasticTruss (mkOpts BackendC OptModeILP) cfg
+          resCU <- ElasticTruss.runElasticTruss (mkOpts BackendCUDA OptModeClassic) cfg
+          mapM_
+            ( \(lbl, r) -> do
+                assertBool (lbl ++ ": compliance reduced > 20%") (ElasticTruss.trFinalCompliance r < 0.80 * ElasticTruss.trInitialCompliance r)
+                assertBool (lbl ++ ": equilibrium residual") (ElasticTruss.trEquilibriumResidual r < 1e-9)
+                assertBool (lbl ++ ": volume error") (ElasticTruss.trVolumeErr r < 1e-9)
+                assertBool (lbl ++ ": AD grad error") (ElasticTruss.trAdGradErr r < 1e-4)
+                assertBool (lbl ++ ": compliance parity vs IO") (abs (ElasticTruss.trFinalCompliance r - ElasticTruss.trFinalCompliance resIO) < 1e-7)
+            )
+            [("IO", resIO), ("C-Classic", resC), ("C-ILP", resILP), ("CUDA", resCU)],
+      testCase "PCAWhitening (IxDyn + eigh + cholesky + solveTriangularLeft) across IO, C classic, C ILP & CUDA" $
+        withTempDir "pca-test" $ \dir -> do
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+              cfg = PCAWhitening.defaultPCAConfig {PCAWhitening.pcaSamples = 96, PCAWhitening.pcaDim = 6, PCAWhitening.pcaOutliers = 6}
+          resIO <- PCAWhitening.runPCAWhitening (mkOpts BackendIO OptModeClassic) cfg
+          resC <- PCAWhitening.runPCAWhitening (mkOpts BackendC OptModeClassic) cfg
+          resILP <- PCAWhitening.runPCAWhitening (mkOpts BackendC OptModeILP) cfg
+          resCU <- PCAWhitening.runPCAWhitening (mkOpts BackendCUDA OptModeClassic) cfg
+          mapM_
+            ( \(lbl, r) -> do
+                assertBool (lbl ++ ": ZCA whitening cov err") (PCAWhitening.prWhitenCovErr r < 1e-9)
+                assertBool (lbl ++ ": outlier separation > 1.8") (PCAWhitening.prOutlierSeparation r > 1.8)
+                assertBool (lbl ++ ": top-k precision >= 0.8") (PCAWhitening.prTopKPrecision r >= 0.8)
+                assertBool (lbl ++ ": top eigenvalue parity vs IO") (abs ((PCAWhitening.prEigenvalues r VS.! 0) - (PCAWhitening.prEigenvalues resIO VS.! 0)) < 1e-8)
+            )
+            [("IO", resIO), ("C-Classic", resC), ("C-ILP", resILP), ("CUDA", resCU)]
+    ]
+
+implicitInverseLaplacianTests :: TestTree
+implicitInverseLaplacianTests =
+  testGroup
+    "Batch 2 Group B: Implicit, Variational, Inverse & Forward-Laplacian AD"
+    [ testCase "PINNPoisson (forwardLaplacian + grad) convergence & 4-backend parity" $
+        withTempDir "pinn-test" $ \dir -> do
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+              fullCfg = PINNPoisson.defaultPINNConfig {PINNPoisson.pinnSteps = 80}
+              fastCfg = PINNPoisson.defaultPINNConfig {PINNPoisson.pinnSteps = 4}
+          resC <- PINNPoisson.runPINNPoisson (mkOpts BackendC OptModeClassic) fullCfg
+          resILP <- PINNPoisson.runPINNPoisson (mkOpts BackendC OptModeILP) fullCfg
+          assertBool "C: forwardLaplacian vs tr(hessian)" (PINNPoisson.prLaplacianParityErr resC < 1e-9)
+          assertBool "C: PDE loss dropped > 50x" (PINNPoisson.prFinalLoss resC < PINNPoisson.prInitialLoss resC / 50.0)
+          assertBool "C: L2 error < 0.08" (PINNPoisson.prL2Error resC < 0.08)
+          assertBool "C-ILP vs C-Classic parity" (abs (PINNPoisson.prFinalLoss resILP - PINNPoisson.prFinalLoss resC) < 1e-7)
+          -- Fast 4-backend parity check
+          fIO <- PINNPoisson.runPINNPoisson (mkOpts BackendIO OptModeClassic) fastCfg
+          fC <- PINNPoisson.runPINNPoisson (mkOpts BackendC OptModeClassic) fastCfg
+          fCU <- PINNPoisson.runPINNPoisson (mkOpts BackendCUDA OptModeClassic) fastCfg
+          assertBool "Fast C vs IO parity" (abs (PINNPoisson.prFinalLoss fC - PINNPoisson.prFinalLoss fIO) < 1e-8)
+          assertBool "Fast CUDA vs IO parity" (abs (PINNPoisson.prFinalLoss fCU - PINNPoisson.prFinalLoss fIO) < 1e-8),
+      testCase "WaveDOF (forwardDOF + decomposeSymOperator + grad) convergence & 4-backend parity" $
+        withTempDir "wave-dof-test" $ \dir -> do
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+              fullCfg = WaveDOF.defaultWaveDOFConfig {WaveDOF.wdSteps = 140}
+              fastCfg = WaveDOF.defaultWaveDOFConfig {WaveDOF.wdSteps = 4}
+          resC <- WaveDOF.runWaveDOF (mkOpts BackendC OptModeClassic) fullCfg
+          resILP <- WaveDOF.runWaveDOF (mkOpts BackendC OptModeILP) fullCfg
+          assertBool "C: wave DOF parity" (WaveDOF.wdrWaveOperatorParityErr resC < 1e-9)
+          assertBool "C: aniso DOF parity" (WaveDOF.wdrAnisoOperatorParityErr resC < 1e-9)
+          assertBool "C: PDE loss dropped > 20x" (WaveDOF.wdrFinalLoss resC < WaveDOF.wdrInitialLoss resC / 20.0)
+          assertBool "C: L2 error vs D'Alembert exact < 0.08" (WaveDOF.wdrL2Error resC < 0.08)
+          assertBool "C-ILP vs C-Classic parity" (abs (WaveDOF.wdrFinalLoss resILP - WaveDOF.wdrFinalLoss resC) < 1e-7)
+          fIO <- WaveDOF.runWaveDOF (mkOpts BackendIO OptModeClassic) fastCfg
+          fC <- WaveDOF.runWaveDOF (mkOpts BackendC OptModeClassic) fastCfg
+          fCU <- WaveDOF.runWaveDOF (mkOpts BackendCUDA OptModeClassic) fastCfg
+          assertBool "Fast C vs IO parity" (abs (WaveDOF.wdrFinalLoss fC - WaveDOF.wdrFinalLoss fIO) < 1e-8)
+          assertBool "Fast CUDA vs IO parity" (abs (WaveDOF.wdrFinalLoss fCU - WaveDOF.wdrFinalLoss fIO) < 1e-8),
+      testCase "ImplicitEquilibrium (implicitDiff1 + solveLinear + 2nd-order HVP/DOF) convergence & 4-backend parity" $
+        withTempDir "implicit-eq-test" $ \dir -> do
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+              fullCfg = ImplicitEquilibrium.defaultImplicitEqConfig {ImplicitEquilibrium.iecSteps = 80}
+              fastCfg = ImplicitEquilibrium.defaultImplicitEqConfig {ImplicitEquilibrium.iecSteps = 4}
+          resC <- ImplicitEquilibrium.runImplicitEquilibrium (mkOpts BackendC OptModeClassic) fullCfg
+          resILP <- ImplicitEquilibrium.runImplicitEquilibrium (mkOpts BackendC OptModeILP) fullCfg
+          assertBool "C: equilibrium residual < 1e-11" (ImplicitEquilibrium.ierEquilibriumResidual resC < 1e-11)
+          assertBool "C: grad err < 1e-4" (ImplicitEquilibrium.ierGradErr resC < 1e-4)
+          assertBool "C: jvp err < 1e-9" (ImplicitEquilibrium.ierJvpErr resC < 1e-9)
+          assertBool "C: 2nd-order hvp err < 1e-3" (ImplicitEquilibrium.ierHvpErr resC < 1e-3)
+          assertBool "C: 2nd-order laplacian err < 1e-8" (ImplicitEquilibrium.ierLaplacianErr resC < 1e-8)
+          assertBool "C: inverse recovery RMSE < 0.02" (ImplicitEquilibrium.ierParamRecoveryRMSE resC < 0.02)
+          assertBool "C-ILP vs C-Classic parity" (abs (ImplicitEquilibrium.ierFinalLoss resILP - ImplicitEquilibrium.ierFinalLoss resC) < 1e-7)
+          fIO <- ImplicitEquilibrium.runImplicitEquilibrium (mkOpts BackendIO OptModeClassic) fastCfg
+          fC <- ImplicitEquilibrium.runImplicitEquilibrium (mkOpts BackendC OptModeClassic) fastCfg
+          fCU <- ImplicitEquilibrium.runImplicitEquilibrium (mkOpts BackendCUDA OptModeClassic) fastCfg
+          assertBool "Fast C vs IO parity" (abs (ImplicitEquilibrium.ierFinalLoss fC - ImplicitEquilibrium.ierFinalLoss fIO) < 1e-8)
+          assertBool "Fast CUDA vs IO parity" (abs (ImplicitEquilibrium.ierFinalLoss fCU - ImplicitEquilibrium.ierFinalLoss fIO) < 1e-8),
+      testCase "BilevelRidge (stationaryValue1Scalar + implicitDiff1 + Schur DOF) convergence & 4-backend parity" $
+        withTempDir "bilevel-test" $ \dir -> do
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+              fullCfg = BilevelRidge.defaultBilevelConfig {BilevelRidge.bcSteps = 30}
+              fastCfg = BilevelRidge.defaultBilevelConfig {BilevelRidge.bcSteps = 4}
+          resC <- BilevelRidge.runBilevelRidge (mkOpts BackendC OptModeClassic) fullCfg
+          resILP <- BilevelRidge.runBilevelRidge (mkOpts BackendC OptModeILP) fullCfg
+          assertBool "C: stationarity < 1e-10" (BilevelRidge.brStationarityNorm resC < 1e-10)
+          assertBool "C: envelope grad err < 1e-4" (BilevelRidge.brEnvelopeGradErr resC < 1e-4)
+          assertBool "C: envelope HVP err < 1e-3" (BilevelRidge.brEnvelopeHvpErr resC < 1e-3)
+          assertBool "C: envelope Schur laplacian err < 1e-7" (BilevelRidge.brEnvelopeLaplacianErr resC < 1e-7)
+          assertBool "C: validation MSE reduced" (BilevelRidge.brFinalValMSE resC < BilevelRidge.brInitialValMSE resC)
+          assertBool "C-ILP vs C-Classic parity" (abs (BilevelRidge.brFinalValMSE resILP - BilevelRidge.brFinalValMSE resC) < 1e-7)
+          fIO <- BilevelRidge.runBilevelRidge (mkOpts BackendIO OptModeClassic) fastCfg
+          fC <- BilevelRidge.runBilevelRidge (mkOpts BackendC OptModeClassic) fastCfg
+          fCU <- BilevelRidge.runBilevelRidge (mkOpts BackendCUDA OptModeClassic) fastCfg
+          assertBool "Fast C vs IO parity" (abs (BilevelRidge.brFinalValMSE fC - BilevelRidge.brFinalValMSE fIO) < 1e-8)
+          assertBool "Fast CUDA vs IO parity" (abs (BilevelRidge.brFinalValMSE fCU - BilevelRidge.brFinalValMSE fIO) < 1e-8),
+      testCase "InverseNewton (newtonStep + ihvp + ihvpCG + inverseJVP/VJP) across IO, C classic, C ILP & CUDA" $
+        withTempDir "inv-newton-test" $ \dir -> do
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+              cfg = InverseNewton.defaultInverseNewtonConfig
+          resIO <- InverseNewton.runInverseNewton (mkOpts BackendIO OptModeClassic) cfg
+          resC <- InverseNewton.runInverseNewton (mkOpts BackendC OptModeClassic) cfg
+          resILP <- InverseNewton.runInverseNewton (mkOpts BackendC OptModeILP) cfg
+          resCU <- InverseNewton.runInverseNewton (mkOpts BackendCUDA OptModeClassic) cfg
+          mapM_
+            ( \(lbl, r) -> do
+                assertBool (lbl ++ ": quadratic Newton grad norm < 1e-10") (InverseNewton.inrFinalGradNorm r < 1e-10)
+                assertBool (lbl ++ ": ihvp vs dense < 1e-8") (InverseNewton.inrIhvpVsDenseErr r < 1e-8)
+                assertBool (lbl ++ ": ihvp vs ihvpCG < 1e-7") (InverseNewton.inrIhvpVsCgErr r < 1e-7)
+                assertBool (lbl ++ ": inverseJVP roundtrip < 1e-9") (InverseNewton.inrInverseJvpRoundtripErr r < 1e-9)
+                assertBool (lbl ++ ": inverseVJP roundtrip < 1e-9") (InverseNewton.inrInverseVjpRoundtripErr r < 1e-9)
+                assertBool (lbl ++ ": loss parity vs IO") (abs (InverseNewton.inrFinalLoss r - InverseNewton.inrFinalLoss resIO) < 1e-9)
+            )
+            [("IO", resIO), ("C-Classic", resC), ("C-ILP", resILP), ("CUDA", resCU)],
+      testCase "NeuralQuantumState (forwardLaplacian VMC + grad) convergence & 4-backend parity" $
+        withTempDir "nqs-test" $ \dir -> do
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+              fullCfg = NeuralQuantumState.defaultNQSConfig {NeuralQuantumState.nqsSteps = 70}
+              fastCfg = NeuralQuantumState.defaultNQSConfig {NeuralQuantumState.nqsSteps = 4}
+          resC <- NeuralQuantumState.runNeuralQuantumState (mkOpts BackendC OptModeClassic) fullCfg
+          resILP <- NeuralQuantumState.runNeuralQuantumState (mkOpts BackendC OptModeILP) fullCfg
+          assertBool "C: exact harmonic E0 == 1.0" (abs (NeuralQuantumState.nqrExactHarmonicCheck resC - 1.0) < 1e-3)
+          assertBool "C: variational energy lowered" (NeuralQuantumState.nqrFinalEnergy resC < NeuralQuantumState.nqrInitialEnergy resC)
+          assertBool "C: anharmonic E0 in [1.1, 1.35]" (NeuralQuantumState.nqrFinalEnergy resC > 1.1 && NeuralQuantumState.nqrFinalEnergy resC < 1.35)
+          assertBool "C: variance dropped" (NeuralQuantumState.nqrFinalVariance resC < NeuralQuantumState.nqrInitialVariance resC)
+          assertBool "C-ILP vs C-Classic parity" (abs (NeuralQuantumState.nqrFinalEnergy resILP - NeuralQuantumState.nqrFinalEnergy resC) < 1e-7)
+          fIO <- NeuralQuantumState.runNeuralQuantumState (mkOpts BackendIO OptModeClassic) fastCfg
+          fC <- NeuralQuantumState.runNeuralQuantumState (mkOpts BackendC OptModeClassic) fastCfg
+          fCU <- NeuralQuantumState.runNeuralQuantumState (mkOpts BackendCUDA OptModeClassic) fastCfg
+          assertBool "Fast C vs IO parity" (abs (NeuralQuantumState.nqrFinalEnergy fC - NeuralQuantumState.nqrFinalEnergy fIO) < 1e-8)
+          assertBool "Fast CUDA vs IO parity" (abs (NeuralQuantumState.nqrFinalEnergy fCU - NeuralQuantumState.nqrFinalEnergy fIO) < 1e-8)
+    ]
+
+higherOrderCheckpointScanTests :: TestTree
+higherOrderCheckpointScanTests =
+  testGroup
+    "Batch 2 Group C: Higher-Order AD, Checkpointing & Parallel Scans"
+    [ testCase "HessianSaddle (4-way HVP + hessian + eigh on Müller-Brown) across IO, C classic, C ILP & CUDA" $
+        withTempDir "hessian-saddle-test" $ \dir -> do
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+              cfg = HessianSaddle.defaultHessianSaddleConfig
+          resIO <- HessianSaddle.runHessianSaddle (mkOpts BackendIO OptModeClassic) cfg
+          resC <- HessianSaddle.runHessianSaddle (mkOpts BackendC OptModeClassic) cfg
+          resILP <- HessianSaddle.runHessianSaddle (mkOpts BackendC OptModeILP) cfg
+          resCU <- HessianSaddle.runHessianSaddle (mkOpts BackendCUDA OptModeClassic) cfg
+          mapM_
+            ( \(lbl, r) -> do
+                assertBool (lbl ++ ": hvp vs vhp") (HessianSaddle.hsrHvpVhpErr r < 1e-9)
+                assertBool (lbl ++ ": hvp vs rev-over-rev") (HessianSaddle.hsrHvpRevRevErr r < 1e-9)
+                assertBool (lbl ++ ": hvp vs dense") (HessianSaddle.hsrHvpDenseErr r < 1e-9)
+                assertBool (lbl ++ ": hessianDiag") (HessianSaddle.hsrHessDiagErr r < 1e-9)
+                assertEqual (lbl ++ ": minimum Morse index 0") 0 (HessianSaddle.cpMorseIndex (HessianSaddle.hsrMinimum r))
+                assertEqual (lbl ++ ": saddle Morse index 1") 1 (HessianSaddle.cpMorseIndex (HessianSaddle.hsrSaddle r))
+                assertBool (lbl ++ ": minimum grad < 1e-7") (HessianSaddle.cpGradNorm (HessianSaddle.hsrMinimum r) < 1e-7)
+                assertBool (lbl ++ ": saddle grad < 1e-7") (HessianSaddle.cpGradNorm (HessianSaddle.hsrSaddle r) < 1e-7)
+                assertBool (lbl ++ ": saddle E parity vs IO") (abs (HessianSaddle.cpEnergy (HessianSaddle.hsrSaddle r) - HessianSaddle.cpEnergy (HessianSaddle.hsrSaddle resIO)) < 1e-8)
+            )
+            [("IO", resIO), ("C-Classic", resC), ("C-ILP", resILP), ("CUDA", resCU)],
+      testCase "CheckpointedRNN (checkpointScanIx + remat1 + checkpointTab + Checkmate MILP) convergence & 4-backend parity" $
+        withTempDir "ckpt-rnn-test" $ \dir -> do
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+              fullCfg = CheckpointedRNN.defaultCheckpointedRNNConfig {CheckpointedRNN.crnnSteps = 100}
+              fastCfg = CheckpointedRNN.defaultCheckpointedRNNConfig {CheckpointedRNN.crnnSteps = 4}
+          resC <- CheckpointedRNN.runCheckpointedRNN (mkOpts BackendC OptModeClassic) fullCfg
+          resILP <- CheckpointedRNN.runCheckpointedRNN (mkOpts BackendC OptModeILP) fullCfg
+          assertBool "C: plain vs checkpointScanIx grad" (CheckpointedRNN.crrPlainVsScanCkptGradErr resC < 1e-10)
+          assertBool "C: plain vs remat1 grad" (CheckpointedRNN.crrPlainVsRematGradErr resC < 1e-10)
+          assertBool "C: plain vs Checkmate MILP grad" (CheckpointedRNN.crrPlainVsCheckmateGradErr resC < 1e-10)
+          assertBool "C: MSE dropped > 10x" (CheckpointedRNN.crrFinalMSE resC < CheckpointedRNN.crrInitialMSE resC / 10.0)
+          assertBool "C-ILP vs C-Classic parity" (abs (CheckpointedRNN.crrFinalMSE resILP - CheckpointedRNN.crrFinalMSE resC) < 1e-8)
+          fIO <- CheckpointedRNN.runCheckpointedRNN (mkOpts BackendIO OptModeClassic) fastCfg
+          fC <- CheckpointedRNN.runCheckpointedRNN (mkOpts BackendC OptModeClassic) fastCfg
+          fCU <- CheckpointedRNN.runCheckpointedRNN (mkOpts BackendCUDA OptModeClassic) fastCfg
+          assertBool "Fast C vs IO parity" (abs (CheckpointedRNN.crrFinalMSE fC - CheckpointedRNN.crrFinalMSE fIO) < 1e-8)
+          assertBool "Fast CUDA vs IO parity" (abs (CheckpointedRNN.crrFinalMSE fCU - CheckpointedRNN.crrFinalMSE fIO) < 1e-8),
+      testCase "SSMParallelScan (koggeStoneAffineScan + AD) convergence & 4-backend parity" $
+        withTempDir "ssm-scan-test" $ \dir -> do
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+              fullCfg = SSMParallelScan.defaultSSMConfig {SSMParallelScan.ssmSteps = 60}
+              fastCfg = SSMParallelScan.defaultSSMConfig {SSMParallelScan.ssmSteps = 4}
+          resC <- SSMParallelScan.runSSMParallelScan (mkOpts BackendC OptModeClassic) fullCfg
+          resILP <- SSMParallelScan.runSSMParallelScan (mkOpts BackendC OptModeILP) fullCfg
+          assertBool "C: parallel vs sequential scan" (SSMParallelScan.ssmParallelVsSeqErr resC < 1e-10)
+          assertBool "C: AD grad vs FD" (SSMParallelScan.ssmAdGradErr resC < 1e-4)
+          assertBool "C: MSE dropped > 10x" (SSMParallelScan.ssmFinalMSE resC < SSMParallelScan.ssmInitialMSE resC / 10.0)
+          assertBool "C-ILP vs C-Classic parity" (abs (SSMParallelScan.ssmFinalMSE resILP - SSMParallelScan.ssmFinalMSE resC) < 1e-7)
+          fIO <- SSMParallelScan.runSSMParallelScan (mkOpts BackendIO OptModeClassic) fastCfg
+          fC <- SSMParallelScan.runSSMParallelScan (mkOpts BackendC OptModeClassic) fastCfg
+          fCU <- SSMParallelScan.runSSMParallelScan (mkOpts BackendCUDA OptModeClassic) fastCfg
+          assertBool "Fast C vs IO parity" (abs (SSMParallelScan.ssmFinalMSE fC - SSMParallelScan.ssmFinalMSE fIO) < 1e-8)
+          assertBool "Fast CUDA vs IO parity" (abs (SSMParallelScan.ssmFinalMSE fCU - SSMParallelScan.ssmFinalMSE fIO) < 1e-8),
+      testCase "PrefixScanFinance (6 monoids + window1DTab + AD) across IO, C classic, C ILP & CUDA" $
+        withTempDir "finance-scan-test" $ \dir -> do
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+              cfg = PrefixScanFinance.defaultFinanceConfig
+          resIO <- PrefixScanFinance.runPrefixScanFinance (mkOpts BackendIO OptModeClassic) cfg
+          resC <- PrefixScanFinance.runPrefixScanFinance (mkOpts BackendC OptModeClassic) cfg
+          resILP <- PrefixScanFinance.runPrefixScanFinance (mkOpts BackendC OptModeILP) cfg
+          resCU <- PrefixScanFinance.runPrefixScanFinance (mkOpts BackendCUDA OptModeClassic) cfg
+          mapM_
+            ( \(lbl, r) -> do
+                assertBool (lbl ++ ": scan parity vs host") (PrefixScanFinance.frScanParityErr r < 1e-10)
+                assertBool (lbl ++ ": AD grad err") (PrefixScanFinance.frAdGradErr r < 1e-4)
+                assertBool (lbl ++ ": max drawdown in (0, 1)") (PrefixScanFinance.frMaxDrawdown r > 0.0 && PrefixScanFinance.frMaxDrawdown r < 1.0)
+                assertBool (lbl ++ ": return parity vs IO") (abs (PrefixScanFinance.frTotalReturn r - PrefixScanFinance.frTotalReturn resIO) < 1e-9)
+            )
+            [("IO", resIO), ("C-Classic", resC), ("C-ILP", resILP), ("CUDA", resCU)],
+      testCase "TaylorSensitivity (Black-Scholes Greeks via jvp/hessian/nthDeriv + Polygamma) across IO, C classic, C ILP & CUDA" $
+        withTempDir "taylor-test" $ \dir -> do
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+              cfg = TaylorSensitivity.defaultTaylorConfig
+          resIO <- TaylorSensitivity.runTaylorSensitivity (mkOpts BackendIO OptModeClassic) cfg
+          resC <- TaylorSensitivity.runTaylorSensitivity (mkOpts BackendC OptModeClassic) cfg
+          resILP <- TaylorSensitivity.runTaylorSensitivity (mkOpts BackendC OptModeILP) cfg
+          resCU <- TaylorSensitivity.runTaylorSensitivity (mkOpts BackendCUDA OptModeClassic) cfg
+          mapM_
+            ( \(lbl, r) -> do
+                assertBool (lbl ++ ": Delta err < 1e-7") (TaylorSensitivity.trMaxDeltaErr r < 1e-7)
+                assertBool (lbl ++ ": Gamma err < 1e-8") (TaylorSensitivity.trMaxGammaErr r < 1e-8)
+                assertBool (lbl ++ ": Vega err < 1e-8") (TaylorSensitivity.trMaxVegaErr r < 1e-8)
+                assertBool (lbl ++ ": Vanna err < 1e-8") (TaylorSensitivity.trMaxVannaErr r < 1e-8)
+                assertBool (lbl ++ ": Speed (nthDeriv 3) err < 1e-8") (TaylorSensitivity.trMaxSpeedErr r < 1e-8)
+                assertBool (lbl ++ ": Polygamma 1..3 err < 1e-9") (TaylorSensitivity.trPolygammaMaxErr r < 1e-9)
+            )
+            [("IO", resIO), ("C-Classic", resC), ("C-ILP", resILP), ("CUDA", resCU)]
+    ]
+
+statefulAndScatterTests :: TestTree
+statefulAndScatterTests =
+  testGroup
+    "Batch 2 Group D: Stateful TensorST, Parallel AccumM & Scatters"
+    [ testCase "ReactionDiffusion (Gray-Scott 64x64) evolution & 4-backend parity" $
+        withTempDir "rd-test" $ \dir -> do
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+              fullCfg = ReactionDiffusion.defaultRDConfig {ReactionDiffusion.rdSteps = 200}
+              fastCfg = ReactionDiffusion.defaultRDConfig {ReactionDiffusion.rdSteps = 4}
+          resC <- ReactionDiffusion.runReactionDiffusion (mkOpts BackendC OptModeClassic) fullCfg
+          resILP <- ReactionDiffusion.runReactionDiffusion (mkOpts BackendC OptModeILP) fullCfg
+          assertBool "C: concentrations in [0, 1]" (ReactionDiffusion.rdrMinConc resC >= 0.0 && ReactionDiffusion.rdrMaxConc resC <= 1.0)
+          assertBool "C: non-trivial pattern variance" (ReactionDiffusion.rdrFinalVarV resC > 1e-3)
+          assertBool "C-ILP vs C-Classic parity" (abs (ReactionDiffusion.rdrFinalVarV resILP - ReactionDiffusion.rdrFinalVarV resC) < 1e-10)
+          fIO <- ReactionDiffusion.runReactionDiffusion (mkOpts BackendIO OptModeClassic) fastCfg
+          fC <- ReactionDiffusion.runReactionDiffusion (mkOpts BackendC OptModeClassic) fastCfg
+          fCU <- ReactionDiffusion.runReactionDiffusion (mkOpts BackendCUDA OptModeClassic) fastCfg
+          assertBool "Fast C vs IO parity" (abs (ReactionDiffusion.rdrFinalVarV fC - ReactionDiffusion.rdrFinalVarV fIO) < 1e-10)
+          assertBool "Fast CUDA vs IO parity" (abs (ReactionDiffusion.rdrFinalVarV fCU - ReactionDiffusion.rdrFinalVarV fIO) < 1e-10),
+      testCase "ConjugateGradientPDE (in-kernel TensorST matrix-free CG) across IO, C classic, C ILP & CUDA" $
+        withTempDir "cg-pde-test" $ \dir -> do
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+              cfg = ConjugateGradientPDE.defaultCGPDEConfig
+          resIO <- ConjugateGradientPDE.runConjugateGradientPDE (mkOpts BackendIO OptModeClassic) cfg
+          resC <- ConjugateGradientPDE.runConjugateGradientPDE (mkOpts BackendC OptModeClassic) cfg
+          resILP <- ConjugateGradientPDE.runConjugateGradientPDE (mkOpts BackendC OptModeILP) cfg
+          resCU <- ConjugateGradientPDE.runConjugateGradientPDE (mkOpts BackendCUDA OptModeClassic) cfg
+          mapM_
+            ( \(lbl, r) -> do
+                assertBool (lbl ++ ": discrete residual < 1e-9") (ConjugateGradientPDE.cgrDiscreteResidual r < 1e-9)
+                assertBool (lbl ++ ": L2 error vs exact < 1e-2") (ConjugateGradientPDE.cgrL2ErrorVsExact r < 1e-2)
+                assertBool (lbl ++ ": residual parity vs IO") (abs (ConjugateGradientPDE.cgrL2ErrorVsExact r - ConjugateGradientPDE.cgrL2ErrorVsExact resIO) < 1e-10)
+            )
+            [("IO", resIO), ("C-Classic", resC), ("C-ILP", resILP), ("CUDA", resCU)],
+      testCase "HistogramKDE (AccumM + scatterAdd + scatterM MaxOp + AD KDE) across IO, C classic, C ILP & CUDA" $
+        withTempDir "hist-kde-test" $ \dir -> do
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+              fullCfg = HistogramKDE.defaultKDEConfig {HistogramKDE.kdeSteps = 20}
+              fastCfg = HistogramKDE.defaultKDEConfig {HistogramKDE.kdeSteps = 3}
+          resC <- HistogramKDE.runHistogramKDE (mkOpts BackendC OptModeClassic) fullCfg
+          resILP <- HistogramKDE.runHistogramKDE (mkOpts BackendC OptModeILP) fullCfg
+          assertBool "C: exact mass conservation" (HistogramKDE.kdrMassConservationErr resC < 1e-9)
+          assertBool "C: AccumM vs scatterAdd parity" (HistogramKDE.kdrAccumVsScatterErr resC < 1e-10)
+          assertBool "C: LOO NLL improved" (HistogramKDE.kdrFinalLOONLL resC < HistogramKDE.kdrInitialLOONLL resC)
+          assertBool "C: KDE AD grad err" (HistogramKDE.kdrAdGradErr resC < 1e-4)
+          assertBool "C-ILP vs C-Classic parity" (abs (HistogramKDE.kdrFinalLOONLL resILP - HistogramKDE.kdrFinalLOONLL resC) < 1e-8)
+          fIO <- HistogramKDE.runHistogramKDE (mkOpts BackendIO OptModeClassic) fastCfg
+          fC <- HistogramKDE.runHistogramKDE (mkOpts BackendC OptModeClassic) fastCfg
+          fCU <- HistogramKDE.runHistogramKDE (mkOpts BackendCUDA OptModeClassic) fastCfg
+          assertBool "Fast C vs IO parity" (abs (HistogramKDE.kdrFinalLOONLL fC - HistogramKDE.kdrFinalLOONLL fIO) < 1e-8)
+          assertBool "Fast CUDA vs IO parity" (abs (HistogramKDE.kdrFinalLOONLL fCU - HistogramKDE.kdrFinalLOONLL fIO) < 1e-8),
+      testCase "KMeansEM (full-cov 2D GMM EM monotonicity & accuracy) across IO, C classic, C ILP & CUDA" $
+        withTempDir "gmm-em-test" $ \dir -> do
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+              fullCfg = KMeansEM.defaultGMMConfig {KMeansEM.gmmSteps = 25}
+              fastCfg = KMeansEM.defaultGMMConfig {KMeansEM.gmmSteps = 4}
+          resC <- KMeansEM.runKMeansEM (mkOpts BackendC OptModeClassic) fullCfg
+          resILP <- KMeansEM.runKMeansEM (mkOpts BackendC OptModeILP) fullCfg
+          assertBool "C: monotonic log-likelihood" (KMeansEM.gmrMinStepDelta resC >= -1e-9)
+          assertBool "C: log-likelihood increased" (KMeansEM.gmrFinalLogLik resC > KMeansEM.gmrInitialLogLik resC)
+          assertBool "C: clustering accuracy >= 0.92" (KMeansEM.gmrAccuracy resC >= 0.92)
+          assertBool "C: mean recovery RMSE < 0.25" (KMeansEM.gmrMeanRecoveryRMSE resC < 0.25)
+          assertBool "C-ILP vs C-Classic parity" (abs (KMeansEM.gmrFinalLogLik resILP - KMeansEM.gmrFinalLogLik resC) < 1e-8)
+          fIO <- KMeansEM.runKMeansEM (mkOpts BackendIO OptModeClassic) fastCfg
+          fC <- KMeansEM.runKMeansEM (mkOpts BackendC OptModeClassic) fastCfg
+          fCU <- KMeansEM.runKMeansEM (mkOpts BackendCUDA OptModeClassic) fastCfg
+          assertBool "Fast C vs IO parity" (abs (KMeansEM.gmrFinalLogLik fC - KMeansEM.gmrFinalLogLik fIO) < 1e-8)
+          assertBool "Fast CUDA vs IO parity" (abs (KMeansEM.gmrFinalLogLik fCU - KMeansEM.gmrFinalLogLik fIO) < 1e-8)
+    ]
+
+scientificControlInverseTests :: TestTree
+scientificControlInverseTests =
+  testGroup
+    "Batch 2 Group E: Scientific Computing, Stats, Control & Inverse PDE"
+    [ testCase "BayesianVI (Cholesky ADVI + lgammaT/digammaT/trigammaT) convergence & 4-backend parity" $
+        withTempDir "vi-test" $ \dir -> do
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+              fullCfg = BayesianVI.defaultVIConfig {BayesianVI.viSteps = 80}
+              fastCfg = BayesianVI.defaultVIConfig {BayesianVI.viSteps = 4}
+          resC <- BayesianVI.runBayesianVI (mkOpts BackendC OptModeClassic) fullCfg
+          resILP <- BayesianVI.runBayesianVI (mkOpts BackendC OptModeILP) fullCfg
+          assertBool "C: ELBO increased" (BayesianVI.virFinalELBO resC > BayesianVI.virInitialELBO resC)
+          assertBool "C: AD grad err < 1e-4" (BayesianVI.virAdGradErr resC < 1e-4)
+          assertBool "C: posterior mean err < 0.08" (BayesianVI.virMeanErr resC < 0.08)
+          assertBool "C: posterior std err < 0.08" (BayesianVI.virStdErr resC < 0.08)
+          assertBool "C-ILP vs C-Classic parity" (abs (BayesianVI.virFinalELBO resILP - BayesianVI.virFinalELBO resC) < 1e-7)
+          fIO <- BayesianVI.runBayesianVI (mkOpts BackendIO OptModeClassic) fastCfg
+          fC <- BayesianVI.runBayesianVI (mkOpts BackendC OptModeClassic) fastCfg
+          fCU <- BayesianVI.runBayesianVI (mkOpts BackendCUDA OptModeClassic) fastCfg
+          assertBool "Fast C vs IO parity" (abs (BayesianVI.virFinalELBO fC - BayesianVI.virFinalELBO fIO) < 1e-8)
+          assertBool "Fast CUDA vs IO parity" (abs (BayesianVI.virFinalELBO fCU - BayesianVI.virFinalELBO fIO) < 1e-8),
+      testCase "LQRControl (Riccati + choleskySolveMat + Bellman identity + AD) across IO, C classic, C ILP & CUDA" $
+        withTempDir "lqr-test" $ \dir -> do
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+              cfg = LQRControl.defaultLQRConfig
+          resIO <- LQRControl.runLQRControl (mkOpts BackendIO OptModeClassic) cfg
+          resC <- LQRControl.runLQRControl (mkOpts BackendC OptModeClassic) cfg
+          resILP <- LQRControl.runLQRControl (mkOpts BackendC OptModeILP) cfg
+          resCU <- LQRControl.runLQRControl (mkOpts BackendCUDA OptModeClassic) cfg
+          mapM_
+            ( \(lbl, r) -> do
+                assertBool (lbl ++ ": Bellman vs rollout < 1e-9") (LQRControl.lrBellmanRolloutErr r < 1e-9)
+                assertBool (lbl ++ ": stabilized terminal norm") (LQRControl.lrTerminalNorm r < 0.1 * LQRControl.lrInitialNorm r)
+                assertBool (lbl ++ ": AD grad err < 1e-4") (LQRControl.lrAdGradErr r < 1e-4)
+                assertBool (lbl ++ ": Bellman parity vs IO") (abs (LQRControl.lrBellmanCost r - LQRControl.lrBellmanCost resIO) < 1e-8)
+            )
+            [("IO", resIO), ("C-Classic", resC), ("C-ILP", resILP), ("CUDA", resCU)],
+      testCase "OptimalTransport (log-domain Sinkhorn + gradient flow) convergence & 4-backend parity" $
+        withTempDir "ot-test" $ \dir -> do
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+              fullCfg = OptimalTransport.defaultOTConfig {OptimalTransport.otFlowSteps = 18}
+              fastCfg = OptimalTransport.defaultOTConfig {OptimalTransport.otSinkhornIters = 10, OptimalTransport.otFlowSteps = 2}
+          resC <- OptimalTransport.runOptimalTransport (mkOpts BackendC OptModeClassic) fullCfg
+          resILP <- OptimalTransport.runOptimalTransport (mkOpts BackendC OptModeILP) fullCfg
+          assertBool "C: row marginal err < 1e-5" (OptimalTransport.otrRowMarginalErr resC < 1e-5)
+          assertBool "C: col marginal err < 1e-5" (OptimalTransport.otrColMarginalErr resC < 1e-5)
+          assertBool "C: self divergence < 1e-9" (OptimalTransport.otrSelfDivergence resC < 1e-9)
+          assertBool "C: AD grad err < 1e-4" (OptimalTransport.otrAdGradErr resC < 1e-4)
+          assertBool "C: Sinkhorn divergence reduced > 5x" (OptimalTransport.otrFinalDivergence resC < OptimalTransport.otrInitialDivergence resC / 5.0)
+          assertBool "C-ILP vs C-Classic parity" (abs (OptimalTransport.otrFinalDivergence resILP - OptimalTransport.otrFinalDivergence resC) < 1e-7)
+          fIO <- OptimalTransport.runOptimalTransport (mkOpts BackendIO OptModeClassic) fastCfg
+          fC <- OptimalTransport.runOptimalTransport (mkOpts BackendC OptModeClassic) fastCfg
+          fCU <- OptimalTransport.runOptimalTransport (mkOpts BackendCUDA OptModeClassic) fastCfg
+          assertBool "Fast C vs IO parity" (abs (OptimalTransport.otrFinalDivergence fC - OptimalTransport.otrFinalDivergence fIO) < 1e-8)
+          assertBool "Fast CUDA vs IO parity" (abs (OptimalTransport.otrFinalDivergence fCU - OptimalTransport.otrFinalDivergence fIO) < 1e-8),
+      testCase "FFTConvDeblur (Complex 2D DFT/IDFT + Wiener + AD TV) quality & 4-backend parity" $
+        withTempDir "deblur-test" $ \dir -> do
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+              fullCfg = FFTConvDeblur.defaultDeblurConfig {FFTConvDeblur.dbTVSteps = 40}
+              fastCfg = FFTConvDeblur.defaultDeblurConfig {FFTConvDeblur.dbTVSteps = 3}
+          resC <- FFTConvDeblur.runFFTConvDeblur (mkOpts BackendC OptModeClassic) fullCfg
+          resILP <- FFTConvDeblur.runFFTConvDeblur (mkOpts BackendC OptModeILP) fullCfg
+          assertBool "C: DFT/IDFT roundtrip < 1e-11" (FFTConvDeblur.dbrRoundtripErr resC < 1e-11)
+          assertBool "C: Parseval err < 1e-11" (FFTConvDeblur.dbrParsevalRelErr resC < 1e-11)
+          assertBool "C: Wiener improves PSNR > 1.5 dB" (FFTConvDeblur.dbrWienerPSNR resC > FFTConvDeblur.dbrBlurredPSNR resC + 1.5)
+          assertBool "C: TV AD improves PSNR > 2.0 dB" (FFTConvDeblur.dbrTVPSNR resC > FFTConvDeblur.dbrBlurredPSNR resC + 2.0)
+          assertBool "C-ILP vs C-Classic parity" (abs (FFTConvDeblur.dbrTVPSNR resILP - FFTConvDeblur.dbrTVPSNR resC) < 1e-6)
+          fIO <- FFTConvDeblur.runFFTConvDeblur (mkOpts BackendIO OptModeClassic) fastCfg
+          fC <- FFTConvDeblur.runFFTConvDeblur (mkOpts BackendC OptModeClassic) fastCfg
+          fCU <- FFTConvDeblur.runFFTConvDeblur (mkOpts BackendCUDA OptModeClassic) fastCfg
+          assertBool "Fast C vs IO parity" (abs (FFTConvDeblur.dbrWienerPSNR fC - FFTConvDeblur.dbrWienerPSNR fIO) < 1e-8)
+          assertBool "Fast CUDA vs IO parity" (abs (FFTConvDeblur.dbrWienerPSNR fCU - FFTConvDeblur.dbrWienerPSNR fIO) < 1e-8),
+      testCase "HeatInverse (choleskySolveMat propagator + Tikhonov AD + HVP) convergence & 4-backend parity" $
+        withTempDir "heat-inv-test" $ \dir -> do
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+              fullCfg = HeatInverse.defaultHeatInvConfig {HeatInverse.hicSteps = 70}
+              fastCfg = HeatInverse.defaultHeatInvConfig {HeatInverse.hicSteps = 4}
+          resC <- HeatInverse.runHeatInverse (mkOpts BackendC OptModeClassic) fullCfg
+          resILP <- HeatInverse.runHeatInverse (mkOpts BackendC OptModeILP) fullCfg
+          assertBool "C: propagator vs iter choleskySolve < 1e-11" (HeatInverse.hirPropagatorParityErr resC < 1e-11)
+          assertBool "C: thermal energy decays" (HeatInverse.hirFinalEnergy resC < HeatInverse.hirInitialEnergy resC)
+          assertBool "C: AD grad err < 1e-4" (HeatInverse.hirGradErr resC < 1e-4)
+          assertBool "C: AD HVP err < 1e-4" (HeatInverse.hirHvpErr resC < 1e-4)
+          assertBool "C: reconstruction RMSE < 0.12" (HeatInverse.hirReconstructionRMSE resC < 0.12)
+          assertBool "C-ILP vs C-Classic parity" (abs (HeatInverse.hirReconstructionRMSE resILP - HeatInverse.hirReconstructionRMSE resC) < 1e-7)
+          fIO <- HeatInverse.runHeatInverse (mkOpts BackendIO OptModeClassic) fastCfg
+          fC <- HeatInverse.runHeatInverse (mkOpts BackendC OptModeClassic) fastCfg
+          fCU <- HeatInverse.runHeatInverse (mkOpts BackendCUDA OptModeClassic) fastCfg
+          assertBool "Fast C vs IO parity" (abs (HeatInverse.hirReconstructionRMSE fC - HeatInverse.hirReconstructionRMSE fIO) < 1e-8)
+          assertBool "Fast CUDA vs IO parity" (abs (HeatInverse.hirReconstructionRMSE fCU - HeatInverse.hirReconstructionRMSE fIO) < 1e-8)
+    ]
+
 main :: IO ()
 main =
   defaultMain $
@@ -907,5 +1404,10 @@ main =
         cliTests,
         prngTests,
         validationAndLoadingTests,
-        semiringContractionTests
+        semiringContractionTests,
+        linalgAndComplexTests,
+        implicitInverseLaplacianTests,
+        higherOrderCheckpointScanTests,
+        statefulAndScatterTests,
+        scientificControlInverseTests
       ]

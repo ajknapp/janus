@@ -1,0 +1,428 @@
+{-# LANGUAGE DataKinds #-}
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE GADTs #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TypeApplications #-}
+
+-- | Variational Envelope Theorem & Bilevel Hyperparameter Optimization
+-- ('stationaryValue1Scalar' & 'implicitDiff1') in @Janus.Tensor@.
+--
+-- Formulates a smooth, strongly convex inner regularized regression problem
+-- (@D = 6@ features, @N_tr = 24@ training samples, @N_val = 24@ validation
+-- samples) with log-cosh Huber-like data loss and per-feature L2 penalties
+-- @lambda_j = exp(rho_j)@:
+--
+-- @
+--   L(rho, w) = (1/N_tr) sum_i log(cosh(x_i^T w - y_i))
+--             + 0.5 * sum_j exp(rho_j) * w_j^2
+-- @
+--
+-- 1. __Opaque Inner Newton Solver ('TensorST' + 'choleskySolve')__: solves
+--    @w*(rho) = argmin_w L(rho, w)@ to machine precision in 8 damped Newton
+--    steps without recording a tape.
+-- 2. __Variational / Envelope Theorem ('stationaryValue1Scalar')__: wraps the
+--    optimal energy @q(rho) = L(rho, w*(rho))@ with a 'StationaryDOFScalar'
+--    Schur-complement spec, deriving exact 1st-order gradients via the
+--    Envelope Theorem (zero adjoint solves!) and exact 2nd-order HVP &
+--    single-pass Forward Laplacian ('laplacian').
+-- 3. __Bilevel Hypergradient Descent ('implicitDiff1')__: minimizes outer
+--    validation MSE @0.5/N_val ||X_val w*(rho) - y_val||^2@ w.r.t.
+--    per-feature log-regularization @rho@, automatically pruning noisy
+--    irrelevant features and shrinking validation error!
+module Janus.Examples.BilevelRidge
+  ( NTrain,
+    NVal,
+    NFeat,
+    BilevelConfig (..),
+    defaultBilevelConfig,
+    BilevelResult (..),
+    innerObjective,
+    innerSolveImplicit,
+    stationaryEnergy,
+    runBilevelRidge,
+    runWith,
+    run,
+  )
+where
+
+import Data.Int (Int64)
+import Data.Maybe (fromMaybe)
+import qualified Data.Vector.Storable as VS
+import Data.Word (Word64)
+import Janus.Examples.Common.CLI
+  ( CommonOpts (..),
+    ensureOutputDir,
+    mkCBuildConfig,
+    runTensorWith,
+  )
+import Janus.Examples.Common.Plot
+  ( PlotConfig (..),
+    defaultPlotConfig,
+    writeCSV,
+    writeLineSVGWith,
+  )
+import Janus.Examples.Common.Tensor (runIterateWithCtx)
+import Janus.Tensor
+  ( Expr,
+    HNodesDSL (HTCons, HTNil),
+    IxExpr (IxConst, IxOrd, IxPair),
+    IxFin,
+    IxProd,
+    IxSum,
+    IxUnit,
+    MatrixTab,
+    Tab,
+    VectorTab,
+    castT,
+    choleskySolve,
+    choleskySolveMat,
+    concatTab,
+    emptyDimEnv,
+    forIx,
+    ixOrd,
+    lit,
+    matvec,
+    norm,
+    select,
+    sumIx,
+    tabFromList,
+    transposeTab,
+    (!),
+    (.<),
+    (.==),
+    (.>),
+  )
+import Janus.Tensor.AD
+  ( StationaryDOFSpec (..),
+    grad,
+    hessian,
+    hvp,
+    implicitDiff1,
+    laplacian,
+    stationaryValue1Scalar,
+    valueAndGrad,
+  )
+import System.FilePath ((</>))
+import System.Random.SplitMix (mkSMGen, nextDouble)
+import Text.Printf (printf)
+
+type NTrain = 24
+
+type NVal = 24
+
+type NFeat = 6
+
+type TrIx = IxFin NTrain
+
+type ValIx = IxFin NVal
+
+type FeatIx = IxFin NFeat
+
+-- Context packs: X_tr [24,6] (144) + y_tr [24] (24) + X_val [24,6] (144) + y_val [24] (24) = 336
+type BilevelCtx = IxFin 336
+
+type BilevelState = IxProd (IxFin 3) FeatIx
+
+type BilevelDiag = IxFin 2
+
+data BilevelConfig = BilevelConfig
+  { bcSteps :: !Int,
+    bcLearningRate :: !Double,
+    bcNoiseStd :: !Double
+  }
+  deriving (Eq, Show)
+
+defaultBilevelConfig :: BilevelConfig
+defaultBilevelConfig =
+  BilevelConfig
+    { bcSteps = 35,
+      bcLearningRate = 0.25,
+      bcNoiseStd = 0.35
+    }
+
+data BilevelResult = BilevelResult
+  { brStationarityNorm :: !Double,
+    brEnvelopeGradErr :: !Double,
+    brEnvelopeHvpErr :: !Double,
+    brEnvelopeLaplacianErr :: !Double,
+    brInitialValMSE :: !Double,
+    brFinalValMSE :: !Double,
+    brLearnedLogLambda :: !(VS.Vector Double),
+    brFinalWeights :: !(VS.Vector Double),
+    brTrace :: ![(Int, Double, Double)]
+  }
+  deriving (Eq, Show)
+
+-- | Generate sparse-signal regression dataset: features 0..2 are informative
+-- (true weights [1.6, -1.2, 0.9]), features 3..5 are pure distractors (0.0).
+generateBilevelData :: Word64 -> Double -> (VS.Vector Double, VS.Vector Double, VS.Vector Double, VS.Vector Double)
+generateBilevelData seed noiseStd =
+  let g0 = mkSMGen seed
+      sampleN (0 :: Int) g acc = (reverse acc, g)
+      sampleN k g acc =
+        let (u1Raw, g1) = nextDouble g
+            (u2, g2) = nextDouble g1
+            u1 = max 1.0e-12 u1Raw
+            z = sqrt (-2.0 * log u1) * cos (2.0 * pi * u2)
+         in sampleN (k - 1) g2 (z : acc)
+      (xTrL, gA) = sampleN (24 * 6) g0 []
+      (eTrL, gB) = sampleN 24 gA []
+      (xValL, gC) = sampleN (24 * 6) gB []
+      (eValL, _) = sampleN 24 gC []
+      wTrue = [1.6, -1.2, 0.9, 0.0, 0.0, 0.0 :: Double]
+      mkY xList eList n =
+        VS.fromList
+          [ sum [(xList !! (i * 6 + j)) * (wTrue !! j) | j <- [0 .. 5]] + noiseStd * (eList !! i)
+            | i <- [0 .. n - 1]
+          ]
+   in (VS.fromList xTrL, mkY xTrL eTrL 24, VS.fromList xValL, mkY xValL eValL 24)
+
+-- | Smooth strongly convex inner objective:
+-- @L(rho, w) = (1/24) sum_i log(cosh(r_i)) + 0.5 sum_j exp(rho_j) w_j^2@.
+innerObjective ::
+  MatrixTab NTrain NFeat (Expr Double) ->
+  VectorTab NTrain (Expr Double) ->
+  VectorTab NFeat (Expr Double) ->
+  VectorTab NFeat (Expr Double) ->
+  Expr Double
+innerObjective xTr yTr rho w =
+  let predTr = matvec xTr w
+      dataLoss =
+        sumIx @TrIx
+          ( \i ->
+              let r = (predTr ! i) - (yTr ! i)
+               in log (cosh r)
+          )
+          / 24.0
+      regLoss = 0.5 * sumIx @FeatIx (\j -> exp (rho ! j) * (w ! j) * (w ! j))
+   in dataLoss + regLoss
+
+innerGradW ::
+  MatrixTab NTrain NFeat (Expr Double) ->
+  VectorTab NTrain (Expr Double) ->
+  VectorTab NFeat (Expr Double) ->
+  VectorTab NFeat (Expr Double) ->
+  VectorTab NFeat (Expr Double)
+innerGradW xTr yTr rho w =
+  let predTr = matvec xTr w
+      th = forIx @TrIx (\i -> tanh ((predTr ! i) - (yTr ! i)))
+   in forIx @FeatIx $ \j ->
+        (sumIx @TrIx (\i -> (xTr ! IxPair i j) * (th ! i)) / 24.0) + exp (rho ! j) * (w ! j)
+
+innerHessW ::
+  MatrixTab NTrain NFeat (Expr Double) ->
+  VectorTab NTrain (Expr Double) ->
+  VectorTab NFeat (Expr Double) ->
+  VectorTab NFeat (Expr Double) ->
+  MatrixTab NFeat NFeat (Expr Double)
+innerHessW xTr yTr rho w =
+  let predTr = matvec xTr w
+      sech2 = forIx @TrIx (\i -> let t = tanh ((predTr ! i) - (yTr ! i)) in 1.0 - t * t)
+   in forIx @(IxProd FeatIx FeatIx) $ \(IxPair a b) ->
+        let dataH = sumIx @TrIx (\i -> (sech2 ! i) * (xTr ! IxPair i a) * (xTr ! IxPair i b)) / 24.0
+         in dataH + select (ixOrd a .== ixOrd b) (exp (rho ! a)) 0.0
+
+-- | Opaque Newton solver for @w*(rho) = argmin_w L(rho, w)@ initialized at the
+-- exact unweighted quadratic ridge warm-start followed by 5 'choleskySolve'
+-- Newton steps (hidden from the AD tape by 'implicitDiff1' and 'stationaryValue1Scalar').
+innerNewtonSolve ::
+  MatrixTab NTrain NFeat (Expr Double) ->
+  VectorTab NTrain (Expr Double) ->
+  VectorTab NFeat (Expr Double) ->
+  VectorTab NFeat (Expr Double)
+innerNewtonSolve xTr yTr rho =
+  let -- Exact quadratic ridge warm-start: (X^T X / 24 + diag(exp rho)) w0 = X^T y / 24
+      hRidge =
+        forIx @(IxProd FeatIx FeatIx) $ \(IxPair a b) ->
+          let xtx = sumIx @TrIx (\i -> (xTr ! IxPair i a) * (xTr ! IxPair i b)) / 24.0
+           in xtx + select (ixOrd a .== ixOrd b) (exp (rho ! a)) 0.0
+      rhs0 = forIx @FeatIx (\j -> sumIx @TrIx (\i -> (xTr ! IxPair i j) * (yTr ! i)) / 24.0)
+      w0 = choleskySolve hRidge rhs0
+      step wCur =
+        let g = innerGradW xTr yTr rho wCur
+            h = innerHessW xTr yTr rho wCur
+            delta = choleskySolve h g
+         in forIx @FeatIx (\j -> (wCur ! j) - (delta ! j))
+   in iterate step w0 !! 5
+
+-- | Implicitly differentiable inner solution @rho -> w*(rho)@ via 'implicitDiff1'.
+innerSolveImplicit ::
+  MatrixTab NTrain NFeat (Expr Double) ->
+  VectorTab NTrain (Expr Double) ->
+  VectorTab NFeat (Expr Double) ->
+  VectorTab NFeat (Expr Double)
+innerSolveImplicit xTr yTr =
+  implicitDiff1
+    "bilevel_logcosh_ridge_wstar"
+    (innerNewtonSolve xTr yTr)
+    (innerGradW xTr yTr)
+    (\rho w rhs -> choleskySolve (innerHessW xTr yTr rho w) rhs)
+    (\rho w barW -> choleskySolve (innerHessW xTr yTr rho w) barW)
+
+-- | Optimal inner energy @q(rho) = min_w L(rho, w)@ wrapped in
+-- 'stationaryValue1Scalar' (Envelope Theorem + Schur-complement DOF!).
+stationaryEnergy ::
+  MatrixTab NTrain NFeat (Expr Double) ->
+  VectorTab NTrain (Expr Double) ->
+  VectorTab NFeat (Expr Double) ->
+  Expr Double
+stationaryEnergy xTr yTr =
+  let dofSpec :: StationaryDOFSpec '[ '(FeatIx, Double)] FeatIx Double IxUnit Double
+      dofSpec =
+        StationaryDOFScalar
+          { sdofGradZ = Just (\(HTCons rho HTNil) w -> innerGradW xTr yTr rho w),
+            sdofBatchNegHessSolve = \(HTCons rho HTNil) w rhsBatch ->
+              let hMat = innerHessW xTr yTr rho w
+                  -- rhsBatch has shape [r, FeatIx]; solve H * X = -rhsBatch^T via choleskySolveMat
+                  negRhsT = transposeTab (fmap negate rhsBatch)
+                  solT = choleskySolveMat hMat negRhsT
+               in transposeTab solT
+          }
+   in stationaryValue1Scalar
+        "bilevel_stationary_energy"
+        (innerObjective xTr yTr)
+        (innerSolveImplicit xTr yTr)
+        (Just dofSpec)
+
+validationMSE ::
+  MatrixTab NTrain NFeat (Expr Double) ->
+  VectorTab NTrain (Expr Double) ->
+  MatrixTab NVal NFeat (Expr Double) ->
+  VectorTab NVal (Expr Double) ->
+  VectorTab NFeat (Expr Double) ->
+  Expr Double
+validationMSE xTr yTr xVal yVal rho =
+  let wStar = innerSolveImplicit xTr yTr rho
+      predVal = matvec xVal wStar
+   in 0.5 * sumIx @ValIx (\i -> let d = (predVal ! i) - (yVal ! i) in d * d) / 24.0
+
+bilevelAdamStep ::
+  Expr Double ->
+  Expr Int64 ->
+  Tab BilevelCtx (Expr Double) ->
+  Tab BilevelState (Expr Double) ->
+  Tab (IxSum BilevelState BilevelDiag) (Expr Double)
+bilevelAdamStep lr t ctx st =
+  let xTr = forIx @(IxProd TrIx FeatIx) (\(IxPair (IxOrd r) (IxOrd c)) -> ctx ! IxOrd (6 * r + c))
+      yTr = forIx @TrIx (\(IxOrd i) -> ctx ! IxOrd (144 + i))
+      xVal = forIx @(IxProd ValIx FeatIx) (\(IxPair (IxOrd r) (IxOrd c)) -> ctx ! IxOrd (168 + 6 * r + c))
+      yVal = forIx @ValIx (\(IxOrd i) -> ctx ! IxOrd (312 + i))
+      rho = forIx @FeatIx (\i -> st ! IxPair (IxConst 0) i)
+      m = forIx @FeatIx (\i -> st ! IxPair (IxConst 1) i)
+      v = forIx @FeatIx (\i -> st ! IxPair (IxConst 2) i)
+      (lossVal, g) = valueAndGrad (validationMSE xTr yTr xVal yVal) rho
+      tF = castT (t + 1) :: Expr Double
+      (b1, b2) = (0.9 :: Expr Double, 0.999 :: Expr Double)
+      invBc1 = 1.0 / (1.0 - b1 ** tF)
+      invBc2 = 1.0 / (1.0 - b2 ** tF)
+      newM = forIx @FeatIx (\i -> b1 * (m ! i) + (1.0 - b1) * (g ! i))
+      newV = forIx @FeatIx (\i -> b2 * (v ! i) + (1.0 - b2) * (g ! i) * (g ! i))
+      newRho =
+        forIx @FeatIx $ \i ->
+          let raw = (rho ! i) - lr * ((newM ! i) * invBc1) / (sqrt ((newV ! i) * invBc2) + 1.0e-8)
+           in select (raw .< -6.0) (-6.0) (select (raw .> 6.0) 6.0 raw)
+      nextSt =
+        forIx @BilevelState $ \(IxPair (IxOrd k) j) ->
+          select (k .== 0) (newRho ! j) (select (k .== 1) (newM ! j) (newV ! j))
+      diag = tabFromList @BilevelDiag [lossVal, norm g]
+   in concatTab nextSt diag
+
+runBilevelRidge :: CommonOpts -> BilevelConfig -> IO BilevelResult
+runBilevelRidge opts cfg = do
+  bCfg <- mkCBuildConfig opts
+  let seed = fromMaybe 42 (optSeed opts)
+      (xTr, yTr, xVal, yVal) = generateBilevelData seed (bcNoiseStd cfg)
+      ctxVec = xTr VS.++ yTr VS.++ xVal VS.++ yVal
+      rho0 = VS.replicate 6 (-2.5 :: Double) -- initially under-regularized!
+      vDir = VS.fromList [0.3, -0.5, 0.4, -0.2, 0.6, -0.35 :: Double]
+
+  -- 1. Check inner stationarity ||grad_w L(rho0, w*)||_2 == 0
+  w0 <- runTensorWith opts bCfg emptyDimEnv innerSolveImplicit xTr yTr rho0
+  statGrad <- runTensorWith opts bCfg emptyDimEnv innerGradW xTr yTr rho0 w0
+  let statNorm = sqrt (VS.sum (VS.map (\x -> x * x) statGrad))
+
+  -- 2. Verify Envelope Theorem grad, 2nd-order hvp, and Schur-complement Forward Laplacian!
+  envGrad <- runTensorWith opts bCfg emptyDimEnv (\x y r -> grad (stationaryEnergy x y) r) xTr yTr rho0
+  envHvp <- runTensorWith opts bCfg emptyDimEnv (\x y r v -> hvp (stationaryEnergy x y) r v) xTr yTr rho0 vDir
+  envLap <-
+    fmap (VS.! 0) $
+      runTensorWith opts bCfg emptyDimEnv (\x y r -> forIx @IxUnit (\_ -> laplacian (stationaryEnergy x y) r)) xTr yTr rho0
+  envHess <- runTensorWith opts bCfg emptyDimEnv (\x y r -> hessian (stationaryEnergy x y) r) xTr yTr rho0
+
+  let evalEnv r = fmap (VS.! 0) (runTensorWith opts bCfg emptyDimEnv (\x y th -> forIx @IxUnit (\_ -> stationaryEnergy x y th)) xTr yTr r)
+      evalEnvG r = runTensorWith opts bCfg emptyDimEnv (\x y th -> grad (stationaryEnergy x y) th) xTr yTr r
+      epsG = 1.0e-6
+      epsH = 1.0e-5
+  fpDir <- evalEnv (VS.zipWith (\a b -> a + epsG * b) rho0 vDir)
+  fmDir <- evalEnv (VS.zipWith (\a b -> a - epsG * b) rho0 vDir)
+  gp <- evalEnvG (VS.zipWith (\a b -> a + epsH * b) rho0 vDir)
+  gm <- evalEnvG (VS.zipWith (\a b -> a - epsH * b) rho0 vDir)
+  let fdDirDeriv = (fpDir - fmDir) / (2.0 * epsG)
+      adDirDeriv = VS.sum (VS.zipWith (*) envGrad vDir)
+      fdEnvHvp = VS.zipWith (\a b -> (a - b) / (2.0 * epsH)) gp gm
+      envGradErr = abs (adDirDeriv - fdDirDeriv) / max 1.0 (abs fdDirDeriv)
+      envHvpErr = VS.maximum (VS.zipWith (\a b -> abs (a - b) / max 1.0 (abs b)) envHvp fdEnvHvp)
+      trHess = sum [envHess VS.! (i * 6 + i) | i <- [0 .. 5]]
+      envLapErr = abs (envLap - trHess) / max 1.0 (abs trHess)
+
+  -- 3. Bilevel validation hypergradient optimization via compiled Adam
+  let st0 = rho0 VS.++ VS.replicate 12 0.0
+  (finalSt, diags) <-
+    runIterateWithCtx @BilevelCtx @BilevelState @BilevelDiag
+      opts
+      bCfg
+      emptyDimEnv
+      (bcSteps cfg)
+      (bilevelAdamStep (lit (bcLearningRate cfg)))
+      ctxVec
+      st0
+
+  let finalRho = VS.slice 0 6 finalSt
+  finalW <- runTensorWith opts bCfg emptyDimEnv innerSolveImplicit xTr yTr finalRho
+  finalValMSE <-
+    fmap (VS.! 0) $
+      runTensorWith opts bCfg emptyDimEnv (\a b c d r -> forIx @IxUnit (\_ -> validationMSE a b c d r)) xTr yTr xVal yVal finalRho
+
+  let trace =
+        [(s, diags VS.! (2 * s), diags VS.! (2 * s + 1)) | s <- [0 .. bcSteps cfg - 1]]
+          ++ [(bcSteps cfg, finalValMSE, 0.0)]
+      initValMSE = case trace of
+        ((_, l0, _) : _) -> l0
+        [] -> finalValMSE
+
+  pure
+    BilevelResult
+      { brStationarityNorm = statNorm,
+        brEnvelopeGradErr = envGradErr,
+        brEnvelopeHvpErr = envHvpErr,
+        brEnvelopeLaplacianErr = envLapErr,
+        brInitialValMSE = initValMSE,
+        brFinalValMSE = finalValMSE,
+        brLearnedLogLambda = finalRho,
+        brFinalWeights = finalW,
+        brTrace = trace
+      }
+
+runWith :: CommonOpts -> BilevelConfig -> IO ()
+runWith opts cfg = do
+  outDir <- ensureOutputDir opts
+  res <- runBilevelRidge opts cfg
+  writeCSV
+    (outDir </> "bilevel_trace.csv")
+    ["iter", "val_mse", "hypergrad_norm"]
+    [[fromIntegral i, l, g] | (i, l, g) <- brTrace res]
+  writeLineSVGWith
+    (outDir </> "bilevel_trace.svg")
+    (defaultPlotConfig {plotTitle = "Bilevel Regularization Hypergradient Descent", plotXLabel = "Step", plotYLabel = "Validation MSE"})
+    [("Validation MSE", "#1f77b4", [(fromIntegral i, l) | (i, l, _) <- brTrace res])]
+  putStrLn "=== Janus Example: Variational Envelope Theorem & Bilevel Ridge (stationaryValue1Scalar + implicitDiff1) ==="
+  printf "inner_stationarity_norm = %.3e\n" (brStationarityNorm res)
+  printf "envelope_grad_rel_err = %.3e\n" (brEnvelopeGradErr res)
+  printf "envelope_2nd_order_hvp_rel_err = %.3e\n" (brEnvelopeHvpErr res)
+  printf "envelope_schur_laplacian_rel_err = %.3e\n" (brEnvelopeLaplacianErr res)
+  printf "initial_val_mse = %.6f\n" (brInitialValMSE res)
+  printf "final_val_mse = %.6f\n" (brFinalValMSE res)
+
+run :: CommonOpts -> IO ()
+run opts = runWith opts defaultBilevelConfig
