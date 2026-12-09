@@ -64,6 +64,7 @@ import Janus.Tensor.IR
     STProgram (..),
     STStmt (..),
     ScalarBinOp (..),
+    ScalarCmpOp (CGt),
     ScalarUnOp (..),
     mkAnnotateExpr,
     mkAnnotateNode,
@@ -80,6 +81,7 @@ import Janus.Tensor.IR
     mkKernelCall,
     mkKernelPrimOut,
     mkLet,
+    mkLit,
     mkMkComplex,
     mkOrd,
     mkReadMTab,
@@ -97,6 +99,7 @@ import Janus.Tensor.IR
     mkScan,
     mkScatter,
     mkSelect,
+    mkShapeSize,
     mkUnOp,
     rawExprDigest,
     rawNodeDigest,
@@ -615,8 +618,11 @@ analyzeExpr expr = do
               let m = mergeExprInfo iix iv
               pure m {eiFreeIx = IS.delete v (eiFreeIx m)}
             NRunAccum _ _ _ (AccumProgram stms) -> analyzeAccList stms
-            NRunST {} -> pure (emptyExprInfo {eiHasRunST = True, eiSpecSafe = False})
-            NRunSTOut {} -> pure (emptyExprInfo {eiHasRunST = True, eiSpecSafe = False})
+            -- NRunST / NRunSTOut are closed, non-inlinable tensor stages: indexing
+            -- them from an expression is a pure buffer load and cannot alias or
+            -- mutate any TRef/MTab of an enclosing STProgram.
+            NRunST {} -> pure emptyExprInfo
+            NRunSTOut {} -> pure emptyExprInfo
             NScan _ _ initE xs cv xv stepE -> do
               ii <- analyzeExpr initE
               ixs <- analyzeNode xs
@@ -749,15 +755,18 @@ cseNodeMRec node = do
       res <- case node of
         n@(NInput {}) -> pure n
         NFor _ sh v body -> do
-          body1 <- cseExprScope body
           let allowSpec = case sixStaticSize sh of
                 Just n -> n > 0
                 Nothing -> False
               isScalarSh = case sh of SIxUnit -> True; _ -> False
-          body2 <-
+          -- Hoist closed loop-invariant EReduce expressions BEFORE cseExprScope
+          -- so outer ELet extraction cannot capture a scalar variable inside an
+          -- otherwise closed reduction (e.g. mean/variance diagnostics).
+          body1 <-
             if isScalarSh
-              then pure body1
-              else hoistNForClosedReduces allowSpec body1
+              then pure body
+              else hoistNForClosedReduces allowSpec body
+          body2 <- cseExprScope body1
           pure (mkFor sh v body2)
         NReindex _ m inner -> mkReindex m <$> cseNodeM inner
         NScatter _ cm si sj v dstIx valE ->
@@ -1469,42 +1478,65 @@ cseSTBlock (stm : rest) (nextId0, avail0) = do
           nonEmpty = case sixStaticSize sh of
             Just n -> n > 0
             Nothing -> False
-      -- First hoist invariant EReduce expressions directly out of the STFor body!
+      -- First hoist invariant EReduce expressions directly out of the STFor body.
+      -- For dynamic shapes (`not nonEmpty`), we still allow hoisting and wrap
+      -- non-speculation-safe hoisted statements + the loop in `STWhen (size > 0)`
+      -- so zero-length loops never speculate while non-empty loops avoid O(N^2).
       (bodyHoisted, hoistedStms1, nextId1') <-
-        hoistSTLoopReduces nonEmpty (IS.singleton v) forbRefs forbMTabs body nextId0
-      -- Then recursively CSE the loop body.
-      (bodyCSE, (nextId2', _)) <- cseSTBlock bodyHoisted (nextId1', Map.empty)
+        hoistSTLoopReduces True (IS.singleton v) forbRefs forbMTabs body nextId0
+      (hoistedProc1, (nextId1b', availAfter1)) <- cseSTBlock hoistedStms1 (nextId1', avail0)
+      let availForBody = invalidateAvail w availAfter1
+      -- Recursively CSE the loop body with loop-invariant AvailRefs in scope.
+      (bodyCSE, (nextId2', _)) <- cseSTBlock bodyHoisted (nextId1b', availForBody)
       -- Also hoist any invariant STNewRef (containing an EReduce) emitted at the
-      -- top of bodyCSE out before STFor!
+      -- top of bodyCSE out before STFor.
       let w2 = collectSTWrites bodyCSE
           forbRefs2 = IS.union (stWrittenRefs w2) (stLocalRefs w2)
           forbMTabs2 = IS.union (stWrittenMTabs w2) (stLocalMTabs w2)
       (hoistedStms2, bodyFinal) <-
-        hoistInvariantNewRefs nonEmpty (IS.singleton v) (stWrittenRefs w2) forbRefs2 forbMTabs2 bodyCSE
-      -- Process hoisted statements in the enclosing block so they get CSE'd and
-      -- registered in `avail` for subsequent statements!
-      let allHoisted = hoistedStms1 <> hoistedStms2
-      (hoistedProcessed, (nextId3', availAfterHoist)) <- cseSTBlock allHoisted (nextId2', avail0)
-      let avail' = invalidateAvail w2 availAfterHoist
-      pure (hoistedProcessed <> [STFor sh v bodyFinal], (nextId3', avail'))
+        hoistInvariantNewRefs True (IS.singleton v) (stWrittenRefs w2) forbRefs2 forbMTabs2 bodyCSE
+      (hoistedProc2, (nextId3', availAfterHoist)) <- cseSTBlock hoistedStms2 (nextId2', availAfter1)
+      let hoistedProcessed = hoistedProc1 <> hoistedProc2
+      allSpecSafe <- stmsSpecSafe hoistedProcessed
+      if nonEmpty || null hoistedProcessed || allSpecSafe
+        then do
+          let avail' = invalidateAvail w2 availAfterHoist
+          pure (hoistedProcessed <> [STFor sh v bodyFinal], (nextId3', avail'))
+        else do
+          let guardCond = mkCmp CGt (mkShapeSize sh) (mkLit (0 :: Int64))
+              avail' = invalidateAvail w2 avail0
+          pure ([STWhen guardCond (hoistedProcessed <> [STFor sh v bodyFinal])], (nextId3', avail'))
     STWhile c body -> do
       let w = collectSTWrites body
           forbRefs = IS.union (stWrittenRefs w) (stLocalRefs w)
           forbMTabs = IS.union (stWrittenMTabs w) (stLocalMTabs w)
-      -- Hoist speculation-safe invariant EReduce expressions out of STWhile!
+      -- Hoist invariant EReduce expressions out of STWhile. If any hoisted
+      -- expression is not speculation-safe, guard `hoisted <> [STWhile ...]`
+      -- with `STWhen c'` so 0-trip while loops never speculate.
       (bodyHoisted, hoistedStms1, nextId1') <-
-        hoistSTLoopReduces False IS.empty forbRefs forbMTabs body nextId0
+        hoistSTLoopReduces True IS.empty forbRefs forbMTabs body nextId0
+      -- `c'` is evaluated before any hoisted statements (both as the optional
+      -- `STWhen c'` guard and as the `STWhile` condition), so substitute using
+      -- `avail0` only.
       c' <- cseExprScope (substAvailInExpr avail0 c)
-      (bodyCSE, (nextId2', _)) <- cseSTBlock bodyHoisted (nextId1', Map.empty)
+      (hoistedProc1, (nextId1b', availAfter1)) <- cseSTBlock hoistedStms1 (nextId1', avail0)
+      let availForBody = invalidateAvail w availAfter1
+      (bodyCSE, (nextId2', _)) <- cseSTBlock bodyHoisted (nextId1b', availForBody)
       let w2 = collectSTWrites bodyCSE
           forbRefs2 = IS.union (stWrittenRefs w2) (stLocalRefs w2)
           forbMTabs2 = IS.union (stWrittenMTabs w2) (stLocalMTabs w2)
       (hoistedStms2, bodyFinal) <-
-        hoistInvariantNewRefs False IS.empty (stWrittenRefs w2) forbRefs2 forbMTabs2 bodyCSE
-      let allHoisted = hoistedStms1 <> hoistedStms2
-      (hoistedProcessed, (nextId3', availAfterHoist)) <- cseSTBlock allHoisted (nextId2', avail0)
-      let avail' = invalidateAvail w2 availAfterHoist
-      pure (hoistedProcessed <> [STWhile c' bodyFinal], (nextId3', avail'))
+        hoistInvariantNewRefs True IS.empty (stWrittenRefs w2) forbRefs2 forbMTabs2 bodyCSE
+      (hoistedProc2, (nextId3', availAfterHoist)) <- cseSTBlock hoistedStms2 (nextId2', availAfter1)
+      let hoistedProcessed = hoistedProc1 <> hoistedProc2
+      allSpecSafe <- stmsSpecSafe hoistedProcessed
+      if null hoistedProcessed || allSpecSafe
+        then do
+          let avail' = invalidateAvail w2 availAfterHoist
+          pure (hoistedProcessed <> [STWhile c' bodyFinal], (nextId3', avail'))
+        else do
+          let avail' = invalidateAvail w2 avail0
+          pure ([STWhen c' (hoistedProcessed <> [STWhile c' bodyFinal])], (nextId3', avail'))
     STParFor sh v body -> do
       let w = collectSTWrites body
       (bodyCSE, (nextId1', _)) <- cseSTBlock body (nextId0, Map.empty)
@@ -1609,6 +1641,15 @@ substAvailInIx avail
       RIxFromOrd s e -> RIxFromOrd s (substAvailInExpr avail e)
       other -> other
 
+-- | Return 'True' iff every hoisted statement is an 'STNewRef' whose RHS is
+-- speculation-safe (can be evaluated even if a loop executes 0 iterations).
+stmsSpecSafe :: [STStmt] -> CSEM Bool
+stmsSpecSafe [] = pure True
+stmsSpecSafe (STNewRef _ e : ss) = do
+  info <- getExprInfo e
+  if eiSpecSafe info then stmsSpecSafe ss else pure False
+stmsSpecSafe (_ : _) = pure False
+
 -- | Hoist loop-invariant 'STNewRef' statements (containing an 'EReduce') from
 -- the top-level of a loop body to before the loop.
 hoistInvariantNewRefs ::
@@ -1654,44 +1695,42 @@ hoistSTLoopReduces ::
   Int ->
   CSEM ([STStmt], [STStmt], Int)
 hoistSTLoopReduces allowSpeculate initForbIx forbRefs forbMTabs stms startId = do
-  (stms', (nextId', _, _, revHoisted)) <- goStmts initForbIx stms (startId, Map.empty, Map.empty, [])
+  (stms', (nextId', _, _, revHoisted)) <- goStmts allowSpeculate initForbIx stms (startId, Map.empty, Map.empty, [])
   pure (stms', reverse revHoisted, nextId')
   where
-    goStmts _ [] st = pure ([], st)
-    goStmts forbIx (s : ss) st = do
-      (s', st1) <- goStmt forbIx s st
-      (ss', st2) <- goStmts forbIx ss st1
+    goStmts _ _ [] st = pure ([], st)
+    goStmts curSpec forbIx (s : ss) st = do
+      (s', st1) <- goStmt curSpec forbIx s st
+      (ss', st2) <- goStmts curSpec forbIx ss st1
       pure (s' : ss', st2)
 
-    goStmt forbIx stm st = case stm of
+    goStmt curSpec forbIx stm st = case stm of
       STNewRef rid e -> do
-        (e', st1) <- goExpr forbIx IS.empty e st
+        (e', st1) <- goExpr curSpec forbIx IS.empty e st
         pure (STNewRef rid e', st1)
       STWriteRef rid e -> do
-        (e', st1) <- goExpr forbIx IS.empty e st
+        (e', st1) <- goExpr curSpec forbIx IS.empty e st
         pure (STWriteRef rid e', st1)
       STNewMTab {} -> pure (stm, st)
       STWriteMTab tid sh ix e -> do
-        (ix', st1) <- goIx forbIx IS.empty ix st
-        (e', st2) <- goExpr forbIx IS.empty e st1
+        (ix', st1) <- goIx curSpec forbIx IS.empty ix st
+        (e', st2) <- goExpr curSpec forbIx IS.empty e st1
         pure (STWriteMTab tid sh ix' e', st2)
       -- Do not hoist out of conditional STWhen body (cond itself is unconditional).
       STWhen c b -> do
-        (c', st1) <- goExpr forbIx IS.empty c st
+        (c', st1) <- goExpr curSpec forbIx IS.empty c st
         pure (STWhen c' b, st1)
-      -- Nested STFor: descend when statically non-empty or speculation-safe.
+      -- Nested STFor: always safe to descend with narrowed speculation flag
+      -- (`curSpec && innerNonEmpty`), since `goExpr` enforces `eiSpecSafe` when False.
       STFor sh v b -> do
         let innerNonEmpty = case sixStaticSize sh of
               Just n -> n > 0
               Nothing -> False
-        if innerNonEmpty || allowSpeculate
-          then do
-            (b', st1) <- goStmts (IS.insert v forbIx) b st
-            pure (STFor sh v b', st1)
-          else pure (stm, st)
+        (b', st1) <- goStmts (curSpec && innerNonEmpty) (IS.insert v forbIx) b st
+        pure (STFor sh v b', st1)
       -- Nested STWhile: condition is unconditional; body may execute 0 times.
       STWhile c b -> do
-        (c', st1) <- goExpr forbIx IS.empty c st
+        (c', st1) <- goExpr curSpec forbIx IS.empty c st
         pure (STWhile c' b, st1)
       STParFor {} -> pure (stm, st)
       STReduce {} -> pure (stm, st)
@@ -1699,12 +1738,13 @@ hoistSTLoopReduces allowSpeculate initForbIx forbRefs forbMTabs stms startId = d
 
     goExpr ::
       forall b.
+      Bool ->
       IS.IntSet ->
       IS.IntSet ->
       RawExpr b ->
       (Int, Map.Map (Digest, IS.IntSet, IS.IntSet) CSEExprBox, Map.Map Digest CSEExprBox, [STStmt]) ->
       CSEM (RawExpr b, (Int, Map.Map (Digest, IS.IntSet, IS.IntSet) CSEExprBox, Map.Map Digest CSEExprBox, [STStmt]))
-    goExpr forbIx forbSc expr st@(nextId, memoMap, hoistedMap, revStms) = withExprScalar expr $ do
+    goExpr curSpec forbIx forbSc expr st@(nextId, memoMap, hoistedMap, revStms) = withExprScalar expr $ do
       let dig = rawExprDigest expr
           mKey = (dig, forbIx, forbSc)
       case Map.lookup mKey memoMap of
@@ -1718,7 +1758,7 @@ hoistSTLoopReduces allowSpeculate initForbIx forbRefs forbMTabs stms startId = d
                   && IS.disjoint (eiReadRefs info) forbRefs
                   && IS.disjoint (eiReadMTabs info) forbMTabs
                   && not (eiHasRunST info)
-                  && (allowSpeculate || eiSpecSafe info)
+                  && (curSpec || eiSpecSafe info)
           if isWorthHoisting expr && invariant
             then case Map.lookup dig hoistedMap of
               Just (CSEExprBox (refE :: RawExpr c))
@@ -1736,115 +1776,117 @@ hoistSTLoopReduces allowSpeculate initForbIx forbRefs forbMTabs stms startId = d
             else do
               (res, (nextId1, memo1, hoist1, rev1)) <- case expr of
                 EReduce _ mon sh v body -> do
-                  (body', st') <- goExpr (IS.insert v forbIx) forbSc body st
+                  (body', st') <- goExpr curSpec (IS.insert v forbIx) forbSc body st
                   pure (mkReduce mon sh v body', st')
                 -- Never hoist out of EIf branches or EGuardedAffine body!
                 EIf _ c t f -> do
-                  (c', st1) <- goExpr forbIx forbSc c st
+                  (c', st1) <- goExpr curSpec forbIx forbSc c st
                   pure (mkIf c' t f, st1)
                 EGuardedAffine _ aff ix dv body -> do
-                  (ix', st1) <- goIx forbIx forbSc ix st
+                  (ix', st1) <- goIx curSpec forbIx forbSc ix st
                   pure (mkGuardedAffine aff ix' dv body, st1)
                 ELet _ v rhs body -> do
-                  (rhs', st1) <- goExpr forbIx forbSc rhs st
-                  (body', st2) <- goExpr forbIx (IS.insert v forbSc) body st1
+                  (rhs', st1) <- goExpr curSpec forbIx forbSc rhs st
+                  (body', st2) <- goExpr curSpec forbIx (IS.insert v forbSc) body st1
                   pure (mkLet v rhs' body', st2)
                 EOrd _ ix -> do
-                  (ix', st1) <- goIx forbIx forbSc ix st
+                  (ix', st1) <- goIx curSpec forbIx forbSc ix st
                   pure (mkOrd ix', st1)
                 EUnOp _ op x -> do
-                  (x', st1) <- goExpr forbIx forbSc x st
+                  (x', st1) <- goExpr curSpec forbIx forbSc x st
                   pure (mkUnOp op x', st1)
                 EBinOp _ op x y -> do
-                  (x', st1) <- goExpr forbIx forbSc x st
-                  (y', st2) <- goExpr forbIx forbSc y st1
+                  (x', st1) <- goExpr curSpec forbIx forbSc x st
+                  (y', st2) <- goExpr curSpec forbIx forbSc y st1
                   pure (mkBinOp op x' y', st2)
                 ECmp _ op x y -> do
-                  (x', st1) <- goExpr forbIx forbSc x st
-                  (y', st2) <- goExpr forbIx forbSc y st1
+                  (x', st1) <- goExpr curSpec forbIx forbSc x st
+                  (y', st2) <- goExpr curSpec forbIx forbSc y st1
                   pure (mkCmp op x' y', st2)
                 ESelect _ c t f -> do
-                  (c', st1) <- goExpr forbIx forbSc c st
-                  (t', st2) <- goExpr forbIx forbSc t st1
-                  (f', st3) <- goExpr forbIx forbSc f st2
+                  (c', st1) <- goExpr curSpec forbIx forbSc c st
+                  (t', st2) <- goExpr curSpec forbIx forbSc t st1
+                  (f', st3) <- goExpr curSpec forbIx forbSc f st2
                   pure (mkSelect c' t' f', st3)
                 ECast _ x -> do
-                  (x', st1) <- goExpr forbIx forbSc x st
+                  (x', st1) <- goExpr curSpec forbIx forbSc x st
                   pure (mkCast x', st1)
                 ERealPart _ x -> do
-                  (x', st1) <- goExpr forbIx forbSc x st
+                  (x', st1) <- goExpr curSpec forbIx forbSc x st
                   pure (mkRealPart x', st1)
                 EImagPart _ x -> do
-                  (x', st1) <- goExpr forbIx forbSc x st
+                  (x', st1) <- goExpr curSpec forbIx forbSc x st
                   pure (mkImagPart x', st1)
                 EMkComplex _ r i -> do
-                  (r', st1) <- goExpr forbIx forbSc r st
-                  (i', st2) <- goExpr forbIx forbSc i st1
+                  (r', st1) <- goExpr curSpec forbIx forbSc r st
+                  (i', st2) <- goExpr curSpec forbIx forbSc i st1
                   pure (mkMkComplex r' i', st2)
                 EIndex _ n ix -> do
-                  (ix', st1) <- goIx forbIx forbSc ix st
+                  (ix', st1) <- goIx curSpec forbIx forbSc ix st
                   pure (mkIndex n ix', st1)
                 EScalarPrim _ spec args -> do
-                  (args', st1) <- goH forbIx forbSc args st
+                  (args', st1) <- goH curSpec forbIx forbSc args st
                   pure (mkScalarPrim spec args', st1)
                 EAnnotate _ attrs x -> do
-                  (x', st1) <- goExpr forbIx forbSc x st
+                  (x', st1) <- goExpr curSpec forbIx forbSc x st
                   pure (mkAnnotateExpr attrs x', st1)
                 EReadMTab _ tid sh ix -> do
-                  (ix', st1) <- goIx forbIx forbSc ix st
+                  (ix', st1) <- goIx curSpec forbIx forbSc ix st
                   pure (mkReadMTab tid sh ix', st1)
                 _ -> pure (expr, st)
               withExprScalar res $
                 pure (res, (nextId1, Map.insert mKey (CSEExprBox res) memo1, hoist1, rev1))
 
     goIx ::
+      Bool ->
       IS.IntSet ->
       IS.IntSet ->
       IxExpr k ->
       (Int, Map.Map (Digest, IS.IntSet, IS.IntSet) CSEExprBox, Map.Map Digest CSEExprBox, [STStmt]) ->
       CSEM (IxExpr k, (Int, Map.Map (Digest, IS.IntSet, IS.IntSet) CSEExprBox, Map.Map Digest CSEExprBox, [STStmt]))
-    goIx forbIx forbSc ix st = case ix of
+    goIx curSpec forbIx forbSc ix st = case ix of
       RIxPair a b -> do
-        (a', st1) <- goIx forbIx forbSc a st
-        (b', st2) <- goIx forbIx forbSc b st1
+        (a', st1) <- goIx curSpec forbIx forbSc a st
+        (b', st2) <- goIx curSpec forbIx forbSc b st1
         pure (RIxPair a' b', st2)
       RIxFst p -> do
-        (p', st1) <- goIx forbIx forbSc p st
+        (p', st1) <- goIx curSpec forbIx forbSc p st
         pure (RIxFst p', st1)
       RIxSnd p -> do
-        (p', st1) <- goIx forbIx forbSc p st
+        (p', st1) <- goIx curSpec forbIx forbSc p st
         pure (RIxSnd p', st1)
       RIxInL sb a -> do
-        (a', st1) <- goIx forbIx forbSc a st
+        (a', st1) <- goIx curSpec forbIx forbSc a st
         pure (RIxInL sb a', st1)
       RIxInR sa b -> do
-        (b', st1) <- goIx forbIx forbSc b st
+        (b', st1) <- goIx curSpec forbIx forbSc b st
         pure (RIxInR sa b', st1)
       RIxTag p a -> do
-        (a', st1) <- goIx forbIx forbSc a st
+        (a', st1) <- goIx curSpec forbIx forbSc a st
         pure (RIxTag p a', st1)
       RIxUntag a -> do
-        (a', st1) <- goIx forbIx forbSc a st
+        (a', st1) <- goIx curSpec forbIx forbSc a st
         pure (RIxUntag a', st1)
       RIxApplyIso iso a -> do
-        (a', st1) <- goIx forbIx forbSc a st
+        (a', st1) <- goIx curSpec forbIx forbSc a st
         pure (RIxApplyIso iso a', st1)
       RIxApplyPrism pr a -> do
-        (a', st1) <- goIx forbIx forbSc a st
+        (a', st1) <- goIx curSpec forbIx forbSc a st
         pure (RIxApplyPrism pr a', st1)
       RIxFromOrd s e -> do
-        (e', st1) <- goExpr forbIx forbSc e st
+        (e', st1) <- goExpr curSpec forbIx forbSc e st
         pure (RIxFromOrd s e', st1)
       other -> pure (other, st)
 
     goH ::
+      Bool ->
       IS.IntSet ->
       IS.IntSet ->
       HExprArgs ts ->
       (Int, Map.Map (Digest, IS.IntSet, IS.IntSet) CSEExprBox, Map.Map Digest CSEExprBox, [STStmt]) ->
       CSEM (HExprArgs ts, (Int, Map.Map (Digest, IS.IntSet, IS.IntSet) CSEExprBox, Map.Map Digest CSEExprBox, [STStmt]))
-    goH _ _ HANil st = pure (HANil, st)
-    goH forbIx forbSc (HACons e rest) st = do
-      (e', st1) <- goExpr forbIx forbSc e st
-      (rest', st2) <- goH forbIx forbSc rest st1
+    goH _ _ _ HANil st = pure (HANil, st)
+    goH curSpec forbIx forbSc (HACons e rest) st = do
+      (e', st1) <- goExpr curSpec forbIx forbSc e st
+      (rest', st2) <- goH curSpec forbIx forbSc rest st1
       pure (HACons e' rest', st2)

@@ -117,7 +117,7 @@ import Janus.Tensor.Contract.Hypergraph
     Hypergraph (..),
     fromContractSpec,
   )
-import Janus.Tensor.IR (ContractSpec, HExprArgs (..), IxExpr (..), RawExpr (..))
+import Janus.Tensor.IR (ContractSpec, HExprArgs (..), IxExpr (..), RawExpr (..), STProgram (..), STStmt (..))
 import Janus.Tensor.Index (DimEnv, IxIso (..), SIx (..), sixEvalSize)
 
 --------------------------------------------------------------------------------
@@ -339,7 +339,11 @@ solvePhase3CPUContractionTopK ::
   ContractionDims ->
   [(Double, CPUMicroSchedule)]
 solvePhase3CPUContractionTopK cfg cpu maxK cd =
-  let res = solveTopKLoop (p3SolverConfig cfg) maxK build decode
+  let -- Contraction MILPs have ~25 binaries and solve in ~1 ms; solve with exact
+      -- 0% MIP gap so tie-breaker terms (e.g. choosing KC = K for single-pass
+      -- epilogue GEMMs instead of splitting K=12 into 8+4) are never lost to gap slack.
+      exactCfg = (p3SolverConfig cfg) {scMipRelGap = 0.0}
+      res = solveTopKLoop exactCfg maxK build decode
    in if null res then [(0.0, fallbackCPUContractionSchedule cpu cd)] else res
   where
     bDim = max 1 (cdBatch cd)
@@ -520,21 +524,29 @@ solvePhase3CPUContractionTopK cfg cpu maxK cd =
         )
         0.0
 
-      -- T_DRAM + Packing + Traversal Locality
+      -- T_DRAM + Packing + Traversal Locality + Epilogue K-Split Staging
       tDram <- addContVar 0.0 1.0e18 0.0
       let dramScale = timeScale / bwDram
-          -- Packing saves TLB/conflict misses when N/NR or M/MR reuse is high,
-          -- and eliminates redundant prologue evaluations (O(MK+KN) vs O(MNK)).
+          -- Packing saves TLB/conflict misses when operand exceeds L1/4 and
+          -- reuse (N/NR or M/MR) is high, or eliminates O(MNK) prologue re-evals.
           packBenefitA =
             if cdHasPrologue cd
               then 4.0 * dramScale * aBytes
-              else if nDim >= 64 then 0.35 * dramScale * aBytes else 0.0
+              else if nDim >= 64 && mDim * kDim * eb > l1Cap `div` 4 then 0.35 * dramScale * aBytes else 0.0
           packCostA = dramScale * 0.25 * aBytes
           packBenefitB =
             if cdHasPrologue cd
               then 4.0 * dramScale * bBytes
-              else if mDim >= 64 then 0.35 * dramScale * bBytes else 0.0
+              else if mDim >= 64 && kDim * nDim * eb > l1Cap `div` 4 then 0.35 * dramScale * bBytes else 0.0
           packCostB = dramScale * 0.25 * bBytes
+          -- When a contraction has a fused epilogue and KC < K (nKcTiles > 1),
+          -- BLIS must stage partial sums into a temporary cStage buffer (2x C
+          -- traffic + extra panel allocation) and emit dual beta=0/beta=1 paths.
+          kcSplitCost kc =
+            let nK = ceilDiv kDim kc
+                epiStage = if cdHasEpilogue cd && nK > 1 then 2.5 * dramScale * cBytes else 0.0
+                kLoopOh = if nK > 1 then 0.06 * dramScale * (aBytes + bBytes) * fromIntegral (nK - 1) else 0.0
+             in epiStage + kLoopOh
           travDelta tr =
             let large2D = mDim >= 128 && nDim >= 128
              in case tr of
@@ -546,7 +558,7 @@ solvePhase3CPUContractionTopK cfg cpu maxK cd =
         ( (tDram, -1.0)
             : [(v, dramScale * aBytes * fromIntegral (ceilDiv nDim nc)) | (nc, v) <- ncVars]
             <> [(v, dramScale * bBytes * fromIntegral (ceilDiv mDim mc) * 0.5) | (mc, v) <- mcVars]
-            <> [(v, dramScale * (if bDim * mDim * nDim * eb > l3Cap then 2.0 * cBytes * fromIntegral (ceilDiv kDim kc) else 2.0 * cBytes)) | (kc, v) <- kcVars]
+            <> [(v, dramScale * (if bDim * mDim * nDim * eb > l3Cap then 2.0 * cBytes * fromIntegral (ceilDiv kDim kc) else 2.0 * cBytes) + kcSplitCost kc) | (kc, v) <- kcVars]
             <> [ (pA, packCostA - packBenefitA),
                  (pB, packCostB - packBenefitB)
                ]
@@ -999,15 +1011,8 @@ fallbackGPUContractionSchedule gpu cd =
         }
 
 --------------------------------------------------------------------------------
--- 5. Phase-3 CPU & GPU Elementwise / Transpose / Stencil / Reduction MILPs
+-- 5. Phase-3 CPU & GPU Elementwise / Transpose / Stencil / Reduction Evaluators
 --------------------------------------------------------------------------------
-
-data CPUElemHandles = CPUElemHandles
-  { cehTile :: ![(Int, VarId)],
-    cehUnroll :: ![(Int, VarId)],
-    cehVec :: ![(Int, VarId)],
-    cehTrav :: ![(TileTraversalOrder, VarId)]
-  }
 
 solvePhase3CPUElementwise ::
   Phase3Config ->
@@ -1026,7 +1031,7 @@ solvePhase3CPUElementwiseTopK ::
   ElementwiseProfile ->
   [(Double, CPUMicroSchedule)]
 solvePhase3CPUElementwiseTopK cfg cpu maxK ep =
-  let res = solveTopKLoop (p3SolverConfig cfg) maxK build decode
+  let res = take (max 1 maxK) (sortOn fst feasibleCands)
    in if null res then [(0.0, defaultCPUMicroSchedule rank)] else res
   where
     dims = if null (epDims ep) then [1] else epDims ep
@@ -1049,7 +1054,14 @@ solvePhase3CPUElementwiseTopK cfg cpu maxK ep =
           if epHasStencil ep && rank >= 1
             then pruneTileCands innerDim [64, 128, 256, 512]
             else [0]
-    unrollCands = if totalElems >= 16 then [1, 2, 4] else [1]
+    -- Never unroll loops containing inner loops (EReduce / STWhile / STFor) or
+    -- heavy high-FLOP bodies, as outer unrolling bloats icache & register spills.
+    heavyBody = epFlopsPerElem ep >= 64.0
+    medBody = epFlopsPerElem ep >= 24.0
+    unrollCands
+      | epHasInnerReduce ep || heavyBody || totalElems < 16 = [1]
+      | medBody = [1, 2]
+      | otherwise = [1, 2, 4]
     travCands =
       if epHasTranspose ep && rank >= 2 && totalElems >= 4096
         then [TravRowMajor, TravMortonZ]
@@ -1059,92 +1071,75 @@ solvePhase3CPUElementwiseTopK cfg cpu maxK ep =
     lastDim [x] = max 1 x
     lastDim (_ : xs) = lastDim xs
 
-    build :: MILPBuilder (CPUElemHandles, [VarId])
-    build = do
-      tileVars <- addOneHot (max 0 (length tileCands - 2)) tileCands
-      unrollVars <- addOneHot (max 0 (length unrollCands - 1)) unrollCands
-      vecVars <- addOneHot (length vecCands - 1) vecCands
-      travVars <- addOneHot 0 travCands
+    -- L1d capacity constraint for 2D transpose tiles: 2 * T * T * eb <= 0.75 * L1
+    l1TileBudget =
+      if epHasTranspose ep && rank >= 2 && any (> 0) tileCands
+        then
+          let minNeed = fromIntegral (2 * minimum (filter (> 0) tileCands) ^ (2 :: Int) * eb) :: Double
+           in max minNeed (0.75 * fromIntegral l1Cap)
+        else 1.0e18
+    tileFeasible t =
+      not (epHasTranspose ep && rank >= 2 && any (> 0) tileCands)
+        || fromIntegral (2 * t * t * eb) <= l1TileBudget + 1.0e-6
 
-      -- L1d capacity constraint for 2D transpose tiles: 2 * T * T * eb <= 0.75 * L1
-      when (epHasTranspose ep && rank >= 2 && any (> 0) tileCands) $ do
-        let minNeed = fromIntegral (2 * minimum (filter (> 0) tileCands) ^ (2 :: Int) * eb) :: Double
-            budget = max minNeed (0.75 * fromIntegral l1Cap)
-        addRowLe [(v, fromIntegral (2 * t * t * eb)) | (t, v) <- tileVars] budget
+    bwDram = max 1.0e9 (cpuDramBandwidth cpu)
+    peakFlops = max 1.0e9 (if eb <= 4 then cpuPeakFlopsFloat cpu else cpuPeakFlopsDouble cpu)
+    baseMemNs = 1.0e9 * fromIntegral (totalElems * eb * max 1 (epNumLoads ep + epNumStores ep)) / bwDram
+    baseCompNs = 1.0e9 * (fromIntegral totalElems * max 1.0 (epFlopsPerElem ep)) / peakFlops
+    tileCost t
+      | t <= 0 = 0.0
+      | epHasTranspose ep =
+          let lineElems = max 1 (clLineBytes (cpuL1d cpu) `div` eb)
+              lineEff = min 1.0 (fromIntegral t / fromIntegral lineElems)
+           in baseMemNs * (1.0 / max 0.1 lineEff - 1.0)
+      | otherwise =
+          baseMemNs * (2.0 / fromIntegral (max 1 t))
+    vecCost vw =
+      baseCompNs * (fromIntegral maxSimd / fromIntegral (max 1 vw))
+    unrollCost u =
+      (baseCompNs + 0.1 * baseMemNs) * (if u == 1 then 0.08 else if u == 2 then 0.03 else 0.0)
+    travCost tr = case tr of
+      TravMortonZ -> 0.0
+      _ -> 0.02 * baseMemNs
 
-      -- Objective: estimated execution time (ns)
-      tObj <- addContVar 0.0 1.0e18 1.0
-      let bwDram = max 1.0e9 (cpuDramBandwidth cpu)
-          peakFlops = max 1.0e9 (if eb <= 4 then cpuPeakFlopsFloat cpu else cpuPeakFlopsDouble cpu)
-          baseMemNs = 1.0e9 * fromIntegral (totalElems * eb * max 1 (epNumLoads ep + epNumStores ep)) / bwDram
-          baseCompNs = 1.0e9 * (fromIntegral totalElems * max 1.0 (epFlopsPerElem ep)) / peakFlops
-          tileCost t
-            | t <= 0 = 0.0
-            | epHasTranspose ep =
-                -- Larger L1-fitting transpose tile amortizes cache-line writes (lineBytes / eb)
-                let lineElems = max 1 (clLineBytes (cpuL1d cpu) `div` eb)
-                    lineEff = min 1.0 (fromIntegral t / fromIntegral lineElems)
-                 in baseMemNs * (1.0 / max 0.1 lineEff - 1.0)
-            | otherwise =
-                -- Stencil tile halo overhead: 2 / t
-                baseMemNs * (2.0 / fromIntegral (max 1 t))
-          vecCost vw =
-            baseCompNs * (fromIntegral maxSimd / fromIntegral (max 1 vw))
-          unrollCost u =
-            (baseCompNs + 0.1 * baseMemNs) * (if u == 1 then 0.08 else if u == 2 then 0.03 else 0.0)
-          travCost tr = case tr of
-            TravMortonZ -> 0.0
-            _ -> 0.02 * baseMemNs
-      addRowEq
-        ( (tObj, -1.0)
-            : [(v, tileCost t) | (t, v) <- tileVars]
-            <> [(v, vecCost vw) | (vw, v) <- vecVars]
-            <> [(v, unrollCost u) | (u, v) <- unrollVars]
-            <> [(v, travCost tr) | (tr, v) <- travVars]
-        )
-        (negate baseMemNs)
+    nCores = max 1 (cpuNumCores cpu)
+    minChunkElems =
+      if epHasInnerReduce ep || epFlopsPerElem ep >= 100.0
+        then 32
+        else max 1 (4096 `div` eb)
+    grain =
+      if epHasInnerReduce ep || epFlopsPerElem ep >= 100.0
+        then max minChunkElems (ceilDiv totalElems (max 1 (16 * nCores)))
+        else max minChunkElems (ceilDiv totalElems (max 1 (4 * nCores)))
 
-      let binVars =
-            concat
-              [ [v | length tileVars > 1, (_, v) <- tileVars],
-                [v | length unrollVars > 1, (_, v) <- unrollVars],
-                [v | length vecVars > 1, (_, v) <- vecVars],
-                [v | length travVars > 1, (_, v) <- travVars]
-              ]
+    mkSched t u vw tr =
+      CPUMicroSchedule
+        { cmsLoopOrder = [0 .. rank - 1],
+          cmsTileTraversal = tr,
+          cmsTileL3 = [],
+          cmsTileL2 = [],
+          cmsTileL1 = if t > 0 then [t, t] else [],
+          cmsRegTile = [],
+          cmsVecAxis = if vw > 1 then Just (rank - 1) else Nothing,
+          cmsVecWidth = vw,
+          cmsUnroll = [(rank - 1, u) | u > 1],
+          cmsPackOperands = (False, False),
+          cmsPrefetchDist = if totalElems * eb > clSizeBytes (cpuL2 cpu) then 4 else 0,
+          cmsParallelAxes = [0],
+          cmsGrainSize = grain
+        }
 
-      pure (CPUElemHandles tileVars unrollVars vecVars travVars, binVars)
-
-    decode :: CPUElemHandles -> MILPSolution -> CPUMicroSchedule
-    decode h sol =
-      let t = pickOneHot sol (cehTile h)
-          u = pickOneHot sol (cehUnroll h)
-          vw = pickOneHot sol (cehVec h)
-          tr = pickOneHot sol (cehTrav h)
-          nCores = max 1 (cpuNumCores cpu)
-          minChunkElems = max 1 (4096 `div` eb)
-          grain = max minChunkElems (ceilDiv totalElems (max 1 (4 * nCores)))
-       in CPUMicroSchedule
-            { cmsLoopOrder = [0 .. rank - 1],
-              cmsTileTraversal = tr,
-              cmsTileL3 = [],
-              cmsTileL2 = [],
-              cmsTileL1 = if t > 0 then [t, t] else [],
-              cmsRegTile = [],
-              cmsVecAxis = if vw > 1 then Just (rank - 1) else Nothing,
-              cmsVecWidth = vw,
-              cmsUnroll = [(rank - 1, u) | u > 1],
-              cmsPackOperands = (False, False),
-              cmsPrefetchDist = if totalElems * eb > clSizeBytes (cpuL2 cpu) then 4 else 0,
-              cmsParallelAxes = [0],
-              cmsGrainSize = grain
-            }
-
-data GPUElemHandles = GPUElemHandles
-  { gehBlock :: ![(Int, VarId)],
-    gehVecW :: ![(Int, VarId)],
-    gehTile :: ![(Int, VarId)],
-    gehTrav :: ![(TileTraversalOrder, VarId)]
-  }
+    -- Exact enumeration over the tiny (<= 48-element) discrete elementwise
+    -- schedule space: mathematically identical global optimum to the MILP with
+    -- zero C++ HiGHS solver setup overhead across large multi-cluster DAGs.
+    feasibleCands =
+      [ (baseMemNs + tileCost t + vecCost vw + unrollCost u + travCost tr, mkSched t u vw tr)
+        | t <- tileCands,
+          tileFeasible t,
+          u <- unrollCands,
+          vw <- vecCands,
+          tr <- travCands
+      ]
 
 solvePhase3GPUElementwise ::
   Phase3Config ->
@@ -1162,8 +1157,8 @@ solvePhase3GPUElementwiseTopK ::
   Int ->
   ElementwiseProfile ->
   [(Double, GPUMicroSchedule)]
-solvePhase3GPUElementwiseTopK cfg gpu maxK ep =
-  let res = solveTopKLoop (p3SolverConfig cfg) maxK build decode
+solvePhase3GPUElementwiseTopK _cfg gpu maxK ep =
+  let res = take (max 1 maxK) (sortOn fst feasibleCands)
    in if null res then [(0.0, defaultGPUMicroSchedule)] else res
   where
     dims = if null (epDims ep) then [1] else epDims ep
@@ -1187,63 +1182,27 @@ solvePhase3GPUElementwiseTopK cfg gpu maxK ep =
     tileCands = if isTransp then [16, 32] else [0]
     travCands = if isTransp && totalElems >= 16384 then [TravRowMajor, TravMortonZ] else [TravRowMajor]
 
-    build :: MILPBuilder (GPUElemHandles, [VarId])
-    build = do
-      blkVars <- addOneHot (min 2 (length blkCands - 1)) blkCands
-      vecVars <- addOneHot (length vecCands - 1) vecCands
-      tileVars <- addOneHot (length tileCands - 1) tileCands
-      travVars <- addOneHot 0 travCands
+    tileFeasible t =
+      not isTransp || t * (t + 1) * eb <= gpuSmemPerBlockBytes gpu
 
-      -- Shared memory check for 2D transpose tiles: T * (T + 1) * eb <= gpuSmemPerBlockBytes
-      when isTransp $
-        addRowLe
-          [(v, fromIntegral (t * (t + 1) * eb)) | (t, v) <- tileVars]
-          (fromIntegral (gpuSmemPerBlockBytes gpu))
+    bwHbm = max 1.0e9 (gpuHbmBandwidth gpu)
+    baseNs = 1.0e9 * fromIntegral (totalElems * eb * max 1 (epNumLoads ep + epNumStores ep)) / bwHbm
+    blkCost b =
+      let nBlks = ceilDiv totalElems (if isTransp then b * b else b)
+          smFill = min 1.0 (fromIntegral nBlks / fromIntegral (max 1 (gpuNumSMs gpu)))
+          occPen = if b == 256 || b == 32 then 0.0 else 0.05
+       in baseNs * (1.0 / max 0.25 smFill - 1.0 + occPen)
+    vecCost vw = baseNs * (0.12 / fromIntegral (max 1 vw))
+    tileCost t =
+      if isTransp
+        then baseNs * (if t >= 32 then 0.0 else 0.15)
+        else 0.0
+    travCost tr = case tr of
+      TravMortonZ -> 0.0
+      _ -> 0.02 * baseNs
 
-      tObj <- addContVar 0.0 1.0e18 1.0
-      let bwHbm = max 1.0e9 (gpuHbmBandwidth gpu)
-          baseNs = 1.0e9 * fromIntegral (totalElems * eb * max 1 (epNumLoads ep + epNumStores ep)) / bwHbm
-          blkCost b =
-            let nBlks = ceilDiv totalElems (if isTransp then b * b else b)
-                smFill = min 1.0 (fromIntegral nBlks / fromIntegral (max 1 (gpuNumSMs gpu)))
-                occPen = if b == 256 || b == 32 then 0.0 else 0.05
-             in baseNs * (1.0 / max 0.25 smFill - 1.0 + occPen)
-          vecCost vw =
-            -- 128-bit coalesced vector loads improve memory-instruction issue efficiency
-            baseNs * (0.12 / fromIntegral (max 1 vw))
-          tileCost t =
-            if isTransp
-              then baseNs * (if t >= 32 then 0.0 else 0.15)
-              else 0.0
-          travCost tr = case tr of
-            TravMortonZ -> 0.0
-            _ -> 0.02 * baseNs
-      addRowEq
-        ( (tObj, -1.0)
-            : [(v, blkCost b) | (b, v) <- blkVars]
-            <> [(v, vecCost vw) | (vw, v) <- vecVars]
-            <> [(v, tileCost t) | (t, v) <- tileVars]
-            <> [(v, travCost tr) | (tr, v) <- travVars]
-        )
-        (negate baseNs)
-
-      let binVars =
-            concat
-              [ [v | length blkVars > 1, (_, v) <- blkVars],
-                [v | length vecVars > 1, (_, v) <- vecVars],
-                [v | length tileVars > 1, (_, v) <- tileVars],
-                [v | length travVars > 1, (_, v) <- travVars]
-              ]
-
-      pure (GPUElemHandles blkVars vecVars tileVars travVars, binVars)
-
-    decode :: GPUElemHandles -> MILPSolution -> GPUMicroSchedule
-    decode h sol =
-      let b = pickOneHot sol (gehBlock h)
-          vw = pickOneHot sol (gehVecW h)
-          t = pickOneHot sol (gehTile h)
-          tr = pickOneHot sol (gehTrav h)
-          blkDims = if isTransp then (t, min 8 t, 1) else (b, 1, 1)
+    mkSched b vw t tr =
+      let blkDims = if isTransp then (t, min 8 t, 1) else (b, 1, 1)
           threads = let (x, y, z) = blkDims in max 1 (x * y * z)
           minBlks = max 1 (min (gpuMaxBlocksPerSM gpu) (gpuMaxThreadsPerSM gpu `div` threads))
        in GPUMicroSchedule
@@ -1259,9 +1218,18 @@ solvePhase3GPUElementwiseTopK cfg gpu maxK ep =
               gmsUseCpAsync = False,
               gmsUseWMMA = Nothing,
               gmsVecLoadWidth = vw,
-              gmsUnrollK = if totalElems >= 64 then 4 else 1,
+              gmsUnrollK = if not (epHasInnerReduce ep) && totalElems >= 64 then 4 else 1,
               gmsMinBlocksPerSM = minBlks
             }
+
+    feasibleCands =
+      [ (baseNs + blkCost b + vecCost vw + tileCost t + travCost tr, mkSched b vw t tr)
+        | b <- blkCands,
+          vw <- vecCands,
+          t <- tileCands,
+          tileFeasible t,
+          tr <- travCands
+      ]
 
 --------------------------------------------------------------------------------
 -- 6. Cluster Feature Extraction & Top-Level Phase-3 Entry Points
@@ -1432,10 +1400,21 @@ scanExpr = \case
   EMkComplex _ r i -> scanExpr r <> scanExpr i
   EIndex _ _ ix -> ExprStats 1 (ixHasSwap ix) False False <> scanIx ix
   EReduce _ _ _ _ b -> ExprStats 0 False True False <> scanExpr b
+  ERunSTScalar _ (STProgram stms res) ->
+    ExprStats 0 False (any stHasLoop stms) False <> scanExpr res
   EScalarPrim _ _ args -> scanHArgs args
   EAnnotate _ _ x -> scanExpr x
   EGuardedAffine _ _ ix _ b -> ExprStats 0 False False True <> scanIx ix <> scanExpr b
   _ -> mempty
+  where
+    stHasLoop :: STStmt -> Bool
+    stHasLoop = \case
+      STFor {} -> True
+      STWhile {} -> True
+      STParFor {} -> True
+      STReduce {} -> True
+      STWhen _ b -> any stHasLoop b
+      _ -> False
 
 scanHArgs :: HExprArgs ts -> ExprStats
 scanHArgs HANil = mempty

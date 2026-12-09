@@ -27,6 +27,7 @@ module Janus.Tensor.Lower.CPU
     AssocScanMode (..),
     CompileConfig (..),
     defaultCompileConfig,
+    compileConfigCacheKey,
 
     -- * Runtime Input Maps
     SomeTensorView (..),
@@ -79,6 +80,7 @@ module Janus.Tensor.Lower.CPU
     -- * Direct In-Janus Lowering (CPU / Argobots / DejaFu / Embedded)
     PreparedNode,
     prepareNodeCPU,
+    preparedScratchBytes,
     lowerPreparedNodeCPU,
     lowerPreparedNodeCPUSIMD,
     lowerNodeCPU,
@@ -111,20 +113,22 @@ import Data.Functor.Identity (Identity (..))
 import Data.Int (Int32, Int64)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
+import qualified Data.ByteString.Base16 as B16
+import qualified Data.ByteString.Char8 as BS8
 import qualified Data.Kind as K
-import Data.List (nub)
+import Data.List (intercalate, nub)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust, isNothing)
 import Data.Proxy (Proxy (..))
 import qualified Data.Text as Text
 import Data.Type.Equality ((:~:) (..))
-import Data.Typeable (eqT)
+import Data.Typeable (eqT, typeRep)
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word32, Word64, Word8)
 import Foreign.Ptr (Ptr, castPtr)
 import Foreign.Storable (Storable (sizeOf))
 import GHC.TypeNats (KnownNat, natVal)
-import Janus.Backend.C (JanusCCSE, JanusCMCSE, PortableC, showJanusC, withJanusC)
+import Janus.Backend.C (JanusCCSE, JanusCMCSE, PortableC, showJanusC, withJanusCCachedByKey)
 import Janus.Backend.C.Build (CBuildConfig)
 import Janus.Backend.C.Hardware
   ( CPUProfile (..),
@@ -237,6 +241,7 @@ import Janus.Tensor.Compile.Schedule
 import Janus.Tensor.Contract.Hypergraph
   ( BinaryStepMeta (..),
     ContractionTree (..),
+    CostModel (..),
     Hypergraph (..),
     IndexId,
     cpuCostModel,
@@ -257,7 +262,7 @@ import Janus.Tensor.IR
     AccumStmt (..),
     ContractOperand (..),
     ContractSpec (..),
-    Digest,
+    Digest (..),
     Expr,
     HExprArgs (..),
     HNodeArgs (..),
@@ -372,6 +377,30 @@ data CompileConfig = CompileConfig
     ccEnableTiling :: !Bool,
     ccScheduleOverride :: !(Maybe ClusterSchedule)
   }
+
+compileConfigCacheKey :: CompileConfig -> String
+compileConfigCacheKey cfg =
+  let pc = ccPlanConfig cfg
+   in intercalate
+        ","
+        [ show (cmName (pcCostModel pc)),
+          show (cmMemoryWeight (pcCostModel pc)),
+          show (pcMaxMemoryBytes pc),
+          show (pcExactThreshold pc),
+          show (pcTopK pc),
+          show (pcNumGreedyRestarts pc),
+          show (ccScratchPolicy cfg),
+          show (ccParallelThreshold cfg),
+          show (ccUseParallel cfg),
+          show (ccAssocScanMode cfg),
+          show (ccFuseConfig cfg),
+          show (ccOptBackend cfg),
+          show (ccHardwareProfile cfg),
+          show (ccPrecisionPolicy cfg),
+          show (ccEnableSIMD cfg),
+          show (ccEnableTiling cfg),
+          show (ccScheduleOverride cfg)
+        ]
 
 defaultCompileConfig :: CompileConfig
 defaultCompileConfig =
@@ -3955,6 +3984,11 @@ data PreparedNode (i :: IxKind) (a :: K.Type)
   = PreparedClassic !ScheduledPlan !Int
   | PreparedILP !ClusterPlan !Int
 
+-- | Peak scratchpad size in bytes required by a 'PreparedNode'.
+preparedScratchBytes :: PreparedNode i a -> Int
+preparedScratchBytes (PreparedClassic plan _) = spScratchBytes plan
+preparedScratchBytes (PreparedILP cplan _) = cpScratchBytes cplan
+
 -- | Fuse and schedule (or ILP-plan) a 'RawNode' once for a fixed
 -- @(CompileConfig, DimEnv)@.
 prepareNodeCPU ::
@@ -4391,7 +4425,20 @@ evalTensorCWithTree buildCfg cfg mTreeOverride dEnv hostInputs tab = do
         [ (nm, SomeSIxSpec sh (Proxy @b))
           | (nm, HostInput sh (_ :: VS.Vector b)) <- inputList
         ]
-      prep = prepareNodeCPU cfg dEnv (buildNode (materialize tab))
+      rawNode = buildNode (materialize tab)
+      prep = prepareNodeCPU cfg dEnv rawNode
+      semKey =
+        intercalate
+          "|"
+          [ "evalTensorCWithTree-v1",
+            BS8.unpack (B16.encode (getDigest (rawNodeDigest rawNode))),
+            show (six @i),
+            show (typeRep (Proxy @a)),
+            show [(nm, show sh, show (typeRep pb)) | (nm, SomeSIxSpec sh pb) <- inputSpecs],
+            show (Map.toAscList dEnv),
+            show mTreeOverride,
+            compileConfigCacheKey cfg
+          ]
   withHostInputPtrs hostInputs $ \inPtrs ->
     allocaAligned @(Ptr Word8) (max 1 (length inPtrs)) $ \ptrArr -> do
       forM_ (zip [0 :: Int ..] (map snd inPtrs)) $ \(k, p) ->
@@ -4402,7 +4449,7 @@ evalTensorCWithTree buildCfg cfg mTreeOverride dEnv hostInputs tab = do
               inMap <- buildCInputMap inputSpecs pArr
               let oP = withJanusType @a @LinuxX86_64CCSE (fromVoidPtr (toVoidPtr oRaw))
               lowerPreparedNodeCPUSIMD cfg mTreeOverride dEnv inMap Nothing prep (mkTensorView (six @i) oP)
-        withJanusC @LinuxX86_64 buildCfg cKernel (\fn -> fn ptrArr (castPtr outP))
+        withJanusCCachedByKey @LinuxX86_64 semKey buildCfg cKernel (\fn -> fn ptrArr (castPtr outP))
         VS.generateM nOut (\k -> peekElemOff @IO @Identity (Identity outP) (Identity (fromIntegral k)) >>= \(Identity v) -> pure v)
 
 -- | Compile and execute a @Janus.Tensor@ program via portable C99 ('PortableC').
@@ -4422,6 +4469,18 @@ evalTensorCPortable buildCfg cfg dEnv hostInputs tab = do
         [ (nm, SomeSIxSpec sh (Proxy @b))
           | (nm, HostInput sh (_ :: VS.Vector b)) <- inputList
         ]
+      rawNode = buildNode (materialize tab)
+      semKey =
+        intercalate
+          "|"
+          [ "evalTensorCPortable-v1",
+            BS8.unpack (B16.encode (getDigest (rawNodeDigest rawNode))),
+            show (six @i),
+            show (typeRep (Proxy @a)),
+            show [(nm, show sh, show (typeRep pb)) | (nm, SomeSIxSpec sh pb) <- inputSpecs],
+            show (Map.toAscList dEnv),
+            compileConfigCacheKey cfg
+          ]
   withHostInputPtrs hostInputs $ \inPtrs ->
     allocaAligned @(Ptr Word8) (max 1 (length inPtrs)) $ \ptrArr -> do
       forM_ (zip [0 :: Int ..] (map snd inPtrs)) $ \(k, p) ->
@@ -4431,8 +4490,8 @@ evalTensorCPortable buildCfg cfg dEnv hostInputs tab = do
             cKernel pArr oRaw = do
               inMap <- buildCInputMap inputSpecs pArr
               let oP = withJanusType @a @JanusCCSE (fromVoidPtr (toVoidPtr oRaw))
-              lowerNodeCPUWithOverride cfg Nothing dEnv inMap Nothing (buildNode (materialize tab)) (mkTensorView (six @i) oP)
-        withJanusC @PortableC buildCfg cKernel (\fn -> fn ptrArr (castPtr outP))
+              lowerNodeCPUWithOverride cfg Nothing dEnv inMap Nothing rawNode (mkTensorView (six @i) oP)
+        withJanusCCachedByKey @PortableC semKey buildCfg cKernel (\fn -> fn ptrArr (castPtr outP))
         VS.generateM nOut (\k -> peekElemOff @IO @Identity (Identity outP) (Identity (fromIntegral k)) >>= \(Identity v) -> pure v)
 
 -- | Compile and execute a @Janus.Tensor@ program via native x86-64 C
@@ -4526,6 +4585,18 @@ evalMultiTensorC buildCfg cfg dEnv hostInputs nodes = do
         [ (nm, SomeSIxSpec sh (Proxy @b))
           | (nm, HostInput sh (_ :: VS.Vector b)) <- inputList
         ]
+      semKey =
+        intercalate
+          "|"
+          [ "evalMultiTensorC-v1",
+            show
+              [ (BS8.unpack (B16.encode (getDigest (rawNodeDigest n))), show (rawNodeShape n), show (typeRep (Proxy @b)))
+                | SomeRawNode (n :: RawNode sh b) <- nodes
+              ],
+            show [(nm, show sh, show (typeRep pb)) | (nm, SomeSIxSpec sh pb) <- inputSpecs],
+            show (Map.toAscList dEnv),
+            compileConfigCacheKey cfg
+          ]
   withHostInputPtrs hostInputs $ \inPtrs ->
     allocaAligned @(Ptr Word8) (max 1 (length inPtrs)) $ \inPtrArr -> do
       forM_ (zip [0 :: Int ..] (map snd inPtrs)) $ \(k, p) ->
@@ -4546,5 +4617,5 @@ evalMultiTensorC buildCfg cfg dEnv hostInputs nodes = do
                     )
                     (zip [0 :: Int ..] nodes)
                 lowerMultiNodesCPUSIMD cfg dEnv inMap outViews
-          withJanusC @LinuxX86_64 buildCfg cKernel (\fn -> fn inPtrArr outPtrArr)
+          withJanusCCachedByKey @LinuxX86_64 semKey buildCfg cKernel (\fn -> fn inPtrArr outPtrArr)
           readMultiOutBuffers dEnv outBufs

@@ -34,7 +34,7 @@ import Data.Proxy (Proxy (..))
 import qualified Data.Set as Set
 import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (Typeable, eqT)
-import Janus.Tensor.Algebra (TensorScalar (..))
+import Janus.Tensor.Algebra (AddOp, MulOp, SomeMonoid (..), TensorScalar (..))
 import Janus.Tensor.Compile.CSE (cseRawNode, maxVarInIx, maxVarInRawExpr)
 import Janus.Tensor.Contract.Recognize (recognizeContractions)
 import Janus.Tensor.IR
@@ -504,6 +504,23 @@ canonicalizeForILP root = evalState (goNode root) (Map.empty, Map.empty)
     isOneVal :: forall b. (TensorScalar b) => b -> Bool
     isOneVal v = v == runIdentity (scalarOneE (Proxy @b))
 
+    exprKnownFinite :: RawExpr c -> Bool
+    exprKnownFinite = \case
+      ELit {} -> True
+      EOrd {} -> True
+      EShapeSize {} -> True
+      EUnOp _ UNeg x -> exprKnownFinite x
+      EUnOp _ UAbs x -> exprKnownFinite x
+      EBinOp _ BAdd x y -> exprKnownFinite x && exprKnownFinite y
+      EBinOp _ BSub x y -> exprKnownFinite x && exprKnownFinite y
+      EBinOp _ BMul x y -> exprKnownFinite x && exprKnownFinite y
+      ESelect _ _ t f -> exprKnownFinite t && exprKnownFinite f
+      EIf _ _ t f -> exprKnownFinite t && exprKnownFinite f
+      ELet _ _ rhs body -> exprKnownFinite rhs && exprKnownFinite body
+      EAnnotate _ _ x -> exprKnownFinite x
+      EIndex _ (NFor _ _ _ body) _ -> exprKnownFinite body
+      _ -> False
+
     goExprWork :: forall b. RawExpr b -> State CanonState (RawExpr b)
     goExprWork = \case
       e@(ELit {}) -> pure e
@@ -534,6 +551,8 @@ canonicalizeForILP root = evalState (goNode root) (Map.empty, Map.empty)
           (BSub, ELit _ a, r) | isZeroVal a -> mkUnOp UNeg r
           (BMul, ELit _ a, r) | isOneVal a -> r
           (BMul, l, ELit _ b) | isOneVal b -> l
+          (BMul, ELit _ a, r) | isZeroVal a && exprKnownFinite r -> mkLit a
+          (BMul, l, ELit _ b) | isZeroVal b && exprKnownFinite l -> mkLit b
           (BDiv, l, ELit _ b) | isOneVal b -> l
           (BAnd, ELit _ True, r) -> r
           (BAnd, l, ELit _ True) -> l
@@ -595,7 +614,13 @@ canonicalizeForILP root = evalState (goNode root) (Map.empty, Map.empty)
           -- Collapse IsoRefl / direct Iso reindex into the index expression
           NReindex _ (MorphIso (IsoRefl _)) inner -> pure (mkIndex inner ix')
           _ -> pure (mkIndex node' ix')
-      EReduce _ m s v body -> mkReduce m s v <$> goExpr body
+      EReduce _ m@(SomeMonoid (_ :: Proxy op)) s v body -> do
+        body' <- goExpr body
+        pure $ case body' of
+          ELit _ c
+            | Just Refl <- eqT @op @AddOp, isZeroVal c -> mkLit c
+            | Just Refl <- eqT @op @MulOp, isOneVal c -> mkLit c
+          _ -> mkReduce m s v body'
       EScalarPrim _ spec args -> mkScalarPrim spec <$> goHExprs args
       EAnnotate _ attrs e -> mkAnnotateExpr attrs <$> goExpr e
       e@(EReadSTRef {}) -> pure e

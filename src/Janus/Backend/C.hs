@@ -59,6 +59,10 @@ module Janus.Backend.C
     withJanusCWith,
     withJanusCNamed,
     withJanusC,
+    acquireJanusCNamedCachedByKey,
+    compileJanusCNamedCachedByKey,
+    withJanusCNamedCachedByKey,
+    withJanusCCachedByKey,
   )
 where
 
@@ -411,3 +415,61 @@ withJanusC ::
   (JanusCCSEEval r -> IO a) ->
   IO a
 withJanusC = withJanusCNamed "janus_main"
+
+acquireJanusCNamedCachedByKey ::
+  forall t r.
+  (JanusCCSEEvaluate t r) =>
+  String ->
+  String ->
+  CTargetFeatures t ->
+  CBuildConfig ->
+  r ->
+  IO (JanusCCSEEval r, ForeignPtr ())
+acquireJanusCNamedCachedByKey semanticKey name reqFeatures config a =
+  acquireRawJanusCNamedCachedByKey @t @(CSETarget r)
+    semanticKey
+    name
+    reqFeatures
+    config
+    (withCSEWithFeatures (mkCTargetFeatureMap @t reqFeatures) a)
+
+compileJanusCNamedCachedByKey ::
+  forall t r.
+  (JanusCCSEEvaluate t r) =>
+  String ->
+  String ->
+  CTargetFeatures t ->
+  CBuildConfig ->
+  r ->
+  IO (JanusCCSEEval r)
+compileJanusCNamedCachedByKey semanticKey name reqFeatures config a =
+  fst <$> acquireJanusCNamedCachedByKey @t @r semanticKey name reqFeatures config a
+
+withJanusCNamedCachedByKey ::
+  forall t r a.
+  (JanusCCSEEvaluate t r) =>
+  String ->
+  String ->
+  CTargetFeatures t ->
+  CBuildConfig ->
+  r ->
+  (JanusCCSEEval r -> IO a) ->
+  IO a
+withJanusCNamedCachedByKey semanticKey name fs config a k = do
+  mLogPath <- lookupEnv "JANUS_EXEC_TIMING_FILE"
+  case mLogPath of
+    Nothing -> compileJanusCNamedCachedByKey @t @r semanticKey name fs config a >>= k
+    Just "" -> compileJanusCNamedCachedByKey @t @r semanticKey name fs config a >>= k
+    Just _ -> withJanusCNamedWith @t @r @a name fs config a k
+
+withJanusCCachedByKey ::
+  forall t r a.
+  (JanusCCSEEvaluate t r) =>
+  String ->
+  CBuildConfig ->
+  r ->
+  (JanusCCSEEval r -> IO a) ->
+  IO a
+withJanusCCachedByKey semanticKey config a k = do
+  fs <- resolveCTargetFeatures (Proxy @t) config
+  withJanusCNamedCachedByKey @t @r @a semanticKey "janus_main" fs config a k

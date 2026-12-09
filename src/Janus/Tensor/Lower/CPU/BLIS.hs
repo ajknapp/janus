@@ -1317,18 +1317,22 @@ runBLISSIMD srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched verts m
                     cBatchOff = linearizeComposite verts (bsBatch meta) outStrides bIdx
                 let packAPerCoreElems = mcPanels * mr * kc
                     nPackASlots = if parInner then numCores else 1
+                    -- Serial main-thread execution has a full OS stack (avoid
+                    -- scratchAcquire/aligned_alloc for small 4-16 KiB BLIS panels);
+                    -- inside Argobots ULTs keep the conservative 4 KiB cap.
+                    panelStackLim = if parInner then 4096 else 16384
                     withMaybeCStage :: (e0 (Ptr a) -> m0 ()) -> m0 ()
                     withMaybeCStage kCont =
                       if isEpilogueC && nKcTiles > 1
-                        then withPanelBuffer @a (mDim * nc) kCont
+                        then withPanelBufferWithLimit @a panelStackLim (mDim * nc) kCont
                         else kCont oP
                     withPackBBuf :: (e0 (Ptr a) -> m0 ()) -> m0 ()
                     withPackBBuf kCont =
                       if aliasPackB
                         then kCont (ptrIndex rP bBatchOff)
-                        else withPanelBuffer @a (kc * ncPad) kCont
+                        else withPanelBufferWithLimit @a panelStackLim (kc * ncPad) kCont
                 withPackBBuf $ \packB ->
-                  withPanelBuffer @a (nPackASlots * packAPerCoreElems) $ \packAAllBuf ->
+                  withPanelBufferWithLimit @a panelStackLim (nPackASlots * packAPerCoreElems) $ \packAAllBuf ->
                     withMaybeCStage $ \cWorkBuf ->
                       if not parInner && not isEpilogueC && schedTallAOrder && nMcTilesTotal > 1 && nNcTiles > 1
                         then do
@@ -1906,7 +1910,9 @@ runBLISSIMD srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched verts m
                                           Just TriLower -> (j0 + jr) `lt` (i0 + ir + curMr)
                                     whenM_ microActive $
                                       blisSimdMicroKernelCore (Proxy @sr) (Proxy @v) mr nVecs unrollK prefDist curKc curMr curNr aPanelPtr bPanelPtr (ptrIndex cStage (ir * curNc + jr)) curNc accFlag False Nothing
-                          ifThenElseM_ (pcIdx `eq` 0) (emitMicro False) (emitMicro True)
+                          if nKcTiles == 1
+                            then emitMicro False
+                            else ifThenElseM_ (pcIdx `eq` 0) (emitMicro False) (emitMicro True)
                         rangeM 0 curMc $ \r ->
                           rangeM 0 curNc $ \c -> do
                             let cellActive = case mTriOut of
@@ -4000,7 +4006,9 @@ runBLISComplexContract shape usePar parThresh numCores l2Bytes l3Bytes mSched ve
                                                   aImP = ptrIndex pAIm (irIdx * mrE * curKc)
                                                   cTile = ptrIndex cStage (2 * (ir * curNc + jr))
                                               blisComplex4MMicroKernelOpt (Proxy @v) mr unrollK prefDist curKc curMr curNr aReP aImP bReP bImP cTile curNc wb
-                                    ifThenElseM_ (pcIdx `eq` 0) (runMicro WBStore) (runMicro WBAccumAdd)
+                                    if nKcTiles == 1
+                                      then runMicro WBStore
+                                      else ifThenElseM_ (pcIdx `eq` 0) (runMicro WBStore) (runMicro WBAccumAdd)
                                   rangeM 0 curMc $ \r ->
                                     rangeM 0 curNc $ \c -> do
                                       vr <- peekElemOff cStage (2 * (r * curNc + c))

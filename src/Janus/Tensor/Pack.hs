@@ -51,18 +51,27 @@ module Janus.Tensor.Pack
 
     -- * Single-Compile Iterative Step Driver (`compileTensorPtrs`)
     iterateStepPtrs,
+    iterateStepCacheKey,
   )
 where
 
+import qualified Data.ByteString.Base16 as B16
+import qualified Data.ByteString.Char8 as BS8
 import Data.Functor.Identity (Identity (..))
 import Data.Int (Int64)
 import qualified Data.Kind as K
+import Data.List (intercalate)
+import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
+import Data.Typeable (typeRep)
+import Data.Word (Word8)
 import Foreign.Ptr (Ptr)
 import Janus.Command.Memory
   ( CmdDynamicAligned (..),
     CmdMem (..),
+    CmdStackArray (..),
     CmdStorable (..),
+    ExpPtr (..),
     ExpSized (..),
   )
 import Janus.Command.Parallel (CmdParWorker)
@@ -71,7 +80,7 @@ import Janus.Command.Ref (CmdRef (..))
 import Janus.Constraints (withJanusType)
 import Janus.Expression.Cast (ExpPtrCast (..))
 import Janus.Tensor.Algebra (TensorScalar (..))
-import Janus.Tensor.Compile (compileTensorPtrs)
+import Janus.Tensor.Compile (buildTensorFn, prepareTensorPtrsWithScratch)
 import Janus.Tensor.DSL
   ( IxExpr (IxConst, IxInL, IxInR, IxOrd, IxPair, IxUnit),
     forIx,
@@ -83,9 +92,9 @@ import Janus.Tensor.DSL
     (.<),
     (.==),
   )
-import Janus.Tensor.IR (Expr, Tab)
+import Janus.Tensor.IR (Digest (..), Expr, Tab, rawNodeDigest)
 import Janus.Tensor.Index (DimEnv, IxFin, IxKind (..), IxSet (..), sixEvalSize)
-import Janus.Tensor.Lower.CPU (CompileConfig)
+import Janus.Tensor.Lower.CPU (CompileConfig, compileConfigCacheKey)
 import Janus.Tensor.ST
   ( MTab,
     TRef,
@@ -515,7 +524,15 @@ iterateStepPtrs cfg dEnv stepFn nSteps ctxPtr initPtr finalPtr diagsPtr =
           elemBytes = sizeOf (Proxy @a)
           bufBytes = fromIntegral (max 1 (stSize + diagSize)) * elemBytes
           simdAlign = 64 :: e Int64
-          !compiledStep = compileTensorPtrs cfg dEnv stepFn
+          !(scratchBytes, mkCompiledStep) = prepareTensorPtrsWithScratch cfg dEnv stepFn
+          withStepScratch :: (e (Ptr Word8) -> m ()) -> m ()
+          withStepScratch k
+            | scratchBytes <= 0 = k nullPtr
+            | scratchBytes <= 65536 = withStackBytes scratchBytes k
+            | otherwise = do
+                raw <- alignedMalloc (fromIntegral scratchBytes) simdAlign
+                k (fromVoidPtr raw)
+                free raw
       bufAVoid <- alignedMalloc bufBytes simdAlign
       bufBVoid <- alignedMalloc bufBytes simdAlign
       let bufAPtr = fromVoidPtr bufAVoid :: e (Ptr a)
@@ -523,16 +540,43 @@ iterateStepPtrs cfg dEnv stepFn nSteps ctxPtr initPtr finalPtr diagsPtr =
       rangeM 0 stE $ \k -> peekElemOff initPtr k >>= \v -> pokeElemOff bufAPtr v k
       curRef <- newRef bufAPtr
       nxtRef <- newRef bufBPtr
-      rangeM 0 nSteps $ \t -> do
-        curPtr <- readRef curRef
-        nxtPtr <- readRef nxtRef
-        compiledStep t ctxPtr curPtr nxtPtr
-        let rowBase = t * diagE
-        rangeM 0 diagE $ \k -> peekElemOff nxtPtr (stE + k) >>= \v -> pokeElemOff diagsPtr v (rowBase + k)
-        -- O(1) pointer ping-pong swap (eliminates O(stSize) state copy per iteration!)
-        writeRef curRef nxtPtr
-        writeRef nxtRef curPtr
+      withStepScratch $ \scratchPtr -> do
+        let compiledStep = mkCompiledStep scratchPtr
+        rangeM 0 nSteps $ \t -> do
+          curPtr <- readRef curRef
+          nxtPtr <- readRef nxtRef
+          compiledStep t ctxPtr curPtr nxtPtr
+          let rowBase = t * diagE
+          rangeM 0 diagE $ \k -> peekElemOff nxtPtr (stE + k) >>= \v -> pokeElemOff diagsPtr v (rowBase + k)
+          -- O(1) pointer ping-pong swap (eliminates O(stSize) state copy per iteration!)
+          writeRef curRef nxtPtr
+          writeRef nxtRef curPtr
       finPtr <- readRef curRef
       rangeM 0 stE $ \k -> peekElemOff finPtr k >>= \v -> pokeElemOff finalPtr v k
       free bufAVoid
       free bufBVoid
+
+-- | Deterministic pre-optimization semantic cache key for 'iterateStepPtrs',
+-- enabling 'Janus.Backend.C.withJanusCCachedByKey' callers to skip redundant
+-- HiGHS ILP solving, IR lowering, and C-AST CSE when the step graph and
+-- configuration are already cached in memory or on disk.
+iterateStepCacheKey ::
+  forall ctx st diag a.
+  (IxSet ctx, IxSet st, IxSet diag, TensorScalar a) =>
+  CompileConfig ->
+  DimEnv ->
+  (Expr Int64 -> Tab ctx (Expr a) -> Tab st (Expr a) -> Tab (IxSum st diag) (Expr a)) ->
+  String
+iterateStepCacheKey cfg dEnv stepFn =
+  let raw = buildTensorFn stepFn
+   in intercalate
+        "|"
+        [ "iterateStepPtrs-v1",
+          BS8.unpack (B16.encode (getDigest (rawNodeDigest raw))),
+          show (six @ctx),
+          show (six @st),
+          show (six @diag),
+          show (typeRep (Proxy @a)),
+          show (Map.toAscList dEnv),
+          compileConfigCacheKey cfg
+        ]

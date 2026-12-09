@@ -29,6 +29,7 @@ import Control.Monad.Fix
 import Control.Monad.Reader
 import Control.Monad.State
 import Crypto.Hash.SHA256 as SHA256
+import qualified Data.ByteString as BS
 import qualified Data.ByteString.Base16 as B16
 import Data.ByteString.Char8 (unpack)
 import Data.Char (isAlphaNum)
@@ -36,6 +37,7 @@ import Data.Coerce
 import Data.Complex
 import Data.Data (Data, gmapQ)
 import qualified Data.Dependent.HashMap as DHM
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.Int
 import qualified Data.Kind as K
 import Data.List (intercalate)
@@ -73,6 +75,7 @@ import System.IO.Unsafe (unsafePerformIO)
 import System.Posix
 import Text.PrettyPrint.Mainland (pretty)
 import Text.PrettyPrint.Mainland.Class
+import Text.Read (readMaybe)
 
 data JanusCBackend = JC | JCUDA
   deriving (Eq, Ord, Show)
@@ -777,6 +780,7 @@ jcMangledSymbol pr baseName =
 
 class (JanusCTarget t) => JanusCEvaluate (t :: K.Type) (r :: K.Type) | r -> t where
   jcevalCont :: (([Arg] -> IO (JanusCRetType r)) -> IO (JanusCRetType r)) -> ForeignPtr () -> r -> JanusCEval r
+  jcevalProxy :: (([Arg] -> IO (JanusCRetType r)) -> IO (JanusCRetType r)) -> ForeignPtr () -> Proxy r -> JanusCEval r
 
 jcparam :: forall t r. (JanusCParam t r) => String -> Int -> JanusCM [Param] -> r -> [JCFunc]
 jcparam = jcparamWith (lowerBound @(CTargetFeatures t))
@@ -801,9 +805,10 @@ instance (JanusCTarget t, JanusCABIRet t a) => JanusCParam t (JanusCT t a) where
   jcSignatureTypes _ = ([], [typeRep (Proxy @a)])
 
 instance (JanusCTarget t, JanusCABIRet t a) => JanusCEvaluate t (JanusCT t a) where
-  jcevalCont withArgs dlFPtr _ =
+  jcevalProxy withArgs dlFPtr _ =
     evalPureJanusCFFI dlFPtr $ \fp ->
       withArgs (jcCallABIRet (Proxy @t) (Proxy @a) fp)
+  jcevalCont withArgs dlFPtr _ = jcevalProxy withArgs dlFPtr (Proxy @(JanusCT t a))
 
 instance (JanusCTarget t, JanusCValRet t res) => JanusCParam t (JanusCMT t res) where
   jcparamWith fs name _ mparams ma =
@@ -816,9 +821,10 @@ instance (JanusCTarget t, JanusCValRet t res) => JanusCParam t (JanusCMT t res) 
   jcSignatureTypes _ = ([], jcRetSignatureTypes (Proxy @t) (Proxy @res))
 
 instance (JanusCTarget t, JanusCValRet t res) => JanusCEvaluate t (JanusCMT t res) where
-  jcevalCont withArgs dlFPtr _ =
+  jcevalProxy withArgs dlFPtr _ =
     withForeignPtr dlFPtr $ \p ->
       withArgs (jcCallValRet (Proxy @t) (Proxy @res) (castPtrToFunPtr p))
+  jcevalCont withArgs dlFPtr _ = jcevalProxy withArgs dlFPtr (Proxy @(JanusCMT t res))
 
 instance (JanusCArg t p, JanusCParam t r) => JanusCParam t (p -> r) where
   jcparamWith fs name n mparams f =
@@ -836,17 +842,18 @@ instance (JanusCArg t p, JanusCParam t r) => JanusCParam t (p -> r) where
      in (jcArgSignatureTypes @t @p (Proxy @p) <> inRest, outTys)
 
 instance (JanusCArg t p, JanusCEvaluate t r) => JanusCEvaluate t (p -> r) where
-  jcevalCont ::
+  jcevalProxy ::
     (([Arg] -> IO (JanusCRetType r)) -> IO (JanusCRetType r)) ->
     ForeignPtr () ->
-    (p -> r) ->
+    Proxy (p -> r) ->
     JanusCHost p ->
     JanusCEval r
-  jcevalCont withArgs dlFPtr f valHs =
-    jcevalCont @t @r
+  jcevalProxy withArgs dlFPtr _ valHs =
+    jcevalProxy @t @r
       (\k -> withArgs (\as -> jcWithHostArg @t @p (Proxy @p) valHs as k))
       dlFPtr
-      (f (jcDummyArg @t @p))
+      (Proxy @r)
+  jcevalCont withArgs dlFPtr _ = jcevalProxy withArgs dlFPtr (Proxy @(p -> r))
 
 --------------------------------------------------------------------------------
 -- Raw (Un-CSE'd) Compilation, Inspection & Evaluation Entrypoints
@@ -909,7 +916,88 @@ acquireRawJanusCNamedWith name reqFeatures config a = do
   (extraCFlags, extraLDFlags) <- cTargetBuildFlags pt reqFeatures funcs
   files <- writeJanusCFiles JC dir funcs
   dlFPtr <- acquireJanusCFunPtrWithConfig config extraCFlags extraLDFlags files mangledName
-  pure (jcevalCont ($ []) dlFPtr a, dlFPtr)
+  pure (jcevalProxy @t @r ($ []) dlFPtr (Proxy @r), dlFPtr)
+
+cFunPtrKeyCacheRef :: IORef (Map.Map String (ForeignPtr ()))
+cFunPtrKeyCacheRef = unsafePerformIO (newIORef Map.empty)
+{-# NOINLINE cFunPtrKeyCacheRef #-}
+
+-- | Semantic-key-cached variant of 'acquireRawJanusCNamedWith': looks up an
+-- in-memory 'ForeignPtr' cache first and an on-disk manifest (@<sha256>.jcm@ in
+-- 'cBuildConfigCacheDir') second **without forcing @prog :: r@** on hits,
+-- avoiding redundant upstream optimization (such as HiGHS MILP), C AST
+-- generation, C-level CSE, pretty-printing, and @dlopen@ overhead.
+acquireRawJanusCNamedCachedByKey ::
+  forall t r.
+  (JanusCParam t r, JanusCEvaluate t r) =>
+  String ->
+  String ->
+  CTargetFeatures t ->
+  CBuildConfig ->
+  r ->
+  IO (JanusCEval r, ForeignPtr ())
+acquireRawJanusCNamedCachedByKey semanticKey name reqFeatures config prog = do
+  let pt = Proxy @t
+  ensureCTargetAdmitted pt reqFeatures
+  let dir = config ^. cBuildConfigCacheDir
+      cc = config ^. cBuildConfigCC
+      mangledName = jcMangledSymbol @t @r (Proxy @r) name
+      keyPayload =
+        intercalate
+          "\0"
+          [ "janus-c-keycache-v1",
+            semanticKey,
+            mangledName,
+            cTargetBanner pt reqFeatures,
+            dir,
+            ccName cc,
+            unwords (config ^. cBuildConfigCFlags),
+            unwords (config ^. cBuildConfigSharedCFlags),
+            unwords (config ^. cBuildConfigLDFlags)
+          ]
+      keyHex = unpack (B16.encode (SHA256.hash (Text.encodeUtf8 (Text.pack keyPayload))))
+      mkEval fp = (jcevalProxy @t @r ($ []) fp (Proxy @r), fp)
+      insertMem fp =
+        atomicModifyIORef' cFunPtrKeyCacheRef $ \mp ->
+          let mp' = if Map.size mp >= 256 then Map.singleton keyHex fp else Map.insert keyHex fp mp
+           in (mp', ())
+  memMap <- readIORef cFunPtrKeyCacheRef
+  case Map.lookup keyHex memMap of
+    Just hitFP -> pure (mkEval hitFP)
+    Nothing -> do
+      let manifestPath = dir </> (keyHex <> ".jcm")
+      mDiskHit <- try @SomeException $ do
+        exists <- fileExist manifestPath
+        if not exists
+          then pure Nothing
+          else do
+            rawBs <- BS.readFile manifestPath
+            case readMaybe @([String], [String], [FilePath]) (unpack rawBs) of
+              Nothing -> pure Nothing
+              Just (extraCFlags, extraLDFlags, files) -> do
+                allPresent <- and <$> traverse (fileExist . (dir </>)) files
+                if not allPresent || null files
+                  then pure Nothing
+                  else Just <$> acquireJanusCFunPtrWithConfig config extraCFlags extraLDFlags files mangledName
+      case mDiskHit of
+        Right (Just diskFP) -> do
+          insertMem diskFP
+          pure (mkEval diskFP)
+        _ -> do
+          let funcs = jcparamWith reqFeatures mangledName 0 (pure []) prog
+          (extraCFlags, extraLDFlags) <- cTargetBuildFlags pt reqFeatures funcs
+          files <- writeJanusCFiles JC dir funcs
+          dlFPtr <- acquireJanusCFunPtrWithConfig config extraCFlags extraLDFlags files mangledName
+          _ <- try @SomeException $
+            bracketOnError
+              (openTempFile dir "janus_jcm")
+              (\(tmpPath, hndl) -> hClose hndl >> removeLink tmpPath)
+              $ \(tmpPath, hndl) -> do
+                hPutStr hndl (show (extraCFlags, extraLDFlags, files))
+                hClose hndl
+                rename tmpPath manifestPath
+          insertMem dlFPtr
+          pure (mkEval dlFPtr)
 
 acquireRawJanusCWith ::
   forall t r.

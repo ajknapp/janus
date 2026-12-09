@@ -1477,7 +1477,7 @@ solveMacroSchedule p2Cfg bufSz solverCfg outputDigs aliases extConsumed macros
               -- at a fixed point) for irreducible deep DAGs with M > 40.
               let winSize = 24
                   winStride = 12
-                  winCfg = solverCfg {scTimeLimitMs = min (scTimeLimitMs solverCfg) 150}
+                  winCfg = solverCfg {scTimeLimitMs = min (scTimeLimitMs solverCfg) (min 80 (max 25 (scTimeLimitMs solverCfg `div` 4)))}
                   maxSweeps = max 1 (p2WindowSweeps p2Cfg)
                   fwdStarts = [0, winStride .. max 0 (m - 3)]
                   bwdStarts =
@@ -1494,10 +1494,19 @@ solveMacroSchedule p2Cfg bufSz solverCfg outputDigs aliases extConsumed macros
                      in if wLen <= 2
                           then ordCur
                           else
-                            let preSet = IS.fromList prefix
+                            let (globalPeak, _) = evalOrderMetrics ordCur globalBufs extraArr
+                                preSet = IS.fromList prefix
                                 postSet = IS.fromList suffix
                                 g2l = IM.fromList (zip winIdxs [0 :: Int ..])
                                 l2g = IM.fromList (zip [0 :: Int ..] winIdxs)
+                                passThroughKiB =
+                                  sum
+                                    [ fromIntegral (mbSizeBytes b) / 1024.0
+                                      | b <- globalBufs,
+                                        Just prodG <- [mbProd b],
+                                        IS.member prodG preSet,
+                                        mbPinned b || any (`IS.member` postSet) (mbCons b)
+                                    ]
                                 localEdges =
                                   [ (lu, lv)
                                     | (u, v) <- edges,
@@ -1528,16 +1537,20 @@ solveMacroSchedule p2Cfg bufSz solverCfg outputDigs aliases extConsumed macros
                                   IM.fromList
                                     [(li, IM.findWithDefault 0.0 (l2g IM.! li) extraArr) | li <- [0 .. wLen - 1]]
                                 (curWinPeak, curWinReuse) = evalOrderMetrics [0 .. wLen - 1] localBufs localExtra
-                             in case solveMacroMilpCore enableReuse (Just [0 .. wLen - 1]) winCfg wLen localEdges localBufs localExtra curWinPeak of
-                                  Just newLocal ->
-                                    let (newWinPeak, newWinReuse) = evalOrderMetrics newLocal localBufs localExtra
-                                        better =
-                                          newWinPeak < curWinPeak - 1.0e-6
-                                            || (abs (newWinPeak - curWinPeak) <= 1.0e-6 && newWinReuse < curWinReuse)
-                                     in if better
-                                          then prefix <> map (l2g IM.!) newLocal <> suffix
-                                          else ordCur
-                                  Nothing -> ordCur
+                             in -- Only invoke MILP on windows at or near the global peak-memory bottleneck;
+                                -- optimizing windows strictly below globalPeak cannot reduce peak scratch!
+                                if passThroughKiB + curWinPeak < globalPeak - 1.0e-6
+                                  then ordCur
+                                  else case solveMacroMilpCore enableReuse (Just [0 .. wLen - 1]) winCfg wLen localEdges localBufs localExtra curWinPeak of
+                                    Just newLocal ->
+                                      let (newWinPeak, newWinReuse) = evalOrderMetrics newLocal localBufs localExtra
+                                          better =
+                                            newWinPeak < curWinPeak - 1.0e-6
+                                              || (abs (newWinPeak - curWinPeak) <= 1.0e-6 && newWinReuse < curWinReuse)
+                                       in if better
+                                            then prefix <> map (l2g IM.!) newLocal <> suffix
+                                            else ordCur
+                                    Nothing -> ordCur
                   runSweeps sIdx ordCur
                     | sIdx >= maxSweeps = ordCur
                     | otherwise =

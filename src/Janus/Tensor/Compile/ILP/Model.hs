@@ -86,9 +86,10 @@ import Janus.Tensor.Compile.ILP.Cost
     exprComputeCost,
     exprContainsST,
     exprRegPressure,
+    isPureContigViewExpr,
     ixGatherInfo,
     ixIsSimpleVar,
-    layoutAccessPenalty,
+    layoutAccessPenaltyBytes,
     layoutIndexAluFlops,
     morphGatherPenalty,
   )
@@ -267,6 +268,7 @@ data FGNode = FGNode
     fgnRegPressure :: !Int,
     fgnKind :: !NodeKind,
     fgnInlinable :: !Bool,
+    fgnIsContigView :: !Bool,
     fgnIsEffectful :: !Bool,
     fgnIsStatic :: !Bool,
     fgnContractTree :: !(Maybe ContractionTree),
@@ -603,24 +605,25 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
               isSt = isJust (sixStaticSize sh)
           modify' (\st -> st {esAllStatic = esAllStatic st && isSt})
           -- First visit dependencies (ensuring topological numbering: srcId < dstId)
-          (domSh, domElems, kind, inlinable, isEff, compCost, regPress, mTree, treeCands, extraB, pendingEdges) <-
+          (domSh, domElems, kind, inlinable, isContigView, isEff, compCost, regPress, mTree, treeCands, extraB, pendingEdges) <-
             case node of
               NInput {} ->
-                pure (SomeSIx sh, nElems, NKInput, False, False, 0.0, 1, Nothing, [], 0, [])
+                pure (SomeSIx sh, nElems, NKInput, False, False, False, 0.0, 1, Nothing, [], 0, [])
               NFor _ _ v body -> do
                 bumpMaxVar v
                 es <- collectExprDeps (Just v) 1.0 body
                 let hasST = exprContainsST body
-                    cost = max 0.5 (exprComputeCost defDyn dEnv body)
-                    rp = exprRegPressure body
-                pure (SomeSIx sh, nElems, NKFor, not hasST, False, cost, rp, Nothing, [], 0, es)
+                    isView = not hasST && isPureContigViewExpr v body
+                    cost = if isView then 0.05 else max 0.5 (exprComputeCost defDyn dEnv body)
+                    rp = if isView then 1 else exprRegPressure body
+                pure (SomeSIx sh, nElems, NKFor, not hasST, isView, False, cost, rp, Nothing, [], 0, es)
               NReindex _ morph inner -> do
                 srcId <- visitNode inner
                 let sp = morphGatherPenalty morph
                     -- For MorphAffine/Prism/Iso, cost of index arithmetic per element
                     cost = 2.0 + sp * 2.0
                     edge = (srcId, False, True, 1.0, sp, Nothing, RoleExpr)
-                pure (SomeSIx sh, nElems, NKReindex, True, False, cost, 2, Nothing, [], 0, [edge])
+                pure (SomeSIx sh, nElems, NKReindex, True, False, False, cost, 2, Nothing, [], 0, [edge])
               NScatter _ _ _ sj v dstIx valE -> do
                 bumpMaxVar v
                 let nSrc = max 1 (evalSIxSafe defDyn dEnv sj)
@@ -628,18 +631,18 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
                 e2 <- collectExprDeps (Just v) 1.0 valE
                 let cost = 4.0 + exprComputeCost defDyn dEnv valE
                     rp = exprRegPressure valE + 2
-                pure (SomeSIx sj, nSrc, NKScatter, False, False, cost, rp, Nothing, [], 0, e1 <> e2)
+                pure (SomeSIx sj, nSrc, NKScatter, False, False, False, cost, rp, Nothing, [], 0, e1 <> e2)
               NRunAccum _ _ _ (AccumProgram stms) -> do
                 es <- concat <$> mapM (collectAccDeps 1.0) stms
-                pure (SomeSIx sh, nElems, NKRunAccum, False, False, 8.0, 8, Nothing, [], 0, es)
+                pure (SomeSIx sh, nElems, NKRunAccum, False, False, False, 8.0, 8, Nothing, [], 0, es)
               NRunST _ _ (STProgram stms _) -> do
                 es <- concat <$> mapM (collectSTDeps nElems 1.0) stms
                 let ex = stageExtraBytes dEnv node Nothing
-                pure (SomeSIx sh, nElems, NKRunST, False, False, 16.0, 12, Nothing, [], ex, es)
+                pure (SomeSIx sh, nElems, NKRunST, False, False, False, 16.0, 12, Nothing, [], ex, es)
               NRunSTOut _ call _ -> do
                 es <- concat <$> mapM (collectSTDeps nElems 1.0) (smcStmts call)
                 let ex = stageExtraBytes dEnv node Nothing
-                pure (SomeSIx sh, nElems, NKRunSTMulti, False, False, 16.0, 12, Nothing, [], ex, es)
+                pure (SomeSIx sh, nElems, NKRunSTMulti, False, False, False, 16.0, 12, Nothing, [], ex, es)
               NScan _ _ initE xs cv xv stepE -> do
                 bumpMaxVar cv
                 bumpMaxVar xv
@@ -649,12 +652,12 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
                 let xsEdge = (xsId, True, True, 1.0, 0.0, Nothing, RoleScanInput)
                     cost = 2.0 + exprComputeCost defDyn dEnv stepE
                     rp = exprRegPressure stepE + 2
-                pure (SomeSIx sh, nElems, NKScanSeq, False, False, cost, rp, Nothing, [], 0, xsEdge : eInit <> eStep)
+                pure (SomeSIx sh, nElems, NKScanSeq, False, False, False, cost, rp, Nothing, [], 0, xsEdge : eInit <> eStep)
               NAssocScan _ _ _ xs -> do
                 xsId <- visitNode xs
                 let xsEdge = (xsId, True, True, 1.0, 0.0, Nothing, RoleScanInput)
                     ex = stageExtraBytes dEnv node Nothing
-                pure (SomeSIx sh, nElems, NKAssocScan, False, False, 6.0, 4, Nothing, [], ex, [xsEdge])
+                pure (SomeSIx sh, nElems, NKAssocScan, False, False, False, 6.0, 4, Nothing, [], ex, [xsEdge])
               NContract _ _ spec -> do
                 let hg = fromContractSpec dEnv spec
                     hwCm = costModelFromHardware (p1HardwareProfile cfg)
@@ -703,7 +706,7 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
                         pure (srcId, False, True, mult, 0.0, prefAx, RoleContractOp eid)
                     )
                     opsIndexed
-                pure (SomeSIx sh, nElems, NKContract, False, False, trueFlopsPerOut, 16, Just tree, cands, ex, opEdges)
+                pure (SomeSIx sh, nElems, NKContract, False, False, False, trueFlopsPerOut, 16, Just tree, cands, ex, opEdges)
               NKernelPrim _ call _ -> do
                 argIds <- visitHNodeArgs (kcArgs call)
                 curNodes <- gets esNodes
@@ -717,7 +720,7 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
                       ]
                     eff = kpPurity spec == PrimEffectful
                     ex = align64 (kpExtraScratchBytes spec dEnv)
-                pure (SomeSIx sh, nElems, NKKernelPrim, False, eff, 16.0, 16, Nothing, [], ex, es)
+                pure (SomeSIx sh, nElems, NKKernelPrim, False, False, eff, 16.0, 16, Nothing, [], ex, es)
               NAnnotate {} -> error "extractFusionGraph: impossible stripped NAnnotate"
 
           nid <- gets esNextId
@@ -743,6 +746,7 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
                     fgnRegPressure = regPress,
                     fgnKind = kind,
                     fgnInlinable = inlinable,
+                    fgnIsContigView = isContigView,
                     fgnIsEffectful = isEff,
                     fgnIsStatic = isSt,
                     fgnContractTree = mTree,
@@ -1095,15 +1099,19 @@ buildPhase1MILP cfg fg = do
       -- gathers aren't unfairly penalized against L1/L2 materialization) plus
       -- CPU parallelism-loss penalty when inlining a large parallelizable loop
       -- (>= 256 elems) into a tiny serial consumer (< 256 elems).
-      inlineEdgeUnitCost srcN dstN sp =
-        let srcBytes = fgnNumElems srcN * fgnElemBytes srcN
-            bwRatio = max 1.0 (tierBwFor srcBytes / max 1.0 (icMemBandwidth cm))
-            strideC = timeScale * domSzOf srcN * (icStridedGatherPenalty cm / bwRatio) * sp
-            parLossC =
-              if not (p1TargetCUDA cfg) && p1UseParallel cfg && fgnNumElems srcN >= 256 && fgnNumElems dstN < 256
-                then 3.0 * compCostTotal srcN
-                else 0.0
-         in strideC + parLossC
+      -- Zero-compute contiguous views (e.g. sliceTab / row slices) preserve
+      -- exact unit-stride memory locality and incur zero extra gather penalty.
+      inlineEdgeUnitCost srcN dstN sp
+        | fgnIsContigView srcN = 0.0
+        | otherwise =
+            let srcBytes = fgnNumElems srcN * fgnElemBytes srcN
+                bwRatio = max 1.0 (tierBwFor srcBytes / max 1.0 (icMemBandwidth cm))
+                strideC = timeScale * domSzOf srcN * (icStridedGatherPenalty cm / bwRatio) * sp
+                parLossC =
+                  if not (p1TargetCUDA cfg) && p1UseParallel cfg && fgnNumElems srcN >= 256 && fgnNumElems dstN < 256
+                    then 3.0 * compCostTotal srcN
+                    else 0.0
+             in strideC + parLossC
       relEdgeMult e =
         let srcSz = domSzOf (fgNodes fg IM.! fgeSrc e)
             dstSz = domSzOf (fgNodes fg IM.! fgeDst e)
@@ -1125,9 +1133,15 @@ buildPhase1MILP cfg fg = do
                          in if null outs then 1.0 else min 1.0 (minimum outs)
                in IM.insert nid val acc
          in foldl' step IM.empty revIds
-      -- Prune strictly dominated inlining edges where even minimal recomputation
-      -- alone exceeds 2.5x the full cost of materializing + reading + launching srcN.
-      -- Eliminates huge Big-M rows on broadcast/reduction edges (e.g. relMult=8193).
+      -- Prune strictly dominated inlining edges:
+      --  1. Zero-compute contiguous views always remain inlinable.
+      --  2. Single-consumer same-domain 1-to-1 clusterable edges (x_uv exists
+      --     and outDeg(u) == 1) are strictly dominated by register fusion (x_uv=0),
+      --     UNLESS consumer `v` can itself transitively inline all of its outgoing
+      --     edges (`m_v = 0`) without multiplying multi-input cluster work across
+      --     multiple consumers (computed bottom-up via `canRelayMap`).
+      --  3. High-multiplicity edges where minimal recomputation exceeds 2.5x
+      --     materialization + read + launch cost.
       minInlineEdgeCost e =
         let srcN = fgNodes fg IM.! fgeSrc e
             dstN = fgNodes fg IM.! fgeDst e
@@ -1135,8 +1149,14 @@ buildPhase1MILP cfg fg = do
             cc = compCostTotal srcN
             unitInl = cc + inlineEdgeUnitCost srcN dstN (fgeStridePenalty e)
          in rm * IM.findWithDefault 1.0 (fgeDst e) minMuls * unitInl
-      effCanInline e
+      inClusDeg =
+        foldl'
+          (\m e -> if fgeCanCluster e then IM.insertWith (+) (fgeDst e) (1 :: Int) m else m)
+          IM.empty
+          edges
+      baseEdgeCanInline e
         | not (fgeCanInline e) = False
+        | fgnIsContigView (fgNodes fg IM.! fgeSrc e) = True
         | otherwise =
             let srcN = fgNodes fg IM.! fgeSrc e
                 dstN = fgNodes fg IM.! fgeDst e
@@ -1145,6 +1165,48 @@ buildPhase1MILP cfg fg = do
                 minInlCost = minInlineEdgeCost e
                 maxMatCost = cc + writeCostOf srcN + launchCostOf srcN + readCostOf srcN dstN (fgeMult e)
              in not (rm > 1.5 && cc > 0.0 && minInlCost > 2.5 * maxMatCost)
+      canRelayMap =
+        let revIds = reverse (map fgnId nodes)
+            step acc vid =
+              let vNode = fgNodes fg IM.! vid
+                  vOuts = IM.findWithDefault [] vid outAdjAll
+                  edgeOk oe =
+                    baseEdgeCanInline oe
+                      && ( not (fgeCanCluster oe && length vOuts == 1)
+                             || fgnIsContigView vNode
+                             || IM.findWithDefault False (fgeDst oe) acc
+                         )
+                  allOutInl =
+                    not (IS.member vid rootIds)
+                      && fgnInlinable vNode
+                      && not (null vOuts)
+                      && all edgeOk vOuts
+                  sumOutMult =
+                    sum
+                      [ relEdgeMult oe * IM.findWithDefault 1.0 (fgeDst oe) minMuls
+                        | oe <- vOuts
+                      ]
+                  vMatSave =
+                    writeCostOf vNode
+                      + launchCostOf vNode
+                      + sum [readCostOf vNode (fgNodes fg IM.! fgeDst oe) (fgeMult oe) | oe <- vOuts]
+                  relayOk =
+                    allOutInl
+                      && ( sumOutMult <= 1.05
+                             || ( IM.findWithDefault 0 vid inClusDeg <= 1
+                                    && compCostTotal vNode * (sumOutMult - 1.0) <= 1.5 * vMatSave
+                                )
+                         )
+               in IM.insert vid relayOk acc
+         in foldl' step IM.empty revIds
+      effCanInline e
+        | not (baseEdgeCanInline e) = False
+        | fgnIsContigView (fgNodes fg IM.! fgeSrc e) = True
+        | fgeCanCluster e
+            && length (IM.findWithDefault [] (fgeSrc e) outAdjAll) == 1
+            && not (IM.findWithDefault False (fgeDst e) canRelayMap) =
+            False
+        | otherwise = True
       maxMuls = computeMaxMuls effCanInline compCostTotal matBoundOf fg
 
   -- 1. Allocate per-node variables (m_u, exec_u, pi_u, tau_u, mul_u).
@@ -1212,7 +1274,11 @@ buildPhase1MILP cfg fg = do
   evalMap <- fmap IM.fromList $ forM_nodes nodes $ \n -> do
     let nid = fgnId n
         hiM = IM.findWithDefault 1.0e4 nid maxMuls
-    v <- addContVar 0.0 hiM (compCostTotal n)
+        loM =
+          if fgnKind n == NKInput
+            then 0.0
+            else min hiM (IM.findWithDefault 0.0 nid minMuls)
+    v <- addContVar loM hiM (compCostTotal n)
     pure (nid, v)
 
   -- 2. Allocate per-edge variables (x_uv, r_uv, mulEdge_uv)
@@ -1506,14 +1572,19 @@ buildPhase1MILP cfg fg = do
 
     -- 4f) Exact normalized work-duplication accounting for inlinable edges:
     --     mulEdge_uv >= relMult_uv * mul_v - M_uv * (1 - r_uv)
-    --     plus Big-M-free cut: mulEdge_uv >= relMult_uv * (r_uv + exec_v - 1)
+    --     plus exact Big-M-free cuts:
+    --       mulEdge_uv >= relMult_uv * minMul_v * r_uv  (tight even when exec_v == 0!)
+    --       mulEdge_uv >= relMult_uv * (r_uv + exec_v - 1)
     case mR of
       Just rV -> do
         let evUV = edgeEvalMap Map.! key
             eV = evalMap IM.! v
             rm = relEdgeMult e
+            minMulV = IM.findWithDefault 1.0 v minMuls
             mUV = rm * IM.findWithDefault 1.0e4 v maxMuls
         addRowGe [(evUV, 1.0), (eV, negate rm), (rV, negate mUV)] (negate mUV)
+        when (minMulV > 0.0) $
+          addRowGe [(evUV, 1.0), (rV, negate (rm * minMulV))] 0.0
         addRowGe [(evUV, 1.0), (rV, negate rm), (exV, negate rm)] (negate rm)
       Nothing -> pure ()
 
@@ -1665,12 +1736,23 @@ buildPhase1MILP cfg fg = do
           || fgnKind n == NKRunSTMulti
           || fgnKind n == NKRunAccum
           || fgnKind n == NKScatter
+      greedyInlinedViews =
+        IS.fromList
+          [ fgnId n
+            | n <- nodes,
+              fgnIsContigView n,
+              not (isForcedManifest n),
+              let outs = IM.findWithDefault [] (fgnId n) outAdjAll,
+              not (null outs),
+              all (\e -> Map.member (fgeSrc e, fgeDst e) rMap) outs
+          ]
       greedyFusedEdges =
         Set.fromList
           [ (u, fgeDst e)
             | n <- nodes,
               let u = fgnId n,
               not (isForcedManifest n),
+              not (IS.member u greedyInlinedViews),
               nodeAnchorClass (p1TargetCUDA cfg) n == AnchorNone,
               [e] <- [IM.findWithDefault [] u outAdjAll],
               Map.member (u, fgeDst e) xMap
@@ -1679,11 +1761,11 @@ buildPhase1MILP cfg fg = do
   forM_ nodes $ \n -> do
     let nid = fgnId n
     when (not (isForcedManifest n)) $
-      setVarHint (mMap IM.! nid) (if IS.member nid greedyFusedSrcs then 0.0 else 1.0)
+      setVarHint (mMap IM.! nid) (if IS.member nid greedyFusedSrcs || IS.member nid greedyInlinedViews then 0.0 else 1.0)
   forM_ (Map.toList xMap) $ \(key, xV) ->
     setVarHint xV (if Set.member key greedyFusedEdges then 0.0 else 1.0)
-  forM_ (Map.elems rMap) $ \rV ->
-    setVarHint rV 0.0
+  forM_ (Map.toList rMap) $ \((u, _), rV) ->
+    setVarHint rV (if IS.member u greedyInlinedViews then 1.0 else 0.0)
   forM_ (Map.elems hMap) $ \hV ->
     setVarHint hV 1.0
 
@@ -1771,13 +1853,13 @@ buildPhase1MILP cfg fg = do
               | otherwise = 0.0
             effReadRatio =
               if physElems < fgnNumElems srcN
-                then layoutAccessPenalty hw dims lay prefAx * sizeRatio
-                else layoutAccessPenalty hw dims lay prefAx
+                then layoutAccessPenaltyBytes hw (fgnElemBytes srcN) dims lay prefAx * sizeRatio
+                else layoutAccessPenaltyBytes hw (fgnElemBytes srcN) dims lay prefAx
             penFactor = (effReadRatio - 1.0) + opExtraPen
             aluReadC =
               timeScale
                 * effReads
-                * (layoutIndexAluFlops lay / max 1.0 (icPeakFlops cm))
+                * (layoutIndexAluFlops lay / max 1.0 (effPeakFlopsOf srcN))
             penCost = penFactor * baseReadC + aluReadC
             posVars = catMaybes [mLVar, mTVar, mX]
             nPos = length posVars
@@ -1895,7 +1977,7 @@ buildPhase1MILP cfg fg = do
                   aluWriteC =
                     timeScale
                       * fromIntegral (fgnNumElems n)
-                      * (layoutIndexAluFlops lay / max 1.0 (icPeakFlops cm))
+                      * (layoutIndexAluFlops lay / max 1.0 (effPeakFlopsOf n))
                   deltaWriteC =
                     timeScale
                       * icWriteWeight cm

@@ -37,6 +37,8 @@ module Janus.Tensor.Compile
     compileTensorWithScratch,
     compileTensorPtrs,
     compileTensorPtrsWithTree,
+    compileTensorPtrsWithScratch,
+    prepareTensorPtrsWithScratch,
 
     -- * Curried Multi-Backend Runners & Inspection
     runTensorIO,
@@ -91,6 +93,7 @@ import Janus.Tensor.Lower.CPU
     evalTensorIO,
     lowerPreparedNodeCPU,
     prepareNodeCPU,
+    preparedScratchBytes,
     showTensorC,
   )
 import Janus.Tensor.Lower.CUDA
@@ -651,6 +654,37 @@ compileTensorPtrsWithTree ::
 compileTensorPtrsWithTree cfg mTree dEnv fn =
   let !prep = prepareTensorFnGo 0 cfg dEnv fn
    in compileTensorPtrsGo @f @m @e 0 cfg mTree dEnv emptyInputs [] Nothing prep
+
+-- | Zero-heap-allocation variant of 'compileTensorPtrs' using a caller-supplied
+-- scratchpad buffer of size @planFnScratchBytesWith cfg dEnv fn@.
+compileTensorPtrsWithScratch ::
+  forall f m e.
+  (TensorFn f, CmdParWorker m e) =>
+  CompileConfig ->
+  DimEnv ->
+  e (Ptr Word8) ->
+  f ->
+  TensorPtrFn m e f
+compileTensorPtrsWithScratch cfg dEnv scratchBuf fn =
+  let cfg' = cfg {ccScratchPolicy = ScratchCallerBuf}
+      !prep = prepareTensorFnGo 0 cfg' dEnv fn
+   in compileTensorPtrsGo @f @m @e 0 cfg' Nothing dEnv emptyInputs [] (Just scratchBuf) prep
+
+-- | Prepare a tensor function ONCE and return @(scratchBytes, \\scratchBuf -> compiledPtrFn)@
+-- so iterative drivers (such as 'Janus.Tensor.Pack.iterateStepPtrs') allocate a
+-- single scratchpad buffer outside the loop with zero duplicate ILP planning.
+prepareTensorPtrsWithScratch ::
+  forall f m e.
+  (TensorFn f, CmdParWorker m e) =>
+  CompileConfig ->
+  DimEnv ->
+  f ->
+  (Int, e (Ptr Word8) -> TensorPtrFn m e f)
+prepareTensorPtrsWithScratch cfg dEnv fn =
+  let cfg' = cfg {ccScratchPolicy = ScratchCallerBuf}
+      !prep = prepareTensorFnGo 0 cfg' dEnv fn
+      !scratchBytes = preparedScratchBytes prep
+   in (scratchBytes, \scratchBuf -> compileTensorPtrsGo @f @m @e 0 cfg' Nothing dEnv emptyInputs [] (Just scratchBuf) prep)
 
 runTensorIO :: (TensorFn f) => CompileConfig -> DimEnv -> f -> TensorHostFn IO f
 runTensorIO cfg dEnv = runTensorIOGo 0 cfg dEnv emptyHostInputs

@@ -13,12 +13,14 @@ module Janus.Tensor.Compile.ILP.Cost
     memoryFirstILPCostModel,
     ilpCostModelFromHardware,
     layoutAccessPenalty,
+    layoutAccessPenaltyBytes,
     layoutIndexAluFlops,
     evalSIxSafe,
     exprComputeCost,
     exprRegPressure,
     exprContainsReduce,
     exprContainsST,
+    isPureContigViewExpr,
     ixIsSimpleVar,
     morphGatherPenalty,
     ixGatherInfo,
@@ -32,6 +34,7 @@ import GHC.TypeLits (symbolVal)
 import GHC.TypeNats (natVal)
 import Janus.Backend.C.Hardware
   ( CPUProfile (..),
+    CacheLevel (..),
     GPUProfile (..),
     HardwareProfile (..),
     hardwareLaunchLatencySec,
@@ -63,6 +66,7 @@ import Janus.Tensor.Index
     IxMorph (..),
     IxPrism (..),
     SIx (..),
+    isOrdinalIdentityIso,
   )
 
 -- | Hardware-calibrated cost model parameters for the Phase-1 ILP objective.
@@ -165,23 +169,60 @@ ilpCostModelFromHardware hw =
 -- Returns a multiplier >= 1.0 (1.0 = ideal unit-stride coalesced/SIMD access).
 layoutAccessPenalty :: HardwareProfile -> [Int] -> TensorLayout -> Maybe Int -> Double
 layoutAccessPenalty hw dims lay mPrefAxis =
+  layoutAccessPenaltyBytes hw 8 dims lay mPrefAxis
+
+-- | Cache-capacity-aware version of 'layoutAccessPenalty' taking the scalar
+-- element byte width @elemBytes@. When the entire tensor fits comfortably in
+-- L1d cache (or a 2D stencil's 3-row footprint fits in half of L1d), row-major
+-- multi-axis access incurs zero cache-capacity misses, whereas non-strided
+-- tiled\/space-filling layouts break contiguous SIMD loads\/stores and add
+-- integer division\/modulo indexing overhead.
+layoutAccessPenaltyBytes :: HardwareProfile -> Int -> [Int] -> TensorLayout -> Maybe Int -> Double
+layoutAccessPenaltyBytes hw elemBytes dims lay mPrefAxis =
   let d = length dims
+      eb = max 1 elemBytes
+      totalBytes = max 1 (product dims) * eb
+      (l1Cap, l2Cap) = case hw of
+        HWProfileCPU cp ->
+          ( max 16384 (clSizeBytes (cpuL1d cp)),
+            max 65536 (clSizeBytes (cpuL2 cp))
+          )
+        HWProfileGPU gp ->
+          ( max 16384 (gpuSmemPerBlockBytes gp),
+            max 262144 (gpuL2Bytes gp)
+          )
+      fitsL1 = totalBytes <= l1Cap
+      fitsL2 = totalBytes <= l2Cap
+      rowBytes = if null dims then eb else max 1 (last dims) * eb
+      stencilFitsL1 = case hw of
+        HWProfileCPU _ -> d == 2 && (3 * rowBytes <= l1Cap `div` 2) && fitsL2
+        HWProfileGPU _ -> False
       unitAx = layoutInnermostUnitAxis d lay
       stridedFactor = case hw of
-        HWProfileCPU _ -> 2.4
+        HWProfileCPU _ -> if fitsL1 then 1.35 else 2.4
         HWProfileGPU _ -> 3.5
+      rowMultiAxisPen
+        | fitsL1 = 1.0
+        | stencilFitsL1 = 1.04
+        | fitsL2 = 1.15
+        | otherwise = 1.45
+      nonStridedSimdPen = case hw of
+        HWProfileCPU _ ->
+          if fitsL1 || (mPrefAxis == Nothing && stencilFitsL1) then 0.22 else 0.0
+        HWProfileGPU _ -> if fitsL1 then 0.15 else 0.0
    in case lay of
         LayoutHierarchical _ ->
-          -- Hierarchical Morton/Hilbert-of-tiles gives near-optimal locality along ALL axes!
+          -- Hierarchical Morton/Hilbert-of-tiles gives near-optimal locality along ALL axes
+          -- on large (> L1d) tensors, but adds SIMD/addressing overhead on L1-resident tensors.
           case (mPrefAxis, unitAx) of
-            (Just p, Just u) | p == u -> 1.02
-            _ -> 1.12
-        LayoutMorton {} -> 1.18
-        LayoutHilbert {} -> 1.15
+            (Just p, Just u) | p == u -> 1.02 + nonStridedSimdPen
+            _ -> 1.12 + nonStridedSimdPen
+        LayoutMorton {} -> 1.18 + nonStridedSimdPen
+        LayoutHilbert {} -> 1.15 + nonStridedSimdPen
         LayoutTiled {} ->
           case (mPrefAxis, unitAx) of
-            (Just p, Just u) | p == u -> 1.0
-            _ -> 1.25
+            (Just p, Just u) | p == u -> 1.0 + nonStridedSimdPen
+            _ -> 1.25 + nonStridedSimdPen
         LayoutPackedTriangular {} -> 1.05
         LayoutDiagonal {} -> 1.10
         LayoutInterleaved ax (InterleaveAoSoA _) _ ->
@@ -205,12 +246,65 @@ layoutAccessPenalty hw dims lay mPrefAxis =
                         HWProfileGPU _ -> 1.12
                     _ -> 1.0
             (Just _, _) -> stridedFactor
-            (Nothing, _) -> 1.45
+            (Nothing, _) -> rowMultiAxisPen
         _ ->
           case (mPrefAxis, unitAx) of
             (Just p, Just u) | p == u -> 1.0
             (Just _, _) -> stridedFactor
-            (Nothing, _) -> 1.45
+            (Nothing, _) -> rowMultiAxisPen
+
+-- | Return 'True' when an 'NFor' body with loop variable @lv@ is a pure
+-- zero-compute contiguous slice\/view of another tensor (e.g.
+-- @forIx (\\i -> base ! IxPair (IxConst k) i)@, @sliceTab off base@,
+-- @forIx (\\i -> base ! IxInL i)@), performing zero arithmetic FLOPs and
+-- preserving unit-stride memory locality (excludes transposes / mod-div gathers).
+isPureContigViewExpr :: Int -> RawExpr a -> Bool
+isPureContigViewExpr lv = \case
+  EAnnotate _ _ x -> isPureContigViewExpr lv x
+  EIndex _ _ ix -> ixIsContigView lv ix
+  _ -> False
+  where
+    ixIsConst :: IxExpr k -> Bool
+    ixIsConst = \case
+      RIxConst {} -> True
+      RIxPair a b -> ixIsConst a && ixIsConst b
+      RIxInL _ a -> ixIsConst a
+      RIxInR _ b -> ixIsConst b
+      RIxTag _ a -> ixIsConst a
+      RIxUntag a -> ixIsConst a
+      RIxApplyIso _ a -> ixIsConst a
+      RIxFromOrd _ e -> exprIsConst e
+      _ -> False
+
+    exprIsConst :: RawExpr b -> Bool
+    exprIsConst = \case
+      ELit {} -> True
+      EShapeSize {} -> True
+      EOrd _ ix -> ixIsConst ix
+      EUnOp _ _ x -> exprIsConst x
+      EBinOp _ _ x y -> exprIsConst x && exprIsConst y
+      EAnnotate _ _ x -> exprIsConst x
+      _ -> False
+
+    exprIsOffsetVar :: RawExpr b -> Bool
+    exprIsOffsetVar = \case
+      EOrd _ ix -> ixIsContigView lv ix
+      EBinOp _ BAdd x y -> (exprIsOffsetVar x && exprIsConst y) || (exprIsConst x && exprIsOffsetVar y)
+      EBinOp _ BSub x y -> exprIsOffsetVar x && exprIsConst y
+      EAnnotate _ _ x -> exprIsOffsetVar x
+      _ -> False
+
+    ixIsContigView :: Int -> IxExpr k -> Bool
+    ixIsContigView v = \case
+      RIxVar v' _ -> v' == v
+      RIxPair a b -> ixIsConst a && ixIsContigView v b
+      RIxInL _ a -> ixIsContigView v a
+      RIxInR _ b -> ixIsContigView v b
+      RIxTag _ a -> ixIsContigView v a
+      RIxUntag a -> ixIsContigView v a
+      RIxApplyIso iso a -> isOrdinalIdentityIso iso && ixIsContigView v a
+      RIxFromOrd _ e -> exprIsOffsetVar e
+      _ -> False
 
 -- | Estimated per-element address-calculation ALU cost (effective FP-equivalent
 -- FLOPs, accounting for integer ALU overlap and tile-level amortization in

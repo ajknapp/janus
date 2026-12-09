@@ -334,13 +334,14 @@ instance
   ) =>
   JanusCEvaluate t (SPMD n (JanusCT t) a)
   where
-  jcevalCont withArgs dlFPtr _ =
+  jcevalProxy withArgs dlFPtr _ =
     evalPureJanusCFFI dlFPtr $ \fp ->
       withArgs
         ( \args ->
             spmdRawToList @n @(JanusCT t) @a
               <$> jcCallABIRet (Proxy @t) (Proxy @(SPMDRep n (JanusCT t) a)) fp args
         )
+  jcevalCont withArgs dlFPtr _ = jcevalProxy withArgs dlFPtr (Proxy @(SPMD n (JanusCT t) a))
 
 instance
   (JanusCTarget t, JanusCValRet t res) =>
@@ -355,8 +356,10 @@ instance
   (JanusCTarget t, JanusCValRet t res) =>
   JanusCEvaluate t (SPMDM n (JanusCMT t) (JanusCT t) res)
   where
-  jcevalCont withArgs dlFPtr act =
-    jcevalCont @t @(JanusCMT t res) withArgs dlFPtr (runSPMDM act)
+  jcevalProxy withArgs dlFPtr _ =
+    jcevalProxy @t @(JanusCMT t res) withArgs dlFPtr (Proxy @(JanusCMT t res))
+  jcevalCont withArgs dlFPtr _ =
+    jcevalProxy withArgs dlFPtr (Proxy @(SPMDM n (JanusCMT t) (JanusCT t) res))
 
 --------------------------------------------------------------------------------
 -- 15. `JanusCFix` & `ExpFix` Support for `SPMD` and `SPMDM` on `JanusCT t`
