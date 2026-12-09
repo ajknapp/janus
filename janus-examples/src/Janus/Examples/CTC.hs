@@ -64,8 +64,8 @@ negInfSentinel = -1.0e30
 deadThreshold = -1.0e29
 
 -- | AD-safe numerically stable @log(exp a + exp b)@ with dead-state floor.
-logAddExpT :: Expr Double -> Expr Double -> Expr Double
-logAddExpT a b =
+ctcLogAddExp :: Expr Double -> Expr Double -> Expr Double
+ctcLogAddExp a b =
   let dead = a .<= lit deadThreshold .&& b .<= lit deadThreshold
       hi = maxE a b
       lo = minE a b
@@ -105,15 +105,15 @@ ctcLoss targets logits =
               p0 <- readMTab dp (IxPair prevT sIx)
               p1 <- readMTab dp (IxPair prevT (IxOrd (select (sOrd .>= 1) (sOrd - 1) 0)))
               p2 <- readMTab dp (IxPair prevT (IxOrd (select (sOrd .>= 2) (sOrd - 2) 0)))
-              let s01 = logAddExpT p0 p1
-                  prevSum = select (sOrd .== 0) p0 (select (canSkip2Tab ! sIx) (logAddExpT s01 p2) s01)
+              let s01 = ctcLogAddExp p0 p1
+                  prevSum = select (sOrd .== 0) p0 (select (canSkip2Tab ! sIx) (ctcLogAddExp s01 p2) s01)
                   nextVal = select (prevSum .<= lit deadThreshold) (lit negInfSentinel) (prevSum + (emit ! IxPair tIx sIx))
               writeMTab dp (IxPair tIx sIx) nextVal
         freezeMTab dp
       lastT = IxOrd (select (tSize .> 0) (tSize - 1) 0)
       a1 = dpTab ! IxPair lastT (IxOrd (select (sSize .> 0) (sSize - 1) 0))
       a2 = dpTab ! IxPair lastT (IxOrd (select (sSize .>= 2) (sSize - 2) 0))
-   in negate (select (sSize .>= 2) (logAddExpT a1 a2) a1)
+   in negate (select (sSize .>= 2) (ctcLogAddExp a1 a2) a1)
 
 ctcEval :: CommonOpts -> CBuildConfig -> Int -> Int -> [Int] -> VS.Vector Double -> IO (Double, VS.Vector Double)
 ctcEval opts bCfg nT nV targets =

@@ -14,7 +14,7 @@
 -- * Classic 10-bar planar cantilever bridge truss (6 nodes: 2 wall-pinned
 --   supports + 4 free nodes = @8@ free displacement DOFs).
 -- * Global stiffness matrix @K(a) = sum_{e=0}^9 (E * a_e / L_e) * b_e b_e^T@
---   assembled in parallel over all bars via @runAccum \@AddOp@ + @parForAccum@.
+--   assembled in parallel over all bars via 'runAccumAdd' + 'parForAccum'.
 -- * Static equilibrium @K(a) u = f@ solved via 'choleskySolve'.
 -- * Compliance @c(a) = f^T u(a)@ differentiated via reverse-mode 'grad'
 --   (automatically recovering the analytical strain-energy sensitivity
@@ -37,7 +37,6 @@ module Janus.Examples.ElasticTruss
   )
 where
 
-import Data.Proxy (Proxy (..))
 import qualified Data.Vector.Storable as VS
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
@@ -52,14 +51,14 @@ import Janus.Examples.Common.Plot
     writeLineSVGWith,
   )
 import Janus.Tensor
-  ( AddOp,
-    Expr,
+  ( Expr,
     IxExpr (IxPair),
     IxFin,
     IxProd,
     IxSum,
     IxUnit,
     MatrixTab,
+    Sum (..),
     Tab,
     VectorTab,
     accumWrite,
@@ -72,7 +71,7 @@ import Janus.Tensor
     lit,
     matvec,
     parForAccum,
-    runAccum,
+    runAccumAdd,
     select,
     (!),
     (.==),
@@ -187,12 +186,12 @@ assembleStiffness ::
   MatrixTab NFreeDofs NFreeDofs (Expr Double)
 assembleStiffness youngMod bMat lengths areas =
   let kAsm =
-        runAccum (Proxy @AddOp) $ \acc ->
+        runAccumAdd $ \acc ->
           parForAccum @(IxProd BarIx (IxProd DofIx DofIx)) $ \(IxPair e (IxPair i j)) -> do
             let coeff = youngMod * (areas ! e) / (lengths ! e)
                 bi = bMat ! IxPair e i
                 bj = bMat ! IxPair e j
-            accumWrite acc (IxPair i j) (coeff * bi * bj)
+            accumWrite acc (IxPair i j) (Sum (coeff * bi * bj))
    in forIx @(IxProd DofIx DofIx) $ \(IxPair i j) ->
         (kAsm ! IxPair i j) + select (ixOrd i .== ixOrd j) 1.0e-9 0.0
 

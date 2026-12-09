@@ -112,7 +112,7 @@ import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (eqT)
 import Data.Word (Word32, Word64)
 import Janus.Expression.SpecialMath (ExpSpecialMath (..))
-import Janus.Tensor.Algebra (AddOp, MulOp, TensorCommMonoid, TensorScalar)
+import Janus.Tensor.Algebra (TensorScalar)
 import Janus.Tensor.Custom (KernelPrimSpec (..), ScalarPrimSpec (..))
 import Janus.Tensor.DSL
   ( digammaT,
@@ -1086,13 +1086,12 @@ withFloatScalar fallback k =
 isDiffScalar :: forall a. (TensorScalar a) => Bool
 isDiffScalar = withDiffScalar @a False True
 
--- | Recover @(Floating a, Show a, TensorCommMonoid AddOp a, TensorCommMonoid MulOp a)@
--- for real and complex floating-point scalars.
+-- | Recover @(Floating a, Show a)@ for real and complex floating-point scalars.
 withDiffScalar ::
   forall a r.
   (TensorScalar a) =>
   r ->
-  ((Floating a, Show a, TensorCommMonoid AddOp a, TensorCommMonoid MulOp a) => r) ->
+  ((Floating a, Show a) => r) ->
   r
 withDiffScalar fallback k =
   case (eqT @a @Double, eqT @a @Float, eqT @a @(Complex Double), eqT @a @(Complex Float)) of

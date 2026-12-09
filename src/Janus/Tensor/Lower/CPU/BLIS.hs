@@ -21,8 +21,8 @@
 --   @T × T@ transpose avoiding cache-line thrashing on large matrices.
 -- * **Work-Efficient 2-Pass Parallel Associative Scan**
 --   ('lowerTwoPassAssocScanCPU'): \(O(N)\) work (2 passes + tiny \(P \le 64\)
---   block-prefix pass) over any open-world (possibly non-commutative)
---   'TensorMonoid'.
+--   block-prefix pass) over any reified (possibly non-commutative)
+--   'Monoid'.
 module Janus.Tensor.Lower.CPU.BLIS
   ( -- * BLAS-3 / LAPACK Option Enums
     TriSide (..),
@@ -116,7 +116,6 @@ import Janus.SPMD.Types (ExpPair)
 import Janus.Tensor.Algebra
   ( ExpSemiringSIMD (..),
     StandardSR,
-    TensorMonoid (..),
     TensorScalar (..),
     TensorSemiring (..),
     TropicalMaxSR,
@@ -2453,7 +2452,7 @@ lowerTiledTransposeBatchedCPUWithIO usePar parThresh numCores0 trav mSched tile0
 --------------------------------------------------------------------------------
 
 -- | Work-efficient \(O(N)\) 2-pass reduce-then-scan parallel inclusive prefix
--- scan over ANY open-world (possibly non-commutative) 'TensorMonoid'.
+-- scan over ANY open-world (possibly non-commutative) 'Monoid'.
 --
 -- Cuts memory traffic from @4N@ (3-pass full intermediate buffer) down to
 -- @~2.5N@ across @P = numCores@ physical-core chunks:
@@ -2464,30 +2463,34 @@ lowerTiledTransposeBatchedCPUWithIO usePar parThresh numCores0 trav mSched tile0
 -- 3. **Pass 3 (Parallel over chunks @1..P-1@)**: Scans @src[c*cSz..)@
 --    starting from @blkTot[c]@ directly into @dst@!
 lowerTwoPassAssocScanCPU ::
-  forall op a m e.
-  (CmdParWorker m e, TensorMonoid op a) =>
-  Proxy op ->
+  forall a acc m e.
+  (CmdParWorker m e, TensorScalar a, TensorScalar acc) =>
+  Proxy acc ->
+  (forall m0 e0. (CmdParWorker m0 e0) => m0 (e0 acc)) ->
+  (forall m0 e0. (CmdParWorker m0 e0) => e0 a -> m0 (e0 acc)) ->
+  (forall m0 e0. (CmdParWorker m0 e0) => e0 acc -> e0 acc -> m0 (e0 acc)) ->
+  (forall m0 e0. (CmdParWorker m0 e0) => e0 acc -> m0 (e0 a)) ->
   Int -> -- physical core count
   e (Ptr a) ->
   e (Ptr a) ->
   e (Ptr Word8) ->
   Int ->
   m ()
-lowerTwoPassAssocScanCPU pOp numCores0 srcPtr dstPtr extraBuf nElems =
+lowerTwoPassAssocScanCPU _ emptyM injectM combineM finalizeM numCores0 srcPtr dstPtr extraBuf nElems =
   withJanusType @a @e $
-    withJanusType @(MonoidAcc op a) @e $
+    withJanusType @acc @e $
       withJanusType @Int64 @e $ do
         let nChunks = max 2 (min 32 (min (max 2 numCores0) (nElems `div` 256)))
             chunkSz = (nElems + nChunks - 1) `div` nChunks
             actualChunks = (nElems + chunkSz - 1) `div` chunkSz
-            blkTot = fromVoidPtr (toVoidPtr extraBuf) :: e (Ptr (MonoidAcc op a))
+            blkTot = fromVoidPtr (toVoidPtr extraBuf) :: e (Ptr acc)
 
         -- Pass 1: Chunk 0 scans directly to dst; chunks 1..(P-2) reduce in registers only!
         let args1 = LACons srcPtr (LACons dstPtr (LACons blkTot LANil))
         parallelForRangeM "tensor_scan_p1" 0 (fromIntegral (actualChunks - 1)) 1 args1 $
           \(_ :: e0 Int32) cLo cHi (LACons wSrc (LACons wDst (LACons wTot LANil))) ->
             withJanusType @a @e0 $
-              withJanusType @(MonoidAcc op a) @e0 $
+              withJanusType @acc @e0 $
                 withJanusType @Int64 @e0 $ do
                   let nE0 = fromIntegral nElems :: e0 Int64
                       cSz0 = fromIntegral chunkSz :: e0 Int64
@@ -2496,30 +2499,34 @@ lowerTwoPassAssocScanCPU pOp numCores0 srcPtr dstPtr extraBuf nElems =
                     let iLo = c * cSz0
                         iHiRaw = iLo + cSz0
                         iHi = ifThenElse (iHiRaw `lt` nE0) iHiRaw nE0
-                    accRef <- newRef (monoidEmpty pOp (Proxy @a))
+                    accRef <- emptyM >>= newRef
                     ifThenElseM_
                       (c `eq` 0)
                       ( rangeHintM hint iLo iHi $ \i -> do
                           x <- peekElemOff wSrc i
                           cur <- readRef accRef
-                          let nxt = monoidCombine @op @a pOp cur (monoidInject @op @a pOp x)
+                          inj <- injectM x
+                          nxt <- combineM cur inj
                           writeRef accRef nxt
-                          pokeElemOff wDst (monoidFinalize @op @a pOp nxt) i
+                          finOut <- finalizeM nxt
+                          pokeElemOff wDst finOut i
                       )
                       ( rangeHintM hint iLo iHi $ \i -> do
                           x <- peekElemOff wSrc i
                           cur <- readRef accRef
-                          writeRef accRef (monoidCombine @op @a pOp cur (monoidInject @op @a pOp x))
+                          inj <- injectM x
+                          nxt <- combineM cur inj
+                          writeRef accRef nxt
                       )
                     fin <- readRef accRef
                     pokeElemOff wTot fin c
 
         -- Pass 2: Serial exclusive prefix over actualChunks <= 32 totals
-        runRef <- newRef (monoidEmpty pOp (Proxy @a))
+        runRef <- emptyM >>= newRef
         rangeM 0 (fromIntegral (actualChunks - 1)) $ \c -> do
           tot <- peekElemOff blkTot c
           prev <- readRef runRef
-          let nxt = monoidCombine @op @a pOp prev tot
+          nxt <- combineM prev tot
           pokeElemOff blkTot nxt (c + 1)
           writeRef runRef nxt
 
@@ -2528,7 +2535,7 @@ lowerTwoPassAssocScanCPU pOp numCores0 srcPtr dstPtr extraBuf nElems =
         parallelForRangeM "tensor_scan_p3" 1 (fromIntegral actualChunks) 1 args3 $
           \(_ :: e0 Int32) cLo cHi (LACons wSrc (LACons wOff (LACons wDst LANil))) ->
             withJanusType @a @e0 $
-              withJanusType @(MonoidAcc op a) @e0 $
+              withJanusType @acc @e0 $
                 withJanusType @Int64 @e0 $ do
                   let nE0 = fromIntegral nElems :: e0 Int64
                       cSz0 = fromIntegral chunkSz :: e0 Int64
@@ -2542,9 +2549,11 @@ lowerTwoPassAssocScanCPU pOp numCores0 srcPtr dstPtr extraBuf nElems =
                     rangeHintM hint iLo iHi $ \i -> do
                       x <- peekElemOff wSrc i
                       cur <- readRef accRef
-                      let nxt = monoidCombine @op @a pOp cur (monoidInject @op @a pOp x)
+                      inj <- injectM x
+                      nxt <- combineM cur inj
                       writeRef accRef nxt
-                      pokeElemOff wDst (monoidFinalize @op @a pOp nxt) i
+                      finOut <- finalizeM nxt
+                      pokeElemOff wDst finOut i
 
 --------------------------------------------------------------------------------
 -- 6. Level-1 & Level-2 BLIS SIMD Contractions (DOT, GEMV, GEVM, TRACE)

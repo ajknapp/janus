@@ -75,7 +75,7 @@ import Janus.Tensor.AD.Prim
     withTypedDOF,
   )
 import Janus.Tensor.AD.Reverse (vjp)
-import Janus.Tensor.Algebra (AddOp, TensorCommMonoid, TensorMonoid, TensorScalar)
+import Janus.Tensor.Algebra (TensorScalar)
 import Janus.Tensor.DSL
   ( HNodesDSL (..),
     IxExpr (IxConst, IxPair, IxUnit),
@@ -293,7 +293,7 @@ withRealAdd ::
   forall a r.
   (TensorScalar a) =>
   r ->
-  ((TensorMonoid AddOp a, TensorCommMonoid AddOp a) => r) ->
+  ((Floating a, Ord a, Show a) => r) ->
   r
 withRealAdd fb k =
   case (eqT @a @Float, eqT @a @Double) of

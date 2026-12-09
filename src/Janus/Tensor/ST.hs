@@ -8,6 +8,7 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
+{-# LANGUAGE TypeFamilies #-}
 
 -- | Two algebraically stratified effectful builders for @Janus.Tensor@:
 --
@@ -16,8 +17,8 @@
 --    Pure and referentially transparent outside; supports arbitrary in-place
 --    algorithms inside.
 -- 2. 'AccumM': Dex-style write-only commutative-monoid accumulators
---    ('runAccum', 'accumWrite', 'parForAccum') parameterized by any open-world
---    'TensorCommMonoid'. Order-independent and 100% GPU/Argobots parallel!
+--    ('runAccum', 'accumWrite', 'parForAccum') parameterized by any Haskell
+--    'CommutativeMonoid'. Order-independent and 100% GPU/Argobots parallel!
 module Janus.Tensor.ST
   ( -- * Rank-2 Locally Stateful `TensorST`
     TRef (..),
@@ -39,6 +40,7 @@ module Janus.Tensor.ST
     forST_,
     parForST_,
     reduceST,
+    sumST,
     STSlice (..),
     mtabSlice2D,
     contractUpdateST,
@@ -50,6 +52,7 @@ module Janus.Tensor.ST
     AccumRef (..),
     AccumM,
     runAccum,
+    runAccumAdd,
     runAccumNode,
     accumWrite,
     parForAccum,
@@ -60,8 +63,9 @@ where
 import Control.Monad.State.Strict (State, execState, gets, modify', runState)
 import Data.Int (Int64)
 import qualified Data.Kind as K
+import Data.Monoid (Sum (..))
 import Data.Proxy (Proxy (..))
-import Janus.Tensor.Algebra (TensorCommMonoid, TensorMonoid, TensorScalar, TensorSemiring, someCommMonoid, someMonoid, someSemiring)
+import Janus.Tensor.Algebra (CommutativeMonoid, TensorScalar, TensorSemiring, someSemiring)
 import Janus.Tensor.Custom (OutIdx (..))
 import Janus.Tensor.IR
   ( AccumProgram (..),
@@ -78,6 +82,8 @@ import Janus.Tensor.IR
     STUpdateMode (..),
     TNode (..),
     Tab (..),
+    TensorCarrier (..),
+    TensorStorage,
     fromNode,
     liftRawNode,
     materialize,
@@ -91,6 +97,7 @@ import Janus.Tensor.IR
     mkRunSTOut,
     mkRunSTScalar,
     mkSTMultiCall,
+    reifyMonoid,
     unExpr,
   )
 import Janus.Tensor.Index (IxKind (..), IxSet (..), SIx)
@@ -217,17 +224,25 @@ parForST_ bodyFn = do
 -- existing 'TRef' inside 'TensorST' (SIMD horizontal reduction on CPU;
 -- cooperative warp\/block reduction on CUDA).
 reduceST ::
-  forall op i a s.
-  (IxSet i, TensorMonoid op a) =>
-  Proxy op ->
+  forall m i s.
+  (IxSet i, Monoid m, TensorCarrier m) =>
+  TRef s (TensorStorage m) ->
+  (IxExpr i -> m) ->
+  TensorST s ()
+reduceST (TRef rid) bodyFn = do
+  v <- allocSTVar
+  let sh = six @i
+      bodyE = unExpr (toStorageExpr (bodyFn (RIxVar v sh))) (v + 1)
+  emitST (STReduce (reifyMonoid @m) sh v bodyE rid)
+
+-- | Convenience wrapper for additive 'reduceST' via 'Data.Monoid.Sum'.
+sumST ::
+  forall i a s.
+  (IxSet i, TensorScalar a, Num a, Show a) =>
   TRef s a ->
   (IxExpr i -> Expr a) ->
   TensorST s ()
-reduceST _ (TRef rid) bodyFn = do
-  v <- allocSTVar
-  let sh = six @i
-      bodyE = unExpr (bodyFn (RIxVar v sh)) (v + 1)
-  emitST (STReduce (someMonoid @op @a) sh v bodyE rid)
+sumST ref bodyFn = reduceST ref (Sum . bodyFn)
 
 -- | 2D strided sub-matrix view into a mutable 'MTab' inside 'TensorST'.
 data STSlice s (a :: K.Type) = STSlice
@@ -363,7 +378,7 @@ runTensorSTScalar act =
 -- 2. Dex-Style Commutative-Monoid Accumulator (`AccumM`)
 --------------------------------------------------------------------------------
 
-data AccumRef s op (i :: IxKind) (a :: K.Type) = AccumRef
+data AccumRef s (m :: K.Type) (i :: IxKind) = AccumRef
   { accRefShape :: !(SIx i)
   }
 
@@ -372,20 +387,20 @@ data AccumBuildState i a = AccumBuildState
     abRevStmts :: ![AccumStmt i a]
   }
 
-newtype AccumM s op (i :: IxKind) (a :: K.Type) r = AccumM
-  { unAccumM :: State (AccumBuildState i a) r
+newtype AccumM s (m :: K.Type) (i :: IxKind) r = AccumM
+  { unAccumM :: State (AccumBuildState i (TensorStorage m)) r
   }
   deriving newtype (Functor, Applicative, Monad)
 
-emitAccum :: AccumStmt i a -> AccumM s op i a ()
+emitAccum :: AccumStmt i (TensorStorage m) -> AccumM s m i ()
 emitAccum stm = AccumM $ modify' (\st -> st {abRevStmts = stm : abRevStmts st})
 
-accumWrite :: AccumRef s op i a -> IxExpr i -> Expr a -> AccumM s op i a ()
+accumWrite :: (TensorCarrier m) => AccumRef s m i -> IxExpr i -> m -> AccumM s m i ()
 accumWrite _ ix val = do
   lvl <- AccumM (gets abNextVar)
-  emitAccum (AccumWrite ix (unExpr val lvl))
+  emitAccum (AccumWrite ix (unExpr (toStorageExpr val) lvl))
 
-parForAccum :: forall j s op i a. (IxSet j) => (IxExpr j -> AccumM s op i a ()) -> AccumM s op i a ()
+parForAccum :: forall j s m i. (IxSet j) => (IxExpr j -> AccumM s m i ()) -> AccumM s m i ()
 parForAccum bodyFn = do
   st0 <- AccumM (gets id)
   let v = abNextVar st0
@@ -394,7 +409,7 @@ parForAccum bodyFn = do
   AccumM $ modify' (\st -> st {abNextVar = abNextVar st1})
   emitAccum (AccumParFor sh v (reverse (abRevStmts st1)))
 
-whenAccum :: Expr Bool -> AccumM s op i a () -> AccumM s op i a ()
+whenAccum :: Expr Bool -> AccumM s m i () -> AccumM s m i ()
 whenAccum cond body = do
   st0 <- AccumM (gets id)
   let st1 = execState (unAccumM body) st0 {abRevStmts = []}
@@ -402,23 +417,30 @@ whenAccum cond body = do
   emitAccum (AccumWhen (unExpr cond (abNextVar st0)) (reverse (abRevStmts st1)))
 
 runAccumNode ::
-  forall op i a.
-  (IxSet i, TensorCommMonoid op a) =>
-  Proxy op ->
-  (forall s. AccumRef s op i a -> AccumM s op i a ()) ->
-  TNode i a
-runAccumNode _ bodyFn = TNode $ \lvl ->
+  forall m i.
+  (IxSet i, CommutativeMonoid m, TensorCarrier m) =>
+  (forall s. AccumRef s m i -> AccumM s m i ()) ->
+  TNode i (TensorStorage m)
+runAccumNode bodyFn = TNode $ \lvl ->
   let sh = six @i
       ref = AccumRef sh
       initSt = AccumBuildState {abNextVar = lvl, abRevStmts = []}
       finalSt = execState (unAccumM (bodyFn ref)) initSt
       prog = AccumProgram (reverse (abRevStmts finalSt))
-   in mkRunAccum (someCommMonoid @op @a) sh prog
+   in mkRunAccum (reifyMonoid @m) sh prog
 
 runAccum ::
-  forall op i a.
-  (IxSet i, TensorCommMonoid op a) =>
-  Proxy op ->
-  (forall s. AccumRef s op i a -> AccumM s op i a ()) ->
+  forall m i.
+  (IxSet i, CommutativeMonoid m, TensorCarrier m) =>
+  (forall s. AccumRef s m i -> AccumM s m i ()) ->
+  Tab i m
+runAccum f = fmap fromStorageExpr (fromNode (runAccumNode f))
+
+-- | Convenience wrapper for additive 'runAccum' over @Sum (Expr a)@, returning
+-- the unwrapped @Tab i (Expr a)@.
+runAccumAdd ::
+  forall i a.
+  (IxSet i, TensorScalar a, Num a, Show a) =>
+  (forall s. AccumRef s (Sum (Expr a)) i -> AccumM s (Sum (Expr a)) i ()) ->
   Tab i (Expr a)
-runAccum p f = fromNode (runAccumNode p f)
+runAccumAdd f = fmap getSum (runAccum f)

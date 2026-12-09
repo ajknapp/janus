@@ -45,7 +45,6 @@ where
 import Data.Complex (Complex)
 import Data.Int (Int64)
 import qualified Data.Map.Strict as Map
-import Data.Proxy (Proxy (..))
 import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (eqT)
 import Janus.Tensor.AD.Implicit
@@ -71,10 +70,9 @@ import Janus.Tensor.AD.Types
     zeroRawNode,
   )
 import Janus.Tensor.Algebra
-  ( AddOp,
-    RealPart,
+  ( RealPart,
     StandardSR,
-    TensorCommMonoid,
+    Sum (..),
     TensorScalar,
     TensorSemiring,
     someSemiring,
@@ -110,7 +108,7 @@ import Janus.Tensor.IR
   )
 import Janus.Tensor.Index (IxFin, IxKind (..), IxSet (..), SIx (..), eqSIx, sixFlatDims)
 import Janus.Tensor.Lower.CPU.BLIS (TriDiag (..), TriSide (..), TriTrans (..), TriUplo (..))
-import Janus.Tensor.ST (accumWrite, parForAccum, runAccum)
+import Janus.Tensor.ST (accumWrite, parForAccum, runAccumAdd)
 
 --------------------------------------------------------------------------------
 -- 1. Real / Complex Matrix Helpers (Zero-Overhead on Real Scalars)
@@ -125,8 +123,6 @@ withLinalgDict ::
       Floating (RealPart a),
       Ord (RealPart a),
       Show (RealPart a),
-      TensorCommMonoid AddOp a,
-      TensorCommMonoid AddOp (RealPart a),
       TensorSemiring StandardSR a
     ) =>
     r
@@ -628,9 +624,9 @@ luFactorADRule luFn trsmFn =
                       gMat = trsmFn SideRight UpperTri ConjTrans NonUnitDiag luTab t1
                       -- Scatter P^T * G: row perm[i] receives row i of G
                       barA :: Tab (IxProd n n) (Expr a)
-                      barA = runAccum (Proxy @AddOp) $ \acc ->
+                      barA = runAccumAdd $ \acc ->
                         parForAccum @(IxProd n n) $ \(IxPair i j) ->
-                          accumWrite acc (IxPair (IxOrd @n (permTab ! i)) j) (gMat ! IxPair i j)
+                          accumWrite acc (IxPair (IxOrd @n (permTab ! i)) j) (Sum (gMat ! IxPair i j))
                    in [toRawBox barA]
             _ -> error "luFactorADRule(VJP): arity or type mismatch"
       }

@@ -38,7 +38,6 @@ import Control.Monad.Reader (ask)
 import Data.List (isInfixOf, nub, sort)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust, isNothing)
-import Data.Proxy (Proxy (..))
 import qualified Data.Vector.Storable as VS
 import Foreign.Marshal.Array (allocaArray, peekArray, pokeArray)
 import Janus.Backend.C.Build (CBuildConfig, cBuildConfigCFlags, cBuildConfigCacheDir, defaultCBuildConfig)
@@ -479,7 +478,7 @@ testCPUBLISAndCodegen =
     let nScan = 512
         scanVec = VS.generate nScan (\k -> fromIntegral ((k * 13) `mod` 19 - 9) * 0.1 :: Double)
         scanFn :: Tab (IxFin 512) (Expr Double) -> Tab (IxFin 512) (Expr Double)
-        scanFn = assocScanIx (Proxy @AddOp)
+        scanFn = fmap getSum . assocScan . fmap Sum
     refScan <- runTensorIO (defaultCompileConfig {ccAssocScanMode = AssocScanSerial}) emptyDimEnv scanFn scanVec
     outScanC <- runTensorC bCfg (ilpCpu {ccAssocScanMode = AssocScanKoggeStone}) emptyDimEnv scanFn scanVec
     (dfScan, _) <- runTensorDejaFu (ilpCpu {ccAssocScanMode = AssocScanKoggeStone}) 4 emptyDimEnv scanFn scanVec
@@ -599,7 +598,7 @@ testAllInternalOpsLayoutLowering =
           Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Float) ->
           Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Float)
         autoScanTrans xs =
-          let s = letTab (assocScanIx (Proxy @AddOp) xs)
+          let s = letTab (fmap getSum (assocScan (fmap Sum xs)))
               st = transposeTab s
            in forIx @(IxProd (IxFin 16) (IxFin 16)) $ \ij -> (st ! ij) * 2.0 + 1.0
         autoPlanTrans = optimizeToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn autoScanTrans)
@@ -699,7 +698,7 @@ testAllInternalOpsLayoutLowering =
           Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double) ->
           Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double)
         assocScanLayProg lay xs =
-          let sc = withLayoutHint lay $ letTab $ assocScanIx (Proxy @AddOp) xs
+          let sc = withLayoutHint lay $ letTab $ fmap getSum (assocScan (fmap Sum xs))
               scT = transposeTab sc
            in forIx @(IxProd (IxFin 8) (IxFin 8)) $ \ij -> (sc ! ij) + 0.25 * (scT ! ij)
     refSeqScan <- runTensorIO defaultCompileConfig emptyDimEnv (seqScanLayProg (rowMajorLayout 2)) vec64
@@ -729,9 +728,9 @@ testAllInternalOpsLayoutLowering =
           let accT =
                 withLayoutHint lay $
                   letTab $
-                    runAccum (Proxy @AddOp) $ \ref ->
+                    runAccumAdd $ \ref ->
                       parForAccum @(IxFin 35) $ \j@(IxOrd jOrd) ->
-                        accumWrite ref (IxPair (IxOrd (remT jOrd 5)) (IxOrd (remT (jOrd * 2) 7))) (xs ! j)
+                        accumWrite ref (IxPair (IxOrd (remT jOrd 5)) (IxOrd (remT (jOrd * 2) 7))) (Sum (xs ! j))
               accTT = transposeTab accT
            in forIx @(IxProd (IxFin 5) (IxFin 7)) $ \ij@(IxPair i j) ->
                 (accT ! ij) + 0.5 * (accTT ! IxPair j i)
@@ -746,9 +745,9 @@ testAllInternalOpsLayoutLowering =
           let accT =
                 withLayoutHint hilbert2D $
                   letTab $
-                    runAccum (Proxy @AddOp) $ \ref ->
+                    runAccumAdd $ \ref ->
                       parForAccum @(IxFin 6) $ \j@(IxOrd jOrd) ->
-                        accumWrite ref (IxPair (IxOrd (remT jOrd 3)) (IxOrd (remT (jOrd + 1) 3))) (xs ! j)
+                        accumWrite ref (IxPair (IxOrd (remT jOrd 3)) (IxOrd (remT (jOrd + 1) 3))) (Sum (xs ! j))
            in forIx @(IxProd (IxFin 3) (IxFin 3)) (\ij -> (accT ! ij) * 2.0)
     refAccSmall <- runTensorIO defaultCompileConfig emptyDimEnv accSmallProg srcSmall
     (eAccDF, _) <- runTensorDejaFu (ilpCpuPar {ccParallelThreshold = 2}) 2 emptyDimEnv accSmallProg srcSmall

@@ -31,7 +31,6 @@ module Janus.Examples.ConjugateGradientPDE
   )
 where
 
-import Data.Proxy (Proxy (..))
 import qualified Data.Vector.Storable as VS
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
@@ -47,8 +46,7 @@ import Janus.Examples.Common.Plot
     writeLineSVGWith,
   )
 import Janus.Tensor
-  ( AddOp,
-    Expr,
+  ( Expr,
     IxExpr (IxOrd, IxPair),
     IxFin,
     IxProd,
@@ -65,9 +63,9 @@ import Janus.Tensor
     newTRef,
     readMTab,
     readTRef,
-    reduceST,
     runTensorST,
     select,
+    sumST,
     writeMTab,
     writeTRef,
     (!),
@@ -143,7 +141,7 @@ cgSolveKernel kappa rhs =
           rsNewRef <- newTRef (0.0 :: Expr Double)
 
           -- rsOld = <r, r>
-          reduceST (Proxy @AddOp) rsOldRef $ \(ij :: IxExpr GridIx) ->
+          sumST rsOldRef $ \(ij :: IxExpr GridIx) ->
             let rv = liveMTab rM ! ij in rv * rv
 
           forST_ @IterIx $ \it -> do
@@ -161,7 +159,7 @@ cgSolveKernel kappa rhs =
               writeMTab apM ij (diagCoeff * center - (up + down + left + right) * invH2)
 
             -- pAp = <p, Ap>
-            reduceST (Proxy @AddOp) pApRef $ \(ij :: IxExpr GridIx) ->
+            sumST pApRef $ \(ij :: IxExpr GridIx) ->
               (liveMTab pM ! ij) * (liveMTab apM ! ij)
             pAp <- readTRef pApRef
             let active = rsOld .> 1.0e-28
@@ -177,7 +175,7 @@ cgSolveKernel kappa rhs =
               writeMTab rM ij (rv - alpha * apv)
 
             -- rsNew = <r, r>
-            reduceST (Proxy @AddOp) rsNewRef $ \(ij :: IxExpr GridIx) ->
+            sumST rsNewRef $ \(ij :: IxExpr GridIx) ->
               let rv = liveMTab rM ! ij in rv * rv
             rsNew <- readTRef rsNewRef
             let beta = select active (rsNew / select (rsOld .> 1.0e-30) rsOld 1.0) 0.0

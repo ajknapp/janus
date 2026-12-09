@@ -61,7 +61,7 @@ import qualified Data.Set as Set
 import qualified Data.Text as Text
 import Data.Type.Equality ((:~:) (..))
 import Janus.Backend.C.Hardware (HardwareProfile)
-import Janus.Tensor.Algebra (SomeCommMonoid, SomeMonoid, SomeSemiring, TensorScalar)
+import Janus.Tensor.Algebra (SomeSemiring, TensorScalar)
 import Janus.Tensor.Compile.Layout (TensorLayout)
 import Janus.Tensor.Compile.LoopSchedule (ClusterSchedule)
 import Janus.Tensor.Compile.Schedule (BufferSlot)
@@ -77,6 +77,7 @@ import Janus.Tensor.IR
     HNodeArgs (..),
     IxExpr (..),
     KernelCall (..),
+    MonoidSpec,
     RawExpr (..),
     RawNode (..),
     STMTabSlice (..),
@@ -146,7 +147,7 @@ data SomeSeqScanOp where
       sasManifest :: !Bool,
       sasNumElems :: !Int,
       sasElemBytes :: !Int,
-      sasMonoid :: !(SomeMonoid a),
+      sasMonoid :: !(MonoidSpec a),
       sasInputExpr :: !(RawExpr a)
     } ->
     SomeSeqScanOp
@@ -162,7 +163,7 @@ data SomeScatterOp where
   SomeScatterOp ::
     (TensorScalar a) =>
     { scDigest :: !Digest,
-      scCommMonoid :: !(SomeCommMonoid a),
+      scCommMonoid :: !(MonoidSpec a),
       scDstShape :: !(SIx i),
       scDstElems :: !Int,
       scElemBytes :: !Int,
@@ -224,7 +225,7 @@ data FusedCluster where
   ClusterAssocScan ::
     (TensorScalar a) =>
     { casId :: !Int,
-      casMonoid :: !(SomeMonoid a),
+      casMonoid :: !(MonoidSpec a),
       casShape :: !(SIx i),
       casNumElems :: !Int,
       casIxVar :: !Int,
@@ -268,7 +269,7 @@ data FusedCluster where
     (TensorScalar a) =>
     { craId :: !Int,
       craDigest :: !Digest,
-      craCommMonoid :: !(SomeCommMonoid a),
+      craCommMonoid :: !(MonoidSpec a),
       craShape :: !(SIx i),
       craNumElems :: !Int,
       craElemBytes :: !Int,

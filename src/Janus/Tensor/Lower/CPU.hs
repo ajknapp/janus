@@ -40,6 +40,13 @@ module Janus.Tensor.Lower.CPU
     emptyHostInputs,
     bindHostInput,
 
+    -- * Reified Monoid Lowering & Hardware Atomics (Reused by CUDA Lowering)
+    LoweredMonoid (..),
+    lowerMonoidSpec,
+    evalMonoidEmptyValE,
+    evalMonoidCombineValE,
+    monoidSpecAtomicUpdate,
+
     -- * Shared Expression & Index Evaluators (Reused by CUDA Lowering)
     SomeExp (..),
     SomeMTabPtr (..),
@@ -137,6 +144,10 @@ import Janus.Backend.C.Hardware
     MathPrecisionPolicy (..),
     defaultCPUProfile,
   )
+import Janus.Backend.C.CUDA.Atomic
+  ( CmdAtomicAdd (..),
+    CmdAtomicMinMax (..),
+  )
 import Janus.Backend.C.LinuxX86_64 (LinuxX86_64, LinuxX86_64CCSE, LinuxX86_64CMCSE)
 import Janus.Command.Cond (CmdCond (..), whenM_)
 import Janus.Command.Memory
@@ -172,23 +183,26 @@ import Janus.Expression.SIMD
     ExpSIMDCmp (..),
     ExpSIMDFloat (..),
     ExpSIMDMask (..),
+    ExpSIMDReduce (..),
     ExpSIMDVec (..),
     SIMDShape,
   )
 import Janus.Expression.SpecialMath (ExpSpecialMath (..))
 import Janus.Typed (JanusTyped)
-import Janus.SPMD.Types (ExpPair (..))
+import Janus.SPMD.Types (ExpPair (..), SIMDPair)
 import Janus.Tensor.Algebra
   ( CmdAtomicAll,
-    ExpMonoidSIMD (..),
-    SomeCommMonoid (..),
-    SomeMonoid (..),
     SomeSemiring (..),
     StandardSR,
-    TensorCommMonoid (..),
-    TensorMonoid (..),
     TensorScalar (..),
     TensorSemiring (..),
+    atomicAddComplex,
+    genericAtomicCAS32UpdateM,
+    genericAtomicCAS64UpdateM,
+    onlineLSECombine,
+    onlineLSEEmpty,
+    onlineLSEFinalize,
+    onlineLSEInject,
   )
 import Janus.Tensor.Compile.Cluster
   ( ClusterPlan (..),
@@ -268,6 +282,8 @@ import Janus.Tensor.IR
     HNodeArgs (..),
     IxExpr (..),
     KernelCall (..),
+    MonoidFastKind (..),
+    MonoidSpec (..),
     RawExpr (..),
     RawNode (..),
     STMTabSlice (..),
@@ -286,6 +302,7 @@ import Janus.Tensor.IR
     ixExprShape,
     kernelOutDigest,
     materialize,
+    monoidSpecAccBytes,
     rawExprDigest,
     rawNodeDigest,
     rawNodeShape,
@@ -328,7 +345,7 @@ import Janus.Tensor.Lower.CPU.BLIS
     writePtrWithLayout,
   )
 import Janus.Tensor.Lower.Vectorize
-  ( SimdReduceOpTag (..),
+  ( SimdReduceOp (..),
     Stencil1DMatch (..),
     TiledPermuteNDMatch (..),
     TopReduceMatch (..),
@@ -467,11 +484,11 @@ data SomeMTabPtr (e :: K.Type -> K.Type) where
 data LowerEnv (m :: K.Type -> K.Type) (e :: K.Type -> K.Type) = LowerEnv
   { leDimEnv :: !DimEnv,
     leInputs :: !(Map.Map Text.Text (e (Ptr Word8))),
-    leScratch :: !(e (Ptr Word8)),
+    leScratch :: e (Ptr Word8),
     leSlots :: !(Map.Map Digest BufferSlot),
     leAliases :: !(Map.Map Digest Digest),
-    leRootDigest :: !Digest,
-    leRootOut :: !(e (Ptr Word8)),
+    leRootDigest :: Digest,
+    leRootOut :: e (Ptr Word8),
     -- | Direct-write caller-owned output buffers for multi-output AD graphs.
     leExtraOuts :: !(Map.Map Digest (e (Ptr Word8))),
     -- | Physical N-D buffer layouts & concrete axis extents from Phase-1 MILP.
@@ -725,17 +742,22 @@ evalExprE env = \case
     withJanusType @a @e $ do
       ord <- evalIxE env ix
       readNodeElemE env node ord
-  EReduce _ (SomeMonoid (pOp :: Proxy op)) s v body ->
-    withJanusType @(MonoidAcc op a) @e $ do
-      let n = fromIntegral (sixEvalSize (leDimEnv env) s) :: e Int64
-      accRef <- newRef (monoidEmpty pOp (Proxy @a))
-      rangeM 0 n $ \i -> do
-        let env' = env {leIxVars = IM.insert v i (leIxVars env)}
-        val <- evalExprE env' body
-        cur <- readRef accRef
-        writeRef accRef (monoidCombine @op @a pOp cur (monoidInject @op @a pOp val))
-      fin <- readRef accRef
-      pure (monoidFinalize @op @a pOp fin)
+  EReduce _ mon s v body ->
+    case lowerMonoidSpec mon of
+      LoweredMonoid (_ :: Proxy acc) emptyM injectM combineM finalizeM ->
+        withJanusType @acc @e $ do
+          let dEnv = leDimEnv env
+              n = fromIntegral (sixEvalSize dEnv s) :: e Int64
+          accRef <- emptyM dEnv >>= newRef
+          rangeM 0 n $ \i -> do
+            let env' = env {leIxVars = IM.insert v i (leIxVars env)}
+            val <- evalExprE env' body
+            cur <- readRef accRef
+            inj <- injectM dEnv val
+            nxt <- combineM dEnv cur inj
+            writeRef accRef nxt
+          fin <- readRef accRef
+          finalizeM dEnv fin
   EScalarPrim _ spec args -> do
     hArgs <- evalHArgs args
     pure (spLower spec hArgs)
@@ -835,47 +857,204 @@ writeDigestElemE ::
 writeDigestElemE env dig val flatOrd =
   writePtrWithLayout (digestLayoutInfo env dig) (lookupDigestPtr @a dig env) val flatOrd
 
+cleanMonoidEnv :: DimEnv -> LowerEnv m e
+cleanMonoidEnv dEnv =
+  LowerEnv
+    { leDimEnv = dEnv,
+      leInputs = Map.empty,
+      leScratch = error "cleanMonoidEnv: MonoidSpec cannot access scratchpad",
+      leSlots = Map.empty,
+      leAliases = Map.empty,
+      leRootDigest = error "cleanMonoidEnv: MonoidSpec cannot access root digest",
+      leRootOut = error "cleanMonoidEnv: MonoidSpec cannot access root output",
+      leExtraOuts = Map.empty,
+      leLayouts = Map.empty,
+      leLayoutDims = Map.empty,
+      leIxVars = IM.empty,
+      leScalarVars = IM.empty,
+      leSTRefs = IM.empty,
+      leSTMTabs = IM.empty
+    }
+
+evalMonoidEmptyValE ::
+  forall a m e.
+  (CmdJanus m e, CmdStackArray m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double, TensorScalar a) =>
+  DimEnv ->
+  MonoidSpec a ->
+  m (e a)
+evalMonoidEmptyValE dEnv ms = evalExprE (cleanMonoidEnv dEnv) (msEmpty ms)
+
+evalMonoidCombineValE ::
+  forall a m e.
+  (CmdJanus m e, CmdStackArray m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double, TensorScalar a) =>
+  DimEnv ->
+  MonoidSpec a ->
+  e a ->
+  e a ->
+  m (e a)
+evalMonoidCombineValE dEnv ms lhs rhs =
+  withJanusType @a @e $ do
+    lhs' <- if msShareLhs ms then letM lhs else pure lhs
+    rhs' <- if msShareRhs ms then letM rhs else pure rhs
+    let mEnv =
+          (cleanMonoidEnv dEnv)
+            { leScalarVars =
+                IM.fromList
+                  [ (msLhsVar ms, SomeExp lhs'),
+                    (msRhsVar ms, SomeExp rhs')
+                  ]
+            }
+    evalExprE mEnv (msCombine ms)
+
+data LoweredMonoid (a :: K.Type) where
+  LoweredMonoid ::
+    (TensorScalar a, TensorScalar acc) =>
+    { lmAccProxy :: !(Proxy acc),
+      lmEmpty ::
+        forall m e.
+        (CmdJanus m e, CmdStackArray m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double) =>
+        DimEnv ->
+        m (e acc),
+      lmInject ::
+        forall m e.
+        (CmdJanus m e, CmdStackArray m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double) =>
+        DimEnv ->
+        e a ->
+        m (e acc),
+      lmCombine ::
+        forall m e.
+        (CmdJanus m e, CmdStackArray m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double) =>
+        DimEnv ->
+        e acc ->
+        e acc ->
+        m (e acc),
+      lmFinalize ::
+        forall m e.
+        (CmdJanus m e, CmdStackArray m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double) =>
+        DimEnv ->
+        e acc ->
+        m (e a)
+    } ->
+    LoweredMonoid a
+
+lowerMonoidSpec :: forall a. (TensorScalar a) => MonoidSpec a -> LoweredMonoid a
+lowerMonoidSpec ms =
+  case msFastKind ms of
+    MonoidFastLogAddExp
+      | Just Refl <- eqT @a @Float ->
+          LoweredMonoid
+            { lmAccProxy = Proxy @(SIMDPair Float Float),
+              lmEmpty = \_ -> pure onlineLSEEmpty,
+              lmInject = \_ x -> pure (onlineLSEInject x),
+              lmCombine = \_ p1 p2 -> pure (onlineLSECombine p1 p2),
+              lmFinalize = \_ p -> pure (onlineLSEFinalize p)
+            }
+      | Just Refl <- eqT @a @Double ->
+          LoweredMonoid
+            { lmAccProxy = Proxy @(SIMDPair Double Double),
+              lmEmpty = \_ -> pure onlineLSEEmpty,
+              lmInject = \_ x -> pure (onlineLSEInject x),
+              lmCombine = \_ p1 p2 -> pure (onlineLSECombine p1 p2),
+              lmFinalize = \_ p -> pure (onlineLSEFinalize p)
+            }
+    _ ->
+      LoweredMonoid
+        { lmAccProxy = Proxy @a,
+          lmEmpty = \dEnv -> evalMonoidEmptyValE dEnv ms,
+          lmInject = \_ x -> pure x,
+          lmCombine = \dEnv l r -> evalMonoidCombineValE dEnv ms l r,
+          lmFinalize = \_ x -> pure x
+        }
+
+monoidSpecAtomicUpdate ::
+  forall a m e.
+  (CmdAtomicAll m e, CmdStackArray m e, ExpSpecialMath e Float, ExpSpecialMath e Double, TensorScalar a) =>
+  DimEnv ->
+  MonoidSpec a ->
+  e (Ptr a) ->
+  e a ->
+  m ()
+monoidSpecAtomicUpdate dEnv ms ptr val =
+  withJanusType @a @e $
+    case msFastKind ms of
+      MonoidFastAdd
+        | Just Refl <- eqT @a @Float -> atomicAddPtr ptr val >> pure ()
+        | Just Refl <- eqT @a @Double -> atomicAddPtr ptr val >> pure ()
+        | Just Refl <- eqT @a @Int32 -> atomicAddPtr ptr val >> pure ()
+        | Just Refl <- eqT @a @Int64 -> atomicAddPtr ptr val >> pure ()
+        | Just Refl <- eqT @a @Word32 -> atomicAddPtr ptr val >> pure ()
+        | Just Refl <- eqT @a @Word64 -> atomicAddPtr ptr val >> pure ()
+        | Just Refl <- eqT @a @(Complex Float) -> atomicAddComplex @Float ptr val
+        | Just Refl <- eqT @a @(Complex Double) -> atomicAddComplex @Double ptr val
+      MonoidFastMax
+        | Just Refl <- eqT @a @Float -> atomicMaxPtr ptr val >> pure ()
+        | Just Refl <- eqT @a @Double -> atomicMaxPtr ptr val >> pure ()
+        | Just Refl <- eqT @a @Int32 -> atomicMaxPtr ptr val >> pure ()
+        | Just Refl <- eqT @a @Int64 -> atomicMaxPtr ptr val >> pure ()
+        | Just Refl <- eqT @a @Word32 -> atomicMaxPtr ptr val >> pure ()
+        | Just Refl <- eqT @a @Word64 -> atomicMaxPtr ptr val >> pure ()
+      MonoidFastMin
+        | Just Refl <- eqT @a @Float -> atomicMinPtr ptr val >> pure ()
+        | Just Refl <- eqT @a @Double -> atomicMinPtr ptr val >> pure ()
+        | Just Refl <- eqT @a @Int32 -> atomicMinPtr ptr val >> pure ()
+        | Just Refl <- eqT @a @Int64 -> atomicMinPtr ptr val >> pure ()
+        | Just Refl <- eqT @a @Word32 -> atomicMinPtr ptr val >> pure ()
+        | Just Refl <- eqT @a @Word64 -> atomicMinPtr ptr val >> pure ()
+      _ ->
+        if sizeOf (undefined :: a) == 4
+          then genericAtomicCAS32UpdateM (evalMonoidCombineValE dEnv ms) ptr val
+          else
+            if sizeOf (undefined :: a) == 8
+              then genericAtomicCAS64UpdateM (evalMonoidCombineValE dEnv ms) ptr val
+              else do
+                cur <- peek ptr
+                nxt <- evalMonoidCombineValE dEnv ms cur val
+                poke ptr nxt
+
 -- | Atomically accumulate @val@ into manifest buffer @dig@ at logical flat
--- row-major ordinal @flatOrd@ using commutative monoid @op@, honoring any
+-- row-major ordinal @flatOrd@ using commutative monoid @ms@, honoring any
 -- non-default physical 'TensorLayout' (and skipping out-of-memory masked cells).
 atomicUpdateDigestElemE ::
-  forall op a m e.
-  (CmdJanus m e, CmdAtomicAll m e, TensorCommMonoid op a) =>
-  Proxy op ->
+  forall a m e.
+  (CmdJanus m e, CmdAtomicAll m e, CmdStackArray m e, ExpSpecialMath e Float, ExpSpecialMath e Double, TensorScalar a) =>
+  MonoidSpec a ->
   LowerEnv m e ->
   Digest ->
   e Int64 ->
   e a ->
   m ()
-atomicUpdateDigestElemE pOp env dig flatOrd val =
+atomicUpdateDigestElemE ms env dig flatOrd val =
   withJanusType @a @e $
     let dstP = lookupDigestPtr @a dig env
+        dEnv = leDimEnv env
      in case digestLayoutInfo env dig of
           Just (lay, dims) -> do
             coords <- decomposeFlatRowMajorM dims flatOrd
             addr <- evalLayoutAddrM dims lay coords
             if not (layoutRequiresMasking lay)
-              then monoidAtomicUpdate @op @a pOp (ptrIndex dstP (laeOffset addr)) val
-              else whenM_ (laeInMemory addr) (monoidAtomicUpdate @op @a pOp (ptrIndex dstP (laeOffset addr)) val)
-          Nothing -> monoidAtomicUpdate @op @a pOp (ptrIndex dstP flatOrd) val
+              then monoidSpecAtomicUpdate @a dEnv ms (ptrIndex dstP (laeOffset addr)) val
+              else whenM_ (laeInMemory addr) (monoidSpecAtomicUpdate @a dEnv ms (ptrIndex dstP (laeOffset addr)) val)
+          Nothing -> monoidSpecAtomicUpdate @a dEnv ms (ptrIndex dstP flatOrd) val
 
 -- | Non-atomic serial accumulation @dst[flatOrd] = dst[flatOrd] <> val@ into
 -- manifest buffer @dig@, honoring any non-default physical 'TensorLayout'.
 serialUpdateDigestElemE ::
-  forall op a m e.
-  (CmdJanus m e, ExpPair e, TensorCommMonoid op a) =>
-  Proxy op ->
+  forall a m e.
+  (CmdJanus m e, CmdStackArray m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double, TensorScalar a) =>
+  MonoidSpec a ->
   LowerEnv m e ->
   Digest ->
   e Int64 ->
   e a ->
   m ()
-serialUpdateDigestElemE pOp env dig flatOrd val =
+serialUpdateDigestElemE ms env dig flatOrd val =
   withJanusType @a @e $
     let dstP = lookupDigestPtr @a dig env
+        dEnv = leDimEnv env
         updAt off = do
           cur <- peekElemOff dstP off
-          pokeElemOff dstP (commMonoidCombineVal pOp cur val) off
+          nxt <- evalMonoidCombineValE dEnv ms cur val
+          pokeElemOff dstP nxt off
      in case digestLayoutInfo env dig of
           Just (lay, dims) -> do
             coords <- decomposeFlatRowMajorM dims flatOrd
@@ -906,10 +1085,16 @@ evalClusterBindings env idx (SomeClusterBinding dig sVar isMan _ _ (expr :: RawE
 
 evalLitE :: forall e a. (ExpJanus e, TensorScalar a) => a -> e a
 evalLitE v
-  | Just Refl <- eqT @a @Float = realToFrac v
-  | Just Refl <- eqT @a @Double = realToFrac v
-  | Just Refl <- eqT @a @(Complex Float) = let r :+ im = v in mkComplex (realToFrac r) (realToFrac im)
-  | Just Refl <- eqT @a @(Complex Double) = let r :+ im = v in mkComplex (realToFrac r) (realToFrac im)
+  | Just Refl <- eqT @a @Float =
+      if isInfinite v
+        then if v < 0 then negate (1 / 0) else (1 / 0)
+        else if isNaN v then (0 / 0) else realToFrac v
+  | Just Refl <- eqT @a @Double =
+      if isInfinite v
+        then if v < 0 then negate (1 / 0) else (1 / 0)
+        else if isNaN v then (0 / 0) else realToFrac v
+  | Just Refl <- eqT @a @(Complex Float) = let r :+ im = v in mkComplex (evalLitE r) (evalLitE im)
+  | Just Refl <- eqT @a @(Complex Double) = let r :+ im = v in mkComplex (evalLitE r) (evalLitE im)
   | Just Refl <- eqT @a @Int32 = fromIntegral v
   | Just Refl <- eqT @a @Int64 = fromIntegral v
   | Just Refl <- eqT @a @Word32 = fromIntegral v
@@ -1192,9 +1377,9 @@ data STLowerHooks m e = STLowerHooks
       [STStmt] ->
       m (),
     sthReduce ::
-      forall op i a.
-      (TensorMonoid op a) =>
-      Proxy op ->
+      forall i a.
+      (TensorScalar a) =>
+      MonoidSpec a ->
       SIx i ->
       Int ->
       RawExpr a ->
@@ -1277,27 +1462,32 @@ defaultSerialSTHooks = hooks
 
 -- | Portable serial monoid reduction for 'STReduce'.
 evalSTReduceSerial ::
-  forall op i a m e.
-  (CmdJanus m e, CmdStackArray m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double, TensorMonoid op a) =>
-  Proxy op ->
+  forall i a m e.
+  (CmdJanus m e, CmdStackArray m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double, TensorScalar a) =>
+  MonoidSpec a ->
   SIx i ->
   Int ->
   RawExpr a ->
   Int ->
   LowerEnv m e ->
   m ()
-evalSTReduceSerial pOp sh v bodyE rid env =
-  withJanusType @a @e $
-    withJanusType @(MonoidAcc op a) @e $ do
-      let n = fromIntegral (sixEvalSize (leDimEnv env) sh) :: e Int64
-      accRef <- newRef (monoidEmpty pOp (Proxy @a))
-      rangeHintM (LoopHint (Just 4) True 1) 0 n $ \i -> do
-        let env' = env {leIxVars = IM.insert v i (leIxVars env)}
-        val <- evalExprE env' bodyE
-        cur <- readRef accRef
-        writeRef accRef (monoidCombine @op @a pOp cur (monoidInject @op @a pOp val))
-      fin <- monoidFinalize @op @a pOp <$> readRef accRef
-      writeSTRefVal env rid fin
+evalSTReduceSerial mon sh v bodyE rid env =
+  case lowerMonoidSpec mon of
+    LoweredMonoid (_ :: Proxy acc) emptyM injectM combineM finalizeM ->
+      withJanusType @a @e $
+        withJanusType @acc @e $ do
+          let dEnv = leDimEnv env
+              n = fromIntegral (sixEvalSize dEnv sh) :: e Int64
+          accRef <- emptyM dEnv >>= newRef
+          rangeHintM (LoopHint (Just 4) True 1) 0 n $ \i -> do
+            let env' = env {leIxVars = IM.insert v i (leIxVars env)}
+            val <- evalExprE env' bodyE
+            cur <- readRef accRef
+            inj <- injectM dEnv val
+            nxt <- combineM dEnv cur inj
+            writeRef accRef nxt
+          fin <- readRef accRef >>= finalizeM dEnv
+          writeSTRefVal env rid fin
 
 writeSTRefVal ::
   forall a m e.
@@ -1457,8 +1647,8 @@ evalSTStmtWithHooks hooks extraBuf extraOff env inits = \case
   STParFor sh v body -> do
     sthParFor hooks extraBuf extraOff env inits sh v body
     pure (env, extraOff)
-  STReduce (SomeMonoid (pOp :: Proxy op)) sh v bodyE rid -> do
-    sthReduce hooks pOp sh v bodyE rid env
+  STReduce mon sh v bodyE rid -> do
+    sthReduce hooks mon sh v bodyE rid env
     pure (env, extraOff)
   STContractUpdate (SomeSemiring (pSR :: Proxy sr)) mode sA sB sC tri -> do
     sthContractUpdate hooks pSR mode sA sB sC tri env
@@ -2268,10 +2458,9 @@ lowerStageCPU simdDict cfg mTreeOverride extraBaseOff env (SomeStage dig node nE
             let srcPtr = lookupNodePtr inner wEnv
                 dstPtr = lookupNodePtr node wEnv
              in lowerReindexSlice (leDimEnv wEnv) morph srcPtr dstPtr lo hi
-    NScatter _ (SomeCommMonoid (pOp :: Proxy op)) _ sj v dstIx valE -> do
-      -- Zero-initialize output with commMonoidZeroVal, then scatter (eliding atomics on serial path!).
+    NScatter _ cm _ sj v dstIx valE -> do
       let initOut :: forall m0 e0. (CmdParWorker m0 e0) => LowerEnv m0 e0 -> e0 Int64 -> e0 Int64 -> m0 ()
-          initOut wEnv lo hi = lowerFillZero pOp (lookupNodePtr node wEnv) lo hi
+          initOut wEnv lo hi = lowerFillZero (leDimEnv wEnv) cm (lookupNodePtr node wEnv) lo hi
       dispatchRangeCPU cfg "tensor_scat_init" nElems env initOut
       let nSrc = sixEvalSize (leDimEnv env) sj
           isPar = ccUseParallel cfg && nSrc >= ccParallelThreshold cfg
@@ -2282,7 +2471,7 @@ lowerStageCPU simdDict cfg mTreeOverride extraBaseOff env (SomeStage dig node nE
                 let wEnv' = wEnv {leIxVars = IM.insert v j (leIxVars wEnv)}
                 dstOrd <- evalIxE wEnv' dstIx
                 val <- evalExprE wEnv' valE
-                monoidAtomicUpdate pOp (ptrIndex outPtr dstOrd) val
+                monoidSpecAtomicUpdate (leDimEnv wEnv') cm (ptrIndex outPtr dstOrd) val
         else
           let outPtr = lookupNodePtr node env
            in rangeM 0 (fromIntegral nSrc) $ \j -> do
@@ -2290,11 +2479,12 @@ lowerStageCPU simdDict cfg mTreeOverride extraBaseOff env (SomeStage dig node nE
                 dstOrd <- evalIxE env' dstIx
                 val <- evalExprE env' valE
                 cur <- peekElemOff outPtr dstOrd
-                pokeElemOff outPtr (commMonoidCombineVal pOp cur val) dstOrd
-    NRunAccum _ (SomeCommMonoid (pOp :: Proxy op)) _ (AccumProgram stms) -> do
+                nxt <- evalMonoidCombineValE (leDimEnv env') cm cur val
+                pokeElemOff outPtr nxt dstOrd
+    NRunAccum _ cm _ (AccumProgram stms) -> do
       dispatchRangeCPU cfg "tensor_acc_init" nElems env $ \wEnv lo hi ->
-        lowerFillZero pOp (lookupNodePtr node wEnv) lo hi
-      lowerAccumStmtsCPU cfg pOp node (lookupNodePtr node env) env stms
+        lowerFillZero (leDimEnv wEnv) cm (lookupNodePtr node wEnv) lo hi
+      lowerAccumStmtsCPU cfg cm node (lookupNodePtr node env) env stms
     NRunST _ _ (STProgram stms resId) -> do
       let extraBuf = ptrAdd (leScratch env) (fromIntegral extraBaseOff)
       (env', _) <- evalSTStmtsWithHooks (cpuSTHooks simdDict cfg) extraBuf 0 env IM.empty stms
@@ -2307,13 +2497,13 @@ lowerStageCPU simdDict cfg mTreeOverride extraBaseOff env (SomeStage dig node nE
       let srcPtr = lookupNodePtr xs env
           dstPtr = lookupNodePtr node env
       lowerScanSerial initE srcPtr dstPtr cVar xVar stepE env nElems
-    NAssocScan _ (SomeMonoid (pOp :: Proxy op)) _ xs -> do
+    NAssocScan _ mon _ xs -> do
       let srcPtr = lookupNodePtr xs env
           dstPtr = lookupNodePtr node env
           extraBuf = ptrAdd (leScratch env) (fromIntegral extraBaseOff)
       if shouldUseKoggeStoneCPU cfg nElems
-        then lowerAssocScanCPUKoggeStone cfg pOp srcPtr dstPtr extraBuf nElems
-        else lowerAssocScanCPUSerial pOp srcPtr dstPtr nElems
+        then lowerAssocScanCPUKoggeStone cfg (leDimEnv env) mon srcPtr dstPtr extraBuf nElems
+        else lowerAssocScanCPUSerial (leDimEnv env) mon srcPtr dstPtr nElems
     NContract _ (SomeSemiring (pSR :: Proxy sr)) spec -> do
       let hg = fromContractSpec (leDimEnv env) spec
           tree = case mTreeOverride of
@@ -2384,29 +2574,30 @@ lowerReindexSlice dEnv morph srcPtr dstPtr lo hi =
               (pokeElemOff dstPtr (scalarZeroE (Proxy @a)) i)
 
 lowerFillZero ::
-  forall op a m e.
-  (CmdJanus m e, ExpPair e, TensorCommMonoid op a) =>
-  Proxy op ->
+  forall a m e.
+  (CmdJanus m e, CmdStackArray m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double, TensorScalar a) =>
+  DimEnv ->
+  MonoidSpec a ->
   e (Ptr a) ->
   e Int64 ->
   e Int64 ->
   m ()
-lowerFillZero pOp outPtr lo hi =
-  withJanusType @a @e $
-    let z = commMonoidZeroVal pOp (Proxy @a)
-     in rangeM lo hi $ \i -> pokeElemOff outPtr z i
+lowerFillZero dEnv cm outPtr lo hi =
+  withJanusType @a @e $ do
+    z <- evalMonoidEmptyValE dEnv cm
+    rangeM lo hi $ \i -> pokeElemOff outPtr z i
 
 lowerAccumStmtsCPU ::
-  forall op i a m e.
-  (CmdParWorker m e, TensorCommMonoid op a) =>
+  forall i a m e.
+  (CmdParWorker m e, TensorScalar a) =>
   CompileConfig ->
-  Proxy op ->
+  MonoidSpec a ->
   RawNode i a ->
   e (Ptr a) ->
   LowerEnv m e ->
   [AccumStmt i a] ->
   m ()
-lowerAccumStmtsCPU cfg pOp node outPtr env = mapM_ go
+lowerAccumStmtsCPU cfg cm node outPtr env = mapM_ go
   where
     go :: AccumStmt i a -> m ()
     go = \case
@@ -2414,7 +2605,7 @@ lowerAccumStmtsCPU cfg pOp node outPtr env = mapM_ go
         withJanusType @a @e $ do
           ord <- evalIxE env ix
           val <- evalExprE env valE
-          monoidAtomicUpdate pOp (ptrIndex outPtr ord) val
+          monoidSpecAtomicUpdate (leDimEnv env) cm (ptrIndex outPtr ord) val
       AccumParFor sh v body -> do
         let n = sixEvalSize (leDimEnv env) sh
         if IM.null (leIxVars env) && ccUseParallel cfg && n >= ccParallelThreshold cfg
@@ -2423,48 +2614,48 @@ lowerAccumStmtsCPU cfg pOp node outPtr env = mapM_ go
               let wOut = lookupNodePtr node wEnv
                in rangeM lo hi $ \j ->
                     let wEnv' = wEnv {leIxVars = IM.insert v j (leIxVars wEnv)}
-                     in lowerAccumSerial pOp wOut wEnv' body
+                     in lowerAccumSerial cm wOut wEnv' body
           else rangeM 0 (fromIntegral n) $ \j ->
             let env' = env {leIxVars = IM.insert v j (leIxVars env)}
-             in lowerAccumSerial pOp outPtr env' body
+             in lowerAccumSerial cm outPtr env' body
       AccumWhen c body -> do
         cond <- evalExprE env c
         whenM_ cond (mapM_ go body)
 
 lowerAccumSerial ::
-  forall op i a m e.
-  (CmdParWorker m e, TensorCommMonoid op a) =>
-  Proxy op ->
+  forall i a m e.
+  (CmdParWorker m e, TensorScalar a) =>
+  MonoidSpec a ->
   e (Ptr a) ->
   LowerEnv m e ->
   [AccumStmt i a] ->
   m ()
-lowerAccumSerial pOp outPtr env = mapM_ go
+lowerAccumSerial cm outPtr env = mapM_ go
   where
     go = \case
       AccumWrite ix valE ->
         withJanusType @a @e $ do
           ord <- evalIxE env ix
           val <- evalExprE env valE
-          monoidAtomicUpdate pOp (ptrIndex outPtr ord) val
+          monoidSpecAtomicUpdate (leDimEnv env) cm (ptrIndex outPtr ord) val
       AccumParFor sh v body -> do
         let n = fromIntegral (sixEvalSize (leDimEnv env) sh) :: e Int64
         rangeM 0 n $ \j ->
-          lowerAccumSerial pOp outPtr (env {leIxVars = IM.insert v j (leIxVars env)}) body
+          lowerAccumSerial cm outPtr (env {leIxVars = IM.insert v j (leIxVars env)}) body
       AccumWhen c body -> do
         cond <- evalExprE env c
         whenM_ cond (mapM_ go body)
 
 lowerAccumSerialDigest ::
-  forall op i a m e.
-  (CmdParWorker m e, TensorCommMonoid op a) =>
+  forall i a m e.
+  (CmdParWorker m e, TensorScalar a) =>
   Bool -> -- useAtomic (True inside parallel workers; False on serial CPU path)
-  Proxy op ->
+  MonoidSpec a ->
   Digest ->
   LowerEnv m e ->
   [AccumStmt i a] ->
   m ()
-lowerAccumSerialDigest useAtomic pOp dig env = mapM_ go
+lowerAccumSerialDigest useAtomic cm dig env = mapM_ go
   where
     go = \case
       AccumWrite ix valE ->
@@ -2472,12 +2663,12 @@ lowerAccumSerialDigest useAtomic pOp dig env = mapM_ go
           ord <- evalIxE env ix
           val <- evalExprE env valE
           if useAtomic
-            then atomicUpdateDigestElemE @op @a pOp env dig ord val
-            else serialUpdateDigestElemE @op @a pOp env dig ord val
+            then atomicUpdateDigestElemE @a cm env dig ord val
+            else serialUpdateDigestElemE @a cm env dig ord val
       AccumParFor sh v body -> do
         let n = fromIntegral (sixEvalSize (leDimEnv env) sh) :: e Int64
         rangeM 0 n $ \j ->
-          lowerAccumSerialDigest useAtomic pOp dig (env {leIxVars = IM.insert v j (leIxVars env)}) body
+          lowerAccumSerialDigest useAtomic cm dig (env {leIxVars = IM.insert v j (leIxVars env)}) body
       AccumWhen c body -> do
         cond <- evalExprE env c
         whenM_ cond (mapM_ go body)
@@ -2538,43 +2729,61 @@ shouldUseKoggeStoneCPU cfg nElems =
       AssocScanKoggeStone -> True
       AssocScanAuto -> ccUseParallel cfg && nElems >= ccParallelThreshold cfg
 
--- | Zero-scratch serial inclusive prefix scan over any 'TensorMonoid'.
+-- | Zero-scratch serial inclusive prefix scan over any 'MonoidSpec'.
 lowerAssocScanCPUSerial ::
-  forall op a m e.
-  (CmdJanus m e, ExpPair e, TensorMonoid op a) =>
-  Proxy op ->
+  forall a m e.
+  (CmdJanus m e, CmdStackArray m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double, TensorScalar a) =>
+  DimEnv ->
+  MonoidSpec a ->
   e (Ptr a) ->
   e (Ptr a) ->
   Int ->
   m ()
-lowerAssocScanCPUSerial pOp srcPtr dstPtr nElems =
-  withJanusType @a @e $
-    withJanusType @(MonoidAcc op a) @e $ do
-      accRef <- newRef (monoidEmpty pOp (Proxy @a))
-      rangeM 0 (fromIntegral nElems) $ \i -> do
-        x <- peekElemOff srcPtr i
-        cur <- readRef accRef
-        let nxt = monoidCombine @op @a pOp cur (monoidInject @op @a pOp x)
-        writeRef accRef nxt
-        pokeElemOff dstPtr (monoidFinalize @op @a pOp nxt) i
+lowerAssocScanCPUSerial dEnv mon srcPtr dstPtr nElems =
+  case lowerMonoidSpec mon of
+    LoweredMonoid (_ :: Proxy acc) emptyM injectM combineM finalizeM ->
+      withJanusType @a @e $
+        withJanusType @acc @e $ do
+          accRef <- emptyM dEnv >>= newRef
+          rangeM 0 (fromIntegral nElems) $ \i -> do
+            x <- peekElemOff srcPtr i
+            cur <- readRef accRef
+            inj <- injectM dEnv x
+            nxt <- combineM dEnv cur inj
+            writeRef accRef nxt
+            fin <- finalizeM dEnv nxt
+            pokeElemOff dstPtr fin i
 
 -- | Work-efficient \(O(N)\) 2-pass parallel inclusive prefix scan over ANY
--- open-world 'TensorMonoid' (order-preserving for non-commutative monoids,
--- using zero-heap-allocation scratchpad workspace and Argobots parallelism).
+-- reified 'MonoidSpec' (order-preserving for non-commutative monoids, using
+-- zero-heap-allocation scratchpad workspace and Argobots parallelism).
 lowerAssocScanCPUKoggeStone ::
-  forall op a m e.
-  (CmdParWorker m e, TensorMonoid op a) =>
+  forall a m e.
+  (CmdParWorker m e, TensorScalar a) =>
   CompileConfig ->
-  Proxy op ->
+  DimEnv ->
+  MonoidSpec a ->
   e (Ptr a) ->
   e (Ptr a) ->
   e (Ptr Word8) ->
   Int ->
   m ()
-lowerAssocScanCPUKoggeStone cfg pOp srcPtr dstPtr extraBuf nElems =
+lowerAssocScanCPUKoggeStone cfg dEnv mon srcPtr dstPtr extraBuf nElems =
   if ccUseParallel cfg && nElems >= 2
-    then lowerTwoPassAssocScanCPU pOp (cpuNumCores (ccHardwareProfile cfg)) srcPtr dstPtr extraBuf nElems
-    else lowerAssocScanCPUSerial pOp srcPtr dstPtr nElems
+    then case lowerMonoidSpec mon of
+      LoweredMonoid pAcc emptyM injectM combineM finalizeM ->
+        lowerTwoPassAssocScanCPU
+          pAcc
+          (emptyM dEnv)
+          (injectM dEnv)
+          (combineM dEnv)
+          (finalizeM dEnv)
+          (cpuNumCores (ccHardwareProfile cfg))
+          srcPtr
+          dstPtr
+          extraBuf
+          nElems
+    else lowerAssocScanCPUSerial dEnv mon srcPtr dstPtr nElems
 
 gatherHViews ::
   forall specs m e.
@@ -2823,7 +3032,7 @@ lowerContractTreeCPU simdDict cfg mClSched pSR hg spec rootTree extraBuf mOutDig
 
 data SomeScanRef (m :: K.Type -> K.Type) (e :: K.Type -> K.Type) where
   SomeScanRef :: (TensorScalar a) => !(Ref m e a) -> SomeScanRef m e
-  SomeAssocRef :: (TensorMonoid op a) => !(Proxy op) -> !(Proxy a) -> !(Ref m e (MonoidAcc op a)) -> SomeScanRef m e
+  SomeAssocRef :: (TensorScalar a, TensorScalar acc) => !Digest -> !(Proxy a) -> !(Ref m e acc) -> !(e a -> m (e acc)) -> !(e acc -> e acc -> m (e acc)) -> !(e acc -> m (e a)) -> SomeScanRef m e
 
 lowerClusterCPU ::
   forall m e.
@@ -3007,19 +3216,34 @@ lowerClusterCPU simdDict cfg mClSched mTreeOverride extraBaseOff env = \case
                                 pure ()
               _ ->
                 case (simdDict, ccEnableSIMD cfg && ccPrecisionPolicy cfg /= PrecisionIEEE, matchTopReduce (leDimEnv env) hasCustomLay bindings) of
-                  (HasCPUSIMD, True, Just (TopReduceMatch (pOp :: Proxy redOp) (_ :: Proxy redA) redDim redVar body dig sVar isMan postBs (Just opTag) True)) ->
+                  (HasCPUSIMD, True, Just (TopReduceMatch redMon (_ :: Proxy redA) redDim redVar body dig sVar isMan postBs (Just opTag) True)) ->
                     let simdBytes = max 16 (cpuSimdBytes (ccHardwareProfile cfg))
                         vwFor elemB =
                           let hwDef = max 1 (simdBytes `div` elemB)
                            in case mCpuSched of
                                 Just cs | cmsVecWidth cs > 1 -> cmsVecWidth cs
                                 _ -> hwDef
+                        vSimdEmpty :: forall e0 v. (ExpSIMDArith e0 v redA, Fractional (e0 redA)) => e0 (SIMDVector e0 v redA)
+                        vSimdEmpty = case opTag of
+                          SimdRedAdd -> vzero
+                          SimdRedMax -> vsplat (negate (1 / 0))
+                          SimdRedMin -> vsplat (1 / 0)
+                        vSimdCombine :: forall e0 v. (ExpSIMDArith e0 v redA) => e0 (SIMDVector e0 v redA) -> e0 (SIMDVector e0 v redA) -> e0 (SIMDVector e0 v redA)
+                        vSimdCombine = case opTag of
+                          SimdRedAdd -> vadd
+                          SimdRedMax -> vmax
+                          SimdRedMin -> vmin
+                        vSimdReduce :: forall e0 v. (ExpSIMDReduce e0 v redA) => e0 (SIMDVector e0 v redA) -> e0 redA
+                        vSimdReduce = case opTag of
+                          SimdRedAdd -> vreduceAdd
+                          SimdRedMax -> vreduceMax
+                          SimdRedMin -> vreduceMin
                         runSimdReduce ::
                           forall v.
                           ( CmdParSIMDWorker m e,
                             SIMDShape v redA,
                             KnownNat v,
-                            ExpMonoidSIMD redOp e v redA,
+                            Fractional (e redA),
                             Floating (e (SIMDVector e v redA)),
                             JanusTyped e (SIMDVector e v redA),
                             ExpSIMDVec e v redA,
@@ -3027,12 +3251,13 @@ lowerClusterCPU simdDict cfg mClSched mTreeOverride extraBaseOff env = \case
                             ExpSIMDCmp e v redA,
                             ExpSIMDArith e v redA,
                             ExpSIMDFloat e v redA,
+                            ExpSIMDReduce e v redA,
                             CmdSIMDMem m e v redA
                           ) =>
                           Proxy v ->
                           ( forall m0 e0.
                             (CmdParSIMDWorker m0 e0) =>
-                            ( ( ExpMonoidSIMD redOp e0 v redA,
+                            ( ( Fractional (e0 redA),
                                 Floating (e0 (SIMDVector e0 v redA)),
                                 JanusTyped e0 (SIMDVector e0 v redA),
                                 ExpSIMDVec e0 v redA,
@@ -3040,6 +3265,7 @@ lowerClusterCPU simdDict cfg mClSched mTreeOverride extraBaseOff env = \case
                                 ExpSIMDCmp e0 v redA,
                                 ExpSIMDArith e0 v redA,
                                 ExpSIMDFloat e0 v redA,
+                                ExpSIMDReduce e0 v redA,
                                 CmdSIMDMem m0 e0 v redA
                               ) =>
                               m0 ()
@@ -3048,115 +3274,124 @@ lowerClusterCPU simdDict cfg mClSched mTreeOverride extraBaseOff env = \case
                           ) ->
                           m ()
                         runSimdReduce pV withRedCaps =
-                          let vInt = fromIntegral (natVal pV) :: Int
-                              reduceSlice ::
-                                forall m0 e0.
-                                ( CmdParSIMDWorker m0 e0,
-                                  ExpMonoidSIMD redOp e0 v redA,
-                                  Floating (e0 (SIMDVector e0 v redA)),
-                                  JanusTyped e0 (SIMDVector e0 v redA),
-                                  ExpSIMDVec e0 v redA,
-                                  ExpSIMDMask e0 v redA,
-                                  ExpSIMDCmp e0 v redA,
-                                  ExpSIMDArith e0 v redA,
-                                  ExpSIMDFloat e0 v redA,
-                                  CmdSIMDMem m0 e0 v redA
-                                ) =>
-                                LowerEnv m0 e0 ->
-                                e0 Int64 ->
-                                e0 Int64 ->
-                                m0 (e0 redA)
-                              reduceSlice wEnv kLo kHi =
-                                withJanusType @redA @e0 $
-                                  withJanusType @(MonoidAcc redOp redA) @e0 $
-                                    withJanusType @Int64 @e0 $ do
-                                      let vE0 = fromIntegral vInt :: e0 Int64
-                                          len = kHi - kLo
-                                          nVec = len `quotient` vE0
-                                          nVec4 = nVec `quotient` 4
-                                          v4End = nVec4 * 4
-                                          vecEnd = kLo + nVec * vE0
-                                          redCB =
-                                            VecCallbacks
-                                              { vcEvalScalar = \bOrd ex -> evalExprE (wEnv {leIxVars = IM.insert redVar bOrd (leIxVars wEnv)}) ex,
-                                                vcEvalIx = \bOrd ix -> evalIxE (wEnv {leIxVars = IM.insert redVar bOrd (leIxVars wEnv)}) ix,
-                                                vcReadNode = \nd ord -> readNodeElemE wEnv nd ord,
-                                                vcLookupNodePtr = \nd -> lookupNodePtr nd wEnv,
-                                                vcLookupOutPtr = \d -> lookupDigestPtr d wEnv
-                                              }
-                                          emptyV = vMonEmpty pOp pV (Proxy @redA)
-                                      a0 <- newRef emptyV
-                                      a1 <- newRef emptyV
-                                      a2 <- newRef emptyV
-                                      a3 <- newRef emptyV
-                                      rangeHintM (LoopHint (Just 2) True 1) 0 nVec4 $ \q -> do
-                                        let base = kLo + q * 4 * vE0
-                                        v0 <- emitReduceBodyVecStep pV (Proxy @redA) True redVar redCB base body
-                                        v1 <- emitReduceBodyVecStep pV (Proxy @redA) True redVar redCB (base + vE0) body
-                                        v2 <- emitReduceBodyVecStep pV (Proxy @redA) True redVar redCB (base + 2 * vE0) body
-                                        v3 <- emitReduceBodyVecStep pV (Proxy @redA) True redVar redCB (base + 3 * vE0) body
-                                        readRef a0 >>= \c -> writeRef a0 (vMonCombine pOp c v0)
-                                        readRef a1 >>= \c -> writeRef a1 (vMonCombine pOp c v1)
-                                        readRef a2 >>= \c -> writeRef a2 (vMonCombine pOp c v2)
-                                        readRef a3 >>= \c -> writeRef a3 (vMonCombine pOp c v3)
-                                      c0 <- readRef a0
-                                      c1 <- readRef a1
-                                      c2 <- readRef a2
-                                      c3 <- readRef a3
-                                      combRef <- newRef (vMonCombine pOp (vMonCombine pOp c0 c1) (vMonCombine pOp c2 c3))
-                                      rangeM v4End nVec $ \q -> do
-                                        vq <- emitReduceBodyVecStep pV (Proxy @redA) True redVar redCB (kLo + q * vE0) body
-                                        readRef combRef >>= \c -> writeRef combRef (vMonCombine pOp c vq)
-                                      vFin <- readRef combRef
-                                      sAccRef <- newRef (monoidInject @redOp @redA pOp (vMonReduce pOp vFin))
-                                      rangeM vecEnd kHi $ \k -> do
-                                        val <- evalExprE (wEnv {leIxVars = IM.insert redVar k (leIxVars wEnv)}) body
-                                        cur <- readRef sAccRef
-                                        writeRef sAccRef (monoidCombine @redOp @redA pOp cur (monoidInject @redOp @redA pOp val))
-                                      finAcc <- readRef sAccRef
-                                      pure (monoidFinalize @redOp @redA pOp finAcc)
-                              nCores = max 1 (cpuNumCores (ccHardwareProfile cfg))
-                           in if nElems == 1 && redDim >= 1024 && ccUseParallel cfg && nCores >= 2 && fmap cmsParallelAxes mCpuSched /= Just []
-                                then withJanusType @redA @e $
-                                  withJanusType @(MonoidAcc redOp redA) @e $ do
-                                    let nChunks = min 32 nCores
-                                        chunkSz = (redDim + nChunks - 1) `div` nChunks
-                                        actualC = (redDim + chunkSz - 1) `div` chunkSz
-                                    withPanelBuffer @redA actualC $ \partBuf -> do
-                                      withEnvLocalArgs env $ \envArgs rebuildEnv -> do
-                                        let pArgs = LACons partBuf envArgs
-                                        parallelForRangeSIMDM "tensor_cfor_red_par" 0 (fromIntegral actualC) 1 pArgs $
-                                          \_ cLo cHi (LACons wPart wEnvArgs) ->
-                                            withRedCaps $ do
-                                              let wEnv0 = rebuildEnv wEnvArgs
-                                                  wEnv = wEnv0 {leIxVars = IM.insert ixVar 0 (leIxVars wEnv0)}
-                                                  redE0 = fromIntegral redDim
-                                                  cSz0 = fromIntegral chunkSz
-                                              rangeM cLo cHi $ \c -> do
-                                                let lo = c * cSz0
-                                                    hiRaw = lo + cSz0
-                                                    hi = ifThenElse (hiRaw `lt` redE0) hiRaw redE0
-                                                s <- reduceSlice wEnv lo hi
-                                                pokeElemOff wPart s c
-                                      totRef <- newRef (monoidEmpty pOp (Proxy @redA))
-                                      rangeM 0 (fromIntegral actualC) $ \c -> do
-                                        v <- peekElemOff partBuf c
-                                        cur <- readRef totRef
-                                        writeRef totRef (monoidCombine @redOp @redA pOp cur (monoidInject @redOp @redA pOp v))
-                                      fin <- monoidFinalize @redOp @redA pOp <$> readRef totRef
-                                      when isMan $ writeDigestElemE @redA env dig fin 0
-                                      let envPost = env {leIxVars = IM.insert ixVar 0 (leIxVars env), leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars env)}
-                                      _ <- evalClusterBindings envPost 0 postBs
-                                      pure ()
-                                else dispatchRangeCPUSIMD cfg mCpuSched "tensor_cfor_red" (nElems * redDim) nElems env $ \wEnv lo hi ->
-                                  withRedCaps $
-                                    rangeM lo hi $ \outI -> do
-                                      let wEnvOut = wEnv {leIxVars = IM.insert ixVar outI (leIxVars wEnv)}
-                                      fin <- reduceSlice wEnvOut 0 (fromIntegral redDim)
-                                      when isMan $ writeDigestElemE @redA wEnvOut dig fin outI
-                                      let wEnvPost = wEnvOut {leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars wEnvOut)}
-                                      _ <- evalClusterBindings wEnvPost outI postBs
-                                      pure ()
+                          case lowerMonoidSpec redMon of
+                            LoweredMonoid (_ :: Proxy redAcc) emptyM injectM combineM finalizeM ->
+                              let vInt = fromIntegral (natVal pV) :: Int
+                                  reduceSlice ::
+                                    forall m0 e0.
+                                    ( CmdParSIMDWorker m0 e0,
+                                      Fractional (e0 redA),
+                                      Floating (e0 (SIMDVector e0 v redA)),
+                                      JanusTyped e0 (SIMDVector e0 v redA),
+                                      ExpSIMDVec e0 v redA,
+                                      ExpSIMDMask e0 v redA,
+                                      ExpSIMDCmp e0 v redA,
+                                      ExpSIMDArith e0 v redA,
+                                      ExpSIMDFloat e0 v redA,
+                                      ExpSIMDReduce e0 v redA,
+                                      CmdSIMDMem m0 e0 v redA
+                                    ) =>
+                                    LowerEnv m0 e0 ->
+                                    e0 Int64 ->
+                                    e0 Int64 ->
+                                    m0 (e0 redA)
+                                  reduceSlice wEnv kLo kHi =
+                                    withJanusType @redA @e0 $
+                                      withJanusType @redAcc @e0 $
+                                        withJanusType @Int64 @e0 $ do
+                                          let dEnv = leDimEnv wEnv
+                                              vE0 = fromIntegral vInt :: e0 Int64
+                                              len = kHi - kLo
+                                              nVec = len `quotient` vE0
+                                              nVec4 = nVec `quotient` 4
+                                              v4End = nVec4 * 4
+                                              vecEnd = kLo + nVec * vE0
+                                              redCB =
+                                                VecCallbacks
+                                                  { vcEvalScalar = \bOrd ex -> evalExprE (wEnv {leIxVars = IM.insert redVar bOrd (leIxVars wEnv)}) ex,
+                                                    vcEvalIx = \bOrd ix -> evalIxE (wEnv {leIxVars = IM.insert redVar bOrd (leIxVars wEnv)}) ix,
+                                                    vcReadNode = \nd ord -> readNodeElemE wEnv nd ord,
+                                                    vcLookupNodePtr = \nd -> lookupNodePtr nd wEnv,
+                                                    vcLookupOutPtr = \d -> lookupDigestPtr d wEnv
+                                                  }
+                                              emptyV = vSimdEmpty @e0 @v
+                                          a0 <- newRef emptyV
+                                          a1 <- newRef emptyV
+                                          a2 <- newRef emptyV
+                                          a3 <- newRef emptyV
+                                          rangeHintM (LoopHint (Just 2) True 1) 0 nVec4 $ \q -> do
+                                            let base = kLo + q * 4 * vE0
+                                            v0 <- emitReduceBodyVecStep pV (Proxy @redA) True redVar redCB base body
+                                            v1 <- emitReduceBodyVecStep pV (Proxy @redA) True redVar redCB (base + vE0) body
+                                            v2 <- emitReduceBodyVecStep pV (Proxy @redA) True redVar redCB (base + 2 * vE0) body
+                                            v3 <- emitReduceBodyVecStep pV (Proxy @redA) True redVar redCB (base + 3 * vE0) body
+                                            readRef a0 >>= \c -> writeRef a0 (vSimdCombine c v0)
+                                            readRef a1 >>= \c -> writeRef a1 (vSimdCombine c v1)
+                                            readRef a2 >>= \c -> writeRef a2 (vSimdCombine c v2)
+                                            readRef a3 >>= \c -> writeRef a3 (vSimdCombine c v3)
+                                          c0 <- readRef a0
+                                          c1 <- readRef a1
+                                          c2 <- readRef a2
+                                          c3 <- readRef a3
+                                          combRef <- newRef (vSimdCombine (vSimdCombine c0 c1) (vSimdCombine c2 c3))
+                                          rangeM v4End nVec $ \q -> do
+                                            vq <- emitReduceBodyVecStep pV (Proxy @redA) True redVar redCB (kLo + q * vE0) body
+                                            readRef combRef >>= \c -> writeRef combRef (vSimdCombine c vq)
+                                          vFin <- readRef combRef
+                                          sAccRef <- injectM dEnv (vSimdReduce vFin) >>= newRef
+                                          rangeM vecEnd kHi $ \k -> do
+                                            val <- evalExprE (wEnv {leIxVars = IM.insert redVar k (leIxVars wEnv)}) body
+                                            cur <- readRef sAccRef
+                                            inj <- injectM dEnv val
+                                            nxt <- combineM dEnv cur inj
+                                            writeRef sAccRef nxt
+                                          finAcc <- readRef sAccRef
+                                          finalizeM dEnv finAcc
+                                  nCores = max 1 (cpuNumCores (ccHardwareProfile cfg))
+                               in if nElems == 1 && redDim >= 1024 && ccUseParallel cfg && nCores >= 2 && fmap cmsParallelAxes mCpuSched /= Just []
+                                    then withJanusType @redA @e $
+                                      withJanusType @redAcc @e $ do
+                                        let dEnv = leDimEnv env
+                                            nChunks = min 32 nCores
+                                            chunkSz = (redDim + nChunks - 1) `div` nChunks
+                                            actualC = (redDim + chunkSz - 1) `div` chunkSz
+                                        withPanelBuffer @redA actualC $ \partBuf -> do
+                                          withEnvLocalArgs env $ \envArgs rebuildEnv -> do
+                                            let pArgs = LACons partBuf envArgs
+                                            parallelForRangeSIMDM "tensor_cfor_red_par" 0 (fromIntegral actualC) 1 pArgs $
+                                              \_ cLo cHi (LACons wPart wEnvArgs) ->
+                                                withRedCaps $ do
+                                                  let wEnv0 = rebuildEnv wEnvArgs
+                                                      wEnv = wEnv0 {leIxVars = IM.insert ixVar 0 (leIxVars wEnv0)}
+                                                      redE0 = fromIntegral redDim
+                                                      cSz0 = fromIntegral chunkSz
+                                                  rangeM cLo cHi $ \c -> do
+                                                    let lo = c * cSz0
+                                                        hiRaw = lo + cSz0
+                                                        hi = ifThenElse (hiRaw `lt` redE0) hiRaw redE0
+                                                    s <- reduceSlice wEnv lo hi
+                                                    pokeElemOff wPart s c
+                                          totRef <- emptyM dEnv >>= newRef
+                                          rangeM 0 (fromIntegral actualC) $ \c -> do
+                                            v <- peekElemOff partBuf c
+                                            cur <- readRef totRef
+                                            inj <- injectM dEnv v
+                                            nxt <- combineM dEnv cur inj
+                                            writeRef totRef nxt
+                                          fin <- readRef totRef >>= finalizeM dEnv
+                                          when isMan $ writeDigestElemE @redA env dig fin 0
+                                          let envPost = env {leIxVars = IM.insert ixVar 0 (leIxVars env), leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars env)}
+                                          _ <- evalClusterBindings envPost 0 postBs
+                                          pure ()
+                                    else dispatchRangeCPUSIMD cfg mCpuSched "tensor_cfor_red" (nElems * redDim) nElems env $ \wEnv lo hi ->
+                                      withRedCaps $
+                                        rangeM lo hi $ \outI -> do
+                                          let wEnvOut = wEnv {leIxVars = IM.insert ixVar outI (leIxVars wEnv)}
+                                          fin <- reduceSlice wEnvOut 0 (fromIntegral redDim)
+                                          when isMan $ writeDigestElemE @redA wEnvOut dig fin outI
+                                          let wEnvPost = wEnvOut {leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars wEnvOut)}
+                                          _ <- evalClusterBindings wEnvPost outI postBs
+                                          pure ()
                      in case (opTag, eqT @redA @Float, eqT @redA @Double) of
                           (SimdRedAdd, Just Refl, _) ->
                             let vw = vwFor 4
@@ -3227,235 +3462,238 @@ lowerClusterCPU simdDict cfg mClSched mTreeOverride extraBaseOff env = \case
       let env0 = env {leIxVars = IM.insert ixVar i (leIxVars env)}
       _ <- execSeqSteps i env0 refMap indexedSteps
       pure ()
-  ClusterAssocScan _ (SomeMonoid (pOp :: Proxy op)) _ nElems ixVar preBs (inE :: RawExpr elemA) dig sVar isMan _ postBs _ ->
-    if shouldUseKoggeStoneCPU cfg nElems && ccUseParallel cfg && nElems >= 2
-      then withJanusType @(MonoidAcc op elemA) @e $
-        withJanusType @elemA @e $
-          withJanusType @Int64 @e $ do
-            -- Work-efficient O(N) 2-pass parallel scan:
-            -- When preBs has no manifest side outputs (99% of fused scans), use
-            -- the ~2.5N zero-wAcc algorithm (chunk 0 scans directly to output,
-            -- chunks 1..P-2 reduce in registers only, Pass 3 scans chunks 1..P-1
-            -- directly to output — eliminating the entire O(N) wAcc DRAM pass!).
-            let preHasManifest = any (\(SomeClusterBinding _ _ isM _ _ _) -> isM) preBs
-                nCores = max 2 (cpuNumCores (ccHardwareProfile cfg))
-                nChunks =
-                  if not preHasManifest
-                    then max 2 (min 32 (min nCores (nElems `div` 256)))
-                    else max 2 (min 64 (nElems `div` 256))
-                chunkSz = (nElems + nChunks - 1) `div` nChunks
-                actualChunks = (nElems + chunkSz - 1) `div` chunkSz
-                align64 n = if n <= 0 then 0 else ((n + 63) `div` 64) * 64
-                accBytes = align64 (nElems * sizeOf (undefined :: MonoidAcc op elemA))
-                accOff = extraBaseOff
-                totOff = if not preHasManifest then extraBaseOff else extraBaseOff + accBytes
-                blkTotPtr = fromVoidPtr (toVoidPtr (ptrAdd (leScratch env) (fromIntegral totOff))) :: e (Ptr (MonoidAcc op elemA))
+  ClusterAssocScan _ mon _ nElems ixVar preBs (inE :: RawExpr elemA) dig sVar isMan _ postBs _ ->
+    case lowerMonoidSpec mon of
+      LoweredMonoid (_ :: Proxy scanAcc) emptyM injectM combineM finalizeM ->
+        let dEnv = leDimEnv env
+         in if shouldUseKoggeStoneCPU cfg nElems && ccUseParallel cfg && nElems >= 2
+              then withJanusType @scanAcc @e $
+                withJanusType @elemA @e $
+                  withJanusType @Int64 @e $ do
+                    let preHasManifest = any (\(SomeClusterBinding _ _ isM _ _ _) -> isM) preBs
+                        nCores = max 2 (cpuNumCores (ccHardwareProfile cfg))
+                        nChunks =
+                          if not preHasManifest
+                            then max 2 (min 32 (min nCores (nElems `div` 256)))
+                            else max 2 (min 64 (nElems `div` 256))
+                        chunkSz = (nElems + nChunks - 1) `div` nChunks
+                        actualChunks = (nElems + chunkSz - 1) `div` chunkSz
+                        align64 n = if n <= 0 then 0 else ((n + 63) `div` 64) * 64
+                        accBytes = align64 (nElems * monoidSpecAccBytes mon)
+                        accOff = extraBaseOff
+                        totOff = if not preHasManifest then extraBaseOff else extraBaseOff + accBytes
+                        blkTotPtr = fromVoidPtr (toVoidPtr (ptrAdd (leScratch env) (fromIntegral totOff))) :: e (Ptr scanAcc)
 
-                inputPairs = Map.toAscList (leInputs env)
-                inputNames = map fst inputPairs
-                extraOutPairs = Map.toAscList (leExtraOuts env)
-                extraOutDigs = map fst extraOutPairs
-                nExtra = length extraOutPairs
-                allPtrs = leScratch env : leRootOut env : map snd extraOutPairs <> map snd inputPairs
-                withWorkerEnvRange ::
-                  String ->
-                  Int ->
-                  Int ->
-                  (forall m0 e0. (CmdParWorker m0 e0) => LowerEnv m0 e0 -> e0 Int64 -> e0 Int64 -> m0 ()) ->
-                  m ()
-                withWorkerEnvRange lbl rLo rHi chunkBody =
-                  withPackedPtrs allPtrs $ \packedArgs unpackArgs ->
-                    parallelForRangeM lbl (fromIntegral rLo) (fromIntegral rHi) 1 packedArgs $
-                      \_ cLo cHi wArgs ->
-                        case unpackArgs wArgs of
-                          (wScratch : wRootOut : wRest) ->
-                            let (wExtraPtrs, wInPtrs) = splitAt nExtra wRest
-                                wEnv =
-                                  LowerEnv
-                                    { leDimEnv = leDimEnv env,
-                                      leInputs = Map.fromList (zip inputNames wInPtrs),
-                                      leScratch = wScratch,
-                                      leSlots = leSlots env,
-                                      leAliases = leAliases env,
-                                      leRootDigest = leRootDigest env,
-                                      leRootOut = wRootOut,
-                                      leExtraOuts = Map.fromList (zip extraOutDigs wExtraPtrs),
-                                      leLayouts = leLayouts env,
-                                      leLayoutDims = leLayoutDims env,
-                                      leIxVars = IM.empty,
-                                      leScalarVars = IM.empty,
-                                      leSTRefs = IM.empty,
-                                      leSTMTabs = IM.empty
-                                    }
-                             in chunkBody wEnv cLo cHi
-                          _ -> error "ClusterAssocScan(2pass): packed pointer unpack mismatch"
+                        inputPairs = Map.toAscList (leInputs env)
+                        inputNames = map fst inputPairs
+                        extraOutPairs = Map.toAscList (leExtraOuts env)
+                        extraOutDigs = map fst extraOutPairs
+                        nExtra = length extraOutPairs
+                        allPtrs = leScratch env : leRootOut env : map snd extraOutPairs <> map snd inputPairs
+                        withWorkerEnvRange ::
+                          String ->
+                          Int ->
+                          Int ->
+                          (forall m0 e0. (CmdParWorker m0 e0) => LowerEnv m0 e0 -> e0 Int64 -> e0 Int64 -> m0 ()) ->
+                          m ()
+                        withWorkerEnvRange lbl rLo rHi chunkBody =
+                          withPackedPtrs allPtrs $ \packedArgs unpackArgs ->
+                            parallelForRangeM lbl (fromIntegral rLo) (fromIntegral rHi) 1 packedArgs $
+                              \_ cLo cHi wArgs ->
+                                case unpackArgs wArgs of
+                                  (wScratch : wRootOut : wRest) ->
+                                    let (wExtraPtrs, wInPtrs) = splitAt nExtra wRest
+                                        wEnv =
+                                          LowerEnv
+                                            { leDimEnv = leDimEnv env,
+                                              leInputs = Map.fromList (zip inputNames wInPtrs),
+                                              leScratch = wScratch,
+                                              leSlots = leSlots env,
+                                              leAliases = leAliases env,
+                                              leRootDigest = leRootDigest env,
+                                              leRootOut = wRootOut,
+                                              leExtraOuts = Map.fromList (zip extraOutDigs wExtraPtrs),
+                                              leLayouts = leLayouts env,
+                                              leLayoutDims = leLayoutDims env,
+                                              leIxVars = IM.empty,
+                                              leScalarVars = IM.empty,
+                                              leSTRefs = IM.empty,
+                                              leSTMTabs = IM.empty
+                                            }
+                                     in chunkBody wEnv cLo cHi
+                                  _ -> error "ClusterAssocScan(2pass): packed pointer unpack mismatch"
 
-            if not preHasManifest
-              then do
-                -- Pass 1 (chunks 0..actualChunks-2): chunk 0 scans directly to output;
-                -- chunks 1..P-2 reduce in registers ONLY (zero wAcc DRAM writes!).
-                withWorkerEnvRange "tensor_cscan_p1" 0 (actualChunks - 1) $ \(wEnv :: LowerEnv m0 e0) cLo cHi ->
-                  withJanusType @(MonoidAcc op elemA) @e0 $
-                    withJanusType @elemA @e0 $
-                      withJanusType @Int64 @e0 $ do
-                        let wTot = fromVoidPtr (toVoidPtr (ptrAdd (leScratch wEnv) (fromIntegral totOff))) :: e0 (Ptr (MonoidAcc op elemA))
-                            nE0 = fromIntegral nElems :: e0 Int64
-                            cSz0 = fromIntegral chunkSz :: e0 Int64
-                            hint = LoopHint {lhUnroll = Just 4, lhIvdep = True, lhStep = 1}
-                        rangeM cLo cHi $ \c -> do
-                          let iLo = c * cSz0
-                              iHiRaw = iLo + cSz0
-                              iHi = ifThenElse (iHiRaw `lt` nE0) iHiRaw nE0
-                          accRef <- newRef (monoidEmpty pOp (Proxy @elemA))
-                          ifThenElseM_
-                            (c `eq` 0)
-                            ( rangeHintM hint iLo iHi $ \i -> do
-                                let wEnv0 = wEnv {leIxVars = IM.insert ixVar i (leIxVars wEnv)}
-                                wEnv1 <- evalClusterBindings wEnv0 i preBs
-                                x <- evalExprE wEnv1 inE
-                                cur <- readRef accRef
-                                let nxt = monoidCombine @op @elemA pOp cur (monoidInject @op @elemA pOp x)
-                                writeRef accRef nxt
-                                let fin = monoidFinalize @op @elemA pOp nxt
-                                when isMan $ writeDigestElemE @elemA wEnv1 dig fin i
-                                let wEnv2 = wEnv1 {leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars wEnv1)}
-                                _ <- evalClusterBindings wEnv2 i postBs
-                                pure ()
-                            )
-                            ( rangeHintM hint iLo iHi $ \i -> do
-                                let wEnv0 = wEnv {leIxVars = IM.insert ixVar i (leIxVars wEnv)}
-                                wEnv1 <- evalClusterBindings wEnv0 i preBs
-                                x <- evalExprE wEnv1 inE
-                                cur <- readRef accRef
-                                writeRef accRef (monoidCombine @op @elemA pOp cur (monoidInject @op @elemA pOp x))
-                            )
-                          fin <- readRef accRef
-                          pokeElemOff wTot fin c
-                -- Pass 2: Serial exclusive prefix over actualChunks <= 32 totals
-                runRef <- newRef (monoidEmpty pOp (Proxy @elemA))
-                rangeM 0 (fromIntegral (actualChunks - 1)) $ \c -> do
-                  tot <- peekElemOff blkTotPtr c
-                  prev <- readRef runRef
-                  let nxt = monoidCombine @op @elemA pOp prev tot
-                  pokeElemOff blkTotPtr nxt (c + 1)
-                  writeRef runRef nxt
-                -- Pass 3 (chunks 1..actualChunks-1): seeded direct scan -> output + postBs
-                withWorkerEnvRange "tensor_cscan_p3" 1 actualChunks $ \(wEnv :: LowerEnv m0 e0) cLo cHi ->
-                  withJanusType @(MonoidAcc op elemA) @e0 $
-                    withJanusType @elemA @e0 $
-                      withJanusType @Int64 @e0 $ do
-                        let wOff = fromVoidPtr (toVoidPtr (ptrAdd (leScratch wEnv) (fromIntegral totOff))) :: e0 (Ptr (MonoidAcc op elemA))
-                            nE0 = fromIntegral nElems :: e0 Int64
-                            cSz0 = fromIntegral chunkSz :: e0 Int64
-                            hint = LoopHint {lhUnroll = Just 4, lhIvdep = True, lhStep = 1}
-                        rangeM cLo cHi $ \c -> do
-                          let iLo = c * cSz0
-                              iHiRaw = iLo + cSz0
-                              iHi = ifThenElse (iHiRaw `lt` nE0) iHiRaw nE0
-                          prefix <- peekElemOff wOff c
-                          accRef <- newRef prefix
-                          rangeHintM hint iLo iHi $ \i -> do
-                            let wEnv0 = wEnv {leIxVars = IM.insert ixVar i (leIxVars wEnv)}
-                            wEnv1 <- evalClusterBindings wEnv0 i preBs
-                            x <- evalExprE wEnv1 inE
-                            cur <- readRef accRef
-                            let nxt = monoidCombine @op @elemA pOp cur (monoidInject @op @elemA pOp x)
-                            writeRef accRef nxt
-                            let fin = monoidFinalize @op @elemA pOp nxt
-                            when isMan $ writeDigestElemE @elemA wEnv1 dig fin i
-                            let wEnv2 = wEnv1 {leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars wEnv1)}
-                            _ <- evalClusterBindings wEnv2 i postBs
-                            pure ()
-              else do
-                -- Manifest preBs: evaluate preBs once into wAcc so manifest side outputs
-                -- are never written twice.
-                withWorkerEnvRange "tensor_cscan_p1" 0 actualChunks $ \(wEnv :: LowerEnv m0 e0) cLo cHi ->
-                  withJanusType @(MonoidAcc op elemA) @e0 $
-                    withJanusType @elemA @e0 $
-                      withJanusType @Int64 @e0 $ do
-                        let wAcc = fromVoidPtr (toVoidPtr (ptrAdd (leScratch wEnv) (fromIntegral accOff))) :: e0 (Ptr (MonoidAcc op elemA))
-                            wTot = fromVoidPtr (toVoidPtr (ptrAdd (leScratch wEnv) (fromIntegral totOff))) :: e0 (Ptr (MonoidAcc op elemA))
-                            nE0 = fromIntegral nElems :: e0 Int64
-                            cSz0 = fromIntegral chunkSz :: e0 Int64
-                        rangeM cLo cHi $ \c -> do
-                          let iLo = c * cSz0
-                              iHiRaw = iLo + cSz0
-                              iHi = ifThenElse (iHiRaw `lt` nE0) iHiRaw nE0
-                          accRef <- newRef (monoidEmpty pOp (Proxy @elemA))
-                          rangeM iLo iHi $ \i -> do
-                            let wEnv0 = wEnv {leIxVars = IM.insert ixVar i (leIxVars wEnv)}
-                            wEnv1 <- evalClusterBindings wEnv0 i preBs
-                            x <- evalExprE wEnv1 inE
-                            cur <- readRef accRef
-                            let nxt = monoidCombine @op @elemA pOp cur (monoidInject @op @elemA pOp x)
-                            writeRef accRef nxt
-                            pokeElemOff wAcc nxt i
-                          fin <- readRef accRef
-                          pokeElemOff wTot fin c
-                runRef <- newRef (monoidEmpty pOp (Proxy @elemA))
-                rangeM 0 (fromIntegral actualChunks) $ \c -> do
-                  tot <- peekElemOff blkTotPtr c
-                  prev <- readRef runRef
-                  pokeElemOff blkTotPtr prev c
-                  writeRef runRef (monoidCombine @op @elemA pOp prev tot)
-                withWorkerEnvRange "tensor_cscan_p3" 0 actualChunks $ \(wEnv :: LowerEnv m0 e0) cLo cHi ->
-                  withJanusType @(MonoidAcc op elemA) @e0 $
-                    withJanusType @elemA @e0 $
-                      withJanusType @Int64 @e0 $ do
-                        let wAcc = fromVoidPtr (toVoidPtr (ptrAdd (leScratch wEnv) (fromIntegral accOff))) :: e0 (Ptr (MonoidAcc op elemA))
-                            wOff = fromVoidPtr (toVoidPtr (ptrAdd (leScratch wEnv) (fromIntegral totOff))) :: e0 (Ptr (MonoidAcc op elemA))
-                            nE0 = fromIntegral nElems :: e0 Int64
-                            cSz0 = fromIntegral chunkSz :: e0 Int64
-                        rangeM cLo cHi $ \c -> do
-                          let iLo = c * cSz0
-                              iHiRaw = iLo + cSz0
-                              iHi = ifThenElse (iHiRaw `lt` nE0) iHiRaw nE0
-                          prefix <- peekElemOff wOff c
-                          rangeM iLo iHi $ \i -> do
-                            loc <- peekElemOff wAcc i
-                            let comb = ifThenElse (c `eq` 0) loc (monoidCombine @op @elemA pOp prefix loc)
-                                fin = monoidFinalize @op @elemA pOp comb
-                            when isMan $
-                              writeDigestElemE @elemA wEnv dig fin i
-                            let wEnv1 =
-                                  wEnv
-                                    { leIxVars = IM.insert ixVar i (leIxVars wEnv),
-                                      leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars wEnv)
-                                    }
-                            _ <- evalClusterBindings wEnv1 i postBs
-                            pure ()
-      else withJanusType @(MonoidAcc op elemA) @e $
-        withJanusType @elemA @e $ do
-          accRef <- newRef (monoidEmpty pOp (Proxy @elemA))
-          rangeM 0 (fromIntegral nElems) $ \i -> do
-            let env0 = env {leIxVars = IM.insert ixVar i (leIxVars env)}
-            env1 <- evalClusterBindings env0 i preBs
-            x <- evalExprE env1 inE
-            cur <- readRef accRef
-            let nxt = monoidCombine @op @elemA pOp cur (monoidInject @op @elemA pOp x)
-            writeRef accRef nxt
-            let fin = monoidFinalize @op @elemA pOp nxt
-            when isMan $
-              writeDigestElemE @elemA env1 dig fin i
-            let env2 = env1 {leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars env1)}
-            _ <- evalClusterBindings env2 i postBs
-            pure ()
+                    if not preHasManifest
+                      then do
+                        withWorkerEnvRange "tensor_cscan_p1" 0 (actualChunks - 1) $ \(wEnv :: LowerEnv m0 e0) cLo cHi ->
+                          withJanusType @scanAcc @e0 $
+                            withJanusType @elemA @e0 $
+                              withJanusType @Int64 @e0 $ do
+                                let wTot = fromVoidPtr (toVoidPtr (ptrAdd (leScratch wEnv) (fromIntegral totOff))) :: e0 (Ptr scanAcc)
+                                    nE0 = fromIntegral nElems :: e0 Int64
+                                    cSz0 = fromIntegral chunkSz :: e0 Int64
+                                    hint = LoopHint {lhUnroll = Just 4, lhIvdep = True, lhStep = 1}
+                                rangeM cLo cHi $ \c -> do
+                                  let iLo = c * cSz0
+                                      iHiRaw = iLo + cSz0
+                                      iHi = ifThenElse (iHiRaw `lt` nE0) iHiRaw nE0
+                                  accRef <- emptyM dEnv >>= newRef
+                                  ifThenElseM_
+                                    (c `eq` 0)
+                                    ( rangeHintM hint iLo iHi $ \i -> do
+                                        let wEnv0 = wEnv {leIxVars = IM.insert ixVar i (leIxVars wEnv)}
+                                        wEnv1 <- evalClusterBindings wEnv0 i preBs
+                                        x <- evalExprE wEnv1 inE
+                                        cur <- readRef accRef
+                                        inj <- injectM dEnv x
+                                        nxt <- combineM dEnv cur inj
+                                        writeRef accRef nxt
+                                        fin <- finalizeM dEnv nxt
+                                        when isMan $ writeDigestElemE @elemA wEnv1 dig fin i
+                                        let wEnv2 = wEnv1 {leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars wEnv1)}
+                                        _ <- evalClusterBindings wEnv2 i postBs
+                                        pure ()
+                                    )
+                                    ( rangeHintM hint iLo iHi $ \i -> do
+                                        let wEnv0 = wEnv {leIxVars = IM.insert ixVar i (leIxVars wEnv)}
+                                        wEnv1 <- evalClusterBindings wEnv0 i preBs
+                                        x <- evalExprE wEnv1 inE
+                                        cur <- readRef accRef
+                                        inj <- injectM dEnv x
+                                        nxt <- combineM dEnv cur inj
+                                        writeRef accRef nxt
+                                    )
+                                  fin <- readRef accRef
+                                  pokeElemOff wTot fin c
+                        runRef <- emptyM dEnv >>= newRef
+                        rangeM 0 (fromIntegral (actualChunks - 1)) $ \c -> do
+                          tot <- peekElemOff blkTotPtr c
+                          prev <- readRef runRef
+                          nxt <- combineM dEnv prev tot
+                          pokeElemOff blkTotPtr nxt (c + 1)
+                          writeRef runRef nxt
+                        withWorkerEnvRange "tensor_cscan_p3" 1 actualChunks $ \(wEnv :: LowerEnv m0 e0) cLo cHi ->
+                          withJanusType @scanAcc @e0 $
+                            withJanusType @elemA @e0 $
+                              withJanusType @Int64 @e0 $ do
+                                let wOff = fromVoidPtr (toVoidPtr (ptrAdd (leScratch wEnv) (fromIntegral totOff))) :: e0 (Ptr scanAcc)
+                                    nE0 = fromIntegral nElems :: e0 Int64
+                                    cSz0 = fromIntegral chunkSz :: e0 Int64
+                                    hint = LoopHint {lhUnroll = Just 4, lhIvdep = True, lhStep = 1}
+                                rangeM cLo cHi $ \c -> do
+                                  let iLo = c * cSz0
+                                      iHiRaw = iLo + cSz0
+                                      iHi = ifThenElse (iHiRaw `lt` nE0) iHiRaw nE0
+                                  prefix <- peekElemOff wOff c
+                                  accRef <- newRef prefix
+                                  rangeHintM hint iLo iHi $ \i -> do
+                                    let wEnv0 = wEnv {leIxVars = IM.insert ixVar i (leIxVars wEnv)}
+                                    wEnv1 <- evalClusterBindings wEnv0 i preBs
+                                    x <- evalExprE wEnv1 inE
+                                    cur <- readRef accRef
+                                    inj <- injectM dEnv x
+                                    nxt <- combineM dEnv cur inj
+                                    writeRef accRef nxt
+                                    fin <- finalizeM dEnv nxt
+                                    when isMan $ writeDigestElemE @elemA wEnv1 dig fin i
+                                    let wEnv2 = wEnv1 {leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars wEnv1)}
+                                    _ <- evalClusterBindings wEnv2 i postBs
+                                    pure ()
+                      else do
+                        withWorkerEnvRange "tensor_cscan_p1" 0 actualChunks $ \(wEnv :: LowerEnv m0 e0) cLo cHi ->
+                          withJanusType @scanAcc @e0 $
+                            withJanusType @elemA @e0 $
+                              withJanusType @Int64 @e0 $ do
+                                let wAcc = fromVoidPtr (toVoidPtr (ptrAdd (leScratch wEnv) (fromIntegral accOff))) :: e0 (Ptr scanAcc)
+                                    wTot = fromVoidPtr (toVoidPtr (ptrAdd (leScratch wEnv) (fromIntegral totOff))) :: e0 (Ptr scanAcc)
+                                    nE0 = fromIntegral nElems :: e0 Int64
+                                    cSz0 = fromIntegral chunkSz :: e0 Int64
+                                rangeM cLo cHi $ \c -> do
+                                  let iLo = c * cSz0
+                                      iHiRaw = iLo + cSz0
+                                      iHi = ifThenElse (iHiRaw `lt` nE0) iHiRaw nE0
+                                  accRef <- emptyM dEnv >>= newRef
+                                  rangeM iLo iHi $ \i -> do
+                                    let wEnv0 = wEnv {leIxVars = IM.insert ixVar i (leIxVars wEnv)}
+                                    wEnv1 <- evalClusterBindings wEnv0 i preBs
+                                    x <- evalExprE wEnv1 inE
+                                    cur <- readRef accRef
+                                    inj <- injectM dEnv x
+                                    nxt <- combineM dEnv cur inj
+                                    writeRef accRef nxt
+                                    pokeElemOff wAcc nxt i
+                                  fin <- readRef accRef
+                                  pokeElemOff wTot fin c
+                        runRef <- emptyM dEnv >>= newRef
+                        rangeM 0 (fromIntegral actualChunks) $ \c -> do
+                          tot <- peekElemOff blkTotPtr c
+                          prev <- readRef runRef
+                          pokeElemOff blkTotPtr prev c
+                          nxt <- combineM dEnv prev tot
+                          writeRef runRef nxt
+                        withWorkerEnvRange "tensor_cscan_p3" 0 actualChunks $ \(wEnv :: LowerEnv m0 e0) cLo cHi ->
+                          withJanusType @scanAcc @e0 $
+                            withJanusType @elemA @e0 $
+                              withJanusType @Int64 @e0 $ do
+                                let wAcc = fromVoidPtr (toVoidPtr (ptrAdd (leScratch wEnv) (fromIntegral accOff))) :: e0 (Ptr scanAcc)
+                                    wOff = fromVoidPtr (toVoidPtr (ptrAdd (leScratch wEnv) (fromIntegral totOff))) :: e0 (Ptr scanAcc)
+                                    nE0 = fromIntegral nElems :: e0 Int64
+                                    cSz0 = fromIntegral chunkSz :: e0 Int64
+                                rangeM cLo cHi $ \c -> do
+                                  let iLo = c * cSz0
+                                      iHiRaw = iLo + cSz0
+                                      iHi = ifThenElse (iHiRaw `lt` nE0) iHiRaw nE0
+                                  prefix <- peekElemOff wOff c
+                                  rangeM iLo iHi $ \i -> do
+                                    loc <- peekElemOff wAcc i
+                                    combRef <- newRef loc
+                                    whenM_ (c `gt` 0) $ do
+                                      combVal <- combineM dEnv prefix loc
+                                      writeRef combRef combVal
+                                    comb <- readRef combRef
+                                    fin <- finalizeM dEnv comb
+                                    when isMan $
+                                      writeDigestElemE @elemA wEnv dig fin i
+                                    let wEnv1 =
+                                          wEnv
+                                            { leIxVars = IM.insert ixVar i (leIxVars wEnv),
+                                              leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars wEnv)
+                                            }
+                                    _ <- evalClusterBindings wEnv1 i postBs
+                                    pure ()
+              else withJanusType @scanAcc @e $
+                withJanusType @elemA @e $ do
+                  accRef <- emptyM dEnv >>= newRef
+                  rangeM 0 (fromIntegral nElems) $ \i -> do
+                    let env0 = env {leIxVars = IM.insert ixVar i (leIxVars env)}
+                    env1 <- evalClusterBindings env0 i preBs
+                    x <- evalExprE env1 inE
+                    cur <- readRef accRef
+                    inj <- injectM dEnv x
+                    nxt <- combineM dEnv cur inj
+                    writeRef accRef nxt
+                    fin <- finalizeM dEnv nxt
+                    when isMan $
+                      writeDigestElemE @elemA env1 dig fin i
+                    let env2 = env1 {leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars env1)}
+                    _ <- evalClusterBindings env2 i postBs
+                    pure ()
   ClusterScatter _ _ nSrc srcVar preBs scats -> do
-    forM_ scats $ \(SomeScatterOp sDig (SomeCommMonoid (pOp :: Proxy op)) _ nDst _ _ (_ :: RawExpr scA)) ->
+    forM_ scats $ \(SomeScatterOp sDig cm _ nDst _ _ (_ :: RawExpr scA)) ->
       let physDst = digestPhysicalSize env sDig nDst
        in dispatchRangeCPU cfg "tensor_cscat_init" physDst env $ \wEnv lo hi ->
-            lowerFillZero @op @scA pOp (lookupDigestPtr @scA sDig wEnv) lo hi
+            lowerFillZero @scA (leDimEnv wEnv) cm (lookupDigestPtr @scA sDig wEnv) lo hi
     if ccUseParallel cfg && nSrc >= ccParallelThreshold cfg
       then dispatchRangeCPU cfg "tensor_cscat" nSrc env $ \(wEnv :: LowerEnv m0 e0) lo hi ->
         rangeM lo hi $ \j -> do
           let wEnv0 = wEnv {leIxVars = IM.insert srcVar j (leIxVars wEnv)}
           wEnv1 <- evalClusterBindings wEnv0 j preBs
           mapM_
-            ( (\(SomeScatterOp sDig (SomeCommMonoid (pOp :: Proxy op)) _ _ _ dstIx (valE :: RawExpr scA)) ->
+            ( (\(SomeScatterOp sDig cm _ _ _ dstIx (valE :: RawExpr scA)) ->
                 withJanusType @scA @e0 $ do
                   dstOrd <- evalIxE wEnv1 dstIx
                   val <- evalExprE wEnv1 valE
-                  atomicUpdateDigestElemE @op @scA pOp wEnv1 sDig dstOrd val
+                  atomicUpdateDigestElemE @scA cm wEnv1 sDig dstOrd val
               ) :: SomeScatterOp -> m0 ()
             )
             scats
@@ -3463,11 +3701,11 @@ lowerClusterCPU simdDict cfg mClSched mTreeOverride extraBaseOff env = \case
         let env0 = env {leIxVars = IM.insert srcVar j (leIxVars env)}
         env1 <- evalClusterBindings env0 j preBs
         mapM_
-          ( (\(SomeScatterOp sDig (SomeCommMonoid (pOp :: Proxy op)) _ _ _ dstIx (valE :: RawExpr scA)) ->
+          ( (\(SomeScatterOp sDig cm _ _ _ dstIx (valE :: RawExpr scA)) ->
               withJanusType @scA @e $ do
                 dstOrd <- evalIxE env1 dstIx
                 val <- evalExprE env1 valE
-                serialUpdateDigestElemE @op @scA pOp env1 sDig dstOrd val
+                serialUpdateDigestElemE @scA cm env1 sDig dstOrd val
             ) :: SomeScatterOp -> m ()
           )
           scats
@@ -3480,11 +3718,11 @@ lowerClusterCPU simdDict cfg mClSched mTreeOverride extraBaseOff env = \case
     if IM.null prols && null postBs
       then lowerContractTreeCPU simdDict cfg mClSched pSR hg spec tree extraBuf (Just dig) (lookupDigestPtr dig env) env
       else lowerContractClusterCPU simdDict cfg mClSched pSR hg spec tree prols dig sVar isMan ixVar postBs extraBuf env
-  ClusterRunAccum _ dig (SomeCommMonoid (pOp :: Proxy op)) _ nElems _ (AccumProgram (stms :: [AccumStmt accI accA])) -> do
+  ClusterRunAccum _ dig cm _ nElems _ (AccumProgram (stms :: [AccumStmt accI accA])) -> do
     let physElems = digestPhysicalSize env dig nElems
     dispatchRangeCPU cfg "tensor_cacc_init" physElems env $ \wEnv lo hi ->
-      lowerFillZero @op @accA pOp (lookupDigestPtr @accA dig wEnv) lo hi
-    lowerAccumStmtsClusterCPU @op @accI @accA cfg pOp dig env stms
+      lowerFillZero @accA (leDimEnv wEnv) cm (lookupDigestPtr @accA dig wEnv) lo hi
+    lowerAccumStmtsClusterCPU @accI @accA cfg cm dig env stms
   ClusterRunST _ (_ :: Proxy stA) dig sVar isMan _ nElems _ (STProgram stms resId) inits ixVar postBs _ -> do
     let extraBuf = ptrAdd (leScratch env) (fromIntegral extraBaseOff)
     (env', _) <- evalSTStmtsWithHooks (cpuSTHooks simdDict cfg) extraBuf 0 env inits stms
@@ -3600,9 +3838,13 @@ lowerClusterCPU simdDict cfg mClSched mTreeOverride extraBaseOff env = \case
         withJanusType @scA @e $ do
           v0 <- evalExprE env initE
           SomeScanRef <$> newRef v0
-      SomeSeqAssocScan _ _ _ _ _ (SomeMonoid (pOp :: Proxy op)) (_ :: RawExpr scA) ->
-        withJanusType @(MonoidAcc op scA) @e $
-          SomeAssocRef pOp (Proxy @scA) <$> newRef (monoidEmpty pOp (Proxy @scA))
+      SomeSeqAssocScan _ _ _ _ _ mon (_ :: RawExpr scA) ->
+        case lowerMonoidSpec mon of
+          LoweredMonoid (_ :: Proxy scanAcc) emptyM injectM combineM finalizeM ->
+            withJanusType @scanAcc @e $ do
+              let dEnv = leDimEnv env
+              r <- emptyM dEnv >>= newRef
+              pure (SomeAssocRef (msDigest mon) (Proxy @scA) r (injectM dEnv) (combineM dEnv) (finalizeM dEnv))
 
     execSeqSteps :: e Int64 -> LowerEnv m e -> IM.IntMap (SomeScanRef m e) -> [(Int, SeqScanStep)] -> m (LowerEnv m e)
     execSeqSteps _ curEnv _ [] = pure curEnv
@@ -3633,31 +3875,32 @@ lowerClusterCPU simdDict cfg mClSched mTreeOverride extraBaseOff env = \case
               when isMan $ writeDigestElemE @b curEnv dig nxt i
               stepScans i (curEnv {leScalarVars = IM.insert sVar (SomeExp nxt) (leScalarVars curEnv)}) rest
           Nothing -> error "lowerClusterCPU: scan ref type mismatch"
-      (SomeSeqAssocScan dig sVar isMan _ _ (SomeMonoid (pOp1 :: Proxy op1)) (inE :: RawExpr scA), SomeAssocRef (_ :: Proxy op2) (_ :: Proxy scB) r) ->
-        case (eqT @op1 @op2, eqT @scA @scB) of
-          (Just Refl, Just Refl) ->
-            withJanusType @(MonoidAcc op1 scA) @e $
+      (SomeSeqAssocScan dig sVar isMan _ _ mon1 (inE :: RawExpr scA), SomeAssocRef dig2 (_ :: Proxy scB) (r :: Ref m e scanAcc) injectM combineM finalizeM) ->
+        case (msDigest mon1 == dig2, eqT @scA @scB) of
+          (True, Just Refl) ->
+            withJanusType @scanAcc @e $
               withJanusType @scA @e $ do
                 x <- evalExprE curEnv inE
                 cur <- readRef r
-                let nxt = monoidCombine @op1 @scA pOp1 cur (monoidInject @op1 @scA pOp1 x)
+                inj <- injectM x
+                nxt <- combineM cur inj
                 writeRef r nxt
-                let fin = monoidFinalize @op1 @scA pOp1 nxt
+                fin <- finalizeM nxt
                 when isMan $ writeDigestElemE @scA curEnv dig fin i
                 stepScans i (curEnv {leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars curEnv)}) rest
           _ -> error "lowerClusterCPU: assoc scan monoid/type mismatch"
       _ -> error "lowerClusterCPU: mismatched scan ref"
 
 lowerAccumStmtsClusterCPU ::
-  forall op i a m e.
-  (CmdParWorker m e, TensorCommMonoid op a) =>
+  forall i a m e.
+  (CmdParWorker m e, TensorScalar a) =>
   CompileConfig ->
-  Proxy op ->
+  MonoidSpec a ->
   Digest ->
   LowerEnv m e ->
   [AccumStmt i a] ->
   m ()
-lowerAccumStmtsClusterCPU cfg pOp dig env = mapM_ go
+lowerAccumStmtsClusterCPU cfg cm dig env = mapM_ go
   where
     go :: AccumStmt i a -> m ()
     go = \case
@@ -3665,7 +3908,7 @@ lowerAccumStmtsClusterCPU cfg pOp dig env = mapM_ go
         withJanusType @a @e $ do
           ord <- evalIxE env ix
           val <- evalExprE env valE
-          serialUpdateDigestElemE @op @a pOp env dig ord val
+          serialUpdateDigestElemE @a cm env dig ord val
       AccumParFor sh v body -> do
         let n = sixEvalSize (leDimEnv env) sh
         if IM.null (leIxVars env) && ccUseParallel cfg && n >= ccParallelThreshold cfg
@@ -3673,10 +3916,10 @@ lowerAccumStmtsClusterCPU cfg pOp dig env = mapM_ go
             withJanusType @a @e0 $
               rangeM lo hi $ \j ->
                 let wEnv' = wEnv {leIxVars = IM.insert v j (leIxVars wEnv)}
-                 in lowerAccumSerialDigest True pOp dig wEnv' body
+                 in lowerAccumSerialDigest True cm dig wEnv' body
           else rangeM 0 (fromIntegral n) $ \j ->
             let env' = env {leIxVars = IM.insert v j (leIxVars env)}
-             in lowerAccumSerialDigest False pOp dig env' body
+             in lowerAccumSerialDigest False cm dig env' body
       AccumWhen c body -> do
         cond <- evalExprE env c
         whenM_ cond (mapM_ go body)

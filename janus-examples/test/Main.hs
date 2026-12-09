@@ -1196,7 +1196,7 @@ higherOrderCheckpointScanTests =
           fCU <- SSMParallelScan.runSSMParallelScan (mkOpts BackendCUDA OptModeClassic) fastCfg
           assertBool "Fast C vs IO parity" (abs (SSMParallelScan.ssmFinalMSE fC - SSMParallelScan.ssmFinalMSE fIO) < 1e-8)
           assertBool "Fast CUDA vs IO parity" (abs (SSMParallelScan.ssmFinalMSE fCU - SSMParallelScan.ssmFinalMSE fIO) < 1e-8),
-      testCase "PrefixScanFinance (fused TensorMonoid + window1DTab + AD) across IO, C classic, C ILP & CUDA" $
+      testCase "PrefixScanFinance (fused HKD Monoid + window1DTab + AD) across IO, C classic, C ILP & CUDA" $
         withTempDir "finance-scan-test" $ \dir -> do
           let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
               cfg = PrefixScanFinance.defaultFinanceConfig
@@ -1266,7 +1266,7 @@ statefulAndScatterTests =
                 assertBool (lbl ++ ": residual parity vs IO") (abs (ConjugateGradientPDE.cgrL2ErrorVsExact r - ConjugateGradientPDE.cgrL2ErrorVsExact resIO) < 1e-10)
             )
             [("IO", resIO), ("C-Classic", resC), ("C-ILP", resILP), ("CUDA", resCU)],
-      testCase "HistogramKDE (AccumM + scatterAdd + scatterM MaxOp + AD KDE) across IO, C classic, C ILP & CUDA" $
+      testCase "HistogramKDE (AccumM + scatterAdd + scatter MaxT + AD KDE) across IO, C classic, C ILP & CUDA" $
         withTempDir "hist-kde-test" $ \dir -> do
           let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
               fullCfg = HistogramKDE.defaultKDEConfig {HistogramKDE.kdeSteps = 20}

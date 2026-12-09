@@ -57,6 +57,7 @@ module Janus.Tensor.AD.Forward
     freshADInputName,
     substIxVarExpr,
     substScalarVarsInExpr,
+    desugarCustomReduceExpr,
     mkReadRef,
     maxSTId,
   )
@@ -67,18 +68,19 @@ import Data.Complex (Complex)
 import Data.Int (Int64)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.Map.Strict as Map
-import Data.Proxy (Proxy (..))
 import qualified Data.Set as Set
 import qualified Data.Text as Text
 import Data.Type.Equality ((:~:) (..))
-import Data.Typeable (Typeable, eqT)
+import Data.Typeable (eqT)
 import Janus.Tensor.AD.Algebra
-  ( commMonoidElementWeight,
+  ( addMonoidSpec,
+    commMonoidElementWeight,
     commMonoidIsAdd,
     jvpAssocScanIR,
     jvpContractIR,
     jvpReduceIR,
     jvpScatterIR,
+    mulMonoidSpec,
   )
 import Janus.Tensor.AD.Types
   ( ADScalar (..),
@@ -112,14 +114,7 @@ import Janus.Tensor.AD.Types
     zeroRawNode,
   )
 import Janus.Tensor.Algebra
-  ( AddOp,
-    MaxOp,
-    MinOp,
-    MulOp,
-    SomeCommMonoid (..),
-    TensorCommMonoid,
-    TensorScalar,
-    someCommMonoid,
+  ( TensorScalar,
   )
 import Janus.Tensor.Compile.CSE (cseRawNode, maxVarInRawNode)
 import Janus.Tensor.Custom (KernelPrimSpec (..), ScalarPrimSpec (..), outIdxInt)
@@ -145,6 +140,8 @@ import Janus.Tensor.IR
     HNodeArgs (..),
     IxExpr (..),
     KernelCall (..),
+    MonoidFastKind (..),
+    MonoidSpec (..),
     RawExpr (..),
     RawNode (..),
     STMTabSlice (..),
@@ -436,7 +433,7 @@ jvpNodeM env0 node = do
     -- consumer's local ELet / TensorST bindings into a child RawNode!
     env = env0 {feScalarTangents = IM.empty, feSTOffset = 0}
     computeNode ::
-      (Floating a, Show a, TensorCommMonoid AddOp a, TensorCommMonoid MulOp a) =>
+      (Floating a, Show a) =>
       RawNode i a ->
       FwdM (RawNode i a, RawNode i a)
     computeNode = \case
@@ -470,45 +467,15 @@ jvpNodeM env0 node = do
         stms' <- concat <$> mapM (jvpSTStmtM envST) stms
         pure (n, mkRunST (rawNodeShape n) (STProgram stms' (resId + off)))
       n@(NScan _ sh initE xs cVar xVar stepE) -> do
-        (_, dInitE) <- jvpExprM env initE
-        (pXs, dXs) <- jvpNodeM env xs
-        let off = 1 + maximum [cVar, xVar, maxVarInExpr initE, maxVarInExpr stepE, maxVarInNode pXs, maxVarInNode dXs]
-            cRefId = 0
-            dcRefId = 1
-            outTabId = 2
-            ixVar = off
-            envStep =
-              env
-                { feScalarTangents =
-                    IM.insert cVar (SomeRawExprAny (mkReadRef @a dcRefId)) $
-                      IM.insert xVar (SomeRawExprAny (mkIndex dXs (RIxVar ixVar sh))) (feScalarTangents env)
-                }
-        let substStep = substScalarVarsInExpr (IM.fromList [(cVar, mkReadRef @a cRefId), (xVar, mkIndex pXs (RIxVar ixVar sh))])
-            stepP = substStep stepE
-        (_, stepD0) <- jvpExprM envStep stepE
-        let stepD = substStep stepD0
-            stProg =
-              STProgram
-                { stStmts =
-                    [ STNewRef cRefId initE,
-                      STNewRef dcRefId dInitE,
-                      STNewMTab outTabId sh (zeroRawNode sh :: RawNode i a),
-                      STFor
-                        sh
-                        ixVar
-                        [ STNewRef 3 stepP,
-                          STNewRef 4 stepD,
-                          STWriteRef cRefId (mkReadRef @a 3),
-                          STWriteRef dcRefId (mkReadRef @a 4),
-                          STWriteMTab outTabId sh (RIxVar ixVar sh) (mkReadRef @a 4)
-                        ]
-                    ],
-                  stResult = outTabId
-                }
-        pure (n, mkRunST sh stProg)
-      n@(NAssocScan _ mon sh xs) -> do
-        (pXs, dXs) <- jvpNodeM env xs
-        pure (n, jvpAssocScanIR mon sh pXs n dXs)
+        dScan <- jvpScanRecurrenceM env sh initE xs cVar xVar stepE
+        pure (n, dScan)
+      n@(NAssocScan _ mon sh xs)
+        | msFastKind mon == MonoidFastCustom -> do
+            dScan <- jvpScanRecurrenceM env sh (msEmpty mon) xs (msLhsVar mon) (msRhsVar mon) (msCombine mon)
+            pure (n, dScan)
+        | otherwise -> do
+            (pXs, dXs) <- jvpNodeM env xs
+            pure (n, jvpAssocScanIR mon sh pXs n dXs)
       n@(NContract _ sr spec) -> do
         dOps <-
           mapM
@@ -579,6 +546,101 @@ jvpNodeM env0 node = do
 mkReadRef :: (TensorScalar a) => Int -> RawExpr a
 mkReadRef = mkReadSTRef
 
+jvpScanRecurrenceM ::
+  forall i a.
+  (TensorScalar a, Floating a, Show a) =>
+  FwdEnv ->
+  SIx i ->
+  RawExpr a ->
+  RawNode i a ->
+  Int ->
+  Int ->
+  RawExpr a ->
+  FwdM (RawNode i a)
+jvpScanRecurrenceM env sh initE xs cVar xVar stepE = do
+  (_, dInitE) <- jvpExprM env initE
+  (pXs, dXs) <- jvpNodeM env xs
+  let off = 1 + maximum [cVar, xVar, maxVarInExpr initE, maxVarInExpr stepE, maxVarInNode pXs, maxVarInNode dXs]
+      cRefId = 0
+      dcRefId = 1
+      outTabId = 2
+      ixVar = off
+      envStep =
+        env
+          { feScalarTangents =
+              IM.insert cVar (SomeRawExprAny (mkReadRef @a dcRefId)) $
+                IM.insert xVar (SomeRawExprAny (mkIndex dXs (RIxVar ixVar sh))) (feScalarTangents env)
+          }
+      substStep = substScalarVarsInExpr (IM.fromList [(cVar, mkReadRef @a cRefId), (xVar, mkIndex pXs (RIxVar ixVar sh))])
+      stepP = substStep stepE
+  (_, stepD0) <- jvpExprM envStep stepE
+  let stepD = substStep stepD0
+      stProg =
+        STProgram
+          { stStmts =
+              [ STNewRef cRefId initE,
+                STNewRef dcRefId dInitE,
+                STNewMTab outTabId sh (zeroRawNode sh :: RawNode i a),
+                STFor
+                  sh
+                  ixVar
+                  [ STNewRef 3 stepP,
+                    STNewRef 4 stepD,
+                    STWriteRef cRefId (mkReadRef @a 3),
+                    STWriteRef dcRefId (mkReadRef @a 4),
+                    STWriteMTab outTabId sh (RIxVar ixVar sh) (mkReadRef @a 4)
+                  ]
+              ],
+            stResult = outTabId
+          }
+  pure (mkRunST sh stProg)
+
+maxRefInExpr :: RawExpr a -> Int
+maxRefInExpr = \case
+  EUnOp _ _ x -> maxRefInExpr x
+  EBinOp _ _ x y -> max (maxRefInExpr x) (maxRefInExpr y)
+  ECmp _ _ x y -> max (maxRefInExpr x) (maxRefInExpr y)
+  ESelect _ c t f -> maximum [maxRefInExpr c, maxRefInExpr t, maxRefInExpr f]
+  EIf _ c t f -> maximum [maxRefInExpr c, maxRefInExpr t, maxRefInExpr f]
+  ELet _ _ r b -> max (maxRefInExpr r) (maxRefInExpr b)
+  ECast _ x -> maxRefInExpr x
+  ERealPart _ x -> maxRefInExpr x
+  EImagPart _ x -> maxRefInExpr x
+  EMkComplex _ r i -> max (maxRefInExpr r) (maxRefInExpr i)
+  EReduce _ _ _ _ b -> maxRefInExpr b
+  EAnnotate _ _ x -> maxRefInExpr x
+  EReadSTRef _ rid -> rid
+  EReadMTab _ tid _ _ -> tid
+  ERunSTScalar _ (STProgram stms r) -> max (maxSTId stms) (maxRefInExpr r)
+  EGuardedAffine _ _ _ _ b -> maxRefInExpr b
+  _ -> 0
+
+-- | Desugar a custom 'EReduce' into an equivalent sequential 'ERunSTScalar'
+-- loop for forward, reverse, and second-order DOF differentiation.
+desugarCustomReduceExpr ::
+  forall i a.
+  (TensorScalar a) =>
+  MonoidSpec a ->
+  SIx i ->
+  Int ->
+  RawExpr a ->
+  RawExpr a
+desugarCustomReduceExpr mon sh v body =
+  let rid = 1 + maxRefInExpr body
+      stepE =
+        substScalarVarsInExpr
+          (IM.fromList [(msLhsVar mon, mkReadRef @a rid), (msRhsVar mon, body)])
+          (msCombine mon)
+   in mkRunSTScalar
+        ( STProgram
+            { stStmts =
+                [ STNewRef rid (msEmpty mon),
+                  STFor sh v [STWriteRef rid stepE]
+                ],
+              stResult = mkReadRef @a rid
+            }
+        )
+
 jvpHNodeArgsM ::
   FwdEnv ->
   HNodeArgs specs ->
@@ -599,22 +661,22 @@ jvpSomeRawListM env (SomeRawNodeAny _ n : rest) = do
   (pR, dR) <- jvpSomeRawListM env rest
   pure (SomeRawNodeAny (rawNodeShape pN) pN : pR, SomeRawNodeAny (rawNodeShape dN) dN : dR)
 
--- | Dualize a 'NRunAccum' ('AccumM') block over any differentiable 'TensorCommMonoid'.
+-- | Dualize a 'NRunAccum' ('AccumM') block over any differentiable 'CommutativeMonoid'.
 jvpRunAccumM ::
   forall i a.
-  (TensorScalar a, Floating a, Show a, TensorCommMonoid AddOp a, TensorCommMonoid MulOp a) =>
+  (TensorScalar a, Floating a, Show a) =>
   FwdEnv ->
-  SomeCommMonoid a ->
+  MonoidSpec a ->
   SIx i ->
   [AccumStmt i a] ->
   RawNode i a ->
   FwdM (RawNode i a)
-jvpRunAccumM env cm@(SomeCommMonoid (_ :: Proxy op)) sh stms primalOut =
+jvpRunAccumM env cm sh stms primalOut =
   withIxSet sh $
     if commMonoidIsAdd cm
       then do
         dStms <- mapM (dualAccumStmt (\_ _ dE -> dE)) stms
-        pure (mkRunAccum (someCommMonoid @AddOp @a) sh (AccumProgram dStms))
+        pure (mkRunAccum (addMonoidSpec @a) sh (AccumProgram dStms))
       else
         withFloatScalar @a
           (pure (zeroRawNode sh))
@@ -622,10 +684,10 @@ jvpRunAccumM env cm@(SomeCommMonoid (_ :: Proxy op)) sh stms primalOut =
   where
     goNonAdd :: (Ord a) => FwdM (RawNode i a)
     goNonAdd
-      | isSameOpT @op @MaxOp || isSameOpT @op @MinOp = do
+      | msFastKind cm == MonoidFastMax || msFastKind cm == MonoidFastMin = do
           let outTab = rawNodeToTab primalOut
               cntStms = map (mapAccumWrite (\ix vE -> unExpr (select (rawExprToExpr vE .== (outTab ! ix)) 1 0) (1 + maxVarInExpr vE))) stms
-              cntNode = mkRunAccum (someCommMonoid @AddOp @a) sh (AccumProgram cntStms)
+              cntNode = mkRunAccum (addMonoidSpec @a) sh (AccumProgram cntStms)
               cntTab = rawNodeToTab cntNode
           dStms <-
             mapM
@@ -636,12 +698,12 @@ jvpRunAccumM env cm@(SomeCommMonoid (_ :: Proxy op)) sh stms primalOut =
                    in unExpr (w * rawExprToExpr dE) lvl
               )
               stms
-          pure (mkRunAccum (someCommMonoid @AddOp @a) sh (AccumProgram dStms))
-      | isSameOpT @op @MulOp = do
+          pure (mkRunAccum (addMonoidSpec @a) sh (AccumProgram dStms))
+      | msFastKind cm == MonoidFastMul = do
           let nzStms = map (mapAccumWrite (\_ vE -> unExpr (select (rawExprToExpr vE .== 0) 1 (rawExprToExpr vE)) (1 + maxVarInExpr vE))) stms
               zcStms = map (mapAccumWrite (\_ vE -> unExpr (select (rawExprToExpr vE .== 0) 1 0) (1 + maxVarInExpr vE))) stms
-              nzTab = rawNodeToTab (mkRunAccum (someCommMonoid @MulOp @a) sh (AccumProgram nzStms))
-              zcTab = rawNodeToTab (mkRunAccum (someCommMonoid @AddOp @a) sh (AccumProgram zcStms))
+              nzTab = rawNodeToTab (mkRunAccum (mulMonoidSpec @a) sh (AccumProgram nzStms))
+              zcTab = rawNodeToTab (mkRunAccum (addMonoidSpec @a) sh (AccumProgram zcStms))
           dStms <-
             mapM
               ( dualAccumStmt $ \ix vE dE ->
@@ -654,7 +716,7 @@ jvpRunAccumM env cm@(SomeCommMonoid (_ :: Proxy op)) sh stms primalOut =
                    in unExpr (w * rawExprToExpr dE) lvl
               )
               stms
-          pure (mkRunAccum (someCommMonoid @AddOp @a) sh (AccumProgram dStms))
+          pure (mkRunAccum (addMonoidSpec @a) sh (AccumProgram dStms))
       | otherwise = do
           let outTab = rawNodeToTab primalOut
           dStms <-
@@ -665,7 +727,7 @@ jvpRunAccumM env cm@(SomeCommMonoid (_ :: Proxy op)) sh stms primalOut =
                    in unExpr (w * rawExprToExpr dE) lvl
               )
               stms
-          pure (mkRunAccum (someCommMonoid @AddOp @a) sh (AccumProgram dStms))
+          pure (mkRunAccum (addMonoidSpec @a) sh (AccumProgram dStms))
 
     dualAccumStmt ::
       (IxExpr i -> RawExpr a -> RawExpr a -> RawExpr a) ->
@@ -686,12 +748,6 @@ jvpRunAccumM env cm@(SomeCommMonoid (_ :: Proxy op)) sh stms primalOut =
       AccumParFor s v body -> AccumParFor s v (map (mapAccumWrite f) body)
       AccumWhen c body -> AccumWhen c (map (mapAccumWrite f) body)
 
--- Typeable helper for checking monoid tags cleanly
-isSameOpT :: forall x y. (Typeable x, Typeable y) => Bool
-isSameOpT = case eqT @x @y of
-  Just Refl -> True
-  Nothing -> False
-
 -- | Dualize a single 'STStmt' in lockstep (primal + companion tangent IDs).
 jvpSTStmtM ::
   FwdEnv ->
@@ -710,7 +766,7 @@ jvpSTStmtM env = \case
       (pure [STWriteRef rid e])
       ( do
           (pE, dE) <- jvpExprM env e
-          pure [STWriteRef rid pE, STWriteRef (rid + feSTOffset env) dE]
+          pure [STWriteRef (rid + feSTOffset env) dE, STWriteRef rid pE]
       )
   STNewMTab tid sh (n :: RawNode j b) ->
     withDiffScalar @b
@@ -724,7 +780,7 @@ jvpSTStmtM env = \case
       (pure [STWriteMTab tid sh ix e])
       ( do
           (pE, dE) <- jvpExprM env e
-          pure [STWriteMTab tid sh ix pE, STWriteMTab (tid + feSTOffset env) sh ix dE]
+          pure [STWriteMTab (tid + feSTOffset env) sh ix dE, STWriteMTab tid sh ix pE]
       )
   STFor sh v body -> do
     body' <- concat <$> mapM (jvpSTStmtM env) body
@@ -741,9 +797,16 @@ jvpSTStmtM env = \case
   STReduce mon sh v (body :: RawExpr b) rid ->
     withDiffScalar @b
       (pure [STReduce mon sh v body rid])
-      ( do
-          (pE, dE) <- jvpExprM env (mkReduce mon sh v body)
-          pure [STWriteRef rid pE, STWriteRef (rid + feSTOffset env) dE]
+      ( if msFastKind mon == MonoidFastCustom
+          then do
+            let stepE =
+                  substScalarVarsInExpr
+                    (IM.fromList [(msLhsVar mon, mkReadRef @b rid), (msRhsVar mon, body)])
+                    (msCombine mon)
+            concat <$> mapM (jvpSTStmtM env) [STWriteRef rid (msEmpty mon), STFor sh v [STWriteRef rid stepE]]
+          else do
+            (pE, dE) <- jvpExprM env (mkReduce mon sh v body)
+            pure [STWriteRef (rid + feSTOffset env) dE, STWriteRef rid pE]
       )
   stm@(STContractUpdate sr mode (sA :: STMTabSlice b) sB sC tri) ->
     withDiffScalar @b
@@ -861,14 +924,18 @@ jvpExprM env = \case
   e@(EIndex _ node ix) -> do
     (_, dNode) <- jvpNodeM env node
     pure (e, mkIndex dNode ix)
-  e@(EReduce _ mon sh v body) -> do
-    (pBody, dBody) <- jvpExprM env body
-    let lvl = 1 + maximum [v, maxVarInExpr pBody, maxVarInExpr dBody]
-        substV ix ex = substIxVarExpr v ix ex
-        fFn ix = rawExprToExpr (substV ix pBody)
-        dfFn ix = rawExprToExpr (substV ix dBody)
-        dRed = unExpr (jvpReduceIR mon sh fFn dfFn (rawExprToExpr e)) lvl
-    pure (e, dRed)
+  e@(EReduce _ mon sh v body)
+    | msFastKind mon == MonoidFastCustom -> do
+        (_, dRed) <- jvpExprM env (desugarCustomReduceExpr mon sh v body)
+        pure (e, dRed)
+    | otherwise -> do
+        (pBody, dBody) <- jvpExprM env body
+        let lvl = 1 + maximum [v, maxVarInExpr pBody, maxVarInExpr dBody]
+            substV ix ex = substIxVarExpr v ix ex
+            fFn ix = rawExprToExpr (substV ix pBody)
+            dfFn ix = rawExprToExpr (substV ix dBody)
+            dRed = unExpr (jvpReduceIR mon sh fFn dfFn (rawExprToExpr e)) lvl
+        pure (e, dRed)
   e@(EScalarPrim _ spec args) ->
     case lookupPrimAttr scalarADRuleKey (spAttrs spec) of
       Just rule ->

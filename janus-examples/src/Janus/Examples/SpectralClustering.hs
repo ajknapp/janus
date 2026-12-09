@@ -34,7 +34,6 @@ where
 
 import Data.Int (Int64)
 import Data.Maybe (fromMaybe)
-import Data.Proxy (Proxy (..))
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
 import Janus.Examples.Common.CLI
@@ -51,13 +50,13 @@ import Janus.Examples.Common.Plot
   )
 import Janus.Examples.Common.Tensor (maxE)
 import Janus.Tensor
-  ( AddOp,
-    Expr,
+  ( Expr,
     IxExpr (IxConst, IxOrd, IxPair),
     IxFin,
     IxProd,
     IxSum,
     MatrixTab,
+    Sum (..),
     Tab,
     VectorTab,
     accumWrite,
@@ -77,7 +76,7 @@ import Janus.Tensor
     parForAccum,
     readMTab,
     readTRef,
-    runAccum,
+    runAccumAdd,
     runTensorST,
     select,
     sumIx,
@@ -271,10 +270,10 @@ spectralKMeans qMat =
       -- Parallel AccumM summary of final cluster counts (verifies AccumM on frozen labels)
       clusterCounts :: VectorTab 2 (Expr Double)
       clusterCounts =
-        runAccum (Proxy @AddOp) $ \acc ->
+        runAccumAdd $ \acc ->
           parForAccum @PtIx $ \i -> do
             let k = select ((labels ! i) .< 0.5) (0 :: Expr Int64) 1
-            accumWrite acc (IxOrd k) 1.0
+            accumWrite acc (IxOrd k) (Sum 1.0)
       -- Keep clusterCounts live via benign zero-weighted check or pass-through
       labelsOut = forIx @PtIx (\i -> (labels ! i) + 0.0 * ((clusterCounts ! IxConst 0) + (clusterCounts ! IxConst 1)))
    in concatTab embed labelsOut

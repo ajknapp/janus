@@ -287,11 +287,11 @@ checkScanFusion = do
   bCfg <- getBuildCfg
   let xsVec = VS.fromList [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0 :: Double]
 
-      -- 4A) map -> assocScanIx -> map collapses into 1 ClusterAssocScan!
+      -- 4A) map -> assocScan -> map collapses into 1 ClusterAssocScan!
       assocPipe :: Tab (IxFin 8) (Expr Double) -> Tab (IxFin 8) (Expr Double)
       assocPipe xs =
         let pre = letTab $ forIx (\i -> (xs ! i) * 2.0 + 1.0)
-            sc = assocScanIx (Proxy @AddOp) pre
+            sc = fmap getSum (assocScan (fmap Sum pre))
          in forIx (\i -> (sc ! i) * 0.5)
       aPlanCpu = optimizeToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn assocPipe)
       aPlanGpu = optimizeToClusterPlan defaultGPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn assocPipe)
@@ -455,11 +455,11 @@ checkPeakMemoryScheduling = do
         Tab (IxFin 512) (Expr Double)
       asymProg a b c =
         -- Left branch: single small-footprint scan of `a` (4 KiB live while right runs in DFS!)
-        let leftBuf = assocScanIx (Proxy @AddOp) a
+        let leftBuf = fmap getSum (assocScan (fmap Sum a))
             -- Right branch: deep chain needing 2 simultaneous buffers (b1 -> b2, c1 -> c2 -> combine)
-            b1 = assocScanIx (Proxy @AddOp) b
-            c1 = assocScanIx (Proxy @AddOp) c
-            rMid = assocScanIx (Proxy @AddOp) (forIx (\i -> (b1 ! i) + (c1 ! i)))
+            b1 = fmap getSum (assocScan (fmap Sum b))
+            c1 = fmap getSum (assocScan (fmap Sum c))
+            rMid = fmap getSum (assocScan (forIx (\i -> Sum ((b1 ! i) + (c1 ! i)))))
          in forIx (\i -> (leftBuf ! i) + (rMid ! i))
       classicBytes = planFnScratchBytes defaultPlanConfig emptyDimEnv asymProg
       ilpBytes = planFnScratchBytesWith ilpCpuCfg emptyDimEnv asymProg
@@ -1087,11 +1087,11 @@ checkPhase2ReuseAndStripPacking = do
   --    whereas naive online first-fit places A@0, B@512, C@768 = 1280B!
   let x64 = inputTab @(IxFin 64) @Double "sp_x"
       x32 = inputTab @(IxFin 32) @Double "sp_y"
-      -- Non-inlinable producers (assocScanIx) with controlled sizes: 64*8=512B, 32*8=256B
-      bufA = letTab $ assocScanIx (Proxy @AddOp) x64
-      bufB = letTab $ assocScanIx (Proxy @AddOp) x32
+      -- Non-inlinable producers (assocScan) with controlled sizes: 64*8=512B, 32*8=256B
+      bufA = letTab $ fmap getSum (assocScan (fmap Sum x64))
+      bufB = letTab $ fmap getSum (assocScan (fmap Sum x32))
       -- Step consuming bufA and producing bufC (512B)
-      bufC = letTab $ assocScanIx (Proxy @AddOp) (forIx @(IxFin 64) (\i -> (bufA ! i) + 1.0))
+      bufC = letTab $ fmap getSum (assocScan (forIx @(IxFin 64) (\i -> Sum ((bufA ! i) + 1.0))))
       -- Final step consuming both bufB and bufC
       out =
         forIx @(IxFin 64) $ \i@(IxOrd iOrd) ->
@@ -1300,7 +1300,7 @@ checkTier1FidelityFixes = do
         Tab (IxFin 16) (Expr Double) ->
         Tab (IxFin 16) (Expr Double)
       twoStage x y =
-        let s = letTab $ assocScanIx (Proxy @AddOp) x
+        let s = letTab $ fmap getSum (assocScan (fmap Sum x))
          in forIx (\i -> (s ! i) + (y ! i))
       vx = VS.generate 16 (\i -> fromIntegral (i + 1) * 0.25 :: Double)
       vy = VS.generate 16 (\i -> fromIntegral (16 - i) * 0.5 :: Double)
@@ -1755,7 +1755,7 @@ checkTier3KernelSynthesis = do
         Tab (IxProd (IxFin 8) (IxFin 32)) (Expr Float) ->
         Tab (IxFin 8) (Expr Float)
       rowMaxSum x =
-        let m = letTab $ forIx $ \i -> reduceIx (Proxy @MaxOp) (\j -> x ! IxPair i j)
+        let m = letTab $ forIx $ \i -> maxIx (\j -> x ! IxPair i j)
          in forIx $ \i -> sumIx @(IxFin 32) (\j -> exp ((x ! IxPair i j) - (m ! i)))
       scalarSum64 :: Tab (IxFin 64) (Expr Double) -> Tab (IxFin 1) (Expr Double)
       scalarSum64 x = forIx (\_ -> sumIx @(IxFin 64) (\i -> (x ! i) * (x ! i)))
@@ -1781,7 +1781,7 @@ checkTier3KernelSynthesis = do
 
   -- Work-efficient AssocScan (CPU 2-pass zero-wAcc & CUDA __shfl_up_sync)
   let scan64 :: Tab (IxFin 64) (Expr Double) -> Tab (IxFin 64) (Expr Double)
-      scan64 x = assocScanIx (Proxy @AddOp) (forIx (\i -> (x ! i) * 2.0 + 1.0))
+      scan64 x = fmap getSum (assocScan (forIx (\i -> Sum ((x ! i) * 2.0 + 1.0))))
       scanGpuCfg = ilpGpuCfg {cudaBlockSize = 64}
       scanCudaSrc = unlines (showTensorFnCUDA scanGpuCfg emptyDimEnv scan64)
   assertBool "CUDA ClusterAssocScan emits warp-shuffle __shfl_up_sync" ("__shfl_up_sync" `isInfixOf` scanCudaSrc)
@@ -1797,9 +1797,9 @@ checkTier3KernelSynthesis = do
 
   -- Serial ClusterRunAccum (non-atomic direct load-combine-store when serial)
   let histAccum :: Tab (IxFin 16) (Expr Double) -> Tab (IxFin 4) (Expr Double)
-      histAccum x = runAccum (Proxy @AddOp) $ \acc ->
+      histAccum x = runAccumAdd $ \acc ->
         parForAccum @(IxFin 16) $ \i@(IxOrd iOrd) ->
-          accumWrite acc (IxOrd (remT iOrd 4)) (x ! i)
+          accumWrite acc (IxOrd (remT iOrd 4)) (Sum (x ! i))
       serIlpCfg = ilpCpuCfg {ccUseParallel = False}
   serAccCSrc <- showTensorFnC serIlpCfg emptyDimEnv "serial_accum" histAccum
   assertBool "Serial ClusterRunAccum emits zero __atomic_ intrinsics" (not ("__atomic_" `isInfixOf` serAccCSrc))
@@ -1878,7 +1878,7 @@ checkTier4StructuredLinalgAndST = do
               contractUpdateST (Proxy @StandardSR) STSubAssign sA sAT sC STTriLower
               -- Parallel reduction into TRef + parForST_ scaling
               rSum <- newTRef (0.0 :: Expr Double)
-              reduceST (Proxy @AddOp) rSum (\(i :: IxExpr (IxFin 8)) -> liveMTab cM ! IxPair i i)
+              sumST rSum (\(i :: IxExpr (IxFin 8)) -> liveMTab cM ! IxPair i i)
               trVal <- readTRef rSum
               parForST_ @(IxFin 8) $ \i ->
                 writeMTab sM i (trVal * 0.01 + (liveMTab cM ! IxPair i i))
@@ -1933,7 +1933,7 @@ law_ilpMatchesClassic = withTests 15 . property $ do
             p2 = letTab $ forIx (\i -> (a ! i) * (b ! i))
             win = window1DTab @(IxFin 8) @(IxFin 3) @(IxFin 8) 1 1 1 p1
             conv = forIx (\o -> sumIx @(IxFin 3) (\k -> win ! IxPair o k))
-            sc = assocScanIx (Proxy @AddOp) (forIx (\i -> (conv ! i) + (p2 ! i)))
+            sc = fmap getSum (assocScan (forIx (\i -> Sum ((conv ! i) + (p2 ! i)))))
          in scatterAdd @(IxFin 4) @(IxFin 8) (\(IxOrd jOrd) -> IxOrd (remT jOrd 4)) (sc !)
   vClassic <- evalIO $ runTensorIO defaultCompileConfig emptyDimEnv pipeline xVec yVec
   vIlpIO <- evalIO $ runTensorIO ilpCpuCfg emptyDimEnv pipeline xVec yVec

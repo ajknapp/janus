@@ -26,14 +26,8 @@ import Data.Proxy (Proxy (..))
 import Data.Typeable (Typeable, eqT, (:~:) (..))
 import Data.Word (Word32, Word64)
 import Janus.Tensor.Algebra
-  ( AddOp,
-    BooleanSR,
-    LogAddExpOp,
+  ( BooleanSR,
     LogSR,
-    MaxOp,
-    MinOp,
-    OrOp,
-    SomeMonoid (..),
     SomeSemiring (..),
     StandardSR,
     TensorScalar,
@@ -51,6 +45,8 @@ import Janus.Tensor.IR
     HNodeArgs (..),
     IxExpr (..),
     KernelCall (..),
+    MonoidFastKind (..),
+    MonoidSpec (..),
     RawExpr (..),
     RawNode (..),
     STMTabSlice (..),
@@ -514,7 +510,7 @@ tryRecognizeForExpr outSh outVar body =
                 else Nothing
             else Nothing
 
-peelReduces :: RawExpr a -> ([(SomeMonoid a, SomeSIxBox, Int)], RawExpr a)
+peelReduces :: RawExpr a -> ([(MonoidSpec a, SomeSIxBox, Int)], RawExpr a)
 peelReduces (EReduce _ m s v inner) =
   let (rest, core) = peelReduces inner
    in ((m, SomeSIxBox s, v) : rest, core)
@@ -535,33 +531,29 @@ allocVarAxes sh = do
 allocVarAxesBox :: SomeSIxBox -> State (Int, Map.Map Int DimSpec) [Int]
 allocVarAxesBox (SomeSIxBox s) = allocVarAxes s
 
-sameMonoidTag :: SomeMonoid a -> SomeMonoid a -> Bool
-sameMonoidTag (SomeMonoid (_ :: Proxy op1)) (SomeMonoid (_ :: Proxy op2)) =
-  case eqT @op1 @op2 of
-    Just Refl -> True
-    Nothing -> False
+sameMonoidTag :: MonoidSpec a -> MonoidSpec a -> Bool
+sameMonoidTag m1 m2 = msDigest m1 == msDigest m2
 
 -- | Infer the semiring from the reduction monoid and the top-level product op.
-monoidToSemiring :: forall a. (TensorScalar a) => SomeMonoid a -> RawExpr a -> Maybe (SomeSemiring a)
-monoidToSemiring (SomeMonoid (_ :: Proxy op)) expr =
+monoidToSemiring :: forall a. (TensorScalar a) => MonoidSpec a -> RawExpr a -> Maybe (SomeSemiring a)
+monoidToSemiring ms expr =
   case unwrapLets expr of
-    EBinOp _ BMul _ _ -> do
-      Refl <- eqT @op @AddOp
-      tryStandardSR @a
+    EBinOp _ BMul _ _ ->
+      case msFastKind ms of
+        MonoidFastAdd -> tryStandardSR @a
+        _ -> Nothing
     EBinOp _ BAdd _ _ ->
-      case eqT @op @LogAddExpOp of
-        Just Refl -> tryLogSR @a
-        Nothing ->
-          case eqT @op @MaxOp of
-            Just Refl -> tryTropMaxSR @a
-            Nothing ->
-              case eqT @op @MinOp of
-                Just Refl -> tryTropMinSR @a
-                Nothing -> Nothing
-    EBinOp _ BAnd _ _ -> do
-      Refl <- eqT @op @OrOp
-      Refl <- eqT @a @Bool
-      Just (someSemiring @BooleanSR @Bool)
+      case msFastKind ms of
+        MonoidFastLogAddExp -> tryLogSR @a
+        MonoidFastMax -> tryTropMaxSR @a
+        MonoidFastMin -> tryTropMinSR @a
+        _ -> Nothing
+    EBinOp _ BAnd _ _ ->
+      case msFastKind ms of
+        MonoidFastOr -> do
+          Refl <- eqT @a @Bool
+          Just (someSemiring @BooleanSR @Bool)
+        _ -> Nothing
     _ -> Nothing
   where
     unwrapLets (ELet _ _ _ b) = unwrapLets b

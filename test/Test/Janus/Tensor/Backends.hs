@@ -1,5 +1,8 @@
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
@@ -22,6 +25,7 @@ import qualified Data.Vector.Storable as VS
 import Foreign.Ptr (Ptr)
 import qualified Foreign.Ptr as FPtr
 import qualified Foreign.Storable as FS
+import GHC.Generics (Generic)
 import Hedgehog
 import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Range
@@ -55,7 +59,7 @@ import Janus.Tensor.Compile
 import Janus.Tensor.Contract (contract3)
 import Janus.Tensor.Custom
 import Janus.Tensor.DSL hiding ((:.))
-import Janus.Tensor.IR (Expr, Tab)
+import Janus.Tensor.IR (Expr, Tab, reifyMonoid)
 import Janus.Tensor.Index
 import Janus.Tensor.Linalg (dot, matmul)
 import Janus.Tensor.Lower.CPU
@@ -92,8 +96,8 @@ test_tensor_backends =
     "Janus.Tensor.Backends"
     [ testCase "4-way parity (IO = Argobots C = CUDAIO = CUDADejaFu): fused ops, optics & special math" checkFusedAndOpticsParity,
       testCase "4-way parity: N-ary contractions across StandardSR, LogSR, TropicalMaxSR, TropicalMinSR" checkSemiringContractions,
-      testCase "4-way parity: online LogSumExpOp, AssocScan, Scan, RunAccum, and RunST" checkAlgebraicAndSTParity,
-      testCase "4-way parity: custom user TensorCommMonoid via generic 64-bit atomicCAS" checkCustomCommMonoidCAS,
+      testCase "4-way parity: online LogSumExp, AssocScan, Scan, RunAccum, and RunST" checkAlgebraicAndSTParity,
+      testCase "4-way parity: custom user CommutativeMonoid via generic 64-bit atomicCAS" checkCustomCommMonoidCAS,
       testCase "Zero-allocation static C codegen (zero malloc/calloc/free, stack_buf_ scratchpad)" checkZeroAllocStaticC,
       testCase "Open-world backdoor ScalarPrimSpec & KernelPrimSpec (CPU + CUDA)" checkBackdoorPrimitives,
       testCase "Embedding Janus.Tensor inside larger Janus program via zero-copy Janus.Data.Tensor" checkJanusDataTensorBridge,
@@ -196,7 +200,7 @@ checkSemiringContractions = do
   assertVecApprox "matmul CUDAIO vs IO" 1e-12 mIO mCU
 
 --------------------------------------------------------------------------------
--- 3. 4-Way Parity: LogSumExpOp, AssocScan, Scan, RunAccum, RunST
+-- 3. 4-Way Parity: LogSumExp, AssocScan, Scan, RunAccum, RunST
 --------------------------------------------------------------------------------
 
 checkAlgebraicAndSTParity :: Assertion
@@ -204,21 +208,21 @@ checkAlgebraicAndSTParity = do
   bCfg <- getBuildCfg
   let parCfg = defaultCompileConfig {ccParallelThreshold = 1, ccUseParallel = True}
       cuCfg = defaultCUDACompileConfig {cudaBlockSize = 8}
-      -- 1) Numerically stable online LogSumExpOp with +1000 shift (naive exp overflows Double!)
+      -- 1) Numerically stable online LogSumExp with +1000 shift (naive exp overflows Double!)
       lseFn :: Tab (IxProd (IxFin 2) (IxFin 5)) (Expr Double) -> Tab (IxFin 2) (Expr Double)
       lseFn mat = forIx $ \r -> logSumExpIx @(IxFin 5) (\c -> mat ! IxPair r c)
       mVec = VS.fromList [1000.0, 1001.0, 1002.0, 1000.5, 999.0, -500.0, -499.0, -501.0, -500.5, -498.0 :: Double]
   lIO <- runTensorIO parCfg emptyDimEnv lseFn mVec
   lC <- runTensorC bCfg parCfg emptyDimEnv lseFn mVec
   lCU <- runTensorCUDAIO cuCfg emptyDimEnv lseFn mVec
-  assertBool "LogSumExpOp must stay finite at +1000" (not (isNaN (lIO VS.! 0)) && not (isInfinite (lIO VS.! 0)))
-  assertVecApprox "LogSumExpOp C vs IO" 1e-11 lIO lC
-  assertVecApprox "LogSumExpOp CUDAIO vs IO" 1e-11 lIO lCU
+  assertBool "LogSumExp must stay finite at +1000" (not (isNaN (lIO VS.! 0)) && not (isInfinite (lIO VS.! 0)))
+  assertVecApprox "LogSumExp C vs IO" 1e-11 lIO lC
+  assertVecApprox "LogSumExp CUDAIO vs IO" 1e-11 lIO lCU
 
-  -- 2) Parallel AssocScan (AddOp) & sequential Scan
+  -- 2) Parallel AssocScan (Sum) & sequential Scan
   let xsVec = VS.fromList [1.0, 2.0, 3.0, 4.0, 5.0, 6.0 :: Double]
       aScan :: Tab (IxFin 6) (Expr Double) -> Tab (IxFin 6) (Expr Double)
-      aScan = assocScanIx (Proxy @AddOp)
+      aScan = fmap getSum . assocScan . fmap Sum
       sScan :: Tab (IxFin 6) (Expr Double) -> Tab (IxFin 6) (Expr Double)
       sScan xs = scanIx (0.0 :: Expr Double) xs (\acc v -> acc * 0.5 + v)
   aIO <- runTensorIO parCfg emptyDimEnv aScan xsVec
@@ -239,9 +243,9 @@ checkAlgebraicAndSTParity = do
 
   -- 3) Dex RunAccum (parallel commutative-monoid histogram / accumulation)
   let accProg :: Tab (IxFin 6) (Expr Double) -> Tab (IxFin 3) (Expr Double)
-      accProg xs = runAccum (Proxy @AddOp) $ \ref ->
+      accProg xs = runAccumAdd $ \ref ->
         parForAccum @(IxFin 6) $ \i@(IxOrd iOrd) -> do
-          accumWrite ref (IxOrd (remT iOrd 3)) (xs ! i)
+          accumWrite ref (IxOrd (remT iOrd 3)) (Sum (xs ! i))
   rIO <- runTensorIO parCfg emptyDimEnv accProg xsVec
   rC <- runTensorC bCfg parCfg emptyDimEnv accProg xsVec
   rCU <- runTensorCUDAIO cuCfg emptyDimEnv accProg xsVec
@@ -272,37 +276,43 @@ checkAlgebraicAndSTParity = do
   assertVecApprox "RunST CUDAIO" 1e-12 stIO stCU
 
 --------------------------------------------------------------------------------
--- 4. Custom User TensorCommMonoid via Generic Lock-Free 64-bit atomicCAS
+-- 4. Custom User CommutativeMonoid via Generic Lock-Free 64-bit atomicCAS
 --------------------------------------------------------------------------------
 
--- | User-defined commutative monoid: saturated product (or log-add-exp) with NO
--- custom atomic override, exercising the default lock-free 64-bit @atomicCAS@!
-data UserProdOp
+-- | User-defined standard Haskell 'Monoid' + 'CommutativeMonoid':
+-- @(x, y) -> x + y + x*y = (1 + x)*(1 + y) - 1@ with identity @0.0@
+-- (associative & commutative, classified as 'MonoidFastCustom' so it exercises
+-- the generic lock-free 64-bit @atomicCAS@ loop across CPU & CUDA!).
+newtype UserFormalGroup = UserFormalGroup {getUserFG :: Expr Double}
+  deriving stock (Generic)
 
-instance TensorMonoid UserProdOp Double where
-  monoidTag _ _ = "UserProd:f64"
-  monoidEmpty _ _ = 1.0
-  monoidCombine _ = (*)
+instance Semigroup UserFormalGroup where
+  UserFormalGroup x <> UserFormalGroup y = UserFormalGroup (x + y + x * y)
 
--- Uses the DEFAULT `monoidAtomicUpdate` -> `genericAtomicCAS64Update`!
-instance TensorCommMonoid UserProdOp Double
+instance Monoid UserFormalGroup where
+  mempty = UserFormalGroup 0.0
+
+instance CommutativeMonoid UserFormalGroup
 
 checkCustomCommMonoidCAS :: Assertion
 checkCustomCommMonoidCAS = do
   bCfg <- getBuildCfg
   let parCfg = defaultCompileConfig {ccParallelThreshold = 1, ccUseParallel = True}
       cuCfg = defaultCUDACompileConfig {cudaBlockSize = 8}
-      xsVec = VS.fromList [2.0, 3.0, 4.0, 5.0, 1.5, 2.5, 0.5, 2.0 :: Double]
-      -- Scatter-multiply into 2 buckets (even/odd) concurrently using lock-free CAS!
+      -- Values x_i so 1 + x_i = [2.0, 3.0, 4.0, 5.0, 1.5, 2.5, 0.5, 2.0]:
+      xsVec = VS.fromList [1.0, 2.0, 3.0, 4.0, 0.5, 1.5, -0.5, 1.0 :: Double]
+      -- Scatter into 2 buckets (even/odd) concurrently using lock-free 64-bit CAS!
       scat :: Tab (IxFin 8) (Expr Double) -> Tab (IxFin 2) (Expr Double)
-      scat xs = scatterM (Proxy @UserProdOp) (\(IxOrd jOrd) -> IxOrd (remT jOrd 2)) (xs !)
+      scat xs =
+        fmap getUserFG $
+          scatter (\(IxOrd jOrd) -> IxOrd (remT jOrd 2)) (UserFormalGroup . (xs !))
   vIO <- runTensorIO parCfg emptyDimEnv scat xsVec
   vC <- runTensorC bCfg parCfg emptyDimEnv scat xsVec
   vCU <- runTensorCUDAIO cuCfg emptyDimEnv scat xsVec
   (eDF, _) <- runTensorCUDADejaFu cuCfg emptyDimEnv scat xsVec
   vDF <- either (\c -> assertFailure ("Custom CAS CUDADejaFu failed: " <> show c)) pure eDF
-  -- bucket 0: 2*4*1.5*0.5 = 6.0; bucket 1: 3*5*2.5*2.0 = 75.0
-  assertVecApprox "Custom CAS expected" 1e-11 (VS.fromList [6.0, 75.0]) vIO
+  -- bucket 0: 2*4*1.5*0.5 - 1 = 5.0; bucket 1: 3*5*2.5*2.0 - 1 = 74.0
+  assertVecApprox "Custom CAS expected" 1e-11 (VS.fromList [5.0, 74.0]) vIO
   assertVecApprox "Custom CAS C" 1e-11 vIO vC
   assertVecApprox "Custom CAS CUDAIO" 1e-11 vIO vCU
   assertVecApprox "Custom CAS CUDADejaFu" 1e-11 vIO vDF
@@ -472,7 +482,8 @@ checkCUDACodegen = do
       scanCu =
         showStageCUDA "assoc_scan_lse_f64" $ \inRaw outRaw _ ->
           cudaAssocScanBlockKernel
-            (Proxy @LogSumExpOp)
+            emptyDimEnv
+            (reifyMonoid @(LogSumExp (Expr Double)))
             (Proxy @16)
             12
             (fromVoidPtr (toVoidPtr inRaw) :: JanusCUDACSE (Ptr Double))
@@ -510,7 +521,7 @@ law_cudaDejaFuKernels = withTests 20 . property $ do
     Left cond -> fail ("CUDADejaFu tiled matmul failed: " <> show cond)
     Right vDF -> assert (approxVec 1e-10 vIO vDF)
 
-  -- 2) Shared-memory block LogSumExpOp reduction kernel directly under CUDADejaFuM
+  -- 2) Shared-memory block LogSumExp reduction kernel directly under CUDADejaFuM
   let vec = VS.fromList (take 8 aList)
   (eRed, (), _) <- evalIO $
     VS.unsafeWith vec $ \srcP ->
@@ -533,13 +544,13 @@ law_cudaDejaFuKernels = withTests 20 . property $ do
                   defaultMemType
                   ()
                   lcfg
-                  (cudaReduceBlockKernel @LogSumExpOp @Double @8 @CUDADejaFuM @CUDADejaFu (Proxy @LogSumExpOp) (Proxy @8) 8 (CUDADejaFu srcP) (CUDADejaFu outP))
+                  (cudaReduceBlockKernel @Double @8 @CUDADejaFuM @CUDADejaFu emptyDimEnv (reifyMonoid @(LogSumExp (Expr Double))) (Proxy @8) 8 (CUDADejaFu srcP) (CUDADejaFu outP))
               vOut <- FS.peekElemOff outP 0
               pure (fmap (const vOut) r, s1, tr)
   let maxA = maximum (take 8 aList)
       expectedLSE = maxA + log (sum [exp (x - maxA) | x <- take 8 aList])
   case eRed of
-    Left cond -> fail ("CUDADejaFu LogSumExpOp block reduce failed: " <> show cond)
+    Left cond -> fail ("CUDADejaFu LogSumExp block reduce failed: " <> show cond)
     Right gotLSE -> assert (abs (gotLSE - expectedLSE) <= 1e-10 + 1e-10 * abs expectedLSE)
 
 --------------------------------------------------------------------------------

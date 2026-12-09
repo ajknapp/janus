@@ -26,7 +26,7 @@
 --   conflicts with optional Morton Z CTA swizzling.
 -- * **Real Warp-Shuffle Reduction** ('cudaWarpReduceVal'): @__shfl_down_sync@
 --   butterfly reduction across 32-lane warps for scalars AND 'SIMDPair'
---   accumulators (e.g. online single-pass 'LogSumExpOp').
+--   accumulators (e.g. online single-pass 'LogSumExp').
 -- * **Coalesced 128-bit Vectorized Copy** ('cudaVecCopyKernel'): @float4@ \/
 --   @double2@ global memory streaming with scalar tail.
 module Janus.Tensor.Lower.CUDA.Kernels
@@ -107,7 +107,7 @@ import Janus.Expression.Integral (ExpIntegral (..))
 import Janus.Expression.Ord (ExpOrd (..))
 import Janus.Expression.SIMD (CmdSIMDMem (..), ExpSIMD (..), ExpSIMDVec (..))
 import Janus.SPMD.Types (ExpPair (..), SIMDPair)
-import Janus.Tensor.Algebra (StandardSR, TensorMonoid (..), TensorScalar, TensorSemiring (..))
+import Janus.Tensor.Algebra (StandardSR, TensorScalar, TensorSemiring (..))
 import Janus.Tensor.Compile.Layout (TriOrder (..))
 import Janus.Tensor.Compile.LoopSchedule (TileTraversalOrder (..))
 import Janus.Typed (JanusTyped)
@@ -1572,62 +1572,61 @@ cudaWMMAMatmulBF16KernelWithIO mDim nDim kDim aSrc bSrc writeOut =
 -- 5. Real Warp-Shuffle Butterfly Reduction (__shfl_down_sync)
 --------------------------------------------------------------------------------
 
--- | Pure type-level check for whether a 'TensorMonoid' accumulator type
+-- | Pure type-level check for whether a monoid accumulator type @acc@
 -- supports hardware @__shfl_down_sync@ \/ @__shfl_up_sync@ warp primitives.
 monoidSupportsWarpShfl ::
-  forall op a.
-  (TensorMonoid op a, Typeable (MonoidAcc op a)) =>
-  Proxy op ->
-  Proxy a ->
+  forall acc.
+  (Typeable acc) =>
+  Proxy acc ->
   Bool
-monoidSupportsWarpShfl _ _ =
-  case eqT @(MonoidAcc op a) @Float of
+monoidSupportsWarpShfl _ =
+  case eqT @acc @Float of
     Just Refl -> True
-    Nothing -> case eqT @(MonoidAcc op a) @Double of
+    Nothing -> case eqT @acc @Double of
       Just Refl -> True
-      Nothing -> case eqT @(MonoidAcc op a) @Int32 of
+      Nothing -> case eqT @acc @Int32 of
         Just Refl -> True
-        Nothing -> case eqT @(MonoidAcc op a) @Int64 of
+        Nothing -> case eqT @acc @Int64 of
           Just Refl -> True
-          Nothing -> case eqT @(MonoidAcc op a) @Word32 of
+          Nothing -> case eqT @acc @Word32 of
             Just Refl -> True
-            Nothing -> case eqT @(MonoidAcc op a) @Word64 of
+            Nothing -> case eqT @acc @Word64 of
               Just Refl -> True
-              Nothing -> case eqT @(MonoidAcc op a) @(SIMDPair Float Float) of
+              Nothing -> case eqT @acc @(SIMDPair Float Float) of
                 Just Refl -> True
-                Nothing -> case eqT @(MonoidAcc op a) @(SIMDPair Double Double) of
+                Nothing -> case eqT @acc @(SIMDPair Double Double) of
                   Just Refl -> True
                   Nothing -> False
 
 -- | Warp-level synchronous butterfly reduction using @__shfl_down_sync@
 -- across all 32 lanes of a warp. Supports all native hardware shuffle scalars
 -- ('Float', 'Double', 'Int32', 'Int64', 'Word32', 'Word64') AND composite
--- 'SIMDPair' accumulators (e.g. online 'LogSumExpOp').
+-- 'SIMDPair' accumulators (e.g. online 'LogSumExp').
 --
 -- Returns @(didWarpReduce, lane0Value)@: when @True@, lane 0 of every warp
 -- holds the reduced warp total across its 32 lanes!
 cudaWarpReduceVal ::
-  forall op a m e.
-  (CmdCUDA m e, TensorMonoid op a) =>
-  Proxy op ->
-  e (MonoidAcc op a) ->
-  m (Bool, e (MonoidAcc op a))
-cudaWarpReduceVal pOp v0 =
-  case eqT @(MonoidAcc op a) @Float of
+  forall acc m e.
+  (CmdCUDA m e, TensorScalar acc) =>
+  (e acc -> e acc -> m (e acc)) ->
+  e acc ->
+  m (Bool, e acc)
+cudaWarpReduceVal combineM v0 =
+  case eqT @acc @Float of
     Just Refl -> (,) True <$> shflReduceScalar v0
-    Nothing -> case eqT @(MonoidAcc op a) @Double of
+    Nothing -> case eqT @acc @Double of
       Just Refl -> (,) True <$> shflReduceScalar v0
-      Nothing -> case eqT @(MonoidAcc op a) @Int32 of
+      Nothing -> case eqT @acc @Int32 of
         Just Refl -> (,) True <$> shflReduceScalar v0
-        Nothing -> case eqT @(MonoidAcc op a) @Int64 of
+        Nothing -> case eqT @acc @Int64 of
           Just Refl -> (,) True <$> shflReduceScalar v0
-          Nothing -> case eqT @(MonoidAcc op a) @Word32 of
+          Nothing -> case eqT @acc @Word32 of
             Just Refl -> (,) True <$> shflReduceScalar v0
-            Nothing -> case eqT @(MonoidAcc op a) @Word64 of
+            Nothing -> case eqT @acc @Word64 of
               Just Refl -> (,) True <$> shflReduceScalar v0
-              Nothing -> case eqT @(MonoidAcc op a) @(SIMDPair Float Float) of
+              Nothing -> case eqT @acc @(SIMDPair Float Float) of
                 Just Refl -> (,) True <$> shflReducePair @Float v0
-                Nothing -> case eqT @(MonoidAcc op a) @(SIMDPair Double Double) of
+                Nothing -> case eqT @acc @(SIMDPair Double Double) of
                   Just Refl -> (,) True <$> shflReducePair @Double v0
                   Nothing -> pure (False, v0)
   where
@@ -1635,19 +1634,20 @@ cudaWarpReduceVal pOp v0 =
     deltas = [16, 8, 4, 2, 1 :: Int32]
 
     shflReduceScalar ::
-      (CmdWarpShuffle m e (MonoidAcc op a)) =>
-      e (MonoidAcc op a) ->
-      m (e (MonoidAcc op a))
+      (CmdWarpShuffle m e acc) =>
+      e acc ->
+      m (e acc)
     shflReduceScalar val0 = go val0 deltas
       where
         go acc [] = pure acc
         go acc (d : ds) = do
           other <- shflDownSync fullMask acc (fromIntegral d)
-          go (monoidCombine @op @a pOp acc other) ds
+          nxt <- combineM acc other
+          go nxt ds
 
     shflReducePair ::
       forall s.
-      (MonoidAcc op a ~ SIMDPair s s, TensorScalar s, CmdWarpShuffle m e s) =>
+      (acc ~ SIMDPair s s, TensorScalar s, CmdWarpShuffle m e s) =>
       e (SIMDPair s s) ->
       m (e (SIMDPair s s))
     shflReducePair val0 =
@@ -1657,36 +1657,37 @@ cudaWarpReduceVal pOp v0 =
             go acc (d : ds) = do
               o1 <- shflDownSync fullMask (fstPair acc) (fromIntegral d)
               o2 <- shflDownSync fullMask (sndPair acc) (fromIntegral d)
-              go (monoidCombine @op @a pOp acc (mkPair o1 o2)) ds
+              nxt <- combineM acc (mkPair o1 o2)
+              go nxt ds
          in go val0 deltas
 
 -- | Warp-level inclusive associative scan using @__shfl_up_sync@ across all 32
 -- lanes of a warp (preserves strict left-to-right order for non-commutative
 -- monoids; 5 register instructions and zero shared memory or block barriers).
 cudaWarpScanInclusiveVal ::
-  forall op a m e.
-  (CmdCUDA m e, TensorMonoid op a) =>
-  Proxy op ->
+  forall acc m e.
+  (CmdCUDA m e, TensorScalar acc) =>
+  (e acc -> e acc -> m (e acc)) ->
   e Int64 -> -- lane ID (0..31)
-  e (MonoidAcc op a) ->
-  m (Bool, e (MonoidAcc op a))
-cudaWarpScanInclusiveVal pOp lane v0 =
-  withJanusType @(MonoidAcc op a) @e $
-    case eqT @(MonoidAcc op a) @Float of
+  e acc ->
+  m (Bool, e acc)
+cudaWarpScanInclusiveVal combineM lane v0 =
+  withJanusType @acc @e $
+    case eqT @acc @Float of
       Just Refl -> (,) True <$> shflScanScalar v0
-      Nothing -> case eqT @(MonoidAcc op a) @Double of
+      Nothing -> case eqT @acc @Double of
         Just Refl -> (,) True <$> shflScanScalar v0
-        Nothing -> case eqT @(MonoidAcc op a) @Int32 of
+        Nothing -> case eqT @acc @Int32 of
           Just Refl -> (,) True <$> shflScanScalar v0
-          Nothing -> case eqT @(MonoidAcc op a) @Int64 of
+          Nothing -> case eqT @acc @Int64 of
             Just Refl -> (,) True <$> shflScanScalar v0
-            Nothing -> case eqT @(MonoidAcc op a) @Word32 of
+            Nothing -> case eqT @acc @Word32 of
               Just Refl -> (,) True <$> shflScanScalar v0
-              Nothing -> case eqT @(MonoidAcc op a) @Word64 of
+              Nothing -> case eqT @acc @Word64 of
                 Just Refl -> (,) True <$> shflScanScalar v0
-                Nothing -> case eqT @(MonoidAcc op a) @(SIMDPair Float Float) of
+                Nothing -> case eqT @acc @(SIMDPair Float Float) of
                   Just Refl -> (,) True <$> shflScanPair @Float v0
-                  Nothing -> case eqT @(MonoidAcc op a) @(SIMDPair Double Double) of
+                  Nothing -> case eqT @acc @(SIMDPair Double Double) of
                     Just Refl -> (,) True <$> shflScanPair @Double v0
                     Nothing -> pure (False, v0)
   where
@@ -1694,20 +1695,24 @@ cudaWarpScanInclusiveVal pOp lane v0 =
     deltas = [1, 2, 4, 8, 16 :: Int32]
 
     shflScanScalar ::
-      (CmdWarpShuffle m e (MonoidAcc op a)) =>
-      e (MonoidAcc op a) ->
-      m (e (MonoidAcc op a))
+      (CmdWarpShuffle m e acc) =>
+      e acc ->
+      m (e acc)
     shflScanScalar val0 = go val0 deltas
       where
         go acc [] = pure acc
         go acc (d : ds) = do
           other <- shflUpSync fullMask acc (fromIntegral d)
-          let nxt = ifThenElse (lane `ge` fromIntegral d) (monoidCombine @op @a pOp other acc) acc
+          accRef <- newRef acc
+          whenM_ (lane `ge` fromIntegral d) $ do
+            comb <- combineM other acc
+            writeRef accRef comb
+          nxt <- readRef accRef
           go nxt ds
 
     shflScanPair ::
       forall s.
-      (MonoidAcc op a ~ SIMDPair s s, TensorScalar s, CmdWarpShuffle m e s) =>
+      (acc ~ SIMDPair s s, TensorScalar s, CmdWarpShuffle m e s) =>
       e (SIMDPair s s) ->
       m (e (SIMDPair s s))
     shflScanPair val0 =
@@ -1716,8 +1721,11 @@ cudaWarpScanInclusiveVal pOp lane v0 =
             go acc (d : ds) = do
               o1 <- shflUpSync fullMask (fstPair acc) (fromIntegral d)
               o2 <- shflUpSync fullMask (sndPair acc) (fromIntegral d)
-              let comb = monoidCombine @op @a pOp (mkPair o1 o2) acc
-                  nxt = ifThenElse (lane `ge` fromIntegral d) comb acc
+              accRef <- newRef acc
+              whenM_ (lane `ge` fromIntegral d) $ do
+                comb <- combineM (mkPair o1 o2) acc
+                writeRef accRef comb
+              nxt <- readRef accRef
               go nxt ds
          in go val0 deltas
 
@@ -1734,46 +1742,47 @@ cudaWarpScanInclusiveVal pOp lane v0 =
 -- Falls back automatically to Kogge-Stone in shared memory for sub-warp blocks
 -- (@cap < 32@) or non-shuffleable custom monoid accumulators.
 cudaWarpBlockScanAcc ::
-  forall op a n m e.
-  (CmdCUDA m e, TensorMonoid op a, KnownNat n) =>
-  Proxy op ->
-  Proxy a ->
+  forall acc n m e.
+  (CmdCUDA m e, TensorScalar acc, KnownNat n) =>
+  m (e acc) ->
+  (e acc -> e acc -> m (e acc)) ->
   Proxy n ->
   e Int64 -> -- threadIdx.x
-  e (MonoidAcc op a) -> -- this thread's input accumulator
-  m (e (MonoidAcc op a))
-cudaWarpBlockScanAcc pOp pA pCap tid valIn =
-  withJanusType @(MonoidAcc op a) @e $ do
+  e acc -> -- this thread's input accumulator
+  m (e acc)
+cudaWarpBlockScanAcc emptyM combineM pCap tid valIn =
+  withJanusType @acc @e $ do
     let cap = fromIntegral (natVal pCap) :: Int
         nWarps = cap `div` 32
-    if cap >= 32 && cap `mod` 32 == 0 && nWarps <= 32 && monoidSupportsWarpShfl pOp pA
+    if cap >= 32 && cap `mod` 32 == 0 && nWarps <= 32 && monoidSupportsWarpShfl (Proxy @acc)
       then do
         let lane = tid `remainder` 32
             warpId = tid `quotient` 32
-        (_, warpVal) <- cudaWarpScanInclusiveVal @op @a pOp lane valIn
+        (_, warpVal) <- cudaWarpScanInclusiveVal @acc combineM lane valIn
         if nWarps == 1
           then pure warpVal
-          else withSharedArray (Proxy @33) $ \(sWarps :: e (Ptr (MonoidAcc op a))) -> do
+          else withSharedArray (Proxy @33) $ \(sWarps :: e (Ptr acc)) -> do
             whenM_ (lane `eq` 31) $
               pokeElemOff sWarps warpVal warpId
             syncBlock
             whenM_ (warpId `eq` 0) $ do
-              wRef <- newRef (monoidEmpty pOp pA)
+              wRef <- emptyM >>= newRef
               whenM_ (lane `lt` fromIntegral nWarps) $
                 peekElemOff sWarps lane >>= writeRef wRef
               wv <- readRef wRef
-              (_, wScanned) <- cudaWarpScanInclusiveVal @op @a pOp lane wv
+              (_, wScanned) <- cudaWarpScanInclusiveVal @acc combineM lane wv
               whenM_ (lane `lt` fromIntegral nWarps) $
                 pokeElemOff sWarps wScanned lane
             syncBlock
             outRef <- newRef warpVal
             whenM_ (warpId `gt` 0) $ do
               pref <- peekElemOff sWarps (warpId - 1)
-              writeRef outRef (monoidCombine @op @a pOp pref warpVal)
+              comb <- combineM pref warpVal
+              writeRef outRef comb
             readRef outRef
       else
-        withSharedArray pCap $ \(sA :: e (Ptr (MonoidAcc op a))) ->
-          withSharedArray pCap $ \(sB :: e (Ptr (MonoidAcc op a))) -> do
+        withSharedArray pCap $ \(sA :: e (Ptr acc)) ->
+          withSharedArray pCap $ \(sB :: e (Ptr acc)) -> do
             pokeElemOff sA valIn tid
             syncBlock
             let offsets = takeWhile (< cap) (iterate (* 2) (1 :: Int))
@@ -1786,7 +1795,8 @@ cudaWarpBlockScanAcc pOp pA pCap tid valIn =
                     (tid `ge` fromIntegral off)
                     ( do
                         prev <- peekElemOff srcS (tid - fromIntegral off)
-                        pokeElemOff dstS (monoidCombine @op @a pOp prev cur) tid
+                        comb <- combineM prev cur
+                        pokeElemOff dstS comb tid
                     )
                     (pokeElemOff dstS cur tid)
                   syncBlock

@@ -127,7 +127,7 @@ Every `janus-example-<slug>` executable supports:
 | 39 | `hessian`, `hessianDiag`, `hvp`, `vhp`, `hvpRevOverRev`, `eigh` | `janus-example-hessian-saddle` | `Janus.Examples.HessianSaddle` | Müller–Brown potential surface minimum & transition-state saddle search with 4-way HVP parity |
 | 40 | `checkpointScanIx`, `remat1`, `checkpointTab`, `withMemoryBudget` | `janus-example-checkpointed-rnn` | `Janus.Examples.CheckpointedRNN` | Memory-efficient BPTT comparing plain, $O(\sqrt{T})$ scan checkpointing, scoped `remat1` & Checkmate MILP |
 | 41 | `koggeStoneAffineScan`, `grad` | `janus-example-ssm-parallel-scan` | `Janus.Examples.SSMParallelScan` | 4-channel selective State-Space Model (S4/Mamba recurrence) trained via parallel affine prefix scan |
-| 42 | Custom HKD `TensorMonoid` (`FinanceRiskOp` over `CStruct FinanceState`), `koggeStoneScan`, `window1DTab`, `grad` | `janus-example-prefix-scan-finance` | `Janus.Examples.PrefixScanFinance` | Single-pass parallel financial time-series wealth, max drawdown, EWMA vol, soft-max loss, rolling Sharpe & weight sensitivities |
+| 42 | Custom HKD `Monoid` (`FinanceState Expr`), `koggeStoneScan`, `window1DTab`, `grad` | `janus-example-prefix-scan-finance` | `Janus.Examples.PrefixScanFinance` | Single-pass parallel financial time-series wealth, max drawdown, EWMA vol, soft-max loss, rolling Sharpe & weight sensitivities |
 | 43 | `jvpScalar`, `hessian`, `nthDeriv`, `erfT`, `lgammaT`/`digammaT`/`trigammaT`/`tetragammaT` | `janus-example-taylor-sensitivity` | `Janus.Examples.TaylorSensitivity` | Higher-order Black–Scholes Greeks (Delta/Gamma/Vega/Vanna/Speed) & polygamma cumulant ladder |
 
 ### Group D — Stateful `TensorST`, Parallel `AccumM` & Algebraic Scatters
@@ -135,8 +135,8 @@ Every `janus-example-<slug>` executable supports:
 | # | Primary Janus APIs | Executable | Library Module | Description |
 |---|---|---|---|---|
 | 44 | `runIterate`, 9-point periodic stencil, `writePNGViridis` | `janus-example-reaction-diffusion` | `Janus.Examples.ReactionDiffusion` | 2D Gray–Scott reaction-diffusion Turing pattern morphogenesis |
-| 45 | `TensorST` (`MTab`, `TRef`, `forST_`, `reduceST`, `liveMTab`) | `janus-example-conjugate-gradient-pde` | `Janus.Examples.ConjugateGradientPDE` | Zero-host-roundtrip in-kernel matrix-free Conjugate Gradient solver for 2D screened Poisson PDE |
-| 46 | `AccumM` (`parForAccum`), `scatterAdd`, `scatterM @MaxOp`, `PRNG`, `grad` | `janus-example-histogram-kde` | `Janus.Examples.HistogramKDE` | Mass-conserving 2D Cloud-in-Cell particle deposition, peak-speed scatter & differentiable LOO KDE |
+| 45 | `TensorST` (`MTab`, `TRef`, `forST_`, `sumST`, `liveMTab`) | `janus-example-conjugate-gradient-pde` | `Janus.Examples.ConjugateGradientPDE` | Zero-host-roundtrip in-kernel matrix-free Conjugate Gradient solver for 2D screened Poisson PDE |
+| 46 | `AccumM` (`parForAccum`), `scatterAdd`, `scatter` (`MaxT`), `PRNG`, `grad` | `janus-example-histogram-kde` | `Janus.Examples.HistogramKDE` | Mass-conserving 2D Cloud-in-Cell particle deposition, peak-speed scatter & differentiable LOO KDE |
 | 47 | `logSumExpIx`, `argmaxIx`, `runIterateWithCtx` | `janus-example-kmeans-em` | `Janus.Examples.KMeansEM` | Full-covariance 2D Gaussian Mixture Model EM with strict log-likelihood monotonicity verification |
 
 ### Group E — Scientific Computing, Statistics, Control & Inverse PDE

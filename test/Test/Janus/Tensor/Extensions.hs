@@ -24,6 +24,7 @@ import Janus.Backend.C.Build (CBuildConfig, cBuildConfigCacheDir, defaultCBuildC
 import Janus.Tensor
 import Janus.Tensor.AD (grad, jvp, laplacian)
 import System.Directory (createDirectoryIfMissing)
+import System.Environment (lookupEnv)
 import Test.Tasty
 import Test.Tasty.HUnit
 
@@ -48,7 +49,8 @@ test_tensor_extensions =
 
 mkTestBuildCfg :: IO CBuildConfig
 mkTestBuildCfg = do
-  let dir = "/tmp/janus-test-ext-cache"
+  mtmp <- lookupEnv "TMPDIR"
+  let dir = maybe "/tmp" id mtmp <> "/janus-test-ext-cache"
   createDirectoryIfMissing True dir
   pure (defaultCBuildConfig & cBuildConfigCacheDir .~ dir)
 

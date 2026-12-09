@@ -1,5 +1,8 @@
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings #-}
@@ -16,6 +19,7 @@ import Control.Lens ((&), (.~))
 import Data.Int (Int64)
 import Data.Proxy (Proxy (..))
 import qualified Data.Vector.Storable as VS
+import GHC.Generics (Generic)
 import Janus.Backend.C.Build (CBuildConfig, cBuildConfigCacheDir, defaultCBuildConfig)
 import Janus.Tensor.AD
 import Janus.Tensor.Algebra
@@ -92,8 +96,8 @@ test_tensor_ad_algebraic_st =
   testGroup
     "Janus.Tensor.AD.AlgebraicAndST"
     [ testCase "Kogge-Stone parallel adder: CPU Serial vs Argobots Kogge-Stone, multi-block CUDA (n=64, B=8), affine scan & CUDADejaFu" checkKoggeStoneBackends,
-      testCase "AD (Forward, Reverse, DOF) of Kogge-Stone AssocScan & Reduce (AddOp, MulOp w/ zero)" checkKoggeStoneAddMulAD,
-      testCase "AD (Forward, Reverse, DOF) of Kogge-Stone AssocScan & Reduce (MaxOp, MinOp, LogSumExpOp)" checkKoggeStoneExtremumLseAD,
+      testCase "AD (Forward, Reverse, DOF) of Kogge-Stone AssocScan & Reduce (Sum, Product w/ zero)" checkKoggeStoneAddMulAD,
+      testCase "AD (Forward, Reverse, DOF) of Kogge-Stone AssocScan & Reduce (MaxT, MinT, LogSumExp)" checkKoggeStoneExtremumLseAD,
       testCase "AD (Forward, Reverse, DOF) of Kogge-Stone Affine Scan (w.r.t. both a and b)" checkKoggeStoneAffineAD,
       testCase "AD (Forward, Reverse, DOF) of AccumM (NRunAccum) & NScatter (Add, LogAddExp, Max, Mul) + 4-way & CUDADejaFu" checkAccumAndScatterAD,
       testCase "AD (Forward, Reverse, DOF) of 2/3/4-way NContract across StandardSR (adjoint NContract!), LogSR, TropicalMaxSR, TropicalMinSR" checkSemiringContractAD,
@@ -124,7 +128,7 @@ checkKoggeStoneBackends = do
       xs64 = VS.generate 64 (\k -> fromIntegral ((k * 7 + 3) `mod` 13) * 0.25 - 1.0 :: Double)
 
       ksProg :: Tab (IxFin 64) (Expr Double) -> Tab (IxFin 64) (Expr Double)
-      ksProg = koggeStoneScan (Proxy @AddOp)
+      ksProg = fmap getSum . koggeStoneScan . fmap Sum
 
   rIO <- runTensorIO serialCfg emptyDimEnv ksProg xs64
   rSerialC <- runTensorC bCfg serialCfg emptyDimEnv ksProg xs64
@@ -139,7 +143,7 @@ checkKoggeStoneBackends = do
   assertVecApprox "Kogge-Stone Multi-Block CUDADejaFu vs IO" 1e-11 rIO rDF
 
   -- Also verify koggeStoneAccum & koggeStoneScanPoly
-  accVal <- runTensorC bCfg ksCfg emptyDimEnv (\(t :: Tab (IxFin 64) (Expr Double)) -> forIx @IxUnit (\_ -> koggeStoneAccum (Proxy @AddOp) t)) xs64
+  accVal <- runTensorC bCfg ksCfg emptyDimEnv (\(t :: Tab (IxFin 64) (Expr Double)) -> forIx @IxUnit (\_ -> getSum (koggeStoneAccum (fmap Sum t)))) xs64
   assertBool "koggeStoneAccum == sum" (approxVal 1e-11 (VS.sum xs64) (accVal VS.! 0))
   polyRes <- runTensorIO ksCfg emptyDimEnv (koggeStoneScanPoly @(IxFin 5) letTab (+) select) (VS.fromList [1.0, 2.0, 3.0, 4.0, 5.0 :: Double])
   assertVecApprox "koggeStoneScanPoly" 1e-12 (VS.fromList [1.0, 3.0, 6.0, 10.0, 15.0]) polyRes
@@ -186,27 +190,41 @@ checkAllScanModes label f pt = do
   assertBool (label <> " jvpScalar == <grad, v>") (approxVal 1e-9 (VS.sum (VS.zipWith (*) gRev vVec)) (jvpS VS.! 0))
   assertBool (label <> " DOF laplacian == tr(H)") (approxVal 1e-8 trH (lapS VS.! 0))
 
+-- | Smooth custom user 'Monoid' @(x, y) -> x + y + 0.1 * x * y@ with identity @0.0@
+-- exercising automatic JVP, VJP, and 2nd-order Forward-Laplacian (DOF) on
+-- custom Haskell 'Monoid' instances!
+newtype SmoothCustomMon = SmoothCustomMon {getSmoothCustom :: Expr Double}
+  deriving stock (Generic)
+
+instance Semigroup SmoothCustomMon where
+  SmoothCustomMon x <> SmoothCustomMon y = SmoothCustomMon (x + y + 0.1 * x * y)
+
+instance Monoid SmoothCustomMon where
+  mempty = SmoothCustomMon 0.0
+
 checkKoggeStoneAddMulAD :: Assertion
 checkKoggeStoneAddMulAD = do
   let ksCfg = defaultCompileConfig {ccUseParallel = True, ccParallelThreshold = 1, ccAssocScanMode = AssocScanKoggeStone}
       xVec = VS.fromList [1.2, 0.8, 1.5, 0.6, 2.1, 0.9 :: Double]
       wTab = fromListTab @(IxFin 6) (VS.fromList [0.3, -0.5, 0.7, 0.2, -0.4, 0.6 :: Double])
-  checkAllScanModes "koggeStoneScan AddOp" (\t -> let s = koggeStoneScan (Proxy @AddOp) t in sumIx @(IxFin 6) (\i -> (wTab ! i) * sin (s ! i))) xVec
-  checkAllScanModes "koggeStoneScan MulOp" (\t -> let s = koggeStoneScan (Proxy @MulOp) t in sumIx @(IxFin 6) (\i -> (wTab ! i) * (s ! i))) xVec
+  checkAllScanModes "koggeStoneScan Sum" (\t -> let s = fmap getSum (koggeStoneScan (fmap Sum t)) in sumIx @(IxFin 6) (\i -> (wTab ! i) * sin (s ! i))) xVec
+  checkAllScanModes "koggeStoneScan Product" (\t -> let s = fmap getProduct (koggeStoneScan (fmap Product t)) in sumIx @(IxFin 6) (\i -> (wTab ! i) * (s ! i))) xVec
+  checkAllScanModes "koggeStoneScan CustomUserMonoid" (\t -> let s = fmap getSmoothCustom (koggeStoneScan (fmap SmoothCustomMon t)) in sumIx @(IxFin 6) (\i -> (wTab ! i) * sin (s ! i))) xVec
+  checkAllScanModes "foldMapIx CustomUserMonoid" (\t -> sin (getSmoothCustom (foldMapIx (\i -> SmoothCustomMon ((t ! i) * (wTab ! i)))))) xVec
   let xWithZero = VS.fromList [1.5, 0.0, 2.0, -0.5, 3.0, 0.4 :: Double]
       mulRed :: Tab (IxFin 6) (Expr Double) -> Expr Double
-      mulRed t = reduceIx (Proxy @MulOp) (\i -> t ! i)
+      mulRed t = getProduct (foldMapIx (\i -> Product (t ! i)))
   gMulZero <- runTensorIO ksCfg emptyDimEnv (grad mulRed) xWithZero
-  assertVecApprox "reduceIx MulOp with zero element" 1e-11 (VS.fromList [0, -1.8, 0, 0, 0, 0]) gMulZero
+  assertVecApprox "foldMapIx Product with zero element" 1e-11 (VS.fromList [0, -1.8, 0, 0, 0, 0]) gMulZero
 
 checkKoggeStoneExtremumLseAD :: Assertion
 checkKoggeStoneExtremumLseAD = do
   let xVec = VS.fromList [1.2, 0.8, 1.5, 0.6, 2.1, 0.9 :: Double]
       wTab = fromListTab @(IxFin 6) (VS.fromList [0.3, -0.5, 0.7, 0.2, -0.4, 0.6 :: Double])
-  checkAllScanModes "koggeStoneScan MaxOp" (\t -> let s = koggeStoneScan (Proxy @MaxOp) t in sumIx @(IxFin 6) (\i -> (wTab ! i) * (s ! i))) xVec
-  checkAllScanModes "koggeStoneScan MinOp" (\t -> let s = koggeStoneScan (Proxy @MinOp) t in sumIx @(IxFin 6) (\i -> (wTab ! i) * (s ! i))) xVec
-  checkAllScanModes "koggeStoneScan LogSumExpOp" (\t -> let s = koggeStoneScan (Proxy @LogSumExpOp) t in sumIx @(IxFin 6) (\i -> (wTab ! i) * (s ! i))) xVec
-  checkAllScanModes "reduceIx LogSumExpOp" (\t -> logSumExpIx @(IxFin 6) (\i -> (t ! i) * (t ! i) * 0.3 + (t ! i))) xVec
+  checkAllScanModes "koggeStoneScan MaxT" (\t -> let s = fmap getMaxT (koggeStoneScan (fmap MaxT t)) in sumIx @(IxFin 6) (\i -> (wTab ! i) * (s ! i))) xVec
+  checkAllScanModes "koggeStoneScan MinT" (\t -> let s = fmap getMinT (koggeStoneScan (fmap MinT t)) in sumIx @(IxFin 6) (\i -> (wTab ! i) * (s ! i))) xVec
+  checkAllScanModes "koggeStoneScan LogSumExp" (\t -> let s = fmap getLogSumExp (koggeStoneScan (fmap LogSumExp t)) in sumIx @(IxFin 6) (\i -> (wTab ! i) * (s ! i))) xVec
+  checkAllScanModes "logSumExpIx" (\t -> logSumExpIx @(IxFin 6) (\i -> (t ! i) * (t ! i) * 0.3 + (t ! i))) xVec
 
 checkKoggeStoneAffineAD :: Assertion
 checkKoggeStoneAffineAD = do
@@ -229,54 +247,54 @@ checkAccumAndScatterAD = do
       vVec = VS.fromList [0.2, -0.3, 0.5, 0.1, -0.4, 0.6 :: Double]
       vTab = fromListTab @(IxFin 6) vVec
 
-      -- AddOp AccumM histogram with collisions: buckets 0,1,2,0,1,2
+      -- Sum AccumM histogram with collisions: buckets 0,1,2,0,1,2
       accumAddLoss :: Tab (IxFin 6) (Expr Double) -> Expr Double
       accumAddLoss xs =
-        let hist = runAccum (Proxy @AddOp) $ \ref ->
+        let hist = runAccumAdd $ \ref ->
               parForAccum @(IxFin 6) $ \i@(IxOrd iOrd) -> do
                 let b :: Ix '[Sta 3]
                     b = IxOrd (remT iOrd 3)
-                accumWrite ref b (sin (xs ! i) + (xs ! i) * (xs ! i))
+                accumWrite ref b (Sum (sin (xs ! i) + (xs ! i) * (xs ! i)))
          in sumIx @(IxFin 3) (\b -> (hist ! b) * (hist ! b) * (castT (ixOrd b) + 1.0))
 
-      -- LogAddExpOp AccumM
+      -- LogAddExp AccumM
       accumLseLoss :: Tab (IxFin 6) (Expr Double) -> Expr Double
       accumLseLoss xs =
-        let hist = runAccum (Proxy @LogAddExpOp) $ \ref ->
+        let hist = fmap getLogAddExp $ runAccum $ \ref ->
               parForAccum @(IxFin 6) $ \i@(IxOrd iOrd) -> do
                 let b :: Ix '[Sta 3]
                     b = IxOrd (remT iOrd 3)
-                accumWrite ref b (xs ! i)
+                accumWrite ref b (LogAddExp (xs ! i))
          in sumIx @(IxFin 3) (\b -> (hist ! b) * (castT (ixOrd b) + 0.5))
 
-      -- MaxOp AccumM (strictly distinct per bucket: 1.1 vs 0.9, 0.6 vs 1.4, 1.8 vs 0.5)
+      -- MaxT AccumM (strictly distinct per bucket: 1.1 vs 0.9, 0.6 vs 1.4, 1.8 vs 0.5)
       accumMaxLoss :: Tab (IxFin 6) (Expr Double) -> Expr Double
       accumMaxLoss xs =
-        let hist = runAccum (Proxy @MaxOp) $ \ref ->
+        let hist = fmap getMaxT $ runAccum $ \ref ->
               parForAccum @(IxFin 6) $ \i@(IxOrd iOrd) -> do
                 let b :: Ix '[Sta 3]
                     b = IxOrd (remT iOrd 3)
-                accumWrite ref b (xs ! i)
+                accumWrite ref b (MaxT (xs ! i))
          in sumIx @(IxFin 3) (\b -> (hist ! b) * (castT (ixOrd b) + 1.0))
 
-      -- MulOp AccumM
+      -- Product AccumM
       accumMulLoss :: Tab (IxFin 6) (Expr Double) -> Expr Double
       accumMulLoss xs =
-        let hist = runAccum (Proxy @MulOp) $ \ref ->
+        let hist = fmap getProduct $ runAccum $ \ref ->
               parForAccum @(IxFin 6) $ \i@(IxOrd iOrd) -> do
                 let b :: Ix '[Sta 3]
                     b = IxOrd (remT iOrd 3)
-                accumWrite ref b (xs ! i)
+                accumWrite ref b (Product (xs ! i))
          in sumIx @(IxFin 3) (\b -> (hist ! b) * (castT (ixOrd b) + 1.0))
 
-      -- NScatter AddOp
+      -- NScatter Sum
       scatterLoss :: Tab (IxFin 6) (Expr Double) -> Expr Double
       scatterLoss xs =
         let sc =
-              scatterM @AddOp @(IxFin 3) @(IxFin 6)
-                (Proxy @AddOp)
-                (\(IxOrd iOrd) -> IxOrd (remT iOrd 3))
-                (\i -> (xs ! i) * (xs ! i))
+              fmap getSum $
+                scatter @(IxFin 3) @(IxFin 6)
+                  (\(IxOrd iOrd) -> IxOrd (remT iOrd 3))
+                  (\i -> Sum ((xs ! i) * (xs ! i)))
          in sumIx @(IxFin 3) (\b -> sin (sc ! b) + (sc ! b))
 
       checkLoss :: String -> (Tab (IxFin 6) (Expr Double) -> Expr Double) -> Assertion
@@ -299,11 +317,11 @@ checkAccumAndScatterAD = do
         assertBool (name <> " jvp == <grad, v>") (approxVal 1e-9 (VS.sum (VS.zipWith (*) gIO vVec)) (jvpS VS.! 0))
         assertBool (name <> " DOF laplacian == tr(H)") (approxVal 1e-7 trH (lapS VS.! 0))
 
-  checkLoss "AccumM AddOp" accumAddLoss
-  checkLoss "AccumM LogAddExpOp" accumLseLoss
-  checkLoss "AccumM MaxOp" accumMaxLoss
-  checkLoss "AccumM MulOp" accumMulLoss
-  checkLoss "NScatter AddOp" scatterLoss
+  checkLoss "AccumM Sum" accumAddLoss
+  checkLoss "AccumM LogAddExp" accumLseLoss
+  checkLoss "AccumM MaxT" accumMaxLoss
+  checkLoss "AccumM Product" accumMulLoss
+  checkLoss "NScatter Sum" scatterLoss
 
 --------------------------------------------------------------------------------
 -- 4. AD of Commutative Semiring Tensor Contractions (2/3/4-way NContract)

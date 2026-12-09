@@ -23,7 +23,7 @@
 --
 -- 1. **Unit-Diagonal Shear & Zero-Swell Block Fast Path**:
 --    Recognizes composition chains of invertible tensor blocks ('IxIso',
---    invertible elementwise 'NFor', unit lower-triangular 'NAssocScan AddOp'
+--    invertible elementwise 'NFor', unit lower-triangular 'NAssocScan' ('Sum')
 --    $\to$ parallel first difference, affine 'NFor' translations) and computes
 --    @J^{-1} v@ / @J^{-T} v@ in @O(n)@ parallel work with zero swell.
 -- 2. **Swell-Minimized Sparse SSA Inverse Accumulation with Affine-Preimage /
@@ -92,7 +92,7 @@ import Janus.Tensor.AD.Types
     unOpDeriv1,
     zeroRawNode,
   )
-import Janus.Tensor.Algebra (AddOp, SomeMonoid (..), TensorMonoid, TensorScalar)
+import Janus.Tensor.Algebra (TensorScalar)
 import Janus.Tensor.DSL
   ( IxExpr (IxConst, IxOrd, IxPair),
     forIx,
@@ -110,6 +110,8 @@ import Janus.Tensor.IR
   ( Digest,
     Expr (..),
     IxExpr (..),
+    MonoidFastKind (..),
+    MonoidSpec (..),
     RawExpr (..),
     RawNode (..),
     ScalarBinOp (..),
@@ -239,8 +241,8 @@ tryBlockInverse isTranspose targetNm node u = go node u
                 let nextU = mkReindex (MorphIso (invIso iso)) curU
                  in withShapeIx inSh (go inner nextU)
               else Nothing -- handled by goFwdInv below!
-      NAssocScan _ (SomeMonoid (_ :: Proxy op)) _sh inner
-        | not isTranspose, Just Refl <- eqT @op @AddOp ->
+      NAssocScan _ mon _sh inner
+        | not isTranspose, msFastKind mon == MonoidFastAdd ->
             -- y[t] = sum_{k <= t} z[k] => (L^{-1} u)[t] = u[t] - u[t-1] (parallel O(n)!)
             let uTab = rawNodeToTab curU
                 diffTab = forIx @j $ \ix ->
@@ -302,8 +304,8 @@ tryBlockForwardInverse targetNm root uIn = go root
           wInner <- go inner
           -- y[k] = x[iso(k)] => (J^{-T} w)[k] = w[iso(k)] = mkReindex (MorphIso iso) wInner!
           pure (mkReindex (MorphIso iso) wInner)
-      NAssocScan _ (SomeMonoid (_ :: Proxy op)) sh inner
-        | Just Refl <- eqT @op @AddOp -> do
+      NAssocScan _ mon sh inner
+        | msFastKind mon == MonoidFastAdd -> do
             wInner <- go inner
             -- (L^{-T} w)[t] = w[t] - w[t+1] (with w[n] = 0)!
             let wTab = rawNodeToTab wInner
@@ -1084,7 +1086,7 @@ newtonStep = newtonStepWith defaultInverseConfig
 -- where exact swell would exceed 'icMaxSwell').
 ihvpCG ::
   forall i a.
-  (IxSet i, TensorScalar a, TensorMonoid AddOp a, Floating a, Ord a, Show a) =>
+  (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
   -- | Number of CG iterations
   Int ->
   -- | Tikhonov damping @lambda >= 0@

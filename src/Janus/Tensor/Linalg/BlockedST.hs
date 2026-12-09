@@ -56,10 +56,8 @@ import Data.Typeable (eqT)
 import Foreign.Storable (Storable (sizeOf))
 import Janus.Backend.C.Hardware (HardwareProfile (..), defaultCPUProfile)
 import Janus.Tensor.Algebra
-  ( AddOp,
-    RealPart,
+  ( RealPart,
     StandardSR,
-    TensorMonoid,
     TensorScalar,
     TensorSemiring,
   )
@@ -130,7 +128,6 @@ type BlockedLinalgScalar a =
     Floating (RealPart a),
     Ord (RealPart a),
     Show (RealPart a),
-    TensorMonoid AddOp a,
     TensorSemiring StandardSR a
   )
 

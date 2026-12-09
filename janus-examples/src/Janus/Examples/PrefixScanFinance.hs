@@ -8,27 +8,28 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE StandaloneDeriving #-}
 {-# LANGUAGE TypeApplications #-}
+{-# OPTIONS_GHC -Wno-orphans #-}
 
 -- | Parallel Financial Time-Series Risk Analytics & Portfolio Backtesting via
--- a Higher-Kinded Record ('CStruct' 'FinanceState') Custom 'TensorMonoid'
+-- a Higher-Kinded Record ('FinanceState' 'Expr') Standard Haskell 'Monoid'
 -- Kogge-Stone Prefix Scan & Sliding Windows in @Janus.Tensor@.
 --
--- Defines a custom 10-'Double' higher-kinded record ('FinanceState' @f@) and
--- associative product monoid ('FinanceRiskOp' over @'CStruct' 'FinanceState'@)
--- that fuses all six associative monoids into __one single @O(log T)@-depth
+-- Defines a custom 10-'Double' higher-kinded record ('FinanceState' @f@) with
+-- standard Haskell 'Semigroup' and 'Monoid' instances on @'FinanceState' 'Expr'@
+-- that fuse all six associative monoids into __one single @O(log T)@-depth
 -- 'koggeStoneScan' pass__ over @T = 128@ trading days and @K = 4@ correlated
 -- assets — looping over the return series only once:
 --
--- 1. __Compounding wealth ('MulOp') & running peak / exact max drawdown__:
+-- 1. __Compounding wealth ('Product') & running peak / exact max drawdown__:
 --    non-commutative semi-direct product @(W, P, Q, D)@ combining segment
 --    gross return @W@, max prefix wealth @P = max(P_1, W_1 P_2)@, min prefix
 --    wealth @Q = min(Q_1, W_1 Q_2)@, and exact peak-to-trough max drawdown
 --    @D = max(D_1, D_2, 1 - W_1 Q_2 / P_1)@.
--- 2. __Cumulative log-return ('AddOp')__: @c_1 + c_2@.
--- 3. __Running worst daily return ('MinOp')__: @min(r_1, r_2)@.
--- 4. __EWMA / RiskMetrics variance ('AffineOp')__: non-commutative affine
+-- 2. __Cumulative log-return ('Sum')__: @c_1 + c_2@.
+-- 3. __Running worst daily return ('MinT')__: @min(r_1, r_2)@.
+-- 4. __EWMA / RiskMetrics variance__: non-commutative affine
 --    composition @(a_2 a_1, a_2 b_1 + b_2)@.
--- 5. __Smooth running soft-maximum tail loss ('LogSumExpOp')__: single-pass
+-- 5. __Smooth running soft-maximum tail loss ('LogSumExp')__: single-pass
 --    numerically stable online @(runningMax, sumExp)@.
 -- 6. __'window1DTab'__: 16-day rolling window realized mean & Sharpe ratio.
 -- 7. __Reverse-Mode AD ('grad')__: exact sensitivity of risk-adjusted terminal
@@ -37,7 +38,6 @@ module Janus.Examples.PrefixScanFinance
   ( NDays,
     NAssets,
     FinanceState (..),
-    FinanceRiskOp,
     FinanceConfig (..),
     defaultFinanceConfig,
     FinanceResult (..),
@@ -51,11 +51,9 @@ where
 
 import Data.Functor.Identity (Identity)
 import Data.Maybe (fromMaybe)
-import Data.Proxy (Proxy (..))
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
 import GHC.Generics (Generic)
-import Janus.Constraints (ExpJanus)
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
@@ -68,14 +66,8 @@ import Janus.Examples.Common.Plot
     writeCSV,
     writeLineSVGWith,
   )
-import Janus.Expression.Bool (ExpBool (..))
-import Janus.Expression.Cond (ExpCond (..))
-import Janus.Expression.Eq (ExpEq (..))
-import Janus.Expression.Ord (ExpOrd (..))
 import Janus.Tensor
-  ( AddOp,
-    CStruct,
-    Expr,
+  ( Expr,
     IxExpr (IxConst, IxOrd, IxPair),
     IxFin,
     IxProd,
@@ -83,10 +75,9 @@ import Janus.Tensor
     IxUnit,
     JanusStruct,
     MatrixTab,
+    Sum (..),
     Tab,
-    TensorMonoid (..),
     VectorTab,
-    combineStruct,
     concatTab,
     emptyDimEnv,
     forIx,
@@ -95,14 +86,15 @@ import Janus.Tensor
     lit,
     log1pT,
     matvec,
-    packStruct,
-    packStructE,
+    maxT,
+    minT,
     select,
     sumIx,
-    unpackStructE,
     window1DTab,
     (!),
+    (.&&),
     (.==),
+    (.>),
   )
 import Janus.Tensor.AD (grad)
 import System.FilePath ((</>))
@@ -122,7 +114,7 @@ type DayIx = IxFin NDays
 type WinIx = IxFin NWin
 
 --------------------------------------------------------------------------------
--- Higher-Kinded Record & Custom Fused Associative Monoid (`FinanceRiskOp`)
+-- Higher-Kinded Record & Standard Haskell `Monoid` (`FinanceState Expr`)
 --------------------------------------------------------------------------------
 
 -- | Higher-kinded 10-'Double' C-ABI struct fusing all risk-analytics monoids
@@ -147,68 +139,49 @@ deriving stock instance Show (FinanceState Identity)
 
 instance JanusStruct FinanceState
 
--- | Tag for the single-pass fused portfolio risk analytics 'TensorMonoid'.
-data FinanceRiskOp
+-- | Associative combine for @'FinanceState' 'Expr'@ (strictly left-to-right for
+-- the non-commutative drawdown semi-direct product and EWMA affine composition).
+instance Semigroup (FinanceState Expr) where
+  l <> r =
+    let w = fsWealth l * fsWealth r
+        p = maxT (fsPeak l) (fsWealth l * fsPeak r)
+        q = select (fsPeak r .> 0.0) (minT (fsMinPrefix l) (fsWealth l * fsMinPrefix r)) (fsMinPrefix l)
+        crossDD =
+          select
+            ((fsPeak l .> 0.0) .&& (fsPeak r .> 0.0))
+            (1.0 - (fsWealth l * fsMinPrefix r) / fsPeak l)
+            0.0
+        dd = maxT (maxT (fsMaxDD l) (fsMaxDD r)) crossDD
+        m = maxT (fsLseMax l) (fsLseMax r)
+        s1' = select (fsLseSum l .== 0.0) 0.0 (fsLseSum l * exp (fsLseMax l - m))
+        s2' = select (fsLseSum r .== 0.0) 0.0 (fsLseSum r * exp (fsLseMax r - m))
+     in FinanceState
+          { fsWealth = w,
+            fsPeak = p,
+            fsMinPrefix = q,
+            fsMaxDD = dd,
+            fsCumLogRet = fsCumLogRet l + fsCumLogRet r,
+            fsMinRet = minT (fsMinRet l) (fsMinRet r),
+            fsEwmaA = fsEwmaA r * fsEwmaA l,
+            fsEwmaB = fsEwmaA r * fsEwmaB l + fsEwmaB r,
+            fsLseMax = m,
+            fsLseSum = s1' + s2'
+          }
 
-maxD :: (ExpJanus e) => e Double -> e Double -> e Double
-maxD a b = ifThenElse (a `gt` b) a b
-
-minD :: (ExpJanus e) => e Double -> e Double -> e Double
-minD a b = ifThenElse (a `lt` b) a b
-
--- | Identity element of 'FinanceRiskOp'.
-emptyFinanceState :: (ExpJanus e) => FinanceState e
-emptyFinanceState =
-  FinanceState
-    { fsWealth = 1.0,
-      fsPeak = 0.0,
-      fsMinPrefix = 1.0 / 0.0,
-      fsMaxDD = 0.0,
-      fsCumLogRet = 0.0,
-      fsMinRet = 1.0 / 0.0,
-      fsEwmaA = 1.0,
-      fsEwmaB = 0.0,
-      fsLseMax = negate (1.0 / 0.0),
-      fsLseSum = 0.0
-    }
-
--- | Associative combine for 'FinanceRiskOp' (strictly left-to-right for the
--- non-commutative drawdown semi-direct product and EWMA affine composition).
-combineFinanceState ::
-  (ExpJanus e) =>
-  FinanceState e ->
-  FinanceState e ->
-  FinanceState e
-combineFinanceState l r =
-  let w = fsWealth l * fsWealth r
-      p = maxD (fsPeak l) (fsWealth l * fsPeak r)
-      q = ifThenElse (fsPeak r `gt` 0.0) (minD (fsMinPrefix l) (fsWealth l * fsMinPrefix r)) (fsMinPrefix l)
-      crossDD =
-        ifThenElse
-          ((fsPeak l `gt` 0.0) `land` (fsPeak r `gt` 0.0))
-          (1.0 - (fsWealth l * fsMinPrefix r) / fsPeak l)
-          0.0
-      dd = maxD (maxD (fsMaxDD l) (fsMaxDD r)) crossDD
-      m = maxD (fsLseMax l) (fsLseMax r)
-      s1' = ifThenElse (fsLseSum l `eq` 0.0) 0.0 (fsLseSum l * exp (fsLseMax l - m))
-      s2' = ifThenElse (fsLseSum r `eq` 0.0) 0.0 (fsLseSum r * exp (fsLseMax r - m))
-   in FinanceState
-        { fsWealth = w,
-          fsPeak = p,
-          fsMinPrefix = q,
-          fsMaxDD = dd,
-          fsCumLogRet = fsCumLogRet l + fsCumLogRet r,
-          fsMinRet = minD (fsMinRet l) (fsMinRet r),
-          fsEwmaA = fsEwmaA r * fsEwmaA l,
-          fsEwmaB = fsEwmaA r * fsEwmaB l + fsEwmaB r,
-          fsLseMax = m,
-          fsLseSum = s1' + s2'
-        }
-
-instance TensorMonoid FinanceRiskOp (CStruct FinanceState) where
-  monoidTag _ _ = "FinanceRiskFused:hkd:f64x10"
-  monoidEmpty _ _ = packStruct emptyFinanceState
-  monoidCombine _ = combineStruct combineFinanceState
+instance Monoid (FinanceState Expr) where
+  mempty =
+    FinanceState
+      { fsWealth = 1.0,
+        fsPeak = 0.0,
+        fsMinPrefix = lit (1.0 / 0.0),
+        fsMaxDD = 0.0,
+        fsCumLogRet = 0.0,
+        fsMinRet = lit (1.0 / 0.0),
+        fsEwmaA = 1.0,
+        fsEwmaB = 0.0,
+        fsLseMax = lit (negate (1.0 / 0.0)),
+        fsLseSum = 0.0
+      }
 
 -- | Build one day's singleton 'FinanceState' packet for 'koggeStoneScan'.
 dayFinanceState :: Expr Double -> Expr Double -> FinanceState Expr
@@ -291,7 +264,7 @@ generateMarketReturns seed =
    in VS.fromList (concat rows)
 
 -- | Compute all parallel prefix-scan analytics in ONE single-pass
--- 'koggeStoneScan' over 'FinanceRiskOp':
+-- 'koggeStoneScan' over @'FinanceState' 'Expr'@:
 -- returns @[5, 128]@ = @[wealth, runningPeak, cumLogRet, ewmaVar, runningMinRet]@
 -- concatenated with @[NWin]@ rolling Sharpe + @[2]@ scalar summaries
 -- @[softMaxLoss, maxDrawdown]@ read directly from the terminal scanned state.
@@ -302,14 +275,14 @@ portfolioAnalyticsKernel ::
   Tab (IxSum (IxSum (IxProd (IxFin 5) DayIx) WinIx) (IxFin 2)) (Expr Double)
 portfolioAnalyticsKernel ewmaLam retMat weights =
   let portRet = matvec retMat weights
-      -- Single fused Kogge-Stone parallel prefix scan over FinanceRiskOp
+      -- Single fused Kogge-Stone parallel prefix scan over FinanceState Expr
       -- (computes wealth, runPeak, maxDrawdown, cumLogRet, runMin, ewmaVar,
       -- and online LogSumExp tail loss in ONE loop over the 128-day horizon!)
-      dayPackets :: Tab DayIx (Expr (CStruct FinanceState))
-      dayPackets = forIx @DayIx (\t -> packStructE (dayFinanceState ewmaLam (portRet ! t)))
-      scanned :: Tab DayIx (Expr (CStruct FinanceState))
-      scanned = koggeStoneScan (Proxy @FinanceRiskOp) dayPackets
-      term = unpackStructE (scanned ! IxConst 127)
+      dayPackets :: Tab DayIx (FinanceState Expr)
+      dayPackets = forIx @DayIx (\t -> dayFinanceState ewmaLam (portRet ! t))
+      scanned :: Tab DayIx (FinanceState Expr)
+      scanned = koggeStoneScan dayPackets
+      term = scanned ! IxConst 127
       finalSoftMaxLoss = (fsLseMax term + log (fsLseSum term)) / 20.0
       maxDD = fsMaxDD term
       -- 16-day sliding-window Sharpe ratio via window1DTab
@@ -322,7 +295,7 @@ portfolioAnalyticsKernel ewmaLam retMat weights =
            in (mu / sqrt (var + 1.0e-10)) * lit (sqrt 252.0)
       series5 =
         forIx @(IxProd (IxFin 5) DayIx) $ \(IxPair (IxOrd r) t) ->
-          let st = unpackStructE (scanned ! t)
+          let st = scanned ! t
            in select
                 (r .== 0)
                 (fsWealth st)
@@ -348,7 +321,7 @@ portfolioUtility ::
   Expr Double
 portfolioUtility ewmaLam riskAv retMat weights =
   let portRet = matvec retMat weights
-      cumLog = koggeStoneScan (Proxy @AddOp) (fmap log1pT portRet)
+      cumLog = fmap getSum (koggeStoneScan (fmap (Sum . log1pT) portRet))
       termLogRet = cumLog ! IxConst 127
       aSeq = forIx @DayIx (\_ -> ewmaLam)
       bSeq = forIx @DayIx (\t -> (1.0 - ewmaLam) * (portRet ! t) * (portRet ! t))
@@ -460,7 +433,7 @@ runWith opts cfg = do
     [ ("Wealth", "#1f77b4", zip days (VS.toList (frWealthCurve res))),
       ("Running Peak", "#2ca02c", zip days (VS.toList (frRunningPeak res)))
     ]
-  putStrLn "=== Janus Example: Single-Pass HKD TensorMonoid Prefix-Scan Risk Analytics (FinanceRiskOp + window1DTab + AD) ==="
+  putStrLn "=== Janus Example: Single-Pass HKD Monoid Prefix-Scan Risk Analytics (FinanceState + window1DTab + AD) ==="
   printf "total_return_pct = %.3f\n" (100.0 * frTotalReturn res)
   printf "max_drawdown_pct = %.3f\n" (100.0 * frMaxDrawdown res)
   printf "annualized_sharpe = %.4f\n" (frAnnualizedSharpe res)

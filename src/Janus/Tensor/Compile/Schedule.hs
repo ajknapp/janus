@@ -45,10 +45,9 @@ import qualified Data.IntMap.Strict as IM
 import Data.List (sortOn)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust)
-import Data.Proxy (Proxy)
 import qualified Data.Set as Set
 import Foreign.Storable (Storable (sizeOf))
-import Janus.Tensor.Algebra (SomeMonoid (..), TensorMonoid (..), TensorScalar)
+import Janus.Tensor.Algebra (TensorScalar)
 import Janus.Tensor.Contract.Hypergraph
   ( BinaryStepMeta (..),
     ContractionTree (..),
@@ -77,6 +76,7 @@ import Janus.Tensor.IR
     STStmt (..),
     kernelAllOutDigests,
     kernelOutDigest,
+    monoidSpecAccBytes,
     rawNodeDigest,
     rawNodeShape,
     stMultiAllOutDigests,
@@ -306,8 +306,8 @@ stageExtraBytes env node mTree = case node of
     stStmtsExtraBytes env stms
   NRunSTOut _ call _ ->
     stStmtsExtraBytes env (smcStmts call)
-  NAssocScan _ (SomeMonoid (_ :: Proxy op)) s _ ->
-    assocScanScratchBytes (sizeOf (undefined :: MonoidAcc op a)) (sixEvalSize env s)
+  NAssocScan _ ms s _ ->
+    assocScanScratchBytes (monoidSpecAccBytes ms) (sixEvalSize env s)
   NKernelPrim _ call _ ->
     align64 (kpExtraScratchBytes (kcSpec call) env)
   _ -> 0

@@ -8,7 +8,7 @@
 -- Differentiable Kernel Density Bandwidth Selection in @Janus.Tensor@.
 --
 -- Showcases order-independent parallel scatter-accumulate primitives
--- ('AccumM', 'parForAccum', 'scatterAdd', 'scatterM' with 'MaxOp'), in-kernel
+-- ('AccumM', 'parForAccum', 'scatterAdd', 'scatter' with 'MaxT'), in-kernel
 -- stateless PRNG ('Janus.Examples.Common.PRNG'), and reverse-mode 'grad':
 --
 -- 1. __In-Kernel 3-Component Gaussian Mixture Sampling__: draws @N = 2048@
@@ -16,9 +16,9 @@
 --    via 'randNormal01'.
 -- 2. __Exact Mass-Conserving Bilinear Cloud-in-Cell (CIC) Deposition__:
 --    deposits all 2048 particles onto a @32 x 32@ density grid using BOTH
---    @runAccum \@AddOp@ ('parForAccum') AND 'scatterAdd', verifying exact mass
+--    'runAccumAdd' ('parForAccum') AND 'scatterAdd', verifying exact mass
 --    conservation @|sum rho_ij - N| < 1e-10@ and exact parity between the two!
--- 3. __Commutative-Monoid Peak Envelope Scatter ('scatterM \@MaxOp')__:
+-- 3. __Commutative-Monoid Peak Envelope Scatter ('scatter' with 'MaxT')__:
 --    tracks per-cell peak particle speed in parallel.
 -- 4. __Differentiable Leave-One-Out KDE Bandwidth Optimization__: maximizes
 --    exact leave-one-out Gaussian KDE log-likelihood w.r.t. @log h@ via 'grad'.
@@ -41,7 +41,6 @@ where
 
 import Data.Int (Int64)
 import Data.Maybe (fromMaybe)
-import Data.Proxy (Proxy (..))
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
 import Janus.Examples.Common.CLI
@@ -60,15 +59,15 @@ import Janus.Examples.Common.Plot
   )
 import Janus.Examples.Common.Tensor (clampE, runIterateWithCtx)
 import Janus.Tensor
-  ( AddOp,
-    Expr,
+  ( Expr,
     IxExpr (IxConst, IxOrd, IxPair),
     IxFin,
     IxProd,
     IxSum,
     IxUnit,
     MatrixTab,
-    MaxOp,
+    MaxT (..),
+    Sum (..),
     Tab,
     VectorTab,
     accumWrite,
@@ -82,9 +81,9 @@ import Janus.Tensor
     logSumExpIx,
     parForAccum,
     remT,
-    runAccum,
+    runAccumAdd,
+    scatter,
     scatterAdd,
-    scatterM,
     select,
     sumIx,
     tabFromList,
@@ -162,7 +161,7 @@ sampleParticlesKernel seed =
 -- | 2D bilinear Cloud-in-Cell mass deposition using parallel 'AccumM' ('parForAccum').
 cicDepositAccum :: MatrixTab NParticles 3 (Expr Double) -> MatrixTab GridN GridN (Expr Double)
 cicDepositAccum parts =
-  runAccum (Proxy @AddOp) $ \acc ->
+  runAccumAdd $ \acc ->
     parForAccum @PartIx $ \p -> do
       let gx = (parts ! IxPair p (IxConst 0)) * 31.0
           gy = (parts ! IxPair p (IxConst 1)) * 31.0
@@ -174,10 +173,10 @@ cicDepositAccum parts =
           iy1 = select (iy0 .< 31) (iy0 + 1) 31
           wx = gx - fx
           wy = gy - fy
-      accumWrite acc (IxPair (IxOrd iy0) (IxOrd ix0)) ((1.0 - wx) * (1.0 - wy))
-      accumWrite acc (IxPair (IxOrd iy0) (IxOrd ix1)) (wx * (1.0 - wy))
-      accumWrite acc (IxPair (IxOrd iy1) (IxOrd ix0)) ((1.0 - wx) * wy)
-      accumWrite acc (IxPair (IxOrd iy1) (IxOrd ix1)) (wx * wy)
+      accumWrite acc (IxPair (IxOrd iy0) (IxOrd ix0)) (Sum ((1.0 - wx) * (1.0 - wy)))
+      accumWrite acc (IxPair (IxOrd iy0) (IxOrd ix1)) (Sum (wx * (1.0 - wy)))
+      accumWrite acc (IxPair (IxOrd iy1) (IxOrd ix0)) (Sum ((1.0 - wx) * wy))
+      accumWrite acc (IxPair (IxOrd iy1) (IxOrd ix1)) (Sum (wx * wy))
 
 -- | Equivalent bilinear CIC deposition via 'scatterAdd' (4 corner contributions
 -- packed over @4 * NParticles@), verifying exact parity with 'parForAccum'.
@@ -208,7 +207,7 @@ cicDepositScatter parts =
               )
    in scatterAdd @GridIx @(IxProd PartIx (IxFin 4)) cornerIxs cornerWeights
 
--- | Per-cell peak particle speed using commutative-monoid 'scatterM' with 'MaxOp'.
+-- | Per-cell peak particle speed using commutative-monoid 'scatter' with 'MaxT'.
 peakSpeedScatter :: MatrixTab NParticles 3 (Expr Double) -> MatrixTab GridN GridN (Expr Double)
 peakSpeedScatter parts =
   let cellIxs :: IxExpr PartIx -> IxExpr GridIx
@@ -216,9 +215,9 @@ peakSpeedScatter parts =
         let ix = castT (floorT ((parts ! IxPair p (IxConst 0)) * 31.0)) :: Expr Int64
             iy = castT (floorT ((parts ! IxPair p (IxConst 1)) * 31.0)) :: Expr Int64
          in IxPair (IxOrd iy) (IxOrd ix)
-      speeds :: IxExpr PartIx -> Expr Double
-      speeds p = parts ! IxPair p (IxConst 2)
-   in scatterM (Proxy @MaxOp) cellIxs speeds
+      speeds :: IxExpr PartIx -> MaxT (Expr Double)
+      speeds p = MaxT (parts ! IxPair p (IxConst 2))
+   in fmap getMaxT (scatter cellIxs speeds)
 
 -- | Exact leave-one-out 2D Gaussian KDE negative log-likelihood on @NKDE = 64@
 -- points as a differentiable function of @[log h]@.
@@ -333,7 +332,7 @@ runWith opts cfg = do
     (outDir </> "kde_bandwidth.svg")
     (defaultPlotConfig {plotTitle = "Differentiable Leave-One-Out KDE Bandwidth Selection", plotXLabel = "Iteration", plotYLabel = "LOO Negative Log-Likelihood"})
     [("LOO NLL", "#1f77b4", [(fromIntegral i, l) | (i, _, l) <- kdrBandwidthTrace res])]
-  putStrLn "=== Janus Example: 2D Cloud-in-Cell Scatter & Differentiable KDE (AccumM + scatterAdd + scatterM MaxOp + AD) ==="
+  putStrLn "=== Janus Example: 2D Cloud-in-Cell Scatter & Differentiable KDE (AccumM + scatterAdd + scatter MaxT + AD) ==="
   printf "total_deposited_mass = %.6f (exact = 1024.0)\n" (kdrTotalMassAccum res)
   printf "mass_conservation_err = %.3e\n" (kdrMassConservationErr res)
   printf "accum_vs_scatter_err = %.3e\n" (kdrAccumVsScatterErr res)

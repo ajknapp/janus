@@ -34,7 +34,6 @@ module Janus.Examples.InverseNewton
   )
 where
 
-import Data.Proxy (Proxy (..))
 import qualified Data.Vector.Storable as VS
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
@@ -49,11 +48,11 @@ import Janus.Examples.Common.Plot
     writeLineSVGWith,
   )
 import Janus.Tensor
-  ( AddOp,
-    Expr,
+  ( Expr,
     IxExpr (IxOrd),
     IxFin,
     IxUnit,
+    Sum (..),
     VectorTab,
     castT,
     emptyDimEnv,
@@ -129,7 +128,7 @@ coupledObjective x =
 -- elementwise monotone nonlinearity @y_i = 0.5 * s_i + sinh(0.4 * s_i)@.
 invertibleFlow :: VectorTab NDim (Expr Double) -> VectorTab NDim (Expr Double)
 invertibleFlow x =
-  let s = koggeStoneScan (Proxy @AddOp) x
+  let s = fmap getSum (koggeStoneScan (fmap Sum x))
    in fmap (\si -> 0.5 * si + sinh (0.4 * si)) s
 
 runInverseNewton :: CommonOpts -> InverseNewtonConfig -> IO InverseNewtonResult

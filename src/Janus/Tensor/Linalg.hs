@@ -130,11 +130,8 @@ import Janus.Tensor.AD.Linalg
   )
 import Janus.Tensor.AD.Prim (callADPrim, callADPrim2, callKernelADRule1, callKernelADRule2)
 import Janus.Tensor.Algebra
-  ( AddOp,
-    RealPart,
+  ( RealPart,
     StandardSR,
-    TensorCommMonoid,
-    TensorMonoid,
     TensorScalar (..),
     TensorSemiring,
     someSemiring,
@@ -207,8 +204,6 @@ class
     Floating (RealPart a),
     Ord (RealPart a),
     Show (RealPart a),
-    TensorMonoid AddOp a,
-    TensorCommMonoid AddOp a,
     TensorSemiring StandardSR a
   ) =>
   LinalgScalar a
@@ -220,18 +215,6 @@ instance LinalgScalar Double
 instance LinalgScalar (Complex Float)
 
 instance LinalgScalar (Complex Double)
-
-withLinalgReal ::
-  forall a r.
-  (LinalgScalar a) =>
-  ((RealPart a ~ Float) => r) ->
-  ((RealPart a ~ Double) => r) ->
-  r
-withLinalgReal kF kD =
-  case (eqT @(RealPart a) @Float, eqT @(RealPart a) @Double) of
-    (Just Refl, _) -> kF
-    (_, Just Refl) -> kD
-    _ -> error "Janus.Tensor.Linalg: unexpected RealPart type"
 
 withStandardSR ::
   forall a r.
@@ -349,7 +332,7 @@ tabFromList xs =
 -- closed, and fuses inline via 'sumIx' when capturing open loop\/ST variables.
 dot ::
   forall i a.
-  (IxSet i, TensorScalar a, TensorMonoid AddOp a, Num a, Show a) =>
+  (IxSet i, TensorScalar a, Num a, Show a) =>
   Tab i (Expr a) ->
   Tab i (Expr a) ->
   Expr a
@@ -380,7 +363,7 @@ dot u v =
 -- scalars (matching BLAS @DOTC@ \/ NumPy @vdot@).
 vdot ::
   forall i a.
-  (IxSet i, TensorScalar a, TensorMonoid AddOp a, Num a, Show a) =>
+  (IxSet i, TensorScalar a, Num a, Show a) =>
   Tab i (Expr a) ->
   Tab i (Expr a) ->
   Expr a
@@ -389,7 +372,7 @@ vdot u v = dot (forIx @i (\ix -> conjAny (u ! ix))) v
 -- | Squared Euclidean \/ Hermitian norm @vdot u u = sum_i |u ! i|^2@.
 quadrance ::
   forall i a.
-  (IxSet i, TensorScalar a, TensorMonoid AddOp a, Num a, Show a) =>
+  (IxSet i, TensorScalar a, Num a, Show a) =>
   Tab i (Expr a) ->
   Expr a
 quadrance u = vdot u u
@@ -397,7 +380,7 @@ quadrance u = vdot u u
 -- | Euclidean \/ Hermitian L2 norm @sqrt (quadrance u)@.
 norm ::
   forall i a.
-  (IxSet i, TensorScalar a, TensorMonoid AddOp a, Floating a, Show a) =>
+  (IxSet i, TensorScalar a, Floating a, Show a) =>
   Tab i (Expr a) ->
   Expr a
 norm u = sqrt (quadrance u)
@@ -407,7 +390,7 @@ norm u = sqrt (quadrance u)
 -- 'sumIx' when capturing open enclosing loop\/ST variables.
 trace ::
   forall i a.
-  (IxSet i, TensorScalar a, TensorMonoid AddOp a, Num a, Show a) =>
+  (IxSet i, TensorScalar a, Num a, Show a) =>
   Tab (IxProd i i) (Expr a) ->
   Expr a
 trace m =
@@ -442,7 +425,7 @@ outer u v = forIx (\(IxPair i j) -> (u ! i) * (v ! j))
 -- back to inline 'forIx'\/'sumIx' when capturing open enclosing variables.
 matmul ::
   forall i j k a.
-  (IxSet i, IxSet j, IxSet k, TensorScalar a, TensorMonoid AddOp a, Num a, Show a) =>
+  (IxSet i, IxSet j, IxSet k, TensorScalar a, Num a, Show a) =>
   Tab (IxProd i j) (Expr a) ->
   Tab (IxProd j k) (Expr a) ->
   Tab (IxProd i k) (Expr a)
@@ -477,7 +460,7 @@ matmul a b =
 -- through BLIS Level-2 SIMD 'NContract' ('GEMV') when operands are closed.
 matvec ::
   forall i j a.
-  (IxSet i, IxSet j, TensorScalar a, TensorMonoid AddOp a, Num a, Show a) =>
+  (IxSet i, IxSet j, TensorScalar a, Num a, Show a) =>
   Tab (IxProd i j) (Expr a) ->
   Tab j (Expr a) ->
   Tab i (Expr a)
@@ -509,7 +492,7 @@ matvec a x =
 -- through BLIS Level-2 SIMD 'NContract' ('GEVM') when operands are closed.
 vecmat ::
   forall i j a.
-  (IxSet i, IxSet j, TensorScalar a, TensorMonoid AddOp a, Num a, Show a) =>
+  (IxSet i, IxSet j, TensorScalar a, Num a, Show a) =>
   Tab i (Expr a) ->
   Tab (IxProd i j) (Expr a) ->
   Tab j (Expr a)
@@ -765,20 +748,17 @@ invQuadFormWith ::
   Tab n (Expr a) ->
   Expr (RealPart a)
 invQuadFormWith uplo a x =
-  withLinalgReal @a go go ! IxUnit
-  where
-    go :: (TensorMonoid AddOp (RealPart a)) => Tab IxUnit (Expr (RealPart a))
-    go =
-      callADPrim
-        (invQuadFormADSpec @n @a uplo (choleskySolveMatWith @n uplo))
-        ( \(HTCons a' (HTCons x' HTNil)) ->
-            let fac = choleskyWith uplo a'
-                y = case uplo of
-                  LowerTri -> solveTriangularVec LowerTri NoTrans NonUnitDiag fac x'
-                  UpperTri -> solveTriangularVec UpperTri ConjTrans NonUnitDiag fac x'
-             in forIx @IxUnit (\_ -> sumIx @n (\i -> magSqRealAny (y ! i)))
-        )
-        (HTCons a (HTCons x HTNil))
+  callADPrim
+    (invQuadFormADSpec @n @a uplo (choleskySolveMatWith @n uplo))
+    ( \(HTCons a' (HTCons x' HTNil)) ->
+        let fac = choleskyWith uplo a'
+            y = case uplo of
+              LowerTri -> solveTriangularVec LowerTri NoTrans NonUnitDiag fac x'
+              UpperTri -> solveTriangularVec UpperTri ConjTrans NonUnitDiag fac x'
+         in forIx @IxUnit (\_ -> sumIx @n (\i -> magSqRealAny (y ! i)))
+    )
+    (HTCons a (HTCons x HTNil))
+    ! IxUnit
 
 -- | Lower-triangular inverse quadratic form @x^T A^{-1} x@ (real) or
 -- @x^H A^{-1} x@ (complex) for SPD\/HPD @A@.
@@ -861,20 +841,17 @@ traceInvQuadFormWith ::
   Tab (IxProd n k) (Expr a) ->
   Expr (RealPart a)
 traceInvQuadFormWith uplo a bMat =
-  withLinalgReal @a go go ! IxUnit
-  where
-    go :: (TensorMonoid AddOp (RealPart a)) => Tab IxUnit (Expr (RealPart a))
-    go =
-      callADPrim
-        (traceInvQuadFormADSpec @n @k @a uplo (choleskySolveMatWith @n uplo))
-        ( \(HTCons a' (HTCons b' HTNil)) ->
-            let fac = choleskyWith uplo a'
-                y = case uplo of
-                  LowerTri -> solveTriangularLeft LowerTri NoTrans NonUnitDiag fac b'
-                  UpperTri -> solveTriangularLeft UpperTri ConjTrans NonUnitDiag fac b'
-             in forIx @IxUnit (\_ -> sumIx @(IxProd n k) (\ij -> magSqRealAny (y ! ij)))
-        )
-        (HTCons a (HTCons bMat HTNil))
+  callADPrim
+    (traceInvQuadFormADSpec @n @k @a uplo (choleskySolveMatWith @n uplo))
+    ( \(HTCons a' (HTCons b' HTNil)) ->
+        let fac = choleskyWith uplo a'
+            y = case uplo of
+              LowerTri -> solveTriangularLeft LowerTri NoTrans NonUnitDiag fac b'
+              UpperTri -> solveTriangularLeft UpperTri ConjTrans NonUnitDiag fac b'
+         in forIx @IxUnit (\_ -> sumIx @(IxProd n k) (\ij -> magSqRealAny (y ! ij)))
+    )
+    (HTCons a (HTCons bMat HTNil))
+    ! IxUnit
 
 -- | Lower-triangular scalar trace inverse quadratic form @tr(B^H A^{-1} B)@.
 traceInvQuadForm ::
@@ -896,17 +873,14 @@ logdetSPDWith ::
   Tab (IxProd n n) (Expr a) ->
   Expr (RealPart a)
 logdetSPDWith uplo a =
-  withLinalgReal @a go go ! IxUnit
-  where
-    go :: (TensorMonoid AddOp (RealPart a)) => Tab IxUnit (Expr (RealPart a))
-    go =
-      callADPrim
-        (logdetSPDADSpec @n @a uplo (choleskySolveMatWith @n uplo))
-        ( \(HTCons a' HTNil) ->
-            let fac = choleskyWith uplo a'
-             in forIx @IxUnit (\_ -> 2 * sumIx @n (\i -> log (realPartAny (fac ! IxPair i i))))
-        )
-        (HTCons a HTNil)
+  callADPrim
+    (logdetSPDADSpec @n @a uplo (choleskySolveMatWith @n uplo))
+    ( \(HTCons a' HTNil) ->
+        let fac = choleskyWith uplo a'
+         in forIx @IxUnit (\_ -> 2 * sumIx @n (\i -> log (realPartAny (fac ! IxPair i i))))
+    )
+    (HTCons a HTNil)
+    ! IxUnit
 
 -- | Lower-triangular log-determinant @log det(A)@ for SPD\/HPD @A@.
 logdetSPD ::
@@ -927,23 +901,20 @@ logdetAndInvQuadFormWith ::
   Tab n (Expr a) ->
   (Expr (RealPart a), Expr (RealPart a))
 logdetAndInvQuadFormWith uplo a x =
-  let (ldTab, qTab) = withLinalgReal @a go go
+  let (ldTab, qTab) =
+        callADPrim2
+          (logdetAndInvQuadFormADSpec @n @a uplo (choleskySolveMatWith @n uplo))
+          ( \(HTCons a' (HTCons x' HTNil)) ->
+              let fac = choleskyWith uplo a'
+                  ldT = forIx @IxUnit (\_ -> 2 * sumIx @n (\i -> log (realPartAny (fac ! IxPair i i))))
+                  y = case uplo of
+                    LowerTri -> solveTriangularVec LowerTri NoTrans NonUnitDiag fac x'
+                    UpperTri -> solveTriangularVec UpperTri ConjTrans NonUnitDiag fac x'
+                  qT = forIx @IxUnit (\_ -> sumIx @n (\i -> magSqRealAny (y ! i)))
+               in (ldT, qT)
+          )
+          (HTCons a (HTCons x HTNil))
    in (ldTab ! IxUnit, qTab ! IxUnit)
-  where
-    go :: (TensorMonoid AddOp (RealPart a)) => (Tab IxUnit (Expr (RealPart a)), Tab IxUnit (Expr (RealPart a)))
-    go =
-      callADPrim2
-        (logdetAndInvQuadFormADSpec @n @a uplo (choleskySolveMatWith @n uplo))
-        ( \(HTCons a' (HTCons x' HTNil)) ->
-            let fac = choleskyWith uplo a'
-                ldTab = forIx @IxUnit (\_ -> 2 * sumIx @n (\i -> log (realPartAny (fac ! IxPair i i))))
-                y = case uplo of
-                  LowerTri -> solveTriangularVec LowerTri NoTrans NonUnitDiag fac x'
-                  UpperTri -> solveTriangularVec UpperTri ConjTrans NonUnitDiag fac x'
-                qTab = forIx @IxUnit (\_ -> sumIx @n (\i -> magSqRealAny (y ! i)))
-             in (ldTab, qTab)
-        )
-        (HTCons a (HTCons x HTNil))
 
 -- | Lower-triangular @(log det(A), x^H A^{-1} x)@ for SPD\/HPD @A@.
 logdetAndInvQuadForm ::

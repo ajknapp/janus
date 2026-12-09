@@ -33,7 +33,7 @@ module Janus.Tensor.Lower.Vectorize
     matchStencil1D,
 
     -- * Top-Level Inner Reduction Matcher & SIMD Body Emitter (CPU SIMD + CUDA Warp-Shuffle)
-    SimdReduceOpTag (..),
+    SimdReduceOp (..),
     TopReduceMatch (..),
     matchTopReduce,
     emitReduceBodyVecStep,
@@ -66,12 +66,14 @@ import Janus.Expression.SIMD
     SIMDShape,
   )
 import Janus.SPMD.Types (ExpPair)
-import Janus.Tensor.Algebra (AddOp, MaxOp, MinOp, SomeMonoid (..), TensorMonoid (..), TensorScalar (..))
+import Janus.Tensor.Algebra (TensorScalar (..))
 import Janus.Tensor.Compile.Cluster (SomeClusterBinding (..))
 import Janus.Tensor.IR
   ( Digest,
     HExprArgs (..),
     IxExpr (..),
+    MonoidFastKind (..),
+    MonoidSpec (..),
     RawExpr (..),
     RawNode (..),
     ScalarBinOp (..),
@@ -1200,19 +1202,20 @@ data FoundWin where
 --------------------------------------------------------------------------------
 
 -- | Witness selecting one of the SIMD-vectorizable reduction monoids
--- ('AddOp', 'MaxOp', 'MinOp') inside polymorphic CPU SIMD workers.
-data SimdReduceOpTag op where
-  SimdRedAdd :: SimdReduceOpTag AddOp
-  SimdRedMax :: SimdReduceOpTag MaxOp
-  SimdRedMin :: SimdReduceOpTag MinOp
+-- ('SimdRedAdd', 'SimdRedMax', 'SimdRedMin') inside polymorphic CPU SIMD workers.
+data SimdReduceOp
+  = SimdRedAdd
+  | SimdRedMax
+  | SimdRedMin
+  deriving stock (Eq, Ord, Show)
 
 -- | Match result for a 'ClusterFor' whose leading binding is an 'EReduce'
 -- (e.g., row-wise @softmax@ max\/sum, @layerNorm@ mean\/var, @logSumExpIx@,
 -- @dot@, or global @sumIx@\/@maxIx@), optionally followed by fused @postBs@.
 data TopReduceMatch where
   TopReduceMatch ::
-    (TensorMonoid op a) =>
-    { trOpProxy :: !(Proxy op),
+    (TensorScalar a) =>
+    { trMonoid :: !(MonoidSpec a),
       trElemProxy :: !(Proxy a),
       trRedDim :: !Int,
       trRedVar :: !Int,
@@ -1221,31 +1224,31 @@ data TopReduceMatch where
       trScalarVar :: !Int,
       trManifest :: !Bool,
       trPostBindings :: ![SomeClusterBinding],
-      trSimdOpTag :: !(Maybe (SimdReduceOpTag op)),
+      trSimdOp :: !(Maybe SimdReduceOp),
       trSimdVecOk :: !Bool
     } ->
     TopReduceMatch
 
 -- | Match a 'ClusterFor' whose first binding is a top-level 'EReduce' with
 -- @redDim >= 8@, checking whether its body is SIMD-vectorizable along @redVar@
--- for CPU ('ExpMonoidSIMD') and exposing full metadata for CUDA warp-shuffle \/
--- block-tree parallel reduction.
+-- for CPU SIMD and exposing full metadata for CUDA warp-shuffle \/ block-tree
+-- parallel reduction.
 matchTopReduce ::
   DimEnv ->
   (Digest -> Bool) -> -- hasCustomLayout
   [SomeClusterBinding] ->
   Maybe TopReduceMatch
 matchTopReduce dEnv hasCustomLay = \case
-  (SomeClusterBinding dig sVar isMan _ _ (EReduce _ (SomeMonoid (pOp :: Proxy op)) sRed redVar (body :: RawExpr a)) : postBs) ->
+  (SomeClusterBinding dig sVar isMan _ _ (EReduce _ mon sRed redVar (body :: RawExpr a)) : postBs) ->
     let redDim = sixEvalSize dEnv sRed
      in if redDim < 8
           then Nothing
           else
-            let mOpTag :: Maybe (SimdReduceOpTag op)
-                mOpTag = case (eqT @op @AddOp, eqT @op @MaxOp, eqT @op @MinOp) of
-                  (Just Refl, _, _) -> Just SimdRedAdd
-                  (_, Just Refl, _) -> Just SimdRedMax
-                  (_, _, Just Refl) -> Just SimdRedMin
+            let mOpTag :: Maybe SimdReduceOp
+                mOpTag = case msFastKind mon of
+                  MonoidFastAdd -> Just SimdRedAdd
+                  MonoidFastMax -> Just SimdRedMax
+                  MonoidFastMin -> Just SimdRedMin
                   _ -> Nothing
                 isFloatOrDouble = isJust (eqT @a @Float) || isJust (eqT @a @Double)
                 bodyFlat = not (exprUsesSplit redVar body)
@@ -1256,7 +1259,7 @@ matchTopReduce dEnv hasCustomLay = \case
                     && checkSingleVecExpr (Proxy @a) hasCustomLay redVar True body
              in Just
                   TopReduceMatch
-                    { trOpProxy = pOp,
+                    { trMonoid = mon,
                       trElemProxy = Proxy @a,
                       trRedDim = redDim,
                       trRedVar = redVar,
@@ -1265,7 +1268,7 @@ matchTopReduce dEnv hasCustomLay = \case
                       trScalarVar = sVar,
                       trManifest = isMan,
                       trPostBindings = postBs,
-                      trSimdOpTag = mOpTag,
+                      trSimdOp = mOpTag,
                       trSimdVecOk = vecOk
                     }
   _ -> Nothing

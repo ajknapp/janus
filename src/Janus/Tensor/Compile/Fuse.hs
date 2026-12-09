@@ -34,7 +34,7 @@ import Data.Proxy (Proxy (..))
 import qualified Data.Set as Set
 import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (Typeable, eqT)
-import Janus.Tensor.Algebra (AddOp, MulOp, SomeMonoid (..), TensorScalar (..))
+import Janus.Tensor.Algebra (TensorScalar (..))
 import Janus.Tensor.Compile.CSE (cseRawNode, maxVarInIx, maxVarInRawExpr)
 import Janus.Tensor.Contract.Recognize (recognizeContractions)
 import Janus.Tensor.IR
@@ -47,6 +47,8 @@ import Janus.Tensor.IR
     HNodeArgs (..),
     IxExpr (..),
     KernelCall (..),
+    MonoidFastKind (..),
+    MonoidSpec (..),
     RawExpr (..),
     RawNode (..),
     STMTabSlice (..),
@@ -614,12 +616,12 @@ canonicalizeForILP root = evalState (goNode root) (Map.empty, Map.empty)
           -- Collapse IsoRefl / direct Iso reindex into the index expression
           NReindex _ (MorphIso (IsoRefl _)) inner -> pure (mkIndex inner ix')
           _ -> pure (mkIndex node' ix')
-      EReduce _ m@(SomeMonoid (_ :: Proxy op)) s v body -> do
+      EReduce _ m s v body -> do
         body' <- goExpr body
         pure $ case body' of
           ELit _ c
-            | Just Refl <- eqT @op @AddOp, isZeroVal c -> mkLit c
-            | Just Refl <- eqT @op @MulOp, isOneVal c -> mkLit c
+            | msFastKind m == MonoidFastAdd, isZeroVal c -> mkLit c
+            | msFastKind m == MonoidFastMul, isOneVal c -> mkLit c
           _ -> mkReduce m s v body'
       EScalarPrim _ spec args -> mkScalarPrim spec <$> goHExprs args
       EAnnotate _ attrs e -> mkAnnotateExpr attrs <$> goExpr e

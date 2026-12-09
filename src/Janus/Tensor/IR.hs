@@ -21,17 +21,29 @@
 -- SHA-256) typed DAG IR for @Janus.Tensor@.
 --
 -- All core constructors—@For@, @Index@, @Reindex@ (stratified optics),
--- @Reduce@ (open 'TensorMonoid'), @ScatterMonoid@ / @RunAccum@ (open
--- 'TensorCommMonoid'), @RunST@ (rank-2 local state), @Scan@, @AssocScan@,
--- @Contract@ (unplanned N-ary open 'TensorSemiring' hypergraph), @Select@,
--- @CustomPrim@, and @Annotate@—are exposed so downstream libraries (such as a
--- separate automatic differentiation package) can inspect and transform IR
+-- @Reduce@ ('MonoidSpec' reified from any Haskell 'Monoid'), @Scatter@ /
+-- @RunAccum@ ('CommutativeMonoid'), @RunST@ (rank-2 local state), @Scan@,
+-- @AssocScan@, @Contract@ (unplanned N-ary open 'TensorSemiring' hypergraph),
+-- @Select@, @CustomPrim@, and @Annotate@—are exposed so downstream libraries
+-- (such as an automatic differentiation package) can inspect and transform IR
 -- graphs before @Janus.Tensor@ plans contractions, fuses loops, and lowers to
 -- Janus CPU/CUDA code.
 module Janus.Tensor.IR
   ( -- * Content-Addressed Merkle Digests
     Digest (..),
     mkIRDigest,
+
+    -- * Reified Monoid IR & Carrier Bridge
+    MonoidFastKind (..),
+    MonoidSpec (..),
+    monoidSpecDigest,
+    monoidSpecAccBytes,
+    mkMonoidSpec,
+    mkMonoidSpecWithKind,
+    TensorStorage,
+    TensorCarrier (..),
+    GCarrier (..),
+    reifyMonoid,
 
     -- * Index Expressions
     IxExpr (..),
@@ -54,6 +66,19 @@ module Janus.Tensor.IR
     mapExpr1,
     mapExpr2,
     mapExpr3,
+    logAddExpT,
+
+    -- * Composite Pair & `JanusStruct` Expression Helpers
+    HExprsDSL (..),
+    evalHExprsDSL,
+    evalHExprsDSLConst,
+    mkPairE,
+    fstPairE,
+    sndPairE,
+    GStructPackDSL (..),
+    GStructUnpackDSL (..),
+    packStructE,
+    unpackStructE,
 
     -- * Table Nodes (`RawNode` & Level-Indexed `TNode`)
     HNodeArgs (..),
@@ -151,34 +176,55 @@ import qualified Data.ByteString.Builder as BSB
 import qualified Data.ByteString.Char8 as BS8
 import Data.Complex (Complex)
 import Data.Distributive (Distributive (..))
+import Data.Functor.Identity (Identity (..))
 import Data.Functor.Rep (Representable (..), distributeRep)
-import Data.Int (Int64)
+import Data.Int (Int32, Int64)
 import qualified Data.IntSet as IS
 import qualified Data.Kind as K
 import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
-import Data.Type.Equality ((:~:) (..))
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
+import Data.Type.Equality ((:~:) (..))
+import Data.Typeable (eqT)
+import Data.Word (Word32, Word64)
+import Foreign.Storable (Storable (sizeOf))
+import qualified GHC.Generics as G
 import GHC.TypeLits (KnownSymbol, symbolVal)
 import GHC.TypeNats (Nat)
+import Janus.Constraints (ExpJanus, withJanusType)
+import Janus.Data.HKD
+  ( CStruct (..),
+    ExpStructVal (..),
+    GJanusStructBuild (..),
+    GStructPackTypes,
+    HStructFields (..),
+    JanusStruct,
+  )
+import Janus.SPMD.Types (ExpPair (..), SIMDPair)
 import Janus.Tensor.Algebra
-  ( SomeCommMonoid,
-    SomeMonoid,
+  ( AllT (..),
+    AnyT (..),
+    CommutativeMonoid,
+    LogAddExp (..),
+    LogSumExp (..),
+    MaxT (..),
+    MinT (..),
     SomeSemiring,
     TensorScalar (..),
-    commMonoidDigest,
-    monoidDigest,
+    XorT (..),
     semiringDigest,
   )
 import Janus.Tensor.Custom
-  ( HShapes (..),
+  ( HExprs (..),
+    HShapes (..),
     KernelPrimSpec (..),
     OutIdx (..),
     ScalarPrimSpec (..),
     outIdxInt,
     outIdxShape,
   )
+import qualified Janus.Tensor.Custom as Custom
 import Janus.Tensor.Index
   ( Dim (..),
     DimSpec (..),
@@ -200,7 +246,7 @@ import Janus.Tensor.Index
     prismDst,
     sixDigest,
   )
-import Janus.Tensor.Types (PrimAttrMap, lookupPrimAttr, primAttrKeys, primTagAttrKey)
+import Janus.Tensor.Types (PrimAttrMap, emptyPrimAttrs, insertPrimAttr, lookupPrimAttr, primAttrKeys, primTagAttrKey)
 import Linear.Conjugate (Conjugate (..))
 
 --------------------------------------------------------------------------------
@@ -410,6 +456,49 @@ hExprArgsDigests :: HExprArgs ts -> [Digest]
 hExprArgsDigests HANil = []
 hExprArgsDigests (HACons e rest) = rawExprDigest e : hExprArgsDigests rest
 
+-- | Recognized canonical monoid pattern for hardware fast paths (AVX-512\/AVX2
+-- horizontal reductions, native @atomicAdd@\/@atomicMax@\/@atomicMin@, online
+-- @(runningMax, sumExp)@ strength reduction, N-ary Einstein contraction
+-- recognition, and closed-form parallel AD\/inverse rules).
+data MonoidFastKind
+  = MonoidFastAdd
+  | MonoidFastMul
+  | MonoidFastMax
+  | MonoidFastMin
+  | MonoidFastLogAddExp
+  | MonoidFastAnd
+  | MonoidFastOr
+  | MonoidFastXor
+  | MonoidFastCustom
+  deriving stock (Eq, Ord, Show, Read, Enum, Bounded)
+
+-- | First-order reified associative monoid specification over a 'TensorScalar'
+-- storage type @a@, derived automatically from any standard Haskell 'Monoid'.
+data MonoidSpec (a :: K.Type) = MonoidSpec
+  { msDigest :: !Digest,
+    msEmpty :: !(RawExpr a),
+    msLhsVar :: !Int,
+    msRhsVar :: !Int,
+    msCombine :: !(RawExpr a),
+    msShareLhs :: !Bool,
+    msShareRhs :: !Bool,
+    msFastKind :: !MonoidFastKind
+  }
+
+monoidSpecDigest :: MonoidSpec a -> BS.ByteString
+monoidSpecDigest = getDigest . msDigest
+
+-- | Byte width of the runtime accumulator used by parallel associative scans
+-- (accounts for the 2-component online @(runningMax, sumExp)@ 'SIMDPair'
+-- accumulator used when strength-reducing 'MonoidFastLogAddExp').
+monoidSpecAccBytes :: forall a. (TensorScalar a) => MonoidSpec a -> Int
+monoidSpecAccBytes ms =
+  case msFastKind ms of
+    MonoidFastLogAddExp
+      | Just Refl <- eqT @a @Float -> 2 * sizeOf (undefined :: Float)
+      | Just Refl <- eqT @a @Double -> 2 * sizeOf (undefined :: Double)
+    _ -> sizeOf (undefined :: a)
+
 -- | First-order, Merkle-hashed scalar expression IR.
 data RawExpr (a :: K.Type) where
   ELit :: (TensorScalar a, Show a) => !Digest -> !a -> RawExpr a
@@ -431,7 +520,7 @@ data RawExpr (a :: K.Type) where
   EImagPart :: (TensorScalar (Complex a), TensorScalar a) => !Digest -> !(RawExpr (Complex a)) -> RawExpr a
   EMkComplex :: (TensorScalar (Complex a), TensorScalar a) => !Digest -> !(RawExpr a) -> !(RawExpr a) -> RawExpr (Complex a)
   EIndex :: (TensorScalar a) => !Digest -> !(RawNode i a) -> !(IxExpr i) -> RawExpr a
-  EReduce :: (TensorScalar a) => !Digest -> !(SomeMonoid a) -> !(SIx i) -> !Int -> !(RawExpr a) -> RawExpr a
+  EReduce :: (TensorScalar a) => !Digest -> !(MonoidSpec a) -> !(SIx i) -> !Int -> !(RawExpr a) -> RawExpr a
   EScalarPrim :: (TensorScalar ret) => !Digest -> !(ScalarPrimSpec args ret) -> !(HExprArgs args) -> RawExpr ret
   EAnnotate :: (TensorScalar a) => !Digest -> !PrimAttrMap -> !(RawExpr a) -> RawExpr a
   EReadSTRef :: (TensorScalar a) => !Digest -> !Int -> RawExpr a
@@ -666,7 +755,7 @@ data STStmt where
   STParFor :: !(SIx i) -> !Int -> ![STStmt] -> STStmt
   -- | Parallel monoid reduction over @SIx i@ writing the finalized scalar into
   -- an existing 'TRef' (@refId@).
-  STReduce :: (TensorScalar a) => !(SomeMonoid a) -> !(SIx i) -> !Int -> !(RawExpr a) -> !Int -> STStmt
+  STReduce :: (TensorScalar a) => !(MonoidSpec a) -> !(SIx i) -> !Int -> !(RawExpr a) -> !Int -> STStmt
   -- | In-place strided 2D sub-matrix contraction update:
   -- @C {:=, +=, -=} op(A) * op(B)@ with optional triangular mask, dispatching
   -- directly to BLIS-3 SIMD (CPU) and cooperative tiled GEMM (CUDA).
@@ -690,7 +779,7 @@ stStmtDigest = \case
   STWhile c body -> mkIRDigest "STWhile" [] (rawExprDigest c : map stStmtDigest body)
   STWhen c body -> mkIRDigest "STWhen" [] (rawExprDigest c : map stStmtDigest body)
   STParFor s v body -> mkIRDigest "STParFor" [sixDigest s, encInt v] (map stStmtDigest body)
-  STReduce m s v body rid -> mkIRDigest "STRed" [monoidDigest m, sixDigest s, encInt v, encInt rid] [rawExprDigest body]
+  STReduce m s v body rid -> mkIRDigest "STRed" [monoidSpecDigest m, sixDigest s, encInt v, encInt rid] [rawExprDigest body]
   STContractUpdate sr mode sA sB sC tri ->
     mkIRDigest
       "STContUpd"
@@ -770,7 +859,7 @@ data RawNode (i :: IxKind) (a :: K.Type) where
   NScatter ::
     (TensorScalar a) =>
     !Digest ->
-    !(SomeCommMonoid a) ->
+    !(MonoidSpec a) ->
     !(SIx i) ->
     !(SIx j) ->
     !Int ->
@@ -780,7 +869,7 @@ data RawNode (i :: IxKind) (a :: K.Type) where
   NRunAccum ::
     (TensorScalar a) =>
     !Digest ->
-    !(SomeCommMonoid a) ->
+    !(MonoidSpec a) ->
     !(SIx i) ->
     !(AccumProgram i a) ->
     RawNode i a
@@ -809,7 +898,7 @@ data RawNode (i :: IxKind) (a :: K.Type) where
   NAssocScan ::
     (TensorScalar a) =>
     !Digest ->
-    !(SomeMonoid a) ->
+    !(MonoidSpec a) ->
     !(SIx i) ->
     !(RawNode i a) ->
     RawNode i a
@@ -1272,9 +1361,9 @@ mkMkComplex r i = EMkComplex (mkIRDigest "MkC" [encText (scalarName (Proxy @a))]
 mkIndex :: forall i a. (TensorScalar a) => RawNode i a -> IxExpr i -> RawExpr a
 mkIndex n ix = EIndex (mkIRDigest "Idx" [encText (scalarName (Proxy @a))] [rawNodeDigest n, ixExprDigest ix]) n ix
 
-mkReduce :: forall i a. (TensorScalar a) => SomeMonoid a -> SIx i -> Int -> RawExpr a -> RawExpr a
+mkReduce :: forall i a. (TensorScalar a) => MonoidSpec a -> SIx i -> Int -> RawExpr a -> RawExpr a
 mkReduce m s v body =
-  EReduce (mkIRDigest "Red" [monoidDigest m, sixDigest s, encInt v] [rawExprDigest body]) m s v body
+  EReduce (mkIRDigest "Red" [monoidSpecDigest m, sixDigest s, encInt v] [rawExprDigest body]) m s v body
 
 mkScalarPrim :: forall args ret. (TensorScalar ret) => ScalarPrimSpec args ret -> HExprArgs args -> RawExpr ret
 mkScalarPrim spec args =
@@ -1318,13 +1407,13 @@ mkFor s v body = NFor (mkIRDigest "For" [sixDigest s, encInt v, encText (scalarN
 mkReindex :: forall i j a. (TensorScalar a) => IxMorph i j -> RawNode j a -> RawNode i a
 mkReindex m n = NReindex (mkIRDigest "Reix" [morphDigest m] [rawNodeDigest n]) m n
 
-mkScatter :: forall i j a. (TensorScalar a) => SomeCommMonoid a -> SIx i -> SIx j -> Int -> IxExpr i -> RawExpr a -> RawNode i a
+mkScatter :: forall i j a. (TensorScalar a) => MonoidSpec a -> SIx i -> SIx j -> Int -> IxExpr i -> RawExpr a -> RawNode i a
 mkScatter cm si sj v ix val =
-  NScatter (mkIRDigest "Scat" [commMonoidDigest cm, sixDigest si, sixDigest sj, encInt v] [ixExprDigest ix, rawExprDigest val]) cm si sj v ix val
+  NScatter (mkIRDigest "Scat" [monoidSpecDigest cm, sixDigest si, sixDigest sj, encInt v] [ixExprDigest ix, rawExprDigest val]) cm si sj v ix val
 
-mkRunAccum :: forall i a. (TensorScalar a) => SomeCommMonoid a -> SIx i -> AccumProgram i a -> RawNode i a
+mkRunAccum :: forall i a. (TensorScalar a) => MonoidSpec a -> SIx i -> AccumProgram i a -> RawNode i a
 mkRunAccum cm s prog =
-  NRunAccum (mkIRDigest "Acc" [commMonoidDigest cm, sixDigest s] (map accumStmtDigest (accumStmts prog))) cm s prog
+  NRunAccum (mkIRDigest "Acc" [monoidSpecDigest cm, sixDigest s] (map accumStmtDigest (accumStmts prog))) cm s prog
 
 mkRunST :: forall i a. (TensorScalar a) => SIx i -> STProgram Int -> RawNode i a
 mkRunST s prog =
@@ -1338,9 +1427,9 @@ mkScan :: forall i a. (TensorScalar a) => SIx i -> RawExpr a -> RawNode i a -> I
 mkScan s initE xs cVar xVar stepE =
   NScan (mkIRDigest "Scan" [sixDigest s, encInt cVar, encInt xVar] [rawExprDigest initE, rawNodeDigest xs, rawExprDigest stepE]) s initE xs cVar xVar stepE
 
-mkAssocScan :: forall i a. (TensorScalar a) => SomeMonoid a -> SIx i -> RawNode i a -> RawNode i a
+mkAssocScan :: forall i a. (TensorScalar a) => MonoidSpec a -> SIx i -> RawNode i a -> RawNode i a
 mkAssocScan m s xs =
-  NAssocScan (mkIRDigest "AScan" [monoidDigest m, sixDigest s] [rawNodeDigest xs]) m s xs
+  NAssocScan (mkIRDigest "AScan" [monoidSpecDigest m, sixDigest s] [rawNodeDigest xs]) m s xs
 
 mkContract :: forall i a. (TensorScalar a) => SomeSemiring a -> ContractSpec i a -> RawNode i a
 mkContract sr spec =
@@ -1366,3 +1455,637 @@ mkKernelPrimNode spec args =
 
 mkAnnotateNode :: (TensorScalar a) => PrimAttrMap -> RawNode i a -> RawNode i a
 mkAnnotateNode attrs n = NAnnotate (mkIRDigest "AnnN" (annotateAttrImms attrs) [rawNodeDigest n]) attrs n
+
+--------------------------------------------------------------------------------
+-- 7. Monoid Fast-Path Classifier, Built-in Wrapper Instances & `TensorCarrier`
+--------------------------------------------------------------------------------
+
+peelAnnE :: RawExpr a -> RawExpr a
+peelAnnE (EAnnotate _ _ e) = peelAnnE e
+peelAnnE e = e
+
+hasAnnTag :: Text.Text -> RawExpr a -> Bool
+hasAnnTag want (EAnnotate _ attrs inner) =
+  lookupPrimAttr primTagAttrKey attrs == Just want || hasAnnTag want inner
+hasAnnTag _ _ = False
+
+isSVar :: Int -> RawExpr a -> Bool
+isSVar vid expr =
+  case peelAnnE expr of
+    EScalarVar _ v _ -> v == vid
+    _ -> False
+
+isUnorderedVarPair :: Int -> Int -> RawExpr a -> RawExpr a -> Bool
+isUnorderedVarPair vL vR a b =
+  (isSVar vL a && isSVar vR b) || (isSVar vR a && isSVar vL b)
+
+isZeroRawLit :: forall a. (TensorScalar a) => RawExpr a -> Bool
+isZeroRawLit expr =
+  case peelAnnE expr of
+    ELit _ v
+      | Just Refl <- eqT @a @Float -> v == 0
+      | Just Refl <- eqT @a @Double -> v == 0
+      | Just Refl <- eqT @a @Int32 -> v == 0
+      | Just Refl <- eqT @a @Int64 -> v == 0
+      | Just Refl <- eqT @a @Word32 -> v == 0
+      | Just Refl <- eqT @a @Word64 -> v == 0
+      | Just Refl <- eqT @a @(Complex Float) -> v == 0
+      | Just Refl <- eqT @a @(Complex Double) -> v == 0
+    _ -> False
+
+isOneRawLit :: forall a. (TensorScalar a) => RawExpr a -> Bool
+isOneRawLit expr =
+  case peelAnnE expr of
+    ELit _ v
+      | Just Refl <- eqT @a @Float -> v == 1
+      | Just Refl <- eqT @a @Double -> v == 1
+      | Just Refl <- eqT @a @Int32 -> v == 1
+      | Just Refl <- eqT @a @Int64 -> v == 1
+      | Just Refl <- eqT @a @Word32 -> v == 1
+      | Just Refl <- eqT @a @Word64 -> v == 1
+      | Just Refl <- eqT @a @(Complex Float) -> v == 1
+      | Just Refl <- eqT @a @(Complex Double) -> v == 1
+    _ -> False
+
+isPosFloatDivZero :: forall a. (TensorScalar a) => RawExpr a -> Bool
+isPosFloatDivZero expr =
+  case peelAnnE expr of
+    EBinOp _ BDiv numE denE
+      | Just Refl <- eqT @a @Float, ELit _ n <- peelAnnE numE, ELit _ d <- peelAnnE denE -> n > 0 && d == 0
+      | Just Refl <- eqT @a @Double, ELit _ n <- peelAnnE numE, ELit _ d <- peelAnnE denE -> n > 0 && d == 0
+    _ -> False
+
+isNegFloatDivZero :: forall a. (TensorScalar a) => RawExpr a -> Bool
+isNegFloatDivZero expr =
+  case peelAnnE expr of
+    EUnOp _ UNeg inner -> isPosFloatDivZero inner
+    EBinOp _ BDiv numE denE
+      | Just Refl <- eqT @a @Float, ELit _ n <- peelAnnE numE, ELit _ d <- peelAnnE denE -> n < 0 && d == 0
+      | Just Refl <- eqT @a @Double, ELit _ n <- peelAnnE numE, ELit _ d <- peelAnnE denE -> n < 0 && d == 0
+    _ -> False
+
+isMinIdRawLit :: forall a. (TensorScalar a) => RawExpr a -> Bool
+isMinIdRawLit expr =
+  case peelAnnE expr of
+    ELit _ v -> Just v == scalarMinIdentity (Proxy @a)
+    e -> isNegFloatDivZero e
+
+isMaxIdRawLit :: forall a. (TensorScalar a) => RawExpr a -> Bool
+isMaxIdRawLit expr =
+  case peelAnnE expr of
+    ELit _ v -> Just v == scalarMaxIdentity (Proxy @a)
+    e -> isPosFloatDivZero e
+
+matchMaxVars :: Int -> Int -> RawExpr a -> Bool
+matchMaxVars vL vR expr =
+  let chk c t f =
+        case peelAnnE c of
+          ECmp _ op a b
+            | op `elem` [CGt, CGe] ->
+                (isSVar vL a && isSVar vR b && isSVar vL t && isSVar vR f)
+                  || (isSVar vR a && isSVar vL b && isSVar vR t && isSVar vL f)
+            | op `elem` [CLt, CLe] ->
+                (isSVar vL a && isSVar vR b && isSVar vR t && isSVar vL f)
+                  || (isSVar vR a && isSVar vL b && isSVar vL t && isSVar vR f)
+          _ -> False
+   in case peelAnnE expr of
+        ESelect _ c t f -> chk c t f
+        EIf _ c t f -> chk c t f
+        _ -> False
+
+matchMinVars :: Int -> Int -> RawExpr a -> Bool
+matchMinVars vL vR expr =
+  let chk c t f =
+        case peelAnnE c of
+          ECmp _ op a b
+            | op `elem` [CLt, CLe] ->
+                (isSVar vL a && isSVar vR b && isSVar vL t && isSVar vR f)
+                  || (isSVar vR a && isSVar vL b && isSVar vR t && isSVar vL f)
+            | op `elem` [CGt, CGe] ->
+                (isSVar vL a && isSVar vR b && isSVar vR t && isSVar vL f)
+                  || (isSVar vR a && isSVar vL b && isSVar vL t && isSVar vR f)
+          _ -> False
+   in case peelAnnE expr of
+        ESelect _ c t f -> chk c t f
+        EIf _ c t f -> chk c t f
+        _ -> False
+
+matchXorVars :: Int -> Int -> RawExpr Bool -> Bool
+matchXorVars vL vR expr =
+  case peelAnnE expr of
+    ECmp _ CNe a b -> isUnorderedVarPair vL vR a b
+    EBinOp _ BAnd lhs rhs ->
+      case (peelAnnE lhs, peelAnnE rhs) of
+        (EBinOp _ BOr a1 b1, EUnOp _ UNot inner)
+          | EBinOp _ BAnd a2 b2 <- peelAnnE inner ->
+              isUnorderedVarPair vL vR a1 b1 && isUnorderedVarPair vL vR a2 b2
+        _ -> False
+    _ -> False
+
+classifyMonoidFastKind :: forall a. (TensorScalar a) => RawExpr a -> Int -> Int -> RawExpr a -> MonoidFastKind
+classifyMonoidFastKind emptyE vL vR combE
+  | isMinIdRawLit emptyE && hasAnnTag "monoid:logaddexp" combE = MonoidFastLogAddExp
+  | isZeroRawLit emptyE,
+    EBinOp _ BAdd a b <- peelAnnE combE,
+    isUnorderedVarPair vL vR a b =
+      MonoidFastAdd
+  | isOneRawLit emptyE,
+    EBinOp _ BMul a b <- peelAnnE combE,
+    isUnorderedVarPair vL vR a b =
+      MonoidFastMul
+  | isMinIdRawLit emptyE && matchMaxVars vL vR combE = MonoidFastMax
+  | isMaxIdRawLit emptyE && matchMinVars vL vR combE = MonoidFastMin
+  | Just Refl <- eqT @a @Bool =
+      case peelAnnE emptyE of
+        ELit _ True
+          | EBinOp _ BAnd a b <- peelAnnE combE, isUnorderedVarPair vL vR a b -> MonoidFastAnd
+        ELit _ False
+          | EBinOp _ BOr a b <- peelAnnE combE, isUnorderedVarPair vL vR a b -> MonoidFastOr
+          | matchXorVars vL vR combE -> MonoidFastXor
+        _ -> MonoidFastCustom
+  | otherwise = MonoidFastCustom
+
+countScalarVarUses :: Int -> RawExpr b -> Int
+countScalarVarUses target = goE
+  where
+    goIx :: IxExpr k -> Int
+    goIx = \case
+      RIxPair a b -> goIx a + goIx b
+      RIxFst p -> goIx p
+      RIxSnd p -> goIx p
+      RIxInL _ a -> goIx a
+      RIxInR _ b -> goIx b
+      RIxTag _ a -> goIx a
+      RIxUntag a -> goIx a
+      RIxApplyIso _ a -> goIx a
+      RIxApplyPrism _ a -> goIx a
+      RIxFromOrd _ e -> goE e
+      _ -> 0
+
+    goH :: HExprArgs ts -> Int
+    goH HANil = 0
+    goH (HACons e rest) = goE e + goH rest
+
+    goE :: forall c. RawExpr c -> Int
+    goE = \case
+      EScalarVar _ v _ -> if v == target then 1 else 0
+      EOrd _ ix -> goIx ix
+      EUnOp _ _ x -> goE x
+      EBinOp _ _ x y -> goE x + goE y
+      ECmp _ _ x y -> goE x + goE y
+      ESelect _ c t f -> goE c + goE t + goE f
+      EIf _ c t f -> goE c + goE t + goE f
+      ELet _ v rhs body -> goE rhs + (if v == target then 0 else goE body)
+      ECast _ x -> goE x
+      ERealPart _ x -> goE x
+      EImagPart _ x -> goE x
+      EMkComplex _ r i -> goE r + goE i
+      EIndex _ _ ix -> goIx ix
+      EReduce _ _ _ _ body -> goE body
+      EScalarPrim _ _ args -> goH args
+      EAnnotate _ _ x -> goE x
+      EReadMTab _ _ _ ix -> goIx ix
+      EGuardedAffine _ _ ix _ body -> goIx ix + goE body
+      _ -> 0
+
+mkMonoidSpecWithKind ::
+  forall a.
+  (TensorScalar a) =>
+  MonoidFastKind ->
+  RawExpr a ->
+  Int ->
+  Int ->
+  RawExpr a ->
+  MonoidSpec a
+mkMonoidSpecWithKind fk emptyE vL vR combE =
+  MonoidSpec
+    { msDigest =
+        mkIRDigest
+          "MonSpec"
+          [encText (scalarName (Proxy @a)), encInt vL, encInt vR, encInt (fromEnum fk)]
+          [rawExprDigest emptyE, rawExprDigest combE],
+      msEmpty = emptyE,
+      msLhsVar = vL,
+      msRhsVar = vR,
+      msCombine = combE,
+      msShareLhs = countScalarVarUses vL combE > 1,
+      msShareRhs = countScalarVarUses vR combE > 1,
+      msFastKind = fk
+    }
+
+mkMonoidSpec :: forall a. (TensorScalar a) => RawExpr a -> Int -> Int -> RawExpr a -> MonoidSpec a
+mkMonoidSpec emptyE vL vR combE =
+  mkMonoidSpecWithKind (classifyMonoidFastKind emptyE vL vR combE) emptyE vL vR combE
+
+-- | Numerically stable staged @log(exp(a) + exp(b))@ handling @-Infinity@
+-- identities safely across all backends and automatic differentiation passes.
+logAddExpT ::
+  forall a.
+  (TensorScalar a, Floating a, Ord a, Show a) =>
+  Expr a ->
+  Expr a ->
+  Expr a
+logAddExpT a b =
+  let negInf = ExprConst (mkLit (negate (1 / 0) :: a))
+      aGtB = mapExpr2 (mkCmp CGt) a b
+      hi = mapExpr3 mkSelect aGtB a b
+      lo = mapExpr3 mkSelect aGtB b a
+      loIsNegInf = mapExpr2 (mkCmp CEq) lo negInf
+      res = mapExpr3 mkSelect loIsNegInf hi (hi + log (1 + exp (lo - hi)))
+   in mapExpr1 (mkAnnotateExpr (insertPrimAttr primTagAttrKey "monoid:logaddexp" emptyPrimAttrs)) res
+
+-- Built-in `Semigroup`, `Monoid`, and `CommutativeMonoid` instances for Janus wrappers
+instance (TensorScalar a, Ord a) => Semigroup (MaxT (Expr a)) where
+  MaxT a <> MaxT b = MaxT (mapExpr3 mkSelect (mapExpr2 (mkCmp CGt) a b) a b)
+
+instance (TensorScalar a, Ord a, Show a) => Monoid (MaxT (Expr a)) where
+  mempty =
+    case scalarMinIdentity (Proxy @a) of
+      Just v -> MaxT (ExprConst (mkLit v))
+      Nothing -> error ("Monoid (MaxT (Expr " <> Text.unpack (scalarName (Proxy @a)) <> ")): no lower identity bound")
+
+instance (TensorScalar a, Ord a, Show a) => CommutativeMonoid (MaxT (Expr a))
+
+instance (TensorScalar a, Ord a) => Semigroup (MinT (Expr a)) where
+  MinT a <> MinT b = MinT (mapExpr3 mkSelect (mapExpr2 (mkCmp CLt) a b) a b)
+
+instance (TensorScalar a, Ord a, Show a) => Monoid (MinT (Expr a)) where
+  mempty =
+    case scalarMaxIdentity (Proxy @a) of
+      Just v -> MinT (ExprConst (mkLit v))
+      Nothing -> error ("Monoid (MinT (Expr " <> Text.unpack (scalarName (Proxy @a)) <> ")): no upper identity bound")
+
+instance (TensorScalar a, Ord a, Show a) => CommutativeMonoid (MinT (Expr a))
+
+instance (TensorScalar a, Floating a, Ord a, Show a) => Semigroup (LogSumExp (Expr a)) where
+  LogSumExp a <> LogSumExp b = LogSumExp (logAddExpT a b)
+
+instance (TensorScalar a, Floating a, Ord a, Show a) => Monoid (LogSumExp (Expr a)) where
+  mempty = LogSumExp (ExprConst (mkLit (negate (1 / 0) :: a)))
+
+instance (TensorScalar a, Floating a, Ord a, Show a) => CommutativeMonoid (LogSumExp (Expr a))
+
+instance (TensorScalar a, Floating a, Ord a, Show a) => Semigroup (LogAddExp (Expr a)) where
+  LogAddExp a <> LogAddExp b = LogAddExp (logAddExpT a b)
+
+instance (TensorScalar a, Floating a, Ord a, Show a) => Monoid (LogAddExp (Expr a)) where
+  mempty = LogAddExp (ExprConst (mkLit (negate (1 / 0) :: a)))
+
+instance (TensorScalar a, Floating a, Ord a, Show a) => CommutativeMonoid (LogAddExp (Expr a))
+
+instance Semigroup (AllT (Expr Bool)) where
+  AllT a <> AllT b = AllT (mapExpr2 (mkBinOp BAnd) a b)
+
+instance Monoid (AllT (Expr Bool)) where
+  mempty = AllT (ExprConst (mkLit True))
+
+instance CommutativeMonoid (AllT (Expr Bool))
+
+instance Semigroup (AnyT (Expr Bool)) where
+  AnyT a <> AnyT b = AnyT (mapExpr2 (mkBinOp BOr) a b)
+
+instance Monoid (AnyT (Expr Bool)) where
+  mempty = AnyT (ExprConst (mkLit False))
+
+instance CommutativeMonoid (AnyT (Expr Bool))
+
+instance Semigroup (XorT (Expr Bool)) where
+  XorT a <> XorT b =
+    let aOrB = mapExpr2 (mkBinOp BOr) a b
+        aAndB = mapExpr2 (mkBinOp BAnd) a b
+     in XorT (mapExpr2 (mkBinOp BAnd) aOrB (mapExpr1 (mkUnOp UNot) aAndB))
+
+instance Monoid (XorT (Expr Bool)) where
+  mempty = XorT (ExprConst (mkLit False))
+
+instance CommutativeMonoid (XorT (Expr Bool))
+
+--------------------------------------------------------------------------------
+-- 8. Composite Pair & `JanusStruct` Expression Helpers & `TensorCarrier`
+--------------------------------------------------------------------------------
+
+data HExprsDSL (ts :: [K.Type]) where
+  HDNil :: HExprsDSL '[]
+  HDCons :: (TensorScalar a) => !(Expr a) -> !(HExprsDSL ts) -> HExprsDSL (a ': ts)
+
+evalHExprsDSL :: Int -> HExprsDSL ts -> HExprArgs ts
+evalHExprsDSL _ HDNil = HANil
+evalHExprsDSL l (HDCons e rest) = HACons (unExpr e l) (evalHExprsDSL l rest)
+
+evalHExprsDSLConst :: HExprsDSL ts -> Maybe (HExprArgs ts)
+evalHExprsDSLConst HDNil = Just HANil
+evalHExprsDSLConst (HDCons (ExprConst r) rest) = HACons r <$> evalHExprsDSLConst rest
+evalHExprsDSLConst (HDCons (ExprOpen _) _) = Nothing
+
+callScalarPrimIR ::
+  (TensorScalar ret) =>
+  ScalarPrimSpec args ret ->
+  HExprsDSL args ->
+  Expr ret
+callScalarPrimIR spec args =
+  case evalHExprsDSLConst args of
+    Just rArgs -> ExprConst (mkScalarPrim spec rArgs)
+    Nothing -> mkExprOpen (\l -> mkScalarPrim spec (evalHExprsDSL l args))
+
+-- | Pack two scalar expressions into a fused 'SIMDPair' tensor element.
+mkPairE ::
+  forall a b.
+  (TensorScalar a, TensorScalar b) =>
+  Expr a ->
+  Expr b ->
+  Expr (SIMDPair a b)
+mkPairE ea eb =
+  callScalarPrimIR
+    (Custom.mkScalarPrim "pair_mk" lowerPairMk)
+    (HDCons ea (HDCons eb HDNil))
+  where
+    lowerPairMk :: forall e. (ExpJanus e, ExpPair e) => HExprs e '[a, b] -> e (SIMDPair a b)
+    lowerPairMk (HECons a (HECons b HENil)) = withJanusType @a @e (withJanusType @b @e (mkPair a b))
+
+-- | Project the first component from a 'SIMDPair' tensor element (beta-reducing
+-- @fstPairE (mkPairE a b) === a@ at IR construction time).
+fstPairE ::
+  forall a b.
+  (TensorScalar a, TensorScalar b) =>
+  Expr (SIMDPair a b) ->
+  Expr a
+fstPairE ep =
+  case ep of
+    ExprConst (EScalarPrim _ sp (HACons (x :: RawExpr xTy) (HACons _ HANil)))
+      | spName sp == "pair_mk", Just Refl <- eqT @a @xTy -> ExprConst x
+    _ ->
+      callScalarPrimIR
+        (Custom.mkScalarPrim "pair_fst" lowerPairFst)
+        (HDCons ep HDNil)
+  where
+    lowerPairFst :: forall e. (ExpJanus e, ExpPair e) => HExprs e '[SIMDPair a b] -> e a
+    lowerPairFst (HECons p HENil) = withJanusType @a @e (withJanusType @b @e (fstPair p))
+
+-- | Project the second component from a 'SIMDPair' tensor element (beta-reducing
+-- @sndPairE (mkPairE a b) === b@ at IR construction time).
+sndPairE ::
+  forall a b.
+  (TensorScalar a, TensorScalar b) =>
+  Expr (SIMDPair a b) ->
+  Expr b
+sndPairE ep =
+  case ep of
+    ExprConst (EScalarPrim _ sp (HACons _ (HACons (y :: RawExpr yTy) HANil)))
+      | spName sp == "pair_mk", Just Refl <- eqT @b @yTy -> ExprConst y
+    _ ->
+      callScalarPrimIR
+        (Custom.mkScalarPrim "pair_snd" lowerPairSnd)
+        (HDCons ep HDNil)
+  where
+    lowerPairSnd :: forall e. (ExpJanus e, ExpPair e) => HExprs e '[SIMDPair a b] -> e b
+    lowerPairSnd (HECons p HENil) = withJanusType @a @e (withJanusType @b @e (sndPair p))
+
+hExprsToStructFields :: [String] -> HExprs e ts -> HStructFields e ts
+hExprsToStructFields _ HENil = HSFNil
+hExprsToStructFields (nm : nms) (HECons x rest) = HSFCons nm x (hExprsToStructFields nms rest)
+hExprsToStructFields [] (HECons _ _) = error "Janus.Tensor.IR.hExprsToStructFields: missing field name"
+
+-- | Generic packer collecting an HKD record @s Expr@ into a single
+-- 'ScalarPrimSpec' call constructing @Expr (CStruct s)@.
+class (GJanusStructBuild repId) => GStructPackDSL (repId :: K.Type -> K.Type) (repE :: K.Type -> K.Type) where
+  gPackDSLFields ::
+    String ->
+    repE p ->
+    ([String], HExprsDSL rest) ->
+    ([String], HExprsDSL (GStructPackTypes repId rest))
+
+instance (GStructPackDSL fId fE) => GStructPackDSL (G.D1 c fId) (G.D1 c fE) where
+  gPackDSLFields nm (G.M1 x) = gPackDSLFields @fId @fE nm x
+
+instance (GStructPackDSL fId fE) => GStructPackDSL (G.C1 c fId) (G.C1 c fE) where
+  gPackDSLFields nm (G.M1 x) = gPackDSLFields @fId @fE nm x
+
+instance
+  (KnownSymbol name, GStructPackDSL fId fE) =>
+  GStructPackDSL (G.S1 ('G.MetaSel ('Just name) u s l) fId) (G.S1 ('G.MetaSel ('Just name) u s l) fE)
+  where
+  gPackDSLFields _ (G.M1 x) = gPackDSLFields @fId @fE (symbolVal (Proxy @name)) x
+
+instance
+  (GStructPackDSL fId fE, GStructPackDSL gId gE) =>
+  GStructPackDSL (fId G.:*: gId) (fE G.:*: gE)
+  where
+  gPackDSLFields nm (fx G.:*: gx) acc =
+    gPackDSLFields @fId @fE nm fx (gPackDSLFields @gId @gE nm gx acc)
+
+instance (TensorScalar a) => GStructPackDSL (G.K1 i (Identity a)) (G.K1 i (Expr a)) where
+  gPackDSLFields fname (G.K1 x) (nms, rest) = (fname : nms, HDCons x rest)
+
+instance
+  ( JanusStruct sub,
+    TensorScalar (CStruct sub),
+    G.Generic (sub Expr),
+    GStructPackDSL (G.Rep (sub Identity)) (G.Rep (sub Expr))
+  ) =>
+  GStructPackDSL (G.K1 i (sub Identity)) (G.K1 i (sub Expr))
+  where
+  gPackDSLFields fname (G.K1 subVal) (nms, rest) = (fname : nms, HDCons (packStructE subVal) rest)
+
+-- | Pack a higher-kinded tensor record @s Expr@ into a single by-value
+-- @Expr (CStruct s)@ (fuses directly inside @forIx@ / @ClusterAssocScan@!).
+packStructE ::
+  forall s.
+  ( JanusStruct s,
+    TensorScalar (CStruct s),
+    G.Generic (s Expr),
+    GStructPackDSL (G.Rep (s Identity)) (G.Rep (s Expr))
+  ) =>
+  s Expr ->
+  Expr (CStruct s)
+packStructE val =
+  let (fnames, hArgs) = gPackDSLFields @(G.Rep (s Identity)) @(G.Rep (s Expr)) "" (G.from val) ([], HDNil)
+      build :: HStructFields Identity (GStructPackTypes (G.Rep (s Identity)) '[]) -> s Identity
+      build fs = G.to (fst (gBuildStructId @(G.Rep (s Identity)) @'[] fs))
+      lowerPack ::
+        forall e.
+        (ExpJanus e, ExpPair e) =>
+        HExprs e (GStructPackTypes (G.Rep (s Identity)) '[]) ->
+        e (CStruct s)
+      lowerPack hs = withJanusType @(CStruct s) @e (mkStructVal build (hExprsToStructFields fnames hs))
+   in callScalarPrimIR
+        (Custom.mkScalarPrim ("struct_pack:" <> scalarName (Proxy @(CStruct s))) lowerPack)
+        hArgs
+
+structFieldE ::
+  forall s a.
+  (JanusStruct s, TensorScalar (CStruct s), TensorScalar a) =>
+  (s Identity -> a) ->
+  String ->
+  Expr (CStruct s) ->
+  Expr a
+structFieldE getter fname es =
+  callScalarPrimIR
+    (Custom.mkScalarPrim ("struct_field:" <> scalarName (Proxy @(CStruct s)) <> "." <> Text.pack fname) lowerField)
+    (HDCons es HDNil)
+  where
+    lowerField :: forall e. (ExpJanus e, ExpPair e) => HExprs e '[CStruct s] -> e a
+    lowerField (HECons sVal HENil) =
+      withJanusType @(CStruct s) @e $
+        withJanusType @a @e $
+          structFieldVal sVal getter fname
+
+-- | Generic unpacker lazily projecting @Expr (CStruct s)@ into @s Expr@.
+class GStructUnpackDSL (s :: (K.Type -> K.Type) -> K.Type) (repId :: K.Type -> K.Type) (repE :: K.Type -> K.Type) where
+  gUnpackDSLFields ::
+    Expr (CStruct s) ->
+    (s Identity -> repId ()) ->
+    String ->
+    repE ()
+
+instance (GStructUnpackDSL s fId fE) => GStructUnpackDSL s (G.D1 c fId) (G.D1 c fE) where
+  gUnpackDSLFields es get nm = G.M1 (gUnpackDSLFields @s @fId @fE es (G.unM1 . get) nm)
+
+instance (GStructUnpackDSL s fId fE) => GStructUnpackDSL s (G.C1 c fId) (G.C1 c fE) where
+  gUnpackDSLFields es get nm = G.M1 (gUnpackDSLFields @s @fId @fE es (G.unM1 . get) nm)
+
+instance
+  (KnownSymbol name, GStructUnpackDSL s fId fE) =>
+  GStructUnpackDSL s (G.S1 ('G.MetaSel ('Just name) u ss l) fId) (G.S1 ('G.MetaSel ('Just name) u ss l) fE)
+  where
+  gUnpackDSLFields es get _ =
+    G.M1 (gUnpackDSLFields @s @fId @fE es (G.unM1 . get) (symbolVal (Proxy @name)))
+
+instance
+  (GStructUnpackDSL s fId fE, GStructUnpackDSL s gId gE) =>
+  GStructUnpackDSL s (fId G.:*: gId) (fE G.:*: gE)
+  where
+  gUnpackDSLFields es get nm =
+    gUnpackDSLFields @s @fId @fE es ((\(x G.:*: _) -> x) . get) nm
+      G.:*: gUnpackDSLFields @s @gId @gE es ((\(_ G.:*: y) -> y) . get) nm
+
+instance
+  (JanusStruct s, TensorScalar (CStruct s), TensorScalar a) =>
+  GStructUnpackDSL s (G.K1 i (Identity a)) (G.K1 i (Expr a))
+  where
+  gUnpackDSLFields es get fname =
+    G.K1 (structFieldE (runIdentity . G.unK1 . get) fname es)
+
+instance
+  ( JanusStruct s,
+    JanusStruct sub,
+    TensorScalar (CStruct s),
+    TensorScalar (CStruct sub),
+    G.Generic (sub Expr),
+    GStructUnpackDSL sub (G.Rep (sub Identity)) (G.Rep (sub Expr))
+  ) =>
+  GStructUnpackDSL s (G.K1 i (sub Identity)) (G.K1 i (sub Expr))
+  where
+  gUnpackDSLFields es get fname =
+    let subE = structFieldE (CStruct . G.unK1 . get) fname es :: Expr (CStruct sub)
+     in G.K1 (unpackStructE subE)
+
+-- | Lazily unpack @Expr (CStruct s)@ into a higher-kinded tensor record @s Expr@.
+-- Unused fields emit zero IR or C instructions.
+unpackStructE ::
+  forall s.
+  ( JanusStruct s,
+    TensorScalar (CStruct s),
+    G.Generic (s Expr),
+    GStructUnpackDSL s (G.Rep (s Identity)) (G.Rep (s Expr))
+  ) =>
+  Expr (CStruct s) ->
+  s Expr
+unpackStructE es = G.to (gUnpackDSLFields @s @(G.Rep (s Identity)) @(G.Rep (s Expr)) es G.from "")
+
+-- | Underlying 'TensorScalar' C\/CUDA storage type for any surface value\/monoid
+-- carrier @m@:
+--
+-- * @Expr a@ stores as @a@.
+-- * Higher-kinded 'JanusStruct' records @s Expr@ store as C-ABI @CStruct s@.
+-- * Any 'G.Generic' @newtype@ wrapper (e.g. 'Data.Monoid.Sum', 'Data.Monoid.Product',
+--   'MaxT', 'MinT', or user @newtype@s) unwraps zero-cost to its inner storage.
+-- * Any 'G.Generic' tuple or multi-field product record packs automatically
+--   into 'SIMDPair's (supporting hardware CUDA @__shfl_down_sync@\/@__shfl_up_sync@
+--   warp shuffles for 2-field scalar accumulators!).
+type family TensorStorage (m :: K.Type) :: K.Type where
+  TensorStorage (Expr a) = a
+  TensorStorage (s Expr) = CStruct s
+  TensorStorage m = GCarrierStorage (G.Rep m)
+
+type family GCarrierStorage (rep :: K.Type -> K.Type) :: K.Type where
+  GCarrierStorage (G.D1 c f) = GCarrierStorage f
+  GCarrierStorage (G.C1 c f) = GCarrierStorage f
+  GCarrierStorage (G.S1 c f) = GCarrierStorage f
+  GCarrierStorage (G.K1 i a) = TensorStorage a
+  GCarrierStorage (f G.:*: g) = SIMDPair (GCarrierStorage f) (GCarrierStorage g)
+
+-- | Isomorphic bridge between a Haskell value\/monoid carrier @m@ (such as
+-- @Sum (Expr Double)@, @FinanceState Expr@, @(Sum (Expr Double), MaxT (Expr Double))@,
+-- or any user 'G.Generic' @newtype@\/@data@) and @Expr (TensorStorage m)@.
+--
+-- Satisfied automatically for 'Expr', any 'JanusStruct' @s Expr@, standard
+-- @base@ wrappers, tuples, and any user 'G.Generic' @newtype@ or product @data@
+-- — users never need to write a 'TensorCarrier' instance manually!
+class (TensorScalar (TensorStorage m)) => TensorCarrier (m :: K.Type) where
+  toStorageExpr :: m -> Expr (TensorStorage m)
+  fromStorageExpr :: Expr (TensorStorage m) -> m
+
+class (TensorScalar (GCarrierStorage rep)) => GCarrier (rep :: K.Type -> K.Type) where
+  gToStorageExpr :: rep p -> Expr (GCarrierStorage rep)
+  gFromStorageExpr :: Expr (GCarrierStorage rep) -> rep p
+
+instance (GCarrier f) => GCarrier (G.D1 c f) where
+  gToStorageExpr (G.M1 x) = gToStorageExpr x
+  gFromStorageExpr e = G.M1 (gFromStorageExpr e)
+
+instance (GCarrier f) => GCarrier (G.C1 c f) where
+  gToStorageExpr (G.M1 x) = gToStorageExpr x
+  gFromStorageExpr e = G.M1 (gFromStorageExpr e)
+
+instance (GCarrier f) => GCarrier (G.S1 c f) where
+  gToStorageExpr (G.M1 x) = gToStorageExpr x
+  gFromStorageExpr e = G.M1 (gFromStorageExpr e)
+
+instance (TensorCarrier a) => GCarrier (G.K1 i a) where
+  gToStorageExpr (G.K1 x) = toStorageExpr x
+  gFromStorageExpr e = G.K1 (fromStorageExpr e)
+
+instance (GCarrier f, GCarrier g) => GCarrier (f G.:*: g) where
+  gToStorageExpr (fx G.:*: gx) = mkPairE (gToStorageExpr fx) (gToStorageExpr gx)
+  gFromStorageExpr ep = gFromStorageExpr (fstPairE ep) G.:*: gFromStorageExpr (sndPairE ep)
+
+instance {-# OVERLAPPING #-} (TensorScalar a) => TensorCarrier (Expr a) where
+  toStorageExpr = id
+  fromStorageExpr = id
+
+instance
+  {-# OVERLAPPING #-}
+  ( JanusStruct s,
+    TensorScalar (CStruct s),
+    G.Generic (s Expr),
+    GStructPackDSL (G.Rep (s Identity)) (G.Rep (s Expr)),
+    GStructUnpackDSL s (G.Rep (s Identity)) (G.Rep (s Expr))
+  ) =>
+  TensorCarrier (s Expr)
+  where
+  toStorageExpr = packStructE
+  fromStorageExpr = unpackStructE
+
+instance
+  {-# OVERLAPPABLE #-}
+  ( G.Generic m,
+    GCarrier (G.Rep m),
+    TensorStorage m ~ GCarrierStorage (G.Rep m),
+    TensorScalar (TensorStorage m)
+  ) =>
+  TensorCarrier m
+  where
+  toStorageExpr = gToStorageExpr . G.from
+  fromStorageExpr = G.to . gFromStorageExpr
+
+-- | Reify any standard Haskell 'Monoid' over a 'TensorCarrier' into a canonical
+-- first-order Merkle-hashed 'MonoidSpec'.
+reifyMonoid :: forall m. (Monoid m, TensorCarrier m) => MonoidSpec (TensorStorage m)
+reifyMonoid =
+  let vL = 0
+      vR = 1
+      emptyRaw = unExpr (toStorageExpr (mempty :: m)) 0
+      lhsVal = fromStorageExpr (ExprConst (mkScalarVar @(TensorStorage m) vL "mon_l")) :: m
+      rhsVal = fromStorageExpr (ExprConst (mkScalarVar @(TensorStorage m) vR "mon_r")) :: m
+      combRaw = unExpr (toStorageExpr (lhsVal <> rhsVal)) 2
+   in mkMonoidSpec emptyRaw vL vR combRaw

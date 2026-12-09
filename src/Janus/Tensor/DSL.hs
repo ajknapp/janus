@@ -12,6 +12,7 @@
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
+{-# LANGUAGE TypeFamilies #-}
 {-# LANGUAGE TypeOperators #-}
 {-# LANGUAGE UndecidableInstances #-}
 {-# LANGUAGE ViewPatterns #-}
@@ -33,6 +34,9 @@ module Janus.Tensor.DSL
     (.>),
     (.>=),
     select,
+    maxT,
+    minT,
+    logAddExpT,
     ifT,
     condT,
     letExpr,
@@ -104,7 +108,20 @@ module Janus.Tensor.DSL
     window1DTab,
     concatTab,
 
-    -- * Open-World Reductions (`TensorMonoid`)
+    -- * Monoid Carriers, Wrappers & Reductions (`Monoid`)
+    TensorStorage,
+    TensorCarrier (..),
+    CommutativeMonoid,
+    Sum (..),
+    Product (..),
+    MaxT (..),
+    MinT (..),
+    LogSumExp (..),
+    LogAddExp (..),
+    AllT (..),
+    AnyT (..),
+    XorT (..),
+    foldMapIx,
     reduceIx,
     sumIx,
     sumDims,
@@ -117,12 +134,14 @@ module Janus.Tensor.DSL
     anyIx,
     allIx,
 
-    -- * Open-World Commutative-Monoid Scatter (`TensorCommMonoid`)
+    -- * Commutative-Monoid Scatter (`CommutativeMonoid`)
+    scatter,
     scatterM,
     scatterAdd,
 
     -- * Sequential & Parallel Associative / Kogge-Stone Scans
     scanIx,
+    assocScan,
     assocScanIx,
     koggeStoneScan,
     koggeStoneAccum,
@@ -151,45 +170,33 @@ module Janus.Tensor.DSL
 where
 
 import Data.Complex (Complex)
-import Data.Functor.Identity (Identity (..))
 import Data.Functor.Rep (Representable (..))
 import Data.Int (Int64)
 import qualified Data.Kind as K
 import Data.Proxy (Proxy (..))
 import qualified Data.Text as Text
 import Data.Type.Equality ((:~:) (..))
-import qualified GHC.Generics as G
-import GHC.TypeLits (KnownSymbol, sameSymbol, symbolVal)
-import Janus.Constraints (ExpJanus, withJanusType)
-import Janus.Data.HKD
-  ( CStruct (..),
-    ExpStructVal (..),
-    GJanusStructBuild (..),
-    GStructPackTypes,
-    HStructFields (..),
-    JanusStruct,
-  )
-import Janus.SPMD.Types (ExpPair (..), SIMDPair)
+import GHC.TypeLits (KnownSymbol, sameSymbol)
 import Janus.Tensor.Algebra
-  ( AddOp,
-    AndOp,
-    LogSumExpOp,
-    MaxOp,
-    MinOp,
-    MulOp,
-    OrOp,
-    TensorCommMonoid,
-    TensorMonoid,
+  ( AllT (..),
+    AnyT (..),
+    CommutativeMonoid,
+    LogAddExp (..),
+    LogSumExp (..),
+    MaxT (..),
+    MinT (..),
+    Product (..),
+    Sum (..),
     TensorScalar (..),
-    someCommMonoid,
-    someMonoid,
+    XorT (..),
   )
 import Janus.Tensor.Compile.Layout (TensorLayout, layoutHintAttrKey)
-import Janus.Tensor.Custom (HExprs (..), KernelPrimSpec, OutIdx (..), ScalarPrimSpec)
-import qualified Janus.Tensor.Custom as Custom
+import Janus.Tensor.Custom (KernelPrimSpec, OutIdx (..), ScalarPrimSpec)
 import Janus.Tensor.IR
   ( Expr (..),
-    HExprArgs (..),
+    GStructPackDSL (..),
+    GStructUnpackDSL (..),
+    HExprsDSL (..),
     HNodeArgs (..),
     Ix,
     IxExpr (..),
@@ -199,16 +206,21 @@ import Janus.Tensor.IR
     ScalarUnOp (..),
     TNode (..),
     Tab (..),
+    TensorCarrier (..),
+    TensorStorage,
     TensorTab,
     buildExpr,
+    evalHExprsDSL,
+    evalHExprsDSLConst,
     fromNode,
+    fstPairE,
     ixExprDigest,
     ixExprShape,
+    logAddExpT,
     mapExpr1,
     mapExpr2,
     mapExpr3,
     materialize,
-    mkExprOpen,
     memoClosedNode,
     mkAnnotateExpr,
     mkAnnotateNode,
@@ -216,6 +228,7 @@ import Janus.Tensor.IR
     mkBinOp,
     mkCast,
     mkCmp,
+    mkExprOpen,
     mkIf,
     mkImagPart,
     mkIndex,
@@ -227,6 +240,7 @@ import Janus.Tensor.IR
     mkLit,
     mkMkComplex,
     mkOrd,
+    mkPairE,
     mkRealPart,
     mkReduce,
     mkReindex,
@@ -237,8 +251,12 @@ import Janus.Tensor.IR
     mkSelect,
     mkShapeSize,
     mkUnOp,
+    packStructE,
     rawNodeShape,
+    reifyMonoid,
+    sndPairE,
     unExpr,
+    unpackStructE,
   )
 import Janus.Tensor.Index
   ( Dim,
@@ -376,6 +394,14 @@ infix 4 .==, ./=, .<, .<=, .>, .>=
 
 select :: (TensorScalar a) => Expr Bool -> Expr a -> Expr a -> Expr a
 select = mapExpr3 mkSelect
+
+-- | Branch-free staged maximum @select (a .> b) a b@.
+maxT :: (TensorScalar a, Ord a) => Expr a -> Expr a -> Expr a
+maxT a b = select (a .> b) a b
+
+-- | Branch-free staged minimum @select (a .< b) a b@.
+minT :: (TensorScalar a, Ord a) => Expr a -> Expr a -> Expr a
+minT a b = select (a .< b) a b
 
 -- | Short-circuiting scalar conditional: evaluates the condition first and
 -- executes only the taken branch (safe for division-by-zero, @log(<=0)@,
@@ -690,42 +716,55 @@ concatTab ::
 concatTab tL tR = forIx $ \ix -> ixCase ix (tL !) (tR !)
 
 --------------------------------------------------------------------------------
--- 5. Open-World Reductions (`TensorMonoid`)
+-- 5. Monoid Reductions (`Monoid`)
 --------------------------------------------------------------------------------
 
-reduceIx ::
-  forall op i a.
-  (IxSet i, TensorMonoid op a) =>
-  Proxy op ->
-  (IxExpr i -> Expr a) ->
-  Expr a
-reduceIx _ bodyFn = mkExprOpen $ \lvl ->
-  let sh = six @i
-      body = unExpr (bodyFn (RIxVar lvl sh)) (lvl + 1)
-   in mkReduce (someMonoid @op @a) sh lvl body
+-- | Parallel reduction over index set @i@ into any standard Haskell 'Monoid'
+-- carrier @m@ (e.g. 'Sum', 'Product', 'MaxT', 'MinT', 'LogSumExp', tuples,
+-- custom @newtype@\/@data@ records, or 'Janus.Data.HKD.JanusStruct' records
+-- @s Expr@).
+foldMapIx ::
+  forall i m.
+  (IxSet i, Monoid m, TensorCarrier m) =>
+  (IxExpr i -> m) ->
+  m
+foldMapIx bodyFn =
+  fromStorageExpr $
+    mkExprOpen $ \lvl ->
+      let sh = six @i
+          body = unExpr (toStorageExpr (bodyFn (RIxVar lvl sh))) (lvl + 1)
+       in mkReduce (reifyMonoid @m) sh lvl body
 
-sumIx :: (IxSet i, TensorMonoid AddOp a) => (IxExpr i -> Expr a) -> Expr a
-sumIx = reduceIx (Proxy @AddOp)
+-- | Alias for 'foldMapIx'.
+reduceIx ::
+  forall i m.
+  (IxSet i, Monoid m, TensorCarrier m) =>
+  (IxExpr i -> m) ->
+  m
+reduceIx = foldMapIx
+
+sumIx :: (IxSet i, TensorScalar a, Num a, Show a) => (IxExpr i -> Expr a) -> Expr a
+sumIx f = getSum (foldMapIx (Sum . f))
 
 -- | N-dimensional sum accepting a @[Dim]@ type application directly,
--- e.g. @sumDims \@[Sta 5, Dyn "n"] $ \\(i :. j :. IxNil) -> ...@.
-sumDims :: forall ds a. (IxSet (DimsToIx ds), TensorMonoid AddOp a) => (Ix ds -> Expr a) -> Expr a
+-- e.g. @sumDims \@[Sta 5, Dyn "n"] $ \\(i :. j :. k :. IxNil) -> ...@.
+sumDims :: forall ds a. (IxSet (DimsToIx ds), TensorScalar a, Num a, Show a) => (Ix ds -> Expr a) -> Expr a
 sumDims = sumIx @(DimsToIx ds)
 
-prodIx :: (IxSet i, TensorMonoid MulOp a) => (IxExpr i -> Expr a) -> Expr a
-prodIx = reduceIx (Proxy @MulOp)
+prodIx :: (IxSet i, TensorScalar a, Num a, Show a) => (IxExpr i -> Expr a) -> Expr a
+prodIx f = getProduct (foldMapIx (Product . f))
 
-maxIx :: (IxSet i, TensorMonoid MaxOp a) => (IxExpr i -> Expr a) -> Expr a
-maxIx = reduceIx (Proxy @MaxOp)
+maxIx :: (IxSet i, TensorScalar a, Ord a, Show a) => (IxExpr i -> Expr a) -> Expr a
+maxIx f = getMaxT (foldMapIx (MaxT . f))
 
-minIx :: (IxSet i, TensorMonoid MinOp a) => (IxExpr i -> Expr a) -> Expr a
-minIx = reduceIx (Proxy @MinOp)
+minIx :: (IxSet i, TensorScalar a, Ord a, Show a) => (IxExpr i -> Expr a) -> Expr a
+minIx f = getMinT (foldMapIx (MinT . f))
 
 -- | Lowest-ordinal index @k in [0, |i|)@ attaining the minimum of @f@
 -- (returns @0@ if @|i| == 0@). Evaluates @f@ once per index on closed tables.
 argminIx ::
   forall i a.
-  (IxSet i, TensorScalar a, Ord a, TensorMonoid MinOp a) =>
+  (IxSet i, TensorScalar a, Ord a, Show a) =>
   (IxExpr i -> Expr a) ->
   Expr Int64
 argminIx f =
@@ -741,7 +780,7 @@ argminIx f =
 -- (returns @0@ if @|i| == 0@). Evaluates @f@ once per index on closed tables.
 argmaxIx ::
   forall i a.
-  (IxSet i, TensorScalar a, Ord a, TensorMonoid MaxOp a) =>
+  (IxSet i, TensorScalar a, Ord a, Show a) =>
   (IxExpr i -> Expr a) ->
   Expr Int64
 argmaxIx f =
@@ -753,43 +792,56 @@ argmaxIx f =
           (minIx @i (\ix -> select ((vals ! ix) .>= best) (ixOrd ix) (lit maxBound)))
           0
 
-logSumExpIx :: (IxSet i, TensorMonoid LogSumExpOp a) => (IxExpr i -> Expr a) -> Expr a
-logSumExpIx = reduceIx (Proxy @LogSumExpOp)
+logSumExpIx :: (IxSet i, TensorScalar a, Floating a, Ord a, Show a) => (IxExpr i -> Expr a) -> Expr a
+logSumExpIx f = getLogSumExp (foldMapIx (LogSumExp . f))
 
 anyIx :: (IxSet i) => (IxExpr i -> Expr Bool) -> Expr Bool
-anyIx = reduceIx (Proxy @OrOp)
+anyIx f = getAnyT (foldMapIx (AnyT . f))
 
 allIx :: (IxSet i) => (IxExpr i -> Expr Bool) -> Expr Bool
-allIx = reduceIx (Proxy @AndOp)
+allIx f = getAllT (foldMapIx (AllT . f))
 
 --------------------------------------------------------------------------------
--- 6. Open-World Commutative-Monoid Scatter (`TensorCommMonoid`)
+-- 6. Commutative-Monoid Scatter (`CommutativeMonoid`)
 --------------------------------------------------------------------------------
 
--- | Generalized parallel scatter parameterized by ANY open-world
--- 'TensorCommMonoid'.
-scatterM ::
-  forall op i j a.
-  (IxSet i, IxSet j, TensorCommMonoid op a) =>
-  Proxy op ->
+-- | Generalized parallel scatter parameterized by ANY Haskell
+-- 'CommutativeMonoid' (using native hardware @atomicAdd@\/@atomicMax@\/@atomicMin@
+-- when recognized from the IR, and generic lock-free 32\/64-bit @atomicCAS@ for
+-- arbitrary user commutative monoids).
+scatter ::
+  forall i j m.
+  (IxSet i, IxSet j, CommutativeMonoid m, TensorCarrier m) =>
   (IxExpr j -> IxExpr i) ->
-  (IxExpr j -> Expr a) ->
-  Tab i (Expr a)
-scatterM _ dstIxFn valFn = fromNode $ TNode $ \lvl ->
-  let si = six @i
-      sj = six @j
-      ixVar = RIxVar lvl sj
-      dstIx = dstIxFn ixVar
-      valE = unExpr (valFn ixVar) (lvl + 1)
-   in mkScatter (someCommMonoid @op @a) si sj lvl dstIx valE
+  (IxExpr j -> m) ->
+  Tab i m
+scatter dstIxFn valFn =
+  fmap fromStorageExpr $
+    fromNode $
+      TNode $ \lvl ->
+        let si = six @i
+            sj = six @j
+            ixVar = RIxVar lvl sj
+            dstIx = dstIxFn ixVar
+            valE = unExpr (toStorageExpr (valFn ixVar)) (lvl + 1)
+         in mkScatter (reifyMonoid @m) si sj lvl dstIx valE
+
+-- | Alias for 'scatter'.
+scatterM ::
+  forall i j m.
+  (IxSet i, IxSet j, CommutativeMonoid m, TensorCarrier m) =>
+  (IxExpr j -> IxExpr i) ->
+  (IxExpr j -> m) ->
+  Tab i m
+scatterM = scatter
 
 scatterAdd ::
   forall i j a.
-  (IxSet i, IxSet j, TensorCommMonoid AddOp a) =>
+  (IxSet i, IxSet j, TensorScalar a, Num a, Show a) =>
   (IxExpr j -> IxExpr i) ->
   (IxExpr j -> Expr a) ->
   Tab i (Expr a)
-scatterAdd = scatterM (Proxy @AddOp)
+scatterAdd dstIxFn valFn = fmap getSum (scatter dstIxFn (Sum . valFn))
 
 --------------------------------------------------------------------------------
 -- 7. Sequential & Parallel Associative Scans
@@ -813,42 +865,50 @@ scanIx initE xs stepFn = fromNode $ TNode $ \lvl ->
       stepBody = unExpr (stepFn cExpr xExpr) (lvl + 2)
    in mkScan sh (unExpr initE lvl) (unTNode (materialize xs) lvl) cVar xVar stepBody
 
--- | Work-efficient parallel associative inclusive prefix scan over any
--- open-world 'TensorMonoid' (parallel Kogge-Stone on GPU & Argobots CPU, with
--- selectable serial fallback via 'CompileConfig').
+-- | Work-efficient parallel associative inclusive prefix scan over any standard
+-- Haskell 'Monoid' (order-preserving for non-commutative monoids on both
+-- Argobots CPU and CUDA GPU, with selectable serial fallback via 'CompileConfig').
+assocScan ::
+  forall i m.
+  (IxSet i, Monoid m, TensorCarrier m) =>
+  Tab i m ->
+  Tab i m
+assocScan xs =
+  let rawIn = fmap toStorageExpr xs
+      rawOut = fromNode $ TNode $ \lvl ->
+        mkAssocScan (reifyMonoid @m) (six @i) (unTNode (materialize rawIn) lvl)
+   in fmap fromStorageExpr rawOut
+
+-- | Alias for 'assocScan'.
 assocScanIx ::
-  forall op i a.
-  (IxSet i, TensorMonoid op a) =>
-  Proxy op ->
-  Tab i (Expr a) ->
-  Tab i (Expr a)
-assocScanIx _ xs = fromNode $ TNode $ \lvl ->
-  mkAssocScan (someMonoid @op @a) (six @i) (unTNode (materialize xs) lvl)
+  forall i m.
+  (IxSet i, Monoid m, TensorCarrier m) =>
+  Tab i m ->
+  Tab i m
+assocScanIx = assocScan
 
--- | Parallel Kogge-Stone associative inclusive prefix scan over any open-world
--- 'TensorMonoid' (alias for 'assocScanIx', lowered via double-buffered parallel
--- Kogge-Stone on Argobots CPU and single-/multi-block Kogge-Stone on CUDA).
+-- | Parallel Kogge-Stone associative inclusive prefix scan over any standard
+-- Haskell 'Monoid' (alias for 'assocScan').
 koggeStoneScan ::
-  forall op i a.
-  (IxSet i, TensorMonoid op a) =>
-  Proxy op ->
-  Tab i (Expr a) ->
-  Tab i (Expr a)
-koggeStoneScan = assocScanIx
+  forall i m.
+  (IxSet i, Monoid m, TensorCarrier m) =>
+  Tab i m ->
+  Tab i m
+koggeStoneScan = assocScan
 
--- | Parallel Kogge-Stone monoid accumulation: runs 'koggeStoneScan' over @op@
--- and returns the final accumulated scalar element.
+-- | Parallel Kogge-Stone monoid accumulation: runs 'koggeStoneScan' and returns
+-- the terminal accumulated monoid value (or 'mempty' when @|i| == 0@).
 koggeStoneAccum ::
-  forall op i a.
-  (IxSet i, TensorMonoid op a) =>
-  Proxy op ->
-  Tab i (Expr a) ->
-  Expr a
-koggeStoneAccum p xs =
-  let scanned = koggeStoneScan p xs
+  forall i m.
+  (IxSet i, Monoid m, TensorCarrier m) =>
+  Tab i m ->
+  m
+koggeStoneAccum xs =
+  let scanned = fmap toStorageExpr (koggeStoneScan xs)
       n = ixSizeExpr (six @i)
       lastIx = IxOrd @i (select (n .> 0) (n - 1) 0)
-   in scanned ! lastIx
+      emptyE = toStorageExpr (mempty :: m)
+   in fromStorageExpr (select (n .> 0) (scanned ! lastIx) emptyE)
 
 -- | Purely polymorphic @ceil(log2 n)@-stage Kogge-Stone parallel prefix
 -- network over ANY associative binary operator @combine@ on a statically-sized
@@ -884,7 +944,7 @@ koggeStoneScanPoly share combine sel xs0 =
 
 -- | Parallel @O(log n)@-depth Kogge-Stone affine recurrence scan computing
 -- @h[t] = a[t] * h[t-1] + b[t]@ with @h[-1] = 0@ (the non-commutative
--- 'AffineOp' monoid for linear RNNs / SSMs / Mamba).
+-- non-commutative affine monoid for linear RNNs / SSMs / Mamba).
 koggeStoneAffineScan ::
   forall i a.
   (IxSet i, TensorScalar a, Num a, Show a) =>
@@ -916,19 +976,6 @@ koggeStoneAffineScan as0 bs0 =
 -- 8. Open-World Backdoor Primitives & Metadata Annotations
 --------------------------------------------------------------------------------
 
-data HExprsDSL (ts :: [K.Type]) where
-  HDNil :: HExprsDSL '[]
-  HDCons :: (TensorScalar a) => !(Expr a) -> !(HExprsDSL ts) -> HExprsDSL (a ': ts)
-
-evalHExprsDSL :: Int -> HExprsDSL ts -> HExprArgs ts
-evalHExprsDSL _ HDNil = HANil
-evalHExprsDSL l (HDCons e rest) = HACons (unExpr e l) (evalHExprsDSL l rest)
-
-evalHExprsDSLConst :: HExprsDSL ts -> Maybe (HExprArgs ts)
-evalHExprsDSLConst HDNil = Just HANil
-evalHExprsDSLConst (HDCons (ExprConst r) rest) = HACons r <$> evalHExprsDSLConst rest
-evalHExprsDSLConst (HDCons (ExprOpen _) _) = Nothing
-
 data HNodesDSL (specs :: [(IxKind, K.Type)]) where
   HTNil :: HNodesDSL '[]
   HTCons :: (TensorScalar a) => !(Tab sh (Expr a)) -> !(HNodesDSL rest) -> HNodesDSL ('(sh, a) ': rest)
@@ -946,201 +993,6 @@ callScalarPrim spec args =
   case evalHExprsDSLConst args of
     Just rArgs -> ExprConst (mkScalarPrim spec rArgs)
     Nothing -> mkExprOpen (\l -> mkScalarPrim spec (evalHExprsDSL l args))
-
--- | Pack two scalar expressions into a fused 'SIMDPair' tensor element.
-mkPairE ::
-  forall a b.
-  (TensorScalar a, TensorScalar b) =>
-  Expr a ->
-  Expr b ->
-  Expr (SIMDPair a b)
-mkPairE ea eb =
-  callScalarPrim
-    (Custom.mkScalarPrim "pair_mk" lowerPairMk)
-    (HDCons ea (HDCons eb HDNil))
-  where
-    lowerPairMk :: forall e. (ExpJanus e, ExpPair e) => HExprs e '[a, b] -> e (SIMDPair a b)
-    lowerPairMk (HECons a (HECons b HENil)) = withJanusType @a @e (withJanusType @b @e (mkPair a b))
-
--- | Project the first component from a 'SIMDPair' tensor element.
-fstPairE ::
-  forall a b.
-  (TensorScalar a, TensorScalar b) =>
-  Expr (SIMDPair a b) ->
-  Expr a
-fstPairE ep =
-  callScalarPrim
-    (Custom.mkScalarPrim "pair_fst" lowerPairFst)
-    (HDCons ep HDNil)
-  where
-    lowerPairFst :: forall e. (ExpJanus e, ExpPair e) => HExprs e '[SIMDPair a b] -> e a
-    lowerPairFst (HECons p HENil) = withJanusType @a @e (withJanusType @b @e (fstPair p))
-
--- | Project the second component from a 'SIMDPair' tensor element.
-sndPairE ::
-  forall a b.
-  (TensorScalar a, TensorScalar b) =>
-  Expr (SIMDPair a b) ->
-  Expr b
-sndPairE ep =
-  callScalarPrim
-    (Custom.mkScalarPrim "pair_snd" lowerPairSnd)
-    (HDCons ep HDNil)
-  where
-    lowerPairSnd :: forall e. (ExpJanus e, ExpPair e) => HExprs e '[SIMDPair a b] -> e b
-    lowerPairSnd (HECons p HENil) = withJanusType @a @e (withJanusType @b @e (sndPair p))
-
-hExprsToStructFields :: [String] -> HExprs e ts -> HStructFields e ts
-hExprsToStructFields _ HENil = HSFNil
-hExprsToStructFields (nm : nms) (HECons x rest) = HSFCons nm x (hExprsToStructFields nms rest)
-hExprsToStructFields [] (HECons _ _) = error "Janus.Tensor.DSL.hExprsToStructFields: missing field name"
-
--- | Generic packer collecting an HKD record @s Expr@ into a single
--- 'ScalarPrimSpec' call constructing @Expr (CStruct s)@.
-class (GJanusStructBuild repId) => GStructPackDSL (repId :: K.Type -> K.Type) (repE :: K.Type -> K.Type) where
-  gPackDSLFields ::
-    String ->
-    repE p ->
-    ([String], HExprsDSL rest) ->
-    ([String], HExprsDSL (GStructPackTypes repId rest))
-
-instance (GStructPackDSL fId fE) => GStructPackDSL (G.D1 c fId) (G.D1 c fE) where
-  gPackDSLFields nm (G.M1 x) = gPackDSLFields @fId @fE nm x
-
-instance (GStructPackDSL fId fE) => GStructPackDSL (G.C1 c fId) (G.C1 c fE) where
-  gPackDSLFields nm (G.M1 x) = gPackDSLFields @fId @fE nm x
-
-instance
-  (KnownSymbol name, GStructPackDSL fId fE) =>
-  GStructPackDSL (G.S1 ('G.MetaSel ('Just name) u s l) fId) (G.S1 ('G.MetaSel ('Just name) u s l) fE)
-  where
-  gPackDSLFields _ (G.M1 x) = gPackDSLFields @fId @fE (symbolVal (Proxy @name)) x
-
-instance
-  (GStructPackDSL fId fE, GStructPackDSL gId gE) =>
-  GStructPackDSL (fId G.:*: gId) (fE G.:*: gE)
-  where
-  gPackDSLFields nm (fx G.:*: gx) acc =
-    gPackDSLFields @fId @fE nm fx (gPackDSLFields @gId @gE nm gx acc)
-
-instance (TensorScalar a) => GStructPackDSL (G.K1 i (Identity a)) (G.K1 i (Expr a)) where
-  gPackDSLFields fname (G.K1 x) (nms, rest) = (fname : nms, HDCons x rest)
-
-instance
-  ( JanusStruct sub,
-    TensorScalar (CStruct sub),
-    G.Generic (sub Expr),
-    GStructPackDSL (G.Rep (sub Identity)) (G.Rep (sub Expr))
-  ) =>
-  GStructPackDSL (G.K1 i (sub Identity)) (G.K1 i (sub Expr))
-  where
-  gPackDSLFields fname (G.K1 subVal) (nms, rest) = (fname : nms, HDCons (packStructE subVal) rest)
-
--- | Pack a higher-kinded tensor record @s Expr@ into a single by-value
--- @Expr (CStruct s)@ (fuses directly inside @forIx@ / @ClusterAssocScan@!).
-packStructE ::
-  forall s.
-  ( JanusStruct s,
-    TensorScalar (CStruct s),
-    G.Generic (s Expr),
-    GStructPackDSL (G.Rep (s Identity)) (G.Rep (s Expr))
-  ) =>
-  s Expr ->
-  Expr (CStruct s)
-packStructE val =
-  let (fnames, hArgs) = gPackDSLFields @(G.Rep (s Identity)) @(G.Rep (s Expr)) "" (G.from val) ([], HDNil)
-      build :: HStructFields Identity (GStructPackTypes (G.Rep (s Identity)) '[]) -> s Identity
-      build fs = G.to (fst (gBuildStructId @(G.Rep (s Identity)) @'[] fs))
-      lowerPack ::
-        forall e.
-        (ExpJanus e, ExpPair e) =>
-        HExprs e (GStructPackTypes (G.Rep (s Identity)) '[]) ->
-        e (CStruct s)
-      lowerPack hs = withJanusType @(CStruct s) @e (mkStructVal build (hExprsToStructFields fnames hs))
-   in callScalarPrim
-        (Custom.mkScalarPrim ("struct_pack:" <> scalarName (Proxy @(CStruct s))) lowerPack)
-        hArgs
-
-structFieldE ::
-  forall s a.
-  (JanusStruct s, TensorScalar (CStruct s), TensorScalar a) =>
-  (s Identity -> a) ->
-  String ->
-  Expr (CStruct s) ->
-  Expr a
-structFieldE getter fname es =
-  callScalarPrim
-    (Custom.mkScalarPrim ("struct_field:" <> scalarName (Proxy @(CStruct s)) <> "." <> Text.pack fname) lowerField)
-    (HDCons es HDNil)
-  where
-    lowerField :: forall e. (ExpJanus e, ExpPair e) => HExprs e '[CStruct s] -> e a
-    lowerField (HECons sVal HENil) =
-      withJanusType @(CStruct s) @e $
-        withJanusType @a @e $
-          structFieldVal sVal getter fname
-
--- | Generic unpacker lazily projecting @Expr (CStruct s)@ into @s Expr@.
-class GStructUnpackDSL (s :: (K.Type -> K.Type) -> K.Type) (repId :: K.Type -> K.Type) (repE :: K.Type -> K.Type) where
-  gUnpackDSLFields ::
-    Expr (CStruct s) ->
-    (s Identity -> repId ()) ->
-    String ->
-    repE ()
-
-instance (GStructUnpackDSL s fId fE) => GStructUnpackDSL s (G.D1 c fId) (G.D1 c fE) where
-  gUnpackDSLFields es get nm = G.M1 (gUnpackDSLFields @s @fId @fE es (G.unM1 . get) nm)
-
-instance (GStructUnpackDSL s fId fE) => GStructUnpackDSL s (G.C1 c fId) (G.C1 c fE) where
-  gUnpackDSLFields es get nm = G.M1 (gUnpackDSLFields @s @fId @fE es (G.unM1 . get) nm)
-
-instance
-  (KnownSymbol name, GStructUnpackDSL s fId fE) =>
-  GStructUnpackDSL s (G.S1 ('G.MetaSel ('Just name) u ss l) fId) (G.S1 ('G.MetaSel ('Just name) u ss l) fE)
-  where
-  gUnpackDSLFields es get _ =
-    G.M1 (gUnpackDSLFields @s @fId @fE es (G.unM1 . get) (symbolVal (Proxy @name)))
-
-instance
-  (GStructUnpackDSL s fId fE, GStructUnpackDSL s gId gE) =>
-  GStructUnpackDSL s (fId G.:*: gId) (fE G.:*: gE)
-  where
-  gUnpackDSLFields es get nm =
-    gUnpackDSLFields @s @fId @fE es ((\(x G.:*: _) -> x) . get) nm
-      G.:*: gUnpackDSLFields @s @gId @gE es ((\(_ G.:*: y) -> y) . get) nm
-
-instance
-  (JanusStruct s, TensorScalar (CStruct s), TensorScalar a) =>
-  GStructUnpackDSL s (G.K1 i (Identity a)) (G.K1 i (Expr a))
-  where
-  gUnpackDSLFields es get fname =
-    G.K1 (structFieldE (runIdentity . G.unK1 . get) fname es)
-
-instance
-  ( JanusStruct s,
-    JanusStruct sub,
-    TensorScalar (CStruct s),
-    TensorScalar (CStruct sub),
-    G.Generic (sub Expr),
-    GStructUnpackDSL sub (G.Rep (sub Identity)) (G.Rep (sub Expr))
-  ) =>
-  GStructUnpackDSL s (G.K1 i (sub Identity)) (G.K1 i (sub Expr))
-  where
-  gUnpackDSLFields es get fname =
-    let subE = structFieldE (CStruct . G.unK1 . get) fname es :: Expr (CStruct sub)
-     in G.K1 (unpackStructE subE)
-
--- | Lazily unpack @Expr (CStruct s)@ into a higher-kinded tensor record @s Expr@.
--- Unused fields emit zero IR or C instructions.
-unpackStructE ::
-  forall s.
-  ( JanusStruct s,
-    TensorScalar (CStruct s),
-    G.Generic (s Expr),
-    GStructUnpackDSL s (G.Rep (s Identity)) (G.Rep (s Expr))
-  ) =>
-  Expr (CStruct s) ->
-  s Expr
-unpackStructE es = G.to (gUnpackDSLFields @s @(G.Rep (s Identity)) @(G.Rep (s Expr)) es G.from "")
 
 -- | Invoke a single-output 'KernelPrimSpec'.
 callKernelPrim ::

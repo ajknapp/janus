@@ -49,7 +49,6 @@ where
 import Control.Monad (when)
 import Data.Int (Int64)
 import Data.Maybe (fromMaybe)
-import Data.Proxy (Proxy (..))
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
 import Janus.Examples.Common.CLI
@@ -60,19 +59,18 @@ import Janus.Examples.Common.CLI
   )
 import Janus.Examples.Common.Image (writePNGViridis)
 import Janus.Examples.Common.Plot (writeStringCSV)
+import Janus.Expression.Cond (ExpCond (..))
+import Janus.Expression.Ord (ExpOrd (..))
 import Janus.Tensor
   ( BooleanSR,
     Expr,
     IxDyn,
     IxKind (..),
-    MaxOp,
-    MinOp,
     StandardSR,
     Tab,
     TensorSemiring (..),
     TropicalMinSR,
     bindDim,
-    commMonoidCombineVal,
     contract2,
     contract3,
     emptyDimEnv,
@@ -91,10 +89,11 @@ import Text.Printf (printf)
 data WidestPathSR
 
 instance TensorSemiring WidestPathSR Double where
-  type SemiringAdd WidestPathSR = MaxOp
   semiringTag _ _ = "WidestPathSR:f64"
+  semiringZero _ _ = negate (1 / 0)
+  semiringAdd _ a b = ifThenElse (a `gt` b) a b
   semiringOne _ _ = 1 / 0
-  semiringMul _ = commMonoidCombineVal (Proxy @MinOp)
+  semiringMul _ a b = ifThenElse (a `lt` b) a b
 
 type DynMat a = Tab (IxProd (IxDyn "V") (IxDyn "V")) a
 

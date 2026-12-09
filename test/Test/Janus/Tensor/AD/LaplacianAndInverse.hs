@@ -13,11 +13,9 @@ module Test.Janus.Tensor.AD.LaplacianAndInverse
 where
 
 import Control.Lens ((&), (.~))
-import Data.Proxy (Proxy (..))
 import qualified Data.Vector.Storable as VS
 import Janus.Backend.C.Build (CBuildConfig, cBuildConfigCacheDir, defaultCBuildConfig)
 import Janus.Tensor.AD
-import Janus.Tensor.Algebra (AddOp)
 import Janus.Tensor.Compile
   ( runTensorC,
     runTensorCUDADejaFu,
@@ -111,7 +109,7 @@ checkForwardLaplacian = do
       mlpAndOps :: Tab (IxFin 4) (Expr Double) -> Expr Double
       mlpAndOps x =
         let h1 = forIx @(IxFin 4) (\i -> tanh (sumIx @(IxFin 4) (\j -> (w1Tab ! IxPair i j) * (x ! j))))
-            ks = koggeStoneScan (Proxy @AddOp) h1
+            ks = fmap getSum (koggeStoneScan (fmap Sum h1))
             h2 = forIx @(IxFin 4) (\i -> sin (ks ! i) + 0.3 * (h1 ! i) * (h1 ! i))
          in sumIx @(IxFin 4) (\i -> (w2Tab ! i) * (h2 ! i)) + logSumExpIx @(IxFin 4) (\i -> h1 ! i)
 
@@ -274,11 +272,11 @@ checkInverseJVPAndVJP = do
       vVec = VS.fromList [1.2, -0.7, 0.4, 0.9 :: Double]
       vTab = fromListTab @(IxFin 4) vVec
 
-      -- Case 1: Zero-swell block-invertible map: pointwise + koggeStoneScan AddOp
+      -- Case 1: Zero-swell block-invertible map: pointwise + koggeStoneScan Sum
       blockMap :: Tab (IxFin 4) (Expr Double) -> Tab (IxFin 4) (Expr Double)
       blockMap x =
         let shifted = forIx @(IxFin 4) (\i -> exp ((x ! i) * 0.5) + 2.0 * (x ! i))
-         in koggeStoneScan (Proxy @AddOp) shifted
+         in fmap getSum (koggeStoneScan (fmap Sum shifted))
 
   invV <- runTensorIO cfg emptyDimEnv (\t -> inverseJVP blockMap t vTab) xVec
   jOfInvV <- runTensorIO cfg emptyDimEnv (\t -> snd (jvp blockMap t (fromListTab invV))) xVec

@@ -117,7 +117,7 @@ initSpherePoint seed =
 
 -- | Rayleigh quotient @f(x) = x^T A x@.
 rayleighQuotient ::
-  (IxSet i, TensorScalar a, TensorMonoid AddOp a, Num a, Show a) =>
+  (IxSet i, TensorScalar a, Num a, Show a) =>
   Tab (IxProd i i) (Expr a) ->
   Tab i (Expr a) ->
   Expr a
@@ -125,7 +125,7 @@ rayleighQuotient aMat x = dot x (matvec aMat x)
 
 -- | Tangent-space projection @grad_R f(x) = g - (g . x) x@.
 riemannianGradSphere ::
-  (IxSet i, TensorScalar a, TensorMonoid AddOp a, Num a, Show a) =>
+  (IxSet i, TensorScalar a, Num a, Show a) =>
   Tab i (Expr a) ->
   Tab i (Expr a) ->
   Tab i (Expr a)

@@ -31,7 +31,6 @@ where
 
 import Data.Int (Int64)
 import Data.Maybe (fromMaybe)
-import Data.Proxy (Proxy (..))
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
 import Janus.Examples.Common.CLI
@@ -122,7 +121,7 @@ pfEstimateMeanTensor = dot
 pfWeightSumTensor :: Tab (IxDyn "Np") (Expr Double) -> Expr Double
 pfWeightSumTensor weights = sumIx @(IxDyn "Np") (weights !)
 
--- | Purely functional parallel systematic resampling via 'assocScanIx' ('AddOp')
+-- | Purely functional parallel systematic resampling via 'assocScan' ('Sum')
 -- prefix-sum CDF and 'sumIx' inverse-CDF rank counting.
 pfResampleTensor ::
   Expr Word64 ->
@@ -134,7 +133,7 @@ pfResampleTensor ::
   Tab (IxDyn "Np") (Expr Double)
 pfResampleTensor seed stepIdx nParticlesI invNpD weights xPred =
   let kResamp = randSplitKey (randSplitKey seed (lit 0x30)) (castT stepIdx)
-      cdf = assocScanIx (Proxy @AddOp) weights
+      cdf = fmap getSum (assocScan (fmap Sum weights))
       u0 = randUniform01 kResamp (lit 0) * invNpD
    in forIx @(IxDyn "Np") $ \i ->
         let u = u0 + castT (ixOrd i) * invNpD

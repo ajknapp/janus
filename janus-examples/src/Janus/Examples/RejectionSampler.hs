@@ -7,7 +7,7 @@
 --
 -- Evaluates the exact Binomial PMF in log-space via 'lgammaT', draws @N@
 -- independent samples via 'forIx' + bounded accept-reject 'whileST', and
--- tallies histogram counts in parallel using 'runAccum' (@AddOp@).
+-- tallies histogram counts in parallel using 'runAccumAdd'.
 module Janus.Examples.RejectionSampler
   ( RejectionConfig (..),
     defaultRejectionConfig,
@@ -27,7 +27,6 @@ where
 import Control.Monad (when)
 import Data.Int (Int64)
 import Data.Maybe (fromMaybe)
-import Data.Proxy (Proxy (..))
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
 import Janus.Examples.Common.CLI
@@ -39,12 +38,12 @@ import Janus.Examples.Common.CLI
 import Janus.Examples.Common.Plot (writeLineSVG, writeStringCSV)
 import Janus.Examples.Common.Tensor (maxE)
 import Janus.Tensor
-  ( AddOp,
-    Dim (..),
+  ( Dim (..),
     Expr,
     IxDyn,
     IxExpr (IxConst, IxOrd, IxPair, IxUnit),
     ScalarTab,
+    Sum (..),
     Tab,
     TensorTab,
     VectorTab,
@@ -64,7 +63,7 @@ import Janus.Tensor
     randIndex,
     randSplitKey,
     randUniform01,
-    runAccum,
+    runAccumAdd,
     select,
     shapeSize,
     sumIx,
@@ -137,12 +136,12 @@ binomialSamples seed nF p =
               step
               (\(res, _, _) -> res)
 
--- | Parallel histogram accumulation over bins @0..n@ via 'runAccum' (@AddOp@).
+-- | Parallel histogram accumulation over bins @0..n@ via 'runAccumAdd'.
 binomialHistogram :: Tab (IxDyn "N") (Expr Int64) -> Tab (IxDyn "K") (Expr Double)
 binomialHistogram samples =
-  runAccum (Proxy @AddOp) $ \acc ->
+  runAccumAdd $ \acc ->
     parForAccum @(IxDyn "N") $ \i ->
-      accumWrite acc (IxOrd (samples ! i)) 1.0
+      accumWrite acc (IxOrd (samples ! i)) (Sum 1.0)
 
 -- | Sample @(mean, variance)@ from drawn integer samples via 'sumIx'.
 binomialSampleStats :: Expr Double -> Tab (IxDyn "N") (Expr Int64) -> VectorTab 2 (Expr Double)

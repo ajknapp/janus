@@ -14,7 +14,6 @@ import Control.Lens ((&), (.~))
 import Control.Monad (forM_)
 import Data.Functor.Identity (Identity (..))
 import Data.Int (Int64)
-import Data.Proxy (Proxy (..))
 import Data.Type.Equality ((:~:) (..))
 import qualified Data.Vector as V
 import qualified Data.Vector.Storable as VS
@@ -22,7 +21,6 @@ import Hedgehog
 import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Range
 import Janus.Backend.C.Build (cBuildConfigCacheDir, defaultCBuildConfig)
-import Janus.Tensor.Algebra (AddOp)
 import Janus.Tensor.Compile (buildTensorFn, runTensorC, runTensorCUDAIO, runTensorIO)
 import Janus.Tensor.Compile.Fuse (defaultFuseConfig, fuseNode)
 import Janus.Tensor.Compile.ILP (OptBackend (..), defaultCPUILPConfig)
@@ -417,9 +415,9 @@ checkStAndAccumIR = do
           writeMTab buf i s
         freezeMTab buf
       accFn :: Tab (IxFin 4) (Expr Double) -> Tab (IxFin 4) (Expr Double)
-      accFn x = runAccum (Proxy @AddOp) $ \ref ->
+      accFn x = runAccumAdd $ \ref ->
         parForAccum @(IxFin 4) $ \i ->
-          accumWrite ref i (x ! i)
+          accumWrite ref i (Sum (x ! i))
   case buildTensorFn stFn of
     NRunST _ _ prog -> assertEqual "TensorST emitted expected top-level stmts" 3 (length (stStmts prog))
     _ -> assertFailure "Expected NRunST node"

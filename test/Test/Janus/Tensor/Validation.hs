@@ -21,7 +21,7 @@
 --    HMM log-space marginalization via 'LogSR', and Viterbi MAP decoding via
 --    'TropicalMaxSR'.
 -- 3. Modern neural network expressiveness: index-based Conv1D via 'window1DTab',
---    causal scaled dot-product self-attention with online 'LogSumExpOp',
+--    causal scaled dot-product self-attention with online 'LogSumExp',
 --    non-commutative parallel 'assocScanIx' recurrence, and sparse embedding
 --    gradient accumulation via 'scatterAdd'.
 -- 4. AD-agnostic differential closure: downstream external-AD-style IR
@@ -34,13 +34,9 @@ where
 
 import Control.Lens ((&), (.~))
 import Data.Functor.Identity (Identity)
-import Data.Proxy (Proxy (..))
 import qualified Data.Vector.Storable as VS
 import GHC.Generics (Generic)
 import Janus.Backend.C.Build (CBuildConfig, cBuildConfigCacheDir, defaultCBuildConfig)
-import Janus.Constraints (ExpJanus)
-import Janus.Expression.Cond (ExpCond (..))
-import Janus.Expression.Ord (ExpOrd (..))
 import Janus.Tensor
 import System.Environment (lookupEnv)
 import Test.Tasty
@@ -71,7 +67,7 @@ test_tensor_validation =
       testCase "Bayesian expressiveness: Gamma/Gaussian log-density, HMC leapfrog, LogSR HMM & TropicalMaxSR Viterbi" checkBayesianExpressiveness,
       testCase "Neural network expressiveness: causal self-attention, non-commutative AssocScan & sparse scatter" checkNNExpressiveness,
       testCase "Differential closure: external-AD IR inspection, PrimAttrMap metadata, & joint primal+adjoint planning" checkDifferentialClosure,
-      testCase "HKD CStruct TensorMonoid: nested higher-kinded record AssocScan across IO, C classic, C ILP, CUDAIO & CUDADejaFu" checkHKDStructMonoidScan
+      testCase "HKD Monoid: nested higher-kinded record AssocScan across IO, C classic, C ILP, CUDAIO & CUDADejaFu" checkHKDStructMonoidScan
     ]
 
 --------------------------------------------------------------------------------
@@ -217,25 +213,20 @@ checkBayesianExpressiveness = do
 -- 3. Modern Neural Network Expressiveness Validation
 --------------------------------------------------------------------------------
 
--- | Non-commutative monoid over Double (demonstrating that AssocScan preserves
--- strict left-to-right ordering on BOTH CPU and CUDA GPU!):
---   @(a1, b1) <> (a2, b2)@ for 1D discounted EMA @x_t = 0.5 * x_{t-1} + u_t@
---   Using @SIMDPair Double Double@ where @(a, b)@ maps @h -> a*h + b@:
---   @(a2, b2) ∘ (a1, b1) = (a2*a1, a2*b1 + b2)@ — strictly NON-COMMUTATIVE!
-data DiscountedEMAOp
+-- | Non-commutative standard Haskell 'Monoid' over 2-field 'Generic' record
+-- (automatically stored in @SIMDPair Double Double@ with CUDA 32-lane warp
+-- shuffles, demonstrating strict left-to-right ordering on CPU & CUDA!):
+--   @(a1, b1) <> (a2, b2) = (a2*a1, a2*b1 + b2)@ for 1D discounted EMA
+--   @x_t = 0.5 * x_{t-1} + u_t@ — strictly NON-COMMUTATIVE!
+data DiscountedEMA = DiscountedEMA !(Expr Double) !(Expr Double)
+  deriving stock (Generic)
 
-instance TensorMonoid DiscountedEMAOp Double where
-  type MonoidAcc DiscountedEMAOp Double = SIMDPair Double Double
-  monoidTag _ _ = "DiscountedEMA:f64"
-  monoidEmpty _ _ = mkPair 1.0 0.0
-  monoidInject _ u = mkPair 0.5 u
-  monoidCombine _ lhs rhs =
-    let a1 = fstPair lhs
-        b1 = sndPair lhs
-        a2 = fstPair rhs
-        b2 = sndPair rhs
-     in mkPair (a2 * a1) (a2 * b1 + b2)
-  monoidFinalize _ p = sndPair p
+instance Semigroup DiscountedEMA where
+  DiscountedEMA a1 b1 <> DiscountedEMA a2 b2 =
+    DiscountedEMA (a2 * a1) (a2 * b1 + b2)
+
+instance Monoid DiscountedEMA where
+  mempty = DiscountedEMA 1.0 0.0
 
 checkNNExpressiveness :: Assertion
 checkNNExpressiveness = do
@@ -281,7 +272,7 @@ checkNNExpressiveness = do
       seqRec :: Tab (IxFin 6) (Expr Double) -> Tab (IxFin 6) (Expr Double)
       seqRec us = scanIx (0.0 :: Expr Double) us (\h u -> 0.5 * h + u)
       parRec :: Tab (IxFin 6) (Expr Double) -> Tab (IxFin 6) (Expr Double)
-      parRec = assocScanIx (Proxy @DiscountedEMAOp)
+      parRec = fmap (\(DiscountedEMA _ b) -> b) . assocScan . fmap (DiscountedEMA 0.5)
   sIO <- runTensorIO parCfg emptyDimEnv seqRec uVec
   pIO <- runTensorIO parCfg emptyDimEnv parRec uVec
   pC <- runTensorC bCfg parCfg emptyDimEnv parRec uVec
@@ -337,7 +328,7 @@ checkDifferentialClosure = do
   assertVecApprox "Adjoint dW CUDA vs IO" 1e-11 vIO vCU
 
 --------------------------------------------------------------------------------
--- 5. Nested Higher-Kinded CStruct TensorMonoid Validation
+-- 5. Nested Higher-Kinded CStruct Standard Monoid Validation
 --------------------------------------------------------------------------------
 
 data InnerPair f = InnerPair
@@ -365,31 +356,24 @@ deriving stock instance Show (OuterStats Identity)
 
 instance JanusStruct OuterStats
 
-data HKDStatsOp
+instance Semigroup (OuterStats Expr) where
+  l <> r =
+    let li = osInner l
+        ri = osInner r
+        mx = select (ipMax li .> ipMax ri) (ipMax li) (ipMax ri)
+     in OuterStats
+          { osInner = InnerPair {ipSum = ipSum li + ipSum ri, ipMax = mx},
+            osAffA = osAffA r * osAffA l,
+            osAffB = osAffA r * osAffB l + osAffB r
+          }
 
-emptyOuterStats :: (ExpJanus e) => OuterStats e
-emptyOuterStats =
-  OuterStats
-    { osInner = InnerPair {ipSum = 0.0, ipMax = negate (1.0 / 0.0)},
-      osAffA = 1.0,
-      osAffB = 0.0
-    }
-
-combineOuterStats :: (ExpJanus e) => OuterStats e -> OuterStats e -> OuterStats e
-combineOuterStats l r =
-  let li = osInner l
-      ri = osInner r
-      mx = ifThenElse (ipMax li `gt` ipMax ri) (ipMax li) (ipMax ri)
-   in OuterStats
-        { osInner = InnerPair {ipSum = ipSum li + ipSum ri, ipMax = mx},
-          osAffA = osAffA r * osAffA l,
-          osAffB = osAffA r * osAffB l + osAffB r
-        }
-
-instance TensorMonoid HKDStatsOp (CStruct OuterStats) where
-  monoidTag _ _ = "HKDStatsNested:f64x4"
-  monoidEmpty _ _ = packStruct emptyOuterStats
-  monoidCombine _ = combineStruct combineOuterStats
+instance Monoid (OuterStats Expr) where
+  mempty =
+    OuterStats
+      { osInner = InnerPair {ipSum = 0.0, ipMax = lit (-1.0 / 0.0)},
+        osAffA = 1.0,
+        osAffB = 0.0
+      }
 
 checkHKDStructMonoidScan :: Assertion
 checkHKDStructMonoidScan = do
@@ -400,18 +384,17 @@ checkHKDStructMonoidScan = do
       xsVec = VS.fromList [1.5, -0.5, 3.0, 2.0, -2.5, 4.0, 0.25, 1.0 :: Double]
       scanFn :: Tab (IxFin 8) (Expr Double) -> Tab (IxProd (IxFin 3) (IxFin 8)) (Expr Double)
       scanFn xs =
-        let pkts :: Tab (IxFin 8) (Expr (CStruct OuterStats))
+        let pkts :: Tab (IxFin 8) (OuterStats Expr)
             pkts = forIx @(IxFin 8) $ \i ->
               let x = xs ! i
-               in packStructE
-                    OuterStats
-                      { osInner = InnerPair {ipSum = x, ipMax = x},
-                        osAffA = 0.5,
-                        osAffB = x
-                      }
-            scanned = koggeStoneScan (Proxy @HKDStatsOp) pkts
+               in OuterStats
+                    { osInner = InnerPair {ipSum = x, ipMax = x},
+                      osAffA = 0.5,
+                      osAffB = x
+                    }
+            scanned = koggeStoneScan pkts
          in forIx @(IxProd (IxFin 3) (IxFin 8)) $ \(IxPair (IxOrd k) i) ->
-              let st = unpackStructE (scanned ! i)
+              let st = scanned ! i
                in select
                     (k .== 0)
                     (ipSum (osInner st))

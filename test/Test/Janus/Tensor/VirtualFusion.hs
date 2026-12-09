@@ -16,7 +16,6 @@ import Data.Complex (Complex (..), magnitude)
 import qualified Data.IntMap.Strict as IM
 import Data.List (isInfixOf)
 import qualified Data.Map.Strict as Map
-import Data.Proxy (Proxy (..))
 import qualified Data.Vector.Storable as VS
 import Foreign.Storable (Storable)
 import Janus.Backend.C.Build (CBuildConfig, cBuildConfigCacheDir, defaultCBuildConfig)
@@ -489,7 +488,7 @@ testMultiBlockAssocScanCUDA =
     let scanProg :: Tab (IxFin 128) (Expr Double) -> Tab (IxFin 128) (Expr Double)
         scanProg x =
           let pre = forIx @(IxFin 128) $ \i -> (x ! i) * 2.0 - 0.5
-              sc = assocScanIx (Proxy @AddOp) pre
+              sc = fmap getSum (assocScan (fmap Sum pre))
            in forIx @(IxFin 128) $ \i -> (sc ! i) * 0.25 + 1.0
         planScan = optimizeToClusterPlan defaultGPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn scanProg)
         xs128 = VS.generate 128 (\i -> fromIntegral ((i * 7) `mod` 13 - 6) * 0.1 :: Double)
@@ -504,7 +503,7 @@ testMultiBlockAssocScanCUDA =
     -- Small 24-element 3-block scan under CUDADejaFu
     let scan24 :: Tab (IxFin 24) (Expr Double) -> Tab (IxFin 24) (Expr Double)
         scan24 x =
-          let sc = assocScanIx (Proxy @AddOp) (forIx (\i -> (x ! i) + 0.5))
+          let sc = fmap getSum (assocScan (forIx (\i -> Sum ((x ! i) + 0.5))))
            in forIx (\i -> (sc ! i) * 2.0)
         xs24 = VS.generate 24 (\i -> fromIntegral (i - 12) * 0.25 :: Double)
     ref24 <- runTensorIO classicCfg emptyDimEnv scan24 xs24

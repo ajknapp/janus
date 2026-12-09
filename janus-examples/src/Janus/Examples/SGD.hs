@@ -183,7 +183,7 @@ sgdStep stepSize decay gradFunc x m iter =
 
 -- | Joint value-and-gradient momentum SGD step via 'valueAndGrad'.
 sgdStepValueAndGrad ::
-  (IxSet i, TensorScalar a, Floating a, Ord a, Show a, TensorMonoid AddOp a) =>
+  (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
   Expr a ->
   Expr a ->
   (Tab i (Expr a) -> Expr Int64 -> Expr a) ->

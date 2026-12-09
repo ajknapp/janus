@@ -98,18 +98,19 @@ import Data.Int (Int64)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.Kind as K
 import qualified Data.Map.Strict as Map
-import Data.Proxy (Proxy (..))
 import Data.STRef (STRef, modifySTRef', newSTRef, readSTRef)
 import qualified Data.Set as Set
 import qualified Data.Text as Text
 import Data.Type.Equality ((:~:) (..))
-import Data.Typeable (Typeable, eqT)
+import Data.Typeable (eqT)
 import qualified Data.Vector.Storable as VS
 import GHC.TypeNats (SomeNat (..), someNatVal)
 import Janus.Backend.C.Build (CBuildConfig)
 import Janus.Tensor.AD.Algebra
-  ( commMonoidElementWeight,
+  ( addMonoidSpec,
+    commMonoidElementWeight,
     commMonoidIsAdd,
+    mulMonoidSpec,
     vjpAssocScanIR,
     vjpContractIR,
     vjpReduceWeightIR,
@@ -117,6 +118,7 @@ import Janus.Tensor.AD.Algebra
   )
 import Janus.Tensor.AD.Forward
   ( collectInputNamesNode,
+    desugarCustomReduceExpr,
     freshADInputName,
     maxSTId,
     mkReadRef,
@@ -170,16 +172,7 @@ import Janus.Tensor.AD.Types
     zeroRawNode,
   )
 import Janus.Tensor.Algebra
-  ( AddOp,
-    MaxOp,
-    MinOp,
-    MulOp,
-    SomeCommMonoid (..),
-    SomeMonoid (..),
-    TensorCommMonoid,
-    TensorScalar,
-    someCommMonoid,
-    someMonoid,
+  ( TensorScalar,
   )
 import Janus.Tensor.Compile.CSE (cseRawNode)
 import Janus.Tensor.Compile.ILP (SomeRawNode (..))
@@ -206,6 +199,8 @@ import Janus.Tensor.IR
     HNodeArgs (..),
     IxExpr (..),
     KernelCall (..),
+    MonoidFastKind (..),
+    MonoidSpec (..),
     RawExpr (..),
     RawNode (..),
     STMTabSlice (..),
@@ -804,7 +799,7 @@ vjpNodeWith cfg root0 cotRoot =
 -- | Backpropagate a node's accumulated cotangent into its direct parents.
 backpropNode ::
   forall i a s.
-  (TensorScalar a, Floating a, Show a, TensorCommMonoid AddOp a, TensorCommMonoid MulOp a) =>
+  (TensorScalar a, Floating a, Show a) =>
   ADConfig ->
   (forall j b. (TensorScalar b) => RawNode j b -> RawNode j b -> ST s ()) ->
   RawNode i a ->
@@ -838,8 +833,13 @@ backpropNode cfg addAdj node cot = case node of
     withFloatScalar @a
       (pure ())
       (backpropScan cfg Nothing addAdj sh initE xs cVar xVar stepE node cot)
-  NAssocScan _ mon sh xs ->
-    addAdj xs (vjpAssocScanIR mon sh xs node cot)
+  NAssocScan _ mon sh xs
+    | msFastKind mon == MonoidFastCustom ->
+        withFloatScalar @a
+          (pure ())
+          (backpropScan cfg Nothing addAdj sh (msEmpty mon) xs (msLhsVar mon) (msRhsVar mon) (msCombine mon) node cot)
+    | otherwise ->
+        addAdj xs (vjpAssocScanIR mon sh xs node cot)
   NContract _ sr spec -> do
     let barOps = vjpContractIR sr spec node cot
     forM_ (zip (csOperands spec) barOps) $ \(ContractOperand opN _, ContractOperand barN _) ->
@@ -948,7 +948,7 @@ backpropReindex morph cot =
               MorphPrism pr ->
                 -- Scatter-add through injective prism (exact zero-collision writes)
                 mkRunAccum
-                  (someCommMonoid @AddOp @a)
+                  (addMonoidSpec @a)
                   dstSh
                   ( AccumProgram
                       [ AccumParFor
@@ -962,7 +962,7 @@ backpropReindex morph cot =
                 case aff of
                   AffineBroadcast _ ->
                     -- Adjoint of broadcast i -> 1 is exact sum over i!
-                    mkFor SIxUnit (lvl + 1) (mkReduce (someMonoidAdd @a) srcSh lvl (mkIndex cot (RIxVar lvl srcSh)))
+                    mkFor SIxUnit (lvl + 1) (mkReduce (addMonoidSpec @a) srcSh lvl (mkIndex cot (RIxVar lvl srcSh)))
                   _ ->
                     -- General affine/stencil adjoint (e.g., transposed conv1d for AffineWindow1D!)
                     -- Evaluates (ok, dstOrd) = evalAffineForwardOrdE aff srcOrd using Expr!
@@ -980,7 +980,7 @@ backpropReindex morph cot =
                                     ]
                               )
                           ]
-                     in mkRunAccum (someCommMonoid @AddOp @a) dstSh (AccumProgram stms)
+                     in mkRunAccum (addMonoidSpec @a) dstSh (AccumProgram stms)
 
 -- | Evaluate 'IxAffine' forward map directly inside staged Tensor 'Expr's
 -- (used for exact transposed convolution / stencil reverse-mode AD!).
@@ -1014,12 +1014,9 @@ withAddComm ::
   forall a r.
   (TensorScalar a) =>
   r ->
-  ((TensorCommMonoid AddOp a, TensorCommMonoid MulOp a) => r) ->
+  ((Floating a, Show a) => r) ->
   r
 withAddComm fb k = withDiffScalar @a fb k
-
-someMonoidAdd :: forall a. (TensorCommMonoid AddOp a) => SomeMonoid a
-someMonoidAdd = someMonoid @AddOp @a
 
 --------------------------------------------------------------------------------
 -- 2B. Scalar Expression Reverse AD inside Enclosing Parallel Loop Context
@@ -1094,7 +1091,7 @@ backpropExpr addAdj loops conds rootExpr cotRoot
                     cCond = foldl' (\acc cond -> mkIf (wrapLets innerLets cond) acc zeroRawExpr) cLet extraConds
                     cRed =
                       withAddComm @b cCond $
-                        foldr (\(SomeSIx rSh, rVar) acc -> mkReduce (someMonoidAdd @b) rSh rVar acc) cCond extraLoops
+                        foldr (\(SomeSIx rSh, rVar) acc -> mkReduce (addMonoidSpec @b) rSh rVar acc) cCond extraLoops
                  in modifySTRef' cotRef (`addRawExpr` cRed)
           _ -> pure ()
       EOrd {} -> pure ()
@@ -1151,11 +1148,14 @@ backpropExpr addAdj loops conds rootExpr cotRoot
         addAdj
           parentNode
           (emitIndexedCot curLoops (map (wrapLets curLets) curConds) (rawNodeShape parentNode) (wrapLetsIx curLets ix) (wrapLets curLets c))
-      EReduce _ mon rSh rVar rBody ->
-        let lvl = 1 + maximum [lvlBase, rVar, maxVarInExpr rBody]
-            fFn ix = rawExprToExpr (substIxVarExpr rVar ix rBody)
-            w = unExpr (vjpReduceWeightIR mon rSh fFn (rawExprToExpr expr) (RIxVar rVar rSh)) lvl
-         in go (curLoops <> [(SomeSIx rSh, rVar)]) curConds curLets letCots rBody (mulRawExpr c (conjRawExpr w))
+      EReduce _ mon rSh rVar rBody
+        | msFastKind mon == MonoidFastCustom ->
+            go curLoops curConds curLets letCots (desugarCustomReduceExpr mon rSh rVar rBody) c
+        | otherwise ->
+            let lvl = 1 + maximum [lvlBase, rVar, maxVarInExpr rBody]
+                fFn ix = rawExprToExpr (substIxVarExpr rVar ix rBody)
+                w = unExpr (vjpReduceWeightIR mon rSh fFn (rawExprToExpr expr) (RIxVar rVar rSh)) lvl
+             in go (curLoops <> [(SomeSIx rSh, rVar)]) curConds curLets letCots rBody (mulRawExpr c (conjRawExpr w))
       EScalarPrim _ spec args ->
         case lookupPrimAttr scalarADRuleKey (spAttrs spec) of
           Just rule ->
@@ -1198,7 +1198,7 @@ backpropExpr addAdj loops conds rootExpr cotRoot
 -- inside enclosing parallel loops @loops@ and conditions @conds@ as a
 -- 'RawNode' of shape @targetSh@.
 -- Uses zero-atomic direct 'NFor' / 'invIso' when bijective, and Dex-style
--- parallel 'NRunAccum AddOp' ('AccumM') in the general case!
+-- parallel 'NRunAccum' ('AccumM') in the general case!
 emitIndexedCot ::
   forall j a.
   (TensorScalar a, Floating a, Show a) =>
@@ -1262,7 +1262,7 @@ emitIndexedCot loops conds targetSh dstIx valE =
                     (\(SomeSIx lSh, lVar) inner -> [AccumParFor lSh lVar inner])
                     baseStmt
                     loops
-             in mkRunAccum (someCommMonoid @AddOp @a) targetSh (AccumProgram wrapped)
+             in mkRunAccum (addMonoidSpec @a) targetSh (AccumProgram wrapped)
 
 --------------------------------------------------------------------------------
 -- 2C. `NRunAccum` (`AccumM`) Pullback — Dex `for` / `accum` Duality
@@ -1272,13 +1272,13 @@ backpropRunAccum ::
   forall i a s.
   (TensorScalar a, Floating a, Show a) =>
   (forall j b. (TensorScalar b) => RawNode j b -> RawNode j b -> ST s ()) ->
-  SomeCommMonoid a ->
+  MonoidSpec a ->
   SIx i ->
   [AccumStmt i a] ->
   RawNode i a ->
   RawNode i a ->
   ST s ()
-backpropRunAccum addAdj cm@(SomeCommMonoid (_ :: Proxy op)) sh stms primalOut cot =
+backpropRunAccum addAdj cm sh stms primalOut cot =
   withIxSet sh $
     withAddComm @a (pure ()) $ do
       let outTab = rawNodeToTab primalOut
@@ -1288,21 +1288,21 @@ backpropRunAccum addAdj cm@(SomeCommMonoid (_ :: Proxy op)) sh stms primalOut co
             | commMonoidIsAdd cm = mkLit 1
             | otherwise =
                 withFloatScalar @a (mkLit 1) $
-                  if isSameOpT @op @MaxOp || isSameOpT @op @MinOp
+                  if msFastKind cm == MonoidFastMax || msFastKind cm == MonoidFastMin
                     then
                       let lvl = 1 + max (maxVarInIx ix) (maxVarInExpr vE)
                           cntStms = map (mapAcc (\i0 v0 -> unExpr (select (rawExprToExpr v0 .== (outTab ! i0)) 1 0) (1 + maxVarInExpr v0))) stms
-                          cntTab = rawNodeToTab (mkRunAccum (someCommMonoid @AddOp @a) sh (AccumProgram cntStms))
+                          cntTab = rawNodeToTab (mkRunAccum (addMonoidSpec @a) sh (AccumProgram cntStms))
                           c = cntTab ! ix
                        in unExpr (select (rawExprToExpr vE .== (outTab ! ix)) (1 / select (c .> 0) c 1) 0) lvl
                     else
-                      if isSameOpT @op @MulOp
+                      if msFastKind cm == MonoidFastMul
                         then
                           let lvl = 1 + max (maxVarInIx ix) (maxVarInExpr vE)
                               nzStms = map (mapAcc (\_ v0 -> unExpr (select (rawExprToExpr v0 .== 0) 1 (rawExprToExpr v0)) (1 + maxVarInExpr v0))) stms
                               zcStms = map (mapAcc (\_ v0 -> unExpr (select (rawExprToExpr v0 .== 0) 1 0) (1 + maxVarInExpr v0))) stms
-                              nzTab = rawNodeToTab (mkRunAccum (someCommMonoid @MulOp @a) sh (AccumProgram nzStms))
-                              zcTab = rawNodeToTab (mkRunAccum (someCommMonoid @AddOp @a) sh (AccumProgram zcStms))
+                              nzTab = rawNodeToTab (mkRunAccum (mulMonoidSpec @a) sh (AccumProgram nzStms))
+                              zcTab = rawNodeToTab (mkRunAccum (addMonoidSpec @a) sh (AccumProgram zcStms))
                               ve = rawExprToExpr vE
                               nzP = nzTab ! ix
                               zc = zcTab ! ix
@@ -1329,11 +1329,6 @@ backpropRunAccum addAdj cm@(SomeCommMonoid (_ :: Proxy op)) sh stms primalOut co
       AccumWrite ix v -> AccumWrite ix (f ix v)
       AccumParFor s v body -> AccumParFor s v (map (mapAcc f) body)
       AccumWhen c body -> AccumWhen c (map (mapAcc f) body)
-
-isSameOpT :: forall x y. (Typeable x, Typeable y) => Bool
-isSameOpT = case eqT @x @y of
-  Just Refl -> True
-  Nothing -> False
 
 --------------------------------------------------------------------------------
 -- 2D. Sequential `NScan` Pullback (Uncheckpointed & `CheckpointScan B` O(sqrt T)!)
@@ -1889,7 +1884,7 @@ backpropRunSTScalar cfg addAdj loops conds (STProgram stms resE) cotScalar0 = do
                             (\(SomeSIx lSh, lVar) acc -> [AccumParFor lSh lVar acc])
                             [AccumParFor sh v base]
                             nonUnitLoops
-                    addAdj extNode (mkRunAccum (someCommMonoid @AddOp @a) sh (AccumProgram wrapped))
+                    addAdj extNode (mkRunAccum (addMonoidSpec @a) sh (AccumProgram wrapped))
         Nothing -> pure ()
 
 -- | Compile a list of 'STStmt's into @(tapedForwardStmts, adjointReverseStmts)@.
@@ -2033,8 +2028,15 @@ compileOneST cfg hist stmt = do
           pure (fwd, rev)
     STParFor sh v body ->
       compileSTPair cfg hist [STFor sh v body]
-    STReduce mon sh v body rid ->
-      compileSTPair cfg hist [STWriteRef rid (mkReduce mon sh v body)]
+    STReduce (mon :: MonoidSpec b) sh v body rid ->
+      if msFastKind mon == MonoidFastCustom
+        then
+          let stepE =
+                substScalarVarsInExpr
+                  (IM.fromList [(msLhsVar mon, mkReadRef @b rid), (msRhsVar mon, body)])
+                  (msCombine mon)
+           in compileSTPair cfg hist [STWriteRef rid (msEmpty mon), STFor sh v [STWriteRef rid stepE]]
+        else compileSTPair cfg hist [STWriteRef rid (mkReduce mon sh v body)]
     STContractUpdate {} ->
       error "Janus.Tensor.AD.Reverse: direct reverse-mode AD through STContractUpdate requires a custom AD boundary (callADPrim)"
 

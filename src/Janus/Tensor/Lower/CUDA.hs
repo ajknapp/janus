@@ -109,6 +109,10 @@ import Janus.Backend.C.CUDA
     withCuDeviceArray,
     withJanusCUDAWithBounds,
   )
+import Janus.Backend.C.CUDA.Atomic
+  ( CmdAtomicAdd (..),
+    CmdAtomicMinMax (..),
+  )
 import Janus.Backend.C.CUDA.Foreign
   ( CUctx,
     CUdevice,
@@ -143,15 +147,8 @@ import Janus.Expression.Eq (ExpEq (..))
 import Janus.Expression.Integral (ExpIntegral (..))
 import Janus.Expression.Ord (ExpOrd (..))
 import Janus.Tensor.Algebra
-  ( AddOp,
-    MaxOp,
-    MinOp,
-    SomeCommMonoid (..),
-    SomeMonoid (..),
-    SomeSemiring (..),
+  ( SomeSemiring (..),
     StandardSR,
-    TensorCommMonoid (..),
-    TensorMonoid (..),
     TensorScalar (..),
     TensorSemiring (..),
     TropicalMaxSR,
@@ -218,6 +215,7 @@ import Janus.Tensor.IR
     HNodeArgs (..),
     IxExpr,
     KernelCall (..),
+    MonoidSpec (..),
     RawExpr,
     RawNode (..),
     STMTabSlice (..),
@@ -253,6 +251,7 @@ import Janus.Tensor.Lower.CPU
   ( HostInput (..),
     HostInputMap,
     LowerEnv (..),
+    LoweredMonoid (..),
     SomeExp (..),
     SomeHostOutput (..),
     SomeMTabPtr (..),
@@ -264,6 +263,7 @@ import Janus.Tensor.Lower.CPU
     evalClusterBindings,
     evalExprE,
     evalIxE,
+    evalMonoidEmptyValE,
     evalSTContractUpdateGeneric,
     evalSTReduceSerial,
     evalSTStmtsWithHooks,
@@ -272,6 +272,8 @@ import Janus.Tensor.Lower.CPU
     lookupNodePtr,
     lowerBinaryContractLoops,
     lowerBinaryContractWithFns,
+    lowerMonoidSpec,
+    monoidSpecAtomicUpdate,
     readNodeElemE,
     scalarSubE,
     stStmtsHasParallel,
@@ -656,129 +658,143 @@ cudaReindexKernel nElems dEnv morph srcPtr dstPtr =
                 (JM.pokeElemOff dstPtr (scalarZeroE (Proxy @a)) i)
 
 -- | Shared-memory + real @__shfl_down_sync@ warp-shuffle parallel block
--- reduction over ANY open-world 'TensorMonoid' (including stateful 'SIMDPair'
--- accumulators such as online single-pass 'LogSumExpOp'!).
+-- reduction over ANY reified 'MonoidSpec' (including stateful 'SIMDPair'
+-- accumulators such as online single-pass 'LogSumExp'!).
 cudaReduceBlockKernel ::
-  forall op a n m e.
-  (CmdCUDA m e, TensorMonoid op a, KnownNat n) =>
-  Proxy op ->
+  forall a n m e.
+  (CmdCUDA m e, TensorScalar a, KnownNat n) =>
+  DimEnv ->
+  MonoidSpec a ->
   Proxy n ->
   Int ->
   e (Ptr a) ->
   e (Ptr a) ->
   m ()
-cudaReduceBlockKernel pOp pBlkSz nElems srcPtr outPtr =
-  withJanusType @a @e $
-    withJanusType @(MonoidAcc op a) @e $ do
-      let smemTreeReduce :: Int -> e Int64 -> e (Ptr (MonoidAcc op a)) -> e (MonoidAcc op a) -> m ()
-          smemTreeReduce bSz tid smem localAcc = do
-            JM.pokeElemOff smem localAcc tid
-            syncBlock
-            let treeSteps = takeWhile (>= 1) (iterate (`div` 2) (bSz `div` 2))
-            forM_ treeSteps $ \half -> do
-              whenM_ (tid `lt` fromIntegral half) $ do
-                aVal <- JM.peekElemOff smem tid
-                bVal <- JM.peekElemOff smem (tid + fromIntegral half)
-                JM.pokeElemOff smem (monoidCombine @op @a pOp aVal bVal) tid
-              syncBlock
-            whenM_ (tid `eq` 0) $ do
-              fin <- JM.peekElemOff smem 0
-              poke outPtr (monoidFinalize @op @a pOp fin)
-      let blkSz = fromIntegral (natVal pBlkSz) :: Int
-      ti <- ask
-      let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
-          nE = fromIntegral nElems :: e Int64
-      withSharedArray pBlkSz $ \(smem :: e (Ptr (MonoidAcc op a))) -> do
-        -- Grid-stride thread-local accumulation
-        accRef <- newRef (monoidEmpty pOp (Proxy @a))
-        let stride = fromIntegral blkSz :: e Int64
-            iters = (nE + stride - 1) `quotient` stride
-        rangeM 0 iters $ \k -> do
-          let idx = tid + k * stride
-          whenM_ (idx `lt` nE) $ do
-            v <- JM.peekElemOff srcPtr idx
-            cur <- readRef accRef
-            writeRef accRef (monoidCombine @op @a pOp cur (monoidInject @op @a pOp v))
-        localAcc <- readRef accRef
-        if blkSz >= 32 && blkSz `mod` 32 == 0
-          then do
-            -- Warp-shuffle fast path: 32-lane __shfl_down_sync eliminates 5 block barriers!
-            (didWarp, warpAcc) <- cudaWarpReduceVal @op @a pOp localAcc
-            if didWarp
-              then do
-                let laneId = tid `remainder` 32
-                    warpId = tid `quotient` 32
-                    nWarps = blkSz `div` 32
-                whenM_ (laneId `eq` 0) $
-                  JM.pokeElemOff smem warpAcc warpId
+cudaReduceBlockKernel dEnv mon pBlkSz nElems srcPtr outPtr =
+  case lowerMonoidSpec mon of
+    LoweredMonoid (_ :: Proxy acc) emptyM injectM combineM finalizeM ->
+      withJanusType @a @e $
+        withJanusType @acc @e $ do
+          let smemTreeReduce :: Int -> e Int64 -> e (Ptr acc) -> e acc -> m ()
+              smemTreeReduce bSz tid smem localAcc = do
+                JM.pokeElemOff smem localAcc tid
                 syncBlock
-                let warpSteps = takeWhile (>= 1) (iterate (`div` 2) (nextPow2 nWarps `div` 2))
-                forM_ warpSteps $ \half -> do
-                  whenM_ ((tid `lt` fromIntegral half) `land` ((tid + fromIntegral half) `lt` fromIntegral nWarps)) $ do
+                let treeSteps = takeWhile (>= 1) (iterate (`div` 2) (bSz `div` 2))
+                forM_ treeSteps $ \half -> do
+                  whenM_ (tid `lt` fromIntegral half) $ do
                     aVal <- JM.peekElemOff smem tid
                     bVal <- JM.peekElemOff smem (tid + fromIntegral half)
-                    JM.pokeElemOff smem (monoidCombine @op @a pOp aVal bVal) tid
+                    comb <- combineM dEnv aVal bVal
+                    JM.pokeElemOff smem comb tid
                   syncBlock
                 whenM_ (tid `eq` 0) $ do
                   fin <- JM.peekElemOff smem 0
-                  poke outPtr (monoidFinalize @op @a pOp fin)
+                  outVal <- finalizeM dEnv fin
+                  poke outPtr outVal
+          let blkSz = fromIntegral (natVal pBlkSz) :: Int
+          ti <- ask
+          let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+              nE = fromIntegral nElems :: e Int64
+          withSharedArray pBlkSz $ \(smem :: e (Ptr acc)) -> do
+            -- Grid-stride thread-local accumulation
+            accRef <- emptyM dEnv >>= newRef
+            let stride = fromIntegral blkSz :: e Int64
+                iters = (nE + stride - 1) `quotient` stride
+            rangeM 0 iters $ \k -> do
+              let idx = tid + k * stride
+              whenM_ (idx `lt` nE) $ do
+                v <- JM.peekElemOff srcPtr idx
+                cur <- readRef accRef
+                inj <- injectM dEnv v
+                nxt <- combineM dEnv cur inj
+                writeRef accRef nxt
+            localAcc <- readRef accRef
+            if blkSz >= 32 && blkSz `mod` 32 == 0
+              then do
+                -- Warp-shuffle fast path: 32-lane __shfl_down_sync eliminates 5 block barriers!
+                (didWarp, warpAcc) <- cudaWarpReduceVal @acc (combineM dEnv) localAcc
+                if didWarp
+                  then do
+                    let laneId = tid `remainder` 32
+                        warpId = tid `quotient` 32
+                        nWarps = blkSz `div` 32
+                    whenM_ (laneId `eq` 0) $
+                      JM.pokeElemOff smem warpAcc warpId
+                    syncBlock
+                    let warpSteps = takeWhile (>= 1) (iterate (`div` 2) (nextPow2 nWarps `div` 2))
+                    forM_ warpSteps $ \half -> do
+                      whenM_ ((tid `lt` fromIntegral half) `land` ((tid + fromIntegral half) `lt` fromIntegral nWarps)) $ do
+                        aVal <- JM.peekElemOff smem tid
+                        bVal <- JM.peekElemOff smem (tid + fromIntegral half)
+                        comb <- combineM dEnv aVal bVal
+                        JM.pokeElemOff smem comb tid
+                      syncBlock
+                    whenM_ (tid `eq` 0) $ do
+                      fin <- JM.peekElemOff smem 0
+                      outVal <- finalizeM dEnv fin
+                      poke outPtr outVal
+                  else smemTreeReduce blkSz tid smem localAcc
               else smemTreeReduce blkSz tid smem localAcc
-          else smemTreeReduce blkSz tid smem localAcc
 
--- | Parallel block-level inclusive prefix scan over ANY open-world
--- 'TensorMonoid' (including non-commutative monoids and stateful 'MonoidAcc'
--- like 'LogSumExpOp'!) using double-buffered Hillis-Steele shared-memory steps.
+-- | Parallel block-level inclusive prefix scan over ANY reified 'MonoidSpec'
+-- (including non-commutative monoids and stateful 'SIMDPair' accumulators like
+-- 'LogSumExp'!) using double-buffered Hillis-Steele shared-memory steps.
 cudaAssocScanBlockKernel ::
-  forall op a n m e.
-  (CmdCUDA m e, TensorMonoid op a, KnownNat n) =>
-  Proxy op ->
+  forall a n m e.
+  (CmdCUDA m e, TensorScalar a, KnownNat n) =>
+  DimEnv ->
+  MonoidSpec a ->
   Proxy n ->
   Int ->
   e (Ptr a) ->
   e (Ptr a) ->
   m ()
-cudaAssocScanBlockKernel pOp pCap nElems srcPtr dstPtr =
-  withJanusType @a @e $
-    withJanusType @(MonoidAcc op a) @e $ do
-      let cap = fromIntegral (natVal pCap) :: Int
-      ti <- ask
-      let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
-          nE = fromIntegral nElems :: e Int64
-      withSharedArray pCap $ \(sA :: e (Ptr (MonoidAcc op a))) ->
-        withSharedArray pCap $ \(sB :: e (Ptr (MonoidAcc op a))) -> do
-          ifThenElseM_
-            (tid `lt` nE)
-            (JM.peekElemOff srcPtr tid >>= \v -> JM.pokeElemOff sA (monoidInject @op @a pOp v) tid)
-            (JM.pokeElemOff sA (monoidEmpty pOp (Proxy @a)) tid)
-          syncBlock
-          let offsets = takeWhile (< cap) (iterate (* 2) (1 :: Int))
-              goSteps :: Bool -> [Int] -> m Bool
-              goSteps inA [] = pure inA
-              goSteps inA (off : rest) = do
-                let srcS = if inA then sA else sB
-                    dstS = if inA then sB else sA
-                cur <- JM.peekElemOff srcS tid
-                ifThenElseM_
-                  (tid `ge` fromIntegral off)
-                  ( do
-                      prev <- JM.peekElemOff srcS (tid - fromIntegral off)
-                      JM.pokeElemOff dstS (monoidCombine @op @a pOp prev cur) tid
-                  )
-                  (JM.pokeElemOff dstS cur tid)
-                syncBlock
-                goSteps (not inA) rest
-          finalInA <- goSteps True offsets
-          whenM_ (tid `lt` nE) $ do
-            accVal <- if finalInA then JM.peekElemOff sA tid else JM.peekElemOff sB tid
-            JM.pokeElemOff dstPtr (monoidFinalize @op @a pOp accVal) tid
+cudaAssocScanBlockKernel dEnv mon pCap nElems srcPtr dstPtr =
+  case lowerMonoidSpec mon of
+    LoweredMonoid (_ :: Proxy acc) emptyM injectM combineM finalizeM ->
+      withJanusType @a @e $
+        withJanusType @acc @e $ do
+          let cap = fromIntegral (natVal pCap) :: Int
+          ti <- ask
+          let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+              nE = fromIntegral nElems :: e Int64
+          withSharedArray pCap $ \(sA :: e (Ptr acc)) ->
+            withSharedArray pCap $ \(sB :: e (Ptr acc)) -> do
+              ifThenElseM_
+                (tid `lt` nE)
+                (JM.peekElemOff srcPtr tid >>= injectM dEnv >>= \inj -> JM.pokeElemOff sA inj tid)
+                (emptyM dEnv >>= \z -> JM.pokeElemOff sA z tid)
+              syncBlock
+              let offsets = takeWhile (< cap) (iterate (* 2) (1 :: Int))
+                  goSteps :: Bool -> [Int] -> m Bool
+                  goSteps inA [] = pure inA
+                  goSteps inA (off : rest) = do
+                    let srcS = if inA then sA else sB
+                        dstS = if inA then sB else sA
+                    cur <- JM.peekElemOff srcS tid
+                    ifThenElseM_
+                      (tid `ge` fromIntegral off)
+                      ( do
+                          prev <- JM.peekElemOff srcS (tid - fromIntegral off)
+                          comb <- combineM dEnv prev cur
+                          JM.pokeElemOff dstS comb tid
+                      )
+                      (JM.pokeElemOff dstS cur tid)
+                    syncBlock
+                    goSteps (not inA) rest
+              finalInA <- goSteps True offsets
+              whenM_ (tid `lt` nE) $ do
+                accVal <- if finalInA then JM.peekElemOff sA tid else JM.peekElemOff sB tid
+                fin <- finalizeM dEnv accVal
+                JM.pokeElemOff dstPtr fin tid
 
--- | Parallel 'NScatter' kernel over ANY open-world 'TensorCommMonoid' using
--- 'monoidAtomicUpdate' (native CUDA atomics for Add\/Max\/Min + generic lock-free
--- @atomicCAS@ for arbitrary user commutative monoids!).
+-- | Parallel 'NScatter' kernel over ANY commutative 'MonoidSpec' using
+-- 'monoidSpecAtomicUpdate' (native CUDA atomics for Add\/Max\/Min + generic
+-- lock-free @atomicCAS@ for arbitrary user commutative monoids!).
 cudaScatterKernel ::
-  forall op i a m e.
-  (CmdCUDA m e, TensorCommMonoid op a) =>
-  Proxy op ->
+  forall i a m e.
+  (CmdCUDA m e, TensorScalar a) =>
+  MonoidSpec a ->
   Int ->
   Int ->
   IxExpr i ->
@@ -786,18 +802,19 @@ cudaScatterKernel ::
   e (Ptr a) ->
   LowerEnv m e ->
   m ()
-cudaScatterKernel pOp nSrc srcVar dstIx valE outPtr env =
+cudaScatterKernel mon nSrc srcVar dstIx valE outPtr env =
   withJanusType @a @e $ do
     (tid0, stride) <- globalThreadId1D
     let nS = fromIntegral nSrc :: e Int64
         iters = (nS + stride - 1) `quotient` stride
+        dEnv = leDimEnv env
     rangeM 0 iters $ \k -> do
       let j = tid0 + k * stride
       whenM_ (j `lt` nS) $ do
         let env' = env {leIxVars = IM.insert srcVar j (leIxVars env)}
         dstOrd <- evalIxE env' dstIx
         val <- evalExprE env' valE
-        monoidAtomicUpdate pOp (ptrIndex outPtr dstOrd) val
+        monoidSpecAtomicUpdate dEnv mon (ptrIndex outPtr dstOrd) val
 
 -- | Shared-memory tiled 2D semiring GEMM kernel @C[M,N] = A[M,K] ⋆_sr B[K,N]@.
 cudaTiledMatmulKernel ::
@@ -1244,17 +1261,15 @@ launchGemmStepCUDAWithIO runner envSpec cfg mSched pSR geom mTriOut mkA mkB mDir
           splitKTargetEff =
             if splitKContigOk then splitKTarget else SplitKNone
           runAtomicSplitK ::
-            forall op.
-            (TensorCommMonoid op a) =>
-            Proxy op ->
+            (forall cudaM e. (CmdCUDA cudaM e) => e (Ptr a) -> e a -> cudaM ()) ->
             SplitKTarget a ->
             baseM ()
-          runAtomicSplitK pOp tgt =
+          runAtomicSplitK atomicUpd tgt =
             case tgt of
               SplitKNone -> runSingleK
-              SplitKDirect accRef -> runSplitKStage1 pOp accRef
+              SplitKDirect accRef -> runSplitKStage1 atomicUpd accRef
               SplitKWithEpilogue accRef epFn -> do
-                runSplitKStage1 pOp accRef
+                runSplitKStage1 atomicUpd accRef
                 let totalOutElems = bDim * mDim * nDim
                 launchWithEnv runner envSpec (mkLaunch1D (cudaBlockSize cfg) totalOutElems) $ \(env :: LowerEnv cudaM e) ->
                   withJanusType @a @e $ do
@@ -1268,16 +1283,14 @@ launchGemmStepCUDAWithIO runner envSpec cfg mSched pSR geom mTriOut mkA mkB mDir
                         v <- JM.peekElemOff accPtr idx
                         epFn env idx v
           runSplitKStage1 ::
-            forall op.
-            (TensorCommMonoid op a) =>
-            Proxy op ->
+            (forall cudaM e. (CmdCUDA cudaM e) => e (Ptr a) -> e a -> cudaM ()) ->
             CUDABufRef ->
             baseM ()
-          runSplitKStage1 pOp accRef = do
+          runSplitKStage1 atomicUpd accRef = do
             let totalOutElems = bDim * mDim * nDim
                 lcfgSk = mkLaunch3D gX gY (max 1 (bDim * rawSk)) bx by 1
             launchWithEnv runner envSpec (mkLaunch1D (cudaBlockSize cfg) totalOutElems) $ \env ->
-              cudaFillZeroKernel @op @a pOp totalOutElems (resolveBufRef @a env accRef)
+              cudaFillValKernel @a (pure (semiringZero pSR (Proxy @a))) totalOutElems (resolveBufRef @a env accRef)
             case (someNatVal (fromIntegral smemAElems), someNatVal (fromIntegral smemBElems)) of
               (SomeNat pSmemA, SomeNat pSmemB) ->
                 launchWithEnvBounds runner envSpec lcfgSk mBounds $ \env ->
@@ -1287,7 +1300,7 @@ launchGemmStepCUDAWithIO runner envSpec cfg mSched pSR geom mTriOut mkA mkB mDir
                       outRowStride = fromIntegral nDim
                       atomicWriteOut _ bI mI nI val =
                         let off = bI * outBatchStride + mI * outRowStride + nI
-                         in monoidAtomicUpdate pOp (ptrIndex outPtr off) val
+                         in atomicUpd (ptrIndex outPtr off) val
                    in cudaRegTiledGemmKernelFull
                         pSR
                         pSmemA
@@ -1346,12 +1359,12 @@ launchGemmStepCUDAWithIO runner envSpec cfg mSched pSR geom mTriOut mkA mkB mDir
         SplitKNone -> runSingleK
         _ ->
           case (eqT @sr @StandardSR, eqT @sr @TropicalMaxSR, eqT @sr @TropicalMinSR, eqT @a @Float, eqT @a @Double) of
-            (Just Refl, _, _, Just Refl, _) -> runAtomicSplitK (Proxy @AddOp) splitKTargetEff
-            (Just Refl, _, _, _, Just Refl) -> runAtomicSplitK (Proxy @AddOp) splitKTargetEff
-            (_, Just Refl, _, Just Refl, _) -> runAtomicSplitK (Proxy @MaxOp) splitKTargetEff
-            (_, Just Refl, _, _, Just Refl) -> runAtomicSplitK (Proxy @MaxOp) splitKTargetEff
-            (_, _, Just Refl, Just Refl, _) -> runAtomicSplitK (Proxy @MinOp) splitKTargetEff
-            (_, _, Just Refl, _, Just Refl) -> runAtomicSplitK (Proxy @MinOp) splitKTargetEff
+            (Just Refl, _, _, Just Refl, _) -> runAtomicSplitK (\p v -> atomicAddPtr p v >> pure ()) splitKTargetEff
+            (Just Refl, _, _, _, Just Refl) -> runAtomicSplitK (\p v -> atomicAddPtr p v >> pure ()) splitKTargetEff
+            (_, Just Refl, _, Just Refl, _) -> runAtomicSplitK (\p v -> atomicMaxPtr p v >> pure ()) splitKTargetEff
+            (_, Just Refl, _, _, Just Refl) -> runAtomicSplitK (\p v -> atomicMaxPtr p v >> pure ()) splitKTargetEff
+            (_, _, Just Refl, Just Refl, _) -> runAtomicSplitK (\p v -> atomicMinPtr p v >> pure ()) splitKTargetEff
+            (_, _, Just Refl, _, Just Refl) -> runAtomicSplitK (\p v -> atomicMinPtr p v >> pure ()) splitKTargetEff
             _ -> runSingleK
   where
     clampBlock2D maxT x0 y0 =
@@ -1451,16 +1464,16 @@ launchStage runner envSpec cfg dEnv extraBaseOff (SomeStage _ node nElems _ mTre
         _ ->
           launchWithEnv runner envSpec (mkLaunch1D (cudaBlockSize cfg) nElems) $ \env ->
             cudaReindexKernel nElems dEnv morph (lookupNodePtr inner env) (lookupNodePtr node env)
-    NScatter _ (SomeCommMonoid (pOp :: Proxy op)) _ sj v dstIx valE -> do
+    NScatter _ mon _ sj v dstIx valE -> do
       let nSrc = sixEvalSize dEnv sj
       launchWithEnv runner envSpec (mkLaunch1D (cudaBlockSize cfg) nElems) $ \env ->
-        cudaFillZeroKernel pOp nElems (lookupNodePtr node env)
+        cudaFillZeroKernel dEnv mon nElems (lookupNodePtr node env)
       launchWithEnv runner envSpec (mkLaunch1D (cudaBlockSize cfg) nSrc) $ \env ->
-        cudaScatterKernel pOp nSrc v dstIx valE (lookupNodePtr node env) env
-    NRunAccum _ (SomeCommMonoid (pOp :: Proxy op)) _ (AccumProgram stms) -> do
+        cudaScatterKernel mon nSrc v dstIx valE (lookupNodePtr node env) env
+    NRunAccum _ mon _ (AccumProgram stms) -> do
       launchWithEnv runner envSpec (mkLaunch1D (cudaBlockSize cfg) nElems) $ \env ->
-        cudaFillZeroKernel pOp nElems (lookupNodePtr node env)
-      launchAccumCUDA runner envSpec cfg dEnv pOp (bufRefOfNode (cesAliases envSpec) node) stms
+        cudaFillZeroKernel dEnv mon nElems (lookupNodePtr node env)
+      launchAccumCUDA runner envSpec cfg dEnv mon (bufRefOfNode (cesAliases envSpec) node) stms
     NRunST _ _ (STProgram stms resId) ->
       launchSTBlockCUDA runner envSpec cfg stms $ \hooks blkSz env -> do
         let extraBuf = ptrAdd (leScratch env) (fromIntegral extraBaseOff)
@@ -1474,7 +1487,7 @@ launchStage runner envSpec cfg dEnv extraBaseOff (SomeStage _ node nElems _ mTre
     NScan _ _ initE xs cVar xVar stepE ->
       launchWithEnv runner envSpec (mkLaunch1D 1 1) $ \env ->
         cudaScanSerialKernel nElems initE (lookupNodePtr xs env) (lookupNodePtr node env) cVar xVar stepE env
-    NAssocScan _ (SomeMonoid (pOp :: Proxy op)) _ (xs :: RawNode scanI scanA) ->
+    NAssocScan _ mon _ (xs :: RawNode scanI scanA) ->
       let blkCap = max 4 (min 1024 (nextPow2 (max 4 (cudaBlockSize cfg))))
        in if nElems <= blkCap
             then
@@ -1482,13 +1495,14 @@ launchStage runner envSpec cfg dEnv extraBaseOff (SomeStage _ node nElems _ mTre
                in case someNatVal (fromIntegral cap) of
                     SomeNat pCap ->
                       launchWithEnv runner envSpec (mkLaunch2D 1 1 cap 1) $ \env ->
-                        cudaAssocScanBlockKernel pOp pCap nElems (lookupNodePtr xs env) (lookupNodePtr node env)
+                        cudaAssocScanBlockKernel dEnv mon pCap nElems (lookupNodePtr xs env) (lookupNodePtr node env)
             else
-              launchMultiBlockKoggeStoneCUDA @op @scanA
+              launchMultiBlockKoggeStoneCUDA @scanA
                 runner
                 envSpec
+                dEnv
                 blkCap
-                pOp
+                mon
                 nElems
                 (bufRefOfNode (cesAliases envSpec) xs)
                 (bufRefOfNode (cesAliases envSpec) node)
@@ -1515,46 +1529,46 @@ nextPow2 n = go 1
     go p = if p >= n then p else go (p * 2)
 
 cudaKoggeStoneAccBlockKernel ::
-  forall op a n m e.
-  (CmdCUDA m e, TensorMonoid op a, KnownNat n) =>
-  Proxy op ->
-  Proxy a ->
+  forall acc n m e.
+  (CmdCUDA m e, TensorScalar acc, KnownNat n) =>
+  m (e acc) ->
+  (e acc -> e acc -> m (e acc)) ->
   Proxy n ->
   Int ->
-  e (Ptr (MonoidAcc op a)) ->
-  e (Ptr (MonoidAcc op a)) ->
-  Maybe (e (Ptr (MonoidAcc op a))) ->
+  e (Ptr acc) ->
+  e (Ptr acc) ->
+  Maybe (e (Ptr acc)) ->
   m ()
-cudaKoggeStoneAccBlockKernel pOp pA pCap nElems srcPtr =
-  cudaKoggeStoneAccBlockKernelWith pOp pA pCap nElems (JM.peekElemOff srcPtr)
+cudaKoggeStoneAccBlockKernel emptyM combineM pCap nElems srcPtr =
+  cudaKoggeStoneAccBlockKernelWith emptyM combineM pCap nElems (JM.peekElemOff srcPtr)
 
 -- | Generalized block-level Kogge-Stone scan accepting a virtual @readSrc@
--- producer callback (fusing @preBs@ + 'monoidInject' directly into
+-- producer callback (fusing @preBs@ + @injectM@ directly into
 -- @__shared__@ without materializing an intermediate accumulator array!).
 cudaKoggeStoneAccBlockKernelWith ::
-  forall op a n m e.
-  (CmdCUDA m e, TensorMonoid op a, KnownNat n) =>
-  Proxy op ->
-  Proxy a ->
+  forall acc n m e.
+  (CmdCUDA m e, TensorScalar acc, KnownNat n) =>
+  m (e acc) ->
+  (e acc -> e acc -> m (e acc)) ->
   Proxy n ->
   Int ->
-  (e Int64 -> m (e (MonoidAcc op a))) ->
-  e (Ptr (MonoidAcc op a)) ->
-  Maybe (e (Ptr (MonoidAcc op a))) ->
+  (e Int64 -> m (e acc)) ->
+  e (Ptr acc) ->
+  Maybe (e (Ptr acc)) ->
   m ()
-cudaKoggeStoneAccBlockKernelWith pOp pA pCap nElems readSrc dstPtr mTotalsPtr =
-  withJanusType @(MonoidAcc op a) @e $ do
+cudaKoggeStoneAccBlockKernelWith emptyM combineM pCap nElems readSrc dstPtr mTotalsPtr =
+  withJanusType @acc @e $ do
     let cap = fromIntegral (natVal pCap) :: Int
     ti <- ask
     let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
         bid = toIntegral (_cudaThreadInfoBlockIdxX ti) :: e Int64
         gIdx = bid * fromIntegral cap + tid
         nE = fromIntegral nElems :: e Int64
-    inRef <- newRef (monoidEmpty pOp pA)
+    inRef <- emptyM >>= newRef
     whenM_ (gIdx `lt` nE) $
       readSrc gIdx >>= writeRef inRef
     inVal <- readRef inRef
-    accVal <- cudaWarpBlockScanAcc pOp pA pCap tid inVal
+    accVal <- cudaWarpBlockScanAcc @acc emptyM combineM pCap tid inVal
     whenM_ (gIdx `lt` nE) $
       JM.pokeElemOff dstPtr accVal gIdx
     case mTotalsPtr of
@@ -1565,48 +1579,50 @@ cudaKoggeStoneAccBlockKernelWith pOp pA pCap nElems readSrc dstPtr mTotalsPtr =
           JM.pokeElemOff totPtr accVal bid
 
 launchKoggeStoneAccCUDA ::
-  forall op a baseM.
-  (Monad baseM, TensorMonoid op a) =>
+  forall acc baseM.
+  (Monad baseM, TensorScalar acc) =>
   CUDARunner baseM ->
   CUDAEnvSpec ->
+  DimEnv ->
   Int ->
-  Proxy op ->
-  Proxy a ->
+  Proxy acc ->
+  (forall m e. (CmdCUDA m e) => DimEnv -> m (e acc)) ->
+  (forall m e. (CmdCUDA m e) => DimEnv -> e acc -> e acc -> m (e acc)) ->
   Int ->
   Int -> -- srcOff (bytes in scratch)
   Int -> -- dstOff (bytes in scratch)
   Int -> -- scratchOff (bytes in scratch)
   baseM ()
-launchKoggeStoneAccCUDA runner envSpec blkCap pOp pA nElems srcOff dstOff scratchOff
+launchKoggeStoneAccCUDA runner envSpec dEnv blkCap pAcc emptyM combineM nElems srcOff dstOff scratchOff
   | nElems <= blkCap =
       let cap = nextPow2 (max 1 nElems)
        in case someNatVal (fromIntegral cap) of
             SomeNat pCap ->
               launchWithEnv runner envSpec (mkLaunch2D 1 1 cap 1) $ \(env :: LowerEnv cudaM e) ->
-                withJanusType @(MonoidAcc op a) @e $
+                withJanusType @acc @e $
                   let srcP = fromVoidPtr (toVoidPtr (ptrAdd (leScratch env) (fromIntegral srcOff)))
                       dstP = fromVoidPtr (toVoidPtr (ptrAdd (leScratch env) (fromIntegral dstOff)))
-                   in cudaKoggeStoneAccBlockKernel pOp pA pCap nElems srcP dstP Nothing
+                   in cudaKoggeStoneAccBlockKernel @acc (emptyM dEnv) (combineM dEnv) pCap nElems srcP dstP Nothing
   | otherwise =
       let nBlocks = (nElems + blkCap - 1) `div` blkCap
           align64 n = if n <= 0 then 0 else ((n + 63) `div` 64) * 64
-          blkBytes = align64 (nBlocks * sizeOf (undefined :: MonoidAcc op a))
+          blkBytes = align64 (nBlocks * sizeOf (undefined :: acc))
           totOff = scratchOff
           prefOff = scratchOff + blkBytes
           subScratchOff = scratchOff + 2 * blkBytes
        in case someNatVal (fromIntegral blkCap) of
             SomeNat pCap -> do
               launchWithEnv runner envSpec (mkLaunch2D nBlocks 1 blkCap 1) $ \(env :: LowerEnv cudaM e) ->
-                withJanusType @(MonoidAcc op a) @e $
+                withJanusType @acc @e $
                   let srcP = fromVoidPtr (toVoidPtr (ptrAdd (leScratch env) (fromIntegral srcOff)))
                       dstP = fromVoidPtr (toVoidPtr (ptrAdd (leScratch env) (fromIntegral dstOff)))
                       totP = fromVoidPtr (toVoidPtr (ptrAdd (leScratch env) (fromIntegral totOff)))
-                   in cudaKoggeStoneAccBlockKernel pOp pA pCap nElems srcP dstP (Just totP)
-              launchKoggeStoneAccCUDA runner envSpec blkCap pOp pA nBlocks totOff prefOff subScratchOff
+                   in cudaKoggeStoneAccBlockKernel @acc (emptyM dEnv) (combineM dEnv) pCap nElems srcP dstP (Just totP)
+              launchKoggeStoneAccCUDA runner envSpec dEnv blkCap pAcc emptyM combineM nBlocks totOff prefOff subScratchOff
               launchWithEnv runner envSpec (mkLaunch2D nBlocks 1 blkCap 1) $ \(env :: LowerEnv cudaM e) ->
-                withJanusType @(MonoidAcc op a) @e $ do
-                  let prefP = fromVoidPtr (toVoidPtr (ptrAdd (leScratch env) (fromIntegral prefOff))) :: e (Ptr (MonoidAcc op a))
-                      dstP = fromVoidPtr (toVoidPtr (ptrAdd (leScratch env) (fromIntegral dstOff))) :: e (Ptr (MonoidAcc op a))
+                withJanusType @acc @e $ do
+                  let prefP = fromVoidPtr (toVoidPtr (ptrAdd (leScratch env) (fromIntegral prefOff))) :: e (Ptr acc)
+                      dstP = fromVoidPtr (toVoidPtr (ptrAdd (leScratch env) (fromIntegral dstOff))) :: e (Ptr acc)
                   ti <- ask
                   let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
                       bid = toIntegral (_cudaThreadInfoBlockIdxX ti) :: e Int64
@@ -1615,68 +1631,74 @@ launchKoggeStoneAccCUDA runner envSpec blkCap pOp pA nElems srcOff dstOff scratc
                   whenM_ ((bid `gt` 0) `land` (gIdx `lt` nE)) $ do
                     pref <- JM.peekElemOff prefP (bid - 1)
                     cur <- JM.peekElemOff dstP gIdx
-                    JM.pokeElemOff dstP (monoidCombine @op @a pOp pref cur) gIdx
+                    comb <- combineM dEnv pref cur
+                    JM.pokeElemOff dstP comb gIdx
 
 launchMultiBlockKoggeStoneCUDA ::
-  forall op a baseM.
-  (Monad baseM, TensorMonoid op a) =>
+  forall a baseM.
+  (Monad baseM, TensorScalar a) =>
   CUDARunner baseM ->
   CUDAEnvSpec ->
+  DimEnv ->
   Int ->
-  Proxy op ->
+  MonoidSpec a ->
   Int ->
   CUDABufRef ->
   CUDABufRef ->
   Int -> -- extraBaseOff
   baseM ()
-launchMultiBlockKoggeStoneCUDA runner envSpec blkCap pOp nElems srcRef dstRef extraBaseOff = do
-  let align64 n = if n <= 0 then 0 else ((n + 63) `div` 64) * 64
-      nBlocks = (nElems + blkCap - 1) `div` blkCap
-      accBytes = align64 (nElems * sizeOf (undefined :: MonoidAcc op a))
-      blkBytes = align64 (nBlocks * sizeOf (undefined :: MonoidAcc op a))
-      outOff = extraBaseOff
-      totOff = extraBaseOff + accBytes
-      prefOff = totOff + blkBytes
-      subScratchOff = prefOff + blkBytes
-  case someNatVal (fromIntegral blkCap) of
-    SomeNat pCap -> do
-      -- Pass 1: Fused monoidInject + block-local Kogge-Stone scan (no inOff buffer!)
-      launchWithEnv runner envSpec (mkLaunch2D nBlocks 1 blkCap 1) $ \(env :: LowerEnv cudaM e) ->
-        withJanusType @a @e $
-          withJanusType @(MonoidAcc op a) @e $
-            let srcP = resolveBufRef @a env srcRef
-                dstP = fromVoidPtr (toVoidPtr (ptrAdd (leScratch env) (fromIntegral outOff)))
-                totP = fromVoidPtr (toVoidPtr (ptrAdd (leScratch env) (fromIntegral totOff)))
-             in cudaKoggeStoneAccBlockKernelWith
-                  pOp
-                  (Proxy @a)
-                  pCap
-                  nElems
-                  (\gIdx -> monoidInject @op @a pOp <$> JM.peekElemOff srcP gIdx)
-                  dstP
-                  (Just totP)
-      -- Pass 2: Recursive scan of per-block totals
-      launchKoggeStoneAccCUDA runner envSpec blkCap pOp (Proxy @a) nBlocks totOff prefOff subScratchOff
-      -- Pass 3: Fused block-prefix add + monoidFinalize -> final output!
-      launchWithEnv runner envSpec (mkLaunch2D nBlocks 1 blkCap 1) $ \(env :: LowerEnv cudaM e) ->
-        withJanusType @a @e $
-          withJanusType @(MonoidAcc op a) @e $ do
-            let prefP = fromVoidPtr (toVoidPtr (ptrAdd (leScratch env) (fromIntegral prefOff))) :: e (Ptr (MonoidAcc op a))
-                bufOut = fromVoidPtr (toVoidPtr (ptrAdd (leScratch env) (fromIntegral outOff))) :: e (Ptr (MonoidAcc op a))
-                dstP = resolveBufRef @a env dstRef
-            ti <- ask
-            let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
-                bid = toIntegral (_cudaThreadInfoBlockIdxX ti) :: e Int64
-                gIdx = bid * fromIntegral blkCap + tid
-                nE = fromIntegral nElems :: e Int64
-            whenM_ (gIdx `lt` nE) $ do
-              cur <- JM.peekElemOff bufOut gIdx
-              accRef <- newRef cur
-              whenM_ (bid `gt` 0) $ do
-                pref <- JM.peekElemOff prefP (bid - 1)
-                writeRef accRef (monoidCombine @op @a pOp pref cur)
-              accV <- readRef accRef
-              JM.pokeElemOff dstP (monoidFinalize @op @a pOp accV) gIdx
+launchMultiBlockKoggeStoneCUDA runner envSpec dEnv blkCap mon nElems srcRef dstRef extraBaseOff =
+  case lowerMonoidSpec mon of
+    LoweredMonoid (pAcc :: Proxy acc) emptyM injectM combineM finalizeM -> do
+      let align64 n = if n <= 0 then 0 else ((n + 63) `div` 64) * 64
+          nBlocks = (nElems + blkCap - 1) `div` blkCap
+          accBytes = align64 (nElems * sizeOf (undefined :: acc))
+          blkBytes = align64 (nBlocks * sizeOf (undefined :: acc))
+          outOff = extraBaseOff
+          totOff = extraBaseOff + accBytes
+          prefOff = totOff + blkBytes
+          subScratchOff = prefOff + blkBytes
+      case someNatVal (fromIntegral blkCap) of
+        SomeNat pCap -> do
+          -- Pass 1: Fused injectM + block-local Kogge-Stone scan (no inOff buffer!)
+          launchWithEnv runner envSpec (mkLaunch2D nBlocks 1 blkCap 1) $ \(env :: LowerEnv cudaM e) ->
+            withJanusType @a @e $
+              withJanusType @acc @e $
+                let srcP = resolveBufRef @a env srcRef
+                    dstP = fromVoidPtr (toVoidPtr (ptrAdd (leScratch env) (fromIntegral outOff)))
+                    totP = fromVoidPtr (toVoidPtr (ptrAdd (leScratch env) (fromIntegral totOff)))
+                 in cudaKoggeStoneAccBlockKernelWith @acc
+                      (emptyM dEnv)
+                      (combineM dEnv)
+                      pCap
+                      nElems
+                      (\gIdx -> JM.peekElemOff srcP gIdx >>= injectM dEnv)
+                      dstP
+                      (Just totP)
+          -- Pass 2: Recursive scan of per-block totals
+          launchKoggeStoneAccCUDA runner envSpec dEnv blkCap pAcc emptyM combineM nBlocks totOff prefOff subScratchOff
+          -- Pass 3: Fused block-prefix add + finalizeM -> final output!
+          launchWithEnv runner envSpec (mkLaunch2D nBlocks 1 blkCap 1) $ \(env :: LowerEnv cudaM e) ->
+            withJanusType @a @e $
+              withJanusType @acc @e $ do
+                let prefP = fromVoidPtr (toVoidPtr (ptrAdd (leScratch env) (fromIntegral prefOff))) :: e (Ptr acc)
+                    bufOut = fromVoidPtr (toVoidPtr (ptrAdd (leScratch env) (fromIntegral outOff))) :: e (Ptr acc)
+                    dstP = resolveBufRef @a env dstRef
+                ti <- ask
+                let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+                    bid = toIntegral (_cudaThreadInfoBlockIdxX ti) :: e Int64
+                    gIdx = bid * fromIntegral blkCap + tid
+                    nE = fromIntegral nElems :: e Int64
+                whenM_ (gIdx `lt` nE) $ do
+                  cur <- JM.peekElemOff bufOut gIdx
+                  accRef <- newRef cur
+                  whenM_ (bid `gt` 0) $ do
+                    pref <- JM.peekElemOff prefP (bid - 1)
+                    comb <- combineM dEnv pref cur
+                    writeRef accRef comb
+                  accV <- readRef accRef
+                  fin <- finalizeM dEnv accV
+                  JM.pokeElemOff dstP fin gIdx
 
 cudaCopyKernel :: forall a m e. (CmdCUDA m e, TensorScalar a) => Int -> e (Ptr a) -> e (Ptr a) -> m ()
 cudaCopyKernel nElems srcP dstP =
@@ -1688,35 +1710,45 @@ cudaCopyKernel nElems srcP dstP =
       let i = tid0 + k * stride
       whenM_ (i `lt` nE) (JM.peekElemOff srcP i >>= \v -> JM.pokeElemOff dstP v i)
 
-cudaFillZeroKernel ::
-  forall op a m e.
-  (CmdCUDA m e, TensorCommMonoid op a) =>
-  Proxy op ->
+cudaFillValKernel ::
+  forall a m e.
+  (CmdCUDA m e, TensorScalar a) =>
+  m (e a) ->
   Int ->
   e (Ptr a) ->
   m ()
-cudaFillZeroKernel pOp nElems outP =
+cudaFillValKernel mkZero nElems outP =
   withJanusType @a @e $ do
     (tid0, stride) <- globalThreadId1D
     let nE = fromIntegral nElems :: e Int64
         iters = (nE + stride - 1) `quotient` stride
-        z = commMonoidZeroVal pOp (Proxy @a)
+    z <- mkZero
     rangeM 0 iters $ \k -> do
       let i = tid0 + k * stride
       whenM_ (i `lt` nE) (JM.pokeElemOff outP z i)
 
+cudaFillZeroKernel ::
+  forall a m e.
+  (CmdCUDA m e, TensorScalar a) =>
+  DimEnv ->
+  MonoidSpec a ->
+  Int ->
+  e (Ptr a) ->
+  m ()
+cudaFillZeroKernel dEnv mon = cudaFillValKernel (evalMonoidEmptyValE dEnv mon)
+
 launchAccumCUDA ::
-  forall op i a baseM.
-  (Monad baseM, TensorCommMonoid op a) =>
+  forall i a baseM.
+  (Monad baseM, TensorScalar a) =>
   CUDARunner baseM ->
   CUDAEnvSpec ->
   CUDACompileConfig ->
   DimEnv ->
-  Proxy op ->
+  MonoidSpec a ->
   CUDABufRef ->
   [AccumStmt i a] ->
   baseM ()
-launchAccumCUDA runner envSpec cfg dEnv pOp outRef = mapM_ go
+launchAccumCUDA runner envSpec cfg dEnv mon outRef = mapM_ go
   where
     go = \case
       AccumParFor sh v body -> do
@@ -1728,33 +1760,34 @@ launchAccumCUDA runner envSpec cfg dEnv pOp outRef = mapM_ go
           rangeM 0 iters $ \k -> do
             let j = tid0 + k * stride
             whenM_ (j `lt` nE) $
-              execAccumBodyCUDA pOp outRef (env {leIxVars = IM.insert v j (leIxVars env)}) body
+              execAccumBodyCUDA mon outRef (env {leIxVars = IM.insert v j (leIxVars env)}) body
       other ->
         launchWithEnv runner envSpec (mkLaunch1D 1 1) $ \env ->
-          execAccumBodyCUDA pOp outRef env [other]
+          execAccumBodyCUDA mon outRef env [other]
 
 execAccumBodyCUDA ::
-  forall op i a m e.
-  (CmdCUDA m e, TensorCommMonoid op a) =>
-  Proxy op ->
+  forall i a m e.
+  (CmdCUDA m e, TensorScalar a) =>
+  MonoidSpec a ->
   CUDABufRef ->
   LowerEnv m e ->
   [AccumStmt i a] ->
   m ()
-execAccumBodyCUDA pOp outRef env = mapM_ go
+execAccumBodyCUDA mon outRef env = mapM_ go
   where
+    dEnv = leDimEnv env
     go = \case
       AccumWrite ix valE ->
         withJanusType @a @e $ do
           ord <- evalIxE env ix
           val <- evalExprE env valE
           case outRef of
-            BufDigest dig -> atomicUpdateDigestElemE @op @a pOp env dig ord val
-            _ -> monoidAtomicUpdate pOp (ptrIndex (resolveBufRef @a env outRef) ord) val
+            BufDigest dig -> atomicUpdateDigestElemE @a mon env dig ord val
+            _ -> monoidSpecAtomicUpdate dEnv mon (ptrIndex (resolveBufRef @a env outRef) ord) val
       AccumParFor sh v body -> do
-        let n = fromIntegral (sixEvalSize (leDimEnv env) sh) :: e Int64
+        let n = fromIntegral (sixEvalSize dEnv sh) :: e Int64
         rangeM 0 n $ \j ->
-          execAccumBodyCUDA pOp outRef (env {leIxVars = IM.insert v j (leIxVars env)}) body
+          execAccumBodyCUDA mon outRef (env {leIxVars = IM.insert v j (leIxVars env)}) body
       AccumWhen c body -> do
         cond <- evalExprE env c
         whenM_ cond (mapM_ go body)
@@ -1852,10 +1885,10 @@ cudaCoopSTHooks pBlk inPar =
                     _ <- evalSTStmtsWithHooks innerHooks extraBuf curOff env1 inits body
                     pure ()
                 syncBlock,
-          sthReduce = \pOp sh v bodyE rid curEnv ->
+          sthReduce = \mon sh v bodyE rid curEnv ->
             if inPar
-              then evalSTReduceSerial pOp sh v bodyE rid curEnv
-              else cudaCoopSTReduce pBlk pOp sh v bodyE rid curEnv,
+              then evalSTReduceSerial mon sh v bodyE rid curEnv
+              else cudaCoopSTReduce pBlk mon sh v bodyE rid curEnv,
           sthContractUpdate = \pSR mode sA sB sC tri curEnv ->
             if inPar
               then evalSTContractUpdateGeneric pSR mode sA sB sC tri curEnv
@@ -1863,47 +1896,54 @@ cudaCoopSTHooks pBlk inPar =
         }
 
 cudaCoopSTReduce ::
-  forall blk op i a m e.
-  (CmdCUDA m e, KnownNat blk, TensorMonoid op a) =>
+  forall blk i a m e.
+  (CmdCUDA m e, KnownNat blk, TensorScalar a) =>
   Proxy blk ->
-  Proxy op ->
+  MonoidSpec a ->
   SIx i ->
   Int ->
   RawExpr a ->
   Int ->
   LowerEnv m e ->
   m ()
-cudaCoopSTReduce pBlk pOp sh v bodyE rid curEnv =
-  withJanusType @a @e $
-    withJanusType @(MonoidAcc op a) @e $ do
-      let blkSz = fromIntegral (natVal pBlk) :: Int
-      ti <- ask
-      let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
-          stride = fromIntegral blkSz :: e Int64
-          nE = fromIntegral (sixEvalSize (leDimEnv curEnv) sh) :: e Int64
-          iters = (nE + stride - 1) `quotient` stride
-      withSharedArray pBlk $ \(smem :: e (Ptr (MonoidAcc op a))) -> do
-        accRef <- newRef (monoidEmpty pOp (Proxy @a))
-        rangeM 0 iters $ \k -> do
-          let idx = tid + k * stride
-          whenM_ (idx `lt` nE) $ do
-            val <- evalExprE (curEnv {leIxVars = IM.insert v idx (leIxVars curEnv)}) bodyE
-            cur <- readRef accRef
-            writeRef accRef (monoidCombine @op @a pOp cur (monoidInject @op @a pOp val))
-        localAcc <- readRef accRef
-        syncBlock
-        JM.pokeElemOff smem localAcc tid
-        syncBlock
-        let treeSteps = takeWhile (>= 1) (iterate (`div` 2) (blkSz `div` 2))
-        forM_ treeSteps $ \half -> do
-          whenM_ (tid `lt` fromIntegral half) $ do
-            aVal <- JM.peekElemOff smem tid
-            bVal <- JM.peekElemOff smem (tid + fromIntegral half)
-            JM.pokeElemOff smem (monoidCombine @op @a pOp aVal bVal) tid
-          syncBlock
-        finAcc <- JM.peekElemOff smem 0
-        syncBlock
-        writeSTRefVal curEnv rid (monoidFinalize @op @a pOp finAcc)
+cudaCoopSTReduce pBlk mon sh v bodyE rid curEnv =
+  case lowerMonoidSpec mon of
+    LoweredMonoid (_ :: Proxy acc) emptyM injectM combineM finalizeM ->
+      withJanusType @a @e $
+        withJanusType @acc @e $ do
+          let blkSz = fromIntegral (natVal pBlk) :: Int
+              dEnv = leDimEnv curEnv
+          ti <- ask
+          let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+              stride = fromIntegral blkSz :: e Int64
+              nE = fromIntegral (sixEvalSize dEnv sh) :: e Int64
+              iters = (nE + stride - 1) `quotient` stride
+          withSharedArray pBlk $ \(smem :: e (Ptr acc)) -> do
+            accRef <- emptyM dEnv >>= newRef
+            rangeM 0 iters $ \k -> do
+              let idx = tid + k * stride
+              whenM_ (idx `lt` nE) $ do
+                val <- evalExprE (curEnv {leIxVars = IM.insert v idx (leIxVars curEnv)}) bodyE
+                cur <- readRef accRef
+                inj <- injectM dEnv val
+                nxt <- combineM dEnv cur inj
+                writeRef accRef nxt
+            localAcc <- readRef accRef
+            syncBlock
+            JM.pokeElemOff smem localAcc tid
+            syncBlock
+            let treeSteps = takeWhile (>= 1) (iterate (`div` 2) (blkSz `div` 2))
+            forM_ treeSteps $ \half -> do
+              whenM_ (tid `lt` fromIntegral half) $ do
+                aVal <- JM.peekElemOff smem tid
+                bVal <- JM.peekElemOff smem (tid + fromIntegral half)
+                comb <- combineM dEnv aVal bVal
+                JM.pokeElemOff smem comb tid
+              syncBlock
+            finAcc <- JM.peekElemOff smem 0
+            syncBlock
+            finVal <- finalizeM dEnv finAcc
+            writeSTRefVal curEnv rid finVal
 
 cudaCoopSTContractUpdate ::
   forall sr a m e.
@@ -2252,9 +2292,9 @@ cudaClusterForKernel nElems ixVar bindings env = do
 
 -- | Parallel block-level associative scan with fused pre-map and post-map.
 cudaClusterAssocScanBlockKernel ::
-  forall op a n m e.
-  (CmdCUDA m e, TensorMonoid op a, KnownNat n) =>
-  Proxy op ->
+  forall a n m e.
+  (CmdCUDA m e, TensorScalar a, KnownNat n) =>
+  MonoidSpec a ->
   Proxy n ->
   Int ->
   Int ->
@@ -2266,30 +2306,34 @@ cudaClusterAssocScanBlockKernel ::
   [SomeClusterBinding] ->
   LowerEnv m e ->
   m ()
-cudaClusterAssocScanBlockKernel pOp pCap nElems ixVar preBs inE dig sVar isMan postBs env =
-  withJanusType @a @e $
-    withJanusType @(MonoidAcc op a) @e $ do
-      ti <- ask
-      let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
-          nE = fromIntegral nElems :: e Int64
-      inRef <- newRef (monoidEmpty pOp (Proxy @a))
-      whenM_ (tid `lt` nE) $ do
-        let env0 = env {leIxVars = IM.insert ixVar tid (leIxVars env)}
-        env1 <- evalClusterBindings env0 tid preBs
-        v <- evalExprE env1 inE
-        writeRef inRef (monoidInject @op @a pOp v)
-      inVal <- readRef inRef
-      accVal <- cudaWarpBlockScanAcc pOp (Proxy @a) pCap tid inVal
-      whenM_ (tid `lt` nE) $ do
-        let fin = monoidFinalize @op @a pOp accVal
-        when isMan $ writeDigestElemE @a env dig fin tid
-        let envPost =
-              env
-                { leIxVars = IM.insert ixVar tid (leIxVars env),
-                  leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars env)
-                }
-        _ <- evalClusterBindings envPost tid postBs
-        pure ()
+cudaClusterAssocScanBlockKernel mon pCap nElems ixVar preBs inE dig sVar isMan postBs env =
+  case lowerMonoidSpec mon of
+    LoweredMonoid (_ :: Proxy acc) emptyM injectM combineM finalizeM ->
+      withJanusType @a @e $
+        withJanusType @acc @e $ do
+          let dEnv = leDimEnv env
+          ti <- ask
+          let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+              nE = fromIntegral nElems :: e Int64
+          inRef <- emptyM dEnv >>= newRef
+          whenM_ (tid `lt` nE) $ do
+            let env0 = env {leIxVars = IM.insert ixVar tid (leIxVars env)}
+            env1 <- evalClusterBindings env0 tid preBs
+            v <- evalExprE env1 inE
+            inj <- injectM dEnv v
+            writeRef inRef inj
+          inVal <- readRef inRef
+          accVal <- cudaWarpBlockScanAcc @acc (emptyM dEnv) (combineM dEnv) pCap tid inVal
+          whenM_ (tid `lt` nE) $ do
+            fin <- finalizeM dEnv accVal
+            when isMan $ writeDigestElemE @a env dig fin tid
+            let envPost =
+                  env
+                    { leIxVars = IM.insert ixVar tid (leIxVars env),
+                      leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars env)
+                    }
+            _ <- evalClusterBindings envPost tid postBs
+            pure ()
 
 -- | Grid-stride fused source-loop + horizontal atomic scatter kernel.
 cudaClusterScatterKernel ::
@@ -2311,11 +2355,11 @@ cudaClusterScatterKernel nSrc srcVar preBs scats env = do
       let env0 = env {leIxVars = IM.insert srcVar j (leIxVars env)}
       env1 <- evalClusterBindings env0 j preBs
       mapM_
-        ( (\(SomeScatterOp sDig (SomeCommMonoid (pOp :: Proxy op)) _ _ _ dstIx (valE :: RawExpr scA)) ->
+        ( (\(SomeScatterOp sDig sMon _ _ _ dstIx (valE :: RawExpr scA)) ->
             withJanusType @scA @e $ do
               dstOrd <- evalIxE env1 dstIx
               val <- evalExprE env1 valE
-              atomicUpdateDigestElemE @op @scA pOp env1 sDig dstOrd val
+              atomicUpdateDigestElemE @scA sMon env1 sDig dstOrd val
           ) :: SomeScatterOp -> m ()
         )
         scats
@@ -2444,7 +2488,14 @@ runMultiClusterPlanWithRunner runner cfg dEnv inputNames outDigs plan = do
 
 data SomeCUDAScanRef (m :: K.Type -> K.Type) (e :: K.Type -> K.Type) where
   SomeCUDAScanRef :: (TensorScalar a) => !(Ref m e a) -> SomeCUDAScanRef m e
-  SomeCUDAAssocRef :: (TensorMonoid op a) => !(Proxy op) -> !(Proxy a) -> !(Ref m e (MonoidAcc op a)) -> SomeCUDAScanRef m e
+  SomeCUDAAssocRef ::
+    (TensorScalar a, TensorScalar acc) =>
+    !(Proxy a) ->
+    !(e a -> m (e acc)) ->
+    !(e acc -> e acc -> m (e acc)) ->
+    !(e acc -> m (e a)) ->
+    !(Ref m e acc) ->
+    SomeCUDAScanRef m e
 
 launchClusterCUDA ::
   forall baseM.
@@ -2632,8 +2683,9 @@ launchClusterCUDA runner envSpec cfg mClSched dEnv extraBaseOff = \case
                                   pure ()
               _ ->
                 case matchTopReduce dEnv specHasCustomLay bindings of
-                  Just (TopReduceMatch (pOp :: Proxy redOp) (pA :: Proxy redA) redDim redVar body dig sVar isMan postBs _ _)
-                    | redDim >= 32 && cudaBlockSize cfg >= 32 && monoidSupportsWarpShfl pOp pA ->
+                  Just (TopReduceMatch mon (_ :: Proxy redA) redDim redVar body dig sVar isMan postBs _ _)
+                    | LoweredMonoid (pAcc :: Proxy redAcc) emptyM injectM combineM finalizeM <- lowerMonoidSpec mon,
+                      redDim >= 32 && cudaBlockSize cfg >= 32 && monoidSupportsWarpShfl pAcc ->
                         if nElems == 1 && redDim >= 64
                           then
                             -- Block-level warp-shuffle + shared-memory tree reduction for
@@ -2642,7 +2694,7 @@ launchClusterCUDA runner envSpec cfg mClSched dEnv extraBaseOff = \case
                                 nWarps = redBlk `div` 32
                              in launchWithEnvBounds runner envSpec (mkLaunch2D 1 1 redBlk 1) mBounds $ \(env :: LowerEnv cudaM e) ->
                                   withJanusType @redA @e $
-                                    withJanusType @(MonoidAcc redOp redA) @e $ do
+                                    withJanusType @redAcc @e $ do
                                       ti <- ask
                                       let tx = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
                                           lane = tx `remainder` 32
@@ -2651,35 +2703,37 @@ launchClusterCUDA runner envSpec cfg mClSched dEnv extraBaseOff = \case
                                           redDimE = fromIntegral redDim :: e Int64
                                           iters = (redDimE + redBlkE - 1) `quotient` redBlkE
                                           envOut = env {leIxVars = IM.insert ixVar 0 (leIxVars env)}
-                                      accRef <- newRef (monoidEmpty pOp pA)
+                                      accRef <- emptyM dEnv >>= newRef
                                       rangeM 0 iters $ \step -> do
                                         let k = tx + step * redBlkE
                                         whenM_ (k `lt` redDimE) $ do
                                           v <- evalExprE (envOut {leIxVars = IM.insert redVar k (leIxVars envOut)}) body
                                           cur <- readRef accRef
-                                          writeRef accRef (monoidCombine @redOp @redA pOp cur (monoidInject @redOp @redA pOp v))
+                                          inj <- injectM dEnv v
+                                          nxt <- combineM dEnv cur inj
+                                          writeRef accRef nxt
                                       wIn <- readRef accRef
-                                      (_, wOut) <- cudaWarpReduceVal @redOp @redA pOp wIn
+                                      (_, wOut) <- cudaWarpReduceVal @redAcc (combineM dEnv) wIn
                                       if nWarps == 1
                                         then
                                           whenM_ (tx `eq` 0) $ do
-                                            let fin = monoidFinalize @redOp @redA pOp wOut
+                                            fin <- finalizeM dEnv wOut
                                             when isMan $ writeDigestElemE @redA envOut dig fin 0
                                             let envPost = envOut {leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars envOut)}
                                             _ <- evalClusterBindings envPost 0 postBs
                                             pure ()
-                                        else withSharedArray (Proxy @33) $ \(sWarps :: e (Ptr (MonoidAcc redOp redA))) -> do
+                                        else withSharedArray (Proxy @33) $ \(sWarps :: e (Ptr redAcc)) -> do
                                           whenM_ (lane `eq` 0) $
                                             JM.pokeElemOff sWarps wOut warpId
                                           syncBlock
                                           whenM_ (warpId `eq` 0) $ do
-                                            bRef <- newRef (monoidEmpty pOp pA)
+                                            bRef <- emptyM dEnv >>= newRef
                                             whenM_ (lane `lt` fromIntegral nWarps) $
                                               JM.peekElemOff sWarps lane >>= writeRef bRef
                                             bIn <- readRef bRef
-                                            (_, bOut) <- cudaWarpReduceVal @redOp @redA pOp bIn
+                                            (_, bOut) <- cudaWarpReduceVal @redAcc (combineM dEnv) bIn
                                             whenM_ (lane `eq` 0) $ do
-                                              let fin = monoidFinalize @redOp @redA pOp bOut
+                                              fin <- finalizeM dEnv bOut
                                               when isMan $ writeDigestElemE @redA envOut dig fin 0
                                               let envPost = envOut {leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars envOut)}
                                               _ <- evalClusterBindings envPost 0 postBs
@@ -2692,7 +2746,7 @@ launchClusterCUDA runner envSpec cfg mClSched dEnv extraBaseOff = \case
                                 nBlks = max 1 ((nElems + warpsPerBlk - 1) `div` warpsPerBlk)
                              in launchWithEnvBounds runner envSpec (mkLaunch2D nBlks 1 redBlk 1) mBounds $ \(env :: LowerEnv cudaM e) ->
                                   withJanusType @redA @e $
-                                    withJanusType @(MonoidAcc redOp redA) @e $ do
+                                    withJanusType @redAcc @e $ do
                                       ti <- ask
                                       let tx = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
                                           bx = toIntegral (_cudaThreadInfoBlockIdxX ti) :: e Int64
@@ -2703,17 +2757,19 @@ launchClusterCUDA runner envSpec cfg mClSched dEnv extraBaseOff = \case
                                           iters = (redDimE + 31) `quotient` 32
                                       whenM_ (outI `lt` fromIntegral nElems) $ do
                                         let envOut = env {leIxVars = IM.insert ixVar outI (leIxVars env)}
-                                        accRef <- newRef (monoidEmpty pOp pA)
+                                        accRef <- emptyM dEnv >>= newRef
                                         rangeM 0 iters $ \step -> do
                                           let k = lane + step * 32
                                           whenM_ (k `lt` redDimE) $ do
                                             v <- evalExprE (envOut {leIxVars = IM.insert redVar k (leIxVars envOut)}) body
                                             cur <- readRef accRef
-                                            writeRef accRef (monoidCombine @redOp @redA pOp cur (monoidInject @redOp @redA pOp v))
+                                            inj <- injectM dEnv v
+                                            nxt <- combineM dEnv cur inj
+                                            writeRef accRef nxt
                                         wIn <- readRef accRef
-                                        (_, wOut) <- cudaWarpReduceVal @redOp @redA pOp wIn
+                                        (_, wOut) <- cudaWarpReduceVal @redAcc (combineM dEnv) wIn
                                         whenM_ (lane `eq` 0) $ do
-                                          let fin = monoidFinalize @redOp @redA pOp wOut
+                                          fin <- finalizeM dEnv wOut
                                           when isMan $ writeDigestElemE @redA envOut dig fin outI
                                           let envPost = envOut {leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars envOut)}
                                           _ <- evalClusterBindings envPost outI postBs
@@ -2748,7 +2804,7 @@ launchClusterCUDA runner envSpec cfg mClSched dEnv extraBaseOff = \case
         let env0 = env {leIxVars = IM.insert ixVar i (leIxVars env)}
         _ <- execSeqStepsCUDA i env0 refMap indexedSteps
         pure ()
-  ClusterAssocScan _ (SomeMonoid (pOp :: Proxy op)) _ nElems ixVar preBs (inE :: RawExpr elemA) dig sVar isMan _ postBs _ ->
+  ClusterAssocScan _ mon _ nElems ixVar preBs (inE :: RawExpr elemA) dig sVar isMan _ postBs _ ->
     let mGpuSched = case mClSched of
           Just (ClusterScheduleGPU gs) -> Just gs
           _ -> Nothing
@@ -2765,65 +2821,68 @@ launchClusterCUDA runner envSpec cfg mClSched dEnv extraBaseOff = \case
              in case someNatVal (fromIntegral cap) of
                   SomeNat pCap ->
                     launchWithEnvBounds runner envSpec (mkLaunch2D 1 1 cap 1) (fmap (\(_, mb) -> (cap, mb)) mBounds) $ \env ->
-                      cudaClusterAssocScanBlockKernel pOp pCap nElems ixVar preBs inE dig sVar isMan postBs env
-          else do
-            let align64 n = if n <= 0 then 0 else ((n + 63) `div` 64) * 64
-                nBlocks = (nElems + blkCap - 1) `div` blkCap
-                accBytes = align64 (nElems * sizeOf (undefined :: MonoidAcc op elemA))
-                blkBytes = align64 (nBlocks * sizeOf (undefined :: MonoidAcc op elemA))
-                outOff = extraBaseOff
-                totOff = extraBaseOff + accBytes
-                prefOff = totOff + blkBytes
-                subScratchOff = prefOff + blkBytes
-            case someNatVal (fromIntegral blkCap) of
-              SomeNat pCap -> do
-                -- Pass 1: Fused preBs + monoidInject + warp-shuffle/bank-padded block scan
-                launchWithEnvBounds runner envSpec (mkLaunch2D nBlocks 1 blkCap 1) mBounds $ \(env :: LowerEnv cudaM e) ->
-                  withJanusType @elemA @e $
-                    withJanusType @(MonoidAcc op elemA) @e $
-                      let dstP = fromVoidPtr (toVoidPtr (ptrAdd (leScratch env) (fromIntegral outOff)))
-                          totP = fromVoidPtr (toVoidPtr (ptrAdd (leScratch env) (fromIntegral totOff)))
-                          readSrc gIdx = do
-                            let env0 = env {leIxVars = IM.insert ixVar gIdx (leIxVars env)}
-                            env1 <- evalClusterBindings env0 gIdx preBs
-                            v <- evalExprE env1 inE
-                            pure (monoidInject @op @elemA pOp v)
-                       in cudaKoggeStoneAccBlockKernelWith pOp (Proxy @elemA) pCap nElems readSrc dstP (Just totP)
-                -- Pass 2: Recursive scan of per-block totals
-                launchKoggeStoneAccCUDA runner envSpec blkCap pOp (Proxy @elemA) nBlocks totOff prefOff subScratchOff
-                -- Pass 3: Fused block-prefix add + monoidFinalize + postBs epilogue
-                -- (eliminating 2nd DRAM pass & 4th kernel!)
-                launchWithEnv runner envSpec (mkLaunch2D nBlocks 1 blkCap 1) $ \(env :: LowerEnv cudaM e) ->
-                  withJanusType @elemA @e $
-                    withJanusType @(MonoidAcc op elemA) @e $ do
-                      let prefP = fromVoidPtr (toVoidPtr (ptrAdd (leScratch env) (fromIntegral prefOff))) :: e (Ptr (MonoidAcc op elemA))
-                          bufOut = fromVoidPtr (toVoidPtr (ptrAdd (leScratch env) (fromIntegral outOff))) :: e (Ptr (MonoidAcc op elemA))
-                      ti <- ask
-                      let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
-                          bid = toIntegral (_cudaThreadInfoBlockIdxX ti) :: e Int64
-                          gIdx = bid * fromIntegral blkCap + tid
-                          nE = fromIntegral nElems :: e Int64
-                      whenM_ (gIdx `lt` nE) $ do
-                        cur <- JM.peekElemOff bufOut gIdx
-                        accRef <- newRef cur
-                        whenM_ (bid `gt` 0) $ do
-                          pref <- JM.peekElemOff prefP (bid - 1)
-                          writeRef accRef (monoidCombine @op @elemA pOp pref cur)
-                        accV <- readRef accRef
-                        let fin = monoidFinalize @op @elemA pOp accV
-                        when isMan $ writeDigestElemE @elemA env dig fin gIdx
-                        let env1 =
-                              env
-                                { leIxVars = IM.insert ixVar gIdx (leIxVars env),
-                                  leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars env)
-                                }
-                        _ <- evalClusterBindings env1 gIdx postBs
-                        pure ()
+                      cudaClusterAssocScanBlockKernel mon pCap nElems ixVar preBs inE dig sVar isMan postBs env
+          else
+            case lowerMonoidSpec mon of
+              LoweredMonoid (pAcc :: Proxy scanAcc) emptyM injectM combineM finalizeM -> do
+                let align64 n = if n <= 0 then 0 else ((n + 63) `div` 64) * 64
+                    nBlocks = (nElems + blkCap - 1) `div` blkCap
+                    accBytes = align64 (nElems * sizeOf (undefined :: scanAcc))
+                    blkBytes = align64 (nBlocks * sizeOf (undefined :: scanAcc))
+                    outOff = extraBaseOff
+                    totOff = extraBaseOff + accBytes
+                    prefOff = totOff + blkBytes
+                    subScratchOff = prefOff + blkBytes
+                case someNatVal (fromIntegral blkCap) of
+                  SomeNat pCap -> do
+                    -- Pass 1: Fused preBs + injectM + warp-shuffle/bank-padded block scan
+                    launchWithEnvBounds runner envSpec (mkLaunch2D nBlocks 1 blkCap 1) mBounds $ \(env :: LowerEnv cudaM e) ->
+                      withJanusType @elemA @e $
+                        withJanusType @scanAcc @e $
+                          let dstP = fromVoidPtr (toVoidPtr (ptrAdd (leScratch env) (fromIntegral outOff)))
+                              totP = fromVoidPtr (toVoidPtr (ptrAdd (leScratch env) (fromIntegral totOff)))
+                              readSrc gIdx = do
+                                let env0 = env {leIxVars = IM.insert ixVar gIdx (leIxVars env)}
+                                env1 <- evalClusterBindings env0 gIdx preBs
+                                v <- evalExprE env1 inE
+                                injectM dEnv v
+                           in cudaKoggeStoneAccBlockKernelWith @scanAcc (emptyM dEnv) (combineM dEnv) pCap nElems readSrc dstP (Just totP)
+                    -- Pass 2: Recursive scan of per-block totals
+                    launchKoggeStoneAccCUDA runner envSpec dEnv blkCap pAcc emptyM combineM nBlocks totOff prefOff subScratchOff
+                    -- Pass 3: Fused block-prefix add + finalizeM + postBs epilogue
+                    -- (eliminating 2nd DRAM pass & 4th kernel!)
+                    launchWithEnv runner envSpec (mkLaunch2D nBlocks 1 blkCap 1) $ \(env :: LowerEnv cudaM e) ->
+                      withJanusType @elemA @e $
+                        withJanusType @scanAcc @e $ do
+                          let prefP = fromVoidPtr (toVoidPtr (ptrAdd (leScratch env) (fromIntegral prefOff))) :: e (Ptr scanAcc)
+                              bufOut = fromVoidPtr (toVoidPtr (ptrAdd (leScratch env) (fromIntegral outOff))) :: e (Ptr scanAcc)
+                          ti <- ask
+                          let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+                              bid = toIntegral (_cudaThreadInfoBlockIdxX ti) :: e Int64
+                              gIdx = bid * fromIntegral blkCap + tid
+                              nE = fromIntegral nElems :: e Int64
+                          whenM_ (gIdx `lt` nE) $ do
+                            cur <- JM.peekElemOff bufOut gIdx
+                            accRef <- newRef cur
+                            whenM_ (bid `gt` 0) $ do
+                              pref <- JM.peekElemOff prefP (bid - 1)
+                              comb <- combineM dEnv pref cur
+                              writeRef accRef comb
+                            accV <- readRef accRef
+                            fin <- finalizeM dEnv accV
+                            when isMan $ writeDigestElemE @elemA env dig fin gIdx
+                            let env1 =
+                                  env
+                                    { leIxVars = IM.insert ixVar gIdx (leIxVars env),
+                                      leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars env)
+                                    }
+                            _ <- evalClusterBindings env1 gIdx postBs
+                            pure ()
   ClusterScatter _ _ nSrc srcVar preBs scats -> do
-    forM_ scats $ \(SomeScatterOp sDig (SomeCommMonoid (pOp :: Proxy op)) _ nDst _ _ (_ :: RawExpr scA)) ->
+    forM_ scats $ \(SomeScatterOp sDig sMon _ nDst _ _ (_ :: RawExpr scA)) ->
       let physDst = specPhysicalSize envSpec sDig nDst
        in launchWithEnv runner envSpec (mkLaunch1D (cudaBlockSize cfg) physDst) $ \env ->
-            cudaFillZeroKernel @op @scA pOp physDst (lookupDigestPtr @scA sDig env)
+            cudaFillZeroKernel @scA dEnv sMon physDst (lookupDigestPtr @scA sDig env)
     launchWithEnv runner envSpec (mkLaunch1D (cudaBlockSize cfg) nSrc) $ \env ->
       cudaClusterScatterKernel nSrc srcVar preBs scats env
   ClusterContract _ dig sVar isMan (SomeSemiring (pSR :: Proxy sr)) spec tree _ _ ixVar prols postBs _ ->
@@ -2831,11 +2890,11 @@ launchClusterCUDA runner envSpec cfg mClSched dEnv extraBaseOff = \case
      in if IM.null prols && null postBs
           then launchContractTreeCUDA runner envSpec cfg mClSched pSR hg spec tree extraBaseOff (BufDigest dig)
           else launchContractClusterCUDA runner envSpec cfg mClSched pSR hg spec tree prols dig sVar isMan ixVar postBs extraBaseOff
-  ClusterRunAccum _ dig (SomeCommMonoid (pOp :: Proxy op)) _ nElems _ (AccumProgram (stms :: [AccumStmt accI accA])) -> do
+  ClusterRunAccum _ dig mon _ nElems _ (AccumProgram (stms :: [AccumStmt accI accA])) -> do
     let physElems = specPhysicalSize envSpec dig nElems
     launchWithEnv runner envSpec (mkLaunch1D (cudaBlockSize cfg) physElems) $ \env ->
-      cudaFillZeroKernel @op @accA pOp physElems (lookupDigestPtr @accA dig env)
-    launchAccumCUDA @op @accI @accA runner envSpec cfg dEnv pOp (BufDigest dig) stms
+      cudaFillZeroKernel @accA dEnv mon physElems (lookupDigestPtr @accA dig env)
+    launchAccumCUDA @accI @accA runner envSpec cfg dEnv mon (BufDigest dig) stms
   ClusterRunST _ (_ :: Proxy stA) dig sVar isMan _ nElems _ (STProgram stms resId) inits ixVar postBs _ ->
     launchSTBlockCUDA runner envSpec cfg stms $ \hooks blkSz env -> do
       let extraBuf = ptrAdd (leScratch env) (fromIntegral extraBaseOff)
@@ -2954,9 +3013,12 @@ launchClusterCUDA runner envSpec cfg mClSched dEnv extraBaseOff = \case
         withJanusType @scA @e $ do
           v0 <- evalExprE env initE
           SomeCUDAScanRef <$> newRef v0
-      SomeSeqAssocScan _ _ _ _ _ (SomeMonoid (pOp :: Proxy op)) (_ :: RawExpr scA) ->
-        withJanusType @(MonoidAcc op scA) @e $
-          SomeCUDAAssocRef pOp (Proxy @scA) <$> newRef (monoidEmpty pOp (Proxy @scA))
+      SomeSeqAssocScan _ _ _ _ _ mon (_ :: RawExpr scA) ->
+        case lowerMonoidSpec mon of
+          LoweredMonoid (_ :: Proxy scAcc) emptyM injectM combineM finalizeM ->
+            withJanusType @scAcc @e $ do
+              v0 <- emptyM dEnv
+              SomeCUDAAssocRef (Proxy @scA) (injectM dEnv) (combineM dEnv) (finalizeM dEnv) <$> newRef v0
 
     execSeqStepsCUDA :: forall cudaM e. (CmdCUDA cudaM e) => e Int64 -> LowerEnv cudaM e -> IM.IntMap (SomeCUDAScanRef cudaM e) -> [(Int, SeqScanStep)] -> cudaM (LowerEnv cudaM e)
     execSeqStepsCUDA _ curEnv _ [] = pure curEnv
@@ -2987,19 +3049,20 @@ launchClusterCUDA runner envSpec cfg mClSched dEnv extraBaseOff = \case
               when isMan $ writeDigestElemE @b curEnv dig nxt i
               stepScansCUDA i (curEnv {leScalarVars = IM.insert sVar (SomeExp nxt) (leScalarVars curEnv)}) rest
           Nothing -> error "launchClusterCUDA: scan ref type mismatch"
-      (SomeSeqAssocScan dig sVar isMan _ _ (SomeMonoid (pOp1 :: Proxy op1)) (inE :: RawExpr scA), SomeCUDAAssocRef (_ :: Proxy op2) (_ :: Proxy scB) r) ->
-        case (eqT @op1 @op2, eqT @scA @scB) of
-          (Just Refl, Just Refl) ->
-            withJanusType @(MonoidAcc op1 scA) @e $
+      (SomeSeqAssocScan dig sVar isMan _ _ _ (inE :: RawExpr scA), SomeCUDAAssocRef (_ :: Proxy scB) injectM combineM finalizeM (r :: Ref cudaM e scAcc)) ->
+        case eqT @scA @scB of
+          Just Refl ->
+            withJanusType @scAcc @e $
               withJanusType @scA @e $ do
                 x <- evalExprE curEnv inE
                 cur <- readRef r
-                let nxt = monoidCombine @op1 @scA pOp1 cur (monoidInject @op1 @scA pOp1 x)
+                inj <- injectM x
+                nxt <- combineM cur inj
                 writeRef r nxt
-                let fin = monoidFinalize @op1 @scA pOp1 nxt
+                fin <- finalizeM nxt
                 when isMan $ writeDigestElemE @scA curEnv dig fin i
                 stepScansCUDA i (curEnv {leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars curEnv)}) rest
-          _ -> error "launchClusterCUDA: assoc scan monoid/type mismatch"
+          Nothing -> error "launchClusterCUDA: assoc scan monoid/type mismatch"
       _ -> error "launchClusterCUDA: mismatched scan ref"
 
 data StagedCUDAArgs (specs :: [(IxKind, K.Type)]) where

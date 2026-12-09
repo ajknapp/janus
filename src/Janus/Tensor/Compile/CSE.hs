@@ -57,6 +57,7 @@ import Janus.Tensor.IR
     HNodeArgs (..),
     IxExpr (..),
     KernelCall (..),
+    MonoidSpec (..),
     RawExpr (..),
     RawNode (..),
     STMTabSlice (..),
@@ -83,6 +84,7 @@ import Janus.Tensor.IR
     mkLet,
     mkLit,
     mkMkComplex,
+    mkMonoidSpecWithKind,
     mkOrd,
     mkReadMTab,
     mkReadSTRef,
@@ -729,6 +731,16 @@ cseRawExprShallowAbove minVar expr =
   let startVar = cseBaseLevelAbove (rawExprDigest expr) (max minVar (maxVarInRawExpr expr))
    in evalState (cseExprScope expr) (CSEGlobal startVar False Map.empty Map.empty)
 
+-- | Run automatic scalar CSE on a reified 'MonoidSpec' while preserving its
+-- pre-classified hardware 'MonoidFastKind'.
+cseMonoidSpec :: (TensorScalar a) => MonoidSpec a -> MonoidSpec a
+cseMonoidSpec ms =
+  let minVar = max (msLhsVar ms) (msRhsVar ms) + 1
+      empty' = cseRawExpr (msEmpty ms)
+      combStart = cseBaseLevelAbove (rawExprDigest (msCombine ms)) (max minVar (maxVarInRawExpr (msCombine ms)))
+      comb' = evalState (cseExprScope (msCombine ms)) (CSEGlobal combStart True Map.empty Map.empty)
+   in mkMonoidSpecWithKind (msFastKind ms) empty' (msLhsVar ms) (msRhsVar ms) comb'
+
 --------------------------------------------------------------------------------
 -- 4. RawNode DAG Traversal
 --------------------------------------------------------------------------------
@@ -770,9 +782,9 @@ cseNodeMRec node = do
           pure (mkFor sh v body2)
         NReindex _ m inner -> mkReindex m <$> cseNodeM inner
         NScatter _ cm si sj v dstIx valE ->
-          mkScatter cm si sj v <$> cseIxInOuter dstIx <*> cseExprScope valE
+          mkScatter (cseMonoidSpec cm) si sj v <$> cseIxInOuter dstIx <*> cseExprScope valE
         NRunAccum _ cm sh (AccumProgram stms) ->
-          mkRunAccum cm sh . AccumProgram <$> mapM cseAccumStmt stms
+          mkRunAccum (cseMonoidSpec cm) sh . AccumProgram <$> mapM cseAccumStmt stms
         NRunST _ sh (STProgram stms resId) -> do
           let startSTId = 1 + maxSTIdInProg stms (Nothing :: Maybe (RawExpr Int64))
           (stms', _) <- cseSTProg startSTId stms (Nothing :: Maybe (RawExpr Int64))
@@ -787,7 +799,7 @@ cseNodeMRec node = do
             <$> cseExprScope initE
             <*> cseNodeM xs
             <*> cseExprScope stepE
-        NAssocScan _ m sh xs -> mkAssocScan m sh <$> cseNodeM xs
+        NAssocScan _ m sh xs -> mkAssocScan (cseMonoidSpec m) sh <$> cseNodeM xs
         NContract _ sr spec -> do
           ops' <- mapM (\(ContractOperand opN ls) -> (`ContractOperand` ls) <$> cseNodeM opN) (csOperands spec)
           pure (mkContract sr (spec {csOperands = ops'}))
@@ -1061,7 +1073,7 @@ cseExprScope root = do
           st0
           (reverse revHoists)
         body' <- cseExprScope bodyHoisted
-        pure (mkReduce mon sh v body', st1)
+        pure (mkReduce (cseMonoidSpec mon) sh v body', st1)
       EScalarPrim _ spec args -> do
         (args', st1) <- rewriteH counts args st0
         pure (mkScalarPrim spec args', st1)
@@ -1545,7 +1557,7 @@ cseSTBlock (stm : rest) (nextId0, avail0) = do
     STReduce m sh v body rid -> do
       body' <- cseExprScope body
       let avail' = invalidateAvail (emptySTWrites {stWrittenRefs = IS.singleton rid}) avail0
-      pure ([STReduce m sh v body' rid], (nextId0, avail'))
+      pure ([STReduce (cseMonoidSpec m) sh v body' rid], (nextId0, avail'))
     STContractUpdate sr mode sA sB sC tri -> do
       let cseSl s =
             STMTabSlice (smsTabId s)

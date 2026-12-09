@@ -10,10 +10,11 @@
 -- * **Index-first tables (`Tab i a`)**: 'Functor', 'Applicative',
 --   'Distributive', and 'Representable' over
 --   both static ('IxFin') and dynamic branded ('IxDyn') index sets.
--- * **Open-world algebraic hierarchy**: 'TensorMonoid' (reductions &
---   associative scans), 'TensorCommMonoid' (Dex 'AccumM' & generalized
---   'scatterM' with generic lock-free @atomicCAS@ fallback), and
---   'TensorSemiring' (optimal N-ary Einstein contractions).
+-- * **Standard Haskell algebraic hierarchy**: standard 'Semigroup' \/ 'Monoid'
+--   (reductions 'foldMapIx' & associative scans 'assocScan' \/ 'koggeStoneScan'),
+--   'CommutativeMonoid' (Dex 'AccumM' & generalized 'scatter' with generic
+--   lock-free @atomicCAS@ fallback), and 'TensorSemiring' (optimal N-ary
+--   Einstein contractions).
 -- * **Rank-2 local state (`TensorST`)**: Haskell @ST@-style mutable 'TRef' /
 --   'MTab' / 'forST_' / 'whileST' pure from the outside.
 -- * **Optimal contraction planning & empirical selection**: exact connected-

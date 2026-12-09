@@ -150,7 +150,7 @@ tanhAct :: (TensorScalar a, Floating a, Show a) => Expr a -> Expr a
 tanhAct = tanh
 
 denseLayer ::
-  (IxSet n, IxSet dIn, IxSet dOut, TensorScalar a, TensorMonoid AddOp a, Num a, Show a) =>
+  (IxSet n, IxSet dIn, IxSet dOut, TensorScalar a, Num a, Show a) =>
   Tab (IxProd dOut dIn) (Expr a) ->
   Tab dOut (Expr a) ->
   Tab (IxProd n dIn) (Expr a) ->
@@ -160,7 +160,7 @@ denseLayer w b xBatch =
    in forIx (\p@(IxPair _ j) -> (lin ! p) + (b ! j))
 
 softmax ::
-  (IxSet c, TensorScalar a, Floating a, Show a, TensorMonoid MaxOp a, TensorMonoid AddOp a) =>
+  (IxSet c, TensorScalar a, Floating a, Ord a, Show a) =>
   Tab c (Expr a) ->
   Tab c (Expr a)
 softmax logits =
@@ -170,7 +170,7 @@ softmax logits =
    in fmap (/ z) exps
 
 logSoftmax ::
-  (IxSet c, TensorScalar a, Floating a, Show a, TensorMonoid LogSumExpOp a) =>
+  (IxSet c, TensorScalar a, Floating a, Ord a, Show a) =>
   Tab c (Expr a) ->
   Tab c (Expr a)
 logSoftmax logits =

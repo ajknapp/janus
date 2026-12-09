@@ -17,7 +17,6 @@ import Data.Int (Int64)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
 import Data.List (nub)
-import Data.Proxy (Proxy (..))
 import Data.Unique (hashUnique, newUnique)
 import qualified Data.Vector.Storable as VS
 import Hedgehog
@@ -32,6 +31,8 @@ import Janus.Bench
   )
 import Janus.Command.Range (CmdRange (..))
 import Janus.Command.Ref (CmdRef (..))
+import Janus.Expression.Cond (ExpCond (..))
+import Janus.Expression.Ord (ExpOrd (..))
 import Janus.Tensor.Algebra
 import Janus.Tensor.Bench
 import Janus.Tensor.Compile (buildTensorFn, runTensorIO)
@@ -54,7 +55,7 @@ test_tensor_contract =
     [ testProperty "planExactDP matches exhaustive brute-force FLOP optimum on random matrix chains" law_exactDPOptimal,
       testCase "planTopK returns distinct ordered contraction trees" checkTopKDistinctAndOrdered,
       testCase "planHeuristic scales cleanly to 20-operand networks and beats left-to-right order" checkHeuristic20,
-      testCase "recognizeContractions lifts Dex forIx/sumIx and LogAddExpOp into NContract" checkRecognize,
+      testCase "recognizeContractions lifts Dex forIx/sumIx and LogAddExp into NContract" checkRecognize,
       testCase "open-world custom TensorSemiring works with contract3" checkCustomSemiring,
       testCase "indicial contraction DSL (ind, sumOver, .*, transpose, diag, trace, nested sumOver, tags, dynamic dims, recursive chain)" checkContractDSL,
       testCase "Janus.Tensor.Bench top-K benchmarking, CSV output, persistence, and runProduction" checkBenchTopK
@@ -207,19 +208,20 @@ checkRecognize = do
       assertEqual "3-matrix chain recognized with 3 operands" 3 (length (csOperands spec))
       assertEqual "3-matrix chain has 4 hypergraph vertices" 4 (length (csVertices spec))
     _ -> assertFailure "Expected 3-matrix chain to be automatically recognized as NContract"
-  -- 3) Log-space HMM contraction via LogAddExpOp + (+)
+  -- 3) Log-space HMM contraction via LogAddExp + (+)
   let logChain ::
         Tab (IxProd (IxFin 4) (IxFin 8)) (Expr Double) ->
         Tab (IxProd (IxFin 8) (IxFin 3)) (Expr Double) ->
         Tab (IxProd (IxFin 4) (IxFin 3)) (Expr Double)
       logChain a b = forIx $ \(IxPair i k) ->
-        reduceIx (Proxy @LogAddExpOp) $ \j ->
-          (a ! IxPair i j) + (b ! IxPair j k)
+        getLogAddExp $
+          foldMapIx $ \j ->
+            LogAddExp ((a ! IxPair i j) + (b ! IxPair j k))
       logNode = recognizeContractions (buildTensorFn logChain)
   case logNode of
     NContract _ _ spec ->
       assertEqual "LogSR contraction recognized with 2 operands" 2 (length (csOperands spec))
-    _ -> assertFailure "Expected LogAddExpOp + (+) to be recognized as LogSR NContract"
+    _ -> assertFailure "Expected LogAddExp + (+) to be recognized as LogSR NContract"
 
 --------------------------------------------------------------------------------
 -- 5. Open-World Custom User Semiring
@@ -228,8 +230,9 @@ checkRecognize = do
 data CustomMaxMulSR
 
 instance TensorSemiring CustomMaxMulSR Double where
-  type SemiringAdd CustomMaxMulSR = MaxOp
   semiringTag _ _ = "CustomMaxMulSR:f64"
+  semiringZero _ _ = negate (1 / 0)
+  semiringAdd _ a b = ifThenElse (a `gt` b) a b
   semiringOne _ _ = 1
   semiringMul _ = (*)
 
