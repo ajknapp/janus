@@ -150,6 +150,7 @@ tanhAct :: (TensorScalar a, Floating a, Show a) => Expr a -> Expr a
 tanhAct = tanh
 
 denseLayer ::
+  forall n dIn dOut a.
   (IxSet n, IxSet dIn, IxSet dOut, TensorScalar a, Num a, Show a) =>
   Tab (IxProd dOut dIn) (Expr a) ->
   Tab dOut (Expr a) ->
@@ -157,7 +158,10 @@ denseLayer ::
   Tab (IxProd n dOut) (Expr a)
 denseLayer w b xBatch =
   let lin = matmul xBatch (transposeTab w)
-   in forIx (\p@(IxPair _ j) -> (lin ! p) + (b ! j))
+      onesCol = forIx @(IxProd n IxUnit) (\_ -> (1 :: Expr a))
+      bRow = forIx @(IxProd IxUnit dOut) (\(IxPair _ j) -> b ! j)
+      biasMat = matmul onesCol bRow
+   in forIx (\p -> (lin ! p) + (biasMat ! p))
 
 softmax ::
   (IxSet c, TensorScalar a, Floating a, Ord a, Show a) =>
@@ -222,7 +226,9 @@ evalNNDiagTensor weightDecay xMat labels params =
   let (lossVal, g) = valueAndGrad (mlpLoss weightDecay xMat labels) params
    in tabFromList [lossVal, norm g, mlpAccuracy xMat labels params]
 
--- | Single bias-corrected Adam step returning @concatTab nextState diag@.
+-- | Single bias-corrected Adam step returning @concatTab nextState diag@,
+-- logging @[loss, gradNorm, accuracy]@ for the current @params@ by reusing
+-- the single 'valueAndGrad' pass (halving AD work per step).
 adamStepTensor ::
   Expr Double ->
   Expr Double ->
@@ -235,7 +241,8 @@ adamStepTensor lr weightDecay t xMat st =
       params = forIx @ParamVec (\i -> st ! IxPair (IxConst 0) i)
       m = forIx @ParamVec (\i -> st ! IxPair (IxConst 1) i)
       v = forIx @ParamVec (\i -> st ! IxPair (IxConst 2) i)
-      (_, g) = valueAndGrad (mlpLoss weightDecay xMat labels) params
+      (lossVal, g) = valueAndGrad (mlpLoss weightDecay xMat labels) params
+      acc = mlpAccuracy xMat labels params
       tF = castT (t + 1) :: Expr Double
       (b1, b2) = (0.9 :: Expr Double, 0.999 :: Expr Double)
       invBc1 = 1.0 / (1.0 - b1 ** tF)
@@ -244,11 +251,11 @@ adamStepTensor lr weightDecay t xMat st =
       newV = liftA2 (\vi gi -> b2 * vi + (1.0 - b2) * gi * gi) v g
       newParams =
         forIx @ParamVec $ \i ->
-            (params ! i) - lr * ((newM ! i) * invBc1) / (sqrt ((newV ! i) * invBc2) + 1.0e-8)
+          (params ! i) - lr * ((newM ! i) * invBc1) / (sqrt ((newV ! i) * invBc2) + 1.0e-8)
       nextSt =
         forIx @NNState $ \(IxPair (IxOrd k) j) ->
           select (k .== 0) (newParams ! j) (select (k .== 1) (newM ! j) (newV ! j))
-      diag = evalNNDiagTensor weightDecay xMat labels newParams
+      diag = tabFromList @NNDiag [lossVal, norm g, acc]
    in concatTab nextSt diag
 
 runNNWith :: CommonOpts -> NNConfig -> IO NNResult
@@ -262,7 +269,6 @@ runNNWith opts cfg = do
       (lr, wd) = (nnLearningRate cfg, nnWeightDecay cfg)
   xVec <- runTensorWith opts bCfg emptyDimEnv generateSpiralX seed
   p0 <- runTensorWith opts bCfg emptyDimEnv initMLPParams seed
-  d0 <- runTensorWith opts bCfg emptyDimEnv (\x p -> evalNNDiagTensor (lit wd) x generateSpiralLabels p) xVec p0
   let st0 = p0 VS.++ VS.replicate (2 * nParams) 0.0
   (finalSt, diags) <-
     runIterateWithCtx @XMat @NNState @NNDiag
@@ -273,8 +279,9 @@ runNNWith opts cfg = do
       (adamStepTensor (lit lr) (lit wd))
       xVec
       st0
-  let traceVec = d0 VS.++ diags
-      finalParamsVec = VS.slice 0 nParams finalSt
+  let finalParamsVec = VS.slice 0 nParams finalSt
+  dFinal <- runTensorWith opts bCfg emptyDimEnv (\x p -> evalNNDiagTensor (lit wd) x generateSpiralLabels p) xVec finalParamsVec
+  let traceVec = diags VS.++ dFinal
       isFin x = not (isNaN x || isInfinite x)
   if not (VS.all isFin xVec && VS.all isFin traceVec && VS.all isFin finalParamsVec)
     then ioError (userError ("NN training diverged to non-finite values for lr=" ++ show lr ++ "; reduce --lr."))

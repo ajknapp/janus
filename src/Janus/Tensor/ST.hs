@@ -9,6 +9,7 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE TypeFamilies #-}
+{-# LANGUAGE TypeOperators #-}
 
 -- | Two algebraically stratified effectful builders for @Janus.Tensor@:
 --
@@ -65,6 +66,8 @@ import Data.Int (Int64)
 import qualified Data.Kind as K
 import Data.Monoid (Sum (..))
 import Data.Proxy (Proxy (..))
+import Data.Type.Equality ((:~:) (..))
+import Data.Typeable (Typeable, eqT)
 import Janus.Tensor.Algebra (CommutativeMonoid, TensorScalar, TensorSemiring, someSemiring)
 import Janus.Tensor.Custom (OutIdx (..))
 import Janus.Tensor.IR
@@ -73,7 +76,9 @@ import Janus.Tensor.IR
     Expr (..),
     IxExpr (..),
     RawExpr (..),
+    RawNode (..),
     STMTabSlice (..),
+    STMultiCall (..),
     STOutSpecs (..),
     STProgram (..),
     STSliceOp (..),
@@ -100,7 +105,7 @@ import Janus.Tensor.IR
     reifyMonoid,
     unExpr,
   )
-import Janus.Tensor.Index (IxKind (..), IxSet (..), SIx)
+import Janus.Tensor.Index (IxKind (..), IxSet (..), SIx, eqSIx)
 
 --------------------------------------------------------------------------------
 -- 1. Rank-2 Locally Stateful `TensorST`
@@ -352,14 +357,32 @@ runTensorST2 act =
             ((MTab id1 sh1, MTab id2 sh2), finalSt) = runState (unTensorST act) initSt
             outs = STOCons sh1 id1 (STOCons sh2 id2 STONil)
          in mkSTMultiCall (reverse (sbRevStmts finalSt)) outs
+      -- Bucket open call levels to a shared canonical stride > lvl so both
+      -- outputs produce identical internal ST variable IDs (and share one
+      -- smcDigest) even when forced at slightly different binder depths.
+      openBase lvl = ((lvl `div` 4096) + 1) * 4096
       tn1 = TNode $ \lvl -> mkRunSTOut (buildCall lvl) OZ
-      tn2 = TNode $ \lvl -> mkRunSTOut (buildCall lvl) (OS OZ)
+      secondOutProxy :: STOutSpecs ('(p1, b1) ': '(p2, b2) ': rest) -> Proxy b2
+      secondOutProxy _ = Proxy
+      eqProxy :: forall x y. (Typeable x, Typeable y) => Proxy x -> Proxy y -> Maybe (x :~: y)
+      eqProxy _ _ = eqT
    in case memoClosedNode tn1 of
+        Left raw1@(NRunSTOut _ call0 OZ) ->
+          case smcOuts call0 of
+            outs@(STOCons _ _ (STOCons sh2' _ STONil))
+              | Just Refl <- eqSIx (six @i2) sh2',
+                Just Refl <- eqProxy (Proxy @a2) (secondOutProxy outs) ->
+                  (fromNode (liftRawNode raw1), fromNode (liftRawNode (mkRunSTOut call0 (OS OZ))))
+            _ ->
+              let call1 = buildCall 1000000
+               in (fromNode (liftRawNode (mkRunSTOut call1 OZ)), fromNode (liftRawNode (mkRunSTOut call1 (OS OZ))))
         Left _ ->
-          let call0 = buildCall 1000000
-           in (fromNode (liftRawNode (mkRunSTOut call0 OZ)), fromNode (liftRawNode (mkRunSTOut call0 (OS OZ))))
+          let call1 = buildCall 1000000
+           in (fromNode (liftRawNode (mkRunSTOut call1 OZ)), fromNode (liftRawNode (mkRunSTOut call1 (OS OZ))))
         Right _ ->
-          (fromNode tn1, fromNode tn2)
+          let tn1' = TNode $ \lvl -> mkRunSTOut (buildCall (openBase lvl)) OZ
+              tn2' = TNode $ \lvl -> mkRunSTOut (buildCall (openBase lvl)) (OS OZ)
+           in (fromNode tn1', fromNode tn2')
 
 -- | Execute a rank-2 locally stateful computation returning a pure scalar 'Expr a'.
 runTensorSTScalar ::

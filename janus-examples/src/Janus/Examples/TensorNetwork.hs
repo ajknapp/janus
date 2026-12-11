@@ -43,7 +43,8 @@ module Janus.Examples.TensorNetwork
   )
 where
 
-import Control.Monad (forM, when)
+import Control.Monad (when)
+import Data.Int (Int64)
 import Data.Maybe (fromMaybe)
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
@@ -56,33 +57,49 @@ import Janus.Examples.Common.CLI
 import Janus.Examples.Common.Plot (PlotConfig (..), defaultPlotConfig, writeLineSVGWith, writeStringCSV)
 import Janus.Tensor
   ( Expr,
+    IxDyn,
+    IxExpr (IxOrd, IxPair),
+    IxFin,
+    IxProd,
     LogSR,
     MatrixTab,
     PlanConfig (..),
     PlanMetrics (..),
     RawNode (..),
     StandardSR,
+    Tab,
     Tensor3Tab,
     TensorSemiring,
     TropicalMaxSR,
     VectorTab,
+    bindDim,
     buildTensorFn,
+    castT,
     contract,
+    contract3,
     contract4,
     contractScalarWith,
+    contractWith,
     defaultPlanConfig,
     emptyDimEnv,
     evalTreeMetrics,
     flopCostModel,
+    forIx,
     fromContractSpec,
     ind,
+    ixOrd,
+    lit,
     matmul,
     planContraction,
+    select,
     sumIx,
     sumOver,
+    tabFromList,
     treePretty,
     (!),
     (.*),
+    (.<),
+    (.==),
   )
 import Janus.Tensor.AD (grad)
 import System.FilePath ((</>))
@@ -213,6 +230,99 @@ contractSpinChain bLeft t01 t12 t23 bRight =
     sumOver $ \s0 s1 s2 s3 ->
       ind bLeft s0 .* ind t01 s0 s1 .* ind t12 s1 s2 .* ind t23 s2 s3 .* ind bRight s3
 
+-- | Batched 1D 4-state Potts spin-chain sweep across dynamic @IxDyn "T"@
+-- inverse temperatures in ONE kernel launch, computing @[logZ_LogSR,
+-- Z_StandardSR, mapScore_TropicalMaxSR]@ concurrently for every temperature.
+pottsSweepBatchKernel ::
+  Expr Double ->
+  Expr Double ->
+  Tab (IxDyn "T") (Expr Double) ->
+  Tab (IxProd (IxDyn "T") (IxFin 3)) (Expr Double)
+pottsSweepBatchKernel jCoup hFld betas =
+  let bVecs :: Tab (IxProd (IxDyn "T") (IxFin 4)) (Expr Double)
+      bVecs = forIx $ \(IxPair t (IxOrd s)) ->
+        let mag = castT s - 1.5
+         in (betas ! t) * 0.5 * hFld * mag
+      tMats :: Tab (IxProd (IxDyn "T") (IxProd (IxFin 4) (IxFin 4))) (Expr Double)
+      tMats = forIx $ \(IxPair t (IxPair (IxOrd sA) (IxOrd sB))) ->
+        let magA = castT sA - 1.5
+            magB = castT sB - 1.5
+            same = select (sA .== sB) 1.0 0.0
+         in (betas ! t) * (jCoup * same + 0.5 * hFld * (magA + magB))
+      contractBatch ::
+        forall sr.
+        (TensorSemiring sr Double) =>
+        Tab (IxProd (IxDyn "T") (IxFin 4)) (Expr Double) ->
+        Tab (IxProd (IxDyn "T") (IxProd (IxFin 4) (IxFin 4))) (Expr Double) ->
+        Tab (IxDyn "T") (Expr Double)
+      contractBatch bv tm =
+        contractWith @sr $ \t ->
+          sumOver $ \s0 s1 s2 s3 ->
+            ind bv t s0 .* ind tm t s0 s1 .* ind tm t s1 s2 .* ind tm t s2 s3 .* ind bv t s3
+      lzLog = contractBatch @LogSR bVecs tMats
+      zStd = contractBatch @StandardSR (fmap exp bVecs) (fmap exp tMats)
+      mapTrop = contractBatch @TropicalMaxSR bVecs tMats
+   in forIx $ \(IxPair t (IxOrd col)) ->
+        select (col .== 0) (lzLog ! t) (select (col .== 1) (zStd ! t) (mapTrop ! t))
+
+-- | Batched central finite-difference verification for 11 coordinates of @A@
+-- in @chainContract4@ (22 perturbations evaluated in ONE batched contraction).
+chainFDBatchKernel ::
+  Expr Double ->
+  MatrixTab 32 4 (Expr Double) ->
+  MatrixTab 4 64 (Expr Double) ->
+  MatrixTab 64 4 (Expr Double) ->
+  MatrixTab 4 32 (Expr Double) ->
+  VectorTab 11 (Expr Double)
+chainFDBatchKernel eps aMat bMat cMat dMat =
+  let coords = tabFromList @(IxFin 11) [0, 7, 15, 23, 31, 45, 63, 79, 95, 111, 127 :: Expr Int64]
+      bcd :: MatrixTab 4 32 (Expr Double)
+      bcd = contract3 @StandardSR bMat cMat dMat
+      aBatch :: Tensor3Tab 22 32 4 (Expr Double)
+      aBatch = forIx $ \(IxPair (IxOrd p) (IxPair r c)) ->
+        let k = select (p .< 11) p (p - 11)
+            delta = select (p .< 11) eps (negate eps)
+            flatIdx = ixOrd r * 4 + ixOrd c
+            target = coords ! IxOrd k
+         in (aMat ! IxPair r c) + select (flatIdx .== target) delta 0.0
+      outBatch :: Tensor3Tab 22 32 32 (Expr Double)
+      outBatch =
+        contract $ \p i j ->
+          sumOver $ \k -> ind aBatch p i k .* ind bcd k j
+      losses =
+        forIx @(IxFin 22) $ \p ->
+          0.5 * sumIx @(IxProd (IxFin 32) (IxFin 32)) (\(IxPair i j) -> let v = outBatch ! IxPair p (IxPair i j) in v * v)
+   in forIx @(IxFin 11) $ \(IxOrd k) ->
+        ((losses ! IxOrd k) - (losses ! IxOrd (k + 11))) / (2.0 * eps)
+
+-- | Batched central finite-difference verification for 8 coordinates of the
+-- Tucker core @G@ (16 perturbations evaluated in ONE batched contraction).
+tuckerFDBatchKernel ::
+  Expr Double ->
+  Tensor3Tab 4 5 6 (Expr Double) ->
+  MatrixTab 8 4 (Expr Double) ->
+  MatrixTab 7 5 (Expr Double) ->
+  MatrixTab 6 6 (Expr Double) ->
+  VectorTab 8 (Expr Double)
+tuckerFDBatchKernel eps core uMat vMat wMat =
+  let coords = tabFromList @(IxFin 8) [0, 11, 25, 42, 59, 77, 93, 119 :: Expr Int64]
+      gBatch :: Tab (IxProd (IxFin 16) (IxProd (IxFin 4) (IxProd (IxFin 5) (IxFin 6)))) (Expr Double)
+      gBatch = forIx $ \(IxPair (IxOrd p) ijk@(IxPair i (IxPair j k))) ->
+        let ci = select (p .< 8) p (p - 8)
+            delta = select (p .< 8) eps (negate eps)
+            flatIdx = (ixOrd i * 5 + ixOrd j) * 6 + ixOrd k
+            target = coords ! IxOrd ci
+         in (core ! ijk) + select (flatIdx .== target) delta 0.0
+      tBatch :: Tab (IxProd (IxFin 16) (IxProd (IxFin 8) (IxProd (IxFin 7) (IxFin 6)))) (Expr Double)
+      tBatch =
+        contract $ \p a b c ->
+          sumOver $ \i j k -> ind gBatch p i j k .* ind uMat a i .* ind vMat b j .* ind wMat c k
+      losses =
+        forIx @(IxFin 16) $ \p ->
+          0.5 * sumIx @(IxProd (IxFin 8) (IxProd (IxFin 7) (IxFin 6))) (\abc -> let x = tBatch ! IxPair p abc in x * x)
+   in forIx @(IxFin 8) $ \(IxOrd k) ->
+        ((losses ! IxOrd k) - (losses ! IxOrd (k + 8))) / (2.0 * eps)
+
 sampleVec :: Word64 -> Int -> (VS.Vector Double, Word64)
 sampleVec seed n =
   let g0 = mkSMGen seed
@@ -282,69 +392,39 @@ runTensorNetwork opts cfg = do
   outOpt32 <- runTensorWith opts bCfg emptyDimEnv (chainContract4 @Float) aF32 bF32 cF32 dF32
   let chainF32Err = VS.maximum (VS.zipWith (\x y -> abs (x - realToFrac y)) outOpt32 outOpt64)
 
-  -- Reverse-mode AD check on chainContract4 (spot-checking 16 coordinates via central FD)
+  -- Reverse-mode AD check on chainContract4 (11 coordinates batched into 1 contraction launch)
   gradA <- runTensorWith opts bCfg emptyDimEnv chainLossGradA aVec bVec cVec dVec
-  let chainLossFn a' =
-        let out = chainContract4 a'
-         in \b' c' d' ->
-              let r = out b' c' d'
-               in 0.5 * sumIx (\ix -> let x = r ! ix in x * x)
-      eps = 1.0e-6 :: Double
-  chainFdErrs <- forM [0, 7, 15, 23, 31, 45, 63, 79, 95, 111, 127] $ \idx -> do
-    let aPlus = aVec VS.// [(idx, aVec VS.! idx + eps)]
-        aMinus = aVec VS.// [(idx, aVec VS.! idx - eps)]
-    lPlus <- runTensorWith opts bCfg emptyDimEnv chainLossFn aPlus bVec cVec dVec
-    lMinus <- runTensorWith opts bCfg emptyDimEnv chainLossFn aMinus bVec cVec dVec
-    let fd = (lPlus - lMinus) / (2.0 * eps)
-    pure (abs (fd - (gradA VS.! idx)))
-  let chainAdErr = maximum chainFdErrs
+  let eps = 1.0e-6 :: Double
+      chainCoords = [0, 7, 15, 23, 31, 45, 63, 79, 95, 111, 127 :: Int]
+  chainFdVec <- runTensorWith opts bCfg emptyDimEnv (chainFDBatchKernel (lit eps)) aVec bVec cVec dVec
+  let chainAdErr = maximum [abs ((chainFdVec VS.! k) - (gradA VS.! idx)) | (k, idx) <- zip [0 :: Int ..] chainCoords]
 
-  -- 2) 3D Tucker reconstruction + reverse-mode AD check w.r.t. core tensor G
+  -- 2) 3D Tucker reconstruction + reverse-mode AD check w.r.t. core tensor G (batched into 1 launch)
   gradG <- runTensorWith opts bCfg emptyDimEnv tuckerLossGradCore gVec uVec vVec wVec
-  let tuckerLossFn g' u' v' w' =
-        let t = tuckerReconstruct g' u' v' w'
-         in 0.5 * sumIx (\ix -> let x = t ! ix in x * x)
-  tuckerFdErrs <- forM [0, 11, 25, 42, 59, 77, 93, 119] $ \idx -> do
-    let gPlus = gVec VS.// [(idx, gVec VS.! idx + eps)]
-        gMinus = gVec VS.// [(idx, gVec VS.! idx - eps)]
-    lPlus <- runTensorWith opts bCfg emptyDimEnv tuckerLossFn gPlus uVec vVec wVec
-    lMinus <- runTensorWith opts bCfg emptyDimEnv tuckerLossFn gMinus uVec vVec wVec
-    let fd = (lPlus - lMinus) / (2.0 * eps)
-    pure (abs (fd - (gradG VS.! idx)))
-  let tuckerAdErr = maximum tuckerFdErrs
+  let tuckerCoords = [0, 11, 25, 42, 59, 77, 93, 119 :: Int]
+  tuckerFdVec <- runTensorWith opts bCfg emptyDimEnv (tuckerFDBatchKernel (lit eps)) gVec uVec vVec wVec
+  let tuckerAdErr = maximum [abs ((tuckerFdVec VS.! k) - (gradG VS.! idx)) | (k, idx) <- zip [0 :: Int ..] tuckerCoords]
 
-  -- 3) 1D 4-state Potts/Ising spin chain across StandardSR, LogSR, and TropicalMaxSR
+  -- 3) 1D 4-state Potts/Ising spin chain across StandardSR, LogSR, and TropicalMaxSR (all T temps in 1 batched launch)
   let nT = tnNumTemps cfg
       betas = [0.2 + 1.8 * fromIntegral k / fromIntegral (nT - 1) | k <- [0 .. nT - 1]]
-      magOf :: Int -> Double
-      magOf s = fromIntegral s - 1.5 -- spins in {-1.5, -0.5, +0.5, +1.5}
-      jCoup = tnCouplingJ cfg
-      hFld = tnFieldH cfg
-      stdSpinFn bl t01 t12 t23 br =
-        contractSpinChain @StandardSR (fmap exp bl) (fmap exp t01) (fmap exp t12) (fmap exp t23) (fmap exp br)
-
-  sweep <- forM betas $ \beta -> do
-    let bVecS = VS.fromList [beta * 0.5 * hFld * magOf s | s <- [0 .. 3]]
-        tMat =
-          VS.fromList
-            [ beta * (jCoup * (if sA == sB then 1.0 else 0.0) + 0.5 * hFld * (magOf sA + magOf sB))
-              | sA <- [0 .. 3],
-                sB <- [0 .. 3]
-            ]
-    lz <- runTensorWith opts bCfg emptyDimEnv (contractSpinChain @LogSR) bVecS tMat tMat tMat bVecS
-    zStd <- runTensorWith opts bCfg emptyDimEnv stdSpinFn bVecS tMat tMat tMat bVecS
-    mapVal <- runTensorWith opts bCfg emptyDimEnv (contractSpinChain @TropicalMaxSR) bVecS tMat tMat tMat bVecS
-    let lzStd = log zStd
-        freeE = negate lz / beta
-        groundE = negate mapVal / beta
-    pure
-      IsingPoint
-        { ipBeta = beta,
-          ipLogZLogSR = lz,
-          ipLogZStandardSR = lzStd,
-          ipFreeEnergy = freeE,
-          ipGroundEnergy = groundE
-        }
+      betasVec = VS.fromList betas
+      dEnvT = bindDim "T" nT emptyDimEnv
+  sweepMat <- runTensorWith opts bCfg dEnvT (pottsSweepBatchKernel (lit (tnCouplingJ cfg)) (lit (tnFieldH cfg))) betasVec
+  let sweep =
+        [ let beta = betasVec VS.! k
+              lz = sweepMat VS.! (3 * k)
+              zStd = sweepMat VS.! (3 * k + 1)
+              mapVal = sweepMat VS.! (3 * k + 2)
+           in IsingPoint
+                { ipBeta = beta,
+                  ipLogZLogSR = lz,
+                  ipLogZStandardSR = log zStd,
+                  ipFreeEnergy = negate lz / beta,
+                  ipGroundEnergy = negate mapVal / beta
+                }
+          | k <- [0 .. nT - 1]
+        ]
 
   let maxIsingStdErr = maximum [abs (ipLogZLogSR p - ipLogZStandardSR p) | p <- sweep]
 

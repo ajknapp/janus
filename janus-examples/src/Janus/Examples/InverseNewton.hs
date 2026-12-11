@@ -34,6 +34,7 @@ module Janus.Examples.InverseNewton
   )
 where
 
+import Data.Int (Int64)
 import qualified Data.Vector.Storable as VS
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
@@ -47,31 +48,39 @@ import Janus.Examples.Common.Plot
     writeCSV,
     writeLineSVGWith,
   )
+import Janus.Examples.Common.Tensor (runIterate)
 import Janus.Tensor
   ( Expr,
     IxExpr (IxOrd),
     IxFin,
-    IxUnit,
+    IxSum,
     Sum (..),
+    Tab,
     VectorTab,
     castT,
+    concatTab,
     emptyDimEnv,
     forIx,
     koggeStoneScan,
+    lit,
+    norm,
     remT,
+    select,
     solveLinear,
     sumIx,
+    tabFromList,
     (!),
+    (.<=),
   )
 import Janus.Tensor.AD
-  ( grad,
-    hessian,
+  ( hessian,
     ihvp,
     ihvpCG,
     inverseJVP,
     inverseVJP,
     jvp,
     newtonStep,
+    valueAndGrad,
     vjp,
   )
 import System.FilePath ((</>))
@@ -131,16 +140,40 @@ invertibleFlow x =
   let s = fmap getSum (koggeStoneScan (fmap Sum x))
    in fmap (\si -> 0.5 * si + sinh (0.4 * si)) s
 
+-- | Compiled damped Newton step using direct matrix-free 'newtonStep' and
+-- parallel 9-way Armijo backtracking (@alpha = 1, 1/2, ..., 2^-8@ evaluated
+-- concurrently via 'forIx'), freezing the iterate once @||grad f|| <= tol@.
+newtonArmijoStep ::
+  Expr Double ->
+  Expr Int64 ->
+  VectorTab NDim (Expr Double) ->
+  Tab (IxSum DimIx (IxFin 2)) (Expr Double)
+newtonArmijoStep tol _ xCur =
+  let (fCur, gCur) = valueAndGrad coupledObjective xCur
+      gNorm = norm gCur
+      done = gNorm .<= tol
+      d = newtonStep coupledObjective xCur
+      alphas = tabFromList @(IxFin 9) [1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625, 0.0078125, 0.00390625]
+      fCands =
+        forIx @(IxFin 9) $ \m ->
+          let a = alphas ! m
+           in coupledObjective (forIx @DimIx (\i -> (xCur ! i) + a * (d ! i)))
+      -- Pick largest (first) Armijo-accepted alpha in parallel
+      bestAlpha =
+        foldr
+          (\m acc -> select ((fCands ! IxOrd (lit (fromIntegral m))) .<= fCur + 1.0e-12) (alphas ! IxOrd (lit (fromIntegral m))) acc)
+          (alphas ! IxOrd 8)
+          [0 :: Int .. 7]
+      xNext =
+        forIx @DimIx $ \i ->
+          select done (xCur ! i) ((xCur ! i) + bestAlpha * (d ! i))
+   in concatTab xNext (tabFromList @(IxFin 2) [fCur, gNorm])
+
 runInverseNewton :: CommonOpts -> InverseNewtonConfig -> IO InverseNewtonResult
 runInverseNewton opts cfg = do
   bCfg <- mkCBuildConfig opts
   let x0 = VS.fromList [1.8, -1.5, 1.4, -1.6, 1.3, -1.2 :: Double]
       vTest = VS.fromList [0.6, -0.4, 0.8, -0.3, 0.5, -0.7 :: Double]
-
-      evalF x = fmap (VS.! 0) (runTensorWith opts bCfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> coupledObjective t)) x)
-      evalG x = runTensorWith opts bCfg emptyDimEnv (grad coupledObjective) x
-      evalNewtonStep x = runTensorWith opts bCfg emptyDimEnv (newtonStep coupledObjective) x
-      vecNorm v = sqrt (VS.sum (VS.map (\a -> a * a) v))
 
   -- 1. Verify 3-way IHVP agreement at x0: exact ihvp == ihvpCG == solveLinear (hessian f) v
   uExact <- runTensorWith opts bCfg emptyDimEnv (ihvp coupledObjective) x0 vTest
@@ -171,33 +204,36 @@ runInverseNewton opts cfg = do
   let invJvpErr = relDiff jvpRoundtrip vTest
       invVjpErr = relDiff vjpRoundtrip vTest
 
-  -- 3. Quadratic-convergence damped Newton loop using direct `newtonStep`
-  f0 <- evalF x0
-  g0 <- evalG x0
-  let g0Norm = vecNorm g0
-      loop k xCur fCur gNormCur acc
-        | k >= incMaxSteps cfg || gNormCur <= incTol cfg =
-            pure (k, xCur, fCur, gNormCur, reverse acc)
-        | otherwise = do
-            d <- evalNewtonStep xCur
-            -- Simple Armijo backtracking starting at alpha = 1.0
-            let tryAlpha alpha tries
-                  | tries <= (0 :: Int) = do
-                      let xNew = VS.zipWith (\a b -> a + alpha * b) xCur d
-                      fNew <- evalF xNew
-                      pure (xNew, fNew)
-                  | otherwise = do
-                      let xNew = VS.zipWith (\a b -> a + alpha * b) xCur d
-                      fNew <- evalF xNew
-                      if fNew <= fCur + 1.0e-12
-                        then pure (xNew, fNew)
-                        else tryAlpha (0.5 * alpha) (tries - 1)
-            (xNext, fNext) <- tryAlpha 1.0 8
-            gNext <- evalG xNext
-            let gNextNorm = vecNorm gNext
-            loop (k + 1) xNext fNext gNextNorm ((k + 1, fNext, gNextNorm) : acc)
-
-  (nIters, xStar, fStar, gStarNorm, trace) <- loop 0 x0 f0 g0Norm [(0, f0, g0Norm)]
+  -- 3. Compiled quadratic-convergence damped Newton loop with parallel Armijo backtracking
+  let maxSteps = incMaxSteps cfg
+      tol = incTol cfg
+  (xStar, stepDiags) <-
+    runIterate @DimIx @(IxFin 2)
+      opts
+      bCfg
+      emptyDimEnv
+      maxSteps
+      (newtonArmijoStep (lit tol))
+      x0
+  finalDiag <-
+    runTensorWith
+      opts
+      bCfg
+      emptyDimEnv
+      (\x -> let (fv, gv) = valueAndGrad coupledObjective x in tabFromList @(IxFin 2) [fv, norm gv])
+      xStar
+  let allPts =
+        [(k, stepDiags VS.! (2 * k), stepDiags VS.! (2 * k + 1)) | k <- [0 .. maxSteps - 1]]
+          ++ [(maxSteps, finalDiag VS.! 0, finalDiag VS.! 1)]
+      -- Truncate trace at first iterate meeting tolerance (matching early stopping)
+      trimTrace [] = []
+      trimTrace (r@(_, _, gn) : rs)
+        | gn <= tol = [r]
+        | otherwise = r : trimTrace rs
+      trace = trimTrace allPts
+      (f0, (nIters, fStar, gStarNorm)) = case trace of
+        ((_, fv0, _) : _) -> (fv0, last trace)
+        [] -> (finalDiag VS.! 0, (0, finalDiag VS.! 0, finalDiag VS.! 1))
 
   pure
     InverseNewtonResult

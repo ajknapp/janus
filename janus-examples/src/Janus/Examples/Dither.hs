@@ -13,6 +13,7 @@ module Janus.Examples.Dither
     ditherThreshold,
     ditherNoise,
     ditherOrdered,
+    renderAllDithersTensor,
     renderDithers,
     runWith,
     run,
@@ -47,6 +48,7 @@ import Janus.Tensor
     select,
     tabFromList,
     (!),
+    (.==),
     (.>),
   )
 import System.FilePath ((</>))
@@ -109,19 +111,40 @@ ditherOrdered img =
   forIx $ \p@(IxPair (IxOrd r) (IxOrd c)) ->
     select ((img ! p) .> (bayerMatrix ! IxPair (IxOrd (remT r 4)) (IxOrd (remT c 4)))) 1.0 0.0
 
--- | Compute all four dither images on the selected backend.
+-- | Fused single-launch @[4, H, W]@ kernel computing gradient, threshold,
+-- random-noise, and Bayer ordered dithering concurrently across @4 * H * W@
+-- elements without intermediate host round-trips.
+renderAllDithersTensor ::
+  Expr Word64 ->
+  Expr Double ->
+  Expr Double ->
+  TensorTab '[Sta 4, Dyn "H", Dyn "W"] (Expr Double)
+renderAllDithersTensor key hF wF =
+  forIx $ \(IxPair (IxOrd ch) p@(IxPair (IxOrd r) (IxOrd c))) ->
+    let g = (castT r + castT c) / (hF + wF)
+        thresh = select (g .> 0.5) 1.0 0.0
+        noise = select (g .> randUniform01 key (castT (ixOrd p))) 1.0 0.0
+        ordered = select (g .> (bayerMatrix ! IxPair (IxOrd (remT r 4)) (IxOrd (remT c 4)))) 1.0 0.0
+     in select (ch .== 0) g (select (ch .== 1) thresh (select (ch .== 2) noise ordered))
+
+-- | Compute all four dither images in a single parallel kernel launch on the selected backend.
 renderDithers :: CommonOpts -> DitherConfig -> IO DitherOutputs
 renderDithers opts cfg = do
   validateConfig cfg
   bCfg <- mkCBuildConfig opts
   let seed = fromMaybe 1234 (optSeed opts)
-      dEnv = bindDim "H" (dcHeight cfg) . bindDim "W" (dcWidth cfg) $ emptyDimEnv
-      (hF, wF) = (fromIntegral (dcHeight cfg), fromIntegral (dcWidth cfg))
-  grad <- runTensorWith opts bCfg dEnv gradientImage hF wF
-  thresh <- runTensorWith opts bCfg dEnv ditherThreshold grad
-  noise <- runTensorWith opts bCfg dEnv ditherNoise seed grad
-  ordered <- runTensorWith opts bCfg dEnv ditherOrdered grad
-  pure (DitherOutputs grad thresh noise ordered)
+      (h, w) = (dcHeight cfg, dcWidth cfg)
+      nPix = h * w
+      dEnv = bindDim "H" h . bindDim "W" w $ emptyDimEnv
+      (hF, wF) = (fromIntegral h, fromIntegral w)
+  allBuf <- runTensorWith opts bCfg dEnv renderAllDithersTensor seed hF wF
+  pure
+    DitherOutputs
+      { doGradient = VS.slice 0 nPix allBuf,
+        doThreshold = VS.slice nPix nPix allBuf,
+        doNoise = VS.slice (2 * nPix) nPix allBuf,
+        doOrdered = VS.slice (3 * nPix) nPix allBuf
+      }
 
 -- | Run the Dither example and write the four grayscale PNG images.
 runWith :: CommonOpts -> DitherConfig -> IO ()

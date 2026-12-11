@@ -275,7 +275,13 @@ $( let mkCUDACPUBackend expTy monadTy refTy baseM =
                r <- newRef'
                pure (Cell (readRef r) (writeRef r))
 
-           instance CmdRange $monadTy $expTy
+           instance CmdRange $monadTy $expTy where
+             rangeM :: $expTy Int64 -> $expTy Int64 -> ($expTy Int64 -> $monadTy ()) -> $monadTy ()
+             rangeM = coerce (cudaRangeM @($baseM))
+             {-# INLINE rangeM #-}
+             rangeHintM :: LoopHint -> $expTy Int64 -> $expTy Int64 -> ($expTy Int64 -> $monadTy ()) -> $monadTy ()
+             rangeHintM hint = coerce (cudaRangeHintM @($baseM) hint)
+             {-# INLINE rangeHintM #-}
 
            instance CmdWhile $monadTy $expTy where
              whileM :: $expTy Bool -> ($refTy Bool -> $monadTy ()) -> $monadTy ()

@@ -41,6 +41,7 @@ import Data.Complex (Complex)
 import Data.Int (Int64)
 import Data.Maybe (fromMaybe)
 import qualified Data.Vector.Storable as VS
+import Data.Word (Word64)
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
@@ -48,6 +49,7 @@ import Janus.Examples.Common.CLI
     runTensorWith,
   )
 import Janus.Examples.Common.Image (writePNGGray)
+import Janus.Examples.Common.PRNG (randNormal01, randSplitKey)
 import Janus.Examples.Common.Plot (writeCSV)
 import Janus.Examples.Common.Tensor (clampE, runIterateWithCtx)
 import Janus.Tensor
@@ -63,6 +65,7 @@ import Janus.Tensor
     conjT,
     emptyDimEnv,
     forIx,
+    ixOrd,
     lit,
     magSqT,
     matmul,
@@ -78,7 +81,6 @@ import Janus.Tensor
   )
 import Janus.Tensor.AD (valueAndGrad)
 import System.FilePath ((</>))
-import System.Random.SplitMix (mkSMGen, nextDouble)
 import Text.Printf (printf)
 
 type ImgN = 32
@@ -88,8 +90,8 @@ type ImgIx = IxProd (IxFin ImgN) (IxFin ImgN)
 -- TV Adam state: [3, 32, 32]
 type TVState = IxProd (IxFin 3) ImgIx
 
--- TV Context: blurred observation [32, 32]
-type TVCtx = ImgIx
+-- TV Context: [2, 32, 32] = (yObs, precomputed circulant blur matrix cMat)
+type TVCtx = IxProd (IxFin 2) ImgIx
 
 type TVDiag = IxFin 2
 
@@ -164,10 +166,9 @@ gaussianPSFClean sigma =
       total = sumIx @ImgIx (raw !)
    in fmap (/ total) raw
 
--- | Circular 2D convolution in real space via 1D separable Gaussian kernel
--- (exact match to circular Fourier multiplication, super fast for AD TV!).
-blurSeparable :: Expr Double -> MatrixTab ImgN ImgN (Expr Double) -> MatrixTab ImgN ImgN (Expr Double)
-blurSeparable sigma img =
+-- | Precomputed @32 x 32@ circulant 1D Gaussian blur matrix @C[i, j] = k1D[(i - j) mod 32]@.
+blurCirculantMatrix :: Expr Double -> MatrixTab ImgN ImgN (Expr Double)
+blurCirculantMatrix sigma =
   let inv2Sig2 = 1.0 / (2.0 * sigma * sigma)
       kRaw =
         forIx @(IxFin ImgN) $ \(IxOrd i) ->
@@ -175,12 +176,9 @@ blurSeparable sigma img =
            in exp (-(d * d) * inv2Sig2)
       kSum = sumIx @(IxFin ImgN) (kRaw !)
       k1D = fmap (/ kSum) kRaw
-      -- Toeplitz/circulant 1D blur matrix C[i, j] = k1D[(i - j) mod 32]
-      cMat =
-        forIx @ImgIx $ \(IxPair (IxOrd r) (IxOrd c)) ->
-          let idx = remT (r - c + 32) 32
-           in k1D ! IxOrd idx
-   in matmul (matmul cMat img) cMat
+   in forIx @ImgIx $ \(IxPair (IxOrd r) (IxOrd c)) ->
+        let idx = remT (r - c + 32) 32
+         in k1D ! IxOrd idx
 
 -- | Closed-form complex Fourier Wiener deconvolution:
 -- @U_hat = (conj(H_hat) / (|H_hat|^2 + reg)) * Y_hat@.
@@ -200,16 +198,16 @@ wienerDeblurKernel sigma reg yObs =
            in conjT h * invDen * (yHat ! ij)
    in fmap (clampE 0.0 1.0 . realPartT) (idft2D uHat)
 
--- | Smooth isotropic Total-Variation regularized deconvolution objective:
--- @0.5 / N^2 ||K * u - y||^2 + tvWeight / N^2 * sum sqrt((dx u)^2 + (dy u)^2 + 1e-4)@.
-tvDeblurLoss ::
+-- | Smooth isotropic Total-Variation regularized deconvolution objective with
+-- precomputed circulant blur matrix @cMat@.
+tvDeblurLossWithC ::
   Expr Double ->
-  Expr Double ->
+  MatrixTab ImgN ImgN (Expr Double) ->
   MatrixTab ImgN ImgN (Expr Double) ->
   MatrixTab ImgN ImgN (Expr Double) ->
   Expr Double
-tvDeblurLoss sigma tvWeight yObs u =
-  let ku = blurSeparable sigma u
+tvDeblurLossWithC tvWeight cMat yObs u =
+  let ku = matmul (matmul cMat u) cMat
       dataTerm =
         0.5
           * sumIx @ImgIx (\ij -> let d = (ku ! ij) - (yObs ! ij) in d * d)
@@ -226,19 +224,30 @@ tvDeblurLoss sigma tvWeight yObs u =
           / 1024.0
    in dataTerm + tvTerm
 
-tvAdamStep ::
+-- | Smooth isotropic Total-Variation regularized deconvolution objective:
+-- @0.5 / N^2 ||K * u - y||^2 + tvWeight / N^2 * sum sqrt((dx u)^2 + (dy u)^2 + 1e-4)@.
+tvDeblurLoss ::
   Expr Double ->
+  Expr Double ->
+  MatrixTab ImgN ImgN (Expr Double) ->
+  MatrixTab ImgN ImgN (Expr Double) ->
+  Expr Double
+tvDeblurLoss sigma tvWeight = tvDeblurLossWithC tvWeight (blurCirculantMatrix sigma)
+
+tvAdamStep ::
   Expr Double ->
   Expr Double ->
   Expr Int64 ->
   Tab TVCtx (Expr Double) ->
   Tab TVState (Expr Double) ->
   Tab (IxSum TVState TVDiag) (Expr Double)
-tvAdamStep sigma tvWeight lr t yObs st =
-  let u = forIx @ImgIx (\ij -> st ! IxPair (IxConst 0) ij)
+tvAdamStep tvWeight lr t ctx st =
+  let yObs = forIx @ImgIx (\ij -> ctx ! IxPair (IxConst 0) ij)
+      cMat = forIx @ImgIx (\ij -> ctx ! IxPair (IxConst 1) ij)
+      u = forIx @ImgIx (\ij -> st ! IxPair (IxConst 0) ij)
       m = forIx @ImgIx (\ij -> st ! IxPair (IxConst 1) ij)
       v = forIx @ImgIx (\ij -> st ! IxPair (IxConst 2) ij)
-      (lossVal, g) = valueAndGrad (tvDeblurLoss sigma tvWeight yObs) u
+      (lossVal, g) = valueAndGrad (tvDeblurLossWithC tvWeight cMat yObs) u
       tF = castT (t + 1) :: Expr Double
       (b1, b2) = (0.9 :: Expr Double, 0.999 :: Expr Double)
       invBc1 = 1.0 / (1.0 - b1 ** tF)
@@ -307,32 +316,31 @@ runFFTConvDeblur opts cfg = do
       eFreq = rtAndParseval VS.! 2
       parsevalRelErr = abs (eSpace - eFreq) / max 1.0 (abs eSpace)
 
-  -- 2. Blur phantom in Fourier space + seeded Gaussian noise
-  blurredClean <-
+  -- 2. Blur phantom in Fourier space + parallel in-kernel seeded Gaussian noise + precompute cMat in ONE launch
+  blurAndCMat <-
     runTensorWith
       opts
       bCfg
       emptyDimEnv
-      ( \img ->
+      ( \img seedE ->
           let hHat = dft2D (fmap (`mkComplexT` 0.0) (gaussianPSFClean (lit sigma)))
               xHat = dft2D (fmap (`mkComplexT` 0.0) img)
-           in fmap realPartT (idft2D (forIx @ImgIx (\ij -> (hHat ! ij) * (xHat ! ij))))
+              blurredClean = fmap realPartT (idft2D (forIx @ImgIx (\ij -> (hHat ! ij) * (xHat ! ij))))
+              nKey = randSplitKey seedE (lit 77)
+              noisy =
+                forIx @ImgIx $ \ij ->
+                  clampE 0.0 1.0 ((blurredClean ! ij) + lit (dbNoiseStd cfg) * randNormal01 nKey (castT (ixOrd ij)))
+              cMat = blurCirculantMatrix (lit sigma)
+           in forIx @TVCtx (\(IxPair (IxOrd ch) ij) -> select (ch .== 0) (noisy ! ij) (cMat ! ij))
       )
       clean
-  let sampleN (0 :: Int) _ acc = reverse acc
-      sampleN k g acc =
-        let (u1Raw, gA) = nextDouble g
-            (u2, gB) = nextDouble gA
-            u1 = max 1.0e-12 u1Raw
-            z = sqrt (-2.0 * log u1) * cos (2.0 * pi * u2)
-         in sampleN (k - 1) gB (z : acc)
-      noiseVec = VS.fromList (sampleN 1024 (mkSMGen seed) [])
-      blurred = VS.zipWith (\v z -> max 0.0 (min 1.0 (v + dbNoiseStd cfg * z))) blurredClean noiseVec
+      (seed :: Word64)
+  let blurred = VS.slice 0 1024 blurAndCMat
 
   -- 3. Closed-form complex Fourier Wiener deconvolution
   wienerImg <- runTensorWith opts bCfg emptyDimEnv (wienerDeblurKernel (lit sigma) (lit (dbWienerReg cfg))) blurred
 
-  -- 4. AD-optimized Total-Variation (TV) regularized deconvolution via runIterateWithCtx
+  -- 4. AD-optimized Total-Variation (TV) regularized deconvolution via runIterateWithCtx (reusing precomputed cMat!)
   let st0 = blurred VS.++ VS.replicate (2 * 1024) 0.0
   (finalSt, diags) <-
     runIterateWithCtx @TVCtx @TVState @TVDiag
@@ -340,8 +348,8 @@ runFFTConvDeblur opts cfg = do
       bCfg
       emptyDimEnv
       (dbTVSteps cfg)
-      (tvAdamStep (lit sigma) (lit (dbTVWeight cfg)) (lit (dbTVLR cfg)))
-      blurred
+      (tvAdamStep (lit (dbTVWeight cfg)) (lit (dbTVLR cfg)))
+      blurAndCMat
       st0
 
   let tvImg = VS.slice 0 1024 finalSt

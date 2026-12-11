@@ -489,12 +489,13 @@ void janus_abt_parallel_for(
   }
 
   /* Fast path: sub-microsecond hybrid spin-before-wait core-pinned worker pool
-     for top-level calls (neither inside a spin worker nor inside an Argobots ES). */
+     for top-level calls (neither inside a spin worker nor inside a secondary Argobots ES). */
   int spin_cnt = __atomic_load_n(&g_spin_count, __ATOMIC_ACQUIRE);
   if (!t_in_spin_worker && spin_cnt >= n_chunks - 1) {
     int self_rank_chk = 0;
-    int in_es_chk = (ABT_self_get_xstream_rank(&self_rank_chk) == ABT_SUCCESS);
-    if (!in_es_chk && __atomic_exchange_n(&g_spin_pool_busy, 1, __ATOMIC_ACQUIRE) == 0) {
+    int in_secondary_es =
+        (ABT_self_get_xstream_rank(&self_rank_chk) == ABT_SUCCESS && self_rank_chk > 0);
+    if (!in_secondary_es && __atomic_exchange_n(&g_spin_pool_busy, 1, __ATOMIC_ACQUIRE) == 0) {
       int caller_core = -1;
       if (g_cpu_core_key_init) {
         int cur_cpu = sched_getcpu();
@@ -563,7 +564,7 @@ void janus_abt_parallel_for(
   }
 
   int self_rank = 0;
-  int in_es = (ABT_self_get_xstream_rank(&self_rank) == ABT_SUCCESS);
+  int in_es = (ABT_self_get_xstream_rank(&self_rank) == ABT_SUCCESS && self_rank > 0);
 
   int caller_core = -1;
   if (!in_es && g_cpu_core_key_init) {

@@ -1,5 +1,6 @@
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE GADTs #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
@@ -57,6 +58,7 @@ import Janus.Examples.Common.Plot
 import Janus.Examples.Common.Tensor (runIterateWithCtx)
 import Janus.Tensor
   ( Expr,
+    HNodesDSL (HTCons, HTNil),
     IxExpr (IxConst, IxOrd, IxPair),
     IxFin,
     IxProd,
@@ -74,13 +76,24 @@ import Janus.Tensor
     remT,
     select,
     solveLinear,
+    solveLinearMat,
     sumIx,
     tabFromList,
     transposeTab,
     (!),
     (.==),
   )
-import Janus.Tensor.AD (grad, hessian, hvp, implicitDiff1, jvpScalar, laplacian, valueAndGrad)
+import Janus.Tensor.AD
+  ( BatchLinSolver (..),
+    ImplicitSpec (..),
+    grad,
+    hessian,
+    hvp,
+    implicitDiff,
+    jvpScalar,
+    laplacian,
+    valueAndGrad,
+  )
 import System.FilePath ((</>))
 import System.Random.SplitMix (mkSMGen, nextDouble)
 import Text.Printf (printf)
@@ -155,15 +168,25 @@ eqNewtonSolve p =
          in forIx @EqIx (\i -> (zCur ! i) - (delta ! i))
    in iterate step z0 !! 5
 
--- | Implicitly differentiable equilibrium solver @p -> z*(p)@ via 'implicitDiff1'.
+-- | Implicitly differentiable equilibrium solver @p -> z*(p)@ via 'implicitDiff'
+-- with a vectorized 'BatchLinSolver' ('solveLinearMat') so 2nd-order Forward
+-- Laplacian performs a single LU factorization + multi-RHS solve instead of 6
+-- separate solves.
 eqImplicitSolve :: VectorTab NEq (Expr Double) -> VectorTab NEq (Expr Double)
-eqImplicitSolve =
-  implicitDiff1
-    "coupled_nonlinear_equilibrium"
-    eqNewtonSolve
-    eqResidual
-    (\p z rhs -> solveLinear (eqJacobianZ p z) rhs)
-    (\p z barZ -> solveLinear (transposeTab (eqJacobianZ p z)) barZ)
+eqImplicitSolve p0 =
+  implicitDiff
+    (\(HTCons p HTNil) -> eqNewtonSolve p)
+    ImplicitSpec
+      { impName = "coupled_nonlinear_equilibrium",
+        impResidual = \(HTCons p HTNil) z -> eqResidual p z,
+        impLinSolve = \(HTCons p HTNil) z rhs -> solveLinear (eqJacobianZ p z) rhs,
+        impAdjSolve = \(HTCons p HTNil) z barZ -> solveLinear (transposeTab (eqJacobianZ p z)) barZ,
+        impBatchLinSolve =
+          Just $
+            BatchLinSolver $ \(HTCons p HTNil) z rhsBatch ->
+              transposeTab (solveLinearMat (eqJacobianZ p z) (transposeTab rhsBatch))
+      }
+    (HTCons p0 HTNil)
 
 -- | Inverse problem objective: @0.5 * ||z*(p) - z_obs||^2@.
 inverseLoss :: VectorTab NEq (Expr Double) -> VectorTab NEq (Expr Double) -> Expr Double
@@ -214,7 +237,8 @@ runImplicitEquilibrium opts cfg = do
   resVec <- runTensorWith opts bCfg emptyDimEnv (\p z -> eqResidual p z) pTrue zObs
   let eqResNorm = sqrt (VS.sum (VS.map (\x -> x * x) resVec))
 
-  -- 2. Verify 1st-order grad & jvp, 2nd-order hvp & Forward Laplacian through implicitDiff1
+  -- 2. Verify 1st-order grad & jvp, 2nd-order hvp & Forward Laplacian through implicitDiff
+  --    plus batched FD pairs in 1 launch each
   adGrad <- runTensorWith opts bCfg emptyDimEnv (\zo p -> grad (inverseLoss zo) p) zObs pInit
   adJvp <-
     fmap (VS.! 0) $
@@ -226,13 +250,31 @@ runImplicitEquilibrium opts cfg = do
   hessMat <- runTensorWith opts bCfg emptyDimEnv (\zo p -> hessian (inverseLoss zo) p) zObs pInit
 
   let evalL pv = fmap (VS.! 0) (runTensorWith opts bCfg emptyDimEnv (\zo p -> forIx @IxUnit (\_ -> inverseLoss zo p)) zObs pv)
-      evalG pv = runTensorWith opts bCfg emptyDimEnv (\zo p -> grad (inverseLoss zo) p) zObs pv
       epsG = 1.0e-6
       epsH = 1.0e-5
-  fpDir <- evalL (VS.zipWith (\a b -> a + epsG * b) pInit vDir)
-  fmDir <- evalL (VS.zipWith (\a b -> a - epsG * b) pInit vDir)
-  gp <- evalG (VS.zipWith (\a b -> a + epsH * b) pInit vDir)
-  gm <- evalG (VS.zipWith (\a b -> a - epsH * b) pInit vDir)
+  fdPairOut <-
+    runTensorWith
+      opts
+      bCfg
+      emptyDimEnv
+      ( \zo p v ->
+          let pPlusG = forIx @EqIx (\i -> (p ! i) + lit epsG * (v ! i))
+              pMinusG = forIx @EqIx (\i -> (p ! i) - lit epsG * (v ! i))
+              pPlusH = forIx @EqIx (\i -> (p ! i) + lit epsH * (v ! i))
+              pMinusH = forIx @EqIx (\i -> (p ! i) - lit epsH * (v ! i))
+              fp = inverseLoss zo pPlusG
+              fm = inverseLoss zo pMinusG
+              gp = grad (inverseLoss zo) pPlusH
+              gm = grad (inverseLoss zo) pMinusH
+           in concatTab (tabFromList @(IxFin 2) [fp, fm]) (concatTab gp gm)
+      )
+      zObs
+      pInit
+      vDir
+  let fpDir = fdPairOut VS.! 0
+      fmDir = fdPairOut VS.! 1
+      gp = VS.slice 2 6 fdPairOut
+      gm = VS.slice 8 6 fdPairOut
   let fdDirDeriv = (fpDir - fmDir) / (2.0 * epsG)
       adDirDeriv = VS.sum (VS.zipWith (*) adGrad vDir)
       fdHvp = VS.zipWith (\a b -> (a - b) / (2.0 * epsH)) gp gm

@@ -47,6 +47,7 @@ module Janus.Tensor.AD.Algebra
     jvpAssocScanIR,
     vjpAssocScanIR,
     dofAssocScanIR,
+    dofAffineScanIR,
 
     -- * IR-Level Dispatch for `NScatter` & `NRunAccum` (`AccumM`)
     jvpScatterIR,
@@ -75,6 +76,7 @@ import qualified Data.Kind as K
 import Data.List (nub)
 import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
+import qualified Data.Set as Set
 import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (Typeable, eqT)
 import GHC.TypeLits (SomeSymbol (..), someSymbolVal)
@@ -463,6 +465,7 @@ withFloatAddMonoid ::
   (TensorScalar a) =>
   r ->
   ( ( TensorSemiring StandardSR a,
+      TensorSemiring LogSR a,
       Floating a,
       Ord a,
       Show a
@@ -776,6 +779,50 @@ dofAssocScanIR mon sh diagD xsNode ysNode gXsNode sXsNode =
                   sOut = extremumJvpScan xs ys sXs
                in (tabToRawNode lvl gOut, tabToRawNode lvl sOut)
             _ -> error "dofAssocScanIR: unsupported non-fast MonoidSpec for DOF scan"
+
+-- | Exact 2nd-order DOF propagation through parallel associative affine scan
+-- @y[t] = a[t] * y[t-1] + b[t]@ (with @y[-1] = 0@):
+--   @g_y[k, t] = a[t] * g_y[k, t-1] + (g_a[k, t] * y[t-1] + g_b[k, t])@
+--   @s_y[t]    = a[t] * s_y[t-1] + (s_a[t] * y[t-1] + s_b[t] + 2 * <g_a[:, t], g_y[:, t-1]>_D)@
+dofAffineScanIR ::
+  forall r i a.
+  (IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
+  SIx i ->
+  Tab r (Expr a) ->
+  RawNode i a ->
+  RawNode i a ->
+  RawNode (IxProd r i) a ->
+  RawNode i a ->
+  RawNode (IxProd r i) a ->
+  RawNode i a ->
+  (RawNode (IxProd r i) a, RawNode i a)
+dofAffineScanIR sh diagD asNode ysNode gANode sANode gBNode sBNode =
+  withIxSet sh $
+    let as = rawNodeToTab asNode
+        ys = rawNodeToTab ysNode
+        gA = rawNodeToTab gANode
+        sA = rawNodeToTab sANode
+        gB = rawNodeToTab gBNode
+        sB = rawNodeToTab sBNode
+        yPrev = shiftRightTab 0 ys
+        bAll = forIx @(IxProd r i) (\p@(IxPair _ tIx) -> (yPrev ! tIx) * (gA ! p) + (gB ! p))
+        gOut = mapRowScan (koggeStoneAffineScan as) bAll
+        gLvl = 1 + maximum [maxVarInNode asNode, maxVarInNode ysNode, maxVarInNode gANode, maxVarInNode gBNode]
+        gOutNode = tabToRawNode gLvl gOut
+        gOutT = rawNodeToTab gOutNode
+        sRhs = forIx @i $ \t ->
+          let o = ixOrd t
+              isFirst = o .== 0
+              prevIx = IxOrd @i (select isFirst 0 (o - 1))
+              cross =
+                select
+                  isFirst
+                  0
+                  (sumIx @r (\k -> (diagD ! k) * (gOutT ! IxPair k prevIx) * (gA ! IxPair k t)))
+           in (yPrev ! t) * (sA ! t) + (sB ! t) + 2 * cross
+        sOut = koggeStoneAffineScan as sRhs
+        sLvl = 1 + maximum [maxVarInNode asNode, maxVarInNode sANode, maxVarInNode sBNode, maxVarInNode gOutNode]
+     in (gOutNode, tabToRawNode sLvl sOut)
 
 --------------------------------------------------------------------------------
 -- 5. Runtime Dispatch for `NScatter` & `NRunAccum` (`AccumM`)
@@ -1266,24 +1313,96 @@ vjpContractIR (SomeSemiring (_ :: Proxy sr)) spec primalOut cotNode =
                                in accumWrite acc ( dstIx) (Sum (diagTab ! uIx))
                        in ContractOperand (tabToRawNode lvl scatTab) opLs
 
+data SomeMsgTab a where
+  SomeMsgTab :: !(Tab msgIx (Expr a)) -> !(SIx msgIx) -> ![Int] -> SomeMsgTab a
+
 vjpLogOrTropicalContract ::
   forall i a.
-  (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
+  (IxSet i, TensorScalar a, TensorSemiring LogSR a, Floating a, Ord a, Show a) =>
   Bool ->
   ContractSpec i a ->
   RawNode i a ->
   RawNode i a ->
   [ContractOperand a]
-vjpLogOrTropicalContract isLog spec primalOut cotNode =
-  let outLs = csOutLabels spec
-      verts = csVertices spec
-      ops = csOperands spec
-      allLs = nub (outLs <> concatMap (\(ContractOperand _ ls) -> ls) ops)
-      kLs = [v | v <- allLs, v `notElem` outLs]
-      outTab = rawNodeToTab primalOut
-      cotTab = rawNodeToTab cotNode
-      lvl = 1 + maximum (maxVarInNode cotNode : [maxVarInNode n | ContractOperand n _ <- ops])
-   in case labelsToSIx verts kLs of
+vjpLogOrTropicalContract isLog spec primalOut cotNode
+  | isLog =
+      [ gradLogOp m op
+        | (m, op) <- zip [0 :: Int ..] ops
+      ]
+  | otherwise = map gradBruteOp ops
+  where
+    outLs = csOutLabels spec
+    verts = csVertices spec
+    ops = csOperands spec
+    allLs = nub (outLs <> concatMap (\(ContractOperand _ ls) -> ls) ops)
+    kLs = [v | v <- allLs, v `notElem` outLs]
+    outTab = rawNodeToTab primalOut
+    cotTab = rawNodeToTab cotNode
+    lvl = 1 + maximum (maxVarInNode cotNode : maxVarInNode primalOut : [maxVarInNode n | ContractOperand n _ <- ops])
+
+    -- Optimal LogSR VJP via hypergraph message contraction:
+    --   msg_m(out, x_m) = LogContract(otherOps)
+    --   bar_phi_m(x_m)  = sum_{out \ opLs} cot(out) * exp(phi_m(x_m) + msg_m(out, x_m) - primalOut(out))
+    -- Stays 100% in overflow-free log-space and feeds straight into the optimal
+    -- contraction tree planner (O(D^{tw+1}) instead of O(prod D_i)) with zero atomics!
+    gradLogOp :: Int -> ContractOperand a -> ContractOperand a
+    gradLogOp m op@(ContractOperand opN opLs)
+      | length (nub opLs) /= length opLs = gradBruteOp op
+      | otherwise =
+          let opSh = rawNodeShape opN
+              opTab = rawNodeToTab opN
+              otherOps = [o | (k, o) <- zip [0 :: Int ..] ops, k /= m]
+              otherVerts = Set.fromList (concatMap (\(ContractOperand _ ls) -> ls) otherOps)
+              msgLs = [l | l <- nub (outLs <> opLs), Set.member l otherVerts]
+              remOutLs = [l | l <- outLs, l `notElem` opLs]
+              mMsg :: Maybe (SomeMsgTab a)
+              mMsg = case otherOps of
+                [] -> Nothing
+                [ContractOperand n1 ls1]
+                  | ls1 == msgLs -> Just (SomeMsgTab (rawNodeToTab n1) (rawNodeShape n1) ls1)
+                _ ->
+                  case labelsToSIx verts msgLs of
+                    SomeSIx (msgSh :: SIx msgIx) ->
+                      let msgSpec =
+                            ContractSpec
+                              { csOutShape = msgSh,
+                                csOutLabels = msgLs,
+                                csVertices = verts,
+                                csOperands = otherOps
+                              }
+                          msgNode = mkContract (someSemiring @LogSR @a) msgSpec
+                       in Just (SomeMsgTab (rawNodeToTab msgNode) msgSh msgLs)
+           in withIxSet opSh $
+                let barTab =
+                      if null remOutLs
+                        then forIx $ \opIx ->
+                          let coords = decomposeLabelsOrd verts opLs (ixOrd opIx)
+                              outIx = labelsToIxExpr coords (rawNodeShape primalOut) outLs
+                              msgV = case mMsg of
+                                Nothing -> 0
+                                Just (SomeMsgTab msgTab msgSh msgLs') ->
+                                  msgTab ! labelsToIxExpr coords msgSh msgLs'
+                           in (cotTab ! outIx) * exp ((opTab ! opIx) + msgV - (outTab ! outIx))
+                        else case labelsToSIx verts remOutLs of
+                          SomeSIx (remSh :: SIx remIx) ->
+                            withIxSet remSh $
+                              forIx $ \opIx ->
+                                let opCoords = decomposeLabelsOrd verts opLs (ixOrd opIx)
+                                    opV = opTab ! opIx
+                                 in sumIx @remIx $ \remIx ->
+                                      let remCoords = decomposeLabelsOrd verts remOutLs (ixOrd remIx)
+                                          coords = Map.union opCoords remCoords
+                                          outIx = labelsToIxExpr coords (rawNodeShape primalOut) outLs
+                                          msgV = case mMsg of
+                                            Nothing -> 0
+                                            Just (SomeMsgTab msgTab msgSh msgLs') ->
+                                              msgTab ! labelsToIxExpr coords msgSh msgLs'
+                                       in (cotTab ! outIx) * exp (opV + msgV - (outTab ! outIx))
+                 in ContractOperand (tabToRawNode lvl barTab) opLs
+
+    gradBruteOp :: ContractOperand a -> ContractOperand a
+    gradBruteOp (ContractOperand opN opLs) =
+      case labelsToSIx verts kLs of
         SomeSIx (kSh :: SIx kIxK) ->
           withIxSet kSh $
             let tieTab =
@@ -1297,36 +1416,34 @@ vjpLogOrTropicalContract isLog spec primalOut cotNode =
                                 foldl'
                                   (+)
                                   (0 :: Expr a)
-                                  [ rawNodeToTab opN ! labelsToIxExpr coords (rawNodeShape opN) ls
-                                    | ContractOperand opN ls <- ops
+                                  [ rawNodeToTab n ! labelsToIxExpr coords (rawNodeShape n) ls
+                                    | ContractOperand n ls <- ops
                                   ]
                            in select (pSum .== outV) (1 :: Expr a) 0
                      in select (t .> 0) t 1
-                gradForOp (ContractOperand opN opLs) =
-                  let opSh = rawNodeShape opN
-                   in withIxSet opSh $
-                        let barTab = runAccumAdd $ \acc ->
-                              parForAccum @i $ \outIx ->
-                                parForAccum @kIxK $ \kIx ->
-                                  let outCoords = decomposeLabelsOrd verts outLs (ixOrd outIx)
-                                      kCoords = decomposeLabelsOrd verts kLs (ixOrd kIx)
-                                      coords = Map.union outCoords kCoords
-                                      pSum =
-                                        foldl'
-                                          (+)
-                                          (0 :: Expr a)
-                                          [ rawNodeToTab n ! labelsToIxExpr coords (rawNodeShape n) ls
-                                            | ContractOperand n ls <- ops
-                                          ]
-                                      outV = outTab ! outIx
-                                      w =
-                                        if isLog
-                                          then exp (pSum - outV)
-                                          else select (pSum .== outV) (1 / (tieTab ! outIx)) 0
-                                      dstIx = labelsToIxExpr coords opSh opLs
-                                   in accumWrite acc dstIx (Sum ((cotTab ! outIx) * w))
-                         in ContractOperand (tabToRawNode lvl barTab) opLs
-             in map gradForOp ops
+                opSh = rawNodeShape opN
+             in withIxSet opSh $
+                  let barTab = runAccumAdd $ \acc ->
+                        parForAccum @i $ \outIx ->
+                          parForAccum @kIxK $ \kIx ->
+                            let outCoords = decomposeLabelsOrd verts outLs (ixOrd outIx)
+                                kCoords = decomposeLabelsOrd verts kLs (ixOrd kIx)
+                                coords = Map.union outCoords kCoords
+                                pSum =
+                                  foldl'
+                                    (+)
+                                    (0 :: Expr a)
+                                    [ rawNodeToTab n ! labelsToIxExpr coords (rawNodeShape n) ls
+                                      | ContractOperand n ls <- ops
+                                    ]
+                                outV = outTab ! outIx
+                                w =
+                                  if isLog
+                                    then exp (pSum - outV)
+                                    else select (pSum .== outV) (1 / (tieTab ! outIx)) 0
+                                dstIx = labelsToIxExpr coords opSh opLs
+                             in accumWrite acc dstIx (Sum ((cotTab ! outIx) * w))
+                   in ContractOperand (tabToRawNode lvl barTab) opLs
 
 -- | Second-order DOF (Forward Laplacian) differentiation of an N-ary semiring
 -- contraction 'NContract'. For 'StandardSR', applies the generalized Leibniz

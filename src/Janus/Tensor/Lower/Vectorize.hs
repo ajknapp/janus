@@ -19,23 +19,38 @@
 module Janus.Tensor.Lower.Vectorize
   ( -- * General ClusterFor SIMD Vectorizer (CPU & CUDA)
     VecScalarKind (..),
+    LayoutVecCap (..),
+    layoutVecCapOf,
+    stridedPhysOrdE,
     VecPlan (..),
     VecCallbacks (..),
     analyzeClusterForVec,
     emitClusterForVecStep,
 
+    -- * Static Small Outer-Axis Unswitching (Per-Channel Branch Specialization)
+    OuterUnswitchPlan (..),
+    analyzeOuterUnswitch,
+
     -- * General N-D Access-Stride Conflict Tiler (2D, 3D Batched, 4D Attention)
     TiledPermuteNDMatch (..),
     matchTiledPermuteND,
 
-    -- * 1D Stencil Halo Tiler (Conv1D / window1DTab)
+    -- * 1D & 2D Stencil Halo Tilers (Conv1D / window1DTab / Periodic 2D Stencils)
     Stencil1DMatch (..),
     matchStencil1D,
+    Stencil2DPlane (..),
+    Stencil2DMatch (..),
+    matchStencil2D,
 
     -- * Top-Level Inner Reduction Matcher & SIMD Body Emitter (CPU SIMD + CUDA Warp-Shuffle)
     SimdReduceOp (..),
+    ReduceVecPlan (..),
+    TopReduceLet (..),
     TopReduceMatch (..),
     matchTopReduce,
+    analyzeReduceVec,
+    checkSingleVecExpr,
+    exprUsesSplit,
     emitReduceBodyVecStep,
   )
 where
@@ -44,16 +59,20 @@ import Control.Monad (when)
 import Data.Int (Int64)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
+import Data.List (sortOn)
+import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust)
+import Data.Ord (Down (..))
 import Data.Proxy (Proxy (..))
+import qualified Data.Set as Set
 import Data.Typeable ((:~:) (Refl), Typeable, eqT)
 import Foreign.Ptr (Ptr)
 import GHC.Float (expm1, log1p)
-import GHC.TypeNats (KnownNat)
+import GHC.TypeNats (KnownNat, SomeNat (..), natVal, someNatVal)
 import Janus.Command.Cond (CmdCond (..))
 import Janus.Command.Memory (ExpPtr (..))
 import Janus.Command.Ref (CmdRef (..))
-import Janus.Constraints (CmdJanus, withJanusType)
+import Janus.Constraints (CmdJanus, ExpJanus, withJanusType)
 import Janus.Expression.Cond (ExpCond (..))
 import Janus.Expression.SIMD
   ( CmdSIMDMem (..),
@@ -68,6 +87,12 @@ import Janus.Expression.SIMD
 import Janus.SPMD.Types (ExpPair)
 import Janus.Tensor.Algebra (TensorScalar (..))
 import Janus.Tensor.Compile.Cluster (SomeClusterBinding (..))
+import Janus.Tensor.Compile.Layout
+  ( TensorLayout (..),
+    decomposeFlatRowMajorE,
+    evalLayoutOrdE,
+    layoutIsRowMajor,
+  )
 import Janus.Tensor.IR
   ( Digest,
     HExprArgs (..),
@@ -80,6 +105,7 @@ import Janus.Tensor.IR
     ScalarCmpOp (..),
     ScalarUnOp (..),
     ixExprShape,
+    mkAnnotateExpr,
     mkBinOp,
     mkCast,
     mkCmp,
@@ -87,8 +113,10 @@ import Janus.Tensor.IR
     mkImagPart,
     mkIndex,
     mkLet,
+    mkLit,
     mkMkComplex,
     mkOrd,
+    mkReadMTab,
     mkRealPart,
     mkReduce,
     mkScalarPrim,
@@ -102,9 +130,11 @@ import Janus.Tensor.Index
     IxAffine (..),
     IxIso (..),
     IxKind (..),
+    IxPrism (..),
     SIx (..),
     eqSIx,
     sixEvalSize,
+    sixStaticSize,
   )
 import Janus.Typed (JanusTyped)
 
@@ -118,14 +148,55 @@ data VecScalarKind
   | VecDouble
   deriving stock (Eq, Ord, Show)
 
+-- | SIMD vectorizability capability of a buffer's physical 'TensorLayout'.
+data LayoutVecCap
+  = -- | Canonical row-major: contiguous across both flat and inner-row axes.
+    LVCContig
+  | -- | 'LayoutStrided' with unit physical stride along the innermost logical
+    -- axis of length @innerDim@ (e.g., row-padded @[250, 252]@): contiguous
+    -- within each inner row @[0, innerDim)@, NOT across flat row boundaries.
+    LVCInnerRow !Int
+  | -- | Non-unit inner stride or masked/curve layout (Morton, Hilbert, tiled,
+    -- transposed, packed triangular): cannot use direct contiguous SIMD loads.
+    LVCUnsupported
+  deriving stock (Eq, Ord, Show)
+
+-- | Classify a buffer's optional physical layout for SIMD vectorization.
+layoutVecCapOf :: Maybe (TensorLayout, [Int]) -> LayoutVecCap
+layoutVecCapOf Nothing = LVCContig
+layoutVecCapOf (Just (lay, dims))
+  | layoutIsRowMajor (length dims) lay = LVCContig
+  | LayoutStrided perm _ <- lay,
+    let rank = length dims,
+    rank >= 1,
+    length perm == rank,
+    last perm == rank - 1,
+    notElem (rank - 1) (init perm) =
+      LVCInnerRow (max 1 (last dims))
+  | otherwise = LVCUnsupported
+
+-- | Pure embedded physical ordinal mapper for canonical row-major or
+-- unit-inner-stride 'LayoutStrided' buffers.
+stridedPhysOrdE ::
+  forall e.
+  (ExpJanus e) =>
+  Maybe (TensorLayout, [Int]) ->
+  e Int64 ->
+  e Int64
+stridedPhysOrdE Nothing flatOrd = flatOrd
+stridedPhysOrdE (Just (lay, dims)) flatOrd
+  | layoutIsRowMajor (length dims) lay = flatOrd
+  | otherwise = evalLayoutOrdE dims lay (decomposeFlatRowMajorE dims flatOrd)
+
 -- | Vectorization geometry computed for a 'ClusterFor'.
 --
 -- When 'vpFlat' is 'True', no expression splits the loop index via
--- @RIxFst@\/@RIxSnd@, so the entire flat domain @[0, nElems)@ is vectorized
--- contiguously (@vpOuterDim == 1, vpInnerDim == nElems@). Otherwise the loop
--- is factored into @vpOuterDim@ rows of length @vpInnerDim@, vectorizing along
--- the innermost contiguous axis (enabling SIMD row-broadcasts such as softmax
--- and layer-norm).
+-- @RIxFst@\/@RIxSnd@ and all vectorized buffers are canonical row-major, so the
+-- entire flat domain @[0, nElems)@ is vectorized contiguously
+-- (@vpOuterDim == 1, vpInnerDim == nElems@). Otherwise the loop is factored
+-- into @vpOuterDim@ rows of length @vpInnerDim@, vectorizing along the
+-- innermost contiguous axis (enabling SIMD row-broadcasts such as softmax,
+-- layer-norm, and row-padded 'LayoutStrided' buffers).
 data VecPlan = VecPlan
   { vpKind :: !VecScalarKind,
     vpOuterDim :: !Int,
@@ -143,19 +214,60 @@ data VecCallbacks m e = VecCallbacks
     vcEvalIx :: forall j. e Int64 -> IxExpr j -> m (e Int64),
     -- | Read a single scalar from a 'RawNode' (layout-aware) for uniform broadcasts.
     vcReadNode :: forall j t. (TensorScalar t) => RawNode j t -> e Int64 -> m (e t),
-    -- | Raw contiguous base pointer for a canonical row-major 'RawNode'.
+    -- | Raw contiguous base pointer for a canonical or unit-inner-stride 'RawNode'.
     vcLookupNodePtr :: forall j t. (TensorScalar t) => RawNode j t -> e (Ptr t),
-    -- | Raw contiguous base pointer for a canonical row-major output 'Digest'.
-    vcLookupOutPtr :: forall t. (TensorScalar t) => Digest -> e (Ptr t)
+    -- | Raw contiguous base pointer for a canonical or unit-inner-stride output 'Digest'.
+    vcLookupOutPtr :: forall t. (TensorScalar t) => Digest -> e (Ptr t),
+    -- | Map a logical flat row-major base ordinal to a physical offset for @dig@
+    -- (identity for canonical row-major; row-padded offset for unit-inner-stride 'LayoutStrided').
+    vcPhysOrd :: Digest -> e Int64 -> e Int64,
+    -- | Whether @dig@'s backing buffer is 16-byte aligned with canonical flat layout
+    -- and @baseOrd@ is guaranteed divisible by the SIMD width (enables true
+    -- 128-bit @LDG.128@/@STG.128@ aligned vector loads/stores on CUDA).
+    vcAligned16 :: Digest -> Bool
   }
+
+-- | Return 'True' when @ix@ is statically guaranteed to evaluate to an ordinal
+-- divisible by @vInt@ assuming @baseOrd@ (bound to @ixVar@) is divisible by @vInt@.
+ixIsAlignedTo :: DimEnv -> Int -> Int -> IxExpr j -> Bool
+ixIsAlignedTo dEnv ixVar vInt = go
+  where
+    go :: forall k. IxExpr k -> Bool
+    go = \case
+      RIxVar v _ -> v == ixVar
+      RIxTag _ a -> go a
+      RIxUntag a -> go a
+      RIxApplyIso iso a -> isOrdinalIdentityIso iso && go a
+      RIxSnd (RIxVar v (SIxProd _ b))
+        | v == ixVar -> sixEvalSize dEnv b `mod` vInt == 0
+      RIxPair _ b ->
+        sixEvalSize dEnv (ixExprShape b) `mod` vInt == 0 && go b
+      RIxInL _ a -> go a
+      RIxInR sa b -> sixEvalSize dEnv sa `mod` vInt == 0 && go b
+      RIxApplyPrism (PrismIso iso) a -> isOrdinalIdentityIso iso && go a
+      RIxApplyPrism (PrismSlice _ _ off) a -> off `mod` vInt == 0 && go a
+      RIxApplyPrism (PrismStride _ _ off 1) a -> off `mod` vInt == 0 && go a
+      _ -> False
 
 -- | Classification of how an 'IxExpr' varies across lanes @0 .. v - 1@ along
 -- the innermost contiguous axis (with @inner + v <= innerDim@).
 data IxAccess
-  = IxUniform
-  | IxUnitSuffix
+  = -- | Constant across all SIMD lanes (broadcast via @vsplat@).
+    IxUniform
+  | -- | Advances by @+1@ per lane AND stays aligned within a single inner row
+    -- (safe for both 'LVCContig' and matching 'LVCInnerRow' buffers).
+    IxUnitSuffix
+  | -- | Advances by @+1@ per lane in flat ordinal space (e.g. reshape, slice,
+    -- sum injection, or bounds-checked @RIxFromOrd@ offset): safe for 'LVCContig'
+    -- canonical row-major buffers, rejected for padded 'LVCInnerRow' buffers.
+    IxUnitSuffixFlat
   | IxNonContig
   deriving stock (Eq, Show)
+
+isUnitAccess :: IxAccess -> Bool
+isUnitAccess IxUnitSuffix = True
+isUnitAccess IxUnitSuffixFlat = True
+isUnitAccess _ = False
 
 innerContigDim :: DimEnv -> SIx i -> Int
 innerContigDim dEnv = \case
@@ -163,11 +275,51 @@ innerContigDim dEnv = \case
   SIxTagged _ s -> innerContigDim dEnv s
   s -> max 1 (sixEvalSize dEnv s)
 
+-- | Whether an 'IxIso' is the identity function on flat row-major ordinals.
+isOrdinalIdentityIso :: IxIso i j -> Bool
+isOrdinalIdentityIso = \case
+  IsoRefl _ -> True
+  IsoAssocL {} -> True
+  IsoAssocR {} -> True
+  IsoUnitL _ -> True
+  IsoUnitLInv _ -> True
+  IsoUnitR _ -> True
+  IsoUnitRInv _ -> True
+  IsoReshape _ _ -> True
+  IsoTag _ _ -> True
+  IsoUntag _ _ -> True
+  IsoProd f g -> isOrdinalIdentityIso f && isOrdinalIdentityIso g
+  IsoSum f g -> isOrdinalIdentityIso f && isOrdinalIdentityIso g
+  IsoComp g f -> isOrdinalIdentityIso g && isOrdinalIdentityIso f
+  IsoSwap _ _ -> False
+  IsoRev _ -> False
+  IsoShift _ _ -> False
+
+-- | Whether an 'IxPrism' maps consecutive input ordinals to consecutive
+-- in-bounds output ordinals with stride @+1@.
+isUnitStridePrism :: DimEnv -> IxPrism i j -> Bool
+isUnitStridePrism dEnv = \case
+  PrismIso iso -> isOrdinalIdentityIso iso
+  PrismSlice sa sb off ->
+    let m = sixEvalSize dEnv sa
+        n = sixEvalSize dEnv sb
+     in off >= 0 && off + m <= n
+  PrismStride sa sb off stride ->
+    stride == 1
+      && let m = sixEvalSize dEnv sa
+             n = sixEvalSize dEnv sb
+          in off >= 0 && off + m <= n
+  PrismInL _ _ -> True
+  PrismInR _ _ -> True
+  PrismDiag _ -> False
+  PrismProd {} -> False
+  PrismComp g f -> isUnitStridePrism dEnv g && isUnitStridePrism dEnv f
+
 -- | Classify an 'IxExpr' assuming @ixVar@ advances by @+1@ per lane within a
 -- single innermost row @[0, innerDim)@ (or across the whole flat domain when
 -- @flatMode == True@).
-classifyIx :: Int -> Bool -> IxExpr j -> IxAccess
-classifyIx ixVar flatMode = go
+classifyIx :: DimEnv -> Int -> Bool -> IxExpr j -> IxAccess
+classifyIx dEnv ixVar flatMode = go
   where
     go :: forall k. IxExpr k -> IxAccess
     go = \case
@@ -178,6 +330,35 @@ classifyIx ixVar flatMode = go
       RIxTag _ a -> go a
       RIxUntag a -> go a
       RIxApplyIso (IsoRefl _) a -> go a
+      RIxApplyIso iso a ->
+        case go a of
+          IxUniform -> IxUniform
+          acc | isUnitAccess acc && isOrdinalIdentityIso iso -> IxUnitSuffixFlat
+          _ -> IxNonContig
+      RIxInL _ a ->
+        case go a of
+          IxUniform -> IxUniform
+          acc | isUnitAccess acc -> IxUnitSuffixFlat
+          _ -> IxNonContig
+      RIxInR _ b ->
+        case go b of
+          IxUniform -> IxUniform
+          acc | isUnitAccess acc -> IxUnitSuffixFlat
+          _ -> IxNonContig
+      RIxApplyPrism pr a ->
+        case go a of
+          IxUniform -> IxUniform
+          acc | isUnitAccess acc && isUnitStridePrism dEnv pr -> IxUnitSuffixFlat
+          _ -> IxNonContig
+      RIxFromOrd s e ->
+        if exprIsUniform dEnv ixVar flatMode IS.empty e
+          then IxUniform
+          else case matchAffineUnitOrd e of
+            Just (nIn, cOff)
+              | Just nDst <- sixStaticSize s,
+                cOff >= 0 && nIn + fromIntegral cOff <= nDst ->
+                  IxUnitSuffixFlat
+            _ -> IxNonContig
       RIxFst p ->
         if flatMode
           then case go p of
@@ -186,7 +367,7 @@ classifyIx ixVar flatMode = go
           else case go p of
             IxUniform -> IxUniform
             IxUnitSuffix -> IxUniform
-            IxNonContig -> IxNonContig
+            _ -> IxNonContig
       RIxSnd p ->
         if flatMode
           then case go p of
@@ -195,13 +376,35 @@ classifyIx ixVar flatMode = go
           else case go p of
             IxUniform -> IxUniform
             IxUnitSuffix -> IxUnitSuffix
-            IxNonContig -> IxNonContig
+            _ -> IxNonContig
       RIxPair a b ->
         case (go a, go b) of
           (IxUniform, IxUniform) -> IxUniform
           (IxUniform, IxUnitSuffix) -> IxUnitSuffix
+          (IxUniform, IxUnitSuffixFlat) -> IxUnitSuffixFlat
           _ -> IxNonContig
-      _ -> IxNonContig
+
+    -- Match @EOrd inner + c@ (or @c + EOrd inner@, @EOrd inner - c@, or bare @EOrd inner@)
+    -- where @inner@ has static size @nIn@ and unit-suffix access.
+    matchAffineUnitOrd :: RawExpr Int64 -> Maybe (Int, Int64)
+    matchAffineUnitOrd = \case
+      EOrd _ inner
+        | isUnitAccess (go inner),
+          Just nIn <- sixStaticSize (ixExprShape inner) ->
+            Just (nIn, 0)
+      EBinOp _ BAdd (EOrd _ inner) (ELit _ c)
+        | isUnitAccess (go inner),
+          Just nIn <- sixStaticSize (ixExprShape inner) ->
+            Just (nIn, c)
+      EBinOp _ BAdd (ELit _ c) (EOrd _ inner)
+        | isUnitAccess (go inner),
+          Just nIn <- sixStaticSize (ixExprShape inner) ->
+            Just (nIn, c)
+      EBinOp _ BSub (EOrd _ inner) (ELit _ c)
+        | isUnitAccess (go inner),
+          Just nIn <- sixStaticSize (ixExprShape inner) ->
+            Just (nIn, negate c)
+      _ -> Nothing
 
 -- | Determine whether an 'IxExpr' mentions @ixVar@ only as a bare @RIxVar ixVar@
 -- (never splitting it via @RIxFst@\/@RIxSnd@), allowing flat 1D vectorization
@@ -307,14 +510,14 @@ exprUsesSplit ixVar = go
 -- | Check whether a 'RawExpr' evaluates to an identical scalar across all SIMD
 -- lanes (does not depend on any non-uniform scalar var and all 'IxExpr's inside
 -- classify as 'IxUniform').
-exprIsUniform :: Int -> Bool -> IS.IntSet -> RawExpr t -> Bool
-exprIsUniform ixVar flatMode nonUnifVars = go nonUnifVars
+exprIsUniform :: DimEnv -> Int -> Bool -> IS.IntSet -> RawExpr t -> Bool
+exprIsUniform dEnv ixVar flatMode nonUnifVars = go nonUnifVars
   where
     go :: forall a. IS.IntSet -> RawExpr a -> Bool
     go nu = \case
       ELit {} -> True
       EScalarVar _ vid _ -> not (IS.member vid nu)
-      EOrd _ ix -> classifyIx ixVar flatMode ix == IxUniform
+      EOrd _ ix -> classifyIx dEnv ixVar flatMode ix == IxUniform
       EShapeSize {} -> True
       EUnOp _ _ x -> go nu x
       EBinOp _ _ x y -> go nu x && go nu y
@@ -326,7 +529,7 @@ exprIsUniform ixVar flatMode nonUnifVars = go nonUnifVars
       ERealPart _ x -> go nu x
       EImagPart _ x -> go nu x
       EMkComplex _ r i -> go nu r && go nu i
-      EIndex _ _ ix -> classifyIx ixVar flatMode ix == IxUniform
+      EIndex _ _ ix -> classifyIx dEnv ixVar flatMode ix == IxUniform
       EReduce _ _ _ rv b ->
         if rv == ixVar then True else go nu b
       EScalarPrim _ _ args -> goH nu args
@@ -379,26 +582,67 @@ binOpVectorizable = \case
   BPow -> True
   _ -> False
 
+-- | Whether a unit-stride SIMD access to buffer @dig@ is valid under the
+-- chosen @(flatMode, innerDim)@ vectorization geometry.
+layoutAllowsUnitAccess :: LayoutVecCap -> Bool -> Int -> IxAccess -> Bool
+layoutAllowsUnitAccess cap flatMode innerDim acc = case cap of
+  LVCContig -> isUnitAccess acc
+  LVCInnerRow d -> not flatMode && innerDim == d && acc == IxUnitSuffix
+  LVCUnsupported -> False
+
+-- | Whether any manifest output or indexed input in @bindings@ uses a
+-- row-padded 'LVCInnerRow' layout (requiring @flatMode = False@ row-by-row
+-- vectorization so SIMD loads/stores never straddle padded row boundaries).
+bindingsNeedInnerRowMode :: (Digest -> LayoutVecCap) -> [SomeClusterBinding] -> Bool
+bindingsNeedInnerRowMode layoutCap = any goBind
+  where
+    isInnerRow dig = case layoutCap dig of
+      LVCInnerRow _ -> True
+      _ -> False
+    goBind (SomeClusterBinding dig _ isMan _ _ expr) =
+      (isMan && isInnerRow dig) || goE expr
+    goH :: HExprArgs ts -> Bool
+    goH HANil = False
+    goH (HACons e r) = goE e || goH r
+    goE :: forall t. RawExpr t -> Bool
+    goE = \case
+      EUnOp _ _ x -> goE x
+      EBinOp _ _ x y -> goE x || goE y
+      ECmp _ _ x y -> goE x || goE y
+      ESelect _ c t f -> goE c || goE t || goE f
+      EIf _ c t f -> goE c || goE t || goE f
+      ELet _ _ r b -> goE r || goE b
+      ECast _ x -> goE x
+      ERealPart _ x -> goE x
+      EImagPart _ x -> goE x
+      EMkComplex _ r i -> goE r || goE i
+      EIndex _ n _ -> isInnerRow (rawNodeDigest n)
+      EReduce _ _ _ _ b -> goE b
+      EScalarPrim _ _ args -> goH args
+      EAnnotate _ _ x -> goE x
+      _ -> False
+
 -- | Analyze a 'ClusterFor' for general SIMD vectorization (CPU AVX-512/AVX2/SSE2
 -- or CUDA 128-bit @float4@/@double2@).
 analyzeClusterForVec ::
   forall i.
   DimEnv ->
-  (Digest -> Bool) -> -- hasCustomLayout
+  (Digest -> LayoutVecCap) ->
   SIx i ->
   Int -> -- nElems
   Int -> -- ixVar
   [SomeClusterBinding] ->
   Maybe VecPlan
 analyzeClusterForVec _ _ _ _ _ [] = Nothing
-analyzeClusterForVec dEnv hasCustomLay cfSh nElems ixVar bindings =
+analyzeClusterForVec dEnv layoutCap cfSh nElems ixVar bindings =
   case detectPrimaryKind bindings of
     Nothing -> Nothing
     Just kind ->
       let anySplit = any (\(SomeClusterBinding _ _ _ _ _ e) -> exprUsesSplit ixVar e) bindings
+          needInnerRow = bindingsNeedInnerRowMode layoutCap bindings
           innerDim0 = innerContigDim dEnv cfSh
           (flatMode, outerDim, innerDim) =
-            if not anySplit
+            if not anySplit && not needInnerRow
               then (True, 1, nElems)
               else (False, nElems `div` max 1 innerDim0, innerDim0)
           minVec = case kind of VecFloat -> 4; VecDouble -> 2
@@ -406,8 +650,8 @@ analyzeClusterForVec dEnv hasCustomLay cfSh nElems ixVar bindings =
             then Nothing
             else
               let ok = case kind of
-                    VecFloat -> checkBindings (Proxy @Float) flatMode bindings
-                    VecDouble -> checkBindings (Proxy @Double) flatMode bindings
+                    VecFloat -> checkBindings (Proxy @Float) flatMode innerDim bindings
+                    VecDouble -> checkBindings (Proxy @Double) flatMode innerDim bindings
                in if ok
                     then Just (VecPlan kind outerDim innerDim flatMode)
                     else Nothing
@@ -425,21 +669,22 @@ analyzeClusterForVec dEnv hasCustomLay cfSh nElems ixVar bindings =
       (Typeable a) =>
       Proxy a ->
       Bool ->
+      Int ->
       [SomeClusterBinding] ->
       Bool
-    checkBindings pA flatMode = goBs IS.empty IS.empty IS.empty
+    checkBindings pA flatMode innerDim = goBs IS.empty IS.empty IS.empty
       where
         goBs :: IS.IntSet -> IS.IntSet -> IS.IntSet -> [SomeClusterBinding] -> Bool
         goBs _ _ _ [] = True
         goBs valVs maskVs nuVs (SomeClusterBinding dig sVar isMan _ _ (expr :: RawExpr t) : rest) =
           case (eqT @t @a, eqT @t @Bool) of
             (Just Refl, _) ->
-              (not isMan || not (hasCustomLay dig))
-                && checkVecExpr pA flatMode valVs maskVs nuVs expr
+              (not isMan || layoutAllowsUnitAccess (layoutCap dig) flatMode innerDim IxUnitSuffix)
+                && checkVecExpr pA flatMode innerDim valVs maskVs nuVs expr
                 && goBs (IS.insert sVar valVs) (IS.delete sVar maskVs) (IS.insert sVar nuVs) rest
             (_, Just Refl) ->
               not isMan
-                && checkVecMask pA flatMode valVs maskVs nuVs expr
+                && checkVecMask pA flatMode innerDim valVs maskVs nuVs expr
                 && goBs (IS.delete sVar valVs) (IS.insert sVar maskVs) (IS.insert sVar nuVs) rest
             _ -> False
 
@@ -448,46 +693,47 @@ analyzeClusterForVec dEnv hasCustomLay cfSh nElems ixVar bindings =
       (Typeable a) =>
       Proxy a ->
       Bool ->
+      Int ->
       IS.IntSet ->
       IS.IntSet ->
       IS.IntSet ->
       RawExpr a ->
       Bool
-    checkVecExpr pA flatMode valVs maskVs nuVs e =
-      if exprIsUniform ixVar flatMode nuVs e
+    checkVecExpr pA flatMode innerDim valVs maskVs nuVs e =
+      if exprIsUniform dEnv ixVar flatMode nuVs e
         then True
         else case e of
           ELit {} -> True
           EScalarVar _ vid _ -> IS.member vid valVs
-          EAnnotate _ _ x -> checkVecExpr pA flatMode valVs maskVs nuVs x
-          EUnOp _ op x -> unOpVectorizable op && checkVecExpr pA flatMode valVs maskVs nuVs x
+          EAnnotate _ _ x -> checkVecExpr pA flatMode innerDim valVs maskVs nuVs x
+          EUnOp _ op x -> unOpVectorizable op && checkVecExpr pA flatMode innerDim valVs maskVs nuVs x
           EBinOp _ op x y ->
             binOpVectorizable op
-              && checkVecExpr pA flatMode valVs maskVs nuVs x
-              && checkVecExpr pA flatMode valVs maskVs nuVs y
+              && checkVecExpr pA flatMode innerDim valVs maskVs nuVs x
+              && checkVecExpr pA flatMode innerDim valVs maskVs nuVs y
           ESelect _ c t f ->
-            checkVecMask pA flatMode valVs maskVs nuVs c
-              && checkVecExpr pA flatMode valVs maskVs nuVs t
-              && checkVecExpr pA flatMode valVs maskVs nuVs f
+            checkVecMask pA flatMode innerDim valVs maskVs nuVs c
+              && checkVecExpr pA flatMode innerDim valVs maskVs nuVs t
+              && checkVecExpr pA flatMode innerDim valVs maskVs nuVs f
           EIf _ c t f ->
             -- Only vectorize short-circuiting EIf when condition is uniform across all lanes!
-            exprIsUniform ixVar flatMode nuVs c
-              && checkVecExpr pA flatMode valVs maskVs nuVs t
-              && checkVecExpr pA flatMode valVs maskVs nuVs f
+            exprIsUniform dEnv ixVar flatMode nuVs c
+              && checkVecExpr pA flatMode innerDim valVs maskVs nuVs t
+              && checkVecExpr pA flatMode innerDim valVs maskVs nuVs f
           ELet _ vid (rhs :: RawExpr r) body ->
             case (eqT @r @a, eqT @r @Bool) of
               (Just Refl, _) ->
-                checkVecExpr pA flatMode valVs maskVs nuVs rhs
-                  && checkVecExpr pA flatMode (IS.insert vid valVs) (IS.delete vid maskVs) (IS.insert vid nuVs) body
+                checkVecExpr pA flatMode innerDim valVs maskVs nuVs rhs
+                  && checkVecExpr pA flatMode innerDim (IS.insert vid valVs) (IS.delete vid maskVs) (IS.insert vid nuVs) body
               (_, Just Refl) ->
-                checkVecMask pA flatMode valVs maskVs nuVs rhs
-                  && checkVecExpr pA flatMode (IS.delete vid valVs) (IS.insert vid maskVs) (IS.insert vid nuVs) body
+                checkVecMask pA flatMode innerDim valVs maskVs nuVs rhs
+                  && checkVecExpr pA flatMode innerDim (IS.delete vid valVs) (IS.insert vid maskVs) (IS.insert vid nuVs) body
               _ -> False
           EIndex _ node ix ->
-            case classifyIx ixVar flatMode ix of
+            case classifyIx dEnv ixVar flatMode ix of
               IxUniform -> True
-              IxUnitSuffix -> not (hasCustomLay (rawNodeDigest node))
               IxNonContig -> False
+              acc -> layoutAllowsUnitAccess (layoutCap (rawNodeDigest node)) flatMode innerDim acc
           _ -> False
 
     checkVecMask ::
@@ -495,43 +741,44 @@ analyzeClusterForVec dEnv hasCustomLay cfSh nElems ixVar bindings =
       (Typeable a) =>
       Proxy a ->
       Bool ->
+      Int ->
       IS.IntSet ->
       IS.IntSet ->
       IS.IntSet ->
       RawExpr Bool ->
       Bool
-    checkVecMask pA flatMode valVs maskVs nuVs e =
-      if exprIsUniform ixVar flatMode nuVs e
+    checkVecMask pA flatMode innerDim valVs maskVs nuVs e =
+      if exprIsUniform dEnv ixVar flatMode nuVs e
         then True
         else case e of
           ELit {} -> True
           EScalarVar _ vid _ -> IS.member vid maskVs
-          EAnnotate _ _ x -> checkVecMask pA flatMode valVs maskVs nuVs x
-          EUnOp _ UNot x -> checkVecMask pA flatMode valVs maskVs nuVs x
+          EAnnotate _ _ x -> checkVecMask pA flatMode innerDim valVs maskVs nuVs x
+          EUnOp _ UNot x -> checkVecMask pA flatMode innerDim valVs maskVs nuVs x
           EBinOp _ BAnd x y ->
-            checkVecMask pA flatMode valVs maskVs nuVs x
-              && checkVecMask pA flatMode valVs maskVs nuVs y
+            checkVecMask pA flatMode innerDim valVs maskVs nuVs x
+              && checkVecMask pA flatMode innerDim valVs maskVs nuVs y
           EBinOp _ BOr x y ->
-            checkVecMask pA flatMode valVs maskVs nuVs x
-              && checkVecMask pA flatMode valVs maskVs nuVs y
+            checkVecMask pA flatMode innerDim valVs maskVs nuVs x
+              && checkVecMask pA flatMode innerDim valVs maskVs nuVs y
           ECmp _ _ (x :: RawExpr c) y ->
             case eqT @c @a of
               Just Refl ->
-                checkVecExpr pA flatMode valVs maskVs nuVs x
-                  && checkVecExpr pA flatMode valVs maskVs nuVs y
+                checkVecExpr pA flatMode innerDim valVs maskVs nuVs x
+                  && checkVecExpr pA flatMode innerDim valVs maskVs nuVs y
               Nothing -> False
           ESelect _ c t f ->
-            checkVecMask pA flatMode valVs maskVs nuVs c
-              && checkVecMask pA flatMode valVs maskVs nuVs t
-              && checkVecMask pA flatMode valVs maskVs nuVs f
+            checkVecMask pA flatMode innerDim valVs maskVs nuVs c
+              && checkVecMask pA flatMode innerDim valVs maskVs nuVs t
+              && checkVecMask pA flatMode innerDim valVs maskVs nuVs f
           ELet _ vid (rhs :: RawExpr r) body ->
             case (eqT @r @a, eqT @r @Bool) of
               (Just Refl, _) ->
-                checkVecExpr pA flatMode valVs maskVs nuVs rhs
-                  && checkVecMask pA flatMode (IS.insert vid valVs) (IS.delete vid maskVs) (IS.insert vid nuVs) body
+                checkVecExpr pA flatMode innerDim valVs maskVs nuVs rhs
+                  && checkVecMask pA flatMode innerDim (IS.insert vid valVs) (IS.delete vid maskVs) (IS.insert vid nuVs) body
               (_, Just Refl) ->
-                checkVecMask pA flatMode valVs maskVs nuVs rhs
-                  && checkVecMask pA flatMode (IS.delete vid valVs) (IS.insert vid maskVs) (IS.insert vid nuVs) body
+                checkVecMask pA flatMode innerDim valVs maskVs nuVs rhs
+                  && checkVecMask pA flatMode innerDim (IS.delete vid valVs) (IS.insert vid maskVs) (IS.insert vid nuVs) body
               _ -> False
           _ -> False
 
@@ -554,6 +801,7 @@ emitClusterForVecStep ::
     ExpSIMDFloat e v a,
     CmdSIMDMem m e v a
   ) =>
+  DimEnv ->
   Proxy v ->
   Proxy a ->
   Bool -> -- allowFMA (False under PrecisionIEEE)
@@ -563,9 +811,11 @@ emitClusterForVecStep ::
   e Int64 -> -- baseOrd
   [SomeClusterBinding] ->
   m ()
-emitClusterForVecStep _ _ allowFMA flatMode ixVar cb baseOrd =
+emitClusterForVecStep dEnv pV _ allowFMA flatMode ixVar cb baseOrd =
   goBindings IM.empty IM.empty IS.empty
   where
+    vInt :: Int
+    vInt = fromIntegral (natVal pV)
     goBindings ::
       IM.IntMap (e (SIMDVector e v a)) ->
       IM.IntMap (e (SIMDMask e v a)) ->
@@ -578,7 +828,10 @@ emitClusterForVecStep _ _ allowFMA flatMode ixVar cb baseOrd =
         (Just Refl, _) -> do
           vVal <- evalV valEnv maskEnv nuVs expr
           when isMan $
-            vstore @m @e @v @a (ptrIndex (vcLookupOutPtr cb @a dig) baseOrd) vVal
+            let dstPtr = ptrIndex (vcLookupOutPtr cb @a dig) (vcPhysOrd cb dig baseOrd)
+             in if vcAligned16 cb dig
+                  then vstoreAligned @m @e @v @a dstPtr vVal
+                  else vstore @m @e @v @a dstPtr vVal
           goBindings (IM.insert sVar vVal valEnv) (IM.delete sVar maskEnv) (IS.insert sVar nuVs) rest
         (_, Just Refl) -> do
           vM <- evalM valEnv maskEnv nuVs expr
@@ -592,7 +845,7 @@ emitClusterForVecStep _ _ allowFMA flatMode ixVar cb baseOrd =
       RawExpr a ->
       m (e (SIMDVector e v a))
     evalV valEnv maskEnv nuVs expr =
-      if exprIsUniform ixVar flatMode nuVs expr
+      if exprIsUniform dEnv ixVar flatMode nuVs expr
         then vsplat @e @v @a <$> vcEvalScalar cb baseOrd expr
         else case expr of
           ELit {} -> vsplat @e @v @a <$> vcEvalScalar cb baseOrd expr
@@ -672,14 +925,18 @@ emitClusterForVecStep _ _ allowFMA flatMode ixVar cb baseOrd =
                 evalV (IM.delete vid valEnv) (IM.insert vid vm maskEnv) (IS.insert vid nuVs) body
               _ -> error "emitClusterForVecStep: unsupported ELet type"
           EIndex _ node ix ->
-            case classifyIx ixVar flatMode ix of
+            case classifyIx dEnv ixVar flatMode ix of
               IxUniform -> do
                 ord <- vcEvalIx cb baseOrd ix
                 vsplat @e @v @a <$> vcReadNode cb node ord
-              IxUnitSuffix -> do
-                ord <- vcEvalIx cb baseOrd ix
-                vload @m @e @v @a (ptrIndex (vcLookupNodePtr cb node) ord)
               IxNonContig -> error "emitClusterForVecStep: non-contiguous EIndex"
+              _ -> do
+                ord <- vcEvalIx cb baseOrd ix
+                let srcDig = rawNodeDigest node
+                    srcPtr = ptrIndex (vcLookupNodePtr cb node) (vcPhysOrd cb srcDig ord)
+                if vcAligned16 cb srcDig && ixIsAlignedTo dEnv ixVar vInt ix
+                  then vloadAligned @m @e @v @a srcPtr
+                  else vload @m @e @v @a srcPtr
           _ -> error "emitClusterForVecStep: unexpected RawExpr"
 
     boolToMask :: e Bool -> e (SIMDMask e v a)
@@ -695,7 +952,7 @@ emitClusterForVecStep _ _ allowFMA flatMode ixVar cb baseOrd =
       RawExpr Bool ->
       m (e (SIMDMask e v a))
     evalM valEnv maskEnv nuVs expr =
-      if exprIsUniform ixVar flatMode nuVs expr
+      if exprIsUniform dEnv ixVar flatMode nuVs expr
         then boolToMask <$> vcEvalScalar cb baseOrd expr
         else case expr of
           ELit _ True -> pure (mtrue @e @v @a)
@@ -738,6 +995,249 @@ emitClusterForVecStep _ _ allowFMA flatMode ixVar cb baseOrd =
           _ -> error "emitClusterForVecStep: unexpected Bool RawExpr"
 
 --------------------------------------------------------------------------------
+-- 1B. Static Small Outer-Axis Unswitching (Per-Channel Specialization)
+--------------------------------------------------------------------------------
+
+-- | Unswitched per-channel representation of a 'ClusterFor' over
+-- @SIxProd outerSh innerSh@ (with @2 <= K <= 8@, @innerN >= 64@) whose body
+-- branches on the static outer channel index (e.g., 4-panel @dither@).
+data OuterUnswitchPlan where
+  OuterUnswitchPlan ::
+    { oupOuterSize :: !Int,
+      oupInnerShape :: !(SIx inner),
+      oupInnerSize :: !Int,
+      oupChannels :: ![[SomeClusterBinding]]
+    } ->
+    OuterUnswitchPlan
+
+data ProdOuterMatch (k :: IxKind) where
+  SomeProdOuter :: !(SIx a) -> !(SIx b) -> (IxExpr (IxProd a b) -> IxExpr k) -> ProdOuterMatch k
+  NoProdOuter :: ProdOuterMatch k
+
+-- | Analyze whether a 'ClusterFor' over @SIxProd outerSh innerSh@ benefits
+-- from static outer-axis unswitching (eliminates branches on the outer axis).
+analyzeOuterUnswitch ::
+  forall i.
+  DimEnv ->
+  (Digest -> Bool) -> -- hasCustomLay
+  SIx i ->
+  Int -> -- ixVar
+  [SomeClusterBinding] ->
+  Maybe OuterUnswitchPlan
+analyzeOuterUnswitch _ _ _ _ [] = Nothing
+analyzeOuterUnswitch dEnv hasCustomLay sh0 ixVar bindings =
+  case unwrapTag sh0 of
+    SomeProdOuter outerSh innerSh wrapOuter ->
+      let k = sixEvalSize dEnv outerSh
+          innerN = sixEvalSize dEnv innerSh
+          manDigs = Set.fromList [d | SomeClusterBinding d _ True _ _ _ <- bindings]
+          noCustomOut = all (not . hasCustomLay) (Set.toList manDigs)
+          noSelfRead = not (any (\(SomeClusterBinding _ _ _ _ _ e) -> exprReadsAny manDigs e) bindings)
+       in if k < 2 || k > 8 || innerN < 64 || not noCustomOut || not noSelfRead
+            then Nothing
+            else
+              let beforeBranches = sum (map (\(SomeClusterBinding _ _ _ _ _ e) -> countBranches e) bindings)
+               in if beforeBranches == 0
+                    then Nothing
+                    else
+                      let chanBs =
+                            [ map (specBinding ixVar sh0 (wrapOuter (RIxPair (RIxConst c outerSh) (RIxVar ixVar innerSh)))) bindings
+                              | c <- [0 .. k - 1]
+                            ]
+                          afterBranches = sum [countBranches e | cbs <- chanBs, SomeClusterBinding _ _ _ _ _ e <- cbs]
+                       in if afterBranches < k * beforeBranches
+                            then Just (OuterUnswitchPlan k innerSh innerN chanBs)
+                            else Nothing
+    NoProdOuter -> Nothing
+  where
+    unwrapTag :: forall k. SIx k -> ProdOuterMatch k
+    unwrapTag (SIxProd a b) = SomeProdOuter a b id
+    unwrapTag (SIxTagged p s) = case unwrapTag s of
+      SomeProdOuter a b f -> SomeProdOuter a b (RIxTag p . f)
+      NoProdOuter -> NoProdOuter
+    unwrapTag _ = NoProdOuter
+
+    exprReadsAny :: forall t. Set.Set Digest -> RawExpr t -> Bool
+    exprReadsAny digs = go
+      where
+        goH :: HExprArgs ts -> Bool
+        goH HANil = False
+        goH (HACons e r) = go e || goH r
+        go :: forall a. RawExpr a -> Bool
+        go = \case
+          EUnOp _ _ x -> go x
+          EBinOp _ _ x y -> go x || go y
+          ECmp _ _ x y -> go x || go y
+          ESelect _ c t f -> go c || go t || go f
+          EIf _ c t f -> go c || go t || go f
+          ELet _ _ r b -> go r || go b
+          ECast _ x -> go x
+          ERealPart _ x -> go x
+          EImagPart _ x -> go x
+          EMkComplex _ r i -> go r || go i
+          EIndex _ n _ -> Set.member (rawNodeDigest n) digs
+          EReduce _ _ _ _ b -> go b
+          EScalarPrim _ _ args -> goH args
+          EAnnotate _ _ x -> go x
+          _ -> False
+
+    countBranches :: forall t. RawExpr t -> Int
+    countBranches = go
+      where
+        goH :: HExprArgs ts -> Int
+        goH HANil = 0
+        goH (HACons e r) = go e + goH r
+        go :: forall a. RawExpr a -> Int
+        go = \case
+          EUnOp _ _ x -> go x
+          EBinOp _ _ x y -> go x + go y
+          ECmp _ _ x y -> go x + go y
+          ESelect _ c t f -> 1 + go c + go t + go f
+          EIf _ c t f -> 1 + go c + go t + go f
+          ELet _ _ r b -> go r + go b
+          ECast _ x -> go x
+          ERealPart _ x -> go x
+          EImagPart _ x -> go x
+          EMkComplex _ r i -> go r + go i
+          EReduce _ _ _ _ b -> go b
+          EScalarPrim _ _ args -> goH args
+          EAnnotate _ _ x -> go x
+          _ -> 0
+
+    specBinding ::
+      forall orig.
+      Int ->
+      SIx orig ->
+      IxExpr orig ->
+      SomeClusterBinding ->
+      SomeClusterBinding
+    specBinding targetV origSh replIx (SomeClusterBinding dig sVar isMan elemB lay expr) =
+      SomeClusterBinding dig sVar isMan elemB lay (specExpr targetV origSh replIx IM.empty IM.empty expr)
+
+    specExpr ::
+      forall orig t.
+      Int ->
+      SIx orig ->
+      IxExpr orig ->
+      IM.IntMap Int64 ->
+      IM.IntMap Bool ->
+      RawExpr t ->
+      RawExpr t
+    specExpr targetV origSh replIx iEnv bEnv = goE
+      where
+        goH :: HExprArgs ts -> HExprArgs ts
+        goH HANil = HANil
+        goH (HACons e r) = HACons (goE e) (goH r)
+
+        goIx :: forall k. IxExpr k -> IxExpr k
+        goIx = \case
+          RIxVar v s
+            | v == targetV,
+              Just Refl <- eqSIx s origSh ->
+                replIx
+            | otherwise -> RIxVar v s
+          e@(RIxConst {}) -> e
+          RIxPair a b -> RIxPair (goIx a) (goIx b)
+          RIxFst p -> case goIx p of
+            RIxPair a _ -> a
+            p' -> RIxFst p'
+          RIxSnd p -> case goIx p of
+            RIxPair _ b -> b
+            p' -> RIxSnd p'
+          RIxInL sb a -> RIxInL sb (goIx a)
+          RIxInR sa b -> RIxInR sa (goIx b)
+          RIxTag p a -> RIxTag p (goIx a)
+          RIxUntag a -> case goIx a of
+            RIxTag _ x -> x
+            a' -> RIxUntag a'
+          RIxApplyIso iso a -> RIxApplyIso iso (goIx a)
+          RIxApplyPrism pr a -> RIxApplyPrism pr (goIx a)
+          RIxFromOrd s e -> RIxFromOrd s (goE e)
+
+        goE :: forall a. RawExpr a -> RawExpr a
+        goE expr = case expr of
+          ELit {} -> expr
+          EScalarVar _ vid _ ->
+            case (eqT @a @Int64, eqT @a @Bool) of
+              (Just Refl, _) | Just iv <- IM.lookup vid iEnv -> mkLit iv
+              (_, Just Refl) | Just bv <- IM.lookup vid bEnv -> mkLit bv
+              _ -> expr
+          EOrd _ ix ->
+            case goIx ix of
+              RIxConst c _ -> mkLit (fromIntegral c :: Int64)
+              ix' -> mkOrd ix'
+          EShapeSize {} -> expr
+          EUnOp _ op x ->
+            let x' = goE x
+             in case (op, x') of
+                  (UNot, ELit _ b) -> mkLit (not b)
+                  (UNeg, ELit _ (n :: a)) | Just Refl <- eqT @a @Int64 -> mkLit (negate n)
+                  _ -> mkUnOp op x'
+          EBinOp _ op x y ->
+            let x' = goE x
+                y' = goE y
+             in case (op, x', y') of
+                  (BAnd, ELit _ True, _) -> y'
+                  (BAnd, ELit _ False, _) -> mkLit False
+                  (BAnd, _, ELit _ True) -> x'
+                  (BAnd, _, ELit _ False) -> mkLit False
+                  (BOr, ELit _ True, _) -> mkLit True
+                  (BOr, ELit _ False, _) -> y'
+                  (BOr, _, ELit _ True) -> mkLit True
+                  (BOr, _, ELit _ False) -> x'
+                  (BAdd, ELit _ (a :: a), ELit _ b) | Just Refl <- eqT @a @Int64 -> mkLit (a + b)
+                  (BSub, ELit _ (a :: a), ELit _ b) | Just Refl <- eqT @a @Int64 -> mkLit (a - b)
+                  (BMul, ELit _ (a :: a), ELit _ b) | Just Refl <- eqT @a @Int64 -> mkLit (a * b)
+                  (BQuot, ELit _ (a :: a), ELit _ b) | Just Refl <- eqT @a @Int64, b /= 0 -> mkLit (a `quot` b)
+                  (BRem, ELit _ (a :: a), ELit _ b) | Just Refl <- eqT @a @Int64, b /= 0 -> mkLit (a `rem` b)
+                  _ -> mkBinOp op x' y'
+          ECmp _ op (x :: RawExpr c) y ->
+            let x' = goE x
+                y' = goE y
+             in case (eqT @c @Int64, x', y') of
+                  (Just Refl, ELit _ a, ELit _ b) ->
+                    mkLit $ case op of
+                      CEq -> a == b
+                      CNe -> a /= b
+                      CLt -> a < b
+                      CLe -> a <= b
+                      CGt -> a > b
+                      CGe -> a >= b
+                  _ -> mkCmp op x' y'
+          ESelect _ c t f ->
+            case goE c of
+              ELit _ True -> goE t
+              ELit _ False -> goE f
+              c' -> mkSelect c' (goE t) (goE f)
+          EIf _ c t f ->
+            case goE c of
+              ELit _ True -> goE t
+              ELit _ False -> goE f
+              c' -> mkIf c' (goE t) (goE f)
+          ELet _ vid (rhs :: RawExpr r) body ->
+            let rhs' = goE rhs
+             in case (eqT @r @Int64, eqT @r @Bool, rhs') of
+                  (Just Refl, _, ELit _ iv) ->
+                    specExpr targetV origSh replIx (IM.insert vid iv iEnv) (IM.delete vid bEnv) body
+                  (_, Just Refl, ELit _ bv) ->
+                    specExpr targetV origSh replIx (IM.delete vid iEnv) (IM.insert vid bv bEnv) body
+                  _ ->
+                    mkLet vid rhs' (specExpr targetV origSh replIx (IM.delete vid iEnv) (IM.delete vid bEnv) body)
+          ECast _ x -> mkCast (goE x)
+          ERealPart _ x -> mkRealPart (goE x)
+          EImagPart _ x -> mkImagPart (goE x)
+          EMkComplex _ r i -> mkMkComplex (goE r) (goE i)
+          EIndex _ n ix -> mkIndex n (goIx ix)
+          EReduce _ m s rv b ->
+            if rv == targetV then expr else mkReduce m s rv (goE b)
+          EScalarPrim _ sp args -> mkScalarPrim sp (goH args)
+          EAnnotate _ attrs x -> mkAnnotateExpr attrs (goE x)
+          EReadSTRef {} -> expr
+          EReadMTab {} -> expr
+          ERunSTScalar {} -> expr
+          EGuardedAffine {} -> expr
+
+--------------------------------------------------------------------------------
 -- 2. General N-D Access-Stride Conflict Tiler (2D, 3D Batched, 4D Attention)
 --------------------------------------------------------------------------------
 
@@ -764,18 +1264,22 @@ data TiledPermuteNDMatch where
     TiledPermuteNDMatch
 
 -- | Detect a 2D, 3D batched, or 4D outer-batched inner-2D transpose in a
--- 'ClusterFor' (subsuming 'matchFusedSwap2D').
+-- 'ClusterFor' (subsuming 'matchFusedSwap2D'). Rejects sources\/outputs with
+-- custom physical layouts (e.g., already column-major 'LayoutStrided [1, 0]')
+-- to prevent triple-transposing an already-transposed buffer!
 matchTiledPermuteND ::
   forall i.
   DimEnv ->
+  (Digest -> Bool) -> -- hasCustomLayout
   SIx i ->
   Int ->
   [SomeClusterBinding] ->
   Maybe TiledPermuteNDMatch
-matchTiledPermuteND dEnv sh ixVar = \case
-  (SomeClusterBinding dig0 sVar0 man0 _ _ expr0 : postBs) ->
-    let srcVar = ixVar + 900001
-     in matchShape sh srcVar expr0 dig0 sVar0 man0 postBs
+matchTiledPermuteND dEnv hasCustomLay sh ixVar = \case
+  (SomeClusterBinding dig0 sVar0 man0 _ _ expr0 : postBs)
+    | not (man0 && hasCustomLay dig0) ->
+        let srcVar = ixVar + 900001
+         in matchShape sh srcVar expr0 dig0 sVar0 man0 postBs
   _ -> Nothing
   where
     matchShape ::
@@ -795,7 +1299,7 @@ matchTiledPermuteND dEnv sh ixVar = \case
         Just (SwapSub batchDim rows cols srcSh subIx) ->
           let minDim = if batchDim > 1 then 8 else 16
            in if rows >= minDim && cols >= minDim && batchDim * rows * cols >= 256
-                then case rewriteAndDetectSwap ixVar dstSh srcVar srcSh subIx expr0 of
+                then case rewriteAndDetectSwap hasCustomLay ixVar dstSh srcVar srcSh subIx expr0 of
                   Just (exprSrc, True) ->
                     Just (TiledPermuteNDMatch batchDim rows cols srcVar exprSrc dig0 sVar0 man0 postBs)
                   _ -> Nothing
@@ -860,6 +1364,7 @@ data SwapSub (dst :: IxKind) where
 -- @RIxVar srcVar srcSh@ (confirming a real transposed memory read).
 rewriteAndDetectSwap ::
   forall dst src a.
+  (Digest -> Bool) -> -- hasCustomLayout
   Int ->
   SIx dst ->
   Int ->
@@ -867,7 +1372,7 @@ rewriteAndDetectSwap ::
   IxExpr dst ->
   RawExpr a ->
   Maybe (RawExpr a, Bool)
-rewriteAndDetectSwap ixVar dstSh srcVar srcSh subIx = goE
+rewriteAndDetectSwap hasCustomLay ixVar dstSh srcVar srcSh subIx = goE
   where
     goE :: forall t. RawExpr t -> Maybe (RawExpr t, Bool)
     goE = \case
@@ -908,7 +1413,7 @@ rewriteAndDetectSwap ixVar dstSh srcVar srcSh subIx = goE
       EIndex _ n ix -> do
         (ix', _) <- goIx ix
         let isHit = case ix' of
-              RIxVar v s -> v == srcVar && isJust (eqSIx s srcSh)
+              RIxVar v s -> v == srcVar && isJust (eqSIx s srcSh) && not (hasCustomLay (rawNodeDigest n))
               _ -> False
         Just (mkIndex n ix', isHit)
       EReduce _ m s v b ->
@@ -1198,6 +1703,271 @@ data FoundWin where
     FoundWin
 
 --------------------------------------------------------------------------------
+-- 3B. 2D Periodic Radius-1 Stencil Halo Tiler (CUDA 16x16 / 8x8 __shared__)
+--------------------------------------------------------------------------------
+
+-- | One 2D input plane @(srcNode, planeElemOff)@ staged into a @(tile+2)x(tile+2)@
+-- @__shared__@ halo tile by 'matchStencil2D'.
+data Stencil2DPlane where
+  Stencil2DPlane ::
+    (TensorScalar a) =>
+    { s2pSrcNode :: !(RawNode sIx a),
+      s2pPlaneElemOff :: !Int, -- flat element offset of this [H, W] plane inside srcNode
+      s2pHaloTabId :: !Int -- fresh MTab ID bound to (tile+2)*(tile+2) __shared__ array
+    } ->
+    Stencil2DPlane
+
+-- | Match result for a 2D periodic radius-1 stencil 'ClusterFor' over @[H, W]@
+-- (e.g., Gray-Scott 9-point Laplacian on @[64, 64]@ with 2 planes @u@, @v@).
+data Stencil2DMatch = Stencil2DMatch
+  { s2Rows :: !Int,
+    s2Cols :: !Int,
+    s2TileDim :: !Int, -- T (16 or 8)
+    s2LocalYVar :: !Int, -- fresh IxVar bound to threadIdx.y in [0, T)
+    s2LocalXVar :: !Int, -- fresh IxVar bound to threadIdx.x in [0, T)
+    s2Planes :: ![Stencil2DPlane], -- 1..2 staged halo planes
+    s2HaloBindings :: ![SomeClusterBinding]
+  }
+
+data FoundPlane2D where
+  FoundPlane2D :: (TensorScalar a) => !(RawNode sIx a) -> !Int -> FoundPlane2D
+
+-- | Detect a 2D periodic radius-1 stencil over @SIxProd sH sW@ (@H >= 16, W >= 16@)
+-- where one or two canonical-layout input planes are read at @>= 3@ distinct
+-- @(dr, dc) in {-1, 0, +1}^2@ periodic offsets, rewriting those reads to
+-- @EReadMTab@ into @(tileDim + 2)^2@ @__shared__@ halo tiles.
+matchStencil2D ::
+  forall i.
+  DimEnv ->
+  (Digest -> Bool) -> -- hasCustomLayout
+  Int -> -- tileDim (e.g. 16 or 8)
+  SIx i ->
+  Int -> -- ixVar
+  [SomeClusterBinding] ->
+  Maybe Stencil2DMatch
+matchStencil2D dEnv hasCustomLay tileDim cfSh ixVar bindings =
+  case cfSh of
+    SIxProd sH sW ->
+      let h = sixEvalSize dEnv sH
+          w = sixEvalSize dEnv sW
+          haloW = tileDim + 2
+          haloSz = haloW * haloW
+       in if h < 16 || w < 16 || tileDim < 4
+            then Nothing
+            else
+              let -- Collect (srcDig, planeOff) -> (FoundPlane2D, Set (dr, dc))
+                  planeHits = foldl' (collectBinding h w) Map.empty bindings
+                  qualified =
+                    take 2 $
+                      sortOn (\(_, (_, offs)) -> Down (Set.size offs)) $
+                        [ entry
+                          | entry@((srcDig, _), (_, offs)) <- Map.toList planeHits,
+                            Set.size offs >= 3,
+                            not (hasCustomLay srcDig)
+                        ]
+               in if null qualified
+                    then Nothing
+                    else case someNatVal (fromIntegral haloSz) of
+                      SomeNat (pHalo :: Proxy hSz) ->
+                        let haloSh = SIxFin pHalo
+                            localYVar = ixVar + 930001
+                            localXVar = ixVar + 930002
+                            indexedPlanes =
+                              [ ( (srcDig, pOff),
+                                  case fp of
+                                    FoundPlane2D srcN _ ->
+                                      Stencil2DPlane srcN pOff (940001 + idx)
+                                )
+                                | (idx, ((srcDig, pOff), (fp, _))) <- zip [0 :: Int ..] qualified
+                              ]
+                            planeMap = Map.fromList [(k, s2pHaloTabId pl) | (k, pl) <- indexedPlanes]
+                            planes = map snd indexedPlanes
+                            rewritten = map (rewriteBind h w haloW haloSh localYVar localXVar planeMap) bindings
+                         in Just
+                              Stencil2DMatch
+                                { s2Rows = h,
+                                  s2Cols = w,
+                                  s2TileDim = tileDim,
+                                  s2LocalYVar = localYVar,
+                                  s2LocalXVar = localXVar,
+                                  s2Planes = planes,
+                                  s2HaloBindings = rewritten
+                                }
+    _ -> Nothing
+  where
+    -- Track scalar ELet bindings that represent (axis: 0=row, 1=col; delta in {-1, 0, +1}).
+    matchAxisOrdExpr :: Int -> Int -> IM.IntMap (Int, Int) -> RawExpr Int64 -> Maybe (Int, Int)
+    matchAxisOrdExpr h w lEnv = \case
+      EScalarVar _ vid _ -> IM.lookup vid lEnv
+      EOrd _ (RIxFst (RIxVar v _)) | v == ixVar -> Just (0, 0)
+      EOrd _ (RIxSnd (RIxVar v _)) | v == ixVar -> Just (1, 0)
+      EBinOp _ BRem (EBinOp _ BAdd lhs (ELit _ k)) (ELit _ m) ->
+        matchShiftedMod h w lEnv lhs k m
+      EBinOp _ BRem (EBinOp _ BAdd (ELit _ k) rhs) (ELit _ m) ->
+        matchShiftedMod h w lEnv rhs k m
+      EBinOp _ BRem (EBinOp _ BAdd lhs (ELit _ k)) (EShapeSize _ s) ->
+        matchShiftedMod h w lEnv lhs k (fromIntegral (sixEvalSize dEnv s))
+      EBinOp _ BRem (EBinOp _ BAdd (ELit _ k) rhs) (EShapeSize _ s) ->
+        matchShiftedMod h w lEnv rhs k (fromIntegral (sixEvalSize dEnv s))
+      EAnnotate _ _ x -> matchAxisOrdExpr h w lEnv x
+      _ -> Nothing
+
+    matchShiftedMod :: Int -> Int -> IM.IntMap (Int, Int) -> RawExpr Int64 -> Int64 -> Int64 -> Maybe (Int, Int)
+    matchShiftedMod h w lEnv baseE k m =
+      case matchAxisOrdExpr h w lEnv baseE of
+        Just (ax, 0) ->
+          let dim = if ax == 0 then h else w
+           in if m == fromIntegral dim
+                then
+                  let r = fromIntegral (k `mod` fromIntegral dim) :: Int
+                   in if r == 0
+                        then Just (ax, 0)
+                        else
+                          if r == 1
+                            then Just (ax, 1)
+                            else
+                              if r == dim - 1
+                                then Just (ax, -1)
+                                else Nothing
+                else Nothing
+        _ -> Nothing
+
+    matchAxisIx :: Int -> Int -> IM.IntMap (Int, Int) -> Int -> IxExpr k -> Maybe Int
+    matchAxisIx h w lEnv wantAx = \case
+      RIxFst (RIxVar v _) | v == ixVar && wantAx == 0 -> Just 0
+      RIxSnd (RIxVar v _) | v == ixVar && wantAx == 1 -> Just 0
+      RIxApplyIso (IsoShift _ s) inner -> do
+        d0 <- matchAxisIx h w lEnv wantAx inner
+        let dim = if wantAx == 0 then h else w
+            r = (d0 + s) `mod` dim
+         in if r == 0 then Just 0 else if r == 1 then Just 1 else if r == dim - 1 then Just (-1) else Nothing
+      RIxFromOrd _ e ->
+        case matchAxisOrdExpr h w lEnv e of
+          Just (ax, d) | ax == wantAx -> Just d
+          _ -> Nothing
+      RIxTag _ inner -> matchAxisIx h w lEnv wantAx inner
+      RIxUntag inner -> matchAxisIx h w lEnv wantAx inner
+      _ -> Nothing
+
+    -- Match a 2D periodic stencil read on either [H, W] (planeOff = 0)
+    -- or [C, H, W] (RIxPair (RIxConst p _) inner, planeOff = p * H * W).
+    matchStencil2DIx :: forall k. Int -> Int -> IM.IntMap (Int, Int) -> IxExpr k -> Maybe (Int, Int, Int)
+    matchStencil2DIx h w lEnv = \case
+      RIxVar v _ | v == ixVar -> Just (0, 0, 0)
+      RIxPair (RIxConst p _) inner
+        | sixEvalSize dEnv (ixExprShape inner) == h * w -> do
+            (_, dr, dc) <- matchStencil2DIx h w lEnv inner
+            Just (p * h * w, dr, dc)
+      RIxPair rIx cIx
+        | sixEvalSize dEnv (ixExprShape rIx) == h && sixEvalSize dEnv (ixExprShape cIx) == w -> do
+            dr <- matchAxisIx h w lEnv 0 rIx
+            dc <- matchAxisIx h w lEnv 1 cIx
+            Just (0, dr, dc)
+      RIxTag _ inner -> matchStencil2DIx h w lEnv inner
+      RIxUntag inner -> matchStencil2DIx h w lEnv inner
+      _ -> Nothing
+
+    collectBinding ::
+      Int ->
+      Int ->
+      Map.Map (Digest, Int) (FoundPlane2D, Set.Set (Int, Int)) ->
+      SomeClusterBinding ->
+      Map.Map (Digest, Int) (FoundPlane2D, Set.Set (Int, Int))
+    collectBinding h w acc (SomeClusterBinding _ _ _ _ _ expr) = goE IM.empty acc expr
+      where
+        goH :: IM.IntMap (Int, Int) -> Map.Map (Digest, Int) (FoundPlane2D, Set.Set (Int, Int)) -> HExprArgs ts -> Map.Map (Digest, Int) (FoundPlane2D, Set.Set (Int, Int))
+        goH _ m HANil = m
+        goH lEnv m (HACons e r) = goH lEnv (goE lEnv m e) r
+        goE :: forall t. IM.IntMap (Int, Int) -> Map.Map (Digest, Int) (FoundPlane2D, Set.Set (Int, Int)) -> RawExpr t -> Map.Map (Digest, Int) (FoundPlane2D, Set.Set (Int, Int))
+        goE lEnv m = \case
+          EUnOp _ _ x -> goE lEnv m x
+          EBinOp _ _ x y -> goE lEnv (goE lEnv m x) y
+          ECmp _ _ x y -> goE lEnv (goE lEnv m x) y
+          ESelect _ c t f -> goE lEnv (goE lEnv (goE lEnv m c) t) f
+          EIf _ c t f -> goE lEnv (goE lEnv (goE lEnv m c) t) f
+          ELet _ vid (r :: RawExpr rt) b ->
+            let m1 = goE lEnv m r
+                lEnv' = case eqT @rt @Int64 of
+                  Just Refl -> case matchAxisOrdExpr h w lEnv r of
+                    Just pair -> IM.insert vid pair lEnv
+                    Nothing -> IM.delete vid lEnv
+                  Nothing -> IM.delete vid lEnv
+             in goE lEnv' m1 b
+          ECast _ x -> goE lEnv m x
+          ERealPart _ x -> goE lEnv m x
+          EImagPart _ x -> goE lEnv m x
+          EMkComplex _ r i -> goE lEnv (goE lEnv m r) i
+          EIndex _ srcN ix ->
+            case matchStencil2DIx h w lEnv ix of
+              Just (pOff, dr, dc) ->
+                let k = (rawNodeDigest srcN, pOff)
+                 in Map.insertWith
+                      (\(_, s1) (fp0, s0) -> (fp0, Set.union s1 s0))
+                      k
+                      (FoundPlane2D srcN pOff, Set.singleton (dr, dc))
+                      m
+              Nothing -> m
+          EReduce _ _ _ rv b -> if rv == ixVar then m else goE lEnv m b
+          EScalarPrim _ _ args -> goH lEnv m args
+          EAnnotate _ _ x -> goE lEnv m x
+          _ -> m
+
+    rewriteBind ::
+      forall hSz.
+      Int ->
+      Int ->
+      Int ->
+      SIx hSz ->
+      Int ->
+      Int ->
+      Map.Map (Digest, Int) Int ->
+      SomeClusterBinding ->
+      SomeClusterBinding
+    rewriteBind h w haloW haloSh localYVar localXVar planeMap (SomeClusterBinding d sv isMan nEl eB expr) =
+      SomeClusterBinding d sv isMan nEl eB (rwE IM.empty expr)
+      where
+        haloW64 = fromIntegral haloW :: Int64
+        rwH :: IM.IntMap (Int, Int) -> HExprArgs ts -> HExprArgs ts
+        rwH _ HANil = HANil
+        rwH lEnv (HACons e r) = HACons (rwE lEnv e) (rwH lEnv r)
+        rwE :: forall t. IM.IntMap (Int, Int) -> RawExpr t -> RawExpr t
+        rwE lEnv = \case
+          EUnOp _ op x -> mkUnOp op (rwE lEnv x)
+          EBinOp _ op x y -> mkBinOp op (rwE lEnv x) (rwE lEnv y)
+          ECmp _ op x y -> mkCmp op (rwE lEnv x) (rwE lEnv y)
+          ESelect _ c t f -> mkSelect (rwE lEnv c) (rwE lEnv t) (rwE lEnv f)
+          EIf _ c t f -> mkIf (rwE lEnv c) (rwE lEnv t) (rwE lEnv f)
+          ELet _ vid (r :: RawExpr rt) b ->
+            let r' = rwE lEnv r
+                lEnv' = case eqT @rt @Int64 of
+                  Just Refl -> case matchAxisOrdExpr h w lEnv r of
+                    Just pair -> IM.insert vid pair lEnv
+                    Nothing -> IM.delete vid lEnv
+                  Nothing -> IM.delete vid lEnv
+             in mkLet vid r' (rwE lEnv' b)
+          ECast _ x -> mkCast (rwE lEnv x)
+          ERealPart _ x -> mkRealPart (rwE lEnv x)
+          EImagPart _ x -> mkImagPart (rwE lEnv x)
+          EMkComplex _ r i -> mkMkComplex (rwE lEnv r) (rwE lEnv i)
+          e@(EIndex _ srcN ix) ->
+            case matchStencil2DIx h w lEnv ix of
+              Just (pOff, dr, dc)
+                | Just tabId <- Map.lookup (rawNodeDigest srcN, pOff) planeMap ->
+                    let lyE = mkOrd (RIxVar localYVar haloSh)
+                        lxE = mkOrd (RIxVar localXVar haloSh)
+                        rOff = fromIntegral (1 + dr) :: Int64
+                        cOff = fromIntegral (1 + dc) :: Int64
+                        ryE = if rOff == 0 then lyE else mkBinOp BAdd lyE (mkLit rOff)
+                        rxE = if cOff == 0 then lxE else mkBinOp BAdd lxE (mkLit cOff)
+                        flatHaloE = mkBinOp BAdd (mkBinOp BMul ryE (mkLit haloW64)) rxE
+                     in mkReadMTab tabId haloSh (RIxFromOrd haloSh flatHaloE)
+              _ -> e
+          EReduce _ m s rv b -> if rv == ixVar then mkReduce m s rv b else mkReduce m s rv (rwE lEnv b)
+          EScalarPrim _ sp args -> mkScalarPrim sp (rwH lEnv args)
+          EAnnotate _ attrs x -> mkAnnotateExpr attrs (rwE lEnv x)
+          other -> other
+
+--------------------------------------------------------------------------------
 -- 4. Top-Level Inner Reduction Matcher & SIMD Body Emitter
 --------------------------------------------------------------------------------
 
@@ -1209,13 +1979,30 @@ data SimdReduceOp
   | SimdRedMin
   deriving stock (Eq, Ord, Show)
 
+-- | Vectorization geometry for a SIMD-eligible inner reduction ('matchTopReduce'
+-- or hoisted reduction in 'evalHoistedReducesCPU').
+data ReduceVecPlan = ReduceVecPlan
+  { rvpFlat :: !Bool,
+    rvpOuterDim :: !Int,
+    rvpInnerDim :: !Int
+  }
+  deriving stock (Eq, Ord, Show)
+
+-- | A leading 'ELet' binding hoisted out of a top-level 'EReduce' (e.g.
+-- softmax row-max or LICM-hoisted scalar invariant) that must be bound in
+-- @leScalarVars@ before executing the reduction loop.
+data TopReduceLet where
+  TopReduceLet :: (TensorScalar b) => !Int -> !(RawExpr b) -> TopReduceLet
+
 -- | Match result for a 'ClusterFor' whose leading binding is an 'EReduce'
--- (e.g., row-wise @softmax@ max\/sum, @layerNorm@ mean\/var, @logSumExpIx@,
--- @dot@, or global @sumIx@\/@maxIx@), optionally followed by fused @postBs@.
+-- (optionally wrapped in leading 'ELet' bindings, e.g. row-wise @softmax@
+-- max\/sum, @layerNorm@ mean\/var, @logSumExpIx@, @dot@, or global
+-- @sumIx@\/@maxIx@), optionally followed by fused @postBs@.
 data TopReduceMatch where
   TopReduceMatch ::
     (TensorScalar a) =>
-    { trMonoid :: !(MonoidSpec a),
+    { trPreLets :: ![TopReduceLet],
+      trMonoid :: !(MonoidSpec a),
       trElemProxy :: !(Proxy a),
       trRedDim :: !Int,
       trRedVar :: !Int,
@@ -1225,70 +2012,138 @@ data TopReduceMatch where
       trManifest :: !Bool,
       trPostBindings :: ![SomeClusterBinding],
       trSimdOp :: !(Maybe SimdReduceOp),
-      trSimdVecOk :: !Bool
+      trSimdVecPlan :: !(Maybe ReduceVecPlan)
     } ->
     TopReduceMatch
 
--- | Match a 'ClusterFor' whose first binding is a top-level 'EReduce' with
--- @redDim >= 8@, checking whether its body is SIMD-vectorizable along @redVar@
--- for CPU SIMD and exposing full metadata for CUDA warp-shuffle \/ block-tree
--- parallel reduction.
+-- | Match a 'ClusterFor' whose first binding is a top-level 'EReduce' (possibly
+-- wrapped in leading 'ELet's from CSE/LICM) with @redDim >= 8@, checking
+-- whether its body is SIMD-vectorizable along @redVar@ for CPU SIMD and
+-- exposing full metadata for CUDA warp-shuffle \/ block-tree parallel reduction.
 matchTopReduce ::
   DimEnv ->
-  (Digest -> Bool) -> -- hasCustomLayout
+  (Digest -> LayoutVecCap) ->
   [SomeClusterBinding] ->
   Maybe TopReduceMatch
-matchTopReduce dEnv hasCustomLay = \case
-  (SomeClusterBinding dig sVar isMan _ _ (EReduce _ mon sRed redVar (body :: RawExpr a)) : postBs) ->
-    let redDim = sixEvalSize dEnv sRed
-     in if redDim < 8
-          then Nothing
-          else
-            let mOpTag :: Maybe SimdReduceOp
-                mOpTag = case msFastKind mon of
-                  MonoidFastAdd -> Just SimdRedAdd
-                  MonoidFastMax -> Just SimdRedMax
-                  MonoidFastMin -> Just SimdRedMin
-                  _ -> Nothing
-                isFloatOrDouble = isJust (eqT @a @Float) || isJust (eqT @a @Double)
-                bodyFlat = not (exprUsesSplit redVar body)
-                vecOk =
-                  isJust mOpTag
-                    && isFloatOrDouble
-                    && bodyFlat
-                    && checkSingleVecExpr (Proxy @a) hasCustomLay redVar True body
-             in Just
-                  TopReduceMatch
-                    { trMonoid = mon,
-                      trElemProxy = Proxy @a,
-                      trRedDim = redDim,
-                      trRedVar = redVar,
-                      trBody = body,
-                      trDigest = dig,
-                      trScalarVar = sVar,
-                      trManifest = isMan,
-                      trPostBindings = postBs,
-                      trSimdOp = mOpTag,
-                      trSimdVecOk = vecOk
-                    }
+matchTopReduce dEnv layoutCap = \case
+  (SomeClusterBinding dig sVar isMan _ _ topExpr : postBs) ->
+    peelLets [] topExpr
+    where
+      peelLets :: forall a. (TensorScalar a) => [TopReduceLet] -> RawExpr a -> Maybe TopReduceMatch
+      peelLets revLets = \case
+        ELet _ vid rhs inner -> peelLets (TopReduceLet vid rhs : revLets) inner
+        EReduce _ mon sRed redVar body ->
+          let redDim = sixEvalSize dEnv sRed
+           in if redDim < 8
+                then Nothing
+                else
+                  let mOpTag :: Maybe SimdReduceOp
+                      mOpTag = case msFastKind mon of
+                        MonoidFastAdd -> Just SimdRedAdd
+                        MonoidFastMax -> Just SimdRedMax
+                        MonoidFastMin -> Just SimdRedMin
+                        _ -> Nothing
+                      mVecPlan = case mOpTag of
+                        Just _ -> analyzeReduceVec dEnv layoutCap sRed redVar body
+                        Nothing -> Nothing
+                   in Just
+                        TopReduceMatch
+                          { trPreLets = reverse revLets,
+                            trMonoid = mon,
+                            trElemProxy = Proxy @a,
+                            trRedDim = redDim,
+                            trRedVar = redVar,
+                            trBody = body,
+                            trDigest = dig,
+                            trScalarVar = sVar,
+                            trManifest = isMan,
+                            trPostBindings = postBs,
+                            trSimdOp = mOpTag,
+                            trSimdVecPlan = mVecPlan
+                          }
+        _ -> Nothing
   _ -> Nothing
 
+-- | Analyze whether a Float\/Double reduction over @sRed@ can be vectorized
+-- either flatly across @[0, redDim)@ or row-by-row across @(outerDim, innerDim)@
+-- (supporting row-padded 'LVCInnerRow' layouts such as @raytrace@!).
+analyzeReduceVec ::
+  forall a r.
+  (Typeable a) =>
+  DimEnv ->
+  (Digest -> LayoutVecCap) ->
+  SIx r ->
+  Int ->
+  RawExpr a ->
+  Maybe ReduceVecPlan
+analyzeReduceVec dEnv layoutCap sRed redVar body =
+  let mMinVec = case (eqT @a @Float, eqT @a @Double) of
+        (Just Refl, _) -> Just 4
+        (_, Just Refl) -> Just 2
+        _ -> Nothing
+   in case mMinVec of
+        Nothing -> Nothing
+        Just minVec ->
+          let redDim = sixEvalSize dEnv sRed
+              bodySplit = exprUsesSplit redVar body
+              needInnerRow = exprNeedsInnerRow body
+              innerDim0 = innerContigDim dEnv sRed
+              (flatMode, outerDim, innerDim) =
+                if not bodySplit && not needInnerRow
+                  then (True, 1, redDim)
+                  else (False, redDim `div` max 1 innerDim0, innerDim0)
+           in if innerDim < minVec || outerDim * innerDim /= redDim
+                then Nothing
+                else
+                  if checkSingleVecExpr dEnv (Proxy @a) layoutCap redVar flatMode innerDim body
+                    then Just (ReduceVecPlan flatMode outerDim innerDim)
+                    else Nothing
+  where
+    isInnerRow dig = case layoutCap dig of
+      LVCInnerRow _ -> True
+      _ -> False
+    exprNeedsInnerRow :: forall t. RawExpr t -> Bool
+    exprNeedsInnerRow = go
+      where
+        goH :: HExprArgs ts -> Bool
+        goH HANil = False
+        goH (HACons e r) = go e || goH r
+        go :: forall c. RawExpr c -> Bool
+        go = \case
+          EUnOp _ _ x -> go x
+          EBinOp _ _ x y -> go x || go y
+          ECmp _ _ x y -> go x || go y
+          ESelect _ c t f -> go c || go t || go f
+          EIf _ c t f -> go c || go t || go f
+          ELet _ _ r b -> go r || go b
+          ECast _ x -> go x
+          ERealPart _ x -> go x
+          EImagPart _ x -> go x
+          EMkComplex _ r i -> go r || go i
+          EIndex _ n _ -> isInnerRow (rawNodeDigest n)
+          EReduce _ _ _ _ b -> go b
+          EScalarPrim _ _ args -> goH args
+          EAnnotate _ _ x -> go x
+          _ -> False
+
 -- | Check whether a single 'RawExpr a' is vectorizable along @redVar@ (reused
--- by 'matchTopReduce').
+-- by 'matchTopReduce' and 'analyzeReduceVec').
 checkSingleVecExpr ::
   forall a.
   (Typeable a) =>
+  DimEnv ->
   Proxy a ->
-  (Digest -> Bool) ->
+  (Digest -> LayoutVecCap) ->
   Int ->
-  Bool ->
+  Bool -> -- flatMode
+  Int -> -- innerDim
   RawExpr a ->
   Bool
-checkSingleVecExpr _ hasCustomLay redVar flatMode = goV IS.empty IS.empty IS.empty
+checkSingleVecExpr dEnv _ layoutCap redVar flatMode innerDim = goV IS.empty IS.empty IS.empty
   where
     goV :: IS.IntSet -> IS.IntSet -> IS.IntSet -> RawExpr a -> Bool
     goV valVs maskVs nuVs e =
-      if exprIsUniform redVar flatMode nuVs e
+      if exprIsUniform dEnv redVar flatMode nuVs e
         then True
         else case e of
           ELit {} -> True
@@ -1300,7 +2155,7 @@ checkSingleVecExpr _ hasCustomLay redVar flatMode = goV IS.empty IS.empty IS.emp
           ESelect _ c t f ->
             goM valVs maskVs nuVs c && goV valVs maskVs nuVs t && goV valVs maskVs nuVs f
           EIf _ c t f ->
-            exprIsUniform redVar flatMode nuVs c && goV valVs maskVs nuVs t && goV valVs maskVs nuVs f
+            exprIsUniform dEnv redVar flatMode nuVs c && goV valVs maskVs nuVs t && goV valVs maskVs nuVs f
           ELet _ vid (rhs :: RawExpr r) body ->
             case (eqT @r @a, eqT @r @Bool) of
               (Just Refl, _) ->
@@ -1311,15 +2166,15 @@ checkSingleVecExpr _ hasCustomLay redVar flatMode = goV IS.empty IS.empty IS.emp
                   && goV (IS.delete vid valVs) (IS.insert vid maskVs) (IS.insert vid nuVs) body
               _ -> False
           EIndex _ node ix ->
-            case classifyIx redVar flatMode ix of
+            case classifyIx dEnv redVar flatMode ix of
               IxUniform -> True
-              IxUnitSuffix -> not (hasCustomLay (rawNodeDigest node))
               IxNonContig -> False
+              acc -> layoutAllowsUnitAccess (layoutCap (rawNodeDigest node)) flatMode innerDim acc
           _ -> False
 
     goM :: IS.IntSet -> IS.IntSet -> IS.IntSet -> RawExpr Bool -> Bool
     goM valVs maskVs nuVs e =
-      if exprIsUniform redVar flatMode nuVs e
+      if exprIsUniform dEnv redVar flatMode nuVs e
         then True
         else case e of
           ELit {} -> True
@@ -1363,15 +2218,17 @@ emitReduceBodyVecStep ::
     ExpSIMDFloat e v a,
     CmdSIMDMem m e v a
   ) =>
+  DimEnv ->
   Proxy v ->
   Proxy a ->
   Bool -> -- allowFMA
+  Bool -> -- flatMode
   Int -> -- redVar
   VecCallbacks m e ->
   e Int64 -> -- baseOrd along redVar
   RawExpr a ->
   m (e (SIMDVector e v a))
-emitReduceBodyVecStep _ _ allowFMA redVar cb baseOrd = evalV IM.empty IM.empty IS.empty
+emitReduceBodyVecStep dEnv _ _ allowFMA flatMode redVar cb baseOrd = evalV IM.empty IM.empty IS.empty
   where
     boolToMask :: e Bool -> e (SIMDMask e v a)
     boolToMask b =
@@ -1386,7 +2243,7 @@ emitReduceBodyVecStep _ _ allowFMA redVar cb baseOrd = evalV IM.empty IM.empty I
       RawExpr a ->
       m (e (SIMDVector e v a))
     evalV valEnv maskEnv nuVs expr =
-      if exprIsUniform redVar True nuVs expr
+      if exprIsUniform dEnv redVar flatMode nuVs expr
         then vsplat @e @v @a <$> vcEvalScalar cb baseOrd expr
         else case expr of
           ELit {} -> vsplat @e @v @a <$> vcEvalScalar cb baseOrd expr
@@ -1460,14 +2317,14 @@ emitReduceBodyVecStep _ _ allowFMA redVar cb baseOrd = evalV IM.empty IM.empty I
                 evalV (IM.delete vid valEnv) (IM.insert vid vm maskEnv) (IS.insert vid nuVs) body
               _ -> error "emitReduceBodyVecStep: unsupported ELet type"
           EIndex _ node ix ->
-            case classifyIx redVar True ix of
+            case classifyIx dEnv redVar flatMode ix of
               IxUniform -> do
                 ord <- vcEvalIx cb baseOrd ix
                 vsplat @e @v @a <$> vcReadNode cb node ord
-              IxUnitSuffix -> do
-                ord <- vcEvalIx cb baseOrd ix
-                vload @m @e @v @a (ptrIndex (vcLookupNodePtr cb node) ord)
               IxNonContig -> error "emitReduceBodyVecStep: non-contiguous EIndex"
+              _ -> do
+                ord <- vcEvalIx cb baseOrd ix
+                vload @m @e @v @a (ptrIndex (vcLookupNodePtr cb node) (vcPhysOrd cb (rawNodeDigest node) ord))
           _ -> error "emitReduceBodyVecStep: unexpected RawExpr"
 
     evalM ::
@@ -1477,7 +2334,7 @@ emitReduceBodyVecStep _ _ allowFMA redVar cb baseOrd = evalV IM.empty IM.empty I
       RawExpr Bool ->
       m (e (SIMDMask e v a))
     evalM valEnv maskEnv nuVs expr =
-      if exprIsUniform redVar True nuVs expr
+      if exprIsUniform dEnv redVar flatMode nuVs expr
         then boolToMask <$> vcEvalScalar cb baseOrd expr
         else case expr of
           ELit _ True -> pure (mtrue @e @v @a)

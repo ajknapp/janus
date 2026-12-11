@@ -1,16 +1,21 @@
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE StandaloneDeriving #-}
 {-# LANGUAGE TypeApplications #-}
 
 -- | Bootstrap Particle Filter (Sequential Monte Carlo) in 100% purely
 -- functional @Janus.Tensor@ (ported from Dex @particle-filter.dx@).
 --
--- Uses 'scanIx' for state-space trajectory generation, 'logSumExpIx' for
--- weight normalization, 'assocScanIx' + 'sumIx' inverse-CDF lookup for
--- parallel systematic resampling, and 'Common.Tensor.runIterateWithCtx' for
--- the multi-step filter loop (zero 'TensorST', zero raw pointer plumbing).
+-- Uses parallel 'assocScan' (over an HKD 'Affine1D' monoid) for AR(1)
+-- state-space trajectory generation, 'logSumExpIx' for weight normalization,
+-- 'assocScan' ('Sum') + parallel @O(log Np)@ binary-search inverse-CDF lookup
+-- for systematic resampling, and 'Common.Tensor.runIterateWithCtx' for the
+-- multi-step filter loop.
 module Janus.Examples.ParticleFilter
   ( PFOpts (..),
     defaultPFOpts,
@@ -29,10 +34,12 @@ module Janus.Examples.ParticleFilter
   )
 where
 
+import Data.Functor.Identity (Identity)
 import Data.Int (Int64)
 import Data.Maybe (fromMaybe)
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
+import GHC.Generics (Generic)
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
@@ -40,10 +47,29 @@ import Janus.Examples.Common.CLI
     runTensorWith,
   )
 import Janus.Examples.Common.Plot (PlotConfig (..), defaultPlotConfig, writeCSV, writeLineSVGWith)
-import Janus.Examples.Common.Tensor (minE, runIterateWithCtx)
+import Janus.Examples.Common.Tensor (runIterateWithCtx)
 import Janus.Tensor
 import Numeric (showFFloat)
 import System.FilePath ((</>))
+
+-- | Non-commutative 1D affine monoid @x -> a*x + b@ for parallel AR(1) scan.
+data Affine1D f = Affine1D
+  { aff1A :: !(f Double),
+    aff1B :: !(f Double)
+  }
+  deriving stock (Generic)
+
+deriving stock instance Eq (Affine1D Identity)
+
+deriving stock instance Show (Affine1D Identity)
+
+instance JanusStruct Affine1D
+
+instance Semigroup (Affine1D Expr) where
+  l <> r = Affine1D (aff1A r * aff1A l) (aff1A r * aff1B l + aff1B r)
+
+instance Monoid (Affine1D Expr) where
+  mempty = Affine1D 1.0 0.0
 
 data PFOpts = PFOpts
   { pfParticles :: !Int,
@@ -67,17 +93,19 @@ data PFResult = PFResult
   }
   deriving (Eq, Show)
 
--- | Purely functional state-space trajectory @[x_true, y_obs]@ via 'scanIx'.
+-- | Purely functional state-space trajectory @[x_true, y_obs]@ via parallel
+-- 'assocScan' over the 'Affine1D' AR(1) monoid.
 generateTrajectoryTensor ::
   Expr Word64 ->
   Expr Double ->
   Expr Double ->
   Tab (IxProd (IxDyn "T") (IxFin 2)) (Expr Double)
 generateTrajectoryTensor seed procNoise obsNoise =
-  let innovations = forIx @(IxDyn "T") $ \t ->
+  let steps = forIx @(IxDyn "T") $ \t ->
         let kStep = randSplitKey seed (castT (ixOrd t))
-         in 0.3 * sin (0.2 * castT (ixOrd t)) + procNoise * randNormal01 kStep (lit 0)
-      xTrue = scanIx 0.0 innovations (\xPrev u -> 0.95 * xPrev + u)
+            u = 0.3 * sin (0.2 * castT (ixOrd t)) + procNoise * randNormal01 kStep (lit 0)
+         in Affine1D 0.95 u
+      xTrue = fmap aff1B (assocScan steps)
       yObs = forIx @(IxDyn "T") $ \t ->
         let kStep = randSplitKey seed (castT (ixOrd t))
          in (xTrue ! t) + obsNoise * randNormal01 kStep (lit 1)
@@ -102,18 +130,18 @@ pfPredictAndLogWeightsTensor seed stepIdx procNoise obsNoise yObs particles =
   let kStep = randSplitKey (randSplitKey seed (lit 0x20)) (castT stepIdx)
       drift = 0.3 * sin (0.2 * castT stepIdx)
       invObs = 1.0 / obsNoise
-   in forIx $ \(IxPair i@(IxOrd iOrd) (IxOrd c)) ->
-        let xPred = 0.95 * (particles ! i) + drift + procNoise * randNormal01 kStep (castT iOrd)
-            d = (yObs - xPred) * invObs
-         in select (c .== 0) xPred ((-0.5) * d * d)
+      xPred = forIx @(IxDyn "Np") $ \i@(IxOrd iOrd) ->
+        0.95 * (particles ! i) + drift + procNoise * randNormal01 kStep (castT iOrd)
+   in forIx $ \(IxPair i (IxOrd c)) ->
+        let xp = xPred ! i
+            d = (yObs - xp) * invObs
+         in select (c .== 0) xp ((-0.5) * d * d)
 
--- | Numerically stable softmax normalization via 'maxIx' and 'logSumExpIx'.
+-- | Numerically stable softmax normalization via single-pass 'logSumExpIx'.
 pfNormalizeWeightsTensor :: Tab (IxDyn "Np") (Expr Double) -> Tab (IxDyn "Np") (Expr Double)
 pfNormalizeWeightsTensor logW =
-  let mx = maxIx @(IxDyn "Np") (logW !)
-      shifted = forIx @(IxDyn "Np") (\i -> (logW ! i) - mx)
-      lse = logSumExpIx @(IxDyn "Np") (shifted !)
-   in forIx @(IxDyn "Np") (\i -> exp ((shifted ! i) - lse))
+  let lse = logSumExpIx @(IxDyn "Np") (logW !)
+   in forIx @(IxDyn "Np") (\i -> exp ((logW ! i) - lse))
 
 pfEstimateMeanTensor :: Tab (IxDyn "Np") (Expr Double) -> Tab (IxDyn "Np") (Expr Double) -> Expr Double
 pfEstimateMeanTensor = dot
@@ -122,7 +150,8 @@ pfWeightSumTensor :: Tab (IxDyn "Np") (Expr Double) -> Expr Double
 pfWeightSumTensor weights = sumIx @(IxDyn "Np") (weights !)
 
 -- | Purely functional parallel systematic resampling via 'assocScan' ('Sum')
--- prefix-sum CDF and 'sumIx' inverse-CDF rank counting.
+-- prefix-sum CDF and parallel @O(log Np)@ lower-bound binary search inside
+-- 'forIx' (reduces total work from @O(Np^2)@ to @O(Np log Np)@).
 pfResampleTensor ::
   Expr Word64 ->
   Expr Int64 ->
@@ -137,7 +166,17 @@ pfResampleTensor seed stepIdx nParticlesI invNpD weights xPred =
       u0 = randUniform01 kResamp (lit 0) * invNpD
    in forIx @(IxDyn "Np") $ \i ->
         let u = u0 + castT (ixOrd i) * invNpD
-            idx = minE (nParticlesI - 1) (sumIx @(IxDyn "Np") (\j -> select ((cdf ! j) .< u) (1 :: Expr Int64) 0))
+            idx = runTensorSTScalar @Int64 $ do
+              loR <- newTRef (0 :: Expr Int64)
+              hiR <- newTRef (select (nParticlesI .> 0) (nParticlesI - 1) 0)
+              whileSTM (pure (peekTRef loR .< peekTRef hiR)) $ do
+                lo <- readTRef loR
+                hi <- readTRef hiR
+                let mid = (lo + hi) `quotT` 2
+                    goRight = (cdf ! IxOrd mid) .< u
+                writeTRef loR (select goRight (mid + 1) lo)
+                writeTRef hiR (select goRight hi mid)
+              readTRef loR
          in xPred ! IxOrd idx
 
 -- | Single bootstrap filter step returning @concatTab resampled [est, wSum]@.

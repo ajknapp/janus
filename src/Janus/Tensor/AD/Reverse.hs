@@ -63,8 +63,10 @@ module Janus.Tensor.AD.Reverse
     -- * Joint Multi-Output Primal + Gradient Runners (Shared Forward Pass + Checkmate!)
     runValueAndGradIO,
     runValueAndGradC,
+    runValueAndGradCUDA,
     runValueAndGradCUDAIO,
     runValueAndGradCUDADejaFu,
+    showValueAndGradCUDAWithLaunch,
 
     -- * Polymorphic Value-Level `Rev s a` (1803.10228 + Rank-2 Scoped Callbacks)
     Rev (..),
@@ -96,7 +98,9 @@ import Data.Functor.Product (Product (..))
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Int (Int64)
 import qualified Data.IntMap.Strict as IM
+import qualified Data.IntSet as IS
 import qualified Data.Kind as K
+import Data.List (partition)
 import qualified Data.Map.Strict as Map
 import Data.STRef (STRef, modifySTRef', newSTRef, readSTRef)
 import qualified Data.Set as Set
@@ -163,6 +167,7 @@ import Janus.Tensor.AD.Types
     scalarADRuleKey,
     scalarUnOp1,
     subRawExpr,
+    tabToRawNode,
     unOpDeriv1,
     unOpDeriv1Diff,
     withDiffScalar,
@@ -178,10 +183,12 @@ import Janus.Tensor.Compile.CSE (cseRawNode)
 import Janus.Tensor.Compile.ILP (SomeRawNode (..))
 import Janus.Tensor.Custom (HShapes (..), KernelPrimSpec (..), ScalarPrimSpec (..), outIdxInt)
 import Janus.Tensor.DSL
-  ( IxExpr (IxPair, IxUnit),
+  ( IxExpr (IxOrd, IxPair, IxUnit),
     forIx,
     inputTab,
     ixOrd,
+    ixSizeExpr,
+    koggeStoneAffineScan,
     lit,
     select,
     (!),
@@ -191,9 +198,11 @@ import Janus.Tensor.DSL
 import Janus.Tensor.IR
   ( AccumProgram (..),
     AccumStmt (..),
+    AffineScanAttr (..),
     ContractOperand (..),
     ContractSpec (..),
     Digest,
+    affineScanAttrKey,
     Expr (..),
     HExprArgs (..),
     HNodeArgs (..),
@@ -214,11 +223,15 @@ import Janus.Tensor.IR
     buildNode,
     ixExprShape,
     kernelAllOutDigests,
+    mapExpr1,
     mapExpr2,
     materialize,
+    mkAnnotateExpr,
     mkAnnotateNode,
     mkBinOp,
+    mkCast,
     mkCmp,
+    mkGuardedAffine,
     mkMkComplex,
     mkFor,
     mkIf,
@@ -235,9 +248,12 @@ import Janus.Tensor.IR
     mkRunAccum,
     mkRunST,
     mkRunSTScalar,
+    mkScalarPrim,
     mkSelect,
     mkShapeSize,
     mkUnOp,
+    nodeIsClosed,
+    rawExprDigest,
     rawNodeDigest,
     rawNodeShape,
     stOutSpecsIds,
@@ -248,6 +264,7 @@ import Janus.Tensor.Index
     IxAffine (..),
     IxKind (..),
     IxMorph (..),
+    IxPrism (..),
     IxSet (..),
     SIx (..),
     SomeSIx (..),
@@ -255,6 +272,7 @@ import Janus.Tensor.Index
     invIso,
     morphDst,
     morphSrc,
+    prismSrc,
     sixStaticSize,
   )
 import Janus.Tensor.Lower.CPU
@@ -266,10 +284,13 @@ import Janus.Tensor.Lower.CPU
     evalMultiTensorIO,
     unwrapHostOutput,
   )
+import Janus.Backend.C.CUDA.Foreign (CUlaunchConfig)
 import Janus.Tensor.Lower.CUDA
   ( CUDACompileConfig,
+    evalMultiTensorCUDA,
     evalMultiTensorCUDADejaFu,
     evalMultiTensorCUDAIO,
+    showMultiTensorCUDAWithLaunch,
   )
 import Janus.Tensor.Types (lookupPrimAttr)
 import System.IO.Unsafe (unsafePerformIO)
@@ -321,7 +342,7 @@ data SomeTopoNodeAny where
   SomeTopoNodeAny :: (TensorScalar b) => !(SIx i) -> !(RawNode i b) -> SomeTopoNodeAny
 
 data SomeAdjRefAny s where
-  SomeAdjRefAny :: (TensorScalar b) => !(SIx i) -> !(STRef s (Maybe (RawNode i b))) -> SomeAdjRefAny s
+  SomeAdjRefAny :: (TensorScalar b) => !(SIx i) -> !(STRef s [RawNode i b]) -> SomeAdjRefAny s
 
 -- | Collect reachable 'RawNode's across all scalar types in topological order
 -- (parents before children), stopping at 'CheckpointRegion' boundaries so
@@ -343,6 +364,8 @@ collectTopoNodes root =
         modify' (\(s, acc) -> (Set.insert d s, acc))
         case n of
           NAnnotate _ attrs _
+            | Just (AffineScanAttr _ asN bsN) <- lookupPrimAttr affineScanAttrKey attrs ->
+                visitNode asN >> visitNode bsN
             | Just (CustomNodeADAttr call _) <- lookupPrimAttr customNodeADKey attrs,
               Just _ <- cnacVJP call ->
                 mapM_ (\(SomeRawNodeAny _ dep) -> visitNode dep) (cnacInputs call)
@@ -463,6 +486,7 @@ collectBoundaryDeps root =
               NInput {} -> True
               NAnnotate _ attrs _
                 | Just CheckpointRegion <- lookupPrimAttr checkpointAttrKey attrs -> True
+                | Just (AffineScanAttr {}) <- lookupPrimAttr affineScanAttrKey attrs -> True
                 | Just (CustomNodeADAttr call _) <- lookupPrimAttr customNodeADKey attrs,
                   Just _ <- cnacVJP call ->
                     True
@@ -589,7 +613,7 @@ vjpNodeHeteroWith cfg root0 cotRoot =
         fmap Map.fromList $
           mapM
             ( \(SomeTopoNodeAny (sh :: SIx shK) (n :: RawNode shK b)) -> do
-                r <- newSTRef (Nothing :: Maybe (RawNode shK b))
+                r <- newSTRef ([] :: [RawNode shK b])
                 pure (rawNodeDigest n, SomeAdjRefAny sh r)
             )
             topo
@@ -645,19 +669,24 @@ vjpNodeHeteroWith cfg root0 cotRoot =
             | otherwise =
                 withDiffScalar @b (pure ()) $
                   case Map.lookup (rawNodeDigest target) adjMap of
-                    Just (SomeAdjRefAny sh' (r :: STRef s (Maybe (RawNode j' b'))))
+                    Just (SomeAdjRefAny sh' (r :: STRef s [RawNode j' b']))
                       | Just Refl <- eqT @b @b', Just Refl <- eqSIx (rawNodeShape target) sh' ->
-                          modifySTRef' r $ \case
-                            Nothing -> Just contrib
-                            Just prev -> Just (addRawNode prev contrib)
+                          modifySTRef' r (contrib :)
                     _ -> pure ()
 
+          readAdjList :: forall j b. (TensorScalar b) => SIx j -> Digest -> ST s [RawNode j b]
+          readAdjList sh d =
+            case Map.lookup d adjMap of
+              Just (SomeAdjRefAny sh' (r :: STRef s [RawNode j' b']))
+                | Just Refl <- eqT @b @b', Just Refl <- eqSIx sh sh' -> reverse <$> readSTRef r
+              _ -> pure []
+
           readAdj :: forall j b. (TensorScalar b) => RawNode j b -> ST s (Maybe (RawNode j b))
-          readAdj target =
-            case Map.lookup (rawNodeDigest target) adjMap of
-              Just (SomeAdjRefAny sh' (r :: STRef s (Maybe (RawNode j' b'))))
-                | Just Refl <- eqT @b @b', Just Refl <- eqSIx (rawNodeShape target) sh' -> readSTRef r
-              _ -> pure Nothing
+          readAdj target = do
+            cs <- readAdjList (rawNodeShape target) (rawNodeDigest target)
+            pure $ case cs of
+              [] -> Nothing
+              (c0 : _) -> withDiffScalar @b (Just c0) (Just (mergeCotContribs (rawNodeShape target) cs))
 
           readKernelOutCots ::
             forall outSpecs.
@@ -675,15 +704,12 @@ vjpNodeHeteroWith cfg root0 cotRoot =
             ST s (Bool, [SomeRawNodeAny])
           readKernelOutCotsCons (HSCons sh rest) (d : ds) = do
             (anyRest, restCots) <- readKernelOutCots rest ds
-            mFound <- case Map.lookup d adjMap of
-              Just (SomeAdjRefAny sh' (r :: STRef s (Maybe (RawNode osh' ob'))))
-                | Just Refl <- eqT @ob @ob', Just Refl <- eqSIx sh sh' -> do
-                    mv <- readSTRef r
-                    pure (fmap (SomeRawNodeAny sh') mv)
-              _ -> pure Nothing
-            case mFound of
-              Just box -> pure (True, box : restCots)
-              Nothing -> pure (anyRest, SomeRawNodeAny sh (zeroRawNode sh :: RawNode osh ob) : restCots)
+            cs <- readAdjList @osh @ob sh d
+            case cs of
+              [] -> pure (anyRest, SomeRawNodeAny sh (zeroRawNode sh :: RawNode osh ob) : restCots)
+              (c0 : _) ->
+                let merged = withDiffScalar @ob c0 (mergeCotContribs sh cs)
+                 in pure (True, SomeRawNodeAny sh merged : restCots)
           readKernelOutCotsCons (HSCons sh rest) [] = do
             (anyRest, restCots) <- readKernelOutCots rest []
             pure (anyRest, SomeRawNodeAny sh (zeroRawNode sh :: RawNode osh ob) : restCots)
@@ -699,24 +725,11 @@ vjpNodeHeteroWith cfg root0 cotRoot =
                   [] -> ([], [])
                 uniqDigs = Set.toList (Set.fromList digs)
             (anyRest, restCots) <- readCustomOutCots rest restDs
-            (foundList :: [RawNode osh ob]) <-
-              fmap concat $
-                mapM
-                  ( \d -> case Map.lookup d adjMap of
-                      Just (SomeAdjRefAny sh' (r :: STRef s (Maybe (RawNode osh' ob'))))
-                        | Just Refl <- eqT @ob @ob', Just Refl <- eqSIx sh sh' -> do
-                            mv <- readSTRef r
-                            pure (maybe [] (: []) mv)
-                      _ -> pure []
-                  )
-                  uniqDigs
+            (foundList :: [RawNode osh ob]) <- concat <$> mapM (readAdjList @osh @ob sh) uniqDigs
             case foundList of
               [] -> pure (anyRest, SomeRawNodeAny sh (zeroRawNode sh :: RawNode osh ob) : restCots)
-              [single] -> pure (True, SomeRawNodeAny sh single : restCots)
-              (c0 : cs) ->
-                let summed =
-                      withDiffScalar @ob c0 $
-                        foldl' addRawNode c0 cs
+              (c0 : _) ->
+                let summed = withDiffScalar @ob c0 (mergeCotContribs sh foundList)
                  in pure (True, SomeRawNodeAny sh summed : restCots)
 
           -- Wang et al. (1803.10228) shift/reset walk over topological order:
@@ -849,6 +862,38 @@ backpropNode cfg addAdj node cot = case node of
   NKernelPrim {} ->
     -- Handled collectively once per KernelCall in runRevST!
     pure ()
+  NAnnotate _ attrs _
+    | Just (AffineScanAttr shA (asN :: RawNode iA aA) bsN) <- lookupPrimAttr affineScanAttrKey attrs,
+      Just Refl <- eqT @a @aA,
+      Just Refl <- eqSIx (rawNodeShape node) shA ->
+        withDiffScalar @a (pure ()) $
+          withIxSet shA $ do
+            let lvl = 1 + maximum [maxVarInNode asN, maxVarInNode bsN, maxVarInNode node, maxVarInNode cot]
+                nSize = ixSizeExpr shA
+                asT = rawNodeToTab asN
+                ysT = rawNodeToTab node
+                cotT = rawNodeToTab cot
+                conjE = mapExpr1 conjRawExpr
+                aRev = forIx @i $ \(IxOrd j) ->
+                  let hasPrev = j .> 0
+                      aIdx = IxOrd (select hasPrev (nSize - j) 0)
+                   in select hasPrev (conjE (asT ! aIdx)) 0
+                cotRev = forIx @i $ \(IxOrd j) ->
+                  let revIdx = IxOrd (select (nSize .> 0) (nSize - 1 - j) 0)
+                   in cotT ! revIdx
+                bBarRev = koggeStoneAffineScan aRev cotRev
+                bBarTab = forIx @i $ \(IxOrd k) ->
+                  let revIdx = IxOrd (select (nSize .> 0) (nSize - 1 - k) 0)
+                   in bBarRev ! revIdx
+                bBarN = tabToRawNode lvl bBarTab
+                bBarShared = rawNodeToTab bBarN
+                aBarTab = forIx @i $ \ix@(IxOrd k) ->
+                  let hasPrev = k .> 0
+                      prevIdx = IxOrd (select hasPrev (k - 1) 0)
+                   in select hasPrev ((bBarShared ! ix) * conjE (ysT ! prevIdx)) 0
+                aBarN = tabToRawNode (1 + max lvl (maxVarInNode bBarN)) aBarTab
+            addAdj bsN bBarN
+            addAdj asN aBarN
   NAnnotate _ attrs inner ->
     case lookupPrimAttr checkpointAttrKey attrs of
       Just CheckpointRegion -> do
@@ -928,6 +973,75 @@ addSomeRawList addAdj (SomeRawNodeAny _ (n :: RawNode j a) : ns) (SomeRawNodeAny
 -- 2A. Reindex Pullbacks (`IxIso`, `IxPrism`, `IxAffine`)
 --------------------------------------------------------------------------------
 
+-- | Exact structured partial inverse of an 'IxPrism' @i ↪ j@: given a target
+-- index @jIx@, returns @(isValid, srcIx)@ so reverse-mode AD through any
+-- 'IxPrism' ('PrismSlice', 'PrismStride', 'PrismInL', 'PrismInR', 'PrismDiag',
+-- 'PrismProd', 'PrismComp', 'PrismIso') lowers to a zero-atomic 'NFor' (whose
+-- disjoint intervals coalesce in 'mergeDisjointFors'!).
+invertPrismIx :: IxPrism i j -> IxExpr j -> (RawExpr Bool, IxExpr i)
+invertPrismIx pr jIx = case pr of
+  PrismIso iso -> (mkLit True, RIxApplyIso (invIso iso) jIx)
+  PrismSlice sa sb off ->
+    let jOrd = mkOrd jIx
+        off64 = fromIntegral off :: Int64
+        sOrd = if off64 == 0 then jOrd else mkBinOp BSub jOrd (mkLit off64)
+        ok = case (sixStaticSize sa, sixStaticSize sb) of
+          (Just m, Just n) ->
+            let lo = off64
+                hi = off64 + fromIntegral m
+             in case (lo <= 0, hi >= fromIntegral n) of
+                  (True, True) -> mkLit True
+                  (True, False) -> mkCmp CLt jOrd (mkLit hi)
+                  (False, True) -> mkCmp CGe jOrd (mkLit lo)
+                  (False, False) ->
+                    mkBinOp BAnd (mkCmp CGe jOrd (mkLit lo)) (mkCmp CLt jOrd (mkLit hi))
+          _ ->
+            let gLo = if off64 == 0 then mkLit True else mkCmp CGe jOrd (mkLit off64)
+                gHi = mkCmp CLt sOrd (mkShapeSize sa)
+             in andBoolP gLo gHi
+     in (ok, RIxFromOrd sa sOrd)
+  PrismStride sa _ off st ->
+    let jOrd = mkOrd jIx
+        off64 = fromIntegral off :: Int64
+        st64 = fromIntegral st :: Int64
+        d = if off64 == 0 then jOrd else mkBinOp BSub jOrd (mkLit off64)
+        q = if st64 == 1 then d else mkBinOp BQuot d (mkLit st64)
+        r = mkBinOp BRem d (mkLit st64)
+        gLo = if off64 == 0 then mkLit True else mkCmp CGe jOrd (mkLit off64)
+        gMod = if st64 == 1 then mkLit True else mkCmp CEq r (mkLit (0 :: Int64))
+        gHi = case sixStaticSize sa of
+          Just m -> mkCmp CLt q (mkLit (fromIntegral m :: Int64))
+          Nothing -> mkCmp CLt q (mkShapeSize sa)
+     in (andBoolP gLo (andBoolP gMod gHi), RIxFromOrd sa q)
+  PrismInL sa _ ->
+    let jOrd = mkOrd jIx
+        hiE = case sixStaticSize sa of
+          Just m -> mkLit (fromIntegral m :: Int64)
+          Nothing -> mkShapeSize sa
+     in (mkCmp CLt jOrd hiE, RIxFromOrd sa jOrd)
+  PrismInR sa sb ->
+    let jOrd = mkOrd jIx
+        loE = case sixStaticSize sa of
+          Just m -> mkLit (fromIntegral m :: Int64)
+          Nothing -> mkShapeSize sa
+     in (mkCmp CGe jOrd loE, RIxFromOrd sb (mkBinOp BSub jOrd loE))
+  PrismDiag _ ->
+    let rIx = RIxFst jIx
+        cIx = RIxSnd jIx
+     in (mkCmp CEq (mkOrd rIx) (mkOrd cIx), rIx)
+  PrismProd f g ->
+    let (okA, iA) = invertPrismIx f (RIxFst jIx)
+        (okB, iB) = invertPrismIx g (RIxSnd jIx)
+     in (andBoolP okA okB, RIxPair iA iB)
+  PrismComp g f ->
+    let (okG, midIx) = invertPrismIx g jIx
+        (okF, srcIx) = invertPrismIx f midIx
+     in (andBoolP okG okF, srcIx)
+  where
+    andBoolP (ELit _ True) b = b
+    andBoolP a (ELit _ True) = a
+    andBoolP a b = mkBinOp BAnd a b
+
 backpropReindex ::
   forall i j a.
   (TensorScalar a, Floating a, Show a) =>
@@ -946,18 +1060,14 @@ backpropReindex morph cot =
                 -- Exact bijective inverse: zero copies, zero atomics!
                 mkReindex (MorphIso (invIso iso)) cot
               MorphPrism pr ->
-                -- Scatter-add through injective prism (exact zero-collision writes)
-                mkRunAccum
-                  (addMonoidSpec @a)
-                  dstSh
-                  ( AccumProgram
-                      [ AccumParFor
-                          srcSh
-                          lvl
-                          [ AccumWrite (RIxApplyPrism pr (RIxVar lvl srcSh)) (mkIndex cot (RIxVar lvl srcSh))
-                          ]
-                      ]
-                  )
+                -- Exact injective partial inverse: zero-atomic NFor (coalesces
+                -- disjoint slice/sum adjoints into one NFor if/else-if ladder!).
+                let (okE, srcIx) = invertPrismIx pr (RIxVar lvl dstSh)
+                    valE = mkIndex cot srcIx
+                    bodyE = case okE of
+                      ELit _ True -> valE
+                      _ -> mkIf okE valE zeroRawExpr
+                 in mkFor dstSh lvl bodyE
               MorphAffine aff ->
                 case aff of
                   AffineBroadcast _ ->
@@ -1028,6 +1138,87 @@ data SomeRawExpr where
 data SomeExprRef s where
   SomeExprRef :: (TensorScalar b) => !(STRef s (RawExpr b)) -> SomeExprRef s
 
+data SomePackedLoops where
+  SomePackedLoops :: !(SIx p) -> !(IxExpr p) -> !(forall c. IxExpr p -> RawExpr c -> RawExpr c) -> SomePackedLoops
+
+packActiveLoops :: [(SomeSIx, Int)] -> SomePackedLoops
+packActiveLoops [] = SomePackedLoops SIxUnit (RIxConst 0 SIxUnit) (\_ e -> e)
+packActiveLoops [(SomeSIx s, v)] = SomePackedLoops s (RIxVar v s) (\ix e -> substIxVarExpr v ix e)
+packActiveLoops ((SomeSIx s, v) : rest) =
+  case packActiveLoops rest of
+    SomePackedLoops sRest ixRest substRest ->
+      SomePackedLoops
+        (SIxProd s sRest)
+        (RIxPair (RIxVar v s) ixRest)
+        (\ixP e -> substRest (RIxSnd ixP) (substIxVarExpr v (RIxFst ixP) e))
+
+-- | Memoized free index- and scalar-variable collector on a 'RawExpr'.
+exprFreeVarsAD :: RawExpr a -> (IS.IntSet, IS.IntSet)
+exprFreeVarsAD root = fst (runState (goE root) Map.empty)
+  where
+    u (i1, s1) (i2, s2) = (IS.union i1 i2, IS.union s1 s2)
+    emp = (IS.empty, IS.empty)
+
+    goE :: RawExpr b -> State (Map.Map Digest (IS.IntSet, IS.IntSet)) (IS.IntSet, IS.IntSet)
+    goE e = do
+      let d = rawExprDigest e
+      mHit <- gets (Map.lookup d)
+      case mHit of
+        Just fv -> pure fv
+        Nothing -> do
+          fv <- case e of
+            ELit {} -> pure emp
+            EScalarVar _ vid _ -> pure (IS.empty, IS.singleton vid)
+            EOrd _ ix -> goIx ix
+            EShapeSize {} -> pure emp
+            EUnOp _ _ x -> goE x
+            EBinOp _ _ x y -> u <$> goE x <*> goE y
+            ECmp _ _ x y -> u <$> goE x <*> goE y
+            ESelect _ c t f -> u <$> goE c <*> (u <$> goE t <*> goE f)
+            EIf _ c t f -> u <$> goE c <*> (u <$> goE t <*> goE f)
+            ELet _ v rhs body -> do
+              r <- goE rhs
+              (bi, bs) <- goE body
+              pure (u r (bi, IS.delete v bs))
+            ECast _ x -> goE x
+            ERealPart _ x -> goE x
+            EImagPart _ x -> goE x
+            EMkComplex _ r i -> u <$> goE r <*> goE i
+            EIndex _ _ ix -> goIx ix
+            EReduce _ _ _ v body -> do
+              (bi, bs) <- goE body
+              pure (IS.delete v bi, bs)
+            EScalarPrim _ _ args -> goH args
+            EAnnotate _ _ x -> goE x
+            EReadSTRef {} -> pure emp
+            EReadMTab _ _ _ ix -> goIx ix
+            ERunSTScalar {} -> pure emp
+            EGuardedAffine _ _ ix dv body -> do
+              rix <- goIx ix
+              (bi, bs) <- goE body
+              pure (u rix (IS.delete dv bi, bs))
+          modify' (Map.insert d fv)
+          pure fv
+
+    goIx :: IxExpr k -> State (Map.Map Digest (IS.IntSet, IS.IntSet)) (IS.IntSet, IS.IntSet)
+    goIx = \case
+      RIxVar v _ -> pure (IS.singleton v, IS.empty)
+      RIxConst {} -> pure emp
+      RIxPair a b -> u <$> goIx a <*> goIx b
+      RIxFst p -> goIx p
+      RIxSnd p -> goIx p
+      RIxInL _ a -> goIx a
+      RIxInR _ b -> goIx b
+      RIxTag _ a -> goIx a
+      RIxUntag a -> goIx a
+      RIxApplyIso _ a -> goIx a
+      RIxApplyPrism _ a -> goIx a
+      RIxFromOrd _ e -> goE e
+
+    goH :: HExprArgs ts -> State (Map.Map Digest (IS.IntSet, IS.IntSet)) (IS.IntSet, IS.IntSet)
+    goH HANil = pure emp
+    goH (HACons e rest) = u <$> goE e <*> goH rest
+
 -- | Backpropagate a scalar cotangent @cotE@ through a 'RawExpr' inside an
 -- enclosing list of parallel loop binders @loops = [(sh, varId)]@ and guard
 -- conditions @conds@, emitting cotangent updates into every indexed parent
@@ -1050,6 +1241,61 @@ backpropExpr addAdj loops conds rootExpr cotRoot
     wrapLets :: (TensorScalar b) => [(Int, SomeRawExpr)] -> RawExpr b -> RawExpr b
     wrapLets lets e = foldr (\(lv, SomeRawExpr r) acc -> mkLet lv r acc) e lets
 
+    wrapNeededLets :: (TensorScalar b) => [(Int, SomeRawExpr)] -> RawExpr b -> RawExpr b
+    wrapNeededLets lets e =
+      let (_, sc0) = exprFreeVarsAD e
+          goRev [] _ acc = acc
+          goRev ((lv, SomeRawExpr rhs) : rest) needed acc
+            | IS.member lv needed =
+                let (_, scR) = exprFreeVarsAD rhs
+                 in goRev rest (IS.union (IS.delete lv needed) scR) ((lv, SomeRawExpr rhs) : acc)
+            | otherwise = goRev rest needed acc
+       in wrapLets (goRev (reverse lets) sc0 []) e
+
+    -- Materialize an enclosing-loop-dependent reduction output into a closed
+    -- 'NFor' node indexed by the minimal active subset of @curLoops@ so that
+    -- Reverse-AD weights (LogAddExp / Max / Min) are O(N) instead of O(N^2)
+    -- and automatically reuse the primal forward 'NFor' via Merkle digest!
+    materializeOverLoops ::
+      forall b.
+      (TensorScalar b, Floating b, Show b) =>
+      [(SomeSIx, Int)] ->
+      [RawExpr Bool] ->
+      [(Int, SomeRawExpr)] ->
+      Int ->
+      RawExpr b ->
+      RawExpr b
+    materializeOverLoops curLoops curConds curLets freshLvl targetE =
+      let baseE =
+            if null curConds
+              then wrapNeededLets curLets targetE
+              else
+                let guarded = foldl' (\acc cond -> mkIf cond acc zeroRawExpr) targetE curConds
+                 in wrapNeededLets curLets guarded
+          (freeIx, _) = exprFreeVarsAD baseE
+          activeLoops = [(sh, v) | (sh, v) <- curLoops, IS.member v freeIx]
+          tryLoops :: [(SomeSIx, Int)] -> Maybe (RawExpr b)
+          tryLoops ls = case ls of
+            [] ->
+              let n = mkFor SIxUnit 0 baseE
+               in if nodeIsClosed n then Just (mkIndex n (RIxConst 0 SIxUnit)) else Nothing
+            [(SomeSIx s1, v1)] ->
+              -- Preserve exact loop binder v1 for Merkle hash match with forward NFor!
+              let n = mkFor s1 v1 baseE
+               in if nodeIsClosed n then Just (mkIndex n (RIxVar v1 s1)) else Nothing
+            _ ->
+              case packActiveLoops ls of
+                SomePackedLoops prodSh ixExpr substFn ->
+                  let pVar = max freshLvl (1 + maxVarInExpr baseE)
+                      body' = substFn (RIxVar pVar prodSh) baseE
+                      n = mkFor prodSh pVar body'
+                   in if nodeIsClosed n then Just (mkIndex n ixExpr) else Nothing
+       in case tryLoops activeLoops of
+            Just e' -> e'
+            Nothing -> case tryLoops curLoops of
+              Just e' -> e'
+              Nothing -> targetE
+
     wrapLetsIx :: [(Int, SomeRawExpr)] -> IxExpr k -> IxExpr k
     wrapLetsIx [] ix = ix
     wrapLetsIx lets ix = case ix of
@@ -1062,7 +1308,7 @@ backpropExpr addAdj loops conds rootExpr cotRoot
       RIxUntag x -> RIxUntag (wrapLetsIx lets x)
       RIxApplyIso iso x -> RIxApplyIso iso (wrapLetsIx lets x)
       RIxApplyPrism pr x -> RIxApplyPrism pr (wrapLetsIx lets x)
-      RIxFromOrd s e -> RIxFromOrd s (wrapLets lets e)
+      RIxFromOrd s e -> RIxFromOrd s (wrapNeededLets lets e)
       other -> other
 
     go ::
@@ -1147,10 +1393,33 @@ backpropExpr addAdj loops conds rootExpr cotRoot
       EIndex _ parentNode ix ->
         addAdj
           parentNode
-          (emitIndexedCot curLoops (map (wrapLets curLets) curConds) (rawNodeShape parentNode) (wrapLetsIx curLets ix) (wrapLets curLets c))
+          (emitIndexedCot curLoops (map (wrapNeededLets curLets) curConds) (rawNodeShape parentNode) (wrapLetsIx curLets ix) (wrapNeededLets curLets c))
       EReduce _ mon rSh rVar rBody
         | msFastKind mon == MonoidFastCustom ->
             go curLoops curConds curLets letCots (desugarCustomReduceExpr mon rSh rVar rBody) c
+        | msFastKind mon == MonoidFastAdd ->
+            go (curLoops <> [(SomeSIx rSh, rVar)]) curConds curLets letCots rBody c
+        | msFastKind mon == MonoidFastLogAddExp ->
+            let lvl = 1 + maximum [lvlBase, rVar, maxVarInExpr rBody]
+                outMat = materializeOverLoops curLoops curConds curLets lvl expr
+                fFn ix = rawExprToExpr (substIxVarExpr rVar ix rBody)
+                w = unExpr (vjpReduceWeightIR mon rSh fFn (rawExprToExpr outMat) (RIxVar rVar rSh)) lvl
+             in go (curLoops <> [(SomeSIx rSh, rVar)]) curConds curLets letCots rBody (mulRawExpr c (conjRawExpr w))
+        | msFastKind mon == MonoidFastMax || msFastKind mon == MonoidFastMin ->
+            let lvl = 1 + maximum [lvlBase, rVar, maxVarInExpr rBody]
+                outMat = materializeOverLoops curLoops curConds curLets lvl expr
+                w =
+                  withFloatScalar @b
+                    ( let fFn ix = rawExprToExpr (substIxVarExpr rVar ix rBody)
+                       in unExpr (vjpReduceWeightIR mon rSh fFn (rawExprToExpr outMat) (RIxVar rVar rSh)) lvl
+                    )
+                    ( let eqE = mkCmp CEq rBody outMat
+                          tiesRaw = mkReduce (addMonoidSpec @b) rSh rVar (mkSelect eqE (mkLit 1) zeroRawExpr)
+                          tiesMat = materializeOverLoops curLoops curConds curLets (lvl + 1) tiesRaw
+                          safeTies = mkSelect (mkCmp CGt tiesMat zeroRawExpr) tiesMat (mkLit 1)
+                       in mkSelect eqE (mkBinOp BDiv (mkLit 1) safeTies) zeroRawExpr
+                    )
+             in go (curLoops <> [(SomeSIx rSh, rVar)]) curConds curLets letCots rBody (mulRawExpr c (conjRawExpr w))
         | otherwise ->
             let lvl = 1 + maximum [lvlBase, rVar, maxVarInExpr rBody]
                 fFn ix = rawExprToExpr (substIxVarExpr rVar ix rBody)
@@ -1194,11 +1463,612 @@ backpropExpr addAdj loops conds rootExpr cotRoot
             Just Refl -> (rawExprToExpr e : es, e : rs)
             Nothing -> (es, rs)
 
+-- | Substitute index variable @oldV@ with @replIx@ inside an 'IxExpr'.
+substIxVarInIxAD :: Int -> IxExpr k -> IxExpr m -> IxExpr m
+substIxVarInIxAD oldV replIx = go
+  where
+    go :: IxExpr p -> IxExpr p
+    go = \case
+      ix@(RIxVar v s)
+        | v == oldV ->
+            case eqSIx (ixExprShape replIx) s of
+              Just Refl -> replIx
+              Nothing -> ix
+        | otherwise -> ix
+      RIxPair a b -> RIxPair (go a) (go b)
+      RIxFst p -> case go p of
+        RIxPair a _ -> a
+        p' -> RIxFst p'
+      RIxSnd p -> case go p of
+        RIxPair _ b -> b
+        p' -> RIxSnd p'
+      RIxInL sb a -> RIxInL sb (go a)
+      RIxInR sa b -> RIxInR sa (go b)
+      RIxTag p a -> RIxTag p (go a)
+      RIxUntag a -> case go a of
+        RIxTag _ inner -> inner
+        a' -> RIxUntag a'
+      RIxApplyIso iso a -> RIxApplyIso iso (go a)
+      RIxApplyPrism pr a -> RIxApplyPrism pr (go a)
+      RIxFromOrd s e -> RIxFromOrd s (substIxVarExpr oldV replIx e)
+      other -> other
+
+substIxVarInAccumStmt :: Int -> IxExpr k -> AccumStmt i a -> AccumStmt i a
+substIxVarInAccumStmt oldV replIx = \case
+  AccumWrite ix e -> AccumWrite (substIxVarInIxAD oldV replIx ix) (substIxVarExpr oldV replIx e)
+  AccumParFor sh v body
+    | v == oldV -> AccumParFor sh v body
+    | otherwise -> AccumParFor sh v (map (substIxVarInAccumStmt oldV replIx) body)
+  AccumWhen c body ->
+    AccumWhen (substIxVarExpr oldV replIx c) (map (substIxVarInAccumStmt oldV replIx) body)
+
+maxVarInAccumStmts :: [AccumStmt i a] -> Int
+maxVarInAccumStmts = foldl' (\acc s -> max acc (go s)) 0
+  where
+    go = \case
+      AccumWrite ix e -> max (maxVarInIx ix) (maxVarInExpr e)
+      AccumParFor _ v body -> max v (maxVarInAccumStmts body)
+      AccumWhen c body -> max (maxVarInExpr c) (maxVarInAccumStmts body)
+
+-- | Merge two commutative-addition 'AccumStmt' lists, coalescing:
+--   1. Same-shape 'AccumParFor' loops into ONE shared parallel loop.
+--   2. Same-condition 'AccumWhen' guards into ONE guarded block.
+--   3. Same-target-index 'AccumWrite' statements into ONE summed write.
+mergeAccumStmts ::
+  forall i a.
+  (TensorScalar a, Floating a, Show a) =>
+  [AccumStmt i a] ->
+  [AccumStmt i a] ->
+  [AccumStmt i a]
+mergeAccumStmts xs ys = foldl' insertStmt [] (xs <> ys)
+  where
+    insertStmt :: [AccumStmt i a] -> AccumStmt i a -> [AccumStmt i a]
+    insertStmt acc stm = case stm of
+      AccumWrite ix valE ->
+        let key = rawExprDigest (mkOrd ix)
+            go [] = [stm]
+            go (AccumWrite ix0 val0 : rest)
+              | rawExprDigest (mkOrd ix0) == key =
+                  AccumWrite ix0 (addRawExpr val0 valE) : rest
+            go (s : rest) = s : go rest
+         in go acc
+      AccumParFor sh v body ->
+        let go [] = [stm]
+            go (AccumParFor sh0 v0 body0 : rest)
+              | Just Refl <- eqSIx sh0 sh =
+                  if v0 == v
+                    then AccumParFor sh0 v0 (mergeAccumStmts body0 body) : rest
+                    else
+                      let vFresh = 1 + maximum [v0, v, maxVarInAccumStmts body0, maxVarInAccumStmts body]
+                          b0' = map (substIxVarInAccumStmt v0 (RIxVar vFresh sh0)) body0
+                          b1' = map (substIxVarInAccumStmt v (RIxVar vFresh sh0)) body
+                       in AccumParFor sh0 vFresh (mergeAccumStmts b0' b1') : rest
+            go (s : rest) = s : go rest
+         in go acc
+      AccumWhen c body ->
+        let key = rawExprDigest c
+            go [] = [stm]
+            go (AccumWhen c0 body0 : rest)
+              | rawExprDigest c0 == key =
+                  AccumWhen c0 (mergeAccumStmts body0 body) : rest
+            go (s : rest) = s : go rest
+         in go acc
+
+-- | Extract a half-open integer ordinal interval @[lo, hi)@ guaranteed by a
+-- boolean guard condition @cond@ on index variable @v@ of shape @sh@.
+matchOrdInterval :: Int -> SIx j -> RawExpr Bool -> Maybe (Int64, Int64)
+matchOrdInterval v sh = go
+  where
+    mSz = fromIntegral <$> sixStaticSize sh :: Maybe Int64
+    isOrdV :: RawExpr c -> Bool
+    isOrdV (EOrd _ (RIxVar v' _)) = v == v'
+    isOrdV _ = False
+    go = \case
+      ECmp _ CEq a (ELit _ (k :: c))
+        | isOrdV a, Just Refl <- eqT @c @Int64 -> Just (k, k + 1)
+      ECmp _ CEq (ELit _ (k :: c)) a
+        | isOrdV a, Just Refl <- eqT @c @Int64 -> Just (k, k + 1)
+      ECmp _ CLt a (ELit _ (hi :: c))
+        | isOrdV a, Just Refl <- eqT @c @Int64 -> Just (0, hi)
+      ECmp _ CLe a (ELit _ (hi :: c))
+        | isOrdV a, Just Refl <- eqT @c @Int64 -> Just (0, hi + 1)
+      ECmp _ CGe a (ELit _ (lo :: c))
+        | isOrdV a, Just Refl <- eqT @c @Int64, Just n <- mSz -> Just (lo, n)
+      ECmp _ CGt a (ELit _ (lo :: c))
+        | isOrdV a, Just Refl <- eqT @c @Int64, Just n <- mSz -> Just (lo + 1, n)
+      EBinOp _ BAnd c1 c2 -> do
+        (l1, h1) <- go c1
+        (l2, h2) <- go c2
+        pure (max l1 l2, min h1 h2)
+      _ -> Nothing
+
+-- | Coalesce all cotangent contributions to a single parent node:
+--   1. Merge ALL additive 'NRunAccum' contributions into ONE 'NRunAccum'
+--      (coalescing sibling 'AccumParFor' loops and same-index 'AccumWrite's).
+--   2. Merge provably disjoint slice/point 'NFor' contributions into ONE 'NFor'
+--      with a nested @if/else if@ chain instead of an N-way sum tree.
+--   3. Sum the (few) remaining nodes with 'addRawNode'.
+mergeCotContribs ::
+  forall j a.
+  (TensorScalar a, Floating a, Show a) =>
+  SIx j ->
+  [RawNode j a] ->
+  RawNode j a
+mergeCotContribs sh [] = zeroRawNode sh
+mergeCotContribs _ [single] = single
+mergeCotContribs sh contribs =
+  let (accStmsList, nonAccs) = partitionAccums contribs
+      mergedAcc = case accStmsList of
+        [] -> []
+        (s0 : ss) ->
+          let allStms = foldl' mergeAccumStmts s0 ss
+           in [mkRunAccum (addMonoidSpec @a) sh (AccumProgram allStms)]
+      mergedFors = mergeDisjointFors nonAccs
+      allParts = mergedAcc <> mergedFors
+   in case allParts of
+        [] -> zeroRawNode sh
+        (p0 : ps) -> foldl' addRawNode p0 ps
+  where
+    partitionAccums [] = ([], [])
+    partitionAccums (n : rest) =
+      let (as, os) = partitionAccums rest
+       in case n of
+            NRunAccum _ cm _ (AccumProgram stms)
+              | msFastKind cm == MonoidFastAdd -> (stms : as, os)
+            _ -> (as, n : os)
+
+    mergeDisjointFors :: [RawNode j a] -> [RawNode j a]
+    mergeDisjointFors ns =
+      let maxV = foldl' (\acc n -> max acc (maxVarInNode n)) 0 ns
+          v0 = maxV + 1
+          step (mLadder, others) n = case n of
+            NFor _ _ v (EIf _ cond t f)
+              | isZeroRawExpr f,
+                Just iv@(lo, hi) <- matchOrdInterval v sh cond,
+                lo < hi ->
+                  let cond' = substIxVarExpr v (RIxVar v0 sh) cond
+                      t' = substIxVarExpr v (RIxVar v0 sh) t
+                   in case mLadder of
+                        Nothing -> (Just ([iv], mkIf cond' t' zeroRawExpr), others)
+                        Just (ivs, accE)
+                          | all (\(a, b) -> hi <= a || b <= lo) ivs ->
+                              (Just (iv : ivs, mkIf cond' t' accE), others)
+                          | otherwise -> (mLadder, n : others)
+            _ -> (mLadder, n : others)
+          (mFin, revOthers) = foldl' step (Nothing, []) ns
+       in case mFin of
+            Nothing -> reverse revOthers
+            Just (_, bodyE) -> mkFor sh v0 bodyE : reverse revOthers
+
+-- | Capture-safe bounded beta-inlining of scalar 'ELet' wrappers inside boolean
+-- guards and integer index expressions (exposes CSE'd @hasPrev@ / @o = ord i@
+-- bindings to 'simplifyIxUnderConds' and affine/circular index inversion!).
+-- Invariant: once a variable @vid@ is removed from an 'ELet' and placed in @env@,
+-- every occurrence in @body@ is guaranteed to be substituted (never cut off at
+-- @depth <= 0@).
+stripLetsExpr :: forall c. Int -> IM.IntMap SomeRawExpr -> RawExpr c -> RawExpr c
+stripLetsExpr depth env expr
+  | depth <= 0 && IM.null env = expr
+  | otherwise = case expr of
+      EScalarVar _ vid _ ->
+        case IM.lookup vid env of
+          Just (SomeRawExpr (e :: RawExpr d))
+            | Just Refl <- eqT @c @d -> e
+          _ -> expr
+      ELet _ vid (rhs :: RawExpr r) body ->
+        let rhs' = stripLetsExpr depth env rhs
+            (_, bodyFreeSc) = exprFreeVarsAD body
+            canInline =
+              depth > 0
+                && (isJust (eqT @r @Int64) || isJust (eqT @r @Bool))
+         in if not (IS.member vid bodyFreeSc)
+              then stripLetsExpr depth (IM.delete vid env) body
+              else
+                if canInline
+                  then stripLetsExpr (depth - 1) (IM.insert vid (SomeRawExpr rhs') env) body
+                  else mkLet vid rhs' (stripLetsExpr depth (IM.delete vid env) body)
+      EOrd _ ix -> mkOrd (stripLetsIx depth env ix)
+      EUnOp _ op x -> mkUnOp op (stripLetsExpr depth env x)
+      EBinOp _ op x y -> mkBinOp op (stripLetsExpr depth env x) (stripLetsExpr depth env y)
+      ECmp _ op x y -> mkCmp op (stripLetsExpr depth env x) (stripLetsExpr depth env y)
+      ESelect _ c t f ->
+        mkSelect
+          (stripLetsExpr depth env c)
+          (stripLetsExpr depth env t)
+          (stripLetsExpr depth env f)
+      EIf _ c t f ->
+        mkIf
+          (stripLetsExpr depth env c)
+          (stripLetsExpr depth env t)
+          (stripLetsExpr depth env f)
+      ECast _ x -> mkCast (stripLetsExpr depth env x)
+      ERealPart _ x -> mkRealPart (stripLetsExpr depth env x)
+      EImagPart _ x -> mkImagPart (stripLetsExpr depth env x)
+      EMkComplex _ re im -> mkMkComplex (stripLetsExpr depth env re) (stripLetsExpr depth env im)
+      EIndex _ n ix -> mkIndex n (stripLetsIx depth env ix)
+      EReduce _ mon s v body -> mkReduce mon s v (stripLetsExpr depth env body)
+      EScalarPrim _ spec args -> mkScalarPrim spec (goH args)
+      EAnnotate _ attrs x -> mkAnnotateExpr attrs (stripLetsExpr depth env x)
+      EReadMTab _ tid s ix -> mkReadMTab tid s (stripLetsIx depth env ix)
+      EGuardedAffine _ aff ix dv body ->
+        mkGuardedAffine aff (stripLetsIx depth env ix) dv (stripLetsExpr depth env body)
+      other -> other
+  where
+    isJust (Just _) = True
+    isJust Nothing = False
+    goH :: HExprArgs ts -> HExprArgs ts
+    goH HANil = HANil
+    goH (HACons e rest) = HACons (stripLetsExpr depth env e) (goH rest)
+
+stripLetsIx :: Int -> IM.IntMap SomeRawExpr -> IxExpr k -> IxExpr k
+stripLetsIx depth env ix
+  | depth <= 0 && IM.null env = ix
+  | otherwise = case ix of
+      RIxPair a b -> RIxPair (stripLetsIx depth env a) (stripLetsIx depth env b)
+      RIxFst p -> case stripLetsIx depth env p of
+        RIxPair a _ -> a
+        p' -> RIxFst p'
+      RIxSnd p -> case stripLetsIx depth env p of
+        RIxPair _ b -> b
+        p' -> RIxSnd p'
+      RIxInL sb a -> RIxInL sb (stripLetsIx depth env a)
+      RIxInR sa b -> RIxInR sa (stripLetsIx depth env b)
+      RIxTag p a -> RIxTag p (stripLetsIx depth env a)
+      RIxUntag a -> case stripLetsIx depth env a of
+        RIxTag _ inner -> inner
+        a' -> RIxUntag a'
+      RIxApplyIso iso a -> RIxApplyIso iso (stripLetsIx depth env a)
+      RIxApplyPrism pr a -> RIxApplyPrism pr (stripLetsIx depth env a)
+      RIxFromOrd s e -> RIxFromOrd s (stripLetsExpr depth env e)
+      other -> other
+
+-- | Algebraic simplification of ordinal projections over 'RIxPair' / 'RIxFromOrd'
+-- (e.g., @ord (a, b) % |b| -> ord b@, @ord (a, b) / |b| -> ord a@,
+-- @fromOrd s (ord ix) -> ix@ on matching shape).
+simplifyIxOrdPairs :: IxExpr k -> IxExpr k
+simplifyIxOrdPairs = goIx
+  where
+    goIx :: IxExpr m -> IxExpr m
+    goIx = \case
+      RIxPair a b -> RIxPair (goIx a) (goIx b)
+      RIxFst p -> case goIx p of
+        RIxPair a _ -> a
+        p' -> RIxFst p'
+      RIxSnd p -> case goIx p of
+        RIxPair _ b -> b
+        p' -> RIxSnd p'
+      RIxInL sb a -> RIxInL sb (goIx a)
+      RIxInR sa b -> RIxInR sa (goIx b)
+      RIxTag p a -> RIxTag p (goIx a)
+      RIxUntag a -> case goIx a of
+        RIxTag _ inner -> inner
+        a' -> RIxUntag a'
+      RIxApplyIso iso a -> RIxApplyIso iso (goIx a)
+      RIxApplyPrism pr a -> RIxApplyPrism pr (goIx a)
+      RIxFromOrd s e -> case goE e of
+        EOrd _ innerIx
+          | Just Refl <- eqSIx s (ixExprShape innerIx) -> innerIx
+        e' -> RIxFromOrd s e'
+      other -> other
+
+    goE :: RawExpr c -> RawExpr c
+    goE = \case
+      EOrd _ ix -> case goIx ix of
+        RIxFromOrd _ inner -> inner
+        ix' -> mkOrd ix'
+      EBinOp _ BRem x y ->
+        case (goE x, goE y) of
+          (EOrd _ (RIxPair _ b), ELit _ k)
+            | Just nB <- sixStaticSize (ixExprShape b),
+              fromIntegral nB == k ->
+                mkOrd b
+          (x', y') -> mkBinOp BRem x' y'
+      EBinOp _ BQuot x y ->
+        case (goE x, goE y) of
+          (EOrd _ (RIxPair a b), ELit _ k)
+            | Just nB <- sixStaticSize (ixExprShape b),
+              fromIntegral nB == k ->
+                mkOrd a
+          (x', y') -> mkBinOp BQuot x' y'
+      EBinOp _ op x y -> mkBinOp op (goE x) (goE y)
+      EUnOp _ op x -> mkUnOp op (goE x)
+      ECmp _ op x y -> mkCmp op (goE x) (goE y)
+      ESelect _ c t f -> mkSelect (goE c) (goE t) (goE f)
+      EIf _ c t f -> mkIf (goE c) (goE t) (goE f)
+      other -> other
+
+-- | Collect all free index variable IDs occurring inside an 'IxExpr'.
+ixExprFreeVars :: IxExpr k -> IS.IntSet
+ixExprFreeVars = \case
+  RIxVar v _ -> IS.singleton v
+  RIxConst {} -> IS.empty
+  RIxPair a b -> IS.union (ixExprFreeVars a) (ixExprFreeVars b)
+  RIxFst p -> ixExprFreeVars p
+  RIxSnd p -> ixExprFreeVars p
+  RIxInL _ a -> ixExprFreeVars a
+  RIxInR _ b -> ixExprFreeVars b
+  RIxTag _ a -> ixExprFreeVars a
+  RIxUntag a -> ixExprFreeVars a
+  RIxApplyIso _ a -> ixExprFreeVars a
+  RIxApplyPrism _ a -> ixExprFreeVars a
+  RIxFromOrd _ e -> fst (exprFreeVarsAD e)
+
+-- | Memoized check whether a 'RawExpr' contains any nested 'EReduce' or
+-- 'ERunSTScalar' (used to avoid duplicating heavy inner reductions when
+-- inverting projection/broadcast adjoints into 'NFor' + 'EReduce').
+exprHasReduceAD :: RawExpr a -> Bool
+exprHasReduceAD root = fst (runState (goE root) Map.empty)
+  where
+    goE :: RawExpr b -> State (Map.Map Digest Bool) Bool
+    goE e = do
+      let d = rawExprDigest e
+      mHit <- gets (Map.lookup d)
+      case mHit of
+        Just b -> pure b
+        Nothing -> do
+          b <- case e of
+            EReduce {} -> pure True
+            ERunSTScalar {} -> pure True
+            EUnOp _ _ x -> goE x
+            EBinOp _ _ x y -> (||) <$> goE x <*> goE y
+            ECmp _ _ x y -> (||) <$> goE x <*> goE y
+            ESelect _ c t f -> do
+              bc <- goE c
+              if bc then pure True else (||) <$> goE t <*> goE f
+            EIf _ c t f -> do
+              bc <- goE c
+              if bc then pure True else (||) <$> goE t <*> goE f
+            ELet _ _ rhs body -> (||) <$> goE rhs <*> goE body
+            ECast _ x -> goE x
+            ERealPart _ x -> goE x
+            EImagPart _ x -> goE x
+            EMkComplex _ r i -> (||) <$> goE r <*> goE i
+            EAnnotate _ _ x -> goE x
+            EGuardedAffine _ _ _ _ body -> goE body
+            EScalarPrim _ _ args -> goH args
+            _ -> pure False
+          modify' (Map.insert d b)
+          pure b
+
+    goH :: HExprArgs ts -> State (Map.Map Digest Bool) Bool
+    goH HANil = pure False
+    goH (HACons e rest) = do
+      b <- goE e
+      if b then pure True else goH rest
+
+-- | Simplify 'ESelect'/'EIf' expressions inside 'RIxFromOrd' using enclosing
+-- guard conditions @conds@ (e.g., unwrapping @shiftRightTab@'s or
+-- @batchedAffineScan@'s @select (o >= d) (o - d) 0@ under @o >= d@ to plain
+-- @o - d@!). Strips CSE'd scalar 'ELet' wrappers first so digests match!
+simplifyIxUnderConds :: [RawExpr Bool] -> IxExpr k -> IxExpr k
+simplifyIxUnderConds conds ix0 =
+  let ixStripped = simplifyIxOrdPairs (stripLetsIx 16 IM.empty ix0)
+      condsStripped = map (stripLetsExpr 16 IM.empty) conds
+      trueDigs = Set.fromList (map rawExprDigest condsStripped)
+      falseDigs =
+        Set.fromList $
+          [rawExprDigest c | EUnOp _ UNot c <- condsStripped]
+            <> [rawExprDigest c | ESelect _ c (ELit _ False) (ELit _ True) <- condsStripped]
+      goIx :: IxExpr m -> IxExpr m
+      goIx = \case
+        RIxPair a b -> RIxPair (goIx a) (goIx b)
+        RIxFst p -> RIxFst (goIx p)
+        RIxSnd p -> RIxSnd (goIx p)
+        RIxInL sb a -> RIxInL sb (goIx a)
+        RIxInR sa b -> RIxInR sa (goIx b)
+        RIxTag p a -> RIxTag p (goIx a)
+        RIxUntag a -> RIxUntag (goIx a)
+        RIxApplyIso iso a -> RIxApplyIso iso (goIx a)
+        RIxApplyPrism pr a -> RIxApplyPrism pr (goIx a)
+        RIxFromOrd s e -> RIxFromOrd s (goE e)
+        other -> other
+      goE :: RawExpr c -> RawExpr c
+      goE = \case
+        ESelect _ c t f
+          | Set.member (rawExprDigest c) trueDigs -> goE t
+          | Set.member (rawExprDigest c) falseDigs -> goE f
+          | otherwise -> mkSelect (goE c) (goE t) (goE f)
+        EIf _ c t f
+          | Set.member (rawExprDigest c) trueDigs -> goE t
+          | Set.member (rawExprDigest c) falseDigs -> goE f
+          | otherwise -> mkIf (goE c) (goE t) (goE f)
+        EBinOp _ op x y -> mkBinOp op (goE x) (goE y)
+        EUnOp _ op x -> mkUnOp op (goE x)
+        other -> other
+   in if null conds then ixStripped else simplifyIxOrdPairs (goIx ixStripped)
+
+-- | Match a 1D integer ordinal expression @ordE@ as an affine shift
+-- @targetOrd + delta@ (for constant @delta :: Int64@).
+extractAffineShift :: Digest -> RawExpr Int64 -> Maybe Int64
+extractAffineShift srcDig = go
+  where
+    go e
+      | rawExprDigest e == srcDig = Just 0
+      | otherwise = case e of
+          EBinOp _ BAdd x (ELit _ k) -> (+ k) <$> go x
+          EBinOp _ BAdd (ELit _ k) y -> (+ k) <$> go y
+          EBinOp _ BSub x (ELit _ k) -> subtract k <$> go x
+          _ -> Nothing
+
+-- | Match a reversed ordinal expression @k - targetOrd@ (e.g. @reverseTab@).
+extractNegAffine :: Digest -> RawExpr Int64 -> Maybe Int64
+extractNegAffine srcDig = \case
+  EBinOp _ BSub (ELit _ k) x -> (\d -> k - d) <$> extractAffineShift srcDig x
+  _ -> Nothing
+
+-- | Invert a 1D index expression @dstIx@ driven by source index @srcExpr@
+-- (of shape @srcSh@) targeting @dstSh@. Returns @Just (dstIx -> (guard, srcIx))@
+-- when the map is provably injective (identity, affine shift, slice offset,
+-- circular shift, or reversal).
+invert1DIx ::
+  SIx src ->
+  IxExpr src ->
+  SIx dst ->
+  IxExpr dst ->
+  Maybe (IxExpr dst -> (RawExpr Bool, IxExpr src))
+invert1DIx srcSh srcExpr dstSh dstIx =
+  let srcOrdDig = rawExprDigest (mkOrd srcExpr)
+      mSrcN = fromIntegral <$> sixStaticSize srcSh :: Maybe Int64
+      mDstN = fromIntegral <$> sixStaticSize dstSh :: Maybe Int64
+   in case dstIx of
+        -- Direct identity on matching shape
+        _
+          | rawExprDigest (mkOrd dstIx) == srcOrdDig,
+            Just Refl <- eqSIx srcSh dstSh ->
+              Just (\dIx -> (mkLit True, dIx))
+        RIxFromOrd _ ordE
+          -- 1. Affine shift: dst = src + delta  =>  src = dst - delta
+          | Just delta <- extractAffineShift srcOrdDig ordE ->
+              Just $ \dIx ->
+                let dOrd = mkOrd dIx
+                    sOrd =
+                      if delta == 0
+                        then dOrd
+                        else
+                          if delta > 0
+                            then mkBinOp BSub dOrd (mkLit delta)
+                            else mkBinOp BAdd dOrd (mkLit (negate delta))
+                    guardE = case (mSrcN, mDstN) of
+                      (Just nS, Just nD) ->
+                        let lo = max 0 delta
+                            hi = min nD (nS + delta)
+                         in if lo >= hi
+                              then mkLit False
+                              else case (lo == 0, hi == nD) of
+                                (True, True) -> mkLit True
+                                (True, False) -> mkCmp CLt dOrd (mkLit hi)
+                                (False, True) -> mkCmp CGe dOrd (mkLit lo)
+                                (False, False) ->
+                                  mkBinOp BAnd (mkCmp CGe dOrd (mkLit lo)) (mkCmp CLt dOrd (mkLit hi))
+                      _ ->
+                        let gLo = if delta > 0 then mkCmp CGe dOrd (mkLit delta) else mkLit True
+                            gHi = mkCmp CLt sOrd (mkShapeSize srcSh)
+                         in if delta > 0 then mkBinOp BAnd gLo gHi else gHi
+                 in (guardE, RIxFromOrd srcSh sOrd)
+          -- 2. Circular shift: dst = (src + c) % N  (when |src| == |dst| == N)
+          | EBinOp _ BRem inner (ELit _ modN) <- ordE,
+            Just nS <- mSrcN,
+            Just nD <- mDstN,
+            nS == nD,
+            modN == nD,
+            nD > 0,
+            Just shiftRaw <- extractAffineShift srcOrdDig inner ->
+              let shift = ((shiftRaw `mod` nD) + nD) `mod` nD
+                  invShift = (nD - shift) `mod` nD
+               in Just $ \dIx ->
+                    let dOrd = mkOrd dIx
+                        sOrd =
+                          if invShift == 0
+                            then dOrd
+                            else mkBinOp BRem (mkBinOp BAdd dOrd (mkLit invShift)) (mkLit nD)
+                     in (mkLit True, RIxFromOrd srcSh sOrd)
+          -- 3. Reversal: dst = (N - 1) - src  (reverseTab, when |src| == |dst| == N)
+          | Just k <- extractNegAffine srcOrdDig ordE,
+            Just nS <- mSrcN,
+            Just nD <- mDstN,
+            nS == nD,
+            k == nD - 1 ->
+              Just $ \dIx ->
+                let sOrd = mkBinOp BSub (mkLit k) (mkOrd dIx)
+                 in (mkLit True, RIxFromOrd srcSh sOrd)
+        _ -> Nothing
+
+-- | General single-loop injective index inverter (handles 1D affine/circular/
+-- reversal, 2D separable/swapped product maps, 'RIxInL'/'RIxInR' sum slices,
+-- fixed-axis 'RIxPair' slices, and 'RIxTag'/'RIxApplyIso' wrappers).
+invertSingleLoopIx ::
+  forall src dst.
+  SIx src ->
+  Int ->
+  SIx dst ->
+  IxExpr dst ->
+  Maybe (IxExpr dst -> (RawExpr Bool, IxExpr src))
+invertSingleLoopIx srcSh v = go
+  where
+    vIx = RIxVar v srcSh
+    andBool (ELit _ True) b = b
+    andBool a (ELit _ True) = a
+    andBool a b = mkBinOp BAnd a b
+
+    constOrdOf :: IxExpr k -> Maybe Int64
+    constOrdOf (RIxConst k _) = Just (fromIntegral k)
+    constOrdOf (RIxFromOrd _ (ELit _ k)) = Just k
+    constOrdOf _ = Nothing
+
+    go :: SIx d -> IxExpr d -> Maybe (IxExpr d -> (RawExpr Bool, IxExpr src))
+    go dSh dIx
+      | Just inv <- invert1DIx srcSh vIx dSh dIx = Just inv
+      | otherwise = case (dSh, dIx) of
+          (SIxTagged _ innerSh, RIxTag _ innerIx) -> do
+            inv <- go innerSh innerIx
+            Just (\pIx -> inv (RIxUntag pIx))
+          (_, RIxApplyIso iso innerIx) -> do
+            inv <- go (morphSrc (MorphIso iso)) innerIx
+            Just (\pIx -> inv (RIxApplyIso (invIso iso) pIx))
+          (_, RIxApplyPrism pr innerIx) -> do
+            inv <- go (prismSrc pr) innerIx
+            Just $ \pIx ->
+              let (okP, midIx) = invertPrismIx pr pIx
+                  (okI, sIx) = inv midIx
+               in (andBool okP okI, sIx)
+          (SIxSum shL _, RIxInL _ innerIx) -> do
+            inv <- go shL innerIx
+            let nL = mkShapeSize shL
+            Just $ \pIx ->
+              let pOrd = mkOrd pIx
+                  (ok, sIx) = inv (RIxFromOrd shL pOrd)
+               in (andBool (mkCmp CLt pOrd nL) ok, sIx)
+          (SIxSum shL shR, RIxInR _ innerIx) -> do
+            inv <- go shR innerIx
+            let nL = mkShapeSize shL
+            Just $ \pIx ->
+              let pOrd = mkOrd pIx
+                  (ok, sIx) = inv (RIxFromOrd shR (mkBinOp BSub pOrd nL))
+               in (andBool (mkCmp CGe pOrd nL) ok, sIx)
+          (SIxProd sh1 sh2, RIxPair ix1 ix2) ->
+            -- Case A: fixed first axis (k, f(v))
+            case constOrdOf ix1 of
+              Just k -> do
+                inv2 <- go sh2 ix2
+                Just $ \pIx ->
+                  let (ok2, sIx) = inv2 (RIxSnd pIx)
+                   in (andBool (mkCmp CEq (mkOrd (RIxFst pIx)) (mkLit k)) ok2, sIx)
+              Nothing ->
+                -- Case B: fixed second axis (f(v), k)
+                case constOrdOf ix2 of
+                  Just k -> do
+                    inv1 <- go sh1 ix1
+                    Just $ \pIx ->
+                      let (ok1, sIx) = inv1 (RIxFst pIx)
+                       in (andBool (mkCmp CEq (mkOrd (RIxSnd pIx)) (mkLit k)) ok1, sIx)
+                  Nothing ->
+                    -- Case C: 2D separable product map on srcSh = SIxProd s1 s2
+                    case srcSh of
+                      SIxProd s1 s2 ->
+                        case (invert1DIx s1 (RIxFst vIx) sh1 ix1, invert1DIx s2 (RIxSnd vIx) sh2 ix2) of
+                          (Just inv1, Just inv2) ->
+                            Just $ \pIx ->
+                              let (ok1, aIx) = inv1 (RIxFst pIx)
+                                  (ok2, bIx) = inv2 (RIxSnd pIx)
+                               in (andBool ok1 ok2, RIxPair aIx bIx)
+                          _ ->
+                            case (invert1DIx s2 (RIxSnd vIx) sh1 ix1, invert1DIx s1 (RIxFst vIx) sh2 ix2) of
+                              (Just inv1, Just inv2) ->
+                                Just $ \pIx ->
+                                  let (ok1, bIx) = inv1 (RIxFst pIx)
+                                      (ok2, aIx) = inv2 (RIxSnd pIx)
+                                   in (andBool ok1 ok2, RIxPair aIx bIx)
+                              _ -> Nothing
+                      _ -> Nothing
+          _ -> Nothing
+
 -- | Materialize a scalar cotangent contribution @c@ at target index @dstIx@
 -- inside enclosing parallel loops @loops@ and conditions @conds@ as a
 -- 'RawNode' of shape @targetSh@.
--- Uses zero-atomic direct 'NFor' / 'invIso' when bijective, and Dex-style
--- parallel 'NRunAccum' ('AccumM') in the general case!
+-- Uses zero-atomic direct 'NFor' / 'invIso' when injective (including affine
+-- shifts, circular shifts, reversals, slices, 2D separable shifts, unit targets,
+-- and scalar point writes), and Dex-style parallel 'NRunAccum' ('AccumM') in
+-- the general case!
 emitIndexedCot ::
   forall j a.
   (TensorScalar a, Floating a, Show a) =>
@@ -1209,9 +2079,26 @@ emitIndexedCot ::
   RawExpr a ->
   RawNode j a
 emitIndexedCot loops conds targetSh dstIx valE =
-  let guardedVal =
+  let dstIx0 = simplifyIxUnderConds conds dstIx
+      guardedVal =
         foldl' (\acc cond -> mkIf cond acc zeroRawExpr) valE conds
-   in case (loops, dstIx) of
+   in case (loops, dstIx0) of
+        -- Fast path 0: 1-element target -> pure scalar/reduction NFor (zero atomics!)
+        _
+          | Just 1 <- sixStaticSize targetSh ->
+              withAddComm @a (zeroRawNode targetSh) $
+                let valRed =
+                      foldr
+                        (\(SomeSIx lSh, lVar) acc -> mkReduce (addMonoidSpec @a) lSh lVar acc)
+                        guardedVal
+                        loops
+                    pVar = 1 + maximum (0 : map snd loops <> [maxVarInExpr valRed])
+                 in mkFor targetSh pVar valRed
+        -- Fast path 0B: 0 enclosing loops (scalar point write -> zero-atomic NFor!)
+        ([], _) ->
+          let pVar = 1 + maximum [0, maxVarInExpr guardedVal, maxVarInIx dstIx0]
+              pIx = RIxVar pVar targetSh
+           in mkFor targetSh pVar (mkIf (mkCmp CEq (mkOrd pIx) (mkOrd dstIx0)) guardedVal zeroRawExpr)
         -- Fast path 1: single loop variable matches target index directly (zero atomics!)
         ([(SomeSIx sh, v)], RIxVar v' _)
           | v == v', Just Refl <- eqSIx sh targetSh ->
@@ -1228,34 +2115,70 @@ emitIndexedCot loops conds targetSh dstIx valE =
                   pIx = RIxVar pVar targetSh
                   body' = substIxVarExpr v (RIxPair (RIxSnd pIx) (RIxFst pIx)) guardedVal
                in mkFor targetSh pVar body'
-        -- Fast path 1B: 2-nested loops match IxProd target index directly (zero atomics!)
-        ([(SomeSIx sh2, v2), (SomeSIx sh1, v1)], RIxPair (RIxVar v1' _) (RIxVar v2' _))
-          | v1 == v1',
-            v2 == v2',
-            Just Refl <- eqSIx (SIxProd sh1 sh2) targetSh ->
-              let pVar = 1 + maximum [maxVarInExpr guardedVal, v1, v2]
+        -- Fast path 1B: 2-nested loops match IxProd target index directly or separably (zero atomics!)
+        ([(SomeSIx sh2, v2), (SomeSIx sh1, v1)], RIxPair ixA ixB)
+          | SIxProd tA tB <- targetSh,
+            Just invA <- invert1DIx sh1 (RIxVar v1 sh1) tA ixA,
+            Just invB <- invert1DIx sh2 (RIxVar v2 sh2) tB ixB ->
+              let pVar = 1 + maximum [maxVarInExpr guardedVal, v1, v2, maxVarInIx dstIx0]
                   pIx = RIxVar pVar targetSh
-                  body' = substIxVarExpr v2 (RIxSnd pIx) (substIxVarExpr v1 (RIxFst pIx) guardedVal)
+                  (okA, sA) = invA (RIxFst pIx)
+                  (okB, sB) = invB (RIxSnd pIx)
+                  bodySub = substIxVarExpr v2 sB (substIxVarExpr v1 sA guardedVal)
+                  body' = case (okA, okB) of
+                    (ELit _ True, ELit _ True) -> bodySub
+                    (ELit _ True, _) -> mkIf okB bodySub zeroRawExpr
+                    (_, ELit _ True) -> mkIf okA bodySub zeroRawExpr
+                    _ -> mkIf (mkBinOp BAnd okA okB) bodySub zeroRawExpr
                in mkFor targetSh pVar body'
-        ([(SomeSIx sh2, v2), (SomeSIx sh1, v1)], RIxPair (RIxVar v2' _) (RIxVar v1' _))
-          | v1 == v1',
-            v2 == v2',
-            Just Refl <- eqSIx (SIxProd sh2 sh1) targetSh ->
-              let pVar = 1 + maximum [maxVarInExpr guardedVal, v1, v2]
+        ([(SomeSIx sh2, v2), (SomeSIx sh1, v1)], RIxPair ixA ixB)
+          | SIxProd tA tB <- targetSh,
+            Just invA <- invert1DIx sh2 (RIxVar v2 sh2) tA ixA,
+            Just invB <- invert1DIx sh1 (RIxVar v1 sh1) tB ixB ->
+              let pVar = 1 + maximum [maxVarInExpr guardedVal, v1, v2, maxVarInIx dstIx0]
                   pIx = RIxVar pVar targetSh
-                  body' = substIxVarExpr v1 (RIxSnd pIx) (substIxVarExpr v2 (RIxFst pIx) guardedVal)
+                  (okA, sB) = invA (RIxFst pIx)
+                  (okB, sA) = invB (RIxSnd pIx)
+                  bodySub = substIxVarExpr v1 sA (substIxVarExpr v2 sB guardedVal)
+                  body' = case (okA, okB) of
+                    (ELit _ True, ELit _ True) -> bodySub
+                    (ELit _ True, _) -> mkIf okB bodySub zeroRawExpr
+                    (_, ELit _ True) -> mkIf okA bodySub zeroRawExpr
+                    _ -> mkIf (mkBinOp BAnd okA okB) bodySub zeroRawExpr
                in mkFor targetSh pVar body'
         -- Fast path 2: single loop variable mapped through an IxIso (zero atomics!)
         ([(SomeSIx sh, v)], RIxApplyIso iso (RIxVar v' _))
           | v == v', Just Refl <- eqSIx sh (morphSrc (MorphIso iso)) ->
               mkReindex (MorphIso (invIso iso)) (mkFor sh v guardedVal)
+        -- Fast path 1C: general injective single-loop inversion (affine shifts,
+        -- circular shifts, reversals, disjoint slices, sum injections, 2D separable maps!)
+        ([(SomeSIx sh, v)], _)
+          | Just inv <- invertSingleLoopIx sh v targetSh dstIx0 ->
+              let pVar = 1 + maximum [maxVarInExpr guardedVal, v, maxVarInIx dstIx0]
+                  pIx = RIxVar pVar targetSh
+                  (okE, srcIx) = inv pIx
+                  bodySub = substIxVarExpr v srcIx guardedVal
+                  body' = case okE of
+                    ELit _ True -> bodySub
+                    _ -> mkIf okE bodySub zeroRawExpr
+               in mkFor targetSh pVar body'
+        -- Fast path 1D: single-loop IxProd projection / broadcast adjoint
+        -- (e.g., dstIx depends only on fst or snd of (s1, s2) -> zero-atomic
+        -- NFor + EReduce over the projected-out axis, or zero-EReduce when |other|==1!)
+        ([(SomeSIx (SIxProd s1 s2), v)], _)
+          | Just node <- tryProjectProdSingle s1 s2 v dstIx0 guardedVal -> node
+        -- Fast path 1E: multi-loop projection / EReduce adjoint
+        -- (e.g., outer loop + inner EReduce where dstIx depends on only ONE loop
+        -- variable -> zero-atomic NFor + EReduce over the other loop(s)!)
+        (_ : _ : _, _)
+          | Just node <- tryProjectMultiLoops loops dstIx0 guardedVal -> node
         -- General case: Dex-style parallel commutative-monoid AccumM!
         _ ->
           withAddComm @a (zeroRawNode targetSh) $
             let baseStmt =
                   foldr
                     (\cond inner -> [AccumWhen cond inner])
-                    [AccumWrite dstIx valE]
+                    [AccumWrite dstIx0 valE]
                     conds
                 wrapped =
                   foldr
@@ -1263,6 +2186,103 @@ emitIndexedCot loops conds targetSh dstIx valE =
                     baseStmt
                     loops
              in mkRunAccum (addMonoidSpec @a) targetSh (AccumProgram wrapped)
+  where
+    tryProjectProdSingle ::
+      SIx s1 ->
+      SIx s2 ->
+      Int ->
+      IxExpr j ->
+      RawExpr a ->
+      Maybe (RawNode j a)
+    tryProjectProdSingle s1 s2 v dIx gVal =
+      let vBase = 1 + maximum [v, maxVarInExpr gVal, maxVarInIx dIx]
+          v1 = vBase
+          v2 = vBase + 1
+          pVar = vBase + 2
+          pIx = RIxVar pVar targetSh
+          splitIx = simplifyIxOrdPairs (substIxVarInIxAD v (RIxPair (RIxVar v1 s1) (RIxVar v2 s2)) dIx)
+          fvs = ixExprFreeVars splitIx
+          wrapGuard ok body = case ok of
+            ELit _ True -> body
+            _ -> mkIf ok body zeroRawExpr
+       in if not (IS.member v1 fvs)
+            then case invertSingleLoopIx s2 v2 targetSh splitIx of
+              Just inv2 ->
+                let (ok2, s2Ix) = inv2 pIx
+                 in case sixStaticSize s1 of
+                      Just 1 ->
+                        let bSub = substIxVarExpr v (RIxPair (RIxConst 0 s1) s2Ix) gVal
+                         in Just (mkFor targetSh pVar (wrapGuard ok2 bSub))
+                      Just n1
+                        | n1 <= 256, not (exprHasReduceAD gVal) ->
+                            withAddComm @a Nothing $
+                              let bSub = substIxVarExpr v (RIxPair (RIxVar v1 s1) s2Ix) gVal
+                                  redE = mkReduce (addMonoidSpec @a) s1 v1 bSub
+                               in Just (mkFor targetSh pVar (wrapGuard ok2 redE))
+                      _ -> Nothing
+              Nothing -> Nothing
+            else
+              if not (IS.member v2 fvs)
+                then case invertSingleLoopIx s1 v1 targetSh splitIx of
+                  Just inv1 ->
+                    let (ok1, s1Ix) = inv1 pIx
+                     in case sixStaticSize s2 of
+                          Just 1 ->
+                            let bSub = substIxVarExpr v (RIxPair s1Ix (RIxConst 0 s2)) gVal
+                             in Just (mkFor targetSh pVar (wrapGuard ok1 bSub))
+                          Just n2
+                            | n2 <= 256, not (exprHasReduceAD gVal) ->
+                                withAddComm @a Nothing $
+                                  let bSub = substIxVarExpr v (RIxPair s1Ix (RIxVar v2 s2)) gVal
+                                      redE = mkReduce (addMonoidSpec @a) s2 v2 bSub
+                                   in Just (mkFor targetSh pVar (wrapGuard ok1 redE))
+                          _ -> Nothing
+                  Nothing -> Nothing
+                else Nothing
+
+    tryProjectMultiLoops ::
+      [(SomeSIx, Int)] ->
+      IxExpr j ->
+      RawExpr a ->
+      Maybe (RawNode j a)
+    tryProjectMultiLoops ls dIx gVal =
+      let dstVars = ixExprFreeVars dIx
+          (usedLs, unusedLs) = partition (\(_, lv) -> IS.member lv dstVars) ls
+       in case usedLs of
+            [(SomeSIx dSh, dVar)]
+              | Just inv <- invertSingleLoopIx dSh dVar targetSh dIx ->
+                  let pVar = 1 + maximum (0 : map snd ls <> [maxVarInExpr gVal, maxVarInIx dIx])
+                      pIx = RIxVar pVar targetSh
+                      (okE, srcIx) = inv pIx
+                      wrapGuard ok body = case ok of
+                        ELit _ True -> body
+                        _ -> mkIf ok body zeroRawExpr
+                      mOtherSz = product <$> mapM (\(SomeSIx s, _) -> sixStaticSize s) unusedLs
+                   in case mOtherSz of
+                        Just 1 ->
+                          let bSub0 = substIxVarExpr dVar srcIx gVal
+                              bSub =
+                                foldl'
+                                  (\acc (SomeSIx uSh, uVar) -> substIxVarExpr uVar (RIxConst 0 uSh) acc)
+                                  bSub0
+                                  unusedLs
+                           in Just (mkFor targetSh pVar (wrapGuard okE bSub))
+                        Just otherSz
+                          | otherSz <= 256, not (exprHasReduceAD gVal) ->
+                              withAddComm @a Nothing $
+                                let bSub = substIxVarExpr dVar srcIx gVal
+                                    redE =
+                                      foldr
+                                        ( \(SomeSIx uSh, uVar) acc ->
+                                            case sixStaticSize uSh of
+                                              Just 1 -> substIxVarExpr uVar (RIxConst 0 uSh) acc
+                                              _ -> mkReduce (addMonoidSpec @a) uSh uVar acc
+                                        )
+                                        bSub
+                                        unusedLs
+                                 in Just (mkFor targetSh pVar (wrapGuard okE redE))
+                        _ -> Nothing
+            _ -> Nothing
 
 --------------------------------------------------------------------------------
 -- 2C. `NRunAccum` (`AccumM`) Pullback — Dex `for` / `accum` Duality
@@ -1367,7 +2387,8 @@ backpropScan cfg mStride addAdj sh initE xs cVar xVar stepE primalYs cot =
     backpropExpr addAdj [] [] initE barInitExpr
 
 -- | Compute exact symbolic partial derivatives @(dE/dv1, dE/dv2)@ of a scalar
--- 'RawExpr' with respect to two 'EScalarVar' IDs (pure reverse-mode over AST).
+-- 'RawExpr' with respect to two 'EScalarVar' IDs (pure reverse-mode over AST,
+-- preserving 'ELet' sharing via local cotangent accumulators).
 scalarPartials2 ::
   forall a.
   (TensorScalar a, Floating a, Ord a, Show a) =>
@@ -1379,39 +2400,50 @@ scalarPartials2 v1 v2 expr =
   runST $ do
     r1 <- newSTRef (zeroRawExpr :: RawExpr a)
     r2 <- newSTRef (zeroRawExpr :: RawExpr a)
-    let go e c
+    let wrapLets :: [(Int, RawExpr a)] -> RawExpr a -> RawExpr a
+        wrapLets ls body = foldr (\(vid, rhs) acc -> mkLet vid rhs acc) body ls
+        go curLets letCots e c
           | isZeroRawExpr c = pure ()
           | otherwise = case e of
               EScalarVar _ vid _
-                | vid == v1 -> modifySTRef' r1 (`addRawExpr` c)
-                | vid == v2 -> modifySTRef' r2 (`addRawExpr` c)
+                | vid == v1 -> modifySTRef' r1 (`addRawExpr` wrapLets curLets c)
+                | vid == v2 -> modifySTRef' r2 (`addRawExpr` wrapLets curLets c)
+                | Just cotRef <- IM.lookup vid letCots ->
+                    let innerLets = case dropWhile ((/= vid) . fst) curLets of
+                          (_ : rest) -> rest
+                          [] -> []
+                     in modifySTRef' cotRef (`addRawExpr` wrapLets innerLets c)
                 | otherwise -> pure ()
               EUnOp _ op x ->
                 let fp = unExpr (unOpDeriv1 op (rawExprToExpr x)) (1 + maxVarInExpr x)
-                 in go x (mulRawExpr c fp)
+                 in go curLets letCots x (mulRawExpr c fp)
               EBinOp _ op x y -> case op of
-                BAdd -> go x c >> go y c
-                BSub -> go x c >> go y (subRawExpr zeroRawExpr c)
-                BMul -> go x (mulRawExpr c y) >> go y (mulRawExpr c x)
+                BAdd -> go curLets letCots x c >> go curLets letCots y c
+                BSub -> go curLets letCots x c >> go curLets letCots y (subRawExpr zeroRawExpr c)
+                BMul -> go curLets letCots x (mulRawExpr c y) >> go curLets letCots y (mulRawExpr c x)
                 _ ->
                   let l = 1 + max (maxVarInExpr x) (maxVarInExpr y)
                       (fxE, fyE) = binOpDeriv1 op (rawExprToExpr x) (rawExprToExpr y)
-                   in go x (mulRawExpr c (unExpr fxE l)) >> go y (mulRawExpr c (unExpr fyE l))
+                   in go curLets letCots x (mulRawExpr c (unExpr fxE l)) >> go curLets letCots y (mulRawExpr c (unExpr fyE l))
               ESelect _ cond t f -> do
-                go t (mkSelect cond c zeroRawExpr)
-                go f (mkSelect cond zeroRawExpr c)
+                go curLets letCots t (mkSelect cond c zeroRawExpr)
+                go curLets letCots f (mkSelect cond zeroRawExpr c)
               EIf _ cond t f -> do
-                go t (mkIf cond c zeroRawExpr)
-                go f (mkIf cond zeroRawExpr c)
+                go curLets letCots t (mkIf cond c zeroRawExpr)
+                go curLets letCots f (mkIf cond zeroRawExpr c)
               ELet _ vid (rhs :: RawExpr b) body ->
                 case eqT @a @b of
-                  Just Refl ->
-                    let bodySubst = substScalarVarsInExpr (IM.singleton vid rhs) body
-                     in go bodySubst c
-                  Nothing -> go body c
-              EAnnotate _ _ x -> go x c
+                  Just Refl -> do
+                    vCotRef <- newSTRef (zeroRawExpr :: RawExpr a)
+                    let curLets' = curLets <> [(vid, rhs)]
+                        letCots' = IM.insert vid vCotRef letCots
+                    go curLets' letCots' body c
+                    vCot <- readSTRef vCotRef
+                    go curLets letCots rhs (mkLet vid rhs vCot)
+                  Nothing -> go curLets letCots body c
+              EAnnotate _ _ x -> go curLets letCots x c
               _ -> pure ()
-    go expr (mkLit 1)
+    go [] IM.empty expr (mkLit 1)
     (,) <$> readSTRef r1 <*> readSTRef r2
 
 mkReadMTabA :: forall a j. (TensorScalar a) => Int -> SIx j -> IxExpr j -> RawExpr a
@@ -1482,12 +2514,9 @@ buildCheckpointedScanRev ::
   RawExpr Int64 ->
   Int ->
   RawNode i a
-buildCheckpointedScanRev stride sh initE xs _primalYs cot cVar xVar stepE dStepDc dStepDx nExpr lvl =
+buildCheckpointedScanRev stride sh initE xs primalYs cot cVar xVar stepE dStepDc dStepDx nExpr lvl =
   case sixStaticSize sh of
-    Nothing ->
-      -- Dynamic shapes: fall back to direct scan
-      buildDirectScanRev sh initE xs _primalYs cot cVar xVar dStepDc dStepDx nExpr lvl
-    Just n ->
+    Just n | n > 0 ->
       let b = max 1 (min stride n)
           nBlocks = (n + b - 1) `div` b
        in case (someNatVal (fromIntegral nBlocks), someNatVal (fromIntegral b)) of
@@ -1496,35 +2525,19 @@ buildCheckpointedScanRev stride sh initE xs _primalYs cot cVar xVar stepE dStepD
                   bSh = SIxFin pB
                   barCId = 0
                   barXId = 1
-                  ckptId = 2 -- stores boundary carry at start of each block (size nBlocks!)
                   segId = 3  -- tiny local segment carries (size b!)
                   curCId = 4
                   bVar = lvl
                   jVar = lvl + 1
-                  -- Forward pass saving ONLY every b-th carry into ckptId!
-                  fwdBlockOrd = mkOrd (RIxVar bVar nbSh)
-                  fwdStepOrd = mkBinOp BAdd (mkBinOp BMul fwdBlockOrd (mkLit (fromIntegral b :: Int64))) (mkOrd (RIxVar jVar bSh))
-                  inRangeFwd = mkCmp CLt fwdStepOrd nExpr
-                  fwdIx = RIxFromOrd sh (mkSelect inRangeFwd fwdStepOrd (mkLit (0 :: Int64)))
-                  fwdStepSub = substScalarVarsInExpr (IM.fromList [(cVar, mkReadRef @a curCId), (xVar, mkIndex xs fwdIx)]) stepE
-                  fwdStms =
-                    [ STNewRef curCId initE,
-                      STNewMTab ckptId nbSh (zeroNodeA @a nbSh),
-                      STFor
-                        nbSh
-                        bVar
-                        [ STWriteMTab ckptId nbSh (RIxVar bVar nbSh) (mkReadRef @a curCId),
-                          STFor
-                            bSh
-                            jVar
-                            [ STWhen
-                                inRangeFwd
-                                [ STNewRef 5 fwdStepSub,
-                                  STWriteRef curCId (mkReadRef @a 5)
-                                ]
-                            ]
-                        ]
-                    ]
+                  -- Extract ONLY the O(sqrt T) block-boundary carries from the
+                  -- already-computed forward scan `primalYs` (eliminating a
+                  -- duplicate full T-step forward pass while letting `primalYs`
+                  -- be freed before backward rematerialization!).
+                  blkOrd = mkOrd (RIxVar bVar nbSh)
+                  isBlk0 = mkCmp CEq blkOrd (mkLit (0 :: Int64))
+                  prevBlkOrd = mkBinOp BSub (mkBinOp BMul blkOrd (mkLit (fromIntegral b :: Int64))) (mkLit (1 :: Int64))
+                  prevBlkIx = RIxFromOrd sh (mkSelect isBlk0 (mkLit (0 :: Int64)) prevBlkOrd)
+                  ckptNode = mkFor nbSh bVar (mkSelect isBlk0 initE (mkIndex primalYs prevBlkIx))
                   -- Reverse pass over blocks: rematerialize local segment segId of size b, then backprop!
                   revBOrd = mkBinOp BSub (mkLit (fromIntegral (nBlocks - 1) :: Int64)) (mkOrd (RIxVar bVar nbSh))
                   revBIx = RIxFromOrd nbSh revBOrd
@@ -1545,13 +2558,14 @@ buildCheckpointedScanRev stride sh initE xs _primalYs cot cVar xVar stepE dStepD
                   dxE = substScalarVarsInExpr revSub dStepDx
                   totCot = addRawExpr (mkReadRef @a barCId) (mkIndex cot revGlobalIx)
                   revStms =
-                    [ STNewRef barCId (mkLit (0 :: a)),
+                    [ STNewRef curCId initE,
+                      STNewRef barCId (mkLit (0 :: a)),
                       STNewMTab barXId sh (zeroNodeA @a sh),
                       STNewMTab segId bSh (zeroNodeA @a bSh),
                       STFor
                         nbSh
                         bVar
-                        [ STWriteRef curCId (mkReadMTabA @a ckptId nbSh revBIx),
+                        [ STWriteRef curCId (mkIndex ckptNode revBIx),
                           -- Local rematerialization of this B-step block
                           STFor
                             bSh
@@ -1576,7 +2590,10 @@ buildCheckpointedScanRev stride sh initE xs _primalYs cot cVar xVar stepE dStepD
                             ]
                         ]
                     ]
-               in mkRunST sh (STProgram (fwdStms <> revStms) barXId)
+               in mkRunST sh (STProgram revStms barXId)
+    _ ->
+      -- Dynamic or empty shapes: fall back to direct scan
+      buildDirectScanRev sh initE xs primalYs cot cVar xVar dStepDc dStepDx nExpr lvl
 
 buildScanBarInit ::
   forall i a.
@@ -2123,8 +3140,10 @@ saveMTabElemTape (HistLoop hSh fIx rIx) tid sh ix = do
       revIx
     )
 
--- | Emit reverse-mode 'STStmt's backpropagating @cotE@ through a scalar
--- expression inside 'TensorST', updating adjoint @barTRef@, @barMTab@, and
+-- | Emit linear-time DAG reverse-mode 'STStmt's backpropagating @cot0@ through
+-- a scalar expression inside 'TensorST', preserving both Merkle-DAG sharing
+-- (e.g. nested @logAddExp@ / @select@ / @ifT@ chains in CTC DP) and 'ELet'
+-- bindings via local adjoint 'TRef's, updating @barTRef@, @barMTab@, and
 -- @barExtMTab@ accumulators in place!
 backpropSTExprM ::
   forall a.
@@ -2132,59 +3151,267 @@ backpropSTExprM ::
   RawExpr a ->
   RawExpr a ->
   TapeM a [STStmt]
-backpropSTExprM expr0 cot0 = do
-  barOff <- gets tbBarOffset
-  extMap <- gets tbExtBarIds
-  let go _ c | isZeroRawExpr c = pure []
-      go expr c = case expr of
-        ELit {} -> pure []
-        EScalarVar {} -> pure []
-        EOrd {} -> pure []
-        EShapeSize {} -> pure []
-        EUnOp _ op x ->
-          let fp = unExpr (unOpDeriv1 op (rawExprToExpr x)) (1 + maxVarInExpr x)
-           in go x (mulRawExpr c fp)
-        EBinOp _ op x y -> case op of
-          BAdd -> (<>) <$> go x c <*> go y c
-          BSub -> (<>) <$> go x c <*> go y (subRawExpr zeroRawExpr c)
-          BMul -> (<>) <$> go x (mulRawExpr c y) <*> go y (mulRawExpr c x)
-          _ ->
-            let l = 1 + max (maxVarInExpr x) (maxVarInExpr y)
-                (fxE, fyE) = binOpDeriv1 op (rawExprToExpr x) (rawExprToExpr y)
-             in (<>) <$> go x (mulRawExpr c (unExpr fxE l)) <*> go y (mulRawExpr c (unExpr fyE l))
-        ECmp {} -> pure []
-        ESelect _ cond t f ->
-          (<>) <$> go t (mkSelect cond c zeroRawExpr) <*> go f (mkSelect cond zeroRawExpr c)
-        EIf _ cond t f -> do
-          tStms <- go t c
-          fStms <- go f c
-          pure [STWhen cond tStms, STWhen (mkUnOp UNot cond) fStms]
-        ELet _ vid (rhs :: RawExpr b) body ->
-          case eqT @a @b of
-            Just Refl -> go (substScalarVarsInExpr (IM.singleton vid rhs) body) c
-            Nothing -> go body c
-        ECast {} -> pure []
-        EReadSTRef _ rid ->
-          pure [STWriteRef (rid + barOff) (addRawExpr (mkReadRef @a (rid + barOff)) c)]
-        EReadMTab _ tid sh ix ->
-          let prev = mkReadMTabA @a (tid + barOff) sh ix
-           in pure [STWriteMTab (tid + barOff) sh ix (addRawExpr prev c)]
-        EIndex _ extNode ix ->
-          case Map.lookup (rawNodeDigest extNode) extMap of
-            Just extBarId ->
-              let sh = rawNodeShape extNode
-                  prev = mkReadMTabA @a extBarId sh ix
-               in pure [STWriteMTab extBarId sh ix (addRawExpr prev c)]
-            Nothing -> pure []
-        EReduce _ mon rSh rVar rBody -> do
-          let l = 1 + max rVar (maxVarInExpr rBody)
-              fFn ix = rawExprToExpr (substIxVarExpr rVar ix rBody)
-              w = unExpr (vjpReduceWeightIR mon rSh fFn (rawExprToExpr expr) (RIxVar rVar rSh)) l
-          inner <- go rBody (mulRawExpr c w)
-          pure [STFor rSh rVar inner]
-        EAnnotate _ _ x -> go x c
-        _ -> pure []
-  go expr0 cot0
+backpropSTExprM = backpropSTExprMDAG Map.empty IM.empty IM.empty
+
+backpropSTExprMDAG ::
+  forall a.
+  (TensorScalar a, Floating a, Ord a, Show a) =>
+  Map.Map Digest Int -> -- enclosing scope shared node digest -> barRef ID
+  IM.IntMap (RawExpr a) -> -- ELet vid -> primal TRef read expr (for derivatives)
+  IM.IntMap Int -> -- ELet vid -> barRef ID
+  RawExpr a ->
+  RawExpr a ->
+  TapeM a [STStmt]
+backpropSTExprMDAG outerBars letVals letBars expr0 cot0
+  | isZeroRawExpr cot0 = pure []
+  | Just barId <- Map.lookup (rawExprDigest expr0) outerBars =
+      pure [STWriteRef barId (addRawExpr (mkReadRef @a barId) cot0)]
+  | otherwise = do
+      barOff <- gets tbBarOffset
+      extMap <- gets tbExtBarIds
+      let -- Substitute letVals (of type a) into arbitrary-type primal subexpressions
+          subPrimal :: forall c. RawExpr c -> RawExpr c
+          subPrimal e
+            | IM.null letVals = e
+            | otherwise = goSub e
+          goSub :: forall c. RawExpr c -> RawExpr c
+          goSub = \case
+            v@(EScalarVar _ vid _)
+              | Just Refl <- eqT @c @a, Just repl <- IM.lookup vid letVals -> repl
+              | otherwise -> v
+            EOrd _ ix -> mkOrd (goSubIx ix)
+            EUnOp _ op x -> mkUnOp op (goSub x)
+            EBinOp _ op x y -> mkBinOp op (goSub x) (goSub y)
+            ECmp _ op x y -> mkCmp op (goSub x) (goSub y)
+            ESelect _ c t f -> mkSelect (goSub c) (goSub t) (goSub f)
+            EIf _ c t f -> mkIf (goSub c) (goSub t) (goSub f)
+            ELet _ v r b ->
+              if IM.member v letVals
+                then mkLet v (goSub r) b
+                else mkLet v (goSub r) (goSub b)
+            ECast _ x -> mkCast (goSub x)
+            ERealPart _ x -> mkRealPart (goSub x)
+            EImagPart _ x -> mkImagPart (goSub x)
+            EMkComplex _ r i -> mkMkComplex (goSub r) (goSub i)
+            EIndex _ nd ix -> mkIndex nd (goSubIx ix)
+            EReduce _ mon sh v b -> mkReduce mon sh v (goSub b)
+            EScalarPrim _ sp args -> mkScalarPrim sp (goSubH args)
+            EAnnotate _ attrs x -> mkAnnotateExpr attrs (goSub x)
+            EReadMTab _ tid sh ix -> mkReadMTab tid sh (goSubIx ix)
+            EGuardedAffine _ aff ix dv b -> mkGuardedAffine aff (goSubIx ix) dv (goSub b)
+            other -> other
+          goSubIx :: forall k. IxExpr k -> IxExpr k
+          goSubIx = \case
+            RIxPair x y -> RIxPair (goSubIx x) (goSubIx y)
+            RIxFst p -> RIxFst (goSubIx p)
+            RIxSnd p -> RIxSnd (goSubIx p)
+            RIxInL s x -> RIxInL s (goSubIx x)
+            RIxInR s x -> RIxInR s (goSubIx x)
+            RIxTag p x -> RIxTag p (goSubIx x)
+            RIxUntag x -> RIxUntag (goSubIx x)
+            RIxApplyIso iso x -> RIxApplyIso iso (goSubIx x)
+            RIxApplyPrism pr x -> RIxApplyPrism pr (goSubIx x)
+            RIxFromOrd s e -> RIxFromOrd s (goSub e)
+            other -> other
+          goSubH :: forall ts. HExprArgs ts -> HExprArgs ts
+          goSubH HANil = HANil
+          goSubH (HACons e r) = HACons (goSub e) (goSubH r)
+          isAtomicLeaf :: RawExpr a -> Bool
+          isAtomicLeaf = \case
+            ELit {} -> True
+            EScalarVar {} -> True
+            EOrd {} -> True
+            EShapeSize {} -> True
+            ECmp {} -> True
+            ECast {} -> True
+            EReadSTRef {} -> True
+            EReadMTab {} -> True
+            EIndex {} -> True
+            _ -> False
+          -- Pass 1: collect differentiable nodes reachable in this straight-line
+          -- scope (never descending into EIf branches, EReduce bodies, or ELet bodies).
+          collectOuter :: RawExpr a -> Set.Set Digest -> Set.Set Digest
+          collectOuter e vis =
+            let d = rawExprDigest e
+             in if Set.member d vis || Map.member d outerBars
+                  then vis
+                  else
+                    let vis1 = Set.insert d vis
+                     in case e of
+                          EUnOp _ _ x -> collectOuter x vis1
+                          EBinOp _ _ x y -> collectOuter y (collectOuter x vis1)
+                          ESelect _ _ t f -> collectOuter f (collectOuter t vis1)
+                          EAnnotate _ _ x -> collectOuter x vis1
+                          _ -> vis1
+          outerSet = collectOuter expr0 Set.empty
+          -- Pass 2: post-order DFS over outerSet, also discovering dependencies
+          -- from EIf/EReduce/ELet bodies onto nodes already in outerSet so
+          -- reverse topological order always differentiates consumers BEFORE producers.
+          visitInnerRefs ::
+            forall c.
+            (TensorScalar c) =>
+            RawExpr c ->
+            (Set.Set Digest, [RawExpr a], Map.Map Digest Int, Set.Set Digest) ->
+            (Set.Set Digest, [RawExpr a], Map.Map Digest Int, Set.Set Digest)
+          visitInnerRefs e st@(vis, po, cnts, innerVis) =
+            let d = rawExprDigest e
+             in if Set.member d innerVis || Map.member d outerBars
+                  then st
+                  else case eqT @c @a of
+                    Just Refl
+                      | Set.member d outerSet ->
+                          let (vis', po', cnts') = visitOuter e (vis, po, cnts)
+                           in (vis', po', cnts', Set.insert d innerVis)
+                    _ ->
+                      let st1 = (vis, po, cnts, Set.insert d innerVis)
+                       in case e of
+                            EUnOp _ _ x -> visitInnerRefs x st1
+                            EBinOp _ _ x y -> visitInnerRefs y (visitInnerRefs x st1)
+                            ESelect _ _ t f -> visitInnerRefs f (visitInnerRefs t st1)
+                            EIf _ _ t f -> visitInnerRefs f (visitInnerRefs t st1)
+                            ELet _ _ r b -> visitInnerRefs b (visitInnerRefs r st1)
+                            EReduce _ _ _ _ b -> visitInnerRefs b st1
+                            EAnnotate _ _ x -> visitInnerRefs x st1
+                            _ -> st1
+          visitOuter ::
+            RawExpr a ->
+            (Set.Set Digest, [RawExpr a], Map.Map Digest Int) ->
+            (Set.Set Digest, [RawExpr a], Map.Map Digest Int)
+          visitOuter e (vis, po, cnts) =
+            let d = rawExprDigest e
+                cnts1 = Map.insertWith (+) d 1 cnts
+             in if Set.member d vis || Map.member d outerBars
+                  then (vis, po, cnts1)
+                  else
+                    let vis1 = Set.insert d vis
+                        (vis2, po2, cnts2) = case e of
+                          EUnOp _ _ x -> visitOuter x (vis1, po, cnts1)
+                          EBinOp _ _ x y -> visitOuter y (visitOuter x (vis1, po, cnts1))
+                          ESelect _ _ t f -> visitOuter f (visitOuter t (vis1, po, cnts1))
+                          EIf _ _ t f ->
+                            let (vA, pA, cA, _) = visitInnerRefs f (visitInnerRefs t (vis1, po, cnts1, Set.empty))
+                             in (vA, pA, cA)
+                          EReduce _ _ _ _ b ->
+                            let (vA, pA, cA, _) = visitInnerRefs b (vis1, po, cnts1, Set.empty)
+                             in (vA, pA, cA)
+                          ELet _ _ (r :: RawExpr b) b ->
+                            let (v0, p0, c0, i0) = visitInnerRefs r (vis1, po, cnts1, Set.empty)
+                                (vA, pA, cA, _) = visitInnerRefs b (v0, p0, c0, i0)
+                             in (vA, pA, cA)
+                          EAnnotate _ _ x -> visitOuter x (vis1, po, cnts1)
+                          _ -> (vis1, po, cnts1)
+                     in (vis2, e : po2, cnts2)
+          (_, topoNodes, edgeCounts) = visitOuter expr0 (Set.empty, [], Map.empty)
+          -- Allocate a local barRef for any non-atomic node with >= 2 incoming edges
+          -- (excluding root expr0 which receives cot0 directly).
+          rootDig = rawExprDigest expr0
+          sharedNodes =
+            [ e
+              | e <- topoNodes,
+                let d = rawExprDigest e,
+                d /= rootDig,
+                not (isAtomicLeaf e),
+                Map.findWithDefault 0 d edgeCounts >= 2
+            ]
+      sharedPairs <-
+        mapM
+          ( \e -> do
+              bid <- allocTBId
+              pure (rawExprDigest e, bid, e)
+          )
+          sharedNodes
+      let localBars = Map.fromList [(d, bid) | (d, bid, _) <- sharedPairs]
+          allBars = Map.union localBars outerBars
+          initStms = [STNewRef bid (zeroRawExpr :: RawExpr a) | (_, bid, _) <- sharedPairs]
+          -- Accumulate cotangent into a child expression: if it's in allBars,
+          -- just add to its barRef; otherwise differentiate inline immediately!
+          pushCot :: RawExpr a -> RawExpr a -> TapeM a [STStmt]
+          pushCot e c
+            | isZeroRawExpr c = pure []
+            | Just bid <- Map.lookup (rawExprDigest e) allBars =
+                pure [STWriteRef bid (addRawExpr (mkReadRef @a bid) c)]
+            | otherwise = diffNode e c
+          diffNode :: RawExpr a -> RawExpr a -> TapeM a [STStmt]
+          diffNode expr c
+            | isZeroRawExpr c = pure []
+            | otherwise = case expr of
+                ELit {} -> pure []
+                EScalarVar _ vid _ ->
+                  case IM.lookup vid letBars of
+                    Just bid -> pure [STWriteRef bid (addRawExpr (mkReadRef @a bid) c)]
+                    Nothing -> pure []
+                EOrd {} -> pure []
+                EShapeSize {} -> pure []
+                EUnOp _ op x ->
+                  let xP = subPrimal x
+                      fp = unExpr (unOpDeriv1 op (rawExprToExpr xP)) (1 + maxVarInExpr xP)
+                   in pushCot x (mulRawExpr c fp)
+                EBinOp _ op x y -> case op of
+                  BAdd -> (<>) <$> pushCot x c <*> pushCot y c
+                  BSub -> (<>) <$> pushCot x c <*> pushCot y (subRawExpr zeroRawExpr c)
+                  BMul -> (<>) <$> pushCot x (mulRawExpr c (subPrimal y)) <*> pushCot y (mulRawExpr c (subPrimal x))
+                  _ ->
+                    let xP = subPrimal x
+                        yP = subPrimal y
+                        l = 1 + max (maxVarInExpr xP) (maxVarInExpr yP)
+                        (fxE, fyE) = binOpDeriv1 op (rawExprToExpr xP) (rawExprToExpr yP)
+                     in (<>) <$> pushCot x (mulRawExpr c (unExpr fxE l)) <*> pushCot y (mulRawExpr c (unExpr fyE l))
+                ECmp {} -> pure []
+                ESelect _ cond t f ->
+                  let condP = subPrimal cond
+                   in (<>) <$> pushCot t (mkSelect condP c zeroRawExpr) <*> pushCot f (mkSelect condP zeroRawExpr c)
+                EIf _ cond t f -> do
+                  let condP = subPrimal cond
+                  tStms <- backpropSTExprMDAG allBars letVals letBars t c
+                  fStms <- backpropSTExprMDAG allBars letVals letBars f c
+                  pure $
+                    [STWhen condP tStms | not (null tStms)]
+                      <> [STWhen (mkUnOp UNot condP) fStms | not (null fStms)]
+                ELet _ vid (rhs :: RawExpr b) body ->
+                  case eqT @a @b of
+                    Just Refl -> do
+                      valId <- allocTBId
+                      bid <- allocTBId
+                      let rhsP = subPrimal rhs
+                          letVals' = IM.insert vid (mkReadRef @a valId) letVals
+                          letBars' = IM.insert vid bid letBars
+                      bodyStms <- backpropSTExprMDAG allBars letVals' letBars' body c
+                      rhsStms <- backpropSTExprMDAG allBars letVals letBars rhs (mkReadRef @a bid)
+                      pure ([STNewRef valId rhsP, STNewRef bid (zeroRawExpr :: RawExpr a)] <> bodyStms <> rhsStms)
+                    Nothing ->
+                      backpropSTExprMDAG allBars letVals letBars body c
+                ECast {} -> pure []
+                EReadSTRef _ rid ->
+                  pure [STWriteRef (rid + barOff) (addRawExpr (mkReadRef @a (rid + barOff)) c)]
+                EReadMTab _ tid sh ix ->
+                  let prev = mkReadMTabA @a (tid + barOff) sh ix
+                   in pure [STWriteMTab (tid + barOff) sh ix (addRawExpr prev c)]
+                EIndex _ extNode ix ->
+                  case Map.lookup (rawNodeDigest extNode) extMap of
+                    Just extBarId ->
+                      let sh = rawNodeShape extNode
+                          prev = mkReadMTabA @a extBarId sh ix
+                       in pure [STWriteMTab extBarId sh ix (addRawExpr prev c)]
+                    Nothing -> pure []
+                EReduce _ mon rSh rVar rBody -> do
+                  let exprP = subPrimal expr
+                      rBodyP = subPrimal rBody
+                      l = 1 + max rVar (maxVarInExpr rBodyP)
+                      fFn ix = rawExprToExpr (substIxVarExpr rVar ix rBodyP)
+                      w = unExpr (vjpReduceWeightIR mon rSh fFn (rawExprToExpr exprP) (RIxVar rVar rSh)) l
+                  inner <- backpropSTExprMDAG allBars letVals letBars rBody (mulRawExpr c w)
+                  pure [STFor rSh rVar inner | not (null inner)]
+                EAnnotate _ _ x -> pushCot x c
+                _ -> pure []
+      -- Reverse sweep in topological order: root first, then each shared node
+      -- in reverse post-order (consumers strictly before producers)!
+      rootStms <- diffNode expr0 cot0
+      sharedStms <-
+        concat
+          <$> mapM
+            (\(_, bid, e) -> diffNode e (mkReadRef @a bid))
+            sharedPairs
+      pure (initStms <> rootStms <> sharedStms)
 
 substIxVarInSTStmt :: forall k. Int -> IxExpr k -> STStmt -> STStmt
 substIxVarInSTStmt targetVar repl = goST
@@ -2487,6 +3714,41 @@ runValueAndGradC bCfg cfg dEnv f xVec = do
           gVec = unwrapVec @a gOut
        in pure (vVec VS.! 0, gVec)
     _ -> error "runValueAndGradC: expected 2 outputs"
+
+-- | Execute primal value and gradient together in a single fused multi-output
+-- native CUDA GPU pass.
+runValueAndGradCUDA ::
+  forall i a.
+  (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
+  CBuildConfig ->
+  CUDACompileConfig ->
+  DimEnv ->
+  (Tab i (Expr a) -> Expr a) ->
+  VS.Vector a ->
+  IO (a, VS.Vector a)
+runValueAndGradCUDA bCfg cfg dEnv f xVec = do
+  let nodes = buildJointValueAndGradNodes defaultADConfig f
+      hIn = bindHostInput @i "__vg_x" xVec emptyHostInputs
+  outs <- evalMultiTensorCUDA bCfg cfg dEnv hIn nodes
+  case outs of
+    [vOut, gOut] ->
+      let vVec = unwrapVec @a vOut
+          gVec = unwrapVec @a gOut
+       in pure (vVec VS.! 0, gVec)
+    _ -> error "runValueAndGradCUDA: expected 2 outputs"
+
+-- | Render native CUDA kernels and launch configurations for a joint
+-- value-and-gradient computation.
+showValueAndGradCUDAWithLaunch ::
+  forall i a.
+  (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
+  CUDACompileConfig ->
+  DimEnv ->
+  (Tab i (Expr a) -> Expr a) ->
+  [(CUlaunchConfig, Maybe (Int, Int), String)]
+showValueAndGradCUDAWithLaunch cfg dEnv f =
+  let nodes = buildJointValueAndGradNodes defaultADConfig f
+   in showMultiTensorCUDAWithLaunch cfg dEnv ["__vg_x"] nodes
 
 -- | Execute primal value and gradient together in a single fused multi-output
 -- CUDAIO pass.

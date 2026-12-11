@@ -40,7 +40,6 @@ import Data.Proxy (Proxy (..))
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
 import GHC.TypeNats (natVal)
-import Janus.Backend.C.Build (CBuildConfig)
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
@@ -227,25 +226,61 @@ sgdStepTensor seed stepSize decay t ds st =
       diag = evalFullDiagTensor aMat yVec newX
    in concatTab nextSt diag
 
-runChain :: CommonOpts -> CBuildConfig -> Word64 -> Int -> Double -> Double -> VS.Vector Double -> IO (VS.Vector Double)
-runChain opts bCfg seed nSteps stepSize decay dataFlat = do
-  let x0 = VS.replicate 4 0.0
-      st0 = VS.replicate 8 0.0
-  d0 <-
-    runTensorWith opts bCfg emptyDimEnv
-      (\ds x -> let (a, y) = unpackDataset ds in evalFullDiagTensor a y x)
-      dataFlat
-      x0
-  (_, diags) <-
-    runIterateWithCtx @DatasetMat @SGDState @SGDDiag
-      opts
-      bCfg
-      emptyDimEnv
-      nSteps
-      (sgdStepTensor (lit seed) (lit stepSize) (lit decay))
-      dataFlat
-      st0
-  pure (d0 VS.++ diags)
+-- | Batched dual-chain (momentum + vanilla) minibatch SGD step recording only
+-- iterates @[xMom, xVan]@ inside the sequential loop, deferring full-batch
+-- diagnostics to a single parallel post-hoc BLIS GEMM pass.
+type DualSGDState = IxProd (IxFin 2) SGDState
+
+type DualSGDDiag = IxProd (IxFin 2) (IxFin NDim)
+
+dualSgdStepTensor ::
+  Expr Word64 ->
+  Expr Double ->
+  Expr Double ->
+  Expr Int64 ->
+  MatrixTab NData 5 (Expr Double) ->
+  Tab DualSGDState (Expr Double) ->
+  Tab (IxSum DualSGDState DualSGDDiag) (Expr Double)
+dualSgdStepTensor seed stepSize decay t ds st =
+  let (aMat, yVec) = unpackDataset ds
+      stepChain chainIdx dec =
+        let x = forIx @(IxFin NDim) (\k -> st ! IxPair chainIdx (IxPair (IxConst 0) k))
+            m = forIx @(IxFin NDim) (\k -> st ! IxPair chainIdx (IxPair (IxConst 1) k))
+            (_, newX, newM, _) = sgdStepValueAndGrad stepSize dec (\p it -> minibatchLoss seed it aMat yVec p) x m t
+         in (newX, newM)
+      (momX, momM) = stepChain (IxConst 0) decay
+      (vanX, vanM) = stepChain (IxConst 1) 0.0
+      nextSt =
+        forIx @DualSGDState $ \(IxPair (IxOrd ch) (IxPair (IxOrd r) k)) ->
+          select (ch .== 0) (select (r .== 0) (momX ! k) (momM ! k)) (select (r .== 0) (vanX ! k) (vanM ! k))
+      diag =
+        forIx @DualSGDDiag $ \(IxPair (IxOrd ch) k) ->
+          select (ch .== 0) (momX ! k) (vanX ! k)
+   in concatTab nextSt diag
+
+-- | Parallel post-hoc full-batch diagnostics across all @T = nSteps + 1@
+-- recorded iterates for both chains via BLIS 'matmul' (@[2*T, 64]@ residual
+-- matrix and @[2*T, 4]@ exact gradients evaluated in parallel!).
+evalAllSGDTracesKernel ::
+  MatrixTab NData 5 (Expr Double) ->
+  Tab (IxProd (IxDyn "T") DualSGDDiag) (Expr Double) ->
+  Tab (IxProd (IxDyn "T") (IxFin 4)) (Expr Double)
+evalAllSGDTracesKernel ds xHist =
+  let (aMat, yVec) = unpackDataset ds
+      nDataF = lit (fromIntegral (natVal (Proxy @NData)))
+      -- Flatten [T, 2, 4] -> [(T, 2), 4] for a single BLIS GEMM against A^T [4, 64]
+      xFlat :: Tab (IxProd (IxProd (IxDyn "T") (IxFin 2)) (IxFin NDim)) (Expr Double)
+      xFlat = forIx (\(IxPair (IxPair t ch) k) -> xHist ! IxPair t (IxPair ch k))
+      preds = matmul xFlat (transposeTab aMat) -- [(T, 2), 64]
+      errs = forIx (\(IxPair tc i) -> (preds ! IxPair tc i) - (yVec ! i))
+      -- Full-batch gradient for momentum chain: (errs * A) / NData
+      grads = matmul errs aMat -- [(T, 2), 4]
+   in forIx @(IxProd (IxDyn "T") (IxFin 4)) $ \(IxPair t (IxOrd col)) ->
+        let momLoss = 0.5 * sumIx @(IxFin NData) (\i -> let e = errs ! IxPair (IxPair t (IxConst 0)) i in e * e) / nDataF
+            vanLoss = 0.5 * sumIx @(IxFin NData) (\i -> let e = errs ! IxPair (IxPair t (IxConst 1)) i in e * e) / nDataF
+            momGNorm = sqrt (sumIx @(IxFin NDim) (\k -> let g = (grads ! IxPair (IxPair t (IxConst 0)) k) / nDataF in g * g))
+            momPErr = sqrt (sumIx @(IxFin NDim) (\k -> let d = (xHist ! IxPair t (IxPair (IxConst 0) k)) - (trueParams ! k) in d * d))
+         in select (col .== 0) momLoss (select (col .== 1) vanLoss (select (col .== 2) momGNorm momPErr))
 
 runSGDWith :: CommonOpts -> SGDConfig -> IO SGDResult
 runSGDWith opts cfg = do
@@ -256,23 +291,38 @@ runSGDWith opts cfg = do
       nData = fromIntegral (natVal (Proxy @NData)) :: Int
       nBatch = fromIntegral (natVal (Proxy @NBatch)) :: Int
       nSteps = sgdSteps cfg
+      trueList = [1.5, -2.0, 0.75, 1.25 :: Double]
   dataFlat <- runTensorWith opts bCfg emptyDimEnv generateDataset seed (sgdNoiseSigma cfg)
-  trueVec <- runTensorWith opts bCfg emptyDimEnv trueParams
-  momTrace <- runChain opts bCfg seed nSteps (sgdStepSize cfg) (sgdDecay cfg) dataFlat
-  vanTrace <- runChain opts bCfg seed nSteps (sgdStepSize cfg) 0.0 dataFlat
+  -- Run momentum and vanilla chains together in ONE runIterateWithCtx pass
+  let st0 = VS.replicate 16 0.0
+      x0Pair = VS.replicate 8 0.0
+  (_, stepXs) <-
+    runIterateWithCtx @DatasetMat @DualSGDState @DualSGDDiag
+      opts
+      bCfg
+      emptyDimEnv
+      nSteps
+      (dualSgdStepTensor (lit seed) (lit (sgdStepSize cfg)) (lit (sgdDecay cfg)))
+      dataFlat
+      st0
+  -- Evaluate all (nSteps + 1) x 2 full-batch diagnostics in ONE parallel BLIS GEMM launch
+  let allXs = x0Pair VS.++ stepXs
+      dEnvT = bindDim "T" (nSteps + 1) emptyDimEnv
+  diagAll <- runTensorWith opts bCfg dEnvT evalAllSGDTracesKernel dataFlat allXs
   let isFin x = not (isNaN x || isInfinite x)
-  if not (VS.all isFin dataFlat && VS.all isFin trueVec && VS.all isFin momTrace && VS.all isFin vanTrace)
+  if not (VS.all isFin dataFlat && VS.all isFin allXs && VS.all isFin diagAll)
     then ioError (userError ("SGD diverged to non-finite values for step-size=" ++ show (sgdStepSize cfg) ++ "; reduce --step-size."))
     else pure ()
   let mkRecord t =
-        let base = 7 * t
+        let dBase = 4 * t
+            xBase = 8 * t
          in SGDStepRecord
               { srIter = t,
-                srLoss = cleanZero (momTrace VS.! base),
-                srVanillaLoss = cleanZero (vanTrace VS.! base),
-                srGradNorm = cleanZero (momTrace VS.! (base + 1)),
-                srParamError = cleanZero (momTrace VS.! (base + 2)),
-                srParams = [cleanZero (momTrace VS.! (base + 3 + k)) | k <- [0 .. nDim - 1]]
+                srLoss = cleanZero (diagAll VS.! dBase),
+                srVanillaLoss = cleanZero (diagAll VS.! (dBase + 1)),
+                srGradNorm = cleanZero (diagAll VS.! (dBase + 2)),
+                srParamError = cleanZero (diagAll VS.! (dBase + 3)),
+                srParams = [cleanZero (allXs VS.! (xBase + k)) | k <- [0 .. nDim - 1]]
               }
       records = [mkRecord t | t <- [0 .. nSteps]]
       firstRec = mkRecord 0
@@ -290,7 +340,7 @@ runSGDWith opts cfg = do
         sgdFinalGradNorm = srGradNorm lastRec,
         sgdParamError = srParamError lastRec,
         sgdFinalParams = srParams lastRec,
-        sgdTrueParams = [cleanZero (trueVec VS.! k) | k <- [0 .. nDim - 1]],
+        sgdTrueParams = trueList,
         sgdTrace = records
       }
 

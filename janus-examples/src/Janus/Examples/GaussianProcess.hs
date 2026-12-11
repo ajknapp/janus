@@ -55,7 +55,7 @@ import Janus.Examples.Common.Plot
 import Janus.Examples.Common.Tensor (maxE, runIterateWithCtx)
 import Janus.Tensor
   ( Expr,
-    IxExpr (IxConst, IxOrd, IxPair, IxUnit),
+    IxExpr (IxConst, IxOrd, IxPair),
     IxFin,
     IxProd,
     IxSum,
@@ -63,30 +63,30 @@ import Janus.Tensor
     MatrixTab,
     Tab,
     TriDiag (NonUnitDiag),
-    TriTrans (NoTrans),
+    TriTrans (ConjTrans, NoTrans),
     TriUplo (LowerTri),
     VectorTab,
     castT,
     cholesky,
-    choleskySolve,
     concatTab,
     emptyDimEnv,
     forIx,
     ixOrd,
     lit,
     logdetAndInvQuadForm,
-    matmul,
     norm,
     select,
     solveTriangularLeft,
+    solveTriangularVec,
     sumIx,
     tabFromList,
+    vecmat,
     (!),
     (.<),
     (.==),
     (.>),
   )
-import Janus.Tensor.AD (grad, valueAndGrad)
+import Janus.Tensor.AD (valueAndGrad)
 import System.FilePath ((</>))
 import System.Random.SplitMix (mkSMGen, nextDouble)
 import Text.Printf (printf)
@@ -214,7 +214,8 @@ gpAdamStep lr t ctx st =
       theta = forIx @ParamIx (\i -> st ! IxPair (IxConst 0) i)
       m = forIx @ParamIx (\i -> st ! IxPair (IxConst 1) i)
       v = forIx @ParamIx (\i -> st ! IxPair (IxConst 2) i)
-      (_, g) = valueAndGrad (gpNegMLL xTrain yTrain) theta
+      -- Single valueAndGrad per step: log diagnostics for current theta (halves all Cholesky+AD work!)
+      (curLoss, g) = valueAndGrad (gpNegMLL xTrain yTrain) theta
       tF = castT (t + 1) :: Expr Double
       (b1, b2) = (0.9 :: Expr Double, 0.999 :: Expr Double)
       invBc1 = 1.0 / (1.0 - b1 ** tF)
@@ -226,21 +227,22 @@ gpAdamStep lr t ctx st =
         forIx @ParamIx $ \i ->
           let raw = (theta ! i) - lr * ((newM ! i) * invBc1) / (sqrt ((newV ! i) * invBc2) + 1.0e-8)
            in select (raw .< -4.0) (-4.0) (select (raw .> 3.0) 3.0 raw)
-      (newLoss, newG) = valueAndGrad (gpNegMLL xTrain yTrain) newTheta
       nextSt =
         forIx @GPState $ \(IxPair (IxOrd k) j) ->
           select (k .== 0) (newTheta ! j) (select (k .== 1) (newM ! j) (newV ! j))
       diag =
         tabFromList @GPDiag
-          [ newLoss,
-            norm newG,
-            exp (newTheta ! IxConst 0),
-            exp (newTheta ! IxConst 1),
-            exp (newTheta ! IxConst 2)
+          [ curLoss,
+            norm g,
+            exp (theta ! IxConst 0),
+            exp (theta ! IxConst 1),
+            exp (theta ! IxConst 2)
           ]
    in concatTab nextSt diag
 
 -- | Exact posterior predictive mean and variance concatenated into @[2, NTest]@.
+-- Reuses the single Cholesky factor @L@ for both @alpha = L^{-T} L^{-1} y@ and
+-- predictive variance @sf2 - ||L^{-1} K_*||^2@, using 'vecmat' for @K_*^T alpha@.
 gpPredictKernel ::
   VectorTab NTrain (Expr Double) ->
   VectorTab NTrain (Expr Double) ->
@@ -254,15 +256,14 @@ gpPredictKernel xTrain yTrain xTest theta =
       sf2 = sigF * sigF
       kMat = rbfKernelMatrix xTrain theta
       lMat = cholesky kMat
-      alpha = choleskySolve kMat yTrain
+      yTri = solveTriangularVec LowerTri NoTrans NonUnitDiag lMat yTrain
+      alpha = solveTriangularVec LowerTri ConjTrans NonUnitDiag lMat yTri
       kCross =
         forIx @(IxProd TrainIx TestIx) $ \(IxPair i j) ->
           let d = (xTrain ! i) - (xTest ! j)
            in sf2 * exp (-0.5 * d * d * invEll2)
-      -- Predictive mean: K_*^T alpha
-      alphaCol = forIx @(IxProd TrainIx IxUnit) (\(IxPair i _) -> alpha ! i)
-      kCrossT = forIx @(IxProd TestIx TrainIx) (\(IxPair j i) -> kCross ! IxPair i j)
-      meanMat = matmul kCrossT alphaCol
+      -- Predictive mean: alpha^T K_* via BLIS vecmat (no transpose or 1-col reshape!)
+      predMean = vecmat alpha kCross
       -- Predictive variance: sf2 - ||L^{-1} K_*||^2
       vMat = solveTriangularLeft LowerTri NoTrans NonUnitDiag lMat kCross
       predVar =
@@ -270,7 +271,7 @@ gpPredictKernel xTrain yTrain xTest theta =
           let explained = sumIx @TrainIx (\i -> let v = vMat ! IxPair i j in v * v)
            in maxE 1.0e-12 (sf2 - explained)
    in forIx @(IxProd (IxFin 2) TestIx) $ \(IxPair (IxOrd row) j) ->
-        select (row .== 0) (meanMat ! IxPair j IxUnit) (predVar ! j)
+        select (row .== 0) (predMean ! j) (predVar ! j)
 
 runGaussianProcess :: CommonOpts -> GPConfig -> IO GPResult
 runGaussianProcess opts cfg = do
@@ -282,10 +283,19 @@ runGaussianProcess opts cfg = do
       theta0 = VS.fromList [log 2.5, log 0.4, log 0.5 :: Double]
       st0 = theta0 VS.++ VS.replicate 6 0.0
 
-  -- Verify AD gradient through logdetAndInvQuadForm against central finite differences
-  initLoss <- fmap (VS.! 0) (runTensorWith opts bCfg emptyDimEnv (\x y th -> forIx @IxUnit (\_ -> gpNegMLL x y th)) xTr yTr theta0)
-  adGrad0 <- runTensorWith opts bCfg emptyDimEnv (\x y th -> grad (gpNegMLL x y) th) xTr yTr theta0
-  let evalMLL th = do
+  -- Verify AD gradient through logdetAndInvQuadForm in a single valueAndGrad launch + FD
+  vg0 <-
+    runTensorWith
+      opts
+      bCfg
+      emptyDimEnv
+      (\x y th -> let (l, g) = valueAndGrad (gpNegMLL x y) th in concatTab (forIx @IxUnit (const l)) g)
+      xTr
+      yTr
+      theta0
+  let initLoss = vg0 VS.! 0
+      adGrad0 = VS.slice 1 3 vg0
+      evalMLL th = do
         v <- runTensorWith opts bCfg emptyDimEnv (\x y t -> forIx @IxUnit (\_ -> gpNegMLL x y t)) xTr yTr th
         pure (v VS.! 0)
       eps = 1.0e-6
@@ -302,7 +312,7 @@ runGaussianProcess opts cfg = do
   let fdGrad = VS.fromList fdList
       adGradErr = VS.maximum (VS.zipWith (\a b -> abs (a - b) / max 1.0 (abs b)) adGrad0 fdGrad)
 
-  -- Run compiled Adam hyperparameter optimization
+  -- Run compiled Adam hyperparameter optimization (1 valueAndGrad per step)
   (finalSt, diags) <-
     runIterateWithCtx @GPCtx @GPState @GPDiag
       opts
@@ -314,19 +324,21 @@ runGaussianProcess opts cfg = do
       st0
 
   let finalTheta = VS.slice 0 3 finalSt
-      initRec =
-        GPStepRecord
-          { gsrIter = 0,
-            gsrNegMLL = initLoss,
-            gsrGradNorm = sqrt (VS.sum (VS.map (\g -> g * g) adGrad0)),
-            gsrLengthscale = exp (theta0 VS.! 0),
-            gsrSignalStd = exp (theta0 VS.! 1),
-            gsrNoiseStd = exp (theta0 VS.! 2)
-          }
+  vgFin <-
+    runTensorWith
+      opts
+      bCfg
+      emptyDimEnv
+      (\x y th -> let (l, g) = valueAndGrad (gpNegMLL x y) th in concatTab (forIx @IxUnit (const l)) g)
+      xTr
+      yTr
+      finalTheta
+  let finalLoss = vgFin VS.! 0
+      finalGNorm = sqrt (VS.sum (VS.map (\g -> g * g) (VS.slice 1 3 vgFin)))
       stepRecs =
         [ let base = s * 5
            in GPStepRecord
-                { gsrIter = s + 1,
+                { gsrIter = s,
                   gsrNegMLL = diags VS.! base,
                   gsrGradNorm = diags VS.! (base + 1),
                   gsrLengthscale = diags VS.! (base + 2),
@@ -335,8 +347,17 @@ runGaussianProcess opts cfg = do
                 }
           | s <- [0 .. gpSteps cfg - 1]
         ]
-      trace = initRec : stepRecs
-      lastRec = last trace
+      finRec =
+        GPStepRecord
+          { gsrIter = gpSteps cfg,
+            gsrNegMLL = finalLoss,
+            gsrGradNorm = finalGNorm,
+            gsrLengthscale = exp (finalTheta VS.! 0),
+            gsrSignalStd = exp (finalTheta VS.! 1),
+            gsrNoiseStd = exp (finalTheta VS.! 2)
+          }
+      trace = stepRecs ++ [finRec]
+      lastRec = finRec
 
   -- Posterior predictions on test grid
   predFlat <- runTensorWith opts bCfg emptyDimEnv gpPredictKernel xTr yTr xTe finalTheta

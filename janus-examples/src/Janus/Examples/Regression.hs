@@ -226,22 +226,37 @@ mseExpr a b = quadrance (liftA2 (-) a b) / lit (fromIntegral (natVal (Proxy @k))
 
 -- | Fit both RBF kernel ridge and Fourier+linear basis ridge models and pack
 -- the @(NEval + 1) x 4@ evaluation + metrics table.
-fitAndEvaluateRegression ::
+-- Uses Cholesky factorization when @lambda > 0@ (falling back to general LU
+-- when @lambda == 0@) and exploits the algebraic identity @K alpha = y - lambda alpha@
+-- to avoid recomputing the @64 x 64@ training kernel matrix.
+fitAndEvaluateRegressionWith ::
+  Bool ->
+  Bool ->
   VectorTab NTrain (Expr Double) ->
   VectorTab NTrain (Expr Double) ->
   Expr Double ->
   Expr Double ->
   Expr Double ->
   MatrixTab 201 4 (Expr Double)
-fitAndEvaluateRegression xsTrain ysTrain ell lambdaRbf lambdaBasis =
+fitAndEvaluateRegressionWith rbfPos basisPos xsTrain ysTrain ell lambdaRbf lambdaBasis =
   let xGrid = linspaceTab @(IxFin NEval) 0.0 1.0
       yTrueGrid = forIx @(IxFin NEval) (trueFunctionExpr . (xGrid !))
-      alpha = rbfSolveAlpha ell lambdaRbf xsTrain ysTrain
-      weights = basisSolveWeights lambdaBasis xsTrain ysTrain
+      alpha =
+        let gram =
+              forIx @(IxProd (IxFin NTrain) (IxFin NTrain)) $ \p@(IxPair i j) ->
+                rbfKernelExpr ell (xsTrain ! i) (xsTrain ! j) + lambdaRbf * (eyeTab ! p)
+         in if rbfPos then choleskySolve gram ysTrain else solveLinearST gram ysTrain
+      phiTrain = basisDesignMatrix xsTrain
+      weights =
+        let phiT = transposeTab phiTrain
+            gram = liftA2 (+) (matmul phiT phiTrain) (fmap (lambdaBasis *) eyeTab)
+            rhs = matvec phiT ysTrain
+         in if basisPos then choleskySolve gram rhs else solveLinearST gram rhs
       yRbfGrid = rbfPredict ell xsTrain alpha xGrid
       yBasisGrid = basisPredict weights xGrid
-      yRbfTrain = rbfPredict ell xsTrain alpha xsTrain
-      yBasisTrain = basisPredict weights xsTrain
+      -- Exact algebraic identity: (K + lambda I) alpha = y => K alpha = y - lambda alpha
+      yRbfTrain = forIx @(IxFin NTrain) (\i -> (ysTrain ! i) - lambdaRbf * (alpha ! i))
+      yBasisTrain = matvec phiTrain weights
       metrics =
         tabFromList @(IxFin 4)
           [ sqrt (mseExpr yRbfGrid yTrueGrid),
@@ -254,6 +269,17 @@ fitAndEvaluateRegression xsTrain ysTrain ell lambdaRbf lambdaBasis =
         let mIx = IxOrd (select (rOrd .< nEvalOrd) rOrd 0)
             gridRow = tabFromList @(IxFin 4) [xGrid ! mIx, yRbfGrid ! mIx, yBasisGrid ! mIx, yTrueGrid ! mIx]
          in select (rOrd .< nEvalOrd) (gridRow ! cIx) (metrics ! cIx)
+
+-- | Fit both RBF kernel ridge and Fourier+linear basis ridge models and pack
+-- the @(NEval + 1) x 4@ evaluation + metrics table.
+fitAndEvaluateRegression ::
+  VectorTab NTrain (Expr Double) ->
+  VectorTab NTrain (Expr Double) ->
+  Expr Double ->
+  Expr Double ->
+  Expr Double ->
+  MatrixTab 201 4 (Expr Double)
+fitAndEvaluateRegression = fitAndEvaluateRegressionWith False False
 
 runRegressionWith :: CommonOpts -> RegressionConfig -> IO RegressionResult
 runRegressionWith opts cfg = do
@@ -271,7 +297,7 @@ runRegressionWith opts cfg = do
       opts
       bCfg
       emptyDimEnv
-      fitAndEvaluateRegression
+      (fitAndEvaluateRegressionWith (rcRbfLambda cfg > 0.0) (rcBasisLambda cfg > 0.0))
       xsVec
       ysVec
       (rcRbfLengthscale cfg)

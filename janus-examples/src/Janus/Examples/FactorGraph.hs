@@ -58,14 +58,19 @@ import Janus.Tensor
     Expr,
     IxExpr (IxConst, IxOrd, IxPair),
     IxFin,
+    IxProd,
+    IxSum,
     IxTerm,
+    IxUnit,
     LogSR,
     MatrixTab,
     StandardSR,
+    Tab,
     Tensor3Tab,
     TensorSemiring,
     TropicalMaxSR,
     VectorTab,
+    concatTab,
     contractScalarWith,
     contractWith,
     emptyDimEnv,
@@ -77,7 +82,7 @@ import Janus.Tensor
     (.*),
     (.==),
   )
-import Janus.Tensor.AD (grad)
+import Janus.Tensor.AD (grad, valueAndGrad)
 import System.FilePath ((</>))
 import System.Random.SplitMix (mkSMGen, nextDouble)
 import Text.Printf (printf)
@@ -324,13 +329,26 @@ runFactorGraph opts cfg = do
       p23Vec = fgpPsi23 fgp
       thVec = fgpTheta012 fgp
 
-  -- 1) LogSR: exact log Z and open-axis unnormalized log-marginals
-  logZ <- runTensorWith opts bCfg emptyDimEnv (contractFactorGraph @LogSR) uVec p01Vec p12Vec p23Vec thVec
+  -- 1 & 2) Fused LogSR log Z + reverse-mode AD marginals in ONE valueAndGrad launch,
+  --        plus open-axis unnormalized log-marginals
+  vgOut <-
+    runTensorWith
+      opts
+      bCfg
+      emptyDimEnv
+      ( \u p01 p12 p23 th ->
+          let (lz, g) = valueAndGrad (\u' -> contractFactorGraph @LogSR u' p01 p12 p23 th) u
+           in concatTab (forIx @IxUnit (const lz)) g :: Tab (IxSum IxUnit (IxProd (IxFin NNodes) (IxFin NStates))) (Expr Double)
+      )
+      uVec
+      p01Vec
+      p12Vec
+      p23Vec
+      thVec
+  let logZ = vgOut VS.! 0
+      margsAD = VS.slice 1 24 vgOut
   unnormLogMargs <- runTensorWith opts bCfg emptyDimEnv (contractNodeMarginals @LogSR) uVec p01Vec p12Vec p23Vec thVec
   let margsContract = VS.map (\lm -> exp (lm - logZ)) unnormLogMargs
-
-  -- 2) Reverse-mode AD through NContract @LogSR: d(log Z)/d(phi_t(s)) = P(x_t = s)
-  margsAD <- runTensorWith opts bCfg emptyDimEnv logPartitionAndAdMarginals uVec p01Vec p12Vec p23Vec thVec
 
   -- 3) TropicalMaxSR: exact Viterbi / MAP joint score and max-marginals
   mapScore <- runTensorWith opts bCfg emptyDimEnv (contractFactorGraph @TropicalMaxSR) uVec p01Vec p12Vec p23Vec thVec

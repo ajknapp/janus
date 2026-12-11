@@ -99,9 +99,10 @@ odeintDopri5WithSteps atol rtol maxSteps dyn z0 t0 ts = runTensorST $ do
   dtRef <- newTRef initDt
   idxRef <- newTRef (0 :: Expr Int64)
   stepRef <- newTRef (0 :: Expr Int64)
+  errSumRef <- newTRef (0.0 :: Expr Double)
 
   let safeEvalIdx = select (peekTRef idxRef .< nEvalE) (peekTRef idxRef) lastEvalIdx
-      writeD m tab = forST_ @d (\i -> writeMTab m i (tab ! i))
+      writeD m tab = parForST_ @d (\i -> writeMTab m i (tab ! i))
       linComb dt wks = forIx @d $ \i ->
         foldl' (\acc (w, kTab) -> acc + lit w * (liveMTab kTab ! i)) 0.0 wks * dt
       tableau =
@@ -125,7 +126,7 @@ odeintDopri5WithSteps atol rtol maxSteps dyn z0 t0 ts = runTensorST $ do
   -- Record any initial evaluation times matching t0.
   whileSTM (pure (peekTRef idxRef .< nEvalE .&& (ts ! IxOrd safeEvalIdx) .<= peekTRef tRef)) $ do
     curIdx <- readTRef idxRef
-    forST_ @d (\i -> writeMTab outTab (IxInL (IxPair (IxOrd curIdx) i)) (liveMTab yCur ! i))
+    parForST_ @d (\i -> writeMTab outTab (IxInL (IxPair (IxOrd curIdx) i)) (liveMTab yCur ! i))
     writeTRef idxRef (curIdx + 1)
 
   -- Dormand-Prince RK5(4) adaptive integration loop.
@@ -146,13 +147,14 @@ odeintDopri5WithSteps atol rtol maxSteps dyn z0 t0 ts = runTensorST $ do
     writeD yNext (liftA2 (+) (liveMTab yCur) (linComb dt solWeights))
     writeD fNext (dyn (liveMTab yNext) tNext)
 
-    -- Functional RMS normalized error estimate
+    -- Parallel RMS normalized error estimate via sumST (evaluated once per step)
     let errTab = linComb dt errWeights
-        errSum = sumIx @d $ \i ->
-          let tol = lit atol + lit rtol * maxE (abs (liveMTab yCur ! i)) (abs (liveMTab yNext ! i))
-              r = (errTab ! i) / tol
-           in r * r
-        errRatio = sqrt (errSum / castT dSizeE)
+    sumST errSumRef $ \i ->
+      let tol = lit atol + lit rtol * maxE (abs (liveMTab yCur ! i)) (abs (liveMTab yNext ! i))
+          r = (errTab ! i) / tol
+       in r * r
+    errSum <- readTRef errSumRef
+    let errRatio = sqrt (errSum / castT dSizeE)
         safeErr = select (errRatio .<= 1.0e-16) 1.0e-16 errRatio
         rawFactor = select (errRatio .<= 1.0e-16) 5.0 (0.9 * (safeErr ** (-0.2)))
 
@@ -162,7 +164,7 @@ odeintDopri5WithSteps atol rtol maxSteps dyn z0 t0 ts = runTensorST $ do
         curIdx <- readTRef idxRef
         let theta = select (dt .> 1.0e-15) (clampE 0.0 1.0 (((ts ! IxOrd curIdx) - tCur) / dt)) 1.0
             interp = fit4thOrderPoly (liveMTab yCur) (liveMTab yNext) (liveMTab yMid) (liveMTab fCur) (liveMTab fNext) dt theta
-        forST_ @d (\i -> writeMTab outTab (IxInL (IxPair (IxOrd curIdx) i)) (interp ! i))
+        parForST_ @d (\i -> writeMTab outTab (IxInL (IxPair (IxOrd curIdx) i)) (interp ! i))
         writeTRef idxRef (curIdx + 1)
       writeD yCur (liveMTab yNext)
       writeD fCur (liveMTab fNext)

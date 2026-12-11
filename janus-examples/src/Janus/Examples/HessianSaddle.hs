@@ -34,6 +34,7 @@ module Janus.Examples.HessianSaddle
   )
 where
 
+import Data.Int (Int64)
 import qualified Data.Vector.Storable as VS
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
@@ -48,6 +49,7 @@ import Janus.Examples.Common.Plot
     writeCSV,
     writeLineSVGWith,
   )
+import Janus.Examples.Common.Tensor (maxE, runIterate)
 import Janus.Tensor
   ( Expr,
     IxExpr (IxConst, IxOrd, IxPair),
@@ -63,8 +65,12 @@ import Janus.Tensor
     emptyDimEnv,
     forIx,
     lit,
+    select,
     tabFromList,
     (!),
+    (.<),
+    (.==),
+    (.>),
   )
 import Janus.Tensor.AD
   ( grad,
@@ -148,20 +154,82 @@ mullerBrownGrid =
         y = -0.2 + 2.2 * castT row / 63.0
      in mullerBrownPotential (tabFromList @Ix2 [x, y])
 
+-- | Batched 4-way HVP + dense Hessian + Hessian diagonal probe kernel
+-- (replaces 5 separate host launches with 1 launch).
+probeHessianBundle ::
+  VectorTab 2 (Expr Double) ->
+  VectorTab 2 (Expr Double) ->
+  Tab (IxSum (IxSum (IxSum Ix2 Ix2) Ix2) (IxSum (IxProd Ix2 Ix2) Ix2)) (Expr Double)
+probeHessianBundle probe vDir =
+  let hvpFR = hvp mullerBrownPotential probe vDir
+      hvpRF = vhp mullerBrownPotential probe vDir
+      hvpRR = hvpRevOverRev mullerBrownPotential probe vDir
+      hMat = hessian mullerBrownPotential probe
+      hDiag = hessianDiag mullerBrownPotential probe
+   in concatTab (concatTab (concatTab hvpFR hvpRF) hvpRR) (concatTab hMat hDiag)
+
+-- | Batched dual critical-point search step for 'runIterate': advances both
+-- the local-minimum (Morse 0) and transition-state saddle (Morse 1) searches
+-- simultaneously inside a single compiled loop with zero host round-trips.
+type DualSearchState = IxProd Ix2 Ix2
+
+type DualSearchDiag = IxProd Ix2 (IxFin 6)
+
+dualCriticalStep ::
+  Expr Double ->
+  Expr Int64 ->
+  Tab DualSearchState (Expr Double) ->
+  Tab (IxSum DualSearchState DualSearchDiag) (Expr Double)
+dualCriticalStep stepCap _ st =
+  let stepOne isSaddle pt =
+        let jet = evalJetAndSpec pt
+            e = jet ! IxOrd 0
+            gx = jet ! IxOrd 1
+            gy = jet ! IxOrd 2
+            l1 = jet ! IxOrd 3
+            l2 = jet ! IxOrd 4
+            q1x = jet ! IxOrd 5
+            q2x = jet ! IxOrd 6
+            q1y = jet ! IxOrd 7
+            q2y = jet ! IxOrd 8
+            gNorm = sqrt (gx * gx + gy * gy)
+            done = gNorm .< 1.0e-10
+            g1 = gx * q1x + gy * q1y
+            g2 = gx * q2x + gy * q2y
+            s1 =
+              if isSaddle
+                then negate (g1 / select (l1 .< -1.0e-4) l1 (negate (maxE 0.5 (abs l1))))
+                else negate (g1 / maxE 0.5 (abs l1))
+            s2 = negate (g2 / select (l2 .> 1.0e-4) l2 (maxE 0.5 (abs l2)))
+            dxRaw = s1 * q1x + s2 * q2x
+            dyRaw = s1 * q1y + s2 * q2y
+            nrm = sqrt (dxRaw * dxRaw + dyRaw * dyRaw)
+            scale = select (nrm .> stepCap) (stepCap / maxE 1.0e-30 nrm) 1.0
+            nx = select done (pt ! IxConst 0) ((pt ! IxConst 0) + dxRaw * scale)
+            ny = select done (pt ! IxConst 1) ((pt ! IxConst 1) + dyRaw * scale)
+         in (tabFromList @Ix2 [nx, ny], tabFromList @(IxFin 6) [pt ! IxConst 0, pt ! IxConst 1, e, gNorm, l1, l2])
+      ptMin = forIx @Ix2 (\c -> st ! IxPair (IxConst 0) c)
+      ptSad = forIx @Ix2 (\c -> st ! IxPair (IxConst 1) c)
+      (nextMin, diagMin) = stepOne False ptMin
+      (nextSad, diagSad) = stepOne True ptSad
+      nextSt = forIx @DualSearchState (\(IxPair (IxOrd r) c) -> select (r .== 0) (nextMin ! c) (nextSad ! c))
+      diag = forIx @DualSearchDiag (\(IxPair (IxOrd r) c) -> select (r .== 0) (diagMin ! c) (diagSad ! c))
+   in concatTab nextSt diag
+
 runHessianSaddle :: CommonOpts -> HessianSaddleConfig -> IO HessianSaddleResult
 runHessianSaddle opts cfg = do
   bCfg <- mkCBuildConfig opts
   let probe = VS.fromList [-0.4, 0.9 :: Double]
       vDir = VS.fromList [0.7, -0.6 :: Double]
 
-  -- 1. Verify 4-way higher-order HVP parity + hessianDiag parity
-  hvpFR <- runTensorWith opts bCfg emptyDimEnv (hvp mullerBrownPotential) probe vDir
-  hvpRF <- runTensorWith opts bCfg emptyDimEnv (vhp mullerBrownPotential) probe vDir
-  hvpRR <- runTensorWith opts bCfg emptyDimEnv (hvpRevOverRev mullerBrownPotential) probe vDir
-  hMat <- runTensorWith opts bCfg emptyDimEnv (hessian mullerBrownPotential) probe
-  hDiag <- runTensorWith opts bCfg emptyDimEnv (hessianDiag mullerBrownPotential) probe
-
-  let hDenseV =
+  -- 1. Verify 4-way higher-order HVP parity + hessianDiag parity in ONE launch
+  probeOut <- runTensorWith opts bCfg emptyDimEnv probeHessianBundle probe vDir
+  let hvpFR = VS.slice 0 2 probeOut
+      hvpRF = VS.slice 2 2 probeOut
+      hvpRR = VS.slice 4 2 probeOut
+      hMat = VS.slice 6 4 probeOut
+      hDiag = VS.slice 10 2 probeOut
+      hDenseV =
         VS.fromList
           [ (hMat VS.! 0) * (vDir VS.! 0) + (hMat VS.! 1) * (vDir VS.! 1),
             (hMat VS.! 2) * (vDir VS.! 0) + (hMat VS.! 3) * (vDir VS.! 1)
@@ -172,50 +240,57 @@ runHessianSaddle opts cfg = do
       errDense = relErr hvpFR hDenseV
       errDiag = max (abs ((hDiag VS.! 0) - (hMat VS.! 0))) (abs ((hDiag VS.! 1) - (hMat VS.! 3)))
 
-  -- Helper evaluating (E, gx, gy, l1, l2, q00, q01, q10, q11)
-  let evalSpec pt = do
-        out <- runTensorWith opts bCfg emptyDimEnv evalJetAndSpec pt
-        pure
-          ( out VS.! 0,
-            (out VS.! 1, out VS.! 2),
-            (out VS.! 3, out VS.! 4),
-            ((out VS.! 5, out VS.! 7), (out VS.! 6, out VS.! 8)) -- columns q1, q2
-          )
-      capStep dx dy =
-        let nrm = sqrt (dx * dx + dy * dy)
-            cap = hscStepCap cfg
-         in if nrm > cap then (dx * cap / nrm, dy * cap / nrm) else (dx, dy)
+  -- 2. Locate global minimum and transition-state saddle concurrently in ONE compiled runIterate!
+  let maxIters = hscMaxIters cfg
+      st0 = VS.fromList [-0.35, 1.25, -0.75, 0.72 :: Double]
+  (finSt, stepDiags) <-
+    runIterate @DualSearchState @DualSearchDiag
+      opts
+      bCfg
+      emptyDimEnv
+      maxIters
+      (dualCriticalStep (lit (hscStepCap cfg)))
+      st0
+  -- Evaluate final critical points' exact jet & spectrum in ONE launch
+  finDiag <-
+    runTensorWith
+      opts
+      bCfg
+      emptyDimEnv
+      ( \(st :: Tab DualSearchState (Expr Double)) ->
+          let evalD r =
+                let pt = forIx @Ix2 (\c -> st ! IxPair (IxConst r) c)
+                    jet = evalJetAndSpec pt
+                    gx = jet ! IxOrd 1
+                    gy = jet ! IxOrd 2
+                 in tabFromList @(IxFin 6) [pt ! IxConst 0, pt ! IxConst 1, jet ! IxOrd 0, sqrt (gx * gx + gy * gy), jet ! IxOrd 3, jet ! IxOrd 4]
+              d0 = evalD 0
+              d1 = evalD 1
+           in forIx @DualSearchDiag (\(IxPair (IxOrd r) c) -> select (r .== 0) (d0 ! c) (d1 ! c))
+      )
+      finSt
 
-      -- Mode: isSaddle=False minimizes along both eigenmodes; isSaddle=True ascends mode 1, descends mode 2
-      searchCritical isSaddle startPt = go (0 :: Int) startPt []
-        where
-          go k pt acc = do
-            (e, (gx, gy), (l1, l2), ((q1x, q1y), (q2x, q2y))) <- evalSpec pt
-            let gNorm = sqrt (gx * gx + gy * gy)
-                rec = (k, pt VS.! 0, pt VS.! 1, e)
-                morse = (if l1 < -1.0e-9 then 1 else 0) + (if l2 < -1.0e-9 then 1 else 0)
-            if k >= hscMaxIters cfg || gNorm < 1.0e-10
-              then
-                pure
-                  ( CriticalPoint (pt VS.! 0) (pt VS.! 1) e gNorm l1 l2 morse,
-                    reverse (rec : acc)
-                  )
-              else do
-                let g1 = gx * q1x + gy * q1y
-                    g2 = gx * q2x + gy * q2y
-                    -- Eigenvalue shift for safe descent / saddle-mode ascent
-                    s1 =
-                      if isSaddle
-                        then negate (g1 / (if l1 < -1.0e-4 then l1 else -max 0.5 (abs l1)))
-                        else negate (g1 / max 0.5 (abs l1))
-                    s2 = negate (g2 / (if l2 > 1.0e-4 then l2 else max 0.5 (abs l2)))
-                    (dx, dy) = capStep (s1 * q1x + s2 * q2x) (s1 * q1y + s2 * q2y)
-                    nextPt = VS.fromList [(pt VS.! 0) + dx, (pt VS.! 1) + dy]
-                go (k + 1) nextPt (rec : acc)
-
-  -- 2. Locate global minimum near (-0.558, 1.442) and transition-state saddle near (-0.822, 0.624)
-  (minCP, minPath) <- searchCritical False (VS.fromList [-0.35, 1.25 :: Double])
-  (sadCP, sadPath) <- searchCritical True (VS.fromList [-0.75, 0.72 :: Double])
+  let extractTrack :: Int -> (CriticalPoint, [(Int, Double, Double, Double)])
+      extractTrack modeIdx =
+        let rowAt k =
+              let (vec, base) =
+                    if k < maxIters
+                      then (stepDiags, k * 12 + modeIdx * 6)
+                      else (finDiag, modeIdx * 6)
+               in (k, vec VS.! base, vec VS.! (base + 1), vec VS.! (base + 2), vec VS.! (base + 3), vec VS.! (base + 4), vec VS.! (base + 5))
+            allRows = [rowAt k | k <- [0 .. maxIters]]
+            trim [] = []
+            trim (r@(_, _, _, _, gn, _, _) : rs)
+              | gn < 1.0e-10 = [r]
+              | otherwise = r : trim rs
+            trimmed = trim allRows
+            (_, fx, fy, fe, fgn, fl1, fl2) = last trimmed
+            morse = (if fl1 < -1.0e-9 then 1 else 0) + (if fl2 < -1.0e-9 then 1 else 0)
+            cp = CriticalPoint fx fy fe fgn fl1 fl2 morse
+            path = [(k, x, y, e) | (k, x, y, e, _, _, _) <- trimmed]
+         in (cp, path)
+      (minCP, minPath) = extractTrack 0
+      (sadCP, sadPath) = extractTrack 1
 
   -- 3. Evaluate 64x64 surface grid for PNG rendering
   surfGrid <- runTensorWith opts bCfg emptyDimEnv (\(_ :: VectorTab 1 (Expr Double)) -> mullerBrownGrid) (VS.singleton 0.0)

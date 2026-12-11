@@ -178,10 +178,17 @@ parseCommonOpts slug extraParser = do
   execParser parserInfo
 
 -- | Create the C cache directory if needed and return a configured 'CBuildConfig'.
+-- Passes @-ffp-contract=off@ so GCC preserves strict IEEE-754 double rounding
+-- alongside AVX2\/BLIS\/Argobots parallelism (maintaining exact IO-vs-C parity).
 mkCBuildConfig :: CommonOpts -> IO CBuildConfig
 mkCBuildConfig opts = do
   createDirectoryIfMissing True (optCacheDir opts)
-  pure (defaultCBuildConfig { _cBuildConfigCacheDir = optCacheDir opts })
+  pure
+    ( defaultCBuildConfig
+        { _cBuildConfigCacheDir = optCacheDir opts,
+          _cBuildConfigCFlags = _cBuildConfigCFlags defaultCBuildConfig ++ ["-ffp-contract=off"]
+        }
+    )
 
 -- | Build the CPU 'CompileConfig' corresponding to 'optOptimizer'.
 mkCompileConfig :: CommonOpts -> CompileConfig

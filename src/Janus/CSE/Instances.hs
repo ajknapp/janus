@@ -32,11 +32,12 @@ module Janus.CSE.Instances
 where
 
 import Control.Monad.Reader (MonadReader (..))
+import qualified Data.Bits as Bits
 import qualified Data.ByteString as BS
 import Data.Coerce (Coercible)
 import Data.Complex (Complex)
 import Data.Functor.Identity (Identity (..))
-import Data.Int (Int32, Int64, Int8)
+import Data.Int (Int16, Int32, Int64, Int8)
 import qualified Data.Kind as K
 import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
@@ -46,8 +47,8 @@ import Data.Semilattice.Meet (Meet (..))
 import Data.Semilattice.Upper (Upper (..))
 import qualified Data.Sequence as Seq
 import Data.Type.Equality ((:~:) (Refl), testEquality)
-import Data.Typeable (Typeable)
-import Data.Word (Word32, Word64, Word8)
+import Data.Typeable (Typeable, eqT)
+import Data.Word (Word16, Word32, Word64, Word8)
 import Foreign.C (CFile, CInt, CString)
 import Foreign.Ptr (Ptr)
 import Foreign.Storable (Storable)
@@ -195,17 +196,102 @@ ternOpTyped tag imms canTrap fn x y z =
     (\(HCons vx (HCons vy (HCons vz HNil))) -> fn vx vy vz)
 
 --------------------------------------------------------------------------------
+-- Exact Integral / Bitwise Constant Folding Helpers (Zero Float Rewrites)
+--------------------------------------------------------------------------------
+
+-- | Wrap an arbitrary 'Integer' into the exact finite-width integer value of
+-- type @a@, returning 'Nothing' for non-integral types (floats, complexes, etc.)
+-- so floating-point IEEE-754 semantics are never altered by algebraic folding.
+wrapIntTy :: forall a. (Typeable a) => Integer -> Maybe Integer
+wrapIntTy n
+  | Just Refl <- eqT @a @Int64 = Just (toInteger (fromInteger n :: Int64))
+  | Just Refl <- eqT @a @Int32 = Just (toInteger (fromInteger n :: Int32))
+  | Just Refl <- eqT @a @Int16 = Just (toInteger (fromInteger n :: Int16))
+  | Just Refl <- eqT @a @Int8 = Just (toInteger (fromInteger n :: Int8))
+  | Just Refl <- eqT @a @Word64 = Just (toInteger (fromInteger n :: Word64))
+  | Just Refl <- eqT @a @Word32 = Just (toInteger (fromInteger n :: Word32))
+  | Just Refl <- eqT @a @Word16 = Just (toInteger (fromInteger n :: Word16))
+  | Just Refl <- eqT @a @Word8 = Just (toInteger (fromInteger n :: Word8))
+  | otherwise = Nothing
+
+isSignedMinBoundTy :: forall a. (Typeable a) => Integer -> Bool
+isSignedMinBoundTy n
+  | Just Refl <- eqT @a @Int64 = n == toInteger (minBound :: Int64)
+  | Just Refl <- eqT @a @Int32 = n == toInteger (minBound :: Int32)
+  | Just Refl <- eqT @a @Int16 = n == toInteger (minBound :: Int16)
+  | Just Refl <- eqT @a @Int8 = n == toInteger (minBound :: Int8)
+  | otherwise = False
+
+evalBitsBinTy ::
+  forall a.
+  (Typeable a) =>
+  (forall b. (Bits.FiniteBits b, Integral b) => b -> b -> Maybe b) ->
+  Integer ->
+  Integer ->
+  Maybe Integer
+evalBitsBinTy f x y
+  | Just Refl <- eqT @a @Word64 = toInteger <$> f (fromInteger x :: Word64) (fromInteger y :: Word64)
+  | Just Refl <- eqT @a @Word32 = toInteger <$> f (fromInteger x :: Word32) (fromInteger y :: Word32)
+  | Just Refl <- eqT @a @Word16 = toInteger <$> f (fromInteger x :: Word16) (fromInteger y :: Word16)
+  | Just Refl <- eqT @a @Word8 = toInteger <$> f (fromInteger x :: Word8) (fromInteger y :: Word8)
+  | Just Refl <- eqT @a @Int64 = toInteger <$> f (fromInteger x :: Int64) (fromInteger y :: Int64)
+  | Just Refl <- eqT @a @Int32 = toInteger <$> f (fromInteger x :: Int32) (fromInteger y :: Int32)
+  | Just Refl <- eqT @a @Int16 = toInteger <$> f (fromInteger x :: Int16) (fromInteger y :: Int16)
+  | Just Refl <- eqT @a @Int8 = toInteger <$> f (fromInteger x :: Int8) (fromInteger y :: Int8)
+  | otherwise = Nothing
+
+evalBitsNotTy :: forall a. (Typeable a) => Integer -> Maybe Integer
+evalBitsNotTy x
+  | Just Refl <- eqT @a @Word64 = Just (toInteger (Bits.complement (fromInteger x :: Word64)))
+  | Just Refl <- eqT @a @Word32 = Just (toInteger (Bits.complement (fromInteger x :: Word32)))
+  | Just Refl <- eqT @a @Word16 = Just (toInteger (Bits.complement (fromInteger x :: Word16)))
+  | Just Refl <- eqT @a @Word8 = Just (toInteger (Bits.complement (fromInteger x :: Word8)))
+  | Just Refl <- eqT @a @Int64 = Just (toInteger (Bits.complement (fromInteger x :: Int64)))
+  | Just Refl <- eqT @a @Int32 = Just (toInteger (Bits.complement (fromInteger x :: Int32)))
+  | Just Refl <- eqT @a @Int16 = Just (toInteger (Bits.complement (fromInteger x :: Int16)))
+  | Just Refl <- eqT @a @Int8 = Just (toInteger (Bits.complement (fromInteger x :: Int8)))
+  | otherwise = Nothing
+
+--------------------------------------------------------------------------------
 -- Scalar & Algebraic Expression Instances on `CSEExp e`
 --------------------------------------------------------------------------------
 
 instance {-# OVERLAPPABLE #-} (Num (e a), CSETyped e a) => Num (CSEExp e a) where
-  (+) = binOpTyped "Num.+" [] False (+)
-  (-) = binOpTyped "Num.-" [] False (-)
-  (*) = binOpTyped "Num.*" [] False (*)
-  negate = unOpTyped "Num.negate" [] False negate
-  abs = unOpTyped "Num.abs" [] False abs
-  signum = unOpTyped "Num.signum" [] False signum
-  fromInteger n = litTyped "Num.fromInteger" [encodeInteger n] (fromInteger n)
+  a + b =
+    case (emConstVal (expMeta a), emConstVal (expMeta b)) of
+      (Just (CVInt x), Just (CVInt y)) | Just w <- wrapIntTy @a (x + y) -> fromInteger w
+      (_, Just (CVInt 0)) | Just _ <- wrapIntTy @a 0 -> a
+      (Just (CVInt 0), _) | Just _ <- wrapIntTy @a 0 -> b
+      _ -> binOpTyped "Num.+" [] False (+) a b
+  a - b =
+    case (emConstVal (expMeta a), emConstVal (expMeta b)) of
+      (Just (CVInt x), Just (CVInt y)) | Just w <- wrapIntTy @a (x - y) -> fromInteger w
+      (_, Just (CVInt 0)) | Just _ <- wrapIntTy @a 0 -> a
+      _ -> binOpTyped "Num.-" [] False (-) a b
+  a * b =
+    case (emConstVal (expMeta a), emConstVal (expMeta b)) of
+      (Just (CVInt x), Just (CVInt y)) | Just w <- wrapIntTy @a (x * y) -> fromInteger w
+      (_, Just (CVInt 1)) | Just _ <- wrapIntTy @a 1 -> a
+      (Just (CVInt 1), _) | Just _ <- wrapIntTy @a 1 -> b
+      (_, Just (CVInt 0)) | Just _ <- wrapIntTy @a 0, not (emHasTrapOrFix (expMeta a)) -> fromInteger 0
+      (Just (CVInt 0), _) | Just _ <- wrapIntTy @a 0, not (emHasTrapOrFix (expMeta b)) -> fromInteger 0
+      _ -> binOpTyped "Num.*" [] False (*) a b
+  negate a =
+    case emConstVal (expMeta a) of
+      Just (CVInt x) | Just w <- wrapIntTy @a (negate x) -> fromInteger w
+      _ -> unOpTyped "Num.negate" [] False negate a
+  abs a =
+    case emConstVal (expMeta a) of
+      Just (CVInt x) | not (isSignedMinBoundTy @a x), Just w <- wrapIntTy @a (abs x) -> fromInteger w
+      _ -> unOpTyped "Num.abs" [] False abs a
+  signum a =
+    case emConstVal (expMeta a) of
+      Just (CVInt x) | Just w <- wrapIntTy @a (signum x) -> fromInteger w
+      _ -> unOpTyped "Num.signum" [] False signum a
+  fromInteger n =
+    case wrapIntTy @a n of
+      Just w -> mkExpConstLit (CVInt w) "Num.fromInteger" [encodeInteger w] (directBind @e @a) (fromInteger w)
+      Nothing -> litTyped "Num.fromInteger" [encodeInteger n] (fromInteger n)
 
 instance {-# OVERLAPPABLE #-} (Bounded (e a), CSETyped e a) => Bounded (CSEExp e a) where
   minBound = litTyped "Bounded.minBound" [] minBound
@@ -260,87 +346,166 @@ instance {-# OVERLAPPABLE #-} (Lower (e a), CSETyped e a) => Lower (CSEExp e a) 
   lowerBound = litTyped "Lower.lowerBound" [] lowerBound
 
 instance {-# OVERLAPPING #-} (Lower (e Bool)) => Lower (CSEExp e Bool) where
-  lowerBound = mkExpLit "Bool.false" [] (Just (TR.typeRep @Bool, BindBool)) lowerBound
+  lowerBound = mkExpConstLit (CVBool False) "Bool.false" [] (Just (TR.typeRep @Bool, BindBool)) lowerBound
 
 instance {-# OVERLAPPABLE #-} (Upper (e a), CSETyped e a) => Upper (CSEExp e a) where
   upperBound = litTyped "Upper.upperBound" [] upperBound
 
 instance {-# OVERLAPPING #-} (Upper (e Bool)) => Upper (CSEExp e Bool) where
-  upperBound = mkExpLit "Bool.true" [] (Just (TR.typeRep @Bool, BindBool)) upperBound
+  upperBound = mkExpConstLit (CVBool True) "Bool.true" [] (Just (TR.typeRep @Bool, BindBool)) upperBound
 
 instance (ExpBool e) => ExpBool (CSEExp e) where
-  false = mkExpLit "Bool.false" [] (Just (TR.typeRep @Bool, BindBool)) false
-  true = mkExpLit "Bool.true" [] (Just (TR.typeRep @Bool, BindBool)) true
+  false = mkExpConstLit (CVBool False) "Bool.false" [] (Just (TR.typeRep @Bool, BindBool)) false
+  true = mkExpConstLit (CVBool True) "Bool.true" [] (Just (TR.typeRep @Bool, BindBool)) true
   land a b = mkExpShortCircuit SCLand a b land
   lor a b = mkExpShortCircuit SCLor a b lor
   lnot a =
-    mkExpOp
-      "ExpBool.lnot"
-      []
-      False
-      (Just (TR.typeRep @Bool, BindBool))
-      (HCons a HNil)
-      (\(HCons va HNil) -> lnot va)
+    case emConstVal (expMeta a) of
+      Just (CVBool True) -> false
+      Just (CVBool False) -> true
+      _ ->
+        mkExpOp
+          "ExpBool.lnot"
+          []
+          False
+          (Just (TR.typeRep @Bool, BindBool))
+          (HCons a HNil)
+          (\(HCons va HNil) -> lnot va)
 
 instance (ExpEq e a) => ExpEq (CSEExp e) a where
   eq a b =
-    mkExpOp
-      "ExpEq.eq"
-      []
-      False
-      (Just (TR.typeRep @Bool, BindBool))
-      (HCons a (HCons b HNil))
-      (\(HCons va (HCons vb HNil)) -> eq va vb)
+    let mC = case (emConstVal (expMeta a), emConstVal (expMeta b)) of
+          (Just (CVInt x), Just (CVInt y)) -> Just (CVBool (x == y))
+          (Just (CVBool x), Just (CVBool y)) -> Just (CVBool (x == y))
+          _ -> Nothing
+     in mkExpOpWithConst
+          mC
+          "ExpEq.eq"
+          []
+          False
+          (Just (TR.typeRep @Bool, BindBool))
+          (HCons a (HCons b HNil))
+          (\(HCons va (HCons vb HNil)) -> eq va vb)
   ne a b =
-    mkExpOp
-      "ExpEq.ne"
-      []
-      False
-      (Just (TR.typeRep @Bool, BindBool))
-      (HCons a (HCons b HNil))
-      (\(HCons va (HCons vb HNil)) -> ne va vb)
+    let mC = case (emConstVal (expMeta a), emConstVal (expMeta b)) of
+          (Just (CVInt x), Just (CVInt y)) -> Just (CVBool (x /= y))
+          (Just (CVBool x), Just (CVBool y)) -> Just (CVBool (x /= y))
+          _ -> Nothing
+     in mkExpOpWithConst
+          mC
+          "ExpEq.ne"
+          []
+          False
+          (Just (TR.typeRep @Bool, BindBool))
+          (HCons a (HCons b HNil))
+          (\(HCons va (HCons vb HNil)) -> ne va vb)
 
 instance (ExpOrd e a) => ExpOrd (CSEExp e) a where
   lt a b =
-    mkExpOp
-      "ExpOrd.lt"
-      []
-      False
-      (Just (TR.typeRep @Bool, BindBool))
-      (HCons a (HCons b HNil))
-      (\(HCons va (HCons vb HNil)) -> lt va vb)
+    let mC = case (emConstVal (expMeta a), emConstVal (expMeta b)) of
+          (Just (CVInt x), Just (CVInt y)) -> Just (CVBool (x < y))
+          _ -> Nothing
+     in mkExpOpWithConst
+          mC
+          "ExpOrd.lt"
+          []
+          False
+          (Just (TR.typeRep @Bool, BindBool))
+          (HCons a (HCons b HNil))
+          (\(HCons va (HCons vb HNil)) -> lt va vb)
   le a b =
-    mkExpOp
-      "ExpOrd.le"
-      []
-      False
-      (Just (TR.typeRep @Bool, BindBool))
-      (HCons a (HCons b HNil))
-      (\(HCons va (HCons vb HNil)) -> le va vb)
+    let mC = case (emConstVal (expMeta a), emConstVal (expMeta b)) of
+          (Just (CVInt x), Just (CVInt y)) -> Just (CVBool (x <= y))
+          _ -> Nothing
+     in mkExpOpWithConst
+          mC
+          "ExpOrd.le"
+          []
+          False
+          (Just (TR.typeRep @Bool, BindBool))
+          (HCons a (HCons b HNil))
+          (\(HCons va (HCons vb HNil)) -> le va vb)
   gt a b =
-    mkExpOp
-      "ExpOrd.gt"
-      []
-      False
-      (Just (TR.typeRep @Bool, BindBool))
-      (HCons a (HCons b HNil))
-      (\(HCons va (HCons vb HNil)) -> gt va vb)
+    let mC = case (emConstVal (expMeta a), emConstVal (expMeta b)) of
+          (Just (CVInt x), Just (CVInt y)) -> Just (CVBool (x > y))
+          _ -> Nothing
+     in mkExpOpWithConst
+          mC
+          "ExpOrd.gt"
+          []
+          False
+          (Just (TR.typeRep @Bool, BindBool))
+          (HCons a (HCons b HNil))
+          (\(HCons va (HCons vb HNil)) -> gt va vb)
   ge a b =
-    mkExpOp
-      "ExpOrd.ge"
-      []
-      False
-      (Just (TR.typeRep @Bool, BindBool))
-      (HCons a (HCons b HNil))
-      (\(HCons va (HCons vb HNil)) -> ge va vb)
+    let mC = case (emConstVal (expMeta a), emConstVal (expMeta b)) of
+          (Just (CVInt x), Just (CVInt y)) -> Just (CVBool (x >= y))
+          _ -> Nothing
+     in mkExpOpWithConst
+          mC
+          "ExpOrd.ge"
+          []
+          False
+          (Just (TR.typeRep @Bool, BindBool))
+          (HCons a (HCons b HNil))
+          (\(HCons va (HCons vb HNil)) -> ge va vb)
 
 instance (ExpBits e a, CSETyped e a) => ExpBits (CSEExp e) a where
-  iand = binOpTyped "ExpBits.iand" [] False iand
-  ior = binOpTyped "ExpBits.ior" [] False ior
-  ieor = binOpTyped "ExpBits.ieor" [] False ieor
-  inot = unOpTyped "ExpBits.inot" [] False inot
-  lshift = binOpTyped "ExpBits.lshift" [] False lshift
-  rshift = binOpTyped "ExpBits.rshift" [] False rshift
+  iand a b =
+    case (emConstVal (expMeta a), emConstVal (expMeta b)) of
+      (_, Just (CVInt 0)) | not (emHasTrapOrFix (expMeta a)) -> b
+      (Just (CVInt 0), _) | not (emHasTrapOrFix (expMeta b)) -> a
+      (Just (CVInt x), Just (CVInt y)) ->
+        let mC = CVInt <$> evalBitsBinTy @a (\u v -> Just (u Bits..&. v)) x y
+         in mkExpOpWithConst mC "ExpBits.iand" [encodeTypeRep (TR.typeRep @a), encodeTypeRep (TR.typeRep @a)] False (directBind @e @a) (HCons a (HCons b HNil)) (\(HCons va (HCons vb HNil)) -> iand va vb)
+      _ -> binOpTyped "ExpBits.iand" [] False iand a b
+  ior a b =
+    case (emConstVal (expMeta a), emConstVal (expMeta b)) of
+      (_, Just (CVInt 0)) -> a
+      (Just (CVInt 0), _) -> b
+      (Just (CVInt x), Just (CVInt y)) ->
+        let mC = CVInt <$> evalBitsBinTy @a (\u v -> Just (u Bits..|. v)) x y
+         in mkExpOpWithConst mC "ExpBits.ior" [encodeTypeRep (TR.typeRep @a), encodeTypeRep (TR.typeRep @a)] False (directBind @e @a) (HCons a (HCons b HNil)) (\(HCons va (HCons vb HNil)) -> ior va vb)
+      _ -> binOpTyped "ExpBits.ior" [] False ior a b
+  ieor a b =
+    case (emConstVal (expMeta a), emConstVal (expMeta b)) of
+      (_, Just (CVInt 0)) -> a
+      (Just (CVInt 0), _) -> b
+      (Just (CVInt x), Just (CVInt y)) ->
+        let mC = CVInt <$> evalBitsBinTy @a (\u v -> Just (Bits.xor u v)) x y
+         in mkExpOpWithConst mC "ExpBits.ieor" [encodeTypeRep (TR.typeRep @a), encodeTypeRep (TR.typeRep @a)] False (directBind @e @a) (HCons a (HCons b HNil)) (\(HCons va (HCons vb HNil)) -> ieor va vb)
+      _ -> binOpTyped "ExpBits.ieor" [] False ieor a b
+  inot a =
+    case emConstVal (expMeta a) of
+      Just (CVInt x) ->
+        let mC = CVInt <$> evalBitsNotTy @a x
+         in mkExpOpWithConst mC "ExpBits.inot" [encodeTypeRep (TR.typeRep @a)] False (directBind @e @a) (HCons a HNil) (\(HCons va HNil) -> inot va)
+      _ -> unOpTyped "ExpBits.inot" [] False inot a
+  lshift a b =
+    case (emConstVal (expMeta a), emConstVal (expMeta b)) of
+      (_, Just (CVInt 0)) -> a
+      (Just (CVInt x), Just (CVInt y)) ->
+        let mC =
+              CVInt
+                <$> evalBitsBinTy @a
+                  (\u v -> let sh = fromIntegral v in if sh >= 0 && sh < Bits.finiteBitSize u then Just (Bits.shiftL u sh) else Nothing)
+                  x
+                  y
+         in mkExpOpWithConst mC "ExpBits.lshift" [encodeTypeRep (TR.typeRep @a), encodeTypeRep (TR.typeRep @a)] False (directBind @e @a) (HCons a (HCons b HNil)) (\(HCons va (HCons vb HNil)) -> lshift va vb)
+      _ -> binOpTyped "ExpBits.lshift" [] False lshift a b
+  rshift a b =
+    case (emConstVal (expMeta a), emConstVal (expMeta b)) of
+      (_, Just (CVInt 0)) -> a
+      (Just (CVInt x), Just (CVInt y))
+        | x >= 0 ->
+            let mC =
+                  CVInt
+                    <$> evalBitsBinTy @a
+                      (\u v -> let sh = fromIntegral v in if sh >= 0 && sh < Bits.finiteBitSize u then Just (Bits.shiftR u sh) else Nothing)
+                      x
+                      y
+             in mkExpOpWithConst mC "ExpBits.rshift" [encodeTypeRep (TR.typeRep @a), encodeTypeRep (TR.typeRep @a)] False (directBind @e @a) (HCons a (HCons b HNil)) (\(HCons va (HCons vb HNil)) -> rshift va vb)
+      _ -> binOpTyped "ExpBits.rshift" [] False rshift a b
 
 instance (ExpBoolCast e a, CSETyped e a) => ExpBoolCast (CSEExp e) a where
   fromBool = unOpTyped "ExpBoolCast.fromBool" [] False fromBool
@@ -357,7 +522,12 @@ instance (ExpFloatingCast e a b, Typeable a, CSETyped e b) => ExpFloatingCast (C
   toFloating = unOpTyped "ExpFloatingCast.toFloating" [] False toFloating
 
 instance (ExpIntegralCast e a b, Typeable a, CSETyped e b) => ExpIntegralCast (CSEExp e) a b where
-  toIntegral = unOpTyped "ExpIntegralCast.toIntegral" [] False toIntegral
+  toIntegral x =
+    case emConstVal (expMeta x) of
+      Just (CVInt n)
+        | Just w <- wrapIntTy @b n ->
+            mkExpOpWithConst (Just (CVInt w)) "ExpIntegralCast.toIntegral" [encodeTypeRep (TR.typeRep @a)] False (directBind @e @b) (HCons x HNil) (\(HCons vx HNil) -> toIntegral vx)
+      _ -> unOpTyped "ExpIntegralCast.toIntegral" [] False toIntegral x
 
 instance (ExpPtrCast e) => ExpPtrCast (CSEExp e) where
   ptrCast ::
@@ -417,8 +587,25 @@ instance (ExpInject e a, Show a) => ExpInject (CSEExp e) a where
   inject x = mkExpLit "ExpInject.inject" [encodeStr (show x)] Nothing (inject x)
 
 instance (ExpIntegral e a, CSETyped e a) => ExpIntegral (CSEExp e) a where
-  quotient = binOpTyped "ExpIntegral.quotient" [] True quotient
-  remainder = binOpTyped "ExpIntegral.remainder" [] True remainder
+  quotient a b =
+    case (emConstVal (expMeta a), emConstVal (expMeta b)) of
+      (Just (CVInt x), Just (CVInt y))
+        | y /= 0 && not (y == -1 && isSignedMinBoundTy @a x),
+          Just w <- wrapIntTy @a (x `quot` y) ->
+            fromInteger w
+      (_, Just (CVInt 1)) | Just _ <- wrapIntTy @a 1 -> a
+      _ -> binOpTyped "ExpIntegral.quotient" [] True quotient a b
+  remainder a b =
+    case (emConstVal (expMeta a), emConstVal (expMeta b)) of
+      (Just (CVInt x), Just (CVInt y))
+        | y /= 0 && not (y == -1 && isSignedMinBoundTy @a x),
+          Just w <- wrapIntTy @a (x `rem` y) ->
+            fromInteger w
+      (_, Just (CVInt 1))
+        | Just _ <- wrapIntTy @a 0,
+          not (emHasTrapOrFix (expMeta a)) ->
+            fromInteger 0
+      _ -> binOpTyped "ExpIntegral.remainder" [] True remainder a b
 
 instance (ExpComplex e a, CSETyped e a, CSETyped e (Complex a)) => ExpComplex (CSEExp e) a where
   rePart = unOpTyped "ExpComplex.rePart" [] False rePart
@@ -457,13 +644,16 @@ instance (ExpPtr e a, KnownJanusType e a, Typeable a) => ExpPtr (CSEExp e) a whe
       (Just (TR.typeRep @(Ptr a), BindPtrOf (BindDirect @e @a)))
       nullPtr
   ptrAdd p i =
-    mkExpOp
-      "ExpPtr.ptrAdd"
-      [encodeTypeRep (TR.typeRep @(Ptr a))]
-      False
-      (Just (TR.typeRep @(Ptr a), BindPtrOf (BindDirect @e @a)))
-      (HCons p (HCons i HNil))
-      (\(HCons vp (HCons vi HNil)) -> ptrAdd vp vi)
+    case emConstVal (expMeta i) of
+      Just (CVInt 0) -> p
+      _ ->
+        mkExpOp
+          "ExpPtr.ptrAdd"
+          [encodeTypeRep (TR.typeRep @(Ptr a))]
+          False
+          (Just (TR.typeRep @(Ptr a), BindPtrOf (BindDirect @e @a)))
+          (HCons p (HCons i HNil))
+          (\(HCons vp (HCons vi HNil)) -> ptrAdd vp vi)
   ptrIndex p i =
     mkExpOp
       "ExpPtr.ptrIndex"

@@ -150,13 +150,12 @@ normalizeSafe fb v =
    in forIx @SphereVec (\i -> select ok ((u ! i) / n) (fb ! i))
 
 -- | Spherical retraction @R_x(v) = (x + v) / ||x + v||_2@, overflow-safe for
--- arbitrarily large finite @v@.
+-- arbitrarily large finite @v@ with a single 'normalizeSafe' pass.
 retractSphere :: VectorTab SphereDim (Expr Double) -> VectorTab SphereDim (Expr Double) -> VectorTab SphereDim (Expr Double)
 retractSphere x v =
   let isHuge = maxIx @SphereVec (abs . (v !)) .> 1.0e150
-      xHuge = normalizeSafe x v
-      xNorm = normalizeSafe x (liftA2 (+) x (fmap (select isHuge 0.0) v))
-   in forIx @SphereVec (\i -> select isHuge (xHuge ! i) (xNorm ! i))
+      combined = forIx @SphereVec (\i -> select isHuge (v ! i) ((x ! i) + (v ! i)))
+   in normalizeSafe x combined
 
 -- | Single Riemannian gradient descent step returning @concatTab xNext diag@.
 riemannianStepTensor ::
@@ -175,13 +174,12 @@ riemannianStepTensor stepSize _ aMat x =
         (bigStep .&& maxG .> 1.0e150 / select bigStep stepSize 1.0)
           .|| (bigGrad .&& stepSize .> 1.0e150 / select bigGrad maxG 1.0)
       scaledStep = select bigStep (stepSize * 1.0e-150) (select bigGrad (stepSize * 1.0e150) stepSize)
-      negStep =
+      stepVec =
         forIx @SphereVec $ \i ->
           let gi = rGrad ! i
-           in select over150 0.0 (negate scaledStep * select bigStep (gi * 1.0e150) (select bigGrad (gi * 1.0e-150) gi))
-      xRetract = retractSphere x negStep
-      xHugeGrad = normalizeSafe x (fmap negate rGrad)
-      xNext = forIx @SphereVec (\i -> select over150 (xHugeGrad ! i) (xRetract ! i))
+              negS = negate scaledStep * select bigStep (gi * 1.0e150) (select bigGrad (gi * 1.0e-150) gi)
+           in select over150 (negate gi) ((x ! i) + negS)
+      xNext = normalizeSafe x stepVec
       diag = tabFromList @ManifoldDiagOut [lossVal, safeNormExpr x, safeNormExpr rGrad, dot rGrad x]
    in concatTab xNext diag
 

@@ -47,12 +47,11 @@ import Janus.Examples.Common.Plot
   )
 import Janus.Tensor
   ( Expr,
-    IxExpr (IxOrd, IxPair),
+    IxExpr (IxInL, IxInR, IxOrd, IxPair),
     IxFin,
     IxProd,
     IxSum,
     Tab,
-    castT,
     emptyDimEnv,
     forIx,
     forST_,
@@ -61,7 +60,7 @@ import Janus.Tensor
     liveMTab,
     newMTab,
     newTRef,
-    readMTab,
+    parForST_,
     readTRef,
     runTensorST,
     select,
@@ -148,8 +147,8 @@ cgSolveKernel kappa rhs =
             rsOld <- readTRef rsOldRef
             writeMTab histM it (sqrt rsOld)
 
-            -- Matrix-free 5-point stencil Ap = A * p
-            forST_ @GridIx $ \ij@(IxPair (IxOrd r) (IxOrd c)) -> do
+            -- Matrix-free 5-point stencil Ap = A * p (parallel across all 576 cells)
+            parForST_ @GridIx $ \ij@(IxPair (IxOrd r) (IxOrd c)) -> do
               let pLive = liveMTab pM
                   center = pLive ! ij
                   up = select (r .> 0) (pLive ! IxPair (IxOrd (r - 1)) (IxOrd c)) 0.0
@@ -165,12 +164,12 @@ cgSolveKernel kappa rhs =
             let active = rsOld .> 1.0e-28
                 alpha = select active (rsOld / select (pAp .> 1.0e-30) pAp 1.0) 0.0
 
-            -- x <- x + alpha * p;  r <- r - alpha * Ap
-            forST_ @GridIx $ \ij -> do
-              xv <- readMTab xM ij
-              pv <- readMTab pM ij
-              rv <- readMTab rM ij
-              apv <- readMTab apM ij
+            -- x <- x + alpha * p;  r <- r - alpha * Ap (parallel across all 576 cells)
+            parForST_ @GridIx $ \ij -> do
+              let xv = liveMTab xM ! ij
+                  pv = liveMTab pM ! ij
+                  rv = liveMTab rM ! ij
+                  apv = liveMTab apM ! ij
               writeMTab xM ij (xv + alpha * pv)
               writeMTab rM ij (rv - alpha * apv)
 
@@ -180,21 +179,19 @@ cgSolveKernel kappa rhs =
             rsNew <- readTRef rsNewRef
             let beta = select active (rsNew / select (rsOld .> 1.0e-30) rsOld 1.0) 0.0
 
-            -- p <- r + beta * p
-            forST_ @GridIx $ \ij -> do
-              rv <- readMTab rM ij
-              pv <- readMTab pM ij
+            -- p <- r + beta * p (parallel across all 576 cells)
+            parForST_ @GridIx $ \ij -> do
+              let rv = liveMTab rM ! ij
+                  pv = liveMTab pM ! ij
               writeMTab pM ij (rv + beta * pv)
             writeTRef rsOldRef rsNew
 
           -- Pack [x (576), hist (64)] into a single output MTab of IxSum GridIx IterIx
           outM <- newMTab (forIx @(IxSum GridIx IterIx) (\_ -> (0.0 :: Expr Double)))
-          forST_ @GridIx $ \ij -> do
-            xv <- readMTab xM ij
-            writeMTab outM (IxOrd (castT (let (IxPair (IxOrd r) (IxOrd c)) = ij in 24 * r + c))) xv
-          forST_ @IterIx $ \it@(IxOrd k) -> do
-            hv <- readMTab histM it
-            writeMTab outM (IxOrd (576 + k)) hv
+          parForST_ @GridIx $ \ij ->
+            writeMTab outM (IxInL ij) (liveMTab xM ! ij)
+          parForST_ @IterIx $ \it ->
+            writeMTab outM (IxInR it) (liveMTab histM ! it)
           freezeMTab outM
    in solTab
 

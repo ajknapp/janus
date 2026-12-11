@@ -28,6 +28,7 @@ module Janus.Tensor.Compile.Schedule
     BufferSlot (..),
     ScheduledPlan (..),
     scheduleNode,
+    splitScheduledPlanInvariant,
     planScratchBytes,
     align64,
     packIntervals,
@@ -35,17 +36,27 @@ module Janus.Tensor.Compile.Schedule
     planContractScratch,
     contractInternalScratchBytes,
     stStmtsExtraBytes,
+    STMTabPlan (..),
+    emptySTMTabPlan,
+    stMultiDirectOutMap,
+    analyzeSTMTabPlan,
+    stStmtsExtraBytesWithSkip,
     assocScanScratchBytes,
+    assocScanCPUScratchBytes,
+    adjustPlanForCPUScanScratch,
     stageExtraBytes,
   )
 where
 
 import Control.Monad.State.Strict (State, execState, gets, modify')
+import qualified Data.ByteString as BS
 import qualified Data.IntMap.Strict as IM
+import qualified Data.IntSet as IS
 import Data.List (sortOn)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust)
 import qualified Data.Set as Set
+import qualified Data.Text as Text
 import Foreign.Storable (Storable (sizeOf))
 import Janus.Tensor.Algebra (TensorScalar)
 import Janus.Tensor.Contract.Hypergraph
@@ -56,13 +67,13 @@ import Janus.Tensor.Contract.Hypergraph
     fromContractSpec,
   )
 import Janus.Tensor.Contract.Plan (PlanConfig, planContraction)
-import Janus.Tensor.Custom (HShapes (..), KernelPrimSpec (..))
+import Janus.Tensor.Custom (HShapes (..), KernelPrimSpec (..), PrimPurity (..))
 import Janus.Tensor.IR
   ( AccumProgram (..),
     AccumStmt (..),
     ContractOperand (..),
     ContractSpec (..),
-    Digest,
+    Digest (..),
     HExprArgs (..),
     HNodeArgs (..),
     IxExpr (..),
@@ -83,7 +94,7 @@ import Janus.Tensor.IR
     stMultiOutDigest,
     stOutSpecsShapes,
   )
-import Janus.Tensor.Index (DimEnv, sixEvalSize, sixStaticSize)
+import Janus.Tensor.Index (DimEnv, SIx (..), eqSIx, sixEvalSize, sixStaticSize)
 
 --------------------------------------------------------------------------------
 -- 1. Scratchpad Allocation Policy
@@ -262,15 +273,266 @@ planContractScratch hg rootTree =
 contractInternalScratchBytes :: Hypergraph -> ContractionTree -> Int
 contractInternalScratchBytes hg = cspPeakBytes . planContractScratch hg
 
+-- | Destination-Passing Style (DPS) & copy-elimination plan for top-level
+-- 'STNewMTab' allocations in a 'TensorST' block.
+data STMTabPlan = STMTabPlan
+  { -- | Top-level 'MTab' IDs that are NEVER written anywhere in the block
+    -- (and not aliased to a direct output): read directly from contiguous
+    -- 'initNode' with zero copy and zero scratch!
+    stmpReadOnlyIds :: !IS.IntSet,
+    -- | Top-level 'MTab' IDs that are unconditionally overwritten across every
+    -- element before their first read: skip the initial zero/copy fill loop!
+    stmpSkipInitIds :: !IS.IntSet,
+    -- | Top-level 'MTab' IDs mapped directly to a final output digest buffer
+    -- (eliminates BOTH scratch allocation AND trailing 'copyFrozenMTab'!).
+    stmpDirectOutIds :: !(IM.IntMap Digest)
+  }
+  deriving (Eq, Show)
+
+emptySTMTabPlan :: STMTabPlan
+emptySTMTabPlan = STMTabPlan IS.empty IS.empty IM.empty
+
+-- | Map each unique frozen 'MTab' ID in an 'STMultiCall' to its output digest.
+-- Any ID returned more than once is omitted so it is never aliased to two
+-- distinct output buffers.
+stMultiDirectOutMap :: Digest -> STOutSpecs outs -> IM.IntMap Digest
+stMultiDirectOutMap callD outs0 =
+  let pairs = go 0 outs0
+      counts = foldl' (\m (rid, _) -> IM.insertWith (+) rid (1 :: Int) m) IM.empty pairs
+   in IM.fromList [(rid, dig) | (rid, dig) <- pairs, IM.lookup rid counts == Just 1]
+  where
+    go :: forall os. Int -> STOutSpecs os -> [(Int, Digest)]
+    go _ STONil = []
+    go !k (STOCons _ rid rest) = (rid, stMultiOutDigest callD k) : go (k + 1) rest
+
+-- | Analyze top-level 'STNewMTab' statements in @stms@ for zero-copy read-only
+-- aliasing, overwrite-before-read init elision, and direct-output DPS aliasing.
+analyzeSTMTabPlan :: [STStmt] -> IM.IntMap Digest -> STMTabPlan
+analyzeSTMTabPlan stms directOutCand =
+  let -- Top-level MTab allocations (only those allocated exactly once at top-level)
+      topAllocs = [(tid, dig) | STNewMTab tid _ _ <- stms, let dig = tid]
+      allocCounts = foldl' (\m (tid, _) -> IM.insertWith (+) tid (1 :: Int) m) IM.empty topAllocs
+      uniqueTopIds = IS.fromList [tid | (tid, c) <- IM.toList allocCounts, c == 1]
+      writtenIds = collectWritten stms
+      directOuts = IM.filterWithKey (\tid _ -> IS.member tid uniqueTopIds) directOutCand
+      readOnlyIds =
+        IS.filter
+          (\tid -> not (IS.member tid writtenIds) && IM.notMember tid directOuts)
+          uniqueTopIds
+      skipInitIds = collectSkipInit uniqueTopIds stms
+   in STMTabPlan
+        { stmpReadOnlyIds = readOnlyIds,
+          stmpSkipInitIds = skipInitIds,
+          stmpDirectOutIds = directOuts
+        }
+  where
+    collectWritten :: [STStmt] -> IS.IntSet
+    collectWritten = foldl' (\acc s -> IS.union acc (stmtWritten s)) IS.empty
+
+    stmtWritten :: STStmt -> IS.IntSet
+    stmtWritten = \case
+      STWriteMTab tid _ _ _ -> IS.singleton tid
+      STContractUpdate _ _ _ _ sliceC _ -> IS.singleton (smsTabId sliceC)
+      STFor _ _ body -> collectWritten body
+      STParFor _ _ body -> collectWritten body
+      STWhile _ body -> collectWritten body
+      STWhen _ body -> collectWritten body
+      _ -> IS.empty
+
+    exprReadsTid :: Int -> RawExpr b -> Bool
+    exprReadsTid tid = goE
+      where
+        goE :: RawExpr c -> Bool
+        goE = \case
+          EReadMTab _ t _ ix -> t == tid || goIx ix
+          EOrd _ ix -> goIx ix
+          EUnOp _ _ x -> goE x
+          EBinOp _ _ x y -> goE x || goE y
+          ECmp _ _ x y -> goE x || goE y
+          ESelect _ c t f -> goE c || goE t || goE f
+          EIf _ c t f -> goE c || goE t || goE f
+          ELet _ _ r b -> goE r || goE b
+          ECast _ x -> goE x
+          ERealPart _ x -> goE x
+          EImagPart _ x -> goE x
+          EMkComplex _ r i -> goE r || goE i
+          EIndex _ _ ix -> goIx ix
+          EReduce _ _ _ _ b -> goE b
+          EScalarPrim _ _ args -> goH args
+          EAnnotate _ _ x -> goE x
+          ERunSTScalar _ (STProgram body r) -> stmtsReadTid tid body || goE r
+          EGuardedAffine _ _ ix _ b -> goIx ix || goE b
+          _ -> False
+        goH :: HExprArgs ts -> Bool
+        goH HANil = False
+        goH (HACons e rest) = goE e || goH rest
+        goIx :: IxExpr k -> Bool
+        goIx = \case
+          RIxPair a b -> goIx a || goIx b
+          RIxFst p -> goIx p
+          RIxSnd p -> goIx p
+          RIxInL _ a -> goIx a
+          RIxInR _ b -> goIx b
+          RIxTag _ a -> goIx a
+          RIxUntag a -> goIx a
+          RIxApplyIso _ a -> goIx a
+          RIxApplyPrism _ a -> goIx a
+          RIxFromOrd _ e -> goE e
+          _ -> False
+
+    sliceReadsTid :: Int -> STMTabSlice c -> Bool
+    sliceReadsTid tid sl =
+      smsTabId sl == tid
+        || exprReadsTid tid (smsRowOff sl)
+        || exprReadsTid tid (smsColOff sl)
+        || exprReadsTid tid (smsRows sl)
+        || exprReadsTid tid (smsCols sl)
+        || exprReadsTid tid (smsRowStride sl)
+
+    stmtReadsTid :: Int -> STStmt -> Bool
+    stmtReadsTid tid = \case
+      STNewRef _ e -> exprReadsTid tid e
+      STWriteRef _ e -> exprReadsTid tid e
+      STNewMTab _ _ _ -> False
+      STWriteMTab _ _ ix e -> ixReadsTid tid ix || exprReadsTid tid e
+      STFor _ _ body -> stmtsReadTid tid body
+      STParFor _ _ body -> stmtsReadTid tid body
+      STWhile c body -> exprReadsTid tid c || stmtsReadTid tid body
+      STWhen c body -> exprReadsTid tid c || stmtsReadTid tid body
+      STReduce _ _ _ e _ -> exprReadsTid tid e
+      STContractUpdate _ _ sA sB sC _ ->
+        sliceReadsTid tid sA || sliceReadsTid tid sB || sliceReadsTid tid sC
+
+    stmtsReadTid :: Int -> [STStmt] -> Bool
+    stmtsReadTid tid = any (stmtReadsTid tid)
+
+    isFullVarIx :: Int -> IxExpr k -> Bool
+    isFullVarIx v = \case
+      RIxVar v' _ -> v == v'
+      RIxPair (RIxFst (RIxVar v1 _)) (RIxSnd (RIxVar v2 _)) -> v1 == v && v2 == v
+      _ -> False
+
+    isFullPairIx :: Int -> Int -> IxExpr k -> Bool
+    isFullPairIx v1 v2 = \case
+      RIxPair (RIxVar a _) (RIxVar b _) -> a == v1 && b == v2
+      _ -> False
+
+    bodyOverwritesFull1D :: Int -> Int -> [STStmt] -> Bool
+    bodyOverwritesFull1D _ _ [] = False
+    bodyOverwritesFull1D tid v (s : rest) = case s of
+      STWriteMTab t _ ix valE
+        | t == tid ->
+            not (exprReadsTid tid valE)
+              && not (ixReadsTid tid ix)
+              && isFullVarIx v ix
+      _
+        | stmtReadsTid tid s || IS.member tid (stmtWritten s) -> False
+        | otherwise -> bodyOverwritesFull1D tid v rest
+
+    bodyOverwritesFull2D :: Int -> Int -> Int -> [STStmt] -> Bool
+    bodyOverwritesFull2D _ _ _ [] = False
+    bodyOverwritesFull2D tid v1 v2 (s : rest) = case s of
+      STWriteMTab t _ ix valE
+        | t == tid ->
+            not (exprReadsTid tid valE)
+              && not (ixReadsTid tid ix)
+              && isFullPairIx v1 v2 ix
+      _
+        | stmtReadsTid tid s || IS.member tid (stmtWritten s) -> False
+        | otherwise -> bodyOverwritesFull2D tid v1 v2 rest
+
+    -- Check whether @body@ writes every static channel @0 .. k-1@ of
+    -- @RIxPair (RIxVar v _) (RIxConst c _)@ before any read of @tid@.
+    bodyOverwritesAllChannels :: Int -> Int -> Int -> [STStmt] -> Bool
+    bodyOverwritesAllChannels tid v k = go IS.empty
+      where
+        go seen [] = IS.size seen == k
+        go seen (s : rest) = case s of
+          STWriteMTab t _ ix valE
+            | t == tid ->
+                if exprReadsTid tid valE || ixReadsTid tid ix
+                  then False
+                  else case ix of
+                    RIxPair p (RIxConst c _)
+                      | isFullVarIx v p && c >= 0 && c < k ->
+                          let seen' = IS.insert c seen
+                           in if IS.size seen' == k then True else go seen' rest
+                    _ -> False
+          _
+            | stmtReadsTid tid s || IS.member tid (stmtWritten s) -> False
+            | otherwise -> go seen rest
+
+    ixReadsTid :: Int -> IxExpr k -> Bool
+    ixReadsTid tid = \case
+      RIxPair a b -> ixReadsTid tid a || ixReadsTid tid b
+      RIxFst p -> ixReadsTid tid p
+      RIxSnd p -> ixReadsTid tid p
+      RIxInL _ a -> ixReadsTid tid a
+      RIxInR _ b -> ixReadsTid tid b
+      RIxTag _ a -> ixReadsTid tid a
+      RIxUntag a -> ixReadsTid tid a
+      RIxApplyIso _ a -> ixReadsTid tid a
+      RIxApplyPrism _ a -> ixReadsTid tid a
+      RIxFromOrd _ e -> exprReadsTid tid e
+      _ -> False
+
+    overwrittenBeforeRead :: forall sh. Int -> SIx sh -> [STStmt] -> Bool
+    overwrittenBeforeRead _ _ [] = False
+    overwrittenBeforeRead tid sh (s : rest) = case s of
+      STParFor sh' v body
+        | isJust (eqSIx sh sh') -> bodyOverwritesFull1D tid v body
+        | SIxProd a b <- sh,
+          isJust (eqSIx a sh'),
+          Just k <- sixStaticSize b,
+          k >= 1 && k <= 16 ->
+            bodyOverwritesAllChannels tid v k body
+      STFor sh' v body
+        | isJust (eqSIx sh sh') -> bodyOverwritesFull1D tid v body
+        | SIxProd a b <- sh,
+          isJust (eqSIx a sh'),
+          Just k <- sixStaticSize b,
+          k >= 1 && k <= 16 ->
+            bodyOverwritesAllChannels tid v k body
+      STParFor s1 v1 [STFor s2 v2 body]
+        | SIxProd a b <- sh, isJust (eqSIx a s1), isJust (eqSIx b s2) ->
+            bodyOverwritesFull2D tid v1 v2 body
+      STFor s1 v1 [STFor s2 v2 body]
+        | SIxProd a b <- sh, isJust (eqSIx a s1), isJust (eqSIx b s2) ->
+            bodyOverwritesFull2D tid v1 v2 body
+      STParFor s1 v1 [STParFor s2 v2 body]
+        | SIxProd a b <- sh, isJust (eqSIx a s1), isJust (eqSIx b s2) ->
+            bodyOverwritesFull2D tid v1 v2 body
+      _
+        | stmtReadsTid tid s || IS.member tid (stmtWritten s) -> False
+        | otherwise -> overwrittenBeforeRead tid sh rest
+
+    collectSkipInit :: IS.IntSet -> [STStmt] -> IS.IntSet
+    collectSkipInit _ [] = IS.empty
+    collectSkipInit validIds (s : rest) =
+      let tailSet = collectSkipInit validIds rest
+       in case s of
+            STNewMTab tid sh _
+              | IS.member tid validIds,
+                overwrittenBeforeRead tid sh rest ->
+                  IS.insert tid tailSet
+            _ -> tailSet
+
 -- | Recursively compute exact 64-byte-aligned scratchpad bytes required by all
 -- 'STNewMTab' allocations inside a list of 'STStmt's (including nested
 -- 'STFor', 'STWhile', and 'STWhen' blocks, using exact element sizes).
 stStmtsExtraBytes :: DimEnv -> [STStmt] -> Int
-stStmtsExtraBytes env = sum . map go
+stStmtsExtraBytes env = stStmtsExtraBytesWithSkip env IS.empty
+
+-- | Like 'stStmtsExtraBytes', skipping top-level 'STNewMTab' allocations whose
+-- IDs are in @skipTopIds@ (e.g., direct-output DPS aliased or read-only
+-- zero-copy 'MTab's).
+stStmtsExtraBytesWithSkip :: DimEnv -> IS.IntSet -> [STStmt] -> Int
+stStmtsExtraBytesWithSkip env skipTopIds = sum . map goTop
   where
-    go = \case
-      STNewMTab _ s (_ :: RawNode j b) ->
-        align64 (sixEvalSize env s * sizeOf (undefined :: b))
+    goTop = \case
+      STNewMTab tid s (_ :: RawNode j b)
+        | IS.member tid skipTopIds -> 0
+        | otherwise -> align64 (sixEvalSize env s * sizeOf (undefined :: b))
       STFor _ _ body -> stStmtsExtraBytes env body
       STWhile _ body -> stStmtsExtraBytes env body
       STWhen _ body -> stStmtsExtraBytes env body
@@ -292,6 +554,31 @@ assocScanScratchBytes accElemBytes nElems
                     nextM = (m + 3) `div` 4
                  in lv + if m <= 4 then 0 else goBlocks nextM
        in base + goBlocks ((nElems + 3) `div` 4)
+
+-- | Exact 64-byte-aligned scratchpad bytes required for CPU 2-pass parallel
+-- associative scan (at most 32 chunk totals when @not preHasManifest@, or
+-- @nElems@ accumulator buffer + 64 chunk totals when @preHasManifest@),
+-- instead of CUDA's 4-way pyramid scratch.
+assocScanCPUScratchBytes :: Bool -> Int -> Int -> Int
+assocScanCPUScratchBytes preHasManifest accElemBytes nElems
+  | nElems < 2 = 0
+  | not preHasManifest = align64 (33 * accElemBytes)
+  | otherwise = align64 (nElems * accElemBytes) + align64 (65 * accElemBytes)
+
+-- | Recompute 'NAssocScan' extra scratchpad bytes in a Classic 'ScheduledPlan'
+-- using the exact CPU 2-pass bound instead of CUDA's 4-way pyramid bound.
+adjustPlanForCPUScanScratch :: ScheduledPlan -> ScheduledPlan
+adjustPlanForCPUScanScratch plan =
+  let adjustStg = \case
+        s@(SomeStage {stNode = NAssocScan _ ms _ _, stNumElems = nE}) ->
+          s {stExtraScratchBytes = assocScanCPUScratchBytes False (monoidSpecAccBytes ms) nE}
+        other -> other
+      stages' = map adjustStg (spStages plan)
+      interPeak =
+        foldl (\acc sl -> max acc (bsOffsetBytes sl + bsSizeBytes sl)) 0 (Map.elems (spSlots plan))
+      maxExtra = foldl max 0 (map stageExtraScratch stages')
+      scratch' = align64 interPeak + maxExtra
+   in plan {spStages = stages', spScratchBytes = scratch'}
 
 -- | Compute extra internal scratchpad bytes needed inside a stage (e.g. local
 -- 'MTab' buffers inside 'NRunST', or intermediate contraction tensors inside
@@ -424,7 +711,9 @@ scheduleNode planCfg env root =
             modify' (\st -> st {csAllStatic = csAllStatic st && isSt})
             deps <- concat <$> mapM visitSTStmt (smcStmts call)
             let outs = stMultiOutEntries env call
-                extraB = stStmtsExtraBytes env (smcStmts call)
+                stPlan = analyzeSTMTabPlan (smcStmts call) (stMultiDirectOutMap callD (smcOuts call))
+                skipAlloc = IS.union (stmpReadOnlyIds stPlan) (IM.keysSet (stmpDirectOutIds stPlan))
+                extraB = stStmtsExtraBytesWithSkip env skipAlloc (smcStmts call)
                 stg = SomeSTMultiStage callD call outs extraB
             modify' $ \st ->
               st
@@ -468,7 +757,12 @@ scheduleNode planCfg env root =
                   _ -> Nothing
                 nElems = sixEvalSize env sh
                 elemB = sizeOf (undefined :: b)
-                extraB = stageExtraBytes env node mTree
+                extraB = case node of
+                  NRunST _ _ (STProgram stms resId) ->
+                    let stPlan = analyzeSTMTabPlan stms (IM.singleton resId d)
+                        skipAlloc = IS.union (stmpReadOnlyIds stPlan) (IM.keysSet (stmpDirectOutIds stPlan))
+                     in stStmtsExtraBytesWithSkip env skipAlloc stms
+                  _ -> stageExtraBytes env node mTree
                 stg = SomeStage d node nElems elemB mTree extraB
             modify' $ \st ->
               st
@@ -596,3 +890,182 @@ packIntervals reqs =
 -- statically-sized (or 'DimEnv'-bound) 'RawNode' DAG without any heap allocation.
 planScratchBytes :: (TensorScalar a) => PlanConfig -> DimEnv -> RawNode i a -> Int
 planScratchBytes cfg env = spScratchBytes . scheduleNode cfg env
+
+-- | Partition a 'ScheduledPlan' into @(prePlan, loopPlan, totalScratchBytes)@
+-- for outer loop-invariant code motion (e.g. 'Janus.Tensor.Pack.iterateStepPtrs').
+--
+-- Stages that depend solely on constants and loop-invariant inputs (never on
+-- any input in @variantInputs@), are pure, and do not write the root output are
+-- hoisted into @prePlan@ and run once before the loop. Any invariant buffer
+-- read by @loopPlan@ is pinned at the front of the shared scratchpad
+-- @[0 .. pinnedBytes)@ while all per-iteration slots start at @>= pinnedBytes@
+-- so per-iteration execution can never clobber hoisted values.
+splitScheduledPlanInvariant ::
+  Set.Set Text.Text ->
+  ScheduledPlan ->
+  Maybe (ScheduledPlan, ScheduledPlan, Int)
+splitScheduledPlanInvariant variantInputs plan =
+  let rootD = spRootDigest plan
+      stepPart (preAcc, loopAcc, accPreDigs) stg =
+        let (inNames, depDigs) = stageDirectDeps stg
+            outs = Set.fromList [d | (d, _, _) <- stageOutputs stg]
+            isEff = case stg of
+              SomeKernelStage {sksCall = call} -> kpPurity (kcSpec call) == PrimEffectful
+              _ -> False
+            canHoist =
+              Set.disjoint inNames variantInputs
+                && Set.isSubsetOf depDigs accPreDigs
+                && not isEff
+                && not (Set.member rootD outs)
+         in if canHoist
+              then (stg : preAcc, loopAcc, Set.union outs accPreDigs)
+              else (preAcc, stg : loopAcc, accPreDigs)
+      (revPre, revLoop, preDigs) = foldl stepPart ([], [], Set.empty) (spStages plan)
+      preStages = reverse revPre
+      loopStages = reverse revLoop
+   in if null preStages || null loopStages
+        then Nothing
+        else
+          let loopDepDigs = Set.unions [snd (stageDirectDeps s) | s <- loopStages]
+              pinnedDigs = Set.intersection preDigs loopDepDigs
+              -- Pack pinned invariant outputs contiguously at [0 .. pinnedBytes)
+              (pinnedSlots, pinnedBytes) =
+                foldl
+                  ( \(acc, off) d ->
+                      case Map.lookup d (spSlots plan) of
+                        Nothing -> (acc, off)
+                        Just sl ->
+                          let off' = align64 off
+                              sl' = sl {bsOffsetBytes = off'}
+                           in (Map.insert d sl' acc, align64 (off' + bsSizeBytes sl))
+                  )
+                  (Map.empty, 0)
+                  (Set.toAscList pinnedDigs)
+              shiftSlot sl = sl {bsOffsetBytes = bsOffsetBytes sl + pinnedBytes}
+              preOnlySlots =
+                Map.map shiftSlot $
+                  Map.filterWithKey (\d _ -> Set.member d preDigs && not (Set.member d pinnedDigs)) (spSlots plan)
+              loopOwnSlots =
+                Map.map shiftSlot $
+                  Map.filterWithKey (\d _ -> not (Set.member d preDigs)) (spSlots plan)
+              preSlots = Map.union pinnedSlots preOnlySlots
+              loopSlots = Map.union pinnedSlots loopOwnSlots
+              slotPeak mp = foldl (\acc sl -> max acc (bsOffsetBytes sl + bsSizeBytes sl)) 0 (Map.elems mp)
+              preScratch = align64 (slotPeak preSlots) + foldl max 0 (map stageExtraScratch preStages)
+              loopScratch = align64 (slotPeak loopSlots) + foldl max 0 (map stageExtraScratch loopStages)
+              totalScratch = max preScratch loopScratch
+              prePlan =
+                plan
+                  { spRootDigest = Digest BS.empty,
+                    spStages = preStages,
+                    spSlots = preSlots,
+                    spScratchBytes = totalScratch
+                  }
+              loopPlan =
+                plan
+                  { spStages = loopStages,
+                    spSlots = loopSlots,
+                    spScratchBytes = totalScratch
+                  }
+           in Just (prePlan, loopPlan, totalScratch)
+  where
+    stageDirectDeps :: SomeStage -> (Set.Set Text.Text, Set.Set Digest)
+    stageDirectDeps = \case
+      SomeStage {stNode = node} -> nodeBodyDeps node
+      SomeKernelStage {sksCall = call} -> hNodeDeps (kcArgs call)
+      SomeSTMultiStage {sstsCall = call} -> foldMap stDeps (smcStmts call)
+
+    nodeRefDeps :: RawNode j b -> (Set.Set Text.Text, Set.Set Digest)
+    nodeRefDeps = \case
+      NInput _ nm _ -> (Set.singleton nm, Set.empty)
+      NAnnotate _ _ inner -> nodeRefDeps inner
+      other -> (Set.empty, Set.singleton (rawNodeDigest other))
+
+    nodeBodyDeps :: RawNode j b -> (Set.Set Text.Text, Set.Set Digest)
+    nodeBodyDeps = \case
+      NInput _ nm _ -> (Set.singleton nm, Set.empty)
+      NFor _ _ _ body -> exprDeps body
+      NReindex _ _ inner -> nodeRefDeps inner
+      NScatter _ _ _ _ _ ix valE -> ixDeps ix <> exprDeps valE
+      NRunAccum _ _ _ (AccumProgram stms) -> foldMap accDeps stms
+      NRunST _ _ (STProgram stms _) -> foldMap stDeps stms
+      NRunSTOut _ call _ -> foldMap stDeps (smcStmts call)
+      NScan _ _ initE xs _ _ stepE -> exprDeps initE <> nodeRefDeps xs <> exprDeps stepE
+      NAssocScan _ _ _ xs -> nodeRefDeps xs
+      NContract _ _ spec -> foldMap (\(ContractOperand opN _) -> nodeRefDeps opN) (csOperands spec)
+      NKernelPrim _ call _ -> hNodeDeps (kcArgs call)
+      NAnnotate _ _ inner -> nodeRefDeps inner
+
+    hNodeDeps :: HNodeArgs specs -> (Set.Set Text.Text, Set.Set Digest)
+    hNodeDeps HNNil = mempty
+    hNodeDeps (HNCons n rest) = nodeRefDeps n <> hNodeDeps rest
+
+    hExprDeps :: HExprArgs ts -> (Set.Set Text.Text, Set.Set Digest)
+    hExprDeps HANil = mempty
+    hExprDeps (HACons e rest) = exprDeps e <> hExprDeps rest
+
+    ixDeps :: IxExpr k -> (Set.Set Text.Text, Set.Set Digest)
+    ixDeps = \case
+      RIxPair a b -> ixDeps a <> ixDeps b
+      RIxFst p -> ixDeps p
+      RIxSnd p -> ixDeps p
+      RIxInL _ a -> ixDeps a
+      RIxInR _ b -> ixDeps b
+      RIxTag _ a -> ixDeps a
+      RIxUntag a -> ixDeps a
+      RIxApplyIso _ a -> ixDeps a
+      RIxApplyPrism _ a -> ixDeps a
+      RIxFromOrd _ e -> exprDeps e
+      _ -> mempty
+
+    exprDeps :: RawExpr b -> (Set.Set Text.Text, Set.Set Digest)
+    exprDeps = \case
+      ELit {} -> mempty
+      EScalarVar {} -> mempty
+      EOrd _ ix -> ixDeps ix
+      EShapeSize {} -> mempty
+      EUnOp _ _ x -> exprDeps x
+      EBinOp _ _ x y -> exprDeps x <> exprDeps y
+      ECmp _ _ x y -> exprDeps x <> exprDeps y
+      ESelect _ c t f -> exprDeps c <> exprDeps t <> exprDeps f
+      EIf _ c t f -> exprDeps c <> exprDeps t <> exprDeps f
+      ELet _ _ rhs body -> exprDeps rhs <> exprDeps body
+      ECast _ x -> exprDeps x
+      ERealPart _ x -> exprDeps x
+      EImagPart _ x -> exprDeps x
+      EMkComplex _ r i -> exprDeps r <> exprDeps i
+      EIndex _ n ix -> nodeRefDeps n <> ixDeps ix
+      EReduce _ _ _ _ body -> exprDeps body
+      EScalarPrim _ _ args -> hExprDeps args
+      EAnnotate _ _ e -> exprDeps e
+      EReadSTRef {} -> mempty
+      EReadMTab _ _ _ ix -> ixDeps ix
+      ERunSTScalar _ (STProgram stms res) -> foldMap stDeps stms <> exprDeps res
+      EGuardedAffine _ _ ix _ body -> ixDeps ix <> exprDeps body
+
+    accDeps :: AccumStmt k b -> (Set.Set Text.Text, Set.Set Digest)
+    accDeps = \case
+      AccumWrite ix e -> ixDeps ix <> exprDeps e
+      AccumParFor _ _ body -> foldMap accDeps body
+      AccumWhen c body -> exprDeps c <> foldMap accDeps body
+
+    sliceDeps :: STMTabSlice b -> (Set.Set Text.Text, Set.Set Digest)
+    sliceDeps s =
+      exprDeps (smsRowOff s)
+        <> exprDeps (smsColOff s)
+        <> exprDeps (smsRows s)
+        <> exprDeps (smsCols s)
+        <> exprDeps (smsRowStride s)
+
+    stDeps :: STStmt -> (Set.Set Text.Text, Set.Set Digest)
+    stDeps = \case
+      STNewRef _ e -> exprDeps e
+      STWriteRef _ e -> exprDeps e
+      STNewMTab _ _ n -> nodeRefDeps n
+      STWriteMTab _ _ ix e -> ixDeps ix <> exprDeps e
+      STFor _ _ body -> foldMap stDeps body
+      STWhile c body -> exprDeps c <> foldMap stDeps body
+      STWhen c body -> exprDeps c <> foldMap stDeps body
+      STParFor _ _ body -> foldMap stDeps body
+      STReduce _ _ _ body _ -> exprDeps body
+      STContractUpdate _ _ sA sB sC _ -> sliceDeps sA <> sliceDeps sB <> sliceDeps sC

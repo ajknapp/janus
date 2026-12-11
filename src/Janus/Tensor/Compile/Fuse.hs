@@ -27,8 +27,10 @@ where
 
 import Control.Monad.State.Strict (State, evalState, execState, gets, modify', runState, state)
 import Data.Functor.Identity (Identity (..))
+import Data.Int (Int32, Int64)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
+import Data.List (isPrefixOf)
 import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
 import qualified Data.Set as Set
@@ -57,6 +59,7 @@ import Janus.Tensor.IR
     STStmt (..),
     ScalarBinOp (..),
     ScalarUnOp (..),
+    ixExprDigest,
     ixExprShape,
     mkAnnotateExpr,
     mkAnnotateNode,
@@ -96,7 +99,8 @@ import Janus.Tensor.IR
     rawNodeShape,
   )
 import Janus.Tensor.Index
-  ( IxIso (..),
+  ( DimSpec,
+    IxIso (..),
     IxMorph (..),
     IxPrism (..),
     SIx (..),
@@ -227,7 +231,7 @@ countNodeUses root =
 -- shared DAGs such as Kogge-Stone networks and AD graphs fuse in linear time).
 fuseNode :: (TensorScalar a) => FuseConfig -> RawNode i a -> RawNode i a
 fuseNode cfg n0 =
-  cseRawNode (evalState (goNode n1) Map.empty)
+  cseRawNode (evalState (goNode n1) (Map.empty, Map.empty))
   where
     n0CSE = cseRawNode n0
     n1 = if fcRecognizeContractions cfg then recognizeContractions n0CSE else n0CSE
@@ -239,20 +243,20 @@ fuseNode cfg n0 =
     isLiteralBody :: RawExpr b -> Bool
     isLiteralBody (ELit {}) = True
     isLiteralBody _ = False
-    goNode :: forall j b. (TensorScalar b) => RawNode j b -> State (Map.Map Digest FusedNodeBox) (RawNode j b)
+    goNode :: forall j b. (TensorScalar b) => RawNode j b -> State (Map.Map Digest FusedNodeBox, Map.Map Digest [STStmt]) (RawNode j b)
     goNode node = do
       let dig = rawNodeDigest node
           sh0 = rawNodeShape node
-      mCached <- gets (Map.lookup dig)
+      mCached <- gets (Map.lookup dig . fst)
       case mCached of
         Just (FusedNodeBox sh' (n' :: RawNode j' b'))
           | Just Refl <- eqT @b @b', Just Refl <- eqSIx sh0 sh' -> pure n'
         _ -> do
           res <- computeNode node
-          modify' (Map.insert dig (FusedNodeBox sh0 res))
+          modify' (\(nm, sm) -> (Map.insert dig (FusedNodeBox sh0 res) nm, sm))
           pure res
 
-    computeNode :: forall j b. (TensorScalar b) => RawNode j b -> State (Map.Map Digest FusedNodeBox) (RawNode j b)
+    computeNode :: forall j b. (TensorScalar b) => RawNode j b -> State (Map.Map Digest FusedNodeBox, Map.Map Digest [STStmt]) (RawNode j b)
     computeNode = \case
       n@(NInput {}) -> pure n
       NFor _ s v body ->
@@ -269,8 +273,16 @@ fuseNode cfg n0 =
         mkRunAccum cm s . AccumProgram <$> mapM goAccumStmt stms
       NRunST _ s (STProgram stms res) ->
         mkRunST s . (`STProgram` res) <$> mapM goSTStmt stms
-      NRunSTOut _ call idx ->
-        (\stms' -> mkRunSTOut (mkSTMultiCall stms' (smcOuts call)) idx) <$> mapM goSTStmt (smcStmts call)
+      NRunSTOut _ call idx -> do
+        let callDig = smcDigest call
+        mStms <- gets (Map.lookup callDig . snd)
+        stms' <- case mStms of
+          Just cached -> pure cached
+          Nothing -> do
+            res <- mapM goSTStmt (smcStmts call)
+            modify' (\(nm, sm) -> (nm, Map.insert callDig res sm))
+            pure res
+        pure (mkRunSTOut (mkSTMultiCall stms' (smcOuts call)) idx)
       NScan _ s initE xs cv xv stepE ->
         (\ie xn se -> mkScan s ie xn cv xv se) <$> goExpr initE <*> goNode xs <*> goExpr stepE
       NAssocScan _ m s xs ->
@@ -283,33 +295,58 @@ fuseNode cfg n0 =
       NAnnotate _ attrs inner ->
         mkAnnotateNode attrs <$> goNode inner
 
-    goHNodes :: HNodeArgs specs -> State (Map.Map Digest FusedNodeBox) (HNodeArgs specs)
+    goHNodes :: HNodeArgs specs -> State (Map.Map Digest FusedNodeBox, Map.Map Digest [STStmt]) (HNodeArgs specs)
     goHNodes HNNil = pure HNNil
     goHNodes (HNCons n rest) = HNCons <$> goNode n <*> goHNodes rest
 
-    goHExprs :: HExprArgs ts -> State (Map.Map Digest FusedNodeBox) (HExprArgs ts)
+    goHExprs :: HExprArgs ts -> State (Map.Map Digest FusedNodeBox, Map.Map Digest [STStmt]) (HExprArgs ts)
     goHExprs HANil = pure HANil
     goHExprs (HACons e rest) = HACons <$> goExpr e <*> goHExprs rest
 
-    goIx :: IxExpr k -> State (Map.Map Digest FusedNodeBox) (IxExpr k)
+    goIx :: IxExpr k -> State (Map.Map Digest FusedNodeBox, Map.Map Digest [STStmt]) (IxExpr k)
     goIx = \case
-      RIxPair a b -> RIxPair <$> goIx a <*> goIx b
+      RIxPair a b -> do
+        a' <- goIx a
+        b' <- goIx b
+        pure $ case (a', b') of
+          (RIxFst p1, RIxSnd p2)
+            | ixExprDigest p1 == ixExprDigest p2,
+              Just Refl <- eqSIx (ixExprShape p1) (SIxProd (ixExprShape a') (ixExprShape b')) ->
+                p1
+          _ -> RIxPair a' b'
       RIxFst (RIxPair a _) -> goIx a
-      RIxFst p -> RIxFst <$> goIx p
+      RIxFst p -> do
+        p' <- goIx p
+        pure $ case p' of
+          RIxPair a _ -> a
+          _ -> RIxFst p'
       RIxSnd (RIxPair _ b) -> goIx b
-      RIxSnd p -> RIxSnd <$> goIx p
+      RIxSnd p -> do
+        p' <- goIx p
+        pure $ case p' of
+          RIxPair _ b -> b
+          _ -> RIxSnd p'
       RIxInL sb a -> RIxInL sb <$> goIx a
       RIxInR sa b -> RIxInR sa <$> goIx b
       RIxTag p a -> RIxTag p <$> goIx a
       RIxUntag (RIxTag _ a) -> goIx a
-      RIxUntag a -> RIxUntag <$> goIx a
+      RIxUntag a -> do
+        a' <- goIx a
+        pure $ case a' of
+          RIxTag _ inner -> inner
+          _ -> RIxUntag a'
       RIxApplyIso (IsoRefl _) a -> goIx a
       RIxApplyIso iso a -> RIxApplyIso iso <$> goIx a
       RIxApplyPrism pr a -> RIxApplyPrism pr <$> goIx a
-      RIxFromOrd s e -> RIxFromOrd s <$> goExpr e
+      RIxFromOrd s e -> do
+        e' <- goExpr e
+        pure $ case e' of
+          EOrd _ ix
+            | Just Refl <- eqSIx s (ixExprShape ix) -> ix
+          _ -> RIxFromOrd s e'
       other -> pure other
 
-    goExpr :: forall b. RawExpr b -> State (Map.Map Digest FusedNodeBox) (RawExpr b)
+    goExpr :: forall b. RawExpr b -> State (Map.Map Digest FusedNodeBox, Map.Map Digest [STStmt]) (RawExpr b)
     goExpr = \case
       e@(ELit {}) -> pure e
       e@(EScalarVar {}) -> pure e
@@ -350,13 +387,13 @@ fuseNode cfg n0 =
       ERunSTScalar _ (STProgram stms r) -> mkRunSTScalar <$> (STProgram <$> mapM goSTStmt stms <*> goExpr r)
       EGuardedAffine _ aff ix dv body -> (\ix' b' -> mkGuardedAffine aff ix' dv b') <$> goIx ix <*> goExpr body
 
-    goAccumStmt :: AccumStmt k b -> State (Map.Map Digest FusedNodeBox) (AccumStmt k b)
+    goAccumStmt :: AccumStmt k b -> State (Map.Map Digest FusedNodeBox, Map.Map Digest [STStmt]) (AccumStmt k b)
     goAccumStmt = \case
       AccumWrite ix e -> AccumWrite <$> goIx ix <*> goExpr e
       AccumParFor s v body -> AccumParFor s v <$> mapM goAccumStmt body
       AccumWhen c body -> AccumWhen <$> goExpr c <*> mapM goAccumStmt body
 
-    goSlice :: STMTabSlice b -> State (Map.Map Digest FusedNodeBox) (STMTabSlice b)
+    goSlice :: STMTabSlice b -> State (Map.Map Digest FusedNodeBox, Map.Map Digest [STStmt]) (STMTabSlice b)
     goSlice s =
       STMTabSlice (smsTabId s)
         <$> goExpr (smsRowOff s)
@@ -366,7 +403,7 @@ fuseNode cfg n0 =
         <*> goExpr (smsRowStride s)
         <*> pure (smsOp s)
 
-    goSTStmt :: STStmt -> State (Map.Map Digest FusedNodeBox) STStmt
+    goSTStmt :: STStmt -> State (Map.Map Digest FusedNodeBox, Map.Map Digest [STStmt]) STStmt
     goSTStmt = \case
       STNewRef r e -> STNewRef r <$> goExpr e
       STWriteRef r e -> STWriteRef r <$> goExpr e
@@ -400,22 +437,22 @@ simplifyReindex m inner = mkReindex m inner
 data CanonExprBox where
   CanonExprBox :: (Typeable b) => !(RawExpr b) -> CanonExprBox
 
-type CanonState = (Map.Map Digest FusedNodeBox, Map.Map Digest CanonExprBox)
+type CanonState = (Map.Map Digest FusedNodeBox, Map.Map Digest CanonExprBox, Map.Map Digest [STStmt])
 
 canonicalizeForILP :: (TensorScalar a) => RawNode i a -> RawNode i a
-canonicalizeForILP root = evalState (goNode root) (Map.empty, Map.empty)
+canonicalizeForILP root = evalState (goNode root) (Map.empty, Map.empty, Map.empty)
   where
     goNode :: forall j b. (TensorScalar b) => RawNode j b -> State CanonState (RawNode j b)
     goNode node = do
       let dig = rawNodeDigest node
           sh0 = rawNodeShape node
-      mHit <- gets (Map.lookup dig . fst)
+      mHit <- gets (\(nm, _, _) -> Map.lookup dig nm)
       case mHit of
         Just (FusedNodeBox sh' (n' :: RawNode j' b'))
           | Just Refl <- eqT @b @b', Just Refl <- eqSIx sh0 sh' -> pure n'
         _ -> do
           res <- canonNode node
-          modify' (\(nm, em) -> (Map.insert dig (FusedNodeBox sh0 res) nm, em))
+          modify' (\(nm, em, sm) -> (Map.insert dig (FusedNodeBox sh0 res) nm, em, sm))
           pure res
 
     canonNode :: forall j b. (TensorScalar b) => RawNode j b -> State CanonState (RawNode j b)
@@ -425,8 +462,17 @@ canonicalizeForILP root = evalState (goNode root) (Map.empty, Map.empty)
       NReindex _ m inner -> simplifyReindex m <$> goNode inner
       NScatter _ cm si sj v dstIx valE -> mkScatter cm si sj v <$> goIx dstIx <*> goExpr valE
       NRunAccum _ cm s (AccumProgram stms) -> mkRunAccum cm s . AccumProgram <$> mapM goAcc stms
-      NRunST _ s (STProgram stms res) -> mkRunST s . (`STProgram` res) <$> mapM goST stms
-      NRunSTOut _ call idx -> (\stms' -> mkRunSTOut (mkSTMultiCall stms' (smcOuts call)) idx) <$> mapM goST (smcStmts call)
+      NRunST _ s (STProgram stms res) -> mkRunST s . (`STProgram` res) <$> goSTList stms
+      NRunSTOut _ call idx -> do
+        let callDig = smcDigest call
+        mStms <- gets (\(_, _, sm) -> Map.lookup callDig sm)
+        stms' <- case mStms of
+          Just cached -> pure cached
+          Nothing -> do
+            res <- goSTList (smcStmts call)
+            modify' (\(nm, em, sm) -> (nm, em, Map.insert callDig res sm))
+            pure res
+        pure (mkRunSTOut (mkSTMultiCall stms' (smcOuts call)) idx)
       NScan _ s initE xs cv xv stepE -> (\ie xn se -> mkScan s ie xn cv xv se) <$> goExpr initE <*> goNode xs <*> goExpr stepE
       NAssocScan _ m s xs -> mkAssocScan m s <$> goNode xs
       NContract _ sr spec -> do
@@ -445,7 +491,15 @@ canonicalizeForILP root = evalState (goNode root) (Map.empty, Map.empty)
 
     goIx :: IxExpr k -> State CanonState (IxExpr k)
     goIx = \case
-      RIxPair a b -> RIxPair <$> goIx a <*> goIx b
+      RIxPair a b -> do
+        a' <- goIx a
+        b' <- goIx b
+        pure $ case (a', b') of
+          (RIxFst p1, RIxSnd p2)
+            | ixExprDigest p1 == ixExprDigest p2,
+              Just Refl <- eqSIx (ixExprShape p1) (SIxProd (ixExprShape a') (ixExprShape b')) ->
+                p1
+          _ -> RIxPair a' b'
       RIxFst p -> do
         p' <- goIx p
         pure $ case p' of
@@ -468,7 +522,12 @@ canonicalizeForILP root = evalState (goNode root) (Map.empty, Map.empty)
         a' <- goIx a
         pure (simplifyApplyIso iso a')
       RIxApplyPrism pr a -> RIxApplyPrism pr <$> goIx a
-      RIxFromOrd s e -> RIxFromOrd s <$> goExpr e
+      RIxFromOrd s e -> do
+        e' <- goExpr e
+        pure $ case e' of
+          EOrd _ ix
+            | Just Refl <- eqSIx s (ixExprShape ix) -> ix
+          _ -> RIxFromOrd s e'
       other -> pure other
 
     simplifyApplyIso :: IxIso p q -> IxExpr p -> IxExpr q
@@ -491,13 +550,13 @@ canonicalizeForILP root = evalState (goNode root) (Map.empty, Map.empty)
     goExpr :: forall b. (Typeable b) => RawExpr b -> State CanonState (RawExpr b)
     goExpr expr = do
       let dig = rawExprDigest expr
-      mHit <- gets (Map.lookup dig . snd)
+      mHit <- gets (\(_, em, _) -> Map.lookup dig em)
       case mHit of
         Just (CanonExprBox (e' :: RawExpr b'))
           | Just Refl <- eqT @b @b' -> pure e'
         _ -> do
           res <- goExprWork expr
-          modify' (\(nm, em) -> (nm, Map.insert dig (CanonExprBox res) em))
+          modify' (\(nm, em, sm) -> (nm, Map.insert dig (CanonExprBox res) em, sm))
           pure res
 
     isZeroVal :: forall b. (TensorScalar b) => b -> Bool
@@ -541,6 +600,35 @@ canonicalizeForILP root = evalState (goNode root) (Map.empty, Map.empty)
       EBinOp _ op x y -> do
         x' <- goExpr x
         y' <- goExpr y
+        let mkZeroFor :: forall c. (TensorScalar c) => Maybe (RawExpr c)
+            mkZeroFor = case eqT @c @Double of
+              Just Refl -> Just (mkLit (0.0 :: Double))
+              Nothing -> case eqT @c @Float of
+                Just Refl -> Just (mkLit (0.0 :: Float))
+                Nothing -> case eqT @c @Int64 of
+                  Just Refl -> Just (mkLit (0 :: Int64))
+                  Nothing -> case eqT @c @Int32 of
+                    Just Refl -> Just (mkLit (0 :: Int32))
+                    Nothing -> Nothing
+            combineScaled :: forall c. (Num c, TensorScalar c) => RawExpr c -> RawExpr c -> Maybe (RawExpr c)
+            combineScaled l r = case (l, r) of
+              (EBinOp _ BMul (ELit _ c1) e1, EBinOp _ BMul (ELit _ c2) e2) -> finishScale c1 e1 c2 e2
+              (EBinOp _ BMul (ELit _ c1) e1, EBinOp _ BMul e2 (ELit _ c2)) -> finishScale c1 e1 c2 e2
+              (EBinOp _ BMul e1 (ELit _ c1), EBinOp _ BMul (ELit _ c2) e2) -> finishScale c1 e1 c2 e2
+              (EBinOp _ BMul e1 (ELit _ c1), EBinOp _ BMul e2 (ELit _ c2)) -> finishScale c1 e1 c2 e2
+              _ -> Nothing
+            finishScale :: forall c. (Num c, Show c, TensorScalar c) => c -> RawExpr c -> c -> RawExpr c -> Maybe (RawExpr c)
+            finishScale c1 e1 c2 e2
+              | rawExprDigest e1 == rawExprDigest e2 =
+                  let cs = c1 + c2
+                   in Just $
+                        if isOneVal cs
+                          then e1
+                          else
+                            if isZeroVal cs && exprKnownFinite e1
+                              then mkLit cs
+                              else mkBinOp BMul (mkLit cs) e1
+              | otherwise = Nothing
         pure $ case (op, x', y') of
           (BAdd, ELit _ a, ELit _ b) -> mkLit (a + b)
           (BSub, ELit _ a, ELit _ b) -> mkLit (a - b)
@@ -549,8 +637,19 @@ canonicalizeForILP root = evalState (goNode root) (Map.empty, Map.empty)
           (BOr, ELit _ a, ELit _ b) -> mkLit (a || b)
           (BAdd, ELit _ a, r) | isZeroVal a -> r
           (BAdd, l, ELit _ b) | isZeroVal b -> l
+          (BAdd, l, r)
+            | Just combined <- combineScaled l r -> combined
+            | EUnOp _ UNeg l0 <- l, rawExprDigest l0 == rawExprDigest r, exprKnownFinite r, Just z <- mkZeroFor @b -> z
+            | EUnOp _ UNeg r0 <- r, rawExprDigest l == rawExprDigest r0, exprKnownFinite l, Just z <- mkZeroFor @b -> z
           (BSub, l, ELit _ b) | isZeroVal b -> l
           (BSub, ELit _ a, r) | isZeroVal a -> mkUnOp UNeg r
+          (BSub, EBinOp _ BSub a b, c)
+            | rawExprDigest a == rawExprDigest c && exprKnownFinite a -> mkUnOp UNeg b
+          (BSub, EBinOp _ BAdd a b, c)
+            | rawExprDigest a == rawExprDigest c && exprKnownFinite a -> b
+            | rawExprDigest b == rawExprDigest c && exprKnownFinite b -> a
+          (BSub, l, r)
+            | rawExprDigest l == rawExprDigest r && exprKnownFinite l, Just z <- mkZeroFor @b -> z
           (BMul, ELit _ a, r) | isOneVal a -> r
           (BMul, l, ELit _ b) | isOneVal b -> l
           (BMul, ELit _ a, r) | isZeroVal a && exprKnownFinite r -> mkLit a
@@ -570,19 +669,33 @@ canonicalizeForILP root = evalState (goNode root) (Map.empty, Map.empty)
         c' <- goExpr c
         t' <- goExpr t
         f' <- goExpr f
+        let (tS, fS) =
+              case c' of
+                ELit {} -> (t', f')
+                _ ->
+                  let (kt, kf) = assumeCond True c' (Set.empty, Set.empty)
+                      (ktF, kfF) = assumeCond False c' (Set.empty, Set.empty)
+                   in (simplifyWithKnownCond kt kf t', simplifyWithKnownCond ktF kfF f')
         pure $ case c' of
-          ELit _ b -> if b then t' else f'
-          _ -> case (eqT @b @Bool, t', f') of
+          ELit _ b -> if b then tS else fS
+          _ -> case (eqT @b @Bool, tS, fS) of
             (Just Refl, ELit _ True, ELit _ False) -> c'
             (Just Refl, ELit _ False, ELit _ True) -> mkUnOp UNot c'
-            _ -> if rawExprDigest t' == rawExprDigest f' then t' else mkSelect c' t' f'
+            _ -> if rawExprDigest tS == rawExprDigest fS then tS else mkSelect c' tS fS
       EIf _ c t f -> do
         c' <- goExpr c
         t' <- goExpr t
         f' <- goExpr f
+        let (tS, fS) =
+              case c' of
+                ELit {} -> (t', f')
+                _ ->
+                  let (kt, kf) = assumeCond True c' (Set.empty, Set.empty)
+                      (ktF, kfF) = assumeCond False c' (Set.empty, Set.empty)
+                   in (simplifyWithKnownCond kt kf t', simplifyWithKnownCond ktF kfF f')
         pure $ case c' of
-          ELit _ b -> if b then t' else f'
-          _ -> if rawExprDigest t' == rawExprDigest f' then t' else mkIf c' t' f'
+          ELit _ b -> if b then tS else fS
+          _ -> if rawExprDigest tS == rawExprDigest fS then tS else mkIf c' tS fS
       ELet _ v rhs body -> do
         rhs' <- goExpr rhs
         body' <- goExpr body
@@ -627,7 +740,7 @@ canonicalizeForILP root = evalState (goNode root) (Map.empty, Map.empty)
       EAnnotate _ attrs e -> mkAnnotateExpr attrs <$> goExpr e
       e@(EReadSTRef {}) -> pure e
       EReadMTab _ tid s ix -> mkReadMTab tid s <$> goIx ix
-      ERunSTScalar _ (STProgram stms r) -> mkRunSTScalar <$> (STProgram <$> mapM goST stms <*> goExpr r)
+      ERunSTScalar _ (STProgram stms r) -> mkRunSTScalar <$> (STProgram <$> goSTList stms <*> goExpr r)
       EGuardedAffine _ aff ix dv body -> (\ix' b' -> mkGuardedAffine aff ix' dv b') <$> goIx ix <*> goExpr body
 
     goAcc :: (Typeable b) => AccumStmt k b -> State CanonState (AccumStmt k b)
@@ -646,19 +759,68 @@ canonicalizeForILP root = evalState (goNode root) (Map.empty, Map.empty)
         <*> goExpr (smsRowStride s)
         <*> pure (smsOp s)
 
-    goST :: STStmt -> State CanonState STStmt
+    assumeCond :: Bool -> RawExpr Bool -> (Set.Set Digest, Set.Set Digest) -> (Set.Set Digest, Set.Set Digest)
+    assumeCond isT c (kt, kf) =
+      let d = rawExprDigest c
+          (kt1, kf1) = if isT then (Set.insert d kt, kf) else (kt, Set.insert d kf)
+       in case c of
+            EUnOp _ UNot inner -> assumeCond (not isT) inner (kt1, kf1)
+            EBinOp _ BAnd a b | isT -> assumeCond True b (assumeCond True a (kt1, kf1))
+            EBinOp _ BOr a b | not isT -> assumeCond False b (assumeCond False a (kt1, kf1))
+            _ -> (kt1, kf1)
+
+    simplifyWithKnownCond :: forall c. (Typeable c) => Set.Set Digest -> Set.Set Digest -> RawExpr c -> RawExpr c
+    simplifyWithKnownCond kt kf expr =
+      case eqT @c @Bool of
+        Just Refl
+          | Set.member (rawExprDigest expr) kt -> mkLit True
+          | Set.member (rawExprDigest expr) kf -> mkLit False
+        _ -> case expr of
+          EIf _ c t f ->
+            let c1 = simplifyWithKnownCond kt kf c
+             in case c1 of
+                  ELit _ True -> simplifyWithKnownCond kt kf t
+                  ELit _ False -> simplifyWithKnownCond kt kf f
+                  _ ->
+                    let (ktT, kfT) = assumeCond True c1 (kt, kf)
+                        (ktF, kfF) = assumeCond False c1 (kt, kf)
+                     in mkIf c1 (simplifyWithKnownCond ktT kfT t) (simplifyWithKnownCond ktF kfF f)
+          ESelect _ c t f ->
+            let c1 = simplifyWithKnownCond kt kf c
+             in case c1 of
+                  ELit _ True -> simplifyWithKnownCond kt kf t
+                  ELit _ False -> simplifyWithKnownCond kt kf f
+                  _ ->
+                    let (ktT, kfT) = assumeCond True c1 (kt, kf)
+                        (ktF, kfF) = assumeCond False c1 (kt, kf)
+                     in mkSelect c1 (simplifyWithKnownCond ktT kfT t) (simplifyWithKnownCond ktF kfF f)
+          EUnOp _ UNot x -> mkUnOp UNot (simplifyWithKnownCond kt kf x)
+          EBinOp _ BAnd x y -> mkBinOp BAnd (simplifyWithKnownCond kt kf x) (simplifyWithKnownCond kt kf y)
+          EBinOp _ BOr x y -> mkBinOp BOr (simplifyWithKnownCond kt kf x) (simplifyWithKnownCond kt kf y)
+          _ -> expr
+
+    goSTList :: [STStmt] -> State CanonState [STStmt]
+    goSTList ss = concat <$> mapM goST ss
+
+    goST :: STStmt -> State CanonState [STStmt]
     goST = \case
-      STNewRef r e -> STNewRef r <$> goExpr e
-      STWriteRef r e -> STWriteRef r <$> goExpr e
-      STNewMTab t s n -> STNewMTab t s <$> goNode n
-      STWriteMTab t s ix e -> STWriteMTab t s <$> goIx ix <*> goExpr e
-      STFor s v body -> STFor s v <$> mapM goST body
-      STWhile c body -> STWhile <$> goExpr c <*> mapM goST body
-      STWhen c body -> STWhen <$> goExpr c <*> mapM goST body
-      STParFor s v body -> STParFor s v <$> mapM goST body
-      STReduce m s v body rid -> STReduce m s v <$> goExpr body <*> pure rid
+      STNewRef r e -> (: []) . STNewRef r <$> goExpr e
+      STWriteRef r e -> (: []) . STWriteRef r <$> goExpr e
+      STNewMTab t s n -> (: []) . STNewMTab t s <$> goNode n
+      STWriteMTab t s ix e -> (\ix' e' -> [STWriteMTab t s ix' e']) <$> goIx ix <*> goExpr e
+      STFor s v body -> (: []) . STFor s v <$> goSTList body
+      STWhile c body -> (\c' b' -> [STWhile c' b']) <$> goExpr c <*> goSTList body
+      STWhen c body -> do
+        c' <- goExpr c
+        b' <- goSTList body
+        pure $ case c' of
+          ELit _ False -> []
+          ELit _ True -> b'
+          _ -> if null b' then [] else [STWhen c' b']
+      STParFor s v body -> (: []) . STParFor s v <$> goSTList body
+      STReduce m s v body rid -> (\b' -> [STReduce m s v b' rid]) <$> goExpr body
       STContractUpdate sr mode sA sB sC tri ->
-        STContractUpdate sr mode <$> goSlice sA <*> goSlice sB <*> goSlice sC <*> pure tri
+        (\a' b' c' -> [STContractUpdate sr mode a' b' c' tri]) <$> goSlice sA <*> goSlice sB <*> goSlice sC
 
 -- | Memoized check whether scalar variable @targetV@ occurs free inside a 'RawExpr'
 -- (including inside any open 'RawNode' referenced via 'EIndex').
@@ -1335,8 +1497,9 @@ substIxVarM freeIx freeSc mTarget0 repl ixRen0 scRen0 = go mTarget0 ixRen0 scRen
 
 -- | Attempt to absorb a bijective 'IxIso' reindex (including 'IsoSwap',
 -- nested 'IsoProd' batched transposes, 'IsoAssocL'/'IsoAssocR', 'IsoUnit*',
--- 'IsoTag'/'IsoUntag', and same-rank 'IsoReshape') directly into a
--- 'ContractOperand''s axis label list at zero runtime copy cost!
+-- 'IsoTag'/'IsoUntag', and same-rank 'IsoReshape') or an explicit bijective
+-- axis-permutation 'NFor' (e.g. @forIx (\\(i, j) -> a ! (j, i))@) directly
+-- into a 'ContractOperand''s axis label list at zero runtime copy cost!
 absorbIsoOperand ::
   forall a.
   (TensorScalar a) =>
@@ -1348,11 +1511,76 @@ absorbIsoOperand op@(ContractOperand rawN labels) =
       case transformLabels iso labels of
         Just labels' -> absorbIsoOperand (ContractOperand inner labels')
         Nothing -> op
+    NFor _ sh v body ->
+      case stripAnnE body of
+        EIndex _ inner ix ->
+          case transformForPerm sh v labels ix of
+            Just labels' -> absorbIsoOperand (ContractOperand inner labels')
+            Nothing -> op
+        _ -> op
     _ -> op
   where
     stripAnn :: RawNode j b -> RawNode j b
     stripAnn (NAnnotate _ _ inner) = stripAnn inner
     stripAnn n = n
+
+    stripAnnE :: RawExpr b -> RawExpr b
+    stripAnnE (EAnnotate _ _ inner) = stripAnnE inner
+    stripAnnE e = e
+
+    leafPaths :: SIx p -> [([Bool], DimSpec)]
+    leafPaths = go []
+      where
+        go :: [Bool] -> SIx p -> [([Bool], DimSpec)]
+        go _ SIxUnit = []
+        go p (SIxTagged _ a) = go p a
+        go p (SIxProd a b) = go (p <> [False]) a <> go (p <> [True]) b
+        go p s = case sixFlatDims s of
+          [d] -> [(p, d)]
+          _ -> []
+
+    extractVarProj :: forall q. Int -> IxExpr q -> Maybe [Bool]
+    extractVarProj v0 = go []
+      where
+        go :: forall r. [Bool] -> IxExpr r -> Maybe [Bool]
+        go acc (RIxVar v' _) = if v' == v0 then Just acc else Nothing
+        go acc (RIxFst e) = go (False : acc) e
+        go acc (RIxSnd e) = go (True : acc) e
+        go acc (RIxTag _ e) = go acc e
+        go acc (RIxUntag e) = go acc e
+        go _ _ = Nothing
+
+    transformForPerm :: SIx p -> Int -> [Int] -> IxExpr q -> Maybe [Int]
+    transformForPerm sh v ls ix =
+      let srcLeaves = leafPaths sh
+       in if length srcLeaves /= length ls
+            then Nothing
+            else
+              let indexedSrc = zip3 [0 :: Int ..] srcLeaves ls
+                  matchIx :: IxExpr r -> Maybe [(Int, Int)]
+                  matchIx e = case e of
+                    RIxPair a b -> (<>) <$> matchIx a <*> matchIx b
+                    RIxTag _ a -> matchIx a
+                    RIxUntag a -> matchIx a
+                    _
+                      | null (sixFlatDims (ixExprShape e)) -> Just []
+                      | otherwise -> do
+                          path <- extractVarProj v e
+                          let subDims = sixFlatDims (ixExprShape e)
+                              matched =
+                                [ (pos, lbl, d)
+                                | (pos, (p, d), lbl) <- indexedSrc,
+                                  path `isPrefixOf` p
+                                ]
+                          if map (\(_, _, d) -> d) matched == subDims
+                            then Just [(pos, lbl) | (pos, lbl, _) <- matched]
+                            else Nothing
+               in do
+                    pairs <- matchIx ix
+                    let posSet = IS.fromList (map fst pairs)
+                    if length pairs == length ls && IS.size posSet == length ls
+                      then Just (map snd pairs)
+                      else Nothing
 
     transformLabels :: IxIso p q -> [Int] -> Maybe [Int]
     transformLabels iso ls = case iso of

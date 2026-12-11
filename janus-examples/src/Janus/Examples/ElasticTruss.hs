@@ -37,6 +37,7 @@ module Janus.Examples.ElasticTruss
   )
 where
 
+import Data.Int (Int64)
 import qualified Data.Vector.Storable as VS
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
@@ -50,9 +51,10 @@ import Janus.Examples.Common.Plot
     writeCSV,
     writeLineSVGWith,
   )
+import Janus.Examples.Common.Tensor (maxE, runIterateWithCtx)
 import Janus.Tensor
   ( Expr,
-    IxExpr (IxPair),
+    IxExpr (IxOrd, IxPair),
     IxFin,
     IxProd,
     IxSum,
@@ -67,16 +69,28 @@ import Janus.Tensor
     dot,
     emptyDimEnv,
     forIx,
+    forST_,
     ixOrd,
     lit,
     matvec,
+    newTRef,
     parForAccum,
+    quotT,
+    readTRef,
+    remT,
+    reshapeTab,
     runAccumAdd,
+    runTensorSTScalar,
     select,
+    sliceTab,
+    sumIx,
+    tabFromList,
+    writeTRef,
     (!),
     (.==),
+    (.>),
   )
-import Janus.Tensor.AD (grad)
+import Janus.Tensor.AD (valueAndGrad)
 import System.FilePath ((</>))
 import Text.Printf (printf)
 
@@ -225,30 +239,65 @@ trussSolveAndResidual youngMod bMat lengths forces areas =
          in dot diff diff
    in concatTab u (forIx @(IxFin 1) (\_ -> sqrt resSq))
 
--- | Optimality Criteria (OC) update preserving exact total volume @sum_e a_e L_e = V@
--- with lower bound @a_e >= a_min@. For minimum compliance, @dc/da_e <= 0@, so
--- @a_e^{new} = max(a_min, a_e * sqrt((-dc/da_e) / (lambda * L_e)))@.
-ocUpdateAreas :: Double -> Double -> VS.Vector Double -> VS.Vector Double -> VS.Vector Double -> VS.Vector Double
-ocUpdateAreas targetVol aMin lengths areas grads =
-  let rawWeights =
-        VS.zipWith3
-          (\a l g -> a * sqrt (max 1.0e-12 (negate g) / l))
-          areas
-          lengths
-          grads
-      -- Log-space bisection on log(lambda) so sum_e max(aMin, w_e / sqrt(lambda)) * L_e == targetVol to machine precision
-      evalVol logLam =
-        let invSqrtLam = exp (-0.5 * logLam)
-         in VS.sum (VS.zipWith (\w l -> max aMin (w * invSqrtLam) * l) rawWeights lengths)
-      bisect 0 lo hi = 0.5 * (lo + hi)
-      bisect k lo hi =
-        let mid = 0.5 * (lo + hi)
-         in if evalVol mid > targetVol
-              then bisect (k - 1) mid hi
-              else bisect (k - 1) lo mid
-      logLamStar = bisect (80 :: Int) (-35.0) 35.0
+-- | Packed immutable truss context: B [10, 8] (80) + lengths [10] + forces [8] = 98
+type TrussCtx = IxFin 98
+
+-- | Compiled Optimality Criteria (OC) sizing step using 'valueAndGrad' (halving
+-- Cholesky solves!) and in-kernel 'runTensorSTScalar' 80-step bisection on
+-- @log lambda@ so all sizing iterations execute in ONE compiled 'runIterateWithCtx' loop.
+trussOCStep ::
+  Expr Double ->
+  Expr Double ->
+  Expr Double ->
+  Expr Int64 ->
+  Tab TrussCtx (Expr Double) ->
+  VectorTab NBars (Expr Double) ->
+  Tab (IxSum BarIx (IxFin 1)) (Expr Double)
+trussOCStep youngMod targetVol aMin _ ctx curAreas =
+  let bMat = reshapeTab @(IxProd BarIx DofIx) (sliceTab @(IxFin 80) 0 ctx)
+      lengths = sliceTab @BarIx 80 ctx
+      forces = sliceTab @DofIx 90 ctx
+      (compVal, grads) = valueAndGrad (trussCompliance youngMod bMat lengths forces) curAreas
+      rawWeights =
+        forIx @BarIx $ \e ->
+          (curAreas ! e) * sqrt (maxE 1.0e-12 (negate (grads ! e)) / (lengths ! e))
+      logLamStar = runTensorSTScalar @Double $ do
+        loR <- newTRef (-35.0 :: Expr Double)
+        hiR <- newTRef (35.0 :: Expr Double)
+        forST_ @(IxFin 80) $ \_ -> do
+          lo <- readTRef loR
+          hi <- readTRef hiR
+          let mid = 0.5 * (lo + hi)
+              invSqrt = exp (-0.5 * mid)
+              vol = sumIx @BarIx (\e -> maxE aMin ((rawWeights ! e) * invSqrt) * (lengths ! e))
+              tooHigh = vol .> targetVol
+          writeTRef loR (select tooHigh mid lo)
+          writeTRef hiR (select tooHigh hi mid)
+        lo <- readTRef loR
+        hi <- readTRef hiR
+        pure (0.5 * (lo + hi))
       invSqrtStar = exp (-0.5 * logLamStar)
-   in VS.map (\w -> max aMin (w * invSqrtStar)) rawWeights
+      nextAreas = forIx @BarIx (\e -> maxE aMin ((rawWeights ! e) * invSqrtStar))
+   in concatTab nextAreas (tabFromList @(IxFin 1) [compVal])
+
+-- | Compiled single-loop FD step evaluating all 20 perturbations (+eps/-eps per bar)
+-- without 20 host-side rebuild/dispatch cycles.
+trussFDStep ::
+  Expr Double ->
+  Expr Double ->
+  Expr Int64 ->
+  Tab TrussCtx (Expr Double) ->
+  VectorTab NBars (Expr Double) ->
+  Tab (IxSum BarIx (IxFin 1)) (Expr Double)
+trussFDStep youngMod eps t ctx areas0 =
+  let bMat = reshapeTab @(IxProd BarIx DofIx) (sliceTab @(IxFin 80) 0 ctx)
+      lengths = sliceTab @BarIx 80 ctx
+      forces = sliceTab @DofIx 90 ctx
+      barIdx = quotT t 2
+      delta = select (remT t 2 .== 0) eps (negate eps)
+      pertAreas = forIx @BarIx (\e -> (areas0 ! e) + select (ixOrd e .== barIdx) delta 0.0)
+      cVal = trussCompliance youngMod bMat lengths forces pertAreas
+   in concatTab areas0 (tabFromList @(IxFin 1) [cVal])
 
 runElasticTruss :: CommonOpts -> TrussConfig -> IO TrussResult
 runElasticTruss opts cfg = do
@@ -259,44 +308,68 @@ runElasticTruss opts cfg = do
       aMin = tcMinArea cfg
       totalLen = VS.sum lengths
       areas0 = VS.replicate 10 (targetVol / totalLen)
+      ctxVec = bMat VS.++ lengths VS.++ forces
 
-      evalComp aVec = do
-        v <- runTensorWith opts bCfg emptyDimEnv (\b l f a -> forIx @IxUnit (\_ -> trussCompliance (lit young) b l f a)) bMat lengths forces aVec
-        pure (v VS.! 0)
-      evalGrad aVec =
-        runTensorWith opts bCfg emptyDimEnv (\b l f a -> grad (trussCompliance (lit young) b l f) a) bMat lengths forces aVec
+  -- Single valueAndGrad pass for initial compliance and AD gradient
+  vg0 <-
+    runTensorWith
+      opts
+      bCfg
+      emptyDimEnv
+      (\b l f a -> let (c, g) = valueAndGrad (trussCompliance (lit young) b l f) a in concatTab (forIx @IxUnit (const c)) g)
+      bMat
+      lengths
+      forces
+      areas0
+  let c0 = vg0 VS.! 0
+      g0 = VS.slice 1 10 vg0
 
-  c0 <- evalComp areas0
-  g0 <- evalGrad areas0
-
-  -- Verify AD compliance gradient against central finite differences
+  -- Verify AD compliance gradient against compiled 20-step central finite differences
   let eps = 1.0e-6
-  fdVals <-
-    mapM
-      ( \k -> do
-          let ap = areas0 VS.// [(k, areas0 VS.! k + eps)]
-              am = areas0 VS.// [(k, areas0 VS.! k - eps)]
-          fp <- evalComp ap
-          fm <- evalComp am
-          pure ((fp - fm) / (2.0 * eps))
-      )
-      [0 .. 9]
-  let fdGrad = VS.fromList fdVals
+  (_, fdComps) <-
+    runIterateWithCtx @TrussCtx @BarIx @(IxFin 1)
+      opts
+      bCfg
+      emptyDimEnv
+      20
+      (trussFDStep (lit young) (lit eps))
+      ctxVec
+      areas0
+  let fdGrad = VS.generate 10 (\k -> ((fdComps VS.! (2 * k)) - (fdComps VS.! (2 * k + 1))) / (2.0 * eps))
       adErr = VS.maximum (VS.zipWith (\a b -> abs (a - b) / max 1.0 (abs b)) g0 fdGrad)
 
-  -- Run Optimality Criteria sizing loop using compiled AD gradients
-  let loop k curAreas curC acc
-        | k >= tcSteps cfg = pure (curAreas, curC, reverse acc)
-        | otherwise = do
-            g <- evalGrad curAreas
-            let nextAreas = ocUpdateAreas targetVol aMin lengths curAreas g
-            nextC <- evalComp nextAreas
-            loop (k + 1) nextAreas nextC ((k + 1, nextC) : acc)
-  (finalAreas, finalC, trace) <- loop 0 areas0 c0 [(0, c0)]
+  -- Run all OC sizing steps inside ONE compiled runIterateWithCtx loop (halved Cholesky solves!)
+  (finalAreas, ocComps) <-
+    runIterateWithCtx @TrussCtx @BarIx @(IxFin 1)
+      opts
+      bCfg
+      emptyDimEnv
+      (tcSteps cfg)
+      (trussOCStep (lit young) (lit targetVol) (lit aMin))
+      ctxVec
+      areas0
 
-  solOut <- runTensorWith opts bCfg emptyDimEnv (\b l f a -> trussSolveAndResidual (lit young) b l f a) bMat lengths forces finalAreas
+  -- Solve final equilibrium + residual + final compliance in ONE launch
+  solOut <-
+    runTensorWith
+      opts
+      bCfg
+      emptyDimEnv
+      ( \b l f a ->
+          let sr = trussSolveAndResidual (lit young) b l f a
+              u = forIx @DofIx (\i -> sr ! IxOrd (ixOrd i))
+              resN = sr ! IxOrd 8
+              cFin = dot f u
+           in concatTab (concatTab u (tabFromList @(IxFin 1) [resN])) (tabFromList @(IxFin 1) [cFin])
+      )
+      bMat
+      lengths
+      forces
+      finalAreas
   let finalU = VS.slice 0 8 solOut
       eqRes = solOut VS.! 8
+      finalC = solOut VS.! 9
+      trace = [(k, ocComps VS.! k) | k <- [0 .. tcSteps cfg - 1]] ++ [(tcSteps cfg, finalC)]
       actualVol = VS.sum (VS.zipWith (*) finalAreas lengths)
       volErr = abs (actualVol - targetVol)
 

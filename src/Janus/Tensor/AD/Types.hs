@@ -136,6 +136,7 @@ import Janus.Tensor.DSL
 import Janus.Tensor.IR
   ( AccumProgram (..),
     AccumStmt (..),
+    AffineScanAttr (..),
     ContractOperand (..),
     ContractSpec (..),
     Digest,
@@ -154,6 +155,7 @@ import Janus.Tensor.IR
     ScalarUnOp (..),
     TNode (..),
     Tab (..),
+    affineScanAttrKey,
     fromNode,
     liftRawExpr,
     liftRawNode,
@@ -945,8 +947,14 @@ normalizeCustomADNode normFn rootNode = evalState (goN rootNode) Map.empty
         pure (mkKernelPrimOut (mkKernelCall (kcSpec call) args') idx)
       NAnnotate _ attrs inner -> do
         inner' <- goN inner
-        case lookupPrimAttr customNodeADKey attrs of
-          Nothing -> pure (mkAnnotateNode attrs inner')
+        attrs1 <- case lookupPrimAttr affineScanAttrKey attrs of
+          Nothing -> pure attrs
+          Just (AffineScanAttr shA asN bsN) -> do
+            asN' <- goN asN
+            bsN' <- goN bsN
+            pure (insertPrimAttr affineScanAttrKey (AffineScanAttr shA asN' bsN') attrs)
+        case lookupPrimAttr customNodeADKey attrs1 of
+          Nothing -> pure (mkAnnotateNode attrs1 inner')
           Just (CustomNodeADAttr call outIdx) -> do
             ins' <- mapM goBox (cnacInputs call)
             outs0 <- mapM goBox (cnacOutputs call)
@@ -956,7 +964,7 @@ normalizeCustomADNode normFn rootNode = evalState (goN rootNode) Map.empty
                   ]
                 newId = computeCustomADCallId (cnacName call) ins' (length outs')
                 call' = call {cnacId = newId, cnacInputs = ins', cnacOutputs = outs'}
-                attrs' = mkCustomNodeADAttrs call' outIdx attrs
+                attrs' = mkCustomNodeADAttrs call' outIdx attrs1
             pure (mkAnnotateNode attrs' inner')
 
     goHNodes :: HNodeArgs specs -> State (Map.Map Digest SomeRawNodeAny) (HNodeArgs specs)
@@ -1316,6 +1324,9 @@ maxVarInNode node = snd (execState (goN node) (Set.empty, -1))
       NKernelPrim {} -> pure ()
       NAnnotate _ attrs inner -> do
         goN inner
+        case lookupPrimAttr affineScanAttrKey attrs of
+          Just (AffineScanAttr _ asN bsN) -> goN asN >> goN bsN
+          Nothing -> pure ()
         case lookupPrimAttr customNodeADKey attrs of
           Just (CustomNodeADAttr call _) ->
             mapM_ (\(SomeRawNodeAny _ n) -> goN n) (cnacInputs call)

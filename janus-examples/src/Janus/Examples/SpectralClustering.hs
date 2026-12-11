@@ -60,8 +60,9 @@ import Janus.Tensor
     Tab,
     VectorTab,
     accumWrite,
+    argmaxIx,
+    argminIx,
     concatTab,
-    diagMatTab,
     eigh,
     emptyDimEnv,
     eyeTab,
@@ -70,16 +71,18 @@ import Janus.Tensor
     freezeMTab,
     ixOrd,
     lit,
+    liveMTab,
     matmul,
     newMTab,
     newTRef,
     parForAccum,
-    readMTab,
+    parForST_,
     readTRef,
     runAccumAdd,
     runTensorST,
     select,
     sumIx,
+    sumST,
     transposeTab,
     writeMTab,
     writeTRef,
@@ -182,7 +185,7 @@ spectralDecompose sigma pts =
   let lMat = buildNormalizedLaplacian sigma pts
       (w, q) = eigh lMat
       lq = matmul lMat q
-      qLam = matmul q (diagMatTab w)
+      qLam = forIx @(IxProd PtIx PtIx) (\(IxPair i j) -> (q ! IxPair i j) * (w ! j))
       eigResSq =
         sumIx @(IxProd PtIx PtIx) $ \ij ->
           let d = (lq ! ij) - (qLam ! ij)
@@ -210,62 +213,52 @@ spectralKMeans qMat =
               nrm = sqrt (maxE 1.0e-18 (v0 * v0 + v1 * v1))
               val = select (ixOrd c .== 0) v0 v1
            in val / nrm
-      -- Initialize centroids using the two points with extremal Fiedler coordinate (col 1)
-      -- Point 0 and point N/2 are deterministic fallback seeds if separated;
-      -- even better: seed with min-Fiedler and max-Fiedler rows via argmin/argmax!
+      -- Initialize centroids using parallel argminIx / argmaxIx on Fiedler coordinate (col 1)
+      minFiedlerIx = IxOrd @PtIx (argminIx @PtIx (\i -> embed ! IxPair i (IxConst 1)))
+      maxFiedlerIx = IxOrd @PtIx (argmaxIx @PtIx (\i -> embed ! IxPair i (IxConst 1)))
       labels =
         runTensorST $ do
-          -- Centroid table [2, 2]: initialize centroid 0 from row with smallest col-1, centroid 1 from largest col-1
-          cTab <- newMTab (forIx @(IxProd Dim2 Dim2) (\_ -> (0.0 :: Expr Double)))
-          minValRef <- newTRef (1.0e30 :: Expr Double)
-          maxValRef <- newTRef (-1.0e30 :: Expr Double)
-          forST_ @PtIx $ \i -> do
-            let fVal = embed ! IxPair i (IxConst 1)
-            curMin <- readTRef minValRef
-            curMax <- readTRef maxValRef
-            let isMin = fVal .< curMin
-                isMax = curMax .< fVal
-            writeTRef minValRef (select isMin fVal curMin)
-            writeTRef maxValRef (select isMax fVal curMax)
-            c00 <- readMTab cTab (IxPair (IxConst 0) (IxConst 0))
-            c01 <- readMTab cTab (IxPair (IxConst 0) (IxConst 1))
-            c10 <- readMTab cTab (IxPair (IxConst 1) (IxConst 0))
-            c11 <- readMTab cTab (IxPair (IxConst 1) (IxConst 1))
-            writeMTab cTab (IxPair (IxConst 0) (IxConst 0)) (select isMin (embed ! IxPair i (IxConst 0)) c00)
-            writeMTab cTab (IxPair (IxConst 0) (IxConst 1)) (select isMin fVal c01)
-            writeMTab cTab (IxPair (IxConst 1) (IxConst 0)) (select isMax (embed ! IxPair i (IxConst 0)) c10)
-            writeMTab cTab (IxPair (IxConst 1) (IxConst 1)) (select isMax fVal c11)
-
+          c00Ref <- newTRef (embed ! IxPair minFiedlerIx (IxConst 0))
+          c01Ref <- newTRef (embed ! IxPair minFiedlerIx (IxConst 1))
+          c10Ref <- newTRef (embed ! IxPair maxFiedlerIx (IxConst 0))
+          c11Ref <- newTRef (embed ! IxPair maxFiedlerIx (IxConst 1))
+          s0xRef <- newTRef (0.0 :: Expr Double)
+          s0yRef <- newTRef (0.0 :: Expr Double)
+          c0CntRef <- newTRef (0.0 :: Expr Double)
+          s1xRef <- newTRef (0.0 :: Expr Double)
+          s1yRef <- newTRef (0.0 :: Expr Double)
+          c1CntRef <- newTRef (0.0 :: Expr Double)
           lblTab <- newMTab (forIx @PtIx (\_ -> (0.0 :: Expr Double)))
-          sumTab <- newMTab (forIx @(IxProd Dim2 (IxFin 3)) (\_ -> (0.0 :: Expr Double)))
           forST_ @(IxFin 12) $ \_ -> do
-            c00 <- readMTab cTab (IxPair (IxConst 0) (IxConst 0))
-            c01 <- readMTab cTab (IxPair (IxConst 0) (IxConst 1))
-            c10 <- readMTab cTab (IxPair (IxConst 1) (IxConst 0))
-            c11 <- readMTab cTab (IxPair (IxConst 1) (IxConst 1))
-            forST_ @(IxProd Dim2 (IxFin 3)) $ \kc -> writeMTab sumTab kc 0.0
-            -- Assign each point to nearest centroid and accumulate cluster sums in-place
-            forST_ @PtIx $ \i -> do
+            c00 <- readTRef c00Ref
+            c01 <- readTRef c01Ref
+            c10 <- readTRef c10Ref
+            c11 <- readTRef c11Ref
+            -- Parallel point assignment via parForST_
+            parForST_ @PtIx $ \i -> do
               let e0 = embed ! IxPair i (IxConst 0)
                   e1 = embed ! IxPair i (IxConst 1)
                   d0 = (e0 - c00) * (e0 - c00) + (e1 - c01) * (e1 - c01)
                   d1 = (e0 - c10) * (e0 - c10) + (e1 - c11) * (e1 - c11)
-                  isOne = d1 .< d0
-                  k = select isOne (1 :: Expr Int64) 0
-              writeMTab lblTab i (select isOne 1.0 0.0)
-              s0 <- readMTab sumTab (IxPair (IxOrd k) (IxConst 0))
-              s1 <- readMTab sumTab (IxPair (IxOrd k) (IxConst 1))
-              sc <- readMTab sumTab (IxPair (IxOrd k) (IxConst 2))
-              writeMTab sumTab (IxPair (IxOrd k) (IxConst 0)) (s0 + e0)
-              writeMTab sumTab (IxPair (IxOrd k) (IxConst 1)) (s1 + e1)
-              writeMTab sumTab (IxPair (IxOrd k) (IxConst 2)) (sc + 1.0)
-            forST_ @Dim2 $ \k -> do
-              s0 <- readMTab sumTab (IxPair k (IxConst 0))
-              s1 <- readMTab sumTab (IxPair k (IxConst 1))
-              sc <- readMTab sumTab (IxPair k (IxConst 2))
-              let cnt = maxE 1.0 sc
-              writeMTab cTab (IxPair k (IxConst 0)) (s0 / cnt)
-              writeMTab cTab (IxPair k (IxConst 1)) (s1 / cnt)
+              writeMTab lblTab i (select (d1 .< d0) 1.0 0.0)
+            -- Parallel centroid reductions via sumST
+            let is0 i = (liveMTab lblTab ! i) .< 0.5
+            sumST s0xRef (\i -> select (is0 i) (embed ! IxPair i (IxConst 0)) 0.0)
+            sumST s0yRef (\i -> select (is0 i) (embed ! IxPair i (IxConst 1)) 0.0)
+            sumST c0CntRef (\i -> select (is0 i) 1.0 0.0)
+            sumST s1xRef (\i -> select (is0 i) 0.0 (embed ! IxPair i (IxConst 0)))
+            sumST s1yRef (\i -> select (is0 i) 0.0 (embed ! IxPair i (IxConst 1)))
+            sumST c1CntRef (\i -> select (is0 i) 0.0 1.0)
+            s0x <- readTRef s0xRef
+            s0y <- readTRef s0yRef
+            cnt0 <- maxE 1.0 <$> readTRef c0CntRef
+            s1x <- readTRef s1xRef
+            s1y <- readTRef s1yRef
+            cnt1 <- maxE 1.0 <$> readTRef c1CntRef
+            writeTRef c00Ref (s0x / cnt0)
+            writeTRef c01Ref (s0y / cnt0)
+            writeTRef c10Ref (s1x / cnt1)
+            writeTRef c11Ref (s1y / cnt1)
           freezeMTab lblTab
       -- Parallel AccumM summary of final cluster counts (verifies AccumM on frozen labels)
       clusterCounts :: VectorTab 2 (Expr Double)

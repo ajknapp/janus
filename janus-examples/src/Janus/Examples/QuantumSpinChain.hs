@@ -39,9 +39,8 @@ module Janus.Examples.QuantumSpinChain
   )
 where
 
-import Control.Monad (forM)
 import Data.Bits (shiftL, testBit, xor)
-import Data.Complex (Complex (..), conjugate, magnitude, realPart)
+import Data.Complex (Complex)
 import qualified Data.Vector.Storable as VS
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
@@ -57,20 +56,48 @@ import Janus.Examples.Common.Plot
   )
 import Janus.Tensor
   ( Expr,
-    IxExpr (IxConst),
+    IxDyn,
+    IxExpr (IxConst, IxPair),
     IxFin,
     IxProd,
     IxSum,
     MatrixTab,
     Tab,
     VectorTab,
+    bindDim,
     concatTab,
+    conjT,
     eigh,
     eigvalsh,
     emptyDimEnv,
     forIx,
+    forST_,
+    freezeMTab,
+    ixOrd,
+    liveMTab,
+    magSqT,
+    matmul,
+    matvec,
     mkComplexT,
+    newMTab,
+    newTRef,
+    parForST_,
+    readTRef,
+    realPartT,
+    runTensorST,
+    select,
+    sumIx,
+    tabFromList,
+    whenST,
+    writeMTab,
+    writeTRef,
     (!),
+    (.&&),
+    (./=),
+    (.<),
+    (.==),
+    (.>),
+    (.>=),
   )
 import Janus.Tensor.AD (grad)
 import System.FilePath ((</>))
@@ -207,16 +234,132 @@ spinChainEigh hXY hZ hDMIm hF params =
   let (w, q) = eigh (buildChiralXXZHamiltonian hXY hZ hDMIm hF params)
    in concatTab (fmap (\r -> mkComplexT r 0.0) w) q
 
-hostExpectation :: VS.Vector (Complex Double) -> VS.Vector (Complex Double) -> Double
-hostExpectation opMat psi =
-  let dim = 16 :: Int
-      acc =
-        sum
-          [ conjugate (psi VS.! r) * (opMat VS.! (r * dim + c)) * (psi VS.! c)
-            | r <- [0 .. dim - 1],
-              c <- [0 .. dim - 1]
-          ]
-   in realPart acc
+-- | Full complex Hermitian eigendecomposition plus in-kernel verification of
+-- @||H Q - Q Lambda||_F@, @||Q^H Q - I||_F@, and the 4 analytical
+-- Hellmann-Feynman expectations @<psi_0 | dH / d lambda_k | psi_0>@,
+-- replacing host-side @O(dim^3)@ list comprehensions with BLIS complex 'matmul'.
+spinChainAnalyze ::
+  MatrixTab HilbDim HilbDim (Expr Double) ->
+  MatrixTab HilbDim HilbDim (Expr Double) ->
+  MatrixTab HilbDim HilbDim (Expr Double) ->
+  MatrixTab HilbDim HilbDim (Expr Double) ->
+  VectorTab 4 (Expr Double) ->
+  Tab (IxSum HilbIx (IxFin 6)) (Expr Double)
+spinChainAnalyze hXY hZ hDMIm hF params =
+  let hMat = buildChiralXXZHamiltonian hXY hZ hDMIm hF params
+      (w, q) = eigh hMat
+      hq = matmul hMat q
+      eigResSq =
+        sumIx @(IxProd HilbIx HilbIx) $ \ij@(IxPair _ c) ->
+          magSqT ((hq ! ij) - (q ! ij) * mkComplexT (w ! c) 0.0)
+      qH = forIx @(IxProd HilbIx HilbIx) (\(IxPair r c) -> conjT (q ! IxPair c r))
+      qhq = matmul qH q
+      orthoSq =
+        sumIx @(IxProd HilbIx HilbIx) $ \ij@(IxPair r c) ->
+          let tgt = mkComplexT (select (ixOrd r .== ixOrd c) 1.0 0.0) 0.0
+           in magSqT ((qhq ! ij) - tgt)
+      psi0 = forIx @HilbIx (\r -> q ! IxPair r (IxConst 0))
+      expectOp opC =
+        let opPsi = matvec opC psi0
+         in realPartT (sumIx @HilbIx (\r -> conjT (psi0 ! r) * (opPsi ! r)))
+      hfXY = expectOp (fmap (`mkComplexT` 0.0) hXY)
+      hfZ = expectOp (fmap (`mkComplexT` 0.0) hZ)
+      hfDM = expectOp (fmap (mkComplexT 0.0) hDMIm)
+      hfF = negate (expectOp (fmap (`mkComplexT` 0.0) hF))
+      summary = tabFromList @(IxFin 6) [sqrt eigResSq, sqrt orthoSq, hfXY, hfZ, hfDM, hfF]
+   in concatTab w summary
+
+-- | Batched complex Hermitian cyclic-Jacobi eigensolver over dynamic
+-- @IxDyn "B"@ anisotropy values @J_z@, executing all @B@ diagonalizations
+-- concurrently via 'parForST_' in a single compiled kernel launch.
+spinChainJzSweepBatch ::
+  MatrixTab HilbDim HilbDim (Expr Double) ->
+  MatrixTab HilbDim HilbDim (Expr Double) ->
+  MatrixTab HilbDim HilbDim (Expr Double) ->
+  MatrixTab HilbDim HilbDim (Expr Double) ->
+  VectorTab 3 (Expr Double) ->
+  Tab (IxDyn "B") (Expr Double) ->
+  Tab (IxProd (IxDyn "B") (IxFin 2)) (Expr Double)
+spinChainJzSweepBatch hXY hZ hDMIm hF fixedParams jzVec = runTensorST $ do
+  let jxy = fixedParams ! IxConst 0
+      dm = fixedParams ! IxConst 1
+      hField = fixedParams ! IxConst 2
+  reTab <- newMTab $
+    forIx @(IxProd (IxDyn "B") (IxProd HilbIx HilbIx)) $ \(IxPair b ij) ->
+      jxy * (hXY ! ij) + (jzVec ! b) * (hZ ! ij) - hField * (hF ! ij)
+  imTab <- newMTab $
+    forIx @(IxProd (IxDyn "B") (IxProd HilbIx HilbIx)) $ \(IxPair _ ij) ->
+      dm * (hDMIm ! ij)
+  outTab <- newMTab (forIx @(IxProd (IxDyn "B") (IxFin 2)) (\_ -> (0.0 :: Expr Double)))
+  let reL = liveMTab reTab
+      imL = liveMTab imTab
+  parForST_ @(IxDyn "B") $ \b -> do
+    -- 10 cyclic Hermitian Jacobi sweeps converge 16x16 to machine precision (< 1e-13)
+    forST_ @(IxFin 10) $ \_ ->
+      forST_ @HilbIx $ \p ->
+        forST_ @HilbIx $ \q ->
+          whenST (ixOrd p .< ixOrd q) $ do
+            let rpq = reL ! IxPair b (IxPair p q)
+                mpq = imL ! IxPair b (IxPair p q)
+                g = sqrt (rpq * rpq + mpq * mpq)
+            whenST (g .> 1.0e-14) $ do
+              let app = reL ! IxPair b (IxPair p p)
+                  aqq = reL ! IxPair b (IxPair q q)
+                  alpha = rpq / g
+                  beta = mpq / g
+                  tau = (aqq - app) / (2.0 * g)
+                  t =
+                    select
+                      (tau .>= 0.0)
+                      (1.0 / (tau + sqrt (1.0 + tau * tau)))
+                      (-1.0 / (negate tau + sqrt (1.0 + tau * tau)))
+                  c = 1.0 / sqrt (1.0 + t * t)
+                  s = t * c
+                  zr = s * alpha
+                  zi = s * beta
+              writeMTab reTab (IxPair b (IxPair p p)) (app - t * g)
+              writeMTab imTab (IxPair b (IxPair p p)) 0.0
+              writeMTab reTab (IxPair b (IxPair q q)) (aqq + t * g)
+              writeMTab imTab (IxPair b (IxPair q q)) 0.0
+              writeMTab reTab (IxPair b (IxPair p q)) 0.0
+              writeMTab imTab (IxPair b (IxPair p q)) 0.0
+              writeMTab reTab (IxPair b (IxPair q p)) 0.0
+              writeMTab imTab (IxPair b (IxPair q p)) 0.0
+              forST_ @HilbIx $ \k ->
+                whenST (ixOrd k ./= ixOrd p .&& ixOrd k ./= ixOrd q) $ do
+                  let rpk = reL ! IxPair b (IxPair p k)
+                      mpk = imL ! IxPair b (IxPair p k)
+                      rqk = reL ! IxPair b (IxPair q k)
+                      mqk = imL ! IxPair b (IxPair q k)
+                      rpk' = c * rpk - (zr * rqk - zi * mqk)
+                      mpk' = c * mpk - (zr * mqk + zi * rqk)
+                      rqk' = (zr * rpk + zi * mpk) + c * rqk
+                      mqk' = (zr * mpk - zi * rpk) + c * mqk
+                  writeMTab reTab (IxPair b (IxPair p k)) rpk'
+                  writeMTab imTab (IxPair b (IxPair p k)) mpk'
+                  writeMTab reTab (IxPair b (IxPair k p)) rpk'
+                  writeMTab imTab (IxPair b (IxPair k p)) (negate mpk')
+                  writeMTab reTab (IxPair b (IxPair q k)) rqk'
+                  writeMTab imTab (IxPair b (IxPair q k)) mqk'
+                  writeMTab reTab (IxPair b (IxPair k q)) rqk'
+                  writeMTab imTab (IxPair b (IxPair k q)) (negate mqk')
+    -- Extract lowest two eigenvalues (E0, E1)
+    min0R <- newTRef (1.0e30 :: Expr Double)
+    min1R <- newTRef (1.0e30 :: Expr Double)
+    forST_ @HilbIx $ \i -> do
+      let v = reL ! IxPair b (IxPair i i)
+      m0 <- readTRef min0R
+      m1 <- readTRef min1R
+      whenST (v .< m0) $ do
+        writeTRef min1R m0
+        writeTRef min0R v
+      whenST (v .>= m0 .&& v .< m1) $
+        writeTRef min1R v
+    e0 <- readTRef min0R
+    e1 <- readTRef min1R
+    writeMTab outTab (IxPair b (IxConst 0)) e0
+    writeMTab outTab (IxPair b (IxConst 1)) e1
+  freezeMTab outTab
 
 runQuantumSpinChain :: CommonOpts -> SpinChainConfig -> IO SpinChainResult
 runQuantumSpinChain opts cfg = do
@@ -225,44 +368,13 @@ runQuantumSpinChain opts cfg = do
       dim = 16 :: Int
       paramsVec = VS.fromList [sccJxy cfg, sccJz cfg, sccDM cfg, sccField cfg]
 
-  -- Full complex Hermitian eigendecomposition
-  packed <- runTensorWith opts bCfg emptyDimEnv spinChainEigh hXY hZ hDMIm hF paramsVec
-  let evals = VS.generate dim (\i -> realPart (packed VS.! i))
-      qMat = VS.slice dim (dim * dim) packed
-      -- Ground state vector psi_0 is column 0 of Q
-      psi0 = VS.generate dim (\r -> qMat VS.! (r * dim))
-
-      -- Build host H to check ||H Q - Q Lambda||_F and ||Q^H Q - I||_F
-      hHost =
-        VS.generate (dim * dim) $ \idx ->
-          let re = sccJxy cfg * (hXY VS.! idx) + sccJz cfg * (hZ VS.! idx) - sccField cfg * (hF VS.! idx)
-              im = sccDM cfg * (hDMIm VS.! idx)
-           in re :+ im
-      eigResSq =
-        sum
-          [ let hq = sum [(hHost VS.! (r * dim + k)) * (qMat VS.! (k * dim + c)) | k <- [0 .. dim - 1]]
-                ql = (qMat VS.! (r * dim + c)) * ((evals VS.! c) :+ 0.0)
-                d = magnitude (hq - ql)
-             in d * d
-            | r <- [0 .. dim - 1],
-              c <- [0 .. dim - 1]
-          ]
-      orthoSq =
-        sum
-          [ let inner = sum [conjugate (qMat VS.! (k * dim + i)) * (qMat VS.! (k * dim + j)) | k <- [0 .. dim - 1]]
-                target = if i == j then 1.0 :+ 0.0 else 0.0 :+ 0.0
-                d = magnitude (inner - target)
-             in d * d
-            | i <- [0 .. dim - 1],
-              j <- [0 .. dim - 1]
-          ]
-
-      -- Analytic Hellmann-Feynman expectations <psi_0 | dH / d lambda_k | psi_0>
-      hfXY = hostExpectation (VS.map (:+ 0.0) hXY) psi0
-      hfZ = hostExpectation (VS.map (:+ 0.0) hZ) psi0
-      hfDM = hostExpectation (VS.map (0.0 :+) hDMIm) psi0
-      hfF = negate (hostExpectation (VS.map (:+ 0.0) hF) psi0)
-      hfVec = VS.fromList [hfXY, hfZ, hfDM, hfF]
+  -- Full complex Hermitian eigendecomposition + residual, ortho, and Hellmann-Feynman in ONE kernel
+  anOut <- runTensorWith opts bCfg emptyDimEnv spinChainAnalyze hXY hZ hDMIm hF paramsVec
+  let evals = VS.slice 0 dim anOut
+      eigRes = anOut VS.! dim
+      orthoErr = anOut VS.! (dim + 1)
+      hfVec = VS.slice (dim + 2) 4 anOut
+      hfF = hfVec VS.! 3
 
   -- Reverse-mode Wirtinger AD through complex eigvalsh!
   adGrad <-
@@ -279,23 +391,27 @@ runQuantumSpinChain opts cfg = do
   let hfErr = VS.maximum (VS.zipWith (\a b -> abs (a - b)) adGrad hfVec)
       magZ = negate hfF
 
-  -- Sweep J_z across anisotropy values to trace ground-state & spectral gap
+  -- Batched J_z anisotropy sweep via parForST_ in ONE kernel launch
   let nSweep = max 2 (sccSweepPoints cfg)
-      jzVals = [-1.5 + 3.0 * fromIntegral k / fromIntegral (nSweep - 1) | k <- [0 .. nSweep - 1]]
-  sweep <- forM jzVals $ \jzVal -> do
-    let pSweep = VS.fromList [sccJxy cfg, jzVal, sccDM cfg, sccField cfg]
-    w <- runTensorWith opts bCfg emptyDimEnv (\a b c d p -> eigvalsh (buildChiralXXZHamiltonian a b c d p)) hXY hZ hDMIm hF pSweep
-    let e0 = w VS.! 0
-        e1 = w VS.! 1
-    pure (SweepPoint jzVal e0 e1 (e1 - e0))
+      jzVals = VS.generate nSweep (\k -> -1.5 + 3.0 * fromIntegral k / fromIntegral (nSweep - 1))
+      fixedP = VS.fromList [sccJxy cfg, sccDM cfg, sccField cfg]
+      dEnvB = bindDim "B" nSweep emptyDimEnv
+  sweepMat <- runTensorWith opts bCfg dEnvB spinChainJzSweepBatch hXY hZ hDMIm hF fixedP jzVals
+  let sweep =
+        [ let jzVal = jzVals VS.! k
+              e0 = sweepMat VS.! (2 * k)
+              e1 = sweepMat VS.! (2 * k + 1)
+           in SweepPoint jzVal e0 e1 (e1 - e0)
+          | k <- [0 .. nSweep - 1]
+        ]
 
   pure
     SpinChainResult
       { scrEigenvalues = evals,
         scrGroundEnergy = evals VS.! 0,
         scrSpectralGap = (evals VS.! 1) - (evals VS.! 0),
-        scrEigenResidual = sqrt eigResSq,
-        scrOrthoErr = sqrt orthoSq,
+        scrEigenResidual = eigRes,
+        scrOrthoErr = orthoErr,
         scrAdGrad = adGrad,
         scrHellmannFeynman = hfVec,
         scrHellmannFeynmanErr = hfErr,

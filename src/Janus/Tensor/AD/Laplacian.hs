@@ -61,6 +61,7 @@ import Janus.Tensor.AD.Algebra
   ( addMonoidSpec,
     commMonoidElementWeight,
     commMonoidIsAdd,
+    dofAffineScanIR,
     dofAssocScanIR,
     dofContractIR,
     dofReduceIR,
@@ -89,9 +90,11 @@ import Janus.Tensor.AD.Types
     binOpDeriv1,
     binOpDeriv2,
     customNodeADKey,
+    isZeroRawExpr,
     kernelDOFRuleKey,
     maxVarInExpr,
     maxVarInIx,
+    maxVarInNode,
     mulRawExpr,
     normalizeCustomADNode,
     rawExprToExpr,
@@ -119,6 +122,7 @@ import Janus.Tensor.DSL
     forIx,
     inputTab,
     ixOrd,
+    koggeStoneAffineScan,
     select,
     sumIx,
     (!),
@@ -127,9 +131,11 @@ import Janus.Tensor.DSL
 import Janus.Tensor.IR
   ( AccumProgram (..),
     AccumStmt (..),
+    AffineScanAttr (..),
     ContractOperand (..),
     ContractSpec (..),
     Digest,
+    affineScanAttrKey,
     Expr (..),
     HExprArgs (..),
     HNodeArgs (..),
@@ -528,6 +534,20 @@ dofNodeM env0 node = do
             projectMultiDOF ("KernelPrimSpec " <> Text.unpack (kpName spec)) n outSh k gOuts sOuts
           Nothing ->
             error ("dofNode: KernelPrimSpec " <> Text.unpack (kpName spec) <> " has no ad_kernel_dof_rule in PrimAttrMap")
+      n@(NAnnotate _ attrs _)
+        | Just (AffineScanAttr shA (asN :: RawNode iA aA) bsN) <- lookupPrimAttr affineScanAttrKey attrs,
+          Just Refl <- eqT @a @aA,
+          Just Refl <- eqSIx (rawNodeShape n) shA -> do
+            DOFTripleNode pA gA sA <- dofNodeM env asN
+            DOFTripleNode pB gB sB <- dofNodeM env bsN
+            let pY =
+                  if rawNodeDigest pA == rawNodeDigest asN && rawNodeDigest pB == rawNodeDigest bsN
+                    then n
+                    else withIxSet shA $
+                      let lvl = 1 + max (maxVarInNode pA) (maxVarInNode pB)
+                       in tabToRawNode lvl (koggeStoneAffineScan (rawNodeToTab pA) (rawNodeToTab pB))
+                (gY, sY) = dofAffineScanIR shA (deDiagD env) pA pY gA sA gB sB
+            pure (DOFTripleNode pY gY sY)
       n@(NAnnotate _ attrs inner) ->
         case lookupPrimAttr customNodeADKey attrs of
           Just (CustomNodeADAttr call outIdx)
@@ -1025,13 +1045,13 @@ dofDotRaw ::
   RawExpr a
 dofDotRaw diagD revLets lvl g1 g2 =
   withFloatAdd @a zeroRawExpr $
-    unExpr
-      ( sumIx @r $ \k ->
-          rawExprToExpr $
-            wrapLetGrads revLets k $
-              unExpr ((diagD ! k) * rawExprToExpr (g1 k) * rawExprToExpr (g2 k)) (lvl + 1)
-      )
-      lvl
+    let kVar = lvl
+        kIx = RIxVar kVar (six @r)
+        dK = unExpr (diagD ! kIx) (lvl + 1)
+        term = wrapLetGrads revLets kIx (mulRawExpr (mulRawExpr dK (g1 kIx)) (g2 kIx))
+     in if isZeroRawExpr term
+          then zeroRawExpr
+          else mkReduce (addMonoidSpec @a) (six @r) kVar term
 
 withFloatAdd ::
   forall a r.

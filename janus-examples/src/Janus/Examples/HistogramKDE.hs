@@ -91,7 +91,7 @@ import Janus.Tensor
     (.<),
     (.==),
   )
-import Janus.Tensor.AD (grad, valueAndGrad)
+import Janus.Tensor.AD (valueAndGrad)
 import System.FilePath ((</>))
 import Text.Printf (printf)
 
@@ -107,7 +107,8 @@ type GridIx = IxProd (IxFin GridN) (IxFin GridN)
 
 type KDEIx = IxFin NKDE
 
-type KDECtx = IxProd KDEIx (IxFin 2)
+-- Precomputed pairwise squared distance matrix [64, 64] = 4,096 elements
+type KDECtx = IxProd KDEIx KDEIx
 
 type KDEState = IxFin 1
 
@@ -142,21 +143,30 @@ data KDEResult = KDEResult
   deriving (Eq, Show)
 
 -- | In-kernel deterministic 3-mode Gaussian mixture sampler returning @[N, 3]@
--- = @[x in (0,1), y in (0,1), speed > 0]@.
+-- = @[x in (0,1), y in (0,1), speed > 0]@, drawing each PRNG coordinate once
+-- per particle (eliminating 3x redundant Box-Muller draws!).
 sampleParticlesKernel :: Expr Word64 -> MatrixTab NParticles 3 (Expr Double)
 sampleParticlesKernel seed =
   let kx = randSplitKey seed (lit 11)
       ky = randSplitKey seed (lit 23)
       kv = randSplitKey seed (lit 37)
-   in forIx @(IxProd PartIx (IxFin 3)) $ \(IxPair (IxOrd i) (IxOrd col)) ->
-        let mode = remT i 3
-            cx = select (mode .== 0) 0.28 (select (mode .== 1) 0.72 0.50)
-            cy = select (mode .== 0) 0.34 (select (mode .== 1) 0.38 0.74)
-            sig = select (mode .== 0) 0.085 (select (mode .== 1) 0.075 0.090)
-            x = clampE 0.02 0.98 (cx + sig * randNormal01 kx (castT i))
-            y = clampE 0.02 0.98 (cy + sig * randNormal01 ky (castT i))
-            spd = abs (1.0 + 0.4 * randNormal01 kv (castT i))
-         in select (col .== 0) x (select (col .== 1) y spd)
+      xs =
+        forIx @PartIx $ \(IxOrd i) ->
+          let mode = remT i 3
+              cx = select (mode .== 0) 0.28 (select (mode .== 1) 0.72 0.50)
+              sig = select (mode .== 0) 0.085 (select (mode .== 1) 0.075 0.090)
+           in clampE 0.02 0.98 (cx + sig * randNormal01 kx (castT i))
+      ys =
+        forIx @PartIx $ \(IxOrd i) ->
+          let mode = remT i 3
+              cy = select (mode .== 0) 0.34 (select (mode .== 1) 0.38 0.74)
+              sig = select (mode .== 0) 0.085 (select (mode .== 1) 0.075 0.090)
+           in clampE 0.02 0.98 (cy + sig * randNormal01 ky (castT i))
+      spds =
+        forIx @PartIx $ \(IxOrd i) ->
+          abs (1.0 + 0.4 * randNormal01 kv (castT i))
+   in forIx @(IxProd PartIx (IxFin 3)) $ \(IxPair p (IxOrd col)) ->
+        select (col .== 0) (xs ! p) (select (col .== 1) (ys ! p) (spds ! p))
 
 -- | 2D bilinear Cloud-in-Cell mass deposition using parallel 'AccumM' ('parForAccum').
 cicDepositAccum :: MatrixTab NParticles 3 (Expr Double) -> MatrixTab GridN GridN (Expr Double)
@@ -239,14 +249,38 @@ kdeLOONegLogLik pts logHVec =
            in lse - logNorm
    in negate (totalLL / 64.0)
 
+-- | Precompute @64 x 64 = 4,096@ pairwise squared distances once in parallel.
+kdeDistSqMatrix :: MatrixTab NKDE 2 (Expr Double) -> MatrixTab NKDE NKDE (Expr Double)
+kdeDistSqMatrix pts =
+  forIx @KDECtx $ \(IxPair i j) ->
+    let dx = (pts ! IxPair i (IxConst 0)) - (pts ! IxPair j (IxConst 0))
+        dy = (pts ! IxPair i (IxConst 1)) - (pts ! IxPair j (IxConst 1))
+     in dx * dx + dy * dy
+
+-- | Leave-one-out 2D Gaussian KDE negative log-likelihood reusing precomputed
+-- @[64, 64]@ squared distances.
+kdeLOONegLogLikDist :: MatrixTab NKDE NKDE (Expr Double) -> VectorTab 1 (Expr Double) -> Expr Double
+kdeLOONegLogLikDist distSq logHVec =
+  let logH = logHVec ! IxConst 0
+      h = exp logH
+      inv2h2 = 1.0 / (2.0 * h * h)
+      logNorm = lit (log (63.0 * 2.0 * pi)) + 2.0 * logH
+      totalLL =
+        sumIx @KDEIx $ \i ->
+          let lse =
+                logSumExpIx @KDEIx $ \j ->
+                  select (ixOrd i .== ixOrd j) (-1.0e9) (negate (distSq ! IxPair i j) * inv2h2)
+           in lse - logNorm
+   in negate (totalLL / 64.0)
+
 kdeGDStep ::
   Expr Double ->
   Expr Int64 ->
   Tab KDECtx (Expr Double) ->
   Tab KDEState (Expr Double) ->
   Tab (IxSum KDEState KDEDiag) (Expr Double)
-kdeGDStep lr _ pts st =
-  let (nll, gVec) = valueAndGrad (kdeLOONegLogLik pts) st
+kdeGDStep lr _ distSq st =
+  let (nll, gVec) = valueAndGrad (kdeLOONegLogLikDist distSq) st
       lh = st ! IxConst 0
       step = clampE (-0.3) 0.3 (negate (lr * (gVec ! IxConst 0)))
       nextLH = clampE (-4.5) 0.0 (lh + step)
@@ -267,26 +301,39 @@ runHistogramKDE opts cfg = do
       accumVsScatterErr = VS.maximum (VS.zipWith (\a b -> abs (a - b)) rhoAccum rhoScatter)
       peakMax = VS.maximum peakGrid
 
-      -- First 64 (x, y) pairs for leave-one-out KDE bandwidth selection
+      -- First 64 (x, y) pairs -> precompute 64x64 squared distance matrix once in parallel!
       kdePts =
         VS.generate (64 * 2) $ \idx ->
           let p = idx `div` 2
               c = idx `mod` 2
            in parts VS.! (3 * p + c)
-
-      evalLOO lh = fmap (VS.! 0) (runTensorWith opts bCfg emptyDimEnv (\ps v -> forIx @IxUnit (\_ -> kdeLOONegLogLik ps v)) kdePts (VS.singleton lh))
-      evalLOOGrad lh = fmap (VS.! 0) (runTensorWith opts bCfg emptyDimEnv (\ps v -> grad (kdeLOONegLogLik ps) v) kdePts (VS.singleton lh))
-
       lh0 = log 0.28 -- intentionally over-smoothed initial bandwidth
-  nll0 <- evalLOO lh0
-  g0 <- evalLOOGrad lh0
-  let eps = 1.0e-6
-  fp <- evalLOO (lh0 + eps)
-  fm <- evalLOO (lh0 - eps)
-  let fdG = (fp - fm) / (2.0 * eps)
+      eps = 1.0e-6
+
+  distSq <- runTensorWith opts bCfg emptyDimEnv kdeDistSqMatrix kdePts
+  -- Batch initial NLL, AD grad, and central FD probe into ONE launch
+  probeOut <-
+    runTensorWith
+      opts
+      bCfg
+      emptyDimEnv
+      ( \dM v ->
+          let (n0, gV) = valueAndGrad (kdeLOONegLogLikDist dM) v
+              lh = v ! IxConst 0
+              fp = kdeLOONegLogLikDist dM (tabFromList @(IxFin 1) [lh + lit eps])
+              fm = kdeLOONegLogLikDist dM (tabFromList @(IxFin 1) [lh - lit eps])
+           in tabFromList @(IxFin 4) [n0, gV ! IxConst 0, fp, fm]
+      )
+      distSq
+      (VS.singleton lh0)
+  let nll0 = probeOut VS.! 0
+      g0 = probeOut VS.! 1
+      fp = probeOut VS.! 2
+      fm = probeOut VS.! 3
+      fdG = (fp - fm) / (2.0 * eps)
       adErr = abs (g0 - fdG) / max 1.0 (abs fdG)
 
-  -- Compiled gradient descent on 1D log-bandwidth via runIterateWithCtx
+  -- Compiled gradient descent on 1D log-bandwidth reusing precomputed 64x64 distSq
   (finalSt, diags) <-
     runIterateWithCtx @KDECtx @KDEState @KDEDiag
       opts
@@ -294,11 +341,11 @@ runHistogramKDE opts cfg = do
       emptyDimEnv
       (kdeSteps cfg)
       (kdeGDStep (lit (kdeLearningRate cfg)))
-      kdePts
+      distSq
       (VS.singleton lh0)
 
   let finalLH = finalSt VS.! 0
-  finalNLL <- evalLOO finalLH
+  finalNLL <- fmap (VS.! 0) (runTensorWith opts bCfg emptyDimEnv (\dM v -> forIx @IxUnit (\_ -> kdeLOONegLogLikDist dM v)) distSq (VS.singleton finalLH))
   let trace =
         [(s, diags VS.! (2 * s), diags VS.! (2 * s + 1)) | s <- [0 .. kdeSteps cfg - 1]]
           ++ [(kdeSteps cfg, exp finalLH, finalNLL)]

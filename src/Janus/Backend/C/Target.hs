@@ -107,6 +107,7 @@ import Data.Functor.Identity (Identity)
 import Data.GADT.Compare (GCompare (..), GEq (..), GOrdering (..))
 import Data.GADT.Show (GShow (..), defaultGshowsPrec)
 import Data.Hashable (Hashable (..))
+import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import qualified Data.Kind as K
 import Data.Proxy (Proxy (..))
 import Data.Semilattice.Join (Join (..))
@@ -130,6 +131,7 @@ import Janus.CBits.Argobots (c_janus_abt_query_libdir)
 import System.Directory (doesDirectoryExist)
 import System.Environment (lookupEnv)
 import System.FilePath (takeDirectory, (</>))
+import System.IO.Unsafe (unsafePerformIO)
 import Janus.Backend.C.CUDA.Foreign
   ( CUdevice,
     pattern CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
@@ -577,14 +579,25 @@ observeCUDAFeatures dev = bracket malloc free $ \ip -> do
   minor <- cuDeviceGetAttribute ip CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR dev >> peek ip
   pure (CUDAFeatures (fromIntegral major) (fromIntegral minor))
 
+{-# NOINLINE cachedDefaultCUDAFeatures #-}
+cachedDefaultCUDAFeatures :: IORef (Maybe CUDAFeatures)
+cachedDefaultCUDAFeatures = unsafePerformIO (newIORef Nothing)
+
 -- | Observe CUDA device 0 features if a CUDA driver/device is available on this
--- host, falling back to 'cudaSM80' for headless CPU emulation.
+-- host, falling back to 'cudaSM80' for headless CPU emulation. Cached per process
+-- to avoid repeating @cuInit@ / device queries on every simulated kernel launch.
 observeDefaultCUDAFeatures :: IO CUDAFeatures
 observeDefaultCUDAFeatures = do
-  res <- try (cuInit 0 >> withCuDevice 0 observeCUDAFeatures)
-  case res :: Either SomeException CUDAFeatures of
-    Right fs -> pure fs
-    Left _ -> pure cudaSM80
+  mCached <- readIORef cachedDefaultCUDAFeatures
+  case mCached of
+    Just fs -> pure fs
+    Nothing -> do
+      res <- try (cuInit 0 >> withCuDevice 0 observeCUDAFeatures)
+      let fs = case res :: Either SomeException CUDAFeatures of
+            Right observed -> observed
+            Left _ -> cudaSM80
+      writeIORef cachedDefaultCUDAFeatures (Just fs)
+      pure fs
 
 --------------------------------------------------------------------------------
 -- Open-World Dependent Target Feature Map Key

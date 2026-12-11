@@ -67,23 +67,30 @@ import Janus.Tensor
     IxUnit,
     MatrixTab,
     Tab,
+    TriDiag (NonUnitDiag),
+    TriTrans (ConjTrans, NoTrans),
+    TriUplo (LowerTri),
     VectorTab,
     castT,
-    choleskySolve,
+    cholesky,
     choleskySolveMat,
     concatTab,
     dot,
     emptyDimEnv,
     eyeTab,
     forIx,
+    ixOrd,
     lit,
     matmul,
     matvec,
     norm,
     select,
+    solveTriangularVec,
     sumIx,
     tabFromList,
+    transposeTab,
     (!),
+    (.<),
     (.==),
   )
 import Janus.Tensor.AD (grad, hvp, valueAndGrad)
@@ -164,16 +171,52 @@ heatPropagator16 alpha dt =
       g8 = matmul g4 g4
    in matmul g8 g8
 
--- | Single backward-Euler step via 'choleskySolve' for 'runIterateWithCtx' parity check.
-heatSingleStep ::
+-- | Single backward-Euler step reusing the pre-factored Cholesky factor @L@ of
+-- @M = L L^T@ via two triangular solves (eliminating 15 redundant @O(N^3)@
+-- Cholesky factorizations across the 16-step rollout!).
+heatSingleStepChol ::
   Expr Int64 ->
   MatrixTab NNodes NNodes (Expr Double) ->
   VectorTab NNodes (Expr Double) ->
   Tab (IxSum NodeIx (IxFin 1)) (Expr Double)
-heatSingleStep _ mMat uCur =
-  let uNext = choleskySolve mMat uCur
+heatSingleStepChol _ lMat uCur =
+  let y = solveTriangularVec LowerTri NoTrans NonUnitDiag lMat uCur
+      uNext = solveTriangularVec LowerTri ConjTrans NonUnitDiag lMat y
       energy = 0.5 * dot uNext uNext
    in concatTab uNext (tabFromList @(IxFin 1) [energy])
+
+-- | Batched central FD gradient kernel for 6 representative spatial nodes
+-- (12 perturbations evaluated via ONE BLIS 'matmul' instead of 12 host calls!).
+heatInvFDBatch ::
+  Expr Double ->
+  Expr Double ->
+  MatrixTab NNodes NNodes (Expr Double) ->
+  VectorTab NNodes (Expr Double) ->
+  VectorTab NNodes (Expr Double) ->
+  VectorTab 6 (Expr Double)
+heatInvFDBatch reg eps g16 yObs uProbe =
+  let coords = tabFromList @(IxFin 6) [0, 5, 11, 12, 18, 23 :: Expr Int64]
+      uBatch :: MatrixTab 12 NNodes (Expr Double)
+      uBatch =
+        forIx @(IxProd (IxFin 12) NodeIx) $ \(IxPair (IxOrd p) i) ->
+          let k = select (p .< 6) p (p - 6)
+              delta = select (p .< 6) eps (negate eps)
+              target = coords ! IxOrd k
+           in (uProbe ! i) + select (ixOrd i .== target) delta 0.0
+      -- Batched [12, 24] forward diffusion uT = uBatch * G16^T via BLIS GEMM
+      uTBatch = matmul uBatch (transposeTab g16)
+      losses =
+        forIx @(IxFin 12) $ \p ->
+          let dataLoss = 0.5 * sumIx @NodeIx (\i -> let d = (uTBatch ! IxPair p i) - (yObs ! i) in d * d)
+              gradSq =
+                sumIx @(IxFin 23) $ \(IxOrd k) ->
+                  let d = (uBatch ! IxPair p (IxOrd (k + 1))) - (uBatch ! IxPair p (IxOrd k))
+                   in d * d
+              u0 = uBatch ! IxPair p (IxConst 0)
+              uLast = uBatch ! IxPair p (IxConst 23)
+           in dataLoss + 0.5 * reg * (gradSq + u0 * u0 + uLast * uLast)
+   in forIx @(IxFin 6) $ \(IxOrd k) ->
+        ((losses ! IxOrd k) - (losses ! IxOrd (k + 6))) / (2.0 * eps)
 
 -- | Tikhonov-regularized inverse heat conduction objective:
 -- @0.5 * ||G16 u0 - yObs||^2 + 0.5 * reg * (||D1 u0||^2 + u0_0^2 + u0_{N-1}^2)@.
@@ -242,8 +285,8 @@ runHeatInverse opts cfg = do
       reg = hicTikhonovReg cfg
       u0True = trueInitialProfile
 
-  -- 1. Build SPD system matrix & 16-step propagator G^{16}; verify parity against 16-step choleskySolve rollout!
-  mMat <- runTensorWith opts bCfg emptyDimEnv (\(_ :: VectorTab 1 (Expr Double)) -> heatSystemMatrix (lit alpha) (lit dt)) (VS.singleton 0.0)
+  -- 1. Build Cholesky factor L of M & 16-step propagator G^{16}; verify parity against 16-step triangular-solve rollout!
+  lMat <- runTensorWith opts bCfg emptyDimEnv (\(_ :: VectorTab 1 (Expr Double)) -> cholesky (heatSystemMatrix (lit alpha) (lit dt))) (VS.singleton 0.0)
   g16 <- runTensorWith opts bCfg emptyDimEnv (\(_ :: VectorTab 1 (Expr Double)) -> heatPropagator16 (lit alpha) (lit dt)) (VS.singleton 0.0)
   uTFromProp <- runTensorWith opts bCfg emptyDimEnv (matvec @NodeIx @NodeIx) g16 u0True
   (uTFromIter, _) <-
@@ -252,8 +295,8 @@ runHeatInverse opts cfg = do
       bCfg
       emptyDimEnv
       16
-      heatSingleStep
-      mMat
+      heatSingleStepChol
+      lMat
       u0True
 
   let propParityErr = VS.maximum (VS.zipWith (\a b -> abs (a - b)) uTFromProp uTFromIter)
@@ -271,29 +314,39 @@ runHeatInverse opts cfg = do
       noise = VS.fromList (sampleN 24 (mkSMGen seed) [])
       yObs = VS.zipWith (\v z -> v + hicNoiseStd cfg * z) uTFromProp noise
 
-  -- 2. Verify 1st-order grad and 2nd-order hvp of Tikhonov inverse loss vs FD
+  -- 2. Verify 1st-order grad and 2nd-order hvp of Tikhonov inverse loss vs batched FD (2 launches instead of 14!)
   let uProbe = yObs
       vDir = VS.generate 24 (\i -> sin (fromIntegral (i + 1) * 0.43))
   adGrad <- runTensorWith opts bCfg emptyDimEnv (\gm y u -> grad (heatInverseLoss (lit reg) gm y) u) g16 yObs uProbe
   adHvp <- runTensorWith opts bCfg emptyDimEnv (\gm y u v -> hvp (heatInverseLoss (lit reg) gm y) u v) g16 yObs uProbe vDir
   let evalL u = fmap (VS.! 0) (runTensorWith opts bCfg emptyDimEnv (\gm y u' -> forIx @IxUnit (\_ -> heatInverseLoss (lit reg) gm y u')) g16 yObs u)
-      evalG u = runTensorWith opts bCfg emptyDimEnv (\gm y u' -> grad (heatInverseLoss (lit reg) gm y) u') g16 yObs u
       eps = 1.0e-6
-  -- Check FD gradient on 6 representative spatial nodes & FD HVP along vDir
-  fdGradErrs <-
-    mapM
-      ( \k -> do
-          fp <- evalL (uProbe VS.// [(k, uProbe VS.! k + eps)])
-          fm <- evalL (uProbe VS.// [(k, uProbe VS.! k - eps)])
-          let fd = (fp - fm) / (2.0 * eps)
-              ad = adGrad VS.! k
-          pure (abs (ad - fd) / max 1.0 (abs fd))
+      fdNodes = [0, 5, 11, 12, 18, 23 :: Int]
+  fdGradVec <- runTensorWith opts bCfg emptyDimEnv (heatInvFDBatch (lit reg) (lit eps)) g16 yObs uProbe
+  hvpPair <-
+    runTensorWith
+      opts
+      bCfg
+      emptyDimEnv
+      ( \gm y u v ->
+          let uP = forIx @NodeIx (\i -> (u ! i) + lit eps * (v ! i))
+              uM = forIx @NodeIx (\i -> (u ! i) - lit eps * (v ! i))
+           in concatTab (grad (heatInverseLoss (lit reg) gm y) uP) (grad (heatInverseLoss (lit reg) gm y) uM)
       )
-      [0, 5, 11, 12, 18, 23]
-  gp <- evalG (VS.zipWith (\a b -> a + eps * b) uProbe vDir)
-  gm <- evalG (VS.zipWith (\a b -> a - eps * b) uProbe vDir)
-  let fdHvp = VS.zipWith (\a b -> (a - b) / (2.0 * eps)) gp gm
-      gradErr = maximum fdGradErrs
+      g16
+      yObs
+      uProbe
+      vDir
+  let gp = VS.slice 0 24 hvpPair
+      gm = VS.slice 24 24 hvpPair
+      fdHvp = VS.zipWith (\a b -> (a - b) / (2.0 * eps)) gp gm
+      gradErr =
+        maximum
+          [ let fd = fdGradVec VS.! idx
+                ad = adGrad VS.! nodeK
+             in abs (ad - fd) / max 1.0 (abs fd)
+            | (idx, nodeK) <- zip [0 :: Int ..] fdNodes
+          ]
       hvpErr = VS.maximum (VS.zipWith (\a b -> abs (a - b) / max 1.0 (abs b)) adHvp fdHvp)
 
   -- 3. Solve Tikhonov-regularized inverse problem via compiled Adam

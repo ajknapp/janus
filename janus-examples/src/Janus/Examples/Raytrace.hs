@@ -391,7 +391,217 @@ raytracePacked seedE hF wF samplesF maxStepsE = forIx $ \p@(IxPair (IxOrd row) (
                in floorClampedInt64 1048575 ((clampE 0.0 1.0 (s / (1.0 + s)) ** (1.0 / 2.2)) * 1048575.0)
         pure ((tone20 finR * 1048576 + tone20 finG) * 1048576 + tone20 finB)
 
--- | Unpack 20-bit RGB lanes into @[H, W, 3]@ in @[0, 1]@.
+-- | Parallel per-sample Monte Carlo ray tracer executing all
+-- @H x W x Samples@ ray paths concurrently via 'parForST_' in full @Double@
+-- precision (smoothing straggler load imbalance across threads and eliminating
+-- 20-bit RGB quantization), followed by deterministic 'sumIx' sample averaging.
+raytraceSamples ::
+  Expr Word64 ->
+  Expr Double ->
+  Expr Double ->
+  Expr Int64 ->
+  Tab (IxProd (IxProd Grid2D (IxDyn "Samples")) (IxFin 3)) (Expr Double)
+raytraceSamples seedE hF wF maxStepsE = runTensorST $ do
+  outTab <- newMTab (forIx @(IxProd (IxProd Grid2D (IxDyn "Samples")) (IxFin 3)) (const (0.0 :: Expr Double)))
+  let (leR, leG, leB) = lightEmission
+      lightEmit = V3 (lit leR) (lit leG) (lit leB)
+      lightC = fmap lit lightCenter
+      rL = lit lightRadius
+      twoRL2 = lit (2.0 * lightRadius * lightRadius)
+      indexedObjs = zip [0 :: Int64 ..] cornellObjects
+  parForST_ @(IxProd Grid2D (IxDyn "Samples")) $ \ps@(IxPair p@(IxPair (IxOrd row) (IxOrd col)) sIx) -> do
+    let pixKey = randSplitKey seedE (castT (ixOrd p) + 1)
+        sKey = randSplitKey pixKey (castT (ixOrd sIx) + 1)
+    accRef <- newPackMut (V3 (0 :: Expr Double) 0 0)
+    roRef <- newPackMut (V3 (0 :: Expr Double) 0 10)
+    rdRef <- newPackMut (V3 (0 :: Expr Double) 0 (-1))
+    tpRef <- newPackMut (V3 (1 :: Expr Double) 1 1)
+    alive <- newTRef trueT
+    lastSpec <- newTRef trueT
+
+    marchT <- newTRef (0.0 :: Expr Double)
+    marchStep <- newTRef (0 :: Expr Int64)
+    marchActive <- newTRef trueT
+    hitId <- newTRef (-1 :: Expr Int64)
+    minDRef <- newTRef (1.0e9 :: Expr Double)
+    candDRef <- newTRef (0.0 :: Expr Double)
+    mObjIdRef <- newTRef (-1 :: Expr Int64)
+    mPosRef <- newPackMut (V3 (0 :: Expr Double) 0 0)
+    hitPosRef <- newPackMut (V3 (0 :: Expr Double) 0 0)
+    normRef <- newPackMut (V3 (0 :: Expr Double) 1 0)
+    albRef <- newPackMut (V3 (0.5 :: Expr Double) 0.5 0.5)
+    shORef <- newPackMut (V3 (0 :: Expr Double) 0 0)
+    isMirRef <- newTRef falseT
+
+    u1Ref <- newTRef (0.0 :: Expr Double)
+    u2Ref <- newTRef (0.0 :: Expr Double)
+    s1Ref <- newTRef (0.0 :: Expr Double)
+    s2Ref <- newTRef (1.0 :: Expr Double)
+    nlRef <- newPackMut (V3 (0 :: Expr Double) (-1) 0)
+    v1Ref <- newPackMut (V3 (0 :: Expr Double) 0 0)
+    v2Ref <- newPackMut (V3 (0 :: Expr Double) 0 0)
+    wiRef <- newPackMut (V3 (0 :: Expr Double) 1 0)
+    cosSurfRef <- newTRef (0.0 :: Expr Double)
+    cosLightRef <- newTRef (0.0 :: Expr Double)
+    shT <- newTRef (0.0 :: Expr Double)
+    shStep <- newTRef (0 :: Expr Int64)
+    shActive <- newTRef trueT
+    shOccluded <- newTRef falseT
+
+    let evalMinOccluders pos = do
+          writePackMut mPosRef pos
+          writeTRef minDRef 1.0e9
+          writeTRef mObjIdRef (-1)
+          let curP = peekPackMut mPosRef
+          forM_ indexedObjs $ \(i, obj) -> do
+            writeTRef candDRef (sdObject (soGeom obj) curP)
+            whenST (peekTRef candDRef .< peekTRef minDRef) $ do
+              writeTRef minDRef (peekTRef candDRef)
+              writeTRef mObjIdRef (lit i)
+
+        normalizeInto ref v = do
+          writePackMut ref v
+          let cur = peekPackMut ref
+          writeTRef s1Ref (1.0 / sqrt (LM.dot cur cur + 1.0e-24))
+          writePackMut ref (peekTRef s1Ref *^ cur)
+
+    writeTRef u1Ref (-0.3 + ((castT col + randUniform01 sKey 0) / wF) * 0.6)
+    writeTRef u2Ref (0.3 - ((castT row + randUniform01 sKey 1) / hF) * 0.6)
+    writePackMut roRef (V3 0.0 0.0 10.0)
+    normalizeInto rdRef (V3 (peekTRef u1Ref) (peekTRef u2Ref) (-1.0))
+
+    forST_ @(IxDyn "Bounces") $ \bIx -> do
+      isAlive <- readTRef alive
+      whenST isAlive $ do
+        rO <- readPackMut roRef
+        rD <- readPackMut rdRef
+
+        writeTRef marchT 0.0
+        writeTRef marchStep 0
+        writeTRef marchActive trueT
+        writeTRef hitId (-1)
+        whileSTM (pure (peekTRef marchActive .&& peekTRef marchStep .< maxStepsE)) $ do
+          let tCur = peekTRef marchT
+          evalMinOccluders (rO ^+^ tCur *^ rD)
+          writeTRef candDRef (sdObject (Sphere lightCenter lightRadius) (peekPackMut mPosRef))
+          whenST (peekTRef candDRef .< peekTRef minDRef) $ do
+            writeTRef minDRef (peekTRef candDRef)
+            writeTRef mObjIdRef (lit lightObjId)
+          let mD = peekTRef minDRef
+          whenST (mD .< 1.0e-3) $ do
+            writeTRef hitId (peekTRef mObjIdRef)
+            writeTRef marchActive falseT
+          whenST (mD .>= 1.0e-3 .&& tCur .> 40.0) $ do
+            writeTRef hitId (-1)
+            writeTRef marchActive falseT
+          whenST (mD .>= 1.0e-3 .&& tCur .<= 40.0) $ do
+            writeTRef marchT (tCur + mD)
+            modifyTRef marchStep (+ 1)
+
+        hId <- readTRef hitId
+        tHit <- readTRef marchT
+        curTp <- readPackMut tpRef
+        wasSpec <- readTRef lastSpec
+
+        whenST (hId .< 0) (writeTRef alive falseT)
+        whenST (hId .== lit lightObjId) $ do
+          whenST wasSpec (modifyPackMut accRef (^+^ (curTp * lightEmit)))
+          writeTRef alive falseT
+
+        whenST (hId .>= 0 .&& hId .< lit lightObjId) $ do
+          writePackMut hitPosRef (rO ^+^ tHit *^ rD)
+          let hPos = peekPackMut hitPosRef
+          forM_ indexedObjs $ \(i, obj) ->
+            whenST (hId .== lit i) $ do
+              let (ar, ag, ab) = soAlbedo obj
+              writePackMut normRef (gradRev (sdObject (soGeom obj)) hPos)
+              writePackMut albRef (V3 (lit ar) (lit ag) (lit ab))
+              writeTRef isMirRef (case soMat obj of Mirror -> trueT; Matte -> falseT)
+
+          normalizeInto normRef (peekPackMut normRef)
+          whenST (LM.dot (peekPackMut normRef) rD .> 0.0) $
+            writePackMut normRef (negate (peekPackMut normRef))
+
+          let nVec = peekPackMut normRef
+              alb = peekPackMut albRef
+              bKey = randSplitKey sKey (castT (ixOrd bIx) + 17)
+          writePackMut shORef (hPos ^+^ (3.0e-3 *^ nVec))
+          let shO = peekPackMut shORef
+
+          whenST (peekTRef isMirRef) $ do
+            writeTRef s1Ref (LM.dot rD nVec)
+            writePackMut roRef shO
+            normalizeInto rdRef (rD ^-^ ((2.0 * peekTRef s1Ref) *^ nVec))
+            writePackMut tpRef (curTp * alb)
+            writeTRef lastSpec trueT
+
+          whenST (bnot (peekTRef isMirRef)) $ do
+            writeTRef u1Ref (randUniform01 bKey 0)
+            writeTRef u2Ref (2.0 * lit pi * randUniform01 bKey 1)
+            let cosTL = peekTRef u1Ref
+                phiL = peekTRef u2Ref
+            writeTRef s1Ref (sqrt (maxE 0.0 (1.0 - cosTL * cosTL)))
+            let sinTL = peekTRef s1Ref
+            writePackMut nlRef (V3 (sinTL * cos phiL) (-cosTL) (sinTL * sin phiL))
+            writePackMut v1Ref ((lightC ^+^ rL *^ peekPackMut nlRef) ^-^ shO)
+            let toL = peekPackMut v1Ref
+            writeTRef s1Ref (LM.dot toL toL)
+            writeTRef s2Ref (sqrt (peekTRef s1Ref + 1.0e-24))
+            let dL = peekTRef s2Ref
+            writePackMut wiRef ((1.0 / dL) *^ toL)
+            let wi = peekPackMut wiRef
+            writeTRef cosSurfRef (LM.dot nVec wi)
+            writeTRef cosLightRef (negate (LM.dot (peekPackMut nlRef) wi))
+
+            whenST (peekTRef cosSurfRef .> 0.0 .&& peekTRef cosLightRef .> 0.0) $ do
+              writeTRef shT 0.0
+              writeTRef shStep 0
+              writeTRef shActive trueT
+              writeTRef shOccluded falseT
+              whileSTM (pure (peekTRef shActive .&& peekTRef shStep .< maxStepsE)) $ do
+                let stCur = peekTRef shT
+                evalMinOccluders (shO ^+^ stCur *^ wi)
+                let minOcc = peekTRef minDRef
+                whenST (stCur .>= dL - 0.03) (writeTRef shActive falseT)
+                whenST (stCur .< dL - 0.03 .&& minOcc .< 1.0e-3) $ do
+                  writeTRef shOccluded trueT
+                  writeTRef shActive falseT
+                whenST (stCur .< dL - 0.03 .&& minOcc .>= 1.0e-3) $ do
+                  writeTRef shT (stCur + minOcc)
+                  modifyTRef shStep (+ 1)
+              occ <- readTRef shOccluded
+              whenST (bnot occ) $ do
+                let geomW = twoRL2 * peekTRef cosSurfRef * peekTRef cosLightRef / maxE 0.25 (peekTRef s1Ref)
+                modifyPackMut accRef (^+^ (geomW *^ (curTp * alb * lightEmit)))
+
+            writeTRef u1Ref (randUniform01 bKey 2)
+            writeTRef u2Ref (2.0 * lit pi * randUniform01 bKey 3)
+            let u1 = peekTRef u1Ref
+                phiH = peekTRef u2Ref
+                rH = sqrt u1
+                V3 nx _ _ = nVec
+                isSmallX = abs nx .< 0.9
+                upVec = V3 (select isSmallX 1.0 0.0) (select isSmallX 0.0 1.0) 0.0
+            writeTRef s2Ref (sqrt (maxE 0.0 (1.0 - u1)))
+            writePackMut v2Ref (V3 (rH * cos phiH) (rH * sin phiH) (peekTRef s2Ref))
+            normalizeInto v1Ref (cross upVec nVec)
+            let tVec = peekPackMut v1Ref
+            writePackMut wiRef (cross nVec tVec)
+            let bVec = peekPackMut wiRef
+                V3 lx ly lz = peekPackMut v2Ref
+            writePackMut roRef shO
+            normalizeInto rdRef (lx *^ tVec ^+^ ly *^ bVec ^+^ lz *^ nVec)
+            writePackMut tpRef (curTp * alb)
+            writeTRef lastSpec falseT
+
+    V3 finR finG finB <- readPackMut accRef
+    writeMTab outTab (IxPair ps (IxConst 0)) finR
+    writeMTab outTab (IxPair ps (IxConst 1)) finG
+    writeMTab outTab (IxPair ps (IxConst 2)) finB
+  freezeMTab outTab
+
+-- | Parallel @[H, W, 3]@ tone-mapped RGB image reduced deterministically over
+-- all @H x W x Samples@ parallel rays.
 raytraceTensor ::
   Expr Word64 ->
   Expr Double ->
@@ -400,14 +610,31 @@ raytraceTensor ::
   Expr Int64 ->
   Tab (IxProd Grid2D (IxFin 3)) (Expr Double)
 raytraceTensor seedE hF wF samplesF maxStepsE =
-  let packed = raytracePacked seedE hF wF samplesF maxStepsE
-   in forIx @(IxProd Grid2D (IxFin 3)) $ \(IxPair gridIx (IxOrd ch)) ->
-        let pk = packed ! gridIx
-            b20 = remT pk 1048576
-            rg = quotT pk 1048576
-            g20 = remT rg 1048576
-            r20 = quotT rg 1048576
-         in castT (select (ch .== 0) r20 (select (ch .== 1) g20 b20)) / 1048575.0
+  let samplesRgb = raytraceSamples seedE hF wF maxStepsE
+   in forIx @(IxProd Grid2D (IxFin 3)) $ \(IxPair gridIx ch) ->
+        let c = sumIx @(IxDyn "Samples") (\sIx -> samplesRgb ! IxPair (IxPair gridIx sIx) ch)
+            s = (c / samplesF) * 1.1
+         in clampE 0.0 1.0 (s / (1.0 + s)) ** (1.0 / 2.2)
+
+-- | Fused image render + parallel luminance summary @[pixels..., meanLuma, maxLuma]@.
+raytraceWithStats ::
+  Expr Word64 ->
+  Expr Double ->
+  Expr Double ->
+  Expr Double ->
+  Expr Int64 ->
+  Tab (IxSum (IxProd Grid2D (IxFin 3)) (IxFin 2)) (Expr Double)
+raytraceWithStats seedE hF wF samplesF maxStepsE =
+  let pix = raytraceTensor seedE hF wF samplesF maxStepsE
+      lumas =
+        forIx @Grid2D $ \p ->
+          0.2126 * (pix ! IxPair p (IxConst 0))
+            + 0.7152 * (pix ! IxPair p (IxConst 1))
+            + 0.0722 * (pix ! IxPair p (IxConst 2))
+      nPixF = maxE 1.0 (hF * wF)
+      meanLuma = sumIx @Grid2D (lumas !) / nPixF
+      maxLuma = maxIx @Grid2D (lumas !)
+   in concatTab pix (tabFromList @(IxFin 2) [meanLuma, maxLuma])
 
 renderRaytrace :: CommonOpts -> RaytraceConfig -> IO (VS.Vector Double)
 renderRaytrace opts cfg = do
@@ -427,14 +654,23 @@ fmtFixed n x = showFFloat (Just n) (if x == 0.0 then 0.0 else x) ""
 
 runWith :: CommonOpts -> RaytraceConfig -> IO ()
 runWith opts cfg = do
-  pixels <- renderRaytrace opts cfg
-  outDir <- ensureOutputDir opts
-  let w = rcWidth cfg
+  validateConfig cfg
+  bCfg <- mkCBuildConfig opts
+  let seed = fromMaybe 42 (optSeed opts)
+      w = rcWidth cfg
       h = rcHeight cfg
       nPix = w * h
-      lumas = [0.2126 * (pixels VS.! (3 * i)) + 0.7152 * (pixels VS.! (3 * i + 1)) + 0.0722 * (pixels VS.! (3 * i + 2)) | i <- [0 .. nPix - 1]]
-      meanLuma = sum lumas / fromIntegral (max 1 nPix)
-      maxLuma = if null lumas then 0.0 else maximum lumas
+      dEnv =
+        bindDim "H" h
+          . bindDim "W" w
+          . bindDim "Samples" (rcSamples cfg)
+          . bindDim "Bounces" (rcMaxBounces cfg)
+          $ emptyDimEnv
+  outBuf <- runTensorWith opts bCfg dEnv raytraceWithStats seed (fromIntegral h) (fromIntegral w) (fromIntegral (rcSamples cfg)) (fromIntegral (rcMaxMarchSteps cfg))
+  let pixels = VS.slice 0 (3 * nPix) outBuf
+      meanLuma = outBuf VS.! (3 * nPix)
+      maxLuma = outBuf VS.! (3 * nPix + 1)
+  outDir <- ensureOutputDir opts
   writePNGRGB (outDir </> "raytrace.png") w h pixels
   -- IMPORTANT (T3.Flags): Never print optOutputDir, outPath, or optCacheDir to stdout.
   putStrLn "=== Janus Monte Carlo SDF Raytracer (Cornell Box) ==="

@@ -325,6 +325,215 @@ mctsSearchKernel initBoard initPlayer numSims explC seed = runTensorST $ do
   writeMTab outTab (IxConst 23) (castT finCK)
   freezeMTab outTab
 
+-- | Batched 3-board concurrent UCT MCTS kernel executing all 3 independent
+-- Tic-Tac-Toe searches simultaneously via 'parForST_' in a single compiled
+-- launch (preserving exact single-tree UCT semantics for each board).
+mctsBatch3Kernel ::
+  VectorTab 3 (Expr Int64) ->
+  VectorTab 3 (Expr Int64) ->
+  VectorTab 3 (Expr Int64) ->
+  VectorTab 3 (Expr Double) ->
+  Expr Word64 ->
+  MatrixTab 3 OutLen (Expr Double)
+mctsBatch3Kernel initBoards initPlayers numSimsV explCV seed = runTensorST $ do
+  boardTab <- newMTab (forIx @(IxProd (IxFin 3) (IxFin MaxNodes)) (const (0 :: Expr Int64)))
+  playerTab <- newMTab (forIx @(IxProd (IxFin 3) (IxFin MaxNodes)) (const (1 :: Expr Int64)))
+  parentTab <- newMTab (forIx @(IxProd (IxFin 3) (IxFin MaxNodes)) (const (-1 :: Expr Int64)))
+  visitsTab <- newMTab (forIx @(IxProd (IxFin 3) (IxFin MaxNodes)) (const (0 :: Expr Int64)))
+  winsTab <- newMTab (forIx @(IxProd (IxFin 3) (IxFin MaxNodes)) (const (0.0 :: Expr Double)))
+  terminalTab <- newMTab (forIx @(IxProd (IxFin 3) (IxFin MaxNodes)) (const (0 :: Expr Int64)))
+  childrenTab <- newMTab (forIx @(IxProd (IxFin 3) (IxProd (IxFin MaxNodes) (IxFin NumMoves))) (const (-1 :: Expr Int64)))
+  untriedBuf <- newMTab (forIx @(IxProd (IxFin 3) (IxFin NumMoves)) (const (0 :: Expr Int64)))
+  legalBuf <- newMTab (forIx @(IxProd (IxFin 3) (IxFin NumMoves)) (const (0 :: Expr Int64)))
+  outTab <- newMTab (forIx @(IxProd (IxFin 3) (IxFin OutLen)) (const (0.0 :: Expr Double)))
+
+  let (boards, players, parents, visits, wins, terms, children) =
+        (liveMTab boardTab, liveMTab playerTab, liveMTab parentTab, liveMTab visitsTab, liveMTab winsTab, liveMTab terminalTab, liveMTab childrenTab)
+
+  parForST_ @(IxFin 3) $ \bIx -> do
+    let initBoard = initBoards ! bIx
+        initPlayer = initPlayers ! bIx
+        numSims = numSimsV ! bIx
+        explC = explCV ! bIx
+        safePlayer = select (initPlayer .== 2) 2 1
+        safeSims = select (numSims .< 1) 1 numSims
+        safeExplC = select (explC .>= 0.0 .&& explC .<= 1.0e9) explC 0.0
+        ckptStep = quotT (safeSims + 19) 20
+
+    writeMTab boardTab (IxPair bIx (IxConst 0)) initBoard
+    writeMTab playerTab (IxPair bIx (IxConst 0)) safePlayer
+    writeMTab terminalTab (IxPair bIx (IxConst 0)) (checkTerminalE initBoard)
+
+    simR <- newTRef (0 :: Expr Int64)
+    nodeCountR <- newTRef (1 :: Expr Int64)
+    curNodeR <- newTRef (0 :: Expr Int64)
+    selDoneR <- newTRef falseT
+    depthR <- newTRef (0 :: Expr Int64)
+    nUntriedR <- newTRef (0 :: Expr Int64)
+    bestChildR <- newTRef (-1 :: Expr Int64)
+    bestUctR <- newTRef (-1.0e30 :: Expr Double)
+    rollBoardR <- newTRef (0 :: Expr Int64)
+    rollPlayerR <- newTRef (1 :: Expr Int64)
+    rollTermR <- newTRef (0 :: Expr Int64)
+    rollStepR <- newTRef (0 :: Expr Int64)
+    nLegalR <- newTRef (0 :: Expr Int64)
+    bpNodeR <- newTRef (-1 :: Expr Int64)
+    bpValR <- newTRef (0.0 :: Expr Double)
+    bpGuardR <- newTRef (0 :: Expr Int64)
+    ckptCountR <- newTRef (0 :: Expr Int64)
+    bestMoveR <- newTRef (-1 :: Expr Int64)
+    bestVisitsR <- newTRef (-1 :: Expr Int64)
+    bestQR <- newTRef (-2.0 :: Expr Double)
+
+    let scanRootBest recordStats = do
+          writeTRef bestMoveR (-1)
+          writeTRef bestVisitsR (-1)
+          writeTRef bestQR (-2.0)
+          forST_ @(IxFin NumMoves) $ \m@(IxOrd mOrd) -> do
+            let cid = children ! IxPair bIx (IxPair (IxConst 0) m)
+            whenST (cid .>= 0) $ do
+              let cv = visits ! IxPair bIx (IxOrd cid)
+                  cw = wins ! IxPair bIx (IxOrd cid)
+                  cq = select (cv .> 0) (cw / castT cv) 0.0
+              when recordStats $ do
+                writeMTab outTab (IxPair bIx (IxOrd mOrd)) (castT cv)
+                writeMTab outTab (IxPair bIx (IxOrd (9 + mOrd))) cw
+              curBV <- readTRef bestVisitsR
+              curBQ <- readTRef bestQR
+              whenST (cv .> curBV .|| (cv .== curBV .&& cq .> curBQ)) $ do
+                writeTRef bestVisitsR cv
+                writeTRef bestQR cq
+                writeTRef bestMoveR mOrd
+
+    whileSTM (pure (peekTRef simR .< safeSims)) $ do
+      writeTRef curNodeR 0
+      writeTRef selDoneR falseT
+      writeTRef depthR 0
+      whileSTM (pure (bnot (peekTRef selDoneR) .&& peekTRef depthR .< 10)) $ do
+        cur <- readTRef curNodeR
+        let curIx = IxOrd cur
+            curTerm = terms ! IxPair bIx curIx
+        whenST (curTerm ./= 0) (writeTRef selDoneR trueT)
+        whenST (curTerm .== 0) $ do
+          let curBoard = boards ! IxPair bIx curIx
+              curPlayer = players ! IxPair bIx curIx
+              curVisits = visits ! IxPair bIx curIx
+              logParent = log (castT (select (curVisits .< 1) 1 curVisits))
+          writeTRef nUntriedR 0
+          writeTRef bestChildR (-1)
+          writeTRef bestUctR (-1.0e30)
+          forST_ @(IxFin NumMoves) $ \m@(IxOrd mOrd) ->
+            whenST (cellAtE curBoard mOrd .== 0) $ do
+              let cid = children ! IxPair bIx (IxPair curIx m)
+              whenST (cid .< 0) $ do
+                nu <- readTRef nUntriedR
+                writeMTab untriedBuf (IxPair bIx (IxOrd nu)) mOrd
+                writeTRef nUntriedR (nu + 1)
+              whenST (cid .>= 0) $ do
+                let cv = visits ! IxPair bIx (IxOrd cid)
+                    safeCv = castT (select (cv .< 1) 1 cv) :: Expr Double
+                    uct = (wins ! IxPair bIx (IxOrd cid)) / safeCv + safeExplC * sqrt (logParent / safeCv)
+                bUct <- readTRef bestUctR
+                whenST (uct .> bUct) $ do
+                  writeTRef bestUctR uct
+                  writeTRef bestChildR cid
+          nu <- readTRef nUntriedR
+          nc <- readTRef nodeCountR
+          whenST (nu .> 0) $ do
+            whenST (nc .< 1024) $ do
+              sim <- readTRef simR
+              chosenMove <- readMTab untriedBuf (IxPair bIx (IxOrd (randIndex seed (castT (sim * 256)) nu)))
+              let nextBoard = setCellE curBoard chosenMove curPlayer
+                  ncIx = IxOrd nc
+              writeMTab boardTab (IxPair bIx ncIx) nextBoard
+              writeMTab playerTab (IxPair bIx ncIx) (3 - curPlayer)
+              writeMTab parentTab (IxPair bIx ncIx) cur
+              writeMTab visitsTab (IxPair bIx ncIx) 0
+              writeMTab winsTab (IxPair bIx ncIx) 0.0
+              writeMTab terminalTab (IxPair bIx ncIx) (checkTerminalE nextBoard)
+              writeMTab childrenTab (IxPair bIx (IxPair curIx (IxOrd chosenMove))) nc
+              writeTRef nodeCountR (nc + 1)
+              writeTRef curNodeR nc
+              writeTRef selDoneR trueT
+            whenST (nc .>= 1024) (writeTRef selDoneR trueT)
+          whenST (nu .== 0) $ do
+            bc <- readTRef bestChildR
+            whenST (bc .>= 0) (writeTRef curNodeR bc >> modifyTRef depthR (+ 1))
+            whenST (bc .< 0) (writeTRef selDoneR trueT)
+
+      leafNode <- readTRef curNodeR
+      let leafIx = IxOrd leafNode
+          leafPlayer = players ! IxPair bIx leafIx
+      writeTRef rollBoardR (boards ! IxPair bIx leafIx)
+      writeTRef rollPlayerR leafPlayer
+      writeTRef rollTermR (terms ! IxPair bIx leafIx)
+      writeTRef rollStepR 0
+      whileSTM (pure (peekTRef rollTermR .== 0 .&& peekTRef rollStepR .< 9)) $ do
+        rb <- readTRef rollBoardR
+        rp <- readTRef rollPlayerR
+        rStep <- readTRef rollStepR
+        sim <- readTRef simR
+        writeTRef nLegalR 0
+        forST_ @(IxFin NumMoves) $ \(IxOrd mOrd) ->
+          whenST (cellAtE rb mOrd .== 0) $ do
+            nl <- readTRef nLegalR
+            writeMTab legalBuf (IxPair bIx (IxOrd nl)) mOrd
+            writeTRef nLegalR (nl + 1)
+        nl <- readTRef nLegalR
+        whenST (nl .> 0) $ do
+          rMove <- readMTab legalBuf (IxPair bIx (IxOrd (randIndex seed (castT (sim * 256 + 1 + rStep)) nl)))
+          let rb' = setCellE rb rMove rp
+          writeTRef rollBoardR rb'
+          writeTRef rollPlayerR (3 - rp)
+          writeTRef rollTermR (checkTerminalE rb')
+        whenST (nl .== 0) (writeTRef rollTermR 3)
+        writeTRef rollStepR (rStep + 1)
+
+      finTerm <- readTRef rollTermR
+      let reward = select (finTerm .== (3 - leafPlayer)) (1.0 :: Expr Double) (select (finTerm .== leafPlayer) (-1.0) 0.0)
+      writeTRef bpNodeR leafNode
+      writeTRef bpValR reward
+      writeTRef bpGuardR 0
+      whileSTM (pure (peekTRef bpNodeR .>= 0 .&& peekTRef bpGuardR .< 16)) $ do
+        bn <- readTRef bpNodeR
+        bv <- readTRef bpValR
+        let bnIx = IxOrd bn
+        writeMTab visitsTab (IxPair bIx bnIx) ((visits ! IxPair bIx bnIx) + 1)
+        writeMTab winsTab (IxPair bIx bnIx) ((wins ! IxPair bIx bnIx) + bv)
+        writeTRef bpNodeR (parents ! IxPair bIx bnIx)
+        writeTRef bpValR (negate bv)
+        modifyTRef bpGuardR (+ 1)
+
+      simNow <- readTRef simR
+      let sim1 = simNow + 1
+      whenST (remT sim1 ckptStep .== 0 .|| sim1 .== safeSims) $ do
+        ck <- readTRef ckptCountR
+        whenST (ck .< 20) $ do
+          scanRootBest False
+          bm <- readTRef bestMoveR
+          bq <- readTRef bestQR
+          let base = 24 + ck * 4
+          writeMTab outTab (IxPair bIx (IxOrd base)) (castT sim1)
+          writeMTab outTab (IxPair bIx (IxOrd (base + 1))) (castT (select (bm .< 0) 0 bm))
+          writeMTab outTab (IxPair bIx (IxOrd (base + 2))) (select (bm .< 0) 0.0 bq)
+          writeMTab outTab (IxPair bIx (IxOrd (base + 3))) (castT (visits ! IxPair bIx (IxConst 0)))
+          writeTRef ckptCountR (ck + 1)
+
+      modifyTRef simR (+ 1)
+
+    scanRootBest True
+    finBM <- readTRef bestMoveR
+    finBQ <- readTRef bestQR
+    finNC <- readTRef nodeCountR
+    finCK <- readTRef ckptCountR
+    writeMTab outTab (IxPair bIx (IxConst 18)) (castT (visits ! IxPair bIx (IxConst 0)))
+    writeMTab outTab (IxPair bIx (IxConst 19)) (wins ! IxPair bIx (IxConst 0))
+    writeMTab outTab (IxPair bIx (IxConst 20)) (castT (select (finBM .< 0) 0 finBM))
+    writeMTab outTab (IxPair bIx (IxConst 21)) (select (finBM .< 0) 0.0 finBQ)
+    writeMTab outTab (IxPair bIx (IxConst 22)) (castT finNC)
+    writeMTab outTab (IxPair bIx (IxConst 23)) (castT finCK)
+  freezeMTab outTab
+
 encodeBoard :: [Int] -> Int64
 encodeBoard cells = sum [fromIntegral (c `mod` 4) * (4 ^ k) | (k, c) <- zip [0 :: Int .. 8] cells]
 
@@ -370,12 +579,25 @@ runWith opts cfg = do
   let seed = fromMaybe 42 (optSeed opts)
       sims = mctsSimulations cfg
       expl = sanitizeExploration (mctsExploration cfg)
-      tacticalCfg = cfg {mctsSimulations = max 300 (min 400 sims), mctsExploration = mctsExploration defaultMCTSConfig}
+      tacticalSims = max 300 (min 400 sims)
+      tacticalExpl = sanitizeExploration (mctsExploration defaultMCTSConfig)
       forcedWinBoard = encodeBoard [1, 1, 0, 2, 2, 0, 0, 0, 0]
       forcedBlockBoard = encodeBoard [0, 1, 0, 1, 0, 0, 2, 2, 0]
-  mainRes <- runMCTS opts bCfg 0 1 cfg
-  fwRes <- runMCTS opts bCfg forcedWinBoard 1 tacticalCfg
-  fbRes <- runMCTS opts bCfg forcedBlockBoard 1 tacticalCfg
+  -- Run all 3 independent UCT board searches concurrently in ONE parForST_ launch
+  batchOut <-
+    runTensorWith
+      opts
+      bCfg
+      emptyDimEnv
+      mctsBatch3Kernel
+      (VS.fromList [0, forcedWinBoard, forcedBlockBoard :: Int64])
+      (VS.fromList [1, 1, 1 :: Int64])
+      (VS.fromList [fromIntegral sims, fromIntegral tacticalSims, fromIntegral tacticalSims :: Int64])
+      (VS.fromList [expl, tacticalExpl, tacticalExpl :: Double])
+      seed
+  let mainRes = decodeResult (VS.slice 0 104 batchOut)
+      fwRes = decodeResult (VS.slice 104 104 batchOut)
+      fbRes = decodeResult (VS.slice 208 104 batchOut)
   let fmtD x = showFFloat (Just 6) x ""
   writeStringCSV
     (outDir </> "mcts_root_children.csv")

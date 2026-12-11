@@ -201,7 +201,7 @@ jacobiSolve active divT pInit = runTensorST $ do
   p1 <- newMTab (forIx @Grid2D (const 0.0))
   whenST active $
     forST_ @(IxDyn "JacobiPairs") $ \_ -> do
-      let step src dst = forST_ @Grid2D (\p -> writeMTab dst p (jacobiStep divT (liveMTab src) ! p))
+      let step src dst = parForST_ @Grid2D (\p -> writeMTab dst p (jacobiStep divT (liveMTab src) ! p))
       step p0 p1
       step p1 p0
   freezeMTab p0
@@ -273,30 +273,37 @@ fvUpdate fx fy dtStep src = forIx @Grid2D $ \p@(IxPair (IxOrd r) (IxOrd c)) ->
 -- | Conservative finite-volume SSP-RK2 dye advection with adaptive CFL substepping.
 advectDyeCFL :: Expr Double -> Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double)
 advectDyeCFL dt ux uy dyeInit =
-  let maxOut =
-        maxIx @Grid2D $ \(IxPair (IxOrd r) (IxOrd c)) ->
-          let pos z = maxE 0.0 z
-           in pos (macUxRight ux r c) + pos (-macUxLeft ux r c) + pos (macUyDown uy r c) + pos (-macUyUp uy r c)
+  let maxOutTab =
+        letTab $
+          forIx @IxUnit $ \_ ->
+            maxIx @Grid2D $ \(IxPair (IxOrd r) (IxOrd c)) ->
+              let pos z = maxE 0.0 z
+               in pos (macUxRight ux r c) + pos (-macUxLeft ux r c) + pos (macUyDown uy r c) + pos (-macUyUp uy r c)
    in runTensorST $ do
         dye <- newMTab dyeInit
         dyeStage <- newMTab (forIx @Grid2D (const 0.0))
         dyeTmp <- newMTab (forIx @Grid2D (const 0.0))
         fxTab <- newMTab (forIx @Grid2D (const 0.0))
         fyTab <- newMTab (forIx @Grid2D (const 0.0))
+        maxOutRef <- newTRef (maxOutTab ! IxUnit)
+        dtStepRef <- newTRef dt
         tRemRef <- newTRef dt
         subIterRef <- newTRef (0 :: Expr Int64)
-        let writeGrid m tab = forST_ @Grid2D (\p -> writeMTab m p (tab ! p))
+        let writeGrid m tab = parForST_ @Grid2D (\p -> writeMTab m p (tab ! p))
             fluxStep src dst stepSz = do
               writeGrid fxTab (vanLeerFluxX ux (liveMTab src))
               writeGrid fyTab (vanLeerFluxY uy (liveMTab src))
               writeGrid dst (fvUpdate (liveMTab fxTab) (liveMTab fyTab) stepSz (liveMTab src))
         whileSTM (pure (peekTRef tRemRef .> 1.0e-12 * dt .&& peekTRef subIterRef .< 4096)) $ do
           tRem <- readTRef tRemRef
+          maxOut <- readTRef maxOutRef
           let dtStep = select (tRem * maxOut .<= 0.30) tRem (0.30 / select (maxOut .> 1.0e-12) maxOut 1.0)
-          fluxStep dye dyeStage dtStep
-          fluxStep dyeStage dyeTmp dtStep
+          writeTRef dtStepRef dtStep
+          dtCur <- readTRef dtStepRef
+          fluxStep dye dyeStage dtCur
+          fluxStep dyeStage dyeTmp dtCur
           writeGrid dye (forIx (\p -> 0.5 * ((liveMTab dye ! p) + (liveMTab dyeTmp ! p))))
-          writeTRef tRemRef (tRem - dtStep)
+          writeTRef tRemRef (tRem - dtCur)
           modifyTRef subIterRef (+ 1)
         freezeMTab dye
 
@@ -364,8 +371,8 @@ fluidStepTensor dt forceMag injectStepsD stepIdx st =
       dyeMass = sumIx @Grid2D (\p -> dye2 ! p)
       nextSt = forIx @FluidState $ \(IxPair ch p) ->
         tabFromList @(IxFin 4) [ux2 ! p, uy2 ! p, dye2 ! p, p2 ! p] ! ch
-      diags = tabFromList @(IxFin 2) [preRmsDiv, dyeMass]
-   in forIx (\ix -> ixCase ix (nextSt !) (diags !))
+      diags = letTab (tabFromList @(IxFin 2) [preRmsDiv, dyeMass])
+   in concatTab nextSt diags
 
 -- | Compute cell-centered velocities, vorticity, and post-projection RMS divergence.
 fluidFinalizeTensor :: Tab FluidState (Expr Double) -> Tab FluidFinalOut (Expr Double)
@@ -378,11 +385,10 @@ fluidFinalizeTensor st =
         0.5 * (atGrid uyC r (c + 1) - atGrid uyC r (c - 1)) - 0.5 * (atGrid uxC (r + 1) c - atGrid uxC (r - 1) c)
       postDiv = macDivergence ux uy
       postRms = sqrt (sumIx @Grid2D (\p -> let d = postDiv ! p in d * d) / castT (gridH * gridW))
-   in forIx $ \ix ->
-        ixCase
-          ix
-          (\(IxPair ch p) -> tabFromList @(IxFin 3) [uxC ! p, uyC ! p, vort ! p] ! ch)
-          (const postRms)
+      fields = forIx @(IxProd (IxFin 3) Grid2D) $ \(IxPair ch p) ->
+        tabFromList @(IxFin 3) [uxC ! p, uyC ! p, vort ! p] ! ch
+      postRmsTab = letTab (forIx @IxUnit (\_ -> postRms))
+   in concatTab fields postRmsTab
 
 --------------------------------------------------------------------------------
 -- Host Runner & Output

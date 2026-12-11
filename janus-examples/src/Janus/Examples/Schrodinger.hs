@@ -34,6 +34,7 @@ module Janus.Examples.Schrodinger
 where
 
 import Control.Monad (when)
+import Data.Complex (Complex)
 import Data.Int (Int64)
 import qualified Data.Vector.Storable as VS
 import Janus.Constraints (ExpJanus, withJanusType)
@@ -45,7 +46,7 @@ import Janus.Examples.Common.CLI
   )
 import Janus.Examples.Common.Image (writePNGViridis)
 import Janus.Examples.Common.Plot (writeCSV)
-import Janus.Examples.Common.Tensor (runIterate)
+import Janus.Examples.Common.Tensor (runIterateWithCtx)
 import Janus.Expression.Bits (ExpBits (..))
 import Janus.Expression.Cond (ExpCond (..))
 import Janus.Expression.Let (ExpLet (..))
@@ -237,7 +238,12 @@ initWavepacketTensor domainLen =
         let x = coordOf domainLen c
             y = coordOf domainLen r
          in exp (-((x + 2.6) * (x + 2.6) + y * y) / (2.0 * 1.1 * 1.1)) * sin (4.6 * x)
-      invNorm = 1.0 / sqrt (sumIx @Grid2D (\p -> (rawRe ! p) * (rawRe ! p) + (rawIm ! p) * (rawIm ! p)))
+      invNormTab =
+        letTab
+          ( forIx @IxUnit
+              (\_ -> 1.0 / sqrt (sumIx @Grid2D (\p -> (rawRe ! p) * (rawRe ! p) + (rawIm ! p) * (rawIm ! p))))
+          )
+      invNorm = invNormTab ! IxUnit
    in packComplex (fmap (* invNorm) rawRe, fmap (* invNorm) rawIm)
 
 -- | Single symplectic Strang-split TDSE timestep returning @(psiNext, norm)@.
@@ -271,15 +277,132 @@ strangStepTensor logN domainLen dt barrierH _t psiTab =
       psi2 = ifft2dJanus logN (cmul kinFull (fft2dJanus logN psi1))
       psiNext@(reN, imN) = cmul potHalf psi2
       normNext = sumIx @Grid2D (\p -> (reN ! p) * (reN ! p) + (imN ! p) * (imN ! p))
+      normTab = letTab (forIx @IxUnit (\_ -> normNext))
       packed = packComplex psiNext
-   in forIx (\ix -> ixCase ix (packed !) (const normNext))
+   in concatTab packed normTab
 
 --------------------------------------------------------------------------------
 -- Host Runner & Output
 --------------------------------------------------------------------------------
 
-densityOf :: Int -> VS.Vector Double -> VS.Vector Double
-densityOf nCells psi = VS.generate nCells (\k -> let r = psi VS.! k; i = psi VS.! (nCells + k) in r * r + i * i)
+-- | Precomputed time-invariant Strang-split context:
+-- @[potHalfRe, potHalfIm, kinFullRe, kinFullIm]@ across @Grid2D@.
+type StrangCtx = IxProd (IxFin 4) Grid2D
+
+-- | Native @Complex Double@ 1D radix-2 Cooley-Tukey FFT along rows: each
+-- butterfly stage runs a SINGLE @forIx \@Grid2D@ over @Complex Double@
+-- (halving butterfly passes vs separate real/imag tables).
+fft1dRowsC ::
+  Int ->
+  Tab (IxDyn "N") (Expr Int64) ->
+  Tab (IxDyn "N") (Expr (Complex Double)) ->
+  Tab Grid2D (Expr (Complex Double)) ->
+  Tab Grid2D (Expr (Complex Double))
+fft1dRowsC logN revTab twTab z0 =
+  let nE = shapeSize @(IxDyn "N")
+      perm = letTab (forIx @Grid2D (\(IxPair r c) -> z0 ! IxPair r (IxOrd (revTab ! c))))
+      butterfly cur s =
+        let half = lit (2 ^ s :: Int64)
+            step = lit (2 ^ (s + 1) :: Int64)
+            stride = nE `quotT` step
+         in letTab $
+              forIx @Grid2D $ \(IxPair r (IxOrd c)) ->
+                let pos = c `remT` step
+                    isUp = pos .< half
+                    j = select isUp pos (pos - half)
+                    base = (c `quotT` step) * step + j
+                    u0 = cur ! IxPair r (IxOrd base)
+                    u1 = cur ! IxPair r (IxOrd (base + half))
+                    t = (twTab ! IxOrd (j * stride)) * u1
+                 in select isUp (u0 + t) (u0 - t)
+   in foldl' butterfly perm [0 .. logN - 1]
+
+-- | Precompute @[potHalfRe, potHalfIm, kinFullRe, kinFullIm]@ once before the
+-- time-stepping loop (eliminating 16,384 trig evaluations per step).
+precomputeStrangCtx :: Expr Double -> Expr Double -> Expr Double -> Tab StrangCtx (Expr Double)
+precomputeStrangCtx domainLen dt barrierH =
+  let nE = shapeSize @(IxDyn "N")
+      vTab = potentialField domainLen barrierH
+      freqK kIdx =
+        let halfN = nE `quotT` 2
+         in (2.0 * lit pi / domainLen) * castT (select (kIdx .< halfN) kIdx (kIdx - nE))
+      k2HalfDt (IxPair (IxOrd r) (IxOrd c)) =
+        let ky = freqK r
+            kx = freqK c
+         in 0.5 * (kx * kx + ky * ky) * dt
+   in forIx @StrangCtx $ \(IxPair (IxOrd ch) p) ->
+        let vPhase = 0.5 * dt * (vTab ! p)
+            kPhase = k2HalfDt p
+         in select
+              (ch .== 0)
+              (cos vPhase)
+              (select (ch .== 1) (negate (sin vPhase)) (select (ch .== 2) (cos kPhase) (negate (sin kPhase))))
+
+-- | Fast Strang-split step using precomputed propagators in @StrangCtx@ and
+-- single-pass native @Complex Double@ radix-2 FFT butterflies.
+strangStepWithCtx ::
+  Int ->
+  Expr Int64 ->
+  Tab StrangCtx (Expr Double) ->
+  Tab ComplexGrid2D (Expr Double) ->
+  Tab (IxSum ComplexGrid2D IxUnit) (Expr Double)
+strangStepWithCtx logN _ ctx psiTab =
+  let nE = shapeSize @(IxDyn "N")
+      invN2 = mkComplexT (1.0 / castT (nE * nE)) 0.0
+      twoPi = 2.0 * lit pi
+      revTab = forIx @(IxDyn "N") (\i -> bitRevI64 (lit (fromIntegral logN)) (ixOrd i))
+      twFwd = forIx @(IxDyn "N") $ \m ->
+        let ang = twoPi * castT (ixOrd m) / castT nE
+         in mkComplexT (cos ang) (negate (sin ang))
+      twInv = fmap conjT twFwd
+      potHalf = forIx @Grid2D (\p -> mkComplexT (ctx ! IxPair (IxConst 0) p) (ctx ! IxPair (IxConst 1) p))
+      kinFull = forIx @Grid2D (\p -> mkComplexT (ctx ! IxPair (IxConst 2) p) (ctx ! IxPair (IxConst 3) p))
+      psiC = forIx @Grid2D (\p -> mkComplexT (psiTab ! IxPair (IxConst 0) p) (psiTab ! IxPair (IxConst 1) p))
+      fft2 z =
+        let t1 = letTab (transposeTab (fft1dRowsC logN revTab twFwd z))
+            t2 = fft1dRowsC logN revTab twFwd t1
+         in letTab (transposeTab t2)
+      ifft2 z =
+        let t1 = letTab (transposeTab (fft1dRowsC logN revTab twInv z))
+            t2 = fft1dRowsC logN revTab twInv t1
+         in letTab (fmap (* invN2) (transposeTab t2))
+      psi1 = letTab (forIx @Grid2D (\p -> (potHalf ! p) * (psiC ! p)))
+      psiK = fft2 psi1
+      psiKStepped = letTab (forIx @Grid2D (\p -> (kinFull ! p) * (psiK ! p)))
+      psi2 = ifft2 psiKStepped
+      psiNext = letTab (forIx @Grid2D (\p -> (potHalf ! p) * (psi2 ! p)))
+      normNext = sumIx @Grid2D (\p -> magSqT (psiNext ! p))
+      normTab = letTab (forIx @IxUnit (\_ -> normNext))
+      packed =
+        forIx @ComplexGrid2D $ \(IxPair (IxOrd ch) p) ->
+          select (ch .== 0) (realPartT (psiNext ! p)) (imagPartT (psiNext ! p))
+   in concatTab packed normTab
+
+-- | Parallel post-processing kernel computing initial & final probability
+-- densities plus @[n0, transSum, peakDensity]@ in ONE launch.
+analyzeWaveKernel ::
+  Expr Double ->
+  Tab ComplexGrid2D (Expr Double) ->
+  Tab ComplexGrid2D (Expr Double) ->
+  Tab (IxSum (IxProd (IxFin 2) Grid2D) (IxFin 3)) (Expr Double)
+analyzeWaveKernel domainLen psi0 psiFin =
+  let densOf psi =
+        forIx @Grid2D $ \p ->
+          let r = psi ! IxPair (IxConst 0) p
+              i = psi ! IxPair (IxConst 1) p
+           in r * r + i * i
+      d0 = densOf psi0
+      dFin = densOf psiFin
+      n0 = sumIx @Grid2D (d0 !)
+      transSum =
+        sumIx @Grid2D $ \p@(IxPair _ c) ->
+          select (coordOf domainLen c .> 0.35) (dFin ! p) 0.0
+      peakD = maxIx @Grid2D (dFin !)
+      densBoth =
+        forIx @(IxProd (IxFin 2) Grid2D) $ \(IxPair (IxOrd ch) p) ->
+          select (ch .== 0) (d0 ! p) (dFin ! p)
+      statsTab = letTab (tabFromList @(IxFin 3) [n0, transSum, peakD])
+   in concatTab densBoth statsTab
 
 runSchrodinger :: CommonOpts -> SchrodingerConfig -> IO SchrodingerResult
 runSchrodinger opts cfg = do
@@ -292,27 +415,26 @@ runSchrodinger opts cfg = do
 
   psi0 <- runTensorWith opts bCfg dEnv initWavepacketTensor (scDomainLen cfg)
   potVec <- runTensorWith opts bCfg dEnv potentialField (scDomainLen cfg) (scBarrierHeight cfg)
+  strangCtx <- runTensorWith opts bCfg dEnv precomputeStrangCtx (scDomainLen cfg) (scDt cfg) (scBarrierHeight cfg)
   (psiFin, stepNorms) <-
-    runIterate @ComplexGrid2D @IxUnit
+    runIterateWithCtx @StrangCtx @ComplexGrid2D @IxUnit
       opts
       bCfg
       dEnv
       (scSteps cfg)
-      (strangStepTensor logN (lit (scDomainLen cfg)) (lit (scDt cfg)) (lit (scBarrierHeight cfg)))
+      (strangStepWithCtx logN)
+      strangCtx
       psi0
 
-  let initDens = densityOf nCells psi0
-      finalDens = densityOf nCells psiFin
-      n0 = VS.sum initDens
+  anOut <- runTensorWith opts bCfg dEnv analyzeWaveKernel (scDomainLen cfg) psi0 psiFin
+  let initDens = VS.slice 0 nCells anOut
+      finalDens = VS.slice nCells nCells anOut
+      n0 = anOut VS.! (2 * nCells)
+      transSum = anOut VS.! (2 * nCells + 1)
+      peakD = anOut VS.! (2 * nCells + 2)
       normsVec = VS.cons n0 stepNorms
       nFin = normsVec VS.! scSteps cfg
       drift = abs (nFin - n0) / max 1.0 (abs n0)
-      dx = scDomainLen cfg / fromIntegral n
-      transSum =
-        VS.ifoldl'
-          (\acc idx d -> if (-0.5) * scDomainLen cfg + fromIntegral (idx `mod` n) * dx > 0.35 then acc + d else acc)
-          0.0
-          finalDens
   pure
     SchrodingerResult
       { srGridSize = n,
@@ -324,7 +446,7 @@ runSchrodinger opts cfg = do
         srNormFinal = nFin,
         srNormDrift = drift,
         srTransmissionFrac = if nFin > 0.0 then transSum / nFin else 0.0,
-        srPeakDensity = if VS.null finalDens then 0.0 else VS.maximum finalDens
+        srPeakDensity = peakD
       }
 
 normalizeField :: VS.Vector Double -> VS.Vector Double

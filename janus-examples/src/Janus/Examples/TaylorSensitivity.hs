@@ -15,7 +15,7 @@
 --    @Vanna = d^2C/(dS dsigma)@, and 3rd-order @Speed = d^3C/dS^3@
 --    automatically via 'jvp', 'hessian', and @nthDeriv 3@, cross-checking
 --    every Greek against closed-form analytical Black-Scholes formulas across
---    32 strikes to $< 10^{-9}$!
+--    256 strikes to $< 10^{-9}$!
 -- 2. __Polygamma Cumulant Generating Function Ladder__:
 --    differentiates @lgammaT(alpha)@ 1, 2, and 3 times via @nthDeriv 1..3@
 --    and verifies exact agreement against the built-in 'digammaT', 'trigammaT',
@@ -73,7 +73,7 @@ import Janus.Tensor.AD (jvp, nthDeriv)
 import System.FilePath ((</>))
 import Text.Printf (printf)
 
-type NStrikes = 32
+type NStrikes = 256
 
 type StrikeIx = IxFin NStrikes
 
@@ -134,9 +134,9 @@ blackScholesCall strike mat params =
       d2 = d1 - volSqrtT
    in spot * normalCDF d1 - strike * exp (negate (rate * mat)) * normalCDF d2
 
--- | Compute @[price, delta, gamma, vega, vanna, speed]@ across all 32 strikes
+-- | Compute @[price, delta, gamma, vega, vanna, speed]@ across all 256 strikes
 -- in ONE batched higher-order forward-mode AD kernel (nested 'jvp' over the
--- whole 32-strike vector — zero loop-captured AD inputs!).
+-- whole 256-strike vector — zero loop-captured AD inputs!).
 computeStrikeGreeks ::
   VectorTab NStrikes (Expr Double) ->
   Expr Double ->
@@ -233,7 +233,7 @@ exactBSGreeks s k t r sig =
 runTaylorSensitivity :: CommonOpts -> TaylorConfig -> IO TaylorResult
 runTaylorSensitivity opts cfg = do
   bCfg <- mkCBuildConfig opts
-  let strikes = VS.generate 32 (\i -> 65.0 + 70.0 * fromIntegral i / 31.0)
+  let strikes = VS.generate 256 (\i -> 65.0 + 70.0 * fromIntegral i / 255.0)
       params = VS.fromList [tcSpot cfg, tcVol cfg, tcRate cfg]
       alphas = VS.generate 8 (\i -> 0.75 + 0.5 * fromIntegral i)
 
@@ -251,7 +251,7 @@ runTaylorSensitivity opts cfg = do
                   sgVanna = greeksMat VS.! (base + 4),
                   sgSpeed = greeksMat VS.! (base + 5)
                 }
-          | i <- [0 .. 31]
+          | i <- [0 .. 255]
         ]
       errs =
         [ let (exD, exG, exV, exVa, exSp) = exactBSGreeks (tcSpot cfg) (sgStrike r) (tcMaturity cfg) (tcRate cfg) (tcVol cfg)

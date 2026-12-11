@@ -269,17 +269,32 @@ fmtVec xs = "[" ++ go xs ++ "]"
     go [v] = fmtFixed 6 v
     go (v : vs) = fmtFixed 6 v ++ ", " ++ go vs
 
+-- | Fused single-launch kernel computing all 5 quaternion demo tables in ONE
+-- pass (eliminating 4 redundant kernel launches).
+demoAllQuatKernel ::
+  Tab
+    ( IxSum
+        (IxSum (IxSum (IxFin 6) (IxFin 4)) (IxFin 3))
+        (IxSum (IxProd (IxFin 33) (IxFin 9)) (IxProd (IxFin 8) (IxFin 2)))
+    )
+    (Expr Double)
+demoAllQuatKernel =
+  concatTab
+    (concatTab (concatTab demoInvariants demoIdentityQuat) demoRotateZ90)
+    (concatTab demoSlerpTrajectory demoProjectedCube)
+
 -- | Entry point for the Quaternions example.
 run :: CommonOpts -> IO ()
 run opts = do
   outDir <- ensureOutputDir opts
   bCfg <- mkCBuildConfig opts
 
-  invVec <- runTensorWith opts bCfg emptyDimEnv demoInvariants
-  identVec <- runTensorWith opts bCfg emptyDimEnv demoIdentityQuat
-  rotZ90Vec <- runTensorWith opts bCfg emptyDimEnv demoRotateZ90
-  slerpMat <- runTensorWith opts bCfg emptyDimEnv demoSlerpTrajectory
-  cubeMat <- runTensorWith opts bCfg emptyDimEnv demoProjectedCube
+  allBuf <- runTensorWith opts bCfg emptyDimEnv demoAllQuatKernel
+  let invVec = VS.slice 0 6 allBuf
+      identVec = VS.slice 6 4 allBuf
+      rotZ90Vec = VS.slice 10 3 allBuf
+      slerpMat = VS.slice 13 (33 * 9) allBuf
+      cubeMat = VS.slice (13 + 33 * 9) (8 * 2) allBuf
 
   let nSteps = 33 :: Int
       slerpRows =

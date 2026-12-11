@@ -56,23 +56,27 @@ where
 import qualified Control.Concurrent.Async as Async
 import qualified Control.Concurrent.Classy as CC
 import qualified Control.Concurrent.Classy.Async as CCA
-import Control.Lens ((&), (+~), (^.))
-import Control.Monad (when)
+import Control.Lens ((&), (%~), (+~), (^.))
+import Control.Monad (unless, when)
 import qualified Control.Monad.Catch as Catch
 import Control.Monad.IO.Class (MonadIO (..))
 import Control.Monad.Reader (MonadReader (..), ReaderT (..), ask)
-import Control.Monad.State (gets)
+import Control.Monad.State (gets, modify)
 import Data.Bits (Bits (..))
 import Data.Coerce (coerce)
+import Data.Data (Data, gmapQ)
 import Data.Function (fix)
 import Data.Functor.Identity (Identity (..))
 import Data.IORef (IORef, newIORef, readIORef, writeIORef)
 import Data.Int (Int32, Int64)
 import qualified Data.Kind as K
+import Data.List (isPrefixOf)
 import Data.Loc (noLoc)
 import qualified Data.Map as Map
 import Data.Maybe (isJust)
 import Data.Proxy (Proxy (..))
+import qualified Data.Set as Set
+import Data.Typeable (cast)
 import Data.Word (Word32, Word64)
 import Foreign.C (newCString)
 import qualified Foreign.Marshal.Alloc as FMA
@@ -93,6 +97,7 @@ import Janus.Backend.C.Quote
   )
 import Janus.Backend.C.Raw
   ( JCFunc (..),
+    JCTypedef (..),
     JanusCM,
     JanusCMT (..),
     JanusCT (..),
@@ -100,6 +105,8 @@ import Janus.Backend.C.Raw
     RVal (..),
     getFunction,
     getJanusCType,
+    jcfProtos,
+    jcfTypedefs,
     jcfVarCounter,
     liftJanusCM,
     mangleJanusLocalName,
@@ -326,7 +333,7 @@ emitArgobotsParallelFor label (JanusCT mlo) (JanusCT mhi) (JanusCT mgrain) actua
     let callSiteId = callerFn ^. jcfVarCounter
     modifyFunction (\f -> f & jcfVarCounter +~ 1)
     let mangledWorker = mangleJanusLocalName ("par_" <> label <> "_" <> show callSiteId) inTys []
-        ctxStructName = "janus_par_ctx_" <> mangledWorker
+        ctxStructName = mangleJanusLocalName "par_ctx" inTys []
         isEmptyArgs = case actualArgs of
           LANil -> True
           LACons {} -> False
@@ -366,6 +373,36 @@ emitArgobotsParallelFor label (JanusCT mlo) (JanusCT mhi) (JanusCT mgrain) actua
         $items:workerItems
       }
     |]
+    -- Prevent O(W^2) cumulative typedef/prototype bloat across outlined worker TUs:
+    -- keep only this worker's own `ctxStructName`, non-par-ctx typedefs, and any
+    -- nested `janus_local_par_*` / `janus_local_par_ctx_*` actually referenced by
+    -- `workerItems`.
+    let collectCIds :: (Data d) => d -> Set.Set String -> Set.Set String
+        collectCIds x acc =
+          let acc1 = case cast x of
+                Just (Id nm _) -> Set.insert nm acc
+                _ -> acc
+           in foldr ($) acc1 (gmapQ collectCIds x)
+        bodyIds = collectCIds workerItems Set.empty
+        typedefName td = case td of
+          JCTypedef _ nm -> nm
+          JCTypedefFull _ _ nm -> nm
+        keepWorkerTypedef td =
+          let nm = typedefName td
+           in not ("janus_local_par_ctx_" `isPrefixOf` nm)
+                || nm == ctxStructName
+                || Set.member nm bodyIds
+        isOtherParWorkerProto ig =
+          case ig of
+            InitGroup _ _ [Init (Id nm _) (Proto {}) _ _ _ _] _ ->
+              "janus_local_par_" `isPrefixOf` nm && not (Set.member nm bodyIds)
+            _ -> False
+        trimWorkerFn fn =
+          fn
+            & jcfTypedefs %~ filter keepWorkerTypedef
+            & jcfProtos %~ Set.filter (not . isOtherParWorkerProto)
+    unless alreadyDefined $
+      modify (Map.adjust trimWorkerFn mangledWorker)
     ctxPtrExp <-
       if isEmptyArgs
         then pure (Var (Id "NULL" noLoc) noLoc)

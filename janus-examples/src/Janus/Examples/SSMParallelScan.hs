@@ -61,14 +61,14 @@ import Janus.Tensor
     IxFin,
     IxProd,
     IxSum,
-    IxUnit,
     Tab,
     VectorTab,
     castT,
     concatTab,
     emptyDimEnv,
     forIx,
-    koggeStoneAffineScan,
+    ixOrd,
+    letTab,
     lit,
     norm,
     select,
@@ -76,6 +76,7 @@ import Janus.Tensor
     tabFromList,
     (!),
     (.==),
+    (.>=),
   )
 import Janus.Tensor.AD (grad, valueAndGrad)
 import System.FilePath ((</>))
@@ -127,35 +128,116 @@ data SSMResult = SSMResult
   }
   deriving (Eq, Show)
 
+type ChanIx = IxFin NChannels
+
+type ChanSeqIx = IxProd ChanIx SeqIx
+
+type PertIx = IxProd ParamIx (IxFin 2)
+
+type PertChanSeqIx = IxProd PertIx ChanSeqIx
+
 sigmoidE :: Expr Double -> Expr Double
 sigmoidE x = 1.0 / (1.0 + exp (negate x))
 
--- | Single-channel selective affine recurrence via parallel 'koggeStoneAffineScan'.
-channelScan ::
-  Expr Double ->
-  Expr Double ->
-  Expr Double ->
-  VectorTab SeqLen (Expr Double) ->
-  VectorTab SeqLen (Expr Double)
-channelScan aLogit alphaMod bProj uSeq =
-  let aSeq = forIx @SeqIx (\t -> 0.96 * sigmoidE (aLogit + alphaMod * (uSeq ! t)))
-      bSeq = forIx @SeqIx (\t -> bProj * (uSeq ! t))
-   in koggeStoneAffineScan aSeq bSeq
+-- | Batched 2D Kogge-Stone parallel affine scan across all 4 channels
+-- simultaneously (@4 x 128 = 512 >= ccParallelThreshold@), activating CPU
+-- Argobots multi-threading and 4x wider CUDA grids for both forward and
+-- reverse-mode AD with 4x fewer kernel stages.
+batchedAffineScan ::
+  Tab ChanSeqIx (Expr Double) ->
+  Tab ChanSeqIx (Expr Double) ->
+  Tab ChanSeqIx (Expr Double)
+batchedAffineScan as0 bs0 =
+  let step (aCur, bCur) d =
+        let dE = lit (fromIntegral d :: Int64)
+            aNext =
+              letTab $
+                forIx @ChanSeqIx $ \ix@(IxPair c (IxOrd o)) ->
+                  let hasPrev = o .>= dE
+                      prevIx = IxPair c (IxOrd (select hasPrev (o - dE) 0))
+                   in select hasPrev ((aCur ! ix) * (aCur ! prevIx)) (aCur ! ix)
+            bNext =
+              letTab $
+                forIx @ChanSeqIx $ \ix@(IxPair c (IxOrd o)) ->
+                  let hasPrev = o .>= dE
+                      prevIx = IxPair c (IxOrd (select hasPrev (o - dE) 0))
+                   in select hasPrev ((aCur ! ix) * (bCur ! prevIx) + (bCur ! ix)) (bCur ! ix)
+         in (aNext, bNext)
+      offsets = takeWhile (< 128) (iterate (* 2) (1 :: Int))
+      (_, bFinal) = foldl step (letTab as0, letTab bs0) offsets
+   in bFinal
 
--- | 4-channel diagonal selective SSM forward pass.
+-- | 4-channel diagonal selective SSM forward pass via a single batched
+-- @[4, 128]@ parallel affine scan.
 ssmForward :: VectorTab SeqLen (Expr Double) -> VectorTab NParams (Expr Double) -> VectorTab SeqLen (Expr Double)
 ssmForward uSeq params =
-  let h0 = channelScan (params ! IxConst 0) (params ! IxConst 4) (params ! IxConst 8) uSeq
-      h1 = channelScan (params ! IxConst 1) (params ! IxConst 5) (params ! IxConst 9) uSeq
-      h2 = channelScan (params ! IxConst 2) (params ! IxConst 6) (params ! IxConst 10) uSeq
-      h3 = channelScan (params ! IxConst 3) (params ! IxConst 7) (params ! IxConst 11) uSeq
-      c0 = params ! IxConst 12
-      c1 = params ! IxConst 13
-      c2 = params ! IxConst 14
-      c3 = params ! IxConst 15
+  let a2D =
+        forIx @ChanSeqIx $ \(IxPair (IxOrd c) t) ->
+          let aLogit = params ! IxOrd c
+              alphaMod = params ! IxOrd (4 + c)
+           in 0.96 * sigmoidE (aLogit + alphaMod * (uSeq ! t))
+      b2D =
+        forIx @ChanSeqIx $ \(IxPair (IxOrd c) t) ->
+          (params ! IxOrd (8 + c)) * (uSeq ! t)
+      h2D = batchedAffineScan a2D b2D
       dSkip = params ! IxConst 16
    in forIx @SeqIx $ \t ->
-        c0 * (h0 ! t) + c1 * (h1 ! t) + c2 * (h2 ! t) + c3 * (h3 ! t) + dSkip * (uSeq ! t)
+        sumIx @ChanIx (\(IxOrd c) -> (params ! IxOrd (12 + c)) * (h2D ! IxPair (IxOrd c) t))
+          + dSkip * (uSeq ! t)
+
+-- | Parallel batched central finite-difference gradient kernel evaluating all
+-- @17 x 2 = 34@ perturbed parameter vectors simultaneously across
+-- @[34, 4, 128] = 17,408@ elements in 7 Kogge-Stone stages (1 kernel launch
+-- instead of 34 sequential host launches!).
+ssmFiniteDiffBatch ::
+  Expr Double ->
+  VectorTab SeqLen (Expr Double) ->
+  VectorTab SeqLen (Expr Double) ->
+  VectorTab NParams (Expr Double) ->
+  VectorTab NParams (Expr Double)
+ssmFiniteDiffBatch eps uSeq ySeq p0 =
+  let pAt kIx signIx iOrd =
+        let delta = select (ixOrd signIx .== 0) eps (negate eps)
+         in (p0 ! IxOrd iOrd) + select (iOrd .== ixOrd kIx) delta 0.0
+      a3D =
+        forIx @PertChanSeqIx $ \(IxPair (IxPair kIx signIx) (IxPair (IxOrd c) t)) ->
+          let aLogit = pAt kIx signIx c
+              alphaMod = pAt kIx signIx (4 + c)
+           in 0.96 * sigmoidE (aLogit + alphaMod * (uSeq ! t))
+      b3D =
+        forIx @PertChanSeqIx $ \(IxPair (IxPair kIx signIx) (IxPair (IxOrd c) t)) ->
+          pAt kIx signIx (8 + c) * (uSeq ! t)
+      step3D (aCur, bCur) d =
+        let dE = lit (fromIntegral d :: Int64)
+            aNext =
+              letTab $
+                forIx @PertChanSeqIx $ \ix@(IxPair pIx (IxPair c (IxOrd o))) ->
+                  let hasPrev = o .>= dE
+                      prevIx = IxPair pIx (IxPair c (IxOrd (select hasPrev (o - dE) 0)))
+                   in select hasPrev ((aCur ! ix) * (aCur ! prevIx)) (aCur ! ix)
+            bNext =
+              letTab $
+                forIx @PertChanSeqIx $ \ix@(IxPair pIx (IxPair c (IxOrd o))) ->
+                  let hasPrev = o .>= dE
+                      prevIx = IxPair pIx (IxPair c (IxOrd (select hasPrev (o - dE) 0)))
+                   in select hasPrev ((aCur ! ix) * (bCur ! prevIx) + (bCur ! ix)) (bCur ! ix)
+         in (aNext, bNext)
+      offsets = takeWhile (< 128) (iterate (* 2) (1 :: Int))
+      (_, h3D) = foldl step3D (letTab a3D, letTab b3D) offsets
+      losses =
+        forIx @PertIx $ \pIx@(IxPair kIx signIx) ->
+          let dSkip = pAt kIx signIx 16
+           in sumIx @SeqIx
+                ( \t ->
+                    let yHat =
+                          sumIx @ChanIx (\c@(IxOrd cOrd) -> pAt kIx signIx (12 + cOrd) * (h3D ! IxPair pIx (IxPair c t)))
+                            + dSkip * (uSeq ! t)
+                        diff = yHat - (ySeq ! t)
+                     in diff * diff
+                )
+                / 128.0
+   in forIx @ParamIx $ \kIx ->
+        ((losses ! IxPair kIx (IxConst 0)) - (losses ! IxPair kIx (IxConst 1))) / (2.0 * eps)
 
 ssmLoss :: VectorTab SeqLen (Expr Double) -> VectorTab SeqLen (Expr Double) -> VectorTab NParams (Expr Double) -> Expr Double
 ssmLoss uSeq ySeq params =
@@ -201,20 +283,18 @@ hostSequentialSSM uVec p =
             as = [0.96 * sig (aL + alp * (uVec VS.! t)) | t <- [0 .. 127]]
             bs = [bP * (uVec VS.! t) | t <- [0 .. 127]]
          in drop 1 (scanl (\hPrev (a, b) -> a * hPrev + b) 0.0 (zip as bs))
-      hs = [runCh c | c <- [0 .. 3]]
+      hs = [VS.fromList (runCh c) | c <- [0 .. 3]]
       c0 = p VS.! 12
       c1 = p VS.! 13
       c2 = p VS.! 14
       c3 = p VS.! 15
       dS = p VS.! 16
-   in VS.fromList
-        [ c0 * ((hs !! 0) !! t)
-            + c1 * ((hs !! 1) !! t)
-            + c2 * ((hs !! 2) !! t)
-            + c3 * ((hs !! 3) !! t)
-            + dS * (uVec VS.! t)
-          | t <- [0 .. 127]
-        ]
+   in VS.generate 128 $ \t ->
+        c0 * ((hs !! 0) VS.! t)
+          + c1 * ((hs !! 1) VS.! t)
+          + c2 * ((hs !! 2) VS.! t)
+          + c3 * ((hs !! 3) VS.! t)
+          + dS * (uVec VS.! t)
 
 generateFilterData :: (VS.Vector Double, VS.Vector Double)
 generateFilterData =
@@ -254,22 +334,12 @@ runSSMParallelScan opts cfg = do
   let ySeq0 = hostSequentialSSM uVec p0
       parVsSeqErr = VS.maximum (VS.zipWith (\a b -> abs (a - b)) yPar0 ySeq0)
 
-  -- 2. Verify reverse-mode AD gradient through koggeStoneAffineScan vs central FD
+  -- 2. Verify reverse-mode AD gradient through batched parallel affine scan vs single-launch batched central FD
   adGrad <- runTensorWith opts bCfg emptyDimEnv (\u y p -> grad (ssmLoss u y) p) uVec yVec p0
-  let evalL p = fmap (VS.! 0) (runTensorWith opts bCfg emptyDimEnv (\u y th -> forIx @IxUnit (\_ -> ssmLoss u y th)) uVec yVec p)
-      eps = 1.0e-6
-  fdVals <-
-    mapM
-      ( \k -> do
-          fp <- evalL (p0 VS.// [(k, p0 VS.! k + eps)])
-          fm <- evalL (p0 VS.// [(k, p0 VS.! k - eps)])
-          pure ((fp - fm) / (2.0 * eps))
-      )
-      [0 .. 16]
-  let fdGrad = VS.fromList fdVals
-      adErr = VS.maximum (VS.zipWith (\a b -> abs (a - b) / max 1.0 (abs b)) adGrad fdGrad)
+  fdGrad <- runTensorWith opts bCfg emptyDimEnv ssmFiniteDiffBatch 1.0e-6 uVec yVec p0
+  let adErr = VS.maximum (VS.zipWith (\a b -> abs (a - b) / max 1.0 (abs b)) adGrad fdGrad)
 
-  -- 3. Compiled Adam training through koggeStoneAffineScan
+  -- 3. Compiled Adam training through batched parallel affine scan
   let st0 = p0 VS.++ VS.replicate (2 * 17) 0.0
   (finalSt, diags) <-
     runIterateWithCtx @SSMCtx @SSMState @SSMDiag
@@ -282,8 +352,8 @@ runSSMParallelScan opts cfg = do
       st0
 
   let finalP = VS.slice 0 17 finalSt
-  finalMSE <- evalL finalP
   predSeq <- runTensorWith opts bCfg emptyDimEnv ssmForward uVec finalP
+  let finalMSE = VS.sum (VS.zipWith (\a b -> let d = a - b in d * d) predSeq yVec) / 128.0
 
   let trace =
         [(s, diags VS.! (2 * s), diags VS.! (2 * s + 1)) | s <- [0 .. ssmSteps cfg - 1]]

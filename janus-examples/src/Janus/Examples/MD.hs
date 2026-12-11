@@ -45,10 +45,8 @@ import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
-    ExampleBackend (..),
     ensureOutputDir,
     mkCBuildConfig,
-    mkCompileConfig,
     runTensorWith,
   )
 import Janus.Examples.Common.Plot
@@ -60,7 +58,7 @@ import Janus.Examples.Common.Plot
   )
 import Janus.Examples.Common.Tensor (maxE, runIterateWithCtx)
 import Janus.Tensor
-import Janus.Tensor.AD (grad, valueAndGrad)
+import Janus.Tensor.AD (grad, jvp)
 import Numeric (showEFloat, showFFloat)
 import System.FilePath ((</>))
 
@@ -232,7 +230,68 @@ initVelocitiesTensor seed temp invN =
       meanVy = sumIx @(IxDyn "N") (\i -> rawV ! IxPair i (IxConst 1)) * invN
    in forIx @Pos2D (\ix@(IxPair _ (IxOrd d)) -> (rawV ! ix) - select (d .== 0) meanVx meanVy)
 
--- | Initial potential energy and AD forces in a single 'valueAndGrad' pass.
+-- | Atomic-free deterministic pairwise forward-mode AD potential energy and
+-- forces @(U, F = -grad U)@ over all ordered pairs @(i, j)@ via a single
+-- batched radial 'jvp' on @r^2@, avoiding 'NScatter' atomic contention and
+-- never differentiating through periodic wrapping.
+ljEnergyAndForces ::
+  Expr Double ->
+  Expr Double ->
+  Expr Double ->
+  Expr Double ->
+  Tab Pos2D (Expr Double) ->
+  (Expr Double, Tab Pos2D (Expr Double))
+ljEnergyAndForces boxL rc eps sigma pos =
+  let rc2 = rc * rc
+      sig2 = sigma * sigma
+      invRc2 = sig2 / rc2
+      invRc6 = invRc2 * invRc2 * invRc2
+      invRc12 = invRc6 * invRc6
+      vAtRc = 4.0 * eps * (invRc12 - invRc6)
+      dvDrAtRc = (-24.0 * eps / rc) * (2.0 * invRc12 - invRc6)
+      dxMat =
+        forIx @(IxProd (IxDyn "N") (IxDyn "N")) $ \(IxPair i j) ->
+          minImageE boxL ((pos ! IxPair i (IxConst 0)) - (pos ! IxPair j (IxConst 0)))
+      dyMat =
+        forIx @(IxProd (IxDyn "N") (IxDyn "N")) $ \(IxPair i j) ->
+          minImageE boxL ((pos ! IxPair i (IxConst 1)) - (pos ! IxPair j (IxConst 1)))
+      activeMat =
+        forIx @(IxProd (IxDyn "N") (IxDyn "N")) $ \ij@(IxPair (IxOrd i) (IxOrd j)) ->
+          let dx = dxMat ! ij
+              dy = dyMat ! ij
+           in select (i ./= j .&& (dx * dx + dy * dy) .< rc2) (1.0 :: Expr Double) 0.0
+      r2SafeMat =
+        forIx @(IxProd (IxDyn "N") (IxDyn "N")) $ \ij ->
+          let dx = dxMat ! ij
+              dy = dyMat ! ij
+           in select ((activeMat ! ij) .> 0.5) (maxE 1.0e-12 (dx * dx + dy * dy)) rc2
+      onesMat = forIx @(IxProd (IxDyn "N") (IxDyn "N")) (\_ -> (1.0 :: Expr Double))
+      vRadBatch ::
+        Tab (IxProd (IxDyn "N") (IxDyn "N")) (Expr Double) ->
+        Tab (IxProd (IxDyn "N") (IxDyn "N")) (Expr Double)
+      vRadBatch r2T =
+        forIx @(IxProd (IxDyn "N") (IxDyn "N")) $ \ij ->
+          let r2s = r2T ! ij
+              u2 = sig2 / r2s
+              u6 = u2 * u2 * u2
+              r = sqrt r2s
+           in 4.0 * eps * (u6 * u6 - u6) - vAtRc - (r - rc) * dvDrAtRc
+      (vMatRaw, dvDr2Raw) = jvp vRadBatch r2SafeMat onesMat
+      uTotal =
+        0.5
+          * sumIx @(IxProd (IxDyn "N") (IxDyn "N"))
+            (\ij -> select ((activeMat ! ij) .> 0.5) (vMatRaw ! ij) 0.0)
+      onesN = forIx @(IxDyn "N") (\_ -> (1.0 :: Expr Double))
+      fPair =
+        forIx @(IxProd Pos2D (IxDyn "N")) $ \(IxPair (IxPair i (IxOrd d)) j) ->
+          let ij = IxPair i j
+              act = (activeMat ! ij) .> 0.5
+              dr = select (d .== 0) (dxMat ! ij) (dyMat ! ij)
+           in select act (negate (2.0 * (dvDr2Raw ! ij) * dr)) 0.0
+      forces = matvec fPair onesN
+   in (uTotal, forces)
+
+-- | Initial potential energy and AD forces in a single deterministic parallel pass.
 initForceTensor ::
   Expr Double ->
   Expr Double ->
@@ -241,11 +300,11 @@ initForceTensor ::
   Tab Pos2D (Expr Double) ->
   Tab InitForceOut (Expr Double)
 initForceTensor boxL rc eps sigma pos =
-  let (u0, g0) = valueAndGrad (ljPotential boxL rc eps sigma) pos
-      a0 = fmap negate g0
-   in forIx (\ix -> ixCase ix (a0 !) (const u0))
+  let (u0, a0) = ljEnergyAndForces boxL rc eps sigma pos
+      u0Tab = letTab (forIx @IxUnit (\_ -> u0))
+   in concatTab a0 u0Tab
 
--- | Single symplectic Velocity-Verlet step using 'valueAndGrad' for forces.
+-- | Single symplectic Velocity-Verlet step using atomic-free pairwise AD forces.
 verletStepTensor ::
   Expr Double ->
   Expr Double ->
@@ -258,18 +317,15 @@ verletStepTensor ::
   Tab StepOut (Expr Double)
 verletStepTensor boxL rc eps sigma dt rCur vCur aCur =
   let rNext = forIx @Pos2D (\ix -> wrapBoxE boxL ((rCur ! ix) + dt * (vCur ! ix) + 0.5 * dt * dt * (aCur ! ix)))
-      (uNext, gNext) = valueAndGrad (ljPotential boxL rc eps sigma) rNext
-      aNext = forIx @Pos2D (\ix -> negate (gNext ! ix))
+      (uNext, aNext) = ljEnergyAndForces boxL rc eps sigma rNext
       vNext = forIx @Pos2D (\ix -> (vCur ! ix) + 0.5 * dt * ((aCur ! ix) + (aNext ! ix)))
       keNext = 0.5 * quadrance vNext
       pxNext = sumIx @(IxDyn "N") (\i -> vNext ! IxPair i (IxConst 0))
       pyNext = sumIx @(IxDyn "N") (\i -> vNext ! IxPair i (IxConst 1))
-      diags = tabFromList @(IxFin 4) [uNext, keNext, pxNext, pyNext]
-   in forIx @StepOut $ \ix ->
-        ixCase
-          ix
-          (\(IxPair ch p) -> tabFromList @(IxFin 3) [rNext ! p, vNext ! p, aNext ! p] ! ch)
-          (diags !)
+      stateTab = forIx @MDState $ \(IxPair ch p) ->
+        tabFromList @(IxFin 3) [rNext ! p, vNext ! p, aNext ! p] ! ch
+      diags = letTab (tabFromList @(IxFin 4) [uNext, keNext, pxNext, pyNext])
+   in concatTab stateTab diags
 
 --------------------------------------------------------------------------------
 -- Host Runner & Output
@@ -293,11 +349,7 @@ runMD opts cfg = do
 
   r0 <- runTensorWith opts bCfg dEnv initPositionsTensor seed boxL colsI
   v0 <- runTensorWith opts bCfg dEnv initVelocitiesTensor seed (mdInitTemp cfg) (1.0 / fromIntegral n)
-  let serialCfg = (mkCompileConfig opts) {ccUseParallel = False}
-  initF <- case optBackend opts of
-    BackendC -> runTensorC bCfg serialCfg dEnv initForceTensor boxL rc eps sigma r0
-    BackendIO -> runTensorIO serialCfg dEnv initForceTensor boxL rc eps sigma r0
-    BackendCUDA -> runTensorWith opts bCfg dEnv initForceTensor boxL rc eps sigma r0
+  initF <- runTensorWith opts bCfg dEnv initForceTensor boxL rc eps sigma r0
 
   let a0 = VS.slice 0 nCoord initF
       u0 = initF VS.! nCoord

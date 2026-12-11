@@ -18,6 +18,7 @@ module Janus.Examples.Pi
     mcMeanAndStd,
     piAreaStats,
     piAvgValStats,
+    piBothStats,
     estimatePi,
     runWith,
     run,
@@ -39,7 +40,7 @@ import Janus.Examples.Common.Tensor (maxE)
 import Janus.Tensor
   ( Expr,
     IxDyn,
-    IxExpr,
+    IxExpr (IxConst),
     IxSet,
     VectorTab,
     bindDim,
@@ -103,19 +104,26 @@ mcMeanAndStd sampleAt nF =
    in tabFromList [mean, std]
 
 -- | Monte Carlo dartboard (area) estimator: @4.0 * [x^2 + y^2 < 1.0]@.
+-- Since @x in {0, 4} => x^2 = 4 * x@, skips the redundant second @N@-element
+-- squared-sum reduction while staying bit-exact.
 piAreaStats :: Expr Word64 -> Expr Double -> VectorTab 2 (Expr Double)
 piAreaStats seed nF =
   let kArea = randSplitKey seed (lit 1)
       kX = randSplitKey kArea (lit 0)
       kY = randSplitKey kArea (lit 1)
-   in mcMeanAndStd @(IxDyn "N")
-        ( \i ->
-            let ctr = castT (ixOrd i) :: Expr Word64
-                x = randUniform01 kX ctr
-                y = randUniform01 kY ctr
-             in select ((x * x + y * y) .< 1.0) 4.0 0.0
-        )
-        nF
+      xs =
+        forIx @(IxDyn "N") $ \i ->
+          let ctr = castT (ixOrd i) :: Expr Word64
+              x = randUniform01 kX ctr
+              y = randUniform01 kY ctr
+           in select ((x * x + y * y) .< 1.0) 4.0 0.0
+      totalSum = sumIx @(IxDyn "N") (xs !)
+      totalSqSum = 4.0 * totalSum
+      mean = totalSum / nF
+      denom = select (nF .> 1.0) (nF - 1.0) 1.0
+      var = maxE 0.0 ((totalSqSum - nF * mean * mean) / denom)
+      std = select (nF .> 1.0) (sqrt var) 0.0
+   in tabFromList [mean, std]
 
 -- | Monte Carlo average-value (integration) estimator: @4.0 * sqrt(1.0 - x^2)@.
 piAvgValStats :: Expr Word64 -> Expr Double -> VectorTab 2 (Expr Double)
@@ -128,7 +136,15 @@ piAvgValStats seed nF =
         )
         nF
 
--- | Run both Pi estimators on the backend selected by 'CommonOpts'.
+-- | Fused single-launch kernel evaluating both Area and AvgVal Monte Carlo
+-- estimators into @[areaMean, areaStd, avgMean, avgStd]@.
+piBothStats :: Expr Word64 -> Expr Double -> VectorTab 4 (Expr Double)
+piBothStats seed nF =
+  let area = piAreaStats seed nF
+      avg = piAvgValStats seed nF
+   in tabFromList [area ! IxConst 0, area ! IxConst 1, avg ! IxConst 0, avg ! IxConst 1]
+
+-- | Run both Pi estimators in a single kernel launch on the backend selected by 'CommonOpts'.
 estimatePi :: CommonOpts -> PiConfig -> IO (PiEstimate, PiEstimate)
 estimatePi opts cfg = do
   validateConfig cfg
@@ -137,10 +153,11 @@ estimatePi opts cfg = do
       n = pcSamples cfg
       nF = fromIntegral n
       dEnv = bindDim "N" n emptyDimEnv
-  areaVec <- runTensorWith opts bCfg dEnv piAreaStats seed nF
-  avgVec <- runTensorWith opts bCfg dEnv piAvgValStats seed nF
-  let toEstimate v = PiEstimate {peMean = v VS.! 0, peStd = v VS.! 1}
-  pure (toEstimate areaVec, toEstimate avgVec)
+  both <- runTensorWith opts bCfg dEnv piBothStats seed nF
+  pure
+    ( PiEstimate {peMean = both VS.! 0, peStd = both VS.! 1},
+      PiEstimate {peMean = both VS.! 2, peStd = both VS.! 3}
+    )
 
 -- | Run the Pi example and write @pi_estimates.csv@.
 runWith :: CommonOpts -> PiConfig -> IO ()

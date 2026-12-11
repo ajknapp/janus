@@ -69,8 +69,8 @@ mandelbrotTensor ::
   Expr Double ->
   TensorTab '[Dyn "H", Dyn "W"] (Expr Double)
 mandelbrotTensor hF wF maxIterF = forIx $ \(IxPair (IxOrd r) (IxOrd c)) ->
-  let cr = -2.0 + castT c * (3.0 / wF)
-      ci = -1.0 + castT r * (2.0 / hF)
+  let cr = (3.0 * castT c - 2.0 * wF) / wF
+      ci = (2.0 * castT r - hF) / hF
       step (zr, zi, cnt) =
         let zr' = zr * zr - zi * zi + cr
             zi' = 2.0 * zr * zi + ci

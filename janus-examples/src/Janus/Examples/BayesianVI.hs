@@ -68,17 +68,26 @@ import Janus.Tensor
     VectorTab,
     castT,
     concatTab,
+    contract,
     digammaT,
     emptyDimEnv,
     forIx,
+    ind,
+    ixOrd,
     lgammaT,
     lit,
+    matmul,
     norm,
+    reshapeTab,
     select,
+    sliceTab,
     sumIx,
+    sumOver,
     tabFromList,
+    transposeTab,
     trigammaT,
     (!),
+    (.*),
     (.<),
     (.==),
     (.>),
@@ -139,14 +148,19 @@ data VIResult = VIResult
   deriving (Eq, Show)
 
 -- | Antithetic @64 x 4@ standard normal draws generated inside @Janus.Tensor@
--- (32 draws + their 32 negations for low-variance reparameterized ELBO!).
+-- (generates 32 draws once and mirrors their 32 negations without duplicate PRNG work).
 sampleEpsKernel :: Expr Word64 -> MatrixTab NSamples NDim (Expr Double)
 sampleEpsKernel seed =
   let key = randSplitKey seed (lit 91)
-   in forIx @(IxProd SampIx DimIx) $ \(IxPair (IxOrd s) (IxOrd j)) ->
-        let half = select (s .< 32) s (s - 32)
-            z = randNormal01 key (castT (4 * half + j))
-         in select (s .< 32) z (negate z)
+      halfEps :: MatrixTab 32 NDim (Expr Double)
+      halfEps =
+        forIx @(IxProd (IxFin 32) DimIx) $ \(IxPair (IxOrd h) (IxOrd j)) ->
+          randNormal01 key (castT (4 * h + j))
+   in forIx @(IxProd SampIx DimIx) $ \(IxPair (IxOrd s) j) ->
+        let isFirst = s .< 32
+            hIx = IxOrd (select isFirst s (s - 32))
+            z = halfEps ! IxPair hIx j
+         in select isFirst z (negate z)
 
 -- | Unpack lower-triangular Cholesky factor @L@ (4x4) from @phi[4..13]@.
 unpackCholL :: VectorTab NPhi (Expr Double) -> MatrixTab NDim NDim (Expr Double)
@@ -167,37 +181,91 @@ unpackCholL phi =
           0.0
       )
 
--- | Negative Evidence Lower Bound @-ELBO(phi) = -E_q[log p(y, z)] - H[q(z)]@.
+-- | Negative Evidence Lower Bound @-ELBO(phi) = -E_q[log p(y, z)] - H[q(z)]@,
+-- vectorized via BLIS 'matmul' and a 256-element parallel 'forIx' over
+-- @(NSamples, NDim) = 64 x 4 = 256 == ccParallelThreshold@.
 negELBO :: Tab VICtx (Expr Double) -> VectorTab NPhi (Expr Double) -> Expr Double
 negELBO ctx phi =
   let lMat = unpackCholL phi
       a0 = ctx ! IxConst 264
       b0 = ctx ! IxConst 265
+      epsMat = reshapeTab @(IxProd SampIx DimIx) (sliceTab @(IxFin 256) 0 ctx)
       -- Exact entropy of Gaussian N(mu, L L^T): 0.5 * D * (1 + log(2 pi)) + sum_j log L_jj
       entropy =
         lit (0.5 * 4.0 * (1.0 + log (2.0 * pi)))
           + sumIx @DimIx (\(IxOrd jOrd) -> phi ! IxOrd (4 + jOrd))
-      -- Expected log joint over S = 64 antithetic reparameterized draws
-      avgLogJoint =
-        sumIx @SampIx
-          ( \(IxOrd sOrd) ->
-              let epsS = forIx @DimIx (\(IxOrd j) -> ctx ! IxOrd (4 * sOrd + j))
-                  zS =
-                    forIx @DimIx $ \j@(IxOrd jOrd) ->
-                      (phi ! IxOrd jOrd) + sumIx @DimIx (\k -> (lMat ! IxPair j k) * (epsS ! k))
-               in sumIx @DimIx $ \j@(IxOrd jOrd) ->
-                    let zj = zS ! j
-                        lamJ = exp zj
-                        yj = ctx ! IxOrd (256 + jOrd)
-                        nj = ctx ! IxOrd (260 + jOrd)
-                        -- Gamma(a0, b0) log-prior on lam = exp(z) + Jacobian log|d lam/dz| = z
-                        logPrior = a0 * log b0 - lgammaT a0 + a0 * zj - b0 * lamJ
-                        -- Poisson(nj * lam) log-likelihood
-                        logLik = yj * (log nj + zj) - nj * lamJ - lgammaT (yj + 1.0)
-                     in logPrior + logLik
-          )
-          / 64.0
+      -- Batched reparameterization Z = mu + eps * L^T via BLIS GEMM [64, 4] x [4, 4]
+      lEps = matmul epsMat (transposeTab lMat)
+      logJointMat =
+        forIx @(IxProd SampIx DimIx) $ \sj@(IxPair _ (IxOrd jOrd)) ->
+          let zj = (phi ! IxOrd jOrd) + (lEps ! sj)
+              lamJ = exp zj
+              yj = ctx ! IxOrd (256 + jOrd)
+              nj = ctx ! IxOrd (260 + jOrd)
+              logPrior = a0 * log b0 - lgammaT a0 + a0 * zj - b0 * lamJ
+              logLik = yj * (log nj + zj) - nj * lamJ - lgammaT (yj + 1.0)
+           in logPrior + logLik
+      avgLogJoint = sumIx @(IxProd SampIx DimIx) (logJointMat !) / 64.0
    in negate (avgLogJoint + entropy)
+
+-- | Batched central finite-difference gradient of 'negELBO' evaluating all
+-- @14 x 2 = 28@ perturbations concurrently in ONE parallel kernel
+-- (@28 x 64 x 4 = 7,168@ elements, replacing 28 sequential host calls!).
+negELBOFDBatch ::
+  Expr Double ->
+  Tab VICtx (Expr Double) ->
+  VectorTab NPhi (Expr Double) ->
+  VectorTab NPhi (Expr Double)
+negELBOFDBatch eps ctx phi0 =
+  let a0 = ctx ! IxConst 264
+      b0 = ctx ! IxConst 265
+      epsMat = reshapeTab @(IxProd SampIx DimIx) (sliceTab @(IxFin 256) 0 ctx)
+      phiBatch :: MatrixTab 28 NPhi (Expr Double)
+      phiBatch =
+        forIx @(IxProd (IxFin 28) PhiIx) $ \(IxPair (IxOrd p) j) ->
+          let k = select (p .< 14) p (p - 14)
+              delta = select (p .< 14) eps (negate eps)
+           in (phi0 ! j) + select (ixOrd j .== k) delta 0.0
+      lBatch :: Tab (IxProd (IxFin 28) (IxProd DimIx DimIx)) (Expr Double)
+      lBatch =
+        forIx @(IxProd (IxFin 28) (IxProd DimIx DimIx)) $ \(IxPair p (IxPair (IxOrd r) (IxOrd c))) ->
+          select
+            (r .== c)
+            (exp (phiBatch ! IxPair p (IxOrd (4 + r))))
+            ( select
+                (r .> c)
+                ( let offIdx =
+                        select
+                          (r .== 1)
+                          8
+                          (select (r .== 2) (select (c .== 0) 9 10) (select (c .== 0) 11 (select (c .== 1) 12 13)))
+                   in phiBatch ! IxPair p (IxOrd offIdx)
+                )
+                0.0
+            )
+      -- Batched [28, 64, 4] reparameterized shift: lEps[p, s, j] = sum_k epsMat[s, k] * lBatch[p, j, k]
+      lEpsBatch :: Tab (IxProd (IxFin 28) (IxProd SampIx DimIx)) (Expr Double)
+      lEpsBatch =
+        contract $ \p s j ->
+          sumOver $ \k -> ind epsMat s k .* ind lBatch p j k
+      ljBatch =
+        forIx @(IxProd (IxFin 28) (IxProd SampIx DimIx)) $ \(IxPair p sj@(IxPair _ (IxOrd jOrd))) ->
+          let zj = (phiBatch ! IxPair p (IxOrd jOrd)) + (lEpsBatch ! IxPair p sj)
+              lamJ = exp zj
+              yj = ctx ! IxOrd (256 + jOrd)
+              nj = ctx ! IxOrd (260 + jOrd)
+              logPrior = a0 * log b0 - lgammaT a0 + a0 * zj - b0 * lamJ
+              logLik = yj * (log nj + zj) - nj * lamJ - lgammaT (yj + 1.0)
+           in logPrior + logLik
+      nElboBatch =
+        forIx @(IxFin 28) $ \p ->
+          let ent =
+                lit (0.5 * 4.0 * (1.0 + log (2.0 * pi)))
+                  + sumIx @DimIx (\(IxOrd jOrd) -> phiBatch ! IxPair p (IxOrd (4 + jOrd)))
+              avgLJ = sumIx @(IxProd SampIx DimIx) (\sj -> ljBatch ! IxPair p sj) / 64.0
+           in negate (avgLJ + ent)
+   in forIx @PhiIx $ \(IxOrd k) ->
+        ((nElboBatch ! IxOrd k) - (nElboBatch ! IxOrd (k + 14))) / (2.0 * eps)
 
 -- | Exact analytical conjugate posterior moments of @z_j = log lambda_j@
 -- via 'digammaT' and 'trigammaT': returns @[2, 4]@ = @[exactMeans, exactStds]@.
@@ -254,20 +322,12 @@ runBayesianVI opts cfg = do
   let ctxVec = epsMat VS.++ ys VS.++ ns VS.++ VS.fromList [a0, b0]
       phi0 = VS.fromList ([0.0, 0.0, 0.0, 0.0, -0.5, -0.5, -0.5, -0.5] ++ replicate 6 0.0)
 
-  -- 1. Verify AD gradient of negELBO (through lgammaT & Cholesky reparam) vs central FD
+  -- 1. Verify AD gradient of negELBO (through lgammaT & Cholesky reparam) vs batched central FD (1 launch)
   adGrad <- runTensorWith opts bCfg emptyDimEnv (\c p -> grad (negELBO c) p) ctxVec phi0
   let evalNegELBO p = fmap (VS.! 0) (runTensorWith opts bCfg emptyDimEnv (\c ph -> forIx @IxUnit (\_ -> negELBO c ph)) ctxVec p)
       eps = 1.0e-6
-  fdVals <-
-    mapM
-      ( \k -> do
-          fp <- evalNegELBO (phi0 VS.// [(k, phi0 VS.! k + eps)])
-          fm <- evalNegELBO (phi0 VS.// [(k, phi0 VS.! k - eps)])
-          pure ((fp - fm) / (2.0 * eps))
-      )
-      [0 .. 13]
-  let fdGrad = VS.fromList fdVals
-      adErr = VS.maximum (VS.zipWith (\a b -> abs (a - b) / max 1.0 (abs b)) adGrad fdGrad)
+  fdGrad <- runTensorWith opts bCfg emptyDimEnv (negELBOFDBatch (lit eps)) ctxVec phi0
+  let adErr = VS.maximum (VS.zipWith (\a b -> abs (a - b) / max 1.0 (abs b)) adGrad fdGrad)
 
   -- 2. Run compiled Adam to maximize ELBO
   let st0 = phi0 VS.++ VS.replicate (2 * 14) 0.0

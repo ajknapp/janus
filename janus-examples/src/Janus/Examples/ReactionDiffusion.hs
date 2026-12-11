@@ -38,8 +38,10 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
+    runTensorWith,
   )
 import Janus.Examples.Common.Image (writePNGViridis)
+import Janus.Examples.Common.PRNG (randSplitKey, randUniform01)
 import Janus.Examples.Common.Plot (writeCSV)
 import Janus.Examples.Common.Tensor (clampE, runIterate)
 import Janus.Tensor
@@ -49,21 +51,21 @@ import Janus.Tensor
     IxProd,
     IxSum,
     Tab,
+    castT,
     concatTab,
     emptyDimEnv,
     forIx,
     lit,
-    maxIx,
-    minIx,
     remT,
     select,
     sumIx,
     tabFromList,
     (!),
+    (.<=),
     (.==),
+    (.||),
   )
 import System.FilePath ((</>))
-import System.Random.SplitMix (mkSMGen, nextDouble)
 import Text.Printf (printf)
 
 type GridN = 64
@@ -73,8 +75,8 @@ type GridIx = IxProd (IxFin GridN) (IxFin GridN)
 -- State: [2, 64, 64] = (U field, V field)
 type RDState = IxProd (IxFin 2) GridIx
 
--- Per-step diagnostics: [mean_u, mean_v, var_v, min_v, max_v]
-type RDDiag = IxFin 5
+-- Per-step diagnostics: [mean_u, mean_v, var_v]
+type RDDiag = IxFin 3
 
 data RDConfig = RDConfig
   { rdDu :: !Double,
@@ -136,18 +138,15 @@ grayScottStep du dv fRate kRate dt _ st =
       vField = forIx @GridIx (\ij -> st ! IxPair (IxConst 1) ij)
       lapU = laplacian9Periodic uField
       lapV = laplacian9Periodic vField
+      uvv = forIx @GridIx (\ij -> let u = uField ! ij; v = vField ! ij in u * v * v)
       nextU =
         forIx @GridIx $ \ij ->
           let u = uField ! ij
-              v = vField ! ij
-              uvv = u * v * v
-           in clampE 0.0 1.0 (u + dt * (du * (lapU ! ij) - uvv + fRate * (1.0 - u)))
+           in clampE 0.0 1.0 (u + dt * (du * (lapU ! ij) - (uvv ! ij) + fRate * (1.0 - u)))
       nextV =
         forIx @GridIx $ \ij ->
-          let u = uField ! ij
-              v = vField ! ij
-              uvv = u * v * v
-           in clampE 0.0 1.0 (v + dt * (dv * (lapV ! ij) + uvv - (fRate + kRate) * v))
+          let v = vField ! ij
+           in clampE 0.0 1.0 (v + dt * (dv * (lapV ! ij) + (uvv ! ij) - (fRate + kRate) * v))
       nextSt =
         forIx @RDState $ \(IxPair (IxOrd ch) ij) ->
           select (ch .== 0) (nextU ! ij) (nextV ! ij)
@@ -155,40 +154,30 @@ grayScottStep du dv fRate kRate dt _ st =
       meanU = sumIx @GridIx (nextU !) / nCells
       meanV = sumIx @GridIx (nextV !) / nCells
       varV = sumIx @GridIx (\ij -> let d = (nextV ! ij) - meanV in d * d) / nCells
-      minV = minIx @GridIx (nextV !)
-      maxV = maxIx @GridIx (nextV !)
-      diag = tabFromList @RDDiag [meanU, meanV, varV, minV, maxV]
+      diag = tabFromList @RDDiag [meanU, meanV, varV]
    in concatTab nextSt diag
 
--- | Seeded central + satellite chemical perturbation on @[64, 64]@.
-initGrayScott :: Word64 -> VS.Vector Double
-initGrayScott seed =
-  let n = 64 :: Int
-      g0 = mkSMGen seed
-      sampleN 0 _ acc = reverse acc
-      sampleN k g acc =
-        let (u, g') = nextDouble g
-         in sampleN (k - 1) g' (u : acc)
-      noise = sampleN (n * n) g0 []
-      mkPair r c =
-        let idx = r * n + c
+-- | Parallel in-kernel seeded central + satellite chemical perturbation on @[2, 64, 64]@.
+initGrayScottKernel :: Expr Word64 -> Tab RDState (Expr Double)
+initGrayScottKernel seed =
+  let key = randSplitKey seed (lit 51)
+   in forIx @RDState $ \(IxPair (IxOrd ch) (IxPair (IxOrd r) (IxOrd c))) ->
+        let idx = r * 64 + c
             d1 = (r - 32) * (r - 32) + (c - 32) * (c - 32)
             d2 = (r - 18) * (r - 18) + (c - 22) * (c - 22)
             d3 = (r - 46) * (r - 46) + (c - 44) * (c - 44)
-            inSeed = d1 <= 25 || d2 <= 16 || d3 <= 16
-            eta = 0.04 * (noise !! idx)
-         in if inSeed
-              then (0.50 + eta, 0.25 + eta)
-              else (1.0, 0.0)
-      pairs = [mkPair r c | r <- [0 .. n - 1], c <- [0 .. n - 1]]
-   in VS.fromList (map fst pairs ++ map snd pairs)
+            inSeed = (d1 .<= 25) .|| (d2 .<= 16) .|| (d3 .<= 16)
+            eta = 0.04 * randUniform01 key (castT idx)
+            uVal = select inSeed (0.50 + eta) 1.0
+            vVal = select inSeed (0.25 + eta) 0.0
+         in select (ch .== 0) uVal vVal
 
 runReactionDiffusion :: CommonOpts -> RDConfig -> IO RDResult
 runReactionDiffusion opts cfg = do
   bCfg <- mkCBuildConfig opts
   let seed = fromMaybe 42 (optSeed opts)
-      st0 = initGrayScott seed
-      v0 = VS.slice (64 * 64) (64 * 64) st0
+  st0 <- runTensorWith opts bCfg emptyDimEnv initGrayScottKernel seed
+  let v0 = VS.slice (64 * 64) (64 * 64) st0
       meanV0 = VS.sum v0 / 4096.0
       varV0 = VS.sum (VS.map (\x -> (x - meanV0) * (x - meanV0)) v0) / 4096.0
 
@@ -206,7 +195,7 @@ runReactionDiffusion opts cfg = do
       minC = min (VS.minimum finalU) (VS.minimum finalV)
       maxC = max (VS.maximum finalU) (VS.maximum finalV)
       stats =
-        [ let base = s * 5
+        [ let base = s * 3
            in (s + 1, diags VS.! base, diags VS.! (base + 1), diags VS.! (base + 2))
           | s <- [0 .. rdSteps cfg - 1]
         ]

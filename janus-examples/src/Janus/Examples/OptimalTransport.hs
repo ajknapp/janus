@@ -65,15 +65,18 @@ import Janus.Tensor
     concatTab,
     emptyDimEnv,
     forIx,
+    ixOrd,
     lit,
     logSumExpIx,
+    quotT,
+    remT,
     select,
     sumIx,
     tabFromList,
     (!),
     (.==),
   )
-import Janus.Tensor.AD (grad, valueAndGrad)
+import Janus.Tensor.AD (valueAndGrad)
 import System.FilePath ((</>))
 import System.Random.SplitMix (mkSMGen, nextDouble)
 import Text.Printf (printf)
@@ -224,17 +227,53 @@ sinkhornDivergence eps xs ys =
 
 type CloudIx = IxProd PtIx (IxFin 2)
 
+-- Context for gradient flow: target cloud [24, 2] + precomputed scalar OT_eps(tgt, tgt)
+type FlowCtx = IxSum CloudIx (IxFin 1)
+
+-- | Sinkhorn divergence with precomputed constant @otYY = OT_eps(Y, Y)@,
+-- avoiding redundant target self-transport solves on every gradient-flow step.
+sinkhornDivWithYY ::
+  Expr Double ->
+  Expr Double ->
+  MatrixTab NPoints 2 (Expr Double) ->
+  MatrixTab NPoints 2 (Expr Double) ->
+  Expr Double
+sinkhornDivWithYY eps otYY xs ys =
+  entropicOT8 eps xs ys - 0.5 * entropicOT8 eps xs xs - 0.5 * otYY
+
 flowStepKernel ::
   Expr Double ->
   Expr Double ->
   Expr Int64 ->
-  MatrixTab NPoints 2 (Expr Double) ->
+  Tab FlowCtx (Expr Double) ->
   MatrixTab NPoints 2 (Expr Double) ->
   Tab (IxSum CloudIx SinkDiag) (Expr Double)
-flowStepKernel eps stepSz _ tgt curX =
-  let (divVal, g) = valueAndGrad (\x' -> sinkhornDivergence eps x' tgt) curX
+flowStepKernel eps stepSz _ ctx curX =
+  let tgt = forIx @CloudIx (\ij -> ctx ! IxOrd (ixOrd ij))
+      otYY = ctx ! IxOrd 48
+      (divVal, g) = valueAndGrad (\x' -> sinkhornDivWithYY eps otYY x' tgt) curX
       nextX = forIx @CloudIx (\ij -> (curX ! ij) - stepSz * (g ! ij))
    in concatTab nextX (tabFromList @SinkDiag [divVal])
+
+-- | Single-loop compiled FD perturbation step over 6 perturbations
+-- (@k in {0, 11, 47}, +/- fdEps@) reusing precomputed @otYY@.
+otFDStepKernel ::
+  Expr Double ->
+  Expr Double ->
+  Expr Int64 ->
+  Tab FlowCtx (Expr Double) ->
+  MatrixTab NPoints 2 (Expr Double) ->
+  Tab (IxSum CloudIx SinkDiag) (Expr Double)
+otFDStepKernel eps fdEps t ctx src0 =
+  let tgt = forIx @CloudIx (\ij -> ctx ! IxOrd (ixOrd ij))
+      otYY = ctx ! IxOrd 48
+      coords = tabFromList @(IxFin 3) [0, 11, 47 :: Expr Int64]
+      kIdx = quotT t 2
+      targetFlat = coords ! IxOrd kIdx
+      delta = select (remT t 2 .== 0) fdEps (negate fdEps)
+      xPert = forIx @CloudIx (\ij -> (src0 ! ij) + select (ixOrd ij .== targetFlat) delta 0.0)
+      dVal = sinkhornDivWithYY eps otYY xPert tgt
+   in concatTab src0 (tabFromList @SinkDiag [dVal])
 
 runOptimalTransport :: CommonOpts -> OTConfig -> IO OTResult
 runOptimalTransport opts cfg = do
@@ -268,41 +307,52 @@ runOptimalTransport opts cfg = do
             | j <- [0 .. 23]
           ]
 
-  -- 2. Verify self-divergence S_eps(mu, mu) == 0 and AD gradient of S_eps(X, Y) vs FD
-  let evalDiv xVec yVec =
-        fmap (VS.! 0) (runTensorWith opts bCfg emptyDimEnv (\x y -> forIx @IxUnit (\_ -> sinkhornDivergence (lit epsVal) x y)) xVec yVec)
-      evalDivGrad xVec =
-        runTensorWith opts bCfg emptyDimEnv (\x y -> grad (\x' -> sinkhornDivergence (lit epsVal) x' y) x) xVec tgt
+  -- 2. Precompute constant OT_eps(tgt, tgt) once; compute selfDiv, div0 & g0 via fused valueAndGrad!
+  otYY <- fmap (VS.! 0) (runTensorWith opts bCfg emptyDimEnv (\y -> forIx @IxUnit (\_ -> entropicOT8 (lit epsVal) y y)) tgt)
+  let flowCtx = tgt VS.++ VS.singleton otYY
+  selfDiv <- fmap (VS.! 0) (runTensorWith opts bCfg emptyDimEnv (\x -> forIx @IxUnit (\_ -> sinkhornDivergence (lit epsVal) x x)) src0)
+  vg0 <-
+    runTensorWith
+      opts
+      bCfg
+      emptyDimEnv
+      (\x y -> let (dv, gv) = valueAndGrad (\x' -> sinkhornDivWithYY (lit epsVal) (lit otYY) x' y) x in concatTab (forIx @IxUnit (const dv)) gv)
+      src0
+      tgt
+  let div0 = vg0 VS.! 0
+      g0 = VS.slice 1 48 vg0
+      fdEps = 1.0e-6
+      fdCoords = [0, 11, 47 :: Int]
+  (_, fdDivs) <-
+    runIterateWithCtx @FlowCtx @CloudIx @SinkDiag
+      opts
+      bCfg
+      emptyDimEnv
+      6
+      (otFDStepKernel (lit epsVal) (lit fdEps))
+      flowCtx
+      src0
+  let adErr =
+        maximum
+          [ let fp = fdDivs VS.! (2 * idx)
+                fm = fdDivs VS.! (2 * idx + 1)
+                fd = (fp - fm) / (2.0 * fdEps)
+                ad = g0 VS.! k
+             in abs (ad - fd) / max 1.0 (abs fd)
+            | (idx, k) <- zip [0 :: Int ..] fdCoords
+          ]
 
-  selfDiv <- evalDiv src0 src0
-  div0 <- evalDiv src0 tgt
-  g0 <- evalDivGrad src0
-
-  let fdEps = 1.0e-6
-  -- Check FD across 3 representative coordinates of the 48-element point cloud
-  fdChecks <-
-    mapM
-      ( \k -> do
-          fp <- evalDiv (src0 VS.// [(k, src0 VS.! k + fdEps)]) tgt
-          fm <- evalDiv (src0 VS.// [(k, src0 VS.! k - fdEps)]) tgt
-          let fd = (fp - fm) / (2.0 * fdEps)
-              ad = g0 VS.! k
-          pure (abs (ad - fd) / max 1.0 (abs fd))
-      )
-      [0, 11, 47]
-  let adErr = maximum fdChecks
-
-  -- 3. Compiled Sinkhorn divergence Wasserstein gradient flow via runIterateWithCtx
+  -- 3. Compiled Sinkhorn divergence Wasserstein gradient flow reusing precomputed OT_eps(tgt, tgt)!
   (srcFinal, flowDiags) <-
-    runIterateWithCtx @CloudIx @CloudIx @SinkDiag
+    runIterateWithCtx @FlowCtx @CloudIx @SinkDiag
       opts
       bCfg
       emptyDimEnv
       (otFlowSteps cfg)
       (flowStepKernel (lit epsVal) (lit (otFlowStepSize cfg)))
-      tgt
+      flowCtx
       src0
-  divFinal <- evalDiv srcFinal tgt
+  divFinal <- fmap (VS.! 0) (runTensorWith opts bCfg emptyDimEnv (\x y -> forIx @IxUnit (\_ -> sinkhornDivWithYY (lit epsVal) (lit otYY) x y)) srcFinal tgt)
   let trace =
         [(s, flowDiags VS.! s) | s <- [0 .. otFlowSteps cfg - 1]]
           ++ [(otFlowSteps cfg, divFinal)]

@@ -82,23 +82,29 @@ import Janus.Tensor
     forIx,
     ixOrd,
     lit,
+    matmul,
     matvec,
     norm,
+    reshapeTab,
     select,
+    sliceTab,
     sumIx,
     tabFromList,
     transposeTab,
+    vecmat,
     (!),
     (.<),
     (.==),
     (.>),
   )
 import Janus.Tensor.AD
-  ( StationaryDOFSpec (..),
+  ( BatchLinSolver (..),
+    ImplicitSpec (..),
+    StationaryDOFSpec (..),
     grad,
     hessian,
     hvp,
-    implicitDiff1,
+    implicitDiff,
     laplacian,
     stationaryValue1Scalar,
     valueAndGrad,
@@ -159,24 +165,22 @@ data BilevelResult = BilevelResult
 generateBilevelData :: Word64 -> Double -> (VS.Vector Double, VS.Vector Double, VS.Vector Double, VS.Vector Double)
 generateBilevelData seed noiseStd =
   let g0 = mkSMGen seed
-      sampleN (0 :: Int) g acc = (reverse acc, g)
+      sampleN (0 :: Int) g acc = (VS.fromList (reverse acc), g)
       sampleN k g acc =
         let (u1Raw, g1) = nextDouble g
             (u2, g2) = nextDouble g1
             u1 = max 1.0e-12 u1Raw
             z = sqrt (-2.0 * log u1) * cos (2.0 * pi * u2)
          in sampleN (k - 1) g2 (z : acc)
-      (xTrL, gA) = sampleN (24 * 6) g0 []
-      (eTrL, gB) = sampleN 24 gA []
-      (xValL, gC) = sampleN (24 * 6) gB []
-      (eValL, _) = sampleN 24 gC []
-      wTrue = [1.6, -1.2, 0.9, 0.0, 0.0, 0.0 :: Double]
-      mkY xList eList n =
-        VS.fromList
-          [ sum [(xList !! (i * 6 + j)) * (wTrue !! j) | j <- [0 .. 5]] + noiseStd * (eList !! i)
-            | i <- [0 .. n - 1]
-          ]
-   in (VS.fromList xTrL, mkY xTrL eTrL 24, VS.fromList xValL, mkY xValL eValL 24)
+      (xTrV, gA) = sampleN (24 * 6) g0 []
+      (eTrV, gB) = sampleN 24 gA []
+      (xValV, gC) = sampleN (24 * 6) gB []
+      (eValV, _) = sampleN 24 gC []
+      wTrue = VS.fromList [1.6, -1.2, 0.9, 0.0, 0.0, 0.0 :: Double]
+      mkY xV eV n =
+        VS.generate n $ \i ->
+          sum [(xV VS.! (i * 6 + j)) * (wTrue VS.! j) | j <- [0 .. 5]] + noiseStd * (eV VS.! i)
+   in (xTrV, mkY xTrV eTrV 24, xValV, mkY xValV eValV 24)
 
 -- | Smooth strongly convex inner objective:
 -- @L(rho, w) = (1/24) sum_i log(cosh(r_i)) + 0.5 sum_j exp(rho_j) w_j^2@.
@@ -207,8 +211,9 @@ innerGradW ::
 innerGradW xTr yTr rho w =
   let predTr = matvec xTr w
       th = forIx @TrIx (\i -> tanh ((predTr ! i) - (yTr ! i)))
+      xtTh = vecmat th xTr
    in forIx @FeatIx $ \j ->
-        (sumIx @TrIx (\i -> (xTr ! IxPair i j) * (th ! i)) / 24.0) + exp (rho ! j) * (w ! j)
+        (xtTh ! j) / 24.0 + exp (rho ! j) * (w ! j)
 
 innerHessW ::
   MatrixTab NTrain NFeat (Expr Double) ->
@@ -219,25 +224,26 @@ innerHessW ::
 innerHessW xTr yTr rho w =
   let predTr = matvec xTr w
       sech2 = forIx @TrIx (\i -> let t = tanh ((predTr ! i) - (yTr ! i)) in 1.0 - t * t)
-   in forIx @(IxProd FeatIx FeatIx) $ \(IxPair a b) ->
-        let dataH = sumIx @TrIx (\i -> (sech2 ! i) * (xTr ! IxPair i a) * (xTr ! IxPair i b)) / 24.0
-         in dataH + select (ixOrd a .== ixOrd b) (exp (rho ! a)) 0.0
+      wxTr = forIx @(IxProd TrIx FeatIx) (\(IxPair i b) -> (sech2 ! i) * (xTr ! IxPair i b))
+      xtwx = matmul (transposeTab xTr) wxTr
+   in forIx @(IxProd FeatIx FeatIx) $ \ab@(IxPair a b) ->
+        (xtwx ! ab) / 24.0 + select (ixOrd a .== ixOrd b) (exp (rho ! a)) 0.0
 
 -- | Opaque Newton solver for @w*(rho) = argmin_w L(rho, w)@ initialized at the
 -- exact unweighted quadratic ridge warm-start followed by 5 'choleskySolve'
--- Newton steps (hidden from the AD tape by 'implicitDiff1' and 'stationaryValue1Scalar').
+-- Newton steps (hidden from the AD tape by 'implicitDiff' and 'stationaryValue1Scalar').
 innerNewtonSolve ::
   MatrixTab NTrain NFeat (Expr Double) ->
   VectorTab NTrain (Expr Double) ->
   VectorTab NFeat (Expr Double) ->
   VectorTab NFeat (Expr Double)
 innerNewtonSolve xTr yTr rho =
-  let -- Exact quadratic ridge warm-start: (X^T X / 24 + diag(exp rho)) w0 = X^T y / 24
+  let -- Exact quadratic ridge warm-start via BLIS matmul & vecmat
+      xtx = matmul (transposeTab xTr) xTr
       hRidge =
-        forIx @(IxProd FeatIx FeatIx) $ \(IxPair a b) ->
-          let xtx = sumIx @TrIx (\i -> (xTr ! IxPair i a) * (xTr ! IxPair i b)) / 24.0
-           in xtx + select (ixOrd a .== ixOrd b) (exp (rho ! a)) 0.0
-      rhs0 = forIx @FeatIx (\j -> sumIx @TrIx (\i -> (xTr ! IxPair i j) * (yTr ! i)) / 24.0)
+        forIx @(IxProd FeatIx FeatIx) $ \ab@(IxPair a b) ->
+          (xtx ! ab) / 24.0 + select (ixOrd a .== ixOrd b) (exp (rho ! a)) 0.0
+      rhs0 = fmap (/ 24.0) (vecmat yTr xTr)
       w0 = choleskySolve hRidge rhs0
       step wCur =
         let g = innerGradW xTr yTr rho wCur
@@ -246,19 +252,27 @@ innerNewtonSolve xTr yTr rho =
          in forIx @FeatIx (\j -> (wCur ! j) - (delta ! j))
    in iterate step w0 !! 5
 
--- | Implicitly differentiable inner solution @rho -> w*(rho)@ via 'implicitDiff1'.
+-- | Implicitly differentiable inner solution @rho -> w*(rho)@ via 'implicitDiff'
+-- with vectorized 'BatchLinSolver' ('choleskySolveMat').
 innerSolveImplicit ::
   MatrixTab NTrain NFeat (Expr Double) ->
   VectorTab NTrain (Expr Double) ->
   VectorTab NFeat (Expr Double) ->
   VectorTab NFeat (Expr Double)
-innerSolveImplicit xTr yTr =
-  implicitDiff1
-    "bilevel_logcosh_ridge_wstar"
-    (innerNewtonSolve xTr yTr)
-    (innerGradW xTr yTr)
-    (\rho w rhs -> choleskySolve (innerHessW xTr yTr rho w) rhs)
-    (\rho w barW -> choleskySolve (innerHessW xTr yTr rho w) barW)
+innerSolveImplicit xTr yTr rho0 =
+  implicitDiff
+    (\(HTCons rho HTNil) -> innerNewtonSolve xTr yTr rho)
+    ImplicitSpec
+      { impName = "bilevel_logcosh_ridge_wstar",
+        impResidual = \(HTCons rho HTNil) w -> innerGradW xTr yTr rho w,
+        impLinSolve = \(HTCons rho HTNil) w rhs -> choleskySolve (innerHessW xTr yTr rho w) rhs,
+        impAdjSolve = \(HTCons rho HTNil) w barW -> choleskySolve (innerHessW xTr yTr rho w) barW,
+        impBatchLinSolve =
+          Just $
+            BatchLinSolver $ \(HTCons rho HTNil) w rhsBatch ->
+              transposeTab (choleskySolveMat (innerHessW xTr yTr rho w) (transposeTab rhsBatch))
+      }
+    (HTCons rho0 HTNil)
 
 -- | Optimal inner energy @q(rho) = min_w L(rho, w)@ wrapped in
 -- 'stationaryValue1Scalar' (Envelope Theorem + Schur-complement DOF!).
@@ -304,10 +318,10 @@ bilevelAdamStep ::
   Tab BilevelState (Expr Double) ->
   Tab (IxSum BilevelState BilevelDiag) (Expr Double)
 bilevelAdamStep lr t ctx st =
-  let xTr = forIx @(IxProd TrIx FeatIx) (\(IxPair (IxOrd r) (IxOrd c)) -> ctx ! IxOrd (6 * r + c))
-      yTr = forIx @TrIx (\(IxOrd i) -> ctx ! IxOrd (144 + i))
-      xVal = forIx @(IxProd ValIx FeatIx) (\(IxPair (IxOrd r) (IxOrd c)) -> ctx ! IxOrd (168 + 6 * r + c))
-      yVal = forIx @ValIx (\(IxOrd i) -> ctx ! IxOrd (312 + i))
+  let xTr = reshapeTab @(IxProd TrIx FeatIx) (sliceTab @(IxFin 144) 0 ctx)
+      yTr = sliceTab @TrIx 144 ctx
+      xVal = reshapeTab @(IxProd ValIx FeatIx) (sliceTab @(IxFin 144) 168 ctx)
+      yVal = sliceTab @ValIx 312 ctx
       rho = forIx @FeatIx (\i -> st ! IxPair (IxConst 0) i)
       m = forIx @FeatIx (\i -> st ! IxPair (IxConst 1) i)
       v = forIx @FeatIx (\i -> st ! IxPair (IxConst 2) i)
@@ -350,14 +364,32 @@ runBilevelRidge opts cfg = do
       runTensorWith opts bCfg emptyDimEnv (\x y r -> forIx @IxUnit (\_ -> laplacian (stationaryEnergy x y) r)) xTr yTr rho0
   envHess <- runTensorWith opts bCfg emptyDimEnv (\x y r -> hessian (stationaryEnergy x y) r) xTr yTr rho0
 
-  let evalEnv r = fmap (VS.! 0) (runTensorWith opts bCfg emptyDimEnv (\x y th -> forIx @IxUnit (\_ -> stationaryEnergy x y th)) xTr yTr r)
-      evalEnvG r = runTensorWith opts bCfg emptyDimEnv (\x y th -> grad (stationaryEnergy x y) th) xTr yTr r
-      epsG = 1.0e-6
+  let epsG = 1.0e-6
       epsH = 1.0e-5
-  fpDir <- evalEnv (VS.zipWith (\a b -> a + epsG * b) rho0 vDir)
-  fmDir <- evalEnv (VS.zipWith (\a b -> a - epsG * b) rho0 vDir)
-  gp <- evalEnvG (VS.zipWith (\a b -> a + epsH * b) rho0 vDir)
-  gm <- evalEnvG (VS.zipWith (\a b -> a - epsH * b) rho0 vDir)
+  fdBatchOut <-
+    runTensorWith
+      opts
+      bCfg
+      emptyDimEnv
+      ( \x y r v ->
+          let rPlusG = forIx @FeatIx (\i -> (r ! i) + lit epsG * (v ! i))
+              rMinusG = forIx @FeatIx (\i -> (r ! i) - lit epsG * (v ! i))
+              rPlusH = forIx @FeatIx (\i -> (r ! i) + lit epsH * (v ! i))
+              rMinusH = forIx @FeatIx (\i -> (r ! i) - lit epsH * (v ! i))
+              fp = stationaryEnergy x y rPlusG
+              fm = stationaryEnergy x y rMinusG
+              gp = grad (stationaryEnergy x y) rPlusH
+              gm = grad (stationaryEnergy x y) rMinusH
+           in concatTab (tabFromList @(IxFin 2) [fp, fm]) (concatTab gp gm)
+      )
+      xTr
+      yTr
+      rho0
+      vDir
+  let fpDir = fdBatchOut VS.! 0
+      fmDir = fdBatchOut VS.! 1
+      gp = VS.slice 2 6 fdBatchOut
+      gm = VS.slice 8 6 fdBatchOut
   let fdDirDeriv = (fpDir - fmDir) / (2.0 * epsG)
       adDirDeriv = VS.sum (VS.zipWith (*) envGrad vDir)
       fdEnvHvp = VS.zipWith (\a b -> (a - b) / (2.0 * epsH)) gp gm

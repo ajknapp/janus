@@ -106,6 +106,7 @@ import Janus.Tensor.AD.Types
     scalarADRuleKey,
     scalarUnOp1,
     subRawExpr,
+    tabToRawNode,
     unOpDeriv1Diff,
     withDiffScalar,
     withFloatScalar,
@@ -119,10 +120,11 @@ import Janus.Tensor.Algebra
 import Janus.Tensor.Compile.CSE (cseRawNode, maxVarInRawNode)
 import Janus.Tensor.Custom (KernelPrimSpec (..), ScalarPrimSpec (..), outIdxInt)
 import Janus.Tensor.DSL
-  ( IxExpr (IxPair, IxUnit),
+  ( IxExpr (IxOrd, IxPair, IxUnit),
     forIx,
     inputTab,
     ixOrd,
+    koggeStoneAffineScan,
     lit,
     select,
     (!),
@@ -132,6 +134,7 @@ import Janus.Tensor.DSL
 import Janus.Tensor.IR
   ( AccumProgram (..),
     AccumStmt (..),
+    AffineScanAttr (..),
     ContractOperand (..),
     ContractSpec (..),
     Digest,
@@ -153,6 +156,7 @@ import Janus.Tensor.IR
     ScalarCmpOp (..),
     ScalarUnOp (..),
     Tab (..),
+    affineScanAttrKey,
     buildNode,
     ixExprShape,
     mapExpr2,
@@ -198,7 +202,7 @@ import Janus.Tensor.IR
     unExpr,
   )
 import Janus.Tensor.Index (IxKind (..), IxSet (..), SIx (..), eqSIx, sixStaticSize)
-import Janus.Tensor.Types (lookupPrimAttr)
+import Janus.Tensor.Types (insertPrimAttr, lookupPrimAttr)
 
 --------------------------------------------------------------------------------
 -- 1. Polymorphic Value-Level Dual Numbers (`Dual s a`)
@@ -513,35 +517,59 @@ jvpNodeM env0 node = do
                   )
           Nothing ->
             error ("jvpNode: KernelPrimSpec " <> Text.unpack (kpName spec) <> " has no ad_kernel_rule in PrimAttrMap")
-      n@(NAnnotate _ attrs inner) ->
-        case lookupPrimAttr customNodeADKey attrs of
-          Just (CustomNodeADAttr call outIdx)
-            | Just jvpFn <- cnacJVP call -> do
-                let cDig = cnacId call
-                    outSh = rawNodeShape n
-                mOuts <- gets (Map.lookup cDig . fsCustomJVP)
-                dOuts <- case mOuts of
-                  Just outs -> pure outs
-                  Nothing -> do
-                    (pBoxes, dBoxes) <- jvpSomeRawListM env (cnacInputs call)
-                    let pOuts = rebuildCustomAnnotatedOuts call
-                        outs = jvpFn pBoxes pOuts dBoxes
-                    modify' (\st -> st {fsCustomJVP = Map.insert cDig outs (fsCustomJVP st)})
-                    pure outs
-                case drop outIdx dOuts of
-                  (SomeRawNodeAny sh' (dN :: RawNode i' b') : _)
-                    | Just Refl <- eqT @a @b', Just Refl <- eqSIx outSh sh' -> pure (n, dN)
-                  _ ->
-                    error
-                      ( "jvpNode: CustomNodeADCall "
-                          <> Text.unpack (cnacName call)
-                          <> " output #"
-                          <> show outIdx
-                          <> " shape/scalar mismatch"
-                      )
-          _ -> do
-            (pInner, dInner) <- jvpNodeM env inner
-            pure (mkAnnotateNode attrs pInner, dInner)
+      n@(NAnnotate _ attrs inner)
+        | Just (AffineScanAttr shA (asN :: RawNode iA aA) bsN) <- lookupPrimAttr affineScanAttrKey attrs,
+          Just Refl <- eqT @a @aA,
+          Just Refl <- eqSIx (rawNodeShape n) shA ->
+            withDiffScalar @a (pure (n, zeroRawNode shA)) $ do
+              (pA, dA) <- jvpNodeM env asN
+              (pB, dB) <- jvpNodeM env bsN
+              let pY =
+                    if rawNodeDigest pA == rawNodeDigest asN && rawNodeDigest pB == rawNodeDigest bsN
+                      then n
+                      else withIxSet shA $
+                        let lvl = 1 + max (maxVarInNode pA) (maxVarInNode pB)
+                         in tabToRawNode lvl (koggeStoneAffineScan (rawNodeToTab pA) (rawNodeToTab pB))
+                  dY = withIxSet shA $
+                    let lvl = 1 + maximum [maxVarInNode pA, maxVarInNode pY, maxVarInNode dA, maxVarInNode dB]
+                        yTab = rawNodeToTab pY
+                        dATab = rawNodeToTab dA
+                        dBTab = rawNodeToTab dB
+                        rhsTab = forIx $ \ix@(IxOrd o) ->
+                          let hasPrev = o .> 0
+                              prevIx = IxOrd (select hasPrev (o - 1) 0)
+                           in dBTab ! ix + select hasPrev ((dATab ! ix) * (yTab ! prevIx)) 0
+                     in tabToRawNode lvl (koggeStoneAffineScan (rawNodeToTab pA) rhsTab)
+              pure (pY, dY)
+        | otherwise ->
+            case lookupPrimAttr customNodeADKey attrs of
+              Just (CustomNodeADAttr call outIdx)
+                | Just jvpFn <- cnacJVP call -> do
+                    let cDig = cnacId call
+                        outSh = rawNodeShape n
+                    mOuts <- gets (Map.lookup cDig . fsCustomJVP)
+                    dOuts <- case mOuts of
+                      Just outs -> pure outs
+                      Nothing -> do
+                        (pBoxes, dBoxes) <- jvpSomeRawListM env (cnacInputs call)
+                        let pOuts = rebuildCustomAnnotatedOuts call
+                            outs = jvpFn pBoxes pOuts dBoxes
+                        modify' (\st -> st {fsCustomJVP = Map.insert cDig outs (fsCustomJVP st)})
+                        pure outs
+                    case drop outIdx dOuts of
+                      (SomeRawNodeAny sh' (dN :: RawNode i' b') : _)
+                        | Just Refl <- eqT @a @b', Just Refl <- eqSIx outSh sh' -> pure (n, dN)
+                      _ ->
+                        error
+                          ( "jvpNode: CustomNodeADCall "
+                              <> Text.unpack (cnacName call)
+                              <> " output #"
+                              <> show outIdx
+                              <> " shape/scalar mismatch"
+                          )
+              _ -> do
+                (pInner, dInner) <- jvpNodeM env inner
+                pure (mkAnnotateNode attrs pInner, dInner)
 
 mkReadRef :: (TensorScalar a) => Int -> RawExpr a
 mkReadRef = mkReadSTRef
@@ -1025,12 +1053,18 @@ substScalarVarsInExpr m = go
     goIx :: IxExpr k -> IxExpr k
     goIx = \case
       RIxPair x y -> RIxPair (goIx x) (goIx y)
-      RIxFst p -> RIxFst (goIx p)
-      RIxSnd p -> RIxSnd (goIx p)
+      RIxFst p -> case goIx p of
+        RIxPair a _ -> a
+        p' -> RIxFst p'
+      RIxSnd p -> case goIx p of
+        RIxPair _ b -> b
+        p' -> RIxSnd p'
       RIxInL s x -> RIxInL s (goIx x)
       RIxInR s x -> RIxInR s (goIx x)
       RIxTag p x -> RIxTag p (goIx x)
-      RIxUntag x -> RIxUntag (goIx x)
+      RIxUntag x -> case goIx x of
+        RIxTag _ a -> a
+        x' -> RIxUntag x'
       RIxApplyIso iso x -> RIxApplyIso iso (goIx x)
       RIxApplyPrism pr x -> RIxApplyPrism pr (goIx x)
       RIxFromOrd s e -> RIxFromOrd s (go e)
@@ -1059,12 +1093,18 @@ substIxVarExpr targetVar repl = goE
         | vid == targetVar, Just Refl <- eqSIx (ixExprShape repl) s -> repl
         | otherwise -> v
       RIxPair x y -> RIxPair (goIx x) (goIx y)
-      RIxFst p -> RIxFst (goIx p)
-      RIxSnd p -> RIxSnd (goIx p)
+      RIxFst p -> case goIx p of
+        RIxPair a _ -> a
+        p' -> RIxFst p'
+      RIxSnd p -> case goIx p of
+        RIxPair _ b -> b
+        p' -> RIxSnd p'
       RIxInL s x -> RIxInL s (goIx x)
       RIxInR s x -> RIxInR s (goIx x)
       RIxTag p x -> RIxTag p (goIx x)
-      RIxUntag x -> RIxUntag (goIx x)
+      RIxUntag x -> case goIx x of
+        RIxTag _ a -> a
+        x' -> RIxUntag x'
       RIxApplyIso iso x -> RIxApplyIso iso (goIx x)
       RIxApplyPrism pr x -> RIxApplyPrism pr (goIx x)
       RIxFromOrd s e -> RIxFromOrd s (goE e)
@@ -1216,14 +1256,20 @@ rewriteNodesHetero matchRepl rootNode = evalState (goN rootNode) Map.empty
         pure (mkKernelPrimOut (mkKernelCall (kcSpec call) args') idx)
       NAnnotate _ attrs inner -> do
         inner' <- goN inner
-        case lookupPrimAttr customNodeADKey attrs of
-          Nothing -> pure (mkAnnotateNode attrs inner')
+        attrs1 <- case lookupPrimAttr affineScanAttrKey attrs of
+          Nothing -> pure attrs
+          Just (AffineScanAttr shA asN bsN) -> do
+            asN' <- goN asN
+            bsN' <- goN bsN
+            pure (insertPrimAttr affineScanAttrKey (AffineScanAttr shA asN' bsN') attrs)
+        case lookupPrimAttr customNodeADKey attrs1 of
+          Nothing -> pure (mkAnnotateNode attrs1 inner')
           Just (CustomNodeADAttr call outIdx) -> do
             ins' <- mapM (\(SomeRawNodeAny _ n) -> (\n' -> SomeRawNodeAny (rawNodeShape n') n') <$> goN n) (cnacInputs call)
             outs' <- mapM (\(SomeRawNodeAny _ n) -> (\n' -> SomeRawNodeAny (rawNodeShape n') n') <$> goN n) (cnacOutputs call)
             let newId = computeCustomADCallId (cnacName call) ins' (length outs')
                 call' = call {cnacId = newId, cnacInputs = ins', cnacOutputs = outs'}
-                attrs' = mkCustomNodeADAttrs call' outIdx attrs
+                attrs' = mkCustomNodeADAttrs call' outIdx attrs1
             pure (mkAnnotateNode attrs' inner')
 
     goHNodes :: HNodeArgs specs -> State (Map.Map Digest SubstNodeBox) (HNodeArgs specs)
@@ -1348,6 +1394,9 @@ collectInputNamesNode root =
             NKernelPrim _ call _ -> goHNodes (kcArgs call)
             NAnnotate _ attrs inner -> do
               goN inner
+              case lookupPrimAttr affineScanAttrKey attrs of
+                Just (AffineScanAttr _ asN bsN) -> goN asN >> goN bsN
+                Nothing -> pure ()
               case lookupPrimAttr customNodeADKey attrs of
                 Just (CustomNodeADAttr call _) ->
                   mapM_ (\(SomeRawNodeAny _ n) -> goN n) (cnacInputs call)

@@ -1,6 +1,7 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE DeriveGeneric #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE GADTs #-}
@@ -176,6 +177,7 @@ import qualified Data.Kind as K
 import Data.Proxy (Proxy (..))
 import qualified Data.Text as Text
 import Data.Type.Equality ((:~:) (..))
+import qualified GHC.Generics as G
 import GHC.TypeLits (KnownSymbol, sameSymbol)
 import Janus.Tensor.Algebra
   ( AllT (..),
@@ -230,6 +232,8 @@ import Janus.Tensor.IR
     mkCmp,
     mkExprOpen,
     mkIf,
+    AffineScanAttr (..),
+    affineScanAttrKey,
     mkImagPart,
     mkIndex,
     mkInput,
@@ -760,37 +764,60 @@ maxIx f = getMaxT (foldMapIx (MaxT . f))
 minIx :: (IxSet i, TensorScalar a, Ord a, Show a) => (IxExpr i -> Expr a) -> Expr a
 minIx f = getMinT (foldMapIx (MinT . f))
 
+-- | Single-pass associative/commutative @(bestVal, bestIdx)@ monoid carriers
+-- for 'argminIx' and 'argmaxIx' (stores as 'SIMDPair' supporting hardware
+-- CUDA warp-shuffle reductions with zero intermediate array materialization!).
+data ArgMinPair a = ArgMinPair !(Expr a) !(Expr Int64)
+  deriving (G.Generic)
+
+instance (TensorScalar a, Ord a, Show a) => Semigroup (ArgMinPair a) where
+  ArgMinPair v1 i1 <> ArgMinPair v2 i2 =
+    let take1 = (i2 .< 0) .|| ((i1 .>= 0) .&& ((v1 .< v2) .|| ((v1 .== v2) .&& (i1 .<= i2))))
+     in ArgMinPair (select take1 v1 v2) (select take1 i1 i2)
+
+instance (TensorScalar a, Ord a, Show a) => Monoid (ArgMinPair a) where
+  mempty =
+    case scalarMaxIdentity (Proxy @a) of
+      Just hi -> ArgMinPair (lit hi) (lit (-1))
+      Nothing -> error ("argminIx: no identity element for scalar type " <> show (scalarName (Proxy @a)))
+
+data ArgMaxPair a = ArgMaxPair !(Expr a) !(Expr Int64)
+  deriving (G.Generic)
+
+instance (TensorScalar a, Ord a, Show a) => Semigroup (ArgMaxPair a) where
+  ArgMaxPair v1 i1 <> ArgMaxPair v2 i2 =
+    let take1 = (i2 .< 0) .|| ((i1 .>= 0) .&& ((v1 .> v2) .|| ((v1 .== v2) .&& (i1 .<= i2))))
+     in ArgMaxPair (select take1 v1 v2) (select take1 i1 i2)
+
+instance (TensorScalar a, Ord a, Show a) => Monoid (ArgMaxPair a) where
+  mempty =
+    case scalarMinIdentity (Proxy @a) of
+      Just lo -> ArgMaxPair (lit lo) (lit (-1))
+      Nothing -> error ("argmaxIx: no identity element for scalar type " <> show (scalarName (Proxy @a)))
+
 -- | Lowest-ordinal index @k in [0, |i|)@ attaining the minimum of @f@
--- (returns @0@ if @|i| == 0@). Evaluates @f@ once per index on closed tables.
+-- (returns @0@ if @|i| == 0@). Single-pass @(bestVal, bestIdx)@ monoid
+-- reduction evaluating @f@ once per index with zero intermediate buffer!
 argminIx ::
   forall i a.
   (IxSet i, TensorScalar a, Ord a, Show a) =>
   (IxExpr i -> Expr a) ->
   Expr Int64
 argminIx f =
-  let vals = letTab (forIx @i f)
-      n = ixSizeExpr (six @i)
-   in letExpr (minIx @i (vals !)) $ \best ->
-        select
-          (n .> 0)
-          (minIx @i (\ix -> select ((vals ! ix) .<= best) (ixOrd ix) (lit maxBound)))
-          0
+  let ArgMinPair _ bestIdx = foldMapIx @i (\ix -> ArgMinPair (f ix) (ixOrd ix))
+   in select (bestIdx .>= 0) bestIdx 0
 
 -- | Lowest-ordinal index @k in [0, |i|)@ attaining the maximum of @f@
--- (returns @0@ if @|i| == 0@). Evaluates @f@ once per index on closed tables.
+-- (returns @0@ if @|i| == 0@). Single-pass @(bestVal, bestIdx)@ monoid
+-- reduction evaluating @f@ once per index with zero intermediate buffer!
 argmaxIx ::
   forall i a.
   (IxSet i, TensorScalar a, Ord a, Show a) =>
   (IxExpr i -> Expr a) ->
   Expr Int64
 argmaxIx f =
-  let vals = letTab (forIx @i f)
-      n = ixSizeExpr (six @i)
-   in letExpr (maxIx @i (vals !)) $ \best ->
-        select
-          (n .> 0)
-          (minIx @i (\ix -> select ((vals ! ix) .>= best) (ixOrd ix) (lit maxBound)))
-          0
+  let ArgMaxPair _ bestIdx = foldMapIx @i (\ix -> ArgMaxPair (f ix) (ixOrd ix))
+   in select (bestIdx .>= 0) bestIdx 0
 
 logSumExpIx :: (IxSet i, TensorScalar a, Floating a, Ord a, Show a) => (IxExpr i -> Expr a) -> Expr a
 logSumExpIx f = getLogSumExp (foldMapIx (LogSumExp . f))
@@ -942,9 +969,22 @@ koggeStoneScanPoly share combine sel xs0 =
               prevIx = IxOrd @i (select hasPrev (o - dE) 0)
            in sel hasPrev (combine (cur ! prevIx) (cur ! ix)) (cur ! ix)
 
--- | Parallel @O(log n)@-depth Kogge-Stone affine recurrence scan computing
--- @h[t] = a[t] * h[t-1] + b[t]@ with @h[-1] = 0@ (the non-commutative
--- non-commutative affine monoid for linear RNNs / SSMs / Mamba).
+-- | Associative affine recurrence monoid carrier @(a, b)@ with composition
+-- @(a1, b1) <> (a2, b2) = (a2 * a1, a2 * b1 + b2)@ backed by 'SIMDPair'.
+data AffineScanPair a = AffineScanPair !(Expr a) !(Expr a)
+  deriving (G.Generic)
+
+instance (TensorScalar a, Num a, Show a) => Semigroup (AffineScanPair a) where
+  AffineScanPair a1 b1 <> AffineScanPair a2 b2 = AffineScanPair (a2 * a1) (a2 * b1 + b2)
+
+instance (TensorScalar a, Num a, Show a) => Monoid (AffineScanPair a) where
+  mempty = AffineScanPair (lit 1) (lit 0)
+
+-- | Parallel @O(log n)@-depth associative affine recurrence scan computing
+-- @h[t] = a[t] * h[t-1] + b[t]@ with @h[-1] = 0@ (the non-commutative affine
+-- monoid for linear RNNs / SSMs / Mamba). Lowered via a single 'NAssocScan'
+-- over 'SIMDPair' @(a, b)@ (supports both static and dynamic 'IxDyn' shapes,
+-- zero intermediate barrier stages, and barrier-free parallel AD).
 koggeStoneAffineScan ::
   forall i a.
   (IxSet i, TensorScalar a, Num a, Show a) =>
@@ -952,25 +992,19 @@ koggeStoneAffineScan ::
   Tab i (Expr a) ->
   Tab i (Expr a)
 koggeStoneAffineScan as0 bs0 =
-  let step (aCur, bCur) d =
-        ( forIx @i $ \ix@(IxOrd o) ->
-            let dE = lit (fromIntegral d :: Int64)
-                hasPrev = o .>= dE
-                prevIx = IxOrd @i (select hasPrev (o - dE) 0)
-             in select hasPrev ((aCur ! ix) * (aCur ! prevIx)) (aCur ! ix),
-          forIx @i $ \ix@(IxOrd o) ->
-            let dE = lit (fromIntegral d :: Int64)
-                hasPrev = o .>= dE
-                prevIx = IxOrd @i (select hasPrev (o - dE) 0)
-             in select hasPrev ((aCur ! ix) * (bCur ! prevIx) + (bCur ! ix)) (bCur ! ix)
-        )
-   in case sixStaticSize (six @i) of
-        Just n ->
-          let offsets = takeWhile (< n) (iterate (* 2) (1 :: Int))
-              (_, bFinal) = foldl step (letTab as0, letTab bs0) offsets
-           in bFinal
-        Nothing ->
-          error "Janus.Tensor.DSL.koggeStoneAffineScan: requires statically-sized IxSet"
+  let asN = materialize as0
+      bsN = materialize bs0
+      asT = fromNode asN
+      bsT = fromNode bsN
+      scanned = assocScan (forIx @i (\ix -> AffineScanPair (asT ! ix) (bsT ! ix)))
+      outTab = forIx @i (\ix -> let AffineScanPair _ h = scanned ! ix in h)
+      outNode = materialize outTab
+   in fromNode $ TNode $ \lvl ->
+        let asR = unTNode asN lvl
+            bsR = unTNode bsN lvl
+            outR = unTNode outNode lvl
+            attrs = insertPrimAttr affineScanAttrKey (AffineScanAttr (six @i) asR bsR) emptyPrimAttrs
+         in mkAnnotateNode attrs outR
 
 --------------------------------------------------------------------------------
 -- 8. Open-World Backdoor Primitives & Metadata Annotations

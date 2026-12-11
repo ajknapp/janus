@@ -33,12 +33,15 @@ module Janus.Tensor.Compile
 
     -- * Direct In-Janus Monadic Compilation (Zero `inputTab` Boilerplate!)
     compileTensor,
+    compileTensorSIMD,
     compileTensorWithTree,
     compileTensorWithScratch,
     compileTensorPtrs,
+    compileTensorPtrsSIMD,
     compileTensorPtrsWithTree,
     compileTensorPtrsWithScratch,
     prepareTensorPtrsWithScratch,
+    prepareTensorPtrsWithScratchSIMD,
 
     -- * Curried Multi-Backend Runners & Inspection
     runTensorIO,
@@ -51,6 +54,7 @@ module Janus.Tensor.Compile
     runTensorCUDADejaFuWith,
     showTensorFnC,
     showTensorFnCUDA,
+    showTensorFnCUDAWithLaunch,
     planFnScratchBytes,
     planFnScratchBytesWith,
     buildTensorFn,
@@ -64,8 +68,10 @@ import qualified Data.Vector.Storable as VS
 import Data.Word (Word8)
 import Foreign.Ptr (Ptr)
 import Janus.Backend.C.Build (CBuildConfig)
+import Janus.Backend.C.CUDA.Foreign (CUlaunchConfig)
 import Janus.Command.Memory (CmdRefPtr (..))
 import Janus.Command.Parallel (CmdParWorker)
+import Janus.Command.Parallel.SIMD (CmdParSIMDWorker)
 import Janus.Command.Ref (CmdRef (..))
 import Janus.Constraints (withJanusType)
 import Janus.Tensor.Algebra (TensorScalar (..))
@@ -92,6 +98,7 @@ import Janus.Tensor.Lower.CPU
     evalTensorDejaFu,
     evalTensorIO,
     lowerPreparedNodeCPU,
+    lowerPreparedNodeCPUSIMD,
     prepareNodeCPU,
     preparedScratchBytes,
     showTensorC,
@@ -103,6 +110,7 @@ import Janus.Tensor.Lower.CUDA
     evalTensorCUDADejaFuWith,
     evalTensorCUDAIO,
     showTensorCUDA,
+    showTensorCUDAWithLaunch,
   )
 import Janus.Tensor.Types (TensorView, mkTensorView)
 import Test.DejaFu.Conc (Condition, MemType, Trace)
@@ -171,6 +179,30 @@ class TensorFn (f :: K.Type) where
 
   compileTensorPtrsGo ::
     (CmdParWorker m e) =>
+    Int ->
+    CompileConfig ->
+    Maybe ContractionTree ->
+    DimEnv ->
+    InputMap e ->
+    [(Text.Text, SomeExp e)] ->
+    Maybe (e (Ptr Word8)) ->
+    PreparedNode (TensorOutShape f) (TensorOutElem f) ->
+    TensorPtrFn m e f
+
+  compileTensorSIMDGo ::
+    (CmdParSIMDWorker m e) =>
+    Int ->
+    CompileConfig ->
+    Maybe ContractionTree ->
+    DimEnv ->
+    InputMap e ->
+    [(Text.Text, SomeExp e)] ->
+    Maybe (e (Ptr Word8)) ->
+    PreparedNode (TensorOutShape f) (TensorOutElem f) ->
+    TensorJanusFn m e f
+
+  compileTensorPtrsSIMDGo ::
+    (CmdParSIMDWorker m e) =>
     Int ->
     CompileConfig ->
     Maybe ContractionTree ->
@@ -268,6 +300,14 @@ class TensorFn (f :: K.Type) where
     f ->
     [String]
 
+  showTensorFnCUDAWithLaunchGo ::
+    Int ->
+    CUDACompileConfig ->
+    DimEnv ->
+    [Text.Text] ->
+    f ->
+    [(CUlaunchConfig, Maybe (Int, Int), String)]
+
   planFnScratchBytesGo ::
     Int ->
     PlanConfig ->
@@ -305,6 +345,14 @@ instance (IxSet i, TensorScalar a) => TensorFn (Tab i (Expr a)) where
     withScalarInputs scalars inMap $ \fullIn ->
       lowerPreparedNodeCPU cfg mTree dEnv fullIn mScratch prep (mkTensorView (six @i) outPtr)
 
+  compileTensorSIMDGo _ cfg mTree dEnv inMap scalars mScratch prep outView =
+    withScalarInputs scalars inMap $ \fullIn ->
+      lowerPreparedNodeCPUSIMD cfg mTree dEnv fullIn mScratch prep outView
+
+  compileTensorPtrsSIMDGo _ cfg mTree dEnv inMap scalars mScratch prep outPtr =
+    withScalarInputs scalars inMap $ \fullIn ->
+      lowerPreparedNodeCPUSIMD cfg mTree dEnv fullIn mScratch prep (mkTensorView (six @i) outPtr)
+
   prepareTensorFnGo _ cfg dEnv tab =
     prepareNodeCPU cfg dEnv (buildNode (materialize tab))
 
@@ -334,6 +382,9 @@ instance (IxSet i, TensorScalar a) => TensorFn (Tab i (Expr a)) where
 
   showTensorFnCUDAGo _ cfg dEnv revNames tab =
     showTensorCUDA cfg dEnv (reverse revNames) tab
+
+  showTensorFnCUDAWithLaunchGo _ cfg dEnv revNames tab =
+    showTensorCUDAWithLaunch cfg dEnv (reverse revNames) tab
 
   planFnScratchBytesGo _ pCfg dEnv tab =
     planScratchBytes pCfg dEnv (fuseNode defaultFuseConfig (buildNode (materialize tab)))
@@ -379,6 +430,28 @@ instance (TensorScalar a) => TensorFn (Expr a) where
 
   compileTensorPtrsGo = compileTensorGo @(Expr a)
 
+  compileTensorSIMDGo ::
+    forall m e.
+    (CmdParSIMDWorker m e) =>
+    Int ->
+    CompileConfig ->
+    Maybe ContractionTree ->
+    DimEnv ->
+    InputMap e ->
+    [(Text.Text, SomeExp e)] ->
+    Maybe (e (Ptr Word8)) ->
+    PreparedNode IxUnit a ->
+    m (e a)
+  compileTensorSIMDGo _ cfg mTree dEnv inMap scalars mScratch prep =
+    withJanusType @a @e $
+      withScalarInputs scalars inMap $ \fullIn -> do
+        outRef <- newRef (scalarZeroE (Proxy @a))
+        withRefPtr outRef $ \outP ->
+          lowerPreparedNodeCPUSIMD cfg mTree dEnv fullIn mScratch prep (mkTensorView SIxUnit outP)
+        readRef outRef
+
+  compileTensorPtrsSIMDGo = compileTensorSIMDGo @(Expr a)
+
   prepareTensorFnGo _ cfg dEnv expr =
     prepareNodeCPU cfg dEnv (buildNode (materialize (forIx @IxUnit (\_ -> expr))))
 
@@ -416,6 +489,9 @@ instance (TensorScalar a) => TensorFn (Expr a) where
   showTensorFnCUDAGo _ cfg dEnv revNames expr =
     showTensorCUDA cfg dEnv (reverse revNames) (forIx @IxUnit (\_ -> expr))
 
+  showTensorFnCUDAWithLaunchGo _ cfg dEnv revNames expr =
+    showTensorCUDAWithLaunch cfg dEnv (reverse revNames) (forIx @IxUnit (\_ -> expr))
+
   planFnScratchBytesGo _ pCfg dEnv expr =
     planScratchBytes pCfg dEnv (buildNode (materialize (forIx @IxUnit (\_ -> expr))))
 
@@ -445,6 +521,14 @@ instance (IxSet i, TensorScalar a, TensorFn r) => TensorFn (Tab i (Expr a) -> r)
   compileTensorPtrsGo idx cfg mTree dEnv inMap scalars mScratch prep inPtr =
     let nm = argName idx
      in compileTensorPtrsGo @r (idx + 1) cfg mTree dEnv (bindInputView nm (mkTensorView (six @i) inPtr) inMap) scalars mScratch prep
+
+  compileTensorSIMDGo idx cfg mTree dEnv inMap scalars mScratch prep inView =
+    let nm = argName idx
+     in compileTensorSIMDGo @r (idx + 1) cfg mTree dEnv (bindInputView nm inView inMap) scalars mScratch prep
+
+  compileTensorPtrsSIMDGo idx cfg mTree dEnv inMap scalars mScratch prep inPtr =
+    let nm = argName idx
+     in compileTensorPtrsSIMDGo @r (idx + 1) cfg mTree dEnv (bindInputView nm (mkTensorView (six @i) inPtr) inMap) scalars mScratch prep
 
   prepareTensorFnGo idx cfg dEnv fn =
     let nm = argName idx
@@ -487,6 +571,10 @@ instance (IxSet i, TensorScalar a, TensorFn r) => TensorFn (Tab i (Expr a) -> r)
     let nm = argName idx
      in showTensorFnCUDAGo (idx + 1) cfg dEnv (nm : revNames) (fn (inputTab @i @a nm))
 
+  showTensorFnCUDAWithLaunchGo idx cfg dEnv revNames fn =
+    let nm = argName idx
+     in showTensorFnCUDAWithLaunchGo (idx + 1) cfg dEnv (nm : revNames) (fn (inputTab @i @a nm))
+
   planFnScratchBytesGo idx pCfg dEnv fn =
     let nm = argName idx
      in planFnScratchBytesGo (idx + 1) pCfg dEnv (fn (inputTab @i @a nm))
@@ -516,6 +604,14 @@ instance (TensorScalar a, TensorFn r) => TensorFn (Expr a -> r) where
   compileTensorPtrsGo idx cfg mTree dEnv inMap scalars mScratch prep scalarVal =
     let nm = argName idx
      in compileTensorPtrsGo @r (idx + 1) cfg mTree dEnv inMap ((nm, SomeExp scalarVal) : scalars) mScratch prep
+
+  compileTensorSIMDGo idx cfg mTree dEnv inMap scalars mScratch prep scalarVal =
+    let nm = argName idx
+     in compileTensorSIMDGo @r (idx + 1) cfg mTree dEnv inMap ((nm, SomeExp scalarVal) : scalars) mScratch prep
+
+  compileTensorPtrsSIMDGo idx cfg mTree dEnv inMap scalars mScratch prep scalarVal =
+    let nm = argName idx
+     in compileTensorPtrsSIMDGo @r (idx + 1) cfg mTree dEnv inMap ((nm, SomeExp scalarVal) : scalars) mScratch prep
 
   prepareTensorFnGo idx cfg dEnv fn =
     let nm = argName idx
@@ -568,6 +664,11 @@ instance (TensorScalar a, TensorFn r) => TensorFn (Expr a -> r) where
         argExpr = inputTab @IxUnit @a nm ! IxUnit
      in showTensorFnCUDAGo (idx + 1) cfg dEnv (nm : revNames) (fn argExpr)
 
+  showTensorFnCUDAWithLaunchGo idx cfg dEnv revNames fn =
+    let nm = argName idx
+        argExpr = inputTab @IxUnit @a nm ! IxUnit
+     in showTensorFnCUDAWithLaunchGo (idx + 1) cfg dEnv (nm : revNames) (fn argExpr)
+
   planFnScratchBytesGo idx pCfg dEnv fn =
     let nm = argName idx
         argExpr = inputTab @IxUnit @a nm ! IxUnit
@@ -599,6 +700,20 @@ compileTensor ::
 compileTensor cfg dEnv fn =
   let !prep = prepareTensorFnGo 0 cfg dEnv fn
    in compileTensorGo @f @m @e 0 cfg Nothing dEnv emptyInputs [] Nothing prep
+
+-- | SIMD-accelerated variant of 'compileTensor' unlocking explicit AVX2\/AVX-512
+-- SIMD vectorization and BLIS register microkernels ('IO', 'ParallelDejaFuM',
+-- 'LinuxX86_64CMCSE').
+compileTensorSIMD ::
+  forall f m e.
+  (TensorFn f, CmdParSIMDWorker m e) =>
+  CompileConfig ->
+  DimEnv ->
+  f ->
+  TensorJanusFn m e f
+compileTensorSIMD cfg dEnv fn =
+  let !prep = prepareTensorFnGo 0 cfg dEnv fn
+   in compileTensorSIMDGo @f @m @e 0 cfg Nothing dEnv emptyInputs [] Nothing prep
 
 -- | Like 'compileTensor', with an explicit 'ContractionTree' override (e.g.,
 -- chosen empirically via 'Janus.Tensor.Bench').
@@ -643,6 +758,19 @@ compileTensorPtrs cfg dEnv fn =
   let !prep = prepareTensorFnGo 0 cfg dEnv fn
    in compileTensorPtrsGo @f @m @e 0 cfg Nothing dEnv emptyInputs [] Nothing prep
 
+-- | SIMD-accelerated variant of 'compileTensorPtrs' targeting
+-- 'CmdParSIMDWorker' backends (e.g., 'LinuxX86_64CMCSE' and 'IO').
+compileTensorPtrsSIMD ::
+  forall f m e.
+  (TensorFn f, CmdParSIMDWorker m e) =>
+  CompileConfig ->
+  DimEnv ->
+  f ->
+  TensorPtrFn m e f
+compileTensorPtrsSIMD cfg dEnv fn =
+  let !prep = prepareTensorFnGo 0 cfg dEnv fn
+   in compileTensorPtrsSIMDGo @f @m @e 0 cfg Nothing dEnv emptyInputs [] Nothing prep
+
 compileTensorPtrsWithTree ::
   forall f m e.
   (TensorFn f, CmdParWorker m e) =>
@@ -685,6 +813,21 @@ prepareTensorPtrsWithScratch cfg dEnv fn =
       !prep = prepareTensorFnGo 0 cfg' dEnv fn
       !scratchBytes = preparedScratchBytes prep
    in (scratchBytes, \scratchBuf -> compileTensorPtrsGo @f @m @e 0 cfg' Nothing dEnv emptyInputs [] (Just scratchBuf) prep)
+
+-- | SIMD-accelerated variant of 'prepareTensorPtrsWithScratch' for iterative
+-- drivers such as 'Janus.Tensor.Pack.iterateStepPtrsSIMD'.
+prepareTensorPtrsWithScratchSIMD ::
+  forall f m e.
+  (TensorFn f, CmdParSIMDWorker m e) =>
+  CompileConfig ->
+  DimEnv ->
+  f ->
+  (Int, e (Ptr Word8) -> TensorPtrFn m e f)
+prepareTensorPtrsWithScratchSIMD cfg dEnv fn =
+  let cfg' = cfg {ccScratchPolicy = ScratchCallerBuf}
+      !prep = prepareTensorFnGo 0 cfg' dEnv fn
+      !scratchBytes = preparedScratchBytes prep
+   in (scratchBytes, \scratchBuf -> compileTensorPtrsSIMDGo @f @m @e 0 cfg' Nothing dEnv emptyInputs [] (Just scratchBuf) prep)
 
 runTensorIO :: (TensorFn f) => CompileConfig -> DimEnv -> f -> TensorHostFn IO f
 runTensorIO cfg dEnv = runTensorIOGo 0 cfg dEnv emptyHostInputs
@@ -737,6 +880,14 @@ showTensorFnC cfg dEnv = showTensorFnCGo 0 cfg dEnv []
 
 showTensorFnCUDA :: (TensorFn f) => CUDACompileConfig -> DimEnv -> f -> [String]
 showTensorFnCUDA cfg dEnv = showTensorFnCUDAGo 0 cfg dEnv []
+
+showTensorFnCUDAWithLaunch ::
+  (TensorFn f) =>
+  CUDACompileConfig ->
+  DimEnv ->
+  f ->
+  [(CUlaunchConfig, Maybe (Int, Int), String)]
+showTensorFnCUDAWithLaunch cfg dEnv = showTensorFnCUDAWithLaunchGo 0 cfg dEnv []
 
 planFnScratchBytes :: (TensorFn f) => PlanConfig -> DimEnv -> f -> Int
 planFnScratchBytes pCfg dEnv = planFnScratchBytesGo 0 pCfg dEnv

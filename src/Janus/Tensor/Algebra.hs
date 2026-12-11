@@ -87,6 +87,7 @@ module Janus.Tensor.Algebra
     onlineLSEEmpty,
     onlineLSEInject,
     onlineLSECombine,
+    onlineLSEAccum,
     onlineLSEFinalize,
   )
 where
@@ -523,6 +524,9 @@ onlineLSEEmpty = withJanusType @a @e (mkPair (negate (1 / 0)) 0)
 onlineLSEInject :: forall e a. (ExpJanus e, ExpPair e, Num (e a), Storable a, JanusCTyped a) => e a -> e (SIMDPair a a)
 onlineLSEInject x = withJanusType @a @e (mkPair x 1)
 
+-- | Branchless, single-@exp@ associative online LogSumExp combiner.
+-- Computes only ONE @exp@ (instead of two) with zero warp divergence on GPU
+-- and exact @-inf@ / empty-identity safety (@s == 0@ or @m1 == m2@).
 onlineLSECombine ::
   forall e a.
   (ExpJanus e, ExpPair e, Floating (e a), ExpOrd e a, ExpEq e a, Storable a, JanusCTyped a) =>
@@ -536,10 +540,45 @@ onlineLSECombine p1 p2 =
         let_ (sndPair p1) $ \s1 ->
           let_ (fstPair p2) $ \m2 ->
             let_ (sndPair p2) $ \s2 ->
-              let_ (ifThenElse (m1 `gt` m2) m1 m2) $ \m ->
-                let_ (ifThenElse (s1 `eq` 0) 0 (s1 * exp (m1 - m))) $ \s1' ->
-                  let_ (ifThenElse (s2 `eq` 0) 0 (s2 * exp (m2 - m))) $ \s2' ->
-                    mkPair m (s1' + s2')
+              let_ (s1 `eq` 0) $ \e1 ->
+                let_ (s2 `eq` 0) $ \e2 ->
+                  let_ (m1 `ge` m2) $ \ge12 ->
+                    let_ (ifThenElse e1 m2 (ifThenElse e2 m1 (ifThenElse ge12 m1 m2))) $ \m ->
+                      let_ (ifThenElse (e1 `lor` e2 `lor` (m1 `eq` m2)) 0 (ifThenElse ge12 (m2 - m1) (m1 - m2))) $ \d ->
+                        let_ (exp d) $ \w ->
+                          let_
+                            ( ifThenElse
+                                e1
+                                s2
+                                ( ifThenElse
+                                    e2
+                                    s1
+                                    (ifThenElse ge12 (s1 + s2 * w) (s2 + s1 * w))
+                                )
+                            )
+                            $ \s ->
+                              mkPair m s
+
+-- | Specialized single-@exp@ branchless online LogSumExp step folding a new
+-- scalar @x@ (implicit weight @1.0@) into running accumulator @(m1, s1)@.
+onlineLSEAccum ::
+  forall e a.
+  (ExpJanus e, ExpPair e, Floating (e a), ExpOrd e a, ExpEq e a, Storable a, JanusCTyped a) =>
+  e (SIMDPair a a) ->
+  e a ->
+  e (SIMDPair a a)
+onlineLSEAccum p1 x =
+  withJanusType @a @e $
+    withJanusType @Bool @e $
+      let_ (fstPair p1) $ \m1 ->
+        let_ (sndPair p1) $ \s1 ->
+          let_ (s1 `eq` 0) $ \e1 ->
+            let_ (m1 `ge` x) $ \ge1 ->
+              let_ (ifThenElse e1 x (ifThenElse ge1 m1 x)) $ \m ->
+                let_ (ifThenElse (e1 `lor` (m1 `eq` x)) 0 (ifThenElse ge1 (x - m1) (m1 - x))) $ \d ->
+                  let_ (exp d) $ \w ->
+                    let_ (ifThenElse e1 1 (ifThenElse ge1 (s1 + w) (s1 * w + 1))) $ \s ->
+                      mkPair m s
 
 onlineLSEFinalize ::
   forall e a.

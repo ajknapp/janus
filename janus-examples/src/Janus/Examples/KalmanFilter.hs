@@ -1,24 +1,28 @@
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE StandaloneDeriving #-}
 {-# LANGUAGE TypeApplications #-}
 
 -- | Multi-Dimensional Discrete-Time Linear-Gaussian Kalman Filter &
 -- Differentiable Innovation Log-Likelihood in @Janus.Tensor@.
 --
 -- Tracks a 2D maneuvering target with 4D state @[px, py, vx, vy]@ from noisy
--- 2D radar position observations @[px, py]@ over @T = 60@ time steps:
+-- 2D radar position observations @[px, py]@ over @T = 256@ time steps:
 --
--- 1. __Exact Joseph-Form Kalman Filter ('choleskySolveMat', 'matmul',
---    'logdetAndInvQuadForm')__: predicts @(x_{t|t-1}, P_{t|t-1})@, computes
---    innovation covariance @S_t = H P H^T + R@, solves the exact Kalman gain
---    @K_t = P H^T S_t^{-1}@ via 'choleskySolveMat', updates covariance in
---    symmetric positive-definite Joseph form, and accumulates exact marginal
---    innovation log-likelihood via fused 'logdetAndInvQuadForm'.
--- 2. __Compiled Trajectory Rollout ('runIterateWithCtx')__: executes all @T@
---    filter steps inside a single compiled loop across @IO@, @C@ (Classic/ILP),
---    and @CUDA@.
+-- 1. __Parallel-in-Time Associative Scan Kalman Filter ('assocScan')__:
+--    implements the Särkkä & García-Fernández (2021) exact associative
+--    filtering monoid ('Kalman2DElem') over the decoupled X @(px, vx)@ and Y
+--    @(py, vy)@ radar axes in @O(log T)@ parallel depth (2-pass Argobots scan
+--    on CPU at @T = 256@, multi-block Kogge-Stone scan on CUDA), followed by
+--    parallel 'forIx' + 'sumIx' exact marginal innovation log-likelihood.
+-- 2. __Exact Joseph-Form Kalman Step ('choleskySolveMat', 'matmul',
+--    'logdetAndInvQuadForm')__: retained for 'kalmanStep' and exact AD
+--    verification.
 -- 3. __AD Through Kalman Innovation Log-Likelihood__: differentiates the
 --    exact multi-step marginal innovation log-likelihood w.r.t.
 --    @(log q_process, log r_obs)@ through 'choleskySolveMat' and
@@ -31,6 +35,7 @@ module Janus.Examples.KalmanFilter
     defaultKalmanConfig,
     KalmanResult (..),
     kalmanStep,
+    kalmanParallelFilter,
     kalmanNegLogLik4,
     runKalmanFilter,
     runWith,
@@ -38,10 +43,12 @@ module Janus.Examples.KalmanFilter
   )
 where
 
+import Data.Functor.Identity (Identity)
 import Data.Int (Int64)
 import Data.Maybe (fromMaybe)
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
+import GHC.Generics (Generic)
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
@@ -54,16 +61,17 @@ import Janus.Examples.Common.Plot
     writeCSV,
     writeLineSVGWith,
   )
-import Janus.Examples.Common.Tensor (runIterateWithCtx)
 import Janus.Tensor
   ( Expr,
     IxExpr (IxConst, IxOrd, IxPair),
     IxFin,
     IxProd,
     IxSum,
+    JanusStruct,
     MatrixTab,
     Tab,
     VectorTab,
+    assocScan,
     choleskySolveMat,
     concatTab,
     emptyDimEnv,
@@ -75,6 +83,7 @@ import Janus.Tensor
     matmul,
     matvec,
     select,
+    sumIx,
     tabFromList,
     transposeTab,
     (!),
@@ -88,11 +97,13 @@ import System.FilePath ((</>))
 import System.Random.SplitMix (mkSMGen, nextDouble)
 import Text.Printf (printf)
 
-type NSteps = 60
+type NSteps = 256
 
 type StateDim = 4
 
 type ObsDim = 2
+
+type StepIx = IxFin NSteps
 
 type StIx = IxFin StateDim
 
@@ -101,11 +112,14 @@ type ObsIx = IxFin ObsDim
 -- Packed Kalman state: 4 (mean) + 16 (4x4 covariance) + 1 (cumulative neg log-lik) = 21
 type KFState = IxFin 21
 
--- Context: observations [60, 2] packed as 120 + 3 scalars (dt, q, r) = 123
-type KFCtx = IxFin 123
+-- Context: observations [256, 2] packed as 512 + 3 scalars (dt, q, r) = 515
+type KFCtx = IxFin 515
 
 -- Diagnostics per step: [px_hat, py_hat, vx_hat, vy_hat, step_nll]
 type KFDiag = IxFin 5
+
+-- Parallel scan output: [NSteps, 2] estimated positions + [1] total NLL
+type KFParOut = IxSum (IxProd StepIx ObsIx) (IxFin 1)
 
 data KalmanConfig = KalmanConfig
   { kfDt :: !Double,
@@ -136,12 +150,12 @@ data KalmanResult = KalmanResult
 
 generateRadarTrack :: Word64 -> KalmanConfig -> ([(Double, Double)], [(Double, Double)], VS.Vector Double)
 generateRadarTrack seed cfg =
-  let n = 60 :: Int
+  let n = 256 :: Int
       dt = kfDt cfg
       q = kfProcessStd cfg
       r = kfObsStd cfg
       g0 = mkSMGen seed
-      sampleN 0 g acc = (reverse acc, g)
+      sampleN 0 g acc = (VS.fromList (reverse acc), g)
       sampleN k g acc =
         let (u1Raw, gA) = nextDouble g
             (u2, gB) = nextDouble gA
@@ -151,14 +165,14 @@ generateRadarTrack seed cfg =
       (procNoise, g1) = sampleN (2 * n) g0 []
       (obsNoise, _) = sampleN (2 * n) g1 []
       stepSim (px, py, vx, vy) k =
-        let ax = -0.18 * sin (0.12 * fromIntegral k) + q * (procNoise !! (2 * k))
-            ay = 0.16 * cos (0.10 * fromIntegral k) + q * (procNoise !! (2 * k + 1))
+        let ax = -0.18 * sin (0.12 * fromIntegral k) + q * (procNoise VS.! (2 * k))
+            ay = 0.16 * cos (0.10 * fromIntegral k) + q * (procNoise VS.! (2 * k + 1))
             vx' = vx + dt * ax
             vy' = vy + dt * ay
             px' = px + dt * vx + 0.5 * dt * dt * ax
             py' = py + dt * vy + 0.5 * dt * dt * ay
-            ox = px' + r * (obsNoise !! (2 * k))
-            oy = py' + r * (obsNoise !! (2 * k + 1))
+            ox = px' + r * (obsNoise VS.! (2 * k))
+            oy = py' + r * (obsNoise VS.! (2 * k + 1))
          in ((px', py', vx', vy'), ((px', py'), (ox, oy)))
       runLoop _ k accT accO | k >= n = (reverse accT, reverse accO)
       runLoop curSt k accT accO =
@@ -167,6 +181,207 @@ generateRadarTrack seed cfg =
       (truePts, obsPts) = runLoop (0.0, 0.0, 1.2, 0.6) 0 [] []
       obsFlat = VS.fromList (concatMap (\(x, y) -> [x, y]) obsPts)
    in (truePts, obsPts, obsFlat)
+
+-- | Särkkä & García-Fernández (2021) associative filtering monoid for a 2D
+-- constant-velocity axis @(p, v)@:
+--
+-- * Conditional transition @p(x_out | x_in, Y) = N(A x_in + b, C)@
+-- * Likelihood information potential @p(Y | x_in) ∝ exp(-0.5 x_in^T J x_in + eta^T x_in)@
+--
+-- Symmetric 2x2 matrices @C@ and @J@ are stored in 3 fields each (14 doubles total).
+data Kalman2DElem f = Kalman2DElem
+  { kfA00 :: !(f Double),
+    kfA01 :: !(f Double),
+    kfA10 :: !(f Double),
+    kfA11 :: !(f Double),
+    kfB0 :: !(f Double),
+    kfB1 :: !(f Double),
+    kfC00 :: !(f Double),
+    kfC01 :: !(f Double),
+    kfC11 :: !(f Double),
+    kfEta0 :: !(f Double),
+    kfEta1 :: !(f Double),
+    kfJ00 :: !(f Double),
+    kfJ01 :: !(f Double),
+    kfJ11 :: !(f Double)
+  }
+  deriving stock (Generic)
+
+deriving stock instance Eq (Kalman2DElem Identity)
+
+instance JanusStruct Kalman2DElem
+
+instance Semigroup (Kalman2DElem Expr) where
+  e1 <> e2 =
+    let -- D = I_2 + C_1 J_2
+        d00 = 1.0 + kfC00 e1 * kfJ00 e2 + kfC01 e1 * kfJ01 e2
+        d01 = kfC00 e1 * kfJ01 e2 + kfC01 e1 * kfJ11 e2
+        d10 = kfC01 e1 * kfJ00 e2 + kfC11 e1 * kfJ01 e2
+        d11 = 1.0 + kfC01 e1 * kfJ01 e2 + kfC11 e1 * kfJ11 e2
+        invDet = 1.0 / (d00 * d11 - d01 * d10)
+        -- M = D^{-1}
+        m00 = d11 * invDet
+        m01 = negate d01 * invDet
+        m10 = negate d10 * invDet
+        m11 = d00 * invDet
+        -- T = A_2 M
+        t00 = kfA00 e2 * m00 + kfA01 e2 * m10
+        t01 = kfA00 e2 * m01 + kfA01 e2 * m11
+        t10 = kfA10 e2 * m00 + kfA11 e2 * m10
+        t11 = kfA10 e2 * m01 + kfA11 e2 * m11
+        -- A_12 = T A_1
+        a00 = t00 * kfA00 e1 + t01 * kfA10 e1
+        a01 = t00 * kfA01 e1 + t01 * kfA11 e1
+        a10 = t10 * kfA00 e1 + t11 * kfA10 e1
+        a11 = t10 * kfA01 e1 + t11 * kfA11 e1
+        -- b_12 = T (b_1 + C_1 eta_2) + b_2
+        u0 = kfB0 e1 + kfC00 e1 * kfEta0 e2 + kfC01 e1 * kfEta1 e2
+        u1 = kfB1 e1 + kfC01 e1 * kfEta0 e2 + kfC11 e1 * kfEta1 e2
+        b0 = t00 * u0 + t01 * u1 + kfB0 e2
+        b1 = t10 * u0 + t11 * u1 + kfB1 e2
+        -- C_12 = (T C_1) A_2^T + C_2 (explicitly symmetrized)
+        w00 = t00 * kfC00 e1 + t01 * kfC01 e1
+        w01 = t00 * kfC01 e1 + t01 * kfC11 e1
+        w10 = t10 * kfC00 e1 + t11 * kfC01 e1
+        w11 = t10 * kfC01 e1 + t11 * kfC11 e1
+        c00 = w00 * kfA00 e2 + w01 * kfA01 e2 + kfC00 e2
+        c01 =
+          0.5
+            * ( (w00 * kfA10 e2 + w01 * kfA11 e2)
+                  + (w10 * kfA00 e2 + w11 * kfA01 e2)
+              )
+            + kfC01 e2
+        c11 = w10 * kfA10 e2 + w11 * kfA11 e2 + kfC11 e2
+        -- S = M^T J_2 (symmetric)
+        s00 = m00 * kfJ00 e2 + m10 * kfJ01 e2
+        s01 = 0.5 * ((m00 * kfJ01 e2 + m10 * kfJ11 e2) + (m01 * kfJ00 e2 + m11 * kfJ01 e2))
+        s11 = m01 * kfJ01 e2 + m11 * kfJ11 e2
+        -- P = S A_1, J_12 = J_1 + A_1^T P
+        p00 = s00 * kfA00 e1 + s01 * kfA10 e1
+        p01 = s00 * kfA01 e1 + s01 * kfA11 e1
+        p10 = s01 * kfA00 e1 + s11 * kfA10 e1
+        p11 = s01 * kfA01 e1 + s11 * kfA11 e1
+        j00 = kfJ00 e1 + kfA00 e1 * p00 + kfA10 e1 * p10
+        j01 =
+          kfJ01 e1
+            + 0.5
+              * ( (kfA00 e1 * p01 + kfA10 e1 * p11)
+                    + (kfA01 e1 * p00 + kfA11 e1 * p10)
+                )
+        j11 = kfJ11 e1 + kfA01 e1 * p01 + kfA11 e1 * p11
+        -- eta_12 = eta_1 + A_1^T M^T (eta_2 - J_2 b_1)
+        v0 = kfEta0 e2 - (kfJ00 e2 * kfB0 e1 + kfJ01 e2 * kfB1 e1)
+        v1 = kfEta1 e2 - (kfJ01 e2 * kfB0 e1 + kfJ11 e2 * kfB1 e1)
+        mv0 = m00 * v0 + m10 * v1
+        mv1 = m01 * v0 + m11 * v1
+        eta0 = kfEta0 e1 + kfA00 e1 * mv0 + kfA10 e1 * mv1
+        eta1 = kfEta1 e1 + kfA01 e1 * mv0 + kfA11 e1 * mv1
+     in Kalman2DElem a00 a01 a10 a11 b0 b1 c00 c01 c11 eta0 eta1 j00 j01 j11
+
+instance Monoid (Kalman2DElem Expr) where
+  mempty = Kalman2DElem 1.0 0.0 0.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+
+-- | Parallel-in-time Kalman filter via 'assocScan' over both decoupled 2D
+-- axes @(px, vx)@ and @(py, vy)@ followed by parallel innovation NLL.
+-- Takes @params = [dt, qVar, rVar]@ and @obs :: [NSteps, 2]@ and returns
+-- @concatTab estPos [totalNLL]@.
+kalmanParallelFilter ::
+  VectorTab 3 (Expr Double) ->
+  MatrixTab NSteps ObsDim (Expr Double) ->
+  Tab KFParOut (Expr Double)
+kalmanParallelFilter params obs =
+  let dt = params ! IxConst 0
+      qVar = params ! IxConst 1
+      rVar = params ! IxConst 2
+      dt2 = dt * dt
+      dt3 = 0.5 * dt2 * dt
+      dt4 = 0.25 * dt2 * dt2
+      q00 = qVar * dt4 + 1.0e-6
+      q01 = qVar * dt3
+      q11 = qVar * dt2 + 1.0e-6
+      rD = rVar + 1.0e-6
+      -- Conditional step parameters for t >= 1
+      sQ = q00 + rD
+      invSQ = 1.0 / sQ
+      kQ0 = q00 * invSQ
+      kQ1 = q01 * invSQ
+      aStep00 = 1.0 - kQ0
+      aStep01 = (1.0 - kQ0) * dt
+      aStep10 = negate kQ1
+      aStep11 = 1.0 - kQ1 * dt
+      cStep00 = (1.0 - kQ0) * q00
+      cStep01 = (1.0 - kQ0) * q01
+      cStep11 = q11 - kQ1 * q01
+      jStep00 = invSQ
+      jStep01 = dt * invSQ
+      jStep11 = dt2 * invSQ
+      -- Prior prediction P_{0|-1} for P_0 = 2 * I_2
+      pp0_00 = 2.0 + 2.0 * dt2 + q00
+      pp0_01 = 2.0 * dt + q01
+      pp0_11 = 2.0 + q11
+      s0 = pp0_00 + rD
+      k0_0 = pp0_00 / s0
+      k0_1 = pp0_01 / s0
+      c0_00 = (1.0 - k0_0) * pp0_00
+      c0_01 = (1.0 - k0_0) * pp0_01
+      c0_11 = pp0_11 - k0_1 * pp0_01
+      mkAxisElems :: Expr Double -> Expr Double -> IxExpr ObsIx -> Tab StepIx (Kalman2DElem Expr)
+      mkAxisElems pInit vInit obsCol =
+        let mp0_0 = pInit + dt * vInit
+            mp0_1 = vInit
+         in forIx @StepIx $ \t ->
+              let y = obs ! IxPair t obsCol
+                  isFirst = ixOrd t .== 0
+                  -- t = 0: absorbed prior + first update -> A = 0, b = m_{0|0}, C = P_{0|0}, eta = 0, J = 0
+                  v0 = y - mp0_0
+                  b0_0 = mp0_0 + k0_0 * v0
+                  b0_1 = mp0_1 + k0_1 * v0
+               in Kalman2DElem
+                    (select isFirst 0.0 aStep00)
+                    (select isFirst 0.0 aStep01)
+                    (select isFirst 0.0 aStep10)
+                    (select isFirst 0.0 aStep11)
+                    (select isFirst b0_0 (kQ0 * y))
+                    (select isFirst b0_1 (kQ1 * y))
+                    (select isFirst c0_00 cStep00)
+                    (select isFirst c0_01 cStep01)
+                    (select isFirst c0_11 cStep11)
+                    (select isFirst 0.0 (y * invSQ))
+                    (select isFirst 0.0 (y * dt * invSQ))
+                    (select isFirst 0.0 jStep00)
+                    (select isFirst 0.0 jStep01)
+                    (select isFirst 0.0 jStep11)
+      filtX = assocScan (mkAxisElems 0.0 1.0 (IxConst 0))
+      filtY = assocScan (mkAxisElems 0.0 0.5 (IxConst 1))
+      axisStepNLL ::
+        Expr Double ->
+        Expr Double ->
+        Tab StepIx (Kalman2DElem Expr) ->
+        IxExpr ObsIx ->
+        IxExpr StepIx ->
+        Expr Double
+      axisStepNLL pInit vInit filt obsCol t =
+        let isFirst = ixOrd t .== 0
+            prevIdx = IxOrd (select isFirst 0 (ixOrd t - 1))
+            prevE = filt ! prevIdx
+            mPrev0 = select isFirst pInit (kfB0 prevE)
+            mPrev1 = select isFirst vInit (kfB1 prevE)
+            pPrev00 = select isFirst 2.0 (kfC00 prevE)
+            pPrev01 = select isFirst 0.0 (kfC01 prevE)
+            pPrev11 = select isFirst 2.0 (kfC11 prevE)
+            yPred = mPrev0 + dt * mPrev1
+            pPred00 = pPrev00 + 2.0 * dt * pPrev01 + dt2 * pPrev11 + q00
+            innov = (obs ! IxPair t obsCol) - yPred
+            sVal = pPred00 + rD
+         in 0.5 * (innov * innov / sVal + log sVal + lit (log (2.0 * pi)))
+      totalNLL =
+        sumIx @StepIx $ \t ->
+          axisStepNLL 0.0 1.0 filtX (IxConst 0) t
+            + axisStepNLL 0.0 0.5 filtY (IxConst 1) t
+      estPos =
+        forIx @(IxProd StepIx ObsIx) $ \(IxPair t c) ->
+          select (ixOrd c .== 0) (kfB0 (filtX ! t)) (kfB0 (filtY ! t))
+   in concatTab estPos (forIx @(IxFin 1) (\_ -> totalNLL))
 
 -- | Constant-velocity transition matrix @F(dt)@ (4x4).
 transitionMatrix :: Expr Double -> MatrixTab StateDim StateDim (Expr Double)
@@ -248,16 +463,16 @@ kalmanStepPure dt qVar rVar xPrev pPrev yObs =
       pUpd = forIx @(IxProd StIx StIx) (\ij -> (term1 ! ij) + (term2 ! ij))
    in (xUpd, pUpd, stepNLL)
 
--- | Step adapter for 'runIterateWithCtx' over @T = 60@ observations.
+-- | Step adapter for 'runIterateWithCtx' over @T = 256@ observations.
 kalmanStep ::
   Expr Int64 ->
   Tab KFCtx (Expr Double) ->
   Tab KFState (Expr Double) ->
   Tab (IxSum KFState KFDiag) (Expr Double)
 kalmanStep t ctx st =
-  let dt = ctx ! IxConst 120
-      qVar = ctx ! IxConst 121
-      rVar = ctx ! IxConst 122
+  let dt = ctx ! IxConst 512
+      qVar = ctx ! IxConst 513
+      rVar = ctx ! IxConst 514
       yObs =
         forIx @ObsIx $ \(IxOrd c) ->
           ctx ! IxOrd (2 * t + c)
@@ -321,23 +536,13 @@ runKalmanFilter opts cfg = do
       dt = kfDt cfg
       qVar = kfProcessStd cfg * kfProcessStd cfg
       rVar = kfObsStd cfg * kfObsStd cfg
-      ctxVec = obsFlat VS.++ VS.fromList [dt, qVar, rVar]
-      -- Initial state: x0 = [0, 0, 1, 0.5], P0 = 2 * I_4, cumNLL = 0
-      p0List = [if r == c then 2.0 else 0.0 | r <- [0 :: Int .. 3], c <- [0 :: Int .. 3]]
-      st0 = VS.fromList ([0.0, 0.0, 1.0, 0.5] ++ p0List ++ [0.0])
+      paramsVec = VS.fromList [dt, qVar, rVar]
 
-  (finalSt, diags) <-
-    runIterateWithCtx @KFCtx @KFState @KFDiag
-      opts
-      bCfg
-      emptyDimEnv
-      60
-      kalmanStep
-      ctxVec
-      st0
+  -- Run parallel-in-time associative scan Kalman filter + NLL in a single compiled launch
+  parOut <- runTensorWith opts bCfg emptyDimEnv kalmanParallelFilter paramsVec obsFlat
 
-  let estPts = [(diags VS.! (5 * t), diags VS.! (5 * t + 1)) | t <- [0 .. 59]]
-      totalNLL = finalSt VS.! 20
+  let estPts = [(parOut VS.! (2 * t), parOut VS.! (2 * t + 1)) | t <- [0 .. 255]]
+      totalNLL = parOut VS.! 512
       rmseOf ps =
         sqrt $
           sum [(x1 - x2) ^ (2 :: Int) + (y1 - y2) ^ (2 :: Int) | ((x1, y1), (x2, y2)) <- zip truePts ps]

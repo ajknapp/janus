@@ -214,19 +214,42 @@ packClusterOrderFullWithConfig p2Cfg mSolverCfg layouts layoutDims outputDigs al
           )
           Map.empty
           stepDeps
+      resolveA d = case Map.lookup d aliases of
+        Just d' | d' /= d -> resolveA d'
+        _ -> d
       physElems dig nEl =
         case (Map.lookup dig layouts, Map.lookup dig layoutDims) of
           (Just lay, Just ds) -> layoutPhysicalSize ds lay
           _ -> nEl
-      bufIntervals =
-        [ ( idx,
-            Map.findWithDefault idx dig lastUseMap,
-            Left (dig, physElems dig nEl, eB),
-            align64 (physElems dig nEl * eB)
+      -- Group manifest outputs by canonical alias digest so in-place aliased
+      -- buffers (e.g. NRunST -> NRunST handoff) share ONE merged liveness
+      -- interval [minDef, maxLastUse] or 0 scratch when targeting direct outputs!
+      canonBufMap =
+        foldl'
+          ( \acc (idx, cl) ->
+              foldl'
+                ( \m (dig, nEl, eB) ->
+                    let cd = resolveA dig
+                        endI = max idx (Map.findWithDefault idx cd lastUseMap)
+                        pEl = physElems cd nEl
+                        sz = align64 (pEl * eB)
+                     in if Set.member cd outputDigs
+                          then m
+                          else
+                            Map.insertWith
+                              (\(d1, e1, p1, eb1, s1) (d2, e2, p2, eb2, s2) -> (min d1 d2, max e1 e2, max p1 p2, max eb1 eb2, max s1 s2))
+                              cd
+                              (idx, endI, pEl, eB, sz)
+                              m
+                )
+                acc
+                (clusterManifestOutputs cl)
           )
-          | (idx, cl) <- zip [0 :: Int ..] ordered,
-            (dig, nEl, eB) <- clusterManifestOutputs cl,
-            not (Set.member dig outputDigs)
+          Map.empty
+          (zip [0 :: Int ..] ordered)
+      bufIntervals =
+        [ (dI, eI, Left (cd, pEl, eB), sz)
+          | (cd, (dI, eI, pEl, eB, sz)) <- Map.toList canonBufMap
         ]
       extraIntervals =
         [ ( idx,
@@ -475,16 +498,31 @@ evalTheoreticalLivePeakBytes layouts layoutDims outputDigs aliases ordered =
           (\acc (idx, deps) -> foldl' (\m dep -> Map.insertWith max dep idx m) acc (Set.toList deps))
           Map.empty
           stepDeps
+      resolveA d = case Map.lookup d aliases of
+        Just d' | d' /= d -> resolveA d'
+        _ -> d
       physElems dig nEl =
         case (Map.lookup dig layouts, Map.lookup dig layoutDims) of
           (Just lay, Just ds) -> layoutPhysicalSize ds lay
           _ -> nEl
-      intervals =
-        [ (idx, Map.findWithDefault idx dig lastUseMap, align64 (physElems dig nEl * eB))
-          | (idx, cl) <- zip [0 :: Int ..] ordered,
-            (dig, nEl, eB) <- clusterManifestOutputs cl,
-            not (Set.member dig outputDigs)
-        ]
+      canonMap =
+        foldl'
+          ( \acc (idx, cl) ->
+              foldl'
+                ( \m (dig, nEl, eB) ->
+                    let cd = resolveA dig
+                        endI = max idx (Map.findWithDefault idx cd lastUseMap)
+                        sz = align64 (physElems cd nEl * eB)
+                     in if Set.member cd outputDigs
+                          then m
+                          else Map.insertWith (\(d1, e1, s1) (d2, e2, s2) -> (min d1 d2, max e1 e2, max s1 s2)) cd (idx, endI, sz) m
+                )
+                acc
+                (clusterManifestOutputs cl)
+          )
+          Map.empty
+          (zip [0 :: Int ..] ordered)
+      intervals = Map.elems canonMap
    in foldl'
         max
         0

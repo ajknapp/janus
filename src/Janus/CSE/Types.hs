@@ -73,6 +73,7 @@ module Janus.CSE.Types
 
     -- * Pure Expression AST (`CSEExp`)
     ShortCircuitOp (..),
+    ConstVal (..),
     ExpMeta (..),
     expMeta,
     PureFunDef (..),
@@ -80,7 +81,9 @@ module Janus.CSE.Types
     CSEExp (..),
     mkExpVar,
     mkExpLit,
+    mkExpConstLit,
     mkExpOp,
+    mkExpOpWithConst,
     mkExpZeroCostOp,
     mkExpListOp,
     mkExpShortCircuit,
@@ -614,12 +617,20 @@ data ShortCircuitOp
   | SCLor
   deriving stock (Eq, Ord, Show)
 
+-- | Exact compile-time constant value tracked by 'ExpMeta' for exact integer
+-- and boolean constant folding & dead-branch \/ trip-1-loop elimination.
+data ConstVal
+  = CVBool !Bool
+  | CVInt !Integer
+  deriving stock (Eq, Ord, Show)
+
 data ExpMeta (e :: K.Type -> K.Type) (a :: K.Type) = ExpMeta
   { emDigest :: !Digest,
     emFreeVars :: !(Set.Set VarKey),
     emHasTrapOrFix :: !Bool,
     emIsTrivial :: !Bool,
-    emBind :: !(Maybe (TR.TypeRep a, BindCap e a))
+    emBind :: !(Maybe (TR.TypeRep a, BindCap e a)),
+    emConstVal :: !(Maybe ConstVal)
   }
 
 -- | Pure local recursive function descriptor created by 'Janus.Fix.fun'.
@@ -795,7 +806,8 @@ mkExpVar vid@(VarId k tr mbCap) =
             emFreeVars = Set.singleton k,
             emHasTrapOrFix = False,
             emIsTrivial = True,
-            emBind = mbBind
+            emBind = mbBind,
+            emConstVal = Nothing
           }
    in ExpVar meta vid
 
@@ -813,9 +825,53 @@ mkExpLit tag imms mbBind val =
             emFreeVars = Set.empty,
             emHasTrapOrFix = False,
             emIsTrivial = True,
-            emBind = mbBind
+            emBind = mbBind,
+            emConstVal = Nothing
           }
    in ExpLit meta val
+
+mkExpConstLit ::
+  ConstVal ->
+  BS.ByteString ->
+  [BS.ByteString] ->
+  Maybe (TR.TypeRep a, BindCap e a) ->
+  e a ->
+  CSEExp e a
+mkExpConstLit cv tag imms mbBind val =
+  let d = mkNodeDigest ("Lit:" <> tag) (bindImms mbBind <> imms) []
+      meta =
+        ExpMeta
+          { emDigest = d,
+            emFreeVars = Set.empty,
+            emHasTrapOrFix = False,
+            emIsTrivial = True,
+            emBind = mbBind,
+            emConstVal = Just cv
+          }
+   in ExpLit meta val
+
+mkExpOpWithConst ::
+  Maybe ConstVal ->
+  BS.ByteString ->
+  [BS.ByteString] ->
+  Bool ->
+  Maybe (TR.TypeRep a, BindCap e a) ->
+  HArgs (CSEExp e) ts ->
+  (HArgs e ts -> e a) ->
+  CSEExp e a
+mkExpOpWithConst mConst tag imms canTrap mbBind args eval =
+  let fullImms = bindImms mbBind <> imms
+      d = mkNodeDigest ("Op:" <> tag) fullImms (hargsDigests args)
+      meta =
+        ExpMeta
+          { emDigest = d,
+            emFreeVars = hargsFreeVars args,
+            emHasTrapOrFix = canTrap || hargsHasTrapOrFix args,
+            emIsTrivial = False,
+            emBind = mbBind,
+            emConstVal = mConst
+          }
+   in ExpOp meta tag imms canTrap False args eval
 
 mkExpOp ::
   BS.ByteString ->
@@ -825,18 +881,7 @@ mkExpOp ::
   HArgs (CSEExp e) ts ->
   (HArgs e ts -> e a) ->
   CSEExp e a
-mkExpOp tag imms canTrap mbBind args eval =
-  let fullImms = bindImms mbBind <> imms
-      d = mkNodeDigest ("Op:" <> tag) fullImms (hargsDigests args)
-      meta =
-        ExpMeta
-          { emDigest = d,
-            emFreeVars = hargsFreeVars args,
-            emHasTrapOrFix = canTrap || hargsHasTrapOrFix args,
-            emIsTrivial = False,
-            emBind = mbBind
-          }
-   in ExpOp meta tag imms canTrap False args eval
+mkExpOp = mkExpOpWithConst Nothing
 
 mkExpZeroCostOp ::
   BS.ByteString ->
@@ -854,7 +899,8 @@ mkExpZeroCostOp tag imms mbBind args eval =
             emFreeVars = hargsFreeVars args,
             emHasTrapOrFix = hargsHasTrapOrFix args,
             emIsTrivial = True,
-            emBind = mbBind
+            emBind = mbBind,
+            emConstVal = Nothing
           }
    in ExpOp meta tag imms False True args eval
 
@@ -874,7 +920,8 @@ mkExpListOp tag imms mbBind xs eval =
             emFreeVars = foldMap (emFreeVars . expMeta) xs,
             emHasTrapOrFix = any (emHasTrapOrFix . expMeta) xs,
             emIsTrivial = False,
-            emBind = mbBind
+            emBind = mbBind,
+            emConstVal = Nothing
           }
    in ExpListOp meta tag imms xs eval
 
@@ -885,20 +932,31 @@ mkExpShortCircuit ::
   (e Bool -> e Bool -> e Bool) ->
   CSEExp e Bool
 mkExpShortCircuit op lhs rhs eval =
-  let tag = case op of
-        SCLand -> "SC:land"
-        SCLor -> "SC:lor"
-      mbBind = Just (TR.typeRep @Bool, BindBool)
-      d = mkNodeDigest tag (bindImms mbBind) [emDigest (expMeta lhs), emDigest (expMeta rhs)]
-      meta =
-        ExpMeta
-          { emDigest = d,
-            emFreeVars = Set.union (emFreeVars (expMeta lhs)) (emFreeVars (expMeta rhs)),
-            emHasTrapOrFix = emHasTrapOrFix (expMeta lhs) || emHasTrapOrFix (expMeta rhs),
-            emIsTrivial = False,
-            emBind = mbBind
-          }
-   in ExpShortCircuit meta op lhs rhs eval
+  case (op, emConstVal (expMeta lhs), emConstVal (expMeta rhs)) of
+    (SCLand, Just (CVBool True), _) -> rhs
+    (SCLand, Just (CVBool False), _) -> lhs
+    (SCLand, _, Just (CVBool True)) -> lhs
+    (SCLand, _, Just (CVBool False)) | not (emHasTrapOrFix (expMeta lhs)) -> rhs
+    (SCLor, Just (CVBool True), _) -> lhs
+    (SCLor, Just (CVBool False), _) -> rhs
+    (SCLor, _, Just (CVBool False)) -> lhs
+    (SCLor, _, Just (CVBool True)) | not (emHasTrapOrFix (expMeta lhs)) -> rhs
+    _ ->
+      let tag = case op of
+            SCLand -> "SC:land"
+            SCLor -> "SC:lor"
+          mbBind = Just (TR.typeRep @Bool, BindBool)
+          d = mkNodeDigest tag (bindImms mbBind) [emDigest (expMeta lhs), emDigest (expMeta rhs)]
+          meta =
+            ExpMeta
+              { emDigest = d,
+                emFreeVars = Set.union (emFreeVars (expMeta lhs)) (emFreeVars (expMeta rhs)),
+                emHasTrapOrFix = emHasTrapOrFix (expMeta lhs) || emHasTrapOrFix (expMeta rhs),
+                emIsTrivial = False,
+                emBind = mbBind,
+                emConstVal = Nothing
+              }
+       in ExpShortCircuit meta op lhs rhs eval
 
 mkExpCond ::
   TR.TypeRep a ->
@@ -909,29 +967,34 @@ mkExpCond ::
   (e Bool -> e a -> e a -> e a) ->
   CSEExp e a
 mkExpCond tr cap c t f eval =
-  let mbBind = Just (tr, cap)
-      d =
-        mkNodeDigest
-          "Cond"
-          [encodeTypeRep tr]
-          [emDigest (expMeta c), emDigest (expMeta t), emDigest (expMeta f)]
-      meta =
-        ExpMeta
-          { emDigest = d,
-            emFreeVars =
-              Set.unions
-                [ emFreeVars (expMeta c),
-                  emFreeVars (expMeta t),
-                  emFreeVars (expMeta f)
-                ],
-            emHasTrapOrFix =
-              emHasTrapOrFix (expMeta c)
-                || emHasTrapOrFix (expMeta t)
-                || emHasTrapOrFix (expMeta f),
-            emIsTrivial = False,
-            emBind = mbBind
-          }
-   in ExpCondNode meta c t f eval
+  case emConstVal (expMeta c) of
+    Just (CVBool True) -> t
+    Just (CVBool False) -> f
+    _ ->
+      let mbBind = Just (tr, cap)
+          d =
+            mkNodeDigest
+              "Cond"
+              [encodeTypeRep tr]
+              [emDigest (expMeta c), emDigest (expMeta t), emDigest (expMeta f)]
+          meta =
+            ExpMeta
+              { emDigest = d,
+                emFreeVars =
+                  Set.unions
+                    [ emFreeVars (expMeta c),
+                      emFreeVars (expMeta t),
+                      emFreeVars (expMeta f)
+                    ],
+                emHasTrapOrFix =
+                  emHasTrapOrFix (expMeta c)
+                    || emHasTrapOrFix (expMeta t)
+                    || emHasTrapOrFix (expMeta f),
+                emIsTrivial = False,
+                emBind = mbBind,
+                emConstVal = Nothing
+              }
+       in ExpCondNode meta c t f eval
 
 mkExpUserLet ::
   forall e a b.
@@ -974,7 +1037,8 @@ mkExpCSELet vid@(VarId vKey trA _) capA trB capB rhs body =
             emFreeVars = fvs,
             emHasTrapOrFix = emHasTrapOrFix (expMeta rhs) || emHasTrapOrFix (expMeta body),
             emIsTrivial = False,
-            emBind = mbBind
+            emBind = mbBind,
+            emConstVal = Nothing
           }
    in ExpLetNode meta vid capA capB rhs body
 
@@ -993,7 +1057,8 @@ mkExpFixCall pfd args =
             emFreeVars = hargsFreeVars args,
             emHasTrapOrFix = True,
             emIsTrivial = False,
-            emBind = mbBind
+            emBind = mbBind,
+            emConstVal = Nothing
           }
    in ExpFixCall meta pfd args
 

@@ -1,13 +1,19 @@
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE DerivingStrategies #-}
+{-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE StandaloneDeriving #-}
 {-# LANGUAGE TypeApplications #-}
 
 -- | Sierpinski triangle via Chaos Game IFS in @Janus.Tensor@ (ported from Dex
 -- @sierpinski.dx@).
 --
--- Purely functional implementation via 'scanIx': at each step @t@, a random
--- vertex of the equilateral triangle @(0, 0)@, @(1, 0)@, @(0.5, sqrt 0.75)@ is
--- drawn with 'randIndex' and the state transitions via @p_{t+1} = 0.5*(p_t + v)@.
+-- Purely functional parallel implementation via 'assocScan': at each step @t@,
+-- a random vertex of the equilateral triangle @(0, 0)@, @(1, 0)@, @(0.5, sqrt 0.75)@
+-- is drawn with 'randIndex' and the linear affine recurrence
+-- @p_{t+1} = 0.5 * p_t + 0.5 * v_t@ is solved in @O(log N)@ parallel depth
+-- using an HKD 'JanusStruct' 2D affine monoid.
 module Janus.Examples.Sierpinski
   ( SierpinskiConfig (..),
     defaultSierpinskiConfig,
@@ -19,9 +25,11 @@ module Janus.Examples.Sierpinski
 where
 
 import Control.Monad (when)
+import Data.Functor.Identity (Identity)
 import Data.Maybe (fromMaybe)
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
+import GHC.Generics (Generic)
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
@@ -39,7 +47,9 @@ import Janus.Tensor
     Expr,
     IxDyn,
     IxExpr (IxOrd, IxPair),
+    JanusStruct,
     TensorTab,
+    assocScan,
     bindDim,
     castT,
     emptyDimEnv,
@@ -47,12 +57,37 @@ import Janus.Tensor
     ixOrd,
     lit,
     randIndex,
-    scanIx,
     select,
     (!),
     (.==),
   )
 import System.FilePath ((</>))
+
+-- | Non-commutative 2D isotropic affine map @(x, y) -> (a*x + bx, a*y + by)@,
+-- forming an associative 'Monoid' for parallel Chaos Game prefix scanning.
+data Affine2D f = Affine2D
+  { affA :: !(f Double),
+    affBx :: !(f Double),
+    affBy :: !(f Double)
+  }
+  deriving stock (Generic)
+
+deriving stock instance Eq (Affine2D Identity)
+
+deriving stock instance Show (Affine2D Identity)
+
+instance JanusStruct Affine2D
+
+instance Semigroup (Affine2D Expr) where
+  l <> r =
+    Affine2D
+      { affA = affA r * affA l,
+        affBx = affA r * affBx l + affBx r,
+        affBy = affA r * affBy l + affBy r
+      }
+
+instance Monoid (Affine2D Expr) where
+  mempty = Affine2D {affA = 1.0, affBx = 0.0, affBy = 0.0}
 
 -- | Configuration parameters for the Sierpinski Chaos Game example.
 newtype SierpinskiConfig = SierpinskiConfig
@@ -69,20 +104,22 @@ validateConfig cfg =
   when (scSteps cfg <= 0) $
     ioError (userError ("sierpinski: steps must be positive, got " ++ show (scSteps cfg)))
 
--- | Purely functional Chaos Game trajectory @[N, 2]@ via 'scanIx'.
+-- | Purely functional parallel Chaos Game trajectory @[N, 2]@ via 'assocScan'
+-- over the 'Affine2D' monoid (single-pass O(N) 2-pass Argobots scan on CPU;
+-- parallel Kogge-Stone on CUDA).
 sierpinskiPoints ::
   Expr Word64 ->
   TensorTab '[Dyn "N", Sta 2] (Expr Double)
 sierpinskiPoints seed =
-  let choices = forIx @(IxDyn "N") $ \t -> randIndex seed (castT (ixOrd t)) (lit 3)
-      vx = forIx @(IxDyn "N") $ \t ->
-        let idx = choices ! t
-         in select (idx .== 0) 0.0 (select (idx .== 1) 1.0 0.5)
-      vy = forIx @(IxDyn "N") $ \t ->
-        select ((choices ! t) .== 2) (lit (sqrt 0.75)) 0.0
-      xs = scanIx 0.0 vx (\p v -> 0.5 * (p + v))
-      ys = scanIx 0.0 vy (\p v -> 0.5 * (p + v))
-   in forIx $ \(IxPair i (IxOrd c)) -> select (c .== 0) (xs ! i) (ys ! i)
+  let steps = forIx @(IxDyn "N") $ \t ->
+        let idx = randIndex seed (castT (ixOrd t)) (lit 3)
+            vx = select (idx .== 0) 0.0 (select (idx .== 1) 1.0 0.5)
+            vy = select (idx .== 2) (lit (sqrt 0.75)) 0.0
+         in Affine2D {affA = 0.5, affBx = 0.5 * vx, affBy = 0.5 * vy}
+      scanned = assocScan steps
+   in forIx $ \(IxPair i (IxOrd c)) ->
+        let st = scanned ! i
+         in select (c .== 0) (affBx st) (affBy st)
 
 -- | Execute 'sierpinskiPoints' on the backend selected by 'CommonOpts'.
 runSierpinski :: CommonOpts -> SierpinskiConfig -> IO (VS.Vector Double)

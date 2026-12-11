@@ -58,7 +58,6 @@ import Janus.Tensor
     IxFin,
     IxProd,
     IxSum,
-    IxUnit,
     MatrixTab,
     Tab,
     VectorTab,
@@ -78,6 +77,8 @@ import Janus.Tensor.AD (decomposeSymOperator, forwardDOF, forwardDOFTab, hessian
 import System.FilePath ((</>))
 import System.Random.SplitMix (mkSMGen, nextDouble)
 import Text.Printf (printf)
+
+type NGrid = 16
 
 type NHid = 8
 
@@ -148,23 +149,23 @@ waveFactorL c =
 waveMetricD :: VectorTab 2 (Expr Double)
 waveMetricD = tabFromList @(IxFin 2) [1.0, -1.0]
 
--- | Mean-squared D'Alembert PDE residual over @7 x 7 = 49@ space-time points
+-- | Mean-squared D'Alembert PDE residual over @16 x 16 = 256@ space-time points
 -- computed in ONE batched pass via 'forwardDOFTab' over a 2D shift @delta = [0, 0]@.
 wavePDELoss :: Expr Double -> VectorTab NParams (Expr Double) -> Expr Double
 wavePDELoss c params =
   let lWave = waveFactorL c
       dWave = waveMetricD
-      evalBatch :: VectorTab 2 (Expr Double) -> MatrixTab 7 7 (Expr Double)
+      evalBatch :: VectorTab 2 (Expr Double) -> MatrixTab NGrid NGrid (Expr Double)
       evalBatch delta =
         let dtShift = delta ! IxConst 0
             dxShift = delta ! IxConst 1
-         in forIx @(IxProd (IxFin 7) (IxFin 7)) $ \(IxPair (IxOrd it) (IxOrd ix)) ->
-              let t = (castT it + 0.5) / 7.0 + dtShift
-                  x = (castT ix + 1.0) / 8.0 + dxShift
+         in forIx @(IxProd (IxFin NGrid) (IxFin NGrid)) $ \(IxPair (IxOrd it) (IxOrd ix)) ->
+              let t = (castT it + 0.5) / 16.0 + dtShift
+                  x = (castT ix + 1.0) / 17.0 + dxShift
                in waveAnsatz params (tabFromList @(IxFin 2) [t, x])
       (_, _, boxGrid) = forwardDOFTab lWave dWave evalBatch (tabFromList @(IxFin 2) [0.0, 0.0])
-      totalSq = sumIx @(IxProd (IxFin 7) (IxFin 7)) (\ij -> let b = boxGrid ! ij in b * b)
-   in totalSq / 49.0
+      totalSq = sumIx @(IxProd (IxFin NGrid) (IxFin NGrid)) (\ij -> let b = boxGrid ! ij in b * b)
+   in totalSq / 256.0
 
 waveAdamStep ::
   Expr Double ->
@@ -192,12 +193,52 @@ waveAdamStep c lr t st =
       diag = tabFromList @WaveDiag [lossVal, norm g]
    in concatTab nextSt diag
 
-evalWaveGrid32 :: VectorTab NParams (Expr Double) -> MatrixTab 32 32 (Expr Double)
-evalWaveGrid32 params =
-  forIx @(IxProd (IxFin 32) (IxFin 32)) $ \(IxPair (IxOrd row) (IxOrd col)) ->
-    let t = castT row / 31.0
-        x = castT col / 31.0
-     in waveAnsatz params (tabFromList @(IxFin 2) [t, x])
+probeDOFBundle ::
+  Tab (IxProd (IxFin 2) (IxProd (IxFin 2) (IxFin 2))) (Expr Double) ->
+  MatrixTab 2 2 (Expr Double) ->
+  VectorTab NParams (Expr Double) ->
+  VectorTab 2 (Expr Double) ->
+  VectorTab 6 (Expr Double)
+probeDOFBundle lPair dPair params tx =
+  let lWave = forIx @(IxProd (IxFin 2) (IxFin 2)) (\rc -> lPair ! IxPair (IxConst 0) rc)
+      lAniso = forIx @(IxProd (IxFin 2) (IxFin 2)) (\rc -> lPair ! IxPair (IxConst 1) rc)
+      dWave = forIx @(IxFin 2) (\k -> dPair ! IxPair (IxConst 0) k)
+      dAniso = forIx @(IxFin 2) (\k -> dPair ! IxPair (IxConst 1) k)
+      (_, _, sWave) = forwardDOF @(IxFin 2) lWave dWave (waveAnsatz params) tx
+      (_, _, sAniso) = forwardDOF @(IxFin 2) lAniso dAniso (waveAnsatz params) tx
+      h = hessian (waveAnsatz params) tx
+   in tabFromList @(IxFin 6)
+        [ sWave,
+          sAniso,
+          h ! IxPair (IxConst 0) (IxConst 0),
+          h ! IxPair (IxConst 0) (IxConst 1),
+          h ! IxPair (IxConst 1) (IxConst 0),
+          h ! IxPair (IxConst 1) (IxConst 1)
+        ]
+
+evalFinalWave ::
+  Expr Double ->
+  VectorTab NParams (Expr Double) ->
+  Tab (IxSum (IxFin 2) (IxProd (IxFin 32) (IxFin 32))) (Expr Double)
+evalFinalWave c params =
+  let finLoss = wavePDELoss c params
+      fieldGrid =
+        forIx @(IxProd (IxFin 32) (IxFin 32)) $ \(IxPair (IxOrd row) (IxOrd col)) ->
+          let t = castT row / 31.0
+              x = castT col / 31.0
+           in waveAnsatz params (tabFromList @(IxFin 2) [t, x])
+      l2Err =
+        sqrt $
+          sumIx @(IxProd (IxFin 32) (IxFin 32))
+            ( \ij@(IxPair (IxOrd row) (IxOrd col)) ->
+                let t = castT row / 31.0
+                    x = castT col / 31.0
+                    exactVal = cos (lit pi * c * t) * sin (lit pi * x)
+                    d = (fieldGrid ! ij) - exactVal
+                 in d * d
+            )
+            / 1024.0
+   in concatTab (tabFromList @(IxFin 2) [finLoss, l2Err]) fieldGrid
 
 initWaveParams :: Word64 -> VS.Vector Double
 initWaveParams seed =
@@ -216,27 +257,17 @@ runWaveDOF opts cfg = do
       st0 = p0 VS.++ VS.replicate (2 * 33) 0.0
       probeTX = VS.fromList [0.43, 0.62 :: Double]
 
-  -- 1. Verify indefinite Lorentzian wave operator via decomposeSymOperator + forwardDOF vs tr(A * H)
+  -- 1. Verify indefinite Lorentzian wave & anisotropic operators in ONE fused launch
   let aWaveList = [1.0, 0.0, 0.0, -(cVal * cVal)]
       (_, lWaveList, dWaveList) = decomposeSymOperator 2 1.0e-12 aWaveList
       aAnisoList = [1.4, 0.6, 0.6, 0.9]
       (_, lAnisoList, dAnisoList) = decomposeSymOperator 2 1.0e-12 aAnisoList
-      evalDOF lVec dVec =
-        fmap (VS.! 0) $
-          runTensorWith
-            opts
-            bCfg
-            emptyDimEnv
-            (\lM dV p tx -> forIx @IxUnit (\_ -> let (_, _, s) = forwardDOF @(IxFin 2) lM dV (waveAnsatz p) tx in s))
-            (VS.fromList lVec)
-            (VS.fromList dVec)
-            p0
-            probeTX
-
-  dofWave <- evalDOF lWaveList dWaveList
-  dofAniso <- evalDOF lAnisoList dAnisoList
-  hessMat <- runTensorWith opts bCfg emptyDimEnv (\p tx -> hessian (waveAnsatz p) tx) p0 probeTX
-  let trAH aList = sum [aList !! k * (hessMat VS.! k) | k <- [0 .. 3]]
+      lPairVec = VS.fromList (lWaveList ++ lAnisoList)
+      dPairVec = VS.fromList (dWaveList ++ dAnisoList)
+  probeOut <- runTensorWith opts bCfg emptyDimEnv probeDOFBundle lPairVec dPairVec p0 probeTX
+  let dofWave = probeOut VS.! 0
+      dofAniso = probeOut VS.! 1
+      trAH aList = sum [aList !! k * (probeOut VS.! (2 + k)) | k <- [0 .. 3]]
       waveParityErr = abs (dofWave - trAH aWaveList)
       anisoParityErr = abs (dofAniso - trAH aAnisoList)
 
@@ -251,22 +282,10 @@ runWaveDOF opts cfg = do
       st0
 
   let finalParams = VS.slice 0 33 finalSt
-  finalLoss <-
-    fmap (VS.! 0) $
-      runTensorWith opts bCfg emptyDimEnv (\p -> forIx @IxUnit (\_ -> wavePDELoss (lit cVal) p)) finalParams
-  fieldGrid <- runTensorWith opts bCfg emptyDimEnv evalWaveGrid32 finalParams
-
-  let exactGrid =
-        VS.generate (32 * 32) $ \idx ->
-          let row = idx `div` 32
-              col = idx `mod` 32
-              t = fromIntegral row / 31.0
-              x = fromIntegral col / 31.0
-           in cos (pi * cVal * t) * sin (pi * x)
-      l2Err =
-        sqrt $
-          VS.sum (VS.zipWith (\a b -> (a - b) * (a - b)) fieldGrid exactGrid)
-            / fromIntegral (VS.length exactGrid)
+  finalOut <- runTensorWith opts bCfg emptyDimEnv (evalFinalWave (lit cVal)) finalParams
+  let finalLoss = finalOut VS.! 0
+      l2Err = finalOut VS.! 1
+      fieldGrid = VS.slice 2 (32 * 32) finalOut
       trace =
         [(s, diags VS.! (2 * s), diags VS.! (2 * s + 1)) | s <- [0 .. wdSteps cfg - 1]]
           ++ [(wdSteps cfg, finalLoss, 0.0)]

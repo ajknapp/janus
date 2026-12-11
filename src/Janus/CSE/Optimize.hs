@@ -61,25 +61,30 @@ where
 
 import Control.Applicative (Const (..))
 import Control.Monad.State.Strict (State, evalState, execState, get, gets, modify', put, runState)
+import qualified Data.ByteString as BS
 import Data.Coerce (Coercible)
 import qualified Data.Dependent.HashMap as DHM
 import Data.Foldable (toList)
 import Data.Functor.Identity (Identity (..))
+import Data.Int (Int16, Int32, Int64, Int8)
 import qualified Data.IntMap.Strict as IntMap
 import qualified Data.IntSet as IntSet
 import qualified Data.Kind as K
 import qualified Data.Map.Strict as Map
+import Data.Maybe (isJust)
 import Data.Proxy (Proxy (..))
 import qualified Data.Sequence as Seq
 import qualified Data.Set as Set
 import Data.Type.Equality ((:~:) (Refl), testEquality)
 import Data.Typeable (Typeable)
+import Data.Word (Word16, Word32, Word64, Word8)
 import Foreign.Ptr (Ptr)
 import GHC.Generics
 import GHC.TypeNats (KnownNat, Nat)
 import Janus.Backend.C.CUDA.Types (mapCUDAThreadInfo)
 import Janus.Backend.C.Target (TargetFeatureMap)
 import Janus.CSE.Types
+import Janus.Command.Range (LoopHint (..))
 import Janus.Command.Ref (CmdRef (..))
 import Janus.Command.TicToc (Tic (..), Toc (..))
 import Janus.Control.Reader.Base (ExpNewtype (..))
@@ -1264,39 +1269,487 @@ rewriteImmediate cs siteIdx act site expr =
 
 type CopyMap e = Map.Map VarKey (SomeCSEExp e)
 
+wrapIntRep :: TR.TypeRep a -> Integer -> Maybe Integer
+wrapIntRep tr n
+  | Just Refl <- testEquality tr (TR.typeRep @Int64) = Just (toInteger (fromInteger n :: Int64))
+  | Just Refl <- testEquality tr (TR.typeRep @Int32) = Just (toInteger (fromInteger n :: Int32))
+  | Just Refl <- testEquality tr (TR.typeRep @Int16) = Just (toInteger (fromInteger n :: Int16))
+  | Just Refl <- testEquality tr (TR.typeRep @Int8) = Just (toInteger (fromInteger n :: Int8))
+  | Just Refl <- testEquality tr (TR.typeRep @Word64) = Just (toInteger (fromInteger n :: Word64))
+  | Just Refl <- testEquality tr (TR.typeRep @Word32) = Just (toInteger (fromInteger n :: Word32))
+  | Just Refl <- testEquality tr (TR.typeRep @Word16) = Just (toInteger (fromInteger n :: Word16))
+  | Just Refl <- testEquality tr (TR.typeRep @Word8) = Just (toInteger (fromInteger n :: Word8))
+  | otherwise = Nothing
+
+isSignedMinRep :: TR.TypeRep a -> Integer -> Bool
+isSignedMinRep tr n
+  | Just Refl <- testEquality tr (TR.typeRep @Int64) = n == toInteger (minBound :: Int64)
+  | Just Refl <- testEquality tr (TR.typeRep @Int32) = n == toInteger (minBound :: Int32)
+  | Just Refl <- testEquality tr (TR.typeRep @Int16) = n == toInteger (minBound :: Int16)
+  | Just Refl <- testEquality tr (TR.typeRep @Int8) = n == toInteger (minBound :: Int8)
+  | otherwise = False
+
+mkSubstOp ::
+  forall e a ts.
+  ExpMeta e a ->
+  BS.ByteString ->
+  [BS.ByteString] ->
+  Bool ->
+  HArgs (CSEExp e) ts ->
+  (HArgs e ts -> e a) ->
+  CSEExp e a
+mkSubstOp meta tag imms canTrap args eval =
+  case (emBind meta, args) of
+    (Just (trRes, _), HCons x (HCons y HNil)) ->
+      let mx = expMeta x
+          my = expMeta y
+          sameX :: Maybe (CSEExp e a)
+          sameX = case emBind mx of
+            Just (trX, _) | Just Refl <- testEquality trX trRes -> Just x
+            _ -> Nothing
+          sameY :: Maybe (CSEExp e a)
+          sameY = case emBind my of
+            Just (trY, _) | Just Refl <- testEquality trY trRes -> Just y
+            _ -> Nothing
+          isIntRes = isJust (wrapIntRep trRes 0)
+       in case (tag, emConstVal mx, emConstVal my) of
+            ("Num.+", _, Just (CVInt 0)) | isIntRes, Just r <- sameX -> r
+            ("Num.+", Just (CVInt 0), _) | isIntRes, Just r <- sameY -> r
+            ("Num.+", Just (CVInt cx), Just (CVInt cy)) | Just w <- wrapIntRep trRes (cx + cy) ->
+              mkExpOpWithConst (Just (CVInt w)) tag imms canTrap (emBind meta) args eval
+            ("Num.-", _, Just (CVInt 0)) | isIntRes, Just r <- sameX -> r
+            ("Num.-", Just (CVInt cx), Just (CVInt cy)) | Just w <- wrapIntRep trRes (cx - cy) ->
+              mkExpOpWithConst (Just (CVInt w)) tag imms canTrap (emBind meta) args eval
+            ("Num.*", _, Just (CVInt 1)) | isIntRes, Just r <- sameX -> r
+            ("Num.*", Just (CVInt 1), _) | isIntRes, Just r <- sameY -> r
+            ("Num.*", _, Just (CVInt 0)) | isIntRes, not (emHasTrapOrFix mx), Just r <- sameY -> r
+            ("Num.*", Just (CVInt 0), _) | isIntRes, not (emHasTrapOrFix my), Just r <- sameX -> r
+            ("Num.*", Just (CVInt cx), Just (CVInt cy)) | Just w <- wrapIntRep trRes (cx * cy) ->
+              mkExpOpWithConst (Just (CVInt w)) tag imms canTrap (emBind meta) args eval
+            ("ExpIntegral.quotient", _, Just (CVInt 1)) | isIntRes, Just r <- sameX -> r
+            ("ExpIntegral.quotient", Just (CVInt cx), Just (CVInt cy))
+              | cy /= 0 && not (cy == -1 && isSignedMinRep trRes cx),
+                Just w <- wrapIntRep trRes (cx `quot` cy) ->
+                  mkExpOpWithConst (Just (CVInt w)) tag imms canTrap (emBind meta) args eval
+            ("ExpIntegral.remainder", Just (CVInt cx), Just (CVInt cy))
+              | cy /= 0 && not (cy == -1 && isSignedMinRep trRes cx),
+                Just w <- wrapIntRep trRes (cx `rem` cy) ->
+                  mkExpOpWithConst (Just (CVInt w)) tag imms canTrap (emBind meta) args eval
+            ("ExpPtr.ptrAdd", _, Just (CVInt 0)) | Just r <- sameX -> r
+            ("ExpOrd.lt", Just (CVInt cx), Just (CVInt cy)) ->
+              mkExpOpWithConst (Just (CVBool (cx < cy))) tag imms canTrap (emBind meta) args eval
+            ("ExpOrd.le", Just (CVInt cx), Just (CVInt cy)) ->
+              mkExpOpWithConst (Just (CVBool (cx <= cy))) tag imms canTrap (emBind meta) args eval
+            ("ExpOrd.gt", Just (CVInt cx), Just (CVInt cy)) ->
+              mkExpOpWithConst (Just (CVBool (cx > cy))) tag imms canTrap (emBind meta) args eval
+            ("ExpOrd.ge", Just (CVInt cx), Just (CVInt cy)) ->
+              mkExpOpWithConst (Just (CVBool (cx >= cy))) tag imms canTrap (emBind meta) args eval
+            ("ExpEq.eq", Just (CVInt cx), Just (CVInt cy)) ->
+              mkExpOpWithConst (Just (CVBool (cx == cy))) tag imms canTrap (emBind meta) args eval
+            ("ExpEq.ne", Just (CVInt cx), Just (CVInt cy)) ->
+              mkExpOpWithConst (Just (CVBool (cx /= cy))) tag imms canTrap (emBind meta) args eval
+            ("ExpEq.eq", Just (CVBool cx), Just (CVBool cy)) ->
+              mkExpOpWithConst (Just (CVBool (cx == cy))) tag imms canTrap (emBind meta) args eval
+            ("ExpEq.ne", Just (CVBool cx), Just (CVBool cy)) ->
+              mkExpOpWithConst (Just (CVBool (cx /= cy))) tag imms canTrap (emBind meta) args eval
+            _ -> mkExpOp tag imms canTrap (emBind meta) args eval
+    (Just (trRes, _), HCons x HNil) ->
+      case (tag, emConstVal (expMeta x)) of
+        ("ExpBool.lnot", Just (CVBool b)) ->
+          mkExpOpWithConst (Just (CVBool (not b))) tag imms canTrap (emBind meta) args eval
+        ("Num.negate", Just (CVInt cx)) | Just w <- wrapIntRep trRes (negate cx) ->
+          mkExpOpWithConst (Just (CVInt w)) tag imms canTrap (emBind meta) args eval
+        ("ExpIntegralCast.toIntegral", Just (CVInt cx)) | Just w <- wrapIntRep trRes cx ->
+          mkExpOpWithConst (Just (CVInt w)) tag imms canTrap (emBind meta) args eval
+        _ -> mkExpOp tag imms canTrap (emBind meta) args eval
+    _ -> mkExpOp tag imms canTrap (emBind meta) args eval
+
 substExp :: forall e a. CopyMap e -> CSEExp e a -> CSEExp e a
-substExp sub expr
-  | Map.null sub = expr
-  | Set.disjoint (emFreeVars (expMeta expr)) (Map.keysSet sub) = expr
-  | otherwise =
-      let meta = expMeta expr
-       in case expr of
-            ExpVar _ (VarId k tr _) ->
-              case Map.lookup k sub of
-                Just (SomeCSEExp trSub eSub)
-                  | Just Refl <- testEquality tr trSub -> eSub
-                _ -> expr
-            ExpLit {} -> expr
-            ExpOp _ tag imms canTrap zeroCost args eval ->
+substExp sub root
+  | Map.null sub = root
+  | Set.disjoint (emFreeVars (expMeta root)) (Map.keysSet sub) = root
+  | otherwise = evalState (go root) Map.empty
+  where
+    subKeys = Map.keysSet sub
+
+    go :: forall b. CSEExp e b -> State (Map.Map Digest (SomeCSEExp e)) (CSEExp e b)
+    go expr
+      | Set.disjoint (emFreeVars (expMeta expr)) subKeys = pure expr
+      | otherwise =
+          let meta = expMeta expr
+           in case expr of
+                ExpVar _ (VarId k tr _) ->
+                  case Map.lookup k sub of
+                    Just (SomeCSEExp trSub eSub)
+                      | Just Refl <- testEquality tr trSub -> pure eSub
+                    _ -> pure expr
+                ExpLit {} -> pure expr
+                _ -> case emBind meta of
+                  Just (tr, _) -> do
+                    mHit <- gets (Map.lookup (emDigest meta))
+                    case mHit of
+                      Just (SomeCSEExp trHit eHit)
+                        | Just Refl <- testEquality tr trHit -> pure eHit
+                      _ -> do
+                        res <- goNode meta expr
+                        modify' (Map.insert (emDigest meta) (SomeCSEExp tr res))
+                        pure res
+                  Nothing -> goNode meta expr
+
+    goNode :: forall b. ExpMeta e b -> CSEExp e b -> State (Map.Map Digest (SomeCSEExp e)) (CSEExp e b)
+    goNode meta expr = case expr of
+      ExpVar {} -> pure expr
+      ExpLit {} -> pure expr
+      ExpOp _ tag imms canTrap zeroCost args eval -> do
+        args' <- mapHArgsM go args
+        pure $
+          if zeroCost
+            then mkExpZeroCostOp tag imms (emBind meta) args' eval
+            else mkSubstOp meta tag imms canTrap args' eval
+      ExpListOp _ tag imms xs eval -> do
+        xs' <- traverse go xs
+        pure (mkExpListOp tag imms (emBind meta) xs' eval)
+      ExpShortCircuit _ op lhs rhs eval -> do
+        lhs' <- go lhs
+        rhs' <- go rhs
+        pure (mkExpShortCircuit op lhs' rhs' eval)
+      ExpCondNode _ c t f eval ->
+        case emBind meta of
+          Just (tr, cap) -> do
+            c' <- go c
+            t' <- go t
+            f' <- go f
+            pure (mkExpCond tr cap c' t' f' eval)
+          Nothing -> pure expr
+      ExpLetNode _ vid@(VarId k _ _) capA capB rhs body ->
+        case emBind meta of
+          Just (trB, _) -> do
+            rhs' <- go rhs
+            pure (mkExpCSELet vid capA trB capB rhs' (substExp (Map.delete k sub) body))
+          Nothing -> pure expr
+      ExpFixCall _ pfd args -> do
+        args' <- mapHArgsM go args
+        pure (mkExpFixCall pfd args')
+
+--------------------------------------------------------------------------------
+-- Pre-CSE Pass: Sound Non-Escaped `CSERef` Forwarding, Constant Control-Flow
+-- Folding (`StmIf`, 0/1-trip `StmRange`), & Dead Local-Ref Elimination
+--------------------------------------------------------------------------------
+
+type RefValMap e = Map.Map RefKey (SomeCSEExp e)
+
+isTrivialSubstExp :: CSEExp e a -> Bool
+isTrivialSubstExp = \case
+  ExpVar {} -> True
+  ExpLit {} -> True
+  _ -> False
+
+collectRefAnalysisBlock :: Block m e -> (Set.Set RefKey, Set.Set RefKey, Set.Set RefKey, Bool)
+collectRefAnalysisBlock = foldl goItem (Set.empty, Set.empty, Set.empty, False)
+  where
+    union4 (a1, b1, c1, d1) (a2, b2, c2, d2) =
+      (Set.union a1 a2, Set.union b1 b2, Set.union c1 c2, d1 || d2)
+    goTree = \case
+      ProgLinear b _ -> collectRefAnalysisBlock b
+      ProgOptimalGang _ b2 b4 b8 b16 b32 ->
+        foldl union4 (Set.empty, Set.empty, Set.empty, False) (map goTree [b2, b4, b8, b16, b32])
+    goItem acc@(rds, wrs, esc, hasFx) = \case
+      ItemStm stm -> case stm of
+        StmNewRef ref _ -> (rds, Set.insert (cseRefKey ref) wrs, esc, hasFx)
+        StmReadRef _ ref -> (Set.insert (cseRefKey ref) rds, wrs, esc, hasFx)
+        StmWriteRef ref _ -> (rds, Set.insert (cseRefKey ref) wrs, esc, hasFx)
+        StmIf _ tb fb -> union4 acc (union4 (collectRefAnalysisBlock tb) (collectRefAnalysisBlock fb))
+        StmWhile _ ref bb ->
+          let k = cseRefKey ref
+           in union4 (Set.insert k rds, Set.insert k wrs, Set.insert k esc, hasFx) (collectRefAnalysisBlock bb)
+        StmRange _ _ _ _ bb -> union4 acc (collectRefAnalysisBlock bb)
+        StmSwitch _ cs db ->
+          foldl union4 (union4 acc (collectRefAnalysisBlock db)) [collectRefAnalysisBlock b | (_, b) <- cs]
+        StmComputedGoto _ arms ->
+          let (rA, wA, eA, _) = foldl union4 (Set.empty, Set.empty, Set.empty, False) (map goTree arms)
+           in (Set.union rds rA, Set.union wrs wA, Set.union esc eA, True)
+        StmFixCall {} -> (rds, wrs, esc, True)
+        _ -> acc
+      ItemWithRefPtr ref _ bb ->
+        union4 (rds, wrs, Set.insert (cseRefKey ref) esc, hasFx) (collectRefAnalysisBlock bb)
+      ItemWithString _ _ bb -> union4 acc (collectRefAnalysisBlock bb)
+      ItemWithSharedArray _ _ bb -> union4 acc (collectRefAnalysisBlock bb)
+      ItemWithStackBytes _ _ bb -> union4 acc (collectRefAnalysisBlock bb)
+      ItemOptimalGang _ b2 b4 b8 b16 b32 ->
+        foldl union4 acc (map collectRefAnalysisBlock [b2, b4, b8, b16, b32])
+
+forwardRefsAndFoldCtrlBlock :: forall m e. Block m e -> (CopyMap e, Block m e)
+forwardRefsAndFoldCtrlBlock rootBlk =
+  let (_, _, escaped0, hasOpaque0) = collectRefAnalysisBlock rootBlk
+      (subFinal, _, outBlk) = goBlock escaped0 hasOpaque0 Map.empty Map.empty rootBlk
+   in (subFinal, outBlk)
+  where
+    dropKeys :: Set.Set RefKey -> RefValMap e -> RefValMap e
+    dropKeys ks m = Set.foldl' (flip Map.delete) m ks
+
+    goBlock ::
+      Set.Set RefKey ->
+      Bool ->
+      CopyMap e ->
+      RefValMap e ->
+      Block m e ->
+      (CopyMap e, RefValMap e, Block m e)
+    goBlock esc hasOpaque sub0 rv0 blk =
+      foldl step (sub0, rv0, Seq.empty) (toList blk)
+      where
+        step (sub, rv, out) item = case item of
+          ItemStm stm -> case stm of
+            StmLetM vid@(VarId k tr _) cap rhs ->
+              let rhs' = substExp sub rhs
+               in if isTrivialSubstExp rhs'
+                    then (Map.insert k (SomeCSEExp tr rhs') sub, rv, out)
+                    else (sub, rv, out Seq.|> ItemStm (StmLetM vid cap rhs'))
+            StmEffectVal vid args eval ->
               let args' = runIdentity (mapHArgsM (Identity . substExp sub) args)
-               in if zeroCost
-                    then mkExpZeroCostOp tag imms (emBind meta) args' eval
-                    else mkExpOp tag imms canTrap (emBind meta) args' eval
-            ExpListOp _ tag imms xs eval ->
-              mkExpListOp tag imms (emBind meta) (map (substExp sub) xs) eval
-            ExpShortCircuit _ op lhs rhs eval ->
-              mkExpShortCircuit op (substExp sub lhs) (substExp sub rhs) eval
-            ExpCondNode _ c t f eval ->
-              case emBind meta of
-                Just (tr, cap) -> mkExpCond tr cap (substExp sub c) (substExp sub t) (substExp sub f) eval
-                Nothing -> expr
-            ExpLetNode _ vid@(VarId k _ _) capA capB rhs body ->
-              case emBind meta of
-                Just (trB, _) ->
-                  mkExpCSELet vid capA trB capB (substExp sub rhs) (substExp (Map.delete k sub) body)
-                Nothing -> expr
-            ExpFixCall _ pfd args ->
-              mkExpFixCall pfd (runIdentity (mapHArgsM (Identity . substExp sub) args))
+               in (sub, rv, out Seq.|> ItemStm (StmEffectVal vid args' eval))
+            StmEffectUnit args eval ->
+              let args' = runIdentity (mapHArgsM (Identity . substExp sub) args)
+               in (sub, rv, out Seq.|> ItemStm (StmEffectUnit args' eval))
+            StmNewRef ref mbInit ->
+              let mbInit' = fmap (substExp sub) mbInit
+                  rk = cseRefKey ref
+                  rv' = case mbInit' of
+                    Just v | not hasOpaque && not (Set.member rk esc) && isTrivialSubstExp v ->
+                      Map.insert rk (SomeCSEExp (cseRefTypeRep ref) v) rv
+                    _ -> Map.delete rk rv
+               in (sub, rv', out Seq.|> ItemStm (StmNewRef ref mbInit'))
+            StmReadRef vid@(VarId k tr _) ref ->
+              let rk = cseRefKey ref
+               in if not hasOpaque && not (Set.member rk esc)
+                    then case Map.lookup rk rv of
+                      Just (SomeCSEExp trV eV)
+                        | Just Refl <- testEquality tr trV ->
+                            (Map.insert k (SomeCSEExp tr eV) sub, rv, out)
+                      _ ->
+                        let rv' = Map.insert rk (SomeCSEExp tr (mkExpVar vid)) rv
+                         in (sub, rv', out Seq.|> ItemStm (StmReadRef vid ref))
+                    else (sub, rv, out Seq.|> ItemStm (StmReadRef vid ref))
+            StmWriteRef ref val ->
+              let val' = substExp sub val
+                  rk = cseRefKey ref
+                  rv' =
+                    if not hasOpaque && not (Set.member rk esc) && isTrivialSubstExp val'
+                      then Map.insert rk (SomeCSEExp (cseRefTypeRep ref) val') rv
+                      else Map.delete rk rv
+               in (sub, rv', out Seq.|> ItemStm (StmWriteRef ref val'))
+            StmIf cond tBlk fBlk ->
+              let cond' = substExp sub cond
+               in case emConstVal (expMeta cond') of
+                    Just (CVBool True) | not (emHasTrapOrFix (expMeta cond')) ->
+                      let (sub1, rv1, tOut) = goBlock esc hasOpaque sub rv tBlk
+                       in (sub1, rv1, out <> tOut)
+                    Just (CVBool False) | not (emHasTrapOrFix (expMeta cond')) ->
+                      let (sub1, rv1, fOut) = goBlock esc hasOpaque sub rv fBlk
+                       in (sub1, rv1, out <> fOut)
+                    _ ->
+                      let (_, wrT, _, _) = collectRefAnalysisBlock tBlk
+                          (_, wrF, _, _) = collectRefAnalysisBlock fBlk
+                          (_, _, tOut) = goBlock esc hasOpaque sub rv tBlk
+                          (_, _, fOut) = goBlock esc hasOpaque sub rv fBlk
+                          rvAfter = dropKeys (Set.union wrT wrF) rv
+                       in (sub, rvAfter, out Seq.|> ItemStm (StmIf cond' tOut fOut))
+            StmWhile cond ref bodyBlk ->
+              let cond' = substExp sub cond
+               in case emConstVal (expMeta cond') of
+                    Just (CVBool False) | not (emHasTrapOrFix (expMeta cond')) ->
+                      (sub, rv, out)
+                    _ ->
+                      let (_, wrB, _, _) = collectRefAnalysisBlock bodyBlk
+                          killSet = Set.insert (cseRefKey ref) wrB
+                          rvLoop = dropKeys killSet rv
+                          (_, _, bOut) = goBlock esc hasOpaque sub rvLoop bodyBlk
+                       in (sub, rvLoop, out Seq.|> ItemStm (StmWhile cond' ref bOut))
+            StmRange h lo hi vid@(VarId vk tr _) bodyBlk ->
+              let lo' = substExp sub lo
+                  hi' = substExp sub hi
+                  stepSz = toInteger (max 1 (lhStep h))
+                  noTrap = not (emHasTrapOrFix (expMeta lo')) && not (emHasTrapOrFix (expMeta hi'))
+               in case (emConstVal (expMeta lo'), emConstVal (expMeta hi')) of
+                    (Just (CVInt l), Just (CVInt u))
+                      | noTrap && l >= u ->
+                          (sub, rv, out)
+                      | noTrap && l + stepSz >= u ->
+                          if isTrivialSubstExp lo'
+                            then
+                              let (sub1, rv1, bOut) = goBlock esc hasOpaque (Map.insert vk (SomeCSEExp tr lo') sub) rv bodyBlk
+                               in (Map.delete vk sub1, rv1, out <> bOut)
+                            else
+                              let (sub1, rv1, bOut) = goBlock esc hasOpaque sub rv bodyBlk
+                               in (sub1, rv1, (out Seq.|> ItemStm (StmLetM vid BindInt64 lo')) <> bOut)
+                    _ ->
+                      let (_, wrB, _, _) = collectRefAnalysisBlock bodyBlk
+                          rvLoop = dropKeys wrB rv
+                          (_, _, bOut) = goBlock esc hasOpaque sub rvLoop bodyBlk
+                       in (sub, rvLoop, out Seq.|> ItemStm (StmRange h lo' hi' vid bOut))
+            StmSwitch tag cases defBlk ->
+              let tag' = substExp sub tag
+                  wrAll = Set.unions ((\(_, w, _, _) -> w) (collectRefAnalysisBlock defBlk) : [(\(_, w, _, _) -> w) (collectRefAnalysisBlock b) | (_, b) <- cases])
+                  cases' = [(k, thd3 (goBlock esc hasOpaque sub rv b)) | (k, b) <- cases]
+                  defBlk' = thd3 (goBlock esc hasOpaque sub rv defBlk)
+               in (sub, dropKeys wrAll rv, out Seq.|> ItemStm (StmSwitch tag' cases' defBlk'))
+            StmComputedGoto initIdx arms ->
+              let initIdx' = substExp sub initIdx
+                  goTree = \case
+                    ProgLinear armBlk retExp ->
+                      let (subArm, _, armBlk') = goBlock esc True sub Map.empty armBlk
+                       in ProgLinear armBlk' (substExp subArm retExp)
+                    ProgOptimalGang tr b2 b4 b8 b16 b32 ->
+                      ProgOptimalGang tr (goTree b2) (goTree b4) (goTree b8) (goTree b16) (goTree b32)
+               in (sub, Map.empty, out Seq.|> ItemStm (StmComputedGoto initIdx' (map goTree arms)))
+            StmCUDAAsk ti ->
+              (sub, rv, out Seq.|> ItemStm (StmCUDAAsk ti))
+            StmFixCall vid mfd args ->
+              let args' = runIdentity (mapHArgsM (Identity . substExp sub) args)
+               in (sub, Map.empty, out Seq.|> ItemStm (StmFixCall vid mfd args'))
+          ItemWithRefPtr ref vid innerBlk ->
+            let (sub1, rv1, innerOut) = goBlock esc hasOpaque sub (Map.delete (cseRefKey ref) rv) innerBlk
+             in (sub1, Map.delete (cseRefKey ref) rv1, out Seq.|> ItemWithRefPtr ref vid innerOut)
+          ItemWithString s vid innerBlk ->
+            let (sub1, rv1, innerOut) = goBlock esc hasOpaque sub rv innerBlk
+             in (sub1, rv1, out Seq.|> ItemWithString s vid innerOut)
+          ItemWithSharedArray pn vid innerBlk ->
+            let (sub1, rv1, innerOut) = goBlock esc hasOpaque sub rv innerBlk
+             in (sub1, rv1, out Seq.|> ItemWithSharedArray pn vid innerOut)
+          ItemWithStackBytes nb vid innerBlk ->
+            let (sub1, rv1, innerOut) = goBlock esc hasOpaque sub rv innerBlk
+             in (sub1, rv1, out Seq.|> ItemWithStackBytes nb vid innerOut)
+          ItemOptimalGang tr b2 b4 b8 b16 b32 ->
+            let wrAll = Set.unions [(\(_, w, _, _) -> w) (collectRefAnalysisBlock b) | b <- [b2, b4, b8, b16, b32]]
+                b2' = thd3 (goBlock esc hasOpaque sub rv b2)
+                b4' = thd3 (goBlock esc hasOpaque sub rv b4)
+                b8' = thd3 (goBlock esc hasOpaque sub rv b8)
+                b16' = thd3 (goBlock esc hasOpaque sub rv b16)
+                b32' = thd3 (goBlock esc hasOpaque sub rv b32)
+             in (sub, dropKeys wrAll rv, out Seq.|> ItemOptimalGang tr b2' b4' b8' b16' b32')
+        thd3 (_, _, z) = z
+
+elimDeadLocalRefs :: forall m e. Block m e -> Block m e
+elimDeadLocalRefs rootBlk =
+  let (rds, _, esc, hasOpaque) = collectRefAnalysisBlock rootBlk
+      live = Set.union rds esc
+   in if hasOpaque then rootBlk else goBlock live rootBlk
+  where
+    isLocalDead :: Set.Set RefKey -> RefKey -> Bool
+    isLocalDead live rk = case rk of
+      RefLocal _ -> not (Set.member rk live)
+      RefParam _ -> False
+    goBlock :: Set.Set RefKey -> Block m e -> Block m e
+    goBlock live = foldl (step live) Seq.empty
+    step :: Set.Set RefKey -> Block m e -> ScopeItem m e -> Block m e
+    step live out item = case item of
+      ItemStm stm -> case stm of
+        StmNewRef ref mbInit
+          | isLocalDead live (cseRefKey ref),
+            maybe True (not . emHasTrapOrFix . expMeta) mbInit ->
+              out
+        StmWriteRef ref val
+          | isLocalDead live (cseRefKey ref),
+            not (emHasTrapOrFix (expMeta val)) ->
+              out
+        StmIf c tb fb ->
+          out Seq.|> ItemStm (StmIf c (goBlock live tb) (goBlock live fb))
+        StmWhile c ref bb ->
+          out Seq.|> ItemStm (StmWhile c ref (goBlock live bb))
+        StmRange h lo hi vid bb ->
+          out Seq.|> ItemStm (StmRange h lo hi vid (goBlock live bb))
+        StmSwitch tag cs db ->
+          out Seq.|> ItemStm (StmSwitch tag [(k, goBlock live b) | (k, b) <- cs] (goBlock live db))
+        _ -> out Seq.|> item
+      ItemWithRefPtr ref vid bb -> out Seq.|> ItemWithRefPtr ref vid (goBlock live bb)
+      ItemWithString s vid bb -> out Seq.|> ItemWithString s vid (goBlock live bb)
+      ItemWithSharedArray pn vid bb -> out Seq.|> ItemWithSharedArray pn vid (goBlock live bb)
+      ItemWithStackBytes nb vid bb -> out Seq.|> ItemWithStackBytes nb vid (goBlock live bb)
+      ItemOptimalGang tr b2 b4 b8 b16 b32 ->
+        out Seq.|> ItemOptimalGang tr (goBlock live b2) (goBlock live b4) (goBlock live b8) (goBlock live b16) (goBlock live b32)
+
+-- | Backward liveness pass that drops dead pure 'StmLetM' bindings whose
+-- bound 'VarKey' is never referenced later and whose RHS cannot trap or
+-- invoke recursion. Uses O(1) precomputed 'emFreeVars' on 'ExpMeta'.
+-- Skips blocks containing opaque 'StmFixCall' \/ 'StmComputedGoto' to avoid
+-- ever dropping variables captured in local recursive closures.
+elimDeadPureLetM :: forall m e. Set.Set VarKey -> Block m e -> Block m e
+elimDeadPureLetM retLive rootBlk =
+  let (_, _, _, hasOpaque) = collectRefAnalysisBlock rootBlk
+   in if hasOpaque then rootBlk else snd (goBlock retLive rootBlk)
+  where
+    expFVs :: forall x. CSEExp e x -> Set.Set VarKey
+    expFVs = emFreeVars . expMeta
+
+    hargsFVs :: forall ts. HArgs (CSEExp e) ts -> Set.Set VarKey
+    hargsFVs HNil = Set.empty
+    hargsFVs (HCons x xs) = Set.union (expFVs x) (hargsFVs xs)
+
+    goBlock :: Set.Set VarKey -> Block m e -> (Set.Set VarKey, Block m e)
+    goBlock liveAfter blk = foldr step (liveAfter, Seq.empty) (toList blk)
+
+    step :: ScopeItem m e -> (Set.Set VarKey, Block m e) -> (Set.Set VarKey, Block m e)
+    step item (live, out) = case item of
+      ItemStm stm -> case stm of
+        StmLetM vid _ rhs
+          | not (Set.member (vidKey vid) live),
+            not (emHasTrapOrFix (expMeta rhs)) ->
+              (live, out)
+          | otherwise ->
+              (Set.union (expFVs rhs) (Set.delete (vidKey vid) live), item Seq.<| out)
+        StmEffectVal vid args _ ->
+          (Set.union (hargsFVs args) (Set.delete (vidKey vid) live), item Seq.<| out)
+        StmEffectUnit args _ ->
+          (Set.union (hargsFVs args) live, item Seq.<| out)
+        StmNewRef _ mbInit ->
+          (maybe live (\e -> Set.union (expFVs e) live) mbInit, item Seq.<| out)
+        StmReadRef vid _ ->
+          (Set.delete (vidKey vid) live, item Seq.<| out)
+        StmWriteRef _ val ->
+          (Set.union (expFVs val) live, item Seq.<| out)
+        StmIf c tb fb ->
+          let (lt, tb') = goBlock live tb
+              (lf, fb') = goBlock live fb
+           in if Seq.null tb' && Seq.null fb' && not (emHasTrapOrFix (expMeta c))
+                then (live, out)
+                else (Set.union (expFVs c) (Set.union lt lf), ItemStm (StmIf c tb' fb') Seq.<| out)
+        StmWhile c ref bb ->
+          let liveLoop = Set.union live (expFVs c)
+              (lb, bb') = goBlock liveLoop bb
+           in (Set.union liveLoop lb, ItemStm (StmWhile c ref bb') Seq.<| out)
+        StmRange h lo hi vid bb ->
+          let (lb, bb') = goBlock live bb
+              live' = Set.union (expFVs lo) (Set.union (expFVs hi) (Set.delete (vidKey vid) lb))
+           in (live', ItemStm (StmRange h lo hi vid bb') Seq.<| out)
+        StmSwitch tag cs db ->
+          let (ld, db') = goBlock live db
+              stepCase (k, b) (accL, accCs) =
+                let (lb, b') = goBlock live b
+                 in (Set.union lb accL, (k, b') : accCs)
+              (lc, cs') = foldr stepCase (ld, []) cs
+           in (Set.union (expFVs tag) lc, ItemStm (StmSwitch tag cs' db') Seq.<| out)
+        StmComputedGoto {} -> (live, item Seq.<| out)
+        StmCUDAAsk {} -> (live, item Seq.<| out)
+        StmFixCall {} -> (live, item Seq.<| out)
+      ItemWithRefPtr ref vid bb ->
+        let (lb, bb') = goBlock live bb
+         in (Set.delete (vidKey vid) lb, ItemWithRefPtr ref vid bb' Seq.<| out)
+      ItemWithString s vid bb ->
+        let (lb, bb') = goBlock live bb
+         in (Set.delete (vidKey vid) lb, ItemWithString s vid bb' Seq.<| out)
+      ItemWithSharedArray pn vid bb ->
+        let (lb, bb') = goBlock live bb
+         in (Set.delete (vidKey vid) lb, ItemWithSharedArray pn vid bb' Seq.<| out)
+      ItemWithStackBytes nb vid bb ->
+        let (lb, bb') = goBlock live bb
+         in (Set.delete (vidKey vid) lb, ItemWithStackBytes nb vid bb' Seq.<| out)
+      ItemOptimalGang tr b2 b4 b8 b16 b32 ->
+        let (l2, b2') = goBlock live b2
+            (l4, b4') = goBlock live b4
+            (l8, b8') = goBlock live b8
+            (l16, b16') = goBlock live b16
+            (l32, b32') = goBlock live b32
+            lAll = Set.unions [l2, l4, l8, l16, l32]
+         in (lAll, ItemOptimalGang tr b2' b4' b8' b16' b32' Seq.<| out)
 
 copyPropBlock :: CopyMap e -> Bool -> Block m e -> (CopyMap e, Bool, Block m e)
 copyPropBlock sub0 cuda0 blk =
@@ -1406,8 +1859,11 @@ cseProgTreeWith trav = goTree
     goTree :: ProgTree m e r -> ProgTree m e r
     goTree = \case
       ProgLinear rawBlk rawRet ->
-        let normBlk = normalizeBlock rawBlk
-            normRet = runIdentity (trav (Identity . normalizeExp) rawRet)
+        let normBlk0 = normalizeBlock rawBlk
+            normRet0 = runIdentity (trav (Identity . normalizeExp) rawRet)
+            (preSub, normBlk1) = forwardRefsAndFoldCtrlBlock normBlk0
+            normRet = runIdentity (trav (Identity . substExp preSub) normRet0)
+            normBlk = elimDeadLocalRefs normBlk1
             retIdx = Seq.length normBlk
             retSite = UseSite 0 retIdx
             registerRetRoots =
@@ -1420,8 +1876,10 @@ cseProgTreeWith trav = goTree
             siteIdx = buildSiteBindIndex cs
             (actFinal, cseBlk) = emitBlockCSE cs siteIdx Map.empty 0 normBlk
             cseRet = runIdentity (trav (Identity . rewriteExp cs siteIdx actFinal retSite) normRet)
-            (copyMap, _, cleanBlk) = copyPropBlock Map.empty False cseBlk
+            (copyMap, _, cleanBlk0) = copyPropBlock Map.empty False cseBlk
             cleanRet = runIdentity (trav (Identity . substExp copyMap) cseRet)
+            retFVs = getConst (trav (Const . emFreeVars . expMeta) cleanRet)
+            cleanBlk = elimDeadPureLetM retFVs (elimDeadLocalRefs cleanBlk0)
          in ProgLinear cleanBlk cleanRet
       ProgOptimalGang tr b2 b4 b8 b16 b32 ->
         ProgOptimalGang

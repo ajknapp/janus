@@ -86,7 +86,7 @@ import System.FilePath ((</>))
 import System.Random.SplitMix (mkSMGen, nextDouble)
 import Text.Printf (printf)
 
-type NSamples = 49
+type NSamples = 256
 
 type NHid = 4
 
@@ -97,7 +97,7 @@ type SampleIx = IxFin NSamples
 
 type ParamIx = IxFin NParams
 
--- Context: 49 samples x 3 values (x, y, log_q(x, y)) = 147
+-- Context: 256 samples x 3 values (x, y, log_q(x, y)) = 768
 type NQSCtx = MatrixTab NSamples 3 (Expr Double)
 
 type NQSCtxIx = IxProd SampleIx (IxFin 3)
@@ -175,7 +175,7 @@ localEnergy lam params xy =
    in (logPsi, kin + pot)
 
 -- | Importance-weighted variational energy and local-energy variance computed
--- across all 81 samples in ONE batched 'forwardLaplacianTab' pass over a 2D shift.
+-- across all 256 samples in ONE batched 'forwardLaplacianTab' pass over a 2D shift.
 variationalEnergyAndVar ::
   Expr Double ->
   NQSCtx ->
@@ -202,15 +202,12 @@ variationalEnergyAndVar lam ctx params =
               pot = 0.5 * (x * x + y * y) + lam * (x * x * x * x + y * y * y * y)
            in kin + pot
       logZ = logSumExpIx @SampleIx (logWs !)
-      meanE =
-        sumIx @SampleIx $ \i ->
-          let w = exp ((logWs ! i) - logZ)
-           in w * (eLocs ! i)
+      ws = forIx @SampleIx (\i -> exp ((logWs ! i) - logZ))
+      meanE = sumIx @SampleIx (\i -> (ws ! i) * (eLocs ! i))
       varE =
         sumIx @SampleIx $ \i ->
-          let w = exp ((logWs ! i) - logZ)
-              d = (eLocs ! i) - meanE
-           in w * d * d
+          let d = (eLocs ! i) - meanE
+           in (ws ! i) * d * d
    in (meanE, varE)
 
 nqsAdamStep ::
@@ -246,7 +243,7 @@ nqsAdamStep lam lr t ctx st =
       diag = tabFromList @NQSDiag [objVal, norm g]
    in concatTab nextSt diag
 
--- | 7x7 stratified importance quadrature grid on @[-2.4, 2.4]^2@ (with subtle
+-- | 16x16 stratified importance quadrature grid on @[-2.4, 2.4]^2@ (with subtle
 -- seeded jitter so --seed varies the Monte Carlo points deterministically).
 generateImportanceGrid :: Word64 -> VS.Vector Double
 generateImportanceGrid seed =
@@ -255,25 +252,32 @@ generateImportanceGrid seed =
       sampleN k g acc =
         let (u, g') = nextDouble g
          in sampleN (k - 1) g' ((0.04 * (2.0 * u - 1.0)) : acc)
-      jit = sampleN (49 * 2) g0 []
+      jitVec = VS.fromList (sampleN (256 * 2) g0 [])
       triples =
-        [ let idx = iy * 7 + ix
-              x = -2.4 + 4.8 * fromIntegral ix / 6.0 + (jit !! (2 * idx))
-              y = -2.4 + 4.8 * fromIntegral iy / 6.0 + (jit !! (2 * idx + 1))
+        [ let idx = iy * 16 + ix
+              x = -2.4 + 4.8 * fromIntegral ix / 15.0 + (jitVec VS.! (2 * idx))
+              y = -2.4 + 4.8 * fromIntegral iy / 15.0 + (jitVec VS.! (2 * idx + 1))
               logQ = 0.0
            in [x, y, logQ]
-          | iy <- [0 .. 6 :: Int],
-            ix <- [0 .. 6 :: Int]
+          | iy <- [0 .. 15 :: Int],
+            ix <- [0 .. 15 :: Int]
         ]
    in VS.fromList (concat triples)
 
-evalDensity32 :: VectorTab NParams (Expr Double) -> MatrixTab 32 32 (Expr Double)
-evalDensity32 params =
-  forIx @(IxProd (IxFin 32) (IxFin 32)) $ \(IxPair (IxOrd row) (IxOrd col)) ->
-    let x = -2.5 + 5.0 * castT col / 31.0
-        y = -2.5 + 5.0 * castT row / 31.0
-        lp = logWavefunction params (tabFromList @(IxFin 2) [x, y])
-     in exp (2.0 * lp)
+evalFinalNQS ::
+  Expr Double ->
+  NQSCtx ->
+  VectorTab NParams (Expr Double) ->
+  Tab (IxSum (IxFin 2) (IxProd (IxFin 32) (IxFin 32))) (Expr Double)
+evalFinalNQS lam ctx params =
+  let (e, v) = variationalEnergyAndVar lam ctx params
+      densGrid =
+        forIx @(IxProd (IxFin 32) (IxFin 32)) $ \(IxPair (IxOrd row) (IxOrd col)) ->
+          let x = -2.5 + 5.0 * castT col / 31.0
+              y = -2.5 + 5.0 * castT row / 31.0
+              lp = logWavefunction params (tabFromList @(IxFin 2) [x, y])
+           in exp (2.0 * lp)
+   in concatTab (tabFromList @(IxFin 2) [e, v]) densGrid
 
 runNeuralQuantumState :: CommonOpts -> NQSConfig -> IO NQSResult
 runNeuralQuantumState opts cfg = do
@@ -284,26 +288,25 @@ runNeuralQuantumState opts cfg = do
       p0 = VS.fromList (0.8 : [0.04 * sin (fromIntegral k * 1.7) | k <- [1 :: Int .. 16]])
       st0 = p0 VS.++ VS.replicate (2 * 17) 0.0
 
-  -- Exact 2D harmonic oscillator check (lambda = 0, exact alpha = 0.5 => E0 = 1.000000)
+  -- Exact 2D harmonic oscillator check (lambda = 0) + initial anharmonic (E, Var) in ONE launch
   let exactHarmonicAlphaRaw = log (exp 0.4 - 1.0)
       pExactHarm = VS.fromList (exactHarmonicAlphaRaw : replicate 16 0.0)
-  harmCheckVec <-
+  initProbe <-
     runTensorWith
       opts
       bCfg
       emptyDimEnv
-      (\c p -> let (e, v) = variationalEnergyAndVar 0.0 c p in tabFromList @(IxFin 2) [e, v])
+      ( \c pH pInit ->
+          let (eH, vH) = variationalEnergyAndVar 0.0 c pH
+              (e0, v0) = variationalEnergyAndVar (lit (nqsAnharmonic cfg)) c pInit
+           in tabFromList @(IxFin 4) [eH, vH, e0, v0]
+      )
       ctxVec
       pExactHarm
-  initEV <-
-    runTensorWith
-      opts
-      bCfg
-      emptyDimEnv
-      (\c p -> let (e, v) = variationalEnergyAndVar (lit (nqsAnharmonic cfg)) c p in tabFromList @(IxFin 2) [e, v])
-      ctxVec
       p0
-  let exactHarmE = harmCheckVec VS.! 0
+  let exactHarmE = initProbe VS.! 0
+      initE = initProbe VS.! 2
+      initV = initProbe VS.! 3
 
   -- Train NQS on anharmonic oscillator via compiled Adam + forwardLaplacianTab
   (finalSt, diags) <-
@@ -317,26 +320,21 @@ runNeuralQuantumState opts cfg = do
       st0
 
   let finalParams = VS.slice 0 17 finalSt
-  finalEV <-
-    runTensorWith
-      opts
-      bCfg
-      emptyDimEnv
-      (\c p -> let (e, v) = variationalEnergyAndVar (lit (nqsAnharmonic cfg)) c p in tabFromList @(IxFin 2) [e, v])
-      ctxVec
-      finalParams
-  densGrid <- runTensorWith opts bCfg emptyDimEnv evalDensity32 finalParams
+  finalOut <- runTensorWith opts bCfg emptyDimEnv (evalFinalNQS (lit (nqsAnharmonic cfg))) ctxVec finalParams
+  let finalE = finalOut VS.! 0
+      finalV = finalOut VS.! 1
+      densGrid = VS.slice 2 (32 * 32) finalOut
 
   let trace =
         [(s, diags VS.! (2 * s), diags VS.! (2 * s + 1)) | s <- [0 .. nqsSteps cfg - 1]]
-          ++ [(nqsSteps cfg, finalEV VS.! 0, finalEV VS.! 1)]
+          ++ [(nqsSteps cfg, finalE, finalV)]
 
   pure
     NQSResult
-      { nqrInitialEnergy = initEV VS.! 0,
-        nqrFinalEnergy = finalEV VS.! 0,
-        nqrInitialVariance = initEV VS.! 1,
-        nqrFinalVariance = finalEV VS.! 1,
+      { nqrInitialEnergy = initE,
+        nqrFinalEnergy = finalE,
+        nqrInitialVariance = initV,
+        nqrFinalVariance = finalV,
         nqrExactHarmonicCheck = exactHarmE,
         nqrDensityGrid = densGrid,
         nqrTrace = trace

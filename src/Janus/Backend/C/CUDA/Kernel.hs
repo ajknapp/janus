@@ -55,6 +55,7 @@ import Janus.Expression.Let
 import Janus.Expression.Math
 import Janus.Expression.MurmurHash
 import Janus.Expression.Ord
+import Janus.Typed (JanusTyped)
 import Janus.Fix
   ( ExpFix (..),
     JanusCFix (..),
@@ -83,9 +84,272 @@ deriving via JanusC CFloat instance Floating (JanusCUDA CFloat)
 
 deriving via JanusC CDouble instance Floating (JanusCUDA CDouble)
 
-deriving via JanusC (Complex Float) instance Floating (JanusCUDA (Complex Float))
+-- | CUDA device code represents @Complex Float@ as @float2@ and
+-- @Complex Double@ as @double2@ (plain structs without C++ arithmetic
+-- operators or C99 @<complex.h>@ functions). Provide explicit component-wise
+-- @Num@, @Fractional@, @Floating@, and @ExpEq@ instances so all complex CUDA
+-- kernels compile cleanly with @nvcc@.
+cudaComplexAdd ::
+  (ExpComplex JanusCUDA r, JanusTyped JanusCUDA (Complex r), Num (JanusCUDA r)) =>
+  JanusCUDA (Complex r) ->
+  JanusCUDA (Complex r) ->
+  JanusCUDA (Complex r)
+cudaComplexAdd z1 z2 =
+  let_ z1 $ \a ->
+    let_ z2 $ \b ->
+      mkComplex (rePart a + rePart b) (imPart a + imPart b)
 
-deriving via JanusC (Complex Double) instance Floating (JanusCUDA (Complex Double))
+cudaComplexSub ::
+  (ExpComplex JanusCUDA r, JanusTyped JanusCUDA (Complex r), Num (JanusCUDA r)) =>
+  JanusCUDA (Complex r) ->
+  JanusCUDA (Complex r) ->
+  JanusCUDA (Complex r)
+cudaComplexSub z1 z2 =
+  let_ z1 $ \a ->
+    let_ z2 $ \b ->
+      mkComplex (rePart a - rePart b) (imPart a - imPart b)
+
+cudaComplexMul ::
+  (ExpComplex JanusCUDA r, JanusTyped JanusCUDA (Complex r), Num (JanusCUDA r)) =>
+  JanusCUDA (Complex r) ->
+  JanusCUDA (Complex r) ->
+  JanusCUDA (Complex r)
+cudaComplexMul z1 z2 =
+  let_ z1 $ \a ->
+    let_ z2 $ \b ->
+      mkComplex
+        (rePart a * rePart b - imPart a * imPart b)
+        (rePart a * imPart b + imPart a * rePart b)
+
+cudaComplexNeg ::
+  (ExpComplex JanusCUDA r, JanusTyped JanusCUDA (Complex r), Num (JanusCUDA r)) =>
+  JanusCUDA (Complex r) ->
+  JanusCUDA (Complex r)
+cudaComplexNeg z =
+  let_ z $ \a ->
+    mkComplex (negate (rePart a)) (negate (imPart a))
+
+cudaComplexAbs ::
+  (ExpComplex JanusCUDA r, JanusTyped JanusCUDA (Complex r), Hypot (JanusCUDA r), Num (JanusCUDA r)) =>
+  JanusCUDA (Complex r) ->
+  JanusCUDA (Complex r)
+cudaComplexAbs z =
+  let_ z $ \a ->
+    mkComplex (hypot (rePart a) (imPart a)) 0
+
+cudaComplexSignum ::
+  ( ExpComplex JanusCUDA r,
+    JanusTyped JanusCUDA (Complex r),
+    JanusTyped JanusCUDA r,
+    Hypot (JanusCUDA r),
+    ExpEq JanusCUDA r,
+    Fractional (JanusCUDA r)
+  ) =>
+  JanusCUDA (Complex r) ->
+  JanusCUDA (Complex r)
+cudaComplexSignum z =
+  let_ z $ \a ->
+    let_ (hypot (rePart a) (imPart a)) $ \r ->
+      ifThenElse (r `eq` 0) (mkComplex 0 0) (mkComplex (rePart a / r) (imPart a / r))
+
+cudaComplexDiv ::
+  ( ExpComplex JanusCUDA r,
+    JanusTyped JanusCUDA (Complex r),
+    JanusTyped JanusCUDA r,
+    ExpOrd JanusCUDA r,
+    Fractional (JanusCUDA r)
+  ) =>
+  JanusCUDA (Complex r) ->
+  JanusCUDA (Complex r) ->
+  JanusCUDA (Complex r)
+cudaComplexDiv z1 z2 =
+  let_ z1 $ \a ->
+    let_ z2 $ \b ->
+      let_ (rePart a) $ \ar ->
+        let_ (imPart a) $ \ai ->
+          let_ (rePart b) $ \br ->
+            let_ (imPart b) $ \bi ->
+              ifThenElse
+                (abs br `ge` abs bi)
+                ( let_ (bi / br) $ \r ->
+                    let_ (br + bi * r) $ \d ->
+                      mkComplex ((ar + ai * r) / d) ((ai - ar * r) / d)
+                )
+                ( let_ (br / bi) $ \r ->
+                    let_ (bi + br * r) $ \d ->
+                      mkComplex ((ar * r + ai) / d) ((ai * r - ar) / d)
+                )
+
+cudaComplexExp ::
+  ( ExpComplex JanusCUDA r,
+    JanusTyped JanusCUDA (Complex r),
+    JanusTyped JanusCUDA r,
+    Floating (JanusCUDA r)
+  ) =>
+  JanusCUDA (Complex r) ->
+  JanusCUDA (Complex r)
+cudaComplexExp z =
+  let_ z $ \a ->
+    let_ (exp (rePart a)) $ \er ->
+      let_ (imPart a) $ \y ->
+        mkComplex (er * cos y) (er * sin y)
+
+cudaComplexLog ::
+  ( ExpComplex JanusCUDA r,
+    JanusTyped JanusCUDA (Complex r),
+    Hypot (JanusCUDA r),
+    Floating (JanusCUDA r)
+  ) =>
+  (JanusCUDA r -> JanusCUDA r -> JanusCUDA r) ->
+  JanusCUDA (Complex r) ->
+  JanusCUDA (Complex r)
+cudaComplexLog atan2Fn z =
+  let_ z $ \a ->
+    mkComplex (log (hypot (rePart a) (imPart a))) (atan2Fn (imPart a) (rePart a))
+
+cudaComplexSqrt ::
+  ( ExpComplex JanusCUDA r,
+    JanusTyped JanusCUDA (Complex r),
+    JanusTyped JanusCUDA r,
+    Hypot (JanusCUDA r),
+    ExpEq JanusCUDA r,
+    ExpOrd JanusCUDA r,
+    Floating (JanusCUDA r)
+  ) =>
+  JanusCUDA (Complex r) ->
+  JanusCUDA (Complex r)
+cudaComplexSqrt z =
+  let_ z $ \a ->
+    let_ (rePart a) $ \x ->
+      let_ (imPart a) $ \y ->
+        let_ (hypot x y) $ \r ->
+          let_ (sqrt (0.5 * (r + abs x))) $ \u ->
+            let_ (ifThenElse (u `eq` 0) 0 (0.5 * y / u)) $ \v ->
+              ifThenElse
+                (x `ge` 0)
+                (mkComplex u v)
+                (mkComplex (abs v) (ifThenElse (y `lt` 0) (negate u) u))
+
+cudaComplexSin ::
+  ( ExpComplex JanusCUDA r,
+    JanusTyped JanusCUDA (Complex r),
+    JanusTyped JanusCUDA r,
+    Floating (JanusCUDA r)
+  ) =>
+  JanusCUDA (Complex r) ->
+  JanusCUDA (Complex r)
+cudaComplexSin z =
+  let_ z $ \a ->
+    let_ (rePart a) $ \x ->
+      let_ (imPart a) $ \y ->
+        mkComplex (sin x * cosh y) (cos x * sinh y)
+
+cudaComplexCos ::
+  ( ExpComplex JanusCUDA r,
+    JanusTyped JanusCUDA (Complex r),
+    JanusTyped JanusCUDA r,
+    Floating (JanusCUDA r)
+  ) =>
+  JanusCUDA (Complex r) ->
+  JanusCUDA (Complex r)
+cudaComplexCos z =
+  let_ z $ \a ->
+    let_ (rePart a) $ \x ->
+      let_ (imPart a) $ \y ->
+        mkComplex (cos x * cosh y) (negate (sin x * sinh y))
+
+cudaComplexSinh ::
+  ( ExpComplex JanusCUDA r,
+    JanusTyped JanusCUDA (Complex r),
+    JanusTyped JanusCUDA r,
+    Floating (JanusCUDA r)
+  ) =>
+  JanusCUDA (Complex r) ->
+  JanusCUDA (Complex r)
+cudaComplexSinh z =
+  let_ z $ \a ->
+    let_ (rePart a) $ \x ->
+      let_ (imPart a) $ \y ->
+        mkComplex (sinh x * cos y) (cosh x * sin y)
+
+cudaComplexCosh ::
+  ( ExpComplex JanusCUDA r,
+    JanusTyped JanusCUDA (Complex r),
+    JanusTyped JanusCUDA r,
+    Floating (JanusCUDA r)
+  ) =>
+  JanusCUDA (Complex r) ->
+  JanusCUDA (Complex r)
+cudaComplexCosh z =
+  let_ z $ \a ->
+    let_ (rePart a) $ \x ->
+      let_ (imPart a) $ \y ->
+        mkComplex (cosh x * cos y) (sinh x * sin y)
+
+cudaBinMath :: String -> JanusCUDA r -> JanusCUDA r -> JanusCUDA r
+cudaBinMath fn (JanusCUDA a) (JanusCUDA b) = JanusCUDA (binMathFun fn a b)
+
+instance {-# OVERLAPPING #-} Num (JanusCUDA (Complex Float)) where
+  (+) = cudaComplexAdd
+  (-) = cudaComplexSub
+  (*) = cudaComplexMul
+  negate = cudaComplexNeg
+  abs = cudaComplexAbs
+  signum = cudaComplexSignum
+  fromInteger n = mkComplex (fromInteger n) 0
+
+instance {-# OVERLAPPING #-} Num (JanusCUDA (Complex Double)) where
+  (+) = cudaComplexAdd
+  (-) = cudaComplexSub
+  (*) = cudaComplexMul
+  negate = cudaComplexNeg
+  abs = cudaComplexAbs
+  signum = cudaComplexSignum
+  fromInteger n = mkComplex (fromInteger n) 0
+
+instance {-# OVERLAPPING #-} Fractional (JanusCUDA (Complex Float)) where
+  (/) = cudaComplexDiv
+  fromRational q = mkComplex (fromRational q) 0
+
+instance {-# OVERLAPPING #-} Fractional (JanusCUDA (Complex Double)) where
+  (/) = cudaComplexDiv
+  fromRational q = mkComplex (fromRational q) 0
+
+instance Floating (JanusCUDA (Complex Float)) where
+  pi = mkComplex pi 0
+  exp = cudaComplexExp
+  log = cudaComplexLog (cudaBinMath "atan2f")
+  sqrt = cudaComplexSqrt
+  sin = cudaComplexSin
+  cos = cudaComplexCos
+  tan z = let_ z $ \a -> sin a / cos a
+  sinh = cudaComplexSinh
+  cosh = cudaComplexCosh
+  tanh z = let_ z $ \a -> sinh a / cosh a
+  asin z = let_ z $ \a -> negate (mkComplex 0 1) * log (mkComplex 0 1 * a + sqrt (1 - a * a))
+  acos z = let_ z $ \a -> negate (mkComplex 0 1) * log (a + mkComplex 0 1 * sqrt (1 - a * a))
+  atan z = let_ z $ \a -> mkComplex 0 0.5 * log ((1 - mkComplex 0 1 * a) / (1 + mkComplex 0 1 * a))
+  asinh z = let_ z $ \a -> log (a + sqrt (a * a + 1))
+  acosh z = let_ z $ \a -> log (a + sqrt (a + 1) * sqrt (a - 1))
+  atanh z = let_ z $ \a -> 0.5 * log ((1 + a) / (1 - a))
+
+instance Floating (JanusCUDA (Complex Double)) where
+  pi = mkComplex pi 0
+  exp = cudaComplexExp
+  log = cudaComplexLog (cudaBinMath "atan2")
+  sqrt = cudaComplexSqrt
+  sin = cudaComplexSin
+  cos = cudaComplexCos
+  tan z = let_ z $ \a -> sin a / cos a
+  sinh = cudaComplexSinh
+  cosh = cudaComplexCosh
+  tanh z = let_ z $ \a -> sinh a / cosh a
+  asin z = let_ z $ \a -> negate (mkComplex 0 1) * log (mkComplex 0 1 * a + sqrt (1 - a * a))
+  acos z = let_ z $ \a -> negate (mkComplex 0 1) * log (a + mkComplex 0 1 * sqrt (1 - a * a))
+  atan z = let_ z $ \a -> mkComplex 0 0.5 * log ((1 - mkComplex 0 1 * a) / (1 + mkComplex 0 1 * a))
+  asinh z = let_ z $ \a -> log (a + sqrt (a * a + 1))
+  acosh z = let_ z $ \a -> log (a + sqrt (a + 1) * sqrt (a - 1))
+  atanh z = let_ z $ \a -> 0.5 * log ((1 + a) / (1 - a))
 
 instance ExpComplex JanusCUDA Float where
   rePart (JanusCUDA (JanusC z)) = JanusCUDA $ JanusC $ do
@@ -149,6 +413,14 @@ instance ExpStructVal JanusCUDA where
 instance (ExpEq JanusC a) => ExpEq JanusCUDA a where
   eq = coerce (eq @JanusC @a)
   ne = coerce (ne @JanusC @a)
+
+instance {-# OVERLAPPING #-} ExpEq JanusCUDA (Complex Float) where
+  eq z1 z2 = let_ z1 $ \a -> let_ z2 $ \b -> (rePart a `eq` rePart b) `land` (imPart a `eq` imPart b)
+  ne z1 z2 = let_ z1 $ \a -> let_ z2 $ \b -> (rePart a `ne` rePart b) `lor` (imPart a `ne` imPart b)
+
+instance {-# OVERLAPPING #-} ExpEq JanusCUDA (Complex Double) where
+  eq z1 z2 = let_ z1 $ \a -> let_ z2 $ \b -> (rePart a `eq` rePart b) `land` (imPart a `eq` imPart b)
+  ne z1 z2 = let_ z1 $ \a -> let_ z2 $ \b -> (rePart a `ne` rePart b) `lor` (imPart a `ne` imPart b)
 
 instance (ExpExtract JanusC a) => ExpExtract JanusCUDA a where
   extract = coerce (extract @JanusC @a)

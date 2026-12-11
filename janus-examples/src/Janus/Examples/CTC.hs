@@ -24,7 +24,6 @@ module Janus.Examples.CTC
   )
 where
 
-import Control.Monad (foldM)
 import Data.Int (Int64)
 import Data.Maybe (fromMaybe)
 import qualified Data.Vector.Storable as VS
@@ -38,9 +37,9 @@ import Janus.Examples.Common.CLI
     runValueAndGradWith,
   )
 import Janus.Examples.Common.Plot (writeCSV, writeLineSVG)
-import Janus.Examples.Common.Tensor (maxE, minE)
+import Janus.Examples.Common.Tensor (maxE, minE, runIterate)
 import Janus.Tensor
-import Janus.Tensor.AD.Reverse ()
+import Janus.Tensor.AD (valueAndGrad)
 import Numeric (showEFloat, showFFloat)
 import System.FilePath ((</>))
 import qualified System.Random.SplitMix as SM
@@ -86,8 +85,9 @@ ctcLoss targets logits =
   let yPrimeList = expandTargets targets
       yPrimeTab = tabFromList @s (map (lit . fromIntegral) yPrimeList :: [Expr Int64])
       canSkip2Tab = tabFromList @s (map (\b -> if b then trueT else falseT) (canSkip2Flags yPrimeList))
+      lseRow = forIx @t (\tIx -> logSumExpIx @v (\vIx -> logits ! IxPair tIx vIx))
       logProbs = forIx @(IxProd t v) $ \tv@(IxPair tIx _) ->
-        (logits ! tv) - logSumExpIx @v (\vIx -> logits ! IxPair tIx vIx)
+        (logits ! tv) - (lseRow ! tIx)
       emit = forIx @(IxProd t s) $ \(IxPair tIx sIx) ->
         logProbs ! IxPair tIx (IxOrd (yPrimeTab ! sIx))
       tSize = shapeSize @t
@@ -119,20 +119,72 @@ ctcEval :: CommonOpts -> CBuildConfig -> Int -> Int -> [Int] -> VS.Vector Double
 ctcEval opts bCfg nT nV targets =
   runValueAndGradWith opts bCfg (ctcDimEnv nT nV targets) (ctcLoss @(IxDyn "T") @(IxDyn "V") @(IxDyn "S") targets)
 
+-- | Batched parallel finite-difference CTC gradient via a single 'runTensorST'
+-- launching 'parForST_' across all @(T, V)@ perturbations with disjoint
+-- per-worker @[T, S]@ DP slices (zero nested 'forIx' or 'runTensorSTScalar').
 ctcFiniteDiffGrad :: CommonOpts -> CBuildConfig -> Int -> Int -> [Int] -> Double -> VS.Vector Double -> IO (VS.Vector Double)
 ctcFiniteDiffGrad opts bCfg nT nV targets eps logits = do
   let dEnv = ctcDimEnv nT nV targets
-      evalScalar v =
-        (VS.! 0)
-          <$> runTensorWith opts bCfg dEnv (\t -> forIx @IxUnit (\_ -> ctcLoss @(IxDyn "T") @(IxDyn "V") @(IxDyn "S") targets t)) v
-  fmap VS.fromList $
-    mapM
-      ( \idx -> do
-          lP <- evalScalar (logits VS.// [(idx, (logits VS.! idx) + eps)])
-          lM <- evalScalar (logits VS.// [(idx, (logits VS.! idx) - eps)])
-          pure ((lP - lM) / (2.0 * eps))
-      )
-      [0 .. VS.length logits - 1]
+      yPrimeList = expandTargets targets
+      fdKernel ::
+        Tab (IxProd (IxDyn "T") (IxDyn "V")) (Expr Double) ->
+        Tab (IxProd (IxDyn "T") (IxDyn "V")) (Expr Double)
+      fdKernel baseLogits =
+        let yPrimeTab = tabFromList @(IxDyn "S") (map (lit . fromIntegral) yPrimeList :: [Expr Int64])
+            canSkip2Tab = tabFromList @(IxDyn "S") (map (\b -> if b then trueT else falseT) (canSkip2Flags yPrimeList))
+            lseBase = forIx @(IxDyn "T") (\tIx -> logSumExpIx @(IxDyn "V") (\vIx -> baseLogits ! IxPair tIx vIx))
+            tSize = shapeSize @(IxDyn "T")
+            sSize = shapeSize @(IxDyn "S")
+         in runTensorST @(IxProd (IxDyn "T") (IxDyn "V")) @Double $ do
+              out <- newMTab (forIx @(IxProd (IxDyn "T") (IxDyn "V")) (const (0.0 :: Expr Double)))
+              dp <-
+                newMTab
+                  ( forIx @(IxProd (IxProd (IxDyn "T") (IxDyn "V")) (IxProd (IxDyn "T") (IxDyn "S")))
+                      (const (lit negInfSentinel))
+                  )
+              parForST_ @(IxProd (IxDyn "T") (IxDyn "V")) $ \pIx@(IxPair (IxOrd pT) (IxOrd pV)) -> do
+                let evalSide delta = do
+                      forST_ @(IxDyn "T") $ \tIx@(IxOrd tOrd) -> do
+                        let logitAt vOrd =
+                              (baseLogits ! IxPair tIx (IxOrd vOrd))
+                                + select (tOrd .== pT .&& vOrd .== pV) delta 0.0
+                        maxRef <- newTRef (lit negInfSentinel)
+                        forST_ @(IxDyn "V") $ \(IxOrd vOrd) -> do
+                          curM <- readTRef maxRef
+                          writeTRef maxRef (maxE curM (logitAt vOrd))
+                        mVal <- readTRef maxRef
+                        sumRef <- newTRef (0.0 :: Expr Double)
+                        forST_ @(IxDyn "V") $ \(IxOrd vOrd) -> do
+                          curS <- readTRef sumRef
+                          writeTRef sumRef (curS + exp (logitAt vOrd - mVal))
+                        sVal <- readTRef sumRef
+                        let lseT = select (tOrd .== pT) (mVal + log sVal) (lseBase ! tIx)
+                            emitAt sIx = logitAt (yPrimeTab ! sIx) - lseT
+                        whenST (tOrd .== 0) $
+                          forST_ @(IxDyn "S") $ \sIx@(IxOrd sOrd) ->
+                            writeMTab
+                              dp
+                              (IxPair pIx (IxPair tIx sIx))
+                              (select (sOrd .== 0 .|| (sOrd .== 1 .&& sSize .> 1)) (emitAt sIx) (lit negInfSentinel))
+                        whenST (tOrd .> 0) $ do
+                          let prevT = IxOrd (tOrd - 1)
+                          forST_ @(IxDyn "S") $ \sIx@(IxOrd sOrd) -> do
+                            p0 <- readMTab dp (IxPair pIx (IxPair prevT sIx))
+                            p1 <- readMTab dp (IxPair pIx (IxPair prevT (IxOrd (select (sOrd .>= 1) (sOrd - 1) 0))))
+                            p2 <- readMTab dp (IxPair pIx (IxPair prevT (IxOrd (select (sOrd .>= 2) (sOrd - 2) 0))))
+                            let s01 = ctcLogAddExp p0 p1
+                                prevSum = select (sOrd .== 0) p0 (select (canSkip2Tab ! sIx) (ctcLogAddExp s01 p2) s01)
+                                nextVal = select (prevSum .<= lit deadThreshold) (lit negInfSentinel) (prevSum + emitAt sIx)
+                            writeMTab dp (IxPair pIx (IxPair tIx sIx)) nextVal
+                      let lastT = IxOrd (select (tSize .> 0) (tSize - 1) 0)
+                      a1 <- readMTab dp (IxPair pIx (IxPair lastT (IxOrd (select (sSize .> 0) (sSize - 1) 0))))
+                      a2 <- readMTab dp (IxPair pIx (IxPair lastT (IxOrd (select (sSize .>= 2) (sSize - 2) 0))))
+                      pure (negate (select (sSize .>= 2) (ctcLogAddExp a1 a2) a1))
+                fPlus <- evalSide (lit eps)
+                fMinus <- evalSide (lit (negate eps))
+                writeMTab out pIx ((fPlus - fMinus) / lit (2.0 * eps))
+              freezeMTab out
+  runTensorWith opts bCfg dEnv fdKernel logits
 
 ctcBruteForceLoss :: Int -> Int -> [Int] -> VS.Vector Double -> Double
 ctcBruteForceLoss nT nV targets logits =
@@ -181,16 +233,20 @@ run opts = do
   (shortLoss, shortGrad) <- ctcEval opts bCfg 2 nV targets (seededLogits (seed + 1) 2 nV)
   let steps = 25 :: Int
       lr = 0.4 :: Double
-  (finalLogits, revTrace) <-
-    foldM
-      ( \(curL, acc) s -> do
-          (lVal, gVal) <- ctcEval opts bCfg nT nV targets curL
-          pure (VS.zipWith (\w g -> w - lr * g) curL gVal, (s, lVal, vecNorm2 gVal) : acc)
-      )
-      (initLogits, [])
-      [0 .. steps - 1]
+      dEnv = ctcDimEnv nT nV targets
+      gdStep ::
+        Expr Int64 ->
+        Tab (IxProd (IxDyn "T") (IxDyn "V")) (Expr Double) ->
+        Tab (IxSum (IxProd (IxDyn "T") (IxDyn "V")) (IxFin 2)) (Expr Double)
+      gdStep _ curL =
+        let (lVal, gVal) = valueAndGrad (ctcLoss @(IxDyn "T") @(IxDyn "V") @(IxDyn "S") targets) curL
+            nextL = forIx @(IxProd (IxDyn "T") (IxDyn "V")) (\ix -> (curL ! ix) - lit lr * (gVal ! ix))
+         in concatTab nextL (tabFromList @(IxFin 2) [lVal, norm gVal])
+  (finalLogits, diags) <- runIterate @(IxProd (IxDyn "T") (IxDyn "V")) @(IxFin 2) opts bCfg dEnv steps gdStep initLogits
   (finalLoss, finalGrad) <- ctcEval opts bCfg nT nV targets finalLogits
-  let lossTrace = reverse revTrace ++ [(steps, finalLoss, vecNorm2 finalGrad)]
+  let lossTrace =
+        [(s, diags VS.! (2 * s), diags VS.! (2 * s + 1)) | s <- [0 .. steps - 1]]
+          ++ [(steps, finalLoss, vecNorm2 finalGrad)]
   writeCSV (outDir </> "ctc_loss_trace.csv") ["step", "loss", "grad_norm"] [[fromIntegral s, l, gn] | (s, l, gn) <- lossTrace]
   writeLineSVG (outDir </> "ctc_loss.svg") "CTC Negative Log-Likelihood Training Trace" [("CTC Loss", [(fromIntegral s, l) | (s, l, _) <- lossTrace])]
   writeCSV

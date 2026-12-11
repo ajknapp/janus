@@ -642,31 +642,36 @@ cudaRegTiledGemmKernelFull pSR pSmemA pSmemB trav mTriOut bxDim byDim tm tn bk u
                                       pokeElemOff sA zeroV (dstOff + fromIntegral lane)
                                   )
                       _ ->
-                        forM_ [0 .. aLoadsPerThr - 1] $ \lIdx -> do
-                          let idx = tidFlat + fromIntegral lIdx * nThreads
-                          whenM_ (idx `lt` fromIntegral aTileTotal) $ do
-                            let r = idx `quotient` bkE
-                                c = idx `remainder` bkE
-                                gM = rowBase + r
-                                gK = kStart + c
-                                dstOff = aStageOff + r * padAE + c
-                            ifThenElseM_
-                              ((gM `lt` mE) `land` (gK `lt` kE))
-                              ( do
-                                  let srcOff = aBatchBase + cimRowOff aMap gM + cimColOff aMap gK
-                                  case aSrc of
-                                    CUDAPtr aPtr ->
-                                      if canCpAsyncA
-                                        then
-                                          cpAsyncBytes
-                                            (fromVoidPtr (toVoidPtr (ptrIndex sA dstOff)))
-                                            (fromVoidPtr (toVoidPtr (ptrIndex aPtr srcOff)))
-                                            elemBytes
-                                        else peekElemOff aPtr srcOff >>= \v -> pokeElemOff sA v dstOff
-                                    CUDAVirtual readA ->
-                                      readA srcOff >>= \v -> pokeElemOff sA v dstOff
-                              )
-                              (pokeElemOff sA zeroV dstOff)
+                        let loadAOne lIdxE = do
+                              let idx = tidFlat + lIdxE * nThreads
+                              whenM_ (idx `lt` fromIntegral aTileTotal) $ do
+                                let r = idx `quotient` bkE
+                                    c = idx `remainder` bkE
+                                    gM = rowBase + r
+                                    gK = kStart + c
+                                    dstOff = aStageOff + r * padAE + c
+                                ifThenElseM_
+                                  ((gM `lt` mE) `land` (gK `lt` kE))
+                                  ( do
+                                      let srcOff = aBatchBase + cimRowOff aMap gM + cimColOff aMap gK
+                                      case aSrc of
+                                        CUDAPtr aPtr ->
+                                          if canCpAsyncA
+                                            then
+                                              cpAsyncBytes
+                                                (fromVoidPtr (toVoidPtr (ptrIndex sA dstOff)))
+                                                (fromVoidPtr (toVoidPtr (ptrIndex aPtr srcOff)))
+                                                elemBytes
+                                            else peekElemOff aPtr srcOff >>= \v -> pokeElemOff sA v dstOff
+                                        CUDAVirtual readA ->
+                                          readA srcOff >>= \v -> pokeElemOff sA v dstOff
+                                  )
+                                  (pokeElemOff sA zeroV dstOff)
+                         in case aSrc of
+                              CUDAVirtual _ | aLoadsPerThr > 1 ->
+                                rangeM 0 (fromIntegral aLoadsPerThr) loadAOne
+                              _ ->
+                                forM_ [0 .. aLoadsPerThr - 1] (loadAOne . fromIntegral)
                     -- Cooperative load (16-byte cp.async.cg, scalar cp.async, or virtual prologue) of B [bk, bn]
                     case (canCpAsync16B, bSrc) of
                       (True, CUDAPtr bPtr) ->
@@ -693,31 +698,36 @@ cudaRegTiledGemmKernelFull pSR pSmemA pSmemB trav mTriOut bxDim byDim tm tn bk u
                                       pokeElemOff sB zeroV (dstOff + fromIntegral lane)
                                   )
                       _ ->
-                        forM_ [0 .. bLoadsPerThr - 1] $ \lIdx -> do
-                          let idx = tidFlat + fromIntegral lIdx * nThreads
-                          whenM_ (idx `lt` fromIntegral bTileTotal) $ do
-                            let r = idx `quotient` bnE
-                                c = idx `remainder` bnE
-                                gK = kStart + r
-                                gN = colBase + c
-                                dstOff = bStageOff + r * padBE + c
-                            ifThenElseM_
-                              ((gK `lt` kE) `land` (gN `lt` nE))
-                              ( do
-                                  let srcOff = bBatchBase + cimRowOff bMap gK + cimColOff bMap gN
-                                  case bSrc of
-                                    CUDAPtr bPtr ->
-                                      if canCpAsyncB
-                                        then
-                                          cpAsyncBytes
-                                            (fromVoidPtr (toVoidPtr (ptrIndex sB dstOff)))
-                                            (fromVoidPtr (toVoidPtr (ptrIndex bPtr srcOff)))
-                                            elemBytes
-                                        else peekElemOff bPtr srcOff >>= \v -> pokeElemOff sB v dstOff
-                                    CUDAVirtual readB ->
-                                      readB srcOff >>= \v -> pokeElemOff sB v dstOff
-                              )
-                              (pokeElemOff sB zeroV dstOff)
+                        let loadBOne lIdxE = do
+                              let idx = tidFlat + lIdxE * nThreads
+                              whenM_ (idx `lt` fromIntegral bTileTotal) $ do
+                                let r = idx `quotient` bnE
+                                    c = idx `remainder` bnE
+                                    gK = kStart + r
+                                    gN = colBase + c
+                                    dstOff = bStageOff + r * padBE + c
+                                ifThenElseM_
+                                  ((gK `lt` kE) `land` (gN `lt` nE))
+                                  ( do
+                                      let srcOff = bBatchBase + cimRowOff bMap gK + cimColOff bMap gN
+                                      case bSrc of
+                                        CUDAPtr bPtr ->
+                                          if canCpAsyncB
+                                            then
+                                              cpAsyncBytes
+                                                (fromVoidPtr (toVoidPtr (ptrIndex sB dstOff)))
+                                                (fromVoidPtr (toVoidPtr (ptrIndex bPtr srcOff)))
+                                                elemBytes
+                                            else peekElemOff bPtr srcOff >>= \v -> pokeElemOff sB v dstOff
+                                        CUDAVirtual readB ->
+                                          readB srcOff >>= \v -> pokeElemOff sB v dstOff
+                                  )
+                                  (pokeElemOff sB zeroV dstOff)
+                         in case bSrc of
+                              CUDAVirtual _ | bLoadsPerThr > 1 ->
+                                rangeM 0 (fromIntegral bLoadsPerThr) loadBOne
+                              _ ->
+                                forM_ [0 .. bLoadsPerThr - 1] (loadBOne . fromIntegral)
                     when anyCpAsync cpAsyncCommit
 
                   computeStage :: e Int64 -> m ()
@@ -1833,8 +1843,8 @@ cudaVecCopyKernel nElems srcPtr dstPtr =
             let vi = tid0 + k * stride
             whenM_ (vi `lt` nVecE) $ do
               let off = vi * 4
-              v <- vload @m @e @4 @Float (ptrIndex srcPtr off)
-              vstore @m @e @4 @Float (ptrIndex dstPtr off) v
+              v <- vloadAligned @m @e @4 @Float (ptrIndex srcPtr off)
+              vstoreAligned @m @e @4 @Float (ptrIndex dstPtr off) v
           -- Scalar tail (0..3 elements)
           let tailStart = fromIntegral (nVec * 4) :: e Int64
               nE = fromIntegral nElems :: e Int64
@@ -1851,8 +1861,8 @@ cudaVecCopyKernel nElems srcPtr dstPtr =
             let vi = tid0 + k * stride
             whenM_ (vi `lt` nVecE) $ do
               let off = vi * 2
-              v <- vload @m @e @2 @Double (ptrIndex srcPtr off)
-              vstore @m @e @2 @Double (ptrIndex dstPtr off) v
+              v <- vloadAligned @m @e @2 @Double (ptrIndex srcPtr off)
+              vstoreAligned @m @e @2 @Double (ptrIndex dstPtr off) v
           let tailStart = fromIntegral (nVec * 2) :: e Int64
               nE = fromIntegral nElems :: e Int64
           whenM_ (tid0 `lt` (nE - tailStart)) $ do

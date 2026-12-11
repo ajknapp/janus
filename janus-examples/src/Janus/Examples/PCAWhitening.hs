@@ -31,6 +31,7 @@ module Janus.Examples.PCAWhitening
   )
 where
 
+import Data.Int (Int64)
 import Data.List (sortBy)
 import Data.Maybe (fromMaybe)
 import Data.Ord (Down (..), comparing)
@@ -42,6 +43,7 @@ import Janus.Examples.Common.CLI
     mkCBuildConfig,
     runTensorWith,
   )
+import Janus.Examples.Common.PRNG (randNormal01, randSplitKey)
 import Janus.Examples.Common.Plot
   ( PlotConfig (..),
     defaultPlotConfig,
@@ -52,7 +54,7 @@ import Janus.Examples.Common.Tensor (maxE)
 import Janus.Tensor
   ( Expr,
     IxDyn,
-    IxExpr (IxPair),
+    IxExpr (IxOrd, IxPair),
     IxProd,
     IxSum,
     Tab,
@@ -63,14 +65,15 @@ import Janus.Tensor
     castT,
     cholesky,
     concatTab,
-    diagMatTab,
     eigh,
     emptyDimEnv,
     eyeTab,
     forIx,
     ixOrd,
     ixSizeExpr,
+    lit,
     matmul,
+    remT,
     select,
     six,
     solveTriangularLeft,
@@ -78,9 +81,9 @@ import Janus.Tensor
     transposeTab,
     (!),
     (.==),
+    (.>=),
   )
 import System.FilePath ((</>))
-import System.Random.SplitMix (mkSMGen, nextDouble)
 import Text.Printf (printf)
 
 type NIx = IxDyn "N"
@@ -97,9 +100,9 @@ data PCAConfig = PCAConfig
 defaultPCAConfig :: PCAConfig
 defaultPCAConfig =
   PCAConfig
-    { pcaSamples = 128,
+    { pcaSamples = 256,
       pcaDim = 8,
-      pcaOutliers = 8
+      pcaOutliers = 12
     }
 
 data PCAResult = PCAResult
@@ -115,48 +118,32 @@ data PCAResult = PCAResult
   }
   deriving (Eq, Show)
 
-generateCorrelatedDataset :: Word64 -> PCAConfig -> (VS.Vector Double, [Bool])
-generateCorrelatedDataset seed cfg =
-  let n = pcaSamples cfg
-      d = pcaDim cfg
-      nOut = min (n `div` 4) (pcaOutliers cfg)
-      nIn = n - nOut
-      g0 = mkSMGen seed
-      sampleN 0 g acc = (reverse acc, g)
-      sampleN k g acc =
-        let (u1Raw, g1) = nextDouble g
-            (u2, g2) = nextDouble g1
-            u1 = max 1.0e-12 u1Raw
-            z = sqrt (-2.0 * log u1) * cos (2.0 * pi * u2)
-         in sampleN (k - 1) g2 (z : acc)
-      (rawZ, _) = sampleN (n * d) g0 []
-      -- Build a structured anisotropic linear mixing factor A (d x d)
-      factor r c =
-        let scale = exp (-0.35 * fromIntegral r)
-            ang = 0.4 * fromIntegral (r + 1) * fromIntegral (c + 1)
-         in if r == c then 1.5 * scale else 0.35 * scale * sin ang
-      rows =
-        [ let zRow = take d (drop (i * d) rawZ)
-              base = [sum [factor r c * (zRow !! c) | c <- [0 .. d - 1]] | r <- [0 .. d - 1]]
-              -- Inject outliers along low-variance trailing directions
-              isOut = i >= nIn
-              row =
-                if isOut
-                  then
-                    [ val + (if r >= d - 2 then (if even (i + r) then 2.8 else -2.8) else 0.25)
-                      | (r, val) <- zip [0 ..] base
-                    ]
-                  else base
-           in (row, isOut)
-          | i <- [0 .. n - 1]
-        ]
-      flat = VS.fromList (concatMap fst rows)
-      flags = map snd rows
-   in (flat, flags)
+-- | Parallel in-kernel correlated Gaussian + structural-outlier dataset
+-- generator on dynamic @[N, D]@ via 'randNormal01' + BLIS 'matmul' (replaces
+-- @O(N^2 D)@ host list slicing!).
+generateDatasetKernel :: Expr Word64 -> Expr Int64 -> Tab (IxProd NIx DIx) (Expr Double)
+generateDatasetKernel seed nInE =
+  let dE = ixSizeExpr (six @DIx)
+      key = randSplitKey seed (lit 73)
+      zMat =
+        forIx @(IxProd NIx DIx) $ \(IxPair (IxOrd i) (IxOrd j)) ->
+          randNormal01 key (castT (i * dE + j))
+      -- Structured anisotropic linear mixing factor A (D x D)
+      aMatT =
+        forIx @(IxProd DIx DIx) $ \(IxPair (IxOrd c) (IxOrd r)) ->
+          let scale = exp (-0.35 * castT r)
+              ang = 0.4 * castT (r + 1) * castT (c + 1)
+           in select (r .== c) (1.5 * scale) (0.35 * scale * sin ang)
+      baseMat = matmul zMat aMatT
+   in forIx @(IxProd NIx DIx) $ \(IxPair (IxOrd i) (IxOrd r)) ->
+        let isOut = i .>= nInE
+            isTrail = r .>= (dE - 2)
+            sign = select (remT (i + r) 2 .== 0) 2.8 (-2.8)
+            shift = select isOut (select isTrail sign 0.25) 0.0
+         in (baseMat ! IxPair (IxOrd i) (IxOrd r)) + shift
 
--- | Compute eigenvalues, ZCA-whitened data, whitened covariance error, and
--- principal component scores for runtime-sized @[N, D]@ input.
--- Returns @concatTab (concatTab evals covErrTab) pcScores@.
+-- | Compute eigenvalues, ZCA-whitened covariance error, and principal component
+-- scores for runtime-sized @[N, D]@ input (using @O(D^2)@ column scaling).
 pcaWhiteningKernel ::
   Tab (IxProd NIx DIx) (Expr Double) ->
   Tab (IxSum (IxSum DIx (IxProd DIx DIx)) (IxProd NIx DIx)) (Expr Double)
@@ -170,7 +157,8 @@ pcaWhiteningKernel xMat =
          in forIx @(IxProd DIx DIx) (\(IxPair a b) -> (xtx ! IxPair a b) / denom + select (ixOrd a .== ixOrd b) 1.0e-14 0.0)
       (evals, qMat) = eigh covMat
       invSqrtLam = forIx @DIx (\j -> 1.0 / sqrt (maxE 1.0e-12 (evals ! j)))
-      zcaMat = matmul (matmul qMat (diagMatTab invSqrtLam)) (transposeTab qMat)
+      qScaled = forIx @(IxProd DIx DIx) (\(IxPair i j) -> (qMat ! IxPair i j) * (invSqrtLam ! j))
+      zcaMat = matmul qScaled (transposeTab qMat)
       xWhite = matmul xCentered zcaMat
       wCov =
         let wtw = matmul (transposeTab xWhite) xWhite
@@ -178,13 +166,11 @@ pcaWhiteningKernel xMat =
          in fmap (/ denom) wtw
       eyeD = eyeTab @DIx @Double
       covDiff = forIx @(IxProd DIx DIx) (\ab -> (wCov ! ab) - (eyeD ! ab))
-      -- Principal component scores X_c * Q (columns ordered ascending by eigenvalue)
       pcScores = matmul xCentered qMat
    in concatTab (concatTab evals covDiff) pcScores
 
 -- | Exact Mahalanobis distances @d_M(x_i) = ||L^{-1} (x_i - mu)||_2@ computed on
--- dynamic @[N, D]@ via 'cholesky' + 'solveTriangularLeft' on the inlier covariance
--- (or robust full-sample covariance).
+-- dynamic @[N, D]@ via 'cholesky' + 'solveTriangularLeft'.
 mahalanobisKernel ::
   Tab (IxProd NIx DIx) (Expr Double) ->
   Tab NIx (Expr Double)
@@ -197,10 +183,42 @@ mahalanobisKernel xMat =
             denom = maxE 1.0 (nF - 1.0)
          in forIx @(IxProd DIx DIx) (\(IxPair a b) -> (xtx ! IxPair a b) / denom + select (ixOrd a .== ixOrd b) 1.0e-14 0.0)
       lMat = cholesky covMat
-      -- Solve L * Z = X_c^T -> Z has shape [D, N]
       zMat = solveTriangularLeft LowerTri NoTrans NonUnitDiag lMat (transposeTab xCentered)
    in forIx @NIx $ \i ->
         sqrt (sumIx @DIx (\j -> let v = zMat ! IxPair j i in v * v))
+
+-- | Fused single-launch kernel generating @[N, D]@ data, running ZCA whitening
+-- ('eigh') AND Mahalanobis anomaly detection ('cholesky' + 'solveTriangularLeft')
+-- while sharing @meanVec@, @xCentered@, and @covMat@ with zero host re-upload!
+pcaFullFusedKernel ::
+  Expr Word64 ->
+  Expr Int64 ->
+  Tab (IxSum (IxSum (IxSum DIx (IxProd DIx DIx)) (IxProd NIx DIx)) NIx) (Expr Double)
+pcaFullFusedKernel seed nInE =
+  let xMat = generateDatasetKernel seed nInE
+      nF = castT (ixSizeExpr (six @NIx)) :: Expr Double
+      meanVec = forIx @DIx (\j -> sumIx @NIx (\i -> xMat ! IxPair i j) / nF)
+      xCentered = forIx @(IxProd NIx DIx) (\(IxPair i j) -> (xMat ! IxPair i j) - (meanVec ! j))
+      covMat =
+        let xtx = matmul (transposeTab xCentered) xCentered
+            denom = maxE 1.0 (nF - 1.0)
+         in forIx @(IxProd DIx DIx) (\(IxPair a b) -> (xtx ! IxPair a b) / denom + select (ixOrd a .== ixOrd b) 1.0e-14 0.0)
+      (evals, qMat) = eigh covMat
+      invSqrtLam = forIx @DIx (\j -> 1.0 / sqrt (maxE 1.0e-12 (evals ! j)))
+      qScaled = forIx @(IxProd DIx DIx) (\(IxPair i j) -> (qMat ! IxPair i j) * (invSqrtLam ! j))
+      zcaMat = matmul qScaled (transposeTab qMat)
+      xWhite = matmul xCentered zcaMat
+      wCov =
+        let wtw = matmul (transposeTab xWhite) xWhite
+            denom = maxE 1.0 (nF - 1.0)
+         in fmap (/ denom) wtw
+      eyeD = eyeTab @DIx @Double
+      covDiff = forIx @(IxProd DIx DIx) (\ab -> (wCov ! ab) - (eyeD ! ab))
+      pcScores = matmul xCentered qMat
+      lMat = cholesky covMat
+      zMat = solveTriangularLeft LowerTri NoTrans NonUnitDiag lMat (transposeTab xCentered)
+      mahal = forIx @NIx (\i -> sqrt (sumIx @DIx (\j -> let v = zMat ! IxPair j i in v * v)))
+   in concatTab (concatTab (concatTab evals covDiff) pcScores) mahal
 
 runPCAWhitening :: CommonOpts -> PCAConfig -> IO PCAResult
 runPCAWhitening opts cfg = do
@@ -209,15 +227,16 @@ runPCAWhitening opts cfg = do
       n = pcaSamples cfg
       d = pcaDim cfg
       nOut = min (n `div` 4) (pcaOutliers cfg)
-      (xFlat, isOutFlags) = generateCorrelatedDataset seed cfg
+      nIn = n - nOut
+      isOutFlags = [i >= nIn | i <- [0 .. n - 1]]
       dEnv = bindDim "N" n (bindDim "D" d emptyDimEnv)
 
-  pcaOut <- runTensorWith opts bCfg dEnv pcaWhiteningKernel xFlat
-  mahalVec <- runTensorWith opts bCfg dEnv mahalanobisKernel xFlat
+  fusedOut <- runTensorWith opts bCfg dEnv pcaFullFusedKernel seed (fromIntegral nIn :: Int64)
 
-  let evalsAsc = VS.slice 0 d pcaOut
-      covDiff = VS.slice d (d * d) pcaOut
-      pcScores = VS.slice (d + d * d) (n * d) pcaOut
+  let evalsAsc = VS.slice 0 d fusedOut
+      covDiff = VS.slice d (d * d) fusedOut
+      pcScores = VS.slice (d + d * d) (n * d) fusedOut
+      mahalVec = VS.slice (d + d * d + n * d) n fusedOut
       evalsDesc = VS.reverse evalsAsc
       totalVar = max 1.0e-12 (VS.sum evalsDesc)
       explained = VS.map (/ totalVar) evalsDesc

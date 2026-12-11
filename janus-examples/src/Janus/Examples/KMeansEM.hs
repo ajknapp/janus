@@ -57,7 +57,6 @@ import Janus.Tensor
     IxSum,
     MatrixTab,
     Tab,
-    VectorTab,
     argmaxIx,
     castT,
     concatTab,
@@ -65,9 +64,11 @@ import Janus.Tensor
     forIx,
     lit,
     logSumExpIx,
+    matmul,
     select,
     sumIx,
     tabFromList,
+    transposeTab,
     (!),
     (.==),
   )
@@ -75,7 +76,7 @@ import System.FilePath ((</>))
 import System.Random.SplitMix (mkSMGen, nextDouble)
 import Text.Printf (printf)
 
-type NPoints = 150
+type NPoints = 256
 
 type NClusters = 3
 
@@ -122,15 +123,16 @@ trueMeans = [(-1.8, -1.2), (1.9, -0.8), (0.1, 2.0)]
 
 generateGMMData :: Word64 -> (VS.Vector Double, [Int])
 generateGMMData seed =
-  let g0 = mkSMGen seed
-      sampleN (0 :: Int) g acc = (reverse acc, g)
+  let n = 256 :: Int
+      g0 = mkSMGen seed
+      sampleN (0 :: Int) g acc = (VS.fromList (reverse acc), g)
       sampleN k g acc =
         let (u1Raw, gA) = nextDouble g
             (u2, gB) = nextDouble gA
             u1 = max 1.0e-12 u1Raw
             z = sqrt (-2.0 * log u1) * cos (2.0 * pi * u2)
          in sampleN (k - 1) gB (z : acc)
-      (zs, _) = sampleN (150 * 2) g0 []
+      (zs, _) = sampleN (n * 2) g0 []
       -- Anisotropic 2x2 Cholesky factors per cluster
       chol :: Int -> (Double, Double, Double, Double)
       chol k = case k of
@@ -141,10 +143,10 @@ generateGMMData seed =
         [ let k = i `mod` 3
               (mx, my) = trueMeans !! k
               (l00, _, l10, l11) = chol k
-              z0 = zs !! (2 * i)
-              z1 = zs !! (2 * i + 1)
+              z0 = zs VS.! (2 * i)
+              z1 = zs VS.! (2 * i + 1)
            in ((mx + l00 * z0, my + l10 * z0 + l11 * z1), k)
-          | i <- [0 .. 149]
+          | i <- [0 .. n - 1]
         ]
    in ( VS.fromList (concatMap (\((x, y), _) -> [x, y]) ptsAndLbls),
         map snd ptsAndLbls
@@ -169,7 +171,8 @@ logJointMatrix pts st =
         quad = (syy * dx * dx - 2.0 * sxy * dx * dy + sxx * dy * dy) / det
      in log piK - 0.5 * (lit (2.0 * log (2.0 * pi)) + log det + quad)
 
--- | Single exact EM iteration (E-step via 'logSumExpIx' + M-step) for 'runIterateWithCtx'.
+-- | Single exact EM iteration (E-step via 'logSumExpIx' + BLIS GEMM M-step
+-- over sufficient statistics @[1, x, y, x^2, x*y, y^2]@) for 'runIterateWithCtx'.
 emStepKernel ::
   Expr Double ->
   Expr Int64 ->
@@ -183,36 +186,35 @@ emStepKernel reg _ pts st =
       resp =
         forIx @(IxProd PtIx ClustIx) $ \(IxPair i k) ->
           exp ((lj ! IxPair i k) - (logNorms ! i))
+      -- Sufficient-statistic feature matrix [NPoints, 6]: [1, x, y, x^2, x*y, y^2]
+      feats :: MatrixTab NPoints 6 (Expr Double)
+      feats =
+        forIx @(IxProd PtIx (IxFin 6)) $ \(IxPair i (IxOrd col)) ->
+          let x = pts ! IxPair i (IxConst 0)
+              y = pts ! IxPair i (IxConst 1)
+           in select
+                (col .== 0)
+                1.0
+                ( select
+                    (col .== 1)
+                    x
+                    ( select
+                        (col .== 2)
+                        y
+                        (select (col .== 3) (x * x) (select (col .== 4) (x * y) (y * y)))
+                    )
+                )
+      -- Single BLIS GEMM [3, 256] x [256, 6] -> [3, 6] sufficient statistics
+      suff = matmul (transposeTab resp) feats
       nextSt =
         forIx @GMMState $ \(IxPair k (IxOrd f)) ->
-          let nk = maxE 1.0e-9 (sumIx @PtIx (\i -> resp ! IxPair i k))
-              newPi = nk / 150.0
-              newMx = sumIx @PtIx (\i -> (resp ! IxPair i k) * (pts ! IxPair i (IxConst 0))) / nk
-              newMy = sumIx @PtIx (\i -> (resp ! IxPair i k) * (pts ! IxPair i (IxConst 1))) / nk
-              newSxx =
-                sumIx @PtIx
-                  ( \i ->
-                      let d = (pts ! IxPair i (IxConst 0)) - newMx
-                       in (resp ! IxPair i k) * d * d
-                  )
-                  / nk
-                  + reg
-              newSxy =
-                sumIx @PtIx
-                  ( \i ->
-                      let dx = (pts ! IxPair i (IxConst 0)) - newMx
-                          dy = (pts ! IxPair i (IxConst 1)) - newMy
-                       in (resp ! IxPair i k) * dx * dy
-                  )
-                  / nk
-              newSyy =
-                sumIx @PtIx
-                  ( \i ->
-                      let d = (pts ! IxPair i (IxConst 1)) - newMy
-                       in (resp ! IxPair i k) * d * d
-                  )
-                  / nk
-                  + reg
+          let nk = maxE 1.0e-9 (suff ! IxPair k (IxConst 0))
+              newPi = nk / 256.0
+              newMx = (suff ! IxPair k (IxConst 1)) / nk
+              newMy = (suff ! IxPair k (IxConst 2)) / nk
+              newSxx = maxE 0.0 ((suff ! IxPair k (IxConst 3)) / nk - newMx * newMx) + reg
+              newSxy = (suff ! IxPair k (IxConst 4)) / nk - newMx * newMy
+              newSyy = maxE 0.0 ((suff ! IxPair k (IxConst 5)) / nk - newMy * newMy) + reg
            in select
                 (f .== 0)
                 newPi
@@ -227,10 +229,17 @@ emStepKernel reg _ pts st =
                 )
    in concatTab nextSt (tabFromList @GMMDiag [totalLL])
 
-predictLabelsKernel :: MatrixTab NPoints 2 (Expr Double) -> Tab GMMState (Expr Double) -> VectorTab NPoints (Expr Double)
-predictLabelsKernel pts st =
+-- | Fused post-EM prediction & final log-likelihood evaluation in 1 launch.
+predictAndLogLikKernel ::
+  MatrixTab NPoints 2 (Expr Double) ->
+  Tab GMMState (Expr Double) ->
+  Tab (IxSum PtIx GMMDiag) (Expr Double)
+predictAndLogLikKernel pts st =
   let lj = logJointMatrix pts st
-   in forIx @PtIx (\i -> castT (argmaxIx @ClustIx (\k -> lj ! IxPair i k)))
+      logNorms = forIx @PtIx (\i -> logSumExpIx @ClustIx (\k -> lj ! IxPair i k))
+      totalLL = sumIx @PtIx (logNorms !)
+      preds = forIx @PtIx (\i -> castT (argmaxIx @ClustIx (\k -> lj ! IxPair i k)))
+   in concatTab preds (tabFromList @GMMDiag [totalLL])
 
 runKMeansEM :: CommonOpts -> GMMConfig -> IO GMMResult
 runKMeansEM opts cfg = do
@@ -255,22 +264,14 @@ runKMeansEM opts cfg = do
       ptsVec
       st0
 
-  -- Final log-likelihood after the last M-step
-  (_, lastDiag) <-
-    runIterateWithCtx @GMMCtx @GMMState @GMMDiag
-      opts
-      bCfg
-      emptyDimEnv
-      1
-      (emStepKernel (lit (gmmReg cfg)))
-      ptsVec
-      finalSt
-  rawPreds <- runTensorWith opts bCfg emptyDimEnv predictLabelsKernel ptsVec finalSt
-
-  let lls = [diags VS.! t | t <- [0 .. gmmSteps cfg - 1]] ++ [lastDiag VS.! 0]
+  -- Fused final log-likelihood + cluster prediction in ONE launch
+  predAndLL <- runTensorWith opts bCfg emptyDimEnv predictAndLogLikKernel ptsVec finalSt
+  let rawPreds = VS.slice 0 256 predAndLL
+      finalLL = predAndLL VS.! 256
+      lls = [diags VS.! t | t <- [0 .. gmmSteps cfg - 1]] ++ [finalLL]
       deltas = zipWith (-) (drop 1 lls) lls
       minDelta = if null deltas then 0.0 else minimum deltas
-      rawLbls = [round (rawPreds VS.! i) :: Int | i <- [0 .. 149]]
+      rawLbls = [round (rawPreds VS.! i) :: Int | i <- [0 .. 255]]
       -- Find best cluster permutation matching ground-truth labels
       perms = permutations [0, 1, 2 :: Int]
       scorePerm perm =
@@ -279,7 +280,7 @@ runKMeansEM opts cfg = do
          in (hits, perm, mapped)
       (bestHits, bestPerm, predLabels) =
         foldr1 (\a@(h1, _, _) b@(h2, _, _) -> if h1 >= h2 then a else b) (map scorePerm perms)
-      acc = fromIntegral bestHits / 150.0
+      acc = fromIntegral bestHits / 256.0
       -- Mean recovery RMSE under the matched permutation
       estMeans = [(finalSt VS.! (6 * k + 1), finalSt VS.! (6 * k + 2)) | k <- [0 .. 2]]
       meanErrSq =
@@ -324,9 +325,9 @@ runWith opts cfg = do
         fromIntegral (gmrTrueLabels res !! i),
         fromIntegral (gmrPredLabels res !! i)
       ]
-      | i <- [0 .. 149]
+      | i <- [0 .. 255]
     ]
-  let cPts k = [(gmrPoints res VS.! (2 * i), gmrPoints res VS.! (2 * i + 1)) | i <- [0 .. 149], gmrPredLabels res !! i == k]
+  let cPts k = [(gmrPoints res VS.! (2 * i), gmrPoints res VS.! (2 * i + 1)) | i <- [0 .. 255], gmrPredLabels res !! i == k]
   writeLineSVGWith
     (outDir </> "gmm_clusters.svg")
     (defaultPlotConfig {plotTitle = "2D Full-Covariance GMM EM Clustering", plotXLabel = "x", plotYLabel = "y"})

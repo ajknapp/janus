@@ -368,9 +368,12 @@ solvePhase3CPUContractionTopK cfg cpu maxK cd =
         if eb <= 4 || cdElemTag cd == "cf32" then cpuPeakFlopsFloat cpu else cpuPeakFlopsDouble cpu
 
     mrCands =
-      if isComplex
-        then pruneTileCands mDim [1, 2, 3, 4, 6]
-        else pruneTileCands mDim [1, 2, 4, 6, 8, 12]
+      let base = if isComplex then [1, 2, 3, 4, 6] else [1, 2, 4, 6, 8, 12]
+          divs =
+            if isComplex
+              then [d | d <- [1 .. 6], mDim `mod` d == 0]
+              else [d | d <- [1 .. 12], mDim `mod` d == 0]
+       in pruneTileCands mDim (nub (base <> divs))
     nrCands =
       let raw =
             if isComplex
@@ -470,7 +473,11 @@ solvePhase3CPUContractionTopK cfg cpu maxK cd =
                 simdEff = fromIntegral (min nr vecW) / fromIntegral vecW
                 edgeM = fromIntegral (ceilDiv mDim mr * mr) / fromIntegral mDim
                 edgeN = fromIntegral (ceilDiv nDim nr * nr) / fromIntegral nDim
-                eff = max 0.05 (pipeEff * simdEff / (edgeM * edgeN))
+                tailTie =
+                  1.0
+                    + (if mDim `mod` mr /= 0 then 0.015 else 0.0)
+                    + (if nDim `mod` nr /= 0 then 0.015 else 0.0)
+                eff = max 0.05 (pipeEff * simdEff / (edgeM * edgeN * tailTie))
              in baseCompTime / eff
           -- Penalize coarse (MC, NC) tiles that under-populate available CPU cores
           parBalancePen (mc, nc) =
@@ -727,8 +734,11 @@ solvePhase3GPUContractionTopK cfg gpu maxK cd =
     byCands = [4, 8, 16, 32]
     tmCands = pruneTileCands mDim [1, 2, 4, 8]
     tnCands = pruneTileCands nDim [1, 2, 4, 8]
-    bkRaw = pruneTileCands kDim [8, 16, 32]
-    bkdbCands = [(bk, db) | bk <- bkRaw, db <- [False, True]]
+    bkRaw =
+      if kDim < 8
+        then [max 4 kDim]
+        else pruneTileCands kDim (filter (<= kDim) [8, 16, 32])
+    bkdbCands = [(bk, db) | bk <- bkRaw, db <- if ceilDiv kDim bk > 4 then [False, True] else [False]]
     splitKCands =
       if cdIsStandardSR cd
         && (cdElemTag cd == "f32" || cdElemTag cd == "f64")
@@ -923,7 +933,7 @@ solvePhase3GPUContractionTopK cfg gpu maxK cd =
       addRowGe [(tRoof, 1.0), (tComp, -1.0)] 0.0
       addRowGe [(tRoof, 1.0), (tSmem, -1.0)] 0.0
       addRowGe [(tRoof, 1.0), (tHbm, -1.0)] 0.0
-      addRowEq [(tTie, -1.0), (tSmem, 1.0), (tHbm, 1.0)] 0.0
+      addRowEq [(tTie, -1.0), (tComp, 1.0), (tSmem, 1.0), (tHbm, 1.0)] 0.0
 
       let binVars =
             concat

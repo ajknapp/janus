@@ -84,7 +84,7 @@ import System.FilePath ((</>))
 import System.Random.SplitMix (mkSMGen, nextDouble)
 import Text.Printf (printf)
 
-type NGrid = 7
+type NGrid = 16
 
 type NHid = 8
 
@@ -148,7 +148,7 @@ pinnAnsatz params xy =
 poissonRHS :: Expr Double -> Expr Double -> Expr Double
 poissonRHS x y = lit (2.0 * pi * pi) * sin (lit pi * x) * sin (lit pi * y)
 
--- | Mean squared PDE residual over @7 x 7 = 49@ interior collocation points
+-- | Mean squared PDE residual over @16 x 16 = 256@ interior collocation points
 -- computed in ONE batched pass via 'forwardLaplacianTab' over a 2D shift
 -- @delta = [0, 0]@ (so @Delta_delta u_theta(x_k + dx, y_k + dy) = Delta u_theta(x_k, y_k)@).
 pinnPDELoss :: VectorTab NParams (Expr Double) -> Expr Double
@@ -158,17 +158,17 @@ pinnPDELoss params =
         let dx = delta ! IxConst 0
             dy = delta ! IxConst 1
          in forIx @(IxProd (IxFin NGrid) (IxFin NGrid)) $ \(IxPair (IxOrd i) (IxOrd j)) ->
-              let x = (castT i + 1.0) / 8.0 + dx
-                  y = (castT j + 1.0) / 8.0 + dy
+              let x = (castT i + 1.0) / 17.0 + dx
+                  y = (castT j + 1.0) / 17.0 + dy
                in pinnAnsatz params (tabFromList @(IxFin 2) [x, y])
       (_, _, lapGrid) = forwardLaplacianTab evalBatch (tabFromList @(IxFin 2) [0.0, 0.0])
       totalSq =
         sumIx @(IxProd (IxFin NGrid) (IxFin NGrid)) $ \ij@(IxPair (IxOrd i) (IxOrd j)) ->
-          let x = (castT i + 1.0) / 8.0
-              y = (castT j + 1.0) / 8.0
+          let x = (castT i + 1.0) / 17.0
+              y = (castT j + 1.0) / 17.0
               res = negate (lapGrid ! ij) - poissonRHS x y
            in res * res
-   in totalSq / 49.0
+   in totalSq / 256.0
 
 pinnAdamStep ::
   Expr Double ->
@@ -195,12 +195,30 @@ pinnAdamStep lr t st =
       diag = tabFromList @PINNDiag [lossVal, norm g]
    in concatTab nextSt diag
 
-evalField32 :: VectorTab NParams (Expr Double) -> MatrixTab 32 32 (Expr Double)
-evalField32 params =
-  forIx @(IxProd (IxFin 32) (IxFin 32)) $ \(IxPair (IxOrd row) (IxOrd col)) ->
-    let x = castT col / 31.0
-        y = castT row / 31.0
-     in pinnAnsatz params (tabFromList @(IxFin 2) [x, y])
+evalFinalPINN ::
+  VectorTab NParams (Expr Double) ->
+  Tab (IxSum IxUnit (IxProd (IxFin 2) (IxProd (IxFin 32) (IxFin 32)))) (Expr Double)
+evalFinalPINN params =
+  let lossTab = forIx @IxUnit (\_ -> pinnPDELoss params)
+      grids =
+        forIx @(IxProd (IxFin 2) (IxProd (IxFin 32) (IxFin 32))) $
+          \(IxPair (IxOrd kind) (IxPair (IxOrd row) (IxOrd col))) ->
+            let x = castT col / 31.0
+                y = castT row / 31.0
+                predVal = pinnAnsatz params (tabFromList @(IxFin 2) [x, y])
+                exactVal = sin (lit pi * x) * sin (lit pi * y)
+             in select (kind .== 0) predVal (abs (predVal - exactVal))
+   in concatTab lossTab grids
+
+probeLaplacianAndTrace ::
+  VectorTab NParams (Expr Double) ->
+  VectorTab 2 (Expr Double) ->
+  VectorTab 2 (Expr Double)
+probeLaplacianAndTrace params xy =
+  let (_, _, lap) = forwardLaplacian (pinnAnsatz params) xy
+      h = hessian (pinnAnsatz params) xy
+      trH = (h ! IxPair (IxConst 0) (IxConst 0)) + (h ! IxPair (IxConst 1) (IxConst 1))
+   in tabFromList @(IxFin 2) [lap, trH]
 
 initPINNParams :: Word64 -> VS.Vector Double
 initPINNParams seed =
@@ -218,15 +236,10 @@ runPINNPoisson opts cfg = do
       p0 = initPINNParams seed
       st0 = p0 VS.++ VS.replicate (2 * 33) 0.0
 
-  -- Verify single-pass forwardLaplacian against explicit tr(hessian) on a probe point
+  -- Verify single-pass forwardLaplacian against explicit tr(hessian) on a probe point (1 launch)
   let probeXY = VS.fromList [0.37, 0.61 :: Double]
-  lapVal <-
-    fmap (VS.! 0) $
-      runTensorWith opts bCfg emptyDimEnv (\p xy -> forIx @IxUnit (\_ -> let (_, _, lap) = forwardLaplacian (pinnAnsatz p) xy in lap)) p0 probeXY
-  hessMat <-
-    runTensorWith opts bCfg emptyDimEnv (\p xy -> hessian (pinnAnsatz p) xy) p0 probeXY
-  let trHess = (hessMat VS.! 0) + (hessMat VS.! 3)
-      lapParityErr = abs (lapVal - trHess)
+  probeOut <- runTensorWith opts bCfg emptyDimEnv probeLaplacianAndTrace p0 probeXY
+  let lapParityErr = abs ((probeOut VS.! 0) - (probeOut VS.! 1))
 
   -- Run compiled Adam training loop
   (finalSt, diags) <-
@@ -239,19 +252,10 @@ runPINNPoisson opts cfg = do
       st0
 
   let finalParams = VS.slice 0 33 finalSt
-  finalLoss <-
-    fmap (VS.! 0) $
-      runTensorWith opts bCfg emptyDimEnv (\p -> forIx @IxUnit (\_ -> pinnPDELoss p)) finalParams
-  fieldGrid <- runTensorWith opts bCfg emptyDimEnv evalField32 finalParams
-
-  let exactGrid =
-        VS.generate (32 * 32) $ \idx ->
-          let row = idx `div` 32
-              col = idx `mod` 32
-              x = fromIntegral col / 31.0
-              y = fromIntegral row / 31.0
-           in sin (pi * x) * sin (pi * y)
-      errGrid = VS.zipWith (\a b -> abs (a - b)) fieldGrid exactGrid
+  finalOut <- runTensorWith opts bCfg emptyDimEnv evalFinalPINN finalParams
+  let finalLoss = finalOut VS.! 0
+      fieldGrid = VS.slice 1 (32 * 32) finalOut
+      errGrid = VS.slice (1 + 32 * 32) (32 * 32) finalOut
       l2Err = sqrt (VS.sum (VS.map (\e -> e * e) errGrid) / fromIntegral (VS.length errGrid))
       lInfErr = VS.maximum errGrid
       trace =

@@ -1,7 +1,11 @@
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE StandaloneDeriving #-}
 {-# LANGUAGE TypeApplications #-}
 
 -- | Markov Chain Monte Carlo (Random-Walk Metropolis-Hastings and Reverse-Mode
@@ -29,10 +33,12 @@ module Janus.Examples.MCMC
 where
 
 import Control.Monad (forM_)
+import Data.Functor.Identity (Identity)
 import Data.Int (Int64)
 import Data.Maybe (fromMaybe)
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
+import GHC.Generics (Generic)
 import Janus.Backend.C.Build (CBuildConfig)
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
@@ -161,8 +167,62 @@ covTensor invNm1 xs mu =
   forIx $ \(IxPair a b) ->
     sumIx @(IxDyn "N") (\i -> ((xs ! IxPair i a) - (mu ! a)) * ((xs ! IxPair i b) - (mu ! b))) * invNm1
 
+-- | Sufficient-statistics monoid for single-pass parallel 'foldMapIx'
+-- computation of empirical mean, covariance, and acceptance rate over @N@ draws.
+data McmcStats f = McmcStats
+  { msSumX :: !(f Double),
+    msSumY :: !(f Double),
+    msSumXX :: !(f Double),
+    msSumXY :: !(f Double),
+    msSumYY :: !(f Double),
+    msSumAcc :: !(f Double)
+  }
+  deriving stock (Generic)
+
+deriving stock instance Eq (McmcStats Identity)
+
+instance JanusStruct McmcStats
+
+instance Semigroup (McmcStats Expr) where
+  a <> b =
+    McmcStats
+      (msSumX a + msSumX b)
+      (msSumY a + msSumY b)
+      (msSumXX a + msSumXX b)
+      (msSumXY a + msSumXY b)
+      (msSumYY a + msSumYY b)
+      (msSumAcc a + msSumAcc b)
+
+instance Monoid (McmcStats Expr) where
+  mempty = McmcStats 0.0 0.0 0.0 0.0 0.0 0.0
+
+-- | Fused single-pass parallel reduction of mean, covariance, and acceptance
+-- rate over @[N, 3]@ chain diagnostics @[x0, x1, accept]@ via 'foldMapIx'.
+chainSummaryKernel ::
+  Expr Double ->
+  Expr Double ->
+  TensorTab '[Dyn "N", Sta 3] (Expr Double) ->
+  VectorTab 7 (Expr Double)
+chainSummaryKernel invN invNm1 diags =
+  let st =
+        foldMapIx @(IxDyn "N")
+          ( \i ->
+              let x = diags ! IxPair i (IxConst 0)
+                  y = diags ! IxPair i (IxConst 1)
+                  a = diags ! IxPair i (IxConst 2)
+               in McmcStats x y (x * x) (x * y) (y * y) a
+          )
+      nF = castT (shapeSize @(IxDyn "N")) :: Expr Double
+      mx = msSumX st * invN
+      my = msSumY st * invN
+      c00 = (msSumXX st - nF * mx * mx) * invNm1
+      c01 = (msSumXY st - nF * mx * my) * invNm1
+      c11 = (msSumYY st - nF * my * my) * invNm1
+      accRate = msSumAcc st * invN
+   in tabFromList [mx, my, c00, c01, c01, c11, accRate]
+
 -- | Execute a burn-in + sampling Markov chain via 'runIterate' and compute
--- empirical moments in Janus.
+-- empirical moments & acceptance rate in ONE parallel 'foldMapIx' pass.
 runChain ::
   CommonOpts ->
   CBuildConfig ->
@@ -181,17 +241,15 @@ runChain opts bCfg seed burnIn nSamples param stepFn = do
   (_, allDiags) <- runIterate @(IxFin 2) @(IxFin 3) opts bCfg emptyDimEnv (burnIn + nSamples) iterStep q0
   let postSlice = VS.drop (3 * burnIn) allDiags
       samplesVec = VS.generate (2 * nSamples) (\k -> postSlice VS.! (3 * (k `quot` 2) + (k `rem` 2)))
-      acceptRate =
-        sum [postSlice VS.! (3 * i + 2) | i <- [0 .. nSamples - 1]]
-          / fromIntegral (max 1 nSamples)
       dEnvN = bindDim "N" nSamples emptyDimEnv
-  muVec <- runTensorWith opts bCfg dEnvN meanTensor (1.0 / fromIntegral nSamples) samplesVec
-  covVec <- runTensorWith opts bCfg dEnvN covTensor (1.0 / fromIntegral (max 1 (nSamples - 1))) samplesVec muVec
+      invN = 1.0 / fromIntegral (max 1 nSamples)
+      invNm1 = 1.0 / fromIntegral (max 1 (nSamples - 1))
+  summaryVec <- runTensorWith opts bCfg dEnvN chainSummaryKernel invN invNm1 postSlice
   pure
     ChainStats
-      { csMean = (muVec VS.! 0, muVec VS.! 1),
-        csCov = ((covVec VS.! 0, covVec VS.! 1), (covVec VS.! 2, covVec VS.! 3)),
-        csAcceptRate = acceptRate,
+      { csMean = (summaryVec VS.! 0, summaryVec VS.! 1),
+        csCov = ((summaryVec VS.! 2, summaryVec VS.! 3), (summaryVec VS.! 4, summaryVec VS.! 5)),
+        csAcceptRate = summaryVec VS.! 6,
         csSamples = samplesVec
       }
 

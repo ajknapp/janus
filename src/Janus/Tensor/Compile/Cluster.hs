@@ -4,6 +4,7 @@
 {-# LANGUAGE KindSignatures #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TypeApplications #-}
 
 -- | Unified multi-output Cluster IR produced by the HiGHS ILP graph optimizer
 -- and lowered polymorphically by both "Janus.Tensor.Lower.CPU" and
@@ -31,6 +32,8 @@ module Janus.Tensor.Compile.Cluster
     SomeLeafPrologue (..),
     SomeKernelArgPrologue (..),
     SomeSTInit (..),
+    RowLocalBufSpec (..),
+    RowLocalStep (..),
 
     -- * Executable Fused Clusters
     FusedCluster (..),
@@ -38,6 +41,7 @@ module Janus.Tensor.Compile.Cluster
     clusterManifestOutputs,
     clusterExtraScratchBytes,
     clusterDeps,
+    clusterRawDeps,
     clusterInputNames,
     clusterIsPureForRemat,
     clusterApproxWork,
@@ -50,21 +54,43 @@ module Janus.Tensor.Compile.Cluster
     -- * Fused 2D Tiled Transpose Matcher
     FusedSwap2DMatch (..),
     matchFusedSwap2D,
+
+    -- * Zero-Copy DPS & Row-Local Vertical Fusion Helpers
+    matchRootDisjointSlices,
+    pruneDeadClusterManifests,
+    cseClusterForBindings,
+    adjustClusterSTExtraScratch,
+    fuseRowLocalChains,
+    fuseAssocScanUnpacks,
+    splitClusterPlanInvariant,
   )
 where
 
+import qualified Data.ByteString as BS
+import Data.Int (Int64)
 import qualified Data.IntMap.Strict as IM
+import qualified Data.IntSet as IS
 import qualified Data.Kind as K
+import Data.List (sortOn)
 import qualified Data.Map.Strict as Map
-import Data.Proxy (Proxy)
+import Data.Maybe (isJust)
+import Data.Proxy (Proxy (..))
 import qualified Data.Set as Set
 import qualified Data.Text as Text
 import Data.Type.Equality ((:~:) (..))
+import Data.Typeable (eqT)
 import Janus.Backend.C.Hardware (HardwareProfile)
 import Janus.Tensor.Algebra (SomeSemiring, TensorScalar)
-import Janus.Tensor.Compile.Layout (TensorLayout)
+import Janus.Tensor.Compile.Layout (TensorLayout, layoutIsRowMajor)
 import Janus.Tensor.Compile.LoopSchedule (ClusterSchedule)
-import Janus.Tensor.Compile.Schedule (BufferSlot)
+import Janus.Tensor.Compile.Schedule
+  ( BufferSlot (..),
+    STMTabPlan (..),
+    align64,
+    analyzeSTMTabPlan,
+    stMultiDirectOutMap,
+    stStmtsExtraBytesWithSkip,
+  )
 import Janus.Tensor.Contract.Hypergraph (ContractionTree)
 import Janus.Tensor.Custom (KernelPrimSpec (..), PrimPurity (..))
 import Janus.Tensor.IR
@@ -72,7 +98,7 @@ import Janus.Tensor.IR
     AccumStmt (..),
     ContractOperand (..),
     ContractSpec (..),
-    Digest,
+    Digest (..),
     HExprArgs (..),
     HNodeArgs (..),
     IxExpr (..),
@@ -84,6 +110,10 @@ import Janus.Tensor.IR
     STMultiCall (..),
     STProgram (..),
     STStmt (..),
+    ScalarBinOp (..),
+    ScalarCmpOp (..),
+    ScalarUnOp (..),
+    ixExprShape,
     mkAnnotateExpr,
     mkBinOp,
     mkCast,
@@ -99,11 +129,14 @@ import Janus.Tensor.IR
     mkRealPart,
     mkReduce,
     mkScalarPrim,
+    mkScalarVar,
     mkSelect,
     mkUnOp,
+    rawExprDigest,
     rawNodeDigest,
+    rawNodeShape,
   )
-import Janus.Tensor.Index (DimEnv, IxIso (..), IxKind (..), IxMorph (..), SIx (..), eqSIx, isOrdinalIdentityIso, sixEvalSize)
+import Janus.Tensor.Index (DimEnv, IxIso (..), IxKind (..), IxMorph (..), IxPrism (..), SIx (..), eqSIx, isOrdinalIdentityIso, sixEvalSize, sixStaticSize)
 
 -- | A single scalar computation evaluated inside a fused loop body.
 --
@@ -204,6 +237,25 @@ data SomeSTInit where
     } ->
     SomeSTInit
 
+-- | Typed descriptor for one row-local L1\/@__shared__@ buffer allocated inside
+-- a 'ClusterRowLocal' (holding @innerDim@ elements of type @a@ at @rlbByteOff@).
+data RowLocalBufSpec where
+  RowLocalBufSpec ::
+    (TensorScalar a) =>
+    { rlbProxy :: !(Proxy a),
+      rlbTabId :: !Int, -- negative MTab ID bound in leSTMTabs
+      rlbByteOff :: !Int -- 8-byte-aligned byte offset in row-local scratch
+    } ->
+    RowLocalBufSpec
+
+-- | One fused stage inside a 'ClusterRowLocal' executed across @c in [0, innerDim)@
+-- for a single outer row @r@.
+data RowLocalStep = RowLocalStep
+  { rlsIxVar :: !Int,
+    rlsBindings :: ![SomeClusterBinding],
+    rlsNeedsSyncBefore :: !Bool
+  }
+
 -- | Executable fused cluster covering the entire @Janus.Tensor@ IR.
 data FusedCluster where
   ClusterFor ::
@@ -212,6 +264,24 @@ data FusedCluster where
       cfNumElems :: !Int,
       cfIxVar :: !Int,
       cfBindings :: ![SomeClusterBinding]
+    } ->
+    FusedCluster
+  -- | Multi-stage row-/batch-local vertical fusion over @SIxProd outer inner@
+  -- (e.g., 1D row FFT butterfly chains, row-wise multi-stage scans/norms) where
+  -- every intra-chain read accesses only the same outer row @r = RIxFst v@.
+  -- Internal intermediates live exclusively in L1 stack (CPU) / @__shared__@
+  -- (CUDA, 1 CTA per row), eliminating global HBM roundtrips & launches!
+  ClusterRowLocal ::
+    { crlId :: !Int,
+      crlOuterShape :: !(SIx outer),
+      crlInnerShape :: !(SIx inner),
+      crlOuterDim :: !Int,
+      crlInnerDim :: !Int,
+      crlColVar :: !Int,
+      crlLocalBufs :: !(Map.Map Digest RowLocalBufSpec),
+      crlPeakRowBytes :: !Int,
+      crlGlobalOuts :: !(Map.Map Digest (Int, Int)),
+      crlSteps :: ![RowLocalStep]
     } ->
     FusedCluster
   ClusterScanSeq ::
@@ -236,6 +306,7 @@ data FusedCluster where
       casManifest :: !Bool,
       casElemBytes :: !Int,
       casPostBindings :: ![SomeClusterBinding],
+      casPostUnpack :: !(Maybe (Int, Int, [SomeClusterBinding])),
       casExtraScratchBytes :: !Int
     } ->
     FusedCluster
@@ -315,6 +386,7 @@ data FusedCluster where
 clusterId :: FusedCluster -> Int
 clusterId = \case
   ClusterFor {cfId = i} -> i
+  ClusterRowLocal {crlId = i} -> i
   ClusterScanSeq {cssId = i} -> i
   ClusterAssocScan {casId = i} -> i
   ClusterScatter {cscId = i} -> i
@@ -329,10 +401,12 @@ clusterId = \case
 clusterManifestOutputs :: FusedCluster -> [(Digest, Int, Int)]
 clusterManifestOutputs = \case
   ClusterFor {cfBindings = bs} -> bindingOuts bs
+  ClusterRowLocal {crlGlobalOuts = gOuts} ->
+    [(d, nEl, eB) | (d, (nEl, eB)) <- Map.toList gOuts]
   ClusterScanSeq {cssSteps = steps} ->
     concatMap stepOuts steps
-  ClusterAssocScan {casPreBindings = pre, casDigest = d, casManifest = m, casNumElems = n, casElemBytes = eb, casPostBindings = post} ->
-    bindingOuts pre <> [(d, n, eb) | m] <> bindingOuts post
+  ClusterAssocScan {casPreBindings = pre, casDigest = d, casManifest = m, casNumElems = n, casElemBytes = eb, casPostBindings = post, casPostUnpack = mUnp} ->
+    bindingOuts pre <> [(d, n, eb) | m] <> bindingOuts post <> maybe [] (\(_, _, ubs) -> bindingOuts ubs) mUnp
   ClusterScatter {cscPreBindings = pre, cscScatters = scs} ->
     bindingOuts pre <> [(scDigest s, scDstElems s, scElemBytes s) | s <- scs]
   ClusterContract {ccDigest = d, ccManifest = m, ccOutElems = n, ccElemBytes = eb, ccPostBindings = post} ->
@@ -368,13 +442,25 @@ clusterExtraScratchBytes = \case
 -- resolved via 'NInput', and normalized through @aliases@).
 clusterDeps :: Map.Map Digest Digest -> FusedCluster -> Set.Set Digest
 clusterDeps aliases cl =
-  let ownOuts = Set.fromList [d | (d, _, _) <- clusterManifestOutputs cl]
-      rawDeps = case cl of
+  let ownOuts = Set.fromList [resolveA d | (d, _, _) <- clusterManifestOutputs cl]
+   in Set.difference (clusterRawDeps aliases cl) ownOuts
+  where
+    resolveA d =
+      case Map.lookup d aliases of
+        Just d' | d' /= d -> resolveA d'
+        _ -> d
+
+-- | All buffer digests read via 'EIndex' / operands / 'STNewMTab' anywhere
+-- inside @cl@ (including any intra-cluster reads, before subtracting @ownOuts@).
+clusterRawDeps :: Map.Map Digest Digest -> FusedCluster -> Set.Set Digest
+clusterRawDeps aliases cl =
+  case cl of
         ClusterFor {cfBindings = bs} -> foldMap bindingDeps bs
+        ClusterRowLocal {crlSteps = stps} -> foldMap (foldMap bindingDeps . rlsBindings) stps
         ClusterScanSeq {cssSteps = steps} ->
           foldMap stepDeps steps
-        ClusterAssocScan {casPreBindings = pre, casInputExpr = inpE, casPostBindings = post} ->
-          foldMap bindingDeps pre <> exprDeps inpE <> foldMap bindingDeps post
+        ClusterAssocScan {casPreBindings = pre, casInputExpr = inpE, casPostBindings = post, casPostUnpack = mUnp} ->
+          foldMap bindingDeps pre <> exprDeps inpE <> foldMap bindingDeps post <> maybe Set.empty (\(_, _, ubs) -> foldMap bindingDeps ubs) mUnp
         ClusterScatter {cscPreBindings = pre, cscScatters = scs} ->
           foldMap bindingDeps pre <> foldMap scatterDeps scs
         ClusterContract {ccSpec = spec, ccLeafPrologues = prols, ccPostBindings = post} ->
@@ -395,7 +481,6 @@ clusterDeps aliases cl =
           foldMap (stStmtDeps inits) (smcStmts call)
         ClusterKernelPrim {ckpCall = call, ckpArgPrologues = argProls} ->
           hNodeDepsWithProls argProls 0 (kcArgs call)
-   in Set.difference rawDeps ownOuts
   where
     resolveAlias d =
       case Map.lookup d aliases of
@@ -504,9 +589,10 @@ clusterDeps aliases cl =
 clusterInputNames :: Map.Map Digest Digest -> FusedCluster -> Set.Set Text.Text
 clusterInputNames aliases = \case
   ClusterFor {cfBindings = bs} -> foldMap bindingIns bs
+  ClusterRowLocal {crlSteps = stps} -> foldMap (foldMap bindingIns . rlsBindings) stps
   ClusterScanSeq {cssSteps = steps} -> foldMap stepIns steps
-  ClusterAssocScan {casPreBindings = pre, casInputExpr = inpE, casPostBindings = post} ->
-    foldMap bindingIns pre <> exprIns inpE <> foldMap bindingIns post
+  ClusterAssocScan {casPreBindings = pre, casInputExpr = inpE, casPostBindings = post, casPostUnpack = mUnp} ->
+    foldMap bindingIns pre <> exprIns inpE <> foldMap bindingIns post <> maybe Set.empty (\(_, _, ubs) -> foldMap bindingIns ubs) mUnp
   ClusterScatter {cscPreBindings = pre, cscScatters = scs} ->
     foldMap bindingIns pre <> foldMap scatterIns scs
   ClusterContract {ccSpec = spec, ccLeafPrologues = prols, ccPostBindings = post} ->
@@ -638,6 +724,8 @@ clusterApproxWork :: FusedCluster -> Double
 clusterApproxWork = \case
   ClusterFor {cfNumElems = n, cfBindings = bs} ->
     fromIntegral (max 1 n * max 1 (length bs))
+  ClusterRowLocal {crlOuterDim = o, crlInnerDim = i, crlSteps = stps} ->
+    fromIntegral (max 1 (o * i) * max 1 (sum (map (length . rlsBindings) stps)))
   ClusterScanSeq {cssNumElems = n, cssSteps = st} ->
     fromIntegral (max 1 n * max 1 (length st)) * 2.0
   ClusterAssocScan {casNumElems = n} ->
@@ -719,6 +807,10 @@ data ClusterPlan = ClusterPlan
     -- | All caller-owned direct-write output digests (singleton @{cpRootDigest}@
     -- for single-output graphs; all output digests for multi-output AD graphs).
     cpOutputDigests :: !(Set.Set Digest),
+    -- | Zero-copy Destination-Passing Style (DPS) output slices: maps a
+    -- producer digest directly to @(callerOutputIndex, byteOffsetInOutput)@
+    -- when a root @concatTab@/@IxSum@/@IxProd@ pack cluster was eliminated.
+    cpOutputSlices :: !(Map.Map Digest (Int, Int)),
     cpAliases :: !(Map.Map Digest Digest),
     cpClusters :: ![FusedCluster],
     cpSlots :: !(Map.Map Digest BufferSlot),
@@ -888,3 +980,1428 @@ matchFusedSwap2D dEnv sh ixVar = \case
               _ -> (\(x', h) -> (RIxApplyIso iso x', h)) <$> goIx inner
           RIxApplyPrism pr inner -> (\(x', h) -> (RIxApplyPrism pr x', h)) <$> goIx inner
           RIxFromOrd s e -> (\(e', h) -> (RIxFromOrd s e', h)) <$> goE e
+
+--------------------------------------------------------------------------------
+-- Zero-Copy DPS Helpers (Root Slice Assembly & RunST Scratch Sizing)
+--------------------------------------------------------------------------------
+
+data SomeSliceLet where
+  SomeSliceLet :: (TensorScalar b) => !(RawExpr b) -> SomeSliceLet
+
+-- | Match a root 'ClusterFor' expression that purely assembles disjoint
+-- contiguous producer buffers (e.g., nested @concatTab@ / @IxSum@ /
+-- @IxProd (IxFin K) Grid@ channel packing) into @[(prodDigest, dstElemOff, elemCount)]@
+-- covering @[0, rootNElems)@ with zero gaps, zero overlaps, and zero arithmetic.
+matchRootDisjointSlices ::
+  DimEnv ->
+  Int ->
+  Int ->
+  RawExpr a ->
+  Maybe [(Digest, Int, Int)]
+matchRootDisjointSlices dEnv rootNElems ixVar rootExpr
+  | rootNElems <= 0 = Nothing
+  | otherwise = do
+      rawSlices <- goExpr 0 (fromIntegral rootNElems) IM.empty rootExpr
+      let coalesced = coalesce rawSlices
+      if all (\(_, pN, _, srcLo, len) -> srcLo == 0 && len == pN) coalesced
+        && sum [len | (_, _, _, _, len) <- coalesced] == rootNElems
+        then Just [(d, dstLo, len) | (d, _, dstLo, _, len) <- coalesced]
+        else Nothing
+  where
+    coalesce :: [(Digest, Int, Int, Int, Int)] -> [(Digest, Int, Int, Int, Int)]
+    coalesce [] = []
+    coalesce [x] = [x]
+    coalesce (x@(d1, pN1, dst1, src1, len1) : y@(d2, _, dst2, src2, len2) : rest)
+      | d1 == d2 && dst1 + len1 == dst2 && src1 + len1 == src2 =
+          coalesce ((d1, pN1, dst1, src1, len1 + len2) : rest)
+      | otherwise = x : coalesce (y : rest)
+
+    -- Linear function @a * ord(ixVar) + b@ valid for all @ord(ixVar) in [lo, hi)@.
+    evalOrd :: Int64 -> Int64 -> IM.IntMap SomeSliceLet -> RawExpr Int64 -> Maybe (Int64, Int64)
+    evalOrd lo hi env = \case
+      ELit _ k -> Just (0, k)
+      EShapeSize _ sh -> Just (0, fromIntegral (sixEvalSize dEnv sh))
+      EScalarVar _ vid _ ->
+        case IM.lookup vid env of
+          Just (SomeSliceLet (e :: RawExpr c))
+            | Just Refl <- eqT @c @Int64 -> evalOrd lo hi (IM.delete vid env) e
+          _ -> Nothing
+      ELet _ vid rhs body -> evalOrd lo hi (IM.insert vid (SomeSliceLet rhs) env) body
+      EOrd _ ix -> evalIxOrd lo hi env ix
+      EBinOp _ BAdd x y -> do
+        (a1, b1) <- evalOrd lo hi env x
+        (a2, b2) <- evalOrd lo hi env y
+        Just (a1 + a2, b1 + b2)
+      EBinOp _ BSub x y -> do
+        (a1, b1) <- evalOrd lo hi env x
+        (a2, b2) <- evalOrd lo hi env y
+        Just (a1 - a2, b1 - b2)
+      EBinOp _ BMul x y -> do
+        (a1, b1) <- evalOrd lo hi env x
+        (a2, b2) <- evalOrd lo hi env y
+        case (a1, a2) of
+          (0, _) -> Just (b1 * a2, b1 * b2)
+          (_, 0) -> Just (a1 * b2, b1 * b2)
+          _ -> Nothing
+      EBinOp _ BQuot x y -> do
+        (a1, b1) <- evalOrd lo hi env x
+        (a2, d) <- evalOrd lo hi env y
+        if a2 == 0 && d > 0
+          then
+            let vLo = a1 * lo + b1
+                vHi = a1 * (hi - 1) + b1
+             in if vLo >= 0 && vHi >= 0 && (vLo `quot` d) == (vHi `quot` d)
+                  then Just (0, vLo `quot` d)
+                  else Nothing
+          else Nothing
+      EBinOp _ BRem x y -> do
+        (a1, b1) <- evalOrd lo hi env x
+        (a2, d) <- evalOrd lo hi env y
+        if a2 == 0 && d > 0 && a1 >= 0
+          then
+            let vLo = a1 * lo + b1
+                vHi = a1 * (hi - 1) + b1
+             in if vLo >= 0 && vHi >= 0 && (vLo `quot` d) == (vHi `quot` d)
+                  then let q = vLo `quot` d in Just (a1, b1 - q * d)
+                  else Nothing
+          else Nothing
+      ESelect _ cond t f -> do
+        b <- evalBool lo hi env cond
+        evalOrd lo hi env (if b then t else f)
+      EIf _ cond t f -> do
+        b <- evalBool lo hi env cond
+        evalOrd lo hi env (if b then t else f)
+      _ -> Nothing
+
+    evalIxOrd :: Int64 -> Int64 -> IM.IntMap SomeSliceLet -> IxExpr k -> Maybe (Int64, Int64)
+    evalIxOrd lo hi env = \case
+      RIxVar v _
+        | v == ixVar -> Just (1, 0)
+        | otherwise -> Nothing
+      RIxConst k _ -> Just (0, fromIntegral k)
+      RIxFromOrd _ e -> evalOrd lo hi env e
+      RIxTag _ a -> evalIxOrd lo hi env a
+      RIxUntag a -> evalIxOrd lo hi env a
+      RIxInL _ a -> evalIxOrd lo hi env a
+      RIxInR sa b -> do
+        (a, c) <- evalIxOrd lo hi env b
+        Just (a, c + fromIntegral (sixEvalSize dEnv sa))
+      RIxFst p ->
+        case ixExprShape p of
+          SIxProd _ s2 -> do
+            let d = fromIntegral (sixEvalSize dEnv s2) :: Int64
+            (a1, b1) <- evalIxOrd lo hi env p
+            if d > 0
+              then
+                let vLo = a1 * lo + b1
+                    vHi = a1 * (hi - 1) + b1
+                 in if vLo >= 0 && vHi >= 0 && (vLo `quot` d) == (vHi `quot` d)
+                      then Just (0, vLo `quot` d)
+                      else Nothing
+              else Nothing
+      RIxSnd p ->
+        case ixExprShape p of
+          SIxProd _ s2 -> do
+            let d = fromIntegral (sixEvalSize dEnv s2) :: Int64
+            (a1, b1) <- evalIxOrd lo hi env p
+            if d > 0 && a1 >= 0
+              then
+                let vLo = a1 * lo + b1
+                    vHi = a1 * (hi - 1) + b1
+                 in if vLo >= 0 && vHi >= 0 && (vLo `quot` d) == (vHi `quot` d)
+                      then let q = vLo `quot` d in Just (a1, b1 - q * d)
+                      else Nothing
+              else Nothing
+      RIxPair a b -> do
+        let d = fromIntegral (sixEvalSize dEnv (ixExprShape b)) :: Int64
+        (a1, b1) <- evalIxOrd lo hi env a
+        (a2, b2) <- evalIxOrd lo hi env b
+        Just (a1 * d + a2, b1 * d + b2)
+      RIxApplyIso iso inner
+        | isOrdinalIdentityIso iso -> evalIxOrd lo hi env inner
+        | otherwise -> Nothing
+      RIxApplyPrism (PrismSlice _ _ off) inner -> do
+        (a, b) <- evalIxOrd lo hi env inner
+        Just (a, b + fromIntegral off)
+      _ -> Nothing
+
+    -- Extract a monotone linear/quotient expression @(a, b, d)@ meaning
+    -- @(a * x + b) / d@ (with @a == 1, d >= 1@) over @[lo, hi)@.
+    evalDivExpr :: Int64 -> Int64 -> IM.IntMap SomeSliceLet -> RawExpr Int64 -> Maybe (Int64, Int64)
+    evalDivExpr lo hi env = \case
+      EScalarVar _ vid _ ->
+        case IM.lookup vid env of
+          Just (SomeSliceLet (e :: RawExpr c))
+            | Just Refl <- eqT @c @Int64 -> evalDivExpr lo hi (IM.delete vid env) e
+          _ -> Nothing
+      ELet _ vid rhs body -> evalDivExpr lo hi (IM.insert vid (SomeSliceLet rhs) env) body
+      EBinOp _ BQuot x y -> do
+        (a1, b1) <- evalOrd lo hi env x
+        (a2, d) <- evalOrd lo hi env y
+        if a1 == 1 && a2 == 0 && d > 0 && lo + b1 >= 0
+          then Just (b1, d)
+          else Nothing
+      EOrd _ (RIxFst p) ->
+        case ixExprShape p of
+          SIxProd _ s2 -> do
+            let d = fromIntegral (sixEvalSize dEnv s2) :: Int64
+            (a1, b1) <- evalIxOrd lo hi env p
+            if a1 == 1 && d > 0 && lo + b1 >= 0
+              then Just (b1, d)
+              else Nothing
+      e -> do
+        (a, b) <- evalOrd lo hi env e
+        if a == 1 then Just (b, 1) else Nothing
+
+    -- Constant-fold boolean condition if provably uniform on all of @[lo, hi)@.
+    evalBool :: Int64 -> Int64 -> IM.IntMap SomeSliceLet -> RawExpr Bool -> Maybe Bool
+    evalBool lo hi env = \case
+      ELit _ b -> Just b
+      EScalarVar _ vid _ ->
+        case IM.lookup vid env of
+          Just (SomeSliceLet (e :: RawExpr c))
+            | Just Refl <- eqT @c @Bool -> evalBool lo hi (IM.delete vid env) e
+          _ -> Nothing
+      ELet _ vid rhs body -> evalBool lo hi (IM.insert vid (SomeSliceLet rhs) env) body
+      EUnOp _ UNot x -> not <$> evalBool lo hi env x
+      EBinOp _ BAnd x y -> do
+        b1 <- evalBool lo hi env x
+        if not b1 then Just False else evalBool lo hi env y
+      EBinOp _ BOr x y -> do
+        b1 <- evalBool lo hi env x
+        if b1 then Just True else evalBool lo hi env y
+      ECmp _ op (x :: RawExpr c) y
+        | Just Refl <- eqT @c @Int64 -> do
+            (bL, dL) <- evalDivExpr lo hi env x
+            (aR, k) <- evalOrd lo hi env y
+            if aR /= 0
+              then Nothing
+              else
+                let vMin = (lo + bL) `quot` dL
+                    vMax = (hi - 1 + bL) `quot` dL
+                 in case op of
+                      CLt -> if vMax < k then Just True else if vMin >= k then Just False else Nothing
+                      CLe -> if vMax <= k then Just True else if vMin > k then Just False else Nothing
+                      CGt -> if vMin > k then Just True else if vMax <= k then Just False else Nothing
+                      CGe -> if vMin >= k then Just True else if vMax < k then Just False else Nothing
+                      CEq -> if vMin == k && vMax == k then Just True else if vMax < k || vMin > k then Just False else Nothing
+                      CNe -> if vMax < k || vMin > k then Just True else if vMin == k && vMax == k then Just False else Nothing
+      _ -> Nothing
+
+    -- Split @[lo, hi)@ at @mid@ (@lo < mid < hi@) where @cond@ is @trueIsLeft@
+    -- on @[lo, mid)@ and @not trueIsLeft@ on @[mid, hi)@.
+    splitCond :: Int64 -> Int64 -> IM.IntMap SomeSliceLet -> RawExpr Bool -> Maybe (Int64, Bool)
+    splitCond lo hi env = \case
+      EScalarVar _ vid _ ->
+        case IM.lookup vid env of
+          Just (SomeSliceLet (e :: RawExpr c))
+            | Just Refl <- eqT @c @Bool -> splitCond lo hi (IM.delete vid env) e
+          _ -> Nothing
+      ELet _ vid rhs body -> splitCond lo hi (IM.insert vid (SomeSliceLet rhs) env) body
+      EUnOp _ UNot x -> (\(m, tl) -> (m, not tl)) <$> splitCond lo hi env x
+      ECmp _ op (x :: RawExpr c) y
+        | Just Refl <- eqT @c @Int64 -> do
+            (bL, dL) <- evalDivExpr lo hi env x
+            (aR, k) <- evalOrd lo hi env y
+            if aR /= 0
+              then Nothing
+              else
+                let chk mid tl = if lo < mid && mid < hi then Just (mid, tl) else Nothing
+                 in case op of
+                      CLt -> chk (k * dL - bL) True
+                      CLe -> chk ((k + 1) * dL - bL) True
+                      CGe -> chk (k * dL - bL) False
+                      CGt -> chk ((k + 1) * dL - bL) False
+                      CEq ->
+                        let segLo = k * dL - bL
+                            segHi = (k + 1) * dL - bL
+                         in if lo == segLo && segHi < hi
+                              then Just (segHi, True)
+                              else
+                                if hi == segHi && segLo > lo
+                                  then Just (segLo, False)
+                                  else Nothing
+                      CNe ->
+                        let segLo = k * dL - bL
+                            segHi = (k + 1) * dL - bL
+                         in if lo == segLo && segHi < hi
+                              then Just (segHi, False)
+                              else
+                                if hi == segHi && segLo > lo
+                                  then Just (segLo, True)
+                                  else Nothing
+      _ -> Nothing
+
+    goExpr :: Int64 -> Int64 -> IM.IntMap SomeSliceLet -> RawExpr b -> Maybe [(Digest, Int, Int, Int, Int)]
+    goExpr lo hi env expr
+      | lo >= hi = Just []
+      | otherwise = case expr of
+          ELet _ vid rhs body -> goExpr lo hi (IM.insert vid (SomeSliceLet rhs) env) body
+          EScalarVar _ vid _ ->
+            case IM.lookup vid env of
+              Just (SomeSliceLet e) -> goExpr lo hi (IM.delete vid env) e
+              Nothing -> Nothing
+          EAnnotate _ _ x -> goExpr lo hi env x
+          EIf _ cond t f -> goBranch lo hi env cond t f
+          ESelect _ cond t f -> goBranch lo hi env cond t f
+          EIndex _ prodNode ix -> do
+            let pN = sixEvalSize dEnv (rawNodeShape prodNode)
+                len = fromIntegral (hi - lo) :: Int
+            if pN <= 0 || len <= 0
+              then Nothing
+              else do
+                (a, b) <- evalIxOrd lo hi env ix
+                if a == 1
+                  then
+                    let srcLo = fromIntegral (lo + b) :: Int
+                     in if srcLo >= 0 && srcLo + len <= pN
+                          then Just [(rawNodeDigest prodNode, pN, fromIntegral lo, srcLo, len)]
+                          else Nothing
+                  else
+                    if a == 0 && len == 1
+                      then
+                        let srcLo = fromIntegral b :: Int
+                         in if srcLo >= 0 && srcLo < pN
+                              then Just [(rawNodeDigest prodNode, pN, fromIntegral lo, srcLo, 1)]
+                              else Nothing
+                      else Nothing
+          _ -> Nothing
+
+    goBranch :: Int64 -> Int64 -> IM.IntMap SomeSliceLet -> RawExpr Bool -> RawExpr b -> RawExpr b -> Maybe [(Digest, Int, Int, Int, Int)]
+    goBranch lo hi env cond t f =
+      case evalBool lo hi env cond of
+        Just True -> goExpr lo hi env t
+        Just False -> goExpr lo hi env f
+        Nothing -> do
+          (mid, trueIsLeft) <- splitCond lo hi env cond
+          let (leftE, rightE) = if trueIsLeft then (t, f) else (f, t)
+          ls <- goExpr lo mid env leftE
+          rs <- goExpr mid hi env rightE
+          Just (ls <> rs)
+
+-- | Demote dead manifest stores (@cbManifest = True@) to pure register-only
+-- | Fixed-point backward dead-cluster elimination and manifest pruning:
+-- drops pure clusters whose manifest outputs are never read by any downstream
+-- live cluster or caller output, marks unused manifest bindings @False@, and
+-- removes dead non-manifest bindings inside 'ClusterFor'.
+pruneDeadClusterManifests ::
+  Map.Map Digest Digest ->
+  Set.Set Digest ->
+  [FusedCluster] ->
+  [FusedCluster]
+pruneDeadClusterManifests aliases outDigs clusters0 =
+  let resolveA d = case Map.lookup d aliases of
+        Just d' | d' /= d -> resolveA d'
+        _ -> d
+      outCanon = Set.map resolveA outDigs
+      mustKeepImpure = \case
+        ClusterKernelPrim {ckpCall = call} -> kpPurity (kcSpec call) /= PrimPure
+        _ -> False
+      -- Fixed-point backward reachability from root outputs + impure kernels.
+      growLive liveSet =
+        let active =
+              [ cl
+                | cl <- clusters0,
+                  mustKeepImpure cl
+                    || any (\(d, _, _) -> Set.member (resolveA d) liveSet) (clusterManifestOutputs cl)
+              ]
+            liveSet' = Set.union liveSet (Set.unions [clusterRawDeps aliases cl | cl <- active])
+         in if Set.size liveSet' == Set.size liveSet
+              then liveSet
+              else growLive liveSet'
+      liveReads = growLive outCanon
+      isLive d = Set.member (resolveA d) liveReads
+      clusterAlive cl =
+        mustKeepImpure cl
+          || any (\(d, _, _) -> isLive d) (clusterManifestOutputs cl)
+      liveClusters = filter clusterAlive clusters0
+      pruneBind b@(SomeClusterBinding {cbDigest = d, cbManifest = m}) =
+        if m && not (isLive d) then b {cbManifest = False} else b
+      -- Drop dead non-manifest bindings in ClusterFor whose scalar var is not
+      -- referenced by any subsequent live binding.
+      pruneDeadForBinds :: [SomeClusterBinding] -> [SomeClusterBinding]
+      pruneDeadForBinds = fst . foldr step ([], IS.empty)
+        where
+          step b@(SomeClusterBinding _ sVar isMan _ _ ex) (acc, usedSc) =
+            if isMan || IS.member sVar usedSc
+              then (b : acc, IS.union (IS.delete sVar usedSc) (exprFreeScalarVars ex))
+              else (acc, usedSc)
+      pruneStep = \case
+        SeqStepBind b -> SeqStepBind (pruneBind b)
+        SeqStepScan s -> SeqStepScan (pruneScan s)
+      pruneScan = \case
+        s@(SomeSeqScan {ssDigest = d, ssManifest = m}) ->
+          if m && not (isLive d) then s {ssManifest = False} else s
+        s@(SomeSeqAssocScan {sasDigest = d, sasManifest = m}) ->
+          if m && not (isLive d) then s {sasManifest = False} else s
+      pruneCl = \case
+        cl@(ClusterFor {cfBindings = bs}) ->
+          cl {cfBindings = pruneDeadForBinds (map pruneBind bs)}
+        cl@(ClusterScanSeq {cssSteps = ss}) ->
+          cl {cssSteps = map pruneStep ss}
+        cl@(ClusterAssocScan {casDigest = d, casManifest = m, casPreBindings = pre, casPostBindings = post, casPostUnpack = mUnp}) ->
+          let post' = map pruneBind post
+              mUnp' = fmap (\(k, v, ubs) -> (k, v, map pruneBind ubs)) mUnp
+              m' = m && (isLive d || (null post' && maybe True (const False) mUnp'))
+           in cl {casManifest = m', casPreBindings = map pruneBind pre, casPostBindings = post', casPostUnpack = mUnp'}
+        cl@(ClusterScatter {cscPreBindings = pre}) ->
+          cl {cscPreBindings = map pruneBind pre}
+        cl@(ClusterContract {ccDigest = d, ccManifest = m, ccPostBindings = post}) ->
+          let post' = map pruneBind post
+              m' = m && (isLive d || null post')
+           in cl {ccManifest = m', ccPostBindings = post'}
+        cl@(ClusterRunST {crstDigest = d, crstManifest = m, crstPostBindings = post}) ->
+          let post' = map pruneBind post
+              m' = m && (isLive d || null post')
+           in cl {crstManifest = m', crstPostBindings = post'}
+        other -> other
+   in map pruneCl liveClusters
+
+exprFreeScalarVars :: RawExpr b -> IS.IntSet
+exprFreeScalarVars = goE
+  where
+    goE :: forall c. RawExpr c -> IS.IntSet
+    goE = \case
+      EScalarVar _ v _ -> IS.singleton v
+      EOrd _ ix -> goIx ix
+      EUnOp _ _ x -> goE x
+      EBinOp _ _ x y -> IS.union (goE x) (goE y)
+      ECmp _ _ x y -> IS.union (goE x) (goE y)
+      ESelect _ c t f -> IS.union (goE c) (IS.union (goE t) (goE f))
+      EIf _ c t f -> IS.union (goE c) (IS.union (goE t) (goE f))
+      ELet _ v r b -> IS.union (goE r) (IS.delete v (goE b))
+      ECast _ x -> goE x
+      ERealPart _ x -> goE x
+      EImagPart _ x -> goE x
+      EMkComplex _ r i -> IS.union (goE r) (goE i)
+      EIndex _ _ ix -> goIx ix
+      EReduce _ _ _ _ b -> goE b
+      EScalarPrim _ _ args -> goH args
+      EAnnotate _ _ x -> goE x
+      EReadMTab _ _ _ ix -> goIx ix
+      ERunSTScalar _ (STProgram ss r) -> IS.union (foldMap goST ss) (goE r)
+      EGuardedAffine _ _ ix _ b -> IS.union (goIx ix) (goE b)
+      _ -> IS.empty
+    goIx :: forall k. IxExpr k -> IS.IntSet
+    goIx = \case
+      RIxPair a b -> IS.union (goIx a) (goIx b)
+      RIxFst p -> goIx p
+      RIxSnd p -> goIx p
+      RIxInL _ a -> goIx a
+      RIxInR _ b -> goIx b
+      RIxTag _ a -> goIx a
+      RIxUntag a -> goIx a
+      RIxApplyIso _ a -> goIx a
+      RIxApplyPrism _ a -> goIx a
+      RIxFromOrd _ e -> goE e
+      _ -> IS.empty
+    goH :: forall ts. HExprArgs ts -> IS.IntSet
+    goH HANil = IS.empty
+    goH (HACons e r) = IS.union (goE e) (goH r)
+    goSl :: forall c. STMTabSlice c -> IS.IntSet
+    goSl s = IS.unions (map goE [smsRowOff s, smsColOff s, smsRows s, smsCols s, smsRowStride s])
+    goST = \case
+      STNewRef _ e -> goE e
+      STWriteRef _ e -> goE e
+      STWriteMTab _ _ ix e -> IS.union (goIx ix) (goE e)
+      STFor _ _ ss -> foldMap goST ss
+      STParFor _ _ ss -> foldMap goST ss
+      STWhile c ss -> IS.union (goE c) (foldMap goST ss)
+      STWhen c ss -> IS.union (goE c) (foldMap goST ss)
+      STReduce _ _ _ e _ -> goE e
+      STContractUpdate _ _ a b c _ -> IS.unions [goSl a, goSl b, goSl c]
+      _ -> IS.empty
+
+data SomeSiblingExpr where
+  SomeSiblingExpr :: (TensorScalar a) => !(RawExpr a) -> SomeSiblingExpr
+
+-- | Intra-cluster Common Subexpression Elimination across horizontally fused
+-- sibling bindings inside a 'ClusterFor' (e.g. sharing 2D periodic stencil
+-- index arithmetic, read-only input loads, and @u*v*v@ across @uNext@\/@vNext@
+-- in @reaction-diffusion@, or shared @exp@/@sqrt@ in @hessian-saddle@).
+-- Preserves SIMD vectorizability by only hoisting @Float@/@Double@/@Bool@
+-- subexpressions when the cluster is a homogeneous vectorizable float cluster.
+cseClusterForBindings :: FusedCluster -> FusedCluster
+cseClusterForBindings cl@(ClusterFor {cfNumElems = cfN, cfBindings = bs})
+  | length bs >= 2 =
+      let writtenDigs = Set.fromList [d | SomeClusterBinding d _ True _ _ _ <- bs]
+          -- Detect whether this ClusterFor could be SIMD-vectorized so we don't
+          -- inject Int64 non-manifest bindings into a vectorizable float cluster.
+          allFloat = all (\(SomeClusterBinding _ _ _ _ _ (_ :: RawExpr a)) -> isJust (eqT @a @Float)) bs
+          allDouble = all (\(SomeClusterBinding _ _ _ _ _ (_ :: RawExpr a)) -> isJust (eqT @a @Double)) bs
+          hasNonVecOp :: forall a. RawExpr a -> Bool
+          hasNonVecOp = \case
+            EBinOp _ BQuot _ _ -> True
+            EBinOp _ BRem _ _ -> True
+            EReduce {} -> True
+            ERunSTScalar {} -> True
+            EGuardedAffine {} -> True
+            EIndex _ _ ix -> ixHasFromOrdLoc ix
+            EUnOp _ _ x -> hasNonVecOp x
+            EBinOp _ _ x y -> hasNonVecOp x || hasNonVecOp y
+            ECmp _ _ x y -> hasNonVecOp x || hasNonVecOp y
+            ESelect _ c t f -> hasNonVecOp c || hasNonVecOp t || hasNonVecOp f
+            EIf _ c t f -> hasNonVecOp c || hasNonVecOp t || hasNonVecOp f
+            ELet _ _ r b -> hasNonVecOp r || hasNonVecOp b
+            ECast _ x -> hasNonVecOp x
+            ERealPart _ x -> hasNonVecOp x
+            EImagPart _ x -> hasNonVecOp x
+            EMkComplex _ r i -> hasNonVecOp r || hasNonVecOp i
+            EAnnotate _ _ x -> hasNonVecOp x
+            _ -> False
+          ixHasFromOrdLoc :: forall k. IxExpr k -> Bool
+          ixHasFromOrdLoc = \case
+            RIxFromOrd {} -> True
+            RIxPair a b -> ixHasFromOrdLoc a || ixHasFromOrdLoc b
+            RIxFst p -> ixHasFromOrdLoc p
+            RIxSnd p -> ixHasFromOrdLoc p
+            RIxInL _ a -> ixHasFromOrdLoc a
+            RIxInR _ b -> ixHasFromOrdLoc b
+            RIxTag _ a -> ixHasFromOrdLoc a
+            RIxUntag a -> ixHasFromOrdLoc a
+            RIxApplyIso _ a -> ixHasFromOrdLoc a
+            RIxApplyPrism _ a -> ixHasFromOrdLoc a
+            _ -> False
+          preserveVec = (allFloat || allDouble) && not (any (\(SomeClusterBinding _ _ _ _ _ e) -> hasNonVecOp e) bs)
+          typeAllowed :: forall a. (TensorScalar a) => Proxy a -> Bool
+          typeAllowed _
+            | not preserveVec = True
+            | allFloat = isJust (eqT @a @Float) || isJust (eqT @a @Bool)
+            | allDouble = isJust (eqT @a @Double) || isJust (eqT @a @Bool)
+            | otherwise = True
+          isTriv :: forall a. RawExpr a -> Bool
+          isTriv = \case
+            ELit {} -> True
+            EScalarVar {} -> True
+            EShapeSize {} -> True
+            EReadSTRef {} -> True
+            EOrd _ (RIxVar {}) -> True
+            EOrd _ (RIxConst {}) -> True
+            _ -> False
+          -- Check if an expression is safe to share from straight-line sibling scope
+          -- (no side effects, no reads of cluster-written buffers, no OOB FromOrd).
+          isSafeShare :: forall a. RawExpr a -> Bool
+          isSafeShare = \case
+            EReduce {} -> False
+            ERunSTScalar {} -> False
+            EReadSTRef {} -> False
+            EReadMTab {} -> False
+            EIf {} -> False
+            EGuardedAffine {} -> False
+            ELet {} -> False
+            EScalarPrim {} -> False
+            EIndex _ nd ix ->
+              not (Set.member (rawNodeDigest nd) writtenDigs)
+                && ixSafeShare ix
+            EOrd _ ix -> ixSafeShare ix
+            EUnOp _ _ x -> isSafeShare x
+            EBinOp _ op x y ->
+              let divSafe = case op of
+                    BQuot -> case y of ELit _ c -> c /= 0; _ -> False
+                    BRem -> case y of ELit _ c -> c /= 0; _ -> False
+                    _ -> True
+               in divSafe && isSafeShare x && isSafeShare y
+            ECmp _ _ x y -> isSafeShare x && isSafeShare y
+            ESelect _ c t f -> isSafeShare c && isSafeShare t && isSafeShare f
+            ECast _ x -> isSafeShare x
+            ERealPart _ x -> isSafeShare x
+            EImagPart _ x -> isSafeShare x
+            EMkComplex _ r i -> isSafeShare r && isSafeShare i
+            EAnnotate _ _ x -> isSafeShare x
+            _ -> True
+          ixSafeShare :: forall k. IxExpr k -> Bool
+          ixSafeShare = \case
+            RIxPair a b -> ixSafeShare a && ixSafeShare b
+            RIxFst p -> ixSafeShare p
+            RIxSnd p -> ixSafeShare p
+            RIxInL _ a -> ixSafeShare a
+            RIxInR _ b -> ixSafeShare b
+            RIxTag _ a -> ixSafeShare a
+            RIxUntag a -> ixSafeShare a
+            RIxApplyIso _ a -> ixSafeShare a
+            RIxApplyPrism _ a -> ixSafeShare a
+            RIxFromOrd _ e -> isSafeShare e
+            _ -> True
+          -- Collect straight-line subexpressions per sibling binding (post-order),
+          -- recording which binding indices use each digest.
+          scanOne ::
+            forall a.
+            (TensorScalar a) =>
+            RawExpr a ->
+            (Set.Set Digest, [(Digest, SomeSiblingExpr)]) ->
+            (Set.Set Digest, [(Digest, SomeSiblingExpr)])
+          scanOne expr acc@(vis, po) =
+            let d = rawExprDigest expr
+             in if Set.member d vis
+                  then acc
+                  else
+                    let vis1 = Set.insert d vis
+                        (vis2, po2) = case expr of
+                          EOrd _ ix -> scanIx ix (vis1, po)
+                          EUnOp _ _ x -> scanOne x (vis1, po)
+                          EBinOp _ _ x y -> scanOne y (scanOne x (vis1, po))
+                          ECmp _ _ x y -> scanOne y (scanOne x (vis1, po))
+                          ESelect _ c t f -> scanOne f (scanOne t (scanOne c (vis1, po)))
+                          ECast _ x -> scanOne x (vis1, po)
+                          ERealPart _ x -> scanOne x (vis1, po)
+                          EImagPart _ x -> scanOne x (vis1, po)
+                          EMkComplex _ r i -> scanOne i (scanOne r (vis1, po))
+                          EIndex _ _ ix -> scanIx ix (vis1, po)
+                          EAnnotate _ _ x -> scanOne x (vis1, po)
+                          _ -> (vis1, po)
+                        po3 =
+                          if not (isTriv expr)
+                            && typeAllowed (Proxy @a)
+                            && IS.null (exprFreeScalarVars expr)
+                            && isSafeShare expr
+                            then (d, SomeSiblingExpr expr) : po2
+                            else po2
+                     in (vis2, po3)
+          scanIx ::
+            forall k.
+            IxExpr k ->
+            (Set.Set Digest, [(Digest, SomeSiblingExpr)]) ->
+            (Set.Set Digest, [(Digest, SomeSiblingExpr)])
+          scanIx ix acc = case ix of
+            RIxPair a b -> scanIx b (scanIx a acc)
+            RIxFst p -> scanIx p acc
+            RIxSnd p -> scanIx p acc
+            RIxInL _ a -> scanIx a acc
+            RIxInR _ b -> scanIx b acc
+            RIxTag _ a -> scanIx a acc
+            RIxUntag a -> scanIx a acc
+            RIxApplyIso _ a -> scanIx a acc
+            RIxApplyPrism _ a -> scanIx a acc
+            RIxFromOrd _ e -> scanOne e acc
+            _ -> acc
+          perBind =
+            [ let (_, revPo) = scanOne ex (Set.empty, [])
+               in (bIdx, reverse revPo)
+              | (bIdx, SomeClusterBinding _ _ _ _ _ ex) <- zip [0 :: Int ..] bs
+            ]
+          -- Count how many distinct sibling bindings use each digest.
+          sibCounts :: Map.Map Digest Int
+          sibCounts =
+            foldl'
+              (\m (_, items) -> foldl' (\m1 (d, _) -> Map.insertWith (+) d 1 m1) m items)
+              Map.empty
+              perBind
+          -- Order shared subexpressions topologically (children before parents)
+          -- in order of first appearance.
+          allItems = concatMap snd perBind
+          sharedList =
+            let go _ [] = []
+                go seen ((d, se) : rest)
+                  | Set.member d seen = go seen rest
+                  | Map.findWithDefault 0 d sibCounts >= 2 = (d, se) : go (Set.insert d seen) rest
+                  | otherwise = go seen rest
+             in go Set.empty allItems
+       in if null sharedList
+            then cl
+            else
+              let baseVar =
+                    1
+                      + maximum
+                        ( 0
+                            : [max sVar (IS.findMax (IS.insert 0 (exprFreeScalarVars ex))) | SomeClusterBinding _ sVar _ _ _ ex <- bs]
+                        )
+                  -- Build sequential bindings with substitution of earlier hoisted shared vars!
+                  substE :: forall a. (TensorScalar a) => Map.Map Digest SomeSiblingExpr -> RawExpr a -> RawExpr a
+                  substE env expr =
+                    case Map.lookup (rawExprDigest expr) env of
+                      Just (SomeSiblingExpr (repl :: RawExpr c))
+                        | Just Refl <- eqT @a @c -> repl
+                      _ -> case expr of
+                        EOrd _ ix -> mkOrd (substIx env ix)
+                        EUnOp _ op x -> mkUnOp op (substE env x)
+                        EBinOp _ op x y -> mkBinOp op (substE env x) (substE env y)
+                        ECmp _ op x y -> mkCmp op (substE env x) (substE env y)
+                        ESelect _ c t f -> mkSelect (substE env c) (substE env t) (substE env f)
+                        EIf _ c t f -> mkIf (substE env c) (substE env t) (substE env f)
+                        ELet _ v r b -> mkLet v (substE env r) (substE env b)
+                        ECast _ x -> mkCast (substE env x)
+                        ERealPart _ x -> mkRealPart (substE env x)
+                        EImagPart _ x -> mkImagPart (substE env x)
+                        EMkComplex _ r i -> mkMkComplex (substE env r) (substE env i)
+                        EIndex _ nd ix -> mkIndex nd (substIx env ix)
+                        EReduce _ mon sh v b -> mkReduce mon sh v (substE env b)
+                        EScalarPrim _ sp args -> mkScalarPrim sp (substH env args)
+                        EAnnotate _ attrs x -> mkAnnotateExpr attrs (substE env x)
+                        EReadMTab _ tid sh ix -> mkReadMTab tid sh (substIx env ix)
+                        EGuardedAffine _ aff ix dv b -> mkGuardedAffine aff (substIx env ix) dv (substE env b)
+                        other -> other
+                  substIx :: forall k. Map.Map Digest SomeSiblingExpr -> IxExpr k -> IxExpr k
+                  substIx env = \case
+                    RIxPair a b -> RIxPair (substIx env a) (substIx env b)
+                    RIxFst p -> RIxFst (substIx env p)
+                    RIxSnd p -> RIxSnd (substIx env p)
+                    RIxInL sb a -> RIxInL sb (substIx env a)
+                    RIxInR sa b -> RIxInR sa (substIx env b)
+                    RIxTag p a -> RIxTag p (substIx env a)
+                    RIxUntag a -> RIxUntag (substIx env a)
+                    RIxApplyIso iso a -> RIxApplyIso iso (substIx env a)
+                    RIxApplyPrism pr a -> RIxApplyPrism pr (substIx env a)
+                    RIxFromOrd s e -> RIxFromOrd s (substE env e)
+                    other -> other
+                  substH :: forall ts. Map.Map Digest SomeSiblingExpr -> HExprArgs ts -> HExprArgs ts
+                  substH _ HANil = HANil
+                  substH env (HACons e r) = HACons (substE env e) (substH env r)
+                  buildHoisted _ env [] = ([], env)
+                  buildHoisted vid env ((d, SomeSiblingExpr (e :: RawExpr a)) : rest) =
+                    let e' = substE env e
+                        vRef = mkScalarVar @a vid (Text.pack ("scse_" <> show vid))
+                        b = SomeClusterBinding d vid False cfN 0 e'
+                        env' = Map.insert d (SomeSiblingExpr vRef) env
+                        (bsRest, envFinal) = buildHoisted (vid + 1) env' rest
+                     in (b : bsRest, envFinal)
+                  (hoistedBs, substMap) = buildHoisted (max 10000000 baseVar) Map.empty sharedList
+                  bs' =
+                    [ SomeClusterBinding dig sVar isMan sh lay (substE substMap ex)
+                      | SomeClusterBinding dig sVar isMan sh lay ex <- bs
+                    ]
+               in cl {cfBindings = hoistedBs <> bs'}
+cseClusterForBindings cl = cl
+
+-- | Refine 'ClusterRunST' and 'ClusterRunSTMulti' extra scratchpad sizes once
+-- final 'TensorLayout's are selected, subtracting top-level 'STNewMTab's that
+-- will be direct-output DPS aliased or read-only zero-copy aliased.
+adjustClusterSTExtraScratch ::
+  DimEnv ->
+  Map.Map Digest Digest ->
+  Map.Map Digest TensorLayout ->
+  Map.Map Digest [Int] ->
+  FusedCluster ->
+  FusedCluster
+adjustClusterSTExtraScratch dEnv aliases layouts layoutDims = \case
+  cl@(ClusterRunST {crstDigest = dig, crstManifest = isMan, crstProgram = STProgram stms resId, crstInlinedInits = inits}) ->
+    let directCand =
+          if isMan && not (hasCustomLay dig)
+            then IM.singleton resId dig
+            else IM.empty
+        stPlan = analyzeSTMTabPlan stms directCand
+        skipAlloc = collectSkipAlloc stms inits stPlan
+     in cl {crstExtraScratchBytes = stStmtsExtraBytesWithSkip dEnv skipAlloc stms}
+  cl@(ClusterRunSTMulti {crsmCallDigest = callD, crsmCall = call, crsmInlinedInits = inits}) ->
+    let directCand =
+          IM.filter (not . hasCustomLay) (stMultiDirectOutMap callD (smcOuts call))
+        stms = smcStmts call
+        stPlan = analyzeSTMTabPlan stms directCand
+        skipAlloc = collectSkipAlloc stms inits stPlan
+     in cl {crsmExtraScratchBytes = stStmtsExtraBytesWithSkip dEnv skipAlloc stms}
+  other -> other
+  where
+    resolveA d = case Map.lookup d aliases of
+      Just d' | d' /= d -> resolveA d'
+      _ -> d
+    hasCustomLay dig =
+      case (Map.lookup dig layouts, Map.lookup dig layoutDims) of
+        (Just lay, Just dims) -> not (layoutIsRowMajor (length dims) lay)
+        _ ->
+          let d = resolveA dig
+           in case (Map.lookup d layouts, Map.lookup d layoutDims) of
+                (Just lay, Just dims) -> not (layoutIsRowMajor (length dims) lay)
+                _ -> Map.member d layouts
+    collectSkipAlloc stms inits stPlan =
+      let roOk =
+            IS.fromList
+              [ tid
+                | STNewMTab tid _ initNode <- stms,
+                  IS.member tid (stmpReadOnlyIds stPlan),
+                  IM.notMember tid inits,
+                  not (hasCustomLay (rawNodeDigest initNode))
+              ]
+       in IS.union roOk (IM.keysSet (stmpDirectOutIds stPlan))
+
+--------------------------------------------------------------------------------
+-- 6. Row-/Batch-Local Vertical Fusion (`ClusterRowLocal`)
+--------------------------------------------------------------------------------
+
+data SomeRowProdSpec where
+  SomeRowProdSpec ::
+    (TensorScalar a) =>
+    !(Proxy a) ->
+    !Digest -> -- raw producing digest
+    !Int -> -- birth step index
+    !Int -> -- elemBytes
+    SomeRowProdSpec
+
+-- | Fuse topologically ordered chains of same-shape @SIxProd outer inner@
+-- 'ClusterFor' clusters whose intra-chain dataflow is strictly row-local
+-- (every read of an earlier stage indexes the exact same outer row @r = RIxFst v@,
+-- with identical physical layout) into a single 'ClusterRowLocal' executing
+-- entirely in L1 stack (CPU) / @__shared__@ (CUDA, 1 CTA per row).
+--
+-- Collapses multi-stage 1D row FFT butterfly chains (e.g., @schrodinger@
+-- @cmul + perm + 6 butterfly stages = 16 kernels -> 1 kernel@) with zero
+-- global intermediate roundtrips!
+fuseRowLocalChains ::
+  DimEnv ->
+  Map.Map Digest Digest ->
+  Map.Map Digest TensorLayout ->
+  Map.Map Digest [Int] ->
+  Set.Set Digest ->
+  [FusedCluster] ->
+  [FusedCluster]
+fuseRowLocalChains dEnv aliases layouts layoutDims directOutDigSet = go
+  where
+    maxRowLocalBytes = 16384 :: Int -- 16 KB L1 / __shared__ cap per row
+    maxSkipLookahead = 8 :: Int
+
+    resolveA d = case Map.lookup d aliases of
+      Just d' | d' /= d -> resolveA d'
+      _ -> d
+
+    effectiveLay dig =
+      case (Map.lookup dig layouts, Map.lookup dig layoutDims) of
+        (Just lay, Just dims) -> if layoutIsRowMajor (length dims) lay then Nothing else Just lay
+        _ ->
+          let d = resolveA dig
+           in case (Map.lookup d layouts, Map.lookup d layoutDims) of
+                (Just lay, Just dims) -> if layoutIsRowMajor (length dims) lay then Nothing else Just lay
+                _ -> Nothing
+
+    align8 n = ((n + 7) `div` 8) * 8
+
+    -- Reject clusters containing large inner EReduce (>= 32), ERunSTScalar, or EGuardedAffine.
+    bindingsEligibleForRowLocal :: [SomeClusterBinding] -> Bool
+    bindingsEligibleForRowLocal = all (\(SomeClusterBinding _ _ _ _ _ e) -> exprOk e)
+      where
+        hOk :: HExprArgs ts -> Bool
+        hOk HANil = True
+        hOk (HACons e r) = exprOk e && hOk r
+        exprOk :: forall t. RawExpr t -> Bool
+        exprOk = \case
+          ELit {} -> True
+          EScalarVar {} -> True
+          EOrd {} -> True
+          EShapeSize {} -> True
+          EUnOp _ _ x -> exprOk x
+          EBinOp _ _ x y -> exprOk x && exprOk y
+          ECmp _ _ x y -> exprOk x && exprOk y
+          ESelect _ c t f -> exprOk c && exprOk t && exprOk f
+          EIf _ c t f -> exprOk c && exprOk t && exprOk f
+          ELet _ _ r b -> exprOk r && exprOk b
+          ECast _ x -> exprOk x
+          ERealPart _ x -> exprOk x
+          EImagPart _ x -> exprOk x
+          EMkComplex _ r i -> exprOk r && exprOk i
+          EIndex {} -> True
+          EReduce _ _ rSh _ body -> sixEvalSize dEnv rSh < 32 && exprOk body
+          EScalarPrim _ _ args -> hOk args
+          EAnnotate _ _ x -> exprOk x
+          EReadSTRef {} -> False
+          EReadMTab {} -> False
+          ERunSTScalar {} -> False
+          EGuardedAffine {} -> False
+
+    -- Check whether @ix@ is strictly row-local wrt @ixVar@ over @SIxProd outerSh innerSh@
+    -- and extract the corresponding inner column index @IxExpr inner@ using @colVar@.
+    extractRowLocalColIx ::
+      forall outer inner k.
+      Int -> -- ixVar
+      SIx (IxProd outer inner) ->
+      SIx inner ->
+      Int -> -- colVar
+      IxExpr k ->
+      Maybe (IxExpr inner)
+    extractRowLocalColIx ixVar prodSh innerSh colVar = goIx
+      where
+        isOuterFst :: forall m. IxExpr m -> Bool
+        isOuterFst = \case
+          RIxFst (RIxVar v s) -> v == ixVar && case eqSIx s prodSh of Just Refl -> True; Nothing -> False
+          RIxTag _ a -> isOuterFst a
+          RIxUntag a -> isOuterFst a
+          RIxApplyIso (IsoRefl _) a -> isOuterFst a
+          _ -> False
+
+        goIx :: forall m. IxExpr m -> Maybe (IxExpr inner)
+        goIx = \case
+          RIxVar v s
+            | v == ixVar ->
+                case eqSIx s prodSh of
+                  Just Refl -> Just (RIxVar colVar innerSh)
+                  Nothing -> Nothing
+          RIxPair a b
+            | isOuterFst a ->
+                case eqSIx (ixExprShape b) innerSh of
+                  Just Refl -> Just b
+                  Nothing -> Nothing
+          RIxTag _ a -> goIx a
+          RIxUntag a -> goIx a
+          RIxApplyIso (IsoRefl _) a -> goIx a
+          _ -> Nothing
+
+    -- Check that EVERY EIndex in @bs@ targeting a digest in @chainProdMap@
+    -- has matching physical layout AND a strictly row-local index!
+    bindingsRowLocalCompat ::
+      forall outer inner.
+      Int ->
+      SIx (IxProd outer inner) ->
+      SIx inner ->
+      Map.Map Digest SomeRowProdSpec -> -- canonical digest -> producer info
+      [SomeClusterBinding] ->
+      Bool
+    bindingsRowLocalCompat ixVar prodSh innerSh prodMap =
+      all (\(SomeClusterBinding _ _ _ _ _ e) -> checkE e)
+      where
+        checkH :: HExprArgs ts -> Bool
+        checkH HANil = True
+        checkH (HACons e r) = checkE e && checkH r
+        checkIx :: forall k. IxExpr k -> Bool
+        checkIx = \case
+          RIxPair a b -> checkIx a && checkIx b
+          RIxFst a -> checkIx a
+          RIxSnd a -> checkIx a
+          RIxInL _ a -> checkIx a
+          RIxInR _ b -> checkIx b
+          RIxTag _ a -> checkIx a
+          RIxUntag a -> checkIx a
+          RIxApplyIso _ a -> checkIx a
+          RIxApplyPrism _ a -> checkIx a
+          RIxFromOrd _ e -> checkE e
+          _ -> True
+        checkE :: forall t. RawExpr t -> Bool
+        checkE = \case
+          EOrd _ ix -> checkIx ix
+          EUnOp _ _ x -> checkE x
+          EBinOp _ _ x y -> checkE x && checkE y
+          ECmp _ _ x y -> checkE x && checkE y
+          ESelect _ c t f -> checkE c && checkE t && checkE f
+          EIf _ c t f -> checkE c && checkE t && checkE f
+          ELet _ _ r b -> checkE r && checkE b
+          ECast _ x -> checkE x
+          ERealPart _ x -> checkE x
+          EImagPart _ x -> checkE x
+          EMkComplex _ r i -> checkE r && checkE i
+          EIndex _ (srcN :: RawNode sIx eA) ix ->
+            checkIx ix
+              && let dRead = rawNodeDigest srcN
+                     cRead = resolveA dRead
+                  in case Map.lookup cRead prodMap of
+                       Nothing -> True
+                       Just (SomeRowProdSpec (_ :: Proxy pA) dProd _ _) ->
+                         case eqT @eA @pA of
+                           Just Refl ->
+                             effectiveLay dRead == effectiveLay dProd
+                               && case extractRowLocalColIx ixVar prodSh innerSh 0 ix of
+                                 Just _ -> True
+                                 Nothing -> False
+                           Nothing -> False
+          EReduce _ _ _ rv b -> if rv == ixVar then True else checkE b
+          EScalarPrim _ _ args -> checkH args
+          EAnnotate _ _ x -> checkE x
+          _ -> True
+
+    -- Collect canonical digests in @prodMap@ read by a cluster's bindings.
+    bindingsReadChainDigs :: Map.Map Digest SomeRowProdSpec -> [SomeClusterBinding] -> Set.Set Digest
+    bindingsReadChainDigs prodMap = foldMap (\(SomeClusterBinding _ _ _ _ _ e) -> goE e)
+      where
+        goH :: HExprArgs ts -> Set.Set Digest
+        goH HANil = Set.empty
+        goH (HACons e r) = goE e <> goH r
+        goIx :: forall k. IxExpr k -> Set.Set Digest
+        goIx = \case
+          RIxPair a b -> goIx a <> goIx b
+          RIxFst a -> goIx a
+          RIxSnd a -> goIx a
+          RIxInL _ a -> goIx a
+          RIxInR _ b -> goIx b
+          RIxTag _ a -> goIx a
+          RIxUntag a -> goIx a
+          RIxApplyIso _ a -> goIx a
+          RIxApplyPrism _ a -> goIx a
+          RIxFromOrd _ e -> goE e
+          _ -> Set.empty
+        goE :: forall t. RawExpr t -> Set.Set Digest
+        goE = \case
+          EOrd _ ix -> goIx ix
+          EUnOp _ _ x -> goE x
+          EBinOp _ _ x y -> goE x <> goE y
+          ECmp _ _ x y -> goE x <> goE y
+          ESelect _ c t f -> goE c <> goE t <> goE f
+          EIf _ c t f -> goE c <> goE t <> goE f
+          ELet _ _ r b -> goE r <> goE b
+          ECast _ x -> goE x
+          ERealPart _ x -> goE x
+          EImagPart _ x -> goE x
+          EMkComplex _ r i -> goE r <> goE i
+          EIndex _ srcN ix ->
+            let cRead = resolveA (rawNodeDigest srcN)
+             in goIx ix <> if Map.member cRead prodMap then Set.singleton cRead else Set.empty
+          EReduce _ _ _ _ b -> goE b
+          EScalarPrim _ _ args -> goH args
+          EAnnotate _ _ x -> goE x
+          _ -> Set.empty
+
+    -- Rewrite EIndex targeting any canonical digest in @bufSpecMap@ to EReadMTab!
+    rewriteBindingsRowLocal ::
+      forall outer inner.
+      Int ->
+      SIx (IxProd outer inner) ->
+      SIx inner ->
+      Int -> -- colVar
+      Map.Map Digest RowLocalBufSpec -> -- keyed by canonical digest
+      [SomeClusterBinding] ->
+      [SomeClusterBinding]
+    rewriteBindingsRowLocal ixVar prodSh innerSh colVar bufMap =
+      map (\(SomeClusterBinding d sv isMan nEl eB expr) -> SomeClusterBinding d sv isMan nEl eB (rwE expr))
+      where
+        rwH :: HExprArgs ts -> HExprArgs ts
+        rwH HANil = HANil
+        rwH (HACons e r) = HACons (rwE e) (rwH r)
+        rwIx :: forall k. IxExpr k -> IxExpr k
+        rwIx = \case
+          RIxPair a b -> RIxPair (rwIx a) (rwIx b)
+          RIxFst a -> RIxFst (rwIx a)
+          RIxSnd a -> RIxSnd (rwIx a)
+          RIxInL s a -> RIxInL s (rwIx a)
+          RIxInR s b -> RIxInR s (rwIx b)
+          RIxTag p a -> RIxTag p (rwIx a)
+          RIxUntag a -> RIxUntag (rwIx a)
+          RIxApplyIso iso a -> RIxApplyIso iso (rwIx a)
+          RIxApplyPrism pr a -> RIxApplyPrism pr (rwIx a)
+          RIxFromOrd s e -> RIxFromOrd s (rwE e)
+          other -> other
+        rwE :: forall t. RawExpr t -> RawExpr t
+        rwE = \case
+          EOrd _ ix -> mkOrd (rwIx ix)
+          EUnOp _ op x -> mkUnOp op (rwE x)
+          EBinOp _ op x y -> mkBinOp op (rwE x) (rwE y)
+          ECmp _ op x y -> mkCmp op (rwE x) (rwE y)
+          ESelect _ c t f -> mkSelect (rwE c) (rwE t) (rwE f)
+          EIf _ c t f -> mkIf (rwE c) (rwE t) (rwE f)
+          ELet _ v r b -> mkLet v (rwE r) (rwE b)
+          ECast _ x -> mkCast (rwE x)
+          ERealPart _ x -> mkRealPart (rwE x)
+          EImagPart _ x -> mkImagPart (rwE x)
+          EMkComplex _ r i -> mkMkComplex (rwE r) (rwE i)
+          EIndex _ (srcN :: RawNode sIx eA) ix ->
+            let ix' = rwIx ix
+                cRead = resolveA (rawNodeDigest srcN)
+             in case Map.lookup cRead bufMap of
+                  Just (RowLocalBufSpec (_ :: Proxy pA) tabId _)
+                    | Just Refl <- eqT @eA @pA,
+                      Just colIx <- extractRowLocalColIx ixVar prodSh innerSh colVar ix' ->
+                        mkReadMTab tabId innerSh colIx
+                  _ -> mkIndex srcN ix'
+          EReduce _ m s rv b -> if rv == ixVar then mkReduce m s rv b else mkReduce m s rv (rwE b)
+          EScalarPrim _ sp args -> mkScalarPrim sp (rwH args)
+          EAnnotate _ attrs x -> mkAnnotateExpr attrs (rwE x)
+          other -> other
+
+    addProdSpecs :: Int -> [SomeClusterBinding] -> Map.Map Digest SomeRowProdSpec -> Map.Map Digest SomeRowProdSpec
+    addProdSpecs stepIdx bs m0 =
+      foldl'
+        ( \acc (SomeClusterBinding d _ isMan _ eB (_ :: RawExpr bA)) ->
+            if isMan then Map.insert (resolveA d) (SomeRowProdSpec (Proxy @bA) d stepIdx eB) acc else acc
+        )
+        m0
+        bs
+
+    go :: [FusedCluster] -> [FusedCluster]
+    go [] = []
+    go (cl0 : rest0) =
+      case cl0 of
+        ClusterFor cid0 prodSh@(SIxProd outerSh innerSh) nElems0 ixVar0 bs0
+          | let outerDim = sixEvalSize dEnv outerSh
+                innerDim = sixEvalSize dEnv innerSh,
+            outerDim >= 2,
+            innerDim >= 2,
+            innerDim <= 1024,
+            outerDim * innerDim == nElems0,
+            nElems0 >= 128,
+            bindingsEligibleForRowLocal bs0 ->
+              let prodMap0 = addProdSpecs 0 bs0 Map.empty
+                  -- Scan forward greedily absorbing compatible same-shape ClusterFors.
+                  collect ::
+                    Int -> -- next step index
+                    [(Int, [SomeClusterBinding])] -> -- reversed chain steps (ixVar, bs)
+                    Map.Map Digest SomeRowProdSpec -> -- canonical digest -> producer spec
+                    [FusedCluster] -> -- reversed skipped independent clusters
+                    Set.Set Digest -> -- canonical digests produced by skipped clusters
+                    [FusedCluster] -> -- remaining clusters
+                    ([(Int, [SomeClusterBinding])], Map.Map Digest SomeRowProdSpec, [FusedCluster])
+                  collect stepIdx chainAcc pm skippedAcc skippedDigs remCls =
+                    case remCls of
+                      [] -> (reverse chainAcc, pm, reverse skippedAcc)
+                      (c : more) ->
+                        case c of
+                          ClusterFor _ shC _ ixC bsC
+                            | Just Refl <- eqSIx shC prodSh,
+                              bindingsEligibleForRowLocal bsC,
+                              Set.null (Set.intersection (clusterDeps aliases c) skippedDigs),
+                              bindingsRowLocalCompat ixC prodSh innerSh pm bsC ->
+                                let pm' = addProdSpecs stepIdx bsC pm
+                                 in collect (stepIdx + 1) ((ixC, bsC) : chainAcc) pm' skippedAcc skippedDigs more
+                          _ ->
+                            let cDeps = clusterDeps aliases c
+                                prodKeys = Map.keysSet pm
+                             in if not (Set.null (Set.intersection cDeps prodKeys)) || length skippedAcc >= maxSkipLookahead
+                                  then (reverse chainAcc, pm, reverse skippedAcc <> remCls)
+                                  else
+                                    let cOuts = Set.fromList [resolveA d | (d, _, _) <- clusterManifestOutputs c]
+                                     in collect stepIdx chainAcc pm (c : skippedAcc) (Set.union skippedDigs cOuts) more
+
+                  (chainSteps, prodMap, afterClusters) =
+                    collect 1 [(ixVar0, bs0)] prodMap0 [] Set.empty rest0
+               in case buildRowLocal cid0 outerSh innerSh outerDim innerDim chainSteps prodMap afterClusters of
+                    Just fusedCl -> fusedCl : go afterClusters
+                    Nothing -> cl0 : go rest0
+        _ -> cl0 : go rest0
+
+    buildRowLocal ::
+      forall outer inner.
+      Int ->
+      SIx outer ->
+      SIx inner ->
+      Int ->
+      Int ->
+      [(Int, [SomeClusterBinding])] ->
+      Map.Map Digest SomeRowProdSpec ->
+      [FusedCluster] ->
+      Maybe FusedCluster
+    buildRowLocal cid0 outerSh innerSh outerDim innerDim chainSteps prodMap afterClusters
+      | length chainSteps < 2 = Nothing
+      | otherwise =
+          let prodSh = SIxProd outerSh innerSh
+              outCanonSet = Set.map resolveA directOutDigSet
+              laterReads =
+                Set.union outCanonSet (Set.unions [clusterRawDeps aliases cl | cl <- afterClusters])
+              -- Compute lastReadStep for every produced canonical digest across all steps in chain.
+              stepReadSets =
+                [ (stepIdx, bindingsReadChainDigs prodMap bs)
+                  | (stepIdx, (_, bs)) <- zip [0 :: Int ..] chainSteps
+                ]
+              lastReadMap =
+                foldl'
+                  ( \acc (stepIdx, rSet) ->
+                      foldl' (\m d -> Map.insertWith max d stepIdx m) acc (Set.toList rSet)
+                  )
+                  Map.empty
+                  stepReadSets
+              -- Digests that are read by at least one LATER step in the chain need a row-local buffer!
+              bufDigs =
+                [ (cDig, spec, lastR)
+                  | (cDig, spec@(SomeRowProdSpec _ _ birth _)) <- Map.toList prodMap,
+                    Just lastR <- [Map.lookup cDig lastReadMap],
+                    lastR > birth
+                ]
+              internalBufDigs = [cDig | (cDig, _, _) <- bufDigs, not (Set.member cDig laterReads)]
+           in if null internalBufDigs
+                then Nothing
+                else
+                  let -- Greedy interval coloring of row-local buffers (reuse slot iff prevLastR < curBirth!)
+                      sortedBufs = sortOn (\(_, SomeRowProdSpec _ _ birth _, _) -> birth) bufDigs
+                      colorStep (slots, peakB, nextTab, canonMap, rawMap) (cDig, SomeRowProdSpec pA rawD birth eB, lastR) =
+                        let needB = align8 (innerDim * eB)
+                            findFree [] = Nothing
+                            findFree ((sOff, sSize, sFreeAfter) : rs)
+                              | sFreeAfter < birth && sSize >= needB = Just (sOff, sSize, rs)
+                              | otherwise = case findFree rs of
+                                  Nothing -> Nothing
+                                  Just (fOff, fSz, rs') -> Just (fOff, fSz, (sOff, sSize, sFreeAfter) : rs')
+                            (chosenOff, slots', peakB') =
+                              case findFree slots of
+                                Just (fOff, fSz, remSlots) ->
+                                  (fOff, (fOff, fSz, lastR) : remSlots, peakB)
+                                Nothing ->
+                                  (peakB, (peakB, needB, lastR) : slots, peakB + needB)
+                            spec = RowLocalBufSpec pA nextTab chosenOff
+                         in (slots', peakB', nextTab - 1, Map.insert cDig spec canonMap, Map.insert rawD spec rawMap)
+                      (_, peakRowBytes, _, canonBufMap, rawBufMap) =
+                        foldl' colorStep ([], 0, -200001 :: Int, Map.empty, Map.empty) sortedBufs
+                   in if peakRowBytes <= 0 || peakRowBytes > maxRowLocalBytes
+                        then Nothing
+                        else
+                          let colVar = -300001 :: Int
+                              -- Build global manifest outputs (only those live outside the chain!).
+                              globalOuts =
+                                Map.fromList
+                                  [ (rawD, (outerDim * innerDim, eB))
+                                    | (cDig, SomeRowProdSpec _ rawD _ eB) <- Map.toList prodMap,
+                                      Set.member cDig laterReads
+                                  ]
+                              -- Rewrite steps and compute exact RAW/WAR/WAW syncBlock barriers
+                              -- over physical byte offsets so reused row-local slots are 100% race-free!
+                              buildSteps _ _ [] = []
+                              buildSteps dirtyOffs readOffs ((stepIdx, (ixV, bs)) : more) =
+                                let rDigs = snd (stepReadSets !! stepIdx)
+                                    rOffs =
+                                      IS.fromList
+                                        [ rlbByteOff sp
+                                          | d <- Set.toList rDigs,
+                                            Just sp <- [Map.lookup d canonBufMap]
+                                        ]
+                                    wOffs =
+                                      IS.fromList
+                                        [ rlbByteOff sp
+                                          | SomeClusterBinding d _ True _ _ _ <- bs,
+                                            Just sp <- [Map.lookup (resolveA d) canonBufMap]
+                                        ]
+                                    needSync =
+                                      not (IS.null (IS.intersection rOffs dirtyOffs))
+                                        || not (IS.null (IS.intersection wOffs readOffs))
+                                        || not (IS.null (IS.intersection wOffs dirtyOffs))
+                                    dirtyNext = if needSync then wOffs else IS.union dirtyOffs wOffs
+                                    readNext = if needSync then rOffs else IS.union readOffs rOffs
+                                    bs' = rewriteBindingsRowLocal ixV prodSh innerSh colVar canonBufMap bs
+                                 in RowLocalStep ixV bs' needSync : buildSteps dirtyNext readNext more
+                              rlSteps = buildSteps IS.empty IS.empty (zip [0 :: Int ..] chainSteps)
+                           in Just
+                                ClusterRowLocal
+                                  { crlId = cid0,
+                                    crlOuterShape = outerSh,
+                                    crlInnerShape = innerSh,
+                                    crlOuterDim = outerDim,
+                                    crlInnerDim = innerDim,
+                                    crlColVar = colVar,
+                                    crlLocalBufs = rawBufMap,
+                                    crlPeakRowBytes = peakRowBytes,
+                                    crlGlobalOuts = globalOuts,
+                                    crlSteps = rlSteps
+                                  }
+
+-- | Partition a 'ClusterPlan' into @(prePlan, loopPlan, totalScratchBytes)@
+-- for outer loop-invariant code motion (e.g. 'Janus.Tensor.Pack.iterateStepPtrs').
+--
+-- Clusters depending solely on constants and loop-invariant inputs (disjoint
+-- from @variantInputs@), that are pure and do not write caller-owned outputs or
+-- buffers overwritten in-place by loop-variant clusters, are hoisted into
+-- @prePlan@ and run once before the iteration loop. Any hoisted buffer read by
+-- @loopPlan@ is pinned at @[0 .. pinnedBytes)@ in the shared scratchpad while
+-- all per-iteration slots start at @>= pinnedBytes@.
+splitClusterPlanInvariant ::
+  Set.Set Text.Text ->
+  ClusterPlan ->
+  Maybe (ClusterPlan, ClusterPlan, Int)
+splitClusterPlanInvariant variantInputs cplan
+  | not (IM.null (cpStepSlots cplan)) = Nothing
+  | otherwise =
+      let aliases = cpAliases cplan
+          resolveA d =
+            case Map.lookup d aliases of
+              Just d' | d' /= d -> resolveA d'
+              _ -> d
+          outCanonSet =
+            Set.fromList $
+              map resolveA $
+                cpRootDigest cplan
+                  : Set.toList (cpOutputDigests cplan)
+                  <> Map.keys (cpOutputSlices cplan)
+          cls = zip [0 :: Int ..] (cpClusters cplan)
+          clOuts cl = Set.fromList [resolveA d | (d, _, _) <- clusterManifestOutputs cl]
+          clIsEff = \case
+            ClusterKernelPrim {ckpCall = call} -> kpPurity (kcSpec call) == PrimEffectful
+            _ -> False
+          -- Initial forward pass: classify candidate invariant cluster indices
+          initPass (invSet, preDigs) (idx, cl) =
+            let inNames = clusterInputNames aliases cl
+                deps = clusterDeps aliases cl
+                outs = clOuts cl
+                canHoist =
+                  Set.disjoint inNames variantInputs
+                    && Set.isSubsetOf deps preDigs
+                    && not (clIsEff cl)
+                    && Set.disjoint outs outCanonSet
+             in if canHoist
+                  then (IS.insert idx invSet, Set.union outs preDigs)
+                  else (invSet, preDigs)
+          (invSet0, _) = foldl initPass (IS.empty, Set.empty) cls
+          -- Fixed point: demote any invariant cluster whose output digest is
+          -- overwritten in-place by a loop cluster (or depends on a demoted cluster).
+          demoteLoop invSet =
+            let loopWritten =
+                  Set.unions [clOuts cl | (idx, cl) <- cls, not (IS.member idx invSet)]
+                stepCheck (keepSet, keptDigs) (idx, cl)
+                  | not (IS.member idx invSet) = (keepSet, keptDigs)
+                  | otherwise =
+                      let outs = clOuts cl
+                          deps = clusterDeps aliases cl
+                       in if Set.disjoint outs loopWritten && Set.isSubsetOf deps keptDigs
+                            then (IS.insert idx keepSet, Set.union outs keptDigs)
+                            else (keepSet, keptDigs)
+                (invSet', _) = foldl stepCheck (IS.empty, Set.empty) cls
+             in if IS.size invSet' == IS.size invSet then invSet' else demoteLoop invSet'
+          invFinal = demoteLoop invSet0
+          preClusters = [cl | (idx, cl) <- cls, IS.member idx invFinal]
+          loopClusters = [cl | (idx, cl) <- cls, not (IS.member idx invFinal)]
+       in if null preClusters || null loopClusters
+            then Nothing
+            else
+              let preDigs = Set.unions (map clOuts preClusters)
+                  loopDeps = Set.unions [clusterRawDeps aliases cl | cl <- loopClusters]
+                  pinnedDigs = Set.intersection preDigs loopDeps
+                  -- Pack pinned invariant outputs contiguously at [0 .. pinnedBytes)
+                  (pinnedSlots, pinnedBytes) =
+                    foldl
+                      ( \(acc, off) d ->
+                          case Map.lookup d (cpSlots cplan) of
+                            Nothing -> (acc, off)
+                            Just sl ->
+                              let off' = align64 off
+                                  sl' = sl {bsOffsetBytes = off'}
+                               in (Map.insert d sl' acc, align64 (off' + bsSizeBytes sl))
+                      )
+                      (Map.empty, 0)
+                      (Set.toAscList pinnedDigs)
+                  shiftSlot sl = sl {bsOffsetBytes = bsOffsetBytes sl + pinnedBytes}
+                  preOnlySlots =
+                    Map.map shiftSlot $
+                      Map.filterWithKey (\d _ -> Set.member d preDigs && not (Set.member d pinnedDigs)) (cpSlots cplan)
+                  loopOwnSlots =
+                    Map.map shiftSlot $
+                      Map.filterWithKey (\d _ -> not (Set.member d preDigs)) (cpSlots cplan)
+                  preSlots = Map.union pinnedSlots preOnlySlots
+                  loopSlots = Map.union pinnedSlots loopOwnSlots
+                  slotPeak mp = foldl (\acc sl -> max acc (bsOffsetBytes sl + bsSizeBytes sl)) 0 (Map.elems mp)
+                  preScratch = align64 (slotPeak preSlots) + foldl max 0 (map clusterExtraScratchBytes preClusters)
+                  loopScratch = align64 (slotPeak loopSlots) + foldl max 0 (map clusterExtraScratchBytes loopClusters)
+                  totalScratch = max preScratch loopScratch
+                  prePlan =
+                    cplan
+                      { cpRootDigest = Digest BS.empty,
+                        cpOutputList = [],
+                        cpOutputDigests = Set.empty,
+                        cpOutputSlices = Map.empty,
+                        cpClusters = preClusters,
+                        cpSlots = preSlots,
+                        cpStepSlots = IM.empty,
+                        cpExtraOffsets = IM.empty,
+                        cpScratchBytes = totalScratch
+                      }
+                  loopPlan =
+                    cplan
+                      { cpClusters = loopClusters,
+                        cpSlots = loopSlots,
+                        cpStepSlots = IM.empty,
+                        cpExtraOffsets = IM.empty,
+                        cpScratchBytes = totalScratch
+                      }
+               in Just (prePlan, loopPlan, totalScratch)
+
+-- | Fuse a small inner-unpack 'ClusterFor' over @SIxProd scanShape (SIxFin k)@
+-- (@2 <= k <= 8@, e.g. unpacking a 'JanusStruct' / 'SIMDPair' scan element
+-- into @[N, 2]@ in @sierpinski@) directly into the immediately preceding
+-- 'ClusterAssocScan' as 'casPostUnpack', eliminating the @O(N)@ intermediate
+-- scan buffer completely!
+fuseAssocScanUnpacks ::
+  Map.Map Digest Digest ->
+  Set.Set Digest ->
+  [FusedCluster] ->
+  [FusedCluster]
+fuseAssocScanUnpacks aliases outCanonSet = go
+  where
+    resolveA d =
+      case Map.lookup d aliases of
+        Just d' | d' /= d -> resolveA d'
+        _ -> d
+
+    go [] = []
+    go [c] = [c]
+    go (c1 : c2 : rest) =
+      case tryFuse c1 c2 rest of
+        Just fused -> go (fused : rest)
+        Nothing -> c1 : go (c2 : rest)
+
+    tryFuse :: FusedCluster -> FusedCluster -> [FusedCluster] -> Maybe FusedCluster
+    tryFuse
+      cl1@(ClusterAssocScan {casShape = scanSh, casInputExpr = (_ :: RawExpr scanA), casDigest = scanDig, casScalarVar = sVar, casPostBindings = [], casPostUnpack = Nothing})
+      cl2@(ClusterFor {cfShape = cfSh2, cfIxVar = ixVar2, cfBindings = bs2})
+      laterCls =
+        let scanCanon = resolveA scanDig
+            laterReads = Set.unions [clusterRawDeps aliases cl | cl <- laterCls]
+            sVarClashes = any (\(SomeClusterBinding _ sv _ _ _ _) -> sv == sVar) bs2
+         in case cfSh2 of
+              SIxProd outerSh innerSh
+                | Just Refl <- eqSIx outerSh scanSh,
+                  Just innerK <- sixStaticSize innerSh,
+                  innerK >= 2 && innerK <= 8,
+                  Set.member scanCanon (clusterRawDeps aliases cl2),
+                  not (Set.member scanCanon outCanonSet),
+                  not (Set.member scanCanon laterReads),
+                  not sVarClashes,
+                  Just bs2' <- mapM (rewriteBinding (Proxy @scanA) scanCanon sVar ixVar2 innerK) bs2 ->
+                    Just (cl1 {casManifest = False, casPostUnpack = Just (innerK, ixVar2, bs2')})
+              _ -> Nothing
+    tryFuse _ _ _ = Nothing
+
+    isRowIdx :: Int -> Int -> IxExpr k -> Bool
+    isRowIdx ixVar2 innerK = \case
+      RIxFst (RIxVar v _) -> v == ixVar2
+      RIxFromOrd _ (EBinOp _ BQuot (EOrd _ (RIxVar v _)) (ELit _ (k :: c)))
+        | Just Refl <- eqT @c @Int64 -> v == ixVar2 && k == fromIntegral innerK
+      RIxApplyIso iso a -> isOrdinalIdentityIso iso && isRowIdx ixVar2 innerK a
+      _ -> False
+
+    rewriteBinding ::
+      forall scanA.
+      (TensorScalar scanA) =>
+      Proxy scanA ->
+      Digest ->
+      Int ->
+      Int ->
+      Int ->
+      SomeClusterBinding ->
+      Maybe SomeClusterBinding
+    rewriteBinding pA scanCanon sVar ixVar2 innerK (SomeClusterBinding d sv isM nEl eB expr) =
+      (\e' -> SomeClusterBinding d sv isM nEl eB e') <$> rwExpr pA scanCanon sVar ixVar2 innerK expr
+
+    rwExpr ::
+      forall scanA b.
+      (TensorScalar scanA) =>
+      Proxy scanA ->
+      Digest ->
+      Int ->
+      Int ->
+      Int ->
+      RawExpr b ->
+      Maybe (RawExpr b)
+    rwExpr _ scanCanon sVar ixVar2 innerK = goE
+      where
+        goIx :: IxExpr k -> Maybe (IxExpr k)
+        goIx = \case
+          RIxPair a b -> RIxPair <$> goIx a <*> goIx b
+          RIxFst p -> RIxFst <$> goIx p
+          RIxSnd p -> RIxSnd <$> goIx p
+          RIxInL s a -> RIxInL s <$> goIx a
+          RIxInR s b -> RIxInR s <$> goIx b
+          RIxTag p a -> RIxTag p <$> goIx a
+          RIxUntag a -> RIxUntag <$> goIx a
+          RIxApplyIso iso a -> RIxApplyIso iso <$> goIx a
+          RIxApplyPrism pr a -> RIxApplyPrism pr <$> goIx a
+          RIxFromOrd s e -> RIxFromOrd s <$> goE e
+          other -> Just other
+
+        goH :: HExprArgs ts -> Maybe (HExprArgs ts)
+        goH HANil = Just HANil
+        goH (HACons e r) = HACons <$> goE e <*> goH r
+
+        goE :: forall c. RawExpr c -> Maybe (RawExpr c)
+        goE = \case
+          e@(ELit {}) -> Just e
+          e@(EScalarVar {}) -> Just e
+          EOrd _ ix -> mkOrd <$> goIx ix
+          e@(EShapeSize {}) -> Just e
+          EUnOp _ op x -> mkUnOp op <$> goE x
+          EBinOp _ op x y -> mkBinOp op <$> goE x <*> goE y
+          ECmp _ op x y -> mkCmp op <$> goE x <*> goE y
+          ESelect _ c t f -> mkSelect <$> goE c <*> goE t <*> goE f
+          EIf _ c t f -> mkIf <$> goE c <*> goE t <*> goE f
+          ELet _ v rhs body -> mkLet v <$> goE rhs <*> goE body
+          ECast _ x -> mkCast <$> goE x
+          ERealPart _ x -> mkRealPart <$> goE x
+          EImagPart _ x -> mkImagPart <$> goE x
+          EMkComplex _ r i -> mkMkComplex <$> goE r <*> goE i
+          EIndex _ (n :: RawNode j c) ix ->
+            if resolveA (rawNodeDigest n) == scanCanon
+              then case eqT @c @scanA of
+                Just Refl | isRowIdx ixVar2 innerK ix -> Just (mkScalarVar sVar (Text.pack "scan_val"))
+                _ -> Nothing
+              else mkIndex n <$> goIx ix
+          EReduce {} -> Nothing
+          EScalarPrim _ sp args -> mkScalarPrim sp <$> goH args
+          EAnnotate _ attrs x -> mkAnnotateExpr attrs <$> goE x
+          EReadSTRef {} -> Nothing
+          EReadMTab {} -> Nothing
+          ERunSTScalar {} -> Nothing
+          EGuardedAffine {} -> Nothing

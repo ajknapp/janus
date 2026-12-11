@@ -47,8 +47,10 @@ module Janus.Tensor.Lower.CPU.BLIS
 
     -- * In-Place Strided Level-3 BLIS Primitives (Real & Complex)
     blisGemmUpdateSIMD,
+    blisGemmUpdateSIMDWithBounds,
     blisGemmUpdateGeneric,
     blisSyrkUpdateSIMD,
+    blisSyrkUpdateSIMDWithBounds,
     blisSyrkUpdateGeneric,
     blisSyr2kUpdateSIMD,
     blisSyr2kUpdateGeneric,
@@ -893,8 +895,11 @@ lowerBLISContractSIMDWithIO usePar parThresh numCores0 simdBytes0 l2Bytes0 l3Byt
          in case mSched of
               Just cs | cmsVecWidth cs > 1 -> cmsVecWidth cs
               _ -> hwDef
-      canBlisGemm = mDim >= 4 && nDim >= 4 && kDim >= 4
-      canBlisComplexGemm = mDim >= 2 && nDim >= 2 && kDim >= 2
+      -- Require enough arithmetic work (>= 2048 FMAs) to amortize 5-loop panel
+      -- packing & microkernel setup; tiny matrices (e.g. 4x4, 6x6, 6x24x6)
+      -- run faster and compile 10x smaller via direct register-accumulated loops.
+      canBlisGemm = mDim >= 4 && nDim >= 4 && kDim >= 4 && mDim * nDim * kDim >= 2048
+      canBlisComplexGemm = mDim >= 2 && nDim >= 2 && kDim >= 2 && mDim * nDim * kDim >= 1024
       -- Level-1/2 fast paths handle both contiguous pointers AND virtual inputs/epilogues
       -- (custom physical TensorLayouts fall through to generic layout-aware tiling).
       noCustomLayA = case inA of BLISInputPtr (Just _) -> False; _ -> True
@@ -1230,6 +1235,17 @@ runBLISSIMD srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched verts m
           nMcTilesTotal = (mDim + mc - 1) `div` mc
           nNcTiles = (nDim + nc - 1) `div` nc
           nKcTiles = (kDim + kc - 1) `div` kc
+          hasFullTiles = mDim >= mr && nDim >= nr
+          hasMTail = mDim `mod` mr /= 0 && nDim >= nr
+          hasNTail = nDim `mod` nr /= 0 || (nNcTiles > 1 && nc `mod` nr /= 0)
+          isTinyDirect =
+            mDim <= 8
+              && nDim <= 8
+              && kDim <= 8
+              && cContigGeom
+              && blisInputIsContigPtr inAEff
+              && blisInputIsContigPtr inBEff
+              && blisOutputIsContigPtr outCEff
           -- Zero-copy B alias when schedule disables B packing and B is already a single contiguous K x NR panel
           aliasPackB = not schedPackB && bContigN && nDim == nr && nNcTiles == 1 && nKcTiles == 1 && bStrideK == nr
           -- Keep BLISOutputEpilogue on the fast shared-L3 path (zero cStage when
@@ -1314,7 +1330,7 @@ runBLISSIMD srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched verts m
                     aBatchOff = linearizeComposite verts (bsBatch meta) lhsStrides bIdx
                     bBatchOff = linearizeComposite verts (bsBatch meta) rhsStrides bIdx
                     cBatchOff = linearizeComposite verts (bsBatch meta) outStrides bIdx
-                let packAPerCoreElems = mcPanels * mr * kc
+                let packAPerCoreElems = min nIrTotal mcPanels * mr * kc
                     nPackASlots = if parInner then numCores else 1
                     -- Serial main-thread execution has a full OS stack (avoid
                     -- scratchAcquire/aligned_alloc for small 4-16 KiB BLIS panels);
@@ -1370,30 +1386,34 @@ runBLISSIMD srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched verts m
                                           fullNJr = curNc `quotient` nrE
                                       when (not aliasPackB) $
                                         packBPanelRangeSIMD (Proxy @v) nVecs zeroPadE0 bContigN bStrideK bBatchOff rP curKc curNc p0 j0 0 nJr readB0 packB
-                                      rangeM 0 fullNJr $ \jrIdx -> do
-                                        let jr = jrIdx * nrE
-                                            bPanelPtr = ptrIndex packB (jrIdx * nrE * curKc)
-                                        rangeM 0 fullChunkIr $ \locIr -> do
-                                          let iRow = (cIrLo + locIr) * mrE
-                                              aPanelPtr = ptrIndex packAAllBuf (locIr * mrE * curKc)
-                                              cPtr = ptrIndex cWorkBuf (cBatchOff + iRow * cStrideOutE0 + (j0 + jr))
-                                          blisSimdMicroKernelCore (Proxy @sr) (Proxy @v) mr nVecs unrollK prefDist curKc mrE nrE aPanelPtr bPanelPtr cPtr cStrideOutE0 accFlag True Nothing
-                                        rangeM fullChunkIr nChunkIr $ \locIr -> do
-                                          let iRow = (cIrLo + locIr) * mrE
-                                              curMr = minI mrE (mE - iRow)
-                                              aPanelPtr = ptrIndex packAAllBuf (locIr * mrE * curKc)
-                                              cPtr = ptrIndex cWorkBuf (cBatchOff + iRow * cStrideOutE0 + (j0 + jr))
-                                          blisSimdMicroKernelCore (Proxy @sr) (Proxy @v) mr nVecs unrollK prefDist curKc curMr nrE aPanelPtr bPanelPtr cPtr cStrideOutE0 accFlag False Nothing
-                                      rangeM fullNJr nJr $ \jrIdx -> do
-                                        let jr = jrIdx * nrE
-                                            curNr = minI nrE (curNc - jr)
-                                            bPanelPtr = ptrIndex packB (jrIdx * nrE * curKc)
-                                        rangeM 0 nChunkIr $ \locIr -> do
-                                          let iRow = (cIrLo + locIr) * mrE
-                                              curMr = minI mrE (mE - iRow)
-                                              aPanelPtr = ptrIndex packAAllBuf (locIr * mrE * curKc)
-                                              cPtr = ptrIndex cWorkBuf (cBatchOff + iRow * cStrideOutE0 + (j0 + jr))
-                                          blisSimdMicroKernelCore (Proxy @sr) (Proxy @v) mr nVecs unrollK prefDist curKc curMr curNr aPanelPtr bPanelPtr cPtr cStrideOutE0 accFlag False Nothing
+                                      when (nDim >= nr) $
+                                        rangeM 0 fullNJr $ \jrIdx -> do
+                                          let jr = jrIdx * nrE
+                                              bPanelPtr = ptrIndex packB (jrIdx * nrE * curKc)
+                                          when hasFullTiles $
+                                            rangeM 0 fullChunkIr $ \locIr -> do
+                                              let iRow = (cIrLo + locIr) * mrE
+                                                  aPanelPtr = ptrIndex packAAllBuf (locIr * mrE * curKc)
+                                                  cPtr = ptrIndex cWorkBuf (cBatchOff + iRow * cStrideOutE0 + (j0 + jr))
+                                              blisSimdMicroKernelCore (Proxy @sr) (Proxy @v) mr nVecs unrollK prefDist curKc mrE nrE aPanelPtr bPanelPtr cPtr cStrideOutE0 accFlag True Nothing
+                                          when hasMTail $
+                                            rangeM fullChunkIr nChunkIr $ \locIr -> do
+                                              let iRow = (cIrLo + locIr) * mrE
+                                                  curMr = minI mrE (mE - iRow)
+                                                  aPanelPtr = ptrIndex packAAllBuf (locIr * mrE * curKc)
+                                                  cPtr = ptrIndex cWorkBuf (cBatchOff + iRow * cStrideOutE0 + (j0 + jr))
+                                              blisSimdMicroKernelCore (Proxy @sr) (Proxy @v) mr nVecs unrollK prefDist curKc curMr nrE aPanelPtr bPanelPtr cPtr cStrideOutE0 accFlag False Nothing
+                                      when hasNTail $
+                                        rangeM fullNJr nJr $ \jrIdx -> do
+                                          let jr = jrIdx * nrE
+                                              curNr = minI nrE (curNc - jr)
+                                              bPanelPtr = ptrIndex packB (jrIdx * nrE * curKc)
+                                          rangeM 0 nChunkIr $ \locIr -> do
+                                            let iRow = (cIrLo + locIr) * mrE
+                                                curMr = minI mrE (mE - iRow)
+                                                aPanelPtr = ptrIndex packAAllBuf (locIr * mrE * curKc)
+                                                cPtr = ptrIndex cWorkBuf (cBatchOff + iRow * cStrideOutE0 + (j0 + jr))
+                                            blisSimdMicroKernelCore (Proxy @sr) (Proxy @v) mr nVecs unrollK prefDist curKc curMr curNr aPanelPtr bPanelPtr cPtr cStrideOutE0 accFlag False Nothing
                               if nKcTiles == 1
                                 then runJc False
                                 else ifThenElseM_ (pcIdx `eq` 0) (runJc False) (runJc True)
@@ -1552,83 +1572,87 @@ runBLISSIMD srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched verts m
                                               fullMTiles = mEW `quotient` mrEW
                                               fullIrHi = minW cIrHi fullMTiles
                                               fullChunkIr = ifThenElse (fullIrHi `gt` cIrLo) (fullIrHi - cIrLo) 0
-                                          rangeM 0 fullNJr $ \jrIdx -> do
-                                            let jr = jrIdx * nrEW
-                                                bPanelPtr = ptrIndex wPackB (jrIdx * nrEW * wCurKc)
-                                            rangeM 0 fullChunkIr $ \locIr -> do
-                                              let irIdx = cIrLo + locIr
-                                                  iRow = irIdx * mrEW
-                                                  aPanelPtr = ptrIndex wPackA (locIr * mrEW * wCurKc)
-                                                  cPtr = mkCWorkPtr iRow jr
-                                              blisSimdMicroKernelCore
-                                                (Proxy @sr)
-                                                (Proxy @v)
-                                                mr
-                                                nVecs
-                                                unrollK
-                                                prefDist
-                                                wCurKc
-                                                mrEW
-                                                nrEW
-                                                aPanelPtr
-                                                bPanelPtr
-                                                cPtr
-                                                cWorkStrideEW
-                                                accFlag
-                                                True
-                                                (mkEpiCb iRow jr)
-                                            -- M-boundary tail for full N columns
-                                            rangeM fullChunkIr nChunkIr $ \locIr -> do
-                                              let irIdx = cIrLo + locIr
-                                                  iRow = irIdx * mrEW
-                                                  curMr = minW mrEW (mEW - iRow)
-                                                  aPanelPtr = ptrIndex wPackA (locIr * mrEW * wCurKc)
-                                                  cPtr = mkCWorkPtr iRow jr
-                                              blisSimdMicroKernelCore
-                                                (Proxy @sr)
-                                                (Proxy @v)
-                                                mr
-                                                nVecs
-                                                unrollK
-                                                prefDist
-                                                wCurKc
-                                                curMr
-                                                nrEW
-                                                aPanelPtr
-                                                bPanelPtr
-                                                cPtr
-                                                cWorkStrideEW
-                                                accFlag
-                                                False
-                                                (mkEpiCb iRow jr)
+                                          when (nDim >= nr) $
+                                            rangeM 0 fullNJr $ \jrIdx -> do
+                                              let jr = jrIdx * nrEW
+                                                  bPanelPtr = ptrIndex wPackB (jrIdx * nrEW * wCurKc)
+                                              when hasFullTiles $
+                                                rangeM 0 fullChunkIr $ \locIr -> do
+                                                  let irIdx = cIrLo + locIr
+                                                      iRow = irIdx * mrEW
+                                                      aPanelPtr = ptrIndex wPackA (locIr * mrEW * wCurKc)
+                                                      cPtr = mkCWorkPtr iRow jr
+                                                  blisSimdMicroKernelCore
+                                                    (Proxy @sr)
+                                                    (Proxy @v)
+                                                    mr
+                                                    nVecs
+                                                    unrollK
+                                                    prefDist
+                                                    wCurKc
+                                                    mrEW
+                                                    nrEW
+                                                    aPanelPtr
+                                                    bPanelPtr
+                                                    cPtr
+                                                    cWorkStrideEW
+                                                    accFlag
+                                                    True
+                                                    (mkEpiCb iRow jr)
+                                              -- M-boundary tail for full N columns
+                                              when hasMTail $
+                                                rangeM fullChunkIr nChunkIr $ \locIr -> do
+                                                  let irIdx = cIrLo + locIr
+                                                      iRow = irIdx * mrEW
+                                                      curMr = minW mrEW (mEW - iRow)
+                                                      aPanelPtr = ptrIndex wPackA (locIr * mrEW * wCurKc)
+                                                      cPtr = mkCWorkPtr iRow jr
+                                                  blisSimdMicroKernelCore
+                                                    (Proxy @sr)
+                                                    (Proxy @v)
+                                                    mr
+                                                    nVecs
+                                                    unrollK
+                                                    prefDist
+                                                    wCurKc
+                                                    curMr
+                                                    nrEW
+                                                    aPanelPtr
+                                                    bPanelPtr
+                                                    cPtr
+                                                    cWorkStrideEW
+                                                    accFlag
+                                                    False
+                                                    (mkEpiCb iRow jr)
                                           -- N-boundary tail across all M panels
-                                          rangeM fullNJr wNJr $ \jrIdx -> do
-                                            let jr = jrIdx * nrEW
-                                                curNr = minW nrEW (wCurNc - jr)
-                                                bPanelPtr = ptrIndex wPackB (jrIdx * nrEW * wCurKc)
-                                            rangeM 0 nChunkIr $ \locIr -> do
-                                              let irIdx = cIrLo + locIr
-                                                  iRow = irIdx * mrEW
-                                                  curMr = minW mrEW (mEW - iRow)
-                                                  aPanelPtr = ptrIndex wPackA (locIr * mrEW * wCurKc)
-                                                  cPtr = mkCWorkPtr iRow jr
-                                              blisSimdMicroKernelCore
-                                                (Proxy @sr)
-                                                (Proxy @v)
-                                                mr
-                                                nVecs
-                                                unrollK
-                                                prefDist
-                                                wCurKc
-                                                curMr
-                                                curNr
-                                                aPanelPtr
-                                                bPanelPtr
-                                                cPtr
-                                                cWorkStrideEW
-                                                accFlag
-                                                False
-                                                (mkEpiCb iRow jr)
+                                          when hasNTail $
+                                            rangeM fullNJr wNJr $ \jrIdx -> do
+                                              let jr = jrIdx * nrEW
+                                                  curNr = minW nrEW (wCurNc - jr)
+                                                  bPanelPtr = ptrIndex wPackB (jrIdx * nrEW * wCurKc)
+                                              rangeM 0 nChunkIr $ \locIr -> do
+                                                let irIdx = cIrLo + locIr
+                                                    iRow = irIdx * mrEW
+                                                    curMr = minW mrEW (mEW - iRow)
+                                                    aPanelPtr = ptrIndex wPackA (locIr * mrEW * wCurKc)
+                                                    cPtr = mkCWorkPtr iRow jr
+                                                blisSimdMicroKernelCore
+                                                  (Proxy @sr)
+                                                  (Proxy @v)
+                                                  mr
+                                                  nVecs
+                                                  unrollK
+                                                  prefDist
+                                                  wCurKc
+                                                  curMr
+                                                  curNr
+                                                  aPanelPtr
+                                                  bPanelPtr
+                                                  cPtr
+                                                  cWorkStrideEW
+                                                  accFlag
+                                                  False
+                                                  (mkEpiCb iRow jr)
 
                                   -- Skinny-M macro-kernel parallelized over N micro-panels [jrLo .. jrHi)
                                   runMacroSliceN ::
@@ -1676,79 +1700,83 @@ runBLISSIMD srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched verts m
                                               if drainEpi
                                                 then Just (\r c val -> writeBLISOutput outCEff wEnv wO val (wCBatch + (iRow + r) * cStrideOutEW + (wJ0 + jr + c)))
                                                 else Nothing
-                                        rangeM jrLo fullJrHi $ \jrIdx -> do
-                                          let jr = jrIdx * nrEW
-                                              bPanelPtr = ptrIndex wPackB (jrIdx * nrEW * wCurKc)
-                                          rangeM 0 fullIrCnt $ \irIdx -> do
-                                            let iRow = irIdx * mrEW
-                                                aPanelPtr = ptrIndex wPackA (irIdx * mrEW * wCurKc)
-                                                cPtr = mkCWorkPtr iRow jr
-                                            blisSimdMicroKernelCore
-                                              (Proxy @sr)
-                                              (Proxy @v)
-                                              mr
-                                              nVecs
-                                              unrollK
-                                              prefDist
-                                              wCurKc
-                                              mrEW
-                                              nrEW
-                                              aPanelPtr
-                                              bPanelPtr
-                                              cPtr
-                                              cWorkStrideEW
-                                              accFlag
-                                              True
-                                              (mkEpiCb iRow jr)
-                                          rangeM fullIrCnt (fromIntegral nIrTotal) $ \irIdx -> do
-                                            let iRow = irIdx * mrEW
-                                                curMr = minW mrEW (mEW - iRow)
-                                                aPanelPtr = ptrIndex wPackA (irIdx * mrEW * wCurKc)
-                                                cPtr = mkCWorkPtr iRow jr
-                                            blisSimdMicroKernelCore
-                                              (Proxy @sr)
-                                              (Proxy @v)
-                                              mr
-                                              nVecs
-                                              unrollK
-                                              prefDist
-                                              wCurKc
-                                              curMr
-                                              nrEW
-                                              aPanelPtr
-                                              bPanelPtr
-                                              cPtr
-                                              cWorkStrideEW
-                                              accFlag
-                                              False
-                                              (mkEpiCb iRow jr)
-                                        let tailJrLo = ifThenElse (jrLo `gt` fullJrHi) jrLo fullJrHi
-                                        rangeM tailJrLo jrHi $ \jrIdx -> do
-                                          let jr = jrIdx * nrEW
-                                              curNr = minW nrEW (wCurNc - jr)
-                                              bPanelPtr = ptrIndex wPackB (jrIdx * nrEW * wCurKc)
-                                          rangeM 0 (fromIntegral nIrTotal) $ \irIdx -> do
-                                            let iRow = irIdx * mrEW
-                                                curMr = minW mrEW (mEW - iRow)
-                                                aPanelPtr = ptrIndex wPackA (irIdx * mrEW * wCurKc)
-                                                cPtr = mkCWorkPtr iRow jr
-                                            blisSimdMicroKernelCore
-                                              (Proxy @sr)
-                                              (Proxy @v)
-                                              mr
-                                              nVecs
-                                              unrollK
-                                              prefDist
-                                              wCurKc
-                                              curMr
-                                              curNr
-                                              aPanelPtr
-                                              bPanelPtr
-                                              cPtr
-                                              cWorkStrideEW
-                                              accFlag
-                                              False
-                                              (mkEpiCb iRow jr)
+                                        when (nDim >= nr) $
+                                          rangeM jrLo fullJrHi $ \jrIdx -> do
+                                            let jr = jrIdx * nrEW
+                                                bPanelPtr = ptrIndex wPackB (jrIdx * nrEW * wCurKc)
+                                            when hasFullTiles $
+                                              rangeM 0 fullIrCnt $ \irIdx -> do
+                                                let iRow = irIdx * mrEW
+                                                    aPanelPtr = ptrIndex wPackA (irIdx * mrEW * wCurKc)
+                                                    cPtr = mkCWorkPtr iRow jr
+                                                blisSimdMicroKernelCore
+                                                  (Proxy @sr)
+                                                  (Proxy @v)
+                                                  mr
+                                                  nVecs
+                                                  unrollK
+                                                  prefDist
+                                                  wCurKc
+                                                  mrEW
+                                                  nrEW
+                                                  aPanelPtr
+                                                  bPanelPtr
+                                                  cPtr
+                                                  cWorkStrideEW
+                                                  accFlag
+                                                  True
+                                                  (mkEpiCb iRow jr)
+                                            when hasMTail $
+                                              rangeM fullIrCnt (fromIntegral nIrTotal) $ \irIdx -> do
+                                                let iRow = irIdx * mrEW
+                                                    curMr = minW mrEW (mEW - iRow)
+                                                    aPanelPtr = ptrIndex wPackA (irIdx * mrEW * wCurKc)
+                                                    cPtr = mkCWorkPtr iRow jr
+                                                blisSimdMicroKernelCore
+                                                  (Proxy @sr)
+                                                  (Proxy @v)
+                                                  mr
+                                                  nVecs
+                                                  unrollK
+                                                  prefDist
+                                                  wCurKc
+                                                  curMr
+                                                  nrEW
+                                                  aPanelPtr
+                                                  bPanelPtr
+                                                  cPtr
+                                                  cWorkStrideEW
+                                                  accFlag
+                                                  False
+                                                  (mkEpiCb iRow jr)
+                                        when hasNTail $ do
+                                          let tailJrLo = ifThenElse (jrLo `gt` fullJrHi) jrLo fullJrHi
+                                          rangeM tailJrLo jrHi $ \jrIdx -> do
+                                            let jr = jrIdx * nrEW
+                                                curNr = minW nrEW (wCurNc - jr)
+                                                bPanelPtr = ptrIndex wPackB (jrIdx * nrEW * wCurKc)
+                                            rangeM 0 (fromIntegral nIrTotal) $ \irIdx -> do
+                                              let iRow = irIdx * mrEW
+                                                  curMr = minW mrEW (mEW - iRow)
+                                                  aPanelPtr = ptrIndex wPackA (irIdx * mrEW * wCurKc)
+                                                  cPtr = mkCWorkPtr iRow jr
+                                              blisSimdMicroKernelCore
+                                                (Proxy @sr)
+                                                (Proxy @v)
+                                                mr
+                                                nVecs
+                                                unrollK
+                                                prefDist
+                                                wCurKc
+                                                curMr
+                                                curNr
+                                                aPanelPtr
+                                                bPanelPtr
+                                                cPtr
+                                                cWorkStrideEW
+                                                accFlag
+                                                False
+                                                (mkEpiCb iRow jr)
 
                                   dispatchMacro :: Bool -> Bool -> m0 ()
                                   dispatchMacro accFlag drainEpi =
@@ -1962,7 +1990,49 @@ runBLISSIMD srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched verts m
             m0 ()
           dispatchNC wEnv wL wR wO lo hi = withBLISWorkerCaps $ runNonContigBatch wEnv wL wR wO lo hi
 
-      if not useSharedL3
+      let runTinyDirectBatch ::
+            forall m0 e0.
+            (CmdParSIMDWorker m0 e0) =>
+            LocalArgs e0 envTs ->
+            e0 (Ptr a) ->
+            e0 (Ptr a) ->
+            e0 (Ptr a) ->
+            e0 Int64 ->
+            m0 ()
+          runTinyDirectBatch wEnv lP rP oP bIdx =
+            withJanusType @a @e0 $
+              withJanusType @Int64 @e0 $ do
+                let aBatchOff = linearizeComposite verts (bsBatch meta) lhsStrides bIdx
+                    bBatchOff = linearizeComposite verts (bsBatch meta) rhsStrides bIdx
+                    cBatchOff = linearizeComposite verts (bsBatch meta) outStrides bIdx
+                    cStrideOutE0 = fromIntegral cStrideM :: e0 Int64
+                rangeM 0 (fromIntegral mDim) $ \i ->
+                  rangeM 0 (fromIntegral nDim) $ \j -> do
+                    accRef <- newRef (semiringZero (Proxy @sr) (Proxy @a))
+                    rangeHintM (LoopHint (Just 4) True 1) 0 (fromIntegral kDim) $ \k -> do
+                      va <- readBLISInput inAEff wEnv lP (aBatchOff + linearizeComposite verts (bsM meta) lhsStrides i + linearizeComposite verts (bsK meta) lhsStrides k)
+                      vb <- readBLISInput inBEff wEnv rP (bBatchOff + linearizeComposite verts (bsK meta) rhsStrides k + linearizeComposite verts (bsN meta) rhsStrides j)
+                      cur <- readRef accRef
+                      writeRef accRef (semiringFMA (Proxy @sr) cur va vb)
+                    val <- readRef accRef
+                    pokeElemOff oP val (cBatchOff + i * cStrideOutE0 + j)
+
+      if isTinyDirect
+        then
+          if doPar && (bDim >= numCores || schedPrefersBatchPar)
+            then do
+              let bGrainDef = max 1 ((bDim + numCores - 1) `div` numCores)
+                  bGrain = fromIntegral (if schedGrain > 0 then min bDim schedGrain else bGrainDef) :: e Int64
+                  bArgs = LACons lhsPtr (LACons rhsPtr (LACons outPtr envArgs0))
+              parallelForRangeSIMDM "tensor_blis_tiny_batch" 0 (fromIntegral bDim) bGrain bArgs $
+                \_ bLo bHi (LACons wL (LACons wR (LACons wO wEnv))) ->
+                  rangeM bLo bHi $ \bIdx ->
+                    runTinyDirectBatch wEnv wL wR wO bIdx
+            else
+              rangeM 0 (fromIntegral bDim) $ \bIdx ->
+                runTinyDirectBatch envArgs0 lhsPtr rhsPtr outPtr bIdx
+        else
+          if not useSharedL3
         then
           let totalJobs = bDim * nMcTilesTotal
            in if doPar && totalJobs >= 2
@@ -2149,6 +2219,29 @@ lowerBLISContractGenericWithIO usePar parThresh mSched pSR verts meta envArgs0 i
                       fin <- readRef accRef
                       writeBLISOutput outC wEnv oP fin cBatch
                   else
+                    if nMTiles == 1 && nNTiles == 1 && nKTiles == 1 && not isVirtualA && not isVirtualB
+                      then
+                        -- Direct register-accumulated small-GEMM fast path (zero stack panels,
+                        -- zero zero-fill pass, zero C reload; supports BLISOutputEpilogue too!).
+                        rangeM jobLo jobHi $ \bIdx -> do
+                          let aBatch = linearizeComposite verts (bsBatch meta) lhsStrides bIdx
+                              bBatch = linearizeComposite verts (bsBatch meta) rhsStrides bIdx
+                              cBatch = linearizeComposite verts (bsBatch meta) outStrides bIdx
+                          rangeM 0 mE $ \mIdx -> do
+                            let aBase = aBatch + linearizeComposite verts (bsM meta) lhsStrides mIdx
+                                cBase = cBatch + linearizeComposite verts (bsM meta) outStrides mIdx
+                            rangeM 0 nE $ \j -> do
+                              let bNBase = bBatch + linearizeComposite verts (bsN meta) rhsStrides j
+                                  cOff = cBase + linearizeComposite verts (bsN meta) outStrides j
+                              accRef <- newRef zeroV
+                              rangeHintM kHint 0 kE $ \k -> do
+                                va <- readBLISInput inA wEnv lP (aBase + linearizeComposite verts (bsK meta) lhsStrides k)
+                                vb <- readBLISInput inB wEnv rP (bNBase + linearizeComposite verts (bsK meta) rhsStrides k)
+                                cur <- readRef accRef
+                                writeRef accRef (semiringFMA pSR cur va vb)
+                              fin <- readRef accRef
+                              writeBLISOutput outC wEnv oP fin cOff
+                    else
                     if useTilePack
                   then
                     -- On the main OS thread (not doPar), allow up to 16 KiB stack panels to
@@ -2521,16 +2614,17 @@ lowerTwoPassAssocScanCPU _ emptyM injectM combineM finalizeM numCores0 srcPtr ds
                     fin <- readRef accRef
                     pokeElemOff wTot fin c
 
-        -- Pass 2: Serial exclusive prefix over actualChunks <= 32 totals
+        -- Pass 2: Serial in-place inclusive prefix over actualChunks - 1 <= 31 totals
+        -- (writing at `c`, never `c + 1`, so we never clobber `blkTot[c + 1]` before reading it!)
         runRef <- emptyM >>= newRef
         rangeM 0 (fromIntegral (actualChunks - 1)) $ \c -> do
           tot <- peekElemOff blkTot c
           prev <- readRef runRef
           nxt <- combineM prev tot
-          pokeElemOff blkTot nxt (c + 1)
+          pokeElemOff blkTot nxt c
           writeRef runRef nxt
 
-        -- Pass 3: Parallel direct scan of chunks 1..(P-1) seeded with blkTot[c] -> dstPtr
+        -- Pass 3: Parallel direct scan of chunks 1..(P-1) seeded with blkTot[c - 1] -> dstPtr
         let args3 = LACons srcPtr (LACons blkTot (LACons dstPtr LANil))
         parallelForRangeM "tensor_scan_p3" 1 (fromIntegral actualChunks) 1 args3 $
           \(_ :: e0 Int32) cLo cHi (LACons wSrc (LACons wOff (LACons wDst LANil))) ->
@@ -2544,7 +2638,7 @@ lowerTwoPassAssocScanCPU _ emptyM injectM combineM finalizeM numCores0 srcPtr ds
                     let iLo = c * cSz0
                         iHiRaw = iLo + cSz0
                         iHi = ifThenElse (iHiRaw `lt` nE0) iHiRaw nE0
-                    prefix <- peekElemOff wOff c
+                    prefix <- peekElemOff wOff (c - 1)
                     accRef <- newRef prefix
                     rangeHintM hint iLo iHi $ \i -> do
                       x <- peekElemOff wSrc i
@@ -4252,37 +4346,62 @@ blisGemmUpdateSIMD ::
   e (Ptr a) -> -- C
   e Int64 -> -- ldc
   m ()
-blisGemmUpdateSIMD usePar numCores0 vwHint transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc =
+blisGemmUpdateSIMD = blisGemmUpdateSIMDWithBounds (Nothing, Nothing, Nothing)
+
+-- | Variant of 'blisGemmUpdateSIMD' accepting optional static upper bounds
+-- @(mMaxM, mMaxN, mMaxK)@ to statically prune unreachable parallel worker TUs
+-- and shrink L2\/L3 packing panel allocations for small matrices.
+blisGemmUpdateSIMDWithBounds ::
+  forall a m e.
+  (CmdParSIMDWorker m e, TensorScalar a) =>
+  (Maybe Int, Maybe Int, Maybe Int) ->
+  Bool -> -- useParallel
+  Int -> -- numCores
+  Int -> -- vecWidth hint (bytes/elem, e.g. 8/16 for Float, 4/8 for Double)
+  TriTrans ->
+  TriTrans ->
+  WritebackMode ->
+  e Int64 -> -- m
+  e Int64 -> -- n
+  e Int64 -> -- k
+  e (Ptr a) -> -- A
+  e Int64 -> -- lda
+  e (Ptr a) -> -- B
+  e Int64 -> -- ldb
+  e (Ptr a) -> -- C
+  e Int64 -> -- ldc
+  m ()
+blisGemmUpdateSIMDWithBounds bounds usePar numCores0 vwHint transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc =
   let numCores = max 1 numCores0
    in case (eqT @a @Float, eqT @a @Double, eqT @a @(Complex Float), eqT @a @(Complex Double)) of
         (Just Refl, _, _, _) ->
           if vwHint >= 16
-            then runStridedReal BLISFloat16 usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
+            then runStridedReal BLISFloat16 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
             else
               if vwHint >= 8
-                then runStridedReal BLISFloat8 usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
-                else runStridedReal BLISFloat4 usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
+                then runStridedReal BLISFloat8 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
+                else runStridedReal BLISFloat4 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
         (_, Just Refl, _, _) ->
           if vwHint >= 8
-            then runStridedReal BLISDouble8 usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
+            then runStridedReal BLISDouble8 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
             else
               if vwHint >= 4
-                then runStridedReal BLISDouble4 usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
-                else runStridedReal BLISDouble2 usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
+                then runStridedReal BLISDouble4 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
+                else runStridedReal BLISDouble2 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
         (_, _, Just Refl, _) ->
           if vwHint >= 16
-            then runStridedComplex BLISFloat16 usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
+            then runStridedComplex BLISFloat16 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
             else
               if vwHint >= 8
-                then runStridedComplex BLISFloat8 usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
-                else runStridedComplex BLISFloat4 usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
+                then runStridedComplex BLISFloat8 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
+                else runStridedComplex BLISFloat4 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
         (_, _, _, Just Refl) ->
           if vwHint >= 8
-            then runStridedComplex BLISDouble8 usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
+            then runStridedComplex BLISDouble8 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
             else
               if vwHint >= 4
-                then runStridedComplex BLISDouble4 usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
-                else runStridedComplex BLISDouble2 usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
+                then runStridedComplex BLISDouble4 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
+                else runStridedComplex BLISDouble2 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
         _ -> blisGemmUpdateGeneric transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
 
 runStridedReal ::
@@ -4299,6 +4418,7 @@ runStridedReal ::
     CmdSIMDMem m e v a
   ) =>
   BLISShape v a ->
+  (Maybe Int, Maybe Int, Maybe Int) ->
   Bool ->
   Int ->
   TriTrans ->
@@ -4314,7 +4434,7 @@ runStridedReal ::
   e (Ptr a) ->
   e Int64 ->
   m ()
-runStridedReal shape usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc =
+runStridedReal shape (mMaxM, mMaxN, mMaxK) usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc =
   withJanusType @a @e $
     withJanusType @Int64 @e $
       withJanusType @Bool @e $ do
@@ -4328,6 +4448,15 @@ runStridedReal shape usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr
             nc = max nr ((256 `div` nr) * nr)
             mcPad = ((mc + mr - 1) `div` mr) * mr
             ncPad = ((nc + nr - 1) `div` nr) * nr
+            effMcPad = maybe mcPad (\mm -> ((max 1 (min mc mm) + mr - 1) `div` mr) * mr) mMaxM
+            effNcPad = maybe ncPad (\nn -> ((max 1 (min nc nn) + nr - 1) `div` nr) * nr) mMaxN
+            effKc = maybe kc (max 1 . min kc) mMaxK
+            canParStatic =
+              usePar
+                && numCores >= 2
+                && maybe True (> mc) mMaxM
+                && maybe True (>= 16384) ((\mm nn kk -> mm * nn * kk) <$> mMaxM <*> mMaxN <*> mMaxK)
+            panelStackLim = (if canParStatic then 4096 else 16384) :: Int
             mcE = fromIntegral mc :: e Int64
             nMcTiles = (mE + mcE - 1) `quotient` mcE
             runMcSlice ::
@@ -4369,8 +4498,8 @@ runStridedReal shape usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr
                       readB k c =
                         let off = case transB of NoTrans -> k * wLdb + c; _ -> c * wLdb + k
                          in peekElemOff bP off
-                  withPanelBuffer @a (mcPad * kc) $ \packA ->
-                    withPanelBuffer @a (kc * ncPad) $ \packB ->
+                  withPanelBufferWithLimit @a panelStackLim (effMcPad * effKc) $ \packA ->
+                    withPanelBufferWithLimit @a panelStackLim (effKc * effNcPad) $ \packB ->
                       rangeM icLo icHi $ \icIdx -> do
                         let i0 = icIdx * mcE0
                             curMc = min0 mcE0 (wM - i0)
@@ -4400,7 +4529,7 @@ runStridedReal shape usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr
                               WBAccumAdd -> emit WBAccumAdd
                               WBAccumSub -> emit WBAccumSub
         whenM_ ((mE `gt` 0) `land` (nE `gt` 0) `land` (kE `gt` 0)) $ do
-          if usePar && numCores >= 2
+          if canParStatic
             then
               ifThenElseM_
                 ((nMcTiles `ge` 2) `land` ((mE * nE * kE) `ge` 16384))
@@ -4446,6 +4575,7 @@ runStridedComplex ::
     CmdSIMDMem m e v r
   ) =>
   BLISShape v r ->
+  (Maybe Int, Maybe Int, Maybe Int) ->
   Bool ->
   Int ->
   TriTrans ->
@@ -4461,7 +4591,7 @@ runStridedComplex ::
   e (Ptr (Complex r)) ->
   e Int64 ->
   m ()
-runStridedComplex shape usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc =
+runStridedComplex shape (mMaxM, mMaxN, mMaxK) usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc =
   withJanusType @r @e $
     withJanusType @(Complex r) @e $
       withJanusType @Int64 @e $
@@ -4476,6 +4606,15 @@ runStridedComplex shape usePar numCores transA transB wbMode mE nE kE aPtr lda b
               nc = max nr ((128 `div` nr) * nr)
               mcPad = ((mc + mr - 1) `div` mr) * mr
               ncPad = ((nc + nr - 1) `div` nr) * nr
+              effMcPad = maybe mcPad (\mm -> ((max 1 (min mc mm) + mr - 1) `div` mr) * mr) mMaxM
+              effNcPad = maybe ncPad (\nn -> ((max 1 (min nc nn) + nr - 1) `div` nr) * nr) mMaxN
+              effKc = maybe kc (max 1 . min kc) mMaxK
+              canParStatic =
+                usePar
+                  && numCores >= 2
+                  && maybe True (> mc) mMaxM
+                  && maybe True (>= 8192) ((\mm nn kk -> mm * nn * kk) <$> mMaxM <*> mMaxN <*> mMaxK)
+              panelStackLim = (if canParStatic then 4096 else 16384) :: Int
               mcE = fromIntegral mc :: e Int64
               nMcTiles = (mE + mcE - 1) `quotient` mcE
               conjA = transA == ConjTrans
@@ -4516,10 +4655,10 @@ runStridedComplex shape usePar numCores transA transB wbMode mE nE kE aPtr lda b
                         nNc0 = (wN + ncE0 - 1) `quotient` ncE0
                         nKc0 = (wK + kcE0 - 1) `quotient` kcE0
                         min0 x y = ifThenElse (x `lt` y) x y
-                    withPanelBuffer @r (mcPad * kc) $ \pARe ->
-                      withPanelBuffer @r (mcPad * kc) $ \pAIm ->
-                        withPanelBuffer @r (kc * ncPad) $ \pBRe ->
-                          withPanelBuffer @r (kc * ncPad) $ \pBIm ->
+                    withPanelBufferWithLimit @r panelStackLim (effMcPad * effKc) $ \pARe ->
+                      withPanelBufferWithLimit @r panelStackLim (effMcPad * effKc) $ \pAIm ->
+                        withPanelBufferWithLimit @r panelStackLim (effKc * effNcPad) $ \pBRe ->
+                          withPanelBufferWithLimit @r panelStackLim (effKc * effNcPad) $ \pBIm ->
                             rangeM icLo icHi $ \icIdx -> do
                               let i0 = icIdx * mcE0
                                   curMc = min0 mcE0 (wM - i0)
@@ -4596,7 +4735,7 @@ runStridedComplex shape usePar numCores transA transB wbMode mE nE kE aPtr lda b
                                     WBAccumAdd -> emit WBAccumAdd
                                     WBAccumSub -> emit WBAccumSub
           whenM_ ((mE `gt` 0) `land` (nE `gt` 0) `land` (kE `gt` 0)) $ do
-            if usePar && numCores >= 2
+            if canParStatic
               then
                 ifThenElseM_
                   ((nMcTiles `ge` 2) `land` ((mE * nE * kE) `ge` 8192))
@@ -4741,7 +4880,28 @@ blisSyrkUpdateSIMD ::
   e (Ptr a) -> -- C
   e Int64 -> -- ldc
   m ()
-blisSyrkUpdateSIMD usePar numCores vwHint uplo transA wbMode nE kE aPtr lda cPtr ldc =
+blisSyrkUpdateSIMD = blisSyrkUpdateSIMDWithBounds (Nothing, Nothing)
+
+-- | Variant of 'blisSyrkUpdateSIMD' accepting optional static upper bounds
+-- @(mMaxN, mMaxK)@ to prune dead parallel worker TUs and shrink panel buffers.
+blisSyrkUpdateSIMDWithBounds ::
+  forall a m e.
+  (CmdParSIMDWorker m e, TensorScalar a) =>
+  (Maybe Int, Maybe Int) ->
+  Bool ->
+  Int ->
+  Int ->
+  TriUplo ->
+  TriTrans ->
+  WritebackMode ->
+  e Int64 -> -- n
+  e Int64 -> -- k
+  e (Ptr a) -> -- A
+  e Int64 -> -- lda
+  e (Ptr a) -> -- C
+  e Int64 -> -- ldc
+  m ()
+blisSyrkUpdateSIMDWithBounds (mMaxN, mMaxK) usePar numCores vwHint uplo transA wbMode nE kE aPtr lda cPtr ldc =
   withJanusType @a @e $
     withJanusType @Int64 @e $ do
       let nb = 48 :: Int64
@@ -4754,6 +4914,7 @@ blisSyrkUpdateSIMD usePar numCores vwHint uplo transA wbMode nE kE aPtr lda cPtr
           aBlockPtr idx = case transA of
             NoTrans -> ptrIndex aPtr (idx * lda)
             _ -> ptrIndex aPtr idx
+          subBounds = (Just (maybe (fromIntegral nb) (min (fromIntegral nb)) mMaxN), mMaxN, mMaxK)
       rangeM 0 nBlks $ \bi -> do
         let i0 = bi * nbE
             curI = minI nbE (nE - i0)
@@ -4764,12 +4925,12 @@ blisSyrkUpdateSIMD usePar numCores vwHint uplo transA wbMode nE kE aPtr lda cPtr
         case uplo of
           LowerTri ->
             whenM_ (i0 `gt` 0) $
-              blisGemmUpdateSIMD usePar numCores vwHint t1 t2 wbMode curI i0 kE aI lda aPtr lda (ptrIndex cPtr (i0 * ldc)) ldc
+              blisGemmUpdateSIMDWithBounds subBounds usePar numCores vwHint t1 t2 wbMode curI i0 kE aI lda aPtr lda (ptrIndex cPtr (i0 * ldc)) ldc
           UpperTri -> do
             let j0 = i0 + curI
                 remN = nE - j0
             whenM_ (remN `gt` 0) $
-              blisGemmUpdateSIMD usePar numCores vwHint t1 t2 wbMode curI remN kE aI lda (aBlockPtr j0) lda (ptrIndex cPtr (i0 * ldc + j0)) ldc
+              blisGemmUpdateSIMDWithBounds subBounds usePar numCores vwHint t1 t2 wbMode curI remN kE aI lda (aBlockPtr j0) lda (ptrIndex cPtr (i0 * ldc + j0)) ldc
 
 -- | Portable symmetric\/Hermitian rank-@2k@ update on the active triangle:
 -- @C := C +/- (A * B^H + B * A^H)@ (real: @A * B^T + B * A^T@).
@@ -4905,17 +5066,18 @@ blisSyr2kUpdateSIMD usePar numCores vwHint uplo wbMode nE kE aPtr lda bPtr ldb c
             curI = minI nbE (nE - i0)
             aI = ptrIndex aPtr (i0 * lda)
             bI = ptrIndex bPtr (i0 * ldb)
+            subBounds = (Just (fromIntegral nb), Nothing, Nothing)
         blisSyr2kUpdateGeneric uplo wbMode curI kE aI lda bI ldb (ptrIndex cPtr (i0 * ldc + i0)) ldc
         case uplo of
           LowerTri ->
             whenM_ (i0 `gt` 0) $ do
               let cBlk = ptrIndex cPtr (i0 * ldc)
-              blisGemmUpdateSIMD usePar numCores vwHint NoTrans ConjTrans wbMode curI i0 kE aI lda bPtr ldb cBlk ldc
-              blisGemmUpdateSIMD usePar numCores vwHint NoTrans ConjTrans wb2 curI i0 kE bI ldb aPtr lda cBlk ldc
+              blisGemmUpdateSIMDWithBounds subBounds usePar numCores vwHint NoTrans ConjTrans wbMode curI i0 kE aI lda bPtr ldb cBlk ldc
+              blisGemmUpdateSIMDWithBounds subBounds usePar numCores vwHint NoTrans ConjTrans wb2 curI i0 kE bI ldb aPtr lda cBlk ldc
           UpperTri -> do
             let j0 = i0 + curI
                 remN = nE - j0
             whenM_ (remN `gt` 0) $ do
               let cBlk = ptrIndex cPtr (i0 * ldc + j0)
-              blisGemmUpdateSIMD usePar numCores vwHint NoTrans ConjTrans wbMode curI remN kE aI lda (ptrIndex bPtr (j0 * ldb)) ldb cBlk ldc
-              blisGemmUpdateSIMD usePar numCores vwHint NoTrans ConjTrans wb2 curI remN kE bI ldb (ptrIndex aPtr (j0 * lda)) lda cBlk ldc
+              blisGemmUpdateSIMDWithBounds subBounds usePar numCores vwHint NoTrans ConjTrans wbMode curI remN kE aI lda (ptrIndex bPtr (j0 * ldb)) ldb cBlk ldc
+              blisGemmUpdateSIMDWithBounds subBounds usePar numCores vwHint NoTrans ConjTrans wb2 curI remN kE bI ldb (ptrIndex aPtr (j0 * lda)) lda cBlk ldc

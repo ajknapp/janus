@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE BlockArguments #-}
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE FlexibleContexts #-}
@@ -10,16 +11,24 @@
 
 module Janus.Backend.C.CUDA.Runtime where
 
+import Control.Concurrent
+  ( forkIOWithUnmask,
+    killThread,
+    newEmptyMVar,
+    takeMVar,
+    tryPutMVar,
+  )
 import qualified Control.Concurrent.Classy as CC
 import qualified Control.Concurrent.Classy.Async as CCA
+import Control.Exception (SomeException, finally, throwIO, try)
 import Control.Lens ((^.))
-import Control.Monad (forM_, when)
+import Control.Monad (forM, forM_, void, when)
 import qualified Control.Monad.Catch as Catch
 import Control.Monad.Fix (MonadFix)
 import Control.Monad.Reader (MonadIO (..), MonadReader (..), MonadTrans (..), ReaderT (..), asks)
 import Data.Coerce (Coercible, coerce)
 import Data.Functor.Identity (Identity (..))
-import Data.IORef (IORef, newIORef, readIORef, writeIORef)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef, writeIORef)
 import Data.Int (Int32, Int64)
 import qualified Data.Kind as K
 import qualified Data.Map.Strict as Map
@@ -28,7 +37,7 @@ import Data.Word (Word64, Word8)
 import Foreign.C (CChar, CFile, CInt, CString, newCString)
 import qualified Foreign.Marshal.Alloc
 import Foreign.Marshal.Alloc (callocBytes, malloc)
-import Foreign.Ptr (Ptr, castPtr)
+import Foreign.Ptr (Ptr, castPtr, nullPtr)
 import Foreign.Storable (Storable (peek, poke))
 import Janus.Backend.C.CUDA.Foreign
 import Janus.Backend.C.CUDA.Types
@@ -36,6 +45,7 @@ import Janus.Backend.C.Target
 import qualified Janus.Command.Memory as M
 import Janus.Command.Format (hformat, hputString)
 import Janus.Command.IO (fclose, fopen)
+import Janus.Command.Range (LoopHint (..))
 import Janus.Command.TicToc (Tic (..), Toc (..), tic, toc)
 import qualified System.IO as SIO
 import Test.DejaFu.Conc (ConcIO, Condition, MemType, Trace, runConcurrent)
@@ -329,6 +339,23 @@ cudaWhileM (Identity c) body = do
         when r' $ body r >> go
   go
 
+cudaRangeM :: (Monad m) => Identity Int64 -> Identity Int64 -> (Identity Int64 -> CUDAM m ()) -> CUDAM m ()
+cudaRangeM (Identity l0) (Identity u0) body = go l0
+  where
+    go !i
+      | i < u0 = body (Identity i) >> go (i + 1)
+      | otherwise = pure ()
+{-# INLINE cudaRangeM #-}
+
+cudaRangeHintM :: (Monad m) => LoopHint -> Identity Int64 -> Identity Int64 -> (Identity Int64 -> CUDAM m ()) -> CUDAM m ()
+cudaRangeHintM hint (Identity l0) (Identity u0) body = go l0
+  where
+    !st = max 1 (lhStep hint)
+    go !i
+      | i < u0 = body (Identity i) >> go (i + st)
+      | otherwise = pure ()
+{-# INLINE cudaRangeHintM #-}
+
 cudaTic :: (MonadIO m) => CUDAM m Word64
 cudaTic = runIdentity . getTic <$> liftIO (tic @IO @Identity)
 
@@ -364,12 +391,237 @@ newtype CUDADejaFuM a = CUDADejaFuM {getCUDADejaFuM :: CUDAM ConcIO a}
     )
 
 launchCUDAIOMWithFeatures :: CUDAFeatures -> CUlaunchConfig -> CUDAIOM () -> IO ()
-launchCUDAIOMWithFeatures fs conf (CUDAIOM m) = launchCUDAMWithFeatures fs conf m
+launchCUDAIOMWithFeatures fs conf (CUDAIOM (CUDAM m)) = do
+  SIO.hSetBuffering SIO.stdout SIO.LineBuffering
+  let gridDimX = fromIntegral (conf ^. cuLaunchConfigGridDimX) :: Int
+      gridDimY = fromIntegral (conf ^. cuLaunchConfigGridDimY) :: Int
+      gridDimZ = fromIntegral (conf ^. cuLaunchConfigGridDimZ) :: Int
+      blockDimX = fromIntegral (conf ^. cuLaunchConfigBlockDimX) :: Int
+      blockDimY = fromIntegral (conf ^. cuLaunchConfigBlockDimY) :: Int
+      blockDimZ = fromIntegral (conf ^. cuLaunchConfigBlockDimZ) :: Int
+      blockCount = gridDimX * gridDimY * gridDimZ
+      blockSize = blockDimX * blockDimY * blockDimZ
+      warpsPerBlock = (blockSize + cudaWarpSize - 1) `quot` cudaWarpSize
+  when (blockCount > 0 && blockSize > 0) $ do
+    blockBarrier <- newBarrier blockSize
+    blockSharedMem <- CC.newMVar Map.empty
+    warpBarriers <-
+      V.generateM warpsPerBlock $ \w ->
+        newBarrier (min cudaWarpSize (blockSize - w * cudaWarpSize))
+    warpBufs <-
+      V.generateM warpsPerBlock $ \_ ->
+        callocBytes (cudaWarpSize * 8)
+    atomicLock <- CC.newMVar ()
+    let freeBlockShared =
+          CC.modifyMVar_ blockSharedMem $ \mp -> do
+            mapM_ Foreign.Marshal.Alloc.free (Map.elems mp)
+            pure Map.empty
+        cleanupAll = do
+          freeBlockShared
+          V.forM_ warpBufs Foreign.Marshal.Alloc.free
+    finally
+      ( forM_ [0 .. blockCount - 1] $ \b -> do
+          let bx = Identity (fromIntegral (b `rem` gridDimX))
+              by = Identity (fromIntegral ((b `quot` gridDimX) `rem` gridDimY))
+              bz = Identity (fromIntegral (b `quot` (gridDimX * gridDimY)))
+              mkThread t = do
+                let w = t `quot` cudaWarpSize
+                    lane = t `rem` cudaWarpSize
+                    wSize = min cudaWarpSize (blockSize - w * cudaWarpSize)
+                    info =
+                      CUDAThreadInfo
+                        { _cudaThreadInfoBlockIdxX = bx,
+                          _cudaThreadInfoBlockIdxY = by,
+                          _cudaThreadInfoBlockIdxZ = bz,
+                          _cudaThreadInfoBlockDimX = Identity (fromIntegral blockDimX),
+                          _cudaThreadInfoBlockDimY = Identity (fromIntegral blockDimY),
+                          _cudaThreadInfoBlockDimZ = Identity (fromIntegral blockDimZ),
+                          _cudaThreadInfoThreadIdxX = Identity (fromIntegral (t `rem` blockDimX)),
+                          _cudaThreadInfoThreadIdxY = Identity (fromIntegral ((t `quot` blockDimX) `rem` blockDimY)),
+                          _cudaThreadInfoThreadIdxZ = Identity (fromIntegral (t `quot` (blockDimX * blockDimY))),
+                          _cudaThreadInfoGridDimX = Identity (fromIntegral gridDimX),
+                          _cudaThreadInfoGridDimY = Identity (fromIntegral gridDimY),
+                          _cudaThreadInfoGridDimZ = Identity (fromIntegral gridDimZ)
+                        }
+                sharedCtr <- newIORef 0
+                pure
+                  Thread
+                    { _threadWarpBarrier = warpBarriers V.! w,
+                      _threadBlockBarrier = blockBarrier,
+                      _threadActive = True,
+                      _threadInfo = info,
+                      _threadFeatures = fs,
+                      _threadSharedMem = blockSharedMem,
+                      _threadSharedCounter = sharedCtr,
+                      _threadWarpBuf = warpBufs V.! w,
+                      _threadLaneId = lane,
+                      _threadWarpSize = wSize,
+                      _threadAtomicLock = atomicLock
+                    }
+          finally
+            ( if blockSize == 1
+                then mkThread 0 >>= runReaderT m
+                else do
+                  done <- newEmptyMVar
+                  remRef <- newIORef blockSize
+                  errRef <- newIORef (Nothing :: Maybe SomeException)
+                  tids <- forM [0 .. blockSize - 1] $ \t -> do
+                    thread <- mkThread t
+                    forkIOWithUnmask $ \unmask -> do
+                      res <- try (unmask (runReaderT m thread))
+                      case res of
+                        Left ex -> do
+                          atomicModifyIORef' errRef (\cur -> (case cur of Nothing -> Just ex; Just _ -> cur, ()))
+                          void (tryPutMVar done ())
+                        Right () -> do
+                          nLeft <- atomicModifyIORef' remRef (\k -> let k' = k - 1 in (k', k'))
+                          when (nLeft == 0) (void (tryPutMVar done ()))
+                  takeMVar done
+                  mErr <- readIORef errRef
+                  case mErr of
+                    Just ex -> mapM_ killThread tids >> throwIO ex
+                    Nothing -> pure ()
+            )
+            freeBlockShared
+      )
+      cleanupAll
 
 launchCUDAIOM :: CUlaunchConfig -> CUDAIOM () -> IO ()
 launchCUDAIOM conf m = do
   fs <- observeDefaultCUDAFeatures
   launchCUDAIOMWithFeatures fs conf m
+
+-- | Fast direct CPU-CUDA simulator launcher for strictly sync-free kernels
+-- (no 'syncBlock', 'syncWarp', shared memory, or warp shuffles) with a
+-- thread-independent @setup@ phase that executes ONCE per launch and returns
+-- the per-thread body action. Executes every @(block, thread)@ sequentially
+-- on the calling thread with zero 'forkIO' threads, zero barrier 'MVar's,
+-- zero per-thread setup overhead, and O(1) memory.
+launchCUDAIOMSyncFreeSetupWithFeatures :: CUDAFeatures -> CUlaunchConfig -> CUDAIOM (CUDAIOM ()) -> IO ()
+launchCUDAIOMSyncFreeSetupWithFeatures fs conf (CUDAIOM (CUDAM setupM)) = do
+  let !gridDimX = fromIntegral (conf ^. cuLaunchConfigGridDimX) :: Int
+      !gridDimY = fromIntegral (conf ^. cuLaunchConfigGridDimY) :: Int
+      !gridDimZ = fromIntegral (conf ^. cuLaunchConfigGridDimZ) :: Int
+      !blockDimX = fromIntegral (conf ^. cuLaunchConfigBlockDimX) :: Int
+      !blockDimY = fromIntegral (conf ^. cuLaunchConfigBlockDimY) :: Int
+      !blockDimZ = fromIntegral (conf ^. cuLaunchConfigBlockDimZ) :: Int
+      !blockCount = gridDimX * gridDimY * gridDimZ
+      !blockSize = blockDimX * blockDimY * blockDimZ
+      !bDimX = Identity (fromIntegral blockDimX)
+      !bDimY = Identity (fromIntegral blockDimY)
+      !bDimZ = Identity (fromIntegral blockDimZ)
+      !gDimX = Identity (fromIntegral gridDimX)
+      !gDimY = Identity (fromIntegral gridDimY)
+      !gDimZ = Identity (fromIntegral gridDimZ)
+      !gDimXY = gridDimX * gridDimY
+      !bDimXY = blockDimX * blockDimY
+  when (blockCount > 0 && blockSize > 0) $ do
+    dummyBarrier <- newBarrier 1
+    blockSharedMem <- CC.newMVar Map.empty
+    atomicLock <- CC.newMVar ()
+    sharedCtr <- newIORef 0
+    let cleanup =
+          CC.modifyMVar_ blockSharedMem $ \mp -> do
+            mapM_ Foreign.Marshal.Alloc.free (Map.elems mp)
+            pure Map.empty
+        !setupInfo =
+          CUDAThreadInfo
+            { _cudaThreadInfoBlockIdxX = Identity 0,
+              _cudaThreadInfoBlockIdxY = Identity 0,
+              _cudaThreadInfoBlockIdxZ = Identity 0,
+              _cudaThreadInfoBlockDimX = bDimX,
+              _cudaThreadInfoBlockDimY = bDimY,
+              _cudaThreadInfoBlockDimZ = bDimZ,
+              _cudaThreadInfoThreadIdxX = Identity 0,
+              _cudaThreadInfoThreadIdxY = Identity 0,
+              _cudaThreadInfoThreadIdxZ = Identity 0,
+              _cudaThreadInfoGridDimX = gDimX,
+              _cudaThreadInfoGridDimY = gDimY,
+              _cudaThreadInfoGridDimZ = gDimZ
+            }
+        !setupThread =
+          Thread
+            { _threadWarpBarrier = dummyBarrier,
+              _threadBlockBarrier = dummyBarrier,
+              _threadActive = True,
+              _threadInfo = setupInfo,
+              _threadFeatures = fs,
+              _threadSharedMem = blockSharedMem,
+              _threadSharedCounter = sharedCtr,
+              _threadWarpBuf = nullPtr,
+              _threadLaneId = 0,
+              _threadWarpSize = min cudaWarpSize blockSize,
+              _threadAtomicLock = atomicLock
+            }
+    finally
+      ( do
+          CUDAIOM (CUDAM bodyM) <- runReaderT setupM setupThread
+          let goB !b
+                | b >= blockCount = pure ()
+                | otherwise = do
+                    let !bx = Identity (fromIntegral (b `rem` gridDimX))
+                        !by = Identity (fromIntegral ((b `quot` gridDimX) `rem` gridDimY))
+                        !bz = Identity (fromIntegral (b `quot` gDimXY))
+                        goT !t
+                          | t >= blockSize = pure ()
+                          | otherwise = do
+                              let !w = t `quot` cudaWarpSize
+                                  !lane = t `rem` cudaWarpSize
+                                  !wSize = min cudaWarpSize (blockSize - w * cudaWarpSize)
+                                  !info =
+                                    CUDAThreadInfo
+                                      { _cudaThreadInfoBlockIdxX = bx,
+                                        _cudaThreadInfoBlockIdxY = by,
+                                        _cudaThreadInfoBlockIdxZ = bz,
+                                        _cudaThreadInfoBlockDimX = bDimX,
+                                        _cudaThreadInfoBlockDimY = bDimY,
+                                        _cudaThreadInfoBlockDimZ = bDimZ,
+                                        _cudaThreadInfoThreadIdxX = Identity (fromIntegral (t `rem` blockDimX)),
+                                        _cudaThreadInfoThreadIdxY = Identity (fromIntegral ((t `quot` blockDimX) `rem` blockDimY)),
+                                        _cudaThreadInfoThreadIdxZ = Identity (fromIntegral (t `quot` bDimXY)),
+                                        _cudaThreadInfoGridDimX = gDimX,
+                                        _cudaThreadInfoGridDimY = gDimY,
+                                        _cudaThreadInfoGridDimZ = gDimZ
+                                      }
+                                  !thread =
+                                    Thread
+                                      { _threadWarpBarrier = dummyBarrier,
+                                        _threadBlockBarrier = dummyBarrier,
+                                        _threadActive = True,
+                                        _threadInfo = info,
+                                        _threadFeatures = fs,
+                                        _threadSharedMem = blockSharedMem,
+                                        _threadSharedCounter = sharedCtr,
+                                        _threadWarpBuf = nullPtr,
+                                        _threadLaneId = lane,
+                                        _threadWarpSize = wSize,
+                                        _threadAtomicLock = atomicLock
+                                      }
+                              runReaderT bodyM thread
+                              goT (t + 1)
+                    goT 0
+                    goB (b + 1)
+          goB 0
+      )
+      cleanup
+
+launchCUDAIOMSyncFreeSetup :: CUlaunchConfig -> CUDAIOM (CUDAIOM ()) -> IO ()
+launchCUDAIOMSyncFreeSetup conf m = do
+  fs <- observeDefaultCUDAFeatures
+  launchCUDAIOMSyncFreeSetupWithFeatures fs conf m
+
+-- | Fast direct CPU-CUDA simulator launcher for strictly sync-free kernels
+-- (no 'syncBlock', 'syncWarp', shared memory, or warp shuffles). Executes
+-- every @(block, thread)@ sequentially on the calling thread with zero
+-- 'forkIO' threads, zero barrier 'MVar's, and O(1) memory.
+launchCUDAIOMSyncFreeWithFeatures :: CUDAFeatures -> CUlaunchConfig -> CUDAIOM () -> IO ()
+launchCUDAIOMSyncFreeWithFeatures fs conf act =
+  launchCUDAIOMSyncFreeSetupWithFeatures fs conf (pure act)
+
+launchCUDAIOMSyncFree :: CUlaunchConfig -> CUDAIOM () -> IO ()
+launchCUDAIOMSyncFree conf m = do
+  fs <- observeDefaultCUDAFeatures
+  launchCUDAIOMSyncFreeWithFeatures fs conf m
 
 launchCUDADejaFuMWithFeatures ::
   CUDAFeatures ->

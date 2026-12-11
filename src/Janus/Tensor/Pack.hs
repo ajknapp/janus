@@ -51,7 +51,11 @@ module Janus.Tensor.Pack
 
     -- * Single-Compile Iterative Step Driver (`compileTensorPtrs`)
     iterateStepPtrs,
+    iterateStepPtrsSIMD,
+    iterateStepIO,
+    iterateStepCUDAIO,
     iterateStepCacheKey,
+    iterateStepCacheKeySIMD,
   )
 where
 
@@ -63,24 +67,34 @@ import qualified Data.Kind as K
 import Data.List (intercalate)
 import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
+import qualified Data.Set as Set
+import qualified Data.Text as Text
 import Data.Typeable (typeRep)
 import Data.Word (Word8)
-import Foreign.Ptr (Ptr)
+import qualified Foreign.Marshal.Alloc as FMA
+import qualified Foreign.Marshal.Array as FMAr
+import Foreign.Ptr (Ptr, castPtr)
+import qualified Foreign.Storable as FS
+import Janus.Command.Cond (whenM_)
 import Janus.Command.Memory
   ( CmdDynamicAligned (..),
     CmdMem (..),
+    CmdRefPtr (..),
     CmdStackArray (..),
     CmdStorable (..),
     ExpPtr (..),
     ExpSized (..),
+    allocaAligned,
   )
 import Janus.Command.Parallel (CmdParWorker)
+import Janus.Command.Parallel.SIMD (CmdParSIMDWorker)
 import Janus.Command.Range (CmdRange (..))
 import Janus.Command.Ref (CmdRef (..))
 import Janus.Constraints (withJanusType)
 import Janus.Expression.Cast (ExpPtrCast (..))
+import Janus.Expression.Ord (ExpOrd (..))
 import Janus.Tensor.Algebra (TensorScalar (..))
-import Janus.Tensor.Compile (buildTensorFn, prepareTensorPtrsWithScratch)
+import Janus.Tensor.Compile (buildTensorFn)
 import Janus.Tensor.DSL
   ( IxExpr (IxConst, IxInL, IxInR, IxOrd, IxPair, IxUnit),
     forIx,
@@ -94,7 +108,28 @@ import Janus.Tensor.DSL
   )
 import Janus.Tensor.IR (Digest (..), Expr, Tab, rawNodeDigest)
 import Janus.Tensor.Index (DimEnv, IxFin, IxKind (..), IxSet (..), sixEvalSize)
-import Janus.Tensor.Lower.CPU (CompileConfig, compileConfigCacheKey)
+import Janus.Tensor.Lower.CPU
+  ( CompileConfig (..),
+    PreparedNode,
+    bindInputView,
+    compileConfigCacheKey,
+    emptyInputs,
+    lowerPreparedNodeCPU,
+    lowerPreparedNodeCPUIO,
+    lowerPreparedNodeCPUSIMD,
+    prepareNodeCPU,
+    preparedScratchBytes,
+    splitPreparedNodeInvariant,
+  )
+import Janus.Tensor.Compile.Schedule (ScratchPolicy (ScratchCallerBuf))
+import Janus.Tensor.Types (mkTensorView)
+import Janus.Tensor.Lower.CUDA
+  ( CUDACompileConfig,
+    evalPreparedCUDAIO,
+    prepareNodeCUDA,
+    preparedCUDAScratchBytes,
+    splitPreparedCUDAInvariant,
+  )
 import Janus.Tensor.ST
   ( MTab,
     TRef,
@@ -502,11 +537,24 @@ scanTabIx initSt step =
 -- Ideal for steps that invoke automatic differentiation ('valueAndGrad',
 -- 'grad'), contractions, or parallel reductions that cannot be nested inside
 -- 'TensorST'.
-iterateStepPtrs ::
+iterateStepVariantInputs :: Set.Set Text.Text
+iterateStepVariantInputs = Set.fromList ["__arg_0", "__arg_2"]
+
+iterateStepPtrsWith ::
   forall ctx st diag a m e.
   (IxSet ctx, IxSet st, IxSet diag, TensorScalar a, CmdParWorker m e) =>
   CompileConfig ->
   DimEnv ->
+  ( CompileConfig ->
+    DimEnv ->
+    PreparedNode (IxSum st diag) a ->
+    e (Ptr Word8) ->
+    e (Ptr Int64) ->
+    e (Ptr a) ->
+    e (Ptr a) ->
+    e (Ptr a) ->
+    m ()
+  ) ->
   (Expr Int64 -> Tab ctx (Expr a) -> Tab st (Expr a) -> Tab (IxSum st diag) (Expr a)) ->
   e Int64 ->
   e (Ptr a) ->
@@ -514,17 +562,23 @@ iterateStepPtrs ::
   e (Ptr a) ->
   e (Ptr a) ->
   m ()
-iterateStepPtrs cfg dEnv stepFn nSteps ctxPtr initPtr finalPtr diagsPtr =
+iterateStepPtrsWith cfg dEnv runPrepared stepFn nSteps ctxPtr initPtr finalPtr diagsPtr =
   withJanusType @a @e $
     withJanusType @Int64 @e $ do
-      let stSize = sixEvalSize dEnv (six @st)
+      let cfg' = cfg {ccScratchPolicy = ScratchCallerBuf}
+          !rawNode = buildTensorFn stepFn
+          !prep0 = prepareNodeCPU cfg' dEnv rawNode
+          !(mPrePrep, loopPrep) = case splitPreparedNodeInvariant iterateStepVariantInputs prep0 of
+            Just (preP, lpP) -> (Just preP, lpP)
+            Nothing -> (Nothing, prep0)
+          !scratchBytes = preparedScratchBytes loopPrep
+          stSize = sixEvalSize dEnv (six @st)
           diagSize = sixEvalSize dEnv (six @diag)
           stE = fromIntegral (fromIntegral stSize :: Int64) :: e Int64
           diagE = fromIntegral (fromIntegral diagSize :: Int64) :: e Int64
           elemBytes = sizeOf (Proxy @a)
           bufBytes = fromIntegral (max 1 (stSize + diagSize)) * elemBytes
           simdAlign = 64 :: e Int64
-          !(scratchBytes, mkCompiledStep) = prepareTensorPtrsWithScratch cfg dEnv stepFn
           withStepScratch :: (e (Ptr Word8) -> m ()) -> m ()
           withStepScratch k
             | scratchBytes <= 0 = k nullPtr
@@ -541,11 +595,17 @@ iterateStepPtrs cfg dEnv stepFn nSteps ctxPtr initPtr finalPtr diagsPtr =
       curRef <- newRef bufAPtr
       nxtRef <- newRef bufBPtr
       withStepScratch $ \scratchPtr -> do
-        let compiledStep = mkCompiledStep scratchPtr
+        case mPrePrep of
+          Just prePrep ->
+            whenM_ (nSteps `gt` 0) $
+              runPrepared cfg' dEnv prePrep scratchPtr nullPtr ctxPtr bufAPtr bufBPtr
+          Nothing -> pure ()
         rangeM 0 nSteps $ \t -> do
           curPtr <- readRef curRef
           nxtPtr <- readRef nxtRef
-          compiledStep t ctxPtr curPtr nxtPtr
+          tRef <- newRef t
+          withRefPtr tRef $ \tPtr ->
+            runPrepared cfg' dEnv loopPrep scratchPtr tPtr ctxPtr curPtr nxtPtr
           let rowBase = t * diagE
           rangeM 0 diagE $ \k -> peekElemOff nxtPtr (stE + k) >>= \v -> pokeElemOff diagsPtr v (rowBase + k)
           -- O(1) pointer ping-pong swap (eliminates O(stSize) state copy per iteration!)
@@ -555,6 +615,207 @@ iterateStepPtrs cfg dEnv stepFn nSteps ctxPtr initPtr finalPtr diagsPtr =
       rangeM 0 stE $ \k -> peekElemOff finPtr k >>= \v -> pokeElemOff finalPtr v k
       free bufAVoid
       free bufBVoid
+
+iterateStepPtrs ::
+  forall ctx st diag a m e.
+  (IxSet ctx, IxSet st, IxSet diag, TensorScalar a, CmdParWorker m e) =>
+  CompileConfig ->
+  DimEnv ->
+  (Expr Int64 -> Tab ctx (Expr a) -> Tab st (Expr a) -> Tab (IxSum st diag) (Expr a)) ->
+  e Int64 ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  m ()
+iterateStepPtrs cfg dEnv stepFn =
+  iterateStepPtrsWith @ctx @st @diag @a cfg dEnv runStep stepFn
+  where
+    runStep c de prep scratchPtr tPtr ctxPtr curPtr nxtPtr =
+      let inMap =
+            bindInputView "__arg_2" (mkTensorView (six @st) curPtr)
+              $ bindInputView "__arg_1" (mkTensorView (six @ctx) ctxPtr)
+              $ bindInputView "__arg_0" (mkTensorView (six @IxUnit) tPtr) emptyInputs
+       in lowerPreparedNodeCPU c Nothing de inMap (Just scratchPtr) prep (mkTensorView (six @(IxSum st diag)) nxtPtr)
+
+-- | SIMD-accelerated variant of 'iterateStepPtrs' targeting 'CmdParSIMDWorker'
+-- backends ('LinuxX86_64CMCSE', 'IO', 'ParallelDejaFuM'), unlocking AVX2\/AVX-512
+-- SIMD vectorization and BLIS register microkernels inside iterative steps.
+iterateStepPtrsSIMD ::
+  forall ctx st diag a m e.
+  (IxSet ctx, IxSet st, IxSet diag, TensorScalar a, CmdParSIMDWorker m e) =>
+  CompileConfig ->
+  DimEnv ->
+  (Expr Int64 -> Tab ctx (Expr a) -> Tab st (Expr a) -> Tab (IxSum st diag) (Expr a)) ->
+  e Int64 ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  m ()
+iterateStepPtrsSIMD cfg dEnv stepFn =
+  iterateStepPtrsWith @ctx @st @diag @a cfg dEnv runStep stepFn
+  where
+    runStep c de prep scratchPtr tPtr ctxPtr curPtr nxtPtr =
+      let inMap =
+            bindInputView "__arg_2" (mkTensorView (six @st) curPtr)
+              $ bindInputView "__arg_1" (mkTensorView (six @ctx) ctxPtr)
+              $ bindInputView "__arg_0" (mkTensorView (six @IxUnit) tPtr) emptyInputs
+       in lowerPreparedNodeCPUSIMD c Nothing de inMap (Just scratchPtr) prep (mkTensorView (six @(IxSum st diag)) nxtPtr)
+
+-- | Prepare a purely functional iterative step ONCE via 'prepareNodeCPU' and
+-- execute @nSteps@ iterations on concrete 'IO' via 'lowerPreparedNodeCPUIO'
+-- (unlocking the zero-allocation unboxed fast-path evaluator, outer LICM, and
+-- O(1) ping-pong state buffers).
+iterateStepIO ::
+  forall ctx st diag a.
+  (IxSet ctx, IxSet st, IxSet diag, TensorScalar a) =>
+  CompileConfig ->
+  DimEnv ->
+  (Expr Int64 -> Tab ctx (Expr a) -> Tab st (Expr a) -> Tab (IxSum st diag) (Expr a)) ->
+  Int64 ->
+  Ptr a ->
+  Ptr a ->
+  Ptr a ->
+  Ptr a ->
+  IO ()
+iterateStepIO cfg dEnv stepFn nSteps ctxPtr initPtr finalPtr diagsPtr = do
+  let !stSize = sixEvalSize dEnv (six @st)
+      !diagSize = sixEvalSize dEnv (six @diag)
+      !bufElems = max 1 (stSize + diagSize)
+      !rawNode = buildTensorFn stepFn
+      !prep0 = prepareNodeCPU cfg dEnv rawNode
+      !(mPrePrep, loopPrep) = case splitPreparedNodeInvariant iterateStepVariantInputs prep0 of
+        Just (preP, lpP) -> (Just preP, lpP)
+        Nothing -> (Nothing, prep0)
+      !nScratch = max 8 (preparedScratchBytes loopPrep)
+      !cfgCaller = cfg {ccScratchPolicy = ScratchCallerBuf}
+      copyArr :: Ptr a -> Int -> Ptr a -> Int -> Int -> IO ()
+      copyArr src srcOff dst dstOff !cnt = go 0
+        where
+          go !k
+            | k >= cnt = pure ()
+            | otherwise = do
+                v <- FS.peekElemOff src (srcOff + k)
+                FS.pokeElemOff dst (dstOff + k) v
+                go (k + 1)
+  allocaAligned @Word8 nScratch $ \scratchP ->
+    allocaAligned @a bufElems $ \bufA ->
+      allocaAligned @a bufElems $ \bufB ->
+        FMA.alloca @Int64 $ \tBox -> do
+          copyArr initPtr 0 bufA 0 stSize
+          let baseIn =
+                bindInputView "__arg_1" (mkTensorView (six @ctx) (Identity ctxPtr))
+                  $ bindInputView "__arg_0" (mkTensorView (six @IxUnit) (Identity tBox)) emptyInputs
+          case mPrePrep of
+            Just prePrep | nSteps > 0 -> do
+              FS.poke tBox 0
+              let preIn = bindInputView "__arg_2" (mkTensorView (six @st) (Identity bufA)) baseIn
+                  preOut = mkTensorView (six @(IxSum st diag)) (Identity bufB)
+              lowerPreparedNodeCPUIO cfgCaller Nothing dEnv preIn (Just (Identity scratchP)) prePrep preOut
+            _ -> pure ()
+          let loop !t !curPtr !nxtPtr
+                | t >= nSteps = copyArr curPtr 0 finalPtr 0 stSize
+                | otherwise = do
+                    FS.poke tBox t
+                    let inMap = bindInputView "__arg_2" (mkTensorView (six @st) (Identity curPtr)) baseIn
+                        outView = mkTensorView (six @(IxSum st diag)) (Identity nxtPtr)
+                    lowerPreparedNodeCPUIO cfgCaller Nothing dEnv inMap (Just (Identity scratchP)) loopPrep outView
+                    let !rowBase = fromIntegral t * diagSize
+                    copyArr nxtPtr stSize diagsPtr rowBase diagSize
+                    loop (t + 1) nxtPtr curPtr
+          loop 0 bufA bufB
+
+-- | Prepare a purely functional iterative step
+-- @stepFn :: Expr Int64 -> Tab ctx (Expr a) -> Tab st (Expr a) -> Tab ('IxSum st diag) (Expr a)@
+-- ONCE via 'prepareNodeCUDA' (hoisting IR building, fusion, Classic\/ILP
+-- scheduling, and loop-invariant pre-stages outside the loop) and run @nSteps@
+-- iterations on the CPU CUDA simulator ('CUDAIOM') with preallocated scratchpad
+-- and O(1) ping-pong state buffers.
+iterateStepCUDAIO ::
+  forall ctx st diag a.
+  (IxSet ctx, IxSet st, IxSet diag, TensorScalar a) =>
+  CUDACompileConfig ->
+  DimEnv ->
+  (Expr Int64 -> Tab ctx (Expr a) -> Tab st (Expr a) -> Tab (IxSum st diag) (Expr a)) ->
+  Int64 ->
+  Ptr a ->
+  Ptr a ->
+  Ptr a ->
+  Ptr a ->
+  IO ()
+iterateStepCUDAIO cfg dEnv stepFn nSteps ctxPtr initPtr finalPtr diagsPtr = do
+  let !ctxSize = sixEvalSize dEnv (six @ctx)
+      !stSize = sixEvalSize dEnv (six @st)
+      !diagSize = sixEvalSize dEnv (six @diag)
+      !bufElems = max 1 (stSize + diagSize)
+      !rawNode = buildTensorFn stepFn
+      !prep0 = prepareNodeCUDA cfg dEnv rawNode
+      !(mPrePrep, loopPrep) = case splitPreparedCUDAInvariant iterateStepVariantInputs prep0 of
+        Just (preP, lpP) -> (Just preP, lpP)
+        Nothing -> (Nothing, prep0)
+      !nScratch = max 8 (preparedCUDAScratchBytes loopPrep)
+      !inNames = ["__arg_0", "__arg_1", "__arg_2"]
+      copyArr :: Ptr a -> Int -> Ptr a -> Int -> Int -> IO ()
+      copyArr src srcOff dst dstOff !cnt = go 0
+        where
+          go !k
+            | k >= cnt = pure ()
+            | otherwise = do
+                v <- FS.peekElemOff src (srcOff + k)
+                FS.pokeElemOff dst (dstOff + k) v
+                go (k + 1)
+  allocaAligned @Word8 nScratch $ \scratchP ->
+    allocaAligned @a (max 1 ctxSize) $ \ctxAligned ->
+      allocaAligned @a bufElems $ \bufA ->
+        allocaAligned @a bufElems $ \bufB ->
+          allocaAligned @Int64 1 $ \tBox ->
+            FMAr.allocaArray 3 $ \inArr ->
+              FMAr.allocaArray 1 $ \outArr -> do
+                copyArr ctxPtr 0 ctxAligned 0 ctxSize
+                copyArr initPtr 0 bufA 0 stSize
+                FS.pokeElemOff inArr 0 (castPtr tBox :: Ptr Word8)
+                FS.pokeElemOff inArr 1 (castPtr ctxAligned :: Ptr Word8)
+                case mPrePrep of
+                  Just prePrep | nSteps > 0 -> do
+                    FS.poke tBox 0
+                    FS.pokeElemOff inArr 2 (castPtr bufA :: Ptr Word8)
+                    FS.pokeElemOff outArr 0 (castPtr bufB :: Ptr Word8)
+                    evalPreparedCUDAIO prePrep cfg dEnv inNames inArr scratchP outArr
+                  _ -> pure ()
+                let loop !t !curPtr !nxtPtr
+                      | t >= nSteps = copyArr curPtr 0 finalPtr 0 stSize
+                      | otherwise = do
+                          FS.poke tBox t
+                          FS.pokeElemOff inArr 2 (castPtr curPtr :: Ptr Word8)
+                          FS.pokeElemOff outArr 0 (castPtr nxtPtr :: Ptr Word8)
+                          evalPreparedCUDAIO loopPrep cfg dEnv inNames inArr scratchP outArr
+                          let !rowBase = fromIntegral t * diagSize
+                          copyArr nxtPtr stSize diagsPtr rowBase diagSize
+                          loop (t + 1) nxtPtr curPtr
+                loop 0 bufA bufB
+
+iterateStepCacheKeyTagged ::
+  forall ctx st diag a.
+  (IxSet ctx, IxSet st, IxSet diag, TensorScalar a) =>
+  String ->
+  CompileConfig ->
+  DimEnv ->
+  (Expr Int64 -> Tab ctx (Expr a) -> Tab st (Expr a) -> Tab (IxSum st diag) (Expr a)) ->
+  String
+iterateStepCacheKeyTagged tag cfg dEnv stepFn =
+  let raw = buildTensorFn stepFn
+   in intercalate
+        "|"
+        [ tag,
+          BS8.unpack (B16.encode (getDigest (rawNodeDigest raw))),
+          show (six @ctx),
+          show (six @st),
+          show (six @diag),
+          show (typeRep (Proxy @a)),
+          show (Map.toAscList dEnv),
+          compileConfigCacheKey cfg
+        ]
 
 -- | Deterministic pre-optimization semantic cache key for 'iterateStepPtrs',
 -- enabling 'Janus.Backend.C.withJanusCCachedByKey' callers to skip redundant
@@ -567,16 +828,16 @@ iterateStepCacheKey ::
   DimEnv ->
   (Expr Int64 -> Tab ctx (Expr a) -> Tab st (Expr a) -> Tab (IxSum st diag) (Expr a)) ->
   String
-iterateStepCacheKey cfg dEnv stepFn =
-  let raw = buildTensorFn stepFn
-   in intercalate
-        "|"
-        [ "iterateStepPtrs-v1",
-          BS8.unpack (B16.encode (getDigest (rawNodeDigest raw))),
-          show (six @ctx),
-          show (six @st),
-          show (six @diag),
-          show (typeRep (Proxy @a)),
-          show (Map.toAscList dEnv),
-          compileConfigCacheKey cfg
-        ]
+iterateStepCacheKey = iterateStepCacheKeyTagged @ctx @st @diag @a "iterateStepPtrs-v3"
+
+-- | Semantic cache key for 'iterateStepPtrsSIMD' (distinct from
+-- 'iterateStepCacheKey' so SIMD '@LinuxX86_64' artifacts never collide with
+-- '@PortableC' artifacts).
+iterateStepCacheKeySIMD ::
+  forall ctx st diag a.
+  (IxSet ctx, IxSet st, IxSet diag, TensorScalar a) =>
+  CompileConfig ->
+  DimEnv ->
+  (Expr Int64 -> Tab ctx (Expr a) -> Tab st (Expr a) -> Tab (IxSum st diag) (Expr a)) ->
+  String
+iterateStepCacheKeySIMD = iterateStepCacheKeyTagged @ctx @st @diag @a "iterateStepPtrsSIMD-v3"

@@ -155,13 +155,17 @@ generateGraph seed cfg =
             let (u1, cur1) = nextDouble cur
                 (u2, cur2) = nextDouble cur1
                 (u3, cur3) = nextDouble cur2
-             in go (k - 1) cur3 ((u1, u2, u3) : acc)
-      (triples, _) = sample3Pairs (n * n) g0
+             in go (k - 1) cur3 (u1 : u2 : u3 : acc)
+      (triplesFlat, _) = sample3Pairs (n * n) g0
+      triplesVec = VS.fromList triplesFlat
       -- Partition vertices into two components with one-way bridges so the
       -- reachability matrix is non-trivial (not all-True).
       half = max 1 (n `div` 2)
       entries =
-        [ let (uProb, uW, uCap) = triples !! (i * n + j)
+        [ let base = 3 * (i * n + j)
+              uProb = triplesVec VS.! base
+              uW = triplesVec VS.! (base + 1)
+              uCap = triplesVec VS.! (base + 2)
               sameCluster = (i < half && j < half) || (i >= half && j >= half)
               isForwardBridge = i == half - 1 && j == half
               hasEdge =
@@ -256,34 +260,32 @@ walkCountThreeHop adj = contract3 @StandardSR adj adj adj
 shortestThreeHop :: DynMat (Expr Double) -> DynMat (Expr Double)
 shortestThreeHop w = contract3 @TropicalMinSR w w w
 
--- | Reference Floyd-Warshall APSP oracle in plain Haskell.
+-- | Reference Floyd-Warshall APSP oracle in O(V^3) using unboxed 'VS.Vector'.
 floydWarshallOracle :: Int -> VS.Vector Double -> VS.Vector Double
-floydWarshallOracle n w0 = go 0 (VS.toList w0)
+floydWarshallOracle n = go 0
   where
     go k dist
-      | k >= n = VS.fromList dist
+      | k >= n = dist
       | otherwise =
-          let at i j = dist !! (i * n + j)
+          let at i j = dist VS.! (i * n + j)
               next =
-                [ min (at i j) (at i k + at k j)
-                  | i <- [0 .. n - 1],
-                    j <- [0 .. n - 1]
-                ]
+                VS.generate (n * n) $ \idx ->
+                  let (i, j) = idx `quotRem` n
+                   in min (at i j) (at i k + at k j)
            in go (k + 1) next
 
--- | Reference All-Pairs Widest Path oracle in plain Haskell.
+-- | Reference All-Pairs Widest Path oracle in O(V^3) using unboxed 'VS.Vector'.
 widestPathOracle :: Int -> VS.Vector Double -> VS.Vector Double
-widestPathOracle n c0 = go 0 (VS.toList c0)
+widestPathOracle n = go 0
   where
     go k cap
-      | k >= n = VS.fromList cap
+      | k >= n = cap
       | otherwise =
-          let at i j = cap !! (i * n + j)
+          let at i j = cap VS.! (i * n + j)
               next =
-                [ max (at i j) (min (at i k) (at k j))
-                  | i <- [0 .. n - 1],
-                    j <- [0 .. n - 1]
-                ]
+                VS.generate (n * n) $ \idx ->
+                  let (i, j) = idx `quotRem` n
+                   in max (at i j) (min (at i k) (at k j))
            in go (k + 1) next
 
 validateConfig :: GraphPathsConfig -> IO ()

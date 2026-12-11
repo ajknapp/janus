@@ -153,15 +153,38 @@ binomialSampleStats nSamplesF samples =
       empVar = maxE 0.0 ((sqSum - nSamplesF * mean * mean) / denom)
    in tabFromList [mean, empVar]
 
--- | Combined @[K, 2]@ table of @(histogram_counts, theoretical_pmf)@.
+-- | Combined @[K, 2]@ table of @(histogram_counts, theoretical_pmf)@,
+-- fusing accept-reject sampling directly into 'parForAccum' without
+-- materializing an intermediate @N@-element sample buffer.
 rejectionSamplerHistAndPMF ::
   Expr Word64 ->
   Expr Double ->
   Expr Double ->
   TensorTab '[Dyn "K", Sta 2] (Expr Double)
 rejectionSamplerHistAndPMF seed nF p =
-  let counts = binomialHistogram (binomialSamples seed nF p)
-      pmf = binomialPMFTab nF p
+  let pmf = binomialPMFTab nF p
+      maxPTab = forIx (\_ -> maxIx @(IxDyn "K") (pmf !)) :: ScalarTab (Expr Double)
+      maxP = maxPTab ! IxUnit
+      nPlus1 = shapeSize @(IxDyn "K")
+      counts =
+        runAccumAdd $ \acc ->
+          parForAccum @(IxDyn "N") $ \i -> do
+            let sampleKey = randSplitKey seed (castT (ixOrd i))
+                kPropKey = randSplitKey sampleKey (lit 0)
+                uAccKey = randSplitKey sampleKey (lit 1)
+                step (res, iter, accepted) =
+                  let ctr = castT iter :: Expr Word64
+                      kCand = randIndex kPropKey ctr nPlus1
+                      u = randUniform01 uAccKey ctr
+                      hit = (u * maxP) .< (pmf ! IxOrd kCand)
+                   in (select hit kCand res, iter + 1, select hit trueT accepted)
+                drawn =
+                  whileScalar @Int64
+                    (0 :: Expr Int64, 0 :: Expr Int64, falseT)
+                    (\(_, iter, accepted) -> bnot accepted .&& iter .< 10000)
+                    step
+                    (\(res, _, _) -> res)
+            accumWrite acc (IxOrd drawn) (Sum 1.0)
    in forIx $ \(IxPair k (IxOrd c)) ->
         select (c .== 0) (counts ! k) (pmf ! k)
 

@@ -1334,6 +1334,24 @@ instance JanusCTyped (Complex Double) where
 
 class JanusLitC a where
   jlitc :: a -> JanusCM Exp
+  jabsC :: Proxy a -> Exp -> JanusCM Exp
+
+cAbsIntExp :: Exp -> JanusCM Exp
+cAbsIntExp x = do
+  addHeader "stdlib.h"
+  let intTy = Type (DeclSpec [] [] (Tint Nothing noLoc) noLoc) (DeclRoot noLoc) noLoc
+  pure $ FnCall (Var (Id "abs" noLoc) noLoc) [Cast intTy x noLoc] noLoc
+
+cAbsLLongExp :: Exp -> JanusCM Exp
+cAbsLLongExp x = do
+  addHeader "stdlib.h"
+  let llTy = Type (DeclSpec [] [] (Tlong_long Nothing noLoc) noLoc) (DeclRoot noLoc) noLoc
+  pure $ FnCall (Var (Id "llabs" noLoc) noLoc) [Cast llTy x noLoc] noLoc
+
+cFabsExp :: String -> Exp -> JanusCM Exp
+cFabsExp fn x = do
+  addHeader "math.h"
+  pure $ FnCall (Var (Id fn noLoc) noLoc) [x] noLoc
 
 signedIntConst :: (Show a, Integral a) => a -> Exp
 signedIntConst a
@@ -1372,78 +1390,103 @@ unsignedIntConst64 a =
 -- TODO make this figure out if C platform has signed char or not
 instance JanusLitC CChar where
   jlitc = pure . signedIntConst
+  jabsC _ = cAbsIntExp
 
 instance JanusLitC CSChar where
   jlitc = pure . signedIntConst
+  jabsC _ = cAbsIntExp
 
 instance JanusLitC CShort where
   jlitc = pure . signedIntConst
+  jabsC _ = cAbsIntExp
 
 instance JanusLitC CInt where
   jlitc = pure . signedIntConst
+  jabsC _ = cAbsIntExp
 
 instance JanusLitC CLong where
   jlitc = pure . signedIntConst64
+  jabsC _ = cAbsLLongExp
 
 instance JanusLitC CLLong where
   jlitc = pure . signedIntConst64
+  jabsC _ = cAbsLLongExp
 
 instance JanusLitC CSize where
   jlitc = pure . unsignedIntConst64
+  jabsC _ = pure
 
 instance JanusLitC Int8 where
   jlitc = pure . signedIntConst
+  jabsC _ = cAbsIntExp
 
 instance JanusLitC Int16 where
   jlitc = pure . signedIntConst
+  jabsC _ = cAbsIntExp
 
 instance JanusLitC Int32 where
   jlitc = pure . signedIntConst
+  jabsC _ = cAbsIntExp
 
 instance JanusLitC Int64 where
   jlitc = pure . signedIntConst64
+  jabsC _ = cAbsLLongExp
 
 instance JanusLitC CUChar where
   jlitc = pure . unsignedIntConst
+  jabsC _ = pure
 
 instance JanusLitC CUShort where
   jlitc = pure . unsignedIntConst
+  jabsC _ = pure
 
 instance JanusLitC CUInt where
   jlitc = pure . unsignedIntConst32
+  jabsC _ = pure
 
 instance JanusLitC CULong where
   jlitc = pure . unsignedIntConst64
+  jabsC _ = pure
 
 instance JanusLitC CULLong where
   jlitc = pure . unsignedIntConst64
+  jabsC _ = pure
 
 instance JanusLitC Word8 where
   jlitc = pure . unsignedIntConst
+  jabsC _ = pure
 
 instance JanusLitC Word16 where
   jlitc = pure . unsignedIntConst
+  jabsC _ = pure
 
 instance JanusLitC Word32 where
   jlitc = pure . unsignedIntConst32
+  jabsC _ = pure
 
 instance JanusLitC Word64 where
   jlitc = pure . unsignedIntConst64
+  jabsC _ = pure
 
 instance JanusLitC CBool where
   jlitc = pure . unsignedIntConst
+  jabsC _ = pure
 
 instance JanusLitC Float where
   jlitc a = pure $ C.Const (FloatConst (show a) a noLoc) noLoc
+  jabsC _ = cFabsExp "fabsf"
 
 instance JanusLitC CFloat where
   jlitc (CFloat a) = jlitc a
+  jabsC _ = cFabsExp "fabsf"
 
 instance JanusLitC Double where
   jlitc a = pure $ C.Const (DoubleConst (show a) a noLoc) noLoc
+  jabsC _ = cFabsExp "fabs"
 
 instance JanusLitC CDouble where
   jlitc (CDouble a) = jlitc a
+  jabsC _ = cFabsExp "fabs"
 
 instance JanusLitC (Complex Float) where
   jlitc a = do
@@ -1454,6 +1497,18 @@ instance JanusLitC (Complex Float) where
       JC -> do
         addHeader "complex.h"
         pure $ FnCall (Var (Id "CMPLXF" noLoc) noLoc) [r, i] noLoc
+  jabsC _ x =
+    asks _jcfiBackend >>= \case
+      JCUDA -> do
+        addHeader "math.h"
+        z <- jlitc (0.0 :: Float)
+        let mag = FnCall (Var (Id "hypotf" noLoc) noLoc) [Member x (Id "x" noLoc) noLoc, Member x (Id "y" noLoc) noLoc] noLoc
+        pure $ FnCall (Var (Id "make_float2" noLoc) noLoc) [mag, z] noLoc
+      JC -> do
+        addHeader "complex.h"
+        z <- jlitc (0.0 :: Float)
+        let mag = FnCall (Var (Id "cabsf" noLoc) noLoc) [x] noLoc
+        pure $ FnCall (Var (Id "CMPLXF" noLoc) noLoc) [mag, z] noLoc
 
 instance JanusLitC (Complex Double) where
   jlitc a = do
@@ -1464,6 +1519,18 @@ instance JanusLitC (Complex Double) where
       JC -> do
         addHeader "complex.h"
         pure $ FnCall (Var (Id "CMPLX" noLoc) noLoc) [r, i] noLoc
+  jabsC _ x =
+    asks _jcfiBackend >>= \case
+      JCUDA -> do
+        addHeader "math.h"
+        z <- jlitc (0.0 :: Double)
+        let mag = FnCall (Var (Id "hypot" noLoc) noLoc) [Member x (Id "x" noLoc) noLoc, Member x (Id "y" noLoc) noLoc] noLoc
+        pure $ FnCall (Var (Id "make_double2" noLoc) noLoc) [mag, z] noLoc
+      JC -> do
+        addHeader "complex.h"
+        z <- jlitc (0.0 :: Double)
+        let mag = FnCall (Var (Id "cabs" noLoc) noLoc) [x] noLoc
+        pure $ FnCall (Var (Id "CMPLX" noLoc) noLoc) [mag, z] noLoc
 
 --------------------------------------------------------------------------------
 -- Portable C Operators, Math, & Semilattice Instances on JanusCT t
@@ -1479,7 +1546,19 @@ janusCBinOp ::
 janusCBinOp binop (JanusCT a) (JanusCT b) = JanusCT $ do
   RVal a' <- a
   RVal b' <- b
-  pure $ RVal $ BinOp binop a' b' noLoc
+  let wrapParens e = case e of
+        BinOp innerOp _ _ _
+          | innerOp `elem` [Add, Sub, Lsh, Rsh] ->
+              EscExp ("(" <> pretty 100000 (ppr e) <> ")") noLoc
+        _ -> e
+      (lhs, rhs) = case binop of
+        Lsh -> (wrapParens a', wrapParens b')
+        Rsh -> (wrapParens a', wrapParens b')
+        And -> (wrapParens a', wrapParens b')
+        Or -> (wrapParens a', wrapParens b')
+        Xor -> (wrapParens a', wrapParens b')
+        _ -> (a', b')
+  pure $ RVal $ BinOp binop lhs rhs noLoc
 
 janusCBoolBinOp ::
   forall t a. BinOp -> JanusCT t a -> JanusCT t a -> JanusCT t Bool
@@ -1493,7 +1572,9 @@ instance (Num a, JanusLitC a) => Num (JanusCT t a) where
   a - b = janusCBinOp Sub a b
   a * b = janusCBinOp Mul a b
   negate = janusCUnOp Negate
-  abs x = x * signum x
+  abs (JanusCT a) = JanusCT $ do
+    RVal a' <- a
+    RVal <$> jabsC (Proxy @a) a'
   signum (JanusCT a) = JanusCT $ do
     RVal a' <- a
     zero <- jlitc @a 0

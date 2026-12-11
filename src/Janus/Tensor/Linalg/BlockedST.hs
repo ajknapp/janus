@@ -47,9 +47,10 @@ module Janus.Tensor.Linalg.BlockedST
   )
 where
 
+import Control.Monad (when)
 import Data.Complex (Complex)
 import Data.Int (Int64)
-import Data.Maybe (fromMaybe)
+import Data.Maybe (fromMaybe, isNothing)
 import Data.Proxy (Proxy (..))
 import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (eqT)
@@ -320,7 +321,15 @@ trsmBlockedST ::
   Tab (IxProd k k) (Expr a) ->
   Tab (IxProd m n) (Expr a) ->
   Tab (IxProd m n) (Expr a)
-trsmBlockedST side uplo trans diag aTab bTab =
+trsmBlockedST side uplo trans diag aTab bTab
+  | sixStaticSize (six @k) == Just 1 =
+      case diag of
+        UnitDiag -> bTab
+        NonUnitDiag ->
+          let d = readTabOp trans aTab 0 0
+           in forIx @(IxProd m n) $ \ij ->
+                select (l1NormE d .> 0) (bTab ! ij / d) 0
+  | otherwise =
   runTensorST $ do
     xMut <- newMTab bTab
     let mE = shapeSize @m
@@ -464,7 +473,12 @@ choleskyBlockedST ::
   TriUplo ->
   Tab (IxProd n n) (Expr a) ->
   Tab (IxProd n n) (Expr a)
-choleskyBlockedST uplo aTab =
+choleskyBlockedST uplo aTab
+  | sixStaticSize (six @n) == Just 1 =
+      let diff = realE (aTab ! matIx 0 0)
+          diag = select (diff .> 0) (sqrt diff) 0
+       in forIx @(IxProd n n) (\_ -> fromRealE diag)
+  | otherwise =
   runTensorST $ do
     lMut <- newMTab aTab
     let nE = shapeSize @n
@@ -516,6 +530,7 @@ choleskyBlockedST uplo aTab =
                   s <- readTRef acc
                   writeMat2 lMut i j (scaleRealE invD (readMat2 lMut i j - s))
     -- Zero strictly inactive triangle and zero imaginary part of Hermitian diagonal
+    let isComplexDiag = isNothing (eqT @a @(RealPart a))
     parForST_ @n $ \iIx -> do
       let i = ixOrd iIx
       forST_ @n $ \jIx -> do
@@ -523,14 +538,16 @@ choleskyBlockedST uplo aTab =
         case uplo of
           LowerTri -> do
             whenST (j .> i) (writeMat2 lMut i j 0)
-            whenST (j .== i) $ do
-              v <- readMTab lMut (matIx i i)
-              writeMat2 lMut i i (fromRealE (realE v))
+            when isComplexDiag $
+              whenST (j .== i) $ do
+                v <- readMTab lMut (matIx i i)
+                writeMat2 lMut i i (fromRealE (realE v))
           UpperTri -> do
             whenST (j .< i) (writeMat2 lMut i j 0)
-            whenST (j .== i) $ do
-              v <- readMTab lMut (matIx i i)
-              writeMat2 lMut i i (fromRealE (realE v))
+            when isComplexDiag $
+              whenST (j .== i) $ do
+                v <- readMTab lMut (matIx i i)
+                writeMat2 lMut i i (fromRealE (realE v))
     if isSmallStatic @n @a
       then potf2Block 0 nE
       else
@@ -1209,6 +1226,110 @@ sortAndFinishEighST needVecs dMut qhMut qOutMut = do
           writeMat2 qOutMut i j (conjE (readMat2 qhMut j i))
     else pure ()
 
+-- | Unblocked Householder tridiagonalization ('HETD2' / 'SYTD2') for small
+-- static matrices (@N <= 32@) using only 1D @vVec@ and @pVec@ workspaces
+-- (avoiding dead @n × 32@ panels and dead BLIS GEMM code).
+tridiagUnblockedST ::
+  forall n a s.
+  (IxSet n, BlockedLinalgScalar a) =>
+  MTab s (IxProd n n) a ->
+  MTab s n (RealPart a) ->
+  MTab s n (RealPart a) ->
+  MTab s n a ->
+  MTab s n a ->
+  MTab s n a ->
+  TensorST s ()
+tridiagUnblockedST workMut dMut eMut tauMut vVec pVec = do
+  let nE = shapeSize @n
+  whenST (nE .> 1) $
+    forRangeST 0 (nE - 1) $ \k -> do
+      writeMTab dMut (IxOrd k) (realE (readMat2 workMut k k))
+      larfgColST workMut eMut tauMut k (k + 1) nE
+      tauK <- readMTab tauMut (IxOrd k)
+      whenST (l1NormE tauK .> 0) $ do
+        subLen <- letValST (nE - k - 1)
+        parForST_ @n $ \iIx -> do
+          let i = ixOrd iIx
+          whenST (i .< subLen) $ do
+            let vVal = select (i .== 0) 1 (readMat2 workMut (k + 1 + i) k)
+            writeMTab vVec (IxOrd i) vVal
+        parForST_ @n $ \iIx -> do
+          let i = ixOrd iIx
+          whenST (i .< subLen) $ do
+            let rowI = k + 1 + i
+            acc <- newTRef (scaleRealE (realE (readMat2 workMut rowI rowI)) (liveMTab vVec ! IxOrd i))
+            forRangeST 0 i $ \c -> do
+              cur <- readTRef acc
+              writeTRef acc (cur + readMat2 workMut rowI (k + 1 + c) * (liveMTab vVec ! IxOrd c))
+            forRangeST (i + 1) subLen $ \c -> do
+              cur <- readTRef acc
+              writeTRef acc (cur + conjE (readMat2 workMut (k + 1 + c) rowI) * (liveMTab vVec ! IxOrd c))
+            s <- readTRef acc
+            writeMTab pVec (IxOrd i) (tauK * s)
+        vpRef <- newTRef (0 :: Expr a)
+        forRangeST 0 subLen $ \i -> do
+          cur <- readTRef vpRef
+          writeTRef vpRef (cur + conjE (liveMTab vVec ! IxOrd i) * (liveMTab pVec ! IxOrd i))
+        vp <- readTRef vpRef
+        alphaW <- letValST (scaleRealE 0.5 (conjE tauK) * vp)
+        parForST_ @n $ \iIx -> do
+          let i = ixOrd iIx
+          whenST (i .< subLen) $ do
+            piS <- readMTab pVec (IxOrd i)
+            writeMTab pVec (IxOrd i) (piS - alphaW * (liveMTab vVec ! IxOrd i))
+        parForST_ @n $ \iIx -> do
+          let i = ixOrd iIx
+          whenST (i .< subLen) $ do
+            let vi = liveMTab vVec ! IxOrd i
+                wi = liveMTab pVec ! IxOrd i
+                rowI = k + 1 + i
+            forRangeST 0 (i + 1) $ \c -> do
+              let vc = liveMTab vVec ! IxOrd c
+                  wc = liveMTab pVec ! IxOrd c
+                  colC = k + 1 + c
+              old <- readMTab workMut (matIx rowI colC)
+              let upd = old - (vi * conjE wc + wi * conjE vc)
+                  fin = select (i .== c) (fromRealE (realE upd)) upd
+              writeMat2 workMut rowI colC fin
+  whenST (nE .> 0) $
+    writeMTab dMut (IxOrd (nE - 1)) (realE (readMat2 workMut (nE - 1) (nE - 1)))
+
+-- | Unblocked @ORGTR@ / @UNGTR@ building @Q_1^H@ for small static matrices
+-- (@N <= 32@) without allocating @n × 32@ or @32 × 32@ WY panels.
+formQHUnblockedST ::
+  forall n a s.
+  (IxSet n, BlockedLinalgScalar a) =>
+  MTab s (IxProd n n) a ->
+  MTab s n a ->
+  MTab s (IxProd n n) a ->
+  TensorST s ()
+formQHUnblockedST workMut tauMut qhMut = do
+  let nE = shapeSize @n
+  parForST_ @n $ \iIx -> do
+    let i = ixOrd iIx
+    forST_ @n $ \jIx -> do
+      let j = ixOrd jIx
+      writeMat2 qhMut i j (select (i .== j) 1 0)
+  whenST (nE .> 1) $
+    forRangeST 0 (nE - 1) $ \rev -> do
+      k <- letValST (nE - 2 - rev)
+      tauK <- readMTab tauMut (IxOrd k)
+      whenST (l1NormE tauK .> 0) $ do
+        let conjTau = conjE tauK
+        parForST_ @n $ \iIx -> do
+          let i = ixOrd iIx
+          whenST (i .> k) $ do
+            acc <- newTRef (readMat2 qhMut i (k + 1))
+            forRangeST (k + 2) nE $ \c -> do
+              cur <- readTRef acc
+              writeTRef acc (cur + readMat2 qhMut i c * readMat2 workMut c k)
+            s <- readTRef acc
+            w <- letValST (conjTau * s)
+            writeMat2 qhMut i (k + 1) (readMat2 qhMut i (k + 1) - w)
+            forRangeST (k + 2) nE $ \c -> do
+              let old = readMat2 qhMut i c
+              writeMat2 qhMut i c (old - w * conjE (readMat2 workMut c k))
+
 -- | Symmetric \/ Hermitian eigendecomposition returning @(w, Q)@ in ascending
 -- eigenvalue order from a single multi-output 'runTensorST2' execution.
 eighBlockedST ::
@@ -1216,22 +1337,60 @@ eighBlockedST ::
   (IxSet n, BlockedLinalgScalar a) =>
   Tab (IxProd n n) (Expr a) ->
   (Tab n (Expr (RealPart a)), Tab (IxProd n n) (Expr a))
-eighBlockedST aTab =
-  runTensorST2 $ do
-    workMut <- newMTab aTab
-    dMut <- newMTab (forIx @n (\_ -> 0 :: Expr (RealPart a)))
-    eMut <- newMTab (forIx @n (\_ -> 0 :: Expr (RealPart a)))
-    tauMut <- newMTab (forIx @n (\_ -> 0 :: Expr a))
-    vPanel <- newMTab (forIx @(IxProd n EighPanel) (\_ -> 0 :: Expr a))
-    wPanel <- newMTab (forIx @(IxProd n EighPanel) (\_ -> 0 :: Expr a))
-    pVec <- newMTab (forIx @n (\_ -> 0 :: Expr a))
-    qhMut <- newMTab (forIx @(IxProd n n) (\_ -> 0 :: Expr a))
-    tMat <- newMTab (forIx @(IxProd EighPanel EighPanel) (\_ -> 0 :: Expr a))
-    tridiagBlockedST workMut dMut eMut tauMut vPanel wPanel pVec
-    formQHBlockedST workMut tauMut qhMut vPanel wPanel tMat
-    steqrBlockedST True dMut eMut qhMut
-    sortAndFinishEighST True dMut qhMut workMut
-    pure (dMut, workMut)
+eighBlockedST aTab
+  | sixStaticSize (six @n) == Just 1 =
+      ( forIx @n (\_ -> realE (aTab ! matIx 0 0)),
+        forIx @(IxProd n n) (\_ -> 1)
+      )
+  | sixStaticSize (six @n) == Just 2,
+    Just Refl <- eqT @a @(RealPart a) =
+      let a00 = aTab ! matIx 0 0
+          a10 = aTab ! matIx 1 0
+          a11 = aTab ! matIx 1 1
+          tr = 0.5 * (a00 + a11)
+          dm = 0.5 * (a00 - a11)
+          rad = hypotE dm a10
+          w = forIx @n (\ix -> select (ixOrd ix .== 0) (tr - rad) (tr + rad))
+          u = select (dm .>= 0) (dm + rad) a10
+          v = select (dm .>= 0) a10 (rad - dm)
+          nrm = hypotE u v
+          c = select (nrm .> 0) (u / nrm) 0
+          s = select (nrm .> 0) (v / nrm) 1
+          q =
+            forIx @(IxProd n n) $ \ij ->
+              let o = ixOrd ij
+               in select ((o .== 0) .|| (o .== 3)) s (select (o .== 1) c (negate c))
+       in (w, q)
+  | maybe False (<= 32) (sixStaticSize (six @n)) =
+      runTensorST2 $ do
+        workMut <- newMTab aTab
+        dMut <- newMTab (forIx @n (\_ -> 0 :: Expr (RealPart a)))
+        eMut <- newMTab (forIx @n (\_ -> 0 :: Expr (RealPart a)))
+        tauMut <- newMTab (forIx @n (\_ -> 0 :: Expr a))
+        vVec <- newMTab (forIx @n (\_ -> 0 :: Expr a))
+        pVec <- newMTab (forIx @n (\_ -> 0 :: Expr a))
+        qhMut <- newMTab (forIx @(IxProd n n) (\_ -> 0 :: Expr a))
+        tridiagUnblockedST workMut dMut eMut tauMut vVec pVec
+        formQHUnblockedST workMut tauMut qhMut
+        steqrBlockedST True dMut eMut qhMut
+        sortAndFinishEighST True dMut qhMut workMut
+        pure (dMut, workMut)
+  | otherwise =
+      runTensorST2 $ do
+        workMut <- newMTab aTab
+        dMut <- newMTab (forIx @n (\_ -> 0 :: Expr (RealPart a)))
+        eMut <- newMTab (forIx @n (\_ -> 0 :: Expr (RealPart a)))
+        tauMut <- newMTab (forIx @n (\_ -> 0 :: Expr a))
+        vPanel <- newMTab (forIx @(IxProd n EighPanel) (\_ -> 0 :: Expr a))
+        wPanel <- newMTab (forIx @(IxProd n EighPanel) (\_ -> 0 :: Expr a))
+        pVec <- newMTab (forIx @n (\_ -> 0 :: Expr a))
+        qhMut <- newMTab (forIx @(IxProd n n) (\_ -> 0 :: Expr a))
+        tMat <- newMTab (forIx @(IxProd EighPanel EighPanel) (\_ -> 0 :: Expr a))
+        tridiagBlockedST workMut dMut eMut tauMut vPanel wPanel pVec
+        formQHBlockedST workMut tauMut qhMut vPanel wPanel tMat
+        steqrBlockedST True dMut eMut qhMut
+        sortAndFinishEighST True dMut qhMut workMut
+        pure (dMut, workMut)
 
 -- | Eigenvalues-only symmetric \/ Hermitian eigensolver in 'TensorST'
 -- (skips @Q@ allocation, WY reflector accumulation, and eigenvector Givens).
@@ -1240,16 +1399,40 @@ eigvalshBlockedST ::
   (IxSet n, BlockedLinalgScalar a) =>
   Tab (IxProd n n) (Expr a) ->
   Tab n (Expr (RealPart a))
-eigvalshBlockedST aTab =
-  runTensorST $ do
-    workMut <- newMTab aTab
-    dMut <- newMTab (forIx @n (\_ -> 0 :: Expr (RealPart a)))
-    eMut <- newMTab (forIx @n (\_ -> 0 :: Expr (RealPart a)))
-    tauMut <- newMTab (forIx @n (\_ -> 0 :: Expr a))
-    vPanel <- newMTab (forIx @(IxProd n EighPanel) (\_ -> 0 :: Expr a))
-    wPanel <- newMTab (forIx @(IxProd n EighPanel) (\_ -> 0 :: Expr a))
-    pVec <- newMTab (forIx @n (\_ -> 0 :: Expr a))
-    tridiagBlockedST workMut dMut eMut tauMut vPanel wPanel pVec
-    steqrBlockedST False dMut eMut workMut
-    sortAndFinishEighST False dMut workMut workMut
-    freezeMTab dMut
+eigvalshBlockedST aTab
+  | sixStaticSize (six @n) == Just 1 =
+      forIx @n (\_ -> realE (aTab ! matIx 0 0))
+  | sixStaticSize (six @n) == Just 2,
+    Just Refl <- eqT @a @(RealPart a) =
+      let a00 = aTab ! matIx 0 0
+          a10 = aTab ! matIx 1 0
+          a11 = aTab ! matIx 1 1
+          tr = 0.5 * (a00 + a11)
+          dm = 0.5 * (a00 - a11)
+          rad = hypotE dm a10
+       in forIx @n (\ix -> select (ixOrd ix .== 0) (tr - rad) (tr + rad))
+  | maybe False (<= 32) (sixStaticSize (six @n)) =
+      runTensorST $ do
+        workMut <- newMTab aTab
+        dMut <- newMTab (forIx @n (\_ -> 0 :: Expr (RealPart a)))
+        eMut <- newMTab (forIx @n (\_ -> 0 :: Expr (RealPart a)))
+        tauMut <- newMTab (forIx @n (\_ -> 0 :: Expr a))
+        vVec <- newMTab (forIx @n (\_ -> 0 :: Expr a))
+        pVec <- newMTab (forIx @n (\_ -> 0 :: Expr a))
+        tridiagUnblockedST workMut dMut eMut tauMut vVec pVec
+        steqrBlockedST False dMut eMut workMut
+        sortAndFinishEighST False dMut workMut workMut
+        freezeMTab dMut
+  | otherwise =
+      runTensorST $ do
+        workMut <- newMTab aTab
+        dMut <- newMTab (forIx @n (\_ -> 0 :: Expr (RealPart a)))
+        eMut <- newMTab (forIx @n (\_ -> 0 :: Expr (RealPart a)))
+        tauMut <- newMTab (forIx @n (\_ -> 0 :: Expr a))
+        vPanel <- newMTab (forIx @(IxProd n EighPanel) (\_ -> 0 :: Expr a))
+        wPanel <- newMTab (forIx @(IxProd n EighPanel) (\_ -> 0 :: Expr a))
+        pVec <- newMTab (forIx @n (\_ -> 0 :: Expr a))
+        tridiagBlockedST workMut dMut eMut tauMut vPanel wPanel pVec
+        steqrBlockedST False dMut eMut workMut
+        sortAndFinishEighST False dMut workMut workMut
+        freezeMTab dMut

@@ -23,14 +23,13 @@ module Janus.Examples.Common.Tensor
   )
 where
 
-import Control.Monad (forM_)
-import Data.Functor.Identity (Identity (..))
 import Data.Int (Int64)
 import qualified Data.Vector.Storable as VS
 import qualified Data.Vector.Storable.Mutable as VSM
 import Foreign.Ptr (Ptr)
-import Janus.Backend.C (JanusCCSE, JanusCMCSE, PortableC, withJanusCCachedByKey)
+import Janus.Backend.C (withJanusCCachedByKey)
 import Janus.Backend.C.Build (CBuildConfig)
+import Janus.Backend.C.LinuxX86_64 (LinuxX86_64, LinuxX86_64CCSE, LinuxX86_64CMCSE)
 import Janus.Examples.Common.CLI (CommonOpts (..), ExampleBackend (..), mkCUDACompileConfig, mkCompileConfig)
 import Janus.Tensor
 
@@ -67,7 +66,7 @@ runIterateWithCtx opts bCfg dEnv nSteps stepFn ctxVec initVec
       let stSize = sixEvalSize dEnv (six @st)
           diagSize = sixEvalSize dEnv (six @diag)
           nStepsI = fromIntegral nSteps :: Int64
-          stepCfg = (mkCompileConfig opts) {ccUseParallel = False}
+          stepCfg = mkCompileConfig opts
       mFinal <- VSM.new stSize
       mDiags <- VSM.new (nSteps * diagSize)
       VS.unsafeWith ctxVec $ \pCtx ->
@@ -76,44 +75,36 @@ runIterateWithCtx opts bCfg dEnv nSteps stepFn ctxVec initVec
             VSM.unsafeWith mDiags $ \pDiags ->
               case optBackend opts of
                 BackendC ->
-                  let semKey = iterateStepCacheKey @ctx @st @diag @Double stepCfg dEnv stepFn
+                  let semKey = iterateStepCacheKeySIMD @ctx @st @diag @Double stepCfg dEnv stepFn
                       cLoop ::
-                        JanusCCSE Int64 ->
-                        JanusCCSE (Ptr Double) ->
-                        JanusCCSE (Ptr Double) ->
-                        JanusCCSE (Ptr Double) ->
-                        JanusCCSE (Ptr Double) ->
-                        JanusCMCSE ()
-                      cLoop = iterateStepPtrs @ctx @st @diag @Double stepCfg dEnv stepFn
-                   in withJanusCCachedByKey @PortableC semKey bCfg cLoop (\fn -> fn nStepsI pCtx pInit pFinal pDiags)
+                        LinuxX86_64CCSE Int64 ->
+                        LinuxX86_64CCSE (Ptr Double) ->
+                        LinuxX86_64CCSE (Ptr Double) ->
+                        LinuxX86_64CCSE (Ptr Double) ->
+                        LinuxX86_64CCSE (Ptr Double) ->
+                        LinuxX86_64CMCSE ()
+                      cLoop = iterateStepPtrsSIMD @ctx @st @diag @Double stepCfg dEnv stepFn
+                   in withJanusCCachedByKey @LinuxX86_64 semKey bCfg cLoop (\fn -> fn nStepsI pCtx pInit pFinal pDiags)
                 BackendIO ->
-                  iterateStepPtrs @ctx @st @diag @Double
+                  iterateStepIO @ctx @st @diag @Double
                     stepCfg
                     dEnv
                     stepFn
-                    (Identity nStepsI)
-                    (Identity pCtx)
-                    (Identity pInit)
-                    (Identity pFinal)
-                    (Identity pDiags)
-                BackendCUDA -> do
-                  let loop t cur
-                        | t >= nSteps =
-                            forM_ [0 .. stSize - 1] $ \k -> VSM.write mFinal k (cur VS.! k)
-                        | otherwise = do
-                            out <-
-                              runTensorCUDAIO
-                                (mkCUDACompileConfig opts)
-                                dEnv
-                                stepFn
-                                (fromIntegral t :: Int64)
-                                ctxVec
-                                cur
-                            let nextSt = VS.slice 0 stSize out
-                                base = t * diagSize
-                            forM_ [0 .. diagSize - 1] $ \k -> VSM.write mDiags (base + k) (out VS.! (stSize + k))
-                            loop (t + 1) nextSt
-                  loop 0 initVec
+                    nStepsI
+                    pCtx
+                    pInit
+                    pFinal
+                    pDiags
+                BackendCUDA ->
+                  iterateStepCUDAIO @ctx @st @diag @Double
+                    (mkCUDACompileConfig opts)
+                    dEnv
+                    stepFn
+                    nStepsI
+                    pCtx
+                    pInit
+                    pFinal
+                    pDiags
       (,) <$> VS.unsafeFreeze mFinal <*> VS.unsafeFreeze mDiags
 
 -- | Context-free specialization of 'runIterateWithCtx'.

@@ -19,6 +19,7 @@ module Janus.Examples.BrownianMotion
     brownianPillow2DAt,
     sampleSheet2DAt,
     brownianSheet2D,
+    brownianSheet2DSeparable,
     normalize01,
     runBrownianMotion,
     runWith,
@@ -27,6 +28,7 @@ module Janus.Examples.BrownianMotion
 where
 
 import Control.Monad (when)
+import Data.Int (Int64)
 import Data.Maybe (fromMaybe)
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
@@ -42,7 +44,8 @@ import Janus.Tensor
   ( Dim (..),
     Expr,
     IxDyn,
-    IxExpr (IxPair),
+    IxExpr (IxOrd, IxPair),
+    IxProd,
     IxSet,
     Tab,
     TensorTab,
@@ -53,10 +56,16 @@ import Janus.Tensor
     ifT,
     linspaceTab,
     lit,
+    quotT,
     randNormal01,
     randSplitKey,
+    remT,
     select,
+    shapeSize,
+    whileScalar,
     (!),
+    (.<=),
+    (.==),
     (.>),
   )
 import System.FilePath ((</>))
@@ -154,6 +163,69 @@ brownianSheet2D seed _ _ =
         let (s, t) = (sGrid ! j, tGrid ! i)
          in s * t * zCorner + t * (bxTab ! j) + s * (byTab ! i) + brownianPillow2DAt @(IxDyn "L2D") kPillow s t
 
+-- | Separable 2-stage parallel Faber-Schauder evaluation of the 2D Brownian
+-- sheet @W(s, t)@ over @[H, W]@ for @Nodes = 2^L2D - 1@ heap nodes.
+--
+-- Precomputes all @Nodes x H@ 1D vertical bridges in parallel and combines the
+-- @L2D@ active nodes per column @(i, j)@, producing bit-for-bit identical
+-- values to 'brownianSheet2D' with ~5x-30x fewer PRNG evaluations and no
+-- nested 'foldScalarIx'.
+brownianSheet2DSeparable ::
+  Expr Word64 ->
+  Expr Double ->
+  Expr Double ->
+  TensorTab '[Dyn "H", Dyn "W"] (Expr Double)
+brownianSheet2DSeparable seed _ _ =
+  let k2D = randSplitKey seed (lit 0x3244424d)
+      zCorner = randNormal01 (randSplitKey k2D (lit 0x434f524e)) (lit 0)
+      sGrid = linspaceTab @(IxDyn "W") 0.0 1.0
+      tGrid = linspaceTab @(IxDyn "H") 0.0 1.0
+      bxTab = forIx @(IxDyn "W") (sampleBridge1D @(IxDyn "L2D") (randSplitKey k2D (lit 0x45444758)) . (sGrid !))
+      byTab = forIx @(IxDyn "H") (sampleBridge1D @(IxDyn "L2D") (randSplitKey k2D (lit 0x45444759)) . (tGrid !))
+      kPillow = randSplitKey k2D (lit 0x50494c4c)
+      nNodes = shapeSize @(IxDyn "Nodes")
+      -- Stage 1: exact heap-node leaf keys for u in [0 .. 2^L2D - 2] (1-based h = u + 1)
+      nodeKeys =
+        forIx @(IxDyn "Nodes") $ \(IxOrd u) ->
+          let h = u + 1
+              topBit =
+                whileScalar @Int64
+                  (1 :: Expr Int64)
+                  (\b -> (b * 2) .<= h)
+                  (* 2)
+                  id
+              nodeKey =
+                whileScalar @Word64
+                  (topBit `quotT` 2, kPillow)
+                  (\(b, _) -> b .> 0)
+                  ( \(b, k) ->
+                      let isRight = ((h `quotT` b) `remT` 2) .== 1
+                          k' = select isRight (randSplitKey k (lit 1)) (randSplitKey k (lit 2))
+                       in (b `quotT` 2, k')
+                  )
+                  snd
+           in randSplitKey nodeKey (lit 0)
+      -- Stage 2: parallel [Nodes, H] 1D bridge evaluation
+      bridgeMat =
+        forIx @(IxProd (IxDyn "Nodes") (IxDyn "H")) $ \(IxPair u i) ->
+          sampleBridge1D @(IxDyn "L2D") (nodeKeys ! u) (tGrid ! i)
+      -- Stage 3: parallel [H, W] L2D-term weighted sum along the s-axis path
+      pillowAt i s0 =
+        foldScalarIx @(IxDyn "L2D") @Double
+          (s0, 1 :: Expr Int64, 1.0 :: Expr Double, 0.0 :: Expr Double)
+          ( \_ (s, h, sigma, acc) ->
+              let s' = abs (s - 0.5)
+                  w = 0.5 - s'
+                  uIdx = IxOrd (select (h .<= nNodes) (h - 1) 0)
+                  acc' = acc + ifT (w .> 0.0) (sigma * w * (bridgeMat ! IxPair uIdx i)) 0.0
+                  h' = select (s .> 0.5) (2 * h + 1) (2 * h)
+               in (s' * 2.0, h', sigma / lit (sqrt 2.0), acc')
+          )
+          (\(_, _, _, acc) -> acc)
+   in forIx $ \(IxPair i j) ->
+        let (s, t) = (sGrid ! j, tGrid ! i)
+         in s * t * zCorner + t * (bxTab ! j) + s * (byTab ! i) + pillowAt i s
+
 -- | Min-max normalize a vector into @[0, 1]@ for PNG colormap rendering.
 normalize01 :: VS.Vector Double -> VS.Vector Double
 normalize01 vec
@@ -175,7 +247,13 @@ runBrownianMotion opts cfg = do
       dEnv1D = bindDim "N1D" n1 . bindDim "L1D" l1 $ emptyDimEnv
       dEnv2D = bindDim "H" g2 . bindDim "W" g2 . bindDim "L2D" l2 $ emptyDimEnv
   path1D <- runTensorWith opts bCfg dEnv1D brownianMotion1D seed (fromIntegral n1)
-  sheet2D <- runTensorWith opts bCfg dEnv2D brownianSheet2D seed (fromIntegral g2) (fromIntegral g2)
+  sheet2D <-
+    if l2 <= 10
+      then
+        let nNodes = (2 ^ l2 :: Int) - 1
+            dEnvSep = bindDim "Nodes" nNodes dEnv2D
+         in runTensorWith opts bCfg dEnvSep brownianSheet2DSeparable seed (fromIntegral g2) (fromIntegral g2)
+      else runTensorWith opts bCfg dEnv2D brownianSheet2D seed (fromIntegral g2) (fromIntegral g2)
   pure (path1D, sheet2D)
 
 -- | Run the Brownian Motion example and write CSV, SVG, and Viridis PNG outputs.

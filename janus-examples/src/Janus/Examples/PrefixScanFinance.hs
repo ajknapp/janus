@@ -50,6 +50,7 @@ module Janus.Examples.PrefixScanFinance
 where
 
 import Data.Functor.Identity (Identity)
+import Data.Int (Int64)
 import Data.Maybe (fromMaybe)
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
@@ -72,19 +73,20 @@ import Janus.Tensor
     IxFin,
     IxProd,
     IxSum,
-    IxUnit,
     JanusStruct,
     MatrixTab,
-    Sum (..),
     Tab,
     VectorTab,
     concatTab,
     emptyDimEnv,
     forIx,
+    ixOrd,
     koggeStoneAffineScan,
     koggeStoneScan,
+    letTab,
     lit,
     log1pT,
+    matmul,
     matvec,
     maxT,
     minT,
@@ -95,23 +97,28 @@ import Janus.Tensor
     (.&&),
     (.==),
     (.>),
+    (.>=),
   )
 import Janus.Tensor.AD (grad)
 import System.FilePath ((</>))
 import System.Random.SplitMix (mkSMGen, nextDouble)
 import Text.Printf (printf)
 
-type NDays = 128
+type NDays = 256
 
 type NAssets = 4
 
 type WinLen = 16
 
-type NWin = 113 -- 128 - 16 + 1
+type NWin = 241 -- 256 - 16 + 1
 
 type DayIx = IxFin NDays
 
 type WinIx = IxFin NWin
+
+nDaysInt, nWinInt :: Int
+nDaysInt = 256
+nWinInt = 241
 
 --------------------------------------------------------------------------------
 -- Higher-Kinded Record & Standard Haskell `Monoid` (`FinanceState Expr`)
@@ -234,8 +241,9 @@ data FinanceResult = FinanceResult
   }
   deriving (Eq, Show)
 
--- | Generate 128 days of correlated synthetic daily simple returns for 4 assets
--- (equities, tech, bonds, gold) including a mid-year volatility shock.
+-- | Generate 256 trading days (~1 year) of correlated synthetic daily simple
+-- returns for 4 assets (equities, tech, bonds, gold) including a mid-year
+-- volatility shock.
 generateMarketReturns :: Word64 -> VS.Vector Double
 generateMarketReturns seed =
   let g0 = mkSMGen seed
@@ -246,26 +254,24 @@ generateMarketReturns seed =
             u1 = max 1.0e-12 u1Raw
             z = sqrt (-2.0 * log u1) * cos (2.0 * pi * u2)
          in sampleN (k - 1) gB (z : acc)
-      zs = sampleN (128 * 5) g0 [] -- 1 market factor + 4 idiosyncratic factors per day
-      drifts = [0.00045, 0.00065, 0.00018, 0.00028 :: Double]
-      betas = [0.009, 0.014, -0.002, 0.001 :: Double]
-      idios = [0.006, 0.010, 0.0035, 0.007 :: Double]
-      rows =
-        [ let mkt = zs !! (5 * t)
-              shock = if t >= 55 && t <= 70 then -0.005 else 0.0
-           in [ (drifts !! a)
-                  + shock * (if a < 2 then 1.0 else -0.3)
-                  + (betas !! a) * mkt
-                  + (idios !! a) * (zs !! (5 * t + 1 + a))
-                | a <- [0 .. 3]
-              ]
-          | t <- [0 .. 127]
-        ]
-   in VS.fromList (concat rows)
+      zs = VS.fromList (sampleN (nDaysInt * 5) g0 [])
+      drifts = VS.fromList [0.00045, 0.00065, 0.00018, 0.00028 :: Double]
+      betas = VS.fromList [0.009, 0.014, -0.002, 0.001 :: Double]
+      idios = VS.fromList [0.006, 0.010, 0.0035, 0.007 :: Double]
+   in VS.generate (nDaysInt * 4) $ \idx ->
+        let t = idx `div` 4
+            a = idx `mod` 4
+            mkt = zs VS.! (5 * t)
+            shock = if t >= 110 && t <= 140 then -0.005 else 0.0
+         in (drifts VS.! a)
+              + shock * (if a < 2 then 1.0 else -0.3)
+              + (betas VS.! a) * mkt
+              + (idios VS.! a) * (zs VS.! (5 * t + 1 + a))
 
 -- | Compute all parallel prefix-scan analytics in ONE single-pass
--- 'koggeStoneScan' over @'FinanceState' 'Expr'@:
--- returns @[5, 128]@ = @[wealth, runningPeak, cumLogRet, ewmaVar, runningMinRet]@
+-- 'koggeStoneScan' over @'FinanceState' 'Expr'@ (@NDays = 256 >= 256@,
+-- triggering CPU 2-pass Argobots parallel scan and multi-block CUDA scan):
+-- returns @[5, 256]@ = @[wealth, runningPeak, cumLogRet, ewmaVar, runningMinRet]@
 -- concatenated with @[NWin]@ rolling Sharpe + @[2]@ scalar summaries
 -- @[softMaxLoss, maxDrawdown]@ read directly from the terminal scanned state.
 portfolioAnalyticsKernel ::
@@ -275,14 +281,11 @@ portfolioAnalyticsKernel ::
   Tab (IxSum (IxSum (IxProd (IxFin 5) DayIx) WinIx) (IxFin 2)) (Expr Double)
 portfolioAnalyticsKernel ewmaLam retMat weights =
   let portRet = matvec retMat weights
-      -- Single fused Kogge-Stone parallel prefix scan over FinanceState Expr
-      -- (computes wealth, runPeak, maxDrawdown, cumLogRet, runMin, ewmaVar,
-      -- and online LogSumExp tail loss in ONE loop over the 128-day horizon!)
       dayPackets :: Tab DayIx (FinanceState Expr)
       dayPackets = forIx @DayIx (\t -> dayFinanceState ewmaLam (portRet ! t))
       scanned :: Tab DayIx (FinanceState Expr)
       scanned = koggeStoneScan dayPackets
-      term = scanned ! IxConst 127
+      term = scanned ! IxConst 255
       finalSoftMaxLoss = (fsLseMax term + log (fsLseSum term)) / 20.0
       maxDD = fsMaxDD term
       -- 16-day sliding-window Sharpe ratio via window1DTab
@@ -311,8 +314,9 @@ portfolioAnalyticsKernel ewmaLam retMat weights =
       scalars = forIx @(IxFin 2) (\(IxOrd k) -> select (k .== 0) finalSoftMaxLoss maxDD)
    in concatTab (concatTab series5 rollSharpe) scalars
 
--- | Differentiable risk-adjusted terminal utility using parallel scans:
--- @U(w) = cumLogRet_T - 0.5 * gamma * mean(ewmaVar_t)@.
+-- | Differentiable risk-adjusted terminal utility using parallel reduction and
+-- parallel affine scan:
+-- @U(w) = sum_t log(1 + r_t) - 0.5 * gamma * sum_t ewmaVar_t@.
 portfolioUtility ::
   Expr Double ->
   Expr Double ->
@@ -321,13 +325,60 @@ portfolioUtility ::
   Expr Double
 portfolioUtility ewmaLam riskAv retMat weights =
   let portRet = matvec retMat weights
-      cumLog = fmap getSum (koggeStoneScan (fmap (Sum . log1pT) portRet))
-      termLogRet = cumLog ! IxConst 127
+      termLogRet = sumIx @DayIx (\t -> log1pT (portRet ! t))
       aSeq = forIx @DayIx (\_ -> ewmaLam)
       bSeq = forIx @DayIx (\t -> (1.0 - ewmaLam) * (portRet ! t) * (portRet ! t))
       ewmaVar = koggeStoneAffineScan aSeq bSeq
-      meanVar = sumIx @DayIx (ewmaVar !) / 128.0
-   in termLogRet - 0.5 * riskAv * 128.0 * meanVar
+      sumVar = sumIx @DayIx (ewmaVar !)
+   in termLogRet - 0.5 * riskAv * sumVar
+
+-- | Single-launch batched central finite-difference gradient kernel for
+-- 'portfolioUtility' across all @4 x 2 = 8@ perturbed portfolios simultaneously
+-- via BLIS 'matmul' (@[256, 4] x [4, 8]@) and batched 2D affine scan
+-- (@8 x 256 = 2,048@ elements).
+portfolioUtilityFDBatch ::
+  Expr Double ->
+  Expr Double ->
+  Expr Double ->
+  MatrixTab NDays NAssets (Expr Double) ->
+  VectorTab NAssets (Expr Double) ->
+  VectorTab NAssets (Expr Double)
+portfolioUtilityFDBatch ewmaLam riskAv eps retMat weights =
+  let wPert :: MatrixTab NAssets 8 (Expr Double)
+      wPert = forIx @(IxProd (IxFin NAssets) (IxFin 8)) $ \(IxPair aIx (IxOrd col)) ->
+        let k = quotBy2 col
+            isPlus = (col - 2 * k) .== 0
+            delta = select isPlus eps (negate eps)
+         in (weights ! aIx) + select (ixOrd aIx .== k) delta 0.0
+      retPert :: MatrixTab NDays 8 (Expr Double)
+      retPert = matmul retMat wPert
+      a2D = forIx @(IxProd (IxFin 8) DayIx) (\_ -> ewmaLam)
+      b2D = forIx @(IxProd (IxFin 8) DayIx) $ \(IxPair col t) ->
+        let r = retPert ! IxPair t col
+         in (1.0 - ewmaLam) * r * r
+      step2D (aCur, bCur) d =
+        let dE = lit (fromIntegral d :: Int64)
+            aNext =
+              letTab $
+                forIx @(IxProd (IxFin 8) DayIx) $ \ix@(IxPair col (IxOrd o)) ->
+                  let hasPrev = o .>= dE
+                      prevIx = IxPair col (IxOrd (select hasPrev (o - dE) 0))
+                   in select hasPrev ((aCur ! ix) * (aCur ! prevIx)) (aCur ! ix)
+            bNext =
+              letTab $
+                forIx @(IxProd (IxFin 8) DayIx) $ \ix@(IxPair col (IxOrd o)) ->
+                  let hasPrev = o .>= dE
+                      prevIx = IxPair col (IxOrd (select hasPrev (o - dE) 0))
+                   in select hasPrev ((aCur ! ix) * (bCur ! prevIx) + (bCur ! ix)) (bCur ! ix)
+         in (aNext, bNext)
+      offsets = takeWhile (< nDaysInt) (iterate (* 2) (1 :: Int))
+      (_, ewma2D) = foldl step2D (letTab a2D, letTab b2D) offsets
+      utils = forIx @(IxFin 8) $ \col ->
+        sumIx @DayIx (\t -> log1pT (retPert ! IxPair t col) - 0.5 * riskAv * (ewma2D ! IxPair col t))
+   in forIx @(IxFin NAssets) $ \(IxOrd k) ->
+        ((utils ! IxOrd (2 * k)) - (utils ! IxOrd (2 * k + 1))) / (2.0 * eps)
+  where
+    quotBy2 x = select (x .> 5) 3 (select (x .> 3) 2 (select (x .> 1) 1 0))
 
 runPrefixScanFinance :: CommonOpts -> FinanceConfig -> IO FinanceResult
 runPrefixScanFinance opts cfg = do
@@ -339,18 +390,18 @@ runPrefixScanFinance opts cfg = do
       gamma = fcRiskAversion cfg
 
   out <- runTensorWith opts bCfg emptyDimEnv (portfolioAnalyticsKernel (lit lam)) retFlat weights
-  let wealth = VS.slice 0 128 out
-      runPeak = VS.slice 128 128 out
-      cumLogRet = VS.slice 256 128 out
-      ewmaVar = VS.slice 384 128 out
-      runMin = VS.slice 512 128 out
-      softMaxLoss = out VS.! (5 * 128 + 113)
-      maxDD = out VS.! (5 * 128 + 113 + 1)
+  let wealth = VS.slice 0 nDaysInt out
+      runPeak = VS.slice nDaysInt nDaysInt out
+      cumLogRet = VS.slice (2 * nDaysInt) nDaysInt out
+      ewmaVar = VS.slice (3 * nDaysInt) nDaysInt out
+      runMin = VS.slice (4 * nDaysInt) nDaysInt out
+      softMaxLoss = out VS.! (5 * nDaysInt + nWinInt)
+      maxDD = out VS.! (5 * nDaysInt + nWinInt + 1)
 
       -- Host sequential verification of all fused prefix-scan analytics
       portRets =
         [ sum [(retFlat VS.! (4 * t + a)) * (weights VS.! a) | a <- [0 .. 3]]
-          | t <- [0 .. 127]
+          | t <- [0 .. nDaysInt - 1]
         ]
       refWealth = VS.fromList (drop 1 (scanl (\w r -> w * (1.0 + r)) 1.0 portRets))
       refPeak = VS.fromList (scanl1 max (VS.toList refWealth))
@@ -375,32 +426,22 @@ runPrefixScanFinance opts cfg = do
 
       ddCurve = VS.zipWith (\p w -> (p - w) / max 1.0e-12 p) runPeak wealth
       ewmaVol = VS.map (sqrt . max 0.0) ewmaVar
-      meanR = sum portRets / 128.0
-      stdR = sqrt (sum [(r - meanR) ^ (2 :: Int) | r <- portRets] / 128.0)
+      meanR = sum portRets / fromIntegral nDaysInt
+      stdR = sqrt (sum [(r - meanR) ^ (2 :: Int) | r <- portRets] / fromIntegral nDaysInt)
       annSharpe = (meanR / max 1.0e-12 stdR) * sqrt 252.0
 
-  -- Verify AD gradient of scan-based utility w.r.t. weights vs central FD
+  -- Verify AD gradient of scan-based utility w.r.t. weights vs single-launch batched central FD
   adGrad <- runTensorWith opts bCfg emptyDimEnv (\r w -> grad (portfolioUtility (lit lam) (lit gamma) r) w) retFlat weights
-  let evalU w = fmap (VS.! 0) (runTensorWith opts bCfg emptyDimEnv (\r wt -> forIx @IxUnit (\_ -> portfolioUtility (lit lam) (lit gamma) r wt)) retFlat w)
-      eps = 1.0e-6
-  fdVals <-
-    mapM
-      ( \k -> do
-          fp <- evalU (weights VS.// [(k, weights VS.! k + eps)])
-          fm <- evalU (weights VS.// [(k, weights VS.! k - eps)])
-          pure ((fp - fm) / (2.0 * eps))
-      )
-      [0 .. 3]
-  let fdGrad = VS.fromList fdVals
-      adErr = VS.maximum (VS.zipWith (\a b -> abs (a - b) / max 1.0 (abs b)) adGrad fdGrad)
+  fdGrad <- runTensorWith opts bCfg emptyDimEnv (portfolioUtilityFDBatch (lit lam) (lit gamma) 1.0e-6) retFlat weights
+  let adErr = VS.maximum (VS.zipWith (\a b -> abs (a - b) / max 1.0 (abs b)) adGrad fdGrad)
 
   pure
     FinanceResult
-      { frTotalReturn = (wealth VS.! 127) - 1.0,
+      { frTotalReturn = (wealth VS.! (nDaysInt - 1)) - 1.0,
         frMaxDrawdown = maxDD,
         frAnnualizedSharpe = annSharpe,
-        frFinalEwmaVol = (ewmaVol VS.! 127) * sqrt 252.0,
-        frWorstDailyReturn = runMin VS.! 127,
+        frFinalEwmaVol = (ewmaVol VS.! (nDaysInt - 1)) * sqrt 252.0,
+        frWorstDailyReturn = runMin VS.! (nDaysInt - 1),
         frSoftMaxLoss = softMaxLoss,
         frScanParityErr = scanParityErr,
         frAdGradErr = adErr,
@@ -424,9 +465,9 @@ runWith opts cfg = do
         frDrawdownCurve res VS.! t,
         frEwmaVolCurve res VS.! t
       ]
-      | t <- [0 .. 127]
+      | t <- [0 .. nDaysInt - 1]
     ]
-  let days = [fromIntegral t :: Double | t <- [0 .. 127 :: Int]]
+  let days = [fromIntegral t :: Double | t <- [0 .. nDaysInt - 1]]
   writeLineSVGWith
     (outDir </> "portfolio_drawdown.svg")
     (defaultPlotConfig {plotTitle = "Single-Pass Fused Prefix-Scan Portfolio Wealth & Peak Equity", plotXLabel = "Trading Day", plotYLabel = "Equity"})

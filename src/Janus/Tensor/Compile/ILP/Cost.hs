@@ -17,6 +17,8 @@ module Janus.Tensor.Compile.ILP.Cost
     layoutIndexAluFlops,
     evalSIxSafe,
     exprComputeCost,
+    exprAstSize,
+    exprHasExpensiveOp,
     exprRegPressure,
     exprContainsReduce,
     exprContainsST,
@@ -52,6 +54,8 @@ import Janus.Tensor.IR
   ( Digest,
     HExprArgs (..),
     IxExpr (..),
+    MonoidFastKind (..),
+    MonoidSpec (..),
     RawExpr (..),
     STProgram (..),
     STStmt (..),
@@ -479,10 +483,14 @@ exprComputeCost defDyn env root = evalState (go root) Map.empty
       EImagPart _ x -> (0.5 +) <$> go x
       EMkComplex _ r i -> (\cr ci -> 1.0 + cr + ci) <$> go r <*> go i
       EIndex _ _ ix -> (1.0 +) <$> ixCost ix
-      EReduce _ _ sh _ body -> do
+      EReduce _ mon sh _ body -> do
         let n = fromIntegral (max 1 (evalSIxSafe defDyn env sh))
+            mCost = case msFastKind mon of
+              MonoidFastLogAddExp -> 16.0
+              MonoidFastCustom -> 6.0
+              _ -> 2.0
         cb <- go body
-        pure (n * (2.0 + cb))
+        pure (n * (mCost + cb))
       EScalarPrim _ _ args -> (48.0 +) <$> goArgs args
       EAnnotate _ _ x -> go x
       EReadSTRef {} -> pure 1.0
@@ -532,13 +540,136 @@ exprComputeCost defDyn env root = evalState (go root) Map.empty
       STParFor sh _ body -> do
         bc <- sum <$> mapM stCost body
         pure (fromIntegral (max 1 (evalSIxSafe defDyn env sh)) * (1.0 + bc))
-      STReduce _ sh _ body _ -> do
+      STReduce mon sh _ body _ -> do
         let n = fromIntegral (max 1 (evalSIxSafe defDyn env sh))
+            mCost = case msFastKind mon of
+              MonoidFastLogAddExp -> 16.0
+              MonoidFastCustom -> 6.0
+              _ -> 2.0
         bc <- go body
-        pure (n * (2.0 + bc))
+        pure (n * (mCost + bc))
       STContractUpdate _ _ _ _ _ _ ->
         -- Blocked BLAS-3 sub-matrix update inside ST (heavy work!)
         pure 4096.0
+
+-- | Estimate the code-size weight (weighted AST node count) of a 'RawExpr' for
+-- pull-inlining guardrails (bounding exponential AST/code blowup when a node is
+-- transitively inlined across multiple index sites). Memoized by 'rawExprDigest'.
+exprAstSize :: RawExpr a -> Int
+exprAstSize root = evalState (go root) Map.empty
+  where
+    go :: RawExpr b -> State (Map.Map Digest Int) Int
+    go expr = do
+      let dig = rawExprDigest expr
+      mHit <- gets (Map.lookup dig)
+      case mHit of
+        Just n -> pure n
+        Nothing -> do
+          n <- goWork expr
+          modify' (Map.insert dig n)
+          pure n
+
+    goWork :: RawExpr b -> State (Map.Map Digest Int) Int
+    goWork = \case
+      ELit {} -> pure 1
+      EScalarVar {} -> pure 1
+      EOrd {} -> pure 1
+      EShapeSize {} -> pure 1
+      EUnOp _ op x -> do
+        cx <- go x
+        let w = if unOpCost op >= 8.0 then 6 else 1
+        pure (w + cx)
+      EBinOp _ op x y -> do
+        cx <- go x
+        cy <- go y
+        let w = if binOpCost op >= 10.0 then 6 else 1
+        pure (w + cx + cy)
+      ECmp _ _ x y -> (\cx cy -> 1 + cx + cy) <$> go x <*> go y
+      ESelect _ c t f -> (\cc ct cf -> 2 + cc + ct + cf) <$> go c <*> go t <*> go f
+      EIf _ c t f -> (\cc ct cf -> 3 + cc + ct + cf) <$> go c <*> go t <*> go f
+      ELet _ _ rhs body -> (\cr cb -> 1 + cr + cb) <$> go rhs <*> go body
+      ECast _ x -> (1 +) <$> go x
+      ERealPart _ x -> (1 +) <$> go x
+      EImagPart _ x -> (1 +) <$> go x
+      EMkComplex _ r i -> (\cr ci -> 1 + cr + ci) <$> go r <*> go i
+      EIndex {} -> pure 2
+      EReduce _ _ _ _ body -> (12 +) <$> go body
+      EScalarPrim _ _ args -> (12 +) <$> goArgs args
+      EAnnotate _ _ x -> go x
+      EReadSTRef {} -> pure 1
+      EReadMTab {} -> pure 2
+      ERunSTScalar {} -> pure 32
+      EGuardedAffine _ _ _ _ body -> (4 +) <$> go body
+
+    goArgs :: HExprArgs ts -> State (Map.Map Digest Int) Int
+    goArgs HANil = pure 0
+    goArgs (HACons e rest) = (+) <$> go e <*> goArgs rest
+
+-- | Return 'True' when a 'RawExpr' contains an expensive transcendental/special
+-- op, PRNG/custom scalar primitive, reduction, or stateful ST block that should
+-- not be duplicated across multiple contraction tiles or multi-index fanouts.
+exprHasExpensiveOp :: RawExpr a -> Bool
+exprHasExpensiveOp root = evalState (go root) Map.empty
+  where
+    go :: RawExpr b -> State (Map.Map Digest Bool) Bool
+    go expr = do
+      let dig = rawExprDigest expr
+      mHit <- gets (Map.lookup dig)
+      case mHit of
+        Just b -> pure b
+        Nothing -> do
+          b <- goWork expr
+          modify' (Map.insert dig b)
+          pure b
+
+    goWork :: RawExpr b -> State (Map.Map Digest Bool) Bool
+    goWork = \case
+      ELit {} -> pure False
+      EScalarVar {} -> pure False
+      EOrd {} -> pure False
+      EShapeSize {} -> pure False
+      EUnOp _ op x ->
+        if unOpCost op >= 8.0 then pure True else go x
+      EBinOp _ op x y ->
+        if binOpCost op >= 10.0
+          then pure True
+          else do
+            bx <- go x
+            if bx then pure True else go y
+      ECmp _ _ x y -> do
+        bx <- go x
+        if bx then pure True else go y
+      ESelect _ c t f -> do
+        bc <- go c
+        if bc
+          then pure True
+          else do
+            bt <- go t
+            if bt then pure True else go f
+      EIf _ c t f -> do
+        bc <- go c
+        if bc
+          then pure True
+          else do
+            bt <- go t
+            if bt then pure True else go f
+      ELet _ _ rhs body -> do
+        br <- go rhs
+        if br then pure True else go body
+      ECast _ x -> go x
+      ERealPart _ x -> go x
+      EImagPart _ x -> go x
+      EMkComplex _ r i -> do
+        br <- go r
+        if br then pure True else go i
+      EIndex {} -> pure False
+      EReduce {} -> pure True
+      EScalarPrim {} -> pure True
+      EAnnotate _ _ x -> go x
+      EReadSTRef {} -> pure False
+      EReadMTab {} -> pure False
+      ERunSTScalar {} -> pure True
+      EGuardedAffine _ _ _ _ body -> go body
 
 exprContainsReduce :: RawExpr a -> Bool
 exprContainsReduce = go

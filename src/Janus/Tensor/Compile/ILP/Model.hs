@@ -59,6 +59,7 @@ import Data.Typeable (eqT)
 import Foreign.Storable (Storable (sizeOf))
 import Janus.Backend.C.Hardware
   ( CPUProfile (..),
+    GPUProfile (..),
     HardwareProfile (..),
     cpuEffectiveBandwidth,
     gpuEffectiveBandwidth,
@@ -83,8 +84,11 @@ import Janus.Tensor.Compile.Fuse (absorbIsoOperand, substIxVarInIxWithFresh, sub
 import Janus.Tensor.Compile.ILP.Cost
   ( ILPCostModel (..),
     evalSIxSafe,
+    exprAstSize,
     exprComputeCost,
+    exprContainsReduce,
     exprContainsST,
+    exprHasExpensiveOp,
     exprRegPressure,
     isPureContigViewExpr,
     ixGatherInfo,
@@ -122,7 +126,7 @@ import Janus.Tensor.Compile.Layout
     packedUpperTriLayout,
     rowMajorLayout,
   )
-import Janus.Tensor.Compile.Schedule (align64, kernelOutEntries, stMultiOutEntries, stageExtraBytes)
+import Janus.Tensor.Compile.Schedule (align64, assocScanCPUScratchBytes, kernelOutEntries, stMultiOutEntries, stageExtraBytes)
 import Janus.Tensor.Contract.Hypergraph
   ( BinaryStepMeta (..),
     ContractionTree (..),
@@ -174,6 +178,7 @@ import Janus.Tensor.IR
     mkScalarVar,
     mkSelect,
     mkUnOp,
+    monoidSpecAccBytes,
     ixExprShape,
     rawNodeDigest,
     rawNodeShape,
@@ -265,6 +270,8 @@ data FGNode = FGNode
     fgnNumElems :: !Int,
     fgnElemBytes :: !Int,
     fgnComputeCost :: !Double,
+    fgnAstSize :: !Int,
+    fgnHasExpensiveOp :: !Bool,
     fgnRegPressure :: !Int,
     fgnKind :: !NodeKind,
     fgnInlinable :: !Bool,
@@ -613,10 +620,11 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
                 bumpMaxVar v
                 es <- collectExprDeps (Just v) 1.0 body
                 let hasST = exprContainsST body
-                    isView = not hasST && isPureContigViewExpr v body
+                    hasRed = exprContainsReduce body
+                    isView = not hasST && not hasRed && isPureContigViewExpr v body
                     cost = if isView then 0.05 else max 0.5 (exprComputeCost defDyn dEnv body)
                     rp = if isView then 1 else exprRegPressure body
-                pure (SomeSIx sh, nElems, NKFor, not hasST, isView, False, cost, rp, Nothing, [], 0, es)
+                pure (SomeSIx sh, nElems, NKFor, not hasST && not hasRed, isView, False, cost, rp, Nothing, [], 0, es)
               NReindex _ morph inner -> do
                 srcId <- visitNode inner
                 let sp = morphGatherPenalty morph
@@ -731,6 +739,15 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
               nodeDims = case map evalDimSpec (sixFlatDims sh) of
                 [] -> [1]
                 ds -> ds
+              (astSz, hasExp) = case node of
+                NFor _ _ _ body ->
+                  if isContigView
+                    then (1, False)
+                    else (exprAstSize body, exprHasExpensiveOp body)
+                NReindex {} -> (2, False)
+                NScatter _ _ _ _ _ _ valE -> (4 + exprAstSize valE, exprHasExpensiveOp valE)
+                NScan _ _ _ _ _ _ stepE -> (4 + exprAstSize stepE, exprHasExpensiveOp stepE)
+                _ -> (16, False)
               fgNode =
                 FGNode
                   { fgnId = nid,
@@ -743,6 +760,8 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
                     fgnNumElems = nElems,
                     fgnElemBytes = elemB,
                     fgnComputeCost = compCost,
+                    fgnAstSize = astSz,
+                    fgnHasExpensiveOp = hasExp,
                     fgnRegPressure = regPress,
                     fgnKind = kind,
                     fgnInlinable = inlinable,
@@ -1034,10 +1053,21 @@ buildPhase1MILP cfg fg = do
       -- Effective compute throughput per node: multi-core SIMD peak only applies
       -- to parallel contractions on CPU; serial CPU loops (or scalar/transcendental
       -- elementwise loops) run on a single core without full multi-core FMA peak.
+      -- On GPU, small kernels cannot saturate all SMs, so scale peak FLOPs by
+      -- active SM occupancy to avoid underestimating small-kernel recomputation.
       effPeakFlopsOf n =
         let basePeak = max 1.0 (icPeakFlops cm)
          in if p1TargetCUDA cfg
-              then basePeak
+              then
+                let gpuSMs = case p1HardwareProfile cfg of
+                      HWProfileGPU gp -> max 1 (gpuNumSMs gp)
+                      HWProfileCPU _ -> 64
+                    fullSatElems = fromIntegral (gpuSMs * 256) :: Double
+                    occ = min 1.0 (max (1.0 / fromIntegral gpuSMs) (domSzOf n / fullSatElems))
+                    opDiv = case fgnKind n of
+                      NKContract -> 1.0
+                      _ -> if fgnHasExpensiveOp n then 8.0 else 2.0
+                 in max 1.0e8 (basePeak * occ / opDiv)
               else
                 let (nCores, simdLanes) = case p1HardwareProfile cfg of
                       HWProfileCPU cp ->
@@ -1075,9 +1105,15 @@ buildPhase1MILP cfg fg = do
       launchCost = timeScale * icLaunchLatency cm
       -- Sequential CPU loops run inline inside the same C function (~3 ns loop
       -- setup) rather than paying Argobots parallel dispatch or CUDA launch latency.
+      -- On CUDA, tiny megakernel-eligible NKFor nodes (<= 256 elems) are amortized
+      -- into single-CTA megakernels by groupMegaClusters, so discount launch cost
+      -- to prevent pathological multi-index recomputation of expensive math.
       launchCostOf n =
         if p1TargetCUDA cfg
-          then launchCost
+          then
+            if fgnKind n == NKFor && fgnNumElems n <= 256
+              then 0.2 * launchCost
+              else launchCost
           else
             if p1UseParallel cfg && fgnNumElems n >= 256
               then launchCost
@@ -1149,11 +1185,13 @@ buildPhase1MILP cfg fg = do
             cc = compCostTotal srcN
             unitInl = cc + inlineEdgeUnitCost srcN dstN (fgeStridePenalty e)
          in rm * IM.findWithDefault 1.0 (fgeDst e) minMuls * unitInl
-      inClusDeg =
+      inEdgeAdj =
         foldl'
-          (\m e -> if fgeCanCluster e then IM.insertWith (+) (fgeDst e) (1 :: Int) m else m)
+          (\m e -> IM.insertWith (++) (fgeDst e) [e] m)
           IM.empty
           edges
+      isContractOpRole (RoleContractOp _) = True
+      isContractOpRole _ = False
       baseEdgeCanInline e
         | not (fgeCanInline e) = False
         | fgnIsContigView (fgNodes fg IM.! fgeSrc e) = True
@@ -1161,10 +1199,91 @@ buildPhase1MILP cfg fg = do
             let srcN = fgNodes fg IM.! fgeSrc e
                 dstN = fgNodes fg IM.! fgeDst e
                 rm = relEdgeMult e
+                isContractOp = any isContractOpRole (Set.toList (fgeRoles e))
+                astMult = if isContractOp then 1 else max 1 (min 32 (round rm :: Int))
                 cc = compCostTotal srcN
                 minInlCost = minInlineEdgeCost e
                 maxMatCost = cc + writeCostOf srcN + launchCostOf srcN + readCostOf srcN dstN (fgeMult e)
-             in not (rm > 1.5 && cc > 0.0 && minInlCost > 2.5 * maxMatCost)
+                srcOuts = IM.findWithDefault [] (fgeSrc e) outAdjAll
+                -- Guardrails preventing exponential AST/code blowup & redundant
+                -- recomputation of transcendentals/PRNGs across multi-index fanouts
+                -- or tiled contraction leaf prologues (quaternions, pca-whitening,
+                -- mcmc, raytrace, fft-conv-deblur).
+                expensiveMultiRef = fgnComputeCost srcN >= 20.0 && rm >= 1.8
+                largeAstMultiRef = not isContractOp && fgnAstSize srcN >= 24 && rm >= 1.9
+                singleEdgeAstBlowup = not isContractOp && fgnAstSize srcN * astMult > 160
+                expensiveContractProl =
+                  isContractOp
+                    && fgnHasExpensiveOp srcN
+                    && (rm > 1.05 || length srcOuts >= 2)
+             in not
+                  ( (rm > 1.5 && cc > 0.0 && minInlCost > 2.5 * maxMatCost)
+                      || expensiveMultiRef
+                      || largeAstMultiRef
+                      || singleEdgeAstBlowup
+                      || expensiveContractProl
+                  )
+      -- Topological bound on transitive expanded AST size when pull-inlining chains
+      -- of non-view nodes, plus barrier-crossing deferred-epilogue checkpointing
+      -- (caps unbounded live-vector accumulation across barrier stages, e.g. 24-step CG).
+      transAstMap =
+        let step acc nid =
+              let n = fgNodes fg IM.! nid
+                  inAst =
+                    sum
+                      [ let srcN = fgNodes fg IM.! fgeSrc e
+                            isContractOp = any isContractOpRole (Set.toList (fgeRoles e))
+                            astMult = if isContractOp then 1 else max 1 (min 32 (round (relEdgeMult e) :: Int))
+                         in if baseEdgeCanInline e && not (fgnIsContigView srcN)
+                              then min 240 (astMult * IM.findWithDefault (fgnAstSize srcN) (fgeSrc e) acc)
+                              else 0
+                        | e <- IM.findWithDefault [] nid inEdgeAdj
+                      ]
+               in IM.insert nid (min 400 (fgnAstSize n + inAst)) acc
+         in foldl' step IM.empty (map fgnId nodes)
+      baseEstPiMap =
+        let step acc nid =
+              let nonClusPreds =
+                    [ fgeSrc e
+                      | e <- IM.findWithDefault [] nid inEdgeAdj,
+                        not (fgeCanCluster e),
+                        not (baseEdgeCanInline e),
+                        fgnKind (fgNodes fg IM.! fgeSrc e) /= NKInput
+                    ]
+                  lo = case nonClusPreds of
+                    [] -> 0 :: Int
+                    ps -> min maxRank (1 + maximum [IM.findWithDefault 0 p acc | p <- ps])
+               in IM.insert nid lo acc
+         in foldl' step IM.empty (map fgnId nodes)
+      (_, deferBreakEdges) =
+        let maxDeferSpan = 4 :: Int
+            step (spanMap, breaks) nid =
+              let dstN = fgNodes fg IM.! nid
+                  dstPi = IM.findWithDefault 0 nid baseEstPiMap
+                  goEdge (bestSpan, brk) e =
+                    let srcId = fgeSrc e
+                        srcN = fgNodes fg IM.! srcId
+                        srcPi = IM.findWithDefault 0 srcId baseEstPiMap
+                        srcSpan = IM.findWithDefault 0 srcId spanMap
+                     in if fgeCanCluster e && fgnKind srcN == NKFor && fgnKind dstN == NKFor && not (fgnIsContigView srcN)
+                          then
+                            if dstPi > srcPi
+                              then
+                                let cand = srcSpan + 1
+                                 in if cand >= maxDeferSpan
+                                      then (bestSpan, Set.insert (srcId, nid) brk)
+                                      else (max bestSpan cand, brk)
+                              else (max bestSpan srcSpan, brk)
+                          else (bestSpan, brk)
+                  (mySpan, breaks') = foldl' goEdge (0, breaks) (IM.findWithDefault [] nid inEdgeAdj)
+               in (IM.insert nid mySpan spanMap, breaks')
+         in foldl' step (IM.empty, Set.empty) (map fgnId nodes)
+      effCanCluster e = fgeCanCluster e && not (Set.member (fgeSrc e, fgeDst e) deferBreakEdges)
+      inClusDeg =
+        foldl'
+          (\m e -> if effCanCluster e then IM.insertWith (+) (fgeDst e) (1 :: Int) m else m)
+          IM.empty
+          edges
       canRelayMap =
         let revIds = reverse (map fgnId nodes)
             step acc vid =
@@ -1172,7 +1291,8 @@ buildPhase1MILP cfg fg = do
                   vOuts = IM.findWithDefault [] vid outAdjAll
                   edgeOk oe =
                     baseEdgeCanInline oe
-                      && ( not (fgeCanCluster oe && length vOuts == 1)
+                      && not (Set.member (fgeSrc oe, fgeDst oe) deferBreakEdges)
+                      && ( not (effCanCluster oe && length vOuts == 1)
                              || fgnIsContigView vNode
                              || IM.findWithDefault False (fgeDst oe) acc
                          )
@@ -1201,8 +1321,22 @@ buildPhase1MILP cfg fg = do
          in foldl' step IM.empty revIds
       effCanInline e
         | not (baseEdgeCanInline e) = False
+        | Set.member (fgeSrc e, fgeDst e) deferBreakEdges = False
         | fgnIsContigView (fgNodes fg IM.! fgeSrc e) = True
-        | fgeCanCluster e
+        | let srcN = fgNodes fg IM.! fgeSrc e
+              estSrcAst = IM.findWithDefault (fgnAstSize srcN) (fgeSrc e) transAstMap
+              isContractOp = any isContractOpRole (Set.toList (fgeRoles e))
+              rm = relEdgeMult e
+              astMult = if isContractOp then 1 else max 1 (min 32 (round rm :: Int))
+              expanded = estSrcAst * astMult
+           in not isContractOp && expanded > 200 && (rm > 1.05 || estSrcAst > 180) =
+            False
+        | let srcN = fgNodes fg IM.! fgeSrc e
+              srcOuts = IM.findWithDefault [] (fgeSrc e) outAdjAll
+              totOutRel = sum [relEdgeMult oe | oe <- srcOuts]
+           in fgnHasExpensiveOp srcN && length srcOuts >= 2 && totOutRel > 2.2 =
+            False
+        | effCanCluster e
             && length (IM.findWithDefault [] (fgeSrc e) outAdjAll) == 1
             && not (IM.findWithDefault False (fgeDst e) canRelayMap) =
             False
@@ -1247,7 +1381,7 @@ buildPhase1MILP cfg fg = do
                     [ fgeSrc e
                       | e <- edges,
                         fgeDst e == nid,
-                        not (fgeCanCluster e),
+                        not (effCanCluster e),
                         not (effCanInline e),
                         fgnKind (fgNodes fg IM.! fgeSrc e) /= NKInput
                     ]
@@ -1304,7 +1438,7 @@ buildPhase1MILP cfg fg = do
           v <- addBinaryVar spillBonus
           pure ((fgeSrc e, fgeDst e), v)
         | e <- edges,
-          fgeCanCluster e
+          effCanCluster e
       ]
   let xMap = Map.fromList xPairs
 
@@ -1351,7 +1485,7 @@ buildPhase1MILP cfg fg = do
           edges
       outClusConsMap =
         foldl'
-          (\mp e -> if fgeCanCluster e then IM.insertWith IS.union (fgeSrc e) (IS.singleton (fgeDst e)) mp else mp)
+          (\mp e -> if effCanCluster e then IM.insertWith IS.union (fgeSrc e) (IS.singleton (fgeDst e)) mp else mp)
           IM.empty
           edges
       nodeBytesOf nid =
@@ -1361,6 +1495,33 @@ buildPhase1MILP cfg fg = do
         let shProds = IS.intersection (IM.findWithDefault IS.empty u inProdsMap) (IM.findWithDefault IS.empty v inProdsMap)
             shCons = IS.intersection (IM.findWithDefault IS.empty u outClusConsMap) (IM.findWithDefault IS.empty v outClusConsMap)
          in sum (map nodeBytesOf (IS.toList shProds)) + sum (map nodeBytesOf (IS.toList shCons))
+      largeMemThreshold = 524288 :: Int -- 512 KB peak-memory horizontal fusion guard
+      largeScratchProds nid =
+        IS.filter
+          (\p -> nodeBytesOf p >= largeMemThreshold && fgnKind (fgNodes fg IM.! p) /= NKInput)
+          (IM.findWithDefault IS.empty nid inProdsMap)
+      isSmallIndexOnly nid =
+        IS.null (IM.findWithDefault IS.empty nid inProdsMap)
+          && fgnNumElems (fgNodes fg IM.! nid) <= 1024
+      peakMemBlocksHoriz u v shB =
+        let bu = nodeBytesOf u
+            bv = nodeBytesOf v
+            -- Two large (>= 512 KB) unrelated producers (e.g. pi 8MB + 8MB):
+            -- horizontally fusing forces both live simultaneously (2x peak heap!).
+            bothLargeUnrelated =
+              bu >= largeMemThreshold
+                && bv >= largeMemThreshold
+                && shB < min bu bv `div` 4
+            -- Two consumers whose >= 512 KB intermediate inputs are disjoint:
+            -- keeping them separate lets Phase-2 color reuse the first buffer for the second.
+            lu = largeScratchProds u
+            lv = largeScratchProds v
+            disjointLargeInputs =
+              not (IS.null lu)
+                && not (IS.null lv)
+                && IS.null (IS.intersection lu lv)
+                && shB < largeMemThreshold
+         in bothLargeUnrelated || disjointLargeInputs
       -- Compute transitive reachability so we only create h_uv for incomparable pairs!
       reachMap = computeReachability fg
       horizPairs =
@@ -1381,7 +1542,8 @@ buildPhase1MILP cfg fg = do
                                   not (Map.member (u, v) edgeMap),
                                   not (IS.member v (IM.findWithDefault IS.empty u reachMap)),
                                   let shB = sharedIOBytes u v,
-                                  not largeGrp || shB > 0,
+                                  not largeGrp || shB > 0 || (isSmallIndexOnly u && isSmallIndexOnly v),
+                                  not (peakMemBlocksHoriz u v shB),
                                   let nu = fgNodes fg IM.! u
                                       nv = fgNodes fg IM.! v
                                       au = nodeAnchorClass (p1TargetCUDA cfg) nu
@@ -2708,14 +2870,15 @@ reconstructClusters cfg cidBase fg sol vars chosenContractCtc nodeFlops =
                 Nothing -> pure (mkIndex rawN ix')
                 Just srcN ->
                   let srcId = fgnId srcN
-                   in if isInlined srcId dstId
-                        then inlineNodeAt srcN ix'
-                        else case (IM.lookup srcId regMap, mLV) of
-                          (Just sVar, Just lv)
-                            | (case rawNodeShape rawN of SIxUnit -> True; _ -> False) || ixIsSimpleVar lv ix' ->
-                                -- Vertical/diagonal register fusion!
-                                pure (mkScalarVar sVar (Text.pack ("fused_" <> show srcId)))
-                          _ -> pure (mkIndex rawN ix')
+                   in case (IM.lookup srcId regMap, mLV) of
+                        (Just sVar, Just lv)
+                          | (case rawNodeShape rawN of SIxUnit -> True; _ -> False) || ixIsSimpleVar lv ix' ->
+                              -- Vertical/diagonal register fusion takes priority over pull-inlining!
+                              pure (mkScalarVar sVar (Text.pack ("fused_" <> show srcId)))
+                        _ ->
+                          if isInlined srcId dstId
+                            then inlineNodeAt mLV srcN ix'
+                            else pure (mkIndex rawN ix')
             EReduce _ m s v body -> mkReduce m s v <$> go Nothing body
             EScalarPrim _ spec args -> mkScalarPrim spec <$> goHArgs mLV args
             EAnnotate _ attrs e -> mkAnnotateExpr attrs <$> go mLV e
@@ -2773,8 +2936,8 @@ reconstructClusters cfg cidBase fg sol vars chosenContractCtc nodeFlops =
               STContractUpdate sr mode <$> goSlice sA <*> goSlice sB <*> goSlice sC <*> pure tri
 
           -- Inline node `srcN` evaluated at index `ix'` (with recursive transitive inlining!)
-          inlineNodeAt :: forall j c. (TensorScalar c) => FGNode -> IxExpr j -> State Int (RawExpr c)
-          inlineNodeAt srcN ix' =
+          inlineNodeAt :: forall j c. (TensorScalar c) => Maybe Int -> FGNode -> IxExpr j -> State Int (RawExpr c)
+          inlineNodeAt mLV srcN ix' =
             case fgnRaw srcN of
               SomeRawNode (rawSrc :: RawNode k d) ->
                 case eqT @c @d of
@@ -2785,26 +2948,26 @@ reconstructClusters cfg cidBase fg sol vars chosenContractCtc nodeFlops =
                         case eqSIx (ixExprShape ix') sh of
                           Just Refl -> do
                             substBody <- substIxVarWithFresh v ix' body
-                            rewriteExpr (fgnId srcN) Nothing IM.empty substBody
+                            rewriteExpr (fgnId srcN) mLV regMap substBody
                           Nothing -> do
                             substBody <- substIxVarWithFresh v (RIxFromOrd sh (mkOrd ix')) body
-                            rewriteExpr (fgnId srcN) Nothing IM.empty substBody
+                            rewriteExpr (fgnId srcN) mLV regMap substBody
                       NReindex _ morph inner ->
                         case morph of
                           MorphIso iso ->
                             case eqSIx (ixExprShape ix') (rawNodeShape rawSrc) of
                               Just Refl ->
-                                rewriteExpr (fgnId srcN) Nothing IM.empty (mkIndex inner (RIxApplyIso iso ix'))
+                                rewriteExpr (fgnId srcN) mLV regMap (mkIndex inner (RIxApplyIso iso ix'))
                               Nothing ->
                                 let ixCast = RIxFromOrd (rawNodeShape rawSrc) (mkOrd ix')
-                                 in rewriteExpr (fgnId srcN) Nothing IM.empty (mkIndex inner (RIxApplyIso iso ixCast))
+                                 in rewriteExpr (fgnId srcN) mLV regMap (mkIndex inner (RIxApplyIso iso ixCast))
                           MorphPrism pr ->
                             case eqSIx (ixExprShape ix') (rawNodeShape rawSrc) of
                               Just Refl ->
-                                rewriteExpr (fgnId srcN) Nothing IM.empty (mkIndex inner (RIxApplyPrism pr ix'))
+                                rewriteExpr (fgnId srcN) mLV regMap (mkIndex inner (RIxApplyPrism pr ix'))
                               Nothing ->
                                 let ixCast = RIxFromOrd (rawNodeShape rawSrc) (mkOrd ix')
-                                 in rewriteExpr (fgnId srcN) Nothing IM.empty (mkIndex inner (RIxApplyPrism pr ixCast))
+                                 in rewriteExpr (fgnId srcN) mLV regMap (mkIndex inner (RIxApplyPrism pr ixCast))
                           MorphAffine aff -> do
                             dv <- freshVar
                             let dstSh = rawNodeShape inner
@@ -3052,6 +3215,11 @@ reconstructClusters cfg cidBase fg sol vars chosenContractCtc nodeFlops =
                 -- guaranteed manifest (via constraint 7b) and read from memory!
                 let reg2 = IM.singleton aid sVar
                 (postBs, _) <- buildBindingsSeq sh lv reg2 postIds
+                let preHasMan = any (\(SomeClusterBinding _ _ isM _ _ _) -> isM) preBs
+                    extraScanB =
+                      if p1TargetCUDA cfg
+                        then fgnExtraScratch anc
+                        else assocScanCPUScratchBytes preHasMan (monoidSpecAccBytes mon) (fgnNumElems anc)
                 pure $
                   ClusterAssocScan
                     cid
@@ -3066,7 +3234,8 @@ reconstructClusters cfg cidBase fg sol vars chosenContractCtc nodeFlops =
                     (isManifest aid)
                     (fgnElemBytes anc)
                     postBs
-                    (fgnExtraScratch anc)
+                    Nothing
+                    extraScanB
               _ -> error "buildAssocScanCluster: expected NAssocScan"
 
       buildScatterCluster :: Int -> [Int] -> State Int FusedCluster

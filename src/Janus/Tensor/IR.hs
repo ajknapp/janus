@@ -16,6 +16,7 @@
 {-# LANGUAGE TypeFamilies #-}
 {-# LANGUAGE TypeOperators #-}
 {-# LANGUAGE UndecidableInstances #-}
+{-# OPTIONS_GHC -Wno-orphans #-}
 
 -- | Public, AD-agnostic, differentially closed, content-addressed (Merkle
 -- SHA-256) typed DAG IR for @Janus.Tensor@.
@@ -164,6 +165,8 @@ module Janus.Tensor.IR
     mkKernelPrimOut,
     mkKernelPrimNode,
     mkAnnotateNode,
+    AffineScanAttr (..),
+    affineScanAttrKey,
   )
 where
 
@@ -182,6 +185,7 @@ import Data.Int (Int32, Int64)
 import qualified Data.IntSet as IS
 import qualified Data.Kind as K
 import qualified Data.Map.Strict as Map
+import Data.Maybe (isJust)
 import Data.Proxy (Proxy (..))
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
@@ -245,8 +249,9 @@ import Janus.Tensor.Index
     prismDigest,
     prismDst,
     sixDigest,
+    sixStaticSize,
   )
-import Janus.Tensor.Types (PrimAttrMap, emptyPrimAttrs, insertPrimAttr, lookupPrimAttr, primAttrKeys, primTagAttrKey)
+import Janus.Tensor.Types (PrimAttrKey, PrimAttrMap, PrimAttrOf, emptyPrimAttrs, insertPrimAttr, lookupPrimAttr, primAttrKey, primAttrKeys, primTagAttrKey)
 import Linear.Conjugate (Conjugate (..))
 
 --------------------------------------------------------------------------------
@@ -1324,19 +1329,330 @@ mkShapeSize :: SIx i -> RawExpr Int64
 mkShapeSize sh = EShapeSize (mkIRDigest "ShSz" [sixDigest sh] []) sh
 
 mkUnOp :: forall a. (TensorScalar a) => ScalarUnOp a -> RawExpr a -> RawExpr a
-mkUnOp op x = EUnOp (mkIRDigest "UnOp" [unOpTag op, encText (scalarName (Proxy @a))] [rawExprDigest x]) op x
+mkUnOp op x =
+  case (op, x) of
+    (UNot, ELit _ b) -> mkLit (not b)
+    (UNot, EUnOp _ UNot inner) -> inner
+    (UNeg, EUnOp _ UNeg inner) -> inner
+    (UNeg, ELit _ v)
+      | Just Refl <- eqT @a @Int64, v /= minBound -> mkLit (negate v)
+      | Just Refl <- eqT @a @Int32, v /= minBound -> mkLit (negate v)
+      | Just Refl <- eqT @a @Word64 -> mkLit (negate v)
+      | Just Refl <- eqT @a @Word32 -> mkLit (negate v)
+      | Just Refl <- eqT @a @Double, not (isNaN v) -> mkLit (negate v)
+      | Just Refl <- eqT @a @Float, not (isNaN v) -> mkLit (negate v)
+    _ -> EUnOp (mkIRDigest "UnOp" [unOpTag op, encText (scalarName (Proxy @a))] [rawExprDigest x]) op x
 
 mkBinOp :: forall a. (TensorScalar a) => ScalarBinOp a -> RawExpr a -> RawExpr a -> RawExpr a
-mkBinOp op x y = EBinOp (mkIRDigest "BinOp" [binOpTag op, encText (scalarName (Proxy @a))] [rawExprDigest x, rawExprDigest y]) op x y
+mkBinOp op x y =
+  let raw = EBinOp (mkIRDigest "BinOp" [binOpTag op, encText (scalarName (Proxy @a))] [rawExprDigest x, rawExprDigest y]) op x y
+      isPureSimple :: forall c. RawExpr c -> Bool
+      isPureSimple = \case
+        ELit {} -> True
+        EScalarVar {} -> True
+        EOrd {} -> True
+        EShapeSize {} -> True
+        EUnOp _ _ e -> isPureSimple e
+        EBinOp _ _ e1 e2 -> isPureSimple e1 && isPureSimple e2
+        ECmp _ _ e1 e2 -> isPureSimple e1 && isPureSimple e2
+        ESelect _ c t f -> isPureSimple c && isPureSimple t && isPureSimple f
+        EAnnotate _ _ e -> isPureSimple e
+        _ -> False
+      -- Recognize flat-index roundtrip: k * (e `quot` k) + (e `rem` k) == e
+      matchQuotRemAdd :: RawExpr a -> RawExpr a -> Maybe (RawExpr a)
+      matchQuotRemAdd a b =
+        case (a, b) of
+          (EBinOp _ BMul (ELit _ k1) (EBinOp _ BQuot e1 (ELit _ k2)), EBinOp _ BRem e2 (ELit _ k3))
+            | k1 == k2 && k2 == k3 && rawExprDigest e1 == rawExprDigest e2 -> Just e1
+          (EBinOp _ BMul (EBinOp _ BQuot e1 (ELit _ k2)) (ELit _ k1), EBinOp _ BRem e2 (ELit _ k3))
+            | k1 == k2 && k2 == k3 && rawExprDigest e1 == rawExprDigest e2 -> Just e1
+          _ -> Nothing
+      -- Known non-negative upper bound [0, hi) for integer expressions (Int64).
+      int64NonNegLt :: Int64 -> RawExpr Int64 -> Bool
+      int64NonNegLt bound = \case
+        ELit _ c -> c >= 0 && c < bound
+        EOrd _ ix -> maybe False (\sz -> fromIntegral sz <= bound) (sixStaticSize (ixExprShape ix))
+        EBinOp _ BRem a (ELit _ m) -> m > 0 && m <= bound && int64NonNeg a
+        EAnnotate _ _ e -> int64NonNegLt bound e
+        _ -> False
+      int64NonNeg :: RawExpr Int64 -> Bool
+      int64NonNeg = \case
+        ELit _ c -> c >= 0
+        EOrd {} -> True
+        EShapeSize {} -> True
+        EBinOp _ BAdd a b -> int64NonNeg a && int64NonNeg b
+        EBinOp _ BMul a b -> int64NonNeg a && int64NonNeg b
+        EBinOp _ BQuot a (ELit _ m) -> m > 0 && int64NonNeg a
+        EBinOp _ BRem a (ELit _ m) -> m > 0 && int64NonNeg a
+        EAnnotate _ _ e -> int64NonNeg e
+        _ -> False
+      matchMulBy :: Int64 -> RawExpr Int64 -> Maybe (RawExpr Int64)
+      matchMulBy s = \case
+        EBinOp _ BMul b (ELit _ k) | k == s -> Just b
+        EBinOp _ BMul (ELit _ k) b | k == s -> Just b
+        EBinOp _ BMul b (ELit _ k) | s > 0 && k > 0 && k `rem` s == 0 -> Just (mkBinOp BMul b (mkLit (k `quot` s)))
+        EBinOp _ BMul (ELit _ k) b | s > 0 && k > 0 && k `rem` s == 0 -> Just (mkBinOp BMul (mkLit (k `quot` s)) b)
+        _ -> Nothing
+   in case op of
+        BAnd -> case (x, y) of
+          (ELit _ True, _) -> y
+          (ELit _ False, _) -> x
+          (_, ELit _ True) -> x
+          (_, ELit _ False) -> y
+          _ | rawExprDigest x == rawExprDigest y && isPureSimple x -> x
+          _ -> raw
+        BOr -> case (x, y) of
+          (ELit _ True, _) -> x
+          (ELit _ False, _) -> y
+          (_, ELit _ True) -> y
+          (_, ELit _ False) -> x
+          _ | rawExprDigest x == rawExprDigest y && isPureSimple x -> x
+          _ -> raw
+        BAdd
+          | Just Refl <- eqT @a @Int64 ->
+              case (x, y) of
+                (ELit _ a, ELit _ b) -> mkLit (a + b)
+                (_, ELit _ 0) -> x
+                (ELit _ 0, _) -> y
+                (EBinOp _ BSub a b, c) | rawExprDigest b == rawExprDigest c && isPureSimple b -> a
+                (c, EBinOp _ BSub a b) | rawExprDigest b == rawExprDigest c && isPureSimple b -> a
+                _ -> case matchQuotRemAdd x y of
+                  Just e -> e
+                  Nothing -> maybe raw id (matchQuotRemAdd y x)
+          | Just Refl <- eqT @a @Int32 ->
+              case (x, y) of
+                (ELit _ a, ELit _ b) -> mkLit (a + b)
+                (_, ELit _ 0) -> x
+                (ELit _ 0, _) -> y
+                _ -> case matchQuotRemAdd x y of
+                  Just e -> e
+                  Nothing -> maybe raw id (matchQuotRemAdd y x)
+          | Just Refl <- eqT @a @Word64 ->
+              case (x, y) of
+                (ELit _ a, ELit _ b) -> mkLit (a + b)
+                (_, ELit _ 0) -> x
+                (ELit _ 0, _) -> y
+                _ -> raw
+          | Just Refl <- eqT @a @Word32 ->
+              case (x, y) of
+                (ELit _ a, ELit _ b) -> mkLit (a + b)
+                (_, ELit _ 0) -> x
+                (ELit _ 0, _) -> y
+                _ -> raw
+          | Just Refl <- eqT @a @Double, ELit _ a <- x, ELit _ b <- y, let r = a + b, not (isNaN r) && not (isInfinite r) -> mkLit r
+          | Just Refl <- eqT @a @Float, ELit _ a <- x, ELit _ b <- y, let r = a + b, not (isNaN r) && not (isInfinite r) -> mkLit r
+          | otherwise -> raw
+        BSub
+          | Just Refl <- eqT @a @Int64 ->
+              case (x, y) of
+                (ELit _ a, ELit _ b) -> mkLit (a - b)
+                (_, ELit _ 0) -> x
+                (EBinOp _ BAdd a b, c)
+                  | rawExprDigest a == rawExprDigest c && isPureSimple a -> b
+                  | rawExprDigest b == rawExprDigest c && isPureSimple b -> a
+                (EBinOp _ BSub a b, c)
+                  | rawExprDigest a == rawExprDigest c && isPureSimple a -> mkUnOp UNeg b
+                _ | rawExprDigest x == rawExprDigest y && isPureSimple x -> mkLit (0 :: Int64)
+                _ -> raw
+          | Just Refl <- eqT @a @Int32 ->
+              case (x, y) of
+                (ELit _ a, ELit _ b) -> mkLit (a - b)
+                (_, ELit _ 0) -> x
+                _ | rawExprDigest x == rawExprDigest y && isPureSimple x -> mkLit (0 :: Int32)
+                _ -> raw
+          | Just Refl <- eqT @a @Word64 ->
+              case (x, y) of
+                (ELit _ a, ELit _ b) -> mkLit (a - b)
+                (_, ELit _ 0) -> x
+                _ | rawExprDigest x == rawExprDigest y && isPureSimple x -> mkLit (0 :: Word64)
+                _ -> raw
+          | Just Refl <- eqT @a @Word32 ->
+              case (x, y) of
+                (ELit _ a, ELit _ b) -> mkLit (a - b)
+                (_, ELit _ 0) -> x
+                _ | rawExprDigest x == rawExprDigest y && isPureSimple x -> mkLit (0 :: Word32)
+                _ -> raw
+          | Just Refl <- eqT @a @Double, ELit _ a <- x, ELit _ b <- y, let r = a - b, not (isNaN r) && not (isInfinite r) -> mkLit r
+          | Just Refl <- eqT @a @Float, ELit _ a <- x, ELit _ b <- y, let r = a - b, not (isNaN r) && not (isInfinite r) -> mkLit r
+          | otherwise -> raw
+        BMul
+          | Just Refl <- eqT @a @Int64 ->
+              case (x, y) of
+                (ELit _ a, ELit _ b) -> mkLit (a * b)
+                (_, ELit _ 1) -> x
+                (ELit _ 1, _) -> y
+                (_, ELit _ 0) -> y
+                (ELit _ 0, _) -> x
+                _ -> raw
+          | Just Refl <- eqT @a @Int32 ->
+              case (x, y) of
+                (ELit _ a, ELit _ b) -> mkLit (a * b)
+                (_, ELit _ 1) -> x
+                (ELit _ 1, _) -> y
+                (_, ELit _ 0) -> y
+                (ELit _ 0, _) -> x
+                _ -> raw
+          | Just Refl <- eqT @a @Word64 ->
+              case (x, y) of
+                (ELit _ a, ELit _ b) -> mkLit (a * b)
+                (_, ELit _ 1) -> x
+                (ELit _ 1, _) -> y
+                (_, ELit _ 0) -> y
+                (ELit _ 0, _) -> x
+                _ -> raw
+          | Just Refl <- eqT @a @Word32 ->
+              case (x, y) of
+                (ELit _ a, ELit _ b) -> mkLit (a * b)
+                (_, ELit _ 1) -> x
+                (ELit _ 1, _) -> y
+                (_, ELit _ 0) -> y
+                (ELit _ 0, _) -> x
+                _ -> raw
+          | Just Refl <- eqT @a @Double ->
+              case (x, y) of
+                (ELit _ a, ELit _ b) | let r = a * b, not (isNaN r) && not (isInfinite r) -> mkLit r
+                (_, ELit _ 1.0) -> x
+                (ELit _ 1.0, _) -> y
+                _ -> raw
+          | Just Refl <- eqT @a @Float ->
+              case (x, y) of
+                (ELit _ a, ELit _ b) | let r = a * b, not (isNaN r) && not (isInfinite r) -> mkLit r
+                (_, ELit _ 1.0) -> x
+                (ELit _ 1.0, _) -> y
+                _ -> raw
+          | otherwise -> raw
+        BDiv
+          | Just Refl <- eqT @a @Double ->
+              case (x, y) of
+                (ELit _ a, ELit _ b) | b /= 0, let r = a / b, not (isNaN r) && not (isInfinite r) -> mkLit r
+                (_, ELit _ 1.0) -> x
+                _ -> raw
+          | Just Refl <- eqT @a @Float ->
+              case (x, y) of
+                (ELit _ a, ELit _ b) | b /= 0, let r = a / b, not (isNaN r) && not (isInfinite r) -> mkLit r
+                (_, ELit _ 1.0) -> x
+                _ -> raw
+          | otherwise -> raw
+        BQuot
+          | Just Refl <- eqT @a @Int64 ->
+              case (x, y) of
+                (ELit _ a, ELit _ b) | b /= 0 && not (a == minBound && b == -1) -> mkLit (a `quot` b)
+                (_, ELit _ 1) -> x
+                (_, ELit _ s)
+                  | s > 0, int64NonNegLt s x -> mkLit (0 :: Int64)
+                  | s > 0, Just b <- matchMulBy s x -> b
+                  | s > 0, EBinOp _ BAdd a m <- x, int64NonNegLt s a, Just b <- matchMulBy s m, int64NonNeg b -> b
+                  | s > 0, EBinOp _ BAdd m a <- x, int64NonNegLt s a, Just b <- matchMulBy s m, int64NonNeg b -> b
+                _ -> raw
+          | Just Refl <- eqT @a @Int32 ->
+              case (x, y) of
+                (ELit _ a, ELit _ b) | b /= 0 && not (a == minBound && b == -1) -> mkLit (a `quot` b)
+                (_, ELit _ 1) -> x
+                _ -> raw
+          | Just Refl <- eqT @a @Word64 ->
+              case (x, y) of
+                (ELit _ a, ELit _ b) | b /= 0 -> mkLit (a `quot` b)
+                (_, ELit _ 1) -> x
+                _ -> raw
+          | Just Refl <- eqT @a @Word32 ->
+              case (x, y) of
+                (ELit _ a, ELit _ b) | b /= 0 -> mkLit (a `quot` b)
+                (_, ELit _ 1) -> x
+                _ -> raw
+          | otherwise -> raw
+        BRem
+          | Just Refl <- eqT @a @Int64 ->
+              case (x, y) of
+                (ELit _ a, ELit _ b) | b /= 0 && not (a == minBound && b == -1) -> mkLit (a `rem` b)
+                (_, ELit _ 1) -> mkLit (0 :: Int64)
+                (_, ELit _ s)
+                  | s > 0, int64NonNegLt s x -> x
+                  | s > 0, Just _ <- matchMulBy s x -> mkLit (0 :: Int64)
+                  | s > 0, EBinOp _ BAdd a m <- x, int64NonNegLt s a, Just b <- matchMulBy s m, int64NonNeg b -> a
+                  | s > 0, EBinOp _ BAdd m a <- x, int64NonNegLt s a, Just b <- matchMulBy s m, int64NonNeg b -> a
+                _ -> raw
+          | Just Refl <- eqT @a @Int32 ->
+              case (x, y) of
+                (ELit _ a, ELit _ b) | b /= 0 && not (a == minBound && b == -1) -> mkLit (a `rem` b)
+                (_, ELit _ 1) -> mkLit (0 :: Int32)
+                _ -> raw
+          | Just Refl <- eqT @a @Word64 ->
+              case (x, y) of
+                (ELit _ a, ELit _ b) | b /= 0 -> mkLit (a `rem` b)
+                (_, ELit _ 1) -> mkLit (0 :: Word64)
+                _ -> raw
+          | Just Refl <- eqT @a @Word32 ->
+              case (x, y) of
+                (ELit _ a, ELit _ b) | b /= 0 -> mkLit (a `rem` b)
+                (_, ELit _ 1) -> mkLit (0 :: Word32)
+                _ -> raw
+          | otherwise -> raw
+        _ -> raw
 
 mkCmp :: forall a. (TensorScalar a, Ord a) => ScalarCmpOp -> RawExpr a -> RawExpr a -> RawExpr Bool
-mkCmp op x y = ECmp (mkIRDigest "Cmp" [cmpOpTag op, encText (scalarName (Proxy @a))] [rawExprDigest x, rawExprDigest y]) op x y
+mkCmp op x y =
+  let isIntOrBool =
+        isJust (eqT @a @Int64)
+          || isJust (eqT @a @Int32)
+          || isJust (eqT @a @Word64)
+          || isJust (eqT @a @Word32)
+          || isJust (eqT @a @Bool)
+      isPureSimple :: RawExpr a -> Bool
+      isPureSimple = \case
+        ELit {} -> True
+        EScalarVar {} -> True
+        EOrd {} -> True
+        EShapeSize {} -> True
+        EUnOp _ _ e -> isPureSimple e
+        EBinOp _ _ e1 e2 -> isPureSimple e1 && isPureSimple e2
+        EAnnotate _ _ e -> isPureSimple e
+        _ -> False
+   in case (x, y) of
+        (ELit _ a, ELit _ b) ->
+          mkLit $ case op of
+            CEq -> a == b
+            CNe -> a /= b
+            CLt -> a < b
+            CLe -> a <= b
+            CGt -> a > b
+            CGe -> a >= b
+        _
+          | isIntOrBool && rawExprDigest x == rawExprDigest y && isPureSimple x ->
+              mkLit $ case op of
+                CEq -> True
+                CLe -> True
+                CGe -> True
+                CNe -> False
+                CLt -> False
+                CGt -> False
+          | otherwise ->
+              ECmp (mkIRDigest "Cmp" [cmpOpTag op, encText (scalarName (Proxy @a))] [rawExprDigest x, rawExprDigest y]) op x y
 
 mkSelect :: forall a. (TensorScalar a) => RawExpr Bool -> RawExpr a -> RawExpr a -> RawExpr a
-mkSelect c t f = ESelect (mkIRDigest "Sel" [encText (scalarName (Proxy @a))] [rawExprDigest c, rawExprDigest t, rawExprDigest f]) c t f
+mkSelect c t f =
+  case c of
+    ELit _ True -> t
+    ELit _ False -> f
+    _
+      | rawExprDigest t == rawExprDigest f -> t
+      | Just Refl <- eqT @a @Bool, ELit _ True <- t, ELit _ False <- f -> c
+      | Just Refl <- eqT @a @Bool, ELit _ False <- t, ELit _ True <- f -> mkUnOp UNot c
+      | ESelect _ c' t1 _ <- t, rawExprDigest c == rawExprDigest c' -> mkSelect c t1 f
+      | ESelect _ c' _ f2 <- f, rawExprDigest c == rawExprDigest c' -> mkSelect c t f2
+      | otherwise ->
+          ESelect (mkIRDigest "Sel" [encText (scalarName (Proxy @a))] [rawExprDigest c, rawExprDigest t, rawExprDigest f]) c t f
 
 mkIf :: forall a. (TensorScalar a) => RawExpr Bool -> RawExpr a -> RawExpr a -> RawExpr a
-mkIf c t f = EIf (mkIRDigest "If" [encText (scalarName (Proxy @a))] [rawExprDigest c, rawExprDigest t, rawExprDigest f]) c t f
+mkIf c t f =
+  case c of
+    ELit _ True -> t
+    ELit _ False -> f
+    _
+      | rawExprDigest t == rawExprDigest f -> t
+      | EIf _ c' t1 _ <- t, rawExprDigest c == rawExprDigest c' -> mkIf c t1 f
+      | EIf _ c' _ f2 <- f, rawExprDigest c == rawExprDigest c' -> mkIf c t f2
+      | otherwise ->
+          EIf (mkIRDigest "If" [encText (scalarName (Proxy @a))] [rawExprDigest c, rawExprDigest t, rawExprDigest f]) c t f
 
 mkLet :: forall a b. (TensorScalar a, TensorScalar b) => Int -> RawExpr a -> RawExpr b -> RawExpr b
 mkLet vid rhs body =
@@ -2089,3 +2405,20 @@ reifyMonoid =
       rhsVal = fromStorageExpr (ExprConst (mkScalarVar @(TensorStorage m) vR "mon_r")) :: m
       combRaw = unExpr (toStorageExpr (lhsVal <> rhsVal)) 2
    in mkMonoidSpec emptyRaw vL vR combRaw
+
+-- | Built-in annotation payload recording the @(a, b)@ operand nodes of a
+-- parallel associative affine recurrence scan @h[t] = a[t] * h[t-1] + b[t]@
+-- implemented via 'NAssocScan' over 'SIMDPair' @(a, b)@, enabling exact
+-- barrier-free O(log N) Forward, Reverse, and DOF differentiation.
+data AffineScanAttr where
+  AffineScanAttr ::
+    (TensorScalar a) =>
+    !(SIx i) ->
+    !(RawNode i a) ->
+    !(RawNode i a) ->
+    AffineScanAttr
+
+type instance PrimAttrOf "affine_scan_op" = AffineScanAttr
+
+affineScanAttrKey :: PrimAttrKey AffineScanAttr
+affineScanAttrKey = primAttrKey @"affine_scan_op"
