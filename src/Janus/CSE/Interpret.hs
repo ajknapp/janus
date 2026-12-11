@@ -48,7 +48,7 @@ import Data.Proxy (Proxy (..))
 import Data.Type.Equality ((:~:) (Refl), testEquality)
 import GHC.TypeNats (natVal)
 import Janus.Backend.C.CUDA.SharedMem (CmdSharedMem (..))
-import Janus.Backend.C.CUDA.Types (CUDAThreadInfo (..))
+import Janus.Backend.C.CUDA.Types (CUDAThreadInfo (..), CmdSync (..))
 import Janus.Backend.C.Target (TargetFeatureMap)
 import Janus.CSE.Optimize
 import Janus.CSE.Types
@@ -249,12 +249,13 @@ interpretCSEMWithEnvAndFeatures ::
   CSEEnv m e ->
   CSEM m e res ->
   m (CSETargetVal e res)
-interpretCSEMWithEnvAndFeatures tfm env0 mAct =
-  interpCSEMWith
-    tfm
-    (\envFinal ret -> interpretCSEReturn @e @res (interpretCSEExpWithEnv envFinal) ret)
-    env0
-    mAct
+interpretCSEMWithEnvAndFeatures tfm env0 (CSEM buildFn) =
+  let (_, tree) = buildFn tfm 0
+   in interpProgTreeWith
+        tfm
+        (\envFinal ret -> interpretCSEReturn @e @res (interpretCSEExpWithEnv envFinal) ret)
+        env0
+        (dedupSyncProgTree True tree)
 
 interpProgTreeWith ::
   forall m e res out.
@@ -419,6 +420,12 @@ interpStm tfm env = \case
             . insertEnvVar (_cudaThreadInfoGridDimZ tiVars) (_cudaThreadInfoGridDimZ tiVals)
             $ env
     pure env'
+  StmSync k -> do
+    case k of
+      SyncWarp -> syncWarp
+      SyncBlock -> syncBlock
+      SyncGrid -> syncGrid
+    pure env
   StmFixCall vids mfd callArgs -> do
     let tgtArgs = evalHArgsWith env callArgs
         funKey = mfdKey mfd

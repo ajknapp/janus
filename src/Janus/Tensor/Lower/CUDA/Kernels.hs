@@ -75,6 +75,7 @@ where
 
 import Control.Monad (forM_, when)
 import Control.Monad.Reader (ask)
+import Data.Complex (Complex)
 import Data.Int (Int32, Int64)
 import Data.Proxy (Proxy (..))
 import Data.Type.Equality ((:~:) (Refl))
@@ -104,6 +105,7 @@ import Janus.Expression.Cast (ExpIntegralCast (..), ExpPtrCast (..))
 import Janus.Expression.Cond (ExpCond (..))
 import Janus.Expression.Eq (ExpEq (..))
 import Janus.Expression.Integral (ExpIntegral (..))
+import Janus.Expression.Math (ExpComplex (..))
 import Janus.Expression.Ord (ExpOrd (..))
 import Janus.Expression.SIMD (CmdSIMDMem (..), ExpSIMD (..), ExpSIMDVec (..))
 import Janus.SPMD.Types (ExpPair (..), SIMDPair)
@@ -1606,7 +1608,11 @@ monoidSupportsWarpShfl _ =
                 Just Refl -> True
                 Nothing -> case eqT @acc @(SIMDPair Double Double) of
                   Just Refl -> True
-                  Nothing -> False
+                  Nothing -> case eqT @acc @(Complex Float) of
+                    Just Refl -> True
+                    Nothing -> case eqT @acc @(Complex Double) of
+                      Just Refl -> True
+                      Nothing -> False
 
 -- | Warp-level synchronous butterfly reduction using @__shfl_down_sync@
 -- across all 32 lanes of a warp. Supports all native hardware shuffle scalars
@@ -1638,7 +1644,11 @@ cudaWarpReduceVal combineM v0 =
                 Just Refl -> (,) True <$> shflReducePair @Float v0
                 Nothing -> case eqT @acc @(SIMDPair Double Double) of
                   Just Refl -> (,) True <$> shflReducePair @Double v0
-                  Nothing -> pure (False, v0)
+                  Nothing -> case eqT @acc @(Complex Float) of
+                    Just Refl -> (,) True <$> shflReduceComplex @Float v0
+                    Nothing -> case eqT @acc @(Complex Double) of
+                      Just Refl -> (,) True <$> shflReduceComplex @Double v0
+                      Nothing -> pure (False, v0)
   where
     fullMask = 0xffffffff :: e Word32
     deltas = [16, 8, 4, 2, 1 :: Int32]
@@ -1671,6 +1681,22 @@ cudaWarpReduceVal combineM v0 =
               go nxt ds
          in go val0 deltas
 
+    shflReduceComplex ::
+      forall s.
+      (acc ~ Complex s, TensorScalar s, CmdWarpShuffle m e s, ExpComplex e s) =>
+      e (Complex s) ->
+      m (e (Complex s))
+    shflReduceComplex val0 =
+      withJanusType @s @e $
+        let go :: e (Complex s) -> [Int32] -> m (e (Complex s))
+            go acc [] = pure acc
+            go acc (d : ds) = do
+              oRe <- shflDownSync fullMask (rePart acc) (fromIntegral d)
+              oIm <- shflDownSync fullMask (imPart acc) (fromIntegral d)
+              nxt <- combineM acc (mkComplex oRe oIm)
+              go nxt ds
+         in go val0 deltas
+
 -- | Warp-level inclusive associative scan using @__shfl_up_sync@ across all 32
 -- lanes of a warp (preserves strict left-to-right order for non-commutative
 -- monoids; 5 register instructions and zero shared memory or block barriers).
@@ -1699,7 +1725,11 @@ cudaWarpScanInclusiveVal combineM lane v0 =
                   Just Refl -> (,) True <$> shflScanPair @Float v0
                   Nothing -> case eqT @acc @(SIMDPair Double Double) of
                     Just Refl -> (,) True <$> shflScanPair @Double v0
-                    Nothing -> pure (False, v0)
+                    Nothing -> case eqT @acc @(Complex Float) of
+                      Just Refl -> (,) True <$> shflScanComplex @Float v0
+                      Nothing -> case eqT @acc @(Complex Double) of
+                        Just Refl -> (,) True <$> shflScanComplex @Double v0
+                        Nothing -> pure (False, v0)
   where
     fullMask = 0xffffffff :: e Word32
     deltas = [1, 2, 4, 8, 16 :: Int32]
@@ -1734,6 +1764,25 @@ cudaWarpScanInclusiveVal combineM lane v0 =
               accRef <- newRef acc
               whenM_ (lane `ge` fromIntegral d) $ do
                 comb <- combineM (mkPair o1 o2) acc
+                writeRef accRef comb
+              nxt <- readRef accRef
+              go nxt ds
+         in go val0 deltas
+
+    shflScanComplex ::
+      forall s.
+      (acc ~ Complex s, TensorScalar s, CmdWarpShuffle m e s, ExpComplex e s) =>
+      e (Complex s) ->
+      m (e (Complex s))
+    shflScanComplex val0 =
+      withJanusType @s @e $
+        let go acc [] = pure acc
+            go acc (d : ds) = do
+              oRe <- shflUpSync fullMask (rePart acc) (fromIntegral d)
+              oIm <- shflUpSync fullMask (imPart acc) (fromIntegral d)
+              accRef <- newRef acc
+              whenM_ (lane `ge` fromIntegral d) $ do
+                comb <- combineM (mkComplex oRe oIm) acc
                 writeRef accRef comb
               nxt <- readRef accRef
               go nxt ds

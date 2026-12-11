@@ -33,6 +33,7 @@ module Janus.CSE.Optimize
     -- * Direct Expression & Monadic CSE Passes
     cseExp,
     cseProgTreeWith,
+    dedupSyncProgTree,
     cseM,
     cseMWithFeatures,
 
@@ -219,6 +220,7 @@ normalizeStm = \case
   StmComputedGoto initIdx arms ->
     StmComputedGoto (normalizeExp initIdx) (map normalizeExpTree arms)
   StmCUDAAsk ti -> StmCUDAAsk ti
+  StmSync k -> StmSync k
   StmFixCall vid mfd args ->
     StmFixCall vid mfd (runIdentity (mapHArgsM (Identity . normalizeExp) args))
   where
@@ -631,6 +633,7 @@ registerItem sid idx item =
                     mapM_ regArm [b2, b4, b8, b16, b32]
             mapM_ regArm arms
           StmCUDAAsk _ -> pure ()
+          StmSync _ -> pure ()
           StmFixCall vids _ args -> do
             registerHArgsAt site args
             recordHArgVarDefs vids sid (idx + 1)
@@ -1072,6 +1075,7 @@ rewriteItem cs siteIdx act site@(UseSite sid idx) item =
                   (arms', []) -> (act, ItemStm (StmComputedGoto initIdx' arms'))
                   _ -> error "Janus.CSE.Optimize: StmComputedGoto scope mismatch"
           StmCUDAAsk ti -> (act, ItemStm (StmCUDAAsk ti))
+          StmSync k -> (act, ItemStm (StmSync k))
           StmFixCall vid mfd args ->
             (act, ItemStm (StmFixCall vid mfd (rewriteHArgs cs siteIdx act site args)))
         ItemWithRefPtr ref vid innerBlk ->
@@ -1603,6 +1607,8 @@ forwardRefsAndFoldCtrlBlock rootBlk =
                in (sub, Map.empty, out Seq.|> ItemStm (StmComputedGoto initIdx' (map goTree arms)))
             StmCUDAAsk ti ->
               (sub, rv, out Seq.|> ItemStm (StmCUDAAsk ti))
+            StmSync k ->
+              (sub, rv, out Seq.|> ItemStm (StmSync k))
             StmFixCall vid mfd args ->
               let args' = runIdentity (mapHArgsM (Identity . substExp sub) args)
                in (sub, Map.empty, out Seq.|> ItemStm (StmFixCall vid mfd args'))
@@ -1729,6 +1735,7 @@ elimDeadPureLetM retLive rootBlk =
            in (Set.union (expFVs tag) lc, ItemStm (StmSwitch tag cs' db') Seq.<| out)
         StmComputedGoto {} -> (live, item Seq.<| out)
         StmCUDAAsk {} -> (live, item Seq.<| out)
+        StmSync {} -> (live, item Seq.<| out)
         StmFixCall {} -> (live, item Seq.<| out)
       ItemWithRefPtr ref vid bb ->
         let (lb, bb') = goBlock live bb
@@ -1801,6 +1808,7 @@ copyPropBlock sub0 cuda0 blk =
         StmCUDAAsk ti
           | cudaSeen -> (sub, True, out)
           | otherwise -> (sub, True, out Seq.|> ItemStm (StmCUDAAsk ti))
+        StmSync k -> (sub, cudaSeen, out Seq.|> ItemStm (StmSync k))
         StmFixCall vid mfd args ->
           let args' = runIdentity (mapHArgsM (Identity . substExp sub) args)
            in (sub, cudaSeen, out Seq.|> ItemStm (StmFixCall vid mfd args'))
@@ -1852,6 +1860,163 @@ findFirstCUDAAsk = goBlk
       ItemWithStackBytes _ _ inner -> goBlk inner
       ItemOptimalGang _ b2 b4 b8 b16 b32 ->
         goBlk b2 <|> goBlk b4 <|> goBlk b8 <|> goBlk b16 <|> goBlk b32
+
+-- | Two-pass synchronization barrier deduplication & subsumption peephole:
+--
+-- 1. Forward pass: drops redundant adjacent barriers (e.g. 'SyncBlock' after
+--    'SyncBlock' or 'SyncGrid', 'SyncGrid' after 'SyncGrid', or any leading
+--    barrier before the first memory op in a kernel root).
+-- 2. Backward pass: drops any barrier immediately subsumed by a following
+--    equal-or-wider barrier (e.g. 'SyncBlock' followed only by pure local ops
+--    before 'SyncGrid' or kernel return, including at the tail of an @if@ or
+--    @withSharedArray@ block).
+--
+-- Pure thread-local ops ('StmLetM', 'StmNewRef', 'StmReadRef', 'StmWriteRef',
+-- 'StmCUDAAsk') preserve barrier state; all memory\/effect ops and loops reset
+-- barrier state conservatively so loop back-edges are never broken.
+dedupSyncBlock :: forall m e. Bool -> Block m e -> Block m e
+dedupSyncBlock isRoot blk0 =
+  let (_, blk1) = fwdBlock (if isRoot then Just SyncGrid else Nothing) blk0
+      (_, blk2) = bwdBlock (if isRoot then Just SyncGrid else Nothing) blk1
+   in blk2
+  where
+    isPureLocalStm :: Stm m e -> Bool
+    isPureLocalStm = \case
+      StmLetM {} -> True
+      StmNewRef {} -> True
+      StmReadRef {} -> True
+      StmWriteRef {} -> True
+      StmCUDAAsk {} -> True
+      _ -> False
+
+    minSync :: Maybe SyncKind -> Maybe SyncKind -> Maybe SyncKind
+    minSync (Just a) (Just b) = Just (min a b)
+    minSync _ _ = Nothing
+
+    fwdBlock :: Maybe SyncKind -> Block m e -> (Maybe SyncKind, Block m e)
+    fwdBlock s0 = foldl stepFwd (s0, Seq.empty)
+      where
+        stepFwd (cur, out) item = case item of
+          ItemStm stm -> case stm of
+            StmSync k
+              | Just c <- cur, c >= k -> (cur, out)
+              | otherwise -> (Just k, out Seq.|> item)
+            s | isPureLocalStm s -> (cur, out Seq.|> item)
+            StmIf c tBlk fBlk ->
+              let (stT, tBlk') = fwdBlock cur tBlk
+                  (stF, fBlk') = fwdBlock cur fBlk
+               in if Seq.null tBlk' && Seq.null fBlk' && not (emHasTrapOrFix (expMeta c))
+                    then (cur, out)
+                    else (minSync stT stF, out Seq.|> ItemStm (StmIf c tBlk' fBlk'))
+            StmWhile c ref bodyBlk ->
+              let (_, bodyBlk') = fwdBlock Nothing bodyBlk
+               in (Nothing, out Seq.|> ItemStm (StmWhile c ref bodyBlk'))
+            StmRange h lo hi vid bodyBlk ->
+              let (_, bodyBlk') = fwdBlock Nothing bodyBlk
+               in (Nothing, out Seq.|> ItemStm (StmRange h lo hi vid bodyBlk'))
+            StmSwitch tag cases defBlk ->
+              let casesRes = [(k, fwdBlock cur b) | (k, b) <- cases]
+                  (stD, defBlk') = fwdBlock cur defBlk
+                  stAll = foldl (\acc (_, (s, _)) -> minSync acc s) stD casesRes
+               in (stAll, out Seq.|> ItemStm (StmSwitch tag [(k, b') | (k, (_, b')) <- casesRes] defBlk'))
+            StmComputedGoto initIdx arms ->
+              let fwdTree = \case
+                    ProgLinear b r -> ProgLinear (snd (fwdBlock Nothing b)) r
+                    ProgOptimalGang tr b2 b4 b8 b16 b32 ->
+                      ProgOptimalGang tr (fwdTree b2) (fwdTree b4) (fwdTree b8) (fwdTree b16) (fwdTree b32)
+               in (Nothing, out Seq.|> ItemStm (StmComputedGoto initIdx (map fwdTree arms)))
+            _ -> (Nothing, out Seq.|> item)
+          ItemWithSharedArray pn vid inner ->
+            let (stIn, inner') = fwdBlock cur inner
+             in (stIn, out Seq.|> ItemWithSharedArray pn vid inner')
+          ItemWithRefPtr ref vid inner ->
+            let (_, inner') = fwdBlock Nothing inner
+             in (Nothing, out Seq.|> ItemWithRefPtr ref vid inner')
+          ItemWithString s vid inner ->
+            let (_, inner') = fwdBlock Nothing inner
+             in (Nothing, out Seq.|> ItemWithString s vid inner')
+          ItemWithStackBytes nb vid inner ->
+            let (_, inner') = fwdBlock Nothing inner
+             in (Nothing, out Seq.|> ItemWithStackBytes nb vid inner')
+          ItemOptimalGang tr b2 b4 b8 b16 b32 ->
+            ( Nothing,
+              out
+                Seq.|> ItemOptimalGang
+                  tr
+                  (snd (fwdBlock Nothing b2))
+                  (snd (fwdBlock Nothing b4))
+                  (snd (fwdBlock Nothing b8))
+                  (snd (fwdBlock Nothing b16))
+                  (snd (fwdBlock Nothing b32))
+            )
+
+    bwdBlock :: Maybe SyncKind -> Block m e -> (Maybe SyncKind, Block m e)
+    bwdBlock nxt0 blk = foldr stepBwd (nxt0, Seq.empty) (toList blk)
+      where
+        stepBwd item (nxt, out) = case item of
+          ItemStm stm -> case stm of
+            StmSync k
+              | Just n <- nxt, n >= k -> (nxt, out)
+              | otherwise -> (Just k, item Seq.<| out)
+            s | isPureLocalStm s -> (nxt, item Seq.<| out)
+            StmIf c tBlk fBlk ->
+              let (_, tBlk') = bwdBlock nxt tBlk
+                  (_, fBlk') = bwdBlock nxt fBlk
+               in if Seq.null tBlk' && Seq.null fBlk' && not (emHasTrapOrFix (expMeta c))
+                    then (nxt, out)
+                    else (Nothing, ItemStm (StmIf c tBlk' fBlk') Seq.<| out)
+            StmWhile c ref bodyBlk ->
+              let (_, bodyBlk') = bwdBlock Nothing bodyBlk
+               in (Nothing, ItemStm (StmWhile c ref bodyBlk') Seq.<| out)
+            StmRange h lo hi vid bodyBlk ->
+              let (_, bodyBlk') = bwdBlock Nothing bodyBlk
+               in (Nothing, ItemStm (StmRange h lo hi vid bodyBlk') Seq.<| out)
+            StmSwitch tag cases defBlk ->
+              let cases' = [(k, snd (bwdBlock nxt b)) | (k, b) <- cases]
+                  (_, defBlk') = bwdBlock nxt defBlk
+               in (Nothing, ItemStm (StmSwitch tag cases' defBlk') Seq.<| out)
+            StmComputedGoto initIdx arms ->
+              let bwdTree = \case
+                    ProgLinear b r -> ProgLinear (snd (bwdBlock Nothing b)) r
+                    ProgOptimalGang tr b2 b4 b8 b16 b32 ->
+                      ProgOptimalGang tr (bwdTree b2) (bwdTree b4) (bwdTree b8) (bwdTree b16) (bwdTree b32)
+               in (Nothing, ItemStm (StmComputedGoto initIdx (map bwdTree arms)) Seq.<| out)
+            _ -> (Nothing, item Seq.<| out)
+          ItemWithSharedArray pn vid inner ->
+            let (nxtIn, inner') = bwdBlock nxt inner
+             in (nxtIn, ItemWithSharedArray pn vid inner' Seq.<| out)
+          ItemWithRefPtr ref vid inner ->
+            let (_, inner') = bwdBlock Nothing inner
+             in (Nothing, ItemWithRefPtr ref vid inner' Seq.<| out)
+          ItemWithString s vid inner ->
+            let (_, inner') = bwdBlock Nothing inner
+             in (Nothing, ItemWithString s vid inner' Seq.<| out)
+          ItemWithStackBytes nb vid inner ->
+            let (_, inner') = bwdBlock Nothing inner
+             in (Nothing, ItemWithStackBytes nb vid inner' Seq.<| out)
+          ItemOptimalGang tr b2 b4 b8 b16 b32 ->
+            ( Nothing,
+              ItemOptimalGang
+                tr
+                (snd (bwdBlock Nothing b2))
+                (snd (bwdBlock Nothing b4))
+                (snd (bwdBlock Nothing b8))
+                (snd (bwdBlock Nothing b16))
+                (snd (bwdBlock Nothing b32))
+                Seq.<| out
+            )
+
+dedupSyncProgTree :: Bool -> ProgTree m e r -> ProgTree m e r
+dedupSyncProgTree isRoot = \case
+  ProgLinear blk ret -> ProgLinear (dedupSyncBlock isRoot blk) ret
+  ProgOptimalGang tr b2 b4 b8 b16 b32 ->
+    ProgOptimalGang
+      tr
+      (dedupSyncProgTree isRoot b2)
+      (dedupSyncProgTree isRoot b4)
+      (dedupSyncProgTree isRoot b8)
+      (dedupSyncProgTree isRoot b16)
+      (dedupSyncProgTree isRoot b32)
 
 --------------------------------------------------------------------------------
 -- Public Expression & Monadic CSE Entrypoints
@@ -1911,7 +2076,8 @@ cseProgTreeWith trav = goTree
                 Nothing -> copyPropBlock Map.empty False cseBlk
             cleanRet = runIdentity (trav (Identity . substExp copyMap) cseRet)
             retFVs = getConst (trav (Const . emFreeVars . expMeta) cleanRet)
-            cleanBlk = elimDeadPureLetM retFVs (elimDeadLocalRefs cleanBlk0)
+            cleanBlk1 = elimDeadPureLetM retFVs (elimDeadLocalRefs cleanBlk0)
+            cleanBlk = elimDeadPureLetM retFVs (dedupSyncBlock False cleanBlk1)
          in ProgLinear cleanBlk cleanRet
       ProgOptimalGang tr b2 b4 b8 b16 b32 ->
         ProgOptimalGang
@@ -2003,6 +2169,7 @@ maxCSEVarInTree = \case
                   maximum [maxArm b2, maxArm b4, maxArm b8, maxArm b16, maxArm b32]
            in maximum (maxCSEVarInExp initIdx : map maxArm arms)
         StmCUDAAsk _ -> -1
+        StmSync _ -> -1
         StmFixCall _ _ args -> maxCSEHArgs args
       ItemWithRefPtr _ _ b -> maxCSEBlk b
       ItemWithString _ _ b -> maxCSEBlk b
@@ -2107,6 +2274,7 @@ instantiateOptTree sub baseCounter countUsed tree
                         (remapExpTree b32)
                in StmComputedGoto (remapExp initIdx) (map remapExpTree arms)
             StmCUDAAsk ti -> StmCUDAAsk (mapCUDAThreadInfo remapVid ti)
+            StmSync k -> StmSync k
             StmFixCall vids mfd args ->
               StmFixCall
                 (runIdentity (mapHArgsM (Identity . remapVid) vids))

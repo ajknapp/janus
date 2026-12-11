@@ -2680,9 +2680,9 @@ instance (Functor m, CmdTicToc m e) => CmdTicToc (CSEM m e) (CSEExp e) where
     pure (Toc t)
 
 instance (CmdSync m) => CmdSync (CSEM m e) where
-  syncWarp = emitEffectUnit HNil (\HNil -> syncWarp)
-  syncBlock = emitEffectUnit HNil (\HNil -> syncBlock)
-  syncGrid = emitEffectUnit HNil (\HNil -> syncGrid)
+  syncWarp = emitStm (StmSync SyncWarp)
+  syncBlock = emitStm (StmSync SyncBlock)
+  syncGrid = emitStm (StmSync SyncGrid)
 
 cudaThreadInfoVarIds :: CUDAThreadInfo (VarId e)
 cudaThreadInfoVarIds =
@@ -2797,6 +2797,7 @@ instance
             (substCUDAInExp sub initIdx)
             [fmap (substCUDAInExp sub) (substCUDAInTree sub t) | t <- arms]
         StmCUDAAsk ti -> StmCUDAAsk ti
+        StmSync k -> StmSync k
         StmFixCall vid mfd args ->
           StmFixCall vid mfd (runIdentity (mapHArgsM (Identity . substCUDAInExp sub) args))
 

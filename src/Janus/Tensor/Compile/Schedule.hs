@@ -21,6 +21,7 @@ module Janus.Tensor.Compile.Schedule
     -- * Scheduled Stages & Buffer Slots
     SomeStage (..),
     stageOutputs,
+    stageReadDigests,
     stageExtraScratch,
     stageKeyDigest,
     kernelOutEntries,
@@ -29,6 +30,7 @@ module Janus.Tensor.Compile.Schedule
     ScheduledPlan (..),
     scheduleNode,
     scheduleMultiNodes,
+    repackPlanWavefront,
     splitScheduledPlanInvariant,
     collectNodeInputNames,
     iterateExtraBytes,
@@ -950,6 +952,77 @@ packIntervals reqs =
         | otherwise = findFreeOffset (max cand oEnd) sz more
    in go sorted [] Map.empty 0
 
+-- | Repack intermediate scratchpad slots of a 'ScheduledPlan' by true-RAW
+-- wavefront intervals rather than DFS post-order step indices, eliminating
+-- false WAR \/ WAW slot-reuse hazards between independent parallel branches
+-- inside cooperative single-kernel GPU execution. Also recursively repacks
+-- nested 'NIterate' step plans and updates 'stExtraScratch' accordingly.
+repackPlanWavefront :: PlanConfig -> DimEnv -> ScheduledPlan -> ScheduledPlan
+repackPlanWavefront planCfg dEnv plan =
+  let updateStage stg = case stg of
+        SomeStage dig node@(NIterate _ _ _ st diag _ stepBody) nEl eB mTr _ ->
+          let stSize = sixEvalSize dEnv st
+              diagSize = sixEvalSize dEnv diag
+              bufBytes = align64 (max 1 (stSize + diagSize) * eB)
+              stepPlan0 = repackPlanWavefront planCfg dEnv (scheduleNode planCfg dEnv stepBody)
+              varIns = Set.fromList [iterStepInputName, iterStateInputName]
+              stepScratch = case splitScheduledPlanInvariant varIns stepPlan0 of
+                Just (_, _, totSc) -> totSc
+                Nothing -> spScratchBytes stepPlan0
+              exB' = align64 (2 * bufBytes + 64 + stepScratch)
+           in SomeStage dig node nEl eB mTr exB'
+        other -> other
+      stages' = map updateStage (spStages plan)
+      isInStg (SomeStage _ (NInput {}) _ _ _ _) = True
+      isInStg _ = False
+      inputStages = filter isInStg stages'
+      active = filter (not . isInStg) stages'
+      assignWaves [] _ acc = reverse acc
+      assignWaves (stg : rest) defW acc =
+        let rDigs = stageReadDigests stg
+            w = foldl (\best d -> maybe best (\dw -> max best (dw + 1)) (Map.lookup d defW)) 0 (Set.toList rDigs)
+            defW' = foldl (\m (d, _, _) -> Map.insert d w m) defW (stageOutputs stg)
+         in assignWaves rest defW' ((w, stg) : acc)
+      waved = assignWaves active Map.empty []
+      lastUseW =
+        foldl
+          (\m (w, stg) -> foldl (\m2 d -> Map.insertWith max d w m2) m (Set.toList (stageReadDigests stg)))
+          Map.empty
+          waved
+      collectReqs [] _ acc = reverse acc
+      collectReqs ((w, stg) : rest) seen acc =
+        let (seen', acc') =
+              foldl
+                ( \(sn, rq) (d, _, _) ->
+                    if Set.member d sn
+                      then (sn, rq)
+                      else case Map.lookup d (spSlots plan) of
+                        Just sl ->
+                          let endW = Map.findWithDefault w d lastUseW
+                           in (Set.insert d sn, (w, endW, d, bsSizeBytes sl, bsNumElems sl, bsElemBytes sl) : rq)
+                        Nothing -> (sn, rq)
+                )
+                (seen, acc)
+                (stageOutputs stg)
+         in collectReqs rest seen' acc'
+      reqs = collectReqs waved Set.empty []
+      (slotMap, interPeak) = packIntervals reqs
+      (finalStages, finalSlots, finalInterPeak) =
+        if Map.size slotMap == Map.size (spSlots plan)
+          then (inputStages <> map snd (sortOn fst waved), slotMap, interPeak)
+          else
+            ( stages',
+              spSlots plan,
+              foldl (\acc sl -> max acc (bsOffsetBytes sl + bsSizeBytes sl)) 0 (Map.elems (spSlots plan))
+            )
+      maxExtra = foldl max 0 (map stageExtraScratch stages')
+      totalScratch = align64 (finalInterPeak + maxExtra)
+   in plan
+        { spStages = finalStages,
+          spSlots = finalSlots,
+          spScratchBytes = totalScratch
+        }
+
 -- | Compute the exact peak scratchpad size in bytes required to execute a
 -- statically-sized (or 'DimEnv'-bound) 'RawNode' DAG without any heap allocation.
 planScratchBytes :: (TensorScalar a) => PlanConfig -> DimEnv -> RawNode i a -> Int
@@ -1032,13 +1105,17 @@ splitScheduledPlanInvariant variantInputs plan =
                     spScratchBytes = totalScratch
                   }
            in Just (prePlan, loopPlan, totalScratch)
-  where
-    stageDirectDeps :: SomeStage -> (Set.Set Text.Text, Set.Set Digest)
-    stageDirectDeps = \case
-      SomeStage {stNode = node} -> nodeBodyDeps node
-      SomeKernelStage {sksCall = call} -> hNodeDeps (kcArgs call)
-      SomeSTMultiStage {sstsCall = call} -> foldMap stDeps (smcStmts call)
 
+-- | Collect all non-'NInput' buffer 'Digest's directly read by a 'SomeStage'.
+stageReadDigests :: SomeStage -> Set.Set Digest
+stageReadDigests = snd . stageDirectDeps
+
+stageDirectDeps :: SomeStage -> (Set.Set Text.Text, Set.Set Digest)
+stageDirectDeps = \case
+  SomeStage {stNode = node} -> nodeBodyDeps node
+  SomeKernelStage {sksCall = call} -> hNodeDeps (kcArgs call)
+  SomeSTMultiStage {sstsCall = call} -> foldMap stDeps (smcStmts call)
+  where
     nodeRefDeps :: RawNode j b -> (Set.Set Text.Text, Set.Set Digest)
     nodeRefDeps = \case
       NInput _ nm _ -> (Set.singleton nm, Set.empty)

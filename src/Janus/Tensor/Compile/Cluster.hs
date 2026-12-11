@@ -63,6 +63,7 @@ module Janus.Tensor.Compile.Cluster
     fuseRowLocalChains,
     fuseAssocScanUnpacks,
     splitClusterPlanInvariant,
+    repackClusterPlanWavefront,
   )
 where
 
@@ -89,6 +90,7 @@ import Janus.Tensor.Compile.Schedule
     align64,
     analyzeSTMTabPlan,
     collectNodeInputNames,
+    packIntervals,
     stMultiDirectOutMap,
     stStmtsExtraBytesWithSkip,
   )
@@ -2444,3 +2446,157 @@ fuseAssocScanUnpacks aliases outCanonSet = go
           EReadMTab {} -> Nothing
           ERunSTScalar {} -> Nothing
           EGuardedAffine {} -> Nothing
+
+-- | Repack intermediate scratchpad slots of a 'ClusterPlan' by true-RAW
+-- wavefront intervals rather than DFS cluster step indices, eliminating false
+-- WAR \/ WAW slot-reuse hazards between independent parallel clusters inside
+-- cooperative single-kernel GPU execution. Leaves step-pinned plans
+-- (@not (IM.null (cpStepSlots cp))@) untouched.
+repackClusterPlanWavefront :: DimEnv -> ClusterPlan -> ClusterPlan
+repackClusterPlanWavefront dEnv cp
+  | not (IM.null (cpStepSlots cp)) = cp
+  | otherwise =
+      let aliases = cpAliases cp
+          resolveA d =
+            case Map.lookup d aliases of
+              Just d' | d' /= d -> resolveA d'
+              _ -> d
+          repackPinnedLoop pinnedDigs lp
+            | not (IM.null (cpStepSlots lp)) = lp
+            | otherwise =
+                let lpAliases = cpAliases lp
+                    resolveL d =
+                      case Map.lookup d lpAliases of
+                        Just d' | d' /= d -> resolveL d'
+                        _ -> d
+                    pinnedSlots = Map.restrictKeys (cpSlots lp) pinnedDigs
+                    ownSlots0 = Map.withoutKeys (cpSlots lp) pinnedDigs
+                    pinnedPeak =
+                      align64 $
+                        foldl (\acc sl -> max acc (bsOffsetBytes sl + bsSizeBytes sl)) 0 (Map.elems pinnedSlots)
+                    assignW [] _ _ acc = reverse acc
+                    assignW (cl : rest) defW readW acc =
+                      let rDigs = Set.map resolveL (clusterRawDeps lpAliases cl)
+                          wDigs = Set.fromList [resolveL d | (d, _, _) <- clusterManifestOutputs cl]
+                          wRaw = foldl (\best d -> maybe best (\dw -> max best (dw + 1)) (Map.lookup d defW)) 0 (Set.toList rDigs)
+                          wWaw = foldl (\best d -> maybe best (\dw -> max best (dw + 1)) (Map.lookup d defW)) wRaw (Set.toList wDigs)
+                          w = foldl (\best d -> maybe best (\rw -> max best (rw + 1)) (Map.lookup d readW)) wWaw (Set.toList wDigs)
+                          defW' = foldl (\m d -> Map.insert d w m) defW (Set.toList wDigs)
+                          readW' = foldl (\m d -> Map.insertWith max d w m) readW (Set.toList rDigs)
+                       in assignW rest defW' readW' ((w, cl) : acc)
+                    wavedL = assignW (cpClusters lp) Map.empty Map.empty []
+                    lastUseL =
+                      foldl
+                        ( \m (w, cl) ->
+                            let rDigs = Set.map resolveL (clusterRawDeps lpAliases cl)
+                                wDigs = Set.fromList [resolveL d | (d, _, _) <- clusterManifestOutputs cl]
+                             in foldl (\m2 d -> Map.insertWith max d w m2) m (Set.toList (Set.union rDigs wDigs))
+                        )
+                        Map.empty
+                        wavedL
+                    collectL [] _ acc = reverse acc
+                    collectL ((w, cl) : rest) seen acc =
+                      let outs = [resolveL d | (d, _, _) <- clusterManifestOutputs cl]
+                          (seen', acc') =
+                            foldl
+                              ( \(sn, rq) d ->
+                                  if Set.member d sn
+                                    then (sn, rq)
+                                    else case Map.lookup d ownSlots0 of
+                                      Just sl ->
+                                        let endW = Map.findWithDefault w d lastUseL
+                                         in (Set.insert d sn, (w, endW, d, bsSizeBytes sl, bsNumElems sl, bsElemBytes sl) : rq)
+                                      Nothing -> (sn, rq)
+                              )
+                              (seen, acc)
+                              outs
+                       in collectL rest seen' acc'
+                    (ownPacked, ownPeak) = packIntervals (collectL wavedL Set.empty [])
+                 in if Map.size ownPacked == Map.size ownSlots0
+                      then
+                        let shiftedOwn = Map.map (\sl -> sl {bsOffsetBytes = bsOffsetBytes sl + pinnedPeak}) ownPacked
+                            allSlots' = Map.union pinnedSlots shiftedOwn
+                            maxEx = foldl max 0 (map clusterExtraScratchBytes (cpClusters lp))
+                            totSc = align64 (pinnedPeak + ownPeak + maxEx)
+                         in lp
+                              { cpClusters = map snd (sortOn fst wavedL),
+                                cpSlots = allSlots',
+                                cpExtraOffsets = IM.empty,
+                                cpScratchBytes = max totSc (cpScratchBytes lp)
+                              }
+                      else lp
+          updateCl = \case
+            cl@(ClusterIterate {citStateShape = st, citDiagShape = diag, citElemBytes = eB, citStepPrePlan = Nothing, citStepLoopPlan = Just lp, citExtraScratchBytes = exB}) ->
+              let lp' = repackClusterPlanWavefront dEnv lp
+                  stSize = sixEvalSize dEnv st
+                  diagSize = sixEvalSize dEnv diag
+                  bufBytes = align64 (max 1 (stSize + diagSize) * eB)
+                  exB' = max exB (align64 (2 * bufBytes + 64 + cpScratchBytes lp'))
+               in cl {citStepLoopPlan = Just lp', citExtraScratchBytes = exB'}
+            cl@(ClusterIterate {citStateShape = st, citDiagShape = diag, citElemBytes = eB, citStepPrePlan = Just preP, citStepLoopPlan = Just lp, citExtraScratchBytes = exB}) ->
+              let pinnedDigs = Set.intersection (Map.keysSet (cpSlots preP)) (Map.keysSet (cpSlots lp))
+                  lp' = repackPinnedLoop pinnedDigs lp
+                  stSize = sixEvalSize dEnv st
+                  diagSize = sixEvalSize dEnv diag
+                  bufBytes = align64 (max 1 (stSize + diagSize) * eB)
+                  stepSc = max (cpScratchBytes preP) (cpScratchBytes lp')
+                  exB' = max exB (align64 (2 * bufBytes + 64 + stepSc))
+               in cl {citStepLoopPlan = Just lp', citExtraScratchBytes = exB'}
+            other -> other
+          cls' = map updateCl (cpClusters cp)
+          assignWaves [] _ _ acc = reverse acc
+          assignWaves (cl : rest) defW readW acc =
+            let rDigs = Set.map resolveA (clusterRawDeps aliases cl)
+                wDigs = Set.fromList [resolveA d | (d, _, _) <- clusterManifestOutputs cl]
+                wRaw = foldl (\best d -> maybe best (\dw -> max best (dw + 1)) (Map.lookup d defW)) 0 (Set.toList rDigs)
+                wWaw = foldl (\best d -> maybe best (\dw -> max best (dw + 1)) (Map.lookup d defW)) wRaw (Set.toList wDigs)
+                w = foldl (\best d -> maybe best (\rw -> max best (rw + 1)) (Map.lookup d readW)) wWaw (Set.toList wDigs)
+                defW' = foldl (\m d -> Map.insert d w m) defW (Set.toList wDigs)
+                readW' = foldl (\m d -> Map.insertWith max d w m) readW (Set.toList rDigs)
+             in assignWaves rest defW' readW' ((w, cl) : acc)
+          waved = assignWaves cls' Map.empty Map.empty []
+          lastUseW =
+            foldl
+              ( \m (w, cl) ->
+                  let rDigs = Set.map resolveA (clusterRawDeps aliases cl)
+                      wDigs = Set.fromList [resolveA d | (d, _, _) <- clusterManifestOutputs cl]
+                   in foldl (\m2 d -> Map.insertWith max d w m2) m (Set.toList (Set.union rDigs wDigs))
+              )
+              Map.empty
+              waved
+          collectReqs [] _ acc = reverse acc
+          collectReqs ((w, cl) : rest) seen acc =
+            let outs = [resolveA d | (d, _, _) <- clusterManifestOutputs cl]
+                (seen', acc') =
+                  foldl
+                    ( \(sn, rq) d ->
+                        if Set.member d sn
+                          then (sn, rq)
+                          else case Map.lookup d (cpSlots cp) of
+                            Just sl ->
+                              let endW = Map.findWithDefault w d lastUseW
+                               in (Set.insert d sn, (w, endW, d, bsSizeBytes sl, bsNumElems sl, bsElemBytes sl) : rq)
+                            Nothing -> (sn, rq)
+                    )
+                    (seen, acc)
+                    outs
+             in collectReqs rest seen' acc'
+          reqs = collectReqs waved Set.empty []
+          (slotMap, interPeak) = packIntervals reqs
+          (finalClusters, finalSlots, finalInterPeak, finalExtraOffs) =
+            if Map.size slotMap == Map.size (cpSlots cp)
+              then (map snd (sortOn fst waved), slotMap, interPeak, IM.empty)
+              else
+                ( cls',
+                  cpSlots cp,
+                  foldl (\acc sl -> max acc (bsOffsetBytes sl + bsSizeBytes sl)) 0 (Map.elems (cpSlots cp)),
+                  cpExtraOffsets cp
+                )
+          maxExtra = foldl max 0 (map clusterExtraScratchBytes cls')
+          totalScratch = align64 (finalInterPeak + maxExtra)
+       in cp
+            { cpClusters = finalClusters,
+              cpSlots = finalSlots,
+              cpExtraOffsets = finalExtraOffs,
+              cpScratchBytes = max totalScratch (cpScratchBytes cp)
+            }

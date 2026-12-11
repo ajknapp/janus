@@ -127,31 +127,10 @@ class CmdSync m where
 
 instance CmdSync JanusCUDAM where
   syncWarp = JanusCUDAM $ lift $ janusCFFICall Nothing "__syncwarp"
-  syncBlock = JanusCUDAM $ lift $ do
-    modifyFunction
-      ( \fn ->
-          fn
-            & jcfBlock
-              %~ flip
-                appendBlock
-                [ BlockStm (EscStm "asm volatile(\"\" ::: \"memory\");" noLoc),
-                  BlockStm (EscStm "__syncthreads();" noLoc),
-                  BlockStm (EscStm "asm volatile(\"\" ::: \"memory\");" noLoc)
-                ]
-      )
+  syncBlock = JanusCUDAM $ lift $ janusCFFICall Nothing "__syncthreads"
   syncGrid = JanusCUDAM $ lift $ do
     addHeader "cooperative_groups.h"
-    modifyFunction
-      ( \fn ->
-          fn
-            & jcfBlock
-              %~ flip
-                appendBlock
-                [ BlockStm (EscStm "asm volatile(\"\" ::: \"memory\");" noLoc),
-                  BlockStm (EscStm "cooperative_groups::this_grid().sync();" noLoc),
-                  BlockStm (EscStm "asm volatile(\"\" ::: \"memory\");" noLoc)
-                ]
-      )
+    modifyFunction (\fn -> fn & jcfBlock %~ flip appendBlock [BlockStm (EscStm "cooperative_groups::this_grid().sync();" noLoc)])
 
 --------------------------------------------------------------------------------
 -- Concrete IO and DejaFu CPU CUDA Expression & Ref Types

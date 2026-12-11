@@ -93,6 +93,7 @@ module Janus.CSE.Types
     mkExpFixCall,
 
     -- * Monadic Command & Structured Block IR (`CSEM`)
+    SyncKind (..),
     Stm (..),
     ScopeItem (..),
     Block,
@@ -144,7 +145,7 @@ import Janus.Backend.C.CUDA.CPUSIMD ()
 import Janus.Backend.C.CUDA.Kernel ()
 import Janus.Backend.C.CUDA.SharedMem (CmdSharedMem)
 import Janus.Backend.C.CUDA.SIMD.Base ()
-import Janus.Backend.C.CUDA.Types (CUDADejaFu (..), CUDAIO (..), CUDAThreadInfo, JanusCUDA (..))
+import Janus.Backend.C.CUDA.Types (CUDADejaFu (..), CUDAIO (..), CUDAThreadInfo, CmdSync, JanusCUDA (..))
 import Janus.Backend.C.LinuxX86_64.SIMD.Base ()
 import Janus.Backend.C.LinuxX86_64.Types (LinuxX86_64C)
 import Janus.Backend.C.Target (TargetFeatureMap, cudaFeatureKey, x86FeatureKey)
@@ -1068,6 +1069,15 @@ mkExpFixCall pfd args =
 
 type Block m e = Seq.Seq (ScopeItem m e)
 
+-- | Synchronization scope for 'StmSync', ordered from narrowest to widest
+-- ('SyncWarp' < 'SyncBlock' < 'SyncGrid') so barrier deduplication can
+-- eliminate redundant adjacent and subsumed barriers safely.
+data SyncKind
+  = SyncWarp
+  | SyncBlock
+  | SyncGrid
+  deriving (Eq, Ord, Show)
+
 -- | Single monadic statement inside a structured 'Block'.
 data Stm (m :: K.Type -> K.Type) (e :: K.Type -> K.Type) where
   -- | Pure expression bound to an immutable SSA variable via
@@ -1187,6 +1197,11 @@ data Stm (m :: K.Type -> K.Type) (e :: K.Type -> K.Type) where
     (MonadReader (CUDAThreadInfo e) m) =>
     -- | Record of variable identifiers receiving each @blockIdx@/@blockDim@/@threadIdx@/@gridDim@ coordinate.
     !(CUDAThreadInfo (VarId e)) ->
+    Stm m e
+  -- | Explicit GPU synchronization barrier ('syncWarp' \/ 'syncBlock' \/ 'syncGrid').
+  StmSync ::
+    (CmdSync m) =>
+    !SyncKind ->
     Stm m e
   -- | Effectful call to a monadic local recursive function defined via 'Janus.Fix.fun' or 'Janus.Constraints.localFunArgsM'.
   StmFixCall ::

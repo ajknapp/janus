@@ -15,7 +15,7 @@
 module Janus.Backend.C.CUDA.Kernel where
 
 import Control.Exception (bracket)
-import Control.Lens ((&), (.~), (^.), ix)
+import Control.Lens ((&), (%~), (.~), (^.), ix)
 import Control.Monad.Reader (ReaderT (..), lift)
 import Control.Monad.State (StateT (..), modify)
 import Data.Bits (Bits (..))
@@ -24,7 +24,9 @@ import Data.Complex (Complex)
 import Data.Functor.Identity (Identity (..))
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.Loc (noLoc)
+import Data.Monoid (appEndo)
 import Data.Proxy (Proxy (..))
+import qualified Data.Set as Set
 import Foreign.C (CDouble, CFloat, CInt, withCString)
 import Foreign.Marshal.Alloc (alloca, free, mallocBytes)
 import Foreign.Ptr (Ptr, castPtr, nullPtr, plusPtr)
@@ -635,12 +637,39 @@ addRestrictDecl :: Bool -> Decl -> Decl
 addRestrictDecl True (Ptr tqs inner loc) = Ptr (tqs <> [EscTypeQual "__restrict__" noLoc]) inner loc
 addRestrictDecl _ d = d
 
+-- | Strip @__restrict__@ from direct 1st-level pointer parameters (e.g.
+-- @uint8_t *arg_1@) whenever the kernel contains @__syncthreads@ or
+-- @this_grid().sync()@. This prevents @nvcc@ 12.9 (@cicc@) from hoisting loads
+-- of @noalias@ shared-mutable buffers across block/grid barriers while keeping
+-- @__restrict__@ on read-only pointer-to-pointer tables (@arg_0@, @arg_2@) and
+-- on sync-free kernels.
+stripDirectRestrictParam :: Param -> Param
+stripDirectRestrictParam (Param mId spec (Ptr tqs inner loc) pLoc)
+  | case inner of Ptr {} -> False; _ -> True =
+      let isRestrict (EscTypeQual "__restrict__" _) = True
+          isRestrict _ = False
+       in Param mId spec (Ptr (filter (not . isRestrict) tqs) inner loc) pLoc
+stripDirectRestrictParam p = p
+
+finalizeCUDAParams :: String -> [Param] -> JanusCM ()
+finalizeCUDAParams name revPs =
+  modify $ \s ->
+    s
+      & ix name
+        %~ ( \fn ->
+               let used = collectUsedCIds (appEndo (_jcfBlock fn) [])
+                   hasBarrier = Set.member "__syncthreads" used || Set.member "this_grid" used
+                   ps = reverse revPs
+                   ps' = if hasBarrier then map stripDirectRestrictParam ps else ps
+                in fn & jcfParams .~ Params ps' False noLoc
+           )
+
 instance (JanusCTyped a) => JanusCUDAParam (JanusCUDA a) where
   jcudaparamWithBounds fs mBounds _ name _ params (JanusCUDA a) =
     runJCCodegen (mkCUDAFuncInfoWithBounds fs mBounds name) $ do
       ps <- runJanusCUDAM params
       finishFunction a
-      modify $ \s -> s & ix name . jcfParams .~ Params (reverse ps) False noLoc
+      finalizeCUDAParams name ps
 
 instance (JanusCTyped a) => JanusCUDAParam (JanusCUDAM (JanusCUDA a)) where
   jcudaparamWithBounds fs mBounds _ name _ params ma =
@@ -648,7 +677,7 @@ instance (JanusCTyped a) => JanusCUDAParam (JanusCUDAM (JanusCUDA a)) where
       ps <- runJanusCUDAM params
       JanusCUDA a <- runJanusCUDAM ma
       finishFunction a
-      modify $ \s -> s & ix name . jcfParams .~ Params (reverse ps) False noLoc
+      finalizeCUDAParams name ps
 
 instance JanusCUDAParam (JanusCUDAM ()) where
   jcudaparamWithBounds fs mBounds _ name _ params ma =
@@ -656,7 +685,7 @@ instance JanusCUDAParam (JanusCUDAM ()) where
       ps <- runJanusCUDAM params
       runJanusCUDAM ma
       finishFunction_
-      modify $ \s -> s & ix name . jcfParams .~ Params (reverse ps) False noLoc
+      finalizeCUDAParams name ps
 
 instance (JanusCTyped a, JanusCUDAParam r) => JanusCUDAParam (JanusCUDA a -> r) where
   jcudaparamWithBounds fs mBounds restrictPtrs name n params f =
