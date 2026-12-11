@@ -17,7 +17,7 @@
 module Janus.Backend.C.CUDA.Types where
 
 import Control.Exception (bracket)
-import Control.Lens (makeLenses)
+import Control.Lens ((%~), (&), makeLenses)
 import Control.Monad.Fix (MonadFix)
 import Control.Monad.Reader (MonadReader, ReaderT (..), lift)
 import Data.Functor.Identity (Identity (..))
@@ -123,10 +123,35 @@ askCUDAFeatures = askTargetFeature cudaFeatureKey
 class CmdSync m where
   syncWarp :: m ()
   syncBlock :: m ()
+  syncGrid :: m ()
 
 instance CmdSync JanusCUDAM where
   syncWarp = JanusCUDAM $ lift $ janusCFFICall Nothing "__syncwarp"
-  syncBlock = JanusCUDAM $ lift $ janusCFFICall Nothing "__syncthreads"
+  syncBlock = JanusCUDAM $ lift $ do
+    modifyFunction
+      ( \fn ->
+          fn
+            & jcfBlock
+              %~ flip
+                appendBlock
+                [ BlockStm (EscStm "asm volatile(\"\" ::: \"memory\");" noLoc),
+                  BlockStm (EscStm "__syncthreads();" noLoc),
+                  BlockStm (EscStm "asm volatile(\"\" ::: \"memory\");" noLoc)
+                ]
+      )
+  syncGrid = JanusCUDAM $ lift $ do
+    addHeader "cooperative_groups.h"
+    modifyFunction
+      ( \fn ->
+          fn
+            & jcfBlock
+              %~ flip
+                appendBlock
+                [ BlockStm (EscStm "asm volatile(\"\" ::: \"memory\");" noLoc),
+                  BlockStm (EscStm "cooperative_groups::this_grid().sync();" noLoc),
+                  BlockStm (EscStm "asm volatile(\"\" ::: \"memory\");" noLoc)
+                ]
+      )
 
 --------------------------------------------------------------------------------
 -- Concrete IO and DejaFu CPU CUDA Expression & Ref Types

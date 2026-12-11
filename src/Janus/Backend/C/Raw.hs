@@ -108,7 +108,9 @@ data JCFunc = JCFunc
     _jcfParams :: Params,
     _jcfBlock :: Endo [BlockItem],
     _jcfExp :: Maybe Exp,
-    _jcfVarCounter :: Int
+    _jcfVarCounter :: Int,
+    _jcfSharedCurOff :: !Int,
+    _jcfSharedPeakBytes :: !Int
   }
 
 $(makeLenses ''JCFunc)
@@ -394,8 +396,9 @@ cleanupFuncBlock (Params ps _ _) items0 =
       other -> (other, False)
 
 renderJCFunc :: JCFunc -> String
-renderJCFunc (JCFunc fname headerSet typedefList _ funcSet (Just (JCType spec dec)) params block e _) =
-  let headers = foldMap (\h -> "#include <" <> h <> ">\n") headerSet
+renderJCFunc (JCFunc fname headerSet typedefList _ funcSet (Just (JCType spec dec)) params block e _ _ sharedPeak) =
+  let headerSet' = if sharedPeak > 0 then Set.insert "stdint.h" headerSet else headerSet
+      headers = foldMap (\h -> "#include <" <> h <> ">\n") headerSet'
       tdef (JCTypedef spec' name) =
         DecDef
           ( TypedefGroup
@@ -419,7 +422,11 @@ renderJCFunc (JCFunc fname headerSet typedefList _ funcSet (Just (JCType spec de
       block' = case e of
         Just _ -> appendBlock block [BlockStm $ Return e noLoc]
         Nothing -> block
-      itemsClean = cleanupFuncBlock params (appEndo block' [])
+      arenaDecl =
+        [ BlockStm (EscStm ("__shared__ __align__(16) uint8_t janus_smem_arena[" <> show sharedPeak <> "];") noLoc)
+          | sharedPeak > 0
+        ]
+      itemsClean = arenaDecl <> cleanupFuncBlock params (appEndo block' [])
       body = pretty 120 $ ppr $ Func spec (Id fname noLoc) dec params itemsClean noLoc
       externCBegin = "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n"
       externCEnd = "\n\n#ifdef __cplusplus\n}\n#endif\n"
@@ -432,7 +439,8 @@ renderJCProgram entryName funcs =
       orderedFuncs =
         filter ((/= entryName) . _jcfName) funcs
           <> filter ((== entryName) . _jcfName) funcs
-      headerSet = foldMap _jcfHeaders orderedFuncs
+      headerSet0 = foldMap _jcfHeaders orderedFuncs
+      headerSet = if any ((> 0) . _jcfSharedPeakBytes) orderedFuncs then Set.insert "stdint.h" headerSet0 else headerSet0
       headers = foldMap (\h -> "#include <" <> h <> ">\n") headerSet
       tdef (JCTypedef spec' name) =
         DecDef
@@ -463,19 +471,23 @@ renderJCProgram entryName funcs =
           inits
       isExternalProto _ = True
       extProtoSet = Set.filter isExternalProto (foldMap _jcfProtos orderedFuncs)
-      mkFuncProto (JCFunc fname _ _ _ _ (Just (JCType spec dec)) params _ _ _) =
+      mkFuncProto (JCFunc fname _ _ _ _ (Just (JCType spec dec)) params _ _ _ _ _) =
         let spec' = if fname == entryName then spec else addStaticStorage spec
          in InitGroup spec' [] [Init (Id fname noLoc) (Proto dec params noLoc) Nothing Nothing [] noLoc] noLoc
       mkFuncProto _ = error "renderJCProgram: function has no type specified!"
       extProtos = foldMap ((<> "\n") . pretty 120 . ppr . BlockDecl) extProtoSet
       localProtos = foldMap ((<> "\n") . pretty 120 . ppr . BlockDecl . mkFuncProto) orderedFuncs
       allProtos = extProtos <> localProtos
-      renderBody (JCFunc fname _ _ _ _ (Just (JCType spec dec)) params block e _) =
+      renderBody (JCFunc fname _ _ _ _ (Just (JCType spec dec)) params block e _ _ sharedPeak) =
         let spec' = if fname == entryName then spec else addStaticStorage spec
             block' = case e of
               Just _ -> appendBlock block [BlockStm $ Return e noLoc]
               Nothing -> block
-            itemsClean = cleanupFuncBlock params (appEndo block' [])
+            arenaDecl =
+              [ BlockStm (EscStm ("__shared__ __align__(16) uint8_t janus_smem_arena[" <> show sharedPeak <> "];") noLoc)
+                | sharedPeak > 0
+              ]
+            itemsClean = arenaDecl <> cleanupFuncBlock params (appEndo block' [])
          in pretty 120 $ ppr $ Func spec' (Id fname noLoc) dec params itemsClean noLoc
       renderBody _ = error "renderJCProgram: function has no type specified!"
       bodies = intercalate "\n\n" (map renderBody orderedFuncs)
@@ -533,7 +545,9 @@ defaultJCFunc name params =
       _jcfParams = params,
       _jcfBlock = mempty,
       _jcfExp = Nothing,
-      _jcfVarCounter = 0
+      _jcfVarCounter = 0,
+      _jcfSharedCurOff = 0,
+      _jcfSharedPeakBytes = 0
     }
 
 mkArgId :: Int -> Id

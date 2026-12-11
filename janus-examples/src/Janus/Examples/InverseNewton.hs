@@ -40,7 +40,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Plot
   ( PlotConfig (..),
@@ -48,19 +48,21 @@ import Janus.Examples.Common.Plot
     writeCSV,
     writeLineSVGWith,
   )
-import Janus.Examples.Common.Tensor (runIterate)
 import Janus.Tensor
   ( Expr,
+    IxDyn,
     IxExpr (IxOrd),
     IxFin,
     IxSum,
     Sum (..),
     Tab,
     VectorTab,
+    bindDim,
     castT,
     concatTab,
     emptyDimEnv,
     forIx,
+    iterateSteps,
     koggeStoneScan,
     lit,
     norm,
@@ -71,6 +73,7 @@ import Janus.Tensor
     tabFromList,
     (!),
     (.<=),
+    (:&:) (..),
   )
 import Janus.Tensor.AD
   ( hessian,
@@ -174,55 +177,37 @@ runInverseNewton opts cfg = do
   bCfg <- mkCBuildConfig opts
   let x0 = VS.fromList [1.8, -1.5, 1.4, -1.6, 1.3, -1.2 :: Double]
       vTest = VS.fromList [0.6, -0.4, 0.8, -0.3, 0.5, -0.7 :: Double]
+      maxSteps = incMaxSteps cfg
+      tol = incTol cfg
+      dEnv = bindDim "Steps" maxSteps emptyDimEnv
 
-  -- 1. Verify 3-way IHVP agreement at x0: exact ihvp == ihvpCG == solveLinear (hessian f) v
-  uExact <- runTensorWith opts bCfg emptyDimEnv (ihvp coupledObjective) x0 vTest
-  uCG <- runTensorWith opts bCfg emptyDimEnv (ihvpCG 24 0.0 coupledObjective) x0 vTest
-  uDense <- runTensorWith opts bCfg emptyDimEnv (\x v -> solveLinear (hessian coupledObjective x) v) x0 vTest
+  -- Execute 3-way IHVP checks, inverseJVP/inverseVJP roundtrips, Newton loop,
+  -- and final valueAndGrad diagnostics in ONE fused multi-output call.
+  uExact :&: uCG :&: uDense :&: jvpRoundtrip :&: vjpRoundtrip :&: xStar :&: stepDiags :&: finalDiag <-
+    runTensorMultiWith
+      opts
+      bCfg
+      dEnv
+      ( \x v ->
+          let uEx = ihvp coupledObjective x v
+              uCg = ihvpCG 24 0.0 coupledObjective x v
+              uDn = solveLinear (hessian coupledObjective x) v
+              jRT = snd (jvp invertibleFlow x (inverseJVP invertibleFlow x v))
+              vRT = snd (vjp invertibleFlow x (inverseVJP invertibleFlow x v))
+              (xFin, sDiags) = iterateSteps @(IxDyn "Steps") (newtonArmijoStep (lit tol)) x
+              (fv, gv) = valueAndGrad coupledObjective xFin
+              fDiag = tabFromList @(IxFin 2) [fv, norm gv]
+           in uEx :&: uCg :&: uDn :&: jRT :&: vRT :&: xFin :&: sDiags :&: fDiag
+      )
+      x0
+      vTest
+
   let relDiff a b = VS.maximum (VS.zipWith (\p q -> abs (p - q) / max 1.0 (abs q)) a b)
       ihvpVsDenseErr = relDiff uExact uDense
       ihvpVsCgErr = relDiff uExact uCG
-
-  -- 2. Verify zero-swell inverseJVP and inverseVJP roundtrips on invertibleFlow
-  --    J * (J^{-1} v) == v  and  J^T * (J^{-T} v) == v
-  jvpRoundtrip <-
-    runTensorWith
-      opts
-      bCfg
-      emptyDimEnv
-      (\x v -> snd (jvp invertibleFlow x (inverseJVP invertibleFlow x v)))
-      x0
-      vTest
-  vjpRoundtrip <-
-    runTensorWith
-      opts
-      bCfg
-      emptyDimEnv
-      (\x v -> snd (vjp invertibleFlow x (inverseVJP invertibleFlow x v)))
-      x0
-      vTest
-  let invJvpErr = relDiff jvpRoundtrip vTest
+      invJvpErr = relDiff jvpRoundtrip vTest
       invVjpErr = relDiff vjpRoundtrip vTest
-
-  -- 3. Compiled quadratic-convergence damped Newton loop with parallel Armijo backtracking
-  let maxSteps = incMaxSteps cfg
-      tol = incTol cfg
-  (xStar, stepDiags) <-
-    runIterate @DimIx @(IxFin 2)
-      opts
-      bCfg
-      emptyDimEnv
-      maxSteps
-      (newtonArmijoStep (lit tol))
-      x0
-  finalDiag <-
-    runTensorWith
-      opts
-      bCfg
-      emptyDimEnv
-      (\x -> let (fv, gv) = valueAndGrad coupledObjective x in tabFromList @(IxFin 2) [fv, norm gv])
-      xStar
-  let allPts =
+      allPts =
         [(k, stepDiags VS.! (2 * k), stepDiags VS.! (2 * k + 1)) | k <- [0 .. maxSteps - 1]]
           ++ [(maxSteps, finalDiag VS.! 0, finalDiag VS.! 1)]
       -- Truncate trace at first iterate meeting tolerance (matching early stopping)

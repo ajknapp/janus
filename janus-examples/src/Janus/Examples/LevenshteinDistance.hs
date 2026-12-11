@@ -39,6 +39,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
+    runTensorMultiWith,
     runTensorWith,
   )
 import Janus.Examples.Common.Plot (writeStringCSV)
@@ -174,16 +175,18 @@ levenshteinNearestMultiBatch queriesTab queryLens dictTab dictLens =
         let bestIdx = argminIx @(IxDyn "K") (\k -> distMat ! IxPair q k)
          in select (col .== 0) (castT bestIdx) (distMat ! IxPair q (IxOrd bestIdx))
 
--- | Parallel batched string-pair distance kernel for @P@ independent pairs.
+-- | Parallel batched string-pair distance kernel for @P@ independent pairs
+-- (using distinct dynamic dimension names @PA, PA1, PB, PB1@ so it fuses
+-- cleanly alongside 'levenshteinNearestMultiBatch' in a single invocation).
 levenshteinPairsBatch ::
-  TensorTab '[Dyn "P", Dyn "Q"] (Expr Int32) ->
+  TensorTab '[Dyn "P", Dyn "PA"] (Expr Int32) ->
   Tab (IxDyn "P") (Expr Int64) ->
-  TensorTab '[Dyn "P", Dyn "W"] (Expr Int32) ->
+  TensorTab '[Dyn "P", Dyn "PB"] (Expr Int32) ->
   Tab (IxDyn "P") (Expr Int64) ->
   Tab (IxDyn "P") (Expr Int32)
 levenshteinPairsBatch aTab aLens bTab bLens =
   forIx @(IxDyn "P") $ \p ->
-    levenshteinRowDP @(IxDyn "W1") @(IxDyn "Q1")
+    levenshteinRowDP @(IxDyn "PB1") @(IxDyn "PA1")
       (aLens ! p)
       (\i -> aTab ! IxPair p (IxOrd i))
       (bLens ! p)
@@ -298,15 +301,46 @@ runWithOpts opts levOpts = do
           aLens = VS.fromList (map (fromIntegral . length . fst) allPairs)
           bMat = VS.fromList (concatMap (padTo maxB . snd) allPairs)
           bLens = VS.fromList (map (fromIntegral . length . snd) allPairs)
-          dEnvPairs =
+          queries = maybe ["algoritm", "tensr", "haskel", "gradiant", "benjamn", "janus"] pure (levQuery levOpts)
+          nQ = length queries
+          qMax = max 1 (maximum (map length queries))
+          wMax = max 1 (maximum (map length dictWords))
+          qMat = VS.fromList (concatMap (padTo qMax) queries)
+          qLens = VS.fromList (map (fromIntegral . length) queries)
+          dictMat = VS.fromList (concatMap (padTo wMax) dictWords)
+          dictLens = VS.fromList (map (fromIntegral . length) dictWords)
+          dEnvAll =
             bindDim "P" nPairs
-              . bindDim "Q" maxA
-              . bindDim "Q1" (maxA + 1)
-              . bindDim "W" maxB
-              . bindDim "W1" (maxB + 1)
+              . bindDim "PA" maxA
+              . bindDim "PA1" (maxA + 1)
+              . bindDim "PB" maxB
+              . bindDim "PB1" (maxB + 1)
+              . bindDim "NumQ" nQ
+              . bindDim "Q" qMax
+              . bindDim "Q1" (qMax + 1)
+              . bindDim "K" (length dictWords)
+              . bindDim "W" wMax
+              . bindDim "W1" (wMax + 1)
               $ emptyDimEnv
-      allPairDists <- map (fromIntegral :: Int32 -> Int) . VS.toList <$> runTensorWith opts bCfg dEnvPairs levenshteinPairsBatch aMat aLens bMat bLens
-      let (dists, rest1) = splitAt (length benchPairs) allPairDists
+      allPairDistsVec :&: nearestPacked <-
+        runTensorMultiWith
+          opts
+          bCfg
+          dEnvAll
+          ( \aT aL bT bL qT qL dT dL ->
+              levenshteinPairsBatch aT aL bT bL
+                :&: levenshteinNearestMultiBatch qT qL dT dL
+          )
+          aMat
+          aLens
+          bMat
+          bLens
+          qMat
+          qLens
+          dictMat
+          dictLens
+      let allPairDists = map (fromIntegral :: Int32 -> Int) (VS.toList allPairDistsVec)
+          (dists, rest1) = splitAt (length benchPairs) allPairDists
           (symDists, triDists) = splitAt (2 * length symPairs) rest1
           dAt k = case drop k dists of (v : _) -> v; [] -> 0
           (dKitten, dSaturday, dIdentical, dEmptyBoth, dEmptyLeft, dEmptyRight, dFlaw, dGumbo) =
@@ -317,24 +351,7 @@ runWithOpts opts levOpts = do
           triplesOf _ = []
           symMismatches = length (filter (uncurry (/=)) (pairsOf symDists))
           triViolations = length (filter (\(dac, dab, dbc) -> dac > dab + dbc) (triplesOf triDists))
-      let queries = maybe ["algoritm", "tensr", "haskel", "gradiant", "benjamn", "janus"] pure (levQuery levOpts)
-          nQ = length queries
-          qMax = max 1 (maximum (map length queries))
-          wMax = max 1 (maximum (map length dictWords))
-          qMat = VS.fromList (concatMap (padTo qMax) queries)
-          qLens = VS.fromList (map (fromIntegral . length) queries)
-          dictMat = VS.fromList (concatMap (padTo wMax) dictWords)
-          dictLens = VS.fromList (map (fromIntegral . length) dictWords)
-          dEnvMulti =
-            bindDim "NumQ" nQ
-              . bindDim "Q" qMax
-              . bindDim "Q1" (qMax + 1)
-              . bindDim "K" (length dictWords)
-              . bindDim "W" wMax
-              . bindDim "W1" (wMax + 1)
-              $ emptyDimEnv
-      nearestPacked <- runTensorWith opts bCfg dEnvMulti levenshteinNearestMultiBatch qMat qLens dictMat dictLens
-      let nearestResults =
+          nearestResults =
             [ let bestIdx = fromIntegral (nearestPacked VS.! (2 * qi)) :: Int
                   bestDist = fromIntegral (nearestPacked VS.! (2 * qi + 1)) :: Int
                in (q, dictWords !! bestIdx, bestDist)

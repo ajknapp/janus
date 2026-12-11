@@ -30,7 +30,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts,
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Plot (PlotConfig (..), defaultPlotConfig, writeCSV, writeLineSVGWith)
 import Janus.Examples.Common.Tensor (clampE, maxE)
@@ -220,8 +220,7 @@ run :: CommonOpts -> IO ()
 run opts = do
   outDir <- ensureOutputDir opts
   bCfg <- mkCBuildConfig opts
-  expVec <- runTensorWith opts bCfg emptyDimEnv solveExpE
-  harmVec <- runTensorWith opts bCfg emptyDimEnv solveHarmonic
+  expVec :&: harmVec <- runTensorMultiWith opts bCfg emptyDimEnv (solveExpE :&: solveHarmonic)
 
   let approxE = expVec VS.! 0
       expSteps = round (expVec VS.! 1) :: Int

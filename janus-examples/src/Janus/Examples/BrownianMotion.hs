@@ -36,7 +36,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Image (writePNGViridis)
 import Janus.Examples.Common.Plot (writeCSV, writeLineSVG)
@@ -67,6 +67,7 @@ import Janus.Tensor
     (.<=),
     (.==),
     (.>),
+    (:&:) (..),
   )
 import System.FilePath ((</>))
 import Text.Printf (printf)
@@ -244,16 +245,35 @@ runBrownianMotion opts cfg = do
   bCfg <- mkCBuildConfig opts
   let seed = fromMaybe 42 (optSeed opts)
       (n1, l1, g2, l2) = (bcPoints1D cfg, bcLevels1D cfg, bcGridSize2D cfg, bcLevels2D cfg)
-      dEnv1D = bindDim "N1D" n1 . bindDim "L1D" l1 $ emptyDimEnv
-      dEnv2D = bindDim "H" g2 . bindDim "W" g2 . bindDim "L2D" l2 $ emptyDimEnv
-  path1D <- runTensorWith opts bCfg dEnv1D brownianMotion1D seed (fromIntegral n1)
-  sheet2D <-
+      dEnvBase =
+        bindDim "N1D" n1
+          . bindDim "L1D" l1
+          . bindDim "H" g2
+          . bindDim "W" g2
+          . bindDim "L2D" l2
+          $ emptyDimEnv
+  path1D :&: sheet2D <-
     if l2 <= 10
       then
         let nNodes = (2 ^ l2 :: Int) - 1
-            dEnvSep = bindDim "Nodes" nNodes dEnv2D
-         in runTensorWith opts bCfg dEnvSep brownianSheet2DSeparable seed (fromIntegral g2) (fromIntegral g2)
-      else runTensorWith opts bCfg dEnv2D brownianSheet2D seed (fromIntegral g2) (fromIntegral g2)
+            dEnvSep = bindDim "Nodes" nNodes dEnvBase
+         in runTensorMultiWith
+              opts
+              bCfg
+              dEnvSep
+              (\s n1E g2E -> brownianMotion1D s n1E :&: brownianSheet2DSeparable s g2E g2E)
+              seed
+              (fromIntegral n1)
+              (fromIntegral g2)
+      else
+        runTensorMultiWith
+          opts
+          bCfg
+          dEnvBase
+          (\s n1E g2E -> brownianMotion1D s n1E :&: brownianSheet2D s g2E g2E)
+          seed
+          (fromIntegral n1)
+          (fromIntegral g2)
   pure (path1D, sheet2D)
 
 -- | Run the Brownian Motion example and write CSV, SVG, and Viridis PNG outputs.

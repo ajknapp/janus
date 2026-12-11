@@ -55,7 +55,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Image (writePNGViridis)
 import Janus.Examples.Common.Plot (writeStringCSV)
@@ -78,6 +78,7 @@ import Janus.Tensor
     select,
     (!),
     (./=),
+    (:&:) (..),
   )
 import System.FilePath ((</>))
 import System.Random.SplitMix (mkSMGen, nextDouble)
@@ -318,19 +319,26 @@ runGraphPaths opts cfg = do
       dEnv = bindDim "V" n emptyDimEnv
       nRounds = max 1 (ceiling (logBase (2.0 :: Double) (fromIntegral (max 2 (n - 1)))))
 
-  -- 1) TropicalMinSR: APSP via repeated squaring + 3-hop shortest paths via contract3
-  apsp <- runTensorWith opts bCfg dEnv (semiringClosure @TropicalMinSR nRounds) (gdWeights gd)
-  dist3 <- runTensorWith opts bCfg dEnv shortestThreeHop (gdWeightsNoLoop gd)
-
-  -- 2) BooleanSR: Transitive closure + 3-hop reachability support mask
-  reach <- runTensorWith opts bCfg dEnv (boolClosureFromMask nRounds) (gdAdjRefl gd)
-  reach3 <- runTensorWith opts bCfg dEnv boolThreeHopFromMask (gdAdjMask gd)
-
-  -- 3) StandardSR on Int64: Exact 3-hop walk counting
-  walks3 <- runTensorWith opts bCfg dEnv walkCountThreeHop (gdAdjMask gd)
-
-  -- 4) Custom WidestPathSR (max, min): All-Pairs Maximum-Capacity Paths
-  widest <- runTensorWith opts bCfg dEnv (semiringClosure @WidestPathSR nRounds) (gdCapacities gd)
+  -- Execute all four semiring contractions (TropicalMinSR, BooleanSR,
+  -- StandardSR/Int64, and custom WidestPathSR) in ONE fused multi-output call.
+  apsp :&: dist3 :&: reach :&: reach3 :&: walks3 :&: widest <-
+    runTensorMultiWith
+      opts
+      bCfg
+      dEnv
+      ( \w wNoLoop adjRefl adjMask cap ->
+          semiringClosure @TropicalMinSR nRounds w
+            :&: shortestThreeHop wNoLoop
+            :&: boolClosureFromMask nRounds adjRefl
+            :&: boolThreeHopFromMask adjMask
+            :&: walkCountThreeHop adjMask
+            :&: semiringClosure @WidestPathSR nRounds cap
+      )
+      (gdWeights gd)
+      (gdWeightsNoLoop gd)
+      (gdAdjRefl gd)
+      (gdAdjMask gd)
+      (gdCapacities gd)
 
   -- Cross-checks against textbook oracles and algebraic semiring correspondences
   let apspOracle = floydWarshallOracle n (gdWeights gd)

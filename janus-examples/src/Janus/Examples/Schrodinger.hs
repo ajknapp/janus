@@ -42,11 +42,10 @@ import Janus.Examples.Common.CLI
   ( CommonOpts,
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Image (writePNGViridis)
 import Janus.Examples.Common.Plot (writeCSV)
-import Janus.Examples.Common.Tensor (runIterateWithCtx)
 import Janus.Expression.Bits (ExpBits (..))
 import Janus.Expression.Cond (ExpCond (..))
 import Janus.Expression.Let (ExpLet (..))
@@ -411,22 +410,28 @@ runSchrodinger opts cfg = do
   let n = scGridSize cfg
       logN = ilog2 n
       nCells = n * n
-      dEnv = bindDim "N" n emptyDimEnv
+      dEnv = bindDim "Steps" (scSteps cfg) . bindDim "N" n $ emptyDimEnv
 
-  psi0 <- runTensorWith opts bCfg dEnv initWavepacketTensor (scDomainLen cfg)
-  potVec <- runTensorWith opts bCfg dEnv potentialField (scDomainLen cfg) (scBarrierHeight cfg)
-  strangCtx <- runTensorWith opts bCfg dEnv precomputeStrangCtx (scDomainLen cfg) (scDt cfg) (scBarrierHeight cfg)
-  (psiFin, stepNorms) <-
-    runIterateWithCtx @StrangCtx @ComplexGrid2D @IxUnit
+  potVec :&: stepNorms :&: anOut <-
+    runTensorMultiWith
       opts
       bCfg
       dEnv
-      (scSteps cfg)
-      (strangStepWithCtx logN)
-      strangCtx
-      psi0
-
-  anOut <- runTensorWith opts bCfg dEnv analyzeWaveKernel (scDomainLen cfg) psi0 psiFin
+      ( \domLen dt bH ->
+          let psi0 = initWavepacketTensor domLen
+              pot = potentialField domLen bH
+              ctx = precomputeStrangCtx domLen dt bH
+              (psiFin, sNorms) =
+                iterateStepsWithCtx @(IxDyn "Steps")
+                  (strangStepWithCtx logN)
+                  ctx
+                  psi0
+              aOut = analyzeWaveKernel domLen psi0 psiFin
+           in pot :&: sNorms :&: aOut
+      )
+      (scDomainLen cfg)
+      (scDt cfg)
+      (scBarrierHeight cfg)
   let initDens = VS.slice 0 nCells anOut
       finalDens = VS.slice nCells nCells anOut
       n0 = anOut VS.! (2 * nCells)

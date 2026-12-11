@@ -40,7 +40,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Image (writePNGViridis)
 import Janus.Examples.Common.Plot
@@ -49,9 +49,10 @@ import Janus.Examples.Common.Plot
     writeCSV,
     writeLineSVGWith,
   )
-import Janus.Examples.Common.Tensor (maxE, runIterate)
+import Janus.Examples.Common.Tensor (maxE)
 import Janus.Tensor
   ( Expr,
+    IxDyn,
     IxExpr (IxConst, IxOrd, IxPair),
     IxFin,
     IxProd,
@@ -59,11 +60,13 @@ import Janus.Tensor
     MatrixTab,
     Tab,
     VectorTab,
+    bindDim,
     castT,
     concatTab,
     eigh,
     emptyDimEnv,
     forIx,
+    iterateSteps,
     lit,
     select,
     tabFromList,
@@ -71,6 +74,7 @@ import Janus.Tensor
     (.<),
     (.==),
     (.>),
+    (:&:) (..),
   )
 import Janus.Tensor.AD
   ( grad,
@@ -221,9 +225,35 @@ runHessianSaddle opts cfg = do
   bCfg <- mkCBuildConfig opts
   let probe = VS.fromList [-0.4, 0.9 :: Double]
       vDir = VS.fromList [0.7, -0.6 :: Double]
+      maxIters = hscMaxIters cfg
+      st0 = VS.fromList [-0.35, 1.25, -0.75, 0.72 :: Double]
+      dEnv = bindDim "Steps" maxIters emptyDimEnv
 
-  -- 1. Verify 4-way higher-order HVP parity + hessianDiag parity in ONE launch
-  probeOut <- runTensorWith opts bCfg emptyDimEnv probeHessianBundle probe vDir
+  -- Execute 4-way HVP/Hessian probe, dual critical-point search, final jet
+  -- diagnostics, and 64x64 surface grid in ONE fused multi-output call.
+  probeOut :&: stepDiags :&: finDiag :&: surfGrid <-
+    runTensorMultiWith
+      opts
+      bCfg
+      dEnv
+      ( \pr v s0 ->
+          let pOut = probeHessianBundle pr v
+              (finSt, sDiags) = iterateSteps @(IxDyn "Steps") (dualCriticalStep (lit (hscStepCap cfg))) s0
+              evalD r =
+                let pt = forIx @Ix2 (\c -> finSt ! IxPair (IxConst r) c)
+                    jet = evalJetAndSpec pt
+                    gx = jet ! IxOrd 1
+                    gy = jet ! IxOrd 2
+                 in tabFromList @(IxFin 6) [pt ! IxConst 0, pt ! IxConst 1, jet ! IxOrd 0, sqrt (gx * gx + gy * gy), jet ! IxOrd 3, jet ! IxOrd 4]
+              d0 = evalD 0
+              d1 = evalD 1
+              fDiag = forIx @DualSearchDiag (\(IxPair (IxOrd r) c) -> select (r .== 0) (d0 ! c) (d1 ! c))
+           in pOut :&: sDiags :&: fDiag :&: mullerBrownGrid
+      )
+      probe
+      vDir
+      st0
+
   let hvpFR = VS.slice 0 2 probeOut
       hvpRF = VS.slice 2 2 probeOut
       hvpRR = VS.slice 4 2 probeOut
@@ -239,38 +269,7 @@ runHessianSaddle opts cfg = do
       errRevRev = relErr hvpFR hvpRR
       errDense = relErr hvpFR hDenseV
       errDiag = max (abs ((hDiag VS.! 0) - (hMat VS.! 0))) (abs ((hDiag VS.! 1) - (hMat VS.! 3)))
-
-  -- 2. Locate global minimum and transition-state saddle concurrently in ONE compiled runIterate!
-  let maxIters = hscMaxIters cfg
-      st0 = VS.fromList [-0.35, 1.25, -0.75, 0.72 :: Double]
-  (finSt, stepDiags) <-
-    runIterate @DualSearchState @DualSearchDiag
-      opts
-      bCfg
-      emptyDimEnv
-      maxIters
-      (dualCriticalStep (lit (hscStepCap cfg)))
-      st0
-  -- Evaluate final critical points' exact jet & spectrum in ONE launch
-  finDiag <-
-    runTensorWith
-      opts
-      bCfg
-      emptyDimEnv
-      ( \(st :: Tab DualSearchState (Expr Double)) ->
-          let evalD r =
-                let pt = forIx @Ix2 (\c -> st ! IxPair (IxConst r) c)
-                    jet = evalJetAndSpec pt
-                    gx = jet ! IxOrd 1
-                    gy = jet ! IxOrd 2
-                 in tabFromList @(IxFin 6) [pt ! IxConst 0, pt ! IxConst 1, jet ! IxOrd 0, sqrt (gx * gx + gy * gy), jet ! IxOrd 3, jet ! IxOrd 4]
-              d0 = evalD 0
-              d1 = evalD 1
-           in forIx @DualSearchDiag (\(IxPair (IxOrd r) c) -> select (r .== 0) (d0 ! c) (d1 ! c))
-      )
-      finSt
-
-  let extractTrack :: Int -> (CriticalPoint, [(Int, Double, Double, Double)])
+      extractTrack :: Int -> (CriticalPoint, [(Int, Double, Double, Double)])
       extractTrack modeIdx =
         let rowAt k =
               let (vec, base) =
@@ -291,9 +290,6 @@ runHessianSaddle opts cfg = do
          in (cp, path)
       (minCP, minPath) = extractTrack 0
       (sadCP, sadPath) = extractTrack 1
-
-  -- 3. Evaluate 64x64 surface grid for PNG rendering
-  surfGrid <- runTensorWith opts bCfg emptyDimEnv (\(_ :: VectorTab 1 (Expr Double)) -> mullerBrownGrid) (VS.singleton 0.0)
 
   pure
     HessianSaddleResult

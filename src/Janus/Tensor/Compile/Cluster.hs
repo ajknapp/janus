@@ -88,6 +88,7 @@ import Janus.Tensor.Compile.Schedule
     STMTabPlan (..),
     align64,
     analyzeSTMTabPlan,
+    collectNodeInputNames,
     stMultiDirectOutMap,
     stStmtsExtraBytesWithSkip,
   )
@@ -113,6 +114,10 @@ import Janus.Tensor.IR
     ScalarBinOp (..),
     ScalarCmpOp (..),
     ScalarUnOp (..),
+    hNodeArgsLen,
+    iterCtxInputName,
+    iterStateInputName,
+    iterStepInputName,
     ixExprShape,
     mkAnnotateExpr,
     mkBinOp,
@@ -382,6 +387,23 @@ data FusedCluster where
       ckpExtraScratchBytes :: !Int
     } ->
     FusedCluster
+  ClusterIterate ::
+    (TensorScalar a) =>
+    { citId :: !Int,
+      citDigest :: !Digest,
+      citStepsShape :: !(SIx steps),
+      citCtxNodes :: !(HNodeArgs ctxSpecs),
+      citStateShape :: !(SIx st),
+      citDiagShape :: !(SIx diag),
+      citInitNode :: !(RawNode st a),
+      citStepBody :: !(RawNode (IxSum st diag) a),
+      citNumElems :: !Int,
+      citElemBytes :: !Int,
+      citStepPrePlan :: !(Maybe ClusterPlan),
+      citStepLoopPlan :: !(Maybe ClusterPlan),
+      citExtraScratchBytes :: !Int
+    } ->
+    FusedCluster
 
 clusterId :: FusedCluster -> Int
 clusterId = \case
@@ -395,6 +417,7 @@ clusterId = \case
   ClusterRunST {crstId = i} -> i
   ClusterRunSTMulti {crsmId = i} -> i
   ClusterKernelPrim {ckpId = i} -> i
+  ClusterIterate {citId = i} -> i
 
 -- | Return all manifest buffer outputs @(digest, numElems, elemBytes)@ written
 -- by a cluster.
@@ -419,6 +442,8 @@ clusterManifestOutputs = \case
     outs
   ClusterKernelPrim {ckpOutputs = outs} ->
     outs
+  ClusterIterate {citDigest = d, citNumElems = n, citElemBytes = eb} ->
+    [(d, n, eb)]
   where
     bindingOuts bs =
       [(cbDigest b, cbNumElems b, cbElemBytes b) | b <- bs, cbManifest b]
@@ -436,6 +461,7 @@ clusterExtraScratchBytes = \case
   ClusterRunST {crstExtraScratchBytes = b} -> b
   ClusterRunSTMulti {crsmExtraScratchBytes = b} -> b
   ClusterKernelPrim {ckpExtraScratchBytes = b} -> b
+  ClusterIterate {citExtraScratchBytes = b} -> b
   _ -> 0
 
 -- | Collect all external buffer 'Digest's read by a cluster (excluding inputs
@@ -481,6 +507,8 @@ clusterRawDeps aliases cl =
           foldMap (stStmtDeps inits) (smcStmts call)
         ClusterKernelPrim {ckpCall = call, ckpArgPrologues = argProls} ->
           hNodeDepsWithProls argProls 0 (kcArgs call)
+        ClusterIterate {citCtxNodes = ctxs, citInitNode = initN} ->
+          hNodeDepsWithProls IM.empty 0 ctxs <> nodeDep initN
   where
     resolveAlias d =
       case Map.lookup d aliases of
@@ -613,6 +641,15 @@ clusterInputNames aliases = \case
     foldMap (stStmtIns inits) (smcStmts call)
   ClusterKernelPrim {ckpCall = call, ckpArgPrologues = argProls} ->
     hNodeIns argProls 0 (kcArgs call)
+  ClusterIterate {citCtxNodes = ctxs, citInitNode = initN, citStepBody = stepBody} ->
+    let boundIns =
+          Set.fromList
+            ( iterStepInputName
+                : iterStateInputName
+                : [iterCtxInputName k | k <- [0 .. hNodeArgsLen ctxs - 1]]
+            )
+        freeStepIns = Set.difference (collectNodeInputNames stepBody) boundIns
+     in freeStepIns <> hNodeIns IM.empty 0 ctxs <> nodeIns initN
   where
     nodeIns :: RawNode k b -> Set.Set Text.Text
     nodeIns = \case
@@ -743,6 +780,8 @@ clusterApproxWork = \case
     fromIntegral (max 1 (sum [n | (_, n, _) <- outs])) * 12.0
   ClusterKernelPrim {ckpOutputs = outs} ->
     fromIntegral (max 1 (sum [n | (_, n, _) <- outs])) * 16.0
+  ClusterIterate {citNumElems = n} ->
+    fromIntegral (max 1 n) * 64.0
 
 -- | Diagnostics and optimization statistics from the HiGHS ILP backend.
 data ILPStats = ILPStats

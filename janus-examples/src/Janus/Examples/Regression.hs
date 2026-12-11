@@ -45,7 +45,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Plot (PlotConfig (..), defaultPlotConfig, writeCSV, writeLineSVGWith)
 import Janus.Tensor
@@ -288,22 +288,24 @@ runRegressionWith opts cfg = do
   let seed = fromMaybe 42 (optSeed opts)
       nTrain = fromIntegral (natVal (Proxy @NTrain)) :: Int
       nEval = fromIntegral (natVal (Proxy @NEval)) :: Int
-  trainFlat <- runTensorWith opts bCfg emptyDimEnv (generateRegressionData @NTrain) seed (rcNoiseSigma cfg)
-  let xsVec = VS.generate nTrain (\i -> trainFlat VS.! (3 * i))
-      ysVec = VS.generate nTrain (\i -> trainFlat VS.! (3 * i + 1))
-      trainPts = [(trainFlat VS.! (3 * i), trainFlat VS.! (3 * i + 1), trainFlat VS.! (3 * i + 2)) | i <- [0 .. nTrain - 1]]
-  evalFlat <-
-    runTensorWith
+  trainFlat :&: evalFlat <-
+    runTensorMultiWith
       opts
       bCfg
       emptyDimEnv
-      (fitAndEvaluateRegressionWith (rcRbfLambda cfg > 0.0) (rcBasisLambda cfg > 0.0))
-      xsVec
-      ysVec
+      ( \s sigma ell lRbf lBasis ->
+          let tf = generateRegressionData @NTrain s sigma
+              xsTab = forIx @(IxFin NTrain) (\i -> tf ! IxPair i (IxConst 0))
+              ysTab = forIx @(IxFin NTrain) (\i -> tf ! IxPair i (IxConst 1))
+           in tf :&: fitAndEvaluateRegressionWith (rcRbfLambda cfg > 0.0) (rcBasisLambda cfg > 0.0) xsTab ysTab ell lRbf lBasis
+      )
+      seed
+      (rcNoiseSigma cfg)
       (rcRbfLengthscale cfg)
       (rcRbfLambda cfg)
       (rcBasisLambda cfg)
-  let evalCurve =
+  let trainPts = [(trainFlat VS.! (3 * i), trainFlat VS.! (3 * i + 1), trainFlat VS.! (3 * i + 2)) | i <- [0 .. nTrain - 1]]
+      evalCurve =
         [(evalFlat VS.! (4 * m), evalFlat VS.! (4 * m + 1), evalFlat VS.! (4 * m + 2), evalFlat VS.! (4 * m + 3)) | m <- [0 .. nEval - 1]]
       mBase = 4 * nEval
   pure

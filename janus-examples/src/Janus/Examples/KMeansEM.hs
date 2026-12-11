@@ -40,7 +40,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Plot
   ( PlotConfig (..),
@@ -48,9 +48,10 @@ import Janus.Examples.Common.Plot
     writeCSV,
     writeLineSVGWith,
   )
-import Janus.Examples.Common.Tensor (maxE, runIterateWithCtx)
+import Janus.Examples.Common.Tensor (maxE)
 import Janus.Tensor
   ( Expr,
+    IxDyn,
     IxExpr (IxConst, IxOrd, IxPair),
     IxFin,
     IxProd,
@@ -58,10 +59,12 @@ import Janus.Tensor
     MatrixTab,
     Tab,
     argmaxIx,
+    bindDim,
     castT,
     concatTab,
     emptyDimEnv,
     forIx,
+    iterateStepsWithCtx,
     lit,
     logSumExpIx,
     matmul,
@@ -71,6 +74,7 @@ import Janus.Tensor
     transposeTab,
     (!),
     (.==),
+    (:&:) (..),
   )
 import System.FilePath ((</>))
 import System.Random.SplitMix (mkSMGen, nextDouble)
@@ -88,7 +92,6 @@ type ClustIx = IxFin NClusters
 -- [weight, mu_x, mu_y, cov_xx, cov_xy, cov_yy]
 type GMMState = IxProd ClustIx (IxFin 6)
 
-type GMMCtx = IxProd PtIx (IxFin 2)
 
 type GMMDiag = IxFin 1 -- total log-likelihood
 
@@ -253,19 +256,19 @@ runKMeansEM opts cfg = do
             1.0 / 3.0, 0.8, -0.4, 1.5, 0.0, 1.5,
             1.0 / 3.0, 0.0, 0.9, 1.5, 0.0, 1.5
           ]
+      dEnv = bindDim "Steps" (gmmSteps cfg) emptyDimEnv
 
-  (finalSt, diags) <-
-    runIterateWithCtx @GMMCtx @GMMState @GMMDiag
+  finalSt :&: diags :&: predAndLL <-
+    runTensorMultiWith
       opts
       bCfg
-      emptyDimEnv
-      (gmmSteps cfg)
-      (emStepKernel (lit (gmmReg cfg)))
+      dEnv
+      ( \pts stInit ->
+          let (finSt, ds) = iterateStepsWithCtx @(IxDyn "Steps") (emStepKernel (lit (gmmReg cfg))) pts stInit
+           in finSt :&: ds :&: predictAndLogLikKernel pts finSt
+      )
       ptsVec
       st0
-
-  -- Fused final log-likelihood + cluster prediction in ONE launch
-  predAndLL <- runTensorWith opts bCfg emptyDimEnv predictAndLogLikKernel ptsVec finalSt
   let rawPreds = VS.slice 0 256 predAndLL
       finalLL = predAndLL VS.! 256
       lls = [diags VS.! t | t <- [0 .. gmmSteps cfg - 1]] ++ [finalLL]

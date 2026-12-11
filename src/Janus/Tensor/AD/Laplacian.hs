@@ -54,6 +54,7 @@ where
 import Control.Monad.State.Strict (State, evalState, gets, modify')
 import qualified Data.IntMap.Strict as IM
 import qualified Data.Map.Strict as Map
+import qualified Data.Set as Set
 import qualified Data.Text as Text
 import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (eqT)
@@ -534,6 +535,10 @@ dofNodeM env0 node = do
             projectMultiDOF ("KernelPrimSpec " <> Text.unpack (kpName spec)) n outSh k gOuts sOuts
           Nothing ->
             error ("dofNode: KernelPrimSpec " <> Text.unpack (kpName spec) <> " has no ad_kernel_dof_rule in PrimAttrMap")
+      n@(NIterate {}) ->
+        if Set.disjoint (Set.fromList (collectInputNamesNode n)) (Map.keysSet (deInputSeeds env))
+          then pure (DOFTripleNode n (zeroRawNode (SIxProd srSh (rawNodeShape n))) (zeroRawNode (rawNodeShape n)))
+          else error "dofNode: direct forward-Laplacian AD through NIterate is not supported; differentiate inside the step function instead"
       n@(NAnnotate _ attrs _)
         | Just (AffineScanAttr shA (asN :: RawNode iA aA) bsN) <- lookupPrimAttr affineScanAttrKey attrs,
           Just Refl <- eqT @a @aA,

@@ -1,5 +1,6 @@
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE GADTs #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
@@ -47,7 +48,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Plot
   ( PlotConfig (..),
@@ -55,11 +56,11 @@ import Janus.Examples.Common.Plot
     writeCSV,
     writeLineSVGWith,
   )
-import Janus.Examples.Common.Tensor (runIterateWithCtx)
 import Janus.Tensor
   ( Expr,
+    HNodesDSL (..),
     IxDyn,
-    IxExpr (IxConst, IxInL, IxInR, IxOrd, IxPair),
+    IxExpr (IxConst, IxOrd, IxPair),
     IxFin,
     IxProd,
     IxSum,
@@ -74,18 +75,18 @@ import Janus.Tensor
     eigvalsh,
     emptyDimEnv,
     forIx,
+    iterateStepsWithHNodes,
     ixOrd,
     magSqT,
     matmul,
     matvec,
     mkComplexT,
     realPartT,
-    reshapeTab,
     select,
-    sliceTab,
     sumIx,
     tabFromList,
     (!),
+    (:&:) (..),
     (.==),
   )
 import Janus.Tensor.AD (grad)
@@ -258,29 +259,27 @@ spinChainAnalyze hXY hZ hDMIm hF params =
       summary = tabFromList @(IxFin 6) [sqrt eigResSq, sqrt orthoSq, hfXY, hfZ, hfDM, hfF]
    in concatTab w summary
 
--- | Packed immutable context for the purely functional @J_z@ anisotropy sweep:
--- @[hXY (256), hZ (256), hDMIm (256), hF (256), jxy, dm, hField] + jzVals [B]@.
-type SpinSweepCtx = IxSum (IxFin 1027) (IxDyn "B")
-
 -- | Purely functional single @J_z@ sweep step using core complex Hermitian
--- 'eigvalsh', returning @[E_0, E_1]@ as diagnostics via 'runIterateWithCtx'.
+-- 'eigvalsh', returning @[E_0, E_1]@ as diagnostics via 'iterateStepsWithHNodes'.
 spinChainJzSweepStep ::
   Expr Int64 ->
-  Tab SpinSweepCtx (Expr Double) ->
+  HNodesDSL
+    '[ '(IxProd HilbIx HilbIx, Double),
+       '(IxProd HilbIx HilbIx, Double),
+       '(IxProd HilbIx HilbIx, Double),
+       '(IxProd HilbIx HilbIx, Double),
+       '(IxFin 4, Double),
+       '(IxDyn "B", Double)
+     ] ->
   Tab IxUnit (Expr Double) ->
   Tab (IxSum IxUnit (IxFin 2)) (Expr Double)
-spinChainJzSweepStep stepIdx ctx st =
-  let base = forIx @(IxFin 1027) (\i -> ctx ! IxInL i)
-      hXY = reshapeTab @(IxProd HilbIx HilbIx) (sliceTab @(IxFin 256) 0 base)
-      hZ = reshapeTab @(IxProd HilbIx HilbIx) (sliceTab @(IxFin 256) 256 base)
-      hDMIm = reshapeTab @(IxProd HilbIx HilbIx) (sliceTab @(IxFin 256) 512 base)
-      hF = reshapeTab @(IxProd HilbIx HilbIx) (sliceTab @(IxFin 256) 768 base)
-      params =
+spinChainJzSweepStep stepIdx (HTCons hXY (HTCons hZ (HTCons hDMIm (HTCons hF (HTCons baseP (HTCons jzV HTNil)))))) st =
+  let params =
         tabFromList @(IxFin 4)
-          [ base ! IxConst 1024,
-            ctx ! IxInR (IxOrd stepIdx),
-            base ! IxConst 1025,
-            base ! IxConst 1026
+          [ baseP ! IxConst 0,
+            jzV ! IxOrd stepIdx,
+            baseP ! IxConst 2,
+            baseP ! IxConst 3
           ]
       evals = eigvalsh (buildChiralXXZHamiltonian hXY hZ hDMIm hF params)
    in concatTab st (tabFromList @(IxFin 2) [evals ! IxConst 0, evals ! IxConst 1])
@@ -291,46 +290,41 @@ runQuantumSpinChain opts cfg = do
   let (hXY, hZ, hDMIm, hF) = basisOperatorMatrices
       dim = 16 :: Int
       paramsVec = VS.fromList [sccJxy cfg, sccJz cfg, sccDM cfg, sccField cfg]
+      nSweep = max 2 (sccSweepPoints cfg)
+      jzVals = VS.generate nSweep (\k -> -1.5 + 3.0 * fromIntegral k / fromIntegral (nSweep - 1))
+      dEnvB = bindDim "B" nSweep emptyDimEnv
 
-  -- Full complex Hermitian eigendecomposition + residual, ortho, and Hellmann-Feynman in ONE kernel
-  anOut <- runTensorWith opts bCfg emptyDimEnv spinChainAnalyze hXY hZ hDMIm hF paramsVec
-  let evals = VS.slice 0 dim anOut
-      eigRes = anOut VS.! dim
-      orthoErr = anOut VS.! (dim + 1)
-      hfVec = VS.slice (dim + 2) 4 anOut
-      hfF = hfVec VS.! 3
-
-  -- Reverse-mode Wirtinger AD through complex eigvalsh!
-  adGrad <-
-    runTensorWith
+  -- Complex Hermitian eigh + Wirtinger AD + J_z anisotropy sweep in ONE launch
+  anOut :&: adGrad :&: sweepMat <-
+    runTensorMultiWith
       opts
       bCfg
-      emptyDimEnv
-      (\a b c d p -> grad (groundStateEnergy a b c d) p)
+      dEnvB
+      ( \a b c d p (jzV :: Tab (IxDyn "B") (Expr Double)) ->
+          let an = spinChainAnalyze a b c d p
+              gAd = grad (groundStateEnergy a b c d) p
+              st0 = forIx @IxUnit (\_ -> (0.0 :: Expr Double))
+              (_, sw) =
+                iterateStepsWithHNodes @(IxDyn "B")
+                  spinChainJzSweepStep
+                  (HTCons a (HTCons b (HTCons c (HTCons d (HTCons p (HTCons jzV HTNil))))))
+                  st0
+           in an :&: gAd :&: sw
+      )
       hXY
       hZ
       hDMIm
       hF
       paramsVec
-  let hfErr = VS.maximum (VS.zipWith (\a b -> abs (a - b)) adGrad hfVec)
+      jzVals
+  let evals = VS.slice 0 dim anOut
+      eigRes = anOut VS.! dim
+      orthoErr = anOut VS.! (dim + 1)
+      hfVec = VS.slice (dim + 2) 4 anOut
+      hfF = hfVec VS.! 3
+      hfErr = VS.maximum (VS.zipWith (\a b -> abs (a - b)) adGrad hfVec)
       magZ = negate hfF
-
-  -- Purely functional J_z anisotropy sweep via compiled runIterateWithCtx + eigvalsh
-  let nSweep = max 2 (sccSweepPoints cfg)
-      jzVals = VS.generate nSweep (\k -> -1.5 + 3.0 * fromIntegral k / fromIntegral (nSweep - 1))
-      fixedP = VS.fromList [sccJxy cfg, sccDM cfg, sccField cfg]
-      sweepCtx = VS.concat [hXY, hZ, hDMIm, hF, fixedP, jzVals]
-      dEnvB = bindDim "B" nSweep emptyDimEnv
-  (_, sweepMat) <-
-    runIterateWithCtx @SpinSweepCtx @IxUnit @(IxFin 2)
-      opts
-      bCfg
-      dEnvB
-      nSweep
-      spinChainJzSweepStep
-      sweepCtx
-      (VS.singleton 0.0)
-  let sweep =
+      sweep =
         [ let jzVal = jzVals VS.! k
               e0 = sweepMat VS.! (2 * k)
               e1 = sweepMat VS.! (2 * k + 1)

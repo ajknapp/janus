@@ -46,7 +46,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Plot
   ( PlotConfig (..),
@@ -54,19 +54,21 @@ import Janus.Examples.Common.Plot
     writeCSV,
     writeLineSVGWith,
   )
-import Janus.Examples.Common.Tensor (runIterateWithCtx)
 import Janus.Tensor
   ( Expr,
+    IxDyn,
     IxExpr (IxConst, IxOrd, IxPair),
     IxFin,
     IxProd,
     IxSum,
     Tab,
     VectorTab,
+    bindDim,
     castT,
     concatTab,
     emptyDimEnv,
     forIx,
+    iterateStepsWithCtx,
     ixOrd,
     letTab,
     lit,
@@ -75,6 +77,7 @@ import Janus.Tensor
     sumIx,
     tabFromList,
     (!),
+    (:&:) (..),
     (.==),
     (.>=),
   )
@@ -319,7 +322,6 @@ runSSMParallelScan :: CommonOpts -> SSMConfig -> IO SSMResult
 runSSMParallelScan opts cfg = do
   bCfg <- mkCBuildConfig opts
   let (uVec, yVec) = generateFilterData
-      ctxVec = uVec VS.++ yVec
       p0 =
         VS.fromList
           [ 0.5, 0.2, 0.0, 0.4,
@@ -328,32 +330,40 @@ runSSMParallelScan opts cfg = do
             0.3, 0.2, -0.2, 0.25,
             0.0
           ]
+      dEnv = bindDim "Steps" (ssmSteps cfg) emptyDimEnv
 
-  -- 1. Verify exact parity between parallel koggeStoneAffineScan and host sequential recurrence
-  yPar0 <- runTensorWith opts bCfg emptyDimEnv ssmForward uVec p0
-  let ySeq0 = hostSequentialSSM uVec p0
-      parVsSeqErr = VS.maximum (VS.zipWith (\a b -> abs (a - b)) yPar0 ySeq0)
-
-  -- 2. Verify reverse-mode AD gradient through batched parallel affine scan vs single-launch batched central FD
-  adGrad <- runTensorWith opts bCfg emptyDimEnv (\u y p -> grad (ssmLoss u y) p) uVec yVec p0
-  fdGrad <- runTensorWith opts bCfg emptyDimEnv ssmFiniteDiffBatch 1.0e-6 uVec yVec p0
-  let adErr = VS.maximum (VS.zipWith (\a b -> abs (a - b) / max 1.0 (abs b)) adGrad fdGrad)
-
-  -- 3. Compiled Adam training through batched parallel affine scan
-  let st0 = p0 VS.++ VS.replicate (2 * 17) 0.0
-  (finalSt, diags) <-
-    runIterateWithCtx @SSMCtx @SSMState @SSMDiag
+  -- Parity check + AD & FD grads + Adam training + final prediction in ONE launch
+  yPar0 :&: adGrad :&: fdGrad :&: diags :&: predSeq <-
+    runTensorMultiWith
       opts
       bCfg
-      emptyDimEnv
-      (ssmSteps cfg)
-      (ssmAdamStep (lit (ssmLearningRate cfg)))
-      ctxVec
-      st0
-
-  let finalP = VS.slice 0 17 finalSt
-  predSeq <- runTensorWith opts bCfg emptyDimEnv ssmForward uVec finalP
-  let finalMSE = VS.sum (VS.zipWith (\a b -> let d = a - b in d * d) predSeq yVec) / 128.0
+      dEnv
+      ( \u y pInit ->
+          let yP0 = ssmForward u pInit
+              adG = grad (ssmLoss u y) pInit
+              fdG = ssmFiniteDiffBatch (lit 1.0e-6) u y pInit
+              ctx =
+                forIx @SSMCtx $ \(IxPair (IxOrd r) i) ->
+                  select (r .== 0) (u ! i) (y ! i)
+              st0 =
+                forIx @SSMState $ \(IxPair (IxOrd k) j) ->
+                  select (k .== 0) (pInit ! j) 0.0
+              (finSt, ds) =
+                iterateStepsWithCtx @(IxDyn "Steps")
+                  (ssmAdamStep (lit (ssmLearningRate cfg)))
+                  ctx
+                  st0
+              finP = forIx @ParamIx (\j -> finSt ! IxPair (IxConst 0) j)
+              pSeq = ssmForward u finP
+           in yP0 :&: adG :&: fdG :&: ds :&: pSeq
+      )
+      uVec
+      yVec
+      p0
+  let ySeq0 = hostSequentialSSM uVec p0
+      parVsSeqErr = VS.maximum (VS.zipWith (\a b -> abs (a - b)) yPar0 ySeq0)
+      adErr = VS.maximum (VS.zipWith (\a b -> abs (a - b) / max 1.0 (abs b)) adGrad fdGrad)
+      finalMSE = VS.sum (VS.zipWith (\a b -> let d = a - b in d * d) predSeq yVec) / 128.0
 
   let trace =
         [(s, diags VS.! (2 * s), diags VS.! (2 * s + 1)) | s <- [0 .. ssmSteps cfg - 1]]

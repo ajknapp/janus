@@ -46,25 +46,28 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Image (writePNGGray)
 import Janus.Examples.Common.PRNG (randNormal01, randSplitKey)
 import Janus.Examples.Common.Plot (writeCSV)
-import Janus.Examples.Common.Tensor (clampE, runIterateWithCtx)
+import Janus.Examples.Common.Tensor (clampE)
 import Janus.Tensor
   ( Expr,
+    IxDyn,
     IxExpr (IxConst, IxOrd, IxPair),
     IxFin,
     IxProd,
     IxSum,
     MatrixTab,
     Tab,
+    bindDim,
     castT,
     concatTab,
     conjT,
     emptyDimEnv,
     forIx,
+    iterateStepsWithCtx,
     ixOrd,
     lit,
     magSqT,
@@ -78,6 +81,7 @@ import Janus.Tensor
     tabFromList,
     (!),
     (.==),
+    (:&:) (..),
   )
 import Janus.Tensor.AD (valueAndGrad)
 import System.FilePath ((</>))
@@ -294,65 +298,44 @@ runFFTConvDeblur opts cfg = do
   let seed = fromMaybe 42 (optSeed opts)
       clean = generatePhantom
       sigma = dbPsfSigma cfg
+      dEnv = bindDim "Steps" (dbTVSteps cfg) emptyDimEnv
 
-  -- 1. Verify 2D complex DFT/IDFT roundtrip & Parseval's theorem
-  rtAndParseval <-
-    runTensorWith
+  -- Execute DFT/IDFT Parseval check, Fourier blur + noise + cMat, Wiener
+  -- deconvolution, and TV Adam loop in ONE fused multi-output call.
+  rtAndParseval :&: blurred :&: wienerImg :&: tvImg :&: diags <-
+    runTensorMultiWith
       opts
       bCfg
-      emptyDimEnv
-      ( \img ->
+      dEnv
+      ( \img seedE ->
           let cImg = fmap (`mkComplexT` 0.0) img
               fImg = dft2D cImg
               recImg = fmap realPartT (idft2D fImg)
               rtErrSq = sumIx @ImgIx (\ij -> let d = (recImg ! ij) - (img ! ij) in d * d)
               eSpace = sumIx @ImgIx (\ij -> let v = img ! ij in v * v)
               eFreq = sumIx @ImgIx (\ij -> magSqT (fImg ! ij)) / 1024.0
-           in tabFromList @(IxFin 3) [sqrt (rtErrSq / 1024.0), eSpace, eFreq]
-      )
-      clean
-  let rtErr = rtAndParseval VS.! 0
-      eSpace = rtAndParseval VS.! 1
-      eFreq = rtAndParseval VS.! 2
-      parsevalRelErr = abs (eSpace - eFreq) / max 1.0 (abs eSpace)
-
-  -- 2. Blur phantom in Fourier space + parallel in-kernel seeded Gaussian noise + precompute cMat in ONE launch
-  blurAndCMat <-
-    runTensorWith
-      opts
-      bCfg
-      emptyDimEnv
-      ( \img seedE ->
-          let hHat = dft2D (fmap (`mkComplexT` 0.0) (gaussianPSFClean (lit sigma)))
-              xHat = dft2D (fmap (`mkComplexT` 0.0) img)
-              blurredClean = fmap realPartT (idft2D (forIx @ImgIx (\ij -> (hHat ! ij) * (xHat ! ij))))
+              rtPars = tabFromList @(IxFin 3) [sqrt (rtErrSq / 1024.0), eSpace, eFreq]
+              hHat = dft2D (fmap (`mkComplexT` 0.0) (gaussianPSFClean (lit sigma)))
+              blurredClean = fmap realPartT (idft2D (forIx @ImgIx (\ij -> (hHat ! ij) * (fImg ! ij))))
               nKey = randSplitKey seedE (lit 77)
               noisy =
                 forIx @ImgIx $ \ij ->
                   clampE 0.0 1.0 ((blurredClean ! ij) + lit (dbNoiseStd cfg) * randNormal01 nKey (castT (ixOrd ij)))
               cMat = blurCirculantMatrix (lit sigma)
-           in forIx @TVCtx (\(IxPair (IxOrd ch) ij) -> select (ch .== 0) (noisy ! ij) (cMat ! ij))
+              ctxTab = forIx @TVCtx (\(IxPair (IxOrd ch) ij) -> select (ch .== 0) (noisy ! ij) (cMat ! ij))
+              wiener = wienerDeblurKernel (lit sigma) (lit (dbWienerReg cfg)) noisy
+              st0 = forIx @TVState (\(IxPair (IxOrd k) ij) -> select (k .== 0) (noisy ! ij) 0.0)
+              (finSt, ds) = iterateStepsWithCtx @(IxDyn "Steps") (tvAdamStep (lit (dbTVWeight cfg)) (lit (dbTVLR cfg))) ctxTab st0
+              tv = forIx @ImgIx (\ij -> finSt ! IxPair (IxConst 0) ij)
+           in rtPars :&: noisy :&: wiener :&: tv :&: ds
       )
       clean
       (seed :: Word64)
-  let blurred = VS.slice 0 1024 blurAndCMat
 
-  -- 3. Closed-form complex Fourier Wiener deconvolution
-  wienerImg <- runTensorWith opts bCfg emptyDimEnv (wienerDeblurKernel (lit sigma) (lit (dbWienerReg cfg))) blurred
-
-  -- 4. AD-optimized Total-Variation (TV) regularized deconvolution via runIterateWithCtx (reusing precomputed cMat!)
-  let st0 = blurred VS.++ VS.replicate (2 * 1024) 0.0
-  (finalSt, diags) <-
-    runIterateWithCtx @TVCtx @TVState @TVDiag
-      opts
-      bCfg
-      emptyDimEnv
-      (dbTVSteps cfg)
-      (tvAdamStep (lit (dbTVWeight cfg)) (lit (dbTVLR cfg)))
-      blurAndCMat
-      st0
-
-  let tvImg = VS.slice 0 1024 finalSt
+  let rtErr = rtAndParseval VS.! 0
+      eSpace = rtAndParseval VS.! 1
+      eFreq = rtAndParseval VS.! 2
+      parsevalRelErr = abs (eSpace - eFreq) / max 1.0 (abs eSpace)
       trace = [(s, diags VS.! (2 * s), diags VS.! (2 * s + 1)) | s <- [0 .. dbTVSteps cfg - 1]]
 
   pure

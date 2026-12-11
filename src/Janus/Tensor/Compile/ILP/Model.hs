@@ -126,7 +126,7 @@ import Janus.Tensor.Compile.Layout
     packedUpperTriLayout,
     rowMajorLayout,
   )
-import Janus.Tensor.Compile.Schedule (align64, assocScanCPUScratchBytes, kernelOutEntries, stMultiOutEntries, stageExtraBytes)
+import Janus.Tensor.Compile.Schedule (align64, assocScanCPUScratchBytes, iterateExtraBytes, kernelOutEntries, stMultiOutEntries, stageExtraBytes)
 import Janus.Tensor.Contract.Hypergraph
   ( BinaryStepMeta (..),
     ContractionTree (..),
@@ -157,6 +157,7 @@ import Janus.Tensor.IR
     ScalarBinOp (..),
     ScalarCmpOp (..),
     ScalarUnOp (..),
+    SomeRawNode (..),
     kernelAllOutDigests,
     mkAnnotateExpr,
     mkBinOp,
@@ -218,9 +219,6 @@ data ILPPhase1Config = ILPPhase1Config
   }
   deriving stock (Eq, Show)
 
-data SomeRawNode where
-  SomeRawNode :: (TensorScalar a) => !(RawNode i a) -> SomeRawNode
-
 -- | Normalized iteration-domain key guaranteeing structural 'eqSIx' equality.
 data DomainKey = DomainKey
   { dkNumElems :: !Int,
@@ -240,6 +238,7 @@ data NodeKind
   | NKRunST
   | NKRunSTMulti
   | NKKernelPrim
+  | NKIterate
   deriving stock (Eq, Ord, Show)
 
 data EdgeRole
@@ -546,6 +545,7 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
             NKRunAccum -> False
             NKRunSTMulti -> False
             NKKernelPrim -> False
+            NKIterate -> False
             _ -> True
           dstCanClusterIn = case fgnKind dstN of
             NKFor -> True
@@ -729,6 +729,21 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
                     eff = kpPurity spec == PrimEffectful
                     ex = align64 (kpExtraScratchBytes spec dEnv)
                 pure (SomeSIx sh, nElems, NKKernelPrim, False, False, eff, 16.0, 16, Nothing, [], ex, es)
+              NIterate _ _ ctxs st diag initN stepBody -> do
+                ctxIds <- visitHNodeArgs ctxs
+                initId <- visitNode initN
+                curNodes <- gets esNodes
+                let depIds = initId : ctxIds
+                    lockDigs = dig : [fgnDigest (curNodes IM.! aid) | aid <- depIds]
+                modify' (\stS -> stS {esRowMajorLocked = foldr Set.insert (esRowMajorLocked stS) lockDigs})
+                let es =
+                      [ let srcSz = fromIntegral (max 1 (fgnNumElems (curNodes IM.! aid))) :: Double
+                            mult = srcSz / fromIntegral (max 1 nElems)
+                         in (aid, False, False, mult, 0.0, Nothing, RoleExpr)
+                        | aid <- depIds
+                      ]
+                    ex = iterateExtraBytes planCfg dEnv st diag elemB stepBody
+                pure (SomeSIx sh, nElems, NKIterate, False, False, False, 64.0, 16, Nothing, [], ex, es)
               NAnnotate {} -> error "extractFusionGraph: impossible stripped NAnnotate"
 
           nid <- gets esNextId
@@ -1353,6 +1368,7 @@ buildPhase1MILP cfg fg = do
           fgnKind n == NKInput
             || IS.member nid rootIds
             || fgnKind n == NKKernelPrim
+            || fgnKind n == NKIterate
             || fgnKind n == NKRunSTMulti
             || fgnKind n == NKRunAccum
             || fgnKind n == NKScatter
@@ -1842,9 +1858,9 @@ buildPhase1MILP cfg fg = do
       let k = fromIntegral (length earlierLinked) :: Double
       addRowGe ((repU, 1.0) : (exU, -1.0) : [(sv, -1.0) | sv <- earlierLinked]) (negate k)
 
-  -- Launch cost for singleton-domain nodes (NKRunAccum, NKRunSTMulti, NKKernelPrim)
+  -- Launch cost for singleton-domain nodes (NKRunAccum, NKRunSTMulti, NKKernelPrim, NKIterate)
   forM_ nodes $ \n ->
-    when (fgnKind n `elem` [NKRunAccum, NKRunSTMulti, NKKernelPrim]) $
+    when (fgnKind n `elem` [NKRunAccum, NKRunSTMulti, NKKernelPrim, NKIterate]) $
       addObjCoeff (execMap IM.! fgnId n) (launchCostOf n)
 
   -- Shared-input read accounting: for each producer p and consumer u (grouped by domain),
@@ -1895,6 +1911,7 @@ buildPhase1MILP cfg fg = do
         fgnKind n == NKInput
           || IS.member (fgnId n) rootIds
           || fgnKind n == NKKernelPrim
+          || fgnKind n == NKIterate
           || fgnKind n == NKRunSTMulti
           || fgnKind n == NKRunAccum
           || fgnKind n == NKScatter
@@ -2770,7 +2787,7 @@ reconstructClusters cfg cidBase fg sol vars chosenContractCtc nodeFlops =
             (singles, mergeable) =
               foldr
                 ( \nid (ss, ms) ->
-                    if fgnKind (nodeMap IM.! nid) `elem` [NKRunAccum, NKRunSTMulti, NKKernelPrim]
+                    if fgnKind (nodeMap IM.! nid) `elem` [NKRunAccum, NKRunSTMulti, NKKernelPrim, NKIterate]
                       then ([nid] : ss, ms)
                       else (ss, nid : ms)
                 )
@@ -3095,6 +3112,11 @@ reconstructClusters cfg cidBase fg sol vars chosenContractCtc nodeFlops =
                         argProls <- collectArgProls 0 (kcArgs call)
                         pure (ClusterKernelPrim cid (kcDigest call) call outs argProls (fgnExtraScratch n))
                       _ -> error "buildCluster: expected NKernelPrim"
+                  [n] | fgnKind n == NKIterate ->
+                    case fgnRaw n of
+                      SomeRawNode (NIterate _ steps ctxs st diag initN stepBody) ->
+                        pure (ClusterIterate cid (fgnDigest n) steps ctxs st diag initN stepBody (fgnNumElems n) (fgnElemBytes n) Nothing Nothing (fgnExtraScratch n))
+                      _ -> error "buildCluster: expected NIterate"
                   (firstN : _) ->
                     -- Pure ClusterFor over shared domain!
                     case fgnShape firstN of

@@ -174,6 +174,7 @@ import Janus.Tensor.IR
     mkIf,
     mkImagPart,
     mkIndex,
+    mkIterate,
     mkKernelCall,
     mkKernelPrimOut,
     mkLet,
@@ -517,6 +518,10 @@ jvpNodeM env0 node = do
                   )
           Nothing ->
             error ("jvpNode: KernelPrimSpec " <> Text.unpack (kpName spec) <> " has no ad_kernel_rule in PrimAttrMap")
+      n@(NIterate {}) ->
+        if Set.disjoint (Set.fromList (collectInputNamesNode n)) (Map.keysSet (feInputTangents env))
+          then pure (n, zeroRawNode (rawNodeShape n))
+          else error "jvpNode: direct forward-mode AD through NIterate is not supported; differentiate inside the step function instead"
       n@(NAnnotate _ attrs inner)
         | Just (AffineScanAttr shA (asN :: RawNode iA aA) bsN) <- lookupPrimAttr affineScanAttrKey attrs,
           Just Refl <- eqT @a @aA,
@@ -1254,6 +1259,8 @@ rewriteNodesHetero matchRepl rootNode = evalState (goN rootNode) Map.empty
       NKernelPrim _ call idx -> do
         args' <- goHNodes (kcArgs call)
         pure (mkKernelPrimOut (mkKernelCall (kcSpec call) args') idx)
+      NIterate _ steps ctxs st diag initN stepBody ->
+        mkIterate steps <$> goHNodes ctxs <*> pure st <*> pure diag <*> goN initN <*> goN stepBody
       NAnnotate _ attrs inner -> do
         inner' <- goN inner
         attrs1 <- case lookupPrimAttr affineScanAttrKey attrs of
@@ -1392,6 +1399,7 @@ collectInputNamesNode root =
             NAssocScan _ _ _ xs -> goN xs
             NContract _ _ spec -> mapM_ (\(ContractOperand n _) -> goN n) (csOperands spec)
             NKernelPrim _ call _ -> goHNodes (kcArgs call)
+            NIterate _ _ ctxs _ _ initN stepBody -> goHNodes ctxs >> goN initN >> goN stepBody
             NAnnotate _ attrs inner -> do
               goN inner
               case lookupPrimAttr affineScanAttrKey attrs of

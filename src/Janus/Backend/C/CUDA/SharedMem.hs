@@ -17,6 +17,7 @@ module Janus.Backend.C.CUDA.SharedMem
   )
 where
 
+import Control.Lens ((%~), (&), (.~), (^.))
 import qualified Control.Concurrent.Classy as CC
 import Control.Monad.IO.Class (MonadIO (..))
 import Control.Monad.Reader (ask, lift)
@@ -24,6 +25,7 @@ import Data.Coerce (Coercible, coerce)
 import Data.Functor.Identity (Identity (..))
 import Data.IORef (atomicModifyIORef')
 import qualified Data.Kind as K
+import Data.Loc (noLoc)
 import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
 import Data.Typeable (Typeable)
@@ -38,9 +40,17 @@ import Janus.Backend.C.Raw
   ( JanusCT (..),
     JanusCTyped,
     RVal (..),
+    addHeader,
+    getFunction,
+    jcfSharedCurOff,
+    jcfSharedPeakBytes,
+    modifyFunction,
   )
 import Janus.Command.Memory (allocaAligned)
+import Language.C.Syntax (Exp (..))
 import Test.DejaFu.Conc (ConcIO)
+import Text.PrettyPrint.Mainland (pretty)
+import Text.PrettyPrint.Mainland.Class (ppr)
 
 class (Monad m) => CmdSharedMem (m :: K.Type -> K.Type) (e :: K.Type -> K.Type) | m -> e, e -> m where
   -- | Allocate a statically-sized block-shared array of @n@ elements of type @a@
@@ -61,10 +71,24 @@ instance CmdSharedMem JanusCUDAM JanusCUDA where
     JanusCUDAM r
   withSharedArray pn k = do
     let len = max 1 (fromIntegral (natVal pn) :: Int)
+        elemBytes = max 1 (sizeOf (undefined :: a))
+        nBytes = ((len * elemBytes + 15) `div` 16) * 16
     elemTy <- getCType (Proxy @a)
     (vid, vexp) <- freshCVar "smem"
-    [jcStms| __shared__ $ty:elemTy $id:vid[$int:len]; |]
-    k (JanusCUDA (JanusCT (pure (RVal vexp))))
+    curOff <- JanusCUDAM $ lift $ do
+      addHeader "stdint.h"
+      fn <- getFunction
+      let off0 = fn ^. jcfSharedCurOff
+          off1 = off0 + nBytes
+      modifyFunction (\f -> f & jcfSharedCurOff .~ off1 & jcfSharedPeakBytes %~ max off1)
+      pure off0
+    let tyStr = pretty 200 (ppr elemTy)
+        initCode = "(" <> tyStr <> " *)(void *)(janus_smem_arena + " <> show curOff <> ")"
+        initExp = EscExp initCode noLoc
+    [jcStms| $ty:elemTy *$id:vid = $exp:initExp; |]
+    res <- k (JanusCUDA (JanusCT (pure (RVal vexp))))
+    JanusCUDAM $ lift $ modifyFunction (\f -> f & jcfSharedCurOff .~ curOff)
+    pure res
 
 cudaWithSharedArray ::
   forall baseM e (n :: Nat) a r.

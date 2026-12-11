@@ -140,7 +140,7 @@ module Janus.Tensor.DSL
     scatterM,
     scatterAdd,
 
-    -- * Sequential & Parallel Associative / Kogge-Stone Scans
+    -- * Sequential & Parallel Associative / Kogge-Stone Scans & On-Device Iteration
     scanIx,
     assocScan,
     assocScanIx,
@@ -148,6 +148,9 @@ module Janus.Tensor.DSL
     koggeStoneAccum,
     koggeStoneScanPoly,
     koggeStoneAffineScan,
+    iterateSteps,
+    iterateStepsWithCtx,
+    iterateStepsWithHNodes,
 
     -- * Open-World Backdoor Primitives & Metadata Annotations
     HExprsDSL (..),
@@ -212,10 +215,14 @@ import Janus.Tensor.IR
     TensorStorage,
     TensorTab,
     buildExpr,
+    buildNode,
     evalHExprsDSL,
     evalHExprsDSLConst,
     fromNode,
     fstPairE,
+    iterCtxInputName,
+    iterStateInputName,
+    iterStepInputName,
     ixExprDigest,
     ixExprShape,
     liftRawNode,
@@ -239,6 +246,7 @@ import Janus.Tensor.IR
     mkImagPart,
     mkIndex,
     mkInput,
+    mkIterate,
     mkKernelCall,
     mkKernelPrimNode,
     mkKernelPrimOut,
@@ -1031,6 +1039,71 @@ data HNodesDSL (specs :: [(IxKind, K.Type)]) where
 evalHNodesDSL :: Int -> HNodesDSL specs -> HNodeArgs specs
 evalHNodesDSL _ HTNil = HNNil
 evalHNodesDSL l (HTCons t rest) = HNCons (unTNode (materialize t) l) (evalHNodesDSL l rest)
+
+mkSymCtxTabs :: Int -> HNodesDSL specs -> HNodesDSL specs
+mkSymCtxTabs _ HTNil = HTNil
+mkSymCtxTabs !k (HTCons t rest) =
+  HTCons (fromNode (liftRawNode (mkInput (iterCtxInputName k) (tabShape t)))) (mkSymCtxTabs (k + 1) rest)
+
+-- | First-class on-device iterative loop with arbitrary heterogeneous
+-- loop-invariant context tables ('HNodesDSL').
+--
+-- Runs @|steps|@ iterations of @stepFn@ entirely inside the compiled CPU or
+-- single cooperative CUDA kernel using O(1) ping-pong buffers (with automatic
+-- loop-invariant code motion of step-independent subgraphs), returning
+-- @(finalState, allDiagnostics)@ projected over a single shared 'NIterate' IR
+-- node.
+iterateStepsWithHNodes ::
+  forall steps ctxSpecs st diag a.
+  (IxSet steps, IxSet st, IxSet diag, TensorScalar a) =>
+  (Expr Int64 -> HNodesDSL ctxSpecs -> Tab st (Expr a) -> Tab (IxSum st diag) (Expr a)) ->
+  HNodesDSL ctxSpecs ->
+  Tab st (Expr a) ->
+  (Tab st (Expr a), Tab (IxProd steps diag) (Expr a))
+iterateStepsWithHNodes stepFn ctxTabs initTab =
+  let !symT = fromNode (liftRawNode (mkInput iterStepInputName SIxUnit)) ! IxUnit
+      !symSt = fromNode (liftRawNode (mkInput iterStateInputName (six @st)))
+      !symCtxs = mkSymCtxTabs 0 ctxTabs
+      !stepBody = buildNode (materialize (stepFn symT symCtxs symSt))
+      !rawRes =
+        fromNode $
+          TNode $ \lvl ->
+            mkIterate
+              (six @steps)
+              (evalHNodesDSL lvl ctxTabs)
+              (six @st)
+              (six @diag)
+              (unTNode (materialize initTab) lvl)
+              stepBody
+      finalSt = Tab (six @st) (\i -> rawRes ! IxInL i)
+      allDiags = Tab (six @(IxProd steps diag)) (\j -> rawRes ! IxInR j)
+   in (finalSt, allDiags)
+
+-- | Single-context specialization of 'iterateStepsWithHNodes' (context element
+-- type @c@ may differ from state\/diagnostic element type @a@).
+iterateStepsWithCtx ::
+  forall steps ctx st diag c a.
+  (IxSet steps, IxSet ctx, IxSet st, IxSet diag, TensorScalar c, TensorScalar a) =>
+  (Expr Int64 -> Tab ctx (Expr c) -> Tab st (Expr a) -> Tab (IxSum st diag) (Expr a)) ->
+  Tab ctx (Expr c) ->
+  Tab st (Expr a) ->
+  (Tab st (Expr a), Tab (IxProd steps diag) (Expr a))
+iterateStepsWithCtx stepFn ctxTab =
+  iterateStepsWithHNodes @steps @'[ '(ctx, c)] @st @diag @a
+    (\t (HTCons c HTNil) st -> stepFn t c st)
+    (HTCons ctxTab HTNil)
+
+-- | Context-free specialization of 'iterateStepsWithHNodes'.
+iterateSteps ::
+  forall steps st diag a.
+  (IxSet steps, IxSet st, IxSet diag, TensorScalar a) =>
+  (Expr Int64 -> Tab st (Expr a) -> Tab (IxSum st diag) (Expr a)) ->
+  Tab st (Expr a) ->
+  (Tab st (Expr a), Tab (IxProd steps diag) (Expr a))
+iterateSteps stepFn =
+  iterateStepsWithHNodes @steps @'[] @st @diag @a
+    (\t HTNil st -> stepFn t st)
+    HTNil
 
 callScalarPrim ::
   (TensorScalar ret) =>

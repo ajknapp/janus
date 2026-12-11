@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE DerivingVia #-}
 {-# LANGUAGE FlexibleContexts #-}
@@ -21,12 +22,14 @@ import Data.Bits (Bits (..))
 import Data.Coerce (coerce)
 import Data.Complex (Complex)
 import Data.Functor.Identity (Identity (..))
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.Loc (noLoc)
 import Data.Proxy (Proxy (..))
-import Foreign.C (CDouble, CFloat, withCString)
+import Foreign.C (CDouble, CFloat, CInt, withCString)
 import Foreign.Marshal.Alloc (alloca, free, mallocBytes)
 import Foreign.Ptr (Ptr, castPtr, nullPtr, plusPtr)
 import Foreign.Storable (Storable (alignment, peek, poke, pokeElemOff, sizeOf))
+import System.IO.Unsafe (unsafePerformIO)
 import Janus.Backend.C.Raw
 import Janus.Backend.C.Build
 import Janus.Backend.C.CUDA.Foreign
@@ -696,28 +699,108 @@ type family JanusCUDAEval' a where
   JanusCUDAEval' (Ptr a) = CUdeviceptr
   JanusCUDAEval' a = a
 
+-- | Global monotonic counter of host-side native CUDA kernel launches
+-- ('cuLaunchKernel' and 'cuLaunchCooperativeKernel'), used by tests to assert
+-- exact single-launch execution.
+{-# NOINLINE cudaLaunchCounterRef #-}
+cudaLaunchCounterRef :: IORef Int
+cudaLaunchCounterRef = unsafePerformIO (newIORef 0)
+
+bumpCUDALaunchCount :: IO ()
+bumpCUDALaunchCount = atomicModifyIORef' cudaLaunchCounterRef (\n -> let !n' = n + 1 in (n', ()))
+
+getCUDALaunchCount :: IO Int
+getCUDALaunchCount = readIORef cudaLaunchCounterRef
+
+withCUDALaunchCount :: IO a -> IO (Int, a)
+withCUDALaunchCount act = do
+  c0 <- readIORef cudaLaunchCounterRef
+  res <- act
+  c1 <- readIORef cudaLaunchCounterRef
+  pure (c1 - c0, res)
+
+launchStandardCUFunction :: CUfunction -> CUlaunchConfig -> Ptr (Ptr ()) -> IO ()
+launchStandardCUFunction fn args argPtrs = do
+  bumpCUDALaunchCount
+  cuLaunchKernel
+    fn
+    (args ^. cuLaunchConfigGridDimX)
+    (args ^. cuLaunchConfigGridDimY)
+    (args ^. cuLaunchConfigGridDimZ)
+    (args ^. cuLaunchConfigBlockDimX)
+    (args ^. cuLaunchConfigBlockDimY)
+    (args ^. cuLaunchConfigBlockDimZ)
+    (args ^. cuLaunchConfigSharedMemBytes)
+    (args ^. cuLaunchConfigStream)
+    argPtrs
+    nullPtr
+
+launchCooperativeCUFunction :: CUdevice -> CUfunction -> CUlaunchConfig -> Ptr (Ptr ()) -> IO ()
+launchCooperativeCUFunction dev fn args argPtrs = do
+  (coopOk, numSMs) <- alloca $ \(pAttr :: Ptr CInt) -> do
+    cuDeviceGetAttribute pAttr CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH dev
+    ok <- peek pAttr
+    cuDeviceGetAttribute pAttr CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT dev
+    sms <- peek pAttr
+    pure (ok /= 0, max 1 (fromIntegral sms :: Int))
+  let bx = max 1 (args ^. cuLaunchConfigBlockDimX)
+      by = max 1 (args ^. cuLaunchConfigBlockDimY)
+      bz = max 1 (args ^. cuLaunchConfigBlockDimZ)
+      blkSize = fromIntegral (bx * by * bz) :: Int
+      shmemBytes = args ^. cuLaunchConfigSharedMemBytes
+      reqGridX = max 1 (args ^. cuLaunchConfigGridDimX)
+  if not coopOk
+    then error "launchCooperativeCUFunction: CUDA device does not support cooperative kernel launch"
+    else do
+      maxBlksPerSM <- fromIntegral <$> cuOccupancyMaxActiveBlocksPerMultiprocessor fn (fromIntegral blkSize) (fromIntegral shmemBytes)
+      if maxBlksPerSM <= (0 :: Int)
+        then
+          error
+            ( "launchCooperativeCUFunction: kernel exceeds SM resource limits for blockSize="
+                <> show blkSize
+                <> ", shmemBytes="
+                <> show shmemBytes
+            )
+        else do
+          let maxGrid = fromIntegral (max 1 (maxBlksPerSM * numSMs))
+              clampedGridX = max 1 (min reqGridX maxGrid)
+          bumpCUDALaunchCount
+          cuLaunchCooperativeKernel
+            fn
+            clampedGridX
+            1
+            1
+            bx
+            by
+            bz
+            shmemBytes
+            (args ^. cuLaunchConfigStream)
+            argPtrs
+
 class JanusCUDAEvaluate r where
-  jcudaeval :: CUfunction -> Ptr () -> Int -> Ptr (Ptr ()) -> Int -> IO () -> CUlaunchConfig -> r -> JanusCUDAEval r
+  jcudaevalWith ::
+    (CUfunction -> CUlaunchConfig -> Ptr (Ptr ()) -> IO ()) ->
+    CUfunction ->
+    Ptr () ->
+    Int ->
+    Ptr (Ptr ()) ->
+    Int ->
+    IO () ->
+    CUlaunchConfig ->
+    r ->
+    JanusCUDAEval r
+
+jcudaeval :: (JanusCUDAEvaluate r) => CUfunction -> Ptr () -> Int -> Ptr (Ptr ()) -> Int -> IO () -> CUlaunchConfig -> r -> JanusCUDAEval r
+jcudaeval = jcudaevalWith launchStandardCUFunction
 
 instance JanusCUDAEvaluate (JanusCUDAM ()) where
-  jcudaeval fn _ _ argPtrs _ pack args _ =
-    pack
-      >> cuLaunchKernel
-        fn
-        (args ^. cuLaunchConfigGridDimX)
-        (args ^. cuLaunchConfigGridDimY)
-        (args ^. cuLaunchConfigGridDimZ)
-        (args ^. cuLaunchConfigBlockDimX)
-        (args ^. cuLaunchConfigBlockDimY)
-        (args ^. cuLaunchConfigBlockDimZ)
-        (args ^. cuLaunchConfigSharedMemBytes)
-        (args ^. cuLaunchConfigStream)
-        argPtrs
-        nullPtr
+  jcudaevalWith launchFn fn _ _ argPtrs _ pack args _ =
+    pack >> launchFn fn args argPtrs
 
 instance (Storable (JanusCUDAEval' a), JanusCUDAEvaluate r) => JanusCUDAEvaluate (JanusCUDA a -> r) where
-  jcudaeval fn argBuf nbuf argPtrs nptrs pack cuargs k a =
-    jcudaeval
+  jcudaevalWith launchFn fn argBuf nbuf argPtrs nptrs pack cuargs k a =
+    jcudaevalWith
+      launchFn
       fn
       argBuf
       (alignedOff + sizeOf proxy)
@@ -762,6 +845,44 @@ withRawJanusCUDAFnWithBounds reqFeatures mBounds restrictPtrs dev ctx config f k
           m <- peek pmod
           fn <- cuModuleGetFunction pfn m s >> peek pfn
           k fn (\kernelArgs -> jcudaeval fn argbuf 0 argPtrs 0 (pure ()) kernelArgs f)
+
+withRawJanusCUDACooperativeFnWithBounds ::
+  (JanusCUDAParam r, JanusCUDAEvaluate r) =>
+  CUDAFeatures ->
+  Maybe (Int, Int) ->
+  Bool ->
+  CUdevice ->
+  CUctx ->
+  CBuildConfig ->
+  r ->
+  (CUfunction -> (CUlaunchConfig -> JanusCUDAEval r) -> IO a) ->
+  IO a
+withRawJanusCUDACooperativeFnWithBounds reqFeatures mBounds restrictPtrs dev ctx config f k = do
+  observed <- observeCUDAFeatures dev
+  ensureCUDAAdmitted observed reqFeatures
+  let dir = config ^. cBuildConfigCacheDir
+  cufiles <- writeJanusCFiles JCUDA dir (jcudaparamWithBounds reqFeatures mBounds restrictPtrs "janus_main" 0 (pure []) f)
+  withJanusCUmoduleWithFeatures reqFeatures dev ctx dir cufiles $ \pmod ->
+    bracket (mallocBytes cudaArgMaxSize) free $ \argbuf ->
+      bracket (mallocBytes (cudaArgMaxSize * sizeOf (undefined :: Ptr ()))) free $ \argPtrs ->
+        alloca $ \pfn -> withCString "janus_main" $ \s -> do
+          m <- peek pmod
+          fn <- cuModuleGetFunction pfn m s >> peek pfn
+          k fn (\kernelArgs -> jcudaevalWith (launchCooperativeCUFunction dev) fn argbuf 0 argPtrs 0 (pure ()) kernelArgs f)
+
+withRawJanusCUDACooperativeWithBounds ::
+  (JanusCUDAParam r, JanusCUDAEvaluate r) =>
+  CUDAFeatures ->
+  Maybe (Int, Int) ->
+  Bool ->
+  CUdevice ->
+  CUctx ->
+  CBuildConfig ->
+  r ->
+  ((CUlaunchConfig -> JanusCUDAEval r) -> IO a) ->
+  IO a
+withRawJanusCUDACooperativeWithBounds fs mBounds restrictPtrs dev ctx config f k =
+  withRawJanusCUDACooperativeFnWithBounds fs mBounds restrictPtrs dev ctx config f (const k)
 
 withRawJanusCUDAFnWith ::
   (JanusCUDAParam r, JanusCUDAEvaluate r) =>

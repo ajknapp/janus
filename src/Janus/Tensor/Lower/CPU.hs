@@ -384,9 +384,10 @@ import Janus.Tensor.Compile.Cluster
     SomeScatterOp (..),
     SomeSeqScanOp (..),
     clusterId,
+    clusterManifestOutputs,
     splitClusterPlanInvariant,
   )
-import Janus.Tensor.Compile.Fuse (FuseConfig (..), defaultFuseConfig, fuseNode)
+import Janus.Tensor.Compile.Fuse (FuseConfig (..), defaultFuseConfig, fuseMultiNodes, fuseNode)
 import Janus.Tensor.Compile.ILP
   ( ILPConfig (..),
     OptBackend (..),
@@ -422,10 +423,12 @@ import Janus.Tensor.Compile.Schedule
     analyzeSTMTabPlan,
     defaultScratchPolicy,
     planContractScratch,
+    scheduleMultiNodes,
     scheduleNode,
     splitScheduledPlanInvariant,
     stMultiDirectOutMap,
     stStmtsExtraBytes,
+    stageOutputs,
   )
 import Janus.Tensor.Contract.Hypergraph
   ( BinaryStepMeta (..),
@@ -474,6 +477,9 @@ import Janus.Tensor.IR
     ScalarUnOp (..),
     Tab (..),
     buildNode,
+    iterCtxInputName,
+    iterStateInputName,
+    iterStepInputName,
     ixExprShape,
     kernelOutDigest,
     materialize,
@@ -506,7 +512,7 @@ import Janus.Tensor.IR
 import Janus.Tensor.Index
   ( DimEnv,
     IxIso (..),
-    IxKind,
+    IxKind (..),
     IxMorph (..),
     IxSet (..),
     IxUnit,
@@ -5044,6 +5050,7 @@ collectSTBodyRefs = foldl' goS (IS.empty, IS.empty, Set.empty)
       NAssocScan _ _ _ xs -> goNode acc xs
       NContract _ _ spec -> foldl' (\a (ContractOperand n _) -> goNode a n) acc (csOperands spec)
       NKernelPrim _ call _ -> goHN acc (kcArgs call)
+      NIterate _ _ ctxs _ _ initN _ -> goNode (goHN acc ctxs) initN
       NAnnotate _ _ inner -> goNode acc inner
 
 cpuSTHooks ::
@@ -6121,6 +6128,48 @@ lowerStageCPU simdDict cfg mTreeOverride extraBaseOff env (SomeStage dig node nE
           hOutViews = gatherOutHViews env (kcDigest call) (kpOutShapes (kcSpec call))
           extraPtr = ptrAdd (leScratch env) (fromIntegral extraBaseOff)
        in invokeKernelCPU simdDict cfg extraPtr call hInViews hOutViews
+    NIterate _ steps ctxs st diag initN stepBody ->
+      let dEnv = leDimEnv env
+          stepPlan0 = adjustPlanForCPUScanScratch (scheduleNode (ccPlanConfig cfg) dEnv stepBody)
+          varIns = Set.fromList [iterStepInputName, iterStateInputName]
+          (mPrePlan, loopPlan) = case splitScheduledPlanInvariant varIns stepPlan0 of
+            Just (preP, lpP, _) -> (Just preP, lpP)
+            Nothing -> (Nothing, stepPlan0)
+          runSchedPlan sp subScratch inMap rootOut =
+            let interPk = foldl (\acc s -> max acc (bsOffsetBytes s + bsSizeBytes s)) 0 (Map.elems (spSlots sp))
+                subExtraOff = ((interPk + 63) `div` 64) * 64
+                subEnv =
+                  LowerEnv
+                    { leDimEnv = dEnv,
+                      leInputs = inMap,
+                      leScratch = subScratch,
+                      leSlots = spSlots sp,
+                      leAliases = Map.empty,
+                      leRootDigest = spRootDigest sp,
+                      leRootOut = rootOut,
+                      leExtraOuts = Map.empty,
+                      leLayouts = Map.empty,
+                      leLayoutDims = Map.empty,
+                      leIxVars = IM.empty,
+                      leScalarVars = IM.empty,
+                      leScalarNodes = Map.empty,
+                      leSTRefs = IM.empty,
+                      leSTMTabs = IM.empty
+                    }
+             in forM_ (spStages sp) (lowerStageCPU simdDict cfg Nothing subExtraOff subEnv)
+          extraPtr = ptrAdd (leScratch env) (fromIntegral extraBaseOff)
+       in lowerIterateCPU
+            steps
+            ctxs
+            st
+            diag
+            initN
+            stepBody
+            (lookupNodePtr node env)
+            extraPtr
+            env
+            (fmap runSchedPlan mPrePlan)
+            (runSchedPlan loopPlan)
 
 copySlice :: forall a m e. (CmdJanus m e, TensorScalar a) => e (Ptr a) -> e (Ptr a) -> e Int64 -> e Int64 -> m ()
 copySlice src dst lo hi =
@@ -6128,6 +6177,90 @@ copySlice src dst lo hi =
     rangeHintM (LoopHint {lhUnroll = Just 4, lhIvdep = True, lhStep = 1}) lo hi $ \i -> do
       v <- peekElemOff src i
       pokeElemOff dst v i
+
+lowerIterateCPU ::
+  forall steps ctxSpecs st diag a m e.
+  (CmdParWorker m e, TensorScalar a) =>
+  SIx steps ->
+  HNodeArgs ctxSpecs ->
+  SIx st ->
+  SIx diag ->
+  RawNode st a ->
+  RawNode (IxSum st diag) a ->
+  e (Ptr a) ->
+  e (Ptr Word8) ->
+  LowerEnv m e ->
+  Maybe (e (Ptr Word8) -> Map.Map Text.Text (e (Ptr Word8)) -> e (Ptr Word8) -> m ()) ->
+  (e (Ptr Word8) -> Map.Map Text.Text (e (Ptr Word8)) -> e (Ptr Word8) -> m ()) ->
+  m ()
+lowerIterateCPU steps ctxs st diag initN stepBody outPtr extraBuf env mRunPre runLoop =
+  withJanusType @a @e $
+    withJanusType @Int64 @e $
+      withJanusType @(Ptr Word8) @e $ do
+        let dEnv = leDimEnv env
+            nSteps = sixEvalSize dEnv steps
+            stSize = sixEvalSize dEnv st
+            diagSize = sixEvalSize dEnv diag
+            elemB = sizeOf (undefined :: a)
+            align64 x = if x <= 0 then 0 else ((x + 63) `div` 64) * 64
+            bufBytes = align64 (max 1 (stSize + diagSize) * elemB)
+            initPtr = lookupNodePtr initN env
+        if nSteps <= 0
+          then when (stSize > 0) $ copySlice initPtr outPtr 0 (fromIntegral stSize)
+          else do
+            let bufARaw = extraBuf
+                bufBRaw = ptrAdd extraBuf (fromIntegral bufBytes)
+                tBoxRaw = ptrAdd extraBuf (fromIntegral (2 * bufBytes))
+                subScratch = ptrAdd extraBuf (fromIntegral (2 * bufBytes + 64))
+                bufA = fromVoidPtr (toVoidPtr bufARaw) :: e (Ptr a)
+                tBox = fromVoidPtr (toVoidPtr tBoxRaw) :: e (Ptr Int64)
+                bindCtxs :: Int -> HNodeArgs cs -> Map.Map Text.Text (e (Ptr Word8)) -> Map.Map Text.Text (e (Ptr Word8))
+                bindCtxs _ HNNil mp = mp
+                bindCtxs !k (HNCons (cn :: RawNode csh cb) rest) mp =
+                  let p = lookupNodePtr cn env
+                      rawP = withJanusType @cb @e (fromVoidPtr (toVoidPtr p) :: e (Ptr Word8))
+                   in bindCtxs (k + 1) rest (Map.insert (iterCtxInputName k) rawP mp)
+                baseInputs = bindCtxs 0 ctxs (Map.insert iterStepInputName tBoxRaw (leInputs env))
+                copyStepBodyIfInput inMap dstRaw =
+                  case stepBody of
+                    NInput _ nm _ ->
+                      let srcRaw =
+                            Map.findWithDefault
+                              (error ("lowerIterateCPU: missing input " <> Text.unpack nm))
+                              nm
+                              inMap
+                          srcP = fromVoidPtr (toVoidPtr srcRaw) :: e (Ptr a)
+                          dstP = fromVoidPtr (toVoidPtr dstRaw) :: e (Ptr a)
+                       in when (stSize + diagSize > 0) $ copySlice srcP dstP 0 (fromIntegral (stSize + diagSize))
+                    _ -> pure ()
+            when (stSize > 0) $ copySlice initPtr bufA 0 (fromIntegral stSize)
+            case mRunPre of
+              Just runPre -> do
+                pokeElemOff tBox (0 :: e Int64) (0 :: e Int64)
+                runPre subScratch (Map.insert iterStateInputName bufARaw baseInputs) bufBRaw
+              Nothing -> pure ()
+            curRef <- newRef bufARaw
+            nxtRef <- newRef bufBRaw
+            let stE = fromIntegral stSize :: e Int64
+                diagE = fromIntegral diagSize :: e Int64
+            rangeM 0 (fromIntegral nSteps) $ \t -> do
+              pokeElemOff tBox t (0 :: e Int64)
+              curRaw <- readRef curRef
+              nxtRaw <- readRef nxtRef
+              let stepInputs = Map.insert iterStateInputName curRaw baseInputs
+              runLoop subScratch stepInputs nxtRaw
+              copyStepBodyIfInput stepInputs nxtRaw
+              when (diagSize > 0) $ do
+                let nxtPtr = fromVoidPtr (toVoidPtr nxtRaw) :: e (Ptr a)
+                    rowOff = stE + t * diagE
+                rangeM 0 diagE $ \k -> do
+                  v <- peekElemOff nxtPtr (stE + k)
+                  pokeElemOff outPtr v (rowOff + k)
+              writeRef curRef nxtRaw
+              writeRef nxtRef curRaw
+            finRaw <- readRef curRef
+            let finPtr = fromVoidPtr (toVoidPtr finRaw) :: e (Ptr a)
+            when (stSize > 0) $ copySlice finPtr outPtr 0 stE
 
 {-# INLINABLE lowerForSlice #-}
 lowerForSlice ::
@@ -8172,6 +8305,61 @@ lowerClusterCPU simdDict cfg mClSched mTreeOverride extraBaseOff env = \case
     let kernelScratch = ptrAdd extraBuf (fromIntegral offAfterArgs)
     invokeKernelCPU simdDict cfg kernelScratch call hInViews hOutViews
     writeBackOuts
+  ClusterIterate _ dig steps ctxs st diag initN stepBody _ _ mPreCP mLoopCP _ ->
+    let dEnv = leDimEnv env
+        (mPrePlan, loopPlan) = case mLoopCP of
+          Just lp -> (mPreCP, lp)
+          Nothing ->
+            let ilpCfg0 = case ccOptBackend cfg of
+                  OptILP ic -> ic
+                  OptClassic -> defaultCPUILPConfig
+                cp0 = optimizeToClusterPlan ilpCfg0 (ccPlanConfig cfg) dEnv stepBody
+                varIns = Set.fromList [iterStepInputName, iterStateInputName]
+             in case splitClusterPlanInvariant varIns cp0 of
+                  Just (preP, lpP, _) -> (Just preP, lpP)
+                  Nothing -> (Nothing, cp0)
+        runCPlan cp subScratch inMap rootOut =
+          let allSl = Map.elems (cpSlots cp) <> concatMap Map.elems (IM.elems (cpStepSlots cp))
+              interPk = foldl (\acc s -> max acc (bsOffsetBytes s + bsSizeBytes s)) 0 allSl
+              subExtraOff = ((interPk + 63) `div` 64) * 64
+              sliceOuts =
+                Map.fromList
+                  [ (d, if bOff == 0 then rootOut else ptrAdd rootOut (fromIntegral bOff))
+                    | (d, (outIdx, bOff)) <- Map.toList (cpOutputSlices cp),
+                      outIdx == 0
+                  ]
+              subEnv =
+                LowerEnv
+                  { leDimEnv = dEnv,
+                    leInputs = inMap,
+                    leScratch = subScratch,
+                    leSlots = cpSlots cp,
+                    leAliases = cpAliases cp,
+                    leRootDigest = cpRootDigest cp,
+                    leRootOut = rootOut,
+                    leExtraOuts = sliceOuts,
+                    leLayouts = cpLayouts cp,
+                    leLayoutDims = cpLayoutDims cp,
+                    leIxVars = IM.empty,
+                    leScalarVars = IM.empty,
+                    leScalarNodes = Map.empty,
+                    leSTRefs = IM.empty,
+                    leSTMTabs = IM.empty
+                  }
+           in lowerClusterPlanCPU simdDict cfg Nothing subExtraOff cp subEnv
+        extraBuf = ptrAdd (leScratch env) (fromIntegral extraBaseOff)
+     in lowerIterateCPU
+          steps
+          ctxs
+          st
+          diag
+          initN
+          stepBody
+          (lookupDigestPtr dig env)
+          extraBuf
+          env
+          (fmap runCPlan mPrePlan)
+          (runCPlan loopPlan)
   where
     initScanRef :: SomeSeqScanOp -> m (SomeScanRef m e)
     initScanRef = \case
@@ -9223,62 +9411,168 @@ lowerMultiNodesCPUWithSIMD ::
   [(SomeRawNode, SomeTensorView e)] ->
   m ()
 lowerMultiNodesCPUWithSIMD _ _ _ _ [] = pure ()
-lowerMultiNodesCPUWithSIMD simdDict cfg dEnv inputs outs = do
-  let ilpCfg0 = case ccOptBackend cfg of
-        OptILP ic -> ic
-        OptClassic -> defaultCPUILPConfig
-      ilpCfg =
-        ilpCfg0
-          { ilpHardwareProfile = HWProfileCPU (ccHardwareProfile cfg),
-            ilpPrecisionPolicy = ccPrecisionPolicy cfg,
-            ilpUseParallel = ccUseParallel cfg
-          }
-      rawRoots = map fst outs
-      cplan = optimizeMultiToClusterPlan ilpCfg (ccPlanConfig cfg) dEnv rawRoots
-      allSlots = Map.elems (cpSlots cplan) <> concatMap Map.elems (IM.elems (cpStepSlots cplan))
-      interPeak =
-        foldl (\acc s -> max acc (bsOffsetBytes s + bsSizeBytes s)) 0 allSlots
-      extraBaseOff = ((interPeak + 63) `div` 64) * 64
-      rawInputs =
+lowerMultiNodesCPUWithSIMD simdDict cfg dEnv inputs outs =
+  let rawInputs =
         Map.map
           (\(SomeTensorView (tv :: TensorView e s b)) -> withJanusType @b @e (fromVoidPtr (toVoidPtr (tvPtr tv))))
           inputs
-      outPairs =
-        [ ( outDig,
-            withJanusType @b @e (fromVoidPtr (toVoidPtr (tvPtr tv)))
-          )
-          | (outDig, (_, SomeTensorView (tv :: TensorView e s b))) <- zip (cpOutputList cplan) outs
-        ]
-      (primaryDig, primaryPtr) = case outPairs of
-        (p : _) -> p
-        [] -> error "lowerMultiNodesCPU: impossible"
-      outPtrVec = IM.fromList (zip [0 :: Int ..] (map snd outPairs))
-      sliceOutPairs =
-        [ (dig, if byteOff == 0 then baseP else ptrAdd baseP (fromIntegral byteOff))
-          | (dig, (outIdx, byteOff)) <- Map.toList (cpOutputSlices cplan),
-            Just baseP <- [IM.lookup outIdx outPtrVec]
-        ]
-      extraOutMap = Map.fromList (outPairs <> sliceOutPairs)
-  withScratchBytes (ccScratchPolicy cfg) (cpIsStatic cplan) (cpScratchBytes cplan) Nothing $ \scratchPtr -> do
-    let env =
-          LowerEnv
-            { leDimEnv = dEnv,
-              leInputs = rawInputs,
-              leScratch = scratchPtr,
-              leSlots = cpSlots cplan,
-              leAliases = cpAliases cplan,
-              leRootDigest = primaryDig,
-              leRootOut = primaryPtr,
-              leExtraOuts = extraOutMap,
-              leLayouts = cpLayouts cplan,
-              leLayoutDims = cpLayoutDims cplan,
-              leIxVars = IM.empty,
-              leScalarVars = IM.empty,
-              leScalarNodes = Map.empty,
-              leSTRefs = IM.empty,
-              leSTMTabs = IM.empty
-            }
-    lowerClusterPlanCPU simdDict cfg Nothing extraBaseOff cplan env
+      rawRoots = map fst outs
+      peelInputName :: RawNode j b -> Maybe Text.Text
+      peelInputName = \case
+        NInput _ nm _ -> Just nm
+        NAnnotate _ _ inner -> peelInputName inner
+        NReindex _ (MorphIso iso) inner | isOrdinalIdentityIso iso -> peelInputName inner
+        _ -> Nothing
+      copyDupOrInput ::
+        (Digest -> Digest) ->
+        Set.Set Digest ->
+        IS.IntSet ->
+        [(SomeRawNode, SomeTensorView e, Digest)] ->
+        m ()
+      copyDupOrInput resolveD producedSet sliceIdxSet items =
+        withJanusType @Word8 @e (go Map.empty (zip [0 :: Int ..] items))
+        where
+          go :: (JanusTyped e Word8) => Map.Map Digest (e (Ptr Word8)) -> [(Int, (SomeRawNode, SomeTensorView e, Digest))] -> m ()
+          go _ [] = pure ()
+          go seen ((idx, (SomeRawNode (n :: RawNode nSh nA), SomeTensorView (tv :: TensorView e vSh vA), dig)) : rest) = do
+            let canonD = resolveD dig
+                nEl = sixEvalSize dEnv (rawNodeShape n)
+                dstRaw :: e (Ptr Word8)
+                dstRaw = withJanusType @vA @e (fromVoidPtr (toVoidPtr (tvPtr tv)))
+            case Map.lookup canonD seen of
+              Just firstRaw ->
+                when (nEl > 0) $
+                  withJanusType @vA @e $
+                    let srcP = fromVoidPtr (toVoidPtr firstRaw) :: e (Ptr vA)
+                     in copySlice srcP (tvPtr tv) 0 (fromIntegral nEl)
+              Nothing ->
+                when (nEl > 0 && not (Set.member canonD producedSet) && not (IS.member idx sliceIdxSet)) $
+                  case peelInputName n of
+                    Just nm ->
+                      let srcRaw =
+                            Map.findWithDefault
+                              (error ("lowerMultiNodesCPU: missing passthrough input " <> Text.unpack nm))
+                              nm
+                              rawInputs
+                       in withJanusType @vA @e $
+                            let srcP = fromVoidPtr (toVoidPtr srcRaw) :: e (Ptr vA)
+                             in copySlice srcP (tvPtr tv) 0 (fromIntegral nEl)
+                    Nothing -> pure ()
+            let seen' = Map.insertWith (\_ old -> old) canonD dstRaw seen
+            go seen' rest
+   in case ccOptBackend cfg of
+        OptClassic -> do
+          let fusedRoots = fuseMultiNodes (ccFuseConfig cfg) rawRoots
+              (plan0, rootDigs) = scheduleMultiNodes (ccPlanConfig cfg) dEnv fusedRoots
+              plan = adjustPlanForCPUScanScratch plan0
+              interPeak =
+                foldl (\acc s -> max acc (bsOffsetBytes s + bsSizeBytes s)) 0 (Map.elems (spSlots plan))
+              extraBaseOff = ((interPeak + 63) `div` 64) * 64
+              outPairs =
+                [ ( outDig,
+                    withJanusType @b @e (fromVoidPtr (toVoidPtr (tvPtr tv)))
+                  )
+                  | (outDig, (_, SomeTensorView (tv :: TensorView e s b))) <- zip rootDigs outs
+                ]
+              (primaryDig, primaryPtr) = case outPairs of
+                (p : _) -> p
+                [] -> error "lowerMultiNodesCPU: impossible"
+              firstOutMap =
+                foldl (\m (d, p) -> Map.insertWith (\_ old -> old) d p m) Map.empty outPairs
+              producedSet =
+                Set.fromList
+                  [ d
+                    | stg <- spStages plan,
+                      not (case stg of SomeStage _ (NInput {}) _ _ _ _ -> True; _ -> False),
+                      (d, _, _) <- stageOutputs stg
+                  ]
+          withScratchBytes (ccScratchPolicy cfg) (spIsStatic plan) (spScratchBytes plan) Nothing $ \scratchPtr -> do
+            let env =
+                  LowerEnv
+                    { leDimEnv = dEnv,
+                      leInputs = rawInputs,
+                      leScratch = scratchPtr,
+                      leSlots = spSlots plan,
+                      leAliases = Map.empty,
+                      leRootDigest = primaryDig,
+                      leRootOut = primaryPtr,
+                      leExtraOuts = firstOutMap,
+                      leLayouts = Map.empty,
+                      leLayoutDims = Map.empty,
+                      leIxVars = IM.empty,
+                      leScalarVars = IM.empty,
+                      leScalarNodes = Map.empty,
+                      leSTRefs = IM.empty,
+                      leSTMTabs = IM.empty
+                    }
+            forM_ (spStages plan) $ \stg ->
+              lowerStageCPU simdDict cfg Nothing extraBaseOff env stg
+            copyDupOrInput id producedSet IS.empty [(fn, sv, d) | (fn, (_, sv), d) <- zip3 fusedRoots outs rootDigs]
+        OptILP ilpCfg0 -> do
+          let ilpCfg =
+                ilpCfg0
+                  { ilpHardwareProfile = HWProfileCPU (ccHardwareProfile cfg),
+                    ilpPrecisionPolicy = ccPrecisionPolicy cfg,
+                    ilpUseParallel = ccUseParallel cfg
+                  }
+              cplan = optimizeMultiToClusterPlan ilpCfg (ccPlanConfig cfg) dEnv rawRoots
+              allSlots = Map.elems (cpSlots cplan) <> concatMap Map.elems (IM.elems (cpStepSlots cplan))
+              interPeak =
+                foldl (\acc s -> max acc (bsOffsetBytes s + bsSizeBytes s)) 0 allSlots
+              extraBaseOff = ((interPeak + 63) `div` 64) * 64
+              resolveA d = case Map.lookup d (cpAliases cplan) of
+                Just d' | d' /= d -> resolveA d'
+                _ -> d
+              outPairs =
+                [ ( outDig,
+                    withJanusType @b @e (fromVoidPtr (toVoidPtr (tvPtr tv)))
+                  )
+                  | (outDig, (_, SomeTensorView (tv :: TensorView e s b))) <- zip (cpOutputList cplan) outs
+                ]
+              (primaryDig, primaryPtr) = case outPairs of
+                (p : _) -> p
+                [] -> error "lowerMultiNodesCPU: impossible"
+              outPtrVec = IM.fromList (zip [0 :: Int ..] (map snd outPairs))
+              sliceOutPairs =
+                [ (dig, if byteOff == 0 then baseP else ptrAdd baseP (fromIntegral byteOff))
+                  | (dig, (outIdx, byteOff)) <- Map.toList (cpOutputSlices cplan),
+                    Just baseP <- [IM.lookup outIdx outPtrVec]
+                ]
+              firstOutPairs =
+                Map.toList $
+                  foldl (\m (d, p) -> Map.insertWith (\_ old -> old) (resolveA d) p m) Map.empty outPairs
+              extraOutMap =
+                Map.union
+                  (foldl (\m (d, p) -> Map.insertWith (\_ old -> old) d p m) Map.empty outPairs)
+                  (Map.fromList (firstOutPairs <> sliceOutPairs))
+              producedSet =
+                Set.fromList
+                  [ resolveA d
+                    | cl <- cpClusters cplan,
+                      (d, _, _) <- clusterManifestOutputs cl
+                  ]
+              sliceIdxSet = IS.fromList [oi | (_, (oi, _)) <- Map.toList (cpOutputSlices cplan)]
+          withScratchBytes (ccScratchPolicy cfg) (cpIsStatic cplan) (cpScratchBytes cplan) Nothing $ \scratchPtr -> do
+            let env =
+                  LowerEnv
+                    { leDimEnv = dEnv,
+                      leInputs = rawInputs,
+                      leScratch = scratchPtr,
+                      leSlots = cpSlots cplan,
+                      leAliases = cpAliases cplan,
+                      leRootDigest = primaryDig,
+                      leRootOut = primaryPtr,
+                      leExtraOuts = extraOutMap,
+                      leLayouts = cpLayouts cplan,
+                      leLayoutDims = cpLayoutDims cplan,
+                      leIxVars = IM.empty,
+                      leScalarVars = IM.empty,
+                      leScalarNodes = Map.empty,
+                      leSTRefs = IM.empty,
+                      leSTMTabs = IM.empty
+                    }
+            lowerClusterPlanCPU simdDict cfg Nothing extraBaseOff cplan env
+            copyDupOrInput resolveA producedSet sliceIdxSet [(rn, sv, d) | ((rn, sv), d) <- zip outs (cpOutputList cplan)]
 
 -- | Lower a multi-output 'RawNode' DAG (e.g., reverse-mode AD @(loss, dW_1, ..., dW_L)@)
 -- jointly via HiGHS ILP, writing every requested output directly into its

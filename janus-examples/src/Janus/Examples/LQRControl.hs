@@ -55,7 +55,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Plot
   ( PlotConfig (..),
@@ -88,6 +88,7 @@ import Janus.Tensor
     transposeTab,
     (!),
     (.==),
+    (:&:) (..),
   )
 import Janus.Tensor.AD (grad)
 import System.FilePath ((</>))
@@ -729,10 +730,25 @@ runLQRControl opts cfg = do
       qMat = VS.fromList [if r == c then qDiag !! r else 0.0 | r <- [0 .. 3], c <- [0 .. 3]]
       rVec = VS.singleton (lqrRCtrl cfg)
       x0 = VS.fromList [0.25, 0.0, 0.22, 0.0 :: Double]
+      wVec = VS.fromList [lqrQPos cfg, lqrQTheta cfg, lqrRCtrl cfg]
 
-  -- 1 & 2. Parallel backward Riccati scan + gain extraction + parallel forward closed-loop rollout
-  parOut <-
-    runTensorWith opts bCfg emptyDimEnv lqrParallelSolveKernel aMat bMat qMat rVec x0
+  -- 1, 2 & 3. Parallel backward Riccati scan + forward closed-loop rollout +
+  -- AD cost-weight sensitivity in ONE fused multi-output call.
+  parOut :&: adGrad <-
+    runTensorMultiWith
+      opts
+      bCfg
+      emptyDimEnv
+      ( \a b q r x w ->
+          lqrParallelSolveKernel a b q r x
+            :&: grad (diffLQRValue6 a b x) w
+      )
+      aMat
+      bMat
+      qMat
+      rVec
+      x0
+      wVec
 
   let sumBase = 256 * 5
       xTerm = [parOut VS.! (sumBase + i) | i <- [0 .. 3]]
@@ -753,9 +769,7 @@ runLQRControl opts cfg = do
       initNorm = sqrt (VS.sum (VS.map (\v -> v * v) x0))
       termNorm = sqrt (sum [v * v | v <- xTerm])
 
-  -- 3. Verify AD sensitivity of 6-step Bellman value w.r.t. [qPos, qTheta, rCtrl] vs independent pure-Haskell FD
-  let wVec = VS.fromList [lqrQPos cfg, lqrQTheta cfg, lqrRCtrl cfg]
-  adGrad <- runTensorWith opts bCfg emptyDimEnv (\a b x w -> grad (diffLQRValue6 a b x) w) aMat bMat x0 wVec
+  -- Verify AD sensitivity of 6-step Bellman value w.r.t. [qPos, qTheta, rCtrl] vs independent pure-Haskell FD
   let evalV6Pure :: VS.Vector Double -> Double
       evalV6Pure w =
         let qPos = w VS.! 0

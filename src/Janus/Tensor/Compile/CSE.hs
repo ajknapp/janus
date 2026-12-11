@@ -83,6 +83,7 @@ import Janus.Tensor.IR
     mkIf,
     mkImagPart,
     mkIndex,
+    mkIterate,
     mkKernelCall,
     mkKernelPrimOut,
     mkLet,
@@ -200,6 +201,7 @@ maxVarInRawNode root =
             NAssocScan _ _ _ xs -> goNode xs
             NContract _ _ spec -> mapM_ (\(ContractOperand opN _) -> goNode opN) (csOperands spec)
             NKernelPrim _ call _ -> goHNodes (kcArgs call)
+            NIterate _ _ ctxs _ _ initN _ -> goHNodes ctxs >> goNode initN
             NAnnotate _ _ inner -> goNode inner
 
     goHNodes :: HNodeArgs specs -> State MaxVarSt ()
@@ -668,6 +670,7 @@ analyzeExpr expr = do
             NContract _ _ spec ->
               foldl' mergeExprInfo emptyExprInfo <$> mapM (\(ContractOperand opN _) -> analyzeNode opN) (csOperands spec)
             NKernelPrim _ call _ -> analyzeHNodes (kcArgs call)
+            NIterate _ _ ctxs _ _ initN _ -> mergeExprInfo <$> analyzeHNodes ctxs <*> analyzeNode initN
             NAnnotate _ _ inner -> analyzeNode inner
           modify' (Map.insert dig info)
           pure info
@@ -870,6 +873,8 @@ cseNodeMRec node = do
           ops' <- mapM (\(ContractOperand opN ls) -> (`ContractOperand` ls) <$> cseNodeM opN) (csOperands spec)
           pure (mkContract sr (spec {csOperands = ops'}))
         NKernelPrim _ call idx -> (\args' -> mkKernelPrimOut (mkKernelCall (kcSpec call) args') idx) <$> cseHNodes (kcArgs call)
+        NIterate _ steps ctxs st diag initN stepBody ->
+          mkIterate steps <$> cseHNodes ctxs <*> pure st <*> pure diag <*> cseNodeM initN <*> pure (cseRawNode stepBody)
         NAnnotate _ attrs inner -> mkAnnotateNode attrs <$> cseNodeM inner
       modify'
         ( \st ->
@@ -895,6 +900,7 @@ maxVarInSingleNode = \case
   NAssocScan {} -> 0
   NContract {} -> 0
   NKernelPrim {} -> 0
+  NIterate {} -> 0
   NAnnotate {} -> 0
   where
     maxAcc = \case

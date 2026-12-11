@@ -47,7 +47,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Image (writePNGViridis)
 import Janus.Examples.Common.PRNG (randNormal01, randSplitKey)
@@ -57,9 +57,10 @@ import Janus.Examples.Common.Plot
     writeCSV,
     writeLineSVGWith,
   )
-import Janus.Examples.Common.Tensor (clampE, runIterateWithCtx)
+import Janus.Examples.Common.Tensor (clampE)
 import Janus.Tensor
   ( Expr,
+    IxDyn,
     IxExpr (IxConst, IxOrd, IxPair),
     IxFin,
     IxProd,
@@ -71,11 +72,13 @@ import Janus.Tensor
     Tab,
     VectorTab,
     accumWrite,
+    bindDim,
     castT,
     concatTab,
     emptyDimEnv,
     floorT,
     forIx,
+    iterateStepsWithCtx,
     ixOrd,
     lit,
     logSumExpIx,
@@ -90,6 +93,7 @@ import Janus.Tensor
     (!),
     (.<),
     (.==),
+    (:&:) (..),
   )
 import Janus.Tensor.AD (valueAndGrad)
 import System.FilePath ((</>))
@@ -290,63 +294,49 @@ runHistogramKDE :: CommonOpts -> KDEConfig -> IO KDEResult
 runHistogramKDE opts cfg = do
   bCfg <- mkCBuildConfig opts
   let seed = fromMaybe 42 (optSeed opts)
+      lh0 = log 0.28 -- intentionally over-smoothed initial bandwidth
+      eps = 1.0e-6
+      dEnv = bindDim "Steps" (kdeSteps cfg) emptyDimEnv
 
-  parts <- runTensorWith opts bCfg emptyDimEnv sampleParticlesKernel seed
-  rhoAccum <- runTensorWith opts bCfg emptyDimEnv cicDepositAccum parts
-  rhoScatter <- runTensorWith opts bCfg emptyDimEnv cicDepositScatter parts
-  peakGrid <- runTensorWith opts bCfg emptyDimEnv peakSpeedScatter parts
+  -- Execute particle sampling, CIC accum & scatter deposition, peak speed
+  -- scatter, KDE distSq + AD/FD probe, GD loop, and final NLL in ONE call.
+  rhoAccum :&: rhoScatter :&: peakGrid :&: probeOut :&: finalSt :&: diags :&: finalNLLVec <-
+    runTensorMultiWith
+      opts
+      bCfg
+      dEnv
+      ( \s lh0T ->
+          let parts = sampleParticlesKernel s
+              rAcc = cicDepositAccum parts
+              rScat = cicDepositScatter parts
+              pGrid = peakSpeedScatter parts
+              kdePts = forIx @(IxProd KDEIx (IxFin 2)) (\(IxPair (IxOrd p) (IxOrd c)) -> parts ! IxPair (IxOrd p) (IxOrd c))
+              dSq = kdeDistSqMatrix kdePts
+              (n0, gV) = valueAndGrad (kdeLOONegLogLikDist dSq) lh0T
+              lh = lh0T ! IxConst 0
+              fp = kdeLOONegLogLikDist dSq (tabFromList @(IxFin 1) [lh + lit eps])
+              fm = kdeLOONegLogLikDist dSq (tabFromList @(IxFin 1) [lh - lit eps])
+              pOut = tabFromList @(IxFin 4) [n0, gV ! IxConst 0, fp, fm]
+              (finSt, ds) = iterateStepsWithCtx @(IxDyn "Steps") (kdeGDStep (lit (kdeLearningRate cfg))) dSq lh0T
+              fNLL = forIx @IxUnit (\_ -> kdeLOONegLogLikDist dSq finSt)
+           in rAcc :&: rScat :&: pGrid :&: pOut :&: finSt :&: ds :&: fNLL
+      )
+      seed
+      (VS.singleton lh0)
 
   let totalMass = VS.sum rhoAccum
       massErr = abs (totalMass - 1024.0)
       accumVsScatterErr = VS.maximum (VS.zipWith (\a b -> abs (a - b)) rhoAccum rhoScatter)
       peakMax = VS.maximum peakGrid
-
-      -- First 64 (x, y) pairs -> precompute 64x64 squared distance matrix once in parallel!
-      kdePts =
-        VS.generate (64 * 2) $ \idx ->
-          let p = idx `div` 2
-              c = idx `mod` 2
-           in parts VS.! (3 * p + c)
-      lh0 = log 0.28 -- intentionally over-smoothed initial bandwidth
-      eps = 1.0e-6
-
-  distSq <- runTensorWith opts bCfg emptyDimEnv kdeDistSqMatrix kdePts
-  -- Batch initial NLL, AD grad, and central FD probe into ONE launch
-  probeOut <-
-    runTensorWith
-      opts
-      bCfg
-      emptyDimEnv
-      ( \dM v ->
-          let (n0, gV) = valueAndGrad (kdeLOONegLogLikDist dM) v
-              lh = v ! IxConst 0
-              fp = kdeLOONegLogLikDist dM (tabFromList @(IxFin 1) [lh + lit eps])
-              fm = kdeLOONegLogLikDist dM (tabFromList @(IxFin 1) [lh - lit eps])
-           in tabFromList @(IxFin 4) [n0, gV ! IxConst 0, fp, fm]
-      )
-      distSq
-      (VS.singleton lh0)
-  let nll0 = probeOut VS.! 0
+      nll0 = probeOut VS.! 0
       g0 = probeOut VS.! 1
       fp = probeOut VS.! 2
       fm = probeOut VS.! 3
       fdG = (fp - fm) / (2.0 * eps)
       adErr = abs (g0 - fdG) / max 1.0 (abs fdG)
-
-  -- Compiled gradient descent on 1D log-bandwidth reusing precomputed 64x64 distSq
-  (finalSt, diags) <-
-    runIterateWithCtx @KDECtx @KDEState @KDEDiag
-      opts
-      bCfg
-      emptyDimEnv
-      (kdeSteps cfg)
-      (kdeGDStep (lit (kdeLearningRate cfg)))
-      distSq
-      (VS.singleton lh0)
-
-  let finalLH = finalSt VS.! 0
-  finalNLL <- fmap (VS.! 0) (runTensorWith opts bCfg emptyDimEnv (\dM v -> forIx @IxUnit (\_ -> kdeLOONegLogLikDist dM v)) distSq (VS.singleton finalLH))
-  let trace =
+      finalLH = finalSt VS.! 0
+      finalNLL = finalNLLVec VS.! 0
+      trace =
         [(s, diags VS.! (2 * s), diags VS.! (2 * s + 1)) | s <- [0 .. kdeSteps cfg - 1]]
           ++ [(kdeSteps cfg, exp finalLH, finalNLL)]
 

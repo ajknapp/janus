@@ -52,7 +52,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Plot (PlotConfig (..), defaultPlotConfig, writeLineSVGWith, writeStringCSV)
 import Janus.Tensor
@@ -100,6 +100,7 @@ import Janus.Tensor
     (.*),
     (.<),
     (.==),
+    (:&:) (..),
   )
 import Janus.Tensor.AD (grad)
 import System.FilePath ((</>))
@@ -380,38 +381,54 @@ runTensorNetwork opts cfg = do
              in (treePretty tree, pmFlops mets)
           _ -> ("(not NContract)", 0.0)
 
-  -- 1) 4-way chain in Double & Float + parity vs manual binary matmul
-  outOpt64 <- runTensorWith opts bCfg emptyDimEnv (chainContract4 @Double) aVec bVec cVec dVec
-  outMan64 <- runTensorWith opts bCfg emptyDimEnv chainContract4Manual aVec bVec cVec dVec
-  let chainF64Err = VS.maximum (VS.zipWith (\x y -> abs (x - y)) outOpt64 outMan64)
-
   let aF32 = VS.map realToFrac aVec :: VS.Vector Float
       bF32 = VS.map realToFrac bVec :: VS.Vector Float
       cF32 = VS.map realToFrac cVec :: VS.Vector Float
       dF32 = VS.map realToFrac dVec :: VS.Vector Float
-  outOpt32 <- runTensorWith opts bCfg emptyDimEnv (chainContract4 @Float) aF32 bF32 cF32 dF32
-  let chainF32Err = VS.maximum (VS.zipWith (\x y -> abs (x - realToFrac y)) outOpt32 outOpt64)
-
-  -- Reverse-mode AD check on chainContract4 (11 coordinates batched into 1 contraction launch)
-  gradA <- runTensorWith opts bCfg emptyDimEnv chainLossGradA aVec bVec cVec dVec
-  let eps = 1.0e-6 :: Double
+      eps = 1.0e-6 :: Double
       chainCoords = [0, 7, 15, 23, 31, 45, 63, 79, 95, 111, 127 :: Int]
-  chainFdVec <- runTensorWith opts bCfg emptyDimEnv (chainFDBatchKernel (lit eps)) aVec bVec cVec dVec
-  let chainAdErr = maximum [abs ((chainFdVec VS.! k) - (gradA VS.! idx)) | (k, idx) <- zip [0 :: Int ..] chainCoords]
-
-  -- 2) 3D Tucker reconstruction + reverse-mode AD check w.r.t. core tensor G (batched into 1 launch)
-  gradG <- runTensorWith opts bCfg emptyDimEnv tuckerLossGradCore gVec uVec vVec wVec
-  let tuckerCoords = [0, 11, 25, 42, 59, 77, 93, 119 :: Int]
-  tuckerFdVec <- runTensorWith opts bCfg emptyDimEnv (tuckerFDBatchKernel (lit eps)) gVec uVec vVec wVec
-  let tuckerAdErr = maximum [abs ((tuckerFdVec VS.! k) - (gradG VS.! idx)) | (k, idx) <- zip [0 :: Int ..] tuckerCoords]
-
-  -- 3) 1D 4-state Potts/Ising spin chain across StandardSR, LogSR, and TropicalMaxSR (all T temps in 1 batched launch)
-  let nT = tnNumTemps cfg
+      tuckerCoords = [0, 11, 25, 42, 59, 77, 93, 119 :: Int]
+      nT = tnNumTemps cfg
       betas = [0.2 + 1.8 * fromIntegral k / fromIntegral (nT - 1) | k <- [0 .. nT - 1]]
       betasVec = VS.fromList betas
       dEnvT = bindDim "T" nT emptyDimEnv
-  sweepMat <- runTensorWith opts bCfg dEnvT (pottsSweepBatchKernel (lit (tnCouplingJ cfg)) (lit (tnFieldH cfg))) betasVec
-  let sweep =
+
+  -- Execute all 4-way chain (Double + Float + AD + FD), Tucker AD + FD, and
+  -- batched Potts spin-chain contractions in ONE fused multi-output call.
+  outOpt64 :&: outMan64 :&: outOpt32 :&: gradA :&: chainFdVec :&: gradG :&: tuckerFdVec :&: sweepMat <-
+    runTensorMultiWith
+      opts
+      bCfg
+      dEnvT
+      ( \a b c d a32 b32 c32 d32 g u v w bs ->
+          chainContract4 @Double a b c d
+            :&: chainContract4Manual a b c d
+            :&: chainContract4 @Float a32 b32 c32 d32
+            :&: chainLossGradA a b c d
+            :&: chainFDBatchKernel (lit eps) a b c d
+            :&: tuckerLossGradCore g u v w
+            :&: tuckerFDBatchKernel (lit eps) g u v w
+            :&: pottsSweepBatchKernel (lit (tnCouplingJ cfg)) (lit (tnFieldH cfg)) bs
+      )
+      aVec
+      bVec
+      cVec
+      dVec
+      aF32
+      bF32
+      cF32
+      dF32
+      gVec
+      uVec
+      vVec
+      wVec
+      betasVec
+
+  let chainF64Err = VS.maximum (VS.zipWith (\x y -> abs (x - y)) outOpt64 outMan64)
+      chainF32Err = VS.maximum (VS.zipWith (\x y -> abs (x - realToFrac y)) outOpt32 outOpt64)
+      chainAdErr = maximum [abs ((chainFdVec VS.! k) - (gradA VS.! idx)) | (k, idx) <- zip [0 :: Int ..] chainCoords]
+      tuckerAdErr = maximum [abs ((tuckerFdVec VS.! k) - (gradG VS.! idx)) | (k, idx) <- zip [0 :: Int ..] tuckerCoords]
+      sweep =
         [ let beta = betasVec VS.! k
               lz = sweepMat VS.! (3 * k)
               zStd = sweepMat VS.! (3 * k + 1)

@@ -46,7 +46,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.PRNG (randNormal01, randSplitKey)
 import Janus.Examples.Common.Plot
@@ -55,9 +55,9 @@ import Janus.Examples.Common.Plot
     writeCSV,
     writeLineSVGWith,
   )
-import Janus.Examples.Common.Tensor (runIterateWithCtx)
 import Janus.Tensor
   ( Expr,
+    IxDyn,
     IxExpr (IxConst, IxOrd, IxPair),
     IxFin,
     IxProd,
@@ -66,6 +66,7 @@ import Janus.Tensor
     MatrixTab,
     Tab,
     VectorTab,
+    bindDim,
     castT,
     concatTab,
     contract,
@@ -73,6 +74,7 @@ import Janus.Tensor
     emptyDimEnv,
     forIx,
     ind,
+    iterateStepsWithCtx,
     ixOrd,
     lgammaT,
     lit,
@@ -91,6 +93,7 @@ import Janus.Tensor
     (.<),
     (.==),
     (.>),
+    (:&:) (..),
   )
 import Janus.Tensor.AD (grad, valueAndGrad)
 import System.FilePath ((</>))
@@ -317,33 +320,52 @@ runBayesianVI opts cfg = do
       ns = VS.fromList [5.0, 6.0, 4.0, 8.0 :: Double]
       a0 = viPriorAlpha cfg
       b0 = viPriorBeta cfg
-
-  epsMat <- runTensorWith opts bCfg emptyDimEnv sampleEpsKernel seed
-  let ctxVec = epsMat VS.++ ys VS.++ ns VS.++ VS.fromList [a0, b0]
       phi0 = VS.fromList ([0.0, 0.0, 0.0, 0.0, -0.5, -0.5, -0.5, -0.5] ++ replicate 6 0.0)
-
-  -- 1. Verify AD gradient of negELBO (through lgammaT & Cholesky reparam) vs batched central FD (1 launch)
-  adGrad <- runTensorWith opts bCfg emptyDimEnv (\c p -> grad (negELBO c) p) ctxVec phi0
-  let evalNegELBO p = fmap (VS.! 0) (runTensorWith opts bCfg emptyDimEnv (\c ph -> forIx @IxUnit (\_ -> negELBO c ph)) ctxVec p)
       eps = 1.0e-6
-  fdGrad <- runTensorWith opts bCfg emptyDimEnv (negELBOFDBatch (lit eps)) ctxVec phi0
-  let adErr = VS.maximum (VS.zipWith (\a b -> abs (a - b) / max 1.0 (abs b)) adGrad fdGrad)
+      dEnv = bindDim "Steps" (viSteps cfg) emptyDimEnv
 
-  -- 2. Run compiled Adam to maximize ELBO
-  let st0 = phi0 VS.++ VS.replicate (2 * 14) 0.0
-  (finalSt, diags) <-
-    runIterateWithCtx @VICtx @VIState @VIDiag
+  -- Execute sampling, AD vs FD check, Adam ELBO optimization, final ELBO,
+  -- and exact conjugate posterior moments in ONE fused multi-output call.
+  adGrad :&: fdGrad :&: finalSt :&: diags :&: finalNegEVec :&: exactMom <-
+    runTensorMultiWith
       opts
       bCfg
-      emptyDimEnv
-      (viSteps cfg)
-      (viAdamStep (lit (viLearningRate cfg)))
-      ctxVec
-      st0
+      dEnv
+      ( \s ysT nsT p0 ->
+          let epsMat = sampleEpsKernel s
+              epsFlat = reshapeTab @(IxFin 256) epsMat
+              ctxTab :: Tab VICtx (Expr Double)
+              ctxTab =
+                forIx @VICtx $ \(IxOrd idx) ->
+                  select
+                    (idx .< 256)
+                    (epsFlat ! IxOrd (select (idx .< 256) idx 0))
+                    ( select
+                        (idx .< 260)
+                        (ysT ! IxOrd (select (idx .< 260) (idx - 256) 0))
+                        ( select
+                            (idx .< 264)
+                            (nsT ! IxOrd (select (idx .< 264) (idx - 260) 0))
+                            (select (idx .== 264) (lit a0) (lit b0))
+                        )
+                    )
+              adG = grad (negELBO ctxTab) p0
+              fdG = negELBOFDBatch (lit eps) ctxTab p0
+              st0 = forIx @VIState (\(IxPair (IxOrd k) j) -> select (k .== 0) (p0 ! j) 0.0)
+              (finSt, ds) = iterateStepsWithCtx @(IxDyn "Steps") (viAdamStep (lit (viLearningRate cfg))) ctxTab st0
+              finPhi = forIx @PhiIx (\j -> finSt ! IxPair (IxConst 0) j)
+              finNE = forIx @IxUnit (\_ -> negELBO ctxTab finPhi)
+              exMom = exactPosteriorMoments (lit a0) (lit b0) ysT nsT
+           in adG :&: fdG :&: finSt :&: ds :&: finNE :&: exMom
+      )
+      seed
+      ys
+      ns
+      phi0
 
-  let finalPhi = VS.slice 0 14 finalSt
-  finalNegE <- evalNegELBO finalPhi
-  exactMom <- runTensorWith opts bCfg emptyDimEnv (exactPosteriorMoments (lit a0) (lit b0)) ys ns
+  let adErr = VS.maximum (VS.zipWith (\a b -> abs (a - b) / max 1.0 (abs b)) adGrad fdGrad)
+      finalPhi = VS.slice 0 14 finalSt
+      finalNegE = finalNegEVec VS.! 0
 
   let learnedMeans = VS.slice 0 4 finalPhi
       exactMeans = VS.slice 0 4 exactMom

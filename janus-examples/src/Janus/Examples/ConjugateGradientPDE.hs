@@ -38,7 +38,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Image (writePNGViridis)
 import Janus.Examples.Common.Plot
@@ -47,7 +47,6 @@ import Janus.Examples.Common.Plot
     writeCSV,
     writeLineSVGWith,
   )
-import Janus.Examples.Common.Tensor (runIterate)
 import Janus.Tensor
   ( Expr,
     IxExpr (IxConst, IxInL, IxInR, IxOrd, IxPair, IxUnit),
@@ -61,6 +60,7 @@ import Janus.Tensor
     emptyDimEnv,
     foldTabIxWith,
     forIx,
+    iterateSteps,
     ixOrd,
     letTab,
     lit,
@@ -70,6 +70,7 @@ import Janus.Tensor
     (.<),
     (.==),
     (.>),
+    (:&:) (..),
   )
 import System.FilePath ((</>))
 import Text.Printf (printf)
@@ -194,18 +195,17 @@ runConjugateGradientPDE opts cfg = do
       (rhsVec, exactVec) = manufacturedRHS kappa
       rs0 = VS.sum (VS.map (\v -> v * v) rhsVec)
       initSt = VS.concat [VS.replicate (24 * 24) 0.0, rhsVec, rhsVec, VS.singleton rs0]
-  (finalSt, histVec) <-
-    runIterate @CGState @(IxFin 1)
+  solGrid :&: histVec :&: auVec <-
+    runTensorMultiWith
       opts
       bCfg
       emptyDimEnv
-      64
-      (cgStepTensor (lit kappa))
+      ( \st0 ->
+          let (fin, hist) = iterateSteps @IterIx (cgStepTensor (lit kappa)) st0
+              sol = forIx @GridIx (\ij -> fin ! IxInL (IxPair (IxConst 0) ij))
+           in sol :&: hist :&: applyScreenedPoisson (lit kappa) sol
+      )
       initSt
-  let solGrid = VS.slice 0 (24 * 24) finalSt
-
-  -- Independently verify discrete PDE residual ||A u - f||_2 via pure stencil kernel
-  auVec <- runTensorWith opts bCfg emptyDimEnv (applyScreenedPoisson (lit kappa)) solGrid
   let discRes = sqrt (VS.sum (VS.zipWith (\a b -> (a - b) * (a - b)) auVec rhsVec))
       l2Err = sqrt (VS.sum (VS.zipWith (\a b -> (a - b) * (a - b)) solGrid exactVec) / 576.0)
       trace = [(i, histVec VS.! i) | i <- [0 .. 63]]

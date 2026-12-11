@@ -482,6 +482,9 @@ pattern CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE = CUdevice_attribute #{const CU_DE
 pattern CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH :: CUdevice_attribute
 pattern CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH = CUdevice_attribute #{const CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH}
 
+pattern CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH :: CUdevice_attribute
+pattern CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH = CUdevice_attribute #{const CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH}
+
 foreign import ccall unsafe #{cuda_sym cuDeviceGetAttribute} c_cuDeviceGetAttribute :: Ptr CInt -> CUdevice_attribute -> CUdevice -> IO CUresult
 
 cuDeviceGetAttribute :: Ptr CInt -> CUdevice_attribute -> CUdevice -> IO ()
@@ -736,6 +739,24 @@ cuLaunchKernel
 cuLaunchKernel fn gridx gridy gridz blockx blocky blockz shmemBytes stream params extra = cudaCheck $
   c_cuLaunchKernel fn gridx gridy gridz blockx blocky blockz shmemBytes stream params extra
 
+foreign import ccall #{cuda_sym cuLaunchCooperativeKernel} c_cuLaunchCooperativeKernel
+  :: CUfunction
+  -> CUInt -> CUInt -> CUInt
+  -> CUInt -> CUInt -> CUInt
+  -> CUInt -> CUstream
+  -> Ptr (Ptr ())
+  -> IO CUresult
+
+cuLaunchCooperativeKernel
+  :: CUfunction
+  -> CUInt -> CUInt -> CUInt
+  -> CUInt -> CUInt -> CUInt
+  -> CUInt -> CUstream
+  -> Ptr (Ptr ())
+  -> IO ()
+cuLaunchCooperativeKernel fn gridx gridy gridz blockx blocky blockz shmemBytes stream params = cudaCheck $
+  c_cuLaunchCooperativeKernel fn gridx gridy gridz blockx blocky blockz shmemBytes stream params
+
 foreign import ccall #{cuda_sym cuCtxSynchronize} c_cuCtxSynchronize :: IO CUresult
 
 cuCtxSynchronize :: IO ()
@@ -787,3 +808,12 @@ cuOccupancyMaxPotentialBlockSize fn blockSizeToDynamicSMemSize dynamicSMemSize b
   bracket malloc free $ \pmingrid -> bracket malloc free $ \pblockSize -> do
     cudaCheck $ c_cuOccupancyMaxPotentialBlockSize pmingrid pblockSize fn blockSizeToDynamicSMemSize dynamicSMemSize blockSizeLimit
     (,) <$> peek pmingrid <*> peek pblockSize
+
+foreign import ccall unsafe #{cuda_sym cuOccupancyMaxActiveBlocksPerMultiprocessor} c_cuOccupancyMaxActiveBlocksPerMultiprocessor
+  :: Ptr CInt -> CUfunction -> CInt -> CSize -> IO CUresult
+
+cuOccupancyMaxActiveBlocksPerMultiprocessor :: CUfunction -> CInt -> CSize -> IO CInt
+cuOccupancyMaxActiveBlocksPerMultiprocessor fn blockSize dynamicSMemSize =
+  bracket malloc free $ \pnumBlocks -> do
+    cudaCheck $ c_cuOccupancyMaxActiveBlocksPerMultiprocessor pnumBlocks fn blockSize dynamicSMemSize
+    peek pnumBlocks

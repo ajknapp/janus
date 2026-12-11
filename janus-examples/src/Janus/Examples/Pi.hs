@@ -46,7 +46,6 @@ import Janus.Tensor
     bindDim,
     castT,
     emptyDimEnv,
-    forIx,
     ixOrd,
     lit,
     randSplitKey,
@@ -94,9 +93,8 @@ mcMeanAndStd ::
   Expr Double ->
   VectorTab 2 (Expr Double)
 mcMeanAndStd sampleAt nF =
-  let xs = forIx @nIx sampleAt
-      totalSum = sumIx @nIx (xs !)
-      totalSqSum = sumIx @nIx (\i -> let x = xs ! i in x * x)
+  let totalSum = sumIx @nIx sampleAt
+      totalSqSum = sumIx @nIx (\i -> let x = sampleAt i in x * x)
       mean = totalSum / nF
       denom = select (nF .> 1.0) (nF - 1.0) 1.0
       var = maxE 0.0 ((totalSqSum - nF * mean * mean) / denom)
@@ -111,13 +109,12 @@ piAreaStats seed nF =
   let kArea = randSplitKey seed (lit 1)
       kX = randSplitKey kArea (lit 0)
       kY = randSplitKey kArea (lit 1)
-      xs =
-        forIx @(IxDyn "N") $ \i ->
+      totalSum =
+        sumIx @(IxDyn "N") $ \i ->
           let ctr = castT (ixOrd i) :: Expr Word64
               x = randUniform01 kX ctr
               y = randUniform01 kY ctr
            in select ((x * x + y * y) .< 1.0) 4.0 0.0
-      totalSum = sumIx @(IxDyn "N") (xs !)
       totalSqSum = 4.0 * totalSum
       mean = totalSum / nF
       denom = select (nF .> 1.0) (nF - 1.0) 1.0

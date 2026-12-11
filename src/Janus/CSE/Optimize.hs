@@ -59,7 +59,7 @@ module Janus.CSE.Optimize
   )
 where
 
-import Control.Applicative (Const (..))
+import Control.Applicative (Const (..), (<|>))
 import Control.Monad.State.Strict (State, evalState, execState, get, gets, modify', put, runState)
 import qualified Data.ByteString as BS
 import Data.Coerce (Coercible)
@@ -1826,6 +1826,33 @@ copyPropBlock sub0 cuda0 blk =
 
     thd3 (_, _, z) = z
 
+-- | Find the first 'StmCUDAAsk' anywhere inside a 'Block' so CSE can hoist a
+-- single 'StmCUDAAsk' to the top of the root block before any CSE-hoisted
+-- expressions referencing 'VarCUDAField's.
+findFirstCUDAAsk :: Block m e -> Maybe (ScopeItem m e)
+findFirstCUDAAsk = goBlk
+  where
+    goBlk = foldl (\acc it -> acc <|> goItem it) Nothing
+    goTree = \case
+      ProgLinear blk _ -> goBlk blk
+      ProgOptimalGang _ b2 b4 b8 b16 b32 ->
+        goTree b2 <|> goTree b4 <|> goTree b8 <|> goTree b16 <|> goTree b32
+    goItem item = case item of
+      ItemStm stm -> case stm of
+        StmCUDAAsk {} -> Just item
+        StmIf _ tBlk fBlk -> goBlk tBlk <|> goBlk fBlk
+        StmWhile _ _ bBlk -> goBlk bBlk
+        StmRange _ _ _ _ bBlk -> goBlk bBlk
+        StmSwitch _ cs defBlk -> foldl (\acc (_, b) -> acc <|> goBlk b) Nothing cs <|> goBlk defBlk
+        StmComputedGoto _ arms -> foldl (\acc a -> acc <|> goTree a) Nothing arms
+        _ -> Nothing
+      ItemWithRefPtr _ _ inner -> goBlk inner
+      ItemWithString _ _ inner -> goBlk inner
+      ItemWithSharedArray _ _ inner -> goBlk inner
+      ItemWithStackBytes _ _ inner -> goBlk inner
+      ItemOptimalGang _ b2 b4 b8 b16 b32 ->
+        goBlk b2 <|> goBlk b4 <|> goBlk b8 <|> goBlk b16 <|> goBlk b32
+
 --------------------------------------------------------------------------------
 -- Public Expression & Monadic CSE Entrypoints
 --------------------------------------------------------------------------------
@@ -1876,7 +1903,12 @@ cseProgTreeWith trav = goTree
             siteIdx = buildSiteBindIndex cs
             (actFinal, cseBlk) = emitBlockCSE cs siteIdx Map.empty 0 normBlk
             cseRet = runIdentity (trav (Identity . rewriteExp cs siteIdx actFinal retSite) normRet)
-            (copyMap, _, cleanBlk0) = copyPropBlock Map.empty False cseBlk
+            (copyMap, _, cleanBlk0) =
+              case findFirstCUDAAsk cseBlk of
+                Just askItem ->
+                  let (cm, _, body') = copyPropBlock Map.empty True cseBlk
+                   in (cm, True, askItem Seq.<| body')
+                Nothing -> copyPropBlock Map.empty False cseBlk
             cleanRet = runIdentity (trav (Identity . substExp copyMap) cseRet)
             retFVs = getConst (trav (Const . emFreeVars . expMeta) cleanRet)
             cleanBlk = elimDeadPureLetM retFVs (elimDeadLocalRefs cleanBlk0)

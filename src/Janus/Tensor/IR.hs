@@ -83,6 +83,8 @@ module Janus.Tensor.IR
 
     -- * Table Nodes (`RawNode` & Level-Indexed `TNode`)
     HNodeArgs (..),
+    hNodeArgsLen,
+    SomeRawNode (..),
     KernelCall (..),
     mkKernelCall,
     kernelOutDigest,
@@ -164,6 +166,10 @@ module Janus.Tensor.IR
     mkContract,
     mkKernelPrimOut,
     mkKernelPrimNode,
+    mkIterate,
+    iterStepInputName,
+    iterStateInputName,
+    iterCtxInputName,
     mkAnnotateNode,
     AffineScanAttr (..),
     affineScanAttrKey,
@@ -630,6 +636,13 @@ data HNodeArgs (specs :: [(IxKind, K.Type)]) where
   HNNil :: HNodeArgs '[]
   HNCons :: (TensorScalar a) => !(RawNode sh a) -> !(HNodeArgs rest) -> HNodeArgs ('(sh, a) ': rest)
 
+hNodeArgsLen :: HNodeArgs specs -> Int
+hNodeArgsLen HNNil = 0
+hNodeArgsLen (HNCons _ rest) = 1 + hNodeArgsLen rest
+
+data SomeRawNode where
+  SomeRawNode :: (TensorScalar a) => !(RawNode i a) -> SomeRawNode
+
 hNodeArgsDigests :: HNodeArgs specs -> [Digest]
 hNodeArgsDigests HNNil = []
 hNodeArgsDigests (HNCons n rest) = rawNodeDigest n : hNodeArgsDigests rest
@@ -919,6 +932,16 @@ data RawNode (i :: IxKind) (a :: K.Type) where
     !(KernelCall inSpecs outSpecs) ->
     !(OutIdx outSpecs i a) ->
     RawNode i a
+  NIterate ::
+    (TensorScalar a) =>
+    !Digest ->
+    !(SIx steps) ->
+    !(HNodeArgs ctxSpecs) ->
+    !(SIx st) ->
+    !(SIx diag) ->
+    !(RawNode st a) ->
+    !(RawNode (IxSum st diag) a) ->
+    RawNode (IxSum st (IxProd steps diag)) a
   NAnnotate ::
     (TensorScalar a) =>
     !Digest ->
@@ -939,6 +962,7 @@ rawNodeDigest = \case
   NAssocScan d _ _ _ -> d
   NContract d _ _ -> d
   NKernelPrim d _ _ -> d
+  NIterate d _ _ _ _ _ _ -> d
   NAnnotate d _ _ -> d
 
 rawNodeShape :: RawNode i a -> SIx i
@@ -954,6 +978,7 @@ rawNodeShape = \case
   NAssocScan _ _ s _ -> s
   NContract _ _ cs -> csOutShape cs
   NKernelPrim _ call idx -> outIdxShape (kpOutShapes (kcSpec call)) idx
+  NIterate _ steps _ st diag _ _ -> SIxSum st (SIxProd steps diag)
   NAnnotate _ _ n -> rawNodeShape n
 
 newtype TNode (i :: IxKind) (a :: K.Type) = TNode {unTNode :: Int -> RawNode i a}
@@ -1277,6 +1302,8 @@ nodeIsClosed root =
             NAssocScan _ _ _ xs -> goNode xs
             NContract _ _ spec -> foldl mergeFV emptyFV <$> mapM (\(ContractOperand n _) -> goNode n) (csOperands spec)
             NKernelPrim _ call _ -> goHNodes (kcArgs call)
+            NIterate _ _ ctxs _ _ initN stepBody ->
+              mergeFV <$> goHNodes ctxs <*> (mergeFV <$> goNode initN <*> goNode stepBody)
             NAnnotate _ _ inner -> goNode inner
           modify' (\(em, nm) -> (em, Map.insert dig res nm))
           pure res
@@ -1768,6 +1795,39 @@ mkKernelPrimNode ::
   RawNode i a
 mkKernelPrimNode spec args =
   mkKernelPrimOut (mkKernelCall spec args) OZ
+
+iterStepInputName :: Text.Text
+iterStepInputName = "__iter_t"
+
+iterStateInputName :: Text.Text
+iterStateInputName = "__iter_st"
+
+iterCtxInputName :: Int -> Text.Text
+iterCtxInputName k = "__iter_ctx_" <> Text.pack (show k)
+
+mkIterate ::
+  forall steps ctxSpecs st diag a.
+  (TensorScalar a) =>
+  SIx steps ->
+  HNodeArgs ctxSpecs ->
+  SIx st ->
+  SIx diag ->
+  RawNode st a ->
+  RawNode (IxSum st diag) a ->
+  RawNode (IxSum st (IxProd steps diag)) a
+mkIterate steps ctxs st diag initN stepBody =
+  NIterate
+    ( mkIRDigest
+        "Iter"
+        [sixDigest steps, sixDigest st, sixDigest diag, encText (scalarName (Proxy @a))]
+        (rawNodeDigest initN : rawNodeDigest stepBody : hNodeArgsDigests ctxs)
+    )
+    steps
+    ctxs
+    st
+    diag
+    initN
+    stepBody
 
 mkAnnotateNode :: (TensorScalar a) => PrimAttrMap -> RawNode i a -> RawNode i a
 mkAnnotateNode attrs n = NAnnotate (mkIRDigest "AnnN" (annotateAttrImms attrs) [rawNodeDigest n]) attrs n

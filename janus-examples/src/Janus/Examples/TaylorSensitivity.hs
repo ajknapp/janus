@@ -41,7 +41,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Plot
   ( PlotConfig (..),
@@ -68,6 +68,7 @@ import Janus.Tensor
     trigammaT,
     (!),
     (.==),
+    (:&:) (..),
   )
 import Janus.Tensor.AD (jvp, nthDeriv)
 import System.FilePath ((</>))
@@ -237,8 +238,15 @@ runTaylorSensitivity opts cfg = do
       params = VS.fromList [tcSpot cfg, tcVol cfg, tcRate cfg]
       alphas = VS.generate 8 (\i -> 0.75 + 0.5 * fromIntegral i)
 
-  greeksMat <- runTensorWith opts bCfg emptyDimEnv (\ks p -> computeStrikeGreeks ks (lit (tcMaturity cfg)) p) strikes params
-  polyErrs <- runTensorWith opts bCfg emptyDimEnv polygammaLadderCheck alphas
+  greeksMat :&: polyErrs <-
+    runTensorMultiWith
+      opts
+      bCfg
+      emptyDimEnv
+      (\ks p as -> computeStrikeGreeks ks (lit (tcMaturity cfg)) p :&: polygammaLadderCheck as)
+      strikes
+      params
+      alphas
 
   let rows =
         [ let base = 6 * i

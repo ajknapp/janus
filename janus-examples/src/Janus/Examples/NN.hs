@@ -50,10 +50,9 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Plot (PlotConfig (..), defaultPlotConfig, writeCSV, writeLineSVGWith)
-import Janus.Examples.Common.Tensor (runIterateWithCtx)
 import Janus.Tensor
 import Janus.Tensor.AD (valueAndGrad)
 import Numeric (showEFloat, showFFloat)
@@ -267,20 +266,28 @@ runNNWith opts cfg = do
       nParams = fromIntegral (natVal (Proxy @TotalParams)) :: Int
       nSteps = nnSteps cfg
       (lr, wd) = (nnLearningRate cfg, nnWeightDecay cfg)
-  xVec <- runTensorWith opts bCfg emptyDimEnv generateSpiralX seed
-  p0 <- runTensorWith opts bCfg emptyDimEnv initMLPParams seed
-  let st0 = p0 VS.++ VS.replicate (2 * nParams) 0.0
-  (finalSt, diags) <-
-    runIterateWithCtx @XMat @NNState @NNDiag
+      dEnv = bindDim "Steps" nSteps emptyDimEnv
+  xVec :&: finalParamsVec :&: diags :&: dFinal <-
+    runTensorMultiWith
       opts
       bCfg
-      emptyDimEnv
-      nSteps
-      (adamStepTensor (lit lr) (lit wd))
-      xVec
-      st0
-  let finalParamsVec = VS.slice 0 nParams finalSt
-  dFinal <- runTensorWith opts bCfg emptyDimEnv (\x p -> evalNNDiagTensor (lit wd) x generateSpiralLabels p) xVec finalParamsVec
+      dEnv
+      ( \s ->
+          let xMat = generateSpiralX s
+              p0 = initMLPParams s
+              st0 =
+                forIx @NNState $ \(IxPair (IxOrd k) j) ->
+                  select (k .== 0) (p0 ! j) 0.0
+              (finSt, ds) =
+                iterateStepsWithCtx @(IxDyn "Steps")
+                  (adamStepTensor (lit lr) (lit wd))
+                  xMat
+                  st0
+              finP = forIx @ParamVec (\j -> finSt ! IxPair (IxConst 0) j)
+              dF = evalNNDiagTensor (lit wd) xMat generateSpiralLabels finP
+           in xMat :&: finP :&: ds :&: dF
+      )
+      seed
   let traceVec = diags VS.++ dFinal
       isFin x = not (isNaN x || isInfinite x)
   if not (VS.all isFin xVec && VS.all isFin traceVec && VS.all isFin finalParamsVec)

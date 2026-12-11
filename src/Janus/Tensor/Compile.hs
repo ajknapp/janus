@@ -58,6 +58,17 @@ module Janus.Tensor.Compile
     planFnScratchBytes,
     planFnScratchBytesWith,
     buildTensorFn,
+
+    -- * Heterogeneous Multi-Output Compilation (`(:&:)`, `TensorOut`, `TensorMultiFn`)
+    (:&:) (..),
+    TensorOut (..),
+    TensorMultiFn (..),
+    runTensorMultiIO,
+    runTensorMultiC,
+    runTensorMultiCUDA,
+    runTensorMultiCUDAIO,
+    runTensorMultiCUDADejaFu,
+    showTensorMultiFnCUDAWithLaunch,
   )
 where
 
@@ -81,7 +92,7 @@ import Janus.Tensor.Compile.Schedule (ScratchPolicy (..), planScratchBytes)
 import Janus.Tensor.Contract.Hypergraph (ContractionTree)
 import Janus.Tensor.Contract.Plan (PlanConfig)
 import Janus.Tensor.DSL (IxExpr (IxUnit), forIx, inputTab, (!))
-import Janus.Tensor.IR (Expr, RawNode, Tab, buildNode, materialize)
+import Janus.Tensor.IR (Expr, RawNode, SomeRawNode (..), Tab, buildNode, materialize)
 import Janus.Tensor.Index (DimEnv, IxKind (..), IxSet (..), SIx (..))
 import Janus.Tensor.Lower.CPU
   ( CompileConfig (..),
@@ -89,11 +100,14 @@ import Janus.Tensor.Lower.CPU
     InputMap,
     PreparedNode,
     SomeExp (..),
+    SomeHostOutput,
     SomeSIxSpec (..),
     bindHostInput,
     bindInputView,
     emptyHostInputs,
     emptyInputs,
+    evalMultiTensorC,
+    evalMultiTensorIO,
     evalTensorCWithTree,
     evalTensorDejaFu,
     evalTensorIO,
@@ -102,13 +116,18 @@ import Janus.Tensor.Lower.CPU
     prepareNodeCPU,
     preparedScratchBytes,
     showTensorC,
+    unwrapHostOutput,
   )
 import Janus.Tensor.Lower.CUDA
   ( CUDACompileConfig,
+    evalMultiTensorCUDA,
+    evalMultiTensorCUDADejaFu,
+    evalMultiTensorCUDAIO,
     evalTensorCUDA,
     evalTensorCUDADejaFu,
     evalTensorCUDADejaFuWith,
     evalTensorCUDAIO,
+    showMultiTensorCUDAWithLaunch,
     showTensorCUDA,
     showTensorCUDAWithLaunch,
   )
@@ -901,3 +920,238 @@ planFnScratchBytesWith cfg dEnv = planFnScratchBytesWithGo 0 cfg dEnv
 -- 'RawNode' IR graph without needing manual 'inputTab' calls.
 buildTensorFn :: (TensorFn f) => f -> RawNode (TensorOutShape f) (TensorOutElem f)
 buildTensorFn = buildTensorFnGo 0
+
+--------------------------------------------------------------------------------
+-- Heterogeneous Multi-Output Compilation (`(:&:)`, `TensorOut`, `TensorMultiFn`)
+--------------------------------------------------------------------------------
+
+infixr 4 :&:
+
+-- | Heterogeneous right-associative product for multi-output tensor functions
+-- compiled and executed in a single fused kernel across all backends.
+data a :&: b = !a :&: !b
+  deriving (Eq, Ord, Show)
+
+-- | Class of tensor outputs (single 'Tab', scalar 'Expr', or arbitrary
+-- heterogeneous @o1 :&: o2@ products) convertible to '[SomeRawNode]' and
+-- unpacked back into strongly typed Haskell results.
+class TensorOut (o :: K.Type) where
+  type TensorOutHost o :: K.Type
+  collectTensorOutNodes :: o -> [SomeRawNode]
+  unpackTensorOutHost :: [SomeHostOutput] -> (TensorOutHost o, [SomeHostOutput])
+
+instance (IxSet i, TensorScalar a) => TensorOut (Tab i (Expr a)) where
+  type TensorOutHost (Tab i (Expr a)) = VS.Vector a
+  collectTensorOutNodes tab = [SomeRawNode (buildNode (materialize tab))]
+  unpackTensorOutHost (ho : rest) =
+    case unwrapHostOutput @a ho of
+      Just vec -> (vec, rest)
+      Nothing -> error "unpackTensorOutHost: Tab output scalar type mismatch"
+  unpackTensorOutHost [] = error "unpackTensorOutHost: missing Tab output"
+
+instance (TensorScalar a) => TensorOut (Expr a) where
+  type TensorOutHost (Expr a) = a
+  collectTensorOutNodes expr = [SomeRawNode (buildNode (materialize (forIx @IxUnit (\_ -> expr))))]
+  unpackTensorOutHost (ho : rest) =
+    case unwrapHostOutput @a ho of
+      Just vec -> (vec VS.! 0, rest)
+      Nothing -> error "unpackTensorOutHost: Expr output scalar type mismatch"
+  unpackTensorOutHost [] = error "unpackTensorOutHost: missing Expr output"
+
+instance (TensorOut o1, TensorOut o2) => TensorOut (o1 :&: o2) where
+  type TensorOutHost (o1 :&: o2) = TensorOutHost o1 :&: TensorOutHost o2
+  collectTensorOutNodes (a :&: b) = collectTensorOutNodes a <> collectTensorOutNodes b
+  unpackTensorOutHost outs0 =
+    let (r1, outs1) = unpackTensorOutHost @o1 outs0
+        (r2, outs2) = unpackTensorOutHost @o2 outs1
+     in (r1 :&: r2, outs2)
+
+unpackTensorOutExact :: forall o. (TensorOut o) => [SomeHostOutput] -> TensorOutHost o
+unpackTensorOutExact outs =
+  case unpackTensorOutHost @o outs of
+    (res, []) -> res
+    (_, _ : _) -> error "unpackTensorOutExact: unexpected trailing host outputs"
+
+-- | Class of curried tensor functions over arbitrary @Tab i (Expr a)@ and
+-- @Expr a@ parameters returning any 'TensorOut' product (@Tab@, @Expr@, or
+-- heterogeneous @o1 :&: o2@).
+class TensorMultiFn (f :: K.Type) where
+  type TensorMultiHostFn (m :: K.Type -> K.Type) f :: K.Type
+  type TensorMultiDejaFuFn f :: K.Type
+
+  runTensorMultiIOGo ::
+    Int ->
+    CompileConfig ->
+    DimEnv ->
+    HostInputMap ->
+    f ->
+    TensorMultiHostFn IO f
+
+  runTensorMultiCGo ::
+    Int ->
+    CBuildConfig ->
+    CompileConfig ->
+    DimEnv ->
+    HostInputMap ->
+    f ->
+    TensorMultiHostFn IO f
+
+  runTensorMultiCUDAGo ::
+    Int ->
+    CBuildConfig ->
+    CUDACompileConfig ->
+    DimEnv ->
+    HostInputMap ->
+    f ->
+    TensorMultiHostFn IO f
+
+  runTensorMultiCUDAIOGo ::
+    Int ->
+    CUDACompileConfig ->
+    DimEnv ->
+    HostInputMap ->
+    f ->
+    TensorMultiHostFn IO f
+
+  runTensorMultiCUDADejaFuGo ::
+    Int ->
+    CUDACompileConfig ->
+    DimEnv ->
+    HostInputMap ->
+    f ->
+    TensorMultiDejaFuFn f
+
+  showTensorMultiFnCUDAWithLaunchGo ::
+    Int ->
+    CUDACompileConfig ->
+    DimEnv ->
+    [Text.Text] ->
+    f ->
+    [(CUlaunchConfig, Maybe (Int, Int), String)]
+
+runOutIO :: forall o. (TensorOut o) => CompileConfig -> DimEnv -> HostInputMap -> o -> IO (TensorOutHost o)
+runOutIO cfg dEnv hIn out =
+  unpackTensorOutExact @o <$> evalMultiTensorIO cfg dEnv hIn (collectTensorOutNodes out)
+
+runOutC :: forall o. (TensorOut o) => CBuildConfig -> CompileConfig -> DimEnv -> HostInputMap -> o -> IO (TensorOutHost o)
+runOutC bCfg cfg dEnv hIn out =
+  unpackTensorOutExact @o <$> evalMultiTensorC bCfg cfg dEnv hIn (collectTensorOutNodes out)
+
+runOutCUDA :: forall o. (TensorOut o) => CBuildConfig -> CUDACompileConfig -> DimEnv -> HostInputMap -> o -> IO (TensorOutHost o)
+runOutCUDA bCfg cfg dEnv hIn out =
+  unpackTensorOutExact @o <$> evalMultiTensorCUDA bCfg cfg dEnv hIn (collectTensorOutNodes out)
+
+runOutCUDAIO :: forall o. (TensorOut o) => CUDACompileConfig -> DimEnv -> HostInputMap -> o -> IO (TensorOutHost o)
+runOutCUDAIO cfg dEnv hIn out =
+  unpackTensorOutExact @o <$> evalMultiTensorCUDAIO cfg dEnv hIn (collectTensorOutNodes out)
+
+runOutCUDADejaFu :: forall o. (TensorOut o) => CUDACompileConfig -> DimEnv -> HostInputMap -> o -> IO (Either Condition (TensorOutHost o), Trace)
+runOutCUDADejaFu cfg dEnv hIn out = do
+  (eRes, tr) <- evalMultiTensorCUDADejaFu cfg dEnv hIn (collectTensorOutNodes out)
+  pure (fmap (unpackTensorOutExact @o) eRes, tr)
+
+instance (IxSet i, TensorScalar a) => TensorMultiFn (Tab i (Expr a)) where
+  type TensorMultiHostFn m (Tab i (Expr a)) = m (VS.Vector a)
+  type TensorMultiDejaFuFn (Tab i (Expr a)) = IO (Either Condition (VS.Vector a), Trace)
+  runTensorMultiIOGo _ = runOutIO
+  runTensorMultiCGo _ = runOutC
+  runTensorMultiCUDAGo _ = runOutCUDA
+  runTensorMultiCUDAIOGo _ = runOutCUDAIO
+  runTensorMultiCUDADejaFuGo _ = runOutCUDADejaFu
+  showTensorMultiFnCUDAWithLaunchGo _ cfg dEnv revNames out =
+    showMultiTensorCUDAWithLaunch cfg dEnv (reverse revNames) (collectTensorOutNodes out)
+
+instance (TensorScalar a) => TensorMultiFn (Expr a) where
+  type TensorMultiHostFn m (Expr a) = m a
+  type TensorMultiDejaFuFn (Expr a) = IO (Either Condition a, Trace)
+  runTensorMultiIOGo _ = runOutIO
+  runTensorMultiCGo _ = runOutC
+  runTensorMultiCUDAGo _ = runOutCUDA
+  runTensorMultiCUDAIOGo _ = runOutCUDAIO
+  runTensorMultiCUDADejaFuGo _ = runOutCUDADejaFu
+  showTensorMultiFnCUDAWithLaunchGo _ cfg dEnv revNames out =
+    showMultiTensorCUDAWithLaunch cfg dEnv (reverse revNames) (collectTensorOutNodes out)
+
+instance (TensorOut o1, TensorOut o2) => TensorMultiFn (o1 :&: o2) where
+  type TensorMultiHostFn m (o1 :&: o2) = m (TensorOutHost o1 :&: TensorOutHost o2)
+  type TensorMultiDejaFuFn (o1 :&: o2) = IO (Either Condition (TensorOutHost o1 :&: TensorOutHost o2), Trace)
+  runTensorMultiIOGo _ = runOutIO
+  runTensorMultiCGo _ = runOutC
+  runTensorMultiCUDAGo _ = runOutCUDA
+  runTensorMultiCUDAIOGo _ = runOutCUDAIO
+  runTensorMultiCUDADejaFuGo _ = runOutCUDADejaFu
+  showTensorMultiFnCUDAWithLaunchGo _ cfg dEnv revNames out =
+    showMultiTensorCUDAWithLaunch cfg dEnv (reverse revNames) (collectTensorOutNodes out)
+
+instance (IxSet i, TensorScalar a, TensorMultiFn r) => TensorMultiFn (Tab i (Expr a) -> r) where
+  type TensorMultiHostFn m (Tab i (Expr a) -> r) = VS.Vector a -> TensorMultiHostFn m r
+  type TensorMultiDejaFuFn (Tab i (Expr a) -> r) = VS.Vector a -> TensorMultiDejaFuFn r
+  runTensorMultiIOGo idx cfg dEnv hIn fn vec =
+    let nm = argName idx
+     in runTensorMultiIOGo (idx + 1) cfg dEnv (bindHostInput @i nm vec hIn) (fn (inputTab @i @a nm))
+  runTensorMultiCGo idx bCfg cfg dEnv hIn fn vec =
+    let nm = argName idx
+     in runTensorMultiCGo (idx + 1) bCfg cfg dEnv (bindHostInput @i nm vec hIn) (fn (inputTab @i @a nm))
+  runTensorMultiCUDAGo idx bCfg cfg dEnv hIn fn vec =
+    let nm = argName idx
+     in runTensorMultiCUDAGo (idx + 1) bCfg cfg dEnv (bindHostInput @i nm vec hIn) (fn (inputTab @i @a nm))
+  runTensorMultiCUDAIOGo idx cfg dEnv hIn fn vec =
+    let nm = argName idx
+     in runTensorMultiCUDAIOGo (idx + 1) cfg dEnv (bindHostInput @i nm vec hIn) (fn (inputTab @i @a nm))
+  runTensorMultiCUDADejaFuGo idx cfg dEnv hIn fn vec =
+    let nm = argName idx
+     in runTensorMultiCUDADejaFuGo (idx + 1) cfg dEnv (bindHostInput @i nm vec hIn) (fn (inputTab @i @a nm))
+  showTensorMultiFnCUDAWithLaunchGo idx cfg dEnv revNames fn =
+    let nm = argName idx
+     in showTensorMultiFnCUDAWithLaunchGo (idx + 1) cfg dEnv (nm : revNames) (fn (inputTab @i @a nm))
+
+instance (TensorScalar a, TensorMultiFn r) => TensorMultiFn (Expr a -> r) where
+  type TensorMultiHostFn m (Expr a -> r) = a -> TensorMultiHostFn m r
+  type TensorMultiDejaFuFn (Expr a -> r) = a -> TensorMultiDejaFuFn r
+  runTensorMultiIOGo idx cfg dEnv hIn fn scalarVal =
+    let nm = argName idx
+        argExpr = inputTab @IxUnit @a nm ! IxUnit
+     in runTensorMultiIOGo (idx + 1) cfg dEnv (bindHostInput @IxUnit nm (VS.singleton scalarVal) hIn) (fn argExpr)
+  runTensorMultiCGo idx bCfg cfg dEnv hIn fn scalarVal =
+    let nm = argName idx
+        argExpr = inputTab @IxUnit @a nm ! IxUnit
+     in runTensorMultiCGo (idx + 1) bCfg cfg dEnv (bindHostInput @IxUnit nm (VS.singleton scalarVal) hIn) (fn argExpr)
+  runTensorMultiCUDAGo idx bCfg cfg dEnv hIn fn scalarVal =
+    let nm = argName idx
+        argExpr = inputTab @IxUnit @a nm ! IxUnit
+     in runTensorMultiCUDAGo (idx + 1) bCfg cfg dEnv (bindHostInput @IxUnit nm (VS.singleton scalarVal) hIn) (fn argExpr)
+  runTensorMultiCUDAIOGo idx cfg dEnv hIn fn scalarVal =
+    let nm = argName idx
+        argExpr = inputTab @IxUnit @a nm ! IxUnit
+     in runTensorMultiCUDAIOGo (idx + 1) cfg dEnv (bindHostInput @IxUnit nm (VS.singleton scalarVal) hIn) (fn argExpr)
+  runTensorMultiCUDADejaFuGo idx cfg dEnv hIn fn scalarVal =
+    let nm = argName idx
+        argExpr = inputTab @IxUnit @a nm ! IxUnit
+     in runTensorMultiCUDADejaFuGo (idx + 1) cfg dEnv (bindHostInput @IxUnit nm (VS.singleton scalarVal) hIn) (fn argExpr)
+  showTensorMultiFnCUDAWithLaunchGo idx cfg dEnv revNames fn =
+    let nm = argName idx
+        argExpr = inputTab @IxUnit @a nm ! IxUnit
+     in showTensorMultiFnCUDAWithLaunchGo (idx + 1) cfg dEnv (nm : revNames) (fn argExpr)
+
+runTensorMultiIO :: (TensorMultiFn f) => CompileConfig -> DimEnv -> f -> TensorMultiHostFn IO f
+runTensorMultiIO cfg dEnv = runTensorMultiIOGo 0 cfg dEnv emptyHostInputs
+
+runTensorMultiC :: (TensorMultiFn f) => CBuildConfig -> CompileConfig -> DimEnv -> f -> TensorMultiHostFn IO f
+runTensorMultiC bCfg cfg dEnv = runTensorMultiCGo 0 bCfg cfg dEnv emptyHostInputs
+
+runTensorMultiCUDA :: (TensorMultiFn f) => CBuildConfig -> CUDACompileConfig -> DimEnv -> f -> TensorMultiHostFn IO f
+runTensorMultiCUDA bCfg cfg dEnv = runTensorMultiCUDAGo 0 bCfg cfg dEnv emptyHostInputs
+
+runTensorMultiCUDAIO :: (TensorMultiFn f) => CUDACompileConfig -> DimEnv -> f -> TensorMultiHostFn IO f
+runTensorMultiCUDAIO cfg dEnv = runTensorMultiCUDAIOGo 0 cfg dEnv emptyHostInputs
+
+runTensorMultiCUDADejaFu :: (TensorMultiFn f) => CUDACompileConfig -> DimEnv -> f -> TensorMultiDejaFuFn f
+runTensorMultiCUDADejaFu cfg dEnv = runTensorMultiCUDADejaFuGo 0 cfg dEnv emptyHostInputs
+
+showTensorMultiFnCUDAWithLaunch ::
+  (TensorMultiFn f) =>
+  CUDACompileConfig ->
+  DimEnv ->
+  f ->
+  [(CUlaunchConfig, Maybe (Int, Int), String)]
+showTensorMultiFnCUDAWithLaunch cfg dEnv = showTensorMultiFnCUDAWithLaunchGo 0 cfg dEnv []

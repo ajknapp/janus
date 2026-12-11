@@ -42,7 +42,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Image (writePNGViridis)
 import Janus.Examples.Common.Plot
@@ -51,10 +51,10 @@ import Janus.Examples.Common.Plot
     writeCSV,
     writeLineSVGWith,
   )
-import Janus.Examples.Common.Tensor (runIterateWithCtx)
 import Janus.Tensor
   ( Expr,
-    IxExpr (IxConst, IxOrd, IxPair),
+    IxDyn,
+    IxExpr (IxConst, IxOrd, IxPair, IxUnit),
     IxFin,
     IxProd,
     IxSum,
@@ -62,10 +62,13 @@ import Janus.Tensor
     MatrixTab,
     Tab,
     VectorTab,
+    bindDim,
     concatTab,
     emptyDimEnv,
     forIx,
+    iterateStepsWithCtx,
     ixOrd,
+    letTab,
     lit,
     logSumExpIx,
     quotT,
@@ -74,6 +77,7 @@ import Janus.Tensor
     sumIx,
     tabFromList,
     (!),
+    (:&:) (..),
     (.==),
   )
 import Janus.Tensor.AD (valueAndGrad)
@@ -281,20 +285,45 @@ runOptimalTransport opts cfg = do
   let seed = fromMaybe 42 (optSeed opts)
       epsVal = otEpsilon cfg
       (src0, tgt) = generatePointClouds seed
+      fdEps = 1.0e-6
+      fdCoords = [0, 11, 47 :: Int]
+      dEnv = bindDim "SinkIters" (otSinkhornIters cfg) . bindDim "FlowSteps" (otFlowSteps cfg) $ emptyDimEnv
 
-  -- 1. Solve high-precision 40-step Sinkhorn plan & check exact marginal conservation
-  costMat <- runTensorWith opts bCfg emptyDimEnv pairwiseCost src0 tgt
-  let dual0 = VS.replicate 48 0.0
-  (dualFinal, _) <-
-    runIterateWithCtx @CostMat @DualState @SinkDiag
+  -- Sinkhorn plan + self-divergence + AD & FD check + Wasserstein gradient flow in ONE launch
+  plan :&: selfDivV :&: div0V :&: g0 :&: fdDivs :&: srcFinal :&: flowDiags :&: divFinalV <-
+    runTensorMultiWith
       opts
       bCfg
-      emptyDimEnv
-      (otSinkhornIters cfg)
-      (sinkhornStep (lit epsVal))
-      costMat
-      dual0
-  plan <- runTensorWith opts bCfg emptyDimEnv (planFromDuals (lit epsVal)) costMat dualFinal
+      dEnv
+      ( \s0 t0 ->
+          let cMat = pairwiseCost s0 t0
+              dual0 = forIx @DualState (\_ -> (0.0 :: Expr Double))
+              (dualFinal, _) =
+                iterateStepsWithCtx @(IxDyn "SinkIters")
+                  (sinkhornStep (lit epsVal))
+                  cMat
+                  dual0
+              pl = planFromDuals (lit epsVal) cMat dualFinal
+              otYYTab = letTab (forIx @IxUnit (\_ -> entropicOT8 (lit epsVal) t0 t0))
+              otYY = otYYTab ! IxUnit
+              flowCtx = concatTab t0 (tabFromList @(IxFin 1) [otYY])
+              sDiv = forIx @IxUnit (\_ -> sinkhornDivergence (lit epsVal) s0 s0)
+              (dv0, gv0) = valueAndGrad (\x' -> sinkhornDivWithYY (lit epsVal) otYY x' t0) s0
+              (_, fds) =
+                iterateStepsWithCtx @(IxFin 6)
+                  (otFDStepKernel (lit epsVal) (lit fdEps))
+                  flowCtx
+                  s0
+              (sFin, fDiags) =
+                iterateStepsWithCtx @(IxDyn "FlowSteps")
+                  (flowStepKernel (lit epsVal) (lit (otFlowStepSize cfg)))
+                  flowCtx
+                  s0
+              dvFin = forIx @IxUnit (\_ -> sinkhornDivWithYY (lit epsVal) otYY sFin t0)
+           in pl :&: sDiv :&: forIx @IxUnit (\_ -> dv0) :&: gv0 :&: fds :&: sFin :&: fDiags :&: dvFin
+      )
+      src0
+      tgt
 
   let rowErr =
         sum
@@ -306,33 +335,10 @@ runOptimalTransport opts cfg = do
           [ abs (sum [plan VS.! (i * 24 + j) | i <- [0 .. 23]] - 1.0 / 24.0)
             | j <- [0 .. 23]
           ]
-
-  -- 2. Precompute constant OT_eps(tgt, tgt) once; compute selfDiv, div0 & g0 via fused valueAndGrad!
-  otYY <- fmap (VS.! 0) (runTensorWith opts bCfg emptyDimEnv (\y -> forIx @IxUnit (\_ -> entropicOT8 (lit epsVal) y y)) tgt)
-  let flowCtx = tgt VS.++ VS.singleton otYY
-  selfDiv <- fmap (VS.! 0) (runTensorWith opts bCfg emptyDimEnv (\x -> forIx @IxUnit (\_ -> sinkhornDivergence (lit epsVal) x x)) src0)
-  vg0 <-
-    runTensorWith
-      opts
-      bCfg
-      emptyDimEnv
-      (\x y -> let (dv, gv) = valueAndGrad (\x' -> sinkhornDivWithYY (lit epsVal) (lit otYY) x' y) x in concatTab (forIx @IxUnit (const dv)) gv)
-      src0
-      tgt
-  let div0 = vg0 VS.! 0
-      g0 = VS.slice 1 48 vg0
-      fdEps = 1.0e-6
-      fdCoords = [0, 11, 47 :: Int]
-  (_, fdDivs) <-
-    runIterateWithCtx @FlowCtx @CloudIx @SinkDiag
-      opts
-      bCfg
-      emptyDimEnv
-      6
-      (otFDStepKernel (lit epsVal) (lit fdEps))
-      flowCtx
-      src0
-  let adErr =
+      selfDiv = selfDivV VS.! 0
+      div0 = div0V VS.! 0
+      divFinal = divFinalV VS.! 0
+      adErr =
         maximum
           [ let fp = fdDivs VS.! (2 * idx)
                 fm = fdDivs VS.! (2 * idx + 1)
@@ -341,19 +347,7 @@ runOptimalTransport opts cfg = do
              in abs (ad - fd) / max 1.0 (abs fd)
             | (idx, k) <- zip [0 :: Int ..] fdCoords
           ]
-
-  -- 3. Compiled Sinkhorn divergence Wasserstein gradient flow reusing precomputed OT_eps(tgt, tgt)!
-  (srcFinal, flowDiags) <-
-    runIterateWithCtx @FlowCtx @CloudIx @SinkDiag
-      opts
-      bCfg
-      emptyDimEnv
-      (otFlowSteps cfg)
-      (flowStepKernel (lit epsVal) (lit (otFlowStepSize cfg)))
-      flowCtx
-      src0
-  divFinal <- fmap (VS.! 0) (runTensorWith opts bCfg emptyDimEnv (\x y -> forIx @IxUnit (\_ -> sinkhornDivWithYY (lit epsVal) (lit otYY) x y)) srcFinal tgt)
-  let trace =
+      trace =
         [(s, flowDiags VS.! s) | s <- [0 .. otFlowSteps cfg - 1]]
           ++ [(otFlowSteps cfg, divFinal)]
 

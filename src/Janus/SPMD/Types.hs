@@ -461,6 +461,7 @@ newtype SPMDM (n :: Nat) (m :: K.Type -> K.Type) (e :: K.Type -> K.Type) a = SPM
 instance (Monad m, CmdSync m) => CmdSync (SPMDM n m e) where
   syncWarp = SPMDM (lift syncWarp)
   syncBlock = SPMDM (lift syncBlock)
+  syncGrid = SPMDM (lift syncGrid)
 
 newtype SPMDRef (n :: Nat) (m :: K.Type -> K.Type) (e :: K.Type -> K.Type) a = SPMDRef
   { getSPMDRef :: Ref m e (SPMDRep n e a)

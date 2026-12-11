@@ -46,7 +46,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Plot
   ( PlotConfig (..),
@@ -57,7 +57,7 @@ import Janus.Examples.Common.Plot
 import Janus.Examples.Common.Tensor (maxE)
 import Janus.Tensor
   ( Expr,
-    IxExpr (IxConst, IxOrd, IxPair, IxUnit),
+    IxExpr (IxConst, IxInL, IxInR, IxOrd, IxPair, IxUnit),
     IxFin,
     IxProd,
     IxSum,
@@ -88,6 +88,7 @@ import Janus.Tensor
     (.<),
     (.<=),
     (.==),
+    (:&:) (..),
   )
 import System.FilePath ((</>))
 import System.Random.SplitMix (mkSMGen, nextDouble)
@@ -307,14 +308,22 @@ runSpectralClustering opts cfg = do
   let seed = fromMaybe 42 (optSeed opts)
       (ptsVec, trueLabels) = generateConcentricRings seed cfg
       n = 40 :: Int
-  decompOut <- runTensorWith opts bCfg emptyDimEnv (spectralDecompose (lit (scSigma cfg))) ptsVec
+  decompOut :&: kmOut <-
+    runTensorMultiWith
+      opts
+      bCfg
+      emptyDimEnv
+      ( \pts ->
+          let dec = spectralDecompose (lit (scSigma cfg)) pts
+              qTab = forIx @(IxProd PtIx PtIx) (\ij -> dec ! IxInL (IxInR ij))
+           in dec :&: spectralKMeans qTab
+      )
+      ptsVec
   let evals = VS.slice 0 n decompOut
-      qMat = VS.slice n (n * n) decompOut
       eigRes = decompOut VS.! (n + n * n)
       orthoErr = decompOut VS.! (n + n * n + 1)
       fiedlerGap = (evals VS.! 2) - (evals VS.! 1)
-  kmOut <- runTensorWith opts bCfg emptyDimEnv spectralKMeans qMat
-  let embed = VS.slice 0 (2 * n) kmOut
+      embed = VS.slice 0 (2 * n) kmOut
       rawLbls = [if kmOut VS.! (2 * n + i) >= 0.5 then 1 else 0 | i <- [0 .. n - 1]]
       directMatches = length [() | (a, b) <- zip trueLabels rawLbls, a == b]
       flippedMatches = n - directMatches

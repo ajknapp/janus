@@ -67,6 +67,7 @@ import Janus.Tensor.IR
     mkIf,
     mkImagPart,
     mkIndex,
+    mkIterate,
     mkKernelCall,
     mkKernelPrimOut,
     mkLet,
@@ -140,6 +141,7 @@ countNodeRefEdges root = fst $ execState (visitNode root) (Map.empty, Map.empty)
             NAssocScan _ _ _ xs -> visitNode xs
             NContract _ _ spec -> mapM_ (\(ContractOperand opN _) -> visitNode opN) (csOperands spec)
             NKernelPrim _ call _ -> visitHNodes (kcArgs call)
+            NIterate _ _ ctxs _ _ initN _ -> visitHNodes ctxs >> visitNode initN
             NAnnotate _ _ inner -> visitNode inner
 
     visitHNodes :: HNodeArgs specs -> State (Map.Map Digest Int, Map.Map Digest ()) ()
@@ -268,6 +270,13 @@ recognizeContractions root =
         ops' <- mapM (\(ContractOperand opN ls) -> (`ContractOperand` ls) <$> recNode refCounts opN) (csOperands spec)
         pure (mergeChainedContract refCounts (mkContract sr (spec {csOperands = ops'})))
       NKernelPrim _ call idx -> (\args' -> mkKernelPrimOut (mkKernelCall (kcSpec call) args') idx) <$> recHNodes refCounts (kcArgs call)
+      NIterate _ steps ctxs st diag initN stepBody ->
+        mkIterate steps
+          <$> recHNodes refCounts ctxs
+          <*> pure st
+          <*> pure diag
+          <*> recNode refCounts initN
+          <*> pure (if Map.null refCounts then recognizeContractions stepBody else stepBody)
       NAnnotate _ attrs inner -> mkAnnotateNode attrs <$> recNode refCounts inner
 
     recHNodes :: Map.Map Digest Int -> HNodeArgs specs -> State RecState (HNodeArgs specs)

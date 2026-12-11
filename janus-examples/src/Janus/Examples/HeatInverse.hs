@@ -49,7 +49,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Plot
   ( PlotConfig (..),
@@ -57,9 +57,9 @@ import Janus.Examples.Common.Plot
     writeCSV,
     writeLineSVGWith,
   )
-import Janus.Examples.Common.Tensor (runIterateWithCtx)
 import Janus.Tensor
   ( Expr,
+    IxDyn,
     IxExpr (IxConst, IxOrd, IxPair),
     IxFin,
     IxProd,
@@ -71,6 +71,7 @@ import Janus.Tensor
     TriTrans (ConjTrans, NoTrans),
     TriUplo (LowerTri),
     VectorTab,
+    bindDim,
     castT,
     cholesky,
     choleskySolveMat,
@@ -79,11 +80,13 @@ import Janus.Tensor
     emptyDimEnv,
     eyeTab,
     forIx,
+    iterateStepsWithCtx,
     ixOrd,
     lit,
     matmul,
     matvec,
     norm,
+    reshapeTab,
     select,
     solveTriangularVec,
     sumIx,
@@ -92,6 +95,7 @@ import Janus.Tensor
     (!),
     (.<),
     (.==),
+    (:&:) (..),
   )
 import Janus.Tensor.AD (grad, hvp, valueAndGrad)
 import System.FilePath ((</>))
@@ -284,26 +288,6 @@ runHeatInverse opts cfg = do
       dt = hicDt cfg
       reg = hicTikhonovReg cfg
       u0True = trueInitialProfile
-
-  -- 1. Build Cholesky factor L of M & 16-step propagator G^{16}; verify parity against 16-step triangular-solve rollout!
-  lMat <- runTensorWith opts bCfg emptyDimEnv (\(_ :: VectorTab 1 (Expr Double)) -> cholesky (heatSystemMatrix (lit alpha) (lit dt))) (VS.singleton 0.0)
-  g16 <- runTensorWith opts bCfg emptyDimEnv (\(_ :: VectorTab 1 (Expr Double)) -> heatPropagator16 (lit alpha) (lit dt)) (VS.singleton 0.0)
-  uTFromProp <- runTensorWith opts bCfg emptyDimEnv (matvec @NodeIx @NodeIx) g16 u0True
-  (uTFromIter, _) <-
-    runIterateWithCtx @MatIx @NodeIx @(IxFin 1)
-      opts
-      bCfg
-      emptyDimEnv
-      16
-      heatSingleStepChol
-      lMat
-      u0True
-
-  let propParityErr = VS.maximum (VS.zipWith (\a b -> abs (a - b)) uTFromProp uTFromIter)
-      eInit = 0.5 * VS.sum (VS.map (\v -> v * v) u0True)
-      eFinal = 0.5 * VS.sum (VS.map (\v -> v * v) uTFromProp)
-
-      -- Add seeded observation noise
       sampleN (0 :: Int) _ acc = reverse acc
       sampleN k g acc =
         let (u1Raw, gA) = nextDouble g
@@ -312,33 +296,52 @@ runHeatInverse opts cfg = do
             z = sqrt (-2.0 * log u1) * cos (2.0 * pi * u2)
          in sampleN (k - 1) gB (z : acc)
       noise = VS.fromList (sampleN 24 (mkSMGen seed) [])
-      yObs = VS.zipWith (\v z -> v + hicNoiseStd cfg * z) uTFromProp noise
-
-  -- 2. Verify 1st-order grad and 2nd-order hvp of Tikhonov inverse loss vs batched FD (2 launches instead of 14!)
-  let uProbe = yObs
       vDir = VS.generate 24 (\i -> sin (fromIntegral (i + 1) * 0.43))
-  adGrad <- runTensorWith opts bCfg emptyDimEnv (\gm y u -> grad (heatInverseLoss (lit reg) gm y) u) g16 yObs uProbe
-  adHvp <- runTensorWith opts bCfg emptyDimEnv (\gm y u v -> hvp (heatInverseLoss (lit reg) gm y) u v) g16 yObs uProbe vDir
-  let evalL u = fmap (VS.! 0) (runTensorWith opts bCfg emptyDimEnv (\gm y u' -> forIx @IxUnit (\_ -> heatInverseLoss (lit reg) gm y u')) g16 yObs u)
       eps = 1.0e-6
       fdNodes = [0, 5, 11, 12, 18, 23 :: Int]
-  fdGradVec <- runTensorWith opts bCfg emptyDimEnv (heatInvFDBatch (lit reg) (lit eps)) g16 yObs uProbe
-  hvpPair <-
-    runTensorWith
+      dEnv = bindDim "Steps" (hicSteps cfg) emptyDimEnv
+
+  -- Execute Cholesky factorization, G^{16}, 16-step rollout parity check,
+  -- grad/HVP/FD verification, Adam inverse solver, and final loss in ONE call.
+  uTFromProp :&: uTFromIter :&: yObs :&: adGrad :&: adHvp :&: fdGradVec :&: gp :&: gm :&: u0Rec :&: diags :&: finalLVec <-
+    runTensorMultiWith
       opts
       bCfg
-      emptyDimEnv
-      ( \gm y u v ->
-          let uP = forIx @NodeIx (\i -> (u ! i) + lit eps * (v ! i))
-              uM = forIx @NodeIx (\i -> (u ! i) - lit eps * (v ! i))
-           in concatTab (grad (heatInverseLoss (lit reg) gm y) uP) (grad (heatInverseLoss (lit reg) gm y) uM)
+      dEnv
+      ( \u0T noiseT vDirT ->
+          let lMat = cholesky (heatSystemMatrix (lit alpha) (lit dt))
+              g16 = heatPropagator16 (lit alpha) (lit dt)
+              uTP = matvec @NodeIx @NodeIx g16 u0T
+              (uTI, _) = iterateStepsWithCtx @(IxFin 16) heatSingleStepChol lMat u0T
+              yO = forIx @NodeIx (\i -> (uTP ! i) + lit (hicNoiseStd cfg) * (noiseT ! i))
+              aG = grad (heatInverseLoss (lit reg) g16 yO) yO
+              aH = hvp (heatInverseLoss (lit reg) g16 yO) yO vDirT
+              fdG = heatInvFDBatch (lit reg) (lit eps) g16 yO yO
+              uP = forIx @NodeIx (\i -> (yO ! i) + lit eps * (vDirT ! i))
+              uM = forIx @NodeIx (\i -> (yO ! i) - lit eps * (vDirT ! i))
+              gPlus = grad (heatInverseLoss (lit reg) g16 yO) uP
+              gMinus = grad (heatInverseLoss (lit reg) g16 yO) uM
+              g16Flat = reshapeTab @(IxFin 576) g16
+              ctxTab :: Tab InvCtx (Expr Double)
+              ctxTab =
+                forIx @InvCtx $ \(IxOrd idx) ->
+                  select
+                    (idx .< 576)
+                    (g16Flat ! IxOrd (select (idx .< 576) idx 0))
+                    (yO ! IxOrd (select (idx .< 576) 0 (idx - 576)))
+              st0 = forIx @InvState (\(IxPair (IxOrd k) i) -> select (k .== 0) (yO ! i) 0.0)
+              (finSt, ds) = iterateStepsWithCtx @(IxDyn "Steps") (heatInvAdamStep (lit reg) (lit (hicLearningRate cfg))) ctxTab st0
+              rec = forIx @NodeIx (\i -> finSt ! IxPair (IxConst 0) i)
+              fL = forIx @IxUnit (\_ -> heatInverseLoss (lit reg) g16 yO rec)
+           in uTP :&: uTI :&: yO :&: aG :&: aH :&: fdG :&: gPlus :&: gMinus :&: rec :&: ds :&: fL
       )
-      g16
-      yObs
-      uProbe
+      u0True
+      noise
       vDir
-  let gp = VS.slice 0 24 hvpPair
-      gm = VS.slice 24 24 hvpPair
+
+  let propParityErr = VS.maximum (VS.zipWith (\a b -> abs (a - b)) uTFromProp uTFromIter)
+      eInit = 0.5 * VS.sum (VS.map (\v -> v * v) u0True)
+      eFinal = 0.5 * VS.sum (VS.map (\v -> v * v) uTFromProp)
       fdHvp = VS.zipWith (\a b -> (a - b) / (2.0 * eps)) gp gm
       gradErr =
         maximum
@@ -348,23 +351,8 @@ runHeatInverse opts cfg = do
             | (idx, nodeK) <- zip [0 :: Int ..] fdNodes
           ]
       hvpErr = VS.maximum (VS.zipWith (\a b -> abs (a - b) / max 1.0 (abs b)) adHvp fdHvp)
-
-  -- 3. Solve Tikhonov-regularized inverse problem via compiled Adam
-  let ctxVec = g16 VS.++ yObs
-      st0 = yObs VS.++ VS.replicate 48 0.0
-  (finalSt, diags) <-
-    runIterateWithCtx @InvCtx @InvState @InvDiag
-      opts
-      bCfg
-      emptyDimEnv
-      (hicSteps cfg)
-      (heatInvAdamStep (lit reg) (lit (hicLearningRate cfg)))
-      ctxVec
-      st0
-
-  let u0Rec = VS.slice 0 24 finalSt
-  finalL <- evalL u0Rec
-  let trace =
+      finalL = finalLVec VS.! 0
+      trace =
         [(s, diags VS.! (2 * s), diags VS.! (2 * s + 1)) | s <- [0 .. hicSteps cfg - 1]]
           ++ [(hicSteps cfg, finalL, 0.0)]
       initL = case trace of

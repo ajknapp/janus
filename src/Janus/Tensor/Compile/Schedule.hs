@@ -28,7 +28,10 @@ module Janus.Tensor.Compile.Schedule
     BufferSlot (..),
     ScheduledPlan (..),
     scheduleNode,
+    scheduleMultiNodes,
     splitScheduledPlanInvariant,
+    collectNodeInputNames,
+    iterateExtraBytes,
     planScratchBytes,
     align64,
     packIntervals,
@@ -48,7 +51,7 @@ module Janus.Tensor.Compile.Schedule
   )
 where
 
-import Control.Monad.State.Strict (State, execState, gets, modify')
+import Control.Monad.State.Strict (State, execState, gets, modify', runState)
 import qualified Data.ByteString as BS
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
@@ -66,7 +69,7 @@ import Janus.Tensor.Contract.Hypergraph
     Hypergraph (..),
     fromContractSpec,
   )
-import Janus.Tensor.Contract.Plan (PlanConfig, planContraction)
+import Janus.Tensor.Contract.Plan (PlanConfig, defaultPlanConfig, planContraction)
 import Janus.Tensor.Custom (HShapes (..), KernelPrimSpec (..), PrimPurity (..))
 import Janus.Tensor.IR
   ( AccumProgram (..),
@@ -85,6 +88,11 @@ import Janus.Tensor.IR
     STOutSpecs (..),
     STProgram (..),
     STStmt (..),
+    SomeRawNode (..),
+    hNodeArgsLen,
+    iterCtxInputName,
+    iterStateInputName,
+    iterStepInputName,
     kernelAllOutDigests,
     kernelOutDigest,
     monoidSpecAccBytes,
@@ -94,7 +102,7 @@ import Janus.Tensor.IR
     stMultiOutDigest,
     stOutSpecsShapes,
   )
-import Janus.Tensor.Index (DimEnv, SIx (..), eqSIx, sixEvalSize, sixStaticSize)
+import Janus.Tensor.Index (DimEnv, IxKind (..), SIx (..), eqSIx, sixEvalSize, sixStaticSize)
 
 --------------------------------------------------------------------------------
 -- 1. Scratchpad Allocation Policy
@@ -580,6 +588,28 @@ adjustPlanForCPUScanScratch plan =
       scratch' = align64 interPeak + maxExtra
    in plan {spStages = stages', spScratchBytes = scratch'}
 
+-- | Exact extra scratchpad bytes needed inside an 'NIterate' stage:
+-- 2 ping-pong @(st + diag)@ buffers + 64-byte aligned @tBox@ + sub-plan scratch.
+iterateExtraBytes ::
+  (TensorScalar a) =>
+  PlanConfig ->
+  DimEnv ->
+  SIx st ->
+  SIx diag ->
+  Int ->
+  RawNode (IxSum st diag) a ->
+  Int
+iterateExtraBytes pCfg env st diag elemB stepBody =
+  let stSize = sixEvalSize env st
+      diagSize = sixEvalSize env diag
+      bufBytes = align64 (max 1 (stSize + diagSize) * elemB)
+      stepPlan0 = scheduleNode pCfg env stepBody
+      varIns = Set.fromList [iterStepInputName, iterStateInputName]
+      stepScratch = case splitScheduledPlanInvariant varIns stepPlan0 of
+        Just (_, _, totSc) -> totSc
+        Nothing -> spScratchBytes stepPlan0
+   in 2 * bufBytes + 64 + stepScratch
+
 -- | Compute extra internal scratchpad bytes needed inside a stage (e.g. local
 -- 'MTab' buffers inside 'NRunST', or intermediate contraction tensors inside
 -- 'NContract').
@@ -597,6 +627,8 @@ stageExtraBytes env node mTree = case node of
     assocScanScratchBytes (monoidSpecAccBytes ms) (sixEvalSize env s)
   NKernelPrim _ call _ ->
     align64 (kpExtraScratchBytes (kcSpec call) env)
+  NIterate _ _ _ st diag _ stepBody ->
+    iterateExtraBytes defaultPlanConfig env st diag (sizeOf (undefined :: a)) stepBody
   _ -> 0
 
 --------------------------------------------------------------------------------
@@ -621,9 +653,30 @@ scheduleNode ::
   RawNode i a ->
   ScheduledPlan
 scheduleNode planCfg env root =
-  let finalSt =
-        execState
-          (visitNode root)
+  fst (scheduleMultiNodes planCfg env [SomeRawNode root])
+
+-- | Topologically schedule a multi-output 'RawNode' DAG into one shared
+-- 'ScheduledPlan' (leaving all output roots out of intermediate scratchpad
+-- slots so every root writes directly into its caller-supplied output buffer).
+scheduleMultiNodes ::
+  PlanConfig ->
+  DimEnv ->
+  [SomeRawNode] ->
+  (ScheduledPlan, [Digest])
+scheduleMultiNodes _ _ [] =
+  ( ScheduledPlan
+      { spRootDigest = Digest BS.empty,
+        spStages = [],
+        spSlots = Map.empty,
+        spScratchBytes = 0,
+        spIsStatic = True
+      },
+    []
+  )
+scheduleMultiNodes planCfg env roots =
+  let (rootDigs, finalSt) =
+        runState
+          (mapM (\(SomeRawNode r) -> visitNode r) roots)
           CollectState
             { csVisited = Set.empty,
               csRevStages = [],
@@ -631,9 +684,12 @@ scheduleNode planCfg env root =
               csAllStatic = True
             }
       stages = reverse (csRevStages finalSt)
-      rootD = rawNodeDigest root
+      rootD = case rootDigs of
+        (d : _) -> d
+        [] -> Digest BS.empty
+      rootSet = Set.fromList rootDigs
       -- Compute liveness intervals (defIdx, lastUseIdx) for intermediate nodes
-      -- (inputs are caller-owned; root writes directly into caller output buffer)
+      -- (inputs are caller-owned; roots write directly into caller output buffers)
       lastUseMap =
         foldl
           ( \acc (idx, stg) ->
@@ -655,20 +711,22 @@ scheduleNode planCfg env root =
           | (idx, stg) <- zip [0 :: Int ..] stages,
             not (isInputStage stg),
             (d, nEl, eB) <- stageOutputs stg,
-            d /= rootD
+            not (Set.member d rootSet)
         ]
       -- Linear-scan interval coloring for intermediate buffers
       (slotMap, interPeak) = packIntervals intermediates
       -- Plus maximum extra per-stage scratch (non-overlapping across sequential stages!)
       maxExtra = foldl max 0 (map stageExtraScratch stages)
       totalScratch = align64 (interPeak + maxExtra)
-   in ScheduledPlan
-        { spRootDigest = rootD,
-          spStages = stages,
-          spSlots = slotMap,
-          spScratchBytes = totalScratch,
-          spIsStatic = csAllStatic finalSt
-        }
+   in ( ScheduledPlan
+          { spRootDigest = rootD,
+            spStages = stages,
+            spSlots = slotMap,
+            spScratchBytes = totalScratch,
+            spIsStatic = csAllStatic finalSt
+          },
+        rootDigs
+      )
   where
     isInputStage (SomeStage _ (NInput {}) _ _ _ _) = True
     isInputStage _ = False
@@ -749,6 +807,10 @@ scheduleNode planCfg env root =
               NAssocScan _ _ _ xs -> (: []) <$> visitNode xs
               NContract _ _ spec ->
                 mapM (\(ContractOperand opN _) -> visitNode opN) (csOperands spec)
+              NIterate _ _ ctxs _ _ initN _ -> do
+                dCtx <- visitHNodes ctxs
+                dInit <- visitNode initN
+                pure (dCtx <> [dInit])
               NAnnotate _ _ inner -> (: []) <$> visitNode inner
             let mTree = case node of
                   NContract _ _ spec ->
@@ -762,6 +824,8 @@ scheduleNode planCfg env root =
                     let stPlan = analyzeSTMTabPlan stms (IM.singleton resId d)
                         skipAlloc = IS.union (stmpReadOnlyIds stPlan) (IM.keysSet (stmpDirectOutIds stPlan))
                      in stStmtsExtraBytesWithSkip env skipAlloc stms
+                  NIterate _ _ _ st diag _ stepBody ->
+                    iterateExtraBytes planCfg env st diag elemB stepBody
                   _ -> stageExtraBytes env node mTree
                 stg = SomeStage d node nElems elemB mTree extraB
             modify' $ \st ->
@@ -978,7 +1042,6 @@ splitScheduledPlanInvariant variantInputs plan =
     nodeRefDeps :: RawNode j b -> (Set.Set Text.Text, Set.Set Digest)
     nodeRefDeps = \case
       NInput _ nm _ -> (Set.singleton nm, Set.empty)
-      NAnnotate _ _ inner -> nodeRefDeps inner
       other -> (Set.empty, Set.singleton (rawNodeDigest other))
 
     nodeBodyDeps :: RawNode j b -> (Set.Set Text.Text, Set.Set Digest)
@@ -994,6 +1057,15 @@ splitScheduledPlanInvariant variantInputs plan =
       NAssocScan _ _ _ xs -> nodeRefDeps xs
       NContract _ _ spec -> foldMap (\(ContractOperand opN _) -> nodeRefDeps opN) (csOperands spec)
       NKernelPrim _ call _ -> hNodeDeps (kcArgs call)
+      NIterate _ _ ctxs _ _ initN stepBody ->
+        let boundIns =
+              Set.fromList
+                ( iterStepInputName
+                    : iterStateInputName
+                    : [iterCtxInputName k | k <- [0 .. hNodeArgsLen ctxs - 1]]
+                )
+            freeStepIns = Set.difference (collectNodeInputNames stepBody) boundIns
+         in (freeStepIns, Set.empty) <> hNodeDeps ctxs <> nodeRefDeps initN
       NAnnotate _ _ inner -> nodeRefDeps inner
 
     hNodeDeps :: HNodeArgs specs -> (Set.Set Text.Text, Set.Set Digest)
@@ -1069,3 +1141,110 @@ splitScheduledPlanInvariant variantInputs plan =
       STParFor _ _ body -> foldMap stDeps body
       STReduce _ _ _ body _ -> exprDeps body
       STContractUpdate _ _ sA sB sC _ -> sliceDeps sA <> sliceDeps sB <> sliceDeps sC
+
+-- | Collect all external 'NInput' names reachable anywhere inside a 'RawNode'
+-- DAG (memoized by 'Digest' in @O(|V| + |E|)@ time, excluding loop-bound
+-- @__iter_*@ names inside nested 'NIterate' step bodies).
+collectNodeInputNames :: RawNode i a -> Set.Set Text.Text
+collectNodeInputNames root =
+  snd (execState (goNode root) (Set.empty, Set.empty))
+  where
+    goNode :: forall j b. RawNode j b -> State (Set.Set Digest, Set.Set Text.Text) ()
+    goNode n = do
+      let d = rawNodeDigest n
+      seen <- gets (Set.member d . fst)
+      if seen
+        then pure ()
+        else do
+          modify' (\(vis, ins) -> (Set.insert d vis, ins))
+          case n of
+            NInput _ nm _ -> modify' (\(vis, ins) -> (vis, Set.insert nm ins))
+            NFor _ _ _ body -> goExpr body
+            NReindex _ _ inner -> goNode inner
+            NScatter _ _ _ _ _ ix valE -> goIx ix >> goExpr valE
+            NRunAccum _ _ _ (AccumProgram stms) -> mapM_ goAcc stms
+            NRunST _ _ (STProgram stms _) -> mapM_ goST stms
+            NRunSTOut _ call _ -> mapM_ goST (smcStmts call)
+            NScan _ _ initE xs _ _ stepE -> goExpr initE >> goNode xs >> goExpr stepE
+            NAssocScan _ _ _ xs -> goNode xs
+            NContract _ _ spec -> mapM_ (\(ContractOperand opN _) -> goNode opN) (csOperands spec)
+            NKernelPrim _ call _ -> goHNodes (kcArgs call)
+            NIterate _ _ ctxs _ _ initN stepBody -> do
+              goHNodes ctxs
+              goNode initN
+              let bound =
+                    Set.fromList
+                      ( iterStepInputName
+                          : iterStateInputName
+                          : [iterCtxInputName k | k <- [0 .. hNodeArgsLen ctxs - 1]]
+                      )
+                  freeBody = Set.difference (collectNodeInputNames stepBody) bound
+              modify' (\(vis, ins) -> (vis, Set.union freeBody ins))
+            NAnnotate _ _ inner -> goNode inner
+
+    goHNodes :: HNodeArgs specs -> State (Set.Set Digest, Set.Set Text.Text) ()
+    goHNodes HNNil = pure ()
+    goHNodes (HNCons n rest) = goNode n >> goHNodes rest
+
+    goHExprs :: HExprArgs ts -> State (Set.Set Digest, Set.Set Text.Text) ()
+    goHExprs HANil = pure ()
+    goHExprs (HACons e rest) = goExpr e >> goHExprs rest
+
+    goIx :: IxExpr k -> State (Set.Set Digest, Set.Set Text.Text) ()
+    goIx = \case
+      RIxPair a b -> goIx a >> goIx b
+      RIxFst p -> goIx p
+      RIxSnd p -> goIx p
+      RIxInL _ a -> goIx a
+      RIxInR _ b -> goIx b
+      RIxTag _ a -> goIx a
+      RIxUntag a -> goIx a
+      RIxApplyIso _ a -> goIx a
+      RIxApplyPrism _ a -> goIx a
+      RIxFromOrd _ e -> goExpr e
+      _ -> pure ()
+
+    goExpr :: RawExpr b -> State (Set.Set Digest, Set.Set Text.Text) ()
+    goExpr = \case
+      EOrd _ ix -> goIx ix
+      EUnOp _ _ x -> goExpr x
+      EBinOp _ _ x y -> goExpr x >> goExpr y
+      ECmp _ _ x y -> goExpr x >> goExpr y
+      ESelect _ c t f -> goExpr c >> goExpr t >> goExpr f
+      EIf _ c t f -> goExpr c >> goExpr t >> goExpr f
+      ELet _ _ rhs body -> goExpr rhs >> goExpr body
+      ECast _ x -> goExpr x
+      ERealPart _ x -> goExpr x
+      EImagPart _ x -> goExpr x
+      EMkComplex _ r i -> goExpr r >> goExpr i
+      EIndex _ n ix -> goNode n >> goIx ix
+      EReduce _ _ _ _ body -> goExpr body
+      EScalarPrim _ _ args -> goHExprs args
+      EAnnotate _ _ e -> goExpr e
+      EReadMTab _ _ _ ix -> goIx ix
+      ERunSTScalar _ (STProgram stms res) -> mapM_ goST stms >> goExpr res
+      EGuardedAffine _ _ ix _ body -> goIx ix >> goExpr body
+      _ -> pure ()
+
+    goAcc :: AccumStmt k b -> State (Set.Set Digest, Set.Set Text.Text) ()
+    goAcc = \case
+      AccumWrite ix e -> goIx ix >> goExpr e
+      AccumParFor _ _ body -> mapM_ goAcc body
+      AccumWhen c body -> goExpr c >> mapM_ goAcc body
+
+    goSlice :: STMTabSlice b -> State (Set.Set Digest, Set.Set Text.Text) ()
+    goSlice s =
+      mapM_ goExpr [smsRowOff s, smsColOff s, smsRows s, smsCols s, smsRowStride s]
+
+    goST :: STStmt -> State (Set.Set Digest, Set.Set Text.Text) ()
+    goST = \case
+      STNewRef _ e -> goExpr e
+      STWriteRef _ e -> goExpr e
+      STNewMTab _ _ n -> goNode n
+      STWriteMTab _ _ ix e -> goIx ix >> goExpr e
+      STFor _ _ body -> mapM_ goST body
+      STWhile c body -> goExpr c >> mapM_ goST body
+      STWhen c body -> goExpr c >> mapM_ goST body
+      STParFor _ _ body -> mapM_ goST body
+      STReduce _ _ _ body _ -> goExpr body
+      STContractUpdate _ _ sA sB sC _ -> goSlice sA >> goSlice sB >> goSlice sC

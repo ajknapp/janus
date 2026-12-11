@@ -38,29 +38,34 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Image (writePNGViridis)
 import Janus.Examples.Common.PRNG (randSplitKey, randUniform01)
 import Janus.Examples.Common.Plot (writeCSV)
-import Janus.Examples.Common.Tensor (clampE, runIterate)
+import Janus.Examples.Common.Tensor (clampE)
 import Janus.Tensor
   ( Expr,
+    IxDyn,
     IxExpr (IxConst, IxOrd, IxPair),
     IxFin,
     IxProd,
     IxSum,
+    IxUnit,
     Tab,
+    bindDim,
     castT,
     concatTab,
     emptyDimEnv,
     forIx,
+    iterateSteps,
     lit,
     remT,
     select,
     sumIx,
     tabFromList,
     (!),
+    (:&:) (..),
     (.<=),
     (.==),
     (.||),
@@ -176,21 +181,26 @@ runReactionDiffusion :: CommonOpts -> RDConfig -> IO RDResult
 runReactionDiffusion opts cfg = do
   bCfg <- mkCBuildConfig opts
   let seed = fromMaybe 42 (optSeed opts)
-  st0 <- runTensorWith opts bCfg emptyDimEnv initGrayScottKernel seed
-  let v0 = VS.slice (64 * 64) (64 * 64) st0
-      meanV0 = VS.sum v0 / 4096.0
-      varV0 = VS.sum (VS.map (\x -> (x - meanV0) * (x - meanV0)) v0) / 4096.0
-
-  (finalSt, diags) <-
-    runIterate @RDState @RDDiag
+      dEnv = bindDim "Steps" (rdSteps cfg) emptyDimEnv
+  varV0Vec :&: finalSt :&: diags <-
+    runTensorMultiWith
       opts
       bCfg
-      emptyDimEnv
-      (rdSteps cfg)
-      (grayScottStep (lit (rdDu cfg)) (lit (rdDv cfg)) (lit (rdFeed cfg)) (lit (rdKill cfg)) (lit (rdDt cfg)))
-      st0
-
-  let finalU = VS.slice 0 (64 * 64) finalSt
+      dEnv
+      ( \s ->
+          let st0 = initGrayScottKernel s
+              v0 = forIx @GridIx (\ij -> st0 ! IxPair (IxConst 1) ij)
+              meanV0 = sumIx @GridIx (v0 !) / lit 4096.0
+              varV0 = forIx @IxUnit (\_ -> sumIx @GridIx (\ij -> let d = (v0 ! ij) - meanV0 in d * d) / lit 4096.0)
+              (finSt, ds) =
+                iterateSteps @(IxDyn "Steps")
+                  (grayScottStep (lit (rdDu cfg)) (lit (rdDv cfg)) (lit (rdFeed cfg)) (lit (rdKill cfg)) (lit (rdDt cfg)))
+                  st0
+           in varV0 :&: finSt :&: ds
+      )
+      seed
+  let varV0 = varV0Vec VS.! 0
+      finalU = VS.slice 0 (64 * 64) finalSt
       finalV = VS.slice (64 * 64) (64 * 64) finalSt
       minC = min (VS.minimum finalU) (VS.minimum finalV)
       maxC = max (VS.maximum finalU) (VS.maximum finalV)

@@ -53,7 +53,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Plot
   ( PlotConfig (..),
@@ -91,6 +91,7 @@ import Janus.Tensor
     (.<),
     (.==),
     (.||),
+    (:&:) (..),
   )
 import Janus.Tensor.AD (grad)
 import System.FilePath ((</>))
@@ -538,8 +539,24 @@ runKalmanFilter opts cfg = do
       rVar = kfObsStd cfg * kfObsStd cfg
       paramsVec = VS.fromList [dt, qVar, rVar]
 
-  -- Run parallel-in-time associative scan Kalman filter + NLL in a single compiled launch
-  parOut <- runTensorWith opts bCfg emptyDimEnv kalmanParallelFilter paramsVec obsFlat
+  let obs4 = VS.slice 0 8 obsFlat
+      theta = VS.fromList [log (kfProcessStd cfg), log (kfObsStd cfg)]
+
+  -- Run parallel-in-time associative scan Kalman filter + NLL AND 4-step AD
+  -- gradient in ONE fused multi-output compiled invocation.
+  parOut :&: adGrad <-
+    runTensorMultiWith
+      opts
+      bCfg
+      emptyDimEnv
+      ( \params obs p ->
+          let obs4Tab = forIx @(IxProd (IxFin 4) ObsIx) (\(IxPair (IxOrd r) c) -> obs ! IxPair (IxOrd r) c)
+           in kalmanParallelFilter params obs
+                :&: grad (kalmanNegLogLik4 (lit dt) obs4Tab) p
+      )
+      paramsVec
+      obsFlat
+      theta
 
   let estPts = [(parOut VS.! (2 * t), parOut VS.! (2 * t + 1)) | t <- [0 .. 255]]
       totalNLL = parOut VS.! 512
@@ -551,9 +568,6 @@ runKalmanFilter opts cfg = do
       fltRMSE = rmseOf estPts
 
   -- Verify AD gradient of 4-step Kalman innovation log-likelihood vs independent pure-Haskell FD
-  let obs4 = VS.slice 0 8 obsFlat
-      theta = VS.fromList [log (kfProcessStd cfg), log (kfObsStd cfg)]
-  adGrad <- runTensorWith opts bCfg emptyDimEnv (\o p -> grad (kalmanNegLogLik4 (lit dt) o) p) obs4 theta
   let evalNLL4Pure :: VS.Vector Double -> Double
       evalNLL4Pure th =
         let qStd = exp (th VS.! 0)

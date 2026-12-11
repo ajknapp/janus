@@ -173,6 +173,7 @@ import Janus.Tensor.IR
     mkIf,
     mkImagPart,
     mkIndex,
+    mkIterate,
     mkKernelCall,
     mkKernelPrimOut,
     mkLet,
@@ -945,6 +946,8 @@ normalizeCustomADNode normFn rootNode = evalState (goN rootNode) Map.empty
       NKernelPrim _ call idx -> do
         args' <- goHNodes (kcArgs call)
         pure (mkKernelPrimOut (mkKernelCall (kcSpec call) args') idx)
+      NIterate _ steps ctxs st diag initN stepBody ->
+        mkIterate steps <$> goHNodes ctxs <*> pure st <*> pure diag <*> goN initN <*> goN stepBody
       NAnnotate _ attrs inner -> do
         inner' <- goN inner
         attrs1 <- case lookupPrimAttr affineScanAttrKey attrs of
@@ -1322,6 +1325,7 @@ maxVarInNode node = snd (execState (goN node) (Set.empty, -1))
       NAssocScan {} -> pure ()
       NContract {} -> pure ()
       NKernelPrim {} -> pure ()
+      NIterate {} -> pure ()
       NAnnotate _ attrs inner -> do
         goN inner
         case lookupPrimAttr affineScanAttrKey attrs of

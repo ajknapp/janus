@@ -48,7 +48,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Image (writePNGViridis)
 import Janus.Examples.Common.Plot
@@ -57,9 +57,9 @@ import Janus.Examples.Common.Plot
     writeCSV,
     writeLineSVGWith,
   )
-import Janus.Examples.Common.Tensor (runIterateWithCtx)
 import Janus.Tensor
   ( Expr,
+    IxDyn,
     IxExpr (IxConst, IxOrd, IxPair),
     IxFin,
     IxProd,
@@ -67,10 +67,12 @@ import Janus.Tensor
     MatrixTab,
     Tab,
     VectorTab,
+    bindDim,
     castT,
     concatTab,
     emptyDimEnv,
     forIx,
+    iterateStepsWithCtx,
     lit,
     log1pT,
     logSumExpIx,
@@ -79,6 +81,7 @@ import Janus.Tensor
     sumIx,
     tabFromList,
     (!),
+    (:&:) (..),
     (.==),
   )
 import Janus.Tensor.AD (forwardLaplacian, forwardLaplacianTab, valueAndGrad)
@@ -99,8 +102,6 @@ type ParamIx = IxFin NParams
 
 -- Context: 256 samples x 3 values (x, y, log_q(x, y)) = 768
 type NQSCtx = MatrixTab NSamples 3 (Expr Double)
-
-type NQSCtxIx = IxProd SampleIx (IxFin 3)
 
 type NQSState = IxProd (IxFin 3) ParamIx
 
@@ -286,20 +287,31 @@ runNeuralQuantumState opts cfg = do
       ctxVec = generateImportanceGrid seed
       -- Deliberately suboptimal initial width (alpha ~ 1.27 vs optimal ~ 0.65)
       p0 = VS.fromList (0.8 : [0.04 * sin (fromIntegral k * 1.7) | k <- [1 :: Int .. 16]])
-      st0 = p0 VS.++ VS.replicate (2 * 17) 0.0
-
-  -- Exact 2D harmonic oscillator check (lambda = 0) + initial anharmonic (E, Var) in ONE launch
-  let exactHarmonicAlphaRaw = log (exp 0.4 - 1.0)
+      exactHarmonicAlphaRaw = log (exp 0.4 - 1.0)
       pExactHarm = VS.fromList (exactHarmonicAlphaRaw : replicate 16 0.0)
-  initProbe <-
-    runTensorWith
+      dEnv = bindDim "Steps" (nqsSteps cfg) emptyDimEnv
+
+  -- Exact 2D harmonic check + initial anharmonic (E, Var) + Adam training + final grid in ONE launch
+  initProbe :&: diags :&: finalOut <-
+    runTensorMultiWith
       opts
       bCfg
-      emptyDimEnv
+      dEnv
       ( \c pH pInit ->
           let (eH, vH) = variationalEnergyAndVar 0.0 c pH
               (e0, v0) = variationalEnergyAndVar (lit (nqsAnharmonic cfg)) c pInit
-           in tabFromList @(IxFin 4) [eH, vH, e0, v0]
+              probe = tabFromList @(IxFin 4) [eH, vH, e0, v0]
+              st0 =
+                forIx @NQSState $ \(IxPair (IxOrd k) j) ->
+                  select (k .== 0) (pInit ! j) 0.0
+              (finSt, ds) =
+                iterateStepsWithCtx @(IxDyn "Steps")
+                  (nqsAdamStep (lit (nqsAnharmonic cfg)) (lit (nqsLearningRate cfg)))
+                  c
+                  st0
+              finP = forIx @ParamIx (\j -> finSt ! IxPair (IxConst 0) j)
+              fOut = evalFinalNQS (lit (nqsAnharmonic cfg)) c finP
+           in probe :&: ds :&: fOut
       )
       ctxVec
       pExactHarm
@@ -307,21 +319,7 @@ runNeuralQuantumState opts cfg = do
   let exactHarmE = initProbe VS.! 0
       initE = initProbe VS.! 2
       initV = initProbe VS.! 3
-
-  -- Train NQS on anharmonic oscillator via compiled Adam + forwardLaplacianTab
-  (finalSt, diags) <-
-    runIterateWithCtx @NQSCtxIx @NQSState @NQSDiag
-      opts
-      bCfg
-      emptyDimEnv
-      (nqsSteps cfg)
-      (nqsAdamStep (lit (nqsAnharmonic cfg)) (lit (nqsLearningRate cfg)))
-      ctxVec
-      st0
-
-  let finalParams = VS.slice 0 17 finalSt
-  finalOut <- runTensorWith opts bCfg emptyDimEnv (evalFinalNQS (lit (nqsAnharmonic cfg))) ctxVec finalParams
-  let finalE = finalOut VS.! 0
+      finalE = finalOut VS.! 0
       finalV = finalOut VS.! 1
       densGrid = VS.slice 2 (32 * 32) finalOut
 

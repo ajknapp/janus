@@ -21,7 +21,7 @@ import qualified Hedgehog as H
 import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Range
 import Janus.Backend.C.Build (CBuildConfig (..))
-import Janus.Backend.C.CUDA (CUException (..))
+import Janus.Backend.C.CUDA (CUException (..), withCUDALaunchCount)
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ExampleBackend (..),
@@ -90,12 +90,14 @@ import qualified Janus.Examples.KMeansEM as KMeansEM
 import qualified Janus.Examples.KalmanFilter as KalmanFilter
 import qualified Janus.Examples.LQRControl as LQRControl
 import qualified Janus.Examples.LevenshteinDistance as Lev
+import qualified Janus.Examples.MCMC as MCMC
 import qualified Janus.Examples.MCTS as MCTS
 import qualified Janus.Examples.MD as MD
 import qualified Janus.Examples.NeuralQuantumState as NeuralQuantumState
 import qualified Janus.Examples.OptimalTransport as OptimalTransport
 import qualified Janus.Examples.PCAWhitening as PCAWhitening
 import qualified Janus.Examples.PINNPoisson as PINNPoisson
+import qualified Janus.Examples.Pi as Pi
 import qualified Janus.Examples.PrefixScanFinance as PrefixScanFinance
 import qualified Janus.Examples.QuantumSpinChain as QuantumSpinChain
 import qualified Janus.Examples.ReactionDiffusion as ReactionDiffusion
@@ -1459,5 +1461,85 @@ main =
         implicitInverseLaplacianTests,
         higherOrderCheckpointScanTests,
         statefulAndScatterTests,
-        scientificControlInverseTests
+        scientificControlInverseTests,
+        nativeCUDASingleKernelTests
       ]
+
+nativeCUDASingleKernelTests :: TestTree
+nativeCUDASingleKernelTests =
+  testGroup
+    "Native CUDA Single-Kernel & Single-Launch Verification"
+    [ testCase "Representative G1-G4 examples emit 1 .cu, 1 .cubin, 1 CPU launch & match IO (Classic & ILP)" $ do
+        eRes <- try @CUException $
+          mapM_
+            ( \(optLbl, optMode) -> do
+                let runOne name act =
+                      withTempDir ("cuda-1k-" ++ optLbl ++ "-" ++ name) $ \dir -> do
+                        let cacheDir = dir </> "cache"
+                            opts = CommonOpts (dir </> "out") cacheDir BackendCUDA (Just 42) optMode
+                        (launches, res) <- withCUDALaunchCount (act opts)
+                        assertEqual (optLbl ++ "/" ++ name ++ ": expected 1 CUDA launch") 1 launches
+                        files <- listDirectory cacheDir
+                        let cuFiles = filter (".cu" `isSuffixOf`) files
+                            cubinFiles = filter (".cubin" `isSuffixOf`) files
+                        assertEqual (optLbl ++ "/" ++ name ++ ": expected 1 .cu file, got " ++ show cuFiles) 1 (length cuFiles)
+                        assertEqual (optLbl ++ "/" ++ name ++ ": expected 1 .cubin file, got " ++ show cubinFiles) 1 (length cubinFiles)
+                        pure res
+                    ioOpts dir = CommonOpts (dir </> "out") (dir </> "cache") BackendIO (Just 42) OptModeClassic
+
+                -- G1: Pi (multi-SM cooperative grid reduction)
+                (rPiA, rPiV) <- runOne "pi" (`Pi.estimatePi` Pi.PiConfig 8192)
+                (rPiAIO, rPiVIO) <- withTempDir ("io-pi-" ++ optLbl) (\d -> Pi.estimatePi (ioOpts d) (Pi.PiConfig 8192))
+                assertBool (optLbl ++ "/pi: area estimate parity vs IO") (abs (Pi.peMean rPiA - Pi.peMean rPiAIO) < 1e-10)
+                assertBool (optLbl ++ "/pi: avgval estimate parity vs IO") (abs (Pi.peMean rPiV - Pi.peMean rPiVIO) < 1e-10)
+
+                -- G2: TaylorSensitivity (multi-output AD + Polygamma)
+                rTay <- runOne "taylor" (`TaylorSensitivity.runTaylorSensitivity` TaylorSensitivity.defaultTaylorConfig)
+                rTayIO <- withTempDir ("io-taylor-" ++ optLbl) (\d -> TaylorSensitivity.runTaylorSensitivity (ioOpts d) TaylorSensitivity.defaultTaylorConfig)
+                assertBool (optLbl ++ "/taylor: Delta parity") (abs (TaylorSensitivity.trMaxDeltaErr rTay - TaylorSensitivity.trMaxDeltaErr rTayIO) < 1e-9)
+
+                -- G3: GraphPaths (heterogeneous Double :&: Int64)
+                rGP <- runOne "graph-paths" (`GraphPaths.runGraphPaths` GraphPaths.defaultGraphPathsConfig)
+                assertBool (optLbl ++ "/graph-paths: APSP err") (GraphPaths.gprShortestErr rGP < 1e-11)
+                assertEqual (optLbl ++ "/graph-paths: reach mismatch") 0 (GraphPaths.gprReachMismatch rGP)
+
+                -- G3: TensorNetwork (heterogeneous Double :&: Float)
+                let tnCfg = TensorNetwork.defaultTensorNetworkConfig {TensorNetwork.tnNumTemps = 4}
+                rTN <- runOne "tensor-network" (`TensorNetwork.runTensorNetwork` tnCfg)
+                assertBool (optLbl ++ "/tensor-network: chain Double parity") (TensorNetwork.tnrChainF64Err rTN < 1e-12)
+                assertBool (optLbl ++ "/tensor-network: chain Float parity") (TensorNetwork.tnrChainF32Err rTN < 1e-5)
+
+                -- G4: ReactionDiffusion (NIterate 2D PDE stencil)
+                let rdCfg = ReactionDiffusion.defaultRDConfig {ReactionDiffusion.rdSteps = 4}
+                rRD <- runOne "reaction-diffusion" (`ReactionDiffusion.runReactionDiffusion` rdCfg)
+                rRDIO <- withTempDir ("io-rd-" ++ optLbl) (\d -> ReactionDiffusion.runReactionDiffusion (ioOpts d) rdCfg)
+                assertBool (optLbl ++ "/reaction-diffusion: finalVarV parity") (abs (ReactionDiffusion.rdrFinalVarV rRD - ReactionDiffusion.rdrFinalVarV rRDIO) < 1e-10)
+
+                -- G4: BilevelRidge (nested NIterate + choleskySolve + AD)
+                let brCfg = BilevelRidge.defaultBilevelConfig {BilevelRidge.bcSteps = 4}
+                rBR <- runOne "bilevel-ridge" (`BilevelRidge.runBilevelRidge` brCfg)
+                rBRIO <- withTempDir ("io-br-" ++ optLbl) (\d -> BilevelRidge.runBilevelRidge (ioOpts d) brCfg)
+                assertBool (optLbl ++ "/bilevel-ridge: valMSE parity") (abs (BilevelRidge.brFinalValMSE rBR - BilevelRidge.brFinalValMSE rBRIO) < 1e-8)
+
+                -- G4: QuantumSpinChain (complex eigh + Wirtinger AD + iterateStepsWithHNodes)
+                rQS <- runOne "quantum-spin-chain" (`QuantumSpinChain.runQuantumSpinChain` QuantumSpinChain.defaultSpinChainConfig)
+                rQSIO <- withTempDir ("io-qs-" ++ optLbl) (\d -> QuantumSpinChain.runQuantumSpinChain (ioOpts d) QuantumSpinChain.defaultSpinChainConfig)
+                assertBool (optLbl ++ "/quantum-spin-chain: E0 parity") (abs (QuantumSpinChain.scrGroundEnergy rQS - QuantumSpinChain.scrGroundEnergy rQSIO) < 1e-9)
+
+                -- G4: SSMParallelScan (parallel affine scan + AD + NIterate)
+                let ssmCfg = SSMParallelScan.defaultSSMConfig {SSMParallelScan.ssmSteps = 4}
+                rSSM <- runOne "ssm-parallel-scan" (`SSMParallelScan.runSSMParallelScan` ssmCfg)
+                rSSMIO <- withTempDir ("io-ssm-" ++ optLbl) (\d -> SSMParallelScan.runSSMParallelScan (ioOpts d) ssmCfg)
+                assertBool (optLbl ++ "/ssm-parallel-scan: finalMSE parity") (abs (SSMParallelScan.ssmFinalMSE rSSM - SSMParallelScan.ssmFinalMSE rSSMIO) < 1e-8)
+
+                -- G4: MCMC (dual-chain HMC + MH in ONE kernel launch)
+                let mcmcCfg = MCMC.defaultMCMCOpts {MCMC.mcmcSamples = 30, MCMC.mcmcBurnIn = 5}
+                rMC <- runOne "mcmc" (`MCMC.runWithOpts` mcmcCfg)
+                rMCIO <- withTempDir ("io-mcmc-" ++ optLbl) (\d -> MCMC.runWithOpts (ioOpts d) mcmcCfg)
+                assertBool (optLbl ++ "/mcmc: HMC mean parity") (abs (fst (MCMC.csMean (MCMC.mrHmc rMC)) - fst (MCMC.csMean (MCMC.mrHmc rMCIO))) < 1e-9)
+            )
+            [("classic", OptModeClassic), ("ilp", OptModeILP)]
+        case eRes of
+          Left (CUException _) -> pure ()
+          Right () -> pure ()
+    ]

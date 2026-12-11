@@ -52,6 +52,8 @@ module Janus.Backend.C.CUDA
     printJanusCUDA,
     withJanusCUDAFnWithBounds,
     withJanusCUDAWithBounds,
+    withJanusCUDACooperativeFnWithBounds,
+    withJanusCUDACooperativeWithBounds,
     withJanusCUDAFnWith,
     withJanusCUDAWith,
     withJanusCUDAFn,
@@ -240,6 +242,43 @@ withJanusCUDAWithBounds ::
   IO a
 withJanusCUDAWithBounds fs mBounds restrictPtrs dev ctx config f k =
   withJanusCUDAFnWithBounds fs mBounds restrictPtrs dev ctx config f (const k)
+
+withJanusCUDACooperativeFnWithBounds ::
+  forall r a.
+  (JanusCUDACSEEvaluate r) =>
+  CUDAFeatures ->
+  Maybe (Int, Int) ->
+  Bool ->
+  CUdevice ->
+  CUctx ->
+  CBuildConfig ->
+  r ->
+  (CUfunction -> (CUlaunchConfig -> JanusCUDACSEEval r) -> IO a) ->
+  IO a
+withJanusCUDACooperativeFnWithBounds reqFeatures mBounds restrictPtrs dev ctx config f k =
+  withRawJanusCUDACooperativeFnWithBounds
+    reqFeatures
+    mBounds
+    restrictPtrs
+    dev
+    ctx
+    config
+    (withCSEWithFeatures (mkCUDAFeatureMap reqFeatures) f)
+    k
+
+withJanusCUDACooperativeWithBounds ::
+  (JanusCUDACSEEvaluate r) =>
+  CUDAFeatures ->
+  Maybe (Int, Int) ->
+  Bool ->
+  CUdevice ->
+  CUctx ->
+  CBuildConfig ->
+  r ->
+  ((CUlaunchConfig -> JanusCUDACSEEval r) -> IO a) ->
+  IO a
+withJanusCUDACooperativeWithBounds fs mBounds restrictPtrs dev ctx config f k =
+  withJanusCUDACooperativeFnWithBounds fs mBounds restrictPtrs dev ctx config f (const k)
 
 withJanusCUDAFnWith ::
   forall r a.

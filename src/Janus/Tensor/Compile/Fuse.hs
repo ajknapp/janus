@@ -16,6 +16,7 @@ module Janus.Tensor.Compile.Fuse
   ( FuseConfig (..),
     defaultFuseConfig,
     fuseNode,
+    fuseMultiNodes,
     canonicalizeForILP,
     absorbIsoOperand,
     substIxVar,
@@ -37,7 +38,7 @@ import qualified Data.Set as Set
 import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (Typeable, eqT)
 import Janus.Tensor.Algebra (TensorScalar (..))
-import Janus.Tensor.Compile.CSE (cseRawNode, maxVarInIx, maxVarInRawExpr)
+import Janus.Tensor.Compile.CSE (CSEAnyNode (..), cseMultiRawNodes, cseRawNode, maxVarInIx, maxVarInRawExpr)
 import Janus.Tensor.Contract.Recognize (recognizeContractions)
 import Janus.Tensor.IR
   ( AccumProgram (..),
@@ -59,6 +60,7 @@ import Janus.Tensor.IR
     STStmt (..),
     ScalarBinOp (..),
     ScalarUnOp (..),
+    SomeRawNode (..),
     ixExprDigest,
     ixExprShape,
     mkAnnotateExpr,
@@ -72,6 +74,7 @@ import Janus.Tensor.IR
     mkGuardedAffine,
     mkImagPart,
     mkIndex,
+    mkIterate,
     mkKernelCall,
     mkKernelPrimOut,
     mkIf,
@@ -134,9 +137,12 @@ data FusedNodeBox where
 -- so total work is strictly @O(|V| + |E|)@). Used to prevent exponential
 -- duplication when β-inlining multi-use producers (e.g. CG iterations,
 -- Kogge-Stone stages, and shared reverse-mode AD activations).
-countNodeUses :: RawNode i a -> Map.Map Digest Int
-countNodeUses root =
-  snd (execState (visitChild root) (Set.empty, Map.empty))
+countNodeUses :: (TensorScalar a) => RawNode i a -> Map.Map Digest Int
+countNodeUses root = countMultiNodeUses [SomeRawNode root]
+
+countMultiNodeUses :: [SomeRawNode] -> Map.Map Digest Int
+countMultiNodeUses roots =
+  snd (execState (mapM_ (\(SomeRawNode r) -> visitChild r) roots) (Set.empty, Map.empty))
   where
     visitChild :: forall j b. RawNode j b -> State (Set.Set Digest, Map.Map Digest Int) ()
     visitChild node = do
@@ -159,6 +165,7 @@ countNodeUses root =
             NAssocScan _ _ _ xs -> visitChild xs
             NContract _ _ spec -> mapM_ (\(ContractOperand opN _) -> visitChild opN) (csOperands spec)
             NKernelPrim _ call _ -> goHNodes (kcArgs call)
+            NIterate _ _ ctxs _ _ initN _ -> goHNodes ctxs >> visitChild initN
             NAnnotate _ _ inner -> visitChild inner
 
     goHNodes :: HNodeArgs specs -> State (Set.Set Digest, Map.Map Digest Int) ()
@@ -226,16 +233,39 @@ countNodeUses root =
     goST (STReduce _ _ _ b _) = goE b
     goST (STContractUpdate _ _ sA sB sC _) = goSlice sA >> goSlice sB >> goSlice sC
 
+-- | Jointly fuse a multi-output 'RawNode' DAG sharing CSE, contraction
+-- recognition, use-counts, and β-fusion across all output roots.
+fuseMultiNodes :: FuseConfig -> [SomeRawNode] -> [SomeRawNode]
+fuseMultiNodes _ [] = []
+fuseMultiNodes cfg roots0 =
+  let rootsCSE = [SomeRawNode n | CSEAnyNode n <- cseMultiRawNodes [CSEAnyNode n | SomeRawNode n <- roots0]]
+      roots1 =
+        [ SomeRawNode (if fcRecognizeContractions cfg then recognizeContractions n else n)
+          | SomeRawNode n <- rootsCSE
+        ]
+      useCounts = countMultiNodeUses roots1
+      fused = evalState (mapM (\(SomeRawNode n) -> SomeRawNode <$> fuseWithCounts cfg useCounts n) roots1) (Map.empty, Map.empty)
+   in [SomeRawNode n | CSEAnyNode n <- cseMultiRawNodes [CSEAnyNode n | SomeRawNode n <- fused]]
+
 -- | Run contraction recognition, optic composition fusion, and β-reduction
 -- producer-consumer fusion on a 'RawNode' DAG (memoized by Merkle 'Digest' so
 -- shared DAGs such as Kogge-Stone networks and AD graphs fuse in linear time).
 fuseNode :: (TensorScalar a) => FuseConfig -> RawNode i a -> RawNode i a
 fuseNode cfg n0 =
-  cseRawNode (evalState (goNode n1) (Map.empty, Map.empty))
+  let n0CSE = cseRawNode n0
+      n1 = if fcRecognizeContractions cfg then recognizeContractions n0CSE else n0CSE
+      useCounts = countNodeUses n1
+   in cseRawNode (evalState (fuseWithCounts cfg useCounts n1) (Map.empty, Map.empty))
+
+fuseWithCounts ::
+  forall i a.
+  (TensorScalar a) =>
+  FuseConfig ->
+  Map.Map Digest Int ->
+  RawNode i a ->
+  State (Map.Map Digest FusedNodeBox, Map.Map Digest [STStmt]) (RawNode i a)
+fuseWithCounts cfg useCounts = goNode
   where
-    n0CSE = cseRawNode n0
-    n1 = if fcRecognizeContractions cfg then recognizeContractions n0CSE else n0CSE
-    useCounts = countNodeUses n1
 
     isSingleUse :: RawNode j b -> Bool
     isSingleUse n = Map.findWithDefault 2 (rawNodeDigest n) useCounts <= 1
@@ -292,6 +322,8 @@ fuseNode cfg n0 =
         pure (mkContract sr (spec {csOperands = ops'}))
       NKernelPrim _ call idx ->
         (\args' -> mkKernelPrimOut (mkKernelCall (kcSpec call) args') idx) <$> goHNodes (kcArgs call)
+      NIterate _ steps ctxs st diag initN stepBody ->
+        mkIterate steps <$> goHNodes ctxs <*> pure st <*> pure diag <*> goNode initN <*> pure (fuseNode cfg stepBody)
       NAnnotate _ attrs inner ->
         mkAnnotateNode attrs <$> goNode inner
 
@@ -479,6 +511,8 @@ canonicalizeForILP root = evalState (goNode root) (Map.empty, Map.empty, Map.emp
         ops' <- mapM (\(ContractOperand opN ls) -> absorbIsoOperand . (`ContractOperand` ls) <$> goNode opN) (csOperands spec)
         pure (mkContract sr (spec {csOperands = ops'}))
       NKernelPrim _ call idx -> (\args' -> mkKernelPrimOut (mkKernelCall (kcSpec call) args') idx) <$> goHNodes (kcArgs call)
+      NIterate _ steps ctxs st diag initN stepBody ->
+        mkIterate steps <$> goHNodes ctxs <*> pure st <*> pure diag <*> goNode initN <*> pure (canonicalizeForILP stepBody)
       NAnnotate _ attrs inner -> mkAnnotateNode attrs <$> goNode inner
 
     goHNodes :: HNodeArgs specs -> State CanonState (HNodeArgs specs)
@@ -884,6 +918,7 @@ exprUsesScalarVar targetV root = fst (runState (goE root) Set.empty)
             NAssocScan _ _ _ xs -> goNode xs
             NContract _ _ spec -> anyM (\(ContractOperand opN _) -> goNode opN) (csOperands spec)
             NKernelPrim _ call _ -> goHN (kcArgs call)
+            NIterate _ _ ctxs _ _ initN stepBody -> orM (goHN ctxs) (orM (goNode initN) (goNode stepBody))
             NAnnotate _ _ inner -> goNode inner
 
     goHN :: HNodeArgs specs -> State (Set.Set Digest) Bool
@@ -1162,6 +1197,8 @@ freeVarsNodeM node = do
         NAssocScan _ _ _ xs -> freeVarsNodeM xs
         NContract _ _ spec -> foldl mergeFV emptyFV <$> mapM (\(ContractOperand opN _) -> freeVarsNodeM opN) (csOperands spec)
         NKernelPrim _ call _ -> freeVarsHNodesM (kcArgs call)
+        NIterate _ _ ctxs _ _ initN stepBody ->
+          mergeFV <$> freeVarsHNodesM ctxs <*> (mergeFV <$> freeVarsNodeM initN <*> freeVarsNodeM stepBody)
         NAnnotate _ _ inner -> freeVarsNodeM inner
       modify' (\st -> st {ssNodeFVCache = Map.insert dig res (ssNodeFVCache st)})
       pure res
@@ -1434,6 +1471,13 @@ substIxVarM freeIx freeSc mTarget0 repl ixRen0 scRen0 = go mTarget0 ixRen0 scRen
         ops' <- mapM (\(ContractOperand opN ls) -> (`ContractOperand` ls) <$> goNode mTarget ixRen scRen opN) (csOperands spec)
         pure (mkContract sr (spec {csOperands = ops'}))
       NKernelPrim _ call idx -> (\args' -> mkKernelPrimOut (mkKernelCall (kcSpec call) args') idx) <$> goHNodes mTarget ixRen scRen (kcArgs call)
+      NIterate _ steps ctxs st diag initN stepBody ->
+        mkIterate steps
+          <$> goHNodes mTarget ixRen scRen ctxs
+          <*> pure st
+          <*> pure diag
+          <*> goNode mTarget ixRen scRen initN
+          <*> goNode mTarget ixRen scRen stepBody
       NAnnotate _ attrs inner -> mkAnnotateNode attrs <$> goNode mTarget ixRen scRen inner
 
     goHNodes :: Maybe Int -> IM.IntMap Int -> IM.IntMap Int -> HNodeArgs specs -> State SubstSt (HNodeArgs specs)

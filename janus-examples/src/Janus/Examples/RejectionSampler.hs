@@ -33,7 +33,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Plot (writeLineSVG, writeStringCSV)
 import Janus.Examples.Common.Tensor (maxE)
@@ -74,6 +74,7 @@ import Janus.Tensor
     (.==),
     (.>),
     (.>=),
+    (:&:) (..),
   )
 import System.FilePath ((</>))
 import Text.Printf (printf)
@@ -206,8 +207,19 @@ runRejectionSampler opts cfg = do
   let seed = fromMaybe 42 (optSeed opts)
       (n, p, nSamples) = (rcTrials cfg, rcProb cfg, rcSamples cfg)
       dEnv = bindDim "N" nSamples . bindDim "K" (n + 1) $ emptyDimEnv
-  histPmfVec <- runTensorWith opts bCfg dEnv rejectionSamplerHistAndPMF seed (fromIntegral n) p
-  metricsVec <- runTensorWith opts bCfg dEnv binomialMetrics (fromIntegral nSamples) (fromIntegral n) p histPmfVec
+  histPmfVec :&: metricsVec <-
+    runTensorMultiWith
+      opts
+      bCfg
+      dEnv
+      ( \s nSamplesF nF pVal ->
+          let hp = rejectionSamplerHistAndPMF s nF pVal
+           in hp :&: binomialMetrics nSamplesF nF pVal hp
+      )
+      seed
+      (fromIntegral nSamples)
+      (fromIntegral n)
+      p
   pure (histPmfVec, metricsVec)
 
 -- | Run the Binomial rejection sampler and write CSV + SVG artifacts.

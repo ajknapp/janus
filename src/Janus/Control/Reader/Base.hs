@@ -735,3 +735,4 @@ instance (Monad m, CmdTicToc m e) => CmdTicToc (ReaderT r m) (ReaderExp r e) whe
 instance (Monad m, CmdSync m) => CmdSync (ReaderT r m) where
   syncWarp = lift syncWarp
   syncBlock = lift syncBlock
+  syncGrid = lift syncGrid

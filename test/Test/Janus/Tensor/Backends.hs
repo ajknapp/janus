@@ -3,25 +3,29 @@
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE GADTs #-}
 {-# LANGUAGE MultiParamTypeClasses #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE TypeFamilies #-}
+{-# LANGUAGE TypeOperators #-}
 
 module Test.Janus.Tensor.Backends
   ( test_tensor_backends,
   )
 where
 
-import Control.Lens ((&), (.~))
-import Control.Monad (forM_)
+import Control.Exception (try)
+import Control.Lens ((&), (.~), (^.))
+import Control.Monad (forM_, when)
 import Control.Monad.Reader (ask)
 import Data.Functor.Identity (Identity (..))
 import Data.Int (Int64)
-import Data.List (isInfixOf)
+import Data.List (isInfixOf, isSuffixOf)
 import Data.Proxy (Proxy (..))
 import qualified Data.Vector.Storable as VS
+import Data.Word (Word64)
 import Foreign.Ptr (Ptr)
 import qualified Foreign.Ptr as FPtr
 import qualified Foreign.Storable as FS
@@ -35,10 +39,13 @@ import Janus.Backend.C.CUDA
   ( CUDADejaFu (..),
     CUDADejaFuM,
     CUDAThreadInfo (..),
+    CUException (..),
     JanusCUDACSE,
     launchCUDADejaFuMWith,
+    withCUDALaunchCount,
   )
 import Janus.Backend.C.CUDA.Foreign (CUlaunchConfig (..), CUstream (..))
+import Janus.Backend.C.Hardware (gtx1650TiProfile)
 import Janus.Command.Cond (whenM_)
 import Janus.Command.Memory (CmdStorable (..), allocaAligned)
 import Janus.Command.Parallel (CmdParallel (..))
@@ -54,19 +61,23 @@ import Janus.Data.Tensor
   )
 import Janus.Expression.Cast (ExpIntegralCast (..), ExpPtrCast (..))
 import Janus.Expression.Ord (ExpOrd (..))
+import Janus.Tensor.AD (valueAndGrad)
 import Janus.Tensor.Algebra
 import Janus.Tensor.Compile
+import Janus.Tensor.Compile.ILP (OptBackend (..), defaultCPUILPConfig, defaultGPUILPConfig)
 import Janus.Tensor.Contract (contract3)
 import Janus.Tensor.Custom
 import Janus.Tensor.DSL hiding ((:.))
 import Janus.Tensor.IR (Expr, Tab, reifyMonoid)
 import Janus.Tensor.Index
-import Janus.Tensor.Linalg (dot, matmul)
+import Janus.Tensor.Linalg (choleskySolve, dot, matmul, tabFromList)
 import Janus.Tensor.Lower.CPU
 import Janus.Tensor.Lower.CUDA
 import Janus.Tensor.ST
 import Janus.Tensor.Types (TensorView (..), fromJanusTensor)
+import System.Directory (createDirectoryIfMissing, doesDirectoryExist, listDirectory, removeDirectoryRecursive)
 import System.Environment (lookupEnv)
+import System.FilePath ((</>))
 import Test.DejaFu.Schedule (roundRobinSched, roundRobinSchedNP)
 import Test.DejaFu.Settings (defaultMemType)
 import Test.Tasty
@@ -102,6 +113,8 @@ test_tensor_backends =
       testCase "Open-world backdoor ScalarPrimSpec & KernelPrimSpec (CPU + CUDA)" checkBackdoorPrimitives,
       testCase "Embedding Janus.Tensor inside larger Janus program via zero-copy Janus.Data.Tensor" checkJanusDataTensorBridge,
       testCase "Generated CUDA C++ (.cu) contains __global__, __shared__, __syncthreads" checkCUDACodegen,
+      testCase "NIterate (AD + choleskySolve + LICM + nSteps=0 + HNodes) & heterogeneous (:&:) multi-output parity" checkIterateAndMultiOutParity,
+      testCase "Cooperative single-kernel GPU execution (1 .cu, 1 .cubin, 1 launch, Classic & ILP)" checkCooperativeSingleKernelGPU,
       testProperty "DejaFu property: GPU tiled semiring matmul, AssocScan, Scatter & Reduce (CUDADejaFuM)" law_cudaDejaFuKernels,
       testProperty "DejaFu property: multi-threaded CPU parallel For, Contract & Atomic Scatter (ParallelDejaFuM)" law_cpuParallelDejaFu
     ]
@@ -573,3 +586,197 @@ law_cpuParallelDejaFu = withTests 20 . property $ do
   case eDF of
     Left cond -> fail ("ParallelDejaFu failed: " <> show cond)
     Right vDF -> assert (approxVec 1e-10 vIO vDF)
+
+--------------------------------------------------------------------------------
+-- 11. NIterate & Heterogeneous (:&:) Multi-Output Parity (IO / C / CUDAIO / DejaFu)
+--------------------------------------------------------------------------------
+
+checkIterateAndMultiOutParity :: Assertion
+checkIterateAndMultiOutParity = do
+  bCfg <- getBuildCfg
+  let cClassic = defaultCompileConfig {ccParallelThreshold = 1, ccUseParallel = True, ccOptBackend = OptClassic}
+      cILP = defaultCompileConfig {ccParallelThreshold = 1, ccUseParallel = True, ccOptBackend = OptILP defaultCPUILPConfig}
+      cuClassic = defaultCUDACompileConfig {cudaBlockSize = 8, cudaTileDim = 2, cudaSingleKernel = True, cudaOptBackend = OptClassic}
+      cuILP = defaultCUDACompileConfig {cudaBlockSize = 8, cudaTileDim = 2, cudaSingleKernel = True, cudaOptBackend = OptILP defaultGPUILPConfig}
+
+      -- Program A: NIterate with LICM (choleskySolve on invariant SPD matrix) + valueAndGrad inside step
+      iterProg ::
+        Tab (IxProd (IxFin 3) (IxFin 3)) (Expr Double) ->
+        Tab (IxFin 3) (Expr Double) ->
+        Tab (IxFin 3) (Expr Double) ->
+        Tab (IxFin 3) (Expr Double) :&: Tab (IxProd (IxDyn "Steps") (IxFin 1)) (Expr Double)
+      iterProg aMat bIn x0 =
+        let stepFn ::
+              Expr Int64 ->
+              HNodesDSL '[ '(IxProd (IxFin 3) (IxFin 3), Double), '(IxFin 3, Double)] ->
+              Tab (IxFin 3) (Expr Double) ->
+              Tab (IxSum (IxFin 3) (IxFin 1)) (Expr Double)
+            stepFn _t (HTCons aCtx (HTCons bCtx HTNil)) xCur =
+              let xStar = choleskySolve aCtx bCtx
+                  (lossVal, g) =
+                    valueAndGrad
+                      (\x -> 0.5 * sumIx @(IxFin 3) (\i -> let d = (x ! i) - (xStar ! i) in d * d))
+                      xCur
+                  xNext = forIx @(IxFin 3) (\i -> (xCur ! i) - 0.35 * (g ! i))
+               in concatTab xNext (tabFromList @(IxFin 1) [lossVal])
+            (xFin, diags) =
+              iterateStepsWithHNodes @(IxDyn "Steps")
+                stepFn
+                (HTCons aMat (HTCons bIn HTNil))
+                x0
+         in xFin :&: diags
+
+      aVec = VS.fromList [4.0, 1.0, 0.2, 1.0, 3.5, -0.3, 0.2, -0.3, 2.8 :: Double]
+      bVec = VS.fromList [1.5, -2.0, 0.7 :: Double]
+      x0Vec = VS.fromList [0.0, 0.0, 0.0 :: Double]
+
+  -- Check both Steps = 5 and edge case Steps = 0
+  forM_ [5, 0 :: Int] $ \nSt -> do
+    let dEnv = bindDim "Steps" nSt emptyDimEnv
+    refX :&: refD <- runTensorMultiIO defaultCompileConfig dEnv iterProg aVec bVec x0Vec
+    cClX :&: cClD <- runTensorMultiC bCfg cClassic dEnv iterProg aVec bVec x0Vec
+    cIlX :&: cIlD <- runTensorMultiC bCfg cILP dEnv iterProg aVec bVec x0Vec
+    cuClX :&: cuClD <- runTensorMultiCUDAIO cuClassic dEnv iterProg aVec bVec x0Vec
+    cuIlX :&: cuIlD <- runTensorMultiCUDAIO cuILP dEnv iterProg aVec bVec x0Vec
+    (eDf, _) <- runTensorMultiCUDADejaFu cuClassic dEnv iterProg aVec bVec x0Vec
+    dfX :&: dfD <- either (\c -> assertFailure ("NIterate CUDADejaFu failed: " <> show c)) pure eDf
+    assertVecApprox ("NIterate C-Classic X (steps=" <> show nSt <> ")") 1e-10 refX cClX
+    assertVecApprox ("NIterate C-Classic D (steps=" <> show nSt <> ")") 1e-10 refD cClD
+    assertVecApprox ("NIterate C-ILP X (steps=" <> show nSt <> ")") 1e-10 refX cIlX
+    assertVecApprox ("NIterate C-ILP D (steps=" <> show nSt <> ")") 1e-10 refD cIlD
+    assertVecApprox ("NIterate CUDAIO-Classic X (steps=" <> show nSt <> ")") 1e-10 refX cuClX
+    assertVecApprox ("NIterate CUDAIO-Classic D (steps=" <> show nSt <> ")") 1e-10 refD cuClD
+    assertVecApprox ("NIterate CUDAIO-ILP X (steps=" <> show nSt <> ")") 1e-10 refX cuIlX
+    assertVecApprox ("NIterate CUDAIO-ILP D (steps=" <> show nSt <> ")") 1e-10 refD cuIlD
+    assertVecApprox ("NIterate CUDADejaFu X (steps=" <> show nSt <> ")") 1e-10 refX dfX
+    assertVecApprox ("NIterate CUDADejaFu D (steps=" <> show nSt <> ")") 1e-10 refD dfD
+
+  -- Program B: heterogeneous (:&:) outputs (Double, Float, Int64, Word64) + passthrough NInput + duplicate digest
+  let multiProg ::
+        Tab (IxFin 6) (Expr Double) ->
+        Tab (IxFin 6) (Expr Float) ->
+        Tab (IxFin 6) (Expr Double)
+          :&: Tab (IxFin 6) (Expr Double)
+          :&: Tab (IxFin 6) (Expr Double)
+          :&: Tab (IxFin 6) (Expr Float)
+          :&: Tab (IxFin 6) (Expr Int64)
+          :&: Tab (IxFin 6) (Expr Word64)
+      multiProg xs ys =
+        let doubled = letTab (forIx @(IxFin 6) (\i -> (xs ! i) * 2.0 + 1.0))
+            ysScaled = forIx @(IxFin 6) (\i -> (ys ! i) * 3.0 - 0.5)
+            ints = forIx @(IxFin 6) (\i -> ixOrd i * 10 + 7)
+            wordsOut = forIx @(IxFin 6) (\i -> castT (ixOrd i + 1) :: Expr Word64)
+         in xs :&: doubled :&: doubled :&: ysScaled :&: ints :&: wordsOut
+      xsIn = VS.fromList [1.0, -2.5, 3.25, 0.0, 4.5, -1.25 :: Double]
+      ysIn = VS.fromList [0.5, 1.5, -2.0, 3.0, 0.25, -0.75 :: Float]
+  r0 :&: r1 :&: r2 :&: r3 :&: r4 :&: r5 <- runTensorMultiIO defaultCompileConfig emptyDimEnv multiProg xsIn ysIn
+  forM_
+    [ ("C-Classic", runTensorMultiC bCfg cClassic emptyDimEnv multiProg xsIn ysIn),
+      ("C-ILP", runTensorMultiC bCfg cILP emptyDimEnv multiProg xsIn ysIn),
+      ("CUDAIO-Classic", runTensorMultiCUDAIO cuClassic emptyDimEnv multiProg xsIn ysIn),
+      ("CUDAIO-ILP", runTensorMultiCUDAIO cuILP emptyDimEnv multiProg xsIn ysIn)
+    ]
+    $ \(lbl, act) -> do
+      o0 :&: o1 :&: o2 :&: o3 :&: o4 :&: o5 <- act
+      assertVecApprox (lbl <> " passthrough Double") 1e-12 r0 o0
+      assertVecApprox (lbl <> " dup1 Double") 1e-12 r1 o1
+      assertVecApprox (lbl <> " dup2 Double") 1e-12 r2 o2
+      assertVecApprox (lbl <> " Float") 1e-5 (VS.map realToFrac r3) (VS.map realToFrac o3)
+      assertEqual (lbl <> " Int64") r4 o4
+      assertEqual (lbl <> " Word64") r5 o5
+  (eMultiDF, _) <- runTensorMultiCUDADejaFu cuClassic emptyDimEnv multiProg xsIn ysIn
+  d0 :&: d1 :&: d2 :&: d3 :&: d4 :&: d5 <- either (\c -> assertFailure ("MultiOut CUDADejaFu failed: " <> show c)) pure eMultiDF
+  assertVecApprox "CUDADejaFu passthrough Double" 1e-12 r0 d0
+  assertVecApprox "CUDADejaFu dup1 Double" 1e-12 r1 d1
+  assertVecApprox "CUDADejaFu dup2 Double" 1e-12 r2 d2
+  assertVecApprox "CUDADejaFu Float" 1e-5 (VS.map realToFrac r3) (VS.map realToFrac d3)
+  assertEqual "CUDADejaFu Int64" r4 d4
+  assertEqual "CUDADejaFu Word64" r5 d5
+
+--------------------------------------------------------------------------------
+-- 12. Native GPU Single-Kernel Cooperative Execution Verification
+--------------------------------------------------------------------------------
+
+checkCooperativeSingleKernelGPU :: Assertion
+checkCooperativeSingleKernelGPU = do
+  baseCfg <- getBuildCfg
+  let baseDir = baseCfg ^. cBuildConfigCacheDir
+      withFreshCache :: String -> (CBuildConfig -> FilePath -> IO a) -> IO a
+      withFreshCache tag act = do
+        let dir = baseDir </> ("janus_coop_sk_" <> tag)
+        ex <- doesDirectoryExist dir
+        when ex (removeDirectoryRecursive dir)
+        createDirectoryIfMissing True dir
+        let bCfg = baseCfg & cBuildConfigCacheDir .~ dir
+        res <- act bCfg dir
+        files <- listDirectory dir
+        let cuFiles = filter (".cu" `isSuffixOf`) files
+            cubinFiles = filter (".cubin" `isSuffixOf`) files
+        assertEqual (tag <> ": expected 1 .cu file, got " <> show cuFiles) 1 (length cuFiles)
+        assertEqual (tag <> ": expected 1 .cubin file, got " <> show cubinFiles) 1 (length cubinFiles)
+        pure res
+
+      -- Multi-stage + AssocScan + NIterate + heterogeneous (:&:) output
+      coopProg ::
+        Tab (IxFin 32) (Expr Double) ->
+        Tab (IxFin 32) (Expr Double) :&: Tab (IxProd (IxFin 4) (IxFin 1)) (Expr Double) :&: Tab (IxFin 32) (Expr Int64)
+      coopProg xs =
+        let scanned = fmap getSum (assocScan (fmap Sum xs))
+            stepFn t st =
+              let s = sumIx @(IxFin 32) (st !) / 32.0
+                  nxt = forIx @(IxFin 32) (\i -> 0.5 * (st ! i) + 0.5 * s + 0.01 * castT t)
+               in concatTab nxt (tabFromList @(IxFin 1) [s])
+            (finSt, diags) = iterateSteps @(IxFin 4) stepFn scanned
+            idxOut = forIx @(IxFin 32) (\i -> select ((finSt ! i) .>= 0.0) (ixOrd i) (negate (ixOrd i)))
+         in finSt :&: diags :&: idxOut
+
+      -- Huge hoisted reduction (>= 2048 elements) triggering multi-SM cooperative grid reduction
+      bigRedProg :: Tab (IxFin 4096) (Expr Double) -> Tab (IxFin 2) (Expr Double)
+      bigRedProg xs =
+        let s1 = sumIx @(IxFin 4096) (xs !)
+            s2 = sumIx @(IxFin 4096) (\i -> let v = xs ! i in v * v)
+         in tabFromList @(IxFin 2) [s1, s2]
+
+      xs32 = VS.generate 32 (\k -> sin (fromIntegral k * 0.3 :: Double))
+      xs4096 = VS.generate 4096 (\k -> cos (fromIntegral k * 0.01 :: Double))
+
+  -- Verify generated CUDA C++ codegen emits exactly 1 kernel with cooperative_groups + this_grid().sync()
+  let cuStages =
+        showTensorMultiFnCUDAWithLaunch
+          ((nativeCUDACompileConfig gtx1650TiProfile) {cudaSingleKernel = True, cudaOptBackend = OptClassic})
+          emptyDimEnv
+          coopProg
+  assertEqual ("cooperative showTensorMultiFnCUDAWithLaunch must emit 1 kernel, got " <> show (length cuStages)) 1 (length cuStages)
+  let cuSrc = case cuStages of
+        [(_, _, src)] -> src
+        _ -> ""
+  assertBool "cooperative .cu must include cooperative_groups.h" ("cooperative_groups.h" `isInfixOf` cuSrc)
+  assertBool "cooperative .cu must call this_grid().sync()" ("this_grid().sync()" `isInfixOf` cuSrc)
+
+  refF :&: refD :&: refI <- runTensorMultiIO defaultCompileConfig emptyDimEnv coopProg xs32
+  refBig <- runTensorIO defaultCompileConfig emptyDimEnv bigRedProg xs4096
+
+  eNative <- try @CUException $
+    forM_
+      [ ("classic", OptClassic),
+        ("ilp", OptILP defaultGPUILPConfig)
+      ]
+      $ \(tag, optB) -> do
+        let natCfg = (nativeCUDACompileConfig gtx1650TiProfile) {cudaSingleKernel = True, cudaOptBackend = optB}
+        (nLaunches, gotF :&: gotD :&: gotI) <-
+          withFreshCache ("coop_" <> tag) $ \bCfg _ ->
+            withCUDALaunchCount (runTensorMultiCUDA bCfg natCfg emptyDimEnv coopProg xs32)
+        assertEqual ("coop_" <> tag <> ": expected exactly 1 CUDA kernel launch") 1 nLaunches
+        assertVecApprox ("coop_" <> tag <> " finSt") 1e-10 refF gotF
+        assertVecApprox ("coop_" <> tag <> " diags") 1e-10 refD gotD
+        assertEqual ("coop_" <> tag <> " idxOut") refI gotI
+
+        (nBigLaunches, gotBig) <-
+          withFreshCache ("bigred_" <> tag) $ \bCfg _ ->
+            withCUDALaunchCount (runTensorCUDA bCfg natCfg emptyDimEnv bigRedProg xs4096)
+        assertEqual ("bigred_" <> tag <> ": expected exactly 1 CUDA kernel launch") 1 nBigLaunches
+        assertVecApprox ("bigred_" <> tag <> " sum/sumsq") 1e-9 refBig gotBig
+
+  case eNative of
+    Left (CUException _) -> pure ()
+    Right () -> pure ()

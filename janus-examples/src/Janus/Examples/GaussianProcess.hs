@@ -44,7 +44,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Plot
   ( PlotConfig (..),
@@ -52,9 +52,10 @@ import Janus.Examples.Common.Plot
     writeCSV,
     writeLineSVGWith,
   )
-import Janus.Examples.Common.Tensor (maxE, runIterateWithCtx)
+import Janus.Examples.Common.Tensor (maxE)
 import Janus.Tensor
   ( Expr,
+    IxDyn,
     IxExpr (IxConst, IxOrd, IxPair),
     IxFin,
     IxProd,
@@ -66,11 +67,13 @@ import Janus.Tensor
     TriTrans (ConjTrans, NoTrans),
     TriUplo (LowerTri),
     VectorTab,
+    bindDim,
     castT,
     cholesky,
     concatTab,
     emptyDimEnv,
     forIx,
+    iterateStepsWithCtx,
     ixOrd,
     lit,
     logdetAndInvQuadForm,
@@ -85,6 +88,7 @@ import Janus.Tensor
     (.<),
     (.==),
     (.>),
+    (:&:) (..),
   )
 import Janus.Tensor.AD (valueAndGrad)
 import System.FilePath ((</>))
@@ -282,59 +286,48 @@ runGaussianProcess opts cfg = do
       -- Deliberately poor initial log-hyperparameters so optimization does real work
       theta0 = VS.fromList [log 2.5, log 0.4, log 0.5 :: Double]
       st0 = theta0 VS.++ VS.replicate 6 0.0
+      eps = 1.0e-6
+      dEnv = bindDim "Steps" (gpSteps cfg) emptyDimEnv
 
-  -- Verify AD gradient through logdetAndInvQuadForm in a single valueAndGrad launch + FD
-  vg0 <-
-    runTensorWith
+  -- Execute initial AD + central FD verification, Adam hyperparameter
+  -- optimization, final valueAndGrad, and test-grid posterior prediction in ONE call.
+  initLossVec :&: adGrad0 :&: fdGrad :&: finalTheta :&: diags :&: finalLossVec :&: finalGradVec :&: predFlat <-
+    runTensorMultiWith
       opts
       bCfg
-      emptyDimEnv
-      (\x y th -> let (l, g) = valueAndGrad (gpNegMLL x y) th in concatTab (forIx @IxUnit (const l)) g)
+      dEnv
+      ( \x y xTest th0 ctxT stInit ->
+          let (l0, g0) = valueAndGrad (gpNegMLL x y) th0
+              fdAt k =
+                let kE = lit (fromIntegral k :: Int64)
+                    tp = forIx @ParamIx (\i -> (th0 ! i) + select (ixOrd i .== kE) (lit eps) 0.0)
+                    tm = forIx @ParamIx (\i -> (th0 ! i) - select (ixOrd i .== kE) (lit eps) 0.0)
+                 in (gpNegMLL x y tp - gpNegMLL x y tm) / lit (2.0 * eps)
+              fdG = tabFromList @ParamIx [fdAt (0 :: Int), fdAt (1 :: Int), fdAt (2 :: Int)]
+              (finSt, ds) = iterateStepsWithCtx @(IxDyn "Steps") (gpAdamStep (lit (gpLearningRate cfg))) ctxT stInit
+              finTh = forIx @ParamIx (\j -> finSt ! IxPair (IxConst 0) j)
+              (lFin, gFin) = valueAndGrad (gpNegMLL x y) finTh
+              pFlat = gpPredictKernel x y xTest finTh
+           in forIx @IxUnit (const l0)
+                :&: g0
+                :&: fdG
+                :&: finTh
+                :&: ds
+                :&: forIx @IxUnit (const lFin)
+                :&: gFin
+                :&: pFlat
+      )
       xTr
       yTr
+      xTe
       theta0
-  let initLoss = vg0 VS.! 0
-      adGrad0 = VS.slice 1 3 vg0
-      evalMLL th = do
-        v <- runTensorWith opts bCfg emptyDimEnv (\x y t -> forIx @IxUnit (\_ -> gpNegMLL x y t)) xTr yTr th
-        pure (v VS.! 0)
-      eps = 1.0e-6
-  fdList <-
-    mapM
-      ( \k -> do
-          let tp = theta0 VS.// [(k, theta0 VS.! k + eps)]
-              tm = theta0 VS.// [(k, theta0 VS.! k - eps)]
-          fp <- evalMLL tp
-          fm <- evalMLL tm
-          pure ((fp - fm) / (2.0 * eps))
-      )
-      [0 .. 2]
-  let fdGrad = VS.fromList fdList
-      adGradErr = VS.maximum (VS.zipWith (\a b -> abs (a - b) / max 1.0 (abs b)) adGrad0 fdGrad)
-
-  -- Run compiled Adam hyperparameter optimization (1 valueAndGrad per step)
-  (finalSt, diags) <-
-    runIterateWithCtx @GPCtx @GPState @GPDiag
-      opts
-      bCfg
-      emptyDimEnv
-      (gpSteps cfg)
-      (gpAdamStep (lit (gpLearningRate cfg)))
       ctxVec
       st0
 
-  let finalTheta = VS.slice 0 3 finalSt
-  vgFin <-
-    runTensorWith
-      opts
-      bCfg
-      emptyDimEnv
-      (\x y th -> let (l, g) = valueAndGrad (gpNegMLL x y) th in concatTab (forIx @IxUnit (const l)) g)
-      xTr
-      yTr
-      finalTheta
-  let finalLoss = vgFin VS.! 0
-      finalGNorm = sqrt (VS.sum (VS.map (\g -> g * g) (VS.slice 1 3 vgFin)))
+  let initLoss = initLossVec VS.! 0
+      adGradErr = VS.maximum (VS.zipWith (\a b -> abs (a - b) / max 1.0 (abs b)) adGrad0 fdGrad)
+      finalLoss = finalLossVec VS.! 0
+      finalGNorm = sqrt (VS.sum (VS.map (\g -> g * g) finalGradVec))
       stepRecs =
         [ let base = s * 5
            in GPStepRecord
@@ -358,10 +351,7 @@ runGaussianProcess opts cfg = do
           }
       trace = stepRecs ++ [finRec]
       lastRec = finRec
-
-  -- Posterior predictions on test grid
-  predFlat <- runTensorWith opts bCfg emptyDimEnv gpPredictKernel xTr yTr xTe finalTheta
-  let predMean = VS.slice 0 64 predFlat
+      predMean = VS.slice 0 64 predFlat
       predVar = VS.slice 64 64 predFlat
       predStd = VS.map sqrt predVar
       sqErrs = VS.zipWith (\a b -> (a - b) * (a - b)) predMean yTrue

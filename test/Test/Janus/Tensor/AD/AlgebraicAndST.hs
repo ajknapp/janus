@@ -340,6 +340,7 @@ hasContractNode = \case
   NRunST _ _ (STProgram stms _) -> any hasContractST stms
   NRunSTOut _ call _ -> any hasContractST (smcStmts call)
   NKernelPrim _ _ _ -> False
+  NIterate _ _ _ _ _ initN stepBody -> hasContractNode initN || hasContractNode stepBody
   NInput {} -> False
   where
     hasContractExpr :: RawExpr b -> Bool

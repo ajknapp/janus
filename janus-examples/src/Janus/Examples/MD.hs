@@ -47,7 +47,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Plot
   ( PlotConfig (..),
@@ -56,7 +56,7 @@ import Janus.Examples.Common.Plot
     writeLineSVGWith,
     writeScatterSVGWith,
   )
-import Janus.Examples.Common.Tensor (maxE, runIterateWithCtx)
+import Janus.Examples.Common.Tensor (maxE)
 import Janus.Tensor
 import Janus.Tensor.AD (grad, jvp)
 import Numeric (showEFloat, showFFloat)
@@ -340,22 +340,12 @@ runMD opts cfg = do
       nCoord = 2 * n
       nSteps = mdSteps cfg
       colsI = fromIntegral (ceiling (sqrt (fromIntegral n :: Double)) :: Int) :: Int64
-      dEnv = bindDim "N" n emptyDimEnv
+      dEnv = bindDim "Steps" nSteps . bindDim "N" n $ emptyDimEnv
       boxL = mdBoxLength cfg
       rc = mdCutoff cfg
       eps = mdEpsilon cfg
       sigma = mdSigma cfg
       dt = mdDt cfg
-
-  r0 <- runTensorWith opts bCfg dEnv initPositionsTensor seed boxL colsI
-  v0 <- runTensorWith opts bCfg dEnv initVelocitiesTensor seed (mdInitTemp cfg) (1.0 / fromIntegral n)
-  initF <- runTensorWith opts bCfg dEnv initForceTensor boxL rc eps sigma r0
-
-  let a0 = VS.slice 0 nCoord initF
-      u0 = initF VS.! nCoord
-      ke0 = 0.5 * VS.sum (VS.map (\v -> v * v) v0)
-      px0 = sum [v0 VS.! (2 * i) | i <- [0 .. n - 1]]
-      py0 = sum [v0 VS.! (2 * i + 1) | i <- [0 .. n - 1]]
       stepFn _t ctx st =
         let plane k = forIx @Pos2D (\ix -> st ! IxPair (IxConst k) ix)
          in verletStepTensor
@@ -369,9 +359,39 @@ runMD opts cfg = do
               (plane 2)
       ctxVec = VS.fromList [boxL, rc, eps, sigma, dt]
 
-  (finalSt, stepDiags) <- runIterateWithCtx @(IxFin 5) @MDState @(IxFin 4) opts bCfg dEnv nSteps stepFn ctxVec (VS.concat [r0, v0, a0])
+  initDiags :&: finalSt :&: stepDiags <-
+    runTensorMultiWith
+      opts
+      bCfg
+      dEnv
+      ( \s bL cI temp invN (ctx :: Tab (IxFin 5) (Expr Double)) ->
+          let r0 = initPositionsTensor s bL cI
+              v0 = initVelocitiesTensor s temp invN
+              initF = initForceTensor (ctx ! IxConst 0) (ctx ! IxConst 1) (ctx ! IxConst 2) (ctx ! IxConst 3) r0
+              a0 = forIx @Pos2D (\ix -> initF ! IxInL ix)
+              u0 = initF ! IxInR IxUnit
+              st0 =
+                forIx @MDState $ \(IxPair ch p) ->
+                  tabFromList @(IxFin 3) [r0 ! p, v0 ! p, a0 ! p] ! ch
+              ke0 = 0.5 * quadrance v0
+              px0 = sumIx @(IxDyn "N") (\i -> v0 ! IxPair i (IxConst 0))
+              py0 = sumIx @(IxDyn "N") (\i -> v0 ! IxPair i (IxConst 1))
+              initD = tabFromList @(IxFin 4) [u0, ke0, px0, py0]
+              (finSt, sDiags) = iterateStepsWithCtx @(IxDyn "Steps") stepFn ctx st0
+           in initD :&: finSt :&: sDiags
+      )
+      seed
+      boxL
+      colsI
+      (mdInitTemp cfg)
+      (1.0 / fromIntegral n)
+      ctxVec
 
-  let posVec = VS.slice 0 nCoord finalSt
+  let u0 = initDiags VS.! 0
+      ke0 = initDiags VS.! 1
+      px0 = initDiags VS.! 2
+      py0 = initDiags VS.! 3
+      posVec = VS.slice 0 nCoord finalSt
       velVec = VS.slice nCoord nCoord finalSt
       rec0 = MDRecord 0 0.0 ke0 u0 (ke0 + u0) (sqrt (px0 * px0 + py0 * py0))
       stepRecs =

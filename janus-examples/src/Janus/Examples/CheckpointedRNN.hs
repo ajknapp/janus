@@ -50,7 +50,7 @@ import Janus.Examples.Common.CLI
     ensureOutputDir,
     mkCBuildConfig,
     mkCompileConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Plot
   ( PlotConfig (..),
@@ -58,9 +58,9 @@ import Janus.Examples.Common.Plot
     writeCSV,
     writeLineSVGWith,
   )
-import Janus.Examples.Common.Tensor (runIterateWithCtx)
 import Janus.Tensor
   ( Expr,
+    IxDyn,
     IxExpr (IxConst, IxOrd, IxPair),
     IxFin,
     IxProd,
@@ -68,10 +68,12 @@ import Janus.Tensor
     IxUnit,
     Tab,
     VectorTab,
+    bindDim,
     castT,
     concatTab,
     emptyDimEnv,
     forIx,
+    iterateStepsWithCtx,
     lit,
     norm,
     runTensorC,
@@ -82,6 +84,7 @@ import Janus.Tensor
     tabFromList,
     (!),
     (.==),
+    (:&:) (..),
   )
 import Janus.Tensor.AD
   ( checkpointScanIx,
@@ -249,42 +252,44 @@ runCheckpointedRNN opts cfg = do
       (uVec, yVec) = generateSequence
       ctxVec = uVec VS.++ yVec
       p0 = VS.fromList [0.2, 0.25, 0.15, 0.4, 0.3, 0.4, 0.1, -0.2 :: Double]
+      dEnv = bindDim "Steps" (crnnSteps cfg) emptyDimEnv
 
-  -- 1. Cross-check 4 gradient modes at p0: Plain vs checkpointScanIx vs remat1 vs Checkmate MILP memory budget
-  gPlain <- runTensorWith opts bCfg emptyDimEnv (\u y p -> grad (rnnLossPlain u y) p) uVec yVec p0
-  gScanCkpt <- runTensorWith opts bCfg emptyDimEnv (\u y p -> grad (rnnLossCheckpointed stride u y) p) uVec yVec p0
-  gRemat <- runTensorWith opts bCfg emptyDimEnv (\u y p -> grad (rnnLossRemat stride u y) p) uVec yVec p0
+  -- Execute all gradient mode cross-checks, Adam training, and final rollout in
+  -- ONE fused multi-output call (single GPU kernel on BackendCUDA).
+  gPlain :&: gScanCkpt :&: gRemat :&: diags :&: finalMSEVec :&: predSeq <-
+    runTensorMultiWith
+      opts
+      bCfg
+      dEnv
+      ( \u y p ctxT ->
+          let gp = grad (rnnLossPlain u y) p
+              gs = grad (rnnLossCheckpointed stride u y) p
+              gr = grad (rnnLossRemat stride u y) p
+              st0 = forIx @RNNState (\(IxPair (IxOrd k) j) -> select (k .== 0) (p ! j) 0.0)
+              (finSt, ds) = iterateStepsWithCtx @(IxDyn "Steps") (rnnAdamStep stride (lit (crnnLearningRate cfg))) ctxT st0
+              finP = forIx @ParamIx (\j -> finSt ! IxPair (IxConst 0) j)
+              fMSE = forIx @IxUnit (\_ -> rnnLossCheckpointed stride u y finP)
+              pSeq = rnnForwardCheckpointed stride u finP
+           in gp :&: gs :&: gr :&: ds :&: fMSE :&: pSeq
+      )
+      uVec
+      yVec
+      p0
+      ctxVec
+
   let cmCfg = withMemoryBudget 4096 (mkCompileConfig opts)
   gCheckmate <- case optBackend opts of
     BackendC -> runTensorC bCfg cmCfg emptyDimEnv (\u y p -> grad (rnnLossPlain u y) p) uVec yVec p0
     BackendIO -> runTensorIO cmCfg emptyDimEnv (\u y p -> grad (rnnLossPlain u y) p) uVec yVec p0
-    BackendCUDA -> runTensorWith opts bCfg emptyDimEnv (\u y p -> grad (rnnLossCheckpointed stride u y) p) uVec yVec p0
-    BackendCUDAIO -> runTensorWith opts bCfg emptyDimEnv (\u y p -> grad (rnnLossCheckpointed stride u y) p) uVec yVec p0
+    BackendCUDA -> pure gScanCkpt
+    BackendCUDAIO -> pure gScanCkpt
 
   let maxDiff a b = VS.maximum (VS.zipWith (\p q -> abs (p - q)) a b)
       errScanCkpt = maxDiff gPlain gScanCkpt
       errRemat = maxDiff gPlain gRemat
       errCheckmate = maxDiff gPlain gCheckmate
-
-  -- 2. Train with compiled Adam using O(sqrt T) checkpointed BPTT
-  let st0 = p0 VS.++ VS.replicate 16 0.0
-  (finalSt, diags) <-
-    runIterateWithCtx @RNNCtx @RNNState @RNNDiag
-      opts
-      bCfg
-      emptyDimEnv
-      (crnnSteps cfg)
-      (rnnAdamStep stride (lit (crnnLearningRate cfg)))
-      ctxVec
-      st0
-
-  let finalP = VS.slice 0 8 finalSt
-  finalMSE <-
-    fmap (VS.! 0) $
-      runTensorWith opts bCfg emptyDimEnv (\u y p -> forIx @IxUnit (\_ -> rnnLossCheckpointed stride u y p)) uVec yVec finalP
-  predSeq <- runTensorWith opts bCfg emptyDimEnv (\u p -> rnnForwardCheckpointed stride u p) uVec finalP
-
-  let trace =
+      finalMSE = finalMSEVec VS.! 0
+      trace =
         [(s, diags VS.! (2 * s), diags VS.! (2 * s + 1)) | s <- [0 .. crnnSteps cfg - 1]]
           ++ [(crnnSteps cfg, finalMSE, 0.0)]
       initMSE = case trace of

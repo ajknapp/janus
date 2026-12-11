@@ -50,7 +50,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Plot (PlotConfig (..), defaultPlotConfig, writeLineSVGWith, writeStringCSV)
 import Janus.Tensor
@@ -58,19 +58,15 @@ import Janus.Tensor
     Expr,
     IxExpr (IxConst, IxOrd, IxPair),
     IxFin,
-    IxProd,
-    IxSum,
     IxTerm,
     IxUnit,
     LogSR,
     MatrixTab,
     StandardSR,
-    Tab,
     Tensor3Tab,
     TensorSemiring,
     TropicalMaxSR,
     VectorTab,
-    concatTab,
     contractScalarWith,
     contractWith,
     emptyDimEnv,
@@ -81,6 +77,7 @@ import Janus.Tensor
     (!),
     (.*),
     (.==),
+    (:&:) (..),
   )
 import Janus.Tensor.AD (grad, valueAndGrad)
 import System.FilePath ((</>))
@@ -329,41 +326,40 @@ runFactorGraph opts cfg = do
       p23Vec = fgpPsi23 fgp
       thVec = fgpTheta012 fgp
 
-  -- 1 & 2) Fused LogSR log Z + reverse-mode AD marginals in ONE valueAndGrad launch,
-  --        plus open-axis unnormalized log-marginals
-  vgOut <-
-    runTensorWith
+  -- Execute LogSR (log Z + AD marginals + open-axis marginals), TropicalMaxSR
+  -- (MAP score + max-marginals), and StandardSR (Z) in ONE multi-output call.
+  logZVec :&: margsAD :&: unnormLogMargs :&: mapScoreVec :&: maxMargs :&: zStdVec <-
+    runTensorMultiWith
       opts
       bCfg
       emptyDimEnv
       ( \u p01 p12 p23 th ->
           let (lz, g) = valueAndGrad (\u' -> contractFactorGraph @LogSR u' p01 p12 p23 th) u
-           in concatTab (forIx @IxUnit (const lz)) g :: Tab (IxSum IxUnit (IxProd (IxFin NNodes) (IxFin NStates))) (Expr Double)
+              ms = contractFactorGraph @TropicalMaxSR u p01 p12 p23 th
+              zs =
+                contractFactorGraph @StandardSR
+                  (fmap exp u)
+                  (fmap exp p01)
+                  (fmap exp p12)
+                  (fmap exp p23)
+                  (fmap exp th)
+           in forIx @IxUnit (const lz)
+                :&: g
+                :&: contractNodeMarginals @LogSR u p01 p12 p23 th
+                :&: forIx @IxUnit (const ms)
+                :&: contractNodeMarginals @TropicalMaxSR u p01 p12 p23 th
+                :&: forIx @IxUnit (const zs)
       )
       uVec
       p01Vec
       p12Vec
       p23Vec
       thVec
-  let logZ = vgOut VS.! 0
-      margsAD = VS.slice 1 24 vgOut
-  unnormLogMargs <- runTensorWith opts bCfg emptyDimEnv (contractNodeMarginals @LogSR) uVec p01Vec p12Vec p23Vec thVec
-  let margsContract = VS.map (\lm -> exp (lm - logZ)) unnormLogMargs
-
-  -- 3) TropicalMaxSR: exact Viterbi / MAP joint score and max-marginals
-  mapScore <- runTensorWith opts bCfg emptyDimEnv (contractFactorGraph @TropicalMaxSR) uVec p01Vec p12Vec p23Vec thVec
-  maxMargs <- runTensorWith opts bCfg emptyDimEnv (contractNodeMarginals @TropicalMaxSR) uVec p01Vec p12Vec p23Vec thVec
-
-  -- 4) StandardSR: exact probability-space Z on exponentiated potentials
-  let stdFn u p01 p12 p23 th =
-        contractFactorGraph @StandardSR
-          (fmap exp u)
-          (fmap exp p01)
-          (fmap exp p12)
-          (fmap exp p23)
-          (fmap exp th)
-  zStd <- runTensorWith opts bCfg emptyDimEnv stdFn uVec p01Vec p12Vec p23Vec thVec
-  let logZStd = log zStd
+  let logZ = logZVec VS.! 0
+      mapScore = mapScoreVec VS.! 0
+      zStd = zStdVec VS.! 0
+      margsContract = VS.map (\lm -> exp (lm - logZ)) unnormLogMargs
+      logZStd = log zStd
 
   -- Decode MAP states from max-marginals and verify global MAP score consistency
   let decodeNode t =

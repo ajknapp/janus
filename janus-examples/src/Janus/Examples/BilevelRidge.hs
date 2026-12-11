@@ -54,7 +54,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Plot
   ( PlotConfig (..),
@@ -62,10 +62,10 @@ import Janus.Examples.Common.Plot
     writeCSV,
     writeLineSVGWith,
   )
-import Janus.Examples.Common.Tensor (runIterateWithCtx)
 import Janus.Tensor
   ( Expr,
     HNodesDSL (HTCons, HTNil),
+    IxDyn,
     IxExpr (IxConst, IxOrd, IxPair),
     IxFin,
     IxProd,
@@ -74,12 +74,14 @@ import Janus.Tensor
     MatrixTab,
     Tab,
     VectorTab,
+    bindDim,
     castT,
     choleskySolve,
     choleskySolveMat,
     concatTab,
     emptyDimEnv,
     forIx,
+    iterateStepsWithCtx,
     ixOrd,
     lit,
     matmul,
@@ -96,6 +98,7 @@ import Janus.Tensor
     (.<),
     (.==),
     (.>),
+    (:&:) (..),
   )
 import Janus.Tensor.AD
   ( BatchLinSolver (..),
@@ -350,73 +353,63 @@ runBilevelRidge opts cfg = do
       ctxVec = xTr VS.++ yTr VS.++ xVal VS.++ yVal
       rho0 = VS.replicate 6 (-2.5 :: Double) -- initially under-regularized!
       vDir = VS.fromList [0.3, -0.5, 0.4, -0.2, 0.6, -0.35 :: Double]
-
-  -- 1. Check inner stationarity ||grad_w L(rho0, w*)||_2 == 0
-  w0 <- runTensorWith opts bCfg emptyDimEnv innerSolveImplicit xTr yTr rho0
-  statGrad <- runTensorWith opts bCfg emptyDimEnv innerGradW xTr yTr rho0 w0
-  let statNorm = sqrt (VS.sum (VS.map (\x -> x * x) statGrad))
-
-  -- 2. Verify Envelope Theorem grad, 2nd-order hvp, and Schur-complement Forward Laplacian!
-  envGrad <- runTensorWith opts bCfg emptyDimEnv (\x y r -> grad (stationaryEnergy x y) r) xTr yTr rho0
-  envHvp <- runTensorWith opts bCfg emptyDimEnv (\x y r v -> hvp (stationaryEnergy x y) r v) xTr yTr rho0 vDir
-  envLap <-
-    fmap (VS.! 0) $
-      runTensorWith opts bCfg emptyDimEnv (\x y r -> forIx @IxUnit (\_ -> laplacian (stationaryEnergy x y) r)) xTr yTr rho0
-  envHess <- runTensorWith opts bCfg emptyDimEnv (\x y r -> hessian (stationaryEnergy x y) r) xTr yTr rho0
-
-  let epsG = 1.0e-6
+      epsG = 1.0e-6
       epsH = 1.0e-5
-  fdBatchOut <-
-    runTensorWith
+      dEnv = bindDim "Steps" (bcSteps cfg) emptyDimEnv
+
+  -- Execute stationarity check, Envelope grad/HVP/Laplacian/Hessian + FD,
+  -- bilevel Adam optimization, and final evaluation in ONE multi-output call.
+  statGrad :&: envGrad :&: envHvp :&: envLapVec :&: envHess :&: fdBatchOut :&: finalRho :&: diags :&: finalW :&: finalValMSEVec <-
+    runTensorMultiWith
       opts
       bCfg
-      emptyDimEnv
-      ( \x y r v ->
-          let rPlusG = forIx @FeatIx (\i -> (r ! i) + lit epsG * (v ! i))
-              rMinusG = forIx @FeatIx (\i -> (r ! i) - lit epsG * (v ! i))
-              rPlusH = forIx @FeatIx (\i -> (r ! i) + lit epsH * (v ! i))
-              rMinusH = forIx @FeatIx (\i -> (r ! i) - lit epsH * (v ! i))
+      dEnv
+      ( \x y xV yV r0 v ctxT ->
+          let w0 = innerSolveImplicit x y r0
+              sGrad = innerGradW x y r0 w0
+              eGrad = grad (stationaryEnergy x y) r0
+              eHvp = hvp (stationaryEnergy x y) r0 v
+              eLap = forIx @IxUnit (\_ -> laplacian (stationaryEnergy x y) r0)
+              eHess = hessian (stationaryEnergy x y) r0
+              rPlusG = forIx @FeatIx (\i -> (r0 ! i) + lit epsG * (v ! i))
+              rMinusG = forIx @FeatIx (\i -> (r0 ! i) - lit epsG * (v ! i))
+              rPlusH = forIx @FeatIx (\i -> (r0 ! i) + lit epsH * (v ! i))
+              rMinusH = forIx @FeatIx (\i -> (r0 ! i) - lit epsH * (v ! i))
               fp = stationaryEnergy x y rPlusG
               fm = stationaryEnergy x y rMinusG
               gp = grad (stationaryEnergy x y) rPlusH
               gm = grad (stationaryEnergy x y) rMinusH
-           in concatTab (tabFromList @(IxFin 2) [fp, fm]) (concatTab gp gm)
+              fdB = concatTab (tabFromList @(IxFin 2) [fp, fm]) (concatTab gp gm)
+              st0 = forIx @BilevelState (\(IxPair (IxOrd k) j) -> select (k .== 0) (r0 ! j) 0.0)
+              (finSt, ds) = iterateStepsWithCtx @(IxDyn "Steps") (bilevelAdamStep (lit (bcLearningRate cfg))) ctxT st0
+              fRho = forIx @FeatIx (\j -> finSt ! IxPair (IxConst 0) j)
+              fW = innerSolveImplicit x y fRho
+              fVal = forIx @IxUnit (\_ -> validationMSE x y xV yV fRho)
+           in sGrad :&: eGrad :&: eHvp :&: eLap :&: eHess :&: fdB :&: fRho :&: ds :&: fW :&: fVal
       )
       xTr
       yTr
+      xVal
+      yVal
       rho0
       vDir
-  let fpDir = fdBatchOut VS.! 0
+      ctxVec
+
+  let statNorm = sqrt (VS.sum (VS.map (\x -> x * x) statGrad))
+      envLap = envLapVec VS.! 0
+      fpDir = fdBatchOut VS.! 0
       fmDir = fdBatchOut VS.! 1
       gp = VS.slice 2 6 fdBatchOut
       gm = VS.slice 8 6 fdBatchOut
-  let fdDirDeriv = (fpDir - fmDir) / (2.0 * epsG)
+      fdDirDeriv = (fpDir - fmDir) / (2.0 * epsG)
       adDirDeriv = VS.sum (VS.zipWith (*) envGrad vDir)
       fdEnvHvp = VS.zipWith (\a b -> (a - b) / (2.0 * epsH)) gp gm
       envGradErr = abs (adDirDeriv - fdDirDeriv) / max 1.0 (abs fdDirDeriv)
       envHvpErr = VS.maximum (VS.zipWith (\a b -> abs (a - b) / max 1.0 (abs b)) envHvp fdEnvHvp)
       trHess = sum [envHess VS.! (i * 6 + i) | i <- [0 .. 5]]
       envLapErr = abs (envLap - trHess) / max 1.0 (abs trHess)
-
-  -- 3. Bilevel validation hypergradient optimization via compiled Adam
-  let st0 = rho0 VS.++ VS.replicate 12 0.0
-  (finalSt, diags) <-
-    runIterateWithCtx @BilevelCtx @BilevelState @BilevelDiag
-      opts
-      bCfg
-      emptyDimEnv
-      (bcSteps cfg)
-      (bilevelAdamStep (lit (bcLearningRate cfg)))
-      ctxVec
-      st0
-
-  let finalRho = VS.slice 0 6 finalSt
-  finalW <- runTensorWith opts bCfg emptyDimEnv innerSolveImplicit xTr yTr finalRho
-  finalValMSE <-
-    fmap (VS.! 0) $
-      runTensorWith opts bCfg emptyDimEnv (\a b c d r -> forIx @IxUnit (\_ -> validationMSE a b c d r)) xTr yTr xVal yVal finalRho
-
-  let trace =
+      finalValMSE = finalValMSEVec VS.! 0
+      trace =
         [(s, diags VS.! (2 * s), diags VS.! (2 * s + 1)) | s <- [0 .. bcSteps cfg - 1]]
           ++ [(bcSteps cfg, finalValMSE, 0.0)]
       initValMSE = case trace of

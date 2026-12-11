@@ -42,7 +42,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Image (writePNGViridis)
 import Janus.Examples.Common.Plot
@@ -51,9 +51,9 @@ import Janus.Examples.Common.Plot
     writeCSV,
     writeLineSVGWith,
   )
-import Janus.Examples.Common.Tensor (runIterate)
 import Janus.Tensor
   ( Expr,
+    IxDyn,
     IxExpr (IxConst, IxOrd, IxPair),
     IxFin,
     IxProd,
@@ -61,16 +61,19 @@ import Janus.Tensor
     MatrixTab,
     Tab,
     VectorTab,
+    bindDim,
     castT,
     concatTab,
     emptyDimEnv,
     forIx,
+    iterateSteps,
     lit,
     norm,
     select,
     sumIx,
     tabFromList,
     (!),
+    (:&:) (..),
     (.==),
   )
 import Janus.Tensor.AD (decomposeSymOperator, forwardDOF, forwardDOFTab, hessian, valueAndGrad)
@@ -254,36 +257,44 @@ runWaveDOF opts cfg = do
   let seed = fromMaybe 42 (optSeed opts)
       cVal = wdWaveSpeed cfg
       p0 = initWaveParams seed
-      st0 = p0 VS.++ VS.replicate (2 * 33) 0.0
       probeTX = VS.fromList [0.43, 0.62 :: Double]
-
-  -- 1. Verify indefinite Lorentzian wave & anisotropic operators in ONE fused launch
-  let aWaveList = [1.0, 0.0, 0.0, -(cVal * cVal)]
+      aWaveList = [1.0, 0.0, 0.0, -(cVal * cVal)]
       (_, lWaveList, dWaveList) = decomposeSymOperator 2 1.0e-12 aWaveList
       aAnisoList = [1.4, 0.6, 0.6, 0.9]
       (_, lAnisoList, dAnisoList) = decomposeSymOperator 2 1.0e-12 aAnisoList
       lPairVec = VS.fromList (lWaveList ++ lAnisoList)
       dPairVec = VS.fromList (dWaveList ++ dAnisoList)
-  probeOut <- runTensorWith opts bCfg emptyDimEnv probeDOFBundle lPairVec dPairVec p0 probeTX
+      dEnv = bindDim "Steps" (wdSteps cfg) emptyDimEnv
+
+  -- Operator parity probes + Adam training + final wave grid in ONE launch
+  probeOut :&: diags :&: finalOut <-
+    runTensorMultiWith
+      opts
+      bCfg
+      dEnv
+      ( \lPair dPair pInit tx ->
+          let pOut = probeDOFBundle lPair dPair pInit tx
+              st0 =
+                forIx @WaveState $ \(IxPair (IxOrd k) j) ->
+                  select (k .== 0) (pInit ! j) 0.0
+              (finSt, ds) =
+                iterateSteps @(IxDyn "Steps")
+                  (waveAdamStep (lit cVal) (lit (wdLearningRate cfg)))
+                  st0
+              finP = forIx @ParamIx (\j -> finSt ! IxPair (IxConst 0) j)
+              fOut = evalFinalWave (lit cVal) finP
+           in pOut :&: ds :&: fOut
+      )
+      lPairVec
+      dPairVec
+      p0
+      probeTX
   let dofWave = probeOut VS.! 0
       dofAniso = probeOut VS.! 1
       trAH aList = sum [aList !! k * (probeOut VS.! (2 + k)) | k <- [0 .. 3]]
       waveParityErr = abs (dofWave - trAH aWaveList)
       anisoParityErr = abs (dofAniso - trAH aAnisoList)
-
-  -- 2. Train 1+1D standing wave via compiled Adam on forwardDOF loss
-  (finalSt, diags) <-
-    runIterate @WaveState @WaveDiag
-      opts
-      bCfg
-      emptyDimEnv
-      (wdSteps cfg)
-      (waveAdamStep (lit cVal) (lit (wdLearningRate cfg)))
-      st0
-
-  let finalParams = VS.slice 0 33 finalSt
-  finalOut <- runTensorWith opts bCfg emptyDimEnv (evalFinalWave (lit cVal)) finalParams
-  let finalLoss = finalOut VS.! 0
+      finalLoss = finalOut VS.! 0
       l2Err = finalOut VS.! 1
       fieldGrid = VS.slice 2 (32 * 32) finalOut
       trace =

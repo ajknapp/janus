@@ -40,14 +40,13 @@ import Janus.Examples.Common.CLI
   ( CommonOpts,
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Image (writePNGViridis)
 import Janus.Examples.Common.Tensor
   ( clampE,
     maxE,
     minE,
-    runIterateWithCtx,
   )
 import Janus.Tensor
 import Numeric (showEFloat, showFFloat)
@@ -402,20 +401,26 @@ runFluidSim opts cfg = do
       w = fcWidth cfg
       n = h * w
       jacobiPairs = max 1 ((fcJacobiIters cfg + 1) `div` 2)
-      dEnv = bindDim "H" h . bindDim "W" w . bindDim "JacobiPairs" jacobiPairs $ emptyDimEnv
+      dEnv = bindDim "Steps" (fcSteps cfg) . bindDim "H" h . bindDim "W" w . bindDim "JacobiPairs" jacobiPairs $ emptyDimEnv
       injD = fromIntegral (fcInjectSteps cfg) :: Double
 
-  initSt <- runTensorWith opts bCfg dEnv initStateTensor injD
-  (finalSt, diags) <-
-    runIterateWithCtx @(IxFin 3) @FluidState @(IxFin 2)
+  initMassVec :&: finalSt :&: diags :&: finOut <-
+    runTensorMultiWith
       opts
       bCfg
       dEnv
-      (fcSteps cfg)
-      (\t ctx st -> fluidStepTensor (ctx ! IxConst 0) (ctx ! IxConst 1) (ctx ! IxConst 2) t st)
+      ( \(ctx :: Tab (IxFin 3) (Expr Double)) ->
+          let initSt = initStateTensor (ctx ! IxConst 2)
+              initMass = forIx @IxUnit (\_ -> sumIx @Grid2D (\p -> initSt ! IxPair (IxConst 2) p))
+              (finSt, ds) =
+                iterateStepsWithCtx @(IxDyn "Steps")
+                  (\t c st -> fluidStepTensor (c ! IxConst 0) (c ! IxConst 1) (c ! IxConst 2) t st)
+                  ctx
+                  initSt
+              fOut = fluidFinalizeTensor finSt
+           in initMass :&: finSt :&: ds :&: fOut
+      )
       (VS.fromList [fcDt cfg, fcForceMag cfg, injD])
-      initSt
-  finOut <- runTensorWith opts bCfg dEnv fluidFinalizeTensor finalSt
 
   let dyeVec = VS.slice (2 * n) n finalSt
       uxVec = VS.slice 0 n finOut
@@ -427,7 +432,7 @@ runFluidSim opts cfg = do
       massFinal = diags VS.! (2 * lastStep + 1)
       massPost =
         if fcInjectSteps cfg <= 0
-          then VS.sum (VS.slice (2 * n) n initSt)
+          then initMassVec VS.! 0
           else diags VS.! (2 * min (fcInjectSteps cfg - 1) lastStep + 1)
       relDrift = if massPost > 1.0e-12 then abs (massFinal - massPost) / massPost else 0.0
   pure

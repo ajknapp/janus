@@ -44,7 +44,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Plot
   ( PlotConfig (..),
@@ -52,10 +52,11 @@ import Janus.Examples.Common.Plot
     writeCSV,
     writeLineSVGWith,
   )
-import Janus.Examples.Common.Tensor (maxE, runIterateWithCtx)
+import Janus.Examples.Common.Tensor (maxE)
 import Janus.Tensor
   ( Expr,
-    IxExpr (IxOrd, IxPair),
+    IxDyn,
+    IxExpr (IxConst, IxInL, IxInR, IxPair),
     IxFin,
     IxProd,
     IxSum,
@@ -63,12 +64,14 @@ import Janus.Tensor
     MatrixTab,
     Tab,
     VectorTab,
+    bindDim,
     choleskySolve,
     concatTab,
     dot,
     emptyDimEnv,
     foldScalarIx,
     forIx,
+    iterateStepsWithCtx,
     ixOrd,
     lit,
     matvec,
@@ -82,6 +85,7 @@ import Janus.Tensor
     (!),
     (.==),
     (.>),
+    (:&:) (..),
   )
 import Janus.Tensor.AD (valueAndGrad)
 import System.FilePath ((</>))
@@ -295,66 +299,43 @@ runElasticTruss opts cfg = do
       totalLen = VS.sum lengths
       areas0 = VS.replicate 10 (targetVol / totalLen)
       ctxVec = bMat VS.++ lengths VS.++ forces
+      eps = 1.0e-6
+      dEnv = bindDim "Steps" (tcSteps cfg) emptyDimEnv
 
-  -- Single valueAndGrad pass for initial compliance and AD gradient
-  vg0 <-
-    runTensorWith
+  -- Execute initial valueAndGrad, 20-step FD verification, OC sizing loop, and
+  -- final equilibrium solve in ONE fused multi-output call.
+  c0Vec :&: g0 :&: fdComps :&: finalAreas :&: ocComps :&: finalU :&: eqResVec :&: finalCVec <-
+    runTensorMultiWith
       opts
       bCfg
-      emptyDimEnv
-      (\b l f a -> let (c, g) = valueAndGrad (trussCompliance (lit young) b l f) a in concatTab (forIx @IxUnit (const c)) g)
-      bMat
-      lengths
-      forces
-      areas0
-  let c0 = vg0 VS.! 0
-      g0 = VS.slice 1 10 vg0
-
-  -- Verify AD compliance gradient against compiled 20-step central finite differences
-  let eps = 1.0e-6
-  (_, fdComps) <-
-    runIterateWithCtx @TrussCtx @BarIx @(IxFin 1)
-      opts
-      bCfg
-      emptyDimEnv
-      20
-      (trussFDStep (lit young) (lit eps))
-      ctxVec
-      areas0
-  let fdGrad = VS.generate 10 (\k -> ((fdComps VS.! (2 * k)) - (fdComps VS.! (2 * k + 1))) / (2.0 * eps))
-      adErr = VS.maximum (VS.zipWith (\a b -> abs (a - b) / max 1.0 (abs b)) g0 fdGrad)
-
-  -- Run all OC sizing steps inside ONE compiled runIterateWithCtx loop (halved Cholesky solves!)
-  (finalAreas, ocComps) <-
-    runIterateWithCtx @TrussCtx @BarIx @(IxFin 1)
-      opts
-      bCfg
-      emptyDimEnv
-      (tcSteps cfg)
-      (trussOCStep (lit young) (lit targetVol) (lit aMin))
-      ctxVec
-      areas0
-
-  -- Solve final equilibrium + residual + final compliance in ONE launch
-  solOut <-
-    runTensorWith
-      opts
-      bCfg
-      emptyDimEnv
-      ( \b l f a ->
-          let sr = trussSolveAndResidual (lit young) b l f a
-              u = forIx @DofIx (\i -> sr ! IxOrd (ixOrd i))
-              resN = sr ! IxOrd 8
+      dEnv
+      ( \b l f a0 ctxT ->
+          let (c0, g0T) = valueAndGrad (trussCompliance (lit young) b l f) a0
+              (_, fdCs) = iterateStepsWithCtx @(IxFin 20) (trussFDStep (lit young) (lit eps)) ctxT a0
+              (finA, ocCs) = iterateStepsWithCtx @(IxDyn "Steps") (trussOCStep (lit young) (lit targetVol) (lit aMin)) ctxT a0
+              sr = trussSolveAndResidual (lit young) b l f finA
+              u = forIx @DofIx (\i -> sr ! IxInL i)
+              resN = sr ! IxInR (IxConst 0)
               cFin = dot f u
-           in concatTab (concatTab u (tabFromList @(IxFin 1) [resN])) (tabFromList @(IxFin 1) [cFin])
+           in forIx @IxUnit (const c0)
+                :&: g0T
+                :&: fdCs
+                :&: finA
+                :&: ocCs
+                :&: u
+                :&: forIx @IxUnit (const resN)
+                :&: forIx @IxUnit (const cFin)
       )
       bMat
       lengths
       forces
-      finalAreas
-  let finalU = VS.slice 0 8 solOut
-      eqRes = solOut VS.! 8
-      finalC = solOut VS.! 9
+      areas0
+      ctxVec
+  let c0 = c0Vec VS.! 0
+      fdGrad = VS.generate 10 (\k -> ((fdComps VS.! (2 * k)) - (fdComps VS.! (2 * k + 1))) / (2.0 * eps))
+      adErr = VS.maximum (VS.zipWith (\a b -> abs (a - b) / max 1.0 (abs b)) g0 fdGrad)
+      eqRes = eqResVec VS.! 0
+      finalC = finalCVec VS.! 0
       trace = [(k, ocComps VS.! k) | k <- [0 .. tcSteps cfg - 1]] ++ [(tcSteps cfg, finalC)]
       actualVol = VS.sum (VS.zipWith (*) finalAreas lengths)
       volErr = abs (actualVol - targetVol)

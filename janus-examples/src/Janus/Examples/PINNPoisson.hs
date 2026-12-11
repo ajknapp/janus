@@ -47,7 +47,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Image (writePNGViridis)
 import Janus.Examples.Common.Plot
@@ -56,9 +56,9 @@ import Janus.Examples.Common.Plot
     writeCSV,
     writeLineSVGWith,
   )
-import Janus.Examples.Common.Tensor (runIterate)
 import Janus.Tensor
   ( Expr,
+    IxDyn,
     IxExpr (IxConst, IxOrd, IxPair),
     IxFin,
     IxProd,
@@ -67,16 +67,19 @@ import Janus.Tensor
     MatrixTab,
     Tab,
     VectorTab,
+    bindDim,
     castT,
     concatTab,
     emptyDimEnv,
     forIx,
+    iterateSteps,
     lit,
     norm,
     select,
     sumIx,
     tabFromList,
     (!),
+    (:&:) (..),
     (.==),
   )
 import Janus.Tensor.AD (forwardLaplacian, forwardLaplacianTab, hessian, valueAndGrad)
@@ -234,26 +237,32 @@ runPINNPoisson opts cfg = do
   bCfg <- mkCBuildConfig opts
   let seed = fromMaybe 42 (optSeed opts)
       p0 = initPINNParams seed
-      st0 = p0 VS.++ VS.replicate (2 * 33) 0.0
+      probeXY = VS.fromList [0.37, 0.61 :: Double]
+      dEnv = bindDim "Steps" (pinnSteps cfg) emptyDimEnv
 
-  -- Verify single-pass forwardLaplacian against explicit tr(hessian) on a probe point (1 launch)
-  let probeXY = VS.fromList [0.37, 0.61 :: Double]
-  probeOut <- runTensorWith opts bCfg emptyDimEnv probeLaplacianAndTrace p0 probeXY
-  let lapParityErr = abs ((probeOut VS.! 0) - (probeOut VS.! 1))
-
-  -- Run compiled Adam training loop
-  (finalSt, diags) <-
-    runIterate @PINNState @PINNDiag
+  -- Probe forwardLaplacian vs tr(hessian) + Adam training + final field evaluation in ONE launch
+  probeOut :&: diags :&: finalOut <-
+    runTensorMultiWith
       opts
       bCfg
-      emptyDimEnv
-      (pinnSteps cfg)
-      (pinnAdamStep (lit (pinnLearningRate cfg)))
-      st0
-
-  let finalParams = VS.slice 0 33 finalSt
-  finalOut <- runTensorWith opts bCfg emptyDimEnv evalFinalPINN finalParams
-  let finalLoss = finalOut VS.! 0
+      dEnv
+      ( \pInit pXY ->
+          let pOut = probeLaplacianAndTrace pInit pXY
+              st0 =
+                forIx @PINNState $ \(IxPair (IxOrd k) j) ->
+                  select (k .== 0) (pInit ! j) 0.0
+              (finSt, ds) =
+                iterateSteps @(IxDyn "Steps")
+                  (pinnAdamStep (lit (pinnLearningRate cfg)))
+                  st0
+              finP = forIx @ParamIx (\j -> finSt ! IxPair (IxConst 0) j)
+              fOut = evalFinalPINN finP
+           in pOut :&: ds :&: fOut
+      )
+      p0
+      probeXY
+  let lapParityErr = abs ((probeOut VS.! 0) - (probeOut VS.! 1))
+      finalLoss = finalOut VS.! 0
       fieldGrid = VS.slice 1 (32 * 32) finalOut
       errGrid = VS.slice (1 + 32 * 32) (32 * 32) finalOut
       l2Err = sqrt (VS.sum (VS.map (\e -> e * e) errGrid) / fromIntegral (VS.length errGrid))

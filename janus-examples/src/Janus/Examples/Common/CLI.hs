@@ -13,6 +13,7 @@ module Janus.Examples.Common.CLI
     mkNativeCUDACompileConfig,
     ensureOutputDir,
     runTensorWith,
+    runTensorMultiWith,
     runValueAndGradWith,
   )
 where
@@ -30,10 +31,15 @@ import Janus.Tensor.AD.Reverse
 import Janus.Tensor.Algebra (TensorScalar)
 import Janus.Tensor.Compile
   ( TensorFn (..),
+    TensorMultiFn (..),
     runTensorC,
     runTensorCUDA,
     runTensorCUDAIO,
     runTensorIO,
+    runTensorMultiC,
+    runTensorMultiCUDA,
+    runTensorMultiCUDAIO,
+    runTensorMultiIO,
   )
 import Janus.Tensor.Compile.ILP
   ( OptBackend (..),
@@ -223,7 +229,8 @@ mkNativeCUDACompileConfig opts =
   let baseCfg =
         defaultCUDACompileConfig
           { cudaBlockSize = 256,
-            cudaTileDim = 16
+            cudaTileDim = 16,
+            cudaSingleKernel = True
           }
    in case optOptimizer opts of
         OptModeClassic -> baseCfg
@@ -252,6 +259,23 @@ runTensorWith opts bCfg dEnv fn =
     BackendIO -> runTensorIO (mkCompileConfig opts) dEnv fn
     BackendCUDA -> runTensorCUDA bCfg (mkNativeCUDACompileConfig opts) dEnv fn
     BackendCUDAIO -> runTensorCUDAIO (mkCUDACompileConfig opts) dEnv fn
+
+-- | Dispatch a multi-output 'TensorMultiFn' computation (using @(':&:')@) to
+-- the selected backend in a single compiled invocation (and a single GPU
+-- kernel launch on 'BackendCUDA').
+runTensorMultiWith ::
+  (TensorMultiFn f) =>
+  CommonOpts ->
+  CBuildConfig ->
+  DimEnv ->
+  f ->
+  TensorMultiHostFn IO f
+runTensorMultiWith opts bCfg dEnv fn =
+  case optBackend opts of
+    BackendC -> runTensorMultiC bCfg (mkCompileConfig opts) dEnv fn
+    BackendIO -> runTensorMultiIO (mkCompileConfig opts) dEnv fn
+    BackendCUDA -> runTensorMultiCUDA bCfg (mkNativeCUDACompileConfig opts) dEnv fn
+    BackendCUDAIO -> runTensorMultiCUDAIO (mkCUDACompileConfig opts) dEnv fn
 
 -- | Dispatch reverse-mode value-and-gradient evaluation to the selected backend.
 runValueAndGradWith ::

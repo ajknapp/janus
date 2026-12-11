@@ -44,10 +44,9 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Plot (PlotConfig (..), defaultPlotConfig, writeCSV, writeLineSVGWith)
-import Janus.Examples.Common.Tensor (runIterateWithCtx)
 import Janus.Tensor
 import Janus.Tensor.AD (valueAndGrad)
 import Numeric (showEFloat, showFFloat)
@@ -57,7 +56,6 @@ type NDim = 4
 type NData = 64
 type NBatch = 8
 
-type DatasetMat = IxProd (IxFin NData) (IxFin 5)
 type SGDState = IxProd (IxFin 2) (IxFin NDim)
 type SGDDiag = IxFin 7
 
@@ -292,23 +290,29 @@ runSGDWith opts cfg = do
       nBatch = fromIntegral (natVal (Proxy @NBatch)) :: Int
       nSteps = sgdSteps cfg
       trueList = [1.5, -2.0, 0.75, 1.25 :: Double]
-  dataFlat <- runTensorWith opts bCfg emptyDimEnv generateDataset seed (sgdNoiseSigma cfg)
-  -- Run momentum and vanilla chains together in ONE runIterateWithCtx pass
-  let st0 = VS.replicate 16 0.0
-      x0Pair = VS.replicate 8 0.0
-  (_, stepXs) <-
-    runIterateWithCtx @DatasetMat @DualSGDState @DualSGDDiag
+      dEnv = bindDim "Steps" nSteps . bindDim "T" (nSteps + 1) $ emptyDimEnv
+  dataFlat :&: allXs :&: diagAll <-
+    runTensorMultiWith
       opts
       bCfg
-      emptyDimEnv
-      nSteps
-      (dualSgdStepTensor (lit seed) (lit (sgdStepSize cfg)) (lit (sgdDecay cfg)))
-      dataFlat
-      st0
-  -- Evaluate all (nSteps + 1) x 2 full-batch diagnostics in ONE parallel BLIS GEMM launch
-  let allXs = x0Pair VS.++ stepXs
-      dEnvT = bindDim "T" (nSteps + 1) emptyDimEnv
-  diagAll <- runTensorWith opts bCfg dEnvT evalAllSGDTracesKernel dataFlat allXs
+      dEnv
+      ( \s sig ->
+          let ds = generateDataset s sig
+              st0 = forIx @DualSGDState (\_ -> (0.0 :: Expr Double))
+              (_, stepXs) =
+                iterateStepsWithCtx @(IxDyn "Steps")
+                  (dualSgdStepTensor s (lit (sgdStepSize cfg)) (lit (sgdDecay cfg)))
+                  ds
+                  st0
+              allX =
+                forIx @(IxProd (IxDyn "T") DualSGDDiag) $ \(IxPair (IxOrd t) j) ->
+                  let tPrev = select (t .> 0) (t - 1) 0
+                   in select (t .== 0) 0.0 (stepXs ! IxPair (IxOrd tPrev) j)
+              dAll = evalAllSGDTracesKernel ds allX
+           in ds :&: allX :&: dAll
+      )
+      seed
+      (sgdNoiseSigma cfg)
   let isFin x = not (isNaN x || isInfinite x)
   if not (VS.all isFin dataFlat && VS.all isFin allXs && VS.all isFin diagAll)
     then ioError (userError ("SGD diverged to non-finite values for step-size=" ++ show (sgdStepSize cfg) ++ "; reduce --step-size."))

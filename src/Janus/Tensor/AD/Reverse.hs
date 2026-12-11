@@ -391,6 +391,7 @@ collectTopoNodes root =
       NAssocScan _ _ _ xs -> visitNode xs
       NContract _ _ spec -> mapM_ (\(ContractOperand opN _) -> visitNode opN) (csOperands spec)
       NKernelPrim _ call _ -> visitHNodes (kcArgs call)
+      NIterate _ _ ctxs _ _ initN _ -> visitHNodes ctxs >> visitNode initN
       NAnnotate _ _ inner -> visitNode inner
 
     visitHNodes :: HNodeArgs specs -> State (Set.Set Digest, [SomeTopoNodeAny]) ()
@@ -508,6 +509,7 @@ collectBoundaryDeps root =
       NAssocScan _ _ _ xs -> goNode xs
       NContract _ _ spec -> mapM_ (\(ContractOperand opN _) -> goNode opN) (csOperands spec)
       NKernelPrim _ call _ -> goHNodes (kcArgs call)
+      NIterate _ _ ctxs _ _ initN _ -> goHNodes ctxs >> goNode initN
       NAnnotate _ _ inner -> goNode inner
 
     goHNodes :: HNodeArgs specs -> State (Set.Set Digest, [SomeTopoNodeAny]) ()
@@ -862,6 +864,10 @@ backpropNode cfg addAdj node cot = case node of
   NKernelPrim {} ->
     -- Handled collectively once per KernelCall in runRevST!
     pure ()
+  NIterate {} ->
+    if any (Text.isPrefixOf "__ad_") (collectInputNamesNode node)
+      then error "vjpNode: direct reverse-mode AD through NIterate is not supported; differentiate inside the step function instead"
+      else pure ()
   NAnnotate _ attrs _
     | Just (AffineScanAttr shA (asN :: RawNode iA aA) bsN) <- lookupPrimAttr affineScanAttrKey attrs,
       Just Refl <- eqT @a @aA,

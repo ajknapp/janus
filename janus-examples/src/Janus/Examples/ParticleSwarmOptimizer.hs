@@ -48,10 +48,10 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Plot (PlotConfig (..), defaultPlotConfig, writeCSV, writeLineSVGWith)
-import Janus.Examples.Common.Tensor (clampE, runIterate)
+import Janus.Examples.Common.Tensor (clampE)
 import Janus.Tensor
 import Numeric (showEFloat, showFFloat)
 import System.FilePath ((</>))
@@ -299,29 +299,32 @@ runPSOWith opts cfg = do
   let seed = fromMaybe 42 (optSeed opts)
       nParticles = fromIntegral (natVal (Proxy @NParticles)) :: Int
       nSteps = fromIntegral (natVal (Proxy @NSteps)) :: Int
-  initSt <-
-    runTensorWith opts bCfg emptyDimEnv (psoInitState (psoObjective cfg))
-      seed
-      (psoBoundLow cfg)
-      (psoBoundHigh cfg)
-  g0 <- runTensorWith opts bCfg emptyDimEnv psoGlobalBest initSt
-  (_, diags) <-
-    runIterate @PSOState @(IxFin 3)
+  g0 :&: diags <-
+    runTensorMultiWith
       opts
       bCfg
       emptyDimEnv
-      nSteps
-      ( psoStepTensor
-          (psoObjective cfg)
-          (lit seed)
-          (lit (psoInertia cfg))
-          (lit (psoCognitive cfg))
-          (lit (psoSocial cfg))
-          (lit (psoBoundLow cfg))
-          (lit (psoBoundHigh cfg))
-          (lit (psoVelMax cfg))
+      ( \s lo hi ->
+          let initSt = psoInitState (psoObjective cfg) s lo hi
+              gInit = psoGlobalBest initSt
+              (_, ds) =
+                iterateSteps @(IxFin NSteps)
+                  ( psoStepTensor
+                      (psoObjective cfg)
+                      s
+                      (lit (psoInertia cfg))
+                      (lit (psoCognitive cfg))
+                      (lit (psoSocial cfg))
+                      lo
+                      hi
+                      (lit (psoVelMax cfg))
+                  )
+                  initSt
+           in gInit :&: ds
       )
-      initSt
+      seed
+      (psoBoundLow cfg)
+      (psoBoundHigh cfg)
   let step0 = PSOStep 0 (g0 VS.! 0) (g0 VS.! 1) (g0 VS.! 2)
       steps =
         step0

@@ -42,10 +42,9 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Plot (PlotConfig (..), defaultPlotConfig, writeCSV, writeLineSVGWith)
-import Janus.Examples.Common.Tensor (runIterateWithCtx)
 import Janus.Tensor
 import Janus.Tensor.AD (valueAndGrad)
 import Numeric (showEFloat, showFFloat)
@@ -197,18 +196,24 @@ runManifoldWith opts cfg = do
   let seed = fromMaybe 42 (optSeed opts)
       dimVal = fromIntegral (natVal (Proxy @SphereDim)) :: Int
       nSteps = mgSteps cfg
-  aVec <- runTensorWith opts bCfg emptyDimEnv targetMatrix
-  x0 <- runTensorWith opts bCfg emptyDimEnv initSpherePoint seed
-  (finalXVec, stepDiags) <-
-    runIterateWithCtx @SphereMat @SphereVec @ManifoldDiagOut
+      dEnv = bindDim "Steps" nSteps emptyDimEnv
+  finalXVec :&: stepDiags :&: dFinal <-
+    runTensorMultiWith
       opts
       bCfg
-      emptyDimEnv
-      nSteps
-      (riemannianStepTensor (lit (mgStepSize cfg)))
-      aVec
-      x0
-  dFinal <- runTensorWith opts bCfg emptyDimEnv evalManifoldDiagTensor aVec finalXVec
+      dEnv
+      ( \s ->
+          let aMat = targetMatrix
+              x0 = initSpherePoint s
+              (finX, sDiags) =
+                iterateStepsWithCtx @(IxDyn "Steps")
+                  (riemannianStepTensor (lit (mgStepSize cfg)))
+                  aMat
+                  x0
+              dF = evalManifoldDiagTensor aMat finX
+           in finX :&: sDiags :&: dF
+      )
+      seed
   let traceVec = stepDiags VS.++ dFinal
       isFin x = not (isNaN x || isInfinite x)
   if not (VS.all isFin traceVec && VS.all isFin finalXVec)

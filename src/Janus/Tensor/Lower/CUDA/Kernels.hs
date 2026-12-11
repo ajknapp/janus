@@ -1763,56 +1763,65 @@ cudaWarpBlockScanAcc ::
 cudaWarpBlockScanAcc emptyM combineM pCap tid valIn =
   withJanusType @acc @e $ do
     let cap = fromIntegral (natVal pCap) :: Int
+        capE = fromIntegral cap :: e Int64
         nWarps = cap `div` 32
     if cap >= 32 && cap `mod` 32 == 0 && nWarps <= 32 && monoidSupportsWarpShfl (Proxy @acc)
       then do
         let lane = tid `remainder` 32
             warpId = tid `quotient` 32
+            nWarpsE = fromIntegral nWarps :: e Int64
         (_, warpVal) <- cudaWarpScanInclusiveVal @acc combineM lane valIn
         if nWarps == 1
           then pure warpVal
           else withSharedArray (Proxy @33) $ \(sWarps :: e (Ptr acc)) -> do
-            whenM_ (lane `eq` 31) $
+            whenM_ ((lane `eq` 31) `land` (warpId `lt` nWarpsE)) $
               pokeElemOff sWarps warpVal warpId
             syncBlock
             whenM_ (warpId `eq` 0) $ do
               wRef <- emptyM >>= newRef
-              whenM_ (lane `lt` fromIntegral nWarps) $
+              whenM_ (lane `lt` nWarpsE) $
                 peekElemOff sWarps lane >>= writeRef wRef
               wv <- readRef wRef
               (_, wScanned) <- cudaWarpScanInclusiveVal @acc combineM lane wv
-              whenM_ (lane `lt` fromIntegral nWarps) $
+              whenM_ (lane `lt` nWarpsE) $
                 pokeElemOff sWarps wScanned lane
             syncBlock
             outRef <- newRef warpVal
-            whenM_ (warpId `gt` 0) $ do
+            whenM_ ((warpId `gt` 0) `land` (warpId `lt` nWarpsE)) $ do
               pref <- peekElemOff sWarps (warpId - 1)
               comb <- combineM pref warpVal
               writeRef outRef comb
+            syncBlock
             readRef outRef
       else
         withSharedArray pCap $ \(sA :: e (Ptr acc)) ->
           withSharedArray pCap $ \(sB :: e (Ptr acc)) -> do
-            pokeElemOff sA valIn tid
+            whenM_ (tid `lt` capE) $
+              pokeElemOff sA valIn tid
             syncBlock
             let offsets = takeWhile (< cap) (iterate (* 2) (1 :: Int))
                 goSteps inA [] = pure inA
                 goSteps inA (off : rest) = do
                   let srcS = if inA then sA else sB
                       dstS = if inA then sB else sA
-                  cur <- peekElemOff srcS tid
-                  ifThenElseM_
-                    (tid `ge` fromIntegral off)
-                    ( do
-                        prev <- peekElemOff srcS (tid - fromIntegral off)
-                        comb <- combineM prev cur
-                        pokeElemOff dstS comb tid
-                    )
-                    (pokeElemOff dstS cur tid)
+                  whenM_ (tid `lt` capE) $ do
+                    cur <- peekElemOff srcS tid
+                    ifThenElseM_
+                      (tid `ge` fromIntegral off)
+                      ( do
+                          prev <- peekElemOff srcS (tid - fromIntegral off)
+                          comb <- combineM prev cur
+                          pokeElemOff dstS comb tid
+                      )
+                      (pokeElemOff dstS cur tid)
                   syncBlock
                   goSteps (not inA) rest
             finalInA <- goSteps True offsets
-            if finalInA then peekElemOff sA tid else peekElemOff sB tid
+            outRef <- newRef valIn
+            whenM_ (tid `lt` capE) $
+              (if finalInA then peekElemOff sA tid else peekElemOff sB tid) >>= writeRef outRef
+            syncBlock
+            readRef outRef
 
 --------------------------------------------------------------------------------
 -- 6. Coalesced 128-bit Vectorized Global Copy (float4 / double2)

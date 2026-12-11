@@ -44,7 +44,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Plot
   ( PlotConfig (..),
@@ -54,7 +54,7 @@ import Janus.Examples.Common.Plot
     writeScatterSVGWith,
     writeStringCSV,
   )
-import Janus.Examples.Common.Tensor (maxE, runIterate)
+import Janus.Examples.Common.Tensor (maxE)
 import Janus.Tensor
 import Janus.Tensor.AD (grad)
 import Numeric (showFFloat)
@@ -221,8 +221,45 @@ chainSummaryKernel invN invNm1 diags =
       accRate = msSumAcc st * invN
    in tabFromList [mx, my, c00, c01, c01, c11, accRate]
 
--- | Execute a burn-in + sampling Markov chain via 'runIterate' and compute
--- empirical moments & acceptance rate in ONE parallel 'foldMapIx' pass.
+-- | Purely functional burn-in + sampling + summary subgraph for one chain.
+chainGraph ::
+  Int ->
+  Int ->
+  Double ->
+  (Expr Word64 -> Expr Int64 -> Expr Double -> VectorTab 2 (Expr Double) -> VectorTab 3 (Expr Double)) ->
+  Expr Word64 ->
+  (Tab (IxProd (IxDyn "N") (IxFin 2)) (Expr Double), VectorTab 7 (Expr Double))
+chainGraph burnIn nSamples param stepFn s =
+  let q0 = initStateTensor s
+      sTab = forIx @IxUnit (\_ -> s)
+      iterStep t sCtx q =
+        let res = stepFn (sCtx ! IxUnit) t (lit param) q
+            qNext = forIx @(IxFin 2) (\(IxOrd dOrd) -> res ! IxOrd dOrd)
+         in concatTab qNext res
+      (_, allDiags) = iterateStepsWithCtx @(IxDyn "Total") iterStep sTab q0
+      burnInE = lit (fromIntegral burnIn :: Int64)
+      postSlice =
+        forIx @(IxProd (IxDyn "N") (IxFin 3)) $ \(IxPair (IxOrd i) c) ->
+          allDiags ! IxPair (IxOrd (i + burnInE)) c
+      samplesTab =
+        forIx @(IxProd (IxDyn "N") (IxFin 2)) $ \(IxPair i c) ->
+          postSlice ! IxPair i (IxOrd (ixOrd c))
+      invN = lit (1.0 / fromIntegral (max 1 nSamples))
+      invNm1 = lit (1.0 / fromIntegral (max 1 (nSamples - 1)))
+      summaryTab = chainSummaryKernel invN invNm1 postSlice
+   in (samplesTab, summaryTab)
+
+mkChainStats :: VS.Vector Double -> VS.Vector Double -> ChainStats
+mkChainStats samplesVec summaryVec =
+  ChainStats
+    { csMean = (summaryVec VS.! 0, summaryVec VS.! 1),
+      csCov = ((summaryVec VS.! 2, summaryVec VS.! 3), (summaryVec VS.! 4, summaryVec VS.! 5)),
+      csAcceptRate = summaryVec VS.! 6,
+      csSamples = samplesVec
+    }
+
+-- | Execute a burn-in + sampling Markov chain via 'iterateStepsWithCtx' and
+-- compute empirical moments & acceptance rate in ONE compiled launch.
 runChain ::
   CommonOpts ->
   CBuildConfig ->
@@ -233,25 +270,15 @@ runChain ::
   (Expr Word64 -> Expr Int64 -> Expr Double -> VectorTab 2 (Expr Double) -> VectorTab 3 (Expr Double)) ->
   IO ChainStats
 runChain opts bCfg seed burnIn nSamples param stepFn = do
-  q0 <- runTensorWith opts bCfg emptyDimEnv initStateTensor seed
-  let iterStep t q =
-        let res = stepFn (lit seed) t (lit param) q
-            qNext = forIx @(IxFin 2) (\(IxOrd dOrd) -> res ! IxOrd dOrd)
-         in concatTab qNext res
-  (_, allDiags) <- runIterate @(IxFin 2) @(IxFin 3) opts bCfg emptyDimEnv (burnIn + nSamples) iterStep q0
-  let postSlice = VS.drop (3 * burnIn) allDiags
-      samplesVec = VS.generate (2 * nSamples) (\k -> postSlice VS.! (3 * (k `quot` 2) + (k `rem` 2)))
-      dEnvN = bindDim "N" nSamples emptyDimEnv
-      invN = 1.0 / fromIntegral (max 1 nSamples)
-      invNm1 = 1.0 / fromIntegral (max 1 (nSamples - 1))
-  summaryVec <- runTensorWith opts bCfg dEnvN chainSummaryKernel invN invNm1 postSlice
-  pure
-    ChainStats
-      { csMean = (summaryVec VS.! 0, summaryVec VS.! 1),
-        csCov = ((summaryVec VS.! 2, summaryVec VS.! 3), (summaryVec VS.! 4, summaryVec VS.! 5)),
-        csAcceptRate = summaryVec VS.! 6,
-        csSamples = samplesVec
-      }
+  let dEnv = bindDim "Total" (burnIn + nSamples) . bindDim "N" nSamples $ emptyDimEnv
+  samplesVec :&: summaryVec <-
+    runTensorMultiWith
+      opts
+      bCfg
+      dEnv
+      (\s -> let (samps, summ) = chainGraph burnIn nSamples param stepFn s in samps :&: summ)
+      seed
+  pure (mkChainStats samplesVec summaryVec)
 
 validateMCMCOpts :: MCMCOpts -> IO ()
 validateMCMCOpts mOpts
@@ -286,8 +313,21 @@ runWithOpts opts mOpts = do
       mhSeed = seed + 1000003
       (nSamples, burnIn, nSteps, dt, mhScale) =
         (mcmcSamples mOpts, mcmcBurnIn mOpts, mcmcHmcSteps mOpts, mcmcHmcDt mOpts, mcmcMhScale mOpts)
-  hmcStats <- runChain opts bCfg seed burnIn nSamples dt (hmcStepTensor nSteps)
-  mhStats <- runChain opts bCfg mhSeed burnIn nSamples mhScale mhStepTensor
+  let dEnv = bindDim "Total" (burnIn + nSamples) . bindDim "N" nSamples $ emptyDimEnv
+  hmcSamples :&: hmcSummary :&: mhSamples :&: mhSummary <-
+    runTensorMultiWith
+      opts
+      bCfg
+      dEnv
+      ( \sH sM ->
+          let (hs, hSum) = chainGraph burnIn nSamples dt (hmcStepTensor nSteps) sH
+              (ms, mSum) = chainGraph burnIn nSamples mhScale mhStepTensor sM
+           in hs :&: hSum :&: ms :&: mSum
+      )
+      seed
+      mhSeed
+  let hmcStats = mkChainStats hmcSamples hmcSummary
+      mhStats = mkChainStats mhSamples mhSummary
   writeCSV (outDir </> "hmc_samples.csv") ["step", "x0", "x1"] (samplesToRows (csSamples hmcStats))
   writeCSV (outDir </> "mh_samples.csv") ["step", "x0", "x1"] (samplesToRows (csSamples mhStats))
   let momentRow label st =

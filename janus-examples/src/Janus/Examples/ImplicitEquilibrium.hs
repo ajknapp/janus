@@ -47,7 +47,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Plot
   ( PlotConfig (..),
@@ -55,10 +55,10 @@ import Janus.Examples.Common.Plot
     writeCSV,
     writeLineSVGWith,
   )
-import Janus.Examples.Common.Tensor (runIterateWithCtx)
 import Janus.Tensor
   ( Expr,
     HNodesDSL (HTCons, HTNil),
+    IxDyn,
     IxExpr (IxConst, IxOrd, IxPair),
     IxFin,
     IxProd,
@@ -67,10 +67,12 @@ import Janus.Tensor
     MatrixTab,
     Tab,
     VectorTab,
+    bindDim,
     castT,
     concatTab,
     emptyDimEnv,
     forIx,
+    iterateStepsWithCtx,
     lit,
     norm,
     remT,
@@ -82,6 +84,7 @@ import Janus.Tensor
     transposeTab,
     (!),
     (.==),
+    (:&:) (..),
   )
 import Janus.Tensor.AD
   ( BatchLinSolver (..),
@@ -231,51 +234,52 @@ runImplicitEquilibrium opts cfg = do
       pTrue = VS.fromList (sampleN 6 (mkSMGen seed) [])
       pInit = VS.fromList [0.25, -0.25, 0.15, -0.15, 0.2, -0.2 :: Double]
       vDir = VS.fromList [0.4, -0.3, 0.5, -0.2, 0.35, -0.45 :: Double]
-
-  -- 1. Solve forward equilibrium at pTrue & check ||F(pTrue, zObs)||_2
-  zObs <- runTensorWith opts bCfg emptyDimEnv eqImplicitSolve pTrue
-  resVec <- runTensorWith opts bCfg emptyDimEnv (\p z -> eqResidual p z) pTrue zObs
-  let eqResNorm = sqrt (VS.sum (VS.map (\x -> x * x) resVec))
-
-  -- 2. Verify 1st-order grad & jvp, 2nd-order hvp & Forward Laplacian through implicitDiff
-  --    plus batched FD pairs in 1 launch each
-  adGrad <- runTensorWith opts bCfg emptyDimEnv (\zo p -> grad (inverseLoss zo) p) zObs pInit
-  adJvp <-
-    fmap (VS.! 0) $
-      runTensorWith opts bCfg emptyDimEnv (\zo p v -> forIx @IxUnit (\_ -> snd (jvpScalar (inverseLoss zo) p v))) zObs pInit vDir
-  adHvp <- runTensorWith opts bCfg emptyDimEnv (\zo p v -> hvp (inverseLoss zo) p v) zObs pInit vDir
-  adLap <-
-    fmap (VS.! 0) $
-      runTensorWith opts bCfg emptyDimEnv (\zo p -> forIx @IxUnit (\_ -> laplacian (inverseLoss zo) p)) zObs pInit
-  hessMat <- runTensorWith opts bCfg emptyDimEnv (\zo p -> hessian (inverseLoss zo) p) zObs pInit
-
-  let evalL pv = fmap (VS.! 0) (runTensorWith opts bCfg emptyDimEnv (\zo p -> forIx @IxUnit (\_ -> inverseLoss zo p)) zObs pv)
       epsG = 1.0e-6
       epsH = 1.0e-5
-  fdPairOut <-
-    runTensorWith
+      dEnv = bindDim "Steps" (iecSteps cfg) emptyDimEnv
+
+  -- Execute forward equilibrium, residual, grad/jvp/hvp/laplacian/hessian + FD,
+  -- Adam inverse identification, and final loss in ONE fused multi-output call.
+  resVec :&: adGrad :&: adJvpVec :&: adHvp :&: adLapVec :&: hessMat :&: fdPairOut :&: pRec :&: diags :&: finalLVec <-
+    runTensorMultiWith
       opts
       bCfg
-      emptyDimEnv
-      ( \zo p v ->
-          let pPlusG = forIx @EqIx (\i -> (p ! i) + lit epsG * (v ! i))
-              pMinusG = forIx @EqIx (\i -> (p ! i) - lit epsG * (v ! i))
-              pPlusH = forIx @EqIx (\i -> (p ! i) + lit epsH * (v ! i))
-              pMinusH = forIx @EqIx (\i -> (p ! i) - lit epsH * (v ! i))
-              fp = inverseLoss zo pPlusG
-              fm = inverseLoss zo pMinusG
-              gp = grad (inverseLoss zo) pPlusH
-              gm = grad (inverseLoss zo) pMinusH
-           in concatTab (tabFromList @(IxFin 2) [fp, fm]) (concatTab gp gm)
+      dEnv
+      ( \pT p0 v ->
+          let zO = eqImplicitSolve pT
+              rV = eqResidual pT zO
+              aG = grad (inverseLoss zO) p0
+              aJ = forIx @IxUnit (\_ -> snd (jvpScalar (inverseLoss zO) p0 v))
+              aH = hvp (inverseLoss zO) p0 v
+              aL = forIx @IxUnit (\_ -> laplacian (inverseLoss zO) p0)
+              hM = hessian (inverseLoss zO) p0
+              pPlusG = forIx @EqIx (\i -> (p0 ! i) + lit epsG * (v ! i))
+              pMinusG = forIx @EqIx (\i -> (p0 ! i) - lit epsG * (v ! i))
+              pPlusH = forIx @EqIx (\i -> (p0 ! i) + lit epsH * (v ! i))
+              pMinusH = forIx @EqIx (\i -> (p0 ! i) - lit epsH * (v ! i))
+              fp = inverseLoss zO pPlusG
+              fm = inverseLoss zO pMinusG
+              gp = grad (inverseLoss zO) pPlusH
+              gm = grad (inverseLoss zO) pMinusH
+              fdOut = concatTab (tabFromList @(IxFin 2) [fp, fm]) (concatTab gp gm)
+              st0 = forIx @InvState (\(IxPair (IxOrd k) j) -> select (k .== 0) (p0 ! j) 0.0)
+              (finSt, ds) = iterateStepsWithCtx @(IxDyn "Steps") (inverseAdamStep (lit (iecLearningRate cfg))) zO st0
+              recP = forIx @EqIx (\j -> finSt ! IxPair (IxConst 0) j)
+              fL = forIx @IxUnit (\_ -> inverseLoss zO recP)
+           in rV :&: aG :&: aJ :&: aH :&: aL :&: hM :&: fdOut :&: recP :&: ds :&: fL
       )
-      zObs
+      pTrue
       pInit
       vDir
-  let fpDir = fdPairOut VS.! 0
+
+  let eqResNorm = sqrt (VS.sum (VS.map (\x -> x * x) resVec))
+      adJvp = adJvpVec VS.! 0
+      adLap = adLapVec VS.! 0
+      fpDir = fdPairOut VS.! 0
       fmDir = fdPairOut VS.! 1
       gp = VS.slice 2 6 fdPairOut
       gm = VS.slice 8 6 fdPairOut
-  let fdDirDeriv = (fpDir - fmDir) / (2.0 * epsG)
+      fdDirDeriv = (fpDir - fmDir) / (2.0 * epsG)
       adDirDeriv = VS.sum (VS.zipWith (*) adGrad vDir)
       fdHvp = VS.zipWith (\a b -> (a - b) / (2.0 * epsH)) gp gm
       gradErr = abs (adDirDeriv - fdDirDeriv) / max 1.0 (abs fdDirDeriv)
@@ -283,22 +287,8 @@ runImplicitEquilibrium opts cfg = do
       hvpErr = VS.maximum (VS.zipWith (\a b -> abs (a - b) / max 1.0 (abs b)) adHvp fdHvp)
       trHess = sum [hessMat VS.! (i * 6 + i) | i <- [0 .. 5]]
       lapErr = abs (adLap - trHess) / max 1.0 (abs trHess)
-
-  -- 3. Solve inverse parameter identification via compiled Adam through implicitDiff1
-  let st0 = pInit VS.++ VS.replicate 12 0.0
-  (finalSt, diags) <-
-    runIterateWithCtx @EqIx @InvState @InvDiag
-      opts
-      bCfg
-      emptyDimEnv
-      (iecSteps cfg)
-      (inverseAdamStep (lit (iecLearningRate cfg)))
-      zObs
-      st0
-
-  let pRec = VS.slice 0 6 finalSt
-  finalL <- evalL pRec
-  let trace =
+      finalL = finalLVec VS.! 0
+      trace =
         [(s, diags VS.! (2 * s), diags VS.! (2 * s + 1)) | s <- [0 .. iecSteps cfg - 1]]
           ++ [(iecSteps cfg, finalL, 0.0)]
       initL = case trace of

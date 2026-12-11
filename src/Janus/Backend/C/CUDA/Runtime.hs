@@ -75,6 +75,7 @@ syncBarrier (Barrier b reset) = do
 data Thread m = Thread
   { _threadWarpBarrier :: Barrier m,
     _threadBlockBarrier :: Barrier m,
+    _threadGridBarrier :: Barrier m,
     _threadActive :: Bool,
     _threadInfo :: CUDAThreadInfo Identity,
     _threadFeatures :: CUDAFeatures,
@@ -105,6 +106,7 @@ instance MonadTrans CUDAM where
 instance (CC.MonadConc m) => CmdSync (CUDAM m) where
   syncWarp = ask >>= lift . syncBarrier . _threadWarpBarrier
   syncBlock = ask >>= lift . syncBarrier . _threadBlockBarrier
+  syncGrid = ask >>= lift . syncBarrier . _threadGridBarrier
 
 foo :: (CC.MonadConc m, MonadIO m) => CUDAM m ()
 foo = do
@@ -142,6 +144,7 @@ launchCUDAMWithFeatures fs conf (CUDAM m) = do
       blockCount = gridDimX * gridDimY * gridDimZ
       blockSize = blockDimX * blockDimY * blockDimZ
       warpsPerBlock = (blockSize + cudaWarpSize - 1) `quot` cudaWarpSize
+  gridBarrier <- newBarrier (blockCount * blockSize)
   blockBarriers <- V.generateM blockCount $ \_ -> newBarrier blockSize
   blockSharedMems <- V.generateM blockCount $ \_ -> CC.newMVar Map.empty
   warpBarriers <- V.generateM blockCount $ \_ ->
@@ -182,6 +185,7 @@ launchCUDAMWithFeatures fs conf (CUDAM m) = do
               Thread
                 { _threadWarpBarrier = (warpBarriers V.! b) V.! w,
                   _threadBlockBarrier = blockBarriers V.! b,
+                  _threadGridBarrier = gridBarrier,
                   _threadActive = True,
                   _threadInfo = info,
                   _threadFeatures = fs,
@@ -448,6 +452,7 @@ launchCUDAIOMWithFeatures fs conf (CUDAIOM (CUDAM m)) = do
                   Thread
                     { _threadWarpBarrier = warpBarriers V.! w,
                       _threadBlockBarrier = blockBarrier,
+                      _threadGridBarrier = blockBarrier,
                       _threadActive = True,
                       _threadInfo = info,
                       _threadFeatures = fs,
@@ -490,6 +495,137 @@ launchCUDAIOM :: CUlaunchConfig -> CUDAIOM () -> IO ()
 launchCUDAIOM conf m = do
   fs <- observeDefaultCUDAFeatures
   launchCUDAIOMWithFeatures fs conf m
+
+-- | Cooperative CPU-CUDA simulator launcher where all @(block, thread)@ pairs
+-- execute concurrently and share a grid-wide barrier ('syncGrid').
+launchCUDAIOMCooperativeWithFeatures :: CUDAFeatures -> CUlaunchConfig -> CUDAIOM () -> IO ()
+launchCUDAIOMCooperativeWithFeatures fs conf (CUDAIOM (CUDAM m)) = do
+  SIO.hSetBuffering SIO.stdout SIO.LineBuffering
+  let gridDimX = fromIntegral (conf ^. cuLaunchConfigGridDimX) :: Int
+      gridDimY = fromIntegral (conf ^. cuLaunchConfigGridDimY) :: Int
+      gridDimZ = fromIntegral (conf ^. cuLaunchConfigGridDimZ) :: Int
+      blockDimX = fromIntegral (conf ^. cuLaunchConfigBlockDimX) :: Int
+      blockDimY = fromIntegral (conf ^. cuLaunchConfigBlockDimY) :: Int
+      blockDimZ = fromIntegral (conf ^. cuLaunchConfigBlockDimZ) :: Int
+      blockCount = gridDimX * gridDimY * gridDimZ
+      blockSize = blockDimX * blockDimY * blockDimZ
+      totalThreads = blockCount * blockSize
+      warpsPerBlock = (blockSize + cudaWarpSize - 1) `quot` cudaWarpSize
+  when (totalThreads > 0) $ do
+    gridBarrier <- newBarrier totalThreads
+    blockBarriers <- V.generateM blockCount $ \_ -> newBarrier blockSize
+    blockSharedMems <- V.generateM blockCount $ \_ -> CC.newMVar Map.empty
+    warpBarriers <- V.generateM blockCount $ \_ ->
+      V.generateM warpsPerBlock $ \w ->
+        newBarrier (min cudaWarpSize (blockSize - w * cudaWarpSize))
+    warpBufs <- V.generateM blockCount $ \_ ->
+      V.generateM warpsPerBlock $ \_ ->
+        callocBytes (cudaWarpSize * 8)
+    atomicLock <- CC.newMVar ()
+    let cleanupAll = do
+          V.forM_ blockSharedMems $ \mv -> do
+            mp <- CC.readMVar mv
+            mapM_ Foreign.Marshal.Alloc.free (Map.elems mp)
+          V.forM_ warpBufs $ \wb ->
+            V.forM_ wb Foreign.Marshal.Alloc.free
+    finally
+      ( if totalThreads == 1
+          then do
+            let info =
+                  CUDAThreadInfo
+                    { _cudaThreadInfoBlockIdxX = Identity 0,
+                      _cudaThreadInfoBlockIdxY = Identity 0,
+                      _cudaThreadInfoBlockIdxZ = Identity 0,
+                      _cudaThreadInfoBlockDimX = Identity (fromIntegral blockDimX),
+                      _cudaThreadInfoBlockDimY = Identity (fromIntegral blockDimY),
+                      _cudaThreadInfoBlockDimZ = Identity (fromIntegral blockDimZ),
+                      _cudaThreadInfoThreadIdxX = Identity 0,
+                      _cudaThreadInfoThreadIdxY = Identity 0,
+                      _cudaThreadInfoThreadIdxZ = Identity 0,
+                      _cudaThreadInfoGridDimX = Identity (fromIntegral gridDimX),
+                      _cudaThreadInfoGridDimY = Identity (fromIntegral gridDimY),
+                      _cudaThreadInfoGridDimZ = Identity (fromIntegral gridDimZ)
+                    }
+            sharedCtr <- newIORef 0
+            runReaderT
+              m
+              Thread
+                { _threadWarpBarrier = (warpBarriers V.! 0) V.! 0,
+                  _threadBlockBarrier = blockBarriers V.! 0,
+                  _threadGridBarrier = gridBarrier,
+                  _threadActive = True,
+                  _threadInfo = info,
+                  _threadFeatures = fs,
+                  _threadSharedMem = blockSharedMems V.! 0,
+                  _threadSharedCounter = sharedCtr,
+                  _threadWarpBuf = (warpBufs V.! 0) V.! 0,
+                  _threadLaneId = 0,
+                  _threadWarpSize = 1,
+                  _threadAtomicLock = atomicLock
+                }
+          else do
+            done <- newEmptyMVar
+            remRef <- newIORef totalThreads
+            errRef <- newIORef (Nothing :: Maybe SomeException)
+            tids <- forM [(b, t) | b <- [0 .. blockCount - 1], t <- [0 .. blockSize - 1]] $ \(b, t) -> do
+              let bx = Identity (fromIntegral (b `rem` gridDimX))
+                  by = Identity (fromIntegral ((b `quot` gridDimX) `rem` gridDimY))
+                  bz = Identity (fromIntegral (b `quot` (gridDimX * gridDimY)))
+                  w = t `quot` cudaWarpSize
+                  lane = t `rem` cudaWarpSize
+                  wSize = min cudaWarpSize (blockSize - w * cudaWarpSize)
+                  info =
+                    CUDAThreadInfo
+                      { _cudaThreadInfoBlockIdxX = bx,
+                        _cudaThreadInfoBlockIdxY = by,
+                        _cudaThreadInfoBlockIdxZ = bz,
+                        _cudaThreadInfoBlockDimX = Identity (fromIntegral blockDimX),
+                        _cudaThreadInfoBlockDimY = Identity (fromIntegral blockDimY),
+                        _cudaThreadInfoBlockDimZ = Identity (fromIntegral blockDimZ),
+                        _cudaThreadInfoThreadIdxX = Identity (fromIntegral (t `rem` blockDimX)),
+                        _cudaThreadInfoThreadIdxY = Identity (fromIntegral ((t `quot` blockDimX) `rem` blockDimY)),
+                        _cudaThreadInfoThreadIdxZ = Identity (fromIntegral (t `quot` (blockDimX * blockDimY))),
+                        _cudaThreadInfoGridDimX = Identity (fromIntegral gridDimX),
+                        _cudaThreadInfoGridDimY = Identity (fromIntegral gridDimY),
+                        _cudaThreadInfoGridDimZ = Identity (fromIntegral gridDimZ)
+                      }
+              sharedCtr <- newIORef 0
+              let thread =
+                    Thread
+                      { _threadWarpBarrier = (warpBarriers V.! b) V.! w,
+                        _threadBlockBarrier = blockBarriers V.! b,
+                        _threadGridBarrier = gridBarrier,
+                        _threadActive = True,
+                        _threadInfo = info,
+                        _threadFeatures = fs,
+                        _threadSharedMem = blockSharedMems V.! b,
+                        _threadSharedCounter = sharedCtr,
+                        _threadWarpBuf = (warpBufs V.! b) V.! w,
+                        _threadLaneId = lane,
+                        _threadWarpSize = wSize,
+                        _threadAtomicLock = atomicLock
+                      }
+              forkIOWithUnmask $ \unmask -> do
+                res <- try (unmask (runReaderT m thread))
+                case res of
+                  Left ex -> do
+                    atomicModifyIORef' errRef (\cur -> (case cur of Nothing -> Just ex; Just _ -> cur, ()))
+                    void (tryPutMVar done ())
+                  Right () -> do
+                    nLeft <- atomicModifyIORef' remRef (\k -> let k' = k - 1 in (k', k'))
+                    when (nLeft == 0) (void (tryPutMVar done ()))
+            takeMVar done
+            mErr <- readIORef errRef
+            case mErr of
+              Just ex -> mapM_ killThread tids >> throwIO ex
+              Nothing -> pure ()
+      )
+      cleanupAll
+
+launchCUDAIOMCooperative :: CUlaunchConfig -> CUDAIOM () -> IO ()
+launchCUDAIOMCooperative conf m = do
+  fs <- observeDefaultCUDAFeatures
+  launchCUDAIOMCooperativeWithFeatures fs conf m
 
 -- | Fast direct CPU-CUDA simulator launcher for strictly sync-free kernels
 -- (no 'syncBlock', 'syncWarp', shared memory, or warp shuffles) with a
@@ -543,6 +679,7 @@ launchCUDAIOMSyncFreeSetupWithFeatures fs conf (CUDAIOM (CUDAM setupM)) = do
           Thread
             { _threadWarpBarrier = dummyBarrier,
               _threadBlockBarrier = dummyBarrier,
+              _threadGridBarrier = dummyBarrier,
               _threadActive = True,
               _threadInfo = setupInfo,
               _threadFeatures = fs,
@@ -587,6 +724,7 @@ launchCUDAIOMSyncFreeSetupWithFeatures fs conf (CUDAIOM (CUDAM setupM)) = do
                                     Thread
                                       { _threadWarpBarrier = dummyBarrier,
                                         _threadBlockBarrier = dummyBarrier,
+                                        _threadGridBarrier = dummyBarrier,
                                         _threadActive = True,
                                         _threadInfo = info,
                                         _threadFeatures = fs,

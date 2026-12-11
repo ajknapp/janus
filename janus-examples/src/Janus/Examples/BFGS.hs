@@ -57,10 +57,9 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Plot (PlotConfig (..), defaultPlotConfig, writeCSV, writeLineSVGWith)
-import Janus.Examples.Common.Tensor (runIterate, runIterateWithCtx)
 import Janus.Tensor
 import Janus.Tensor.AD (valueAndGrad)
 import Numeric (showEFloat, showFFloat)
@@ -302,14 +301,19 @@ bfgsStepTensor objFn gtol it st =
       diag = tabFromList @(IxFin 4) [fNext, gNormNext, select accepted alphaAcc 0.0, didStep]
    in concatTab nextSt diag
 
-buildInitBFGSState :: Int -> VS.Vector Double -> VS.Vector Double -> (Double, VS.Vector Double)
-buildInitBFGSState dimVal x0Vec vg0 =
-  let f0 = vg0 VS.! 0
-      g0 = VS.slice 1 dimVal vg0
-      gNorm0 = sqrt (VS.sum (VS.map (\v -> v * v) g0))
-      eyeInit = VS.generate (dimVal * dimVal) (\idx -> if idx `div` dimVal == idx `mod` dimVal then 1.0 else 0.0)
-      initSt = VS.concat [x0Vec, g0, eyeInit, VS.fromList [f0, gNorm0, 1.0]]
-   in (f0, initSt)
+buildInitBFGSStateTab ::
+  forall i.
+  (IxSet i) =>
+  (Tab i (Expr Double) -> Expr Double) ->
+  Tab i (Expr Double) ->
+  (Expr Double, Tab (BFGSState i) (Expr Double))
+buildInitBFGSStateTab objFn x0 =
+  let (f0, g0) = valueAndGrad objFn x0
+      st0 =
+        concatTab
+          (concatTab x0 g0)
+          (concatTab (eyeTensor @i) (tabFromList @(IxFin 3) [f0, norm g0, 1.0]))
+   in (f0, st0)
 
 finalizeBFGSResult ::
   String ->
@@ -371,68 +375,67 @@ bfgsMinimize opts bCfg cfg objFn x0Vec probName = do
   let dimVal = fromMaybe 0 (sixStaticSize (six @i))
       maxIters = bfgsMaxIters cfg
       gtol = bfgsGtol cfg
-      dEnvLS = bindDim "LS" (bfgsMaxLineSearch cfg + 1) emptyDimEnv
+      dEnv = bindDim "Steps" maxIters . bindDim "LS" (bfgsMaxLineSearch cfg + 1) $ emptyDimEnv
   if VS.length x0Vec /= dimVal
     then ioError (userError ("bfgsMinimize: expected initial vector of length " ++ show dimVal))
     else pure ()
-  vg0 <- runTensorWith opts bCfg emptyDimEnv (evalValueAndGradPacked objFn) x0Vec
-  let (f0, initSt) = buildInitBFGSState dimVal x0Vec vg0
-  (finalSt, diags) <-
-    runIterate @(BFGSState i) @(IxFin 4)
+  f0Vec :&: finalSt :&: diags <-
+    runTensorMultiWith
       opts
       bCfg
-      dEnvLS
-      maxIters
-      (bfgsStepTensor objFn (lit gtol))
-      initSt
-  finalizeBFGSResult probName dimVal maxIters gtol f0 finalSt diags
-
--- | Hoisted-dataset purely functional BFGS runner for multiclass logistic
--- regression across C, IO, and CUDA via 'runIterateWithCtx'.
-bfgsMinimizeLogReg ::
-  CommonOpts ->
-  CBuildConfig ->
-  BFGSConfig ->
-  VS.Vector Double ->
-  VS.Vector Int64 ->
-  VS.Vector Double ->
-  IO BFGSRunResult
-bfgsMinimizeLogReg opts bCfg cfg xMatVec labelsVec x0Vec = do
-  let dimVal = fromIntegral (natVal (Proxy @LogRegDim)) :: Int
-      maxIters = bfgsMaxIters cfg
-      gtol = bfgsGtol cfg
-      l2Reg = bfgsL2Reg cfg
-      dEnvLS = bindDim "LS" (bfgsMaxLineSearch cfg + 1) emptyDimEnv
-      ctxVec = xMatVec VS.++ VS.map fromIntegral labelsVec
-      vgFn xM lbls w = evalValueAndGradPacked (multiclassLogRegLoss (lit l2Reg) xM lbls) w
-      stepFn it ctx st =
-        let xM = forIx @LogRegX (\ix -> ctx ! IxInL ix)
-            lbls = forIx @LogRegLabels (\ix -> castT (ctx ! IxInR ix) :: Expr Int64)
-         in bfgsStepTensor (multiclassLogRegLoss (lit l2Reg) xM lbls) (lit gtol) it st
-  vg0 <- runTensorWith opts bCfg emptyDimEnv vgFn xMatVec labelsVec x0Vec
-  let (f0, initSt) = buildInitBFGSState dimVal x0Vec vg0
-  (finalSt, diags) <-
-    runIterateWithCtx @LogRegCtx @(BFGSState (IxFin LogRegDim)) @(IxFin 4)
-      opts
-      bCfg
-      dEnvLS
-      maxIters
-      stepFn
-      ctxVec
-      initSt
-  finalizeBFGSResult "multiclass_logreg" dimVal maxIters gtol f0 finalSt diags
+      dEnv
+      ( \x0 ->
+          let (f0, st0) = buildInitBFGSStateTab objFn x0
+              (finSt, ds) = iterateSteps @(IxDyn "Steps") (bfgsStepTensor objFn (lit gtol)) st0
+           in forIx @IxUnit (const f0) :&: finSt :&: ds
+      )
+      x0Vec
+  finalizeBFGSResult probName dimVal maxIters gtol (f0Vec VS.! 0) finalSt diags
 
 runBFGSWith :: CommonOpts -> BFGSConfig -> IO BFGSResult
 runBFGSWith opts cfg = do
   _ <- either (ioError . userError) pure (validateBFGSConfig cfg)
   bCfg <- mkCBuildConfig opts
   let seed = fromMaybe 42 (optSeed opts)
+      rosenDim = fromIntegral (natVal (Proxy @RosenDim)) :: Int
       logRegDim = fromIntegral (natVal (Proxy @LogRegDim)) :: Int
-  rosenRes <- bfgsMinimize opts bCfg cfg rosenbrock (VS.fromList [10.0, 10.0]) "rosenbrock"
-  xMatVec <- runTensorWith opts bCfg emptyDimEnv generateLogRegX seed
-  labelsVec <- runTensorWith opts bCfg emptyDimEnv generateLogRegLabels seed xMatVec
-  logRegRes <- bfgsMinimizeLogReg opts bCfg cfg xMatVec labelsVec (VS.replicate logRegDim 0.0)
-  accVec <- runTensorWith opts bCfg emptyDimEnv evalLogRegAccuracyTensor xMatVec labelsVec (VS.fromList (bfrFinalPoint logRegRes))
+      maxIters = bfgsMaxIters cfg
+      gtol = bfgsGtol cfg
+      l2Reg = bfgsL2Reg cfg
+      dEnv = bindDim "Steps" maxIters . bindDim "LS" (bfgsMaxLineSearch cfg + 1) $ emptyDimEnv
+      stepLogReg it ctx st =
+        let xM = forIx @LogRegX (\ix -> ctx ! IxInL ix)
+            lbls = forIx @LogRegLabels (\ix -> castT (ctx ! IxInR ix) :: Expr Int64)
+         in bfgsStepTensor (multiclassLogRegLoss (lit l2Reg) xM lbls) (lit gtol) it st
+  f0RVec :&: finR :&: diagsR :&: f0LVec :&: finL :&: diagsL :&: accVec <-
+    runTensorMultiWith
+      opts
+      bCfg
+      dEnv
+      ( \x0R x0L s ->
+          let (f0R, st0R) = buildInitBFGSStateTab rosenbrock x0R
+              (finStR, dsR) = iterateSteps @(IxDyn "Steps") (bfgsStepTensor rosenbrock (lit gtol)) st0R
+              xMat = generateLogRegX s
+              lbls = generateLogRegLabels s xMat
+              ctxLogReg :: Tab LogRegCtx (Expr Double)
+              ctxLogReg = concatTab xMat (forIx @LogRegLabels (\i -> castT (lbls ! i) :: Expr Double))
+              (f0L, st0L) = buildInitBFGSStateTab (multiclassLogRegLoss (lit l2Reg) xMat lbls) x0L
+              (finStL, dsL) = iterateStepsWithCtx @(IxDyn "Steps") stepLogReg ctxLogReg st0L
+              wFinal = forIx @(IxFin LogRegDim) (\k -> finStL ! IxInL (IxInL k))
+              acc = evalLogRegAccuracyTensor xMat lbls wFinal
+           in forIx @IxUnit (const f0R)
+                :&: finStR
+                :&: dsR
+                :&: forIx @IxUnit (const f0L)
+                :&: finStL
+                :&: dsL
+                :&: acc
+      )
+      (VS.fromList [10.0, 10.0])
+      (VS.replicate logRegDim 0.0)
+      seed
+  rosenRes <- finalizeBFGSResult "rosenbrock" rosenDim maxIters gtol (f0RVec VS.! 0) finR diagsR
+  logRegRes <- finalizeBFGSResult "multiclass_logreg" logRegDim maxIters gtol (f0LVec VS.! 0) finL diagsL
   let accVal = cleanZero (accVec VS.! 0)
   if isNaN accVal || isInfinite accVal
     then ioError (userError "BFGS multiclass_logreg accuracy became non-finite.")

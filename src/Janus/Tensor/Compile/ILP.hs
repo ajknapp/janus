@@ -72,6 +72,7 @@ import Janus.Tensor.Compile.Cluster
     SomeSeqScanOp (..),
     adjustClusterSTExtraScratch,
     clusterDeps,
+    clusterExtraScratchBytes,
     clusterId,
     clusterManifestOutputs,
     cseClusterForBindings,
@@ -79,6 +80,7 @@ import Janus.Tensor.Compile.Cluster
     fuseRowLocalChains,
     matchRootDisjointSlices,
     pruneDeadClusterManifests,
+    splitClusterPlanInvariant,
   )
 import Janus.Tensor.Compile.Layout
   ( PadSpec (..),
@@ -87,7 +89,7 @@ import Janus.Tensor.Compile.Layout
     layoutIsRowMajor,
     rowMajorLayout,
   )
-import Janus.Tensor.Compile.Fuse (canonicalizeForILP, defaultFuseConfig, fuseNode)
+import Janus.Tensor.Compile.Fuse (canonicalizeForILP, defaultFuseConfig, fuseMultiNodes, fuseNode)
 import Janus.Tensor.Compile.ILP.Cost
   ( ILPCostModel (..),
     cpuILPCostModel,
@@ -123,15 +125,18 @@ import Janus.Tensor.Compile.LoopSchedule
     scheduleUsesWMMA,
   )
 import Janus.Tensor.Compile.Schedule
-  ( ScheduledPlan (..),
+  ( BufferSlot (..),
+    ScheduledPlan (..),
     SomeStage (..),
+    align64,
     kernelOutEntries,
+    scheduleMultiNodes,
     scheduleNode,
     stMultiOutEntries,
   )
 import Janus.Tensor.Compile.CSE (CSEAnyNode (..), cseMultiRawNodes)
 import Janus.Tensor.Contract.Hypergraph (CostModel (..))
-import Janus.Tensor.Contract.Plan (PlanConfig (..))
+import Janus.Tensor.Contract.Plan (PlanConfig (..), defaultPlanConfig)
 import Janus.Tensor.Contract.Recognize (recognizeContractions)
 import Janus.Tensor.IR
   ( Digest,
@@ -143,6 +148,8 @@ import Janus.Tensor.IR
     STMultiCall (..),
     STProgram (..),
     STStmt (..),
+    iterStateInputName,
+    iterStepInputName,
     mkGuardedAffine,
     mkIndex,
     mkLet,
@@ -330,10 +337,10 @@ lookupOrComputePlan key compute = unsafePerformIO $ do
     Nothing ->
       case compute of
         Left err -> pure (Left err)
-        Right plan -> do
+        Right plan -> plan `seq` do
           atomicModifyIORef' clusterPlanCacheRef $ \mp ->
             let mp' = if Map.size mp >= 256 then Map.singleton key plan else Map.insert key plan mp
-             in (mp', ())
+             in mp' `seq` (mp', ())
           pure (Right plan)
 {-# NOINLINE lookupOrComputePlan #-}
 
@@ -433,7 +440,8 @@ optimizeMultiNodeILPUncached cfg planCfg dEnv roots0 = do
   let layouts0 = p1Layouts p1Sol
       layoutDims0 = p1LayoutDims p1Sol
       clustersPruned = map cseClusterForBindings (pruneDeadClusterManifests allAliases outDigSet (p1Clusters p1Sol))
-      clustersAdj0 = map (adjustClusterSTExtraScratch dEnv allAliases layouts0 layoutDims0) clustersPruned
+      clustersIterPlanned = map (planClusterIterate cfg planCfg dEnv) clustersPruned
+      clustersAdj0 = map (adjustClusterSTExtraScratch dEnv allAliases layouts0 layoutDims0) clustersIterPlanned
       -- Phase 3.1D: Zero-copy DPS root output slicing (eliminates final
       -- concatTab / IxSum / IxProd channel pack kernels and their scratch!).
       (clustersDPS, outputSlices) =
@@ -864,8 +872,10 @@ optimizeMultiNodeILPUncached cfg planCfg dEnv roots0 = do
           STReduce _ _ _ e _ -> countDigestRefsInExpr aliases targetD e
           STContractUpdate {} -> 0
 
--- | Optimize a multi-output 'RawNode' DAG into a 'ClusterPlan', failing fast if
--- HiGHS cannot produce a solution.
+-- | Optimize a multi-output 'RawNode' DAG into a 'ClusterPlan', automatically
+-- falling back to a classic multi-output 'ClusterPlan' if
+-- @ilpFallbackOnTimeout@ is enabled and HiGHS cannot produce a feasible
+-- solution within budget.
 optimizeMultiToClusterPlan ::
   ILPConfig ->
   PlanConfig ->
@@ -875,7 +885,13 @@ optimizeMultiToClusterPlan ::
 optimizeMultiToClusterPlan cfg planCfg dEnv roots0 =
   case optimizeMultiNodeILP cfg planCfg dEnv roots0 of
     Right plan -> plan
-    Left err -> error ("Janus.Tensor.Compile.ILP.optimizeMultiToClusterPlan: " <> err)
+    Left err ->
+      if ilpFallbackOnTimeout cfg
+        then
+          let fusedNodes = fuseMultiNodes defaultFuseConfig roots0
+              (sp, outDigs) = scheduleMultiNodes planCfg dEnv fusedNodes
+           in classicMultiPlanToClusterPlan dEnv outDigs sp
+        else error ("Janus.Tensor.Compile.ILP.optimizeMultiToClusterPlan: " <> err)
 
 -- | Compute the exact peak scratchpad size in bytes for a multi-output DAG
 -- (excluding caller-owned direct-write outputs).
@@ -910,8 +926,20 @@ optimizeToClusterPlan cfg planCfg dEnv raw0 =
 -- | Convert a classic 'ScheduledPlan' into an equivalent 'ClusterPlan' (used
 -- for guaranteed non-regression fallback).
 classicPlanToClusterPlan :: DimEnv -> ScheduledPlan -> ClusterPlan
-classicPlanToClusterPlan dEnv sp =
+classicPlanToClusterPlan dEnv sp = classicMultiPlanToClusterPlan dEnv [spRootDigest sp] sp
+
+-- | Convert a classic multi-output 'ScheduledPlan' into an equivalent
+-- 'ClusterPlan' preserving every direct-write output digest in order.
+classicMultiPlanToClusterPlan :: DimEnv -> [Digest] -> ScheduledPlan -> ClusterPlan
+classicMultiPlanToClusterPlan dEnv outDigs sp =
   let clusters = concatMap stageToCluster (zip [0 ..] (spStages sp))
+      interPeak =
+        foldl (\acc s -> max acc (bsOffsetBytes s + bsSizeBytes s)) 0 (Map.elems (spSlots sp))
+      maxClusterExtra = foldl (\acc cl -> max acc (clusterExtraScratchBytes cl)) 0 clusters
+      totalScratch = max (spScratchBytes sp) (align64 interPeak + maxClusterExtra)
+      rootD = case outDigs of
+        (d : _) -> d
+        [] -> spRootDigest sp
       stats =
         ILPStats
           { isNumIRNodes = length (spStages sp),
@@ -925,8 +953,8 @@ classicPlanToClusterPlan dEnv sp =
             isPhase1Cols = 0,
             isPhase1Rows = 0,
             isPhase1Optimal = False,
-            isPhase2PeakBytes = spScratchBytes sp,
-            isTheoreticalLivePeakBytes = spScratchBytes sp,
+            isPhase2PeakBytes = totalScratch,
+            isTheoreticalLivePeakBytes = totalScratch,
             isEstTotalFlops = 0.0,
             isEstMemoryBytes = 0.0,
             isEstFlopsPerByte = 0.0,
@@ -938,9 +966,9 @@ classicPlanToClusterPlan dEnv sp =
             isUsedFallback = True
           }
    in ClusterPlan
-        { cpRootDigest = spRootDigest sp,
-          cpOutputList = [spRootDigest sp],
-          cpOutputDigests = Set.singleton (spRootDigest sp),
+        { cpRootDigest = rootD,
+          cpOutputList = outDigs,
+          cpOutputDigests = Set.fromList outDigs,
           cpOutputSlices = Map.empty,
           cpAliases = Map.empty,
           cpClusters = clusters,
@@ -951,7 +979,7 @@ classicPlanToClusterPlan dEnv sp =
           cpLayoutDims = Map.empty,
           cpSchedules = IM.empty,
           cpHardware = Nothing,
-          cpScratchBytes = spScratchBytes sp,
+          cpScratchBytes = totalScratch,
           cpIsStatic = spIsStatic sp,
           cpStats = stats
         }
@@ -997,6 +1025,32 @@ classicPlanToClusterPlan dEnv sp =
             Nothing -> error "classicPlanToClusterPlan: missing ContractionTree"
         NKernelPrim _ call _ ->
           [ClusterKernelPrim cid (kcDigest call) call (kernelOutEntries dEnv call) IM.empty exB]
+        NIterate _ steps ctxs st diag initN stepBody ->
+          let stepPlan0 = classicPlanToClusterPlan dEnv (scheduleNode defaultPlanConfig dEnv stepBody)
+              varIns = Set.fromList [iterStepInputName, iterStateInputName]
+              (mPreP, loopP, stepScratch) = case splitClusterPlanInvariant varIns stepPlan0 of
+                Just (preP, lpP, totSc) -> (Just preP, lpP, totSc)
+                Nothing -> (Nothing, stepPlan0, cpScratchBytes stepPlan0)
+              stSize = sixEvalSize dEnv st
+              diagSize = sixEvalSize dEnv diag
+              bufBytes = align64 (max 1 (stSize + diagSize) * eB)
+              exB' = max exB (2 * bufBytes + 64 + stepScratch)
+           in [ClusterIterate cid dig steps ctxs st diag initN stepBody nEl eB mPreP (Just loopP) exB']
+
+planClusterIterate :: ILPConfig -> PlanConfig -> DimEnv -> FusedCluster -> FusedCluster
+planClusterIterate cfg planCfg dEnv = \case
+  cl@(ClusterIterate {citStateShape = st, citDiagShape = diag, citStepBody = stepBody, citElemBytes = elemB}) ->
+    let cplan0 = optimizeToClusterPlan cfg planCfg dEnv stepBody
+        varIns = Set.fromList [iterStepInputName, iterStateInputName]
+        (mPreP, loopP, stepScratch) = case splitClusterPlanInvariant varIns cplan0 of
+          Just (preP, lpP, totSc) -> (Just preP, lpP, totSc)
+          Nothing -> (Nothing, cplan0, cpScratchBytes cplan0)
+        stSize = sixEvalSize dEnv st
+        diagSize = sixEvalSize dEnv diag
+        bufBytes = align64 (max 1 (stSize + diagSize) * elemB)
+        exB = 2 * bufBytes + 64 + stepScratch
+     in cl {citStepPrePlan = mPreP, citStepLoopPlan = Just loopP, citExtraScratchBytes = exB}
+  other -> other
 
 -- | Compute the exact peak scratchpad size in bytes required under HiGHS ILP
 -- optimization (matching 'planScratchBytes' for 'OptClassic').

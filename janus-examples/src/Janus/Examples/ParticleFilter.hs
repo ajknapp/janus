@@ -44,10 +44,9 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Plot (PlotConfig (..), defaultPlotConfig, writeCSV, writeLineSVGWith)
-import Janus.Examples.Common.Tensor (runIterateWithCtx)
 import Janus.Tensor
 import Numeric (showFFloat)
 import System.FilePath ((</>))
@@ -224,24 +223,34 @@ runWithOpts opts pOpts = do
         (pfParticles pOpts, pfSteps pOpts, pfProcessNoise pOpts, pfObsNoise pOpts)
       dEnvT = bindDim "T" nSteps emptyDimEnv
       dEnvBoth = bindDim "Np" nParticles dEnvT
-  trajMat <- runTensorWith opts bCfg dEnvT generateTrajectoryTensor seed procNoise obsNoise
-  let xTrue = VS.generate nSteps (\t -> trajMat VS.! (2 * t))
-      yObs = VS.generate nSteps (\t -> trajMat VS.! (2 * t + 1))
-  p0 <- runTensorWith opts bCfg dEnvBoth pfInitParticlesTensor seed 0.5
-  (_, diags) <-
-    runIterateWithCtx @(IxDyn "T") @(IxDyn "Np") @(IxFin 2)
+      invT = 1.0 / fromIntegral nSteps
+  xTrue :&: yObs :&: diags :&: obsRMSEVec :&: filteredRMSEVec <-
+    runTensorMultiWith
       opts
       bCfg
       dEnvBoth
-      nSteps
-      (pfFilterStepTensor (lit seed) (lit procNoise) (lit obsNoise))
-      yObs
-      p0
+      ( \s pN oN ->
+          let trajMat = generateTrajectoryTensor s pN oN
+              xt = forIx @(IxDyn "T") (\t -> trajMat ! IxPair t (IxConst 0))
+              yo = forIx @(IxDyn "T") (\t -> trajMat ! IxPair t (IxConst 1))
+              p0 = pfInitParticlesTensor s 0.5
+              (_, ds) =
+                iterateStepsWithCtx @(IxDyn "T")
+                  (pfFilterStepTensor s pN oN)
+                  yo
+                  p0
+              xf = forIx @(IxDyn "T") (\t -> ds ! IxPair t (IxConst 0))
+              oR = forIx @IxUnit (\_ -> rmseTensor (lit invT) xt yo)
+              fR = forIx @IxUnit (\_ -> rmseTensor (lit invT) xt xf)
+           in xt :&: yo :&: ds :&: oR :&: fR
+      )
+      seed
+      procNoise
+      obsNoise
   let xFiltered = VS.generate nSteps (\t -> diags VS.! (2 * t))
       wSum = diags VS.! (2 * (nSteps - 1) + 1)
-      invT = 1.0 / fromIntegral nSteps
-  obsRMSE <- runTensorWith opts bCfg dEnvT rmseTensor invT xTrue yObs
-  filteredRMSE <- runTensorWith opts bCfg dEnvT rmseTensor invT xTrue xFiltered
+      obsRMSE = obsRMSEVec VS.! 0
+      filteredRMSE = filteredRMSEVec VS.! 0
   writeCSV
     (outDir </> "trajectory.csv")
     ["step", "x_true", "y_obs", "x_filtered"]

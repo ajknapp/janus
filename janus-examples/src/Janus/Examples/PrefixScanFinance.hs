@@ -59,7 +59,7 @@ import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
     mkCBuildConfig,
-    runTensorWith,
+    runTensorMultiWith,
   )
 import Janus.Examples.Common.Plot
   ( PlotConfig (..),
@@ -98,6 +98,7 @@ import Janus.Tensor
     (.==),
     (.>),
     (.>=),
+    (:&:) (..),
   )
 import Janus.Tensor.AD (grad)
 import System.FilePath ((</>))
@@ -389,7 +390,18 @@ runPrefixScanFinance opts cfg = do
       lam = fcEwmaDecay cfg
       gamma = fcRiskAversion cfg
 
-  out <- runTensorWith opts bCfg emptyDimEnv (portfolioAnalyticsKernel (lit lam)) retFlat weights
+  out :&: adGrad :&: fdGrad <-
+    runTensorMultiWith
+      opts
+      bCfg
+      emptyDimEnv
+      ( \r w ->
+          portfolioAnalyticsKernel (lit lam) r w
+            :&: grad (portfolioUtility (lit lam) (lit gamma) r) w
+            :&: portfolioUtilityFDBatch (lit lam) (lit gamma) 1.0e-6 r w
+      )
+      retFlat
+      weights
   let wealth = VS.slice 0 nDaysInt out
       runPeak = VS.slice nDaysInt nDaysInt out
       cumLogRet = VS.slice (2 * nDaysInt) nDaysInt out
@@ -429,11 +441,7 @@ runPrefixScanFinance opts cfg = do
       meanR = sum portRets / fromIntegral nDaysInt
       stdR = sqrt (sum [(r - meanR) ^ (2 :: Int) | r <- portRets] / fromIntegral nDaysInt)
       annSharpe = (meanR / max 1.0e-12 stdR) * sqrt 252.0
-
-  -- Verify AD gradient of scan-based utility w.r.t. weights vs single-launch batched central FD
-  adGrad <- runTensorWith opts bCfg emptyDimEnv (\r w -> grad (portfolioUtility (lit lam) (lit gamma) r) w) retFlat weights
-  fdGrad <- runTensorWith opts bCfg emptyDimEnv (portfolioUtilityFDBatch (lit lam) (lit gamma) 1.0e-6) retFlat weights
-  let adErr = VS.maximum (VS.zipWith (\a b -> abs (a - b) / max 1.0 (abs b)) adGrad fdGrad)
+      adErr = VS.maximum (VS.zipWith (\a b -> abs (a - b) / max 1.0 (abs b)) adGrad fdGrad)
 
   pure
     FinanceResult
