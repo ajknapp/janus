@@ -4,17 +4,17 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
 
--- | Fully Compiled In-Kernel Matrix-Free Conjugate Gradient Solver for the 2D
--- Screened Poisson / Helmholtz PDE in @Janus.Tensor@ ('TensorST').
+-- | Purely Functional Matrix-Free Conjugate Gradient Solver for the 2D
+-- Screened Poisson / Helmholtz PDE in @Janus.Tensor@.
 --
 -- Solves @(-Delta + kappa^2) u = f@ on the interior of @[0, 1]^2@ with
 -- homogeneous Dirichlet BCs on a @24 x 24@ interior grid (576 unknowns)
 -- against the manufactured exact solution @u*(x, y) = sin(pi x) sin(pi y)@:
 --
--- 1. __Zero-Host-Roundtrip 'TensorST' CG Solver__: runs the entire matrix-free
---    Conjugate Gradient loop (5-point stencil matvec, inner products via
---    'reduceST', in-place 'MTab' updates for @x, r, p, Ap@, and 'TRef' scalar
---    state) inside ONE compiled 'runTensorST' kernel!
+-- 1. __Purely Functional Matrix-Free CG__: expresses the 5-point stencil matvec
+--    ('applyScreenedPoisson'), inner products ('dot'), and vector updates
+--    ('forIx') purely functionally, iterated via 'runIterate' (and as a
+--    single-kernel 'cgSolveKernel' via 'foldTabIxWith').
 -- 2. __Exact Convergence & PDE Verification__: records residual history across
 --    CG iterations, verifies discrete residual @||A u - f||_2 < 1e-10@, and
 --    verifies @O(h^2)@ discretization error against the analytic PDE solution.
@@ -24,6 +24,7 @@ module Janus.Examples.ConjugateGradientPDE
     defaultCGPDEConfig,
     CGPDEResult (..),
     applyScreenedPoisson,
+    cgStepTensor,
     cgSolveKernel,
     runConjugateGradientPDE,
     runWith,
@@ -31,6 +32,7 @@ module Janus.Examples.ConjugateGradientPDE
   )
 where
 
+import Data.Int (Int64)
 import qualified Data.Vector.Storable as VS
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
@@ -45,30 +47,28 @@ import Janus.Examples.Common.Plot
     writeCSV,
     writeLineSVGWith,
   )
+import Janus.Examples.Common.Tensor (runIterate)
 import Janus.Tensor
   ( Expr,
-    IxExpr (IxInL, IxInR, IxOrd, IxPair),
+    IxExpr (IxConst, IxInL, IxInR, IxOrd, IxPair, IxUnit),
     IxFin,
     IxProd,
     IxSum,
+    IxUnit,
     Tab,
+    concatTab,
+    dot,
     emptyDimEnv,
+    foldTabIxWith,
     forIx,
-    forST_,
-    freezeMTab,
+    ixOrd,
+    letTab,
     lit,
-    liveMTab,
-    newMTab,
-    newTRef,
-    parForST_,
-    readTRef,
-    runTensorST,
     select,
-    sumST,
-    writeMTab,
-    writeTRef,
+    tabFromList,
     (!),
     (.<),
+    (.==),
     (.>),
   )
 import System.FilePath ((</>))
@@ -117,83 +117,61 @@ applyScreenedPoisson kappa u =
             right = select (c .< 23) (u ! IxPair (IxOrd r) (IxOrd (c + 1))) 0.0
          in (4.0 * center - up - down - left - right) * invH2 + k2 * center
 
--- | Fully compiled in-kernel matrix-free Conjugate Gradient solver inside
--- 'runTensorST', returning @concatTab uSolution residualHistory@.
+-- | Packed functional CG state: @[x (576), r (576), p (576), rsOld (1)]@.
+type CGState = IxSum (IxProd (IxFin 3) GridIx) IxUnit
+
+-- | Single purely functional matrix-free Conjugate Gradient iteration returning
+-- @(nextState, [sqrt rsOld])@ for 'runIterate' (Argobots + AVX2 SIMD on C,
+-- multi-block 1D grid + block reductions on CUDA).
+cgStepTensor ::
+  Expr Double ->
+  Expr Int64 ->
+  Tab CGState (Expr Double) ->
+  Tab (IxSum CGState (IxFin 1)) (Expr Double)
+cgStepTensor kappa _ st =
+  let x = forIx @GridIx (\ij -> st ! IxInL (IxPair (IxConst 0) ij))
+      r = forIx @GridIx (\ij -> st ! IxInL (IxPair (IxConst 1) ij))
+      p = forIx @GridIx (\ij -> st ! IxInL (IxPair (IxConst 2) ij))
+      rsOld = st ! IxInR IxUnit
+      ap = letTab (applyScreenedPoisson kappa p)
+      pAp = dot p ap
+      active = rsOld .> 1.0e-28
+      alpha = select active (rsOld / select (pAp .> 1.0e-30) pAp 1.0) 0.0
+      x' = forIx @GridIx (\ij -> (x ! ij) + alpha * (p ! ij))
+      r' = letTab (forIx @GridIx (\ij -> (r ! ij) - alpha * (ap ! ij)))
+      rsNew = dot r' r'
+      beta = select active (rsNew / select (rsOld .> 1.0e-30) rsOld 1.0) 0.0
+      p' = forIx @GridIx (\ij -> (r' ! ij) + beta * (p ! ij))
+      nextGrid =
+        forIx @(IxProd (IxFin 3) GridIx) $ \(IxPair (IxOrd ch) ij) ->
+          select (ch .== 0) (x' ! ij) (select (ch .== 1) (r' ! ij) (p' ! ij))
+      nextSt = concatTab nextGrid (forIx @IxUnit (const rsNew))
+   in concatTab nextSt (tabFromList @(IxFin 1) [sqrt rsOld])
+
+-- | Single-kernel purely functional matrix-free Conjugate Gradient solver via
+-- 'foldTabIxWith', returning @concatTab uSolution residualHistory@.
 cgSolveKernel ::
   Expr Double ->
   Tab GridIx (Expr Double) ->
   Tab (IxSum GridIx IterIx) (Expr Double)
 cgSolveKernel kappa rhs =
-  let invH2 = lit (25.0 * 25.0)
-      k2 = kappa * kappa
-      diagCoeff = 4.0 * invH2 + k2
-      -- Pack solution and residual trace via two MTab buffers inside one TensorST
-      solTab =
-        runTensorST $ do
-          xM <- newMTab (forIx @GridIx (\_ -> (0.0 :: Expr Double)))
-          rM <- newMTab rhs
-          pM <- newMTab rhs
-          apM <- newMTab (forIx @GridIx (\_ -> (0.0 :: Expr Double)))
-          histM <- newMTab (forIx @IterIx (\_ -> (0.0 :: Expr Double)))
-          rsOldRef <- newTRef (0.0 :: Expr Double)
-          pApRef <- newTRef (0.0 :: Expr Double)
-          rsNewRef <- newTRef (0.0 :: Expr Double)
-
-          -- rsOld = <r, r>
-          sumST rsOldRef $ \(ij :: IxExpr GridIx) ->
-            let rv = liveMTab rM ! ij in rv * rv
-
-          forST_ @IterIx $ \it -> do
-            rsOld <- readTRef rsOldRef
-            writeMTab histM it (sqrt rsOld)
-
-            -- Matrix-free 5-point stencil Ap = A * p (parallel across all 576 cells)
-            parForST_ @GridIx $ \ij@(IxPair (IxOrd r) (IxOrd c)) -> do
-              let pLive = liveMTab pM
-                  center = pLive ! ij
-                  up = select (r .> 0) (pLive ! IxPair (IxOrd (r - 1)) (IxOrd c)) 0.0
-                  down = select (r .< 23) (pLive ! IxPair (IxOrd (r + 1)) (IxOrd c)) 0.0
-                  left = select (c .> 0) (pLive ! IxPair (IxOrd r) (IxOrd (c - 1))) 0.0
-                  right = select (c .< 23) (pLive ! IxPair (IxOrd r) (IxOrd (c + 1))) 0.0
-              writeMTab apM ij (diagCoeff * center - (up + down + left + right) * invH2)
-
-            -- pAp = <p, Ap>
-            sumST pApRef $ \(ij :: IxExpr GridIx) ->
-              (liveMTab pM ! ij) * (liveMTab apM ! ij)
-            pAp <- readTRef pApRef
-            let active = rsOld .> 1.0e-28
-                alpha = select active (rsOld / select (pAp .> 1.0e-30) pAp 1.0) 0.0
-
-            -- x <- x + alpha * p;  r <- r - alpha * Ap (parallel across all 576 cells)
-            parForST_ @GridIx $ \ij -> do
-              let xv = liveMTab xM ! ij
-                  pv = liveMTab pM ! ij
-                  rv = liveMTab rM ! ij
-                  apv = liveMTab apM ! ij
-              writeMTab xM ij (xv + alpha * pv)
-              writeMTab rM ij (rv - alpha * apv)
-
-            -- rsNew = <r, r>
-            sumST rsNewRef $ \(ij :: IxExpr GridIx) ->
-              let rv = liveMTab rM ! ij in rv * rv
-            rsNew <- readTRef rsNewRef
-            let beta = select active (rsNew / select (rsOld .> 1.0e-30) rsOld 1.0) 0.0
-
-            -- p <- r + beta * p (parallel across all 576 cells)
-            parForST_ @GridIx $ \ij -> do
-              let rv = liveMTab rM ! ij
-                  pv = liveMTab pM ! ij
-              writeMTab pM ij (rv + beta * pv)
-            writeTRef rsOldRef rsNew
-
-          -- Pack [x (576), hist (64)] into a single output MTab of IxSum GridIx IterIx
-          outM <- newMTab (forIx @(IxSum GridIx IterIx) (\_ -> (0.0 :: Expr Double)))
-          parForST_ @GridIx $ \ij ->
-            writeMTab outM (IxInL ij) (liveMTab xM ! ij)
-          parForST_ @IterIx $ \it ->
-            writeMTab outM (IxInR it) (liveMTab histM ! it)
-          freezeMTab outM
-   in solTab
+  let zerosG = forIx @GridIx (const (0.0 :: Expr Double))
+      zerosH = forIx @IterIx (const (0.0 :: Expr Double))
+      initSt = ((zerosG, rhs, rhs), (zerosH, dot rhs rhs))
+      step it ((x, r, p), (hist, rsOld)) =
+        let ap = applyScreenedPoisson kappa p
+            pAp = dot p ap
+            active = rsOld .> 1.0e-28
+            alpha = select active (rsOld / select (pAp .> 1.0e-30) pAp 1.0) 0.0
+            x' = forIx @GridIx (\ij -> (x ! ij) + alpha * (p ! ij))
+            r' = forIx @GridIx (\ij -> (r ! ij) - alpha * (ap ! ij))
+            rsNew = dot r' r'
+            beta = select active (rsNew / select (rsOld .> 1.0e-30) rsOld 1.0) 0.0
+            p' = forIx @GridIx (\ij -> (r' ! ij) + beta * (p ! ij))
+            hist' = forIx @IterIx (\k -> select (ixOrd k .== ixOrd it) (sqrt rsOld) (hist ! k))
+         in ((x', r', p'), (hist', rsNew))
+      (sol, histFinal) = foldTabIxWith @IterIx @Double initSt step (\((x, _, _), (h, _)) -> (x, h))
+   in concatTab sol histFinal
 
 -- | Manufactured forcing @f(x, y) = (2 pi^2 + kappa^2) sin(pi x) sin(pi y)@.
 manufacturedRHS :: Double -> (VS.Vector Double, VS.Vector Double)
@@ -214,9 +192,17 @@ runConjugateGradientPDE opts cfg = do
   bCfg <- mkCBuildConfig opts
   let kappa = cgKappa cfg
       (rhsVec, exactVec) = manufacturedRHS kappa
-  packed <- runTensorWith opts bCfg emptyDimEnv (cgSolveKernel (lit kappa)) rhsVec
-  let solGrid = VS.slice 0 (24 * 24) packed
-      histVec = VS.slice (24 * 24) 64 packed
+      rs0 = VS.sum (VS.map (\v -> v * v) rhsVec)
+      initSt = VS.concat [VS.replicate (24 * 24) 0.0, rhsVec, rhsVec, VS.singleton rs0]
+  (finalSt, histVec) <-
+    runIterate @CGState @(IxFin 1)
+      opts
+      bCfg
+      emptyDimEnv
+      64
+      (cgStepTensor (lit kappa))
+      initSt
+  let solGrid = VS.slice 0 (24 * 24) finalSt
 
   -- Independently verify discrete PDE residual ||A u - f||_2 via pure stencil kernel
   auVec <- runTensorWith opts bCfg emptyDimEnv (applyScreenedPoisson (lit kappa)) solGrid

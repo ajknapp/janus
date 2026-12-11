@@ -218,6 +218,7 @@ import Janus.Tensor.IR
     fstPairE,
     ixExprDigest,
     ixExprShape,
+    liftRawNode,
     logAddExpT,
     mapExpr1,
     mapExpr2,
@@ -231,6 +232,7 @@ import Janus.Tensor.IR
     mkCast,
     mkCmp,
     mkExprOpen,
+    mkGuardedAffine,
     mkIf,
     AffineScanAttr (..),
     affineScanAttrKey,
@@ -272,7 +274,10 @@ import Janus.Tensor.Index
     IxPrism,
     IxSet (..),
     SIx (..),
+    affineDst,
+    affineSrc,
     eqSIx,
+    isoSrc,
     ixDiag,
     ixRev,
     ixReshape,
@@ -280,6 +285,7 @@ import Janus.Tensor.Index
     ixStride,
     ixSwap,
     ixWindow1D,
+    prismSrc,
     sixStaticSize,
   )
 import Janus.Tensor.Types (PrimAttrMap, emptyPrimAttrs, insertPrimAttr)
@@ -674,7 +680,15 @@ letTab tab =
 --------------------------------------------------------------------------------
 
 reindex :: (TensorScalar a) => IxMorph i j -> Tab j (Expr a) -> Tab i (Expr a)
-reindex morph tab = fromNode (TNode (\l -> mkReindex morph (unTNode (materialize tab) l)))
+reindex morph tab =
+  case memoClosedNode (materialize tab) of
+    Left raw -> fromNode (liftRawNode (mkReindex morph raw))
+    Right _ -> case morph of
+      MorphIso iso -> Tab (isoSrc iso) (\ix -> tab ! RIxApplyIso iso ix)
+      MorphPrism pr -> Tab (prismSrc pr) (\ix -> tab ! RIxApplyPrism pr ix)
+      MorphAffine aff ->
+        Tab (affineSrc aff) $ \ix ->
+          mkExprOpen (\lvl -> mkGuardedAffine aff ix lvl (unExpr (tab ! RIxVar lvl (affineDst aff)) (lvl + 1)))
 
 reindexIso :: (TensorScalar a) => IxIso i j -> Tab j (Expr a) -> Tab i (Expr a)
 reindexIso = reindex . MorphIso

@@ -16,7 +16,7 @@
 --             - p_i - 0.35 * p_{(i+1) mod 6} = 0
 -- @
 --
--- 1. __Opaque 'TensorST' Coupled Newton Solver__: solves @F(p, z*) = 0@ via
+-- 1. __Opaque Coupled Newton Solver__: solves @F(p, z*) = 0@ via
 --    10 coupled Newton iterations using 'solveLinear' on the full @6 x 6@
 --    Jacobian @dF/dz@ — completely hidden from the AD tape!
 -- 2. __Implicit Function Theorem ('implicitDiff1')__: automatically derives

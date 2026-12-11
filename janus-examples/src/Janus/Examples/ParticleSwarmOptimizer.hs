@@ -51,7 +51,7 @@ import Janus.Examples.Common.CLI
     runTensorWith,
   )
 import Janus.Examples.Common.Plot (PlotConfig (..), defaultPlotConfig, writeCSV, writeLineSVGWith)
-import Janus.Examples.Common.Tensor (clampE)
+import Janus.Examples.Common.Tensor (clampE, runIterate)
 import Janus.Tensor
 import Numeric (showEFloat, showFFloat)
 import System.FilePath ((</>))
@@ -165,36 +165,83 @@ instance Monoid (BestParticle Expr) where
         bpX1 = 0.0
       }
 
--- | Extract @[gbest_x0, gbest_x1, gbest_val]@ purely functionally using
--- core 'argminIx' (deterministic lowest-index tie-breaking).
+-- | Packed per-particle state record so 'forIx' computes PRNG draws and
+-- objective evaluation exactly once per particle before unpacking into
+-- @MatrixTab NParticles 7@.
+data ParticleRow f = ParticleRow
+  { proX0 :: !(f Double),
+    proX1 :: !(f Double),
+    proV0 :: !(f Double),
+    proV1 :: !(f Double),
+    proPb0 :: !(f Double),
+    proPb1 :: !(f Double),
+    proPbV :: !(f Double)
+  }
+  deriving stock (Generic)
+
+deriving stock instance Eq (ParticleRow Identity)
+
+deriving stock instance Show (ParticleRow Identity)
+
+instance JanusStruct ParticleRow
+
+unpackParticleRows :: Tab (IxFin NParticles) (Expr (CStruct ParticleRow)) -> MatrixTab NParticles 7 (Expr Double)
+unpackParticleRows rows =
+  let shared = letTab rows
+   in forIx @PSOState $ \(IxPair i (IxOrd col)) ->
+        let r = unpackStructE (shared ! i)
+         in select
+              (col .== 0)
+              (proX0 r)
+              ( select
+                  (col .== 1)
+                  (proX1 r)
+                  ( select
+                      (col .== 2)
+                      (proV0 r)
+                      ( select
+                          (col .== 3)
+                          (proV1 r)
+                          (select (col .== 4) (proPb0 r) (select (col .== 5) (proPb1 r) (proPbV r)))
+                      )
+                  )
+              )
+
+-- | Extract @[gbest_x0, gbest_x1, gbest_val]@ purely functionally in a single
+-- parallel monoid reduction ('foldMapIx' over 'BestParticle').
 psoGlobalBest :: MatrixTab NParticles 7 (Expr Double) -> VectorTab 3 (Expr Double)
 psoGlobalBest st =
-  let bestIx = IxOrd (argminIx @(IxFin NParticles) (\i -> st ! IxPair i (IxConst 6)))
-   in tabFromList [st ! IxPair bestIx (IxConst 4), st ! IxPair bestIx (IxConst 5), st ! IxPair bestIx (IxConst 6)]
+  let bpTab =
+        letTab $
+          forIx @IxUnit $ \_ ->
+            toStorageExpr $
+              foldMapIx @(IxFin NParticles) $ \i@(IxOrd iOrd) ->
+                BestParticle
+                  { bpVal = st ! IxPair i (IxConst 6),
+                    bpIdx = iOrd,
+                    bpX0 = st ! IxPair i (IxConst 4),
+                    bpX1 = st ! IxPair i (IxConst 5)
+                  }
+      bp = fromStorageExpr (bpTab ! IxUnit)
+   in tabFromList [bpX0 bp, bpX1 bp, bpVal bp]
 
--- | Initialize all @NParticles@ positions, velocities, and personal bests once
--- per particle via 'parForST_' (eliminates 7x redundant PRNG/objective work).
+-- | Initialize all @NParticles@ positions, velocities, and personal bests purely
+-- functionally via 'forIx' + 'ParticleRow' (eliminates 7x redundant PRNG/objective work).
 psoInitState :: PSOObjective -> Expr Word64 -> Expr Double -> Expr Double -> MatrixTab NParticles 7 (Expr Double)
-psoInitState obj seed lo hi = runTensorST $ do
-  stM <- newMTab (forIx @PSOState (const 0.0))
-  parForST_ @(IxFin NParticles) $ \i@(IxOrd iOrd) -> do
-    let k = randSplitKey seed (castT iOrd + lit 1)
-        x0 = lo + (hi - lo) * randUniform01 k (lit 0)
-        v0 = -0.5 + randUniform01 k (lit 1)
-        x1 = lo + (hi - lo) * randUniform01 k (lit 2)
-        v1 = -0.5 + randUniform01 k (lit 3)
-        fx = evalObjective2D obj x0 x1
-    writeMTab stM (IxPair i (IxConst 0)) x0
-    writeMTab stM (IxPair i (IxConst 1)) x1
-    writeMTab stM (IxPair i (IxConst 2)) v0
-    writeMTab stM (IxPair i (IxConst 3)) v1
-    writeMTab stM (IxPair i (IxConst 4)) x0
-    writeMTab stM (IxPair i (IxConst 5)) x1
-    writeMTab stM (IxPair i (IxConst 6)) fx
-  freezeMTab stM
+psoInitState obj seed lo hi =
+  unpackParticleRows $
+    forIx @(IxFin NParticles) $ \(IxOrd iOrd) ->
+      let k = randSplitKey seed (castT iOrd + lit 1)
+          x0 = lo + (hi - lo) * randUniform01 k (lit 0)
+          v0 = -0.5 + randUniform01 k (lit 1)
+          x1 = lo + (hi - lo) * randUniform01 k (lit 2)
+          v1 = -0.5 + randUniform01 k (lit 3)
+          fx = evalObjective2D obj x0 x1
+       in packStructE (ParticleRow x0 x1 v0 v1 x0 x1 fx)
 
 -- | Synchronous PSO update step returning @concatTab nextState nextGlobalBest@,
--- computing each particle's PRNG and objective once via 'parForST_'.
+-- computing each particle's PRNG and objective once purely functionally via
+-- 'forIx' + 'ParticleRow'.
 psoStepTensor ::
   PSOObjective ->
   Expr Word64 ->
@@ -208,124 +255,43 @@ psoStepTensor ::
   MatrixTab NParticles 7 (Expr Double) ->
   Tab (IxSum PSOState (IxFin 3)) (Expr Double)
 psoStepTensor obj seed w c1 c2 lo hi vMax t st =
-  let gCur = psoGlobalBest st
+  let gCur = letTab (psoGlobalBest st)
       gb0 = gCur ! IxConst 0
       gb1 = gCur ! IxConst 1
       stepKey = randSplitKey seed (castT (t + 1))
-      nextSt = runTensorST $ do
-        outM <- newMTab (forIx @PSOState (const 0.0))
-        parForST_ @(IxFin NParticles) $ \i@(IxOrd iOrd) -> do
-          let k = randSplitKey stepKey (castT iOrd + lit 1)
-              x0 = st ! IxPair i (IxConst 0)
-              x1 = st ! IxPair i (IxConst 1)
-              v0 = st ! IxPair i (IxConst 2)
-              v1 = st ! IxPair i (IxConst 3)
-              pb0 = st ! IxPair i (IxConst 4)
-              pb1 = st ! IxPair i (IxConst 5)
-              pbv = st ! IxPair i (IxConst 6)
-              upd d x v pb gb =
-                let r1 = randUniform01 k (lit (2 * d))
-                    r2 = randUniform01 k (lit (2 * d + 1))
-                    v' = clampE (-vMax) vMax (w * v + c1 * r1 * (pb - x) + c2 * r2 * (gb - x))
-                 in (clampE lo hi (x + v'), v')
-              (nx0, nv0) = upd 0 x0 v0 pb0 gb0
-              (nx1, nv1) = upd 1 x1 v1 pb1 gb1
-              fx = evalObjective2D obj nx0 nx1
-              better = fx .< pbv
-          writeMTab outM (IxPair i (IxConst 0)) nx0
-          writeMTab outM (IxPair i (IxConst 1)) nx1
-          writeMTab outM (IxPair i (IxConst 2)) nv0
-          writeMTab outM (IxPair i (IxConst 3)) nv1
-          writeMTab outM (IxPair i (IxConst 4)) (select better nx0 pb0)
-          writeMTab outM (IxPair i (IxConst 5)) (select better nx1 pb1)
-          writeMTab outM (IxPair i (IxConst 6)) (select better fx pbv)
-        freezeMTab outM
+      nextSt =
+        letTab $
+          unpackParticleRows $
+            forIx @(IxFin NParticles) $ \i@(IxOrd iOrd) ->
+              let k = randSplitKey stepKey (castT iOrd + lit 1)
+                  x0 = st ! IxPair i (IxConst 0)
+                  x1 = st ! IxPair i (IxConst 1)
+                  v0 = st ! IxPair i (IxConst 2)
+                  v1 = st ! IxPair i (IxConst 3)
+                  pb0 = st ! IxPair i (IxConst 4)
+                  pb1 = st ! IxPair i (IxConst 5)
+                  pbv = st ! IxPair i (IxConst 6)
+                  upd d x v pb gb =
+                    let r1 = randUniform01 k (lit (2 * d))
+                        r2 = randUniform01 k (lit (2 * d + 1))
+                        v' = clampE (-vMax) vMax (w * v + c1 * r1 * (pb - x) + c2 * r2 * (gb - x))
+                     in (clampE lo hi (x + v'), v')
+                  (nx0, nv0) = upd 0 x0 v0 pb0 gb0
+                  (nx1, nv1) = upd 1 x1 v1 pb1 gb1
+                  fx = evalObjective2D obj nx0 nx1
+                  better = fx .< pbv
+               in packStructE
+                    ( ParticleRow
+                        nx0
+                        nx1
+                        nv0
+                        nv1
+                        (select better nx0 pb0)
+                        (select better nx1 pb1)
+                        (select better fx pbv)
+                    )
       gNext = psoGlobalBest nextSt
    in concatTab nextSt gNext
-
--- | Single-kernel full PSO execution (init + @NSteps@ iterations) using
--- 'parForST_' and parallel 'reduceST' with zero CUDA host round-trips and zero
--- redundant global-best rescans.
-psoRunKernel ::
-  PSOObjective ->
-  Expr Word64 ->
-  Expr Double ->
-  Expr Double ->
-  Expr Double ->
-  Expr Double ->
-  Expr Double ->
-  Expr Double ->
-  MatrixTab 151 3 (Expr Double)
-psoRunKernel obj seed w c1 c2 lo hi vMax = runTensorST $ do
-  stM <- newMTab (forIx @PSOState (const 0.0))
-  traceM <- newMTab (forIx @(IxProd (IxFin 151) (IxFin 3)) (const 0.0))
-  bestRef <- newTRef (toStorageExpr (mempty :: BestParticle Expr))
-
-  let recordBest rowIx = do
-        reduceST bestRef $ \i@(IxOrd iOrd) ->
-          BestParticle
-            { bpVal = liveMTab stM ! IxPair i (IxConst 6),
-              bpIdx = iOrd,
-              bpX0 = liveMTab stM ! IxPair i (IxConst 4),
-              bpX1 = liveMTab stM ! IxPair i (IxConst 5)
-            }
-        bp <- fromStorageExpr <$> readTRef bestRef
-        writeMTab traceM (IxPair rowIx (IxConst 0)) (bpX0 bp)
-        writeMTab traceM (IxPair rowIx (IxConst 1)) (bpX1 bp)
-        writeMTab traceM (IxPair rowIx (IxConst 2)) (bpVal bp)
-
-  -- Step 0: initialize swarm in parallel once per particle
-  parForST_ @(IxFin NParticles) $ \i@(IxOrd iOrd) -> do
-    let k = randSplitKey seed (castT iOrd + lit 1)
-        x0 = lo + (hi - lo) * randUniform01 k (lit 0)
-        v0 = -0.5 + randUniform01 k (lit 1)
-        x1 = lo + (hi - lo) * randUniform01 k (lit 2)
-        v1 = -0.5 + randUniform01 k (lit 3)
-        fx = evalObjective2D obj x0 x1
-    writeMTab stM (IxPair i (IxConst 0)) x0
-    writeMTab stM (IxPair i (IxConst 1)) x1
-    writeMTab stM (IxPair i (IxConst 2)) v0
-    writeMTab stM (IxPair i (IxConst 3)) v1
-    writeMTab stM (IxPair i (IxConst 4)) x0
-    writeMTab stM (IxPair i (IxConst 5)) x1
-    writeMTab stM (IxPair i (IxConst 6)) fx
-  recordBest (IxConst 0)
-
-  -- Steps 1..NSteps: synchronous parallel particle update + parallel reduceST
-  forST_ @(IxFin NSteps) $ \(IxOrd tOrd) -> do
-    bpCur <- fromStorageExpr <$> readTRef bestRef
-    let gb0 = bpX0 bpCur
-        gb1 = bpX1 bpCur
-        stepKey = randSplitKey seed (castT (tOrd + 1))
-    parForST_ @(IxFin NParticles) $ \i@(IxOrd iOrd) -> do
-      let stLive = liveMTab stM
-          k = randSplitKey stepKey (castT iOrd + lit 1)
-          x0 = stLive ! IxPair i (IxConst 0)
-          x1 = stLive ! IxPair i (IxConst 1)
-          v0 = stLive ! IxPair i (IxConst 2)
-          v1 = stLive ! IxPair i (IxConst 3)
-          pb0 = stLive ! IxPair i (IxConst 4)
-          pb1 = stLive ! IxPair i (IxConst 5)
-          pbv = stLive ! IxPair i (IxConst 6)
-          upd d x v pb gb =
-            let r1 = randUniform01 k (lit (2 * d))
-                r2 = randUniform01 k (lit (2 * d + 1))
-                v' = clampE (-vMax) vMax (w * v + c1 * r1 * (pb - x) + c2 * r2 * (gb - x))
-             in (clampE lo hi (x + v'), v')
-          (nx0, nv0) = upd 0 x0 v0 pb0 gb0
-          (nx1, nv1) = upd 1 x1 v1 pb1 gb1
-          fx = evalObjective2D obj nx0 nx1
-          better = fx .< pbv
-      writeMTab stM (IxPair i (IxConst 0)) nx0
-      writeMTab stM (IxPair i (IxConst 1)) nx1
-      writeMTab stM (IxPair i (IxConst 2)) nv0
-      writeMTab stM (IxPair i (IxConst 3)) nv1
-      writeMTab stM (IxPair i (IxConst 4)) (select better nx0 pb0)
-      writeMTab stM (IxPair i (IxConst 5)) (select better nx1 pb1)
-      writeMTab stM (IxPair i (IxConst 6)) (select better fx pbv)
-    recordBest (IxOrd (tOrd + 1))
-
-  freezeMTab traceM
 
 runPSOWith :: CommonOpts -> PSOConfig -> IO PSOResult
 runPSOWith opts cfg = do
@@ -333,22 +299,36 @@ runPSOWith opts cfg = do
   let seed = fromMaybe 42 (optSeed opts)
       nParticles = fromIntegral (natVal (Proxy @NParticles)) :: Int
       nSteps = fromIntegral (natVal (Proxy @NSteps)) :: Int
-  traceVec <-
-    runTensorWith opts bCfg emptyDimEnv (psoRunKernel (psoObjective cfg))
+  initSt <-
+    runTensorWith opts bCfg emptyDimEnv (psoInitState (psoObjective cfg))
       seed
-      (psoInertia cfg)
-      (psoCognitive cfg)
-      (psoSocial cfg)
       (psoBoundLow cfg)
       (psoBoundHigh cfg)
-      (psoVelMax cfg)
-  let step0 = PSOStep 0 (traceVec VS.! 0) (traceVec VS.! 1) (traceVec VS.! 2)
+  g0 <- runTensorWith opts bCfg emptyDimEnv psoGlobalBest initSt
+  (_, diags) <-
+    runIterate @PSOState @(IxFin 3)
+      opts
+      bCfg
+      emptyDimEnv
+      nSteps
+      ( psoStepTensor
+          (psoObjective cfg)
+          (lit seed)
+          (lit (psoInertia cfg))
+          (lit (psoCognitive cfg))
+          (lit (psoSocial cfg))
+          (lit (psoBoundLow cfg))
+          (lit (psoBoundHigh cfg))
+          (lit (psoVelMax cfg))
+      )
+      initSt
+  let step0 = PSOStep 0 (g0 VS.! 0) (g0 VS.! 1) (g0 VS.! 2)
       steps =
         step0
-          : [ PSOStep t (traceVec VS.! (3 * t)) (traceVec VS.! (3 * t + 1)) (traceVec VS.! (3 * t + 2))
+          : [ PSOStep t (diags VS.! (3 * (t - 1))) (diags VS.! (3 * (t - 1) + 1)) (diags VS.! (3 * (t - 1) + 2))
               | t <- [1 .. nSteps]
             ]
-      lastStep = PSOStep nSteps (traceVec VS.! (3 * nSteps)) (traceVec VS.! (3 * nSteps + 1)) (traceVec VS.! (3 * nSteps + 2))
+      lastStep = last steps
   pure
     PSOResult
       { prSeed = seed,

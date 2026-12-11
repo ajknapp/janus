@@ -18,7 +18,7 @@
 --             + 0.5 * sum_j exp(rho_j) * w_j^2
 -- @
 --
--- 1. __Opaque Inner Newton Solver ('TensorST' + 'choleskySolve')__: solves
+-- 1. __Opaque Inner Newton Solver (functional 'runIterateWithCtx' + 'choleskySolve')__: solves
 --    @w*(rho) = argmin_w L(rho, w)@ to machine precision in 8 damped Newton
 --    steps without recording a tape.
 -- 2. __Variational / Envelope Theorem ('stationaryValue1Scalar')__: wraps the

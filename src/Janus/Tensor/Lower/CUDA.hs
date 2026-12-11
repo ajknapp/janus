@@ -3086,6 +3086,7 @@ isCoalesceableSerialST stmt =
     checkStmt :: IS.IntSet -> STStmt -> (Bool, Bool)
     checkStmt loc = \case
       STNewRef {} -> (False, False)
+      STWriteRef _ (EReduce {}) -> (False, False)
       STWriteRef rid _ -> (IS.member rid loc, False)
       STNewMTab {} -> (False, False)
       STWriteMTab {} -> (True, True)
@@ -3232,6 +3233,7 @@ evalSTStmtsCUDACoopWithPlan stPlan kind pBlk synced extraBuf extraOff env inits 
                               syncBlock,
                             True
                           )
+      STWriteRef _ (EReduce {}) -> Nothing
       STWriteRef rid (valE :: RawExpr b) ->
         withJanusType @b @e $
           case IM.lookup rid (leSTRefs env) of
@@ -3256,12 +3258,23 @@ evalSTStmtsCUDACoopWithPlan stPlan kind pBlk synced extraBuf extraOff env inits 
 
     evalOne :: STStmt -> m (LowerEnv m e, Int, Bool, IS.IntSet)
     evalOne = \case
+      STNewRef rid (EReduce _ mon sh v bodyE :: RawExpr b) ->
+        withJanusType @b @e $ do
+          unless synced syncBlock
+          r <- newRef (scalarZeroE (Proxy @b))
+          let env' = env {leSTRefs = IM.insert rid (SomeRef r) (leSTRefs env)}
+          cudaCoopSTReduce pBlk mon sh v bodyE rid env'
+          pure (env', extraOff, True, aliased)
       STNewRef rid (initE :: RawExpr b) ->
         withJanusType @b @e $ do
           v <- evalExprE env initE
           r <- newRef v
           let synced' = synced && not (exprReadsMTab initE)
           pure (env {leSTRefs = IM.insert rid (SomeRef r) (leSTRefs env)}, extraOff, synced', aliased)
+      STWriteRef rid (EReduce _ mon sh v bodyE :: RawExpr b) -> do
+        unless synced syncBlock
+        cudaCoopSTReduce pBlk mon sh v bodyE rid env
+        pure (env, extraOff, True, aliased)
       STWriteRef rid (valE :: RawExpr b) ->
         withJanusType @b @e $ do
           v <- evalExprE env valE

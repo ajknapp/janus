@@ -7,19 +7,21 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
 
--- | Nocedal & Wright BFGS quasi-Newton optimizer in @Janus.Tensor@ (ported
--- from Dex @bfgs.dx@).
+-- | Nocedal & Wright BFGS quasi-Newton optimizer in purely functional
+-- @Janus.Tensor@ (ported from Dex @bfgs.dx@).
 --
--- Evaluates values and gradients via reverse-mode AD ('valueAndGrad') and
--- updates the inverse Hessian via pure tensor contractions ('matvec', 'dot',
--- 'outer', 'transposeTab'). Uses 'compileTensor' inside 'CmdParWorker' to
--- avoid manual IR building/lowering boilerplate.
+-- Evaluates values and gradients via reverse-mode AD ('valueAndGrad'),
+-- searches all Armijo backtracking step sizes concurrently via parallel
+-- 'minIx' over @IxDyn "LS"@, updates the inverse Hessian via pure contractions
+-- ('matvec', 'dot', 'outer', 'transposeTab'), and iterates uniformly across
+-- C, IO, and CUDA backends via 'runIterate' / 'runIterateWithCtx'.
 module Janus.Examples.BFGS
   ( RosenDim,
     LogRegN,
     LogRegD,
     LogRegC,
     LogRegDim,
+    BFGSState,
     BFGSConfig (..),
     defaultBFGSConfig,
     validateBFGSConfig,
@@ -35,7 +37,7 @@ module Janus.Examples.BFGS
     eyeTensor,
     bfgsSearchDirTensor,
     bfgsUpdateHTensor,
-    bfgsMinimizeJanus,
+    bfgsStepTensor,
     bfgsMinimize,
     runBFGSWith,
     runBFGS,
@@ -43,55 +45,47 @@ module Janus.Examples.BFGS
   )
 where
 
-import Data.Functor.Identity (Identity (..))
 import Data.Int (Int64)
 import Data.List (intercalate)
 import Data.Maybe (fromMaybe)
 import Data.Proxy (Proxy (..))
 import qualified Data.Vector.Storable as VS
-import qualified Data.Vector.Storable.Mutable as VSM
 import Data.Word (Word64)
-import Foreign.Ptr (Ptr)
 import GHC.TypeNats (natVal)
-import Janus.Backend.C (withJanusC)
 import Janus.Backend.C.Build (CBuildConfig)
-import Janus.Backend.C.LinuxX86_64 (LinuxX86_64, LinuxX86_64CCSE, LinuxX86_64CMCSE)
-import Janus.Command.Cond (ifThenElseM_)
-import Janus.Command.Memory (CmdDynamicAligned (..), CmdMem (..), CmdStorable (..), ExpSized (..))
-import Janus.Command.Parallel.SIMD (CmdParSIMDWorker)
-import Janus.Command.Range (CmdRange (..))
-import Janus.Command.Ref (CmdRef (..))
-import Janus.Command.While (whileM)
-import Janus.Constraints (withJanusType)
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
-    ExampleBackend (..),
     ensureOutputDir,
     mkCBuildConfig,
-    mkCUDACompileConfig,
-    mkCompileConfig,
     runTensorWith,
   )
 import Janus.Examples.Common.Plot (PlotConfig (..), defaultPlotConfig, writeCSV, writeLineSVGWith)
-import Janus.Expression.Bool (ExpBool (..))
-import Janus.Expression.Cast (ExpFloatingCast (..), ExpPtrCast (..))
-import Janus.Expression.Cond (ExpCond (..))
-import Janus.Expression.Eq (ExpEq (..))
-import Janus.Expression.Ord (ExpOrd (..))
+import Janus.Examples.Common.Tensor (runIterate, runIterateWithCtx)
 import Janus.Tensor
 import Janus.Tensor.AD (valueAndGrad)
 import Numeric (showEFloat, showFFloat)
 import System.FilePath ((</>))
 
 type RosenDim = 2
+
 type LogRegN = 64
+
 type LogRegD = 4
+
 type LogRegC = 3
+
 type LogRegDim = 12
 
 type LogRegX = IxProd (IxFin LogRegN) (IxFin LogRegD)
+
 type LogRegW = IxProd (IxFin LogRegD) (IxFin LogRegC)
+
 type LogRegLabels = IxFin LogRegN
+
+type LogRegCtx = IxSum LogRegX LogRegLabels
+
+-- | Packed BFGS iterate state: @[x (d), g (d), H (d*d), fCur, gNorm, active]@.
+type BFGSState i = IxSum (IxSum i i) (IxSum (IxProd i i) (IxFin 3))
 
 data BFGSConfig = BFGSConfig
   { bfgsGtol :: !Double,
@@ -240,185 +234,127 @@ bfgsUpdateHTensor hMat s y =
       hSym = forIx (\p -> 0.5 * ((hRaw ! p) + (hRawT ! p)))
    in forIx (\p -> select valid (hSym ! p) (hMat ! p))
 
--- | Nocedal & Wright BFGS with Armijo backtracking line search compiled via
--- 'compileTensorSIMD' inside 'CmdParSIMDWorker' (AVX/SIMD + Argobots parallel
--- lowering, O(1) inverse-Hessian pointer ping-pong, and objective-only Armijo
--- backtracking).
-bfgsMinimizeJanus ::
-  forall i m e.
-  (IxSet i, CmdParSIMDWorker m e) =>
+-- | Purely functional Nocedal & Wright BFGS iteration with parallel Armijo
+-- backtracking line search over @IxDyn "LS"@ (@maxLS + 1@ trial steps
+-- evaluated concurrently via 'forIx' + 'minIx').
+bfgsStepTensor ::
+  forall i.
+  (IxSet i) =>
   (Tab i (Expr Double) -> Expr Double) ->
-  e Int64 ->
-  e Int64 ->
-  e Double ->
-  e (Ptr Double) ->
-  e (Ptr Double) ->
-  e (Ptr Double) ->
-  e (Ptr Double) ->
-  m ()
-bfgsMinimizeJanus = bfgsMinimizeJanusWith @i defaultCompileConfig
+  Expr Double ->
+  Expr Int64 ->
+  Tab (BFGSState i) (Expr Double) ->
+  Tab (IxSum (BFGSState i) (IxFin 4)) (Expr Double)
+bfgsStepTensor objFn gtol it st =
+  let x = forIx @i (\k -> st ! IxInL (IxInL k))
+      g = forIx @i (\k -> st ! IxInL (IxInR k))
+      hMat = forIx @(IxProd i i) (\p -> st ! IxInR (IxInL p))
+      fCur = st ! IxInR (IxInR (IxConst 0))
+      gNorm = st ! IxInR (IxInR (IxConst 1))
+      active = st ! IxInR (IxInR (IxConst 2))
+      isFinE v = (v - v) .== 0.0
+      shouldRun = (active .> 0.5) .&& (gNorm .> gtol)
 
-bfgsMinimizeJanusWith ::
-  forall i m e.
-  (IxSet i, CmdParSIMDWorker m e) =>
-  CompileConfig ->
-  (Tab i (Expr Double) -> Expr Double) ->
-  e Int64 ->
-  e Int64 ->
-  e Double ->
-  e (Ptr Double) ->
-  e (Ptr Double) ->
-  e (Ptr Double) ->
-  e (Ptr Double) ->
-  m ()
-bfgsMinimizeJanusWith cCfg objFn =
-  let !evalF = compileTensorSIMD cCfg emptyDimEnv objFn
-      !evalVG = compileTensorSIMD cCfg emptyDimEnv (evalValueAndGradPacked objFn)
-   in bfgsLoopJanus @i cCfg evalF evalVG
+      pRaw = letTab (bfgsSearchDirTensor hMat g)
+      slopeRaw = dot g pRaw
+      badDir = bnot (isFinE slopeRaw) .|| (slopeRaw .>= 0.0)
+      hEff = forIx @(IxProd i i) (\p -> select badDir (eyeTensor @i ! p) (hMat ! p))
+      pEff = letTab (forIx @i (\k -> select badDir (negate (g ! k)) (pRaw ! k)))
+      slopeEff = select badDir (negate (gNorm * gNorm)) slopeRaw
 
-bfgsLoopJanus ::
-  forall i m e.
-  (IxSet i, CmdParSIMDWorker m e) =>
-  CompileConfig ->
-  (TensorView e i Double -> m (e Double)) ->
-  (TensorView e i Double -> TensorView e (IxSum IxUnit i) Double -> m ()) ->
-  e Int64 ->
-  e Int64 ->
-  e Double ->
-  e (Ptr Double) ->
-  e (Ptr Double) ->
-  e (Ptr Double) ->
-  e (Ptr Double) ->
-  m ()
-bfgsLoopJanus cCfg evalF evalVG nMaxIters nMaxLS gtol x0Ptr outTrace outSummary outFinalX =
-  withJanusType @Double @e $
-    withJanusType @Int64 @e $ do
-      let dimStatic = fromMaybe 0 (sixStaticSize (six @i))
-          dimE = fromIntegral (fromIntegral dimStatic :: Int64) :: e Int64
-          dBytes = sizeOf (Proxy @Double)
-          withBuf nElems k = do
-            raw <- alignedMalloc (nElems * dBytes) 64
-            res <- k (fromVoidPtr raw :: e (Ptr Double))
-            free raw
-            pure res
-          !evalDir = compileTensorSIMD cCfg emptyDimEnv (bfgsSearchDirTensor @i)
-          !evalUpdH = compileTensorSIMD cCfg emptyDimEnv (bfgsUpdateHTensor @i)
-          !evalNorm = compileTensorSIMD cCfg emptyDimEnv (norm @i @Double)
-          !evalDot = compileTensorSIMD cCfg emptyDimEnv (dot @i @Double)
-          setEye hP scaleVal =
-            rangeM 0 dimE $ \r ->
-              rangeM 0 dimE $ \c ->
-                pokeElemOff hP (ifThenElse (r `eq` c) scaleVal 0.0) (r * dimE + c)
-          copyBuf n src dst = rangeM 0 n $ \k -> peekElemOff src k >>= \v -> pokeElemOff dst v k
-      withBuf dimE $ \xPtr ->
-        withBuf dimE $ \xTryPtr ->
-          withBuf dimE $ \gPtr ->
-            withBuf dimE $ \pPtr ->
-              withBuf dimE $ \sPtr ->
-                withBuf dimE $ \yPtr ->
-                  withBuf (dimE * dimE) $ \hBuf0 ->
-                    withBuf (dimE * dimE) $ \hBuf1 ->
-                      withBuf (dimE + 1) $ \vgPtr -> do
-                        let mkV = mkTensorView (six @i)
-                            mkM = mkTensorView (six @(IxProd i i))
-                            (xV, xTryV, gV, pV, sV, yV) = (mkV xPtr, mkV xTryPtr, mkV gPtr, mkV pPtr, mkV sPtr, mkV yPtr)
-                            vgV = mkTensorView (six @(IxSum IxUnit i)) vgPtr
-                        copyBuf dimE x0Ptr xPtr
-                        setEye hBuf0 1.0
-                        hCurRef <- newRef hBuf0
-                        hNxtRef <- newRef hBuf1
-                        evalVG xV vgV
-                        f0 <- peekElemOff vgPtr 0
-                        rangeM 0 dimE $ \k -> peekElemOff vgPtr (1 + k) >>= \gk -> pokeElemOff gPtr gk k
-                        gNorm0 <- evalNorm gV
-                        fCurRef <- newRef f0
-                        gNormRef <- newRef gNorm0
-                        iterRef <- newRef (0 :: e Int64)
-                        whileM true $ \cont -> do
-                          it <- readRef iterRef
-                          gn <- readRef gNormRef
-                          ifThenElseM_
-                            ((it `ge` nMaxIters) `lor` (gn `le` gtol))
-                            (writeRef cont false)
-                            $ do
-                              hCurP <- readRef hCurRef
-                              evalDir (mkM hCurP) gV pV
-                              slope0 <- evalDot gV pV
-                              slopeRef <- newRef slope0
-                              let slopeFin = (slope0 - slope0) `eq` (0.0 :: e Double)
-                              ifThenElseM_
-                                (lnot slopeFin `lor` (slope0 `ge` 0.0))
-                                ( do
-                                    setEye hCurP 1.0
-                                    rangeM 0 dimE $ \k -> peekElemOff gPtr k >>= \gk -> pokeElemOff pPtr (negate gk) k
-                                    writeRef slopeRef (negate (gn * gn))
-                                )
-                                (pure ())
-                              alphaRef <- newRef (1.0 :: e Double)
-                              lsRef <- newRef (0 :: e Int64)
-                              acceptedRef <- newRef false
-                              fCurVal <- readRef fCurRef
-                              slopeVal <- readRef slopeRef
-                              -- Objective-only Armijo backtracking (avoids wasted AD passes on rejected steps)
-                              whileM true $ \lsCont -> do
-                                ls <- readRef lsRef
-                                ifThenElseM_
-                                  (ls `gt` nMaxLS)
-                                  (writeRef lsCont false)
-                                  $ do
-                                    alpha <- readRef alphaRef
-                                    rangeM 0 dimE $ \k -> do
-                                      xk <- peekElemOff xPtr k
-                                      pk <- peekElemOff pPtr k
-                                      pokeElemOff xTryPtr (xk + alpha * pk) k
-                                    fTry <- evalF xTryV
-                                    let armijoOk = ((fTry - fTry) `eq` (0.0 :: e Double)) `land` (fTry `le` (fCurVal + 1.0e-4 * alpha * slopeVal))
-                                    ifThenElseM_
-                                      armijoOk
-                                      (writeRef acceptedRef true >> writeRef lsCont false)
-                                      (writeRef alphaRef (0.5 * alpha) >> writeRef lsRef (ls + 1))
-                              acc <- readRef acceptedRef
-                              ifThenElseM_
-                                (lnot acc)
-                                (writeRef cont false)
-                                $ do
-                                  alphaAcc <- readRef alphaRef
-                                  -- Single valueAndGrad evaluation at the accepted iterate
-                                  evalVG xTryV vgV
-                                  fNew <- peekElemOff vgPtr 0
-                                  rangeM 0 dimE $ \k -> do
-                                    xk <- peekElemOff xPtr k
-                                    xnk <- peekElemOff xTryPtr k
-                                    gk <- peekElemOff gPtr k
-                                    gnk <- peekElemOff vgPtr (1 + k)
-                                    pokeElemOff sPtr (xnk - xk) k
-                                    pokeElemOff yPtr (gnk - gk) k
-                                    pokeElemOff xPtr xnk k
-                                    pokeElemOff gPtr gnk k
-                                  gNormNew <- evalNorm gV
-                                  ysVal <- evalDot yV sV
-                                  yyVal <- evalDot yV yV
-                                  ifThenElseM_
-                                    ((it `eq` 0) `land` (ysVal `gt` 1.0e-14) `land` (yyVal `gt` 1.0e-14))
-                                    (setEye hCurP (ysVal / yyVal))
-                                    (pure ())
-                                  hNxtP <- readRef hNxtRef
-                                  evalUpdH (mkM hCurP) sV yV (mkM hNxtP)
-                                  -- O(1) pointer ping-pong swap instead of O(d^2) copy
-                                  writeRef hCurRef hNxtP
-                                  writeRef hNxtRef hCurP
-                                  writeRef fCurRef fNew
-                                  writeRef gNormRef gNormNew
-                                  let rowBase = 3 * it
-                                  pokeElemOff outTrace fNew rowBase
-                                  pokeElemOff outTrace gNormNew (rowBase + 1)
-                                  pokeElemOff outTrace alphaAcc (rowBase + 2)
-                                  writeRef iterRef (it + 1)
-                        readRef fCurRef >>= \v -> pokeElemOff outSummary v 0
-                        readRef gNormRef >>= \v -> pokeElemOff outSummary v 1
-                        readRef iterRef >>= \v -> pokeElemOff outSummary (toFloating v) 2
-                        pokeElemOff outSummary f0 3
-                        copyBuf dimE xPtr outFinalX
+      -- Evaluate all maxLS + 1 Armijo candidates in parallel and take smallest accepting k
+      lsSize = shapeSize @(IxDyn "LS")
+      armijoFlags =
+        letTab $
+          forIx @(IxDyn "LS") $ \(IxOrd k) ->
+            let alpha = 0.5 ** castT k
+                xCand = forIx @i (\j -> (x ! j) + alpha * (pEff ! j))
+                fTry = objFn xCand
+                ok = isFinE fTry .&& (fTry .<= fCur + 1.0e-4 * alpha * slopeEff)
+             in select ok k lsSize
+      bestK = minIx @(IxDyn "LS") (armijoFlags !)
+      accepted = shouldRun .&& (bestK .< lsSize)
+      alphaAcc = 0.5 ** castT (select accepted bestK 0)
+      xTry = letTab (forIx @i (\j -> (x ! j) + select accepted alphaAcc 0.0 * (pEff ! j)))
+
+      (fTryVal, gTryTab) = valueAndGrad objFn xTry
+      gTry = letTab gTryTab
+      sVec = forIx @i (\j -> (xTry ! j) - (x ! j))
+      yVec = forIx @i (\j -> (gTry ! j) - (g ! j))
+      ysVal = dot yVec sVec
+      yyVal = dot yVec yVec
+      doScale0 = (it .== 0) .&& (ysVal .> 1.0e-14) .&& (yyVal .> 1.0e-14)
+      scale0 = ysVal / select doScale0 yyVal 1.0
+      hBase = forIx @(IxProd i i) (\p -> select doScale0 ((eyeTensor @i ! p) * scale0) (hEff ! p))
+      hUpd = bfgsUpdateHTensor hBase sVec yVec
+
+      xNext = forIx @i (\j -> select accepted (xTry ! j) (x ! j))
+      gNext = forIx @i (\j -> select accepted (gTry ! j) (g ! j))
+      hNext = forIx @(IxProd i i) (\p -> select accepted (hUpd ! p) (hMat ! p))
+      fNext = select accepted fTryVal fCur
+      gNormNext = select accepted (norm gTry) gNorm
+      activeNext = select accepted 1.0 0.0
+      didStep = select accepted 1.0 0.0
+      nextSt =
+        concatTab
+          (concatTab xNext gNext)
+          (concatTab hNext (tabFromList @(IxFin 3) [fNext, gNormNext, activeNext]))
+      diag = tabFromList @(IxFin 4) [fNext, gNormNext, select accepted alphaAcc 0.0, didStep]
+   in concatTab nextSt diag
+
+buildInitBFGSState :: Int -> VS.Vector Double -> VS.Vector Double -> (Double, VS.Vector Double)
+buildInitBFGSState dimVal x0Vec vg0 =
+  let f0 = vg0 VS.! 0
+      g0 = VS.slice 1 dimVal vg0
+      gNorm0 = sqrt (VS.sum (VS.map (\v -> v * v) g0))
+      eyeInit = VS.generate (dimVal * dimVal) (\idx -> if idx `div` dimVal == idx `mod` dimVal then 1.0 else 0.0)
+      initSt = VS.concat [x0Vec, g0, eyeInit, VS.fromList [f0, gNorm0, 1.0]]
+   in (f0, initSt)
+
+finalizeBFGSResult ::
+  String ->
+  Int ->
+  Int ->
+  Double ->
+  Double ->
+  VS.Vector Double ->
+  VS.Vector Double ->
+  IO BFGSRunResult
+finalizeBFGSResult probName dimVal maxIters gtol initF finalSt diags = do
+  let isFin x = not (isNaN x || isInfinite x)
+  if not (VS.all isFin finalSt && VS.all isFin diags)
+    then ioError (userError ("BFGS produced non-finite values on " ++ probName))
+    else pure ()
+  let finalXVec = VS.slice 0 dimVal finalSt
+      metaOff = 2 * dimVal + dimVal * dimVal
+      finalF = cleanZero (finalSt VS.! metaOff)
+      finalGN = cleanZero (finalSt VS.! (metaOff + 1))
+      acceptedRows =
+        [ BFGSStepRecord
+            (k + 1)
+            (cleanZero (diags VS.! (4 * k)))
+            (cleanZero (diags VS.! (4 * k + 1)))
+            (cleanZero (diags VS.! (4 * k + 2)))
+          | k <- [0 .. maxIters - 1],
+            diags VS.! (4 * k + 3) > 0.5
+        ]
+      itersDone = length acceptedRows
+      traceRows =
+        if itersDone <= 0
+          then [BFGSStepRecord 0 (cleanZero initF) finalGN 0.0]
+          else acceptedRows
+  pure
+    BFGSRunResult
+      { bfrProblem = probName,
+        bfrDim = dimVal,
+        bfrIters = itersDone,
+        bfrConverged = finalGN <= gtol,
+        bfrInitialLoss = cleanZero initF,
+        bfrFinalLoss = finalF,
+        bfrGradNorm = finalGN,
+        bfrFinalPoint = [cleanZero (finalXVec VS.! k) | k <- [0 .. dimVal - 1]],
+        bfrTrace = traceRows
+      }
 
 bfgsMinimize ::
   forall i.
@@ -434,157 +370,25 @@ bfgsMinimize opts bCfg cfg objFn x0Vec probName = do
   _ <- either (ioError . userError) pure (validateBFGSConfig cfg)
   let dimVal = fromMaybe 0 (sixStaticSize (six @i))
       maxIters = bfgsMaxIters cfg
-      maxItersI = fromIntegral maxIters :: Int64
-      maxLSI = fromIntegral (bfgsMaxLineSearch cfg) :: Int64
       gtol = bfgsGtol cfg
+      dEnvLS = bindDim "LS" (bfgsMaxLineSearch cfg + 1) emptyDimEnv
   if VS.length x0Vec /= dimVal
     then ioError (userError ("bfgsMinimize: expected initial vector of length " ++ show dimVal))
     else pure ()
-  mTrace <- VSM.replicate (3 * maxIters) 0.0
-  mSummary <- VSM.replicate 4 0.0
-  mFinalX <- VSM.replicate dimVal 0.0
-  VS.unsafeWith x0Vec $ \pX0 ->
-    VSM.unsafeWith mTrace $ \pTrace ->
-      VSM.unsafeWith mSummary $ \pSummary ->
-        VSM.unsafeWith mFinalX $ \pFinalX ->
-          case optBackend opts of
-            BackendC ->
-              let cLoop ::
-                    LinuxX86_64CCSE Int64 ->
-                    LinuxX86_64CCSE Int64 ->
-                    LinuxX86_64CCSE Double ->
-                    LinuxX86_64CCSE (Ptr Double) ->
-                    LinuxX86_64CCSE (Ptr Double) ->
-                    LinuxX86_64CCSE (Ptr Double) ->
-                    LinuxX86_64CCSE (Ptr Double) ->
-                    LinuxX86_64CMCSE ()
-                  cLoop = bfgsMinimizeJanusWith @i (mkCompileConfig opts) objFn
-               in withJanusC @LinuxX86_64 bCfg cLoop (\fn -> fn maxItersI maxLSI gtol pX0 pTrace pSummary pFinalX)
-            BackendIO ->
-              bfgsMinimizeJanusWith @i
-                (mkCompileConfig opts)
-                objFn
-                (Identity maxItersI)
-                (Identity maxLSI)
-                (Identity gtol)
-                (Identity pX0)
-                (Identity pTrace)
-                (Identity pSummary)
-                (Identity pFinalX)
-            BackendCUDA ->
-              bfgsMinimizeCUDA @i
-                opts
-                cfg
-                (\x -> runTensorCUDAIO (mkCUDACompileConfig opts) emptyDimEnv objFn x)
-                (\x -> runTensorCUDAIO (mkCUDACompileConfig opts) emptyDimEnv (evalValueAndGradPacked objFn) x)
-                x0Vec
-                mTrace
-                mSummary
-                mFinalX
-  finalizeBFGSResult probName dimVal maxIters gtol mTrace mSummary mFinalX
+  vg0 <- runTensorWith opts bCfg emptyDimEnv (evalValueAndGradPacked objFn) x0Vec
+  let (f0, initSt) = buildInitBFGSState dimVal x0Vec vg0
+  (finalSt, diags) <-
+    runIterate @(BFGSState i) @(IxFin 4)
+      opts
+      bCfg
+      dEnvLS
+      maxIters
+      (bfgsStepTensor objFn (lit gtol))
+      initSt
+  finalizeBFGSResult probName dimVal maxIters gtol f0 finalSt diags
 
-bfgsMinimizeCUDA ::
-  forall i.
-  (IxSet i) =>
-  CommonOpts ->
-  BFGSConfig ->
-  (VS.Vector Double -> IO Double) ->
-  (VS.Vector Double -> IO (VS.Vector Double)) ->
-  VS.Vector Double ->
-  VSM.IOVector Double ->
-  VSM.IOVector Double ->
-  VSM.IOVector Double ->
-  IO ()
-bfgsMinimizeCUDA opts cfg evalFIO evalVGIO x0Vec mTrace mSummary mFinalX = do
-  let dimVal = fromMaybe 0 (sixStaticSize (six @i))
-      maxIters = bfgsMaxIters cfg
-      gtol = bfgsGtol cfg
-      cudaCfg = mkCUDACompileConfig opts
-      l2Norm v = sqrt (VS.sum (VS.map (\z -> z * z) v))
-      isFin z = not (isNaN z || isInfinite z)
-      eyeInit = VS.generate (dimVal * dimVal) (\idx -> if idx `div` dimVal == idx `mod` dimVal then 1.0 else 0.0)
-  vg0 <- evalVGIO x0Vec
-  let f0 = vg0 VS.! 0
-      g0 = VS.slice 1 dimVal vg0
-      lineSearch fCur xCur pCur slope ls alpha
-        | ls > bfgsMaxLineSearch cfg = pure Nothing
-        | otherwise = do
-            let xTry = VS.zipWith (\xk pk -> xk + alpha * pk) xCur pCur
-            fTry <- evalFIO xTry
-            if isFin fTry && fTry <= fCur + 1.0e-4 * alpha * slope
-              then do
-                vgTry <- evalVGIO xTry
-                pure (Just (alpha, xTry, vgTry VS.! 0, VS.slice 1 dimVal vgTry))
-              else lineSearch fCur xCur pCur slope (ls + 1) (0.5 * alpha)
-      finish it xCur fCur gnCur = do
-        mapM_ (uncurry (VSM.write mSummary)) [(0, fCur), (1, gnCur), (2, fromIntegral it), (3, f0)]
-        mapM_ (\k -> VSM.write mFinalX k (xCur VS.! k)) [0 .. dimVal - 1]
-      loop it xCur fCur gCur gnCur hCur
-        | it >= maxIters || gnCur <= gtol = finish it xCur fCur gnCur
-        | otherwise = do
-            pRaw <- runTensorCUDAIO cudaCfg emptyDimEnv (bfgsSearchDirTensor @i) hCur gCur
-            let slopeRaw = VS.sum (VS.zipWith (*) gCur pRaw)
-                (hEff, pEff, slopeEff) =
-                  if not (isFin slopeRaw) || slopeRaw >= 0.0
-                    then (eyeInit, VS.map negate gCur, negate (gnCur * gnCur))
-                    else (hCur, pRaw, slopeRaw)
-            mStep <- lineSearch fCur xCur pEff slopeEff 0 1.0
-            case mStep of
-              Nothing -> finish it xCur fCur gnCur
-              Just (alphaAcc, xNew, fNew, gNew) -> do
-                let sVec = VS.zipWith (-) xNew xCur
-                    yVec = VS.zipWith (-) gNew gCur
-                    ys = VS.sum (VS.zipWith (*) yVec sVec)
-                    yy = VS.sum (VS.zipWith (*) yVec yVec)
-                    hScaled = if it == 0 && ys > 1.0e-14 && yy > 1.0e-14 then VS.map (* (ys / yy)) eyeInit else hEff
-                hNext <- runTensorCUDAIO cudaCfg emptyDimEnv (bfgsUpdateHTensor @i) hScaled sVec yVec
-                let gnNew = l2Norm gNew
-                mapM_ (uncurry (VSM.write mTrace)) [(3 * it, fNew), (3 * it + 1, gnNew), (3 * it + 2, alphaAcc)]
-                loop (it + 1) xNew fNew gNew gnNew hNext
-  loop 0 x0Vec f0 g0 (l2Norm g0) eyeInit
-
-finalizeBFGSResult ::
-  String ->
-  Int ->
-  Int ->
-  Double ->
-  VSM.IOVector Double ->
-  VSM.IOVector Double ->
-  VSM.IOVector Double ->
-  IO BFGSRunResult
-finalizeBFGSResult probName dimVal maxIters gtol mTrace mSummary mFinalX = do
-  traceVec <- VS.unsafeFreeze mTrace
-  summaryVec <- VS.unsafeFreeze mSummary
-  finalXVec <- VS.unsafeFreeze mFinalX
-  let isFin x = not (isNaN x || isInfinite x)
-  if not (VS.all isFin traceVec && VS.all isFin summaryVec && VS.all isFin finalXVec)
-    then ioError (userError ("BFGS produced non-finite values on " ++ probName))
-    else pure ()
-  let (finalF, finalGN, itersDone, initF) =
-        (cleanZero (summaryVec VS.! 0), cleanZero (summaryVec VS.! 1), round (summaryVec VS.! 2) :: Int, cleanZero (summaryVec VS.! 3))
-      traceRows =
-        if itersDone <= 0
-          then [BFGSStepRecord 0 initF finalGN 0.0]
-          else
-            [ BFGSStepRecord (k + 1) (cleanZero (traceVec VS.! (3 * k))) (cleanZero (traceVec VS.! (3 * k + 1))) (cleanZero (traceVec VS.! (3 * k + 2)))
-              | k <- [0 .. min maxIters itersDone - 1]
-            ]
-  pure
-    BFGSRunResult
-      { bfrProblem = probName,
-        bfrDim = dimVal,
-        bfrIters = itersDone,
-        bfrConverged = finalGN <= gtol,
-        bfrInitialLoss = initF,
-        bfrFinalLoss = finalF,
-        bfrGradNorm = finalGN,
-        bfrFinalPoint = [cleanZero (finalXVec VS.! k) | k <- [0 .. dimVal - 1]],
-        bfrTrace = traceRows
-      }
-
--- | Hoisted-dataset BFGS runner for multiclass logistic regression: passes
--- precomputed @(xMatVec, labelsVec)@ directly into the compiled SIMD BFGS loop
--- so PRNG data generation is never repeated across iterations.
+-- | Hoisted-dataset purely functional BFGS runner for multiclass logistic
+-- regression across C, IO, and CUDA via 'runIterateWithCtx'.
 bfgsMinimizeLogReg ::
   CommonOpts ->
   CBuildConfig ->
@@ -596,71 +400,27 @@ bfgsMinimizeLogReg ::
 bfgsMinimizeLogReg opts bCfg cfg xMatVec labelsVec x0Vec = do
   let dimVal = fromIntegral (natVal (Proxy @LogRegDim)) :: Int
       maxIters = bfgsMaxIters cfg
-      maxItersI = fromIntegral maxIters :: Int64
-      maxLSI = fromIntegral (bfgsMaxLineSearch cfg) :: Int64
       gtol = bfgsGtol cfg
       l2Reg = bfgsL2Reg cfg
-      objFn xM lbls w = multiclassLogRegLoss (lit l2Reg) xM lbls w
+      dEnvLS = bindDim "LS" (bfgsMaxLineSearch cfg + 1) emptyDimEnv
+      ctxVec = xMatVec VS.++ VS.map fromIntegral labelsVec
       vgFn xM lbls w = evalValueAndGradPacked (multiclassLogRegLoss (lit l2Reg) xM lbls) w
-  mTrace <- VSM.replicate (3 * maxIters) 0.0
-  mSummary <- VSM.replicate 4 0.0
-  mFinalX <- VSM.replicate dimVal 0.0
-  VS.unsafeWith xMatVec $ \pX ->
-    VS.unsafeWith labelsVec $ \pLbl ->
-      VS.unsafeWith x0Vec $ \pX0 ->
-        VSM.unsafeWith mTrace $ \pTrace ->
-          VSM.unsafeWith mSummary $ \pSummary ->
-            VSM.unsafeWith mFinalX $ \pFinalX ->
-              case optBackend opts of
-                BackendC ->
-                  let cCfg = mkCompileConfig opts
-                      cLoop ::
-                        LinuxX86_64CCSE (Ptr Double) ->
-                        LinuxX86_64CCSE (Ptr Int64) ->
-                        LinuxX86_64CCSE Int64 ->
-                        LinuxX86_64CCSE Int64 ->
-                        LinuxX86_64CCSE Double ->
-                        LinuxX86_64CCSE (Ptr Double) ->
-                        LinuxX86_64CCSE (Ptr Double) ->
-                        LinuxX86_64CCSE (Ptr Double) ->
-                        LinuxX86_64CCSE (Ptr Double) ->
-                        LinuxX86_64CMCSE ()
-                      cLoop xP lblP =
-                        let xV = mkTensorView (six @LogRegX) xP
-                            lblV = mkTensorView (six @LogRegLabels) lblP
-                            !evalF = compileTensorSIMD cCfg emptyDimEnv objFn
-                            !evalVG = compileTensorSIMD cCfg emptyDimEnv vgFn
-                         in bfgsLoopJanus @(IxFin LogRegDim) cCfg (evalF xV lblV) (evalVG xV lblV)
-                   in withJanusC @LinuxX86_64 bCfg cLoop (\fn -> fn pX pLbl maxItersI maxLSI gtol pX0 pTrace pSummary pFinalX)
-                BackendIO ->
-                  let cCfg = mkCompileConfig opts
-                      xV = mkTensorView (six @LogRegX) (Identity pX)
-                      lblV = mkTensorView (six @LogRegLabels) (Identity pLbl)
-                      !evalF = compileTensorSIMD cCfg emptyDimEnv objFn
-                      !evalVG = compileTensorSIMD cCfg emptyDimEnv vgFn
-                   in bfgsLoopJanus @(IxFin LogRegDim)
-                        cCfg
-                        (evalF xV lblV)
-                        (evalVG xV lblV)
-                        (Identity maxItersI)
-                        (Identity maxLSI)
-                        (Identity gtol)
-                        (Identity pX0)
-                        (Identity pTrace)
-                        (Identity pSummary)
-                        (Identity pFinalX)
-                BackendCUDA ->
-                  let cudaCfg = mkCUDACompileConfig opts
-                   in bfgsMinimizeCUDA @(IxFin LogRegDim)
-                        opts
-                        cfg
-                        (\w -> runTensorCUDAIO cudaCfg emptyDimEnv objFn xMatVec labelsVec w)
-                        (\w -> runTensorCUDAIO cudaCfg emptyDimEnv vgFn xMatVec labelsVec w)
-                        x0Vec
-                        mTrace
-                        mSummary
-                        mFinalX
-  finalizeBFGSResult "multiclass_logreg" dimVal maxIters gtol mTrace mSummary mFinalX
+      stepFn it ctx st =
+        let xM = forIx @LogRegX (\ix -> ctx ! IxInL ix)
+            lbls = forIx @LogRegLabels (\ix -> castT (ctx ! IxInR ix) :: Expr Int64)
+         in bfgsStepTensor (multiclassLogRegLoss (lit l2Reg) xM lbls) (lit gtol) it st
+  vg0 <- runTensorWith opts bCfg emptyDimEnv vgFn xMatVec labelsVec x0Vec
+  let (f0, initSt) = buildInitBFGSState dimVal x0Vec vg0
+  (finalSt, diags) <-
+    runIterateWithCtx @LogRegCtx @(BFGSState (IxFin LogRegDim)) @(IxFin 4)
+      opts
+      bCfg
+      dEnvLS
+      maxIters
+      stepFn
+      ctxVec
+      initSt
+  finalizeBFGSResult "multiclass_logreg" dimVal maxIters gtol f0 finalSt diags
 
 runBFGSWith :: CommonOpts -> BFGSConfig -> IO BFGSResult
 runBFGSWith opts cfg = do

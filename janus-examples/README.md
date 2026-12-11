@@ -103,10 +103,10 @@ Every `janus-example-<slug>` executable supports:
 | # | Primary Janus APIs | Executable | Library Module | Description |
 |---|---|---|---|---|
 | 27 | `logdetAndInvQuadForm`, `cholesky`, `solveTriangularLeft`, `choleskySolve`, `grad` | `janus-example-gaussian-process` | `Janus.Examples.GaussianProcess` | Exact 1D RBF Gaussian Process regression with MLL hyperparameter optimization & uncertainty bands |
-| 28 | `eigh`, `diagMatTab`, `TensorST`, `AccumM` | `janus-example-spectral-clustering` | `Janus.Examples.SpectralClustering` | Normalized graph Laplacian spectral clustering on concentric two-rings |
+| 28 | `eigh`, `diagMatTab`, HKD `JanusStruct` `Monoid`, `foldMapIx` | `janus-example-spectral-clustering` | `Janus.Examples.SpectralClustering` | Normalized graph Laplacian spectral clustering on concentric two-rings |
 | 29 | `Complex Double`, complex `eigh`/`eigvalsh`, Wirtinger AD | `janus-example-quantum-spin-chain` | `Janus.Examples.QuantumSpinChain` | Exact diagonalization & Hellmann–Feynman sensitivity of a chiral XXZ+DM quantum spin-1/2 chain |
 | 30 | `choleskySolveMat`, `logdetAndInvQuadForm`, `runIterateWithCtx`, `grad` | `janus-example-kalman-filter` | `Janus.Examples.KalmanFilter` | 4D Joseph-form linear-Gaussian radar tracking Kalman filter & differentiable innovation log-likelihood |
-| 31 | `AccumM` (`parForAccum`), `choleskySolve`, `grad` | `janus-example-elastic-truss` | `Janus.Examples.ElasticTruss` | 2D 10-bar cantilever truss FEM stiffness assembly & volume-constrained minimum-compliance sizing |
+| 31 | `forIx`, `sumIx`, `foldScalarIx`, `choleskySolve`, `grad` | `janus-example-elastic-truss` | `Janus.Examples.ElasticTruss` | 2D 10-bar cantilever truss FEM stiffness assembly & volume-constrained minimum-compliance sizing |
 | 32 | `IxDyn`, `eigh`, `cholesky`, `solveTriangularLeft` | `janus-example-pca-whitening` | `Janus.Examples.PCAWhitening` | Runtime-dimension (`IxDyn`) PCA, ZCA whitening, and Mahalanobis anomaly detection |
 
 ### Group B — Implicit, Variational, Inverse & Forward-Laplacian AD
@@ -135,7 +135,7 @@ Every `janus-example-<slug>` executable supports:
 | # | Primary Janus APIs | Executable | Library Module | Description |
 |---|---|---|---|---|
 | 44 | `runIterate`, 9-point periodic stencil, `writePNGViridis` | `janus-example-reaction-diffusion` | `Janus.Examples.ReactionDiffusion` | 2D Gray–Scott reaction-diffusion Turing pattern morphogenesis |
-| 45 | `TensorST` (`MTab`, `TRef`, `forST_`, `sumST`, `liveMTab`) | `janus-example-conjugate-gradient-pde` | `Janus.Examples.ConjugateGradientPDE` | Zero-host-roundtrip in-kernel matrix-free Conjugate Gradient solver for 2D screened Poisson PDE |
+| 45 | `runIterate`, `foldTabIxWith`, `dot`, 5-point stencil | `janus-example-conjugate-gradient-pde` | `Janus.Examples.ConjugateGradientPDE` | Functional matrix-free Conjugate Gradient solver for 2D screened Poisson PDE |
 | 46 | `AccumM` (`parForAccum`), `scatterAdd`, `scatter` (`MaxT`), `PRNG`, `grad` | `janus-example-histogram-kde` | `Janus.Examples.HistogramKDE` | Mass-conserving 2D Cloud-in-Cell particle deposition, peak-speed scatter & differentiable LOO KDE |
 | 47 | `logSumExpIx`, `argmaxIx`, `runIterateWithCtx` | `janus-example-kmeans-em` | `Janus.Examples.KMeansEM` | Full-covariance 2D Gaussian Mixture Model EM with strict log-likelihood monotonicity verification |
 

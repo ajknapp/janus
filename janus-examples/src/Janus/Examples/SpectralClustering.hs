@@ -1,14 +1,19 @@
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE StandaloneDeriving #-}
 {-# LANGUAGE TypeApplications #-}
 
--- | Normalized Graph Laplacian Spectral Clustering in @Janus.Tensor@.
+-- | Normalized Graph Laplacian Spectral Clustering in purely functional
+-- @Janus.Tensor@.
 --
 -- Showcases symmetric eigendecomposition ('eigh'), structured matrix
--- construction, locally stateful 'TensorST' Lloyd k-means iterations, and
--- parallel commutative-monoid 'AccumM' centroid accumulation:
+-- construction, and single-pass HKD 'JanusStruct' monoid Lloyd k-means
+-- ('foldMapIx'):
 --
 -- 1. Constructs a Gaussian affinity matrix @W@ on a nonlinearly separable
 --    concentric two-rings point cloud (@N = 40@ points, @K = 2@ rings).
@@ -16,8 +21,8 @@
 --    and computes its full eigendecomposition via 'eigh'.
 -- 3. Verifies exact eigen-residual @||L_sym Q - Q Lambda||_F@ and
 --    orthonormality @||Q^T Q - I||_F@.
--- 4. Runs compiled k-means over the row-normalized bottom-2 spectral embedding
---    using 'TensorST' + 'AccumM' to achieve near-perfect ring separation.
+-- 4. Runs compiled purely functional k-means over the row-normalized bottom-2
+--    spectral embedding via 'foldMapIx' to achieve near-perfect ring separation.
 module Janus.Examples.SpectralClustering
   ( NPoints,
     SpectralConfig (..),
@@ -32,10 +37,11 @@ module Janus.Examples.SpectralClustering
   )
 where
 
-import Data.Int (Int64)
+import Data.Functor.Identity (Identity)
 import Data.Maybe (fromMaybe)
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
+import GHC.Generics (Generic)
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
@@ -51,43 +57,36 @@ import Janus.Examples.Common.Plot
 import Janus.Examples.Common.Tensor (maxE)
 import Janus.Tensor
   ( Expr,
-    IxExpr (IxConst, IxOrd, IxPair),
+    IxExpr (IxConst, IxOrd, IxPair, IxUnit),
     IxFin,
     IxProd,
     IxSum,
+    IxUnit,
+    JanusStruct,
     MatrixTab,
-    Sum (..),
     Tab,
     VectorTab,
-    accumWrite,
     argmaxIx,
     argminIx,
     concatTab,
     eigh,
     emptyDimEnv,
     eyeTab,
+    foldMapIx,
     forIx,
-    forST_,
-    freezeMTab,
+    fromStorageExpr,
     ixOrd,
+    letTab,
     lit,
-    liveMTab,
     matmul,
-    newMTab,
-    newTRef,
-    parForAccum,
-    parForST_,
-    readTRef,
-    runAccumAdd,
-    runTensorST,
     select,
     sumIx,
-    sumST,
+    tabFromList,
+    toStorageExpr,
     transposeTab,
-    writeMTab,
-    writeTRef,
     (!),
     (.<),
+    (.<=),
     (.==),
   )
 import System.FilePath ((</>))
@@ -199,76 +198,107 @@ spectralDecompose sigma pts =
       metrics = forIx @(IxFin 2) (\(IxOrd k) -> select (k .== 0) (sqrt eigResSq) (sqrt orthoSq))
    in concatTab (concatTab w q) metrics
 
+-- | Single-pass HKD 'JanusStruct' monoid accumulating both 2D cluster sums and
+-- counts in one fused parallel 'foldMapIx' reduction per Lloyd iteration.
+data KMeansAcc f = KMeansAcc
+  { kmaS0x :: !(f Double),
+    kmaS0y :: !(f Double),
+    kmaC0 :: !(f Double),
+    kmaS1x :: !(f Double),
+    kmaS1y :: !(f Double),
+    kmaC1 :: !(f Double)
+  }
+  deriving stock (Generic)
+
+deriving stock instance Eq (KMeansAcc Identity)
+
+deriving stock instance Show (KMeansAcc Identity)
+
+instance JanusStruct KMeansAcc
+
+instance Semigroup (KMeansAcc Expr) where
+  a <> b =
+    KMeansAcc
+      { kmaS0x = kmaS0x a + kmaS0x b,
+        kmaS0y = kmaS0y a + kmaS0y b,
+        kmaC0 = kmaC0 a + kmaC0 b,
+        kmaS1x = kmaS1x a + kmaS1x b,
+        kmaS1y = kmaS1y a + kmaS1y b,
+        kmaC1 = kmaC1 a + kmaC1 b
+      }
+
+instance Monoid (KMeansAcc Expr) where
+  mempty = KMeansAcc 0.0 0.0 0.0 0.0 0.0 0.0
+
 -- | Row-normalized 2D spectral embedding from the bottom-2 eigenvectors of @L_sym@,
--- clustered via 12 iterations of 'TensorST' + 'AccumM' Lloyd k-means.
+-- clustered via 12 purely functional Lloyd k-means iterations ('foldMapIx').
 spectralKMeans ::
   MatrixTab NPoints NPoints (Expr Double) ->
   Tab (IxSum (IxProd PtIx Dim2) PtIx) (Expr Double)
 spectralKMeans qMat =
   let -- Extract bottom-2 eigenvectors (columns 0 and 1, since eigh returns ascending order)
       embed =
-        forIx @(IxProd PtIx Dim2) $ \(IxPair i c) ->
-          let v0 = qMat ! IxPair i (IxConst 0)
-              v1 = qMat ! IxPair i (IxConst 1)
-              nrm = sqrt (maxE 1.0e-18 (v0 * v0 + v1 * v1))
-              val = select (ixOrd c .== 0) v0 v1
-           in val / nrm
+        letTab $
+          forIx @(IxProd PtIx Dim2) $ \(IxPair i c) ->
+            let v0 = qMat ! IxPair i (IxConst 0)
+                v1 = qMat ! IxPair i (IxConst 1)
+                nrm = sqrt (maxE 1.0e-18 (v0 * v0 + v1 * v1))
+                val = select (ixOrd c .== 0) v0 v1
+             in val / nrm
       -- Initialize centroids using parallel argminIx / argmaxIx on Fiedler coordinate (col 1)
       minFiedlerIx = IxOrd @PtIx (argminIx @PtIx (\i -> embed ! IxPair i (IxConst 1)))
       maxFiedlerIx = IxOrd @PtIx (argmaxIx @PtIx (\i -> embed ! IxPair i (IxConst 1)))
-      labels =
-        runTensorST $ do
-          c00Ref <- newTRef (embed ! IxPair minFiedlerIx (IxConst 0))
-          c01Ref <- newTRef (embed ! IxPair minFiedlerIx (IxConst 1))
-          c10Ref <- newTRef (embed ! IxPair maxFiedlerIx (IxConst 0))
-          c11Ref <- newTRef (embed ! IxPair maxFiedlerIx (IxConst 1))
-          s0xRef <- newTRef (0.0 :: Expr Double)
-          s0yRef <- newTRef (0.0 :: Expr Double)
-          c0CntRef <- newTRef (0.0 :: Expr Double)
-          s1xRef <- newTRef (0.0 :: Expr Double)
-          s1yRef <- newTRef (0.0 :: Expr Double)
-          c1CntRef <- newTRef (0.0 :: Expr Double)
-          lblTab <- newMTab (forIx @PtIx (\_ -> (0.0 :: Expr Double)))
-          forST_ @(IxFin 12) $ \_ -> do
-            c00 <- readTRef c00Ref
-            c01 <- readTRef c01Ref
-            c10 <- readTRef c10Ref
-            c11 <- readTRef c11Ref
-            -- Parallel point assignment via parForST_
-            parForST_ @PtIx $ \i -> do
-              let e0 = embed ! IxPair i (IxConst 0)
-                  e1 = embed ! IxPair i (IxConst 1)
-                  d0 = (e0 - c00) * (e0 - c00) + (e1 - c01) * (e1 - c01)
-                  d1 = (e0 - c10) * (e0 - c10) + (e1 - c11) * (e1 - c11)
-              writeMTab lblTab i (select (d1 .< d0) 1.0 0.0)
-            -- Parallel centroid reductions via sumST
-            let is0 i = (liveMTab lblTab ! i) .< 0.5
-            sumST s0xRef (\i -> select (is0 i) (embed ! IxPair i (IxConst 0)) 0.0)
-            sumST s0yRef (\i -> select (is0 i) (embed ! IxPair i (IxConst 1)) 0.0)
-            sumST c0CntRef (\i -> select (is0 i) 1.0 0.0)
-            sumST s1xRef (\i -> select (is0 i) 0.0 (embed ! IxPair i (IxConst 0)))
-            sumST s1yRef (\i -> select (is0 i) 0.0 (embed ! IxPair i (IxConst 1)))
-            sumST c1CntRef (\i -> select (is0 i) 0.0 1.0)
-            s0x <- readTRef s0xRef
-            s0y <- readTRef s0yRef
-            cnt0 <- maxE 1.0 <$> readTRef c0CntRef
-            s1x <- readTRef s1xRef
-            s1y <- readTRef s1yRef
-            cnt1 <- maxE 1.0 <$> readTRef c1CntRef
-            writeTRef c00Ref (s0x / cnt0)
-            writeTRef c01Ref (s0y / cnt0)
-            writeTRef c10Ref (s1x / cnt1)
-            writeTRef c11Ref (s1y / cnt1)
-          freezeMTab lblTab
-      -- Parallel AccumM summary of final cluster counts (verifies AccumM on frozen labels)
-      clusterCounts :: VectorTab 2 (Expr Double)
-      clusterCounts =
-        runAccumAdd $ \acc ->
-          parForAccum @PtIx $ \i -> do
-            let k = select ((labels ! i) .< 0.5) (0 :: Expr Int64) 1
-            accumWrite acc (IxOrd k) (Sum 1.0)
-      -- Keep clusterCounts live via benign zero-weighted check or pass-through
-      labelsOut = forIx @PtIx (\i -> (labels ! i) + 0.0 * ((clusterCounts ! IxConst 0) + (clusterCounts ! IxConst 1)))
+      initCentroids :: VectorTab 4 (Expr Double)
+      initCentroids =
+        letTab $
+          tabFromList @(IxFin 4)
+            [ embed ! IxPair minFiedlerIx (IxConst 0),
+              embed ! IxPair minFiedlerIx (IxConst 1),
+              embed ! IxPair maxFiedlerIx (IxConst 0),
+              embed ! IxPair maxFiedlerIx (IxConst 1)
+            ]
+      lloydStep :: VectorTab 4 (Expr Double) -> VectorTab 4 (Expr Double)
+      lloydStep cs =
+        let c00 = cs ! IxConst 0
+            c01 = cs ! IxConst 1
+            c10 = cs ! IxConst 2
+            c11 = cs ! IxConst 3
+            statsTab =
+              letTab $
+                forIx @IxUnit $ \_ ->
+                  toStorageExpr $
+                    foldMapIx @PtIx $ \i ->
+                      let e0 = embed ! IxPair i (IxConst 0)
+                          e1 = embed ! IxPair i (IxConst 1)
+                          d0 = (e0 - c00) * (e0 - c00) + (e1 - c01) * (e1 - c01)
+                          d1 = (e0 - c10) * (e0 - c10) + (e1 - c11) * (e1 - c11)
+                          is0 = d0 .<= d1
+                       in KMeansAcc
+                            { kmaS0x = select is0 e0 0.0,
+                              kmaS0y = select is0 e1 0.0,
+                              kmaC0 = select is0 1.0 0.0,
+                              kmaS1x = select is0 0.0 e0,
+                              kmaS1y = select is0 0.0 e1,
+                              kmaC1 = select is0 0.0 1.0
+                            }
+            stats = fromStorageExpr (statsTab ! IxUnit)
+            cnt0 = maxE 1.0 (kmaC0 stats)
+            cnt1 = maxE 1.0 (kmaC1 stats)
+         in letTab $
+              tabFromList @(IxFin 4)
+                [ kmaS0x stats / cnt0,
+                  kmaS0y stats / cnt0,
+                  kmaS1x stats / cnt1,
+                  kmaS1y stats / cnt1
+                ]
+      finalCs = iterate lloydStep initCentroids !! 12
+      labelsOut =
+        forIx @PtIx $ \i ->
+          let e0 = embed ! IxPair i (IxConst 0)
+              e1 = embed ! IxPair i (IxConst 1)
+              d0 = (e0 - (finalCs ! IxConst 0)) * (e0 - (finalCs ! IxConst 0)) + (e1 - (finalCs ! IxConst 1)) * (e1 - (finalCs ! IxConst 1))
+              d1 = (e0 - (finalCs ! IxConst 2)) * (e0 - (finalCs ! IxConst 2)) + (e1 - (finalCs ! IxConst 3)) * (e1 - (finalCs ! IxConst 3))
+           in select (d1 .< d0) 1.0 0.0
    in concatTab embed labelsOut
 
 runSpectralClustering :: CommonOpts -> SpectralConfig -> IO SpectralResult

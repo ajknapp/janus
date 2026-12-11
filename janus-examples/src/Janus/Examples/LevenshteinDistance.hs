@@ -82,23 +82,27 @@ dpUpdateCell dp i iPrev j jPrev chA chB = do
       sub = (m ! IxPair iPrev jPrev) + cost
   writeMTab dp (IxPair i j) (minE (minE del ins) sub)
 
--- | Full @(m + 1) x (n + 1)@ Levenshtein DP table in 'TensorST', accepting
--- exact 0-or-more-length dynamic string tables @IxDyn "M"@ and @IxDyn "N"@.
+-- | Full @(m + 1) x (n + 1)@ Levenshtein DP table in 'TensorST' using
+-- anti-diagonal wavefront parallelism ('parForST_' across every diagonal
+-- @d = i + j@ so all independent cells on each wavefront execute concurrently
+-- on CPU Argobots and CUDA), accepting exact 0-or-more-length dynamic string
+-- tables @IxDyn "M"@ and @IxDyn "N"@.
 levenshteinPairDP ::
   Tab (IxDyn "M") (Expr Int32) ->
   Tab (IxDyn "N") (Expr Int32) ->
   TensorTab '[Dyn "M1", Dyn "N1"] (Expr Int32)
 levenshteinPairDP strA strB = runTensorST $ do
+  let nLen = shapeSize @(IxDyn "N")
   dp <- newMTab (forIx (\(IxPair (IxOrd r) (IxOrd c)) -> select (r .== 0) (castT c) (select (c .== 0) (castT r) 0)))
-  forST_ @(IxDyn "M1") $ \i@(IxOrd iOrd) ->
-    whenST (iOrd .> 0) $ do
-      let iPrev = IxOrd (iOrd - 1)
-          chA = strA ! IxOrd (iOrd - 1)
-      forST_ @(IxDyn "N1") $ \j@(IxOrd jOrd) ->
-        whenST (jOrd .> 0) $
-          let jPrev = IxOrd (jOrd - 1)
-              chB = strB ! IxOrd (jOrd - 1)
-           in dpUpdateCell dp i iPrev j jPrev chA chB
+  forST_ @(IxSum (IxDyn "M") (IxDyn "N")) $ \(IxOrd dOrd) -> do
+    let d = dOrd + 2
+    parForST_ @(IxDyn "M") $ \i0@(IxOrd i0Ord) -> do
+      let i = i0Ord + 1
+          j = d - i
+      whenST (j .>= 1 .&& j .<= nLen) $ do
+        let chA = strA ! i0
+            chB = strB ! IxOrd (j - 1)
+        dpUpdateCell dp (IxOrd i) (IxOrd i0Ord) (IxOrd j) (IxOrd (j - 1)) chA chB
   freezeMTab dp
 
 -- | 2-row rolling Wagner-Fischer Levenshtein DP inside 'runTensorSTScalar',

@@ -2,12 +2,12 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE TypeApplications #-}
 
--- | Accept-reject sampling from @Binomial(n, p)@ in @Janus.Tensor@ (ported
--- from Dex @rejection-sampler.dx@).
+-- | Accept-reject sampling from @Binomial(n, p)@ in purely functional
+-- @Janus.Tensor@ (ported from Dex @rejection-sampler.dx@).
 --
 -- Evaluates the exact Binomial PMF in log-space via 'lgammaT', draws @N@
--- independent samples via 'forIx' + bounded accept-reject 'whileST', and
--- tallies histogram counts in parallel using 'runAccumAdd'.
+-- independent samples via 'forIx' + bounded accept-reject 'whileScalar', and
+-- tallies histogram counts in parallel using 'scatterAdd'.
 module Janus.Examples.RejectionSampler
   ( RejectionConfig (..),
     defaultRejectionConfig,
@@ -43,11 +43,9 @@ import Janus.Tensor
     IxDyn,
     IxExpr (IxConst, IxOrd, IxPair, IxUnit),
     ScalarTab,
-    Sum (..),
     Tab,
     TensorTab,
     VectorTab,
-    accumWrite,
     bindDim,
     bnot,
     castT,
@@ -59,11 +57,10 @@ import Janus.Tensor
     lgammaT,
     lit,
     maxIx,
-    parForAccum,
     randIndex,
     randSplitKey,
     randUniform01,
-    runAccumAdd,
+    scatterAdd,
     select,
     shapeSize,
     sumIx,
@@ -136,12 +133,10 @@ binomialSamples seed nF p =
               step
               (\(res, _, _) -> res)
 
--- | Parallel histogram accumulation over bins @0..n@ via 'runAccumAdd'.
+-- | Parallel histogram accumulation over bins @0..n@ via 'scatterAdd'.
 binomialHistogram :: Tab (IxDyn "N") (Expr Int64) -> Tab (IxDyn "K") (Expr Double)
 binomialHistogram samples =
-  runAccumAdd $ \acc ->
-    parForAccum @(IxDyn "N") $ \i ->
-      accumWrite acc (IxOrd (samples ! i)) (Sum 1.0)
+  scatterAdd @(IxDyn "K") @(IxDyn "N") (IxOrd . (samples !)) (const 1.0)
 
 -- | Sample @(mean, variance)@ from drawn integer samples via 'sumIx'.
 binomialSampleStats :: Expr Double -> Tab (IxDyn "N") (Expr Int64) -> VectorTab 2 (Expr Double)
@@ -154,7 +149,7 @@ binomialSampleStats nSamplesF samples =
    in tabFromList [mean, empVar]
 
 -- | Combined @[K, 2]@ table of @(histogram_counts, theoretical_pmf)@,
--- fusing accept-reject sampling directly into 'parForAccum' without
+-- fusing accept-reject sampling directly into 'scatterAdd' without
 -- materializing an intermediate @N@-element sample buffer.
 rejectionSamplerHistAndPMF ::
   Expr Word64 ->
@@ -166,25 +161,22 @@ rejectionSamplerHistAndPMF seed nF p =
       maxPTab = forIx (\_ -> maxIx @(IxDyn "K") (pmf !)) :: ScalarTab (Expr Double)
       maxP = maxPTab ! IxUnit
       nPlus1 = shapeSize @(IxDyn "K")
-      counts =
-        runAccumAdd $ \acc ->
-          parForAccum @(IxDyn "N") $ \i -> do
-            let sampleKey = randSplitKey seed (castT (ixOrd i))
-                kPropKey = randSplitKey sampleKey (lit 0)
-                uAccKey = randSplitKey sampleKey (lit 1)
-                step (res, iter, accepted) =
-                  let ctr = castT iter :: Expr Word64
-                      kCand = randIndex kPropKey ctr nPlus1
-                      u = randUniform01 uAccKey ctr
-                      hit = (u * maxP) .< (pmf ! IxOrd kCand)
-                   in (select hit kCand res, iter + 1, select hit trueT accepted)
-                drawn =
-                  whileScalar @Int64
-                    (0 :: Expr Int64, 0 :: Expr Int64, falseT)
-                    (\(_, iter, accepted) -> bnot accepted .&& iter .< 10000)
-                    step
-                    (\(res, _, _) -> res)
-            accumWrite acc (IxOrd drawn) (Sum 1.0)
+      drawSample i =
+        let sampleKey = randSplitKey seed (castT (ixOrd i))
+            kPropKey = randSplitKey sampleKey (lit 0)
+            uAccKey = randSplitKey sampleKey (lit 1)
+            step (res, iter, accepted) =
+              let ctr = castT iter :: Expr Word64
+                  kCand = randIndex kPropKey ctr nPlus1
+                  u = randUniform01 uAccKey ctr
+                  hit = (u * maxP) .< (pmf ! IxOrd kCand)
+               in (select hit kCand res, iter + 1, select hit trueT accepted)
+         in whileScalar @Int64
+              (0 :: Expr Int64, 0 :: Expr Int64, falseT)
+              (\(_, iter, accepted) -> bnot accepted .&& iter .< 10000)
+              step
+              (\(res, _, _) -> res)
+      counts = scatterAdd @(IxDyn "K") @(IxDyn "N") (IxOrd . drawSample) (const 1.0)
    in forIx $ \(IxPair k (IxOrd c)) ->
         select (c .== 0) (counts ! k) (pmf ! k)
 

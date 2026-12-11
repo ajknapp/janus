@@ -133,7 +133,8 @@ emitST stm = TensorST $ modify' (\st -> st {sbRevStmts = stm : sbRevStmts st})
 allocSTId :: TensorST s Int
 allocSTId = TensorST $ do
   i <- gets sbNextId
-  modify' (\st -> st {sbNextId = i + 1})
+  v <- gets sbNextVar
+  modify' (\st -> st {sbNextId = i + 1, sbNextVar = v + 1})
   pure i
 
 allocSTVar :: TensorST s Int
@@ -337,7 +338,7 @@ runTensorST ::
   Tab i (Expr a)
 runTensorST act =
   let tn = TNode $ \lvl ->
-        let initSt = STBuildState {sbNextId = 0, sbNextVar = lvl, sbRevStmts = []}
+        let initSt = STBuildState {sbNextId = lvl * 65536, sbNextVar = lvl, sbRevStmts = []}
             (MTab resId sh, finalSt) = runState (unTensorST act) initSt
             prog = STProgram {stStmts = reverse (sbRevStmts finalSt), stResult = resId}
          in mkRunST sh prog
@@ -353,7 +354,7 @@ runTensorST2 ::
   (Tab i1 (Expr a1), Tab i2 (Expr a2))
 runTensorST2 act =
   let buildCall lvl =
-        let initSt = STBuildState {sbNextId = 0, sbNextVar = lvl, sbRevStmts = []}
+        let initSt = STBuildState {sbNextId = lvl * 65536, sbNextVar = lvl, sbRevStmts = []}
             ((MTab id1 sh1, MTab id2 sh2), finalSt) = runState (unTensorST act) initSt
             outs = STOCons sh1 id1 (STOCons sh2 id2 STONil)
          in mkSTMultiCall (reverse (sbRevStmts finalSt)) outs
@@ -392,7 +393,7 @@ runTensorSTScalar ::
   Expr a
 runTensorSTScalar act =
   mkExprOpen $ \lvl ->
-    let initSt = STBuildState {sbNextId = 0, sbNextVar = lvl, sbRevStmts = []}
+    let initSt = STBuildState {sbNextId = lvl * 65536, sbNextVar = lvl, sbRevStmts = []}
         (resE, finalSt) = runState (unTensorST act) initSt
         prog = STProgram {stStmts = reverse (sbRevStmts finalSt), stResult = unExpr resE (sbNextVar finalSt)}
      in mkRunSTScalar prog

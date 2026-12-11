@@ -10,10 +10,10 @@
 -- Port of the Dex @fluidsim@ example implementing Jos Stam's Stable Fluids
 -- solver on a staggered MAC grid. All spatial PDE operators ('macDivergence',
 -- 'jacobiStep', 'projectUx', 'projectUy', 'advectMacUx', 'advectMacUy',
--- 'vanLeerFluxX', 'vanLeerFluxY', 'fvStep', 'vorticityField') are written as
--- pure functional @Tab Grid2D -> Tab Grid2D@ transformations, stepped across
--- timesteps via 'Common.Tensor.runIterate'. Minimal 'TensorST' is used only for
--- the dynamic-count Jacobi relaxation and adaptive-CFL dye substep loops.
+-- 'vanLeerFaceX', 'vanLeerFaceY', 'fvStep', 'vorticityField') and iterative
+-- inner solvers ('jacobiSolve', 'advectDyeCFL' via 'whileTabWith') are written
+-- purely functionally as @Tab Grid2D -> Tab Grid2D@ transformations, stepped
+-- across timesteps via 'Common.Tensor.runIterateWithCtx'.
 module Janus.Examples.FluidSim
   ( FluidConfig (..),
     defaultFluidConfig,
@@ -194,17 +194,17 @@ projectUx pTab ux = forIx @Grid2D $ \p@(IxPair (IxOrd r) (IxOrd c)) ->
 projectUy pTab uy = forIx @Grid2D $ \p@(IxPair (IxOrd r) (IxOrd c)) ->
   select (r .< gridH - 1) ((uy ! p) - (atGrid pTab (r + 1) c - (pTab ! p))) 0.0
 
--- | Iterative Jacobi Poisson solver (uses minimal 'TensorST' for dynamic @"JacobiPairs"@).
+-- | Purely functional iterative Jacobi Poisson solver via 'whileTabWith'
+-- (parallel across @Grid2D@ on C and CUDA; performs zero iterations when
+-- @active@ is 'False').
 jacobiSolve :: Expr Bool -> Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double)
-jacobiSolve active divT pInit = runTensorST $ do
-  p0 <- newMTab pInit
-  p1 <- newMTab (forIx @Grid2D (const 0.0))
-  whenST active $
-    forST_ @(IxDyn "JacobiPairs") $ \_ -> do
-      let step src dst = parForST_ @Grid2D (\p -> writeMTab dst p (jacobiStep divT (liveMTab src) ! p))
-      step p0 p1
-      step p1 p0
-  freezeMTab p0
+jacobiSolve active divT pInit =
+  let nIters = 2 * shapeSize @(IxDyn "JacobiPairs")
+   in whileTabWith @Double
+        (0 :: Expr Int64, pInit)
+        (\(it, _) -> active .&& it .< nIters)
+        (\(it, p) -> (it + 1, jacobiStep divT p))
+        snd
 
 -- | Full MAC pressure projection returning @(uxProj, uyProj, pNext, preDiv)@.
 projectVelocity ::
@@ -247,30 +247,40 @@ vanLeerSlope a b =
       ok = ab .> 0.0 .&& abs denom .> 1.0e-30
    in select ok ((2.0 * ab) / select ok denom 1.0) 0.0
 
-vanLeerFluxX, vanLeerFluxY :: Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double)
-vanLeerFluxX ux dye = forIx @Grid2D $ \p@(IxPair (IxOrd r) (IxOrd c)) ->
-  let dL2 = atGrid dye r (c - 1)
-      dL1 = dye ! p
-      dR1 = atGrid dye r (c + 1)
-      dR2 = atGrid dye r (c + 2)
-      uF = ux ! p
+vanLeerFaceX :: Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double) -> Expr Int64 -> Expr Int64 -> Expr Double
+vanLeerFaceX ux dye r c =
+  let cSafe = clampIx gridW c
+      dL2 = atGrid dye r (cSafe - 1)
+      dL1 = atGrid dye r cSafe
+      dR1 = atGrid dye r (cSafe + 1)
+      dR2 = atGrid dye r (cSafe + 2)
+      uF = ux ! IxPair (IxOrd r) (IxOrd cSafe)
       dFace = select (uF .>= 0.0) (dL1 + 0.5 * vanLeerSlope (dL1 - dL2) (dR1 - dL1)) (dR1 - 0.5 * vanLeerSlope (dR1 - dL1) (dR2 - dR1))
-   in select (c .< gridW - 1) (uF * dFace) 0.0
-vanLeerFluxY uy dye = forIx @Grid2D $ \p@(IxPair (IxOrd r) (IxOrd c)) ->
-  let dT2 = atGrid dye (r - 1) c
-      dT1 = dye ! p
-      dB1 = atGrid dye (r + 1) c
-      dB2 = atGrid dye (r + 2) c
-      vF = uy ! p
-      dFace = select (vF .>= 0.0) (dT1 + 0.5 * vanLeerSlope (dT1 - dT2) (dB1 - dT1)) (dB1 - 0.5 * vanLeerSlope (dB1 - dT1) (dB2 - dB1))
-   in select (r .< gridH - 1) (vF * dFace) 0.0
+   in select (c .>= 0 .&& c .< gridW - 1) (uF * dFace) 0.0
 
-fvUpdate :: Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double) -> Expr Double -> Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double)
-fvUpdate fx fy dtStep src = forIx @Grid2D $ \p@(IxPair (IxOrd r) (IxOrd c)) ->
-  let divF = (macUxRight fx r c - macUxLeft fx r c) + (macUyDown fy r c - macUyUp fy r c)
+vanLeerFaceY :: Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double) -> Expr Int64 -> Expr Int64 -> Expr Double
+vanLeerFaceY uy dye r c =
+  let rSafe = clampIx gridH r
+      dT2 = atGrid dye (rSafe - 1) c
+      dT1 = atGrid dye rSafe c
+      dB1 = atGrid dye (rSafe + 1) c
+      dB2 = atGrid dye (rSafe + 2) c
+      vF = uy ! IxPair (IxOrd rSafe) (IxOrd c)
+      dFace = select (vF .>= 0.0) (dT1 + 0.5 * vanLeerSlope (dT1 - dT2) (dB1 - dT1)) (dB1 - 0.5 * vanLeerSlope (dB1 - dT1) (dB2 - dB1))
+   in select (r .>= 0 .&& r .< gridH - 1) (vF * dFace) 0.0
+
+fvStep :: Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double) -> Expr Double -> Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double)
+fvStep ux uy dtStep src = forIx @Grid2D $ \p@(IxPair (IxOrd r) (IxOrd c)) ->
+  let fxR = vanLeerFaceX ux src r c
+      fxL = vanLeerFaceX ux src r (c - 1)
+      fyD = vanLeerFaceY uy src r c
+      fyU = vanLeerFaceY uy src (r - 1) c
+      divF = (fxR - fxL) + (fyD - fyU)
    in (src ! p) - dtStep * divF
 
--- | Conservative finite-volume SSP-RK2 dye advection with adaptive CFL substepping.
+-- | Purely functional conservative finite-volume SSP-RK2 dye advection with
+-- adaptive CFL substepping via 2-phase 'whileTabWith' (parallel across @Grid2D@
+-- on C and CUDA).
 advectDyeCFL :: Expr Double -> Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double)
 advectDyeCFL dt ux uy dyeInit =
   let maxOutTab =
@@ -279,33 +289,23 @@ advectDyeCFL dt ux uy dyeInit =
             maxIx @Grid2D $ \(IxPair (IxOrd r) (IxOrd c)) ->
               let pos z = maxE 0.0 z
                in pos (macUxRight ux r c) + pos (-macUxLeft ux r c) + pos (macUyDown uy r c) + pos (-macUyUp uy r c)
-   in runTensorST $ do
-        dye <- newMTab dyeInit
-        dyeStage <- newMTab (forIx @Grid2D (const 0.0))
-        dyeTmp <- newMTab (forIx @Grid2D (const 0.0))
-        fxTab <- newMTab (forIx @Grid2D (const 0.0))
-        fyTab <- newMTab (forIx @Grid2D (const 0.0))
-        maxOutRef <- newTRef (maxOutTab ! IxUnit)
-        dtStepRef <- newTRef dt
-        tRemRef <- newTRef dt
-        subIterRef <- newTRef (0 :: Expr Int64)
-        let writeGrid m tab = parForST_ @Grid2D (\p -> writeMTab m p (tab ! p))
-            fluxStep src dst stepSz = do
-              writeGrid fxTab (vanLeerFluxX ux (liveMTab src))
-              writeGrid fyTab (vanLeerFluxY uy (liveMTab src))
-              writeGrid dst (fvUpdate (liveMTab fxTab) (liveMTab fyTab) stepSz (liveMTab src))
-        whileSTM (pure (peekTRef tRemRef .> 1.0e-12 * dt .&& peekTRef subIterRef .< 4096)) $ do
-          tRem <- readTRef tRemRef
-          maxOut <- readTRef maxOutRef
-          let dtStep = select (tRem * maxOut .<= 0.30) tRem (0.30 / select (maxOut .> 1.0e-12) maxOut 1.0)
-          writeTRef dtStepRef dtStep
-          dtCur <- readTRef dtStepRef
-          fluxStep dye dyeStage dtCur
-          fluxStep dyeStage dyeTmp dtCur
-          writeGrid dye (forIx (\p -> 0.5 * ((liveMTab dye ! p) + (liveMTab dyeTmp ! p))))
-          writeTRef tRemRef (tRem - dtCur)
-          modifyTRef subIterRef (+ 1)
-        freezeMTab dye
+      maxOut = maxOutTab ! IxUnit
+      initSt = ((dt, 0 :: Expr Int64, 0 :: Expr Int64, dt), (dyeInit, forIx @Grid2D (const 0.0)))
+      cond ((tRem, subIter, phase, _), _) =
+        (phase .== 1) .|| (tRem .> 1.0e-12 * dt .&& subIter .< 4096)
+      step ((tRem, subIter, phase, dtCur), (dye, dyeStage)) =
+        let dtStep = select (tRem * maxOut .<= 0.30) tRem (0.30 / select (maxOut .> 1.0e-12) maxOut 1.0)
+            isP0 = phase .== 0
+            stage1 = fvStep ux uy dtStep dye
+            stage2 = fvStep ux uy dtCur dyeStage
+            dyeNext = forIx @Grid2D (\p -> ifT isP0 (dye ! p) (0.5 * ((dye ! p) + (stage2 ! p))))
+            dyeStageNext = forIx @Grid2D (\p -> ifT isP0 (stage1 ! p) (dyeStage ! p))
+            tRemNext = select isP0 tRem (tRem - dtCur)
+            subIterNext = select isP0 subIter (subIter + 1)
+            phaseNext = select isP0 1 0
+            dtCurNext = select isP0 dtStep dtCur
+         in ((tRemNext, subIterNext, phaseNext, dtCurNext), (dyeNext, dyeStageNext))
+   in whileTabWith @Double initSt cond step (fst . snd)
 
 --------------------------------------------------------------------------------
 -- Jet Forcing, Single Timestep, and Finalization

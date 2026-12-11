@@ -3449,6 +3449,8 @@ stStmtsHasParallel = any go
       STParFor {} -> True
       STReduce {} -> True
       STContractUpdate {} -> True
+      STNewRef _ (EReduce {}) -> True
+      STWriteRef _ (EReduce {}) -> True
       STFor _ _ ss -> stStmtsHasParallel ss
       STWhile _ ss -> stStmtsHasParallel ss
       STWhen _ ss -> stStmtsHasParallel ss
@@ -3521,6 +3523,7 @@ compileSimpleSTStmts writeMTab env dynIx dynSc = goList
                   ord <- mIx r
                   v <- mVal r
                   writeMTab p ord v
+      STWriteRef _ (EReduce {}) -> Nothing
       STWriteRef rid (valE :: RawExpr b) ->
         withJanusType @b @e $
           case IM.lookup rid (leSTRefs env) of
@@ -4379,6 +4382,7 @@ tryCompileFastSimpleSTStmtsIO env nextSlot0 ixSlots0 stms =
         fVal <- compileFastExpr env ixS IM.empty valE
         let !(Identity p) = lookupMTabPtr @b env tid
         pure (compileFastPtrWrite p fIx fVal)
+      STWriteRef _ (EReduce {}) -> fastFail
       STWriteRef rid (valE :: RawExpr b) ->
         case IM.lookup rid (leSTRefs env) of
           Just (SomeRef (ref :: IORef c))
@@ -4644,11 +4648,20 @@ evalSTStmtWithHooks ::
   STStmt ->
   m (LowerEnv m e, Int)
 evalSTStmtWithHooks hooks extraBuf extraOff env inits = \case
+  STNewRef rid (EReduce _ mon sh v bodyE :: RawExpr b) ->
+    withJanusType @b @e $ do
+      r <- newRef (scalarZeroE (Proxy @b))
+      let env' = env {leSTRefs = IM.insert rid (SomeRef r) (leSTRefs env)}
+      sthReduce hooks mon sh v bodyE rid env'
+      pure (env', extraOff)
   STNewRef rid (initE :: RawExpr b) ->
     withJanusType @b @e $ do
       v <- evalExprE env initE
       r <- newRef v
       pure (env {leSTRefs = IM.insert rid (SomeRef r) (leSTRefs env)}, extraOff)
+  STWriteRef rid (EReduce _ mon sh v bodyE :: RawExpr b) -> do
+    sthReduce hooks mon sh v bodyE rid env
+    pure (env, extraOff)
   STWriteRef rid (valE :: RawExpr b) ->
     withJanusType @b @e $ do
       v <- evalExprE env valE
@@ -4893,6 +4906,36 @@ withPackedItems (SPIScalar (v :: e a) : rest) k =
 -- * 'STContractUpdate': dispatches directly to BLIS-3 SIMD ('blisGemmUpdateSIMD'
 --   \/ 'blisSyrkUpdateSIMD') or Phase-3 'solvePhase3LinalgBlockSize'-tiled
 --   triangular BLIS updates for 'StandardSR' floating\/complex types.
+-- | Estimate per-iteration work of an expression (in approximate scalar ops,
+-- capped at 100000) so low-trip heavy loops (e.g. MCTS rollouts @n=3@,
+-- PSO particles @n=48@, CTC DP @n=24@, Levenshtein pairs @n=25@) parallelize
+-- on Argobots while tiny loops stay serial.
+estExprWork :: forall a. DimEnv -> RawExpr a -> Int
+estExprWork dEnv = min 100000 . goE 0
+  where
+    goH :: Int -> HExprArgs ts -> Int
+    goH _ HANil = 0
+    goH d (HACons e r) = goE d e + goH d r
+
+    goE :: forall b. Int -> RawExpr b -> Int
+    goE d e
+      | d >= 6 = 8
+      | otherwise = case e of
+          EReduce _ _ sh _ b -> min 50000 (max 1 (sixEvalSize dEnv sh) * max 3 (goE (d + 1) b))
+          ERunSTScalar _ (STProgram ss r) -> min 100000 (estSTStmtsWork dEnv ss + goE (d + 1) r)
+          EUnOp _ op x -> (case op of UNeg -> 1; UAbs -> 1; UNot -> 1; UConj -> 1; _ -> 12) + goE (d + 1) x
+          EBinOp _ op x y -> (case op of BDiv -> 8; BPow -> 16; _ -> 1) + goE (d + 1) x + goE (d + 1) y
+          EIf _ c t f -> 2 + goE (d + 1) c + goE (d + 1) t + goE (d + 1) f
+          ESelect _ c t f -> 2 + goE (d + 1) c + goE (d + 1) t + goE (d + 1) f
+          ELet _ _ r b -> goE (d + 1) r + goE (d + 1) b
+          EScalarPrim _ _ args -> 16 + goH (d + 1) args
+          EIndex {} -> 2
+          EReadMTab {} -> 2
+          _ -> 1
+
+estClusterBindingsWork :: DimEnv -> [SomeClusterBinding] -> Int
+estClusterBindingsWork dEnv = min 100000 . sum . map (\(SomeClusterBinding _ _ _ _ _ e) -> estExprWork dEnv e)
+
 -- | Estimate per-iteration work of an 'STParFor' body (in approximate scalar
 -- ops, capped at 100000) so low-trip heavy loops (e.g. MCTS rollouts @n=3@,
 -- PSO particles @n=48@, CTC DP @n=24@) parallelize on Argobots while tiny
@@ -4902,31 +4945,16 @@ estSTStmtsWork dEnv = min 100000 . sum . map goS
   where
     goS :: STStmt -> Int
     goS = \case
-      STNewRef _ e -> 2 + goE 0 e
-      STWriteRef _ e -> 2 + goE 0 e
+      STNewRef _ e -> 2 + estExprWork dEnv e
+      STWriteRef _ e -> 2 + estExprWork dEnv e
       STNewMTab _ sh _ -> min 10000 (sixEvalSize dEnv sh)
-      STWriteMTab _ _ _ e -> 4 + goE 0 e
+      STWriteMTab _ _ _ e -> 4 + estExprWork dEnv e
       STFor sh _ body -> min 100000 (max 1 (sixEvalSize dEnv sh) * max 4 (sum (map goS body)))
       STParFor sh _ body -> min 100000 (max 1 (sixEvalSize dEnv sh) * max 4 (sum (map goS body)))
       STWhile _ body -> min 100000 (32 * max 8 (sum (map goS body)))
       STWhen _ body -> max 4 (sum (map goS body))
-      STReduce _ sh _ e _ -> min 100000 (max 1 (sixEvalSize dEnv sh) * max 4 (goE 0 e))
+      STReduce _ sh _ e _ -> min 100000 (max 1 (sixEvalSize dEnv sh) * max 4 (estExprWork dEnv e))
       STContractUpdate {} -> 4096
-
-    goE :: forall a. Int -> RawExpr a -> Int
-    goE d e
-      | d >= 6 = 8
-      | otherwise = case e of
-          EReduce _ _ sh _ b -> min 50000 (max 1 (sixEvalSize dEnv sh) * max 3 (goE (d + 1) b))
-          ERunSTScalar _ (STProgram ss _) -> min 50000 (sum (map goS ss))
-          EUnOp _ op x -> (case op of UNeg -> 1; UAbs -> 1; UNot -> 1; UConj -> 1; _ -> 12) + goE (d + 1) x
-          EBinOp _ op x y -> (case op of BDiv -> 8; BPow -> 16; _ -> 1) + goE (d + 1) x + goE (d + 1) y
-          EIf _ c t f -> 2 + goE (d + 1) c + goE (d + 1) t + goE (d + 1) f
-          ESelect _ c t f -> 2 + goE (d + 1) c + goE (d + 1) t + goE (d + 1) f
-          ELet _ _ r b -> goE (d + 1) r + goE (d + 1) b
-          EIndex {} -> 2
-          EReadMTab {} -> 2
-          _ -> 1
 
 -- | Collect the set of 'STRef' IDs, 'MTab' IDs, and external 'NInput' names
 -- referenced inside an 'STStmt' block so 'STParFor' only packs live pointers
@@ -5176,9 +5204,167 @@ cpuSTHooks simdDict cfg = hooks
                       let env1 = curEnv {leIxVars = IM.insert v i (leIxVars curEnv)}
                       _ <- evalSTStmtsWithHooks hooks extraBuf curOff env1 inits body
                       pure (),
-          sthReduce = evalSTReduceSerial,
+          sthReduce = evalSTReduceCPU simdDict cfg,
           sthContractUpdate = evalSTContractUpdateCPU simdDict cfg
         }
+
+-- | Multi-core Argobots parallel monoid reduction for 'STReduce' on CPU
+-- (chunk-privatized into a small stack array with zero atomics and
+-- deterministic chunk merge order; falls back to 'evalSTReduceSerial' below
+-- threshold or under 'CPUFastIO').
+evalSTReduceCPU ::
+  forall i a m e.
+  (CmdParWorker m e, TensorScalar a) =>
+  CPUSIMDDict m e ->
+  CompileConfig ->
+  MonoidSpec a ->
+  SIx i ->
+  Int ->
+  RawExpr a ->
+  Int ->
+  LowerEnv m e ->
+  m ()
+evalSTReduceCPU simdDict cfg mon sh v bodyE rid curEnv =
+  let dEnv = leDimEnv curEnv
+      nInt = sixEvalSize dEnv sh
+      bodyWork = estExprWork dEnv bodyE
+      workThresh = max 2048 (ccParallelThreshold cfg * 4)
+      nCores = max 1 (cpuNumCores (ccHardwareProfile cfg))
+      canPar =
+        case simdDict of
+          HasCPUSIMD CPUFastIO -> False
+          _ ->
+            ccUseParallel cfg
+              && nCores >= 2
+              && nInt >= 2
+              && (nInt >= ccParallelThreshold cfg || nInt * bodyWork >= workThresh)
+      nChunks = min nInt (max 2 (4 * nCores))
+      chunkSize = (nInt + nChunks - 1) `div` nChunks
+      actualChunks = (nInt + chunkSize - 1) `div` chunkSize
+   in if not canPar || actualChunks < 2
+        then evalSTReduceSerial mon sh v bodyE rid curEnv
+        else case lowerMonoidSpec mon of
+          LoweredMonoid (_ :: Proxy acc) emptyM injectM combineM finalizeM ->
+            withJanusType @a @e $
+              withJanusType @acc @e $ do
+                let partBytes = max 8 (actualChunks * sizeOf (undefined :: acc))
+                    (usedRefs, usedMTabs, usedIns) = collectSTBodyRefs [STWriteRef rid bodyE]
+                    inputPairs = [p | p@(nm, _) <- Map.toAscList (leInputs curEnv), Set.member nm usedIns]
+                    inputNames = map fst inputPairs
+                    extraOutPairs = Map.toAscList (leExtraOuts curEnv)
+                    extraOutDigs = map fst extraOutPairs
+                    mtabPairs = [p | p@(tid, _) <- IM.toAscList (leSTMTabs curEnv), IS.member tid usedMTabs]
+                    ixPairs = IM.toAscList (leIxVars curEnv)
+                    scPairs = IM.toAscList (leScalarVars curEnv)
+                    refPairs = [p | p@(r0, _) <- IM.toAscList (leSTRefs curEnv), IS.member r0 usedRefs]
+                    nExtra = length extraOutPairs
+                    nIn = length inputPairs
+                    nMTab = length mtabPairs
+                    nIx = length ixPairs
+                    nSc = length scPairs
+                refVals <-
+                  mapM
+                    ( \(_, SomeRef (r :: Ref m e b)) ->
+                        withJanusType @b @e (SPIScalar <$> readRef r)
+                    )
+                    refPairs
+                withStackBytes partBytes $ \rawParts -> do
+                  let partsPtr = fromVoidPtr (toVoidPtr rawParts) :: e (Ptr acc)
+                      ptrItems =
+                        map SPIPtr
+                          ( [rawParts, leScratch curEnv, leRootOut curEnv]
+                              <> map snd extraOutPairs
+                              <> map snd inputPairs
+                              <> [ withJanusType @b @e (fromVoidPtr (toVoidPtr p) :: e (Ptr Word8))
+                                   | (_, SomeMTabPtr _ (p :: e (Ptr b))) <- mtabPairs
+                                 ]
+                          )
+                      ixItems = [SPIScalar iv | (_, iv) <- ixPairs]
+                      scItems = [SPIScalar sv | (_, SomeExp sv) <- scPairs]
+                      allItems = ptrItems <> ixItems <> scItems <> refVals
+                  withPackedItems allItems $ \packedArgs unpackArgs ->
+                    parallelForRangeM "tensor_st_reduce" 0 (fromIntegral actualChunks) 1 packedArgs $
+                      \(_ :: e0 Int32) cLo cHi wArgs ->
+                        withJanusType @a @e0 $
+                          withJanusType @acc @e0 $
+                            case unpackArgs wArgs of
+                              SPIPtr wPartsRaw : SPIPtr wScratch : SPIPtr wRootOut : rest0 -> do
+                                let (wExtraItems, rest1) = splitAt nExtra rest0
+                                    (wInItems, rest2) = splitAt nIn rest1
+                                    (wMTabItems, rest3) = splitAt nMTab rest2
+                                    (wIxItems, rest4) = splitAt nIx rest3
+                                    (wScItems, wRefItems) = splitAt nSc rest4
+                                    unPtr (SPIPtr p) = p
+                                    unPtr _ = error "evalSTReduceCPU: expected SPIPtr"
+                                    unIx (SPIScalar (x :: e0 ixT)) =
+                                      case eqT @ixT @Int64 of
+                                        Just Refl -> x
+                                        Nothing -> error "evalSTReduceCPU: expected Int64 ixVar"
+                                    unIx _ = error "evalSTReduceCPU: expected SPIScalar ixVar"
+                                    rebuildMTab :: (Int, SomeMTabPtr e) -> SomePackedItem e0 -> (Int, SomeMTabPtr e0)
+                                    rebuildMTab (tid, SomeMTabPtr mSh (_ :: e (Ptr b))) (SPIPtr rawP) =
+                                      withJanusType @b @e0
+                                        (tid, SomeMTabPtr mSh (fromVoidPtr (toVoidPtr rawP) :: e0 (Ptr b)))
+                                    rebuildMTab _ _ = error "evalSTReduceCPU: expected MTab SPIPtr"
+                                    rebuildSc (sv, _) (SPIScalar x) = (sv, SomeExp x)
+                                    rebuildSc _ _ = error "evalSTReduceCPU: expected scalar var"
+                                wRefs <-
+                                  mapM
+                                    ( \((r0, _), item) -> case item of
+                                        SPIScalar (val :: e0 b) ->
+                                          withJanusType @b @e0 $ do
+                                            ref0 <- newRef val
+                                            pure (r0, SomeRef ref0)
+                                        _ -> error "evalSTReduceCPU: expected STRef scalar"
+                                    )
+                                    (zip refPairs wRefItems)
+                                let wEnv =
+                                      LowerEnv
+                                        { leDimEnv = dEnv,
+                                          leInputs = Map.fromList (zip inputNames (map unPtr wInItems)),
+                                          leScratch = wScratch,
+                                          leSlots = leSlots curEnv,
+                                          leAliases = leAliases curEnv,
+                                          leRootDigest = leRootDigest curEnv,
+                                          leRootOut = wRootOut,
+                                          leExtraOuts = Map.fromList (zip extraOutDigs (map unPtr wExtraItems)),
+                                          leLayouts = leLayouts curEnv,
+                                          leLayoutDims = leLayoutDims curEnv,
+                                          leIxVars = IM.fromList (zip (map fst ixPairs) (map unIx wIxItems)),
+                                          leScalarVars = IM.fromList (zipWith rebuildSc scPairs wScItems),
+                                          leScalarNodes = Map.empty,
+                                          leSTRefs = IM.fromList wRefs,
+                                          leSTMTabs = IM.fromList (zipWith rebuildMTab mtabPairs wMTabItems)
+                                        }
+                                    wParts = fromVoidPtr (toVoidPtr wPartsRaw) :: e0 (Ptr acc)
+                                    !fBody = compileExpr1 wEnv v bodyE
+                                    !combFn = compileLoweredCombine dEnv mon combineM
+                                    nE = fromIntegral nInt :: e0 Int64
+                                    cSzE = fromIntegral chunkSize :: e0 Int64
+                                rangeM cLo cHi $ \cIdx -> do
+                                  let iLo = cIdx * cSzE
+                                      iHiRaw = iLo + cSzE
+                                      iHi = ifThenElse (iHiRaw `lt` nE) iHiRaw nE
+                                  accRef <- emptyM dEnv >>= newRef
+                                  rangeHintM (LoopHint (Just 4) True 1) iLo iHi $ \i -> do
+                                    val <- fBody i
+                                    cur <- readRef accRef
+                                    inj <- injectM dEnv val
+                                    nxt <- combFn cur inj
+                                    writeRef accRef nxt
+                                  partVal <- readRef accRef
+                                  pokeElemOff wParts partVal cIdx
+                              _ -> error "evalSTReduceCPU: packed arg unpack mismatch"
+                  let !combHost = compileLoweredCombine dEnv mon combineM
+                  totRef <- emptyM dEnv >>= newRef
+                  rangeM 0 (fromIntegral actualChunks) $ \cIdx -> do
+                    cur <- readRef totRef
+                    pv <- peekElemOff partsPtr cIdx
+                    nxt <- combHost cur pv
+                    writeRef totRef nxt
+                  finAcc <- readRef totRef
+                  finVal <- finalizeM dEnv finAcc
+                  writeSTRefVal curEnv rid finVal
 
 evalSTContractUpdateCPU ::
   forall sr a m e.
@@ -5507,8 +5693,42 @@ scopeLocalSTIds baseOff stms0 res0 =
       EAnnotate d a x -> EAnnotate d a (goE rm mm x)
       EReadSTRef d rid -> EReadSTRef d (IM.findWithDefault rid rid rm)
       EReadMTab d tid sh ix -> EReadMTab d (IM.findWithDefault tid tid mm) sh (goIx rm mm ix)
+      ERunSTScalar d (STProgram innerStmts innerRes) ->
+        let (is', (rm', mm')) = substOuterStmts (rm, mm) innerStmts
+         in ERunSTScalar d (STProgram is' (goE rm' mm' innerRes))
       EGuardedAffine d aff ix dv body -> EGuardedAffine d aff (goIx rm mm ix) dv (goE rm mm body)
       other -> other
+
+    substOuterStmts :: (IM.IntMap Int, IM.IntMap Int) -> [STStmt] -> ([STStmt], (IM.IntMap Int, IM.IntMap Int))
+    substOuterStmts maps [] = ([], maps)
+    substOuterStmts (rm, mm) (s : ss) =
+      let (s', maps') = case s of
+            STNewRef rid e ->
+              (STNewRef rid (goE rm mm e), (IM.delete rid rm, mm))
+            STWriteRef rid e ->
+              (STWriteRef (IM.findWithDefault rid rid rm) (goE rm mm e), (rm, mm))
+            STNewMTab tid sh n ->
+              (STNewMTab tid sh n, (rm, IM.delete tid mm))
+            STWriteMTab tid sh ix e ->
+              (STWriteMTab (IM.findWithDefault tid tid mm) sh (goIx rm mm ix) (goE rm mm e), (rm, mm))
+            STFor sh v body ->
+              let (body', _) = substOuterStmts (rm, mm) body
+               in (STFor sh v body', (rm, mm))
+            STParFor sh v body ->
+              let (body', _) = substOuterStmts (rm, mm) body
+               in (STParFor sh v body', (rm, mm))
+            STReduce m sh v bodyE rid ->
+              (STReduce m sh v (goE rm mm bodyE) (IM.findWithDefault rid rid rm), (rm, mm))
+            STContractUpdate sr mode sA sB sC tri ->
+              (STContractUpdate sr mode (goSlice rm mm sA) (goSlice rm mm sB) (goSlice rm mm sC) tri, (rm, mm))
+            STWhile c body ->
+              let (body', _) = substOuterStmts (rm, mm) body
+               in (STWhile (goE rm mm c) body', (rm, mm))
+            STWhen c body ->
+              let (body', _) = substOuterStmts (rm, mm) body
+               in (STWhen (goE rm mm c) body', (rm, mm))
+          (ss', mapsFin) = substOuterStmts maps' ss
+       in (s' : ss', mapsFin)
 
 --------------------------------------------------------------------------------
 -- 5. General Binary Semiring Contraction Kernel (Arbitrary Rank & Semiring)
@@ -5683,6 +5903,34 @@ dispatchRangeCPU cfg label totalElems env chunkBody =
               \_ lo hi wArgs -> chunkBody (rebuildEnv wArgs) lo hi
         else chunkBody env 0 (fromIntegral totalElems)
 
+-- | Work-aware parallel range dispatcher: parallelizes low-trip loops with
+-- heavy per-iteration bodies (e.g. 'ERunSTScalar', 'EReduce', PRNG) when
+-- @totalElems * bodyWork >= max 2048 (4 * ccParallelThreshold)@.
+dispatchRangeCPUWork ::
+  forall m e.
+  (CmdParWorker m e) =>
+  CompileConfig ->
+  String ->
+  Int ->
+  Int ->
+  LowerEnv m e ->
+  (forall m0 e0. (CmdParWorker m0 e0) => LowerEnv m0 e0 -> e0 Int64 -> e0 Int64 -> m0 ()) ->
+  m ()
+dispatchRangeCPUWork cfg label totalElems bodyWork env chunkBody =
+  let nCores = max 1 (cpuNumCores (ccHardwareProfile cfg))
+      workThresh = max 2048 (ccParallelThreshold cfg * 4)
+      meetsThresh = totalElems >= ccParallelThreshold cfg || totalElems * bodyWork >= workThresh
+      grain =
+        if totalElems >= ccParallelThreshold cfg
+          then max 1 (min (max 64 (totalElems `div` (4 * nCores))) (max 1 (totalElems `div` max 1 nCores)))
+          else max 1 (min (max 1 (totalElems `div` (4 * nCores))) (max 1 (totalElems `div` max 1 nCores)))
+   in if ccUseParallel cfg && nCores >= 2 && meetsThresh && totalElems >= 2 && grain < totalElems
+        then do
+          withEnvLocalArgs env $ \packedArgs rebuildEnv ->
+            parallelForRangeM label 0 (fromIntegral totalElems) (fromIntegral grain) packedArgs $
+              \_ lo hi wArgs -> chunkBody (rebuildEnv wArgs) lo hi
+        else chunkBody env 0 (fromIntegral totalElems)
+
 -- | SIMD-capable parallel range dispatcher honoring Phase-3 'CPUMicroSchedule'
 -- parallelism and grain-size hints (scaling element-unit grains to chunk/row
 -- units and requiring @grain < rangeLen@ to prevent 1-chunk parallel barriers).
@@ -5780,9 +6028,12 @@ lowerStageCPU simdDict cfg mTreeOverride extraBaseOff env (SomeStage dig node nE
                   envPre <- preloadScalarNodes sNodes envIx0
                   envHoist0 <- evalHoistedReducesCPU simdDict cfg Nothing hReds envPre
                   envHoist <- evalHoistedLetsCPU hScs envHoist0
-                  if not (ccUseParallel cfg) || nElems < ccParallelThreshold cfg
+                  let bodyWork = estExprWork (leDimEnv envHoist) body'
+                      workThresh = max 2048 (ccParallelThreshold cfg * 4)
+                      shouldPar = ccUseParallel cfg && nElems >= 2 && (nElems >= ccParallelThreshold cfg || nElems * bodyWork >= workThresh)
+                  if not shouldPar
                     then lowerForSlice (lookupNodePtr node envHoist) v body' envHoist 0 (fromIntegral nElems)
-                    else dispatchRangeCPU cfg "tensor_for" nElems envHoist $ \wEnv lo hi -> do
+                    else dispatchRangeCPUWork cfg "tensor_for" nElems bodyWork envHoist $ \wEnv lo hi -> do
                       let outPtr = lookupNodePtr node wEnv
                       wEnvPre <- preloadScalarNodes sNodes wEnv
                       lowerForSlice outPtr v body' wEnvPre lo hi
@@ -6918,10 +7169,13 @@ lowerClusterCPU simdDict cfg mClSched mTreeOverride extraBaseOff env = \case
                     envIx0 = if nElems == 1 then env {leIxVars = IM.insert ixVar 0 (leIxVars env)} else env
                 envPre <- preloadScalarNodes sNodes envIx0
                 envHoist0 <- evalHoistedReducesCPU simdDict cfg mCpuSched hReds envPre
-                let shouldPeel0 =
+                let bodyWork0 = estClusterBindingsWork dEnv bindings1
+                    workThresh = max 2048 (ccParallelThreshold cfg * 4)
+                    shouldPar0 = ccUseParallel cfg && nElems >= 2 && (nElems >= ccParallelThreshold cfg || nElems * bodyWork0 >= workThresh)
+                    shouldPeel0 =
                       nElems >= 2
                         && bindingsTestIxZero ixVar bindings1
-                        && (not (ccUseParallel cfg) || nElems < ccParallelThreshold cfg)
+                        && not shouldPar0
                 if shouldPeel0
                   then do
                     let bs0 = peelIxZeroBindings ixVar True bindings1
@@ -6932,14 +7186,16 @@ lowerClusterCPU simdDict cfg mClSched mTreeOverride extraBaseOff env = \case
                     evalRangeScalar envHoist1 bs1 1 (fromIntegral nElems)
                   else do
                     let (hScs, bindings') = hoistBindingsInvariantScalars writtenDigs (if nElems == 1 then -1 else ixVar) nElems bindings1
+                        bodyWork' = estClusterBindingsWork dEnv bindings'
+                        shouldPar' = ccUseParallel cfg && nElems >= 2 && (nElems >= ccParallelThreshold cfg || nElems * bodyWork' >= workThresh)
                     envHoist <- evalHoistedLetsCPU hScs envHoist0
                     case simdDict of
                       HasCPUSIMD CPUFastIO ->
                         evalRangeScalar envHoist bindings' 0 (fromIntegral nElems)
                       _ ->
-                        if not (ccUseParallel cfg) || nElems < ccParallelThreshold cfg
+                        if not shouldPar'
                           then evalRangeScalar envHoist bindings' 0 (fromIntegral nElems)
-                          else dispatchRangeCPU cfg "tensor_cfor" nElems envHoist $ \wEnv lo hi -> do
+                          else dispatchRangeCPUWork cfg "tensor_cfor" nElems bodyWork' envHoist $ \wEnv lo hi -> do
                             wEnvPre <- preloadScalarNodes sNodes wEnv
                             let !fBs = compileClusterBindings wEnvPre (IM.singleton ixVar id) IM.empty id bindings'
                             rangeHintM hint lo hi fBs

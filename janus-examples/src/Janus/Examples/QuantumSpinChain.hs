@@ -41,6 +41,7 @@ where
 
 import Data.Bits (shiftL, testBit, xor)
 import Data.Complex (Complex)
+import Data.Int (Int64)
 import qualified Data.Vector.Storable as VS
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
@@ -54,13 +55,15 @@ import Janus.Examples.Common.Plot
     writeCSV,
     writeLineSVGWith,
   )
+import Janus.Examples.Common.Tensor (runIterateWithCtx)
 import Janus.Tensor
   ( Expr,
     IxDyn,
-    IxExpr (IxConst, IxPair),
+    IxExpr (IxConst, IxInL, IxInR, IxOrd, IxPair),
     IxFin,
     IxProd,
     IxSum,
+    IxUnit,
     MatrixTab,
     Tab,
     VectorTab,
@@ -71,33 +74,19 @@ import Janus.Tensor
     eigvalsh,
     emptyDimEnv,
     forIx,
-    forST_,
-    freezeMTab,
     ixOrd,
-    liveMTab,
     magSqT,
     matmul,
     matvec,
     mkComplexT,
-    newMTab,
-    newTRef,
-    parForST_,
-    readTRef,
     realPartT,
-    runTensorST,
+    reshapeTab,
     select,
+    sliceTab,
     sumIx,
     tabFromList,
-    whenST,
-    writeMTab,
-    writeTRef,
     (!),
-    (.&&),
-    (./=),
-    (.<),
     (.==),
-    (.>),
-    (.>=),
   )
 import Janus.Tensor.AD (grad)
 import System.FilePath ((</>))
@@ -269,97 +258,32 @@ spinChainAnalyze hXY hZ hDMIm hF params =
       summary = tabFromList @(IxFin 6) [sqrt eigResSq, sqrt orthoSq, hfXY, hfZ, hfDM, hfF]
    in concatTab w summary
 
--- | Batched complex Hermitian cyclic-Jacobi eigensolver over dynamic
--- @IxDyn "B"@ anisotropy values @J_z@, executing all @B@ diagonalizations
--- concurrently via 'parForST_' in a single compiled kernel launch.
-spinChainJzSweepBatch ::
-  MatrixTab HilbDim HilbDim (Expr Double) ->
-  MatrixTab HilbDim HilbDim (Expr Double) ->
-  MatrixTab HilbDim HilbDim (Expr Double) ->
-  MatrixTab HilbDim HilbDim (Expr Double) ->
-  VectorTab 3 (Expr Double) ->
-  Tab (IxDyn "B") (Expr Double) ->
-  Tab (IxProd (IxDyn "B") (IxFin 2)) (Expr Double)
-spinChainJzSweepBatch hXY hZ hDMIm hF fixedParams jzVec = runTensorST $ do
-  let jxy = fixedParams ! IxConst 0
-      dm = fixedParams ! IxConst 1
-      hField = fixedParams ! IxConst 2
-  reTab <- newMTab $
-    forIx @(IxProd (IxDyn "B") (IxProd HilbIx HilbIx)) $ \(IxPair b ij) ->
-      jxy * (hXY ! ij) + (jzVec ! b) * (hZ ! ij) - hField * (hF ! ij)
-  imTab <- newMTab $
-    forIx @(IxProd (IxDyn "B") (IxProd HilbIx HilbIx)) $ \(IxPair _ ij) ->
-      dm * (hDMIm ! ij)
-  outTab <- newMTab (forIx @(IxProd (IxDyn "B") (IxFin 2)) (\_ -> (0.0 :: Expr Double)))
-  let reL = liveMTab reTab
-      imL = liveMTab imTab
-  parForST_ @(IxDyn "B") $ \b -> do
-    -- 10 cyclic Hermitian Jacobi sweeps converge 16x16 to machine precision (< 1e-13)
-    forST_ @(IxFin 10) $ \_ ->
-      forST_ @HilbIx $ \p ->
-        forST_ @HilbIx $ \q ->
-          whenST (ixOrd p .< ixOrd q) $ do
-            let rpq = reL ! IxPair b (IxPair p q)
-                mpq = imL ! IxPair b (IxPair p q)
-                g = sqrt (rpq * rpq + mpq * mpq)
-            whenST (g .> 1.0e-14) $ do
-              let app = reL ! IxPair b (IxPair p p)
-                  aqq = reL ! IxPair b (IxPair q q)
-                  alpha = rpq / g
-                  beta = mpq / g
-                  tau = (aqq - app) / (2.0 * g)
-                  t =
-                    select
-                      (tau .>= 0.0)
-                      (1.0 / (tau + sqrt (1.0 + tau * tau)))
-                      (-1.0 / (negate tau + sqrt (1.0 + tau * tau)))
-                  c = 1.0 / sqrt (1.0 + t * t)
-                  s = t * c
-                  zr = s * alpha
-                  zi = s * beta
-              writeMTab reTab (IxPair b (IxPair p p)) (app - t * g)
-              writeMTab imTab (IxPair b (IxPair p p)) 0.0
-              writeMTab reTab (IxPair b (IxPair q q)) (aqq + t * g)
-              writeMTab imTab (IxPair b (IxPair q q)) 0.0
-              writeMTab reTab (IxPair b (IxPair p q)) 0.0
-              writeMTab imTab (IxPair b (IxPair p q)) 0.0
-              writeMTab reTab (IxPair b (IxPair q p)) 0.0
-              writeMTab imTab (IxPair b (IxPair q p)) 0.0
-              forST_ @HilbIx $ \k ->
-                whenST (ixOrd k ./= ixOrd p .&& ixOrd k ./= ixOrd q) $ do
-                  let rpk = reL ! IxPair b (IxPair p k)
-                      mpk = imL ! IxPair b (IxPair p k)
-                      rqk = reL ! IxPair b (IxPair q k)
-                      mqk = imL ! IxPair b (IxPair q k)
-                      rpk' = c * rpk - (zr * rqk - zi * mqk)
-                      mpk' = c * mpk - (zr * mqk + zi * rqk)
-                      rqk' = (zr * rpk + zi * mpk) + c * rqk
-                      mqk' = (zr * mpk - zi * rpk) + c * mqk
-                  writeMTab reTab (IxPair b (IxPair p k)) rpk'
-                  writeMTab imTab (IxPair b (IxPair p k)) mpk'
-                  writeMTab reTab (IxPair b (IxPair k p)) rpk'
-                  writeMTab imTab (IxPair b (IxPair k p)) (negate mpk')
-                  writeMTab reTab (IxPair b (IxPair q k)) rqk'
-                  writeMTab imTab (IxPair b (IxPair q k)) mqk'
-                  writeMTab reTab (IxPair b (IxPair k q)) rqk'
-                  writeMTab imTab (IxPair b (IxPair k q)) (negate mqk')
-    -- Extract lowest two eigenvalues (E0, E1)
-    min0R <- newTRef (1.0e30 :: Expr Double)
-    min1R <- newTRef (1.0e30 :: Expr Double)
-    forST_ @HilbIx $ \i -> do
-      let v = reL ! IxPair b (IxPair i i)
-      m0 <- readTRef min0R
-      m1 <- readTRef min1R
-      whenST (v .< m0) $ do
-        writeTRef min1R m0
-        writeTRef min0R v
-      whenST (v .>= m0 .&& v .< m1) $
-        writeTRef min1R v
-    e0 <- readTRef min0R
-    e1 <- readTRef min1R
-    writeMTab outTab (IxPair b (IxConst 0)) e0
-    writeMTab outTab (IxPair b (IxConst 1)) e1
-  freezeMTab outTab
+-- | Packed immutable context for the purely functional @J_z@ anisotropy sweep:
+-- @[hXY (256), hZ (256), hDMIm (256), hF (256), jxy, dm, hField] + jzVals [B]@.
+type SpinSweepCtx = IxSum (IxFin 1027) (IxDyn "B")
+
+-- | Purely functional single @J_z@ sweep step using core complex Hermitian
+-- 'eigvalsh', returning @[E_0, E_1]@ as diagnostics via 'runIterateWithCtx'.
+spinChainJzSweepStep ::
+  Expr Int64 ->
+  Tab SpinSweepCtx (Expr Double) ->
+  Tab IxUnit (Expr Double) ->
+  Tab (IxSum IxUnit (IxFin 2)) (Expr Double)
+spinChainJzSweepStep stepIdx ctx st =
+  let base = forIx @(IxFin 1027) (\i -> ctx ! IxInL i)
+      hXY = reshapeTab @(IxProd HilbIx HilbIx) (sliceTab @(IxFin 256) 0 base)
+      hZ = reshapeTab @(IxProd HilbIx HilbIx) (sliceTab @(IxFin 256) 256 base)
+      hDMIm = reshapeTab @(IxProd HilbIx HilbIx) (sliceTab @(IxFin 256) 512 base)
+      hF = reshapeTab @(IxProd HilbIx HilbIx) (sliceTab @(IxFin 256) 768 base)
+      params =
+        tabFromList @(IxFin 4)
+          [ base ! IxConst 1024,
+            ctx ! IxInR (IxOrd stepIdx),
+            base ! IxConst 1025,
+            base ! IxConst 1026
+          ]
+      evals = eigvalsh (buildChiralXXZHamiltonian hXY hZ hDMIm hF params)
+   in concatTab st (tabFromList @(IxFin 2) [evals ! IxConst 0, evals ! IxConst 1])
 
 runQuantumSpinChain :: CommonOpts -> SpinChainConfig -> IO SpinChainResult
 runQuantumSpinChain opts cfg = do
@@ -391,12 +315,21 @@ runQuantumSpinChain opts cfg = do
   let hfErr = VS.maximum (VS.zipWith (\a b -> abs (a - b)) adGrad hfVec)
       magZ = negate hfF
 
-  -- Batched J_z anisotropy sweep via parForST_ in ONE kernel launch
+  -- Purely functional J_z anisotropy sweep via compiled runIterateWithCtx + eigvalsh
   let nSweep = max 2 (sccSweepPoints cfg)
       jzVals = VS.generate nSweep (\k -> -1.5 + 3.0 * fromIntegral k / fromIntegral (nSweep - 1))
       fixedP = VS.fromList [sccJxy cfg, sccDM cfg, sccField cfg]
+      sweepCtx = VS.concat [hXY, hZ, hDMIm, hF, fixedP, jzVals]
       dEnvB = bindDim "B" nSweep emptyDimEnv
-  sweepMat <- runTensorWith opts bCfg dEnvB spinChainJzSweepBatch hXY hZ hDMIm hF fixedP jzVals
+  (_, sweepMat) <-
+    runIterateWithCtx @SpinSweepCtx @IxUnit @(IxFin 2)
+      opts
+      bCfg
+      dEnvB
+      nSweep
+      spinChainJzSweepStep
+      sweepCtx
+      (VS.singleton 0.0)
   let sweep =
         [ let jzVal = jzVals VS.! k
               e0 = sweepMat VS.! (2 * k)

@@ -166,17 +166,16 @@ pfResampleTensor seed stepIdx nParticlesI invNpD weights xPred =
       u0 = randUniform01 kResamp (lit 0) * invNpD
    in forIx @(IxDyn "Np") $ \i ->
         let u = u0 + castT (ixOrd i) * invNpD
-            idx = runTensorSTScalar @Int64 $ do
-              loR <- newTRef (0 :: Expr Int64)
-              hiR <- newTRef (select (nParticlesI .> 0) (nParticlesI - 1) 0)
-              whileSTM (pure (peekTRef loR .< peekTRef hiR)) $ do
-                lo <- readTRef loR
-                hi <- readTRef hiR
-                let mid = (lo + hi) `quotT` 2
-                    goRight = (cdf ! IxOrd mid) .< u
-                writeTRef loR (select goRight (mid + 1) lo)
-                writeTRef hiR (select goRight hi mid)
-              readTRef loR
+            idx =
+              whileScalar @Int64
+                (0 :: Expr Int64, select (nParticlesI .> 0) (nParticlesI - 1) 0)
+                (\(lo, hi) -> lo .< hi)
+                ( \(lo, hi) ->
+                    let mid = (lo + hi) `quotT` 2
+                        goRight = (cdf ! IxOrd mid) .< u
+                     in (select goRight (mid + 1) lo, select goRight hi mid)
+                )
+                fst
          in xPred ! IxOrd idx
 
 -- | Single bootstrap filter step returning @concatTab resampled [est, wSum]@.

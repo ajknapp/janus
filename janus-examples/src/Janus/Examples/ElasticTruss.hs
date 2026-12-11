@@ -5,16 +5,17 @@
 {-# LANGUAGE TypeApplications #-}
 
 -- | 2D Finite-Element Truss Structural Analysis & Minimum-Compliance Sizing
--- Optimization in @Janus.Tensor@.
+-- Optimization in purely functional @Janus.Tensor@.
 --
--- Showcases parallel commutative-monoid matrix assembly ('AccumM' /
--- 'parForAccum'), exact SPD linear solving ('choleskySolve'), and reverse-mode
--- adjoint compliance sensitivity through 'choleskySolve':
+-- Showcases purely functional global stiffness assembly ('forIx' + 'sumIx'),
+-- exact SPD linear solving ('choleskySolve'), functional bisection
+-- ('foldScalarIx'), and reverse-mode adjoint compliance sensitivity through
+-- 'choleskySolve':
 --
 -- * Classic 10-bar planar cantilever bridge truss (6 nodes: 2 wall-pinned
 --   supports + 4 free nodes = @8@ free displacement DOFs).
 -- * Global stiffness matrix @K(a) = sum_{e=0}^9 (E * a_e / L_e) * b_e b_e^T@
---   assembled in parallel over all bars via 'runAccumAdd' + 'parForAccum'.
+--   assembled purely functionally over all bars via 'forIx' + 'sumIx'.
 -- * Static equilibrium @K(a) u = f@ solved via 'choleskySolve'.
 -- * Compliance @c(a) = f^T u(a)@ differentiated via reverse-mode 'grad'
 --   (automatically recovering the analytical strain-energy sensitivity
@@ -60,32 +61,24 @@ import Janus.Tensor
     IxSum,
     IxUnit,
     MatrixTab,
-    Sum (..),
     Tab,
     VectorTab,
-    accumWrite,
     choleskySolve,
     concatTab,
     dot,
     emptyDimEnv,
+    foldScalarIx,
     forIx,
-    forST_,
     ixOrd,
     lit,
     matvec,
-    newTRef,
-    parForAccum,
     quotT,
-    readTRef,
     remT,
     reshapeTab,
-    runAccumAdd,
-    runTensorSTScalar,
     select,
     sliceTab,
     sumIx,
     tabFromList,
-    writeTRef,
     (!),
     (.==),
     (.>),
@@ -191,7 +184,7 @@ trussGeometry =
    in (nodes, bars, lengths, bMat, forces)
 
 -- | Assemble global 8x8 SPD stiffness matrix @K(a) = sum_e (E * a_e / L_e) b_e b_e^T@
--- using parallel 'AccumM' ('parForAccum') over all 10 bars.
+-- purely functionally over all 10 bars.
 assembleStiffness ::
   Expr Double ->
   MatrixTab NBars NFreeDofs (Expr Double) ->
@@ -199,15 +192,12 @@ assembleStiffness ::
   VectorTab NBars (Expr Double) ->
   MatrixTab NFreeDofs NFreeDofs (Expr Double)
 assembleStiffness youngMod bMat lengths areas =
-  let kAsm =
-        runAccumAdd $ \acc ->
-          parForAccum @(IxProd BarIx (IxProd DofIx DofIx)) $ \(IxPair e (IxPair i j)) -> do
+  forIx @(IxProd DofIx DofIx) $ \(IxPair i j) ->
+    let kVal =
+          sumIx @BarIx $ \e ->
             let coeff = youngMod * (areas ! e) / (lengths ! e)
-                bi = bMat ! IxPair e i
-                bj = bMat ! IxPair e j
-            accumWrite acc (IxPair i j) (Sum (coeff * bi * bj))
-   in forIx @(IxProd DofIx DofIx) $ \(IxPair i j) ->
-        (kAsm ! IxPair i j) + select (ixOrd i .== ixOrd j) 1.0e-9 0.0
+             in coeff * (bMat ! IxPair e i) * (bMat ! IxPair e j)
+     in kVal + select (ixOrd i .== ixOrd j) 1.0e-9 0.0
 
 -- | Structural compliance @c(a) = f^T u(a)@ where @K(a) u = f@ via 'choleskySolve'.
 trussCompliance ::
@@ -243,7 +233,7 @@ trussSolveAndResidual youngMod bMat lengths forces areas =
 type TrussCtx = IxFin 98
 
 -- | Compiled Optimality Criteria (OC) sizing step using 'valueAndGrad' (halving
--- Cholesky solves!) and in-kernel 'runTensorSTScalar' 80-step bisection on
+-- Cholesky solves!) and purely functional 'foldScalarIx' 80-step bisection on
 -- @log lambda@ so all sizing iterations execute in ONE compiled 'runIterateWithCtx' loop.
 trussOCStep ::
   Expr Double ->
@@ -261,21 +251,17 @@ trussOCStep youngMod targetVol aMin _ ctx curAreas =
       rawWeights =
         forIx @BarIx $ \e ->
           (curAreas ! e) * sqrt (maxE 1.0e-12 (negate (grads ! e)) / (lengths ! e))
-      logLamStar = runTensorSTScalar @Double $ do
-        loR <- newTRef (-35.0 :: Expr Double)
-        hiR <- newTRef (35.0 :: Expr Double)
-        forST_ @(IxFin 80) $ \_ -> do
-          lo <- readTRef loR
-          hi <- readTRef hiR
-          let mid = 0.5 * (lo + hi)
-              invSqrt = exp (-0.5 * mid)
-              vol = sumIx @BarIx (\e -> maxE aMin ((rawWeights ! e) * invSqrt) * (lengths ! e))
-              tooHigh = vol .> targetVol
-          writeTRef loR (select tooHigh mid lo)
-          writeTRef hiR (select tooHigh hi mid)
-        lo <- readTRef loR
-        hi <- readTRef hiR
-        pure (0.5 * (lo + hi))
+      logLamStar =
+        foldScalarIx @(IxFin 80) @Double
+          (-35.0 :: Expr Double, 35.0 :: Expr Double)
+          ( \_ (lo, hi) ->
+              let mid = 0.5 * (lo + hi)
+                  invSqrt = exp (-0.5 * mid)
+                  vol = sumIx @BarIx (\e -> maxE aMin ((rawWeights ! e) * invSqrt) * (lengths ! e))
+                  tooHigh = vol .> targetVol
+               in (select tooHigh mid lo, select tooHigh hi mid)
+          )
+          (\(lo, hi) -> 0.5 * (lo + hi))
       invSqrtStar = exp (-0.5 * logLamStar)
       nextAreas = forIx @BarIx (\e -> maxE aMin ((rawWeights ! e) * invSqrtStar))
    in concatTab nextAreas (tabFromList @(IxFin 1) [compVal])

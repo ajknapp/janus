@@ -139,8 +139,8 @@ import Janus.Tensor.ST
     liveMTab,
     newMTab,
     newTRef,
+    parForST_,
     peekTRef,
-    readMTab,
     readTRef,
     runTensorST,
     runTensorSTScalar,
@@ -216,9 +216,9 @@ instance (IxSet i, TensorScalar a) => TensorPack (Tab i (Expr a)) where
   peekPackMut (PMTab (MTabPair cur _)) = liveMTab cur
   readPackMut (PMTab (MTabPair cur _)) = pure (liveMTab cur)
   stagePackMut (PMTab (MTabPair cur tmp)) newTab = do
-    forST_ @i $ \ix -> writeMTab tmp ix (newTab ! ix)
+    parForST_ @i $ \ix -> writeMTab tmp ix (newTab ! ix)
     pure $
-      forST_ @i $ \ix -> readMTab tmp ix >>= writeMTab cur ix
+      parForST_ @i $ \ix -> writeMTab cur ix (liveMTab tmp ! ix)
 
 instance (TensorPack p) => TensorPack (V2 p) where
   newtype PackMut s (V2 p) = PMV2 (V2 (PackMut s p))
@@ -387,7 +387,7 @@ runTensorSTPack action =
         res <- action
         out <- newMTab (forIx @(PackIx a r) (const (scalarZeroExpr @a)))
         let packed = packTab @a @r res
-        forST_ @(PackIx a r) $ \ix -> writeMTab out ix (packed ! ix)
+        parForST_ @(PackIx a r) $ \ix -> writeMTab out ix (packed ! ix)
         freezeMTab out
 
 -- | Indexed sequential fold over @n@ with an arbitrary (possibly heterogeneous)
@@ -501,7 +501,7 @@ scanTabIxWith initSt step =
       let (nextSt, emitVal) = step ix (peekPackMut m)
           packed = packTab @a @r emitVal
       commit <- stagePackMut m nextSt
-      forST_ @(PackIx a r) $ \k -> writeMTab hist (IxPair ix k) (packed ! k)
+      parForST_ @(PackIx a r) $ \k -> writeMTab hist (IxPair ix k) (packed ! k)
       commit
     freezeMTab hist
 
@@ -520,7 +520,7 @@ scanTabIx initSt step =
     forST_ @n $ \ix -> do
       writePackMut m (step ix (peekPackMut m))
       let packed = packTab @a @p (peekPackMut m)
-      forST_ @(PackIx a p) $ \k -> writeMTab hist (IxPair ix k) (packed ! k)
+      parForST_ @(PackIx a p) $ \k -> writeMTab hist (IxPair ix k) (packed ! k)
     freezeMTab hist
 
 --------------------------------------------------------------------------------

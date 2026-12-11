@@ -5,12 +5,12 @@
 {-# LANGUAGE TypeApplications #-}
 
 -- | Connectionist Temporal Classification (CTC) loss and automatic gradient
--- computation in @Janus.Tensor@ (ported from Dex @ctc.dx@).
+-- computation in purely functional @Janus.Tensor@ (ported from Dex @ctc.dx@).
 --
 -- Normalizes logits per frame via 'logSumExpIx', runs the log-space forward
--- dynamic program in 'TensorST' (required because core 'scanIx' supports only
--- scalar carries, not vector-state carries), and differentiates via
--- reverse-mode AD ('runValueAndGradWith').
+-- dynamic program functionally via 'foldTabIx' (executing all @S@ states per
+-- frame in parallel on C and CUDA), and differentiates via reverse-mode AD
+-- ('runValueAndGradWith').
 module Janus.Examples.CTC
   ( blankLabel,
     expandTargets,
@@ -70,11 +70,9 @@ ctcLogAddExp a b =
       lo = minE a b
    in ifT dead (lit negInfSentinel) (hi + log1pT (exp (lo - hi)))
 
--- | Scalar CTC negative log-likelihood loss over frame logits @[T, V]@.
---
--- Note: Dex writes the time recurrence as a pure @scan@ over @t@ carrying the
--- @s=>Float@ DP row; because @Janus.Tensor.DSL.scanIx@ only supports scalar
--- carries, the time-stepped DP row uses 'runTensorST'.
+-- | Scalar CTC negative log-likelihood loss over frame logits @[T, V]@,
+-- expressed purely functionally as a frame fold ('foldTabIx') carrying the
+-- @Tab s (Expr Double)@ DP row (parallel across states @s@ per frame on C and CUDA).
 ctcLoss ::
   forall t v s.
   (IxSet t, IxSet v, IxSet s) =>
@@ -90,38 +88,30 @@ ctcLoss targets logits =
         (logits ! tv) - (lseRow ! tIx)
       emit = forIx @(IxProd t s) $ \(IxPair tIx sIx) ->
         logProbs ! IxPair tIx (IxOrd (yPrimeTab ! sIx))
-      tSize = shapeSize @t
       sSize = shapeSize @s
-      dpTab = runTensorST @(IxProd t s) @Double $ do
-        dp <- newMTab (forIx @(IxProd t s) (const (lit negInfSentinel)))
-        forST_ @t $ \tIx@(IxOrd tOrd) -> do
-          whenST (tOrd .== 0) $ do
-            writeMTab dp (IxPair tIx (IxOrd 0)) (emit ! IxPair tIx (IxOrd 0))
-            whenST (sSize .> 1) $
-              writeMTab dp (IxPair tIx (IxOrd 1)) (emit ! IxPair tIx (IxOrd 1))
-          whenST (tOrd .> 0) $ do
-            let prevT = IxOrd (tOrd - 1)
-            forST_ @s $ \sIx@(IxOrd sOrd) -> do
-              p0 <- readMTab dp (IxPair prevT sIx)
-              p1 <- readMTab dp (IxPair prevT (IxOrd (select (sOrd .>= 1) (sOrd - 1) 0)))
-              p2 <- readMTab dp (IxPair prevT (IxOrd (select (sOrd .>= 2) (sOrd - 2) 0)))
-              let s01 = ctcLogAddExp p0 p1
-                  prevSum = select (sOrd .== 0) p0 (select (canSkip2Tab ! sIx) (ctcLogAddExp s01 p2) s01)
-                  nextVal = select (prevSum .<= lit deadThreshold) (lit negInfSentinel) (prevSum + (emit ! IxPair tIx sIx))
-              writeMTab dp (IxPair tIx sIx) nextVal
-        freezeMTab dp
-      lastT = IxOrd (select (tSize .> 0) (tSize - 1) 0)
-      a1 = dpTab ! IxPair lastT (IxOrd (select (sSize .> 0) (sSize - 1) 0))
-      a2 = dpTab ! IxPair lastT (IxOrd (select (sSize .>= 2) (sSize - 2) 0))
+      initRow = forIx @s (const (lit negInfSentinel))
+      stepRow tIx@(IxOrd tOrd) prevRow =
+        forIx @s $ \sIx@(IxOrd sOrd) ->
+          let p0 = prevRow ! sIx
+              p1 = prevRow ! IxOrd (select (sOrd .>= 1) (sOrd - 1) 0)
+              p2 = prevRow ! IxOrd (select (sOrd .>= 2) (sOrd - 2) 0)
+              s01 = ctcLogAddExp p0 p1
+              prevSum = select (sOrd .== 0) p0 (select (canSkip2Tab ! sIx) (ctcLogAddExp s01 p2) s01)
+              em = emit ! IxPair tIx sIx
+              stepVal = select (prevSum .<= lit deadThreshold) (lit negInfSentinel) (prevSum + em)
+              initVal = select (sOrd .== 0 .|| (sOrd .== 1 .&& sSize .> 1)) em (lit negInfSentinel)
+           in select (tOrd .== 0) initVal stepVal
+      finalRow = foldTabIx @t @Double initRow stepRow
+      a1 = finalRow ! IxOrd (select (sSize .> 0) (sSize - 1) 0)
+      a2 = finalRow ! IxOrd (select (sSize .>= 2) (sSize - 2) 0)
    in negate (select (sSize .>= 2) (ctcLogAddExp a1 a2) a1)
 
 ctcEval :: CommonOpts -> CBuildConfig -> Int -> Int -> [Int] -> VS.Vector Double -> IO (Double, VS.Vector Double)
 ctcEval opts bCfg nT nV targets =
   runValueAndGradWith opts bCfg (ctcDimEnv nT nV targets) (ctcLoss @(IxDyn "T") @(IxDyn "V") @(IxDyn "S") targets)
 
--- | Batched parallel finite-difference CTC gradient via a single 'runTensorST'
--- launching 'parForST_' across all @(T, V)@ perturbations with disjoint
--- per-worker @[T, S]@ DP slices (zero nested 'forIx' or 'runTensorSTScalar').
+-- | Purely functional parallel batched finite-difference CTC gradient via
+-- 'forIx' across all @(T, V)@ perturbations using 'foldScalarIx' and 'logSumExpIx'.
 ctcFiniteDiffGrad :: CommonOpts -> CBuildConfig -> Int -> Int -> [Int] -> Double -> VS.Vector Double -> IO (VS.Vector Double)
 ctcFiniteDiffGrad opts bCfg nT nV targets eps logits = do
   let dEnv = ctcDimEnv nT nV targets
@@ -132,58 +122,38 @@ ctcFiniteDiffGrad opts bCfg nT nV targets eps logits = do
       fdKernel baseLogits =
         let yPrimeTab = tabFromList @(IxDyn "S") (map (lit . fromIntegral) yPrimeList :: [Expr Int64])
             canSkip2Tab = tabFromList @(IxDyn "S") (map (\b -> if b then trueT else falseT) (canSkip2Flags yPrimeList))
-            lseBase = forIx @(IxDyn "T") (\tIx -> logSumExpIx @(IxDyn "V") (\vIx -> baseLogits ! IxPair tIx vIx))
-            tSize = shapeSize @(IxDyn "T")
+            lseBase = letTab (forIx @(IxDyn "T") (\tIx -> logSumExpIx @(IxDyn "V") (\vIx -> baseLogits ! IxPair tIx vIx)))
             sSize = shapeSize @(IxDyn "S")
-         in runTensorST @(IxProd (IxDyn "T") (IxDyn "V")) @Double $ do
-              out <- newMTab (forIx @(IxProd (IxDyn "T") (IxDyn "V")) (const (0.0 :: Expr Double)))
-              dp <-
-                newMTab
-                  ( forIx @(IxProd (IxProd (IxDyn "T") (IxDyn "V")) (IxProd (IxDyn "T") (IxDyn "S")))
-                      (const (lit negInfSentinel))
-                  )
-              parForST_ @(IxProd (IxDyn "T") (IxDyn "V")) $ \pIx@(IxPair (IxOrd pT) (IxOrd pV)) -> do
-                let evalSide delta = do
-                      forST_ @(IxDyn "T") $ \tIx@(IxOrd tOrd) -> do
-                        let logitAt vOrd =
-                              (baseLogits ! IxPair tIx (IxOrd vOrd))
-                                + select (tOrd .== pT .&& vOrd .== pV) delta 0.0
-                        maxRef <- newTRef (lit negInfSentinel)
-                        forST_ @(IxDyn "V") $ \(IxOrd vOrd) -> do
-                          curM <- readTRef maxRef
-                          writeTRef maxRef (maxE curM (logitAt vOrd))
-                        mVal <- readTRef maxRef
-                        sumRef <- newTRef (0.0 :: Expr Double)
-                        forST_ @(IxDyn "V") $ \(IxOrd vOrd) -> do
-                          curS <- readTRef sumRef
-                          writeTRef sumRef (curS + exp (logitAt vOrd - mVal))
-                        sVal <- readTRef sumRef
-                        let lseT = select (tOrd .== pT) (mVal + log sVal) (lseBase ! tIx)
-                            emitAt sIx = logitAt (yPrimeTab ! sIx) - lseT
-                        whenST (tOrd .== 0) $
-                          forST_ @(IxDyn "S") $ \sIx@(IxOrd sOrd) ->
-                            writeMTab
-                              dp
-                              (IxPair pIx (IxPair tIx sIx))
-                              (select (sOrd .== 0 .|| (sOrd .== 1 .&& sSize .> 1)) (emitAt sIx) (lit negInfSentinel))
-                        whenST (tOrd .> 0) $ do
-                          let prevT = IxOrd (tOrd - 1)
-                          forST_ @(IxDyn "S") $ \sIx@(IxOrd sOrd) -> do
-                            p0 <- readMTab dp (IxPair pIx (IxPair prevT sIx))
-                            p1 <- readMTab dp (IxPair pIx (IxPair prevT (IxOrd (select (sOrd .>= 1) (sOrd - 1) 0))))
-                            p2 <- readMTab dp (IxPair pIx (IxPair prevT (IxOrd (select (sOrd .>= 2) (sOrd - 2) 0))))
-                            let s01 = ctcLogAddExp p0 p1
-                                prevSum = select (sOrd .== 0) p0 (select (canSkip2Tab ! sIx) (ctcLogAddExp s01 p2) s01)
-                                nextVal = select (prevSum .<= lit deadThreshold) (lit negInfSentinel) (prevSum + emitAt sIx)
-                            writeMTab dp (IxPair pIx (IxPair tIx sIx)) nextVal
-                      let lastT = IxOrd (select (tSize .> 0) (tSize - 1) 0)
-                      a1 <- readMTab dp (IxPair pIx (IxPair lastT (IxOrd (select (sSize .> 0) (sSize - 1) 0))))
-                      a2 <- readMTab dp (IxPair pIx (IxPair lastT (IxOrd (select (sSize .>= 2) (sSize - 2) 0))))
-                      pure (negate (select (sSize .>= 2) (ctcLogAddExp a1 a2) a1))
-                fPlus <- evalSide (lit eps)
-                fMinus <- evalSide (lit (negate eps))
-                writeMTab out pIx ((fPlus - fMinus) / lit (2.0 * eps))
-              freezeMTab out
+            initRow = forIx @(IxDyn "S") (const (lit negInfSentinel))
+         in forIx @(IxProd (IxDyn "T") (IxDyn "V")) $ \(IxPair (IxOrd pT) (IxOrd pV)) ->
+              let evalSide delta =
+                    letExpr
+                      ( logSumExpIx @(IxDyn "V") $ \(IxOrd vOrd) ->
+                          (baseLogits ! IxPair (IxOrd pT) (IxOrd vOrd)) + select (vOrd .== pV) delta 0.0
+                      )
+                      $ \lsePert ->
+                        let stepRow tIx@(IxOrd tOrd) prevRow =
+                              forIx @(IxDyn "S") $ \sIx@(IxOrd sOrd) ->
+                                let vOrd = yPrimeTab ! sIx
+                                    logitVal =
+                                      (baseLogits ! IxPair tIx (IxOrd vOrd))
+                                        + select (tOrd .== pT .&& vOrd .== pV) delta 0.0
+                                    lseT = select (tOrd .== pT) lsePert (lseBase ! tIx)
+                                    em = logitVal - lseT
+                                    p0 = prevRow ! sIx
+                                    p1 = prevRow ! IxOrd (select (sOrd .>= 1) (sOrd - 1) 0)
+                                    p2 = prevRow ! IxOrd (select (sOrd .>= 2) (sOrd - 2) 0)
+                                    s01 = ctcLogAddExp p0 p1
+                                    prevSum = select (sOrd .== 0) p0 (select (canSkip2Tab ! sIx) (ctcLogAddExp s01 p2) s01)
+                                    stepVal = select (prevSum .<= lit deadThreshold) (lit negInfSentinel) (prevSum + em)
+                                    initVal = select (sOrd .== 0 .|| (sOrd .== 1 .&& sSize .> 1)) em (lit negInfSentinel)
+                                 in select (tOrd .== 0) initVal stepVal
+                            extract finRow =
+                              let a1 = finRow ! IxOrd (select (sSize .> 0) (sSize - 1) 0)
+                                  a2 = finRow ! IxOrd (select (sSize .>= 2) (sSize - 2) 0)
+                               in negate (select (sSize .>= 2) (ctcLogAddExp a1 a2) a1)
+                         in foldScalarIx @(IxDyn "T") @Double initRow stepRow extract
+               in (evalSide (lit eps) - evalSide (lit (negate eps))) / lit (2.0 * eps)
   runTensorWith opts bCfg dEnv fdKernel logits
 
 ctcBruteForceLoss :: Int -> Int -> [Int] -> VS.Vector Double -> Double
