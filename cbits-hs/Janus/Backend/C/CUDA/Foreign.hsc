@@ -540,6 +540,9 @@ withCuCtx pctx i dev = bracket (cuCtxCreate pctx i dev >> peek pctx) cuCtxDestro
 newtype CUdeviceptr = CUdeviceptr #{type CUdeviceptr}
   deriving (Eq, Ord, Show, Storable)
 
+plusCUdeviceptr :: CUdeviceptr -> Int -> CUdeviceptr
+plusCUdeviceptr (CUdeviceptr p) off = CUdeviceptr (p + fromIntegral off)
+
 foreign import ccall #{cuda_sym cuMemAlloc} c_cuMemAlloc :: Ptr CUdeviceptr -> CSize -> IO CUresult
 
 cuMemAlloc :: Ptr CUdeviceptr -> CSize -> IO ()
@@ -559,6 +562,11 @@ foreign import ccall #{cuda_sym cuMemcpyDtoH} c_cuMemcpyDtoH :: Ptr () -> CUdevi
 
 cuMemcpyDtoH :: Ptr () -> CUdeviceptr -> CSize -> IO ()
 cuMemcpyDtoH ptr dev n = cudaCheck (c_cuMemcpyDtoH ptr dev n)
+
+foreign import ccall #{cuda_sym cuMemcpyDtoD} c_cuMemcpyDtoD :: CUdeviceptr -> CUdeviceptr -> CSize -> IO CUresult
+
+cuMemcpyDtoD :: CUdeviceptr -> CUdeviceptr -> CSize -> IO ()
+cuMemcpyDtoD dst src n = cudaCheck (c_cuMemcpyDtoD dst src n)
 
 newtype NVJitLinkResult = NVJitLinkResult CInt
   deriving (Eq, Ord, Show)

@@ -30,7 +30,7 @@ import Foreign.Ptr (Ptr)
 import Janus.Backend.C (withJanusCCachedByKey)
 import Janus.Backend.C.Build (CBuildConfig)
 import Janus.Backend.C.LinuxX86_64 (LinuxX86_64, LinuxX86_64CCSE, LinuxX86_64CMCSE)
-import Janus.Examples.Common.CLI (CommonOpts (..), ExampleBackend (..), mkCUDACompileConfig, mkCompileConfig)
+import Janus.Examples.Common.CLI (CommonOpts (..), ExampleBackend (..), mkCUDACompileConfig, mkCompileConfig, mkNativeCUDACompileConfig)
 import Janus.Tensor
 
 -- | Clamp a scalar expression to @[lo, hi]@.
@@ -96,6 +96,17 @@ runIterateWithCtx opts bCfg dEnv nSteps stepFn ctxVec initVec
                     pFinal
                     pDiags
                 BackendCUDA ->
+                  iterateStepCUDA @ctx @st @diag @Double
+                    bCfg
+                    (mkNativeCUDACompileConfig opts)
+                    dEnv
+                    stepFn
+                    nStepsI
+                    pCtx
+                    pInit
+                    pFinal
+                    pDiags
+                BackendCUDAIO ->
                   iterateStepCUDAIO @ctx @st @diag @Double
                     (mkCUDACompileConfig opts)
                     dEnv

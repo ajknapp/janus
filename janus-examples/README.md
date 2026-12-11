@@ -48,8 +48,8 @@ cabal run --project-dir=janus-examples/e2e janus-examples-e2e -- --all --repo-ro
 Every `janus-example-<slug>` executable supports:
 
 - `-o DIR`, `--output-dir DIR`: Output directory for generated images, CSVs, SVGs, and logs (default: `output/<slug>`).
-- `--cache-dir DIR`: Directory for Janus compiled C shared-object cache (default: `<tmp>/janus-examples-cache`).
-- `--backend c|io|cuda`: Execution backend (`c` = Argobots/GCC, `io` = Haskell IO reference, `cuda` = CPU CUDA simulator; default: `c`).
+- `--cache-dir DIR`: Directory for Janus compiled C/CUDA kernel cache (default: `<tmp>/janus-examples-cache`).
+- `--backend c|io|cuda|cuda-io`: Execution backend (`c` = Argobots/GCC, `io` = Haskell IO reference, `cuda` = native NVIDIA CUDA GPU, `cuda-io` = CPU CUDA simulator; default: `c`).
 - `--seed WORD64`: Optional non-negative 64-bit unsigned integer PRNG seed (`0..18446744073709551615`).
 - `--help`: Print option usage and example-specific flags.
 

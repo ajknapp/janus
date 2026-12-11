@@ -259,6 +259,7 @@ runCheckpointedRNN opts cfg = do
     BackendC -> runTensorC bCfg cmCfg emptyDimEnv (\u y p -> grad (rnnLossPlain u y) p) uVec yVec p0
     BackendIO -> runTensorIO cmCfg emptyDimEnv (\u y p -> grad (rnnLossPlain u y) p) uVec yVec p0
     BackendCUDA -> runTensorWith opts bCfg emptyDimEnv (\u y p -> grad (rnnLossCheckpointed stride u y) p) uVec yVec p0
+    BackendCUDAIO -> runTensorWith opts bCfg emptyDimEnv (\u y p -> grad (rnnLossCheckpointed stride u y) p) uVec yVec p0
 
   let maxDiff a b = VS.maximum (VS.zipWith (\p q -> abs (p - q)) a b)
       errScanCkpt = maxDiff gPlain gScanCkpt

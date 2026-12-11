@@ -55,6 +55,8 @@ module Janus.Tensor.Lower.CUDA
     evalTensorCUDA,
     evalMultiTensorCUDAOnDevice,
     evalMultiTensorCUDA,
+    withCompiledPreparedCUDA,
+    evalIterateCUDA,
     showTensorCUDA,
     showTensorCUDAWithLaunch,
     showMultiTensorCUDAWithLaunch,
@@ -74,7 +76,7 @@ module Janus.Tensor.Lower.CUDA
   )
 where
 
-import Control.Concurrent (runInBoundThread)
+import Control.Concurrent (rtsSupportsBoundThreads, runInBoundThread)
 import Control.Monad (foldM, forM_, unless, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Reader (ask)
@@ -100,6 +102,7 @@ import Foreign.Marshal.Utils (copyBytes)
 import Foreign.Ptr (Ptr, castPtr, ptrToWordPtr)
 import qualified Foreign.Ptr as FPtr
 import Foreign.Storable (Storable (sizeOf), pokeElemOff)
+import qualified Foreign.Storable as FS
 import GHC.TypeNats (KnownNat, SomeNat (..), natVal, someNatVal)
 import Janus.Backend.C.Build (CBuildConfig)
 import Janus.Backend.C.CUDA
@@ -134,8 +137,10 @@ import Janus.Backend.C.CUDA.Foreign
     CUstream (..),
     cuCtxSynchronize,
     cuInit,
+    cuMemcpyDtoD,
     cuMemcpyDtoH,
     cuMemcpyHtoD,
+    plusCUdeviceptr,
     withCuCtx,
     withCuDevice,
   )
@@ -6062,6 +6067,15 @@ evalTensorCUDAOnDevice dev ctx buildCfg cfg dEnv hostInputs tab = do
                 typedP = castPtr hOut
             VS.generateM nOut (\k -> JM.peekElemOff @IO @Identity (Identity typedP) (Identity (fromIntegral k)) >>= \(Identity v) -> pure v)
 
+-- | Run a CUDA driver action on a bound OS thread when GHC's threaded RTS is
+-- active; under the single-threaded RTS every Haskell thread already executes
+-- on the single OS thread, so thread affinity for the CUDA context holds
+-- without 'runInBoundThread' (which throws under non-threaded RTS).
+runInBoundThreadIfSupported :: IO a -> IO a
+runInBoundThreadIfSupported act
+  | rtsSupportsBoundThreads = runInBoundThread act
+  | otherwise = act
+
 -- | Compile and execute a @Janus.Tensor@ program on CUDA device 0 (creating a
 -- bound OS thread and CUDA context automatically, probing 'observeGPUProfile'
 -- to calibrate the hardware profile!).
@@ -6075,7 +6089,7 @@ evalTensorCUDA ::
   Tab i (Expr a) ->
   IO (VS.Vector a)
 evalTensorCUDA buildCfg cfg dEnv hostInputs tab =
-  runInBoundThread $ do
+  runInBoundThreadIfSupported $ do
     cuInit 0
     alloca $ \pctx ->
       withCuDevice 0 $ \dev ->
@@ -6120,7 +6134,7 @@ evalMultiTensorCUDA ::
   [SomeRawNode] ->
   IO [SomeHostOutput]
 evalMultiTensorCUDA buildCfg cfg dEnv hostInputs nodes =
-  runInBoundThread $ do
+  runInBoundThreadIfSupported $ do
     cuInit 0
     alloca $ \pctx ->
       withCuDevice 0 $ \dev ->
@@ -6238,6 +6252,140 @@ prepareNodeCUDA cfg dEnv rawNode =
     OptILP ilpCfg ->
       let !cplan = optimizeToClusterPlan (syncCudaILPConfig cfg ilpCfg) (cudaPlanConfig cfg) dEnv rawNode
        in PreparedCUDAILP cplan
+
+-- | Compile and load all GPU kernels for a 'PreparedCUDA' plan ONCE onto
+-- @(dev, ctx)@, passing a replay launcher
+-- @launch :: CUdeviceptr -> CUdeviceptr -> CUdeviceptr -> IO ()@ (taking
+-- @(dInArr, dScratch, dOutArr)@) to the continuation. Every loaded 'CUmodule'
+-- is unloaded cleanly via 'bracket' when the continuation returns.
+withCompiledPreparedCUDA ::
+  CUDAFeatures ->
+  CUdevice ->
+  CUctx ->
+  CBuildConfig ->
+  PreparedCUDA i a ->
+  CUDACompileConfig ->
+  DimEnv ->
+  [Text.Text] ->
+  ((CUdeviceptr -> CUdeviceptr -> CUdeviceptr -> IO ()) -> IO r) ->
+  IO r
+withCompiledPreparedCUDA feats dev ctx buildCfg prep cfg dEnv inNames k =
+  let runner :: CUDARunnerM (Writer [(CUlaunchConfig, Maybe (Int, Int), TensorCUDAKernel JanusCUDAMCSE JanusCUDACSE)]) JanusCUDAMCSE JanusCUDACSE
+      runner =
+        mkUniformCUDARunnerM $ \lcfg mBounds kernel ->
+          tell [(lcfg, mBounds, kernel)]
+      stages =
+        execWriter $
+          case prep of
+            PreparedCUDAClassic plan ->
+              runPlanWithRunner runner cfg dEnv inNames plan
+            PreparedCUDAILP cplan ->
+              runMultiClusterPlanWithRunner runner cfg dEnv inNames [cpRootDigest cplan] cplan
+      go [] acc =
+        let launchFns = reverse acc
+         in k $ \dInArr dScratch dOutArr ->
+              forM_ launchFns (\fn -> fn dInArr dScratch dOutArr)
+      go ((lcfg, mBounds, kernel) : rest) acc =
+        withJanusCUDAWithBounds feats mBounds True dev ctx buildCfg kernel $ \launchFn ->
+          go rest ((\dInArr dScratch dOutArr -> launchFn lcfg dInArr dScratch dOutArr) : acc)
+   in go stages []
+
+-- | Run a prepared iterative step graph on CUDA device 0 for @nSteps@
+-- iterations, creating the CUDA context, probing 'observeGPUProfile',
+-- compiling\/loading all GPU kernels, and allocating device buffers ONCE
+-- outside the loop (using O(1) GPU ping-pong buffers and device-to-device
+-- diagnostic collection).
+evalIterateCUDA ::
+  forall i a.
+  (TensorScalar a) =>
+  CBuildConfig ->
+  CUDACompileConfig ->
+  DimEnv ->
+  Set.Set Text.Text ->
+  [Text.Text] ->
+  Int ->
+  Int ->
+  Int ->
+  Int64 ->
+  RawNode i a ->
+  Ptr a ->
+  Ptr a ->
+  Ptr a ->
+  Ptr a ->
+  IO ()
+evalIterateCUDA buildCfg cfg dEnv variantInputs inNames ctxSize stSize diagSize nSteps rawNode ctxPtr initPtr finalPtr diagsPtr
+  | nSteps <= 0 =
+      when (stSize > 0) $
+        copyBytes finalPtr initPtr (stSize * elemSize)
+  | otherwise =
+      runInBoundThreadIfSupported $ do
+        cuInit 0
+        alloca $ \pctx ->
+          withCuDevice 0 $ \dev ->
+            withCuCtx pctx 0 dev $ \ctx -> do
+              gpu <- observeGPUProfile dev
+              feats <- observeCUDAFeatures dev
+              let cfg' = cfg {cudaHardwareProfile = gpu}
+                  !prep0 = prepareNodeCUDA cfg' dEnv rawNode
+                  !(mPrePrep, loopPrep) = case splitPreparedCUDAInvariant variantInputs prep0 of
+                    Just (preP, lpP) -> (Just preP, lpP)
+                    Nothing -> (Nothing, prep0)
+                  !nScratch = max 8 (max (maybe 0 preparedCUDAScratchBytes mPrePrep) (preparedCUDAScratchBytes loopPrep))
+                  !bufElems = max 1 (stSize + diagSize)
+                  !ctxBytes = max 8 (ctxSize * elemSize)
+                  !bufBytes = max 8 (bufElems * elemSize)
+                  !diagRowBytes = diagSize * elemSize
+                  !allDiagsBytes = max 8 (fromIntegral nSteps * diagRowBytes)
+                  withMaybePre Nothing k = k Nothing
+                  withMaybePre (Just prePrep) k =
+                    withCompiledPreparedCUDA feats dev ctx buildCfg prePrep cfg' dEnv inNames (k . Just)
+              withCuDeviceArray nScratch $ \dScratch ->
+                withCuDeviceArray ctxBytes $ \dCtx ->
+                  withCuDeviceArray bufBytes $ \dBufA ->
+                    withCuDeviceArray bufBytes $ \dBufB ->
+                      withCuDeviceArray (sizeOf (0 :: Int64)) $ \dTBox ->
+                        withCuDeviceArray allDiagsBytes $ \dDiags ->
+                          withDevicePtrArray [dTBox, dCtx, dBufA] $ \dInArrA ->
+                            withDevicePtrArray [dTBox, dCtx, dBufB] $ \dInArrB ->
+                              withDevicePtrArray [dBufB] $ \dOutArrB ->
+                                withDevicePtrArray [dBufA] $ \dOutArrA ->
+                                  alloca @Int64 $ \hTBox ->
+                                    withMaybePre mPrePrep $ \mLaunchPre ->
+                                      withCompiledPreparedCUDA feats dev ctx buildCfg loopPrep cfg' dEnv inNames $ \launchLoop -> do
+                                        when (ctxSize > 0) $
+                                          cuMemcpyHtoD dCtx (castPtr ctxPtr) (fromIntegral (ctxSize * elemSize))
+                                        when (stSize > 0) $
+                                          cuMemcpyHtoD dBufA (castPtr initPtr) (fromIntegral (stSize * elemSize))
+                                        case mLaunchPre of
+                                          Just launchPre -> do
+                                            FS.poke hTBox (0 :: Int64)
+                                            cuMemcpyHtoD dTBox (castPtr hTBox) (fromIntegral (sizeOf (0 :: Int64)))
+                                            launchPre dInArrA dScratch dOutArrB
+                                          Nothing -> pure ()
+                                        let loop !t !useA
+                                              | t >= nSteps = do
+                                                  cuCtxSynchronize
+                                                  let !finalDev = if useA then dBufA else dBufB
+                                                  when (stSize > 0) $
+                                                    cuMemcpyDtoH (castPtr finalPtr) finalDev (fromIntegral (stSize * elemSize))
+                                                  when (diagSize > 0) $
+                                                    cuMemcpyDtoH (castPtr diagsPtr) dDiags (fromIntegral (fromIntegral nSteps * diagRowBytes))
+                                              | otherwise = do
+                                                  FS.poke hTBox t
+                                                  cuMemcpyHtoD dTBox (castPtr hTBox) (fromIntegral (sizeOf (0 :: Int64)))
+                                                  let (!inArr, !outArr, !nxtBuf) =
+                                                        if useA
+                                                          then (dInArrA, dOutArrB, dBufB)
+                                                          else (dInArrB, dOutArrA, dBufA)
+                                                  launchLoop inArr dScratch outArr
+                                                  when (diagSize > 0) $ do
+                                                    let !srcDiag = plusCUdeviceptr nxtBuf (stSize * elemSize)
+                                                        !dstDiag = plusCUdeviceptr dDiags (fromIntegral t * diagRowBytes)
+                                                    cuMemcpyDtoD dstDiag srcDiag (fromIntegral diagRowBytes)
+                                                  loop (t + 1) (not useA)
+                                        loop 0 True
+  where
+    elemSize = sizeOf (undefined :: a)
 
 -- | Execute a pre-planned 'PreparedCUDA' graph on the CPU CUDA simulator
 -- ('CUDAIOM') using caller-provided input\/scratch\/output pointer arrays.

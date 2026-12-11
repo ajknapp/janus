@@ -13,7 +13,7 @@ import qualified Data.ByteString as BS
 import qualified Data.ByteString.Char8 as BS8
 import qualified Data.ByteString.Lazy as BL
 import Data.Int (Int64)
-import Data.List (isInfixOf, isPrefixOf)
+import Data.List (isInfixOf, isPrefixOf, isSuffixOf)
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word32, Word64, Word8)
 import Hedgehog (forAll, property, (===))
@@ -21,6 +21,7 @@ import qualified Hedgehog as H
 import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Range
 import Janus.Backend.C.Build (CBuildConfig (..))
+import Janus.Backend.C.CUDA (CUException (..))
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ExampleBackend (..),
@@ -69,6 +70,7 @@ import Janus.Examples.Common.Plot
     writeScatterSVGWith,
     writeStringCSV,
   )
+import Janus.Examples.Common.Tensor (runIterateWithCtx)
 import qualified Janus.Examples.BayesianVI as BayesianVI
 import qualified Janus.Examples.BilevelRidge as BilevelRidge
 import qualified Janus.Examples.CheckpointedRNN as CheckpointedRNN
@@ -104,9 +106,9 @@ import qualified Janus.Examples.TensorNetwork as TensorNetwork
 import qualified Janus.Examples.WaveDOF as WaveDOF
 import Janus.Tensor.AD (gradScalar)
 import Janus.Tensor.Compile (runTensorC, runTensorIO)
-import Janus.Tensor.DSL (IxExpr (IxConst), castT, forIx, ixOrd, lit, (!))
+import Janus.Tensor.DSL (IxExpr (IxConst), castT, concatTab, forIx, ixOrd, lit, select, (!), (.==))
 import Janus.Tensor.IR (Expr, Tab, VectorTab)
-import Janus.Tensor.Index (bindDim, emptyDimEnv)
+import Janus.Tensor.Index (IxFin, IxKind (IxSum), bindDim, emptyDimEnv)
 import Janus.Tensor.Lower.CPU (defaultCompileConfig)
 import Options.Applicative
   ( ParserResult (..),
@@ -120,6 +122,7 @@ import System.Directory
   ( doesDirectoryExist,
     doesFileExist,
     getTemporaryDirectory,
+    listDirectory,
     removeDirectoryRecursive,
   )
 import System.FilePath ((</>))
@@ -430,6 +433,7 @@ cliTests =
         assertEqual "c" (Right BackendC) (parseBackend "C")
         assertEqual "io" (Right BackendIO) (parseBackend "Io")
         assertEqual "cuda" (Right BackendCUDA) (parseBackend "CuDa")
+        assertEqual "cuda-io" (Right BackendCUDAIO) (parseBackend "CuDa-Io")
         case parseBackend "tpu" of
           Left _ -> pure ()
           Right b -> assertFailure ("Unexpectedly parsed backend: " ++ show b)
@@ -455,7 +459,13 @@ cliTests =
             assertEqual "custom backend" BackendIO (optBackend opts)
             assertEqual "custom seed" (Just 42) (optSeed opts)
             assertEqual "custom opt" OptModeILP (optOptimizer opts)
-          res -> assertFailure ("Flag parse failed: " ++ show res),
+          res -> assertFailure ("Flag parse failed: " ++ show res)
+        case execParserPure defaultPrefs p ["--backend", "cuda"] of
+          Success opts -> assertEqual "cuda backend" BackendCUDA (optBackend opts)
+          res -> assertFailure ("--backend cuda failed: " ++ show res)
+        case execParserPure defaultPrefs p ["--backend", "cuda-io"] of
+          Success opts -> assertEqual "cuda-io backend" BackendCUDAIO (optBackend opts)
+          res -> assertFailure ("--backend cuda-io failed: " ++ show res),
       testCase "parseSeed and --seed flag accept valid Word64 and reject negative/overflow/non-numeric inputs" $ do
         let p = info (commonOptsParser "/tmp/cache" "mandelbrot" <**> helper) mempty
             assertSeedAccepts arg expected =
@@ -506,6 +516,46 @@ cliTests =
           assertBool "grad near (4, -6)" (abs (gIO VS.! 0 - 4.0) < 1e-12 && abs (gIO VS.! 1 + 6.0) < 1e-12)
           assertBool "C vs IO value parity" (abs (vIO - vC) < 1e-12)
           assertBool "C vs IO grad parity" (VS.and (VS.zipWith (\a b -> abs (a - b) < 1e-12) gIO gC))
+
+          -- Native GPU CUDA dispatch (runTensorWith, runValueAndGradWith, runIterateWithCtx)
+          -- emits .cu/.cubin artifacts into cacheDir and matches IO; skips cleanly without a GPU.
+          let cudaCacheDir = dir </> "cuda-cache"
+              optsCUDA = CommonOpts outDir cudaCacheDir BackendCUDA (Just 7) OptModeClassic
+              stepFn ::
+                Expr Int64 ->
+                Tab (IxFin 2) (Expr Double) ->
+                Tab (IxFin 2) (Expr Double) ->
+                Tab (IxSum (IxFin 2) (IxFin 1)) (Expr Double)
+              stepFn t ctx st =
+                let a = ctx ! IxConst 0
+                    b = ctx ! IxConst 1
+                    x0 = st ! IxConst 0
+                    x1 = st ! IxConst 1
+                    nxt0 = x0 + a * castT t
+                    nxt1 = x1 * b + 1.0
+                    stTab = forIx @(IxFin 2) (\i -> select (ixOrd i .== 0) nxt0 nxt1)
+                    diagTab = forIx @(IxFin 1) (\_ -> nxt0 + nxt1)
+                 in concatTab stTab diagTab
+              ctxVec = VS.fromList [0.5, 0.9]
+              stInit = VS.fromList [1.0, 2.0]
+          bCfgCUDA <- mkCBuildConfig optsCUDA
+          (finIO, diagIO) <- runIterateWithCtx @(IxFin 2) @(IxFin 2) @(IxFin 1) optsIO bCfg emptyDimEnv 5 stepFn ctxVec stInit
+          eCudaRes <- try $ do
+            yCU <- runTensorWith optsCUDA bCfgCUDA emptyDimEnv prog xIn
+            (vCU, gCU) <- runValueAndGradWith optsCUDA bCfgCUDA emptyDimEnv lossFn (VS.fromList [2.0, -1.0])
+            (finCU, diagCU) <- runIterateWithCtx @(IxFin 2) @(IxFin 2) @(IxFin 1) optsCUDA bCfgCUDA emptyDimEnv 5 stepFn ctxVec stInit
+            pure (yCU, vCU, gCU, finCU, diagCU)
+          case eCudaRes of
+            Left (CUException _) -> pure ()
+            Right (yCU, vCU, gCU, finCU, diagCU) -> do
+              assertBool "CUDA vs IO runTensorWith parity" (VS.and (VS.zipWith (\a b -> abs (a - b) < 1e-12) yIO yCU))
+              assertBool "CUDA vs IO runValueAndGradWith value parity" (abs (vIO - vCU) < 1e-12)
+              assertBool "CUDA vs IO runValueAndGradWith grad parity" (VS.and (VS.zipWith (\a b -> abs (a - b) < 1e-12) gIO gCU))
+              assertBool "CUDA vs IO iterateStep final state parity" (VS.and (VS.zipWith (\a b -> abs (a - b) < 1e-12) finIO finCU))
+              assertBool "CUDA vs IO iterateStep diags parity" (VS.and (VS.zipWith (\a b -> abs (a - b) < 1e-12) diagIO diagCU))
+              cachedFiles <- listDirectory cudaCacheDir
+              assertBool "CUDA cache contains .cu files" (any (".cu" `isSuffixOf`) cachedFiles)
+              assertBool "CUDA cache contains .cubin files" (any (".cubin" `isSuffixOf`) cachedFiles)
     ]
 
 prngTests :: TestTree
@@ -870,7 +920,7 @@ semiringContractionTests =
           resIO <- FactorGraph.runFactorGraph (mkOpts BackendIO OptModeClassic) FactorGraph.defaultFactorGraphConfig
           resC <- FactorGraph.runFactorGraph (mkOpts BackendC OptModeClassic) FactorGraph.defaultFactorGraphConfig
           resILP <- FactorGraph.runFactorGraph (mkOpts BackendC OptModeILP) FactorGraph.defaultFactorGraphConfig
-          resCU <- FactorGraph.runFactorGraph (mkOpts BackendCUDA OptModeClassic) FactorGraph.defaultFactorGraphConfig
+          resCU <- FactorGraph.runFactorGraph (mkOpts BackendCUDAIO OptModeClassic) FactorGraph.defaultFactorGraphConfig
           mapM_
             ( \(lbl, r) -> do
                 assertBool (lbl ++ ": logZ vs oracle") (abs (FactorGraph.fgrLogZ r - FactorGraph.fgrOracleLogZ r) < 1e-11)
@@ -889,7 +939,7 @@ semiringContractionTests =
           resIO <- GraphPaths.runGraphPaths (mkOpts BackendIO OptModeClassic) cfg
           resC <- GraphPaths.runGraphPaths (mkOpts BackendC OptModeClassic) cfg
           resILP <- GraphPaths.runGraphPaths (mkOpts BackendC OptModeILP) cfg
-          resCU <- GraphPaths.runGraphPaths (mkOpts BackendCUDA OptModeClassic) cfg
+          resCU <- GraphPaths.runGraphPaths (mkOpts BackendCUDAIO OptModeClassic) cfg
           mapM_
             ( \(lbl, r) -> do
                 assertBool (lbl ++ ": TropicalMinSR APSP err") (GraphPaths.gprShortestErr r < 1e-11)
@@ -907,7 +957,7 @@ semiringContractionTests =
           resIO <- TensorNetwork.runTensorNetwork (mkOpts BackendIO OptModeClassic) cfg
           resC <- TensorNetwork.runTensorNetwork (mkOpts BackendC OptModeClassic) cfg
           resILP <- TensorNetwork.runTensorNetwork (mkOpts BackendC OptModeILP) cfg
-          resCU <- TensorNetwork.runTensorNetwork (mkOpts BackendCUDA OptModeClassic) cfg
+          resCU <- TensorNetwork.runTensorNetwork (mkOpts BackendCUDAIO OptModeClassic) cfg
           mapM_
             ( \(lbl, r) -> do
                 assertBool (lbl ++ ": planner beats naive FLOPs") (TensorNetwork.tnrChainOptFlops r < TensorNetwork.tnrChainNaiveFlops r)
@@ -934,7 +984,7 @@ linalgAndComplexTests =
           resIO <- GaussianProcess.runGaussianProcess (mkOpts BackendIO OptModeClassic) cfg
           resC <- GaussianProcess.runGaussianProcess (mkOpts BackendC OptModeClassic) cfg
           resILP <- GaussianProcess.runGaussianProcess (mkOpts BackendC OptModeILP) cfg
-          resCU <- GaussianProcess.runGaussianProcess (mkOpts BackendCUDA OptModeClassic) cfg
+          resCU <- GaussianProcess.runGaussianProcess (mkOpts BackendCUDAIO OptModeClassic) cfg
           mapM_
             ( \(lbl, r) -> do
                 assertBool (lbl ++ ": AD grad vs FD") (GaussianProcess.gprAdGradErr r < 1e-4)
@@ -950,7 +1000,7 @@ linalgAndComplexTests =
           resIO <- SpectralClustering.runSpectralClustering (mkOpts BackendIO OptModeClassic) cfg
           resC <- SpectralClustering.runSpectralClustering (mkOpts BackendC OptModeClassic) cfg
           resILP <- SpectralClustering.runSpectralClustering (mkOpts BackendC OptModeILP) cfg
-          resCU <- SpectralClustering.runSpectralClustering (mkOpts BackendCUDA OptModeClassic) cfg
+          resCU <- SpectralClustering.runSpectralClustering (mkOpts BackendCUDAIO OptModeClassic) cfg
           mapM_
             ( \(lbl, r) -> do
                 assertBool (lbl ++ ": eigen residual") (SpectralClustering.srEigenResidual r < 1e-9)
@@ -967,7 +1017,7 @@ linalgAndComplexTests =
           resIO <- QuantumSpinChain.runQuantumSpinChain (mkOpts BackendIO OptModeClassic) cfg
           resC <- QuantumSpinChain.runQuantumSpinChain (mkOpts BackendC OptModeClassic) cfg
           resILP <- QuantumSpinChain.runQuantumSpinChain (mkOpts BackendC OptModeILP) cfg
-          resCU <- QuantumSpinChain.runQuantumSpinChain (mkOpts BackendCUDA OptModeClassic) cfg
+          resCU <- QuantumSpinChain.runQuantumSpinChain (mkOpts BackendCUDAIO OptModeClassic) cfg
           mapM_
             ( \(lbl, r) -> do
                 assertBool (lbl ++ ": Hermitian eigen residual") (QuantumSpinChain.scrEigenResidual r < 1e-9)
@@ -983,7 +1033,7 @@ linalgAndComplexTests =
           resIO <- KalmanFilter.runKalmanFilter (mkOpts BackendIO OptModeClassic) cfg
           resC <- KalmanFilter.runKalmanFilter (mkOpts BackendC OptModeClassic) cfg
           resILP <- KalmanFilter.runKalmanFilter (mkOpts BackendC OptModeILP) cfg
-          resCU <- KalmanFilter.runKalmanFilter (mkOpts BackendCUDA OptModeClassic) cfg
+          resCU <- KalmanFilter.runKalmanFilter (mkOpts BackendCUDAIO OptModeClassic) cfg
           mapM_
             ( \(lbl, r) -> do
                 assertBool (lbl ++ ": filtered RMSE < 0.85 * obs RMSE") (KalmanFilter.krFilteredRMSE r < 0.85 * KalmanFilter.krObsRMSE r)
@@ -998,7 +1048,7 @@ linalgAndComplexTests =
           resIO <- ElasticTruss.runElasticTruss (mkOpts BackendIO OptModeClassic) cfg
           resC <- ElasticTruss.runElasticTruss (mkOpts BackendC OptModeClassic) cfg
           resILP <- ElasticTruss.runElasticTruss (mkOpts BackendC OptModeILP) cfg
-          resCU <- ElasticTruss.runElasticTruss (mkOpts BackendCUDA OptModeClassic) cfg
+          resCU <- ElasticTruss.runElasticTruss (mkOpts BackendCUDAIO OptModeClassic) cfg
           mapM_
             ( \(lbl, r) -> do
                 assertBool (lbl ++ ": compliance reduced > 20%") (ElasticTruss.trFinalCompliance r < 0.80 * ElasticTruss.trInitialCompliance r)
@@ -1015,7 +1065,7 @@ linalgAndComplexTests =
           resIO <- PCAWhitening.runPCAWhitening (mkOpts BackendIO OptModeClassic) cfg
           resC <- PCAWhitening.runPCAWhitening (mkOpts BackendC OptModeClassic) cfg
           resILP <- PCAWhitening.runPCAWhitening (mkOpts BackendC OptModeILP) cfg
-          resCU <- PCAWhitening.runPCAWhitening (mkOpts BackendCUDA OptModeClassic) cfg
+          resCU <- PCAWhitening.runPCAWhitening (mkOpts BackendCUDAIO OptModeClassic) cfg
           mapM_
             ( \(lbl, r) -> do
                 assertBool (lbl ++ ": ZCA whitening cov err") (PCAWhitening.prWhitenCovErr r < 1e-9)
@@ -1044,7 +1094,7 @@ implicitInverseLaplacianTests =
           -- Fast 4-backend parity check
           fIO <- PINNPoisson.runPINNPoisson (mkOpts BackendIO OptModeClassic) fastCfg
           fC <- PINNPoisson.runPINNPoisson (mkOpts BackendC OptModeClassic) fastCfg
-          fCU <- PINNPoisson.runPINNPoisson (mkOpts BackendCUDA OptModeClassic) fastCfg
+          fCU <- PINNPoisson.runPINNPoisson (mkOpts BackendCUDAIO OptModeClassic) fastCfg
           assertBool "Fast C vs IO parity" (abs (PINNPoisson.prFinalLoss fC - PINNPoisson.prFinalLoss fIO) < 1e-8)
           assertBool "Fast CUDA vs IO parity" (abs (PINNPoisson.prFinalLoss fCU - PINNPoisson.prFinalLoss fIO) < 1e-8),
       testCase "WaveDOF (forwardDOF + decomposeSymOperator + grad) convergence & 4-backend parity" $
@@ -1061,7 +1111,7 @@ implicitInverseLaplacianTests =
           assertBool "C-ILP vs C-Classic parity" (abs (WaveDOF.wdrFinalLoss resILP - WaveDOF.wdrFinalLoss resC) < 1e-7)
           fIO <- WaveDOF.runWaveDOF (mkOpts BackendIO OptModeClassic) fastCfg
           fC <- WaveDOF.runWaveDOF (mkOpts BackendC OptModeClassic) fastCfg
-          fCU <- WaveDOF.runWaveDOF (mkOpts BackendCUDA OptModeClassic) fastCfg
+          fCU <- WaveDOF.runWaveDOF (mkOpts BackendCUDAIO OptModeClassic) fastCfg
           assertBool "Fast C vs IO parity" (abs (WaveDOF.wdrFinalLoss fC - WaveDOF.wdrFinalLoss fIO) < 1e-8)
           assertBool "Fast CUDA vs IO parity" (abs (WaveDOF.wdrFinalLoss fCU - WaveDOF.wdrFinalLoss fIO) < 1e-8),
       testCase "ImplicitEquilibrium (implicitDiff1 + solveLinear + 2nd-order HVP/DOF) convergence & 4-backend parity" $
@@ -1080,7 +1130,7 @@ implicitInverseLaplacianTests =
           assertBool "C-ILP vs C-Classic parity" (abs (ImplicitEquilibrium.ierFinalLoss resILP - ImplicitEquilibrium.ierFinalLoss resC) < 1e-7)
           fIO <- ImplicitEquilibrium.runImplicitEquilibrium (mkOpts BackendIO OptModeClassic) fastCfg
           fC <- ImplicitEquilibrium.runImplicitEquilibrium (mkOpts BackendC OptModeClassic) fastCfg
-          fCU <- ImplicitEquilibrium.runImplicitEquilibrium (mkOpts BackendCUDA OptModeClassic) fastCfg
+          fCU <- ImplicitEquilibrium.runImplicitEquilibrium (mkOpts BackendCUDAIO OptModeClassic) fastCfg
           assertBool "Fast C vs IO parity" (abs (ImplicitEquilibrium.ierFinalLoss fC - ImplicitEquilibrium.ierFinalLoss fIO) < 1e-8)
           assertBool "Fast CUDA vs IO parity" (abs (ImplicitEquilibrium.ierFinalLoss fCU - ImplicitEquilibrium.ierFinalLoss fIO) < 1e-8),
       testCase "BilevelRidge (stationaryValue1Scalar + implicitDiff1 + Schur DOF) convergence & 4-backend parity" $
@@ -1098,7 +1148,7 @@ implicitInverseLaplacianTests =
           assertBool "C-ILP vs C-Classic parity" (abs (BilevelRidge.brFinalValMSE resILP - BilevelRidge.brFinalValMSE resC) < 1e-7)
           fIO <- BilevelRidge.runBilevelRidge (mkOpts BackendIO OptModeClassic) fastCfg
           fC <- BilevelRidge.runBilevelRidge (mkOpts BackendC OptModeClassic) fastCfg
-          fCU <- BilevelRidge.runBilevelRidge (mkOpts BackendCUDA OptModeClassic) fastCfg
+          fCU <- BilevelRidge.runBilevelRidge (mkOpts BackendCUDAIO OptModeClassic) fastCfg
           assertBool "Fast C vs IO parity" (abs (BilevelRidge.brFinalValMSE fC - BilevelRidge.brFinalValMSE fIO) < 1e-8)
           assertBool "Fast CUDA vs IO parity" (abs (BilevelRidge.brFinalValMSE fCU - BilevelRidge.brFinalValMSE fIO) < 1e-8),
       testCase "InverseNewton (newtonStep + ihvp + ihvpCG + inverseJVP/VJP) across IO, C classic, C ILP & CUDA" $
@@ -1108,7 +1158,7 @@ implicitInverseLaplacianTests =
           resIO <- InverseNewton.runInverseNewton (mkOpts BackendIO OptModeClassic) cfg
           resC <- InverseNewton.runInverseNewton (mkOpts BackendC OptModeClassic) cfg
           resILP <- InverseNewton.runInverseNewton (mkOpts BackendC OptModeILP) cfg
-          resCU <- InverseNewton.runInverseNewton (mkOpts BackendCUDA OptModeClassic) cfg
+          resCU <- InverseNewton.runInverseNewton (mkOpts BackendCUDAIO OptModeClassic) cfg
           mapM_
             ( \(lbl, r) -> do
                 assertBool (lbl ++ ": quadratic Newton grad norm < 1e-10") (InverseNewton.inrFinalGradNorm r < 1e-10)
@@ -1133,7 +1183,7 @@ implicitInverseLaplacianTests =
           assertBool "C-ILP vs C-Classic parity" (abs (NeuralQuantumState.nqrFinalEnergy resILP - NeuralQuantumState.nqrFinalEnergy resC) < 1e-7)
           fIO <- NeuralQuantumState.runNeuralQuantumState (mkOpts BackendIO OptModeClassic) fastCfg
           fC <- NeuralQuantumState.runNeuralQuantumState (mkOpts BackendC OptModeClassic) fastCfg
-          fCU <- NeuralQuantumState.runNeuralQuantumState (mkOpts BackendCUDA OptModeClassic) fastCfg
+          fCU <- NeuralQuantumState.runNeuralQuantumState (mkOpts BackendCUDAIO OptModeClassic) fastCfg
           assertBool "Fast C vs IO parity" (abs (NeuralQuantumState.nqrFinalEnergy fC - NeuralQuantumState.nqrFinalEnergy fIO) < 1e-8)
           assertBool "Fast CUDA vs IO parity" (abs (NeuralQuantumState.nqrFinalEnergy fCU - NeuralQuantumState.nqrFinalEnergy fIO) < 1e-8)
     ]
@@ -1149,7 +1199,7 @@ higherOrderCheckpointScanTests =
           resIO <- HessianSaddle.runHessianSaddle (mkOpts BackendIO OptModeClassic) cfg
           resC <- HessianSaddle.runHessianSaddle (mkOpts BackendC OptModeClassic) cfg
           resILP <- HessianSaddle.runHessianSaddle (mkOpts BackendC OptModeILP) cfg
-          resCU <- HessianSaddle.runHessianSaddle (mkOpts BackendCUDA OptModeClassic) cfg
+          resCU <- HessianSaddle.runHessianSaddle (mkOpts BackendCUDAIO OptModeClassic) cfg
           mapM_
             ( \(lbl, r) -> do
                 assertBool (lbl ++ ": hvp vs vhp") (HessianSaddle.hsrHvpVhpErr r < 1e-9)
@@ -1177,7 +1227,7 @@ higherOrderCheckpointScanTests =
           assertBool "C-ILP vs C-Classic parity" (abs (CheckpointedRNN.crrFinalMSE resILP - CheckpointedRNN.crrFinalMSE resC) < 1e-8)
           fIO <- CheckpointedRNN.runCheckpointedRNN (mkOpts BackendIO OptModeClassic) fastCfg
           fC <- CheckpointedRNN.runCheckpointedRNN (mkOpts BackendC OptModeClassic) fastCfg
-          fCU <- CheckpointedRNN.runCheckpointedRNN (mkOpts BackendCUDA OptModeClassic) fastCfg
+          fCU <- CheckpointedRNN.runCheckpointedRNN (mkOpts BackendCUDAIO OptModeClassic) fastCfg
           assertBool "Fast C vs IO parity" (abs (CheckpointedRNN.crrFinalMSE fC - CheckpointedRNN.crrFinalMSE fIO) < 1e-8)
           assertBool "Fast CUDA vs IO parity" (abs (CheckpointedRNN.crrFinalMSE fCU - CheckpointedRNN.crrFinalMSE fIO) < 1e-8),
       testCase "SSMParallelScan (koggeStoneAffineScan + AD) convergence & 4-backend parity" $
@@ -1193,7 +1243,7 @@ higherOrderCheckpointScanTests =
           assertBool "C-ILP vs C-Classic parity" (abs (SSMParallelScan.ssmFinalMSE resILP - SSMParallelScan.ssmFinalMSE resC) < 1e-7)
           fIO <- SSMParallelScan.runSSMParallelScan (mkOpts BackendIO OptModeClassic) fastCfg
           fC <- SSMParallelScan.runSSMParallelScan (mkOpts BackendC OptModeClassic) fastCfg
-          fCU <- SSMParallelScan.runSSMParallelScan (mkOpts BackendCUDA OptModeClassic) fastCfg
+          fCU <- SSMParallelScan.runSSMParallelScan (mkOpts BackendCUDAIO OptModeClassic) fastCfg
           assertBool "Fast C vs IO parity" (abs (SSMParallelScan.ssmFinalMSE fC - SSMParallelScan.ssmFinalMSE fIO) < 1e-8)
           assertBool "Fast CUDA vs IO parity" (abs (SSMParallelScan.ssmFinalMSE fCU - SSMParallelScan.ssmFinalMSE fIO) < 1e-8),
       testCase "PrefixScanFinance (fused HKD Monoid + window1DTab + AD) across IO, C classic, C ILP & CUDA" $
@@ -1203,7 +1253,7 @@ higherOrderCheckpointScanTests =
           resIO <- PrefixScanFinance.runPrefixScanFinance (mkOpts BackendIO OptModeClassic) cfg
           resC <- PrefixScanFinance.runPrefixScanFinance (mkOpts BackendC OptModeClassic) cfg
           resILP <- PrefixScanFinance.runPrefixScanFinance (mkOpts BackendC OptModeILP) cfg
-          resCU <- PrefixScanFinance.runPrefixScanFinance (mkOpts BackendCUDA OptModeClassic) cfg
+          resCU <- PrefixScanFinance.runPrefixScanFinance (mkOpts BackendCUDAIO OptModeClassic) cfg
           mapM_
             ( \(lbl, r) -> do
                 assertBool (lbl ++ ": scan parity vs host") (PrefixScanFinance.frScanParityErr r < 1e-10)
@@ -1219,7 +1269,7 @@ higherOrderCheckpointScanTests =
           resIO <- TaylorSensitivity.runTaylorSensitivity (mkOpts BackendIO OptModeClassic) cfg
           resC <- TaylorSensitivity.runTaylorSensitivity (mkOpts BackendC OptModeClassic) cfg
           resILP <- TaylorSensitivity.runTaylorSensitivity (mkOpts BackendC OptModeILP) cfg
-          resCU <- TaylorSensitivity.runTaylorSensitivity (mkOpts BackendCUDA OptModeClassic) cfg
+          resCU <- TaylorSensitivity.runTaylorSensitivity (mkOpts BackendCUDAIO OptModeClassic) cfg
           mapM_
             ( \(lbl, r) -> do
                 assertBool (lbl ++ ": Delta err < 1e-7") (TaylorSensitivity.trMaxDeltaErr r < 1e-7)
@@ -1248,7 +1298,7 @@ statefulAndScatterTests =
           assertBool "C-ILP vs C-Classic parity" (abs (ReactionDiffusion.rdrFinalVarV resILP - ReactionDiffusion.rdrFinalVarV resC) < 1e-10)
           fIO <- ReactionDiffusion.runReactionDiffusion (mkOpts BackendIO OptModeClassic) fastCfg
           fC <- ReactionDiffusion.runReactionDiffusion (mkOpts BackendC OptModeClassic) fastCfg
-          fCU <- ReactionDiffusion.runReactionDiffusion (mkOpts BackendCUDA OptModeClassic) fastCfg
+          fCU <- ReactionDiffusion.runReactionDiffusion (mkOpts BackendCUDAIO OptModeClassic) fastCfg
           assertBool "Fast C vs IO parity" (abs (ReactionDiffusion.rdrFinalVarV fC - ReactionDiffusion.rdrFinalVarV fIO) < 1e-10)
           assertBool "Fast CUDA vs IO parity" (abs (ReactionDiffusion.rdrFinalVarV fCU - ReactionDiffusion.rdrFinalVarV fIO) < 1e-10),
       testCase "ConjugateGradientPDE (in-kernel TensorST matrix-free CG) across IO, C classic, C ILP & CUDA" $
@@ -1258,7 +1308,7 @@ statefulAndScatterTests =
           resIO <- ConjugateGradientPDE.runConjugateGradientPDE (mkOpts BackendIO OptModeClassic) cfg
           resC <- ConjugateGradientPDE.runConjugateGradientPDE (mkOpts BackendC OptModeClassic) cfg
           resILP <- ConjugateGradientPDE.runConjugateGradientPDE (mkOpts BackendC OptModeILP) cfg
-          resCU <- ConjugateGradientPDE.runConjugateGradientPDE (mkOpts BackendCUDA OptModeClassic) cfg
+          resCU <- ConjugateGradientPDE.runConjugateGradientPDE (mkOpts BackendCUDAIO OptModeClassic) cfg
           mapM_
             ( \(lbl, r) -> do
                 assertBool (lbl ++ ": discrete residual < 1e-9") (ConjugateGradientPDE.cgrDiscreteResidual r < 1e-9)
@@ -1280,7 +1330,7 @@ statefulAndScatterTests =
           assertBool "C-ILP vs C-Classic parity" (abs (HistogramKDE.kdrFinalLOONLL resILP - HistogramKDE.kdrFinalLOONLL resC) < 1e-8)
           fIO <- HistogramKDE.runHistogramKDE (mkOpts BackendIO OptModeClassic) fastCfg
           fC <- HistogramKDE.runHistogramKDE (mkOpts BackendC OptModeClassic) fastCfg
-          fCU <- HistogramKDE.runHistogramKDE (mkOpts BackendCUDA OptModeClassic) fastCfg
+          fCU <- HistogramKDE.runHistogramKDE (mkOpts BackendCUDAIO OptModeClassic) fastCfg
           assertBool "Fast C vs IO parity" (abs (HistogramKDE.kdrFinalLOONLL fC - HistogramKDE.kdrFinalLOONLL fIO) < 1e-8)
           assertBool "Fast CUDA vs IO parity" (abs (HistogramKDE.kdrFinalLOONLL fCU - HistogramKDE.kdrFinalLOONLL fIO) < 1e-8),
       testCase "KMeansEM (full-cov 2D GMM EM monotonicity & accuracy) across IO, C classic, C ILP & CUDA" $
@@ -1297,7 +1347,7 @@ statefulAndScatterTests =
           assertBool "C-ILP vs C-Classic parity" (abs (KMeansEM.gmrFinalLogLik resILP - KMeansEM.gmrFinalLogLik resC) < 1e-8)
           fIO <- KMeansEM.runKMeansEM (mkOpts BackendIO OptModeClassic) fastCfg
           fC <- KMeansEM.runKMeansEM (mkOpts BackendC OptModeClassic) fastCfg
-          fCU <- KMeansEM.runKMeansEM (mkOpts BackendCUDA OptModeClassic) fastCfg
+          fCU <- KMeansEM.runKMeansEM (mkOpts BackendCUDAIO OptModeClassic) fastCfg
           assertBool "Fast C vs IO parity" (abs (KMeansEM.gmrFinalLogLik fC - KMeansEM.gmrFinalLogLik fIO) < 1e-8)
           assertBool "Fast CUDA vs IO parity" (abs (KMeansEM.gmrFinalLogLik fCU - KMeansEM.gmrFinalLogLik fIO) < 1e-8)
     ]
@@ -1320,7 +1370,7 @@ scientificControlInverseTests =
           assertBool "C-ILP vs C-Classic parity" (abs (BayesianVI.virFinalELBO resILP - BayesianVI.virFinalELBO resC) < 1e-7)
           fIO <- BayesianVI.runBayesianVI (mkOpts BackendIO OptModeClassic) fastCfg
           fC <- BayesianVI.runBayesianVI (mkOpts BackendC OptModeClassic) fastCfg
-          fCU <- BayesianVI.runBayesianVI (mkOpts BackendCUDA OptModeClassic) fastCfg
+          fCU <- BayesianVI.runBayesianVI (mkOpts BackendCUDAIO OptModeClassic) fastCfg
           assertBool "Fast C vs IO parity" (abs (BayesianVI.virFinalELBO fC - BayesianVI.virFinalELBO fIO) < 1e-8)
           assertBool "Fast CUDA vs IO parity" (abs (BayesianVI.virFinalELBO fCU - BayesianVI.virFinalELBO fIO) < 1e-8),
       testCase "LQRControl (Riccati + choleskySolveMat + Bellman identity + AD) across IO, C classic, C ILP & CUDA" $
@@ -1330,7 +1380,7 @@ scientificControlInverseTests =
           resIO <- LQRControl.runLQRControl (mkOpts BackendIO OptModeClassic) cfg
           resC <- LQRControl.runLQRControl (mkOpts BackendC OptModeClassic) cfg
           resILP <- LQRControl.runLQRControl (mkOpts BackendC OptModeILP) cfg
-          resCU <- LQRControl.runLQRControl (mkOpts BackendCUDA OptModeClassic) cfg
+          resCU <- LQRControl.runLQRControl (mkOpts BackendCUDAIO OptModeClassic) cfg
           mapM_
             ( \(lbl, r) -> do
                 assertBool (lbl ++ ": Bellman vs rollout < 1e-9") (LQRControl.lrBellmanRolloutErr r < 1e-9)
@@ -1354,7 +1404,7 @@ scientificControlInverseTests =
           assertBool "C-ILP vs C-Classic parity" (abs (OptimalTransport.otrFinalDivergence resILP - OptimalTransport.otrFinalDivergence resC) < 1e-7)
           fIO <- OptimalTransport.runOptimalTransport (mkOpts BackendIO OptModeClassic) fastCfg
           fC <- OptimalTransport.runOptimalTransport (mkOpts BackendC OptModeClassic) fastCfg
-          fCU <- OptimalTransport.runOptimalTransport (mkOpts BackendCUDA OptModeClassic) fastCfg
+          fCU <- OptimalTransport.runOptimalTransport (mkOpts BackendCUDAIO OptModeClassic) fastCfg
           assertBool "Fast C vs IO parity" (abs (OptimalTransport.otrFinalDivergence fC - OptimalTransport.otrFinalDivergence fIO) < 1e-8)
           assertBool "Fast CUDA vs IO parity" (abs (OptimalTransport.otrFinalDivergence fCU - OptimalTransport.otrFinalDivergence fIO) < 1e-8),
       testCase "FFTConvDeblur (Complex 2D DFT/IDFT + Wiener + AD TV) quality & 4-backend parity" $
@@ -1371,7 +1421,7 @@ scientificControlInverseTests =
           assertBool "C-ILP vs C-Classic parity" (abs (FFTConvDeblur.dbrTVPSNR resILP - FFTConvDeblur.dbrTVPSNR resC) < 1e-6)
           fIO <- FFTConvDeblur.runFFTConvDeblur (mkOpts BackendIO OptModeClassic) fastCfg
           fC <- FFTConvDeblur.runFFTConvDeblur (mkOpts BackendC OptModeClassic) fastCfg
-          fCU <- FFTConvDeblur.runFFTConvDeblur (mkOpts BackendCUDA OptModeClassic) fastCfg
+          fCU <- FFTConvDeblur.runFFTConvDeblur (mkOpts BackendCUDAIO OptModeClassic) fastCfg
           assertBool "Fast C vs IO parity" (abs (FFTConvDeblur.dbrWienerPSNR fC - FFTConvDeblur.dbrWienerPSNR fIO) < 1e-8)
           assertBool "Fast CUDA vs IO parity" (abs (FFTConvDeblur.dbrWienerPSNR fCU - FFTConvDeblur.dbrWienerPSNR fIO) < 1e-8),
       testCase "HeatInverse (choleskySolveMat propagator + Tikhonov AD + HVP) convergence & 4-backend parity" $
@@ -1389,7 +1439,7 @@ scientificControlInverseTests =
           assertBool "C-ILP vs C-Classic parity" (abs (HeatInverse.hirReconstructionRMSE resILP - HeatInverse.hirReconstructionRMSE resC) < 1e-7)
           fIO <- HeatInverse.runHeatInverse (mkOpts BackendIO OptModeClassic) fastCfg
           fC <- HeatInverse.runHeatInverse (mkOpts BackendC OptModeClassic) fastCfg
-          fCU <- HeatInverse.runHeatInverse (mkOpts BackendCUDA OptModeClassic) fastCfg
+          fCU <- HeatInverse.runHeatInverse (mkOpts BackendCUDAIO OptModeClassic) fastCfg
           assertBool "Fast C vs IO parity" (abs (HeatInverse.hirReconstructionRMSE fC - HeatInverse.hirReconstructionRMSE fIO) < 1e-8)
           assertBool "Fast CUDA vs IO parity" (abs (HeatInverse.hirReconstructionRMSE fCU - HeatInverse.hirReconstructionRMSE fIO) < 1e-8)
     ]

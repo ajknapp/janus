@@ -40,6 +40,10 @@ module Janus.Backend.C.CUDA
     JanusCUDACSEEval,
     mkCUDAFeatureMap,
 
+    -- * CUDA Driver Error Types
+    CUException (..),
+    CUresult (..),
+
     -- * CSE-Backed CUDA Inspection & Kernel Launch Entrypoints
     showJanusCUDAWithBounds,
     showJanusCUDAWith,
@@ -65,7 +69,7 @@ import Janus.Backend.C.CUDA.AsyncCopy
 import Janus.Backend.C.CUDA.Atomic
 import Janus.Backend.C.CUDA.CPU ()
 import Janus.Backend.C.CUDA.CPUSIMD
-import Janus.Backend.C.CUDA.Foreign (CUctx, CUdevice, CUfunction, CUlaunchConfig)
+import Janus.Backend.C.CUDA.Foreign (CUException (..), CUctx, CUdevice, CUfunction, CUlaunchConfig, CUresult (..))
 import Janus.Backend.C.CUDA.Gang ()
 import Janus.Backend.C.CUDA.Kernel
 import Janus.Backend.C.CUDA.Runtime

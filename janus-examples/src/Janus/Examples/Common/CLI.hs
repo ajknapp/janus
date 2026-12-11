@@ -10,6 +10,7 @@ module Janus.Examples.Common.CLI
     mkCBuildConfig,
     mkCompileConfig,
     mkCUDACompileConfig,
+    mkNativeCUDACompileConfig,
     ensureOutputDir,
     runTensorWith,
     runValueAndGradWith,
@@ -22,6 +23,7 @@ import Data.Word (Word64)
 import Janus.Backend.C.Build (CBuildConfig (..), defaultCBuildConfig)
 import Janus.Tensor.AD.Reverse
   ( runValueAndGradC,
+    runValueAndGradCUDA,
     runValueAndGradCUDAIO,
     runValueAndGradIO,
   )
@@ -29,6 +31,7 @@ import Janus.Tensor.Algebra (TensorScalar)
 import Janus.Tensor.Compile
   ( TensorFn (..),
     runTensorC,
+    runTensorCUDA,
     runTensorCUDAIO,
     runTensorIO,
   )
@@ -55,6 +58,7 @@ data ExampleBackend
   = BackendC
   | BackendIO
   | BackendCUDA
+  | BackendCUDAIO
   deriving (Eq, Ord, Show, Read, Bounded, Enum)
 
 -- | Optimizer selectable via @--opt@.
@@ -82,7 +86,8 @@ parseBackend s =
     "c" -> Right BackendC
     "io" -> Right BackendIO
     "cuda" -> Right BackendCUDA
-    _ -> Left ("Invalid backend '" ++ s ++ "'. Expected one of: c, io, cuda.")
+    "cuda-io" -> Right BackendCUDAIO
+    _ -> Left ("Invalid backend '" ++ s ++ "'. Expected one of: c, io, cuda, cuda-io.")
 
 -- | Case-insensitive parser for 'ExampleOpt'.
 parseOpt :: String -> Either String ExampleOpt
@@ -127,15 +132,15 @@ commonOptsParser defaultCacheDir slug =
           <> metavar "DIR"
           <> value defaultCacheDir
           <> showDefault
-          <> help "Directory for compiled C kernel cache"
+          <> help "Directory for compiled C/CUDA kernel cache"
       )
     <*> option
       (eitherReader parseBackend)
       ( long "backend"
-          <> metavar "c|io|cuda"
+          <> metavar "c|io|cuda|cuda-io"
           <> value BackendC
           <> showDefaultWith renderBackend
-          <> help "Janus execution backend (c, io, or cuda)"
+          <> help "Janus execution backend (c, io, cuda = native GPU, or cuda-io = CPU CUDA simulator)"
       )
     <*> optional
       ( option
@@ -157,6 +162,7 @@ commonOptsParser defaultCacheDir slug =
     renderBackend BackendC = "c"
     renderBackend BackendIO = "io"
     renderBackend BackendCUDA = "cuda"
+    renderBackend BackendCUDAIO = "cuda-io"
     renderOpt OptModeClassic = "classic"
     renderOpt OptModeILP = "ilp"
     renderOpt OptModeILPFast = "ilp-fast"
@@ -199,7 +205,7 @@ mkCompileConfig opts =
     OptModeILPFast -> defaultCompileConfig {ccOptBackend = OptILP fastCPUILPConfig}
     OptModeILPAggressive -> defaultCompileConfig {ccOptBackend = OptILP aggressiveCPUILPConfig}
 
--- | Build the CUDA 'CUDACompileConfig' corresponding to 'optOptimizer'.
+-- | Build the CPU-simulator CUDA 'CUDACompileConfig' corresponding to 'optOptimizer'.
 mkCUDACompileConfig :: CommonOpts -> CUDACompileConfig
 mkCUDACompileConfig opts =
   case optOptimizer opts of
@@ -207,6 +213,23 @@ mkCUDACompileConfig opts =
     OptModeILP -> defaultCUDACompileConfig {cudaOptBackend = OptILP defaultGPUILPConfig}
     OptModeILPFast -> defaultCUDACompileConfig {cudaOptBackend = OptILP fastGPUILPConfig}
     OptModeILPAggressive -> defaultCUDACompileConfig {cudaOptBackend = OptILP aggressiveGPUILPConfig}
+
+-- | Build the native GPU 'CUDACompileConfig' corresponding to 'optOptimizer'.
+-- Uses production GPU CTA geometry (256-thread blocks, 16x16 shared-memory
+-- tiles); native CUDA runners automatically probe 'observeGPUProfile' on
+-- device 0 to calibrate 'cudaHardwareProfile'.
+mkNativeCUDACompileConfig :: CommonOpts -> CUDACompileConfig
+mkNativeCUDACompileConfig opts =
+  let baseCfg =
+        defaultCUDACompileConfig
+          { cudaBlockSize = 256,
+            cudaTileDim = 16
+          }
+   in case optOptimizer opts of
+        OptModeClassic -> baseCfg
+        OptModeILP -> baseCfg {cudaOptBackend = OptILP defaultGPUILPConfig}
+        OptModeILPFast -> baseCfg {cudaOptBackend = OptILP fastGPUILPConfig}
+        OptModeILPAggressive -> baseCfg {cudaOptBackend = OptILP aggressiveGPUILPConfig}
 
 -- | Create the configured output directory if needed and return its path.
 ensureOutputDir :: CommonOpts -> IO FilePath
@@ -227,7 +250,8 @@ runTensorWith opts bCfg dEnv fn =
   case optBackend opts of
     BackendC -> runTensorC bCfg (mkCompileConfig opts) dEnv fn
     BackendIO -> runTensorIO (mkCompileConfig opts) dEnv fn
-    BackendCUDA -> runTensorCUDAIO (mkCUDACompileConfig opts) dEnv fn
+    BackendCUDA -> runTensorCUDA bCfg (mkNativeCUDACompileConfig opts) dEnv fn
+    BackendCUDAIO -> runTensorCUDAIO (mkCUDACompileConfig opts) dEnv fn
 
 -- | Dispatch reverse-mode value-and-gradient evaluation to the selected backend.
 runValueAndGradWith ::
@@ -242,4 +266,5 @@ runValueAndGradWith opts bCfg dEnv fn xVec =
   case optBackend opts of
     BackendC -> runValueAndGradC bCfg (mkCompileConfig opts) dEnv fn xVec
     BackendIO -> runValueAndGradIO (mkCompileConfig opts) dEnv fn xVec
-    BackendCUDA -> runValueAndGradCUDAIO (mkCUDACompileConfig opts) dEnv fn xVec
+    BackendCUDA -> runValueAndGradCUDA bCfg (mkNativeCUDACompileConfig opts) dEnv fn xVec
+    BackendCUDAIO -> runValueAndGradCUDAIO (mkCUDACompileConfig opts) dEnv fn xVec

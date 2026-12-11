@@ -53,6 +53,7 @@ module Janus.Tensor.Pack
     iterateStepPtrs,
     iterateStepPtrsSIMD,
     iterateStepIO,
+    iterateStepCUDA,
     iterateStepCUDAIO,
     iterateStepCacheKey,
     iterateStepCacheKeySIMD,
@@ -121,10 +122,12 @@ import Janus.Tensor.Lower.CPU
     preparedScratchBytes,
     splitPreparedNodeInvariant,
   )
+import Janus.Backend.C.Build (CBuildConfig)
 import Janus.Tensor.Compile.Schedule (ScratchPolicy (ScratchCallerBuf))
 import Janus.Tensor.Types (mkTensorView)
 import Janus.Tensor.Lower.CUDA
   ( CUDACompileConfig,
+    evalIterateCUDA,
     evalPreparedCUDAIO,
     prepareNodeCUDA,
     preparedCUDAScratchBytes,
@@ -725,6 +728,46 @@ iterateStepIO cfg dEnv stepFn nSteps ctxPtr initPtr finalPtr diagsPtr = do
                     copyArr nxtPtr stSize diagsPtr rowBase diagSize
                     loop (t + 1) nxtPtr curPtr
           loop 0 bufA bufB
+
+-- | Prepare a purely functional iterative step
+-- @stepFn :: Expr Int64 -> Tab ctx (Expr a) -> Tab st (Expr a) -> Tab ('IxSum st diag) (Expr a)@
+-- ONCE via 'prepareNodeCUDA' and run @nSteps@ iterations on native CUDA GPU
+-- device 0 (hoisting CUDA context setup, kernel compilation\/loading,
+-- loop-invariant pre-stages, and device allocations outside the loop).
+iterateStepCUDA ::
+  forall ctx st diag a.
+  (IxSet ctx, IxSet st, IxSet diag, TensorScalar a) =>
+  CBuildConfig ->
+  CUDACompileConfig ->
+  DimEnv ->
+  (Expr Int64 -> Tab ctx (Expr a) -> Tab st (Expr a) -> Tab (IxSum st diag) (Expr a)) ->
+  Int64 ->
+  Ptr a ->
+  Ptr a ->
+  Ptr a ->
+  Ptr a ->
+  IO ()
+iterateStepCUDA buildCfg cfg dEnv stepFn nSteps ctxPtr initPtr finalPtr diagsPtr =
+  let !ctxSize = sixEvalSize dEnv (six @ctx)
+      !stSize = sixEvalSize dEnv (six @st)
+      !diagSize = sixEvalSize dEnv (six @diag)
+      !rawNode = buildTensorFn stepFn
+      !inNames = ["__arg_0", "__arg_1", "__arg_2"]
+   in evalIterateCUDA
+        buildCfg
+        cfg
+        dEnv
+        iterateStepVariantInputs
+        inNames
+        ctxSize
+        stSize
+        diagSize
+        nSteps
+        rawNode
+        ctxPtr
+        initPtr
+        finalPtr
+        diagsPtr
 
 -- | Prepare a purely functional iterative step
 -- @stepFn :: Expr Int64 -> Tab ctx (Expr a) -> Tab st (Expr a) -> Tab ('IxSum st diag) (Expr a)@
