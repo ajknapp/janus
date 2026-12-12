@@ -30,6 +30,7 @@
 module Janus.Tensor.Pack
   ( -- * Heterogeneous Compound Mutable State (`TensorPack`)
     MTabPair (..),
+    STPackScope (..),
     TensorPack (..),
     writePackMut,
     modifyPackMut,
@@ -52,6 +53,7 @@ module Janus.Tensor.Pack
     -- * Single-Compile Iterative Step Driver (`compileTensorPtrs`)
     iterateStepPtrs,
     iterateStepPtrsSIMD,
+    iterateStepC,
     iterateStepIO,
     iterateStepCUDA,
     iterateStepCUDAIO,
@@ -115,6 +117,7 @@ import Janus.Tensor.Lower.CPU
     bindInputView,
     compileConfigCacheKey,
     emptyInputs,
+    evalIterateC,
     lowerPreparedNodeCPU,
     lowerPreparedNodeCPUIO,
     lowerPreparedNodeCPUSIMD,
@@ -135,8 +138,10 @@ import Janus.Tensor.Lower.CUDA
   )
 import Janus.Tensor.ST
   ( MTab,
+    STScope (..),
     TRef,
     TensorST,
+    TensorSTM,
     forST_,
     freezeMTab,
     liveMTab,
@@ -170,14 +175,42 @@ data MTabPair s (i :: IxKind) a = MTabPair
     mtpScratch :: !(MTab s i a)
   }
 
+-- | Execution scope allowed to allocate and copy compound 'TensorPack' state:
+--
+-- * 'STCollective' ('TensorST') copies mutable tables in grid-parallel via
+--   'parForST_'.
+-- * 'STScalarLocal' ('TensorScalarST') copies element-local mutable tables
+--   sequentially via 'forST_', preserving the invariant that 'ERunSTScalar'
+--   never contains collective 'STParFor' nodes.
+class STPackScope (scope :: STScope) where
+  packNewMTab ::
+    forall i a s.
+    (IxSet i, TensorScalar a) =>
+    Tab i (Expr a) ->
+    TensorSTM scope s (MTab s i a)
+  packCopyMTab ::
+    forall i a s.
+    (IxSet i, TensorScalar a) =>
+    MTab s i a ->
+    Tab i (Expr a) ->
+    TensorSTM scope s ()
+
+instance STPackScope 'STCollective where
+  packNewMTab = newMTab
+  packCopyMTab (dst :: MTab s i a) src = parForST_ @i $ \ix -> writeMTab dst ix (src ! ix)
+
+instance STPackScope 'STScalarLocal where
+  packNewMTab = newMTab
+  packCopyMTab (dst :: MTab s i a) src = forST_ @i $ \ix -> writeMTab dst ix (src ! ix)
+
 -- | Compound tensor values (scalars, tables, small vectors, tuples) that can
--- be allocated and updated atomically inside 'TensorST'.
+-- be allocated and updated atomically inside 'TensorST' or 'TensorScalarST'.
 class TensorPack (p :: K.Type) where
   data PackMut (s :: K.Type) p :: K.Type
 
   -- | Allocate mutable state initialized to @p@ (any 'Tab' leaves must be
   -- closed/external to the enclosing 'TensorST' block).
-  newPackMut :: p -> TensorST s (PackMut s p)
+  newPackMut :: (STPackScope scope) => p -> TensorSTM scope s (PackMut s p)
 
   -- | Pure live view over the current mutable state (zero-copy; ideal for
   -- 'whileSTM' predicates and loop bodies).
@@ -185,20 +218,24 @@ class TensorPack (p :: K.Type) where
 
   -- | Snapshot read of the current mutable state (for scalars, emits a
   -- 'readTRef'; for tables, returns the live view).
-  readPackMut :: PackMut s p -> TensorST s p
+  readPackMut :: (STPackScope scope) => PackMut s p -> TensorSTM scope s p
 
   -- | Stage an update @newVal@ into scratch storage and return the commit
   -- action that writes the staged values into the live slots. Composing
   -- 'stagePackMut' across product fields guarantees atomic simultaneous
   -- updates (e.g., @(x, y) -> (y, x)@ and cross-index stencils).
-  stagePackMut :: PackMut s p -> p -> TensorST s (TensorST s ())
+  stagePackMut ::
+    (STPackScope scope) =>
+    PackMut s p ->
+    p ->
+    TensorSTM scope s (TensorSTM scope s ())
 
 -- | Atomically overwrite a compound mutable handle with a new value.
-writePackMut :: (TensorPack p) => PackMut s p -> p -> TensorST s ()
+writePackMut :: (STPackScope scope, TensorPack p) => PackMut s p -> p -> TensorSTM scope s ()
 writePackMut m v = stagePackMut m v >>= id
 
 -- | Atomically apply a pure functional step @p -> p@ to a mutable handle.
-modifyPackMut :: (TensorPack p) => PackMut s p -> (p -> p) -> TensorST s ()
+modifyPackMut :: (STPackScope scope, TensorPack p) => PackMut s p -> (p -> p) -> TensorSTM scope s ()
 modifyPackMut m f = writePackMut m (f (peekPackMut m))
 
 instance (TensorScalar a) => TensorPack (Expr a) where
@@ -213,15 +250,14 @@ instance (TensorScalar a) => TensorPack (Expr a) where
 instance (IxSet i, TensorScalar a) => TensorPack (Tab i (Expr a)) where
   newtype PackMut s (Tab i (Expr a)) = PMTab (MTabPair s i a)
   newPackMut initTab = do
-    cur <- newMTab initTab
-    tmp <- newMTab initTab
+    cur <- packNewMTab initTab
+    tmp <- packNewMTab initTab
     pure (PMTab (MTabPair cur tmp))
   peekPackMut (PMTab (MTabPair cur _)) = liveMTab cur
   readPackMut (PMTab (MTabPair cur _)) = pure (liveMTab cur)
   stagePackMut (PMTab (MTabPair cur tmp)) newTab = do
-    parForST_ @i $ \ix -> writeMTab tmp ix (newTab ! ix)
-    pure $
-      parForST_ @i $ \ix -> writeMTab cur ix (liveMTab tmp ! ix)
+    packCopyMTab tmp newTab
+    pure (packCopyMTab cur (liveMTab tmp))
 
 instance (TensorPack p) => TensorPack (V2 p) where
   newtype PackMut s (V2 p) = PMV2 (V2 (PackMut s p))
@@ -665,6 +701,41 @@ iterateStepPtrsSIMD cfg dEnv stepFn =
               $ bindInputView "__arg_1" (mkTensorView (six @ctx) ctxPtr)
               $ bindInputView "__arg_0" (mkTensorView (six @IxUnit) tPtr) emptyInputs
        in lowerPreparedNodeCPUSIMD c Nothing de inMap (Just scratchPtr) prep (mkTensorView (six @(IxSum st diag)) nxtPtr)
+
+-- | Compile and run @nSteps@ iterations of a purely functional step function
+-- inside a SINGLE Argobots CUDA-emulating C grid launch (1 @.c@, 1 @.so@,
+-- 1 @janus_abt_launch_grid@ covering all @nSteps@ iterations!).
+iterateStepC ::
+  forall ctx st diag a.
+  (IxSet ctx, IxSet st, IxSet diag, TensorScalar a) =>
+  CBuildConfig ->
+  CompileConfig ->
+  DimEnv ->
+  (Expr Int64 -> Tab ctx (Expr a) -> Tab st (Expr a) -> Tab (IxSum st diag) (Expr a)) ->
+  Int64 ->
+  Ptr a ->
+  Ptr a ->
+  Ptr a ->
+  Ptr a ->
+  IO ()
+iterateStepC buildCfg cfg dEnv stepFn nSteps ctxPtr initPtr finalPtr diagsPtr =
+  let !stSize = sixEvalSize dEnv (six @st)
+      !diagSize = sixEvalSize dEnv (six @diag)
+      !rawNode = buildTensorFn stepFn
+   in evalIterateC @ctx @st @diag @a
+        buildCfg
+        cfg
+        dEnv
+        iterateStepVariantInputs
+        ("__arg_0", "__arg_1", "__arg_2")
+        stSize
+        diagSize
+        nSteps
+        rawNode
+        ctxPtr
+        initPtr
+        finalPtr
+        diagsPtr
 
 -- | Prepare a purely functional iterative step ONCE via 'prepareNodeCPU' and
 -- execute @nSteps@ iterations on concrete 'IO' via 'lowerPreparedNodeCPUIO'

@@ -42,6 +42,7 @@ import Janus.Backend.C.Raw
     RVal (..),
     addHeader,
     getFunction,
+    jcfEmitCudaSharedArena,
     jcfSharedCurOff,
     jcfSharedPeakBytes,
     modifyFunction,
@@ -80,7 +81,7 @@ instance CmdSharedMem JanusCUDAM JanusCUDA where
       fn <- getFunction
       let off0 = fn ^. jcfSharedCurOff
           off1 = off0 + nBytes
-      modifyFunction (\f -> f & jcfSharedCurOff .~ off1 & jcfSharedPeakBytes %~ max off1)
+      modifyFunction (\f -> f & jcfSharedCurOff .~ off1 & jcfSharedPeakBytes %~ max off1 & jcfEmitCudaSharedArena .~ True)
       pure off0
     let tyStr = pretty 200 (ppr elemTy)
         initCode = "(" <> tyStr <> " *)(void *)(janus_smem_arena + " <> show curOff <> ")"

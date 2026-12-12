@@ -20,6 +20,7 @@ import Hedgehog (forAll, property, (===))
 import qualified Hedgehog as H
 import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Range
+import Janus.Backend.C.AbtGrid (withAbtLaunchCounts)
 import Janus.Backend.C.Build (CBuildConfig (..))
 import Janus.Backend.C.CUDA (CUException (..), withCUDALaunchCount)
 import Janus.Examples.Common.CLI
@@ -73,6 +74,7 @@ import Janus.Examples.Common.Plot
 import Janus.Examples.Common.Tensor (runIterateWithCtx)
 import qualified Janus.Examples.BayesianVI as BayesianVI
 import qualified Janus.Examples.BilevelRidge as BilevelRidge
+import qualified Janus.Examples.CTC as CTC
 import qualified Janus.Examples.CheckpointedRNN as CheckpointedRNN
 import qualified Janus.Examples.ConjugateGradientPDE as ConjugateGradientPDE
 import qualified Janus.Examples.ElasticTruss as ElasticTruss
@@ -94,6 +96,7 @@ import qualified Janus.Examples.MCMC as MCMC
 import qualified Janus.Examples.MCTS as MCTS
 import qualified Janus.Examples.MD as MD
 import qualified Janus.Examples.NeuralQuantumState as NeuralQuantumState
+import qualified Janus.Examples.ODEIntegrator as ODEIntegrator
 import qualified Janus.Examples.OptimalTransport as OptimalTransport
 import qualified Janus.Examples.PCAWhitening as PCAWhitening
 import qualified Janus.Examples.PINNPoisson as PINNPoisson
@@ -1462,7 +1465,8 @@ main =
         higherOrderCheckpointScanTests,
         statefulAndScatterTests,
         scientificControlInverseTests,
-        nativeCUDASingleKernelTests
+        nativeCUDASingleKernelTests,
+        cpuAbtSingleKernelTests
       ]
 
 nativeCUDASingleKernelTests :: TestTree
@@ -1542,4 +1546,117 @@ nativeCUDASingleKernelTests =
         case eRes of
           Left (CUException _) -> pure ()
           Right () -> pure ()
+    ]
+
+cpuAbtSingleKernelTests :: TestTree
+cpuAbtSingleKernelTests =
+  testGroup
+    "CPU Argobots Grid Single-TU & Single-Launch Verification"
+    [ testCase "Representative examples emit 1 .c, 1 .so, 1 janus_abt_launch_grid, 0 janus_abt_parallel_for & match IO (Classic & ILP)" $
+        mapM_
+          ( \(optLbl, optMode) -> do
+              let runOne name act =
+                    withTempDir ("cpu-abt-1k-" ++ optLbl ++ "-" ++ name) $ \dir -> do
+                      let cacheDir = dir </> "cache"
+                          opts = CommonOpts (dir </> "out") cacheDir BackendC (Just 42) optMode
+                      (res, gCnt, pCnt) <- withAbtLaunchCounts (act opts)
+                      assertEqual (optLbl ++ "/" ++ name ++ ": expected 1 janus_abt_launch_grid launch") 1 gCnt
+                      assertEqual (optLbl ++ "/" ++ name ++ ": expected 0 janus_abt_parallel_for launches") 0 pCnt
+                      files <- listDirectory cacheDir
+                      let cFiles = filter (".c" `isSuffixOf`) files
+                          soFiles = filter (".so" `isSuffixOf`) files
+                      assertEqual (optLbl ++ "/" ++ name ++ ": expected 1 .c file, got " ++ show cFiles) 1 (length cFiles)
+                      assertEqual (optLbl ++ "/" ++ name ++ ": expected 1 .so file, got " ++ show soFiles) 1 (length soFiles)
+                      cSrc <- case cFiles of
+                        [cf] -> readFile (cacheDir </> cf)
+                        _ -> assertFailure (optLbl ++ "/" ++ name ++ ": expected 1 .c file, got " ++ show cFiles) >> pure ""
+                      assertBool (optLbl ++ "/" ++ name ++ ": .c must invoke janus_abt_launch_grid") ("janus_abt_launch_grid" `isInfixOf` cSrc)
+                      assertBool (optLbl ++ "/" ++ name ++ ": .c must NOT invoke janus_abt_parallel_for") (not ("janus_abt_parallel_for" `isInfixOf` cSrc))
+                      pure res
+                  ioOpts dir = CommonOpts (dir </> "out") (dir </> "cache") BackendIO (Just 42) OptModeClassic
+
+              -- 1. Pi (cooperative grid reduction)
+              (rPiA, rPiV) <- runOne "pi" (`Pi.estimatePi` Pi.PiConfig 8192)
+              (rPiAIO, rPiVIO) <- withTempDir ("cpu-io-pi-" ++ optLbl) (\d -> Pi.estimatePi (ioOpts d) (Pi.PiConfig 8192))
+              assertBool (optLbl ++ "/pi: area parity vs IO") (abs (Pi.peMean rPiA - Pi.peMean rPiAIO) < 1e-10)
+              assertBool (optLbl ++ "/pi: avgval parity vs IO") (abs (Pi.peMean rPiV - Pi.peMean rPiVIO) < 1e-10)
+
+              -- 2. TaylorSensitivity (multi-output AD + Polygamma)
+              rTay <- runOne "taylor" (`TaylorSensitivity.runTaylorSensitivity` TaylorSensitivity.defaultTaylorConfig)
+              rTayIO <- withTempDir ("cpu-io-taylor-" ++ optLbl) (\d -> TaylorSensitivity.runTaylorSensitivity (ioOpts d) TaylorSensitivity.defaultTaylorConfig)
+              assertBool (optLbl ++ "/taylor: Delta parity") (abs (TaylorSensitivity.trMaxDeltaErr rTay - TaylorSensitivity.trMaxDeltaErr rTayIO) < 1e-9)
+
+              -- 3. GraphPaths (heterogeneous Double :&: Int64, semiring contractions)
+              rGP <- runOne "graph-paths" (`GraphPaths.runGraphPaths` GraphPaths.defaultGraphPathsConfig)
+              assertBool (optLbl ++ "/graph-paths: APSP err") (GraphPaths.gprShortestErr rGP < 1e-11)
+              assertEqual (optLbl ++ "/graph-paths: reach mismatch") 0 (GraphPaths.gprReachMismatch rGP)
+
+              -- 4. TensorNetwork (heterogeneous Double :&: Float + BLIS contractions)
+              let tnCfg = TensorNetwork.defaultTensorNetworkConfig {TensorNetwork.tnNumTemps = 4}
+              rTN <- runOne "tensor-network" (`TensorNetwork.runTensorNetwork` tnCfg)
+              assertBool (optLbl ++ "/tensor-network: chain Double parity") (TensorNetwork.tnrChainF64Err rTN < 1e-12)
+              assertBool (optLbl ++ "/tensor-network: chain Float parity") (TensorNetwork.tnrChainF32Err rTN < 1e-5)
+
+              -- 5. ConjugateGradientPDE (TensorST + reduceST + NIterate)
+              rCG <- runOne "cg-pde" (`ConjugateGradientPDE.runConjugateGradientPDE` ConjugateGradientPDE.defaultCGPDEConfig)
+              rCGIO <- withTempDir ("cpu-io-cg-" ++ optLbl) (\d -> ConjugateGradientPDE.runConjugateGradientPDE (ioOpts d) ConjugateGradientPDE.defaultCGPDEConfig)
+              assertBool (optLbl ++ "/cg-pde: L2 err parity") (abs (ConjugateGradientPDE.cgrL2ErrorVsExact rCG - ConjugateGradientPDE.cgrL2ErrorVsExact rCGIO) < 1e-10)
+
+              -- 6. MCTS (parForST_ + worker-local TRefs)
+              let mctsCfg = MCTS.defaultMCTSConfig {MCTS.mctsSimulations = 64}
+              rMCTS <- runOne "mcts" (\o -> mkCBuildConfig o >>= \bc -> MCTS.runMCTS o bc 0 1 mctsCfg)
+              rMCTSIO <- withTempDir ("cpu-io-mcts-" ++ optLbl) (\d -> let o = ioOpts d in mkCBuildConfig o >>= \bc -> MCTS.runMCTS o bc 0 1 mctsCfg)
+              assertEqual (optLbl ++ "/mcts: best move parity") (MCTS.mrBestMove rMCTSIO) (MCTS.mrBestMove rMCTS)
+
+              -- 7. LevenshteinDistance (parForST_ anti-diagonal wavefront + runTensorSTScalar batch)
+              dPair <- runOne "lev-pair" (\o -> mkCBuildConfig o >>= \bc -> Lev.levenshteinDistance o bc "kitten" "sitting")
+              assertEqual (optLbl ++ "/lev-pair: distance") 3 dPair
+              dBatch <- runOne "lev-batch" (\o -> mkCBuildConfig o >>= \bc -> Lev.levenshteinDistancesBatch o bc "kitten" ["sitting", "bitten", "kitchen"])
+              assertEqual (optLbl ++ "/lev-batch: distances") [3, 1, 2] dBatch
+
+              -- 8. ODEIntegrator (TensorST whileST + parForST_ + runTensorMultiWith)
+              () <- runOne "ode" ODEIntegrator.run
+
+              -- 9. ReactionDiffusion (NIterate 2D PDE stencil)
+              let rdCfg = ReactionDiffusion.defaultRDConfig {ReactionDiffusion.rdSteps = 4}
+              rRD <- runOne "reaction-diffusion" (`ReactionDiffusion.runReactionDiffusion` rdCfg)
+              rRDIO <- withTempDir ("cpu-io-rd-" ++ optLbl) (\d -> ReactionDiffusion.runReactionDiffusion (ioOpts d) rdCfg)
+              assertBool (optLbl ++ "/reaction-diffusion: finalVarV parity") (abs (ReactionDiffusion.rdrFinalVarV rRD - ReactionDiffusion.rdrFinalVarV rRDIO) < 1e-10)
+
+              -- 10. FluidSim (NIterate 2D Jacobi + Advection)
+              let flCfg = FluidSim.defaultFluidConfig {FluidSim.fcHeight = 16, FluidSim.fcWidth = 16, FluidSim.fcSteps = 4, FluidSim.fcJacobiIters = 4}
+              rFL <- runOne "fluidsim" (`FluidSim.runFluidSim` flCfg)
+              rFLIO <- withTempDir ("cpu-io-fl-" ++ optLbl) (\d -> FluidSim.runFluidSim (ioOpts d) flCfg)
+              assertBool (optLbl ++ "/fluidsim: postDiv parity") (abs (FluidSim.frPostProjDiv rFL - FluidSim.frPostProjDiv rFLIO) < 1e-10)
+
+              -- 11. BilevelRidge (nested NIterate + choleskySolve + AD)
+              let brCfg = BilevelRidge.defaultBilevelConfig {BilevelRidge.bcSteps = 4}
+              rBR <- runOne "bilevel-ridge" (`BilevelRidge.runBilevelRidge` brCfg)
+              rBRIO <- withTempDir ("cpu-io-br-" ++ optLbl) (\d -> BilevelRidge.runBilevelRidge (ioOpts d) brCfg)
+              assertBool (optLbl ++ "/bilevel-ridge: valMSE parity") (abs (BilevelRidge.brFinalValMSE rBR - BilevelRidge.brFinalValMSE rBRIO) < 1e-8)
+
+              -- 12. SSMParallelScan (2-pass parallel affine scan + AD + NIterate)
+              let ssmCfg = SSMParallelScan.defaultSSMConfig {SSMParallelScan.ssmSteps = 4}
+              rSSM <- runOne "ssm-parallel-scan" (`SSMParallelScan.runSSMParallelScan` ssmCfg)
+              rSSMIO <- withTempDir ("cpu-io-ssm-" ++ optLbl) (\d -> SSMParallelScan.runSSMParallelScan (ioOpts d) ssmCfg)
+              assertBool (optLbl ++ "/ssm-parallel-scan: finalMSE parity") (abs (SSMParallelScan.ssmFinalMSE rSSM - SSMParallelScan.ssmFinalMSE rSSMIO) < 1e-8)
+
+              -- 13. SpectralClustering (eigh + TensorST + AccumM)
+              rSC <- runOne "spectral-clustering" (`SpectralClustering.runSpectralClustering` SpectralClustering.defaultSpectralConfig)
+              rSCIO <- withTempDir ("cpu-io-sc-" ++ optLbl) (\d -> SpectralClustering.runSpectralClustering (ioOpts d) SpectralClustering.defaultSpectralConfig)
+              assertBool (optLbl ++ "/spectral-clustering: lambda_1 parity") (abs ((SpectralClustering.srEigenvalues rSC VS.! 1) - (SpectralClustering.srEigenvalues rSCIO VS.! 1)) < 1e-8)
+
+              -- 14. CTC finite-diff kernel (foldScalarIx with Tab state via STPackScope 'STScalarLocal)
+              let ctcLogits = VS.fromList [0.1, -0.2, 0.3, -0.4, 0.2, 0.5, -0.1, 0.0, 0.4, -0.3, 0.1, 0.2 :: Double]
+              rCTC <- runOne "ctc-fd" (\o -> mkCBuildConfig o >>= \bc -> CTC.ctcFiniteDiffGrad o bc 4 3 [1, 2] 1e-5 ctcLogits)
+              rCTCIO <- withTempDir ("cpu-io-ctc-" ++ optLbl) (\d -> let o = ioOpts d in mkCBuildConfig o >>= \bc -> CTC.ctcFiniteDiffGrad o bc 4 3 [1, 2] 1e-5 ctcLogits)
+              assertBool (optLbl ++ "/ctc-fd: parity vs IO") (VS.and (VS.zipWith (\a b -> abs (a - b) < 1e-10) rCTC rCTCIO))
+
+              -- 15. MCMC (dual-chain HMC + MH in ONE launch)
+              let mcmcCfg = MCMC.defaultMCMCOpts {MCMC.mcmcSamples = 30, MCMC.mcmcBurnIn = 5}
+              rMC <- runOne "mcmc" (`MCMC.runWithOpts` mcmcCfg)
+              rMCIO <- withTempDir ("cpu-io-mcmc-" ++ optLbl) (\d -> MCMC.runWithOpts (ioOpts d) mcmcCfg)
+              assertBool (optLbl ++ "/mcmc: HMC mean parity") (abs (fst (MCMC.csMean (MCMC.mrHmc rMC)) - fst (MCMC.csMean (MCMC.mrHmc rMCIO))) < 1e-9)
+          )
+          [("classic", OptModeClassic), ("ilp", OptModeILP)]
     ]

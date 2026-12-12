@@ -97,6 +97,12 @@ module Janus.Tensor.IR
     STMTabSlice (..),
     STStmt (..),
     STProgram (..),
+    STValidationError (..),
+    validateSTProgram,
+    validateSTScalarProgram,
+    validateSTStmts,
+    assertValidSTStmts,
+    assertValidSTScalarProgram,
     STOutSpecs (..),
     stOutSpecsShapes,
     stOutSpecsIds,
@@ -808,6 +814,179 @@ data STProgram res = STProgram
   { stStmts :: ![STStmt],
     stResult :: !res
   }
+
+-- | Static semantic violation detected in a 'TensorST' IR program.
+data STValidationError
+  = STOuterRefWriteInParFor !Int
+  | STMTabAllocInParFor !Int
+  | STNestedCollectiveInParFor !String
+  | STCollectiveInScalarST !String
+  deriving stock (Eq, Ord, Show)
+
+-- | Validate an 'STProgram' against the stratified 'TensorST' parallelism
+-- invariants:
+--
+-- 1. Inside 'STParFor', 'STWriteRef' may only write 'TRef's allocated locally
+--    inside that 'STParFor' (outer 'TRef's are strictly read-only).
+-- 2. Inside 'STParFor', 'STNewMTab' is disallowed.
+-- 3. Inside 'STParFor', nested collective operations ('STParFor', 'STReduce',
+--    'STContractUpdate') are disallowed.
+-- 4. Inside any nested 'ERunSTScalar', collective operations ('STParFor',
+--    'STReduce', 'STContractUpdate') are disallowed.
+validateSTProgram :: STProgram res -> Either STValidationError ()
+validateSTProgram = validateSTStmts False IS.empty . stStmts
+
+-- | Validate an 'ERunSTScalar' program (no collective ops permitted).
+validateSTScalarProgram :: STProgram (RawExpr a) -> Either STValidationError ()
+validateSTScalarProgram (STProgram stms resE) = do
+  validateSTScalarStmts stms
+  validateExprNestedST resE
+
+validateSTScalarStmts :: [STStmt] -> Either STValidationError ()
+validateSTScalarStmts = mapM_ $ \case
+  STNewRef _ e -> validateExprNestedST e
+  STWriteRef _ e -> validateExprNestedST e
+  STNewMTab _ _ n -> validateNodeNestedST n
+  STWriteMTab _ _ ix e -> validateIxNestedST ix >> validateExprNestedST e
+  STFor _ _ body -> validateSTScalarStmts body
+  STWhile c body -> validateExprNestedST c >> validateSTScalarStmts body
+  STWhen c body -> validateExprNestedST c >> validateSTScalarStmts body
+  STParFor {} -> Left (STCollectiveInScalarST "STParFor")
+  STReduce {} -> Left (STCollectiveInScalarST "STReduce")
+  STContractUpdate {} -> Left (STCollectiveInScalarST "STContractUpdate")
+
+-- | Validate a statement list in either collective (@inPar = False@) or
+-- parallel (@inPar = True@) scope, tracking the set of 'TRef' IDs allocated
+-- locally inside the current 'STParFor'.
+validateSTStmts :: Bool -> IS.IntSet -> [STStmt] -> Either STValidationError ()
+validateSTStmts inPar0 localRefs0 stms0 = snd <$> goList inPar0 localRefs0 stms0
+  where
+    goList _ loc [] = Right (loc, ())
+    goList inPar loc (s : ss) = do
+      loc' <- goStmt inPar loc s
+      goList inPar loc' ss
+
+    goStmt inPar loc = \case
+      STNewRef rid e -> do
+        validateExprNestedST e
+        pure (if inPar then IS.insert rid loc else loc)
+      STWriteRef rid e -> do
+        validateExprNestedST e
+        if inPar && not (IS.member rid loc)
+          then Left (STOuterRefWriteInParFor rid)
+          else pure loc
+      STNewMTab tid _ n -> do
+        validateNodeNestedST n
+        if inPar
+          then Left (STMTabAllocInParFor tid)
+          else pure loc
+      STWriteMTab _ _ ix e -> do
+        validateIxNestedST ix
+        validateExprNestedST e
+        pure loc
+      STFor _ _ body -> do
+        _ <- goList inPar loc body
+        pure loc
+      STWhile c body -> do
+        validateExprNestedST c
+        _ <- goList inPar loc body
+        pure loc
+      STWhen c body -> do
+        validateExprNestedST c
+        _ <- goList inPar loc body
+        pure loc
+      STParFor _ _ body ->
+        if inPar
+          then Left (STNestedCollectiveInParFor "STParFor")
+          else do
+            _ <- goList True IS.empty body
+            pure loc
+      STReduce _ _ _ body _ ->
+        if inPar
+          then Left (STNestedCollectiveInParFor "STReduce")
+          else do
+            validateExprNestedST body
+            pure loc
+      STContractUpdate _ _ sA sB sC _ ->
+        if inPar
+          then Left (STNestedCollectiveInParFor "STContractUpdate")
+          else do
+            validateSliceNestedST sA
+            validateSliceNestedST sB
+            validateSliceNestedST sC
+            pure loc
+
+validateSliceNestedST :: STMTabSlice a -> Either STValidationError ()
+validateSliceNestedST s = do
+  validateExprNestedST (smsRowOff s)
+  validateExprNestedST (smsColOff s)
+  validateExprNestedST (smsRows s)
+  validateExprNestedST (smsCols s)
+  validateExprNestedST (smsRowStride s)
+
+validateExprNestedST :: RawExpr a -> Either STValidationError ()
+validateExprNestedST = \case
+  ELit {} -> Right ()
+  EScalarVar {} -> Right ()
+  EOrd _ ix -> validateIxNestedST ix
+  EShapeSize {} -> Right ()
+  EUnOp _ _ x -> validateExprNestedST x
+  EBinOp _ _ x y -> validateExprNestedST x >> validateExprNestedST y
+  ECmp _ _ x y -> validateExprNestedST x >> validateExprNestedST y
+  ESelect _ c t f -> validateExprNestedST c >> validateExprNestedST t >> validateExprNestedST f
+  EIf _ c t f -> validateExprNestedST c >> validateExprNestedST t >> validateExprNestedST f
+  ELet _ _ r b -> validateExprNestedST r >> validateExprNestedST b
+  ECast _ x -> validateExprNestedST x
+  ERealPart _ x -> validateExprNestedST x
+  EImagPart _ x -> validateExprNestedST x
+  EMkComplex _ r i -> validateExprNestedST r >> validateExprNestedST i
+  EIndex _ n ix -> validateNodeNestedST n >> validateIxNestedST ix
+  EReduce _ _ _ _ b -> validateExprNestedST b
+  EScalarPrim _ _ args -> validateHExprNestedST args
+  EAnnotate _ _ x -> validateExprNestedST x
+  EReadSTRef {} -> Right ()
+  EReadMTab _ _ _ ix -> validateIxNestedST ix
+  ERunSTScalar _ prog -> validateSTScalarProgram prog
+  EGuardedAffine _ _ ix _ b -> validateIxNestedST ix >> validateExprNestedST b
+
+validateHExprNestedST :: HExprArgs ts -> Either STValidationError ()
+validateHExprNestedST HANil = Right ()
+validateHExprNestedST (HACons e rest) = validateExprNestedST e >> validateHExprNestedST rest
+
+validateIxNestedST :: IxExpr i -> Either STValidationError ()
+validateIxNestedST = \case
+  RIxPair a b -> validateIxNestedST a >> validateIxNestedST b
+  RIxFst p -> validateIxNestedST p
+  RIxSnd p -> validateIxNestedST p
+  RIxInL _ a -> validateIxNestedST a
+  RIxInR _ b -> validateIxNestedST b
+  RIxTag _ a -> validateIxNestedST a
+  RIxUntag a -> validateIxNestedST a
+  RIxApplyIso _ a -> validateIxNestedST a
+  RIxApplyPrism _ a -> validateIxNestedST a
+  RIxFromOrd _ e -> validateExprNestedST e
+  _ -> Right ()
+
+validateNodeNestedST :: RawNode i a -> Either STValidationError ()
+validateNodeNestedST = \case
+  NFor _ _ _ b -> validateExprNestedST b
+  NRunST _ _ prog -> validateSTProgram prog
+  NRunSTOut _ call _ -> validateSTStmts False IS.empty (smcStmts call)
+  NReindex _ _ n -> validateNodeNestedST n
+  NAnnotate _ _ n -> validateNodeNestedST n
+  _ -> Right ()
+
+assertValidSTStmts :: String -> [STStmt] -> ()
+assertValidSTStmts ctx stms =
+  case validateSTStmts False IS.empty stms of
+    Right () -> ()
+    Left err -> error (ctx <> ": invalid TensorST IR: " <> show err)
+
+assertValidSTScalarProgram :: String -> STProgram (RawExpr a) -> ()
+assertValidSTScalarProgram ctx prog =
+  case validateSTScalarProgram prog of
+    Right () -> ()
+    Left err -> error (ctx <> ": invalid TensorST scalar IR: " <> show err)
 
 -- | Heterogeneous list of output @(shape, frozen MTab ID)@ specifications for a
 -- multi-output 'NRunSTOut' call.

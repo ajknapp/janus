@@ -110,7 +110,8 @@ data JCFunc = JCFunc
     _jcfExp :: Maybe Exp,
     _jcfVarCounter :: Int,
     _jcfSharedCurOff :: !Int,
-    _jcfSharedPeakBytes :: !Int
+    _jcfSharedPeakBytes :: !Int,
+    _jcfEmitCudaSharedArena :: !Bool
   }
 
 $(makeLenses ''JCFunc)
@@ -396,8 +397,8 @@ cleanupFuncBlock (Params ps _ _) items0 =
       other -> (other, False)
 
 renderJCFunc :: JCFunc -> String
-renderJCFunc (JCFunc fname headerSet typedefList _ funcSet (Just (JCType spec dec)) params block e _ _ sharedPeak) =
-  let headerSet' = if sharedPeak > 0 then Set.insert "stdint.h" headerSet else headerSet
+renderJCFunc (JCFunc fname headerSet typedefList _ funcSet (Just (JCType spec dec)) params block e _ _ sharedPeak emitCudaArena) =
+  let headerSet' = if emitCudaArena && sharedPeak > 0 then Set.insert "stdint.h" headerSet else headerSet
       headers = foldMap (\h -> "#include <" <> h <> ">\n") headerSet'
       tdef (JCTypedef spec' name) =
         DecDef
@@ -424,7 +425,7 @@ renderJCFunc (JCFunc fname headerSet typedefList _ funcSet (Just (JCType spec de
         Nothing -> block
       arenaDecl =
         [ BlockStm (EscStm ("__shared__ __align__(16) uint8_t janus_smem_arena[" <> show sharedPeak <> "];") noLoc)
-          | sharedPeak > 0
+          | emitCudaArena && sharedPeak > 0
         ]
       itemsClean = arenaDecl <> cleanupFuncBlock params (appEndo block' [])
       body = pretty 120 $ ppr $ Func spec (Id fname noLoc) dec params itemsClean noLoc
@@ -440,7 +441,10 @@ renderJCProgram entryName funcs =
         filter ((/= entryName) . _jcfName) funcs
           <> filter ((== entryName) . _jcfName) funcs
       headerSet0 = foldMap _jcfHeaders orderedFuncs
-      headerSet = if any ((> 0) . _jcfSharedPeakBytes) orderedFuncs then Set.insert "stdint.h" headerSet0 else headerSet0
+      headerSet =
+        if any (\fn -> _jcfEmitCudaSharedArena fn && _jcfSharedPeakBytes fn > 0) orderedFuncs
+          then Set.insert "stdint.h" headerSet0
+          else headerSet0
       headers = foldMap (\h -> "#include <" <> h <> ">\n") headerSet
       tdef (JCTypedef spec' name) =
         DecDef
@@ -471,21 +475,21 @@ renderJCProgram entryName funcs =
           inits
       isExternalProto _ = True
       extProtoSet = Set.filter isExternalProto (foldMap _jcfProtos orderedFuncs)
-      mkFuncProto (JCFunc fname _ _ _ _ (Just (JCType spec dec)) params _ _ _ _ _) =
+      mkFuncProto (JCFunc fname _ _ _ _ (Just (JCType spec dec)) params _ _ _ _ _ _) =
         let spec' = if fname == entryName then spec else addStaticStorage spec
          in InitGroup spec' [] [Init (Id fname noLoc) (Proto dec params noLoc) Nothing Nothing [] noLoc] noLoc
       mkFuncProto _ = error "renderJCProgram: function has no type specified!"
       extProtos = foldMap ((<> "\n") . pretty 120 . ppr . BlockDecl) extProtoSet
       localProtos = foldMap ((<> "\n") . pretty 120 . ppr . BlockDecl . mkFuncProto) orderedFuncs
       allProtos = extProtos <> localProtos
-      renderBody (JCFunc fname _ _ _ _ (Just (JCType spec dec)) params block e _ _ sharedPeak) =
+      renderBody (JCFunc fname _ _ _ _ (Just (JCType spec dec)) params block e _ _ sharedPeak emitCudaArena) =
         let spec' = if fname == entryName then spec else addStaticStorage spec
             block' = case e of
               Just _ -> appendBlock block [BlockStm $ Return e noLoc]
               Nothing -> block
             arenaDecl =
               [ BlockStm (EscStm ("__shared__ __align__(16) uint8_t janus_smem_arena[" <> show sharedPeak <> "];") noLoc)
-                | sharedPeak > 0
+                | emitCudaArena && sharedPeak > 0
               ]
             itemsClean = arenaDecl <> cleanupFuncBlock params (appEndo block' [])
          in pretty 120 $ ppr $ Func spec' (Id fname noLoc) dec params itemsClean noLoc
@@ -547,7 +551,8 @@ defaultJCFunc name params =
       _jcfExp = Nothing,
       _jcfVarCounter = 0,
       _jcfSharedCurOff = 0,
-      _jcfSharedPeakBytes = 0
+      _jcfSharedPeakBytes = 0,
+      _jcfEmitCudaSharedArena = False
     }
 
 mkArgId :: Int -> Id
@@ -928,7 +933,7 @@ acquireRawJanusCNamedWith name reqFeatures config a = do
       mangledName = jcMangledSymbol @t @r (Proxy @r) name
       funcs = jcparamWith reqFeatures mangledName 0 (pure []) a
   (extraCFlags, extraLDFlags) <- cTargetBuildFlags pt reqFeatures funcs
-  files <- writeJanusCFiles JC dir funcs
+  files <- writeJanusCProgram dir mangledName funcs
   dlFPtr <- acquireJanusCFunPtrWithConfig config extraCFlags extraLDFlags files mangledName
   pure (jcevalProxy @t @r ($ []) dlFPtr (Proxy @r), dlFPtr)
 
@@ -959,7 +964,7 @@ acquireRawJanusCNamedCachedByKey semanticKey name reqFeatures config prog = do
       keyPayload =
         intercalate
           "\0"
-          [ "janus-c-keycache-v1",
+          [ "janus-c-keycache-v2",
             semanticKey,
             mangledName,
             cTargetBanner pt reqFeatures,
@@ -1000,7 +1005,7 @@ acquireRawJanusCNamedCachedByKey semanticKey name reqFeatures config prog = do
         _ -> do
           let funcs = jcparamWith reqFeatures mangledName 0 (pure []) prog
           (extraCFlags, extraLDFlags) <- cTargetBuildFlags pt reqFeatures funcs
-          files <- writeJanusCFiles JC dir funcs
+          files <- writeJanusCProgram dir mangledName funcs
           dlFPtr <- acquireJanusCFunPtrWithConfig config extraCFlags extraLDFlags files mangledName
           _ <- try @SomeException $
             bracketOnError
@@ -1125,6 +1130,24 @@ withRawJanusC = withRawJanusCNamed "janus_main"
 backendExt :: JanusCBackend -> String
 backendExt JC = ".c"
 backendExt JCUDA = ".cu"
+
+writeJanusCProgram :: FilePath -> String -> [JCFunc] -> IO [String]
+writeJanusCProgram dir entryName funcs = do
+  _ <- Rock.runTask janusRules (Rock.fetch $ CacheDir dir)
+  let body = renderJCProgram entryName funcs
+      sha = SHA256.hash (Text.encodeUtf8 $ Text.pack body)
+      filename = unpack (B16.encode sha) <> ".c"
+      path = dir </> filename
+  exist <- fileExist path
+  unless exist $ do
+    bracketOnError
+      (openTempFile dir "janus_src.c")
+      (\(tmpPath, hndl) -> hClose hndl >> removeLink tmpPath)
+      $ \(tmpPath, hndl) -> do
+        hPutStrLn hndl body
+        hClose hndl
+        rename tmpPath path
+  pure [filename]
 
 writeJanusCFiles :: JanusCBackend -> FilePath -> [JCFunc] -> IO [String]
 writeJanusCFiles backend dir funcs = do

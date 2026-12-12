@@ -1,4 +1,5 @@
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
@@ -194,8 +195,8 @@ sumWorkers f = f (IxConst 0) + f (IxConst 1) + f (IxConst 2) + f (IxConst 3)
 -- All worker-local 'TRef's are allocated inside this action so enclosing
 -- 'parForST_' loops remain strictly race-free on CPU Argobots and CUDA.
 mctsRunSubtreeST ::
-  (IxSet slot) =>
-  MCTSTreeBufs s slot ->
+  (IxSet slot, STCanAccessMTab scope sCur sTab) =>
+  MCTSTreeBufs sTab slot ->
   IxExpr slot ->
   Expr Int64 ->
   Expr Int64 ->
@@ -203,7 +204,7 @@ mctsRunSubtreeST ::
   Expr Int64 ->
   Expr Double ->
   Expr Word64 ->
-  TensorST s ()
+  TensorSTM scope sCur ()
 mctsRunSubtreeST bufs slotIx wOrd initBoard safePlayer safeSims safeExplC seed = do
   let boards = liveMTab (tbBoards bufs)
       players = liveMTab (tbPlayers bufs)
@@ -375,12 +376,12 @@ mctsRunSubtreeST bufs slotIx wOrd initBoard safePlayer safeSims safeExplC seed =
 -- | Deterministically aggregate root child statistics, summary scalars, and
 -- convergence checkpoints across the @NWorkers = 4@ root-parallel workers.
 mctsMergeWorkersST ::
-  (IxSet slot) =>
-  MCTSTreeBufs s slot ->
+  (IxSet slot, STCanAccessMTab scope sCur sTab) =>
+  MCTSTreeBufs sTab slot ->
   (IxExpr (IxFin NWorkers) -> IxExpr slot) ->
   Expr Int64 ->
-  (IxExpr (IxFin OutLen) -> Expr Double -> TensorST s ()) ->
-  TensorST s ()
+  (IxExpr (IxFin OutLen) -> Expr Double -> TensorSTM scope sCur ()) ->
+  TensorSTM scope sCur ()
 mctsMergeWorkersST bufs slotOf safeSims writeOut = do
   let wChildV = liveMTab (tbWChildVisits bufs)
       wChildW = liveMTab (tbWChildWins bufs)

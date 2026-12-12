@@ -20,6 +20,7 @@ import Data.Int (Int64)
 import Data.Proxy (Proxy (..))
 import qualified Data.Vector.Storable as VS
 import GHC.Generics (Generic)
+import Janus.Backend.C.AbtGrid (withAbtLaunchCounts, withArgobotsXstreams)
 import Janus.Backend.C.Build (CBuildConfig, cBuildConfigCacheDir, defaultCBuildConfig)
 import Janus.Tensor.AD
 import Janus.Tensor.Algebra
@@ -27,16 +28,43 @@ import Janus.Tensor.Compile
   ( runTensorC,
     runTensorCUDADejaFu,
     runTensorCUDAIO,
+    runTensorDejaFu,
     runTensorIO,
   )
 import Janus.Tensor.Contract (contract3, contract4)
 import Janus.Tensor.DSL
-import Janus.Tensor.IR (AccumProgram (..), AccumStmt (..), Expr, Ix, RawExpr (..), RawNode (..), STMultiCall (..), STProgram (..), STStmt (..), Tab, buildNode, materialize)
+import Janus.Tensor.IR
+  ( AccumProgram (..),
+    AccumStmt (..),
+    Expr,
+    Ix,
+    RawExpr (..),
+    RawNode (..),
+    STMTabSlice (..),
+    STMultiCall (..),
+    STProgram (..),
+    STSliceOp (..),
+    STStmt (..),
+    STTriMask (..),
+    STUpdateMode (..),
+    STValidationError (..),
+    Tab,
+    buildNode,
+    materialize,
+    mkLit,
+    mkReadSTRef,
+    reifyMonoid,
+    validateSTProgram,
+    validateSTScalarProgram,
+  )
 import Janus.Tensor.Index
 import Janus.Tensor.Lower.CPU
   ( AssocScanMode (..),
     CompileConfig (..),
+    bindHostInput,
     defaultCompileConfig,
+    emptyHostInputs,
+    evalTensorCPortable,
   )
 import Janus.Tensor.Lower.CUDA
   ( CUDACompileConfig (..),
@@ -101,7 +129,9 @@ test_tensor_ad_algebraic_st =
       testCase "AD (Forward, Reverse, DOF) of Kogge-Stone Affine Scan (w.r.t. both a and b)" checkKoggeStoneAffineAD,
       testCase "AD (Forward, Reverse, DOF) of AccumM (NRunAccum) & NScatter (Add, LogAddExp, Max, Mul) + 4-way & CUDADejaFu" checkAccumAndScatterAD,
       testCase "AD (Forward, Reverse, DOF) of 2/3/4-way NContract across StandardSR (adjoint NContract!), LogSR, TropicalMaxSR, TropicalMinSR" checkSemiringContractAD,
-      testCase "AD (Forward, Reverse, DOF) of TensorST (TRef, MTab, forST_, whenST, whileST, ERunSTScalar) across 4 backends" checkTensorSTAD
+      testCase "AD (Forward, Reverse, DOF) of TensorST (TRef, MTab, forST_, whenST, whileST, ERunSTScalar) across 4 backends" checkTensorSTAD,
+      testCase "TensorST static IR validation (all 4 STValidationError cases + valid parForST_ local ref & outer read)" checkTensorSTValidation,
+      testCase "TensorST 7-way backend parity (IO, adaptive C, oversubscribed C, PortableC, ParallelDejaFu, CUDAIO, CUDADejaFu) + 1 grid launch" checkTensorSTCrossBackendParity
     ]
 
 --------------------------------------------------------------------------------
@@ -496,3 +526,192 @@ checkTensorSTAD = do
   assertVecApprox "TensorST grad CUDADejaFu vs IO" 1e-10 gIO gDF
   assertBool "TensorST jvp == <grad, v>" (approxVal 1e-9 (VS.sum (VS.zipWith (*) gIO vVec)) (jvpS VS.! 0))
   assertBool "TensorST DOF laplacian == tr(H)" (approxVal 1e-7 trH (lapS VS.! 0))
+
+--------------------------------------------------------------------------------
+-- 6. TensorST Static IR Validation (All 4 STValidationError Cases)
+--------------------------------------------------------------------------------
+
+checkTensorSTValidation :: Assertion
+checkTensorSTValidation = do
+  let s4 = six @(IxFin 4)
+      zeroD = mkLit (0.0 :: Double)
+      oneD = mkLit (1.0 :: Double)
+      zeroNode = buildNode (materialize (forIx @(IxFin 4) (\_ -> (0.0 :: Expr Double))))
+      sumSpec = reifyMonoid @(Sum (Expr Double))
+      dummySlice =
+        STMTabSlice
+          { smsTabId = 0,
+            smsRowOff = mkLit (0 :: Int64),
+            smsColOff = mkLit (0 :: Int64),
+            smsRows = mkLit (2 :: Int64),
+            smsCols = mkLit (2 :: Int64),
+            smsRowStride = mkLit (2 :: Int64),
+            smsOp = STOpNoTrans
+          }
+      cuStmt = STContractUpdate (someSemiring @StandardSR @Double) STAddAssign dummySlice dummySlice dummySlice STTriNone
+
+  -- 1. Writing an outer TRef inside STParFor -> STOuterRefWriteInParFor
+  let badOuterWrite =
+        STProgram
+          [ STNewRef 0 zeroD,
+            STParFor s4 1 [STWriteRef 0 oneD]
+          ]
+          (0 :: Int)
+  assertEqual
+    "outer TRef write inside STParFor must fail validation"
+    (Left (STOuterRefWriteInParFor 0))
+    (validateSTProgram badOuterWrite)
+
+  -- 2. Allocating an MTab inside STParFor -> STMTabAllocInParFor
+  let badMTabAlloc =
+        STProgram
+          [ STParFor s4 0 [STNewMTab 7 s4 zeroNode]
+          ]
+          (0 :: Int)
+  assertEqual
+    "MTab allocation inside STParFor must fail validation"
+    (Left (STMTabAllocInParFor 7))
+    (validateSTProgram badMTabAlloc)
+
+  -- 3. Nested collective operations inside STParFor -> STNestedCollectiveInParFor
+  assertEqual
+    "nested STParFor inside STParFor must fail validation"
+    (Left (STNestedCollectiveInParFor "STParFor"))
+    (validateSTProgram (STProgram [STParFor s4 0 [STParFor s4 1 []]] (0 :: Int)))
+  assertEqual
+    "nested STReduce inside STParFor must fail validation"
+    (Left (STNestedCollectiveInParFor "STReduce"))
+    (validateSTProgram (STProgram [STNewRef 0 zeroD, STParFor s4 1 [STReduce sumSpec s4 2 zeroD 0]] (0 :: Int)))
+  assertEqual
+    "nested STContractUpdate inside STParFor must fail validation"
+    (Left (STNestedCollectiveInParFor "STContractUpdate"))
+    (validateSTProgram (STProgram [STParFor s4 0 [cuStmt]] (0 :: Int)))
+
+  -- 4. Collective ops inside ERunSTScalar -> STCollectiveInScalarST
+  assertEqual
+    "STParFor inside ERunSTScalar must fail validation"
+    (Left (STCollectiveInScalarST "STParFor"))
+    (validateSTScalarProgram (STProgram [STParFor s4 0 []] zeroD))
+  assertEqual
+    "STReduce inside ERunSTScalar must fail validation"
+    (Left (STCollectiveInScalarST "STReduce"))
+    (validateSTScalarProgram (STProgram [STNewRef 0 zeroD, STReduce sumSpec s4 1 zeroD 0] zeroD))
+  assertEqual
+    "STContractUpdate inside ERunSTScalar must fail validation"
+    (Left (STCollectiveInScalarST "STContractUpdate"))
+    (validateSTScalarProgram (STProgram [cuStmt] zeroD))
+
+  -- 5. Valid program: outer TRef read + local TRef allocation & write inside STParFor
+  let validPar =
+        STProgram
+          [ STNewRef 0 oneD,
+            STNewMTab 1 s4 zeroNode,
+            STParFor
+              s4
+              2
+              [ STNewRef 3 (mkReadSTRef @Double 0),
+                STWriteRef 3 oneD
+              ]
+          ]
+          (1 :: Int)
+  assertEqual
+    "valid parForST_ (outer TRef read + local TRef write) must pass validation"
+    (Right ())
+    (validateSTProgram validPar)
+
+--------------------------------------------------------------------------------
+-- 7. TensorST 7-Way Cross-Backend Parity & Oversubscription Stress
+--------------------------------------------------------------------------------
+
+checkTensorSTCrossBackendParity :: Assertion
+checkTensorSTCrossBackendParity = do
+  bCfg <- getBuildCfg
+  let adaptCfg = defaultCompileConfig {ccUseParallel = True, ccParallelThreshold = 1}
+      oversubCfg =
+        defaultCompileConfig
+          { ccUseParallel = True,
+            ccParallelThreshold = 1,
+            ccCPUGridOverride = Just (4, 8)
+          }
+      cuCfg = defaultCUDACompileConfig {cudaBlockSize = 8}
+      inVec = VS.fromList [0.25 * fromIntegral (i + 1) - 1.5 :: Double | i <- [0 :: Int .. 15]]
+
+      -- Collective TensorST exercising:
+      --   * whileST + parForST_ with loop-local TRef & read-only outer TRef
+      --   * sumST (STReduce) writing an outer TRef
+      --   * contractUpdateST (STContractUpdate) updating a 4x4 matrix slice
+      --   * runTensorSTScalar nested inside forIx
+      prog :: Tab (IxProd (IxFin 4) (IxFin 4)) (Expr Double) -> Tab (IxProd (IxFin 4) (IxFin 4)) (Expr Double)
+      prog inp =
+        let stOut = runTensorST $ do
+              matA <- newMTab inp
+              matC <- newMTab (forIx @(IxProd (IxFin 4) (IxFin 4)) (\_ -> 0.0 :: Expr Double))
+              scaleRef <- newTRef (1.0 :: Expr Double)
+              iterRef <- newTRef (0 :: Expr Int64)
+              whileSTM (fmap (.< (2 :: Expr Int64)) (readTRef iterRef)) $ do
+                parForST_ @(IxProd (IxFin 4) (IxFin 4)) $ \ij -> do
+                  sc <- readTRef scaleRef
+                  loc <- newTRef (sc * 0.5)
+                  cur <- readMTab matA ij
+                  lv <- readTRef loc
+                  writeTRef loc (lv + cur * 0.25)
+                  lv2 <- readTRef loc
+                  writeMTab matA ij (cur * 0.8 + lv2)
+                sumST @(IxProd (IxFin 4) (IxFin 4)) scaleRef $ \ij ->
+                  (liveMTab matA ! ij) * 0.05
+                contractUpdateST
+                  (Proxy @StandardSR)
+                  STAddAssign
+                  (mtabSlice2D matC 0 0 4 4 4 STOpNoTrans)
+                  (mtabSlice2D matA 0 0 4 4 4 STOpNoTrans)
+                  (mtabSlice2D matA 0 0 4 4 4 STOpTrans)
+                  STTriNone
+                modifyTRef iterRef (+ 1)
+              freezeMTab matC
+         in forIx @(IxProd (IxFin 4) (IxFin 4)) $ \ij ->
+              let sc = runTensorSTScalar @Double $ do
+                    r <- newTRef (stOut ! ij)
+                    forST_ @(IxFin 3) $ \_ -> do
+                      v <- readTRef r
+                      writeTRef r (v * 0.5 + 0.1)
+                    readTRef r
+               in (stOut ! ij) + sc
+
+  vIO <- runTensorIO adaptCfg emptyDimEnv prog inVec
+
+  -- Adaptive Argobots Grid C (must be 1 grid launch, 0 pfor launches)
+  (vC, gAdapt, pAdapt) <-
+    withAbtLaunchCounts (runTensorC bCfg adaptCfg emptyDimEnv prog inVec)
+  assertEqual "TensorST adaptive C grid launches" 1 gAdapt
+  assertEqual "TensorST adaptive C pfor launches" 0 pAdapt
+  assertVecApprox "TensorST adaptive C vs IO" 1e-10 vIO vC
+
+  -- Oversubscribed Argobots Grid C: 32 ULTs (4x8) on 2 ESs
+  (vCOver, gOver, pOver) <-
+    withArgobotsXstreams 2 $
+      withAbtLaunchCounts (runTensorC bCfg oversubCfg emptyDimEnv prog inVec)
+  assertEqual "TensorST oversubscribed C grid launches" 1 gOver
+  assertEqual "TensorST oversubscribed C pfor launches" 0 pOver
+  assertVecApprox "TensorST oversubscribed C vs IO" 1e-10 vIO vCOver
+
+  -- PortableC single-grid backend
+  let inpTab = inputTab @(IxProd (IxFin 4) (IxFin 4)) @Double "in0"
+      hostIns = bindHostInput @(IxProd (IxFin 4) (IxFin 4)) "in0" inVec emptyHostInputs
+  (vPort, gPort, pPort) <-
+    withAbtLaunchCounts (evalTensorCPortable bCfg adaptCfg emptyDimEnv hostIns (prog inpTab))
+  assertEqual "TensorST PortableC grid launches" 1 gPort
+  assertEqual "TensorST PortableC pfor launches" 0 pPort
+  assertVecApprox "TensorST PortableC vs IO" 1e-10 vIO vPort
+
+  -- ParallelDejaFu
+  (ePDF, _) <- runTensorDejaFu adaptCfg 2 emptyDimEnv prog inVec
+  vPDF <- either (\c -> assertFailure ("TensorST ParallelDejaFu failed: " <> show c)) pure ePDF
+  assertVecApprox "TensorST ParallelDejaFu vs IO" 1e-10 vIO vPDF
+
+  -- CUDAIO & CUDADejaFu
+  vCU <- runTensorCUDAIO cuCfg emptyDimEnv prog inVec
+  assertVecApprox "TensorST CUDAIO vs IO" 1e-10 vIO vCU
+
+  (eCDF, _) <- runTensorCUDADejaFu cuCfg emptyDimEnv prog inVec
+  vCDF <- either (\c -> assertFailure ("TensorST CUDADejaFu failed: " <> show c)) pure eCDF
+  assertVecApprox "TensorST CUDADejaFu vs IO" 1e-10 vIO vCDF

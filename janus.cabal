@@ -58,6 +58,7 @@ library
                       Janus.Alloc.Recycling
                       Janus.Alloc.Stats
                       Janus.Backend.C
+                      Janus.Backend.C.AbtGrid
                       Janus.Backend.C.Build
                       Janus.Backend.C.CUDA
                       Janus.Backend.C.CUDA.AsyncCopy
@@ -196,8 +197,11 @@ library
                       Janus.Tensor.Linear
                       Janus.Tensor.Lower.CPU
                       Janus.Tensor.Lower.CPU.BLIS
+                      Janus.Tensor.Lower.CPU.Core
+                      Janus.Tensor.Lower.CPU.Grid
                       Janus.Tensor.Lower.CUDA
                       Janus.Tensor.Lower.CUDA.Kernels
+                      Janus.Tensor.Lower.GridSync
                       Janus.Tensor.Lower.Vectorize
                       Janus.Tensor.PRNG
                       Janus.Tensor.Pack
@@ -205,7 +209,10 @@ library
                       Janus.Tensor.Types
                       Janus.Typed
     -- Modules included in this library but not exported.
-    other-modules:    Janus.Backend.C.CUDA.CPU
+    other-modules:    Janus.Backend.C.AbtGrid.Gang
+                      Janus.Backend.C.AbtGrid.Instances
+                      Janus.Backend.C.AbtGrid.Types
+                      Janus.Backend.C.CUDA.CPU
                       Janus.Backend.C.Raw
                       Janus.Bench.Choice
                       Janus.Bench.Gang
@@ -326,6 +333,7 @@ test-suite janus-test
                       Test.Janus.CSEDefs
                       Test.Janus.Bench
                       Test.Janus.BenchDefs
+                      Test.Janus.Backend.C.AbtGrid
                       Test.Janus.Backend.C.CUDA
                       Test.Janus.Backend.C.Quote
                       Test.Janus.Backend.C.QuoteDefs

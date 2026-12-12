@@ -49,9 +49,14 @@ import GHC.Generics
 import Janus.Backend.C.CUDA.Foreign
 import Janus.Backend.C.Target
 import Janus.CBits.Argobots
-  ( c_janus_abt_parallel_for_addr,
+  ( c_janus_abt_launch_grid_addr,
+    c_janus_abt_num_xstreams_addr,
+    c_janus_abt_parallel_for_addr,
     c_janus_abt_scratch_acquire_addr,
     c_janus_abt_scratch_release_addr,
+    c_janus_abt_sync_block_addr,
+    c_janus_abt_sync_grid_addr,
+    c_janus_abt_sync_warp_addr,
   )
 import qualified Rock
 import System.Directory
@@ -366,6 +371,11 @@ acquireJanusCDLWithConfig config extraCFlags extraLDFlags cfiles = do
       bindWeakHook "janus_abt_pfor_hook" c_janus_abt_parallel_for_addr
       bindWeakHook "janus_abt_scratch_acquire_hook" c_janus_abt_scratch_acquire_addr
       bindWeakHook "janus_abt_scratch_release_hook" c_janus_abt_scratch_release_addr
+      bindWeakHook "janus_abt_launch_grid_hook" c_janus_abt_launch_grid_addr
+      bindWeakHook "janus_abt_sync_warp_hook" c_janus_abt_sync_warp_addr
+      bindWeakHook "janus_abt_sync_block_hook" c_janus_abt_sync_block_addr
+      bindWeakHook "janus_abt_sync_grid_hook" c_janus_abt_sync_grid_addr
+      bindWeakHook "janus_abt_num_xstreams_hook" c_janus_abt_num_xstreams_addr
       pure dl
     Nothing -> error "withJanusDL: compilation failed!"
 

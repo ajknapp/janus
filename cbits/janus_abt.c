@@ -18,8 +18,12 @@
 
 #define JANUS_ABT_MAX_XSTREAMS 128
 #define JANUS_SPIN_IDLE_ITERS 15000
-#define JANUS_SCRATCH_MAX_SLOTS 32
+#define JANUS_SCRATCH_MAX_SLOTS 128
 #define JANUS_SCRATCH_MAX_CACHED_BYTES (64ULL * 1024ULL * 1024ULL)
+#define JANUS_ABT_DEFAULT_ULT_STACK_BYTES (256ULL * 1024ULL)
+#define JANUS_ABT_WARP_SIZE 32u
+#define JANUS_ABT_WARP_BUF_BYTES 512u
+#define JANUS_ABT_BARRIER_SPIN_ITERS 256
 
 typedef struct {
   int32_t worker_id;
@@ -55,10 +59,18 @@ static int g_num_workers = 1;   /* logical parallelism exposed (physical cores b
 static ABT_xstream g_xstreams[JANUS_ABT_MAX_XSTREAMS];
 static ABT_pool g_pools[JANUS_ABT_MAX_XSTREAMS];
 static ABT_sched g_scheds[JANUS_ABT_MAX_XSTREAMS];
+static ABT_thread_attr g_grid_ult_attr = ABT_THREAD_ATTR_NULL;
 static int g_xstream_cpu[JANUS_ABT_MAX_XSTREAMS];
 static int g_xstream_core_key[JANUS_ABT_MAX_XSTREAMS];
 static int g_cpu_core_key[1024];
 static int g_cpu_core_key_init = 0;
+
+static uint64_t g_grid_launch_count = 0;
+static uint64_t g_pfor_launch_count = 0;
+static _Thread_local uint64_t t_grid_launch_count = 0;
+static _Thread_local uint64_t t_pfor_launch_count = 0;
+static _Thread_local uint64_t *t_parent_pfor_counter = NULL;
+static int64_t g_active_grid_ults = 0;
 
 static janus_spin_slot g_spin_slots[JANUS_ABT_MAX_XSTREAMS];
 static int g_spin_count = 0;
@@ -329,6 +341,10 @@ static void teardown_xstreams_locked(void) {
     g_scheds[i] = ABT_SCHED_NULL;
     g_pools[i] = ABT_POOL_NULL;
   }
+  if (g_grid_ult_attr != ABT_THREAD_ATTR_NULL) {
+    ABT_thread_attr_free(&g_grid_ult_attr);
+    g_grid_ult_attr = ABT_THREAD_ATTR_NULL;
+  }
   ABT_finalize();
   __atomic_store_n(&g_num_xstreams, 1, __ATOMIC_RELEASE);
   __atomic_store_n(&g_abt_initialized, 0, __ATOMIC_RELEASE);
@@ -391,6 +407,18 @@ static int setup_xstreams_locked(int requested) {
     }
   }
   setup_spin_pool_locked(workers, cpu_order, core_keys, n_cpus);
+  g_grid_ult_attr = ABT_THREAD_ATTR_NULL;
+  if (ABT_thread_attr_create(&g_grid_ult_attr) == ABT_SUCCESS) {
+    size_t stack_bytes = (size_t)JANUS_ABT_DEFAULT_ULT_STACK_BYTES;
+    const char *env_stack = getenv("JANUS_ABT_ULT_STACK_BYTES");
+    if (env_stack != NULL && env_stack[0] != '\0') {
+      unsigned long long parsed = strtoull(env_stack, NULL, 10);
+      if (parsed >= 65536ULL && parsed <= 8ULL * 1024ULL * 1024ULL) {
+        stack_bytes = (size_t)parsed;
+      }
+    }
+    ABT_thread_attr_set_stacksize(g_grid_ult_attr, stack_bytes);
+  }
   __atomic_store_n(&g_num_xstreams, n, __ATOMIC_RELEASE);
   __atomic_store_n(&g_num_workers, workers, __ATOMIC_RELEASE);
   __atomic_store_n(&g_abt_initialized, 1, __ATOMIC_RELEASE);
@@ -452,6 +480,11 @@ void janus_abt_parallel_for(
     janus_abt_worker_fn worker) {
   if (lo >= hi || worker == NULL) {
     return;
+  }
+  __atomic_add_fetch(&g_pfor_launch_count, 1ULL, __ATOMIC_RELAXED);
+  __atomic_add_fetch(&t_pfor_launch_count, 1ULL, __ATOMIC_RELAXED);
+  if (t_parent_pfor_counter != NULL) {
+    __atomic_add_fetch(t_parent_pfor_counter, 1ULL, __ATOMIC_RELAXED);
   }
   if (!__atomic_load_n(&g_abt_initialized, __ATOMIC_ACQUIRE)) {
     if (janus_abt_init(0) <= 0) {
@@ -611,6 +644,411 @@ void janus_abt_parallel_for(
       ABT_thread_free(&threads[c]);
     }
   }
+}
+
+/* ============================================================================
+ * CUDA-Emulating Argobots ULT Grid Launch & Yielding Barriers
+ * ============================================================================ */
+
+static inline size_t janus_align64(size_t n) {
+  return (n + 63u) & ~(size_t)63u;
+}
+
+typedef struct __attribute__((aligned(64))) janus_abt_barrier {
+  uint32_t count;
+  uint32_t arrived;       /* atomic */
+  uint64_t gen;           /* atomic monotonic generation */
+  int use_abt_barrier;
+  ABT_barrier abt_bar;
+} janus_abt_barrier;
+
+static void janus_abt_barrier_init(janus_abt_barrier *b, uint32_t count, int use_abt_bar) {
+  b->count = count;
+  b->arrived = 0u;
+  b->gen = 0ULL;
+  b->use_abt_barrier = (use_abt_bar && count > 1u) ? 1 : 0;
+  b->abt_bar = ABT_BARRIER_NULL;
+  if (b->use_abt_barrier) {
+    if (ABT_barrier_create(count, &b->abt_bar) != ABT_SUCCESS) {
+      b->use_abt_barrier = 0;
+      b->abt_bar = ABT_BARRIER_NULL;
+    }
+  }
+}
+
+static void janus_abt_barrier_destroy(janus_abt_barrier *b) {
+  if (b->use_abt_barrier && b->abt_bar != ABT_BARRIER_NULL) {
+    ABT_barrier_free(&b->abt_bar);
+    b->abt_bar = ABT_BARRIER_NULL;
+  }
+}
+
+static inline void janus_abt_barrier_wait_impl(janus_abt_barrier *b) {
+  if (b == NULL || b->count <= 1u) {
+    __asm__ __volatile__("" ::: "memory");
+    return;
+  }
+  if (b->use_abt_barrier) {
+    ABT_barrier_wait(b->abt_bar);
+    return;
+  }
+  uint64_t my_gen = __atomic_load_n(&b->gen, __ATOMIC_RELAXED);
+  if (__atomic_add_fetch(&b->arrived, 1u, __ATOMIC_ACQ_REL) == b->count) {
+    __atomic_store_n(&b->arrived, 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&b->gen, my_gen + 1ULL, __ATOMIC_RELEASE);
+  } else {
+    int spins = 0;
+    while (__atomic_load_n(&b->gen, __ATOMIC_ACQUIRE) == my_gen) {
+      if (spins < JANUS_ABT_BARRIER_SPIN_ITERS) {
+        JANUS_CPU_PAUSE();
+        ++spins;
+      } else {
+        ABT_thread_yield();
+      }
+    }
+  }
+}
+
+void janus_abt_sync_warp(const janus_abt_thread_ctx *tctx) {
+  if (tctx == NULL) {
+    return;
+  }
+  janus_abt_barrier_wait_impl((janus_abt_barrier *)tctx->warp_barrier);
+}
+
+void janus_abt_sync_block(const janus_abt_thread_ctx *tctx) {
+  if (tctx == NULL) {
+    return;
+  }
+  janus_abt_barrier_wait_impl((janus_abt_barrier *)tctx->block_barrier);
+}
+
+void janus_abt_sync_grid(const janus_abt_thread_ctx *tctx) {
+  if (tctx == NULL) {
+    return;
+  }
+  janus_abt_barrier_wait_impl((janus_abt_barrier *)tctx->grid_barrier);
+}
+
+typedef struct janus_abt_grid_state {
+  uint64_t remaining;     /* atomic */
+  int done;
+  int released;           /* atomic: 1 once last ULT has unlocked done_mu */
+  pthread_mutex_t done_mu;
+  pthread_cond_t done_cv;
+  void *user_ctx;
+  janus_abt_grid_fn kernel;
+  uint64_t *caller_pfor_counter;
+} janus_abt_grid_state;
+
+typedef struct janus_abt_grid_ult_arg {
+  janus_abt_thread_ctx tctx;
+  janus_abt_grid_state *state;
+} janus_abt_grid_ult_arg;
+
+static void janus_abt_grid_trampoline(void *raw) {
+  janus_abt_grid_ult_arg *arg = (janus_abt_grid_ult_arg *)raw;
+  janus_abt_grid_state *st = arg->state;
+  uint64_t *prev_parent = t_parent_pfor_counter;
+  t_parent_pfor_counter = st->caller_pfor_counter;
+  st->kernel(&arg->tctx, st->user_ctx);
+  t_parent_pfor_counter = prev_parent;
+  if (__atomic_sub_fetch(&st->remaining, 1ULL, __ATOMIC_ACQ_REL) == 0ULL) {
+    pthread_mutex_lock(&st->done_mu);
+    st->done = 1;
+    pthread_cond_signal(&st->done_cv);
+    pthread_mutex_unlock(&st->done_mu);
+    __atomic_store_n(&st->released, 1, __ATOMIC_RELEASE);
+  }
+}
+
+void janus_abt_launch_grid(
+    const janus_abt_grid_config *cfg,
+    void *ctx,
+    janus_abt_grid_fn kernel) {
+  if (cfg == NULL || kernel == NULL) {
+    return;
+  }
+  uint32_t gx = cfg->gridDim.x;
+  uint32_t gy = cfg->gridDim.y;
+  uint32_t gz = cfg->gridDim.z;
+  uint32_t bx = cfg->blockDim.x;
+  uint32_t by = cfg->blockDim.y;
+  uint32_t bz = cfg->blockDim.z;
+  if (gx == 0u || gy == 0u || gz == 0u || bx == 0u || by == 0u || bz == 0u) {
+    return;
+  }
+
+  __atomic_add_fetch(&g_grid_launch_count, 1ULL, __ATOMIC_RELAXED);
+  __atomic_add_fetch(&t_grid_launch_count, 1ULL, __ATOMIC_RELAXED);
+
+  uint64_t grid_size = (uint64_t)gx * (uint64_t)gy * (uint64_t)gz;
+  uint64_t block_size = (uint64_t)bx * (uint64_t)by * (uint64_t)bz;
+  uint64_t total_threads = grid_size * block_size;
+
+  /* Zero-overhead serial fast path for (1,1,1) x (1,1,1) grids. */
+  if (total_threads == 1ULL) {
+    __attribute__((aligned(64))) uint8_t local_warp_buf[64];
+    __attribute__((aligned(64))) uint8_t local_smem[4096];
+    uint8_t *smem_ptr = NULL;
+    int heap_smem = 0;
+    if (cfg->shared_mem_bytes > 0u) {
+      if (cfg->shared_mem_bytes <= sizeof(local_smem)) {
+        smem_ptr = local_smem;
+      } else {
+        smem_ptr = (uint8_t *)janus_abt_scratch_acquire(cfg->shared_mem_bytes);
+        heap_smem = 1;
+      }
+    }
+    janus_abt_thread_ctx tctx;
+    tctx.blockIdx.x = 0u;
+    tctx.blockIdx.y = 0u;
+    tctx.blockIdx.z = 0u;
+    tctx.blockDim.x = 1u;
+    tctx.blockDim.y = 1u;
+    tctx.blockDim.z = 1u;
+    tctx.threadIdx.x = 0u;
+    tctx.threadIdx.y = 0u;
+    tctx.threadIdx.z = 0u;
+    tctx.gridDim.x = 1u;
+    tctx.gridDim.y = 1u;
+    tctx.gridDim.z = 1u;
+    tctx.warp_size = 1u;
+    tctx.lane_id = 0u;
+    tctx.warp_id = 0u;
+    tctx._pad0 = 0u;
+    tctx.shared_mem = smem_ptr;
+    tctx.warp_buf = (void *)local_warp_buf;
+    tctx.warp_barrier = NULL;
+    tctx.block_barrier = NULL;
+    tctx.grid_barrier = NULL;
+    kernel(&tctx, ctx);
+    if (heap_smem && smem_ptr != NULL) {
+      janus_abt_scratch_release(smem_ptr);
+    }
+    return;
+  }
+
+  if (!__atomic_load_n(&g_abt_initialized, __ATOMIC_ACQUIRE)) {
+    if (janus_abt_init(0) <= 0) {
+      /* Fallback if Argobots could not initialize: cannot emulate >1 thread with barriers. */
+      return;
+    }
+  }
+
+  int n_es = __atomic_load_n(&g_num_xstreams, __ATOMIC_ACQUIRE);
+  int n_workers = __atomic_load_n(&g_num_workers, __ATOMIC_ACQUIRE);
+  int avail_sec = n_es - 1;
+  if (avail_sec < 1) {
+    return;
+  }
+  int active_es = (n_workers > 0 && n_workers < avail_sec) ? n_workers : avail_sec;
+  if (active_es < 1) {
+    active_es = 1;
+  }
+
+  int64_t active_after = __atomic_add_fetch(&g_active_grid_ults, (int64_t)total_threads, __ATOMIC_ACQ_REL);
+  int use_abt_bar = (active_after > (int64_t)active_es || total_threads > (uint64_t)active_es) ? 1 : 0;
+
+  uint64_t warps_per_block = (block_size + (uint64_t)JANUS_ABT_WARP_SIZE - 1ULL) / (uint64_t)JANUS_ABT_WARP_SIZE;
+  uint64_t total_warps = grid_size * warps_per_block;
+
+  size_t smem_stride = (cfg->shared_mem_bytes == 0u) ? 0u : janus_align64(cfg->shared_mem_bytes);
+  size_t total_smem_bytes = (size_t)grid_size * smem_stride;
+  size_t warp_buf_stride = (block_size == 1ULL) ? 64u : (size_t)JANUS_ABT_WARP_BUF_BYTES;
+  size_t total_warp_buf_bytes = (size_t)total_warps * warp_buf_stride;
+  size_t grid_bar_bytes = janus_align64(sizeof(janus_abt_barrier));
+  size_t block_bars_bytes = (block_size > 1ULL) ? janus_align64((size_t)grid_size * sizeof(janus_abt_barrier)) : 0u;
+  size_t warp_bars_bytes = (block_size > 1ULL) ? janus_align64((size_t)total_warps * sizeof(janus_abt_barrier)) : 0u;
+  size_t ult_args_bytes = janus_align64((size_t)total_threads * sizeof(janus_abt_grid_ult_arg));
+
+  size_t arena_bytes =
+      total_smem_bytes +
+      total_warp_buf_bytes +
+      grid_bar_bytes +
+      block_bars_bytes +
+      warp_bars_bytes +
+      ult_args_bytes;
+
+  uint8_t *arena = (uint8_t *)janus_abt_scratch_acquire(arena_bytes);
+  if (arena == NULL) {
+    __atomic_sub_fetch(&g_active_grid_ults, (int64_t)total_threads, __ATOMIC_ACQ_REL);
+    return;
+  }
+
+  size_t off = 0u;
+  uint8_t *smem_base = (total_smem_bytes > 0u) ? (arena + off) : NULL;
+  off += total_smem_bytes;
+  uint8_t *warp_buf_base = arena + off;
+  off += total_warp_buf_bytes;
+  janus_abt_barrier *grid_bar = (janus_abt_barrier *)(arena + off);
+  off += grid_bar_bytes;
+  janus_abt_barrier *block_bars = (block_bars_bytes > 0u) ? (janus_abt_barrier *)(arena + off) : NULL;
+  off += block_bars_bytes;
+  janus_abt_barrier *warp_bars = (warp_bars_bytes > 0u) ? (janus_abt_barrier *)(arena + off) : NULL;
+  off += warp_bars_bytes;
+  janus_abt_grid_ult_arg *ult_args = (janus_abt_grid_ult_arg *)(arena + off);
+
+  janus_abt_barrier_init(grid_bar, (uint32_t)total_threads, use_abt_bar);
+  if (block_bars != NULL) {
+    for (uint64_t b = 0ULL; b < grid_size; ++b) {
+      janus_abt_barrier_init(&block_bars[b], (uint32_t)block_size, use_abt_bar);
+    }
+  }
+  if (warp_bars != NULL) {
+    for (uint64_t b = 0ULL; b < grid_size; ++b) {
+      for (uint64_t w = 0ULL; w < warps_per_block; ++w) {
+        uint64_t w_global = b * warps_per_block + w;
+        uint64_t rem_lanes = block_size - w * (uint64_t)JANUS_ABT_WARP_SIZE;
+        uint32_t lanes = (rem_lanes >= (uint64_t)JANUS_ABT_WARP_SIZE)
+                             ? JANUS_ABT_WARP_SIZE
+                             : (uint32_t)rem_lanes;
+        janus_abt_barrier_init(&warp_bars[w_global], lanes, use_abt_bar);
+      }
+    }
+  }
+
+  janus_abt_grid_state state;
+  state.remaining = total_threads;
+  state.done = 0;
+  state.released = 0;
+  pthread_mutex_init(&state.done_mu, NULL);
+  pthread_cond_init(&state.done_cv, NULL);
+  state.user_ctx = ctx;
+  state.kernel = kernel;
+  state.caller_pfor_counter = &t_pfor_launch_count;
+
+  ABT_thread_attr ult_attr = g_grid_ult_attr;
+
+  uint64_t linear_tid = 0ULL;
+  for (uint32_t bz_i = 0u; bz_i < gz; ++bz_i) {
+    for (uint32_t by_i = 0u; by_i < gy; ++by_i) {
+      for (uint32_t bx_i = 0u; bx_i < gx; ++bx_i) {
+        uint64_t b_linear = ((uint64_t)bz_i * (uint64_t)gy + (uint64_t)by_i) * (uint64_t)gx + (uint64_t)bx_i;
+        uint8_t *blk_smem = (smem_base != NULL) ? (smem_base + (size_t)b_linear * smem_stride) : NULL;
+        void *blk_bar = (block_bars != NULL) ? (void *)&block_bars[b_linear] : NULL;
+        uint32_t t_in_blk = 0u;
+        for (uint32_t tz_i = 0u; tz_i < bz; ++tz_i) {
+          for (uint32_t ty_i = 0u; ty_i < by; ++ty_i) {
+            for (uint32_t tx_i = 0u; tx_i < bx; ++tx_i) {
+              uint32_t w_local = t_in_blk / JANUS_ABT_WARP_SIZE;
+              uint32_t lane = t_in_blk % JANUS_ABT_WARP_SIZE;
+              uint64_t w_global = b_linear * warps_per_block + (uint64_t)w_local;
+              uint64_t rem_lanes = block_size - (uint64_t)w_local * (uint64_t)JANUS_ABT_WARP_SIZE;
+              uint32_t w_lanes = (rem_lanes >= (uint64_t)JANUS_ABT_WARP_SIZE)
+                                     ? JANUS_ABT_WARP_SIZE
+                                     : (uint32_t)rem_lanes;
+
+              janus_abt_grid_ult_arg *uarg = &ult_args[linear_tid];
+              uarg->tctx.blockIdx.x = bx_i;
+              uarg->tctx.blockIdx.y = by_i;
+              uarg->tctx.blockIdx.z = bz_i;
+              uarg->tctx.blockDim.x = bx;
+              uarg->tctx.blockDim.y = by;
+              uarg->tctx.blockDim.z = bz;
+              uarg->tctx.threadIdx.x = tx_i;
+              uarg->tctx.threadIdx.y = ty_i;
+              uarg->tctx.threadIdx.z = tz_i;
+              uarg->tctx.gridDim.x = gx;
+              uarg->tctx.gridDim.y = gy;
+              uarg->tctx.gridDim.z = gz;
+              uarg->tctx.warp_size = w_lanes;
+              uarg->tctx.lane_id = lane;
+              uarg->tctx.warp_id = w_local;
+              uarg->tctx._pad0 = 0u;
+              uarg->tctx.shared_mem = blk_smem;
+              uarg->tctx.warp_buf = (void *)(warp_buf_base + (size_t)w_global * warp_buf_stride);
+              uarg->tctx.warp_barrier = (warp_bars != NULL && w_lanes > 1u) ? (void *)&warp_bars[w_global] : NULL;
+              uarg->tctx.block_barrier = blk_bar;
+              uarg->tctx.grid_barrier = (void *)grid_bar;
+              uarg->state = &state;
+
+              int pool_idx = 1 + (int)(linear_tid % (uint64_t)active_es);
+              int rc = ABT_thread_create(
+                  g_pools[pool_idx],
+                  janus_abt_grid_trampoline,
+                  uarg,
+                  ult_attr,
+                  NULL);
+              if (rc != ABT_SUCCESS) {
+                janus_abt_grid_trampoline(uarg);
+              }
+              ++t_in_blk;
+              ++linear_tid;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /* Wait for all grid ULTs to finish without deadlocking nested ES callers. */
+  int self_rank = 0;
+  int caller_in_sec_es =
+      (ABT_self_get_xstream_rank(&self_rank) == ABT_SUCCESS && self_rank > 0);
+  if (caller_in_sec_es) {
+    while (!__atomic_load_n(&state.released, __ATOMIC_ACQUIRE)) {
+      ABT_thread_yield();
+    }
+  } else {
+    int spins = 0;
+    while (!__atomic_load_n(&state.released, __ATOMIC_ACQUIRE) && spins < 4096) {
+      JANUS_CPU_PAUSE();
+      ++spins;
+    }
+    if (!__atomic_load_n(&state.released, __ATOMIC_ACQUIRE)) {
+      pthread_mutex_lock(&state.done_mu);
+      while (!state.done) {
+        pthread_cond_wait(&state.done_cv, &state.done_mu);
+      }
+      pthread_mutex_unlock(&state.done_mu);
+      while (!__atomic_load_n(&state.released, __ATOMIC_ACQUIRE)) {
+        JANUS_CPU_PAUSE();
+      }
+    }
+  }
+
+  pthread_cond_destroy(&state.done_cv);
+  pthread_mutex_destroy(&state.done_mu);
+
+  if (warp_bars != NULL) {
+    for (uint64_t w = 0ULL; w < total_warps; ++w) {
+      janus_abt_barrier_destroy(&warp_bars[w]);
+    }
+  }
+  if (block_bars != NULL) {
+    for (uint64_t b = 0ULL; b < grid_size; ++b) {
+      janus_abt_barrier_destroy(&block_bars[b]);
+    }
+  }
+  janus_abt_barrier_destroy(grid_bar);
+
+  __atomic_sub_fetch(&g_active_grid_ults, (int64_t)total_threads, __ATOMIC_ACQ_REL);
+  janus_abt_scratch_release(arena);
+}
+
+uint64_t janus_abt_get_grid_launch_count(void) {
+  return __atomic_load_n(&g_grid_launch_count, __ATOMIC_ACQUIRE);
+}
+
+void janus_abt_reset_grid_launch_count(void) {
+  __atomic_store_n(&g_grid_launch_count, 0ULL, __ATOMIC_RELEASE);
+}
+
+uint64_t janus_abt_get_pfor_launch_count(void) {
+  return __atomic_load_n(&g_pfor_launch_count, __ATOMIC_ACQUIRE);
+}
+
+void janus_abt_reset_pfor_launch_count(void) {
+  __atomic_store_n(&g_pfor_launch_count, 0ULL, __ATOMIC_RELEASE);
+}
+
+uint64_t janus_abt_get_thread_grid_launch_count(void) {
+  return __atomic_load_n(&t_grid_launch_count, __ATOMIC_ACQUIRE);
+}
+
+uint64_t janus_abt_get_thread_pfor_launch_count(void) {
+  return __atomic_load_n(&t_pfor_launch_count, __ATOMIC_ACQUIRE);
 }
 
 int janus_abt_query_libdir(char *buf, int cap) {

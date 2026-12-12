@@ -26,10 +26,7 @@ where
 import Data.Int (Int64)
 import qualified Data.Vector.Storable as VS
 import qualified Data.Vector.Storable.Mutable as VSM
-import Foreign.Ptr (Ptr)
-import Janus.Backend.C (withJanusCCachedByKey)
 import Janus.Backend.C.Build (CBuildConfig)
-import Janus.Backend.C.LinuxX86_64 (LinuxX86_64, LinuxX86_64CCSE, LinuxX86_64CMCSE)
 import Janus.Examples.Common.CLI (CommonOpts (..), ExampleBackend (..), mkCUDACompileConfig, mkCompileConfig, mkNativeCUDACompileConfig)
 import Janus.Tensor
 
@@ -75,16 +72,16 @@ runIterateWithCtx opts bCfg dEnv nSteps stepFn ctxVec initVec
             VSM.unsafeWith mDiags $ \pDiags ->
               case optBackend opts of
                 BackendC ->
-                  let semKey = iterateStepCacheKeySIMD @ctx @st @diag @Double stepCfg dEnv stepFn
-                      cLoop ::
-                        LinuxX86_64CCSE Int64 ->
-                        LinuxX86_64CCSE (Ptr Double) ->
-                        LinuxX86_64CCSE (Ptr Double) ->
-                        LinuxX86_64CCSE (Ptr Double) ->
-                        LinuxX86_64CCSE (Ptr Double) ->
-                        LinuxX86_64CMCSE ()
-                      cLoop = iterateStepPtrsSIMD @ctx @st @diag @Double stepCfg dEnv stepFn
-                   in withJanusCCachedByKey @LinuxX86_64 semKey bCfg cLoop (\fn -> fn nStepsI pCtx pInit pFinal pDiags)
+                  iterateStepC @ctx @st @diag @Double
+                    bCfg
+                    stepCfg
+                    dEnv
+                    stepFn
+                    nStepsI
+                    pCtx
+                    pInit
+                    pFinal
+                    pDiags
                 BackendIO ->
                   iterateStepIO @ctx @st @diag @Double
                     stepCfg

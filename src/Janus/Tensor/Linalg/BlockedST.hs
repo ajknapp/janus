@@ -97,7 +97,9 @@ import Janus.Tensor.Index (IxFin, IxProd, IxSet (..), sixStaticSize)
 import Janus.Tensor.Lower.CPU.BLIS (TriDiag (..), TriSide (..), TriTrans (..), TriUplo (..))
 import Janus.Tensor.ST
   ( MTab,
+    STCanAccessMTab,
     TensorST,
+    TensorSTM,
     contractUpdateST,
     forST_,
     freezeMTab,
@@ -132,12 +134,12 @@ type BlockedLinalgScalar a =
     TensorSemiring StandardSR a
   )
 
-letValST :: (TensorScalar a) => Expr a -> TensorST s (Expr a)
+letValST :: (TensorScalar a) => Expr a -> TensorSTM scope s (Expr a)
 letValST e = do
   r <- newTRef e
   pure (peekTRef r)
 
-forRangeST :: Expr Int64 -> Expr Int64 -> (Expr Int64 -> TensorST s ()) -> TensorST s ()
+forRangeST :: Expr Int64 -> Expr Int64 -> (Expr Int64 -> TensorSTM scope s ()) -> TensorSTM scope s ()
 forRangeST lo hi body = do
   iRef <- newTRef lo
   whileST (peekTRef iRef .< hi) $ do
@@ -260,7 +262,13 @@ matIx r c = IxPair (IxOrd r) (IxOrd c)
 readMat2 :: (IxSet r, IxSet c, TensorScalar a) => MTab s (IxProd r c) a -> Expr Int64 -> Expr Int64 -> Expr a
 readMat2 m r c = liveMTab m ! matIx r c
 
-writeMat2 :: (IxSet r, IxSet c, TensorScalar a) => MTab s (IxProd r c) a -> Expr Int64 -> Expr Int64 -> Expr a -> TensorST s ()
+writeMat2 ::
+  (STCanAccessMTab scope s sTab, IxSet r, IxSet c, TensorScalar a) =>
+  MTab sTab (IxProd r c) a ->
+  Expr Int64 ->
+  Expr Int64 ->
+  Expr a ->
+  TensorSTM scope s ()
 writeMat2 m r c = writeMTab m (matIx r c)
 
 readMatOp ::

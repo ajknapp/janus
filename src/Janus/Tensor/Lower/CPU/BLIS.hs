@@ -35,24 +35,39 @@ module Janus.Tensor.Lower.CPU.BLIS
     BLISInput (..),
     BLISOutput (..),
 
+    -- * Cooperative Grid vs. Fork-Join BLIS Dispatch
+    BLISDispatch (..),
+    BLISDispatchSIMD (..),
+    forkJoinBLISDispatch,
+    forkJoinBLISDispatchSIMD,
+    gridDispatchRange,
+    gridBLISDispatch,
+    gridBLISDispatchSIMD,
+
     -- * BLIS 5-Loop Contraction Microkernels (Real & Complex + Level-1/2)
     lowerBLISContractSIMD,
     lowerBLISContractSIMDWithLayouts,
     lowerBLISContractSIMDWithIO,
+    lowerBLISContractSIMDWithIODispatch,
     lowerBLISContractGeneric,
     lowerBLISContractGenericWithLayouts,
     lowerBLISContractGenericWithIO,
+    lowerBLISContractGenericWithIODispatch,
     lowerBLISTraceSIMD,
     lowerBLISTraceSIMDWithIO,
+    lowerBLISTraceSIMDWithIODispatch,
 
     -- * In-Place Strided Level-3 BLIS Primitives (Real & Complex)
     blisGemmUpdateSIMD,
     blisGemmUpdateSIMDWithBounds,
+    blisGemmUpdateSIMDWithBoundsDispatch,
     blisGemmUpdateGeneric,
     blisSyrkUpdateSIMD,
     blisSyrkUpdateSIMDWithBounds,
+    blisSyrkUpdateSIMDWithBoundsDispatch,
     blisSyrkUpdateGeneric,
     blisSyr2kUpdateSIMD,
+    blisSyr2kUpdateSIMDDispatch,
     blisSyr2kUpdateGeneric,
 
     -- * Layout-Aware Element Read / Write Helpers
@@ -63,9 +78,11 @@ module Janus.Tensor.Lower.CPU.BLIS
     lowerTiledTransposeCPU,
     lowerTiledTransposeCPUWithIO,
     lowerTiledTransposeBatchedCPUWithIO,
+    lowerTiledTransposeBatchedCPUWithIODispatch,
 
     -- * Work-Efficient O(N) Parallel Associative Scan
     lowerTwoPassAssocScanCPU,
+    lowerTwoPassAssocScanCPUDispatch,
 
     -- * Helper Stride Computation
     computeAxisStrides,
@@ -84,6 +101,7 @@ import Data.Word (Word8)
 import Foreign.Ptr (Ptr)
 import Foreign.Storable (Storable (sizeOf))
 import GHC.TypeNats (KnownNat, Nat, natVal)
+import Janus.Backend.C.CUDA.Types (CmdSync (..))
 import Janus.Command.Cond (CmdCond (..), whenM_)
 import Janus.Command.Memory
   ( CmdDynamicAligned (..),
@@ -282,6 +300,173 @@ withPanelBuffer ::
   (e (Ptr a) -> m r) ->
   m r
 withPanelBuffer = withPanelBufferWithLimit 4096
+
+--------------------------------------------------------------------------------
+-- 1B. Cooperative Grid vs. Fork-Join BLIS Dispatch
+--------------------------------------------------------------------------------
+
+-- | Parallel dispatch strategy for portable 'CmdParWorker' BLIS kernels,
+-- tiled transposes, and 2-pass scans.
+data BLISDispatch m e = BLISDispatch
+  { bdRunRange ::
+      forall ts.
+      String ->
+      e Int64 ->
+      e Int64 ->
+      e Int64 ->
+      LocalArgs e ts ->
+      ( forall m0 e0.
+        (CmdParWorker m0 e0) =>
+        e0 Int32 ->
+        e0 Int64 ->
+        e0 Int64 ->
+        LocalArgs e0 ts ->
+        m0 ()
+      ) ->
+      m (),
+    bdLeadOnly :: m () -> m (),
+    bdAcquireSharedPanel ::
+      forall a.
+      (Storable a, TensorScalar a) =>
+      Int -> -- stack limit (used in fork-join mode)
+      Int -> -- element count
+      (e (Ptr a) -> m ()) ->
+      m (),
+    bdMaxWorkers :: !Int,
+    bdIsCoopGrid :: !Bool
+  }
+
+-- | SIMD-capable parallel dispatch strategy for AVX-512\/AVX2\/SSE2 BLIS
+-- kernels.
+data BLISDispatchSIMD m e = BLISDispatchSIMD
+  { bdsBase :: !(BLISDispatch m e),
+    bdsRunRangeSIMD ::
+      forall ts.
+      String ->
+      e Int64 ->
+      e Int64 ->
+      e Int64 ->
+      LocalArgs e ts ->
+      ( forall m0 e0.
+        (CmdParSIMDWorker m0 e0) =>
+        e0 Int32 ->
+        e0 Int64 ->
+        e0 Int64 ->
+        LocalArgs e0 ts ->
+        m0 ()
+      ) ->
+      m ()
+  }
+
+forkJoinBLISDispatch ::
+  forall m e.
+  (CmdParWorker m e) =>
+  Int ->
+  BLISDispatch m e
+forkJoinBLISDispatch maxW =
+  BLISDispatch
+    { bdRunRange = parallelForRangeM,
+      bdLeadOnly = id,
+      bdAcquireSharedPanel = \lim nElems k -> withPanelBufferWithLimit lim nElems k,
+      bdMaxWorkers = max 1 maxW,
+      bdIsCoopGrid = False
+    }
+
+forkJoinBLISDispatchSIMD ::
+  forall m e.
+  (CmdParSIMDWorker m e) =>
+  Int ->
+  BLISDispatchSIMD m e
+forkJoinBLISDispatchSIMD maxW =
+  BLISDispatchSIMD
+    { bdsBase = forkJoinBLISDispatch maxW,
+      bdsRunRangeSIMD = parallelForRangeSIMDM
+    }
+
+-- | Partition @[lo, hi)@ into contiguous balanced slices across
+-- @(globalTid, nThreads)@ honoring @minGrain@, execute @body@ in place with
+-- ZERO nested launches, and synchronize via 'syncGrid'.
+{-# INLINABLE gridDispatchRange #-}
+gridDispatchRange ::
+  forall m e.
+  (CmdJanus m e, CmdSync m) =>
+  e Int64 -> -- globalTid
+  e Int64 -> -- nThreads
+  e Int64 -> -- lo
+  e Int64 -> -- hi
+  e Int64 -> -- minGrain
+  (e Int32 -> e Int64 -> e Int64 -> m ()) ->
+  m ()
+gridDispatchRange gTid nThr lo hi minGrain body =
+  withJanusType @Int64 @e $
+    withJanusType @Int32 @e $ do
+      let total = hi - lo
+      whenM_ (total `gt` 0) $ do
+        let grain = ifThenElse (minGrain `gt` 0) minGrain 1
+            maxChunks = (total + grain - 1) `quotient` grain
+            nChunks = ifThenElse (maxChunks `lt` nThr) maxChunks nThr
+        whenM_ (gTid `lt` nChunks) $ do
+          let baseSz = total `quotient` nChunks
+              remSz = total `remainder` nChunks
+              hasExtra = gTid `lt` remSz
+              extraBefore = ifThenElse hasExtra gTid remSz
+              chunkLo = lo + gTid * baseSz + extraBefore
+              chunkSz = baseSz + ifThenElse hasExtra 1 0
+              chunkHi = chunkLo + chunkSz
+          body (toIntegral gTid) chunkLo chunkHi
+      syncGrid
+
+-- | Zero-launch cooperative grid 'BLISDispatch' running inside a single
+-- Argobots grid kernel.
+gridBLISDispatch ::
+  forall m e.
+  (CmdParWorker m e, CmdSync m) =>
+  Int -> -- max workers (for per-ULT packA slot sizing)
+  e Int64 -> -- globalTid
+  e Int64 -> -- nThreads
+  e (Ptr (Ptr Word8)) -> -- shared pointer broadcast slot in grid scratch tail
+  BLISDispatch m e
+gridBLISDispatch maxW gTid nThr ptrSlot =
+  BLISDispatch
+    { bdRunRange = \_ lo hi grain args body ->
+        gridDispatchRange gTid nThr lo hi grain (\wid cLo cHi -> body wid cLo cHi args),
+      bdLeadOnly = \act -> do
+        whenM_ (gTid `eq` 0) act
+        syncGrid,
+      bdAcquireSharedPanel = \_ nElems (k :: e (Ptr a) -> m ()) ->
+        withJanusType @a @e $
+          withJanusType @(Ptr Word8) @e $ do
+            let nBytes = max 64 (nElems * sizeOf (undefined :: a))
+            whenM_ (gTid `eq` 0) $ do
+              p <- scratchAcquire (fromIntegral nBytes)
+              poke ptrSlot (fromVoidPtr p)
+            syncGrid
+            pRaw <- peek ptrSlot
+            syncGrid
+            k (fromVoidPtr (toVoidPtr pRaw))
+            syncGrid
+            whenM_ (gTid `eq` 0) $
+              scratchRelease (toVoidPtr pRaw),
+      bdMaxWorkers = max 1 maxW,
+      bdIsCoopGrid = True
+    }
+
+-- | Zero-launch cooperative grid 'BLISDispatchSIMD' preserving full
+-- AVX-512\/AVX2\/SSE2 BLIS microkernels inside a single Argobots grid kernel.
+gridBLISDispatchSIMD ::
+  forall m e.
+  (CmdParSIMDWorker m e, CmdSync m) =>
+  Int ->
+  e Int64 ->
+  e Int64 ->
+  e (Ptr (Ptr Word8)) ->
+  BLISDispatchSIMD m e
+gridBLISDispatchSIMD maxW gTid nThr ptrSlot =
+  BLISDispatchSIMD
+    { bdsBase = gridBLISDispatch maxW gTid nThr ptrSlot,
+      bdsRunRangeSIMD = \_ lo hi grain args body ->
+        gridDispatchRange gTid nThr lo hi grain (\wid cLo cHi -> body wid cLo cHi args)
+    }
 
 -- | Decompose a flattened composite coordinate into source linear offset
 -- given axis dimensions and strides. When there is a single axis (the 99%
@@ -878,7 +1063,35 @@ lowerBLISContractSIMDWithIO ::
   e (Ptr a) -> -- rhsPtr (unused when BLISInputVirtual)
   e (Ptr a) -> -- outPtr (unused when BLISOutputEpilogue)
   m ()
-lowerBLISContractSIMDWithIO usePar parThresh numCores0 simdBytes0 l2Bytes0 l3Bytes0 mSched pSR verts meta envArgs inA inB outC lhsPtr rhsPtr outPtr =
+lowerBLISContractSIMDWithIO usePar parThresh numCores0 =
+  lowerBLISContractSIMDWithIODispatch (forkJoinBLISDispatchSIMD (max 1 numCores0)) usePar parThresh numCores0
+
+-- | Dispatch-parameterized variant of 'lowerBLISContractSIMDWithIO' supporting
+-- both fork-join ('forkJoinBLISDispatchSIMD') and zero-launch cooperative
+-- Argobots grid ('gridBLISDispatchSIMD') execution.
+lowerBLISContractSIMDWithIODispatch ::
+  forall sr a envTs m e.
+  (CmdParSIMDWorker m e, TensorSemiring sr a) =>
+  BLISDispatchSIMD m e ->
+  Bool -> -- useParallel
+  Int -> -- parallelThreshold
+  Int -> -- physical core count
+  Int -> -- hardware SIMD width in bytes (e.g. 64=AVX-512, 32=AVX2, 16=SSE2)
+  Int -> -- private L2 cache size in bytes
+  Int -> -- shared L3 cache size in bytes
+  Maybe CPUMicroSchedule ->
+  Proxy sr ->
+  IM.IntMap Int ->
+  BinaryStepMeta ->
+  LocalArgs e envTs -> -- shared worker environment pointers
+  BLISInput envTs a -> -- LHS source (ptr or virtual prologue)
+  BLISInput envTs a -> -- RHS source (ptr or virtual prologue)
+  BLISOutput envTs a -> -- Output sink (ptr or fused epilogue)
+  e (Ptr a) -> -- lhsPtr (unused when BLISInputVirtual)
+  e (Ptr a) -> -- rhsPtr (unused when BLISInputVirtual)
+  e (Ptr a) -> -- outPtr (unused when BLISOutputEpilogue)
+  m ()
+lowerBLISContractSIMDWithIODispatch disp usePar parThresh numCores0 simdBytes0 l2Bytes0 l3Bytes0 mSched pSR verts meta envArgs inA inB outC lhsPtr rhsPtr outPtr =
   let bDim = product [IM.findWithDefault 1 v verts | v <- bsBatch meta]
       mDim = product [IM.findWithDefault 1 v verts | v <- bsM meta]
       nDim = product [IM.findWithDefault 1 v verts | v <- bsN meta]
@@ -907,7 +1120,7 @@ lowerBLISContractSIMDWithIO usePar parThresh numCores0 simdBytes0 l2Bytes0 l3Byt
       noCustomLayC = case outC of BLISOutputPtr (Just _) -> False; _ -> True
       canBlisL12 = kDim >= 4 && noCustomLayA && noCustomLayB && noCustomLayC
       fallbackGeneric =
-        lowerBLISContractGenericWithIO usePar parThresh mSched pSR verts meta envArgs inA inB outC lhsPtr rhsPtr outPtr
+        lowerBLISContractGenericWithIODispatch (bdsBase disp) usePar parThresh mSched pSR verts meta envArgs inA inB outC lhsPtr rhsPtr outPtr
       dispatchRealSimd ::
         forall sr'.
         (TensorSemiring sr' a) =>
@@ -936,148 +1149,148 @@ lowerBLISContractSIMDWithIO usePar parThresh numCores0 simdBytes0 l2Bytes0 l3Byt
           | vwFor 4 <= 1 -> fallbackGeneric
           | canBlisGemm ->
               dispatchRealSimd BLISSRStd 4 $ \sh ->
-                runBLISSIMD BLISSRStd sh usePar parThresh numCores l2Bytes l3Bytes mSched verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
+                runBLISSIMD disp BLISSRStd sh usePar parThresh numCores l2Bytes l3Bytes mSched verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
           | canBlisL12 && bDim == 1 && mDim == 1 && nDim == 1 && length (bsK meta) == 1 ->
               let vw = vwFor 4
                in if vw >= 16
-                    then runBLISDotReal BLISFloat16 usePar parThresh numCores verts meta envArgs inA inB outC kDim lhsPtr rhsPtr outPtr
+                    then runBLISDotReal disp BLISFloat16 usePar parThresh numCores verts meta envArgs inA inB outC kDim lhsPtr rhsPtr outPtr
                     else
                       if vw >= 8
-                        then runBLISDotReal BLISFloat8 usePar parThresh numCores verts meta envArgs inA inB outC kDim lhsPtr rhsPtr outPtr
-                        else runBLISDotReal BLISFloat4 usePar parThresh numCores verts meta envArgs inA inB outC kDim lhsPtr rhsPtr outPtr
+                        then runBLISDotReal disp BLISFloat8 usePar parThresh numCores verts meta envArgs inA inB outC kDim lhsPtr rhsPtr outPtr
+                        else runBLISDotReal disp BLISFloat4 usePar parThresh numCores verts meta envArgs inA inB outC kDim lhsPtr rhsPtr outPtr
           | canBlisL12 && bDim == 1 && nDim == 1 && mDim >= 1 && length (bsM meta) <= 1 && length (bsK meta) == 1 ->
               let vw = vwFor 4
                in if vw >= 16
-                    then runBLISGemvReal BLISFloat16 usePar parThresh numCores verts meta envArgs inA inB outC mDim kDim lhsPtr rhsPtr outPtr
+                    then runBLISGemvReal disp BLISFloat16 usePar parThresh numCores verts meta envArgs inA inB outC mDim kDim lhsPtr rhsPtr outPtr
                     else
                       if vw >= 8
-                        then runBLISGemvReal BLISFloat8 usePar parThresh numCores verts meta envArgs inA inB outC mDim kDim lhsPtr rhsPtr outPtr
-                        else runBLISGemvReal BLISFloat4 usePar parThresh numCores verts meta envArgs inA inB outC mDim kDim lhsPtr rhsPtr outPtr
+                        then runBLISGemvReal disp BLISFloat8 usePar parThresh numCores verts meta envArgs inA inB outC mDim kDim lhsPtr rhsPtr outPtr
+                        else runBLISGemvReal disp BLISFloat4 usePar parThresh numCores verts meta envArgs inA inB outC mDim kDim lhsPtr rhsPtr outPtr
           | canBlisL12 && bDim == 1 && mDim == 1 && nDim >= 4 && length (bsN meta) == 1 && length (bsK meta) == 1 ->
               let vw = vwFor 4
                in if vw >= 16
-                    then runBLISGevmReal BLISFloat16 usePar parThresh numCores verts meta envArgs inA inB outC nDim kDim lhsPtr rhsPtr outPtr
+                    then runBLISGevmReal disp BLISFloat16 usePar parThresh numCores verts meta envArgs inA inB outC nDim kDim lhsPtr rhsPtr outPtr
                     else
                       if vw >= 8
-                        then runBLISGevmReal BLISFloat8 usePar parThresh numCores verts meta envArgs inA inB outC nDim kDim lhsPtr rhsPtr outPtr
-                        else runBLISGevmReal BLISFloat4 usePar parThresh numCores verts meta envArgs inA inB outC nDim kDim lhsPtr rhsPtr outPtr
+                        then runBLISGevmReal disp BLISFloat8 usePar parThresh numCores verts meta envArgs inA inB outC nDim kDim lhsPtr rhsPtr outPtr
+                        else runBLISGevmReal disp BLISFloat4 usePar parThresh numCores verts meta envArgs inA inB outC nDim kDim lhsPtr rhsPtr outPtr
         (Just Refl, _, _, _, Just Refl, _, _)
           | vwFor 8 <= 1 -> fallbackGeneric
           | canBlisGemm ->
               dispatchRealSimd BLISSRStd 8 $ \sh ->
-                runBLISSIMD BLISSRStd sh usePar parThresh numCores l2Bytes l3Bytes mSched verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
+                runBLISSIMD disp BLISSRStd sh usePar parThresh numCores l2Bytes l3Bytes mSched verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
           | canBlisL12 && bDim == 1 && mDim == 1 && nDim == 1 && length (bsK meta) == 1 ->
               let vw = vwFor 8
                in if vw >= 8
-                    then runBLISDotReal BLISDouble8 usePar parThresh numCores verts meta envArgs inA inB outC kDim lhsPtr rhsPtr outPtr
+                    then runBLISDotReal disp BLISDouble8 usePar parThresh numCores verts meta envArgs inA inB outC kDim lhsPtr rhsPtr outPtr
                     else
                       if vw >= 4
-                        then runBLISDotReal BLISDouble4 usePar parThresh numCores verts meta envArgs inA inB outC kDim lhsPtr rhsPtr outPtr
-                        else runBLISDotReal BLISDouble2 usePar parThresh numCores verts meta envArgs inA inB outC kDim lhsPtr rhsPtr outPtr
+                        then runBLISDotReal disp BLISDouble4 usePar parThresh numCores verts meta envArgs inA inB outC kDim lhsPtr rhsPtr outPtr
+                        else runBLISDotReal disp BLISDouble2 usePar parThresh numCores verts meta envArgs inA inB outC kDim lhsPtr rhsPtr outPtr
           | canBlisL12 && bDim == 1 && nDim == 1 && mDim >= 1 && length (bsM meta) <= 1 && length (bsK meta) == 1 ->
               let vw = vwFor 8
                in if vw >= 8
-                    then runBLISGemvReal BLISDouble8 usePar parThresh numCores verts meta envArgs inA inB outC mDim kDim lhsPtr rhsPtr outPtr
+                    then runBLISGemvReal disp BLISDouble8 usePar parThresh numCores verts meta envArgs inA inB outC mDim kDim lhsPtr rhsPtr outPtr
                     else
                       if vw >= 4
-                        then runBLISGemvReal BLISDouble4 usePar parThresh numCores verts meta envArgs inA inB outC mDim kDim lhsPtr rhsPtr outPtr
-                        else runBLISGemvReal BLISDouble2 usePar parThresh numCores verts meta envArgs inA inB outC mDim kDim lhsPtr rhsPtr outPtr
+                        then runBLISGemvReal disp BLISDouble4 usePar parThresh numCores verts meta envArgs inA inB outC mDim kDim lhsPtr rhsPtr outPtr
+                        else runBLISGemvReal disp BLISDouble2 usePar parThresh numCores verts meta envArgs inA inB outC mDim kDim lhsPtr rhsPtr outPtr
           | canBlisL12 && bDim == 1 && mDim == 1 && nDim >= 4 && length (bsN meta) == 1 && length (bsK meta) == 1 ->
               let vw = vwFor 8
                in if vw >= 8
-                    then runBLISGevmReal BLISDouble8 usePar parThresh numCores verts meta envArgs inA inB outC nDim kDim lhsPtr rhsPtr outPtr
+                    then runBLISGevmReal disp BLISDouble8 usePar parThresh numCores verts meta envArgs inA inB outC nDim kDim lhsPtr rhsPtr outPtr
                     else
                       if vw >= 4
-                        then runBLISGevmReal BLISDouble4 usePar parThresh numCores verts meta envArgs inA inB outC nDim kDim lhsPtr rhsPtr outPtr
-                        else runBLISGevmReal BLISDouble2 usePar parThresh numCores verts meta envArgs inA inB outC nDim kDim lhsPtr rhsPtr outPtr
+                        then runBLISGevmReal disp BLISDouble4 usePar parThresh numCores verts meta envArgs inA inB outC nDim kDim lhsPtr rhsPtr outPtr
+                        else runBLISGevmReal disp BLISDouble2 usePar parThresh numCores verts meta envArgs inA inB outC nDim kDim lhsPtr rhsPtr outPtr
         -- TropicalMaxSR SIMD BLIS GEMM (Float & Double)
         (_, Just Refl, _, Just Refl, _, _, _)
           | vwFor 4 > 1 && canBlisGemm ->
               dispatchRealSimd BLISSRTropMax 4 $ \sh ->
-                runBLISSIMD BLISSRTropMax sh usePar parThresh numCores l2Bytes l3Bytes mSched verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
+                runBLISSIMD disp BLISSRTropMax sh usePar parThresh numCores l2Bytes l3Bytes mSched verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
         (_, Just Refl, _, _, Just Refl, _, _)
           | vwFor 8 > 1 && canBlisGemm ->
               dispatchRealSimd BLISSRTropMax 8 $ \sh ->
-                runBLISSIMD BLISSRTropMax sh usePar parThresh numCores l2Bytes l3Bytes mSched verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
+                runBLISSIMD disp BLISSRTropMax sh usePar parThresh numCores l2Bytes l3Bytes mSched verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
         -- TropicalMinSR SIMD BLIS GEMM (Float & Double)
         (_, _, Just Refl, Just Refl, _, _, _)
           | vwFor 4 > 1 && canBlisGemm ->
               dispatchRealSimd BLISSRTropMin 4 $ \sh ->
-                runBLISSIMD BLISSRTropMin sh usePar parThresh numCores l2Bytes l3Bytes mSched verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
+                runBLISSIMD disp BLISSRTropMin sh usePar parThresh numCores l2Bytes l3Bytes mSched verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
         (_, _, Just Refl, _, Just Refl, _, _)
           | vwFor 8 > 1 && canBlisGemm ->
               dispatchRealSimd BLISSRTropMin 8 $ \sh ->
-                runBLISSIMD BLISSRTropMin sh usePar parThresh numCores l2Bytes l3Bytes mSched verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
+                runBLISSIMD disp BLISSRTropMin sh usePar parThresh numCores l2Bytes l3Bytes mSched verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
         -- Complex Float (GEMM + SIMD DOT/GEMV/GEVM)
         (Just Refl, _, _, _, _, Just Refl, _)
           | vwFor 4 <= 1 -> fallbackGeneric
           | canBlisComplexGemm ->
               let vw = vwFor 4
                in if vw >= 16
-                    then runBLISComplexContract BLISFloat16 usePar parThresh numCores l2Bytes l3Bytes mSched verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
+                    then runBLISComplexContract disp BLISFloat16 usePar parThresh numCores l2Bytes l3Bytes mSched verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
                     else
                       if vw >= 8
-                        then runBLISComplexContract BLISFloat8 usePar parThresh numCores l2Bytes l3Bytes mSched verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
-                        else runBLISComplexContract BLISFloat4 usePar parThresh numCores l2Bytes l3Bytes mSched verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
+                        then runBLISComplexContract disp BLISFloat8 usePar parThresh numCores l2Bytes l3Bytes mSched verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
+                        else runBLISComplexContract disp BLISFloat4 usePar parThresh numCores l2Bytes l3Bytes mSched verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
           | canBlisL12 && bDim == 1 && mDim == 1 && nDim == 1 && length (bsK meta) == 1 ->
               let vw = vwFor 4
                in if vw >= 16
-                    then runBLISDotComplex BLISFloat16 usePar parThresh numCores verts meta envArgs inA inB outC kDim lhsPtr rhsPtr outPtr
+                    then runBLISDotComplex disp BLISFloat16 usePar parThresh numCores verts meta envArgs inA inB outC kDim lhsPtr rhsPtr outPtr
                     else
                       if vw >= 8
-                        then runBLISDotComplex BLISFloat8 usePar parThresh numCores verts meta envArgs inA inB outC kDim lhsPtr rhsPtr outPtr
-                        else runBLISDotComplex BLISFloat4 usePar parThresh numCores verts meta envArgs inA inB outC kDim lhsPtr rhsPtr outPtr
+                        then runBLISDotComplex disp BLISFloat8 usePar parThresh numCores verts meta envArgs inA inB outC kDim lhsPtr rhsPtr outPtr
+                        else runBLISDotComplex disp BLISFloat4 usePar parThresh numCores verts meta envArgs inA inB outC kDim lhsPtr rhsPtr outPtr
           | canBlisL12 && bDim == 1 && nDim == 1 && mDim >= 1 && length (bsM meta) <= 1 && length (bsK meta) == 1 ->
               let vw = vwFor 4
                in if vw >= 16
-                    then runBLISGemvComplex BLISFloat16 usePar parThresh numCores verts meta envArgs inA inB outC mDim kDim lhsPtr rhsPtr outPtr
+                    then runBLISGemvComplex disp BLISFloat16 usePar parThresh numCores verts meta envArgs inA inB outC mDim kDim lhsPtr rhsPtr outPtr
                     else
                       if vw >= 8
-                        then runBLISGemvComplex BLISFloat8 usePar parThresh numCores verts meta envArgs inA inB outC mDim kDim lhsPtr rhsPtr outPtr
-                        else runBLISGemvComplex BLISFloat4 usePar parThresh numCores verts meta envArgs inA inB outC mDim kDim lhsPtr rhsPtr outPtr
+                        then runBLISGemvComplex disp BLISFloat8 usePar parThresh numCores verts meta envArgs inA inB outC mDim kDim lhsPtr rhsPtr outPtr
+                        else runBLISGemvComplex disp BLISFloat4 usePar parThresh numCores verts meta envArgs inA inB outC mDim kDim lhsPtr rhsPtr outPtr
           | canBlisL12 && bDim == 1 && mDim == 1 && nDim >= 4 && length (bsN meta) == 1 && length (bsK meta) == 1 ->
               let vw = vwFor 4
                in if vw >= 16
-                    then runBLISGevmComplex BLISFloat16 usePar parThresh numCores verts meta envArgs inA inB outC nDim kDim lhsPtr rhsPtr outPtr
+                    then runBLISGevmComplex disp BLISFloat16 usePar parThresh numCores verts meta envArgs inA inB outC nDim kDim lhsPtr rhsPtr outPtr
                     else
                       if vw >= 8
-                        then runBLISGevmComplex BLISFloat8 usePar parThresh numCores verts meta envArgs inA inB outC nDim kDim lhsPtr rhsPtr outPtr
-                        else runBLISGevmComplex BLISFloat4 usePar parThresh numCores verts meta envArgs inA inB outC nDim kDim lhsPtr rhsPtr outPtr
+                        then runBLISGevmComplex disp BLISFloat8 usePar parThresh numCores verts meta envArgs inA inB outC nDim kDim lhsPtr rhsPtr outPtr
+                        else runBLISGevmComplex disp BLISFloat4 usePar parThresh numCores verts meta envArgs inA inB outC nDim kDim lhsPtr rhsPtr outPtr
         -- Complex Double (GEMM + SIMD DOT/GEMV/GEVM)
         (Just Refl, _, _, _, _, _, Just Refl)
           | vwFor 8 <= 1 -> fallbackGeneric
           | canBlisComplexGemm ->
               let vw = vwFor 8
                in if vw >= 8
-                    then runBLISComplexContract BLISDouble8 usePar parThresh numCores l2Bytes l3Bytes mSched verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
+                    then runBLISComplexContract disp BLISDouble8 usePar parThresh numCores l2Bytes l3Bytes mSched verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
                     else
                       if vw >= 4
-                        then runBLISComplexContract BLISDouble4 usePar parThresh numCores l2Bytes l3Bytes mSched verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
-                        else runBLISComplexContract BLISDouble2 usePar parThresh numCores l2Bytes l3Bytes mSched verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
+                        then runBLISComplexContract disp BLISDouble4 usePar parThresh numCores l2Bytes l3Bytes mSched verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
+                        else runBLISComplexContract disp BLISDouble2 usePar parThresh numCores l2Bytes l3Bytes mSched verts meta envArgs inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr
           | canBlisL12 && bDim == 1 && mDim == 1 && nDim == 1 && length (bsK meta) == 1 ->
               let vw = vwFor 8
                in if vw >= 8
-                    then runBLISDotComplex BLISDouble8 usePar parThresh numCores verts meta envArgs inA inB outC kDim lhsPtr rhsPtr outPtr
+                    then runBLISDotComplex disp BLISDouble8 usePar parThresh numCores verts meta envArgs inA inB outC kDim lhsPtr rhsPtr outPtr
                     else
                       if vw >= 4
-                        then runBLISDotComplex BLISDouble4 usePar parThresh numCores verts meta envArgs inA inB outC kDim lhsPtr rhsPtr outPtr
-                        else runBLISDotComplex BLISDouble2 usePar parThresh numCores verts meta envArgs inA inB outC kDim lhsPtr rhsPtr outPtr
+                        then runBLISDotComplex disp BLISDouble4 usePar parThresh numCores verts meta envArgs inA inB outC kDim lhsPtr rhsPtr outPtr
+                        else runBLISDotComplex disp BLISDouble2 usePar parThresh numCores verts meta envArgs inA inB outC kDim lhsPtr rhsPtr outPtr
           | canBlisL12 && bDim == 1 && nDim == 1 && mDim >= 1 && length (bsM meta) <= 1 && length (bsK meta) == 1 ->
               let vw = vwFor 8
                in if vw >= 8
-                    then runBLISGemvComplex BLISDouble8 usePar parThresh numCores verts meta envArgs inA inB outC mDim kDim lhsPtr rhsPtr outPtr
+                    then runBLISGemvComplex disp BLISDouble8 usePar parThresh numCores verts meta envArgs inA inB outC mDim kDim lhsPtr rhsPtr outPtr
                     else
                       if vw >= 4
-                        then runBLISGemvComplex BLISDouble4 usePar parThresh numCores verts meta envArgs inA inB outC mDim kDim lhsPtr rhsPtr outPtr
-                        else runBLISGemvComplex BLISDouble2 usePar parThresh numCores verts meta envArgs inA inB outC mDim kDim lhsPtr rhsPtr outPtr
+                        then runBLISGemvComplex disp BLISDouble4 usePar parThresh numCores verts meta envArgs inA inB outC mDim kDim lhsPtr rhsPtr outPtr
+                        else runBLISGemvComplex disp BLISDouble2 usePar parThresh numCores verts meta envArgs inA inB outC mDim kDim lhsPtr rhsPtr outPtr
           | canBlisL12 && bDim == 1 && mDim == 1 && nDim >= 4 && length (bsN meta) == 1 && length (bsK meta) == 1 ->
               let vw = vwFor 8
                in if vw >= 8
-                    then runBLISGevmComplex BLISDouble8 usePar parThresh numCores verts meta envArgs inA inB outC nDim kDim lhsPtr rhsPtr outPtr
+                    then runBLISGevmComplex disp BLISDouble8 usePar parThresh numCores verts meta envArgs inA inB outC nDim kDim lhsPtr rhsPtr outPtr
                     else
                       if vw >= 4
-                        then runBLISGevmComplex BLISDouble4 usePar parThresh numCores verts meta envArgs inA inB outC nDim kDim lhsPtr rhsPtr outPtr
-                        else runBLISGevmComplex BLISDouble2 usePar parThresh numCores verts meta envArgs inA inB outC nDim kDim lhsPtr rhsPtr outPtr
+                        then runBLISGevmComplex disp BLISDouble4 usePar parThresh numCores verts meta envArgs inA inB outC nDim kDim lhsPtr rhsPtr outPtr
+                        else runBLISGevmComplex disp BLISDouble2 usePar parThresh numCores verts meta envArgs inA inB outC nDim kDim lhsPtr rhsPtr outPtr
         _ ->
           fallbackGeneric
 
@@ -1089,6 +1302,7 @@ runBLISSIMD ::
     TensorSemiring sr a,
     ExpSemiringSIMD sr e v a
   ) =>
+  BLISDispatchSIMD m e ->
   BLISSimdSR sr ->
   BLISShape v a ->
   Bool ->
@@ -1111,7 +1325,7 @@ runBLISSIMD ::
   e (Ptr a) ->
   e (Ptr a) ->
   m ()
-runBLISSIMD srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched verts meta envArgs0 inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr =
+runBLISSIMD disp srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched verts meta envArgs0 inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr =
   withJanusType @a @e $
     withJanusType @Int64 @e $ do
       let vInt = fromIntegral (natVal (Proxy @v)) :: Int
@@ -1307,6 +1521,7 @@ runBLISSIMD srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched verts m
               ExpSIMDFloat e0 v a,
               CmdSIMDMem m0 e0 v a
             ) =>
+            BLISDispatchSIMD m0 e0 ->
             Bool -> -- parallelize inside this batch?
             LocalArgs e0 envTs ->
             e0 (Ptr a) ->
@@ -1314,7 +1529,7 @@ runBLISSIMD srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched verts m
             e0 (Ptr a) ->
             e0 Int64 -> -- bIdx
             m0 ()
-          runSharedL3Batch parInner bEnvArgs lP rP oP bIdx =
+          runSharedL3Batch disp0 parInner bEnvArgs lP rP oP bIdx =
             withJanusType @a @e0 $
               withJanusType @Int64 @e0 $ do
                 let mE = fromIntegral mDim :: e0 Int64
@@ -1335,19 +1550,24 @@ runBLISSIMD srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched verts m
                     -- Serial main-thread execution has a full OS stack (avoid
                     -- scratchAcquire/aligned_alloc for small 4-16 KiB BLIS panels);
                     -- inside Argobots ULTs keep the conservative 4 KiB cap.
-                    panelStackLim = if parInner then 4096 else 16384
+                    panelStackLim = if parInner || bdIsCoopGrid (bdsBase disp0) then 4096 else 16384
+                    withBatchBuf :: Int -> (e0 (Ptr a) -> m0 ()) -> m0 ()
+                    withBatchBuf nEl kCont =
+                      if parInner
+                        then bdAcquireSharedPanel (bdsBase disp0) panelStackLim nEl kCont
+                        else withPanelBufferWithLimit @a panelStackLim nEl kCont
                     withMaybeCStage :: (e0 (Ptr a) -> m0 ()) -> m0 ()
                     withMaybeCStage kCont =
                       if isEpilogueC && nKcTiles > 1
-                        then withPanelBufferWithLimit @a panelStackLim (mDim * nc) kCont
+                        then withBatchBuf (mDim * nc) kCont
                         else kCont oP
                     withPackBBuf :: (e0 (Ptr a) -> m0 ()) -> m0 ()
                     withPackBBuf kCont =
                       if aliasPackB
                         then kCont (ptrIndex rP bBatchOff)
-                        else withPanelBufferWithLimit @a panelStackLim (kc * ncPad) kCont
+                        else withBatchBuf (kc * ncPad) kCont
                 withPackBBuf $ \packB ->
-                  withPanelBufferWithLimit @a panelStackLim (nPackASlots * packAPerCoreElems) $ \packAAllBuf ->
+                  withBatchBuf (nPackASlots * packAPerCoreElems) $ \packAAllBuf ->
                     withMaybeCStage $ \cWorkBuf ->
                       if not parInner && not isEpilogueC && schedTallAOrder && nMcTilesTotal > 1 && nNcTiles > 1
                         then do
@@ -1486,10 +1706,13 @@ runBLISSIMD srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched verts m
                                                     )
                                                 )
                                             )
-                                    parallelForRangeSIMDM "tensor_blis_packb" 0 nJr packGrain pArgs $
+                                    bdsRunRangeSIMD disp0 "tensor_blis_packb" 0 nJr packGrain pArgs $
                                       \_ npLo npHi (LACons wR (LACons wPB (LACons wBB (LACons wP0 (LACons wJ0 (LACons wKC (LACons wNC wEnv))))))) ->
                                         withBLISWorkerCaps $ packBWorker wEnv wR wPB wBB wP0 wJ0 wKC wNC npLo npHi
-                                  else packBWorker bEnvArgs rP packB bBatchOff p0 j0 curKc curNc 0 nJr
+                                  else
+                                    if parInner
+                                      then bdLeadOnly (bdsBase disp0) (packBWorker bEnvArgs rP packB bBatchOff p0 j0 curKc curNc 0 nJr)
+                                      else packBWorker bEnvArgs rP packB bBatchOff p0 j0 curKc curNc 0 nJr
 
                               -- 2. Macro-kernel over M micro-panels [irLo .. irHi) using pre-allocated
                               -- worker-private L2 packA slice (ZERO malloc/free inside JC/PC!)
@@ -1782,8 +2005,14 @@ runBLISSIMD srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched verts m
                                   dispatchMacro accFlag drainEpi =
                                     if parInner && nIrTotal >= numCores
                                       then do
-                                        let mGrainDef = max 1 ((nIrTotal + numCores - 1) `div` numCores)
-                                            mGrainI = if schedGrain > 0 then min nIrTotal (max 1 schedGrain) else mGrainDef
+                                        let mGrainMin = max 1 ((nIrTotal + nPackASlots - 1) `div` nPackASlots)
+                                            mGrainI =
+                                              if schedGrain > 0
+                                                then
+                                                  if bdIsCoopGrid (bdsBase disp0)
+                                                    then max mGrainMin (min nIrTotal schedGrain)
+                                                    else min nIrTotal (max 1 schedGrain)
+                                                else mGrainMin
                                             mGrain = fromIntegral mGrainI :: e0 Int64
                                             mArgs =
                                               LACons lP
@@ -1804,7 +2033,7 @@ runBLISSIMD srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched verts m
                                                         )
                                                     )
                                                 )
-                                        parallelForRangeSIMDM "tensor_blis_m" 0 (fromIntegral nIrTotal) mGrain mArgs $
+                                        bdsRunRangeSIMD disp0 "tensor_blis_m" 0 (fromIntegral nIrTotal) mGrain mArgs $
                                           \wid irLo irHi (LACons wL (LACons wPABuf (LACons wPB (LACons wCW (LACons wO (LACons wAB (LACons wCB (LACons wP0 (LACons wJ0 (LACons wKC (LACons wNC (LACons wNJr wEnv)))))))))))) ->
                                             let wid64 = toIntegral wid `remainder` fromIntegral nPackASlots
                                                 wPackA = ptrIndex wPABuf (wid64 * fromIntegral packAPerCoreElems)
@@ -1818,7 +2047,8 @@ runBLISSIMD srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched verts m
                                                           + linearizeComposite verts (bsM meta) lhsStrides mI
                                                           + linearizeComposite verts (bsK meta) lhsStrides kI
                                                    in readBLISInput inAEff bEnvArgs lP off
-                                            packAPanelRange mr (semiringZero (Proxy @sr) (Proxy @a)) aContigK aStrideM aBatchOff lP mE curKc p0 0 (fromIntegral nIrTotal) readA0 packAAllBuf
+                                            bdLeadOnly (bdsBase disp0) $
+                                              packAPanelRange mr (semiringZero (Proxy @sr) (Proxy @a)) aContigK aStrideM aBatchOff lP mE curKc p0 0 (fromIntegral nIrTotal) readA0 packAAllBuf
                                             let nGrain =
                                                   if schedGrain > 0
                                                     then fromIntegral schedGrain
@@ -1836,10 +2066,13 @@ runBLISSIMD srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched verts m
                                                             )
                                                         )
                                                     )
-                                            parallelForRangeSIMDM "tensor_blis_n" 0 nJr nGrain nArgs $
+                                            bdsRunRangeSIMD disp0 "tensor_blis_n" 0 nJr nGrain nArgs $
                                               \_ jrLo jrHi (LACons wPA (LACons wPB (LACons wCW (LACons wO (LACons wCB (LACons wJ0 (LACons wKC (LACons wNC wEnv)))))))) ->
                                                 withBLISWorkerCaps $ runMacroSliceN accFlag drainEpi wEnv wPA wPB wCW wO wCB wJ0 wKC wNC jrLo jrHi
-                                          else runMacroSliceM accFlag drainEpi bEnvArgs lP packAAllBuf packB cWorkBuf oP aBatchOff cBatchOff p0 j0 curKc curNc nJr 0 (fromIntegral nIrTotal)
+                                          else
+                                            if parInner
+                                              then bdLeadOnly (bdsBase disp0) (runMacroSliceM accFlag drainEpi bEnvArgs lP packAAllBuf packB cWorkBuf oP aBatchOff cBatchOff p0 j0 curKc curNc nJr 0 (fromIntegral nIrTotal))
+                                              else runMacroSliceM accFlag drainEpi bEnvArgs lP packAAllBuf packB cWorkBuf oP aBatchOff cBatchOff p0 j0 curKc curNc nJr 0 (fromIntegral nIrTotal)
 
                               if nKcTiles == 1
                                 then dispatchMacro False isEpilogueC
@@ -2024,13 +2257,14 @@ runBLISSIMD srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched verts m
               let bGrainDef = max 1 ((bDim + numCores - 1) `div` numCores)
                   bGrain = fromIntegral (if schedGrain > 0 then min bDim schedGrain else bGrainDef) :: e Int64
                   bArgs = LACons lhsPtr (LACons rhsPtr (LACons outPtr envArgs0))
-              parallelForRangeSIMDM "tensor_blis_tiny_batch" 0 (fromIntegral bDim) bGrain bArgs $
+              bdsRunRangeSIMD disp "tensor_blis_tiny_batch" 0 (fromIntegral bDim) bGrain bArgs $
                 \_ bLo bHi (LACons wL (LACons wR (LACons wO wEnv))) ->
                   rangeM bLo bHi $ \bIdx ->
                     runTinyDirectBatch wEnv wL wR wO bIdx
             else
-              rangeM 0 (fromIntegral bDim) $ \bIdx ->
-                runTinyDirectBatch envArgs0 lhsPtr rhsPtr outPtr bIdx
+              bdLeadOnly (bdsBase disp) $
+                rangeM 0 (fromIntegral bDim) $ \bIdx ->
+                  runTinyDirectBatch envArgs0 lhsPtr rhsPtr outPtr bIdx
         else
           if not useSharedL3
         then
@@ -2040,10 +2274,10 @@ runBLISSIMD srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched verts m
                   let grainDef = max 1 ((totalJobs + numCores - 1) `div` numCores)
                       grain = fromIntegral (if schedGrain > 0 then min totalJobs schedGrain else grainDef) :: e Int64
                       args = LACons lhsPtr (LACons rhsPtr (LACons outPtr envArgs0))
-                  parallelForRangeSIMDM "tensor_blis_nc" 0 (fromIntegral totalJobs) grain args $
+                  bdsRunRangeSIMD disp "tensor_blis_nc" 0 (fromIntegral totalJobs) grain args $
                     \_ lo hi (LACons wL (LACons wR (LACons wO wEnv))) ->
                       dispatchNC wEnv wL wR wO lo hi
-                else dispatchNC envArgs0 lhsPtr rhsPtr outPtr 0 (fromIntegral totalJobs)
+                else bdLeadOnly (bdsBase disp) (dispatchNC envArgs0 lhsPtr rhsPtr outPtr 0 (fromIntegral totalJobs))
         else
           if doPar && (bDim >= numCores || schedPrefersBatchPar)
             then do
@@ -2051,13 +2285,19 @@ runBLISSIMD srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched verts m
               let bGrainDef = max 1 ((bDim + numCores - 1) `div` numCores)
                   bGrain = fromIntegral (if schedGrain > 0 then min bDim schedGrain else bGrainDef) :: e Int64
                   bArgs = LACons lhsPtr (LACons rhsPtr (LACons outPtr envArgs0))
-              parallelForRangeSIMDM "tensor_blis_batch" 0 (fromIntegral bDim) bGrain bArgs $
+              bdsRunRangeSIMD disp "tensor_blis_batch" 0 (fromIntegral bDim) bGrain bArgs $
                 \_ bLo bHi (LACons wL (LACons wR (LACons wO wEnv))) ->
                   rangeM bLo bHi $ \bIdx ->
-                    withBLISWorkerCaps $ runSharedL3Batch False wEnv wL wR wO bIdx
+                    withBLISWorkerCaps $ runSharedL3Batch (forkJoinBLISDispatchSIMD 1) False wEnv wL wR wO bIdx
             else
-              rangeM 0 (fromIntegral bDim) $ \bIdx ->
-                withBLISWorkerCaps $ runSharedL3Batch doPar envArgs0 lhsPtr rhsPtr outPtr bIdx
+              if doPar
+                then
+                  rangeM 0 (fromIntegral bDim) $ \bIdx ->
+                    withBLISWorkerCaps $ runSharedL3Batch disp True envArgs0 lhsPtr rhsPtr outPtr bIdx
+                else
+                  bdLeadOnly (bdsBase disp) $
+                    rangeM 0 (fromIntegral bDim) $ \bIdx ->
+                      withBLISWorkerCaps $ runSharedL3Batch (forkJoinBLISDispatchSIMD 1) False envArgs0 lhsPtr rhsPtr outPtr bIdx
   where
     safeHead [] = Nothing
     safeHead (x : _) = Just x
@@ -2153,7 +2393,29 @@ lowerBLISContractGenericWithIO ::
   e (Ptr a) ->
   e (Ptr a) ->
   m ()
-lowerBLISContractGenericWithIO usePar parThresh mSched pSR verts meta envArgs0 inA inB outC lhsPtr rhsPtr outPtr =
+lowerBLISContractGenericWithIO =
+  lowerBLISContractGenericWithIODispatch (forkJoinBLISDispatch 16)
+
+-- | Dispatch-parameterized variant of 'lowerBLISContractGenericWithIO'.
+lowerBLISContractGenericWithIODispatch ::
+  forall sr a envTs m e.
+  (CmdParWorker m e, TensorSemiring sr a) =>
+  BLISDispatch m e ->
+  Bool ->
+  Int ->
+  Maybe CPUMicroSchedule ->
+  Proxy sr ->
+  IM.IntMap Int ->
+  BinaryStepMeta ->
+  LocalArgs e envTs ->
+  BLISInput envTs a ->
+  BLISInput envTs a ->
+  BLISOutput envTs a ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  m ()
+lowerBLISContractGenericWithIODispatch disp usePar parThresh mSched pSR verts meta envArgs0 inA inB outC lhsPtr rhsPtr outPtr =
   withJanusType @a @e $
     withJanusType @Int64 @e $ do
       let bDim = product [IM.findWithDefault 1 v verts | v <- bsBatch meta]
@@ -2246,7 +2508,7 @@ lowerBLISContractGenericWithIO usePar parThresh mSched pSR verts meta envArgs0 i
                   then
                     -- On the main OS thread (not doPar), allow up to 16 KiB stack panels to
                     -- avoid per-iteration heap acquire/release inside iterative training loops.
-                    let panelStackLim = if doPar then 4096 else 16384
+                    let panelStackLim = if doPar || bdIsCoopGrid disp then 4096 else 16384
                      in withPanelBufferWithLimit @a panelStackLim (tileM * tileK) $ \pA ->
                           withPanelBufferWithLimit @a panelStackLim (tileK * tileN) $ \pB ->
                             if nKTiles == 1
@@ -2373,10 +2635,10 @@ lowerBLISContractGenericWithIO usePar parThresh mSched pSR verts meta envArgs0 i
         then do
           let grain = fromIntegral (max 1 (totalJobs `div` 16)) :: e Int64
               args = LACons lhsPtr (LACons rhsPtr (LACons outPtr envArgs0))
-          parallelForRangeM "tensor_blis_gen" 0 (fromIntegral totalJobs) grain args $
+          bdRunRange disp "tensor_blis_gen" 0 (fromIntegral totalJobs) grain args $
             \_ lo hi (LACons wL (LACons wR (LACons wO wEnv))) ->
               runJobs wEnv wL wR wO lo hi
-        else runJobs envArgs0 lhsPtr rhsPtr outPtr 0 (fromIntegral totalJobs)
+        else bdLeadOnly disp (runJobs envArgs0 lhsPtr rhsPtr outPtr 0 (fromIntegral totalJobs))
 
 --------------------------------------------------------------------------------
 -- 4. L1-Cache-Blocked 2D Transpose (Pointer & Virtual Producer/Consumer)
@@ -2452,7 +2714,30 @@ lowerTiledTransposeBatchedCPUWithIO ::
   e (Ptr a) -> -- src (unused when BLISInputVirtual)
   e (Ptr a) -> -- dst (unused when BLISOutputEpilogue)
   m ()
-lowerTiledTransposeBatchedCPUWithIO usePar parThresh numCores0 trav mSched tile0 batchDim0 rows cols envArgs0 inSrc outDst srcPtr dstPtr =
+lowerTiledTransposeBatchedCPUWithIO usePar parThresh numCores0 =
+  lowerTiledTransposeBatchedCPUWithIODispatch (forkJoinBLISDispatch (max 1 numCores0)) usePar parThresh numCores0
+
+-- | Dispatch-parameterized variant of 'lowerTiledTransposeBatchedCPUWithIO'.
+lowerTiledTransposeBatchedCPUWithIODispatch ::
+  forall a envTs m e.
+  (CmdParWorker m e, TensorScalar a) =>
+  BLISDispatch m e ->
+  Bool ->
+  Int ->
+  Int -> -- physical core count
+  TileTraversalOrder ->
+  Maybe CPUMicroSchedule ->
+  Int -> -- tile size T
+  Int -> -- batchDim (>= 1)
+  Int -> -- src rows (dst cols)
+  Int -> -- src cols (dst rows)
+  LocalArgs e envTs ->
+  BLISInput envTs a ->
+  BLISOutput envTs a ->
+  e (Ptr a) -> -- src (unused when BLISInputVirtual)
+  e (Ptr a) -> -- dst (unused when BLISOutputEpilogue)
+  m ()
+lowerTiledTransposeBatchedCPUWithIODispatch disp usePar parThresh numCores0 trav mSched tile0 batchDim0 rows cols envArgs0 inSrc outDst srcPtr dstPtr =
   withJanusType @a @e $
     withJanusType @Int64 @e $ do
       let numCores = max 1 numCores0
@@ -2489,7 +2774,7 @@ lowerTiledTransposeBatchedCPUWithIO usePar parThresh numCores0 trav mSched tile0
                     nCtE = fromIntegral nColTiles :: e0 Int64
                     minI x y = ifThenElse (x `lt` y) x y
                     hint = LoopHint {lhUnroll = Just 4, lhIvdep = True, lhStep = 1}
-                    stackLim = if doPar then 4096 else 16384
+                    stackLim = if doPar || bdIsCoopGrid disp then 4096 else 16384
                     runOneTile tileBuf bIdx rt ct = do
                       let bOff = bIdx * rcE
                           i0 = rt * tE
@@ -2535,10 +2820,10 @@ lowerTiledTransposeBatchedCPUWithIO usePar parThresh numCores0 trav mSched tile0
           let grainDef = max 1 ((totalJobs + numCores - 1) `div` numCores)
               grain = fromIntegral (if schedGrain > 0 then min totalJobs schedGrain else grainDef) :: e Int64
               args = LACons srcPtr (LACons dstPtr envArgs0)
-          parallelForRangeM "tensor_tiled_transpose" 0 (fromIntegral totalJobs) grain args $
+          bdRunRange disp "tensor_tiled_transpose" 0 (fromIntegral totalJobs) grain args $
             \_ lo hi (LACons wS (LACons wD wEnv)) ->
               runJobs wEnv wS wD lo hi
-        else runJobs envArgs0 srcPtr dstPtr 0 (fromIntegral totalJobs)
+        else bdLeadOnly disp (runJobs envArgs0 srcPtr dstPtr 0 (fromIntegral totalJobs))
 
 --------------------------------------------------------------------------------
 -- 5. Work-Efficient O(N) 2-Pass Reduce-Then-Scan Parallel Prefix Scan
@@ -2569,7 +2854,26 @@ lowerTwoPassAssocScanCPU ::
   e (Ptr Word8) ->
   Int ->
   m ()
-lowerTwoPassAssocScanCPU _ emptyM injectM combineM finalizeM numCores0 srcPtr dstPtr extraBuf nElems =
+lowerTwoPassAssocScanCPU pAcc emptyM injectM combineM finalizeM numCores0 =
+  lowerTwoPassAssocScanCPUDispatch (forkJoinBLISDispatch (max 2 numCores0)) pAcc emptyM injectM combineM finalizeM numCores0
+
+-- | Dispatch-parameterized variant of 'lowerTwoPassAssocScanCPU'.
+lowerTwoPassAssocScanCPUDispatch ::
+  forall a acc m e.
+  (CmdParWorker m e, TensorScalar a, TensorScalar acc) =>
+  BLISDispatch m e ->
+  Proxy acc ->
+  (forall m0 e0. (CmdParWorker m0 e0) => m0 (e0 acc)) ->
+  (forall m0 e0. (CmdParWorker m0 e0) => e0 a -> m0 (e0 acc)) ->
+  (forall m0 e0. (CmdParWorker m0 e0) => e0 acc -> e0 acc -> m0 (e0 acc)) ->
+  (forall m0 e0. (CmdParWorker m0 e0) => e0 acc -> m0 (e0 a)) ->
+  Int -> -- physical core count
+  e (Ptr a) ->
+  e (Ptr a) ->
+  e (Ptr Word8) ->
+  Int ->
+  m ()
+lowerTwoPassAssocScanCPUDispatch disp _ emptyM injectM combineM finalizeM numCores0 srcPtr dstPtr extraBuf nElems =
   withJanusType @a @e $
     withJanusType @acc @e $
       withJanusType @Int64 @e $ do
@@ -2580,7 +2884,7 @@ lowerTwoPassAssocScanCPU _ emptyM injectM combineM finalizeM numCores0 srcPtr ds
 
         -- Pass 1: Chunk 0 scans directly to dst; chunks 1..(P-2) reduce in registers only!
         let args1 = LACons srcPtr (LACons dstPtr (LACons blkTot LANil))
-        parallelForRangeM "tensor_scan_p1" 0 (fromIntegral (actualChunks - 1)) 1 args1 $
+        bdRunRange disp "tensor_scan_p1" 0 (fromIntegral (actualChunks - 1)) 1 args1 $
           \(_ :: e0 Int32) cLo cHi (LACons wSrc (LACons wDst (LACons wTot LANil))) ->
             withJanusType @a @e0 $
               withJanusType @acc @e0 $
@@ -2616,17 +2920,18 @@ lowerTwoPassAssocScanCPU _ emptyM injectM combineM finalizeM numCores0 srcPtr ds
 
         -- Pass 2: Serial in-place inclusive prefix over actualChunks - 1 <= 31 totals
         -- (writing at `c`, never `c + 1`, so we never clobber `blkTot[c + 1]` before reading it!)
-        runRef <- emptyM >>= newRef
-        rangeM 0 (fromIntegral (actualChunks - 1)) $ \c -> do
-          tot <- peekElemOff blkTot c
-          prev <- readRef runRef
-          nxt <- combineM prev tot
-          pokeElemOff blkTot nxt c
-          writeRef runRef nxt
+        bdLeadOnly disp $ do
+          runRef <- emptyM >>= newRef
+          rangeM 0 (fromIntegral (actualChunks - 1)) $ \c -> do
+            tot <- peekElemOff blkTot c
+            prev <- readRef runRef
+            nxt <- combineM prev tot
+            pokeElemOff blkTot nxt c
+            writeRef runRef nxt
 
         -- Pass 3: Parallel direct scan of chunks 1..(P-1) seeded with blkTot[c - 1] -> dstPtr
         let args3 = LACons srcPtr (LACons blkTot (LACons dstPtr LANil))
-        parallelForRangeM "tensor_scan_p3" 1 (fromIntegral actualChunks) 1 args3 $
+        bdRunRange disp "tensor_scan_p3" 1 (fromIntegral actualChunks) 1 args3 $
           \(_ :: e0 Int32) cLo cHi (LACons wSrc (LACons wOff (LACons wDst LANil))) ->
             withJanusType @a @e0 $
               withJanusType @acc @e0 $
@@ -2667,6 +2972,7 @@ runBLISDotReal ::
     ExpSIMDReduce e v a,
     CmdSIMDMem m e v a
   ) =>
+  BLISDispatchSIMD m e ->
   BLISShape v a ->
   Bool ->
   Int ->
@@ -2682,7 +2988,7 @@ runBLISDotReal ::
   e (Ptr a) ->
   e (Ptr a) ->
   m ()
-runBLISDotReal shape usePar parThresh numCores verts meta envArgs0 inA inB outC kDim lhsPtr rhsPtr outPtr =
+runBLISDotReal disp shape usePar parThresh numCores verts meta envArgs0 inA inB outC kDim lhsPtr rhsPtr outPtr =
   withJanusType @a @e $
     withJanusType @Int64 @e $ do
       let vInt = fromIntegral (natVal (Proxy @v)) :: Int
@@ -2779,9 +3085,9 @@ runBLISDotReal shape usePar parThresh numCores verts meta envArgs0 inA inB outC 
           let nChunks = min 32 (max 2 numCores)
               chunkSz = (kDim + nChunks - 1) `div` nChunks
               actualC = (kDim + chunkSz - 1) `div` chunkSz
-          withPanelBuffer @a actualC $ \partBuf -> do
+          bdAcquireSharedPanel (bdsBase disp) 4096 actualC $ \partBuf -> do
             let pArgs = LACons lhsPtr (LACons rhsPtr (LACons partBuf envArgs0))
-            parallelForRangeSIMDM "tensor_blis_dot" 0 (fromIntegral actualC) 1 pArgs $
+            bdsRunRangeSIMD disp "tensor_blis_dot" 0 (fromIntegral actualC) 1 pArgs $
               \_ cLo cHi (LACons wL (LACons wR (LACons wP wEnv))) ->
                 case shape of
                   BLISFloat16 -> runChunkRange chunkSz wEnv wL wR wP cLo cHi
@@ -2790,16 +3096,18 @@ runBLISDotReal shape usePar parThresh numCores verts meta envArgs0 inA inB outC 
                   BLISDouble8 -> runChunkRange chunkSz wEnv wL wR wP cLo cHi
                   BLISDouble4 -> runChunkRange chunkSz wEnv wL wR wP cLo cHi
                   BLISDouble2 -> runChunkRange chunkSz wEnv wL wR wP cLo cHi
-            totRef <- newRef 0
-            rangeM 0 (fromIntegral actualC) $ \c -> do
-              v <- peekElemOff partBuf c
-              cur <- readRef totRef
-              writeRef totRef (cur + v)
-            tot <- readRef totRef
-            writeBLISOutput outC envArgs0 outPtr tot 0
-        else do
-          s <- runSlice envArgs0 lhsPtr rhsPtr 0 (fromIntegral kDim)
-          writeBLISOutput outC envArgs0 outPtr s 0
+            bdLeadOnly (bdsBase disp) $ do
+              totRef <- newRef 0
+              rangeM 0 (fromIntegral actualC) $ \c -> do
+                v <- peekElemOff partBuf c
+                cur <- readRef totRef
+                writeRef totRef (cur + v)
+              tot <- readRef totRef
+              writeBLISOutput outC envArgs0 outPtr tot 0
+        else
+          bdLeadOnly (bdsBase disp) $ do
+            s <- runSlice envArgs0 lhsPtr rhsPtr 0 (fromIntegral kDim)
+            writeBLISOutput outC envArgs0 outPtr s 0
 
 runBLISGemvReal ::
   forall v a envTs m e.
@@ -2815,6 +3123,7 @@ runBLISGemvReal ::
     ExpSIMDReduce e v a,
     CmdSIMDMem m e v a
   ) =>
+  BLISDispatchSIMD m e ->
   BLISShape v a ->
   Bool ->
   Int ->
@@ -2831,7 +3140,7 @@ runBLISGemvReal ::
   e (Ptr a) ->
   e (Ptr a) ->
   m ()
-runBLISGemvReal shape usePar parThresh numCores verts meta envArgs0 inA inB outC mDim kDim lhsPtr rhsPtr outPtr =
+runBLISGemvReal disp shape usePar parThresh numCores verts meta envArgs0 inA inB outC mDim kDim lhsPtr rhsPtr outPtr =
   withJanusType @a @e $
     withJanusType @Int64 @e $ do
       let vInt = fromIntegral (natVal (Proxy @v)) :: Int
@@ -2955,30 +3264,40 @@ runBLISGemvReal shape usePar parThresh numCores verts meta envArgs0 inA inB outC
                         vx <- if xPacked then peekElemOff rP k else readBLISInput inB wEnv rP (k * xSK0)
                         readRef sr >>= \c -> writeRef sr (c + va * vx)
                       readRef sr >>= \v -> writeBLISOutput outC wEnv oP v (r * ySM0)
-          dispatchRows :: Bool -> e (Ptr a) -> m ()
-          dispatchRows xPacked xBufPtr =
-            if doPar
-              then do
-                let grain = fromIntegral (max 4 ((mDim + numCores * 2 - 1) `div` (numCores * 2))) :: e Int64
-                    pArgs = LACons lhsPtr (LACons xBufPtr (LACons outPtr envArgs0))
-                parallelForRangeSIMDM "tensor_blis_gemv" 0 (fromIntegral mDim) grain pArgs $
-                  \_ lo hi (LACons wL (LACons wR (LACons wO wEnv))) ->
-                    case shape of
-                      BLISFloat16 -> runRowRange xPacked wEnv wL wR wO lo hi
-                      BLISFloat8 -> runRowRange xPacked wEnv wL wR wO lo hi
-                      BLISFloat4 -> runRowRange xPacked wEnv wL wR wO lo hi
-                      BLISDouble8 -> runRowRange xPacked wEnv wL wR wO lo hi
-                      BLISDouble4 -> runRowRange xPacked wEnv wL wR wO lo hi
-                      BLISDouble2 -> runRowRange xPacked wEnv wL wR wO lo hi
-              else runRowRange xPacked envArgs0 lhsPtr xBufPtr outPtr 0 (fromIntegral mDim)
-      if packVirtX
-        then withPanelBuffer @a kDim $ \xPackBuf -> do
-          let xSK = fromIntegral xStrideK :: e Int64
-          rangeHintM (LoopHint (Just 4) True 1) 0 (fromIntegral kDim) $ \k -> do
-            vx <- readBLISInput inB envArgs0 rhsPtr (k * xSK)
-            pokeElemOff xPackBuf vx k
-          dispatchRows True xPackBuf
-        else dispatchRows False rhsPtr
+          dispatchRowsPar :: Bool -> e (Ptr a) -> m ()
+          dispatchRowsPar xPacked xBufPtr = do
+            let grain = fromIntegral (max 4 ((mDim + numCores * 2 - 1) `div` (numCores * 2))) :: e Int64
+                pArgs = LACons lhsPtr (LACons xBufPtr (LACons outPtr envArgs0))
+            bdsRunRangeSIMD disp "tensor_blis_gemv" 0 (fromIntegral mDim) grain pArgs $
+              \_ lo hi (LACons wL (LACons wR (LACons wO wEnv))) ->
+                case shape of
+                  BLISFloat16 -> runRowRange xPacked wEnv wL wR wO lo hi
+                  BLISFloat8 -> runRowRange xPacked wEnv wL wR wO lo hi
+                  BLISFloat4 -> runRowRange xPacked wEnv wL wR wO lo hi
+                  BLISDouble8 -> runRowRange xPacked wEnv wL wR wO lo hi
+                  BLISDouble4 -> runRowRange xPacked wEnv wL wR wO lo hi
+                  BLISDouble2 -> runRowRange xPacked wEnv wL wR wO lo hi
+      if doPar
+        then
+          if packVirtX
+            then bdAcquireSharedPanel (bdsBase disp) 4096 kDim $ \xPackBuf -> do
+              bdLeadOnly (bdsBase disp) $ do
+                let xSK = fromIntegral xStrideK :: e Int64
+                rangeHintM (LoopHint (Just 4) True 1) 0 (fromIntegral kDim) $ \k -> do
+                  vx <- readBLISInput inB envArgs0 rhsPtr (k * xSK)
+                  pokeElemOff xPackBuf vx k
+              dispatchRowsPar True xPackBuf
+            else dispatchRowsPar False rhsPtr
+        else
+          bdLeadOnly (bdsBase disp) $
+            if packVirtX
+              then withPanelBuffer @a kDim $ \xPackBuf -> do
+                let xSK = fromIntegral xStrideK :: e Int64
+                rangeHintM (LoopHint (Just 4) True 1) 0 (fromIntegral kDim) $ \k -> do
+                  vx <- readBLISInput inB envArgs0 rhsPtr (k * xSK)
+                  pokeElemOff xPackBuf vx k
+                runRowRange True envArgs0 lhsPtr xPackBuf outPtr 0 (fromIntegral mDim)
+              else runRowRange False envArgs0 lhsPtr rhsPtr outPtr 0 (fromIntegral mDim)
 
 runBLISGevmReal ::
   forall v a envTs m e.
@@ -2993,6 +3312,7 @@ runBLISGevmReal ::
     ExpSIMDFloat e v a,
     CmdSIMDMem m e v a
   ) =>
+  BLISDispatchSIMD m e ->
   BLISShape v a ->
   Bool ->
   Int ->
@@ -3009,7 +3329,7 @@ runBLISGevmReal ::
   e (Ptr a) ->
   e (Ptr a) ->
   m ()
-runBLISGevmReal shape usePar parThresh numCores verts meta envArgs0 inA inB outC nDim kDim lhsPtr rhsPtr outPtr =
+runBLISGevmReal disp shape usePar parThresh numCores verts meta envArgs0 inA inB outC nDim kDim lhsPtr rhsPtr outPtr =
   withJanusType @a @e $
     withJanusType @Int64 @e $ do
       let vInt = fromIntegral (natVal (Proxy @v)) :: Int
@@ -3088,30 +3408,40 @@ runBLISGevmReal shape usePar parThresh numCores verts meta envArgs0 inA inB outC
                         akj <- readBLISInput inB wEnv rP (k * aSK0 + j * aSN0)
                         readRef acc >>= \c -> writeRef acc (c + xk * akj)
                       readRef acc >>= \v -> writeBLISOutput outC wEnv oP v (j * ySN0)
-          dispatchCols :: Bool -> e (Ptr a) -> m ()
-          dispatchCols xPacked xBufPtr =
-            if doPar
-              then do
-                let grain = fromIntegral (max vInt (((nDim + numCores - 1) `div` numCores + vInt - 1) `div` vInt * vInt)) :: e Int64
-                    pArgs = LACons xBufPtr (LACons rhsPtr (LACons outPtr envArgs0))
-                parallelForRangeSIMDM "tensor_blis_gevm" 0 (fromIntegral nDim) grain pArgs $
-                  \_ lo hi (LACons wL (LACons wR (LACons wO wEnv))) ->
-                    case shape of
-                      BLISFloat16 -> runColRange xPacked wEnv wL wR wO lo hi
-                      BLISFloat8 -> runColRange xPacked wEnv wL wR wO lo hi
-                      BLISFloat4 -> runColRange xPacked wEnv wL wR wO lo hi
-                      BLISDouble8 -> runColRange xPacked wEnv wL wR wO lo hi
-                      BLISDouble4 -> runColRange xPacked wEnv wL wR wO lo hi
-                      BLISDouble2 -> runColRange xPacked wEnv wL wR wO lo hi
-              else runColRange xPacked envArgs0 xBufPtr rhsPtr outPtr 0 (fromIntegral nDim)
-      if packVirtX
-        then withPanelBuffer @a kDim $ \xPackBuf -> do
-          let xSK = fromIntegral xStrideK :: e Int64
-          rangeHintM (LoopHint (Just 4) True 1) 0 (fromIntegral kDim) $ \k -> do
-            vx <- readBLISInput inA envArgs0 lhsPtr (k * xSK)
-            pokeElemOff xPackBuf vx k
-          dispatchCols True xPackBuf
-        else dispatchCols False lhsPtr
+          dispatchColsPar :: Bool -> e (Ptr a) -> m ()
+          dispatchColsPar xPacked xBufPtr = do
+            let grain = fromIntegral (max vInt (((nDim + numCores - 1) `div` numCores + vInt - 1) `div` vInt * vInt)) :: e Int64
+                pArgs = LACons xBufPtr (LACons rhsPtr (LACons outPtr envArgs0))
+            bdsRunRangeSIMD disp "tensor_blis_gevm" 0 (fromIntegral nDim) grain pArgs $
+              \_ lo hi (LACons wL (LACons wR (LACons wO wEnv))) ->
+                case shape of
+                  BLISFloat16 -> runColRange xPacked wEnv wL wR wO lo hi
+                  BLISFloat8 -> runColRange xPacked wEnv wL wR wO lo hi
+                  BLISFloat4 -> runColRange xPacked wEnv wL wR wO lo hi
+                  BLISDouble8 -> runColRange xPacked wEnv wL wR wO lo hi
+                  BLISDouble4 -> runColRange xPacked wEnv wL wR wO lo hi
+                  BLISDouble2 -> runColRange xPacked wEnv wL wR wO lo hi
+      if doPar
+        then
+          if packVirtX
+            then bdAcquireSharedPanel (bdsBase disp) 4096 kDim $ \xPackBuf -> do
+              bdLeadOnly (bdsBase disp) $ do
+                let xSK = fromIntegral xStrideK :: e Int64
+                rangeHintM (LoopHint (Just 4) True 1) 0 (fromIntegral kDim) $ \k -> do
+                  vx <- readBLISInput inA envArgs0 lhsPtr (k * xSK)
+                  pokeElemOff xPackBuf vx k
+              dispatchColsPar True xPackBuf
+            else dispatchColsPar False lhsPtr
+        else
+          bdLeadOnly (bdsBase disp) $
+            if packVirtX
+              then withPanelBuffer @a kDim $ \xPackBuf -> do
+                let xSK = fromIntegral xStrideK :: e Int64
+                rangeHintM (LoopHint (Just 4) True 1) 0 (fromIntegral kDim) $ \k -> do
+                  vx <- readBLISInput inA envArgs0 lhsPtr (k * xSK)
+                  pokeElemOff xPackBuf vx k
+                runColRange True envArgs0 xPackBuf rhsPtr outPtr 0 (fromIntegral nDim)
+              else runColRange False envArgs0 lhsPtr rhsPtr outPtr 0 (fromIntegral nDim)
 
 runBLISDotComplex ::
   forall v r envTs m e.
@@ -3129,6 +3459,7 @@ runBLISDotComplex ::
     ExpSIMDReduce e v r,
     CmdSIMDMem m e v r
   ) =>
+  BLISDispatchSIMD m e ->
   BLISShape v r ->
   Bool ->
   Int ->
@@ -3144,7 +3475,7 @@ runBLISDotComplex ::
   e (Ptr (Complex r)) ->
   e (Ptr (Complex r)) ->
   m ()
-runBLISDotComplex shape usePar parThresh numCores verts meta envArgs0 inA inB outC kDim lhsPtr rhsPtr outPtr =
+runBLISDotComplex disp shape usePar parThresh numCores verts meta envArgs0 inA inB outC kDim lhsPtr rhsPtr outPtr =
   withJanusType @r @e $
     withJanusType @(Complex r) @e $
       withJanusType @Int64 @e $ do
@@ -3293,10 +3624,10 @@ runBLISDotComplex shape usePar parThresh numCores verts meta envArgs0 inA inB ou
             let nChunks = min 32 (max 2 numCores)
                 chunkSz = (kDim + nChunks - 1) `div` nChunks
                 actualC = (kDim + chunkSz - 1) `div` chunkSz
-            withPanelBuffer @r actualC $ \partRe ->
-              withPanelBuffer @r actualC $ \partIm -> do
+            bdAcquireSharedPanel (bdsBase disp) 4096 actualC $ \partRe ->
+              bdAcquireSharedPanel (bdsBase disp) 4096 actualC $ \partIm -> do
                 let pArgs = LACons lhsPtr (LACons rhsPtr (LACons partRe (LACons partIm envArgs0)))
-                parallelForRangeSIMDM "tensor_blis_cdot" 0 (fromIntegral actualC) 1 pArgs $
+                bdsRunRangeSIMD disp "tensor_blis_cdot" 0 (fromIntegral actualC) 1 pArgs $
                   \_ cLo cHi (LACons wL (LACons wR (LACons wPR (LACons wPI wEnv)))) ->
                     case shape of
                       BLISFloat16 -> runChunkC chunkSz wEnv wL wR wPR wPI cLo cHi
@@ -3305,19 +3636,21 @@ runBLISDotComplex shape usePar parThresh numCores verts meta envArgs0 inA inB ou
                       BLISDouble8 -> runChunkC chunkSz wEnv wL wR wPR wPI cLo cHi
                       BLISDouble4 -> runChunkC chunkSz wEnv wL wR wPR wPI cLo cHi
                       BLISDouble2 -> runChunkC chunkSz wEnv wL wR wPR wPI cLo cHi
-                totR <- newRef 0
-                totI <- newRef 0
-                rangeM 0 (fromIntegral actualC) $ \c -> do
-                  vr <- peekElemOff partRe c
-                  vi <- peekElemOff partIm c
-                  readRef totR >>= \x -> writeRef totR (x + vr)
-                  readRef totI >>= \x -> writeRef totI (x + vi)
-                finRe <- readRef totR
-                finIm <- readRef totI
-                writeBLISOutput outC envArgs0 outPtr (mkComplex finRe finIm) 0
-          else do
-            (finRe, finIm) <- runSliceC envArgs0 lhsPtr rhsPtr 0 (fromIntegral kDim)
-            writeBLISOutput outC envArgs0 outPtr (mkComplex finRe finIm) 0
+                bdLeadOnly (bdsBase disp) $ do
+                  totR <- newRef 0
+                  totI <- newRef 0
+                  rangeM 0 (fromIntegral actualC) $ \c -> do
+                    vr <- peekElemOff partRe c
+                    vi <- peekElemOff partIm c
+                    readRef totR >>= \x -> writeRef totR (x + vr)
+                    readRef totI >>= \x -> writeRef totI (x + vi)
+                  finRe <- readRef totR
+                  finIm <- readRef totI
+                  writeBLISOutput outC envArgs0 outPtr (mkComplex finRe finIm) 0
+          else
+            bdLeadOnly (bdsBase disp) $ do
+              (finRe, finIm) <- runSliceC envArgs0 lhsPtr rhsPtr 0 (fromIntegral kDim)
+              writeBLISOutput outC envArgs0 outPtr (mkComplex finRe finIm) 0
 
 runBLISGemvComplex ::
   forall v r envTs m e.
@@ -3335,6 +3668,7 @@ runBLISGemvComplex ::
     ExpSIMDReduce e v r,
     CmdSIMDMem m e v r
   ) =>
+  BLISDispatchSIMD m e ->
   BLISShape v r ->
   Bool ->
   Int ->
@@ -3351,7 +3685,7 @@ runBLISGemvComplex ::
   e (Ptr (Complex r)) ->
   e (Ptr (Complex r)) ->
   m ()
-runBLISGemvComplex shape usePar parThresh numCores verts meta envArgs0 inA inB outC mDim kDim lhsPtr rhsPtr outPtr =
+runBLISGemvComplex disp shape usePar parThresh numCores verts meta envArgs0 inA inB outC mDim kDim lhsPtr rhsPtr outPtr =
   withJanusType @r @e $
     withJanusType @(Complex r) @e $
       withJanusType @Int64 @e $ do
@@ -3454,26 +3788,28 @@ runBLISGemvComplex shape usePar parThresh numCores verts meta envArgs0 inA inB o
                           finIm <- readRef imAcc
                           writeBLISOutput outC wEnv oP (mkComplex finRe finIm) (row * ySM0)
         -- Pack x ONCE into contiguous split SoA (xRe, xIm) reused across all M rows!
-        withPanelBuffer @r kPad $ \xReBuf ->
-          withPanelBuffer @r kPad $ \xImBuf -> do
-            let xSK0 = fromIntegral xSK :: e Int64
-                rR = fromVoidPtr (toVoidPtr rhsPtr) :: e (Ptr r)
-            rangeHintM (LoopHint (Just 4) True 1) 0 (fromIntegral kDim) $ \k -> do
-              (xr, xim) <-
-                if blisInputIsContigPtr inB
-                  then do
-                    let xi = 2 * (k * xSK0)
-                    (,) <$> peekElemOff rR xi <*> peekElemOff rR (xi + 1)
-                  else do
-                    zx <- readBLISInput inB envArgs0 rhsPtr (k * xSK0)
-                    pure (rePart zx, imPart zx)
-              pokeElemOff xReBuf xr k
-              pokeElemOff xImBuf xim k
-            if doPar
-              then do
+        let packX xReBuf xImBuf = do
+              let xSK0 = fromIntegral xSK :: e Int64
+                  rR = fromVoidPtr (toVoidPtr rhsPtr) :: e (Ptr r)
+              rangeHintM (LoopHint (Just 4) True 1) 0 (fromIntegral kDim) $ \k -> do
+                (xr, xim) <-
+                  if blisInputIsContigPtr inB
+                    then do
+                      let xi = 2 * (k * xSK0)
+                      (,) <$> peekElemOff rR xi <*> peekElemOff rR (xi + 1)
+                    else do
+                      zx <- readBLISInput inB envArgs0 rhsPtr (k * xSK0)
+                      pure (rePart zx, imPart zx)
+                pokeElemOff xReBuf xr k
+                pokeElemOff xImBuf xim k
+        if doPar
+          then
+            bdAcquireSharedPanel (bdsBase disp) 4096 kPad $ \xReBuf ->
+              bdAcquireSharedPanel (bdsBase disp) 4096 kPad $ \xImBuf -> do
+                bdLeadOnly (bdsBase disp) (packX xReBuf xImBuf)
                 let grain = fromIntegral (max 4 ((mDim + numCores - 1) `div` numCores)) :: e Int64
                     pArgs = LACons lhsPtr (LACons xReBuf (LACons xImBuf (LACons outPtr envArgs0)))
-                parallelForRangeSIMDM "tensor_blis_cgemv" 0 (fromIntegral mDim) grain pArgs $
+                bdsRunRangeSIMD disp "tensor_blis_cgemv" 0 (fromIntegral mDim) grain pArgs $
                   \_ lo hi (LACons wL (LACons wXR (LACons wXI (LACons wO wEnv)))) ->
                     case shape of
                       BLISFloat16 -> runRowsC wEnv wL wXR wXI wO lo hi
@@ -3482,7 +3818,12 @@ runBLISGemvComplex shape usePar parThresh numCores verts meta envArgs0 inA inB o
                       BLISDouble8 -> runRowsC wEnv wL wXR wXI wO lo hi
                       BLISDouble4 -> runRowsC wEnv wL wXR wXI wO lo hi
                       BLISDouble2 -> runRowsC wEnv wL wXR wXI wO lo hi
-              else runRowsC envArgs0 lhsPtr xReBuf xImBuf outPtr 0 (fromIntegral mDim)
+          else
+            bdLeadOnly (bdsBase disp) $
+              withPanelBuffer @r kPad $ \xReBuf ->
+                withPanelBuffer @r kPad $ \xImBuf -> do
+                  packX xReBuf xImBuf
+                  runRowsC envArgs0 lhsPtr xReBuf xImBuf outPtr 0 (fromIntegral mDim)
 
 runBLISGevmComplex ::
   forall v r envTs m e.
@@ -3499,6 +3840,7 @@ runBLISGevmComplex ::
     ExpSIMDFloat e v r,
     CmdSIMDMem m e v r
   ) =>
+  BLISDispatchSIMD m e ->
   BLISShape v r ->
   Bool ->
   Int ->
@@ -3515,7 +3857,7 @@ runBLISGevmComplex ::
   e (Ptr (Complex r)) ->
   e (Ptr (Complex r)) ->
   m ()
-runBLISGevmComplex shape usePar parThresh numCores verts meta envArgs0 inA inB outC nDim kDim lhsPtr rhsPtr outPtr =
+runBLISGevmComplex disp shape usePar parThresh numCores verts meta envArgs0 inA inB outC nDim kDim lhsPtr rhsPtr outPtr =
   withJanusType @r @e $
     withJanusType @(Complex r) @e $
       withJanusType @Int64 @e $ do
@@ -3629,26 +3971,28 @@ runBLISGevmComplex shape usePar parThresh numCores verts meta envArgs0 inA inB o
                               finR <- readRef reAcc
                               finI <- readRef imAcc
                               writeBLISOutput outC wEnv oP (mkComplex finR finI) (j * ySN0)
-        withPanelBuffer @r kDim $ \xReBuf ->
-          withPanelBuffer @r kDim $ \xImBuf -> do
-            let xSK0 = fromIntegral xSK :: e Int64
-                lR = fromVoidPtr (toVoidPtr lhsPtr) :: e (Ptr r)
-            rangeHintM (LoopHint (Just 4) True 1) 0 (fromIntegral kDim) $ \k -> do
-              (xr, xi) <-
-                if blisInputIsContigPtr inA
-                  then do
-                    let off = 2 * (k * xSK0)
-                    (,) <$> peekElemOff lR off <*> peekElemOff lR (off + 1)
-                  else do
-                    zx <- readBLISInput inA envArgs0 lhsPtr (k * xSK0)
-                    pure (rePart zx, imPart zx)
-              pokeElemOff xReBuf xr k
-              pokeElemOff xImBuf xi k
-            if doPar
-              then do
+        let packX xReBuf xImBuf = do
+              let xSK0 = fromIntegral xSK :: e Int64
+                  lR = fromVoidPtr (toVoidPtr lhsPtr) :: e (Ptr r)
+              rangeHintM (LoopHint (Just 4) True 1) 0 (fromIntegral kDim) $ \k -> do
+                (xr, xi) <-
+                  if blisInputIsContigPtr inA
+                    then do
+                      let off = 2 * (k * xSK0)
+                      (,) <$> peekElemOff lR off <*> peekElemOff lR (off + 1)
+                    else do
+                      zx <- readBLISInput inA envArgs0 lhsPtr (k * xSK0)
+                      pure (rePart zx, imPart zx)
+                pokeElemOff xReBuf xr k
+                pokeElemOff xImBuf xi k
+        if doPar
+          then
+            bdAcquireSharedPanel (bdsBase disp) 4096 kDim $ \xReBuf ->
+              bdAcquireSharedPanel (bdsBase disp) 4096 kDim $ \xImBuf -> do
+                bdLeadOnly (bdsBase disp) (packX xReBuf xImBuf)
                 let grain = fromIntegral (max blkN (((nDim + numCores - 1) `div` numCores + blkN - 1) `div` blkN * blkN)) :: e Int64
                     pArgs = LACons xReBuf (LACons xImBuf (LACons rhsPtr (LACons outPtr envArgs0)))
-                parallelForRangeSIMDM "tensor_blis_cgevm" 0 (fromIntegral nDim) grain pArgs $
+                bdsRunRangeSIMD disp "tensor_blis_cgevm" 0 (fromIntegral nDim) grain pArgs $
                   \_ lo hi (LACons wXR (LACons wXI (LACons wR (LACons wO wEnv)))) ->
                     case shape of
                       BLISFloat16 -> runColsC wEnv wXR wXI wR wO lo hi
@@ -3657,7 +4001,12 @@ runBLISGevmComplex shape usePar parThresh numCores verts meta envArgs0 inA inB o
                       BLISDouble8 -> runColsC wEnv wXR wXI wR wO lo hi
                       BLISDouble4 -> runColsC wEnv wXR wXI wR wO lo hi
                       BLISDouble2 -> runColsC wEnv wXR wXI wR wO lo hi
-              else runColsC envArgs0 xReBuf xImBuf rhsPtr outPtr 0 (fromIntegral nDim)
+          else
+            bdLeadOnly (bdsBase disp) $
+              withPanelBuffer @r kDim $ \xReBuf ->
+                withPanelBuffer @r kDim $ \xImBuf -> do
+                  packX xReBuf xImBuf
+                  runColsC envArgs0 xReBuf xImBuf rhsPtr outPtr 0 (fromIntegral nDim)
 
 -- | Fast strided diagonal trace accumulation @out[0] = sum_{i=0}^{n-1} src[i * stride]@
 -- for 'StandardSR' on 'Float', 'Double', 'Complex Float', and 'Complex Double'.
@@ -3701,73 +4050,93 @@ lowerBLISTraceSIMDWithIO ::
   e (Ptr a) ->
   e (Ptr a) ->
   m ()
-lowerBLISTraceSIMDWithIO _ _ _ nElems stride envArgs0 inSrc outDst srcPtr dstPtr =
-  withJanusType @a @e $
-    withJanusType @Int64 @e $ do
-      let sE = fromIntegral stride :: e Int64
-          nE = fromIntegral nElems :: e Int64
-          goReal :: forall b. (TensorScalar b, Num (e b)) => BLISInput envTs b -> BLISOutput envTs b -> e (Ptr b) -> e (Ptr b) -> m ()
-          goReal iS oD sP dP =
-            withJanusType @b @e $ do
-              a0 <- newRef 0
-              a1 <- newRef 0
-              a2 <- newRef 0
-              a3 <- newRef 0
-              let n4 = nE `quotient` 4
-                  nMain = n4 * 4
-              rangeHintM (LoopHint (Just 2) True 1) 0 n4 $ \q -> do
-                let i = q * 4
-                v0 <- readBLISInput iS envArgs0 sP (i * sE)
-                v1 <- readBLISInput iS envArgs0 sP ((i + 1) * sE)
-                v2 <- readBLISInput iS envArgs0 sP ((i + 2) * sE)
-                v3 <- readBLISInput iS envArgs0 sP ((i + 3) * sE)
-                readRef a0 >>= \c -> writeRef a0 (c + v0)
-                readRef a1 >>= \c -> writeRef a1 (c + v1)
-                readRef a2 >>= \c -> writeRef a2 (c + v2)
-                readRef a3 >>= \c -> writeRef a3 (c + v3)
-              s0 <- readRef a0
-              s1 <- readRef a1
-              s2 <- readRef a2
-              s3 <- readRef a3
-              tot <- newRef ((s0 + s1) + (s2 + s3))
-              rangeM nMain nE $ \i -> do
-                v <- readBLISInput iS envArgs0 sP (i * sE)
-                readRef tot >>= \c -> writeRef tot (c + v)
-              readRef tot >>= \v -> writeBLISOutput oD envArgs0 dP v 0
-          goComplex ::
-            forall r.
-            (TensorScalar r, TensorScalar (Complex r), Num (e r), ExpComplex e r) =>
-            BLISInput envTs (Complex r) ->
-            BLISOutput envTs (Complex r) ->
-            e (Ptr (Complex r)) ->
-            e (Ptr (Complex r)) ->
-            m ()
-          goComplex iS oD sP dP =
-            withJanusType @r @e $
-              withJanusType @(Complex r) @e $ do
-                let sR = fromVoidPtr (toVoidPtr sP) :: e (Ptr r)
-                reRef <- newRef 0
-                imRef <- newRef 0
-                rangeHintM (LoopHint (Just 4) True 1) 0 nE $ \i -> do
-                  (vr, vi) <-
-                    if blisInputIsContigPtr iS
-                      then do
-                        let off = 2 * i * sE
-                        (,) <$> peekElemOff sR off <*> peekElemOff sR (off + 1)
-                      else do
-                        z <- readBLISInput iS envArgs0 sP (i * sE)
-                        pure (rePart z, imPart z)
-                  readRef reRef >>= \c -> writeRef reRef (c + vr)
-                  readRef imRef >>= \c -> writeRef imRef (c + vi)
-                finR <- readRef reRef
-                finI <- readRef imRef
-                writeBLISOutput oD envArgs0 dP (mkComplex finR finI) 0
-      case (eqT @a @Float, eqT @a @Double, eqT @a @(Complex Float), eqT @a @(Complex Double)) of
-        (Just Refl, _, _, _) -> goReal inSrc outDst srcPtr dstPtr
-        (_, Just Refl, _, _) -> goReal inSrc outDst srcPtr dstPtr
-        (_, _, Just Refl, _) -> goComplex @Float inSrc outDst srcPtr dstPtr
-        (_, _, _, Just Refl) -> goComplex @Double inSrc outDst srcPtr dstPtr
-        _ -> error "lowerBLISTraceSIMD: unsupported scalar"
+lowerBLISTraceSIMDWithIO =
+  lowerBLISTraceSIMDWithIODispatch (forkJoinBLISDispatch 1)
+
+-- | Dispatch-parameterized variant of 'lowerBLISTraceSIMDWithIO'.
+lowerBLISTraceSIMDWithIODispatch ::
+  forall a envTs m e.
+  (CmdParWorker m e, TensorScalar a) =>
+  BLISDispatch m e ->
+  Bool ->
+  Int ->
+  Int ->
+  Int ->
+  Int ->
+  LocalArgs e envTs ->
+  BLISInput envTs a ->
+  BLISOutput envTs a ->
+  e (Ptr a) ->
+  e (Ptr a) ->
+  m ()
+lowerBLISTraceSIMDWithIODispatch disp _ _ _ nElems stride envArgs0 inSrc outDst srcPtr dstPtr =
+  bdLeadOnly disp $
+    withJanusType @a @e $
+      withJanusType @Int64 @e $ do
+        let sE = fromIntegral stride :: e Int64
+            nE = fromIntegral nElems :: e Int64
+            goReal :: forall b. (TensorScalar b, Num (e b)) => BLISInput envTs b -> BLISOutput envTs b -> e (Ptr b) -> e (Ptr b) -> m ()
+            goReal iS oD sP dP =
+              withJanusType @b @e $ do
+                a0 <- newRef 0
+                a1 <- newRef 0
+                a2 <- newRef 0
+                a3 <- newRef 0
+                let n4 = nE `quotient` 4
+                    nMain = n4 * 4
+                rangeHintM (LoopHint (Just 2) True 1) 0 n4 $ \q -> do
+                  let i = q * 4
+                  v0 <- readBLISInput iS envArgs0 sP (i * sE)
+                  v1 <- readBLISInput iS envArgs0 sP ((i + 1) * sE)
+                  v2 <- readBLISInput iS envArgs0 sP ((i + 2) * sE)
+                  v3 <- readBLISInput iS envArgs0 sP ((i + 3) * sE)
+                  readRef a0 >>= \c -> writeRef a0 (c + v0)
+                  readRef a1 >>= \c -> writeRef a1 (c + v1)
+                  readRef a2 >>= \c -> writeRef a2 (c + v2)
+                  readRef a3 >>= \c -> writeRef a3 (c + v3)
+                s0 <- readRef a0
+                s1 <- readRef a1
+                s2 <- readRef a2
+                s3 <- readRef a3
+                tot <- newRef ((s0 + s1) + (s2 + s3))
+                rangeM nMain nE $ \i -> do
+                  v <- readBLISInput iS envArgs0 sP (i * sE)
+                  readRef tot >>= \c -> writeRef tot (c + v)
+                readRef tot >>= \v -> writeBLISOutput oD envArgs0 dP v 0
+            goComplex ::
+              forall r.
+              (TensorScalar r, TensorScalar (Complex r), Num (e r), ExpComplex e r) =>
+              BLISInput envTs (Complex r) ->
+              BLISOutput envTs (Complex r) ->
+              e (Ptr (Complex r)) ->
+              e (Ptr (Complex r)) ->
+              m ()
+            goComplex iS oD sP dP =
+              withJanusType @r @e $
+                withJanusType @(Complex r) @e $ do
+                  let sR = fromVoidPtr (toVoidPtr sP) :: e (Ptr r)
+                  reRef <- newRef 0
+                  imRef <- newRef 0
+                  rangeHintM (LoopHint (Just 4) True 1) 0 nE $ \i -> do
+                    (vr, vi) <-
+                      if blisInputIsContigPtr iS
+                        then do
+                          let off = 2 * i * sE
+                          (,) <$> peekElemOff sR off <*> peekElemOff sR (off + 1)
+                        else do
+                          z <- readBLISInput iS envArgs0 sP (i * sE)
+                          pure (rePart z, imPart z)
+                    readRef reRef >>= \c -> writeRef reRef (c + vr)
+                    readRef imRef >>= \c -> writeRef imRef (c + vi)
+                  finR <- readRef reRef
+                  finI <- readRef imRef
+                  writeBLISOutput oD envArgs0 dP (mkComplex finR finI) 0
+        case (eqT @a @Float, eqT @a @Double, eqT @a @(Complex Float), eqT @a @(Complex Double)) of
+          (Just Refl, _, _, _) -> goReal inSrc outDst srcPtr dstPtr
+          (_, Just Refl, _, _) -> goReal inSrc outDst srcPtr dstPtr
+          (_, _, Just Refl, _) -> goComplex @Float inSrc outDst srcPtr dstPtr
+          (_, _, _, Just Refl) -> goComplex @Double inSrc outDst srcPtr dstPtr
+          _ -> error "lowerBLISTraceSIMD: unsupported scalar"
 
 --------------------------------------------------------------------------------
 -- 7. Complex 4M SoA BLIS Microkernel & Contraction Engine
@@ -3933,6 +4302,7 @@ runBLISComplexContract ::
     ExpSIMDFloat e v r,
     CmdSIMDMem m e v r
   ) =>
+  BLISDispatchSIMD m e ->
   BLISShape v r ->
   Bool ->
   Int ->
@@ -3954,7 +4324,7 @@ runBLISComplexContract ::
   e (Ptr (Complex r)) ->
   e (Ptr (Complex r)) ->
   m ()
-runBLISComplexContract shape usePar parThresh numCores l2Bytes l3Bytes mSched verts meta envArgs0 inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr =
+runBLISComplexContract disp shape usePar parThresh numCores l2Bytes l3Bytes mSched verts meta envArgs0 inA inB outC bDim mDim nDim kDim lhsPtr rhsPtr outPtr =
   withJanusType @r @e $
     withJanusType @(Complex r) @e $
       withJanusType @Int64 @e $ do
@@ -4126,7 +4496,7 @@ runBLISComplexContract shape usePar parThresh numCores l2Bytes l3Bytes mSched ve
             let grainDef = max 1 ((totalJobs + numCores - 1) `div` numCores)
                 grain = fromIntegral (if schedGrain > 0 then min totalJobs schedGrain else grainDef) :: e Int64
                 args = LACons lhsPtr (LACons rhsPtr (LACons outPtr envArgs0))
-            parallelForRangeSIMDM "tensor_blis_cgemm" 0 (fromIntegral totalJobs) grain args $
+            bdsRunRangeSIMD disp "tensor_blis_cgemm" 0 (fromIntegral totalJobs) grain args $
               \_ lo hi (LACons wL (LACons wR (LACons wO wEnv))) ->
                 case shape of
                   BLISFloat16 -> runJobs wEnv wL wR wO lo hi
@@ -4135,7 +4505,7 @@ runBLISComplexContract shape usePar parThresh numCores l2Bytes l3Bytes mSched ve
                   BLISDouble8 -> runJobs wEnv wL wR wO lo hi
                   BLISDouble4 -> runJobs wEnv wL wR wO lo hi
                   BLISDouble2 -> runJobs wEnv wL wR wO lo hi
-          else runJobs envArgs0 lhsPtr rhsPtr outPtr 0 (fromIntegral totalJobs)
+          else bdLeadOnly (bdsBase disp) (runJobs envArgs0 lhsPtr rhsPtr outPtr 0 (fromIntegral totalJobs))
 
 --------------------------------------------------------------------------------
 -- 8. In-Place Strided BLIS Level-3 Primitives (GEMM, SYRK/HERK, SYR2K/HER2K)
@@ -4371,38 +4741,63 @@ blisGemmUpdateSIMDWithBounds ::
   e (Ptr a) -> -- C
   e Int64 -> -- ldc
   m ()
-blisGemmUpdateSIMDWithBounds bounds usePar numCores0 vwHint transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc =
+blisGemmUpdateSIMDWithBounds bounds usePar numCores0 =
+  blisGemmUpdateSIMDWithBoundsDispatch (forkJoinBLISDispatchSIMD (max 1 numCores0)) bounds usePar numCores0
+
+-- | Dispatch-parameterized variant of 'blisGemmUpdateSIMDWithBounds'.
+blisGemmUpdateSIMDWithBoundsDispatch ::
+  forall a m e.
+  (CmdParSIMDWorker m e, TensorScalar a) =>
+  BLISDispatchSIMD m e ->
+  (Maybe Int, Maybe Int, Maybe Int) ->
+  Bool -> -- useParallel
+  Int -> -- numCores
+  Int -> -- vecWidth hint (bytes/elem, e.g. 8/16 for Float, 4/8 for Double)
+  TriTrans ->
+  TriTrans ->
+  WritebackMode ->
+  e Int64 -> -- m
+  e Int64 -> -- n
+  e Int64 -> -- k
+  e (Ptr a) -> -- A
+  e Int64 -> -- lda
+  e (Ptr a) -> -- B
+  e Int64 -> -- ldb
+  e (Ptr a) -> -- C
+  e Int64 -> -- ldc
+  m ()
+blisGemmUpdateSIMDWithBoundsDispatch disp bounds usePar numCores0 vwHint transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc =
   let numCores = max 1 numCores0
    in case (eqT @a @Float, eqT @a @Double, eqT @a @(Complex Float), eqT @a @(Complex Double)) of
         (Just Refl, _, _, _) ->
           if vwHint >= 16
-            then runStridedReal BLISFloat16 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
+            then runStridedReal disp BLISFloat16 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
             else
               if vwHint >= 8
-                then runStridedReal BLISFloat8 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
-                else runStridedReal BLISFloat4 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
+                then runStridedReal disp BLISFloat8 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
+                else runStridedReal disp BLISFloat4 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
         (_, Just Refl, _, _) ->
           if vwHint >= 8
-            then runStridedReal BLISDouble8 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
+            then runStridedReal disp BLISDouble8 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
             else
               if vwHint >= 4
-                then runStridedReal BLISDouble4 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
-                else runStridedReal BLISDouble2 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
+                then runStridedReal disp BLISDouble4 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
+                else runStridedReal disp BLISDouble2 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
         (_, _, Just Refl, _) ->
           if vwHint >= 16
-            then runStridedComplex BLISFloat16 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
+            then runStridedComplex disp BLISFloat16 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
             else
               if vwHint >= 8
-                then runStridedComplex BLISFloat8 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
-                else runStridedComplex BLISFloat4 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
+                then runStridedComplex disp BLISFloat8 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
+                else runStridedComplex disp BLISFloat4 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
         (_, _, _, Just Refl) ->
           if vwHint >= 8
-            then runStridedComplex BLISDouble8 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
+            then runStridedComplex disp BLISDouble8 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
             else
               if vwHint >= 4
-                then runStridedComplex BLISDouble4 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
-                else runStridedComplex BLISDouble2 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
-        _ -> blisGemmUpdateGeneric transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
+                then runStridedComplex disp BLISDouble4 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
+                else runStridedComplex disp BLISDouble2 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
+        _ -> bdLeadOnly (bdsBase disp) (blisGemmUpdateGeneric transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc)
 
 runStridedReal ::
   forall v a m e.
@@ -4417,6 +4812,7 @@ runStridedReal ::
     ExpSIMDFloat e v a,
     CmdSIMDMem m e v a
   ) =>
+  BLISDispatchSIMD m e ->
   BLISShape v a ->
   (Maybe Int, Maybe Int, Maybe Int) ->
   Bool ->
@@ -4434,7 +4830,7 @@ runStridedReal ::
   e (Ptr a) ->
   e Int64 ->
   m ()
-runStridedReal shape (mMaxM, mMaxN, mMaxK) usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc =
+runStridedReal disp shape (mMaxM, mMaxN, mMaxK) usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc =
   withJanusType @a @e $
     withJanusType @Int64 @e $
       withJanusType @Bool @e $ do
@@ -4456,7 +4852,7 @@ runStridedReal shape (mMaxM, mMaxN, mMaxK) usePar numCores transA transB wbMode 
                 && numCores >= 2
                 && maybe True (> mc) mMaxM
                 && maybe True (>= 16384) ((\mm nn kk -> mm * nn * kk) <$> mMaxM <*> mMaxN <*> mMaxK)
-            panelStackLim = (if canParStatic then 4096 else 16384) :: Int
+            panelStackLim = (if canParStatic || bdIsCoopGrid (bdsBase disp) then 4096 else 16384) :: Int
             mcE = fromIntegral mc :: e Int64
             nMcTiles = (mE + mcE - 1) `quotient` mcE
             runMcSlice ::
@@ -4547,7 +4943,7 @@ runStridedReal shape (mMaxM, mMaxN, mMaxK) usePar numCores transA transB wbMode 
                                     )
                                 )
                             )
-                    parallelForRangeSIMDM "tensor_blis_sgemm_upd" 0 nMcTiles grain pArgs $
+                    bdsRunRangeSIMD disp "tensor_blis_sgemm_upd" 0 nMcTiles grain pArgs $
                       \_ lo hi (LACons wA (LACons wLA (LACons wB (LACons wLB (LACons wC (LACons wLC (LACons wM (LACons wN (LACons wK LANil))))))))) ->
                         case shape of
                           BLISFloat16 -> runMcSlice wA wLA wB wLB wC wLC wM wN wK lo hi
@@ -4557,8 +4953,8 @@ runStridedReal shape (mMaxM, mMaxN, mMaxK) usePar numCores transA transB wbMode 
                           BLISDouble4 -> runMcSlice wA wLA wB wLB wC wLC wM wN wK lo hi
                           BLISDouble2 -> runMcSlice wA wLA wB wLB wC wLC wM wN wK lo hi
                 )
-                (runMcSlice aPtr lda bPtr ldb cPtr ldc mE nE kE 0 nMcTiles)
-            else runMcSlice aPtr lda bPtr ldb cPtr ldc mE nE kE 0 nMcTiles
+                (bdLeadOnly (bdsBase disp) (runMcSlice aPtr lda bPtr ldb cPtr ldc mE nE kE 0 nMcTiles))
+            else bdLeadOnly (bdsBase disp) (runMcSlice aPtr lda bPtr ldb cPtr ldc mE nE kE 0 nMcTiles)
 
 runStridedComplex ::
   forall v r m e.
@@ -4574,6 +4970,7 @@ runStridedComplex ::
     ExpSIMDFloat e v r,
     CmdSIMDMem m e v r
   ) =>
+  BLISDispatchSIMD m e ->
   BLISShape v r ->
   (Maybe Int, Maybe Int, Maybe Int) ->
   Bool ->
@@ -4591,7 +4988,7 @@ runStridedComplex ::
   e (Ptr (Complex r)) ->
   e Int64 ->
   m ()
-runStridedComplex shape (mMaxM, mMaxN, mMaxK) usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc =
+runStridedComplex disp shape (mMaxM, mMaxN, mMaxK) usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc =
   withJanusType @r @e $
     withJanusType @(Complex r) @e $
       withJanusType @Int64 @e $
@@ -4614,7 +5011,7 @@ runStridedComplex shape (mMaxM, mMaxN, mMaxK) usePar numCores transA transB wbMo
                   && numCores >= 2
                   && maybe True (> mc) mMaxM
                   && maybe True (>= 8192) ((\mm nn kk -> mm * nn * kk) <$> mMaxM <*> mMaxN <*> mMaxK)
-              panelStackLim = (if canParStatic then 4096 else 16384) :: Int
+              panelStackLim = (if canParStatic || bdIsCoopGrid (bdsBase disp) then 4096 else 16384) :: Int
               mcE = fromIntegral mc :: e Int64
               nMcTiles = (mE + mcE - 1) `quotient` mcE
               conjA = transA == ConjTrans
@@ -4753,7 +5150,7 @@ runStridedComplex shape (mMaxM, mMaxN, mMaxK) usePar numCores transA transB wbMo
                                       )
                                   )
                               )
-                      parallelForRangeSIMDM "tensor_blis_cgemm_upd" 0 nMcTiles grain pArgs $
+                      bdsRunRangeSIMD disp "tensor_blis_cgemm_upd" 0 nMcTiles grain pArgs $
                         \_ lo hi (LACons wA (LACons wLA (LACons wB (LACons wLB (LACons wC (LACons wLC (LACons wM (LACons wN (LACons wK LANil))))))))) ->
                           case shape of
                             BLISFloat16 -> runMcSliceC wA wLA wB wLB wC wLC wM wN wK lo hi
@@ -4763,8 +5160,8 @@ runStridedComplex shape (mMaxM, mMaxN, mMaxK) usePar numCores transA transB wbMo
                             BLISDouble4 -> runMcSliceC wA wLA wB wLB wC wLC wM wN wK lo hi
                             BLISDouble2 -> runMcSliceC wA wLA wB wLB wC wLC wM wN wK lo hi
                   )
-                  (runMcSliceC aRP lda bRP ldb cRP ldc mE nE kE 0 nMcTiles)
-              else runMcSliceC aRP lda bRP ldb cRP ldc mE nE kE 0 nMcTiles
+                  (bdLeadOnly (bdsBase disp) (runMcSliceC aRP lda bRP ldb cRP ldc mE nE kE 0 nMcTiles))
+              else bdLeadOnly (bdsBase disp) (runMcSliceC aRP lda bRP ldb cRP ldc mE nE kE 0 nMcTiles)
 
 -- | Portable symmetric\/Hermitian rank-@k@ update on the active triangle only:
 -- * @transA == NoTrans@: @C -= A * A^H@ (when 'WBAccumSub') / @C += A * A^H@
@@ -4901,7 +5298,29 @@ blisSyrkUpdateSIMDWithBounds ::
   e (Ptr a) -> -- C
   e Int64 -> -- ldc
   m ()
-blisSyrkUpdateSIMDWithBounds (mMaxN, mMaxK) usePar numCores vwHint uplo transA wbMode nE kE aPtr lda cPtr ldc =
+blisSyrkUpdateSIMDWithBounds bounds usePar numCores =
+  blisSyrkUpdateSIMDWithBoundsDispatch (forkJoinBLISDispatchSIMD (max 1 numCores)) bounds usePar numCores
+
+-- | Dispatch-parameterized variant of 'blisSyrkUpdateSIMDWithBounds'.
+blisSyrkUpdateSIMDWithBoundsDispatch ::
+  forall a m e.
+  (CmdParSIMDWorker m e, TensorScalar a) =>
+  BLISDispatchSIMD m e ->
+  (Maybe Int, Maybe Int) ->
+  Bool ->
+  Int ->
+  Int ->
+  TriUplo ->
+  TriTrans ->
+  WritebackMode ->
+  e Int64 -> -- n
+  e Int64 -> -- k
+  e (Ptr a) -> -- A
+  e Int64 -> -- lda
+  e (Ptr a) -> -- C
+  e Int64 -> -- ldc
+  m ()
+blisSyrkUpdateSIMDWithBoundsDispatch disp (mMaxN, mMaxK) usePar numCores vwHint uplo transA wbMode nE kE aPtr lda cPtr ldc =
   withJanusType @a @e $
     withJanusType @Int64 @e $ do
       let nb = 48 :: Int64
@@ -4920,17 +5339,18 @@ blisSyrkUpdateSIMDWithBounds (mMaxN, mMaxK) usePar numCores vwHint uplo transA w
             curI = minI nbE (nE - i0)
             aI = aBlockPtr i0
         -- Diagonal triangle block
-        blisSyrkUpdateGeneric uplo transA wbMode curI kE aI lda (ptrIndex cPtr (i0 * ldc + i0)) ldc
+        bdLeadOnly (bdsBase disp) $
+          blisSyrkUpdateGeneric uplo transA wbMode curI kE aI lda (ptrIndex cPtr (i0 * ldc + i0)) ldc
         -- Strictly off-diagonal rectangular panels via full BLIS SIMD GEMM!
         case uplo of
           LowerTri ->
             whenM_ (i0 `gt` 0) $
-              blisGemmUpdateSIMDWithBounds subBounds usePar numCores vwHint t1 t2 wbMode curI i0 kE aI lda aPtr lda (ptrIndex cPtr (i0 * ldc)) ldc
+              blisGemmUpdateSIMDWithBoundsDispatch disp subBounds usePar numCores vwHint t1 t2 wbMode curI i0 kE aI lda aPtr lda (ptrIndex cPtr (i0 * ldc)) ldc
           UpperTri -> do
             let j0 = i0 + curI
                 remN = nE - j0
             whenM_ (remN `gt` 0) $
-              blisGemmUpdateSIMDWithBounds subBounds usePar numCores vwHint t1 t2 wbMode curI remN kE aI lda (aBlockPtr j0) lda (ptrIndex cPtr (i0 * ldc + j0)) ldc
+              blisGemmUpdateSIMDWithBoundsDispatch disp subBounds usePar numCores vwHint t1 t2 wbMode curI remN kE aI lda (aBlockPtr j0) lda (ptrIndex cPtr (i0 * ldc + j0)) ldc
 
 -- | Portable symmetric\/Hermitian rank-@2k@ update on the active triangle:
 -- @C := C +/- (A * B^H + B * A^H)@ (real: @A * B^T + B * A^T@).
@@ -5051,7 +5471,29 @@ blisSyr2kUpdateSIMD ::
   e (Ptr a) -> -- C (n x n)
   e Int64 -> -- ldc
   m ()
-blisSyr2kUpdateSIMD usePar numCores vwHint uplo wbMode nE kE aPtr lda bPtr ldb cPtr ldc =
+blisSyr2kUpdateSIMD usePar numCores =
+  blisSyr2kUpdateSIMDDispatch (forkJoinBLISDispatchSIMD (max 1 numCores)) usePar numCores
+
+-- | Dispatch-parameterized variant of 'blisSyr2kUpdateSIMD'.
+blisSyr2kUpdateSIMDDispatch ::
+  forall a m e.
+  (CmdParSIMDWorker m e, TensorScalar a) =>
+  BLISDispatchSIMD m e ->
+  Bool ->
+  Int ->
+  Int ->
+  TriUplo ->
+  WritebackMode ->
+  e Int64 -> -- n
+  e Int64 -> -- k
+  e (Ptr a) -> -- A (n x k)
+  e Int64 -> -- lda
+  e (Ptr a) -> -- B (n x k)
+  e Int64 -> -- ldb
+  e (Ptr a) -> -- C (n x n)
+  e Int64 -> -- ldc
+  m ()
+blisSyr2kUpdateSIMDDispatch disp usePar numCores vwHint uplo wbMode nE kE aPtr lda bPtr ldb cPtr ldc =
   withJanusType @a @e $
     withJanusType @Int64 @e $ do
       let nb = 48 :: Int64
@@ -5067,17 +5509,18 @@ blisSyr2kUpdateSIMD usePar numCores vwHint uplo wbMode nE kE aPtr lda bPtr ldb c
             aI = ptrIndex aPtr (i0 * lda)
             bI = ptrIndex bPtr (i0 * ldb)
             subBounds = (Just (fromIntegral nb), Nothing, Nothing)
-        blisSyr2kUpdateGeneric uplo wbMode curI kE aI lda bI ldb (ptrIndex cPtr (i0 * ldc + i0)) ldc
+        bdLeadOnly (bdsBase disp) $
+          blisSyr2kUpdateGeneric uplo wbMode curI kE aI lda bI ldb (ptrIndex cPtr (i0 * ldc + i0)) ldc
         case uplo of
           LowerTri ->
             whenM_ (i0 `gt` 0) $ do
               let cBlk = ptrIndex cPtr (i0 * ldc)
-              blisGemmUpdateSIMDWithBounds subBounds usePar numCores vwHint NoTrans ConjTrans wbMode curI i0 kE aI lda bPtr ldb cBlk ldc
-              blisGemmUpdateSIMDWithBounds subBounds usePar numCores vwHint NoTrans ConjTrans wb2 curI i0 kE bI ldb aPtr lda cBlk ldc
+              blisGemmUpdateSIMDWithBoundsDispatch disp subBounds usePar numCores vwHint NoTrans ConjTrans wbMode curI i0 kE aI lda bPtr ldb cBlk ldc
+              blisGemmUpdateSIMDWithBoundsDispatch disp subBounds usePar numCores vwHint NoTrans ConjTrans wb2 curI i0 kE bI ldb aPtr lda cBlk ldc
           UpperTri -> do
             let j0 = i0 + curI
                 remN = nE - j0
             whenM_ (remN `gt` 0) $ do
               let cBlk = ptrIndex cPtr (i0 * ldc + j0)
-              blisGemmUpdateSIMDWithBounds subBounds usePar numCores vwHint NoTrans ConjTrans wbMode curI remN kE aI lda (ptrIndex bPtr (j0 * ldb)) ldb cBlk ldc
-              blisGemmUpdateSIMDWithBounds subBounds usePar numCores vwHint NoTrans ConjTrans wb2 curI remN kE bI ldb (ptrIndex aPtr (j0 * lda)) lda cBlk ldc
+              blisGemmUpdateSIMDWithBoundsDispatch disp subBounds usePar numCores vwHint NoTrans ConjTrans wbMode curI remN kE aI lda (ptrIndex bPtr (j0 * ldb)) ldb cBlk ldc
+              blisGemmUpdateSIMDWithBoundsDispatch disp subBounds usePar numCores vwHint NoTrans ConjTrans wb2 curI remN kE bI ldb (ptrIndex aPtr (j0 * lda)) lda cBlk ldc

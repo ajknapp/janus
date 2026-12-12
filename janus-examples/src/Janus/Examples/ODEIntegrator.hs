@@ -102,6 +102,7 @@ odeintDopri5WithSteps atol rtol maxSteps dyn z0 t0 ts = runTensorST $ do
   errSumRef <- newTRef (0.0 :: Expr Double)
 
   let safeEvalIdx = select (peekTRef idxRef .< nEvalE) (peekTRef idxRef) lastEvalIdx
+      writeD :: forall s. MTab s d Double -> Tab d (Expr Double) -> TensorST s ()
       writeD m tab = parForST_ @d (\i -> writeMTab m i (tab ! i))
       linComb dt wks = forIx @d $ \i ->
         foldl' (\acc (w, kTab) -> acc + lit w * (liveMTab kTab ! i)) 0.0 wks * dt

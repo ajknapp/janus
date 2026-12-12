@@ -1,5 +1,6 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
@@ -66,15 +67,15 @@ encodeStringPadded s = encodeString s <> VS.singleton 0
 
 -- | Single Wagner-Fischer cell update @dp[i, j] = min(del+1, ins+1, sub+cost)@.
 dpUpdateCell ::
-  (IxSet r, IxSet c) =>
-  MTab s (IxProd r c) Int32 ->
+  (IxSet r, IxSet c, STCanAccessMTab scope sCur sTab) =>
+  MTab sTab (IxProd r c) Int32 ->
   IxExpr r ->
   IxExpr r ->
   IxExpr c ->
   IxExpr c ->
   Expr Int32 ->
   Expr Int32 ->
-  TensorST s ()
+  TensorSTM scope sCur ()
 dpUpdateCell dp i iPrev j jPrev chA chB = do
   let m = liveMTab dp
       cost = select (chA .== chB) (0 :: Expr Int32) 1

@@ -20,6 +20,7 @@ module Janus.CSE.Interpret
   ( -- * Interpreter Environment
     CSEEnv,
     emptyCSEEnv,
+    extendCSEEnv,
 
     -- * Direct Expression & Monadic Interpreters
     interpretCSEExp,
