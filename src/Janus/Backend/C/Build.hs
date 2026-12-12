@@ -33,6 +33,7 @@ import Data.GADT.Compare
 import Data.GADT.Compare.TH (deriveGEq)
 import Data.Hashable
 import Data.IORef
+import Data.List (isPrefixOf)
 import Data.Maybe
 import Data.Some
 import qualified Data.Text as Text
@@ -184,24 +185,43 @@ janusRules key = do
         Nothing -> pure Nothing
 
     CSharedLibrary dir cc sofile cfiles cflags ldflags -> do
-      ofiles <- fetchConcurrently (fmap (\cf -> CObjectFile dir cc cf cflags) cfiles)
-      let success = all isJust ofiles
-          sofilePath = dir </> sofile
-      if not success
-        then pure Nothing
-        else liftIO $ do
-          let ofiles' = catMaybes ofiles
-          sofileExists <- liftIO $ doesPathExist sofilePath
-          if sofileExists then pure (Just sofilePath) else
-            bracketOnError
-              (openTempFile dir "janus_lib.so")
-              (\(tmpPath, hndl) -> hClose hndl >> removePathForcibly tmpPath)
-              $ \(tmpPath, hndl) -> do
-                hClose hndl
-                p <- spawnProcess (ccName cc) $ cflags <> ["-o", tmpPath] <> ofiles' <> ldflags
-                waitForProcess p >>= \case
-                  ExitSuccess -> renameFile tmpPath sofilePath >> pure (Just sofilePath)
-                  _exitFailure -> removePathForcibly tmpPath >> pure Nothing
+      let sofilePath = dir </> sofile
+      case cfiles of
+        [singleC] ->
+          Rock.fetch (CacheDir dir) >>= \case
+            Nothing -> pure Nothing
+            Just _ -> liftIO $ do
+              sofileExists <- doesPathExist sofilePath
+              if sofileExists
+                then pure (Just sofilePath)
+                else
+                  bracketOnError
+                    (openTempFile dir "janus_lib.so")
+                    (\(tmpPath, hndl) -> hClose hndl >> removePathForcibly tmpPath)
+                    $ \(tmpPath, hndl) -> do
+                      hClose hndl
+                      p <- spawnProcess (ccName cc) (cflags <> ["-o", tmpPath, dir </> singleC] <> ldflags)
+                      waitForProcess p >>= \case
+                        ExitSuccess -> renameFile tmpPath sofilePath >> pure (Just sofilePath)
+                        _exitFailure -> removePathForcibly tmpPath >> pure Nothing
+        _ -> do
+          ofiles <- fetchConcurrently (fmap (\cf -> CObjectFile dir cc cf cflags) cfiles)
+          let success = all isJust ofiles
+          if not success
+            then pure Nothing
+            else liftIO $ do
+              let ofiles' = catMaybes ofiles
+              sofileExists <- liftIO $ doesPathExist sofilePath
+              if sofileExists then pure (Just sofilePath) else
+                bracketOnError
+                  (openTempFile dir "janus_lib.so")
+                  (\(tmpPath, hndl) -> hClose hndl >> removePathForcibly tmpPath)
+                  $ \(tmpPath, hndl) -> do
+                    hClose hndl
+                    p <- spawnProcess (ccName cc) $ cflags <> ["-o", tmpPath] <> ofiles' <> ldflags
+                    waitForProcess p >>= \case
+                      ExitSuccess -> renameFile tmpPath sofilePath >> pure (Just sofilePath)
+                      _exitFailure -> removePathForcibly tmpPath >> pure Nothing
 
     CUPTXFile dir cufile major minor nvFlags -> do
       Rock.fetch (CacheDir dir) >>= \case
@@ -347,7 +367,12 @@ acquireJanusCDLWithConfig config extraCFlags extraLDFlags cfiles = do
   memoVar <- newIORef mempty
   let dir = config ^. cBuildConfigCacheDir
       cc = config ^. cBuildConfigCC
-      cflags = (config ^. cBuildConfigCFlags) <> (config ^. cBuildConfigSharedCFlags) <> extraCFlags
+      isLtoFlag f = f == "-flto" || "-flto=" `isPrefixOf` f
+      sharedFlags =
+        if length cfiles <= 1
+          then filter (not . isLtoFlag) (config ^. cBuildConfigSharedCFlags)
+          else config ^. cBuildConfigSharedCFlags
+      cflags = (config ^. cBuildConfigCFlags) <> sharedFlags <> extraCFlags
       ldflags = (config ^. cBuildConfigLDFlags) <> extraLDFlags
       hashPayload =
         foldMap Text.pack cfiles
