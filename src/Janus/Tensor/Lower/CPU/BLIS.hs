@@ -41,6 +41,7 @@ module Janus.Tensor.Lower.CPU.BLIS
     forkJoinBLISDispatch,
     forkJoinBLISDispatchSIMD,
     gridDispatchRange,
+    gridDispatchRangeNoSync,
     gridBLISDispatch,
     gridBLISDispatchSIMD,
 
@@ -324,10 +325,28 @@ data BLISDispatch m e = BLISDispatch
         m0 ()
       ) ->
       m (),
+    bdRunRangeNoSync ::
+      forall ts.
+      String ->
+      e Int64 ->
+      e Int64 ->
+      e Int64 ->
+      LocalArgs e ts ->
+      ( forall m0 e0.
+        (CmdParWorker m0 e0) =>
+        e0 Int32 ->
+        e0 Int64 ->
+        e0 Int64 ->
+        LocalArgs e0 ts ->
+        m0 ()
+      ) ->
+      m (),
     bdLeadOnly :: m () -> m (),
+    bdLeadOnlyNoSync :: m () -> m (),
     bdAcquireSharedPanel ::
       forall a.
       (Storable a, TensorScalar a) =>
+      Int -> -- pointer broadcast slot index (0..7)
       Int -> -- stack limit (used in fork-join mode)
       Int -> -- element count
       (e (Ptr a) -> m ()) ->
@@ -355,6 +374,22 @@ data BLISDispatchSIMD m e = BLISDispatchSIMD
         LocalArgs e0 ts ->
         m0 ()
       ) ->
+      m (),
+    bdsRunRangeSIMDNoSync ::
+      forall ts.
+      String ->
+      e Int64 ->
+      e Int64 ->
+      e Int64 ->
+      LocalArgs e ts ->
+      ( forall m0 e0.
+        (CmdParSIMDWorker m0 e0) =>
+        e0 Int32 ->
+        e0 Int64 ->
+        e0 Int64 ->
+        LocalArgs e0 ts ->
+        m0 ()
+      ) ->
       m ()
   }
 
@@ -366,8 +401,10 @@ forkJoinBLISDispatch ::
 forkJoinBLISDispatch maxW =
   BLISDispatch
     { bdRunRange = parallelForRangeM,
+      bdRunRangeNoSync = parallelForRangeM,
       bdLeadOnly = id,
-      bdAcquireSharedPanel = \lim nElems k -> withPanelBufferWithLimit lim nElems k,
+      bdLeadOnlyNoSync = id,
+      bdAcquireSharedPanel = \_ lim nElems k -> withPanelBufferWithLimit lim nElems k,
       bdMaxWorkers = max 1 maxW,
       bdIsCoopGrid = False
     }
@@ -380,16 +417,17 @@ forkJoinBLISDispatchSIMD ::
 forkJoinBLISDispatchSIMD maxW =
   BLISDispatchSIMD
     { bdsBase = forkJoinBLISDispatch maxW,
-      bdsRunRangeSIMD = parallelForRangeSIMDM
+      bdsRunRangeSIMD = parallelForRangeSIMDM,
+      bdsRunRangeSIMDNoSync = parallelForRangeSIMDM
     }
 
 -- | Partition @[lo, hi)@ into contiguous balanced slices across
--- @(globalTid, nThreads)@ honoring @minGrain@, execute @body@ in place with
--- ZERO nested launches, and synchronize via 'syncGrid'.
-{-# INLINABLE gridDispatchRange #-}
-gridDispatchRange ::
+-- @(globalTid, nThreads)@ honoring @minGrain@, and execute @body@ in place
+-- with ZERO nested launches and NO trailing barrier.
+{-# INLINABLE gridDispatchRangeNoSync #-}
+gridDispatchRangeNoSync ::
   forall m e.
-  (CmdJanus m e, CmdSync m) =>
+  (CmdJanus m e) =>
   e Int64 -> -- globalTid
   e Int64 -> -- nThreads
   e Int64 -> -- lo
@@ -397,7 +435,7 @@ gridDispatchRange ::
   e Int64 -> -- minGrain
   (e Int32 -> e Int64 -> e Int64 -> m ()) ->
   m ()
-gridDispatchRange gTid nThr lo hi minGrain body =
+gridDispatchRangeNoSync gTid nThr lo hi minGrain body =
   withJanusType @Int64 @e $
     withJanusType @Int32 @e $ do
       let total = hi - lo
@@ -414,7 +452,24 @@ gridDispatchRange gTid nThr lo hi minGrain body =
               chunkSz = baseSz + ifThenElse hasExtra 1 0
               chunkHi = chunkLo + chunkSz
           body (toIntegral gTid) chunkLo chunkHi
-      syncGrid
+
+-- | Partition @[lo, hi)@ into contiguous balanced slices across
+-- @(globalTid, nThreads)@ honoring @minGrain@, execute @body@ in place with
+-- ZERO nested launches, and synchronize via 'syncGrid'.
+{-# INLINABLE gridDispatchRange #-}
+gridDispatchRange ::
+  forall m e.
+  (CmdJanus m e, CmdSync m) =>
+  e Int64 -> -- globalTid
+  e Int64 -> -- nThreads
+  e Int64 -> -- lo
+  e Int64 -> -- hi
+  e Int64 -> -- minGrain
+  (e Int32 -> e Int64 -> e Int64 -> m ()) ->
+  m ()
+gridDispatchRange gTid nThr lo hi minGrain body = do
+  gridDispatchRangeNoSync gTid nThr lo hi minGrain body
+  syncGrid
 
 -- | Zero-launch cooperative grid 'BLISDispatch' running inside a single
 -- Argobots grid kernel.
@@ -424,25 +479,29 @@ gridBLISDispatch ::
   Int -> -- max workers (for per-ULT packA slot sizing)
   e Int64 -> -- globalTid
   e Int64 -> -- nThreads
-  e (Ptr (Ptr Word8)) -> -- shared pointer broadcast slot in grid scratch tail
+  e (Ptr (Ptr Word8)) -> -- shared pointer broadcast array (8 slots = 64B) in grid scratch tail
   BLISDispatch m e
-gridBLISDispatch maxW gTid nThr ptrSlot =
+gridBLISDispatch maxW gTid nThr ptrSlots =
   BLISDispatch
     { bdRunRange = \_ lo hi grain args body ->
         gridDispatchRange gTid nThr lo hi grain (\wid cLo cHi -> body wid cLo cHi args),
+      bdRunRangeNoSync = \_ lo hi grain args body ->
+        gridDispatchRangeNoSync gTid nThr lo hi grain (\wid cLo cHi -> body wid cLo cHi args),
       bdLeadOnly = \act -> do
         whenM_ (gTid `eq` 0) act
         syncGrid,
-      bdAcquireSharedPanel = \_ nElems (k :: e (Ptr a) -> m ()) ->
+      bdLeadOnlyNoSync = \act ->
+        whenM_ (gTid `eq` 0) act,
+      bdAcquireSharedPanel = \slotIdx _ nElems (k :: e (Ptr a) -> m ()) ->
         withJanusType @a @e $
           withJanusType @(Ptr Word8) @e $ do
             let nBytes = max 64 (nElems * sizeOf (undefined :: a))
+                slotP = ptrIndex ptrSlots (fromIntegral slotIdx)
             whenM_ (gTid `eq` 0) $ do
               p <- scratchAcquire (fromIntegral nBytes)
-              poke ptrSlot (fromVoidPtr p)
+              poke slotP (fromVoidPtr p)
             syncGrid
-            pRaw <- peek ptrSlot
-            syncGrid
+            pRaw <- peek slotP
             k (fromVoidPtr (toVoidPtr pRaw))
             syncGrid
             whenM_ (gTid `eq` 0) $
@@ -461,11 +520,13 @@ gridBLISDispatchSIMD ::
   e Int64 ->
   e (Ptr (Ptr Word8)) ->
   BLISDispatchSIMD m e
-gridBLISDispatchSIMD maxW gTid nThr ptrSlot =
+gridBLISDispatchSIMD maxW gTid nThr ptrSlots =
   BLISDispatchSIMD
-    { bdsBase = gridBLISDispatch maxW gTid nThr ptrSlot,
+    { bdsBase = gridBLISDispatch maxW gTid nThr ptrSlots,
       bdsRunRangeSIMD = \_ lo hi grain args body ->
-        gridDispatchRange gTid nThr lo hi grain (\wid cLo cHi -> body wid cLo cHi args)
+        gridDispatchRange gTid nThr lo hi grain (\wid cLo cHi -> body wid cLo cHi args),
+      bdsRunRangeSIMDNoSync = \_ lo hi grain args body ->
+        gridDispatchRangeNoSync gTid nThr lo hi grain (\wid cLo cHi -> body wid cLo cHi args)
     }
 
 -- | Decompose a flattened composite coordinate into source linear offset
@@ -1551,23 +1612,23 @@ runBLISSIMD disp srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched ve
                     -- scratchAcquire/aligned_alloc for small 4-16 KiB BLIS panels);
                     -- inside Argobots ULTs keep the conservative 4 KiB cap.
                     panelStackLim = if parInner || bdIsCoopGrid (bdsBase disp0) then 4096 else 16384
-                    withBatchBuf :: Int -> (e0 (Ptr a) -> m0 ()) -> m0 ()
-                    withBatchBuf nEl kCont =
+                    withBatchBuf :: Int -> Int -> (e0 (Ptr a) -> m0 ()) -> m0 ()
+                    withBatchBuf slotIdx nEl kCont =
                       if parInner
-                        then bdAcquireSharedPanel (bdsBase disp0) panelStackLim nEl kCont
+                        then bdAcquireSharedPanel (bdsBase disp0) slotIdx panelStackLim nEl kCont
                         else withPanelBufferWithLimit @a panelStackLim nEl kCont
                     withMaybeCStage :: (e0 (Ptr a) -> m0 ()) -> m0 ()
                     withMaybeCStage kCont =
                       if isEpilogueC && nKcTiles > 1
-                        then withBatchBuf (mDim * nc) kCont
+                        then withBatchBuf 2 (mDim * nc) kCont
                         else kCont oP
                     withPackBBuf :: (e0 (Ptr a) -> m0 ()) -> m0 ()
                     withPackBBuf kCont =
                       if aliasPackB
                         then kCont (ptrIndex rP bBatchOff)
-                        else withBatchBuf (kc * ncPad) kCont
+                        else withBatchBuf 0 (kc * ncPad) kCont
                 withPackBBuf $ \packB ->
-                  withBatchBuf (nPackASlots * packAPerCoreElems) $ \packAAllBuf ->
+                  withBatchBuf 1 (nPackASlots * packAPerCoreElems) $ \packAAllBuf ->
                     withMaybeCStage $ \cWorkBuf ->
                       if not parInner && not isEpilogueC && schedTallAOrder && nMcTilesTotal > 1 && nNcTiles > 1
                         then do
@@ -2257,12 +2318,12 @@ runBLISSIMD disp srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched ve
               let bGrainDef = max 1 ((bDim + numCores - 1) `div` numCores)
                   bGrain = fromIntegral (if schedGrain > 0 then min bDim schedGrain else bGrainDef) :: e Int64
                   bArgs = LACons lhsPtr (LACons rhsPtr (LACons outPtr envArgs0))
-              bdsRunRangeSIMD disp "tensor_blis_tiny_batch" 0 (fromIntegral bDim) bGrain bArgs $
+              bdsRunRangeSIMDNoSync disp "tensor_blis_tiny_batch" 0 (fromIntegral bDim) bGrain bArgs $
                 \_ bLo bHi (LACons wL (LACons wR (LACons wO wEnv))) ->
                   rangeM bLo bHi $ \bIdx ->
                     runTinyDirectBatch wEnv wL wR wO bIdx
             else
-              bdLeadOnly (bdsBase disp) $
+              bdLeadOnlyNoSync (bdsBase disp) $
                 rangeM 0 (fromIntegral bDim) $ \bIdx ->
                   runTinyDirectBatch envArgs0 lhsPtr rhsPtr outPtr bIdx
         else
@@ -2274,10 +2335,10 @@ runBLISSIMD disp srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched ve
                   let grainDef = max 1 ((totalJobs + numCores - 1) `div` numCores)
                       grain = fromIntegral (if schedGrain > 0 then min totalJobs schedGrain else grainDef) :: e Int64
                       args = LACons lhsPtr (LACons rhsPtr (LACons outPtr envArgs0))
-                  bdsRunRangeSIMD disp "tensor_blis_nc" 0 (fromIntegral totalJobs) grain args $
+                  bdsRunRangeSIMDNoSync disp "tensor_blis_nc" 0 (fromIntegral totalJobs) grain args $
                     \_ lo hi (LACons wL (LACons wR (LACons wO wEnv))) ->
                       dispatchNC wEnv wL wR wO lo hi
-                else bdLeadOnly (bdsBase disp) (dispatchNC envArgs0 lhsPtr rhsPtr outPtr 0 (fromIntegral totalJobs))
+                else bdLeadOnlyNoSync (bdsBase disp) (dispatchNC envArgs0 lhsPtr rhsPtr outPtr 0 (fromIntegral totalJobs))
         else
           if doPar && (bDim >= numCores || schedPrefersBatchPar)
             then do
@@ -2285,7 +2346,7 @@ runBLISSIMD disp srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched ve
               let bGrainDef = max 1 ((bDim + numCores - 1) `div` numCores)
                   bGrain = fromIntegral (if schedGrain > 0 then min bDim schedGrain else bGrainDef) :: e Int64
                   bArgs = LACons lhsPtr (LACons rhsPtr (LACons outPtr envArgs0))
-              bdsRunRangeSIMD disp "tensor_blis_batch" 0 (fromIntegral bDim) bGrain bArgs $
+              bdsRunRangeSIMDNoSync disp "tensor_blis_batch" 0 (fromIntegral bDim) bGrain bArgs $
                 \_ bLo bHi (LACons wL (LACons wR (LACons wO wEnv))) ->
                   rangeM bLo bHi $ \bIdx ->
                     withBLISWorkerCaps $ runSharedL3Batch (forkJoinBLISDispatchSIMD 1) False wEnv wL wR wO bIdx
@@ -2295,7 +2356,7 @@ runBLISSIMD disp srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched ve
                   rangeM 0 (fromIntegral bDim) $ \bIdx ->
                     withBLISWorkerCaps $ runSharedL3Batch disp True envArgs0 lhsPtr rhsPtr outPtr bIdx
                 else
-                  bdLeadOnly (bdsBase disp) $
+                  bdLeadOnlyNoSync (bdsBase disp) $
                     rangeM 0 (fromIntegral bDim) $ \bIdx ->
                       withBLISWorkerCaps $ runSharedL3Batch (forkJoinBLISDispatchSIMD 1) False envArgs0 lhsPtr rhsPtr outPtr bIdx
   where
@@ -2635,10 +2696,10 @@ lowerBLISContractGenericWithIODispatch disp usePar parThresh mSched pSR verts me
         then do
           let grain = fromIntegral (max 1 (totalJobs `div` 16)) :: e Int64
               args = LACons lhsPtr (LACons rhsPtr (LACons outPtr envArgs0))
-          bdRunRange disp "tensor_blis_gen" 0 (fromIntegral totalJobs) grain args $
+          bdRunRangeNoSync disp "tensor_blis_gen" 0 (fromIntegral totalJobs) grain args $
             \_ lo hi (LACons wL (LACons wR (LACons wO wEnv))) ->
               runJobs wEnv wL wR wO lo hi
-        else bdLeadOnly disp (runJobs envArgs0 lhsPtr rhsPtr outPtr 0 (fromIntegral totalJobs))
+        else bdLeadOnlyNoSync disp (runJobs envArgs0 lhsPtr rhsPtr outPtr 0 (fromIntegral totalJobs))
 
 --------------------------------------------------------------------------------
 -- 4. L1-Cache-Blocked 2D Transpose (Pointer & Virtual Producer/Consumer)
@@ -2820,10 +2881,10 @@ lowerTiledTransposeBatchedCPUWithIODispatch disp usePar parThresh numCores0 trav
           let grainDef = max 1 ((totalJobs + numCores - 1) `div` numCores)
               grain = fromIntegral (if schedGrain > 0 then min totalJobs schedGrain else grainDef) :: e Int64
               args = LACons srcPtr (LACons dstPtr envArgs0)
-          bdRunRange disp "tensor_tiled_transpose" 0 (fromIntegral totalJobs) grain args $
+          bdRunRangeNoSync disp "tensor_tiled_transpose" 0 (fromIntegral totalJobs) grain args $
             \_ lo hi (LACons wS (LACons wD wEnv)) ->
               runJobs wEnv wS wD lo hi
-        else bdLeadOnly disp (runJobs envArgs0 srcPtr dstPtr 0 (fromIntegral totalJobs))
+        else bdLeadOnlyNoSync disp (runJobs envArgs0 srcPtr dstPtr 0 (fromIntegral totalJobs))
 
 --------------------------------------------------------------------------------
 -- 5. Work-Efficient O(N) 2-Pass Reduce-Then-Scan Parallel Prefix Scan
@@ -2931,7 +2992,7 @@ lowerTwoPassAssocScanCPUDispatch disp _ emptyM injectM combineM finalizeM numCor
 
         -- Pass 3: Parallel direct scan of chunks 1..(P-1) seeded with blkTot[c - 1] -> dstPtr
         let args3 = LACons srcPtr (LACons blkTot (LACons dstPtr LANil))
-        bdRunRange disp "tensor_scan_p3" 1 (fromIntegral actualChunks) 1 args3 $
+        bdRunRangeNoSync disp "tensor_scan_p3" 1 (fromIntegral actualChunks) 1 args3 $
           \(_ :: e0 Int32) cLo cHi (LACons wSrc (LACons wOff (LACons wDst LANil))) ->
             withJanusType @a @e0 $
               withJanusType @acc @e0 $
@@ -3085,7 +3146,7 @@ runBLISDotReal disp shape usePar parThresh numCores verts meta envArgs0 inA inB 
           let nChunks = min 32 (max 2 numCores)
               chunkSz = (kDim + nChunks - 1) `div` nChunks
               actualC = (kDim + chunkSz - 1) `div` chunkSz
-          bdAcquireSharedPanel (bdsBase disp) 4096 actualC $ \partBuf -> do
+          bdAcquireSharedPanel (bdsBase disp) 0 4096 actualC $ \partBuf -> do
             let pArgs = LACons lhsPtr (LACons rhsPtr (LACons partBuf envArgs0))
             bdsRunRangeSIMD disp "tensor_blis_dot" 0 (fromIntegral actualC) 1 pArgs $
               \_ cLo cHi (LACons wL (LACons wR (LACons wP wEnv))) ->
@@ -3096,7 +3157,7 @@ runBLISDotReal disp shape usePar parThresh numCores verts meta envArgs0 inA inB 
                   BLISDouble8 -> runChunkRange chunkSz wEnv wL wR wP cLo cHi
                   BLISDouble4 -> runChunkRange chunkSz wEnv wL wR wP cLo cHi
                   BLISDouble2 -> runChunkRange chunkSz wEnv wL wR wP cLo cHi
-            bdLeadOnly (bdsBase disp) $ do
+            bdLeadOnlyNoSync (bdsBase disp) $ do
               totRef <- newRef 0
               rangeM 0 (fromIntegral actualC) $ \c -> do
                 v <- peekElemOff partBuf c
@@ -3105,7 +3166,7 @@ runBLISDotReal disp shape usePar parThresh numCores verts meta envArgs0 inA inB 
               tot <- readRef totRef
               writeBLISOutput outC envArgs0 outPtr tot 0
         else
-          bdLeadOnly (bdsBase disp) $ do
+          bdLeadOnlyNoSync (bdsBase disp) $ do
             s <- runSlice envArgs0 lhsPtr rhsPtr 0 (fromIntegral kDim)
             writeBLISOutput outC envArgs0 outPtr s 0
 
@@ -3268,7 +3329,7 @@ runBLISGemvReal disp shape usePar parThresh numCores verts meta envArgs0 inA inB
           dispatchRowsPar xPacked xBufPtr = do
             let grain = fromIntegral (max 4 ((mDim + numCores * 2 - 1) `div` (numCores * 2))) :: e Int64
                 pArgs = LACons lhsPtr (LACons xBufPtr (LACons outPtr envArgs0))
-            bdsRunRangeSIMD disp "tensor_blis_gemv" 0 (fromIntegral mDim) grain pArgs $
+            bdsRunRangeSIMDNoSync disp "tensor_blis_gemv" 0 (fromIntegral mDim) grain pArgs $
               \_ lo hi (LACons wL (LACons wR (LACons wO wEnv))) ->
                 case shape of
                   BLISFloat16 -> runRowRange xPacked wEnv wL wR wO lo hi
@@ -3280,7 +3341,7 @@ runBLISGemvReal disp shape usePar parThresh numCores verts meta envArgs0 inA inB
       if doPar
         then
           if packVirtX
-            then bdAcquireSharedPanel (bdsBase disp) 4096 kDim $ \xPackBuf -> do
+            then bdAcquireSharedPanel (bdsBase disp) 0 4096 kDim $ \xPackBuf -> do
               bdLeadOnly (bdsBase disp) $ do
                 let xSK = fromIntegral xStrideK :: e Int64
                 rangeHintM (LoopHint (Just 4) True 1) 0 (fromIntegral kDim) $ \k -> do
@@ -3289,7 +3350,7 @@ runBLISGemvReal disp shape usePar parThresh numCores verts meta envArgs0 inA inB
               dispatchRowsPar True xPackBuf
             else dispatchRowsPar False rhsPtr
         else
-          bdLeadOnly (bdsBase disp) $
+          bdLeadOnlyNoSync (bdsBase disp) $
             if packVirtX
               then withPanelBuffer @a kDim $ \xPackBuf -> do
                 let xSK = fromIntegral xStrideK :: e Int64
@@ -3412,7 +3473,7 @@ runBLISGevmReal disp shape usePar parThresh numCores verts meta envArgs0 inA inB
           dispatchColsPar xPacked xBufPtr = do
             let grain = fromIntegral (max vInt (((nDim + numCores - 1) `div` numCores + vInt - 1) `div` vInt * vInt)) :: e Int64
                 pArgs = LACons xBufPtr (LACons rhsPtr (LACons outPtr envArgs0))
-            bdsRunRangeSIMD disp "tensor_blis_gevm" 0 (fromIntegral nDim) grain pArgs $
+            bdsRunRangeSIMDNoSync disp "tensor_blis_gevm" 0 (fromIntegral nDim) grain pArgs $
               \_ lo hi (LACons wL (LACons wR (LACons wO wEnv))) ->
                 case shape of
                   BLISFloat16 -> runColRange xPacked wEnv wL wR wO lo hi
@@ -3424,7 +3485,7 @@ runBLISGevmReal disp shape usePar parThresh numCores verts meta envArgs0 inA inB
       if doPar
         then
           if packVirtX
-            then bdAcquireSharedPanel (bdsBase disp) 4096 kDim $ \xPackBuf -> do
+            then bdAcquireSharedPanel (bdsBase disp) 0 4096 kDim $ \xPackBuf -> do
               bdLeadOnly (bdsBase disp) $ do
                 let xSK = fromIntegral xStrideK :: e Int64
                 rangeHintM (LoopHint (Just 4) True 1) 0 (fromIntegral kDim) $ \k -> do
@@ -3433,7 +3494,7 @@ runBLISGevmReal disp shape usePar parThresh numCores verts meta envArgs0 inA inB
               dispatchColsPar True xPackBuf
             else dispatchColsPar False lhsPtr
         else
-          bdLeadOnly (bdsBase disp) $
+          bdLeadOnlyNoSync (bdsBase disp) $
             if packVirtX
               then withPanelBuffer @a kDim $ \xPackBuf -> do
                 let xSK = fromIntegral xStrideK :: e Int64
@@ -3624,8 +3685,8 @@ runBLISDotComplex disp shape usePar parThresh numCores verts meta envArgs0 inA i
             let nChunks = min 32 (max 2 numCores)
                 chunkSz = (kDim + nChunks - 1) `div` nChunks
                 actualC = (kDim + chunkSz - 1) `div` chunkSz
-            bdAcquireSharedPanel (bdsBase disp) 4096 actualC $ \partRe ->
-              bdAcquireSharedPanel (bdsBase disp) 4096 actualC $ \partIm -> do
+            bdAcquireSharedPanel (bdsBase disp) 0 4096 actualC $ \partRe ->
+              bdAcquireSharedPanel (bdsBase disp) 1 4096 actualC $ \partIm -> do
                 let pArgs = LACons lhsPtr (LACons rhsPtr (LACons partRe (LACons partIm envArgs0)))
                 bdsRunRangeSIMD disp "tensor_blis_cdot" 0 (fromIntegral actualC) 1 pArgs $
                   \_ cLo cHi (LACons wL (LACons wR (LACons wPR (LACons wPI wEnv)))) ->
@@ -3636,7 +3697,7 @@ runBLISDotComplex disp shape usePar parThresh numCores verts meta envArgs0 inA i
                       BLISDouble8 -> runChunkC chunkSz wEnv wL wR wPR wPI cLo cHi
                       BLISDouble4 -> runChunkC chunkSz wEnv wL wR wPR wPI cLo cHi
                       BLISDouble2 -> runChunkC chunkSz wEnv wL wR wPR wPI cLo cHi
-                bdLeadOnly (bdsBase disp) $ do
+                bdLeadOnlyNoSync (bdsBase disp) $ do
                   totR <- newRef 0
                   totI <- newRef 0
                   rangeM 0 (fromIntegral actualC) $ \c -> do
@@ -3648,7 +3709,7 @@ runBLISDotComplex disp shape usePar parThresh numCores verts meta envArgs0 inA i
                   finIm <- readRef totI
                   writeBLISOutput outC envArgs0 outPtr (mkComplex finRe finIm) 0
           else
-            bdLeadOnly (bdsBase disp) $ do
+            bdLeadOnlyNoSync (bdsBase disp) $ do
               (finRe, finIm) <- runSliceC envArgs0 lhsPtr rhsPtr 0 (fromIntegral kDim)
               writeBLISOutput outC envArgs0 outPtr (mkComplex finRe finIm) 0
 
@@ -3804,12 +3865,12 @@ runBLISGemvComplex disp shape usePar parThresh numCores verts meta envArgs0 inA 
                 pokeElemOff xImBuf xim k
         if doPar
           then
-            bdAcquireSharedPanel (bdsBase disp) 4096 kPad $ \xReBuf ->
-              bdAcquireSharedPanel (bdsBase disp) 4096 kPad $ \xImBuf -> do
+            bdAcquireSharedPanel (bdsBase disp) 0 4096 kPad $ \xReBuf ->
+              bdAcquireSharedPanel (bdsBase disp) 1 4096 kPad $ \xImBuf -> do
                 bdLeadOnly (bdsBase disp) (packX xReBuf xImBuf)
                 let grain = fromIntegral (max 4 ((mDim + numCores - 1) `div` numCores)) :: e Int64
                     pArgs = LACons lhsPtr (LACons xReBuf (LACons xImBuf (LACons outPtr envArgs0)))
-                bdsRunRangeSIMD disp "tensor_blis_cgemv" 0 (fromIntegral mDim) grain pArgs $
+                bdsRunRangeSIMDNoSync disp "tensor_blis_cgemv" 0 (fromIntegral mDim) grain pArgs $
                   \_ lo hi (LACons wL (LACons wXR (LACons wXI (LACons wO wEnv)))) ->
                     case shape of
                       BLISFloat16 -> runRowsC wEnv wL wXR wXI wO lo hi
@@ -3819,7 +3880,7 @@ runBLISGemvComplex disp shape usePar parThresh numCores verts meta envArgs0 inA 
                       BLISDouble4 -> runRowsC wEnv wL wXR wXI wO lo hi
                       BLISDouble2 -> runRowsC wEnv wL wXR wXI wO lo hi
           else
-            bdLeadOnly (bdsBase disp) $
+            bdLeadOnlyNoSync (bdsBase disp) $
               withPanelBuffer @r kPad $ \xReBuf ->
                 withPanelBuffer @r kPad $ \xImBuf -> do
                   packX xReBuf xImBuf
@@ -3987,12 +4048,12 @@ runBLISGevmComplex disp shape usePar parThresh numCores verts meta envArgs0 inA 
                 pokeElemOff xImBuf xi k
         if doPar
           then
-            bdAcquireSharedPanel (bdsBase disp) 4096 kDim $ \xReBuf ->
-              bdAcquireSharedPanel (bdsBase disp) 4096 kDim $ \xImBuf -> do
+            bdAcquireSharedPanel (bdsBase disp) 0 4096 kDim $ \xReBuf ->
+              bdAcquireSharedPanel (bdsBase disp) 1 4096 kDim $ \xImBuf -> do
                 bdLeadOnly (bdsBase disp) (packX xReBuf xImBuf)
                 let grain = fromIntegral (max blkN (((nDim + numCores - 1) `div` numCores + blkN - 1) `div` blkN * blkN)) :: e Int64
                     pArgs = LACons xReBuf (LACons xImBuf (LACons rhsPtr (LACons outPtr envArgs0)))
-                bdsRunRangeSIMD disp "tensor_blis_cgevm" 0 (fromIntegral nDim) grain pArgs $
+                bdsRunRangeSIMDNoSync disp "tensor_blis_cgevm" 0 (fromIntegral nDim) grain pArgs $
                   \_ lo hi (LACons wXR (LACons wXI (LACons wR (LACons wO wEnv)))) ->
                     case shape of
                       BLISFloat16 -> runColsC wEnv wXR wXI wR wO lo hi
@@ -4002,7 +4063,7 @@ runBLISGevmComplex disp shape usePar parThresh numCores verts meta envArgs0 inA 
                       BLISDouble4 -> runColsC wEnv wXR wXI wR wO lo hi
                       BLISDouble2 -> runColsC wEnv wXR wXI wR wO lo hi
           else
-            bdLeadOnly (bdsBase disp) $
+            bdLeadOnlyNoSync (bdsBase disp) $
               withPanelBuffer @r kDim $ \xReBuf ->
                 withPanelBuffer @r kDim $ \xImBuf -> do
                   packX xReBuf xImBuf
@@ -4070,7 +4131,7 @@ lowerBLISTraceSIMDWithIODispatch ::
   e (Ptr a) ->
   m ()
 lowerBLISTraceSIMDWithIODispatch disp _ _ _ nElems stride envArgs0 inSrc outDst srcPtr dstPtr =
-  bdLeadOnly disp $
+  bdLeadOnlyNoSync disp $
     withJanusType @a @e $
       withJanusType @Int64 @e $ do
         let sE = fromIntegral stride :: e Int64
@@ -4496,7 +4557,7 @@ runBLISComplexContract disp shape usePar parThresh numCores l2Bytes l3Bytes mSch
             let grainDef = max 1 ((totalJobs + numCores - 1) `div` numCores)
                 grain = fromIntegral (if schedGrain > 0 then min totalJobs schedGrain else grainDef) :: e Int64
                 args = LACons lhsPtr (LACons rhsPtr (LACons outPtr envArgs0))
-            bdsRunRangeSIMD disp "tensor_blis_cgemm" 0 (fromIntegral totalJobs) grain args $
+            bdsRunRangeSIMDNoSync disp "tensor_blis_cgemm" 0 (fromIntegral totalJobs) grain args $
               \_ lo hi (LACons wL (LACons wR (LACons wO wEnv))) ->
                 case shape of
                   BLISFloat16 -> runJobs wEnv wL wR wO lo hi
@@ -4505,7 +4566,7 @@ runBLISComplexContract disp shape usePar parThresh numCores l2Bytes l3Bytes mSch
                   BLISDouble8 -> runJobs wEnv wL wR wO lo hi
                   BLISDouble4 -> runJobs wEnv wL wR wO lo hi
                   BLISDouble2 -> runJobs wEnv wL wR wO lo hi
-          else bdLeadOnly (bdsBase disp) (runJobs envArgs0 lhsPtr rhsPtr outPtr 0 (fromIntegral totalJobs))
+          else bdLeadOnlyNoSync (bdsBase disp) (runJobs envArgs0 lhsPtr rhsPtr outPtr 0 (fromIntegral totalJobs))
 
 --------------------------------------------------------------------------------
 -- 8. In-Place Strided BLIS Level-3 Primitives (GEMM, SYRK/HERK, SYR2K/HER2K)
@@ -4797,7 +4858,7 @@ blisGemmUpdateSIMDWithBoundsDispatch disp bounds usePar numCores0 vwHint transA 
               if vwHint >= 4
                 then runStridedComplex disp BLISDouble4 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
                 else runStridedComplex disp BLISDouble2 bounds usePar numCores transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc
-        _ -> bdLeadOnly (bdsBase disp) (blisGemmUpdateGeneric transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc)
+        _ -> bdLeadOnlyNoSync (bdsBase disp) (blisGemmUpdateGeneric transA transB wbMode mE nE kE aPtr lda bPtr ldb cPtr ldc)
 
 runStridedReal ::
   forall v a m e.
@@ -4943,7 +5004,7 @@ runStridedReal disp shape (mMaxM, mMaxN, mMaxK) usePar numCores transA transB wb
                                     )
                                 )
                             )
-                    bdsRunRangeSIMD disp "tensor_blis_sgemm_upd" 0 nMcTiles grain pArgs $
+                    bdsRunRangeSIMDNoSync disp "tensor_blis_sgemm_upd" 0 nMcTiles grain pArgs $
                       \_ lo hi (LACons wA (LACons wLA (LACons wB (LACons wLB (LACons wC (LACons wLC (LACons wM (LACons wN (LACons wK LANil))))))))) ->
                         case shape of
                           BLISFloat16 -> runMcSlice wA wLA wB wLB wC wLC wM wN wK lo hi
@@ -4953,8 +5014,8 @@ runStridedReal disp shape (mMaxM, mMaxN, mMaxK) usePar numCores transA transB wb
                           BLISDouble4 -> runMcSlice wA wLA wB wLB wC wLC wM wN wK lo hi
                           BLISDouble2 -> runMcSlice wA wLA wB wLB wC wLC wM wN wK lo hi
                 )
-                (bdLeadOnly (bdsBase disp) (runMcSlice aPtr lda bPtr ldb cPtr ldc mE nE kE 0 nMcTiles))
-            else bdLeadOnly (bdsBase disp) (runMcSlice aPtr lda bPtr ldb cPtr ldc mE nE kE 0 nMcTiles)
+                (bdLeadOnlyNoSync (bdsBase disp) (runMcSlice aPtr lda bPtr ldb cPtr ldc mE nE kE 0 nMcTiles))
+            else bdLeadOnlyNoSync (bdsBase disp) (runMcSlice aPtr lda bPtr ldb cPtr ldc mE nE kE 0 nMcTiles)
 
 runStridedComplex ::
   forall v r m e.
@@ -5150,7 +5211,7 @@ runStridedComplex disp shape (mMaxM, mMaxN, mMaxK) usePar numCores transA transB
                                       )
                                   )
                               )
-                      bdsRunRangeSIMD disp "tensor_blis_cgemm_upd" 0 nMcTiles grain pArgs $
+                      bdsRunRangeSIMDNoSync disp "tensor_blis_cgemm_upd" 0 nMcTiles grain pArgs $
                         \_ lo hi (LACons wA (LACons wLA (LACons wB (LACons wLB (LACons wC (LACons wLC (LACons wM (LACons wN (LACons wK LANil))))))))) ->
                           case shape of
                             BLISFloat16 -> runMcSliceC wA wLA wB wLB wC wLC wM wN wK lo hi
@@ -5160,8 +5221,8 @@ runStridedComplex disp shape (mMaxM, mMaxN, mMaxK) usePar numCores transA transB
                             BLISDouble4 -> runMcSliceC wA wLA wB wLB wC wLC wM wN wK lo hi
                             BLISDouble2 -> runMcSliceC wA wLA wB wLB wC wLC wM wN wK lo hi
                   )
-                  (bdLeadOnly (bdsBase disp) (runMcSliceC aRP lda bRP ldb cRP ldc mE nE kE 0 nMcTiles))
-              else bdLeadOnly (bdsBase disp) (runMcSliceC aRP lda bRP ldb cRP ldc mE nE kE 0 nMcTiles)
+                  (bdLeadOnlyNoSync (bdsBase disp) (runMcSliceC aRP lda bRP ldb cRP ldc mE nE kE 0 nMcTiles))
+              else bdLeadOnlyNoSync (bdsBase disp) (runMcSliceC aRP lda bRP ldb cRP ldc mE nE kE 0 nMcTiles)
 
 -- | Portable symmetric\/Hermitian rank-@k@ update on the active triangle only:
 -- * @transA == NoTrans@: @C -= A * A^H@ (when 'WBAccumSub') / @C += A * A^H@
@@ -5339,7 +5400,7 @@ blisSyrkUpdateSIMDWithBoundsDispatch disp (mMaxN, mMaxK) usePar numCores vwHint 
             curI = minI nbE (nE - i0)
             aI = aBlockPtr i0
         -- Diagonal triangle block
-        bdLeadOnly (bdsBase disp) $
+        bdLeadOnlyNoSync (bdsBase disp) $
           blisSyrkUpdateGeneric uplo transA wbMode curI kE aI lda (ptrIndex cPtr (i0 * ldc + i0)) ldc
         -- Strictly off-diagonal rectangular panels via full BLIS SIMD GEMM!
         case uplo of
@@ -5509,7 +5570,7 @@ blisSyr2kUpdateSIMDDispatch disp usePar numCores vwHint uplo wbMode nE kE aPtr l
             aI = ptrIndex aPtr (i0 * lda)
             bI = ptrIndex bPtr (i0 * ldb)
             subBounds = (Just (fromIntegral nb), Nothing, Nothing)
-        bdLeadOnly (bdsBase disp) $
+        bdLeadOnlyNoSync (bdsBase disp) $
           blisSyr2kUpdateGeneric uplo wbMode curI kE aI lda bI ldb (ptrIndex cPtr (i0 * ldc + i0)) ldc
         case uplo of
           LowerTri ->

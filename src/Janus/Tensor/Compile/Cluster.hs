@@ -90,6 +90,7 @@ import Janus.Tensor.Compile.Schedule
     align64,
     analyzeSTMTabPlan,
     collectNodeInputNames,
+    exprReadsDigestOnlyAtVar,
     packIntervals,
     stMultiDirectOutMap,
     stStmtsExtraBytesWithSkip,
@@ -2461,6 +2462,14 @@ repackClusterPlanWavefront dEnv cp
             case Map.lookup d aliases of
               Just d' | d' /= d -> resolveA d'
               _ -> d
+          clusterPtInfo al rDigs = \case
+            ClusterFor _ _ nElems ixVar bs | nElems > 1 ->
+              let locSet =
+                    Set.filter
+                      (\d -> all (\(SomeClusterBinding _ _ _ _ _ e) -> exprReadsDigestOnlyAtVar al d ixVar e) bs)
+                      rDigs
+               in Just (nElems, locSet)
+            _ -> Nothing
           repackPinnedLoop pinnedDigs lp
             | not (IM.null (cpStepSlots lp)) = lp
             | otherwise =
@@ -2475,15 +2484,28 @@ repackClusterPlanWavefront dEnv cp
                       align64 $
                         foldl (\acc sl -> max acc (bsOffsetBytes sl + bsSizeBytes sl)) 0 (Map.elems pinnedSlots)
                     assignW [] _ _ acc = reverse acc
-                    assignW (cl : rest) defW readW acc =
+                    assignW (cl : rest) defInfo readW acc =
                       let rDigs = Set.map resolveL (clusterRawDeps lpAliases cl)
                           wDigs = Set.fromList [resolveL d | (d, _, _) <- clusterManifestOutputs cl]
-                          wRaw = foldl (\best d -> maybe best (\dw -> max best (dw + 1)) (Map.lookup d defW)) 0 (Set.toList rDigs)
-                          wWaw = foldl (\best d -> maybe best (\dw -> max best (dw + 1)) (Map.lookup d defW)) wRaw (Set.toList wDigs)
+                          mPt = clusterPtInfo lpAliases rDigs cl
+                          wRaw =
+                            foldl
+                              ( \best d -> case Map.lookup d defInfo of
+                                  Nothing -> best
+                                  Just (dw, mDefN) ->
+                                    case (mPt, mDefN) of
+                                      (Just (curN, locSet), Just defN)
+                                        | curN == defN && Set.member d locSet -> max best dw
+                                      _ -> max best (dw + 1)
+                              )
+                              0
+                              (Set.toList rDigs)
+                          wWaw = foldl (\best d -> maybe best (\(dw, _) -> max best (dw + 1)) (Map.lookup d defInfo)) wRaw (Set.toList wDigs)
                           w = foldl (\best d -> maybe best (\rw -> max best (rw + 1)) (Map.lookup d readW)) wWaw (Set.toList wDigs)
-                          defW' = foldl (\m d -> Map.insert d w m) defW (Set.toList wDigs)
+                          mOutN = fmap fst mPt
+                          defInfo' = foldl (\m d -> Map.insert d (w, mOutN) m) defInfo (Set.toList wDigs)
                           readW' = foldl (\m d -> Map.insertWith max d w m) readW (Set.toList rDigs)
-                       in assignW rest defW' readW' ((w, cl) : acc)
+                       in assignW rest defInfo' readW' ((w, cl) : acc)
                     wavedL = assignW (cpClusters lp) Map.empty Map.empty []
                     lastUseL =
                       foldl
@@ -2545,15 +2567,28 @@ repackClusterPlanWavefront dEnv cp
             other -> other
           cls' = map updateCl (cpClusters cp)
           assignWaves [] _ _ acc = reverse acc
-          assignWaves (cl : rest) defW readW acc =
+          assignWaves (cl : rest) defInfo readW acc =
             let rDigs = Set.map resolveA (clusterRawDeps aliases cl)
                 wDigs = Set.fromList [resolveA d | (d, _, _) <- clusterManifestOutputs cl]
-                wRaw = foldl (\best d -> maybe best (\dw -> max best (dw + 1)) (Map.lookup d defW)) 0 (Set.toList rDigs)
-                wWaw = foldl (\best d -> maybe best (\dw -> max best (dw + 1)) (Map.lookup d defW)) wRaw (Set.toList wDigs)
+                mPt = clusterPtInfo aliases rDigs cl
+                wRaw =
+                  foldl
+                    ( \best d -> case Map.lookup d defInfo of
+                        Nothing -> best
+                        Just (dw, mDefN) ->
+                          case (mPt, mDefN) of
+                            (Just (curN, locSet), Just defN)
+                              | curN == defN && Set.member d locSet -> max best dw
+                            _ -> max best (dw + 1)
+                    )
+                    0
+                    (Set.toList rDigs)
+                wWaw = foldl (\best d -> maybe best (\(dw, _) -> max best (dw + 1)) (Map.lookup d defInfo)) wRaw (Set.toList wDigs)
                 w = foldl (\best d -> maybe best (\rw -> max best (rw + 1)) (Map.lookup d readW)) wWaw (Set.toList wDigs)
-                defW' = foldl (\m d -> Map.insert d w m) defW (Set.toList wDigs)
+                mOutN = fmap fst mPt
+                defInfo' = foldl (\m d -> Map.insert d (w, mOutN) m) defInfo (Set.toList wDigs)
                 readW' = foldl (\m d -> Map.insertWith max d w m) readW (Set.toList rDigs)
-             in assignWaves rest defW' readW' ((w, cl) : acc)
+             in assignWaves rest defInfo' readW' ((w, cl) : acc)
           waved = assignWaves cls' Map.empty Map.empty []
           lastUseW =
             foldl

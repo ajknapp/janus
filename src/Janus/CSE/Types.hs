@@ -1074,6 +1074,7 @@ type Block m e = Seq.Seq (ScopeItem m e)
 -- eliminate redundant adjacent and subsumed barriers safely.
 data SyncKind
   = SyncWarp
+  | SyncBlockSmem
   | SyncBlock
   | SyncGrid
   deriving (Eq, Ord, Show)

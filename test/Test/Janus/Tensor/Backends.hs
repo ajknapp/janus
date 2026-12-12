@@ -22,7 +22,7 @@ import Control.Monad (forM_, when)
 import Control.Monad.Reader (ask)
 import Data.Functor.Identity (Identity (..))
 import Data.Int (Int64)
-import Data.List (isInfixOf, isSuffixOf)
+import Data.List (isInfixOf, isPrefixOf, isSuffixOf, tails)
 import Data.Proxy (Proxy (..))
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
@@ -40,8 +40,12 @@ import Janus.Backend.C.CUDA
     CUDADejaFuM,
     CUDAThreadInfo (..),
     CUException (..),
+    CmdSharedMem (..),
+    CmdSync (..),
     JanusCUDACSE,
+    JanusCUDAMCSE,
     launchCUDADejaFuMWith,
+    showJanusCUDA,
     withCUDALaunchCount,
   )
 import Janus.Backend.C.CUDA.Foreign (CUlaunchConfig (..), CUstream (..))
@@ -115,6 +119,7 @@ test_tensor_backends =
       testCase "Generated CUDA C++ (.cu) contains __global__, __shared__, __syncthreads" checkCUDACodegen,
       testCase "NIterate (AD + choleskySolve + LICM + nSteps=0 + HNodes) & heterogeneous (:&:) multi-output parity" checkIterateAndMultiOutParity,
       testCase "Cooperative single-kernel GPU execution (1 .cu, 1 .cubin, 1 launch, Classic & ILP)" checkCooperativeSingleKernelGPU,
+      testCase "Sync reduction & race-freedom regressions (TensorST, ContractionTree, SyncBlockSmem)" checkSyncReductionAndRaceFreedom,
       testProperty "DejaFu property: GPU tiled semiring matmul, AssocScan, Scatter & Reduce (CUDADejaFuM)" law_cudaDejaFuKernels,
       testProperty "DejaFu property: multi-threaded CPU parallel For, Contract & Atomic Scatter (ParallelDejaFuM)" law_cpuParallelDejaFu
     ]
@@ -740,18 +745,27 @@ checkCooperativeSingleKernelGPU = do
       xs32 = VS.generate 32 (\k -> sin (fromIntegral k * 0.3 :: Double))
       xs4096 = VS.generate 4096 (\k -> cos (fromIntegral k * 0.01 :: Double))
 
-  -- Verify generated CUDA C++ codegen emits exactly 1 kernel with cooperative_groups + this_grid().sync()
-  let cuStages =
-        showTensorMultiFnCUDAWithLaunch
-          ((nativeCUDACompileConfig gtx1650TiProfile) {cudaSingleKernel = True, cudaOptBackend = OptClassic})
-          emptyDimEnv
-          coopProg
-  assertEqual ("cooperative showTensorMultiFnCUDAWithLaunch must emit 1 kernel, got " <> show (length cuStages)) 1 (length cuStages)
-  let cuSrc = case cuStages of
+  -- Verify size-32 coopProg demotes to a single-block non-cooperative kernel
+  -- (gridDim = 1, __syncthreads only, zero cooperative_groups / this_grid().sync()),
+  -- while multi-block bigRedProg (size 4096) emits 1 cooperative kernel with this_grid().sync().
+  let natClassic = (nativeCUDACompileConfig gtx1650TiProfile) {cudaSingleKernel = True, cudaOptBackend = OptClassic}
+      cuStages = showTensorMultiFnCUDAWithLaunch natClassic emptyDimEnv coopProg
+  assertEqual ("coopProg showTensorMultiFnCUDAWithLaunch must emit 1 kernel, got " <> show (length cuStages)) 1 (length cuStages)
+  let (coopLaunch, cuSrc) = case cuStages of
+        [(lc, _, src)] -> (lc, src)
+        _ -> error "expected 1 kernel for coopProg"
+  assertEqual "size-32 coopProg must launch with gridDimX = 1" 1 (_cuLaunchConfigGridDimX coopLaunch)
+  assertBool "size-32 coopProg must use __syncthreads()" ("__syncthreads()" `isInfixOf` cuSrc)
+  assertBool "size-32 coopProg must NOT include cooperative_groups.h" (not ("cooperative_groups.h" `isInfixOf` cuSrc))
+  assertBool "size-32 coopProg must NOT call this_grid().sync()" (not ("this_grid().sync()" `isInfixOf` cuSrc))
+
+  let bigStages = showTensorFnCUDAWithLaunch natClassic emptyDimEnv bigRedProg
+  assertEqual ("bigRedProg showTensorFnCUDAWithLaunch must emit 1 kernel, got " <> show (length bigStages)) 1 (length bigStages)
+  let bigSrc = case bigStages of
         [(_, _, src)] -> src
         _ -> ""
-  assertBool "cooperative .cu must include cooperative_groups.h" ("cooperative_groups.h" `isInfixOf` cuSrc)
-  assertBool "cooperative .cu must call this_grid().sync()" ("this_grid().sync()" `isInfixOf` cuSrc)
+  assertBool "multi-block bigRedProg .cu must include cooperative_groups.h" ("cooperative_groups.h" `isInfixOf` bigSrc)
+  assertBool "multi-block bigRedProg .cu must call this_grid().sync()" ("this_grid().sync()" `isInfixOf` bigSrc)
 
   refF :&: refD :&: refI <- runTensorMultiIO defaultCompileConfig emptyDimEnv coopProg xs32
   refBig <- runTensorIO defaultCompileConfig emptyDimEnv bigRedProg xs4096
@@ -780,3 +794,180 @@ checkCooperativeSingleKernelGPU = do
   case eNative of
     Left (CUException _) -> pure ()
     Right () -> pure ()
+
+--------------------------------------------------------------------------------
+-- 13. Sync-Reduction & Race-Freedom Regression Tests
+--------------------------------------------------------------------------------
+
+checkSyncReductionAndRaceFreedom :: Assertion
+checkSyncReductionAndRaceFreedom = do
+  bCfg <- getBuildCfg
+  let countSub :: String -> String -> Int
+      countSub pat str = length [() | t <- tails str, pat `isPrefixOf` t]
+
+      natCuCfg = (nativeCUDACompileConfig gtx1650TiProfile) {cudaSingleKernel = True, cudaOptBackend = OptClassic}
+      dfCuCfg = defaultCUDACompileConfig {cudaBlockSize = 8, cudaTileDim = 2, cudaSingleKernel = True, cudaOptBackend = OptClassic}
+      cDefCfg = defaultCompileConfig {ccUseParallel = True, ccOptBackend = OptClassic}
+      cParCfg = defaultCompileConfig {ccParallelThreshold = 1, ccUseParallel = True, ccOptBackend = OptClassic}
+
+  -- 1) TensorST with N=1 parForST_: zero barriers on both C and CUDA
+  let stSize1Prog :: Tab (IxFin 4) (Expr Double) -> Tab (IxFin 4) (Expr Double)
+      stSize1Prog xs = runTensorST $ do
+        m <- newMTab xs
+        parForST_ @(IxFin 1) $ \_ -> do
+          v0 <- readMTab m (IxOrd 0)
+          writeMTab m (IxOrd 0) (v0 * 2.0 + 1.0)
+        freezeMTab m
+      v4 = VS.fromList [1.5, -2.0, 3.0, 4.5 :: Double]
+  cSrc1 <- showTensorFnC cParCfg emptyDimEnv "st_size1" stSize1Prog
+  assertEqual "N=1 parForST_ C must emit 0 janus_abt_sync_grid" 0 (countSub "janus_abt_sync_grid(janus_tctx)" cSrc1)
+  let cuSrc1 = concatMap (\(_, _, s) -> s) (showTensorFnCUDAWithLaunch natCuCfg emptyDimEnv stSize1Prog)
+  assertEqual "N=1 parForST_ CUDA must emit 0 __syncthreads()" 0 (countSub "__syncthreads()" cuSrc1)
+  assertEqual "N=1 parForST_ CUDA must emit 0 this_grid().sync()" 0 (countSub "this_grid().sync()" cuSrc1)
+  r1IO <- runTensorIO cDefCfg emptyDimEnv stSize1Prog v4
+  r1C <- runTensorC bCfg cParCfg emptyDimEnv stSize1Prog v4
+  r1CU <- runTensorCUDAIO dfCuCfg emptyDimEnv stSize1Prog v4
+  (e1DF, _) <- runTensorCUDADejaFu dfCuCfg emptyDimEnv stSize1Prog v4
+  r1DF <- either (\c -> assertFailure ("N=1 parForST_ CUDADejaFu failed: " <> show c)) pure e1DF
+  assertVecApprox "N=1 parForST_ C" 1e-12 r1IO r1C
+  assertVecApprox "N=1 parForST_ CUDAIO" 1e-12 r1IO r1CU
+  assertVecApprox "N=1 parForST_ CUDADejaFu" 1e-12 r1IO r1DF
+
+  -- 2) TensorST with read-only whileSTM after a parallel write: barrier hoisted
+  --    before the while loop (0 barriers inside while) + DejaFu race-freedom
+  let stWhileROProg :: Tab (IxFin 16) (Expr Double) -> Tab (IxFin 16) (Expr Double)
+      stWhileROProg xs = runTensorST $ do
+        m <- newMTab xs
+        parForST_ @(IxFin 16) $ \i -> do
+          v <- readMTab m i
+          writeMTab m i (v * 2.0 + 0.5)
+        kRef <- newTRef (0 :: Expr Int64)
+        accRef <- newTRef (0.0 :: Expr Double)
+        whileSTM (readTRef kRef >>= \k -> pure (k .< 16)) $ do
+          k <- readTRef kRef
+          v <- readMTab m (IxOrd k)
+          modifyTRef accRef (+ v)
+          writeTRef kRef (k + 1)
+        tot <- readTRef accRef
+        parForST_ @(IxFin 16) $ \i -> do
+          v <- readMTab m i
+          writeMTab m i (v + tot * 0.1)
+        freezeMTab m
+      v16 = VS.generate 16 (\k -> fromIntegral (k - 7) * 0.25 + 0.5 :: Double)
+      extractWhileBody :: String -> String
+      extractWhileBody s =
+        case dropWhile (not . ("while" `isPrefixOf`)) (tails s) of
+          [] -> ""
+          (w : _) ->
+            let afterBrace = drop 1 (dropWhile (/= '{') w)
+                go :: Int -> String -> String
+                go _ [] = []
+                go 0 _ = []
+                go d ('{' : cs) = '{' : go (d + 1) cs
+                go d ('}' : cs) = if d == 1 then "" else '}' : go (d - 1) cs
+                go d (c : cs) = c : go d cs
+             in go 1 afterBrace
+  cSrc2 <- showTensorFnC cParCfg emptyDimEnv "st_while_ro" stWhileROProg
+  assertEqual "Read-only whileSTM C must emit 0 syncs inside while body" 0 (countSub "janus_abt_sync_grid(janus_tctx)" (extractWhileBody cSrc2))
+  let cuSrc2 = concatMap (\(_, _, s) -> s) (showTensorFnCUDAWithLaunch natCuCfg emptyDimEnv stWhileROProg)
+  assertEqual "Read-only whileSTM CUDA must emit 0 __syncthreads() inside while body" 0 (countSub "__syncthreads()" (extractWhileBody cuSrc2))
+  r2IO <- runTensorIO cDefCfg emptyDimEnv stWhileROProg v16
+  r2C <- runTensorC bCfg cParCfg emptyDimEnv stWhileROProg v16
+  r2CU <- runTensorCUDAIO dfCuCfg emptyDimEnv stWhileROProg v16
+  (e2CPU, _) <- runTensorDejaFu cParCfg 4 emptyDimEnv stWhileROProg v16
+  r2CPU <- either (\c -> assertFailure ("Read-only whileSTM CPU DejaFu failed: " <> show c)) pure e2CPU
+  (e2GPU, _) <- runTensorCUDADejaFu dfCuCfg emptyDimEnv stWhileROProg v16
+  r2GPU <- either (\c -> assertFailure ("Read-only whileSTM CUDA DejaFu failed: " <> show c)) pure e2GPU
+  assertVecApprox "Read-only whileSTM C" 1e-11 r2IO r2C
+  assertVecApprox "Read-only whileSTM CUDAIO" 1e-11 r2IO r2CU
+  assertVecApprox "Read-only whileSTM CPU DejaFu" 1e-11 r2IO r2CPU
+  assertVecApprox "Read-only whileSTM CUDA DejaFu" 1e-11 r2IO r2GPU
+
+  -- 3) Consecutive same-index parForST_ of equal size N: 0 barriers between them
+  let stSameIdxProg :: Tab (IxFin 16) (Expr Double) -> Tab (IxFin 16) (Expr Double)
+      stSameIdxProg xs = runTensorST $ do
+        m <- newMTab xs
+        parForST_ @(IxFin 16) $ \i -> do
+          v <- readMTab m i
+          writeMTab m i (v * 3.0 + 1.0)
+        parForST_ @(IxFin 16) $ \i -> do
+          v <- readMTab m i
+          writeMTab m i (v * 0.5 - 2.0)
+        freezeMTab m
+  cSrc3 <- showTensorFnC cParCfg emptyDimEnv "st_same_idx" stSameIdxProg
+  assertEqual "Consecutive same-index parForST_ C must emit 0 janus_abt_sync_grid" 0 (countSub "janus_abt_sync_grid(janus_tctx)" cSrc3)
+  let cuSrc3 = concatMap (\(_, _, s) -> s) (showTensorFnCUDAWithLaunch natCuCfg emptyDimEnv stSameIdxProg)
+  assertEqual "Consecutive same-index parForST_ CUDA must emit 0 __syncthreads()" 0 (countSub "__syncthreads()" cuSrc3)
+  r3IO <- runTensorIO cDefCfg emptyDimEnv stSameIdxProg v16
+  r3C <- runTensorC bCfg cParCfg emptyDimEnv stSameIdxProg v16
+  (e3CPU, _) <- runTensorDejaFu cParCfg 4 emptyDimEnv stSameIdxProg v16
+  r3CPU <- either (\c -> assertFailure ("Same-index parForST_ CPU DejaFu failed: " <> show c)) pure e3CPU
+  (e3GPU, _) <- runTensorCUDADejaFu dfCuCfg emptyDimEnv stSameIdxProg v16
+  r3GPU <- either (\c -> assertFailure ("Same-index parForST_ CUDA DejaFu failed: " <> show c)) pure e3GPU
+  assertVecApprox "Same-index parForST_ C" 1e-12 r3IO r3C
+  assertVecApprox "Same-index parForST_ CPU DejaFu" 1e-12 r3IO r3CPU
+  assertVecApprox "Same-index parForST_ CUDA DejaFu" 1e-12 r3IO r3GPU
+
+  -- 4) Multi-step small ContractionTree (max dim <= blkSz & below CPU threshold):
+  --    0 this_grid().sync() on CUDA and 0 janus_abt_sync_grid on C
+  let smallContractProg ::
+        Tab (IxProd (IxFin 3) (IxFin 4)) (Expr Double) ->
+        Tab (IxProd (IxFin 4) (IxFin 2)) (Expr Double) ->
+        Tab (IxProd (IxFin 2) (IxFin 3)) (Expr Double) ->
+        Tab (IxProd (IxFin 3) (IxFin 3)) (Expr Double)
+      smallContractProg a b c =
+        let m = letTab (contract3 @StandardSR a b c)
+         in forIx (\p -> (m ! p) + 1.0)
+      aV = VS.generate 12 (\i -> fromIntegral (i + 1) * 0.25) :: VS.Vector Double
+      bV = VS.generate 8 (\i -> fromIntegral (i + 1) * 0.5 - 1.0) :: VS.Vector Double
+      cV = VS.generate 6 (\i -> fromIntegral (i + 1) * 0.3) :: VS.Vector Double
+  cSrc4 <- showTensorFnC cDefCfg emptyDimEnv "small_contract3" smallContractProg
+  assertEqual "Small ContractionTree C must emit 0 janus_abt_sync_grid" 0 (countSub "janus_abt_sync_grid(janus_tctx)" cSrc4)
+  let cuStages4 = showTensorFnCUDAWithLaunch natCuCfg emptyDimEnv smallContractProg
+      cuSrc4 = concatMap (\(_, _, s) -> s) cuStages4
+  assertEqual "Small ContractionTree CUDA must emit 1 kernel" 1 (length cuStages4)
+  assertEqual "Small ContractionTree CUDA must emit 0 this_grid().sync()" 0 (countSub "this_grid().sync()" cuSrc4)
+  r4IO <- runTensorIO cDefCfg emptyDimEnv smallContractProg aV bV cV
+  r4C <- runTensorC bCfg cDefCfg emptyDimEnv smallContractProg aV bV cV
+  r4CU <- runTensorCUDAIO dfCuCfg emptyDimEnv smallContractProg aV bV cV
+  (e4DF, _) <- runTensorCUDADejaFu dfCuCfg emptyDimEnv smallContractProg aV bV cV
+  r4DF <- either (\c -> assertFailure ("Small ContractionTree CUDADejaFu failed: " <> show c)) pure e4DF
+  assertVecApprox "Small ContractionTree C" 1e-11 r4IO r4C
+  assertVecApprox "Small ContractionTree CUDAIO" 1e-11 r4IO r4CU
+  assertVecApprox "Small ContractionTree CUDADejaFu" 1e-11 r4IO r4DF
+
+  -- 5) SyncBlockSmem lazy shared-memory arena release pass in Janus.CSE.Optimize
+  let touchSmem :: JanusCUDACSE (Ptr Double) -> JanusCUDAMCSE ()
+      touchSmem outP = do
+        ti <- ask
+        let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: JanusCUDACSE Int64
+        withSharedArray (Proxy @32) $ \(s :: JanusCUDACSE (Ptr Double)) -> do
+          pokeElemOff s (1.0 :: JanusCUDACSE Double) tid
+          v <- peekElemOff s tid
+          pokeElemOff outP v tid
+          syncBlockSmem
+      kRetSrc = showJanusCUDA "smem_ret" touchSmem
+      kGridSrc =
+        showJanusCUDA "smem_grid" $ \(outP :: JanusCUDACSE (Ptr Double)) -> do
+          touchSmem outP
+          syncGrid
+          touchSmem outP
+      kTwoSrc =
+        showJanusCUDA "smem_two" $ \(outP :: JanusCUDACSE (Ptr Double)) -> do
+          touchSmem outP
+          touchSmem outP
+      kLoopNoSyncSrc =
+        showJanusCUDA "smem_loop_nosync" $ \(outP :: JanusCUDACSE (Ptr Double)) ->
+          rangeM 0 (4 :: JanusCUDACSE Int64) $ \_ ->
+            touchSmem outP
+      kLoopGridSyncSrc =
+        showJanusCUDA "smem_loop_gridsync" $ \(outP :: JanusCUDACSE (Ptr Double)) ->
+          rangeM 0 (4 :: JanusCUDACSE Int64) $ \_ -> do
+            touchSmem outP
+            syncGrid
+  assertEqual "SyncBlockSmem before kernel return must drop" 0 (countSub "__syncthreads()" kRetSrc)
+  assertEqual "SyncBlockSmem before SyncGrid must drop" 0 (countSub "__syncthreads()" kGridSrc)
+  assertEqual "SyncBlockSmem before SyncGrid keeps SyncGrid" 1 (countSub "this_grid().sync()" kGridSrc)
+  assertEqual "SyncBlockSmem before second withSharedArray must keep 1 (drop 2nd)" 1 (countSub "__syncthreads()" kTwoSrc)
+  assertEqual "SyncBlockSmem inside loop without other barrier must keep 1" 1 (countSub "__syncthreads()" kLoopNoSyncSrc)
+  assertEqual "SyncBlockSmem inside loop followed by SyncGrid must drop" 0 (countSub "__syncthreads()" kLoopGridSyncSrc)

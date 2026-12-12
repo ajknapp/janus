@@ -573,10 +573,15 @@ testCholeskyAllTypesAndBackends = do
   lDynDF <- either (\c -> assertFailure ("Cholesky CUDADejaFu failed: " <> show c)) pure eDF
   assertVecCloseCD "Cholesky Dyn Complex C vs CUDADejaFu" 1e-11 lDynC lDynDF
 
-  -- Inspect generated CUDA code for complex Cholesky: __syncthreads() present, no _Complex!
-  let cudaSrc = unlines (showTensorCUDA cuCfg emptyDimEnv ["A"] (cholesky (inputTab @(IxProd (IxFin 5) (IxFin 5)) @(Complex Double) "A")))
-  assertBool "CUDA Cholesky emits __syncthreads" ("__syncthreads" `isInfixOf` cudaSrc)
-  assertBool "CUDA Cholesky avoids C11 _Complex" (not ("_Complex" `isInfixOf` cudaSrc))
+  -- Inspect generated CUDA code for complex Cholesky: tiny 5x5 runs serial on
+  -- thread 0 (0 __syncthreads), while cooperative 16x16 emits __syncthreads(),
+  -- and both avoid C11 _Complex!
+  let cudaSrcSmall = unlines (showTensorCUDA cuCfg emptyDimEnv ["A"] (cholesky (inputTab @(IxProd (IxFin 5) (IxFin 5)) @(Complex Double) "A")))
+      cudaSrc = unlines (showTensorCUDA cuCfg emptyDimEnv ["A"] (cholesky (inputTab @(IxProd (IxFin 16) (IxFin 16)) @(Complex Double) "A")))
+  assertBool "CUDA tiny 5x5 Cholesky avoids __syncthreads" (not ("__syncthreads" `isInfixOf` cudaSrcSmall))
+  assertBool "CUDA tiny 5x5 Cholesky avoids C11 _Complex" (not ("_Complex" `isInfixOf` cudaSrcSmall))
+  assertBool "CUDA 16x16 Cholesky emits __syncthreads" ("__syncthreads" `isInfixOf` cudaSrc)
+  assertBool "CUDA 16x16 Cholesky avoids C11 _Complex" (not ("_Complex" `isInfixOf` cudaSrc))
 
 --------------------------------------------------------------------------------
 -- 5. LU Decomposition with Partial Pivoting (GETRF)
@@ -791,10 +796,14 @@ testEighAllTypesAndBackends = do
       checkEighComplex "eigh Dyn Complex CUDADejaFu" 1e-10 4 aDyn (unwrapVec @Double wDFb) (unwrapVec @(Complex Double) qDFb)
     _ -> assertFailure "Expected 2 outputs from eigh CUDADejaFu"
 
-  -- 6) Codegen inspection: verify C code has SIMD intrinsics and CUDA code has __syncthreads & no _Complex
-  let cudaSrc = unlines (showTensorCUDA cuCfg emptyDimEnv ["A"] (fst (eigh (inputTab @(IxProd (IxFin 6) (IxFin 6)) @(Complex Double) "A"))))
-  assertBool "CUDA eigh emits __syncthreads" ("__syncthreads" `isInfixOf` cudaSrc)
-  assertBool "CUDA eigh avoids C11 _Complex" (not ("_Complex" `isInfixOf` cudaSrc))
+  -- 6) Codegen inspection: tiny 6x6 eigh runs serial on thread 0 (0 __syncthreads),
+  -- while cooperative 16x16 eigh emits __syncthreads, and both avoid C11 _Complex
+  let cudaSrcSmall = unlines (showTensorCUDA cuCfg emptyDimEnv ["A"] (fst (eigh (inputTab @(IxProd (IxFin 6) (IxFin 6)) @(Complex Double) "A"))))
+      cudaSrc = unlines (showTensorCUDA cuCfg emptyDimEnv ["A"] (fst (eigh (inputTab @(IxProd (IxFin 16) (IxFin 16)) @(Complex Double) "A"))))
+  assertBool "CUDA tiny 6x6 eigh avoids __syncthreads" (not ("__syncthreads" `isInfixOf` cudaSrcSmall))
+  assertBool "CUDA tiny 6x6 eigh avoids C11 _Complex" (not ("_Complex" `isInfixOf` cudaSrcSmall))
+  assertBool "CUDA 16x16 eigh emits __syncthreads" ("__syncthreads" `isInfixOf` cudaSrc)
+  assertBool "CUDA 16x16 eigh avoids C11 _Complex" (not ("_Complex" `isInfixOf` cudaSrc))
 
 --------------------------------------------------------------------------------
 -- 7. Analytic Automatic Differentiation (Real, Complex Wirtinger, 2nd-Order)

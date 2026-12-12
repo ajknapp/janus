@@ -178,13 +178,15 @@ import Janus.Tensor.Compile.LoopSchedule
 import Janus.Tensor.Compile.Schedule
   ( BufferSlot (..),
     ContractScratchPlan (..),
+    ContractStepSrc (..),
+    ContractWaveStep (..),
     STMTabPlan (..),
     ScheduledPlan (..),
     SomeStage (..),
     adjustPlanForCPUScanScratch,
     analyzeSTMTabPlan,
     emptySTMTabPlan,
-    planContractScratch,
+    planContractWavefront,
     repackPlanWavefront,
     scheduleMultiNodes,
     scheduleNode,
@@ -261,9 +263,12 @@ import Janus.Tensor.Lower.CPU.BLIS
     blisGemmUpdateSIMDWithBoundsDispatch,
     blisSyrkUpdateGeneric,
     blisSyrkUpdateSIMDWithBoundsDispatch,
+    forkJoinBLISDispatch,
+    forkJoinBLISDispatchSIMD,
     gridBLISDispatch,
     gridBLISDispatchSIMD,
     gridDispatchRange,
+    gridDispatchRangeNoSync,
     lowerBLISContractGenericWithIODispatch,
     lowerBLISContractSIMDWithIODispatch,
     lowerBLISTraceSIMDWithIODispatch,
@@ -301,6 +306,7 @@ import Janus.Tensor.Lower.CPU.Core
     buildCInputMap,
     collectBindingsScalarNodes,
     collectExprScalarNodes,
+    collectSTMTabShapes,
     compileClusterBindings,
     compileConfigCacheKey,
     compileExpr1,
@@ -318,7 +324,6 @@ import Janus.Tensor.Lower.CPU.Core
     digestPhysicalSize,
     estClusterBindingsWork,
     estExprWork,
-    estSTStmtsWork,
     evalClusterBindings,
     evalExprE,
     evalHoistedGuardsCPU,
@@ -370,6 +375,7 @@ import Janus.Tensor.Lower.CPU.Core
     sfSnd,
     shouldUseKoggeStoneCPU,
     splitPreparedNodeInvariant,
+    stContractStaticBounds,
     tryEvalConstSmallTable,
     withEnvLocalArgs,
     withHostInputPtrs,
@@ -381,22 +387,33 @@ import Janus.Tensor.Lower.CPU.Core
 import Janus.Tensor.Lower.GridSync
   ( GridMemRegion (..),
     GridStageAccess (..),
+    STAccessLoc (..),
     STSyncState (..),
+    STSyncTarget (..),
     exprReadMTabs,
     exprReadsDigestOnlyAtVar,
     isCoalesceableSerialST,
+    iterStepScalarDigestsByName,
     ixReadMTabs,
     resolveDigestAlias,
     scheduleGridWaves,
-    stContractSliceMTabs,
+    stContractAccessLocs,
+    stDowngradeSlices,
+    stForPreSyncNeeded,
+    stHasDirtyW,
     stHasHazard,
+    stHasHazardLoc,
+    stLocMapFromSet,
     stMultiOutsDirty,
     stMultiOutsNeedCopy,
+    stNewMTabAccessLocs,
+    stParForAccessLocs,
     stStmtsExitState,
-    stSyncAfter,
+    stSyncAfterLoc,
     stSyncEmpty,
     stSyncJoin,
-    stSyncMark,
+    stSyncMarkLoc,
+    stWhilePreSyncNeeded,
     stmtsReadWriteMTabs,
   )
 import Janus.Tensor.Lower.Vectorize
@@ -472,52 +489,108 @@ combineGridModes a b = case (a, b) of
 
 -- | Maximum number of parallel work units exposed by an ST statement list.
 stStmtsParUnits :: CompileConfig -> DimEnv -> [STStmt] -> Int
-stStmtsParUnits cfg dEnv = foldl' max 0 . map go
+stStmtsParUnits cfg dEnv stms0 = goList False stms0
   where
     parThresh = ccParallelThreshold cfg
     workThresh = max 2048 (parThresh * 4)
-    go = \case
+    tabShapes = collectSTMTabShapes dEnv stms0
+    maxTabDim =
+      let dims = [max r c | (_, Just (r, c)) <- IM.elems tabShapes]
+       in if null dims then 32 else foldl' max 1 dims
+    estLoopBoundWork :: [STStmt] -> Int
+    estLoopBoundWork = min 100000 . sum . map goW
+      where
+        goW = \case
+          STNewRef _ e -> 2 + estExprWork dEnv e
+          STWriteRef _ e -> 2 + estExprWork dEnv e
+          STNewMTab _ sh _ -> min 10000 (sixEvalSize dEnv sh)
+          STWriteMTab _ _ _ e -> 4 + estExprWork dEnv e
+          STFor sh _ b -> min 100000 (max 1 (sixEvalSize dEnv sh) * max 4 (sum (map goW b)))
+          STParFor sh _ b -> min 100000 (max 1 (sixEvalSize dEnv sh) * max 4 (sum (map goW b)))
+          STWhile _ b -> min 100000 (min 32 (max 4 maxTabDim) * max 4 (sum (map goW b)))
+          STWhen _ b -> max 4 (sum (map goW b))
+          STReduce _ sh _ e _ -> min 100000 (max 1 (sixEvalSize dEnv sh) * max 4 (estExprWork dEnv e))
+          STContractUpdate _ _ sA sB sC _ ->
+            case stContractStaticBounds dEnv tabShapes sA sB sC of
+              (Just m, Just n, Just k) -> m * n * max 1 k
+              _ -> 4096
+    goList inLoop = foldl' max 0 . map (go inLoop)
+    go inLoop = \case
       STParFor sh _ body ->
         let n = sixEvalSize dEnv sh
-            w = estSTStmtsWork dEnv body
-         in if n >= 2 && (n >= parThresh || n * w >= workThresh) then n else 0
+            w = estLoopBoundWork body
+            effWorkThresh = if inLoop then max 16384 (parThresh * 32) else workThresh
+         in if n >= 2 && (n >= parThresh || n * w >= effWorkThresh) then n else 0
       STReduce _ sh _ bodyE _ ->
         let n = sixEvalSize dEnv sh
             w = estExprWork dEnv bodyE
-         in if n >= 2 && (n >= parThresh || n * w >= workThresh) then n else 0
+            effWorkThresh = if inLoop then max 16384 (parThresh * 32) else workThresh
+         in if n >= 2 && (n >= parThresh || n * w >= effWorkThresh) then n else 0
       STNewRef _ (EReduce _ _ sh _ bodyE) ->
         let n = sixEvalSize dEnv sh
             w = estExprWork dEnv bodyE
-         in if n >= 2 && (n >= parThresh || n * w >= workThresh) then n else 0
+            effWorkThresh = if inLoop then max 16384 (parThresh * 32) else workThresh
+         in if n >= 2 && (n >= parThresh || n * w >= effWorkThresh) then n else 0
       STWriteRef _ (EReduce _ _ sh _ bodyE) ->
         let n = sixEvalSize dEnv sh
             w = estExprWork dEnv bodyE
-         in if n >= 2 && (n >= parThresh || n * w >= workThresh) then n else 0
+            effWorkThresh = if inLoop then max 16384 (parThresh * 32) else workThresh
+         in if n >= 2 && (n >= parThresh || n * w >= effWorkThresh) then n else 0
       STNewMTab _ sh _ ->
         let n = sixEvalSize dEnv sh
          in if n >= max 1024 parThresh then n else 0
-      STContractUpdate {} -> max 8 (cpuNumCores (ccHardwareProfile cfg))
-      STFor _ _ body -> stStmtsParUnits cfg dEnv body
-      STWhile _ body -> stStmtsParUnits cfg dEnv body
-      STWhen _ body -> stStmtsParUnits cfg dEnv body
+      STContractUpdate _ _ sA sB sC _ ->
+        case stContractStaticBounds dEnv tabShapes sA sB sC of
+          (Just m, Just n, Just k)
+            | m * n <= max 1024 parThresh && m * n * max 1 k <= max 32768 (workThresh * 16) -> 0
+          _ -> max 8 (cpuNumCores (ccHardwareProfile cfg))
+      STFor sh _ body -> if sixEvalSize dEnv sh > 0 then goList True body else 0
+      STWhile _ body -> goList True body
+      STWhen _ body -> goList inLoop body
       _ -> 0
 
 stStmtsHasCoopWork :: CompileConfig -> DimEnv -> [STStmt] -> Bool
 stStmtsHasCoopWork cfg dEnv stms =
-  any go stms
-  where
-    parThresh = ccParallelThreshold cfg
-    go = \case
-      STParFor {} -> True
-      STReduce {} -> True
-      STContractUpdate {} -> True
-      STNewRef _ (EReduce {}) -> True
-      STWriteRef _ (EReduce {}) -> True
-      STNewMTab _ sh _ -> sixEvalSize dEnv sh >= max 1024 parThresh
-      STFor _ _ b -> any go b
-      STWhile _ b -> any go b
-      STWhen _ b -> any go b
-      _ -> False
+  stStmtsParUnits cfg dEnv stms >= 2
+
+-- | True when a flat CPU loop of size @nElems@ and per-element work @bodyWork@
+-- meets the CPU parallelization threshold.
+cpuShouldParFor :: CompileConfig -> Int -> Int -> Bool
+cpuShouldParFor cfg nElems bodyWork =
+  let parThresh = ccParallelThreshold cfg
+      workThresh = max 2048 (parThresh * 4)
+   in ccUseParallel cfg && nElems >= 2 && (nElems >= parThresh || nElems * bodyWork >= workThresh)
+
+-- | True when any step of a 'ContractionTree' exceeds the CPU parallelization
+-- threshold (matching BLIS's internal parallelization cutoffs).
+contractTreeShouldParCPU :: CompileConfig -> Hypergraph -> ContractSpec i a -> Maybe ContractionTree -> Int -> Bool
+contractTreeShouldParCPU cfg hg spec mTree nOut =
+  let parThresh = ccParallelThreshold cfg
+      workThresh = max 2048 (parThresh * 4)
+      verts = hgVerts hg
+      opArr = IM.fromList (zip [0 ..] (csOperands spec))
+      stepPar = \case
+        CLeaf eid survLs ->
+          case IM.lookup eid opArr of
+            Just (ContractOperand _ rawLs) | rawLs == survLs -> False
+            Just (ContractOperand _ rawLs) ->
+              let outN = product [IM.findWithDefault 1 v verts | v <- survLs]
+                  cN = product [IM.findWithDefault 1 v verts | v <- rawLs, v `notElem` survLs]
+               in outN >= parThresh || outN * cN >= workThresh * 4
+            Nothing -> True
+        CBinary meta l r ->
+          let bDim = product [IM.findWithDefault 1 v verts | v <- bsBatch meta]
+              mDim = product [IM.findWithDefault 1 v verts | v <- bsM meta]
+              nDim = product [IM.findWithDefault 1 v verts | v <- bsN meta]
+              kDim = product [IM.findWithDefault 1 v verts | v <- bsK meta]
+              stepOut = bDim * mDim * nDim
+              flops = stepOut * max 1 kDim
+           in stepOut >= parThresh || flops >= workThresh * 4 || stepPar l || stepPar r
+   in ccUseParallel cfg && case mTree of
+        Just tr -> stepPar tr
+        Nothing ->
+          let totOp = foldl' max nOut (IM.elems verts)
+           in nOut >= parThresh || totOp * nOut >= workThresh * 4
 
 accumStmtsParUnits :: CompileConfig -> DimEnv -> [AccumStmt i a] -> Int
 accumStmtsParUnits cfg dEnv = foldl' max 0 . map go
@@ -549,7 +622,7 @@ planCPUGridMode cfg dEnv plan =
     stageParUnits = \case
       SomeKernelStage {} -> 0
       SomeSTMultiStage _ call _ _ -> stStmtsParUnits cfg dEnv (smcStmts call)
-      SomeStage _ node nElems _ _ _ -> case node of
+      SomeStage _ node nElems _ mTree _ -> case node of
         NInput {} -> 0
         NAnnotate {} -> if nElems >= parThresh then nElems else 0
         NFor _ _ v body ->
@@ -570,14 +643,19 @@ planCPUGridMode cfg dEnv plan =
         NAssocScan {} -> if shouldUseKoggeStoneCPU cfg nElems then min 32 (max 2 (nElems `div` 256)) else 0
         NContract _ _ spec ->
           let hg = fromContractSpec dEnv spec
-              totOp = foldl' max nElems (IM.elems (hgVerts hg))
-           in if nElems >= parThresh || totOp >= 64 then max 8 (cpuNumCores (ccHardwareProfile cfg)) else 0
+           in if contractTreeShouldParCPU cfg hg spec mTree nElems
+                then max 8 (cpuNumCores (ccHardwareProfile cfg))
+                else 0
         NKernelPrim {} -> 0
-        NIterate _ _ _ _ _ _ stepBody ->
-          let subPlan = scheduleNode (ccPlanConfig cfg) dEnv stepBody
-           in case planCPUGridMode cfg dEnv subPlan of
+        NIterate _ _ _ st diag _ stepBody ->
+          let stSize = sixEvalSize dEnv st
+              diagSize = sixEvalSize dEnv diag
+              subPlan = scheduleNode (ccPlanConfig cfg) dEnv stepBody
+              subU = case planCPUGridMode (cfg {ccCPUGridOverride = Nothing}) dEnv subPlan of
                 CPUGridSerial -> 0
                 m -> modeMaxThreads m
+              copyU = max (if stSize >= parThresh then stSize else 0) (if diagSize >= parThresh then diagSize else 0)
+           in max subU copyU
 
 -- | Inspect an ILP 'ClusterPlan' and select its adaptive 'CPUGridMode'.
 planCPUGridModeCluster :: CompileConfig -> DimEnv -> ClusterPlan -> CPUGridMode
@@ -626,26 +704,32 @@ planCPUGridModeCluster cfg dEnv cplan =
       ClusterScatter _ _ nSrc _ _ scats ->
         let dstMax = foldl' max 0 [nDst | SomeScatterOp _ _ _ nDst _ _ _ <- scats]
          in max (if nSrc >= parThresh then nSrc else 0) (if dstMax >= parThresh then dstMax else 0)
-      ClusterContract _ _ _ _ _ spec _ nOut _ _ _ _ _ ->
+      ClusterContract _ _ _ _ _ spec tree nOut _ _ _ _ _ ->
         let hg = fromContractSpec dEnv spec
-            totOp = foldl' max nOut (IM.elems (hgVerts hg))
-         in if nOut >= parThresh || totOp >= 64 then max 8 (cpuNumCores (ccHardwareProfile cfg)) else 0
+         in if contractTreeShouldParCPU cfg hg spec (Just tree) nOut
+              then max 8 (cpuNumCores (ccHardwareProfile cfg))
+              else 0
       ClusterRunAccum _ _ _ _ nElems _ (AccumProgram stms) ->
         max (if nElems >= parThresh then nElems else 0) (accumStmtsParUnits cfg dEnv stms)
       ClusterRunST _ _ _ _ _ _ _ _ (STProgram stms _) _ _ _ _ -> stStmtsParUnits cfg dEnv stms
       ClusterRunSTMulti _ _ call _ _ _ -> stStmtsParUnits cfg dEnv (smcStmts call)
       ClusterKernelPrim {} -> 0
-      ClusterIterate _ _ _ _ _ _ _ stepBody _ _ mPreP mLoopP _ ->
-        let lp = case mLoopP of
+      ClusterIterate _ _ _ _ st diag _ stepBody _ _ mPreP mLoopP _ ->
+        let stSize = sixEvalSize dEnv st
+            diagSize = sixEvalSize dEnv diag
+            lp = case mLoopP of
               Just p -> p
               Nothing ->
                 let ilpCfg0 = case ccOptBackend cfg of OptILP ic -> ic; OptClassic -> defaultCPUILPConfig
                  in optimizeToClusterPlan ilpCfg0 (ccPlanConfig cfg) dEnv stepBody
-            m1 = planCPUGridModeCluster cfg dEnv lp
-            m2 = maybe CPUGridSerial (planCPUGridModeCluster cfg dEnv) mPreP
-         in case combineGridModes m1 m2 of
+            cfgNoOv = cfg {ccCPUGridOverride = Nothing}
+            m1 = planCPUGridModeCluster cfgNoOv dEnv lp
+            m2 = maybe CPUGridSerial (planCPUGridModeCluster cfgNoOv dEnv) mPreP
+            subU = case combineGridModes m1 m2 of
               CPUGridSerial -> 0
               m -> modeMaxThreads m
+            copyU = max (if stSize >= parThresh then stSize else 0) (if diagSize >= parThresh then diagSize else 0)
+         in max subU copyU
 
 -- | Maximum monoid accumulator byte width across a plan (floored at 64B for
 -- cache-line isolation between threads in 'cgcCoopBuf').
@@ -826,6 +910,28 @@ mkCPUGridCtx simdDict mode scratchPtr coopOff slotStride ptrSlotOff =
               cgcBLIS = bDisp,
               cgcBLISSIMD = mSimdDisp
             }
+
+-- | Derive a strictly 1-thread serial 'CPUGridCtx' for executing a
+-- thread-0-only subgraph (such as a small 'NIterate') inside 'gridLeadOnlyNoSync'
+-- with zero internal barriers.
+serialCPUGridCtx ::
+  forall m e.
+  (CmdCPUGrid m e) =>
+  CPUSIMDDict m e ->
+  CPUGridCtx m e ->
+  CPUGridCtx m e
+serialCPUGridCtx simdDict gctx =
+  let (bDisp, mSimdDisp) = case simdDict of
+        HasCPUSIMD _ -> (forkJoinBLISDispatch 1, Just (forkJoinBLISDispatchSIMD 1))
+        NoCPUSIMD -> (forkJoinBLISDispatch 1, Nothing)
+   in gctx
+        { cgcGlobalTid = 0,
+          cgcNumThreads = 1,
+          cgcMaxThreads = 1,
+          cgcBlockDim = 1,
+          cgcBLIS = bDisp,
+          cgcBLISSIMD = mSimdDisp
+        }
 
 {-# INLINABLE gridSyncIfMulti #-}
 gridSyncIfMulti :: (Applicative m, CmdSync m) => CPUGridCtx m e -> m ()
@@ -1354,26 +1460,35 @@ evalSTContractUpdateGridCPU simdDict gctx cfg pSR mode sA sB sC tri env =
                   (HasCPUSIMD _, Just dispSimd) | allowSimd ->
                     blisGemmUpdateSIMDWithBoundsDispatch dispSimd bounds usePar nCores vwHint tA tB wbMode mm nn kk pA sldA pB sldB pC sldC
                   _ ->
-                    bdLeadOnly (cgcBLIS gctx) (blisGemmUpdateGeneric tA tB wbMode mm nn kk pA sldA pB sldB pC sldC)
+                    bdLeadOnlyNoSync (cgcBLIS gctx) (blisGemmUpdateGeneric tA tB wbMode mm nn kk pA sldA pB sldB pC sldC)
+              parThresh = ccParallelThreshold cfg
+              workThresh = max 2048 (parThresh * 4)
+              matVecShouldPar =
+                usePar
+                  && maybe True (>= parThresh) maxM
+                  || (usePar && maybe True (>= workThresh) ((*) <$> maxM <*> maxK))
+              aliasSelfTri = smsTabId sA == smsTabId sC || smsTabId sB == smsTabId sC
           case tri of
             STTriNone
-              | maxN == Just 1 -> do
-                  whenM_ ((mE `gt` 0) `land` (nE `gt` 0) `land` (kE `gt` 0)) $
-                    gridRangeNoSync gctx 0 mE $ \iLo iHi ->
-                      rangeM iLo iHi $ \i -> do
-                        accRef <- newRef (semiringZero pSR (Proxy @a))
-                        rangeHintM (LoopHint (Just 4) True 1) 0 kE $ \k -> do
-                          va <- readS (smsOp sA) aPtr ldA i k
-                          vb <- readS (smsOp sB) bPtr ldB k 0
-                          cur <- readRef accRef
-                          writeRef accRef (semiringFMA pSR cur va vb)
-                        res <- readRef accRef
-                        let cIdx = i * ldC
-                        case mode of
-                          STAssign -> pokeElemOff cPtr res cIdx
-                          STAddAssign -> peekElemOff cPtr cIdx >>= \old -> pokeElemOff cPtr (semiringAdd pSR old res) cIdx
-                          STSubAssign -> peekElemOff cPtr cIdx >>= \old -> pokeElemOff cPtr (scalarSubE old res) cIdx
-                  gridSyncIfMulti gctx
+              | maxN == Just 1 ->
+                  let runMatVecRange iLo iHi =
+                        rangeM iLo iHi $ \i -> do
+                          accRef <- newRef (semiringZero pSR (Proxy @a))
+                          rangeHintM (LoopHint (Just 4) True 1) 0 kE $ \k -> do
+                            va <- readS (smsOp sA) aPtr ldA i k
+                            vb <- readS (smsOp sB) bPtr ldB k 0
+                            cur <- readRef accRef
+                            writeRef accRef (semiringFMA pSR cur va vb)
+                          res <- readRef accRef
+                          let cIdx = i * ldC
+                          case mode of
+                            STAssign -> pokeElemOff cPtr res cIdx
+                            STAddAssign -> peekElemOff cPtr cIdx >>= \old -> pokeElemOff cPtr (semiringAdd pSR old res) cIdx
+                            STSubAssign -> peekElemOff cPtr cIdx >>= \old -> pokeElemOff cPtr (scalarSubE old res) cIdx
+                   in whenM_ ((mE `gt` 0) `land` (nE `gt` 0) `land` (kE `gt` 0)) $
+                        if matVecShouldPar
+                          then gridRangeNoSync gctx 0 mE runMatVecRange
+                          else gridLeadOnlyNoSync gctx (runMatVecRange 0 mE)
               | otherwise ->
                   runGemm (maxM, maxN, maxK) mE nE kE aPtr ldA bPtr ldB cPtr ldC
             _
@@ -1383,7 +1498,7 @@ evalSTContractUpdateGridCPU simdDict gctx cfg pSR mode sA sB sC tri env =
                         (HasCPUSIMD _, Just dispSimd) | allowSimd ->
                           blisSyrkUpdateSIMDWithBoundsDispatch dispSimd (maxM, maxK) usePar nCores vwHint uplo tA wbMode mE kE aPtr ldA cPtr ldC
                         _ ->
-                          bdLeadOnly (cgcBLIS gctx) (blisSyrkUpdateGeneric uplo tA wbMode mE kE aPtr ldA cPtr ldC)
+                          bdLeadOnlyNoSync (cgcBLIS gctx) (blisSyrkUpdateGeneric uplo tA wbMode mE kE aPtr ldA cPtr ldC)
               | otherwise -> do
                   let nb = solvePhase3LinalgBlockSize (HWProfileCPU (ccHardwareProfile cfg)) 0 (sizeOf (undefined :: a))
                       nbE = fromIntegral nb :: e Int64
@@ -1397,7 +1512,7 @@ evalSTContractUpdateGridCPU simdDict gctx cfg pSR mode sA sB sC tri env =
                         curI = minI nbE (mE - i0)
                         curJDiag = minI curI (nE - i0)
                     whenM_ (curJDiag `gt` 0) $
-                      bdLeadOnly (cgcBLIS gctx) $
+                      bdLeadOnlyNoSync (cgcBLIS gctx) $
                         rangeM 0 curI $ \di -> do
                           let ii = i0 + di
                               (djLo, djHi) = case tri of
@@ -1417,6 +1532,7 @@ evalSTContractUpdateGridCPU simdDict gctx cfg pSR mode sA sB sC tri env =
                               STAssign -> pokeElemOff cPtr res cIdx
                               STAddAssign -> peekElemOff cPtr cIdx >>= \old -> pokeElemOff cPtr (semiringAdd pSR old res) cIdx
                               STSubAssign -> peekElemOff cPtr cIdx >>= \old -> pokeElemOff cPtr (scalarSubE old res) cIdx
+                    when aliasSelfTri (gridSyncIfMulti gctx)
                     case tri of
                       STTriLower ->
                         whenM_ (i0 `gt` 0) $
@@ -1426,7 +1542,8 @@ evalSTContractUpdateGridCPU simdDict gctx cfg pSR mode sA sB sC tri env =
                             remN = nE - j0
                         whenM_ (remN `gt` 0) $
                           runGemm subBounds curI remN kE (aRowPtr i0) ldA (bColPtr j0) ldB (ptrIndex cPtr (i0 * ldC + j0)) ldC
-    _ -> bdLeadOnly (cgcBLIS gctx) (evalSTContractUpdateGeneric pSR mode sA sB sC tri env)
+                    when aliasSelfTri (gridSyncIfMulti gctx)
+    _ -> bdLeadOnlyNoSync (cgcBLIS gctx) (evalSTContractUpdateGeneric pSR mode sA sB sC tri env)
 
 coopGridSTReduce ::
   forall i a m e.
@@ -1508,11 +1625,13 @@ evalSTStmtsGridCPUWithPlan stPlan simdDict gctx cfg syncSt extraBuf extraOff env
    in if not (null serialRun)
         then do
           let (rSet, wSet) = stmtsReadWriteMTabs inits serialRun
-          when (stHasHazard syncSt rSet wSet) (gridSyncIfMulti gctx)
+              rMap = stLocMapFromSet STLocThread0 rSet
+              wMap = stLocMapFromSet STLocThread0 wSet
+          when (stHasHazardLoc syncSt rMap wMap) (gridSyncIfMulti gctx)
           gridLeadOnlyNoSync gctx $ do
             _ <- evalSTStmtsWithHooks defaultSerialSTHooks extraBuf extraOff env inits serialRun
             pure ()
-          evalSTStmtsGridCPUWithPlan stPlan simdDict gctx cfg (stSyncAfter syncSt rSet wSet) extraBuf extraOff env inits aliased restAfterSerial
+          evalSTStmtsGridCPUWithPlan stPlan simdDict gctx cfg (stSyncAfterLoc syncSt rMap wMap) extraBuf extraOff env inits aliased restAfterSerial
         else do
           (env1, off1, syncSt1, aliased1) <- evalOne s
           evalSTStmtsGridCPUWithPlan stPlan simdDict gctx cfg syncSt1 extraBuf off1 env1 inits aliased1 rest
@@ -1520,6 +1639,11 @@ evalSTStmtsGridCPUWithPlan stPlan simdDict gctx cfg syncSt extraBuf extraOff env
     syncIfHazard :: STSyncState -> IS.IntSet -> IS.IntSet -> m STSyncState
     syncIfHazard st rSet wSet
       | stHasHazard st rSet wSet = gridSyncIfMulti gctx >> pure stSyncEmpty
+      | otherwise = pure st
+
+    syncIfHazardLoc :: STSyncState -> IM.IntMap STAccessLoc -> IM.IntMap STAccessLoc -> m STSyncState
+    syncIfHazardLoc st rMap wMap
+      | stHasHazardLoc st rMap wMap = gridSyncIfMulti gctx >> pure stSyncEmpty
       | otherwise = pure st
 
     runCoopNewMTabInitBody ::
@@ -1580,9 +1704,9 @@ evalSTStmtsGridCPUWithPlan stPlan simdDict gctx cfg syncSt extraBuf extraOff env
       STParFor sh pv parBody -> do
         let !nInt = sixEvalSize (leDimEnv env) sh
             !nE = fromIntegral nInt :: e Int64
-            !(rSet, wSet) = stmtsReadWriteMTabs inits parBody
-            !preSync = when (stHasHazard curSt rSet wSet) (gridSyncIfMulti gctx)
-            !nextSt = stSyncAfter curSt rSet wSet
+            !(rMap, wMap) = stParForAccessLocs inits nInt pv parBody
+            !preSync = when (stHasHazardLoc curSt rMap wMap) (gridSyncIfMulti gctx)
+            !nextSt = stSyncAfterLoc curSt rMap wMap
             !dynIx' = IM.insert pv sfSnd (IM.map (. sfFst) dynIx)
         !fPar <- compileSimpleSTStmts (\p ord val -> pokeElemOff p val ord) env dynIx' IM.empty parBody
         Just
@@ -1601,9 +1725,9 @@ evalSTStmtsGridCPUWithPlan stPlan simdDict gctx cfg syncSt extraBuf extraOff env
               case eqT @b @c of
                 Just Refl ->
                   let !fVal = runCE (compileExprGo env dynIx IM.empty valE)
-                      !rSet = exprReadMTabs valE
-                      !preSync = when (stHasHazard curSt rSet IS.empty) (gridSyncIfMulti gctx)
-                      !nextSt = stSyncAfter curSt rSet IS.empty
+                      !rMap = stLocMapFromSet STLocArbitrary (exprReadMTabs valE)
+                      !preSync = when (stHasHazardLoc curSt rMap IM.empty) (gridSyncIfMulti gctx)
+                      !nextSt = stDowngradeSlices (stSyncAfterLoc curSt rMap IM.empty)
                    in Just (\r -> preSync >> (fVal r >>= writeRef ref), nextSt)
                 Nothing -> error "compileCoopOne(CPUGrid): STRef type mismatch"
             Nothing -> error ("compileCoopOne(CPUGrid): unbound STRef " <> show rid)
@@ -1614,21 +1738,24 @@ evalSTStmtsGridCPUWithPlan stPlan simdDict gctx cfg syncSt extraBuf extraOff env
         if nInt <= 0
           then Just (\_ -> pure (), curSt)
           else do
-            let fixLoop stIn = do
-                  (actB, stOut) <- compileCoopLoop stIn dynIx' fBody
-                  let nxt = stSyncJoin stIn stOut
+            let !hoistSync = stForPreSyncNeeded STSyncCPU (leDimEnv env) inits curSt fBody
+                !st0 = if hoistSync then stSyncEmpty else stDowngradeSlices curSt
+                fixLoop stIn = do
+                  (actB, stOut0) <- compileCoopLoop stIn dynIx' fBody
+                  let stOut = stDowngradeSlices stOut0
+                      nxt = stSyncJoin stIn stOut
                   if nxt == stIn
                     then Just (actB, stOut)
                     else fixLoop nxt
-            (!actBody, exitSt) <- fixLoop curSt
-            Just (\r -> rangeM 0 n (\i -> actBody (StrictFrame r i)), exitSt)
+            (!actBody, exitSt) <- fixLoop st0
+            Just (\r -> when hoistSync (gridSyncIfMulti gctx) >> rangeM 0 n (\i -> actBody (StrictFrame r i)), exitSt)
       STWhen cond wBody -> do
         let !fCond = runCE (compileExprGo env dynIx IM.empty cond)
-            !cR = exprReadMTabs cond
-            !preSync = when (stHasHazard curSt cR IS.empty) (gridSyncIfMulti gctx)
-            !stAfterC = stSyncAfter curSt cR IS.empty
+            !cR = stLocMapFromSet STLocArbitrary (exprReadMTabs cond)
+            !preSync = when (stHasHazardLoc curSt cR IM.empty) (gridSyncIfMulti gctx)
+            !stAfterC = stSyncAfterLoc curSt cR IM.empty
         (!actBody, stBody) <- compileCoopLoop stAfterC dynIx wBody
-        Just (\r -> preSync >> (fCond r >>= \c -> whenM_ c (actBody r)), stSyncJoin stAfterC stBody)
+        Just (\r -> preSync >> (fCond r >>= \c -> whenM_ c (actBody r)), stDowngradeSlices (stSyncJoin stAfterC stBody))
       _ -> Nothing
 
     evalOne :: STStmt -> m (LowerEnv m e, Int, STSyncState, IS.IntSet)
@@ -1642,34 +1769,31 @@ evalSTStmtsGridCPUWithPlan stPlan simdDict gctx cfg syncSt extraBuf extraOff env
           pure (env', extraOff, stSyncEmpty, aliased)
       STNewRef rid (initE :: RawExpr b) ->
         withJanusType @b @e $ do
-          let rSet = exprReadMTabs initE
-          st1 <- syncIfHazard syncSt rSet IS.empty
+          let rMap = stLocMapFromSet STLocArbitrary (exprReadMTabs initE)
+          st1 <- syncIfHazardLoc syncSt rMap IM.empty
           v <- evalExprE env initE
           r <- newRef v
-          pure (env {leSTRefs = IM.insert rid (SomeRef r) (leSTRefs env)}, extraOff, stSyncMark st1 rSet IS.empty, aliased)
+          pure (env {leSTRefs = IM.insert rid (SomeRef r) (leSTRefs env)}, extraOff, stDowngradeSlices (stSyncMarkLoc st1 rMap IM.empty), aliased)
       STWriteRef rid (EReduce _ mon sh v bodyE :: RawExpr b) -> do
         _ <- syncIfHazard syncSt (exprReadMTabs bodyE) IS.empty
         coopGridSTReduce gctx cfg mon sh v bodyE rid env
         pure (env, extraOff, stSyncEmpty, aliased)
       STWriteRef rid (valE :: RawExpr b) ->
         withJanusType @b @e $ do
-          let rSet = exprReadMTabs valE
-          st1 <- syncIfHazard syncSt rSet IS.empty
+          let rMap = stLocMapFromSet STLocArbitrary (exprReadMTabs valE)
+          st1 <- syncIfHazardLoc syncSt rMap IM.empty
           v <- evalExprE env valE
           writeSTRefVal env rid v
-          pure (env, extraOff, stSyncMark st1 rSet IS.empty, aliased)
+          pure (env, extraOff, stDowngradeSlices (stSyncMarkLoc st1 rMap IM.empty), aliased)
       STNewMTab tid sh (initNode :: RawNode j b) ->
         withJanusType @b @e $ do
           let n = sixEvalSize (leDimEnv env) sh
               szAligned = ((n * sizeOf (undefined :: b) + 63) `div` 64) * 64
-              rInit = case IM.lookup tid inits of
-                Just (SomeSTInit _ _ e) -> exprReadMTabs e
-                Nothing -> IS.empty
-              wInit = IS.singleton tid
+              (rInit, wInit) = stNewMTabAccessLocs inits tid n
               runCoopInit dstPtr = do
-                st1 <- syncIfHazard syncSt rInit wInit
+                st1 <- syncIfHazardLoc syncSt rInit wInit
                 runCoopNewMTabInitBody env tid n initNode dstPtr
-                pure (stSyncMark st1 rInit wInit)
+                pure (stSyncMarkLoc st1 rInit wInit)
           case IM.lookup tid (stmpDirectOutIds stPlan) of
             Just outDig | isNothing (digestLayoutInfo env outDig) -> do
               let dstPtr = lookupDigestPtr @b outDig env
@@ -1697,37 +1821,41 @@ evalSTStmtsGridCPUWithPlan stPlan simdDict gctx cfg syncSt extraBuf extraOff env
                       pure (env {leSTMTabs = IM.insert tid (SomeMTabPtr sh dstPtr) (leSTMTabs env)}, extraOff + szAligned, st', aliased)
       STWriteMTab tid _ ix (valE :: RawExpr b) ->
         withJanusType @b @e $ do
-          let rSet = IS.union (ixReadMTabs ix) (exprReadMTabs valE)
-              wSet = IS.singleton tid
+          let rMap = stLocMapFromSet STLocThread0 (IS.union (ixReadMTabs ix) (exprReadMTabs valE))
+              wMap = IM.singleton tid STLocThread0
               p = lookupMTabPtr @b env tid
-          st1 <- syncIfHazard syncSt rSet wSet
+          st1 <- syncIfHazardLoc syncSt rMap wMap
           gridLeadOnlyNoSync gctx $ do
             ord <- evalIxE env ix
             v <- evalExprE env valE
             pokeElemOff p v ord
-          pure (env, extraOff, stSyncMark st1 rSet wSet, aliased)
+          pure (env, extraOff, stSyncMarkLoc st1 rMap wMap, aliased)
       STFor sh v body -> do
         let nInt = sixEvalSize (leDimEnv env) sh
             n = fromIntegral nInt :: e Int64
         if nInt <= 0
           then pure (env, extraOff, syncSt, aliased)
           else do
-            let tryCompileFix stIn = do
-                  (fBody, stOut) <- compileCoopLoop stIn (IM.singleton v id) body
-                  let nxt = stSyncJoin stIn stOut
+            let hoistSync = stForPreSyncNeeded STSyncCPU (leDimEnv env) inits syncSt body
+            when hoistSync (gridSyncIfMulti gctx)
+            let st0 = if hoistSync then stSyncEmpty else stDowngradeSlices syncSt
+                tryCompileFix stIn = do
+                  (fBody, stOut0) <- compileCoopLoop stIn (IM.singleton v id) body
+                  let stOut = stDowngradeSlices stOut0
+                      nxt = stSyncJoin stIn stOut
                   if nxt == stIn
                     then Just (fBody, stOut)
                     else tryCompileFix nxt
-            case tryCompileFix syncSt of
+            case tryCompileFix st0 of
               Just (fBody, exitSt) -> do
                 rangeM 0 n fBody
                 pure (env, extraOff, exitSt, aliased)
               Nothing -> do
                 let fixF stIn =
-                      let nxt = stSyncJoin stIn (stStmtsExitState (leDimEnv env) inits stIn body)
+                      let nxt = stSyncJoin stIn (stDowngradeSlices (stStmtsExitState STSyncCPU (leDimEnv env) inits stIn body))
                        in if nxt == stIn then stIn else fixF nxt
-                    stLoop = fixF syncSt
-                    exitSt = stStmtsExitState (leDimEnv env) inits stLoop body
+                    stLoop = fixF st0
+                    exitSt = stDowngradeSlices (stStmtsExitState STSyncCPU (leDimEnv env) inits stLoop body)
                 rangeM 0 n $ \i -> do
                   let env' = env {leIxVars = IM.insert v i (leIxVars env)}
                   _ <- evalSTStmtsGridCPU simdDict gctx cfg stLoop extraBuf extraOff env' inits body
@@ -1736,8 +1864,8 @@ evalSTStmtsGridCPUWithPlan stPlan simdDict gctx cfg syncSt extraBuf extraOff env
       STParFor sh v body -> do
         let nInt = sixEvalSize (leDimEnv env) sh
             nE = fromIntegral nInt :: e Int64
-            (rSet, wSet) = stmtsReadWriteMTabs inits body
-        st1 <- syncIfHazard syncSt rSet wSet
+            (rMap, wMap) = stParForAccessLocs inits nInt v body
+        st1 <- syncIfHazardLoc syncSt rMap wMap
         case compileSimpleSTStmts (\p ord val -> pokeElemOff p val ord) env (IM.singleton v id) IM.empty body of
           Just fBody ->
             gridRangeNoSync gctx 0 nE $ \lo hi ->
@@ -1748,24 +1876,27 @@ evalSTStmtsGridCPUWithPlan stPlan simdDict gctx cfg syncSt extraBuf extraOff env
                 let env1 = env {leIxVars = IM.insert v i (leIxVars env)}
                 _ <- evalSTStmtsWithHooks defaultSerialSTHooks extraBuf extraOff env1 inits body
                 pure ()
-        pure (env, extraOff, stSyncMark st1 rSet wSet, aliased)
+        pure (env, extraOff, stSyncMarkLoc st1 rMap wMap, aliased)
       STReduce mon sh v bodyE rid -> do
         _ <- syncIfHazard syncSt (exprReadMTabs bodyE) IS.empty
         coopGridSTReduce gctx cfg mon sh v bodyE rid env
         pure (env, extraOff, stSyncEmpty, aliased)
       STContractUpdate (SomeSemiring (pSR :: Proxy sr)) mode sA sB sC tri -> do
-        let (rSet, wSet) = stContractSliceMTabs sA sB sC
-        _ <- syncIfHazard syncSt rSet wSet
+        let (rMap, wMap) = stContractAccessLocs STSyncCPU mode sA sB sC
+        st1 <- syncIfHazardLoc syncSt rMap wMap
         evalSTContractUpdateGridCPU simdDict gctx cfg pSR mode sA sB sC tri env
-        pure (env, extraOff, stSyncEmpty, aliased)
+        pure (env, extraOff, stSyncMarkLoc st1 rMap wMap, aliased)
       STWhile cond body -> do
         let !fCond = runCE (compileExprGo env IM.empty IM.empty cond)
-            cR = exprReadMTabs cond
-        st1 <- syncIfHazard syncSt cR IS.empty
-        let tryCompileWhile stIn = do
-              let stBodyIn = stSyncMark stIn cR IS.empty
-              (fBody, stBodyEnd) <- compileCoopLoop stBodyIn IM.empty body
-              let needTail = not (IS.disjoint (stDirtyW stBodyEnd) cR)
+            cR = stLocMapFromSet STLocArbitrary (exprReadMTabs cond)
+            hoistSync = stWhilePreSyncNeeded STSyncCPU (leDimEnv env) inits syncSt cond body
+        when hoistSync (gridSyncIfMulti gctx)
+        let st1 = if hoistSync then stSyncEmpty else stDowngradeSlices syncSt
+            tryCompileWhile stIn = do
+              let stBodyIn = stSyncMarkLoc stIn cR IM.empty
+              (fBody, stBodyEnd0) <- compileCoopLoop stBodyIn IM.empty body
+              let stBodyEnd = stDowngradeSlices stBodyEnd0
+                  needTail = stHasHazardLoc stBodyEnd cR IM.empty
                   stBack = if needTail then stSyncEmpty else stBodyEnd
                   nxt = stSyncJoin stIn stBack
               if nxt == stIn
@@ -1776,21 +1907,21 @@ evalSTStmtsGridCPUWithPlan stPlan simdDict gctx cfg syncSt extraBuf extraOff env
             whileM true $ \cont -> do
               c <- fCond ()
               ifThenElseM_ c (fBody () >> when needTail (gridSyncIfMulti gctx)) (writeRef cont false)
-            pure (env, extraOff, stSyncMark stLoop cR IS.empty, aliased)
+            pure (env, extraOff, stSyncMarkLoc stLoop cR IM.empty, aliased)
           Nothing -> do
             let stepBody stIn =
-                  let stBIn = stSyncMark stIn cR IS.empty
-                      stBEnd = stStmtsExitState (leDimEnv env) inits stBIn body
-                   in if not (IS.disjoint (stDirtyW stBEnd) cR)
+                  let stBIn = stSyncMarkLoc stIn cR IM.empty
+                      stBEnd = stDowngradeSlices (stStmtsExitState STSyncCPU (leDimEnv env) inits stBIn body)
+                   in if stHasHazardLoc stBEnd cR IM.empty
                         then stSyncEmpty
                         else stBEnd
                 fixW stIn =
                   let nxt = stSyncJoin stIn (stepBody stIn)
                    in if nxt == stIn then stIn else fixW nxt
                 stLoop = fixW st1
-                stBodyIn = stSyncMark stLoop cR IS.empty
-                stBodyEnd = stStmtsExitState (leDimEnv env) inits stBodyIn body
-                needTail = not (IS.disjoint (stDirtyW stBodyEnd) cR)
+                stBodyIn = stSyncMarkLoc stLoop cR IM.empty
+                stBodyEnd = stDowngradeSlices (stStmtsExitState STSyncCPU (leDimEnv env) inits stBodyIn body)
+                needTail = stHasHazardLoc stBodyEnd cR IM.empty
             whileM true $ \cont -> do
               c <- fCond ()
               ifThenElseM_
@@ -1800,17 +1931,17 @@ evalSTStmtsGridCPUWithPlan stPlan simdDict gctx cfg syncSt extraBuf extraOff env
                     when needTail (gridSyncIfMulti gctx)
                 )
                 (writeRef cont false)
-            pure (env, extraOff, stSyncMark stLoop cR IS.empty, aliased)
+            pure (env, extraOff, stSyncMarkLoc stLoop cR IM.empty, aliased)
       STWhen cond body -> do
-        let cR = exprReadMTabs cond
-        st1 <- syncIfHazard syncSt cR IS.empty
-        let stAfterC = stSyncMark st1 cR IS.empty
-            stBodyEnd = stStmtsExitState (leDimEnv env) inits stAfterC body
+        let cR = stLocMapFromSet STLocArbitrary (exprReadMTabs cond)
+        st1 <- syncIfHazardLoc syncSt cR IM.empty
+        let stAfterC = stSyncMarkLoc st1 cR IM.empty
+            stBodyEnd = stStmtsExitState STSyncCPU (leDimEnv env) inits stAfterC body
         c <- evalExprE env cond
         whenM_ c $ do
           _ <- evalSTStmtsGridCPU simdDict gctx cfg stAfterC extraBuf extraOff env inits body
           pure ()
-        pure (env, extraOff, stSyncJoin stAfterC stBodyEnd, aliased)
+        pure (env, extraOff, stDowngradeSlices (stSyncJoin stAfterC stBodyEnd), aliased)
 
 copyFrozenMTabGrid ::
   forall a m e.
@@ -1918,166 +2049,189 @@ lowerContractTreeGridCPU ::
   e (Ptr a) ->
   LowerEnv m e ->
   m ()
-lowerContractTreeGridCPU simdDict gctx cfg mClSched pSR hg spec rootTree extraBuf mOutDig finalOutPtr env = do
-  _ <- go True 0 rootTree
-  pure ()
-  where
-    opArr = IM.fromList (zip [0 ..] (csOperands spec))
-    verts = hgVerts hg
-    scratchPlan = planContractScratch hg rootTree
-    rootOutLay = mOutDig >>= digestLayoutInfo env
-    slotPtr stId =
-      let byteOff = IM.findWithDefault 0 stId (cspOffsets scratchPlan)
-       in withJanusType @a @e (fromVoidPtr (toVoidPtr (ptrAdd extraBuf (fromIntegral byteOff))))
-
-    go :: Bool -> Int -> ContractionTree -> m (e (Ptr a), Maybe (TensorLayout, [Int]), Int)
-    go isRoot st0 (CLeaf eid survLs) =
-      case IM.lookup eid opArr of
-        Nothing -> error ("lowerContractTreeGridCPU: missing operand " <> show eid)
-        Just (ContractOperand opNode rawLs) ->
-          let srcPtr = lookupNodePtr opNode env
-              srcLay = nodeLayoutInfo env opNode
-           in if not isRoot && rawLs == survLs
-                then pure (srcPtr, srcLay, st0 + 1)
-                else do
-                  let dstPtr = if isRoot then finalOutPtr else slotPtr st0
-                      dstLay = if isRoot then rootOutLay else Nothing
-                      nOut = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 survLs
-                      rawStrides = axisStrides verts rawLs
-                      outStrides = axisStrides verts survLs
-                      contracted = nub [v | v <- rawLs, v `notElem` survLs]
-                      cStrides = axisStrides verts contracted
-                      totalC = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 contracted
-                      isFastTrace =
-                        null survLs
-                          && length contracted == 1
-                          && totalC >= 4
-                          && isNothing srcLay
-                          && isNothing dstLay
-                          && isJust (eqT @sr @StandardSR)
-                          && ( isJust (eqT @a @Float)
-                                 || isJust (eqT @a @Double)
-                                 || isJust (eqT @a @(Complex Float))
-                                 || isJust (eqT @a @(Complex Double))
-                             )
-                  if isFastTrace
-                    then
-                      let cAx = case contracted of (v0 : _) -> v0; [] -> 0
-                          diagStride = IM.findWithDefault 1 cAx rawStrides
-                       in lowerBLISTraceSIMDWithIODispatch
-                            (cgcBLIS gctx)
-                            (ccUseParallel cfg)
-                            (ccParallelThreshold cfg)
-                            (cpuNumCores (ccHardwareProfile cfg))
-                            totalC
-                            diagStride
-                            LANil
-                            (BLISInputPtr Nothing)
-                            (BLISOutputPtr Nothing)
-                            srcPtr
-                            dstPtr
-                    else withJanusType @a @e $
-                      gridDispatchRange (cgcGlobalTid gctx) (cgcNumThreads gctx) 0 (fromIntegral nOut) 1 $ \_ lo hi ->
-                        rangeM lo hi $ \outIdx -> do
-                          let baseSrc =
-                                foldr
-                                  ( \v acc ->
-                                      let d = IM.findWithDefault 1 v verts
-                                          oS = fromIntegral (IM.findWithDefault 1 v outStrides) :: e Int64
-                                          rS = fromIntegral (IM.findWithDefault 0 v rawStrides) :: e Int64
-                                       in acc + ((outIdx `quotient` oS) `remainder` fromIntegral d) * rS
-                                  )
-                                  (0 :: e Int64)
-                                  survLs
-                          if null contracted
-                            then readPtrWithLayout srcLay srcPtr baseSrc >>= \val -> writePtrWithLayout dstLay dstPtr val outIdx
-                            else do
-                              accRef <- newRef (semiringZero pSR (Proxy @a))
-                              rangeM 0 (fromIntegral totalC) $ \cIdx -> do
-                                let cOff =
-                                      foldr
-                                        ( \v acc ->
-                                            let d = IM.findWithDefault 1 v verts
-                                                cS = fromIntegral (IM.findWithDefault 1 v cStrides) :: e Int64
-                                                rS = fromIntegral (IM.findWithDefault 0 v rawStrides) :: e Int64
-                                             in acc + ((cIdx `quotient` cS) `remainder` fromIntegral d) * rS
-                                        )
-                                        (0 :: e Int64)
-                                        contracted
-                                val <- readPtrWithLayout srcLay srcPtr (baseSrc + cOff)
-                                cur <- readRef accRef
-                                writeRef accRef (semiringAdd pSR cur val)
-                              fin <- readRef accRef
-                              writePtrWithLayout dstLay dstPtr fin outIdx
-                  pure (dstPtr, dstLay, st0 + 1)
-    go isRoot st0 (CBinary meta lTree rTree) = do
-      (lhsPtr, lhsLay, st1) <- go False st0 lTree
-      (rhsPtr, rhsLay, st2) <- go False st1 rTree
-      let nOut = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 (bsOutLabels meta)
-          dstPtr = if isRoot then finalOutPtr else slotPtr st2
-          dstLay = if isRoot then rootOutLay else Nothing
-          hasK = not (null (bsK meta))
-          mDim = product [IM.findWithDefault 1 v verts | v <- bsM meta]
-          nDim = product [IM.findWithDefault 1 v verts | v <- bsN meta]
-          kDim = product [IM.findWithDefault 1 v verts | v <- bsK meta]
-          useBlis =
-            ccEnableTiling cfg
-              && hasK
-              && (kDim >= 4 || (mDim >= 2 && nDim >= 2 && kDim >= 2 && (isJust (eqT @a @(Complex Float)) || isJust (eqT @a @(Complex Double)))))
-          stepSched = lookupStepCPUSchedule st2 mClSched
-          usePar = ccUseParallel cfg && cgcMaxThreads gctx > 1
-      if useBlis
-        then case (ccEnableSIMD cfg && ccPrecisionPolicy cfg /= PrecisionIEEE, simdDict, cgcBLISSIMD gctx) of
-          (True, HasCPUSIMD _, Just dispSimd) ->
-            lowerBLISContractSIMDWithIODispatch @sr @a
-              dispSimd
-              usePar
-              (ccParallelThreshold cfg)
-              (cpuNumCores (ccHardwareProfile cfg))
-              (cpuSimdBytes (ccHardwareProfile cfg))
-              (clSizeBytes (cpuL2 (ccHardwareProfile cfg)))
-              (clSizeBytes (cpuL3 (ccHardwareProfile cfg)))
-              stepSched
-              pSR
-              verts
-              meta
-              LANil
-              (BLISInputPtr lhsLay)
-              (BLISInputPtr rhsLay)
-              (BLISOutputPtr dstLay)
-              lhsPtr
-              rhsPtr
-              dstPtr
-          _ ->
-            lowerBLISContractGenericWithIODispatch @sr @a
-              (cgcBLIS gctx)
-              usePar
-              (ccParallelThreshold cfg)
-              stepSched
-              pSR
-              verts
-              meta
-              LANil
-              (BLISInputPtr lhsLay)
-              (BLISInputPtr rhsLay)
-              (BLISOutputPtr dstLay)
-              lhsPtr
-              rhsPtr
-              dstPtr
-        else
-          gridDispatchRange (cgcGlobalTid gctx) (cgcNumThreads gctx) 0 (fromIntegral nOut) 1 $ \_ lo hi ->
-            lowerBinaryContractWithFns
-              @sr
-              @a
-              pSR
-              verts
-              meta
-              (readPtrWithLayout lhsLay lhsPtr)
-              (readPtrWithLayout rhsLay rhsPtr)
-              (\i v -> writePtrWithLayout dstLay dstPtr v i)
-              lo
-              hi
-      pure (dstPtr, dstLay, st2 + 1)
+lowerContractTreeGridCPU simdDict gctx cfg mClSched pSR hg spec rootTree extraBuf mOutDig finalOutPtr env =
+  let opArr = IM.fromList (zip [0 ..] (csOperands spec))
+      verts = hgVerts hg
+      rootOutLabels = case rootTree of
+        CLeaf _ survLs -> survLs
+        CBinary meta _ _ -> bsOutLabels meta
+      rootOutN = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 rootOutLabels
+      shouldParTree = contractTreeShouldParCPU cfg hg spec (Just rootTree) rootOutN
+      (scratchPlan, waves) = planContractWavefront False hg rootTree
+      rootOutLay = mOutDig >>= digestLayoutInfo env
+      slotPtr stId =
+        let byteOff = IM.findWithDefault 0 stId (cspOffsets scratchPlan)
+         in withJanusType @a @e (fromVoidPtr (toVoidPtr (ptrAdd extraBuf (fromIntegral byteOff))))
+      resolveSrc :: ContractStepSrc -> (e (Ptr a), Maybe (TensorLayout, [Int]))
+      resolveSrc = \case
+        CStepOperand eid ->
+          case IM.lookup eid opArr of
+            Just (ContractOperand opNode _) -> (lookupNodePtr opNode env, nodeLayoutInfo env opNode)
+            Nothing -> error ("lowerContractTreeGridCPU: missing operand " <> show eid)
+        CStepBuf stId _ -> (slotPtr stId, Nothing)
+      runStep :: Bool -> ContractWaveStep -> m ()
+      runStep isParMode = \case
+        CWaveLeaf stId _ isRoot eid survLs ->
+          case IM.lookup eid opArr of
+            Nothing -> error ("lowerContractTreeGridCPU: missing operand " <> show eid)
+            Just (ContractOperand opNode rawLs) -> do
+              let srcPtr = lookupNodePtr opNode env
+                  srcLay = nodeLayoutInfo env opNode
+                  dstPtr = if isRoot then finalOutPtr else slotPtr stId
+                  dstLay = if isRoot then rootOutLay else Nothing
+                  nOut = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 survLs
+                  rawStrides = axisStrides verts rawLs
+                  outStrides = axisStrides verts survLs
+                  contracted = nub [v | v <- rawLs, v `notElem` survLs]
+                  cStrides = axisStrides verts contracted
+                  totalC = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 contracted
+                  isFastTrace =
+                    null survLs
+                      && length contracted == 1
+                      && totalC >= 4
+                      && isNothing srcLay
+                      && isNothing dstLay
+                      && isJust (eqT @sr @StandardSR)
+                      && ( isJust (eqT @a @Float)
+                             || isJust (eqT @a @Double)
+                             || isJust (eqT @a @(Complex Float))
+                             || isJust (eqT @a @(Complex Double))
+                         )
+                  runLeafRange lo hi =
+                    rangeM lo hi $ \outIdx -> do
+                      let baseSrc =
+                            foldr
+                              ( \v acc ->
+                                  let d = IM.findWithDefault 1 v verts
+                                      oS = fromIntegral (IM.findWithDefault 1 v outStrides) :: e Int64
+                                      rS = fromIntegral (IM.findWithDefault 0 v rawStrides) :: e Int64
+                                   in acc + ((outIdx `quotient` oS) `remainder` fromIntegral d) * rS
+                              )
+                              (0 :: e Int64)
+                              survLs
+                      if null contracted
+                        then readPtrWithLayout srcLay srcPtr baseSrc >>= \val -> writePtrWithLayout dstLay dstPtr val outIdx
+                        else do
+                          accRef <- newRef (semiringZero pSR (Proxy @a))
+                          rangeM 0 (fromIntegral totalC) $ \cIdx -> do
+                            let cOff =
+                                  foldr
+                                    ( \v acc ->
+                                        let d = IM.findWithDefault 1 v verts
+                                            cS = fromIntegral (IM.findWithDefault 1 v cStrides) :: e Int64
+                                            rS = fromIntegral (IM.findWithDefault 0 v rawStrides) :: e Int64
+                                         in acc + ((cIdx `quotient` cS) `remainder` fromIntegral d) * rS
+                                    )
+                                    (0 :: e Int64)
+                                    contracted
+                            val <- readPtrWithLayout srcLay srcPtr (baseSrc + cOff)
+                            cur <- readRef accRef
+                            writeRef accRef (semiringAdd pSR cur val)
+                          fin <- readRef accRef
+                          writePtrWithLayout dstLay dstPtr fin outIdx
+              if isFastTrace
+                then
+                  let cAx = case contracted of (v0 : _) -> v0; [] -> 0
+                      diagStride = IM.findWithDefault 1 cAx rawStrides
+                      disp = if isParMode then cgcBLIS gctx else forkJoinBLISDispatch 1
+                   in lowerBLISTraceSIMDWithIODispatch
+                        disp
+                        isParMode
+                        (ccParallelThreshold cfg)
+                        (if isParMode then cpuNumCores (ccHardwareProfile cfg) else 1)
+                        totalC
+                        diagStride
+                        LANil
+                        (BLISInputPtr Nothing)
+                        (BLISOutputPtr Nothing)
+                        srcPtr
+                        dstPtr
+                else withJanusType @a @e $
+                  if isParMode
+                    then gridDispatchRangeNoSync (cgcGlobalTid gctx) (cgcNumThreads gctx) 0 (fromIntegral nOut) 1 (\_ lo hi -> runLeafRange lo hi)
+                    else runLeafRange 0 (fromIntegral nOut)
+        CWaveBinary stId _ isRoot meta lSrc rSrc -> do
+          let (lhsPtr, lhsLay) = resolveSrc lSrc
+              (rhsPtr, rhsLay) = resolveSrc rSrc
+              nOut = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 (bsOutLabels meta)
+              dstPtr = if isRoot then finalOutPtr else slotPtr stId
+              dstLay = if isRoot then rootOutLay else Nothing
+              hasK = not (null (bsK meta))
+              mDim = product [IM.findWithDefault 1 v verts | v <- bsM meta]
+              nDim = product [IM.findWithDefault 1 v verts | v <- bsN meta]
+              kDim = product [IM.findWithDefault 1 v verts | v <- bsK meta]
+              useBlis =
+                ccEnableTiling cfg
+                  && hasK
+                  && (kDim >= 4 || (mDim >= 2 && nDim >= 2 && kDim >= 2 && (isJust (eqT @a @(Complex Float)) || isJust (eqT @a @(Complex Double)))))
+              stepSched = lookupStepCPUSchedule stId mClSched
+              usePar = isParMode && cgcMaxThreads gctx > 1
+              nCores = if usePar then cpuNumCores (ccHardwareProfile cfg) else 1
+          if useBlis
+            then case (ccEnableSIMD cfg && ccPrecisionPolicy cfg /= PrecisionIEEE, simdDict, cgcBLISSIMD gctx) of
+              (True, HasCPUSIMD _, Just dispSimdGrid) ->
+                let dispSimd = if isParMode then dispSimdGrid else forkJoinBLISDispatchSIMD 1
+                 in lowerBLISContractSIMDWithIODispatch @sr @a
+                      dispSimd
+                      usePar
+                      (ccParallelThreshold cfg)
+                      nCores
+                      (cpuSimdBytes (ccHardwareProfile cfg))
+                      (clSizeBytes (cpuL2 (ccHardwareProfile cfg)))
+                      (clSizeBytes (cpuL3 (ccHardwareProfile cfg)))
+                      stepSched
+                      pSR
+                      verts
+                      meta
+                      LANil
+                      (BLISInputPtr lhsLay)
+                      (BLISInputPtr rhsLay)
+                      (BLISOutputPtr dstLay)
+                      lhsPtr
+                      rhsPtr
+                      dstPtr
+              _ ->
+                let disp = if isParMode then cgcBLIS gctx else forkJoinBLISDispatch 1
+                 in lowerBLISContractGenericWithIODispatch @sr @a
+                      disp
+                      usePar
+                      (ccParallelThreshold cfg)
+                      stepSched
+                      pSR
+                      verts
+                      meta
+                      LANil
+                      (BLISInputPtr lhsLay)
+                      (BLISInputPtr rhsLay)
+                      (BLISOutputPtr dstLay)
+                      lhsPtr
+                      rhsPtr
+                      dstPtr
+            else
+              let runBin lo hi =
+                    lowerBinaryContractWithFns
+                      @sr
+                      @a
+                      pSR
+                      verts
+                      meta
+                      (readPtrWithLayout lhsLay lhsPtr)
+                      (readPtrWithLayout rhsLay rhsPtr)
+                      (\i v -> writePtrWithLayout dstLay dstPtr v i)
+                      lo
+                      hi
+               in if isParMode
+                    then gridDispatchRangeNoSync (cgcGlobalTid gctx) (cgcNumThreads gctx) 0 (fromIntegral nOut) 1 (\_ lo hi -> runBin lo hi)
+                    else runBin 0 (fromIntegral nOut)
+      goWavesPar [] = pure ()
+      goWavesPar [w] = mapM_ (runStep True) w
+      goWavesPar (w : ws) = do
+        mapM_ (runStep True) w
+        gridSyncIfMulti gctx
+        goWavesPar ws
+   in if not shouldParTree
+        then gridLeadOnlyNoSync gctx (mapM_ (mapM_ (runStep False)) waves)
+        else goWavesPar waves
 
 lowerContractClusterGridCPU ::
   forall sr i a m e.
@@ -2099,64 +2253,71 @@ lowerContractClusterGridCPU ::
   e (Ptr Word8) ->
   LowerEnv m e ->
   m ()
-lowerContractClusterGridCPU simdDict gctx cfg mClSched pSR hg spec rootTree prols dig sVar isMan ixVar postBs extraBuf env = do
-  _ <- go True 0 rootTree
-  pure ()
-  where
-    opArr = IM.fromList (zip [0 ..] (csOperands spec))
-    verts = hgVerts hg
-    scratchPlan = planContractScratch hg rootTree
-    slotPtr stId =
-      let byteOff = IM.findWithDefault 0 stId (cspOffsets scratchPlan)
-       in withJanusType @a @e (fromVoidPtr (toVoidPtr (ptrAdd extraBuf (fromIntegral byteOff))))
+lowerContractClusterGridCPU simdDict gctx cfg mClSched pSR hg spec rootTree prols dig sVar isMan ixVar postBs extraBuf env =
+  let opArr = IM.fromList (zip [0 ..] (csOperands spec))
+      verts = hgVerts hg
+      rootOutLabels = case rootTree of
+        CLeaf _ survLs -> survLs
+        CBinary meta _ _ -> bsOutLabels meta
+      rootOutN = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 rootOutLabels
+      shouldParTree = contractTreeShouldParCPU cfg hg spec (Just rootTree) rootOutN
+      (scratchPlan, waves) = planContractWavefront False hg rootTree
+      slotPtr stId =
+        let byteOff = IM.findWithDefault 0 stId (cspOffsets scratchPlan)
+         in withJanusType @a @e (fromVoidPtr (toVoidPtr (ptrAdd extraBuf (fromIntegral byteOff))))
 
-    writeRootOut ::
-      forall m0 e0.
-      (CmdParWorker m0 e0) =>
-      LowerEnv m0 e0 ->
-      e0 Int64 ->
-      e0 a ->
-      m0 ()
-    writeRootOut wEnv outIdx val =
-      withJanusType @a @e0 $ do
-        when isMan $ writeDigestElemE @a wEnv dig val outIdx
-        let wEnv1 =
-              wEnv
-                { leIxVars = IM.insert ixVar outIdx (leIxVars wEnv),
-                  leScalarVars = IM.insert sVar (SomeExp val) (leScalarVars wEnv)
-                }
-        _ <- evalClusterBindings wEnv1 outIdx postBs
-        pure ()
+      writeRootOut ::
+        forall m0 e0.
+        (CmdParWorker m0 e0) =>
+        LowerEnv m0 e0 ->
+        e0 Int64 ->
+        e0 a ->
+        m0 ()
+      writeRootOut wEnv outIdx val =
+        withJanusType @a @e0 $ do
+          when isMan $ writeDigestElemE @a wEnv dig val outIdx
+          let wEnv1 =
+                wEnv
+                  { leIxVars = IM.insert ixVar outIdx (leIxVars wEnv),
+                    leScalarVars = IM.insert sVar (SomeExp val) (leScalarVars wEnv)
+                  }
+          _ <- evalClusterBindings wEnv1 outIdx postBs
+          pure ()
 
-    evalLeafAt ::
-      forall m0 e0.
-      (CmdParWorker m0 e0) =>
-      LowerEnv m0 e0 ->
-      Int ->
-      e0 Int64 ->
-      m0 (e0 a)
-    evalLeafAt wEnv eid idx =
-      case IM.lookup eid prols of
-        Just (SomeLeafPrologue _ lv expr) ->
-          evalExprE (wEnv {leIxVars = IM.insert lv idx (leIxVars wEnv)}) expr
-        Nothing ->
+      evalLeafAt ::
+        forall m0 e0.
+        (CmdParWorker m0 e0) =>
+        LowerEnv m0 e0 ->
+        Int ->
+        e0 Int64 ->
+        m0 (e0 a)
+      evalLeafAt wEnv eid idx =
+        case IM.lookup eid prols of
+          Just (SomeLeafPrologue _ lv expr) ->
+            evalExprE (wEnv {leIxVars = IM.insert lv idx (leIxVars wEnv)}) expr
+          Nothing ->
+            case IM.lookup eid opArr of
+              Just (ContractOperand opN _) -> readNodeElemE wEnv opN idx
+              Nothing -> error ("lowerContractClusterGridCPU: missing operand " <> show eid)
+
+      resolveSrc :: ContractStepSrc -> Either Int (e (Ptr a), Maybe (TensorLayout, [Int]))
+      resolveSrc = \case
+        CStepOperand eid ->
+          if IM.member eid prols
+            then Left eid
+            else case IM.lookup eid opArr of
+              Just (ContractOperand opNode _) -> Right (lookupNodePtr opNode env, nodeLayoutInfo env opNode)
+              Nothing -> error ("lowerContractClusterGridCPU: missing operand " <> show eid)
+        CStepBuf stId _ -> Right (slotPtr stId, Nothing)
+
+      runStep :: Bool -> ContractWaveStep -> m ()
+      runStep isParMode = \case
+        CWaveLeaf stId _ isRoot eid survLs ->
           case IM.lookup eid opArr of
-            Just (ContractOperand opN _) -> readNodeElemE wEnv opN idx
             Nothing -> error ("lowerContractClusterGridCPU: missing operand " <> show eid)
-
-    go :: Bool -> Int -> ContractionTree -> m (Either Int (e (Ptr a), Maybe (TensorLayout, [Int])), Int)
-    go isRoot st0 (CLeaf eid survLs) =
-      case IM.lookup eid opArr of
-        Nothing -> error ("lowerContractClusterGridCPU: missing operand " <> show eid)
-        Just (ContractOperand opNode rawLs) ->
-          if not isRoot && rawLs == survLs
-            then
-              if IM.member eid prols
-                then pure (Left eid, st0 + 1)
-                else pure (Right (lookupNodePtr opNode env, nodeLayoutInfo env opNode), st0 + 1)
-            else do
+            Just (ContractOperand opNode rawLs) -> do
               let nOut = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 survLs
-                  dstPtr = slotPtr st0
+                  dstPtr = slotPtr stId
                   rawStrides = axisStrides verts rawLs
                   outStrides = axisStrides verts survLs
                   contracted = nub [v | v <- rawLs, v `notElem` survLs]
@@ -2172,45 +2333,7 @@ lowerContractClusterGridCPU simdDict gctx cfg mClSched pSR hg spec rootTree prol
                              || isJust (eqT @a @(Complex Float))
                              || isJust (eqT @a @(Complex Double))
                          )
-              if isFastTrace
-                then
-                  let cAx = case contracted of (v0 : _) -> v0; [] -> 0
-                      diagStride = IM.findWithDefault 1 cAx rawStrides
-                   in withEnvLocalArgs env $ \envArgs rebuildEnv ->
-                        let (inSrc, srcP) =
-                              if IM.member eid prols
-                                then
-                                  ( BLISInputVirtual (\wEA idx -> evalLeafAt (rebuildEnv wEA) eid idx),
-                                    withJanusType @a @e (fromVoidPtr (toVoidPtr (leScratch env)))
-                                  )
-                                else
-                                  ( BLISInputPtr (nodeLayoutInfo env opNode),
-                                    lookupNodePtr opNode env
-                                  )
-                            (outSink, outP) =
-                              if isRoot
-                                then
-                                  if isMan && null postBs
-                                    then (BLISOutputPtr (digestLayoutInfo env dig), lookupDigestPtr @a dig env)
-                                    else
-                                      ( BLISOutputEpilogue (\wEA idx val -> writeRootOut (rebuildEnv wEA) idx val),
-                                        withJanusType @a @e (fromVoidPtr (toVoidPtr (leScratch env)))
-                                      )
-                                else (BLISOutputPtr Nothing, dstPtr)
-                         in lowerBLISTraceSIMDWithIODispatch
-                              (cgcBLIS gctx)
-                              (ccUseParallel cfg)
-                              (ccParallelThreshold cfg)
-                              (cpuNumCores (ccHardwareProfile cfg))
-                              totalC
-                              diagStride
-                              envArgs
-                              inSrc
-                              outSink
-                              srcP
-                              outP
-                else withJanusType @a @e $
-                  gridDispatchRange (cgcGlobalTid gctx) (cgcNumThreads gctx) 0 (fromIntegral nOut) 1 $ \_ lo hi ->
+                  runLeafRange lo hi =
                     rangeM lo hi $ \outIdx -> do
                       let baseSrc =
                             foldr
@@ -2245,90 +2368,146 @@ lowerContractClusterGridCPU simdDict gctx cfg mClSched pSR hg spec rootTree prol
                       if isRoot
                         then writeRootOut env outIdx valOut
                         else pokeElemOff dstPtr valOut outIdx
-              pure (Right (dstPtr, Nothing), st0 + 1)
-    go isRoot st0 (CBinary meta lTree rTree) = do
-      (lhsSrc, st1) <- go False st0 lTree
-      (rhsSrc, st2) <- go False st1 rTree
-      let nOut = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 (bsOutLabels meta)
-          dstPtr = slotPtr st2
-          hasK = not (null (bsK meta))
-          mDim = product [IM.findWithDefault 1 v verts | v <- bsM meta]
-          nDim = product [IM.findWithDefault 1 v verts | v <- bsN meta]
-          kDim = product [IM.findWithDefault 1 v verts | v <- bsK meta]
-          canBlis =
-            ccEnableTiling cfg
-              && hasK
-              && (kDim >= 4 || (mDim >= 2 && nDim >= 2 && kDim >= 2 && (isJust (eqT @a @(Complex Float)) || isJust (eqT @a @(Complex Double)))))
-          stepSched = lookupStepCPUSchedule st2 mClSched
-          usePar = ccUseParallel cfg && cgcMaxThreads gctx > 1
-          dummyPtr = withJanusType @a @e (fromVoidPtr (toVoidPtr (leScratch env)) :: e (Ptr a))
-      if canBlis
-        then
-          withEnvLocalArgs env $ \envArgs rebuildEnv ->
-            let (inA, lP) = case lhsSrc of
-                  Left eid -> (BLISInputVirtual (\wEA idx -> evalLeafAt (rebuildEnv wEA) eid idx), dummyPtr)
-                  Right (p, mLay) -> (BLISInputPtr mLay, p)
-                (inB, rP) = case rhsSrc of
-                  Left eid -> (BLISInputVirtual (\wEA idx -> evalLeafAt (rebuildEnv wEA) eid idx), dummyPtr)
-                  Right (p, mLay) -> (BLISInputPtr mLay, p)
-                (outC, oP) =
-                  if isRoot
-                    then
-                      if isMan && null postBs
-                        then (BLISOutputPtr (digestLayoutInfo env dig), lookupDigestPtr @a dig env)
-                        else (BLISOutputEpilogue (\wEA idx val -> writeRootOut (rebuildEnv wEA) idx val), dummyPtr)
-                    else (BLISOutputPtr Nothing, dstPtr)
-             in case (ccEnableSIMD cfg && ccPrecisionPolicy cfg /= PrecisionIEEE, simdDict, cgcBLISSIMD gctx) of
-                  (True, HasCPUSIMD _, Just dispSimd) ->
-                    lowerBLISContractSIMDWithIODispatch @sr @a
-                      dispSimd
-                      usePar
-                      (ccParallelThreshold cfg)
-                      (cpuNumCores (ccHardwareProfile cfg))
-                      (cpuSimdBytes (ccHardwareProfile cfg))
-                      (clSizeBytes (cpuL2 (ccHardwareProfile cfg)))
-                      (clSizeBytes (cpuL3 (ccHardwareProfile cfg)))
-                      stepSched
-                      pSR
-                      verts
-                      meta
-                      envArgs
-                      inA
-                      inB
-                      outC
-                      lP
-                      rP
-                      oP
-                  _ ->
-                    lowerBLISContractGenericWithIODispatch @sr @a
-                      (cgcBLIS gctx)
-                      usePar
-                      (ccParallelThreshold cfg)
-                      stepSched
-                      pSR
-                      verts
-                      meta
-                      envArgs
-                      inA
-                      inB
-                      outC
-                      lP
-                      rP
-                      oP
-        else
-          let rdL = case lhsSrc of
-                Left eid -> evalLeafAt env eid
-                Right (p, mLay) -> readPtrWithLayout mLay p
-              rdR = case rhsSrc of
-                Left eid -> evalLeafAt env eid
-                Right (p, mLay) -> readPtrWithLayout mLay p
-              wrO outIdx val =
-                if isRoot
-                  then writeRootOut env outIdx val
-                  else withJanusType @a @e (pokeElemOff dstPtr val outIdx)
-           in gridDispatchRange (cgcGlobalTid gctx) (cgcNumThreads gctx) 0 (fromIntegral nOut) 1 $ \_ lo hi ->
-                lowerBinaryContractWithFns @sr @a pSR verts meta rdL rdR wrO lo hi
-      pure (Right (dstPtr, Nothing), st2 + 1)
+              if isFastTrace
+                then
+                  let cAx = case contracted of (v0 : _) -> v0; [] -> 0
+                      diagStride = IM.findWithDefault 1 cAx rawStrides
+                      disp = if isParMode then cgcBLIS gctx else forkJoinBLISDispatch 1
+                   in withEnvLocalArgs env $ \envArgs rebuildEnv ->
+                        let (inSrc, srcP) =
+                              if IM.member eid prols
+                                then
+                                  ( BLISInputVirtual (\wEA idx -> evalLeafAt (rebuildEnv wEA) eid idx),
+                                    withJanusType @a @e (fromVoidPtr (toVoidPtr (leScratch env)))
+                                  )
+                                else
+                                  ( BLISInputPtr (nodeLayoutInfo env opNode),
+                                    lookupNodePtr opNode env
+                                  )
+                            (outSink, outP) =
+                              if isRoot
+                                then
+                                  if isMan && null postBs
+                                    then (BLISOutputPtr (digestLayoutInfo env dig), lookupDigestPtr @a dig env)
+                                    else
+                                      ( BLISOutputEpilogue (\wEA idx val -> writeRootOut (rebuildEnv wEA) idx val),
+                                        withJanusType @a @e (fromVoidPtr (toVoidPtr (leScratch env)))
+                                      )
+                                else (BLISOutputPtr Nothing, dstPtr)
+                         in lowerBLISTraceSIMDWithIODispatch
+                              disp
+                              isParMode
+                              (ccParallelThreshold cfg)
+                              (if isParMode then cpuNumCores (ccHardwareProfile cfg) else 1)
+                              totalC
+                              diagStride
+                              envArgs
+                              inSrc
+                              outSink
+                              srcP
+                              outP
+                else withJanusType @a @e $
+                  if isParMode
+                    then gridDispatchRangeNoSync (cgcGlobalTid gctx) (cgcNumThreads gctx) 0 (fromIntegral nOut) 1 (\_ lo hi -> runLeafRange lo hi)
+                    else runLeafRange 0 (fromIntegral nOut)
+        CWaveBinary stId _ isRoot meta lSrc rSrc -> do
+          let lhsSrc = resolveSrc lSrc
+              rhsSrc = resolveSrc rSrc
+              nOut = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 (bsOutLabels meta)
+              dstPtr = slotPtr stId
+              hasK = not (null (bsK meta))
+              mDim = product [IM.findWithDefault 1 v verts | v <- bsM meta]
+              nDim = product [IM.findWithDefault 1 v verts | v <- bsN meta]
+              kDim = product [IM.findWithDefault 1 v verts | v <- bsK meta]
+              canBlis =
+                ccEnableTiling cfg
+                  && hasK
+                  && (kDim >= 4 || (mDim >= 2 && nDim >= 2 && kDim >= 2 && (isJust (eqT @a @(Complex Float)) || isJust (eqT @a @(Complex Double)))))
+              stepSched = lookupStepCPUSchedule stId mClSched
+              usePar = isParMode && cgcMaxThreads gctx > 1
+              nCores = if usePar then cpuNumCores (ccHardwareProfile cfg) else 1
+              dummyPtr = withJanusType @a @e (fromVoidPtr (toVoidPtr (leScratch env)) :: e (Ptr a))
+          if canBlis
+            then
+              withEnvLocalArgs env $ \envArgs rebuildEnv ->
+                let (inA, lP) = case lhsSrc of
+                      Left eid -> (BLISInputVirtual (\wEA idx -> evalLeafAt (rebuildEnv wEA) eid idx), dummyPtr)
+                      Right (p, mLay) -> (BLISInputPtr mLay, p)
+                    (inB, rP) = case rhsSrc of
+                      Left eid -> (BLISInputVirtual (\wEA idx -> evalLeafAt (rebuildEnv wEA) eid idx), dummyPtr)
+                      Right (p, mLay) -> (BLISInputPtr mLay, p)
+                    (outC, oP) =
+                      if isRoot
+                        then
+                          if isMan && null postBs
+                            then (BLISOutputPtr (digestLayoutInfo env dig), lookupDigestPtr @a dig env)
+                            else (BLISOutputEpilogue (\wEA idx val -> writeRootOut (rebuildEnv wEA) idx val), dummyPtr)
+                        else (BLISOutputPtr Nothing, dstPtr)
+                 in case (ccEnableSIMD cfg && ccPrecisionPolicy cfg /= PrecisionIEEE, simdDict, cgcBLISSIMD gctx) of
+                      (True, HasCPUSIMD _, Just dispSimdGrid) ->
+                        let dispSimd = if isParMode then dispSimdGrid else forkJoinBLISDispatchSIMD 1
+                         in lowerBLISContractSIMDWithIODispatch @sr @a
+                              dispSimd
+                              usePar
+                              (ccParallelThreshold cfg)
+                              nCores
+                              (cpuSimdBytes (ccHardwareProfile cfg))
+                              (clSizeBytes (cpuL2 (ccHardwareProfile cfg)))
+                              (clSizeBytes (cpuL3 (ccHardwareProfile cfg)))
+                              stepSched
+                              pSR
+                              verts
+                              meta
+                              envArgs
+                              inA
+                              inB
+                              outC
+                              lP
+                              rP
+                              oP
+                      _ ->
+                        let disp = if isParMode then cgcBLIS gctx else forkJoinBLISDispatch 1
+                         in lowerBLISContractGenericWithIODispatch @sr @a
+                              disp
+                              usePar
+                              (ccParallelThreshold cfg)
+                              stepSched
+                              pSR
+                              verts
+                              meta
+                              envArgs
+                              inA
+                              inB
+                              outC
+                              lP
+                              rP
+                              oP
+            else
+              let rdL = case lhsSrc of
+                    Left eid -> evalLeafAt env eid
+                    Right (p, mLay) -> readPtrWithLayout mLay p
+                  rdR = case rhsSrc of
+                    Left eid -> evalLeafAt env eid
+                    Right (p, mLay) -> readPtrWithLayout mLay p
+                  wrO outIdx val =
+                    if isRoot
+                      then writeRootOut env outIdx val
+                      else withJanusType @a @e (pokeElemOff dstPtr val outIdx)
+                  runBin lo hi =
+                    lowerBinaryContractWithFns @sr @a pSR verts meta rdL rdR wrO lo hi
+               in if isParMode
+                    then gridDispatchRangeNoSync (cgcGlobalTid gctx) (cgcNumThreads gctx) 0 (fromIntegral nOut) 1 (\_ lo hi -> runBin lo hi)
+                    else runBin 0 (fromIntegral nOut)
+
+      goWavesPar [] = pure ()
+      goWavesPar [w] = mapM_ (runStep True) w
+      goWavesPar (w : ws) = do
+        mapM_ (runStep True) w
+        gridSyncIfMulti gctx
+        goWavesPar ws
+   in if not shouldParTree
+        then gridLeadOnlyNoSync gctx (mapM_ (mapM_ (runStep False)) waves)
+        else goWavesPar waves
 
 lowerAccumStmtsGridCPU ::
   forall i a m e.
@@ -2407,8 +2586,8 @@ execIterateGridCPU ::
   e (Ptr a) ->
   e (Ptr Word8) ->
   LowerEnv m e ->
-  Maybe (e (Ptr Word8) -> Map.Map Text.Text (e (Ptr Word8)) -> e (Ptr Word8) -> m ()) ->
-  (e (Ptr Word8) -> Map.Map Text.Text (e (Ptr Word8)) -> e (Ptr Word8) -> m ()) ->
+  Maybe (e (Ptr Word8) -> Map.Map Text.Text (e (Ptr Word8)) -> Map.Map Digest (SomeExp e) -> e (Ptr Word8) -> m ()) ->
+  (e (Ptr Word8) -> Map.Map Text.Text (e (Ptr Word8)) -> Map.Map Digest (SomeExp e) -> e (Ptr Word8) -> m ()) ->
   m ()
 execIterateGridCPU gctx steps ctxs st diag initN stepBody outPtr extraBuf env mRunPre runLoop =
   withJanusType @a @e $
@@ -2432,6 +2611,7 @@ execIterateGridCPU gctx steps ctxs st diag initN stepBody outPtr extraBuf env mR
                 subScratch = ptrAdd extraBuf (fromIntegral (2 * bufBytes + 64))
                 bufA = fromVoidPtr (toVoidPtr bufARaw) :: e (Ptr a)
                 tBox = fromVoidPtr (toVoidPtr tBoxRaw) :: e (Ptr Int64)
+                mStepScalarDigs = iterStepScalarDigestsByName iterStepInputName stepBody
                 bindCtxs :: Int -> HNodeArgs cs -> Map.Map Text.Text (e (Ptr Word8)) -> Map.Map Text.Text (e (Ptr Word8))
                 bindCtxs _ HNNil mp = mp
                 bindCtxs !k (HNCons (cn :: RawNode csh cb) rest) mp =
@@ -2449,33 +2629,37 @@ execIterateGridCPU gctx steps ctxs st diag initN stepBody outPtr extraBuf env mR
                               inMap
                           srcP = fromVoidPtr (toVoidPtr srcRaw) :: e (Ptr a)
                           dstP = fromVoidPtr (toVoidPtr dstRaw) :: e (Ptr a)
-                      when (stSize + diagSize > 0) $ do
+                      when (stSize + diagSize > 0) $
                         gridRangeNoSync gctx 0 (fromIntegral (stSize + diagSize)) $ \lo hi ->
                           copySlice srcP dstP lo hi
-                        gridSyncIfMulti gctx
                     _ -> pure ()
-            when (stSize > 0) $ do
+            -- Fuse state copy (initN -> bufA) and step/state-invariant mRunPre
+            -- before a SINGLE grid barrier (mRunPre never reads bufA or tBox!).
+            when (stSize > 0) $
               gridRangeNoSync gctx 0 (fromIntegral stSize) $ \lo hi ->
                 copySlice initPtr bufA lo hi
-              gridSyncIfMulti gctx
             case mRunPre of
-              Just runPre -> do
-                gridLeadOnlySync gctx (pokeElemOff tBox (0 :: e Int64) (0 :: e Int64))
-                runPre subScratch (Map.insert iterStateInputName bufARaw baseInputs) bufBRaw
-                gridSyncIfMulti gctx
+              Just runPre ->
+                runPre subScratch (Map.insert iterStateInputName bufARaw baseInputs) Map.empty bufBRaw
               Nothing -> pure ()
+            gridSyncIfMulti gctx
             curRef <- newRef bufARaw
             nxtRef <- newRef bufBRaw
             let stE = fromIntegral stSize :: e Int64
                 diagE = fromIntegral diagSize :: e Int64
             rangeM 0 (fromIntegral nSteps) $ \t -> do
-              gridLeadOnlySync gctx (pokeElemOff tBox t (0 :: e Int64))
+              stepScalars <- case mStepScalarDigs of
+                Just digs ->
+                  pure (Map.fromSet (\_ -> SomeExp t) digs)
+                Nothing -> do
+                  gridLeadOnlySync gctx (pokeElemOff tBox t (0 :: e Int64))
+                  pure Map.empty
               curRaw <- readRef curRef
               nxtRaw <- readRef nxtRef
               let stepInputs = Map.insert iterStateInputName curRaw baseInputs
-              runLoop subScratch stepInputs nxtRaw
-              gridSyncIfMulti gctx
+              runLoop subScratch stepInputs stepScalars nxtRaw
               copyStepBodyIfInput stepInputs nxtRaw
+              gridSyncIfMulti gctx
               when (diagSize > 0) $ do
                 let nxtPtr = fromVoidPtr (toVoidPtr nxtRaw) :: e (Ptr a)
                     rowOff = stE + t * diagE
@@ -2531,82 +2715,141 @@ execStageGridCPU simdDict gctx cfg mTreeOverride extraBaseOff env (SomeStage dig
     NAnnotate _ _ inner ->
       let srcPtr = lookupNodePtr inner env
           dstPtr = lookupNodePtr node env
-       in gridRangeNoSync gctx 0 (fromIntegral nElems) $ \lo hi ->
-            copySlice srcPtr dstPtr lo hi
+       in if ccUseParallel cfg && nElems >= ccParallelThreshold cfg
+            then gridRangeNoSync gctx 0 (fromIntegral nElems) $ \lo hi ->
+              copySlice srcPtr dstPtr lo hi
+            else gridLeadOnlyNoSync gctx (copySlice srcPtr dstPtr 0 (fromIntegral nElems))
     NFor _ _ v body ->
-      let sNodes = collectExprScalarNodes (Set.singleton dig) body
+      let dEnv = leDimEnv env
+          sNodes = collectExprScalarNodes (Set.singleton dig) body
        in case ( (nElems <= 16 || exprHasBranch body) && nElems <= 64,
-                 tryEvalConstSmallTable (leDimEnv env) v nElems body
+                 tryEvalConstSmallTable dEnv v nElems body
                ) of
             (True, Just constVals) ->
               gridLeadOnlyNoSync gctx $
                 let outPtr = lookupNodePtr node env
                  in forM_ (zip [0 :: Int ..] constVals) $ \(k, val) ->
                       pokeElemOff outPtr (evalLitE @e val) (fromIntegral k)
-            _ -> do
-              let (hReds, body1) = hoistExprInvariantReduces (leDimEnv env) (if nElems == 1 then -1 else v) nElems body
+            _ ->
+              let (hReds, body1) = hoistExprInvariantReduces dEnv (if nElems == 1 then -1 else v) nElems body
                   (hScs, body') = hoistExprInvariantScalars (Set.singleton dig) (if nElems == 1 then -1 else v) nElems body1
+                  hasCoopHoist = any (\(HoistedReduce _ _ rSh _ _ _ _) -> sixEvalSize dEnv rSh >= 1024) hReds
+                  shouldPar = cpuShouldParFor cfg nElems (estExprWork dEnv body1)
                   envIx0 = if nElems == 1 then env {leIxVars = IM.insert v 0 (leIxVars env)} else env
-              envPre <- preloadScalarNodes sNodes envIx0
-              envHoist0 <- evalHoistedReducesGridCPU simdDict gctx cfg Nothing hReds envPre
-              envHoist <- evalHoistedLetsCPU hScs envHoist0
-              let outPtr = lookupNodePtr node envHoist
-              if nElems == 1
-                then gridLeadOnlyNoSync gctx (lowerForSlice outPtr v body' envHoist 0 1)
-                else gridRangeNoSync gctx 0 (fromIntegral nElems) $ \lo hi ->
-                  lowerForSlice outPtr v body' envHoist lo hi
+               in if not hasCoopHoist && not shouldPar
+                    then gridLeadOnlyNoSync gctx $ do
+                      envPre <- preloadScalarNodes sNodes envIx0
+                      envHoist0 <- evalHoistedReducesGridCPU simdDict gctx cfg Nothing hReds envPre
+                      envHoist <- evalHoistedLetsCPU hScs envHoist0
+                      let outPtr = lookupNodePtr node envHoist
+                      lowerForSlice outPtr v body' envHoist 0 (fromIntegral nElems)
+                    else do
+                      envPre <- preloadScalarNodes sNodes envIx0
+                      envHoist0 <- evalHoistedReducesGridCPU simdDict gctx cfg Nothing hReds envPre
+                      envHoist <- evalHoistedLetsCPU hScs envHoist0
+                      let outPtr = lookupNodePtr node envHoist
+                      if not shouldPar
+                        then gridLeadOnlyNoSync gctx (lowerForSlice outPtr v body' envHoist 0 (fromIntegral nElems))
+                        else gridRangeNoSync gctx 0 (fromIntegral nElems) $ \lo hi ->
+                          lowerForSlice outPtr v body' envHoist lo hi
     NReindex _ morph inner ->
-      case (ccEnableTiling cfg, morph) of
-        (True, MorphIso (IsoSwap sa sb))
-          | sixEvalSize (leDimEnv env) sa >= 16 && sixEvalSize (leDimEnv env) sb >= 16 ->
-              lowerTiledTransposeBatchedCPUWithIODispatch
-                (cgcBLIS gctx)
-                (ccUseParallel cfg && cgcMaxThreads gctx > 1)
-                (ccParallelThreshold cfg)
-                (cpuNumCores (ccHardwareProfile cfg))
-                TravRowMajor
-                Nothing
-                32
-                1
-                (sixEvalSize (leDimEnv env) sb)
-                (sixEvalSize (leDimEnv env) sa)
-                LANil
-                (BLISInputPtr Nothing)
-                (BLISOutputPtr Nothing)
-                (lookupNodePtr inner env)
-                (lookupNodePtr node env)
-        _ ->
-          let srcPtr = lookupNodePtr inner env
-              dstPtr = lookupNodePtr node env
-           in gridRangeNoSync gctx 0 (fromIntegral nElems) $ \lo hi ->
-                lowerReindexSlice (leDimEnv env) morph srcPtr dstPtr lo hi
+      let dEnv = leDimEnv env
+          shouldPar = ccUseParallel cfg && nElems >= ccParallelThreshold cfg
+       in case (ccEnableTiling cfg, morph) of
+            (True, MorphIso (IsoSwap sa sb))
+              | sixEvalSize dEnv sa >= 16 && sixEvalSize dEnv sb >= 16 ->
+                  if shouldPar
+                    then
+                      lowerTiledTransposeBatchedCPUWithIODispatch
+                        (cgcBLIS gctx)
+                        (cgcMaxThreads gctx > 1)
+                        (ccParallelThreshold cfg)
+                        (cpuNumCores (ccHardwareProfile cfg))
+                        TravRowMajor
+                        Nothing
+                        32
+                        1
+                        (sixEvalSize dEnv sb)
+                        (sixEvalSize dEnv sa)
+                        LANil
+                        (BLISInputPtr Nothing)
+                        (BLISOutputPtr Nothing)
+                        (lookupNodePtr inner env)
+                        (lookupNodePtr node env)
+                    else
+                      gridLeadOnlyNoSync gctx $
+                        lowerTiledTransposeBatchedCPUWithIODispatch
+                          (forkJoinBLISDispatch 1)
+                          False
+                          (ccParallelThreshold cfg)
+                          1
+                          TravRowMajor
+                          Nothing
+                          32
+                          1
+                          (sixEvalSize dEnv sb)
+                          (sixEvalSize dEnv sa)
+                          LANil
+                          (BLISInputPtr Nothing)
+                          (BLISOutputPtr Nothing)
+                          (lookupNodePtr inner env)
+                          (lookupNodePtr node env)
+            _ ->
+              let srcPtr = lookupNodePtr inner env
+                  dstPtr = lookupNodePtr node env
+               in if shouldPar
+                    then gridRangeNoSync gctx 0 (fromIntegral nElems) $ \lo hi ->
+                      lowerReindexSlice dEnv morph srcPtr dstPtr lo hi
+                    else gridLeadOnlyNoSync gctx (lowerReindexSlice dEnv morph srcPtr dstPtr 0 (fromIntegral nElems))
     NScatter _ cm _ sj v dstIx valE -> do
-      let outPtr = lookupNodePtr node env
-          nSrc = sixEvalSize (leDimEnv env) sj
-      gridRangeNoSync gctx 0 (fromIntegral nElems) $ \lo hi ->
-        lowerFillZero (leDimEnv env) cm outPtr lo hi
-      gridSyncIfMulti gctx
-      if nSrc <= 1 || cgcMaxThreads gctx <= 1
+      let dEnv = leDimEnv env
+          outPtr = lookupNodePtr node env
+          nSrc = sixEvalSize dEnv sj
+          parThresh = ccParallelThreshold cfg
+          shouldPar = ccUseParallel cfg && (nElems >= parThresh || nSrc >= parThresh)
+      if not shouldPar
         then
-          gridLeadOnlyNoSync gctx $
+          gridLeadOnlyNoSync gctx $ do
+            lowerFillZero dEnv cm outPtr 0 (fromIntegral nElems)
             rangeM 0 (fromIntegral nSrc) $ \j -> do
               let env' = env {leIxVars = IM.insert v j (leIxVars env)}
               dstOrd <- evalIxE env' dstIx
               val <- evalExprE env' valE
               serialUpdateDigestElemE cm env' dig dstOrd val
-        else
-          gridRangeNoSync gctx 0 (fromIntegral nSrc) $ \lo hi ->
-            rangeM lo hi $ \j -> do
-              let env' = env {leIxVars = IM.insert v j (leIxVars env)}
-              dstOrd <- evalIxE env' dstIx
-              val <- evalExprE env' valE
-              monoidSpecAtomicUpdate (leDimEnv env') cm (ptrIndex outPtr dstOrd) val
+        else do
+          gridRangeNoSync gctx 0 (fromIntegral nElems) $ \lo hi ->
+            lowerFillZero dEnv cm outPtr lo hi
+          gridSyncIfMulti gctx
+          if nSrc <= 1 || cgcMaxThreads gctx <= 1
+            then
+              gridLeadOnlyNoSync gctx $
+                rangeM 0 (fromIntegral nSrc) $ \j -> do
+                  let env' = env {leIxVars = IM.insert v j (leIxVars env)}
+                  dstOrd <- evalIxE env' dstIx
+                  val <- evalExprE env' valE
+                  serialUpdateDigestElemE cm env' dig dstOrd val
+            else
+              gridRangeNoSync gctx 0 (fromIntegral nSrc) $ \lo hi ->
+                rangeM lo hi $ \j -> do
+                  let env' = env {leIxVars = IM.insert v j (leIxVars env)}
+                  dstOrd <- evalIxE env' dstIx
+                  val <- evalExprE env' valE
+                  monoidSpecAtomicUpdate dEnv cm (ptrIndex outPtr dstOrd) val
     NRunAccum _ cm _ (AccumProgram stms) -> do
-      let outPtr = lookupNodePtr node env
-      gridRangeNoSync gctx 0 (fromIntegral nElems) $ \lo hi ->
-        lowerFillZero (leDimEnv env) cm outPtr lo hi
-      gridSyncIfMulti gctx
-      lowerAccumStmtsGridCPU gctx cm (Left outPtr) nElems env stms
+      let dEnv = leDimEnv env
+          outPtr = lookupNodePtr node env
+          parThresh = ccParallelThreshold cfg
+          shouldPar = ccUseParallel cfg && (nElems >= parThresh || accumStmtsParUnits cfg dEnv stms >= 2)
+      if not shouldPar
+        then
+          gridLeadOnlyNoSync gctx $ do
+            lowerFillZero dEnv cm outPtr 0 (fromIntegral nElems)
+            lowerAccumSerial False cm outPtr env stms
+        else do
+          gridRangeNoSync gctx 0 (fromIntegral nElems) $ \lo hi ->
+            lowerFillZero dEnv cm outPtr lo hi
+          gridSyncIfMulti gctx
+          lowerAccumStmtsGridCPU gctx cm (Left outPtr) nElems env stms
     NRunST _ _ (STProgram stms resId) -> do
       let extraBuf = ptrAdd (leScratch env) (fromIntegral extraBaseOff)
           stPlan = analyzeSTMTabPlan stms (IM.singleton resId dig)
@@ -2614,7 +2857,7 @@ execStageGridCPU simdDict gctx cfg mTreeOverride extraBaseOff env (SomeStage dig
         then do
           (env', _, endSt, aliasedOuts) <- evalSTStmtsGridCPUWithPlan stPlan simdDict gctx cfg stSyncEmpty extraBuf 0 env IM.empty IS.empty stms
           unless (IS.member resId aliasedOuts) $ do
-            when (IS.member resId (stDirtyW endSt)) (gridSyncIfMulti gctx)
+            when (stHasDirtyW resId endSt) (gridSyncIfMulti gctx)
             copyFrozenMTabGrid gctx resId (lookupNodePtr node env) env' nElems
         else
           gridLeadOnlyNoSync gctx $ do
@@ -2686,19 +2929,26 @@ execStageGridCPU simdDict gctx cfg mTreeOverride extraBaseOff env (SomeStage dig
        in gridLeadOnlyNoSync gctx (invokeKernelCPU simdDict cfg extraPtr call hInViews hOutViews)
     NIterate _ steps ctxs st diag initN stepBody ->
       let dEnv = leDimEnv env
+          stSize = sixEvalSize dEnv st
+          diagSize = sixEvalSize dEnv diag
+          parThresh = ccParallelThreshold cfg
           stepPlan0 = repackPlanWavefront (ccPlanConfig cfg) dEnv (adjustPlanForCPUScanScratch (scheduleNode (ccPlanConfig cfg) dEnv stepBody))
+          isT0Only =
+            stSize < parThresh
+              && diagSize < parThresh
+              && planCPUGridMode (cfg {ccCPUGridOverride = Nothing}) dEnv stepPlan0 == CPUGridSerial
           varIns = Set.fromList [iterStepInputName, iterStateInputName]
           (mPrePlan, loopPlan) = case splitScheduledPlanInvariant varIns stepPlan0 of
             Just (preP, lpP, _) -> (Just preP, lpP)
             Nothing -> (Nothing, stepPlan0)
-          runSchedPlan sp subScratch inMap rootOut =
+          runSchedPlan gEff sp subScratch inMap scNodes rootOut =
             let subEnv =
                   LowerEnv
                     { leDimEnv = dEnv,
                       leInputs = inMap,
                       leScratch = subScratch,
                       leSlots = spSlots sp,
-                      leAliases = Map.empty,
+                      leAliases = spAliases sp,
                       leRootDigest = spRootDigest sp,
                       leRootOut = rootOut,
                       leExtraOuts = Map.empty,
@@ -2706,25 +2956,29 @@ execStageGridCPU simdDict gctx cfg mTreeOverride extraBaseOff env (SomeStage dig
                       leLayoutDims = Map.empty,
                       leIxVars = IM.empty,
                       leScalarVars = IM.empty,
-                      leScalarNodes = Map.empty,
+                      leScalarNodes = scNodes,
                       leSTRefs = IM.empty,
                       leSTMTabs = IM.empty
                     }
-             in execPlanGridCPU simdDict gctx cfg Nothing sp subEnv
+             in execPlanGridCPU simdDict gEff cfg Nothing sp subEnv
           extraPtr = ptrAdd (leScratch env) (fromIntegral extraBaseOff)
-       in execIterateGridCPU
-            gctx
-            steps
-            ctxs
-            st
-            diag
-            initN
-            stepBody
-            (lookupNodePtr node env)
-            extraPtr
-            env
-            (fmap runSchedPlan mPrePlan)
-            (runSchedPlan loopPlan)
+          runIter gEff =
+            execIterateGridCPU
+              gEff
+              steps
+              ctxs
+              st
+              diag
+              initN
+              stepBody
+              (lookupNodePtr node env)
+              extraPtr
+              env
+              (fmap (runSchedPlan gEff) mPrePlan)
+              (runSchedPlan gEff loopPlan)
+       in if isT0Only
+            then gridLeadOnlyNoSync gctx (runIter (serialCPUGridCtx simdDict gctx))
+            else runIter gctx
 
 stageGridAccessCPU ::
   forall m e.
@@ -2737,14 +2991,16 @@ stageGridAccessCPU ::
   SomeStage ->
   GridStageAccess
 stageGridAccessCPU dEnv cfg extraBaseOff elemBytesMap plan env stg =
-  let resolveReg d eB =
+  let aliases = spAliases plan
+      resolveA = resolveDigestAlias aliases
+      resolveReg d eB =
         case Map.lookup d (spSlots plan) of
           Just sl
             | bsSizeBytes sl > 0 -> Just (GMRScratch (bsOffsetBytes sl) (bsOffsetBytes sl + bsSizeBytes sl) eB)
           _
             | d == leRootDigest env || Map.member d (leExtraOuts env) -> Just (GMROutWhole d eB)
             | otherwise -> Nothing
-      readDigs = stageReadDigests stg
+      readDigs = stageReadDigests aliases stg
       writeEntries = stageOutputs stg
       readMap =
         Map.fromList
@@ -2763,11 +3019,12 @@ stageGridAccessCPU dEnv cfg extraBaseOff elemBytesMap plan env stg =
       extraRegion = if exB > 0 then [GMRScratch extraBaseOff (extraBaseOff + exB) 0] else []
       extraUnbounded = [GMRScratch extraBaseOff (maxBound `div` 2) 0]
       (exR, exW, mPtN, locReads, t0Only) = case stg of
-        SomeStage dig node nElems _ _ _ -> case node of
+        SomeStage dig node nElems _ mTree _ -> case node of
           NFor _ _ v body ->
             let isConstLut = (nElems <= 16 || exprHasBranch body) && nElems <= 64 && isJust (tryEvalConstSmallTable dEnv v nElems body)
-                (hReds, _) = hoistExprInvariantReduces dEnv (if nElems == 1 then -1 else v) nElems body
+                (hReds, body1) = hoistExprInvariantReduces dEnv (if nElems == 1 then -1 else v) nElems body
                 hasCoopHoist = any (\(HoistedReduce _ _ rSh _ _ _ _) -> sixEvalSize dEnv rSh >= 1024) hReds
+                shouldPar = cpuShouldParFor cfg nElems (estExprWork dEnv body1)
                 sNodes = collectExprScalarNodes (Set.singleton dig) body
              in if isConstLut
                   then ([], [], Nothing, Set.empty, True)
@@ -2775,18 +3032,55 @@ stageGridAccessCPU dEnv cfg extraBaseOff elemBytesMap plan env stg =
                     if hasCoopHoist
                       then ([GMRCoopRed], [GMRCoopRed], Nothing, Set.empty, False)
                       else
-                        let locSet =
-                              if nElems > 1
-                                then Set.filter (\d -> Map.notMember d sNodes && exprReadsDigestOnlyAtVar Map.empty d v body) (Map.keysSet readMap)
-                                else Set.empty
-                         in ([], [], if nElems > 1 then Just nElems else Nothing, locSet, nElems == 1)
-          NAnnotate {} -> ([], [], if nElems > 1 then Just nElems else Nothing, Map.keysSet readMap, False)
-          NReindex _ morph _ ->
-            let isTileSwap = case (ccEnableTiling cfg, morph) of
+                        if not shouldPar
+                          then ([], [], Nothing, Set.empty, True)
+                          else
+                            let locSet =
+                                  Set.filter (\d -> Map.notMember d sNodes && exprReadsDigestOnlyAtVar aliases d v body) (Map.keysSet readMap)
+                             in ([], [], Just nElems, locSet, False)
+          NAnnotate {} ->
+            let shouldPar = ccUseParallel cfg && nElems >= ccParallelThreshold cfg
+             in if not shouldPar
+                  then ([], [], Nothing, Set.empty, True)
+                  else ([], [], Just nElems, Map.keysSet readMap, False)
+          NReindex _ morph inner ->
+            let shouldPar = ccUseParallel cfg && nElems >= ccParallelThreshold cfg
+                isTileSwap = case (ccEnableTiling cfg, morph) of
                   (True, MorphIso (IsoSwap sa sb)) -> sixEvalSize dEnv sa >= 16 && sixEvalSize dEnv sb >= 16
                   _ -> False
-             in ([], [], if not isTileSwap && nElems > 1 then Just nElems else Nothing, Set.empty, False)
+                isIdIso = case morph of
+                  MorphIso iso -> isOrdinalIdentityIso iso
+                  _ -> False
+             in if not shouldPar
+                  then ([], [], Nothing, Set.empty, True)
+                  else
+                    let locSet = if isIdIso then Set.singleton (resolveA (rawNodeDigest inner)) else Set.empty
+                     in ([], [], if not isTileSwap then Just nElems else Nothing, locSet, False)
+          NScatter _ _ _ sj _ _ _ ->
+            let nSrc = sixEvalSize dEnv sj
+                parThresh = ccParallelThreshold cfg
+                shouldPar = ccUseParallel cfg && (nElems >= parThresh || nSrc >= parThresh)
+             in ([], [], Nothing, Set.empty, not shouldPar)
+          NRunAccum _ _ _ (AccumProgram stms) ->
+            let parThresh = ccParallelThreshold cfg
+                shouldPar = ccUseParallel cfg && (nElems >= parThresh || accumStmtsParUnits cfg dEnv stms >= 2)
+             in ([], [], Nothing, Set.empty, not shouldPar)
           NScan {} -> ([], [], Nothing, Set.empty, True)
+          NAssocScan {} ->
+            let nCores = max 2 (cpuNumCores (ccHardwareProfile cfg))
+                nChunks = max 2 (min 32 (min nCores (nElems `div` 256)))
+                chunkSz = (nElems + nChunks - 1) `div` nChunks
+                actualChunks = (nElems + chunkSz - 1) `div` chunkSz
+                useTwoPass =
+                  shouldUseKoggeStoneCPU cfg nElems
+                    && ccUseParallel cfg
+                    && nElems >= 2
+                    && (ccAssocScanMode cfg == AssocScanKoggeStone || actualChunks > 2)
+             in (extraRegion, extraRegion, Nothing, Set.empty, not useTwoPass)
+          NContract _ _ spec ->
+            let hg = fromContractSpec dEnv spec
+                shouldPar = contractTreeShouldParCPU cfg hg spec mTree nElems
+             in (extraRegion, extraRegion, Nothing, Set.empty, not shouldPar)
           NRunST _ _ (STProgram stms _) ->
             let coop = stStmtsHasCoopWork cfg dEnv stms
              in (extraRegion <> [GMRCoopRed | coop], extraRegion <> [GMRCoopRed | coop], Nothing, Set.empty, not coop)
@@ -2794,7 +3088,18 @@ stageGridAccessCPU dEnv cfg extraBaseOff elemBytesMap plan env stg =
             let coop = stStmtsHasCoopWork cfg dEnv (smcStmts call)
              in (extraRegion <> [GMRCoopRed | coop], extraRegion <> [GMRCoopRed | coop], Nothing, Set.empty, not coop)
           NKernelPrim {} -> (extraUnbounded, extraUnbounded, Nothing, Set.empty, True)
-          NIterate {} -> (extraUnbounded <> [GMRCoopRed], extraUnbounded <> [GMRCoopRed], Nothing, Set.empty, False)
+          NIterate _ _ _ st diag _ stepBody ->
+            let stSize = sixEvalSize dEnv st
+                diagSize = sixEvalSize dEnv diag
+                parThresh = ccParallelThreshold cfg
+                subPlan = scheduleNode (ccPlanConfig cfg) dEnv stepBody
+                isT0Only =
+                  stSize < parThresh
+                    && diagSize < parThresh
+                    && planCPUGridMode (cfg {ccCPUGridOverride = Nothing}) dEnv subPlan == CPUGridSerial
+             in if isT0Only
+                  then (extraUnbounded, extraUnbounded, Nothing, Set.empty, True)
+                  else (extraUnbounded <> [GMRCoopRed], extraUnbounded <> [GMRCoopRed], Nothing, Set.empty, False)
           _ -> (extraRegion, extraRegion, Nothing, Set.empty, False)
         SomeSTMultiStage _ call _ _ ->
           let coop = stStmtsHasCoopWork cfg dEnv (smcStmts call)
@@ -2873,6 +3178,9 @@ execClusterGridCPU simdDict gctx cfg mClSched mTreeOverride extraBaseOff env = \
         layoutCap dig = layoutVecCapOf (digestLayoutInfo env dig)
         writtenDigs = Set.fromList [d | SomeClusterBinding d _ True _ _ _ <- bindings]
         sNodes = collectBindingsScalarNodes writtenDigs bindings
+        (hRedsAll, bindings1All) = hoistBindingsInvariantReduces dEnv (if nElems == 1 then -1 else ixVar) nElems bindings
+        hasCoopHoistAll = any (\(HoistedReduce _ _ rSh _ _ _ _) -> sixEvalSize dEnv rSh >= 1024) hRedsAll
+        shouldParFor = cpuShouldParFor cfg nElems (estClusterBindingsWork dEnv bindings1All)
         lowerScalarFor =
           let unrollF = case mCpuSched >>= \cs -> case cmsUnroll cs of ((_, u) : _) -> Just u; [] -> Nothing of
                 Just u | u > 1 -> Just (min 4 u)
@@ -2881,27 +3189,43 @@ execClusterGridCPU simdDict gctx cfg mClSched mTreeOverride extraBaseOff env = \
               evalRangeScalar envBase bs lo hi =
                 let !fBs = compileClusterBindings envBase (IM.singleton ixVar id) IM.empty id bs
                  in rangeHintM hint lo hi fBs
-           in do
-                let (hReds, bindings1) = hoistBindingsInvariantReduces dEnv (if nElems == 1 then -1 else ixVar) nElems bindings
-                    envIx0 = if nElems == 1 then env {leIxVars = IM.insert ixVar 0 (leIxVars env)} else env
-                envPre <- preloadScalarNodes sNodes envIx0
-                envHoist0 <- evalHoistedReducesGridCPU simdDict gctx cfg mCpuSched hReds envPre
-                let shouldPeel0 = nElems >= 2 && bindingsTestIxZero ixVar bindings1 && cgcMaxThreads gctx <= 1
-                if shouldPeel0
-                  then do
-                    let bs0 = peelIxZeroBindings ixVar True bindings1
-                        bs1Raw = peelIxZeroBindings ixVar False bindings1
-                        (hSc1, bs1) = hoistBindingsInvariantScalars writtenDigs ixVar (nElems - 1) bs1Raw
-                    _ <- evalClusterBindings (envHoist0 {leIxVars = IM.insert ixVar 0 (leIxVars envHoist0)}) 0 bs0
-                    envHoist1 <- evalHoistedLetsCPU hSc1 envHoist0
-                    evalRangeScalar envHoist1 bs1 1 (fromIntegral nElems)
-                  else do
-                    let (hScs, bindings') = hoistBindingsInvariantScalars writtenDigs (if nElems == 1 then -1 else ixVar) nElems bindings1
-                    envHoist <- evalHoistedLetsCPU hScs envHoist0
-                    if nElems == 1
-                      then gridLeadOnlyNoSync gctx (evalRangeScalar envHoist bindings' 0 1)
-                      else gridRangeNoSync gctx 0 (fromIntegral nElems) $ \lo hi ->
-                        evalRangeScalar envHoist bindings' lo hi
+              envIx0 = if nElems == 1 then env {leIxVars = IM.insert ixVar 0 (leIxVars env)} else env
+           in if not hasCoopHoistAll && not shouldParFor
+                then gridLeadOnlyNoSync gctx $ do
+                  envPre <- preloadScalarNodes sNodes envIx0
+                  envHoist0 <- evalHoistedReducesGridCPU simdDict gctx cfg mCpuSched hRedsAll envPre
+                  let shouldPeel0 = nElems >= 2 && bindingsTestIxZero ixVar bindings1All
+                  if shouldPeel0
+                    then do
+                      let bs0 = peelIxZeroBindings ixVar True bindings1All
+                          bs1Raw = peelIxZeroBindings ixVar False bindings1All
+                          (hSc1, bs1) = hoistBindingsInvariantScalars writtenDigs ixVar (nElems - 1) bs1Raw
+                      _ <- evalClusterBindings (envHoist0 {leIxVars = IM.insert ixVar 0 (leIxVars envHoist0)}) 0 bs0
+                      envHoist1 <- evalHoistedLetsCPU hSc1 envHoist0
+                      evalRangeScalar envHoist1 bs1 1 (fromIntegral nElems)
+                    else do
+                      let (hScs, bindings') = hoistBindingsInvariantScalars writtenDigs (if nElems == 1 then -1 else ixVar) nElems bindings1All
+                      envHoist <- evalHoistedLetsCPU hScs envHoist0
+                      evalRangeScalar envHoist bindings' 0 (fromIntegral nElems)
+                else do
+                  envPre <- preloadScalarNodes sNodes envIx0
+                  envHoist0 <- evalHoistedReducesGridCPU simdDict gctx cfg mCpuSched hRedsAll envPre
+                  let shouldPeel0 = nElems >= 2 && bindingsTestIxZero ixVar bindings1All && cgcMaxThreads gctx <= 1
+                  if shouldPeel0
+                    then do
+                      let bs0 = peelIxZeroBindings ixVar True bindings1All
+                          bs1Raw = peelIxZeroBindings ixVar False bindings1All
+                          (hSc1, bs1) = hoistBindingsInvariantScalars writtenDigs ixVar (nElems - 1) bs1Raw
+                      _ <- evalClusterBindings (envHoist0 {leIxVars = IM.insert ixVar 0 (leIxVars envHoist0)}) 0 bs0
+                      envHoist1 <- evalHoistedLetsCPU hSc1 envHoist0
+                      evalRangeScalar envHoist1 bs1 1 (fromIntegral nElems)
+                    else do
+                      let (hScs, bindings') = hoistBindingsInvariantScalars writtenDigs (if nElems == 1 then -1 else ixVar) nElems bindings1All
+                      envHoist <- evalHoistedLetsCPU hScs envHoist0
+                      if not shouldParFor
+                        then gridLeadOnlyNoSync gctx (evalRangeScalar envHoist bindings' 0 (fromIntegral nElems))
+                        else gridRangeNoSync gctx 0 (fromIntegral nElems) $ \lo hi ->
+                          evalRangeScalar envHoist bindings' lo hi
         lowerVecFor ::
           forall v a.
           ( CmdParSIMDWorker m e,
@@ -2931,38 +3255,50 @@ execClusterGridCPU simdDict gctx cfg mClSched mTreeOverride extraBaseOff env = \
                 Just u | u > 1 -> Just u
                 _ -> Just 2
               vHint = LoopHint {lhUnroll = allowUnroll, lhIvdep = True, lhStep = 1}
-           in if vpFlat vp
-                then do
-                  -- Canonical flat [lo, hi) partition matches scalar ClusterFor so
-                  -- same-N producer -> consumer chains stay zero-barrier!
-                  vecEnvPre <- preloadScalarNodes sNodes vecEnv
-                  gridRangeNoSync gctx 0 (fromIntegral nElems) $ \lo hi -> do
-                    let len = hi - lo
-                        nVec = len `quotient` vE
-                        vecEnd = lo + nVec * vE
-                    rangeHintM vHint 0 nVec $ \q ->
-                      emitStep vecEnvPre (lo + q * vE)
-                    rangeM vecEnd hi $ \i -> do
-                      let env' = vecEnvPre {leIxVars = IM.insert ixVar i (leIxVars vecEnvPre)}
-                      _ <- evalClusterBindings env' i vecBs
+              runFlatSlice vecEnvPre lo hi = do
+                let len = hi - lo
+                    nVec = len `quotient` vE
+                    vecEnd = lo + nVec * vE
+                rangeHintM vHint 0 nVec $ \q ->
+                  emitStep vecEnvPre (lo + q * vE)
+                rangeM vecEnd hi $ \i -> do
+                  let env' = vecEnvPre {leIxVars = IM.insert ixVar i (leIxVars vecEnvPre)}
+                  _ <- evalClusterBindings env' i vecBs
+                  pure ()
+              runRowSlice vecEnvPre nInner nVecRow vecEndRow rLo rHi =
+                rangeM rLo rHi $ \row -> do
+                  let rowBase = row * fromIntegral nInner
+                  rangeHintM vHint 0 (fromIntegral nVecRow) $ \q ->
+                    emitStep vecEnvPre (rowBase + q * vE)
+                  when (vecEndRow < nInner) $
+                    rangeM (fromIntegral vecEndRow) (fromIntegral nInner) $ \c -> do
+                      let idx = rowBase + c
+                          wEnv' = vecEnvPre {leIxVars = IM.insert ixVar idx (leIxVars vecEnvPre)}
+                      _ <- evalClusterBindings wEnv' idx vecBs
                       pure ()
-                else do
+           in if vpFlat vp
+                then
+                  if not shouldParFor
+                    then gridLeadOnlyNoSync gctx $ do
+                      vecEnvPre <- preloadScalarNodes sNodes vecEnv
+                      runFlatSlice vecEnvPre 0 (fromIntegral nElems)
+                    else do
+                      -- Canonical flat [lo, hi) partition matches scalar ClusterFor so
+                      -- same-N producer -> consumer chains stay zero-barrier!
+                      vecEnvPre <- preloadScalarNodes sNodes vecEnv
+                      gridRangeNoSync gctx 0 (fromIntegral nElems) (runFlatSlice vecEnvPre)
+                else
                   let nOuter = vpOuterDim vp
                       nInner = vpInnerDim vp
                       nVecRow = nInner `div` vInt
                       vecEndRow = nVecRow * vInt
-                  vecEnvPre <- preloadScalarNodes sNodes vecEnv
-                  gridRangeNoSync gctx 0 (fromIntegral nOuter) $ \rLo rHi ->
-                    rangeM rLo rHi $ \row -> do
-                      let rowBase = row * fromIntegral nInner
-                      rangeHintM vHint 0 (fromIntegral nVecRow) $ \q ->
-                        emitStep vecEnvPre (rowBase + q * vE)
-                      when (vecEndRow < nInner) $
-                        rangeM (fromIntegral vecEndRow) (fromIntegral nInner) $ \c -> do
-                          let idx = rowBase + c
-                              wEnv' = vecEnvPre {leIxVars = IM.insert ixVar idx (leIxVars vecEnvPre)}
-                          _ <- evalClusterBindings wEnv' idx vecBs
-                          pure ()
+                   in if not shouldParFor
+                        then gridLeadOnlyNoSync gctx $ do
+                          vecEnvPre <- preloadScalarNodes sNodes vecEnv
+                          runRowSlice vecEnvPre nInner nVecRow vecEndRow 0 (fromIntegral nOuter)
+                        else do
+                          vecEnvPre <- preloadScalarNodes sNodes vecEnv
+                          gridRangeNoSync gctx 0 (fromIntegral nOuter) (runRowSlice vecEnvPre nInner nVecRow vecEndRow)
         mkVecCB :: LowerEnv m e -> VecCallbacks m e
         mkVecCB wEnv =
           VecCallbacks
@@ -3019,22 +3355,43 @@ execClusterGridCPU simdDict gctx cfg mClSched mTreeOverride extraBaseOff env = \
                         Just t -> t
                         Nothing -> 16
                       trav = maybe TravRowMajor cmsTileTraversal mCpuSched
-                   in lowerTiledTransposeBatchedCPUWithIODispatch @elemA
-                        (cgcBLIS gctx)
-                        (ccUseParallel cfg && cgcMaxThreads gctx > 1)
-                        (ccParallelThreshold cfg)
-                        (cpuNumCores (ccHardwareProfile cfg))
-                        trav
-                        mCpuSched
-                        tileSz
-                        bDim
-                        rows
-                        cols
-                        envArgs
-                        inSrc
-                        outDst
-                        dummyPtr
-                        dummyPtr
+                      shouldParPerm = ccUseParallel cfg && nElems >= ccParallelThreshold cfg
+                   in if shouldParPerm
+                        then
+                          lowerTiledTransposeBatchedCPUWithIODispatch @elemA
+                            (cgcBLIS gctx)
+                            (cgcMaxThreads gctx > 1)
+                            (ccParallelThreshold cfg)
+                            (cpuNumCores (ccHardwareProfile cfg))
+                            trav
+                            mCpuSched
+                            tileSz
+                            bDim
+                            rows
+                            cols
+                            envArgs
+                            inSrc
+                            outDst
+                            dummyPtr
+                            dummyPtr
+                        else
+                          gridLeadOnlyNoSync gctx $
+                            lowerTiledTransposeBatchedCPUWithIODispatch @elemA
+                              (forkJoinBLISDispatch 1)
+                              False
+                              (ccParallelThreshold cfg)
+                              1
+                              trav
+                              mCpuSched
+                              tileSz
+                              bDim
+                              rows
+                              cols
+                              envArgs
+                              inSrc
+                              outDst
+                              dummyPtr
+                              dummyPtr
             _ ->
               case analyzeOuterUnswitch dEnv hasCustomLay cfSh ixVar bindings of
                 Just (OuterUnswitchPlan _ innerSh innerN chanList) ->
@@ -3065,7 +3422,7 @@ execClusterGridCPU simdDict gctx cfg mClSched mTreeOverride extraBaseOff env = \
                             Nothing -> 128
                           tileSz = min outN tileSz0
                           nTiles = (outN + tileSz - 1) `div` tileSz
-                       in gridRangeNoSync gctx 0 (fromIntegral nTiles) $ \tLo tHi ->
+                          runStencilRange tLo tHi =
                             withJanusType @stA @e $
                               withJanusType @Int64 @e $
                                 withPanelBuffer @stA (tileSz + haloSpan) $ \haloBuf -> do
@@ -3093,6 +3450,9 @@ execClusterGridCPU simdDict gctx cfg mClSched mTreeOverride extraBaseOff env = \
                                           env' = envHalo {leIxVars = IM.insert ixVar gIdx (IM.insert localVar loc (leIxVars envHalo))}
                                       _ <- evalClusterBindings env' gIdx haloBs
                                       pure ()
+                       in if shouldParFor
+                            then gridRangeNoSync gctx 0 (fromIntegral nTiles) runStencilRange
+                            else gridLeadOnlyNoSync gctx (runStencilRange 0 (fromIntegral nTiles))
                     _ ->
                       case (simdDict, ccEnableSIMD cfg && ccPrecisionPolicy cfg /= PrecisionIEEE, matchTopReduce dEnv layoutCap bindings) of
                         (HasCPUSIMD _, True, Just (TopReduceMatch preLets redMon (_ :: Proxy redA) redDim redVar body dig sVar isMan postBs (Just opTag) (Just rvp)))
@@ -3247,14 +3607,18 @@ execClusterGridCPU simdDict gctx cfg mClSched mTreeOverride extraBaseOff env = \
                                                     let envPost = envOut {leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars envOut)}
                                                     _ <- evalClusterBindings envPost 0 postBs
                                                     pure ()
-                                                  else gridRangeNoSync gctx 0 (fromIntegral nElems) $ \lo hi ->
-                                                    rangeM lo hi $ \outI -> do
-                                                      wEnvOut <- evalPreLets (env {leIxVars = IM.insert ixVar outI (leIxVars env)})
-                                                      fin <- reduceSlice wEnvOut 0 (fromIntegral parDim) >>= finalizeM dEnv
-                                                      when isMan $ writeDigestElemE @redA wEnvOut dig fin outI
-                                                      let wEnvPost = wEnvOut {leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars wEnvOut)}
-                                                      _ <- evalClusterBindings wEnvPost outI postBs
-                                                      pure ()
+                                                  else
+                                                    let runOutRange lo hi =
+                                                          rangeM lo hi $ \outI -> do
+                                                            wEnvOut <- evalPreLets (env {leIxVars = IM.insert ixVar outI (leIxVars env)})
+                                                            fin <- reduceSlice wEnvOut 0 (fromIntegral parDim) >>= finalizeM dEnv
+                                                            when isMan $ writeDigestElemE @redA wEnvOut dig fin outI
+                                                            let wEnvPost = wEnvOut {leScalarVars = IM.insert sVar (SomeExp fin) (leScalarVars wEnvOut)}
+                                                            _ <- evalClusterBindings wEnvPost outI postBs
+                                                            pure ()
+                                                     in if cpuShouldParFor cfg nElems (redDim * 2)
+                                                          then gridRangeNoSync gctx 0 (fromIntegral nElems) runOutRange
+                                                          else gridLeadOnlyNoSync gctx (runOutRange 0 (fromIntegral nElems))
                                in case (opTag, eqT @redA @Float, eqT @redA @Double) of
                                     (_, Just Refl, _) ->
                                       let vw = vwFor 4
@@ -3306,28 +3670,34 @@ execClusterGridCPU simdDict gctx cfg mClSched mTreeOverride extraBaseOff env = \
     let writtenDigs = Set.union (Map.keysSet localBufs) (Map.keysSet globalOuts)
         !sNodes = foldl' (\acc (RowLocalStep _ bs _) -> Map.union acc (collectBindingsScalarNodes writtenDigs bs)) Map.empty rlSteps
         innerDimE = fromIntegral innerDim :: e Int64
-     in if cgcBlockDim gctx <= 1
-          then
-            gridRangeNoSync gctx 0 (fromIntegral outerDim) $ \rLo rHi ->
-              withStackBytes (max 8 peakRowBytes) $ \rowScratch -> do
-                envPre <- preloadScalarNodes sNodes env
-                let envLocal = bindRowLocalMTabs innerSh rowScratch localBufs envPre
-                    compiledSteps =
-                      [ compileRowLocalBindings
-                          envLocal
-                          (IM.fromList [(sIxV, \fr -> sfFst fr * innerDimE + sfSnd fr), (colVar, sfSnd)])
-                          IM.empty
-                          (\fr -> sfFst fr * innerDimE + sfSnd fr)
-                          sfSnd
-                          localBufs
-                          globalOuts
-                          bs
-                        | RowLocalStep sIxV bs _ <- rlSteps
-                      ]
-                rangeM rLo rHi $ \row ->
-                  forM_ compiledSteps $ \fStep ->
-                    rangeHintM (LoopHint Nothing True 1) 0 innerDimE $ \col ->
-                      fStep (StrictFrame row col)
+        shouldParRL =
+          ccUseParallel cfg
+            && ((outerDim == 1 && innerDim >= ccParallelThreshold cfg) || (outerDim >= 2 && outerDim * innerDim >= ccParallelThreshold cfg))
+        runRowLocalSlice rLo rHi =
+          withStackBytes (max 8 peakRowBytes) $ \rowScratch -> do
+            envPre <- preloadScalarNodes sNodes env
+            let envLocal = bindRowLocalMTabs innerSh rowScratch localBufs envPre
+                compiledSteps =
+                  [ compileRowLocalBindings
+                      envLocal
+                      (IM.fromList [(sIxV, \fr -> sfFst fr * innerDimE + sfSnd fr), (colVar, sfSnd)])
+                      IM.empty
+                      (\fr -> sfFst fr * innerDimE + sfSnd fr)
+                      sfSnd
+                      localBufs
+                      globalOuts
+                      bs
+                    | RowLocalStep sIxV bs _ <- rlSteps
+                  ]
+            rangeM rLo rHi $ \row ->
+              forM_ compiledSteps $ \fStep ->
+                rangeHintM (LoopHint Nothing True 1) 0 innerDimE $ \col ->
+                  fStep (StrictFrame row col)
+     in if not shouldParRL
+          then gridLeadOnlyNoSync gctx (runRowLocalSlice 0 (fromIntegral outerDim))
+          else
+            if cgcBlockDim gctx <= 1
+              then gridRangeNoSync gctx 0 (fromIntegral outerDim) runRowLocalSlice
           else
             let blkSz = cgcBlockDim gctx
                 nDoubles = max 1 ((peakRowBytes + 7) `div` 8)
@@ -3519,7 +3889,7 @@ execClusterGridCPU simdDict gctx cfg mClSched mTreeOverride extraBaseOff env = \
                             nxt <- combineM dEnv prev tot
                             pokeElemOff blkTotPtr nxt c
                             writeRef runRef nxt
-                        gridDispatchRange (cgcGlobalTid gctx) (cgcNumThreads gctx) 1 (fromIntegral actualChunks) 1 $ \_ cLo cHi ->
+                        gridDispatchRangeNoSync (cgcGlobalTid gctx) (cgcNumThreads gctx) 1 (fromIntegral actualChunks) 1 $ \_ cLo cHi ->
                           rangeM cLo cHi $ \c -> do
                             let iLo = c * cSz0
                                 iHiRaw = iLo + cSz0
@@ -3566,7 +3936,7 @@ execClusterGridCPU simdDict gctx cfg mClSched mTreeOverride extraBaseOff env = \
                             pokeElemOff blkTotPtr prev c
                             nxt <- combineM dEnv prev tot
                             writeRef runRef nxt
-                        gridDispatchRange (cgcGlobalTid gctx) (cgcNumThreads gctx) 0 (fromIntegral actualChunks) 1 $ \_ cLo cHi ->
+                        gridDispatchRangeNoSync (cgcGlobalTid gctx) (cgcNumThreads gctx) 0 (fromIntegral actualChunks) 1 $ \_ cLo cHi ->
                           rangeM cLo cHi $ \c -> do
                             let iLo = c * cSz0
                                 iHiRaw = iLo + cSz0
@@ -3648,14 +4018,15 @@ execClusterGridCPU simdDict gctx cfg mClSched mTreeOverride extraBaseOff env = \
                           rangeM 0 (fromIntegral nElems) $ \i ->
                             stepScanAt envLoop accRef preBs' inE' postBs i
   ClusterScatter _ _ nSrc srcVar preBs scats -> do
-    forM_ scats $ \(SomeScatterOp sDig cm _ nDst _ _ (_ :: RawExpr scA)) ->
-      let physDst = digestPhysicalSize env sDig nDst
-       in gridRangeNoSync gctx 0 (fromIntegral physDst) $ \lo hi ->
-            lowerFillZero @scA (leDimEnv env) cm (lookupDigestPtr @scA sDig env) lo hi
-    gridSyncIfMulti gctx
-    if nSrc <= 1 || cgcMaxThreads gctx <= 1
+    let parThresh = ccParallelThreshold cfg
+        dstMax = foldl' max 0 [nDst | SomeScatterOp _ _ _ nDst _ _ _ <- scats]
+        shouldParScat = ccUseParallel cfg && (nSrc >= parThresh || dstMax >= parThresh)
+    if not shouldParScat
       then
-        gridLeadOnlyNoSync gctx $
+        gridLeadOnlyNoSync gctx $ do
+          forM_ scats $ \(SomeScatterOp sDig cm _ nDst _ _ (_ :: RawExpr scA)) ->
+            let physDst = digestPhysicalSize env sDig nDst
+             in lowerFillZero @scA (leDimEnv env) cm (lookupDigestPtr @scA sDig env) 0 (fromIntegral physDst)
           rangeM 0 (fromIntegral nSrc) $ \j -> do
             let env0 = env {leIxVars = IM.insert srcVar j (leIxVars env)}
             env1 <- evalClusterBindings env0 j preBs
@@ -3669,21 +4040,43 @@ execClusterGridCPU simdDict gctx cfg mClSched mTreeOverride extraBaseOff env = \
                 ) ::
                   SomeScatterOp -> m ()
               )
-      else
-        gridRangeNoSync gctx 0 (fromIntegral nSrc) $ \lo hi ->
-          rangeM lo hi $ \j -> do
-            let env0 = env {leIxVars = IM.insert srcVar j (leIxVars env)}
-            env1 <- evalClusterBindings env0 j preBs
-            forM_
-              scats
-              ( ( \(SomeScatterOp sDig cm _ _ _ dstIx (valE :: RawExpr scA)) ->
-                    withJanusType @scA @e $ do
-                      dstOrd <- evalIxE env1 dstIx
-                      val <- evalExprE env1 valE
-                      atomicUpdateDigestElemE @scA cm env1 sDig dstOrd val
-                ) ::
-                  SomeScatterOp -> m ()
-              )
+      else do
+        forM_ scats $ \(SomeScatterOp sDig cm _ nDst _ _ (_ :: RawExpr scA)) ->
+          let physDst = digestPhysicalSize env sDig nDst
+           in gridRangeNoSync gctx 0 (fromIntegral physDst) $ \lo hi ->
+                lowerFillZero @scA (leDimEnv env) cm (lookupDigestPtr @scA sDig env) lo hi
+        gridSyncIfMulti gctx
+        if nSrc <= 1 || cgcMaxThreads gctx <= 1
+          then
+            gridLeadOnlyNoSync gctx $
+              rangeM 0 (fromIntegral nSrc) $ \j -> do
+                let env0 = env {leIxVars = IM.insert srcVar j (leIxVars env)}
+                env1 <- evalClusterBindings env0 j preBs
+                forM_
+                  scats
+                  ( ( \(SomeScatterOp sDig cm _ _ _ dstIx (valE :: RawExpr scA)) ->
+                        withJanusType @scA @e $ do
+                          dstOrd <- evalIxE env1 dstIx
+                          val <- evalExprE env1 valE
+                          serialUpdateDigestElemE @scA cm env1 sDig dstOrd val
+                    ) ::
+                      SomeScatterOp -> m ()
+                  )
+          else
+            gridRangeNoSync gctx 0 (fromIntegral nSrc) $ \lo hi ->
+              rangeM lo hi $ \j -> do
+                let env0 = env {leIxVars = IM.insert srcVar j (leIxVars env)}
+                env1 <- evalClusterBindings env0 j preBs
+                forM_
+                  scats
+                  ( ( \(SomeScatterOp sDig cm _ _ _ dstIx (valE :: RawExpr scA)) ->
+                        withJanusType @scA @e $ do
+                          dstOrd <- evalIxE env1 dstIx
+                          val <- evalExprE env1 valE
+                          atomicUpdateDigestElemE @scA cm env1 sDig dstOrd val
+                    ) ::
+                      SomeScatterOp -> m ()
+                  )
   ClusterContract _ dig sVar isMan (SomeSemiring (pSR :: Proxy sr)) spec plannedTree _ _ ixVar prols postBs _ -> do
     let hg = fromContractSpec (leDimEnv env) spec
         tree = case mTreeOverride of
@@ -3694,11 +4087,20 @@ execClusterGridCPU simdDict gctx cfg mClSched mTreeOverride extraBaseOff env = \
       then lowerContractTreeGridCPU simdDict gctx cfg mClSched pSR hg spec tree extraBuf (Just dig) (lookupDigestPtr dig env) env
       else lowerContractClusterGridCPU simdDict gctx cfg mClSched pSR hg spec tree prols dig sVar isMan ixVar postBs extraBuf env
   ClusterRunAccum _ dig cm _ nElems _ (AccumProgram (stms :: [AccumStmt accI accA])) -> do
-    let physElems = digestPhysicalSize env dig nElems
-    gridRangeNoSync gctx 0 (fromIntegral physElems) $ \lo hi ->
-      lowerFillZero @accA (leDimEnv env) cm (lookupDigestPtr @accA dig env) lo hi
-    gridSyncIfMulti gctx
-    lowerAccumStmtsGridCPU @accI @accA gctx cm (Right dig) nElems env stms
+    let dEnv = leDimEnv env
+        physElems = digestPhysicalSize env dig nElems
+        parThresh = ccParallelThreshold cfg
+        shouldParAcc = ccUseParallel cfg && (nElems >= parThresh || accumStmtsParUnits cfg dEnv stms >= 2)
+    if not shouldParAcc
+      then
+        gridLeadOnlyNoSync gctx $ do
+          lowerFillZero @accA dEnv cm (lookupDigestPtr @accA dig env) 0 (fromIntegral physElems)
+          lowerAccumSerialDigest @accI @accA False cm dig env stms
+      else do
+        gridRangeNoSync gctx 0 (fromIntegral physElems) $ \lo hi ->
+          lowerFillZero @accA dEnv cm (lookupDigestPtr @accA dig env) lo hi
+        gridSyncIfMulti gctx
+        lowerAccumStmtsGridCPU @accI @accA gctx cm (Right dig) nElems env stms
   ClusterRunST _ (_ :: Proxy stA) dig sVar isMan _ nElems _ (STProgram stms resId) inits ixVar postBs _ -> do
     let extraBuf = ptrAdd (leScratch env) (fromIntegral extraBaseOff)
         directCand = if isMan && isNothing (digestLayoutInfo env dig) then IM.singleton resId dig else IM.empty
@@ -3708,7 +4110,7 @@ execClusterGridCPU simdDict gctx cfg mClSched mTreeOverride extraBaseOff env = \
         (env', _, endSt, aliasedOuts) <- evalSTStmtsGridCPUWithPlan stPlan simdDict gctx cfg stSyncEmpty extraBuf 0 env inits IS.empty stms
         let needMan = isMan && not (IS.member resId aliasedOuts)
         when (needMan || not (null postBs)) $ do
-          when (IS.member resId (stDirtyW endSt) || (not (null postBs) && not (IS.null (stDirtyW endSt)))) (gridSyncIfMulti gctx)
+          when (stHasDirtyW resId endSt || (not (null postBs) && not (IM.null (stDirtyW endSt)))) (gridSyncIfMulti gctx)
           copyFrozenMTabWithPostGrid @stA gctx resId dig sVar needMan ixVar postBs env' nElems
       else
         gridLeadOnlyNoSync gctx $ do
@@ -3826,6 +4228,9 @@ execClusterGridCPU simdDict gctx cfg mClSched mTreeOverride extraBaseOff env = \
       writeBackOuts
   ClusterIterate _ dig steps ctxs st diag initN stepBody _ _ mPreCP mLoopCP _ ->
     let dEnv = leDimEnv env
+        stSize = sixEvalSize dEnv st
+        diagSize = sixEvalSize dEnv diag
+        parThresh = ccParallelThreshold cfg
         (mPrePlan, loopPlan) = case mLoopCP of
           Just lp -> (mPreCP, lp)
           Nothing ->
@@ -3837,7 +4242,13 @@ execClusterGridCPU simdDict gctx cfg mClSched mTreeOverride extraBaseOff env = \
              in case splitClusterPlanInvariant varIns cp0 of
                   Just (preP, lpP, _) -> (Just preP, lpP)
                   Nothing -> (Nothing, cp0)
-        runCPlan cp subScratch inMap rootOut =
+        cfgNoOv = cfg {ccCPUGridOverride = Nothing}
+        isT0Only =
+          stSize < parThresh
+            && diagSize < parThresh
+            && planCPUGridModeCluster cfgNoOv dEnv loopPlan == CPUGridSerial
+            && maybe True (\pp -> planCPUGridModeCluster cfgNoOv dEnv pp == CPUGridSerial) mPrePlan
+        runCPlan gEff cp subScratch inMap scNodes rootOut =
           let sliceOuts =
                 Map.fromList
                   [ (d, if bOff == 0 then rootOut else ptrAdd rootOut (fromIntegral bOff))
@@ -3858,25 +4269,29 @@ execClusterGridCPU simdDict gctx cfg mClSched mTreeOverride extraBaseOff env = \
                     leLayoutDims = cpLayoutDims cp,
                     leIxVars = IM.empty,
                     leScalarVars = IM.empty,
-                    leScalarNodes = Map.empty,
+                    leScalarNodes = scNodes,
                     leSTRefs = IM.empty,
                     leSTMTabs = IM.empty
                   }
-           in execClusterPlanGridCPU simdDict gctx cfg Nothing cp subEnv
+           in execClusterPlanGridCPU simdDict gEff cfg Nothing cp subEnv
         extraBuf = ptrAdd (leScratch env) (fromIntegral extraBaseOff)
-     in execIterateGridCPU
-          gctx
-          steps
-          ctxs
-          st
-          diag
-          initN
-          stepBody
-          (lookupDigestPtr dig env)
-          extraBuf
-          env
-          (fmap runCPlan mPrePlan)
-          (runCPlan loopPlan)
+        runIter gEff =
+          execIterateGridCPU
+            gEff
+            steps
+            ctxs
+            st
+            diag
+            initN
+            stepBody
+            (lookupDigestPtr dig env)
+            extraBuf
+            env
+            (fmap (runCPlan gEff) mPrePlan)
+            (runCPlan gEff loopPlan)
+     in if isT0Only
+          then gridLeadOnlyNoSync gctx (runIter (serialCPUGridCtx simdDict gctx))
+          else runIter gctx
 
 clusterGridAccessCPU ::
   forall m e.
@@ -3970,49 +4385,119 @@ clusterGridAccessCPU dEnv cfg simdDict extraBaseOff digMeta plan envBase stepIdx
                 Just (TopReduceMatch _ _ _ _ _ _ _ _ _ postBs (Just _) (Just _)) ->
                   not (nElems == 1 && bindingsHaveBigReduce dEnv 16 postBs)
                 _ -> False
-              topRedCoop = case mTopRed of
-                Just (TopReduceMatch _ _ _ redDim _ _ _ _ _ _ (Just _) (Just _)) ->
-                  isTopRed && nElems == 1 && redDim >= 1024
-                _ -> False
+              topRedDim = case mTopRed of
+                Just (TopReduceMatch _ _ _ redDim _ _ _ _ _ _ (Just _) (Just _)) -> redDim
+                _ -> 0
+              topRedCoop = isTopRed && nElems == 1 && topRedDim >= 1024
               (_, bindingsVec) = hoistBindingsInvariantScalars writtenDigs (if nElems == 1 then -1 else ixVar) nElems bindings
               isNonFlatVec = case (simdDict, ccEnableSIMD cfg, analyzeClusterForVec dEnv layoutCap cfSh nElems ixVar bindingsVec) of
                 (HasCPUSIMD _, True, Just vp) -> not (vpFlat vp)
                 _ -> False
-              (hReds, _) = hoistBindingsInvariantReduces dEnv (if nElems == 1 then -1 else ixVar) nElems bindings
+              (hReds, bs1) = hoistBindingsInvariantReduces dEnv (if nElems == 1 then -1 else ixVar) nElems bindings
               hasCoopHoist = any (\(HoistedReduce _ _ rSh _ _ _ _) -> sixEvalSize dEnv rSh >= 1024) hReds
+              shouldParFor = cpuShouldParFor cfg nElems (estClusterBindingsWork dEnv bs1)
            in if isConstLut
                 then ([], [], Nothing, Set.empty, True)
                 else
-                  if isTiledPerm || isUnswitched || isStencil || isNonFlatVec
-                    then ([], [], Nothing, Set.empty, False)
+                  if topRedCoop || hasCoopHoist
+                    then ([GMRCoopRed], [GMRCoopRed], Nothing, Set.empty, False)
                     else
-                      if topRedCoop || hasCoopHoist
-                        then ([GMRCoopRed], [GMRCoopRed], Nothing, Set.empty, False)
+                      if isTiledPerm
+                        then ([], [], Nothing, Set.empty, not (ccUseParallel cfg && nElems >= ccParallelThreshold cfg))
                         else
-                          if isTopRed
-                            then ([], [], Nothing, Set.empty, nElems == 1)
+                          if isUnswitched
+                            then ([], [], Nothing, Set.empty, not shouldParFor && not (bindingsHaveBigReduce dEnv 1024 bindings))
                             else
-                              let locSet =
-                                    if nElems > 1 && allRowMajor
-                                      then
-                                        Set.filter
-                                          ( \d ->
-                                              Map.notMember d sNodes
-                                                && all (\(SomeClusterBinding _ _ _ _ _ bExpr) -> exprReadsDigestOnlyAtVar aliases d ixVar bExpr) bindings
-                                          )
-                                          (Map.keysSet readMap)
-                                      else Set.empty
-                               in ([], [], if nElems > 1 && allRowMajor then Just nElems else Nothing, locSet, nElems == 1)
+                              if isStencil
+                                then ([], [], Nothing, Set.empty, not shouldParFor)
+                                else
+                                  if isTopRed
+                                    then ([], [], Nothing, Set.empty, nElems == 1 || not (cpuShouldParFor cfg nElems (topRedDim * 2)))
+                                    else
+                                      if isNonFlatVec
+                                        then ([], [], Nothing, Set.empty, not shouldParFor)
+                                        else
+                                          if not shouldParFor
+                                            then ([], [], Nothing, Set.empty, True)
+                                            else
+                                              let locSet =
+                                                    if allRowMajor
+                                                      then
+                                                        Set.filter
+                                                          ( \d ->
+                                                              Map.notMember d sNodes
+                                                                && all (\(SomeClusterBinding _ _ _ _ _ bExpr) -> exprReadsDigestOnlyAtVar aliases d ixVar bExpr) bindings
+                                                          )
+                                                          (Map.keysSet readMap)
+                                                      else Set.empty
+                                               in ([], [], if allRowMajor then Just nElems else Nothing, locSet, False)
+        ClusterRowLocal _ _ _ outerDim innerDim _ _ _ _ _ ->
+          let shouldParRL =
+                ccUseParallel cfg
+                  && ((outerDim == 1 && innerDim >= ccParallelThreshold cfg) || (outerDim >= 2 && outerDim * innerDim >= ccParallelThreshold cfg))
+           in ([], [], Nothing, Set.empty, not shouldParRL)
         ClusterScanSeq {} -> ([], [], Nothing, Set.empty, True)
+        ClusterAssocScan _ _ _ nElems _ preBs _ _ _ _ _ _ _ _ ->
+          let preHasManifest = any (\(SomeClusterBinding _ _ isM _ _ _) -> isM) preBs
+              nCores = max 2 (cpuNumCores (ccHardwareProfile cfg))
+              nChunks =
+                if not preHasManifest
+                  then max 2 (min 32 (min nCores (nElems `div` 256)))
+                  else max 2 (min 64 (nElems `div` 256))
+              chunkSz = (nElems + nChunks - 1) `div` nChunks
+              actualChunks = (nElems + chunkSz - 1) `div` chunkSz
+              useTwoPass =
+                shouldUseKoggeStoneCPU cfg nElems
+                  && ccUseParallel cfg
+                  && nElems >= 2
+                  && (ccAssocScanMode cfg == AssocScanKoggeStone || preHasManifest || actualChunks > 2)
+           in (extraRegion, extraRegion, Nothing, Set.empty, not useTwoPass)
+        ClusterScatter _ _ nSrc _ _ scats ->
+          let parThresh = ccParallelThreshold cfg
+              dstMax = foldl' max 0 [nDst | SomeScatterOp _ _ _ nDst _ _ _ <- scats]
+              shouldParScat = ccUseParallel cfg && (nSrc >= parThresh || dstMax >= parThresh)
+           in ([], [], Nothing, Set.empty, not shouldParScat)
+        ClusterRunAccum _ _ _ _ nElems _ (AccumProgram stms) ->
+          let parThresh = ccParallelThreshold cfg
+              shouldParAcc = ccUseParallel cfg && (nElems >= parThresh || accumStmtsParUnits cfg dEnv stms >= 2)
+           in ([], [], Nothing, Set.empty, not shouldParAcc)
+        ClusterContract _ _ _ _ _ spec tree nOut _ _ _ _ _ ->
+          let hg = fromContractSpec dEnv spec
+              shouldPar = contractTreeShouldParCPU cfg hg spec (Just tree) nOut
+           in (extraRegion, extraRegion, Nothing, Set.empty, not shouldPar)
         ClusterRunST _ _ _ _ _ _ _ _ (STProgram stms _) _ _ _ _ ->
           let coop = stStmtsHasCoopWork cfg dEnv stms
            in (extraRegion <> [GMRCoopRed | coop], extraRegion <> [GMRCoopRed | coop], Nothing, Set.empty, not coop)
         ClusterRunSTMulti _ _ call _ _ _ ->
           let coop = stStmtsHasCoopWork cfg dEnv (smcStmts call)
            in (extraRegion <> [GMRCoopRed | coop], extraRegion <> [GMRCoopRed | coop], Nothing, Set.empty, not coop)
-        ClusterKernelPrim {} -> (extraUnbounded, extraUnbounded, Nothing, Set.empty, False)
-        ClusterIterate {} -> (extraUnbounded <> [GMRCoopRed], extraUnbounded <> [GMRCoopRed], Nothing, Set.empty, False)
-        _ -> (extraRegion, extraRegion, Nothing, Set.empty, False)
+        ClusterKernelPrim _ callD call _ argProls _ ->
+          let noArgLay :: HNodeArgs specs -> Bool
+              noArgLay HNNil = True
+              noArgLay (HNCons argN rest) = isNothing (nodeLayoutInfo envBase argN) && noArgLay rest
+              noOutLay :: Int -> HShapes os -> Bool
+              noOutLay _ HSNil = True
+              noOutLay k (HSCons _ rest) = isNothing (digestLayoutInfo envBase (kernelOutDigest callD k)) && noOutLay (k + 1) rest
+              pureLead = IM.null argProls && noArgLay (kcArgs call) && noOutLay 0 (kpOutShapes (kcSpec call))
+           in (extraUnbounded, extraUnbounded, Nothing, Set.empty, pureLead)
+        ClusterIterate _ _ _ _ st diag _ stepBody _ _ mPreCP mLoopCP _ ->
+          let stSize = sixEvalSize dEnv st
+              diagSize = sixEvalSize dEnv diag
+              parThresh = ccParallelThreshold cfg
+              lp = case mLoopCP of
+                Just p -> p
+                Nothing ->
+                  let ilpCfg0 = case ccOptBackend cfg of OptILP ic -> ic; OptClassic -> defaultCPUILPConfig
+                   in optimizeToClusterPlan ilpCfg0 (ccPlanConfig cfg) dEnv stepBody
+              cfgNoOv = cfg {ccCPUGridOverride = Nothing}
+              isT0Only =
+                stSize < parThresh
+                  && diagSize < parThresh
+                  && planCPUGridModeCluster cfgNoOv dEnv lp == CPUGridSerial
+                  && maybe True (\pp -> planCPUGridModeCluster cfgNoOv dEnv pp == CPUGridSerial) mPreCP
+           in if isT0Only
+                then (extraUnbounded, extraUnbounded, Nothing, Set.empty, True)
+                else (extraUnbounded <> [GMRCoopRed], extraUnbounded <> [GMRCoopRed], Nothing, Set.empty, False)
    in GridStageAccess
         { gsaReadDigs = readMap,
           gsaWriteDigs = writeMap,
@@ -4109,6 +4594,24 @@ runPreparedInsideGrid ::
   e (Ptr Word8) -> -- rootOutPtr
   m ()
 runPreparedInsideGrid simdDict gctx cfg mTreeOverride dEnv mRawRoot prep inputs scratchPtr rootOutPtr =
+  runPreparedInsideGridWithScalars simdDict gctx cfg mTreeOverride dEnv mRawRoot prep inputs Map.empty scratchPtr rootOutPtr
+
+runPreparedInsideGridWithScalars ::
+  forall i a m e.
+  (CmdCPUGrid m e, TensorScalar a) =>
+  CPUSIMDDict m e ->
+  CPUGridCtx m e ->
+  CompileConfig ->
+  Maybe ContractionTree ->
+  DimEnv ->
+  Maybe (RawNode i a) ->
+  PreparedNode i a ->
+  InputMap e ->
+  Map.Map Digest (SomeExp e) -> -- scalar node overrides (e.g. iterate step t)
+  e (Ptr Word8) -> -- scratchPtr
+  e (Ptr Word8) -> -- rootOutPtr
+  m ()
+runPreparedInsideGridWithScalars simdDict gctx cfg mTreeOverride dEnv mRawRoot prep inputs scNodes scratchPtr rootOutPtr =
   let rawInputs =
         Map.map
           (\(SomeTensorView (tv :: TensorView e s b)) -> withJanusType @b @e (fromVoidPtr (toVoidPtr (tvPtr tv))))
@@ -4124,7 +4627,7 @@ runPreparedInsideGrid simdDict gctx cfg mTreeOverride dEnv mRawRoot prep inputs 
                     leInputs = rawInputs,
                     leScratch = scratchPtr,
                     leSlots = spSlots plan,
-                    leAliases = Map.empty,
+                    leAliases = spAliases plan,
                     leRootDigest = spRootDigest plan,
                     leRootOut = rootOutPtr,
                     leExtraOuts = Map.empty,
@@ -4132,7 +4635,7 @@ runPreparedInsideGrid simdDict gctx cfg mTreeOverride dEnv mRawRoot prep inputs 
                     leLayoutDims = Map.empty,
                     leIxVars = IM.empty,
                     leScalarVars = IM.empty,
-                    leScalarNodes = Map.empty,
+                    leScalarNodes = scNodes,
                     leSTRefs = IM.empty,
                     leSTMTabs = IM.empty
                   }
@@ -4167,7 +4670,7 @@ runPreparedInsideGrid simdDict gctx cfg mTreeOverride dEnv mRawRoot prep inputs 
                     leLayoutDims = cpLayoutDims cplan,
                     leIxVars = IM.empty,
                     leScalarVars = IM.empty,
-                    leScalarNodes = Map.empty,
+                    leScalarNodes = scNodes,
                     leSTRefs = IM.empty,
                     leSTMTabs = IM.empty
                   }
@@ -4480,7 +4983,7 @@ evalMultiTensorCGrid buildCfg cfg dEnv hostInputs nodes = do
                             leInputs = rawInputs,
                             leScratch = gScratch,
                             leSlots = spSlots plan,
-                            leAliases = Map.empty,
+                            leAliases = spAliases plan,
                             leRootDigest = primaryDig,
                             leRootOut = primaryPtr,
                             leExtraOuts = firstOutMap,
@@ -4493,7 +4996,7 @@ evalMultiTensorCGrid buildCfg cfg dEnv hostInputs nodes = do
                             leSTMTabs = IM.empty
                           }
                   execPlanGridCPU (HasCPUSIMD CPUFastGeneric) gctx cfg Nothing plan env
-                  copyDupOrInputGrid gctx rawInputs id producedSet IS.empty [(fn, sv, d) | (fn, (_, sv), d) <- zip3 fusedRoots outViews rootDigs]
+                  copyDupOrInputGrid gctx rawInputs (resolveDigestAlias (spAliases plan)) producedSet IS.empty [(fn, sv, d) | (fn, (_, sv), d) <- zip3 fusedRoots outViews rootDigs]
           OptILP ilpCfg0 -> do
             let ilpCfg =
                   ilpCfg0
@@ -4656,6 +5159,7 @@ evalIterateCGrid buildCfg cfg dEnv varIns (tName, ctxName, stName) stSize diagSi
                           tBox = fromVoidPtr (toVoidPtr tBoxRaw) :: JanusAbtGridCCSE LinuxX86_64 (Ptr Int64)
                           stE = fromIntegral stSize :: JanusAbtGridCCSE LinuxX86_64 Int64
                           diagE = fromIntegral diagSize :: JanusAbtGridCCSE LinuxX86_64 Int64
+                          mStepScalarDigs = iterStepScalarDigestsByName tName rawNode
                           mkStepInputs curRaw =
                             let curP = fromVoidPtr (toVoidPtr curRaw) :: JanusAbtGridCCSE LinuxX86_64 (Ptr a)
                              in Map.fromList
@@ -4663,23 +5167,26 @@ evalIterateCGrid buildCfg cfg dEnv varIns (tName, ctxName, stName) stSize diagSi
                                     (ctxName, SomeTensorView (mkTensorView (six @ctx) gCtxP)),
                                     (stName, SomeTensorView (mkTensorView (six @st) curP))
                                   ]
-                      when (stSize > 0) $ do
+                      when (stSize > 0) $
                         gridRangeNoSync gctx 0 stE $ \lo hi -> copySlice gInitP bufA lo hi
-                        gridSyncIfMulti gctx
                       case mPrePrep of
                         Just prePrep ->
-                          whenM_ (gNSteps `gt` 0) $ do
-                            gridLeadOnlySync gctx (pokeElemOff tBox (0 :: JanusAbtGridCCSE LinuxX86_64 Int64) (0 :: JanusAbtGridCCSE LinuxX86_64 Int64))
-                            runPreparedInsideGrid (HasCPUSIMD CPUFastGeneric) gctx cfg Nothing dEnv Nothing prePrep (mkStepInputs bufARaw) gScratch bufBRaw
-                            gridSyncIfMulti gctx
+                          whenM_ (gNSteps `gt` 0) $
+                            runPreparedInsideGridWithScalars (HasCPUSIMD CPUFastGeneric) gctx cfg Nothing dEnv Nothing prePrep (mkStepInputs bufARaw) Map.empty gScratch bufBRaw
                         Nothing -> pure ()
+                      gridSyncIfMulti gctx
                       curRef <- newRef bufARaw
                       nxtRef <- newRef bufBRaw
                       rangeM 0 gNSteps $ \t -> do
-                        gridLeadOnlySync gctx (pokeElemOff tBox t (0 :: JanusAbtGridCCSE LinuxX86_64 Int64))
+                        stepScalars <- case mStepScalarDigs of
+                          Just digs ->
+                            pure (Map.fromSet (\_ -> SomeExp t) digs)
+                          Nothing -> do
+                            gridLeadOnlySync gctx (pokeElemOff tBox t (0 :: JanusAbtGridCCSE LinuxX86_64 Int64))
+                            pure Map.empty
                         curRaw <- readRef curRef
                         nxtRaw <- readRef nxtRef
-                        runPreparedInsideGrid (HasCPUSIMD CPUFastGeneric) gctx cfg Nothing dEnv (Just rawNode) loopPrep (mkStepInputs curRaw) gScratch nxtRaw
+                        runPreparedInsideGridWithScalars (HasCPUSIMD CPUFastGeneric) gctx cfg Nothing dEnv (Just rawNode) loopPrep (mkStepInputs curRaw) stepScalars gScratch nxtRaw
                         gridSyncIfMulti gctx
                         when (diagSize > 0) $ do
                           let nxtP = fromVoidPtr (toVoidPtr nxtRaw) :: JanusAbtGridCCSE LinuxX86_64 (Ptr a)

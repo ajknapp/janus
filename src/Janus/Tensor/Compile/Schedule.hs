@@ -22,8 +22,11 @@ module Janus.Tensor.Compile.Schedule
     SomeStage (..),
     stageOutputs,
     stageReadDigests,
+    stageDirectDeps,
     stageExtraScratch,
     stageKeyDigest,
+    resolvePlanAlias,
+    exprReadsDigestOnlyAtVar,
     kernelOutEntries,
     stMultiOutEntries,
     BufferSlot (..),
@@ -38,7 +41,11 @@ module Janus.Tensor.Compile.Schedule
     align64,
     packIntervals,
     ContractScratchPlan (..),
+    ContractStepSrc (..),
+    ContractWaveStep (..),
     planContractScratch,
+    planContractWavefront,
+    contractTreeMaxElems,
     contractInternalScratchBytes,
     stStmtsExtraBytes,
     STMTabPlan (..),
@@ -104,7 +111,7 @@ import Janus.Tensor.IR
     stMultiOutDigest,
     stOutSpecsShapes,
   )
-import Janus.Tensor.Index (DimEnv, IxKind (..), SIx (..), eqSIx, sixEvalSize, sixStaticSize)
+import Janus.Tensor.Index (DimEnv, IxKind (..), IxMorph (..), SIx (..), eqSIx, isOrdinalIdentityIso, sixEvalSize, sixStaticSize)
 
 --------------------------------------------------------------------------------
 -- 1. Scratchpad Allocation Policy
@@ -210,9 +217,16 @@ data ScheduledPlan = ScheduledPlan
   { spRootDigest :: !Digest,
     spStages :: ![SomeStage],
     spSlots :: !(Map.Map Digest BufferSlot),
+    spAliases :: !(Map.Map Digest Digest),
     spScratchBytes :: !Int,
     spIsStatic :: !Bool
   }
+
+resolvePlanAlias :: Map.Map Digest Digest -> Digest -> Digest
+resolvePlanAlias aliases d =
+  case Map.lookup d aliases of
+    Just d' | d' /= d -> resolvePlanAlias aliases d'
+    _ -> d
 
 align64 :: Int -> Int
 align64 n = if n <= 0 then 0 else ((n + 63) `div` 64) * 64
@@ -277,11 +291,131 @@ planContractScratch hg rootTree =
       (offMap, peakB) = packStep sorted [] IM.empty 0
    in ContractScratchPlan offMap peakB
 
+-- | Operand source for a flattened 'ContractionTree' step: either an
+-- unmaterialized leaf operand ID (@rawLs == survLs@) or a materialized
+-- intermediate step ID and its output axis labels.
+data ContractStepSrc
+  = CStepOperand !Int
+  | CStepBuf !Int ![Int]
+  deriving (Eq, Show)
+
+-- | Single materialized step inside a bottom-up wavefront schedule of a
+-- 'ContractionTree', retaining exact post-order @cwsStepId@ numbering.
+data ContractWaveStep
+  = CWaveLeaf
+      { cwsStepId :: !Int,
+        cwsWave :: !Int,
+        cwsIsRoot :: !Bool,
+        cwsOperandId :: !Int,
+        cwsSurvLabels :: ![Int]
+      }
+  | CWaveBinary
+      { cwsStepId :: !Int,
+        cwsWave :: !Int,
+        cwsIsRoot :: !Bool,
+        cwsMeta :: !BinaryStepMeta,
+        cwsLhs :: !ContractStepSrc,
+        cwsRhs :: !ContractStepSrc
+      }
+  deriving (Eq, Show)
+
+-- | Schedule a 'ContractionTree' into minimum-barrier bottom-up wavefronts and
+-- compute a wavefront-safe 64-byte-aligned scratchpad layout ('ContractScratchPlan').
+-- Independent sibling subtrees execute in the same wave with disjoint scratch
+-- buffers, and same-index elementwise 'CBinary' steps (@null (bsK meta)@ with
+-- identical output label order) chain onto their producer's wave with 0 barriers.
+planContractWavefront :: Bool -> Hypergraph -> ContractionTree -> (ContractScratchPlan, [[ContractWaveStep]])
+planContractWavefront allowElwiseAfterContract hg rootTree =
+  let verts = hgVerts hg
+      elemB = hgElemBytes hg
+      spanBytes ls =
+        let nOut = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 ls
+         in align64 (nOut * elemB)
+      -- Post-order traversal assigning exact post-order step IDs 0, 1, ...
+      go ::
+        Bool ->
+        Int ->
+        ContractionTree ->
+        (Int, ContractStepSrc, Maybe (Int, Int, Int, Bool), [(Int, Int, Int, Int)], [ContractWaveStep])
+      go isRoot st0 (CLeaf eid survLs) =
+        let rawLs = maybe [] heLabels (IM.lookup eid (hgEdges hg))
+            needsBuf = not isRoot && rawLs /= survLs
+         in if not isRoot && not needsBuf
+              then (st0 + 1, CStepOperand eid, Nothing, [], [])
+              else
+                let sz = spanBytes survLs
+                    contracted = [v | v <- rawLs, v `notElem` survLs]
+                    totalC = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 contracted
+                    isFastTrace = null survLs && length contracted == 1 && totalC >= 4
+                    canChain = allowElwiseAfterContract || not isFastTrace
+                    step = CWaveLeaf st0 0 isRoot eid survLs
+                    mMat = if isRoot then Nothing else Just (st0, 0, sz, canChain)
+                 in (st0 + 1, CStepBuf st0 survLs, mMat, [], [step])
+      go isRoot st0 (CBinary meta lTree rTree) =
+        let (st1, lSrc, mL, ivsL, stepsL) = go False st0 lTree
+            (st2, rSrc, mR, ivsR, stepsR) = go False st1 rTree
+            parentStep = st2
+            isElwise = null (bsK meta)
+            reqWave mChild cSrc = case mChild of
+              Nothing -> 0
+              Just (_, cW, _, cCanChain) ->
+                case cSrc of
+                  CStepBuf _ cLs | isElwise && cCanChain && bsOutLabels meta == cLs -> cW
+                  _ -> cW + 1
+            myW = max (reqWave mL lSrc) (reqWave mR rSrc)
+            childIvs = [(cW, myW, cId, cSz) | Just (cId, cW, cSz, _) <- [mL, mR]]
+            outSz = spanBytes (bsOutLabels meta)
+            myCanChain = allowElwiseAfterContract || isElwise
+            step = CWaveBinary parentStep myW isRoot meta lSrc rSrc
+            mMat = if isRoot then Nothing else Just (parentStep, myW, outSz, myCanChain)
+         in (parentStep + 1, CStepBuf parentStep (bsOutLabels meta), mMat, ivsL <> ivsR <> childIvs, stepsL <> stepsR <> [step])
+      (_, _, _, rawIvs, allSteps) = go True 0 rootTree
+      -- Pack intervals over wave numbers so concurrent same-wave steps get strictly disjoint scratch buffers
+      sortedIvs = sortOn (\(defW, _, nid, _) -> (defW, nid)) rawIvs
+      packStep [] _ acc peak = (acc, peak)
+      packStep ((defW, endW, nid, sz) : rest) active acc peak =
+        let live = filter (\(_, _, e) -> e >= defW) active
+            off = findFree 0 sz (sortOn (\(o, _, _) -> o) live)
+            newPeak = max peak (off + sz)
+         in packStep rest ((off, off + sz, endW) : live) (IM.insert nid off acc) newPeak
+      findFree cand _ [] = align64 cand
+      findFree cand sz ((o, oEnd, _) : more)
+        | align64 cand + sz <= o = align64 cand
+        | otherwise = findFree (max cand oEnd) sz more
+      (offMap, peakB) = packStep sortedIvs [] IM.empty 0
+      -- Group steps by wave while preserving post-order step ID order within each wave
+      waveMap =
+        foldl
+          (\mp st -> IM.insertWith (\new old -> old <> new) (cwsWave st) [st] mp)
+          IM.empty
+          allSteps
+   in (ContractScratchPlan offMap peakB, map snd (IM.toAscList waveMap))
+
+-- | Maximum element count across all materialized leaves, intermediates, and
+-- root output of a 'ContractionTree' (used to allow multi-step small
+-- contractions to execute inside @blockIdx.x == 0@ with fast @syncBlock@).
+contractTreeMaxElems :: Hypergraph -> ContractSpec i a -> ContractionTree -> Int
+contractTreeMaxElems hg spec = go True
+  where
+    verts = hgVerts hg
+    opArr = IM.fromList (zip [0 ..] (csOperands spec))
+    sizeOfLs = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1
+    go isRoot = \case
+      CLeaf eid survLs ->
+        case IM.lookup eid opArr of
+          Just (ContractOperand _ rawLs) | not isRoot && rawLs == survLs -> 0
+          _ -> sizeOfLs survLs
+      CBinary meta l r ->
+        max (sizeOfLs (bsOutLabels meta)) (max (go False l) (go False r))
+
 -- | Compute the exact internal scratch bytes needed while executing a binary
--- 'ContractionTree' with post-order dead-buffer reclamation (excluding the
--- final root output, which is written into the stage's own destination buffer).
+-- 'ContractionTree' with dead-buffer reclamation (safe for both DFS post-order
+-- and bottom-up wavefront execution, excluding the final root output).
 contractInternalScratchBytes :: Hypergraph -> ContractionTree -> Int
-contractInternalScratchBytes hg = cspPeakBytes . planContractScratch hg
+contractInternalScratchBytes hg tr =
+  max
+    (cspPeakBytes (planContractScratch hg tr))
+    (max (cspPeakBytes (fst (planContractWavefront True hg tr))) (cspPeakBytes (fst (planContractWavefront False hg tr))))
 
 -- | Destination-Passing Style (DPS) & copy-elimination plan for top-level
 -- 'STNewMTab' allocations in a 'TensorST' block.
@@ -641,6 +775,7 @@ data CollectState = CollectState
   { csVisited :: !(Set.Set Digest),
     csRevStages :: ![SomeStage],
     csDeps :: !(Map.Map Digest [Digest]),
+    csAliases :: !(Map.Map Digest Digest),
     csAllStatic :: !Bool
   }
 
@@ -670,6 +805,7 @@ scheduleMultiNodes _ _ [] =
       { spRootDigest = Digest BS.empty,
         spStages = [],
         spSlots = Map.empty,
+        spAliases = Map.empty,
         spScratchBytes = 0,
         spIsStatic = True
       },
@@ -683,6 +819,7 @@ scheduleMultiNodes planCfg env roots =
             { csVisited = Set.empty,
               csRevStages = [],
               csDeps = Map.empty,
+              csAliases = Map.empty,
               csAllStatic = True
             }
       stages = reverse (csRevStages finalSt)
@@ -724,12 +861,15 @@ scheduleMultiNodes planCfg env roots =
           { spRootDigest = rootD,
             spStages = stages,
             spSlots = slotMap,
+            spAliases = csAliases finalSt,
             spScratchBytes = totalScratch,
             spIsStatic = csAllStatic finalSt
           },
         rootDigs
       )
   where
+    initRootSet = Set.fromList [rawNodeDigest r | SomeRawNode r <- roots]
+
     isInputStage (SomeStage _ (NInput {}) _ _ _ _) = True
     isInputStage _ = False
 
@@ -739,6 +879,30 @@ scheduleMultiNodes planCfg env roots =
 
     visitNode :: forall j b. (TensorScalar b) => RawNode j b -> State CollectState Digest
     visitNode node = case node of
+      NReindex d (MorphIso iso) inner
+        | isOrdinalIdentityIso iso && not (Set.member d initRootSet) -> do
+            seen <- gets (Set.member d . csVisited)
+            if seen
+              then gets (\st -> resolvePlanAlias (csAliases st) d)
+              else do
+                modify' (\st -> st {csVisited = Set.insert d (csVisited st)})
+                let isSt = isJust (sixStaticSize (rawNodeShape node))
+                modify' (\st -> st {csAllStatic = csAllStatic st && isSt})
+                targetD <- visitNode inner
+                modify' (\st -> st {csAliases = Map.insert d targetD (csAliases st)})
+                pure targetD
+      NAnnotate d _ inner
+        | not (Set.member d initRootSet) -> do
+            seen <- gets (Set.member d . csVisited)
+            if seen
+              then gets (\st -> resolvePlanAlias (csAliases st) d)
+              else do
+                modify' (\st -> st {csVisited = Set.insert d (csVisited st)})
+                let isSt = isJust (sixStaticSize (rawNodeShape node))
+                modify' (\st -> st {csAllStatic = csAllStatic st && isSt})
+                targetD <- visitNode inner
+                modify' (\st -> st {csAliases = Map.insert d targetD (csAliases st)})
+                pure targetD
       NKernelPrim outDig call _ -> do
         let callD = kcDigest call
         seen <- gets (Set.member callD . csVisited)
@@ -973,20 +1137,46 @@ repackPlanWavefront planCfg dEnv plan =
            in SomeStage dig node nEl eB mTr exB'
         other -> other
       stages' = map updateStage (spStages plan)
+      aliases = spAliases plan
       isInStg (SomeStage _ (NInput {}) _ _ _ _) = True
       isInStg _ = False
       inputStages = filter isInStg stages'
       active = filter (not . isInStg) stages'
+      stagePtInfo stg = case stg of
+        SomeStage _ node nElems _ _ _ | nElems > 1 -> case node of
+          NFor _ _ v body ->
+            let rDigs = stageReadDigests aliases stg
+                locSet = Set.filter (\d -> exprReadsDigestOnlyAtVar aliases d v body) rDigs
+             in Just (nElems, locSet)
+          NAnnotate _ _ inner ->
+            Just (nElems, Set.singleton (resolvePlanAlias aliases (rawNodeDigest inner)))
+          NReindex _ (MorphIso iso) inner | isOrdinalIdentityIso iso ->
+            Just (nElems, Set.singleton (resolvePlanAlias aliases (rawNodeDigest inner)))
+          _ -> Nothing
+        _ -> Nothing
       assignWaves [] _ acc = reverse acc
-      assignWaves (stg : rest) defW acc =
-        let rDigs = stageReadDigests stg
-            w = foldl (\best d -> maybe best (\dw -> max best (dw + 1)) (Map.lookup d defW)) 0 (Set.toList rDigs)
-            defW' = foldl (\m (d, _, _) -> Map.insert d w m) defW (stageOutputs stg)
-         in assignWaves rest defW' ((w, stg) : acc)
+      assignWaves (stg : rest) defInfo acc =
+        let rDigs = stageReadDigests aliases stg
+            mPt = stagePtInfo stg
+            w =
+              foldl
+                ( \best d -> case Map.lookup d defInfo of
+                    Nothing -> best
+                    Just (dw, mDefN) ->
+                      case (mPt, mDefN) of
+                        (Just (curN, locSet), Just defN)
+                          | curN == defN && Set.member d locSet -> max best dw
+                        _ -> max best (dw + 1)
+                )
+                0
+                (Set.toList rDigs)
+            mOutN = fmap fst mPt
+            defInfo' = foldl (\m (d, _, _) -> Map.insert d (w, mOutN) m) defInfo (stageOutputs stg)
+         in assignWaves rest defInfo' ((w, stg) : acc)
       waved = assignWaves active Map.empty []
       lastUseW =
         foldl
-          (\m (w, stg) -> foldl (\m2 d -> Map.insertWith max d w m2) m (Set.toList (stageReadDigests stg)))
+          (\m (w, stg) -> foldl (\m2 d -> Map.insertWith max d w m2) m (Set.toList (stageReadDigests aliases stg)))
           Map.empty
           waved
       collectReqs [] _ acc = reverse acc
@@ -1043,8 +1233,9 @@ splitScheduledPlanInvariant ::
   Maybe (ScheduledPlan, ScheduledPlan, Int)
 splitScheduledPlanInvariant variantInputs plan =
   let rootD = spRootDigest plan
+      aliases = spAliases plan
       stepPart (preAcc, loopAcc, accPreDigs) stg =
-        let (inNames, depDigs) = stageDirectDeps stg
+        let (inNames, depDigs) = stageDirectDeps aliases stg
             outs = Set.fromList [d | (d, _, _) <- stageOutputs stg]
             isEff = case stg of
               SomeKernelStage {sksCall = call} -> kpPurity (kcSpec call) == PrimEffectful
@@ -1063,7 +1254,7 @@ splitScheduledPlanInvariant variantInputs plan =
    in if null preStages || null loopStages
         then Nothing
         else
-          let loopDepDigs = Set.unions [snd (stageDirectDeps s) | s <- loopStages]
+          let loopDepDigs = Set.unions [snd (stageDirectDeps aliases s) | s <- loopStages]
               pinnedDigs = Set.intersection preDigs loopDepDigs
               -- Pack pinned invariant outputs contiguously at [0 .. pinnedBytes)
               (pinnedSlots, pinnedBytes) =
@@ -1106,12 +1297,87 @@ splitScheduledPlanInvariant variantInputs plan =
                   }
            in Just (prePlan, loopPlan, totalScratch)
 
--- | Collect all non-'NInput' buffer 'Digest's directly read by a 'SomeStage'.
-stageReadDigests :: SomeStage -> Set.Set Digest
-stageReadDigests = snd . stageDirectDeps
+-- | True iff EVERY reference to canonical digest @targetDig@ inside @expr@ is
+-- a direct same-index read @EIndex _ srcNode (RIxVar ixVar _)@ outside any
+-- 'EReduce' / 'ERunSTScalar'.
+exprReadsDigestOnlyAtVar :: Map.Map Digest Digest -> Digest -> Int -> RawExpr a -> Bool
+exprReadsDigestOnlyAtVar aliases targetDig ixVar = goE
+  where
+    resolveA = resolvePlanAlias aliases
+    goH :: HExprArgs ts -> Bool
+    goH HANil = True
+    goH (HACons e rest) = goE e && goH rest
+    ixHasNoTarget :: IxExpr k -> Bool
+    ixHasNoTarget = \case
+      RIxPair a b -> ixHasNoTarget a && ixHasNoTarget b
+      RIxFst p -> ixHasNoTarget p
+      RIxSnd p -> ixHasNoTarget p
+      RIxInL _ a -> ixHasNoTarget a
+      RIxInR _ b -> ixHasNoTarget b
+      RIxTag _ a -> ixHasNoTarget a
+      RIxUntag a -> ixHasNoTarget a
+      RIxApplyIso _ a -> ixHasNoTarget a
+      RIxApplyPrism _ a -> ixHasNoTarget a
+      RIxFromOrd _ e -> exprHasNoTarget e
+      _ -> True
+    exprHasNoTarget :: RawExpr b -> Bool
+    exprHasNoTarget = \case
+      EIndex _ n ix -> resolveA (rawNodeDigest n) /= targetDig && ixHasNoTarget ix
+      EOrd _ ix -> ixHasNoTarget ix
+      EUnOp _ _ x -> exprHasNoTarget x
+      EBinOp _ _ x y -> exprHasNoTarget x && exprHasNoTarget y
+      ECmp _ _ x y -> exprHasNoTarget x && exprHasNoTarget y
+      ESelect _ c t f -> exprHasNoTarget c && exprHasNoTarget t && exprHasNoTarget f
+      EIf _ c t f -> exprHasNoTarget c && exprHasNoTarget t && exprHasNoTarget f
+      ELet _ _ r b -> exprHasNoTarget r && exprHasNoTarget b
+      ECast _ x -> exprHasNoTarget x
+      ERealPart _ x -> exprHasNoTarget x
+      EImagPart _ x -> exprHasNoTarget x
+      EMkComplex _ r i -> exprHasNoTarget r && exprHasNoTarget i
+      EReduce _ _ _ _ b -> exprHasNoTarget b
+      EScalarPrim _ _ args -> hNoTarget args
+      EAnnotate _ _ x -> exprHasNoTarget x
+      EReadMTab _ _ _ ix -> ixHasNoTarget ix
+      ERunSTScalar {} -> False
+      EGuardedAffine _ _ ix _ b -> ixHasNoTarget ix && exprHasNoTarget b
+      _ -> True
+    hNoTarget :: HExprArgs ts -> Bool
+    hNoTarget HANil = True
+    hNoTarget (HACons e rest) = exprHasNoTarget e && hNoTarget rest
+    goE :: RawExpr b -> Bool
+    goE = \case
+      EIndex _ n ix
+        | resolveA (rawNodeDigest n) == targetDig ->
+            case ix of
+              RIxVar v _ -> v == ixVar
+              _ -> False
+        | otherwise -> ixHasNoTarget ix
+      EOrd _ ix -> ixHasNoTarget ix
+      EUnOp _ _ x -> goE x
+      EBinOp _ _ x y -> goE x && goE y
+      ECmp _ _ x y -> goE x && goE y
+      ESelect _ c t f -> goE c && goE t && goE f
+      EIf _ c t f -> goE c && goE t && goE f
+      ELet _ _ r b -> goE r && goE b
+      ECast _ x -> goE x
+      ERealPart _ x -> goE x
+      EImagPart _ x -> goE x
+      EMkComplex _ r i -> goE r && goE i
+      EReduce _ _ _ _ b -> exprHasNoTarget b
+      EScalarPrim _ _ args -> goH args
+      EAnnotate _ _ x -> goE x
+      EReadMTab _ _ _ ix -> ixHasNoTarget ix
+      ERunSTScalar {} -> False
+      EGuardedAffine _ _ ix _ b -> ixHasNoTarget ix && goE b
+      _ -> True
 
-stageDirectDeps :: SomeStage -> (Set.Set Text.Text, Set.Set Digest)
-stageDirectDeps = \case
+-- | Collect all non-'NInput' buffer 'Digest's directly read by a 'SomeStage',
+-- resolving zero-copy aliases in @aliases@.
+stageReadDigests :: Map.Map Digest Digest -> SomeStage -> Set.Set Digest
+stageReadDigests aliases = snd . stageDirectDeps aliases
+
+stageDirectDeps :: Map.Map Digest Digest -> SomeStage -> (Set.Set Text.Text, Set.Set Digest)
+stageDirectDeps aliases = \case
   SomeStage {stNode = node} -> nodeBodyDeps node
   SomeKernelStage {sksCall = call} -> hNodeDeps (kcArgs call)
   SomeSTMultiStage {sstsCall = call} -> foldMap stDeps (smcStmts call)
@@ -1119,7 +1385,11 @@ stageDirectDeps = \case
     nodeRefDeps :: RawNode j b -> (Set.Set Text.Text, Set.Set Digest)
     nodeRefDeps = \case
       NInput _ nm _ -> (Set.singleton nm, Set.empty)
-      other -> (Set.empty, Set.singleton (rawNodeDigest other))
+      NAnnotate d _ inner
+        | Map.member d aliases -> nodeRefDeps inner
+      NReindex d (MorphIso iso) inner
+        | isOrdinalIdentityIso iso && Map.member d aliases -> nodeRefDeps inner
+      other -> (Set.empty, Set.singleton (resolvePlanAlias aliases (rawNodeDigest other)))
 
     nodeBodyDeps :: RawNode j b -> (Set.Set Text.Text, Set.Set Digest)
     nodeBodyDeps = \case

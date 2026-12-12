@@ -2,6 +2,7 @@
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TypeApplications #-}
 
 -- | Backend-neutral grid synchronization, memory-region hazard analysis,
 -- minimum-barrier wavefront scheduling, and lazy per-'MTab' 'TensorST'
@@ -20,41 +21,73 @@ module Janus.Tensor.Lower.GridSync
     scheduleGridWaves,
 
     -- * Lazy Per-MTab TensorST Barrier State
+    STAccessLoc (..),
+    STSyncTarget (..),
     STSyncState (..),
     stSyncEmpty,
     stSyncJoin,
+    stDowngradeSlices,
+    stLocMapFromSet,
+    stDirtyWSet,
+    stHasDirtyW,
+    stHasHazardLoc,
+    stSyncMarkLoc,
+    stSyncAfterLoc,
     stHasHazard,
     stSyncMark,
     stSyncAfter,
     ixReadMTabs,
     exprReadMTabs,
     stContractSliceMTabs,
+    stContractAccessLocs,
+    stNewMTabAccessLocs,
+    stParForAccessLocs,
     stmtsReadWriteMTabs,
+    stmtsAccessLocs,
+    stWhilePreSyncNeeded,
+    stForPreSyncNeeded,
     stStmtsExitState,
     isCoalesceableSerialST,
     stMultiOutsNeedCopy,
     stMultiOutsDirty,
+    iterStepScalarDigestsByName,
   )
 where
 
+import Control.Monad (unless, when)
+import Control.Monad.State.Strict (State, execState, gets, modify')
+import Data.Int (Int64)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
+import qualified Data.Text as Text
+import Data.Type.Equality ((:~:) (..))
+import Data.Typeable (eqT)
 import Janus.Tensor.Compile.Cluster (SomeSTInit (..))
+import Janus.Tensor.Compile.Schedule (exprReadsDigestOnlyAtVar, resolvePlanAlias)
 import Janus.Tensor.IR
-  ( Digest,
+  ( AccumProgram (..),
+    AccumStmt (..),
+    ContractOperand (..),
+    ContractSpec (..),
+    Digest,
     HExprArgs (..),
+    HNodeArgs (..),
     IxExpr (..),
+    KernelCall (..),
     RawExpr (..),
+    RawNode (..),
     STMTabSlice (..),
+    STMultiCall (..),
     STOutSpecs (..),
     STProgram (..),
     STStmt (..),
+    STUpdateMode (..),
     rawExprDigest,
     rawNodeDigest,
   )
-import Janus.Tensor.Index (DimEnv, sixEvalSize)
+import Janus.Tensor.Index (DimEnv, SIx (SIxUnit), isOrdinalIdentityIso, sixEvalSize)
 
 --------------------------------------------------------------------------------
 -- 1. Physical Memory Region Hazard Analysis & Wavefront Scheduling
@@ -107,84 +140,7 @@ data GridStageAccess = GridStageAccess
   }
 
 resolveDigestAlias :: Map.Map Digest Digest -> Digest -> Digest
-resolveDigestAlias aliases d =
-  case Map.lookup d aliases of
-    Just d' | d' /= d -> resolveDigestAlias aliases d'
-    _ -> d
-
--- | True iff EVERY reference to canonical digest @targetDig@ inside @expr@ is
--- a direct same-index read @EIndex _ srcNode (RIxVar ixVar _)@ outside any
--- 'EReduce' / 'ERunSTScalar'.
-exprReadsDigestOnlyAtVar :: Map.Map Digest Digest -> Digest -> Int -> RawExpr a -> Bool
-exprReadsDigestOnlyAtVar aliases targetDig ixVar = goE
-  where
-    resolveA = resolveDigestAlias aliases
-    goH :: HExprArgs ts -> Bool
-    goH HANil = True
-    goH (HACons e rest) = goE e && goH rest
-    ixHasNoTarget :: IxExpr k -> Bool
-    ixHasNoTarget = \case
-      RIxPair a b -> ixHasNoTarget a && ixHasNoTarget b
-      RIxFst p -> ixHasNoTarget p
-      RIxSnd p -> ixHasNoTarget p
-      RIxInL _ a -> ixHasNoTarget a
-      RIxInR _ b -> ixHasNoTarget b
-      RIxTag _ a -> ixHasNoTarget a
-      RIxUntag a -> ixHasNoTarget a
-      RIxApplyIso _ a -> ixHasNoTarget a
-      RIxApplyPrism _ a -> ixHasNoTarget a
-      RIxFromOrd _ e -> exprHasNoTarget e
-      _ -> True
-    exprHasNoTarget :: RawExpr b -> Bool
-    exprHasNoTarget = \case
-      EIndex _ n ix -> resolveA (rawNodeDigest n) /= targetDig && ixHasNoTarget ix
-      EOrd _ ix -> ixHasNoTarget ix
-      EUnOp _ _ x -> exprHasNoTarget x
-      EBinOp _ _ x y -> exprHasNoTarget x && exprHasNoTarget y
-      ECmp _ _ x y -> exprHasNoTarget x && exprHasNoTarget y
-      ESelect _ c t f -> exprHasNoTarget c && exprHasNoTarget t && exprHasNoTarget f
-      EIf _ c t f -> exprHasNoTarget c && exprHasNoTarget t && exprHasNoTarget f
-      ELet _ _ r b -> exprHasNoTarget r && exprHasNoTarget b
-      ECast _ x -> exprHasNoTarget x
-      ERealPart _ x -> exprHasNoTarget x
-      EImagPart _ x -> exprHasNoTarget x
-      EMkComplex _ r i -> exprHasNoTarget r && exprHasNoTarget i
-      EReduce _ _ _ _ b -> exprHasNoTarget b
-      EScalarPrim _ _ args -> hNoTarget args
-      EAnnotate _ _ x -> exprHasNoTarget x
-      EReadMTab _ _ _ ix -> ixHasNoTarget ix
-      ERunSTScalar {} -> False
-      EGuardedAffine _ _ ix _ b -> ixHasNoTarget ix && exprHasNoTarget b
-      _ -> True
-    hNoTarget :: HExprArgs ts -> Bool
-    hNoTarget HANil = True
-    hNoTarget (HACons e rest) = exprHasNoTarget e && hNoTarget rest
-    goE :: RawExpr b -> Bool
-    goE = \case
-      EIndex _ n ix
-        | resolveA (rawNodeDigest n) == targetDig ->
-            case ix of
-              RIxVar v _ -> v == ixVar
-              _ -> False
-        | otherwise -> ixHasNoTarget ix
-      EOrd _ ix -> ixHasNoTarget ix
-      EUnOp _ _ x -> goE x
-      EBinOp _ _ x y -> goE x && goE y
-      ECmp _ _ x y -> goE x && goE y
-      ESelect _ c t f -> goE c && goE t && goE f
-      EIf _ c t f -> goE c && goE t && goE f
-      ELet _ _ r b -> goE r && goE b
-      ECast _ x -> goE x
-      ERealPart _ x -> goE x
-      EImagPart _ x -> goE x
-      EMkComplex _ r i -> goE r && goE i
-      EReduce _ _ _ _ b -> exprHasNoTarget b
-      EScalarPrim _ _ args -> goH args
-      EAnnotate _ _ x -> goE x
-      EReadMTab _ _ _ ix -> ixHasNoTarget ix
-      ERunSTScalar {} -> False
-      EGuardedAffine _ _ ix _ b -> ixHasNoTarget ix && goE b
-      _ -> True
+resolveDigestAlias = resolvePlanAlias
 
 -- | Classify the hazard edge from earlier item @a@ to later item @b@:
 -- @2@ = hard edge (requires 'syncGrid' between @a@ and @b@),
@@ -310,38 +266,107 @@ scheduleGridWaves items =
 -- 2. Lazy Per-MTab TensorST Barrier State
 --------------------------------------------------------------------------------
 
+-- | Thread-ownership locality class for an 'MTab' read or write inside a
+-- cooperative 'TensorST' block.
+data STAccessLoc
+  = -- | Accessed exclusively by thread 0 (e.g. 'STWriteMTab', coalesced serial runs,
+    -- or size-1 'STParFor'/'STNewMTab').
+    STLocThread0
+  | -- | Accessed strictly at index @== tid@ under the deterministic partition of
+    -- domain size @N@ (e.g. same-index 'STParFor' or 'STNewMTab' init).
+    STLocPointwise !Int
+  | -- | Accessed strictly at @(i, j)@ of a CUDA flat-strided 'STContractUpdate'
+    -- output slice @(rowOff, colOff, rows, cols, rowStride)@ (valid while no
+    -- intervening ref or loop index changes).
+    STLocCUDASlice !Digest !Digest !Digest !Digest !Digest
+  | -- | Cross-thread or arbitrary-index access.
+    STLocArbitrary
+  deriving (Eq, Show)
+
+-- | Backend target for 'STSyncState' simulation (controls 'STContractUpdate'
+-- locality and trailing-barrier behavior).
+data STSyncTarget
+  = STSyncCPU
+  | STSyncCUDA
+  deriving (Eq, Show)
+
+joinSTLoc :: STAccessLoc -> STAccessLoc -> STAccessLoc
+joinSTLoc a b
+  | a == b = a
+  | otherwise = STLocArbitrary
+
+stLocsConflict :: STAccessLoc -> STAccessLoc -> Bool
+stLocsConflict STLocThread0 STLocThread0 = False
+stLocsConflict (STLocPointwise n1) (STLocPointwise n2) = n1 /= n2
+stLocsConflict (STLocCUDASlice r1 c1 m1 n1 s1) (STLocCUDASlice r2 c2 m2 n2 s2) =
+  not (r1 == r2 && c1 == c2 && m1 == m2 && n1 == n2 && s1 == s2)
+stLocsConflict _ _ = True
+
 -- | Per-'MTab' lazy synchronization hazard state inside a cooperative
 -- 'TensorST' block: @stDirtyW@ tracks 'MTab' IDs written since the last
--- collective barrier and @stDirtyR@ tracks 'MTab' IDs read since the last
--- collective barrier. A barrier is emitted ONLY on demand when a RAW, WAR,
--- or WAW hazard actually occurs on a shared 'MTab' ID.
+-- collective barrier (with their access locality) and @stDirtyR@ tracks
+-- 'MTab' IDs read since the last collective barrier. A barrier is emitted ONLY
+-- on demand when a RAW, WAR, or WAW hazard actually occurs across distinct
+-- thread ownerships on a shared 'MTab' ID.
 data STSyncState = STSyncState
-  { stDirtyW :: !IS.IntSet,
-    stDirtyR :: !IS.IntSet
+  { stDirtyW :: !(IM.IntMap STAccessLoc),
+    stDirtyR :: !(IM.IntMap STAccessLoc)
   }
   deriving (Eq, Show)
 
 stSyncEmpty :: STSyncState
-stSyncEmpty = STSyncState IS.empty IS.empty
+stSyncEmpty = STSyncState IM.empty IM.empty
+
+stDirtyWSet :: STSyncState -> IS.IntSet
+stDirtyWSet = IM.keysSet . stDirtyW
+
+stHasDirtyW :: Int -> STSyncState -> Bool
+stHasDirtyW tid = IM.member tid . stDirtyW
 
 stSyncJoin :: STSyncState -> STSyncState -> STSyncState
 stSyncJoin (STSyncState w1 r1) (STSyncState w2 r2) =
-  STSyncState (IS.union w1 w2) (IS.union r1 r2)
+  STSyncState (IM.unionWith joinSTLoc w1 w2) (IM.unionWith joinSTLoc r1 r2)
+
+stDowngradeSlices :: STSyncState -> STSyncState
+stDowngradeSlices (STSyncState dW dR) =
+  let dg = \case
+        STLocCUDASlice {} -> STLocArbitrary
+        other -> other
+   in STSyncState (IM.map dg dW) (IM.map dg dR)
+
+stLocMapFromSet :: STAccessLoc -> IS.IntSet -> IM.IntMap STAccessLoc
+stLocMapFromSet loc = IM.fromSet (const loc)
+
+mapsConflict :: IM.IntMap STAccessLoc -> IM.IntMap STAccessLoc -> Bool
+mapsConflict m1 m2 =
+  not (IM.null (IM.filter id (IM.intersectionWith stLocsConflict m1 m2)))
+
+stHasHazardLoc :: STSyncState -> IM.IntMap STAccessLoc -> IM.IntMap STAccessLoc -> Bool
+stHasHazardLoc (STSyncState dW dR) rMap wMap =
+  mapsConflict dW rMap
+    || mapsConflict dR wMap
+    || mapsConflict dW wMap
+
+stSyncMarkLoc :: STSyncState -> IM.IntMap STAccessLoc -> IM.IntMap STAccessLoc -> STSyncState
+stSyncMarkLoc (STSyncState dW dR) rMap wMap =
+  STSyncState (IM.unionWith joinSTLoc dW wMap) (IM.unionWith joinSTLoc dR rMap)
+
+stSyncAfterLoc :: STSyncState -> IM.IntMap STAccessLoc -> IM.IntMap STAccessLoc -> STSyncState
+stSyncAfterLoc st rMap wMap
+  | stHasHazardLoc st rMap wMap = STSyncState wMap rMap
+  | otherwise = stSyncMarkLoc st rMap wMap
 
 stHasHazard :: STSyncState -> IS.IntSet -> IS.IntSet -> Bool
-stHasHazard (STSyncState dW dR) rSet wSet =
-  not (IS.disjoint dW rSet)
-    || not (IS.disjoint dR wSet)
-    || not (IS.disjoint dW wSet)
+stHasHazard st rSet wSet =
+  stHasHazardLoc st (stLocMapFromSet STLocArbitrary rSet) (stLocMapFromSet STLocArbitrary wSet)
 
 stSyncMark :: STSyncState -> IS.IntSet -> IS.IntSet -> STSyncState
-stSyncMark (STSyncState dW dR) rSet wSet =
-  STSyncState (IS.union dW wSet) (IS.union dR rSet)
+stSyncMark st rSet wSet =
+  stSyncMarkLoc st (stLocMapFromSet STLocArbitrary rSet) (stLocMapFromSet STLocArbitrary wSet)
 
 stSyncAfter :: STSyncState -> IS.IntSet -> IS.IntSet -> STSyncState
-stSyncAfter st rSet wSet
-  | stHasHazard st rSet wSet = STSyncState wSet rSet
-  | otherwise = stSyncMark st rSet wSet
+stSyncAfter st rSet wSet =
+  stSyncAfterLoc st (stLocMapFromSet STLocArbitrary rSet) (stLocMapFromSet STLocArbitrary wSet)
 
 ixReadMTabs :: IxExpr k -> IS.IntSet
 ixReadMTabs = \case
@@ -416,6 +441,163 @@ stContractSliceMTabs sA sB sC =
       wSet = IS.singleton (smsTabId sC)
    in (rSet, wSet)
 
+stContractAccessLocs ::
+  STSyncTarget ->
+  STUpdateMode ->
+  STMTabSlice a ->
+  STMTabSlice a ->
+  STMTabSlice a ->
+  (IM.IntMap STAccessLoc, IM.IntMap STAccessLoc)
+stContractAccessLocs tgt mode sA sB sC =
+  let sliceExprs s = IS.unions (map exprReadMTabs [smsRowOff s, smsColOff s, smsRows s, smsCols s, smsRowStride s])
+      tA = smsTabId sA
+      tB = smsTabId sB
+      tC = smsTabId sC
+      sExprRead = IS.unions [sliceExprs sA, sliceExprs sB, sliceExprs sC]
+      arbR = IS.union (IS.fromList [tA, tB]) sExprRead
+      cIsPureSlice =
+        tgt == STSyncCUDA
+          && tA /= tC
+          && tB /= tC
+          && not (IS.member tC sExprRead)
+      cLoc =
+        if cIsPureSlice
+          then
+            STLocCUDASlice
+              (rawExprDigest (smsRowOff sC))
+              (rawExprDigest (smsColOff sC))
+              (rawExprDigest (smsRows sC))
+              (rawExprDigest (smsCols sC))
+              (rawExprDigest (smsRowStride sC))
+          else STLocArbitrary
+      rMap0 = stLocMapFromSet STLocArbitrary arbR
+      rMap = if mode /= STAssign then IM.insertWith joinSTLoc tC cLoc rMap0 else rMap0
+      wMap = IM.singleton tC cLoc
+   in (rMap, wMap)
+
+isIxVarIdentity :: Int -> IxExpr k -> Bool
+isIxVarIdentity pv = \case
+  RIxVar v _ -> v == pv
+  RIxApplyIso iso a -> isOrdinalIdentityIso iso && isIxVarIdentity pv a
+  _ -> False
+
+exprReadsMTabOnlyAtVar :: Int -> Int -> RawExpr b -> Bool
+exprReadsMTabOnlyAtVar targetTid pv = goE
+  where
+    ixNoTarget :: IxExpr k -> Bool
+    ixNoTarget ix = not (IS.member targetTid (ixReadMTabs ix))
+    goH :: HExprArgs ts -> Bool
+    goH HANil = True
+    goH (HACons e rest) = goE e && goH rest
+    goE :: RawExpr c -> Bool
+    goE = \case
+      EReadMTab _ tid _ ix
+        | tid == targetTid -> isIxVarIdentity pv ix
+        | otherwise -> ixNoTarget ix
+      EOrd _ ix -> ixNoTarget ix
+      EIndex _ _ ix -> ixNoTarget ix
+      EUnOp _ _ x -> goE x
+      EBinOp _ _ x y -> goE x && goE y
+      ECmp _ _ x y -> goE x && goE y
+      ESelect _ c t f -> goE c && goE t && goE f
+      EIf _ c t f -> goE c && goE t && goE f
+      ELet _ _ r b -> goE r && goE b
+      ECast _ x -> goE x
+      ERealPart _ x -> goE x
+      EImagPart _ x -> goE x
+      EMkComplex _ r i -> goE r && goE i
+      EReduce _ _ _ rv b -> rv /= pv && goE b
+      EScalarPrim _ _ args -> goH args
+      EAnnotate _ _ x -> goE x
+      ERunSTScalar _ (STProgram stms res) ->
+        let (rS, _) = stmtsReadWriteMTabs IM.empty stms
+         in not (IS.member targetTid rS) && not (IS.member targetTid (exprReadMTabs res))
+      EGuardedAffine _ _ ix dv b -> ixNoTarget ix && dv /= pv && goE b
+      _ -> True
+
+stmtsReadMTabOnlyAtVar :: IM.IntMap SomeSTInit -> Int -> Int -> [STStmt] -> Bool
+stmtsReadMTabOnlyAtVar inits targetTid pv = all goS
+  where
+    ixNoTarget :: forall k. IxExpr k -> Bool
+    ixNoTarget ix = not (IS.member targetTid (ixReadMTabs ix))
+    goS = \case
+      STNewRef _ e -> exprReadsMTabOnlyAtVar targetTid pv e
+      STWriteRef _ e -> exprReadsMTabOnlyAtVar targetTid pv e
+      STNewMTab tid _ _ ->
+        case IM.lookup tid inits of
+          Just (SomeSTInit _ _ e) -> not (IS.member targetTid (exprReadMTabs e))
+          Nothing -> True
+      STWriteMTab _ _ ix e -> ixNoTarget ix && exprReadsMTabOnlyAtVar targetTid pv e
+      STFor _ fv b ->
+        if fv == pv
+          then not (IS.member targetTid (fst (stmtsReadWriteMTabs inits b)))
+          else all goS b
+      STWhile c b -> exprReadsMTabOnlyAtVar targetTid pv c && all goS b
+      STWhen c b -> exprReadsMTabOnlyAtVar targetTid pv c && all goS b
+      STParFor _ _ b -> not (IS.member targetTid (fst (stmtsReadWriteMTabs inits b)))
+      STReduce _ _ _ e _ -> not (IS.member targetTid (exprReadMTabs e))
+      STContractUpdate _ _ sA sB sC _ -> not (IS.member targetTid (fst (stContractSliceMTabs sA sB sC)))
+
+stmtsWriteMTabOnlyAtVar :: IM.IntMap SomeSTInit -> Int -> Int -> [STStmt] -> Bool
+stmtsWriteMTabOnlyAtVar inits targetTid pv = all goS
+  where
+    goS = \case
+      STNewRef {} -> True
+      STWriteRef {} -> True
+      STNewMTab tid _ _ -> tid /= targetTid
+      STWriteMTab tid _ ix _
+        | tid == targetTid -> isIxVarIdentity pv ix
+        | otherwise -> True
+      STFor _ fv b ->
+        if fv == pv
+          then not (IS.member targetTid (snd (stmtsReadWriteMTabs inits b)))
+          else all goS b
+      STWhile _ b -> all goS b
+      STWhen _ b -> all goS b
+      STParFor _ _ b -> not (IS.member targetTid (snd (stmtsReadWriteMTabs inits b)))
+      STReduce {} -> True
+      STContractUpdate _ _ _ _ sC _ -> smsTabId sC /= targetTid
+
+stNewMTabAccessLocs :: IM.IntMap SomeSTInit -> Int -> Int -> (IM.IntMap STAccessLoc, IM.IntMap STAccessLoc)
+stNewMTabAccessLocs inits tid n =
+  let wLoc = if n <= 1 then STLocThread0 else STLocPointwise n
+      wMap = IM.singleton tid wLoc
+      rMap = case IM.lookup tid inits of
+        Just (SomeSTInit _ lv e) ->
+          IM.fromList
+            [ ( rt,
+                if n <= 1
+                  then STLocThread0
+                  else
+                    if exprReadsMTabOnlyAtVar rt lv e
+                      then STLocPointwise n
+                      else STLocArbitrary
+              )
+              | rt <- IS.toList (exprReadMTabs e)
+            ]
+        Nothing -> IM.empty
+   in (rMap, wMap)
+
+stParForAccessLocs :: IM.IntMap SomeSTInit -> Int -> Int -> [STStmt] -> (IM.IntMap STAccessLoc, IM.IntMap STAccessLoc)
+stParForAccessLocs inits n pv body
+  | n <= 0 = (IM.empty, IM.empty)
+  | n == 1 =
+      let (rSet, wSet) = stmtsReadWriteMTabs inits body
+       in (stLocMapFromSet STLocThread0 rSet, stLocMapFromSet STLocThread0 wSet)
+  | otherwise =
+      let (rSet, wSet) = stmtsReadWriteMTabs inits body
+          rMap =
+            IM.fromList
+              [ (t, if stmtsReadMTabOnlyAtVar inits t pv body then STLocPointwise n else STLocArbitrary)
+                | t <- IS.toList rSet
+              ]
+          wMap =
+            IM.fromList
+              [ (t, if stmtsWriteMTabOnlyAtVar inits t pv body then STLocPointwise n else STLocArbitrary)
+                | t <- IS.toList wSet
+              ]
+       in (rMap, wMap)
+
 stmtsReadWriteMTabs :: IM.IntMap SomeSTInit -> [STStmt] -> (IS.IntSet, IS.IntSet)
 stmtsReadWriteMTabs inits = foldl' step (IS.empty, IS.empty)
   where
@@ -446,64 +628,152 @@ stmtsReadWriteMTabs inits = foldl' step (IS.empty, IS.empty)
         let (rC, wC) = stContractSliceMTabs sA sB sC
          in (IS.union rAcc rC, IS.union wAcc wC)
 
+stmtsAccessLocs ::
+  STSyncTarget ->
+  DimEnv ->
+  IM.IntMap SomeSTInit ->
+  [STStmt] ->
+  (IM.IntMap STAccessLoc, IM.IntMap STAccessLoc)
+stmtsAccessLocs tgt dEnv inits = go (IM.empty, IM.empty)
+  where
+    addPair (!rAcc, !wAcc) (r1, w1) =
+      (IM.unionWith joinSTLoc rAcc r1, IM.unionWith joinSTLoc wAcc w1)
+    go acc [] = acc
+    go acc stms@(s : rest) =
+      let (serialRun, restAfterSerial) = span isCoalesceableSerialST stms
+       in if not (null serialRun)
+            then
+              let (rSet, wSet) = stmtsReadWriteMTabs inits serialRun
+               in go (addPair acc (stLocMapFromSet STLocThread0 rSet, stLocMapFromSet STLocThread0 wSet)) restAfterSerial
+            else
+              let pair1 = case s of
+                    STNewRef _ e -> (stLocMapFromSet STLocArbitrary (exprReadMTabs e), IM.empty)
+                    STWriteRef _ e -> (stLocMapFromSet STLocArbitrary (exprReadMTabs e), IM.empty)
+                    STNewMTab tid sh _ -> stNewMTabAccessLocs inits tid (sixEvalSize dEnv sh)
+                    STWriteMTab tid _ ix e ->
+                      (stLocMapFromSet STLocThread0 (IS.union (ixReadMTabs ix) (exprReadMTabs e)), IM.singleton tid STLocThread0)
+                    STParFor sh pv b -> stParForAccessLocs inits (sixEvalSize dEnv sh) pv b
+                    STReduce _ _ _ e _ -> (stLocMapFromSet STLocArbitrary (exprReadMTabs e), IM.empty)
+                    STContractUpdate _ mode sA sB sC _ -> stContractAccessLocs tgt mode sA sB sC
+                    STFor sh _ b ->
+                      if sixEvalSize dEnv sh <= 0
+                        then (IM.empty, IM.empty)
+                        else stmtsAccessLocs tgt dEnv inits b
+                    STWhile c b ->
+                      let (rB, wB) = stmtsAccessLocs tgt dEnv inits b
+                       in (IM.unionWith joinSTLoc (stLocMapFromSet STLocArbitrary (exprReadMTabs c)) rB, wB)
+                    STWhen c b ->
+                      let (rB, wB) = stmtsAccessLocs tgt dEnv inits b
+                       in (IM.unionWith joinSTLoc (stLocMapFromSet STLocArbitrary (exprReadMTabs c)) rB, wB)
+               in go (addPair acc pair1) rest
+
+stWhilePreSyncNeeded ::
+  STSyncTarget ->
+  DimEnv ->
+  IM.IntMap SomeSTInit ->
+  STSyncState ->
+  RawExpr Bool ->
+  [STStmt] ->
+  Bool
+stWhilePreSyncNeeded tgt dEnv inits cur cond body =
+  let cur' = stDowngradeSlices cur
+      cR = stLocMapFromSet STLocArbitrary (exprReadMTabs cond)
+      (rB, wB) = stmtsAccessLocs tgt dEnv inits body
+      -- Only hoist a pre-loop barrier when the loop condition itself has a
+      -- hazard, OR when a dirty MTab is strictly read-only or strictly
+      -- write-only inside the loop body. When the loop body BOTH reads and
+      -- writes a dirty MTab, the loop back-edge re-dirties it inside the body
+      -- anyway, so hoisting before the loop would only emit a duplicate barrier!
+      rBReadOnly = IM.difference rB wB
+      wBWriteOnly = IM.difference wB rB
+   in stHasHazardLoc cur' cR IM.empty
+        || stHasHazardLoc cur' rBReadOnly wBWriteOnly
+
+stForPreSyncNeeded ::
+  STSyncTarget ->
+  DimEnv ->
+  IM.IntMap SomeSTInit ->
+  STSyncState ->
+  [STStmt] ->
+  Bool
+stForPreSyncNeeded tgt dEnv inits cur body =
+  let cur' = stDowngradeSlices cur
+      (rB, wB) = stmtsAccessLocs tgt dEnv inits body
+      rBReadOnly = IM.difference rB wB
+      wBWriteOnly = IM.difference wB rB
+   in stHasHazardLoc cur' rBReadOnly wBWriteOnly
+
 -- | Exact static simulator of 'STSyncState' transitions across 'STStmt' lists,
 -- used to compute sound post-fixpoint entry/exit states for 'STFor', 'STWhile',
 -- and 'STWhen'.
-stStmtsExitState :: DimEnv -> IM.IntMap SomeSTInit -> STSyncState -> [STStmt] -> STSyncState
-stStmtsExitState _ _ cur [] = cur
-stStmtsExitState dEnv inits cur stms@(s : rest) =
+stStmtsExitState :: STSyncTarget -> DimEnv -> IM.IntMap SomeSTInit -> STSyncState -> [STStmt] -> STSyncState
+stStmtsExitState _ _ _ cur [] = cur
+stStmtsExitState tgt dEnv inits cur stms@(s : rest) =
   let (serialRun, restAfterSerial) = span isCoalesceableSerialST stms
    in if not (null serialRun)
         then
           let (rSet, wSet) = stmtsReadWriteMTabs inits serialRun
-           in stStmtsExitState dEnv inits (stSyncAfter cur rSet wSet) restAfterSerial
+              rMap = stLocMapFromSet STLocThread0 rSet
+              wMap = stLocMapFromSet STLocThread0 wSet
+           in stStmtsExitState tgt dEnv inits (stSyncAfterLoc cur rMap wMap) restAfterSerial
         else
           let nextSt = case s of
                 STNewRef _ (EReduce {}) -> stSyncEmpty
-                STNewRef _ e -> stSyncAfter cur (exprReadMTabs e) IS.empty
+                STNewRef _ e ->
+                  stDowngradeSlices (stSyncAfterLoc cur (stLocMapFromSet STLocArbitrary (exprReadMTabs e)) IM.empty)
                 STWriteRef _ (EReduce {}) -> stSyncEmpty
-                STWriteRef _ e -> stSyncAfter cur (exprReadMTabs e) IS.empty
-                STNewMTab tid _ _ ->
-                  let rInit = case IM.lookup tid inits of
-                        Just (SomeSTInit _ _ e) -> exprReadMTabs e
-                        Nothing -> IS.empty
-                   in stSyncJoin cur (stSyncAfter cur rInit (IS.singleton tid))
+                STWriteRef _ e ->
+                  stDowngradeSlices (stSyncAfterLoc cur (stLocMapFromSet STLocArbitrary (exprReadMTabs e)) IM.empty)
+                STNewMTab tid sh _ ->
+                  let (rInit, wInit) = stNewMTabAccessLocs inits tid (sixEvalSize dEnv sh)
+                   in stSyncJoin cur (stSyncAfterLoc cur rInit wInit)
                 STWriteMTab tid _ ix e ->
-                  stSyncAfter cur (IS.union (ixReadMTabs ix) (exprReadMTabs e)) (IS.singleton tid)
-                STParFor _ _ b ->
-                  let (rSet, wSet) = stmtsReadWriteMTabs inits b
-                   in stSyncAfter cur rSet wSet
+                  let rMap = stLocMapFromSet STLocThread0 (IS.union (ixReadMTabs ix) (exprReadMTabs e))
+                      wMap = IM.singleton tid STLocThread0
+                   in stSyncAfterLoc cur rMap wMap
+                STParFor sh pv b ->
+                  let (rMap, wMap) = stParForAccessLocs inits (sixEvalSize dEnv sh) pv b
+                   in stSyncAfterLoc cur rMap wMap
                 STReduce {} -> stSyncEmpty
-                STContractUpdate {} -> stSyncEmpty
+                STContractUpdate _ mode sA sB sC _ ->
+                  let (rMap, wMap) = stContractAccessLocs tgt mode sA sB sC
+                   in stSyncAfterLoc cur rMap wMap
                 STWhen cond body ->
-                  let stAfterC = stSyncAfter cur (exprReadMTabs cond) IS.empty
-                      stBody = stStmtsExitState dEnv inits stAfterC body
-                   in stSyncJoin stAfterC stBody
+                  let stAfterC = stSyncAfterLoc cur (stLocMapFromSet STLocArbitrary (exprReadMTabs cond)) IM.empty
+                      stBody = stStmtsExitState tgt dEnv inits stAfterC body
+                   in stDowngradeSlices (stSyncJoin stAfterC stBody)
                 STFor sh _ body ->
                   let n = sixEvalSize dEnv sh
                    in if n <= 0
                         then cur
                         else
-                          let fixF stIn =
-                                let nxt = stSyncJoin stIn (stStmtsExitState dEnv inits stIn body)
+                          let st0 =
+                                if stForPreSyncNeeded tgt dEnv inits cur body
+                                  then stSyncEmpty
+                                  else stDowngradeSlices cur
+                              fixF stIn =
+                                let nxt = stSyncJoin stIn (stDowngradeSlices (stStmtsExitState tgt dEnv inits stIn body))
                                  in if nxt == stIn then stIn else fixF nxt
-                              stLoop = fixF cur
-                           in stStmtsExitState dEnv inits stLoop body
+                              stLoop = fixF st0
+                           in stDowngradeSlices (stStmtsExitState tgt dEnv inits stLoop body)
                 STWhile cond body ->
-                  let cR = exprReadMTabs cond
-                      st1 = if stHasHazard cur cR IS.empty then stSyncEmpty else cur
+                  let cR = stLocMapFromSet STLocArbitrary (exprReadMTabs cond)
+                      st1 =
+                        if stWhilePreSyncNeeded tgt dEnv inits cur cond body
+                          then stSyncEmpty
+                          else stDowngradeSlices cur
                       stepBody stIn =
-                        let stBodyIn = stSyncMark stIn cR IS.empty
-                            stBodyEnd = stStmtsExitState dEnv inits stBodyIn body
-                         in if not (IS.disjoint (stDirtyW stBodyEnd) cR)
+                        let stBodyIn = stSyncMarkLoc stIn cR IM.empty
+                            stBodyEnd = stDowngradeSlices (stStmtsExitState tgt dEnv inits stBodyIn body)
+                         in if stHasHazardLoc stBodyEnd cR IM.empty
                               then stSyncEmpty
                               else stBodyEnd
                       fixW stIn =
                         let nxt = stSyncJoin stIn (stepBody stIn)
                          in if nxt == stIn then stIn else fixW nxt
                       stLoop = fixW st1
-                   in stSyncMark stLoop cR IS.empty
-           in stStmtsExitState dEnv inits nextSt rest
+                   in stSyncMarkLoc stLoop cR IM.empty
+           in stStmtsExitState tgt dEnv inits nextSt rest
 
 -- | True when an 'STStmt' contains NO collective ops ('STNewMTab', 'STParFor',
 -- 'STReduce', 'STContractUpdate'), does NOT introduce an outer 'STNewRef',
@@ -546,8 +816,117 @@ stMultiOutsNeedCopy _ STONil = False
 stMultiOutsNeedCopy aliasedOuts (STOCons _ resId rest) =
   not (IS.member resId aliasedOuts) || stMultiOutsNeedCopy aliasedOuts rest
 
-stMultiOutsDirty :: IS.IntSet -> IS.IntSet -> STOutSpecs outs -> Bool
+stMultiOutsDirty :: IS.IntSet -> IM.IntMap STAccessLoc -> STOutSpecs outs -> Bool
 stMultiOutsDirty _ _ STONil = False
 stMultiOutsDirty aliasedOuts dirtyW (STOCons _ resId rest) =
-  (not (IS.member resId aliasedOuts) && IS.member resId dirtyW)
+  (not (IS.member resId aliasedOuts) && IM.member resId dirtyW)
     || stMultiOutsDirty aliasedOuts dirtyW rest
+
+-- | Check whether @stepInputName@ inside an iterative step body is ONLY ever
+-- accessed as a scalar @EIndex _ (NInput d stepInputName SIxUnit) _@ of type
+-- 'Int64' (or not accessed at all). When @Just digs@ is returned, the
+-- iteration index @t@ can be passed directly in registers via 'leScalarNodes'
+-- with ZERO global @tBox@ write and ZERO barrier per iteration!
+iterStepScalarDigestsByName :: Text.Text -> RawNode i a -> Maybe (Set.Set Digest)
+iterStepScalarDigestsByName stepInputName root =
+  let (_, scDigs, addrTaken) = execState (goNode root) (Set.empty, Set.empty, False)
+   in if addrTaken then Nothing else Just scDigs
+  where
+    markAddrTaken :: State (Set.Set Digest, Set.Set Digest, Bool) ()
+    markAddrTaken = modify' (\(v, s, _) -> (v, s, True))
+
+    goNode :: forall j b. RawNode j b -> State (Set.Set Digest, Set.Set Digest, Bool) ()
+    goNode n = do
+      let d = rawNodeDigest n
+      seen <- gets (\(vis, _, _) -> Set.member d vis)
+      unless seen $ do
+        modify' (\(vis, sc, at) -> (Set.insert d vis, sc, at))
+        case n of
+          NInput _ nm _ -> when (nm == stepInputName) markAddrTaken
+          NFor _ _ _ body -> goExpr body
+          NReindex _ _ inner -> goNode inner
+          NScatter _ _ _ _ _ ix valE -> goIx ix >> goExpr valE
+          NRunAccum _ _ _ (AccumProgram stms) -> mapM_ goAcc stms
+          NRunST _ _ (STProgram stms _) -> mapM_ goST stms
+          NRunSTOut _ call _ -> mapM_ goST (smcStmts call)
+          NScan _ _ initE xs _ _ stepE -> goExpr initE >> goNode xs >> goExpr stepE
+          NAssocScan _ _ _ xs -> goNode xs
+          NContract _ _ spec -> mapM_ (\(ContractOperand opN _) -> goNode opN) (csOperands spec)
+          NKernelPrim _ call _ -> goHNodes (kcArgs call)
+          NIterate _ _ ctxs _ _ initN _ -> goHNodes ctxs >> goNode initN
+          NAnnotate _ _ inner -> goNode inner
+
+    goHNodes :: HNodeArgs specs -> State (Set.Set Digest, Set.Set Digest, Bool) ()
+    goHNodes HNNil = pure ()
+    goHNodes (HNCons n rest) = goNode n >> goHNodes rest
+
+    goHExprs :: HExprArgs ts -> State (Set.Set Digest, Set.Set Digest, Bool) ()
+    goHExprs HANil = pure ()
+    goHExprs (HACons e rest) = goExpr e >> goHExprs rest
+
+    goIx :: IxExpr k -> State (Set.Set Digest, Set.Set Digest, Bool) ()
+    goIx = \case
+      RIxPair a b -> goIx a >> goIx b
+      RIxFst p -> goIx p
+      RIxSnd p -> goIx p
+      RIxInL _ a -> goIx a
+      RIxInR _ b -> goIx b
+      RIxTag _ a -> goIx a
+      RIxUntag a -> goIx a
+      RIxApplyIso _ a -> goIx a
+      RIxApplyPrism _ a -> goIx a
+      RIxFromOrd _ e -> goExpr e
+      _ -> pure ()
+
+    goExpr :: forall b. RawExpr b -> State (Set.Set Digest, Set.Set Digest, Bool) ()
+    goExpr = \case
+      EOrd _ ix -> goIx ix
+      EUnOp _ _ x -> goExpr x
+      EBinOp _ _ x y -> goExpr x >> goExpr y
+      ECmp _ _ x y -> goExpr x >> goExpr y
+      ESelect _ c t f -> goExpr c >> goExpr t >> goExpr f
+      EIf _ c t f -> goExpr c >> goExpr t >> goExpr f
+      ELet _ _ rhs body -> goExpr rhs >> goExpr body
+      ECast _ x -> goExpr x
+      ERealPart _ x -> goExpr x
+      EImagPart _ x -> goExpr x
+      EMkComplex _ r i -> goExpr r >> goExpr i
+      EIndex _ n ix ->
+        case n of
+          NInput d nm SIxUnit
+            | nm == stepInputName -> do
+                case eqT @b @Int64 of
+                  Just Refl -> modify' (\(vis, sc, at) -> (vis, Set.insert d sc, at))
+                  Nothing -> markAddrTaken
+                goIx ix
+          _ -> goNode n >> goIx ix
+      EReduce _ _ _ _ body -> goExpr body
+      EScalarPrim _ _ args -> goHExprs args
+      EAnnotate _ _ e -> goExpr e
+      EReadMTab _ _ _ ix -> goIx ix
+      ERunSTScalar _ (STProgram stms res) -> mapM_ goST stms >> goExpr res
+      EGuardedAffine _ _ ix _ body -> goIx ix >> goExpr body
+      _ -> pure ()
+
+    goAcc :: AccumStmt k b -> State (Set.Set Digest, Set.Set Digest, Bool) ()
+    goAcc = \case
+      AccumWrite ix e -> goIx ix >> goExpr e
+      AccumParFor _ _ ss -> mapM_ goAcc ss
+      AccumWhen c ss -> goExpr c >> mapM_ goAcc ss
+
+    goSlice :: STMTabSlice b -> State (Set.Set Digest, Set.Set Digest, Bool) ()
+    goSlice s =
+      mapM_ goExpr [smsRowOff s, smsColOff s, smsRows s, smsCols s, smsRowStride s]
+
+    goST :: STStmt -> State (Set.Set Digest, Set.Set Digest, Bool) ()
+    goST = \case
+      STNewRef _ e -> goExpr e
+      STWriteRef _ e -> goExpr e
+      STNewMTab _ _ n -> goNode n
+      STWriteMTab _ _ ix e -> goIx ix >> goExpr e
+      STFor _ _ ss -> mapM_ goST ss
+      STWhile c ss -> goExpr c >> mapM_ goST ss
+      STWhen c ss -> goExpr c >> mapM_ goST ss
+      STParFor _ _ ss -> mapM_ goST ss
+      STReduce _ _ _ e _ -> goExpr e
+      STContractUpdate _ _ sA sB sC _ -> goSlice sA >> goSlice sB >> goSlice sC

@@ -1876,10 +1876,71 @@ findFirstCUDAAsk = goBlk
 -- barrier state conservatively so loop back-edges are never broken.
 dedupSyncBlock :: forall m e. Bool -> Block m e -> Block m e
 dedupSyncBlock isRoot blk0 =
-  let (_, blk1) = fwdBlock (if isRoot then Just SyncGrid else Nothing) blk0
+  let (_, blkSmem) = elimSmem (not isRoot) blk0
+      (_, blk1) = fwdBlock (if isRoot then Just SyncGrid else Nothing) blkSmem
       (_, blk2) = bwdBlock (if isRoot then Just SyncGrid else Nothing) blk1
    in blk2
   where
+    -- | Backward liveness pass for 'SyncBlockSmem' (shared-memory arena release
+    -- barriers): drops a 'SyncBlockSmem' when NO execution path after it can
+    -- enter another 'ItemWithSharedArray' (or opaque call) before a 'SyncBlock'
+    -- or 'SyncGrid', and promotes every surviving 'SyncBlockSmem' to 'SyncBlock'
+    -- before 'fwdBlock'/'bwdBlock' run (preventing phase-ordering hazards).
+    elimSmem :: Bool -> Block m e -> (Bool, Block m e)
+    elimSmem liveAfter blk = foldr stepSmem (liveAfter, Seq.empty) (toList blk)
+      where
+        stepSmem item (live, out) = case item of
+          ItemStm stm -> case stm of
+            StmSync SyncBlockSmem
+              | live -> (False, ItemStm (StmSync SyncBlock) Seq.<| out)
+              | otherwise -> (False, out)
+            StmSync SyncBlock -> (False, item Seq.<| out)
+            StmSync SyncGrid -> (False, item Seq.<| out)
+            StmSync SyncWarp -> (live, item Seq.<| out)
+            StmIf c tBlk fBlk ->
+              let (lT, tBlk') = elimSmem live tBlk
+                  (lF, fBlk') = elimSmem live fBlk
+               in (lT || lF, ItemStm (StmIf c tBlk' fBlk') Seq.<| out)
+            StmWhile c ref bodyBlk ->
+              let (lEntry, _) = elimSmem live bodyBlk
+                  (lBody, bodyBlk') = elimSmem (live || lEntry) bodyBlk
+               in (live || lBody, ItemStm (StmWhile c ref bodyBlk') Seq.<| out)
+            StmRange h lo hi vid bodyBlk ->
+              let (lEntry, _) = elimSmem live bodyBlk
+                  (lBody, bodyBlk') = elimSmem (live || lEntry) bodyBlk
+               in (live || lBody, ItemStm (StmRange h lo hi vid bodyBlk') Seq.<| out)
+            StmSwitch tag cases defBlk ->
+              let casesRes = [(k, elimSmem live b) | (k, b) <- cases]
+                  (lD, defBlk') = elimSmem live defBlk
+                  lAll = foldl (\acc (_, (l, _)) -> acc || l) lD casesRes
+               in (lAll, ItemStm (StmSwitch tag [(k, b') | (k, (_, b')) <- casesRes] defBlk') Seq.<| out)
+            StmComputedGoto initIdx arms ->
+              let smemTree = \case
+                    ProgLinear b r -> ProgLinear (snd (elimSmem True b)) r
+                    ProgOptimalGang tr b2 b4 b8 b16 b32 ->
+                      ProgOptimalGang tr (smemTree b2) (smemTree b4) (smemTree b8) (smemTree b16) (smemTree b32)
+               in (True, ItemStm (StmComputedGoto initIdx (map smemTree arms)) Seq.<| out)
+            StmFixCall {} -> (True, item Seq.<| out)
+            _ -> (live, item Seq.<| out)
+          ItemWithSharedArray pn vid inner ->
+            let (_, inner') = elimSmem live inner
+             in (True, ItemWithSharedArray pn vid inner' Seq.<| out)
+          ItemWithRefPtr ref vid inner ->
+            let (lIn, inner') = elimSmem live inner
+             in (lIn, ItemWithRefPtr ref vid inner' Seq.<| out)
+          ItemWithString s vid inner ->
+            let (lIn, inner') = elimSmem live inner
+             in (lIn, ItemWithString s vid inner' Seq.<| out)
+          ItemWithStackBytes nb vid inner ->
+            let (lIn, inner') = elimSmem live inner
+             in (lIn, ItemWithStackBytes nb vid inner' Seq.<| out)
+          ItemOptimalGang tr b2 b4 b8 b16 b32 ->
+            let (l2, b2') = elimSmem live b2
+                (l4, b4') = elimSmem live b4
+                (l8, b8') = elimSmem live b8
+                (l16, b16') = elimSmem live b16
+                (l32, b32') = elimSmem live b32
+             in (l2 || l4 || l8 || l16 || l32, ItemOptimalGang tr b2' b4' b8' b16' b32' Seq.<| out)
     isPureLocalStm :: Stm m e -> Bool
     isPureLocalStm = \case
       StmLetM {} -> True

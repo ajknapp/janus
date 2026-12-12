@@ -2682,6 +2682,7 @@ instance (Functor m, CmdTicToc m e) => CmdTicToc (CSEM m e) (CSEExp e) where
 instance (CmdSync m) => CmdSync (CSEM m e) where
   syncWarp = emitStm (StmSync SyncWarp)
   syncBlock = emitStm (StmSync SyncBlock)
+  syncBlockSmem = emitStm (StmSync SyncBlockSmem)
   syncGrid = emitStm (StmSync SyncGrid)
 
 cudaThreadInfoVarIds :: CUDAThreadInfo (VarId e)

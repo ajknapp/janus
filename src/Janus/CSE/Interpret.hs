@@ -424,6 +424,7 @@ interpStm tfm env = \case
   StmSync k -> do
     case k of
       SyncWarp -> syncWarp
+      SyncBlockSmem -> syncBlock
       SyncBlock -> syncBlock
       SyncGrid -> syncGrid
     pure env

@@ -139,6 +139,9 @@ module Janus.Tensor.Lower.CPU.Core
     evalSTContractUpdateGeneric,
     evalSTReduceSerial,
     stStmtsHasParallel,
+    stStmtsHasParallelSized,
+    collectSTMTabShapes,
+    stContractStaticBounds,
     evalSTProgScalarE,
     axisStrides,
     lowerBinaryContractLoops,
@@ -843,10 +846,18 @@ withEnvLocalArgs env k =
       nExtra = length extraOutPairs
       allPtrs = leScratch env : leRootOut env : map snd extraOutPairs <> map snd inputPairs
       scalarPairs = IM.toAscList (leScalarVars env)
-   in withPackedPtrsAndScalars allPtrs scalarPairs $ \(packedArgs :: LocalArgs e envTs) unpackArgs ->
+      scalarNodePairs = Map.toAscList (leScalarNodes env)
+      scalarNodeDigs = map fst scalarNodePairs
+      nScVars = length scalarPairs
+      packedScalars = zip [0 :: Int ..] (map snd scalarPairs <> map snd scalarNodePairs)
+   in withPackedPtrsAndScalars allPtrs packedScalars $ \(packedArgs :: LocalArgs e envTs) unpackArgs ->
         let rebuild :: forall m0 e0. LocalArgs e0 envTs -> LowerEnv m0 e0
             rebuild wArgs =
-              let (wPtrs, wScalars) = unpackArgs wArgs
+              let (wPtrs, wPackedSc) = unpackArgs wArgs
+                  wScList = [wPackedSc IM.! idx | idx <- [0 .. nScVars + length scalarNodeDigs - 1]]
+                  (wScVarsList, wScNodesList) = splitAt nScVars wScList
+                  wScalars = IM.fromList (zip (map fst scalarPairs) wScVarsList)
+                  wScalarNodes = Map.fromList (zip scalarNodeDigs wScNodesList)
                in case wPtrs of
                     (wScratch : wRootOut : wRest) ->
                       let (wExtraPtrs, wInPtrs) = splitAt nExtra wRest
@@ -863,7 +874,7 @@ withEnvLocalArgs env k =
                               leLayoutDims = leLayoutDims env,
                               leIxVars = IM.empty,
                               leScalarVars = wScalars,
-                              leScalarNodes = Map.empty,
+                              leScalarNodes = wScalarNodes,
                               leSTRefs = IM.empty,
                               leSTMTabs = IM.empty
                             }
@@ -3487,6 +3498,94 @@ stStmtsHasParallel = any go
       STFor _ _ ss -> stStmtsHasParallel ss
       STWhile _ ss -> stStmtsHasParallel ss
       STWhen _ ss -> stStmtsHasParallel ss
+      _ -> False
+
+-- | Evaluate a constant integer 'RawExpr' under a 'DimEnv', if statically known.
+evalStaticIntExprST :: DimEnv -> RawExpr Int64 -> Maybe Int
+evalStaticIntExprST dEnv = \case
+  ELit _ n -> Just (fromIntegral n)
+  EShapeSize _ s -> Just (sixEvalSize dEnv s)
+  EAnnotate _ _ inner -> evalStaticIntExprST dEnv inner
+  EBinOp _ BAdd x y -> (+) <$> evalStaticIntExprST dEnv x <*> evalStaticIntExprST dEnv y
+  EBinOp _ BSub x y -> (-) <$> evalStaticIntExprST dEnv x <*> evalStaticIntExprST dEnv y
+  EBinOp _ BMul x y -> (*) <$> evalStaticIntExprST dEnv x <*> evalStaticIntExprST dEnv y
+  EBinOp _ BQuot x y -> do
+    xv <- evalStaticIntExprST dEnv x
+    yv <- evalStaticIntExprST dEnv y
+    if yv /= 0 then Just (xv `quot` yv) else Nothing
+  _ -> Nothing
+
+-- | Collect static element counts and optional 2D @(rows, cols)@ shapes of all
+-- 'MTab' allocations inside a 'TensorST' statement block.
+collectSTMTabShapes :: DimEnv -> [STStmt] -> IM.IntMap (Int, Maybe (Int, Int))
+collectSTMTabShapes dEnv = foldl' go IM.empty
+  where
+    go acc = \case
+      STNewMTab tid sh _ ->
+        let tot = sixEvalSize dEnv sh
+            sh2d = case sh of
+              SIxProd sR sC -> Just (sixEvalSize dEnv sR, sixEvalSize dEnv sC)
+              _ -> Nothing
+         in IM.insert tid (tot, sh2d) acc
+      STFor _ _ ss -> foldl' go acc ss
+      STWhile _ ss -> foldl' go acc ss
+      STWhen _ ss -> foldl' go acc ss
+      STParFor _ _ ss -> foldl' go acc ss
+      _ -> acc
+
+-- | Conservative static upper bounds @(maxM, maxN, maxK)@ for an
+-- 'STContractUpdate' given the enclosing 'MTab' shape table.
+stContractStaticBounds ::
+  DimEnv ->
+  IM.IntMap (Int, Maybe (Int, Int)) ->
+  STMTabSlice a ->
+  STMTabSlice a ->
+  STMTabSlice a ->
+  (Maybe Int, Maybe Int, Maybe Int)
+stContractStaticBounds dEnv tabShapes sA _ sC =
+  let cShape = IM.lookup (smsTabId sC) tabShapes
+      aShape = IM.lookup (smsTabId sA) tabShapes
+      maxM = case evalStaticIntExprST dEnv (smsRows sC) of
+        Just m -> Just m
+        Nothing -> case cShape of
+          Just (_, Just (r, _)) -> Just r
+          Just (tot, Nothing) -> Just tot
+          Nothing -> Nothing
+      maxN = case evalStaticIntExprST dEnv (smsCols sC) of
+        Just n -> Just n
+        Nothing -> case cShape of
+          Just (_, Just (_, c)) -> Just c
+          Just (tot, Nothing) -> Just tot
+          Nothing -> Nothing
+      maxK = case evalStaticIntExprST dEnv (smsCols sA) of
+        Just k -> Just k
+        Nothing -> case aShape of
+          Just (_, Just (r, c)) -> Just (case smsOp sA of STOpNoTrans -> c; _ -> r)
+          Just (tot, Nothing) -> Just tot
+          Nothing -> Nothing
+   in (maxM, maxN, maxK)
+
+-- | Size-aware variant of 'stStmtsHasParallel': returns 'True' only when at
+-- least one parallel construct ('STParFor', 'STReduce', 'EReduce', or
+-- 'STContractUpdate') can actually execute >= 2 parallel work items (preventing
+-- size-1 loops such as @if (tid < 1)@ from entering cooperative CTA mode).
+stStmtsHasParallelSized :: DimEnv -> [STStmt] -> Bool
+stStmtsHasParallelSized dEnv stms0 = goList stms0
+  where
+    tabShapes = collectSTMTabShapes dEnv stms0
+    goList = any go
+    go = \case
+      STParFor sh _ ss -> sixEvalSize dEnv sh >= 2 || goList ss
+      STReduce _ sh _ _ _ -> sixEvalSize dEnv sh >= 2
+      STNewRef _ (EReduce _ _ sh _ _) -> sixEvalSize dEnv sh >= 2
+      STWriteRef _ (EReduce _ _ sh _ _) -> sixEvalSize dEnv sh >= 2
+      STContractUpdate _ _ sA sB sC _ ->
+        case stContractStaticBounds dEnv tabShapes sA sB sC of
+          (Just m, Just n, Just k) -> m * n >= 2 || k >= 2
+          _ -> True
+      STFor sh _ ss -> sixEvalSize dEnv sh > 0 && goList ss
+      STWhile _ ss -> goList ss
+      STWhen _ ss -> goList ss
       _ -> False
 
 stStmtsWriteOuterRefs :: IS.IntSet -> [STStmt] -> Bool
@@ -6178,7 +6277,7 @@ lowerStageCPU simdDict cfg mTreeOverride extraBaseOff env (SomeStage dig node nE
                       leInputs = inMap,
                       leScratch = subScratch,
                       leSlots = spSlots sp,
-                      leAliases = Map.empty,
+                      leAliases = spAliases sp,
                       leRootDigest = spRootDigest sp,
                       leRootOut = rootOut,
                       leExtraOuts = Map.empty,
@@ -8892,7 +8991,7 @@ lowerPreparedNodeCPUWithSIMD simdDict cfg mTreeOverride dEnv inputs mCallerScrat
                       leInputs = rawInputs,
                       leScratch = scratchPtr,
                       leSlots = spSlots plan,
-                      leAliases = Map.empty,
+                      leAliases = spAliases plan,
                       leRootDigest = spRootDigest plan,
                       leRootOut = rootOutPtr,
                       leExtraOuts = Map.empty,
@@ -9527,7 +9626,7 @@ lowerMultiNodesCPUWithSIMD simdDict cfg dEnv inputs outs =
                       leInputs = rawInputs,
                       leScratch = scratchPtr,
                       leSlots = spSlots plan,
-                      leAliases = Map.empty,
+                      leAliases = spAliases plan,
                       leRootDigest = primaryDig,
                       leRootOut = primaryPtr,
                       leExtraOuts = firstOutMap,

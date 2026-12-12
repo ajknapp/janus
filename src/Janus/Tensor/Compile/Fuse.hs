@@ -243,6 +243,7 @@ inlineOpenIndex :: (TensorScalar b) => RawNode j b -> IxExpr j -> RawExpr b
 inlineOpenIndex node ix = case node of
   NFor _ _ v body -> substIxVar v ix body
   NReindex _ (MorphIso iso) inner -> inlineOpenIndex inner (RIxApplyIso iso ix)
+  NReindex _ (MorphPrism pr) inner -> inlineOpenIndex inner (RIxApplyPrism pr ix)
   NAnnotate _ _ inner -> inlineOpenIndex inner ix
   _ -> mkIndex node ix
 
@@ -285,6 +286,64 @@ fuseWithCounts cfg useCounts = goNode
     isLiteralBody :: RawExpr b -> Bool
     isLiteralBody (ELit {}) = True
     isLiteralBody _ = False
+
+    -- | True iff @expr@ is a pure zero-compute index view (@EIndex base ixB@
+    -- over a closed base node using only small pure index arithmetic), so
+    -- inlining it at every consumer eliminates materialized slice/view copy
+    -- stages and their synchronization barriers without duplicating work.
+    isPureIndexViewM :: RawExpr b -> State FuseState Bool
+    isPureIndexViewM = \case
+      EAnnotate _ _ inner -> isPureIndexViewM inner
+      EIndex _ base ixB -> do
+        closedBase <- isClosedCached base
+        pure $ case pureIxCost 16 ixB of
+          Just _ -> closedBase
+          Nothing -> False
+      _ -> pure False
+
+    pureIxCost :: Int -> IxExpr k -> Maybe Int
+    pureIxCost budget _ | budget < 0 = Nothing
+    pureIxCost budget ix0 = case ix0 of
+      RIxVar {} -> Just 1
+      RIxConst {} -> Just 1
+      RIxPair a b -> do
+        ca <- pureIxCost (budget - 1) a
+        cb <- pureIxCost (budget - 1 - ca) b
+        pure (1 + ca + cb)
+      RIxFst p -> (+ 1) <$> pureIxCost (budget - 1) p
+      RIxSnd p -> (+ 1) <$> pureIxCost (budget - 1) p
+      RIxInL _ a -> (+ 1) <$> pureIxCost (budget - 1) a
+      RIxInR _ b -> (+ 1) <$> pureIxCost (budget - 1) b
+      RIxTag _ a -> (+ 1) <$> pureIxCost (budget - 1) a
+      RIxUntag a -> (+ 1) <$> pureIxCost (budget - 1) a
+      RIxApplyIso _ a -> (+ 1) <$> pureIxCost (budget - 1) a
+      RIxApplyPrism _ a -> (+ 1) <$> pureIxCost (budget - 1) a
+      RIxFromOrd _ e -> (+ 1) <$> pureScalarIxCost (budget - 1) e
+
+    pureScalarIxCost :: Int -> RawExpr b -> Maybe Int
+    pureScalarIxCost budget _ | budget < 0 = Nothing
+    pureScalarIxCost budget e0 = case e0 of
+      ELit {} -> Just 1
+      EScalarVar {} -> Just 1
+      EShapeSize {} -> Just 1
+      EOrd _ ix -> (+ 1) <$> pureIxCost (budget - 1) ix
+      EUnOp _ _ x -> (+ 1) <$> pureScalarIxCost (budget - 1) x
+      EBinOp _ _ x y -> do
+        cx <- pureScalarIxCost (budget - 1) x
+        cy <- pureScalarIxCost (budget - 1 - cx) y
+        pure (1 + cx + cy)
+      ECmp _ _ x y -> do
+        cx <- pureScalarIxCost (budget - 1) x
+        cy <- pureScalarIxCost (budget - 1 - cx) y
+        pure (1 + cx + cy)
+      ESelect _ c t f -> do
+        cc <- pureScalarIxCost (budget - 1) c
+        ct <- pureScalarIxCost (budget - 1 - cc) t
+        cf <- pureScalarIxCost (budget - 1 - cc - ct) f
+        pure (1 + cc + ct + cf)
+      ECast _ x -> (+ 1) <$> pureScalarIxCost (budget - 1) x
+      EAnnotate _ _ x -> pureScalarIxCost budget x
+      _ -> Nothing
 
     isClosedCached :: RawNode j b -> State FuseState Bool
     isClosedCached n = do
@@ -422,16 +481,19 @@ fuseWithCounts cfg useCounts = goNode
         node' <- goNode node
         ix' <- goIx ix
         case node' of
-          -- β-fusion: inline single-use small cheap pointwise NFor (or literal
-          -- constant NFor) directly into consumer, AND always β-inline open
-          -- (non-closed) NFor nodes referencing an enclosing loop variable!
-          NFor _ _ v body
-            | fcFuseForIndex cfg && ((isSingleUse node && isCheapPointwise body) || isLiteralBody body) ->
-                pure (substIxVar v ix' body)
-            | otherwise -> do
+          -- β-fusion: inline single-use small cheap pointwise NFor, literal
+          -- constant NFor, or pure zero-compute index views (even multi-use)
+          -- directly into consumer, AND always β-inline open (non-closed) NFor
+          -- nodes referencing an enclosing loop variable!
+          NFor _ _ v body -> do
+            pureView <- isPureIndexViewM body
+            if fcFuseForIndex cfg && ((isSingleUse node && isCheapPointwise body) || isLiteralBody body || pureView)
+              then pure (substIxVar v ix' body)
+              else do
                 closed <- isClosedCached node'
                 pure (if closed then mkIndex node' ix' else substIxVar v ix' body)
-          -- Iso reindex fusion: indexing a reindex-by-iso directly applies the iso to ix!
+          -- Iso / Prism reindex fusion: indexing a reindex-by-iso or prism
+          -- directly applies the optic to ix!
           NReindex _ (MorphIso iso) inner -> do
             closed <- isClosedCached node'
             if not closed
@@ -440,6 +502,15 @@ fuseWithCounts cfg useCounts = goNode
                 pure $
                   if fcFuseReindex cfg
                     then mkIndex inner (RIxApplyIso iso ix')
+                    else mkIndex node' ix'
+          NReindex _ (MorphPrism pr) inner -> do
+            closed <- isClosedCached node'
+            if not closed
+              then pure (inlineOpenIndex inner (RIxApplyPrism pr ix'))
+              else
+                pure $
+                  if fcFuseReindex cfg
+                    then mkIndex inner (RIxApplyPrism pr ix')
                     else mkIndex node' ix'
           NAnnotate _ _ inner -> do
             closed <- isClosedCached node'

@@ -123,6 +123,12 @@ askCUDAFeatures = askTargetFeature cudaFeatureKey
 class CmdSync m where
   syncWarp :: m ()
   syncBlock :: m ()
+  -- | Shared-memory arena release barrier emitted after threads finish reading
+  -- a 'withSharedArray' buffer. Eliminated by 'Janus.CSE.Optimize.dedupSyncBlock'
+  -- when no subsequent 'withSharedArray' can reuse the arena before the next
+  -- 'syncBlock' / 'syncGrid' or kernel return.
+  syncBlockSmem :: m ()
+  syncBlockSmem = syncBlock
   syncGrid :: m ()
 
 instance CmdSync JanusCUDAM where

@@ -80,7 +80,6 @@ import Control.Concurrent (rtsSupportsBoundThreads, runInBoundThread)
 import Control.Monad (foldM, forM_, unless, when)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Reader (ask)
-import Control.Monad.State.Strict (State, execState, gets, modify')
 import Control.Monad.Writer.Strict (Writer, execWriter, tell)
 import Data.Functor.Identity (Identity (..))
 import Data.Int (Int32, Int64)
@@ -221,12 +220,16 @@ import Janus.Tensor.Compile.LoopSchedule
 import Janus.Tensor.Compile.Schedule
   ( BufferSlot (..),
     ContractScratchPlan (..),
+    ContractStepSrc (..),
+    ContractWaveStep (..),
     STMTabPlan (..),
     ScheduledPlan (..),
     SomeStage (..),
     analyzeSTMTabPlan,
+    contractTreeMaxElems,
     emptySTMTabPlan,
     planContractScratch,
+    planContractWavefront,
     repackPlanWavefront,
     scheduleMultiNodes,
     scheduleNode,
@@ -298,21 +301,32 @@ import Janus.Tensor.Index
 import Janus.Tensor.Lower.GridSync
   ( GridMemRegion (..),
     GridStageAccess (..),
+    STAccessLoc (..),
     STSyncState (..),
+    STSyncTarget (..),
     exprReadMTabs,
     exprReadsDigestOnlyAtVar,
     isCoalesceableSerialST,
+    iterStepScalarDigestsByName,
     ixReadMTabs,
     scheduleGridWaves,
-    stContractSliceMTabs,
+    stContractAccessLocs,
+    stDowngradeSlices,
+    stForPreSyncNeeded,
+    stHasDirtyW,
     stHasHazard,
+    stHasHazardLoc,
+    stLocMapFromSet,
     stMultiOutsDirty,
     stMultiOutsNeedCopy,
+    stNewMTabAccessLocs,
+    stParForAccessLocs,
     stStmtsExitState,
-    stSyncAfter,
+    stSyncAfterLoc,
     stSyncEmpty,
     stSyncJoin,
-    stSyncMark,
+    stSyncMarkLoc,
+    stWhilePreSyncNeeded,
     stmtsReadWriteMTabs,
   )
 import Janus.Tensor.Lower.CPU
@@ -379,7 +393,9 @@ import Janus.Tensor.Lower.CPU
     serialUpdateDigestElemE,
     sfFst,
     sfSnd,
-    stStmtsHasParallel,
+    collectSTMTabShapes,
+    stContractStaticBounds,
+    stStmtsHasParallelSized,
     tryCompileFastBoolIO,
     tryCompileFastForStridedIO,
     tryCompileFastSimpleSTStmtsIO,
@@ -404,6 +420,7 @@ import Janus.Tensor.Lower.CUDA.Kernels
     cudaVecCopyKernel,
     cudaWMMAGemmTF32MultiWarpWithIO,
     cudaWarpBlockScanAcc,
+    cudaWarpBlockScanAccWithBlk,
     cudaWarpReduceVal,
     cudaWarpTiledGemmFP32KernelWithIO,
     gemmStridesToIndexMaps,
@@ -597,6 +614,11 @@ data CUDARunnerM baseM cudaM e = CUDARunnerM
       Maybe (Int, Int) ->
       (e (Ptr (Ptr Word8)) -> e (Ptr Word8) -> e (Ptr (Ptr Word8)) -> cudaM (cudaM ())) ->
       baseM (),
+    crmLaunchSingleBlock ::
+      CUlaunchConfig ->
+      Maybe (Int, Int) ->
+      TensorCUDAKernel cudaM e ->
+      baseM (),
     crmLaunchCooperative ::
       CUlaunchConfig ->
       Maybe (Int, Int) ->
@@ -620,6 +642,7 @@ mkUniformCUDARunnerM f =
       crmLaunch = f,
       crmLaunchSyncFreeSetup = \lcfg mBounds mkSetup ->
         f lcfg mBounds (\inArr scratchP outArr -> mkSetup inArr scratchP outArr >>= id),
+      crmLaunchSingleBlock = f,
       crmLaunchCooperative = f,
       crmCoopGridCap = Nothing,
       crmCoopBlockCap = Nothing
@@ -1140,7 +1163,7 @@ evalHoistedReducesCUDA blkSz (hr0@(HoistedReduce vid0 mon0 rSh0 redVar0 (body0 :
                 mapM_ cwbPhase2 items
               syncBlock
             res <- mapM cwbReadFin items
-            syncBlock
+            syncBlockSmem
             pure res
           let envNext = foldl' (\eAcc (v, se) -> eAcc {leScalarVars = IM.insert v se (leScalarVars eAcc)}) env boundPairs
           evalHoistedReducesCUDA blkSz restAfter envNext
@@ -1184,7 +1207,7 @@ evalHoistedReducesCUDA blkSz (hr0@(HoistedReduce vid0 mon0 rSh0 redVar0 (body0 :
                                     whenM_ (tx `eq` 0) $ JM.pokeElemOff sWarps wOut 0
                                   syncBlock
                                   finAcc <- JM.peekElemOff sWarps 0
-                                  syncBlock
+                                  syncBlockSmem
                                   finalizeM dEnv finAcc
                                 else do
                                   wIn <- readRef accRef
@@ -1200,7 +1223,7 @@ evalHoistedReducesCUDA blkSz (hr0@(HoistedReduce vid0 mon0 rSh0 redVar0 (body0 :
                                     whenM_ (lane `eq` 0) $ JM.pokeElemOff sWarps bOut 0
                                   syncBlock
                                   finAcc <- JM.peekElemOff sWarps 0
-                                  syncBlock
+                                  syncBlockSmem
                                   finalizeM dEnv finAcc
                         | otherwise =
                             let active = min (max 1 blkSz) (nextPow2 (max 1 redDim))
@@ -1257,7 +1280,7 @@ evalHoistedReducesCUDA blkSz (hr0@(HoistedReduce vid0 mon0 rSh0 redVar0 (body0 :
                                             readRef aRef >>= \finA -> JM.pokeElemOff smem finA 0
                                           syncBlock
                                       finAcc <- JM.peekElemOff smem 0
-                                      syncBlock
+                                      syncBlockSmem
                                       finalizeM dEnv finAcc
                   fin <-
                     if null guards0
@@ -1322,7 +1345,7 @@ blockReduceValCUDA blkSz emptyM combFn valIn
               bIn <- readRef bRef
               (_, bOut) <- cudaWarpReduceVal @acc combFn bIn
               whenM_ (lane `eq` 0) $ writeRef outRef bOut
-            syncBlock
+            syncBlockSmem
             readRef outRef
   | otherwise =
       withJanusType @acc @e $
@@ -1363,7 +1386,7 @@ blockReduceValCUDA blkSz emptyM combFn valIn
                       cur <- readRef aRef
                       combFn cur bv >>= writeRef aRef
                     readRef aRef >>= writeRef outRef
-              syncBlock
+              syncBlockSmem
               readRef outRef
 
 -- | Whether a hoisted reduction is large enough to warrant an all-SM 2-phase
@@ -2520,7 +2543,12 @@ launchStage runner envSpec cfg dEnv extraBaseOff coopReduceOff stg@(SomeStage di
               error ("launchStage: KernelPrimSpec " <> Text.unpack (kpName spec) <> " has no CUDA lowering")
     NIterate {} ->
       let (blkSz, lcfgCoop, mBoundsCoop) = coopLaunchConfigFor runner cfg
-       in crmLaunchCooperative runner lcfgCoop mBoundsCoop $ \inArr scratchP outArr -> do
+          isB0 = stageIsBlock0CUDA cfg dEnv blkSz stg
+          launchIter =
+            if isB0
+              then crmLaunchSingleBlock runner (mkLaunch2D 1 1 blkSz 1) mBoundsCoop
+              else crmLaunchCooperative runner lcfgCoop mBoundsCoop
+       in launchIter $ \inArr scratchP outArr -> do
             env <- buildCUDAEnv envSpec inArr scratchP outArr
             let coopReduceBuf = ptrAdd scratchP (fromIntegral coopReduceOff)
             execStageGridCUDA (crmKind runner) cfg dEnv blkSz coopReduceBuf extraBaseOff stg env
@@ -3300,6 +3328,63 @@ matchMultiBlockSTParFor dEnv stPlan inits stms =
               Just (allocs, sixEvalSize dEnv parSh, pv, parBody)
         _ -> Nothing
 
+-- | Block-size-aware parallelism check for CUDA 'TensorST' blocks: keeps tiny
+-- linear-algebra blocks (width <= 8, total MTab size <= 64, light bodies — e.g.
+-- 6x6 Cholesky/LU/TRSM) serial on thread 0 on full-warp CTAs (@blkSz >= 32@)
+-- with ZERO @__syncthreads()@, while keeping DejaFu/small-block tests and heavy
+-- or wider loops cooperative.
+stStmtsHasParallelForCUDA :: DimEnv -> Int -> [STStmt] -> Bool
+stStmtsHasParallelForCUDA dEnv blkSz stms0
+  | blkSz < 32 = stStmtsHasParallelSized dEnv stms0
+  | not (stStmtsHasParallelSized dEnv stms0) = False
+  | otherwise =
+      let tabShapes = collectSTMTabShapes dEnv stms0
+          maxTabElems = foldl' max 0 [tot | (tot, _) <- IM.elems tabShapes]
+          hasHeavyOrWide = any go stms0
+          go = \case
+            STParFor sh _ body ->
+              sixEvalSize dEnv sh > 8 || bodyHasHeavyLoop body || any go body
+            STReduce _ sh _ _ _ -> sixEvalSize dEnv sh > 8
+            STNewRef _ (EReduce _ _ sh _ _) -> sixEvalSize dEnv sh > 8
+            STWriteRef _ (EReduce _ _ sh _ _) -> sixEvalSize dEnv sh > 8
+            STContractUpdate _ _ sA sB sC _ ->
+              case stContractStaticBounds dEnv tabShapes sA sB sC of
+                (Just m, Just n, Just k) -> m * n > 64 || m * n * max 1 k > 512
+                _ -> True
+            STFor sh _ ss -> sixEvalSize dEnv sh > 0 && any go ss
+            STWhile _ ss -> any go ss
+            STWhen _ ss -> any go ss
+            _ -> False
+          bodyHasHeavyLoop = any $ \case
+            STFor sh _ _ -> sixEvalSize dEnv sh > 16
+            STParFor sh _ _ -> sixEvalSize dEnv sh > 8
+            STReduce _ sh _ _ _ -> sixEvalSize dEnv sh > 16
+            STContractUpdate {} -> True
+            STNewRef _ e -> exprHeavy e
+            STWriteRef _ e -> exprHeavy e
+            STWriteMTab _ _ _ e -> exprHeavy e
+            STWhen _ ss -> bodyHasHeavyLoop ss
+            STWhile _ ss -> bodyHasHeavyLoop ss
+            _ -> False
+          exprHeavy :: forall b. RawExpr b -> Bool
+          exprHeavy = \case
+            ERunSTScalar {} -> True
+            EReduce _ _ sh _ _ -> sixEvalSize dEnv sh > 16
+            EUnOp _ _ x -> exprHeavy x
+            EBinOp _ _ x y -> exprHeavy x || exprHeavy y
+            ECmp _ _ x y -> exprHeavy x || exprHeavy y
+            ESelect _ c t f -> exprHeavy c || exprHeavy t || exprHeavy f
+            EIf _ c t f -> exprHeavy c || exprHeavy t || exprHeavy f
+            ELet _ _ r b -> exprHeavy r || exprHeavy b
+            ECast _ x -> exprHeavy x
+            ERealPart _ x -> exprHeavy x
+            EImagPart _ x -> exprHeavy x
+            EMkComplex _ r i -> exprHeavy r || exprHeavy i
+            EAnnotate _ _ x -> exprHeavy x
+            EGuardedAffine _ _ _ _ b -> exprHeavy b
+            _ -> False
+       in maxTabElems > 64 || hasHeavyOrWide
+
 -- | Launch a 'TensorST' block on CUDA with DPS 'STMTabPlan' (direct-output
 -- aliasing, zero-copy read-only MTabs, overwrite-before-read init elision,
 -- and full multi-block grid dispatch for top-level pure 'STParFor'!).
@@ -3343,13 +3428,13 @@ launchSTBlockCUDAWithPlan stPlan runner envSpec cfg extraBaseOff inits stms afte
                     -- Direct outputs are already written in-place; no post-copy needed.
                     afterRun 1 (IM.keysSet (stmpDirectOutIds stPlan)) envBound
         _ ->
-          if stStmtsHasParallel stms && bDim > 1
+          if stStmtsHasParallelForCUDA dEnv bDim stms && bDim > 1
             then case someNatVal (fromIntegral bDim) of
               SomeNat pBlk ->
                 launchWithEnv runner envSpec (mkLaunch2D 1 1 bDim 1) $ \env -> do
                   let extraBuf = ptrAdd (leScratch env) (fromIntegral extraBaseOff)
                   (env', _, endSt, aliasedOuts) <- evalSTStmtsCUDACoopWithPlan stPlan kind pBlk stSyncEmpty extraBuf 0 env inits IS.empty stms
-                  unless (IS.null (stDirtyW endSt)) syncBlock
+                  unless (IM.null (stDirtyW endSt)) syncBlock
                   afterRun bDim aliasedOuts env'
             else
               launchWithEnv runner envSpec (mkLaunch1D 1 1) $ \env -> do
@@ -3401,13 +3486,15 @@ evalSTStmtsCUDACoopWithPlan stPlan kind pBlk syncSt extraBuf extraOff env inits 
    in if not (null serialRun)
         then do
           let (rSet, wSet) = stmtsReadWriteMTabs inits serialRun
+              rMap = stLocMapFromSet STLocThread0 rSet
+              wMap = stLocMapFromSet STLocThread0 wSet
           ti <- ask
           let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
-          when (stHasHazard syncSt rSet wSet) syncBlock
+          when (stHasHazardLoc syncSt rMap wMap) syncBlock
           whenM_ (tid `eq` 0) $ do
             _ <- evalSTStmtsWithHooks defaultSerialSTHooks extraBuf extraOff env inits serialRun
             pure ()
-          evalSTStmtsCUDACoopWithPlan stPlan kind pBlk (stSyncAfter syncSt rSet wSet) extraBuf extraOff env inits aliased restAfterSerial
+          evalSTStmtsCUDACoopWithPlan stPlan kind pBlk (stSyncAfterLoc syncSt rMap wMap) extraBuf extraOff env inits aliased restAfterSerial
         else do
           (env1, off1, syncSt1, aliased1) <- evalOne s
           evalSTStmtsCUDACoopWithPlan stPlan kind pBlk syncSt1 extraBuf off1 env1 inits aliased1 rest
@@ -3418,6 +3505,11 @@ evalSTStmtsCUDACoopWithPlan stPlan kind pBlk syncSt extraBuf extraOff env inits 
     syncIfHazard :: STSyncState -> IS.IntSet -> IS.IntSet -> m STSyncState
     syncIfHazard st rSet wSet
       | stHasHazard st rSet wSet = syncBlock >> pure stSyncEmpty
+      | otherwise = pure st
+
+    syncIfHazardLoc :: STSyncState -> IM.IntMap STAccessLoc -> IM.IntMap STAccessLoc -> m STSyncState
+    syncIfHazardLoc st rMap wMap
+      | stHasHazardLoc st rMap wMap = syncBlock >> pure stSyncEmpty
       | otherwise = pure st
 
     runCoopNewMTabInitBody ::
@@ -3503,9 +3595,9 @@ evalSTStmtsCUDACoopWithPlan stPlan kind pBlk syncSt extraBuf extraOff env inits 
         let !nInt = sixEvalSize (leDimEnv env) sh
             !nInt64 = fromIntegral nInt :: Int64
             !blkInt64 = fromIntegral blkSz :: Int64
-            !(rSet, wSet) = stmtsReadWriteMTabs inits parBody
-            !preSync = when (stHasHazard curSt rSet wSet) syncBlock
-            !nextSt = stSyncAfter curSt rSet wSet
+            !(rMap, wMap) = stParForAccessLocs inits nInt pv parBody
+            !preSync = when (stHasHazardLoc curSt rMap wMap) syncBlock
+            !nextSt = stSyncAfterLoc curSt rMap wMap
          in case kind of
               CUDARunnerCUDAIO
                 | let envIO = lowerEnvCUDAIOToIO env
@@ -3561,9 +3653,9 @@ evalSTStmtsCUDACoopWithPlan stPlan kind pBlk syncSt extraBuf extraOff env inits 
               case eqT @b @c of
                 Just Refl ->
                   let !fVal = runCE (compileExprGo env dynIx IM.empty valE)
-                      !rSet = exprReadMTabs valE
-                      !preSync = when (stHasHazard curSt rSet IS.empty) syncBlock
-                      !nextSt = stSyncAfter curSt rSet IS.empty
+                      !rMap = stLocMapFromSet STLocArbitrary (exprReadMTabs valE)
+                      !preSync = when (stHasHazardLoc curSt rMap IM.empty) syncBlock
+                      !nextSt = stDowngradeSlices (stSyncAfterLoc curSt rMap IM.empty)
                    in Just (\r -> preSync >> (fVal r >>= writeRef ref), nextSt)
                 Nothing -> error "compileCoopOne: STRef type mismatch"
             Nothing -> error ("compileCoopOne: unbound STRef " <> show rid)
@@ -3574,21 +3666,24 @@ evalSTStmtsCUDACoopWithPlan stPlan kind pBlk syncSt extraBuf extraOff env inits 
         if nInt <= 0
           then Just (\_ -> pure (), curSt)
           else do
-            let fixLoop stIn = do
-                  (actB, stOut) <- compileCoopLoop stIn dynIx' fBody
-                  let nxt = stSyncJoin stIn stOut
+            let !hoistSync = stForPreSyncNeeded STSyncCUDA (leDimEnv env) inits curSt fBody
+                !st0 = if hoistSync then stSyncEmpty else stDowngradeSlices curSt
+                fixLoop stIn = do
+                  (actB, stOut0) <- compileCoopLoop stIn dynIx' fBody
+                  let stOut = stDowngradeSlices stOut0
+                      nxt = stSyncJoin stIn stOut
                   if nxt == stIn
                     then Just (actB, stOut)
                     else fixLoop nxt
-            (!actBody, exitSt) <- fixLoop curSt
-            Just (\r -> rangeM 0 n (\i -> actBody (StrictFrame r i)), exitSt)
+            (!actBody, exitSt) <- fixLoop st0
+            Just (\r -> when hoistSync syncBlock >> rangeM 0 n (\i -> actBody (StrictFrame r i)), exitSt)
       STWhen cond wBody -> do
         let !fCond = runCE (compileExprGo env dynIx IM.empty cond)
-            !cR = exprReadMTabs cond
-            !preSync = when (stHasHazard curSt cR IS.empty) syncBlock
-            !stAfterC = stSyncAfter curSt cR IS.empty
+            !cR = stLocMapFromSet STLocArbitrary (exprReadMTabs cond)
+            !preSync = when (stHasHazardLoc curSt cR IM.empty) syncBlock
+            !stAfterC = stSyncAfterLoc curSt cR IM.empty
         (!actBody, stBody) <- compileCoopLoop stAfterC dynIx wBody
-        Just (\r -> preSync >> (fCond r >>= \c -> whenM_ c (actBody r)), stSyncJoin stAfterC stBody)
+        Just (\r -> preSync >> (fCond r >>= \c -> whenM_ c (actBody r)), stDowngradeSlices (stSyncJoin stAfterC stBody))
       _ -> Nothing
 
     evalOne :: STStmt -> m (LowerEnv m e, Int, STSyncState, IS.IntSet)
@@ -3602,34 +3697,31 @@ evalSTStmtsCUDACoopWithPlan stPlan kind pBlk syncSt extraBuf extraOff env inits 
           pure (env', extraOff, stSyncEmpty, aliased)
       STNewRef rid (initE :: RawExpr b) ->
         withJanusType @b @e $ do
-          let rSet = exprReadMTabs initE
-          st1 <- syncIfHazard syncSt rSet IS.empty
+          let rMap = stLocMapFromSet STLocArbitrary (exprReadMTabs initE)
+          st1 <- syncIfHazardLoc syncSt rMap IM.empty
           v <- evalExprE env initE
           r <- newRef v
-          pure (env {leSTRefs = IM.insert rid (SomeRef r) (leSTRefs env)}, extraOff, stSyncMark st1 rSet IS.empty, aliased)
+          pure (env {leSTRefs = IM.insert rid (SomeRef r) (leSTRefs env)}, extraOff, stDowngradeSlices (stSyncMarkLoc st1 rMap IM.empty), aliased)
       STWriteRef rid (EReduce _ mon sh v bodyE :: RawExpr b) -> do
         _ <- syncIfHazard syncSt (exprReadMTabs bodyE) IS.empty
         cudaCoopSTReduce pBlk mon sh v bodyE rid env
         pure (env, extraOff, stSyncEmpty, aliased)
       STWriteRef rid (valE :: RawExpr b) ->
         withJanusType @b @e $ do
-          let rSet = exprReadMTabs valE
-          st1 <- syncIfHazard syncSt rSet IS.empty
+          let rMap = stLocMapFromSet STLocArbitrary (exprReadMTabs valE)
+          st1 <- syncIfHazardLoc syncSt rMap IM.empty
           v <- evalExprE env valE
           writeSTRefVal env rid v
-          pure (env, extraOff, stSyncMark st1 rSet IS.empty, aliased)
+          pure (env, extraOff, stDowngradeSlices (stSyncMarkLoc st1 rMap IM.empty), aliased)
       STNewMTab tid sh (initNode :: RawNode j b) ->
         withJanusType @b @e $ do
           let n = sixEvalSize (leDimEnv env) sh
               szAligned = ((n * sizeOf (undefined :: b) + 63) `div` 64) * 64
-              rInit = case IM.lookup tid inits of
-                Just (SomeSTInit _ _ e) -> exprReadMTabs e
-                Nothing -> IS.empty
-              wInit = IS.singleton tid
+              (rInit, wInit) = stNewMTabAccessLocs inits tid n
               runCoopInit dstPtr = do
-                st1 <- syncIfHazard syncSt rInit wInit
+                st1 <- syncIfHazardLoc syncSt rInit wInit
                 runCoopNewMTabInitBody env tid n initNode dstPtr
-                pure (stSyncMark st1 rInit wInit)
+                pure (stSyncMarkLoc st1 rInit wInit)
           case IM.lookup tid (stmpDirectOutIds stPlan) of
             Just outDig | isNothing (digestLayoutInfo env outDig) -> do
               let dstPtr = lookupDigestPtr @b outDig env
@@ -3657,39 +3749,43 @@ evalSTStmtsCUDACoopWithPlan stPlan kind pBlk syncSt extraBuf extraOff env inits 
                       pure (env {leSTMTabs = IM.insert tid (SomeMTabPtr sh dstPtr) (leSTMTabs env)}, extraOff + szAligned, st', aliased)
       STWriteMTab tid _ ix (valE :: RawExpr b) ->
         withJanusType @b @e $ do
-          let rSet = IS.union (ixReadMTabs ix) (exprReadMTabs valE)
-              wSet = IS.singleton tid
+          let rMap = stLocMapFromSet STLocThread0 (IS.union (ixReadMTabs ix) (exprReadMTabs valE))
+              wMap = IM.singleton tid STLocThread0
               p = lookupMTabPtr @b env tid
           ti <- ask
           let tx = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
-          st1 <- syncIfHazard syncSt rSet wSet
+          st1 <- syncIfHazardLoc syncSt rMap wMap
           whenM_ (tx `eq` 0) $ do
             ord <- evalIxE env ix
             v <- evalExprE env valE
             JM.pokeElemOff p v ord
-          pure (env, extraOff, stSyncMark st1 rSet wSet, aliased)
+          pure (env, extraOff, stSyncMarkLoc st1 rMap wMap, aliased)
       STFor sh v body -> do
         let nInt = sixEvalSize (leDimEnv env) sh
             n = fromIntegral nInt :: e Int64
         if nInt <= 0
           then pure (env, extraOff, syncSt, aliased)
           else do
-            let tryCompileFix stIn = do
-                  (fBody, stOut) <- compileCoopLoop stIn (IM.singleton v id) body
-                  let nxt = stSyncJoin stIn stOut
+            let hoistSync = stForPreSyncNeeded STSyncCUDA (leDimEnv env) inits syncSt body
+            when hoistSync syncBlock
+            let st0 = if hoistSync then stSyncEmpty else stDowngradeSlices syncSt
+                tryCompileFix stIn = do
+                  (fBody, stOut0) <- compileCoopLoop stIn (IM.singleton v id) body
+                  let stOut = stDowngradeSlices stOut0
+                      nxt = stSyncJoin stIn stOut
                   if nxt == stIn
                     then Just (fBody, stOut)
                     else tryCompileFix nxt
-            case tryCompileFix syncSt of
+            case tryCompileFix st0 of
               Just (fBody, exitSt) -> do
                 rangeM 0 n fBody
                 pure (env, extraOff, exitSt, aliased)
               Nothing -> do
                 let fixF stIn =
-                      let nxt = stSyncJoin stIn (stStmtsExitState (leDimEnv env) inits stIn body)
+                      let nxt = stSyncJoin stIn (stDowngradeSlices (stStmtsExitState STSyncCUDA (leDimEnv env) inits stIn body))
                        in if nxt == stIn then stIn else fixF nxt
-                    stLoop = fixF syncSt
-                    exitSt = stStmtsExitState (leDimEnv env) inits stLoop body
+                    stLoop = fixF st0
+                    exitSt = stDowngradeSlices (stStmtsExitState STSyncCUDA (leDimEnv env) inits stLoop body)
                 rangeM 0 n $ \i -> do
                   let env' = env {leIxVars = IM.insert v i (leIxVars env)}
                   _ <- evalSTStmtsCUDACoop kind pBlk stLoop extraBuf extraOff env' inits body
@@ -3698,8 +3794,8 @@ evalSTStmtsCUDACoopWithPlan stPlan kind pBlk syncSt extraBuf extraOff env inits 
       STParFor sh v body -> do
         let nInt = sixEvalSize (leDimEnv env) sh
             nE = fromIntegral nInt :: e Int64
-            (rSet, wSet) = stmtsReadWriteMTabs inits body
-        st1 <- syncIfHazard syncSt rSet wSet
+            (rMap, wMap) = stParForAccessLocs inits nInt v body
+        st1 <- syncIfHazardLoc syncSt rMap wMap
         ti <- ask
         let tx = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
         case kind of
@@ -3734,28 +3830,31 @@ evalSTStmtsCUDACoopWithPlan stPlan kind pBlk syncSt extraBuf extraOff env inits 
                         let env1 = env {leIxVars = IM.insert v i (leIxVars env)}
                         _ <- evalSTStmtsWithHooks innerHooks extraBuf extraOff env1 inits body
                         pure ()
-        pure (env, extraOff, stSyncMark st1 rSet wSet, aliased)
+        pure (env, extraOff, stSyncMarkLoc st1 rMap wMap, aliased)
       STReduce mon sh v bodyE rid -> do
         _ <- syncIfHazard syncSt (exprReadMTabs bodyE) IS.empty
         cudaCoopSTReduce pBlk mon sh v bodyE rid env
         pure (env, extraOff, stSyncEmpty, aliased)
       STContractUpdate (SomeSemiring (pSR :: Proxy sr)) mode sA sB sC tri -> do
-        let (rSet, wSet) = stContractSliceMTabs sA sB sC
-        _ <- syncIfHazard syncSt rSet wSet
-        cudaCoopSTContractUpdateNoPreSync blkSz pSR mode sA sB sC tri env
-        pure (env, extraOff, stSyncEmpty, aliased)
+        let (rMap, wMap) = stContractAccessLocs STSyncCUDA mode sA sB sC
+        st1 <- syncIfHazardLoc syncSt rMap wMap
+        cudaCoopSTContractUpdateNoSync blkSz pSR mode sA sB sC tri env
+        pure (env, extraOff, stSyncMarkLoc st1 rMap wMap, aliased)
       STWhile cond body -> do
         let !fCond = case kind of
               CUDARunnerCUDAIO
                 | Just fastC <- tryCompileFastBoolIO (lowerEnvCUDAIOToIO env) cond ->
                     \_ -> CUDAIO <$> liftIO fastC
               _ -> runCE (compileExprGo env IM.empty IM.empty cond)
-            cR = exprReadMTabs cond
-        st1 <- syncIfHazard syncSt cR IS.empty
-        let tryCompileWhile stIn = do
-              let stBodyIn = stSyncMark stIn cR IS.empty
-              (fBody, stBodyEnd) <- compileCoopLoop stBodyIn IM.empty body
-              let needTail = not (IS.disjoint (stDirtyW stBodyEnd) cR)
+            cR = stLocMapFromSet STLocArbitrary (exprReadMTabs cond)
+            hoistSync = stWhilePreSyncNeeded STSyncCUDA (leDimEnv env) inits syncSt cond body
+        when hoistSync syncBlock
+        let st1 = if hoistSync then stSyncEmpty else stDowngradeSlices syncSt
+            tryCompileWhile stIn = do
+              let stBodyIn = stSyncMarkLoc stIn cR IM.empty
+              (fBody, stBodyEnd0) <- compileCoopLoop stBodyIn IM.empty body
+              let stBodyEnd = stDowngradeSlices stBodyEnd0
+                  needTail = stHasHazardLoc stBodyEnd cR IM.empty
                   stBack = if needTail then stSyncEmpty else stBodyEnd
                   nxt = stSyncJoin stIn stBack
               if nxt == stIn
@@ -3766,21 +3865,21 @@ evalSTStmtsCUDACoopWithPlan stPlan kind pBlk syncSt extraBuf extraOff env inits 
             whileM true $ \cont -> do
               c <- fCond ()
               ifThenElseM_ c (fBody () >> when needTail syncBlock) (writeRef cont false)
-            pure (env, extraOff, stSyncMark stLoop cR IS.empty, aliased)
+            pure (env, extraOff, stSyncMarkLoc stLoop cR IM.empty, aliased)
           Nothing -> do
             let stepBody stIn =
-                  let stBIn = stSyncMark stIn cR IS.empty
-                      stBEnd = stStmtsExitState (leDimEnv env) inits stBIn body
-                   in if not (IS.disjoint (stDirtyW stBEnd) cR)
+                  let stBIn = stSyncMarkLoc stIn cR IM.empty
+                      stBEnd = stDowngradeSlices (stStmtsExitState STSyncCUDA (leDimEnv env) inits stBIn body)
+                   in if stHasHazardLoc stBEnd cR IM.empty
                         then stSyncEmpty
                         else stBEnd
                 fixW stIn =
                   let nxt = stSyncJoin stIn (stepBody stIn)
                    in if nxt == stIn then stIn else fixW nxt
                 stLoop = fixW st1
-                stBodyIn = stSyncMark stLoop cR IS.empty
-                stBodyEnd = stStmtsExitState (leDimEnv env) inits stBodyIn body
-                needTail = not (IS.disjoint (stDirtyW stBodyEnd) cR)
+                stBodyIn = stSyncMarkLoc stLoop cR IM.empty
+                stBodyEnd = stDowngradeSlices (stStmtsExitState STSyncCUDA (leDimEnv env) inits stBodyIn body)
+                needTail = stHasHazardLoc stBodyEnd cR IM.empty
             whileM true $ \cont -> do
               c <- fCond ()
               ifThenElseM_
@@ -3790,17 +3889,17 @@ evalSTStmtsCUDACoopWithPlan stPlan kind pBlk syncSt extraBuf extraOff env inits 
                     when needTail syncBlock
                 )
                 (writeRef cont false)
-            pure (env, extraOff, stSyncMark stLoop cR IS.empty, aliased)
+            pure (env, extraOff, stSyncMarkLoc stLoop cR IM.empty, aliased)
       STWhen cond body -> do
-        let cR = exprReadMTabs cond
-        st1 <- syncIfHazard syncSt cR IS.empty
-        let stAfterC = stSyncMark st1 cR IS.empty
-            stBodyEnd = stStmtsExitState (leDimEnv env) inits stAfterC body
+        let cR = stLocMapFromSet STLocArbitrary (exprReadMTabs cond)
+        st1 <- syncIfHazardLoc syncSt cR IM.empty
+        let stAfterC = stSyncMarkLoc st1 cR IM.empty
+            stBodyEnd = stStmtsExitState STSyncCUDA (leDimEnv env) inits stAfterC body
         c <- evalExprE env cond
         whenM_ c $ do
           _ <- evalSTStmtsCUDACoop kind pBlk stAfterC extraBuf extraOff env inits body
           pure ()
-        pure (env, extraOff, stSyncJoin stAfterC stBodyEnd, aliased)
+        pure (env, extraOff, stDowngradeSlices (stSyncJoin stAfterC stBodyEnd), aliased)
 
 -- | Cooperative multi-thread CTA lowering hooks for 'TensorST' on CUDA.
 -- Every thread executes scalar control flow in lockstep; 'STNewMTab',
@@ -3933,7 +4032,7 @@ cudaCoopSTReduce pBlk mon sh v bodyE rid curEnv =
                       whenM_ (tid `eq` 0) $ JM.pokeElemOff sWarps wOut 0
                     syncBlock
                     finAcc <- JM.peekElemOff sWarps 0
-                    syncBlock
+                    syncBlockSmem
                     finVal <- finalizeM dEnv finAcc
                     writeSTRefVal curEnv rid finVal
                   else do
@@ -3949,7 +4048,7 @@ cudaCoopSTReduce pBlk mon sh v bodyE rid curEnv =
                       whenM_ (lane `eq` 0) $ JM.pokeElemOff sWarps bOut 0
                     syncBlock
                     finAcc <- JM.peekElemOff sWarps 0
-                    syncBlock
+                    syncBlockSmem
                     finVal <- finalizeM dEnv finAcc
                     writeSTRefVal curEnv rid finVal
             else
@@ -3992,7 +4091,7 @@ cudaCoopSTReduce pBlk mon sh v bodyE rid curEnv =
                               readRef aRef >>= \finA -> JM.pokeElemOff smem finA 0
                             syncBlock
                         finAcc <- JM.peekElemOff smem 0
-                        syncBlock
+                        syncBlockSmem
                         finVal <- finalizeM dEnv finAcc
                         writeSTRefVal curEnv rid finVal
 
@@ -4010,9 +4109,10 @@ cudaCoopSTContractUpdate ::
   m ()
 cudaCoopSTContractUpdate blkSz pSR mode sA sB sC tri curEnv = do
   syncBlock
-  cudaCoopSTContractUpdateNoPreSync blkSz pSR mode sA sB sC tri curEnv
+  cudaCoopSTContractUpdateNoSync blkSz pSR mode sA sB sC tri curEnv
+  syncBlock
 
-cudaCoopSTContractUpdateNoPreSync ::
+cudaCoopSTContractUpdateNoSync ::
   forall sr a m e.
   (CmdCUDA m e, TensorSemiring sr a) =>
   Int ->
@@ -4024,7 +4124,7 @@ cudaCoopSTContractUpdateNoPreSync ::
   STTriMask ->
   LowerEnv m e ->
   m ()
-cudaCoopSTContractUpdateNoPreSync blkSz pSR mode sA sB sC tri curEnv =
+cudaCoopSTContractUpdateNoSync blkSz pSR mode sA sB sC tri curEnv =
   withJanusType @a @e $
     withJanusType @Int64 @e $ do
       rOffA <- evalExprE curEnv (smsRowOff sA)
@@ -4082,7 +4182,6 @@ cudaCoopSTContractUpdateNoPreSync blkSz pSR mode sA sB sC tri curEnv =
               STSubAssign -> do
                 old <- JM.peekElemOff cPtr cIdx
                 JM.pokeElemOff cPtr (scalarSubE old res) cIdx
-      syncBlock
 
 copyMTabCUDACoop ::
   forall a m e.
@@ -4649,13 +4748,13 @@ megaClusterMetrics cfg dEnv envSpec cl =
         ClusterRunST _ _ _ _ _ _ nElems _ (STProgram stms _) _ _ postBs extraB
           | nElems <= maxBlk && extraB <= 8192 ->
               let w = 24 + bindingsBodyWeight postBs
-                  isPar = stStmtsHasParallel stms
+                  isPar = stStmtsHasParallelForCUDA dEnv (coopSTBlockDim cfg) stms
                   needT = if isPar then min (coopSTBlockDim cfg) (max 1 (nextPow2 (max 1 nElems))) else max 1 nElems
                in if w <= 160 && needT <= maxBlk then Just (needT, w, isPar) else Nothing
         ClusterRunSTMulti _ _ call outs _ extraB
           | extraB <= 8192 && all (\(_, nEl, _) -> nEl <= maxBlk) outs ->
               let maxOut = foldl (\a (_, nEl, _) -> max a nEl) 1 outs
-                  isPar = stStmtsHasParallel (smcStmts call)
+                  isPar = stStmtsHasParallelForCUDA dEnv (coopSTBlockDim cfg) (smcStmts call)
                   needT = if isPar then min (coopSTBlockDim cfg) (max 1 (nextPow2 (max 1 maxOut))) else maxOut
                in if needT <= maxBlk then Just (needT, 32, isPar) else Nothing
         ClusterRunAccum _ dig _ _ nElems _ (AccumProgram stms)
@@ -4788,11 +4887,11 @@ execMegaStepCUDA kind dEnv megaBlk stepExtraOff cl env = do
               else IM.empty
           stPlan = analyzeSTMTabPlan stms directCand
           extraBuf = ptrAdd (leScratch env) (fromIntegral stepExtraOff)
-      if stStmtsHasParallel stms && megaBlk > 1
+      if stStmtsHasParallelForCUDA dEnv megaBlk stms && megaBlk > 1
         then case someNatVal (fromIntegral megaBlk) of
           SomeNat pBlk -> do
             (env', _, endSt, aliasedOuts) <- evalSTStmtsCUDACoopWithPlan stPlan kind pBlk stSyncEmpty extraBuf 0 env inits IS.empty stms
-            when (IS.member resId (stDirtyW endSt) || (not (null postBs) && not (IS.null (stDirtyW endSt)))) syncBlock
+            when (stHasDirtyW resId endSt || (not (null postBs) && not (IM.null (stDirtyW endSt)))) syncBlock
             withJanusType @stA @e $ do
               let srcPtr = lookupMTabPtr @stA env' resId
                   nE = fromIntegral nElems :: e Int64
@@ -4832,7 +4931,7 @@ execMegaStepCUDA kind dEnv megaBlk stepExtraOff cl env = do
           stms = smcStmts call
           stPlan = analyzeSTMTabPlan stms directCand
           extraBuf = ptrAdd (leScratch env) (fromIntegral stepExtraOff)
-      if stStmtsHasParallel stms && megaBlk > 1
+      if stStmtsHasParallelForCUDA dEnv megaBlk stms && megaBlk > 1
         then case someNatVal (fromIntegral megaBlk) of
           SomeNat pBlk -> do
             (env', _, endSt, aliasedOuts) <- evalSTStmtsCUDACoopWithPlan stPlan kind pBlk stSyncEmpty extraBuf 0 env inits IS.empty stms
@@ -5946,9 +6045,14 @@ launchClusterCUDA runner envSpec cfg mClSched dEnv extraBaseOff coopReduceOff cl
             writeBackOuts
           Nothing ->
             error ("launchClusterCUDA: KernelPrimSpec " <> Text.unpack (kpName spec) <> " has no CUDA lowering")
-  ClusterIterate {} ->
+  ClusterIterate _ _ _ _ st diag _ stepBody _ _ mPreCP mLoopCP _ ->
     let (blkSz, lcfgCoop, mBoundsCoop) = coopLaunchConfigFor runner cfg
-     in crmLaunchCooperative runner lcfgCoop mBoundsCoop $ \inArr scratchP outArr -> do
+        isB0 = clusterIterateIsBlock0CUDA cfg dEnv blkSz st diag stepBody mPreCP mLoopCP
+        launchIter =
+          if isB0
+            then crmLaunchSingleBlock runner (mkLaunch2D 1 1 blkSz 1) mBoundsCoop
+            else crmLaunchCooperative runner lcfgCoop mBoundsCoop
+     in launchIter $ \inArr scratchP outArr -> do
           env <- buildCUDAEnv envSpec inArr scratchP outArr
           let coopReduceBuf = ptrAdd scratchP (fromIntegral coopReduceOff)
           execClusterGridCUDA (crmKind runner) cfg dEnv blkSz coopReduceBuf extraBaseOff cl env
@@ -6409,7 +6513,7 @@ execAssocScanAccGridCUDA blkSz0 emptyM combineM nElems srcOff dstOff scratchOff 
    in if nElems <= 0
         then pure ()
         else
-          if blkSz < 4 || nElems <= 1
+          if blkSz < 4 || nElems <= 1 || (nElems <= 8 && not (monoidSupportsWarpShfl (Proxy @acc)))
             then
               withJanusType @acc @e $ do
                 (tid0, _) <- globalThreadId1D
@@ -6440,7 +6544,7 @@ execAssocScanAccGridCUDA blkSz0 emptyM combineM nElems srcOff dstOff scratchOff 
                               inRef <- emptyM >>= newRef
                               whenM_ (tid `lt` nE) $ JM.peekElemOff srcP tid >>= writeRef inRef
                               inVal <- readRef inRef
-                              accVal <- cudaWarpBlockScanAcc @acc emptyM combineM pCap tid inVal
+                              accVal <- cudaWarpBlockScanAccWithBlk @acc blkSz0 emptyM combineM pCap tid inVal
                               whenM_ (tid `lt` nE) $ JM.pokeElemOff dstP accVal tid
                 else
                   withJanusType @acc @e $
@@ -6474,12 +6578,12 @@ execAssocScanAccGridCUDA blkSz0 emptyM combineM nElems srcOff dstOff scratchOff 
                             inRef <- emptyM >>= newRef
                             whenM_ active $ JM.peekElemOff srcP gIdx >>= writeRef inRef
                             inVal <- readRef inRef
-                            accVal <- cudaWarpBlockScanAcc @acc emptyM combineM pCap tid inVal
+                            accVal <- cudaWarpBlockScanAccWithBlk @acc blkSz0 emptyM combineM pCap tid inVal
                             whenM_ active $ JM.pokeElemOff dstP accVal gIdx
                             whenM_ (tid `eq` lastTid) $ JM.pokeElemOff totP accVal chunk
                         syncGrid
                         -- Phase 2: recursive scan of chunk totals
-                        execAssocScanAccGridCUDA @acc blkSz emptyM combineM nChunks totOff prefOff subScratchOff env
+                        execAssocScanAccGridCUDA @acc blkSz0 emptyM combineM nChunks totOff prefOff subScratchOff env
                         syncGrid
                         -- Phase 3: grid-stride prefix propagation
                         gridStride1D nElems $ \gIdx -> do
@@ -6515,7 +6619,7 @@ execAssocScanGridCUDA dEnv blkSz0 mon nElems readSrc writeDst extraBaseOff env
             withJanusType @scanAcc @e $
               let !combFn = compileLoweredCombine dEnv mon combineM
                   blkSz = assocScanSafeBlockSize blkSz0 (sizeOf (undefined :: scanAcc))
-               in if blkSz < 4 || nElems <= 1
+               in if blkSz < 4 || nElems <= 1 || (nElems <= 8 && not (monoidSupportsWarpShfl (Proxy @scanAcc)))
                     then do
                       (tid0, _) <- globalThreadId1D
                       whenM_ (tid0 `eq` 0) $ do
@@ -6543,7 +6647,7 @@ execAssocScanGridCUDA dEnv blkSz0 mon nElems readSrc writeDst extraBaseOff env
                                     whenM_ (tid `lt` nE) $
                                       readSrc tid >>= injectM dEnv >>= writeRef inRef
                                     inVal <- readRef inRef
-                                    accVal <- cudaWarpBlockScanAcc @scanAcc (emptyM dEnv) combFn pCap tid inVal
+                                    accVal <- cudaWarpBlockScanAccWithBlk @scanAcc blkSz0 (emptyM dEnv) combFn pCap tid inVal
                                     whenM_ (tid `lt` nE) $ do
                                       fin <- finalizeM dEnv accVal
                                       writeDst tid fin
@@ -6579,12 +6683,12 @@ execAssocScanGridCUDA dEnv blkSz0 mon nElems readSrc writeDst extraBaseOff env
                                 whenM_ active $
                                   readSrc gIdx >>= injectM dEnv >>= writeRef inRef
                                 inVal <- readRef inRef
-                                accVal <- cudaWarpBlockScanAcc @scanAcc (emptyM dEnv) combFn pCap tid inVal
+                                accVal <- cudaWarpBlockScanAccWithBlk @scanAcc blkSz0 (emptyM dEnv) combFn pCap tid inVal
                                 whenM_ active $ JM.pokeElemOff bufOut accVal gIdx
                                 whenM_ (tid `eq` lastTid) $ JM.pokeElemOff totP accVal chunk
                             syncGrid
                             -- Phase 2: recursive scan of chunk totals
-                            execAssocScanAccGridCUDA @scanAcc blkSz (emptyM dEnv) combFn nChunks totOff prefOff subScratchOff env
+                            execAssocScanAccGridCUDA @scanAcc blkSz0 (emptyM dEnv) combFn nChunks totOff prefOff subScratchOff env
                             syncGrid
                             -- Phase 3: grid-stride prefix propagation + finalize + post-epilogue
                             gridStride1D nElems $ \gIdx -> do
@@ -6599,12 +6703,15 @@ execAssocScanGridCUDA dEnv blkSz0 mon nElems readSrc writeDst extraBaseOff env
                               fin <- finalizeM dEnv accV
                               writeDst gIdx fin
 
--- | Cooperative grid-wide execution of an arbitrary 'ContractionTree' (leaf
--- transposes/traces + binary contraction steps separated by 'syncGrid').
+-- | Cooperative grid-wide (or single-CTA @blockIdx.x == 0@ when all
+-- intermediates and outputs fit within @blkSz@) execution of an arbitrary
+-- 'ContractionTree' using minimum-barrier bottom-up wavefront scheduling and
+-- same-index elementwise chaining.
 {-# INLINABLE execContractTreeGridCUDA #-}
 execContractTreeGridCUDA ::
   forall sr i a m e.
   (CmdCUDA m e, TensorSemiring sr a) =>
+  Int -> -- blkSz
   Proxy sr ->
   Hypergraph ->
   ContractSpec i a ->
@@ -6614,103 +6721,118 @@ execContractTreeGridCUDA ::
   Int -> -- extraBaseOff
   LowerEnv m e ->
   m ()
-execContractTreeGridCUDA pSR hg spec rootTree prols writeRoot extraBaseOff env = do
-  _ <- go True False 0 rootTree
-  pure ()
-  where
-    opArr = IM.fromList (zip [0 ..] (csOperands spec))
-    verts = hgVerts hg
-    scratchPlan = planContractScratch hg rootTree
-    slotRef stId = BufScratchOff (extraBaseOff + IM.findWithDefault 0 stId (cspOffsets scratchPlan))
+execContractTreeGridCUDA blkSz pSR hg spec rootTree prols writeRoot extraBaseOff env =
+  let opArr = IM.fromList (zip [0 ..] (csOperands spec))
+      verts = hgVerts hg
+      maxEl = contractTreeMaxElems hg spec rootTree
+      isB0 = maxEl <= blkSz
+      (scratchPlan, waves) = planContractWavefront True hg rootTree
+      slotRef stId = BufScratchOff (extraBaseOff + IM.findWithDefault 0 stId (cspOffsets scratchPlan))
 
-    readLeaf :: Int -> e Int64 -> m (e a)
-    readLeaf eid idx =
-      case IM.lookup eid prols of
-        Just (SomeLeafPrologue _ lv expr) ->
-          evalExprE (env {leIxVars = IM.insert lv idx (leIxVars env)}) expr
-        Nothing ->
+      readLeaf :: Int -> e Int64 -> m (e a)
+      readLeaf eid idx =
+        case IM.lookup eid prols of
+          Just (SomeLeafPrologue _ lv expr) ->
+            evalExprE (env {leIxVars = IM.insert lv idx (leIxVars env)}) expr
+          Nothing ->
+            case IM.lookup eid opArr of
+              Just (ContractOperand opN _) -> readNodeElemE env opN idx
+              Nothing -> error ("execContractTreeGridCUDA: missing operand " <> show eid)
+
+      readSrc :: ContractStepSrc -> e Int64 -> m (e a)
+      readSrc = \case
+        CStepOperand eid ->
+          if IM.member eid prols
+            then readLeaf eid
+            else case IM.lookup eid opArr of
+              Just (ContractOperand opNode _) -> readBufRefElemE @a env (bufRefOfNode (leAliases env) opNode)
+              Nothing -> error ("execContractTreeGridCUDA: missing operand " <> show eid)
+        CStepBuf stId _ -> readBufRefElemE @a env (slotRef stId)
+
+      run1D :: Int -> (e Int64 -> m ()) -> m ()
+      run1D nOut body
+        | isB0 = do
+            ti <- ask
+            let tx = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+            if nOut == 1
+              then whenM_ (tx `eq` 0) (body (0 :: e Int64))
+              else whenM_ (tx `lt` fromIntegral nOut) (body tx)
+        | otherwise = gridStride1D nOut body
+
+      runStep :: ContractWaveStep -> m ()
+      runStep = \case
+        CWaveLeaf stId _ isRoot eid survLs ->
           case IM.lookup eid opArr of
-            Just (ContractOperand opN _) -> readNodeElemE env opN idx
             Nothing -> error ("execContractTreeGridCUDA: missing operand " <> show eid)
-
-    go :: Bool -> Bool -> Int -> ContractionTree -> m (Either Int CUDABufRef, Int, Bool)
-    go isRoot deferSync st0 (CLeaf eid survLs) =
-      case IM.lookup eid opArr of
-        Nothing -> error ("execContractTreeGridCUDA: missing operand " <> show eid)
-        Just (ContractOperand opNode rawLs) ->
-          if not isRoot && rawLs == survLs
-            then
-              if IM.member eid prols
-                then pure (Left eid, st0 + 1, False)
-                else pure (Right (bufRefOfNode (leAliases env) opNode), st0 + 1, False)
-            else withJanusType @a @e $ do
-              let dstRef = slotRef st0
-                  dstP = resolveBufRef @a env dstRef
-                  nOut = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 survLs
-                  rawStrides = axisStrides verts rawLs
-                  outStrides = axisStrides verts survLs
-                  contracted = nub [v | v <- rawLs, v `notElem` survLs]
-                  cStrides = axisStrides verts contracted
-                  totalC = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 contracted
-              gridStride1D nOut $ \outIdx -> do
-                let baseSrc =
-                      foldr
-                        ( \v acc ->
-                            let d = IM.findWithDefault 1 v verts
-                                oS = fromIntegral (IM.findWithDefault 1 v outStrides) :: e Int64
-                                rS = fromIntegral (IM.findWithDefault 0 v rawStrides) :: e Int64
-                             in acc + ((outIdx `quotient` oS) `remainder` fromIntegral d) * rS
-                        )
-                        (0 :: e Int64)
-                        survLs
-                val <-
-                  if null contracted
-                    then readLeaf eid baseSrc
-                    else do
-                      accRef <- newRef (semiringZero pSR (Proxy @a))
-                      rangeM 0 (fromIntegral totalC) $ \cIdx -> do
-                        let cOff =
-                              foldr
-                                ( \v acc ->
-                                    let d = IM.findWithDefault 1 v verts
-                                        cS = fromIntegral (IM.findWithDefault 1 v cStrides) :: e Int64
-                                        rS = fromIntegral (IM.findWithDefault 0 v rawStrides) :: e Int64
-                                     in acc + ((cIdx `quotient` cS) `remainder` fromIntegral d) * rS
-                                )
-                                (0 :: e Int64)
-                                contracted
-                        v <- readLeaf eid (baseSrc + cOff)
-                        cur <- readRef accRef
-                        writeRef accRef (semiringAdd pSR cur v)
-                      readRef accRef
+            Just (ContractOperand _ rawLs) ->
+              withJanusType @a @e $ do
+                let dstRef = slotRef stId
+                    dstP = resolveBufRef @a env dstRef
+                    nOut = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 survLs
+                    rawStrides = axisStrides verts rawLs
+                    outStrides = axisStrides verts survLs
+                    contracted = nub [v | v <- rawLs, v `notElem` survLs]
+                    cStrides = axisStrides verts contracted
+                    totalC = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 contracted
+                run1D nOut $ \outIdx -> do
+                  let baseSrc =
+                        foldr
+                          ( \v acc ->
+                              let d = IM.findWithDefault 1 v verts
+                                  oS = fromIntegral (IM.findWithDefault 1 v outStrides) :: e Int64
+                                  rS = fromIntegral (IM.findWithDefault 0 v rawStrides) :: e Int64
+                               in acc + ((outIdx `quotient` oS) `remainder` fromIntegral d) * rS
+                          )
+                          (0 :: e Int64)
+                          survLs
+                  val <-
+                    if null contracted
+                      then readLeaf eid baseSrc
+                      else do
+                        accRef <- newRef (semiringZero pSR (Proxy @a))
+                        rangeM 0 (fromIntegral totalC) $ \cIdx -> do
+                          let cOff =
+                                foldr
+                                  ( \v acc ->
+                                      let d = IM.findWithDefault 1 v verts
+                                          cS = fromIntegral (IM.findWithDefault 1 v cStrides) :: e Int64
+                                          rS = fromIntegral (IM.findWithDefault 0 v rawStrides) :: e Int64
+                                       in acc + ((cIdx `quotient` cS) `remainder` fromIntegral d) * rS
+                                  )
+                                  (0 :: e Int64)
+                                  contracted
+                          v <- readLeaf eid (baseSrc + cOff)
+                          cur <- readRef accRef
+                          writeRef accRef (semiringAdd pSR cur v)
+                        readRef accRef
+                  if isRoot
+                    then writeRoot outIdx val
+                    else JM.pokeElemOff dstP val outIdx
+        CWaveBinary stId _ isRoot meta lSrc rSrc -> do
+          let nOut = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 (bsOutLabels meta)
+              dstRef = slotRef stId
+              rdL = readSrc lSrc
+              rdR = readSrc rSrc
+              wrO =
                 if isRoot
-                  then writeRoot outIdx val
-                  else JM.pokeElemOff dstP val outIdx
-              unless (isRoot || deferSync) syncGrid
-              pure (Right dstRef, st0 + 1, not isRoot && deferSync)
-    go isRoot _ st0 (CBinary meta lTree rTree) = do
-      let bothLeaves = case (lTree, rTree) of
-            (CLeaf {}, CLeaf {}) -> True
-            _ -> False
-      (lhsSrc, st1, lDirty) <- go False bothLeaves st0 lTree
-      (rhsSrc, st2, rDirty) <- go False bothLeaves st1 rTree
-      when (bothLeaves && (lDirty || rDirty)) syncGrid
-      let nOut = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 (bsOutLabels meta)
-          dstRef = slotRef st2
-          rdL = case lhsSrc of
-            Left eid -> readLeaf eid
-            Right ref -> readBufRefElemE @a env ref
-          rdR = case rhsSrc of
-            Left eid -> readLeaf eid
-            Right ref -> readBufRefElemE @a env ref
-          wrO =
-            if isRoot
-              then writeRoot
-              else \oIdx val -> withJanusType @a @e (JM.pokeElemOff (resolveBufRef @a env dstRef) val oIdx)
-      gridStride1D nOut $ \idx ->
-        lowerBinaryContractWithFns pSR verts meta rdL rdR wrO idx (idx + 1)
-      unless isRoot syncGrid
-      pure (Right dstRef, st2 + 1, False)
+                  then writeRoot
+                  else \oIdx val -> withJanusType @a @e (JM.pokeElemOff (resolveBufRef @a env dstRef) val oIdx)
+          run1D nOut $ \idx ->
+            lowerBinaryContractWithFns pSR verts meta rdL rdR wrO idx (idx + 1)
+
+      goWaves :: [([ContractWaveStep])] -> m ()
+      goWaves [] = pure ()
+      goWaves [w] = mapM_ runStep w
+      goWaves (w : ws) = do
+        mapM_ runStep w
+        if isB0 then syncBlock else syncGrid
+        goWaves ws
+   in if isB0
+        then do
+          ti <- ask
+          let bid = toIntegral (_cudaThreadInfoBlockIdxX ti) :: e Int64
+          whenM_ (bid `eq` 0) (goWaves waves)
+        else goWaves waves
 
 -- | Cooperative grid-wide execution of 'AccumStmt' list after zero-fill + syncGrid.
 {-# INLINABLE execAccumStmtsGridCUDA #-}
@@ -6745,121 +6867,14 @@ execAccumStmtsGridCUDA dEnv mon outRef env = go
       unless (null rest) syncGrid
       go rest
 
--- | Check whether @iterStepInputName@ inside an 'NIterate' @stepBody@ is ONLY
--- ever accessed as a scalar @EIndex _ (NInput d "__iter_step" SIxUnit) _@ of
--- type 'Int64' (or not accessed at all). When @Just digs@ is returned, the
--- iteration index @t@ can be passed directly in registers via 'leScalarNodes'
--- with ZERO global @tBox@ write and ZERO @syncGrid@ per iteration!
-iterStepScalarDigests :: RawNode i a -> Maybe (Set.Set Digest)
-iterStepScalarDigests root =
-  let (_, scDigs, addrTaken) = execState (goNode root) (Set.empty, Set.empty, False)
-   in if addrTaken then Nothing else Just scDigs
-  where
-    markAddrTaken :: State (Set.Set Digest, Set.Set Digest, Bool) ()
-    markAddrTaken = modify' (\(v, s, _) -> (v, s, True))
-
-    goNode :: forall j b. RawNode j b -> State (Set.Set Digest, Set.Set Digest, Bool) ()
-    goNode n = do
-      let d = rawNodeDigest n
-      seen <- gets (\(vis, _, _) -> Set.member d vis)
-      unless seen $ do
-        modify' (\(vis, sc, at) -> (Set.insert d vis, sc, at))
-        case n of
-          NInput _ nm _ -> when (nm == iterStepInputName) markAddrTaken
-          NFor _ _ _ body -> goExpr body
-          NReindex _ _ inner -> goNode inner
-          NScatter _ _ _ _ _ ix valE -> goIx ix >> goExpr valE
-          NRunAccum _ _ _ (AccumProgram stms) -> mapM_ goAcc stms
-          NRunST _ _ (STProgram stms _) -> mapM_ goST stms
-          NRunSTOut _ call _ -> mapM_ goST (smcStmts call)
-          NScan _ _ initE xs _ _ stepE -> goExpr initE >> goNode xs >> goExpr stepE
-          NAssocScan _ _ _ xs -> goNode xs
-          NContract _ _ spec -> mapM_ (\(ContractOperand opN _) -> goNode opN) (csOperands spec)
-          NKernelPrim _ call _ -> goHNodes (kcArgs call)
-          NIterate _ _ ctxs _ _ initN _ -> goHNodes ctxs >> goNode initN
-          NAnnotate _ _ inner -> goNode inner
-
-    goHNodes :: HNodeArgs specs -> State (Set.Set Digest, Set.Set Digest, Bool) ()
-    goHNodes HNNil = pure ()
-    goHNodes (HNCons n rest) = goNode n >> goHNodes rest
-
-    goHExprs :: HExprArgs ts -> State (Set.Set Digest, Set.Set Digest, Bool) ()
-    goHExprs HANil = pure ()
-    goHExprs (HACons e rest) = goExpr e >> goHExprs rest
-
-    goIx :: IxExpr k -> State (Set.Set Digest, Set.Set Digest, Bool) ()
-    goIx = \case
-      RIxPair a b -> goIx a >> goIx b
-      RIxFst p -> goIx p
-      RIxSnd p -> goIx p
-      RIxInL _ a -> goIx a
-      RIxInR _ b -> goIx b
-      RIxTag _ a -> goIx a
-      RIxUntag a -> goIx a
-      RIxApplyIso _ a -> goIx a
-      RIxApplyPrism _ a -> goIx a
-      RIxFromOrd _ e -> goExpr e
-      _ -> pure ()
-
-    goExpr :: forall b. RawExpr b -> State (Set.Set Digest, Set.Set Digest, Bool) ()
-    goExpr = \case
-      EOrd _ ix -> goIx ix
-      EUnOp _ _ x -> goExpr x
-      EBinOp _ _ x y -> goExpr x >> goExpr y
-      ECmp _ _ x y -> goExpr x >> goExpr y
-      ESelect _ c t f -> goExpr c >> goExpr t >> goExpr f
-      EIf _ c t f -> goExpr c >> goExpr t >> goExpr f
-      ELet _ _ rhs body -> goExpr rhs >> goExpr body
-      ECast _ x -> goExpr x
-      ERealPart _ x -> goExpr x
-      EImagPart _ x -> goExpr x
-      EMkComplex _ r i -> goExpr r >> goExpr i
-      EIndex _ n ix ->
-        case n of
-          NInput d nm SIxUnit
-            | nm == iterStepInputName -> do
-                case eqT @b @Int64 of
-                  Just Refl -> modify' (\(vis, sc, at) -> (vis, Set.insert d sc, at))
-                  Nothing -> markAddrTaken
-                goIx ix
-          _ -> goNode n >> goIx ix
-      EReduce _ _ _ _ body -> goExpr body
-      EScalarPrim _ _ args -> goHExprs args
-      EAnnotate _ _ e -> goExpr e
-      EReadMTab _ _ _ ix -> goIx ix
-      ERunSTScalar _ (STProgram stms res) -> mapM_ goST stms >> goExpr res
-      EGuardedAffine _ _ ix _ body -> goIx ix >> goExpr body
-      _ -> pure ()
-
-    goAcc :: AccumStmt k b -> State (Set.Set Digest, Set.Set Digest, Bool) ()
-    goAcc = \case
-      AccumWrite ix e -> goIx ix >> goExpr e
-      AccumParFor _ _ body -> mapM_ goAcc body
-      AccumWhen c body -> goExpr c >> mapM_ goAcc body
-
-    goSlice :: STMTabSlice b -> State (Set.Set Digest, Set.Set Digest, Bool) ()
-    goSlice s =
-      mapM_ goExpr [smsRowOff s, smsColOff s, smsRows s, smsCols s, smsRowStride s]
-
-    goST :: STStmt -> State (Set.Set Digest, Set.Set Digest, Bool) ()
-    goST = \case
-      STNewRef _ e -> goExpr e
-      STWriteRef _ e -> goExpr e
-      STNewMTab _ _ n -> goNode n
-      STWriteMTab _ _ ix e -> goIx ix >> goExpr e
-      STFor _ _ body -> mapM_ goST body
-      STWhile c body -> goExpr c >> mapM_ goST body
-      STWhen c body -> goExpr c >> mapM_ goST body
-      STParFor _ _ body -> mapM_ goST body
-      STReduce _ _ _ body _ -> goExpr body
-      STContractUpdate _ _ sA sB sC _ -> goSlice sA >> goSlice sB >> goSlice sC
-
--- | Cooperative grid-wide execution of an 'NIterate' / 'ClusterIterate' loop
--- entirely on the GPU using ping-pong buffers in @extraBuf@ and @syncGrid@.
+-- | Cooperative grid-wide (or single-CTA @blockIdx.x == 0@ when @isB0@)
+-- execution of an 'NIterate' / 'ClusterIterate' loop entirely on the GPU using
+-- ping-pong buffers in @extraBuf@.
 {-# INLINABLE execIterateGridCUDA #-}
 execIterateGridCUDA ::
   forall steps ctxSpecs st diag a m e.
   (CmdCUDA m e, TensorScalar a) =>
+  Bool -> -- isB0 (all pre/loop stages + state/diag fit inside CTA 0 -> syncBlock only!)
   SIx steps ->
   HNodeArgs ctxSpecs ->
   SIx st ->
@@ -6872,90 +6887,110 @@ execIterateGridCUDA ::
   Maybe (e (Ptr Word8) -> Map.Map Text.Text (e (Ptr Word8)) -> Map.Map Digest (SomeExp e) -> e (Ptr Word8) -> m ()) ->
   (e (Ptr Word8) -> Map.Map Text.Text (e (Ptr Word8)) -> Map.Map Digest (SomeExp e) -> e (Ptr Word8) -> m ()) ->
   m ()
-execIterateGridCUDA steps ctxs st diag initN stepBody outPtr extraBuf env mRunPre runLoop =
-  withJanusType @a @e $
-    withJanusType @Int64 @e $
-      withJanusType @(Ptr Word8) @e $ do
-        let dEnv = leDimEnv env
-            nSteps = sixEvalSize dEnv steps
-            stSize = sixEvalSize dEnv st
-            diagSize = sixEvalSize dEnv diag
-            elemB = sizeOf (undefined :: a)
-            align64 x = if x <= 0 then 0 else ((x + 63) `div` 64) * 64
-            bufBytes = align64 (max 1 (stSize + diagSize) * elemB)
-            initPtr = lookupNodePtr initN env
-        if nSteps <= 0
-          then
-            gridStride1D stSize $ \i ->
-              JM.peekElemOff initPtr i >>= \v -> JM.pokeElemOff outPtr v i
-          else do
-            let bufARaw = extraBuf
-                bufBRaw = ptrAdd extraBuf (fromIntegral bufBytes)
-                tBoxRaw = ptrAdd extraBuf (fromIntegral (2 * bufBytes))
-                subScratch = ptrAdd extraBuf (fromIntegral (2 * bufBytes + 64))
-                bufA = fromVoidPtr (toVoidPtr bufARaw) :: e (Ptr a)
-                tBox = fromVoidPtr (toVoidPtr tBoxRaw) :: e (Ptr Int64)
-                mStepScalarDigs = iterStepScalarDigests stepBody
-                bindCtxs :: Int -> HNodeArgs cs -> Map.Map Text.Text (e (Ptr Word8)) -> Map.Map Text.Text (e (Ptr Word8))
-                bindCtxs _ HNNil mp = mp
-                bindCtxs !k (HNCons (cn :: RawNode csh cb) rest) mp =
-                  let p = lookupNodePtr cn env
-                      rawP = withJanusType @cb @e (fromVoidPtr (toVoidPtr p) :: e (Ptr Word8))
-                   in bindCtxs (k + 1) rest (Map.insert (iterCtxInputName k) rawP mp)
-                baseInputs = bindCtxs 0 ctxs (Map.insert iterStepInputName tBoxRaw (leInputs env))
-                copyStepBodyIfInput inMap dstRaw =
-                  case stepBody of
-                    NInput _ nm _ ->
-                      let srcRaw =
-                            Map.findWithDefault
-                              (error ("execIterateGridCUDA: missing input " <> Text.unpack nm))
-                              nm
-                              inMap
-                          srcP = fromVoidPtr (toVoidPtr srcRaw) :: e (Ptr a)
-                          dstP = fromVoidPtr (toVoidPtr dstRaw) :: e (Ptr a)
-                       in gridStride1D (stSize + diagSize) $ \i ->
-                            JM.peekElemOff srcP i >>= \v -> JM.pokeElemOff dstP v i
-                    _ -> pure ()
-            -- Fuse state copy (initN -> bufA) and state/step-invariant mRunPre
-            -- before a SINGLE grid barrier (mRunPre never reads bufA or tBox!).
-            gridStride1D stSize $ \i ->
-              JM.peekElemOff initPtr i >>= \v -> JM.pokeElemOff bufA v i
-            case mRunPre of
-              Just runPre ->
-                runPre subScratch (Map.insert iterStateInputName bufARaw baseInputs) Map.empty bufBRaw
-              Nothing -> pure ()
-            syncGrid
-            curRef <- newRef bufARaw
-            nxtRef <- newRef bufBRaw
-            let stE = fromIntegral stSize :: e Int64
-                diagE = fromIntegral diagSize :: e Int64
-            rangeM 0 (fromIntegral nSteps) $ \t -> do
-              stepScalars <- case mStepScalarDigs of
-                Just digs ->
-                  pure (Map.fromSet (\_ -> SomeExp t) digs)
-                Nothing -> do
-                  (tid0, _) <- globalThreadId1D
-                  whenM_ (tid0 `eq` 0) $ JM.pokeElemOff tBox t (0 :: e Int64)
-                  syncGrid
-                  pure Map.empty
-              curRaw <- readRef curRef
-              nxtRaw <- readRef nxtRef
-              let stepInputs = Map.insert iterStateInputName curRaw baseInputs
-              runLoop subScratch stepInputs stepScalars nxtRaw
-              copyStepBodyIfInput stepInputs nxtRaw
-              syncGrid
-              when (diagSize > 0) $ do
-                let nxtPtr = fromVoidPtr (toVoidPtr nxtRaw) :: e (Ptr a)
-                    rowOff = stE + t * diagE
-                gridStride1D diagSize $ \k -> do
-                  v <- JM.peekElemOff nxtPtr (stE + k)
-                  JM.pokeElemOff outPtr v (rowOff + k)
-              writeRef curRef nxtRaw
-              writeRef nxtRef curRaw
-            finRaw <- readRef curRef
-            let finPtr = fromVoidPtr (toVoidPtr finRaw) :: e (Ptr a)
-            gridStride1D stSize $ \i ->
-              JM.peekElemOff finPtr i >>= \v -> JM.pokeElemOff outPtr v i
+execIterateGridCUDA isB0 steps ctxs st diag initN stepBody outPtr extraBuf env mRunPre runLoop =
+  let runBody =
+        withJanusType @a @e $
+          withJanusType @Int64 @e $
+            withJanusType @(Ptr Word8) @e $ do
+              let dEnv = leDimEnv env
+                  nSteps = sixEvalSize dEnv steps
+                  stSize = sixEvalSize dEnv st
+                  diagSize = sixEvalSize dEnv diag
+                  elemB = sizeOf (undefined :: a)
+                  align64 x = if x <= 0 then 0 else ((x + 63) `div` 64) * 64
+                  bufBytes = align64 (max 1 (stSize + diagSize) * elemB)
+                  initPtr = lookupNodePtr initN env
+                  syncIter = if isB0 then syncBlock else syncGrid
+                  stride1D n body
+                    | isB0 = do
+                        ti <- ask
+                        let tx = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+                        whenM_ (tx `lt` fromIntegral n) (body tx)
+                    | otherwise = gridStride1D n body
+              if nSteps <= 0
+                then
+                  stride1D stSize $ \i ->
+                    JM.peekElemOff initPtr i >>= \v -> JM.pokeElemOff outPtr v i
+                else do
+                  let bufARaw = extraBuf
+                      bufBRaw = ptrAdd extraBuf (fromIntegral bufBytes)
+                      tBoxRaw = ptrAdd extraBuf (fromIntegral (2 * bufBytes))
+                      subScratch = ptrAdd extraBuf (fromIntegral (2 * bufBytes + 64))
+                      bufA = fromVoidPtr (toVoidPtr bufARaw) :: e (Ptr a)
+                      tBox = fromVoidPtr (toVoidPtr tBoxRaw) :: e (Ptr Int64)
+                      mStepScalarDigs = iterStepScalarDigestsByName iterStepInputName stepBody
+                      bindCtxs :: Int -> HNodeArgs cs -> Map.Map Text.Text (e (Ptr Word8)) -> Map.Map Text.Text (e (Ptr Word8))
+                      bindCtxs _ HNNil mp = mp
+                      bindCtxs !k (HNCons (cn :: RawNode csh cb) rest) mp =
+                        let p = lookupNodePtr cn env
+                            rawP = withJanusType @cb @e (fromVoidPtr (toVoidPtr p) :: e (Ptr Word8))
+                         in bindCtxs (k + 1) rest (Map.insert (iterCtxInputName k) rawP mp)
+                      baseInputs = bindCtxs 0 ctxs (Map.insert iterStepInputName tBoxRaw (leInputs env))
+                      copyStepBodyIfInput inMap dstRaw =
+                        case stepBody of
+                          NInput _ nm _ ->
+                            let srcRaw =
+                                  Map.findWithDefault
+                                    (error ("execIterateGridCUDA: missing input " <> Text.unpack nm))
+                                    nm
+                                    inMap
+                                srcP = fromVoidPtr (toVoidPtr srcRaw) :: e (Ptr a)
+                                dstP = fromVoidPtr (toVoidPtr dstRaw) :: e (Ptr a)
+                             in stride1D (stSize + diagSize) $ \i ->
+                                  JM.peekElemOff srcP i >>= \v -> JM.pokeElemOff dstP v i
+                          _ -> pure ()
+                  -- Fuse state copy (initN -> bufA) and state/step-invariant mRunPre
+                  -- before a SINGLE barrier (mRunPre never reads bufA or tBox!).
+                  stride1D stSize $ \i ->
+                    JM.peekElemOff initPtr i >>= \v -> JM.pokeElemOff bufA v i
+                  case mRunPre of
+                    Just runPre ->
+                      runPre subScratch (Map.insert iterStateInputName bufARaw baseInputs) Map.empty bufBRaw
+                    Nothing -> pure ()
+                  syncIter
+                  curRef <- newRef bufARaw
+                  nxtRef <- newRef bufBRaw
+                  let stE = fromIntegral stSize :: e Int64
+                      diagE = fromIntegral diagSize :: e Int64
+                  rangeM 0 (fromIntegral nSteps) $ \t -> do
+                    stepScalars <- case mStepScalarDigs of
+                      Just digs ->
+                        pure (Map.fromSet (\_ -> SomeExp t) digs)
+                      Nothing -> do
+                        if isB0
+                          then do
+                            ti <- ask
+                            let tx = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+                            whenM_ (tx `eq` 0) $ JM.pokeElemOff tBox t (0 :: e Int64)
+                          else do
+                            (tid0, _) <- globalThreadId1D
+                            whenM_ (tid0 `eq` 0) $ JM.pokeElemOff tBox t (0 :: e Int64)
+                        syncIter
+                        pure Map.empty
+                    curRaw <- readRef curRef
+                    nxtRaw <- readRef nxtRef
+                    let stepInputs = Map.insert iterStateInputName curRaw baseInputs
+                    runLoop subScratch stepInputs stepScalars nxtRaw
+                    copyStepBodyIfInput stepInputs nxtRaw
+                    syncIter
+                    when (diagSize > 0) $ do
+                      let nxtPtr = fromVoidPtr (toVoidPtr nxtRaw) :: e (Ptr a)
+                          rowOff = stE + t * diagE
+                      stride1D diagSize $ \k -> do
+                        v <- JM.peekElemOff nxtPtr (stE + k)
+                        JM.pokeElemOff outPtr v (rowOff + k)
+                    writeRef curRef nxtRaw
+                    writeRef nxtRef curRaw
+                  finRaw <- readRef curRef
+                  let finPtr = fromVoidPtr (toVoidPtr finRaw) :: e (Ptr a)
+                  stride1D stSize $ \i ->
+                    JM.peekElemOff finPtr i >>= \v -> JM.pokeElemOff outPtr v i
+   in if isB0
+        then do
+          ti <- ask
+          let bid = toIntegral (_cudaThreadInfoBlockIdxX ti) :: e Int64
+          whenM_ (bid `eq` 0) runBody
+        else runBody
 
 -- | Execute a single Classic 'SomeStage' inline inside a cooperative grid kernel.
 {-# INLINABLE execStageGridCUDA #-}
@@ -7004,7 +7039,7 @@ execStageGridCUDA kind _ dEnv blkSz _ extraBaseOff (SomeSTMultiStage callD call 
       let bid = toIntegral (_cudaThreadInfoBlockIdxX ti) :: e Int64
           tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
       whenM_ (bid `eq` 0) $
-        if stStmtsHasParallel stms && blkSz > 1
+        if stStmtsHasParallelForCUDA dEnv blkSz stms && blkSz > 1
           then case someNatVal (fromIntegral blkSz) of
             SomeNat pBlk -> do
               (env', _, endSt, aliasedOuts) <- evalSTStmtsCUDACoopWithPlan stPlan kind pBlk stSyncEmpty extraBuf 0 env IM.empty IS.empty stms
@@ -7137,12 +7172,12 @@ execStageGridCUDA kind cfg dEnv blkSz coopReduceBuf extraBaseOff (SomeStage dig 
           let bid = toIntegral (_cudaThreadInfoBlockIdxX ti) :: e Int64
               tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
           whenM_ (bid `eq` 0) $
-            if stStmtsHasParallel stms && blkSz > 1
+            if stStmtsHasParallelForCUDA dEnv blkSz stms && blkSz > 1
               then case someNatVal (fromIntegral blkSz) of
                 SomeNat pBlk -> do
                   (env', _, endSt, aliasedOuts) <- evalSTStmtsCUDACoopWithPlan stPlan kind pBlk stSyncEmpty extraBuf 0 env IM.empty IS.empty stms
                   unless (IS.member resId aliasedOuts) $ do
-                    when (IS.member resId (stDirtyW endSt)) syncBlock
+                    when (stHasDirtyW resId endSt) syncBlock
                     copyMTabCUDACoop blkSz resId (lookupNodePtr node env') env' nElems
               else whenM_ (tid `eq` 0) $ do
                 (env', _, aliasedOuts) <- evalSTStmtsWithPlan stPlan defaultSerialSTHooks extraBuf 0 env IM.empty stms
@@ -7173,7 +7208,7 @@ execStageGridCUDA kind cfg dEnv blkSz coopReduceBuf extraBaseOff (SomeStage dig 
             Just t -> t
             Nothing -> error "execStageGridCUDA: missing ContractionTree"
           outP = lookupNodePtr node env
-       in execContractTreeGridCUDA pSR hg spec tree IM.empty (\i v -> JM.pokeElemOff outP v i) extraBaseOff env
+       in execContractTreeGridCUDA blkSz pSR hg spec tree IM.empty (\i v -> JM.pokeElemOff outP v i) extraBaseOff env
     NKernelPrim _ call _ ->
       let spec = kcSpec call
        in case kpLowerCUDA spec of
@@ -7193,6 +7228,11 @@ execStageGridCUDA kind cfg dEnv blkSz coopReduceBuf extraBaseOff (SomeStage dig 
               | any isActiveStage (spStages preP) -> (Just preP, lpP)
               | otherwise -> (Nothing, lpP)
             Nothing -> (Nothing, stepPlan0)
+          isB0 =
+            sixEvalSize dEnv st <= blkSz
+              && sixEvalSize dEnv diag <= blkSz
+              && maybe True (planIsAllBlock0CUDA cfg dEnv blkSz) mPrePlan
+              && planIsAllBlock0CUDA cfg dEnv blkSz loopPlan
           runSubPlan sp subScratch inMap scNodes rootOut =
             let subEnv =
                   LowerEnv
@@ -7200,7 +7240,7 @@ execStageGridCUDA kind cfg dEnv blkSz coopReduceBuf extraBaseOff (SomeStage dig 
                       leInputs = inMap,
                       leScratch = subScratch,
                       leSlots = spSlots sp,
-                      leAliases = Map.empty,
+                      leAliases = spAliases sp,
                       leRootDigest = spRootDigest sp,
                       leRootOut = rootOut,
                       leExtraOuts = Map.empty,
@@ -7212,9 +7252,12 @@ execStageGridCUDA kind cfg dEnv blkSz coopReduceBuf extraBaseOff (SomeStage dig 
                       leSTRefs = IM.empty,
                       leSTMTabs = IM.empty
                     }
-             in execPlanGridCUDA kind cfg dEnv blkSz coopReduceBuf sp subEnv
+             in if isB0
+                  then execPlanGridCUDAInBlock0 kind cfg dEnv blkSz coopReduceBuf sp subEnv
+                  else execPlanGridCUDA kind cfg dEnv blkSz coopReduceBuf sp subEnv
           extraBuf = ptrAdd (leScratch env) (fromIntegral extraBaseOff)
        in execIterateGridCUDA
+            isB0
             steps
             ctxs
             st
@@ -7248,8 +7291,47 @@ isMultiBlockSTPar dEnv blkSz stPlan inits stms =
     Just (_, parN, _, _) -> parN >= blkSz
     Nothing -> False
 
+stageIsBlock0CUDA :: CUDACompileConfig -> DimEnv -> Int -> SomeStage -> Bool
+stageIsBlock0CUDA cfg dEnv blkSz = \case
+  SomeKernelStage {} -> False
+  SomeSTMultiStage callD call _ _ ->
+    let stms = smcStmts call
+        stPlan = analyzeSTMTabPlan stms (stMultiDirectOutMap callD (smcOuts call))
+     in not (isMultiBlockSTPar dEnv blkSz stPlan IM.empty stms)
+  SomeStage dig node nElems _ mTree _ -> case node of
+    NInput {} -> True
+    NAnnotate {} -> nElems <= blkSz
+    NFor _ _ v body ->
+      let (hReds, _) = hoistExprInvariantReduces dEnv (if nElems == 1 then -1 else v) nElems body
+          hasGridHoist = any (isGridHoistedReduce dEnv blkSz) hReds
+       in not hasGridHoist && nElems <= blkSz
+    NReindex {} -> nElems <= blkSz
+    NScan {} -> True
+    NAssocScan _ mon _ _ -> nElems <= assocScanSafeBlockSize blkSz (monoidSpecAccBytes mon)
+    NRunST _ _ (STProgram stms resId) ->
+      let stPlan = analyzeSTMTabPlan stms (IM.singleton resId dig)
+       in not (isMultiBlockSTPar dEnv blkSz stPlan IM.empty stms)
+    NRunSTOut _ call _ ->
+      let callD = smcDigest call
+          stms = smcStmts call
+          stPlan = analyzeSTMTabPlan stms (stMultiDirectOutMap callD (smcOuts call))
+       in not (isMultiBlockSTPar dEnv blkSz stPlan IM.empty stms)
+    NContract _ _ spec ->
+      let hg = fromContractSpec dEnv spec
+       in maybe nElems (contractTreeMaxElems hg spec) mTree <= blkSz
+    NIterate _ _ _ st diag _ stepBody ->
+      sixEvalSize dEnv st <= blkSz
+        && sixEvalSize dEnv diag <= blkSz
+        && planIsAllBlock0CUDA cfg dEnv blkSz (scheduleNode (cudaPlanConfig cfg) dEnv stepBody)
+    _ -> False
+
+planIsAllBlock0CUDA :: CUDACompileConfig -> DimEnv -> Int -> ScheduledPlan -> Bool
+planIsAllBlock0CUDA cfg dEnv blkSz plan =
+  all (stageIsBlock0CUDA cfg dEnv blkSz) (spStages plan)
+
 stageGridAccess ::
   forall m e.
+  CUDACompileConfig ->
   DimEnv ->
   Int -> -- blkSz
   Int -> -- extraBaseOff
@@ -7258,8 +7340,10 @@ stageGridAccess ::
   LowerEnv m e ->
   SomeStage ->
   GridStageAccess
-stageGridAccess dEnv blkSz extraBaseOff elemBytesMap plan env stg =
+stageGridAccess cfg dEnv blkSz extraBaseOff elemBytesMap plan env stg =
   let slots = spSlots plan
+      aliases = spAliases plan
+      resolveA = resolveSpecAlias aliases
       resolveReg isWrite d =
         let eb = Map.findWithDefault 0 d elemBytesMap
          in case Map.lookup d slots of
@@ -7269,7 +7353,7 @@ stageGridAccess dEnv blkSz extraBaseOff elemBytesMap plan env stg =
                 | d == leRootDigest env || Map.member d (leExtraOuts env) -> Just (GMROutWhole d eb)
                 | isWrite -> Just (GMROutWhole d eb)
                 | otherwise -> Nothing
-      readDigSet = stageReadDigests stg
+      readDigSet = stageReadDigests aliases stg
       writeDigsList = [d | (d, _, _) <- stageOutputs stg]
       readMap = Map.fromList [(d, r) | d <- Set.toList readDigSet, Just r <- [resolveReg False d]]
       writeMap = Map.fromList [(d, r) | d <- writeDigsList, Just r <- [resolveReg True d]]
@@ -7281,10 +7365,10 @@ stageGridAccess dEnv blkSz extraBaseOff elemBytesMap plan env stg =
         SomeSTMultiStage callD call _ _ ->
           let stms = smcStmts call
               stPlan = analyzeSTMTabPlan stms (stMultiDirectOutMap callD (smcOuts call))
-           in (extraRegion, extraRegion, Nothing, Set.empty, not (stStmtsHasParallel stms), not (isMultiBlockSTPar dEnv blkSz stPlan IM.empty stms))
+           in (extraRegion, extraRegion, Nothing, Set.empty, not (stStmtsHasParallelForCUDA dEnv blkSz stms), not (isMultiBlockSTPar dEnv blkSz stPlan IM.empty stms))
         SomeStage dig node nElems _ mTree _ -> case node of
           NAnnotate _ _ inner ->
-            let rd = rawNodeDigest inner
+            let rd = resolveA (rawNodeDigest inner)
              in ([], [], if nElems > 1 then Just nElems else Nothing, Set.singleton rd, nElems == 1, nElems <= blkSz)
           NFor _ _ v body ->
             let (hReds, _) = hoistExprInvariantReduces dEnv (if nElems == 1 then -1 else v) nElems body
@@ -7301,30 +7385,45 @@ stageGridAccess dEnv blkSz extraBaseOff elemBytesMap plan env stg =
                               if nElems > 1
                                 then
                                   Set.filter
-                                    (\d -> Map.notMember d sNodes && exprReadsDigestOnlyAtVar Map.empty d v body)
+                                    (\d -> Map.notMember d sNodes && exprReadsDigestOnlyAtVar aliases d v body)
                                     (Map.keysSet readMap)
                                 else Set.empty
                          in ([], [], if nElems > 1 then Just nElems else Nothing, locSet, nElems == 1, nElems <= blkSz)
-          NReindex {} -> ([], [], Nothing, Set.empty, nElems == 1, nElems <= blkSz)
+          NReindex _ morph inner ->
+            let isIdIso = case morph of
+                  MorphIso iso -> isOrdinalIdentityIso iso
+                  _ -> False
+                locSet = if isIdIso && nElems > 1 then Set.singleton (resolveA (rawNodeDigest inner)) else Set.empty
+                mPt = if isIdIso && nElems > 1 then Just nElems else Nothing
+             in ([], [], mPt, locSet, nElems == 1, nElems <= blkSz)
           NScan {} -> ([], [], Nothing, Set.empty, True, True)
           NAssocScan _ mon _ _ ->
             let safeBlk = assocScanSafeBlockSize blkSz (monoidSpecAccBytes mon)
              in (extraRegion, extraRegion, Nothing, Set.empty, False, nElems <= safeBlk)
           NRunST _ _ (STProgram stms resId) ->
             let stPlan = analyzeSTMTabPlan stms (IM.singleton resId dig)
-             in (extraRegion, extraRegion, Nothing, Set.empty, not (stStmtsHasParallel stms), not (isMultiBlockSTPar dEnv blkSz stPlan IM.empty stms))
+             in (extraRegion, extraRegion, Nothing, Set.empty, not (stStmtsHasParallelForCUDA dEnv blkSz stms), not (isMultiBlockSTPar dEnv blkSz stPlan IM.empty stms))
           NRunSTOut _ call _ ->
             let callD = smcDigest call
                 stms = smcStmts call
                 stPlan = analyzeSTMTabPlan stms (stMultiDirectOutMap callD (smcOuts call))
-             in (extraRegion, extraRegion, Nothing, Set.empty, not (stStmtsHasParallel stms), not (isMultiBlockSTPar dEnv blkSz stPlan IM.empty stms))
+             in (extraRegion, extraRegion, Nothing, Set.empty, not (stStmtsHasParallelForCUDA dEnv blkSz stms), not (isMultiBlockSTPar dEnv blkSz stPlan IM.empty stms))
           NContract _ _ spec ->
-            let singleStep = maybe False (contractTreeIsSingleGridStep spec) mTree
+            let hg = fromContractSpec dEnv spec
+                singleStep = maybe False (contractTreeIsSingleGridStep spec) mTree
+                maxEl = maybe nElems (contractTreeMaxElems hg spec) mTree
                 eR = if singleStep then [] else extraRegion
                 eW = if singleStep then [] else extraRegion
-             in (eR, eW, if nElems > 1 then Just nElems else Nothing, Set.empty, singleStep && nElems == 1, singleStep && nElems <= blkSz)
+             in (eR, eW, if nElems > 1 then Just nElems else Nothing, Set.empty, singleStep && nElems == 1, maxEl <= blkSz)
           NKernelPrim {} -> ([extraRegionUnbounded], [extraRegionUnbounded], Nothing, Set.empty, False, False)
-          NIterate {} -> ([extraRegionUnbounded, GMRCoopRed], [extraRegionUnbounded, GMRCoopRed], Nothing, Set.empty, False, False)
+          NIterate _ _ _ st diag _ stepBody ->
+            let isB0 =
+                  sixEvalSize dEnv st <= blkSz
+                    && sixEvalSize dEnv diag <= blkSz
+                    && planIsAllBlock0CUDA cfg dEnv blkSz (scheduleNode (cudaPlanConfig cfg) dEnv stepBody)
+             in if isB0
+                  then ([extraRegionUnbounded], [extraRegionUnbounded], Nothing, Set.empty, False, True)
+                  else ([extraRegionUnbounded, GMRCoopRed], [extraRegionUnbounded, GMRCoopRed], Nothing, Set.empty, False, False)
           _ -> (extraRegion, extraRegion, Nothing, Set.empty, False, False)
    in GridStageAccess
         { gsaReadDigs = readMap,
@@ -7365,7 +7464,7 @@ execPlanGridCUDA kind cfg dEnv blkSz coopReduceBuf plan env =
         Map.fromList [(d, eB) | stg <- spStages plan, (d, _, eB) <- stageOutputs stg]
       waves =
         scheduleGridWaves
-          [(stg, stageGridAccess dEnv blkSz extraBaseOff elemBytesMap plan env stg) | stg <- activeStages]
+          [(stg, stageGridAccess cfg dEnv blkSz extraBaseOff elemBytesMap plan env stg) | stg <- activeStages]
       runOne stg = execStageGridCUDA kind cfg dEnv blkSz coopReduceBuf extraBaseOff stg env
       isB0Wave w = not (null w) && all (gsaBlock0Only . snd) w
       goWaves [] = pure ()
@@ -7395,6 +7494,42 @@ execPlanGridCUDA kind cfg dEnv blkSz coopReduceBuf plan env =
             unless (null rest) syncGrid
             goWaves rest
    in goWaves waves
+
+-- | Execute an all-block-0 Classic 'ScheduledPlan' inside an enclosing
+-- @blockIdx.x == 0@ (or single-block @gridDim == 1@) section using strictly
+-- CTA 'syncBlock' barriers and ZERO 'syncGrid' calls.
+{-# INLINABLE execPlanGridCUDAInBlock0 #-}
+execPlanGridCUDAInBlock0 ::
+  forall m e.
+  (CmdCUDA m e) =>
+  CUDARunnerKind m e ->
+  CUDACompileConfig ->
+  DimEnv ->
+  Int -> -- blkSz
+  e (Ptr Word8) -> -- coopReduceBuf
+  ScheduledPlan ->
+  LowerEnv m e ->
+  m ()
+execPlanGridCUDAInBlock0 kind cfg dEnv blkSz coopReduceBuf plan env =
+  let interPeak =
+        foldl (\acc s -> max acc (bsOffsetBytes s + bsSizeBytes s)) 0 (Map.elems (spSlots plan))
+      extraBaseOff = ((interPeak + 63) `div` 64) * 64
+      isInStg (SomeStage _ (NInput {}) _ _ _ _) = True
+      isInStg _ = False
+      activeStages = filter (not . isInStg) (spStages plan)
+      elemBytesMap =
+        Map.fromList [(d, eB) | stg <- spStages plan, (d, _, eB) <- stageOutputs stg]
+      waves =
+        scheduleGridWaves
+          [(stg, stageGridAccess cfg dEnv blkSz extraBaseOff elemBytesMap plan env stg) | stg <- activeStages]
+      runOne stg = execStageGridCUDA kind cfg dEnv blkSz coopReduceBuf extraBaseOff stg env
+      goB [] = pure ()
+      goB [bw] = mapM_ (runOne . fst) bw
+      goB (bw : bRest) = do
+        mapM_ (runOne . fst) bw
+        syncBlock
+        goB bRest
+   in goB waves
 
 -- | Execute a single ILP 'FusedCluster' inline inside a cooperative grid kernel.
 {-# INLINABLE execClusterGridCUDA #-}
@@ -7630,7 +7765,7 @@ execClusterGridCUDA kind cfg dEnv blkSz coopReduceBuf stepExtraOff cl env =
                     }
             _ <- evalClusterBindings env1 outIdx postBs
             pure ()
-       in execContractTreeGridCUDA pSR hg spec tree prols writeRoot stepExtraOff env
+       in execContractTreeGridCUDA blkSz pSR hg spec tree prols writeRoot stepExtraOff env
     ClusterRunAccum _ dig mon _ nElems _ (AccumProgram (stms :: [AccumStmt accI accA])) ->
       withJanusType @accA @e $ do
         let physN = digestPhysicalSize env dig nElems
@@ -7664,13 +7799,13 @@ execClusterGridCUDA kind cfg dEnv blkSz coopReduceBuf stepExtraOff cl env =
           let bid = toIntegral (_cudaThreadInfoBlockIdxX ti) :: e Int64
               tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
           whenM_ (bid `eq` 0) $
-            if stStmtsHasParallel stms && blkSz > 1
+            if stStmtsHasParallelForCUDA dEnv blkSz stms && blkSz > 1
               then case someNatVal (fromIntegral blkSz) of
                 SomeNat pBlk -> do
                   (env', _, endSt, aliasedOuts) <- evalSTStmtsCUDACoopWithPlan stPlan kind pBlk stSyncEmpty extraBuf 0 env inits IS.empty stms
                   let needMan = isMan && not (IS.member resId aliasedOuts)
                   when (needMan || not (null postBs)) $ do
-                    when (IS.member resId (stDirtyW endSt) || (not (null postBs) && not (IS.null (stDirtyW endSt)))) syncBlock
+                    when (stHasDirtyW resId endSt || (not (null postBs) && not (IM.null (stDirtyW endSt)))) syncBlock
                     copyMTabCUDAWithPostCoop @stA blkSz resId dig sVar needMan ixVar postBs env' nElems
               else whenM_ (tid `eq` 0) $ do
                 (env', _, aliasedOuts) <- evalSTStmtsWithPlan stPlan defaultSerialSTHooks extraBuf 0 env inits stms
@@ -7686,7 +7821,7 @@ execClusterGridCUDA kind cfg dEnv blkSz coopReduceBuf stepExtraOff cl env =
       let bid = toIntegral (_cudaThreadInfoBlockIdxX ti) :: e Int64
           tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
       whenM_ (bid `eq` 0) $
-        if stStmtsHasParallel stms && blkSz > 1
+        if stStmtsHasParallelForCUDA dEnv blkSz stms && blkSz > 1
           then case someNatVal (fromIntegral blkSz) of
             SomeNat pBlk -> do
               (env', _, endSt, aliasedOuts) <- evalSTStmtsCUDACoopWithPlan stPlan kind pBlk stSyncEmpty extraBuf 0 env inits IS.empty stms
@@ -7706,8 +7841,8 @@ execClusterGridCUDA kind cfg dEnv blkSz coopReduceBuf stepExtraOff cl env =
                     Int ->
                     Int ->
                     HShapes os ->
-                    (StagedCUDAOuts os, IM.IntMap CUDABufRef, Int, m ())
-                  planOuts _ off HSNil = (SONil, IM.empty, off, pure ())
+                    (StagedCUDAOuts os, IM.IntMap CUDABufRef, Int, m (), Bool)
+                  planOuts _ off HSNil = (SONil, IM.empty, off, pure (), False)
                   planOuts k off h@(HSCons {}) = planOutsCons k off h
                   planOutsCons ::
                     forall sh b rs.
@@ -7715,26 +7850,26 @@ execClusterGridCUDA kind cfg dEnv blkSz coopReduceBuf stepExtraOff cl env =
                     Int ->
                     Int ->
                     HShapes ('(sh, b) ': rs) ->
-                    (StagedCUDAOuts ('(sh, b) ': rs), IM.IntMap CUDABufRef, Int, m ())
+                    (StagedCUDAOuts ('(sh, b) ': rs), IM.IntMap CUDABufRef, Int, m (), Bool)
                   planOutsCons k off (HSCons sh rest) =
                     let d = kernelOutDigest callD k
                      in case digestLayoutInfo env d of
                           Nothing ->
-                            let (rOuts, rMap, off', wbRest) = planOuts (k + 1) off rest
-                             in (SOCons sh d Nothing rOuts, IM.insert k (BufDigest d) rMap, off', wbRest)
+                            let (rOuts, rMap, off', wbRest, needWBRest) = planOuts (k + 1) off rest
+                             in (SOCons sh d Nothing rOuts, IM.insert k (BufDigest d) rMap, off', wbRest, needWBRest)
                           Just _ ->
                             let nEl = sixEvalSize dEnv sh
                                 elemBytes = sizeOf (undefined :: b)
                                 outOff = stepExtraOff + off
-                                (rOuts, rMap, off', wbRest) = planOuts (k + 1) (off + align64 (nEl * elemBytes)) rest
+                                (rOuts, rMap, off', wbRest, _) = planOuts (k + 1) (off + align64 (nEl * elemBytes)) rest
                                 wbThis :: m ()
                                 wbThis =
                                   withJanusType @b @e $ do
                                     let tmpOut = resolveBufRef @b env (BufScratchOff outOff)
                                     gridStride1D nEl $ \i ->
                                       JM.peekElemOff tmpOut i >>= \val -> writeDigestElemE @b env d val i
-                             in (SOCons sh d (Just outOff) rOuts, IM.insert k (BufScratchOff outOff) rMap, off', wbThis >> wbRest)
-                  (stagedOuts, outRefMap, offAfterOuts, writeBackOuts) = planOuts 0 0 (kpOutShapes spec)
+                             in (SOCons sh d (Just outOff) rOuts, IM.insert k (BufScratchOff outOff) rMap, off', wbThis >> wbRest, True)
+                  (stagedOuts, outRefMap, offAfterOuts, writeBackOuts, needWB) = planOuts 0 0 (kpOutShapes spec)
                   stageArgs ::
                     forall specs.
                     Int ->
@@ -7777,8 +7912,9 @@ execClusterGridCUDA kind cfg dEnv blkSz coopReduceBuf stepExtraOff cl env =
               let kernelScratchOff = stepExtraOff + offAfterArgs
                   extraBuf = ptrAdd (leScratch env) (fromIntegral kernelScratchOff)
               body extraBuf (gatherStagedHViewsCUDA env stagedArgs) (gatherStagedOutHViewsCUDA env stagedOuts)
-              syncGrid
-              writeBackOuts
+              when needWB $ do
+                syncGrid
+                writeBackOuts
             Nothing ->
               error ("execClusterGridCUDA: KernelPrimSpec " <> Text.unpack (kpName spec) <> " has no CUDA lowering")
     ClusterIterate _ dig steps ctxs st diag initN stepBody _ _ mPreCP mLoopCP _ ->
@@ -7796,6 +7932,11 @@ execClusterGridCUDA kind cfg dEnv blkSz coopReduceBuf stepExtraOff cl env =
           mPrePlan = case mPrePlan0 of
             Just preP | not (null (cpClusters preP)) -> Just preP
             _ -> Nothing
+          isB0 =
+            sixEvalSize dEnv st <= blkSz
+              && sixEvalSize dEnv diag <= blkSz
+              && maybe True (clusterPlanIsAllBlock0CUDA cfg dEnv blkSz) mPrePlan
+              && clusterPlanIsAllBlock0CUDA cfg dEnv blkSz loopPlan
           runSubCPlan cp subScratch inMap scNodes rootOut =
             let sliceOuts =
                   Map.fromList
@@ -7821,9 +7962,12 @@ execClusterGridCUDA kind cfg dEnv blkSz coopReduceBuf stepExtraOff cl env =
                       leSTRefs = IM.empty,
                       leSTMTabs = IM.empty
                     }
-             in execClusterPlanGridCUDA kind cfg dEnv blkSz coopReduceBuf cp subEnv
+             in if isB0
+                  then execClusterPlanGridCUDAInBlock0 kind cfg dEnv blkSz coopReduceBuf cp subEnv
+                  else execClusterPlanGridCUDA kind cfg dEnv blkSz coopReduceBuf cp subEnv
           extraBuf = ptrAdd (leScratch env) (fromIntegral stepExtraOff)
        in execIterateGridCUDA
+            isB0
             steps
             ctxs
             st
@@ -7836,8 +7980,68 @@ execClusterGridCUDA kind cfg dEnv blkSz coopReduceBuf stepExtraOff cl env =
             (fmap runSubCPlan mPrePlan)
             (runSubCPlan loopPlan)
 
+clusterIterateIsBlock0CUDA ::
+  (TensorScalar a) =>
+  CUDACompileConfig ->
+  DimEnv ->
+  Int ->
+  SIx st ->
+  SIx diag ->
+  RawNode (IxSum st diag) a ->
+  Maybe ClusterPlan ->
+  Maybe ClusterPlan ->
+  Bool
+clusterIterateIsBlock0CUDA cfg dEnv blkSz st diag stepBody mPreCP mLoopCP =
+  let (mPrePlan0, loopPlan) = case mLoopCP of
+        Just lp -> (mPreCP, lp)
+        Nothing ->
+          let ilpCfg = case cudaOptBackend cfg of
+                OptILP ic -> syncCudaILPConfig cfg ic
+                OptClassic -> syncCudaILPConfig cfg defaultGPUILPConfig
+              cp0 = optimizeToClusterPlan ilpCfg (cudaPlanConfig cfg) dEnv stepBody
+              varIns = Set.fromList [iterStepInputName, iterStateInputName]
+           in case splitClusterPlanInvariant varIns cp0 of
+                Just (preP, lpP, _) -> (Just preP, lpP)
+                Nothing -> (Nothing, cp0)
+      mPrePlan = case mPrePlan0 of
+        Just preP | not (null (cpClusters preP)) -> Just preP
+        _ -> Nothing
+   in sixEvalSize dEnv st <= blkSz
+        && sixEvalSize dEnv diag <= blkSz
+        && maybe True (clusterPlanIsAllBlock0CUDA cfg dEnv blkSz) mPrePlan
+        && clusterPlanIsAllBlock0CUDA cfg dEnv blkSz loopPlan
+
+clusterIsBlock0CUDA :: CUDACompileConfig -> DimEnv -> Int -> ClusterPlan -> FusedCluster -> Bool
+clusterIsBlock0CUDA cfg dEnv blkSz plan = \case
+  ClusterFor _ _ nElems ixVar bindings ->
+    let (hReds, _) = hoistBindingsInvariantReduces dEnv (if nElems == 1 then -1 else ixVar) nElems bindings
+        hasGridHoist = any (isGridHoistedReduce dEnv blkSz) hReds
+     in not hasGridHoist && nElems <= blkSz
+  ClusterScanSeq {} -> True
+  ClusterAssocScan _ mon _ nElems _ _ _ _ _ _ _ _ _ _ ->
+    nElems <= assocScanSafeBlockSize blkSz (monoidSpecAccBytes mon)
+  ClusterRunST _ _ dig _ isMan _ _ _ (STProgram stms resId) inits _ postBs _ ->
+    let directCand =
+          if isMan && Map.notMember (resolveSpecAlias (cpAliases plan) dig) (cpLayouts plan)
+            then IM.singleton resId dig
+            else IM.empty
+        stPlan = analyzeSTMTabPlan stms directCand
+     in not (null postBs && isMultiBlockSTPar dEnv blkSz stPlan inits stms)
+  ClusterRunSTMulti {} -> True
+  ClusterContract _ _ _ _ _ spec tree _ _ _ _ _ _ ->
+    let hg = fromContractSpec dEnv spec
+     in contractTreeMaxElems hg spec tree <= blkSz
+  ClusterIterate _ _ _ _ st diag _ stepBody _ _ mPreCP mLoopCP _ ->
+    clusterIterateIsBlock0CUDA cfg dEnv blkSz st diag stepBody mPreCP mLoopCP
+  _ -> False
+
+clusterPlanIsAllBlock0CUDA :: CUDACompileConfig -> DimEnv -> Int -> ClusterPlan -> Bool
+clusterPlanIsAllBlock0CUDA cfg dEnv blkSz plan =
+  all (clusterIsBlock0CUDA cfg dEnv blkSz plan) (cpClusters plan)
+
 clusterGridAccess ::
   forall m e.
+  CUDACompileConfig ->
   DimEnv ->
   Int -> -- blkSz
   Int -> -- extraBaseOff
@@ -7847,7 +8051,7 @@ clusterGridAccess ::
   Int -> -- stepIdx
   FusedCluster ->
   GridStageAccess
-clusterGridAccess dEnv blkSz extraBaseOff digMeta plan envBase stepIdx cl =
+clusterGridAccess cfg dEnv blkSz extraBaseOff digMeta plan envBase stepIdx cl =
   let aliases = cpAliases plan
       resolveA = resolveSpecAlias aliases
       stepSlots = IM.findWithDefault (cpSlots plan) stepIdx (cpStepSlots plan)
@@ -7936,17 +8140,23 @@ clusterGridAccess dEnv blkSz extraBaseOff digMeta plan envBase stepIdx cl =
           let directCand = if isMan && isNothing (digestLayoutInfo envBase dig) then IM.singleton resId dig else IM.empty
               stPlan = analyzeSTMTabPlan stms directCand
               isMB = null postBs && isMultiBlockSTPar dEnv blkSz stPlan inits stms
-           in (extraRegion, extraRegion, Nothing, Set.empty, not (stStmtsHasParallel stms), not isMB)
+           in (extraRegion, extraRegion, Nothing, Set.empty, not (stStmtsHasParallelForCUDA dEnv blkSz stms), not isMB)
         ClusterRunSTMulti _ _ call _ _ _ ->
-          (extraRegion, extraRegion, Nothing, Set.empty, not (stStmtsHasParallel (smcStmts call)), True)
+          (extraRegion, extraRegion, Nothing, Set.empty, not (stStmtsHasParallelForCUDA dEnv blkSz (smcStmts call)), True)
         ClusterContract _ _ _ _ _ spec tree nOut _ _ _ _ _ ->
-          let singleStep = contractTreeIsSingleGridStep spec tree
+          let hg = fromContractSpec dEnv spec
+              singleStep = contractTreeIsSingleGridStep spec tree
+              maxEl = contractTreeMaxElems hg spec tree
               eR = if singleStep then [] else extraRegion
               eW = if singleStep then [] else extraRegion
               outRowMajor = all (\(d, _, _) -> isNothing (digestLayoutInfo envBase (resolveA d))) writeEntries
-           in (eR, eW, if nOut > 1 && outRowMajor then Just nOut else Nothing, Set.empty, singleStep && nOut == 1, singleStep && nOut <= blkSz)
+           in (eR, eW, if nOut > 1 && outRowMajor then Just nOut else Nothing, Set.empty, singleStep && nOut == 1, maxEl <= blkSz)
         ClusterKernelPrim {} -> (extraUnbounded, extraUnbounded, Nothing, Set.empty, False, False)
-        ClusterIterate {} -> (extraUnbounded <> [GMRCoopRed], extraUnbounded <> [GMRCoopRed], Nothing, Set.empty, False, False)
+        ClusterIterate {} ->
+          let isB0 = clusterIsBlock0CUDA cfg dEnv blkSz plan cl
+           in if isB0
+                then (extraUnbounded, extraUnbounded, Nothing, Set.empty, False, True)
+                else (extraUnbounded <> [GMRCoopRed], extraUnbounded <> [GMRCoopRed], Nothing, Set.empty, False, False)
         _ -> (extraRegion, extraRegion, Nothing, Set.empty, False, False)
    in GridStageAccess
         { gsaReadDigs = readMap,
@@ -7989,7 +8199,7 @@ execClusterPlanGridCUDA kind cfg dEnv blkSz coopReduceBuf plan envBase =
           [(resolveA d, (nEl, eB)) | cl <- cpClusters plan, (d, nEl, eB) <- clusterManifestOutputs cl]
       waves =
         scheduleGridWaves
-          [ ((stepIdx, cl), clusterGridAccess dEnv blkSz extraBaseOff digMeta plan envBase stepIdx cl)
+          [ ((stepIdx, cl), clusterGridAccess cfg dEnv blkSz extraBaseOff digMeta plan envBase stepIdx cl)
             | (stepIdx, cl) <- indexedClusters
           ]
       runOne (stepIdx, cl) =
@@ -8028,6 +8238,53 @@ execClusterPlanGridCUDA kind cfg dEnv blkSz coopReduceBuf plan envBase =
             unless (null rest) syncGrid
             goWaves rest
    in goWaves waves
+
+-- | Execute an all-block-0 ILP 'ClusterPlan' inside an enclosing
+-- @blockIdx.x == 0@ (or single-block @gridDim == 1@) section using strictly
+-- CTA 'syncBlock' barriers and ZERO 'syncGrid' calls.
+{-# INLINABLE execClusterPlanGridCUDAInBlock0 #-}
+execClusterPlanGridCUDAInBlock0 ::
+  forall m e.
+  (CmdCUDA m e) =>
+  CUDARunnerKind m e ->
+  CUDACompileConfig ->
+  DimEnv ->
+  Int -> -- blkSz
+  e (Ptr Word8) -> -- coopReduceBuf
+  ClusterPlan ->
+  LowerEnv m e ->
+  m ()
+execClusterPlanGridCUDAInBlock0 kind cfg dEnv blkSz coopReduceBuf plan envBase =
+  let allSlots = Map.elems (cpSlots plan) <> concatMap Map.elems (IM.elems (cpStepSlots plan))
+      interPeak =
+        foldl (\acc s -> max acc (bsOffsetBytes s + bsSizeBytes s)) 0 allSlots
+      extraBaseOff = ((interPeak + 63) `div` 64) * 64
+      indexedClusters = zip [0 :: Int ..] (cpClusters plan)
+      aliases = cpAliases plan
+      resolveA = resolveSpecAlias aliases
+      digMeta =
+        Map.fromList
+          [(resolveA d, (nEl, eB)) | cl <- cpClusters plan, (d, nEl, eB) <- clusterManifestOutputs cl]
+      waves =
+        scheduleGridWaves
+          [ ((stepIdx, cl), clusterGridAccess cfg dEnv blkSz extraBaseOff digMeta plan envBase stepIdx cl)
+            | (stepIdx, cl) <- indexedClusters
+          ]
+      runOne (stepIdx, cl) =
+        let stepExtraOff = IM.findWithDefault extraBaseOff stepIdx (cpExtraOffsets plan)
+            stepEnv =
+              envBase
+                { leSlots = IM.findWithDefault (cpSlots plan) stepIdx (cpStepSlots plan),
+                  leScalarNodes = leScalarNodes envBase
+                }
+         in execClusterGridCUDA kind cfg dEnv blkSz coopReduceBuf stepExtraOff cl stepEnv
+      goB [] = pure ()
+      goB [bw] = mapM_ (runOne . fst) bw
+      goB (bw : bRest) = do
+        mapM_ (runOne . fst) bw
+        syncBlock
+        goB bRest
+   in goB waves
 
 prepareScheduledPlanCUDA :: CUDACompileConfig -> DimEnv -> ScheduledPlan -> ScheduledPlan
 prepareScheduledPlanCUDA cfg dEnv p =
@@ -8162,12 +8419,14 @@ runMultiPlanWithRunner runner cfg dEnv inputNames outDigs roots plan = do
       rootD = case outDigs of
         (d : _) -> d
         [] -> spRootDigest plan
+      aliases = spAliases plan
+      resolveA = resolveSpecAlias aliases
       envSpec =
         CUDAEnvSpec
           { cesDimEnv = dEnv,
             cesInputNames = inputNames,
             cesSlots = spSlots plan,
-            cesAliases = Map.empty,
+            cesAliases = aliases,
             cesRootDigest = rootD,
             cesOutputDigests = outDigs,
             cesOutputSlices = Map.empty,
@@ -8181,23 +8440,37 @@ runMultiPlanWithRunner runner cfg dEnv inputNames outDigs roots plan = do
       isInStg _ = False
       producedSet =
         Set.fromList
-          [ d
+          [ resolveA d
             | stg <- spStages plan,
               not (isInStg stg),
               (d, _, _) <- stageOutputs stg
           ]
-      needCopy = hasPassthroughOrDupCUDA id producedSet IS.empty rootPairs
-      needSyncCopy = hasDupOutputCUDA id rootPairs
+      needCopy = hasPassthroughOrDupCUDA resolveA producedSet IS.empty rootPairs
+      needSyncCopy = hasDupOutputCUDA resolveA rootPairs
   if cudaSingleKernel cfg && not (planIsSingleLaunchCUDA cfg dEnv plan rootPairs)
     then do
       let (blkSz, lcfgCoop, mBoundsCoop) = coopLaunchConfigFor runner cfg
-      crmLaunchCooperative runner lcfgCoop mBoundsCoop $ \inArr scratchP outArr -> do
-        env <- buildCUDAEnv envSpec inArr scratchP outArr
-        let coopReduceBuf = ptrAdd scratchP (fromIntegral coopReduceOff)
-        execPlanGridCUDA (crmKind runner) cfg dEnv blkSz coopReduceBuf plan env
-        when needCopy $ do
-          when needSyncCopy syncGrid
-          copyPassthroughAndDupGridCUDA dEnv id producedSet IS.empty rootPairs outArr env
+          allCopySmall =
+            not needCopy
+              || all (\(SomeRawNode r, _) -> sixEvalSize dEnv (rawNodeShape r) <= blkSz) rootPairs
+          allB0 = planIsAllBlock0CUDA cfg dEnv blkSz plan && allCopySmall
+      if allB0
+        then
+          crmLaunchSingleBlock runner (mkLaunch2D 1 1 blkSz 1) mBoundsCoop $ \inArr scratchP outArr -> do
+            env <- buildCUDAEnv envSpec inArr scratchP outArr
+            let coopReduceBuf = ptrAdd scratchP (fromIntegral coopReduceOff)
+            execPlanGridCUDAInBlock0 (crmKind runner) cfg dEnv blkSz coopReduceBuf plan env
+            when needCopy $ do
+              when needSyncCopy syncBlock
+              copyPassthroughAndDupGridCUDA dEnv resolveA producedSet IS.empty rootPairs outArr env
+        else
+          crmLaunchCooperative runner lcfgCoop mBoundsCoop $ \inArr scratchP outArr -> do
+            env <- buildCUDAEnv envSpec inArr scratchP outArr
+            let coopReduceBuf = ptrAdd scratchP (fromIntegral coopReduceOff)
+            execPlanGridCUDA (crmKind runner) cfg dEnv blkSz coopReduceBuf plan env
+            when needCopy $ do
+              when needSyncCopy syncGrid
+              copyPassthroughAndDupGridCUDA dEnv resolveA producedSet IS.empty rootPairs outArr env
     else do
       forM_ (spStages plan) $ \stg ->
         launchStage runner envSpec cfg dEnv extraBaseOff coopReduceOff stg
@@ -8205,7 +8478,7 @@ runMultiPlanWithRunner runner cfg dEnv inputNames outDigs roots plan = do
         let (_, lcfgCoop, mBoundsCoop) = coopLaunchConfigFor runner cfg
         crmLaunchCooperative runner lcfgCoop mBoundsCoop $ \inArr scratchP outArr -> do
           env <- buildCUDAEnv envSpec inArr scratchP outArr
-          copyPassthroughAndDupGridCUDA dEnv id producedSet IS.empty rootPairs outArr env
+          copyPassthroughAndDupGridCUDA dEnv resolveA producedSet IS.empty rootPairs outArr env
 
 -- | Execute an ILP 'ClusterPlan' with optional root node metadata (for
 -- passthrough 'NInput' and duplicate-digest output copying), fusing into ONE
@@ -8265,13 +8538,27 @@ runMultiClusterPlanWithRunnerWithRoots runner cfg dEnv inputNames outDigs roots 
   if cudaSingleKernel cfg && not isSingleFast
     then do
       let (blkSz, lcfgCoop, mBoundsCoop) = coopLaunchConfigFor runner cfg
-      crmLaunchCooperative runner lcfgCoop mBoundsCoop $ \inArr scratchP outArr -> do
-        env <- buildCUDAEnv baseEnvSpec inArr scratchP outArr
-        let coopReduceBuf = ptrAdd scratchP (fromIntegral coopReduceOff)
-        execClusterPlanGridCUDA (crmKind runner) cfg dEnv blkSz coopReduceBuf plan env
-        when needCopy $ do
-          when needSyncCopy syncGrid
-          copyPassthroughAndDupGridCUDA dEnv resolveA producedSet sliceIdxSet rootPairs outArr env
+          allCopySmall =
+            not needCopy
+              || all (\(SomeRawNode r, _) -> sixEvalSize dEnv (rawNodeShape r) <= blkSz) rootPairs
+          allB0 = clusterPlanIsAllBlock0CUDA cfg dEnv blkSz plan && allCopySmall
+      if allB0
+        then
+          crmLaunchSingleBlock runner (mkLaunch2D 1 1 blkSz 1) mBoundsCoop $ \inArr scratchP outArr -> do
+            env <- buildCUDAEnv baseEnvSpec inArr scratchP outArr
+            let coopReduceBuf = ptrAdd scratchP (fromIntegral coopReduceOff)
+            execClusterPlanGridCUDAInBlock0 (crmKind runner) cfg dEnv blkSz coopReduceBuf plan env
+            when needCopy $ do
+              when needSyncCopy syncBlock
+              copyPassthroughAndDupGridCUDA dEnv resolveA producedSet sliceIdxSet rootPairs outArr env
+        else
+          crmLaunchCooperative runner lcfgCoop mBoundsCoop $ \inArr scratchP outArr -> do
+            env <- buildCUDAEnv baseEnvSpec inArr scratchP outArr
+            let coopReduceBuf = ptrAdd scratchP (fromIntegral coopReduceOff)
+            execClusterPlanGridCUDA (crmKind runner) cfg dEnv blkSz coopReduceBuf plan env
+            when needCopy $ do
+              when needSyncCopy syncGrid
+              copyPassthroughAndDupGridCUDA dEnv resolveA producedSet sliceIdxSet rootPairs outArr env
     else do
       runMultiClusterPlanStandard runner cfg dEnv inputNames outDigs coopReduceOff plan
       when needCopy $ do
@@ -8369,7 +8656,11 @@ mkNativeGPURunner feats dev ctx buildCfg dInArr dScratch dOutArr =
         launchFn lcfg dInArr dScratch dOutArr
         cuCtxSynchronize
   )
-    { crmLaunchCooperative = \lcfg mBounds kernel ->
+    { crmLaunchSingleBlock = \lcfg mBounds kernel ->
+        withJanusCUDAWithBounds feats mBounds False dev ctx buildCfg kernel $ \launchFn -> do
+          launchFn lcfg dInArr dScratch dOutArr
+          cuCtxSynchronize,
+      crmLaunchCooperative = \lcfg mBounds kernel ->
         withJanusCUDACooperativeWithBounds feats mBounds False dev ctx buildCfg kernel $ \launchFn -> do
           launchFn lcfg dInArr dScratch dOutArr
           cuCtxSynchronize
@@ -8383,6 +8674,8 @@ mkCUDAIORunner inArr scratchP outArr =
         launchCUDAIOM lcfg (kernel (CUDAIO inArr) (CUDAIO scratchP) (CUDAIO outArr)),
       crmLaunchSyncFreeSetup = \lcfg _ mkSetup ->
         launchCUDAIOMSyncFreeSetup lcfg (mkSetup (CUDAIO inArr) (CUDAIO scratchP) (CUDAIO outArr)),
+      crmLaunchSingleBlock = \lcfg _ kernel ->
+        launchCUDAIOM lcfg (kernel (CUDAIO inArr) (CUDAIO scratchP) (CUDAIO outArr)),
       crmLaunchCooperative = \lcfg _ kernel ->
         launchCUDAIOMCooperative lcfg (kernel (CUDAIO inArr) (CUDAIO scratchP) (CUDAIO outArr)),
       crmCoopGridCap = Just 2,
@@ -8560,7 +8853,10 @@ showTensorCUDAWithLaunch cfg dEnv inputNames tab =
             let src = showJanusCUDAWithBounds feats mBounds True "janus_tensor_kernel" kernel
              in tell [(lcfg, mBounds, src)]
         )
-          { crmLaunchCooperative = \lcfg mBounds kernel ->
+          { crmLaunchSingleBlock = \lcfg mBounds kernel ->
+              let src = showJanusCUDAWithBounds feats mBounds False "janus_tensor_kernel" kernel
+               in tell [(lcfg, mBounds, src)],
+            crmLaunchCooperative = \lcfg mBounds kernel ->
               let src = showJanusCUDAWithBounds feats mBounds False "janus_tensor_kernel" kernel
                in tell [(lcfg, mBounds, src)]
           }
@@ -8591,7 +8887,10 @@ showMultiTensorCUDAWithLaunch cfg dEnv inputNames nodes =
             let src = showJanusCUDAWithBounds feats mBounds True "janus_tensor_kernel" kernel
              in tell [(lcfg, mBounds, src)]
         )
-          { crmLaunchCooperative = \lcfg mBounds kernel ->
+          { crmLaunchSingleBlock = \lcfg mBounds kernel ->
+              let src = showJanusCUDAWithBounds feats mBounds False "janus_tensor_kernel" kernel
+               in tell [(lcfg, mBounds, src)],
+            crmLaunchCooperative = \lcfg mBounds kernel ->
               let src = showJanusCUDAWithBounds feats mBounds False "janus_tensor_kernel" kernel
                in tell [(lcfg, mBounds, src)]
           }
@@ -8690,13 +8989,15 @@ withCompiledPreparedCUDA ::
   ((CUdeviceptr -> CUdeviceptr -> CUdeviceptr -> IO ()) -> IO r) ->
   IO r
 withCompiledPreparedCUDA feats dev ctx buildCfg prep cfg dEnv inNames k =
-  let runner :: CUDARunnerM (Writer [(Bool, CUlaunchConfig, Maybe (Int, Int), TensorCUDAKernel JanusCUDAMCSE JanusCUDACSE)]) JanusCUDAMCSE JanusCUDACSE
+  let runner :: CUDARunnerM (Writer [(Bool, Bool, CUlaunchConfig, Maybe (Int, Int), TensorCUDAKernel JanusCUDAMCSE JanusCUDACSE)]) JanusCUDAMCSE JanusCUDACSE
       runner =
         ( mkUniformCUDARunnerM $ \lcfg mBounds kernel ->
-            tell [(False, lcfg, mBounds, kernel)]
+            tell [(False, True, lcfg, mBounds, kernel)]
         )
-          { crmLaunchCooperative = \lcfg mBounds kernel ->
-              tell [(True, lcfg, mBounds, kernel)]
+          { crmLaunchSingleBlock = \lcfg mBounds kernel ->
+              tell [(False, False, lcfg, mBounds, kernel)],
+            crmLaunchCooperative = \lcfg mBounds kernel ->
+              tell [(True, False, lcfg, mBounds, kernel)]
           }
       stages =
         execWriter $
@@ -8709,9 +9010,8 @@ withCompiledPreparedCUDA feats dev ctx buildCfg prep cfg dEnv inNames k =
         let launchFns = reverse acc
          in k $ \dInArr dScratch dOutArr ->
               forM_ launchFns (\fn -> fn dInArr dScratch dOutArr)
-      go ((isCoop, lcfg, mBounds, kernel) : rest) acc =
+      go ((isCoop, restrict, lcfg, mBounds, kernel) : rest) acc =
         let withK = if isCoop then withJanusCUDACooperativeWithBounds else withJanusCUDAWithBounds
-            restrict = not isCoop
          in withK feats mBounds restrict dev ctx buildCfg kernel $ \launchFn ->
               go rest ((\dInArr dScratch dOutArr -> launchFn lcfg dInArr dScratch dOutArr) : acc)
    in go stages []
@@ -8770,17 +9070,29 @@ evalIterateCUDA buildCfg cfg dEnv variantInputs inNames ctxSize stSize diagSize 
                 then case inNames of
                   [tNm, ctxNm, stNm] -> do
                     let blkSz = max 1 (min 1024 (nextPow2 (max 1 (cudaBlockSize cfg'))))
-                        gridBlks = coopMaxBlocksFor cfg'
+                        prepAllB0 = \case
+                          PreparedCUDAClassic plan _ _ -> planIsAllBlock0CUDA cfg' dEnv blkSz plan
+                          PreparedCUDAILP cplan _ _ -> clusterPlanIsAllBlock0CUDA cfg' dEnv blkSz cplan
+                        allB0 =
+                          stSize <= blkSz
+                            && diagSize <= blkSz
+                            && maybe True prepAllB0 mPrePrep
+                            && prepAllB0 loopPrep
+                        gridBlks = if allB0 then 1 else coopMaxBlocksFor cfg'
                         lcfgCoop = mkLaunch2D gridBlks 1 blkSz 1
                         mBoundsCoop = Just (blkSz, 1)
+                        mStepScalarDigs = iterStepScalarDigestsByName tNm rawNode
+                        syncIter :: JanusCUDAMCSE ()
+                        syncIter = if allB0 then syncBlock else syncGrid
                         execPrepKernel ::
                           PreparedCUDA i a ->
                           Map.Map Text.Text (JanusCUDACSE (Ptr Word8)) ->
+                          Map.Map Digest (SomeExp JanusCUDACSE) ->
                           JanusCUDACSE (Ptr Word8) ->
                           JanusCUDACSE (Ptr Word8) ->
                           JanusCUDACSE (Ptr Word8) ->
                           JanusCUDAMCSE ()
-                        execPrepKernel prep inMap scratchP coopReduceBuf outRaw = case prep of
+                        execPrepKernel prep inMap scNodes scratchP coopReduceBuf outRaw = case prep of
                           PreparedCUDAClassic plan _ mRoot -> do
                             let rootD = spRootDigest plan
                                 env =
@@ -8789,7 +9101,7 @@ evalIterateCUDA buildCfg cfg dEnv variantInputs inNames ctxSize stSize diagSize 
                                       leInputs = inMap,
                                       leScratch = scratchP,
                                       leSlots = spSlots plan,
-                                      leAliases = Map.empty,
+                                      leAliases = spAliases plan,
                                       leRootDigest = rootD,
                                       leRootOut = outRaw,
                                       leExtraOuts = Map.singleton rootD outRaw,
@@ -8797,11 +9109,13 @@ evalIterateCUDA buildCfg cfg dEnv variantInputs inNames ctxSize stSize diagSize 
                                       leLayoutDims = Map.empty,
                                       leIxVars = IM.empty,
                                       leScalarVars = IM.empty,
-                                      leScalarNodes = Map.empty,
+                                      leScalarNodes = scNodes,
                                       leSTRefs = IM.empty,
                                       leSTMTabs = IM.empty
                                     }
-                            execPlanGridCUDA CUDARunnerGeneric cfg' dEnv blkSz coopReduceBuf plan env
+                            if allB0
+                              then execPlanGridCUDAInBlock0 CUDARunnerGeneric cfg' dEnv blkSz coopReduceBuf plan env
+                              else execPlanGridCUDA CUDARunnerGeneric cfg' dEnv blkSz coopReduceBuf plan env
                             case mRoot >>= (\(SomeRawNode r) -> peelInputNameCUDA r) of
                               Just nm ->
                                 case Map.lookup nm inMap of
@@ -8835,11 +9149,13 @@ evalIterateCUDA buildCfg cfg dEnv variantInputs inNames ctxSize stSize diagSize 
                                       leLayoutDims = cpLayoutDims cplan,
                                       leIxVars = IM.empty,
                                       leScalarVars = IM.empty,
-                                      leScalarNodes = Map.empty,
+                                      leScalarNodes = scNodes,
                                       leSTRefs = IM.empty,
                                       leSTMTabs = IM.empty
                                     }
-                            execClusterPlanGridCUDA CUDARunnerGeneric cfg' dEnv blkSz coopReduceBuf cplan env
+                            if allB0
+                              then execClusterPlanGridCUDAInBlock0 CUDARunnerGeneric cfg' dEnv blkSz coopReduceBuf cplan env
+                              else execClusterPlanGridCUDA CUDARunnerGeneric cfg' dEnv blkSz coopReduceBuf cplan env
                             case mRoot >>= (\(SomeRawNode r) -> peelInputNameCUDA r) of
                               Just nm ->
                                 case Map.lookup nm inMap of
@@ -8867,31 +9183,44 @@ evalIterateCUDA buildCfg cfg dEnv variantInputs inNames ctxSize stSize diagSize 
                                 ti <- ask
                                 let bid = toIntegral (_cudaThreadInfoBlockIdxX ti) :: JanusCUDACSE Int64
                                     tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: JanusCUDACSE Int64
-                                    isLead = (bid `eq` 0) `land` (tid `eq` 0)
+                                    isLead = if allB0 then tid `eq` 0 else (bid `eq` 0) `land` (tid `eq` 0)
                                 case mPrePrep of
                                   Just prePrep -> do
                                     let preInMap = Map.fromList [(tNm, tBoxRaw), (ctxNm, ctxRaw), (stNm, bufARaw)]
-                                    execPrepKernel prePrep preInMap scratchP coopReduceBuf bufBRaw
-                                    syncGrid
+                                    execPrepKernel prePrep preInMap Map.empty scratchP coopReduceBuf bufBRaw
+                                    syncIter
                                   Nothing -> pure ()
                                 curRef <- newRef bufARaw
                                 nxtRef <- newRef bufBRaw
                                 rangeM 0 (fromIntegral nSteps :: JanusCUDACSE Int64) $ \t -> do
-                                  whenM_ isLead (JM.pokeElemOff tBoxP t 0)
-                                  syncGrid
+                                  stepScalars <- case mStepScalarDigs of
+                                    Just digs ->
+                                      pure (Map.fromSet (\_ -> SomeExp t) digs)
+                                    Nothing -> do
+                                      whenM_ isLead (JM.pokeElemOff tBoxP t 0)
+                                      syncIter
+                                      pure Map.empty
                                   curRaw <- readRef curRef
                                   nxtRaw <- readRef nxtRef
                                   let loopInMap = Map.fromList [(tNm, tBoxRaw), (ctxNm, ctxRaw), (stNm, curRaw)]
-                                  execPrepKernel loopPrep loopInMap scratchP coopReduceBuf nxtRaw
-                                  syncGrid
+                                  execPrepKernel loopPrep loopInMap stepScalars scratchP coopReduceBuf nxtRaw
+                                  syncIter
                                   when (diagSize > 0) $ do
                                     let nxtTyped = fromVoidPtr (toVoidPtr nxtRaw) :: JanusCUDACSE (Ptr a)
                                         rowOff = t * fromIntegral diagSize
-                                    gridStride1D diagSize $ \k -> do
-                                      v <- JM.peekElemOff nxtTyped (fromIntegral stSize + k)
-                                      JM.pokeElemOff diagsP v (rowOff + k)
+                                    if allB0
+                                      then whenM_ (tid `lt` fromIntegral diagSize) $ do
+                                        v <- JM.peekElemOff nxtTyped (fromIntegral stSize + tid)
+                                        JM.pokeElemOff diagsP v (rowOff + tid)
+                                      else gridStride1D diagSize $ \k -> do
+                                        v <- JM.peekElemOff nxtTyped (fromIntegral stSize + k)
+                                        JM.pokeElemOff diagsP v (rowOff + k)
                                   writeRef curRef nxtRaw
                                   writeRef nxtRef curRaw
+                        withIterKernel =
+                          if allB0
+                            then withJanusCUDAWithBounds
+                            else withJanusCUDACooperativeWithBounds
                     withCuDeviceArray nScratch $ \dScratch ->
                       withCuDeviceArray ctxBytes $ \dCtx ->
                         withCuDeviceArray bufBytes $ \dBufA ->
@@ -8900,7 +9229,7 @@ evalIterateCUDA buildCfg cfg dEnv variantInputs inNames ctxSize stSize diagSize 
                               withCuDeviceArray allDiagsBytes $ \dDiags ->
                                 withDevicePtrArray [dTBox, dCtx, dBufA, dBufB] $ \dInArr ->
                                   withDevicePtrArray [dDiags] $ \dOutArr ->
-                                    withJanusCUDACooperativeWithBounds feats mBoundsCoop False dev ctx buildCfg coopKernel $ \launchFn -> do
+                                    withIterKernel feats mBoundsCoop False dev ctx buildCfg coopKernel $ \launchFn -> do
                                       when (ctxSize > 0) $
                                         cuMemcpyHtoD dCtx (castPtr ctxPtr) (fromIntegral (ctxSize * elemSize))
                                       when (stSize > 0) $
