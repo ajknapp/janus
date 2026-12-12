@@ -1857,7 +1857,7 @@ collectItemEvents env = \case
     StmComputedGoto {} -> (env, [opaqueEvent])
     StmCUDAAsk {} -> (env, [])
     StmSync {} -> (env, [])
-    StmFixCall {} -> (env, [opaqueEvent])
+    StmFixCall {} -> (env, [opaqueEvent {meThreadPred = aePred env}])
   ItemWithRefPtr _ vid b ->
     let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
      in (env, collectBlockAllEvents envIn b)
@@ -2655,7 +2655,7 @@ solveAndRewriteSyncBlock hints isRoot blk0 =
           pure (env, st')
         StmCUDAAsk {} -> pure (env, st)
         StmFixCall {} -> do
-          st' <- recordEvent env opaqueEvent st
+          st' <- recordEvent env (opaqueEvent {meThreadPred = aePred env}) st
           pure (env, st')
       ItemWithRefPtr _ vid b -> do
         let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}

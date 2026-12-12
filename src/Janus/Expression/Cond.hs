@@ -27,35 +27,41 @@ instance ExpCond (JanusCT t) where
     RVal c' <- c
     let proxify :: JanusCM (RVal a) -> Proxy a
         proxify _ = Proxy
-    JCType spec dec <- getJanusCType (proxify t)
     fn <- getFunction
-    let i = fn ^. jcfVarCounter
-        vid = Id ("x_" <> show i) noLoc
-        var = Var vid noLoc
-    modifyFunction $ \jfn ->
-      jfn
-        & jcfBlock .~ mempty
-        & jcfVarCounter +~ 1
+    modifyFunction $ \jfn -> jfn & jcfBlock .~ mempty
     RVal t' <- t
     fn' <- getFunction
-    let tassign = [BlockStm $ Exp (Just $ Assign var JustAssign t' noLoc) noLoc]
-        tblock = appendBlock (fn' ^. jcfBlock) tassign
+    let tItems = appEndo (fn' ^. jcfBlock) []
     modifyFunction $ \jfn -> jfn & jcfBlock .~ mempty
     RVal f' <- f
     fn'' <- getFunction
-    let fassign = [BlockStm $ Exp (Just $ Assign var JustAssign f' noLoc) noLoc]
-        fblock = appendBlock (fn'' ^. jcfBlock) fassign
-        ini = Init vid dec Nothing Nothing [] noLoc
-        vardec = BlockDecl $ InitGroup spec [] [ini] noLoc
-        ifteStm =
-          BlockStm $
-            If
-              c'
-              (Block (appEndo tblock []) noLoc)
-              (Just $ Block (appEndo fblock []) noLoc)
-              noLoc
-    modifyFunction $ \jfn -> jfn & jcfBlock .~ appendBlock (fn ^. jcfBlock) [vardec, ifteStm]
-    pure $ RVal var
+    let fItems = appEndo (fn'' ^. jcfBlock) []
+    if null tItems && null fItems
+      then do
+        modifyFunction $ \jfn -> jfn & jcfBlock .~ (fn ^. jcfBlock)
+        pure $ RVal (Cond c' t' f' noLoc)
+      else do
+        JCType spec dec <- getJanusCType (proxify t)
+        fnCur <- getFunction
+        let i = fnCur ^. jcfVarCounter
+            vid = Id ("x_" <> show i) noLoc
+            var = Var vid noLoc
+            tassign = [BlockStm $ Exp (Just $ Assign var JustAssign t' noLoc) noLoc]
+            fassign = [BlockStm $ Exp (Just $ Assign var JustAssign f' noLoc) noLoc]
+            ini = Init vid dec Nothing Nothing [] noLoc
+            vardec = BlockDecl $ InitGroup spec [] [ini] noLoc
+            ifteStm =
+              BlockStm $
+                If
+                  c'
+                  (Block (tItems <> tassign) noLoc)
+                  (Just $ Block (fItems <> fassign) noLoc)
+                  noLoc
+        modifyFunction $ \jfn ->
+          jfn
+            & jcfVarCounter +~ 1
+            & jcfBlock .~ appendBlock (fn ^. jcfBlock) [vardec, ifteStm]
+        pure $ RVal var
 
 branchFreeCond ::
   (JanusTyped e b, ExpLet e, ExpBoolCast e b, Num (e b)) =>

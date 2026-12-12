@@ -1460,7 +1460,7 @@ collectRefAnalysisBlock = foldl goItem (Set.empty, Set.empty, Set.empty, False)
         foldl union4 (Set.empty, Set.empty, Set.empty, False) (map goTree [b2, b4, b8, b16, b32])
     goItem acc@(rds, wrs, esc, hasFx) = \case
       ItemStm stm -> case stm of
-        StmNewRef ref _ -> (rds, Set.insert (cseRefKey ref) wrs, esc, hasFx)
+        StmNewRef _ _ -> acc
         StmReadRef _ ref -> (Set.insert (cseRefKey ref) rds, wrs, esc, hasFx)
         StmWriteRef ref _ -> (rds, Set.insert (cseRefKey ref) wrs, esc, hasFx)
         StmIf _ tb fb -> union4 acc (union4 (collectRefAnalysisBlock tb) (collectRefAnalysisBlock fb))
@@ -1473,7 +1473,7 @@ collectRefAnalysisBlock = foldl goItem (Set.empty, Set.empty, Set.empty, False)
         StmComputedGoto _ arms ->
           let (rA, wA, eA, _) = foldl union4 (Set.empty, Set.empty, Set.empty, False) (map goTree arms)
            in (Set.union rds rA, Set.union wrs wA, Set.union esc eA, True)
-        StmFixCall {} -> (rds, wrs, esc, True)
+        StmFixCall {} -> acc
         _ -> acc
       ItemWithRefPtr ref _ bb ->
         union4 (rds, wrs, Set.insert (cseRefKey ref) esc, hasFx) (collectRefAnalysisBlock bb)
@@ -1485,8 +1485,9 @@ collectRefAnalysisBlock = foldl goItem (Set.empty, Set.empty, Set.empty, False)
 
 forwardRefsAndFoldCtrlBlock :: forall m e. Block m e -> (CopyMap e, Block m e)
 forwardRefsAndFoldCtrlBlock rootBlk =
-  let (_, _, escaped0, hasOpaque0) = collectRefAnalysisBlock rootBlk
-      (subFinal, _, outBlk) = goBlock escaped0 hasOpaque0 Map.empty Map.empty rootBlk
+  let (_, mutated0, escaped0, hasOpaque0) = collectRefAnalysisBlock rootBlk
+      cseStart = maxCSEVarInBlock rootBlk + 1
+      (subFinal, _, _, outBlk) = goBlock mutated0 escaped0 hasOpaque0 cseStart Map.empty Map.empty rootBlk
    in (subFinal, outBlk)
   where
     dropKeys :: Set.Set RefKey -> RefValMap e -> RefValMap e
@@ -1494,46 +1495,60 @@ forwardRefsAndFoldCtrlBlock rootBlk =
 
     goBlock ::
       Set.Set RefKey ->
+      Set.Set RefKey ->
       Bool ->
+      Int ->
       CopyMap e ->
       RefValMap e ->
       Block m e ->
-      (CopyMap e, RefValMap e, Block m e)
-    goBlock esc hasOpaque sub0 rv0 blk =
-      foldl step (sub0, rv0, Seq.empty) (toList blk)
+      (CopyMap e, RefValMap e, Int, Block m e)
+    goBlock muts esc hasOpaque nextCse0 sub0 rv0 blk =
+      foldl step (sub0, rv0, nextCse0, Seq.empty) (toList blk)
       where
-        step (sub, rv, out) item = case item of
+        step (sub, rv, nc, out) item = case item of
           ItemStm stm -> case stm of
             StmLetM vid@(VarId k tr _) cap rhs ->
               let rhs' = substExp sub rhs
                in if isTrivialSubstExp rhs'
-                    then (Map.insert k (SomeCSEExp tr rhs') sub, rv, out)
-                    else (sub, rv, out Seq.|> ItemStm (StmLetM vid cap rhs'))
+                    then (Map.insert k (SomeCSEExp tr rhs') sub, rv, nc, out)
+                    else (sub, rv, nc, out Seq.|> ItemStm (StmLetM vid cap rhs'))
             StmEffectVal vid eff args eval ->
               let args' = runIdentity (mapHArgsM (Identity . substExp sub) args)
-               in (sub, rv, out Seq.|> ItemStm (StmEffectVal vid eff args' eval))
+               in (sub, rv, nc, out Seq.|> ItemStm (StmEffectVal vid eff args' eval))
             StmEffectUnit eff args eval ->
               let args' = runIdentity (mapHArgsM (Identity . substExp sub) args)
-               in (sub, rv, out Seq.|> ItemStm (StmEffectUnit eff args' eval))
+               in (sub, rv, nc, out Seq.|> ItemStm (StmEffectUnit eff args' eval))
             StmNewRef ref mbInit ->
               let mbInit' = fmap (substExp sub) mbInit
                   rk = cseRefKey ref
-                  rv' = case mbInit' of
-                    Just v | not hasOpaque && not (Set.member rk esc) && isTrivialSubstExp v ->
-                      Map.insert rk (SomeCSEExp (cseRefTypeRep ref) v) rv
-                    _ -> Map.delete rk rv
-               in (sub, rv', out Seq.|> ItemStm (StmNewRef ref mbInit'))
+                  mReadOnlyId = case rk of
+                    RefLocal rid | not hasOpaque && not (Set.member rk esc) && not (Set.member rk muts) -> Just rid
+                    _ -> Nothing
+               in case (mbInit', mReadOnlyId) of
+                    (Just v, Just rid) ->
+                      if isTrivialSubstExp v
+                        then (sub, Map.insert rk (SomeCSEExp (cseRefTypeRep ref) v) rv, nc, out)
+                        else
+                          let trR = cseRefTypeRep ref
+                              capR = cseRefBind ref
+                              vid = VarId (VarSSA rid) trR (Just capR)
+                              rv' = Map.insert rk (SomeCSEExp trR (mkExpVar vid)) rv
+                           in (sub, rv', nc, out Seq.|> ItemStm (StmLetM vid capR v))
+                    (Just v, Nothing) | not hasOpaque && not (Set.member rk esc) && isTrivialSubstExp v ->
+                      (sub, Map.insert rk (SomeCSEExp (cseRefTypeRep ref) v) rv, nc, out Seq.|> ItemStm (StmNewRef ref mbInit'))
+                    _ ->
+                      (sub, Map.delete rk rv, nc, out Seq.|> ItemStm (StmNewRef ref mbInit'))
             StmReadRef vid@(VarId k tr _) ref ->
               let rk = cseRefKey ref
                in if not hasOpaque && not (Set.member rk esc)
                     then case Map.lookup rk rv of
                       Just (SomeCSEExp trV eV)
                         | Just Refl <- testEquality tr trV ->
-                            (Map.insert k (SomeCSEExp tr eV) sub, rv, out)
+                            (Map.insert k (SomeCSEExp tr eV) sub, rv, nc, out)
                       _ ->
                         let rv' = Map.insert rk (SomeCSEExp tr (mkExpVar vid)) rv
-                         in (sub, rv', out Seq.|> ItemStm (StmReadRef vid ref))
-                    else (sub, rv, out Seq.|> ItemStm (StmReadRef vid ref))
+                         in (sub, rv', nc, out Seq.|> ItemStm (StmReadRef vid ref))
+                    else (sub, rv, nc, out Seq.|> ItemStm (StmReadRef vid ref))
             StmWriteRef ref val ->
               let val' = substExp sub val
                   rk = cseRefKey ref
@@ -1541,34 +1556,34 @@ forwardRefsAndFoldCtrlBlock rootBlk =
                     if not hasOpaque && not (Set.member rk esc) && isTrivialSubstExp val'
                       then Map.insert rk (SomeCSEExp (cseRefTypeRep ref) val') rv
                       else Map.delete rk rv
-               in (sub, rv', out Seq.|> ItemStm (StmWriteRef ref val'))
+               in (sub, rv', nc, out Seq.|> ItemStm (StmWriteRef ref val'))
             StmIf cond tBlk fBlk ->
               let cond' = substExp sub cond
                in case emConstVal (expMeta cond') of
                     Just (CVBool True) | not (emHasTrapOrFix (expMeta cond')) ->
-                      let (sub1, rv1, tOut) = goBlock esc hasOpaque sub rv tBlk
-                       in (sub1, rv1, out <> tOut)
+                      let (sub1, rv1, nc1, tOut) = goBlock muts esc hasOpaque nc sub rv tBlk
+                       in (sub1, rv1, nc1, out <> tOut)
                     Just (CVBool False) | not (emHasTrapOrFix (expMeta cond')) ->
-                      let (sub1, rv1, fOut) = goBlock esc hasOpaque sub rv fBlk
-                       in (sub1, rv1, out <> fOut)
+                      let (sub1, rv1, nc1, fOut) = goBlock muts esc hasOpaque nc sub rv fBlk
+                       in (sub1, rv1, nc1, out <> fOut)
                     _ ->
                       let (_, wrT, _, _) = collectRefAnalysisBlock tBlk
                           (_, wrF, _, _) = collectRefAnalysisBlock fBlk
-                          (_, _, tOut) = goBlock esc hasOpaque sub rv tBlk
-                          (_, _, fOut) = goBlock esc hasOpaque sub rv fBlk
+                          (_, _, nc1, tOut) = goBlock muts esc hasOpaque nc sub rv tBlk
+                          (_, _, nc2, fOut) = goBlock muts esc hasOpaque nc1 sub rv fBlk
                           rvAfter = dropKeys (Set.union wrT wrF) rv
-                       in (sub, rvAfter, out Seq.|> ItemStm (StmIf cond' tOut fOut))
+                       in (sub, rvAfter, nc2, out Seq.|> ItemStm (StmIf cond' tOut fOut))
             StmWhile cond ref bodyBlk ->
               let cond' = substExp sub cond
                in case emConstVal (expMeta cond') of
                     Just (CVBool False) | not (emHasTrapOrFix (expMeta cond')) ->
-                      (sub, rv, out)
+                      (sub, rv, nc, out)
                     _ ->
                       let (_, wrB, _, _) = collectRefAnalysisBlock bodyBlk
                           killSet = Set.insert (cseRefKey ref) wrB
                           rvLoop = dropKeys killSet rv
-                          (_, _, bOut) = goBlock esc hasOpaque sub rvLoop bodyBlk
-                       in (sub, rvLoop, out Seq.|> ItemStm (StmWhile cond' ref bOut))
+                          (_, _, nc1, bOut) = goBlock muts esc hasOpaque nc sub rvLoop bodyBlk
+                       in (sub, rvLoop, nc1, out Seq.|> ItemStm (StmWhile cond' ref bOut))
             StmRange h lo hi vid@(VarId vk tr _) bodyBlk ->
               let lo' = substExp sub lo
                   hi' = substExp sub hi
@@ -1577,63 +1592,77 @@ forwardRefsAndFoldCtrlBlock rootBlk =
                in case (emConstVal (expMeta lo'), emConstVal (expMeta hi')) of
                     (Just (CVInt l), Just (CVInt u))
                       | noTrap && l >= u ->
-                          (sub, rv, out)
+                          (sub, rv, nc, out)
                       | noTrap && l + stepSz >= u ->
                           if isTrivialSubstExp lo'
                             then
-                              let (sub1, rv1, bOut) = goBlock esc hasOpaque (Map.insert vk (SomeCSEExp tr lo') sub) rv bodyBlk
-                               in (Map.delete vk sub1, rv1, out <> bOut)
+                              let (sub1, rv1, nc1, bOut) = goBlock muts esc hasOpaque nc (Map.insert vk (SomeCSEExp tr lo') sub) rv bodyBlk
+                               in (Map.delete vk sub1, rv1, nc1, out <> bOut)
                             else
-                              let (sub1, rv1, bOut) = goBlock esc hasOpaque sub rv bodyBlk
-                               in (sub1, rv1, (out Seq.|> ItemStm (StmLetM vid BindInt64 lo')) <> bOut)
+                              let (sub1, rv1, nc1, bOut) = goBlock muts esc hasOpaque nc sub rv bodyBlk
+                               in (sub1, rv1, nc1, (out Seq.|> ItemStm (StmLetM vid BindInt64 lo')) <> bOut)
                     _ ->
                       let (_, wrB, _, _) = collectRefAnalysisBlock bodyBlk
                           rvLoop = dropKeys wrB rv
-                          (_, _, bOut) = goBlock esc hasOpaque sub rvLoop bodyBlk
-                       in (sub, rvLoop, out Seq.|> ItemStm (StmRange h lo' hi' vid bOut))
+                          (_, _, nc1, bOut) = goBlock muts esc hasOpaque nc sub rvLoop bodyBlk
+                       in (sub, rvLoop, nc1, out Seq.|> ItemStm (StmRange h lo' hi' vid bOut))
             StmSwitch tag cases defBlk ->
               let tag' = substExp sub tag
                   wrAll = Set.unions ((\(_, w, _, _) -> w) (collectRefAnalysisBlock defBlk) : [(\(_, w, _, _) -> w) (collectRefAnalysisBlock b) | (_, b) <- cases])
-                  cases' = [(k, thd3 (goBlock esc hasOpaque sub rv b)) | (k, b) <- cases]
-                  defBlk' = thd3 (goBlock esc hasOpaque sub rv defBlk)
-               in (sub, dropKeys wrAll rv, out Seq.|> ItemStm (StmSwitch tag' cases' defBlk'))
+                  (nc1, casesRev) =
+                    foldl'
+                      (\(cAcc, acc) (k, b) -> let (_, _, c', b') = goBlock muts esc hasOpaque cAcc sub rv b in (c', (k, b') : acc))
+                      (nc, [])
+                      cases
+                  cases' = reverse casesRev
+                  (_, _, nc2, defBlk') = goBlock muts esc hasOpaque nc1 sub rv defBlk
+               in (sub, dropKeys wrAll rv, nc2, out Seq.|> ItemStm (StmSwitch tag' cases' defBlk'))
             StmComputedGoto initIdx arms ->
               let initIdx' = substExp sub initIdx
-                  goTree = \case
+                  goTree cAcc = \case
                     ProgLinear armBlk retExp ->
-                      let (subArm, _, armBlk') = goBlock esc True sub Map.empty armBlk
-                       in ProgLinear armBlk' (substExp subArm retExp)
+                      let (subArm, _, c', armBlk') = goBlock muts esc True cAcc sub Map.empty armBlk
+                       in (c', ProgLinear armBlk' (substExp subArm retExp))
                     ProgOptimalGang tr b2 b4 b8 b16 b32 ->
-                      ProgOptimalGang tr (goTree b2) (goTree b4) (goTree b8) (goTree b16) (goTree b32)
-               in (sub, Map.empty, out Seq.|> ItemStm (StmComputedGoto initIdx' (map goTree arms)))
+                      let (c2, b2') = goTree cAcc b2
+                          (c4, b4') = goTree c2 b4
+                          (c8, b8') = goTree c4 b8
+                          (c16, b16') = goTree c8 b16
+                          (c32, b32') = goTree c16 b32
+                       in (c32, ProgOptimalGang tr b2' b4' b8' b16' b32')
+                  (nc1, armsRev) =
+                    foldl'
+                      (\(cAcc, acc) a -> let (c', a') = goTree cAcc a in (c', a' : acc))
+                      (nc, [])
+                      arms
+               in (sub, Map.empty, nc1, out Seq.|> ItemStm (StmComputedGoto initIdx' (reverse armsRev)))
             StmCUDAAsk ti ->
-              (sub, rv, out Seq.|> ItemStm (StmCUDAAsk ti))
+              (sub, rv, nc, out Seq.|> ItemStm (StmCUDAAsk ti))
             StmSync k ->
-              (sub, rv, out Seq.|> ItemStm (StmSync k))
+              (sub, rv, nc, out Seq.|> ItemStm (StmSync k))
             StmFixCall vid mfd args ->
               let args' = runIdentity (mapHArgsM (Identity . substExp sub) args)
-               in (sub, Map.empty, out Seq.|> ItemStm (StmFixCall vid mfd args'))
+               in (sub, rv, nc, out Seq.|> ItemStm (StmFixCall vid mfd args'))
           ItemWithRefPtr ref vid innerBlk ->
-            let (sub1, rv1, innerOut) = goBlock esc hasOpaque sub (Map.delete (cseRefKey ref) rv) innerBlk
-             in (sub1, Map.delete (cseRefKey ref) rv1, out Seq.|> ItemWithRefPtr ref vid innerOut)
+            let (sub1, rv1, nc1, innerOut) = goBlock muts esc hasOpaque nc sub (Map.delete (cseRefKey ref) rv) innerBlk
+             in (sub1, Map.delete (cseRefKey ref) rv1, nc1, out Seq.|> ItemWithRefPtr ref vid innerOut)
           ItemWithString s vid innerBlk ->
-            let (sub1, rv1, innerOut) = goBlock esc hasOpaque sub rv innerBlk
-             in (sub1, rv1, out Seq.|> ItemWithString s vid innerOut)
+            let (sub1, rv1, nc1, innerOut) = goBlock muts esc hasOpaque nc sub rv innerBlk
+             in (sub1, rv1, nc1, out Seq.|> ItemWithString s vid innerOut)
           ItemWithSharedArray pn vid innerBlk ->
-            let (sub1, rv1, innerOut) = goBlock esc hasOpaque sub rv innerBlk
-             in (sub1, rv1, out Seq.|> ItemWithSharedArray pn vid innerOut)
+            let (sub1, rv1, nc1, innerOut) = goBlock muts esc hasOpaque nc sub rv innerBlk
+             in (sub1, rv1, nc1, out Seq.|> ItemWithSharedArray pn vid innerOut)
           ItemWithStackBytes nb vid innerBlk ->
-            let (sub1, rv1, innerOut) = goBlock esc hasOpaque sub rv innerBlk
-             in (sub1, rv1, out Seq.|> ItemWithStackBytes nb vid innerOut)
+            let (sub1, rv1, nc1, innerOut) = goBlock muts esc hasOpaque nc sub rv innerBlk
+             in (sub1, rv1, nc1, out Seq.|> ItemWithStackBytes nb vid innerOut)
           ItemOptimalGang tr b2 b4 b8 b16 b32 ->
             let wrAll = Set.unions [(\(_, w, _, _) -> w) (collectRefAnalysisBlock b) | b <- [b2, b4, b8, b16, b32]]
-                b2' = thd3 (goBlock esc hasOpaque sub rv b2)
-                b4' = thd3 (goBlock esc hasOpaque sub rv b4)
-                b8' = thd3 (goBlock esc hasOpaque sub rv b8)
-                b16' = thd3 (goBlock esc hasOpaque sub rv b16)
-                b32' = thd3 (goBlock esc hasOpaque sub rv b32)
-             in (sub, dropKeys wrAll rv, out Seq.|> ItemOptimalGang tr b2' b4' b8' b16' b32')
-        thd3 (_, _, z) = z
+                (_, _, nc2, b2') = goBlock muts esc hasOpaque nc sub rv b2
+                (_, _, nc4, b4') = goBlock muts esc hasOpaque nc2 sub rv b4
+                (_, _, nc8, b8') = goBlock muts esc hasOpaque nc4 sub rv b8
+                (_, _, nc16, b16') = goBlock muts esc hasOpaque nc8 sub rv b16
+                (_, _, nc32, b32') = goBlock muts esc hasOpaque nc16 sub rv b32
+             in (sub, dropKeys wrAll rv, nc32, out Seq.|> ItemOptimalGang tr b2' b4' b8' b16' b32')
 
 elimDeadLocalRefs :: forall m e. Block m e -> Block m e
 elimDeadLocalRefs rootBlk =
@@ -1737,7 +1766,11 @@ elimDeadPureLetM retLive rootBlk =
         StmComputedGoto {} -> (live, item Seq.<| out)
         StmCUDAAsk {} -> (live, item Seq.<| out)
         StmSync {} -> (live, item Seq.<| out)
-        StmFixCall {} -> (live, item Seq.<| out)
+        StmFixCall vids _ args ->
+          let delVids :: forall rs. HArgs (VarId e) rs -> Set.Set VarKey -> Set.Set VarKey
+              delVids HNil s = s
+              delVids (HCons v vs) s = delVids vs (Set.delete (vidKey v) s)
+           in (Set.union (hargsFVs args) (delVids vids live), item Seq.<| out)
       ItemWithRefPtr ref vid bb ->
         let (lb, bb') = goBlock live bb
          in (Set.delete (vidKey vid) lb, ItemWithRefPtr ref vid bb' Seq.<| out)
@@ -1989,14 +2022,8 @@ maxCSEVarInExp expr =
     (-1)
     (Set.toList (emFreeVars (expMeta expr)))
 
-maxCSEVarInTree :: forall m e r. (CSEReturn e r) => ProgTree m e r -> Int
-maxCSEVarInTree = \case
-  ProgLinear blk r ->
-    let mBlk = foldl max (-1) (fmap maxCSEItem (toList blk))
-        mRet = getConst (traverseCSEReturn @e @r (\e -> Const [maxCSEVarInExp e]) r)
-     in foldl max mBlk mRet
-  ProgOptimalGang _ b2 b4 b8 b16 b32 ->
-    maximum (map maxCSEVarInTree [b2, b4, b8, b16, b32])
+maxCSEVarInBlock :: forall m e. Block m e -> Int
+maxCSEVarInBlock blk = foldl max (-1) (fmap maxCSEItem (toList blk))
   where
     maxCSEBlk b = foldl max (-1) (fmap maxCSEItem (toList b))
     maxCSEHArgs :: HArgs (CSEExp e) ts -> Int
@@ -2018,7 +2045,7 @@ maxCSEVarInTree = \case
           maximum (maxCSEVarInExp tag : maxCSEBlk defB : [maxCSEBlk b | (_, b) <- cs])
         StmComputedGoto initIdx arms ->
           let maxArm = \case
-                ProgLinear blk retExp -> max (maxCSEBlk blk) (maxCSEVarInExp retExp)
+                ProgLinear blk' retExp -> max (maxCSEBlk blk') (maxCSEVarInExp retExp)
                 ProgOptimalGang _ b2 b4 b8 b16 b32 ->
                   maximum [maxArm b2, maxArm b4, maxArm b8, maxArm b16, maxArm b32]
            in maximum (maxCSEVarInExp initIdx : map maxArm arms)
@@ -2031,6 +2058,15 @@ maxCSEVarInTree = \case
       ItemWithStackBytes _ _ b -> maxCSEBlk b
       ItemOptimalGang _ b2 b4 b8 b16 b32 ->
         maximum [maxCSEBlk b2, maxCSEBlk b4, maxCSEBlk b8, maxCSEBlk b16, maxCSEBlk b32]
+
+maxCSEVarInTree :: forall m e r. (CSEReturn e r) => ProgTree m e r -> Int
+maxCSEVarInTree = \case
+  ProgLinear blk r ->
+    let mBlk = maxCSEVarInBlock blk
+        mRet = getConst (traverseCSEReturn @e @r (\e -> Const [maxCSEVarInExp e]) r)
+     in foldl max mBlk mRet
+  ProgOptimalGang _ b2 b4 b8 b16 b32 ->
+    maximum (map maxCSEVarInTree [b2, b4, b8, b16, b32])
 
 -- | Instantiate an optimized `ProgTree` inside an outer `CSEM` context (applying
 -- any parameter substitutions and remapping local `VarSSA` / `VarCSE` / `RefLocal`

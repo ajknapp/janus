@@ -143,9 +143,9 @@ x86FmaOp fn128 fn256 fn512 scalarFallback (JanusC ma) (JanusC mb) (JanusC mc) =
     RVal ea0 <- ma
     RVal eb0 <- mb
     RVal ec0 <- mc
-    ea <- emitLocalVal ty ea0
-    eb <- emitLocalVal ty eb0
-    ec <- emitLocalVal ty ec0
+    ea <- emitLocalIfExpr ty ea0
+    eb <- emitLocalIfExpr ty eb0
+    ec <- emitLocalIfExpr ty ec0
     let b = simdBytes (Proxy @n) (Proxy @a)
         pa = Proxy @a
         fma256Half ty256 x y z =

@@ -32,7 +32,7 @@ import Crypto.Hash.SHA256 as SHA256
 import qualified Data.ByteString as BS
 import qualified Data.ByteString.Base16 as B16
 import Data.ByteString.Char8 (unpack)
-import Data.Char (isAlphaNum)
+import Data.Char (isAlphaNum, isSpace)
 import Data.Coerce
 import Data.Complex
 import Data.Data (Data, gmapQ)
@@ -396,6 +396,11 @@ cleanupFuncBlock (Params ps _ _) items0 =
          in (Comment s body' loc, c)
       other -> (other, False)
 
+-- | Remove blank lines emitted by @language-c-quote@ between adjacent
+-- declarations and statements inside a single function body.
+stripBodyBlankLines :: String -> String
+stripBodyBlankLines = intercalate "\n" . filter (not . all isSpace) . lines
+
 renderJCFunc :: JCFunc -> String
 renderJCFunc (JCFunc fname headerSet typedefList _ funcSet (Just (JCType spec dec)) params block e _ _ sharedPeak emitCudaArena) =
   let headerSet' = if emitCudaArena && sharedPeak > 0 then Set.insert "stdint.h" headerSet else headerSet
@@ -428,7 +433,7 @@ renderJCFunc (JCFunc fname headerSet typedefList _ funcSet (Just (JCType spec de
           | emitCudaArena && sharedPeak > 0
         ]
       itemsClean = arenaDecl <> cleanupFuncBlock params (appEndo block' [])
-      body = pretty 120 $ ppr $ Func spec (Id fname noLoc) dec params itemsClean noLoc
+      body = stripBodyBlankLines $ pretty 120 $ ppr $ Func spec (Id fname noLoc) dec params itemsClean noLoc
       externCBegin = "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n"
       externCEnd = "\n\n#ifdef __cplusplus\n}\n#endif\n"
    in headers <> ['\n' | not (null headers)] <> externCBegin <> typedefs <> ['\n' | not (null typedefs)] <> protos <> ['\n' | not (null protos)] <> body <> externCEnd
@@ -492,7 +497,7 @@ renderJCProgram entryName funcs =
                 | emitCudaArena && sharedPeak > 0
               ]
             itemsClean = arenaDecl <> cleanupFuncBlock params (appEndo block' [])
-         in pretty 120 $ ppr $ Func spec' (Id fname noLoc) dec params itemsClean noLoc
+         in stripBodyBlankLines $ pretty 120 $ ppr $ Func spec' (Id fname noLoc) dec params itemsClean noLoc
       renderBody _ = error "renderJCProgram: function has no type specified!"
       bodies = intercalate "\n\n" (map renderBody orderedFuncs)
       externCBegin = "#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n"
@@ -1236,6 +1241,12 @@ emitLocalVal (JCType spec dec) rhs = do
           & jcfVarCounter +~ 1
   modify $ \st -> st & ix fname .~ fn'
   pure (Var vid noLoc)
+
+-- | Bind @rhs@ to a fresh SSA local variable only when @rhs@ is not already
+-- an immutable SSA local variable (@x_*@) of matching type.
+emitLocalIfExpr :: JCType -> Exp -> JanusCMT t Exp
+emitLocalIfExpr _ v@(Var (Id ('x' : '_' : _) _) _) = pure v
+emitLocalIfExpr ty rhs = emitLocalVal ty rhs
 
 --------------------------------------------------------------------------------
 -- Scalar C Type & Literal Instances

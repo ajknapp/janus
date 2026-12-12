@@ -655,13 +655,16 @@ instance (ExpPtr e a, KnownJanusType e a, Typeable a) => ExpPtr (CSEExp e) a whe
           (HCons p (HCons i HNil))
           (\(HCons vp (HCons vi HNil)) -> ptrAdd vp vi)
   ptrIndex p i =
-    mkExpOp
-      "ExpPtr.ptrIndex"
-      [encodeTypeRep (TR.typeRep @(Ptr a))]
-      False
-      (Just (TR.typeRep @(Ptr a), BindPtrOf (BindDirect @e @a)))
-      (HCons p (HCons i HNil))
-      (\(HCons vp (HCons vi HNil)) -> ptrIndex vp vi)
+    case emConstVal (expMeta i) of
+      Just (CVInt 0) -> p
+      _ ->
+        mkExpOp
+          "ExpPtr.ptrIndex"
+          [encodeTypeRep (TR.typeRep @(Ptr a))]
+          False
+          (Just (TR.typeRep @(Ptr a), BindPtrOf (BindDirect @e @a)))
+          (HCons p (HCons i HNil))
+          (\(HCons vp (HCons vi HNil)) -> ptrIndex vp vi)
 
 instance (ExpPtrWord e) => ExpPtrWord (CSEExp e) where
   ptrToWord64Expr p =

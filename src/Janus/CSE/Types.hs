@@ -978,6 +978,10 @@ mkExpCond tr cap c t f eval =
   case emConstVal (expMeta c) of
     Just (CVBool True) -> t
     Just (CVBool False) -> f
+    _
+      | emDigest (expMeta t) == emDigest (expMeta f)
+          && not (emHasTrapOrFix (expMeta c)) ->
+          t
     _ ->
       let mbBind = Just (tr, cap)
           d =

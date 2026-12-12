@@ -357,7 +357,7 @@ emitLaneLoopUn bodyFn va = do
   aa <- emitUninitLocal arrTy
   ar <- emitUninitLocal arrTy
   resVar <- getJanusCType (Proxy @(SIMDVector LinuxX86_64C n a)) >>= emitUninitLocal
-  va' <- getJanusCType (Proxy @(SIMDVector LinuxX86_64C n a)) >>= (`emitLocalVal` va)
+  va' <- getJanusCType (Proxy @(SIMDVector LinuxX86_64C n a)) >>= (`emitLocalIfExpr` va)
   emitStmt $ Exp (Just $ cCall "memcpy" [aa, UnOp AddrOf va' noLoc, signedIntConst bytes]) noLoc
   forM_ [0 .. lanes - 1] $ \i -> do
     let idx = signedIntConst i
@@ -471,8 +471,8 @@ liftX86Bin512 f128 mf256 mf512 (JanusC ma) (JanusC mb) =
     fs <- askX86Features
     RVal ea0 <- ma
     RVal eb0 <- mb
-    ea <- emitLocalVal ty ea0
-    eb <- emitLocalVal ty eb0
+    ea <- emitLocalIfExpr ty ea0
+    eb <- emitLocalIfExpr ty eb0
     let b = simdBytes (Proxy @n) (Proxy @a)
         pa = Proxy @a
     r <- case b of
@@ -519,7 +519,7 @@ liftX86Un512 f128 mf256 mf512 (JanusC ma) =
     ty <- getJanusCType (Proxy @(SIMDVector LinuxX86_64C n a))
     fs <- askX86Features
     RVal ea0 <- ma
-    ea <- emitLocalVal ty ea0
+    ea <- emitLocalIfExpr ty ea0
     let b = simdBytes (Proxy @n) (Proxy @a)
         pa = Proxy @a
     r <- case b of
@@ -644,7 +644,7 @@ instance (SIMDShape n a, CPUSIMDElem a) => ExpSIMDVec LinuxX86_64C n a where
     fs <- askX86Features
     RVal s0 <- ms
     let sTy = namedCType (simdElemCTypeName (Proxy @a))
-    s <- emitLocalVal sTy s0
+    s <- emitLocalIfExpr sTy s0
     let b = simdBytes (Proxy @n) (Proxy @a)
         pa = Proxy @a
         mkSplat256 ty256 =

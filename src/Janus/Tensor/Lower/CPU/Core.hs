@@ -170,8 +170,10 @@ module Janus.Tensor.Lower.CPU.Core
     copyFrozenMTabWithPost,
     copySTMultiOutsCPU,
     stMultiOutDigestsList,
+    stMultiOutSpecsTag,
+    withOutlinePtrs,
+    analyzeSTOutline,
     SimdHoistItem (..),
-
     -- * Direct In-Janus Lowering (CPU / Argobots / DejaFu / Embedded)
     PreparedNode (..),
     prepareNodeCPU,
@@ -9068,9 +9070,12 @@ stMultiOutSpecsTag dEnv = go
     elemProxy _ = Proxy
     go :: forall os. STOutSpecs os -> String
     go STONil = ""
-    go s@(STOCons sh tid rest) =
-      show tid <> ":" <> show sh <> ":" <> show (sixEvalSize dEnv sh) <> ":" <> show (typeRep (elemProxy s)) <> "," <> go rest
+    go s@(STOCons sh _ rest) =
+      show sh <> ":" <> show (sixEvalSize dEnv sh) <> ":" <> show (typeRep (elemProxy s)) <> "," <> go rest
 
+stMultiOutTids :: STOutSpecs outs -> [Int]
+stMultiOutTids STONil = []
+stMultiOutTids (STOCons _ tid rest) = tid : stMultiOutTids rest
 -- | Structural fingerprint and external buffer capture for outlining repeated
 -- monomorphic 'ClusterRunST' \/ 'ClusterRunSTMulti' helpers (e.g. repeated
 -- Cholesky\/LU\/TRSM calls across unrolled optimization steps) into a single
@@ -9081,11 +9086,12 @@ analyzeSTOutline ::
   CompileConfig ->
   LowerEnv m e ->
   [Digest] -> -- output digests
+  [Int] -> -- output mtab IDs (canonicalized alongside statement mtab IDs)
   STMTabPlan ->
   [STStmt] ->
   String -> -- type/header tag
   Maybe (String, [e (Ptr Word8)], [(Digest, Either Int Int)], [(Text.Text, Either Int Int)], [(Digest, Digest)])
-analyzeSTOutline cfg env outDigs stPlan stms hdrTag
+analyzeSTOutline cfg env outDigs outTids stPlan stms hdrTag
   | estSTStmtsWork (leDimEnv env) stms < 48 = Nothing
   | any (isJust . digestLayoutInfo env) outDigs = Nothing
   | not (all canResolveOutDig outDigs) = Nothing
@@ -9118,19 +9124,54 @@ analyzeSTOutline cfg env outDigs stPlan stms hdrTag
             NAnnotate {} -> True
             NReindex {} -> True
             _ -> False
+          canonInt ::
+            ( (Map.Map Digest Int, [e (Ptr Word8)], [(Digest, Either Int Int)], [(Text.Text, Either Int Int)], [(Digest, Digest)], Bool, IM.IntMap Int, IM.IntMap Int, IM.IntMap Int, IM.IntMap Int) ->
+              IM.IntMap Int
+            ) ->
+            ( IM.IntMap Int ->
+              (Map.Map Digest Int, [e (Ptr Word8)], [(Digest, Either Int Int)], [(Text.Text, Either Int Int)], [(Digest, Digest)], Bool, IM.IntMap Int, IM.IntMap Int, IM.IntMap Int, IM.IntMap Int) ->
+              (Map.Map Digest Int, [e (Ptr Word8)], [(Digest, Either Int Int)], [(Text.Text, Either Int Int)], [(Digest, Digest)], Bool, IM.IntMap Int, IM.IntMap Int, IM.IntMap Int, IM.IntMap Int)
+            ) ->
+            Int ->
+            State (Map.Map Digest Int, [e (Ptr Word8)], [(Digest, Either Int Int)], [(Text.Text, Either Int Int)], [(Digest, Digest)], Bool, IM.IntMap Int, IM.IntMap Int, IM.IntMap Int, IM.IntMap Int) Int
+          canonInt getter setter k = do
+            st <- gets id
+            let m = getter st
+            case IM.lookup k m of
+              Just c -> pure c
+              Nothing -> do
+                let c = IM.size m
+                modify' (setter (IM.insert k c m))
+                pure c
+          canonTid =
+            canonInt
+              (\(_, _, _, _, _, _, tm, _, _, _) -> tm)
+              (\tm (a, b, c, d, f, g, _, rm, xm, sm) -> (a, b, c, d, f, g, tm, rm, xm, sm))
+          canonRid =
+            canonInt
+              (\(_, _, _, _, _, _, _, rm, _, _) -> rm)
+              (\rm (a, b, c, d, f, g, tm, _, xm, sm) -> (a, b, c, d, f, g, tm, rm, xm, sm))
+          canonIx =
+            canonInt
+              (\(_, _, _, _, _, _, _, _, xm, _) -> xm)
+              (\xm (a, b, c, d, f, g, tm, rm, _, sm) -> (a, b, c, d, f, g, tm, rm, xm, sm))
+          canonSVar =
+            canonInt
+              (\(_, _, _, _, _, _, _, _, _, sm) -> sm)
+              (\sm (a, b, c, d, f, g, tm, rm, xm, _) -> (a, b, c, d, f, g, tm, rm, xm, sm))
           goNode ::
             forall j b.
             (TensorScalar b) =>
             Bool ->
             RawNode j b ->
-            State (Map.Map Digest Int, [e (Ptr Word8)], [(Digest, Either Int Int)], [(Text.Text, Either Int Int)], [(Digest, Digest)], Bool) String
+            State (Map.Map Digest Int, [e (Ptr Word8)], [(Digest, Either Int Int)], [(Text.Text, Either Int Int)], [(Digest, Digest)], Bool, IM.IntMap Int, IM.IntMap Int, IM.IntMap Int, IM.IntMap Int) String
           goNode allowConstFill nd
             | allowConstFill, isJust (constFillOfNode nd) =
                 pure ("CF:" <> show (rawNodeDigest nd))
             | otherwise =
                 case tryResolveNode nd of
                   Nothing -> do
-                    modify' (\(m, ps, db, ib, al, _) -> (m, ps, db, ib, al, False))
+                    modify' (\(m, ps, db, ib, al, _, tm, rm, xm, sm) -> (m, ps, db, ib, al, False, tm, rm, xm, sm))
                     pure "BAD"
                   Just (canonD, p) -> do
                     let origD = rawNodeDigest nd
@@ -9139,92 +9180,41 @@ analyzeSTOutline cfg env outDigs stPlan stms hdrTag
                       Just oIdx -> do
                         let oDig = outDigs !! oIdx
                             addAl al = if not (isWrapperNode nd) && origD /= oDig then (origD, oDig) : al else al
-                        modify' $ \(m, ps, db, ib, al, ok) ->
+                        modify' $ \(m, ps, db, ib, al, ok, tm, rm, xm, sm) ->
                           let ib' = maybe ib (\nm -> (nm, Left oIdx) : ib) mNm
-                           in (m, ps, (origD, Left oIdx) : db, ib', addAl al, ok)
+                           in (m, ps, (origD, Left oIdx) : db, ib', addAl al, ok, tm, rm, xm, sm)
                         pure ("OUT:" <> show oIdx)
                       Nothing -> do
-                        (extM, curPs, db, ib, al, ok) <- gets id
+                        (extM, curPs, db, ib, al, ok, tm, rm, xm, sm) <- gets id
                         case Map.lookup canonD extM of
                           Just slot -> do
                             let ib' = maybe ib (\nm -> (nm, Right slot) : ib) mNm
-                            modify' (\_ -> (extM, curPs, (origD, Right slot) : db, ib', al, ok))
+                            modify' (\_ -> (extM, curPs, (origD, Right slot) : db, ib', al, ok, tm, rm, xm, sm))
                             pure ("EXT:" <> show slot)
                           Nothing -> do
                             let slot = Map.size extM
                                 ib' = maybe ib (\nm -> (nm, Right slot) : ib) mNm
-                            modify' (\_ -> (Map.insert canonD slot extM, curPs <> [p], (origD, Right slot) : db, ib', al, ok))
+                            modify' (\_ -> (Map.insert canonD slot extM, curPs <> [p], (origD, Right slot) : db, ib', al, ok, tm, rm, xm, sm))
                             pure ("EXT:" <> show slot)
-          exprHasIdx :: forall c. RawExpr c -> Bool
-          exprHasIdx = \case
-            EIndex {} -> True
-            EOrd _ ix -> ixHasIdx ix
-            EUnOp _ _ x -> exprHasIdx x
-            EBinOp _ _ x y -> exprHasIdx x || exprHasIdx y
-            ECmp _ _ x y -> exprHasIdx x || exprHasIdx y
-            ESelect _ c t f -> exprHasIdx c || exprHasIdx t || exprHasIdx f
-            EIf _ c t f -> exprHasIdx c || exprHasIdx t || exprHasIdx f
-            ELet _ _ r b -> exprHasIdx r || exprHasIdx b
-            ECast _ x -> exprHasIdx x
-            ERealPart _ x -> exprHasIdx x
-            EImagPart _ x -> exprHasIdx x
-            EMkComplex _ r i -> exprHasIdx r || exprHasIdx i
-            EReduce _ _ _ _ b -> exprHasIdx b
-            EScalarPrim _ _ args -> hHasIdx args
-            EAnnotate _ _ x -> exprHasIdx x
-            EReadMTab _ _ _ ix -> ixHasIdx ix
-            ERunSTScalar _ (STProgram ss r) -> any stHasIdx ss || exprHasIdx r
-            EGuardedAffine _ _ ix _ b -> ixHasIdx ix || exprHasIdx b
-            _ -> False
-          ixHasIdx :: forall k. IxExpr k -> Bool
-          ixHasIdx = \case
-            RIxPair a b -> ixHasIdx a || ixHasIdx b
-            RIxFst p -> ixHasIdx p
-            RIxSnd p -> ixHasIdx p
-            RIxInL _ a -> ixHasIdx a
-            RIxInR _ b -> ixHasIdx b
-            RIxTag _ a -> ixHasIdx a
-            RIxUntag a -> ixHasIdx a
-            RIxApplyIso _ a -> ixHasIdx a
-            RIxApplyPrism _ a -> ixHasIdx a
-            RIxFromOrd _ e -> exprHasIdx e
-            _ -> False
-          hHasIdx :: forall ts. HExprArgs ts -> Bool
-          hHasIdx HANil = False
-          hHasIdx (HACons e r) = exprHasIdx e || hHasIdx r
-          slHasIdx :: forall c. STMTabSlice c -> Bool
-          slHasIdx s = any exprHasIdx [smsRowOff s, smsColOff s, smsRows s, smsCols s, smsRowStride s]
-          stHasIdx = \case
-            STNewRef _ e -> exprHasIdx e
-            STWriteRef _ e -> exprHasIdx e
-            STNewMTab {} -> True
-            STWriteMTab _ _ ix e -> ixHasIdx ix || exprHasIdx e
-            STFor _ _ ss -> any stHasIdx ss
-            STParFor _ _ ss -> any stHasIdx ss
-            STWhile c ss -> exprHasIdx c || any stHasIdx ss
-            STWhen c ss -> exprHasIdx c || any stHasIdx ss
-            STReduce _ _ _ e _ -> exprHasIdx e
-            STContractUpdate _ _ a b c _ -> slHasIdx a || slHasIdx b || slHasIdx c
-          failOutline :: State (Map.Map Digest Int, [e (Ptr Word8)], [(Digest, Either Int Int)], [(Text.Text, Either Int Int)], [(Digest, Digest)], Bool) String
+          failOutline :: State (Map.Map Digest Int, [e (Ptr Word8)], [(Digest, Either Int Int)], [(Text.Text, Either Int Int)], [(Digest, Digest)], Bool, IM.IntMap Int, IM.IntMap Int, IM.IntMap Int, IM.IntMap Int) String
           failOutline = do
-            modify' (\(m, ps, db, ib, al, _) -> (m, ps, db, ib, al, False))
+            modify' (\(m, ps, db, ib, al, _, tm, rm, xm, sm) -> (m, ps, db, ib, al, False, tm, rm, xm, sm))
             pure "BAD"
-          goIx :: forall k. IxExpr k -> State (Map.Map Digest Int, [e (Ptr Word8)], [(Digest, Either Int Int)], [(Text.Text, Either Int Int)], [(Digest, Digest)], Bool) String
-          goIx ix
-            | not (ixHasIdx ix) = pure ("IX:" <> show (rawExprDigest (mkOrd ix)))
-            | otherwise = case ix of
-                RIxPair a b -> (\x y -> "P(" <> x <> "," <> y <> ")") <$> goIx a <*> goIx b
-                RIxFst p -> (\x -> "F(" <> x <> ")") <$> goIx p
-                RIxSnd p -> (\x -> "S(" <> x <> ")") <$> goIx p
-                RIxInL _ a -> (\x -> "L(" <> x <> ")") <$> goIx a
-                RIxInR _ b -> (\x -> "R(" <> x <> ")") <$> goIx b
-                RIxTag _ a -> (\x -> "T(" <> x <> ")") <$> goIx a
-                RIxUntag a -> (\x -> "U(" <> x <> ")") <$> goIx a
-                RIxApplyIso {} -> failOutline
-                RIxApplyPrism {} -> failOutline
-                RIxFromOrd s e -> (\x -> "O(" <> show (sixEvalSize (leDimEnv env) s) <> "," <> x <> ")") <$> goExpr e
-                _ -> pure ("IX:" <> show (rawExprDigest (mkOrd ix)))
-          goH :: forall ts. HExprArgs ts -> State (Map.Map Digest Int, [e (Ptr Word8)], [(Digest, Either Int Int)], [(Text.Text, Either Int Int)], [(Digest, Digest)], Bool) String
+          goIx :: forall k. IxExpr k -> State (Map.Map Digest Int, [e (Ptr Word8)], [(Digest, Either Int Int)], [(Text.Text, Either Int Int)], [(Digest, Digest)], Bool, IM.IntMap Int, IM.IntMap Int, IM.IntMap Int, IM.IntMap Int) String
+          goIx = \case
+            RIxVar v s -> (\cv -> "V(" <> show cv <> "," <> show (sixEvalSize (leDimEnv env) s) <> ")") <$> canonIx v
+            RIxPair a b -> (\x y -> "P(" <> x <> "," <> y <> ")") <$> goIx a <*> goIx b
+            RIxFst p -> (\x -> "F(" <> x <> ")") <$> goIx p
+            RIxSnd p -> (\x -> "S(" <> x <> ")") <$> goIx p
+            RIxInL _ a -> (\x -> "L(" <> x <> ")") <$> goIx a
+            RIxInR _ b -> (\x -> "R(" <> x <> ")") <$> goIx b
+            RIxTag _ a -> (\x -> "T(" <> x <> ")") <$> goIx a
+            RIxUntag a -> (\x -> "U(" <> x <> ")") <$> goIx a
+            RIxApplyIso {} -> failOutline
+            RIxApplyPrism {} -> failOutline
+            RIxFromOrd s e -> (\x -> "O(" <> show (sixEvalSize (leDimEnv env) s) <> "," <> x <> ")") <$> goExpr e
+            other -> pure ("IX:" <> show (rawExprDigest (mkOrd other)))
+          goH :: forall ts. HExprArgs ts -> State (Map.Map Digest Int, [e (Ptr Word8)], [(Digest, Either Int Int)], [(Text.Text, Either Int Int)], [(Digest, Digest)], Bool, IM.IntMap Int, IM.IntMap Int, IM.IntMap Int, IM.IntMap Int) String
           goH HANil = pure ""
           goH (HACons e r) = (\x y -> x <> ";" <> y) <$> goExpr e <*> goH r
           unOpStr :: forall c. ScalarUnOp c -> String
@@ -9244,65 +9234,75 @@ analyzeSTOutline cfg env outDigs stPlan stms hdrTag
             BAdd -> "+"; BSub -> "-"; BMul -> "*"; BDiv -> "/"
             BPow -> "^"; BFMod -> "fm"; BQuot -> "q"; BRem -> "r"
             BAnd -> "&"; BOr -> "|"
-          goExpr :: forall c. RawExpr c -> State (Map.Map Digest Int, [e (Ptr Word8)], [(Digest, Either Int Int)], [(Text.Text, Either Int Int)], [(Digest, Digest)], Bool) String
-          goExpr ex
-            | not (exprHasIdx ex) = pure ("E:" <> show (rawExprDigest ex))
-            | otherwise = case ex of
-                EIndex _ nd ix -> (\n s -> "Idx(" <> n <> "," <> s <> ")") <$> goNode False nd <*> goIx ix
-                EOrd _ ix -> (\s -> "Ord(" <> s <> ")") <$> goIx ix
-                EUnOp _ op x -> (\s -> "U(" <> unOpStr op <> "," <> s <> ")") <$> goExpr x
-                EBinOp _ op x y -> (\a b -> "B(" <> binOpStr op <> "," <> a <> "," <> b <> ")") <$> goExpr x <*> goExpr y
-                ECmp _ op x y -> (\a b -> "C(" <> show op <> "," <> a <> "," <> b <> ")") <$> goExpr x <*> goExpr y
-                ESelect _ c t f -> (\a b d -> "Sel(" <> a <> "," <> b <> "," <> d <> ")") <$> goExpr c <*> goExpr t <*> goExpr f
-                EIf _ c t f -> (\a b d -> "If(" <> a <> "," <> b <> "," <> d <> ")") <$> goExpr c <*> goExpr t <*> goExpr f
-                ELet _ v r b -> (\a d -> "Let(" <> show v <> "," <> a <> "," <> d <> ")") <$> goExpr r <*> goExpr b
-                ECast _ (x :: RawExpr src) -> (\a -> "Cast(" <> show (typeRep (Proxy @src)) <> "->" <> show (typeRep (Proxy @c)) <> "," <> a <> ")") <$> goExpr x
-                ERealPart _ x -> (\a -> "Re(" <> a <> ")") <$> goExpr x
-                EImagPart _ x -> (\a -> "Im(" <> a <> ")") <$> goExpr x
-                EMkComplex _ r i -> (\a b -> "MkC(" <> a <> "," <> b <> ")") <$> goExpr r <*> goExpr i
-                EReduce _ mon sh v b -> (\a -> "Red(" <> show (msFastKind mon, msDigest mon) <> "," <> show (sixEvalSize (leDimEnv env) sh) <> "," <> show v <> "," <> a <> ")") <$> goExpr b
-                EScalarPrim _ sp args -> (\a -> "SP(" <> show (spName sp) <> "," <> a <> ")") <$> goH args
-                EAnnotate _ _ x -> goExpr x
-                EReadMTab _ tid sh ix -> (\a -> "RM(" <> show tid <> "," <> show (sixEvalSize (leDimEnv env) sh) <> "," <> a <> ")") <$> goIx ix
-                ERunSTScalar _ (STProgram ss r) -> (\a b -> "RST(" <> a <> "," <> b <> ")") <$> (intercalate ";" <$> mapM (goST False) ss) <*> goExpr r
-                EGuardedAffine {} -> failOutline
-                _ -> pure ("E:" <> show (rawExprDigest ex))
-          goSl :: forall c. STMTabSlice c -> State (Map.Map Digest Int, [e (Ptr Word8)], [(Digest, Either Int Int)], [(Text.Text, Either Int Int)], [(Digest, Digest)], Bool) String
+          goExpr :: forall c. RawExpr c -> State (Map.Map Digest Int, [e (Ptr Word8)], [(Digest, Either Int Int)], [(Text.Text, Either Int Int)], [(Digest, Digest)], Bool, IM.IntMap Int, IM.IntMap Int, IM.IntMap Int, IM.IntMap Int) String
+          goExpr = \case
+            ELit _ val -> pure ("Lit(" <> show (typeRep (Proxy @c)) <> "," <> show val <> ")")
+            EScalarVar _ v _ -> (\cv -> "SV(" <> show cv <> ")") <$> canonSVar v
+            EShapeSize _ s -> pure ("Sz(" <> show (sixEvalSize (leDimEnv env) s) <> ")")
+            EIndex _ nd ix -> (\n s -> "Idx(" <> n <> "," <> s <> ")") <$> goNode False nd <*> goIx ix
+            EOrd _ ix -> (\s -> "Ord(" <> s <> ")") <$> goIx ix
+            EUnOp _ op x -> (\s -> "U(" <> unOpStr op <> "," <> s <> ")") <$> goExpr x
+            EBinOp _ op x y -> (\a b -> "B(" <> binOpStr op <> "," <> a <> "," <> b <> ")") <$> goExpr x <*> goExpr y
+            ECmp _ op x y -> (\a b -> "C(" <> show op <> "," <> a <> "," <> b <> ")") <$> goExpr x <*> goExpr y
+            ESelect _ c t f -> (\a b d -> "Sel(" <> a <> "," <> b <> "," <> d <> ")") <$> goExpr c <*> goExpr t <*> goExpr f
+            EIf _ c t f -> (\a b d -> "If(" <> a <> "," <> b <> "," <> d <> ")") <$> goExpr c <*> goExpr t <*> goExpr f
+            ELet _ v r b -> (\cv a d -> "Let(" <> show cv <> "," <> a <> "," <> d <> ")") <$> canonSVar v <*> goExpr r <*> goExpr b
+            ECast _ (x :: RawExpr src) -> (\a -> "Cast(" <> show (typeRep (Proxy @src)) <> "->" <> show (typeRep (Proxy @c)) <> "," <> a <> ")") <$> goExpr x
+            ERealPart _ x -> (\a -> "Re(" <> a <> ")") <$> goExpr x
+            EImagPart _ x -> (\a -> "Im(" <> a <> ")") <$> goExpr x
+            EMkComplex _ r i -> (\a b -> "MkC(" <> a <> "," <> b <> ")") <$> goExpr r <*> goExpr i
+            EReduce _ mon sh v b -> (\cv a -> "Red(" <> show (msFastKind mon, msDigest mon) <> "," <> show (sixEvalSize (leDimEnv env) sh) <> "," <> show cv <> "," <> a <> ")") <$> canonIx v <*> goExpr b
+            EScalarPrim _ sp args -> (\a -> "SP(" <> show (spName sp) <> "," <> a <> ")") <$> goH args
+            EAnnotate _ _ x -> goExpr x
+            EReadSTRef _ r -> (\cr -> "RR(" <> show cr <> ")") <$> canonRid r
+            EReadMTab _ tid sh ix -> (\ct a -> "RM(" <> show ct <> "," <> show (sixEvalSize (leDimEnv env) sh) <> "," <> a <> ")") <$> canonTid tid <*> goIx ix
+            ERunSTScalar _ (STProgram ss r) -> (\a b -> "RST(" <> a <> "," <> b <> ")") <$> (intercalate ";" <$> mapM (goST False) ss) <*> goExpr r
+            EGuardedAffine {} -> failOutline
+          goSl :: forall c. STMTabSlice c -> State (Map.Map Digest Int, [e (Ptr Word8)], [(Digest, Either Int Int)], [(Text.Text, Either Int Int)], [(Digest, Digest)], Bool, IM.IntMap Int, IM.IntMap Int, IM.IntMap Int, IM.IntMap Int) String
           goSl s =
-            (\r c nr nc ld -> "Sl(" <> show (smsTabId s) <> "," <> show (smsOp s) <> "," <> intercalate "," [r, c, nr, nc, ld] <> ")")
-              <$> goExpr (smsRowOff s)
+            (\ct r c nr nc ld -> "Sl(" <> show ct <> "," <> show (smsOp s) <> "," <> intercalate "," [r, c, nr, nc, ld] <> ")")
+              <$> canonTid (smsTabId s)
+              <*> goExpr (smsRowOff s)
               <*> goExpr (smsColOff s)
               <*> goExpr (smsRows s)
               <*> goExpr (smsCols s)
               <*> goExpr (smsRowStride s)
-          goST :: Bool -> STStmt -> State (Map.Map Digest Int, [e (Ptr Word8)], [(Digest, Either Int Int)], [(Text.Text, Either Int Int)], [(Digest, Digest)], Bool) String
+          goST :: Bool -> STStmt -> State (Map.Map Digest Int, [e (Ptr Word8)], [(Digest, Either Int Int)], [(Text.Text, Either Int Int)], [(Digest, Digest)], Bool, IM.IntMap Int, IM.IntMap Int, IM.IntMap Int, IM.IntMap Int) String
           goST isTop = \case
-            STNewRef r e -> (\s -> "NR(" <> show r <> "," <> s <> ")") <$> goExpr e
-            STWriteRef r e -> (\s -> "WR(" <> show r <> "," <> s <> ")") <$> goExpr e
-            STNewMTab tid sh nd ->
+            STNewRef r e -> (\cr s -> "NR(" <> show cr <> "," <> s <> ")") <$> canonRid r <*> goExpr e
+            STWriteRef r e -> (\cr s -> "WR(" <> show cr <> "," <> s <> ")") <$> canonRid r <*> goExpr e
+            STNewMTab tid sh nd -> do
+              ct <- canonTid tid
               let isRO = isTop && IS.member tid (stmpReadOnlyIds stPlan)
                   isSkip = isTop && IS.member tid (stmpSkipInitIds stPlan) && not isRO
                   allowCF = isTop && not isRO
                   ndM = if isSkip then pure "SKIP" else goNode allowCF nd
-               in (\s -> "NM(" <> show tid <> "," <> show sh <> "," <> show (sixEvalSize (leDimEnv env) sh) <> "," <> s <> ")") <$> ndM
-            STWriteMTab tid sh ix e -> (\a b -> "WM(" <> show tid <> "," <> show (sixEvalSize (leDimEnv env) sh) <> "," <> a <> "," <> b <> ")") <$> goIx ix <*> goExpr e
-            STFor sh v ss -> (\s -> "F(" <> show (sixEvalSize (leDimEnv env) sh) <> "," <> show v <> "," <> intercalate ";" s <> ")") <$> mapM (goST False) ss
-            STParFor sh v ss -> (\s -> "PF(" <> show (sixEvalSize (leDimEnv env) sh) <> "," <> show v <> "," <> intercalate ";" s <> ")") <$> mapM (goST False) ss
+              s <- ndM
+              pure ("NM(" <> show ct <> "," <> show sh <> "," <> show (sixEvalSize (leDimEnv env) sh) <> "," <> s <> ")")
+            STWriteMTab tid sh ix e -> (\ct a b -> "WM(" <> show ct <> "," <> show (sixEvalSize (leDimEnv env) sh) <> "," <> a <> "," <> b <> ")") <$> canonTid tid <*> goIx ix <*> goExpr e
+            STFor sh v ss -> (\cv s -> "F(" <> show (sixEvalSize (leDimEnv env) sh) <> "," <> show cv <> "," <> intercalate ";" s <> ")") <$> canonIx v <*> mapM (goST False) ss
+            STParFor sh v ss -> (\cv s -> "PF(" <> show (sixEvalSize (leDimEnv env) sh) <> "," <> show cv <> "," <> intercalate ";" s <> ")") <$> canonIx v <*> mapM (goST False) ss
             STWhile c ss -> (\a b -> "W(" <> a <> "," <> intercalate ";" b <> ")") <$> goExpr c <*> mapM (goST False) ss
             STWhen c ss -> (\a b -> "Wh(" <> a <> "," <> intercalate ";" b <> ")") <$> goExpr c <*> mapM (goST False) ss
-            STReduce mon sh v e r -> (\a -> "SR(" <> show (msFastKind mon, msDigest mon) <> "," <> show (sixEvalSize (leDimEnv env) sh) <> "," <> show v <> "," <> show r <> "," <> a <> ")") <$> goExpr e
+            STReduce mon sh v e r -> (\cv a cr -> "SR(" <> show (msFastKind mon, msDigest mon) <> "," <> show (sixEvalSize (leDimEnv env) sh) <> "," <> show cv <> "," <> show cr <> "," <> a <> ")") <$> canonIx v <*> goExpr e <*> canonRid r
             STContractUpdate _ mode a b c tri ->
               (\sa sb sc -> "CU(" <> show mode <> "," <> show tri <> "," <> intercalate "," [sa, sb, sc] <> ")")
                 <$> goSl a
                 <*> goSl b
                 <*> goSl c
-          (stStrs, (_, extPs, digBinds, inpBinds, sameAl, okAll)) = runState (mapM (goST True) stms) (Map.empty, [], [], [], [], True)
+          ((stStrs, canonOutTids), (_, extPs, digBinds, inpBinds, sameAl, okAll, tidAlpha, _, _, _)) =
+            runState
+              ((,) <$> mapM (goST True) stms <*> mapM canonTid outTids)
+              (Map.empty, [], [], [], [], True, IM.empty, IM.empty, IM.empty, IM.empty)
+          mapTid t = IM.findWithDefault t t tidAlpha
           planTag =
-            show (IM.keys (stmpDirectOutIds stPlan))
+            show canonOutTids
               <> "|"
-              <> show (IS.toAscList (stmpReadOnlyIds stPlan))
+              <> show (map mapTid (IM.keys (stmpDirectOutIds stPlan)))
               <> "|"
-              <> show (IS.toAscList (stmpSkipInitIds stPlan))
+              <> show (map mapTid (IS.toAscList (stmpReadOnlyIds stPlan)))
+              <> "|"
+              <> show (map mapTid (IS.toAscList (stmpSkipInitIds stPlan)))
               <> "|"
               <> show (ccUseParallel cfg, ccEnableSIMD cfg, ccPrecisionPolicy cfg, cpuNumCores (ccHardwareProfile cfg), cpuSimdBytes (ccHardwareProfile cfg))
           fullPayload = hdrTag <> "|" <> planTag <> "|" <> intercalate ";" stStrs
@@ -9338,14 +9338,15 @@ lowerClusterPlanCPU simdDict cfg mTreeOverride extraBaseOff cplan env = do
               ClusterRunST _ (_ :: Proxy stA) dig _ True sh nElems _ (STProgram stms resId) inits _ [] _
                 | IM.null inits ->
                     let stPlan = analyzeSTMTabPlan stms (IM.singleton resId dig)
-                        hdr = "ST1|" <> show (typeRep (Proxy @stA)) <> "|" <> show sh <> "|" <> show nElems <> "|" <> show resId
-                     in fmap (\(h, _, _, _, _) -> h) (analyzeSTOutline cfg sEnv [dig] stPlan stms hdr)
+                        hdr = "ST1|" <> show (typeRep (Proxy @stA)) <> "|" <> show sh <> "|" <> show nElems
+                     in fmap (\(h, _, _, _, _) -> h) (analyzeSTOutline cfg sEnv [dig] [resId] stPlan stms hdr)
               ClusterRunSTMulti _ callD call _ inits _
                 | IM.null inits ->
                     let outDs = stMultiOutDigestsList callD (smcOuts call)
+                        outTids = stMultiOutTids (smcOuts call)
                         stPlan = analyzeSTMTabPlan (smcStmts call) (stMultiDirectOutMap callD (smcOuts call))
                         hdr = "STM|" <> show (length outDs) <> "|" <> stMultiOutSpecsTag (leDimEnv sEnv) (smcOuts call)
-                     in fmap (\(h, _, _, _, _) -> h) (analyzeSTOutline cfg sEnv outDs stPlan (smcStmts call) hdr)
+                     in fmap (\(h, _, _, _, _) -> h) (analyzeSTOutline cfg sEnv outDs outTids stPlan (smcStmts call) hdr)
               _ -> Nothing
       keyCounts :: Map.Map String Int
       keyCounts =
@@ -9364,8 +9365,8 @@ lowerClusterPlanCPU simdDict cfg mTreeOverride extraBaseOff cplan env = do
       ClusterRunST _ (_ :: Proxy stA) dig _ True sh nElems _ (STProgram stms resId) inits _ [] _
         | IM.null inits,
           let stPlan = analyzeSTMTabPlan stms (IM.singleton resId dig)
-              hdr = "ST1|" <> show (typeRep (Proxy @stA)) <> "|" <> show sh <> "|" <> show nElems <> "|" <> show resId,
-          Just (h, extPs, digBinds, inpBinds, sameAl) <- analyzeSTOutline cfg stepEnv [dig] stPlan stms hdr,
+              hdr = "ST1|" <> show (typeRep (Proxy @stA)) <> "|" <> show sh <> "|" <> show nElems,
+          Just (h, extPs, digBinds, inpBinds, sameAl) <- analyzeSTOutline cfg stepEnv [dig] [resId] stPlan stms hdr,
           Map.findWithDefault 0 h keyCounts >= 2 -> do
             let outPtrByte = withJanusType @stA @e (fromVoidPtr (toVoidPtr (lookupDigestPtr @stA dig stepEnv)) :: e (Ptr Word8))
                 extraBuf = ptrAdd (leScratch stepEnv) (fromIntegral stepExtraOff)
@@ -9410,9 +9411,10 @@ lowerClusterPlanCPU simdDict cfg mTreeOverride extraBaseOff cplan env = do
       ClusterRunSTMulti _ callD call _ inits _
         | IM.null inits,
           let outDs = stMultiOutDigestsList callD (smcOuts call)
+              outTids = stMultiOutTids (smcOuts call)
               stPlan = analyzeSTMTabPlan (smcStmts call) (stMultiDirectOutMap callD (smcOuts call))
               hdr = "STM|" <> show (length outDs) <> "|" <> stMultiOutSpecsTag (leDimEnv stepEnv) (smcOuts call),
-          Just (h, extPs, digBinds, inpBinds, sameAl) <- analyzeSTOutline cfg stepEnv outDs stPlan (smcStmts call) hdr,
+          Just (h, extPs, digBinds, inpBinds, sameAl) <- analyzeSTOutline cfg stepEnv outDs outTids stPlan (smcStmts call) hdr,
           Map.findWithDefault 0 h keyCounts >= 2 -> do
             let lookupOutBytes :: forall os. Int -> STOutSpecs os -> [e (Ptr Word8)]
                 lookupOutBytes _ STONil = []

@@ -29,9 +29,9 @@ emitX86Load :: forall n a. (SIMDShape n a) => Bool -> Exp -> JanusCM Exp
 emitX86Load aligned ptrExp = do
   fs <- askX86Features
   ty <- getJanusCType (Proxy @(SIMDVector LinuxX86_64C n a))
-  p <- emitLocalVal (JCType (DeclSpec [] [Tconst noLoc] (Tvoid noLoc) noLoc) (Ptr [] (DeclRoot noLoc) noLoc)) ptrExp
   let b = simdBytes (Proxy @n) (Proxy @a)
       tag = simdElemTag (Proxy @a)
+      constVoidPtrTy = JCType (DeclSpec [] [Tconst noLoc] (Tvoid noLoc) noLoc) (Ptr [] (DeclRoot noLoc) noLoc)
       load128 ptr128 = case tag of
         JanusElemFloat -> cCall (if aligned then "_mm_load_ps" else "_mm_loadu_ps") [cConstPtrCast "float" ptr128]
         JanusElemDouble -> cCall (if aligned then "_mm_load_pd" else "_mm_loadu_pd") [cConstPtrCast "double" ptr128]
@@ -45,35 +45,38 @@ emitX86Load aligned ptrExp = do
                   _ -> cCall (if aligned then "_mm256_load_si256" else "_mm256_loadu_si256") [cConstPtrCast "__m256i" ptr256]
              in emitLocalVal ty256 call
           else do
+            p <- emitLocalVal constVoidPtrTy ptr256
             let halfTy = namedCType (x86128RegName (Proxy @a))
-                pHi = BinOp Add (cConstPtrCast "uint8_t" ptr256) (cInt 16) noLoc
-            lo <- emitLocalVal halfTy (load128 ptr256)
+                pHi = BinOp Add (cConstPtrCast "uint8_t" p) (cInt 16) noLoc
+            lo <- emitLocalVal halfTy (load128 p)
             hi <- emitLocalVal halfTy (load128 pHi)
             emitPairStruct ty256 lo hi
   case b of
-    16 -> emitLocalVal ty (load128 p)
-    32 -> load256Half ty p
+    16 -> emitLocalVal ty (load128 ptrExp)
+    32 -> load256Half ty ptrExp
     64
       | x86Has512Reg fs (Proxy @a) ->
           let call = case tag of
-                JanusElemFloat -> cCall (if aligned then "_mm512_load_ps" else "_mm512_loadu_ps") [cConstPtrCast "float" p]
-                JanusElemDouble -> cCall (if aligned then "_mm512_load_pd" else "_mm512_loadu_pd") [cConstPtrCast "double" p]
-                _ -> cCall (if aligned then "_mm512_load_si512" else "_mm512_loadu_si512") [cConstPtrCast "__m512i" p]
+                JanusElemFloat -> cCall (if aligned then "_mm512_load_ps" else "_mm512_loadu_ps") [cConstPtrCast "float" ptrExp]
+                JanusElemDouble -> cCall (if aligned then "_mm512_load_pd" else "_mm512_loadu_pd") [cConstPtrCast "double" ptrExp]
+                _ -> cCall (if aligned then "_mm512_load_si512" else "_mm512_loadu_si512") [cConstPtrCast "__m512i" ptrExp]
            in emitLocalVal ty call
       | otherwise -> do
+          p <- emitLocalVal constVoidPtrTy ptrExp
           ty256 <- getX86Half256Type (Proxy @a)
           let pHi = BinOp Add (cConstPtrCast "uint8_t" p) (cInt 32) noLoc
           lo <- load256Half ty256 p
           hi <- load256Half ty256 pHi
           emitPairStruct ty lo hi
-    _ -> emitMemcpyLoad @(SIMDVector LinuxX86_64C n a) b p
+    _ -> do
+      p <- emitLocalVal constVoidPtrTy ptrExp
+      emitMemcpyLoad @(SIMDVector LinuxX86_64C n a) b p
 
 emitX86Store :: forall n a. (SIMDShape n a) => Bool -> Exp -> Exp -> JanusCM ()
 emitX86Store aligned ptrExp valExp = do
   fs <- askX86Features
   ty <- getJanusCType (Proxy @(SIMDVector LinuxX86_64C n a))
-  p <- emitLocalVal voidPtrType ptrExp
-  v <- emitLocalVal ty valExp
+  v <- emitLocalIfExpr ty valExp
   let b = simdBytes (Proxy @n) (Proxy @a)
       tag = simdElemTag (Proxy @a)
       store128 ptr128 val128 = case tag of
@@ -89,27 +92,29 @@ emitX86Store aligned ptrExp valExp = do
                   _ -> cCall (if aligned then "_mm256_store_si256" else "_mm256_storeu_si256") [cPtrCast "__m256i" ptr256, val256]
              in emitStmt (Exp (Just call) noLoc)
           else do
-            let pHi = BinOp Add (cPtrCast "uint8_t" ptr256) (cInt 16) noLoc
-            emitStmt (Exp (Just (store128 ptr256 (cMember val256 "lo"))) noLoc)
+            p <- emitLocalVal voidPtrType ptr256
+            let pHi = BinOp Add (cPtrCast "uint8_t" p) (cInt 16) noLoc
+            emitStmt (Exp (Just (store128 p (cMember val256 "lo"))) noLoc)
             emitStmt (Exp (Just (store128 pHi (cMember val256 "hi"))) noLoc)
   case b of
-    16 -> emitStmt (Exp (Just (store128 p v)) noLoc)
-    32 -> store256Half p v
+    16 -> emitStmt (Exp (Just (store128 ptrExp v)) noLoc)
+    32 -> store256Half ptrExp v
     64
       | x86Has512Reg fs (Proxy @a) ->
           let call = case tag of
-                JanusElemFloat -> cCall (if aligned then "_mm512_store_ps" else "_mm512_storeu_ps") [cPtrCast "float" p, v]
-                JanusElemDouble -> cCall (if aligned then "_mm512_store_pd" else "_mm512_storeu_pd") [cPtrCast "double" p, v]
-                _ -> cCall (if aligned then "_mm512_store_si512" else "_mm512_storeu_si512") [cPtrCast "__m512i" p, v]
+                JanusElemFloat -> cCall (if aligned then "_mm512_store_ps" else "_mm512_storeu_ps") [cPtrCast "float" ptrExp, v]
+                JanusElemDouble -> cCall (if aligned then "_mm512_store_pd" else "_mm512_storeu_pd") [cPtrCast "double" ptrExp, v]
+                _ -> cCall (if aligned then "_mm512_store_si512" else "_mm512_storeu_si512") [cPtrCast "__m512i" ptrExp, v]
            in emitStmt (Exp (Just call) noLoc)
       | otherwise -> do
+          p <- emitLocalVal voidPtrType ptrExp
           let pHi = BinOp Add (cPtrCast "uint8_t" p) (cInt 32) noLoc
           store256Half p (cMember v "lo")
           store256Half pHi (cMember v "hi")
     _ -> do
       addHeader "string.h"
+      p <- emitLocalVal voidPtrType ptrExp
       emitStmt (Exp (Just $ cCall "memcpy" [p, UnOp AddrOf v noLoc, signedIntConst b]) noLoc)
-
 instance (SIMDShape n a, Typeable a, JanusCTyped a) => CmdSIMDMem LinuxX86_64CM LinuxX86_64C n a where
   vload (JanusC mp) = liftJanusCM $ do
     RVal p <- mp

@@ -107,9 +107,9 @@ emitCUDAFloatTern fn (JanusCUDA (JanusC ma)) (JanusCUDA (JanusC mb)) (JanusCUDA 
     RVal ea0 <- ma
     RVal eb0 <- mb
     RVal ec0 <- mc
-    ea <- emitLocalVal ty ea0
-    eb <- emitLocalVal ty eb0
-    ec <- emitLocalVal ty ec0
+    ea <- emitLocalIfExpr ty ea0
+    eb <- emitLocalIfExpr ty eb0
+    ec <- emitLocalIfExpr ty ec0
     let lanes = simdLanes (Proxy @n) (Proxy @a)
         bytes = simdBytes (Proxy @n) (Proxy @a)
         JCType espec _ = cuNamedType (simdElemCTypeName (Proxy @a))

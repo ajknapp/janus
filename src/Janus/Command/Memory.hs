@@ -106,7 +106,12 @@ instance (JanusCTyped a) => ExpPtr (JanusCT t) a where
   ptrIndex (JanusC p) (JanusC i) = JanusC $ do
     RVal p' <- p
     RVal i' <- i
-    pure $ RVal $ BinOp Add p' i' noLoc
+    let isZeroLit = case i' of
+          Const (IntConst _ _ 0 _) _ -> True
+          Const (LongIntConst _ _ 0 _) _ -> True
+          Const (LongLongIntConst _ _ 0 _) _ -> True
+          _ -> False
+    pure $ RVal $ if isZeroLit then p' else BinOp Add p' i' noLoc
 
 janusSIMDAlignment :: Int
 janusSIMDAlignment = 64
@@ -307,25 +312,24 @@ instance CmdDynamicAligned (JanusCMT t) (JanusCT t) where
         let align = fromIntegral janusSIMDAlignment :: Word
             mask = fromIntegral (janusSIMDAlignment - 1) :: Word
         [jcFuncs|
+          #include <stdlib.h>
           #include <stddef.h>
           extern void *janus_abt_scratch_acquire(size_t) __attribute__((weak));
           void *(*janus_abt_scratch_acquire_hook)(size_t) __attribute__((weak)) = NULL;
-        |]
-        [jcStms|
-          #include <stdlib.h>
-          #include <stddef.h>
-          void *$id:pId;
-          {
-            size_t janus_sz = (size_t)$exp:szE;
+          void *janus_scratch_acquire_c(size_t janus_sz) {
             if (janus_abt_scratch_acquire_hook != NULL) {
-              $id:pId = janus_abt_scratch_acquire_hook(janus_sz);
+              return janus_abt_scratch_acquire_hook(janus_sz);
             } else if (janus_abt_scratch_acquire != NULL) {
-              $id:pId = janus_abt_scratch_acquire(janus_sz);
+              return janus_abt_scratch_acquire(janus_sz);
             } else {
               size_t janus_alloc_sz = janus_sz == 0U ? $uint:align : ((janus_sz + $uint:mask) & ~$uint:mask);
-              $id:pId = aligned_alloc($uint:align, janus_alloc_sz);
+              return aligned_alloc($uint:align, janus_alloc_sz);
             }
           }
+        |]
+        [jcStms|
+          #include <stddef.h>
+          void *$id:pId = janus_scratch_acquire_c((size_t)$exp:szE);
         |]
         pure (JanusC (pure (RVal pExp)))
   scratchRelease (JanusC mp) = do
@@ -335,15 +339,11 @@ instance CmdDynamicAligned (JanusCMT t) (JanusCT t) where
       JC -> do
         RVal pE <- liftJanusCM mp
         [jcFuncs|
+          #include <stdlib.h>
           #include <stddef.h>
           extern void janus_abt_scratch_release(void *) __attribute__((weak));
           void (*janus_abt_scratch_release_hook)(void *) __attribute__((weak)) = NULL;
-        |]
-        [jcStms|
-          #include <stdlib.h>
-          #include <stddef.h>
-          {
-            void *janus_rel_p = $exp:pE;
+          void janus_scratch_release_c(void *janus_rel_p) {
             if (janus_abt_scratch_release_hook != NULL) {
               janus_abt_scratch_release_hook(janus_rel_p);
             } else if (janus_abt_scratch_release != NULL) {
@@ -352,6 +352,9 @@ instance CmdDynamicAligned (JanusCMT t) (JanusCT t) where
               free(janus_rel_p);
             }
           }
+        |]
+        [jcStms|
+          janus_scratch_release_c($exp:pE);
         |]
 
 class (CmdMem m e) => CmdMemCopy m e | m -> e, e -> m where

@@ -29,13 +29,22 @@ module Janus.Backend.C.AbtGrid.Instances
 where
 
 import Control.Lens ((%~), (&), (.~), (^.))
-import Control.Monad.Reader (ReaderT (..))
+import Control.Lens.At (ix)
+import Control.Monad (when)
+import Control.Monad.Reader (ReaderT (..), ask, lift, local)
+import Control.Monad.State (gets, modify)
 import Data.Constraint (Dict (..))
+import Data.Data (Data, gmapQ)
 import Data.Int (Int32, Int64)
 import qualified Data.Kind as K
+import Data.List (isInfixOf)
 import Data.Loc (noLoc)
+import qualified Data.Map.Strict as Map
+import Data.Maybe (isJust)
+import Data.Monoid (appEndo)
+import qualified Data.Set as Set
 import Data.Proxy (Proxy (..))
-import Data.Typeable (Typeable)
+import Data.Typeable (Typeable, cast)
 import Data.Word (Word32, Word64)
 import Foreign.Ptr (Ptr)
 import Foreign.Storable (Storable (sizeOf))
@@ -54,20 +63,34 @@ import Janus.Backend.C.CUDA.WMMA (CmdWMMA (..))
 import Janus.Backend.C.CUDA.Warp (CmdWarpShuffle (..))
 import Janus.Backend.C.Quote (freshCVar, getCType, jcStms)
 import Janus.Backend.C.Raw
-  ( JanusCMT,
+  ( JCType (..),
+    JanusCM,
+    JanusCMT,
     JanusCT (..),
     JanusCTyped,
     RVal (..),
     addHeader,
     appendBlock,
+    finishFunction_,
     getFunction,
+    getJanusCType,
     jcfBlock,
+    jcfParams,
+    jcfProtos,
     jcfSharedCurOff,
     jcfSharedPeakBytes,
+    jcfType,
+    jcfiIsLocal,
+    jcfiName,
+    jcTypeQuals,
     liftJanusCM,
+    mangleJanusLocalName,
+    mkArgId,
     modifyFunction,
+    setTypeQualifiers,
   )
 import Janus.CSE.Instances ()
+import Janus.Constraints (CmdJanus, CmdLocalFun (..))
 import Janus.CSE.Types
   ( CSEExp,
     CSESIMDTarget (..),
@@ -82,14 +105,155 @@ import Janus.Control.Reader.Base (ReaderExp (..), SIMDMask (..), SIMDVector (..)
 import Janus.Control.Reader.TH (deriveJanusReader)
 import Janus.Expression.Ord (lt)
 import Janus.Expression.SIMD (SIMDShape)
-import Janus.Fix (ExpFix (..))
+import Janus.Fix
+  ( ExpFix (..),
+    LocalArgs (..),
+    jfixLocalArgsM,
+    localArgsTypeReps,
+    mapLocalArgs,
+  )
 import Janus.SPMD.Types (SIMDPair)
 import Janus.Typed (JanusTyped)
-import Language.C.Syntax (BlockItem (..), Exp (..), Stm (..))
+import Language.C.Syntax
+  ( BlockItem (..),
+    Decl (..),
+    DeclSpec (..),
+    Exp (..),
+    Id (..),
+    Init (..),
+    InitGroup (..),
+    Param (..),
+    Params (..),
+    Stm (..),
+    TypeQual (..),
+    TypeSpec (..),
+  )
 import Text.PrettyPrint.Mainland (pretty)
 import Text.PrettyPrint.Mainland.Class (ppr)
 
 deriveJanusReader abtGridReaderSpec
+
+abtThreadCtxParam :: Param
+abtThreadCtxParam =
+  Param
+    (Just (Id "janus_tctx" noLoc))
+    (DeclSpec [] [Tconst noLoc] (Tnamed (Id "janus_abt_thread_ctx" noLoc) [] noLoc) noLoc)
+    (Ptr [] (DeclRoot noLoc) noLoc)
+    noLoc
+
+paramsHasTctx :: Params -> Bool
+paramsHasTctx (Params (Param (Just (Id "janus_tctx" _)) _ _ _ : _) _ _) = True
+paramsHasTctx _ = False
+
+blockMentionsTctx :: [BlockItem] -> Bool
+blockMentionsTctx = go
+  where
+    go :: forall d. (Data d) => d -> Bool
+    go x =
+      case cast x of
+        Just (Id nm _) -> nm == "janus_tctx"
+        _ -> case cast x of
+          Just (EscStm s _) -> "janus_tctx" `isInfixOf` s
+          _ -> case cast x of
+            Just (EscExp s _) -> "janus_tctx" `isInfixOf` s
+            _ -> or (gmapQ go x)
+
+extractAbtLocalArgsC :: LocalArgs (JanusCT t) ts -> JanusCM [Exp]
+extractAbtLocalArgsC LANil = pure []
+extractAbtLocalArgsC (LACons (JanusCT m) rest) = do
+  RVal e <- m
+  es <- extractAbtLocalArgsC rest
+  pure (e : es)
+
+makeFormalAbtLocalArgsC :: forall t proxy ts. Int -> LocalArgs proxy ts -> (Int, JanusCM [Param], LocalArgs (JanusCT t) ts)
+makeFormalAbtLocalArgsC n LANil = (n, pure [], LANil)
+makeFormalAbtLocalArgsC n (LACons (_ :: proxy a) rest) =
+  let aid = mkArgId n
+      mkP = do
+        JCType spec dec <- getJanusCType (Proxy @a)
+        pure (Param (Just aid) spec dec noLoc)
+      formalHead = JanusCT (pure (RVal (Var aid noLoc)))
+      (n', mkPs, formalRest) = makeFormalAbtLocalArgsC (n + 1) rest
+   in (n', (:) <$> mkP <*> mkPs, LACons formalHead formalRest)
+
+emitAbtVoidCallSite :: String -> Maybe Params -> JanusCM [Exp] -> JanusCMT t ()
+emitAbtVoidCallSite name mbParams argsM = do
+  args' <- liftJanusCM argsM
+  let callExp = FnCall (Var (Id name noLoc) noLoc) args' noLoc
+  case mbParams of
+    Nothing -> pure ()
+    Just params'' -> do
+      fi <- ask
+      let rSpec = DeclSpec [] [] (Tvoid noLoc) noLoc
+          rDec = DeclRoot noLoc
+          proto =
+            InitGroup
+              (setTypeQualifiers (jcTypeQuals fi) rSpec)
+              []
+              [Init (Id name noLoc) (Proto rDec params'' noLoc) Nothing Nothing [] noLoc]
+              noLoc
+      modifyFunction $ \f -> f & jcfProtos %~ Set.insert proto
+  modifyFunction $ \fn -> fn & jcfBlock %~ flip appendBlock [BlockStm $ Exp (Just callExp) noLoc]
+
+instance {-# OVERLAPPING #-} CmdLocalFun (JanusAbtGridM t) (JanusAbtGrid t) where
+  emitLocalFunArgsM name step args =
+    AbtGridT $
+      ReaderT $ \ti ->
+        liftAbtGridE
+          <$> jfixLocalArgsM
+            name
+            ( \selfC argsC ->
+                runAbtGridT ti $
+                  getAbtGridE
+                    <$> step
+                      (\a -> AbtGridT (lift (liftAbtGridE <$> selfC (mapLocalArgs getAbtGridE a))))
+                      (mapLocalArgs liftAbtGridE argsC)
+            )
+            (mapLocalArgs getAbtGridE args)
+  emitLocalFunArgsM_ name step actualArgs =
+    AbtGridT $
+      ReaderT $ \ti -> do
+        fi <- ask
+        let cActualArgs = mapLocalArgs getAbtGridE actualArgs
+            inTys = localArgsTypeReps cActualArgs
+            mangled = mangleJanusLocalName name inTys []
+            funInfo = fi & jcfiName .~ mangled & jcfiIsLocal .~ True
+            (_, paramsM, formalCArgs) = makeFormalAbtLocalArgsC @t 0 cActualArgs
+        _ <- liftJanusCM paramsM
+        mExisting <- gets (Map.lookup mangled)
+        (paramsFinal, needsTctx) <- case mExisting of
+          Just fn
+            | isJust (fn ^. jcfType) ->
+                let ps = fn ^. jcfParams
+                 in pure (ps, paramsHasTctx ps)
+          _ -> do
+            localParams <- liftJanusCM (local (const funInfo) paramsM)
+            let baseParams = Params localParams False noLoc
+                selfFake callArgs =
+                  AbtGridT $
+                    lift $
+                      emitAbtVoidCallSite mangled Nothing (extractAbtLocalArgsC (mapLocalArgs getAbtGridE callArgs))
+            local (const funInfo) $ do
+              _ <- getFunction
+              modify $ \s -> s & ix mangled . jcfParams .~ baseParams
+              runAbtGridT ti (step selfFake (mapLocalArgs liftAbtGridE formalCArgs))
+              finishFunction_
+            mBuilt <- gets (Map.lookup mangled)
+            let usesTctx = maybe False (\fn -> blockMentionsTctx (appEndo (fn ^. jcfBlock) [])) mBuilt
+                finalPs =
+                  if usesTctx
+                    then Params (abtThreadCtxParam : localParams) False noLoc
+                    else baseParams
+            when usesTctx $
+              modify $ \s -> s & ix mangled . jcfParams .~ finalPs
+            pure (finalPs, usesTctx)
+        let callArgsM =
+              if needsTctx
+                then (Var (Id "janus_tctx" noLoc) noLoc :) <$> extractAbtLocalArgsC cActualArgs
+                else extractAbtLocalArgsC cActualArgs
+        emitAbtVoidCallSite mangled (Just paramsFinal) callArgsM
+
+instance {-# OVERLAPPING #-} CmdJanus (JanusAbtGridM t) (JanusAbtGrid t)
 
 instance (CSESIMDTarget e) => CSESIMDTarget (AbtGridE e) where
   cseSIMDVecWitness :: forall n a. (SIMDShape n a) => SIMDVecWitness (AbtGridE e) n a

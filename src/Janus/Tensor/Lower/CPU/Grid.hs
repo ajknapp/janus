@@ -115,7 +115,7 @@ import Janus.Command.Parallel.SIMD (CmdParSIMDWorker)
 import Janus.Command.Range (CmdRange (..), LoopHint (..))
 import Janus.Command.Ref (CmdRef (..), Ref)
 import Janus.Command.While (CmdWhile (..))
-import Janus.Constraints (CmdJanus, LocalArgs (..), withJanusType)
+import Janus.Constraints (CmdJanus, CmdLocalFun (emitLocalFunArgsM_), LocalArgs (..), withJanusType)
 import Janus.Expression.Bool (ExpBool (..))
 import Janus.Expression.Cast (ExpIntegralCast (..), ExpPtrCast (..))
 import Janus.Expression.Cond (ExpCond (..))
@@ -299,6 +299,7 @@ import Janus.Tensor.Lower.CPU.Core
     SomeSIxSpec (..),
     SomeTensorView (..),
     StrictFrame (..),
+    analyzeSTOutline,
     atomicUpdateDigestElemE,
     axisStrides,
     bindRowLocalMTabs,
@@ -325,6 +326,7 @@ import Janus.Tensor.Lower.CPU.Core
     digestPhysicalSize,
     estClusterBindingsWork,
     estExprWork,
+    estSTStmtsWork,
     evalClusterBindings,
     evalExprE,
     evalHoistedGuardsCPU,
@@ -377,10 +379,13 @@ import Janus.Tensor.Lower.CPU.Core
     shouldUseKoggeStoneCPU,
     splitPreparedNodeInvariant,
     stContractStaticBounds,
+    stMultiOutDigestsList,
+    stMultiOutSpecsTag,
     tryEvalConstSmallTable,
     withEnvLocalArgs,
     withHostInputPtrs,
     withMultiOutBuffers,
+    withOutlinePtrs,
     withScratchBytes,
     writeDigestElemE,
     writeSTRefVal,
@@ -901,6 +906,50 @@ mkCPUGridCtx simdDict mode scratchPtr coopOff slotStride ptrSlotOff =
             blkD = modeBlockDim mode
             coopBuf = ptrAdd scratchPtr (fromIntegral coopOff)
             ptrSlot = fromVoidPtr (toVoidPtr (ptrAdd scratchPtr (fromIntegral ptrSlotOff))) :: e (Ptr (Ptr Word8))
+            (bDisp, mSimdDisp) = case simdDict of
+              HasCPUSIMD _ ->
+                let dSimd = gridBLISDispatchSIMD maxT gTid nThr ptrSlot
+                 in (bdsBase dSimd, Just dSimd)
+              NoCPUSIMD ->
+                (gridBLISDispatch maxT gTid nThr ptrSlot, Nothing)
+        pure
+          CPUGridCtx
+            { cgcGlobalTid = gTid,
+              cgcNumThreads = nThr,
+              cgcMaxThreads = maxT,
+              cgcBlockDim = blkD,
+              cgcCoopBuf = coopBuf,
+              cgcCoopSlotStride = slotStride,
+              cgcPtrSlot = ptrSlot,
+              cgcBLIS = bDisp,
+              cgcBLISSIMD = mSimdDisp
+            }
+
+-- | Reconstruct a 'CPUGridCtx' inside an outlined cooperative grid helper
+-- function from its fresh 'CUDAThreadInfo' and passed scratch pointers.
+rebuildCPUGridCtx ::
+  forall m e.
+  (CmdCPUGrid m e) =>
+  CPUSIMDDict m e ->
+  CPUGridCtx m e ->
+  e (Ptr Word8) -> -- coopBuf
+  e (Ptr Word8) -> -- ptrSlotRaw
+  m (CPUGridCtx m e)
+rebuildCPUGridCtx simdDict gctx coopBuf ptrSlotRaw =
+  withJanusType @Int64 @e $
+    withJanusType @Word8 @e $
+      withJanusType @(Ptr Word8) @e $ do
+        ti <- ask
+        let bid = toIntegral (_cudaThreadInfoBlockIdxX ti) :: e Int64
+            bdim = toIntegral (_cudaThreadInfoBlockDimX ti) :: e Int64
+            tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+            gdim = toIntegral (_cudaThreadInfoGridDimX ti) :: e Int64
+            gTid = bid * bdim + tid
+            nThr = gdim * bdim
+            maxT = cgcMaxThreads gctx
+            blkD = cgcBlockDim gctx
+            slotStride = cgcCoopSlotStride gctx
+            ptrSlot = fromVoidPtr (toVoidPtr ptrSlotRaw) :: e (Ptr (Ptr Word8))
             (bDisp, mSimdDisp) = case simdDict of
               HasCPUSIMD _ ->
                 let dSimd = gridBLISDispatchSIMD maxT gTid nThr ptrSlot
@@ -4544,13 +4593,193 @@ execClusterPlanGridCPU simdDict gctx cfg mTreeOverride plan envBase =
           [ ((stepIdx, cl), clusterGridAccessCPU dEnv cfg simdDict extraBaseOff digMeta plan envBase stepIdx cl)
             | (stepIdx, cl) <- indexedClusters
           ]
+      gridTag isCoop =
+        "G:" <> show (cgcMaxThreads gctx, cgcBlockDim gctx, cgcCoopSlotStride gctx, isCoop)
+      clusterOutlineKey (stepIdx, cl) =
+        let sEnv = envBase {leSlots = IM.findWithDefault (cpSlots plan) stepIdx (cpStepSlots plan)}
+         in case cl of
+              ClusterRunST _ (_ :: Proxy stA) dig _ True sh nElems _ (STProgram stms resId) inits _ [] _
+                | IM.null inits ->
+                    let isCoop = stStmtsHasCoopWork cfg dEnv stms && cgcMaxThreads gctx > 1
+                        stPlan = analyzeSTMTabPlan stms (IM.singleton resId dig)
+                        hdr = gridTag isCoop <> "|ST1|" <> show (typeRep (Proxy @stA)) <> "|" <> show sh <> "|" <> show nElems
+                     in fmap (\(h, _, _, _, _) -> h) (analyzeSTOutline cfg sEnv [dig] [resId] stPlan stms hdr)
+              ClusterRunSTMulti _ callD call _ inits _
+                | IM.null inits ->
+                    let stms = smcStmts call
+                        isCoop = stStmtsHasCoopWork cfg dEnv stms && cgcMaxThreads gctx > 1
+                        outDs = stMultiOutDigestsList callD (smcOuts call)
+                        outTids = stMultiOutTidsList (smcOuts call)
+                        stPlan = analyzeSTMTabPlan stms (stMultiDirectOutMap callD (smcOuts call))
+                        hdr = gridTag isCoop <> "|STM|" <> show (length outDs) <> "|" <> stMultiOutSpecsTag dEnv (smcOuts call)
+                     in fmap (\(h, _, _, _, _) -> h) (analyzeSTOutline cfg sEnv outDs outTids stPlan stms hdr)
+              _ -> Nothing
+      stMultiOutTidsList :: forall os. STOutSpecs os -> [Int]
+      stMultiOutTidsList STONil = []
+      stMultiOutTidsList (STOCons _ tid rest) = tid : stMultiOutTidsList rest
+      keyCounts :: Map.Map String Int
+      keyCounts =
+        foldl'
+          (\m item -> case clusterOutlineKey item of Just k -> Map.insertWith (+) k 1 m; Nothing -> m)
+          Map.empty
+          indexedClusters
+      shouldOutline h stms =
+        Map.findWithDefault 0 h keyCounts >= 2 || estSTStmtsWork dEnv stms >= 400
       runOne (stepIdx, cl) =
         let stepExtraOff = IM.findWithDefault extraBaseOff stepIdx (cpExtraOffsets plan)
             stepEnv = envBase {leSlots = IM.findWithDefault (cpSlots plan) stepIdx (cpStepSlots plan)}
             clSched = case ccScheduleOverride cfg of
               Just ov -> Just ov
               Nothing -> IM.lookup (clusterId cl) (cpSchedules plan)
-         in execClusterGridCPU simdDict gctx cfg clSched mTreeOverride stepExtraOff stepEnv cl
+            runDefault = execClusterGridCPU simdDict gctx cfg clSched mTreeOverride stepExtraOff stepEnv cl
+         in case cl of
+              ClusterRunST _ (_ :: Proxy stA) dig _ True sh nElems _ (STProgram stms resId) inits _ [] _
+                | IM.null inits,
+                  let isCoop = stStmtsHasCoopWork cfg dEnv stms && cgcMaxThreads gctx > 1
+                      stPlan = analyzeSTMTabPlan stms (IM.singleton resId dig)
+                      hdr = gridTag isCoop <> "|ST1|" <> show (typeRep (Proxy @stA)) <> "|" <> show sh <> "|" <> show nElems,
+                  Just (h, extPs, digBinds, inpBinds, sameAl) <- analyzeSTOutline cfg stepEnv [dig] [resId] stPlan stms hdr,
+                  shouldOutline h stms -> do
+                    let outPtrByte = withJanusType @stA @e (fromVoidPtr (toVoidPtr (lookupDigestPtr @stA dig stepEnv)) :: e (Ptr Word8))
+                        extraBuf = ptrAdd (leScratch stepEnv) (fromIntegral stepExtraOff)
+                        mkHEnv wOut wExtra wExts =
+                          let pickW (Left _) = wOut
+                              pickW (Right i) = wExts !! i
+                           in LowerEnv
+                                { leDimEnv = dEnv,
+                                  leInputs = Map.fromList [(nm, pickW tgt) | (nm, tgt) <- inpBinds],
+                                  leScratch = wExtra,
+                                  leSlots = Map.empty,
+                                  leAliases = Map.fromList sameAl,
+                                  leRootDigest = dig,
+                                  leRootOut = wOut,
+                                  leExtraOuts = Map.fromList ((dig, wOut) : [(origD, pickW tgt) | (origD, tgt) <- digBinds]),
+                                  leLayouts = Map.empty,
+                                  leLayoutDims = Map.empty,
+                                  leIxVars = IM.empty,
+                                  leScalarVars = IM.empty,
+                                  leScalarNodes = Map.empty,
+                                  leSTRefs = IM.empty,
+                                  leSTMTabs = IM.empty
+                                }
+                    if isCoop
+                      then do
+                        let ptrSlotRaw = withJanusType @(Ptr Word8) @e (fromVoidPtr (toVoidPtr (cgcPtrSlot gctx)) :: e (Ptr Word8))
+                            allPtrs = outPtrByte : extraBuf : cgcCoopBuf gctx : ptrSlotRaw : extPs
+                        withOutlinePtrs allPtrs $ \pArgs unpackPtrs ->
+                          emitLocalFunArgsM_ ("tensor_grid_coop_st_" <> h)
+                            ( \_ fArgs ->
+                                case unpackPtrs fArgs of
+                                  (wOut : wExtra : wCoop : wPtrSlot : wExts) -> do
+                                    gctx' <- rebuildCPUGridCtx simdDict gctx wCoop wPtrSlot
+                                    let hEnv = mkHEnv wOut wExtra wExts
+                                    (env', _, endSt, aliasedOuts) <- evalSTStmtsGridCPUWithPlan stPlan simdDict gctx' cfg stSyncEmpty wExtra 0 hEnv IM.empty IS.empty stms
+                                    unless (IS.member resId aliasedOuts) $ do
+                                      when (stHasDirtyW resId endSt) (gridSyncIfMulti gctx')
+                                      copyFrozenMTabWithPostGrid @stA gctx' resId dig 0 True 0 [] env' nElems
+                                  _ -> error "execClusterPlanGridCPU: coop ClusterRunST outline arg mismatch"
+                            )
+                            pArgs
+                      else
+                        gridLeadOnlyNoSync gctx $
+                          withOutlinePtrs (outPtrByte : extraBuf : extPs) $ \pArgs unpackPtrs ->
+                            emitLocalFunArgsM_ ("tensor_grid_st_" <> h)
+                              ( \_ fArgs ->
+                                  case unpackPtrs fArgs of
+                                    (wOut : wExtra : wExts) -> do
+                                      let hEnv = mkHEnv wOut wExtra wExts
+                                      (env', _, aliasedOuts) <- evalSTStmtsWithPlan stPlan defaultSerialSTHooks wExtra 0 hEnv IM.empty stms
+                                      unless (IS.member resId aliasedOuts) $
+                                        copyFrozenMTabWithPost @stA resId dig 0 True 0 [] env' nElems
+                                    _ -> error "execClusterPlanGridCPU: serial ClusterRunST outline arg mismatch"
+                              )
+                              pArgs
+              ClusterRunSTMulti _ callD call _ inits _
+                | IM.null inits,
+                  let stms = smcStmts call
+                      isCoop = stStmtsHasCoopWork cfg dEnv stms && cgcMaxThreads gctx > 1
+                      outDs = stMultiOutDigestsList callD (smcOuts call)
+                      outTids = stMultiOutTidsList (smcOuts call)
+                      stPlan = analyzeSTMTabPlan stms (stMultiDirectOutMap callD (smcOuts call))
+                      hdr = gridTag isCoop <> "|STM|" <> show (length outDs) <> "|" <> stMultiOutSpecsTag dEnv (smcOuts call),
+                  Just (h, extPs, digBinds, inpBinds, sameAl) <- analyzeSTOutline cfg stepEnv outDs outTids stPlan stms hdr,
+                  shouldOutline h stms -> do
+                    let lookupOutBytes :: forall os. Int -> STOutSpecs os -> [e (Ptr Word8)]
+                        lookupOutBytes _ STONil = []
+                        lookupOutBytes !k (STOCons (_ :: SIx j) _ rest) =
+                          let d = stMultiOutDigest callD k
+                              r = resolveEnvAlias (leAliases stepEnv) d
+                              p =
+                                if r == resolveEnvAlias (leAliases stepEnv) (leRootDigest stepEnv)
+                                  then leRootOut stepEnv
+                                  else case Map.lookup r (leExtraOuts stepEnv) of
+                                    Just ep -> ep
+                                    Nothing -> case Map.lookup r (leSlots stepEnv) of
+                                      Just slot -> ptrAdd (leScratch stepEnv) (fromIntegral (bsOffsetBytes slot))
+                                      Nothing -> error "execClusterPlanGridCPU: missing ClusterRunSTMulti output buffer"
+                           in p : lookupOutBytes (k + 1) rest
+                        outPtrs = lookupOutBytes 0 (smcOuts call)
+                        extraBuf = ptrAdd (leScratch stepEnv) (fromIntegral stepExtraOff)
+                        nOuts = length outDs
+                        mkHEnv wOuts wExtra wExts =
+                          let pickW (Left i) = wOuts !! i
+                              pickW (Right i) = wExts !! i
+                              (rDig, rOut) = case zip outDs wOuts of
+                                (p : _) -> p
+                                [] -> (callD, wExtra)
+                           in LowerEnv
+                                { leDimEnv = dEnv,
+                                  leInputs = Map.fromList [(nm, pickW tgt) | (nm, tgt) <- inpBinds],
+                                  leScratch = wExtra,
+                                  leSlots = Map.empty,
+                                  leAliases = Map.fromList sameAl,
+                                  leRootDigest = rDig,
+                                  leRootOut = rOut,
+                                  leExtraOuts = Map.fromList (zip outDs wOuts <> [(origD, pickW tgt) | (origD, tgt) <- digBinds]),
+                                  leLayouts = Map.empty,
+                                  leLayoutDims = Map.empty,
+                                  leIxVars = IM.empty,
+                                  leScalarVars = IM.empty,
+                                  leScalarNodes = Map.empty,
+                                  leSTRefs = IM.empty,
+                                  leSTMTabs = IM.empty
+                                }
+                    if isCoop
+                      then do
+                        let ptrSlotRaw = withJanusType @(Ptr Word8) @e (fromVoidPtr (toVoidPtr (cgcPtrSlot gctx)) :: e (Ptr Word8))
+                            allPtrs = outPtrs <> (extraBuf : cgcCoopBuf gctx : ptrSlotRaw : extPs)
+                        withOutlinePtrs allPtrs $ \pArgs unpackPtrs ->
+                          emitLocalFunArgsM_ ("tensor_grid_coop_stm_" <> h)
+                            ( \_ fArgs ->
+                                let ws = unpackPtrs fArgs
+                                    (wOuts, restW) = splitAt nOuts ws
+                                 in case restW of
+                                      (wExtra : wCoop : wPtrSlot : wExts) -> do
+                                        gctx' <- rebuildCPUGridCtx simdDict gctx wCoop wPtrSlot
+                                        let hEnv = mkHEnv wOuts wExtra wExts
+                                        (env', _, endSt, aliasedOuts) <- evalSTStmtsGridCPUWithPlan stPlan simdDict gctx' cfg stSyncEmpty wExtra 0 hEnv IM.empty IS.empty stms
+                                        when (stMultiOutsNeedCopy aliasedOuts (smcOuts call)) $ do
+                                          when (stMultiOutsDirty aliasedOuts (stDirtyW endSt) (smcOuts call)) (gridSyncIfMulti gctx')
+                                          copySTMultiOutsGrid gctx' aliasedOuts callD (smcOuts call) env'
+                                      _ -> error "execClusterPlanGridCPU: coop ClusterRunSTMulti outline arg mismatch"
+                            )
+                            pArgs
+                      else
+                        gridLeadOnlyNoSync gctx $
+                          withOutlinePtrs (outPtrs <> (extraBuf : extPs)) $ \pArgs unpackPtrs ->
+                            emitLocalFunArgsM_ ("tensor_grid_stm_" <> h)
+                              ( \_ fArgs ->
+                                  let ws = unpackPtrs fArgs
+                                      (wOuts, restW) = splitAt nOuts ws
+                                   in case restW of
+                                        (wExtra : wExts) -> do
+                                          let hEnv = mkHEnv wOuts wExtra wExts
+                                          (env', _, aliasedOuts) <- evalSTStmtsWithPlan stPlan defaultSerialSTHooks wExtra 0 hEnv IM.empty stms
+                                          copySTMultiOutsCPU aliasedOuts callD (smcOuts call) env'
+                                        _ -> error "execClusterPlanGridCPU: serial ClusterRunSTMulti outline arg mismatch"
+                              )
+                              pArgs
+              _ -> runDefault
       goWaves [] = pure ()
       goWaves [w] = mapM_ (runOne . fst) w
       goWaves (w : rest) = do

@@ -58,8 +58,8 @@ maskBinX86 op128i op256 op512i (JanusC ma) (JanusC mb) =
     fs <- askX86Features
     RVal ea0 <- ma
     RVal eb0 <- mb
-    ea <- emitLocalVal ty ea0
-    eb <- emitLocalVal ty eb0
+    ea <- emitLocalIfExpr ty ea0
+    eb <- emitLocalIfExpr ty eb0
     let b = simdBytes (Proxy @n) (Proxy @a)
         pa = Proxy @a
         bin256Half ty256 x y =
@@ -153,9 +153,9 @@ instance (SIMDShape n a) => ExpSIMDMask LinuxX86_64C n a where
       RVal em0 <- mm
       RVal et0 <- mt
       RVal ef0 <- mf
-      em <- emitLocalVal mty em0
-      et <- emitLocalVal ty et0
-      ef <- emitLocalVal ty ef0
+      em <- emitLocalIfExpr mty em0
+      et <- emitLocalIfExpr ty et0
+      ef <- emitLocalIfExpr ty ef0
       let b = simdBytes (Proxy @n) (Proxy @a)
           pa = Proxy @a
           sel128 xm xt xf

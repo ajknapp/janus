@@ -30,7 +30,7 @@ instance (SIMDShape n a, CPUSIMDElem a) => ExpSIMDShuffle LinuxX86_64C n a where
     addHeader "string.h"
     ty <- getJanusCType (Proxy @(SIMDVector LinuxX86_64C n a))
     RVal ev0 <- mv
-    ev <- emitLocalVal ty ev0
+    ev <- emitLocalIfExpr ty ev0
     let lanes = simdLanes (Proxy @n) (Proxy @a)
         bytes = simdBytes (Proxy @n) (Proxy @a)
         JCType espec _ = namedCType (simdElemCTypeName (Proxy @a))
@@ -54,8 +54,8 @@ instance (SIMDShape n a, CPUSIMDElem a) => ExpSIMDShuffle LinuxX86_64C n a where
     ity <- getJanusCType (Proxy @(SIMDVector LinuxX86_64C n Int32))
     RVal ev0 <- mv
     RVal eidx0 <- midx
-    ev <- emitLocalVal ty ev0
-    eidx <- emitLocalVal ity eidx0
+    ev <- emitLocalIfExpr ty ev0
+    eidx <- emitLocalIfExpr ity eidx0
     let lanes = simdLanes (Proxy @n) (Proxy @a)
         sz = simdElemBytes (Proxy @a)
         bytes = lanes * sz
@@ -95,8 +95,8 @@ instance (SIMDShape n a, CPUSIMDElem a) => ExpSIMDShuffle LinuxX86_64C n a where
     cty <- getJanusCType (Proxy @(SIMDVector LinuxX86_64C b Word8))
     RVal ev0 <- mv
     RVal ec0 <- mc
-    ev <- emitLocalVal ty ev0
-    ec <- emitLocalVal cty ec0
+    ev <- emitLocalIfExpr ty ev0
+    ec <- emitLocalIfExpr cty ec0
     let bytes = simdBytes (Proxy @n) (Proxy @a)
         pa = Proxy @a
     if bytes == 16 && hasX86Feature fs X86_SSSE3
@@ -121,8 +121,8 @@ instance (SIMDShape n a, CPUSIMDElem a) => ExpSIMDShuffle LinuxX86_64C n a where
     ty <- getJanusCType (Proxy @(SIMDVector LinuxX86_64C n a))
     RVal ea0 <- ma
     RVal eb0 <- mb
-    ea <- emitLocalVal ty ea0
-    eb <- emitLocalVal ty eb0
+    ea <- emitLocalIfExpr ty ea0
+    eb <- emitLocalIfExpr ty eb0
     let bytes = simdBytes (Proxy @n) (Proxy @a)
     if bytes == 16
       then do
