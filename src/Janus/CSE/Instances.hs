@@ -2293,43 +2293,63 @@ instance (CSESIMDTarget e, ExpSIMDCast e) => ExpSIMDCast (CSEExp e) where
 
 instance (CSESIMDTarget e, CmdSIMDMem m e n a) => CmdSIMDMem (CSEM m e) (CSEExp e) n a where
   vload p =
-    emitEffectVal
-      (TR.typeRep @(SIMDVector (CSEExp e) n a))
-      (Just BindSIMDVec)
-      (HCons p HNil)
-      (\(HCons vp HNil) -> wrapVec <$> vload vp)
+    let eb = typeRepElemBytes (TR.typeRep @a)
+        n = fromIntegral (natVal (Proxy @n))
+     in emitEffectValWith
+          (EffMem [ArgMemOp MARead 0 Nothing Nothing eb (n * eb)])
+          (TR.typeRep @(SIMDVector (CSEExp e) n a))
+          (Just BindSIMDVec)
+          (HCons p HNil)
+          (\(HCons vp HNil) -> wrapVec <$> vload vp)
   vloadAligned p =
-    emitEffectVal
-      (TR.typeRep @(SIMDVector (CSEExp e) n a))
-      (Just BindSIMDVec)
-      (HCons p HNil)
-      (\(HCons vp HNil) -> wrapVec <$> vloadAligned vp)
+    let eb = typeRepElemBytes (TR.typeRep @a)
+        n = fromIntegral (natVal (Proxy @n))
+     in emitEffectValWith
+          (EffMem [ArgMemOp MARead 0 Nothing Nothing eb (n * eb)])
+          (TR.typeRep @(SIMDVector (CSEExp e) n a))
+          (Just BindSIMDVec)
+          (HCons p HNil)
+          (\(HCons vp HNil) -> wrapVec <$> vloadAligned vp)
   vstore p v =
-    emitEffectUnit
-      (HCons p (HCons v HNil))
-      (\(HCons vp (HCons vv HNil)) -> vstore vp (unwrapVec vv))
+    let eb = typeRepElemBytes (TR.typeRep @a)
+        n = fromIntegral (natVal (Proxy @n))
+     in emitEffectUnitWith
+          (EffMem [ArgMemOp MAWrite 0 Nothing Nothing eb (n * eb)])
+          (HCons p (HCons v HNil))
+          (\(HCons vp (HCons vv HNil)) -> vstore vp (unwrapVec vv))
   vstoreAligned p v =
-    emitEffectUnit
-      (HCons p (HCons v HNil))
-      (\(HCons vp (HCons vv HNil)) -> vstoreAligned vp (unwrapVec vv))
+    let eb = typeRepElemBytes (TR.typeRep @a)
+        n = fromIntegral (natVal (Proxy @n))
+     in emitEffectUnitWith
+          (EffMem [ArgMemOp MAWrite 0 Nothing Nothing eb (n * eb)])
+          (HCons p (HCons v HNil))
+          (\(HCons vp (HCons vv HNil)) -> vstoreAligned vp (unwrapVec vv))
   vloadMasked m fb p =
-    emitEffectVal
-      (TR.typeRep @(SIMDVector (CSEExp e) n a))
-      (Just BindSIMDVec)
-      (HCons m (HCons fb (HCons p HNil)))
-      (\(HCons vm (HCons vfb (HCons vp HNil))) -> wrapVec <$> vloadMasked (unwrapMask vm) (unwrapVec vfb) vp)
+    let eb = typeRepElemBytes (TR.typeRep @a)
+        n = fromIntegral (natVal (Proxy @n))
+     in emitEffectValWith
+          (EffMem [ArgMemOp MARead 2 Nothing Nothing eb (n * eb)])
+          (TR.typeRep @(SIMDVector (CSEExp e) n a))
+          (Just BindSIMDVec)
+          (HCons m (HCons fb (HCons p HNil)))
+          (\(HCons vm (HCons vfb (HCons vp HNil))) -> wrapVec <$> vloadMasked (unwrapMask vm) (unwrapVec vfb) vp)
   vstoreMasked m p v =
-    emitEffectUnit
-      (HCons m (HCons p (HCons v HNil)))
-      (\(HCons vm (HCons vp (HCons vv HNil))) -> vstoreMasked (unwrapMask vm) vp (unwrapVec vv))
+    let eb = typeRepElemBytes (TR.typeRep @a)
+        n = fromIntegral (natVal (Proxy @n))
+     in emitEffectUnitWith
+          (EffMem [ArgMemOp MAWrite 1 Nothing Nothing eb (n * eb)])
+          (HCons m (HCons p (HCons v HNil)))
+          (\(HCons vm (HCons vp (HCons vv HNil))) -> vstoreMasked (unwrapMask vm) vp (unwrapVec vv))
   vgather p idxs =
-    emitEffectVal
+    emitEffectValWith
+      (EffMem [ArgMemOp MARead 0 Nothing Nothing 0 0])
       (TR.typeRep @(SIMDVector (CSEExp e) n a))
       (Just BindSIMDVec)
       (HCons p (HCons idxs HNil))
       (\(HCons vp (HCons vi HNil)) -> wrapVec <$> vgather vp (unwrapVec vi))
   vgatherMasked m fb p idxs =
-    emitEffectVal
+    emitEffectValWith
+      (EffMem [ArgMemOp MARead 2 Nothing Nothing 0 0])
       (TR.typeRep @(SIMDVector (CSEExp e) n a))
       (Just BindSIMDVec)
       (HCons m (HCons fb (HCons p (HCons idxs HNil))))
@@ -2547,13 +2567,15 @@ instance (CmdComputedGoto m e) => CmdComputedGoto (CSEM m e) (CSEExp e) where
 
 instance (CmdMem m e) => CmdMem (CSEM m e) (CSEExp e) where
   malloc sz =
-    emitEffectVal
+    emitEffectValWith
+      EffAlloc
       (TR.typeRep @(Ptr ()))
       (Just BindVoidPtr)
       (HCons sz HNil)
       (\(HCons vsz HNil) -> malloc vsz)
   calloc cnt sz =
-    emitEffectVal
+    emitEffectValWith
+      EffAlloc
       (TR.typeRep @(Ptr ()))
       (Just BindVoidPtr)
       (HCons cnt (HCons sz HNil))
@@ -2565,61 +2587,75 @@ instance (CmdMem m e) => CmdMem (CSEM m e) (CSEExp e) where
       (HCons p (HCons sz HNil))
       (\(HCons vp (HCons vsz HNil)) -> realloc vp vsz)
   free p =
-    emitEffectUnit (HCons p HNil) (\(HCons vp HNil) -> free vp)
+    emitEffectUnitWith (EffFree 0) (HCons p HNil) (\(HCons vp HNil) -> free vp)
 
 instance (CmdDynamicAligned m e) => CmdDynamicAligned (CSEM m e) (CSEExp e) where
   alignedMalloc sz al =
-    emitEffectVal
+    emitEffectValWith
+      EffAlloc
       (TR.typeRep @(Ptr ()))
       (Just BindVoidPtr)
       (HCons sz (HCons al HNil))
       (\(HCons vsz (HCons val HNil)) -> alignedMalloc vsz val)
   scratchAcquire sz =
-    emitEffectVal
+    emitEffectValWith
+      EffAlloc
       (TR.typeRep @(Ptr ()))
       (Just BindVoidPtr)
       (HCons sz HNil)
       (\(HCons vsz HNil) -> scratchAcquire vsz)
   scratchRelease p =
-    emitEffectUnit
+    emitEffectUnitWith
+      (EffFree 0)
       (HCons p HNil)
       (\(HCons vp HNil) -> scratchRelease vp)
 
 instance (CmdMemCopy m e) => CmdMemCopy (CSEM m e) (CSEExp e) where
   cmdMemcpy dst src n =
-    emitEffectUnit
+    emitEffectUnitWith
+      (EffMem [ArgMemOp MARead 1 Nothing (Just 2) 1 0, ArgMemOp MAWrite 0 Nothing (Just 2) 1 0])
       (HCons dst (HCons src (HCons n HNil)))
       (\(HCons vd (HCons vs (HCons vn HNil))) -> cmdMemcpy vd vs vn)
   cmdMemmove dst src n =
-    emitEffectUnit
+    emitEffectUnitWith
+      (EffMem [ArgMemOp MARead 1 Nothing (Just 2) 1 0, ArgMemOp MAWrite 0 Nothing (Just 2) 1 0])
       (HCons dst (HCons src (HCons n HNil)))
       (\(HCons vd (HCons vs (HCons vn HNil))) -> cmdMemmove vd vs vn)
   cmdMemset dst val n =
-    emitEffectUnit
+    emitEffectUnitWith
+      (EffMem [ArgMemOp MAWrite 0 Nothing (Just 2) 1 0])
       (HCons dst (HCons val (HCons n HNil)))
       (\(HCons vd (HCons vv (HCons vn HNil))) -> cmdMemset vd vv vn)
 
 instance (CmdStorable m e a, Typeable a) => CmdStorable (CSEM m e) (CSEExp e) a where
   peek p =
-    emitEffectVal
-      (TR.typeRep @a)
-      (Just (BindDirect @e @a))
-      (HCons p HNil)
-      (\(HCons vp HNil) -> peek vp)
+    let eb = typeRepElemBytes (TR.typeRep @a)
+     in emitEffectValWith
+          (EffMem [ArgMemOp MARead 0 Nothing Nothing eb eb])
+          (TR.typeRep @a)
+          (Just (BindDirect @e @a))
+          (HCons p HNil)
+          (\(HCons vp HNil) -> peek vp)
   poke p val =
-    emitEffectUnit
-      (HCons p (HCons val HNil))
-      (\(HCons vp (HCons vv HNil)) -> poke vp vv)
+    let eb = typeRepElemBytes (TR.typeRep @a)
+     in emitEffectUnitWith
+          (EffMem [ArgMemOp MAWrite 0 Nothing Nothing eb eb])
+          (HCons p (HCons val HNil))
+          (\(HCons vp (HCons vv HNil)) -> poke vp vv)
   peekElemOff p idx =
-    emitEffectVal
-      (TR.typeRep @a)
-      (Just (BindDirect @e @a))
-      (HCons p (HCons idx HNil))
-      (\(HCons vp (HCons vi HNil)) -> peekElemOff vp vi)
+    let eb = typeRepElemBytes (TR.typeRep @a)
+     in emitEffectValWith
+          (EffMem [ArgMemOp MARead 0 (Just 1) Nothing eb eb])
+          (TR.typeRep @a)
+          (Just (BindDirect @e @a))
+          (HCons p (HCons idx HNil))
+          (\(HCons vp (HCons vi HNil)) -> peekElemOff vp vi)
   pokeElemOff p val idx =
-    emitEffectUnit
-      (HCons p (HCons val (HCons idx HNil)))
-      (\(HCons vp (HCons vv (HCons vi HNil))) -> pokeElemOff vp vv vi)
+    let eb = typeRepElemBytes (TR.typeRep @a)
+     in emitEffectUnitWith
+          (EffMem [ArgMemOp MAWrite 0 (Just 2) Nothing eb eb])
+          (HCons p (HCons val (HCons idx HNil)))
+          (\(HCons vp (HCons vv (HCons vi HNil))) -> pokeElemOff vp vv vi)
 
 instance (CmdRefPtr m e a, Typeable a) => CmdRefPtr (CSEM m e) (CSEExp e) a where
   withRefPtr ref bodyFn = CSEM $ \tfm n0 ->
@@ -2781,10 +2817,10 @@ instance
             (substCUDAInBlk sub b32)
       substCUDAInStm sub = \case
         StmLetM vid cap rhs -> StmLetM vid cap (substCUDAInExp sub rhs)
-        StmEffectVal vid args eval ->
-          StmEffectVal vid (runIdentity (mapHArgsM (Identity . substCUDAInExp sub) args)) eval
-        StmEffectUnit args eval ->
-          StmEffectUnit (runIdentity (mapHArgsM (Identity . substCUDAInExp sub) args)) eval
+        StmEffectVal vid eff args eval ->
+          StmEffectVal vid eff (runIdentity (mapHArgsM (Identity . substCUDAInExp sub) args)) eval
+        StmEffectUnit eff args eval ->
+          StmEffectUnit eff (runIdentity (mapHArgsM (Identity . substCUDAInExp sub) args)) eval
         StmNewRef ref mb -> StmNewRef ref (fmap (substCUDAInExp sub) mb)
         StmReadRef vid ref -> StmReadRef vid ref
         StmWriteRef ref val -> StmWriteRef ref (substCUDAInExp sub val)
@@ -2872,25 +2908,29 @@ instance (CmdStackArray m e, ExpJanus e) => CmdStackArray (CSEM m e) (CSEExp e) 
 
 instance (CmdWarpShuffle m e a, CSETyped e a) => CmdWarpShuffle (CSEM m e) (CSEExp e) a where
   shflDownSync m v d =
-    emitEffectVal
+    emitEffectValWith
+      EffWarp
       (TR.typeRep @a)
       (Just (BindDirect @e @a))
       (HCons m (HCons v (HCons d HNil)))
       (\(HCons m' (HCons v' (HCons d' HNil))) -> shflDownSync m' v' d')
   shflUpSync m v d =
-    emitEffectVal
+    emitEffectValWith
+      EffWarp
       (TR.typeRep @a)
       (Just (BindDirect @e @a))
       (HCons m (HCons v (HCons d HNil)))
       (\(HCons m' (HCons v' (HCons d' HNil))) -> shflUpSync m' v' d')
   shflXorSync m v d =
-    emitEffectVal
+    emitEffectValWith
+      EffWarp
       (TR.typeRep @a)
       (Just (BindDirect @e @a))
       (HCons m (HCons v (HCons d HNil)))
       (\(HCons m' (HCons v' (HCons d' HNil))) -> shflXorSync m' v' d')
   shflSync m v d =
-    emitEffectVal
+    emitEffectValWith
+      EffWarp
       (TR.typeRep @a)
       (Just (BindDirect @e @a))
       (HCons m (HCons v (HCons d HNil)))
@@ -2898,13 +2938,15 @@ instance (CmdWarpShuffle m e a, CSETyped e a) => CmdWarpShuffle (CSEM m e) (CSEE
 
 instance (CmdAtomic m e) => CmdAtomic (CSEM m e) (CSEExp e) where
   atomicCAS32Ptr p c v =
-    emitEffectVal
+    emitEffectValWith
+      (EffMem [ArgMemOp MAReadWrite 0 Nothing Nothing 4 4])
       (TR.typeRep @Word32)
       (Just BindWord32)
       (HCons p (HCons c (HCons v HNil)))
       (\(HCons p' (HCons c' (HCons v' HNil))) -> atomicCAS32Ptr p' c' v')
   atomicCAS64Ptr p c v =
-    emitEffectVal
+    emitEffectValWith
+      (EffMem [ArgMemOp MAReadWrite 0 Nothing Nothing 8 8])
       (TR.typeRep @Word64)
       (Just BindWord64)
       (HCons p (HCons c (HCons v HNil)))
@@ -2912,45 +2954,57 @@ instance (CmdAtomic m e) => CmdAtomic (CSEM m e) (CSEExp e) where
 
 instance (CmdAtomicAdd m e a, CSETyped e a) => CmdAtomicAdd (CSEM m e) (CSEExp e) a where
   atomicAddPtr p v =
-    emitEffectVal
-      (TR.typeRep @a)
-      (Just (BindDirect @e @a))
-      (HCons p (HCons v HNil))
-      (\(HCons p' (HCons v' HNil)) -> atomicAddPtr p' v')
+    let eb = typeRepElemBytes (TR.typeRep @a)
+     in emitEffectValWith
+          (EffMem [ArgMemOp MAReadWrite 0 Nothing Nothing eb eb])
+          (TR.typeRep @a)
+          (Just (BindDirect @e @a))
+          (HCons p (HCons v HNil))
+          (\(HCons p' (HCons v' HNil)) -> atomicAddPtr p' v')
 
 instance (CmdAtomicMinMax m e a, CSETyped e a) => CmdAtomicMinMax (CSEM m e) (CSEExp e) a where
   atomicMinPtr p v =
-    emitEffectVal
-      (TR.typeRep @a)
-      (Just (BindDirect @e @a))
-      (HCons p (HCons v HNil))
-      (\(HCons p' (HCons v' HNil)) -> atomicMinPtr p' v')
+    let eb = typeRepElemBytes (TR.typeRep @a)
+     in emitEffectValWith
+          (EffMem [ArgMemOp MAReadWrite 0 Nothing Nothing eb eb])
+          (TR.typeRep @a)
+          (Just (BindDirect @e @a))
+          (HCons p (HCons v HNil))
+          (\(HCons p' (HCons v' HNil)) -> atomicMinPtr p' v')
   atomicMaxPtr p v =
-    emitEffectVal
-      (TR.typeRep @a)
-      (Just (BindDirect @e @a))
-      (HCons p (HCons v HNil))
-      (\(HCons p' (HCons v' HNil)) -> atomicMaxPtr p' v')
+    let eb = typeRepElemBytes (TR.typeRep @a)
+     in emitEffectValWith
+          (EffMem [ArgMemOp MAReadWrite 0 Nothing Nothing eb eb])
+          (TR.typeRep @a)
+          (Just (BindDirect @e @a))
+          (HCons p (HCons v HNil))
+          (\(HCons p' (HCons v' HNil)) -> atomicMaxPtr p' v')
 
 instance (CmdAtomicBits m e a, CSETyped e a) => CmdAtomicBits (CSEM m e) (CSEExp e) a where
   atomicAndPtr p v =
-    emitEffectVal
-      (TR.typeRep @a)
-      (Just (BindDirect @e @a))
-      (HCons p (HCons v HNil))
-      (\(HCons p' (HCons v' HNil)) -> atomicAndPtr p' v')
+    let eb = typeRepElemBytes (TR.typeRep @a)
+     in emitEffectValWith
+          (EffMem [ArgMemOp MAReadWrite 0 Nothing Nothing eb eb])
+          (TR.typeRep @a)
+          (Just (BindDirect @e @a))
+          (HCons p (HCons v HNil))
+          (\(HCons p' (HCons v' HNil)) -> atomicAndPtr p' v')
   atomicOrPtr p v =
-    emitEffectVal
-      (TR.typeRep @a)
-      (Just (BindDirect @e @a))
-      (HCons p (HCons v HNil))
-      (\(HCons p' (HCons v' HNil)) -> atomicOrPtr p' v')
+    let eb = typeRepElemBytes (TR.typeRep @a)
+     in emitEffectValWith
+          (EffMem [ArgMemOp MAReadWrite 0 Nothing Nothing eb eb])
+          (TR.typeRep @a)
+          (Just (BindDirect @e @a))
+          (HCons p (HCons v HNil))
+          (\(HCons p' (HCons v' HNil)) -> atomicOrPtr p' v')
   atomicXorPtr p v =
-    emitEffectVal
-      (TR.typeRep @a)
-      (Just (BindDirect @e @a))
-      (HCons p (HCons v HNil))
-      (\(HCons p' (HCons v' HNil)) -> atomicXorPtr p' v')
+    let eb = typeRepElemBytes (TR.typeRep @a)
+     in emitEffectValWith
+          (EffMem [ArgMemOp MAReadWrite 0 Nothing Nothing eb eb])
+          (TR.typeRep @a)
+          (Just (BindDirect @e @a))
+          (HCons p (HCons v HNil))
+          (\(HCons p' (HCons v' HNil)) -> atomicXorPtr p' v')
 
 parLocalArgsToHArgs :: LocalArgs f ts -> HArgs f ts
 parLocalArgsToHArgs LANil = HNil
@@ -2962,11 +3016,13 @@ parRebuildLocalArgs (LACons _ pRest) (HCons x rest) = LACons x (parRebuildLocalA
 
 instance (CmdPrefetch m e) => CmdPrefetch (CSEM m e) (CSEExp e) where
   prefetchRead loc p =
-    emitEffectUnit
+    emitEffectUnitWith
+      EffNone
       (HCons p HNil)
       (\(HCons p' HNil) -> prefetchRead loc p')
   prefetchWrite loc p =
-    emitEffectUnit
+    emitEffectUnitWith
+      EffNone
       (HCons p HNil)
       (\(HCons p' HNil) -> prefetchWrite loc p')
 
@@ -3004,7 +3060,8 @@ instance (CmdWMMA m e) => CmdWMMA (CSEM m e) (CSEExp e) where
 
 instance (CmdAsyncCopy m e) => CmdAsyncCopy (CSEM m e) (CSEExp e) where
   cpAsyncBytes dst src n =
-    emitEffectUnit
+    emitEffectUnitWith
+      (EffMem [ArgMemOp MARead 1 Nothing Nothing 1 n, ArgMemOp MAWrite 0 Nothing Nothing 1 n])
       (HCons dst (HCons src HNil))
       (\(HCons dst' (HCons src' HNil)) -> cpAsyncBytes dst' src' n)
   cpAsyncCommit = emitEffectUnit HNil (\HNil -> cpAsyncCommit)

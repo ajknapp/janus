@@ -27,6 +27,9 @@ module Janus.Backend.C.Target
     portableCFeatureKey,
     x86FeatureKey,
     cudaFeatureKey,
+    SyncOptHints (..),
+    defaultSyncOptHints,
+    syncOptHintsKey,
 
     -- * x86-64 Target Feature Lattice
     X86Feature (..),
@@ -675,3 +678,19 @@ x86FeatureKey = targetFeatureKey @"linux-x86_64"
 
 cudaFeatureKey :: TargetFeatureKey CUDAFeatures
 cudaFeatureKey = targetFeatureKey @"cuda"
+
+data SyncOptHints = SyncOptHints
+  { sohKnownGridDimX :: !(Maybe Int),
+    sohKnownBlockDimX :: !(Maybe Int),
+    sohDisjointParams :: !Bool,
+    sohSmemBudget :: !Int
+  }
+  deriving stock (Eq, Ord, Show, Generic)
+
+defaultSyncOptHints :: SyncOptHints
+defaultSyncOptHints = SyncOptHints Nothing Nothing False 16384
+
+type instance TargetFeatureOf "sync-opt-hints" = SyncOptHints
+
+syncOptHintsKey :: TargetFeatureKey SyncOptHints
+syncOptHintsKey = targetFeatureKey @"sync-opt-hints"

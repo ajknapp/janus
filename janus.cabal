@@ -225,6 +225,7 @@ library
                       Janus.CSE.Instances
                       Janus.CSE.Interpret
                       Janus.CSE.Optimize
+                      Janus.CSE.SyncOpt
                       Janus.CSE.Types
                       Janus.Control.Reader.Base
                       Janus.Control.Reader.Gang

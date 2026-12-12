@@ -25,6 +25,7 @@ module Janus.Backend.C.AbtGrid
     mkAbtGridDims1D,
     emitAbtGridLaunch,
     emitAbtGridLaunchCSE,
+    emitAbtGridLaunchCSEWithHints,
     queryAbtNumXstreamsC,
 
     -- * Standalone CmdCUDA-on-Argobots Execution Helpers
@@ -49,6 +50,8 @@ import Control.Monad (unless)
 import Control.Monad.Reader (asks)
 import Control.Monad.State (gets, modify)
 import Data.Data (Data, gmapQ)
+import qualified Data.Dependent.HashMap as DHM
+import Data.Functor.Identity (Identity (..))
 import Data.Int (Int32)
 import Data.List (isPrefixOf)
 import Data.Loc (noLoc)
@@ -66,6 +69,7 @@ import Janus.Backend.C.CUDA (CmdCUDA)
 import Janus.Backend.C.CUDA.Types (CUDAThreadInfo (..))
 import Janus.Backend.C.LinuxX86_64 (LinuxX86_64)
 import Janus.Backend.C.Quote (captureBlock_, freshCVar, jcFuncs, jcStms)
+import Janus.Backend.C.Target (SyncOptHints, defaultSyncOptHints, syncOptHintsKey)
 import Janus.Backend.C.Raw
   ( JCType (..),
     JCTypedef (..),
@@ -421,9 +425,9 @@ emitAbtGridLaunch label dims actualArgs kernelBody = do
     liftArgs LANil = LANil
     liftArgs (LACons x rest) = LACons (liftAbtGridE x) (liftArgs rest)
 
--- | Emit a CSE-optimized (including 'dedupSyncProgTree' barrier deduplication)
--- Argobots CUDA-emulating grid kernel and invoke it via ONE
--- @janus_abt_launch_grid@ call.
+-- | Emit a CSE-optimized (including 'Janus.CSE.SyncOpt.optimizeSyncProgTree'
+-- global synchronization optimization) Argobots CUDA-emulating grid kernel and
+-- invoke it via ONE @janus_abt_launch_grid@ call.
 emitAbtGridLaunchCSE ::
   forall t ts.
   (CSETargetExp (JanusAbtGrid t)) =>
@@ -432,8 +436,23 @@ emitAbtGridLaunchCSE ::
   LocalArgs (JanusCT t) ts ->
   (LocalArgs (JanusAbtGridCCSE t) ts -> JanusAbtGridMCSE t ()) ->
   JanusCMT t ()
-emitAbtGridLaunchCSE label dims actualArgs cseBody = do
-  tfm <- asks (^. jcfiTargetFeatures)
+emitAbtGridLaunchCSE label dims actualArgs =
+  emitAbtGridLaunchCSEWithHints label dims defaultSyncOptHints actualArgs
+
+-- | Like 'emitAbtGridLaunchCSE', threading explicit 'SyncOptHints' into the
+-- 'TargetFeatureMap' for global synchronization optimization.
+emitAbtGridLaunchCSEWithHints ::
+  forall t ts.
+  (CSETargetExp (JanusAbtGrid t)) =>
+  String ->
+  AbtGridDims t ->
+  SyncOptHints ->
+  LocalArgs (JanusCT t) ts ->
+  (LocalArgs (JanusAbtGridCCSE t) ts -> JanusAbtGridMCSE t ()) ->
+  JanusCMT t ()
+emitAbtGridLaunchCSEWithHints label dims hints actualArgs cseBody = do
+  tfm0 <- asks (^. jcfiTargetFeatures)
+  let tfm = DHM.insert syncOptHintsKey (Identity hints) tfm0
   emitAbtGridLaunch label dims actualArgs $ \formalArgs ->
     let (cseArgs, env) = bindGridCSEArgs 0 formalArgs emptyCSEEnv
         optAct = cseWithFeatures tfm (cseBody cseArgs)

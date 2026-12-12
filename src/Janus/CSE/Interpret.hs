@@ -52,6 +52,7 @@ import Janus.Backend.C.CUDA.SharedMem (CmdSharedMem (..))
 import Janus.Backend.C.CUDA.Types (CUDAThreadInfo (..), CmdSync (..))
 import Janus.Backend.C.Target (TargetFeatureMap)
 import Janus.CSE.Optimize
+import Janus.CSE.SyncOpt (optimizeSyncProgTree)
 import Janus.CSE.Types
 import Janus.Command.Case (CmdCase (..))
 import Janus.Command.Cond (CmdCond (..))
@@ -256,7 +257,7 @@ interpretCSEMWithEnvAndFeatures tfm env0 (CSEM buildFn) =
         tfm
         (\envFinal ret -> interpretCSEReturn @e @res (interpretCSEExpWithEnv envFinal) ret)
         env0
-        (dedupSyncProgTree True tree)
+        (optimizeSyncProgTree tfm True tree)
 
 interpProgTreeWith ::
   forall m e res out.
@@ -350,11 +351,11 @@ interpStm tfm env = \case
     let rhsVal = interpretCSEExpWithEnv env rhs
     boundVal <- cseLetMWithCap cap rhsVal
     pure (insertEnvVar vid boundVal env)
-  StmEffectVal vid args eval -> do
+  StmEffectVal vid _ args eval -> do
     let tgtArgs = evalHArgsWith env args
     resVal <- eval tgtArgs
     pure (insertEnvVar vid resVal env)
-  StmEffectUnit args eval -> do
+  StmEffectUnit _ args eval -> do
     let tgtArgs = evalHArgsWith env args
     eval tgtArgs
     pure env

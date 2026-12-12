@@ -122,10 +122,10 @@ import Janus.Backend.C.CUDA
     launchCUDAIOMCooperative,
     launchCUDAIOMSyncFreeSetup,
     showJanusCUDA,
-    showJanusCUDAWithBounds,
+    showJanusCUDAWithHints,
     withCuDeviceArray,
-    withJanusCUDACooperativeWithBounds,
-    withJanusCUDAWithBounds,
+    withJanusCUDACooperativeWithHints,
+    withJanusCUDAWithHints,
   )
 import Janus.Backend.C.CUDA.Atomic
   ( CmdAtomicAdd (..),
@@ -155,7 +155,7 @@ import Janus.Backend.C.Hardware
     a100Profile,
     observeGPUProfile,
   )
-import Janus.Backend.C.Target (CUDAFeatures, cudaSM80, observeCUDAFeatures)
+import Janus.Backend.C.Target (CUDAFeatures, SyncOptHints (..), cudaSM80, observeCUDAFeatures)
 import Janus.Command.Cond (CmdCond (..), whenM_)
 import qualified Janus.Command.Memory as JM
 import Janus.Command.Memory (CmdStorable (..), ExpPtr (..), allocaAligned)
@@ -8641,6 +8641,18 @@ readDeviceOutBuffers =
       vec <- VS.generateM nEl (\k -> JM.peekElemOff @IO @Identity (Identity typedP) (Identity (fromIntegral k)) >>= \(Identity v) -> pure v)
       pure (SomeHostOutput sh vec)
 
+cudaTensorSyncHints :: CUlaunchConfig -> Maybe (Int, Int) -> SyncOptHints
+cudaTensorSyncHints lcfg mBounds =
+  let bDim = case mBounds of
+        Just (b, _) -> max 1 b
+        Nothing -> max 1 (fromIntegral (_cuLaunchConfigBlockDimX lcfg))
+   in SyncOptHints
+        { sohKnownGridDimX = Just (max 1 (fromIntegral (_cuLaunchConfigGridDimX lcfg))),
+          sohKnownBlockDimX = Just bDim,
+          sohDisjointParams = True,
+          sohSmemBudget = 16384
+        }
+
 mkNativeGPURunner ::
   CUDAFeatures ->
   CUdevice ->
@@ -8652,16 +8664,16 @@ mkNativeGPURunner ::
   CUDARunnerM IO JanusCUDAMCSE JanusCUDACSE
 mkNativeGPURunner feats dev ctx buildCfg dInArr dScratch dOutArr =
   ( mkUniformCUDARunnerM $ \lcfg mBounds kernel ->
-      withJanusCUDAWithBounds feats mBounds True dev ctx buildCfg kernel $ \launchFn -> do
+      withJanusCUDAWithHints feats (cudaTensorSyncHints lcfg mBounds) mBounds True dev ctx buildCfg kernel $ \launchFn -> do
         launchFn lcfg dInArr dScratch dOutArr
         cuCtxSynchronize
   )
     { crmLaunchSingleBlock = \lcfg mBounds kernel ->
-        withJanusCUDAWithBounds feats mBounds False dev ctx buildCfg kernel $ \launchFn -> do
+        withJanusCUDAWithHints feats (cudaTensorSyncHints lcfg mBounds) mBounds False dev ctx buildCfg kernel $ \launchFn -> do
           launchFn lcfg dInArr dScratch dOutArr
           cuCtxSynchronize,
       crmLaunchCooperative = \lcfg mBounds kernel ->
-        withJanusCUDACooperativeWithBounds feats mBounds False dev ctx buildCfg kernel $ \launchFn -> do
+        withJanusCUDACooperativeWithHints feats (cudaTensorSyncHints lcfg mBounds) mBounds False dev ctx buildCfg kernel $ \launchFn -> do
           launchFn lcfg dInArr dScratch dOutArr
           cuCtxSynchronize
     }
@@ -8850,14 +8862,14 @@ showTensorCUDAWithLaunch cfg dEnv inputNames tab =
       runner :: CUDARunnerM (Writer [(CUlaunchConfig, Maybe (Int, Int), String)]) JanusCUDAMCSE JanusCUDACSE
       runner =
         ( mkUniformCUDARunnerM $ \lcfg mBounds kernel ->
-            let src = showJanusCUDAWithBounds feats mBounds True "janus_tensor_kernel" kernel
+            let src = showJanusCUDAWithHints feats (cudaTensorSyncHints lcfg mBounds) mBounds True "janus_tensor_kernel" kernel
              in tell [(lcfg, mBounds, src)]
         )
           { crmLaunchSingleBlock = \lcfg mBounds kernel ->
-              let src = showJanusCUDAWithBounds feats mBounds False "janus_tensor_kernel" kernel
+              let src = showJanusCUDAWithHints feats (cudaTensorSyncHints lcfg mBounds) mBounds False "janus_tensor_kernel" kernel
                in tell [(lcfg, mBounds, src)],
             crmLaunchCooperative = \lcfg mBounds kernel ->
-              let src = showJanusCUDAWithBounds feats mBounds False "janus_tensor_kernel" kernel
+              let src = showJanusCUDAWithHints feats (cudaTensorSyncHints lcfg mBounds) mBounds False "janus_tensor_kernel" kernel
                in tell [(lcfg, mBounds, src)]
           }
    in execWriter $
@@ -8884,14 +8896,14 @@ showMultiTensorCUDAWithLaunch cfg dEnv inputNames nodes =
       runner :: CUDARunnerM (Writer [(CUlaunchConfig, Maybe (Int, Int), String)]) JanusCUDAMCSE JanusCUDACSE
       runner =
         ( mkUniformCUDARunnerM $ \lcfg mBounds kernel ->
-            let src = showJanusCUDAWithBounds feats mBounds True "janus_tensor_kernel" kernel
+            let src = showJanusCUDAWithHints feats (cudaTensorSyncHints lcfg mBounds) mBounds True "janus_tensor_kernel" kernel
              in tell [(lcfg, mBounds, src)]
         )
           { crmLaunchSingleBlock = \lcfg mBounds kernel ->
-              let src = showJanusCUDAWithBounds feats mBounds False "janus_tensor_kernel" kernel
+              let src = showJanusCUDAWithHints feats (cudaTensorSyncHints lcfg mBounds) mBounds False "janus_tensor_kernel" kernel
                in tell [(lcfg, mBounds, src)],
             crmLaunchCooperative = \lcfg mBounds kernel ->
-              let src = showJanusCUDAWithBounds feats mBounds False "janus_tensor_kernel" kernel
+              let src = showJanusCUDAWithHints feats (cudaTensorSyncHints lcfg mBounds) mBounds False "janus_tensor_kernel" kernel
                in tell [(lcfg, mBounds, src)]
           }
    in execWriter $
@@ -9011,8 +9023,9 @@ withCompiledPreparedCUDA feats dev ctx buildCfg prep cfg dEnv inNames k =
          in k $ \dInArr dScratch dOutArr ->
               forM_ launchFns (\fn -> fn dInArr dScratch dOutArr)
       go ((isCoop, restrict, lcfg, mBounds, kernel) : rest) acc =
-        let withK = if isCoop then withJanusCUDACooperativeWithBounds else withJanusCUDAWithBounds
-         in withK feats mBounds restrict dev ctx buildCfg kernel $ \launchFn ->
+        let withK = if isCoop then withJanusCUDACooperativeWithHints else withJanusCUDAWithHints
+            hints = cudaTensorSyncHints lcfg mBounds
+         in withK feats hints mBounds restrict dev ctx buildCfg kernel $ \launchFn ->
               go rest ((\dInArr dScratch dOutArr -> launchFn lcfg dInArr dScratch dOutArr) : acc)
    in go stages []
 
@@ -9219,8 +9232,9 @@ evalIterateCUDA buildCfg cfg dEnv variantInputs inNames ctxSize stSize diagSize 
                                   writeRef nxtRef curRaw
                         withIterKernel =
                           if allB0
-                            then withJanusCUDAWithBounds
-                            else withJanusCUDACooperativeWithBounds
+                            then withJanusCUDAWithHints
+                            else withJanusCUDACooperativeWithHints
+                        iterHints = cudaTensorSyncHints lcfgCoop mBoundsCoop
                     withCuDeviceArray nScratch $ \dScratch ->
                       withCuDeviceArray ctxBytes $ \dCtx ->
                         withCuDeviceArray bufBytes $ \dBufA ->
@@ -9229,7 +9243,7 @@ evalIterateCUDA buildCfg cfg dEnv variantInputs inNames ctxSize stSize diagSize 
                               withCuDeviceArray allDiagsBytes $ \dDiags ->
                                 withDevicePtrArray [dTBox, dCtx, dBufA, dBufB] $ \dInArr ->
                                   withDevicePtrArray [dDiags] $ \dOutArr ->
-                                    withIterKernel feats mBoundsCoop False dev ctx buildCfg coopKernel $ \launchFn -> do
+                                    withIterKernel feats iterHints mBoundsCoop False dev ctx buildCfg coopKernel $ \launchFn -> do
                                       when (ctxSize > 0) $
                                         cuMemcpyHtoD dCtx (castPtr ctxPtr) (fromIntegral (ctxSize * elemSize))
                                       when (stSize > 0) $

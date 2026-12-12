@@ -94,6 +94,10 @@ module Janus.CSE.Types
 
     -- * Monadic Command & Structured Block IR (`CSEM`)
     SyncKind (..),
+    MemAccessKind (..),
+    ArgMemOp (..),
+    EffectInfo (..),
+    typeRepElemBytes,
     Stm (..),
     ScopeItem (..),
     Block,
@@ -104,6 +108,8 @@ module Janus.CSE.Types
     emitStm,
     emitEffectVal,
     emitEffectUnit,
+    emitEffectValWith,
+    emitEffectUnitWith,
     prependItems,
     wrapScopeWith,
     progTreeUnitToBlock,
@@ -158,6 +164,7 @@ import Janus.Command.Range (CmdRange, LoopHint)
 import Janus.Command.Ref (CmdRef (..))
 import Janus.Command.While (CmdWhile)
 import Janus.Control.Reader.Base (ExpNewtype (..), ReaderExp (..), SIMDMask (..), SIMDVector (..))
+import Janus.Data.Half (BFloat16, Half)
 import Janus.Expression.Cast (janusCReallyUnsafeCast)
 import Janus.Expression.Let (ExpLet (..))
 import Janus.Expression.SIMD (ExpSIMD (..), HostSIMDMask (..), HostSIMDValue (..), SIMDElem, SIMDShape)
@@ -1079,6 +1086,60 @@ data SyncKind
   | SyncGrid
   deriving (Eq, Ord, Show)
 
+-- | Memory access direction for a position-indexed effect argument.
+data MemAccessKind
+  = MARead
+  | MAWrite
+  | MAReadWrite
+  deriving stock (Eq, Ord, Show)
+
+-- | Position-indexed memory access metadata referencing arguments in 'HArgs'
+-- by 0-based index (avoiding duplicated 'CSEExp' references).
+data ArgMemOp = ArgMemOp
+  { amoKind :: !MemAccessKind,
+    amoPtrArgIdx :: !Int,
+    amoIdxArgIdx :: !(Maybe Int),
+    amoLenArgIdx :: !(Maybe Int),
+    amoElemBytes :: !Int,
+    amoAccessBytes :: !Int
+  }
+  deriving stock (Eq, Ord, Show)
+
+-- | Structured effect classification for 'StmEffectVal' and 'StmEffectUnit'.
+data EffectInfo
+  = EffOpaque
+  | EffNone
+  | EffWarp
+  | EffMem ![ArgMemOp]
+  | EffAlloc
+  | EffFree !Int
+  deriving stock (Eq, Ord, Show)
+
+-- | Static element byte width for known Janus scalar, pointer, and complex
+-- types, or @0@ for conservatively unknown widths.
+typeRepElemBytes :: forall a. TR.TypeRep a -> Int
+typeRepElemBytes tr
+  | Just TR.HRefl <- TR.eqTypeRep tr (TR.typeRep @Double) = 8
+  | Just TR.HRefl <- TR.eqTypeRep tr (TR.typeRep @Float) = 4
+  | Just TR.HRefl <- TR.eqTypeRep tr (TR.typeRep @Int64) = 8
+  | Just TR.HRefl <- TR.eqTypeRep tr (TR.typeRep @Word64) = 8
+  | Just TR.HRefl <- TR.eqTypeRep tr (TR.typeRep @Int32) = 4
+  | Just TR.HRefl <- TR.eqTypeRep tr (TR.typeRep @Word32) = 4
+  | Just TR.HRefl <- TR.eqTypeRep tr (TR.typeRep @CInt) = 4
+  | Just TR.HRefl <- TR.eqTypeRep tr (TR.typeRep @Int16) = 2
+  | Just TR.HRefl <- TR.eqTypeRep tr (TR.typeRep @Word16) = 2
+  | Just TR.HRefl <- TR.eqTypeRep tr (TR.typeRep @Half) = 2
+  | Just TR.HRefl <- TR.eqTypeRep tr (TR.typeRep @BFloat16) = 2
+  | Just TR.HRefl <- TR.eqTypeRep tr (TR.typeRep @Int8) = 1
+  | Just TR.HRefl <- TR.eqTypeRep tr (TR.typeRep @Word8) = 1
+  | Just TR.HRefl <- TR.eqTypeRep tr (TR.typeRep @Bool) = 1
+  | Just TR.HRefl <- TR.eqTypeRep tr (TR.typeRep @(Complex Double)) = 16
+  | Just TR.HRefl <- TR.eqTypeRep tr (TR.typeRep @(Complex Float)) = 8
+  | TR.App con _ <- tr,
+    Just TR.HRefl <- TR.eqTypeRep con (TR.typeRep @Ptr) =
+      8
+  | otherwise = 0
+
 -- | Single monadic statement inside a structured 'Block'.
 data Stm (m :: K.Type -> K.Type) (e :: K.Type -> K.Type) where
   -- | Pure expression bound to an immutable SSA variable via
@@ -1099,6 +1160,8 @@ data Stm (m :: K.Type -> K.Type) (e :: K.Type -> K.Type) where
   StmEffectVal ::
     -- | Fresh 'VarSSA' identifier receiving the command's result.
     !(VarId e res) ->
+    -- | Structured effect summary for synchronization and memory analysis.
+    !EffectInfo ->
     -- | Pure argument expressions passed to the command.
     !(HArgs (CSEExp e) ts) ->
     -- | Target effectful action executed with the lowered arguments.
@@ -1109,6 +1172,8 @@ data Stm (m :: K.Type -> K.Type) (e :: K.Type -> K.Type) where
   -- 'Janus.Expression.SIMD.vstore', 'Janus.Command.Format.hformat',
   -- 'Janus.Backend.C.CUDA.Types.syncBlock'). Never reordered or deduplicated by CSE.
   StmEffectUnit ::
+    -- | Structured effect summary for synchronization and memory analysis.
+    !EffectInfo ->
     -- | Pure argument expressions passed to the command.
     !(HArgs (CSEExp e) ts) ->
     -- | Target effectful action executed with the lowered arguments.
@@ -1409,16 +1474,32 @@ emitEffectVal ::
   HArgs (CSEExp e) ts ->
   (HArgs e ts -> m (e res)) ->
   CSEM m e (CSEExp e res)
-emitEffectVal tr mbCap args eval = do
+emitEffectVal = emitEffectValWith EffOpaque
+
+emitEffectValWith ::
+  EffectInfo ->
+  TR.TypeRep res ->
+  Maybe (BindCap e res) ->
+  HArgs (CSEExp e) ts ->
+  (HArgs e ts -> m (e res)) ->
+  CSEM m e (CSEExp e res)
+emitEffectValWith eff tr mbCap args eval = do
   vid <- allocSSAId tr mbCap
-  emitStm (StmEffectVal vid args eval)
+  emitStm (StmEffectVal vid eff args eval)
   pure (mkExpVar vid)
 
 emitEffectUnit ::
   HArgs (CSEExp e) ts ->
   (HArgs e ts -> m ()) ->
   CSEM m e ()
-emitEffectUnit args eval = emitStm (StmEffectUnit args eval)
+emitEffectUnit = emitEffectUnitWith EffOpaque
+
+emitEffectUnitWith ::
+  EffectInfo ->
+  HArgs (CSEExp e) ts ->
+  (HArgs e ts -> m ()) ->
+  CSEM m e ()
+emitEffectUnitWith eff args eval = emitStm (StmEffectUnit eff args eval)
 
 
 --------------------------------------------------------------------------------

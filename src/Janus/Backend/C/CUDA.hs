@@ -39,6 +39,7 @@ module Janus.Backend.C.CUDA
     JanusCUDACSEEvaluate,
     JanusCUDACSEEval,
     mkCUDAFeatureMap,
+    mkCUDAFeatureMapWithHints,
 
     -- * CUDA Driver Error Types
     CUException (..),
@@ -46,6 +47,7 @@ module Janus.Backend.C.CUDA
 
     -- * CSE-Backed CUDA Inspection & Kernel Launch Entrypoints
     showJanusCUDAWithBounds,
+    showJanusCUDAWithHints,
     showJanusCUDAWith,
     showJanusCUDA,
     printJanusCUDAWith,
@@ -54,6 +56,10 @@ module Janus.Backend.C.CUDA
     withJanusCUDAWithBounds,
     withJanusCUDACooperativeFnWithBounds,
     withJanusCUDACooperativeWithBounds,
+    withJanusCUDAFnWithHints,
+    withJanusCUDAWithHints,
+    withJanusCUDACooperativeFnWithHints,
+    withJanusCUDACooperativeWithHints,
     withJanusCUDAFnWith,
     withJanusCUDAWith,
     withJanusCUDAFn,
@@ -95,7 +101,16 @@ import Janus.Expression.SpecialMath (ExpSpecialMath)
 import Janus.SPMD.Gang (CmdOptimalGang)
 import Janus.SPMD.Types (ExpPair)
 import Janus.Typed (JanusTyped)
-import Janus.Backend.C.Target (CUDAFeatures, TargetFeatureMap, cudaFeatureKey, cudaSM80, observeCUDAFeatures)
+import Janus.Backend.C.Target
+  ( CUDAFeatures,
+    SyncOptHints (..),
+    TargetFeatureMap,
+    cudaFeatureKey,
+    cudaSM80,
+    defaultSyncOptHints,
+    observeCUDAFeatures,
+    syncOptHintsKey,
+  )
 import Janus.CSE
   ( CSEExp,
     CSEInterpret,
@@ -190,10 +205,26 @@ type JanusCUDACSEEval r = JanusCUDAEval (CSETarget r)
 mkCUDAFeatureMap :: CUDAFeatures -> TargetFeatureMap
 mkCUDAFeatureMap fs = DHM.singleton cudaFeatureKey (Identity fs)
 
-showJanusCUDAWithBounds :: forall r. (JanusCUDACSEParam r) => CUDAFeatures -> Maybe (Int, Int) -> Bool -> String -> r -> String
-showJanusCUDAWithBounds fs mBounds restrictPtrs name a =
-  showRawJanusCUDAWithBounds fs mBounds restrictPtrs name (withCSEWithFeatures (mkCUDAFeatureMap fs) a)
+mkCUDAFeatureMapWithHints :: CUDAFeatures -> SyncOptHints -> TargetFeatureMap
+mkCUDAFeatureMapWithHints fs hints =
+  DHM.insert syncOptHintsKey (Identity hints) (mkCUDAFeatureMap fs)
 
+showJanusCUDAWithHints ::
+  forall r.
+  (JanusCUDACSEParam r) =>
+  CUDAFeatures ->
+  SyncOptHints ->
+  Maybe (Int, Int) ->
+  Bool ->
+  String ->
+  r ->
+  String
+showJanusCUDAWithHints fs hints mBounds restrictPtrs name a =
+  showRawJanusCUDAWithBounds fs mBounds restrictPtrs name (withCSEWithFeatures (mkCUDAFeatureMapWithHints fs hints) a)
+
+showJanusCUDAWithBounds :: forall r. (JanusCUDACSEParam r) => CUDAFeatures -> Maybe (Int, Int) -> Bool -> String -> r -> String
+showJanusCUDAWithBounds fs mBounds =
+  showJanusCUDAWithHints fs (defaultSyncOptHints {sohKnownBlockDimX = fst <$> mBounds}) mBounds
 showJanusCUDAWith :: forall r. (JanusCUDACSEParam r) => CUDAFeatures -> String -> r -> String
 showJanusCUDAWith fs = showJanusCUDAWithBounds fs Nothing False
 
@@ -205,6 +236,84 @@ printJanusCUDAWith fs = putStrLn . showJanusCUDAWith fs "janus_main"
 
 printJanusCUDA :: (JanusCUDACSEParam r) => r -> IO ()
 printJanusCUDA = putStrLn . showJanusCUDA "janus_main"
+
+withJanusCUDAFnWithHints ::
+  forall r a.
+  (JanusCUDACSEEvaluate r) =>
+  CUDAFeatures ->
+  SyncOptHints ->
+  Maybe (Int, Int) ->
+  Bool ->
+  CUdevice ->
+  CUctx ->
+  CBuildConfig ->
+  r ->
+  (CUfunction -> (CUlaunchConfig -> JanusCUDACSEEval r) -> IO a) ->
+  IO a
+withJanusCUDAFnWithHints reqFeatures hints mBounds restrictPtrs dev ctx config f k =
+  withRawJanusCUDAFnWithBounds
+    reqFeatures
+    mBounds
+    restrictPtrs
+    dev
+    ctx
+    config
+    (withCSEWithFeatures (mkCUDAFeatureMapWithHints reqFeatures hints) f)
+    k
+
+withJanusCUDAWithHints ::
+  (JanusCUDACSEEvaluate r) =>
+  CUDAFeatures ->
+  SyncOptHints ->
+  Maybe (Int, Int) ->
+  Bool ->
+  CUdevice ->
+  CUctx ->
+  CBuildConfig ->
+  r ->
+  ((CUlaunchConfig -> JanusCUDACSEEval r) -> IO a) ->
+  IO a
+withJanusCUDAWithHints fs hints mBounds restrictPtrs dev ctx config f k =
+  withJanusCUDAFnWithHints fs hints mBounds restrictPtrs dev ctx config f (const k)
+
+withJanusCUDACooperativeFnWithHints ::
+  forall r a.
+  (JanusCUDACSEEvaluate r) =>
+  CUDAFeatures ->
+  SyncOptHints ->
+  Maybe (Int, Int) ->
+  Bool ->
+  CUdevice ->
+  CUctx ->
+  CBuildConfig ->
+  r ->
+  (CUfunction -> (CUlaunchConfig -> JanusCUDACSEEval r) -> IO a) ->
+  IO a
+withJanusCUDACooperativeFnWithHints reqFeatures hints mBounds restrictPtrs dev ctx config f k =
+  withRawJanusCUDACooperativeFnWithBounds
+    reqFeatures
+    mBounds
+    restrictPtrs
+    dev
+    ctx
+    config
+    (withCSEWithFeatures (mkCUDAFeatureMapWithHints reqFeatures hints) f)
+    k
+
+withJanusCUDACooperativeWithHints ::
+  (JanusCUDACSEEvaluate r) =>
+  CUDAFeatures ->
+  SyncOptHints ->
+  Maybe (Int, Int) ->
+  Bool ->
+  CUdevice ->
+  CUctx ->
+  CBuildConfig ->
+  r ->
+  ((CUlaunchConfig -> JanusCUDACSEEval r) -> IO a) ->
+  IO a
+withJanusCUDACooperativeWithHints fs hints mBounds restrictPtrs dev ctx config f k =
+  withJanusCUDACooperativeFnWithHints fs hints mBounds restrictPtrs dev ctx config f (const k)
 
 withJanusCUDAFnWithBounds ::
   forall r a.
@@ -218,16 +327,8 @@ withJanusCUDAFnWithBounds ::
   r ->
   (CUfunction -> (CUlaunchConfig -> JanusCUDACSEEval r) -> IO a) ->
   IO a
-withJanusCUDAFnWithBounds reqFeatures mBounds restrictPtrs dev ctx config f k =
-  withRawJanusCUDAFnWithBounds
-    reqFeatures
-    mBounds
-    restrictPtrs
-    dev
-    ctx
-    config
-    (withCSEWithFeatures (mkCUDAFeatureMap reqFeatures) f)
-    k
+withJanusCUDAFnWithBounds reqFeatures mBounds =
+  withJanusCUDAFnWithHints reqFeatures (defaultSyncOptHints {sohKnownBlockDimX = fst <$> mBounds}) mBounds
 
 withJanusCUDAWithBounds ::
   (JanusCUDACSEEvaluate r) =>
@@ -240,8 +341,8 @@ withJanusCUDAWithBounds ::
   r ->
   ((CUlaunchConfig -> JanusCUDACSEEval r) -> IO a) ->
   IO a
-withJanusCUDAWithBounds fs mBounds restrictPtrs dev ctx config f k =
-  withJanusCUDAFnWithBounds fs mBounds restrictPtrs dev ctx config f (const k)
+withJanusCUDAWithBounds fs mBounds =
+  withJanusCUDAWithHints fs (defaultSyncOptHints {sohKnownBlockDimX = fst <$> mBounds}) mBounds
 
 withJanusCUDACooperativeFnWithBounds ::
   forall r a.
@@ -255,16 +356,8 @@ withJanusCUDACooperativeFnWithBounds ::
   r ->
   (CUfunction -> (CUlaunchConfig -> JanusCUDACSEEval r) -> IO a) ->
   IO a
-withJanusCUDACooperativeFnWithBounds reqFeatures mBounds restrictPtrs dev ctx config f k =
-  withRawJanusCUDACooperativeFnWithBounds
-    reqFeatures
-    mBounds
-    restrictPtrs
-    dev
-    ctx
-    config
-    (withCSEWithFeatures (mkCUDAFeatureMap reqFeatures) f)
-    k
+withJanusCUDACooperativeFnWithBounds reqFeatures mBounds =
+  withJanusCUDACooperativeFnWithHints reqFeatures (defaultSyncOptHints {sohKnownBlockDimX = fst <$> mBounds}) mBounds
 
 withJanusCUDACooperativeWithBounds ::
   (JanusCUDACSEEvaluate r) =>
@@ -277,9 +370,8 @@ withJanusCUDACooperativeWithBounds ::
   r ->
   ((CUlaunchConfig -> JanusCUDACSEEval r) -> IO a) ->
   IO a
-withJanusCUDACooperativeWithBounds fs mBounds restrictPtrs dev ctx config f k =
-  withJanusCUDACooperativeFnWithBounds fs mBounds restrictPtrs dev ctx config f (const k)
-
+withJanusCUDACooperativeWithBounds fs mBounds =
+  withJanusCUDACooperativeWithHints fs (defaultSyncOptHints {sohKnownBlockDimX = fst <$> mBounds}) mBounds
 withJanusCUDAFnWith ::
   forall r a.
   (JanusCUDACSEEvaluate r) =>

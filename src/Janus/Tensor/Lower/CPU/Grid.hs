@@ -82,12 +82,13 @@ import GHC.TypeNats (KnownNat, SomeNat (..), natVal, someNatVal)
 import Janus.Backend.C.AbtGrid
   ( AbtGridDims,
     JanusAbtGridCCSE,
-    emitAbtGridLaunchCSE,
+    emitAbtGridLaunchCSEWithHints,
     mkAbtGridDims1D,
     queryAbtNumXstreamsC,
     showJanusAbtGrid,
     withJanusAbtGridCachedByKey,
   )
+import Janus.Backend.C.Target (SyncOptHints (..))
 import Janus.Backend.C.Build (CBuildConfig)
 import Janus.Backend.C.CUDA
   ( CUDAThreadInfo (..),
@@ -457,6 +458,14 @@ data CPUGridMode
     CPUGridExplicit !Int !Int
   deriving (Eq, Ord, Show)
 
+
+cpuGridSyncHints :: CPUGridMode -> SyncOptHints
+cpuGridSyncHints = \case
+  CPUGridSerial -> SyncOptHints (Just 1) (Just 1) True 16384
+  CPUGridFlat _ -> SyncOptHints Nothing (Just 1) True 16384
+  CPUGridBlocked gCap bDim ->
+    SyncOptHints (if gCap <= 1 then Just 1 else Nothing) (Just (max 1 bDim)) True 16384
+  CPUGridExplicit g b -> SyncOptHints (Just (max 1 g)) (Just (max 1 b)) True 16384
 align64 :: Int -> Int
 align64 x
   | x <= 0 = 0
@@ -4708,9 +4717,10 @@ buildSingleGridHost cfg mTreeOverride dEnv inputSpecs rawNode inPtrArr outRaw = 
       (coopOff, slotStride, ptrSlotOff, totalSc) = computeGridScratchLayout baseSc maxT maxMon
   dims <- resolveLaunchDimsC mode
   withScratchBytes (ccScratchPolicy cfg) isStatic totalSc Nothing $ \scratchPtr ->
-    emitAbtGridLaunchCSE
+    emitAbtGridLaunchCSEWithHints
       "tensor"
       dims
+      (cpuGridSyncHints mode)
       (LACons inPtrArr (LACons outRaw (LACons scratchPtr LANil)))
       $ \(LACons gInArr (LACons gOutRaw (LACons gScratch LANil))) -> do
         gctx <- mkCPUGridCtx (HasCPUSIMD CPUFastGeneric) mode gScratch coopOff slotStride ptrSlotOff
@@ -4735,9 +4745,10 @@ buildSingleGridHostPortable cfg mTreeOverride dEnv inputSpecs rawNode inPtrArr o
       (coopOff, slotStride, ptrSlotOff, totalSc) = computeGridScratchLayout baseSc maxT maxMon
   dims <- resolveLaunchDimsC mode
   withScratchBytes (ccScratchPolicy cfg) isStatic totalSc Nothing $ \scratchPtr ->
-    emitAbtGridLaunchCSE
+    emitAbtGridLaunchCSEWithHints
       "tensor_portable"
       dims
+      (cpuGridSyncHints mode)
       (LACons inPtrArr (LACons outRaw (LACons scratchPtr LANil)))
       $ \(LACons gInArr (LACons gOutRaw (LACons gScratch LANil))) -> do
         gctx <- mkCPUGridCtx NoCPUSIMD mode gScratch coopOff slotStride ptrSlotOff
@@ -4948,9 +4959,10 @@ evalMultiTensorCGrid buildCfg cfg dEnv hostInputs nodes = do
                     ]
             dims <- resolveLaunchDimsC mode
             withScratchBytes (ccScratchPolicy cfg) (spIsStatic plan) totalSc Nothing $ \scratchPtr ->
-              emitAbtGridLaunchCSE
+              emitAbtGridLaunchCSEWithHints
                 "tensor_multi"
                 dims
+                (cpuGridSyncHints mode)
                 (LACons pInArr (LACons pOutArr (LACons scratchPtr LANil)))
                 $ \(LACons gInArr (LACons gOutArr (LACons gScratch LANil))) -> do
                   gctx <- mkCPUGridCtx (HasCPUSIMD CPUFastGeneric) mode gScratch coopOff slotStride ptrSlotOff
@@ -5015,9 +5027,10 @@ evalMultiTensorCGrid buildCfg cfg dEnv hostInputs nodes = do
                 sliceIdxSet = IS.fromList [oi | (_, (oi, _)) <- Map.toList (cpOutputSlices cplan)]
             dims <- resolveLaunchDimsC mode
             withScratchBytes (ccScratchPolicy cfg) (cpIsStatic cplan) totalSc Nothing $ \scratchPtr ->
-              emitAbtGridLaunchCSE
+              emitAbtGridLaunchCSEWithHints
                 "tensor_multi_ilp"
                 dims
+                (cpuGridSyncHints mode)
                 (LACons pInArr (LACons pOutArr (LACons scratchPtr LANil)))
                 $ \(LACons gInArr (LACons gOutArr (LACons gScratch LANil))) -> do
                   gctx <- mkCPUGridCtx (HasCPUSIMD CPUFastGeneric) mode gScratch coopOff slotStride ptrSlotOff
@@ -5143,9 +5156,10 @@ evalIterateCGrid buildCfg cfg dEnv varIns (tName, ctxName, stName) stSize diagSi
         withJanusType @a @(JanusCT LinuxX86_64) $ do
           dims <- resolveLaunchDimsC mode
           withScratchBytes (ccScratchPolicy cfg) isStatic totalSc Nothing $ \scratchPtr ->
-            emitAbtGridLaunchCSE
+            emitAbtGridLaunchCSEWithHints
               "tensor_iterate"
               dims
+              (cpuGridSyncHints mode)
               (LACons nStepsE (LACons ctxP (LACons initP (LACons finalP (LACons diagsP (LACons scratchPtr LANil))))))
               $ \(LACons gNSteps (LACons gCtxP (LACons gInitP (LACons gFinalP (LACons gDiagsP (LACons gScratch LANil)))))) ->
                 withJanusType @a @(JanusAbtGridCCSE LinuxX86_64) $

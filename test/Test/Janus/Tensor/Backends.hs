@@ -19,13 +19,13 @@ where
 import Control.Exception (try)
 import Control.Lens ((&), (.~), (^.))
 import Control.Monad (forM_, when)
-import Control.Monad.Reader (ask)
+import Control.Monad.Reader (MonadReader, ask)
 import Data.Functor.Identity (Identity (..))
-import Data.Int (Int64)
+import Data.Int (Int32, Int64)
 import Data.List (isInfixOf, isPrefixOf, isSuffixOf, tails)
 import Data.Proxy (Proxy (..))
 import qualified Data.Vector.Storable as VS
-import Data.Word (Word64)
+import Data.Word (Word64, Word8)
 import Foreign.Ptr (Ptr)
 import qualified Foreign.Ptr as FPtr
 import qualified Foreign.Storable as FS
@@ -33,7 +33,8 @@ import GHC.Generics (Generic)
 import Hedgehog
 import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Range
-import Janus.Backend.C (JanusCCSE, JanusCMCSE, PortableC, withJanusC)
+import Janus.Backend.C (JanusCCSE, JanusCMCSE, JanusCMT, JanusCT, PortableC, withJanusC)
+import Janus.Backend.C.AbtGrid (JanusAbtGridCCSE, emitAbtGridLaunchCSEWithHints, mkAbtGridDims1D, showJanusAbtGrid)
 import Janus.Backend.C.Build (CBuildConfig, cBuildConfigCacheDir, defaultCBuildConfig)
 import Janus.Backend.C.CUDA
   ( CUDADejaFu (..),
@@ -44,14 +45,20 @@ import Janus.Backend.C.CUDA
     CmdSync (..),
     JanusCUDACSE,
     JanusCUDAMCSE,
+    launchCUDADejaFuM,
     launchCUDADejaFuMWith,
+    mkCUDAFeatureMapWithHints,
     showJanusCUDA,
+    showJanusCUDAWithHints,
     withCUDALaunchCount,
   )
+import Janus.Backend.C.LinuxX86_64 (LinuxX86_64)
+import Janus.Backend.C.Target (SyncOptHints (..), cudaSM80)
+import Janus.CSE (CSEExp, CSEM, withCSEWithFeatures)
 import Janus.Backend.C.CUDA.Foreign (CUlaunchConfig (..), CUstream (..))
 import Janus.Backend.C.Hardware (gtx1650TiProfile)
-import Janus.Command.Cond (whenM_)
-import Janus.Command.Memory (CmdStorable (..), allocaAligned)
+import Janus.Command.Cond (CmdCond, whenM_)
+import Janus.Command.Memory (CmdDynamicAligned (..), CmdStorable (..), ExpPtr (..), allocaAligned)
 import Janus.Command.Parallel (CmdParallel (..))
 import Janus.Command.Range (CmdRange (..))
 import Janus.Constraints (LocalArgs (..))
@@ -63,9 +70,14 @@ import Janus.Data.Tensor
     withTensor,
     writeTensor,
   )
+import Janus.Expression.Bits (ExpBits (..))
 import Janus.Expression.Cast (ExpIntegralCast (..), ExpPtrCast (..))
+import Janus.Expression.Cond (ExpCond (..))
+import Janus.Expression.Eq (ExpEq (..))
+import Janus.Expression.Integral (ExpIntegral (..))
 import Janus.Expression.Ord (ExpOrd (..))
 import Janus.Tensor.AD (valueAndGrad)
+import Janus.Typed (JanusTyped)
 import Janus.Tensor.Algebra
 import Janus.Tensor.Compile
 import Janus.Tensor.Compile.ILP (OptBackend (..), defaultCPUILPConfig, defaultGPUILPConfig)
@@ -120,6 +132,7 @@ test_tensor_backends =
       testCase "NIterate (AD + choleskySolve + LICM + nSteps=0 + HNodes) & heterogeneous (:&:) multi-output parity" checkIterateAndMultiOutParity,
       testCase "Cooperative single-kernel GPU execution (1 .cu, 1 .cubin, 1 launch, Classic & ILP)" checkCooperativeSingleKernelGPU,
       testCase "Sync reduction & race-freedom regressions (TensorST, ContractionTree, SyncBlockSmem)" checkSyncReductionAndRaceFreedom,
+      testCase "Global synchronization optimization (Janus.CSE.SyncOpt) on CUDA, CUDADejaFu & Argobots C" checkGlobalSyncOpt,
       testProperty "DejaFu property: GPU tiled semiring matmul, AssocScan, Scatter & Reduce (CUDADejaFuM)" law_cudaDejaFuKernels,
       testProperty "DejaFu property: multi-threaded CPU parallel For, Contract & Atomic Scatter (ParallelDejaFuM)" law_cpuParallelDejaFu
     ]
@@ -936,38 +949,574 @@ checkSyncReductionAndRaceFreedom = do
   assertVecApprox "Small ContractionTree CUDAIO" 1e-11 r4IO r4CU
   assertVecApprox "Small ContractionTree CUDADejaFu" 1e-11 r4IO r4DF
 
-  -- 5) SyncBlockSmem lazy shared-memory arena release pass in Janus.CSE.Optimize
-  let touchSmem :: JanusCUDACSE (Ptr Double) -> JanusCUDAMCSE ()
-      touchSmem outP = do
+  -- 5) SyncBlockSmem arena coloring & release barrier preservation in Janus.CSE.SyncOpt
+  let touchSmemCross ::
+        forall m e.
+        ( Monad m,
+          CmdSync m,
+          CmdSharedMem m e,
+          CmdStorable m e Double,
+          MonadReader (CUDAThreadInfo e) m,
+          ExpIntegralCast e Int32 Int64,
+          ExpBits e Int64,
+          Num (e Int32),
+          Num (e Int64),
+          Fractional (e Double)
+        ) =>
+        e (Ptr Double) ->
+        m ()
+      touchSmemCross outP = do
         ti <- ask
-        let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: JanusCUDACSE Int64
-        withSharedArray (Proxy @32) $ \(s :: JanusCUDACSE (Ptr Double)) -> do
-          pokeElemOff s (1.0 :: JanusCUDACSE Double) tid
-          v <- peekElemOff s tid
-          pokeElemOff outP v tid
+        let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+            gid = toIntegral (_cudaThreadInfoBlockIdxX ti * _cudaThreadInfoBlockDimX ti + _cudaThreadInfoThreadIdxX ti) :: e Int64
+            nbr = iand (tid + 1) (31 :: e Int64)
+        withSharedArray (Proxy @32) $ \(s :: e (Ptr Double)) -> do
+          pokeElemOff s (1.0 :: e Double) tid
+          syncBlock
+          v <- peekElemOff s nbr
+          pokeElemOff outP v gid
           syncBlockSmem
-      kRetSrc = showJanusCUDA "smem_ret" touchSmem
+      crossGridRead :: JanusCUDACSE (Ptr Double) -> JanusCUDAMCSE ()
+      crossGridRead outP = do
+        ti <- ask
+        let gid = toIntegral (_cudaThreadInfoBlockIdxX ti * _cudaThreadInfoBlockDimX ti + _cudaThreadInfoThreadIdxX ti) :: JanusCUDACSE Int64
+        v <- peekElemOff outP (iand (gid + 1) (31 :: JanusCUDACSE Int64))
+        pokeElemOff outP (v + 1.0) gid
+      kRetSrc = showJanusCUDA "smem_ret" (touchSmemCross @JanusCUDAMCSE @JanusCUDACSE)
       kGridSrc =
         showJanusCUDA "smem_grid" $ \(outP :: JanusCUDACSE (Ptr Double)) -> do
-          touchSmem outP
+          touchSmemCross outP
           syncGrid
-          touchSmem outP
+          crossGridRead outP
+          touchSmemCross outP
       kTwoSrc =
         showJanusCUDA "smem_two" $ \(outP :: JanusCUDACSE (Ptr Double)) -> do
-          touchSmem outP
-          touchSmem outP
+          touchSmemCross outP
+          touchSmemCross outP
       kLoopNoSyncSrc =
         showJanusCUDA "smem_loop_nosync" $ \(outP :: JanusCUDACSE (Ptr Double)) ->
           rangeM 0 (4 :: JanusCUDACSE Int64) $ \_ ->
-            touchSmem outP
+            touchSmemCross outP
       kLoopGridSyncSrc =
         showJanusCUDA "smem_loop_gridsync" $ \(outP :: JanusCUDACSE (Ptr Double)) ->
           rangeM 0 (4 :: JanusCUDACSE Int64) $ \_ -> do
-            touchSmem outP
+            touchSmemCross outP
             syncGrid
-  assertEqual "SyncBlockSmem before kernel return must drop" 0 (countSub "__syncthreads()" kRetSrc)
-  assertEqual "SyncBlockSmem before SyncGrid must drop" 0 (countSub "__syncthreads()" kGridSrc)
-  assertEqual "SyncBlockSmem before SyncGrid keeps SyncGrid" 1 (countSub "this_grid().sync()" kGridSrc)
-  assertEqual "SyncBlockSmem before second withSharedArray must keep 1 (drop 2nd)" 1 (countSub "__syncthreads()" kTwoSrc)
-  assertEqual "SyncBlockSmem inside loop without other barrier must keep 1" 1 (countSub "__syncthreads()" kLoopNoSyncSrc)
-  assertEqual "SyncBlockSmem inside loop followed by SyncGrid must drop" 0 (countSub "__syncthreads()" kLoopGridSyncSrc)
+            crossGridRead outP
+  assertEqual "SyncBlockSmem before kernel return drops release (keeps 1 intra syncBlock)" 1 (countSub "__syncthreads()" kRetSrc)
+  assertEqual "SyncBlockSmem before SyncGrid drops release (keeps 2 intra syncBlocks)" 2 (countSub "__syncthreads()" kGridSrc)
+  assertEqual "SyncBlockSmem before SyncGrid keeps SyncGrid for cross-block RAW" 1 (countSub "this_grid().sync()" kGridSrc)
+  assertEqual "Two consecutive withSharedArray scopes coalesce via arena coloring to 1 __syncthreads()" 1 (countSub "__syncthreads()" kTwoSrc)
+  assertEqual "SyncBlockSmem inside loop without other barrier preserves loop-carried WAR release (2 __syncthreads())" 2 (countSub "__syncthreads()" kLoopNoSyncSrc)
+  assertEqual "SyncBlockSmem inside loop followed by SyncGrid drops release (keeps 1 intra __syncthreads())" 1 (countSub "__syncthreads()" kLoopGridSyncSrc)
+  assertEqual "SyncBlockSmem inside loop followed by SyncGrid keeps SyncGrid" 1 (countSub "this_grid().sync()" kLoopGridSyncSrc)
+
+--------------------------------------------------------------------------------
+-- 12. Global Synchronization Optimization (Janus.CSE.SyncOpt)
+--------------------------------------------------------------------------------
+
+checkGlobalSyncOpt :: Assertion
+checkGlobalSyncOpt = do
+  bCfg <- getBuildCfg
+  let countSub :: String -> String -> Int
+      countSub needle hay = length (filter (needle `isPrefixOf`) (tails hay))
+      mkLaunch :: Int -> Int -> CUlaunchConfig
+      mkLaunch g b = CUlaunchConfig (fromIntegral g) 1 1 (fromIntegral b) 1 1 0 (CUstream FPtr.nullPtr)
+      runDF :: String -> CUlaunchConfig -> CUDADejaFuM () -> IO ()
+      runDF tag lcfg act = do
+        (resRR, _) <- launchCUDADejaFuM lcfg act
+        either (\c -> assertFailure (tag <> " CUDADejaFu (RR) failed: " <> show c)) pure resRR
+        (resNP, _, _) <- launchCUDADejaFuMWith roundRobinSchedNP defaultMemType () lcfg act
+        either (\c -> assertFailure (tag <> " CUDADejaFu (NP) failed: " <> show c)) pure resNP
+      disjointHints g b =
+        SyncOptHints
+          { sohKnownGridDimX = g,
+            sohKnownBlockDimX = b,
+            sohDisjointParams = True,
+            sohSmemBudget = 16384
+          }
+
+  -- 1) Global hitting-set barrier elimination:
+  --    write A; syncGrid; write B; syncGrid; read A, B (disjoint A, B) -> 1 syncGrid (not 2)
+  let hsKernel ::
+        forall m e.
+        ( Monad m,
+          CmdSync m,
+          CmdStorable m e Double,
+          MonadReader (CUDAThreadInfo e) m,
+          ExpIntegralCast e Int32 Int64,
+          ExpBits e Int64,
+          Num (e Int32),
+          Num (e Int64),
+          Fractional (e Double)
+        ) =>
+        e (Ptr Double) ->
+        e (Ptr Double) ->
+        e (Ptr Double) ->
+        m ()
+      hsKernel pA pB pOut = do
+        ti <- ask
+        let gid = toIntegral (_cudaThreadInfoBlockIdxX ti * _cudaThreadInfoBlockDimX ti + _cudaThreadInfoThreadIdxX ti) :: e Int64
+            nbr = iand (gid + 1) (7 :: e Int64)
+        pokeElemOff pA (10.0 :: e Double) gid
+        syncGrid
+        pokeElemOff pB (20.0 :: e Double) gid
+        syncGrid
+        a <- peekElemOff pA nbr
+        b <- peekElemOff pB nbr
+        pokeElemOff pOut (a + b) gid
+      hsHints = disjointHints (Just 2) (Just 4)
+      hsCuSrc = showJanusCUDAWithHints cudaSM80 hsHints (Just (4, 1)) False "hs_elim" (hsKernel @JanusCUDAMCSE @JanusCUDACSE)
+  assertEqual "Hitting-set CUDA must eliminate 1st redundant syncGrid (keep 1)" 1 (countSub "this_grid().sync()" hsCuSrc)
+  let hsHostC :: JanusCT LinuxX86_64 (Ptr Double) -> JanusCT LinuxX86_64 (Ptr Double) -> JanusCT LinuxX86_64 (Ptr Double) -> JanusCMT LinuxX86_64 ()
+      hsHostC pA pB pOut =
+        emitAbtGridLaunchCSEWithHints "hs_c" (mkAbtGridDims1D 2 4) hsHints (LACons pA (LACons pB (LACons pOut LANil))) $
+          \(LACons gA (LACons gB (LACons gOut LANil))) -> hsKernel gA gB gOut
+  hsCSrc <- showJanusAbtGrid @LinuxX86_64 "hs_c_main" hsHostC
+  assertEqual "Hitting-set C (AbtGrid) must eliminate 1st redundant syncGrid (keep 1)" 1 (countSub "janus_abt_sync_grid(janus_tctx)" hsCSrc)
+  allocaAligned @Double 8 $ \pA ->
+    allocaAligned @Double 8 $ \pB ->
+      allocaAligned @Double 8 $ \pOut -> do
+        let optDF = withCSEWithFeatures (mkCUDAFeatureMapWithHints cudaSM80 hsHints) (hsKernel @(CSEM CUDADejaFuM CUDADejaFu) @(CSEExp CUDADejaFu))
+        runDF "Hitting-set" (mkLaunch 2 4) (optDF (CUDADejaFu pA) (CUDADejaFu pB) (CUDADejaFu pOut))
+        got <- VS.generateM 8 (FS.peekElemOff pOut)
+        assertVecApprox "Hitting-set DejaFu values" 1e-12 (VS.replicate 8 30.0) got
+
+  -- 2) Same-thread grid-strided RAW elimination: 0 barriers
+  let stridedKernel ::
+        forall m e.
+        ( Monad m,
+          CmdSync m,
+          CmdRange m e,
+          CmdStorable m e Double,
+          MonadReader (CUDAThreadInfo e) m,
+          ExpIntegralCast e Int32 Int64,
+          Num (e Int32),
+          Num (e Int64),
+          Fractional (e Double)
+        ) =>
+        e (Ptr Double) ->
+        e (Ptr Double) ->
+        m ()
+      stridedKernel pBuf pOut = do
+        ti <- ask
+        let gid = toIntegral (_cudaThreadInfoBlockIdxX ti * _cudaThreadInfoBlockDimX ti + _cudaThreadInfoThreadIdxX ti) :: e Int64
+            stride = toIntegral (_cudaThreadInfoGridDimX ti * _cudaThreadInfoBlockDimX ti) :: e Int64
+        rangeM 0 (2 :: e Int64) $ \iv -> do
+          let idx = gid + iv * stride
+          pokeElemOff pBuf (3.0 :: e Double) idx
+        syncGrid
+        rangeM 0 (2 :: e Int64) $ \iv -> do
+          let idx = gid + iv * stride
+          v <- peekElemOff pBuf idx
+          pokeElemOff pOut (v + 1.0) idx
+      stHints = disjointHints (Just 2) (Just 4)
+      stCuSrc = showJanusCUDAWithHints cudaSM80 stHints (Just (4, 1)) False "strided_raw" (stridedKernel @JanusCUDAMCSE @JanusCUDACSE)
+  assertEqual "Same-thread grid-strided RAW must emit 0 this_grid().sync()" 0 (countSub "this_grid().sync()" stCuSrc)
+  allocaAligned @Double 16 $ \pBuf ->
+    allocaAligned @Double 16 $ \pOut -> do
+      let optDF = withCSEWithFeatures (mkCUDAFeatureMapWithHints cudaSM80 stHints) (stridedKernel @(CSEM CUDADejaFuM CUDADejaFu) @(CSEExp CUDADejaFu))
+      runDF "Same-thread strided RAW" (mkLaunch 2 4) (optDF (CUDADejaFu pBuf) (CUDADejaFu pOut))
+      got <- VS.generateM 16 (FS.peekElemOff pOut)
+      assertVecApprox "Same-thread strided RAW DejaFu values" 1e-12 (VS.replicate 16 4.0) got
+
+  -- 3) Dead write-only output barrier elimination: 0 barriers
+  let deadWriteCuSrc =
+        showJanusCUDAWithHints cudaSM80 (disjointHints (Just 2) (Just 4)) (Just (4, 1)) False "dead_write" $
+          \(pOut :: JanusCUDACSE (Ptr Double)) (pScratch :: JanusCUDACSE (Ptr Double)) -> do
+            ti <- ask
+            let gid = toIntegral (_cudaThreadInfoBlockIdxX ti * _cudaThreadInfoBlockDimX ti + _cudaThreadInfoThreadIdxX ti) :: JanusCUDACSE Int64
+            pokeElemOff pOut (7.0 :: JanusCUDACSE Double) gid
+            syncGrid
+            pokeElemOff pScratch (9.0 :: JanusCUDACSE Double) gid
+  assertEqual "Dead write-only barrier must emit 0 this_grid().sync()" 0 (countSub "this_grid().sync()" deadWriteCuSrc)
+
+  -- 4) Thread-guarded load sinking:
+  --    if (tid == 0) smem[0] = v; syncBlock; x = smem[0]; if (tid == 0) out[0] = x; -> 0 __syncthreads()
+  let sinkKernel ::
+        forall m e.
+        ( Monad m,
+          CmdSync m,
+          CmdCond m e,
+          CmdSharedMem m e,
+          CmdStorable m e Double,
+          MonadReader (CUDAThreadInfo e) m,
+          ExpIntegralCast e Int32 Int64,
+          ExpEq e Int64,
+          Num (e Int32),
+          Num (e Int64),
+          Fractional (e Double)
+        ) =>
+        e (Ptr Double) ->
+        m ()
+      sinkKernel pOut = do
+        ti <- ask
+        let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+        withSharedArray (Proxy @4) $ \(smem :: e (Ptr Double)) -> do
+          whenM_ (tid `eq` 0) $
+            pokeElemOff smem (42.0 :: e Double) 0
+          syncBlock
+          x <- peekElemOff smem 0
+          whenM_ (tid `eq` 0) $
+            pokeElemOff pOut x 0
+      sinkHints = disjointHints (Just 1) (Just 4)
+      sinkCuSrc = showJanusCUDAWithHints cudaSM80 sinkHints (Just (4, 1)) False "load_sink" (sinkKernel @JanusCUDAMCSE @JanusCUDACSE)
+  assertEqual "Thread-guarded load sinking must emit 0 __syncthreads()" 0 (countSub "__syncthreads()" sinkCuSrc)
+  allocaAligned @Double 4 $ \pOut -> do
+    let optDF = withCSEWithFeatures (mkCUDAFeatureMapWithHints cudaSM80 sinkHints) (sinkKernel @(CSEM CUDADejaFuM CUDADejaFu) @(CSEExp CUDADejaFu))
+    runDF "Thread-guarded load sinking" (mkLaunch 1 4) (optDF (CUDADejaFu pOut))
+    v0 <- FS.peekElemOff pOut 0
+    assertVecApprox "Thread-guarded load sinking value" 1e-12 (VS.singleton 42.0) (VS.singleton v0)
+
+  -- 5) Shared-memory arena coloring + ASAP barrier coalescing:
+  --    Two independent reductions (3 syncBlock/syncBlockSmem unoptimized) -> 1 __syncthreads()
+  let twoRedKernel ::
+        forall m e.
+        ( Monad m,
+          CmdSync m,
+          CmdCond m e,
+          CmdSharedMem m e,
+          CmdStorable m e Double,
+          MonadReader (CUDAThreadInfo e) m,
+          ExpIntegralCast e Int32 Int64,
+          ExpEq e Int64,
+          Num (e Int32),
+          Num (e Int64),
+          Fractional (e Double)
+        ) =>
+        e (Ptr Double) ->
+        e (Ptr Double) ->
+        e (Ptr Double) ->
+        m ()
+      twoRedKernel pX pY pOut = do
+        ti <- ask
+        let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+        withSharedArray (Proxy @4) $ \(s1 :: e (Ptr Double)) -> do
+          vx <- peekElemOff pX tid
+          pokeElemOff s1 vx tid
+          syncBlock
+          whenM_ (tid `eq` 0) $ do
+            a0 <- peekElemOff s1 0
+            a1 <- peekElemOff s1 1
+            a2 <- peekElemOff s1 2
+            a3 <- peekElemOff s1 3
+            pokeElemOff pOut (a0 + a1 + a2 + a3) 0
+          syncBlockSmem
+        withSharedArray (Proxy @4) $ \(s2 :: e (Ptr Double)) -> do
+          vy <- peekElemOff pY tid
+          pokeElemOff s2 vy tid
+          syncBlock
+          whenM_ (tid `eq` 0) $ do
+            b0 <- peekElemOff s2 0
+            b1 <- peekElemOff s2 1
+            b2 <- peekElemOff s2 2
+            b3 <- peekElemOff s2 3
+            pokeElemOff pOut (b0 + b1 + b2 + b3) 1
+          syncBlockSmem
+      redHints = disjointHints (Just 1) (Just 4)
+      redCuSrc = showJanusCUDAWithHints cudaSM80 redHints (Just (4, 1)) False "two_red" (twoRedKernel @JanusCUDAMCSE @JanusCUDACSE)
+  assertEqual "Two independent smem reductions must coalesce to 1 __syncthreads()" 1 (countSub "__syncthreads()" redCuSrc)
+  allocaAligned @Double 4 $ \pX ->
+    allocaAligned @Double 4 $ \pY ->
+      allocaAligned @Double 2 $ \pOut -> do
+        forM_ [0 .. 3] $ \i -> do
+          FS.pokeElemOff pX i (fromIntegral (i + 1))
+          FS.pokeElemOff pY i (fromIntegral ((i + 1) * 10))
+        let optDF = withCSEWithFeatures (mkCUDAFeatureMapWithHints cudaSM80 redHints) (twoRedKernel @(CSEM CUDADejaFuM CUDADejaFu) @(CSEExp CUDADejaFu))
+        runDF "Coalesced two reductions" (mkLaunch 1 4) (optDF (CUDADejaFu pX) (CUDADejaFu pY) (CUDADejaFu pOut))
+        got <- VS.generateM 2 (FS.peekElemOff pOut)
+        assertVecApprox "Coalesced two reductions values" 1e-12 (VS.fromList [10.0, 100.0]) got
+
+  -- 6) SyncGrid -> SyncBlock scope downgrading:
+  --    Block-0-only producer and consumer (idx < 4 with knownBlockDimX = Just 8) separated by syncGrid
+  --    -> 0 this_grid().sync() and 1 __syncthreads()
+  let downgradeKernel ::
+        forall m e.
+        ( Monad m,
+          CmdSync m,
+          CmdCond m e,
+          CmdStorable m e Double,
+          MonadReader (CUDAThreadInfo e) m,
+          ExpIntegralCast e Int32 Int64,
+          ExpOrd e Int64,
+          ExpBits e Int64,
+          Num (e Int32),
+          Num (e Int64),
+          Fractional (e Double)
+        ) =>
+        e (Ptr Double) ->
+        e (Ptr Double) ->
+        m ()
+      downgradeKernel pBuf pOut = do
+        ti <- ask
+        let gid = toIntegral (_cudaThreadInfoBlockIdxX ti * _cudaThreadInfoBlockDimX ti + _cudaThreadInfoThreadIdxX ti) :: e Int64
+        whenM_ (gid `lt` 4) $
+          pokeElemOff pBuf (5.0 :: e Double) gid
+        syncGrid
+        whenM_ (gid `lt` 4) $ do
+          v <- peekElemOff pBuf (iand (gid + 1) 3)
+          pokeElemOff pOut (v + 2.0) gid
+      dgHints = disjointHints (Just 2) (Just 8)
+      dgCuSrc = showJanusCUDAWithHints cudaSM80 dgHints (Just (8, 1)) False "dg_block0" (downgradeKernel @JanusCUDAMCSE @JanusCUDACSE)
+  assertEqual "Block-0-only producer/consumer must emit 0 this_grid().sync()" 0 (countSub "this_grid().sync()" dgCuSrc)
+  assertEqual "Block-0-only producer/consumer must downgrade to 1 __syncthreads()" 1 (countSub "__syncthreads()" dgCuSrc)
+  allocaAligned @Double 4 $ \pBuf ->
+    allocaAligned @Double 4 $ \pOut -> do
+      let optDF = withCSEWithFeatures (mkCUDAFeatureMapWithHints cudaSM80 dgHints) (downgradeKernel @(CSEM CUDADejaFuM CUDADejaFu) @(CSEExp CUDADejaFu))
+      runDF "SyncGrid -> SyncBlock downgrade" (mkLaunch 2 8) (optDF (CUDADejaFu pBuf) (CUDADejaFu pOut))
+      got <- VS.generateM 4 (FS.peekElemOff pOut)
+      assertVecApprox "SyncGrid -> SyncBlock downgrade values" 1e-12 (VS.replicate 4 7.0) got
+
+  -- 7) Loop-carried safety & hoisting:
+  --    (a) Single-buffered Jacobi loop preserves BOTH barriers (verified race-free by DejaFu)
+  let jacobiKernel ::
+        forall m e.
+        ( Monad m,
+          CmdSync m,
+          CmdRange m e,
+          CmdStorable m e Double,
+          MonadReader (CUDAThreadInfo e) m,
+          ExpIntegralCast e Int32 Int64,
+          ExpBits e Int64,
+          Num (e Int32),
+          Num (e Int64),
+          Fractional (e Double)
+        ) =>
+        e (Ptr Double) ->
+        e (Ptr Double) ->
+        m ()
+      jacobiKernel pBuf pOut = do
+        ti <- ask
+        let gid = toIntegral (_cudaThreadInfoBlockIdxX ti * _cudaThreadInfoBlockDimX ti + _cudaThreadInfoThreadIdxX ti) :: e Int64
+            nbr = iand (gid + 1) 7
+        pokeElemOff pBuf (1.0 :: e Double) gid
+        syncGrid
+        rangeM 0 (3 :: e Int64) $ \_ -> do
+          v <- peekElemOff pBuf nbr
+          syncGrid
+          pokeElemOff pBuf (v + 1.0) gid
+          syncGrid
+        fin <- peekElemOff pBuf gid
+        pokeElemOff pOut fin gid
+      jacHints = disjointHints (Just 2) (Just 4)
+      jacCuSrc = showJanusCUDAWithHints cudaSM80 jacHints (Just (4, 1)) False "jacobi_loop" (jacobiKernel @JanusCUDAMCSE @JanusCUDACSE)
+  assertEqual "Single-buffered Jacobi loop must preserve pre-loop + 2 in-loop syncGrids (3 total)" 3 (countSub "this_grid().sync()" jacCuSrc)
+  allocaAligned @Double 8 $ \pBuf ->
+    allocaAligned @Double 8 $ \pOut -> do
+      let optDF = withCSEWithFeatures (mkCUDAFeatureMapWithHints cudaSM80 jacHints) (jacobiKernel @(CSEM CUDADejaFuM CUDADejaFu) @(CSEExp CUDADejaFu))
+      runDF "Jacobi loop soundness" (mkLaunch 2 4) (optDF (CUDADejaFu pBuf) (CUDADejaFu pOut))
+      got <- VS.generateM 8 (FS.peekElemOff pOut)
+      assertVecApprox "Jacobi loop values" 1e-12 (VS.replicate 8 4.0) got
+
+  --    (b) Read-only loop after write keeps pre-loop barrier (drops internal)
+  let roLoopCuSrc =
+        showJanusCUDAWithHints cudaSM80 jacHints (Just (4, 1)) False "ro_loop" $
+          \(pBuf :: JanusCUDACSE (Ptr Double)) (pOut :: JanusCUDACSE (Ptr Double)) -> do
+            ti <- ask
+            let gid = toIntegral (_cudaThreadInfoBlockIdxX ti * _cudaThreadInfoBlockDimX ti + _cudaThreadInfoThreadIdxX ti) :: JanusCUDACSE Int64
+                nbr = iand (gid + 1) 7
+            pokeElemOff pBuf (2.0 :: JanusCUDACSE Double) gid
+            syncGrid
+            rangeM 0 (4 :: JanusCUDACSE Int64) $ \_ -> do
+              syncGrid
+              v <- peekElemOff pBuf nbr
+              pokeElemOff pOut v gid
+  assertEqual "Read-only loop after write keeps cheaper pre-loop syncGrid and drops in-loop syncGrid" 1 (countSub "this_grid().sync()" roLoopCuSrc)
+
+  --    (c) Non-empty loop ending with syncGrid drops duplicate post-loop syncGrid
+  let postLoopCuSrc =
+        showJanusCUDAWithHints cudaSM80 jacHints (Just (4, 1)) False "post_loop" $
+          \(pBuf :: JanusCUDACSE (Ptr Double)) (pOut :: JanusCUDACSE (Ptr Double)) -> do
+            ti <- ask
+            let gid = toIntegral (_cudaThreadInfoBlockIdxX ti * _cudaThreadInfoBlockDimX ti + _cudaThreadInfoThreadIdxX ti) :: JanusCUDACSE Int64
+                nbr = iand (gid + 1) 7
+            rangeM 0 (3 :: JanusCUDACSE Int64) $ \_ -> do
+              pokeElemOff pBuf (3.0 :: JanusCUDACSE Double) gid
+              syncGrid
+            syncGrid
+            v <- peekElemOff pBuf nbr
+            pokeElemOff pOut v gid
+  assertEqual "Non-empty loop ending with syncGrid drops duplicate post-loop syncGrid" 1 (countSub "this_grid().sync()" postLoopCuSrc)
+
+  -- 8) CPU C (AbtGrid) BLIS shared-panel acquire/release & Tensor multi-stage GEMM+reduce
+  let blisHostC :: JanusCT LinuxX86_64 (Ptr (Ptr Word8)) -> JanusCT LinuxX86_64 (Ptr Double) -> JanusCMT LinuxX86_64 ()
+      blisHostC pSlot pOut =
+        emitAbtGridLaunchCSEWithHints "blis_panel" (mkAbtGridDims1D 4 1) (disjointHints Nothing (Just 1)) (LACons pSlot (LACons pOut LANil)) $
+          \(LACons gSlot (LACons gOut LANil)) -> do
+            ti <- ask
+            let gid = toIntegral (_cudaThreadInfoBlockIdxX ti * _cudaThreadInfoBlockDimX ti + _cudaThreadInfoThreadIdxX ti) :: JanusAbtGridCCSE LinuxX86_64 Int64
+            whenM_ (gid `eq` 0) $ do
+              raw <- scratchAcquire (64 :: JanusAbtGridCCSE LinuxX86_64 Int64)
+              poke gSlot (fromVoidPtr raw)
+            syncGrid
+            syncGrid
+            pPanelRaw <- peek gSlot
+            let pPanel = fromVoidPtr (toVoidPtr pPanelRaw) :: JanusAbtGridCCSE LinuxX86_64 (Ptr Double)
+            rangeM 0 (2 :: JanusAbtGridCCSE LinuxX86_64 Int64) $ \_ -> do
+              pokeElemOff pPanel (1.0 :: JanusAbtGridCCSE LinuxX86_64 Double) gid
+              syncGrid
+            v <- peekElemOff pPanel (iand (gid + 1) 3)
+            pokeElemOff gOut v gid
+            syncGrid
+            whenM_ (gid `eq` 0) $ do
+              pRel <- peek gSlot
+              scratchRelease (toVoidPtr pRel)
+  blisCSrc <- showJanusAbtGrid @LinuxX86_64 "blis_panel_main" blisHostC
+  assertEqual "BLIS panel C must collapse duplicate acquire syncGrid (3 total: acquire, loop, pre-release)" 3 (countSub "janus_abt_sync_grid(janus_tctx)" blisCSrc)
+
+  let cParCfg = defaultCompileConfig {ccParallelThreshold = 1, ccUseParallel = True}
+      gemmRedProg :: Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double) -> Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double) -> Tab (IxFin 8) (Expr Double)
+      gemmRedProg a b =
+        let m = letTab (matmul a b)
+         in forIx (\i -> sumIx @(IxFin 8) (\j -> m ! IxPair i j))
+      a8 = VS.generate 64 (\i -> fromIntegral ((i `mod` 7) + 1) * 0.25) :: VS.Vector Double
+      b8 = VS.generate 64 (\i -> fromIntegral ((i `mod` 5) + 1) * 0.5 - 1.0) :: VS.Vector Double
+  rIO <- runTensorIO cParCfg emptyDimEnv gemmRedProg a8 b8
+  rC <- runTensorC bCfg cParCfg emptyDimEnv gemmRedProg a8 b8
+  (eDF, _) <- runTensorDejaFu cParCfg 4 emptyDimEnv gemmRedProg a8 b8
+  rDF <- either (\c -> assertFailure ("GEMM+reduce CPU DejaFu failed: " <> show c)) pure eDF
+  assertVecApprox "GEMM+reduce C vs IO" 1e-11 rIO rC
+  assertVecApprox "GEMM+reduce CPU DejaFu vs IO" 1e-11 rIO rDF
+
+  -- 9) Non-zero scratchpad base offsets & conditional upper-bound refinement:
+  --    Two sub-buffers at arg_1 + 3264 and arg_1 + 8832 accessed with same-thread grid-strided indices
+  --    must emit 0 this_grid().sync(); shifted +8 byte offset must preserve 1 this_grid().sync().
+  let scratchOffKernel ::
+        forall m e.
+        ( Monad m,
+          CmdSync m,
+          CmdCond m e,
+          CmdRange m e,
+          CmdStorable m e Double,
+          ExpPtr e Word8,
+          JanusTyped e Word8,
+          JanusTyped e Double,
+          ExpPtrCast e,
+          MonadReader (CUDAThreadInfo e) m,
+          ExpIntegralCast e Int32 Int64,
+          ExpOrd e Int64,
+          Num (e Int32),
+          Num (e Int64),
+          Fractional (e Double)
+        ) =>
+        e (Ptr Word8) ->
+        e (Ptr Double) ->
+        m ()
+      scratchOffKernel pScratch pOut = do
+        ti <- ask
+        let gid = toIntegral (_cudaThreadInfoBlockIdxX ti * _cudaThreadInfoBlockDimX ti + _cudaThreadInfoThreadIdxX ti) :: e Int64
+            stride = toIntegral (_cudaThreadInfoGridDimX ti * _cudaThreadInfoBlockDimX ti) :: e Int64
+            pA = fromVoidPtr (toVoidPtr (ptrAdd pScratch (3264 :: e Int64))) :: e (Ptr Double)
+            pB = fromVoidPtr (toVoidPtr (ptrAdd pScratch (8832 :: e Int64))) :: e (Ptr Double)
+        rangeM 0 (2 :: e Int64) $ \iv -> do
+          let idx = gid + iv * stride
+          whenM_ (idx `lt` 16) $ do
+            pokeElemOff pA (6.0 :: e Double) idx
+            pokeElemOff pB (1.0 :: e Double) idx
+        syncGrid
+        rangeM 0 (2 :: e Int64) $ \iv -> do
+          let idx = gid + iv * stride
+          whenM_ (idx `lt` 16) $ do
+            va <- peekElemOff pA idx
+            vb <- peekElemOff pB idx
+            pokeElemOff pOut (va + vb) idx
+      scHints = disjointHints (Just 2) (Just 4)
+      scCuSrc = showJanusCUDAWithHints cudaSM80 scHints (Just (4, 1)) False "scratch_off" (scratchOffKernel @JanusCUDAMCSE @JanusCUDACSE)
+  assertEqual "Non-zero scratchpad offset same-thread RAW must emit 0 this_grid().sync()" 0 (countSub "this_grid().sync()" scCuSrc)
+  allocaAligned @Word8 16384 $ \pSc ->
+    allocaAligned @Double 16 $ \pOut -> do
+      let optDF = withCSEWithFeatures (mkCUDAFeatureMapWithHints cudaSM80 scHints) (scratchOffKernel @(CSEM CUDADejaFuM CUDADejaFu) @(CSEExp CUDADejaFu))
+      runDF "Scratchpad offset same-thread" (mkLaunch 2 4) (optDF (CUDADejaFu pSc) (CUDADejaFu pOut))
+      got <- VS.generateM 16 (FS.peekElemOff pOut)
+      assertVecApprox "Scratchpad offset same-thread values" 1e-12 (VS.replicate 16 7.0) got
+
+  let shiftedScratchCuSrc =
+        showJanusCUDAWithHints cudaSM80 scHints (Just (4, 1)) False "scratch_shifted" $
+          \(pScratch :: JanusCUDACSE (Ptr Word8)) (pOut :: JanusCUDACSE (Ptr Double)) -> do
+            ti <- ask
+            let gid = toIntegral (_cudaThreadInfoBlockIdxX ti * _cudaThreadInfoBlockDimX ti + _cudaThreadInfoThreadIdxX ti) :: JanusCUDACSE Int64
+                pA = fromVoidPtr (toVoidPtr (ptrAdd pScratch (3264 :: JanusCUDACSE Int64))) :: JanusCUDACSE (Ptr Double)
+                pShifted = fromVoidPtr (toVoidPtr (ptrAdd pScratch (3272 :: JanusCUDACSE Int64))) :: JanusCUDACSE (Ptr Double)
+            pokeElemOff pA (6.0 :: JanusCUDACSE Double) gid
+            syncGrid
+            v <- peekElemOff pShifted gid
+            pokeElemOff pOut v gid
+  assertEqual "Shifted +8B scratchpad offset must soundly preserve 1 this_grid().sync()" 1 (countSub "this_grid().sync()" shiftedScratchCuSrc)
+
+  -- 10) CPU AbtGrid balanced-remainder chunk partitioning (gridRangeNoSync pattern):
+  --     Two consecutive balanced-remainder loops over the same scratchpad sub-buffer -> 0 janus_abt_sync_grid
+  let balancedChunkHostC :: JanusCT LinuxX86_64 (Ptr Word8) -> JanusCT LinuxX86_64 (Ptr Double) -> JanusCMT LinuxX86_64 ()
+      balancedChunkHostC pSc pOut =
+        emitAbtGridLaunchCSEWithHints "bal_chunk" (mkAbtGridDims1D 4 1) (disjointHints Nothing (Just 1)) (LACons pSc (LACons pOut LANil)) $
+          \(LACons gSc (LACons gOut LANil)) -> do
+            ti <- ask
+            let gTid = toIntegral (_cudaThreadInfoBlockIdxX ti * _cudaThreadInfoBlockDimX ti + _cudaThreadInfoThreadIdxX ti) :: JanusAbtGridCCSE LinuxX86_64 Int64
+                nThr = toIntegral (_cudaThreadInfoGridDimX ti * _cudaThreadInfoBlockDimX ti) :: JanusAbtGridCCSE LinuxX86_64 Int64
+                pBuf = fromVoidPtr (toVoidPtr (ptrAdd gSc (1024 :: JanusAbtGridCCSE LinuxX86_64 Int64))) :: JanusAbtGridCCSE LinuxX86_64 (Ptr Double)
+                total = 37 :: JanusAbtGridCCSE LinuxX86_64 Int64
+                nChunks = ifThenElse (total `lt` nThr) total nThr
+                runBalChunk body =
+                  whenM_ (gTid `lt` nChunks) $ do
+                    let baseSz = total `quotient` nChunks
+                        remSz = total `remainder` nChunks
+                        hasExtra = gTid `lt` remSz
+                        extraBefore = ifThenElse hasExtra gTid remSz
+                        cLo = gTid * baseSz + extraBefore
+                        cHi = cLo + baseSz + ifThenElse hasExtra 1 0
+                    rangeM cLo cHi body
+            runBalChunk $ \i -> pokeElemOff pBuf (11.0 :: JanusAbtGridCCSE LinuxX86_64 Double) i
+            syncGrid
+            runBalChunk $ \i -> do
+              v <- peekElemOff pBuf i
+              pokeElemOff gOut (v + 1.0) i
+  balChunkCSrc <- showJanusAbtGrid @LinuxX86_64 "bal_chunk_main" balancedChunkHostC
+  assertEqual "CPU AbtGrid balanced-remainder same-N RAW must emit 0 janus_abt_sync_grid" 0 (countSub "janus_abt_sync_grid(janus_tctx)" balChunkCSrc)
+
+  -- 11) Warp-0 / lane-0 conjunction (warpId == 0 && lane == 0 ==> tid == 0) + load sinking:
+  --     Drops post-reduction broadcast __syncthreads() (1 __syncthreads() instead of 2) + DejaFu passes.
+  let warp0Lane0Kernel ::
+        forall m e.
+        ( Monad m,
+          CmdSync m,
+          CmdCond m e,
+          CmdSharedMem m e,
+          CmdStorable m e Double,
+          MonadReader (CUDAThreadInfo e) m,
+          ExpIntegralCast e Int32 Int64,
+          ExpIntegral e Int64,
+          ExpEq e Int64,
+          ExpOrd e Int64,
+          Num (e Int32),
+          Num (e Int64),
+          Fractional (e Double)
+        ) =>
+        e (Ptr Double) ->
+        m ()
+      warp0Lane0Kernel pOut = do
+        ti <- ask
+        let tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+            gid = toIntegral (_cudaThreadInfoBlockIdxX ti * _cudaThreadInfoBlockDimX ti + _cudaThreadInfoThreadIdxX ti) :: e Int64
+            lane = tid `remainder` 32
+            warpId = tid `quotient` 32
+        withSharedArray (Proxy @8) $ \(smem :: e (Ptr Double)) -> do
+          whenM_ (lane `eq` 0) $
+            pokeElemOff smem (1.0 :: e Double) warpId
+          syncBlock
+          whenM_ (warpId `eq` 0) $ do
+            whenM_ (lane `lt` 2) $ do
+              _ <- peekElemOff smem lane
+              pure ()
+            whenM_ (lane `eq` 0) $
+              pokeElemOff smem (99.0 :: e Double) 0
+          syncBlock
+          fin <- peekElemOff smem 0
+          whenM_ (gid `eq` 0) $
+            pokeElemOff pOut fin 0
+      wlHints = disjointHints (Just 1) (Just 64)
+      wlCuSrc = showJanusCUDAWithHints cudaSM80 wlHints (Just (64, 1)) False "warp0_lane0" (warp0Lane0Kernel @JanusCUDAMCSE @JanusCUDACSE)
+  assertEqual "Warp-0/lane-0 conjunction + load sinking must drop 2nd __syncthreads() (keep 1)" 1 (countSub "__syncthreads()" wlCuSrc)
+  allocaAligned @Double 4 $ \pOut -> do
+    let optDF = withCSEWithFeatures (mkCUDAFeatureMapWithHints cudaSM80 wlHints) (warp0Lane0Kernel @(CSEM CUDADejaFuM CUDADejaFu) @(CSEExp CUDADejaFu))
+    runDF "Warp-0/lane-0 conjunction" (mkLaunch 1 64) (optDF (CUDADejaFu pOut))
+    v0 <- FS.peekElemOff pOut 0
+    assertVecApprox "Warp-0/lane-0 conjunction value" 1e-12 (VS.singleton 99.0) (VS.singleton v0)
