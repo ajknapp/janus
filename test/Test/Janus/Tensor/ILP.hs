@@ -257,6 +257,21 @@ checkHorizontalAndDiagonalFusion = do
   assertVecApprox "Horizontal fusion C vs Classic" 1e-12 hClassic hIlpC
   assertVecApprox "Horizontal fusion CUDA vs Classic" 1e-12 hClassic hIlpCU
 
+  -- 3A') Unified 1-operand NContract horizontal fusion: `contract` + `contractWith @TropicalMaxSR`
+  --      lower through `lowerUnaryContracts` into the exact same 1-cluster, 0-scratch ClusterFor!
+  let horizContractProg :: Tab (IxProd (IxFin 8) (IxFin 6)) (Expr Double) -> Tab (IxFin 8) (Expr Double)
+      horizContractProg mat =
+        let rowSum = letTab $ contract $ \r -> sumOver $ \c -> ind mat r c
+            rowMax = letTab $ contractWith @TropicalMaxSR $ \r -> sumOver $ \c -> ind mat r c
+         in forIx (\r -> (rowSum ! r) + (rowMax ! r))
+      hcPlan = optimizeToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn horizContractProg)
+  assertEqual "Unified 1-op contract + TropicalMaxSR collapses into 1 ClusterFor" 1 (length (cpClusters hcPlan))
+  assertEqual "Zero intermediate scratchpad for unified 1-op contract horizontal fusion" 0 (cpScratchBytes hcPlan)
+  hcIlpC <- runTensorC bCfg ilpCpuCfg emptyDimEnv horizContractProg mVec
+  hcIlpCU <- runTensorCUDAIO ilpGpuCfg emptyDimEnv horizContractProg mVec
+  assertVecApprox "Unified 1-op contract horizontal fusion C parity" 1e-12 hClassic hcIlpC
+  assertVecApprox "Unified 1-op contract horizontal fusion CUDA parity" 1e-12 hClassic hcIlpCU
+
   -- 3B) Diagonal fusion: shared producer `u` feeds BOTH a same-domain `forIx` (`v`)
   --     AND an infusible `NContract` (`matmul u w`)!
   let diagProg ::
@@ -1778,6 +1793,34 @@ checkTier3KernelSynthesis = do
   cuRed <- runTensorCUDAIO redGpuCfg emptyDimEnv scalarSum64 v64d
   assertVecApprox "Scalar EReduce CPU SIMD C parity" 1e-10 refRed cRed
   assertVecApprox "Scalar EReduce CUDA warp-shuffle parity" 1e-10 refRed cuRed
+
+  -- 7b. Unified 1-operand NContract lowering: CUDA __shfl_down_sync + CPU SIMD + zero-scratch transpose fusion
+  let rowContractMaxSum ::
+        Tab (IxProd (IxFin 8) (IxFin 32)) (Expr Float) ->
+        Tab (IxFin 8) (Expr Float)
+      rowContractMaxSum x =
+        let m = letTab $ contractWith @TropicalMaxSR $ \i -> sumOver $ \j -> ind x i j
+            shifted = forIx $ \(IxPair i j) -> exp ((x ! IxPair i j) - (m ! i))
+         in contract $ \i -> sumOver $ \j -> ind shifted i j
+      scalarContractMax64 :: Tab (IxFin 64) (Expr Double) -> ScalarTab (Expr Double)
+      scalarContractMax64 x = contractWith @TropicalMaxSR $ sumOver $ \i -> ind x i
+      transposeFused :: Tab (IxProd (IxFin 8) (IxFin 6)) (Expr Double) -> Tab (IxProd (IxFin 6) (IxFin 8)) (Expr Double)
+      transposeFused m = fmap (* 2.0) (contract $ \j i -> ind m i j)
+      rowContractCudaSrc = unlines (showTensorFnCUDA redGpuCfg emptyDimEnv rowContractMaxSum)
+      scMaxCudaSrc = unlines (showTensorFnCUDA redGpuCfg emptyDimEnv scalarContractMax64)
+      trPlan = optimizeToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn transposeFused)
+  assertBool "Unified 1-op row contract emits CUDA __shfl_down_sync" ("__shfl_down_sync" `isInfixOf` rowContractCudaSrc)
+  assertBool "Unified 0-D scalar contractWith @TropicalMaxSR emits CUDA __shfl_down_sync" ("__shfl_down_sync" `isInfixOf` scMaxCudaSrc)
+  assertEqual "Unified 0-contracted-axis contract transpose fuses with 0 scratch" 0 (cpScratchBytes trPlan)
+  cRowC <- runTensorC bCfg ilpCpuCfg emptyDimEnv rowContractMaxSum v8x32f
+  cuRowC <- runTensorCUDAIO redGpuCfg emptyDimEnv rowContractMaxSum v8x32f
+  assertVecApproxF "Unified 1-op row contract native C parity" 1e-4 refRow cRowC
+  assertVecApproxF "Unified 1-op row contract CUDAIO parity" 1e-4 refRow cuRowC
+  refMax64 <- runTensorIO defaultCompileConfig emptyDimEnv scalarContractMax64 v64d
+  cMax64 <- runTensorC bCfg ilpCpuCfg emptyDimEnv scalarContractMax64 v64d
+  cuMax64 <- runTensorCUDAIO redGpuCfg emptyDimEnv scalarContractMax64 v64d
+  assertVecApprox "Unified 0-D scalar contractWith @TropicalMaxSR C parity" 1e-12 refMax64 cMax64
+  assertVecApprox "Unified 0-D scalar contractWith @TropicalMaxSR CUDAIO parity" 1e-12 refMax64 cuMax64
 
   -- Work-efficient AssocScan (CPU 2-pass zero-wAcc & CUDA __shfl_up_sync)
   let scan64 :: Tab (IxFin 64) (Expr Double) -> Tab (IxFin 64) (Expr Double)

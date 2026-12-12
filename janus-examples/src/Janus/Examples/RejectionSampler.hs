@@ -45,14 +45,17 @@ import Janus.Tensor
     ScalarTab,
     Tab,
     TensorTab,
+    TropicalMaxSR,
     VectorTab,
     bindDim,
     bnot,
     castT,
+    contractWith,
     emptyDimEnv,
     falseT,
     forIx,
     ifT,
+    ind,
     ixOrd,
     lgammaT,
     lit,
@@ -64,6 +67,7 @@ import Janus.Tensor
     select,
     shapeSize,
     sumIx,
+    sumOver,
     tabFromList,
     trueT,
     whileScalar,
@@ -115,7 +119,7 @@ binomialPMFTab nF p = forIx (binomialPMF nF p . ixOrd)
 binomialSamples :: Expr Word64 -> Expr Double -> Expr Double -> Tab (IxDyn "N") (Expr Int64)
 binomialSamples seed nF p =
   let pmfTab = binomialPMFTab nF p
-      maxPTab = forIx (\_ -> maxIx @(IxDyn "K") (pmfTab !)) :: ScalarTab (Expr Double)
+      maxPTab = contractWith @TropicalMaxSR (sumOver $ \k -> ind pmfTab k) :: ScalarTab (Expr Double)
       maxP = maxPTab ! IxUnit
       nPlus1 = shapeSize @(IxDyn "K")
    in forIx @(IxDyn "N") $ \i ->
@@ -159,7 +163,7 @@ rejectionSamplerHistAndPMF ::
   TensorTab '[Dyn "K", Sta 2] (Expr Double)
 rejectionSamplerHistAndPMF seed nF p =
   let pmf = binomialPMFTab nF p
-      maxPTab = forIx (\_ -> maxIx @(IxDyn "K") (pmf !)) :: ScalarTab (Expr Double)
+      maxPTab = contractWith @TropicalMaxSR (sumOver $ \k -> ind pmf k) :: ScalarTab (Expr Double)
       maxP = maxPTab ! IxUnit
       nPlus1 = shapeSize @(IxDyn "K")
       drawSample i =

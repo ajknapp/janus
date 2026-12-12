@@ -84,7 +84,7 @@ ctcLoss targets logits =
   let yPrimeList = expandTargets targets
       yPrimeTab = tabFromList @s (map (lit . fromIntegral) yPrimeList :: [Expr Int64])
       canSkip2Tab = tabFromList @s (map (\b -> if b then trueT else falseT) (canSkip2Flags yPrimeList))
-      lseRow = forIx @t (\tIx -> logSumExpIx @v (\vIx -> logits ! IxPair tIx vIx))
+      lseRow = contractWith @LogSR $ \tIx -> sumOver $ \vIx -> ind2 logits tIx vIx
       logProbs = forIx @(IxProd t v) $ \tv@(IxPair tIx _) ->
         (logits ! tv) - (lseRow ! tIx)
       emit = forIx @(IxProd t s) $ \(IxPair tIx sIx) ->
@@ -120,7 +120,7 @@ ctcFiniteDiffGradKernel targets eps baseLogits =
   let yPrimeList = expandTargets targets
       yPrimeTab = tabFromList @(IxDyn "S") (map (lit . fromIntegral) yPrimeList :: [Expr Int64])
       canSkip2Tab = tabFromList @(IxDyn "S") (map (\b -> if b then trueT else falseT) (canSkip2Flags yPrimeList))
-      lseBase = letTab (forIx @(IxDyn "T") (\tIx -> logSumExpIx @(IxDyn "V") (\vIx -> baseLogits ! IxPair tIx vIx)))
+      lseBase = letTab (contractWith @LogSR $ \tIx -> sumOver $ \vIx -> ind baseLogits tIx vIx)
       sSize = shapeSize @(IxDyn "S")
       initRow = forIx @(IxDyn "S") (const (lit negInfSentinel))
    in forIx @(IxProd (IxDyn "T") (IxDyn "V")) $ \(IxPair (IxOrd pT) (IxOrd pV)) ->

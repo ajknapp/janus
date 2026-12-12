@@ -70,17 +70,23 @@ import Janus.Tensor
     bindDim,
     castT,
     concatTab,
+    contract,
+    dot,
     emptyDimEnv,
     forIx,
+    ind,
     iterateStepsWithCtx,
     lit,
     log1pT,
     logSumExpIx,
     norm,
     select,
+    sliceTab,
     sumIx,
+    sumOver,
     tabFromList,
     (!),
+    (.*),
     (:&:) (..),
     (.==),
   )
@@ -158,6 +164,33 @@ logWavefunction params xy =
            in w2 * tanh (w1a * f1 + w1b * f2 + b1)
    in negate (alpha * r2) + 0.15 * mlpCorr
 
+-- | Batched neural log-wavefunction using an explicit 'contract' readout
+-- @mlpCorr[i] = sum_h hid[i, h] * w2[h]@ (differentiated through 'dofContractIR').
+logWavefunctionBatch ::
+  VectorTab NParams (Expr Double) ->
+  Tab SampleIx (Expr Double) ->
+  Tab SampleIx (Expr Double) ->
+  Tab SampleIx (Expr Double)
+logWavefunctionBatch params xs ys =
+  let aRaw = params ! IxConst 0
+      alpha = 0.1 + log1pT (exp aRaw)
+      w2 = sliceTab @(IxFin NHid) 13 params
+      hid :: Tab (IxProd SampleIx (IxFin NHid)) (Expr Double)
+      hid =
+        forIx $ \(IxPair i (IxOrd hOrd)) ->
+          let f1 = (xs ! i) * (xs ! i)
+              f2 = (ys ! i) * (ys ! i)
+              w1a = params ! IxOrd (1 + 2 * hOrd)
+              w1b = params ! IxOrd (1 + 2 * hOrd + 1)
+              b1 = params ! IxOrd (9 + hOrd)
+           in tanh (w1a * f1 + w1b * f2 + b1)
+      mlpCorr = contract $ \i -> sumOver $ \h -> ind hid i h .* ind w2 h
+   in forIx @SampleIx $ \i ->
+        let x = xs ! i
+            y = ys ! i
+            r2 = x * x + y * y
+         in negate (alpha * r2) + 0.15 * (mlpCorr ! i)
+
 -- | Exact local energy @E_loc(x) = -0.5 * (Delta log psi + ||grad log psi||^2) + V(x)@
 -- evaluated in a single pass via 'forwardLaplacian'.
 localEnergy ::
@@ -187,10 +220,9 @@ variationalEnergyAndVar lam ctx params =
       evalBatch delta =
         let dx = delta ! IxConst 0
             dy = delta ! IxConst 1
-         in forIx @SampleIx $ \i ->
-              let x = (ctx ! IxPair i (IxConst 0)) + dx
-                  y = (ctx ! IxPair i (IxConst 1)) + dy
-               in logWavefunction params (tabFromList @(IxFin 2) [x, y])
+            xs = forIx @SampleIx (\i -> (ctx ! IxPair i (IxConst 0)) + dx)
+            ys = forIx @SampleIx (\i -> (ctx ! IxPair i (IxConst 1)) + dy)
+         in logWavefunctionBatch params xs ys
       (logPsiVec, gradMat, lapVec) = forwardLaplacianTab evalBatch (tabFromList @(IxFin 2) [0.0, 0.0])
       logWs = forIx @SampleIx (\i -> 2.0 * (logPsiVec ! i) - (ctx ! IxPair i (IxConst 2)))
       eLocs =
@@ -204,7 +236,7 @@ variationalEnergyAndVar lam ctx params =
            in kin + pot
       logZ = logSumExpIx @SampleIx (logWs !)
       ws = forIx @SampleIx (\i -> exp ((logWs ! i) - logZ))
-      meanE = sumIx @SampleIx (\i -> (ws ! i) * (eLocs ! i))
+      meanE = dot ws eLocs
       varE =
         sumIx @SampleIx $ \i ->
           let d = (eLocs ! i) - meanE

@@ -59,24 +59,28 @@ import Janus.Tensor
     IxProd,
     IxSum,
     IxUnit,
+    LogSR,
     MatrixTab,
     Tab,
     VectorTab,
     bindDim,
     concatTab,
+    contractWith,
     emptyDimEnv,
     forIx,
+    ind,
     iterateStepsWithCtx,
     ixOrd,
     letTab,
     lit,
-    logSumExpIx,
     quotT,
     remT,
     select,
     sumIx,
+    sumOver,
     tabFromList,
     (!),
+    (.*),
     (:&:) (..),
     (.==),
   )
@@ -173,12 +177,19 @@ sinkhornUpdatePure ::
 sinkhornUpdatePure eps cMat _ gPrev =
   let logW = lit (negate (log 24.0))
       invEps = 1.0 / eps
-      fNew =
-        forIx @PtIx $ \i ->
-          eps * (logW - logSumExpIx @PtIx (\j -> ((gPrev ! j) - (cMat ! IxPair i j)) * invEps))
-      gNew =
-        forIx @PtIx $ \j ->
-          eps * (logW - logSumExpIx @PtIx (\i -> ((fNew ! i) - (cMat ! IxPair i j)) * invEps))
+      negCScaled = fmap (\c -> negate c * invEps) cMat
+      gScaled = fmap (* invEps) gPrev
+      lseF =
+        contractWith @LogSR $ \i ->
+          sumOver $ \j ->
+            ind negCScaled i j .* ind gScaled j
+      fNew = fmap (\l -> eps * (logW - l)) lseF
+      fScaled = fmap (* invEps) fNew
+      lseG =
+        contractWith @LogSR $ \j ->
+          sumOver $ \i ->
+            ind negCScaled i j .* ind fScaled i
+      gNew = fmap (\l -> eps * (logW - l)) lseG
    in (fNew, gNew)
 
 sinkhornStep ::

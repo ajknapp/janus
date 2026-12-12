@@ -52,11 +52,13 @@ import Janus.Examples.Common.Plot
     writeLineSVGWith,
   )
 import Janus.Tensor
-  ( Expr,
+  ( Axis,
+    Expr,
     IxDyn,
     IxExpr (IxConst, IxOrd, IxPair),
     IxFin,
     IxProd,
+    IxSet,
     IxSum,
     MatrixTab,
     Tab,
@@ -64,15 +66,21 @@ import Janus.Tensor
     bindDim,
     castT,
     concatTab,
+    contract,
     emptyDimEnv,
     forIx,
+    ind,
+    ind2,
     iterateSteps,
     lit,
     norm,
     select,
+    sliceTab,
     sumIx,
+    sumOver,
     tabFromList,
     (!),
+    (.*),
     (:&:) (..),
     (.==),
   )
@@ -142,6 +150,37 @@ waveAnsatz params tx =
             )
    in sin (lit pi * x) + t * t * x * (1.0 - x) * mlpOut
 
+-- | Batched standing wave ansatz using an explicit 'contract' readout
+-- @mlpProj[p] = sum_h hid[p, h] * w2[h]@ (differentiated through 'dofContractIR').
+waveAnsatzBatch ::
+  forall dom.
+  (IxSet dom) =>
+  VectorTab NParams (Expr Double) ->
+  Tab dom (Expr Double) ->
+  Tab dom (Expr Double) ->
+  Tab dom (Expr Double)
+waveAnsatzBatch params ts xs =
+  let w2 = sliceTab @(IxFin NHid) 24 params
+      b2 = params ! IxConst 32
+      hid :: Tab (IxProd dom (IxFin NHid)) (Expr Double)
+      hid =
+        forIx $ \(IxPair p (IxOrd hOrd)) ->
+          let tn = 2.0 * (ts ! p) - 1.0
+              xn = 2.0 * (xs ! p) - 1.0
+              w1t = params ! IxOrd (2 * hOrd)
+              w1x = params ! IxOrd (2 * hOrd + 1)
+              b1 = params ! IxOrd (16 + hOrd)
+           in tanh (w1t * tn + w1x * xn + b1)
+      mlpProj :: Tab dom (Expr Double)
+      mlpProj =
+        contract $ \(p :: Axis dom) ->
+          sumOver $ \(h :: Axis (IxFin NHid)) ->
+            ind2 hid p h .* ind w2 h
+   in forIx @dom $ \p ->
+        let t = ts ! p
+            x = xs ! p
+         in sin (lit pi * x) + t * t * x * (1.0 - x) * (b2 + (mlpProj ! p))
+
 -- | Indefinite Lorentzian wave operator @A = diag(1, -c^2) = L^T D L@ with
 -- @L = diag(1, c)@, @D = [1, -1]@.
 waveFactorL :: Expr Double -> MatrixTab 2 2 (Expr Double)
@@ -162,10 +201,9 @@ wavePDELoss c params =
       evalBatch delta =
         let dtShift = delta ! IxConst 0
             dxShift = delta ! IxConst 1
-         in forIx @(IxProd (IxFin NGrid) (IxFin NGrid)) $ \(IxPair (IxOrd it) (IxOrd ix)) ->
-              let t = (castT it + 0.5) / 16.0 + dtShift
-                  x = (castT ix + 1.0) / 17.0 + dxShift
-               in waveAnsatz params (tabFromList @(IxFin 2) [t, x])
+            ts = forIx @(IxProd (IxFin NGrid) (IxFin NGrid)) (\(IxPair (IxOrd it) _) -> (castT it + 0.5) / 16.0 + dtShift)
+            xs = forIx @(IxProd (IxFin NGrid) (IxFin NGrid)) (\(IxPair _ (IxOrd ix)) -> (castT ix + 1.0) / 17.0 + dxShift)
+         in waveAnsatzBatch params ts xs
       (_, _, boxGrid) = forwardDOFTab lWave dWave evalBatch (tabFromList @(IxFin 2) [0.0, 0.0])
       totalSq = sumIx @(IxProd (IxFin NGrid) (IxFin NGrid)) (\ij -> let b = boxGrid ! ij in b * b)
    in totalSq / 256.0
@@ -225,11 +263,9 @@ evalFinalWave ::
   Tab (IxSum (IxFin 2) (IxProd (IxFin 32) (IxFin 32))) (Expr Double)
 evalFinalWave c params =
   let finLoss = wavePDELoss c params
-      fieldGrid =
-        forIx @(IxProd (IxFin 32) (IxFin 32)) $ \(IxPair (IxOrd row) (IxOrd col)) ->
-          let t = castT row / 31.0
-              x = castT col / 31.0
-           in waveAnsatz params (tabFromList @(IxFin 2) [t, x])
+      ts32 = forIx @(IxProd (IxFin 32) (IxFin 32)) (\(IxPair (IxOrd row) _) -> castT row / 31.0)
+      xs32 = forIx @(IxProd (IxFin 32) (IxFin 32)) (\(IxPair _ (IxOrd col)) -> castT col / 31.0)
+      fieldGrid = waveAnsatzBatch params ts32 xs32
       l2Err =
         sqrt $
           sumIx @(IxProd (IxFin 32) (IxFin 32))

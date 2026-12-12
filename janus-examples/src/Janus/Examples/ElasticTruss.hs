@@ -7,7 +7,7 @@
 -- | 2D Finite-Element Truss Structural Analysis & Minimum-Compliance Sizing
 -- Optimization in purely functional @Janus.Tensor@.
 --
--- Showcases purely functional global stiffness assembly ('forIx' + 'sumIx'),
+-- Showcases purely functional global stiffness assembly ('contract' + 'sumOver'),
 -- exact SPD linear solving ('choleskySolve'), functional bisection
 -- ('foldScalarIx'), and reverse-mode adjoint compliance sensitivity through
 -- 'choleskySolve':
@@ -15,7 +15,7 @@
 -- * Classic 10-bar planar cantilever bridge truss (6 nodes: 2 wall-pinned
 --   supports + 4 free nodes = @8@ free displacement DOFs).
 -- * Global stiffness matrix @K(a) = sum_{e=0}^9 (E * a_e / L_e) * b_e b_e^T@
---   assembled purely functionally over all bars via 'forIx' + 'sumIx'.
+--   assembled purely functionally over all bars via 'contract' + 'sumOver'.
 -- * Static equilibrium @K(a) u = f@ solved via 'choleskySolve'.
 -- * Compliance @c(a) = f^T u(a)@ differentiated via reverse-mode 'grad'
 --   (automatically recovering the analytical strain-energy sensitivity
@@ -67,10 +67,12 @@ import Janus.Tensor
     bindDim,
     choleskySolve,
     concatTab,
+    contract,
     dot,
     emptyDimEnv,
     foldScalarIx,
     forIx,
+    ind,
     iterateStepsWithCtx,
     ixOrd,
     lit,
@@ -81,8 +83,10 @@ import Janus.Tensor
     select,
     sliceTab,
     sumIx,
+    sumOver,
     tabFromList,
     (!),
+    (.*),
     (.==),
     (.>),
     (:&:) (..),
@@ -196,12 +200,13 @@ assembleStiffness ::
   VectorTab NBars (Expr Double) ->
   MatrixTab NFreeDofs NFreeDofs (Expr Double)
 assembleStiffness youngMod bMat lengths areas =
-  forIx @(IxProd DofIx DofIx) $ \(IxPair i j) ->
-    let kVal =
-          sumIx @BarIx $ \e ->
-            let coeff = youngMod * (areas ! e) / (lengths ! e)
-             in coeff * (bMat ! IxPair e i) * (bMat ! IxPair e j)
-     in kVal + select (ixOrd i .== ixOrd j) 1.0e-9 0.0
+  let coeffs = forIx @BarIx (\e -> youngMod * (areas ! e) / (lengths ! e))
+      kBase =
+        contract $ \i j ->
+          sumOver $ \e ->
+            ind coeffs e .* ind bMat e i .* ind bMat e j
+   in forIx @(IxProd DofIx DofIx) $ \ij@(IxPair i j) ->
+        (kBase ! ij) + select (ixOrd i .== ixOrd j) 1.0e-9 0.0
 
 -- | Structural compliance @c(a) = f^T u(a)@ where @K(a) u = f@ via 'choleskySolve'.
 trussCompliance ::

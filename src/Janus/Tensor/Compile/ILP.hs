@@ -137,7 +137,7 @@ import Janus.Tensor.Compile.Schedule
 import Janus.Tensor.Compile.CSE (CSEAnyNode (..), cseMultiRawNodes)
 import Janus.Tensor.Contract.Hypergraph (CostModel (..))
 import Janus.Tensor.Contract.Plan (PlanConfig (..), defaultPlanConfig)
-import Janus.Tensor.Contract.Recognize (recognizeContractions)
+import Janus.Tensor.Contract.Recognize (lowerUnaryContracts, recognizeContractions)
 import Janus.Tensor.IR
   ( Digest,
     HExprArgs (..),
@@ -384,9 +384,10 @@ optimizeMultiNodeILPUncached cfg planCfg dEnv roots0 = do
   let rootsRec =
         [ let nCan = canonicalizeForILP n
               nRec =
-                if ilpRecognizeContractions cfg
-                  then recognizeContractions nCan
-                  else nCan
+                lowerUnaryContracts $
+                  if ilpRecognizeContractions cfg
+                    then recognizeContractions nCan
+                    else nCan
            in CSEAnyNode nRec
           | SomeRawNode n <- roots0
         ]

@@ -51,20 +51,23 @@ import Janus.Tensor
     IxFin,
     IxProd,
     IxSum,
-    IxUnit,
     Tab,
     bindDim,
     castT,
     concatTab,
+    contract,
     emptyDimEnv,
     forIx,
+    ind,
     iterateSteps,
     lit,
     remT,
     select,
     sumIx,
+    sumOver,
     tabFromList,
     (!),
+    (.*),
     (:&:) (..),
     (.<=),
     (.==),
@@ -191,7 +194,8 @@ runReactionDiffusion opts cfg = do
           let st0 = initGrayScottKernel s
               v0 = forIx @GridIx (\ij -> st0 ! IxPair (IxConst 1) ij)
               meanV0 = sumIx @GridIx (v0 !) / lit 4096.0
-              varV0 = forIx @IxUnit (\_ -> sumIx @GridIx (\ij -> let d = (v0 ! ij) - meanV0 in d * d) / lit 4096.0)
+              diff0 = forIx @GridIx (\ij -> (v0 ! ij) - meanV0)
+              varV0 = fmap (/ lit 4096.0) (contract $ sumOver $ \r c -> ind diff0 r c .* ind diff0 r c)
               (finSt, ds) =
                 iterateSteps @(IxDyn "Steps")
                   (grayScottStep (lit (rdDu cfg)) (lit (rdDv cfg)) (lit (rdFeed cfg)) (lit (rdKill cfg)) (lit (rdDt cfg)))

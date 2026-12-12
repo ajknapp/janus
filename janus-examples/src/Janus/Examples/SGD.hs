@@ -156,11 +156,15 @@ minibatchLoss ::
 minibatchLoss seed iter aMat yVec x =
   let batchKey = randSplitKey seed (castT iter + lit 100)
       nDataI = lit (fromIntegral (natVal (Proxy @NData)) :: Int64)
-      batchSqErr = sumIx @(IxFin NBatch) $ \b ->
-        let rowIdx = IxOrd (randIndex batchKey (castT (ixOrd b)) nDataI)
-            predB = sumIx @(IxFin NDim) (\k -> (aMat ! IxPair rowIdx k) * (x ! k))
-            errB = predB - (yVec ! rowIdx)
-         in errB * errB
+      rowIdxs :: Tab (IxFin NBatch) (Expr Int64)
+      rowIdxs = forIx @(IxFin NBatch) (\b -> randIndex batchKey (castT (ixOrd b)) nDataI)
+      aBatch :: MatrixTab NBatch NDim (Expr Double)
+      aBatch = forIx (\(IxPair b k) -> aMat ! IxPair (IxOrd (rowIdxs ! b)) k)
+      yBatch :: VectorTab NBatch (Expr Double)
+      yBatch = forIx (\b -> yVec ! IxOrd (rowIdxs ! b))
+      preds :: VectorTab NBatch (Expr Double)
+      preds = contract $ \b -> sumOver $ \k -> ind aBatch b k .* ind x k
+      batchSqErr = quadrance (liftA2 (-) preds yBatch)
    in 0.5 * batchSqErr / lit (fromIntegral (natVal (Proxy @NBatch)))
 
 -- | Polymorphic momentum SGD step matching Dex @sgd.dx@.
@@ -273,11 +277,21 @@ evalAllSGDTracesKernel ds xHist =
       errs = forIx (\(IxPair tc i) -> (preds ! IxPair tc i) - (yVec ! i))
       -- Full-batch gradient for momentum chain: (errs * A) / NData
       grads = matmul errs aMat -- [(T, 2), 4]
+      errSq :: Tab (IxProd (IxDyn "T") (IxFin 2)) (Expr Double)
+      errSq = contract $ \t ch -> sumOver $ \i -> ind errs t ch i .* ind errs t ch i
+      momGrads :: Tab (IxProd (IxDyn "T") (IxFin NDim)) (Expr Double)
+      momGrads = forIx (\(IxPair t k) -> (grads ! IxPair (IxPair t (IxConst 0)) k) / nDataF)
+      momGradSq :: Tab (IxDyn "T") (Expr Double)
+      momGradSq = contract $ \t -> sumOver $ \k -> ind momGrads t k .* ind momGrads t k
+      momDiff :: Tab (IxProd (IxDyn "T") (IxFin NDim)) (Expr Double)
+      momDiff = forIx (\(IxPair t k) -> (xHist ! IxPair t (IxPair (IxConst 0) k)) - (trueParams ! k))
+      momPErrSq :: Tab (IxDyn "T") (Expr Double)
+      momPErrSq = contract $ \t -> sumOver $ \k -> ind momDiff t k .* ind momDiff t k
    in forIx @(IxProd (IxDyn "T") (IxFin 4)) $ \(IxPair t (IxOrd col)) ->
-        let momLoss = 0.5 * sumIx @(IxFin NData) (\i -> let e = errs ! IxPair (IxPair t (IxConst 0)) i in e * e) / nDataF
-            vanLoss = 0.5 * sumIx @(IxFin NData) (\i -> let e = errs ! IxPair (IxPair t (IxConst 1)) i in e * e) / nDataF
-            momGNorm = sqrt (sumIx @(IxFin NDim) (\k -> let g = (grads ! IxPair (IxPair t (IxConst 0)) k) / nDataF in g * g))
-            momPErr = sqrt (sumIx @(IxFin NDim) (\k -> let d = (xHist ! IxPair t (IxPair (IxConst 0) k)) - (trueParams ! k) in d * d))
+        let momLoss = 0.5 * (errSq ! IxPair t (IxConst 0)) / nDataF
+            vanLoss = 0.5 * (errSq ! IxPair t (IxConst 1)) / nDataF
+            momGNorm = sqrt (momGradSq ! t)
+            momPErr = sqrt (momPErrSq ! t)
          in select (col .== 0) momLoss (select (col .== 1) vanLoss (select (col .== 2) momGNorm momPErr))
 
 runSGDWith :: CommonOpts -> SGDConfig -> IO SGDResult

@@ -188,13 +188,11 @@ crossEntropyLoss ::
   Expr Double
 crossEntropyLoss logits labels =
   let nSamples = lit (fromIntegral (fromMaybe 1 (sixStaticSize (six @n))))
-   in sumIx @n
-        ( \i ->
-            let lse = logSumExpIx @c (\k -> logits ! IxPair i k)
-                y = labels ! i
-             in lse - sumIx @c (\k -> select (ixOrd k .== y) (logits ! IxPair i k) 0.0)
-        )
-        / nSamples
+      lseVec = contractWith @LogSR $ \i -> sumOver $ \k -> ind2 logits i k
+      oneHot = forIx @(IxProd n c) (\(IxPair i k) -> select (ixOrd k .== (labels ! i)) 1.0 0.0)
+      sumLse = sumIx @n (lseVec !)
+      sumTarget = contractScalar $ sumOver $ \i k -> ind2 oneHot i k .* ind2 logits i k
+   in (sumLse - sumTarget) / nSamples
 
 mlpForward :: VectorTab TotalParams (Expr Double) -> MatrixTab NData NIn (Expr Double) -> MatrixTab NData NOut (Expr Double)
 mlpForward params xMat =

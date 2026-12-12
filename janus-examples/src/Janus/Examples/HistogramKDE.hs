@@ -66,6 +66,7 @@ import Janus.Tensor
     IxProd,
     IxSum,
     IxUnit,
+    LogSR,
     MatrixTab,
     MaxT (..),
     Sum (..),
@@ -75,13 +76,14 @@ import Janus.Tensor
     bindDim,
     castT,
     concatTab,
+    contractWith,
     emptyDimEnv,
     floorT,
     forIx,
+    ind,
     iterateStepsWithCtx,
     ixOrd,
     lit,
-    logSumExpIx,
     parForAccum,
     remT,
     runAccumAdd,
@@ -89,6 +91,7 @@ import Janus.Tensor
     scatterAdd,
     select,
     sumIx,
+    sumOver,
     tabFromList,
     (!),
     (.<),
@@ -241,16 +244,13 @@ kdeLOONegLogLik pts logHVec =
       h = exp logH
       inv2h2 = 1.0 / (2.0 * h * h)
       logNorm = lit (log (63.0 * 2.0 * pi)) + 2.0 * logH
-      totalLL =
-        sumIx @KDEIx $ \i ->
-          let xi = pts ! IxPair i (IxConst 0)
-              yi = pts ! IxPair i (IxConst 1)
-              lse =
-                logSumExpIx @KDEIx $ \j ->
-                  let dx = xi - (pts ! IxPair j (IxConst 0))
-                      dy = yi - (pts ! IxPair j (IxConst 1))
-                   in select (ixOrd i .== ixOrd j) (-1.0e9) (-(dx * dx + dy * dy) * inv2h2)
-           in lse - logNorm
+      logK =
+        forIx @(IxProd KDEIx KDEIx) $ \(IxPair i j) ->
+          let dx = (pts ! IxPair i (IxConst 0)) - (pts ! IxPair j (IxConst 0))
+              dy = (pts ! IxPair i (IxConst 1)) - (pts ! IxPair j (IxConst 1))
+           in select (ixOrd i .== ixOrd j) (-1.0e9) (-(dx * dx + dy * dy) * inv2h2)
+      lseVec = contractWith @LogSR $ \i -> sumOver $ \j -> ind logK i j
+      totalLL = sumIx @KDEIx (\i -> (lseVec ! i) - logNorm)
    in negate (totalLL / 64.0)
 
 -- | Precompute @64 x 64 = 4,096@ pairwise squared distances once in parallel.
@@ -269,12 +269,11 @@ kdeLOONegLogLikDist distSq logHVec =
       h = exp logH
       inv2h2 = 1.0 / (2.0 * h * h)
       logNorm = lit (log (63.0 * 2.0 * pi)) + 2.0 * logH
-      totalLL =
-        sumIx @KDEIx $ \i ->
-          let lse =
-                logSumExpIx @KDEIx $ \j ->
-                  select (ixOrd i .== ixOrd j) (-1.0e9) (negate (distSq ! IxPair i j) * inv2h2)
-           in lse - logNorm
+      logK =
+        forIx @(IxProd KDEIx KDEIx) $ \(IxPair i j) ->
+          select (ixOrd i .== ixOrd j) (-1.0e9) (negate (distSq ! IxPair i j) * inv2h2)
+      lseVec = contractWith @LogSR $ \i -> sumOver $ \j -> ind logK i j
+      totalLL = sumIx @KDEIx (\i -> (lseVec ! i) - logNorm)
    in negate (totalLL / 64.0)
 
 kdeGDStep ::

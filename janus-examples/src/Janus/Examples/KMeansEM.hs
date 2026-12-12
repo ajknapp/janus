@@ -56,20 +56,23 @@ import Janus.Tensor
     IxFin,
     IxProd,
     IxSum,
+    LogSR,
     MatrixTab,
     Tab,
     argmaxIx,
     bindDim,
     castT,
     concatTab,
+    contractWith,
     emptyDimEnv,
     forIx,
+    ind,
     iterateStepsWithCtx,
     lit,
-    logSumExpIx,
     matmul,
     select,
     sumIx,
+    sumOver,
     tabFromList,
     transposeTab,
     (!),
@@ -184,7 +187,7 @@ emStepKernel ::
   Tab (IxSum GMMState GMMDiag) (Expr Double)
 emStepKernel reg _ pts st =
   let lj = logJointMatrix pts st
-      logNorms = forIx @PtIx (\i -> logSumExpIx @ClustIx (\k -> lj ! IxPair i k))
+      logNorms = contractWith @LogSR $ \i -> sumOver $ \k -> ind lj i k
       totalLL = sumIx @PtIx (logNorms !)
       resp =
         forIx @(IxProd PtIx ClustIx) $ \(IxPair i k) ->
@@ -239,7 +242,7 @@ predictAndLogLikKernel ::
   Tab (IxSum PtIx GMMDiag) (Expr Double)
 predictAndLogLikKernel pts st =
   let lj = logJointMatrix pts st
-      logNorms = forIx @PtIx (\i -> logSumExpIx @ClustIx (\k -> lj ! IxPair i k))
+      logNorms = contractWith @LogSR $ \i -> sumOver $ \k -> ind lj i k
       totalLL = sumIx @PtIx (logNorms !)
       preds = forIx @PtIx (\i -> castT (argmaxIx @ClustIx (\k -> lj ! IxPair i k)))
    in concatTab preds (tabFromList @GMMDiag [totalLL])

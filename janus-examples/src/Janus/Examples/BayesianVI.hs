@@ -260,12 +260,14 @@ negELBOFDBatch eps ctx phi0 =
               logPrior = a0 * log b0 - lgammaT a0 + a0 * zj - b0 * lamJ
               logLik = yj * (log nj + zj) - nj * lamJ - lgammaT (yj + 1.0)
            in logPrior + logLik
+      logDiagBatch :: Tab (IxProd (IxFin 28) DimIx) (Expr Double)
+      logDiagBatch = forIx (\(IxPair p (IxOrd jOrd)) -> phiBatch ! IxPair p (IxOrd (4 + jOrd)))
+      entSumBatch = contract $ \p -> sumOver $ \j -> ind logDiagBatch p j
+      ljSumBatch = contract $ \p -> sumOver $ \s j -> ind ljBatch p s j
       nElboBatch =
         forIx @(IxFin 28) $ \p ->
-          let ent =
-                lit (0.5 * 4.0 * (1.0 + log (2.0 * pi)))
-                  + sumIx @DimIx (\(IxOrd jOrd) -> phiBatch ! IxPair p (IxOrd (4 + jOrd)))
-              avgLJ = sumIx @(IxProd SampIx DimIx) (\sj -> ljBatch ! IxPair p sj) / 64.0
+          let ent = lit (0.5 * 4.0 * (1.0 + log (2.0 * pi))) + (entSumBatch ! p)
+              avgLJ = (ljSumBatch ! p) / 64.0
            in negate (avgLJ + ent)
    in forIx @PhiIx $ \(IxOrd k) ->
         ((nElboBatch ! IxOrd k) - (nElboBatch ! IxOrd (k + 14))) / (2.0 * eps)

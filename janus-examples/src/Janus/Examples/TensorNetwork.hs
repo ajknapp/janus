@@ -78,6 +78,7 @@ import Janus.Tensor
     contract,
     contract3,
     contract4,
+    contractScalar,
     contractScalarWith,
     contractWith,
     defaultPlanConfig,
@@ -92,7 +93,6 @@ import Janus.Tensor
     matmul,
     planContraction,
     select,
-    sumIx,
     sumOver,
     tabFromList,
     treePretty,
@@ -179,7 +179,7 @@ chainLossGradA a b c d =
   grad
     ( \a' ->
         let out = chainContract4 a' b c d
-         in 0.5 * sumIx (\ix -> let v = out ! ix in v * v)
+         in 0.5 * contractScalar (sumOver $ \i j -> ind out i j .* ind out i j)
     )
     a
 
@@ -207,7 +207,7 @@ tuckerLossGradCore core u v w =
   grad
     ( \g ->
         let t = tuckerReconstruct g u v w
-         in 0.5 * sumIx (\ix -> let x = t ! ix in x * x)
+         in 0.5 * contractScalar (sumOver $ \a b c -> ind t a b c .* ind t a b c)
     )
     core
 
@@ -291,8 +291,9 @@ chainFDBatchKernel eps aMat bMat cMat dMat =
         contract $ \p i j ->
           sumOver $ \k -> ind aBatch p i k .* ind bcd k j
       losses =
-        forIx @(IxFin 22) $ \p ->
-          0.5 * sumIx @(IxProd (IxFin 32) (IxFin 32)) (\(IxPair i j) -> let v = outBatch ! IxPair p (IxPair i j) in v * v)
+        fmap (0.5 *) $
+          contract $ \p ->
+            sumOver $ \i j -> ind outBatch p i j .* ind outBatch p i j
    in forIx @(IxFin 11) $ \(IxOrd k) ->
         ((losses ! IxOrd k) - (losses ! IxOrd (k + 11))) / (2.0 * eps)
 
@@ -319,8 +320,9 @@ tuckerFDBatchKernel eps core uMat vMat wMat =
         contract $ \p a b c ->
           sumOver $ \i j k -> ind gBatch p i j k .* ind uMat a i .* ind vMat b j .* ind wMat c k
       losses =
-        forIx @(IxFin 16) $ \p ->
-          0.5 * sumIx @(IxProd (IxFin 8) (IxProd (IxFin 7) (IxFin 6))) (\abc -> let x = tBatch ! IxPair p abc in x * x)
+        fmap (0.5 *) $
+          contract $ \p ->
+            sumOver $ \a b c -> ind tBatch p a b c .* ind tBatch p a b c
    in forIx @(IxFin 8) $ \(IxOrd k) ->
         ((losses ! IxOrd k) - (losses ! IxOrd (k + 8))) / (2.0 * eps)
 

@@ -65,10 +65,12 @@ import Janus.Tensor
     castT,
     cholesky,
     concatTab,
+    contract,
     eigh,
     emptyDimEnv,
     eyeTab,
     forIx,
+    ind,
     ixOrd,
     ixSizeExpr,
     lit,
@@ -77,9 +79,10 @@ import Janus.Tensor
     select,
     six,
     solveTriangularLeft,
-    sumIx,
+    sumOver,
     transposeTab,
     (!),
+    (.*),
     (.==),
     (.>=),
   )
@@ -149,7 +152,7 @@ pcaWhiteningKernel ::
   Tab (IxSum (IxSum DIx (IxProd DIx DIx)) (IxProd NIx DIx)) (Expr Double)
 pcaWhiteningKernel xMat =
   let nF = castT (ixSizeExpr (six @NIx)) :: Expr Double
-      meanVec = forIx @DIx (\j -> sumIx @NIx (\i -> xMat ! IxPair i j) / nF)
+      meanVec = fmap (/ nF) (contract $ \j -> sumOver $ \i -> ind xMat i j)
       xCentered = forIx @(IxProd NIx DIx) (\(IxPair i j) -> (xMat ! IxPair i j) - (meanVec ! j))
       covMat =
         let xtx = matmul (transposeTab xCentered) xCentered
@@ -176,7 +179,7 @@ mahalanobisKernel ::
   Tab NIx (Expr Double)
 mahalanobisKernel xMat =
   let nF = castT (ixSizeExpr (six @NIx)) :: Expr Double
-      meanVec = forIx @DIx (\j -> sumIx @NIx (\i -> xMat ! IxPair i j) / nF)
+      meanVec = fmap (/ nF) (contract $ \j -> sumOver $ \i -> ind xMat i j)
       xCentered = forIx @(IxProd NIx DIx) (\(IxPair i j) -> (xMat ! IxPair i j) - (meanVec ! j))
       covMat =
         let xtx = matmul (transposeTab xCentered) xCentered
@@ -184,8 +187,7 @@ mahalanobisKernel xMat =
          in forIx @(IxProd DIx DIx) (\(IxPair a b) -> (xtx ! IxPair a b) / denom + select (ixOrd a .== ixOrd b) 1.0e-14 0.0)
       lMat = cholesky covMat
       zMat = solveTriangularLeft LowerTri NoTrans NonUnitDiag lMat (transposeTab xCentered)
-   in forIx @NIx $ \i ->
-        sqrt (sumIx @DIx (\j -> let v = zMat ! IxPair j i in v * v))
+   in fmap sqrt (contract $ \i -> sumOver $ \j -> ind zMat j i .* ind zMat j i)
 
 -- | Fused single-launch kernel generating @[N, D]@ data, running ZCA whitening
 -- ('eigh') AND Mahalanobis anomaly detection ('cholesky' + 'solveTriangularLeft')
@@ -197,7 +199,7 @@ pcaFullFusedKernel ::
 pcaFullFusedKernel seed nInE =
   let xMat = generateDatasetKernel seed nInE
       nF = castT (ixSizeExpr (six @NIx)) :: Expr Double
-      meanVec = forIx @DIx (\j -> sumIx @NIx (\i -> xMat ! IxPair i j) / nF)
+      meanVec = fmap (/ nF) (contract $ \j -> sumOver $ \i -> ind xMat i j)
       xCentered = forIx @(IxProd NIx DIx) (\(IxPair i j) -> (xMat ! IxPair i j) - (meanVec ! j))
       covMat =
         let xtx = matmul (transposeTab xCentered) xCentered
@@ -217,7 +219,7 @@ pcaFullFusedKernel seed nInE =
       pcScores = matmul xCentered qMat
       lMat = cholesky covMat
       zMat = solveTriangularLeft LowerTri NoTrans NonUnitDiag lMat (transposeTab xCentered)
-      mahal = forIx @NIx (\i -> sqrt (sumIx @DIx (\j -> let v = zMat ! IxPair j i in v * v)))
+      mahal = fmap sqrt (contract $ \i -> sumOver $ \j -> ind zMat j i .* ind zMat j i)
    in concatTab (concatTab (concatTab evals covDiff) pcScores) mahal
 
 runPCAWhitening :: CommonOpts -> PCAConfig -> IO PCAResult

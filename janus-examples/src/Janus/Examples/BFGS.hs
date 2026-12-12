@@ -173,10 +173,11 @@ multiclassLogRegLoss ::
 multiclassLogRegLoss l2Reg xMat labels wVec =
   let logits = matmul xMat (reshapeTab @LogRegW wVec)
       nSamples = lit (fromIntegral (natVal (Proxy @LogRegN)))
-      ceSum = sumIx @(IxFin LogRegN) $ \i ->
-        let lse = logSumExpIx @(IxFin LogRegC) (\c -> logits ! IxPair i c)
-            y = labels ! i
-         in lse - sumIx @(IxFin LogRegC) (\c -> select (ixOrd c .== y) (logits ! IxPair i c) 0.0)
+      lseVec = contractWith @LogSR $ \i -> sumOver $ \c -> ind logits i c
+      oneHot = forIx @(IxProd (IxFin LogRegN) (IxFin LogRegC)) (\(IxPair i c) -> select (ixOrd c .== (labels ! i)) 1.0 0.0)
+      sumLse = sumIx @(IxFin LogRegN) (lseVec !)
+      sumTarget = contractScalar $ sumOver $ \i c -> ind oneHot i c .* ind logits i c
+      ceSum = sumLse - sumTarget
    in ceSum / nSamples + 0.5 * l2Reg * quadrance wVec
 
 evalLogRegAccuracyTensor ::

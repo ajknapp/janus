@@ -57,11 +57,13 @@ import Janus.Examples.Common.Plot
     writeLineSVGWith,
   )
 import Janus.Tensor
-  ( Expr,
+  ( Axis,
+    Expr,
     IxDyn,
     IxExpr (IxConst, IxOrd, IxPair),
     IxFin,
     IxProd,
+    IxSet,
     IxSum,
     IxUnit,
     MatrixTab,
@@ -70,15 +72,21 @@ import Janus.Tensor
     bindDim,
     castT,
     concatTab,
+    contract,
     emptyDimEnv,
     forIx,
+    ind,
+    ind2,
     iterateSteps,
     lit,
     norm,
     select,
+    sliceTab,
     sumIx,
+    sumOver,
     tabFromList,
     (!),
+    (.*),
     (:&:) (..),
     (.==),
   )
@@ -147,6 +155,37 @@ pinnAnsatz params xy =
             )
    in 16.0 * x * (1.0 - x) * y * (1.0 - y) * mlpOut
 
+-- | Batched hard-Dirichlet neural ansatz using an explicit 'contract' readout
+-- @mlpProj[p] = sum_h hid[p, h] * w2[h]@ (differentiated through 'dofContractIR').
+pinnAnsatzBatch ::
+  forall dom.
+  (IxSet dom) =>
+  VectorTab NParams (Expr Double) ->
+  Tab dom (Expr Double) ->
+  Tab dom (Expr Double) ->
+  Tab dom (Expr Double)
+pinnAnsatzBatch params xs ys =
+  let w2 = sliceTab @(IxFin NHid) 24 params
+      b2 = params ! IxConst 32
+      hid :: Tab (IxProd dom (IxFin NHid)) (Expr Double)
+      hid =
+        forIx $ \(IxPair p (IxOrd hOrd)) ->
+          let xn = 2.0 * (xs ! p) - 1.0
+              yn = 2.0 * (ys ! p) - 1.0
+              w1x = params ! IxOrd (2 * hOrd)
+              w1y = params ! IxOrd (2 * hOrd + 1)
+              b1 = params ! IxOrd (16 + hOrd)
+           in tanh (w1x * xn + w1y * yn + b1)
+      mlpProj :: Tab dom (Expr Double)
+      mlpProj =
+        contract $ \(p :: Axis dom) ->
+          sumOver $ \(h :: Axis (IxFin NHid)) ->
+            ind2 hid p h .* ind w2 h
+   in forIx @dom $ \p ->
+        let x = xs ! p
+            y = ys ! p
+         in 16.0 * x * (1.0 - x) * y * (1.0 - y) * (b2 + (mlpProj ! p))
+
 -- | Exact Poisson forcing @f(x, y) = 2 pi^2 sin(pi x) sin(pi y)@.
 poissonRHS :: Expr Double -> Expr Double -> Expr Double
 poissonRHS x y = lit (2.0 * pi * pi) * sin (lit pi * x) * sin (lit pi * y)
@@ -160,10 +199,9 @@ pinnPDELoss params =
       evalBatch delta =
         let dx = delta ! IxConst 0
             dy = delta ! IxConst 1
-         in forIx @(IxProd (IxFin NGrid) (IxFin NGrid)) $ \(IxPair (IxOrd i) (IxOrd j)) ->
-              let x = (castT i + 1.0) / 17.0 + dx
-                  y = (castT j + 1.0) / 17.0 + dy
-               in pinnAnsatz params (tabFromList @(IxFin 2) [x, y])
+            xs = forIx @(IxProd (IxFin NGrid) (IxFin NGrid)) (\(IxPair (IxOrd i) _) -> (castT i + 1.0) / 17.0 + dx)
+            ys = forIx @(IxProd (IxFin NGrid) (IxFin NGrid)) (\(IxPair _ (IxOrd j)) -> (castT j + 1.0) / 17.0 + dy)
+         in pinnAnsatzBatch params xs ys
       (_, _, lapGrid) = forwardLaplacianTab evalBatch (tabFromList @(IxFin 2) [0.0, 0.0])
       totalSq =
         sumIx @(IxProd (IxFin NGrid) (IxFin NGrid)) $ \ij@(IxPair (IxOrd i) (IxOrd j)) ->
@@ -203,13 +241,14 @@ evalFinalPINN ::
   Tab (IxSum IxUnit (IxProd (IxFin 2) (IxProd (IxFin 32) (IxFin 32)))) (Expr Double)
 evalFinalPINN params =
   let lossTab = forIx @IxUnit (\_ -> pinnPDELoss params)
+      xs32 = forIx @(IxProd (IxFin 32) (IxFin 32)) (\(IxPair _ (IxOrd col)) -> castT col / 31.0)
+      ys32 = forIx @(IxProd (IxFin 32) (IxFin 32)) (\(IxPair (IxOrd row) _) -> castT row / 31.0)
+      predGrid = pinnAnsatzBatch params xs32 ys32
       grids =
         forIx @(IxProd (IxFin 2) (IxProd (IxFin 32) (IxFin 32))) $
-          \(IxPair (IxOrd kind) (IxPair (IxOrd row) (IxOrd col))) ->
-            let x = castT col / 31.0
-                y = castT row / 31.0
-                predVal = pinnAnsatz params (tabFromList @(IxFin 2) [x, y])
-                exactVal = sin (lit pi * x) * sin (lit pi * y)
+          \(IxPair (IxOrd kind) rc) ->
+            let predVal = predGrid ! rc
+                exactVal = sin (lit pi * (xs32 ! rc)) * sin (lit pi * (ys32 ! rc))
              in select (kind .== 0) predVal (abs (predVal - exactVal))
    in concatTab lossTab grids
 

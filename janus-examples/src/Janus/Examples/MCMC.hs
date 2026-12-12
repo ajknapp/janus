@@ -155,7 +155,7 @@ hmcStepTensor nsteps seed stepIdx dt q0 =
 
 -- | Empirical mean vector of @N x 2@ chain samples.
 meanTensor :: Expr Double -> TensorTab '[Dyn "N", Sta 2] (Expr Double) -> VectorTab 2 (Expr Double)
-meanTensor invN xs = forIx (\d -> sumIx @(IxDyn "N") (\i -> xs ! IxPair i d) * invN)
+meanTensor invN xs = fmap (* invN) (contract $ \d -> sumOver $ \i -> ind xs i d)
 
 -- | Empirical sample covariance matrix of @N x 2@ chain samples.
 covTensor ::
@@ -164,8 +164,9 @@ covTensor ::
   VectorTab 2 (Expr Double) ->
   MatrixTab 2 2 (Expr Double)
 covTensor invNm1 xs mu =
-  forIx $ \(IxPair a b) ->
-    sumIx @(IxDyn "N") (\i -> ((xs ! IxPair i a) - (mu ! a)) * ((xs ! IxPair i b) - (mu ! b))) * invNm1
+  let centered = forIx (\(IxPair i a) -> (xs ! IxPair i a) - (mu ! a))
+      gram = contract $ \a b -> sumOver $ \i -> ind centered i a .* ind centered i b
+   in fmap (* invNm1) gram
 
 -- | Sufficient-statistics monoid for single-pass parallel 'foldMapIx'
 -- computation of empirical mean, covariance, and acceptance rate over @N@ draws.

@@ -39,7 +39,7 @@ import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (Typeable, eqT)
 import Janus.Tensor.Algebra (TensorScalar (..))
 import Janus.Tensor.Compile.CSE (CSEAnyNode (..), cseMultiRawNodes, cseRawNode, maxVarInIx, maxVarInRawExpr)
-import Janus.Tensor.Contract.Recognize (recognizeContractions)
+import Janus.Tensor.Contract.Recognize (lowerUnaryContracts, recognizeContractions)
 import Janus.Tensor.IR
   ( AccumProgram (..),
     AccumStmt (..),
@@ -97,6 +97,7 @@ import Janus.Tensor.IR
     mkScatter,
     mkSelect,
     mkUnOp,
+    nodeIsClosed,
     rawExprDigest,
     rawNodeDigest,
     rawNodeShape,
@@ -233,6 +234,18 @@ countMultiNodeUses roots =
     goST (STReduce _ _ _ b _) = goE b
     goST (STContractUpdate _ _ sA sB sC _) = goSlice sA >> goSlice sB >> goSlice sC
 
+type FuseState = (Map.Map Digest FusedNodeBox, Map.Map Digest [STStmt], Map.Map Digest Bool)
+
+-- | Recursively β-inline an open (non-closed) 'NFor' / 'NReindex' / 'NAnnotate'
+-- node when indexed, so no node referencing an outer enclosing loop variable
+-- can ever escape as a top-level scheduled stage.
+inlineOpenIndex :: (TensorScalar b) => RawNode j b -> IxExpr j -> RawExpr b
+inlineOpenIndex node ix = case node of
+  NFor _ _ v body -> substIxVar v ix body
+  NReindex _ (MorphIso iso) inner -> inlineOpenIndex inner (RIxApplyIso iso ix)
+  NAnnotate _ _ inner -> inlineOpenIndex inner ix
+  _ -> mkIndex node ix
+
 -- | Jointly fuse a multi-output 'RawNode' DAG sharing CSE, contraction
 -- recognition, use-counts, and β-fusion across all output roots.
 fuseMultiNodes :: FuseConfig -> [SomeRawNode] -> [SomeRawNode]
@@ -240,11 +253,11 @@ fuseMultiNodes _ [] = []
 fuseMultiNodes cfg roots0 =
   let rootsCSE = [SomeRawNode n | CSEAnyNode n <- cseMultiRawNodes [CSEAnyNode n | SomeRawNode n <- roots0]]
       roots1 =
-        [ SomeRawNode (if fcRecognizeContractions cfg then recognizeContractions n else n)
+        [ SomeRawNode (lowerUnaryContracts (if fcRecognizeContractions cfg then recognizeContractions n else n))
           | SomeRawNode n <- rootsCSE
         ]
       useCounts = countMultiNodeUses roots1
-      fused = evalState (mapM (\(SomeRawNode n) -> SomeRawNode <$> fuseWithCounts cfg useCounts n) roots1) (Map.empty, Map.empty)
+      fused = evalState (mapM (\(SomeRawNode n) -> SomeRawNode <$> fuseWithCounts cfg useCounts n) roots1) (Map.empty, Map.empty, Map.empty)
    in [SomeRawNode n | CSEAnyNode n <- cseMultiRawNodes [CSEAnyNode n | SomeRawNode n <- fused]]
 
 -- | Run contraction recognition, optic composition fusion, and β-reduction
@@ -253,9 +266,9 @@ fuseMultiNodes cfg roots0 =
 fuseNode :: (TensorScalar a) => FuseConfig -> RawNode i a -> RawNode i a
 fuseNode cfg n0 =
   let n0CSE = cseRawNode n0
-      n1 = if fcRecognizeContractions cfg then recognizeContractions n0CSE else n0CSE
+      n1 = lowerUnaryContracts (if fcRecognizeContractions cfg then recognizeContractions n0CSE else n0CSE)
       useCounts = countNodeUses n1
-   in cseRawNode (evalState (fuseWithCounts cfg useCounts n1) (Map.empty, Map.empty))
+   in cseRawNode (evalState (fuseWithCounts cfg useCounts n1) (Map.empty, Map.empty, Map.empty))
 
 fuseWithCounts ::
   forall i a.
@@ -263,30 +276,41 @@ fuseWithCounts ::
   FuseConfig ->
   Map.Map Digest Int ->
   RawNode i a ->
-  State (Map.Map Digest FusedNodeBox, Map.Map Digest [STStmt]) (RawNode i a)
+  State FuseState (RawNode i a)
 fuseWithCounts cfg useCounts = goNode
   where
-
     isSingleUse :: RawNode j b -> Bool
     isSingleUse n = Map.findWithDefault 2 (rawNodeDigest n) useCounts <= 1
 
     isLiteralBody :: RawExpr b -> Bool
     isLiteralBody (ELit {}) = True
     isLiteralBody _ = False
-    goNode :: forall j b. (TensorScalar b) => RawNode j b -> State (Map.Map Digest FusedNodeBox, Map.Map Digest [STStmt]) (RawNode j b)
+
+    isClosedCached :: RawNode j b -> State FuseState Bool
+    isClosedCached n = do
+      let dig = rawNodeDigest n
+      mHit <- gets (\(_, _, cm) -> Map.lookup dig cm)
+      case mHit of
+        Just c -> pure c
+        Nothing -> do
+          let c = nodeIsClosed n
+          modify' (\(nm, sm, cm) -> (nm, sm, Map.insert dig c cm))
+          pure c
+
+    goNode :: forall j b. (TensorScalar b) => RawNode j b -> State FuseState (RawNode j b)
     goNode node = do
       let dig = rawNodeDigest node
           sh0 = rawNodeShape node
-      mCached <- gets (Map.lookup dig . fst)
+      mCached <- gets (\(nm, _, _) -> Map.lookup dig nm)
       case mCached of
         Just (FusedNodeBox sh' (n' :: RawNode j' b'))
           | Just Refl <- eqT @b @b', Just Refl <- eqSIx sh0 sh' -> pure n'
         _ -> do
           res <- computeNode node
-          modify' (\(nm, sm) -> (Map.insert dig (FusedNodeBox sh0 res) nm, sm))
+          modify' (\(nm, sm, cm) -> (Map.insert dig (FusedNodeBox sh0 res) nm, sm, cm))
           pure res
 
-    computeNode :: forall j b. (TensorScalar b) => RawNode j b -> State (Map.Map Digest FusedNodeBox, Map.Map Digest [STStmt]) (RawNode j b)
+    computeNode :: forall j b. (TensorScalar b) => RawNode j b -> State FuseState (RawNode j b)
     computeNode = \case
       n@(NInput {}) -> pure n
       NFor _ s v body ->
@@ -305,12 +329,12 @@ fuseWithCounts cfg useCounts = goNode
         mkRunST s . (`STProgram` res) <$> mapM goSTStmt stms
       NRunSTOut _ call idx -> do
         let callDig = smcDigest call
-        mStms <- gets (Map.lookup callDig . snd)
+        mStms <- gets (\(_, sm, _) -> Map.lookup callDig sm)
         stms' <- case mStms of
           Just cached -> pure cached
           Nothing -> do
             res <- mapM goSTStmt (smcStmts call)
-            modify' (\(nm, sm) -> (nm, Map.insert callDig res sm))
+            modify' (\(nm, sm, cm) -> (nm, Map.insert callDig res sm, cm))
             pure res
         pure (mkRunSTOut (mkSTMultiCall stms' (smcOuts call)) idx)
       NScan _ s initE xs cv xv stepE ->
@@ -327,15 +351,15 @@ fuseWithCounts cfg useCounts = goNode
       NAnnotate _ attrs inner ->
         mkAnnotateNode attrs <$> goNode inner
 
-    goHNodes :: HNodeArgs specs -> State (Map.Map Digest FusedNodeBox, Map.Map Digest [STStmt]) (HNodeArgs specs)
+    goHNodes :: HNodeArgs specs -> State FuseState (HNodeArgs specs)
     goHNodes HNNil = pure HNNil
     goHNodes (HNCons n rest) = HNCons <$> goNode n <*> goHNodes rest
 
-    goHExprs :: HExprArgs ts -> State (Map.Map Digest FusedNodeBox, Map.Map Digest [STStmt]) (HExprArgs ts)
+    goHExprs :: HExprArgs ts -> State FuseState (HExprArgs ts)
     goHExprs HANil = pure HANil
     goHExprs (HACons e rest) = HACons <$> goExpr e <*> goHExprs rest
 
-    goIx :: IxExpr k -> State (Map.Map Digest FusedNodeBox, Map.Map Digest [STStmt]) (IxExpr k)
+    goIx :: IxExpr k -> State FuseState (IxExpr k)
     goIx = \case
       RIxPair a b -> do
         a' <- goIx a
@@ -378,7 +402,7 @@ fuseWithCounts cfg useCounts = goNode
           _ -> RIxFromOrd s e'
       other -> pure other
 
-    goExpr :: forall b. RawExpr b -> State (Map.Map Digest FusedNodeBox, Map.Map Digest [STStmt]) (RawExpr b)
+    goExpr :: forall b. RawExpr b -> State FuseState (RawExpr b)
     goExpr = \case
       e@(ELit {}) -> pure e
       e@(EScalarVar {}) -> pure e
@@ -399,17 +423,27 @@ fuseWithCounts cfg useCounts = goNode
         ix' <- goIx ix
         case node' of
           -- β-fusion: inline single-use small cheap pointwise NFor (or literal
-          -- constant NFor) directly into consumer! Because both `body` (from
-          -- `goNode node`) and `ix'` (from `goIx ix`) are ALREADY fused, we
-          -- return `substIxVar v ix' body` directly without re-running `goExpr`,
-          -- guaranteeing strict linear-time fusion with zero exponential blowup!
+          -- constant NFor) directly into consumer, AND always β-inline open
+          -- (non-closed) NFor nodes referencing an enclosing loop variable!
           NFor _ _ v body
             | fcFuseForIndex cfg && ((isSingleUse node && isCheapPointwise body) || isLiteralBody body) ->
                 pure (substIxVar v ix' body)
+            | otherwise -> do
+                closed <- isClosedCached node'
+                pure (if closed then mkIndex node' ix' else substIxVar v ix' body)
           -- Iso reindex fusion: indexing a reindex-by-iso directly applies the iso to ix!
-          NReindex _ (MorphIso iso) inner
-            | fcFuseReindex cfg ->
-                pure (mkIndex inner (RIxApplyIso iso ix'))
+          NReindex _ (MorphIso iso) inner -> do
+            closed <- isClosedCached node'
+            if not closed
+              then pure (inlineOpenIndex inner (RIxApplyIso iso ix'))
+              else
+                pure $
+                  if fcFuseReindex cfg
+                    then mkIndex inner (RIxApplyIso iso ix')
+                    else mkIndex node' ix'
+          NAnnotate _ _ inner -> do
+            closed <- isClosedCached node'
+            pure (if closed then mkIndex node' ix' else inlineOpenIndex inner ix')
           _ -> pure (mkIndex node' ix')
       EReduce _ m s v body -> mkReduce m s v <$> goExpr body
       EScalarPrim _ spec args -> mkScalarPrim spec <$> goHExprs args
@@ -419,13 +453,13 @@ fuseWithCounts cfg useCounts = goNode
       ERunSTScalar _ (STProgram stms r) -> mkRunSTScalar <$> (STProgram <$> mapM goSTStmt stms <*> goExpr r)
       EGuardedAffine _ aff ix dv body -> (\ix' b' -> mkGuardedAffine aff ix' dv b') <$> goIx ix <*> goExpr body
 
-    goAccumStmt :: AccumStmt k b -> State (Map.Map Digest FusedNodeBox, Map.Map Digest [STStmt]) (AccumStmt k b)
+    goAccumStmt :: AccumStmt k b -> State FuseState (AccumStmt k b)
     goAccumStmt = \case
       AccumWrite ix e -> AccumWrite <$> goIx ix <*> goExpr e
       AccumParFor s v body -> AccumParFor s v <$> mapM goAccumStmt body
       AccumWhen c body -> AccumWhen <$> goExpr c <*> mapM goAccumStmt body
 
-    goSlice :: STMTabSlice b -> State (Map.Map Digest FusedNodeBox, Map.Map Digest [STStmt]) (STMTabSlice b)
+    goSlice :: STMTabSlice b -> State FuseState (STMTabSlice b)
     goSlice s =
       STMTabSlice (smsTabId s)
         <$> goExpr (smsRowOff s)
@@ -435,7 +469,7 @@ fuseWithCounts cfg useCounts = goNode
         <*> goExpr (smsRowStride s)
         <*> pure (smsOp s)
 
-    goSTStmt :: STStmt -> State (Map.Map Digest FusedNodeBox, Map.Map Digest [STStmt]) STStmt
+    goSTStmt :: STStmt -> State FuseState STStmt
     goSTStmt = \case
       STNewRef r e -> STNewRef r <$> goExpr e
       STWriteRef r e -> STWriteRef r <$> goExpr e
@@ -469,22 +503,33 @@ simplifyReindex m inner = mkReindex m inner
 data CanonExprBox where
   CanonExprBox :: (Typeable b) => !(RawExpr b) -> CanonExprBox
 
-type CanonState = (Map.Map Digest FusedNodeBox, Map.Map Digest CanonExprBox, Map.Map Digest [STStmt])
+type CanonState = (Map.Map Digest FusedNodeBox, Map.Map Digest CanonExprBox, Map.Map Digest [STStmt], Map.Map Digest Bool)
 
 canonicalizeForILP :: (TensorScalar a) => RawNode i a -> RawNode i a
-canonicalizeForILP root = evalState (goNode root) (Map.empty, Map.empty, Map.empty)
+canonicalizeForILP root = evalState (goNode root) (Map.empty, Map.empty, Map.empty, Map.empty)
   where
+    isClosedCached :: RawNode j b -> State CanonState Bool
+    isClosedCached n = do
+      let dig = rawNodeDigest n
+      mHit <- gets (\(_, _, _, cm) -> Map.lookup dig cm)
+      case mHit of
+        Just c -> pure c
+        Nothing -> do
+          let c = nodeIsClosed n
+          modify' (\(nm, em, sm, cm) -> (nm, em, sm, Map.insert dig c cm))
+          pure c
+
     goNode :: forall j b. (TensorScalar b) => RawNode j b -> State CanonState (RawNode j b)
     goNode node = do
       let dig = rawNodeDigest node
           sh0 = rawNodeShape node
-      mHit <- gets (\(nm, _, _) -> Map.lookup dig nm)
+      mHit <- gets (\(nm, _, _, _) -> Map.lookup dig nm)
       case mHit of
         Just (FusedNodeBox sh' (n' :: RawNode j' b'))
           | Just Refl <- eqT @b @b', Just Refl <- eqSIx sh0 sh' -> pure n'
         _ -> do
           res <- canonNode node
-          modify' (\(nm, em, sm) -> (Map.insert dig (FusedNodeBox sh0 res) nm, em, sm))
+          modify' (\(nm, em, sm, cm) -> (Map.insert dig (FusedNodeBox sh0 res) nm, em, sm, cm))
           pure res
 
     canonNode :: forall j b. (TensorScalar b) => RawNode j b -> State CanonState (RawNode j b)
@@ -497,12 +542,12 @@ canonicalizeForILP root = evalState (goNode root) (Map.empty, Map.empty, Map.emp
       NRunST _ s (STProgram stms res) -> mkRunST s . (`STProgram` res) <$> goSTList stms
       NRunSTOut _ call idx -> do
         let callDig = smcDigest call
-        mStms <- gets (\(_, _, sm) -> Map.lookup callDig sm)
+        mStms <- gets (\(_, _, sm, _) -> Map.lookup callDig sm)
         stms' <- case mStms of
           Just cached -> pure cached
           Nothing -> do
             res <- goSTList (smcStmts call)
-            modify' (\(nm, em, sm) -> (nm, em, Map.insert callDig res sm))
+            modify' (\(nm, em, sm, cm) -> (nm, em, Map.insert callDig res sm, cm))
             pure res
         pure (mkRunSTOut (mkSTMultiCall stms' (smcOuts call)) idx)
       NScan _ s initE xs cv xv stepE -> (\ie xn se -> mkScan s ie xn cv xv se) <$> goExpr initE <*> goNode xs <*> goExpr stepE
@@ -584,13 +629,13 @@ canonicalizeForILP root = evalState (goNode root) (Map.empty, Map.empty, Map.emp
     goExpr :: forall b. (Typeable b) => RawExpr b -> State CanonState (RawExpr b)
     goExpr expr = do
       let dig = rawExprDigest expr
-      mHit <- gets (\(_, em, _) -> Map.lookup dig em)
+      mHit <- gets (\(_, em, _, _) -> Map.lookup dig em)
       case mHit of
         Just (CanonExprBox (e' :: RawExpr b'))
           | Just Refl <- eqT @b @b' -> pure e'
         _ -> do
           res <- goExprWork expr
-          modify' (\(nm, em, sm) -> (nm, Map.insert dig (CanonExprBox res) em, sm))
+          modify' (\(nm, em, sm, cm) -> (nm, Map.insert dig (CanonExprBox res) em, sm, cm))
           pure res
 
     isZeroVal :: forall b. (TensorScalar b) => b -> Bool
@@ -760,8 +805,21 @@ canonicalizeForILP root = evalState (goNode root) (Map.empty, Map.empty, Map.emp
         case node' of
           -- Zero-cost folding of pure literal constant tables (no work duplication)
           NFor _ _ _ e@(ELit {}) -> pure e
-          -- Collapse IsoRefl / direct Iso reindex into the index expression
-          NReindex _ (MorphIso (IsoRefl _)) inner -> pure (mkIndex inner ix')
+          -- Always β-inline open (non-closed) NFor / NReindex / NAnnotate nodes
+          -- referencing an enclosing loop variable so they never escape to top-level staging.
+          NFor _ _ v body -> do
+            closed <- isClosedCached node'
+            pure (if closed then mkIndex node' ix' else substIxVar v ix' body)
+          NReindex _ (MorphIso iso) inner -> do
+            closed <- isClosedCached node'
+            if not closed
+              then pure (inlineOpenIndex inner (simplifyApplyIso iso ix'))
+              else pure $ case iso of
+                IsoRefl _ -> mkIndex inner ix'
+                _ -> mkIndex node' ix'
+          NAnnotate _ _ inner -> do
+            closed <- isClosedCached node'
+            pure (if closed then mkIndex node' ix' else inlineOpenIndex inner ix')
           _ -> pure (mkIndex node' ix')
       EReduce _ m s v body -> do
         body' <- goExpr body

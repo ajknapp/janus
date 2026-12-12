@@ -103,6 +103,7 @@ import Janus.Tensor.IR
     fromNode,
     materialize,
     mkContract,
+    nodeIsClosed,
   )
 import Janus.Tensor.Index
   ( DimSpec,
@@ -308,14 +309,20 @@ contractNodeWith ::
 contractNodeWith fn = TNode $ \lvl ->
   let initSt = CBState {cbNextId = 0, cbVerts = Map.empty, cbRevOperands = [], cbLevel = lvl}
       (outLabels, finalSt) = runState (evalOutFn fn) initSt
+      ops = reverse (cbRevOperands finalSt)
       spec =
         ContractSpec
           { csOutShape = six @(OutIx f),
             csOutLabels = outLabels,
             csVertices = cbVerts finalSt,
-            csOperands = reverse (cbRevOperands finalSt)
+            csOperands = ops
           }
-   in mkContract (someSemiring @sr @(OutElem f)) spec
+      sr = someSemiring @sr @(OutElem f)
+   in if all (\(ContractOperand opN _) -> nodeIsClosed opN) ops
+        then mkContract sr spec
+        else case tryLowerContractToFor lvl sr spec of
+          Just lowered -> lowered
+          Nothing -> mkContract sr spec
 
 -- | Build an N-ary Einstein tensor contraction over any open-world
 -- 'TensorSemiring' @sr@ via visible type application (e.g. @contractWith \@LogSR@).

@@ -222,6 +222,101 @@ checkRecognize = do
     NContract _ _ spec ->
       assertEqual "LogSR contraction recognized with 2 operands" 2 (length (csOperands spec))
     _ -> assertFailure "Expected LogAddExp + (+) to be recognized as LogSR NContract"
+  -- 4) LogSR subtraction (Sinkhorn-style): logSumExp_j (g[j] - c[i, j])
+  let logSub ::
+        VectorTab 6 (Expr Double) ->
+        MatrixTab 4 6 (Expr Double) ->
+        VectorTab 4 (Expr Double)
+      logSub g c = forIx $ \i ->
+        logSumExpIx @(IxFin 6) (\j -> (g ! j) - (c ! IxPair i j))
+      logSubNode = recognizeContractions (buildTensorFn logSub)
+  case logSubNode of
+    NContract _ _ spec ->
+      assertEqual "LogSR subtraction recognized with 2 operands" 2 (length (csOperands spec))
+    _ -> assertFailure "Expected LogSR subtraction to be recognized as NContract"
+  let g6 = VS.fromList [0.1, -0.3, 0.7, 0.2, -0.5, 0.4 :: Double]
+      c46 = VS.generate 24 (\k -> fromIntegral ((k * 5) `mod` 11 - 5) * 0.2 :: Double)
+      lseHost xs =
+        let m = maximum xs
+         in m + log (sum [exp (x - m) | x <- xs])
+      logSubExpected =
+        VS.fromList
+          [ lseHost [(g6 VS.! j) - (c46 VS.! (i * 6 + j)) | j <- [0 .. 5]]
+            | i <- [0 .. 3]
+          ]
+  logSubOut <- runTensorIO defaultCompileConfig emptyDimEnv logSub g6 c46
+  assertVecApprox "LogSR subtraction IO parity" 1e-11 logSubExpected logSubOut
+  -- 5) StandardSR tensor division (a[e] / l[e] * b[e,i] * b[e,j])
+  let divContract ::
+        VectorTab 5 (Expr Double) ->
+        VectorTab 5 (Expr Double) ->
+        MatrixTab 5 3 (Expr Double) ->
+        MatrixTab 3 3 (Expr Double)
+      divContract a l b = forIx $ \(IxPair i j) ->
+        sumIx @(IxFin 5) (\e -> (a ! e) / (l ! e) * (b ! IxPair e i) * (b ! IxPair e j))
+      divNode = recognizeContractions (buildTensorFn divContract)
+  case divNode of
+    NContract _ _ spec ->
+      assertEqual "StandardSR tensor division recognized with 4 operands" 4 (length (csOperands spec))
+    _ -> assertFailure "Expected StandardSR tensor division to be recognized as NContract"
+  let a5 = VS.fromList [1.0, 2.0, 1.5, 0.5, 3.0 :: Double]
+      l5 = VS.fromList [2.0, 4.0, 3.0, 1.0, 6.0 :: Double]
+      b53 = VS.generate 15 (\k -> fromIntegral ((k * 3) `mod` 7 - 3) * 0.25 :: Double)
+      divExpected =
+        VS.fromList
+          [ sum [(a5 VS.! e) / (l5 VS.! e) * (b53 VS.! (e * 3 + i)) * (b53 VS.! (e * 3 + j)) | e <- [0 .. 4]]
+            | i <- [0 .. 2],
+              j <- [0 .. 2]
+          ]
+  divOut <- runTensorIO defaultCompileConfig emptyDimEnv divContract a5 l5 b53
+  assertVecApprox "StandardSR tensor division IO parity" 1e-11 divExpected divOut
+  -- 6) StandardSR invariant scalar division with inner ELet binding
+  let letDivContract ::
+        MatrixTab 4 5 (Expr Double) ->
+        VectorTab 5 (Expr Double) ->
+        Expr Double ->
+        VectorTab 4 (Expr Double)
+      letDivContract a b s = forIx $ \i ->
+        sumIx @(IxFin 5) (\k -> letExpr (a ! IxPair i k) (\x -> x * (b ! k) / s))
+      letDivNode = recognizeContractions (buildTensorFn letDivContract)
+  case letDivNode of
+    NFor _ _ _ (EBinOp _ BDiv (EIndex _ (NContract {}) _) _) -> pure ()
+    _ -> assertFailure "Expected ELet + invariant BDiv contraction to be recognized as NContract with post-op BDiv"
+  let a45 = VS.generate 20 (\k -> fromIntegral (k + 1) * 0.1 :: Double)
+      letDivExpected =
+        VS.fromList
+          [ sum [(a45 VS.! (i * 5 + k)) * (a5 VS.! k) | k <- [0 .. 4]] / 2.5
+            | i <- [0 .. 3]
+          ]
+  letDivOut <- runTensorIO defaultCompileConfig emptyDimEnv letDivContract a45 a5 2.5
+  assertVecApprox "StandardSR ELet + invariant BDiv IO parity" 1e-11 letDivExpected letDivOut
+  -- 7) Unused dummy axis must NOT be mis-recognized as dropping |k|
+  let unusedDummy ::
+        VectorTab 4 (Expr Double) ->
+        VectorTab 4 (Expr Double) ->
+        VectorTab 4 (Expr Double)
+      unusedDummy u v = forIx $ \i -> sumIx @(IxFin 4) (\_ -> (u ! i) * (v ! i))
+      unusedNode = recognizeContractions (buildTensorFn unusedDummy)
+  case unusedNode of
+    NContract {} -> assertFailure "Reduction with unused dummy axis must not be recognized as NContract"
+    _ -> pure ()
+  let u4 = VS.fromList [1, 2, 3, 4 :: Double]
+      v4 = VS.fromList [2, 3, 4, 5 :: Double]
+  unusedOut <- runTensorIO defaultCompileConfig emptyDimEnv unusedDummy u4 v4
+  assertVecApprox "Unused dummy axis preserves multiplicity" 1e-12 (VS.fromList [8, 24, 48, 80]) unusedOut
+  -- 8) Single-use 1-operand NContract feeding into an outer same-semiring NContract splices before lowering
+  let splicedUnary ::
+        MatrixTab 4 5 (Expr Double) ->
+        MatrixTab 4 3 (Expr Double) ->
+        MatrixTab 4 3 (Expr Double)
+      splicedUnary w b =
+        let rs = contract $ \i -> sumOver $ \j -> ind w i j
+         in contract $ \i k -> ind rs i .* ind b i k
+      splicedNode = recognizeContractions (buildTensorFn splicedUnary)
+  case splicedNode of
+    NContract _ _ spec ->
+      assertEqual "Single-use 1-op NContract splices into outer NContract (2 operands)" 2 (length (csOperands spec))
+    _ -> assertFailure "Expected spliced 1-op + outer NContract to remain a single 2-op NContract"
 
 --------------------------------------------------------------------------------
 -- 5. Open-World Custom User Semiring
@@ -422,6 +517,39 @@ checkContractDSL = do
   cdOut <- runTensorIO cfg emptyDimEnv chainDynamic m2a m2b m2c
   cdRef <- runTensorIO cfg emptyDimEnv (contract3 @StandardSR @(IxFin 2) @(IxFin 2) @(IxFin 2) @(IxFin 2)) m2a m2b m2c
   assertVecApprox "recursive nested sumOver dynamic chain" 1e-12 cdRef cdOut
+
+  -- 10. Open-operand contractWith @LogSR & contractScalar inside an enclosing forIx
+  -- (matches parallel line-search / per-candidate evaluation where operands depend
+  -- on an outer forIx variable and must lower cleanly without unbound IxVars).
+  let openContractFn ::
+        MatrixTab 2 3 (Expr Double) ->
+        MatrixTab 2 3 (Expr Double) ->
+        VectorTab 3 (Expr Double) ->
+        VectorTab 3 (Expr Double)
+      openContractFn xMat wMask alphas =
+        forIx @(IxFin 3) $ \k ->
+          let sc = alphas ! k
+              scaled = forIx @(IxProd (IxFin 2) (IxFin 3)) (\ij -> sc * (xMat ! ij))
+              lse = contractWith @LogSR $ \i -> sumOver $ \j -> ind scaled i j
+              dotScaled = contractScalar $ sumOver $ \i j -> ind wMask i j .* ind scaled i j
+           in sumIx @(IxFin 2) (lse !) - dotScaled
+      openRefFn ::
+        MatrixTab 2 3 (Expr Double) ->
+        MatrixTab 2 3 (Expr Double) ->
+        VectorTab 3 (Expr Double) ->
+        VectorTab 3 (Expr Double)
+      openRefFn xMat wMask alphas =
+        forIx @(IxFin 3) $ \k ->
+          let sc = alphas ! k
+              lseSum = sumIx @(IxFin 2) (\i -> logSumExpIx @(IxFin 3) (\j -> sc * (xMat ! IxPair i j)))
+              dotSum = sumIx @(IxProd (IxFin 2) (IxFin 3)) (\ij -> (wMask ! ij) * sc * (xMat ! ij))
+           in lseSum - dotSum
+      xM = VS.fromList [0.2, -0.5, 0.8, 1.1, -0.3, 0.4 :: Double]
+      wM = VS.fromList [1.0, 0.0, 0.0, 0.0, 1.0, 0.0 :: Double]
+      alV = VS.fromList [0.25, 0.5, 1.0 :: Double]
+  openOut <- runTensorIO cfg emptyDimEnv openContractFn xM wM alV
+  openRef <- runTensorIO cfg emptyDimEnv openRefFn xM wM alV
+  assertVecApprox "open-operand contractWith/contractScalar inside forIx" 1e-12 openRef openOut
 
 --------------------------------------------------------------------------------
 -- 6. Janus.Tensor.Bench Top-K Empirical Selection & Persistence

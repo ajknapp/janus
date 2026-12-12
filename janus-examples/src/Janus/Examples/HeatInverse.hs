@@ -76,10 +76,12 @@ import Janus.Tensor
     cholesky,
     choleskySolveMat,
     concatTab,
+    contract,
     dot,
     emptyDimEnv,
     eyeTab,
     forIx,
+    ind,
     iterateStepsWithCtx,
     ixOrd,
     lit,
@@ -90,9 +92,11 @@ import Janus.Tensor
     select,
     solveTriangularVec,
     sumIx,
+    sumOver,
     tabFromList,
     transposeTab,
     (!),
+    (.*),
     (.<),
     (.==),
     (:&:) (..),
@@ -209,16 +213,17 @@ heatInvFDBatch reg eps g16 yObs uProbe =
            in (uProbe ! i) + select (ixOrd i .== target) delta 0.0
       -- Batched [12, 24] forward diffusion uT = uBatch * G16^T via BLIS GEMM
       uTBatch = matmul uBatch (transposeTab g16)
+      resBatch = forIx @(IxProd (IxFin 12) NodeIx) (\(IxPair p i) -> (uTBatch ! IxPair p i) - (yObs ! i))
+      dataLossBatch = fmap (0.5 *) (contract $ \p -> sumOver $ \i -> ind resBatch p i .* ind resBatch p i)
+      diffBatch =
+        forIx @(IxProd (IxFin 12) (IxFin 23)) $ \(IxPair p (IxOrd k)) ->
+          (uBatch ! IxPair p (IxOrd (k + 1))) - (uBatch ! IxPair p (IxOrd k))
+      gradSqBatch = contract $ \p -> sumOver $ \k -> ind diffBatch p k .* ind diffBatch p k
       losses =
         forIx @(IxFin 12) $ \p ->
-          let dataLoss = 0.5 * sumIx @NodeIx (\i -> let d = (uTBatch ! IxPair p i) - (yObs ! i) in d * d)
-              gradSq =
-                sumIx @(IxFin 23) $ \(IxOrd k) ->
-                  let d = (uBatch ! IxPair p (IxOrd (k + 1))) - (uBatch ! IxPair p (IxOrd k))
-                   in d * d
-              u0 = uBatch ! IxPair p (IxConst 0)
+          let u0 = uBatch ! IxPair p (IxConst 0)
               uLast = uBatch ! IxPair p (IxConst 23)
-           in dataLoss + 0.5 * reg * (gradSq + u0 * u0 + uLast * uLast)
+           in (dataLossBatch ! p) + 0.5 * reg * ((gradSqBatch ! p) + u0 * u0 + uLast * uLast)
    in forIx @(IxFin 6) $ \(IxOrd k) ->
         ((losses ! IxOrd k) - (losses ! IxOrd (k + 6))) / (2.0 * eps)
 

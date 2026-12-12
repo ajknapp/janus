@@ -78,8 +78,10 @@ import Janus.Tensor
     Tab,
     VectorTab,
     concatTab,
+    contract,
     emptyDimEnv,
     forIx,
+    ind,
     ixOrd,
     koggeStoneAffineScan,
     koggeStoneScan,
@@ -92,8 +94,10 @@ import Janus.Tensor
     minT,
     select,
     sumIx,
+    sumOver,
     window1DTab,
     (!),
+    (.*),
     (.&&),
     (.==),
     (.>),
@@ -289,14 +293,15 @@ portfolioAnalyticsKernel ewmaLam retMat weights =
       term = scanned ! IxConst 255
       finalSoftMaxLoss = (fsLseMax term + log (fsLseSum term)) / 20.0
       maxDD = fsMaxDD term
-      -- 16-day sliding-window Sharpe ratio via window1DTab
+      -- 16-day sliding-window Sharpe ratio via window1DTab + contractions
       wins :: MatrixTab NWin WinLen (Expr Double)
       wins = window1DTab 1 1 0 portRet
+      winMu = fmap (/ 16.0) (contract $ \w -> sumOver $ \k -> ind wins w k)
+      winCentered = forIx @(IxProd WinIx (IxFin WinLen)) (\(IxPair w k) -> (wins ! IxPair w k) - (winMu ! w))
+      winVar = fmap (/ 16.0) (contract $ \w -> sumOver $ \k -> ind winCentered w k .* ind winCentered w k)
       rollSharpe =
         forIx @WinIx $ \w ->
-          let mu = sumIx @(IxFin WinLen) (\k -> wins ! IxPair w k) / 16.0
-              var = sumIx @(IxFin WinLen) (\k -> let d = (wins ! IxPair w k) - mu in d * d) / 16.0
-           in (mu / sqrt (var + 1.0e-10)) * lit (sqrt 252.0)
+          ((winMu ! w) / sqrt ((winVar ! w) + 1.0e-10)) * lit (sqrt 252.0)
       series5 =
         forIx @(IxProd (IxFin 5) DayIx) $ \(IxPair (IxOrd r) t) ->
           let st = scanned ! t
@@ -374,8 +379,10 @@ portfolioUtilityFDBatch ewmaLam riskAv eps retMat weights =
          in (aNext, bNext)
       offsets = takeWhile (< nDaysInt) (iterate (* 2) (1 :: Int))
       (_, ewma2D) = foldl step2D (letTab a2D, letTab b2D) offsets
-      utils = forIx @(IxFin 8) $ \col ->
-        sumIx @DayIx (\t -> log1pT (retPert ! IxPair t col) - 0.5 * riskAv * (ewma2D ! IxPair col t))
+      utilTerms =
+        forIx @(IxProd (IxFin 8) DayIx) $ \(IxPair col t) ->
+          log1pT (retPert ! IxPair t col) - 0.5 * riskAv * (ewma2D ! IxPair col t)
+      utils = contract $ \col -> sumOver $ \t -> ind utilTerms col t
    in forIx @(IxFin NAssets) $ \(IxOrd k) ->
         ((utils ! IxOrd (2 * k)) - (utils ! IxOrd (2 * k + 1))) / (2.0 * eps)
   where

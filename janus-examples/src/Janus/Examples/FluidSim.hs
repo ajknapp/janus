@@ -282,12 +282,11 @@ fvStep ux uy dtStep src = forIx @Grid2D $ \p@(IxPair (IxOrd r) (IxOrd c)) ->
 -- on C and CUDA).
 advectDyeCFL :: Expr Double -> Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double)
 advectDyeCFL dt ux uy dyeInit =
-  let maxOutTab =
-        letTab $
-          forIx @IxUnit $ \_ ->
-            maxIx @Grid2D $ \(IxPair (IxOrd r) (IxOrd c)) ->
-              let pos z = maxE 0.0 z
-               in pos (macUxRight ux r c) + pos (-macUxLeft ux r c) + pos (macUyDown uy r c) + pos (-macUyUp uy r c)
+  let outflow =
+        forIx @Grid2D $ \(IxPair (IxOrd r) (IxOrd c)) ->
+          let pos z = maxE 0.0 z
+           in pos (macUxRight ux r c) + pos (-macUxLeft ux r c) + pos (macUyDown uy r c) + pos (-macUyUp uy r c)
+      maxOutTab = letTab $ contractWith @TropicalMaxSR $ sumOver $ \r c -> ind outflow r c
       maxOut = maxOutTab ! IxUnit
       initSt = ((dt, 0 :: Expr Int64, 0 :: Expr Int64, dt), (dyeInit, forIx @Grid2D (const 0.0)))
       cond ((tRem, subIter, phase, _), _) =
@@ -411,7 +410,8 @@ runFluidSim opts cfg = do
       dEnv
       ( \(ctx :: Tab (IxFin 3) (Expr Double)) ->
           let initSt = initStateTensor (ctx ! IxConst 2)
-              initMass = forIx @IxUnit (\_ -> sumIx @Grid2D (\p -> initSt ! IxPair (IxConst 2) p))
+              dye0 = forIx @Grid2D (\p -> initSt ! IxPair (IxConst 2) p)
+              initMass = contract $ sumOver $ \r c -> ind dye0 r c
               (finSt, ds) =
                 iterateStepsWithCtx @(IxDyn "Steps")
                   (\t c st -> fluidStepTensor (c ! IxConst 0) (c ! IxConst 1) (c ! IxConst 2) t st)

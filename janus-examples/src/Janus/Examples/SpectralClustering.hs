@@ -69,18 +69,21 @@ import Janus.Tensor
     argmaxIx,
     argminIx,
     concatTab,
+    contract,
     eigh,
     emptyDimEnv,
     eyeTab,
     foldMapIx,
     forIx,
     fromStorageExpr,
+    ind,
     ixOrd,
     letTab,
     lit,
     matmul,
     select,
     sumIx,
+    sumOver,
     tabFromList,
     toStorageExpr,
     transposeTab,
@@ -170,7 +173,7 @@ buildNormalizedLaplacian sigma pts =
               dy = (pts ! IxPair i (IxConst 1)) - (pts ! IxPair j (IxConst 1))
               aff = exp (-(dx * dx + dy * dy) * inv2Sig2)
            in select (ixOrd i .== ixOrd j) 0.0 aff
-      deg = forIx @PtIx (\i -> maxE 1.0e-12 (sumIx @PtIx (\j -> wMat ! IxPair i j)))
+      deg = fmap (maxE 1.0e-12) (contract $ \i -> sumOver $ \j -> ind wMat i j)
       invSqrtD = fmap (\d -> 1.0 / sqrt d) deg
    in forIx @(IxProd PtIx PtIx) $ \(IxPair i j) ->
         let normW = (invSqrtD ! i) * (wMat ! IxPair i j) * (invSqrtD ! j)

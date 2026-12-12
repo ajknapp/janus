@@ -55,7 +55,8 @@ import Janus.Examples.Common.Plot
     writeLineSVGWith,
   )
 import Janus.Tensor
-  ( Expr,
+  ( Axis,
+    Expr,
     IxDyn,
     IxExpr (IxConst, IxOrd, IxPair),
     IxFin,
@@ -66,17 +67,24 @@ import Janus.Tensor
     bindDim,
     castT,
     concatTab,
+    contract,
     emptyDimEnv,
     forIx,
+    ind,
+    ind2,
     iterateStepsWithCtx,
     ixOrd,
     letTab,
     lit,
     norm,
+    pairAxis,
+    quadrance,
     select,
-    sumIx,
+    sliceTab,
+    sumOver,
     tabFromList,
     (!),
+    (.*),
     (:&:) (..),
     (.==),
     (.>=),
@@ -183,10 +191,11 @@ ssmForward uSeq params =
         forIx @ChanSeqIx $ \(IxPair (IxOrd c) t) ->
           (params ! IxOrd (8 + c)) * (uSeq ! t)
       h2D = batchedAffineScan a2D b2D
+      cVec = sliceTab @ChanIx 12 params
+      cProj = contract $ \t -> sumOver $ \c -> ind cVec c .* ind h2D c t
       dSkip = params ! IxConst 16
    in forIx @SeqIx $ \t ->
-        sumIx @ChanIx (\(IxOrd c) -> (params ! IxOrd (12 + c)) * (h2D ! IxPair (IxOrd c) t))
-          + dSkip * (uSeq ! t)
+        (cProj ! t) + dSkip * (uSeq ! t)
 
 -- | Parallel batched central finite-difference gradient kernel evaluating all
 -- @17 x 2 = 34@ perturbed parameter vectors simultaneously across
@@ -227,25 +236,32 @@ ssmFiniteDiffBatch eps uSeq ySeq p0 =
          in (aNext, bNext)
       offsets = takeWhile (< 128) (iterate (* 2) (1 :: Int))
       (_, h3D) = foldl step3D (letTab a3D, letTab b3D) offsets
+      cPert :: Tab (IxProd PertIx ChanIx) (Expr Double)
+      cPert =
+        forIx $ \(IxPair (IxPair kIx signIx) (IxOrd cOrd)) ->
+          pAt kIx signIx (12 + cOrd)
+      cProj3D :: Tab (IxProd PertIx SeqIx) (Expr Double)
+      cProj3D =
+        contract $ \(p :: Axis PertIx) (t :: Axis SeqIx) ->
+          sumOver $ \(c :: Axis ChanIx) ->
+            ind2 cPert p c .* ind2 h3D p (pairAxis c t)
+      diffMat :: Tab (IxProd PertIx SeqIx) (Expr Double)
+      diffMat =
+        forIx $ \(IxPair pIx@(IxPair kIx signIx) t) ->
+          (cProj3D ! IxPair pIx t) + pAt kIx signIx 16 * (uSeq ! t) - (ySeq ! t)
+      losses :: Tab PertIx (Expr Double)
       losses =
-        forIx @PertIx $ \pIx@(IxPair kIx signIx) ->
-          let dSkip = pAt kIx signIx 16
-           in sumIx @SeqIx
-                ( \t ->
-                    let yHat =
-                          sumIx @ChanIx (\c@(IxOrd cOrd) -> pAt kIx signIx (12 + cOrd) * (h3D ! IxPair pIx (IxPair c t)))
-                            + dSkip * (uSeq ! t)
-                        diff = yHat - (ySeq ! t)
-                     in diff * diff
-                )
-                / 128.0
+        fmap (/ 128.0) $
+          contract $ \(p :: Axis PertIx) ->
+            sumOver $ \(t :: Axis SeqIx) ->
+              ind2 diffMat p t .* ind2 diffMat p t
    in forIx @ParamIx $ \kIx ->
         ((losses ! IxPair kIx (IxConst 0)) - (losses ! IxPair kIx (IxConst 1))) / (2.0 * eps)
 
 ssmLoss :: VectorTab SeqLen (Expr Double) -> VectorTab SeqLen (Expr Double) -> VectorTab NParams (Expr Double) -> Expr Double
 ssmLoss uSeq ySeq params =
   let yHat = ssmForward uSeq params
-   in sumIx @SeqIx (\t -> let d = (yHat ! t) - (ySeq ! t) in d * d) / 128.0
+   in quadrance (liftA2 (-) yHat ySeq) / 128.0
 
 ssmAdamStep ::
   Expr Double ->

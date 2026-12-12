@@ -240,7 +240,7 @@ initWavepacketTensor domainLen =
       invNormTab =
         letTab
           ( forIx @IxUnit
-              (\_ -> 1.0 / sqrt (sumIx @Grid2D (\p -> (rawRe ! p) * (rawRe ! p) + (rawIm ! p) * (rawIm ! p))))
+              (\_ -> 1.0 / sqrt (quadrance rawRe + quadrance rawIm))
           )
       invNorm = invNormTab ! IxUnit
    in packComplex (fmap (* invNorm) rawRe, fmap (* invNorm) rawIm)
@@ -275,7 +275,7 @@ strangStepTensor logN domainLen dt barrierH _t psiTab =
       psi1 = cmul potHalf (unpackComplex psiTab)
       psi2 = ifft2dJanus logN (cmul kinFull (fft2dJanus logN psi1))
       psiNext@(reN, imN) = cmul potHalf psi2
-      normNext = sumIx @Grid2D (\p -> (reN ! p) * (reN ! p) + (imN ! p) * (imN ! p))
+      normNext = quadrance reN + quadrance imN
       normTab = letTab (forIx @IxUnit (\_ -> normNext))
       packed = packComplex psiNext
    in concatTab packed normTab
@@ -370,7 +370,7 @@ strangStepWithCtx logN _ ctx psiTab =
       psiKStepped = letTab (forIx @Grid2D (\p -> (kinFull ! p) * (psiK ! p)))
       psi2 = ifft2 psiKStepped
       psiNext = letTab (forIx @Grid2D (\p -> (potHalf ! p) * (psi2 ! p)))
-      normNext = sumIx @Grid2D (\p -> magSqT (psiNext ! p))
+      normNext = realPartT (quadrance psiNext)
       normTab = letTab (forIx @IxUnit (\_ -> normNext))
       packed =
         forIx @ComplexGrid2D $ \(IxPair (IxOrd ch) p) ->

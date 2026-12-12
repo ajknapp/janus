@@ -71,8 +71,10 @@ import Janus.Tensor
     castT,
     cholesky,
     concatTab,
+    contract,
     emptyDimEnv,
     forIx,
+    ind,
     iterateStepsWithCtx,
     ixOrd,
     lit,
@@ -81,10 +83,11 @@ import Janus.Tensor
     select,
     solveTriangularLeft,
     solveTriangularVec,
-    sumIx,
+    sumOver,
     tabFromList,
     vecmat,
     (!),
+    (.*),
     (.<),
     (.==),
     (.>),
@@ -270,10 +273,8 @@ gpPredictKernel xTrain yTrain xTest theta =
       predMean = vecmat alpha kCross
       -- Predictive variance: sf2 - ||L^{-1} K_*||^2
       vMat = solveTriangularLeft LowerTri NoTrans NonUnitDiag lMat kCross
-      predVar =
-        forIx @TestIx $ \j ->
-          let explained = sumIx @TrainIx (\i -> let v = vMat ! IxPair i j in v * v)
-           in maxE 1.0e-12 (sf2 - explained)
+      explained = contract $ \j -> sumOver $ \i -> ind vMat i j .* ind vMat i j
+      predVar = forIx @TestIx $ \j -> maxE 1.0e-12 (sf2 - (explained ! j))
    in forIx @(IxProd (IxFin 2) TestIx) $ \(IxPair (IxOrd row) j) ->
         select (row .== 0) (predMean ! j) (predVar ! j)
 

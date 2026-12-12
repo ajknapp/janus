@@ -85,6 +85,7 @@ import Janus.Tensor
     select,
     sumIx,
     tabFromList,
+    vdot,
     (!),
     (:&:) (..),
     (.==),
@@ -251,7 +252,7 @@ spinChainAnalyze hXY hZ hDMIm hF params =
       psi0 = forIx @HilbIx (\r -> q ! IxPair r (IxConst 0))
       expectOp opC =
         let opPsi = matvec opC psi0
-         in realPartT (sumIx @HilbIx (\r -> conjT (psi0 ! r) * (opPsi ! r)))
+         in realPartT (vdot psi0 opPsi)
       hfXY = expectOp (fmap (`mkComplexT` 0.0) hXY)
       hfZ = expectOp (fmap (`mkComplexT` 0.0) hZ)
       hfDM = expectOp (fmap (mkComplexT 0.0) hDMIm)
