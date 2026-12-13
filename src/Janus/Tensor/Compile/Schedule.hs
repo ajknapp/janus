@@ -18,26 +18,15 @@ module Janus.Tensor.Compile.Schedule
     ScratchPolicy (..),
     defaultScratchPolicy,
 
-    -- * Scheduled Stages & Buffer Slots
-    SomeStage (..),
-    stageOutputs,
-    stageReadDigests,
-    stageDirectDeps,
-    stageExtraScratch,
-    stageKeyDigest,
+    -- * Shared Scratch, Alias & Interval Packing Utilities
     resolvePlanAlias,
     exprReadsDigestOnlyAtVar,
     kernelOutEntries,
     stMultiOutEntries,
     BufferSlot (..),
-    ScheduledPlan (..),
-    scheduleNode,
-    scheduleMultiNodes,
-    repackPlanWavefront,
-    splitScheduledPlanInvariant,
+    slotsPeakBytes,
     collectNodeInputNames,
     iterateExtraBytes,
-    planScratchBytes,
     align64,
     packIntervals,
     ContractScratchPlan (..),
@@ -55,13 +44,11 @@ module Janus.Tensor.Compile.Schedule
     stStmtsExtraBytesWithSkip,
     assocScanScratchBytes,
     assocScanCPUScratchBytes,
-    adjustPlanForCPUScanScratch,
     stageExtraBytes,
   )
 where
 
-import Control.Monad.State.Strict (State, execState, gets, modify', runState)
-import qualified Data.ByteString as BS
+import Control.Monad.State.Strict (State, execState, gets, modify')
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
 import Data.List (sortOn)
@@ -78,8 +65,8 @@ import Janus.Tensor.Contract.Hypergraph
     Hypergraph (..),
     fromContractSpec,
   )
-import Janus.Tensor.Contract.Plan (PlanConfig, defaultPlanConfig, planContraction)
-import Janus.Tensor.Custom (HShapes (..), KernelPrimSpec (..), PrimPurity (..))
+import Janus.Tensor.Contract.Plan (PlanConfig, defaultPlanConfig)
+import Janus.Tensor.Custom (HShapes (..), KernelPrimSpec (..))
 import Janus.Tensor.IR
   ( AccumProgram (..),
     AccumStmt (..),
@@ -97,21 +84,16 @@ import Janus.Tensor.IR
     STOutSpecs (..),
     STProgram (..),
     STStmt (..),
-    SomeRawNode (..),
     hNodeArgsLen,
     iterCtxInputName,
     iterStateInputName,
     iterStepInputName,
-    kernelAllOutDigests,
     kernelOutDigest,
     monoidSpecAccBytes,
     rawNodeDigest,
-    rawNodeShape,
-    stMultiAllOutDigests,
     stMultiOutDigest,
-    stOutSpecsShapes,
   )
-import Janus.Tensor.Index (DimEnv, IxKind (..), IxMorph (..), SIx (..), eqSIx, isOrdinalIdentityIso, sixEvalSize, sixStaticSize)
+import Janus.Tensor.Index (DimEnv, IxKind (..), SIx (..), eqSIx, sixEvalSize, sixStaticSize)
 
 --------------------------------------------------------------------------------
 -- 1. Scratchpad Allocation Policy
@@ -137,49 +119,6 @@ defaultScratchPolicy = ScratchAuto (64 * 1024)
 -- 2. Scheduled Stages & Interval-Colored Buffer Slots
 --------------------------------------------------------------------------------
 
-data SomeStage where
-  SomeStage ::
-    (TensorScalar a) =>
-    { stDigest :: !Digest,
-      stNode :: !(RawNode i a),
-      stNumElems :: !Int,
-      stElemBytes :: !Int,
-      stContractTree :: !(Maybe ContractionTree),
-      stExtraScratchBytes :: !Int
-    } ->
-    SomeStage
-  SomeKernelStage ::
-    { sksCallDigest :: !Digest,
-      sksCall :: !(KernelCall inSpecs outSpecs),
-      sksOutputs :: ![(Digest, Int, Int)],
-      sksExtraScratchBytes :: !Int
-    } ->
-    SomeStage
-  SomeSTMultiStage ::
-    { sstsCallDigest :: !Digest,
-      sstsCall :: !(STMultiCall outs),
-      sstsOutputs :: ![(Digest, Int, Int)],
-      sstsExtraScratchBytes :: !Int
-    } ->
-    SomeStage
-
-stageKeyDigest :: SomeStage -> Digest
-stageKeyDigest (SomeStage {stDigest = d}) = d
-stageKeyDigest (SomeKernelStage {sksCallDigest = d}) = d
-stageKeyDigest (SomeSTMultiStage {sstsCallDigest = d}) = d
-
-stageOutputs :: SomeStage -> [(Digest, Int, Int)]
-stageOutputs (SomeStage {stDigest = d, stNumElems = n, stElemBytes = eb}) = [(d, n, eb)]
-stageOutputs (SomeKernelStage {sksOutputs = outs}) = outs
-stageOutputs (SomeSTMultiStage {sstsOutputs = outs}) = outs
-
-stageExtraScratch :: SomeStage -> Int
-stageExtraScratch (SomeStage {stExtraScratchBytes = b}) = b
-stageExtraScratch (SomeKernelStage {sksExtraScratchBytes = b}) = b
-stageExtraScratch (SomeSTMultiStage {sstsExtraScratchBytes = b}) = b
-
--- | Compute @(outDigest, numElems, elemBytes)@ for every output of a
--- multi-output 'STMultiCall'.
 stMultiOutEntries :: DimEnv -> STMultiCall outs -> [(Digest, Int, Int)]
 stMultiOutEntries env call = go 0 (smcOuts call)
   where
@@ -213,14 +152,8 @@ data BufferSlot = BufferSlot
   }
   deriving (Eq, Show)
 
-data ScheduledPlan = ScheduledPlan
-  { spRootDigest :: !Digest,
-    spStages :: ![SomeStage],
-    spSlots :: !(Map.Map Digest BufferSlot),
-    spAliases :: !(Map.Map Digest Digest),
-    spScratchBytes :: !Int,
-    spIsStatic :: !Bool
-  }
+slotsPeakBytes :: [BufferSlot] -> Int
+slotsPeakBytes = foldl (\acc s -> max acc (bsOffsetBytes s + bsSizeBytes s)) 0
 
 resolvePlanAlias :: Map.Map Digest Digest -> Digest -> Digest
 resolvePlanAlias aliases d =
@@ -709,23 +642,8 @@ assocScanCPUScratchBytes preHasManifest accElemBytes nElems
   | not preHasManifest = align64 (33 * accElemBytes)
   | otherwise = align64 (nElems * accElemBytes) + align64 (65 * accElemBytes)
 
--- | Recompute 'NAssocScan' extra scratchpad bytes in a Classic 'ScheduledPlan'
--- using the exact CPU 2-pass bound instead of CUDA's 4-way pyramid bound.
-adjustPlanForCPUScanScratch :: ScheduledPlan -> ScheduledPlan
-adjustPlanForCPUScanScratch plan =
-  let adjustStg = \case
-        s@(SomeStage {stNode = NAssocScan _ ms _ _, stNumElems = nE}) ->
-          s {stExtraScratchBytes = assocScanCPUScratchBytes False (monoidSpecAccBytes ms) nE}
-        other -> other
-      stages' = map adjustStg (spStages plan)
-      interPeak =
-        foldl (\acc sl -> max acc (bsOffsetBytes sl + bsSizeBytes sl)) 0 (Map.elems (spSlots plan))
-      maxExtra = foldl max 0 (map stageExtraScratch stages')
-      scratch' = align64 interPeak + maxExtra
-   in plan {spStages = stages', spScratchBytes = scratch'}
-
--- | Exact extra scratchpad bytes needed inside an 'NIterate' stage:
--- 2 ping-pong @(st + diag)@ buffers + 64-byte aligned @tBox@ + sub-plan scratch.
+-- | Base extra scratchpad bytes needed for an 'NIterate' stage's ping-pong
+-- buffers and @tBox@ (exact sub-plan scratch is computed by 'planClusterIterate').
 iterateExtraBytes ::
   (TensorScalar a) =>
   PlanConfig ->
@@ -735,16 +653,11 @@ iterateExtraBytes ::
   Int ->
   RawNode (IxSum st diag) a ->
   Int
-iterateExtraBytes pCfg env st diag elemB stepBody =
+iterateExtraBytes _ env st diag elemB _ =
   let stSize = sixEvalSize env st
       diagSize = sixEvalSize env diag
       bufBytes = align64 (max 1 (stSize + diagSize) * elemB)
-      stepPlan0 = scheduleNode pCfg env stepBody
-      varIns = Set.fromList [iterStepInputName, iterStateInputName]
-      stepScratch = case splitScheduledPlanInvariant varIns stepPlan0 of
-        Just (_, _, totSc) -> totSc
-        Nothing -> spScratchBytes stepPlan0
-   in 2 * bufBytes + 64 + stepScratch
+   in 2 * bufBytes + 64
 
 -- | Compute extra internal scratchpad bytes needed inside a stage (e.g. local
 -- 'MTab' buffers inside 'NRunST', or intermediate contraction tensors inside
@@ -771,331 +684,6 @@ stageExtraBytes env node mTree = case node of
 -- 3. Post-Order DAG Traversal & Linear-Scan Interval Coloring
 --------------------------------------------------------------------------------
 
-data CollectState = CollectState
-  { csVisited :: !(Set.Set Digest),
-    csRevStages :: ![SomeStage],
-    csDeps :: !(Map.Map Digest [Digest]),
-    csAliases :: !(Map.Map Digest Digest),
-    csAllStatic :: !Bool
-  }
-
--- | Topologically schedule a 'RawNode' DAG, plan optimal 'ContractionTree's
--- for every 'NContract' node, and pack all intermediate buffers into a single
--- flat 64-byte-aligned scratchpad via linear-scan liveness interval coloring.
-scheduleNode ::
-  forall i a.
-  (TensorScalar a) =>
-  PlanConfig ->
-  DimEnv ->
-  RawNode i a ->
-  ScheduledPlan
-scheduleNode planCfg env root =
-  fst (scheduleMultiNodes planCfg env [SomeRawNode root])
-
--- | Topologically schedule a multi-output 'RawNode' DAG into one shared
--- 'ScheduledPlan' (leaving all output roots out of intermediate scratchpad
--- slots so every root writes directly into its caller-supplied output buffer).
-scheduleMultiNodes ::
-  PlanConfig ->
-  DimEnv ->
-  [SomeRawNode] ->
-  (ScheduledPlan, [Digest])
-scheduleMultiNodes _ _ [] =
-  ( ScheduledPlan
-      { spRootDigest = Digest BS.empty,
-        spStages = [],
-        spSlots = Map.empty,
-        spAliases = Map.empty,
-        spScratchBytes = 0,
-        spIsStatic = True
-      },
-    []
-  )
-scheduleMultiNodes planCfg env roots =
-  let (rootDigs, finalSt) =
-        runState
-          (mapM (\(SomeRawNode r) -> visitNode r) roots)
-          CollectState
-            { csVisited = Set.empty,
-              csRevStages = [],
-              csDeps = Map.empty,
-              csAliases = Map.empty,
-              csAllStatic = True
-            }
-      stages = reverse (csRevStages finalSt)
-      rootD = case rootDigs of
-        (d : _) -> d
-        [] -> Digest BS.empty
-      rootSet = Set.fromList rootDigs
-      -- Compute liveness intervals (defIdx, lastUseIdx) for intermediate nodes
-      -- (inputs are caller-owned; roots write directly into caller output buffers)
-      lastUseMap =
-        foldl
-          ( \acc (idx, stg) ->
-              let d = stageKeyDigest stg
-                  deps = Map.findWithDefault [] d (csDeps finalSt)
-               in foldl (\m dep -> Map.insertWith max dep idx m) acc deps
-          )
-          Map.empty
-          (zip [0 :: Int ..] stages)
-      -- Collect intermediate buffer requests: (defIdx, lastUseIdx, digest, sizeBytes, nElems, elemB)
-      intermediates =
-        [ ( idx,
-            Map.findWithDefault idx d lastUseMap,
-            d,
-            align64 (nEl * eB),
-            nEl,
-            eB
-          )
-          | (idx, stg) <- zip [0 :: Int ..] stages,
-            not (isInputStage stg),
-            (d, nEl, eB) <- stageOutputs stg,
-            not (Set.member d rootSet)
-        ]
-      -- Linear-scan interval coloring for intermediate buffers
-      (slotMap, interPeak) = packIntervals intermediates
-      -- Plus maximum extra per-stage scratch (non-overlapping across sequential stages!)
-      maxExtra = foldl max 0 (map stageExtraScratch stages)
-      totalScratch = align64 (interPeak + maxExtra)
-   in ( ScheduledPlan
-          { spRootDigest = rootD,
-            spStages = stages,
-            spSlots = slotMap,
-            spAliases = csAliases finalSt,
-            spScratchBytes = totalScratch,
-            spIsStatic = csAllStatic finalSt
-          },
-        rootDigs
-      )
-  where
-    initRootSet = Set.fromList [rawNodeDigest r | SomeRawNode r <- roots]
-
-    isInputStage (SomeStage _ (NInput {}) _ _ _ _) = True
-    isInputStage _ = False
-
-    allOutShapesStatic :: HShapes os -> Bool
-    allOutShapesStatic HSNil = True
-    allOutShapesStatic (HSCons sh rest) = isJust (sixStaticSize sh) && allOutShapesStatic rest
-
-    visitNode :: forall j b. (TensorScalar b) => RawNode j b -> State CollectState Digest
-    visitNode node = case node of
-      NReindex d (MorphIso iso) inner
-        | isOrdinalIdentityIso iso && not (Set.member d initRootSet) -> do
-            seen <- gets (Set.member d . csVisited)
-            if seen
-              then gets (\st -> resolvePlanAlias (csAliases st) d)
-              else do
-                modify' (\st -> st {csVisited = Set.insert d (csVisited st)})
-                let isSt = isJust (sixStaticSize (rawNodeShape node))
-                modify' (\st -> st {csAllStatic = csAllStatic st && isSt})
-                targetD <- visitNode inner
-                modify' (\st -> st {csAliases = Map.insert d targetD (csAliases st)})
-                pure targetD
-      NAnnotate d _ inner
-        | not (Set.member d initRootSet) -> do
-            seen <- gets (Set.member d . csVisited)
-            if seen
-              then gets (\st -> resolvePlanAlias (csAliases st) d)
-              else do
-                modify' (\st -> st {csVisited = Set.insert d (csVisited st)})
-                let isSt = isJust (sixStaticSize (rawNodeShape node))
-                modify' (\st -> st {csAllStatic = csAllStatic st && isSt})
-                targetD <- visitNode inner
-                modify' (\st -> st {csAliases = Map.insert d targetD (csAliases st)})
-                pure targetD
-      NKernelPrim outDig call _ -> do
-        let callD = kcDigest call
-        seen <- gets (Set.member callD . csVisited)
-        if seen
-          then pure outDig
-          else do
-            let outDigs = kernelAllOutDigests call
-            modify' (\st -> st {csVisited = foldl (flip Set.insert) (Set.insert callD (csVisited st)) outDigs})
-            let isSt = allOutShapesStatic (kpOutShapes (kcSpec call))
-            modify' (\st -> st {csAllStatic = csAllStatic st && isSt})
-            deps <- visitHNodes (kcArgs call)
-            let outs = kernelOutEntries env call
-                extraB = align64 (kpExtraScratchBytes (kcSpec call) env)
-                stg = SomeKernelStage callD call outs extraB
-            modify' $ \st ->
-              st
-                { csRevStages = stg : csRevStages st,
-                  csDeps = Map.insert callD deps (csDeps st)
-                }
-            pure outDig
-      NRunSTOut outDig call _ -> do
-        let callD = smcDigest call
-        seen <- gets (Set.member callD . csVisited)
-        if seen
-          then pure outDig
-          else do
-            let outDigs = stMultiAllOutDigests call
-            modify' (\st -> st {csVisited = foldl (flip Set.insert) (Set.insert callD (csVisited st)) outDigs})
-            let isSt = allOutShapesStatic (stOutSpecsShapes (smcOuts call))
-            modify' (\st -> st {csAllStatic = csAllStatic st && isSt})
-            deps <- concat <$> mapM visitSTStmt (smcStmts call)
-            let outs = stMultiOutEntries env call
-                stPlan = analyzeSTMTabPlan (smcStmts call) (stMultiDirectOutMap callD (smcOuts call))
-                skipAlloc = IS.union (stmpReadOnlyIds stPlan) (IM.keysSet (stmpDirectOutIds stPlan))
-                extraB = stStmtsExtraBytesWithSkip env skipAlloc (smcStmts call)
-                stg = SomeSTMultiStage callD call outs extraB
-            modify' $ \st ->
-              st
-                { csRevStages = stg : csRevStages st,
-                  csDeps = Map.insert callD deps (csDeps st)
-                }
-            pure outDig
-      _ -> do
-        let d = rawNodeDigest node
-        seen <- gets (Set.member d . csVisited)
-        if seen
-          then pure d
-          else do
-            modify' (\st -> st {csVisited = Set.insert d (csVisited st)})
-            let sh = rawNodeShape node
-                isSt = isJust (sixStaticSize sh)
-            modify' (\st -> st {csAllStatic = csAllStatic st && isSt})
-            deps <- case node of
-              NInput {} -> pure []
-              NFor _ _ _ body -> visitExpr body
-              NReindex _ _ inner -> (: []) <$> visitNode inner
-              NScatter _ _ _ _ _ dstIx valE -> do
-                d1 <- visitIx dstIx
-                d2 <- visitExpr valE
-                pure (d1 <> d2)
-              NRunAccum _ _ _ (AccumProgram stms) -> concat <$> mapM visitAccStmt stms
-              NRunST _ _ (STProgram stms _) -> concat <$> mapM visitSTStmt stms
-              NScan _ _ initE xs _ _ stepE -> do
-                d1 <- visitExpr initE
-                d2 <- visitNode xs
-                d3 <- visitExpr stepE
-                pure (d1 <> (d2 : d3))
-              NAssocScan _ _ _ xs -> (: []) <$> visitNode xs
-              NContract _ _ spec ->
-                mapM (\(ContractOperand opN _) -> visitNode opN) (csOperands spec)
-              NIterate _ _ ctxs _ _ initN _ -> do
-                dCtx <- visitHNodes ctxs
-                dInit <- visitNode initN
-                pure (dCtx <> [dInit])
-              NAnnotate _ _ inner -> (: []) <$> visitNode inner
-            let mTree = case node of
-                  NContract _ _ spec ->
-                    let hg = fromContractSpec env spec
-                     in Just (planContraction planCfg hg)
-                  _ -> Nothing
-                nElems = sixEvalSize env sh
-                elemB = sizeOf (undefined :: b)
-                extraB = case node of
-                  NRunST _ _ (STProgram stms resId) ->
-                    let stPlan = analyzeSTMTabPlan stms (IM.singleton resId d)
-                        skipAlloc = IS.union (stmpReadOnlyIds stPlan) (IM.keysSet (stmpDirectOutIds stPlan))
-                     in stStmtsExtraBytesWithSkip env skipAlloc stms
-                  NIterate _ _ _ st diag _ stepBody ->
-                    iterateExtraBytes planCfg env st diag elemB stepBody
-                  _ -> stageExtraBytes env node mTree
-                stg = SomeStage d node nElems elemB mTree extraB
-            modify' $ \st ->
-              st
-                { csRevStages = stg : csRevStages st,
-                  csDeps = Map.insert d deps (csDeps st)
-                }
-            pure d
-
-    visitHNodes :: HNodeArgs specs -> State CollectState [Digest]
-    visitHNodes HNNil = pure []
-    visitHNodes (HNCons n rest) = do
-      d <- visitNode n
-      ds <- visitHNodes rest
-      pure (d : ds)
-
-    visitHExprs :: HExprArgs ts -> State CollectState [Digest]
-    visitHExprs HANil = pure []
-    visitHExprs (HACons e rest) = do
-      d1 <- visitExpr e
-      d2 <- visitHExprs rest
-      pure (d1 <> d2)
-
-    visitIx :: IxExpr k -> State CollectState [Digest]
-    visitIx = \case
-      RIxPair a b -> (<>) <$> visitIx a <*> visitIx b
-      RIxFst p -> visitIx p
-      RIxSnd p -> visitIx p
-      RIxInL _ a -> visitIx a
-      RIxInR _ b -> visitIx b
-      RIxTag _ a -> visitIx a
-      RIxUntag a -> visitIx a
-      RIxApplyIso _ a -> visitIx a
-      RIxApplyPrism _ a -> visitIx a
-      RIxFromOrd _ e -> visitExpr e
-      _ -> pure []
-
-    visitExpr :: RawExpr b -> State CollectState [Digest]
-    visitExpr = \case
-      ELit {} -> pure []
-      EScalarVar {} -> pure []
-      EOrd _ ix -> visitIx ix
-      EShapeSize {} -> pure []
-      EUnOp _ _ x -> visitExpr x
-      EBinOp _ _ x y -> (<>) <$> visitExpr x <*> visitExpr y
-      ECmp _ _ x y -> (<>) <$> visitExpr x <*> visitExpr y
-      ESelect _ c t f -> do
-        d1 <- visitExpr c
-        d2 <- visitExpr t
-        d3 <- visitExpr f
-        pure (d1 <> d2 <> d3)
-      EIf _ c t f -> do
-        d1 <- visitExpr c
-        d2 <- visitExpr t
-        d3 <- visitExpr f
-        pure (d1 <> d2 <> d3)
-      ELet _ _ rhs body -> (<>) <$> visitExpr rhs <*> visitExpr body
-      ECast _ x -> visitExpr x
-      ERealPart _ x -> visitExpr x
-      EImagPart _ x -> visitExpr x
-      EMkComplex _ r i -> (<>) <$> visitExpr r <*> visitExpr i
-      EIndex _ n ix -> do
-        dn <- visitNode n
-        di <- visitIx ix
-        pure (dn : di)
-      EReduce _ _ _ _ body -> visitExpr body
-      EScalarPrim _ _ args -> visitHExprs args
-      EAnnotate _ _ e -> visitExpr e
-      EReadSTRef {} -> pure []
-      EReadMTab _ _ _ ix -> visitIx ix
-      ERunSTScalar _ (STProgram stms res) -> do
-        ds <- concat <$> mapM visitSTStmt stms
-        dr <- visitExpr res
-        pure (ds <> dr)
-      EGuardedAffine _ _ ix _ body -> do
-        di <- visitIx ix
-        db <- visitExpr body
-        pure (di <> db)
-
-    visitAccStmt :: AccumStmt k b -> State CollectState [Digest]
-    visitAccStmt = \case
-      AccumWrite ix e -> (<>) <$> visitIx ix <*> visitExpr e
-      AccumParFor _ _ body -> concat <$> mapM visitAccStmt body
-      AccumWhen c body -> (<>) <$> visitExpr c <*> (concat <$> mapM visitAccStmt body)
-
-    visitSlice :: STMTabSlice b -> State CollectState [Digest]
-    visitSlice s =
-      concat <$> mapM visitExpr [smsRowOff s, smsColOff s, smsRows s, smsCols s, smsRowStride s]
-
-    visitSTStmt :: STStmt -> State CollectState [Digest]
-    visitSTStmt = \case
-      STNewRef _ e -> visitExpr e
-      STWriteRef _ e -> visitExpr e
-      STNewMTab _ _ n -> (: []) <$> visitNode n
-      STWriteMTab _ _ ix e -> (<>) <$> visitIx ix <*> visitExpr e
-      STFor _ _ body -> concat <$> mapM visitSTStmt body
-      STWhile c body -> (<>) <$> visitExpr c <*> (concat <$> mapM visitSTStmt body)
-      STWhen c body -> (<>) <$> visitExpr c <*> (concat <$> mapM visitSTStmt body)
-      STParFor _ _ body -> concat <$> mapM visitSTStmt body
-      STReduce _ _ _ body _ -> visitExpr body
-      STContractUpdate _ _ sA sB sC _ -> concat <$> mapM visitSlice [sA, sB, sC]
-
--- | First-fit interval packing of @(defIdx, lastUseIdx, digest, sizeBytes, nElems, elemB)@
--- into a single contiguous byte buffer.
 packIntervals ::
   [(Int, Int, Digest, Int, Int, Int)] ->
   (Map.Map Digest BufferSlot, Int)
@@ -1121,185 +709,6 @@ packIntervals reqs =
 -- false WAR \/ WAW slot-reuse hazards between independent parallel branches
 -- inside cooperative single-kernel GPU execution. Also recursively repacks
 -- nested 'NIterate' step plans and updates 'stExtraScratch' accordingly.
-repackPlanWavefront :: PlanConfig -> DimEnv -> ScheduledPlan -> ScheduledPlan
-repackPlanWavefront planCfg dEnv plan =
-  let updateStage stg = case stg of
-        SomeStage dig node@(NIterate _ _ _ st diag _ stepBody) nEl eB mTr _ ->
-          let stSize = sixEvalSize dEnv st
-              diagSize = sixEvalSize dEnv diag
-              bufBytes = align64 (max 1 (stSize + diagSize) * eB)
-              stepPlan0 = repackPlanWavefront planCfg dEnv (scheduleNode planCfg dEnv stepBody)
-              varIns = Set.fromList [iterStepInputName, iterStateInputName]
-              stepScratch = case splitScheduledPlanInvariant varIns stepPlan0 of
-                Just (_, _, totSc) -> totSc
-                Nothing -> spScratchBytes stepPlan0
-              exB' = align64 (2 * bufBytes + 64 + stepScratch)
-           in SomeStage dig node nEl eB mTr exB'
-        other -> other
-      stages' = map updateStage (spStages plan)
-      aliases = spAliases plan
-      isInStg (SomeStage _ (NInput {}) _ _ _ _) = True
-      isInStg _ = False
-      inputStages = filter isInStg stages'
-      active = filter (not . isInStg) stages'
-      stagePtInfo stg = case stg of
-        SomeStage _ node nElems _ _ _ | nElems > 1 -> case node of
-          NFor _ _ v body ->
-            let rDigs = stageReadDigests aliases stg
-                locSet = Set.filter (\d -> exprReadsDigestOnlyAtVar aliases d v body) rDigs
-             in Just (nElems, locSet)
-          NAnnotate _ _ inner ->
-            Just (nElems, Set.singleton (resolvePlanAlias aliases (rawNodeDigest inner)))
-          NReindex _ (MorphIso iso) inner | isOrdinalIdentityIso iso ->
-            Just (nElems, Set.singleton (resolvePlanAlias aliases (rawNodeDigest inner)))
-          _ -> Nothing
-        _ -> Nothing
-      assignWaves [] _ acc = reverse acc
-      assignWaves (stg : rest) defInfo acc =
-        let rDigs = stageReadDigests aliases stg
-            mPt = stagePtInfo stg
-            w =
-              foldl
-                ( \best d -> case Map.lookup d defInfo of
-                    Nothing -> best
-                    Just (dw, mDefN) ->
-                      case (mPt, mDefN) of
-                        (Just (curN, locSet), Just defN)
-                          | curN == defN && Set.member d locSet -> max best dw
-                        _ -> max best (dw + 1)
-                )
-                0
-                (Set.toList rDigs)
-            mOutN = fmap fst mPt
-            defInfo' = foldl (\m (d, _, _) -> Map.insert d (w, mOutN) m) defInfo (stageOutputs stg)
-         in assignWaves rest defInfo' ((w, stg) : acc)
-      waved = assignWaves active Map.empty []
-      lastUseW =
-        foldl
-          (\m (w, stg) -> foldl (\m2 d -> Map.insertWith max d w m2) m (Set.toList (stageReadDigests aliases stg)))
-          Map.empty
-          waved
-      collectReqs [] _ acc = reverse acc
-      collectReqs ((w, stg) : rest) seen acc =
-        let (seen', acc') =
-              foldl
-                ( \(sn, rq) (d, _, _) ->
-                    if Set.member d sn
-                      then (sn, rq)
-                      else case Map.lookup d (spSlots plan) of
-                        Just sl ->
-                          let endW = Map.findWithDefault w d lastUseW
-                           in (Set.insert d sn, (w, endW, d, bsSizeBytes sl, bsNumElems sl, bsElemBytes sl) : rq)
-                        Nothing -> (sn, rq)
-                )
-                (seen, acc)
-                (stageOutputs stg)
-         in collectReqs rest seen' acc'
-      reqs = collectReqs waved Set.empty []
-      (slotMap, interPeak) = packIntervals reqs
-      (finalStages, finalSlots, finalInterPeak) =
-        if Map.size slotMap == Map.size (spSlots plan)
-          then (inputStages <> map snd (sortOn fst waved), slotMap, interPeak)
-          else
-            ( stages',
-              spSlots plan,
-              foldl (\acc sl -> max acc (bsOffsetBytes sl + bsSizeBytes sl)) 0 (Map.elems (spSlots plan))
-            )
-      maxExtra = foldl max 0 (map stageExtraScratch stages')
-      totalScratch = align64 (finalInterPeak + maxExtra)
-   in plan
-        { spStages = finalStages,
-          spSlots = finalSlots,
-          spScratchBytes = totalScratch
-        }
-
--- | Compute the exact peak scratchpad size in bytes required to execute a
--- statically-sized (or 'DimEnv'-bound) 'RawNode' DAG without any heap allocation.
-planScratchBytes :: (TensorScalar a) => PlanConfig -> DimEnv -> RawNode i a -> Int
-planScratchBytes cfg env = spScratchBytes . scheduleNode cfg env
-
--- | Partition a 'ScheduledPlan' into @(prePlan, loopPlan, totalScratchBytes)@
--- for outer loop-invariant code motion (e.g. 'Janus.Tensor.Pack.iterateStepPtrs').
---
--- Stages that depend solely on constants and loop-invariant inputs (never on
--- any input in @variantInputs@), are pure, and do not write the root output are
--- hoisted into @prePlan@ and run once before the loop. Any invariant buffer
--- read by @loopPlan@ is pinned at the front of the shared scratchpad
--- @[0 .. pinnedBytes)@ while all per-iteration slots start at @>= pinnedBytes@
--- so per-iteration execution can never clobber hoisted values.
-splitScheduledPlanInvariant ::
-  Set.Set Text.Text ->
-  ScheduledPlan ->
-  Maybe (ScheduledPlan, ScheduledPlan, Int)
-splitScheduledPlanInvariant variantInputs plan =
-  let rootD = spRootDigest plan
-      aliases = spAliases plan
-      stepPart (preAcc, loopAcc, accPreDigs) stg =
-        let (inNames, depDigs) = stageDirectDeps aliases stg
-            outs = Set.fromList [d | (d, _, _) <- stageOutputs stg]
-            isEff = case stg of
-              SomeKernelStage {sksCall = call} -> kpPurity (kcSpec call) == PrimEffectful
-              _ -> False
-            canHoist =
-              Set.disjoint inNames variantInputs
-                && Set.isSubsetOf depDigs accPreDigs
-                && not isEff
-                && not (Set.member rootD outs)
-         in if canHoist
-              then (stg : preAcc, loopAcc, Set.union outs accPreDigs)
-              else (preAcc, stg : loopAcc, accPreDigs)
-      (revPre, revLoop, preDigs) = foldl stepPart ([], [], Set.empty) (spStages plan)
-      preStages = reverse revPre
-      loopStages = reverse revLoop
-   in if null preStages || null loopStages
-        then Nothing
-        else
-          let loopDepDigs = Set.unions [snd (stageDirectDeps aliases s) | s <- loopStages]
-              pinnedDigs = Set.intersection preDigs loopDepDigs
-              -- Pack pinned invariant outputs contiguously at [0 .. pinnedBytes)
-              (pinnedSlots, pinnedBytes) =
-                foldl
-                  ( \(acc, off) d ->
-                      case Map.lookup d (spSlots plan) of
-                        Nothing -> (acc, off)
-                        Just sl ->
-                          let off' = align64 off
-                              sl' = sl {bsOffsetBytes = off'}
-                           in (Map.insert d sl' acc, align64 (off' + bsSizeBytes sl))
-                  )
-                  (Map.empty, 0)
-                  (Set.toAscList pinnedDigs)
-              shiftSlot sl = sl {bsOffsetBytes = bsOffsetBytes sl + pinnedBytes}
-              preOnlySlots =
-                Map.map shiftSlot $
-                  Map.filterWithKey (\d _ -> Set.member d preDigs && not (Set.member d pinnedDigs)) (spSlots plan)
-              loopOwnSlots =
-                Map.map shiftSlot $
-                  Map.filterWithKey (\d _ -> not (Set.member d preDigs)) (spSlots plan)
-              preSlots = Map.union pinnedSlots preOnlySlots
-              loopSlots = Map.union pinnedSlots loopOwnSlots
-              slotPeak mp = foldl (\acc sl -> max acc (bsOffsetBytes sl + bsSizeBytes sl)) 0 (Map.elems mp)
-              preScratch = align64 (slotPeak preSlots) + foldl max 0 (map stageExtraScratch preStages)
-              loopScratch = align64 (slotPeak loopSlots) + foldl max 0 (map stageExtraScratch loopStages)
-              totalScratch = max preScratch loopScratch
-              prePlan =
-                plan
-                  { spRootDigest = Digest BS.empty,
-                    spStages = preStages,
-                    spSlots = preSlots,
-                    spScratchBytes = totalScratch
-                  }
-              loopPlan =
-                plan
-                  { spStages = loopStages,
-                    spSlots = loopSlots,
-                    spScratchBytes = totalScratch
-                  }
-           in Just (prePlan, loopPlan, totalScratch)
-
--- | True iff EVERY reference to canonical digest @targetDig@ inside @expr@ is
--- a direct same-index read @EIndex _ srcNode (RIxVar ixVar _)@ outside any
--- 'EReduce' / 'ERunSTScalar'.
 exprReadsDigestOnlyAtVar :: Map.Map Digest Digest -> Digest -> Int -> RawExpr a -> Bool
 exprReadsDigestOnlyAtVar aliases targetDig ixVar = goE
   where
@@ -1373,125 +782,6 @@ exprReadsDigestOnlyAtVar aliases targetDig ixVar = goE
 
 -- | Collect all non-'NInput' buffer 'Digest's directly read by a 'SomeStage',
 -- resolving zero-copy aliases in @aliases@.
-stageReadDigests :: Map.Map Digest Digest -> SomeStage -> Set.Set Digest
-stageReadDigests aliases = snd . stageDirectDeps aliases
-
-stageDirectDeps :: Map.Map Digest Digest -> SomeStage -> (Set.Set Text.Text, Set.Set Digest)
-stageDirectDeps aliases = \case
-  SomeStage {stNode = node} -> nodeBodyDeps node
-  SomeKernelStage {sksCall = call} -> hNodeDeps (kcArgs call)
-  SomeSTMultiStage {sstsCall = call} -> foldMap stDeps (smcStmts call)
-  where
-    nodeRefDeps :: RawNode j b -> (Set.Set Text.Text, Set.Set Digest)
-    nodeRefDeps = \case
-      NInput _ nm _ -> (Set.singleton nm, Set.empty)
-      NAnnotate d _ inner
-        | Map.member d aliases -> nodeRefDeps inner
-      NReindex d (MorphIso iso) inner
-        | isOrdinalIdentityIso iso && Map.member d aliases -> nodeRefDeps inner
-      other -> (Set.empty, Set.singleton (resolvePlanAlias aliases (rawNodeDigest other)))
-
-    nodeBodyDeps :: RawNode j b -> (Set.Set Text.Text, Set.Set Digest)
-    nodeBodyDeps = \case
-      NInput _ nm _ -> (Set.singleton nm, Set.empty)
-      NFor _ _ _ body -> exprDeps body
-      NReindex _ _ inner -> nodeRefDeps inner
-      NScatter _ _ _ _ _ ix valE -> ixDeps ix <> exprDeps valE
-      NRunAccum _ _ _ (AccumProgram stms) -> foldMap accDeps stms
-      NRunST _ _ (STProgram stms _) -> foldMap stDeps stms
-      NRunSTOut _ call _ -> foldMap stDeps (smcStmts call)
-      NScan _ _ initE xs _ _ stepE -> exprDeps initE <> nodeRefDeps xs <> exprDeps stepE
-      NAssocScan _ _ _ xs -> nodeRefDeps xs
-      NContract _ _ spec -> foldMap (\(ContractOperand opN _) -> nodeRefDeps opN) (csOperands spec)
-      NKernelPrim _ call _ -> hNodeDeps (kcArgs call)
-      NIterate _ _ ctxs _ _ initN stepBody ->
-        let boundIns =
-              Set.fromList
-                ( iterStepInputName
-                    : iterStateInputName
-                    : [iterCtxInputName k | k <- [0 .. hNodeArgsLen ctxs - 1]]
-                )
-            freeStepIns = Set.difference (collectNodeInputNames stepBody) boundIns
-         in (freeStepIns, Set.empty) <> hNodeDeps ctxs <> nodeRefDeps initN
-      NAnnotate _ _ inner -> nodeRefDeps inner
-
-    hNodeDeps :: HNodeArgs specs -> (Set.Set Text.Text, Set.Set Digest)
-    hNodeDeps HNNil = mempty
-    hNodeDeps (HNCons n rest) = nodeRefDeps n <> hNodeDeps rest
-
-    hExprDeps :: HExprArgs ts -> (Set.Set Text.Text, Set.Set Digest)
-    hExprDeps HANil = mempty
-    hExprDeps (HACons e rest) = exprDeps e <> hExprDeps rest
-
-    ixDeps :: IxExpr k -> (Set.Set Text.Text, Set.Set Digest)
-    ixDeps = \case
-      RIxPair a b -> ixDeps a <> ixDeps b
-      RIxFst p -> ixDeps p
-      RIxSnd p -> ixDeps p
-      RIxInL _ a -> ixDeps a
-      RIxInR _ b -> ixDeps b
-      RIxTag _ a -> ixDeps a
-      RIxUntag a -> ixDeps a
-      RIxApplyIso _ a -> ixDeps a
-      RIxApplyPrism _ a -> ixDeps a
-      RIxFromOrd _ e -> exprDeps e
-      _ -> mempty
-
-    exprDeps :: RawExpr b -> (Set.Set Text.Text, Set.Set Digest)
-    exprDeps = \case
-      ELit {} -> mempty
-      EScalarVar {} -> mempty
-      EOrd _ ix -> ixDeps ix
-      EShapeSize {} -> mempty
-      EUnOp _ _ x -> exprDeps x
-      EBinOp _ _ x y -> exprDeps x <> exprDeps y
-      ECmp _ _ x y -> exprDeps x <> exprDeps y
-      ESelect _ c t f -> exprDeps c <> exprDeps t <> exprDeps f
-      EIf _ c t f -> exprDeps c <> exprDeps t <> exprDeps f
-      ELet _ _ rhs body -> exprDeps rhs <> exprDeps body
-      ECast _ x -> exprDeps x
-      ERealPart _ x -> exprDeps x
-      EImagPart _ x -> exprDeps x
-      EMkComplex _ r i -> exprDeps r <> exprDeps i
-      EIndex _ n ix -> nodeRefDeps n <> ixDeps ix
-      EReduce _ _ _ _ body -> exprDeps body
-      EScalarPrim _ _ args -> hExprDeps args
-      EAnnotate _ _ e -> exprDeps e
-      EReadSTRef {} -> mempty
-      EReadMTab _ _ _ ix -> ixDeps ix
-      ERunSTScalar _ (STProgram stms res) -> foldMap stDeps stms <> exprDeps res
-      EGuardedAffine _ _ ix _ body -> ixDeps ix <> exprDeps body
-
-    accDeps :: AccumStmt k b -> (Set.Set Text.Text, Set.Set Digest)
-    accDeps = \case
-      AccumWrite ix e -> ixDeps ix <> exprDeps e
-      AccumParFor _ _ body -> foldMap accDeps body
-      AccumWhen c body -> exprDeps c <> foldMap accDeps body
-
-    sliceDeps :: STMTabSlice b -> (Set.Set Text.Text, Set.Set Digest)
-    sliceDeps s =
-      exprDeps (smsRowOff s)
-        <> exprDeps (smsColOff s)
-        <> exprDeps (smsRows s)
-        <> exprDeps (smsCols s)
-        <> exprDeps (smsRowStride s)
-
-    stDeps :: STStmt -> (Set.Set Text.Text, Set.Set Digest)
-    stDeps = \case
-      STNewRef _ e -> exprDeps e
-      STWriteRef _ e -> exprDeps e
-      STNewMTab _ _ n -> nodeRefDeps n
-      STWriteMTab _ _ ix e -> ixDeps ix <> exprDeps e
-      STFor _ _ body -> foldMap stDeps body
-      STWhile c body -> exprDeps c <> foldMap stDeps body
-      STWhen c body -> exprDeps c <> foldMap stDeps body
-      STParFor _ _ body -> foldMap stDeps body
-      STReduce _ _ _ body _ -> exprDeps body
-      STContractUpdate _ _ sA sB sC _ -> sliceDeps sA <> sliceDeps sB <> sliceDeps sC
-
--- | Collect all external 'NInput' names reachable anywhere inside a 'RawNode'
--- DAG (memoized by 'Digest' in @O(|V| + |E|)@ time, excluding loop-bound
--- @__iter_*@ names inside nested 'NIterate' step bodies).
 collectNodeInputNames :: RawNode i a -> Set.Set Text.Text
 collectNodeInputNames root =
   snd (execState (goNode root) (Set.empty, Set.empty))

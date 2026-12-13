@@ -625,7 +625,7 @@ testAutoTableSharing = do
       refOut = iterate refStep xVec !! 30
   outIO <- runTensorIO serialCfg emptyDimEnv chain30 xVec
   outC <- runTensorC bCfg serialCfg emptyDimEnv chain30 xVec
-  let ilpCfg = serialCfg {ccOptBackend = OptILP defaultCPUILPConfig}
+  let ilpCfg = serialCfg {ccILPConfig = defaultCPUILPConfig}
   outILP <- runTensorIO ilpCfg emptyDimEnv chain30 xVec
   assertVecApprox "auto-shared 30-stage forIx IO" 1e-12 refOut outIO
   assertVecApprox "auto-shared 30-stage forIx C" 1e-12 refOut outC
@@ -772,7 +772,7 @@ testAutoLICMAndIfTSafety = do
                 select c (xs ! IxOrd (select c jOrd 0)) (t ! IxOrd (select c 0 (jOrd - 3)))
       capIn = VS.fromList [10.0, 20.0, 30.0, 40.0]
       capRef = VS.fromList [10.0, 20.0, 30.0, 10.0, 20.0, 40.0]
-      ilpCfg = serialCfg {ccOptBackend = OptILP defaultCPUILPConfig}
+      ilpCfg = serialCfg {ccILPConfig = defaultCPUILPConfig}
   capClassicIO <- runTensorIO serialCfg emptyDimEnv outerCapture capIn
   capClassicC <- runTensorC bCfg serialCfg emptyDimEnv outerCapture capIn
   capILPIO <- runTensorIO ilpCfg emptyDimEnv outerCapture capIn

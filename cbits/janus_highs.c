@@ -63,11 +63,22 @@ static int32_t run_and_extract(
     }
     out_result->objective = Highs_getObjectiveValue(highs);
     out_result->status = JANUS_HIGHS_OK_OPTIMAL;
-  } else if (model_status == kHighsModelStatusTimeLimit ||
-             model_status == kHighsModelStatusIterationLimit ||
+  } else if (model_status == kHighsModelStatusIterationLimit ||
              model_status == kHighsModelStatusSolutionLimit ||
              model_status == kHighsModelStatusObjectiveBound ||
              model_status == kHighsModelStatusObjectiveTarget) {
+    HighsInt primal_status = kHighsSolutionStatusNone;
+    Highs_getIntInfoValue(highs, "primal_solution_status", &primal_status);
+    if (primal_status == kHighsSolutionStatusFeasible) {
+      if (out_col_value != NULL) {
+        Highs_getSolution(highs, out_col_value, NULL, NULL, NULL);
+      }
+      out_result->objective = Highs_getObjectiveValue(highs);
+      out_result->status = JANUS_HIGHS_OK_WORKLIMIT_FEASIBLE;
+    } else {
+      out_result->status = JANUS_HIGHS_WORKLIMIT_NO_SOL;
+    }
+  } else if (model_status == kHighsModelStatusTimeLimit) {
     HighsInt primal_status = kHighsSolutionStatusNone;
     Highs_getIntInfoValue(highs, "primal_solution_status", &primal_status);
     if (primal_status == kHighsSolutionStatusFeasible) {
@@ -112,6 +123,8 @@ int32_t janus_highs_solve_mip(
     const double *init_sol_val,
     double time_limit_sec,
     double mip_rel_gap,
+    int32_t max_mip_nodes,
+    int32_t max_simplex_iters,
     int32_t num_threads,
     int32_t quiet,
     double *out_col_value,
@@ -149,6 +162,12 @@ int32_t janus_highs_solve_mip(
   }
   if (mip_rel_gap >= 0.0) {
     Highs_setDoubleOptionValue(highs, "mip_rel_gap", mip_rel_gap);
+  }
+  if (max_mip_nodes > 0) {
+    Highs_setIntOptionValue(highs, "mip_max_nodes", (HighsInt)max_mip_nodes);
+  }
+  if (max_simplex_iters > 0) {
+    Highs_setIntOptionValue(highs, "simplex_iteration_limit", (HighsInt)max_simplex_iters);
   }
   if (num_threads > 0) {
     Highs_setIntOptionValue(highs, "threads", (HighsInt)num_threads);
@@ -290,6 +309,8 @@ int32_t janus_highs_solve_mip_topk(
     const int32_t *cut_var_idx,
     double time_limit_sec,
     double mip_rel_gap,
+    int32_t max_mip_nodes,
+    int32_t max_simplex_iters,
     int32_t num_threads,
     int32_t quiet,
     double *out_col_values,
@@ -323,6 +344,12 @@ int32_t janus_highs_solve_mip_topk(
   }
   if (mip_rel_gap >= 0.0) {
     Highs_setDoubleOptionValue(highs, "mip_rel_gap", mip_rel_gap);
+  }
+  if (max_mip_nodes > 0) {
+    Highs_setIntOptionValue(highs, "mip_max_nodes", (HighsInt)max_mip_nodes);
+  }
+  if (max_simplex_iters > 0) {
+    Highs_setIntOptionValue(highs, "simplex_iteration_limit", (HighsInt)max_simplex_iters);
   }
   if (num_threads > 0) {
     Highs_setIntOptionValue(highs, "threads", (HighsInt)num_threads);
@@ -437,7 +464,9 @@ int32_t janus_highs_solve_mip_topk(
     }
     double *sol_slice = out_col_values ? (out_col_values + (size_t)k * (size_t)num_col) : NULL;
     int32_t st = run_and_extract(highs, has_integer, sol_slice, &out_results[k]);
-    if (st != JANUS_HIGHS_OK_OPTIMAL && st != JANUS_HIGHS_OK_TIMELIMIT_FEASIBLE) {
+    if (st != JANUS_HIGHS_OK_OPTIMAL &&
+        st != JANUS_HIGHS_OK_TIMELIMIT_FEASIBLE &&
+        st != JANUS_HIGHS_OK_WORKLIMIT_FEASIBLE) {
       break;
     }
     found = k + 1;

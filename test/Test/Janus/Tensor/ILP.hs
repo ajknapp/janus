@@ -16,6 +16,7 @@ where
 import Control.Lens ((&), (.~))
 import Data.Complex (Complex (..), magnitude)
 import Data.Functor.Identity (Identity (..))
+import Data.Int (Int64)
 import qualified Data.IntMap.Strict as IM
 import Data.List (isInfixOf)
 import qualified Data.Map.Strict as Map
@@ -29,6 +30,7 @@ import Janus.Backend.C.Build (CBuildConfig, cBuildConfigCacheDir, defaultCBuildC
 import Janus.Bench (enumerateChoices)
 import Janus.CBits.HiGHS (HighsSense (..), HighsSolveStatus (..), highsVersion)
 import Janus.Tensor
+import Janus.Tensor.AD (grad, hessian)
 import Janus.Tensor.Bench.BLIS
   ( BLISKernelResult (..),
     calibrateILPCostModel,
@@ -98,7 +100,7 @@ ilpCpuCfg =
   defaultCompileConfig
     { ccParallelThreshold = 1,
       ccUseParallel = True,
-      ccOptBackend = OptILP defaultCPUILPConfig
+      ccILPConfig = defaultCPUILPConfig
     }
 
 ilpGpuCfg :: CUDACompileConfig
@@ -106,7 +108,7 @@ ilpGpuCfg =
   defaultCUDACompileConfig
     { cudaBlockSize = 8,
       cudaTileDim = 2,
-      cudaOptBackend = OptILP defaultGPUILPConfig
+      cudaILPConfig = defaultGPUILPConfig
     }
 
 test_tensor_ilp :: TestTree
@@ -114,6 +116,8 @@ test_tensor_ilp =
   testGroup
     "Janus.Tensor.ILP"
     [ testCase "HiGHS FFI: version, exact 0-1 knapsack MIP, infeasibility, and determinism" checkHighsSolver,
+      testCase "Pipeline unification: HiGHS work caps, ILPTierGreedy, barrier-aware Phase 1 & per-wave scratch" checkPipelineUnificationAndWorkCaps,
+      testCase "Iterate invariant hoisting preserves Phase-2 order under peak-memory scheduling (Müller-Brown saddle)" checkIterateInvariantSplitOrder,
       testCase "Gather/Affine fusion: zero-copy window1DTab Conv1D & expensive-stencil materialization" checkGatherAndStencilFusion,
       testCase "Horizontal & diagonal fusion: shared-input multi-output ClusterFor" checkHorizontalAndDiagonalFusion,
       testCase "Scan fusion: map -> scan/assocScan -> map collapses into 1 cluster (4-way parity)" checkScanFusion,
@@ -919,8 +923,8 @@ checkCheckmateRematerialization = do
           . bindHostInput @(IxProd (IxFin 8) (IxFin 8)) "W3" (mkM 11)
           . bindHostInput @(IxProd (IxFin 8) (IxFin 8)) "W4" (mkM 13)
           $ emptyHostInputs
-      rematCpuCfg = ilpCpuCfg {ccOptBackend = OptILP rematIlpCfg}
-      rematGpuCfg = ilpGpuCfg {cudaOptBackend = OptILP (defaultGPUILPConfig {ilpMemoryBudgetBytes = Just tightBudget})}
+      rematCpuCfg = ilpCpuCfg {ccILPConfig = rematIlpCfg}
+      rematGpuCfg = ilpGpuCfg {cudaILPConfig = defaultGPUILPConfig {ilpMemoryBudgetBytes = Just tightBudget}}
 
   vBase <- evalTensorIO ilpCpuCfg emptyDimEnv hIn progTab
   vRematIO <- evalTensorIO rematCpuCfg emptyDimEnv hIn progTab
@@ -1139,7 +1143,7 @@ checkPhase2ReuseAndStripPacking = do
         bindHostInput @(IxFin 64) "sp_x" vx
           . bindHostInput @(IxFin 32) "sp_y" vy
           $ emptyHostInputs
-      aggCpuCfg = defaultCompileConfig {ccOptBackend = OptILP aggressiveCPUILPConfig}
+      aggCpuCfg = defaultCompileConfig {ccILPConfig = aggressiveCPUILPConfig}
   refOut <- evalTensorIO defaultCompileConfig emptyDimEnv hIn out
   aggOut <- evalTensorIO aggCpuCfg emptyDimEnv hIn out
   assertVecApprox "Milestone 5 aggressive Phase-2 parity" 1e-10 refOut aggOut
@@ -1295,7 +1299,7 @@ checkTier1FidelityFixes = do
 
   -- 6. PrecisionIEEE in BLIS routes to scalar non-SIMD path (no FMA intrinsics)
   let ieeeILP = defaultCPUILPConfig {ilpPrecisionPolicy = PrecisionIEEE}
-      ieeeCfg = defaultCompileConfig {ccOptBackend = OptILP ieeeILP, ccPrecisionPolicy = PrecisionIEEE}
+      ieeeCfg = defaultCompileConfig {ccILPConfig = ieeeILP, ccPrecisionPolicy = PrecisionIEEE}
       gemm8 ::
         Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double) ->
         Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Double) ->
@@ -1987,3 +1991,148 @@ law_ilpMatchesClassic = withTests 15 . property $ do
   case eDF of
     Left cond -> fail ("ILP CUDADejaFu failed: " <> show cond)
     Right vDF -> assert (approxVec 1e-10 vClassic vDF)
+
+--------------------------------------------------------------------------------
+-- 12. Pipeline Unification: HiGHS Work Caps, ILPTierGreedy & Per-Wave Scratch
+--------------------------------------------------------------------------------
+
+checkPipelineUnificationAndWorkCaps :: Assertion
+checkPipelineUnificationAndWorkCaps = do
+  -- 1. Deterministic HiGHS solve under explicit MIP node & simplex iteration caps
+  let cappedSolver =
+        defaultSolverConfig
+          { scMaxMipNodes = Just 50,
+            scMaxSimplexIters = Just 500
+          }
+      knapsack = snd $ runMILPBuilderWith HighsMaximize $ do
+        xs <- mapM (\i -> addBinaryVar (fromIntegral ((i * 7) `mod` 13 + 1))) [0 .. 11 :: Int]
+        addRowLe [(x, fromIntegral ((i * 5) `mod` 11 + 2)) | (i, x) <- zip [0 .. 11 :: Int] xs] 25.0
+      res1 = solveMILP cappedSolver knapsack
+      res2 = solveMILP cappedSolver knapsack
+  case (res1, res2) of
+    (Right sol1, Right sol2) -> do
+      assertBool
+        ("Capped HiGHS solve succeeds deterministically, got " <> show (msStatus sol1))
+        (msStatus sol1 `elem` [HighsOptimal, HighsTimeLimitFeasible, HighsWorkLimitFeasible])
+      assertEqual "Capped HiGHS solve is bit-deterministic" (msObjective sol1) (msObjective sol2)
+    other -> assertFailure ("Capped HiGHS solve failed: " <> show other)
+
+  -- 2. ILPTierGreedy produces a valid ClusterPlan matching full ILP numerically
+  let prog :: Tab (IxFin 64) (Expr Double) -> Tab (IxFin 64) (Expr Double)
+      prog x =
+        let s1 = letTab $ fmap getSum (assocScan (fmap Sum x))
+            s2 = letTab $ forIx (\i -> (s1 ! i) * 2.0 + 1.0)
+         in forIx (\i -> (s2 ! i) + (x ! i))
+      greedyCfg = defaultCompileConfig {ccILPConfig = greedyCPUILPConfig}
+      xIn = VS.generate 64 (\i -> fromIntegral (i + 1) * 0.125 :: Double)
+  refGreedy <- runTensorIO greedyCfg emptyDimEnv prog xIn
+  refILP <- runTensorIO ilpCpuCfg emptyDimEnv prog xIn
+  assertVecApprox "ILPTierGreedy matches defaultCPUILPConfig" 1e-12 refILP refGreedy
+
+  -- 3. Multi-wave cooperative ClusterPlan is pre-wave-packed with disjoint per-wave extra offsets
+  let bigProg ::
+        Tab (IxFin 1024) (Expr Double) ->
+        Tab (IxFin 1025) (Expr Double) ->
+        Tab (IxFin 1024) (Expr Double)
+      bigProg x y =
+        let a = letTab $ fmap getSum (assocScan (fmap Sum x))
+            b = letTab $ fmap getSum (assocScan (fmap Sum y))
+         in forIx @(IxFin 1024) (\(IxOrd i) -> (a ! IxOrd i) + (b ! IxOrd i))
+      planBig = optimizeToClusterPlan (defaultCPUILPConfig {ilpExecMode = ExecGrid}) defaultPlanConfig emptyDimEnv (buildTensorFn bigProg)
+  assertBool "Multi-threaded CPU plan is pre-wave-packed" (cpIsWavePacked planBig)
+  let waveTagged = assignClusterWaves (cpAliases planBig) (cpClusters planBig)
+      waveGroups =
+        IM.elems $
+          IM.fromListWith
+            (++)
+            [(wId, [(stepIdx, cl)]) | (stepIdx, (wId, cl)) <- zip [0 :: Int ..] waveTagged]
+  mapM_
+    ( \grp ->
+        let rngs =
+              [ (off, off + sz)
+                | (stepIdx, cl) <- grp,
+                  let sz = clusterExtraScratchBytes cl,
+                  sz > 0,
+                  let off = IM.findWithDefault 0 stepIdx (cpExtraOffsets planBig)
+              ]
+            overlaps (a1, b1) (a2, b2) = a1 < b2 && a2 < b1
+            pairs = [(r1, r2) | (i, r1) <- zip [0 :: Int ..] rngs, (j, r2) <- zip [0 :: Int ..] rngs, i < j]
+         in assertBool
+              ("Same-wave cpExtraOffsets must be pairwise disjoint: " <> show rngs)
+              (all (not . uncurry overlaps) pairs)
+    )
+    waveGroups
+
+
+--------------------------------------------------------------------------------
+-- 13. Regression: Iterate Invariant Hoisting Must Preserve Phase-2 Order
+--------------------------------------------------------------------------------
+
+-- | 'splitClusterPlanInvariant' keeps Phase-2 slot offsets, so it must also keep
+-- the Phase-2 cluster order. Reordering hoisted/loop clusters (e.g. into ASAP
+-- wave order) let buffers sharing a slot become simultaneously live, silently
+-- corrupting serial-grid 'NIterate' steps whenever the peak-memory scheduler
+-- reordered clusters (Müller-Brown saddle search converged to a wrong point).
+checkIterateInvariantSplitOrder :: Assertion
+checkIterateInvariantSplitOrder = do
+  bCfg <- getBuildCfg
+  let maxE a b = select (a .> b) a b
+      mb :: Tab (IxFin 2) (Expr Double) -> Expr Double
+      mb xy =
+        let x = xy ! IxConst 0
+            y = xy ! IxConst 1
+            term bigA a b c x0 y0 =
+              let dx = x - lit x0
+                  dy = y - lit y0
+               in lit (bigA * 0.01) * exp (lit a * dx * dx + lit b * dx * dy + lit c * dy * dy)
+         in term (-200.0) (-1.0) 0.0 (-10.0) 1.0 0.0
+              + term (-100.0) (-1.0) 0.0 (-10.0) 0.0 0.5
+              + term (-170.0) (-6.5) 11.0 (-6.5) (-0.5) 1.5
+              + term 15.0 0.7 0.6 0.7 (-1.0) 1.0
+      stepOne isSaddle pt =
+        let (w, q) = eigh (hessian mb pt)
+            g = grad mb pt
+            gx = g ! IxConst 0
+            gy = g ! IxConst 1
+            l1 = w ! IxConst 0
+            l2 = w ! IxConst 1
+            q1x = q ! IxPair (IxConst 0) (IxConst 0)
+            q2x = q ! IxPair (IxConst 0) (IxConst 1)
+            q1y = q ! IxPair (IxConst 1) (IxConst 0)
+            q2y = q ! IxPair (IxConst 1) (IxConst 1)
+            g1 = gx * q1x + gy * q1y
+            g2 = gx * q2x + gy * q2y
+            s1 =
+              if isSaddle
+                then negate (g1 / select (l1 .< -1.0e-4) l1 (negate (maxE 0.5 (abs l1))))
+                else negate (g1 / maxE 0.5 (abs l1))
+            s2 = negate (g2 / select (l2 .> 1.0e-4) l2 (maxE 0.5 (abs l2)))
+            dxR = s1 * q1x + s2 * q2x
+            dyR = s1 * q1y + s2 * q2y
+            nrm = sqrt (dxR * dxR + dyR * dyR)
+            sc = select (nrm .> 0.12) (0.12 / maxE 1.0e-30 nrm) 1.0
+         in (tabFromList @(IxFin 2) [(pt ! IxConst 0) + dxR * sc, (pt ! IxConst 1) + dyR * sc], tabFromList @(IxFin 1) [mb pt])
+      step :: Expr Int64 -> Tab (IxProd (IxFin 2) (IxFin 2)) (Expr Double) -> Tab (IxSum (IxProd (IxFin 2) (IxFin 2)) (IxProd (IxFin 2) (IxFin 1))) (Expr Double)
+      step _ st =
+        let ptMin = forIx @(IxFin 2) (\c -> st ! IxPair (IxConst 0) c)
+            ptSad = forIx @(IxFin 2) (\c -> st ! IxPair (IxConst 1) c)
+            (nMin, dMin) = stepOne False ptMin
+            (nSad, dSad) = stepOne True ptSad
+            nxt = forIx @(IxProd (IxFin 2) (IxFin 2)) (\(IxPair (IxOrd r) c) -> select (r .== 0) (nMin ! c) (nSad ! c))
+            dg = forIx @(IxProd (IxFin 2) (IxFin 1)) (\(IxPair (IxOrd r) c) -> select (r .== 0) (dMin ! c) (dSad ! c))
+         in concatTab nxt dg
+      prog :: Tab (IxProd (IxFin 2) (IxFin 2)) (Expr Double) -> Tab (IxProd (IxFin 2) (IxFin 2)) (Expr Double)
+      prog s0 = fst (iterateSteps @(IxFin 30) step s0)
+      st0 = VS.fromList [-0.35, 1.25, -0.75, 0.72 :: Double]
+  ref <- runTensorIO defaultCompileConfig emptyDimEnv prog st0
+  -- Sanity: IO reaches the known saddle (-0.822002, 0.624313)
+  assertBool ("IO saddle reference: " <> show (VS.toList ref)) (abs ((ref VS.! 2) + 0.822002) < 1.0e-5 && abs ((ref VS.! 3) - 0.624313) < 1.0e-5)
+  mapM_
+    ( \(nm, ilpC) -> do
+        out <- runTensorC bCfg (defaultCompileConfig {ccILPConfig = ilpC}) emptyDimEnv prog st0
+        assertVecApprox (nm <> " iterate parity vs IO") 1e-10 ref out
+    )
+    [ ("greedy", greedyCPUILPConfig),
+      ("balanced (peak-mem schedule)", defaultCPUILPConfig),
+      ("aggressive (peak-mem schedule)", aggressiveCPUILPConfig)
+    ]

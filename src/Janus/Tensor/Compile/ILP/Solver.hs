@@ -216,6 +216,8 @@ runMILPBuilder sense = snd . runMILPBuilderWith sense
 data SolverConfig = SolverConfig
   { scTimeLimitMs :: !Int,
     scMipRelGap :: !Double,
+    scMaxMipNodes :: !(Maybe Int),
+    scMaxSimplexIters :: !(Maybe Int),
     scThreads :: !Int,
     scQuiet :: !Bool
   }
@@ -224,8 +226,10 @@ data SolverConfig = SolverConfig
 defaultSolverConfig :: SolverConfig
 defaultSolverConfig =
   SolverConfig
-    { scTimeLimitMs = 500,
+    { scTimeLimitMs = 5000,
       scMipRelGap = 1.0e-3,
+      scMaxMipNodes = Just 2000,
+      scMaxSimplexIters = Just 100000,
       scThreads = 1,
       scQuiet = True
     }
@@ -267,8 +271,10 @@ toMILPSolution rawProb rawSol =
 toHighsOptions :: SolverConfig -> HighsOptions
 toHighsOptions cfg =
   HighsOptions
-    { hoTimeLimitSec = fromIntegral (max 1 (scTimeLimitMs cfg)) / 1000.0,
+    { hoTimeLimitSec = if scTimeLimitMs cfg <= 0 then 0.0 else fromIntegral (scTimeLimitMs cfg) / 1000.0,
       hoMipRelGap = scMipRelGap cfg,
+      hoMaxMipNodes = scMaxMipNodes cfg,
+      hoMaxSimplexIters = scMaxSimplexIters cfg,
       hoThreads = max 1 (scThreads cfg),
       hoQuiet = scQuiet cfg
     }
@@ -279,9 +285,11 @@ solveMILPIO cfg prob = do
   rawSol <- solveHighsMip (toHighsOptions cfg) rawProb
   case hrsStatus rawSol of
     HighsOptimal -> pure (Right (toMILPSolution rawProb rawSol))
+    HighsWorkLimitFeasible -> pure (Right (toMILPSolution rawProb rawSol))
     HighsTimeLimitFeasible -> pure (Right (toMILPSolution rawProb rawSol))
     HighsInfeasible -> pure (Left "HiGHS: MILP model is infeasible")
     HighsUnbounded -> pure (Left "HiGHS: MILP model is unbounded")
+    HighsWorkLimitNoSolution -> pure (Left "HiGHS: work/node limit reached without a feasible solution")
     HighsTimeLimitNoSolution -> pure (Left "HiGHS: time limit reached without a feasible solution")
     HighsError code -> pure (Left ("HiGHS: solver error code " <> show code))
 

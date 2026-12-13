@@ -80,13 +80,13 @@ import Janus.Tensor.AD (valueAndGrad)
 import Janus.Typed (JanusTyped)
 import Janus.Tensor.Algebra
 import Janus.Tensor.Compile
-import Janus.Tensor.Compile.ILP (OptBackend (..), defaultCPUILPConfig, defaultGPUILPConfig)
+import Janus.Tensor.Compile.ILP (defaultCPUILPConfig, defaultGPUILPConfig, greedyCPUILPConfig, greedyGPUILPConfig)
 import Janus.Tensor.Contract (contract3)
 import Janus.Tensor.Custom
 import Janus.Tensor.DSL hiding ((:.))
 import Janus.Tensor.IR (Expr, Tab, reifyMonoid)
 import Janus.Tensor.Index
-import Janus.Tensor.Linalg (choleskySolve, dot, matmul, tabFromList)
+import Janus.Tensor.Linalg (cholesky, choleskySolve, dot, matmul, tabFromList)
 import Janus.Tensor.Lower.CPU
 import Janus.Tensor.Lower.CUDA
 import Janus.Tensor.ST
@@ -132,6 +132,7 @@ test_tensor_backends =
       testCase "NIterate (AD + choleskySolve + LICM + nSteps=0 + HNodes) & heterogeneous (:&:) multi-output parity" checkIterateAndMultiOutParity,
       testCase "Cooperative single-kernel GPU execution (1 .cu, 1 .cubin, 1 launch, Classic & ILP)" checkCooperativeSingleKernelGPU,
       testCase "Sync reduction & race-freedom regressions (TensorST, ContractionTree, SyncBlockSmem)" checkSyncReductionAndRaceFreedom,
+      testCase "Streamlined sync regressions (Cholesky 32/128, static BLIS arena, 1-barrier double-buffered reduce DejaFu)" checkStreamlinedSyncRegressions,
       testCase "Global synchronization optimization (Janus.CSE.SyncOpt) on CUDA, CUDADejaFu & Argobots C" checkGlobalSyncOpt,
       testProperty "DejaFu property: GPU tiled semiring matmul, AssocScan, Scatter & Reduce (CUDADejaFuM)" law_cudaDejaFuKernels,
       testProperty "DejaFu property: multi-threaded CPU parallel For, Contract & Atomic Scatter (ParallelDejaFuM)" law_cpuParallelDejaFu
@@ -612,10 +613,10 @@ law_cpuParallelDejaFu = withTests 20 . property $ do
 checkIterateAndMultiOutParity :: Assertion
 checkIterateAndMultiOutParity = do
   bCfg <- getBuildCfg
-  let cClassic = defaultCompileConfig {ccParallelThreshold = 1, ccUseParallel = True, ccOptBackend = OptClassic}
-      cILP = defaultCompileConfig {ccParallelThreshold = 1, ccUseParallel = True, ccOptBackend = OptILP defaultCPUILPConfig}
-      cuClassic = defaultCUDACompileConfig {cudaBlockSize = 8, cudaTileDim = 2, cudaSingleKernel = True, cudaOptBackend = OptClassic}
-      cuILP = defaultCUDACompileConfig {cudaBlockSize = 8, cudaTileDim = 2, cudaSingleKernel = True, cudaOptBackend = OptILP defaultGPUILPConfig}
+  let cClassic = defaultCompileConfig {ccParallelThreshold = 1, ccUseParallel = True, ccILPConfig = greedyCPUILPConfig}
+      cILP = defaultCompileConfig {ccParallelThreshold = 1, ccUseParallel = True, ccILPConfig = defaultCPUILPConfig}
+      cuClassic = defaultCUDACompileConfig {cudaBlockSize = 8, cudaTileDim = 2, cudaSingleKernel = True, cudaILPConfig = greedyGPUILPConfig}
+      cuILP = defaultCUDACompileConfig {cudaBlockSize = 8, cudaTileDim = 2, cudaSingleKernel = True, cudaILPConfig = defaultGPUILPConfig}
 
       -- Program A: NIterate with LICM (choleskySolve on invariant SPD matrix) + valueAndGrad inside step
       iterProg ::
@@ -761,7 +762,7 @@ checkCooperativeSingleKernelGPU = do
   -- Verify size-32 coopProg demotes to a single-block non-cooperative kernel
   -- (gridDim = 1, __syncthreads only, zero cooperative_groups / this_grid().sync()),
   -- while multi-block bigRedProg (size 4096) emits 1 cooperative kernel with this_grid().sync().
-  let natClassic = (nativeCUDACompileConfig gtx1650TiProfile) {cudaSingleKernel = True, cudaOptBackend = OptClassic}
+  let natClassic = (nativeCUDACompileConfig gtx1650TiProfile) {cudaSingleKernel = True, cudaILPConfig = greedyGPUILPConfig}
       cuStages = showTensorMultiFnCUDAWithLaunch natClassic emptyDimEnv coopProg
   assertEqual ("coopProg showTensorMultiFnCUDAWithLaunch must emit 1 kernel, got " <> show (length cuStages)) 1 (length cuStages)
   let (coopLaunch, cuSrc) = case cuStages of
@@ -785,11 +786,11 @@ checkCooperativeSingleKernelGPU = do
 
   eNative <- try @CUException $
     forM_
-      [ ("classic", OptClassic),
-        ("ilp", OptILP defaultGPUILPConfig)
+      [ ("greedy", greedyGPUILPConfig),
+        ("ilp", defaultGPUILPConfig)
       ]
       $ \(tag, optB) -> do
-        let natCfg = (nativeCUDACompileConfig gtx1650TiProfile) {cudaSingleKernel = True, cudaOptBackend = optB}
+        let natCfg = (nativeCUDACompileConfig gtx1650TiProfile) {cudaSingleKernel = True, cudaILPConfig = optB}
         (nLaunches, gotF :&: gotD :&: gotI) <-
           withFreshCache ("coop_" <> tag) $ \bCfg _ ->
             withCUDALaunchCount (runTensorMultiCUDA bCfg natCfg emptyDimEnv coopProg xs32)
@@ -818,10 +819,10 @@ checkSyncReductionAndRaceFreedom = do
   let countSub :: String -> String -> Int
       countSub pat str = length [() | t <- tails str, pat `isPrefixOf` t]
 
-      natCuCfg = (nativeCUDACompileConfig gtx1650TiProfile) {cudaSingleKernel = True, cudaOptBackend = OptClassic}
-      dfCuCfg = defaultCUDACompileConfig {cudaBlockSize = 8, cudaTileDim = 2, cudaSingleKernel = True, cudaOptBackend = OptClassic}
-      cDefCfg = defaultCompileConfig {ccUseParallel = True, ccOptBackend = OptClassic}
-      cParCfg = defaultCompileConfig {ccParallelThreshold = 1, ccUseParallel = True, ccOptBackend = OptClassic}
+      natCuCfg = (nativeCUDACompileConfig gtx1650TiProfile) {cudaSingleKernel = True, cudaILPConfig = greedyGPUILPConfig}
+      dfCuCfg = defaultCUDACompileConfig {cudaBlockSize = 8, cudaTileDim = 2, cudaSingleKernel = True, cudaILPConfig = greedyGPUILPConfig}
+      cDefCfg = defaultCompileConfig {ccUseParallel = True, ccILPConfig = greedyCPUILPConfig}
+      cParCfg = defaultCompileConfig {ccParallelThreshold = 1, ccUseParallel = True, ccILPConfig = greedyCPUILPConfig}
 
   -- 1) TensorST with N=1 parForST_: zero barriers on both C and CUDA
   let stSize1Prog :: Tab (IxFin 4) (Expr Double) -> Tab (IxFin 4) (Expr Double)
@@ -1520,3 +1521,52 @@ checkGlobalSyncOpt = do
     runDF "Warp-0/lane-0 conjunction" (mkLaunch 1 64) (optDF (CUDADejaFu pOut))
     v0 <- FS.peekElemOff pOut 0
     assertVecApprox "Warp-0/lane-0 conjunction value" 1e-12 (VS.singleton 99.0) (VS.singleton v0)
+
+--------------------------------------------------------------------------------
+-- 13. Streamlined Sync Reductions & Concurrency Regressions
+--------------------------------------------------------------------------------
+
+checkStreamlinedSyncRegressions :: Assertion
+checkStreamlinedSyncRegressions = do
+  let countSub sub str = length [() | s <- tails str, sub `isPrefixOf` s]
+  -- 1) 32x32 Cholesky runs serially on tid == 0 with 0 janus_abt_sync_grid
+  chol32Src <- showTensorFnC defaultCompileConfig emptyDimEnv "chol32_sync" (cholesky @(IxFin 32) @Double)
+  assertEqual "32x32 Cholesky C must emit 0 janus_abt_sync_grid" 0 (countSub "janus_abt_sync_grid(janus_tctx)" chol32Src)
+
+  -- 2) Blocked 128x128 Cholesky eliminates O(N) panel potf2 barriers (<= 24 total vs 300+ previously)
+  chol128Src <- showTensorFnC defaultCompileConfig emptyDimEnv "chol128_sync" (cholesky @(IxFin 128) @Double)
+  let chol128Syncs = countSub "janus_abt_sync_grid(janus_tctx)" chol128Src
+  assertBool
+    ("Blocked 128x128 Cholesky C must emit <= 24 janus_abt_sync_grid, got " <> show chol128Syncs)
+    (chol128Syncs <= 24)
+
+  -- 3) 64x64 Float cooperative BLIS GEMM uses static panel arena (0 dynamic panel acquires inside grid kernel)
+  let gemm64 :: Tab (IxProd (IxFin 64) (IxFin 64)) (Expr Float) -> Tab (IxProd (IxFin 64) (IxFin 64)) (Expr Float) -> Tab (IxProd (IxFin 64) (IxFin 64)) (Expr Float)
+      gemm64 = matmul
+  gemm64Src <- showTensorFnC (defaultCompileConfig {ccParallelThreshold = 1, ccUseParallel = True}) emptyDimEnv "gemm64_static_blis" gemm64
+  -- Host-side top-level scratch arena is the ONLY janus_scratch_acquire_c call site
+  -- (showTensorFnC concatenates several TUs that each re-declare the prototype);
+  -- the cooperative BLIS grid kernel uses static BLIS panel slots (0 panel acquires).
+  let acqCalls = countSub "= janus_scratch_acquire_c(" gemm64Src
+  assertEqual
+    "Cooperative BLIS grid kernel must not call janus_scratch_acquire_c (only the 1 host arena call)"
+    1
+    acqCalls
+
+  -- 4) DejaFu race-freedom & parity for 1-barrier double-buffered cooperative reductions
+  --    (consecutive reductions across 4 iterations of iterateTab)
+  let parCfg = defaultCompileConfig {ccParallelThreshold = 1, ccUseParallel = True}
+      redIterFn :: Tab (IxFin 16) (Expr Double) -> Tab (IxFin 16) (Expr Double)
+      redIterFn x =
+        let stepFn _ cur =
+              let s1 = sumIx @(IxFin 16) (\i -> cur ! i)
+                  s2 = sumIx @(IxFin 16) (\i -> (cur ! i) * (cur ! i))
+                  nxt = forIx @(IxFin 16) (\i -> (cur ! i) * 0.5 + (s1 + s2) * 0.01)
+               in concatTab nxt (tabFromList @(IxFin 1) [s1])
+         in fst (iterateSteps @(IxFin 4) stepFn x)
+      vIn = VS.generate 16 (\i -> fromIntegral (i + 1) * 0.1 :: Double)
+  refVal <- runTensorIO defaultCompileConfig emptyDimEnv redIterFn vIn
+  (eDF, _) <- runTensorDejaFu parCfg 4 emptyDimEnv redIterFn vIn
+  case eDF of
+    Left cond -> assertFailure ("1-barrier double-buffered reduction DejaFu failed: " <> show cond)
+    Right gotDF -> assertVecApprox "1-barrier double-buffered reduction DejaFu parity" 1e-10 refVal gotDF

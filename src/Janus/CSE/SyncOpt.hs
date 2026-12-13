@@ -261,8 +261,20 @@ unionPtrSet a b
       let u = Set.union a b
        in if Set.size u > 8 then unknownPtrSet else u
 
+data FunEffectSummary = FunEffectSummary
+  { fesHasSync :: !Bool,
+    fesOpaque :: !Bool,
+    fesReadParams :: !(IntMap.IntMap (Maybe Int64, Maybe Int64)),
+    fesWriteParams :: !(IntMap.IntMap (Maybe Int64, Maybe Int64))
+  }
+  deriving stock (Eq, Show)
+
+opaqueFunSummary :: Bool -> FunEffectSummary
+opaqueFunSummary hasSync = FunEffectSummary hasSync True IntMap.empty IntMap.empty
+
 data AnaEnv = AnaEnv
   { aeHints :: !SyncOptHints,
+    aeFunSummaries :: !(Map.Map Digest FunEffectSummary),
     aePtrVars :: !(Map.Map VarKey PtrSet),
     aeIdxVars :: !(Map.Map VarKey IdxVal),
     aeSymInts :: !(Map.Map VarKey SymInt),
@@ -279,6 +291,10 @@ data AnaEnv = AnaEnv
 
 initAnaEnv :: SyncOptHints -> Block m e -> AnaEnv
 initAnaEnv hints blk =
+  initAnaEnvWithSummaries hints (collectBlockFunSummaries hints Set.empty 0 blk) blk
+
+initAnaEnvWithSummaries :: SyncOptHints -> Map.Map Digest FunEffectSummary -> Block m e -> AnaEnv
+initAnaEnvWithSummaries hints funSums blk =
   let basePred =
         case (sohKnownGridDimX hints, sohKnownBlockDimX hints) of
           (Just 1, Just 1) -> TPSingleThread
@@ -288,6 +304,7 @@ initAnaEnv hints blk =
       e0 =
         AnaEnv
           { aeHints = hints,
+            aeFunSummaries = funSums,
             aePtrVars = Map.empty,
             aeIdxVars = Map.empty,
             aeSymInts = Map.empty,
@@ -302,6 +319,125 @@ initAnaEnv hints blk =
             aeSmemOff = 0
           }
    in prescanRefsAndSlots e0 blk
+
+progTreeBlocks :: ProgTree m e r -> [Block m e]
+progTreeBlocks = \case
+  ProgLinear blk _ -> [blk]
+  ProgOptimalGang _ b2 b4 b8 b16 b32 ->
+    concatMap progTreeBlocks [b2, b4, b8, b16, b32]
+
+-- | Collect memoized bottom-up 'FunEffectSummary' for all 'StmFixCall' targets
+-- reachable from a block (bounded recursion depth <= 2).
+collectBlockFunSummaries ::
+  SyncOptHints ->
+  Set.Set Digest ->
+  Int ->
+  Block m e ->
+  Map.Map Digest FunEffectSummary
+collectBlockFunSummaries hints visited depth blk0 =
+  foldl' goItem Map.empty (toList blk0)
+  where
+    goBlk acc blk = foldl' goItem acc (toList blk)
+    goItem acc = \case
+      ItemStm stm -> case stm of
+        StmFixCall _ mfd _ ->
+          let k = mfdKey mfd
+           in if Map.member k acc
+                then acc
+                else Map.insert k (summarizeMonadicFun hints visited depth mfd) acc
+        StmIf _ t f -> goBlk (goBlk acc t) f
+        StmWhile _ _ b -> goBlk acc b
+        StmRange _ _ _ _ b -> goBlk acc b
+        StmSwitch _ cs defB -> foldl' (\a (_, b) -> goBlk a b) (goBlk acc defB) cs
+        _ -> acc
+      ItemWithRefPtr _ _ b -> goBlk acc b
+      ItemWithString _ _ b -> goBlk acc b
+      ItemWithSharedArray _ _ b -> goBlk acc b
+      ItemWithStackBytes _ _ b -> goBlk acc b
+      ItemOptimalGang _ b2 b4 b8 b16 b32 ->
+        foldl' goBlk acc [b2, b4, b8, b16, b32]
+
+summarizeMonadicFun ::
+  SyncOptHints ->
+  Set.Set Digest ->
+  Int ->
+  MonadicFunDef m e params rets ->
+  FunEffectSummary
+summarizeMonadicFun hints visited depth mfd
+  | depth >= 2 || Set.member (mfdKey mfd) visited = opaqueFunSummary True
+  | otherwise =
+      let (_, tree) = unCSEM (mfdBody mfd) DHM.empty 0
+          blks = progTreeBlocks tree
+       in if any blockHasSync blks
+            then opaqueFunSummary True
+            else
+              let visited' = Set.insert (mfdKey mfd) visited
+                  nestedSums =
+                    foldl'
+                      (\acc b -> Map.union acc (collectBlockFunSummaries hints visited' (depth + 1) b))
+                      Map.empty
+                      blks
+                  evs =
+                    concatMap
+                      ( \b ->
+                          let envB = (initAnaEnvWithSummaries hints nestedSums b) {aePred = TPAll}
+                           in collectBlockAllEvents envB b
+                      )
+                      blks
+                  mergeRng (lo1, hi1) (lo2, hi2) = (min <$> lo1 <*> lo2, max <$> hi1 <*> hi2)
+                  addRng i rng = IntMap.insertWith mergeRng i rng
+                  step (!opq, !rM, !wM) ev =
+                    case meBase ev of
+                      PBLocal _ -> (opq, rM, wM)
+                      PBParam i ->
+                        let rng = (meByteLo ev, meByteHi ev)
+                            rM' = if meKind ev /= MAWrite then addRng i rng rM else rM
+                            wM' = if isWriteKind (meKind ev) then addRng i rng wM else wM
+                         in (opq, rM', wM')
+                      PBParamElem i _ ->
+                        let rng = (Nothing, Nothing)
+                            rM' = if meKind ev /= MAWrite then addRng i rng rM else rM
+                            wM' = if isWriteKind (meKind ev) then addRng i rng wM else wM
+                         in (opq, rM', wM')
+                      _ -> (True, rM, wM)
+                  (isOpq, rMap, wMap) = foldl' step (False, IntMap.empty, IntMap.empty) evs
+               in FunEffectSummary False isOpq rMap wMap
+
+fixCallEvents ::
+  AnaEnv ->
+  MonadicFunDef m e params rets ->
+  HArgs (CSEExp e) params ->
+  [MemEvent]
+fixCallEvents env mfd callArgs =
+  case Map.lookup (mfdKey mfd) (aeFunSummaries env) of
+    Just fes
+      | not (fesHasSync fes) && not (fesOpaque fes) ->
+          projectMap MARead (fesReadParams fes) ++ projectMap MAWrite (fesWriteParams fes)
+    _ -> [opaqueEvent {meThreadPred = aePred env}]
+  where
+    projectMap kind mp =
+      concatMap (projectOne kind) (IntMap.toList mp)
+    projectOne kind (paramIdx, (calLo, calHi)) =
+      case hargsLookup paramIdx callArgs of
+        Nothing -> [opaqueEvent {meThreadPred = aePred env}]
+        Just (SomeCSEExp argE) ->
+          [ MemEvent
+              { meKind = kind,
+                meBase = pvBase pv,
+                meByteLo = (+) <$> ivLo (pvOff pv) <*> calLo,
+                meByteHi = (+) <$> ivHi (pvOff pv) <*> calHi,
+                meAccessBytes = 0,
+                meThreadPred = aePred env,
+                meIdxForm = TIFArbitrary
+              }
+            | pv <- Set.toList (evalPtrExp env argE)
+          ]
+
+isOpaqueFixCall :: AnaEnv -> MonadicFunDef m e params rets -> Bool
+isOpaqueFixCall env mfd =
+  case Map.lookup (mfdKey mfd) (aeFunSummaries env) of
+    Just fes -> fesHasSync fes || fesOpaque fes
+    Nothing -> True
 
 -- | Pre-scan local pointer 'CSERef's (e.g. ping-pong refs) and pointer-valued
 -- memory slots (e.g. BLIS shared panel slot) to a bounded fixed point.
@@ -1203,6 +1339,8 @@ evalPtrExp :: AnaEnv -> CSEExp e a -> PtrSet
 evalPtrExp env e = case e of
   ExpVar _ (VarId (VarParam i) _ _) ->
     Set.singleton (PtrVal (PBParam i) (idxConst 0))
+  ExpVar _ (VarId k@(VarLocalFun _ i) _ _) ->
+    Map.findWithDefault (Set.singleton (PtrVal (PBParam i) (idxConst 0))) k (aePtrVars env)
   ExpVar _ (VarId k _ _) ->
     Map.findWithDefault unknownPtrSet k (aePtrVars env)
   ExpOp _ tag imms _ _ args _ -> case (tag, args) of
@@ -1453,7 +1591,13 @@ sameThreadAccess hints u v
         -- Disjoint CPU balanced-remainder / integer-division chunk slices
         -- (covers scalar, SIMD vector, and tail loops on the same partition N).
         (TIFChunkSlice bo1 eb1 n1, TIFChunkSlice bo2 eb2 n2) ->
-          bo1 == bo2 && eb1 == eb2 && n1 == n2
+          eb1 == eb2
+            && n1 == n2
+            && let bMin = min bo1 bo2
+                   r1 = bo1 - bMin
+                   r2 = bo2 - bMin
+                in r1 + fromIntegral (meAccessBytes u) <= eb1
+                     && r2 + fromIntegral (meAccessBytes v) <= eb1
         -- Thread-0 scalar access at base offset b0 vs index-0 of thread-indexed access:
         -- only thread 0 ever touches [b0, b0 + a) in the thread-indexed form.
         (TIFConst b0, fv) ->
@@ -1857,7 +2001,7 @@ collectItemEvents env = \case
     StmComputedGoto {} -> (env, [opaqueEvent])
     StmCUDAAsk {} -> (env, [])
     StmSync {} -> (env, [])
-    StmFixCall {} -> (env, [opaqueEvent {meThreadPred = aePred env}])
+    StmFixCall _ mfd callArgs -> (env, fixCallEvents env mfd callArgs)
   ItemWithRefPtr _ vid b ->
     let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
      in (env, collectBlockAllEvents envIn b)
@@ -1992,7 +2136,7 @@ sinkLoadsBlock env0 extAfterWrites blk0 =
     isOpaqueOrControl = \case
       ItemStm (StmEffectVal _ EffOpaque _ _) -> True
       ItemStm (StmEffectUnit EffOpaque _ _) -> True
-      ItemStm (StmFixCall {}) -> True
+      ItemStm (StmFixCall _ mfd _) -> isOpaqueFixCall env0 mfd
       ItemStm (StmComputedGoto {}) -> True
       _ -> False
 
@@ -2112,7 +2256,7 @@ coalesceInBlock env0 extBefore extAfter blk0 =
         StmEffectUnit EffOpaque _ _ -> True
         StmWhile {} -> True
         StmComputedGoto {} -> True
-        StmFixCall {} -> True
+        StmFixCall _ mfd _ -> isOpaqueFixCall env0 mfd
         StmIf _ t f -> blockHasSync t || blockHasSync f
         StmRange _ _ _ _ b -> blockHasSync b
         StmSwitch _ cs defB -> blockHasSync defB || any (blockHasSync . snd) cs
@@ -2654,8 +2798,9 @@ solveAndRewriteSyncBlock hints isRoot blk0 =
           st' <- recordEvent env opaqueEvent st
           pure (env, st')
         StmCUDAAsk {} -> pure (env, st)
-        StmFixCall {} -> do
-          st' <- recordEvent env (opaqueEvent {meThreadPred = aePred env}) st
+        StmFixCall _ mfd callArgs -> do
+          let evs = fixCallEvents env mfd callArgs
+          st' <- foldlM' (\s ev -> recordEvent env ev s) st evs
           pure (env, st')
       ItemWithRefPtr _ vid b -> do
         let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}

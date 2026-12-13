@@ -25,7 +25,6 @@ import Janus.Tensor.Compile
 import Janus.Tensor.Compile.Cluster (ClusterPlan (..))
 import Janus.Tensor.Compile.ILP
   ( ILPConfig (..),
-    OptBackend (..),
     SomeRawNode (..),
     defaultCPUILPConfig,
     optimizeMultiToClusterPlan,
@@ -301,7 +300,7 @@ checkCheckmateMemoryBudgetAD = do
         defaultCompileConfig
           { ccUseParallel = True,
             ccParallelThreshold = 1,
-            ccOptBackend = OptILP defaultCPUILPConfig
+            ccILPConfig = defaultCPUILPConfig
           }
       planFree = optimizeMultiToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv nodes
       freeScratch = cpScratchBytes planFree
@@ -319,11 +318,10 @@ checkCheckmateMemoryBudgetAD = do
       cuBudgetCfg =
         defaultCUDACompileConfig
           { cudaBlockSize = 8,
-            cudaOptBackend =
-              OptILP
-                defaultCPUILPConfig
-                  { ilpMemoryBudgetBytes = Just tightBudget
-                  }
+            cudaILPConfig =
+              defaultCPUILPConfig
+                { ilpMemoryBudgetBytes = Just tightBudget
+                }
           }
 
   assertBool
@@ -355,7 +353,7 @@ checkScopedRematAndCSEIsolation :: Assertion
 checkScopedRematAndCSEIsolation = do
   bCfg <- getBuildCfg
   let cfg = defaultCompileConfig {ccUseParallel = True, ccParallelThreshold = 1}
-      ilpCfg = defaultCompileConfig {ccOptBackend = OptILP defaultCPUILPConfig, ccUseParallel = True}
+      ilpCfg = defaultCompileConfig {ccILPConfig = defaultCPUILPConfig, ccUseParallel = True}
       cuCfg = defaultCUDACompileConfig {cudaBlockSize = 8}
       xVec = VS.fromList [0.35, -0.55, 0.72, -0.25 :: Double]
       vVec = VS.fromList [0.4, -0.3, 0.6, 0.2 :: Double]

@@ -90,7 +90,6 @@ import Janus.Expression.Integral (ExpIntegral (..))
 import Janus.Tensor.Algebra (TensorScalar, TropicalMaxSR)
 import Janus.Tensor.Compile.ILP
   ( ILPConfig (..),
-    OptBackend (..),
     defaultCPUILPConfig,
   )
 import Janus.Tensor.Compile.ILP.Cost
@@ -272,7 +271,7 @@ mkBLISCompileConfig cpu choice =
       ccHardwareProfile = cpu,
       ccEnableSIMD = True,
       ccEnableTiling = True,
-      ccOptBackend = OptILP (defaultCPUILPConfig {ilpHardwareProfile = HWProfileCPU cpu}),
+      ccILPConfig = defaultCPUILPConfig {ilpHardwareProfile = HWProfileCPU cpu},
       ccScheduleOverride = Just (ClusterScheduleCPU (btcSchedule choice))
     }
 
@@ -884,7 +883,7 @@ calibrateILPCostModel buildCfg hw =
                 ccHardwareProfile = cpu,
                 ccEnableSIMD = True,
                 ccEnableTiling = True,
-                ccOptBackend = OptILP (defaultCPUILPConfig {ilpHardwareProfile = HWProfileCPU cpu})
+                ccILPConfig = defaultCPUILPConfig {ilpHardwareProfile = HWProfileCPU cpu}
               }
       -- Measure 192x192 Float GEMM for empirical peak FLOP/s
       gemmMs <- measureWinnerWallMs buildCfg 12 $ \nRunsE -> withJanusType @Float @BLISHostE $ do

@@ -36,6 +36,7 @@ module Janus.Tensor.Compile.ILP.Model
     extractFusionGraphMulti,
     Phase1Solution (..),
     solvePhase1Fusion,
+    solvePhase1Greedy,
   )
 where
 
@@ -116,6 +117,7 @@ import Janus.Tensor.Compile.ILP.Solver
   )
 import Janus.Tensor.Compile.Layout
   ( DiagMode (..),
+    PadSpec (..),
     TensorLayout (..),
     bandedDiagonalLayout,
     candidateLayoutsForShapeWithPrefs,
@@ -188,6 +190,7 @@ import Janus.Tensor.IR
 import Janus.Tensor.Index
   ( DimEnv,
     DimSpec (..),
+    IxIso (..),
     IxMorph (..),
     SIx (..),
     SomeSIx (..),
@@ -215,7 +218,10 @@ data ILPPhase1Config = ILPPhase1Config
     p1MaxClusterSize :: !Int,
     p1MaxHorizDegree :: !Int,
     p1TargetCUDA :: !Bool,
-    p1UseParallel :: !Bool
+    p1UseParallel :: !Bool,
+    -- | Barrier penalty (seconds per grid-wide sync barrier) for 'ExecGrid'
+    -- targets; @0.0@ for multi-kernel execution.
+    p1SyncPenalty :: !Double
   }
   deriving stock (Eq, Show)
 
@@ -1642,6 +1648,24 @@ buildPhase1MILP cfg fg = do
     -- If manifest (and not input), must execute as a cluster node
     when (fgnKind n /= NKInput) $
       addRowGe [(exU, 1.0), (mU, -1.0)] 0.0
+    -- Tightened upper bound on exec_u for inlinable non-root nodes:
+    -- exec_u <= m_u + sum(1 - x_e) + sum(1 - h_p)
+    -- <=> exec_u - m_u + sum x_e + sum h_p <= deg_x + deg_h
+    when (fgnKind n /= NKInput && fgnInlinable n && not (IS.member nid rootIds)) $ do
+      let incX =
+            [ xV
+              | ((a, b), xV) <- xPairs,
+                a == nid || b == nid
+            ]
+          incH =
+            [ hV
+              | ((a, b), hV) <- hPairs,
+                a == nid || b == nid
+            ]
+          degAll = length incX + length incH
+      addRowLe
+        ((exU, 1.0) : (mU, -1.0) : [(v, 1.0) | v <- incX <> incH])
+        (fromIntegral degAll)
 
   -- Track whether node v is inlined into ANY downstream consumer w (anyInlOut_v >= r_{v,w}).
   -- Whenever anyInlOut_v == 1, v's body executes outside v's own cluster (with an empty
@@ -1791,6 +1815,76 @@ buildPhase1MILP cfg fg = do
     addRowLe [(piV, 1.0), (piU, -1.0), (hV, -bigM)] 0.0
     addRowGe [(exU, 1.0), (hV, 1.0)] 1.0
     addRowGe [(exV, 1.0), (hV, 1.0)] 1.0
+
+  -- 6b. Barrier-level critical path objective for cooperative grid targets (ExecGrid):
+  --     Continuous wave depth variables (lambda_u, lamTau_u) and makespan L = max_u lambda_u
+  --     with objective term + (timeScale * p1SyncPenalty) * L. Same-size pointwise NKFor
+  --     chains, cluster-fused edges (x_uv = 0), and inlined edges (r_uv = 1) incur 0
+  --     barrier increment, biasing Phase 1 to fuse/inline along the critical sync path!
+  when (p1SyncPenalty cfg > 0.0) $ do
+    let syncCost = timeScale * p1SyncPenalty cfg
+    maxLamVar <- addContVar 0.0 (fromIntegral maxRank) syncCost
+    lamMap <- fmap IM.fromList $ forM_nodes nodes $ \n -> do
+      let nid = fgnId n
+      v <-
+        if fgnKind n == NKInput
+          then addContVar 0.0 0.0 0.0
+          else addContVar 0.0 (fromIntegral maxRank) 0.0
+      when (fgnKind n /= NKInput) $
+        addRowGe [(maxLamVar, 1.0), (v, -1.0)] 0.0
+      pure (nid, v)
+    lamTauMap <- fmap IM.fromList $ forM_nodes nodes $ \n -> do
+      v <- addContVar 0.0 (fromIntegral (maxRank + 1)) 0.0
+      pure (fgnId n, v)
+    forM_ edges $ \e -> do
+      let u = fgeSrc e
+          v = fgeDst e
+          key = (u, v)
+          srcN = fgNodes fg IM.! u
+          dstN = fgNodes fg IM.! v
+          lamU = lamMap IM.! u
+          lamV = lamMap IM.! v
+          ltU = lamTauMap IM.! u
+          ltV = lamTauMap IM.! v
+          mX = Map.lookup key xMap
+          mR = Map.lookup key rMap
+          samePt =
+            fgeCanCluster e
+              && fgnKind srcN == NKFor
+              && fgnKind dstN == NKFor
+              && fgnNumElems srcN == fgnNumElems dstN
+          bothTinySerial =
+            not (p1TargetCUDA cfg)
+              && fgnNumElems srcN < 1024
+              && fgnNumElems dstN < 1024
+              && fgnKind srcN /= NKIterate
+              && fgnKind dstN /= NKIterate
+          stepInc = if samePt || bothTinySerial then 0.0 else 1.0
+      when (fgnKind srcN /= NKInput) $ do
+        case mR of
+          Just rV -> do
+            addRowGe [(ltV, 1.0), (lamU, -1.0), (rV, bigM)] stepInc
+            addRowGe [(ltV, 1.0), (ltU, -1.0), (rV, -bigM)] (negate bigM)
+          Nothing ->
+            addRowGe [(ltV, 1.0), (lamU, -1.0)] stepInc
+        case (mX, mR) of
+          (Just xV, Just rV) -> do
+            addRowGe [(lamV, 1.0), (lamU, -1.0), (xV, negate stepInc), (rV, bigM)] 0.0
+            addRowLe [(lamV, 1.0), (lamU, -1.0), (xV, -bigM), (rV, -bigM)] 0.0
+            addRowGe [(lamV, 1.0), (ltU, -1.0), (rV, -bigM)] (negate bigM)
+          (Just xV, Nothing) -> do
+            addRowGe [(lamV, 1.0), (lamU, -1.0), (xV, negate stepInc)] 0.0
+            addRowLe [(lamV, 1.0), (lamU, -1.0), (xV, -bigM)] 0.0
+          (Nothing, Just rV) -> do
+            addRowGe [(lamV, 1.0), (lamU, -1.0), (rV, bigM)] stepInc
+            addRowGe [(lamV, 1.0), (ltU, -1.0), (rV, -bigM)] (negate bigM)
+          (Nothing, Nothing) ->
+            addRowGe [(lamV, 1.0), (lamU, -1.0)] stepInc
+    forM_ (Map.toList hMap) $ \((u, v), hV) -> do
+      let lamU = lamMap IM.! u
+          lamV = lamMap IM.! v
+      addRowLe [(lamU, 1.0), (lamV, -1.0), (hV, -bigM)] 0.0
+      addRowLe [(lamV, 1.0), (lamU, -1.0), (hV, -bigM)] 0.0
 
   -- 7. Anchor mutual exclusion within each domain (ensuring at most 1 NContract /
   --    NRunST / CUDA NAssocScan and no mixed Scan+Scatter in the same cluster!)
@@ -2204,6 +2298,76 @@ buildPhase1MILP cfg fg = do
                 addEdgeReadPen n dstN d dims baseReadC effReads mX mR lay (Just lVar) Nothing prefAx
         pure (nid, layVars)
 
+  -- 9b. Zero-copy layout-matching 2D transpose credit: when layout optimization
+  --     gives a 2D producer and its pure 2D transpose consumer opposite unpadded
+  --     layouts ([0,1] vs [1,0]), eliminateLayoutMatchingTransposes deletes the
+  --     transpose cluster at zero cost. Credit -(write + launch + read) in the
+  --     Phase-1 objective using continuous variables (0 new binaries!).
+  when (p1EnableLayoutOpt cfg) $ do
+    let findUnpadded2D isCol lvs =
+          let wantPerm = if isCol then [1, 0] else [0, 1]
+           in case [v | (LayoutStrided perm pads, v) <- lvs, perm == wantPerm, all (== PadNone) (take 2 pads)] of
+                (v : _) -> Just v
+                [] -> Nothing
+        isPureSwapIx :: forall k. Int -> IxExpr k -> Bool
+        isPureSwapIx ixVar = goIx
+          where
+            isFstV :: forall m. IxExpr m -> Bool
+            isFstV = \case
+              RIxFst (RIxVar v _) -> v == ixVar
+              RIxTag _ a -> isFstV a
+              RIxUntag a -> isFstV a
+              RIxApplyIso (IsoRefl _) a -> isFstV a
+              _ -> False
+            isSndV :: forall m. IxExpr m -> Bool
+            isSndV = \case
+              RIxSnd (RIxVar v _) -> v == ixVar
+              RIxTag _ a -> isSndV a
+              RIxUntag a -> isSndV a
+              RIxApplyIso (IsoRefl _) a -> isSndV a
+              _ -> False
+            goIx :: forall m. IxExpr m -> Bool
+            goIx = \case
+              RIxApplyIso (IsoSwap _ _) (RIxVar v _) -> v == ixVar
+              RIxPair a b -> isSndV a && isFstV b
+              RIxTag _ a -> goIx a
+              RIxUntag a -> goIx a
+              RIxApplyIso (IsoRefl _) a -> goIx a
+              _ -> False
+    forM_ nodes $ \n -> do
+      let nid = fgnId n
+      when (fgnKind n == NKFor && not (IS.member nid rootIds) && length (fgnDims n) == 2) $
+        case fgnRaw n of
+          SomeRawNode (NFor _ (SIxProd _ _) ixVar (EIndex _ _srcN ix))
+            | isPureSwapIx ixVar ix ->
+                case [fgeSrc e | e <- IM.findWithDefault [] nid inEdgeAdj] of
+                  [srcId]
+                    | let srcNd = fgNodes fg IM.! srcId,
+                      fgnKind srcNd /= NKInput,
+                      length (fgnDims srcNd) == 2,
+                      fgnDims srcNd == reverse (fgnDims n) -> do
+                        let srcLVs = IM.findWithDefault [] srcId layoutPairs
+                            dstLVs = IM.findWithDefault [] nid layoutPairs
+                            credit = writeCostOf n + launchCostOf n + readCostOf srcNd n 1.0
+                            mT = mMap IM.! nid
+                        when (credit > 1.0e-9) $ do
+                          zVars <- fmap catMaybes $
+                            sequence
+                              [ case (findUnpadded2D sCol srcLVs, findUnpadded2D dCol dstLVs) of
+                                  (Just sv, Just dv) -> do
+                                    z <- addContVar 0.0 1.0 (negate credit)
+                                    addRowLe [(z, 1.0), (sv, -1.0)] 0.0
+                                    addRowLe [(z, 1.0), (dv, -1.0)] 0.0
+                                    addRowLe [(z, 1.0), (mT, -1.0)] 0.0
+                                    pure (Just z)
+                                  _ -> pure Nothing
+                                | (sCol, dCol) <- [(True, False), (False, True)]
+                              ]
+                          when (length zVars == 2) $
+                            addRowLe [(z, 1.0) | z <- zVars] 1.0
+                  _ -> pure ()
+          _ -> pure ()
+
   pure
     Phase1Vars
       { pvX = xMap,
@@ -2598,6 +2762,157 @@ splitFusionGraphWCCs fg
                 | comp <- rawComps
               ]
 
+data Phase1Decoded = Phase1Decoded
+  { pdExec :: !(Int -> Bool),
+    pdManifest :: !(Int -> Bool),
+    pdInlined :: !(Int -> Int -> Bool),
+    pdClusterFused :: !(Int -> Int -> Bool),
+    pdPi :: !(Int -> Double),
+    pdEvalMult :: !(Int -> Double),
+    pdChosenTree :: !(FGNode -> Maybe ContractTreeCandidate),
+    pdChosenLayoutsList :: ![(Digest, [Int], TensorLayout)],
+    pdNumInlined :: !Int,
+    pdNumFused :: !Int,
+    pdObjective :: !Double,
+    pdSolveTimeMs :: !Double,
+    pdMipGap :: !Double,
+    pdNumCols :: !Int,
+    pdNumRows :: !Int,
+    pdIsOptimal :: !Bool
+  }
+
+-- | Fast, deterministic, zero-solver greedy Phase-1 fusion decoder
+-- (replaces classic local beta-fusion & serves as both 'ILPTierGreedy'
+-- and the guaranteed-feasible fallback).
+solvePhase1Greedy ::
+  ILPPhase1Config ->
+  FusionGraph ->
+  Either String Phase1Solution
+solvePhase1Greedy cfg fg =
+  let nodes = IM.elems (fgNodes fg)
+      nodeMap = fgNodes fg
+      edges = fgEdges fg
+      rootIds = fgRootIds fg
+      outAdjAll =
+        foldl'
+          (\m e -> IM.insertWith (++) (fgeSrc e) [e] m)
+          IM.empty
+          edges
+      isForcedManifest n =
+        fgnKind n == NKInput
+          || IS.member (fgnId n) rootIds
+          || fgnKind n == NKKernelPrim
+          || fgnKind n == NKIterate
+          || fgnKind n == NKRunSTMulti
+          || fgnKind n == NKRunAccum
+          || fgnKind n == NKScatter
+      isSingletonKind k = k `elem` [NKRunAccum, NKRunSTMulti, NKKernelPrim, NKIterate]
+      -- Inline zero-copy views and cheap single-consumer non-clusterable expressions
+      -- (matching classic local beta-fusion for reindexes/broadcasts/single-use tables).
+      greedyInlinedViews =
+        IS.fromList
+          [ fgnId n
+            | n <- nodes,
+              not (isForcedManifest n),
+              fgnInlinable n,
+              let outs = IM.findWithDefault [] (fgnId n) outAdjAll,
+              not (null outs),
+              all fgeCanInline outs,
+              fgnIsContigView n
+                || ( case outs of
+                       [e] ->
+                         not (fgeCanCluster e)
+                           && fgeMult e <= 1.05
+                           && fgnAstSize n <= 48
+                           && not (fgnHasExpensiveOp n)
+                       _ -> False
+                   )
+          ]
+      -- Vertical single-consumer fusion into same-domain downstream nodes,
+      -- bounded by p1MaxClusterSize to prevent runaway clusters.
+      maxSz = max 1 (p1MaxClusterSize cfg)
+      (greedyFusedEdges, _) =
+        foldl'
+          ( \(fSet, szMap) n ->
+              let u = fgnId n
+               in if isForcedManifest n
+                    || IS.member u greedyInlinedViews
+                    || nodeAnchorClass (p1TargetCUDA cfg) n /= AnchorNone
+                    then (fSet, szMap)
+                    else case IM.findWithDefault [] u outAdjAll of
+                      [e]
+                        | fgeCanCluster e ->
+                            let v = fgeDst e
+                                dstN = nodeMap IM.! v
+                                szU = IM.findWithDefault 1 u szMap
+                                szV = IM.findWithDefault 1 v szMap
+                             in if not (IS.member v greedyInlinedViews)
+                                  && not (isSingletonKind (fgnKind dstN))
+                                  && szU + szV <= maxSz
+                                  then (Set.insert (u, v) fSet, IM.insert v (szU + szV) szMap)
+                                  else (fSet, szMap)
+                      _ -> (fSet, szMap)
+          )
+          (Set.empty, IM.empty)
+          nodes
+      greedyFusedSrcs = IS.fromList [u | (u, _) <- Set.toList greedyFusedEdges]
+      isExec nid =
+        case IM.lookup nid nodeMap of
+          Just n -> fgnKind n /= NKInput && not (IS.member nid greedyInlinedViews)
+          Nothing -> False
+      isMan nid =
+        case IM.lookup nid nodeMap of
+          Just n ->
+            isForcedManifest n
+              || (not (IS.member nid greedyFusedSrcs) && not (IS.member nid greedyInlinedViews))
+          Nothing -> False
+      -- Compute topological pi respecting fused components:
+      -- find the sink representative of each vertical chain, then longest path on the DAG.
+      repOf u =
+        case [v | e <- IM.findWithDefault [] u outAdjAll, let v = fgeDst e, Set.member (u, v) greedyFusedEdges] of
+          (v : _) -> repOf v
+          [] -> u
+      piMap =
+        let -- Contract edges onto chain representatives; topological longest path
+            step acc n =
+              let nid = fgnId n
+                  r = repOf nid
+                  preds =
+                    [ repOf (fgeSrc e)
+                      | e <- edges,
+                        fgeDst e == nid,
+                        let sr = repOf (fgeSrc e),
+                        sr /= r,
+                        fgnKind (nodeMap IM.! fgeSrc e) /= NKInput
+                    ]
+                  rank0 = IM.findWithDefault (0 :: Int) r acc
+                  rank1 = foldl' (\best p -> max best (1 + IM.findWithDefault 0 p acc)) rank0 preds
+               in IM.insert r rank1 acc
+            repRanks = foldl' step IM.empty nodes
+         in IM.fromList [(fgnId n, fromIntegral (IM.findWithDefault 0 (repOf (fgnId n)) repRanks) :: Double) | n <- nodes]
+      numInl = length [() | e <- edges, IS.member (fgeSrc e) greedyInlinedViews]
+      numFused = Set.size greedyFusedEdges
+      decoded =
+        Phase1Decoded
+          { pdExec = isExec,
+            pdManifest = isMan,
+            pdInlined = \u _ -> IS.member u greedyInlinedViews,
+            pdClusterFused = \u v -> Set.member (u, v) greedyFusedEdges || Set.member (v, u) greedyFusedEdges,
+            pdPi = \nid -> IM.findWithDefault 0.0 nid piMap,
+            pdEvalMult = \nid -> if isExec nid then 1.0 else 0.0,
+            pdChosenTree = \n -> case fgnContractTreeCands n of (c0 : _) -> Just c0; [] -> Nothing,
+            pdChosenLayoutsList = [],
+            pdNumInlined = numInl,
+            pdNumFused = numFused,
+            pdObjective = 0.0,
+            pdSolveTimeMs = 0.0,
+            pdMipGap = 0.0,
+            pdNumCols = 0,
+            pdNumRows = 0,
+            pdIsOptimal = False
+          }
+   in decodePhase1Solution cfg 0 fg decoded
+
 solvePhase1Single ::
   ILPPhase1Config ->
   Int ->
@@ -2606,8 +2921,7 @@ solvePhase1Single ::
 solvePhase1Single cfg cidBase fg = do
   let (vars, prob) = runMILPBuilderWith HighsMinimize (buildPhase1MILP cfg fg)
   sol <- solveMILP (p1SolverConfig cfg) prob
-  let hwCm = costModelFromHardware (p1HardwareProfile cfg)
-      chosenContractCtc :: FGNode -> Maybe ContractTreeCandidate
+  let chosenContractCtc :: FGNode -> Maybe ContractTreeCandidate
       chosenContractCtc n =
         case IM.lookup (fgnId n) (pvTree vars) of
           Just opts@((c0, _) : _) ->
@@ -2617,6 +2931,56 @@ solvePhase1Single cfg cidBase fg = do
           _ -> case fgnContractTreeCands n of
             (c0 : _) -> Just c0
             [] -> Nothing
+      pickChosen [] = Nothing
+      pickChosen [(l, _)] = Just l
+      pickChosen opts@((l0, _) : _) =
+        case [l | (l, v) <- opts, varBool sol v] of
+          (l : _) -> Just l
+          [] -> Just l0
+      chosenLayoutsList =
+        [ (fgnDigest n, fgnDims n, lay)
+          | n <- IM.elems (fgNodes fg),
+            let nid = fgnId n,
+            let layOpts = IM.findWithDefault [] nid (pvLayout vars),
+            Just lay <- [pickChosen layOpts],
+            not (layoutIsRowMajor (length (fgnDims n)) lay) || isJust (fgnLayoutHint n)
+        ]
+      decoded =
+        Phase1Decoded
+          { pdExec = \nid -> varBool sol (pvExec vars IM.! nid),
+            pdManifest = \nid -> varBool sol (pvM vars IM.! nid),
+            pdInlined = \u v -> maybe False (varBool sol) (Map.lookup (u, v) (pvR vars)),
+            pdClusterFused = \u v ->
+              maybe False (not . varBool sol) (Map.lookup (u, v) (pvX vars))
+                || maybe False (not . varBool sol) (Map.lookup (v, u) (pvX vars))
+                || maybe False (not . varBool sol) (Map.lookup (u, v) (pvH vars))
+                || maybe False (not . varBool sol) (Map.lookup (v, u) (pvH vars)),
+            pdPi = \nid -> varValue sol (pvPi vars IM.! nid),
+            pdEvalMult = \nid -> varValue sol (pvEval vars IM.! nid),
+            pdChosenTree = chosenContractCtc,
+            pdChosenLayoutsList = chosenLayoutsList,
+            pdNumInlined = length [() | v <- Map.elems (pvR vars), varBool sol v],
+            pdNumFused =
+              length [() | v <- Map.elems (pvX vars), not (varBool sol v)]
+                + length [() | v <- Map.elems (pvH vars), not (varBool sol v)],
+            pdObjective = msObjective sol,
+            pdSolveTimeMs = msSolveTimeMs sol,
+            pdMipGap = msMipGap sol,
+            pdNumCols = msNumCols sol,
+            pdNumRows = msNumRows sol,
+            pdIsOptimal = msStatus sol == HighsOptimal
+          }
+  decodePhase1Solution cfg cidBase fg decoded
+
+decodePhase1Solution ::
+  ILPPhase1Config ->
+  Int ->
+  FusionGraph ->
+  Phase1Decoded ->
+  Either String Phase1Solution
+decodePhase1Solution cfg cidBase fg dec = do
+  let hwCm = costModelFromHardware (p1HardwareProfile cfg)
+      chosenContractCtc = pdChosenTree dec
       nodeFlops n =
         case fgnKind n of
           NKInput -> 0.0
@@ -2629,31 +2993,17 @@ solvePhase1Single cfg cidBase fg = do
                     pmFlops (evalTreeMetrics hwCm (fromContractSpec (fgDimEnv fg) spec) tr)
                   _ -> fromIntegral (fgnNumElems n) * fgnComputeCost n
           _ ->
-            let mult = varValue sol (pvEval vars IM.! fgnId n)
+            let mult = pdEvalMult dec (fgnId n)
              in max 0.0 mult * fromIntegral (fgnNumElems n) * fgnComputeCost n
-      (clusters, clusterWorkMap) = reconstructClusters cfg cidBase fg sol vars chosenContractCtc nodeFlops
+      (clusters, clusterWorkMap) = reconstructClusters cfg cidBase fg dec chosenContractCtc nodeFlops
       written = Set.fromList [d | cl <- clusters, (d, _, _) <- clusterManifestOutputs cl]
       needed = Set.unions [clusterDeps (fgAliases fg) cl | cl <- clusters]
       missing = Set.difference needed written
-      numInl = length [() | v <- Map.elems (pvR vars), varBool sol v]
-      numFused =
-        length [() | v <- Map.elems (pvX vars), not (varBool sol v)]
-          + length [() | v <- Map.elems (pvH vars), not (varBool sol v)]
       chosenLayoutsList =
-        [ (fgnDigest n, fgnDims n, lay)
-          | n <- IM.elems (fgNodes fg),
-            let nid = fgnId n,
-            Set.member (fgnDigest n) written,
-            let layOpts = IM.findWithDefault [] nid (pvLayout vars),
-            Just lay <- [pickChosen layOpts],
-            not (layoutIsRowMajor (length (fgnDims n)) lay) || isJust (fgnLayoutHint n)
+        [ (d, ds, l)
+          | (d, ds, l) <- pdChosenLayoutsList dec,
+            Set.member d written
         ]
-      pickChosen [] = Nothing
-      pickChosen [(l, _)] = Just l
-      pickChosen opts@((l0, _) : _) =
-        case [l | (l, v) <- opts, varBool sol v] of
-          (l : _) -> Just l
-          [] -> Just l0
       chosenLayouts = Map.fromList [(d, l) | (d, _, l) <- chosenLayoutsList]
       chosenDims = Map.fromList [(d, ds) | (d, ds, _) <- chosenLayoutsList]
       resolveAlias0 d =
@@ -2692,15 +3042,15 @@ solvePhase1Single cfg cidBase fg = do
           [ physBytesOf n
             | n <- IM.elems (fgNodes fg),
               fgnKind n /= NKInput,
-              varBool sol (pvM vars IM.! fgnId n)
+              pdManifest dec (fgnId n)
           ]
       readBytes =
         sum
           [ let srcN = fgNodes fg IM.! fgeSrc e
                 dstN = fgNodes fg IM.! fgeDst e
-                inlined = maybe False (varBool sol) (Map.lookup (fgeSrc e, fgeDst e) (pvR vars))
-                fused = maybe False (not . varBool sol) (Map.lookup (fgeSrc e, fgeDst e) (pvX vars))
-                dstExec = varBool sol (pvExec vars IM.! fgeDst e)
+                inlined = pdInlined dec (fgeSrc e) (fgeDst e)
+                fused = pdClusterFused dec (fgeSrc e) (fgeDst e)
+                dstExec = pdExec dec (fgeDst e)
              in if dstExec && not inlined && not fused
                   then
                     fromIntegral (fgnElemBytes srcN)
@@ -2719,14 +3069,14 @@ solvePhase1Single cfg cidBase fg = do
             p1ClusterWork = clusterWorkMap,
             p1Layouts = chosenLayouts,
             p1LayoutDims = chosenDims,
-            p1Objective = msObjective sol,
-            p1NumInlined = numInl,
-            p1NumFused = numFused,
-            p1SolveTimeMs = msSolveTimeMs sol,
-            p1MipGap = msMipGap sol,
-            p1NumCols = msNumCols sol,
-            p1NumRows = msNumRows sol,
-            p1IsOptimal = msStatus sol == HighsOptimal,
+            p1Objective = pdObjective dec,
+            p1NumInlined = pdNumInlined dec,
+            p1NumFused = pdNumFused dec,
+            p1SolveTimeMs = pdSolveTimeMs dec,
+            p1MipGap = pdMipGap dec,
+            p1NumCols = pdNumCols dec,
+            p1NumRows = pdNumRows dec,
+            p1IsOptimal = pdIsOptimal dec,
             p1EstTotalFlops = estTotalFlops,
             p1EstMemoryBytes = estMemBytes
           }
@@ -2737,28 +3087,22 @@ reconstructClusters ::
   ILPPhase1Config ->
   Int ->
   FusionGraph ->
-  MILPSolution ->
-  Phase1Vars ->
+  Phase1Decoded ->
   (FGNode -> Maybe ContractTreeCandidate) ->
   (FGNode -> Double) ->
   ([FusedCluster], IM.IntMap Double)
-reconstructClusters cfg cidBase fg sol vars chosenContractCtc nodeFlops =
+reconstructClusters cfg cidBase fg dec chosenContractCtc nodeFlops =
   let nodeMap = fgNodes fg
       executedIds =
         [ fgnId n
           | n <- IM.elems nodeMap,
             fgnKind n /= NKInput,
-            varBool sol (pvExec vars IM.! fgnId n)
+            pdExec dec (fgnId n)
         ]
-      isManifest nid = varBool sol (pvM vars IM.! nid)
-      isInlined u v =
-        maybe False (varBool sol) (Map.lookup (u, v) (pvR vars))
-      isClusterFused u v =
-        maybe False (not . varBool sol) (Map.lookup (u, v) (pvX vars))
-          || maybe False (not . varBool sol) (Map.lookup (v, u) (pvX vars))
-          || maybe False (not . varBool sol) (Map.lookup (u, v) (pvH vars))
-          || maybe False (not . varBool sol) (Map.lookup (v, u) (pvH vars))
-      piOf nid = varValue sol (pvPi vars IM.! nid)
+      isManifest = pdManifest dec
+      isInlined = pdInlined dec
+      isClusterFused = pdClusterFused dec
+      piOf = pdPi dec
 
       -- Group executed nodes by domain and partition into connected components
       -- of fused edges (x == 0 or h == 0), then order by continuous cluster rank pi.

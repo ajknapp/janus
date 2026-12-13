@@ -569,7 +569,9 @@ unOpVectorizable = \case
   UFloor -> True
   UCeil -> True
   UTrunc -> True
-  URound -> True
+  -- C99 round() rounds half away from zero, whereas SIMD vroundNearest uses
+  -- IEEE round-to-nearest-even; keep URound scalar for exact parity.
+  URound -> False
   UConj -> True
   _ -> False
 

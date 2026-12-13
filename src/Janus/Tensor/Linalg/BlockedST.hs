@@ -506,15 +506,13 @@ choleskyBlockedST uplo aTab
               diagVal <- letValST diag
               invD <- letValST invDiag
               writeMat2 lMut j j (fromRealE diagVal)
-              parForST_ @n $ \iIx -> do
-                let i = ixOrd iIx
-                whenST ((i .> j) .&& (i .< r0)) $ do
-                  acc <- newTRef (0 :: Expr a)
-                  forRangeST k0 j $ \p -> do
-                    cur <- readTRef acc
-                    writeTRef acc (cur + readMat2 lMut i p * conjE (readMat2 lMut j p))
-                  s <- readTRef acc
-                  writeMat2 lMut i j (scaleRealE invD (readMat2 lMut i j - s))
+              forRangeST (j + 1) r0 $ \i -> do
+                acc <- newTRef (0 :: Expr a)
+                forRangeST k0 j $ \p -> do
+                  cur <- readTRef acc
+                  writeTRef acc (cur + readMat2 lMut i p * conjE (readMat2 lMut j p))
+                s <- readTRef acc
+                writeMat2 lMut i j (scaleRealE invD (readMat2 lMut i j - s))
           UpperTri ->
             forRangeST k0 r0 $ \i -> do
               accD <- newTRef (0 :: Expr (RealPart a))
@@ -528,15 +526,13 @@ choleskyBlockedST uplo aTab
               diagVal <- letValST diag
               invD <- letValST invDiag
               writeMat2 lMut i i (fromRealE diagVal)
-              parForST_ @n $ \jIx -> do
-                let j = ixOrd jIx
-                whenST ((j .> i) .&& (j .< r0)) $ do
-                  acc <- newTRef (0 :: Expr a)
-                  forRangeST k0 i $ \p -> do
-                    cur <- readTRef acc
-                    writeTRef acc (cur + conjE (readMat2 lMut p i) * readMat2 lMut p j)
-                  s <- readTRef acc
-                  writeMat2 lMut i j (scaleRealE invD (readMat2 lMut i j - s))
+              forRangeST (i + 1) r0 $ \j -> do
+                acc <- newTRef (0 :: Expr a)
+                forRangeST k0 i $ \p -> do
+                  cur <- readTRef acc
+                  writeTRef acc (cur + conjE (readMat2 lMut p i) * readMat2 lMut p j)
+                s <- readTRef acc
+                writeMat2 lMut i j (scaleRealE invD (readMat2 lMut i j - s))
     -- Zero strictly inactive triangle and zero imaginary part of Hermitian diagonal
     let isComplexDiag = isNothing (eqT @a @(RealPart a))
     parForST_ @n $ \iIx -> do
@@ -681,13 +677,11 @@ luFactorBlockedST aTab =
               pp <- readMTab permMut (IxOrd piv)
               writeMTab permMut (IxOrd k) pp
               writeMTab permMut (IxOrd piv) pk
-              parForST_ @n $ \cIx -> do
-                let c = ixOrd cIx
-                whenST ((c .>= k0) .&& (c .< r0)) $ do
-                  v1 <- readMTab luMut (matIx k c)
-                  v2 <- readMTab luMut (matIx piv c)
-                  writeMat2 luMut k c v2
-                  writeMat2 luMut piv c v1
+              forRangeST k0 r0 $ \c -> do
+                v1 <- readMTab luMut (matIx k c)
+                v2 <- readMTab luMut (matIx piv c)
+                writeMat2 luMut k c v2
+                writeMat2 luMut piv c v1
             diag <- readMTab luMut (matIx k k)
             whenST (l1NormE diag .> 0) $
               parForST_ @n $ \iIx -> do

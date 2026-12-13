@@ -293,7 +293,7 @@ interpCSEMWith ::
   m out
 interpCSEMWith tfm finish env0 (CSEM buildFn) =
   let (_, tree) = buildFn tfm 0
-   in interpProgTreeWith tfm finish env0 tree
+   in interpProgTreeWith tfm finish env0 (optimizeSyncProgTree tfm False tree)
 
 interpBlock ::
   forall m e.

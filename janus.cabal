@@ -201,6 +201,7 @@ library
                       Janus.Tensor.Lower.CPU.Grid
                       Janus.Tensor.Lower.CUDA
                       Janus.Tensor.Lower.CUDA.Kernels
+                      Janus.Tensor.Lower.GridProgram
                       Janus.Tensor.Lower.GridSync
                       Janus.Tensor.Lower.Vectorize
                       Janus.Tensor.PRNG

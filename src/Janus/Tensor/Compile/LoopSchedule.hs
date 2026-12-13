@@ -10,6 +10,10 @@ module Janus.Tensor.Compile.LoopSchedule
   ( -- * Axis Roles & Traversal Orders
     AxisRole (..),
     TileTraversalOrder (..),
+    PartKind (..),
+    ThreadMap (..),
+    ClusterExecPlan (..),
+    defaultClusterExecPlan,
 
     -- * CPU & GPU Micro-Schedules
     CPUMicroSchedule (..),
@@ -48,6 +52,47 @@ data TileTraversalOrder
   | TravHilbert
   | TravWavefront
   deriving stock (Eq, Ord, Show, Read, Enum, Bounded, Lift)
+
+-- | 1D parallel iteration partition scheme across grid threads.
+data PartKind
+  = -- | Contiguous balanced chunks (canonical CPU Argobots grid mapping).
+    PartContig
+  | -- | Grid-stride interleaved mapping (canonical CUDA coalesced mapping).
+    PartGridStride
+  deriving stock (Eq, Ord, Show, Read, Enum, Bounded, Lift)
+
+-- | Explicit thread-mapping strategy shared by lowering and hazard analysis so
+-- wave scheduling ('Janus.Tensor.Lower.GridSync') and executors never drift.
+data ThreadMap
+  = -- | Executed strictly on lead thread 0 (@globalTid == 0@).
+    TMLead0
+  | -- | Flat 1D partition over @nElems@ using 'PartKind'.
+    TMGridFlat !Int !PartKind
+  | -- | Block-per-row cooperative shared-memory mapping @(outerDim, blockDim)@.
+    TMBlockPerRow !Int !Int
+  | -- | Single-CTA block-0 execution over @nElems@.
+    TMBlock0 !Int
+  | -- | Full cooperative grid execution (e.g. BLIS, cooperative ST, reductions).
+    TMCoop
+  deriving stock (Eq, Ord, Show, Read, Lift)
+
+-- | Lowering-independent execution summary for a single 'FusedCluster'.
+data ClusterExecPlan = ClusterExecPlan
+  { cepThreadMap :: !ThreadMap,
+    cepUseCoopReduce :: !Bool,
+    cepBlock0Only :: !Bool,
+    cepThread0Only :: !Bool
+  }
+  deriving stock (Eq, Ord, Show, Read, Lift)
+
+defaultClusterExecPlan :: ClusterExecPlan
+defaultClusterExecPlan =
+  ClusterExecPlan
+    { cepThreadMap = TMCoop,
+      cepUseCoopReduce = False,
+      cepBlock0Only = False,
+      cepThread0Only = False
+    }
 
 -- | Per-cluster CPU loop-nest, multi-level cache tiling, BLIS packing,
 -- register microkernel, SIMD vectorization, unrolling, and parallelism plan.

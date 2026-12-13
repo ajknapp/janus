@@ -483,8 +483,10 @@ gridBLISDispatch ::
   e Int64 -> -- globalTid
   e Int64 -> -- nThreads
   e (Ptr (Ptr Word8)) -> -- shared pointer broadcast array (8 slots = 64B) in grid scratch tail
+  e (Ptr Word8) -> -- static shared BLIS panel arena (3 slots x blisSlotBytes)
+  Int -> -- blisSlotBytes (0 disables static arena)
   BLISDispatch m e
-gridBLISDispatch maxW gTid nThr ptrSlots =
+gridBLISDispatch maxW gTid nThr ptrSlots blisArena blisSlotBytes =
   BLISDispatch
     { bdRunRange = \_ lo hi grain args body ->
         gridDispatchRange gTid nThr lo hi grain (\wid cLo cHi -> body wid cLo cHi args),
@@ -499,16 +501,21 @@ gridBLISDispatch maxW gTid nThr ptrSlots =
         withJanusType @a @e $
           withJanusType @(Ptr Word8) @e $ do
             let nBytes = max 64 (nElems * sizeOf (undefined :: a))
-                slotP = ptrIndex ptrSlots (fromIntegral slotIdx)
-            whenM_ (gTid `eq` 0) $ do
-              p <- scratchAcquire (fromIntegral nBytes)
-              poke slotP (fromVoidPtr p)
-            syncGrid
-            pRaw <- peek slotP
-            k (fromVoidPtr (toVoidPtr pRaw))
-            syncGrid
-            whenM_ (gTid `eq` 0) $
-              scratchRelease (toVoidPtr pRaw),
+            if slotIdx >= 0 && slotIdx < 3 && nBytes <= blisSlotBytes
+              then
+                let pOff = ptrAdd blisArena (fromIntegral (slotIdx * blisSlotBytes))
+                 in k (fromVoidPtr (toVoidPtr pOff))
+              else do
+                let slotP = ptrIndex ptrSlots (fromIntegral slotIdx)
+                whenM_ (gTid `eq` 0) $ do
+                  p <- scratchAcquire (fromIntegral nBytes)
+                  poke slotP (fromVoidPtr p)
+                syncGrid
+                pRaw <- peek slotP
+                k (fromVoidPtr (toVoidPtr pRaw))
+                syncGrid
+                whenM_ (gTid `eq` 0) $
+                  scratchRelease (toVoidPtr pRaw),
       bdMaxWorkers = max 1 maxW,
       bdIsCoopGrid = True
     }
@@ -522,10 +529,12 @@ gridBLISDispatchSIMD ::
   e Int64 ->
   e Int64 ->
   e (Ptr (Ptr Word8)) ->
+  e (Ptr Word8) ->
+  Int ->
   BLISDispatchSIMD m e
-gridBLISDispatchSIMD maxW gTid nThr ptrSlots =
+gridBLISDispatchSIMD maxW gTid nThr ptrSlots blisArena blisSlotBytes =
   BLISDispatchSIMD
-    { bdsBase = gridBLISDispatch maxW gTid nThr ptrSlots,
+    { bdsBase = gridBLISDispatch maxW gTid nThr ptrSlots blisArena blisSlotBytes,
       bdsRunRangeSIMD = \_ lo hi grain args body ->
         gridDispatchRange gTid nThr lo hi grain (\wid cLo cHi -> body wid cLo cHi args),
       bdsRunRangeSIMDNoSync = \_ lo hi grain args body ->

@@ -81,7 +81,7 @@ import Janus.Tensor.AD.Types
     withDiffScalar,
   )
 import Janus.Tensor.Algebra (TensorScalar)
-import Janus.Tensor.Compile.ILP (ILPConfig (..), OptBackend (..), defaultCPUILPConfig)
+import Janus.Tensor.Compile.ILP (ILPConfig (..), ILPOptTier (..), defaultCPUILPConfig)
 import Janus.Tensor.DSL
   ( HNodesDSL (..),
     IxExpr (IxUnit),
@@ -309,7 +309,7 @@ checkpointScanIx stride initE xs stepFn =
 -- scratchpad memory budget in bytes.
 withMemoryBudget :: Int -> CompileConfig -> CompileConfig
 withMemoryBudget budgetBytes cfg =
-  let ilpCfg = case ccOptBackend cfg of
-        OptILP c -> c {ilpMemoryBudgetBytes = Just budgetBytes}
-        OptClassic -> defaultCPUILPConfig {ilpMemoryBudgetBytes = Just budgetBytes}
-   in cfg {ccOptBackend = OptILP ilpCfg}
+  let ilpCfg = case ilpOptTier (ccILPConfig cfg) of
+        ILPTierGreedy -> defaultCPUILPConfig {ilpMemoryBudgetBytes = Just budgetBytes}
+        _ -> (ccILPConfig cfg) {ilpMemoryBudgetBytes = Just budgetBytes}
+   in cfg {ccILPConfig = ilpCfg}

@@ -96,11 +96,12 @@ import Janus.Bench
 import Janus.Backend.C.Hardware (CPUProfile, GPUProfile, HardwareProfile)
 import Janus.Tensor.Compile.Cluster (FusedCluster)
 import Janus.Tensor.Compile.ILP
-  ( ILPOptTier (..),
-    OptBackend (..),
+  ( ILPConfig (..),
+    ILPOptTier (..),
     defaultCPUILPConfig,
     defaultGPUILPConfig,
     defaultMemoryFirstILPConfig,
+    greedyCPUILPConfig,
     ilpConfigForTier,
   )
 import Janus.Tensor.Compile.ILP.LoopModel
@@ -217,34 +218,34 @@ topKSimpleChoiceSpace :: PlanConfig -> Hypergraph -> ChoiceSpace (SimpleChoice C
 topKSimpleChoiceSpace cfg hg =
   SimpleChoice (topKContractionChoices cfg hg)
 
--- | Empirical benchmark candidates comparing 'OptClassic' against the HiGHS
+-- | Empirical benchmark candidates comparing 'ILPTierGreedy' against the HiGHS
 -- ILP optimizer presets (CPU Roofline, GPU Roofline, and Memory-First).
-optBackendChoices :: Candidates OptBackend
+optBackendChoices :: Candidates ILPConfig
 optBackendChoices =
   candidates
-    [ implWithId "opt_classic" "Classic local beta-fusion + DFS schedule" OptClassic,
-      implWithId "opt_ilp_cpu" "HiGHS ILP (CPU Roofline)" (OptILP defaultCPUILPConfig),
-      implWithId "opt_ilp_gpu" "HiGHS ILP (GPU Roofline)" (OptILP defaultGPUILPConfig),
-      implWithId "opt_ilp_mem" "HiGHS ILP (Memory-First)" (OptILP defaultMemoryFirstILPConfig)
+    [ implWithId "opt_greedy" "Zero-solver greedy vertical fusion + topo packing" greedyCPUILPConfig,
+      implWithId "opt_ilp_cpu" "HiGHS ILP (CPU Roofline)" defaultCPUILPConfig,
+      implWithId "opt_ilp_gpu" "HiGHS ILP (GPU Roofline)" defaultGPUILPConfig,
+      implWithId "opt_ilp_mem" "HiGHS ILP (Memory-First)" defaultMemoryFirstILPConfig
     ]
 
 -- | Single-dimension 'ChoiceSpace' for empirically benchmarking graph
--- optimization backends ('OptClassic' vs 'OptILP' presets).
-optBackendChoiceSpace :: ChoiceSpace (SimpleChoice OptBackend)
+-- optimization presets.
+optBackendChoiceSpace :: ChoiceSpace (SimpleChoice ILPConfig)
 optBackendChoiceSpace = SimpleChoice optBackendChoices
 
--- | Empirical benchmark candidates comparing 'OptClassic' against all three
--- explicit 'ILPOptTier' optimization tiers for a target 'HardwareProfile'.
-optTierChoices :: HardwareProfile -> Candidates OptBackend
+-- | Empirical benchmark candidates comparing all four explicit 'ILPOptTier'
+-- optimization tiers for a target 'HardwareProfile'.
+optTierChoices :: HardwareProfile -> Candidates ILPConfig
 optTierChoices hw =
   candidates
-    [ implWithId "opt_classic" "Classic local beta-fusion + DFS schedule" OptClassic,
-      implWithId "opt_ilp_fast" "HiGHS ILP (Fast tier, 150ms)" (OptILP (ilpConfigForTier hw ILPTierFast)),
-      implWithId "opt_ilp_balanced" "HiGHS ILP (Balanced tier, 500ms)" (OptILP (ilpConfigForTier hw ILPTierBalanced)),
-      implWithId "opt_ilp_aggressive" "HiGHS ILP (Aggressive tier, 2000ms)" (OptILP (ilpConfigForTier hw ILPTierAggressive))
+    [ implWithId "opt_greedy" "Zero-solver greedy tier" (ilpConfigForTier hw ILPTierGreedy),
+      implWithId "opt_ilp_fast" "HiGHS ILP (Fast tier, 500 nodes)" (ilpConfigForTier hw ILPTierFast),
+      implWithId "opt_ilp_balanced" "HiGHS ILP (Balanced tier, 2000 nodes)" (ilpConfigForTier hw ILPTierBalanced),
+      implWithId "opt_ilp_aggressive" "HiGHS ILP (Aggressive tier, 10000 nodes)" (ilpConfigForTier hw ILPTierAggressive)
     ]
 
-optTierChoiceSpace :: HardwareProfile -> ChoiceSpace (SimpleChoice OptBackend)
+optTierChoiceSpace :: HardwareProfile -> ChoiceSpace (SimpleChoice ILPConfig)
 optTierChoiceSpace = SimpleChoice . optTierChoices
 
 -- | Full multi-dimensional tensor tuning 'ChoiceSpace' combining the top-@K@

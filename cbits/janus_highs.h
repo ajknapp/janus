@@ -8,12 +8,14 @@ extern "C" {
 #endif
 
 /* Normalized solver return status codes */
-#define JANUS_HIGHS_OK_OPTIMAL            0
-#define JANUS_HIGHS_OK_TIMELIMIT_FEASIBLE 1
-#define JANUS_HIGHS_INFEASIBLE            2
-#define JANUS_HIGHS_UNBOUNDED             3
-#define JANUS_HIGHS_TIMELIMIT_NO_SOL      4
-#define JANUS_HIGHS_ERROR                -1
+#define JANUS_HIGHS_OK_OPTIMAL             0
+#define JANUS_HIGHS_OK_TIMELIMIT_FEASIBLE  1
+#define JANUS_HIGHS_INFEASIBLE             2
+#define JANUS_HIGHS_UNBOUNDED              3
+#define JANUS_HIGHS_TIMELIMIT_NO_SOL       4
+#define JANUS_HIGHS_OK_WORKLIMIT_FEASIBLE  5
+#define JANUS_HIGHS_WORKLIMIT_NO_SOL       6
+#define JANUS_HIGHS_ERROR                 -1
 
 /* Optimization sense */
 #define JANUS_HIGHS_MINIMIZE  1
@@ -61,6 +63,8 @@ int32_t janus_highs_solve_mip(
     const double *init_sol_val,
     double time_limit_sec,
     double mip_rel_gap,
+    int32_t max_mip_nodes,
+    int32_t max_simplex_iters,
     int32_t num_threads,
     int32_t quiet,
     double *out_col_value,
@@ -97,6 +101,8 @@ int32_t janus_highs_solve_mip_topk(
     const int32_t *cut_var_idx,
     double time_limit_sec,
     double mip_rel_gap,
+    int32_t max_mip_nodes,
+    int32_t max_simplex_iters,
     int32_t num_threads,
     int32_t quiet,
     double *out_col_values,

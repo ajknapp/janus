@@ -23,7 +23,7 @@ import qualified Hedgehog.Range as Range
 import Janus.Backend.C.Build (cBuildConfigCacheDir, defaultCBuildConfig)
 import Janus.Tensor.Compile (buildTensorFn, runTensorC, runTensorCUDAIO, runTensorIO)
 import Janus.Tensor.Compile.Fuse (defaultFuseConfig, fuseNode)
-import Janus.Tensor.Compile.ILP (OptBackend (..), defaultCPUILPConfig)
+import Janus.Tensor.Compile.ILP (defaultCPUILPConfig)
 import Janus.Tensor.DSL
 import Janus.Tensor.IR
 import Janus.Tensor.Index
@@ -330,7 +330,7 @@ checkIxPatternsAndNDim = do
         Just dir -> defaultCBuildConfig & cBuildConfigCacheDir .~ dir
         Nothing -> defaultCBuildConfig
       classicCfg = defaultCompileConfig
-      ilpCfg = defaultCompileConfig {ccOptBackend = OptILP defaultCPUILPConfig}
+      ilpCfg = defaultCompileConfig {ccILPConfig = defaultCPUILPConfig}
       cuCfg = defaultCUDACompileConfig
 
   forM_ [3, 7 :: Int] $ \nVal -> do

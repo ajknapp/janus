@@ -231,7 +231,7 @@ testHalfAndWMMA =
           defaultCUDACompileConfig
             { cudaHardwareProfile = a100Profile,
               cudaPrecisionPolicy = PrecisionAllowTF32,
-              cudaOptBackend = OptILP (defaultGPUILPConfig {ilpPrecisionPolicy = PrecisionAllowTF32})
+              cudaILPConfig = defaultGPUILPConfig {ilpPrecisionPolicy = PrecisionAllowTF32}
             }
         aTab = inputTab @(IxProd (IxFin 16) (IxFin 16)) @Float "A"
         bTab = inputTab @(IxProd (IxFin 16) (IxFin 16)) @Float "B"
@@ -331,7 +331,7 @@ testNDLayouts =
            in forIx @(IxProd (IxFin 8) (IxFin 8)) $ \ij ->
                 (mid ! ij) + 0.5 * (tMid ! ij)
         xVec = VS.generate 64 (\k -> fromIntegral k * 0.1 - 3.0 :: Double)
-        ilpCfg = defaultCompileConfig {ccOptBackend = OptILP defaultCPUILPConfig}
+        ilpCfg = defaultCompileConfig {ccILPConfig = defaultCPUILPConfig}
         refOut = runTensorIO defaultCompileConfig emptyDimEnv (mkProg (rowMajorLayout 2)) xVec
     refV <- refOut
     forM_
@@ -343,7 +343,7 @@ testNDLayouts =
       $ \(nm, lay) -> do
         outIO <- runTensorIO ilpCfg emptyDimEnv (mkProg lay) xVec
         outC <- runTensorC bCfg ilpCfg emptyDimEnv (mkProg lay) xVec
-        outGPUIO <- runTensorCUDAIO (defaultCUDACompileConfig {cudaOptBackend = OptILP defaultGPUILPConfig}) emptyDimEnv (mkProg lay) xVec
+        outGPUIO <- runTensorCUDAIO (defaultCUDACompileConfig {cudaILPConfig = defaultGPUILPConfig}) emptyDimEnv (mkProg lay) xVec
         assertVecApprox ("LayoutHint IO " <> nm) 1e-10 refV outIO
         assertVecApprox ("LayoutHint C " <> nm) 1e-10 refV outC
         assertVecApprox ("LayoutHint CUDAIO " <> nm) 1e-10 refV outGPUIO
@@ -363,7 +363,7 @@ testPhase2AndPhase3MILP =
         chainNode = buildNode (materialize (matmul (matmul a b) (matmul c d)))
         planLeft =
           let sc = buildNode (materialize (matmul (matmul (matmul a b) c) d))
-           in planScratchBytes defaultPlanConfig emptyDimEnv sc
+           in planScratchBytesILP greedyCPUILPConfig defaultPlanConfig emptyDimEnv sc
     assertBool "Chain contraction plans finite scratch" (chainNode `seq` (planLeft > 0))
 
     -- Phase-3 CPU Contraction MILP
@@ -428,8 +428,8 @@ testCPUBLISAndCodegen :: TestTree
 testCPUBLISAndCodegen =
   testCase "CPU BLIS AVX2/SSE2 GEMM (non-square/batched/epilogue/semiring), L1 transpose, 2-pass scan & codegen" $ do
     bCfg <- getBuildCfg
-    let ilpCpu = defaultCompileConfig {ccOptBackend = OptILP defaultCPUILPConfig, ccParallelThreshold = 1}
-        ilpGpuIO = defaultCUDACompileConfig {cudaBlockSize = 16, cudaTileDim = 4, cudaOptBackend = OptILP defaultGPUILPConfig}
+    let ilpCpu = defaultCompileConfig {ccILPConfig = defaultCPUILPConfig, ccParallelThreshold = 1}
+        ilpGpuIO = defaultCUDACompileConfig {cudaBlockSize = 16, cudaTileDim = 4, cudaILPConfig = defaultGPUILPConfig}
 
     -- 1. Non-square, non-multiple-of-tile Float GEMM: 37 x 41 * 41 x 29 -> 37 x 29
     let aF = VS.generate (37 * 41) (\k -> fromIntegral ((k * 7) `mod` 13 - 6) * 0.1 :: Float)
@@ -573,9 +573,9 @@ testAllInternalOpsLayoutLowering =
   testCase "All internal ops (Contract, Scatter, Scan, AssocScan, RunAccum, RunST, KernelPrim) layout lowering & auto ILP" $ do
     bCfg0 <- getBuildCfg
     let bCfg = bCfg0 & cBuildConfigCFlags %~ (<> ["-Wall", "-Wextra", "-Wpointer-arith", "-Werror"])
-    let ilpCpuPar = defaultCompileConfig {ccOptBackend = OptILP defaultCPUILPConfig, ccParallelThreshold = 1, ccUseParallel = True}
-        ilpCpuSer = defaultCompileConfig {ccOptBackend = OptILP defaultCPUILPConfig, ccUseParallel = False}
-        ilpGpuIO = defaultCUDACompileConfig {cudaBlockSize = 16, cudaTileDim = 4, cudaOptBackend = OptILP defaultGPUILPConfig}
+    let ilpCpuPar = defaultCompileConfig {ccILPConfig = defaultCPUILPConfig, ccParallelThreshold = 1, ccUseParallel = True}
+        ilpCpuSer = defaultCompileConfig {ccILPConfig = defaultCPUILPConfig, ccUseParallel = False}
+        ilpGpuIO = defaultCUDACompileConfig {cudaBlockSize = 16, cudaTileDim = 4, cudaILPConfig = defaultGPUILPConfig}
         morton2D = LayoutMorton [0, 1] [] MortonCompact
         hilbert2D = LayoutHilbert [0, 1] [] HilbertSkillingPow2
         colMaj2D = colMajorLayout 2

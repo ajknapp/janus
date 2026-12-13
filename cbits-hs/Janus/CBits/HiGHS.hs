@@ -41,15 +41,19 @@ data HighsVarType
 data HighsSolveStatus
   = HighsOptimal
   | HighsTimeLimitFeasible
+  | HighsWorkLimitFeasible
   | HighsInfeasible
   | HighsUnbounded
   | HighsTimeLimitNoSolution
+  | HighsWorkLimitNoSolution
   | HighsError !Int32
   deriving stock (Eq, Ord, Show, Generic)
 
 data HighsOptions = HighsOptions
   { hoTimeLimitSec :: !Double,
     hoMipRelGap :: !Double,
+    hoMaxMipNodes :: !(Maybe Int),
+    hoMaxSimplexIters :: !(Maybe Int),
     hoThreads :: !Int,
     hoQuiet :: !Bool
   }
@@ -58,8 +62,10 @@ data HighsOptions = HighsOptions
 defaultHighsOptions :: HighsOptions
 defaultHighsOptions =
   HighsOptions
-    { hoTimeLimitSec = 0.5,
+    { hoTimeLimitSec = 5.0,
       hoMipRelGap = 1.0e-3,
+      hoMaxMipNodes = Just 2000,
+      hoMaxSimplexIters = Just 100000,
       hoThreads = 1,
       hoQuiet = True
     }
@@ -126,6 +132,8 @@ foreign import ccall safe "janus_highs_solve_mip"
     Ptr Double -> -- init_sol_val
     CDouble -> -- time_limit_sec
     CDouble -> -- mip_rel_gap
+    Int32 -> -- max_mip_nodes
+    Int32 -> -- max_simplex_iters
     Int32 -> -- num_threads
     Int32 -> -- quiet
     Ptr Double -> -- out_col_value
@@ -156,6 +164,8 @@ foreign import ccall safe "janus_highs_solve_mip_topk"
     Ptr Int32 -> -- cut_var_idx
     CDouble -> -- time_limit_sec
     CDouble -> -- mip_rel_gap
+    Int32 -> -- max_mip_nodes
+    Int32 -> -- max_simplex_iters
     Int32 -> -- num_threads
     Int32 -> -- quiet
     Ptr Double -> -- out_col_values
@@ -176,6 +186,8 @@ decodeStatus 1 = HighsTimeLimitFeasible
 decodeStatus 2 = HighsInfeasible
 decodeStatus 3 = HighsUnbounded
 decodeStatus 4 = HighsTimeLimitNoSolution
+decodeStatus 5 = HighsWorkLimitFeasible
+decodeStatus 6 = HighsWorkLimitNoSolution
 decodeStatus code = HighsError code
 
 highsResultSize :: Int
@@ -245,6 +257,8 @@ solveHighsMip opts prob = do
                                 pInitVal
                                 (CDouble (hoTimeLimitSec opts))
                                 (CDouble (hoMipRelGap opts))
+                                (maybe 0 (fromIntegral . max 1) (hoMaxMipNodes opts))
+                                (maybe 0 (fromIntegral . max 1) (hoMaxSimplexIters opts))
                                 (fromIntegral (hoThreads opts))
                                 (if hoQuiet opts then 1 else 0)
                                 pOut
@@ -312,6 +326,8 @@ solveHighsMipTopK opts maxKRaw cutVarIdx prob = do
                                   pCutIdx
                                   (CDouble (hoTimeLimitSec opts))
                                   (CDouble (hoMipRelGap opts))
+                                  (maybe 0 (fromIntegral . max 1) (hoMaxMipNodes opts))
+                                  (maybe 0 (fromIntegral . max 1) (hoMaxSimplexIters opts))
                                   (fromIntegral (hoThreads opts))
                                   (if hoQuiet opts then 1 else 0)
                                   pOut

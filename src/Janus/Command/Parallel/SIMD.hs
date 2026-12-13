@@ -34,14 +34,19 @@ import Data.Functor.Identity (Identity (..))
 import Data.Int (Int32, Int64)
 import qualified Data.Kind as K
 import Foreign.Storable (Storable)
+import Janus.Backend.C.CUDA.CPUSIMD ()
+import Janus.Backend.C.CUDA.Runtime (CUDADejaFuM, CUDAIOM)
+import Janus.Backend.C.CUDA.Types (CUDADejaFu, CUDAIO)
 import Janus.Backend.C.LinuxX86_64
   ( LinuxX86_64C,
     LinuxX86_64CM,
   )
 import Janus.CSE.Instances ()
 import Janus.CSE.Types (CSEExp, CSEM, HArgs (..), emitEffectUnit)
+import Janus.Command.Cond (whenM_)
 import Janus.Command.Parallel
   ( CmdParWorker,
+    CmdParallel (..),
     ParallelDejaFu (..),
     ParallelDejaFuM (..),
     emitArgobotsParallelFor,
@@ -50,6 +55,7 @@ import Janus.Command.Parallel
     runParallelDejaFuChunks,
   )
 import Janus.Expression.Math (FMA)
+import Janus.Expression.Ord (ExpOrd (..))
 import Janus.Expression.SIMD
   ( CmdSIMDMem (..),
     ExpSIMD (..),
@@ -284,3 +290,19 @@ instance
     emitEffectUnit
       (HCons lo (HCons hi (HCons minGrain (localToH args))))
       (\(HCons lo' (HCons hi' (HCons grain' hArgs'))) -> parallelForRangeSIMDM label lo' hi' grain' (rebuildLocal args hArgs') body)
+
+instance CmdParallel CUDAIOM CUDAIO where
+  parallelForRangeM _ lo hi _ args body =
+    whenM_ (lo `lt` hi) (body 0 lo hi args)
+
+instance CmdParSIMD CUDAIOM CUDAIO where
+  parallelForRangeSIMDM _ lo hi _ args body =
+    whenM_ (lo `lt` hi) (body 0 lo hi args)
+
+instance CmdParallel CUDADejaFuM CUDADejaFu where
+  parallelForRangeM _ lo hi _ args body =
+    whenM_ (lo `lt` hi) (body 0 lo hi args)
+
+instance CmdParSIMD CUDADejaFuM CUDADejaFu where
+  parallelForRangeSIMDM _ lo hi _ args body =
+    whenM_ (lo `lt` hi) (body 0 lo hi args)

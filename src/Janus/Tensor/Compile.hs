@@ -86,9 +86,8 @@ import Janus.Command.Parallel.SIMD (CmdParSIMDWorker)
 import Janus.Command.Ref (CmdRef (..))
 import Janus.Constraints (withJanusType)
 import Janus.Tensor.Algebra (TensorScalar (..))
-import Janus.Tensor.Compile.Fuse (defaultFuseConfig, fuseNode)
-import Janus.Tensor.Compile.ILP (OptBackend (..), planScratchBytesILP)
-import Janus.Tensor.Compile.Schedule (ScratchPolicy (..), planScratchBytes)
+import Janus.Tensor.Compile.ILP (greedyCPUILPConfig, planScratchBytesILP)
+import Janus.Tensor.Compile.Schedule (ScratchPolicy (..))
 import Janus.Tensor.Contract.Hypergraph (ContractionTree)
 import Janus.Tensor.Contract.Plan (PlanConfig)
 import Janus.Tensor.DSL (IxExpr (IxUnit), forIx, inputTab, (!))
@@ -406,13 +405,10 @@ instance (IxSet i, TensorScalar a) => TensorFn (Tab i (Expr a)) where
     showTensorCUDAWithLaunch cfg dEnv (reverse revNames) tab
 
   planFnScratchBytesGo _ pCfg dEnv tab =
-    planScratchBytes pCfg dEnv (fuseNode defaultFuseConfig (buildNode (materialize tab)))
+    planScratchBytesILP greedyCPUILPConfig pCfg dEnv (buildNode (materialize tab))
 
   planFnScratchBytesWithGo _ cfg dEnv tab =
-    let raw = buildNode (materialize tab)
-     in case ccOptBackend cfg of
-          OptClassic -> planScratchBytes (ccPlanConfig cfg) dEnv (fuseNode (ccFuseConfig cfg) raw)
-          OptILP ilpCfg -> planScratchBytesILP ilpCfg (ccPlanConfig cfg) dEnv raw
+    planScratchBytesILP (ccILPConfig cfg) (ccPlanConfig cfg) dEnv (buildNode (materialize tab))
 
   buildTensorFnGo _ tab =
     buildNode (materialize tab)
@@ -512,13 +508,10 @@ instance (TensorScalar a) => TensorFn (Expr a) where
     showTensorCUDAWithLaunch cfg dEnv (reverse revNames) (forIx @IxUnit (\_ -> expr))
 
   planFnScratchBytesGo _ pCfg dEnv expr =
-    planScratchBytes pCfg dEnv (buildNode (materialize (forIx @IxUnit (\_ -> expr))))
+    planScratchBytesILP greedyCPUILPConfig pCfg dEnv (buildNode (materialize (forIx @IxUnit (\_ -> expr))))
 
   planFnScratchBytesWithGo _ cfg dEnv expr =
-    let raw = buildNode (materialize (forIx @IxUnit (\_ -> expr)))
-     in case ccOptBackend cfg of
-          OptClassic -> planScratchBytes (ccPlanConfig cfg) dEnv (fuseNode (ccFuseConfig cfg) raw)
-          OptILP ilpCfg -> planScratchBytesILP ilpCfg (ccPlanConfig cfg) dEnv raw
+    planScratchBytesILP (ccILPConfig cfg) (ccPlanConfig cfg) dEnv (buildNode (materialize (forIx @IxUnit (\_ -> expr))))
 
   buildTensorFnGo _ expr =
     buildNode (materialize (forIx @IxUnit (\_ -> expr)))

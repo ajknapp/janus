@@ -42,13 +42,14 @@ import Janus.Tensor.Compile
     runTensorMultiIO,
   )
 import Janus.Tensor.Compile.ILP
-  ( OptBackend (..),
-    aggressiveCPUILPConfig,
+  ( aggressiveCPUILPConfig,
     aggressiveGPUILPConfig,
     defaultCPUILPConfig,
     defaultGPUILPConfig,
     fastCPUILPConfig,
     fastGPUILPConfig,
+    greedyCPUILPConfig,
+    greedyGPUILPConfig,
   )
 import Janus.Tensor.IR (Expr, Tab)
 import Janus.Tensor.Index (DimEnv, IxSet)
@@ -99,11 +100,12 @@ parseBackend s =
 parseOpt :: String -> Either String ExampleOpt
 parseOpt s =
   case map toLower s of
+    "greedy" -> Right OptModeClassic
     "classic" -> Right OptModeClassic
     "ilp" -> Right OptModeILP
     "ilp-fast" -> Right OptModeILPFast
     "ilp-aggressive" -> Right OptModeILPAggressive
-    _ -> Left ("Invalid optimizer '" ++ s ++ "'. Expected one of: classic, ilp, ilp-fast, ilp-aggressive.")
+    _ -> Left ("Invalid optimizer '" ++ s ++ "'. Expected one of: greedy, classic, ilp, ilp-fast, ilp-aggressive.")
 
 -- | Parse a non-negative 64-bit unsigned integer seed for @--seed@.
 parseSeed :: String -> Either String Word64
@@ -206,19 +208,19 @@ mkCBuildConfig opts = do
 mkCompileConfig :: CommonOpts -> CompileConfig
 mkCompileConfig opts =
   case optOptimizer opts of
-    OptModeClassic -> defaultCompileConfig
-    OptModeILP -> defaultCompileConfig {ccOptBackend = OptILP defaultCPUILPConfig}
-    OptModeILPFast -> defaultCompileConfig {ccOptBackend = OptILP fastCPUILPConfig}
-    OptModeILPAggressive -> defaultCompileConfig {ccOptBackend = OptILP aggressiveCPUILPConfig}
+    OptModeClassic -> defaultCompileConfig {ccILPConfig = greedyCPUILPConfig}
+    OptModeILP -> defaultCompileConfig {ccILPConfig = defaultCPUILPConfig}
+    OptModeILPFast -> defaultCompileConfig {ccILPConfig = fastCPUILPConfig}
+    OptModeILPAggressive -> defaultCompileConfig {ccILPConfig = aggressiveCPUILPConfig}
 
 -- | Build the CPU-simulator CUDA 'CUDACompileConfig' corresponding to 'optOptimizer'.
 mkCUDACompileConfig :: CommonOpts -> CUDACompileConfig
 mkCUDACompileConfig opts =
   case optOptimizer opts of
-    OptModeClassic -> defaultCUDACompileConfig
-    OptModeILP -> defaultCUDACompileConfig {cudaOptBackend = OptILP defaultGPUILPConfig}
-    OptModeILPFast -> defaultCUDACompileConfig {cudaOptBackend = OptILP fastGPUILPConfig}
-    OptModeILPAggressive -> defaultCUDACompileConfig {cudaOptBackend = OptILP aggressiveGPUILPConfig}
+    OptModeClassic -> defaultCUDACompileConfig {cudaILPConfig = greedyGPUILPConfig}
+    OptModeILP -> defaultCUDACompileConfig {cudaILPConfig = defaultGPUILPConfig}
+    OptModeILPFast -> defaultCUDACompileConfig {cudaILPConfig = fastGPUILPConfig}
+    OptModeILPAggressive -> defaultCUDACompileConfig {cudaILPConfig = aggressiveGPUILPConfig}
 
 -- | Build the native GPU 'CUDACompileConfig' corresponding to 'optOptimizer'.
 -- Uses production GPU CTA geometry (256-thread blocks, 16x16 shared-memory
@@ -233,10 +235,10 @@ mkNativeCUDACompileConfig opts =
             cudaSingleKernel = True
           }
    in case optOptimizer opts of
-        OptModeClassic -> baseCfg
-        OptModeILP -> baseCfg {cudaOptBackend = OptILP defaultGPUILPConfig}
-        OptModeILPFast -> baseCfg {cudaOptBackend = OptILP fastGPUILPConfig}
-        OptModeILPAggressive -> baseCfg {cudaOptBackend = OptILP aggressiveGPUILPConfig}
+        OptModeClassic -> baseCfg {cudaILPConfig = greedyGPUILPConfig}
+        OptModeILP -> baseCfg {cudaILPConfig = defaultGPUILPConfig}
+        OptModeILPFast -> baseCfg {cudaILPConfig = fastGPUILPConfig}
+        OptModeILPAggressive -> baseCfg {cudaILPConfig = aggressiveGPUILPConfig}
 
 -- | Create the configured output directory if needed and return its path.
 ensureOutputDir :: CommonOpts -> IO FilePath

@@ -48,10 +48,10 @@ getBuildCfg = do
   pure (defaultCBuildConfig & cBuildConfigCacheDir .~ dir)
 
 classicCfg :: CompileConfig
-classicCfg = defaultCompileConfig {ccOptBackend = OptClassic, ccUseParallel = True}
+classicCfg = defaultCompileConfig {ccUseParallel = True}
 
 ilpCfg :: CompileConfig
-ilpCfg = defaultCompileConfig {ccOptBackend = OptILP defaultILPConfig, ccUseParallel = True}
+ilpCfg = defaultCompileConfig {ccILPConfig = defaultILPConfig, ccUseParallel = True}
 
 unwrapVec :: forall a. (TensorScalar a) => SomeHostOutput -> VS.Vector a
 unwrapVec = maybe (error "unwrapHostOutput type mismatch") id . unwrapHostOutput @a

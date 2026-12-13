@@ -14,15 +14,17 @@
 -- absorption & prologue/epilogue fusion, 'NKernelPrim', and zero-copy
 -- 'NAnnotate'), plus Phase-2 exact minimum-peak-memory cluster scheduling.
 module Janus.Tensor.Compile.ILP
-  ( -- * Optimizer Backend Selection & Tiers
-    OptBackend (..),
+  ( -- * Optimizer Tiers & Configuration
     ILPOptTier (..),
+    ILPExecMode (..),
     ILPConfig (..),
     ilpConfigForTier,
     defaultILPConfig,
+    greedyCPUILPConfig,
     defaultCPUILPConfig,
     fastCPUILPConfig,
     aggressiveCPUILPConfig,
+    greedyGPUILPConfig,
     defaultGPUILPConfig,
     fastGPUILPConfig,
     aggressiveGPUILPConfig,
@@ -52,7 +54,6 @@ import qualified Data.IntMap.Strict as IM
 import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isNothing)
-import Data.Proxy (Proxy (..))
 import qualified Data.Set as Set
 import qualified Data.Text as Text
 import Janus.Backend.C.Hardware
@@ -66,13 +67,9 @@ import Janus.Tensor.Compile.Cluster
   ( ClusterPlan (..),
     FusedCluster (..),
     ILPStats (..),
-    SeqScanStep (..),
     SomeClusterBinding (..),
-    SomeScatterOp (..),
-    SomeSeqScanOp (..),
     adjustClusterSTExtraScratch,
     clusterDeps,
-    clusterExtraScratchBytes,
     clusterId,
     clusterManifestOutputs,
     cseClusterForBindings,
@@ -89,7 +86,7 @@ import Janus.Tensor.Compile.Layout
     layoutIsRowMajor,
     rowMajorLayout,
   )
-import Janus.Tensor.Compile.Fuse (canonicalizeForILP, defaultFuseConfig, fuseMultiNodes, fuseNode)
+import Janus.Tensor.Compile.Fuse (canonicalizeForILP)
 import Janus.Tensor.Compile.ILP.Cost
   ( ILPCostModel (..),
     cpuILPCostModel,
@@ -108,6 +105,7 @@ import Janus.Tensor.Compile.ILP.Model
     SomeRawNode (..),
     extractFusionGraphMulti,
     solvePhase1Fusion,
+    solvePhase1Greedy,
   )
 import Janus.Tensor.Compile.ILP.Remat (RematResult (..), rematerializeForBudgetWithWork)
 import Janus.Tensor.Compile.ILP.Schedule
@@ -115,8 +113,8 @@ import Janus.Tensor.Compile.ILP.Schedule
     defaultPhase2Config,
     evalTheoreticalLivePeakBytes,
     fastPhase2Config,
-    packClusterOrderFullWithConfig,
     scheduleClustersAndPackWithConfig,
+    scheduleClustersWavefrontAndPackWithConfig,
   )
 import Janus.Tensor.Compile.ILP.Solver (SolverConfig (..), defaultSolverConfig)
 import Janus.Tensor.Compile.LoopSchedule
@@ -124,68 +122,59 @@ import Janus.Tensor.Compile.LoopSchedule
     scheduleIsVectorized,
     scheduleUsesWMMA,
   )
-import Janus.Tensor.Compile.Schedule
-  ( BufferSlot (..),
-    ScheduledPlan (..),
-    SomeStage (..),
-    align64,
-    kernelOutEntries,
-    scheduleMultiNodes,
-    scheduleNode,
-    stMultiOutEntries,
-  )
+import Janus.Tensor.Compile.Schedule (align64)
 import Janus.Tensor.Compile.CSE (CSEAnyNode (..), cseMultiRawNodes)
 import Janus.Tensor.Contract.Hypergraph (CostModel (..))
-import Janus.Tensor.Contract.Plan (PlanConfig (..), defaultPlanConfig)
+import Janus.Tensor.Contract.Plan (PlanConfig (..))
 import Janus.Tensor.Contract.Recognize (lowerUnaryContracts, recognizeContractions)
 import Janus.Tensor.IR
   ( Digest,
     HExprArgs (..),
     IxExpr (..),
-    KernelCall (..),
     RawExpr (..),
     RawNode (..),
-    STMultiCall (..),
     STProgram (..),
     STStmt (..),
     iterStateInputName,
     iterStepInputName,
-    mkGuardedAffine,
-    mkIndex,
     mkLet,
     rawNodeDigest,
     rawNodeShape,
   )
-import Janus.Tensor.Index (DimEnv, IxIso (..), IxMorph (..), SIx (..), morphSrc, sixEvalSize)
+import Janus.Tensor.Index (DimEnv, IxIso (..), SIx (..), sixEvalSize)
 import System.IO.Unsafe (unsafePerformIO)
 
 data SomeBindLet where
   SomeBindLet :: (TensorScalar b) => !(RawExpr b) -> SomeBindLet
 
--- | Selectable graph optimization backend for @Janus.Tensor@.
-data OptBackend
-  = -- | Existing local β-fusion + optic simplification + DFS interval coloring.
-    OptClassic
-  | -- | Global HiGHS MILP cluster fusion + gather/reindex inlining +
-    -- Phase-2 minimum-peak-memory scheduling.
-    OptILP !ILPConfig
-  deriving stock (Eq, Ord, Show)
-
--- | Optimization tier governing HiGHS solver budgets, optimality gaps, and
--- search depth while keeping bounded compile-time timeouts.
+-- | Optimization tier governing solver budgets, optimality gaps, and
+-- search depth. 'ILPTierGreedy' skips HiGHS completely and decodes the
+-- deterministic greedy fusion + packing plan directly into 'ClusterPlan'.
 data ILPOptTier
-  = -- | Interactive / JIT tier (~150 ms budget, 1% MIP gap, fast heuristics).
+  = -- | Zero-solver deterministic greedy vertical fusion + topo-order packing.
+    ILPTierGreedy
+  | -- | Interactive / JIT tier (deterministic 500-node cap, 1% MIP gap).
     ILPTierFast
-  | -- | Default balanced tier (~500 ms budget, 0.01% MIP gap, exact Phase 1/2/3).
+  | -- | Default balanced tier (deterministic 2000-node cap, 0.01% MIP gap).
     ILPTierBalanced
-  | -- | AOT / peak-performance tier (~2000 ms budget, 0.001% MIP gap, exact 2D
-    -- offset strip-packing, wider horizontal fusion, multi-pass windowing, and
-    -- top-K contraction-tree co-scoring).
+  | -- | AOT / peak-performance tier (10000-node cap, 0.001% MIP gap, 2D
+    -- strip-packing, wider horizontal fusion, top-K contraction co-scoring).
     ILPTierAggressive
+  deriving stock (Eq, Ord, Show, Read, Enum, Bounded)
+
+-- | Target execution model informing Phase-1 barrier cost and Phase-2
+-- wavefront vs. serial packing.
+data ILPExecMode
+  = -- | Single cooperative grid kernel with explicit barriers (CPU Argobots grid
+    -- and CUDA single-kernel cooperative mode).
+    ExecGrid
+  | -- | Separate per-cluster kernel launches (standard CUDA multi-kernel mode).
+    ExecMultiKernel
   deriving stock (Eq, Ord, Show, Read, Enum, Bounded)
 
 data ILPConfig = ILPConfig
   { ilpOptTier :: !ILPOptTier,
+    ilpExecMode :: !ILPExecMode,
     ilpCostModel :: !ILPCostModel,
     -- | When 'True', automatically calibrate the Phase-1 cost model from
     -- 'ilpHardwareProfile' via 'ilpCostModelFromHardware' (set to 'False' for
@@ -193,7 +182,13 @@ data ILPConfig = ILPConfig
     ilpAutoCalibrateCostModel :: !Bool,
     ilpHardwareProfile :: !HardwareProfile,
     ilpPrecisionPolicy :: !MathPrecisionPolicy,
+    -- | Wall-clock safety ceiling (ms); @<= 0@ disables wall-clock cutoff so
+    -- termination depends strictly on deterministic node\/iteration limits.
     ilpTimeLimitMs :: !Int,
+    -- | Deterministic HiGHS branch-and-bound node cap (@mip_max_nodes@).
+    ilpMaxMipNodes :: !(Maybe Int),
+    -- | Deterministic HiGHS simplex iteration cap (@simplex_iteration_limit@).
+    ilpMaxSimplexIters :: !(Maybe Int),
     ilpMipRelGap :: !Double,
     ilpThreads :: !Int,
     ilpRecognizeContractions :: !Bool,
@@ -225,11 +220,14 @@ ilpConfigForTier hw tier =
       base =
         ILPConfig
           { ilpOptTier = tier,
+            ilpExecMode = if isGpu then ExecMultiKernel else ExecGrid,
             ilpCostModel = if isGpu then gpuILPCostModel else cpuILPCostModel,
             ilpAutoCalibrateCostModel = True,
             ilpHardwareProfile = hw,
             ilpPrecisionPolicy = PrecisionRelaxedAssoc,
-            ilpTimeLimitMs = 500,
+            ilpTimeLimitMs = 5000,
+            ilpMaxMipNodes = Just 2000,
+            ilpMaxSimplexIters = Just 100000,
             ilpMipRelGap = 1.0e-4,
             ilpThreads = 1,
             ilpRecognizeContractions = True,
@@ -246,25 +244,45 @@ ilpConfigForTier hw tier =
             ilpFallbackOnTimeout = True
           }
    in case tier of
+        ILPTierGreedy ->
+          base
+            { ilpTimeLimitMs = 0,
+              ilpMaxMipNodes = Nothing,
+              ilpMaxSimplexIters = Nothing,
+              ilpEnableHorizontalFusion = False,
+              ilpEnableDiagonalFusion = False,
+              ilpEnableLayoutOpt = False,
+              ilpEnableLoopSchedule = False,
+              ilpEnablePeakMemSchedule = False
+            }
         ILPTierFast ->
           base
-            { ilpTimeLimitMs = 150,
+            { ilpTimeLimitMs = 2000,
+              ilpMaxMipNodes = Just 500,
+              ilpMaxSimplexIters = Just 30000,
               ilpMipRelGap = 1.0e-2,
               ilpMaxHorizDegree = 8
             }
         ILPTierBalanced ->
           base
-            { ilpTimeLimitMs = 500,
+            { ilpTimeLimitMs = 5000,
+              ilpMaxMipNodes = Just 2000,
+              ilpMaxSimplexIters = Just 100000,
               ilpMipRelGap = 1.0e-4,
               ilpMaxHorizDegree = 16
             }
         ILPTierAggressive ->
           base
-            { ilpTimeLimitMs = 2000,
+            { ilpTimeLimitMs = 20000,
+              ilpMaxMipNodes = Just 10000,
+              ilpMaxSimplexIters = Just 500000,
               ilpMipRelGap = 1.0e-5,
               ilpMaxClusterSize = 24,
               ilpMaxHorizDegree = 24
             }
+
+greedyCPUILPConfig :: ILPConfig
+greedyCPUILPConfig = ilpConfigForTier (HWProfileCPU defaultCPUProfile) ILPTierGreedy
 
 defaultCPUILPConfig :: ILPConfig
 defaultCPUILPConfig = ilpConfigForTier (HWProfileCPU defaultCPUProfile) ILPTierBalanced
@@ -274,6 +292,9 @@ fastCPUILPConfig = ilpConfigForTier (HWProfileCPU defaultCPUProfile) ILPTierFast
 
 aggressiveCPUILPConfig :: ILPConfig
 aggressiveCPUILPConfig = ilpConfigForTier (HWProfileCPU defaultCPUProfile) ILPTierAggressive
+
+greedyGPUILPConfig :: ILPConfig
+greedyGPUILPConfig = ilpConfigForTier (HWProfileGPU a100Profile) ILPTierGreedy
 
 defaultGPUILPConfig :: ILPConfig
 defaultGPUILPConfig = ilpConfigForTier (HWProfileGPU a100Profile) ILPTierBalanced
@@ -320,10 +341,11 @@ data PlanCacheKey = PlanCacheKey
   }
   deriving stock (Eq, Ord)
 
--- | Thread-safe bounded deterministic cache of solved 'ClusterPlan's so
--- repeated compilations of identical graphs avoid redundant HiGHS solves.
-clusterPlanCacheRef :: IORef (Map.Map PlanCacheKey ClusterPlan)
-clusterPlanCacheRef = unsafePerformIO (newIORef Map.empty)
+-- | Thread-safe two-generation bounded deterministic cache of solved
+-- 'ClusterPlan's so repeated compilations avoid redundant HiGHS solves
+-- without full-cache thrashing.
+clusterPlanCacheRef :: IORef (Map.Map PlanCacheKey ClusterPlan, Map.Map PlanCacheKey ClusterPlan)
+clusterPlanCacheRef = unsafePerformIO (newIORef (Map.empty, Map.empty))
 {-# NOINLINE clusterPlanCacheRef #-}
 
 lookupOrComputePlan ::
@@ -331,17 +353,27 @@ lookupOrComputePlan ::
   Either String ClusterPlan ->
   Either String ClusterPlan
 lookupOrComputePlan key compute = unsafePerformIO $ do
-  m <- readIORef clusterPlanCacheRef
-  case Map.lookup key m of
+  (cur, prev) <- readIORef clusterPlanCacheRef
+  case Map.lookup key cur of
     Just hit -> pure (Right hit)
     Nothing ->
-      case compute of
-        Left err -> pure (Left err)
-        Right plan -> plan `seq` do
-          atomicModifyIORef' clusterPlanCacheRef $ \mp ->
-            let mp' = if Map.size mp >= 256 then Map.singleton key plan else Map.insert key plan mp
-             in mp' `seq` (mp', ())
-          pure (Right plan)
+      case Map.lookup key prev of
+        Just hit -> do
+          atomicModifyIORef' clusterPlanCacheRef $ \(c, p) ->
+            let c' = Map.insert key hit c
+             in c' `seq` ((c', p), ())
+          pure (Right hit)
+        Nothing ->
+          case compute of
+            Left err -> pure (Left err)
+            Right plan -> plan `seq` do
+              atomicModifyIORef' clusterPlanCacheRef $ \(c, p) ->
+                let nextPair =
+                      if Map.size c >= 256
+                        then (Map.singleton key plan, c)
+                        else (Map.insert key plan c, p)
+                 in nextPair `seq` (nextPair, ())
+              pure (Right plan)
 {-# NOINLINE lookupOrComputePlan #-}
 
 -- | Optimize a multi-output 'RawNode' DAG (e.g., reverse-mode AD
@@ -392,9 +424,12 @@ optimizeMultiNodeILPUncached cfg planCfg dEnv roots0 = do
           | SomeRawNode n <- roots0
         ]
       roots1 = [SomeRawNode n | CSEAnyNode n <- cseMultiRawNodes rootsRec]
+      isGreedy = ilpOptTier cfg == ILPTierGreedy
       solverCfg =
         defaultSolverConfig
           { scTimeLimitMs = ilpTimeLimitMs cfg,
+            scMaxMipNodes = ilpMaxMipNodes cfg,
+            scMaxSimplexIters = ilpMaxSimplexIters cfg,
             scMipRelGap = ilpMipRelGap cfg,
             scThreads = ilpThreads cfg,
             scQuiet = True
@@ -412,18 +447,23 @@ optimizeMultiNodeILPUncached cfg planCfg dEnv roots0 = do
           { p1CostModel = effCostModel,
             p1HardwareProfile = effHw,
             p1SolverConfig = solverCfg,
-            p1EnableHorizontal = ilpEnableHorizontalFusion cfg,
-            p1EnableDiagonal = ilpEnableDiagonalFusion cfg,
-            p1EnableLayoutOpt = ilpEnableLayoutOpt cfg,
-            p1EnableTriangleCuts = ilpOptTier cfg /= ILPTierFast,
+            p1EnableHorizontal = not isGreedy && ilpEnableHorizontalFusion cfg,
+            p1EnableDiagonal = not isGreedy && ilpEnableDiagonalFusion cfg,
+            p1EnableLayoutOpt = not isGreedy && ilpEnableLayoutOpt cfg,
+            p1EnableTriangleCuts = not isGreedy && ilpOptTier cfg /= ILPTierFast,
             p1ContractTopK = case ilpOptTier cfg of
+              ILPTierGreedy -> 1
               ILPTierFast -> 1
               ILPTierBalanced -> 3
               ILPTierAggressive -> 6,
             p1MaxClusterSize = ilpMaxClusterSize cfg,
             p1MaxHorizDegree = ilpMaxHorizDegree cfg,
             p1TargetCUDA = ilpTargetCUDA cfg,
-            p1UseParallel = ilpUseParallel cfg
+            p1UseParallel = ilpUseParallel cfg,
+            p1SyncPenalty =
+              if ilpExecMode cfg == ExecGrid && ilpUseParallel cfg
+                then if ilpTargetCUDA cfg then 4.0e-6 else 2.5e-6
+                else 0.0
           }
       fg = extractFusionGraphMulti p1Cfg planCfg dEnv roots1
       rawDigs = [resolveAlias (fgAliases fg) (rawNodeDigest n) | SomeRawNode n <- roots1]
@@ -437,81 +477,46 @@ optimizeMultiNodeILPUncached cfg planCfg dEnv roots0 = do
       allAliases = Map.union recRootAliases (fgAliases fg)
       rootDig = case rawDigs of (d : _) -> d; [] -> error "optimizeMultiNodeILP: impossible"
       outDigSet = Set.fromList rawDigs
-  p1Sol <- solvePhase1Fusion p1Cfg fg
+  p1Sol <-
+    if isGreedy
+      then solvePhase1Greedy p1Cfg fg
+      else solvePhase1Fusion p1Cfg fg
   let layouts0 = p1Layouts p1Sol
       layoutDims0 = p1LayoutDims p1Sol
       clustersPruned = map cseClusterForBindings (pruneDeadClusterManifests allAliases outDigSet (p1Clusters p1Sol))
       clustersIterPlanned = map (planClusterIterate cfg planCfg dEnv) clustersPruned
-      clustersAdj0 = map (adjustClusterSTExtraScratch dEnv allAliases layouts0 layoutDims0) clustersIterPlanned
-      -- Phase 3.1D: Zero-copy DPS root output slicing (eliminates final
-      -- concatTab / IxSum / IxProd channel pack kernels and their scratch!).
+      -- All cluster-level zero-copy / fusion rewrites run STRICTLY BEFORE Phase 2
+      -- so Phase 2 schedules and packs the final clusters ONCE (including under
+      -- memory budgets!) without any second re-pack pass.
       (clustersDPS, outputSlices) =
-        eliminateRootSlicePacks dEnv allAliases layouts0 rawDigs outDigSet clustersAdj0
+        eliminateRootSlicePacks dEnv allAliases layouts0 rawDigs outDigSet clustersIterPlanned
       directOutDigSet = Set.union outDigSet (Map.keysSet outputSlices)
-      -- Phase 3.4A: Zero-copy elimination of layout-matched 2D transposes
-      -- (e.g., dst[r, c] = src[c, r] when src is col-major [1, 0] and dst is row-major [0, 1]!).
       (allAliasesTr, layouts, layoutDims, clustersTr) =
         eliminateLayoutMatchingTransposes dEnv allAliases layouts0 layoutDims0 directOutDigSet clustersDPS
+      clustersAU = fuseAssocScanUnpacks allAliasesTr directOutDigSet clustersTr
+      clustersRL = fuseRowLocalChains dEnv allAliasesTr layouts layoutDims directOutDigSet clustersAU
+      handoffs = findInPlaceSTHandoffs allAliasesTr layouts layoutDims directOutDigSet clustersRL
+      allAliasesFinal = Map.union handoffs allAliasesTr
+      clustersPreP2 = map (adjustClusterSTExtraScratch dEnv allAliasesFinal layouts layoutDims) clustersRL
       p2Cfg = case ilpOptTier cfg of
+        ILPTierGreedy -> fastPhase2Config
         ILPTierFast -> fastPhase2Config
         ILPTierBalanced -> defaultPhase2Config
         ILPTierAggressive -> aggressivePhase2Config
-      (ordered0, slotMap0, extraOffs0, totalScratch0) =
-        scheduleClustersAndPackWithConfig
+      useWavePack =
+        ilpExecMode cfg == ExecGrid
+          && isNothing (ilpMemoryBudgetBytes cfg)
+          && (ilpTargetCUDA cfg || planNeedsMultiThreadGrid clustersPreP2)
+      (orderedHandoff, slotMapH, extraOffsH, totalScratchH) =
+        (if useWavePack then scheduleClustersWavefrontAndPackWithConfig else scheduleClustersAndPackWithConfig)
           p2Cfg
           layouts
           layoutDims
-          (ilpEnablePeakMemSchedule cfg)
+          (not isGreedy && ilpEnablePeakMemSchedule cfg)
           solverCfg
           directOutDigSet
-          allAliasesTr
-          clustersTr
-      -- Phase 3.4B: General row-/batch-local vertical fusion (ClusterRowLocal)
-      -- collapsing multi-stage row-local chains (1D row FFT butterflies, etc.)
-      -- into L1 stack (CPU) / __shared__ (CUDA, 1 CTA per row) with zero global
-      -- intermediate roundtrips!
-      -- Phase 4.3B: Fuse small inner-unpack ClusterFor ([N, K] with K <= 8)
-      -- directly into preceding ClusterAssocScan as casPostUnpack, eliminating
-      -- the O(N) intermediate scan buffer (e.g. sierpinski).
-      orderedAU = fuseAssocScanUnpacks allAliasesTr directOutDigSet ordered0
-      orderedRL = fuseRowLocalChains dEnv allAliasesTr layouts layoutDims directOutDigSet orderedAU
-      rlChanged = length orderedRL /= length ordered0
-      -- Phase 3.1C: Zero-copy last-use in-place NRunST -> NRunST handoff
-      -- (chains cholesky -> solveLower -> solveUpper & lu -> perm -> solve
-      -- directly in the destination buffer with zero copies and zero extra scratch!).
-      (allAliasesFinal, orderedHandoff, slotMapH, extraOffsH, totalScratchH) =
-        if isNothing (ilpMemoryBudgetBytes cfg)
-          then
-            let handoffs = findInPlaceSTHandoffs allAliasesTr layouts layoutDims directOutDigSet orderedRL
-             in if Map.null handoffs && not rlChanged
-                  then (allAliasesTr, orderedRL, slotMap0, extraOffs0, totalScratch0)
-                  else
-                    let aliases' = Map.union handoffs allAliasesTr
-                        ordered' = map (adjustClusterSTExtraScratch dEnv aliases' layouts layoutDims) orderedRL
-                        (sm', eo', ts') =
-                          packClusterOrderFullWithConfig
-                            p2Cfg
-                            (Just solverCfg)
-                            layouts
-                            layoutDims
-                            directOutDigSet
-                            aliases'
-                            ordered'
-                     in (aliases', ordered', sm', eo', ts')
-          else
-            if not rlChanged
-              then (allAliasesTr, orderedRL, slotMap0, extraOffs0, totalScratch0)
-              else
-                let (sm', eo', ts') =
-                      packClusterOrderFullWithConfig
-                        p2Cfg
-                        (Just solverCfg)
-                        layouts
-                        layoutDims
-                        directOutDigSet
-                        allAliasesTr
-                        orderedRL
-                 in (allAliasesTr, orderedRL, sm', eo', ts')
+          allAliasesFinal
+          clustersPreP2
       -- Optional Checkmate-style activation checkpointing / rematerialization
       (finalClusters, finalSlotMap, finalStepSlots, finalExtraOffs, finalScratch, nRemats) =
         case ilpMemoryBudgetBytes cfg of
@@ -536,12 +541,14 @@ optimizeMultiNodeILPUncached cfg planCfg dEnv roots0 = do
             p3Precision = ilpPrecisionPolicy cfg,
             p3SolverConfig =
               solverCfg
-                { scTimeLimitMs = min 100 (max 20 (ilpTimeLimitMs cfg `div` 4)),
+                { scTimeLimitMs = if ilpTimeLimitMs cfg <= 0 then 0 else min 1000 (max 20 (ilpTimeLimitMs cfg `div` 4)),
+                  scMaxMipNodes = fmap (max 100 . (`div` 4)) (ilpMaxMipNodes cfg),
+                  scMaxSimplexIters = fmap (max 5000 . (`div` 4)) (ilpMaxSimplexIters cfg),
                   scMipRelGap = 1.0e-3
                 }
           }
       schedules =
-        if not (ilpEnableLoopSchedule cfg)
+        if isGreedy || not (ilpEnableLoopSchedule cfg)
           then IM.empty
           else
             IM.fromList
@@ -603,9 +610,26 @@ optimizeMultiNodeILPUncached cfg planCfg dEnv roots0 = do
         cpHardware = Just effHw,
         cpScratchBytes = finalScratch,
         cpIsStatic = fgAllStatic fg,
+        cpIsWavePacked = useWavePack && nRemats == 0,
         cpStats = stats
       }
   where
+    planNeedsMultiThreadGrid :: [FusedCluster] -> Bool
+    planNeedsMultiThreadGrid = any clNeedsPar
+      where
+        clNeedsPar = \case
+          ClusterFor {cfNumElems = n} -> n >= 1024
+          ClusterRowLocal {crlOuterDim = o, crlInnerDim = i} -> o * i >= 1024
+          ClusterAssocScan {casNumElems = n} -> n >= 1024
+          ClusterScatter {cscSrcElems = n} -> n >= 1024
+          ClusterRunAccum {craNumElems = n} -> n >= 1024
+          ClusterContract {ccOutElems = n, ccExtraScratchBytes = ex} -> n >= 1024 || ex >= 16384
+          ClusterRunST {crstNumElems = n} -> n >= 1024
+          ClusterRunSTMulti {crsmExtraScratchBytes = ex} -> ex >= 16384
+          ClusterIterate {citStepPrePlan = mPre, citStepLoopPlan = mLp} ->
+            maybe False (planNeedsMultiThreadGrid . cpClusters) mPre
+              || maybe False (planNeedsMultiThreadGrid . cpClusters) mLp
+          _ -> False
     resolveAlias aliases d =
       case Map.lookup d aliases of
         Just d' | d' /= d -> resolveAlias aliases d'
@@ -874,7 +898,7 @@ optimizeMultiNodeILPUncached cfg planCfg dEnv roots0 = do
           STContractUpdate {} -> 0
 
 -- | Optimize a multi-output 'RawNode' DAG into a 'ClusterPlan', automatically
--- falling back to a classic multi-output 'ClusterPlan' if
+-- falling back to 'ILPTierGreedy' (deterministic zero-solver greedy decode) if
 -- @ilpFallbackOnTimeout@ is enabled and HiGHS cannot produce a feasible
 -- solution within budget.
 optimizeMultiToClusterPlan ::
@@ -887,11 +911,21 @@ optimizeMultiToClusterPlan cfg planCfg dEnv roots0 =
   case optimizeMultiNodeILP cfg planCfg dEnv roots0 of
     Right plan -> plan
     Left err ->
-      if ilpFallbackOnTimeout cfg
+      if ilpFallbackOnTimeout cfg && ilpOptTier cfg /= ILPTierGreedy
         then
-          let fusedNodes = fuseMultiNodes defaultFuseConfig roots0
-              (sp, outDigs) = scheduleMultiNodes planCfg dEnv fusedNodes
-           in classicMultiPlanToClusterPlan dEnv outDigs sp
+          let greedyCfg =
+                (ilpConfigForTier (ilpHardwareProfile cfg) ILPTierGreedy)
+                  { ilpExecMode = ilpExecMode cfg,
+                    ilpRecognizeContractions = ilpRecognizeContractions cfg,
+                    ilpTargetCUDA = ilpTargetCUDA cfg,
+                    ilpUseParallel = ilpUseParallel cfg,
+                    ilpPrecisionPolicy = ilpPrecisionPolicy cfg,
+                    ilpMemoryBudgetBytes = ilpMemoryBudgetBytes cfg,
+                    ilpFallbackOnTimeout = False
+                  }
+           in case optimizeMultiNodeILP greedyCfg planCfg dEnv roots0 of
+                Right fb -> fb {cpStats = (cpStats fb) {isUsedFallback = True}}
+                Left err2 -> error ("Janus.Tensor.Compile.ILP.optimizeMultiToClusterPlan (greedy fallback failed): " <> err <> " / " <> err2)
         else error ("Janus.Tensor.Compile.ILP.optimizeMultiToClusterPlan: " <> err)
 
 -- | Compute the exact peak scratchpad size in bytes for a multi-output DAG
@@ -906,8 +940,8 @@ planMultiScratchBytesILP cfg planCfg dEnv =
   cpScratchBytes . optimizeMultiToClusterPlan cfg planCfg dEnv
 
 -- | Optimize a 'RawNode' DAG into a 'ClusterPlan', automatically falling back
--- to a classic single-node 'ClusterPlan' if @ilpFallbackOnTimeout@ is enabled
--- and HiGHS cannot produce a feasible solution within budget.
+-- to 'ILPTierGreedy' if @ilpFallbackOnTimeout@ is enabled and HiGHS cannot
+-- produce a feasible solution within budget.
 optimizeToClusterPlan ::
   forall i a.
   (TensorScalar a) =>
@@ -917,126 +951,7 @@ optimizeToClusterPlan ::
   RawNode i a ->
   ClusterPlan
 optimizeToClusterPlan cfg planCfg dEnv raw0 =
-  case optimizeNodeILP cfg planCfg dEnv raw0 of
-    Right plan -> plan
-    Left err ->
-      if ilpFallbackOnTimeout cfg
-        then classicPlanToClusterPlan dEnv (scheduleNode planCfg dEnv (fuseNode defaultFuseConfig raw0))
-        else error ("Janus.Tensor.Compile.ILP: " <> err)
-
--- | Convert a classic 'ScheduledPlan' into an equivalent 'ClusterPlan' (used
--- for guaranteed non-regression fallback).
-classicPlanToClusterPlan :: DimEnv -> ScheduledPlan -> ClusterPlan
-classicPlanToClusterPlan dEnv sp = classicMultiPlanToClusterPlan dEnv [spRootDigest sp] sp
-
--- | Convert a classic multi-output 'ScheduledPlan' into an equivalent
--- 'ClusterPlan' preserving every direct-write output digest in order.
-classicMultiPlanToClusterPlan :: DimEnv -> [Digest] -> ScheduledPlan -> ClusterPlan
-classicMultiPlanToClusterPlan dEnv outDigs sp =
-  let clusters = concatMap stageToCluster (zip [0 ..] (spStages sp))
-      interPeak =
-        foldl (\acc s -> max acc (bsOffsetBytes s + bsSizeBytes s)) 0 (Map.elems (spSlots sp))
-      maxClusterExtra = foldl (\acc cl -> max acc (clusterExtraScratchBytes cl)) 0 clusters
-      totalScratch = max (spScratchBytes sp) (align64 interPeak + maxClusterExtra)
-      rootD = case outDigs of
-        (d : _) -> d
-        [] -> spRootDigest sp
-      stats =
-        ILPStats
-          { isNumIRNodes = length (spStages sp),
-            isNumClusters = length clusters,
-            isNumManifestBuffers = Map.size (spSlots sp),
-            isNumInlinedEdges = 0,
-            isNumFusedEdges = 0,
-            isPhase1Objective = 0.0,
-            isPhase1SolveTimeMs = 0.0,
-            isPhase1MipGap = 0.0,
-            isPhase1Cols = 0,
-            isPhase1Rows = 0,
-            isPhase1Optimal = False,
-            isPhase2PeakBytes = totalScratch,
-            isTheoreticalLivePeakBytes = totalScratch,
-            isEstTotalFlops = 0.0,
-            isEstMemoryBytes = 0.0,
-            isEstFlopsPerByte = 0.0,
-            isNumRematClusters = 0,
-            isNumNonDefaultLayouts = 0,
-            isNumTiledClusters = 0,
-            isNumVectorizedClusters = 0,
-            isNumWMMAClusters = 0,
-            isUsedFallback = True
-          }
-   in ClusterPlan
-        { cpRootDigest = rootD,
-          cpOutputList = outDigs,
-          cpOutputDigests = Set.fromList outDigs,
-          cpOutputSlices = Map.empty,
-          cpAliases = spAliases sp,
-          cpClusters = clusters,
-          cpSlots = spSlots sp,
-          cpStepSlots = IM.empty,
-          cpExtraOffsets = IM.empty,
-          cpLayouts = Map.empty,
-          cpLayoutDims = Map.empty,
-          cpSchedules = IM.empty,
-          cpHardware = Nothing,
-          cpScratchBytes = totalScratch,
-          cpIsStatic = spIsStatic sp,
-          cpStats = stats
-        }
-  where
-    stageToCluster :: (Int, SomeStage) -> [FusedCluster]
-    stageToCluster (cid, SomeKernelStage callD call outs exB) =
-      [ClusterKernelPrim cid callD call outs IM.empty exB]
-    stageToCluster (cid, SomeSTMultiStage callD call outs exB) =
-      [ClusterRunSTMulti cid callD call outs IM.empty exB]
-    stageToCluster (cid, SomeStage dig (node :: RawNode sh b) nEl eB mTree exB) =
-      case node of
-        NInput {} -> []
-        NAnnotate _ _ inner ->
-          let sh = rawNodeShape inner
-              lv = 100000
-           in [ClusterFor cid sh nEl lv [SomeClusterBinding dig (lv + 1) True nEl eB (mkIndex inner (RIxVar lv sh))]]
-        NFor _ sh v body ->
-          [ClusterFor cid sh nEl v [SomeClusterBinding dig (v + 100000) True nEl eB body]]
-        NReindex _ morph inner ->
-          let sh = morphSrc morph
-              lv = 100000
-              expr = case morph of
-                MorphIso iso -> mkIndex inner (RIxApplyIso iso (RIxVar lv sh))
-                MorphPrism pr -> mkIndex inner (RIxApplyPrism pr (RIxVar lv sh))
-                MorphAffine aff -> mkGuardedAffine aff (RIxVar lv sh) (lv + 2) (mkIndex inner (RIxVar (lv + 2) (rawNodeShape inner)))
-           in [ClusterFor cid sh nEl lv [SomeClusterBinding dig (lv + 1) True nEl eB expr]]
-        NScatter _ cm si sj v dstIx valE ->
-          [ClusterScatter cid sj (sixEvalSize dEnv sj) v [] [SomeScatterOp dig cm si nEl eB dstIx valE]]
-        NRunAccum _ cm sh prog ->
-          [ClusterRunAccum cid dig cm sh nEl eB prog]
-        NRunST _ sh prog ->
-          [ClusterRunST cid (Proxy @b) dig 100000 True sh nEl eB prog IM.empty 100001 [] exB]
-        NRunSTOut _ call _ ->
-          [ClusterRunSTMulti cid (smcDigest call) call (stMultiOutEntries dEnv call) IM.empty exB]
-        NScan _ sh initE xs cv xv stepE ->
-          let lv = max cv xv + 100000
-           in [ClusterScanSeq cid sh nEl lv [SeqStepScan (SomeSeqScan dig (lv + 1) True nEl eB initE (mkIndex xs (RIxVar lv sh)) cv xv stepE)]]
-        NAssocScan _ mon sh xs ->
-          [ClusterAssocScan cid mon sh nEl 100000 [] (mkIndex xs (RIxVar 100000 sh)) dig 100001 True eB [] Nothing exB]
-        NContract _ sr spec ->
-          case mTree of
-            Just tr -> [ClusterContract cid dig 100000 True sr spec tr nEl eB 100001 IM.empty [] exB]
-            Nothing -> error "classicPlanToClusterPlan: missing ContractionTree"
-        NKernelPrim _ call _ ->
-          [ClusterKernelPrim cid (kcDigest call) call (kernelOutEntries dEnv call) IM.empty exB]
-        NIterate _ steps ctxs st diag initN stepBody ->
-          let stepPlan0 = classicPlanToClusterPlan dEnv (scheduleNode defaultPlanConfig dEnv stepBody)
-              varIns = Set.fromList [iterStepInputName, iterStateInputName]
-              (mPreP, loopP, stepScratch) = case splitClusterPlanInvariant varIns stepPlan0 of
-                Just (preP, lpP, totSc) -> (Just preP, lpP, totSc)
-                Nothing -> (Nothing, stepPlan0, cpScratchBytes stepPlan0)
-              stSize = sixEvalSize dEnv st
-              diagSize = sixEvalSize dEnv diag
-              bufBytes = align64 (max 1 (stSize + diagSize) * eB)
-              exB' = max exB (2 * bufBytes + 64 + stepScratch)
-           in [ClusterIterate cid dig steps ctxs st diag initN stepBody nEl eB mPreP (Just loopP) exB']
+  optimizeMultiToClusterPlan cfg planCfg dEnv [SomeRawNode raw0]
 
 planClusterIterate :: ILPConfig -> PlanConfig -> DimEnv -> FusedCluster -> FusedCluster
 planClusterIterate cfg planCfg dEnv = \case
@@ -1053,8 +968,8 @@ planClusterIterate cfg planCfg dEnv = \case
      in cl {citStepPrePlan = mPreP, citStepLoopPlan = Just loopP, citExtraScratchBytes = exB}
   other -> other
 
--- | Compute the exact peak scratchpad size in bytes required under HiGHS ILP
--- optimization (matching 'planScratchBytes' for 'OptClassic').
+-- | Compute the exact peak scratchpad size in bytes required under the unified
+-- 'ClusterPlan' optimizer.
 planScratchBytesILP ::
   forall i a.
   (TensorScalar a) =>

@@ -63,6 +63,7 @@ module Janus.Tensor.Compile.Cluster
     fuseRowLocalChains,
     fuseAssocScanUnpacks,
     splitClusterPlanInvariant,
+    assignClusterWaves,
     repackClusterPlanWavefront,
   )
 where
@@ -876,6 +877,9 @@ data ClusterPlan = ClusterPlan
     cpHardware :: !(Maybe HardwareProfile),
     cpScratchBytes :: !Int,
     cpIsStatic :: !Bool,
+    -- | 'True' when slots and 'cpExtraOffsets' are packed for concurrent
+    -- multi-thread wavefront execution (disjoint per-wave extra scratch).
+    cpIsWavePacked :: !Bool,
     cpStats :: !ILPStats
   }
 
@@ -2296,8 +2300,20 @@ splitClusterPlanInvariant variantInputs cplan
                   preSlots = Map.union pinnedSlots preOnlySlots
                   loopSlots = Map.union pinnedSlots loopOwnSlots
                   slotPeak mp = foldl (\acc sl -> max acc (bsOffsetBytes sl + bsSizeBytes sl)) 0 (Map.elems mp)
-                  preScratch = align64 (slotPeak preSlots) + foldl max 0 (map clusterExtraScratchBytes preClusters)
-                  loopScratch = align64 (slotPeak loopSlots) + foldl max 0 (map clusterExtraScratchBytes loopClusters)
+                  preSlotPeak = align64 (slotPeak preSlots)
+                  loopSlotPeak = align64 (slotPeak loopSlots)
+                  -- IMPORTANT: preserve the Phase-2 cluster order. Slot offsets
+                  -- were packed against Phase-2 lifetimes; reordering clusters
+                  -- (e.g. into ASAP wave order) without repacking slots would
+                  -- let buffers sharing an offset become simultaneously live.
+                  -- Wave levels are only used to assign disjoint per-wave
+                  -- extra-scratch offsets (keyed by original step index).
+                  preWaved = assignClusterWaves aliases preClusters
+                  loopWaved = assignClusterWaves aliases loopClusters
+                  (preExOffs, preWaveEx) = packPerWaveExtraOffsets preSlotPeak preWaved
+                  (loopExOffs, loopWaveEx) = packPerWaveExtraOffsets loopSlotPeak loopWaved
+                  preScratch = align64 (preSlotPeak + preWaveEx)
+                  loopScratch = align64 (loopSlotPeak + loopWaveEx)
                   totalScratch = max preScratch loopScratch
                   prePlan =
                     cplan
@@ -2308,7 +2324,7 @@ splitClusterPlanInvariant variantInputs cplan
                         cpClusters = preClusters,
                         cpSlots = preSlots,
                         cpStepSlots = IM.empty,
-                        cpExtraOffsets = IM.empty,
+                        cpExtraOffsets = preExOffs,
                         cpScratchBytes = totalScratch
                       }
                   loopPlan =
@@ -2316,7 +2332,7 @@ splitClusterPlanInvariant variantInputs cplan
                       { cpClusters = loopClusters,
                         cpSlots = loopSlots,
                         cpStepSlots = IM.empty,
-                        cpExtraOffsets = IM.empty,
+                        cpExtraOffsets = loopExOffs,
                         cpScratchBytes = totalScratch
                       }
                in Just (prePlan, loopPlan, totalScratch)
@@ -2453,6 +2469,72 @@ fuseAssocScanUnpacks aliases outCanonSet = go
 -- WAR \/ WAW slot-reuse hazards between independent parallel clusters inside
 -- cooperative single-kernel GPU execution. Leaves step-pinned plans
 -- (@not (IM.null (cpStepSlots cp))@) untouched.
+-- | Assign ASAP wavefront levels to a topologically ordered cluster list.
+-- Same-size pointwise 'ClusterFor' producer -> consumer chains share the same
+-- wave (zero intermediate barrier); hard RAW, WAW, and WAR dependencies advance
+-- the wave by 1.
+assignClusterWaves :: Map.Map Digest Digest -> [FusedCluster] -> [(Int, FusedCluster)]
+assignClusterWaves aliases cls = assignW cls Map.empty Map.empty []
+  where
+    resolveA d =
+      case Map.lookup d aliases of
+        Just d' | d' /= d -> resolveA d'
+        _ -> d
+    clusterPtInfo rDigs = \case
+      ClusterFor _ _ nElems ixVar bs | nElems > 1 ->
+        let locSet =
+              Set.filter
+                (\d -> all (\(SomeClusterBinding _ _ _ _ _ e) -> exprReadsDigestOnlyAtVar aliases d ixVar e) bs)
+                rDigs
+         in Just (nElems, locSet)
+      _ -> Nothing
+    assignW [] _ _ acc = reverse acc
+    assignW (cl : rest) defInfo readW acc =
+      let rDigs = Set.map resolveA (clusterRawDeps aliases cl)
+          wDigs = Set.fromList [resolveA d | (d, _, _) <- clusterManifestOutputs cl]
+          mPt = clusterPtInfo rDigs cl
+          wRaw =
+            foldl
+              ( \best d -> case Map.lookup d defInfo of
+                  Nothing -> best
+                  Just (dw, mDefN) ->
+                    case (mPt, mDefN) of
+                      (Just (curN, locSet), Just defN)
+                        | curN == defN && Set.member d locSet -> max best dw
+                      _ -> max best (dw + 1)
+              )
+              0
+              (Set.toList rDigs)
+          wWaw = foldl (\best d -> maybe best (\(dw, _) -> max best (dw + 1)) (Map.lookup d defInfo)) wRaw (Set.toList wDigs)
+          w = foldl (\best d -> maybe best (\rw -> max best (rw + 1)) (Map.lookup d readW)) wWaw (Set.toList wDigs)
+          mOutN = fmap fst mPt
+          defInfo' = foldl (\m d -> Map.insert d (w, mOutN) m) defInfo (Set.toList wDigs)
+          readW' = foldl (\m d -> Map.insertWith max d w m) readW (Set.toList rDigs)
+       in assignW rest defInfo' readW' ((w, cl) : acc)
+
+-- | Pack disjoint per-wave extra-scratch offsets starting at @extraBase@,
+-- returning @(extraOffsetsByStepIdx, maxWaveExtraBytes)@. Concurrent clusters
+-- in the same wave receive disjoint byte ranges so grid lowering never emits
+-- false extra-scratch sync barriers between them.
+packPerWaveExtraOffsets :: Int -> [(Int, FusedCluster)] -> (IM.IntMap Int, Int)
+packPerWaveExtraOffsets extraBase sortedWaved =
+  let baseA = align64 extraBase
+      step (waveCursors, offMap, peakEx) (stepIdx, (w, cl)) =
+        let exB = clusterExtraScratchBytes cl
+         in if exB <= 0
+              then (waveCursors, offMap, peakEx)
+              else
+                let cur = IM.findWithDefault 0 w waveCursors
+                    exA = align64 exB
+                    nxt = cur + exA
+                 in (IM.insert w nxt waveCursors, IM.insert stepIdx (baseA + cur) offMap, max peakEx nxt)
+      (_, offs, maxWaveEx) = foldl step (IM.empty, IM.empty, 0) (zip [0 :: Int ..] sortedWaved)
+   in (offs, maxWaveEx)
+
+-- | Re-pack a 'ClusterPlan' for minimum-barrier wavefront execution while
+-- assigning disjoint per-wave 'cpExtraOffsets' so concurrent same-wave clusters
+-- never alias in transient extra scratch. Leaves plans with rematerialization
+-- (@not (IM.null (cpStepSlots cp))@) untouched.
 repackClusterPlanWavefront :: DimEnv -> ClusterPlan -> ClusterPlan
 repackClusterPlanWavefront dEnv cp
   | not (IM.null (cpStepSlots cp)) = cp
@@ -2462,14 +2544,6 @@ repackClusterPlanWavefront dEnv cp
             case Map.lookup d aliases of
               Just d' | d' /= d -> resolveA d'
               _ -> d
-          clusterPtInfo al rDigs = \case
-            ClusterFor _ _ nElems ixVar bs | nElems > 1 ->
-              let locSet =
-                    Set.filter
-                      (\d -> all (\(SomeClusterBinding _ _ _ _ _ e) -> exprReadsDigestOnlyAtVar al d ixVar e) bs)
-                      rDigs
-               in Just (nElems, locSet)
-            _ -> Nothing
           repackPinnedLoop pinnedDigs lp
             | not (IM.null (cpStepSlots lp)) = lp
             | otherwise =
@@ -2483,30 +2557,7 @@ repackClusterPlanWavefront dEnv cp
                     pinnedPeak =
                       align64 $
                         foldl (\acc sl -> max acc (bsOffsetBytes sl + bsSizeBytes sl)) 0 (Map.elems pinnedSlots)
-                    assignW [] _ _ acc = reverse acc
-                    assignW (cl : rest) defInfo readW acc =
-                      let rDigs = Set.map resolveL (clusterRawDeps lpAliases cl)
-                          wDigs = Set.fromList [resolveL d | (d, _, _) <- clusterManifestOutputs cl]
-                          mPt = clusterPtInfo lpAliases rDigs cl
-                          wRaw =
-                            foldl
-                              ( \best d -> case Map.lookup d defInfo of
-                                  Nothing -> best
-                                  Just (dw, mDefN) ->
-                                    case (mPt, mDefN) of
-                                      (Just (curN, locSet), Just defN)
-                                        | curN == defN && Set.member d locSet -> max best dw
-                                      _ -> max best (dw + 1)
-                              )
-                              0
-                              (Set.toList rDigs)
-                          wWaw = foldl (\best d -> maybe best (\(dw, _) -> max best (dw + 1)) (Map.lookup d defInfo)) wRaw (Set.toList wDigs)
-                          w = foldl (\best d -> maybe best (\rw -> max best (rw + 1)) (Map.lookup d readW)) wWaw (Set.toList wDigs)
-                          mOutN = fmap fst mPt
-                          defInfo' = foldl (\m d -> Map.insert d (w, mOutN) m) defInfo (Set.toList wDigs)
-                          readW' = foldl (\m d -> Map.insertWith max d w m) readW (Set.toList rDigs)
-                       in assignW rest defInfo' readW' ((w, cl) : acc)
-                    wavedL = assignW (cpClusters lp) Map.empty Map.empty []
+                    wavedL = assignClusterWaves lpAliases (cpClusters lp)
                     lastUseL =
                       foldl
                         ( \m (w, cl) ->
@@ -2538,12 +2589,13 @@ repackClusterPlanWavefront dEnv cp
                       then
                         let shiftedOwn = Map.map (\sl -> sl {bsOffsetBytes = bsOffsetBytes sl + pinnedPeak}) ownPacked
                             allSlots' = Map.union pinnedSlots shiftedOwn
-                            maxEx = foldl max 0 (map clusterExtraScratchBytes (cpClusters lp))
-                            totSc = align64 (pinnedPeak + ownPeak + maxEx)
+                            sortedWavedL = sortOn fst wavedL
+                            (exOffsL, maxWaveExL) = packPerWaveExtraOffsets (pinnedPeak + ownPeak) sortedWavedL
+                            totSc = align64 (pinnedPeak + ownPeak + maxWaveExL)
                          in lp
-                              { cpClusters = map snd (sortOn fst wavedL),
+                              { cpClusters = map snd sortedWavedL,
                                 cpSlots = allSlots',
-                                cpExtraOffsets = IM.empty,
+                                cpExtraOffsets = exOffsL,
                                 cpScratchBytes = max totSc (cpScratchBytes lp)
                               }
                       else lp
@@ -2566,30 +2618,7 @@ repackClusterPlanWavefront dEnv cp
                in cl {citStepLoopPlan = Just lp', citExtraScratchBytes = exB'}
             other -> other
           cls' = map updateCl (cpClusters cp)
-          assignWaves [] _ _ acc = reverse acc
-          assignWaves (cl : rest) defInfo readW acc =
-            let rDigs = Set.map resolveA (clusterRawDeps aliases cl)
-                wDigs = Set.fromList [resolveA d | (d, _, _) <- clusterManifestOutputs cl]
-                mPt = clusterPtInfo aliases rDigs cl
-                wRaw =
-                  foldl
-                    ( \best d -> case Map.lookup d defInfo of
-                        Nothing -> best
-                        Just (dw, mDefN) ->
-                          case (mPt, mDefN) of
-                            (Just (curN, locSet), Just defN)
-                              | curN == defN && Set.member d locSet -> max best dw
-                            _ -> max best (dw + 1)
-                    )
-                    0
-                    (Set.toList rDigs)
-                wWaw = foldl (\best d -> maybe best (\(dw, _) -> max best (dw + 1)) (Map.lookup d defInfo)) wRaw (Set.toList wDigs)
-                w = foldl (\best d -> maybe best (\rw -> max best (rw + 1)) (Map.lookup d readW)) wWaw (Set.toList wDigs)
-                mOutN = fmap fst mPt
-                defInfo' = foldl (\m d -> Map.insert d (w, mOutN) m) defInfo (Set.toList wDigs)
-                readW' = foldl (\m d -> Map.insertWith max d w m) readW (Set.toList rDigs)
-             in assignWaves rest defInfo' readW' ((w, cl) : acc)
-          waved = assignWaves cls' Map.empty Map.empty []
+          waved = assignClusterWaves aliases cls'
           lastUseW =
             foldl
               ( \m (w, cl) ->
@@ -2618,20 +2647,21 @@ repackClusterPlanWavefront dEnv cp
              in collectReqs rest seen' acc'
           reqs = collectReqs waved Set.empty []
           (slotMap, interPeak) = packIntervals reqs
-          (finalClusters, finalSlots, finalInterPeak, finalExtraOffs) =
+          sortedWaved = sortOn fst waved
+          (finalClusters, finalSlots, finalInterPeak, finalExtraOffs, finalExtraPeak) =
             if Map.size slotMap == Map.size (cpSlots cp)
-              then (map snd (sortOn fst waved), slotMap, interPeak, IM.empty)
+              then
+                let (exOffs, maxWaveEx) = packPerWaveExtraOffsets interPeak sortedWaved
+                 in (map snd sortedWaved, slotMap, interPeak, exOffs, maxWaveEx)
               else
-                ( cls',
-                  cpSlots cp,
-                  foldl (\acc sl -> max acc (bsOffsetBytes sl + bsSizeBytes sl)) 0 (Map.elems (cpSlots cp)),
-                  cpExtraOffsets cp
-                )
-          maxExtra = foldl max 0 (map clusterExtraScratchBytes cls')
-          totalScratch = align64 (finalInterPeak + maxExtra)
+                let ip = foldl (\acc sl -> max acc (bsOffsetBytes sl + bsSizeBytes sl)) 0 (Map.elems (cpSlots cp))
+                    maxEx = foldl max 0 (map clusterExtraScratchBytes cls')
+                 in (cls', cpSlots cp, ip, cpExtraOffsets cp, maxEx)
+          totalScratch = align64 (finalInterPeak + finalExtraPeak)
        in cp
             { cpClusters = finalClusters,
               cpSlots = finalSlots,
               cpExtraOffsets = finalExtraOffs,
-              cpScratchBytes = max totalScratch (cpScratchBytes cp)
+              cpScratchBytes = max totalScratch (cpScratchBytes cp),
+              cpIsWavePacked = True
             }

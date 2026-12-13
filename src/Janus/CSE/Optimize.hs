@@ -84,7 +84,6 @@ import GHC.Generics
 import GHC.TypeNats (KnownNat, Nat)
 import Janus.Backend.C.CUDA.Types (mapCUDAThreadInfo)
 import Janus.Backend.C.Target (TargetFeatureMap)
-import Janus.CSE.SyncOpt (optimizeSyncBlock)
 import Janus.CSE.Types
 import Janus.Command.Range (LoopHint (..))
 import Janus.Command.Ref (CmdRef (..))
@@ -1933,7 +1932,7 @@ cseProgTreeWithFeatures ::
   (forall f. (Applicative f) => (forall a. CSEExp e a -> f (CSEExp e a)) -> r -> f r) ->
   ProgTree m e r ->
   ProgTree m e r
-cseProgTreeWithFeatures tfm trav = goTree
+cseProgTreeWithFeatures _tfm trav = goTree
   where
     goTree :: ProgTree m e r -> ProgTree m e r
     goTree = \case
@@ -1963,8 +1962,7 @@ cseProgTreeWithFeatures tfm trav = goTree
                 Nothing -> copyPropBlock Map.empty False cseBlk
             cleanRet = runIdentity (trav (Identity . substExp copyMap) cseRet)
             retFVs = getConst (trav (Const . emFreeVars . expMeta) cleanRet)
-            cleanBlk1 = elimDeadPureLetM retFVs (elimDeadLocalRefs cleanBlk0)
-            cleanBlk = elimDeadPureLetM retFVs (optimizeSyncBlock tfm False cleanBlk1)
+            cleanBlk = elimDeadPureLetM retFVs (elimDeadLocalRefs cleanBlk0)
          in ProgLinear cleanBlk cleanRet
       ProgOptimalGang tr b2 b4 b8 b16 b32 ->
         ProgOptimalGang

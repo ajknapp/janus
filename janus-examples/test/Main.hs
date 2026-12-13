@@ -443,8 +443,9 @@ cliTests =
           Left _ -> pure ()
           Right b -> assertFailure ("Unexpectedly parsed backend: " ++ show b)
         assertEqual "opt classic" (Right OptModeClassic) (parseOpt "Classic")
+        assertEqual "opt greedy (alias of classic = ILPTierGreedy)" (Right OptModeClassic) (parseOpt "Greedy")
         assertEqual "opt ilp" (Right OptModeILP) (parseOpt "ILP")
-        case parseOpt "greedy" of
+        case parseOpt "simplex" of
           Left _ -> pure ()
           Right o -> assertFailure ("Unexpectedly parsed opt: " ++ show o),
       testCase "commonOptsParser parses defaults and flags" $ do
@@ -813,26 +814,36 @@ validationAndLoadingTests =
                     recs = MD.mdrRecords res
                 assertBool (tag ++ " finalPos all finite in [0, 6.4)") (VS.all (\v -> not (isNaN v || isInfinite v) && v >= 0.0 && v < boxL) ps)
                 assertBool (tag ++ " records all finite") (all (\r -> not (isNaN (MD.mrPotential r) || isInfinite (MD.mrPotential r) || isNaN (MD.mrKinetic r) || isInfinite (MD.mrKinetic r))) recs)
-              checkMDRun checkIOParity lbl sub cfg = do
+              checkMDRun checkIOParity checkPlanParity lbl sub cfg = do
                 resIO <- MD.runMD (CommonOpts (dir </> (sub ++ "-io")) (dir </> "cache") BackendIO (Just 42) OptModeClassic) cfg
                 resC <- MD.runMD (CommonOpts (dir </> (sub ++ "-c")) (dir </> "cache") BackendC (Just 42) OptModeClassic) cfg
                 resILP <- MD.runMD (CommonOpts (dir </> (sub ++ "-ilp")) (dir </> "cache") BackendC (Just 42) OptModeILP) cfg
                 checkMDRes (lbl ++ " IO") resIO
                 checkMDRes (lbl ++ " C") resC
                 checkMDRes (lbl ++ " C-ILP") resILP
-                assertBool
-                  (lbl ++ " C classic vs ILP parity")
-                  (VS.and (VS.zipWith (\a b -> abs (a - b) < 1e-8) (MD.mdrFinalPos resC) (MD.mdrFinalPos resILP)))
+                if checkPlanParity
+                  then
+                    assertBool
+                      (lbl ++ " C classic vs ILP parity")
+                      (VS.and (VS.zipWith (\a b -> abs (a - b) < 1e-8) (MD.mdrFinalPos resC) (MD.mdrFinalPos resILP)))
+                  else do
+                    -- Greedy and balanced ILP plans legitimately fuse/reassociate the
+                    -- momentum & energy reductions differently; chaotic dynamics amplify
+                    -- that 1-ULP difference to O(box). Instead require bit-exact
+                    -- run-to-run determinism of the multi-threaded C-ILP grid (race-freedom).
+                    resILP2 <- MD.runMD (CommonOpts (dir </> (sub ++ "-ilp2")) (dir </> "cache") BackendC (Just 42) OptModeILP) cfg
+                    assertEqual (lbl ++ " C-ILP run-to-run determinism") (MD.mdrFinalPos resILP) (MD.mdrFinalPos resILP2)
                 when checkIOParity $
                   assertBool
                     (lbl ++ " IO vs C parity")
                     (VS.and (VS.zipWith (\a b -> abs (a - b) < 1e-8) (MD.mdrFinalPos resIO) (MD.mdrFinalPos resC)))
           -- Well-conditioned NVE run checks full IO vs C parity; extreme/chaotic runs
           -- (K ~ 1e36 / v*dt ~ 1e17) amplify 1-ULP hardware FMA contraction (-mfma)
-          -- by ~1e18 across periodic wrapping, so verify boundedness + C classic/ILP parity.
-          checkMDRun True "MD stable" "stable" stableCfg
-          checkMDRun False "MD hot" "hot" hotCfg
-          checkMDRun False "MD extreme" "extreme" extremeCfg,
+          -- by ~1e18 across periodic wrapping, so verify boundedness + C classic/ILP parity
+          -- (or, for the fully chaotic run, C-ILP run-to-run determinism).
+          checkMDRun True True "MD stable" "stable" stableCfg
+          checkMDRun False True "MD hot" "hot" hotCfg
+          checkMDRun False False "MD extreme" "extreme" extremeCfg,
       testCase "MCTS.validateConfig rejects simulations <= 0 and non-finite exploration; allows finite negative exploration" $ do
         let assertRejects label cfg = do
               threw <- (MCTS.validateConfig cfg >> pure False) `catchIOError` (\_ -> pure True)

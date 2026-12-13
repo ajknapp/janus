@@ -379,7 +379,7 @@ checkHKDStructMonoidScan :: Assertion
 checkHKDStructMonoidScan = do
   bCfg <- getBuildCfg
   let parCfg = defaultCompileConfig {ccParallelThreshold = 1, ccUseParallel = True}
-      ilpCfg = parCfg {ccOptBackend = OptILP defaultCPUILPConfig}
+      ilpCfg = parCfg {ccILPConfig = defaultCPUILPConfig}
       cuCfg = defaultCUDACompileConfig {cudaBlockSize = 8}
       xsVec = VS.fromList [1.5, -0.5, 3.0, 2.0, -2.5, 4.0, 0.25, 1.0 :: Double]
       scanFn :: Tab (IxFin 8) (Expr Double) -> Tab (IxProd (IxFin 3) (IxFin 8)) (Expr Double)

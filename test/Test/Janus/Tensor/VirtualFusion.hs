@@ -35,17 +35,17 @@ getBuildCfg = do
   pure (defaultCBuildConfig & cBuildConfigCacheDir .~ dir)
 
 classicCfg :: CompileConfig
-classicCfg = defaultCompileConfig {ccOptBackend = OptClassic, ccUseParallel = True}
+classicCfg = defaultCompileConfig {ccUseParallel = True}
 
 ilpCpuCfg :: CompileConfig
-ilpCpuCfg = defaultCompileConfig {ccOptBackend = OptILP defaultCPUILPConfig, ccUseParallel = True}
+ilpCpuCfg = defaultCompileConfig {ccILPConfig = defaultCPUILPConfig, ccUseParallel = True}
 
 ilpGpuCfg :: CUDACompileConfig
 ilpGpuCfg =
   defaultCUDACompileConfig
     { cudaBlockSize = 32,
       cudaTileDim = 4,
-      cudaOptBackend = OptILP defaultGPUILPConfig
+      cudaILPConfig = defaultGPUILPConfig
     }
 
 ilpGpuNativeCfg :: CUDACompileConfig
