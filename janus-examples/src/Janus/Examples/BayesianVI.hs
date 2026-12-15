@@ -1,5 +1,9 @@
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE GADTs #-}
+{-# LANGUAGE KindSignatures #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
@@ -9,15 +13,16 @@
 --
 -- Showcases special mathematical functions ('lgammaT', 'digammaT',
 -- 'trigammaT', 'log1pT'), in-kernel stateless PRNG ('randNormal01'),
--- lower-triangular Cholesky covariance parameterization, and reverse-mode
--- 'valueAndGrad' inside compiled 'runIterateWithCtx':
+-- lower-triangular Cholesky covariance parameterization via a structured
+-- 'FTraversable' HKD record ('VIParams'), and reverse-mode HKD 'valueAndGrad'
+-- + 'adAdamUpdate' inside compiled 'iterateStepsWithCtx':
 --
 -- * Model: 4 independent Poisson rate observations @y_j ~ Poisson(n_j * exp(z_j))@
 --   with conjugate Gamma priors @lambda_j = exp(z_j) ~ Gamma(alpha_0, beta_0)@
 --   (carrying the change-of-variables Jacobian @+z_j@).
 -- * Variational family: full-rank Gaussian @q_phi(z) = N(mu, L L^T)@ where
---   @L@ is parameterized by 4 log-diagonal entries + 6 strictly lower-triangular
---   couplings (14 variational parameters total).
+--   'VIParams' separates @viMu :: [4]@, @viLogDiag :: [4]@, and
+--   @viOffDiag :: [6]@ (14 variational parameters total).
 -- * Exact Monte Carlo ELBO with reparameterization trick over @S = 64@
 --   antithetic standard-normal draws, maximized via compiled Adam.
 -- * Verifies learned variational posterior mean & std against the EXACT
@@ -27,6 +32,8 @@ module Janus.Examples.BayesianVI
   ( NDim,
     NSamples,
     NPhi,
+    VIParams (..),
+    viTemplate,
     VIConfig (..),
     defaultVIConfig,
     VIResult (..),
@@ -39,9 +46,11 @@ module Janus.Examples.BayesianVI
 where
 
 import Data.Int (Int64)
+import qualified Data.Kind as K
 import Data.Maybe (fromMaybe)
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
+import GHC.Generics (Generic)
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
@@ -79,7 +88,6 @@ import Janus.Tensor
     lgammaT,
     lit,
     matmul,
-    norm,
     reshapeTab,
     select,
     sliceTab,
@@ -95,7 +103,23 @@ import Janus.Tensor
     (.>),
     (:&:) (..),
   )
-import Janus.Tensor.AD (grad, valueAndGrad)
+import Janus.Tensor.AD
+  ( ADVal (..),
+    FFoldable (..),
+    FFunctor (..),
+    FTraversable (..),
+    FZip (..),
+    adAdamUpdate,
+    adNorm,
+    adPackVec,
+    adUnpackVec,
+    ffmapDefault,
+    ffoldMapDefault,
+    gftraverse,
+    gfzipWith,
+    grad,
+    valueAndGrad,
+  )
 import System.FilePath ((</>))
 import Text.Printf (printf)
 
@@ -118,6 +142,32 @@ type VICtx = IxFin 266
 type VIState = IxProd (IxFin 3) PhiIx
 
 type VIDiag = IxFin 2 -- [elbo, grad_norm]
+
+-- | Structured HKD full-rank Cholesky ADVI variational parameters:
+-- mean @viMu :: [4]@, log-diagonal @viLogDiag :: [4]@, and strictly lower
+-- off-diagonals @viOffDiag :: [6]@ (14 parameters total).
+data VIParams (f :: K.Type -> K.Type) = VIParams
+  { viMu :: !(f (VectorTab NDim (Expr Double))),
+    viLogDiag :: !(f (VectorTab NDim (Expr Double))),
+    viOffDiag :: !(f (VectorTab 6 (Expr Double)))
+  }
+  deriving stock (Generic)
+
+instance FFunctor VIParams where ffmap = ffmapDefault
+
+instance FFoldable VIParams where ffoldMap = ffoldMapDefault
+
+instance FTraversable VIParams where ftraverse = gftraverse
+
+instance FZip VIParams where fzipWith = gfzipWith
+
+viTemplate :: VIParams ADVal
+viTemplate =
+  VIParams
+    { viMu = ADTab (forIx (const 0.0)),
+      viLogDiag = ADTab (forIx (const 0.0)),
+      viOffDiag = ADTab (forIx (const 0.0))
+    }
 
 data VIConfig = VIConfig
   { viSteps :: !Int,
@@ -165,21 +215,21 @@ sampleEpsKernel seed =
             z = halfEps ! IxPair hIx j
          in select isFirst z (negate z)
 
--- | Unpack lower-triangular Cholesky factor @L@ (4x4) from @phi[4..13]@.
-unpackCholL :: VectorTab NPhi (Expr Double) -> MatrixTab NDim NDim (Expr Double)
-unpackCholL phi =
+-- | Unpack lower-triangular Cholesky factor @L@ (4x4) from structured 'VIParams'.
+unpackCholL :: VIParams ADVal -> MatrixTab NDim NDim (Expr Double)
+unpackCholL (VIParams _ (ADTab logDiag) (ADTab offDiag)) =
   forIx @(IxProd DimIx DimIx) $ \(IxPair (IxOrd r) (IxOrd c)) ->
     select
       (r .== c)
-      (exp (phi ! IxOrd (4 + r)))
+      (exp (logDiag ! IxOrd r))
       ( select
           (r .> c)
           ( let offIdx =
                   select
                     ((r .== 1) .== (c .== 0))
-                    (select (r .== 1) 8 (select (r .== 2) (select (c .== 0) 9 10) (select (c .== 0) 11 (select (c .== 1) 12 13))))
-                    (select (r .== 2) (select (c .== 0) 9 10) (select (c .== 0) 11 (select (c .== 1) 12 13)))
-             in phi ! IxOrd offIdx
+                    (select (r .== 1) 0 (select (r .== 2) (select (c .== 0) 1 2) (select (c .== 0) 3 (select (c .== 1) 4 5))))
+                    (select (r .== 2) (select (c .== 0) 1 2) (select (c .== 0) 3 (select (c .== 1) 4 5)))
+             in offDiag ! IxOrd offIdx
           )
           0.0
       )
@@ -187,8 +237,8 @@ unpackCholL phi =
 -- | Negative Evidence Lower Bound @-ELBO(phi) = -E_q[log p(y, z)] - H[q(z)]@,
 -- vectorized via BLIS 'matmul' and a 256-element parallel 'forIx' over
 -- @(NSamples, NDim) = 64 x 4 = 256 == ccParallelThreshold@.
-negELBO :: Tab VICtx (Expr Double) -> VectorTab NPhi (Expr Double) -> Expr Double
-negELBO ctx phi =
+negELBO :: Tab VICtx (Expr Double) -> VIParams ADVal -> Expr Double
+negELBO ctx phi@(VIParams (ADTab mu) (ADTab logDiag) _) =
   let lMat = unpackCholL phi
       a0 = ctx ! IxConst 264
       b0 = ctx ! IxConst 265
@@ -196,12 +246,12 @@ negELBO ctx phi =
       -- Exact entropy of Gaussian N(mu, L L^T): 0.5 * D * (1 + log(2 pi)) + sum_j log L_jj
       entropy =
         lit (0.5 * 4.0 * (1.0 + log (2.0 * pi)))
-          + sumIx @DimIx (\(IxOrd jOrd) -> phi ! IxOrd (4 + jOrd))
+          + sumIx @DimIx (logDiag !)
       -- Batched reparameterization Z = mu + eps * L^T via BLIS GEMM [64, 4] x [4, 4]
       lEps = matmul epsMat (transposeTab lMat)
       logJointMat =
-        forIx @(IxProd SampIx DimIx) $ \sj@(IxPair _ (IxOrd jOrd)) ->
-          let zj = (phi ! IxOrd jOrd) + (lEps ! sj)
+        forIx @(IxProd SampIx DimIx) $ \sj@(IxPair _ j@(IxOrd jOrd)) ->
+          let zj = (mu ! j) + (lEps ! sj)
               lamJ = exp zj
               yj = ctx ! IxOrd (256 + jOrd)
               nj = ctx ! IxOrd (260 + jOrd)
@@ -295,23 +345,18 @@ viAdamStep ::
   Tab VIState (Expr Double) ->
   Tab (IxSum VIState VIDiag) (Expr Double)
 viAdamStep lr t ctx st =
-  let phi = forIx @PhiIx (\i -> st ! IxPair (IxConst 0) i)
-      m = forIx @PhiIx (\i -> st ! IxPair (IxConst 1) i)
-      v = forIx @PhiIx (\i -> st ! IxPair (IxConst 2) i)
+  let phi = adUnpackVec viTemplate (forIx @PhiIx (\i -> st ! IxPair (IxConst 0) i))
+      m = adUnpackVec viTemplate (forIx @PhiIx (\i -> st ! IxPair (IxConst 1) i))
+      v = adUnpackVec viTemplate (forIx @PhiIx (\i -> st ! IxPair (IxConst 2) i))
       (nElbo, g) = valueAndGrad (negELBO ctx) phi
-      tF = castT (t + 1) :: Expr Double
-      (b1, b2) = (0.9 :: Expr Double, 0.999 :: Expr Double)
-      invBc1 = 1.0 / (1.0 - b1 ** tF)
-      invBc2 = 1.0 / (1.0 - b2 ** tF)
-      newM = forIx @PhiIx (\i -> b1 * (m ! i) + (1.0 - b1) * (g ! i))
-      newV = forIx @PhiIx (\i -> b2 * (v ! i) + (1.0 - b2) * (g ! i) * (g ! i))
-      newPhi =
-        forIx @PhiIx $ \i ->
-          (phi ! i) - lr * ((newM ! i) * invBc1) / (sqrt ((newV ! i) * invBc2) + 1.0e-8)
+      (newPhi, newM, newV) = adAdamUpdate lr 0.9 0.999 1.0e-8 t phi m v g
+      newPhiVec = adPackVec @NPhi newPhi
+      newMVec = adPackVec @NPhi newM
+      newVVec = adPackVec @NPhi newV
       nextSt =
         forIx @VIState $ \(IxPair (IxOrd k) j) ->
-          select (k .== 0) (newPhi ! j) (select (k .== 1) (newM ! j) (newV ! j))
-      diag = tabFromList @VIDiag [negate nElbo, norm g]
+          select (k .== 0) (newPhiVec ! j) (select (k .== 1) (newMVec ! j) (newVVec ! j))
+      diag = tabFromList @VIDiag [negate nElbo, adNorm g]
    in concatTab nextSt diag
 
 runBayesianVI :: CommonOpts -> VIConfig -> IO VIResult
@@ -351,11 +396,11 @@ runBayesianVI opts cfg = do
                             (select (idx .== 264) (lit a0) (lit b0))
                         )
                     )
-              adG = grad (negELBO ctxTab) p0
+              adG = adPackVec @NPhi (grad (negELBO ctxTab) (adUnpackVec viTemplate p0))
               fdG = negELBOFDBatch (lit eps) ctxTab p0
               st0 = forIx @VIState (\(IxPair (IxOrd k) j) -> select (k .== 0) (p0 ! j) 0.0)
               (finSt, ds) = iterateStepsWithCtx @(IxDyn "Steps") (viAdamStep (lit (viLearningRate cfg))) ctxTab st0
-              finPhi = forIx @PhiIx (\j -> finSt ! IxPair (IxConst 0) j)
+              finPhi = adUnpackVec viTemplate (forIx @PhiIx (\j -> finSt ! IxPair (IxConst 0) j))
               finNE = forIx @IxUnit (\_ -> negELBO ctxTab finPhi)
               exMom = exactPosteriorMoments (lit a0) (lit b0) ysT nsT
            in adG :&: fdG :&: finSt :&: ds :&: finNE :&: exMom

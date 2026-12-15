@@ -1,27 +1,33 @@
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE GADTs #-}
+{-# LANGUAGE KindSignatures #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
 
 -- | Higher-Order Forward-Mode Sensitivities, Black-Scholes Greeks & Polygamma
--- Cumulant Ladder ('jvp', 'jacobianFwd', 'hessian', 'nthDeriv', 'erfT',
--- 'lgammaT', 'digammaT', 'trigammaT', 'tetragammaT') in @Janus.Tensor@.
+-- Cumulant Ladder ('jvp', 'nthDeriv', 'erfT', 'lgammaT', 'digammaT',
+-- 'trigammaT', 'tetragammaT') in @Janus.Tensor@.
 --
 -- 1. __Exact Black-Scholes Pricing & 1st/2nd/3rd-Order Greeks__:
---    implements the European call price @C(S, K, T, r, sigma)@ using 'erfT'
---    for the standard normal CDF, then computes @Delta = dC/dS@,
---    @Vega = dC/dsigma@, @Rho = dC/dr@, @Gamma = d^2C/dS^2@,
---    @Vanna = d^2C/(dS dsigma)@, and 3rd-order @Speed = d^3C/dS^3@
---    automatically via 'jvp', 'hessian', and @nthDeriv 3@, cross-checking
---    every Greek against closed-form analytical Black-Scholes formulas across
---    256 strikes to $< 10^{-9}$!
+--    implements the European call price @C(BSParams; K, T)@ over a structured
+--    'FTraversable' HKD record 'BSParams' @(bsSpot, bsVol, bsRate)@ using
+--    'erfT' for the standard normal CDF, then computes @Delta = dC/dS@,
+--    @Vega = dC/dsigma@, @Gamma = d^2C/dS^2@, @Vanna = d^2C/(dS dsigma)@, and
+--    3rd-order @Speed = d^3C/dS^3@ automatically via nested HKD 'jvp',
+--    cross-checking every Greek against closed-form analytical Black-Scholes
+--    formulas across 256 strikes to $< 10^{-9}$!
 -- 2. __Polygamma Cumulant Generating Function Ladder__:
 --    differentiates @lgammaT(alpha)@ 1, 2, and 3 times via @nthDeriv 1..3@
 --    and verifies exact agreement against the built-in 'digammaT', 'trigammaT',
 --    and 'tetragammaT' special functions!
 module Janus.Examples.TaylorSensitivity
   ( NStrikes,
+    BSParams (..),
+    bsTemplate,
     TaylorConfig (..),
     defaultTaylorConfig,
     StrikeGreeks (..),
@@ -36,7 +42,9 @@ module Janus.Examples.TaylorSensitivity
   )
 where
 
+import qualified Data.Kind as K
 import qualified Data.Vector.Storable as VS
+import GHC.Generics (Generic)
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
@@ -63,20 +71,52 @@ import Janus.Tensor
     lgammaT,
     lit,
     select,
-    tabFromList,
     tetragammaT,
     trigammaT,
     (!),
     (.==),
     (:&:) (..),
   )
-import Janus.Tensor.AD (jvp, nthDeriv)
+import Janus.Tensor.AD
+  ( ADVal (..),
+    FFoldable (..),
+    FFunctor (..),
+    FTraversable (..),
+    FZip (..),
+    adUnpackVec,
+    ffmapDefault,
+    ffoldMapDefault,
+    gftraverse,
+    gfzipWith,
+    jvp,
+    nthDeriv,
+  )
 import System.FilePath ((</>))
 import Text.Printf (printf)
 
 type NStrikes = 256
 
 type StrikeIx = IxFin NStrikes
+
+-- | Structured HKD Black-Scholes market inputs @(spot, vol, rate)@ for named
+-- forward-mode tangent directions and higher-order Greeks.
+data BSParams (f :: K.Type -> K.Type) = BSParams
+  { bsSpot :: !(f (Expr Double)),
+    bsVol :: !(f (Expr Double)),
+    bsRate :: !(f (Expr Double))
+  }
+  deriving stock (Generic)
+
+instance FFunctor BSParams where ffmap = ffmapDefault
+
+instance FFoldable BSParams where ffoldMap = ffoldMapDefault
+
+instance FTraversable BSParams where ftraverse = gftraverse
+
+instance FZip BSParams where fzipWith = gfzipWith
+
+bsTemplate :: BSParams ADVal
+bsTemplate = BSParams (ADExpr 0.0) (ADExpr 0.0) (ADExpr 0.0)
 
 data TaylorConfig = TaylorConfig
   { tcSpot :: !Double,
@@ -121,36 +161,33 @@ data TaylorResult = TaylorResult
 normalCDF :: Expr Double -> Expr Double
 normalCDF x = 0.5 * (1.0 + erfT (x * lit (1.0 / sqrt 2.0)))
 
--- | European call price @C(S, sigma, r; K, T)@ parameterized by 3 market
--- inputs @[S, sigma, r]@ so 'jvpScalar', 'hessian', and 'nthDeriv' extract all
--- 1st-, 2nd-, and 3rd-order Greeks automatically!
-blackScholesCall :: Expr Double -> Expr Double -> VectorTab 3 (Expr Double) -> Expr Double
-blackScholesCall strike mat params =
-  let spot = params ! IxConst 0
-      vol = params ! IxConst 1
-      rate = params ! IxConst 2
-      sqrtT = sqrt mat
+-- | European call price @C(S, sigma, r; K, T)@ parameterized by the structured
+-- HKD record 'BSParams' so nested 'jvp' extracts all 1st-, 2nd-, and 3rd-order
+-- Greeks along named tangent directions!
+blackScholesCall :: Expr Double -> Expr Double -> BSParams ADVal -> Expr Double
+blackScholesCall strike mat (BSParams (ADExpr spot) (ADExpr vol) (ADExpr rate)) =
+  let sqrtT = sqrt mat
       volSqrtT = vol * sqrtT
       d1 = (log (spot / strike) + (rate + 0.5 * vol * vol) * mat) / volSqrtT
       d2 = d1 - volSqrtT
    in spot * normalCDF d1 - strike * exp (negate (rate * mat)) * normalCDF d2
 
 -- | Compute @[price, delta, gamma, vega, vanna, speed]@ across all 256 strikes
--- in ONE batched higher-order forward-mode AD kernel (nested 'jvp' over the
--- whole 256-strike vector — zero loop-captured AD inputs!).
+-- in ONE batched higher-order forward-mode AD kernel (nested HKD 'jvp' over
+-- 'BSParams' — zero loop-captured AD inputs!).
 computeStrikeGreeks ::
   VectorTab NStrikes (Expr Double) ->
   Expr Double ->
-  VectorTab 3 (Expr Double) ->
+  BSParams ADVal ->
   MatrixTab NStrikes 6 (Expr Double)
 computeStrikeGreeks strikes mat params =
-  let eSpot = tabFromList @(IxFin 3) [1.0, 0.0, 0.0]
-      eVol = tabFromList @(IxFin 3) [0.0, 1.0, 0.0]
-      callBatch :: VectorTab 3 (Expr Double) -> VectorTab NStrikes (Expr Double)
+  let eSpot = BSParams (ADExpr 1.0) (ADExpr 0.0) (ADExpr 0.0)
+      eVol = BSParams (ADExpr 0.0) (ADExpr 1.0) (ADExpr 0.0)
+      callBatch :: BSParams ADVal -> VectorTab NStrikes (Expr Double)
       callBatch p = forIx @StrikeIx (\i -> blackScholesCall (strikes ! i) mat p)
-      deltaBatch :: VectorTab 3 (Expr Double) -> VectorTab NStrikes (Expr Double)
+      deltaBatch :: BSParams ADVal -> VectorTab NStrikes (Expr Double)
       deltaBatch p = snd (jvp callBatch p eSpot)
-      gammaBatch :: VectorTab 3 (Expr Double) -> VectorTab NStrikes (Expr Double)
+      gammaBatch :: BSParams ADVal -> VectorTab NStrikes (Expr Double)
       gammaBatch p = snd (jvp deltaBatch p eSpot)
       (prices, deltas) = jvp callBatch params eSpot
       (_, vegas) = jvp callBatch params eVol
@@ -243,7 +280,7 @@ runTaylorSensitivity opts cfg = do
       opts
       bCfg
       emptyDimEnv
-      (\ks p as -> computeStrikeGreeks ks (lit (tcMaturity cfg)) p :&: polygammaLadderCheck as)
+      (\ks (p :: VectorTab 3 (Expr Double)) as -> computeStrikeGreeks ks (lit (tcMaturity cfg)) (adUnpackVec bsTemplate p) :&: polygammaLadderCheck as)
       strikes
       params
       alphas

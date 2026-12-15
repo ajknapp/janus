@@ -1037,7 +1037,8 @@ data AlphaGlobal = AlphaGlobal
 data LocalRenState = LocalRenState
   { lrNextVar :: !Int,
     lrNextRef :: !Int,
-    lrNextMTab :: !Int
+    lrNextMTab :: !Int,
+    lrExprMemo :: !(Map.Map Digest CanonExprBox)
   }
 
 -- | Bottom-up alpha-canonicalization of all closed 'RawNode's across a
@@ -1260,6 +1261,14 @@ alphaCanonicalizeMulti roots0 =
     allocMTab :: State LocalRenState Int
     allocMTab = state (\st -> let t = lrNextMTab st in (t, st {lrNextMTab = t + 1}))
 
+    withFreshExprMemo :: State LocalRenState r -> State LocalRenState r
+    withFreshExprMemo act = do
+      saved <- gets lrExprMemo
+      modify' (\st -> st {lrExprMemo = Map.empty})
+      res <- act
+      modify' (\st -> st {lrExprMemo = saved})
+      pure res
+
     renameLocalSTMulti :: Map.Map Digest Bool -> Int -> [STStmt] -> ([STStmt], IM.IntMap Int)
     renameLocalSTMulti cm base stms =
       evalState
@@ -1267,11 +1276,11 @@ alphaCanonicalizeMulti roots0 =
             (stms', _, mEnv) <- renSTBlock cm IM.empty IM.empty IM.empty IM.empty stms
             pure (stms', mEnv)
         )
-        (LocalRenState base 0 0)
+        (LocalRenState base 0 0 Map.empty)
 
     renameLocalNode :: forall j b. (TensorScalar b) => Map.Map Digest Bool -> Int -> RawNode j b -> RawNode j b
     renameLocalNode cm base node0 =
-      evalState (renNode cm IM.empty IM.empty IM.empty IM.empty node0) (LocalRenState base 0 0)
+      evalState (renNode cm IM.empty IM.empty IM.empty IM.empty node0) (LocalRenState base 0 0 Map.empty)
 
     renNode ::
       forall j b.
@@ -1287,7 +1296,7 @@ alphaCanonicalizeMulti roots0 =
       n@(NInput {}) -> pure n
       NFor _ s v body -> do
         v' <- allocVar
-        body' <- renExpr cm (IM.insert v v' ixEnv) scEnv rEnv mEnv body
+        body' <- withFreshExprMemo (renExpr cm (IM.insert v v' ixEnv) scEnv rEnv mEnv body)
         pure (mkFor s v' body')
       NReindex _ m inner ->
         if isClosedPure cm inner
@@ -1296,14 +1305,20 @@ alphaCanonicalizeMulti roots0 =
       NScatter _ cmMon si sj v dstIx valE -> do
         v' <- allocVar
         let ixEnv' = IM.insert v v' ixEnv
-        dstIx' <- renIx cm ixEnv' scEnv rEnv mEnv dstIx
-        valE' <- renExpr cm ixEnv' scEnv rEnv mEnv valE
+        (dstIx', valE') <- withFreshExprMemo $ do
+          d' <- renIx cm ixEnv' scEnv rEnv mEnv dstIx
+          e' <- renExpr cm ixEnv' scEnv rEnv mEnv valE
+          pure (d', e')
         pure (mkScatter cmMon si sj v' dstIx' valE')
       NRunAccum _ cmMon s (AccumProgram stms) ->
         mkRunAccum cmMon s . AccumProgram <$> mapM (renAcc cm ixEnv scEnv rEnv mEnv) stms
       NRunST _ s (STProgram stms resId) -> do
-        (stms', _, mEnv') <- renSTBlock cm ixEnv scEnv IM.empty IM.empty stms
+        savedR <- gets lrNextRef
+        savedM <- gets lrNextMTab
+        modify' (\st -> st {lrNextRef = if IM.null rEnv then 0 else savedR, lrNextMTab = if IM.null mEnv then 0 else savedM})
+        (stms', _, mEnv') <- withFreshExprMemo (renSTBlock cm ixEnv scEnv rEnv mEnv stms)
         let resId' = IM.findWithDefault resId resId mEnv'
+        modify' (\st -> st {lrNextRef = savedR, lrNextMTab = savedM})
         pure (mkRunST s (STProgram stms' resId'))
       n@(NRunSTOut {}) -> pure n
       NScan _ s initE xs cv xv stepE -> do
@@ -1312,7 +1327,7 @@ alphaCanonicalizeMulti roots0 =
         cv' <- allocVar
         xv' <- allocVar
         let scEnv' = IM.insert xv xv' (IM.insert cv cv' scEnv)
-        stepE' <- renExpr cm ixEnv scEnv' rEnv mEnv stepE
+        stepE' <- withFreshExprMemo (renExpr cm ixEnv scEnv' rEnv mEnv stepE)
         pure (mkScan s initE' xs' cv' xv' stepE')
       NAssocScan _ m s xs ->
         if isClosedPure cm xs
@@ -1374,6 +1389,7 @@ alphaCanonicalizeMulti roots0 =
 
     renExpr ::
       forall b.
+      (Typeable b) =>
       Map.Map Digest Bool ->
       IM.IntMap Int ->
       IM.IntMap Int ->
@@ -1381,7 +1397,28 @@ alphaCanonicalizeMulti roots0 =
       IM.IntMap Int ->
       RawExpr b ->
       State LocalRenState (RawExpr b)
-    renExpr cm ixEnv scEnv rEnv mEnv = \case
+    renExpr cm ixEnv scEnv rEnv mEnv expr = do
+      let dig = rawExprDigest expr
+      mHit <- gets (Map.lookup dig . lrExprMemo)
+      case mHit of
+        Just (CanonExprBox (e' :: RawExpr b'))
+          | Just Refl <- eqT @b @b' -> pure e'
+        _ -> do
+          res <- renExprWork cm ixEnv scEnv rEnv mEnv expr
+          modify' (\st -> st {lrExprMemo = Map.insert dig (CanonExprBox res) (lrExprMemo st)})
+          pure res
+
+    renExprWork ::
+      forall b.
+      (Typeable b) =>
+      Map.Map Digest Bool ->
+      IM.IntMap Int ->
+      IM.IntMap Int ->
+      IM.IntMap Int ->
+      IM.IntMap Int ->
+      RawExpr b ->
+      State LocalRenState (RawExpr b)
+    renExprWork cm ixEnv scEnv rEnv mEnv = \case
       e@(ELit {}) -> pure e
       e@(EScalarVar _ v _) ->
         case IM.lookup v scEnv of
@@ -1408,7 +1445,7 @@ alphaCanonicalizeMulti roots0 =
       ELet _ v rhs body -> do
         rhs' <- renExpr cm ixEnv scEnv rEnv mEnv rhs
         v' <- allocVar
-        body' <- renExpr cm ixEnv (IM.insert v v' scEnv) rEnv mEnv body
+        body' <- withFreshExprMemo (renExpr cm ixEnv (IM.insert v v' scEnv) rEnv mEnv body)
         pure (mkLet v' rhs' body')
       ECast _ x -> mkCast <$> renExpr cm ixEnv scEnv rEnv mEnv x
       EIndex _ n ix -> do
@@ -1417,7 +1454,7 @@ alphaCanonicalizeMulti roots0 =
         pure (mkIndex n' ix')
       EReduce _ mon s v body -> do
         v' <- allocVar
-        body' <- renExpr cm (IM.insert v v' ixEnv) scEnv rEnv mEnv body
+        body' <- withFreshExprMemo (renExpr cm (IM.insert v v' ixEnv) scEnv rEnv mEnv body)
         pure (mkReduce mon s v' body')
       EScalarPrim _ spec args -> mkScalarPrim spec <$> renHExprs cm ixEnv scEnv rEnv mEnv args
       EAnnotate _ attrs x -> mkAnnotateExpr attrs <$> renExpr cm ixEnv scEnv rEnv mEnv x
@@ -1426,15 +1463,17 @@ alphaCanonicalizeMulti roots0 =
       ERunSTScalar _ (STProgram stms resE) -> do
         savedR <- gets lrNextRef
         savedM <- gets lrNextMTab
-        modify' (\st -> st {lrNextRef = 0, lrNextMTab = 0})
-        (stms', rEnv', mEnv') <- renSTBlock cm ixEnv scEnv IM.empty IM.empty stms
-        resE' <- renExpr cm ixEnv scEnv rEnv' mEnv' resE
+        modify' (\st -> st {lrNextRef = if IM.null rEnv then 0 else savedR, lrNextMTab = if IM.null mEnv then 0 else savedM})
+        (stms', resE') <- withFreshExprMemo $ do
+          (stms1, rEnv', mEnv') <- renSTBlock cm ixEnv scEnv rEnv mEnv stms
+          resE1 <- renExpr cm ixEnv scEnv rEnv' mEnv' resE
+          pure (stms1, resE1)
         modify' (\st -> st {lrNextRef = savedR, lrNextMTab = savedM})
         pure (mkRunSTScalar (STProgram stms' resE'))
       EGuardedAffine _ aff ix dv body -> do
         ix' <- renIx cm ixEnv scEnv rEnv mEnv ix
         dv' <- allocVar
-        body' <- renExpr cm (IM.insert dv dv' ixEnv) scEnv rEnv mEnv body
+        body' <- withFreshExprMemo (renExpr cm (IM.insert dv dv' ixEnv) scEnv rEnv mEnv body)
         pure (mkGuardedAffine aff ix' dv' body')
 
     renHExprs ::
@@ -1450,6 +1489,7 @@ alphaCanonicalizeMulti roots0 =
       HACons <$> renExpr cm ixEnv scEnv rEnv mEnv e <*> renHExprs cm ixEnv scEnv rEnv mEnv rest
 
     renAcc ::
+      (Typeable b) =>
       Map.Map Digest Bool ->
       IM.IntMap Int ->
       IM.IntMap Int ->
@@ -1461,7 +1501,7 @@ alphaCanonicalizeMulti roots0 =
       AccumWrite ix e -> AccumWrite <$> renIx cm ixEnv scEnv rEnv mEnv ix <*> renExpr cm ixEnv scEnv rEnv mEnv e
       AccumParFor s v body -> do
         v' <- allocVar
-        AccumParFor s v' <$> mapM (renAcc cm (IM.insert v v' ixEnv) scEnv rEnv mEnv) body
+        AccumParFor s v' <$> withFreshExprMemo (mapM (renAcc cm (IM.insert v v' ixEnv) scEnv rEnv mEnv) body)
       AccumWhen c body ->
         AccumWhen <$> renExpr cm ixEnv scEnv rEnv mEnv c <*> mapM (renAcc cm ixEnv scEnv rEnv mEnv) body
 
@@ -1508,6 +1548,7 @@ alphaCanonicalizeMulti roots0 =
       STNewRef r e -> do
         e' <- renExpr cm ixEnv scEnv rEnv mEnv e
         r' <- allocRef
+        modify' (\st -> st {lrExprMemo = Map.empty})
         pure (STNewRef r' e', IM.insert r r' rEnv, mEnv)
       STWriteRef r e -> do
         e' <- renExpr cm ixEnv scEnv rEnv mEnv e
@@ -1515,6 +1556,7 @@ alphaCanonicalizeMulti roots0 =
       STNewMTab t s n -> do
         n' <- if isClosedPure cm n then pure n else renNode cm ixEnv scEnv rEnv mEnv n
         t' <- allocMTab
+        modify' (\st -> st {lrExprMemo = Map.empty})
         pure (STNewMTab t' s n', rEnv, IM.insert t t' mEnv)
       STWriteMTab t s ix e -> do
         ix' <- renIx cm ixEnv scEnv rEnv mEnv ix
@@ -1522,23 +1564,23 @@ alphaCanonicalizeMulti roots0 =
         pure (STWriteMTab (IM.findWithDefault t t mEnv) s ix' e', rEnv, mEnv)
       STFor s v body -> do
         v' <- allocVar
-        (body', _, _) <- renSTBlock cm (IM.insert v v' ixEnv) scEnv rEnv mEnv body
+        (body', _, _) <- withFreshExprMemo (renSTBlock cm (IM.insert v v' ixEnv) scEnv rEnv mEnv body)
         pure (STFor s v' body', rEnv, mEnv)
       STWhile c body -> do
         c' <- renExpr cm ixEnv scEnv rEnv mEnv c
-        (body', _, _) <- renSTBlock cm ixEnv scEnv rEnv mEnv body
+        (body', _, _) <- withFreshExprMemo (renSTBlock cm ixEnv scEnv rEnv mEnv body)
         pure (STWhile c' body', rEnv, mEnv)
       STWhen c body -> do
         c' <- renExpr cm ixEnv scEnv rEnv mEnv c
-        (body', _, _) <- renSTBlock cm ixEnv scEnv rEnv mEnv body
+        (body', _, _) <- withFreshExprMemo (renSTBlock cm ixEnv scEnv rEnv mEnv body)
         pure (STWhen c' body', rEnv, mEnv)
       STParFor s v body -> do
         v' <- allocVar
-        (body', _, _) <- renSTBlock cm (IM.insert v v' ixEnv) scEnv rEnv mEnv body
+        (body', _, _) <- withFreshExprMemo (renSTBlock cm (IM.insert v v' ixEnv) scEnv rEnv mEnv body)
         pure (STParFor s v' body', rEnv, mEnv)
       STReduce m s v body rid -> do
         v' <- allocVar
-        body' <- renExpr cm (IM.insert v v' ixEnv) scEnv rEnv mEnv body
+        body' <- withFreshExprMemo (renExpr cm (IM.insert v v' ixEnv) scEnv rEnv mEnv body)
         pure (STReduce m s v' body' (IM.findWithDefault rid rid rEnv), rEnv, mEnv)
       STContractUpdate sr mode sA sB sC tri -> do
         sA' <- renSlice cm ixEnv scEnv rEnv mEnv sA

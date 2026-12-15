@@ -246,12 +246,11 @@ normalizeV3E v = (1.0 / sqrt (LM.dot v v + 1.0e-24)) *^ v
 calcNormalAD :: ObjectGeom -> V3 (Expr Double) -> V3 (Expr Double)
 calcNormalAD obj = normalizeV3E . gradRev (sdObject obj)
 
--- | Staged reverse-mode AD unit normal via 'grad' on a 3-vector 'VectorTab'.
+-- | Staged reverse-mode AD unit normal differentiating 'sdObject' directly
+-- over @V3 (Expr Double)@ via 'grad'.
 calcNormalStaged :: ObjectGeom -> VectorTab 3 (Expr Double) -> VectorTab 3 (Expr Double)
 calcNormalStaged obj pTab =
-  let g = grad (sdObject obj . tabToV3) pTab
-      invL = 1.0 / sqrt (quadrance g + 1.0e-24)
-   in fmap (* invL) g
+  v3ToTab (normalizeV3E (grad (sdObject obj) (tabToV3 pTab)))
 
 cornellObjects :: [SceneObj]
 cornellObjects =

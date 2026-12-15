@@ -3,6 +3,8 @@
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE GADTs #-}
+{-# LANGUAGE KindSignatures #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE StandaloneDeriving #-}
@@ -24,13 +26,16 @@
 --    'logdetAndInvQuadForm')__: retained for 'kalmanStep' and exact AD
 --    verification.
 -- 3. __AD Through Kalman Innovation Log-Likelihood__: differentiates the
---    exact multi-step marginal innovation log-likelihood w.r.t.
---    @(log q_process, log r_obs)@ through 'choleskySolveMat' and
---    'logdetAndInvQuadForm', verified against central finite differences.
+--    exact multi-step marginal innovation log-likelihood w.r.t. the structured
+--    'FTraversable' HKD record 'KalmanNoiseParams' @(knpLogQStd, knpLogRStd)@
+--    through 'choleskySolveMat' and 'logdetAndInvQuadForm', verified against
+--    central finite differences.
 module Janus.Examples.KalmanFilter
   ( NSteps,
     StateDim,
     ObsDim,
+    KalmanNoiseParams (..),
+    kalmanNoiseTemplate,
     KalmanConfig (..),
     defaultKalmanConfig,
     KalmanResult (..),
@@ -45,6 +50,7 @@ where
 
 import Data.Functor.Identity (Identity)
 import Data.Int (Int64)
+import qualified Data.Kind as K
 import Data.Maybe (fromMaybe)
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
@@ -93,7 +99,20 @@ import Janus.Tensor
     (.||),
     (:&:) (..),
   )
-import Janus.Tensor.AD (grad)
+import Janus.Tensor.AD
+  ( ADVal (..),
+    FFoldable (..),
+    FFunctor (..),
+    FTraversable (..),
+    FZip (..),
+    adPackVec,
+    adUnpackVec,
+    ffmapDefault,
+    ffoldMapDefault,
+    gftraverse,
+    gfzipWith,
+    grad,
+  )
 import System.FilePath ((</>))
 import System.Random.SplitMix (mkSMGen, nextDouble)
 import Text.Printf (printf)
@@ -507,17 +526,35 @@ kalmanStep t ctx st =
   where
     quotExpr a b = select (a .< b) 0 (select (a .< 2 * b) 1 (select (a .< 3 * b) 2 3))
 
+-- | Structured HKD Kalman noise log-standard-deviations @(log q_std, log r_std)@.
+data KalmanNoiseParams (f :: K.Type -> K.Type) = KalmanNoiseParams
+  { knpLogQStd :: !(f (Expr Double)),
+    knpLogRStd :: !(f (Expr Double))
+  }
+  deriving stock (Generic)
+
+instance FFunctor KalmanNoiseParams where ffmap = ffmapDefault
+
+instance FFoldable KalmanNoiseParams where ffoldMap = ffoldMapDefault
+
+instance FTraversable KalmanNoiseParams where ftraverse = gftraverse
+
+instance FZip KalmanNoiseParams where fzipWith = gfzipWith
+
+kalmanNoiseTemplate :: KalmanNoiseParams ADVal
+kalmanNoiseTemplate = KalmanNoiseParams (ADExpr 0.0) (ADExpr 0.0)
+
 -- | Differentiable 4-step Kalman innovation negative log-likelihood w.r.t.
--- @[log q_std, log r_std]@ for exact AD verification through 'choleskySolveMat'
--- and 'logdetAndInvQuadForm'.
+-- structured 'KalmanNoiseParams' for exact AD verification through
+-- 'choleskySolveMat' and 'logdetAndInvQuadForm'.
 kalmanNegLogLik4 ::
   Expr Double ->
   MatrixTab 4 ObsDim (Expr Double) ->
-  VectorTab 2 (Expr Double) ->
+  KalmanNoiseParams ADVal ->
   Expr Double
-kalmanNegLogLik4 dt obs4 logParams =
-  let qStd = exp (logParams ! IxConst 0)
-      rStd = exp (logParams ! IxConst 1)
+kalmanNegLogLik4 dt obs4 (KalmanNoiseParams (ADExpr logQStd) (ADExpr logRStd)) =
+  let qStd = exp logQStd
+      rStd = exp logRStd
       qVar = qStd * qStd
       rVar = rStd * rStd
       x0 = forIx @StIx (\_ -> 0.0)
@@ -549,10 +586,10 @@ runKalmanFilter opts cfg = do
       opts
       bCfg
       emptyDimEnv
-      ( \params obs p ->
+      ( \params obs (p :: VectorTab 2 (Expr Double)) ->
           let obs4Tab = forIx @(IxProd (IxFin 4) ObsIx) (\(IxPair (IxOrd r) c) -> obs ! IxPair (IxOrd r) c)
            in kalmanParallelFilter params obs
-                :&: grad (kalmanNegLogLik4 (lit dt) obs4Tab) p
+                :&: adPackVec @2 (grad (kalmanNegLogLik4 (lit dt) obs4Tab) (adUnpackVec kalmanNoiseTemplate p))
       )
       paramsVec
       obsFlat

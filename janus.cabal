@@ -160,6 +160,7 @@ library
                       Janus.Tensor.AD.Algebra
                       Janus.Tensor.AD.Checkpoint
                       Janus.Tensor.AD.Forward
+                      Janus.Tensor.AD.HKD
                       Janus.Tensor.AD.Implicit
                       Janus.Tensor.AD.Inverse
                       Janus.Tensor.AD.Laplacian
@@ -372,6 +373,7 @@ test-suite janus-test
                       Test.Janus.Tensor.Validation
                       Test.Janus.Tensor.VirtualFusion
                       Test.Janus.Tensor.AD.ForwardReverse
+                      Test.Janus.Tensor.AD.HKD
                       Test.Janus.Tensor.AD.AlgebraicAndST
                       Test.Janus.Tensor.AD.LaplacianAndInverse
                       Test.Janus.Tensor.AD.HigherOrderAndCheckpoint

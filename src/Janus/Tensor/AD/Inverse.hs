@@ -48,21 +48,27 @@ module Janus.Tensor.AD.Inverse
 
     -- * Inverse Jacobian-Vector & Inverse Jacobian-Transpose-Vector Products
     inverseJVP,
+    inverseJVPF,
     inverseJVPWith,
     inverseVJP,
+    inverseVJPF,
     inverseVJPWith,
 
     -- * Inverse-Hessian-Vector Products (IHVP) & Newton Steps
     ihvp,
+    ihvpF,
     ihvpWith,
     newtonStep,
+    newtonStepF,
     newtonStepWith,
 
     -- * Matrix-Free HVP Conjugate Gradient Companion (`ihvpCG`)
     ihvpCG,
+    ihvpCGF,
   )
 where
 
+import Data.HKD (FTraversable)
 import Data.Int (Int64)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
@@ -73,23 +79,48 @@ import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (eqT)
 import GHC.TypeNats (SomeNat (..), someNatVal)
 import Janus.Tensor.AD.Forward
-  ( collectInputNamesNode,
+  ( adCollectInputNames,
+    adSubstInputs,
+    collectInputNamesNode,
     freshADInputName,
     jacobianFwd,
+    jvpMultiNodeHetero,
     jvpNode,
     substInputExpr,
     substInputNode,
+    substInputNodeHetero,
     substIxVarExpr,
+  )
+import Janus.Tensor.AD.HKD
+  ( ADArg (..),
+    ADVal (..),
+    adAdd,
+    adDotScalar,
+    adFlatSize,
+    adMapTabs,
+    adMkSymbolic,
+    adNegate,
+    adPackTab,
+    adRebuildFromNodes,
+    adScaleScalar,
+    adSub,
+    adToNodes,
+    adUnpackTab,
+    adZeroLike,
+    zipWithChecked,
   )
 import Janus.Tensor.AD.Reverse (grad)
 import Janus.Tensor.AD.Types
   ( ADConfig (..),
     RawNodeDyn (..),
+    SomeRawNodeAny (..),
     binOpDeriv1,
     defaultADConfig,
     rawExprToExpr,
     rawNodeToTab,
     unOpDeriv1,
+    withFloatScalar,
+    withIxSet,
     zeroRawNode,
   )
 import Janus.Tensor.Algebra (TensorScalar)
@@ -99,7 +130,6 @@ import Janus.Tensor.DSL
     inputTab,
     ixOrd,
     select,
-    sumIx,
     transposeTab,
     (!),
     (.<),
@@ -947,7 +977,7 @@ solveLinearizedST isTranspose pivotEps f x vTab =
 -- 2. Sparse SSA Pearlmutter & Siskind affine-preimage / Schur-complement
 --    elimination (when directly SSA-traceable within @icMaxSwell@),
 -- 3. Universal shear-factorized 'TensorST' elimination for opaque graphs.
-inverseJVPWith ::
+inverseJVPTabWith ::
   forall i a.
   (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
   InverseConfig ->
@@ -955,7 +985,7 @@ inverseJVPWith ::
   Tab i (Expr a) ->
   Tab i (Expr a) ->
   Tab i (Expr a)
-inverseJVPWith cfg f x v =
+inverseJVPTabWith cfg f x v =
   let xNode = buildNode (materialize x)
       vNode = buildNode (materialize v)
       used = collectInputNamesNode xNode <> collectInputNamesNode vNode
@@ -993,19 +1023,79 @@ inverseJVPWith cfg f x v =
       StepCreate k ts -> StepCreate k [(j, substExpr repl w) | (j, w) <- ts]
       StepDrop k -> StepDrop k
 
+-- | Reverse-Inverse Accumulation Mode computing @J_F(x)^{-1} v@ with custom
+-- 'InverseConfig' over any structured 'ADArg' ('Tab', 'Expr', 'FTraversable'
+-- HKD records @t ADVal@, tuples, etc.).
+inverseJVPWith ::
+  forall x.
+  (ADArg x) =>
+  InverseConfig ->
+  (x -> x) ->
+  x ->
+  x ->
+  x
+inverseJVPWith cfg f x v =
+  case (adToNodes x, adToNodes v) of
+    ([], []) -> x
+    ([SomeRawNodeAny sh (xN :: RawNode i a)], [SomeRawNodeAny shV (vN :: RawNode iv av)])
+      | Just Refl <- eqT @a @av,
+        Just Refl <- eqSIx sh shV ->
+          withIxSet sh $
+            withFloatScalar @a
+              (error "inverseJVPWith: requires real Float or Double scalar")
+              ( let fTab :: Tab i (Expr a) -> Tab i (Expr a)
+                    fTab t =
+                      let outX = f (adRebuildFromNodes "inverseJVP(in)" [SomeRawNodeAny sh (buildNode (materialize t))] x)
+                       in case adToNodes outX of
+                            [SomeRawNodeAny shO (oN :: RawNode io ao)]
+                              | Just Refl <- eqT @a @ao,
+                                Just Refl <- eqSIx sh shO ->
+                                  rawNodeToTab oN
+                            _ -> error "inverseJVPWith: output shape/scalar mismatch"
+                    resTab = inverseJVPTabWith cfg fTab (rawNodeToTab xN) (rawNodeToTab vN)
+                 in adRebuildFromNodes "inverseJVP(out)" [SomeRawNodeAny sh (buildNode (materialize resTab))] x
+              )
+    (SomeRawNodeAny _ (_ :: RawNode i0 a0) : _, _) ->
+      withFloatScalar @a0
+        (error "inverseJVPWith: structured inverseJVP requires real Float or Double leaves")
+        ( case adFlatSize x of
+            Just n | n > 0 ->
+              case someNatVal (fromIntegral n) of
+                SomeNat (_ :: Proxy nNat) ->
+                  let fFlat :: Tab (IxFin nNat) (Expr a0) -> Tab (IxFin nNat) (Expr a0)
+                      fFlat flat = adPackTab @(IxFin nNat) @a0 (f (adUnpackTab @(IxFin nNat) @a0 x flat))
+                      resFlat =
+                        inverseJVPTabWith
+                          cfg
+                          fFlat
+                          (adPackTab @(IxFin nNat) @a0 x)
+                          (adPackTab @(IxFin nNat) @a0 v)
+                   in adUnpackTab @(IxFin nNat) @a0 x resFlat
+            _ -> error "inverseJVPWith: multi-leaf inverseJVP requires statically-sized leaves"
+        )
+    _ -> error "inverseJVPWith: input and vector structures differ"
+
 -- | Reverse-Inverse Accumulation Mode computing @J_F(x)^{-1} v@.
 inverseJVP ::
-  forall i a.
-  (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
-  (Tab i (Expr a) -> Tab i (Expr a)) ->
-  Tab i (Expr a) ->
-  Tab i (Expr a) ->
-  Tab i (Expr a)
+  forall x.
+  (ADArg x) =>
+  (x -> x) ->
+  x ->
+  x ->
+  x
 inverseJVP = inverseJVPWith defaultInverseConfig
 
--- | Forward-Inverse Accumulation Mode computing @J_F(x)^{-T} v@ with custom
--- 'InverseConfig'.
-inverseVJPWith ::
+-- | Direct 'FTraversable'-constrained 'inverseJVP' on HKD records.
+inverseJVPF ::
+  forall t.
+  (FTraversable t) =>
+  (t ADVal -> t ADVal) ->
+  t ADVal ->
+  t ADVal ->
+  t ADVal
+inverseJVPF = inverseJVP
+
+inverseVJPTabWith ::
   forall i a.
   (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
   InverseConfig ->
@@ -1013,7 +1103,7 @@ inverseVJPWith ::
   Tab i (Expr a) ->
   Tab i (Expr a) ->
   Tab i (Expr a)
-inverseVJPWith cfg f x v =
+inverseVJPTabWith cfg f x v =
   let xNode = buildNode (materialize x)
       vNode = buildNode (materialize v)
       used = collectInputNamesNode xNode <> collectInputNamesNode vNode
@@ -1026,117 +1116,218 @@ inverseVJPWith cfg f x v =
         _ ->
           solveLinearizedST True (icPivotEps cfg) f x v
 
+-- | Forward-Inverse Accumulation Mode computing @J_F(x)^{-T} v@ with custom
+-- 'InverseConfig' over any structured 'ADArg'.
+inverseVJPWith ::
+  forall x.
+  (ADArg x) =>
+  InverseConfig ->
+  (x -> x) ->
+  x ->
+  x ->
+  x
+inverseVJPWith cfg f x v =
+  case (adToNodes x, adToNodes v) of
+    ([], []) -> x
+    ([SomeRawNodeAny sh (xN :: RawNode i a)], [SomeRawNodeAny shV (vN :: RawNode iv av)])
+      | Just Refl <- eqT @a @av,
+        Just Refl <- eqSIx sh shV ->
+          withIxSet sh $
+            withFloatScalar @a
+              (error "inverseVJPWith: requires real Float or Double scalar")
+              ( let fTab :: Tab i (Expr a) -> Tab i (Expr a)
+                    fTab t =
+                      let outX = f (adRebuildFromNodes "inverseVJP(in)" [SomeRawNodeAny sh (buildNode (materialize t))] x)
+                       in case adToNodes outX of
+                            [SomeRawNodeAny shO (oN :: RawNode io ao)]
+                              | Just Refl <- eqT @a @ao,
+                                Just Refl <- eqSIx sh shO ->
+                                  rawNodeToTab oN
+                            _ -> error "inverseVJPWith: output shape/scalar mismatch"
+                    resTab = inverseVJPTabWith cfg fTab (rawNodeToTab xN) (rawNodeToTab vN)
+                 in adRebuildFromNodes "inverseVJP(out)" [SomeRawNodeAny sh (buildNode (materialize resTab))] x
+              )
+    (SomeRawNodeAny _ (_ :: RawNode i0 a0) : _, _) ->
+      withFloatScalar @a0
+        (error "inverseVJPWith: structured inverseVJP requires real Float or Double leaves")
+        ( case adFlatSize x of
+            Just n | n > 0 ->
+              case someNatVal (fromIntegral n) of
+                SomeNat (_ :: Proxy nNat) ->
+                  let fFlat :: Tab (IxFin nNat) (Expr a0) -> Tab (IxFin nNat) (Expr a0)
+                      fFlat flat = adPackTab @(IxFin nNat) @a0 (f (adUnpackTab @(IxFin nNat) @a0 x flat))
+                      resFlat =
+                        inverseVJPTabWith
+                          cfg
+                          fFlat
+                          (adPackTab @(IxFin nNat) @a0 x)
+                          (adPackTab @(IxFin nNat) @a0 v)
+                   in adUnpackTab @(IxFin nNat) @a0 x resFlat
+            _ -> error "inverseVJPWith: multi-leaf inverseVJP requires statically-sized leaves"
+        )
+    _ -> error "inverseVJPWith: input and vector structures differ"
+
 -- | Forward-Inverse Accumulation Mode computing @J_F(x)^{-T} v@.
 inverseVJP ::
-  forall i a.
-  (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
-  (Tab i (Expr a) -> Tab i (Expr a)) ->
-  Tab i (Expr a) ->
-  Tab i (Expr a) ->
-  Tab i (Expr a)
+  forall x.
+  (ADArg x) =>
+  (x -> x) ->
+  x ->
+  x ->
+  x
 inverseVJP = inverseVJPWith defaultInverseConfig
+
+-- | Direct 'FTraversable'-constrained 'inverseVJP' on HKD records.
+inverseVJPF ::
+  forall t.
+  (FTraversable t) =>
+  (t ADVal -> t ADVal) ->
+  t ADVal ->
+  t ADVal ->
+  t ADVal
+inverseVJPF = inverseVJP
 
 -- | Inverse-Hessian-Vector Product @H_f(x)^{-1} v@ via Inverse Accumulation
 -- Mode applied directly to @grad f@ (Pearlmutter & Siskind, arXiv:2411.18786)!
 ihvpWith ::
-  forall i a.
-  (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
+  forall x a.
+  (ADArg x, TensorScalar a, Floating a, Ord a, Show a) =>
   InverseConfig ->
-  (Tab i (Expr a) -> Expr a) ->
-  Tab i (Expr a) ->
-  Tab i (Expr a) ->
-  Tab i (Expr a)
+  (x -> Expr a) ->
+  x ->
+  x ->
+  x
 ihvpWith cfg f x v = inverseJVPWith cfg (grad f) x v
 
--- | Inverse-Hessian-Vector Product @H_f(x)^{-1} v@.
+-- | Inverse-Hessian-Vector Product @H_f(x)^{-1} v@ over any structured 'ADArg'.
 ihvp ::
-  forall i a.
-  (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
-  (Tab i (Expr a) -> Expr a) ->
-  Tab i (Expr a) ->
-  Tab i (Expr a) ->
-  Tab i (Expr a)
+  forall x a.
+  (ADArg x, TensorScalar a, Floating a, Ord a, Show a) =>
+  (x -> Expr a) ->
+  x ->
+  x ->
+  x
 ihvp = ihvpWith defaultInverseConfig
+
+-- | Direct 'FTraversable'-constrained 'ihvp' on HKD records.
+ihvpF ::
+  forall t a.
+  (FTraversable t, TensorScalar a, Floating a, Ord a, Show a) =>
+  (t ADVal -> Expr a) ->
+  t ADVal ->
+  t ADVal ->
+  t ADVal
+ihvpF = ihvp
 
 -- | Direct second-order Newton step @-H_f(x)^{-1} nabla f(x)@ via Inverse
 -- Accumulation Mode on @grad f@.
 newtonStepWith ::
-  forall i a.
-  (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
+  forall x a.
+  (ADArg x, TensorScalar a, Floating a, Ord a, Show a) =>
   InverseConfig ->
-  (Tab i (Expr a) -> Expr a) ->
-  Tab i (Expr a) ->
-  Tab i (Expr a)
+  (x -> Expr a) ->
+  x ->
+  x
 newtonStepWith cfg f x =
   let g = grad f x
       step = ihvpWith cfg f x g
-   in forIx @i (\ix -> negate (step ! ix))
+   in adNegate step
 
--- | Direct second-order Newton step @-H_f(x)^{-1} nabla f(x)@.
+-- | Direct second-order Newton step @-H_f(x)^{-1} nabla f(x)@ over any
+-- structured 'ADArg'.
 newtonStep ::
-  forall i a.
-  (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
-  (Tab i (Expr a) -> Expr a) ->
-  Tab i (Expr a) ->
-  Tab i (Expr a)
+  forall x a.
+  (ADArg x, TensorScalar a, Floating a, Ord a, Show a) =>
+  (x -> Expr a) ->
+  x ->
+  x
 newtonStep = newtonStepWith defaultInverseConfig
 
+-- | Direct 'FTraversable'-constrained 'newtonStep' on HKD records.
+newtonStepF ::
+  forall t a.
+  (FTraversable t, TensorScalar a, Floating a, Ord a, Show a) =>
+  (t ADVal -> Expr a) ->
+  t ADVal ->
+  t ADVal
+newtonStepF = newtonStep
+
 -- | Matrix-free HVP-based Conjugate Gradient solver for @(H_f(x) + lambda I)^{-1} v@
--- compiled inside 'TensorST' (useful companion for very large dense SPD systems
+-- over any structured 'ADArg' (useful companion for large dense SPD systems
 -- where exact swell would exceed 'icMaxSwell').
 ihvpCG ::
-  forall i a.
-  (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
+  forall x a.
+  (ADArg x, TensorScalar a, Floating a, Ord a, Show a) =>
   -- | Number of CG iterations
   Int ->
   -- | Tikhonov damping @lambda >= 0@
   Expr a ->
   -- | Scalar objective @f@
-  (Tab i (Expr a) -> Expr a) ->
+  (x -> Expr a) ->
   -- | Primal point @x@
-  Tab i (Expr a) ->
+  x ->
   -- | Right-hand side vector @v@
-  Tab i (Expr a) ->
-  Tab i (Expr a)
-ihvpCG nIters damping f x vTab =
-  let xNode = buildNode (materialize x)
-      vNode = buildNode (materialize vTab)
-      used = collectInputNamesNode xNode <> collectInputNamesNode vNode
-      nmX = freshADInputName "__ad_cg_x" used
-      nmP = freshADInputName "__ad_cg_p" (nmX : used)
-      -- Differentiate grad f ONCE symbolically w.r.t. direction nmP, then close nmX -> xNode!
-      gradNode = buildNode (materialize (grad f (inputTab @i @a nmX)))
-      (_, hpSym0) = jvpNode (Map.singleton nmX (RawNodeDyn (six @i) (buildNode (materialize (inputTab @i @a nmP))))) gradNode
-      hpSym = substInputNode (Map.singleton nmX (RawNodeDyn (six @i) xNode)) hpSym0
-      shareTab :: Tab i (Expr a) -> Tab i (Expr a)
+  x ->
+  x
+ihvpCG nIters damping f x vArg =
+  let used0 = adCollectInputNames x <> adCollectInputNames vArg
+      (symX, namedX) = adMkSymbolic "__ad_cg_x" used0 x
+      inNmsX = map fst namedX
+      used1 = inNmsX <> used0
+      (symP, namedP) = adMkSymbolic "__ad_cg_p" used1 x
+      inNmsP = map fst namedP
+      pSymBoxes = adToNodes symP
+      -- Differentiate grad f ONCE symbolically w.r.t. direction symP, then close symX -> x!
+      gradSym = grad f symX
+      gradBoxes = adToNodes gradSym
+      tangMap = Map.fromList (zipWithChecked "ihvpCG: tangent map mismatch" inNmsX pSymBoxes)
+      hpPairs = jvpMultiNodeHetero tangMap gradBoxes
+      replX = Map.fromList namedX
+      hpSymBoxes = map (\(_, SomeRawNodeAny sh dN) -> SomeRawNodeAny sh (substInputNodeHetero replX dN)) hpPairs
+      hpSym = adRebuildFromNodes "ihvpCG(hpSym)" hpSymBoxes x
+      shareTab :: (IxSet k, TensorScalar s) => Tab k (Expr s) -> Tab k (Expr s)
       shareTab t =
         let raw = buildNode (materialize t)
          in rawNodeToTab raw
+      shareX :: x -> x
+      shareX = adMapTabs shareTab
       shareScalar :: Expr a -> Expr a
       shareScalar e =
         let raw = buildNode (materialize (forIx @IxUnit (\_ -> e)))
          in rawNodeToTab raw ! IxConst 0
       dampingS = shareScalar damping
-      hvpFn :: Tab i (Expr a) -> Tab i (Expr a)
-      hvpFn pTab =
-        let pNode = buildNode (materialize pTab)
-            hp = rawNodeToTab (substInputNode (Map.singleton nmP (RawNodeDyn (six @i) pNode)) hpSym)
-         in shareTab (forIx @i (\ix -> (hp ! ix) + dampingS * (pTab ! ix)))
-      dotS a b = shareScalar (sumIx @i (\ix -> (a ! ix) * (b ! ix)))
-      -- Unroll fixed CG iterations with explicit DAG sharing at every step
-      -- (strict O(nIters) DAG size, zero exponential expression blowup!).
+      hvpFn :: x -> x
+      hvpFn pCur =
+        let pBoxes = adToNodes pCur
+            replP = Map.fromList (zipWithChecked "ihvpCG: direction mismatch" inNmsP pBoxes)
+            hp = adSubstInputs replP hpSym
+         in shareX (adAdd hp (adScaleScalar @a dampingS pCur))
+      dotS :: x -> x -> Expr a
+      dotS u w = shareScalar (adDotScalar @a u w)
       go 0 u _ _ _ = u
       go k u r p rr =
         let ap = hvpFn p
             pap = dotS p ap
             alpha = shareScalar (select (abs pap .> 1.0e-30) (rr / pap) 0)
-            u' = shareTab (forIx @i (\ix -> (u ! ix) + alpha * (p ! ix)))
-            r' = shareTab (forIx @i (\ix -> (r ! ix) - alpha * (ap ! ix)))
+            u' = shareX (adAdd u (adScaleScalar @a alpha p))
+            r' = shareX (adSub r (adScaleScalar @a alpha ap))
             rr' = dotS r' r'
             beta = shareScalar (select (abs rr .> 1.0e-30) (rr' / rr) 0)
-            p' = shareTab (forIx @i (\ix -> (r' ! ix) + beta * (p ! ix)))
+            p' = shareX (adAdd r' (adScaleScalar @a beta p))
          in go (k - 1) u' r' p' rr'
-      u0 = shareTab (forIx @i (\_ -> 0))
-      v0 = shareTab vTab
+      u0 = shareX (adZeroLike x)
+      v0 = shareX vArg
       rr0 = dotS v0 v0
    in go (max 1 nIters) u0 v0 v0 rr0
+
+-- | Direct 'FTraversable'-constrained 'ihvpCG' on HKD records.
+ihvpCGF ::
+  forall t a.
+  (FTraversable t, TensorScalar a, Floating a, Ord a, Show a) =>
+  Int ->
+  Expr a ->
+  (t ADVal -> Expr a) ->
+  t ADVal ->
+  t ADVal ->
+  t ADVal
+ihvpCGF = ihvpCG

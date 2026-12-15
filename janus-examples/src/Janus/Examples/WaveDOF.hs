@@ -1,5 +1,9 @@
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE GADTs #-}
+{-# LANGUAGE KindSignatures #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
@@ -14,15 +18,16 @@
 --
 -- 1. __Indefinite 1+1D D'Alembert Wave Operator__ (@Box u = u_tt - c^2 u_xx@,
 --    Lorentzian metric @D = diag(+1, -1)@): trains a neural standing-wave
---    ansatz @u_theta(t, x) = sin(pi x) + t^2 x (1 - x) MLP_theta(t, x)@
---    satisfying exact ICs @u(0,x) = sin(pi x)@, @u_t(0,x) = 0@ and Dirichlet
---    BCs @u(t,0) = u(t,1) = 0@, minimizing @||Box u_theta||^2@ against the
---    exact D'Alembert solution @u*(t, x) = cos(pi c t) sin(pi x)@.
+--    ansatz parameterized by structured HKD 'WaveParams' via reverse-mode
+--    'valueAndGrad' and 'adAdamUpdate', minimizing @||Box u_theta||^2@ against
+--    the exact D'Alembert solution @u*(t, x) = cos(pi c t) sin(pi x)@.
 -- 2. __Anisotropic Cross-Derivative Operator__ (@A = [[1.4, 0.6], [0.6, 0.9]]@):
 --    factors @A = L^T D L@ via 'decomposeSymOperator' and verifies single-pass
 --    'forwardDOF' against explicit @tr(A * hessian u)@ to machine precision.
 module Janus.Examples.WaveDOF
   ( NParams,
+    WaveParams (..),
+    waveTemplate,
     WaveDOFConfig (..),
     defaultWaveDOFConfig,
     WaveDOFResult (..),
@@ -35,9 +40,11 @@ module Janus.Examples.WaveDOF
 where
 
 import Data.Int (Int64)
+import qualified Data.Kind as K
 import Data.Maybe (fromMaybe)
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
+import GHC.Generics (Generic)
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
@@ -73,9 +80,7 @@ import Janus.Tensor
     ind2,
     iterateSteps,
     lit,
-    norm,
     select,
-    sliceTab,
     sumIx,
     sumOver,
     tabFromList,
@@ -84,7 +89,26 @@ import Janus.Tensor
     (:&:) (..),
     (.==),
   )
-import Janus.Tensor.AD (decomposeSymOperator, forwardDOF, forwardDOFTab, hessian, valueAndGrad)
+import Janus.Tensor.AD
+  ( ADVal (..),
+    FFoldable (..),
+    FFunctor (..),
+    FTraversable (..),
+    FZip (..),
+    adAdamUpdate,
+    adNorm,
+    adPackVec,
+    adUnpackVec,
+    decomposeSymOperator,
+    ffmapDefault,
+    ffoldMapDefault,
+    forwardDOF,
+    forwardDOFTab,
+    gftraverse,
+    gfzipWith,
+    hessian,
+    valueAndGrad,
+  )
 import System.FilePath ((</>))
 import System.Random.SplitMix (mkSMGen, nextDouble)
 import Text.Printf (printf)
@@ -100,6 +124,33 @@ type ParamIx = IxFin NParams
 type WaveState = IxProd (IxFin 3) ParamIx
 
 type WaveDiag = IxFin 2
+
+-- | Structured HKD parameter record for the 1+1D wave PINN
+-- (@W1 :: [8, 2]@, @b1 :: [8]@, @W2 :: [8]@, scalar @b2 :: Expr Double@).
+data WaveParams (f :: K.Type -> K.Type) = WaveParams
+  { wpW1 :: !(f (MatrixTab NHid 2 (Expr Double))),
+    wpB1 :: !(f (VectorTab NHid (Expr Double))),
+    wpW2 :: !(f (VectorTab NHid (Expr Double))),
+    wpB2 :: !(f (Expr Double))
+  }
+  deriving stock (Generic)
+
+instance FFunctor WaveParams where ffmap = ffmapDefault
+
+instance FFoldable WaveParams where ffoldMap = ffoldMapDefault
+
+instance FTraversable WaveParams where ftraverse = gftraverse
+
+instance FZip WaveParams where fzipWith = gfzipWith
+
+waveTemplate :: WaveParams ADVal
+waveTemplate =
+  WaveParams
+    { wpW1 = ADTab (forIx (const 0.0)),
+      wpB1 = ADTab (forIx (const 0.0)),
+      wpW2 = ADTab (forIx (const 0.0)),
+      wpB2 = ADExpr 0.0
+    }
 
 data WaveDOFConfig = WaveDOFConfig
   { wdWaveSpeed :: !Double,
@@ -130,23 +181,21 @@ data WaveDOFResult = WaveDOFResult
 -- | Hard-IC & Hard-BC standing wave ansatz on @(t, x) in [0, 1]^2@:
 -- @u_theta(t, x) = sin(pi x) + t^2 * x * (1 - x) * MLP_theta(t, x)@.
 waveAnsatz ::
-  VectorTab NParams (Expr Double) ->
+  WaveParams ADVal ->
   VectorTab 2 (Expr Double) ->
   Expr Double
-waveAnsatz params tx =
+waveAnsatz (WaveParams (ADTab w1) (ADTab b1) (ADTab w2) (ADExpr b2)) tx =
   let t = tx ! IxConst 0
       x = tx ! IxConst 1
       tn = 2.0 * t - 1.0
       xn = 2.0 * x - 1.0
       mlpOut =
-        (params ! IxConst 32)
+        b2
           + sumIx @(IxFin NHid)
-            ( \(IxOrd hOrd) ->
-                let w1t = params ! IxOrd (2 * hOrd)
-                    w1x = params ! IxOrd (2 * hOrd + 1)
-                    b1 = params ! IxOrd (16 + hOrd)
-                    w2 = params ! IxOrd (24 + hOrd)
-                 in w2 * tanh (w1t * tn + w1x * xn + b1)
+            ( \h ->
+                let w1t = w1 ! IxPair h (IxConst 0)
+                    w1x = w1 ! IxPair h (IxConst 1)
+                 in (w2 ! h) * tanh (w1t * tn + w1x * xn + (b1 ! h))
             )
    in sin (lit pi * x) + t * t * x * (1.0 - x) * mlpOut
 
@@ -155,22 +204,19 @@ waveAnsatz params tx =
 waveAnsatzBatch ::
   forall dom.
   (IxSet dom) =>
-  VectorTab NParams (Expr Double) ->
+  WaveParams ADVal ->
   Tab dom (Expr Double) ->
   Tab dom (Expr Double) ->
   Tab dom (Expr Double)
-waveAnsatzBatch params ts xs =
-  let w2 = sliceTab @(IxFin NHid) 24 params
-      b2 = params ! IxConst 32
-      hid :: Tab (IxProd dom (IxFin NHid)) (Expr Double)
+waveAnsatzBatch (WaveParams (ADTab w1) (ADTab b1) (ADTab w2) (ADExpr b2)) ts xs =
+  let hid :: Tab (IxProd dom (IxFin NHid)) (Expr Double)
       hid =
-        forIx $ \(IxPair p (IxOrd hOrd)) ->
+        forIx $ \(IxPair p h) ->
           let tn = 2.0 * (ts ! p) - 1.0
               xn = 2.0 * (xs ! p) - 1.0
-              w1t = params ! IxOrd (2 * hOrd)
-              w1x = params ! IxOrd (2 * hOrd + 1)
-              b1 = params ! IxOrd (16 + hOrd)
-           in tanh (w1t * tn + w1x * xn + b1)
+              w1t = w1 ! IxPair h (IxConst 0)
+              w1x = w1 ! IxPair h (IxConst 1)
+           in tanh (w1t * tn + w1x * xn + (b1 ! h))
       mlpProj :: Tab dom (Expr Double)
       mlpProj =
         contract $ \(p :: Axis dom) ->
@@ -193,7 +239,7 @@ waveMetricD = tabFromList @(IxFin 2) [1.0, -1.0]
 
 -- | Mean-squared D'Alembert PDE residual over @16 x 16 = 256@ space-time points
 -- computed in ONE batched pass via 'forwardDOFTab' over a 2D shift @delta = [0, 0]@.
-wavePDELoss :: Expr Double -> VectorTab NParams (Expr Double) -> Expr Double
+wavePDELoss :: Expr Double -> WaveParams ADVal -> Expr Double
 wavePDELoss c params =
   let lWave = waveFactorL c
       dWave = waveMetricD
@@ -215,29 +261,24 @@ waveAdamStep ::
   Tab WaveState (Expr Double) ->
   Tab (IxSum WaveState WaveDiag) (Expr Double)
 waveAdamStep c lr t st =
-  let params = forIx @ParamIx (\i -> st ! IxPair (IxConst 0) i)
-      m = forIx @ParamIx (\i -> st ! IxPair (IxConst 1) i)
-      v = forIx @ParamIx (\i -> st ! IxPair (IxConst 2) i)
+  let params = adUnpackVec waveTemplate (forIx @ParamIx (\i -> st ! IxPair (IxConst 0) i))
+      m = adUnpackVec waveTemplate (forIx @ParamIx (\i -> st ! IxPair (IxConst 1) i))
+      v = adUnpackVec waveTemplate (forIx @ParamIx (\i -> st ! IxPair (IxConst 2) i))
       (lossVal, g) = valueAndGrad (wavePDELoss c) params
-      tF = castT (t + 1) :: Expr Double
-      (b1, b2) = (0.9 :: Expr Double, 0.999 :: Expr Double)
-      invBc1 = 1.0 / (1.0 - b1 ** tF)
-      invBc2 = 1.0 / (1.0 - b2 ** tF)
-      newM = forIx @ParamIx (\i -> b1 * (m ! i) + (1.0 - b1) * (g ! i))
-      newV = forIx @ParamIx (\i -> b2 * (v ! i) + (1.0 - b2) * (g ! i) * (g ! i))
-      newParams =
-        forIx @ParamIx $ \i ->
-          (params ! i) - lr * ((newM ! i) * invBc1) / (sqrt ((newV ! i) * invBc2) + 1.0e-8)
+      (newParams, newM, newV) = adAdamUpdate lr 0.9 0.999 1.0e-8 t params m v g
+      newParamsVec = adPackVec @NParams newParams
+      newMVec = adPackVec @NParams newM
+      newVVec = adPackVec @NParams newV
       nextSt =
         forIx @WaveState $ \(IxPair (IxOrd k) j) ->
-          select (k .== 0) (newParams ! j) (select (k .== 1) (newM ! j) (newV ! j))
-      diag = tabFromList @WaveDiag [lossVal, norm g]
+          select (k .== 0) (newParamsVec ! j) (select (k .== 1) (newMVec ! j) (newVVec ! j))
+      diag = tabFromList @WaveDiag [lossVal, adNorm g]
    in concatTab nextSt diag
 
 probeDOFBundle ::
   Tab (IxProd (IxFin 2) (IxProd (IxFin 2) (IxFin 2))) (Expr Double) ->
   MatrixTab 2 2 (Expr Double) ->
-  VectorTab NParams (Expr Double) ->
+  WaveParams ADVal ->
   VectorTab 2 (Expr Double) ->
   VectorTab 6 (Expr Double)
 probeDOFBundle lPair dPair params tx =
@@ -259,7 +300,7 @@ probeDOFBundle lPair dPair params tx =
 
 evalFinalWave ::
   Expr Double ->
-  VectorTab NParams (Expr Double) ->
+  WaveParams ADVal ->
   Tab (IxSum (IxFin 2) (IxProd (IxFin 32) (IxFin 32))) (Expr Double)
 evalFinalWave c params =
   let finLoss = wavePDELoss c params
@@ -309,7 +350,8 @@ runWaveDOF opts cfg = do
       bCfg
       dEnv
       ( \lPair dPair pInit tx ->
-          let pOut = probeDOFBundle lPair dPair pInit tx
+          let pInitRec = adUnpackVec waveTemplate pInit
+              pOut = probeDOFBundle lPair dPair pInitRec tx
               st0 =
                 forIx @WaveState $ \(IxPair (IxOrd k) j) ->
                   select (k .== 0) (pInit ! j) 0.0
@@ -317,7 +359,7 @@ runWaveDOF opts cfg = do
                 iterateSteps @(IxDyn "Steps")
                   (waveAdamStep (lit cVal) (lit (wdLearningRate cfg)))
                   st0
-              finP = forIx @ParamIx (\j -> finSt ! IxPair (IxConst 0) j)
+              finP = adUnpackVec waveTemplate (forIx @ParamIx (\j -> finSt ! IxPair (IxConst 0) j))
               fOut = evalFinalWave (lit cVal) finP
            in pOut :&: ds :&: fOut
       )

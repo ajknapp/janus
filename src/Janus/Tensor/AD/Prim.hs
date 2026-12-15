@@ -75,6 +75,8 @@ module Janus.Tensor.AD.Prim
     customVJP2,
     customVJP2Scalar,
     customVJPWithResiduals,
+    customADF,
+    customVJPF,
 
     -- * Polymorphic Value-Level AD Primitives (`ADMode`)
     ADMode (..),
@@ -82,6 +84,7 @@ module Janus.Tensor.AD.Prim
   )
 where
 
+import Control.Monad.State.Strict (State, evalState, get, put)
 import Data.Functor.Product (Product (..))
 import qualified Data.Kind as K
 import qualified Data.Map.Strict as Map
@@ -96,6 +99,11 @@ import Janus.Tensor.AD.Forward
     freshADInputName,
     jvpNodeHetero,
     substInputNodeHetero,
+  )
+import Janus.Tensor.AD.HKD
+  ( ADArg (..),
+    adRebuildFromNodes,
+    adToNodes,
   )
 import Janus.Tensor.AD.Laplacian
   ( DOFInputSeed (..),
@@ -857,6 +865,92 @@ customVJP2Scalar nm primalFn vjpFn x1 x2 =
           x1
           x2
    in yTab ! IxUnit
+
+-- | Structured custom AD primitive (JVP + VJP) over ANY 'ADArg' input @x@ and
+-- output @y@ ('Tab', 'Expr', 'FTraversable' HKD records @t ADVal@, tuples,
+-- etc.). Excludes the primal body from the AD tape and shares one
+-- 'CustomNodeADCall' across all output leaves.
+customADF ::
+  forall x y.
+  (ADArg x, ADArg y) =>
+  Text.Text ->
+  (x -> y) ->
+  (x -> y -> x -> y) ->
+  (x -> y -> y -> x) ->
+  x ->
+  y
+customADF nm primalFn jvpFn vjpFn x =
+  let lbl = Text.unpack nm
+      yOut = primalFn x
+      inBoxes = adToNodes x
+      outBoxes = adToNodes yOut
+      cid = computeCustomADCallId nm inBoxes (length outBoxes)
+      jvpWrapped pInsRaw pOutsRaw dInsRaw =
+        let pIn = adRebuildFromNodes (lbl <> "(JVP primalIns)") pInsRaw x
+            pOut = adRebuildFromNodes (lbl <> "(JVP primalOuts)") pOutsRaw yOut
+            dIn = adRebuildFromNodes (lbl <> "(JVP tangentIns)") dInsRaw x
+         in adToNodes (jvpFn pIn pOut dIn)
+      vjpWrapped pInsRaw pOutsRaw outCotsRaw =
+        let pIn = adRebuildFromNodes (lbl <> "(VJP primalIns)") pInsRaw x
+            pOut = adRebuildFromNodes (lbl <> "(VJP primalOuts)") pOutsRaw yOut
+            outCot = adRebuildFromNodes (lbl <> "(VJP outCots)") outCotsRaw yOut
+         in adToNodes (vjpFn pIn pOut outCot)
+      call =
+        CustomNodeADCall
+          { cnacId = cid,
+            cnacName = nm,
+            cnacInputs = inBoxes,
+            cnacOutputs = outBoxes,
+            cnacJVP = Just jvpWrapped,
+            cnacVJP = Just vjpWrapped,
+            cnacDOF = Nothing
+          }
+   in evalState (adTraverseTabs (annotateCustomOut call) yOut) (0 :: Int)
+  where
+    annotateCustomOut :: (TensorScalar s) => CustomNodeADCall -> Tab i (Expr s) -> State Int (Tab i (Expr s))
+    annotateCustomOut call tab = do
+      idx <- get
+      put (idx + 1)
+      pure (annotateTab (mkCustomNodeADAttrs call idx emptyPrimAttrs) tab)
+
+-- | Structured VJP-only custom AD primitive over ANY 'ADArg' input @x@ and
+-- output @y@ (forward-mode JVP differentiates the primal body automatically).
+customVJPF ::
+  forall x y.
+  (ADArg x, ADArg y) =>
+  Text.Text ->
+  (x -> y) ->
+  (x -> y -> y -> x) ->
+  x ->
+  y
+customVJPF nm primalFn vjpFn x =
+  let lbl = Text.unpack nm
+      yOut = primalFn x
+      inBoxes = adToNodes x
+      outBoxes = adToNodes yOut
+      cid = computeCustomADCallId nm inBoxes (length outBoxes)
+      vjpWrapped pInsRaw pOutsRaw outCotsRaw =
+        let pIn = adRebuildFromNodes (lbl <> "(VJP primalIns)") pInsRaw x
+            pOut = adRebuildFromNodes (lbl <> "(VJP primalOuts)") pOutsRaw yOut
+            outCot = adRebuildFromNodes (lbl <> "(VJP outCots)") outCotsRaw yOut
+         in adToNodes (vjpFn pIn pOut outCot)
+      call =
+        CustomNodeADCall
+          { cnacId = cid,
+            cnacName = nm,
+            cnacInputs = inBoxes,
+            cnacOutputs = outBoxes,
+            cnacJVP = Nothing,
+            cnacVJP = Just vjpWrapped,
+            cnacDOF = Nothing
+          }
+   in evalState (adTraverseTabs (annotateCustomOut call) yOut) (0 :: Int)
+  where
+    annotateCustomOut :: (TensorScalar s) => CustomNodeADCall -> Tab i (Expr s) -> State Int (Tab i (Expr s))
+    annotateCustomOut call tab = do
+      idx <- get
+      put (idx + 1)
+      pure (annotateTab (mkCustomNodeADAttrs call idx emptyPrimAttrs) tab)
 
 -- | JAX @custom_vjp@-style primitive with explicit forward residual control:
 --

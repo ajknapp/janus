@@ -44,6 +44,7 @@ module Janus.Tensor.AD.Implicit
     ImplicitSpec (..),
     implicitDiffSpec,
     implicitDiff,
+    implicitDiffF,
     implicitDiff1,
     implicitDiff2,
 
@@ -52,21 +53,40 @@ module Janus.Tensor.AD.Implicit
     StationarySpec (..),
     stationaryValueSpec,
     stationaryValue,
+    stationaryValueF,
     stationaryValueScalar,
+    stationaryValueScalarF,
     stationaryValue1Scalar,
     stationaryValue2Scalar,
   )
 where
 
 import qualified Data.Kind as K
+import qualified Data.Map.Strict as Map
 import qualified Data.Text as Text
 import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (eqT)
+import Janus.Tensor.AD.Forward
+  ( adCollectInputNames,
+    adSubstInputs,
+    jvpMultiNodeHetero,
+    substInputNodeHetero,
+  )
+import Janus.Tensor.AD.HKD
+  ( ADArg (..),
+    adExtractGrads,
+    adMkSymbolic,
+    adNegate,
+    adRebuildFromNodes,
+    adToNodes,
+    zipWithChecked,
+  )
 import Janus.Tensor.AD.Prim
   ( ADPrimSpec (..),
     HShapesIx (..),
     TypedDOFRule (..),
     callADPrim,
+    customADF,
     dofH,
     dofHAt,
     jvpHAt,
@@ -74,7 +94,8 @@ import Janus.Tensor.AD.Prim
     vjpHAt,
     withTypedDOF,
   )
-import Janus.Tensor.AD.Reverse (vjp)
+import Janus.Tensor.AD.Reverse (vjp, vjpMultiNodeHeteroWith)
+import Janus.Tensor.AD.Types (SomeRawNodeAny (..), defaultADConfig)
 import Janus.Tensor.Algebra (TensorScalar)
 import Janus.Tensor.DSL
   ( HNodesDSL (..),
@@ -499,3 +520,107 @@ stationaryValue2Scalar nm objFn solveFn mDof x1 x2 =
         }
     )
     (HTCons x1 (HTCons x2 HTNil))
+
+--------------------------------------------------------------------------------
+-- 3. Structured `ADArg` / `FTraversable` Implicit & Stationary Combinators
+--------------------------------------------------------------------------------
+
+jvpArgAt ::
+  forall p z y.
+  (ADArg p, ADArg z, ADArg y) =>
+  (p -> z -> y) ->
+  p ->
+  z ->
+  p ->
+  (y, y)
+jvpArgAt f p z dp =
+  let dpBoxes = adToNodes dp
+      used0 = adCollectInputNames p <> adCollectInputNames z <> adCollectInputNames dp
+      (symP, namedP) = adMkSymbolic "__ad_imj_p" used0 p
+      inNmsP = map fst namedP
+      (symZ, namedZ) = adMkSymbolic "__ad_imj_z" (inNmsP <> used0) z
+      tangMap = Map.fromList (zipWithChecked "jvpArgAt: parameter/tangent mismatch" inNmsP dpBoxes)
+      replMap = Map.fromList (namedP <> namedZ)
+      ySym = f symP symZ
+      outPairs = jvpMultiNodeHetero tangMap (adToNodes ySym)
+      pBoxes = map (\(SomeRawNodeAny sh n, _) -> SomeRawNodeAny sh (substInputNodeHetero replMap n)) outPairs
+      dBoxes = map (\(_, SomeRawNodeAny sh n) -> SomeRawNodeAny sh (substInputNodeHetero replMap n)) outPairs
+   in (adRebuildFromNodes "jvpArgAt(primal)" pBoxes ySym, adRebuildFromNodes "jvpArgAt(tangent)" dBoxes ySym)
+
+vjpArgAt ::
+  forall p z y.
+  (ADArg p, ADArg z, ADArg y) =>
+  (p -> z -> y) ->
+  p ->
+  z ->
+  y ->
+  (y, p)
+vjpArgAt f p z barY =
+  let used0 = adCollectInputNames p <> adCollectInputNames z <> adCollectInputNames barY
+      (symP, namedP) = adMkSymbolic "__ad_imv_p" used0 p
+      inNmsP = map fst namedP
+      (symZ, namedZ) = adMkSymbolic "__ad_imv_z" (inNmsP <> used0) z
+      replMap = Map.fromList (namedP <> namedZ)
+      ySym = f symP symZ
+      rootCots = zipWithChecked "vjpArgAt: output/cotangent mismatch" (adToNodes ySym) (adToNodes barY)
+      (pOutBoxes0, grads0) = vjpMultiNodeHeteroWith defaultADConfig rootCots
+      pOutBoxes = map (\(SomeRawNodeAny sh n) -> SomeRawNodeAny sh (substInputNodeHetero replMap n)) pOutBoxes0
+      pOut = adRebuildFromNodes "vjpArgAt(primal)" pOutBoxes ySym
+      barP0 = adExtractGrads grads0 inNmsP p
+   in (pOut, adSubstInputs replMap barP0)
+
+-- | Structured Implicit Function Theorem combinator over ANY 'ADArg' parameter
+-- structure @p@ and solution structure @z@ solving @F(p, z*(p)) = 0@.
+-- Excludes solver iterations from the reverse-mode AD tape while supporting
+-- arbitrary-order differentiation ('grad', 'jvp', 'vjp', 'hvp', 'hessianF').
+implicitDiffF ::
+  forall p z.
+  (ADArg p, ADArg z) =>
+  Text.Text ->
+  -- | Primal solver @p -> z*(p)@
+  (p -> z) ->
+  -- | Differentiable residual @F(p, z) = 0@
+  (p -> z -> z) ->
+  -- | Forward linear solver @(dF/dz) u = rhs@
+  (p -> z -> z -> z) ->
+  -- | Adjoint linear solver @(dF/dz)^H w = bar_z@
+  (p -> z -> z -> z) ->
+  p ->
+  z
+implicitDiffF nm solveFn resFn linSolve adjSolve =
+  customADF
+    nm
+    solveFn
+    (\p zStar dp -> linSolve p zStar (adNegate (snd (jvpArgAt resFn p zStar dp))))
+    (\p zStar barZ -> snd (vjpArgAt resFn p zStar (adNegate (adjSolve p zStar barZ))))
+
+-- | Structured Variational \/ Envelope Theorem combinator over ANY 'ADArg'
+-- parameter structure @p@, stationary state @z@, and output @y@:
+-- @q(p) = L(p, z*(p))@ where @grad_z L(p, z*(p)) = 0@.
+stationaryValueF ::
+  forall p z y.
+  (ADArg p, ADArg z, ADArg y) =>
+  Text.Text ->
+  -- | Variational objective @L(p, z)@
+  (p -> z -> y) ->
+  -- | Differentiable stationary-point solver @p -> z*(p)@
+  (p -> z) ->
+  p ->
+  y
+stationaryValueF nm objFn solveFn =
+  customADF
+    nm
+    (\p -> objFn p (solveFn p))
+    (\p _ dp -> snd (jvpArgAt objFn p (solveFn p) dp))
+    (\p _ barY -> snd (vjpArgAt objFn p (solveFn p) barY))
+
+-- | Scalar-output convenience alias for 'stationaryValueF'.
+stationaryValueScalarF ::
+  forall p z a.
+  (ADArg p, ADArg z, TensorScalar a, Floating a, Show a) =>
+  Text.Text ->
+  (p -> z -> Expr a) ->
+  (p -> z) ->
+  p ->
+  Expr a
+stationaryValueScalarF = stationaryValueF

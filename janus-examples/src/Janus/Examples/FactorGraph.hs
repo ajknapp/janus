@@ -1,6 +1,10 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE GADTs #-}
+{-# LANGUAGE KindSignatures #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
@@ -15,9 +19,10 @@
 --
 -- 1. __@LogSR@ @(logaddexp, +)@__: exact log-partition function @log Z@ and
 --    exact single-variable log-marginals via open-axis contractions.
--- 2. __Reverse-mode AD through @NContract \@LogSR@__: computes
---    @d(log Z) / d(phi_t(s)) = P(x_t = s)@ and cross-checks against direct
---    open-axis @LogSR@ marginalization to machine precision.
+-- 2. __Reverse-mode HKD AD through @NContract \@LogSR@__: differentiates
+--    @log Z@ jointly w.r.t. all unary, pairwise, and ternary clique potentials
+--    packed in the 'FTraversable' HKD record 'FactorPotentials', returning
+--    exact node, edge, and clique marginals in ONE 'valueAndGrad' pass!
 -- 3. __@TropicalMaxSR@ @(max, +)@__: exact Viterbi / MAP joint score and
 --    max-marginals @M_t(s) = max_{x_{-t}} log P~(x_t = s, x_{-t})@ to decode
 --    the exact MAP assignment @x*@.
@@ -26,6 +31,7 @@
 module Janus.Examples.FactorGraph
   ( NNodes,
     NStates,
+    FactorPotentials (..),
     FactorGraphConfig (..),
     defaultFactorGraphConfig,
     FactorGraphPotentials (..),
@@ -42,10 +48,12 @@ module Janus.Examples.FactorGraph
 where
 
 import Control.Monad (when)
+import qualified Data.Kind as K
 import Data.List (intercalate)
 import Data.Maybe (fromMaybe)
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
+import GHC.Generics (Generic)
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
@@ -79,7 +87,19 @@ import Janus.Tensor
     (.==),
     (:&:) (..),
   )
-import Janus.Tensor.AD (grad, valueAndGrad)
+import Janus.Tensor.AD
+  ( ADVal (..),
+    FFoldable (..),
+    FFunctor (..),
+    FTraversable (..),
+    FZip (..),
+    ffmapDefault,
+    ffoldMapDefault,
+    gftraverse,
+    gfzipWith,
+    unAD,
+    valueAndGrad,
+  )
 import System.FilePath ((</>))
 import System.Random.SplitMix (mkSMGen, nextDouble)
 import Text.Printf (printf)
@@ -100,6 +120,26 @@ defaultFactorGraphConfig =
     { fgCoupling = 0.85,
       fgTernaryStrength = 0.60
     }
+
+-- | Structured HKD container holding all factor-graph log-potentials (unaries,
+-- pairwise couplings, and the 3-way ternary clique) for joint marginal
+-- inference via single-pass 'valueAndGrad'.
+data FactorPotentials (f :: K.Type -> K.Type) = FactorPotentials
+  { fpUnaries :: !(f (MatrixTab NNodes NStates (Expr Double))),
+    fpPsi01 :: !(f (MatrixTab NStates NStates (Expr Double))),
+    fpPsi12 :: !(f (MatrixTab NStates NStates (Expr Double))),
+    fpPsi23 :: !(f (MatrixTab NStates NStates (Expr Double))),
+    fpTheta012 :: !(f (Tensor3Tab NStates NStates NStates (Expr Double)))
+  }
+  deriving stock (Generic)
+
+instance FFunctor FactorPotentials where ffmap = ffmapDefault
+
+instance FFoldable FactorPotentials where ffoldMap = ffoldMapDefault
+
+instance FTraversable FactorPotentials where ftraverse = gftraverse
+
+instance FZip FactorPotentials where fzipWith = gfzipWith
 
 data FactorGraphPotentials = FactorGraphPotentials
   { fgpUnaries :: !(VS.Vector Double), -- [4, 6]
@@ -251,19 +291,15 @@ contractNodeMarginals unaries psi01 psi12 psi23 theta012 =
           (m0 ! s)
           (select (t .== 1) (m1 ! s) (select (t .== 2) (m2 ! s) (m3 ! s)))
 
--- | Exact marginal probabilities @P(x_t = s) = d(log Z) / d(phi_t(s))@ computed
--- via reverse-mode AD directly through the 8-operand @NContract \@LogSR@ node!
+-- | Joint log-partition function @log Z@ and exact unary, pairwise, and
+-- ternary clique marginal probabilities @P(x_C) = d(log Z) / d(psi_C)@
+-- computed in ONE reverse-mode AD pass over 'FactorPotentials'!
 logPartitionAndAdMarginals ::
-  MatrixTab NNodes NStates (Expr Double) ->
-  MatrixTab NStates NStates (Expr Double) ->
-  MatrixTab NStates NStates (Expr Double) ->
-  MatrixTab NStates NStates (Expr Double) ->
-  Tensor3Tab NStates NStates NStates (Expr Double) ->
-  MatrixTab NNodes NStates (Expr Double)
-logPartitionAndAdMarginals unaries psi01 psi12 psi23 theta012 =
-  grad
-    (\u -> contractFactorGraph @LogSR u psi01 psi12 psi23 theta012)
-    unaries
+  FactorPotentials ADVal ->
+  (Expr Double, FactorPotentials ADVal)
+logPartitionAndAdMarginals =
+  valueAndGrad $ \(FactorPotentials (ADTab u) (ADTab p01) (ADTab p12) (ADTab p23) (ADTab th)) ->
+    contractFactorGraph @LogSR u p01 p12 p23 th
 
 -- | Brute-force enumeration over all @6^4 = 1296@ joint assignments as an
 -- independent reference oracle for @log Z@, marginals, and MAP assignment.
@@ -334,7 +370,9 @@ runFactorGraph opts cfg = do
       bCfg
       emptyDimEnv
       ( \u p01 p12 p23 th ->
-          let (lz, g) = valueAndGrad (\u' -> contractFactorGraph @LogSR u' p01 p12 p23 th) u
+          let pots = FactorPotentials (ADTab u) (ADTab p01) (ADTab p12) (ADTab p23) (ADTab th)
+              (lz, gPots) = logPartitionAndAdMarginals pots
+              g = unAD (fpUnaries gPots)
               ms = contractFactorGraph @TropicalMaxSR u p01 p12 p23 th
               zs =
                 contractFactorGraph @StandardSR

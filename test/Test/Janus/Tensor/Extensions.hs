@@ -359,6 +359,30 @@ testTensorSTScopingAndWhile = do
   assertEqual "nested TensorST scoping IO" 135 rIO
   assertEqual "nested TensorST scoping C" 135 rC
 
+  -- Nested runTensorSTScalar inside letTab + foldScalarIx reading outer TRef
+  -- (regression test for alphaCanonicalizeMulti preserving outer STRef env).
+  let nestedCaptureFn :: Tab (IxFin 3) (Expr Int64) -> Tab (IxFin 3) (Expr Int64)
+      nestedCaptureFn xs =
+        let ys = letTab $ forIx @(IxFin 3) $ \i ->
+              let x0 = xs ! i
+               in foldScalarIx @(IxFin 3) @Int64
+                    x0
+                    ( \_ acc ->
+                        whileScalar @Int64
+                          (acc, 0 :: Expr Int64)
+                          (\(_, k) -> k .< 2)
+                          (\(v, k) -> (v + 1, k + 1))
+                          fst
+                    )
+                    id
+         in forIx @(IxFin 3) (\i -> ys ! i)
+      capIn = VS.fromList [10, 20, 30]
+  -- Each element runs 3 outer steps * 2 inner +1 steps = +6 -> [16, 26, 36]
+  capIO <- runTensorIO serialCfg emptyDimEnv nestedCaptureFn capIn
+  capC <- runTensorC bCfg serialCfg emptyDimEnv nestedCaptureFn capIn
+  assertEqual "nested TensorST outer ref capture IO" (VS.fromList [16, 26, 36]) capIO
+  assertEqual "nested TensorST outer ref capture C" (VS.fromList [16, 26, 36]) capC
+
   -- liveMTab with whileSTM
   let liveFn :: Tab (IxFin 5) (Expr Double) -> Tab (IxFin 5) (Expr Double)
       liveFn xs = runTensorST $ do

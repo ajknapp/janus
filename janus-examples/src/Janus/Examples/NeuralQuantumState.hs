@@ -1,5 +1,9 @@
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE GADTs #-}
+{-# LANGUAGE KindSignatures #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
@@ -15,19 +19,22 @@
 -- @
 --
 -- 1. Parameterizes @log psi_theta(x, y) = -alpha * (x^2 + y^2) + MLP_theta(x, y)@
---    with @alpha = 0.1 + log1p(exp(theta_0)) > 0@ guaranteeing square-integrability.
+--    using a structured 'FTraversable' HKD record 'NQSParams' with
+--    @alpha = 0.1 + log1p(exp(nqsAlphaRaw)) > 0@ guaranteeing square-integrability.
 -- 2. Computes exact local kinetic energy in ONE forward pass via 'forwardLaplacian':
 --    @T_loc(x) = -0.5 * (Delta log psi_theta(x) + ||grad log psi_theta(x)||^2)@.
 -- 3. Minimizes the importance-weighted Rayleigh-Ritz variational energy
 --    @E(theta) = sum_i w_i(theta) E_loc(x_i) / sum_i w_i(theta)@ over a
---    deterministic importance-sampling batch using reverse-mode 'valueAndGrad'
---    inside compiled 'runIterateWithCtx'.
+--    deterministic importance-sampling batch using reverse-mode HKD
+--    'valueAndGrad' and 'adAdamUpdate' inside compiled 'iterateStepsWithCtx'.
 -- 4. Verifies the Rayleigh-Ritz upper bound, energy convergence toward the
 --    exact ground state (@E_0 = 1.0@ for @lambda = 0@, @E_0 ~= 1.196@ for
 --    @lambda = 0.2@), and sharp local-energy variance collapse!
 module Janus.Examples.NeuralQuantumState
   ( NSamples,
     NParams,
+    NQSParams (..),
+    nqsTemplate,
     NQSConfig (..),
     defaultNQSConfig,
     NQSResult (..),
@@ -41,9 +48,11 @@ module Janus.Examples.NeuralQuantumState
 where
 
 import Data.Int (Int64)
+import qualified Data.Kind as K
 import Data.Maybe (fromMaybe)
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
+import GHC.Generics (Generic)
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
@@ -79,9 +88,7 @@ import Janus.Tensor
     lit,
     log1pT,
     logSumExpIx,
-    norm,
     select,
-    sliceTab,
     sumIx,
     sumOver,
     tabFromList,
@@ -90,7 +97,24 @@ import Janus.Tensor
     (:&:) (..),
     (.==),
   )
-import Janus.Tensor.AD (forwardLaplacian, forwardLaplacianTab, valueAndGrad)
+import Janus.Tensor.AD
+  ( ADVal (..),
+    FFoldable (..),
+    FFunctor (..),
+    FTraversable (..),
+    FZip (..),
+    adAdamUpdate,
+    adNorm,
+    adPackVec,
+    adUnpackVec,
+    ffmapDefault,
+    ffoldMapDefault,
+    forwardLaplacian,
+    forwardLaplacianTab,
+    gftraverse,
+    gfzipWith,
+    valueAndGrad,
+  )
 import System.FilePath ((</>))
 import System.Random.SplitMix (mkSMGen, nextDouble)
 import Text.Printf (printf)
@@ -112,6 +136,33 @@ type NQSCtx = MatrixTab NSamples 3 (Expr Double)
 type NQSState = IxProd (IxFin 3) ParamIx
 
 type NQSDiag = IxFin 2 -- [vmc_obj, grad_norm]
+
+-- | Structured HKD parameter record for the Neural Quantum State ansatz:
+-- scalar envelope width @nqsAlphaRaw@ plus hidden layer @(W1, b1)@ and readout @W2@ (17 params).
+data NQSParams (f :: K.Type -> K.Type) = NQSParams
+  { nqsAlphaRaw :: !(f (Expr Double)),
+    nqsW1 :: !(f (MatrixTab NHid 2 (Expr Double))),
+    nqsB1 :: !(f (VectorTab NHid (Expr Double))),
+    nqsW2 :: !(f (VectorTab NHid (Expr Double)))
+  }
+  deriving stock (Generic)
+
+instance FFunctor NQSParams where ffmap = ffmapDefault
+
+instance FFoldable NQSParams where ffoldMap = ffoldMapDefault
+
+instance FTraversable NQSParams where ftraverse = gftraverse
+
+instance FZip NQSParams where fzipWith = gfzipWith
+
+nqsTemplate :: NQSParams ADVal
+nqsTemplate =
+  NQSParams
+    { nqsAlphaRaw = ADExpr 0.0,
+      nqsW1 = ADTab (forIx (const 0.0)),
+      nqsB1 = ADTab (forIx (const 0.0)),
+      nqsW2 = ADTab (forIx (const 0.0))
+    }
 
 data NQSConfig = NQSConfig
   { nqsAnharmonic :: !Double,
@@ -142,48 +193,42 @@ data NQSResult = NQSResult
 -- | Symmetric neural log-wavefunction @log psi_theta(x, y)@ with softplus
 -- Gaussian envelope ensuring normalizability.
 logWavefunction ::
-  VectorTab NParams (Expr Double) ->
+  NQSParams ADVal ->
   VectorTab 2 (Expr Double) ->
   Expr Double
-logWavefunction params xy =
+logWavefunction (NQSParams (ADExpr aRaw) (ADTab w1) (ADTab b1) (ADTab w2)) xy =
   let x = xy ! IxConst 0
       y = xy ! IxConst 1
       r2 = x * x + y * y
-      aRaw = params ! IxConst 0
       -- Softplus(aRaw) = log1p(exp(aRaw)) + 0.1
       alpha = 0.1 + log1pT (exp aRaw)
       -- Even-parity radial/quartic neural correction using (x^2, y^2) features
       f1 = x * x
       f2 = y * y
       mlpCorr =
-        sumIx @(IxFin NHid) $ \(IxOrd hOrd) ->
-          let w1a = params ! IxOrd (1 + 2 * hOrd)
-              w1b = params ! IxOrd (1 + 2 * hOrd + 1)
-              b1 = params ! IxOrd (9 + hOrd)
-              w2 = params ! IxOrd (13 + hOrd)
-           in w2 * tanh (w1a * f1 + w1b * f2 + b1)
+        sumIx @(IxFin NHid) $ \h ->
+          let w1a = w1 ! IxPair h (IxConst 0)
+              w1b = w1 ! IxPair h (IxConst 1)
+           in (w2 ! h) * tanh (w1a * f1 + w1b * f2 + (b1 ! h))
    in negate (alpha * r2) + 0.15 * mlpCorr
 
 -- | Batched neural log-wavefunction using an explicit 'contract' readout
 -- @mlpCorr[i] = sum_h hid[i, h] * w2[h]@ (differentiated through 'dofContractIR').
 logWavefunctionBatch ::
-  VectorTab NParams (Expr Double) ->
+  NQSParams ADVal ->
   Tab SampleIx (Expr Double) ->
   Tab SampleIx (Expr Double) ->
   Tab SampleIx (Expr Double)
-logWavefunctionBatch params xs ys =
-  let aRaw = params ! IxConst 0
-      alpha = 0.1 + log1pT (exp aRaw)
-      w2 = sliceTab @(IxFin NHid) 13 params
+logWavefunctionBatch (NQSParams (ADExpr aRaw) (ADTab w1) (ADTab b1) (ADTab w2)) xs ys =
+  let alpha = 0.1 + log1pT (exp aRaw)
       hid :: Tab (IxProd SampleIx (IxFin NHid)) (Expr Double)
       hid =
-        forIx $ \(IxPair i (IxOrd hOrd)) ->
+        forIx $ \(IxPair i h) ->
           let f1 = (xs ! i) * (xs ! i)
               f2 = (ys ! i) * (ys ! i)
-              w1a = params ! IxOrd (1 + 2 * hOrd)
-              w1b = params ! IxOrd (1 + 2 * hOrd + 1)
-              b1 = params ! IxOrd (9 + hOrd)
-           in tanh (w1a * f1 + w1b * f2 + b1)
+              w1a = w1 ! IxPair h (IxConst 0)
+              w1b = w1 ! IxPair h (IxConst 1)
+           in tanh (w1a * f1 + w1b * f2 + (b1 ! h))
       mlpCorr = contract $ \i -> sumOver $ \h -> ind hid i h .* ind w2 h
    in forIx @SampleIx $ \i ->
         let x = xs ! i
@@ -195,7 +240,7 @@ logWavefunctionBatch params xs ys =
 -- evaluated in a single pass via 'forwardLaplacian'.
 localEnergy ::
   Expr Double ->
-  VectorTab NParams (Expr Double) ->
+  NQSParams ADVal ->
   VectorTab 2 (Expr Double) ->
   (Expr Double, Expr Double)
 localEnergy lam params xy =
@@ -213,7 +258,7 @@ localEnergy lam params xy =
 variationalEnergyAndVar ::
   Expr Double ->
   NQSCtx ->
-  VectorTab NParams (Expr Double) ->
+  NQSParams ADVal ->
   (Expr Double, Expr Double)
 variationalEnergyAndVar lam ctx params =
   let evalBatch :: VectorTab 2 (Expr Double) -> VectorTab NSamples (Expr Double)
@@ -251,9 +296,9 @@ nqsAdamStep ::
   Tab NQSState (Expr Double) ->
   Tab (IxSum NQSState NQSDiag) (Expr Double)
 nqsAdamStep lam lr t ctx st =
-  let params = forIx @ParamIx (\i -> st ! IxPair (IxConst 0) i)
-      m = forIx @ParamIx (\i -> st ! IxPair (IxConst 1) i)
-      v = forIx @ParamIx (\i -> st ! IxPair (IxConst 2) i)
+  let params = adUnpackVec nqsTemplate (forIx @ParamIx (\i -> st ! IxPair (IxConst 0) i))
+      m = adUnpackVec nqsTemplate (forIx @ParamIx (\i -> st ! IxPair (IxConst 1) i))
+      v = adUnpackVec nqsTemplate (forIx @ParamIx (\i -> st ! IxPair (IxConst 2) i))
       (objVal, g) =
         valueAndGrad
           ( \p ->
@@ -261,19 +306,14 @@ nqsAdamStep lam lr t ctx st =
                in e + 1.5 * vE
           )
           params
-      tF = castT (t + 1) :: Expr Double
-      (b1, b2) = (0.9 :: Expr Double, 0.999 :: Expr Double)
-      invBc1 = 1.0 / (1.0 - b1 ** tF)
-      invBc2 = 1.0 / (1.0 - b2 ** tF)
-      newM = forIx @ParamIx (\i -> b1 * (m ! i) + (1.0 - b1) * (g ! i))
-      newV = forIx @ParamIx (\i -> b2 * (v ! i) + (1.0 - b2) * (g ! i) * (g ! i))
-      newParams =
-        forIx @ParamIx $ \i ->
-          (params ! i) - lr * ((newM ! i) * invBc1) / (sqrt ((newV ! i) * invBc2) + 1.0e-8)
+      (newParams, newM, newV) = adAdamUpdate lr 0.9 0.999 1.0e-8 t params m v g
+      newParamsVec = adPackVec @NParams newParams
+      newMVec = adPackVec @NParams newM
+      newVVec = adPackVec @NParams newV
       nextSt =
         forIx @NQSState $ \(IxPair (IxOrd k) j) ->
-          select (k .== 0) (newParams ! j) (select (k .== 1) (newM ! j) (newV ! j))
-      diag = tabFromList @NQSDiag [objVal, norm g]
+          select (k .== 0) (newParamsVec ! j) (select (k .== 1) (newMVec ! j) (newVVec ! j))
+      diag = tabFromList @NQSDiag [objVal, adNorm g]
    in concatTab nextSt diag
 
 -- | 16x16 stratified importance quadrature grid on @[-2.4, 2.4]^2@ (with subtle
@@ -300,7 +340,7 @@ generateImportanceGrid seed =
 evalFinalNQS ::
   Expr Double ->
   NQSCtx ->
-  VectorTab NParams (Expr Double) ->
+  NQSParams ADVal ->
   Tab (IxSum (IxFin 2) (IxProd (IxFin 32) (IxFin 32))) (Expr Double)
 evalFinalNQS lam ctx params =
   let (e, v) = variationalEnergyAndVar lam ctx params
@@ -329,9 +369,11 @@ runNeuralQuantumState opts cfg = do
       opts
       bCfg
       dEnv
-      ( \c pH pInit ->
-          let (eH, vH) = variationalEnergyAndVar 0.0 c pH
-              (e0, v0) = variationalEnergyAndVar (lit (nqsAnharmonic cfg)) c pInit
+      ( \c (pH :: VectorTab NParams (Expr Double)) pInit ->
+          let pHRec = adUnpackVec nqsTemplate pH
+              pInitRec = adUnpackVec nqsTemplate pInit
+              (eH, vH) = variationalEnergyAndVar 0.0 c pHRec
+              (e0, v0) = variationalEnergyAndVar (lit (nqsAnharmonic cfg)) c pInitRec
               probe = tabFromList @(IxFin 4) [eH, vH, e0, v0]
               st0 =
                 forIx @NQSState $ \(IxPair (IxOrd k) j) ->
@@ -341,7 +383,7 @@ runNeuralQuantumState opts cfg = do
                   (nqsAdamStep (lit (nqsAnharmonic cfg)) (lit (nqsLearningRate cfg)))
                   c
                   st0
-              finP = forIx @ParamIx (\j -> finSt ! IxPair (IxConst 0) j)
+              finP = adUnpackVec nqsTemplate (forIx @ParamIx (\j -> finSt ! IxPair (IxConst 0) j))
               fOut = evalFinalNQS (lit (nqsAnharmonic cfg)) c finP
            in probe :&: ds :&: fOut
       )

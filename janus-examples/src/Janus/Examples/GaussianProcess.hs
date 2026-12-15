@@ -1,5 +1,9 @@
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE GADTs #-}
+{-# LANGUAGE KindSignatures #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
@@ -7,22 +11,23 @@
 -- | Exact Gaussian Process Regression with Marginal Log-Likelihood (MLL)
 -- Hyperparameter Optimization in @Janus.Tensor@.
 --
--- Showcases BLIS/LAPACK dense linear algebra and analytic AD:
+-- Showcases BLIS/LAPACK dense linear algebra and analytic HKD AD:
 --
 -- 1. __Fused 'logdetAndInvQuadForm'__: computes @log |K(theta)|@ and
 --    @y^T K(theta)^{-1} y@ from a single Cholesky factorization, and
---    differentiates directly through the fused primitive via 'valueAndGrad'
---    to optimize RBF kernel hyperparameters @(log lengthscale, log signal_std,
---    log noise_std)@.
--- 2. __Exact Cholesky posterior ('cholesky', 'solveLowerTri',
---    'choleskySolve')__: computes posterior predictive mean @mu_*@ and
+--    differentiates directly w.r.t. the structured 'FTraversable' HKD record
+--    'GPParams' @(gpLogLen, gpLogSigF, gpLogSigN)@ via 'valueAndGrad'.
+-- 2. __Exact Cholesky posterior ('cholesky', 'solveTriangularLeft',
+--    'solveTriangularVec')__: computes posterior predictive mean @mu_*@ and
 --    predictive variance @var_*@ across a dense test grid.
--- 3. __Compiled Adam optimization ('runIterateWithCtx')__: runs all MLL
---    hyperparameter optimization steps inside a single compiled kernel across
---    @IO@, @C@ (Classic/ILP), and @CUDA@.
+-- 3. __Compiled Adam optimization ('iterateStepsWithCtx' + 'adAdamUpdate')__:
+--    runs all MLL hyperparameter optimization steps inside a single compiled
+--    kernel across @IO@, @C@ (Classic/ILP), and @CUDA@.
 module Janus.Examples.GaussianProcess
   ( NTrain,
     NTest,
+    GPParams (..),
+    gpTemplate,
     GPConfig (..),
     defaultGPConfig,
     GPStepRecord (..),
@@ -37,9 +42,11 @@ module Janus.Examples.GaussianProcess
 where
 
 import Data.Int (Int64)
+import qualified Data.Kind as K
 import Data.Maybe (fromMaybe)
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
+import GHC.Generics (Generic)
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
@@ -68,7 +75,6 @@ import Janus.Tensor
     TriUplo (LowerTri),
     VectorTab,
     bindDim,
-    castT,
     cholesky,
     concatTab,
     contract,
@@ -79,7 +85,6 @@ import Janus.Tensor
     ixOrd,
     lit,
     logdetAndInvQuadForm,
-    norm,
     select,
     solveTriangularLeft,
     solveTriangularVec,
@@ -93,7 +98,22 @@ import Janus.Tensor
     (.>),
     (:&:) (..),
   )
-import Janus.Tensor.AD (valueAndGrad)
+import Janus.Tensor.AD
+  ( ADVal (..),
+    FFoldable (..),
+    FFunctor (..),
+    FTraversable (..),
+    FZip (..),
+    adAdamUpdate,
+    adNorm,
+    adPackVec,
+    adUnpackVec,
+    ffmapDefault,
+    ffoldMapDefault,
+    gftraverse,
+    gfzipWith,
+    valueAndGrad,
+  )
 import System.FilePath ((</>))
 import System.Random.SplitMix (mkSMGen, nextDouble)
 import Text.Printf (printf)
@@ -113,6 +133,25 @@ type GPCtx = IxProd (IxFin 2) TrainIx
 type GPState = IxProd (IxFin 3) ParamIx
 
 type GPDiag = IxFin 5
+
+-- | Structured HKD RBF Gaussian Process log-hyperparameters.
+data GPParams (f :: K.Type -> K.Type) = GPParams
+  { gpLogLen :: !(f (Expr Double)),
+    gpLogSigF :: !(f (Expr Double)),
+    gpLogSigN :: !(f (Expr Double))
+  }
+  deriving stock (Generic)
+
+instance FFunctor GPParams where ffmap = ffmapDefault
+
+instance FFoldable GPParams where ffoldMap = ffoldMapDefault
+
+instance FTraversable GPParams where ftraverse = gftraverse
+
+instance FZip GPParams where fzipWith = gfzipWith
+
+gpTemplate :: GPParams ADVal
+gpTemplate = GPParams (ADExpr 0.0) (ADExpr 0.0) (ADExpr 0.0)
 
 data GPConfig = GPConfig
   { gpSteps :: !Int,
@@ -182,12 +221,12 @@ generateGPData seed noiseStd =
 -- | RBF covariance matrix @K_ij = sigma_f^2 * exp(-0.5 * (x_i - x_j)^2 / ell^2) + (sigma_n^2 + jitter) * delta_ij@.
 rbfKernelMatrix ::
   VectorTab NTrain (Expr Double) ->
-  VectorTab 3 (Expr Double) ->
+  GPParams ADVal ->
   MatrixTab NTrain NTrain (Expr Double)
-rbfKernelMatrix xTrain theta =
-  let ell = exp (theta ! IxConst 0)
-      sigF = exp (theta ! IxConst 1)
-      sigN = exp (theta ! IxConst 2)
+rbfKernelMatrix xTrain (GPParams (ADExpr logLen) (ADExpr logSigF) (ADExpr logSigN)) =
+  let ell = exp logLen
+      sigF = exp logSigF
+      sigN = exp logSigN
       invEll2 = 1.0 / (ell * ell)
       sf2 = sigF * sigF
       sn2 = sigN * sigN + 1.0e-5
@@ -201,7 +240,7 @@ rbfKernelMatrix xTrain theta =
 gpNegMLL ::
   VectorTab NTrain (Expr Double) ->
   VectorTab NTrain (Expr Double) ->
-  VectorTab 3 (Expr Double) ->
+  GPParams ADVal ->
   Expr Double
 gpNegMLL xTrain yTrain theta =
   let kMat = rbfKernelMatrix xTrain theta
@@ -218,32 +257,32 @@ gpAdamStep ::
 gpAdamStep lr t ctx st =
   let xTrain = forIx @TrainIx (\i -> ctx ! IxPair (IxConst 0) i)
       yTrain = forIx @TrainIx (\i -> ctx ! IxPair (IxConst 1) i)
-      theta = forIx @ParamIx (\i -> st ! IxPair (IxConst 0) i)
-      m = forIx @ParamIx (\i -> st ! IxPair (IxConst 1) i)
-      v = forIx @ParamIx (\i -> st ! IxPair (IxConst 2) i)
+      theta = adUnpackVec gpTemplate (forIx @ParamIx (\i -> st ! IxPair (IxConst 0) i))
+      m = adUnpackVec gpTemplate (forIx @ParamIx (\i -> st ! IxPair (IxConst 1) i))
+      v = adUnpackVec gpTemplate (forIx @ParamIx (\i -> st ! IxPair (IxConst 2) i))
+      GPParams (ADExpr curLogLen) (ADExpr curLogSigF) (ADExpr curLogSigN) = theta
       -- Single valueAndGrad per step: log diagnostics for current theta (halves all Cholesky+AD work!)
       (curLoss, g) = valueAndGrad (gpNegMLL xTrain yTrain) theta
-      tF = castT (t + 1) :: Expr Double
-      (b1, b2) = (0.9 :: Expr Double, 0.999 :: Expr Double)
-      invBc1 = 1.0 / (1.0 - b1 ** tF)
-      invBc2 = 1.0 / (1.0 - b2 ** tF)
-      newM = liftA2 (\mi gi -> b1 * mi + (1.0 - b1) * gi) m g
-      newV = liftA2 (\vi gi -> b2 * vi + (1.0 - b2) * gi * gi) v g
+      (rawTheta, newM, newV) = adAdamUpdate lr 0.9 0.999 1.0e-8 t theta m v g
       -- Clamp log-hyperparameters softly to keep optimization numerically clean.
+      clampParam raw = select (raw .< -4.0) (-4.0) (select (raw .> 3.0) 3.0 raw)
       newTheta =
-        forIx @ParamIx $ \i ->
-          let raw = (theta ! i) - lr * ((newM ! i) * invBc1) / (sqrt ((newV ! i) * invBc2) + 1.0e-8)
-           in select (raw .< -4.0) (-4.0) (select (raw .> 3.0) 3.0 raw)
+        case rawTheta of
+          GPParams (ADExpr a) (ADExpr b) (ADExpr c) ->
+            GPParams (ADExpr (clampParam a)) (ADExpr (clampParam b)) (ADExpr (clampParam c))
+      newThetaVec = adPackVec @3 newTheta
+      newMVec = adPackVec @3 newM
+      newVVec = adPackVec @3 newV
       nextSt =
         forIx @GPState $ \(IxPair (IxOrd k) j) ->
-          select (k .== 0) (newTheta ! j) (select (k .== 1) (newM ! j) (newV ! j))
+          select (k .== 0) (newThetaVec ! j) (select (k .== 1) (newMVec ! j) (newVVec ! j))
       diag =
         tabFromList @GPDiag
           [ curLoss,
-            norm g,
-            exp (theta ! IxConst 0),
-            exp (theta ! IxConst 1),
-            exp (theta ! IxConst 2)
+            adNorm g,
+            exp curLogLen,
+            exp curLogSigF,
+            exp curLogSigN
           ]
    in concatTab nextSt diag
 
@@ -254,11 +293,11 @@ gpPredictKernel ::
   VectorTab NTrain (Expr Double) ->
   VectorTab NTrain (Expr Double) ->
   VectorTab NTest (Expr Double) ->
-  VectorTab 3 (Expr Double) ->
+  GPParams ADVal ->
   MatrixTab 2 NTest (Expr Double)
-gpPredictKernel xTrain yTrain xTest theta =
-  let ell = exp (theta ! IxConst 0)
-      sigF = exp (theta ! IxConst 1)
+gpPredictKernel xTrain yTrain xTest theta@(GPParams (ADExpr logLen) (ADExpr logSigF) _) =
+  let ell = exp logLen
+      sigF = exp logSigF
       invEll2 = 1.0 / (ell * ell)
       sf2 = sigF * sigF
       kMat = rbfKernelMatrix xTrain theta
@@ -298,17 +337,21 @@ runGaussianProcess opts cfg = do
       bCfg
       dEnv
       ( \x y xTest th0 ctxT stInit ->
-          let (l0, g0) = valueAndGrad (gpNegMLL x y) th0
+          let th0Rec = adUnpackVec gpTemplate th0
+              (l0, g0Rec) = valueAndGrad (gpNegMLL x y) th0Rec
+              g0 = adPackVec @3 g0Rec
               fdAt k =
                 let kE = lit (fromIntegral k :: Int64)
-                    tp = forIx @ParamIx (\i -> (th0 ! i) + select (ixOrd i .== kE) (lit eps) 0.0)
-                    tm = forIx @ParamIx (\i -> (th0 ! i) - select (ixOrd i .== kE) (lit eps) 0.0)
+                    tp = adUnpackVec gpTemplate (forIx @ParamIx (\i -> (th0 ! i) + select (ixOrd i .== kE) (lit eps) 0.0))
+                    tm = adUnpackVec gpTemplate (forIx @ParamIx (\i -> (th0 ! i) - select (ixOrd i .== kE) (lit eps) 0.0))
                  in (gpNegMLL x y tp - gpNegMLL x y tm) / lit (2.0 * eps)
               fdG = tabFromList @ParamIx [fdAt (0 :: Int), fdAt (1 :: Int), fdAt (2 :: Int)]
               (finSt, ds) = iterateStepsWithCtx @(IxDyn "Steps") (gpAdamStep (lit (gpLearningRate cfg))) ctxT stInit
               finTh = forIx @ParamIx (\j -> finSt ! IxPair (IxConst 0) j)
-              (lFin, gFin) = valueAndGrad (gpNegMLL x y) finTh
-              pFlat = gpPredictKernel x y xTest finTh
+              finThRec = adUnpackVec gpTemplate finTh
+              (lFin, gFinRec) = valueAndGrad (gpNegMLL x y) finThRec
+              gFin = adPackVec @3 gFinRec
+              pFlat = gpPredictKernel x y xTest finThRec
            in forIx @IxUnit (const l0)
                 :&: g0
                 :&: fdG

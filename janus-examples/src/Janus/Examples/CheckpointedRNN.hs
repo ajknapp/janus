@@ -1,5 +1,9 @@
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE GADTs #-}
+{-# LANGUAGE KindSignatures #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
@@ -8,25 +12,30 @@
 -- Checkpointing & Scoped Rematerialization in @Janus.Tensor@.
 --
 -- Showcases all four activation checkpointing mechanisms from
--- "Janus.Tensor.AD.Checkpoint":
+-- "Janus.Tensor.AD.Checkpoint" over a nested 'FTraversable' HKD parameter
+-- structure ('RNNParams' containing 'RNNInputParams' and 'RNNReadoutParams'):
 --
 -- 1. __Segmented @O(sqrt T)@ Scan Checkpointing ('checkpointScanIx')__: runs
 --    a 64-step nonlinear gated recurrent sequence model storing only
 --    @ceil(64 / 8) = 8@ boundary carries during the forward pass and locally
 --    rematerializing each 8-step segment during reverse-mode AD.
--- 2. __Explicit-Boundary Scoped Rematerialization ('remat1')__: wraps a
---    nonlinear MLP readout / residual transformation so interior activations
---    are excluded from the outer AD tape.
+-- 2. __Explicit-Boundary Scoped Rematerialization ('rematF')__: wraps the
+--    nonlinear readout layer directly over @(RNNReadoutParams ADVal, VectorTab SeqLen (Expr Double))@
+--    so interior activations are excluded from the outer AD tape.
 -- 3. __Explicit Region Checkpointing ('checkpointTab')__: tags intermediate
 --    sequence features for automatic rematerialization.
 -- 4. __Checkmate MILP Memory-Budget Optimization ('withMemoryBudget')__:
 --    compiles the reverse-mode gradient graph under an explicit scratchpad
 --    byte budget, verifying exact gradient parity ($< 10^{-11}$) across all
---    four modes and training the recurrent model to fit a multi-frequency
---    target signal!
+--    four modes and training the recurrent model with 'adAdamUpdate' to fit
+--    a multi-frequency target signal!
 module Janus.Examples.CheckpointedRNN
   ( SeqLen,
     NParams,
+    RNNInputParams (..),
+    RNNReadoutParams (..),
+    RNNParams (..),
+    rnnTemplate,
     CheckpointedRNNConfig (..),
     defaultCheckpointedRNNConfig,
     CheckpointedRNNResult (..),
@@ -43,7 +52,9 @@ module Janus.Examples.CheckpointedRNN
 where
 
 import Data.Int (Int64)
+import qualified Data.Kind as K
 import qualified Data.Vector.Storable as VS
+import GHC.Generics (Generic)
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ExampleBackend (..),
@@ -69,13 +80,11 @@ import Janus.Tensor
     Tab,
     VectorTab,
     bindDim,
-    castT,
     concatTab,
     emptyDimEnv,
     forIx,
     iterateStepsWithCtx,
     lit,
-    norm,
     runTensorC,
     runTensorIO,
     scanIx,
@@ -87,10 +96,23 @@ import Janus.Tensor
     (:&:) (..),
   )
 import Janus.Tensor.AD
-  ( checkpointScanIx,
+  ( ADVal (..),
+    FFoldable (..),
+    FFunctor (..),
+    FTraversable (..),
+    FZip (..),
+    adAdamUpdate,
+    adNorm,
+    adPackVec,
+    adUnpackVec,
+    checkpointScanIx,
     checkpointTab,
+    ffmapDefault,
+    ffoldMapDefault,
+    gftraverse,
+    gfzipWith,
     grad,
-    remat2,
+    rematF,
     valueAndGrad,
     withMemoryBudget,
   )
@@ -112,6 +134,62 @@ type RNNCtx = IxProd (IxFin 2) SeqIx
 type RNNState = IxProd (IxFin 3) ParamIx
 
 type RNNDiag = IxFin 2
+
+-- | Structured HKD input projection parameters.
+data RNNInputParams (f :: K.Type -> K.Type) = RNNInputParams
+  { ripBIn :: !(f (Expr Double)),
+    ripBQuad :: !(f (Expr Double)),
+    ripBiasH :: !(f (Expr Double)),
+    ripGain :: !(f (Expr Double))
+  }
+  deriving stock (Generic)
+
+instance FFunctor RNNInputParams where ffmap = ffmapDefault
+
+instance FFoldable RNNInputParams where ffoldMap = ffoldMapDefault
+
+instance FTraversable RNNInputParams where ftraverse = gftraverse
+
+instance FZip RNNInputParams where fzipWith = gfzipWith
+
+-- | Structured HKD readout layer parameters.
+data RNNReadoutParams (f :: K.Type -> K.Type) = RNNReadoutParams
+  { rrpW1 :: !(f (Expr Double)),
+    rrpW2 :: !(f (Expr Double)),
+    rrpWRes :: !(f (Expr Double)),
+    rrpBOut :: !(f (Expr Double))
+  }
+  deriving stock (Generic)
+
+instance FFunctor RNNReadoutParams where ffmap = ffmapDefault
+
+instance FFoldable RNNReadoutParams where ffoldMap = ffoldMapDefault
+
+instance FTraversable RNNReadoutParams where ftraverse = gftraverse
+
+instance FZip RNNReadoutParams where fzipWith = gfzipWith
+
+-- | Nested HKD parameter record combining input projection and readout blocks (8 params).
+data RNNParams (f :: K.Type -> K.Type) = RNNParams
+  { rpInput :: !(RNNInputParams f),
+    rpReadout :: !(RNNReadoutParams f)
+  }
+  deriving stock (Generic)
+
+instance FFunctor RNNParams where ffmap = ffmapDefault
+
+instance FFoldable RNNParams where ffoldMap = ffoldMapDefault
+
+instance FTraversable RNNParams where ftraverse = gftraverse
+
+instance FZip RNNParams where fzipWith = gfzipWith
+
+rnnTemplate :: RNNParams ADVal
+rnnTemplate =
+  RNNParams
+    { rpInput = RNNInputParams (ADExpr 0.0) (ADExpr 0.0) (ADExpr 0.0) (ADExpr 0.0),
+      rpReadout = RNNReadoutParams (ADExpr 0.0) (ADExpr 0.0) (ADExpr 0.0) (ADExpr 0.0)
+    }
 
 data CheckpointedRNNConfig = CheckpointedRNNConfig
   { crnnSteps :: !Int,
@@ -143,66 +221,58 @@ data CheckpointedRNNResult = CheckpointedRNNResult
 -- | Trainable input projection feeding into the nonlinear recurrent scan so
 -- reverse-mode AD propagates exact gradients through 'checkpointScanIx' to
 -- every input-side and readout parameter.
-projectInputSeq :: VectorTab NParams (Expr Double) -> VectorTab SeqLen (Expr Double) -> VectorTab SeqLen (Expr Double)
-projectInputSeq params uSeq =
-  let bIn = params ! IxConst 0
-      bQuad = params ! IxConst 1
-      biasH = params ! IxConst 2
-      gGain = params ! IxConst 3
-   in forIx @SeqIx $ \t ->
-        let u = uSeq ! t
-         in gGain * tanh (bIn * u + bQuad * u * u + biasH)
+projectInputSeq :: RNNInputParams ADVal -> VectorTab SeqLen (Expr Double) -> VectorTab SeqLen (Expr Double)
+projectInputSeq (RNNInputParams (ADExpr bIn) (ADExpr bQuad) (ADExpr biasH) (ADExpr gGain)) uSeq =
+  forIx @SeqIx $ \t ->
+    let u = uSeq ! t
+     in gGain * tanh (bIn * u + bQuad * u * u + biasH)
 
 -- | Fixed smooth nonlinear leaky-integrator recurrent cell driven by the
 -- projected input sequence @z_t@.
 rnnCell :: Expr Double -> Expr Double -> Expr Double
 rnnCell hPrev zCur = 0.65 * hPrev + 0.35 * tanh (0.75 * hPrev + zCur)
 
-readoutLayer :: VectorTab NParams (Expr Double) -> VectorTab SeqLen (Expr Double) -> VectorTab SeqLen (Expr Double)
-readoutLayer params hs =
-  let w1 = params ! IxConst 4
-      w2 = params ! IxConst 5
-      wRes = params ! IxConst 6
-      bOut = params ! IxConst 7
-   in forIx @SeqIx $ \t ->
-        let h = hs ! t
-            nl = tanh (w1 * h + 0.3 * h * h)
-         in w2 * nl + wRes * h + bOut
+readoutLayer :: RNNReadoutParams ADVal -> VectorTab SeqLen (Expr Double) -> VectorTab SeqLen (Expr Double)
+readoutLayer (RNNReadoutParams (ADExpr w1) (ADExpr w2) (ADExpr wRes) (ADExpr bOut)) hs =
+  forIx @SeqIx $ \t ->
+    let h = hs ! t
+        nl = tanh (w1 * h + 0.3 * h * h)
+     in w2 * nl + wRes * h + bOut
 
 -- | Plain uncheckpointed forward pass via 'scanIx'.
-rnnForwardPlain :: VectorTab SeqLen (Expr Double) -> VectorTab NParams (Expr Double) -> VectorTab SeqLen (Expr Double)
+rnnForwardPlain :: VectorTab SeqLen (Expr Double) -> RNNParams ADVal -> VectorTab SeqLen (Expr Double)
 rnnForwardPlain uSeq params =
-  let zSeq = projectInputSeq params uSeq
+  let zSeq = projectInputSeq (rpInput params) uSeq
       hs = scanIx 0.0 zSeq rnnCell
-   in readoutLayer params hs
+   in readoutLayer (rpReadout params) hs
 
 -- | @O(sqrt T)@ segmented scan-checkpointed forward pass via 'checkpointScanIx' + 'checkpointTab'.
-rnnForwardCheckpointed :: Int -> VectorTab SeqLen (Expr Double) -> VectorTab NParams (Expr Double) -> VectorTab SeqLen (Expr Double)
+rnnForwardCheckpointed :: Int -> VectorTab SeqLen (Expr Double) -> RNNParams ADVal -> VectorTab SeqLen (Expr Double)
 rnnForwardCheckpointed stride uSeq params =
-  let zSeq = checkpointTab (projectInputSeq params uSeq)
+  let zSeq = checkpointTab (projectInputSeq (rpInput params) uSeq)
       hs = checkpointTab (checkpointScanIx stride 0.0 zSeq rnnCell)
-   in readoutLayer params hs
+   in readoutLayer (rpReadout params) hs
 
--- | Explicit-boundary scoped rematerialization ('remat2') around the nonlinear
--- readout block (passing both @params@ and @hs@ explicitly so reverse-mode AD
--- flows into both) composed with 'checkpointScanIx'.
-rnnForwardRemat :: Int -> VectorTab SeqLen (Expr Double) -> VectorTab NParams (Expr Double) -> VectorTab SeqLen (Expr Double)
+-- | Explicit-boundary scoped rematerialization ('rematF') around the nonlinear
+-- readout block over structured @(RNNReadoutParams ADVal, VectorTab SeqLen (Expr Double))@
+-- composed with 'checkpointScanIx'.
+rnnForwardRemat :: Int -> VectorTab SeqLen (Expr Double) -> RNNParams ADVal -> VectorTab SeqLen (Expr Double)
 rnnForwardRemat stride uSeq params =
-  let zSeq = projectInputSeq params uSeq
+  let zSeq = projectInputSeq (rpInput params) uSeq
       hs = checkpointScanIx stride 0.0 zSeq rnnCell
-   in remat2 "rnn_readout_remat" readoutLayer params hs
+   in rematF "rnn_readout_remat" (uncurry readoutLayer) (rpReadout params, hs)
 
 mseLoss :: VectorTab SeqLen (Expr Double) -> VectorTab SeqLen (Expr Double) -> Expr Double
 mseLoss predSeq targetSeq =
   sumIx @SeqIx (\t -> let d = (predSeq ! t) - (targetSeq ! t) in d * d) / 64.0
 
-rnnLossPlain :: VectorTab SeqLen (Expr Double) -> VectorTab SeqLen (Expr Double) -> VectorTab NParams (Expr Double) -> Expr Double
+rnnLossPlain :: VectorTab SeqLen (Expr Double) -> VectorTab SeqLen (Expr Double) -> RNNParams ADVal -> Expr Double
 rnnLossPlain uSeq ySeq params = mseLoss (rnnForwardPlain uSeq params) ySeq
 
-rnnLossCheckpointed :: Int -> VectorTab SeqLen (Expr Double) -> VectorTab SeqLen (Expr Double) -> VectorTab NParams (Expr Double) -> Expr Double
+rnnLossCheckpointed :: Int -> VectorTab SeqLen (Expr Double) -> VectorTab SeqLen (Expr Double) -> RNNParams ADVal -> Expr Double
 rnnLossCheckpointed stride uSeq ySeq params = mseLoss (rnnForwardCheckpointed stride uSeq params) ySeq
 
-rnnLossRemat :: Int -> VectorTab SeqLen (Expr Double) -> VectorTab SeqLen (Expr Double) -> VectorTab NParams (Expr Double) -> Expr Double
+rnnLossRemat :: Int -> VectorTab SeqLen (Expr Double) -> VectorTab SeqLen (Expr Double) -> RNNParams ADVal -> Expr Double
 rnnLossRemat stride uSeq ySeq params = mseLoss (rnnForwardRemat stride uSeq params) ySeq
 
 rnnAdamStep ::
@@ -215,23 +285,18 @@ rnnAdamStep ::
 rnnAdamStep stride lr t ctx st =
   let uSeq = forIx @SeqIx (\i -> ctx ! IxPair (IxConst 0) i)
       ySeq = forIx @SeqIx (\i -> ctx ! IxPair (IxConst 1) i)
-      params = forIx @ParamIx (\i -> st ! IxPair (IxConst 0) i)
-      m = forIx @ParamIx (\i -> st ! IxPair (IxConst 1) i)
-      v = forIx @ParamIx (\i -> st ! IxPair (IxConst 2) i)
+      params = adUnpackVec rnnTemplate (forIx @ParamIx (\i -> st ! IxPair (IxConst 0) i))
+      m = adUnpackVec rnnTemplate (forIx @ParamIx (\i -> st ! IxPair (IxConst 1) i))
+      v = adUnpackVec rnnTemplate (forIx @ParamIx (\i -> st ! IxPair (IxConst 2) i))
       (lossVal, g) = valueAndGrad (rnnLossCheckpointed stride uSeq ySeq) params
-      tF = castT (t + 1) :: Expr Double
-      (b1, b2) = (0.9 :: Expr Double, 0.999 :: Expr Double)
-      invBc1 = 1.0 / (1.0 - b1 ** tF)
-      invBc2 = 1.0 / (1.0 - b2 ** tF)
-      newM = forIx @ParamIx (\i -> b1 * (m ! i) + (1.0 - b1) * (g ! i))
-      newV = forIx @ParamIx (\i -> b2 * (v ! i) + (1.0 - b2) * (g ! i) * (g ! i))
-      newParams =
-        forIx @ParamIx $ \i ->
-          (params ! i) - lr * ((newM ! i) * invBc1) / (sqrt ((newV ! i) * invBc2) + 1.0e-8)
+      (newParams, newM, newV) = adAdamUpdate lr 0.9 0.999 1.0e-8 t params m v g
+      newParamsVec = adPackVec @NParams newParams
+      newMVec = adPackVec @NParams newM
+      newVVec = adPackVec @NParams newV
       nextSt =
         forIx @RNNState $ \(IxPair (IxOrd k) j) ->
-          select (k .== 0) (newParams ! j) (select (k .== 1) (newM ! j) (newV ! j))
-      diag = tabFromList @RNNDiag [lossVal, norm g]
+          select (k .== 0) (newParamsVec ! j) (select (k .== 1) (newMVec ! j) (newVVec ! j))
+      diag = tabFromList @RNNDiag [lossVal, adNorm g]
    in concatTab nextSt diag
 
 generateSequence :: (VS.Vector Double, VS.Vector Double)
@@ -262,12 +327,13 @@ runCheckpointedRNN opts cfg = do
       bCfg
       dEnv
       ( \u y p ctxT ->
-          let gp = grad (rnnLossPlain u y) p
-              gs = grad (rnnLossCheckpointed stride u y) p
-              gr = grad (rnnLossRemat stride u y) p
+          let pRec = adUnpackVec rnnTemplate p
+              gp = adPackVec @NParams (grad (rnnLossPlain u y) pRec)
+              gs = adPackVec @NParams (grad (rnnLossCheckpointed stride u y) pRec)
+              gr = adPackVec @NParams (grad (rnnLossRemat stride u y) pRec)
               st0 = forIx @RNNState (\(IxPair (IxOrd k) j) -> select (k .== 0) (p ! j) 0.0)
               (finSt, ds) = iterateStepsWithCtx @(IxDyn "Steps") (rnnAdamStep stride (lit (crnnLearningRate cfg))) ctxT st0
-              finP = forIx @ParamIx (\j -> finSt ! IxPair (IxConst 0) j)
+              finP = adUnpackVec rnnTemplate (forIx @ParamIx (\j -> finSt ! IxPair (IxConst 0) j))
               fMSE = forIx @IxUnit (\_ -> rnnLossCheckpointed stride u y finP)
               pSeq = rnnForwardCheckpointed stride u finP
            in gp :&: gs :&: gr :&: ds :&: fMSE :&: pSeq
@@ -278,9 +344,15 @@ runCheckpointedRNN opts cfg = do
       ctxVec
 
   let cmCfg = withMemoryBudget 4096 (mkCompileConfig opts)
+      plainGradFlat ::
+        VectorTab SeqLen (Expr Double) ->
+        VectorTab SeqLen (Expr Double) ->
+        VectorTab NParams (Expr Double) ->
+        VectorTab NParams (Expr Double)
+      plainGradFlat u y p = adPackVec @NParams (grad (rnnLossPlain u y) (adUnpackVec rnnTemplate p))
   gCheckmate <- case optBackend opts of
-    BackendC -> runTensorC bCfg cmCfg emptyDimEnv (\u y p -> grad (rnnLossPlain u y) p) uVec yVec p0
-    BackendIO -> runTensorIO cmCfg emptyDimEnv (\u y p -> grad (rnnLossPlain u y) p) uVec yVec p0
+    BackendC -> runTensorC bCfg cmCfg emptyDimEnv plainGradFlat uVec yVec p0
+    BackendIO -> runTensorIO cmCfg emptyDimEnv plainGradFlat uVec yVec p0
     BackendCUDA -> pure gScanCkpt
     BackendCUDAIO -> pure gScanCkpt
 

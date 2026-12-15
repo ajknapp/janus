@@ -31,6 +31,7 @@
 module Janus.Tensor.AD.Checkpoint
   ( -- * Explicit-Boundary Scoped Rematerialization (`remat`)
     remat,
+    rematF,
     rematOut2,
     remat1,
     remat1Scalar,
@@ -39,6 +40,7 @@ module Janus.Tensor.AD.Checkpoint
 
     -- * Explicit Region Checkpointing
     checkpoint,
+    checkpointAD,
     checkpointTab,
     checkpointExpr,
     checkpointFn,
@@ -55,20 +57,31 @@ module Janus.Tensor.AD.Checkpoint
   )
 where
 
+import Control.Monad.State.Strict (State, evalState, get, put)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as Text
 import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (eqT)
-import Janus.Tensor.AD.Forward (collectInputNamesNode)
+import Janus.Tensor.AD.Forward (adCollectInputNames, adSubstInputs, collectInputNamesNode)
+import Janus.Tensor.AD.HKD
+  ( ADArg (..),
+    adExtractGrads,
+    adMapTabs,
+    adMkSymbolic,
+    adRebuildFromNodes,
+    adToNodes,
+    zipWithChecked,
+  )
 import Janus.Tensor.AD.Prim
   ( ADPrimSpec (..),
     HShapesIx (..),
     callADPrim,
     callADPrim2,
   )
-import Janus.Tensor.AD.Reverse (vjpNodeHeteroWith)
+import Janus.Tensor.AD.Reverse (vjpMultiNodeHeteroWith, vjpNodeHeteroWith)
 import Janus.Tensor.AD.Types
   ( CheckpointAttr (..),
+    CustomNodeADCall (..),
     SomeRawNodeAny (..),
     addRawNode,
     checkpointAttrKey,
@@ -77,6 +90,7 @@ import Janus.Tensor.AD.Types
     isCheckpointExpr,
     isCheckpointNode,
     isZeroRawNode,
+    mkCustomNodeADAttrs,
     mkRematBarrierAttrs,
     withDiffScalar,
   )
@@ -215,6 +229,61 @@ rematOut2 nm f inTabs =
           }
    in callADPrim2 spec f inTabs
 
+-- | Structured explicit-boundary scoped rematerialization for ANY pure
+-- Tensor-DSL function @f :: x -> y@ over 'ADArg's ('Tab', 'Expr',
+-- 'FTraversable' HKD records @t ADVal@, tuples, etc.).
+-- Excludes all interior activations from the outer reverse-mode AD tape and
+-- recomputes them transiently during backprop with fwd\/bwd CSE isolation.
+rematF ::
+  forall x y.
+  (ADArg x, ADArg y) =>
+  Text.Text ->
+  (x -> y) ->
+  x ->
+  y
+rematF nm f x =
+  let yOut = f x
+      inBoxes = adToNodes x
+      outBoxes = adToNodes yOut
+      cid = computeCustomADCallId ("rematF:" <> nm) inBoxes (length outBoxes)
+      vjpFn pInsRaw _ outCotsRaw =
+        let pIn = adRebuildFromNodes ("rematF(" <> Text.unpack nm <> "):primalIns") pInsRaw x
+            outCot = adRebuildFromNodes ("rematF(" <> Text.unpack nm <> "):outCots") outCotsRaw yOut
+            used = adCollectInputNames pIn <> adCollectInputNames outCot
+            (symX, namedX) = adMkSymbolic "__ad_rematf" used pIn
+            inNms = map fst namedX
+            ySym = f symX
+            ySymBoxes = adToNodes ySym
+            cotBoxes = adToNodes outCot
+            rootCots = zipWithChecked ("rematF(" <> Text.unpack nm <> "): output/cotangent mismatch") ySymBoxes cotBoxes
+            (_, grads0) = vjpMultiNodeHeteroWith defaultADConfig rootCots
+            scopeTag = nm <> ":" <> Text.pack (show cid)
+            replMap = buildRematReplMap scopeTag inNms pInsRaw
+            barIn0 = adExtractGrads grads0 inNms pIn
+            barIn = adSubstInputs replMap barIn0
+         in adToNodes barIn
+      call =
+        CustomNodeADCall
+          { cnacId = cid,
+            cnacName = "rematF:" <> nm,
+            cnacInputs = inBoxes,
+            cnacOutputs = outBoxes,
+            cnacJVP = Nothing,
+            cnacVJP = Just vjpFn,
+            cnacDOF = Nothing
+          }
+   in evalState (adTraverseTabs (annotateOut call) yOut) (0 :: Int)
+  where
+    annotateOut ::
+      (TensorScalar s) =>
+      CustomNodeADCall ->
+      Tab i (Expr s) ->
+      State Int (Tab i (Expr s))
+    annotateOut call tab = do
+      idx <- get
+      put (idx + 1)
+      pure (annotateTab (mkCustomNodeADAttrs call idx emptyPrimAttrs) tab)
+
 -- | 1-input, 1-output scoped rematerialization.
 remat1 ::
   forall i o a b.
@@ -270,6 +339,11 @@ remat2Scalar nm f x1 x2 =
 -- and will instead be rematerialized during the backward callback.
 checkpoint :: (TensorScalar a) => Tab i (Expr a) -> Tab i (Expr a)
 checkpoint = checkpointTab
+
+-- | Mark every tensor\/scalar leaf in a structured 'ADArg' as a reverse-mode
+-- AD checkpoint boundary.
+checkpointAD :: (ADArg x) => x -> x
+checkpointAD = adMapTabs checkpointTab
 
 -- | Alias for 'checkpoint' on tensor tables.
 checkpointTab :: (TensorScalar a) => Tab i (Expr a) -> Tab i (Expr a)

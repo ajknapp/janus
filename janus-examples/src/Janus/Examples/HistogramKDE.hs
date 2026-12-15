@@ -71,7 +71,6 @@ import Janus.Tensor
     MaxT (..),
     Sum (..),
     Tab,
-    VectorTab,
     accumWrite,
     bindDim,
     castT,
@@ -237,11 +236,10 @@ peakSpeedScatter parts =
    in fmap getMaxT (scatter cellIxs speeds)
 
 -- | Exact leave-one-out 2D Gaussian KDE negative log-likelihood on @NKDE = 64@
--- points as a differentiable function of @[log h]@.
-kdeLOONegLogLik :: MatrixTab NKDE 2 (Expr Double) -> VectorTab 1 (Expr Double) -> Expr Double
-kdeLOONegLogLik pts logHVec =
-  let logH = logHVec ! IxConst 0
-      h = exp logH
+-- points as a differentiable function of scalar @log h :: Expr Double@.
+kdeLOONegLogLik :: MatrixTab NKDE 2 (Expr Double) -> Expr Double -> Expr Double
+kdeLOONegLogLik pts logH =
+  let h = exp logH
       inv2h2 = 1.0 / (2.0 * h * h)
       logNorm = lit (log (63.0 * 2.0 * pi)) + 2.0 * logH
       logK =
@@ -262,11 +260,10 @@ kdeDistSqMatrix pts =
      in dx * dx + dy * dy
 
 -- | Leave-one-out 2D Gaussian KDE negative log-likelihood reusing precomputed
--- @[64, 64]@ squared distances.
-kdeLOONegLogLikDist :: MatrixTab NKDE NKDE (Expr Double) -> VectorTab 1 (Expr Double) -> Expr Double
-kdeLOONegLogLikDist distSq logHVec =
-  let logH = logHVec ! IxConst 0
-      h = exp logH
+-- @[64, 64]@ squared distances as a scalar function of @log h :: Expr Double@.
+kdeLOONegLogLikDist :: MatrixTab NKDE NKDE (Expr Double) -> Expr Double -> Expr Double
+kdeLOONegLogLikDist distSq logH =
+  let h = exp logH
       inv2h2 = 1.0 / (2.0 * h * h)
       logNorm = lit (log (63.0 * 2.0 * pi)) + 2.0 * logH
       logK =
@@ -283,9 +280,9 @@ kdeGDStep ::
   Tab KDEState (Expr Double) ->
   Tab (IxSum KDEState KDEDiag) (Expr Double)
 kdeGDStep lr _ distSq st =
-  let (nll, gVec) = valueAndGrad (kdeLOONegLogLikDist distSq) st
-      lh = st ! IxConst 0
-      step = clampE (-0.3) 0.3 (negate (lr * (gVec ! IxConst 0)))
+  let lh = st ! IxConst 0
+      (nll, gLH) = valueAndGrad (kdeLOONegLogLikDist distSq) lh
+      step = clampE (-0.3) 0.3 (negate (lr * gLH))
       nextLH = clampE (-4.5) 0.0 (lh + step)
    in concatTab (tabFromList @KDEState [nextLH]) (tabFromList @KDEDiag [exp lh, nll])
 
@@ -311,13 +308,13 @@ runHistogramKDE opts cfg = do
               pGrid = peakSpeedScatter parts
               kdePts = forIx @(IxProd KDEIx (IxFin 2)) (\(IxPair (IxOrd p) (IxOrd c)) -> parts ! IxPair (IxOrd p) (IxOrd c))
               dSq = kdeDistSqMatrix kdePts
-              (n0, gV) = valueAndGrad (kdeLOONegLogLikDist dSq) lh0T
               lh = lh0T ! IxConst 0
-              fp = kdeLOONegLogLikDist dSq (tabFromList @(IxFin 1) [lh + lit eps])
-              fm = kdeLOONegLogLikDist dSq (tabFromList @(IxFin 1) [lh - lit eps])
-              pOut = tabFromList @(IxFin 4) [n0, gV ! IxConst 0, fp, fm]
+              (n0, gLH) = valueAndGrad (kdeLOONegLogLikDist dSq) lh
+              fp = kdeLOONegLogLikDist dSq (lh + lit eps)
+              fm = kdeLOONegLogLikDist dSq (lh - lit eps)
+              pOut = tabFromList @(IxFin 4) [n0, gLH, fp, fm]
               (finSt, ds) = iterateStepsWithCtx @(IxDyn "Steps") (kdeGDStep (lit (kdeLearningRate cfg))) dSq lh0T
-              fNLL = forIx @IxUnit (\_ -> kdeLOONegLogLikDist dSq finSt)
+              fNLL = forIx @IxUnit (\_ -> kdeLOONegLogLikDist dSq (finSt ! IxConst 0))
            in rAcc :&: rScat :&: pGrid :&: pOut :&: finSt :&: ds :&: fNLL
       )
       seed

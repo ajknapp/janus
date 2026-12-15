@@ -1,6 +1,10 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE GADTs #-}
+{-# LANGUAGE KindSignatures #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
@@ -9,32 +13,37 @@
 -- Matrices in @Janus.Tensor@.
 --
 -- Showcases 'StandardSR' (both @Double@ and @Float@), 'LogSR', and
--- 'TropicalMaxSR' across multi-operand tensor networks:
+-- 'TropicalMaxSR' across multi-operand tensor networks with joint
+-- 'FTraversable' HKD factor differentiation ('ChainFactors', 'TuckerFactors'):
 --
 -- 1. __Optimal 4-Way Rectangular Chain (@StandardSR@ on @Double@ & @Float@)__:
 --    contracts @(32x4) * (4x64) * (64x4) * (4x32)@ via @contract4@, prints the
 --    optimal DP contraction tree ('planContraction') vs. naive left-to-right
 --    FLOP count, verifies parity against explicit pairwise @matmul@, and
---    checks reverse-mode AD through @NContract \@StandardSR@ against finite
---    differences.
+--    computes joint reverse-mode AD gradients over all 4 factors via
+--    'ChainFactors' checked against finite differences.
 -- 2. __4-Operand 3D Tucker Reconstruction (@contract@)__:
 --    contracts a core tensor @G[4,5,6]@ with three factor matrices @U[8,4]@,
---    @V[7,5]@, @W[6,6]@ in a single Einstein hypergraph and verifies AD
---    gradients w.r.t. the core tensor.
+--    @V[7,5]@, @W[6,6]@ in a single Einstein hypergraph and computes joint AD
+--    gradients w.r.t. 'TuckerFactors' in one reverse pass.
 -- 3. __1D Potts Spin-Chain Transfer Matrix (@StandardSR@, @LogSR@,
 --    @TropicalMaxSR@)__: contracts the /same/ 5-operand open spin-chain tensor
 --    network across inverse temperatures @beta@ to compute exact partition
 --    function @Z(beta)@, free energy @F(beta) = -(1/beta) log Z(beta)@, and
 --    exact ground-state energy @E_0@.
 module Janus.Examples.TensorNetwork
-  ( TensorNetworkConfig (..),
+  ( ChainFactors (..),
+    TuckerFactors (..),
+    TensorNetworkConfig (..),
     defaultTensorNetworkConfig,
     IsingPoint (..),
     TensorNetworkResult (..),
     chainContract4,
     chainContract4Manual,
+    chainLossGradFactors,
     chainLossGradA,
     tuckerReconstruct,
+    tuckerLossGradFactors,
     tuckerLossGradCore,
     contractSpinChain,
     runTensorNetwork,
@@ -45,9 +54,11 @@ where
 
 import Control.Monad (when)
 import Data.Int (Int64)
+import qualified Data.Kind as K
 import Data.Maybe (fromMaybe)
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
+import GHC.Generics (Generic)
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
@@ -102,7 +113,19 @@ import Janus.Tensor
     (.==),
     (:&:) (..),
   )
-import Janus.Tensor.AD (grad)
+import Janus.Tensor.AD
+  ( ADVal (..),
+    FFoldable (..),
+    FFunctor (..),
+    FTraversable (..),
+    FZip (..),
+    ffmapDefault,
+    ffoldMapDefault,
+    gftraverse,
+    gfzipWith,
+    grad,
+    unAD,
+  )
 import System.FilePath ((</>))
 import System.Random.SplitMix (mkSMGen, nextDouble)
 import Text.Printf (printf)
@@ -167,8 +190,52 @@ chainContract4Manual ::
   MatrixTab 32 32 (Expr Double)
 chainContract4Manual a b c d = ((a `matmul` b) `matmul` c) `matmul` d
 
--- | Reverse-mode AD gradient of @0.5 * ||A*B*C*D||_F^2@ w.r.t. @A@ through
--- @NContract \@StandardSR@.
+-- | Structured HKD container holding all 4 rectangular matrix-chain factors
+-- for joint single-pass reverse-mode AD.
+data ChainFactors (f :: K.Type -> K.Type) = ChainFactors
+  { cfA :: !(f (MatrixTab 32 4 (Expr Double))),
+    cfB :: !(f (MatrixTab 4 64 (Expr Double))),
+    cfC :: !(f (MatrixTab 64 4 (Expr Double))),
+    cfD :: !(f (MatrixTab 4 32 (Expr Double)))
+  }
+  deriving stock (Generic)
+
+instance FFunctor ChainFactors where ffmap = ffmapDefault
+
+instance FFoldable ChainFactors where ffoldMap = ffoldMapDefault
+
+instance FTraversable ChainFactors where ftraverse = gftraverse
+
+instance FZip ChainFactors where fzipWith = gfzipWith
+
+-- | Structured HKD container holding the 3D Tucker core and all 3 factor
+-- matrices for joint single-pass reverse-mode AD.
+data TuckerFactors (f :: K.Type -> K.Type) = TuckerFactors
+  { tfCore :: !(f (Tensor3Tab 4 5 6 (Expr Double))),
+    tfU :: !(f (MatrixTab 8 4 (Expr Double))),
+    tfV :: !(f (MatrixTab 7 5 (Expr Double))),
+    tfW :: !(f (MatrixTab 6 6 (Expr Double)))
+  }
+  deriving stock (Generic)
+
+instance FFunctor TuckerFactors where ffmap = ffmapDefault
+
+instance FFoldable TuckerFactors where ffoldMap = ffoldMapDefault
+
+instance FTraversable TuckerFactors where ftraverse = gftraverse
+
+instance FZip TuckerFactors where fzipWith = gfzipWith
+
+-- | Joint reverse-mode AD gradients of @0.5 * ||A*B*C*D||_F^2@ w.r.t. all 4
+-- 'ChainFactors' in ONE reverse pass through @NContract \@StandardSR@.
+chainLossGradFactors :: ChainFactors ADVal -> ChainFactors ADVal
+chainLossGradFactors =
+  grad $ \(ChainFactors (ADTab a) (ADTab b) (ADTab c) (ADTab d)) ->
+    let out = chainContract4 a b c d
+     in 0.5 * contractScalar (sumOver $ \i j -> ind out i j .* ind out i j)
+
+-- | Reverse-mode AD gradient of @0.5 * ||A*B*C*D||_F^2@ w.r.t. @A@ extracted
+-- from joint 'ChainFactors' differentiation.
 chainLossGradA ::
   MatrixTab 32 4 (Expr Double) ->
   MatrixTab 4 64 (Expr Double) ->
@@ -176,12 +243,7 @@ chainLossGradA ::
   MatrixTab 4 32 (Expr Double) ->
   MatrixTab 32 4 (Expr Double)
 chainLossGradA a b c d =
-  grad
-    ( \a' ->
-        let out = chainContract4 a' b c d
-         in 0.5 * contractScalar (sumOver $ \i j -> ind out i j .* ind out i j)
-    )
-    a
+  unAD (cfA (chainLossGradFactors (ChainFactors (ADTab a) (ADTab b) (ADTab c) (ADTab d))))
 
 -- | 4-operand 3D Tucker tensor reconstruction:
 -- @T[a,b,c] = sum_{i,j,k} G[i,j,k] * U[a,i] * V[b,j] * W[c,k]@.
@@ -196,7 +258,16 @@ tuckerReconstruct core u v w =
     sumOver $ \i j k ->
       ind core i j k .* ind u a i .* ind v b j .* ind w c k
 
--- | Reverse-mode AD gradient of @0.5 * ||T||_F^2@ w.r.t. the Tucker core @G@.
+-- | Joint reverse-mode AD gradients of @0.5 * ||T||_F^2@ w.r.t. the Tucker
+-- core @G@ and all 3 factor matrices @(U, V, W)@ in ONE reverse pass.
+tuckerLossGradFactors :: TuckerFactors ADVal -> TuckerFactors ADVal
+tuckerLossGradFactors =
+  grad $ \(TuckerFactors (ADTab g) (ADTab u) (ADTab v) (ADTab w)) ->
+    let t = tuckerReconstruct g u v w
+     in 0.5 * contractScalar (sumOver $ \a b c -> ind t a b c .* ind t a b c)
+
+-- | Reverse-mode AD gradient of @0.5 * ||T||_F^2@ w.r.t. the Tucker core @G@
+-- extracted from joint 'TuckerFactors' differentiation.
 tuckerLossGradCore ::
   Tensor3Tab 4 5 6 (Expr Double) ->
   MatrixTab 8 4 (Expr Double) ->
@@ -204,12 +275,7 @@ tuckerLossGradCore ::
   MatrixTab 6 6 (Expr Double) ->
   Tensor3Tab 4 5 6 (Expr Double)
 tuckerLossGradCore core u v w =
-  grad
-    ( \g ->
-        let t = tuckerReconstruct g u v w
-         in 0.5 * contractScalar (sumOver $ \a b c -> ind t a b c .* ind t a b c)
-    )
-    core
+  unAD (tfCore (tuckerLossGradFactors (TuckerFactors (ADTab core) (ADTab u) (ADTab v) (ADTab w))))
 
 -- | Polymorphic 4-site open 1D Potts/Ising spin-chain transfer-matrix tensor
 -- network (@q = 4@ states per site):
