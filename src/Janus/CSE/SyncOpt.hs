@@ -1027,11 +1027,11 @@ evalSymInt env = go (0 :: Int)
                     fs = go (d + 1) fE
                  in cap $ case cs of
                       SBLt _ a _ b
-                        | ts == a && fs == b -> SIMin a b
-                        | ts == b && fs == a -> SIMax a b
+                        | a /= SIOther && b /= SIOther && ts == a && fs == b -> SIMin a b
+                        | a /= SIOther && b /= SIOther && ts == b && fs == a -> SIMax a b
                       SBLe _ a _ b
-                        | ts == a && fs == b -> SIMin a b
-                        | ts == b && fs == a -> SIMax a b
+                        | a /= SIOther && b /= SIOther && ts == a && fs == b -> SIMin a b
+                        | a /= SIOther && b /= SIOther && ts == b && fs == a -> SIMax a b
                       _
                         | ts == SIConst 1 && fs == SIConst 0 -> SIIndicator cs
                         | ts == SIConst 0 && fs == SIConst 1 -> SIIndicator (SBNot cs)
@@ -2217,15 +2217,48 @@ data GuardKey
   | GKSym !SymBool
   deriving stock (Eq, Ord)
 
+symIntIsExact :: SymInt -> Bool
+symIntIsExact = \case
+  SIConst _ -> True
+  SIVar _ -> True
+  SICUDAField _ -> True
+  SIGlobalTid -> True
+  SIGlobalThreads -> True
+  SIChunkLo a -> symIntIsExact a
+  SIChunkHi a -> symIntIsExact a
+  SIIndicator b -> symBoolIsExact b
+  SIAdd a b -> symIntIsExact a && symIntIsExact b
+  SISub a b -> symIntIsExact a && symIntIsExact b
+  SIMul a b -> symIntIsExact a && symIntIsExact b
+  SIQuot a b -> symIntIsExact a && symIntIsExact b
+  SIRem a b -> symIntIsExact a && symIntIsExact b
+  SIMin a b -> symIntIsExact a && symIntIsExact b
+  SIMax a b -> symIntIsExact a && symIntIsExact b
+  SIOther -> False
+
+symBoolIsExact :: SymBool -> Bool
+symBoolIsExact = \case
+  SBConst _ -> True
+  SBLt mvA a mvB b -> opExact mvA a && opExact mvB b
+  SBLe mvA a mvB b -> opExact mvA a && opExact mvB b
+  SBEq mvA a mvB b -> opExact mvA a && opExact mvB b
+  SBNe mvA a mvB b -> opExact mvA a && opExact mvB b
+  SBAnd a b -> symBoolIsExact a && symBoolIsExact b
+  SBOr a b -> symBoolIsExact a && symBoolIsExact b
+  SBNot a -> symBoolIsExact a
+  SBOther -> False
+  where
+    opExact mv si = symIntIsExact si || maybe False (const True) mv
+
 guardKeysOf :: AnaEnv -> CSEExp e Bool -> Set.Set GuardKey
 guardKeysOf env condE
   | emHasTrapOrFix (expMeta condE) = Set.empty
   | otherwise =
       let sVar = maybe Set.empty (Set.singleton . GKVar) (varKeyOfExp condE)
           sSym = case evalSymBool env condE of
-            SBOther -> Set.empty
             SBConst _ -> Set.empty
-            sb -> Set.singleton (GKSym sb)
+            sb | symBoolIsExact sb -> Set.singleton (GKSym sb)
+            _ -> Set.empty
        in Set.union sVar sSym
 
 samePureGuard :: AnaEnv -> CSEExp e Bool -> AnaEnv -> CSEExp e Bool -> Bool
