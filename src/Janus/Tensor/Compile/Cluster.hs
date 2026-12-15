@@ -2487,6 +2487,8 @@ assignClusterWaves aliases cls = assignW cls Map.empty Map.empty []
                 (\d -> all (\(SomeClusterBinding _ _ _ _ _ e) -> exprReadsDigestOnlyAtVar aliases d ixVar e) bs)
                 rDigs
          in Just (nElems, locSet)
+      ClusterContract {ccOutElems = nOut} | nOut > 1 ->
+        Just (nOut, Set.empty)
       _ -> Nothing
     assignW [] _ _ acc = reverse acc
     assignW (cl : rest) defInfo readW acc =

@@ -395,7 +395,7 @@ import Janus.Tensor.Lower.GridSync
     STSyncTarget (..),
     exprReadMTabs,
     exprReadsDigestOnlyAtVar,
-    isCoalesceableSerialST,
+    spanCoalesceableSerialST,
     iterStepScalarDigestsByName,
     ixReadMTabs,
     resolveDigestAlias,
@@ -463,11 +463,16 @@ data CPUGridMode
 
 cpuGridSyncHints :: CPUGridMode -> SyncOptHints
 cpuGridSyncHints = \case
-  CPUGridSerial -> SyncOptHints (Just 1) (Just 1) True 16384
-  CPUGridFlat _ -> SyncOptHints Nothing (Just 1) True 16384
+  CPUGridSerial -> SyncOptHints (Just 1) (Just 1) (Just 1) True 16384
+  CPUGridFlat cap ->
+    let gCap = max 1 cap
+     in SyncOptHints (if gCap <= 1 then Just 1 else Nothing) (Just gCap) (Just 1) True 16384
   CPUGridBlocked gCap bDim ->
-    SyncOptHints (if gCap <= 1 then Just 1 else Nothing) (Just (max 1 bDim)) True 16384
-  CPUGridExplicit g b -> SyncOptHints (Just (max 1 g)) (Just (max 1 b)) True 16384
+    let g = max 1 gCap
+     in SyncOptHints (if g <= 1 then Just 1 else Nothing) (Just g) (Just (max 1 bDim)) True 16384
+  CPUGridExplicit g b ->
+    let g' = max 1 g
+     in SyncOptHints (Just g') (Just g') (Just (max 1 b)) True 16384
 align64 :: Int -> Int
 align64 x
   | x <= 0 = 0
@@ -880,6 +885,9 @@ data CPUGridCtx m e = CPUGridCtx
     -- | Ping-pong bank selector (@0@ or @1@) enabling 1-barrier cooperative
     -- reductions instead of 2-barrier gather+release reductions.
     cgcCoopPhase :: !(Maybe (Ref m e Int64)),
+    -- | Four per-slot ping-pong phase refs for concurrent wave-parallel
+    -- single-bank cooperative reductions across the 8-bank @cgcCoopBuf@.
+    cgcCoopSlotPhases :: ![Ref m e Int64],
     cgcPtrSlot :: !(e (Ptr (Ptr Word8))),
     cgcBLISBuf :: !(e (Ptr Word8)),
     cgcBLISSlotBytes :: !Int,
@@ -922,6 +930,10 @@ mkCPUGridCtx simdDict mode scratchPtr coopOff slotStride ptrSlotOff blisArenaOff
               NoCPUSIMD ->
                 (gridBLISDispatch maxT gTid nThr ptrSlot blisArena blisSlotBytes, Nothing)
         mPhase <- if maxT > 1 then Just <$> newRef (0 :: e Int64) else pure Nothing
+        slotPhases <-
+          if maxT > 1
+            then sequence [newRef (0 :: e Int64), newRef (0 :: e Int64), newRef (0 :: e Int64), newRef (0 :: e Int64)]
+            else pure []
         pure
           CPUGridCtx
             { cgcGlobalTid = gTid,
@@ -933,6 +945,7 @@ mkCPUGridCtx simdDict mode scratchPtr coopOff slotStride ptrSlotOff blisArenaOff
               cgcCoopSlotStride = slotStride,
               cgcCoopHalfBytes = 4 * max 1 maxT * slotStride,
               cgcCoopPhase = mPhase,
+              cgcCoopSlotPhases = slotPhases,
               cgcPtrSlot = ptrSlot,
               cgcBLISBuf = blisArena,
               cgcBLISSlotBytes = blisSlotBytes,
@@ -966,6 +979,7 @@ mkSerialCPUGridCtx simdDict scratchPtr =
               cgcCoopSlotStride = 64,
               cgcCoopHalfBytes = 64,
               cgcCoopPhase = Nothing,
+              cgcCoopSlotPhases = [],
               cgcPtrSlot = ptrSlot,
               cgcBLISBuf = scratchPtr,
               cgcBLISSlotBytes = 0,
@@ -1018,6 +1032,7 @@ rebuildCPUGridCtx simdDict gctx coopBuf ptrSlotRaw blisArena =
               cgcCoopSlotStride = slotStride,
               cgcCoopHalfBytes = max 1 maxT * slotStride,
               cgcCoopPhase = mPhase,
+              cgcCoopSlotPhases = [],
               cgcPtrSlot = ptrSlot,
               cgcBLISBuf = blisArena,
               cgcBLISSlotBytes = blisSlotBytes,
@@ -1045,6 +1060,7 @@ serialCPUGridCtx simdDict gctx =
           cgcBlockDim = 1,
           cgcCoop = Nothing,
           cgcCoopPhase = Nothing,
+          cgcCoopSlotPhases = [],
           cgcBLIS = bDisp,
           cgcBLISSIMD = mSimdDisp
         }
@@ -1131,7 +1147,7 @@ coopGridReduceMonoid gctx dEnv mon emptyM combineM finalizeM parDim reduceSlice
               Just phRef -> do
                 ph <- readRef phRef
                 writeRef phRef (1 - ph)
-                pure (ph * halfBankBytes)
+                pure (ifThenElse (ph `eq` 0) 0 halfBankBytes)
               Nothing -> pure 0
             let slotPtrAt idx = fromVoidPtr (toVoidPtr (ptrAdd (cgcCoopBuf gctx) (phaseBaseOff + idx * strideE))) :: e (Ptr acc)
             whenM_ (gTid `lt` nActive) $ do
@@ -1180,9 +1196,55 @@ evalHoistedReducesGridCPU ::
   [HoistedReduce] ->
   LowerEnv m e ->
   m (LowerEnv m e)
-evalHoistedReducesGridCPU _ _ _ _ [] env = pure env
-evalHoistedReducesGridCPU simdDict gctx cfg mCpuSched (HoistedReduce vid0 (redMon0 :: MonoidSpec redA) rSh0 redVar0 body0 preLets0 guards0 : rest0) env =
+evalHoistedReducesGridCPU simdDict gctx cfg mCpuSched hrs0 env0 =
+  let dEnv0 = leDimEnv env0
+      layoutCap0 dig = layoutVecCapOf (digestLayoutInfo env0 dig)
+      simdOpOf0 :: MonoidSpec t -> Maybe SimdReduceOp
+      simdOpOf0 mon = case msFastKind mon of
+        MonoidFastAdd -> Just SimdRedAdd
+        MonoidFastMax -> Just SimdRedMax
+        MonoidFastMin -> Just SimdRedMin
+        _ -> Nothing
+      isNonSimdHr (HoistedReduce _ mon rSh rVar body _ _) =
+        let redDim = sixEvalSize dEnv0 rSh
+         in case (simdDict, ccEnableSIMD cfg && ccPrecisionPolicy cfg /= PrecisionIEEE, redDim >= 32) of
+              (HasCPUSIMD _, True, True) ->
+                isNothing (simdOpOf0 mon) || isNothing (analyzeReduceVec dEnv0 layoutCap0 rSh rVar body)
+              _ -> True
+      canRotateSlots =
+        cgcMaxThreads gctx > 1
+          && length (cgcCoopSlotPhases gctx) == 4
+          && cgcCoopHalfBytes gctx == 4 * max 1 (cgcMaxThreads gctx) * cgcCoopSlotStride gctx
+          && length hrs0 > 1
+          && all isNonSimdHr hrs0
+   in evalHoistedReducesGridCPURot simdDict gctx cfg mCpuSched canRotateSlots 0 hrs0 env0
+
+evalHoistedReducesGridCPURot ::
+  forall m e.
+  (CmdParWorker m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double) =>
+  CPUSIMDDict m e ->
+  CPUGridCtx m e ->
+  CompileConfig ->
+  Maybe CPUMicroSchedule ->
+  Bool ->
+  Int ->
+  [HoistedReduce] ->
+  LowerEnv m e ->
+  m (LowerEnv m e)
+evalHoistedReducesGridCPURot _ _ _ _ _ _ [] env = pure env
+evalHoistedReducesGridCPURot simdDict gctx cfg mCpuSched canRotateSlots !rotIdx (HoistedReduce vid0 (redMon0 :: MonoidSpec redA) rSh0 redVar0 body0 preLets0 guards0 : rest0) env =
   let dEnv = leDimEnv env
+      slotBankBytes = max 1 (cgcMaxThreads gctx) * cgcCoopSlotStride gctx
+      slotGctx !sIdx =
+        let s = sIdx `mod` 4
+         in gctx
+              { cgcCoopBuf =
+                  if s == 0
+                    then cgcCoopBuf gctx
+                    else withJanusType @Word8 @e (ptrAdd (cgcCoopBuf gctx) (fromIntegral (2 * s * slotBankBytes))),
+                cgcCoopHalfBytes = slotBankBytes,
+                cgcCoopPhase = Just (cgcCoopSlotPhases gctx !! s)
+              }
       redDim = sixEvalSize dEnv rSh0
       layoutCap dig = layoutVecCapOf (digestLayoutInfo env dig)
       allowSimd = ccEnableSIMD cfg && ccPrecisionPolicy cfg /= PrecisionIEEE
@@ -1386,7 +1448,7 @@ evalHoistedReducesGridCPU simdDict gctx cfg mCpuSched (HoistedReduce vid0 (redMo
                             Just phRef -> do
                               ph <- readRef phRef
                               writeRef phRef (1 - ph)
-                              pure (ph * halfBankBytes)
+                              pure (ifThenElse (ph `eq` 0) 0 halfBankBytes)
                             Nothing -> pure 0
                           let slotPtrAt bi idx =
                                 fromVoidPtr (toVoidPtr (ptrAdd (cgcCoopBuf gctx) (phaseBaseOff + fromIntegral bi * bankBytes + idx * strideE))) :: e (Ptr redA)
@@ -1452,17 +1514,18 @@ evalHoistedReducesGridCPU simdDict gctx cfg mCpuSched (HoistedReduce vid0 (redMo
                     )
                     env
                     (zip batchItems finVals)
-                evalHoistedReducesGridCPU simdDict gctx cfg mCpuSched restAfter envBound
+                evalHoistedReducesGridCPURot simdDict gctx cfg mCpuSched canRotateSlots rotIdx restAfter envBound
         Nothing -> withJanusType @redA @e $ do
           envLoc <- evalHoistedLetsCPU preLets0 env
-          let evalOneRed =
+          let gctxUse = if canRotateSlots then slotGctx rotIdx else gctx
+              evalOneRed =
                 if cgcMaxThreads gctx > 1 && redDim >= 1024 && ccUseParallel cfg
                   then case lowerMonoidSpec redMon0 of
                     LoweredMonoid (_ :: Proxy acc) emptyM injectM combineM finalizeM ->
                       withJanusType @acc @e $ do
                         let !fBody = compileExpr1 envLoc redVar0 body0
                             !combFn = compileLoweredCombine dEnv redMon0 combineM
-                        coopGridReduceMonoid gctx dEnv redMon0 (emptyM dEnv) (combineM dEnv) (finalizeM dEnv) redDim $ \lo hi -> do
+                        coopGridReduceMonoid gctxUse dEnv redMon0 (emptyM dEnv) (combineM dEnv) (finalizeM dEnv) redDim $ \lo hi -> do
                           accRef <- emptyM dEnv >>= newRef
                           rangeHintM (LoopHint (Just 4) True 1) lo hi $ \i -> do
                             val <- fBody i
@@ -1481,7 +1544,8 @@ evalHoistedReducesGridCPU simdDict gctx cfg mCpuSched (HoistedReduce vid0 (redMo
                 whenM_ cond (evalOneRed >>= writeRef resRef)
                 readRef resRef
           vBound <- letM finVal
-          evalHoistedReducesGridCPU simdDict gctx cfg mCpuSched rest0 (env {leScalarVars = IM.insert vid0 (SomeExp vBound) (leScalarVars env)})
+          let rotNext = if canRotateSlots && redDim >= 1024 then rotIdx + 1 else rotIdx
+          evalHoistedReducesGridCPURot simdDict gctx cfg mCpuSched canRotateSlots rotNext rest0 (env {leScalarVars = IM.insert vid0 (SomeExp vBound) (leScalarVars env)})
 
 --------------------------------------------------------------------------------
 -- 4. Cooperative Grid TensorST Execution (Lazy Per-MTab STSyncState)
@@ -1746,7 +1810,7 @@ evalSTStmtsGridCPUWithPlan ::
 evalSTStmtsGridCPUWithPlan _ _ _ _ syncSt _ extraOff env _ aliased [] = pure (env, extraOff, syncSt, aliased)
 evalSTStmtsGridCPUWithPlan stPlan simdDict gctx cfg syncSt extraBuf extraOff env inits aliased stms@(s : rest) =
   let !_ = assertValidSTStmts "evalSTStmtsGridCPUWithPlan" stms
-      (serialRun, restAfterSerial) = span isCoalesceableSerialST stms
+      (serialRun, restAfterSerial) = spanCoalesceableSerialST stms
    in if not (null serialRun)
         then do
           let (rSet, wSet) = stmtsReadWriteMTabs inits serialRun
@@ -3971,6 +4035,43 @@ execClusterGridCPU simdDict gctx cfg mClSched mTreeOverride extraBaseOff env = \
           then gridLeadOnlyNoSync gctx (runIter (serialCPUGridCtx simdDict gctx))
           else runIter gctx
 
+-- | Assign rotating disjoint 4-slot (8-bank ping-pong) cooperative reduction
+-- banks to pure single-bank 'ClusterFor' reduction steps in a 'ClusterPlan' so
+-- independent reduction clusters share a wavefront and coalesce @sync_grid@s.
+assignCoopReduceSlotsCPU ::
+  DimEnv ->
+  CompileConfig ->
+  CPUSIMDDict m e ->
+  LowerEnv m e ->
+  ClusterPlan ->
+  IM.IntMap Int
+assignCoopReduceSlotsCPU dEnv cfg simdDict envBase plan =
+  snd $ foldl' step (0 :: Int, IM.empty) (zip [0 :: Int ..] (cpClusters plan))
+  where
+    layoutCap dig = layoutVecCapOf (digestLayoutInfo envBase dig)
+    step (cur, mp) (stepIdx, cl) = case cl of
+      ClusterFor _ _ nElems ixVar bindings ->
+        let mTopRed = case (simdDict, ccEnableSIMD cfg && ccPrecisionPolicy cfg /= PrecisionIEEE) of
+              (HasCPUSIMD _, True) -> matchTopReduce dEnv layoutCap bindings
+              _ -> Nothing
+            isTopRed = case mTopRed of
+              Just (TopReduceMatch _ _ _ _ _ _ _ _ _ postBs (Just _) (Just _)) ->
+                not (nElems == 1 && bindingsHaveBigReduce dEnv 16 postBs)
+              _ -> False
+            topRedDim = case mTopRed of
+              Just (TopReduceMatch _ _ _ redDim _ _ _ _ _ _ (Just _) (Just _)) -> redDim
+              _ -> 0
+            topRedCoop = isTopRed && nElems == 1 && topRedDim >= 1024
+            (hReds, _) = hoistBindingsInvariantReduces dEnv (if nElems == 1 then -1 else ixVar) nElems bindings
+            coopReds = [hr | hr@(HoistedReduce _ _ rSh _ _ _ _) <- hReds, sixEvalSize dEnv rSh >= 1024]
+            singleBank =
+              (topRedCoop && null coopReds)
+                || (not topRedCoop && length coopReds == 1)
+         in if singleBank
+              then ((cur + 1) `mod` 4, IM.insert stepIdx cur mp)
+              else (cur, mp)
+      _ -> (cur, mp)
+
 clusterGridAccessCPU ::
   forall m e.
   DimEnv ->
@@ -3978,12 +4079,13 @@ clusterGridAccessCPU ::
   CPUSIMDDict m e ->
   Int ->
   Map.Map Digest (Int, Int) ->
+  IM.IntMap Int ->
   ClusterPlan ->
   LowerEnv m e ->
   Int ->
   FusedCluster ->
   GridStageAccess
-clusterGridAccessCPU dEnv cfg simdDict extraBaseOff digMeta plan envBase stepIdx cl =
+clusterGridAccessCPU dEnv cfg simdDict extraBaseOff digMeta slotMap plan envBase stepIdx cl =
   let aliases = cpAliases plan
       resolveA = resolveDigestAlias aliases
       stepSlots = IM.findWithDefault (cpSlots plan) stepIdx (cpStepSlots plan)
@@ -4078,7 +4180,9 @@ clusterGridAccessCPU dEnv cfg simdDict extraBaseOff digMeta plan envBase stepIdx
                 then ([], [], Nothing, Set.empty, True)
                 else
                   if topRedCoop || hasCoopHoist
-                    then ([GMRCoopRed], [GMRCoopRed], Nothing, Set.empty, False)
+                    then case IM.lookup stepIdx slotMap of
+                      Just s -> ([GMRCoopSlot s], [GMRCoopSlot s], Nothing, Set.empty, False)
+                      Nothing -> ([GMRCoopRed], [GMRCoopRed], Nothing, Set.empty, False)
                     else
                       if isTiledPerm
                         then ([], [], Nothing, Set.empty, not (ccUseParallel cfg && nElems >= ccParallelThreshold cfg))
@@ -4141,8 +4245,20 @@ clusterGridAccessCPU dEnv cfg simdDict extraBaseOff digMeta plan envBase stepIdx
            in ([], [], Nothing, Set.empty, not shouldParAcc)
         ClusterContract _ _ _ _ _ spec tree nOut _ _ _ _ _ ->
           let hg = fromContractSpec dEnv spec
+              verts = hgVerts hg
               shouldPar = contractTreeShouldParCPU cfg hg spec (Just tree) nOut
-           in (extraRegion, extraRegion, Nothing, Set.empty, not shouldPar)
+              rootIsFlat1D = case tree of
+                CLeaf _ survLs -> not (null survLs)
+                CBinary meta _ _ ->
+                  let hasK = not (null (bsK meta))
+                      mDim = product [IM.findWithDefault 1 v verts | v <- bsM meta]
+                      nDim = product [IM.findWithDefault 1 v verts | v <- bsN meta]
+                      kDim = product [IM.findWithDefault 1 v verts | v <- bsK meta]
+                      mayUseBlis = ccEnableTiling cfg && hasK && (kDim >= 4 || (mDim >= 2 && nDim >= 2 && kDim >= 2))
+                   in not mayUseBlis
+              outRowMajor = all (\(d, _, _) -> isNothing (digestLayoutInfo envBase (resolveA d))) writeEntries
+              ptN = if shouldPar && nOut > 1 && outRowMajor && rootIsFlat1D then Just nOut else Nothing
+           in (extraRegion, extraRegion, ptN, Set.empty, not shouldPar)
         ClusterRunST _ _ _ _ _ _ _ _ (STProgram stms _) _ _ _ _ ->
           let coop = stStmtsHasCoopWork cfg dEnv stms
            in (extraRegion <> [GMRCoopRed | coop], extraRegion <> [GMRCoopRed | coop], Nothing, Set.empty, not coop)
@@ -4198,9 +4314,13 @@ execClusterPlanGridCPU ::
 execClusterPlanGridCPU simdDict gctx cfg mTreeOverride plan envBase =
   let dEnv = leDimEnv envBase
       indexedClusters = zip [0 :: Int ..] (cpClusters plan)
+      slotMap =
+        if cgcMaxThreads gctx > 1 && length (cgcCoopSlotPhases gctx) == 4
+          then assignCoopReduceSlotsCPU dEnv cfg simdDict envBase plan
+          else IM.empty
       (extraBaseOff, waves) =
         planClusterWaves plan $ \exBase digMeta stepIdx cl ->
-          clusterGridAccessCPU dEnv cfg simdDict exBase digMeta plan envBase stepIdx cl
+          clusterGridAccessCPU dEnv cfg simdDict exBase digMeta slotMap plan envBase stepIdx cl
       gridTag isCoop =
         "G:" <> show (cgcMaxThreads gctx, cgcBlockDim gctx, cgcCoopSlotStride gctx, isCoop)
       clusterOutlineKey (stepIdx, cl) =
@@ -4239,7 +4359,21 @@ execClusterPlanGridCPU simdDict gctx cfg mTreeOverride plan envBase =
             clSched = case ccScheduleOverride cfg of
               Just ov -> Just ov
               Nothing -> IM.lookup (clusterId cl) (cpSchedules plan)
-            runDefault = execClusterGridCPU simdDict gctx cfg clSched mTreeOverride stepExtraOff stepEnv cl
+            stepGctx = case IM.lookup stepIdx slotMap of
+              Just s
+                | cgcMaxThreads gctx > 1,
+                  length (cgcCoopSlotPhases gctx) == 4 ->
+                    let bankBytes = max 1 (cgcMaxThreads gctx) * cgcCoopSlotStride gctx
+                     in gctx
+                          { cgcCoopBuf =
+                              if s == 0
+                                then cgcCoopBuf gctx
+                                else withJanusType @Word8 @e (ptrAdd (cgcCoopBuf gctx) (fromIntegral (2 * s * bankBytes))),
+                            cgcCoopHalfBytes = bankBytes,
+                            cgcCoopPhase = Just (cgcCoopSlotPhases gctx !! s)
+                          }
+              _ -> gctx
+            runDefault = execClusterGridCPU simdDict stepGctx cfg clSched mTreeOverride stepExtraOff stepEnv cl
          in case cl of
               ClusterRunST _ (_ :: Proxy stA) dig _ True sh nElems _ (STProgram stms resId) inits _ [] _
                 | IM.null inits,

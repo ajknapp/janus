@@ -681,6 +681,7 @@ cudaFeatureKey = targetFeatureKey @"cuda"
 
 data SyncOptHints = SyncOptHints
   { sohKnownGridDimX :: !(Maybe Int),
+    sohMaxGridDimX :: !(Maybe Int),
     sohKnownBlockDimX :: !(Maybe Int),
     sohDisjointParams :: !Bool,
     sohSmemBudget :: !Int
@@ -688,7 +689,7 @@ data SyncOptHints = SyncOptHints
   deriving stock (Eq, Ord, Show, Generic)
 
 defaultSyncOptHints :: SyncOptHints
-defaultSyncOptHints = SyncOptHints Nothing Nothing False 16384
+defaultSyncOptHints = SyncOptHints Nothing Nothing Nothing False 16384
 
 type instance TargetFeatureOf "sync-opt-hints" = SyncOptHints
 

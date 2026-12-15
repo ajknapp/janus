@@ -79,11 +79,15 @@ optimizeSyncBlock tfm isRoot blk0
   | not (blockHasSync blk0) = blk0
   | otherwise =
       let hints = lookupSyncOptHints tfm
-          -- Phase B1: Shared-memory arena coloring / scope widening
-          blk1 = widenSharedArraysBlock hints 0 blk0
+          -- Phase B0: Identical-guard coalescing & redundant nested guard flattening
+          blk0a = mergeGuardsBlock hints blk0
+          -- Phase B0.5: General lead-thread serial loop collapse
+          blk0b = collapseLeadLoopsBlock hints isRoot blk0a
+          -- Phase B1: Shared-memory arena coloring / scope widening (+ trailing consumer absorption)
+          blk1 = widenSharedArraysBlock hints 0 blk0b
           -- Phase B2: Thread-guarded & cross-barrier scalar load sinking (fixed point, capped at 4)
           blk2 = sinkLoadsFixpoint hints isRoot blk1
-          -- Phase B3: Hierarchical ASAP barrier coalescing
+          -- Phase B3: Hierarchical ASAP + ALAP barrier-coalescing scheduler
           blk3 = coalesceBarriersBlock hints isRoot blk2
           -- Phase C + D: Global inter-barrier CFG dependence dataflow + weighted hitting-set rewrite
           blk4 = solveAndRewriteSyncBlock hints isRoot blk3
@@ -159,6 +163,13 @@ data PtrBase
   | PBParamElem !Int !Int
   | PBAlloc !VarKey
   | PBAllocLock
+  | -- | Ping-pong pointer pair inside a single loop iteration:
+    -- @(pairId, polarity in {0,1}, baseA, offA, baseB, offB, spanBytes)@.
+    -- Within the same iteration, @polarity 0@ and @polarity 1@ of the same
+    -- @pairId@ do not overlap when offsets stay within @[0, spanBytes)@
+    -- (always disjoint when @spanBytes == maxBound@). Across loop back-edges,
+    -- @polarity@ is flipped @0 <-> 1@.
+    PBPingPong !Int !Int !PtrBase !Int64 !PtrBase !Int64 !Int64
   | PBUnknown
   deriving stock (Eq, Ord, Show)
 
@@ -264,13 +275,14 @@ unionPtrSet a b
 data FunEffectSummary = FunEffectSummary
   { fesHasSync :: !Bool,
     fesOpaque :: !Bool,
+    fesHasAlloc :: !Bool,
     fesReadParams :: !(IntMap.IntMap (Maybe Int64, Maybe Int64)),
     fesWriteParams :: !(IntMap.IntMap (Maybe Int64, Maybe Int64))
   }
   deriving stock (Eq, Show)
 
 opaqueFunSummary :: Bool -> FunEffectSummary
-opaqueFunSummary hasSync = FunEffectSummary hasSync True IntMap.empty IntMap.empty
+opaqueFunSummary hasSync = FunEffectSummary hasSync True False IntMap.empty IntMap.empty
 
 data AnaEnv = AnaEnv
   { aeHints :: !SyncOptHints,
@@ -280,6 +292,11 @@ data AnaEnv = AnaEnv
     aeSymInts :: !(Map.Map VarKey SymInt),
     aeSymBools :: !(Map.Map VarKey SymBool),
     aeRefPtrs :: !(Map.Map RefKey PtrSet),
+    aeRefInitPtrs :: !(Map.Map RefKey PtrSet),
+    aeRefWriteCount :: !(Map.Map RefKey Int),
+    aeRefAddrTaken :: !(Set.Set RefKey),
+    aeRefConstInts :: !(Map.Map RefKey Int64),
+    aeLoopPingPong :: !(Map.Map RefKey PtrBase),
     aeWrittenBases :: !(Set.Set PtrBase),
     aeSlotPtrs :: !(Map.Map (PtrBase, Int64) PtrSet),
     aeSlotWritten :: !(Set.Set (PtrBase, Int64)),
@@ -295,11 +312,12 @@ initAnaEnv hints blk =
 
 initAnaEnvWithSummaries :: SyncOptHints -> Map.Map Digest FunEffectSummary -> Block m e -> AnaEnv
 initAnaEnvWithSummaries hints funSums blk =
-  let basePred =
-        case (sohKnownGridDimX hints, sohKnownBlockDimX hints) of
-          (Just 1, Just 1) -> TPSingleThread
-          (Just 1, _) -> TPBlock0Only
-          (_, Just 1) -> TPBlockLead
+  let effGrid1 = sohKnownGridDimX hints == Just 1 || sohMaxGridDimX hints == Just 1
+      basePred =
+        case (effGrid1, sohKnownBlockDimX hints) of
+          (True, Just 1) -> TPSingleThread
+          (True, _) -> TPBlock0Only
+          (False, Just 1) -> TPBlockLead
           _ -> TPAll
       e0 =
         AnaEnv
@@ -310,6 +328,11 @@ initAnaEnvWithSummaries hints funSums blk =
             aeSymInts = Map.empty,
             aeSymBools = Map.empty,
             aeRefPtrs = Map.empty,
+            aeRefInitPtrs = Map.empty,
+            aeRefWriteCount = Map.empty,
+            aeRefAddrTaken = Set.empty,
+            aeRefConstInts = Map.empty,
+            aeLoopPingPong = Map.empty,
             aeWrittenBases = Set.empty,
             aeSlotPtrs = Map.empty,
             aeSlotWritten = Set.empty,
@@ -319,6 +342,20 @@ initAnaEnvWithSummaries hints funSums blk =
             aeSmemOff = 0
           }
    in prescanRefsAndSlots e0 blk
+
+-- | Preserve pure SSA bindings emitted inside a transparent C/CUDA scope
+-- ('ItemWithSharedArray', 'ItemWithStackBytes', 'ItemWithRefPtr', 'ItemWithString')
+-- when exiting the scope, removing only the scope-local pointer binder and
+-- restoring the outer shared-memory cursor.
+exitTransparentScope :: AnaEnv -> VarKey -> AnaEnv -> AnaEnv
+exitTransparentScope outerEnv scopedVk innerEnv =
+  outerEnv
+    { aePtrVars = Map.delete scopedVk (aePtrVars innerEnv),
+      aeIdxVars = Map.delete scopedVk (aeIdxVars innerEnv),
+      aeSymInts = Map.delete scopedVk (aeSymInts innerEnv),
+      aeSymBools = Map.delete scopedVk (aeSymBools innerEnv),
+      aeRefConstInts = aeRefConstInts innerEnv
+    }
 
 progTreeBlocks :: ProgTree m e r -> [Block m e]
 progTreeBlocks = \case
@@ -364,7 +401,7 @@ summarizeMonadicFun ::
   MonadicFunDef m e params rets ->
   FunEffectSummary
 summarizeMonadicFun hints visited depth mfd
-  | depth >= 2 || Set.member (mfdKey mfd) visited = opaqueFunSummary True
+  | depth >= 4 || Set.member (mfdKey mfd) visited = opaqueFunSummary True
   | otherwise =
       let (_, tree) = unCSEM (mfdBody mfd) DHM.empty 0
           blks = progTreeBlocks tree
@@ -386,22 +423,24 @@ summarizeMonadicFun hints visited depth mfd
                       blks
                   mergeRng (lo1, hi1) (lo2, hi2) = (min <$> lo1 <*> lo2, max <$> hi1 <*> hi2)
                   addRng i rng = IntMap.insertWith mergeRng i rng
-                  step (!opq, !rM, !wM) ev =
+                  step (!opq, !hasAl, !rM, !wM) ev =
                     case meBase ev of
-                      PBLocal _ -> (opq, rM, wM)
+                      PBLocal _ -> (opq, hasAl, rM, wM)
+                      PBAlloc _ -> (opq, hasAl, rM, wM)
+                      PBAllocLock -> (opq, True, rM, wM)
                       PBParam i ->
                         let rng = (meByteLo ev, meByteHi ev)
                             rM' = if meKind ev /= MAWrite then addRng i rng rM else rM
                             wM' = if isWriteKind (meKind ev) then addRng i rng wM else wM
-                         in (opq, rM', wM')
+                         in (opq, hasAl, rM', wM')
                       PBParamElem i _ ->
                         let rng = (Nothing, Nothing)
                             rM' = if meKind ev /= MAWrite then addRng i rng rM else rM
                             wM' = if isWriteKind (meKind ev) then addRng i rng wM else wM
-                         in (opq, rM', wM')
-                      _ -> (True, rM, wM)
-                  (isOpq, rMap, wMap) = foldl' step (False, IntMap.empty, IntMap.empty) evs
-               in FunEffectSummary False isOpq rMap wMap
+                         in (opq, hasAl, rM', wM')
+                      _ -> (True, hasAl, rM, wM)
+                  (isOpq, hasAlloc, rMap, wMap) = foldl' step (False, False, IntMap.empty, IntMap.empty) evs
+               in FunEffectSummary False isOpq hasAlloc rMap wMap
 
 fixCallEvents ::
   AnaEnv ->
@@ -412,7 +451,20 @@ fixCallEvents env mfd callArgs =
   case Map.lookup (mfdKey mfd) (aeFunSummaries env) of
     Just fes
       | not (fesHasSync fes) && not (fesOpaque fes) ->
-          projectMap MARead (fesReadParams fes) ++ projectMap MAWrite (fesWriteParams fes)
+          allocEvs ++ projectMap MARead (fesReadParams fes) ++ projectMap MAWrite (fesWriteParams fes)
+      where
+        allocEvs =
+          [ MemEvent
+              { meKind = MAWrite,
+                meBase = PBAllocLock,
+                meByteLo = Nothing,
+                meByteHi = Nothing,
+                meAccessBytes = 0,
+                meThreadPred = aePred env,
+                meIdxForm = TIFArbitrary
+              }
+            | fesHasAlloc fes
+          ]
     _ -> [opaqueEvent {meThreadPred = aePred env}]
   where
     projectMap kind mp =
@@ -442,19 +494,51 @@ isOpaqueFixCall env mfd =
 -- | Pre-scan local pointer 'CSERef's (e.g. ping-pong refs) and pointer-valued
 -- memory slots (e.g. BLIS shared panel slot) to a bounded fixed point.
 prescanRefsAndSlots :: forall m e. AnaEnv -> Block m e -> AnaEnv
-prescanRefsAndSlots env0 blk = go (0 :: Int) env0
+prescanRefsAndSlots env0 blk =
+  let (wCnt, addrSet) = countRefWritesAndAddr blk
+      envStart = env0 {aeRefWriteCount = wCnt, aeRefAddrTaken = addrSet}
+   in go (0 :: Int) envStart
   where
+    countRefWritesAndAddr :: Block m e -> (Map.Map RefKey Int, Set.Set RefKey)
+    countRefWritesAndAddr = foldl' stepC (Map.empty, Set.empty)
+      where
+        mergeC (m1, s1) (m2, s2) = (Map.unionWith (+) m1 m2, Set.union s1 s2)
+        stepC acc = \case
+          ItemStm stm -> case stm of
+            StmWriteRef r _ -> (Map.insertWith (+) (cseRefKey r) 1 (fst acc), snd acc)
+            StmIf _ t f -> mergeC (mergeC acc (countRefWritesAndAddr t)) (countRefWritesAndAddr f)
+            StmWhile _ _ b -> mergeC acc (countRefWritesAndAddr b)
+            StmRange _ _ _ _ b -> mergeC acc (countRefWritesAndAddr b)
+            StmSwitch _ cs defB ->
+              foldl' (\a (_, b) -> mergeC a (countRefWritesAndAddr b)) (mergeC acc (countRefWritesAndAddr defB)) cs
+            StmComputedGoto _ arms ->
+              foldl' (\a arm -> mergeC a (countTree arm)) acc arms
+            _ -> acc
+          ItemWithRefPtr r _ b ->
+            mergeC (fst acc, Set.insert (cseRefKey r) (snd acc)) (countRefWritesAndAddr b)
+          ItemWithString _ _ b -> mergeC acc (countRefWritesAndAddr b)
+          ItemWithSharedArray _ _ b -> mergeC acc (countRefWritesAndAddr b)
+          ItemWithStackBytes _ _ b -> mergeC acc (countRefWritesAndAddr b)
+          ItemOptimalGang _ b2 b4 b8 b16 b32 ->
+            foldl' (\a b -> mergeC a (countRefWritesAndAddr b)) acc [b2, b4, b8, b16, b32]
+        countTree = \case
+          ProgLinear b _ -> countRefWritesAndAddr b
+          ProgOptimalGang _ b2 b4 b8 b16 b32 ->
+            foldl' (\a t -> mergeC a (countTree t)) (Map.empty, Set.empty) [b2, b4, b8, b16, b32]
+
     go 4 env = env
     go iter env =
-      let (refMap, slotMap, slotWr, baseWr) = scanBlock env blk
+      let (_, (refMap, refInitMap, slotMap, slotWr, baseWr)) = scanBlock env blk
           env' =
             env
               { aeRefPtrs = refMap,
+                aeRefInitPtrs = refInitMap,
                 aeSlotPtrs = slotMap,
                 aeSlotWritten = slotWr,
                 aeWrittenBases = baseWr
               }
        in if aeRefPtrs env' == aeRefPtrs env
+            && aeRefInitPtrs env' == aeRefInitPtrs env
             && aeSlotPtrs env' == aeSlotPtrs env
             && aeSlotWritten env' == aeSlotWritten env
             && aeWrittenBases env' == aeWrittenBases env
@@ -464,25 +548,36 @@ prescanRefsAndSlots env0 blk = go (0 :: Int) env0
     scanBlock ::
       AnaEnv ->
       Block m e ->
-      (Map.Map RefKey PtrSet, Map.Map (PtrBase, Int64) PtrSet, Set.Set (PtrBase, Int64), Set.Set PtrBase)
+      ( AnaEnv,
+        ( Map.Map RefKey PtrSet,
+          Map.Map RefKey PtrSet,
+          Map.Map (PtrBase, Int64) PtrSet,
+          Set.Set (PtrBase, Int64),
+          Set.Set PtrBase
+        )
+      )
     scanBlock envIn b =
-      let (_, acc) = foldl' stepItem (envIn, (aeRefPtrs envIn, aeSlotPtrs envIn, aeSlotWritten envIn, aeWrittenBases envIn)) b
-       in acc
+      foldl'
+        stepItem
+        (envIn, (aeRefPtrs envIn, aeRefInitPtrs envIn, aeSlotPtrs envIn, aeSlotWritten envIn, aeWrittenBases envIn))
+        b
       where
-        stepItem (env, st@(rm, sm, sw, bw)) item = case item of
+        stepItem (env, st@(rm, ri, sm, sw, bw)) item = case item of
           ItemStm stm -> case stm of
             StmLetM vid _ rhs ->
               (bindPureVar env vid rhs, st)
             StmEffectVal vid eff args _ ->
               (bindEffectVal env vid eff args, st)
             StmEffectUnit eff args _ ->
-              let st' = recordEffectWrites env eff args st
-               in (env, st')
+              let (rm', sm', sw', bw') = recordEffectWrites env eff args (rm, sm, sw, bw)
+               in (env, (rm', ri, sm', sw', bw'))
             StmNewRef ref (Just initExp)
               | isPtrTypeRep (cseRefTypeRep ref) ->
                   let pv = evalPtrExp env initExp
-                      rm' = Map.insertWith unionPtrSet (cseRefKey ref) pv rm
-                   in (env, (rm', sm, sw, bw))
+                      rk = cseRefKey ref
+                      rm' = Map.insertWith unionPtrSet rk pv rm
+                      ri' = Map.insert rk pv ri
+                   in (env, (rm', ri', sm, sw, bw))
               | otherwise -> (env, st)
             StmNewRef _ Nothing -> (env, st)
             StmReadRef vid ref
@@ -494,20 +589,20 @@ prescanRefsAndSlots env0 blk = go (0 :: Int) env0
               | isPtrTypeRep (cseRefTypeRep ref) ->
                   let pv = evalPtrExp env valExp
                       rm' = Map.insertWith unionPtrSet (cseRefKey ref) pv rm
-                   in (env, (rm', sm, sw, bw))
+                   in (env, (rm', ri, sm, sw, bw))
               | otherwise -> (env, st)
             StmIf _ tB fB ->
-              let st1 = scanWith env st tB
-                  st2 = scanWith env st1 fB
+              let (_, st1) = scanWith env st tB
+                  (_, st2) = scanWith env st1 fB
                in (env, st2)
             StmWhile _ _ bodyB ->
-              (env, scanWith env st bodyB)
+              (env, snd (scanWith env st bodyB))
             StmRange _ lo hi iv bodyB ->
               let envB = bindRangeVar env lo hi iv
-               in (env, scanWith envB st bodyB)
+               in (env, snd (scanWith envB st bodyB))
             StmSwitch _ cs defB ->
-              let st1 = foldl' (\acc (_, cb) -> scanWith env acc cb) st cs
-               in (env, scanWith env st1 defB)
+              let st1 = foldl' (\acc (_, cb) -> snd (scanWith env acc cb)) st cs
+               in (env, snd (scanWith env st1 defB))
             StmComputedGoto _ arms ->
               let st1 = foldl' (\acc arm -> scanTree env acc arm) st arms
                in (env, st1)
@@ -516,10 +611,12 @@ prescanRefsAndSlots env0 blk = go (0 :: Int) env0
             StmFixCall {} -> (env, st)
           ItemWithRefPtr _ vid inner ->
             let envIn' = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
-             in (env, scanWith envIn' st inner)
+                (envOut, st') = scanWith envIn' st inner
+             in (exitTransparentScope env (vidKey vid) envOut, st')
           ItemWithString _ vid inner ->
             let envIn' = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
-             in (env, scanWith envIn' st inner)
+                (envOut, st') = scanWith envIn' st inner
+             in (exitTransparentScope env (vidKey vid) envOut, st')
           ItemWithSharedArray (pn :: Proxy n) (vid :: VarId e (Ptr a)) inner ->
             let off0 = aeSmemOff env
                 sz = sharedArrayBytes pn (Proxy @a)
@@ -529,19 +626,21 @@ prescanRefsAndSlots env0 blk = go (0 :: Int) env0
                     { aeSmemOff = off0 + sz,
                       aePtrVars = Map.insert (vidKey vid) pv (aePtrVars env)
                     }
-             in (env, scanWith envIn' st inner)
+                (envOut, st') = scanWith envIn' st inner
+             in (exitTransparentScope env (vidKey vid) envOut, st')
           ItemWithStackBytes _ vid inner ->
             let envIn' = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
-             in (env, scanWith envIn' st inner)
+                (envOut, st') = scanWith envIn' st inner
+             in (exitTransparentScope env (vidKey vid) envOut, st')
           ItemOptimalGang _ b2 b4 b8 b16 b32 ->
-            let st' = foldl' (\acc bi -> scanWith env acc bi) st [b2, b4, b8, b16, b32]
+            let st' = foldl' (\acc bi -> snd (scanWith env acc bi)) st [b2, b4, b8, b16, b32]
              in (env, st')
 
-        scanWith env (rm, sm, sw, bw) b' =
-          scanBlock (env {aeRefPtrs = rm, aeSlotPtrs = sm, aeSlotWritten = sw, aeWrittenBases = bw}) b'
+        scanWith env (rm, ri, sm, sw, bw) b' =
+          scanBlock (env {aeRefPtrs = rm, aeRefInitPtrs = ri, aeSlotPtrs = sm, aeSlotWritten = sw, aeWrittenBases = bw}) b'
 
         scanTree env st = \case
-          ProgLinear b' _ -> scanWith env st b'
+          ProgLinear b' _ -> snd (scanWith env st b')
           ProgOptimalGang _ b2 b4 b8 b16 b32 ->
             foldl' (scanTree env) st [b2, b4, b8, b16, b32]
 
@@ -588,6 +687,196 @@ prescanRefsAndSlots env0 blk = go (0 :: Int) env0
                                 (smA, swA, Set.insert base bwA)
                       (sm', sw', bw') = foldl' stepPV (sm, sw, bw) (Set.toList pvs)
                    in (rm, sm', sw', bw')
+
+-- | Collect all 'RefKey's created via 'StmNewRef' anywhere inside a 'Block'.
+blockNewRefs :: Block m e -> Set.Set RefKey
+blockNewRefs = foldl' step Set.empty
+  where
+    step acc = \case
+      ItemStm stm -> case stm of
+        StmNewRef r _ -> Set.insert (cseRefKey r) acc
+        StmIf _ t f -> Set.union acc (Set.union (blockNewRefs t) (blockNewRefs f))
+        StmWhile _ _ b -> Set.union acc (blockNewRefs b)
+        StmRange _ _ _ _ b -> Set.union acc (blockNewRefs b)
+        StmSwitch _ cs defB ->
+          foldl' (\a (_, b) -> Set.union a (blockNewRefs b)) (Set.union acc (blockNewRefs defB)) cs
+        _ -> acc
+      ItemWithRefPtr _ _ b -> Set.union acc (blockNewRefs b)
+      ItemWithString _ _ b -> Set.union acc (blockNewRefs b)
+      ItemWithSharedArray _ _ b -> Set.union acc (blockNewRefs b)
+      ItemWithStackBytes _ _ b -> Set.union acc (blockNewRefs b)
+      ItemOptimalGang _ b2 b4 b8 b16 b32 ->
+        foldl' (\a b -> Set.union a (blockNewRefs b)) acc [b2, b4, b8, b16, b32]
+
+-- | Detect canonical ping-pong pointer ref pairs @(rA, rB)@ inside a loop body:
+-- both initialized to disjoint constant-offset singletons before the loop, read
+-- at the top of the loop into @(vA, vB)@, and updated exclusively by the
+-- unconditional swap @rA := vB; rB := vA@ at the end of the loop body.
+-- Returns @(pairIds, Map RefKey PtrBase)@ mapping @rA -> PBPingPong pid 0 ...@
+-- and @rB -> PBPingPong pid 1 ...@.
+detectLoopPingPong :: AnaEnv -> Block m e -> ([Int], Map.Map RefKey PtrBase)
+detectLoopPingPong env bodyBlk =
+  let items = toList bodyBlk
+      hints = aeHints env
+      newRefsInBody = blockNewRefs bodyBlk
+      basePid = 1 + Map.size (aeLoopPingPong env)
+      -- Collect top-level reads (first occurrence index) and top-level writes
+      collectTop ::
+        Int ->
+        [ScopeItem m e] ->
+        Map.Map RefKey (Int, VarKey) ->
+        Map.Map RefKey (Int, VarKey) ->
+        (Map.Map RefKey (Int, VarKey), Map.Map RefKey (Int, VarKey))
+      collectTop _ [] rMap wMap = (rMap, wMap)
+      collectTop idx (it : rest) rMap wMap = case it of
+        ItemStm (StmReadRef vid ref)
+          | isPtrTypeRep (vidTypeRep vid),
+            not (Map.member (cseRefKey ref) wMap),
+            not (Map.member (cseRefKey ref) rMap) ->
+              collectTop (idx + 1) rest (Map.insert (cseRefKey ref) (idx, vidKey vid) rMap) wMap
+        ItemStm (StmWriteRef ref valE)
+          | isPtrTypeRep (cseRefTypeRep ref),
+            Just valVk <- varKeyOfExp valE ->
+              collectTop (idx + 1) rest rMap (Map.insert (cseRefKey ref) (idx, valVk) wMap)
+        _ -> collectTop (idx + 1) rest rMap wMap
+      (topReads, topWrites) = collectTop 0 items Map.empty Map.empty
+      -- Ensure no read of a candidate ref occurs at or after its write index
+      noLaterRead :: RefKey -> Int -> Bool
+      noLaterRead rk wIdx =
+        all
+          (\(idx, it) -> idx < wIdx || not (Set.member rk (fst (itemRefAccesses it))))
+          (zip [0 :: Int ..] items)
+      -- Extract singleton constant-offset init PtrVal
+      singletonConstInit :: RefKey -> Maybe (PtrBase, Int64)
+      singletonConstInit rk =
+        case Map.lookup rk (aeRefInitPtrs env) of
+          Just ps | Set.size ps == 1 ->
+            case Set.findMin ps of
+              PtrVal base off
+                | base /= PBUnknown,
+                  Just c1 <- ivLo off,
+                  Just c2 <- ivHi off,
+                  c1 == c2 ->
+                    Just (base, c1)
+              _ -> Nothing
+          _ -> Nothing
+      -- Check each unordered pair (rA, rB)
+      candRefs = Map.keys topWrites
+      pairs =
+        [ (rA, rB, bA, oA, bB, oB, spanB)
+          | rA <- candRefs,
+            rB <- candRefs,
+            rA < rB,
+            not (Set.member rA newRefsInBody),
+            not (Set.member rB newRefsInBody),
+            not (Set.member rA (aeRefAddrTaken env)),
+            not (Set.member rB (aeRefAddrTaken env)),
+            Map.lookup rA (aeRefWriteCount env) == Just 1,
+            Map.lookup rB (aeRefWriteCount env) == Just 1,
+            Just (rIdxA, vA) <- [Map.lookup rA topReads],
+            Just (rIdxB, vB) <- [Map.lookup rB topReads],
+            Just (wIdxA, wvA) <- [Map.lookup rA topWrites],
+            Just (wIdxB, wvB) <- [Map.lookup rB topWrites],
+            wvA == vB && wvB == vA,
+            rIdxA < wIdxA && rIdxA < wIdxB && rIdxB < wIdxA && rIdxB < wIdxB,
+            noLaterRead rA (min wIdxA wIdxB),
+            noLaterRead rB (min wIdxA wIdxB),
+            Just (bA, oA) <- [singletonConstInit rA],
+            Just (bB, oB) <- [singletonConstInit rB],
+            Just spanB <-
+              [ if not (basesMayAlias hints bA bB)
+                  then Just maxBound
+                  else
+                    if bA == bB && oA /= oB
+                      then Just (abs (oB - oA))
+                      else Nothing
+              ]
+        ]
+      mkPair (pid, (rA, rB, bA, oA, bB, oB, spanB)) =
+        ( pid,
+          [ (rA, PBPingPong pid 0 bA oA bB oB spanB),
+            (rB, PBPingPong pid 1 bA oA bB oB spanB)
+          ]
+        )
+      built = map mkPair (zip [basePid ..] pairs)
+   in (map fst built, Map.fromList (concatMap snd built))
+
+flipPingPongBase :: IntSet.IntSet -> PtrBase -> PtrBase
+flipPingPongBase pids = \case
+  PBPingPong pid pol bA oA bB oB sp
+    | IntSet.member pid pids -> PBPingPong pid (1 - pol) bA oA bB oB sp
+  other -> other
+
+demotePingPongEvent :: IntSet.IntSet -> MemEvent -> [MemEvent]
+demotePingPongEvent pids ev = case meBase ev of
+  PBPingPong pid _ bA oA bB oB _
+    | IntSet.member pid pids ->
+        [ ev
+            { meBase = bA,
+              meByteLo = (+ oA) <$> meByteLo ev,
+              meByteHi = (+ oA) <$> meByteHi ev,
+              meIdxForm = shiftForm oA (meIdxForm ev)
+            },
+          ev
+            { meBase = bB,
+              meByteLo = (+ oB) <$> meByteLo ev,
+              meByteHi = (+ oB) <$> meByteHi ev,
+              meIdxForm = shiftForm oB (meIdxForm ev)
+            }
+        ]
+  _ -> [ev]
+  where
+    shiftForm off = \case
+      TIFConst c -> TIFConst (c + off)
+      TIFLinear a b f -> TIFLinear a (b + off) f
+      TIFChunkSlice bo eb n -> TIFChunkSlice (bo + off) eb n
+      f | isThreadOwnedForm f -> TIFLinear 1 off f
+      other -> other
+
+-- | Update straight-line constant integer tracking for a non-address-taken 'CSERef'.
+updateRefConstInt :: AnaEnv -> CSERef m e a -> Maybe (CSEExp e a) -> AnaEnv
+updateRefConstInt env ref mbExp
+  | not (isIntTypeRep (cseRefTypeRep ref)) = env
+  | Set.member rk (aeRefAddrTaken env) = env
+  | otherwise = case mbExp of
+      Just e ->
+        let iv = evalIdxExp env e
+         in case (ivLo iv, ivHi iv) of
+              (Just c1, Just c2) | c1 == c2 ->
+                env {aeRefConstInts = Map.insert rk c1 (aeRefConstInts env)}
+              _ ->
+                env {aeRefConstInts = Map.delete rk (aeRefConstInts env)}
+      Nothing ->
+        env {aeRefConstInts = Map.delete rk (aeRefConstInts env)}
+  where
+    rk = cseRefKey ref
+
+-- | Clear straight-line constant integer entries for any refs written in a set.
+clearWrittenRefConsts :: Set.Set RefKey -> AnaEnv -> AnaEnv
+clearWrittenRefConsts written env
+  | Set.null written || Map.null (aeRefConstInts env) = env
+  | otherwise = env {aeRefConstInts = Map.withoutKeys (aeRefConstInts env) written}
+
+-- | Bind a 'StmReadRef' result into 'AnaEnv' (ping-pong pointer, ref pointer, or
+-- straight-line constant integer).
+bindReadRefVar :: AnaEnv -> VarId e a -> CSERef m e a -> AnaEnv
+bindReadRefVar env vid ref
+  | isPtrTypeRep (vidTypeRep vid) =
+      let pv = case Map.lookup rk (aeLoopPingPong env) of
+            Just ppBase -> Set.singleton (PtrVal ppBase (idxConst 0))
+            Nothing -> Map.findWithDefault unknownPtrSet rk (aeRefPtrs env)
+       in env {aePtrVars = Map.insert (vidKey vid) pv (aePtrVars env)}
+  | isIntTypeRep (vidTypeRep vid) =
+      case Map.lookup rk (aeRefConstInts env) of
+        Just c ->
+          env
+            { aeIdxVars = Map.insert (vidKey vid) (idxConst c) (aeIdxVars env),
+              aeSymInts = Map.insert (vidKey vid) (SIConst c) (aeSymInts env)
+            }
+        Nothing -> env
+  | otherwise = env
+  where
+    rk = cseRefKey ref
 
 isIntTypeRep :: TR.TypeRep a -> Bool
 isIntTypeRep tr
@@ -897,11 +1186,21 @@ evalSymBool env = go (0 :: Int)
                 _ -> SBOther
               _ -> SBOther
 
+effMaxGridDimX :: SyncOptHints -> Maybe Int
+effMaxGridDimX h = case (sohKnownGridDimX h, sohMaxGridDimX h) of
+  (Just a, Just b) -> Just (min a b)
+  (Just a, Nothing) -> Just a
+  (Nothing, Just b) -> Just b
+  (Nothing, Nothing) -> Nothing
+
+isSingleBlockGrid :: SyncOptHints -> Bool
+isSingleBlockGrid h = effMaxGridDimX h == Just 1
+
 evalIdxSym :: AnaEnv -> SymInt -> IdxVal
 evalIdxSym env = \case
   SIConst c -> idxConst c
   SICUDAField 0 ->
-    let hintHi = fmap (\g -> fromIntegral g - 1) (sohKnownGridDimX (aeHints env))
+    let hintHi = fmap (\g -> fromIntegral g - 1) (effMaxGridDimX (aeHints env))
         hi = combineMinHi hintHi (IntMap.lookup 0 (aeFieldHi env))
      in case hi of
           Just 0 -> idxConst 0
@@ -917,21 +1216,27 @@ evalIdxSym env = \case
           Just 0 -> idxConst 0
           _ -> IdxVal (Just 0) hi TIFThreadIdxX
   SICUDAField 9 ->
-    case sohKnownGridDimX (aeHints env) of
-      Just 1 -> IdxVal (Just 1) (Just 1) TIFGridDimX
-      Just g -> IdxVal (Just 1) (Just (fromIntegral g)) TIFGridDimX
-      Nothing -> IdxVal (Just 1) Nothing TIFGridDimX
+    case (sohKnownGridDimX (aeHints env), effMaxGridDimX (aeHints env)) of
+      (Just g, _) -> IdxVal (Just (fromIntegral g)) (Just (fromIntegral g)) TIFGridDimX
+      (Nothing, Just 1) -> IdxVal (Just 1) (Just 1) TIFGridDimX
+      (Nothing, Just g) -> IdxVal (Just 1) (Just (fromIntegral g)) TIFGridDimX
+      (Nothing, Nothing) -> IdxVal (Just 1) Nothing TIFGridDimX
   SICUDAField i -> IdxVal (Just 0) (IntMap.lookup i (aeFieldHi env)) TIFArbitrary
   SIGlobalTid ->
-    let hi = case (sohKnownGridDimX (aeHints env), sohKnownBlockDimX (aeHints env)) of
+    let hi = case (effMaxGridDimX (aeHints env), sohKnownBlockDimX (aeHints env)) of
           (Just g, Just b) -> Just (fromIntegral (g * b) - 1)
           _ -> Nothing
      in IdxVal (Just 0) hi TIFGlobalTid
   SIGlobalThreads ->
-    case (sohKnownGridDimX (aeHints env), sohKnownBlockDimX (aeHints env)) of
-      (Just 1, Just b) -> IdxVal (Just (fromIntegral b)) (Just (fromIntegral b)) TIFGlobalThreads
-      (Just g, Just b) -> IdxVal (Just (fromIntegral b)) (Just (fromIntegral (g * b))) TIFGlobalThreads
-      (_, Just b) -> IdxVal (Just (fromIntegral b)) Nothing TIFGlobalThreads
+    case (sohKnownGridDimX (aeHints env), effMaxGridDimX (aeHints env), sohKnownBlockDimX (aeHints env)) of
+      (Just g, _, Just b) ->
+        let tot = fromIntegral (g * b)
+         in IdxVal (Just tot) (Just tot) TIFGlobalThreads
+      (Nothing, Just 1, Just b) ->
+        IdxVal (Just (fromIntegral b)) (Just (fromIntegral b)) TIFGlobalThreads
+      (Nothing, Just g, Just b) ->
+        IdxVal (Just (fromIntegral b)) (Just (fromIntegral (g * b))) TIFGlobalThreads
+      (_, _, Just b) -> IdxVal (Just (fromIntegral b)) Nothing TIFGlobalThreads
       _ -> IdxVal (Just 1) Nothing TIFGlobalThreads
   SIChunkLo n ->
     let hi = case n of
@@ -979,8 +1284,28 @@ evalIdxExp env e =
           idxConst (fromInteger n)
     _ -> case e of
       ExpVar _ (VarId (VarCUDAField i) _ _) -> evalIdxSym env (SICUDAField i)
-      ExpVar _ (VarId k _ _)
-        | Just iv <- Map.lookup k (aeIdxVars env) -> iv
+      ExpVar _ (VarId k _ _) ->
+        let ivVar = Map.findWithDefault idxTop k (aeIdxVars env)
+         in case Map.lookup k (aeSymInts env) of
+              Just si | si /= SIVar k ->
+                let ivSym = evalIdxSym env si
+                    lo = case (ivLo ivVar, ivLo ivSym) of
+                      (Just x, Just y) -> Just (max x y)
+                      (Just x, Nothing) -> Just x
+                      (Nothing, Just y) -> Just y
+                      (Nothing, Nothing) -> Nothing
+                    hi = case (ivHi ivVar, ivHi ivSym) of
+                      (Just x, Just y) -> Just (min x y)
+                      (Just x, Nothing) -> Just x
+                      (Nothing, Just y) -> Just y
+                      (Nothing, Nothing) -> Nothing
+                    form = if ivForm ivVar /= TIFArbitrary then ivForm ivVar else ivForm ivSym
+                 in IdxVal lo hi form
+              _ -> ivVar
+      ExpCondNode _ _ tE fE _ ->
+        let it = evalIdxExp env tE
+            if_ = evalIdxExp env fE
+         in IdxVal (min <$> ivLo it <*> ivLo if_) (max <$> ivHi it <*> ivHi if_) TIFArbitrary
       ExpOp _ tag _ _ _ args _ -> case (tag, args) of
         ("ExpIntegralCast.toIntegral", HCons x HNil) -> evalIdxExp env x
         ("coerceExpNewtype", HCons x HNil) -> evalIdxExp env x
@@ -1019,7 +1344,6 @@ addIdx a b =
           | n1 == n2 && w1 == w2 && w1 > 0 -> TIFCPUChunkedVecIdx n1 w1
         (TIFLinear w1 0 (TIFCPUChunkedVec n2 w2), TIFCPUChunkedLo n1)
           | n1 == n2 && w1 == w2 && w1 > 0 -> TIFCPUChunkedVecIdx n1 w1
-        (TIFBlockIdxX, _) -> TIFArbitrary
         (f, TIFConst c) | isThreadOwnedForm f -> TIFLinear 1 c f
         (TIFConst c, f) | isThreadOwnedForm f -> TIFLinear 1 c f
         (TIFLinear 1 0 TIFGlobalTid, _) | isNonNegStride TIFGlobalThreads b -> TIFGridStrided
@@ -1157,8 +1481,13 @@ bindRangeVar env loE hiE iv =
                   SIConst c | c >= w -> Just ((c `quot` w) - 1)
                   _ -> ivHiBound
              in (TIFCPUChunkedVec n w, Just 0, hiN)
-        | ivForm loIv == TIFThreadIdxX && isPlusOneOrMin loSym hiSym = (TIFThreadIdxX, ivLo loIv, ivHiBound)
-        | ivForm loIv == TIFGlobalTid && isPlusOneOrMin loSym hiSym = (TIFGlobalTid, ivLo loIv, ivHiBound)
+        | isPlusOneOrMin loSym hiSym && isThreadOwnedOrLin (ivForm loIv) =
+            let hiPlus1 = case (ivHi loIv, ivHiBound) of
+                  (Just a, Just b) -> Just (min a b)
+                  (Just a, Nothing) -> Just a
+                  (Nothing, Just b) -> Just b
+                  (Nothing, Nothing) -> Nothing
+             in (ivForm loIv, ivLo loIv, hiPlus1)
         | otherwise = (TIFRangeOf k, ivLo loIv, ivHiBound)
       ivVal = IdxVal loB hiB form
       env1 =
@@ -1168,14 +1497,23 @@ bindRangeVar env loE hiE iv =
           }
       pred' = case (form, ivHi hiIv) of
         (TIFGlobalTid, Just h) | h <= 1 -> refinePred (aePred env1) TPSingleThread
+        (TIFGridStrided, Just h) | h <= 1 -> refinePred (aePred env1) TPSingleThread
         (TIFGlobalTid, Just h)
           | Just bDim <- sohKnownBlockDimX (aeHints env1),
             h <= fromIntegral bDim ->
               refinePred (aePred env1) TPBlock0Only
+        (TIFGridStrided, Just h)
+          | Just bDim <- sohKnownBlockDimX (aeHints env1),
+            h <= fromIntegral bDim ->
+              refinePred (aePred env1) TPBlock0Only
         (TIFThreadIdxX, Just h) | h <= 1 -> refinePred (aePred env1) TPBlockLead
+        (TIFBlockStrided, Just h) | h <= 1 -> refinePred (aePred env1) TPBlockLead
         _ -> aePred env1
    in env1 {aePred = pred'}
   where
+    isThreadOwnedOrLin = \case
+      TIFLinear _ _ f -> isThreadOwnedForm f
+      f -> isThreadOwnedForm f
     isPlusOneOrMin loS = \case
       SIAdd a (SIConst 1) | a == loS -> True
       SIAdd (SIConst 1) a | a == loS -> True
@@ -1521,6 +1859,18 @@ basesMayAlias hints b1 b2 = case (b1, b2) of
   (PBUnknown, PBAlloc _) -> True
   (PBAlloc _, _) -> False
   (_, PBAlloc _) -> False
+  (PBPingPong id1 p1 bA1 _ bB1 _ sp1, PBPingPong id2 p2 bA2 _ bB2 _ _)
+    | id1 == id2 && p1 == p2 -> True
+    | id1 == id2 && p1 /= p2 -> sp1 /= maxBound
+    | otherwise ->
+        basesMayAlias hints bA1 bA2
+          || basesMayAlias hints bA1 bB2
+          || basesMayAlias hints bB1 bA2
+          || basesMayAlias hints bB1 bB2
+  (PBPingPong _ _ bA _ bB _ _, other) ->
+    basesMayAlias hints bA other || basesMayAlias hints bB other
+  (other, PBPingPong _ _ bA _ bB _ _) ->
+    basesMayAlias hints other bA || basesMayAlias hints other bB
   (PBUnknown, _) -> True
   (_, PBUnknown) -> True
   (PBParam i, PBParam j) -> i == j || not (sohDisjointParams hints)
@@ -1534,17 +1884,43 @@ eventsMayOverlap :: SyncOptHints -> MemEvent -> MemEvent -> Bool
 eventsMayOverlap hints u v
   | not (isWriteKind (meKind u) || isWriteKind (meKind v)) = False
   | not (basesMayAlias hints (meBase u) (meBase v)) = False
-  | meBase u == meBase v,
-    Just hi1 <- meByteHi u,
-    Just lo2 <- meByteLo v,
-    hi1 <= lo2 =
-      False
-  | meBase u == meBase v,
-    Just hi2 <- meByteHi v,
-    Just lo1 <- meByteLo u,
-    hi2 <= lo1 =
-      False
-  | otherwise = True
+  | otherwise = case (meBase u, meBase v) of
+      (PBPingPong id1 p1 _ _ _ _ sp1, PBPingPong id2 p2 _ _ _ _ _)
+        | id1 == id2 && p1 /= p2 ->
+            if sp1 == maxBound
+              then False
+              else case (meByteLo u, meByteHi u, meByteLo v, meByteHi v) of
+                (Just l1, Just h1, Just l2, Just h2)
+                  | l1 >= 0 && h1 <= sp1 && l2 >= 0 && h2 <= sp1 -> False
+                _ -> True
+        | id1 == id2 && p1 == p2 -> rangesOverlap u v
+        | otherwise ->
+            any (\u' -> any (eventsMayOverlap hints u') (expandPP v)) (expandPP u)
+      (PBPingPong {}, _) ->
+        any (\u' -> eventsMayOverlap hints u' v) (expandPP u)
+      (_, PBPingPong {}) ->
+        any (\v' -> eventsMayOverlap hints u v') (expandPP v)
+      _ -> rangesOverlap u v
+  where
+    rangesOverlap a b
+      | meBase a == meBase b,
+        Just hi1 <- meByteHi a,
+        Just lo2 <- meByteLo b,
+        hi1 <= lo2 =
+          False
+      | meBase a == meBase b,
+        Just hi2 <- meByteHi b,
+        Just lo1 <- meByteLo a,
+        hi2 <= lo1 =
+          False
+      | otherwise = True
+
+    expandPP ev = case meBase ev of
+      PBPingPong _ _ bA oA bB oB _ ->
+        [ ev {meBase = bA, meByteLo = (+ oA) <$> meByteLo ev, meByteHi = (+ oA) <$> meByteHi ev},
+          ev {meBase = bB, meByteLo = (+ oB) <$> meByteLo ev, meByteHi = (+ oB) <$> meByteHi ev}
+        ]
+      _ -> [ev]
 
 -- | Exact cross-thread hazard classification between two memory events.
 -- Returns 'Nothing' when no cross-thread synchronization is required,
@@ -1560,14 +1936,14 @@ hazardScope hints u v
   -- Shared memory with single-thread blocks is thread-private
   | isSharedBase (meBase u) && sohKnownBlockDimX hints == Just 1 = Nothing
   -- Single-thread grid overall: no cross-thread hazard anywhere
-  | sohKnownGridDimX hints == Just 1 && sohKnownBlockDimX hints == Just 1 = Nothing
+  | isSingleBlockGrid hints && sohKnownBlockDimX hints == Just 1 = Nothing
   -- Same-thread index ownership check on the exact same base
   | meBase u == meBase v && sameThreadAccess hints u v = Nothing
   -- Shared memory arena overlap is always intra-block
   | isSharedBase (meBase u) && isSharedBase (meBase v) =
       if sohKnownBlockDimX hints == Just 1 then Nothing else Just SyncBlock
   -- Both strictly in block 0, or known 1-block grid
-  | sohKnownGridDimX hints == Just 1 || (isBlock0Pred (meThreadPred u) && isBlock0Pred (meThreadPred v)) =
+  | isSingleBlockGrid hints || (isBlock0Pred (meThreadPred u) && isBlock0Pred (meThreadPred v)) =
       if sohKnownBlockDimX hints == Just 1 then Nothing else Just SyncBlock
   | otherwise = Just SyncGrid
   where
@@ -1639,7 +2015,7 @@ sameThreadAccess hints u v
             r1 + fromIntegral wLin <= a ->
               let isSmem = case base of PBShared {} -> True; _ -> False
                   bothBlock0 = (pConst == TPBlock0Only || pConst == TPSingleThread) && (pLin == TPBlock0Only || pLin == TPSingleThread)
-                  singleBlock = sohKnownGridDimX h == Just 1
+                  singleBlock = isSingleBlockGrid h
                in case f of
                     TIFGlobalTid -> pConst == TPSingleThread
                     TIFGridStrided -> pConst == TPSingleThread
@@ -1652,7 +2028,7 @@ formsSameThread :: SyncOptHints -> PtrBase -> ThreadPred -> ThreadIdxForm -> Thr
 formsSameThread hints base p1 f1 p2 f2 =
   let isSmem = case base of PBShared {} -> True; _ -> False
       bothBlock0 = (p1 == TPBlock0Only || p1 == TPSingleThread) && (p2 == TPBlock0Only || p2 == TPSingleThread)
-      singleBlock = sohKnownGridDimX hints == Just 1
+      singleBlock = isSingleBlockGrid hints
       isGridForm = \case
         TIFGlobalTid -> True
         TIFGridStrided -> True
@@ -1766,7 +2142,11 @@ itemRefAccesses = \case
     foldl' (\acc b -> unionPairs acc (blockRefAccesses b)) (Set.empty, Set.empty) [b2, b4, b8, b16, b32]
   where
     unionPairs (r1, w1) (r2, w2) = (Set.union r1 r2, Set.union w1 w2)
-    blockRefAccesses = foldl' (\acc it -> unionPairs acc (itemRefAccesses it)) (Set.empty, Set.empty)
+
+blockRefAccesses :: Block m e -> (Set.Set RefKey, Set.Set RefKey)
+blockRefAccesses = foldl' (\acc it -> unionPairs acc (itemRefAccesses it)) (Set.empty, Set.empty)
+  where
+    unionPairs (r1, w1) (r2, w2) = (Set.union r1 r2, Set.union w1 w2)
 
 blockHasSync :: Block m e -> Bool
 blockHasSync = any itemHasSync
@@ -1808,6 +2188,612 @@ itemHasBlockOrGridSync = \case
   ItemWithSharedArray _ _ b -> blockHasBlockOrGridSync b
   ItemWithStackBytes _ _ b -> blockHasBlockOrGridSync b
   ItemOptimalGang _ b2 b4 b8 b16 b32 -> any blockHasBlockOrGridSync [b2, b4, b8, b16, b32]
+
+blockAllDefinedVars :: Block m e -> Set.Set VarKey
+blockAllDefinedVars = foldl' (\acc it -> Set.union acc (itemAllDefinedVars it)) Set.empty
+
+itemAllDefinedVars :: ScopeItem m e -> Set.Set VarKey
+itemAllDefinedVars = \case
+  it@(ItemStm stm) -> case stm of
+    StmIf _ t f -> Set.union (blockAllDefinedVars t) (blockAllDefinedVars f)
+    StmWhile _ _ b -> blockAllDefinedVars b
+    StmRange _ _ _ iv b -> Set.insert (vidKey iv) (blockAllDefinedVars b)
+    StmSwitch _ cs defB ->
+      foldl' (\acc (_, b) -> Set.union acc (blockAllDefinedVars b)) (blockAllDefinedVars defB) cs
+    _ -> itemDefinedVars it
+  ItemWithRefPtr _ vid b -> Set.insert (vidKey vid) (blockAllDefinedVars b)
+  ItemWithString _ vid b -> Set.insert (vidKey vid) (blockAllDefinedVars b)
+  ItemWithSharedArray _ vid b -> Set.insert (vidKey vid) (blockAllDefinedVars b)
+  ItemWithStackBytes _ vid b -> Set.insert (vidKey vid) (blockAllDefinedVars b)
+  ItemOptimalGang _ b2 b4 b8 b16 b32 ->
+    Set.unions (map blockAllDefinedVars [b2, b4, b8, b16, b32])
+
+--------------------------------------------------------------------------------
+-- Phase B0: Identical-Guard Coalescing & Redundant Nested Guard Flattening
+--------------------------------------------------------------------------------
+
+data GuardKey
+  = GKVar !VarKey
+  | GKSym !SymBool
+  deriving stock (Eq, Ord)
+
+guardKeysOf :: AnaEnv -> CSEExp e Bool -> Set.Set GuardKey
+guardKeysOf env condE
+  | emHasTrapOrFix (expMeta condE) = Set.empty
+  | otherwise =
+      let sVar = maybe Set.empty (Set.singleton . GKVar) (varKeyOfExp condE)
+          sSym = case evalSymBool env condE of
+            SBOther -> Set.empty
+            SBConst _ -> Set.empty
+            sb -> Set.singleton (GKSym sb)
+       in Set.union sVar sSym
+
+samePureGuard :: AnaEnv -> CSEExp e Bool -> AnaEnv -> CSEExp e Bool -> Bool
+samePureGuard env1 c1 env2 c2 =
+  let k1 = guardKeysOf env1 c1
+      k2 = guardKeysOf env2 c2
+   in not (Set.null k1) && not (Set.disjoint k1 k2)
+
+-- | Merge adjacent identical-guard @StmIf@ statements (hoisting intervening pure
+-- non-trapping @StmLetM@ bindings) and flatten redundant nested identical guards.
+mergeGuardsBlock :: forall m e. SyncOptHints -> Block m e -> Block m e
+mergeGuardsBlock hints blk0 =
+  let env0 = initAnaEnv hints blk0
+   in snd (mergeInBlock env0 Set.empty blk0)
+  where
+    mergeInBlock :: AnaEnv -> Set.Set GuardKey -> Block m e -> (AnaEnv, Block m e)
+    mergeInBlock env active blk =
+      let (env', items') = mergeList env active (toList blk)
+       in (env', Seq.fromList items')
+
+    mergeList :: AnaEnv -> Set.Set GuardKey -> [ScopeItem m e] -> (AnaEnv, [ScopeItem m e])
+    mergeList env _ [] = (env, [])
+    mergeList env active (it : rest) = case it of
+      ItemStm (StmIf c t f)
+        | let gks = guardKeysOf env c,
+          not (Set.null gks),
+          not (Set.disjoint gks active) ->
+            -- Redundant nested identical guard: condition is provably True here.
+            let (envT, t') = mergeInBlock env active t
+                (envRest, rest') = mergeList envT active rest
+             in (envRest, toList t' ++ rest')
+        | Seq.null f,
+          let gks = guardKeysOf env c,
+          not (Set.null gks) ->
+            let activeIn = Set.union active gks
+                envIn = refineByCond env True c
+                (_, t1') = mergeInBlock envIn activeIn t
+                envAfter1 = clearWrittenRefConsts (snd (blockRefAccesses t1')) env
+                (envMerged, hoistedLets, mergedBody, afterRest) =
+                  absorbMatchingIfs env c gks activeIn envAfter1 (blockAllDefinedVars t1') t1' rest
+                (envEnd, rest') = mergeList envMerged active afterRest
+             in (envEnd, hoistedLets ++ [ItemStm (StmIf c mergedBody Seq.empty)] ++ rest')
+      _ ->
+        let (envNext, it') = mergeChild env active it
+            (envEnd, rest') = mergeList envNext active rest
+         in (envEnd, it' : rest')
+
+    absorbMatchingIfs ::
+      AnaEnv ->
+      CSEExp e Bool ->
+      Set.Set GuardKey ->
+      Set.Set GuardKey ->
+      AnaEnv ->
+      Set.Set VarKey ->
+      Block m e ->
+      [ScopeItem m e] ->
+      (AnaEnv, [ScopeItem m e], Block m e, [ScopeItem m e])
+    absorbMatchingIfs envBase c1 gks1 activeIn curEnv defsSoFar accT rest =
+      case splitPureLets curEnv defsSoFar [] rest of
+        Just (scanEnv, lets, ItemStm (StmIf c2 t2 f2), after2)
+          | Seq.null f2,
+            not (Set.disjoint gks1 (guardKeysOf scanEnv c2)) ->
+              let (_, t2') = mergeInBlock (refineByCond scanEnv True c1) activeIn t2
+                  accT' = accT <> t2'
+                  defs' = Set.union defsSoFar (blockAllDefinedVars t2')
+                  nextEnv = clearWrittenRefConsts (snd (blockRefAccesses t2')) scanEnv
+                  (envFinal, moreLets, bodyFinal, remRest) =
+                    absorbMatchingIfs envBase c1 gks1 activeIn nextEnv defs' accT' after2
+               in (envFinal, lets ++ moreLets, bodyFinal, remRest)
+        _ -> (curEnv, [], accT, rest)
+
+    splitPureLets ::
+      AnaEnv ->
+      Set.Set VarKey ->
+      [ScopeItem m e] ->
+      [ScopeItem m e] ->
+      Maybe (AnaEnv, [ScopeItem m e], ScopeItem m e, [ScopeItem m e])
+    splitPureLets _ _ _ [] = Nothing
+    splitPureLets scanEnv defsSoFar revLets (x : xs) = case x of
+      ItemStm (StmLetM vid _ rhs)
+        | not (emHasTrapOrFix (expMeta rhs)),
+          Set.disjoint (emFreeVars (expMeta rhs)) defsSoFar ->
+            splitPureLets (bindPureVar scanEnv vid rhs) defsSoFar (x : revLets) xs
+      ItemStm StmIf {} -> Just (scanEnv, reverse revLets, x, xs)
+      _ -> Nothing
+
+    mergeChild :: AnaEnv -> Set.Set GuardKey -> ScopeItem m e -> (AnaEnv, ScopeItem m e)
+    mergeChild env active it = case it of
+      ItemStm stm -> case stm of
+        StmLetM vid _ rhs -> (bindPureVar env vid rhs, it)
+        StmEffectVal vid eff args _ -> (bindEffectVal env vid eff args, it)
+        StmNewRef ref mbInit -> (updateRefConstInt env ref mbInit, it)
+        StmReadRef vid ref -> (bindReadRefVar env vid ref, it)
+        StmWriteRef ref valE -> (updateRefConstInt env ref (Just valE), it)
+        StmIf c t f ->
+          let gks = guardKeysOf env c
+              (_, t') = mergeInBlock (refineByCond env True c) (Set.union active gks) t
+              (_, f') = mergeInBlock (refineByCond env False c) active f
+              env' = clearWrittenRefConsts (Set.union (snd (blockRefAccesses t')) (snd (blockRefAccesses f'))) env
+           in (env', ItemStm (StmIf c t' f'))
+        StmWhile c r b ->
+          let envCleared = clearWrittenRefConsts (snd (blockRefAccesses b)) env
+              (_, b') = mergeInBlock envCleared active b
+           in (envCleared, ItemStm (StmWhile c r b'))
+        StmRange h lo hi iv b ->
+          let envCleared = clearWrittenRefConsts (snd (blockRefAccesses b)) env
+              envB = bindRangeVar envCleared lo hi iv
+              (_, b') = mergeInBlock envB active b
+           in (envCleared, ItemStm (StmRange h lo hi iv b'))
+        StmSwitch tag cs defB ->
+          let wrs = Set.unions (snd (blockRefAccesses defB) : [snd (blockRefAccesses b) | (_, b) <- cs])
+              env' = clearWrittenRefConsts wrs env
+              (_, defB') = mergeInBlock env active defB
+              cs' = [(k, snd (mergeInBlock env active b)) | (k, b) <- cs]
+           in (env', ItemStm (StmSwitch tag cs' defB'))
+        StmComputedGoto {} -> (env {aeRefConstInts = Map.empty}, it)
+        _ -> (env, it)
+      ItemWithRefPtr r vid b ->
+        let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
+            (envOut, b') = mergeInBlock envIn active b
+         in (exitTransparentScope env (vidKey vid) envOut, ItemWithRefPtr r vid b')
+      ItemWithString s vid b ->
+        let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
+            (envOut, b') = mergeInBlock envIn active b
+         in (exitTransparentScope env (vidKey vid) envOut, ItemWithString s vid b')
+      ItemWithSharedArray (pn :: Proxy n) (vid :: VarId e (Ptr a)) b ->
+        let off0 = aeSmemOff env
+            sz = sharedArrayBytes pn (Proxy @a)
+            envIn =
+              env
+                { aeSmemOff = off0 + sz,
+                  aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBShared off0 (off0 + sz)) (idxConst 0))) (aePtrVars env)
+                }
+            (envOut, b') = mergeInBlock envIn active b
+         in (exitTransparentScope env (vidKey vid) envOut, ItemWithSharedArray pn vid b')
+      ItemWithStackBytes nb vid b ->
+        let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
+            (envOut, b') = mergeInBlock envIn active b
+         in (exitTransparentScope env (vidKey vid) envOut, ItemWithStackBytes nb vid b')
+      ItemOptimalGang tr b2 b4 b8 b16 b32 ->
+        let bs = [b2, b4, b8, b16, b32]
+            env' = clearWrittenRefConsts (Set.unions (map (snd . blockRefAccesses) bs)) env
+         in ( env',
+              ItemOptimalGang
+                tr
+                (snd (mergeInBlock env active b2))
+                (snd (mergeInBlock env active b4))
+                (snd (mergeInBlock env active b8))
+                (snd (mergeInBlock env active b16))
+                (snd (mergeInBlock env active b32))
+            )
+
+--------------------------------------------------------------------------------
+-- Phase B0.5: General Lead-Thread Serial Loop Collapse
+--------------------------------------------------------------------------------
+
+-- | Collapse @StmWhile@/@StmRange@ loops that contain internal barriers when
+-- all memory writes are guarded by a single loop-invariant lead-thread guard,
+-- all non-guarded control/ref expressions are thread-uniform, no collective/
+-- opaque/shared-memory operations appear, and all written local refs are dead
+-- after the loop. Wraps the barrier-free loop inside @if (leadGuard)@ framed
+-- by a leading and trailing barrier (which Phase C+D eliminates if unneeded).
+collapseLeadLoopsBlock :: forall m e. SyncOptHints -> Bool -> Block m e -> Block m e
+collapseLeadLoopsBlock hints _isRoot blk0 =
+  let env0 = initAnaEnv hints blk0
+      nonUBlock0 = Set.fromList [VarCUDAField 6, VarCUDAField 7, VarCUDAField 8]
+      nonUGrid0 = Set.fromList [VarCUDAField 0, VarCUDAField 1, VarCUDAField 2, VarCUDAField 6, VarCUDAField 7, VarCUDAField 8]
+      (_, _, _, _, _, blk') = collapseBlock env0 nonUBlock0 nonUGrid0 Set.empty Set.empty Set.empty blk0
+   in blk'
+  where
+    collapseBlock ::
+      AnaEnv ->
+      Set.Set VarKey ->
+      Set.Set VarKey ->
+      Set.Set RefKey ->
+      Set.Set RefKey ->
+      Set.Set RefKey ->
+      Block m e ->
+      (AnaEnv, Set.Set VarKey, Set.Set VarKey, Set.Set RefKey, Set.Set RefKey, Block m e)
+    collapseBlock env nuB nuG nurB nurG liveAfter blk =
+      let (env', nuB', nuG', nurB', nurG', items') = collapseList env nuB nuG nurB nurG liveAfter (toList blk)
+       in (env', nuB', nuG', nurB', nurG', Seq.fromList items')
+
+    collapseList ::
+      AnaEnv ->
+      Set.Set VarKey ->
+      Set.Set VarKey ->
+      Set.Set RefKey ->
+      Set.Set RefKey ->
+      Set.Set RefKey ->
+      [ScopeItem m e] ->
+      (AnaEnv, Set.Set VarKey, Set.Set VarKey, Set.Set RefKey, Set.Set RefKey, [ScopeItem m e])
+    collapseList env nuB nuG nurB nurG _ [] = (env, nuB, nuG, nurB, nurG, [])
+    collapseList env nuB nuG nurB nurG liveAfter items@(it : rest) =
+      let restLive = Set.union liveAfter (fst (blockRefAccesses (Seq.fromList rest)))
+       in case tryCollapseLeadLoop env nuB nuG nurB nurG liveAfter items of
+            Just (collapsedItems, remItems) ->
+              let (envAfter, _) = foldl' (\(eA, _) x -> collectItemEvents eA x) (env, []) collapsedItems
+                  (envEnd, nuB', nuG', nurB', nurG', rem') = collapseList envAfter nuB nuG nurB nurG liveAfter remItems
+               in (envEnd, nuB', nuG', nurB', nurG', collapsedItems ++ rem')
+            Nothing ->
+              let (envNext, nuB', nuG', nurB', nurG', it') =
+                    collapseChild env nuB nuG nurB nurG restLive it
+                  (envEnd, nuB'', nuG'', nurB'', nurG'', rest') = collapseList envNext nuB' nuG' nurB' nurG' liveAfter rest
+               in (envEnd, nuB'', nuG'', nurB'', nurG'', it' : rest')
+
+    tryCollapseLeadLoop ::
+      AnaEnv ->
+      Set.Set VarKey ->
+      Set.Set VarKey ->
+      Set.Set RefKey ->
+      Set.Set RefKey ->
+      Set.Set RefKey ->
+      [ScopeItem m e] ->
+      Maybe ([ScopeItem m e], [ScopeItem m e])
+    tryCollapseLeadLoop env nuB nuG nurB nurG liveAfter items = do
+      -- Optionally gather immediately preceding StmNewRef items before a loop
+      let (preRefs, afterPre) = span isNewRefItem items
+      (loopItem, body, remItems) <- case afterPre of
+        (li@(ItemStm (StmWhile _ _ b)) : rs) | blockHasSync b -> Just (li, b, rs)
+        (li@(ItemStm (StmRange _ _ _ _ b)) : rs) | blockHasSync b -> Just (li, b, rs)
+        _ -> Nothing
+      let liveAfterLoop = Set.union liveAfter (fst (blockRefAccesses (Seq.fromList remItems)))
+      -- Only absorb preRefs that are dead after the loop; leave others outside
+      let (keptOutside, absorbedPre) =
+            span (\rIt -> not (Set.disjoint (snd (itemRefAccesses rIt)) liveAfterLoop)) preRefs
+      -- Ensure loopItem + absorbedPre write only local refs dead after the loop
+      let writtenRefs = Set.unions (snd (itemRefAccesses loopItem) : map (snd . itemRefAccesses) absorbedPre)
+      if not (Set.disjoint writtenRefs liveAfterLoop)
+        then Nothing
+        else pure ()
+      if not (all isLocalRefKey (Set.toList writtenRefs))
+        then Nothing
+        else pure ()
+      -- Collect max sync scope and ensure no forbidden ops inside body
+      (maxSk, mkSync) <- inspectLoopSyncsAndSafety body
+      let nu = if maxSk == SyncGrid then nuG else nuB
+          nur = if maxSk == SyncGrid then nurG else nurB
+      -- Check preRefs init expressions are uniform
+      if not (all (newRefIsUniform nu) absorbedPre)
+        then Nothing
+        else pure ()
+      -- Find a candidate loop-invariant lead-thread guard inside body
+      let bodyDefs = blockAllDefinedVars body
+      (leadC, mkIf) <- findLeadGuard env maxSk bodyDefs body
+      -- Verify loop headers and body are uniform outside samePureGuard leadC
+      let envCleared = clearWrittenRefConsts (snd (blockRefAccesses body)) env
+      if not (checkLoopItemUniform envCleared nu nur leadC loopItem)
+        then Nothing
+        else pure ()
+      let bodyStripped = stripSyncsItem loopItem
+          wrapped = mkIf leadC (Seq.fromList (absorbedPre ++ [bodyStripped])) Seq.empty
+       in Just (keptOutside ++ [mkSync maxSk, wrapped, mkSync maxSk], remItems)
+
+    isNewRefItem :: ScopeItem m e -> Bool
+    isNewRefItem (ItemStm (StmNewRef {})) = True
+    isNewRefItem _ = False
+
+    isLocalRefKey :: RefKey -> Bool
+    isLocalRefKey (RefLocal _) = True
+    isLocalRefKey _ = False
+
+    newRefIsUniform :: Set.Set VarKey -> ScopeItem m e -> Bool
+    newRefIsUniform nu = \case
+      ItemStm (StmNewRef _ Nothing) -> True
+      ItemStm (StmNewRef _ (Just e)) -> Set.disjoint (emFreeVars (expMeta e)) nu
+      _ -> False
+
+    inspectLoopSyncsAndSafety :: Block m e -> Maybe (SyncKind, SyncKind -> ScopeItem m e)
+    inspectLoopSyncsAndSafety blk = case goBlock blk Nothing of
+      Just (Just res) -> Just res
+      _ -> Nothing
+      where
+        goBlock ::
+          Block m e ->
+          Maybe (SyncKind, SyncKind -> ScopeItem m e) ->
+          Maybe (Maybe (SyncKind, SyncKind -> ScopeItem m e))
+        goBlock b acc = foldlM' goItem acc (toList b)
+        goItem ::
+          Maybe (SyncKind, SyncKind -> ScopeItem m e) ->
+          ScopeItem m e ->
+          Maybe (Maybe (SyncKind, SyncKind -> ScopeItem m e))
+        goItem acc = \case
+          ItemStm stm -> case stm of
+            StmSync sk ->
+              let eff = effectiveSyncKind sk
+                  mkS k = ItemStm (StmSync k)
+                  acc' = case acc of
+                    Nothing -> Just (eff, mkS)
+                    Just (prev, mk) -> Just (max prev eff, mk)
+               in Just acc'
+            StmEffectVal _ EffWarp _ _ -> Nothing
+            StmEffectUnit EffWarp _ _ -> Nothing
+            StmEffectVal _ EffOpaque _ _ -> Nothing
+            StmEffectUnit EffOpaque _ _ -> Nothing
+            StmEffectVal _ EffAlloc _ _ -> Nothing
+            StmEffectUnit EffAlloc _ _ -> Nothing
+            StmEffectVal _ (EffFree _) _ _ -> Nothing
+            StmEffectUnit (EffFree _) _ _ -> Nothing
+            StmComputedGoto {} -> Nothing
+            StmFixCall {} -> Nothing
+            StmIf _ t f -> goBlock t acc >>= goBlock f
+            StmWhile _ _ b -> goBlock b acc
+            StmRange _ _ _ _ b -> goBlock b acc
+            StmSwitch _ cs defB -> goBlock defB acc >>= \a -> foldlM' (\a' (_, cb) -> goBlock cb a') a cs
+            _ -> Just acc
+          ItemWithSharedArray {} -> Nothing
+          ItemWithRefPtr {} -> Nothing
+          ItemWithString {} -> Nothing
+          ItemWithStackBytes {} -> Nothing
+          ItemOptimalGang {} -> Nothing
+
+    findLeadGuard ::
+      AnaEnv ->
+      SyncKind ->
+      Set.Set VarKey ->
+      Block m e ->
+      Maybe (CSEExp e Bool, CSEExp e Bool -> Block m e -> Block m e -> ScopeItem m e)
+    findLeadGuard env maxSk bodyDefs = goBlk
+      where
+        goBlk b = firstJust (map goIt (toList b))
+        goIt = \case
+          ItemStm (StmIf c t f)
+            | Seq.null f,
+              not (emHasTrapOrFix (expMeta c)),
+              Set.disjoint (emFreeVars (expMeta c)) bodyDefs,
+              not (Set.null (guardKeysOf env c)),
+              let pTrue = aePred (refineByCond env True c),
+              if maxSk == SyncGrid
+                then pTrue == TPSingleThread
+                else pTrue == TPSingleThread || pTrue == TPBlockLead ->
+                  Just (c, \cond tb fb -> ItemStm (StmIf cond tb fb))
+            | otherwise -> firstJust [goBlk t, goBlk f]
+          ItemStm (StmWhile _ _ b) -> goBlk b
+          ItemStm (StmRange _ _ _ _ b) -> goBlk b
+          ItemStm (StmSwitch _ cs defB) -> firstJust (goBlk defB : map (goBlk . snd) cs)
+          _ -> Nothing
+
+        firstJust [] = Nothing
+        firstJust (Just x : _) = Just x
+        firstJust (Nothing : xs) = firstJust xs
+
+    checkLoopItemUniform ::
+      AnaEnv ->
+      Set.Set VarKey ->
+      Set.Set RefKey ->
+      CSEExp e Bool ->
+      ScopeItem m e ->
+      Bool
+    checkLoopItemUniform env nu0 nur0 leadC = \case
+      ItemStm (StmWhile cond condRef body) ->
+        Set.disjoint (emFreeVars (expMeta cond)) nu0
+          && not (Set.member (cseRefKey condRef) nur0)
+          && isJust (checkBlockUniform env nu0 nur0 body)
+      ItemStm (StmRange _ lo hi _ body) ->
+        Set.disjoint (emFreeVars (expMeta lo)) nu0
+          && Set.disjoint (emFreeVars (expMeta hi)) nu0
+          && isJust (checkBlockUniform env nu0 nur0 body)
+      _ -> False
+      where
+        isJust (Just _) = True
+        isJust Nothing = False
+
+        checkBlockUniform ::
+          AnaEnv ->
+          Set.Set VarKey ->
+          Set.Set RefKey ->
+          Block m e ->
+          Maybe (AnaEnv, Set.Set VarKey, Set.Set RefKey)
+        checkBlockUniform e0 nu nur = foldlM' checkIt (e0, nu, nur) . toList
+
+        checkIt (e, nu, nur) = \case
+          ItemStm stm -> case stm of
+            StmLetM vid _ rhs ->
+              let nu' = if Set.disjoint (emFreeVars (expMeta rhs)) nu then nu else Set.insert (vidKey vid) nu
+               in Just (bindPureVar e vid rhs, nu', nur)
+            StmEffectVal vid eff args _ -> case eff of
+              EffNone ->
+                let nu' = if Set.disjoint (hargsFreeVars args) nu then nu else Set.insert (vidKey vid) nu
+                 in Just (bindEffectVal e vid eff args, nu', nur)
+              EffMem ops | all (\op -> amoKind op == MARead) ops ->
+                let nu' = if Set.disjoint (hargsFreeVars args) nu then nu else Set.insert (vidKey vid) nu
+                 in Just (bindEffectVal e vid eff args, nu', nur)
+              _ -> Nothing
+            StmEffectUnit eff _ _ -> case eff of
+              EffNone -> Just (e, nu, nur)
+              EffMem ops | all (\op -> amoKind op == MARead) ops -> Just (e, nu, nur)
+              _ -> Nothing
+            StmNewRef r mbInit ->
+              case mbInit of
+                Nothing -> Just (updateRefConstInt e r Nothing, nu, nur)
+                Just initE
+                  | Set.disjoint (emFreeVars (expMeta initE)) nu ->
+                      Just (updateRefConstInt e r (Just initE), nu, nur)
+                  | otherwise -> Nothing
+            StmReadRef vid r ->
+              let nu' = if Set.member (cseRefKey r) nur then Set.insert (vidKey vid) nu else nu
+               in Just (bindReadRefVar e vid r, nu', nur)
+            StmWriteRef r valE
+              | Set.disjoint (emFreeVars (expMeta valE)) nu ->
+                  Just (updateRefConstInt e r (Just valE), nu, nur)
+              | otherwise -> Nothing
+            StmIf c t f
+              | Seq.null f,
+                samePureGuard env leadC e c ->
+                  -- Inside lead-thread branch: memory writes allowed; forbid writing outer refs
+                  let innerNew = blockNewRefs t
+                      innerWr = snd (blockRefAccesses t)
+                   in if Set.isSubsetOf innerWr innerNew
+                        then Just (e, nu, nur)
+                        else Nothing
+              | Set.disjoint (emFreeVars (expMeta c)) nu -> do
+                  (_, nuT, nurT) <- checkBlockUniform (refineByCond e True c) nu nur t
+                  (_, nuF, nurF) <- checkBlockUniform (refineByCond e False c) nu nur f
+                  let e' = clearWrittenRefConsts (Set.union (snd (blockRefAccesses t)) (snd (blockRefAccesses f))) e
+                  Just (e', Set.union nuT nuF, Set.union nurT nurF)
+              | otherwise -> Nothing
+            StmWhile c r b
+              | Set.disjoint (emFreeVars (expMeta c)) nu,
+                not (Set.member (cseRefKey r) nur) -> do
+                  let eCleared = clearWrittenRefConsts (snd (blockRefAccesses b)) e
+                  (_, nuB', nurB') <- checkBlockUniform eCleared nu nur b
+                  if Set.member (cseRefKey r) nurB'
+                    then Nothing
+                    else Just (eCleared, nuB', nurB')
+              | otherwise -> Nothing
+            StmRange _ lo hi iv b
+              | Set.disjoint (emFreeVars (expMeta lo)) nu,
+                Set.disjoint (emFreeVars (expMeta hi)) nu -> do
+                  let eCleared = clearWrittenRefConsts (snd (blockRefAccesses b)) e
+                      eB = bindRangeVar eCleared lo hi iv
+                  (_, nuB', nurB') <- checkBlockUniform eB nu nur b
+                  Just (eCleared, nuB', nurB')
+              | otherwise -> Nothing
+            StmSwitch tag cs defB
+              | Set.disjoint (emFreeVars (expMeta tag)) nu -> do
+                  (_, nuD, nurD) <- checkBlockUniform e nu nur defB
+                  resCs <- mapM (\(_, cb) -> checkBlockUniform e nu nur cb) cs
+                  let nuAll = Set.unions (nuD : [n | (_, n, _) <- resCs])
+                      nurAll = Set.unions (nurD : [nr | (_, _, nr) <- resCs])
+                      wrs = Set.unions (snd (blockRefAccesses defB) : [snd (blockRefAccesses cb) | (_, cb) <- cs])
+                  Just (clearWrittenRefConsts wrs e, nuAll, nurAll)
+              | otherwise -> Nothing
+            StmSync {} -> Just (e, nu, nur)
+            StmCUDAAsk {} -> Just (e, nu, nur)
+            _ -> Nothing
+          _ -> Nothing
+
+    stripSyncsBlock :: Block m e -> Block m e
+    stripSyncsBlock = Seq.fromList . concatMap stripSyncsList . toList
+
+    stripSyncsList :: ScopeItem m e -> [ScopeItem m e]
+    stripSyncsList = \case
+      ItemStm (StmSync {}) -> []
+      other -> [stripSyncsItem other]
+
+    stripSyncsItem :: ScopeItem m e -> ScopeItem m e
+    stripSyncsItem = \case
+      ItemStm stm -> ItemStm $ case stm of
+        StmIf c t f -> StmIf c (stripSyncsBlock t) (stripSyncsBlock f)
+        StmWhile c r b -> StmWhile c r (stripSyncsBlock b)
+        StmRange h lo hi iv b -> StmRange h lo hi iv (stripSyncsBlock b)
+        StmSwitch tag cs defB ->
+          StmSwitch tag [(k, stripSyncsBlock cb) | (k, cb) <- cs] (stripSyncsBlock defB)
+        other -> other
+      other -> other
+
+    collapseChild ::
+      AnaEnv ->
+      Set.Set VarKey ->
+      Set.Set VarKey ->
+      Set.Set RefKey ->
+      Set.Set RefKey ->
+      Set.Set RefKey ->
+      ScopeItem m e ->
+      (AnaEnv, Set.Set VarKey, Set.Set VarKey, Set.Set RefKey, Set.Set RefKey, ScopeItem m e)
+    collapseChild env nuB nuG nurB nurG liveAfter it = case it of
+      ItemStm stm -> case stm of
+        StmLetM vid _ rhs ->
+          let fvs = emFreeVars (expMeta rhs)
+              nuB' = if Set.disjoint fvs nuB then nuB else Set.insert (vidKey vid) nuB
+              nuG' = if Set.disjoint fvs nuG then nuG else Set.insert (vidKey vid) nuG
+           in (bindPureVar env vid rhs, nuB', nuG', nurB, nurG, it)
+        StmEffectVal vid eff args _ ->
+          let fvs = hargsFreeVars args
+              nuB' = if Set.disjoint fvs nuB then nuB else Set.insert (vidKey vid) nuB
+              nuG' = if Set.disjoint fvs nuG then nuG else Set.insert (vidKey vid) nuG
+           in (bindEffectVal env vid eff args, nuB', nuG', nurB, nurG, it)
+        StmNewRef r mbInit ->
+          let fvs = maybe Set.empty (emFreeVars . expMeta) mbInit
+              nurB' = if Set.disjoint fvs nuB then nurB else Set.insert (cseRefKey r) nurB
+              nurG' = if Set.disjoint fvs nuG then nurG else Set.insert (cseRefKey r) nurG
+           in (updateRefConstInt env r mbInit, nuB, nuG, nurB', nurG', it)
+        StmReadRef vid r ->
+          let nuB' = if Set.member (cseRefKey r) nurB then Set.insert (vidKey vid) nuB else nuB
+              nuG' = if Set.member (cseRefKey r) nurG then Set.insert (vidKey vid) nuG else nuG
+           in (bindReadRefVar env vid r, nuB', nuG', nurB, nurG, it)
+        StmWriteRef r valE ->
+          let fvs = emFreeVars (expMeta valE)
+              nurB' = if Set.disjoint fvs nuB then nurB else Set.insert (cseRefKey r) nurB
+              nurG' = if Set.disjoint fvs nuG then nurG else Set.insert (cseRefKey r) nurG
+           in (updateRefConstInt env r (Just valE), nuB, nuG, nurB', nurG', it)
+        StmIf c t f ->
+          let cFvs = emFreeVars (expMeta c)
+              wrs = Set.union (snd (blockRefAccesses t)) (snd (blockRefAccesses f))
+              nurB' = if Set.disjoint cFvs nuB then nurB else Set.union nurB wrs
+              nurG' = if Set.disjoint cFvs nuG then nurG else Set.union nurG wrs
+              (_, _, _, _, _, t') = collapseBlock (refineByCond env True c) nuB nuG nurB' nurG' liveAfter t
+              (_, _, _, _, _, f') = collapseBlock (refineByCond env False c) nuB nuG nurB' nurG' liveAfter f
+              env' = clearWrittenRefConsts wrs env
+           in (env', nuB, nuG, nurB', nurG', ItemStm (StmIf c t' f'))
+        StmWhile c r b ->
+          let wrs = snd (blockRefAccesses b)
+              envCleared = clearWrittenRefConsts wrs env
+              innerLive = Set.union liveAfter (fst (blockRefAccesses b))
+              (_, _, _, _, _, b') = collapseBlock envCleared nuB nuG nurB nurG innerLive b
+           in (envCleared, nuB, nuG, nurB, nurG, ItemStm (StmWhile c r b'))
+        StmRange h lo hi iv b ->
+          let wrs = snd (blockRefAccesses b)
+              envCleared = clearWrittenRefConsts wrs env
+              envB = bindRangeVar envCleared lo hi iv
+              loHiFvs = Set.union (emFreeVars (expMeta lo)) (emFreeVars (expMeta hi))
+              nuB' = if Set.disjoint loHiFvs nuB then nuB else Set.insert (vidKey iv) nuB
+              nuG' = if Set.disjoint loHiFvs nuG then nuG else Set.insert (vidKey iv) nuG
+              innerLive = Set.union liveAfter (fst (blockRefAccesses b))
+              (_, _, _, _, _, b') = collapseBlock envB nuB' nuG' nurB nurG innerLive b
+           in (envCleared, nuB, nuG, nurB, nurG, ItemStm (StmRange h lo hi iv b'))
+        StmSwitch tag cs defB ->
+          let wrs = Set.unions (snd (blockRefAccesses defB) : [snd (blockRefAccesses b) | (_, b) <- cs])
+              env' = clearWrittenRefConsts wrs env
+              (_, _, _, _, _, defB') = collapseBlock env nuB nuG nurB nurG liveAfter defB
+              cs' = [(k, let (_, _, _, _, _, cb') = collapseBlock env nuB nuG nurB nurG liveAfter b in cb') | (k, b) <- cs]
+           in (env', nuB, nuG, nurB, nurG, ItemStm (StmSwitch tag cs' defB'))
+        StmComputedGoto {} -> (env {aeRefConstInts = Map.empty}, nuB, nuG, nurB, nurG, it)
+        _ -> (env, nuB, nuG, nurB, nurG, it)
+      ItemWithRefPtr r vid b ->
+        let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
+            (envOut, nuB', nuG', nurB', nurG', b') = collapseBlock envIn nuB nuG nurB nurG liveAfter b
+         in (exitTransparentScope env (vidKey vid) envOut, nuB', nuG', nurB', nurG', ItemWithRefPtr r vid b')
+      ItemWithString s vid b ->
+        let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
+            (envOut, nuB', nuG', nurB', nurG', b') = collapseBlock envIn nuB nuG nurB nurG liveAfter b
+         in (exitTransparentScope env (vidKey vid) envOut, nuB', nuG', nurB', nurG', ItemWithString s vid b')
+      ItemWithSharedArray (pn :: Proxy n) (vid :: VarId e (Ptr a)) b ->
+        let off0 = aeSmemOff env
+            sz = sharedArrayBytes pn (Proxy @a)
+            envIn =
+              env
+                { aeSmemOff = off0 + sz,
+                  aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBShared off0 (off0 + sz)) (idxConst 0))) (aePtrVars env)
+                }
+            (envOut, nuB', nuG', nurB', nurG', b') = collapseBlock envIn nuB nuG nurB nurG liveAfter b
+         in (exitTransparentScope env (vidKey vid) envOut, nuB', nuG', nurB', nurG', ItemWithSharedArray pn vid b')
+      ItemWithStackBytes nb vid b ->
+        let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
+            (envOut, nuB', nuG', nurB', nurG', b') = collapseBlock envIn nuB nuG nurB nurG liveAfter b
+         in (exitTransparentScope env (vidKey vid) envOut, nuB', nuG', nurB', nurG', ItemWithStackBytes nb vid b')
+      ItemOptimalGang tr b2 b4 b8 b16 b32 ->
+        let bs = [b2, b4, b8, b16, b32]
+            env' = clearWrittenRefConsts (Set.unions (map (snd . blockRefAccesses) bs)) env
+            runB b = let (_, _, _, _, _, b') = collapseBlock env nuB nuG nurB nurG liveAfter b in b'
+         in ( env',
+              nuB,
+              nuG,
+              nurB,
+              nurG,
+              ItemOptimalGang tr (runB b2) (runB b4) (runB b8) (runB b16) (runB b32)
+            )
 
 --------------------------------------------------------------------------------
 -- Phase B1: Shared-Memory Scope Widening / Arena Coloring
@@ -1879,9 +2865,30 @@ widenSharedArraysBlock hints curOff blk = Seq.fromList (goList (toList blk))
                 newMaxPeak
                 after
         _ ->
-          let innerOpt = widenSharedArraysBlock hints (curOff + usedBytes) accBody
+          let (accBody', rest') = absorbTrailingConsumers accBody rest
+              innerOpt = widenSharedArraysBlock hints (curOff + usedBytes) accBody'
               wrapped = applySharedWrappers wrappers innerOpt
-           in (wrapped, rest)
+           in (wrapped, rest')
+
+    -- Absorb immediately following non-shared-allocating, non-barrier items up
+    -- through the last consumer of a variable defined inside the shared scope
+    -- (adds 0 bytes to smem peak and enables Phase B2 load sinking across the
+    -- closing boundary of 'ItemWithSharedArray', e.g. block-reduce broadcasts).
+    absorbTrailingConsumers :: Block m e -> [ScopeItem m e] -> (Block m e, [ScopeItem m e])
+    absorbTrailingConsumers accBody rest =
+      let cand = takeWhile (\it -> canCrossForSmemWidening it && itemSmemPeak it == 0) rest
+          initDefs = blockAllDefinedVars accBody
+          findLastUse _ _ lastHit [] = lastHit
+          findLastUse !idx defs lastHit (x : xs) =
+            let uses = not (Set.disjoint (itemFreeVars x) defs)
+                defs' = if uses then Set.union defs (itemAllDefinedVars x) else defs
+                lastHit' = if uses then Just idx else lastHit
+             in findLastUse (idx + 1) defs' lastHit' xs
+       in case findLastUse (0 :: Int) initDefs Nothing cand of
+            Nothing -> (accBody, rest)
+            Just lastIdx ->
+              let (absorbed, remRest) = splitAt (lastIdx + 1) rest
+               in (accBody <> Seq.fromList absorbed, remRest)
 
     -- Find the next sibling 'ItemWithSharedArray' separated only by safe
     -- non-barrier, non-control-fence items.
@@ -1981,33 +2988,56 @@ collectItemEvents env = \case
       (bindEffectVal env vid eff args, effectEvents env eff args)
     StmEffectUnit eff args _ ->
       (env, effectEvents env eff args)
-    StmNewRef {} -> (env, [])
-    StmReadRef vid ref
-      | isPtrTypeRep (vidTypeRep vid) ->
-          let pv = Map.findWithDefault unknownPtrSet (cseRefKey ref) (aeRefPtrs env)
-           in (env {aePtrVars = Map.insert (vidKey vid) pv (aePtrVars env)}, [])
-      | otherwise -> (env, [])
-    StmWriteRef {} -> (env, [])
+    StmNewRef ref mbInit ->
+      (updateRefConstInt env ref mbInit, [])
+    StmReadRef vid ref ->
+      (bindReadRefVar env vid ref, [])
+    StmWriteRef ref valE ->
+      (updateRefConstInt env ref (Just valE), [])
     StmIf cond t f ->
       let envT = refineByCond env True cond
           envF = refineByCond env False cond
-       in (env, collectBlockAllEvents envT t ++ collectBlockAllEvents envF f)
-    StmWhile _ _ b -> (env, collectBlockAllEvents env b)
+          env' = clearWrittenRefConsts (Set.union (snd (blockRefAccesses t)) (snd (blockRefAccesses f))) env
+       in (env', collectBlockAllEvents envT t ++ collectBlockAllEvents envF f)
+    StmWhile _ _ b ->
+      let envCleared = clearWrittenRefConsts (snd (blockRefAccesses b)) env
+          (pids, ppMap) = detectLoopPingPong envCleared b
+          pidSet = IntSet.fromList pids
+          envLoop =
+            if Map.null ppMap
+              then envCleared
+              else envCleared {aeLoopPingPong = Map.union ppMap (aeLoopPingPong envCleared)}
+          evsRaw = collectBlockAllEvents envLoop b
+          evs = if IntSet.null pidSet then evsRaw else concatMap (demotePingPongEvent pidSet) evsRaw
+       in (envCleared, evs)
     StmRange _ lo hi iv b ->
-      let envB = bindRangeVar env lo hi iv
-       in (env, collectBlockAllEvents envB b)
+      let envCleared = clearWrittenRefConsts (snd (blockRefAccesses b)) env
+          envB = bindRangeVar envCleared lo hi iv
+          (pids, ppMap) = detectLoopPingPong envB b
+          pidSet = IntSet.fromList pids
+          envLoop =
+            if Map.null ppMap
+              then envB
+              else envB {aeLoopPingPong = Map.union ppMap (aeLoopPingPong envB)}
+          evsRaw = collectBlockAllEvents envLoop b
+          evs = if IntSet.null pidSet then evsRaw else concatMap (demotePingPongEvent pidSet) evsRaw
+       in (envCleared, evs)
     StmSwitch _ cs defB ->
-      (env, collectBlockAllEvents env defB ++ concatMap (collectBlockAllEvents env . snd) cs)
-    StmComputedGoto {} -> (env, [opaqueEvent])
+      let wrs = Set.unions (snd (blockRefAccesses defB) : [snd (blockRefAccesses b) | (_, b) <- cs])
+          env' = clearWrittenRefConsts wrs env
+       in (env', collectBlockAllEvents env defB ++ concatMap (collectBlockAllEvents env . snd) cs)
+    StmComputedGoto {} -> (env {aeRefConstInts = Map.empty}, [opaqueEvent])
     StmCUDAAsk {} -> (env, [])
     StmSync {} -> (env, [])
     StmFixCall _ mfd callArgs -> (env, fixCallEvents env mfd callArgs)
   ItemWithRefPtr _ vid b ->
     let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
-     in (env, collectBlockAllEvents envIn b)
+        (envOut, evs) = collectBlockAllEventsWithEnv envIn b
+     in (exitTransparentScope env (vidKey vid) envOut, evs)
   ItemWithString _ vid b ->
     let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
-     in (env, collectBlockAllEvents envIn b)
+        (envOut, evs) = collectBlockAllEventsWithEnv envIn b
+     in (exitTransparentScope env (vidKey vid) envOut, evs)
   ItemWithSharedArray (pn :: Proxy n) (vid :: VarId e (Ptr a)) b ->
     let off0 = aeSmemOff env
         sz = sharedArrayBytes pn (Proxy @a)
@@ -2016,19 +3046,26 @@ collectItemEvents env = \case
             { aeSmemOff = off0 + sz,
               aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBShared off0 (off0 + sz)) (idxConst 0))) (aePtrVars env)
             }
-     in (env, collectBlockAllEvents envIn b)
+        (envOut, evs) = collectBlockAllEventsWithEnv envIn b
+     in (exitTransparentScope env (vidKey vid) envOut, evs)
   ItemWithStackBytes _ vid b ->
     let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
-     in (env, collectBlockAllEvents envIn b)
+        (envOut, evs) = collectBlockAllEventsWithEnv envIn b
+     in (exitTransparentScope env (vidKey vid) envOut, evs)
   ItemOptimalGang _ b2 b4 b8 b16 b32 ->
-    (env, concatMap (collectBlockAllEvents env) [b2, b4, b8, b16, b32])
+    let bs = [b2, b4, b8, b16, b32]
+        env' = clearWrittenRefConsts (Set.unions (map (snd . blockRefAccesses) bs)) env
+     in (env', concatMap (collectBlockAllEvents env) bs)
 
-collectBlockAllEvents :: AnaEnv -> Block m e -> [MemEvent]
-collectBlockAllEvents env0 blk = snd (foldl' step (env0, []) blk)
+collectBlockAllEventsWithEnv :: AnaEnv -> Block m e -> (AnaEnv, [MemEvent])
+collectBlockAllEventsWithEnv env0 blk = foldl' step (env0, []) blk
   where
     step (env, acc) item =
       let (env', evs) = collectItemEvents env item
        in (env', evs ++ acc)
+
+collectBlockAllEvents :: AnaEnv -> Block m e -> [MemEvent]
+collectBlockAllEvents env0 blk = snd (collectBlockAllEventsWithEnv env0 blk)
 
 -- | Sink pure scalar/vector loads into thread-guarded branches (Rule 1) or
 -- across barriers when race-free (Rule 2).
@@ -2222,7 +3259,7 @@ sinkLoadsBlock env0 extAfterWrites blk0 =
 
 
 --------------------------------------------------------------------------------
--- Phase B3: Hierarchical ASAP Barrier-Coalescing Scheduler
+-- Phase B3: Hierarchical ASAP + Barrier-Absorbing ALAP Coalescing Scheduler
 --------------------------------------------------------------------------------
 
 scopeWeight :: SyncKind -> Int
@@ -2231,18 +3268,147 @@ scopeWeight SyncBlockSmem = 10
 scopeWeight SyncBlock = 10
 scopeWeight SyncGrid = 1000
 
+-- | Barrier-bounded boundary memory events for Phase B3:
+--   * 'beNoGrid': events not separated from the boundary by a 'SyncGrid'
+--   * 'beNoBlock': subset of 'beNoGrid' not separated by a 'SyncBlock' or 'SyncGrid'
+data BoundaryEvs = BoundaryEvs
+  { beNoGrid :: ![MemEvent],
+    beNoBlock :: ![MemEvent]
+  }
+
+emptyBoundaryEvs :: BoundaryEvs
+emptyBoundaryEvs = BoundaryEvs [] []
+
+opaqueBoundaryEvs :: BoundaryEvs
+opaqueBoundaryEvs = BoundaryEvs [opaqueEvent] [opaqueEvent]
+
+unionBoundaryEvs :: BoundaryEvs -> BoundaryEvs -> BoundaryEvs
+unionBoundaryEvs a b =
+  BoundaryEvs
+    { beNoGrid = beNoGrid a ++ beNoGrid b,
+      beNoBlock = beNoBlock a ++ beNoBlock b
+    }
+
+addBoundaryEvs :: [MemEvent] -> BoundaryEvs -> BoundaryEvs
+addBoundaryEvs evs b =
+  BoundaryEvs
+    { beNoGrid = evs ++ beNoGrid b,
+      beNoBlock = evs ++ beNoBlock b
+    }
+
+clearBoundaryBySync :: SyncKind -> BoundaryEvs -> BoundaryEvs
+clearBoundaryBySync sk b = case effectiveSyncKind sk of
+  SyncGrid -> emptyBoundaryEvs
+  SyncBlock -> b {beNoBlock = []}
+  SyncBlockSmem -> b {beNoBlock = []}
+  SyncWarp -> b
+
+flipBoundaryPingPong :: IntSet.IntSet -> BoundaryEvs -> BoundaryEvs
+flipBoundaryPingPong pids b
+  | IntSet.null pids = b
+  | otherwise =
+      let fl ev = ev {meBase = flipPingPongBase pids (meBase ev)}
+       in BoundaryEvs (map fl (beNoGrid b)) (map fl (beNoBlock b))
+
+-- | Advance a backward-looking 'BoundaryEvs' forward across a list of items,
+-- clearing 'beNoBlock' at unconditional top-level 'SyncBlock' and both at 'SyncGrid'.
+advanceBoundaryForward :: AnaEnv -> BoundaryEvs -> [ScopeItem m e] -> (AnaEnv, BoundaryEvs)
+advanceBoundaryForward env0 bev0 = foldl' step (env0, bev0)
+  where
+    step (env, bev) it = case it of
+      ItemStm (StmSync sk) -> (env, clearBoundaryBySync sk bev)
+      ItemWithSharedArray (pn :: Proxy n) (vid :: VarId e (Ptr a)) b ->
+        let off0 = aeSmemOff env
+            sz = sharedArrayBytes pn (Proxy @a)
+            envIn =
+              env
+                { aeSmemOff = off0 + sz,
+                  aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBShared off0 (off0 + sz)) (idxConst 0))) (aePtrVars env)
+                }
+            (envOut, bev') = advanceBoundaryForward envIn bev (toList b)
+         in (exitTransparentScope env (vidKey vid) envOut, bev')
+      ItemWithStackBytes _ vid b ->
+        let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
+            (envOut, bev') = advanceBoundaryForward envIn bev (toList b)
+         in (exitTransparentScope env (vidKey vid) envOut, bev')
+      ItemWithRefPtr _ vid b ->
+        let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
+            (envOut, bev') = advanceBoundaryForward envIn bev (toList b)
+         in (exitTransparentScope env (vidKey vid) envOut, bev')
+      ItemWithString _ vid b ->
+        let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
+            (envOut, bev') = advanceBoundaryForward envIn bev (toList b)
+         in (exitTransparentScope env (vidKey vid) envOut, bev')
+      _ ->
+        let (env', evs) = collectItemEvents env it
+         in (env', addBoundaryEvs evs bev)
+
+-- | Collect forward-looking 'BoundaryEvs' from a sequence of items followed by
+-- an external continuation 'BoundaryEvs', stopping 'beNoBlock' at the first
+-- unconditional top-level 'SyncBlock'/'SyncGrid' and stopping 'beNoGrid' at
+-- the first unconditional top-level 'SyncGrid'.
+collectForwardBoundary :: AnaEnv -> [ScopeItem m e] -> BoundaryEvs -> BoundaryEvs
+collectForwardBoundary env0 items0 extAfter =
+  let (_, ng, nb, hitG, hitB) = go env0 False False items0
+   in BoundaryEvs
+        { beNoGrid = ng ++ if hitG then [] else beNoGrid extAfter,
+          beNoBlock = nb ++ if hitB then [] else beNoBlock extAfter
+        }
+  where
+    go env hitG hitB [] = (env, [], [], hitG, hitB)
+    go env True True _ = (env, [], [], True, True)
+    go env hitG hitB (it : rest) = case it of
+      ItemStm (StmSync sk) ->
+        case effectiveSyncKind sk of
+          SyncGrid -> (env, [], [], True, True)
+          SyncBlock -> go env hitG True rest
+          SyncBlockSmem -> go env hitG True rest
+          SyncWarp -> go env hitG hitB rest
+      ItemWithSharedArray (pn :: Proxy n) (vid :: VarId e (Ptr a)) b ->
+        let off0 = aeSmemOff env
+            sz = sharedArrayBytes pn (Proxy @a)
+            envIn =
+              env
+                { aeSmemOff = off0 + sz,
+                  aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBShared off0 (off0 + sz)) (idxConst 0))) (aePtrVars env)
+                }
+            (envOut, ng1, nb1, hitG1, hitB1) = go envIn hitG hitB (toList b)
+            (envEnd, ng2, nb2, hitG2, hitB2) = go (exitTransparentScope env (vidKey vid) envOut) hitG1 hitB1 rest
+         in (envEnd, ng1 ++ ng2, nb1 ++ nb2, hitG2, hitB2)
+      ItemWithStackBytes _ vid b ->
+        let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
+            (envOut, ng1, nb1, hitG1, hitB1) = go envIn hitG hitB (toList b)
+            (envEnd, ng2, nb2, hitG2, hitB2) = go (exitTransparentScope env (vidKey vid) envOut) hitG1 hitB1 rest
+         in (envEnd, ng1 ++ ng2, nb1 ++ nb2, hitG2, hitB2)
+      ItemWithRefPtr _ vid b ->
+        let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
+            (envOut, ng1, nb1, hitG1, hitB1) = go envIn hitG hitB (toList b)
+            (envEnd, ng2, nb2, hitG2, hitB2) = go (exitTransparentScope env (vidKey vid) envOut) hitG1 hitB1 rest
+         in (envEnd, ng1 ++ ng2, nb1 ++ nb2, hitG2, hitB2)
+      ItemWithString _ vid b ->
+        let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
+            (envOut, ng1, nb1, hitG1, hitB1) = go envIn hitG hitB (toList b)
+            (envEnd, ng2, nb2, hitG2, hitB2) = go (exitTransparentScope env (vidKey vid) envOut) hitG1 hitB1 rest
+         in (envEnd, ng1 ++ ng2, nb1 ++ nb2, hitG2, hitB2)
+      _ ->
+        let (env', evs) = collectItemEvents env it
+            (envEnd, ngRest, nbRest, hitG', hitB') = go env' hitG hitB rest
+            ng' = if hitG then ngRest else evs ++ ngRest
+            nb' = if hitB then nbRest else evs ++ nbRest
+         in (envEnd, ng', nb', hitG', hitB')
+
 coalesceBarriersBlock :: forall m e. SyncOptHints -> Bool -> Block m e -> Block m e
 coalesceBarriersBlock hints isRoot blk0 =
   let env0 = initAnaEnv hints blk0
-      extEvs = if isRoot then [] else [opaqueEvent]
+      extEvs = if isRoot then emptyBoundaryEvs else opaqueBoundaryEvs
    in coalesceInBlock env0 extEvs extEvs blk0
 
-coalesceInBlock :: forall m e. AnaEnv -> [MemEvent] -> [MemEvent] -> Block m e -> Block m e
+coalesceInBlock :: forall m e. AnaEnv -> BoundaryEvs -> BoundaryEvs -> Block m e -> Block m e
 coalesceInBlock env0 extBefore extAfter blk0 =
   let -- Step 1: recursively coalesce inside compound children first
-      itemsRec = mapRecurse env0 (toList blk0)
+      itemsRec = mapRecurse env0 extBefore (toList blk0)
       -- Step 2: partition into straight-line segments split at control/opaque fences
-      -- Track prefix/suffix memory events so boundary sentinels are 100% sound.
+      -- Track barrier-bounded prefix/suffix memory events so boundary sentinels are sound & tight.
       itemsRes = processSegments env0 extBefore itemsRec
    in Seq.fromList itemsRes
   where
@@ -2267,79 +3433,101 @@ coalesceInBlock env0 extBefore extAfter blk0 =
       ItemWithSharedArray _ _ b -> blockHasSync b
       ItemWithStackBytes _ _ b -> blockHasSync b
 
-    mapRecurse :: AnaEnv -> [ScopeItem m e] -> [ScopeItem m e]
-    mapRecurse _ [] = []
-    mapRecurse env (it : rest)
-      | not (itemHasSync it) = it : mapRecurse (fst (collectItemEvents env it)) rest
+    mapRecurse :: AnaEnv -> BoundaryEvs -> [ScopeItem m e] -> [ScopeItem m e]
+    mapRecurse _ _ [] = []
+    mapRecurse env curBef (it : rest)
+      | not (itemHasSync it) =
+          let (envNext, curBef') = advanceBoundaryForward env curBef [it]
+           in it : mapRecurse envNext curBef' rest
       | otherwise =
-      let (envNext, _) = collectItemEvents env it
-          afterEvs = collectBlockAllEvents envNext (Seq.fromList rest) ++ extAfter
-          it' = case it of
-            ItemStm stm -> ItemStm $ case stm of
-              StmIf c t f ->
-                StmIf
-                  c
-                  (coalesceInBlock (refineByCond env True c) extBefore afterEvs t)
-                  (coalesceInBlock (refineByCond env False c) extBefore afterEvs f)
-              StmWhile c r b ->
-                let loopEvs = collectBlockAllEvents env b
-                 in StmWhile c r (coalesceInBlock env (extBefore ++ loopEvs) (loopEvs ++ afterEvs) b)
-              StmRange h lo hi iv b ->
-                let envB = bindRangeVar env lo hi iv
-                    loopEvs = collectBlockAllEvents envB b
-                 in StmRange h lo hi iv (coalesceInBlock envB (extBefore ++ loopEvs) (loopEvs ++ afterEvs) b)
-              StmSwitch tag cs defB ->
-                StmSwitch
-                  tag
-                  [(k, coalesceInBlock env extBefore afterEvs b) | (k, b) <- cs]
-                  (coalesceInBlock env extBefore afterEvs defB)
-              other -> other
-            ItemWithRefPtr r vid b ->
-              let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
-               in ItemWithRefPtr r vid (coalesceInBlock envIn extBefore afterEvs b)
-            ItemWithString s vid b ->
-              let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
-               in ItemWithString s vid (coalesceInBlock envIn extBefore afterEvs b)
-            ItemWithSharedArray (pn :: Proxy n) (vid :: VarId e (Ptr a)) b ->
-              let off0 = aeSmemOff env
-                  sz = sharedArrayBytes pn (Proxy @a)
-                  envIn =
-                    env
-                      { aeSmemOff = off0 + sz,
-                        aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBShared off0 (off0 + sz)) (idxConst 0))) (aePtrVars env)
-                      }
-               in ItemWithSharedArray pn vid (coalesceInBlock envIn extBefore afterEvs b)
-            ItemWithStackBytes nb vid b ->
-              let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
-               in ItemWithStackBytes nb vid (coalesceInBlock envIn extBefore afterEvs b)
-            ItemOptimalGang tr b2 b4 b8 b16 b32 ->
-              ItemOptimalGang
-                tr
-                (coalesceInBlock env extBefore afterEvs b2)
-                (coalesceInBlock env extBefore afterEvs b4)
-                (coalesceInBlock env extBefore afterEvs b8)
-                (coalesceInBlock env extBefore afterEvs b16)
-                (coalesceInBlock env extBefore afterEvs b32)
-       in it' : mapRecurse envNext rest
+          let (envNext, curBef') = advanceBoundaryForward env curBef [it]
+              afterEvs = collectForwardBoundary envNext rest extAfter
+              it' = case it of
+                ItemStm stm -> ItemStm $ case stm of
+                  StmIf c t f ->
+                    StmIf
+                      c
+                      (coalesceInBlock (refineByCond env True c) curBef afterEvs t)
+                      (coalesceInBlock (refineByCond env False c) curBef afterEvs f)
+                  StmWhile c r b ->
+                    let envCleared = clearWrittenRefConsts (snd (blockRefAccesses b)) env
+                        (pids, ppMap) = detectLoopPingPong envCleared b
+                        pidSet = IntSet.fromList pids
+                        envLoop =
+                          if Map.null ppMap
+                            then envCleared
+                            else envCleared {aeLoopPingPong = Map.union ppMap (aeLoopPingPong envCleared)}
+                        (_, loopTail) = advanceBoundaryForward envLoop emptyBoundaryEvs (toList b)
+                        loopHead = collectForwardBoundary envLoop (toList b) emptyBoundaryEvs
+                        befLoop = unionBoundaryEvs curBef (flipBoundaryPingPong pidSet loopTail)
+                        aftLoop = unionBoundaryEvs (flipBoundaryPingPong pidSet loopHead) afterEvs
+                     in StmWhile c r (coalesceInBlock envLoop befLoop aftLoop b)
+                  StmRange h lo hi iv b ->
+                    let envCleared = clearWrittenRefConsts (snd (blockRefAccesses b)) env
+                        envB = bindRangeVar envCleared lo hi iv
+                        (pids, ppMap) = detectLoopPingPong envB b
+                        pidSet = IntSet.fromList pids
+                        envLoop =
+                          if Map.null ppMap
+                            then envB
+                            else envB {aeLoopPingPong = Map.union ppMap (aeLoopPingPong envB)}
+                        (_, loopTail) = advanceBoundaryForward envLoop emptyBoundaryEvs (toList b)
+                        loopHead = collectForwardBoundary envLoop (toList b) emptyBoundaryEvs
+                        befLoop = unionBoundaryEvs curBef (flipBoundaryPingPong pidSet loopTail)
+                        aftLoop = unionBoundaryEvs (flipBoundaryPingPong pidSet loopHead) afterEvs
+                     in StmRange h lo hi iv (coalesceInBlock envLoop befLoop aftLoop b)
+                  StmSwitch tag cs defB ->
+                    StmSwitch
+                      tag
+                      [(k, coalesceInBlock env curBef afterEvs b) | (k, b) <- cs]
+                      (coalesceInBlock env curBef afterEvs defB)
+                  other -> other
+                ItemWithRefPtr r vid b ->
+                  let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
+                   in ItemWithRefPtr r vid (coalesceInBlock envIn curBef afterEvs b)
+                ItemWithString s vid b ->
+                  let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
+                   in ItemWithString s vid (coalesceInBlock envIn curBef afterEvs b)
+                ItemWithSharedArray (pn :: Proxy n) (vid :: VarId e (Ptr a)) b ->
+                  let off0 = aeSmemOff env
+                      sz = sharedArrayBytes pn (Proxy @a)
+                      envIn =
+                        env
+                          { aeSmemOff = off0 + sz,
+                            aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBShared off0 (off0 + sz)) (idxConst 0))) (aePtrVars env)
+                          }
+                   in ItemWithSharedArray pn vid (coalesceInBlock envIn curBef afterEvs b)
+                ItemWithStackBytes nb vid b ->
+                  let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
+                   in ItemWithStackBytes nb vid (coalesceInBlock envIn curBef afterEvs b)
+                ItemOptimalGang tr b2 b4 b8 b16 b32 ->
+                  ItemOptimalGang
+                    tr
+                    (coalesceInBlock env curBef afterEvs b2)
+                    (coalesceInBlock env curBef afterEvs b4)
+                    (coalesceInBlock env curBef afterEvs b8)
+                    (coalesceInBlock env curBef afterEvs b16)
+                    (coalesceInBlock env curBef afterEvs b32)
+           in it' : mapRecurse envNext curBef' rest
 
-    processSegments :: AnaEnv -> [MemEvent] -> [ScopeItem m e] -> [ScopeItem m e]
+    processSegments :: AnaEnv -> BoundaryEvs -> [ScopeItem m e] -> [ScopeItem m e]
     processSegments _ _ [] = []
     processSegments env befEvs xs =
       let (seg, rest) = break isSegFence xs
-          (envAfterSeg, segEvs) = foldl' (\(eAcc, evAcc) it -> let (e', evs) = collectItemEvents eAcc it in (e', evs ++ evAcc)) (env, []) seg
-          aftEvs = collectBlockAllEvents envAfterSeg (Seq.fromList rest) ++ extAfter
+          (envAfterSeg, befAfterSeg) = advanceBoundaryForward env befEvs seg
+          aftEvs = collectForwardBoundary envAfterSeg rest extAfter
           seg' = coalesceSegment env befEvs aftEvs seg
        in case rest of
             [] -> seg'
             (fence : rest') ->
-              let (envAfterFence, fenceEvs) = collectItemEvents envAfterSeg fence
-               in seg' ++ (fence : processSegments envAfterFence (fenceEvs ++ segEvs ++ befEvs) rest')
+              let (envAfterFence, befAfterFence) = advanceBoundaryForward envAfterSeg befAfterSeg [fence]
+               in seg' ++ (fence : processSegments envAfterFence befAfterFence rest')
 
     isTopSync :: ScopeItem m e -> Maybe SyncKind
     isTopSync (ItemStm (StmSync k)) = Just k
     isTopSync _ = Nothing
 
-    coalesceSegment :: AnaEnv -> [MemEvent] -> [MemEvent] -> [ScopeItem m e] -> [ScopeItem m e]
+    coalesceSegment :: AnaEnv -> BoundaryEvs -> BoundaryEvs -> [ScopeItem m e] -> [ScopeItem m e]
     coalesceSegment env befEvs aftEvs seg =
       let -- Keep leading and trailing top-level barriers verbatim so cross-segment/back-edge
           -- barriers remain visible to Phase C & D.
@@ -2348,12 +3536,15 @@ coalesceInBlock env0 extBefore extAfter blk0 =
           core = reverse revCore
           trailSyncs = reverse revTrailSyncs
           syncCount = length [() | ItemStm (StmSync _) <- core]
+          -- Leading barriers already separate befEvs from core; trailing barriers separate core from aftEvs.
+          befCore = foldl' (\b it -> maybe b (`clearBoundaryBySync` b) (isTopSync it)) befEvs leadSyncs
+          aftCore = foldl' (\b it -> maybe b (`clearBoundaryBySync` b) (isTopSync it)) aftEvs trailSyncs
        in if syncCount < 2
             then seg
             else case findMkSync core of
               Nothing -> seg
               Just mkSync ->
-                let resCore = scheduleCore env befEvs aftEvs mkSync core
+                let resCore = scheduleCore env befCore aftCore mkSync core
                  in leadSyncs ++ resCore ++ trailSyncs
 
     findMkSync :: [ScopeItem m e] -> Maybe (SyncKind -> ScopeItem m e)
@@ -2361,17 +3552,34 @@ coalesceInBlock env0 extBefore extAfter blk0 =
     findMkSync (ItemStm (StmSync _) : _) = Just (ItemStm . StmSync)
     findMkSync (_ : xs) = findMkSync xs
 
+    boundaryHazardReqs :: BoundaryEvs -> SyncKind -> [MemEvent] -> [SyncKind]
+    boundaryHazardReqs bEvs sLimit evs =
+      let blockReqs =
+            [ min r sLimit
+              | u <- beNoBlock bEvs,
+                v <- evs,
+                Just r <- [hazardScope hints u v]
+            ]
+          gridReqs =
+            [ min r sLimit
+              | u <- beNoGrid bEvs,
+                v <- evs,
+                Just r <- [hazardScope hints u v],
+                r == SyncGrid
+            ]
+       in blockReqs ++ gridReqs
+
     scheduleCore ::
       AnaEnv ->
-      [MemEvent] ->
-      [MemEvent] ->
+      BoundaryEvs ->
+      BoundaryEvs ->
       (SyncKind -> ScopeItem m e) ->
       [ScopeItem m e] ->
       [ScopeItem m e]
     scheduleCore env befEvs aftEvs mkSync core =
       let -- Extract nodes and their cumulative barrier-sequence positions
           -- For each barrier between nodes, record its effectiveSyncKind.
-          -- Tag each node with (idx, item, defs, fvs, refReads, refWrites, memEvs, syncPos).
+          -- Tag each node with (idx, item, defs, fvs, refReads, refWrites, memEvs).
           (_, revNodes, revSyncs) = foldl' extractNode (env, [], []) core
           nodes = reverse revNodes
           syncArr = reverse revSyncs -- [(afterNodeCount, SyncKind)]
@@ -2400,81 +3608,135 @@ coalesceInBlock env0 extBefore extAfter blk0 =
                   [] -> Nothing
                   ms -> Just (maximum ms)
 
+          -- Pairwise edge classification between nodes i < j
+          edgeSoftAndHard ::
+            (Int, ScopeItem m e, Set.Set VarKey, Set.Set VarKey, Set.Set RefKey, Set.Set RefKey, [MemEvent]) ->
+            (Int, ScopeItem m e, Set.Set VarKey, Set.Set VarKey, Set.Set RefKey, Set.Set RefKey, [MemEvent]) ->
+            (Bool, Maybe SyncKind)
+          edgeSoftAndHard (i, _, defsI, _, rReadsI, rWritesI, evsI) (j, _, _, fvsJ, rReadsJ, rWritesJ, evsJ) =
+            let hasSoft =
+                  not (Set.disjoint defsI fvsJ)
+                    || not (Set.disjoint rWritesI rReadsJ)
+                    || not (Set.disjoint rWritesI rWritesJ)
+                    || not (Set.disjoint rReadsI rWritesJ)
+                    || any (\u -> any (\v -> eventsMayOverlap hints u v) evsJ) evsI
+                hardReq =
+                  case maxSyncBetween i j of
+                    Nothing -> Nothing
+                    Just sMid ->
+                      case [min r sMid | u <- evsI, v <- evsJ, Just r <- [hazardScope hints u v]] of
+                        [] -> Nothing
+                        rs -> Just (maximum rs)
+             in (hasSoft, hardReq)
+
+          aftReqOf ::
+            (Int, ScopeItem m e, Set.Set VarKey, Set.Set VarKey, Set.Set RefKey, Set.Set RefKey, [MemEvent]) ->
+            Maybe SyncKind
+          aftReqOf (i, _, _, _, _, _, evsI) =
+            case maxSyncAfter i of
+              Nothing -> Nothing
+              Just sAft ->
+                case boundaryHazardReqs aftEvs sAft evsI of
+                  [] -> Nothing
+                  rs -> Just (maximum rs)
+
           -- Compute hierarchical ASAP wave (gridWave, blockWave, warpWave) for each node [0..k-1]
-          waves :: IntMap.IntMap (Int, Int, Int)
-          waves = foldl' computeWave IntMap.empty nodes
+          wavesASAP :: IntMap.IntMap (Int, Int, Int)
+          wavesASAP = foldl' computeWave IntMap.empty nodes
 
           computeWave ::
             IntMap.IntMap (Int, Int, Int) ->
             (Int, ScopeItem m e, Set.Set VarKey, Set.Set VarKey, Set.Set RefKey, Set.Set RefKey, [MemEvent]) ->
             IntMap.IntMap (Int, Int, Int)
-          computeWave wMap (j, _itJ, _defsJ, fvsJ, rReadsJ, rWritesJ, evsJ) =
-            let -- Boundary constraint from befEvs: if any event in befEvs conflicts with evsJ
-                -- AND there was an original barrier before j in core, j cannot move before wave (1,0,0)/(0,1,0)
-                w0 =
+          computeWave wMap nodeJ@(j, _, _, _, _, _, evsJ) =
+            let w0 =
                   case maxSyncBefore j of
                     Nothing -> (0, 0, 0)
                     Just sBef ->
-                      let reqs =
-                            [ min r sBef
-                              | u <- befEvs,
-                                v <- evsJ,
-                                Just r <- [hazardScope hints u v]
-                            ]
-                       in case reqs of
-                            [] -> (0, 0, 0)
-                            rs -> advanceWave (0, 0, 0) (maximum rs)
-                -- Pairwise constraints from prior nodes i < j
+                      case boundaryHazardReqs befEvs sBef evsJ of
+                        [] -> (0, 0, 0)
+                        rs -> advanceWave (0, 0, 0) (maximum rs)
                 wFinal = foldl' stepPred w0 (take j nodes)
-                stepPred curW (i, _itI, defsI, _fvsI, rReadsI, rWritesI, evsI) =
+                stepPred curW nodeI@(i, _, _, _, _, _, _) =
                   let wi = wMap IntMap.! i
-                      hasSoft =
-                        not (Set.disjoint defsI fvsJ)
-                          || not (Set.disjoint rWritesI rReadsJ)
-                          || not (Set.disjoint rWritesI rWritesJ)
-                          || not (Set.disjoint rReadsI rWritesJ)
-                          || any (\u -> any (\v -> eventsMayOverlap hints u v) evsJ) evsI
-                      hardReqs =
-                        case maxSyncBetween i j of
-                          Nothing -> []
-                          Just sMid ->
-                            [ min r sMid
-                              | u <- evsI,
-                                v <- evsJ,
-                                Just r <- [hazardScope hints u v]
-                            ]
+                      (hasSoft, hardReq) = edgeSoftAndHard nodeI nodeJ
                       w1 = if hasSoft then max curW wi else curW
-                   in case hardReqs of
-                        [] -> w1
-                        rs -> max w1 (advanceWave wi (maximum rs))
+                   in case hardReq of
+                        Nothing -> w1
+                        Just r -> max w1 (advanceWave wi r)
              in IntMap.insert j wFinal wMap
 
           -- Check boundary constraint to aftEvs: if node i conflicts with aftEvs AND had an original
           -- barrier after it in core, make sure a barrier of >= rEff still follows node i!
           maxNodeWave =
-            if IntMap.null waves
+            if IntMap.null wavesASAP
               then (0, 0, 0)
-              else maximum (IntMap.elems waves)
+              else maximum (IntMap.elems wavesASAP)
 
           endWave =
             foldl'
-              ( \curW (i, _, _, _, _, _, evsI) ->
-                  let wi = waves IntMap.! i
-                   in case maxSyncAfter i of
+              ( \curW nodeI@(i, _, _, _, _, _, _) ->
+                  let wi = wavesASAP IntMap.! i
+                   in case aftReqOf nodeI of
                         Nothing -> curW
-                        Just sAft ->
-                          let reqs =
-                                [ min r sAft
-                                  | u <- evsI,
-                                    v <- aftEvs,
-                                    Just r <- [hazardScope hints u v]
-                                ]
-                           in case reqs of
-                                [] -> curW
-                                rs -> max curW (advanceWave wi (maximum rs))
+                        Just r -> max curW (advanceWave wi r)
               )
               maxNodeWave
               nodes
+
+          -- Barrier-absorbing ALAP wave compaction:
+          -- For each grid wave g < gEnd (right-to-left), if promoting all sub-waves
+          -- (g, b, w) with (b > 0 || w > 0) into grid wave g + 1 preserves every
+          -- intra-core and boundary constraint, absorb the SyncBlock/SyncWarp into
+          -- the following SyncGrid!
+          (gMaxNode, _, _) = maxNodeWave
+          (gEnd, _, _) = endWave
+          nodeArr = IntMap.fromList [(i, nd) | nd@(i, _, _, _, _, _, _) <- nodes]
+          waves =
+            foldl' compactGridWave wavesASAP [min gMaxNode (gEnd - 1), min gMaxNode (gEnd - 1) - 1 .. 0]
+
+          compactGridWave :: IntMap.IntMap (Int, Int, Int) -> Int -> IntMap.IntMap (Int, Int, Int)
+          compactGridWave wMap g
+            | g < 0 = wMap
+            | otherwise =
+                let subNodes =
+                      [ i
+                        | (i, (gi, bi, wi)) <- IntMap.toList wMap,
+                          gi == g && (bi > 0 || wi > 0)
+                      ]
+                 in if null subNodes
+                      then wMap
+                      else
+                        let subSet = IntSet.fromList subNodes
+                            minB = minimum [bi | i <- subNodes, let (_, bi, _) = wMap IntMap.! i]
+                            minW = minimum [wi | i <- subNodes, let (_, _, wi) = wMap IntMap.! i]
+                            shiftW (_, bi, wi)
+                              | minB > 0 = (g + 1, bi - minB, wi)
+                              | otherwise = (g + 1, 0, wi - minW)
+                            wMap' = foldl' (\m i -> IntMap.adjust shiftW i m) wMap subNodes
+                            validNode i =
+                              let ndI = nodeArr IntMap.! i
+                                  wI' = wMap' IntMap.! i
+                                  aftOk = case aftReqOf ndI of
+                                    Nothing -> True
+                                    Just r -> endWave >= advanceWave wI' r
+                                  outOk =
+                                    all
+                                      ( \ndJ@(j, _, _, _, _, _, _) ->
+                                          let (hasSoft, hardReq) = edgeSoftAndHard ndI ndJ
+                                              wJ' = wMap' IntMap.! j
+                                           in (not hasSoft || wJ' >= wI')
+                                                && case hardReq of
+                                                  Nothing -> True
+                                                  Just r -> wJ' >= advanceWave wI' r
+                                      )
+                                      (drop (i + 1) nodes)
+                                  -- Only commit if every shifted node stays <= endWave
+                                  inEndOk = wI' <= endWave
+                               in inEndOk && aftOk && outOk
+                         in if not (IntSet.null subSet) && all validNode subNodes
+                              then wMap'
+                              else wMap
 
           -- Group sorted nodes by wave and emit minimal barriers between consecutive waves
           sortedNodes = sortBy (comparing (\(i, _, _, _, _, _, _) -> (waves IntMap.! i, i))) nodes
@@ -2489,7 +3751,7 @@ coalesceInBlock env0 extBefore extAfter blk0 =
             let (curEnv', evs) = collectItemEvents curEnv it
                 (rR, rW) = itemRefAccesses it
                 idx = length ns
-                node = (idx, it, itemDefinedVars it, itemFreeVars it, rR, rW, evs)
+                node = (idx, it, itemAllDefinedVars it, itemFreeVars it, rR, rW, evs)
              in (curEnv', node : ns, ss)
 
         advanceWave (g, b, w) = \case
@@ -2722,7 +3984,7 @@ solveAndRewriteSyncBlock hints isRoot blk0 =
       -- Insert v into state (widen if too many constant byte-range keys on same base)
       let kRaw = eventToKey v
           kIns =
-            if countKeysForBase (ekBase kRaw) st >= 64
+            if countKeysForBase (ekBase kRaw) st >= 256
               then kRaw {ekByteLo = Nothing, ekByteHi = Nothing, ekAccessBytes = 0, ekForm = TIFArbitrary}
               else kRaw
       case Map.lookup kIns st of
@@ -2743,9 +4005,13 @@ solveAndRewriteSyncBlock hints isRoot blk0 =
     -- and carry the replay cursor! No, even simpler: allocate IDs during Pass 1 AND
     -- save/restore the barrier-ID cursor for Pass 2 of a loop so Pass 2 reuses the
     -- exact same barrier IDs!
+    analyzeBlockWithEnv :: AnaEnv -> Int -> SyncState -> Block m e -> State CFGRecord (AnaEnv, SyncState)
+    analyzeBlockWithEnv env0' depth st0 blk =
+      foldlM' (analyzeItem depth) (env0', st0) (toList blk)
+
     analyzeBlock :: AnaEnv -> Int -> SyncState -> Block m e -> State CFGRecord SyncState
     analyzeBlock env0' depth st0 blk =
-      snd <$> foldlM' (analyzeItem depth) (env0', st0) (toList blk)
+      snd <$> analyzeBlockWithEnv env0' depth st0 blk
 
     analyzeItem :: Int -> (AnaEnv, SyncState) -> ScopeItem m e -> State CFGRecord (AnaEnv, SyncState)
     analyzeItem depth (env, st) item = case item of
@@ -2759,13 +4025,9 @@ solveAndRewriteSyncBlock hints isRoot blk0 =
           let evs = effectEvents env eff args
           st' <- foldlM' (\s ev -> recordEvent env ev s) st evs
           pure (env, st')
-        StmNewRef {} -> pure (env, st)
-        StmReadRef vid ref
-          | isPtrTypeRep (vidTypeRep vid) ->
-              let pv = Map.findWithDefault unknownPtrSet (cseRefKey ref) (aeRefPtrs env)
-               in pure (env {aePtrVars = Map.insert (vidKey vid) pv (aePtrVars env)}, st)
-          | otherwise -> pure (env, st)
-        StmWriteRef {} -> pure (env, st)
+        StmNewRef ref mbInit -> pure (updateRefConstInt env ref mbInit, st)
+        StmReadRef vid ref -> pure (bindReadRefVar env vid ref, st)
+        StmWriteRef ref valE -> pure (updateRefConstInt env ref (Just valE), st)
         StmSync sk -> do
           bid <- allocBarrier sk depth
           st' <- advanceStateBarrier bid sk st
@@ -2773,30 +4035,35 @@ solveAndRewriteSyncBlock hints isRoot blk0 =
         StmIf cond tBlk fBlk -> do
           let envT = refineByCond env True cond
               envF = refineByCond env False cond
+              env' = clearWrittenRefConsts (Set.union (snd (blockRefAccesses tBlk)) (snd (blockRefAccesses fBlk))) env
           stT <- analyzeBlock envT depth st tBlk
           stF <- analyzeBlock envF depth st fBlk
           stJ <- joinSyncState stT stF
-          pure (env, stJ)
+          pure (env', stJ)
         StmSwitch _ cs defB -> do
+          let wrs = Set.unions (snd (blockRefAccesses defB) : [snd (blockRefAccesses b) | (_, b) <- cs])
+              env' = clearWrittenRefConsts wrs env
           stD <- analyzeBlock env depth st defB
           stCs <- mapM (\(_, b) -> analyzeBlock env depth st b) cs
           stJ <- foldlM' joinSyncState stD stCs
-          pure (env, stJ)
+          pure (env', stJ)
         StmRange _ lo hi iv bodyBlk -> do
           let loIv = evalIdxExp env lo
               hiIv = evalIdxExp env hi
               mustExec = case (ivHi loIv, ivLo hiIv) of
                 (Just l, Just h) -> l < h
                 _ -> False
-              envB = bindRangeVar env lo hi iv
+              envCleared = clearWrittenRefConsts (snd (blockRefAccesses bodyBlk)) env
+              envB = bindRangeVar envCleared lo hi iv
           stOut <- analyzeLoop envB (depth + 1) mustExec st bodyBlk
-          pure (env, stOut)
+          pure (envCleared, stOut)
         StmWhile _ _ bodyBlk -> do
-          stOut <- analyzeLoop env (depth + 1) False st bodyBlk
-          pure (env, stOut)
+          let envCleared = clearWrittenRefConsts (snd (blockRefAccesses bodyBlk)) env
+          stOut <- analyzeLoop envCleared (depth + 1) False st bodyBlk
+          pure (envCleared, stOut)
         StmComputedGoto _ _ -> do
           st' <- recordEvent env opaqueEvent st
-          pure (env, st')
+          pure (env {aeRefConstInts = Map.empty}, st')
         StmCUDAAsk {} -> pure (env, st)
         StmFixCall _ mfd callArgs -> do
           let evs = fixCallEvents env mfd callArgs
@@ -2804,12 +4071,12 @@ solveAndRewriteSyncBlock hints isRoot blk0 =
           pure (env, st')
       ItemWithRefPtr _ vid b -> do
         let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
-        st' <- analyzeBlock envIn depth st b
-        pure (env, st')
+        (envOut, st') <- analyzeBlockWithEnv envIn depth st b
+        pure (exitTransparentScope env (vidKey vid) envOut, st')
       ItemWithString _ vid b -> do
         let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
-        st' <- analyzeBlock envIn depth st b
-        pure (env, st')
+        (envOut, st') <- analyzeBlockWithEnv envIn depth st b
+        pure (exitTransparentScope env (vidKey vid) envOut, st')
       ItemWithSharedArray (pn :: Proxy n) (vid :: VarId e (Ptr a)) b -> do
         let off0 = aeSmemOff env
             sz = sharedArrayBytes pn (Proxy @a)
@@ -2818,46 +4085,97 @@ solveAndRewriteSyncBlock hints isRoot blk0 =
                 { aeSmemOff = off0 + sz,
                   aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBShared off0 (off0 + sz)) (idxConst 0))) (aePtrVars env)
                 }
-        st' <- analyzeBlock envIn depth st b
-        pure (env, st')
+        (envOut, st') <- analyzeBlockWithEnv envIn depth st b
+        pure (exitTransparentScope env (vidKey vid) envOut, st')
       ItemWithStackBytes _ vid b -> do
         let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
-        st' <- analyzeBlock envIn depth st b
-        pure (env, st')
+        (envOut, st') <- analyzeBlockWithEnv envIn depth st b
+        pure (exitTransparentScope env (vidKey vid) envOut, st')
       ItemOptimalGang _ b2 b4 b8 b16 b32 -> do
+        let bs = [b2, b4, b8, b16, b32]
+            env' = clearWrittenRefConsts (Set.unions (map (snd . blockRefAccesses) bs)) env
         s2 <- analyzeBlock env depth st b2
         s4 <- analyzeBlock env depth st b4
         s8 <- analyzeBlock env depth st b8
         s16 <- analyzeBlock env depth st b16
         s32 <- analyzeBlock env depth st b32
         sAll <- foldlM' joinSyncState s2 [s4, s8, s16, s32]
-        pure (env, sAll)
+        pure (env', sAll)
 
-    -- Two-pass (up to 3-pass) loop fixed point:
+    flipSyncState :: IntSet.IntSet -> SyncState -> State CFGRecord SyncState
+    flipSyncState pids st
+      | IntSet.null pids = pure st
+      | otherwise =
+          foldlM'
+            ( \acc (k, fam) ->
+                let k' = k {ekBase = flipPingPongBase pids (ekBase k)}
+                 in case Map.lookup k' acc of
+                      Nothing -> pure (Map.insert k' fam acc)
+                      Just fam0 -> do
+                        fam' <- joinCutFamily fam0 fam
+                        pure (Map.insert k' fam' acc)
+            )
+            Map.empty
+            (Map.toList st)
+
+    demoteSyncState :: IntSet.IntSet -> SyncState -> State CFGRecord SyncState
+    demoteSyncState pids st
+      | IntSet.null pids = pure st
+      | otherwise =
+          foldlM'
+            ( \acc (k, fam) ->
+                let ks = map eventToKey (demotePingPongEvent pids (keyToEvent k))
+                 in foldlM'
+                      ( \acc' k' ->
+                          case Map.lookup k' acc' of
+                            Nothing -> pure (Map.insert k' fam acc')
+                            Just fam0 -> do
+                              fam' <- joinCutFamily fam0 fam
+                              pure (Map.insert k' fam' acc')
+                      )
+                      acc
+                      ks
+            )
+            Map.empty
+            (Map.toList st)
+
+    -- Two-pass (up to 3-pass) loop fixed point with ping-pong polarity flipping:
     -- Pass 1 allocates barrier IDs [startBid .. endBid-1].
     -- Subsequent passes replay the exact same barrier IDs by resetting cfgNextBid
     -- to startBid and restoring cfgNextBid to endBid afterward!
     analyzeLoop :: AnaEnv -> Int -> Bool -> SyncState -> Block m e -> State CFGRecord SyncState
     analyzeLoop envB depth mustExec stIn bodyBlk = do
+      let (pids, ppMap) = detectLoopPingPong envB bodyBlk
+          pidSet = IntSet.fromList pids
+          envLoop =
+            if Map.null ppMap
+              then envB
+              else envB {aeLoopPingPong = Map.union ppMap (aeLoopPingPong envB)}
       startBid <- cfgNextBid <$> get
-      out1 <- analyzeBlock envB depth stIn bodyBlk
+      out1 <- analyzeBlock envLoop depth stIn bodyBlk
       endBid <- cfgNextBid <$> get
-      -- Pass 2: from join(stIn, out1), replaying exact barrier IDs [startBid .. endBid-1]
-      stLoop2 <- joinSyncState stIn out1
+      -- Pass 2: from join(stIn, flip(out1)), replaying exact barrier IDs [startBid .. endBid-1]
+      out1Flip <- flipSyncState pidSet out1
+      stLoop2 <- joinSyncState stIn out1Flip
       modify' (\r -> r {cfgNextBid = startBid})
-      out2 <- analyzeBlock envB depth stLoop2 bodyBlk
-      -- Pass 3 if state still grew (e.g. distance-2 mixed-scope loop-carried path)
+      out2 <- analyzeBlock envLoop depth stLoop2 bodyBlk
+      -- Pass 3 if state still grew (e.g. distance-2 mixed-scope loop-carried path or ping-pong parity)
       outFinal <-
-        if out2 == out1
+        if out2 == out1 && IntSet.null pidSet
           then pure out2
           else do
-            stLoop3 <- joinSyncState stLoop2 out2
-            modify' (\r -> r {cfgNextBid = startBid})
-            analyzeBlock envB depth stLoop3 bodyBlk
+            out2Flip <- flipSyncState pidSet out2
+            stLoop3 <- joinSyncState stLoop2 out2Flip
+            if stLoop3 == stLoop2 && out2 == out1
+              then pure out2
+              else do
+                modify' (\r -> r {cfgNextBid = startBid})
+                analyzeBlock envLoop depth stLoop3 bodyBlk
       modify' (\r -> r {cfgNextBid = endBid})
+      outExit <- demoteSyncState pidSet outFinal
       if mustExec
-        then pure outFinal
-        else joinSyncState stIn outFinal
+        then pure outExit
+        else joinSyncState stIn outExit
 
     -- Rewrite Block using the exact same pre-order barrier-ID traversal!
     rewriteBlock :: IntMap.IntMap SyncKind -> Block m e -> State Int (Block m e)
@@ -2931,7 +4249,7 @@ solveHittingSet ::
   [SyncClause] ->
   IntMap.IntMap SyncKind
 solveHittingSet hints isRoot barriers rawClauses
-  | isRoot && sohKnownGridDimX hints == Just 1 && sohKnownBlockDimX hints == Just 1 =
+  | isRoot && isSingleBlockGrid hints && sohKnownBlockDimX hints == Just 1 =
       IntMap.empty
   | otherwise =
       let clauses1 =
@@ -2939,7 +4257,7 @@ solveHittingSet hints isRoot barriers rawClauses
               then filter (\cl -> scScope cl == SyncGrid) rawClauses
               else rawClauses
           clauses2 =
-            if isRoot && sohKnownGridDimX hints == Just 1
+            if isRoot && isSingleBlockGrid hints
               then map (\cl -> if scScope cl == SyncGrid then cl {scScope = SyncBlock} else cl) clauses1
               else clauses1
           -- Solve lexicographically top-down: SyncGrid, then SyncBlock, then SyncWarp

@@ -48,6 +48,7 @@ module Janus.Tensor.Lower.GridSync
     stForPreSyncNeeded,
     stStmtsExitState,
     isCoalesceableSerialST,
+    spanCoalesceableSerialST,
     stMultiOutsNeedCopy,
     stMultiOutsDirty,
     iterStepScalarDigestsByName,
@@ -104,6 +105,7 @@ data GridMemRegion
   | GMROutSlice !Int !Int !Int !Int
   | GMROutAll !Int
   | GMRCoopRed
+  | GMRCoopSlot !Int
   deriving (Eq, Ord, Show)
 
 gridRegionsOverlap :: GridMemRegion -> GridMemRegion -> Bool
@@ -114,6 +116,9 @@ gridRegionsOverlap (GMROutAll i1) (GMROutSlice i2 _ _ _) = i1 == i2
 gridRegionsOverlap (GMROutSlice i1 _ _ _) (GMROutAll i2) = i1 == i2
 gridRegionsOverlap (GMROutSlice i1 a1 a2 _) (GMROutSlice i2 b1 b2 _) = i1 == i2 && a1 < b2 && b1 < a2
 gridRegionsOverlap GMRCoopRed GMRCoopRed = True
+gridRegionsOverlap GMRCoopRed (GMRCoopSlot _) = True
+gridRegionsOverlap (GMRCoopSlot _) GMRCoopRed = True
+gridRegionsOverlap (GMRCoopSlot a) (GMRCoopSlot b) = a == b
 gridRegionsOverlap _ _ = False
 
 gridRegionSameLayout :: GridMemRegion -> GridMemRegion -> Bool
@@ -640,7 +645,7 @@ stmtsAccessLocs tgt dEnv inits = go (IM.empty, IM.empty)
       (IM.unionWith joinSTLoc rAcc r1, IM.unionWith joinSTLoc wAcc w1)
     go acc [] = acc
     go acc stms@(s : rest) =
-      let (serialRun, restAfterSerial) = span isCoalesceableSerialST stms
+      let (serialRun, restAfterSerial) = spanCoalesceableSerialST stms
        in if not (null serialRun)
             then
               let (rSet, wSet) = stmtsReadWriteMTabs inits serialRun
@@ -709,7 +714,7 @@ stForPreSyncNeeded tgt dEnv inits cur body =
 stStmtsExitState :: STSyncTarget -> DimEnv -> IM.IntMap SomeSTInit -> STSyncState -> [STStmt] -> STSyncState
 stStmtsExitState _ _ _ cur [] = cur
 stStmtsExitState tgt dEnv inits cur stms@(s : rest) =
-  let (serialRun, restAfterSerial) = span isCoalesceableSerialST stms
+  let (serialRun, restAfterSerial) = spanCoalesceableSerialST stms
    in if not (null serialRun)
         then
           let (rSet, wSet) = stmtsReadWriteMTabs inits serialRun
@@ -810,6 +815,193 @@ isCoalesceableSerialST stmt =
       STParFor {} -> (False, False)
       STReduce {} -> (False, False)
       STContractUpdate {} -> (False, False)
+
+-- | Split a maximal leading run of serial 'STStmt's that can safely execute
+-- inside a single lead-thread block (including leading or interleaved
+-- 'STNewRef' declarations whose 'TRef's are dead in the remaining statements,
+-- e.g. @STNewRef i 0; STWhile (i < k) [STWriteMTab ..., STWriteRef i ...]@).
+-- Requires at least one 'STWriteMTab', no collective operations, and no writes
+-- to 'TRef's declared outside the run.
+spanCoalesceableSerialST :: [STStmt] -> ([STStmt], [STStmt])
+spanCoalesceableSerialST stms0 =
+  let -- 1. Greedily collect maximal collective-free prefix tracking local refs and hasWriteMTab.
+      -- Each entry in revSteps is (stmt, createdTopRefsAfter, hasWriteMTabAfter).
+      collect _ _ _ revAcc [] = (revAcc, [])
+      collect loc hasW topC revAcc (s : rest) = case s of
+        STNewRef _ (EReduce {}) -> (revAcc, s : rest)
+        STNewRef rid _ ->
+          let loc' = IS.insert rid loc
+              topC' = IS.insert rid topC
+           in collect loc' hasW topC' ((s, topC', hasW) : revAcc) rest
+        _ ->
+          let (ok, w1) = checkSerialStmt loc s
+           in if ok
+                then
+                  let hasW' = hasW || w1
+                   in collect loc hasW' topC ((s, topC, hasW') : revAcc) rest
+                else (revAcc, s : rest)
+      (revCand, tailAfterCand) = collect IS.empty False IS.empty [] stms0
+      -- 2. Trim from the right until hasWriteMTab && all top-level created refs are dead in rest.
+      trim [] _ _ = ([], stms0)
+      trim ((s, topC, hasW) : prevs) rest liveRefs
+        | hasW && IS.disjoint topC liveRefs =
+            (reverse (s : map (\(x, _, _) -> x) prevs), rest)
+        | otherwise =
+            trim prevs (s : rest) (IS.union (stmtUsedRefs s) liveRefs)
+   in trim revCand tailAfterCand (stmtsUsedRefs tailAfterCand)
+  where
+    checkSerialList :: IS.IntSet -> [STStmt] -> (Bool, Bool)
+    checkSerialList _ [] = (True, False)
+    checkSerialList loc (s : rest) = case s of
+      STNewRef _ (EReduce {}) -> (False, False)
+      STNewRef rid _ -> checkSerialList (IS.insert rid loc) rest
+      _ ->
+        let (ok1, w1) = checkSerialStmt loc s
+            (ok2, w2) = checkSerialList loc rest
+         in (ok1 && ok2, w1 || w2)
+
+    checkSerialStmt :: IS.IntSet -> STStmt -> (Bool, Bool)
+    checkSerialStmt loc = \case
+      STNewRef {} -> (False, False)
+      STWriteRef _ (EReduce {}) -> (False, False)
+      STWriteRef rid _ -> (IS.member rid loc, False)
+      STNewMTab {} -> (False, False)
+      STWriteMTab {} -> (True, True)
+      STFor _ _ b -> checkSerialList loc b
+      STWhile _ b -> checkSerialList loc b
+      STWhen _ b -> checkSerialList loc b
+      STParFor {} -> (False, False)
+      STReduce {} -> (False, False)
+      STContractUpdate {} -> (False, False)
+
+    stmtsUsedRefs :: [STStmt] -> IS.IntSet
+    stmtsUsedRefs = foldl' (\acc s -> IS.union acc (stmtUsedRefs s)) IS.empty
+
+    stmtUsedRefs :: STStmt -> IS.IntSet
+    stmtUsedRefs = \case
+      STNewRef _ e -> exprUsedRefs e
+      STWriteRef rid e -> IS.insert rid (exprUsedRefs e)
+      STNewMTab _ _ n -> nodeUsedRefs n
+      STWriteMTab _ _ ix e -> IS.union (ixUsedRefs ix) (exprUsedRefs e)
+      STFor _ _ b -> stmtsUsedRefs b
+      STWhile c b -> IS.union (exprUsedRefs c) (stmtsUsedRefs b)
+      STWhen c b -> IS.union (exprUsedRefs c) (stmtsUsedRefs b)
+      STParFor _ _ b -> stmtsUsedRefs b
+      STReduce _ _ _ e rid -> IS.insert rid (exprUsedRefs e)
+      STContractUpdate _ _ sA sB sC _ ->
+        IS.unions (map sliceUsedRefs [sA, sB, sC])
+
+    sliceUsedRefs :: STMTabSlice b -> IS.IntSet
+    sliceUsedRefs s =
+      IS.unions (map exprUsedRefs [smsRowOff s, smsColOff s, smsRows s, smsCols s, smsRowStride s])
+
+    ixUsedRefs :: IxExpr k -> IS.IntSet
+    ixUsedRefs = \case
+      RIxPair a b -> IS.union (ixUsedRefs a) (ixUsedRefs b)
+      RIxFst p -> ixUsedRefs p
+      RIxSnd p -> ixUsedRefs p
+      RIxInL _ a -> ixUsedRefs a
+      RIxInR _ b -> ixUsedRefs b
+      RIxTag _ a -> ixUsedRefs a
+      RIxUntag a -> ixUsedRefs a
+      RIxApplyIso _ a -> ixUsedRefs a
+      RIxApplyPrism _ a -> ixUsedRefs a
+      RIxFromOrd _ e -> exprUsedRefs e
+      _ -> IS.empty
+
+    exprUsedRefs :: RawExpr b -> IS.IntSet
+    exprUsedRefs root = fst (goE Set.empty root)
+      where
+        goH :: Set.Set Digest -> HExprArgs ts -> (IS.IntSet, Set.Set Digest)
+        goH s HANil = (IS.empty, s)
+        goH s (HACons e rest) =
+          let (r1, s1) = goE s e
+              (r2, s2) = goH s1 rest
+           in (IS.union r1 r2, s2)
+        go2 :: Set.Set Digest -> RawExpr c -> RawExpr d -> (IS.IntSet, Set.Set Digest)
+        go2 s x y =
+          let (r1, s1) = goE s x
+              (r2, s2) = goE s1 y
+           in (IS.union r1 r2, s2)
+        go3 :: Set.Set Digest -> RawExpr Bool -> RawExpr c -> RawExpr d -> (IS.IntSet, Set.Set Digest)
+        go3 s c t f =
+          let (r1, s1) = goE s c
+              (r2, s2) = go2 s1 t f
+           in (IS.union r1 r2, s2)
+        goE :: Set.Set Digest -> RawExpr c -> (IS.IntSet, Set.Set Digest)
+        goE s expr
+          | Set.member ed s = (IS.empty, s)
+          | otherwise =
+              let s0 = Set.insert ed s
+               in case expr of
+                    EReadSTRef _ rid -> (IS.singleton rid, s0)
+                    EReadMTab _ _ _ ix -> (ixUsedRefs ix, s0)
+                    EOrd _ ix -> (ixUsedRefs ix, s0)
+                    EIndex _ n ix -> (IS.union (nodeUsedRefs n) (ixUsedRefs ix), s0)
+                    EUnOp _ _ x -> goE s0 x
+                    EBinOp _ _ x y -> go2 s0 x y
+                    ECmp _ _ x y -> go2 s0 x y
+                    ESelect _ c t f -> go3 s0 c t f
+                    EIf _ c t f -> go3 s0 c t f
+                    ELet _ _ r b -> go2 s0 r b
+                    ECast _ x -> goE s0 x
+                    ERealPart _ x -> goE s0 x
+                    EImagPart _ x -> goE s0 x
+                    EMkComplex _ r i -> go2 s0 r i
+                    EReduce _ _ _ _ b -> goE s0 b
+                    EScalarPrim _ _ args -> goH s0 args
+                    EAnnotate _ _ x -> goE s0 x
+                    ERunSTScalar _ (STProgram stms res) ->
+                      let (rE, s1) = goE s0 res
+                       in (IS.union (stmtsUsedRefs stms) rE, s1)
+                    EGuardedAffine _ _ ix _ b ->
+                      let (rB, s1) = goE s0 b
+                       in (IS.union (ixUsedRefs ix) rB, s1)
+                    _ -> (IS.empty, s0)
+          where
+            ed = rawExprDigest expr
+
+    nodeUsedRefs :: RawNode j b -> IS.IntSet
+    nodeUsedRefs root = fst (goN Set.empty root)
+      where
+        goHN :: Set.Set Digest -> HNodeArgs specs -> (IS.IntSet, Set.Set Digest)
+        goHN s HNNil = (IS.empty, s)
+        goHN s (HNCons n rest) =
+          let (r1, s1) = goN s n
+              (r2, s2) = goHN s1 rest
+           in (IS.union r1 r2, s2)
+        goAcc :: AccumStmt k c -> IS.IntSet
+        goAcc = \case
+          AccumWrite ix e -> IS.union (ixUsedRefs ix) (exprUsedRefs e)
+          AccumParFor _ _ ss -> IS.unions (map goAcc ss)
+          AccumWhen c ss -> IS.union (exprUsedRefs c) (IS.unions (map goAcc ss))
+        goN :: Set.Set Digest -> RawNode k c -> (IS.IntSet, Set.Set Digest)
+        goN s n
+          | Set.member nd s = (IS.empty, s)
+          | otherwise =
+              let s0 = Set.insert nd s
+               in case n of
+                    NFor _ _ _ body -> (exprUsedRefs body, s0)
+                    NReindex _ _ inner -> goN s0 inner
+                    NScatter _ _ _ _ _ ix valE -> (IS.union (ixUsedRefs ix) (exprUsedRefs valE), s0)
+                    NRunAccum _ _ _ (AccumProgram stms) -> (IS.unions (map goAcc stms), s0)
+                    NRunST _ _ (STProgram stms _) -> (stmtsUsedRefs stms, s0)
+                    NRunSTOut _ call _ -> (stmtsUsedRefs (smcStmts call), s0)
+                    NScan _ _ initE xs _ _ stepE ->
+                      let (rX, s1) = goN s0 xs
+                       in (IS.unions [exprUsedRefs initE, rX, exprUsedRefs stepE], s1)
+                    NAssocScan _ _ _ xs -> goN s0 xs
+                    NContract _ _ spec ->
+                      foldl' (\(acc, sv) (ContractOperand opN _) -> let (r, sv') = goN sv opN in (IS.union acc r, sv')) (IS.empty, s0) (csOperands spec)
+                    NKernelPrim _ call _ -> goHN s0 (kcArgs call)
+                    NIterate _ _ ctxs _ _ initN _ ->
+                      let (rC, s1) = goHN s0 ctxs
+                          (rI, s2) = goN s1 initN
+                       in (IS.union rC rI, s2)
+                    NAnnotate _ _ inner -> goN s0 inner
+                    _ -> (IS.empty, s0)
+          where
+            nd = rawNodeDigest n
 
 stMultiOutsNeedCopy :: IS.IntSet -> STOutSpecs outs -> Bool
 stMultiOutsNeedCopy _ STONil = False

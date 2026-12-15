@@ -300,7 +300,7 @@ import Janus.Tensor.Lower.GridSync
     STSyncTarget (..),
     exprReadMTabs,
     exprReadsDigestOnlyAtVar,
-    isCoalesceableSerialST,
+    spanCoalesceableSerialST,
     iterStepScalarDigestsByName,
     ixReadMTabs,
     scheduleGridWaves,
@@ -871,7 +871,7 @@ coopReduceSlotBytes cfg =
 -- reductions (4 disjoint slots so batched 4-way hoisted reductions synchronize
 -- with only 2 grid barriers total instead of 12).
 coopReduceScratchBytes :: CUDACompileConfig -> Int
-coopReduceScratchBytes cfg = 4 * coopReduceSlotBytes cfg
+coopReduceScratchBytes cfg = 8 * coopReduceSlotBytes cfg
 
 -- | Total device/host scratch bytes including the cooperative reduction tail.
 planTotalScratchCUDA :: CUDACompileConfig -> Int -> Int
@@ -1377,8 +1377,10 @@ isGridHoistedReduce dEnv blkSz (HoistedReduce _ m sh _ _ _ gs) =
 
 -- | All-SM 2-phase cooperative grid reduction for hoisted loop-invariant
 -- 'EReduce' expressions using 4 disjoint slots in @coopReduceBuf@ + @syncGrid@.
--- Groups up to 4 independent same-domain reductions into ONE shared grid-stride
--- loop and only 2 @syncGrid@ barriers total (instead of 12)!
+-- | Cooperative grid-wide batched evaluation of 'HoistedReduce's.
+-- Groups up to 8 independent same-domain reductions into ONE shared grid-stride
+-- loop and only 2 @syncGrid@ barriers total, rotating across 8 disjoint banks
+-- so consecutive batches avoid inter-batch WAR @syncGrid@ barriers until wrap.
 {-# INLINABLE evalHoistedReducesGridCUDA #-}
 evalHoistedReducesGridCUDA ::
   forall m e.
@@ -1386,27 +1388,38 @@ evalHoistedReducesGridCUDA ::
   Int -> -- slotBytes (coopReduceSlotBytes cfg)
   Int -> -- blkSz
   e (Ptr Word8) ->
+  Int -> -- slotBase in [0..7]
+  Int -> -- usedSinceSync (slots written since last WAR syncGrid)
   [HoistedReduce] ->
   LowerEnv m e ->
   m (LowerEnv m e)
-evalHoistedReducesGridCUDA _ _ _ [] env = pure env
-evalHoistedReducesGridCUDA slotBytes blkSz coopReduceBuf (hr0@(HoistedReduce vid0 _ rSh0 _ _ _ _) : rest0) env =
+evalHoistedReducesGridCUDA _ _ _ _ _ [] env = pure env
+evalHoistedReducesGridCUDA slotBytes blkSz coopReduceBuf slotBase usedSinceSync (hr0@(HoistedReduce vid0 _ rSh0 _ _ _ _) : rest0) env =
   let dEnv = leDimEnv env
       redDim = sixEvalSize dEnv rSh0
       canGridRed hr@(HoistedReduce _ _ sh _ _ _ _) =
         sixEvalSize dEnv sh == redDim && isGridHoistedReduce dEnv blkSz hr
+      peelFor :: Int -> Int -> IS.IntSet -> [HoistedReduce] -> ([HoistedReduce], [HoistedReduce])
+      peelFor _ 0 _ xs = ([], xs)
+      peelFor _ _ _ [] = ([], [])
+      peelFor targetDim remCap seenVids xs@(hr@(HoistedReduce v1 _ sh _ _ _ _) : more)
+        | sixEvalSize dEnv sh == targetDim
+            && isGridHoistedReduce dEnv blkSz hr
+            && not (hoistedReduceMentionsAnyVar seenVids hr) =
+            let (bs, tailRest) = peelFor targetDim (remCap - 1) (IS.insert v1 seenVids) more
+             in (hr : bs, tailRest)
+        | otherwise = ([], xs)
+      nextGridBatchLen :: [HoistedReduce] -> Int
+      nextGridBatchLen [] = 0
+      nextGridBatchLen (h@(HoistedReduce v _ sh _ _ _ _) : more)
+        | isGridHoistedReduce dEnv blkSz h =
+            1 + length (fst (peelFor (sixEvalSize dEnv sh) 7 (IS.singleton v) more))
+        | otherwise = nextGridBatchLen more
    in if canGridRed hr0
         then do
-          let peel :: Int -> IS.IntSet -> [HoistedReduce] -> ([HoistedReduce], [HoistedReduce])
-              peel 0 _ xs = ([], xs)
-              peel _ _ [] = ([], [])
-              peel remCap seenVids xs@(hr@(HoistedReduce v1 _ _ _ _ _ _) : more)
-                | canGridRed hr && not (hoistedReduceMentionsAnyVar seenVids hr) =
-                    let (bs, tailRest) = peel (remCap - 1) (IS.insert v1 seenVids) more
-                     in (hr : bs, tailRest)
-                | otherwise = ([], xs)
-              (extraHrs, restAfter) = peel 3 (IS.singleton vid0) rest0
+          let (extraHrs, restAfter) = peelFor redDim 7 (IS.singleton vid0) rest0
               batchHrs = hr0 : extraHrs
+              batchLen = length batchHrs
           envBatch <-
             foldM
               (\eAcc (HoistedReduce _ _ _ _ _ pls _) -> evalHoistedLetsCPU pls eAcc)
@@ -1420,13 +1433,14 @@ evalHoistedReducesGridCUDA slotBytes blkSz coopReduceBuf (hr0@(HoistedReduce vid
               gIters = (gDimE + blkE - 1) `quotient` blkE
           items <-
             mapM
-              ( \(slotIdx, HoistedReduce vid mon _ rVar (b :: RawExpr bA) _ _) ->
+              ( \(jIdx, HoistedReduce vid mon _ rVar (b :: RawExpr bA) _ _) ->
                   case lowerMonoidSpec mon of
                     LoweredMonoid (_ :: Proxy bAcc) emptyM injectM combineM finalizeM ->
                       withJanusType @bA @e $
                         withJanusType @bAcc @e $ do
                           let !fBody = compileExpr1 envBatch rVar b
                               !combFn = compileLoweredCombine dEnv mon combineM
+                              slotIdx = (slotBase + jIdx) `mod` 8
                               slotPtr =
                                 if slotIdx == 0
                                   then coopReduceBuf
@@ -1470,13 +1484,18 @@ evalHoistedReducesGridCUDA slotBytes blkSz coopReduceBuf (hr0@(HoistedReduce vid
             mapM_ cgbPhase2 items
           syncGrid
           boundPairs <- mapM cgbReadFin items
-          when (any (isGridHoistedReduce dEnv blkSz) restAfter) syncGrid
+          let nextSlotBase = (slotBase + batchLen) `mod` 8
+              usedAfter = usedSinceSync + batchLen
+              nxtLen = nextGridBatchLen restAfter
+              needWarSync = nxtLen > 0 && usedAfter + nxtLen > 8
+          when needWarSync syncGrid
           let envNext = foldl' (\eAcc (v, se) -> eAcc {leScalarVars = IM.insert v se (leScalarVars eAcc)}) env boundPairs
-          evalHoistedReducesGridCUDA slotBytes blkSz coopReduceBuf restAfter envNext
+              usedNext = if needWarSync then 0 else usedAfter
+          evalHoistedReducesGridCUDA slotBytes blkSz coopReduceBuf nextSlotBase usedNext restAfter envNext
         else do
           let (ctaChunk, afterCta) = span (not . isGridHoistedReduce dEnv blkSz) (hr0 : rest0)
           envNext <- evalHoistedReducesCUDA blkSz ctaChunk env
-          evalHoistedReducesGridCUDA slotBytes blkSz coopReduceBuf afterCta envNext
+          evalHoistedReducesGridCUDA slotBytes blkSz coopReduceBuf slotBase usedSinceSync afterCta envNext
 
 --------------------------------------------------------------------------------
 -- 2. Polymorphic `CmdCUDA` Kernel Templates (Native GPU + CUDAIO + CUDADejaFu!)
@@ -3165,7 +3184,7 @@ evalSTStmtsCUDACoopWithPlan ::
 evalSTStmtsCUDACoopWithPlan _ _ _ syncSt _ extraOff env _ aliased [] = pure (env, extraOff, syncSt, aliased)
 evalSTStmtsCUDACoopWithPlan stPlan kind pBlk syncSt extraBuf extraOff env inits aliased stms@(s : rest) =
   let !_ = assertValidSTStmts "evalSTStmtsCUDACoopWithPlan" stms
-      (serialRun, restAfterSerial) = span isCoalesceableSerialST stms
+      (serialRun, restAfterSerial) = spanCoalesceableSerialST stms
    in if not (null serialRun)
         then do
           let (rSet, wSet) = stmtsReadWriteMTabs inits serialRun
@@ -4778,7 +4797,7 @@ runMultiClusterPlanStandard runner cfg dEnv inputNames outDigs coopReduceOff pla
                     [(resolveA d, (nEl, eB)) | (_, cl) <- runItems, (d, nEl, eB) <- clusterManifestOutputs cl]
                 megaWaves =
                   scheduleGridWaves
-                    [ ((stepIdx, cl), clusterGridAccess cfg dEnv megaBlk extraBaseOff digMeta plan envBase stepIdx cl)
+                    [ ((stepIdx, cl), clusterGridAccess cfg dEnv megaBlk extraBaseOff digMeta IM.empty plan envBase stepIdx cl)
                       | (stepIdx, cl) <- runItems
                     ]
                 runStep (stepIdx, cl) =
@@ -5662,7 +5681,7 @@ launchClusterCUDA runner envSpec cfg mClSched dEnv extraBaseOff coopReduceOff cl
      in launchIter $ \inArr scratchP outArr -> do
           env <- buildCUDAEnv envSpec inArr scratchP outArr
           let coopReduceBuf = ptrAdd scratchP (fromIntegral coopReduceOff)
-          execClusterGridCUDA (crmKind runner) cfg dEnv blkSz coopReduceBuf extraBaseOff cl env
+          execClusterGridCUDA (crmKind runner) cfg dEnv blkSz coopReduceBuf 0 extraBaseOff cl env
   where
     initRef :: forall cudaM e. (CmdCUDA cudaM e) => LowerEnv cudaM e -> SomeSeqScanOp -> cudaM (SomeCUDAScanRef cudaM e)
     initRef env = \case
@@ -6627,11 +6646,12 @@ execClusterGridCUDA ::
   DimEnv ->
   Int -> -- blkSz
   e (Ptr Word8) -> -- coopReduceBuf
+  Int -> -- initSlotBase in [0..7]
   Int -> -- stepExtraOff
   FusedCluster ->
   LowerEnv m e ->
   m ()
-execClusterGridCUDA kind cfg dEnv blkSz coopReduceBuf stepExtraOff cl env =
+execClusterGridCUDA kind cfg dEnv blkSz coopReduceBuf initSlotBase stepExtraOff cl env =
   case cl of
     ClusterFor _ _ nElems ixVar bindings -> do
       let writtenDigs = Set.fromList [d | SomeClusterBinding d _ True _ _ _ <- bindings]
@@ -6643,7 +6663,7 @@ execClusterGridCUDA kind cfg dEnv blkSz coopReduceBuf stepExtraOff cl env =
         then do
           envPre <- preloadScalarNodes sNodes env
           let envIx0 = if nElems == 1 then envPre {leIxVars = IM.insert ixVar 0 (leIxVars envPre)} else envPre
-          envHoist <- evalHoistedReducesGridCUDA (coopReduceSlotBytes cfg) blkSz coopReduceBuf hReds envIx0
+          envHoist <- evalHoistedReducesGridCUDA (coopReduceSlotBytes cfg) blkSz coopReduceBuf initSlotBase 0 hReds envIx0
           let !fBs = compileClusterBindings envHoist (IM.singleton ixVar id) IM.empty id bindings'
           gridStride1D nElems fBs
         else
@@ -7109,6 +7129,22 @@ clusterPlanIsAllBlock0CUDA :: CUDACompileConfig -> DimEnv -> Int -> ClusterPlan 
 clusterPlanIsAllBlock0CUDA cfg dEnv blkSz plan =
   all (clusterIsBlock0CUDA cfg dEnv blkSz plan) (cpClusters plan)
 
+-- | Assign rotating disjoint 8-bank cooperative reduction slots to pure
+-- grid-hoisted 'ClusterFor' steps in a 'ClusterPlan' so independent reduction
+-- clusters can share a wavefront and coalesce their @syncGrid@ barriers.
+assignCoopReduceBanksCUDA :: DimEnv -> Int -> ClusterPlan -> IM.IntMap (Int, Int)
+assignCoopReduceBanksCUDA dEnv blkSz plan =
+  snd $ foldl' step (0 :: Int, IM.empty) (zip [0 :: Int ..] (cpClusters plan))
+  where
+    step (cur, mp) (stepIdx, cl) = case cl of
+      ClusterFor _ _ nElems ixVar bindings ->
+        let (hReds, _) = hoistBindingsInvariantReduces dEnv (if nElems == 1 then -1 else ixVar) nElems bindings
+            nGrid = length (filter (isGridHoistedReduce dEnv blkSz) hReds)
+         in if nGrid >= 1 && nGrid <= 8
+              then ((cur + nGrid) `mod` 8, IM.insert stepIdx (cur, nGrid) mp)
+              else (cur, mp)
+      _ -> (cur, mp)
+
 clusterGridAccess ::
   forall m e.
   CUDACompileConfig ->
@@ -7116,12 +7152,13 @@ clusterGridAccess ::
   Int -> -- blkSz
   Int -> -- extraBaseOff
   Map.Map Digest (Int, Int) -> -- digMeta: (nElems, elemBytes)
+  IM.IntMap (Int, Int) -> -- coopReduce bank map: stepIdx -> (slotBase, nSlots)
   ClusterPlan ->
   LowerEnv m e ->
   Int -> -- stepIdx
   FusedCluster ->
   GridStageAccess
-clusterGridAccess cfg dEnv blkSz extraBaseOff digMeta plan envBase stepIdx cl =
+clusterGridAccess cfg dEnv blkSz extraBaseOff digMeta bankMap plan envBase stepIdx cl =
   let aliases = cpAliases plan
       resolveA = resolveSpecAlias aliases
       stepSlots = IM.findWithDefault (cpSlots plan) stepIdx (cpStepSlots plan)
@@ -7186,7 +7223,11 @@ clusterGridAccess cfg dEnv blkSz extraBaseOff digMeta plan envBase stepIdx cl =
               hasGridHoist = any (isGridHoistedReduce dEnv blkSz) hReds
               hasBlockHoist = not hasGridHoist && any (\(HoistedReduce _ _ rSh _ _ _ _) -> sixEvalSize dEnv rSh >= 32) hReds
            in if hasGridHoist
-                then ([GMRCoopRed], [GMRCoopRed], Nothing, Set.empty, False, False)
+                then case IM.lookup stepIdx bankMap of
+                  Just (slotBase, nSlots) | nSlots >= 1 && nSlots <= 8 ->
+                    let regs = [GMRCoopSlot ((slotBase + j) `mod` 8) | j <- [0 .. nSlots - 1]]
+                     in (regs, regs, Nothing, Set.empty, False, False)
+                  _ -> ([GMRCoopRed], [GMRCoopRed], Nothing, Set.empty, False, False)
                 else
                   if hasBlockHoist
                     then ([], [], if nElems > 1 && allRowMajor then Just nElems else Nothing, Set.empty, False, nElems <= blkSz)
@@ -7259,17 +7300,19 @@ execClusterPlanGridCUDA ::
   LowerEnv m e ->
   m ()
 execClusterPlanGridCUDA kind cfg dEnv blkSz coopReduceBuf plan envBase =
-  let (extraBaseOff, waves) =
+  let bankMap = assignCoopReduceBanksCUDA dEnv blkSz plan
+      (extraBaseOff, waves) =
         planClusterWaves plan $ \exBase digMeta stepIdx cl ->
-          clusterGridAccess cfg dEnv blkSz exBase digMeta plan envBase stepIdx cl
+          clusterGridAccess cfg dEnv blkSz exBase digMeta bankMap plan envBase stepIdx cl
       runOne (stepIdx, cl) =
         let stepExtraOff = IM.findWithDefault extraBaseOff stepIdx (cpExtraOffsets plan)
+            slotBase = maybe 0 fst (IM.lookup stepIdx bankMap)
             stepEnv =
               envBase
                 { leSlots = IM.findWithDefault (cpSlots plan) stepIdx (cpStepSlots plan),
                   leScalarNodes = leScalarNodes envBase
                 }
-         in execClusterGridCUDA kind cfg dEnv blkSz coopReduceBuf stepExtraOff cl stepEnv
+         in execClusterGridCUDA kind cfg dEnv blkSz coopReduceBuf slotBase stepExtraOff cl stepEnv
       withBlock0 act = do
         ti <- ask
         let bid = toIntegral (_cudaThreadInfoBlockIdxX ti) :: e Int64
@@ -7292,17 +7335,19 @@ execClusterPlanGridCUDAInBlock0 ::
   LowerEnv m e ->
   m ()
 execClusterPlanGridCUDAInBlock0 kind cfg dEnv blkSz coopReduceBuf plan envBase =
-  let (extraBaseOff, waves) =
+  let bankMap = assignCoopReduceBanksCUDA dEnv blkSz plan
+      (extraBaseOff, waves) =
         planClusterWaves plan $ \exBase digMeta stepIdx cl ->
-          clusterGridAccess cfg dEnv blkSz exBase digMeta plan envBase stepIdx cl
+          clusterGridAccess cfg dEnv blkSz exBase digMeta bankMap plan envBase stepIdx cl
       runOne (stepIdx, cl) =
         let stepExtraOff = IM.findWithDefault extraBaseOff stepIdx (cpExtraOffsets plan)
+            slotBase = maybe 0 fst (IM.lookup stepIdx bankMap)
             stepEnv =
               envBase
                 { leSlots = IM.findWithDefault (cpSlots plan) stepIdx (cpStepSlots plan),
                   leScalarNodes = leScalarNodes envBase
                 }
-         in execClusterGridCUDA kind cfg dEnv blkSz coopReduceBuf stepExtraOff cl stepEnv
+         in execClusterGridCUDA kind cfg dEnv blkSz coopReduceBuf slotBase stepExtraOff cl stepEnv
    in execGridWaves syncBlock runOne waves
 
 prepareClusterPlanCUDA :: CUDACompileConfig -> DimEnv -> ClusterPlan -> ClusterPlan
@@ -7539,8 +7584,10 @@ cudaTensorSyncHints lcfg mBounds =
   let bDim = case mBounds of
         Just (b, _) -> max 1 b
         Nothing -> max 1 (fromIntegral (_cuLaunchConfigBlockDimX lcfg))
+      gDim = max 1 (fromIntegral (_cuLaunchConfigGridDimX lcfg))
    in SyncOptHints
-        { sohKnownGridDimX = Just (max 1 (fromIntegral (_cuLaunchConfigGridDimX lcfg))),
+        { sohKnownGridDimX = if gDim <= 1 then Just 1 else Nothing,
+          sohMaxGridDimX = Just gDim,
           sohKnownBlockDimX = Just bDim,
           sohDisjointParams = True,
           sohSmemBudget = 16384
