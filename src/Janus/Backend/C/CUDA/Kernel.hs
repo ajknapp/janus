@@ -705,11 +705,7 @@ showRawJanusCUDAWithBounds :: forall a. (JanusCUDAParam a) => CUDAFeatures -> Ma
 showRawJanusCUDAWithBounds fs mBounds restrictPtrs name a =
   let jcs = jcudaparamWithBounds fs mBounds restrictPtrs name 0 (pure []) a
       banner = "/* janus-cuda-target: sm_" <> show (cudaSMMajor fs) <> show (cudaSMMinor fs) <> " */\n"
-      strChar 0 = '\n'
-      strChar 81 = '\n'
-      strChar _ = '-'
-      str = fmap strChar [0 .. 81 :: Int]
-   in banner <> foldMap ((<> str) . renderJCFunc) jcs
+   in banner <> renderJCProgram name jcs
 
 showRawJanusCUDAWith :: forall a. (JanusCUDAParam a) => CUDAFeatures -> String -> a -> String
 showRawJanusCUDAWith fs = showRawJanusCUDAWithBounds fs Nothing False
@@ -851,6 +847,71 @@ instance (Storable (JanusCUDAEval' a), JanusCUDAEvaluate r) => JanusCUDAEvaluate
             pokeElemOff argPtrs nptrs (castPtr pa)
             pack
 
+withRawJanusCUDAFnWithBoundsAndFiles ::
+  (JanusCUDAParam r, JanusCUDAEvaluate r) =>
+  Bool ->
+  CUDAFeatures ->
+  Maybe (Int, Int) ->
+  Bool ->
+  CUdevice ->
+  CUctx ->
+  CBuildConfig ->
+  r ->
+  ([FilePath] -> CUfunction -> (CUlaunchConfig -> JanusCUDAEval r) -> IO a) ->
+  IO a
+withRawJanusCUDAFnWithBoundsAndFiles isCoop reqFeatures mBounds restrictPtrs dev ctx config f k = do
+  observed <- observeCUDAFeatures dev
+  ensureCUDAAdmitted observed reqFeatures
+  let dir = config ^. cBuildConfigCacheDir
+  cufiles <- writeJanusCUDAProgram dir "janus_main" (jcudaparamWithBounds reqFeatures mBounds restrictPtrs "janus_main" 0 (pure []) f)
+  withJanusCUmoduleWithFeatures reqFeatures dev ctx dir cufiles $ \pmod ->
+    bracket (mallocBytes cudaArgMaxSize) free $ \argbuf ->
+      bracket (mallocBytes (cudaArgMaxSize * sizeOf (undefined :: Ptr ()))) free $ \argPtrs ->
+        alloca $ \pfn -> withCString "janus_main" $ \s -> do
+          m <- peek pmod
+          fn <- cuModuleGetFunction pfn m s >> peek pfn
+          let launcher = if isCoop then launchCooperativeCUFunction dev else launchStandardCUFunction
+          k cufiles fn (\kernelArgs -> jcudaevalWith launcher fn argbuf 0 argPtrs 0 (pure ()) kernelArgs f)
+
+launchCachedJanusCUDA3Ptrs ::
+  CUDAFeatures ->
+  Bool ->
+  CUdevice ->
+  CUctx ->
+  FilePath ->
+  [FilePath] ->
+  CUlaunchConfig ->
+  CUdeviceptr ->
+  CUdeviceptr ->
+  CUdeviceptr ->
+  IO ()
+launchCachedJanusCUDA3Ptrs reqFeatures isCoop dev ctx dir cufiles lcfg d0 d1 d2 = do
+  observed <- observeCUDAFeatures dev
+  ensureCUDAAdmitted observed reqFeatures
+  withJanusCUmoduleWithFeatures reqFeatures dev ctx dir cufiles $ \pmod ->
+    bracket (mallocBytes cudaArgMaxSize) free $ \argbuf ->
+      bracket (mallocBytes (cudaArgMaxSize * sizeOf (undefined :: Ptr ()))) free $ \argPtrs ->
+        alloca $ \pfn -> withCString "janus_main" $ \s -> do
+          m <- peek pmod
+          fn <- cuModuleGetFunction pfn m s >> peek pfn
+          let align = alignment (undefined :: CUdeviceptr)
+              sz = sizeOf (undefined :: CUdeviceptr)
+              off0 = 0
+              off1 = ((off0 + sz + align - 1) `div` align) * align
+              off2 = ((off1 + sz + align - 1) `div` align) * align
+              p0 = castPtr (plusPtr argbuf off0) :: Ptr CUdeviceptr
+              p1 = castPtr (plusPtr argbuf off1) :: Ptr CUdeviceptr
+              p2 = castPtr (plusPtr argbuf off2) :: Ptr CUdeviceptr
+          poke p0 d0
+          pokeElemOff argPtrs 0 (castPtr p0)
+          poke p1 d1
+          pokeElemOff argPtrs 1 (castPtr p1)
+          poke p2 d2
+          pokeElemOff argPtrs 2 (castPtr p2)
+          let launcher = if isCoop then launchCooperativeCUFunction dev else launchStandardCUFunction
+          launcher fn lcfg argPtrs
+          cuCtxSynchronize
+
 withRawJanusCUDAFnWithBounds ::
   (JanusCUDAParam r, JanusCUDAEvaluate r) =>
   CUDAFeatures ->
@@ -862,18 +923,8 @@ withRawJanusCUDAFnWithBounds ::
   r ->
   (CUfunction -> (CUlaunchConfig -> JanusCUDAEval r) -> IO a) ->
   IO a
-withRawJanusCUDAFnWithBounds reqFeatures mBounds restrictPtrs dev ctx config f k = do
-  observed <- observeCUDAFeatures dev
-  ensureCUDAAdmitted observed reqFeatures
-  let dir = config ^. cBuildConfigCacheDir
-  cufiles <- writeJanusCFiles JCUDA dir (jcudaparamWithBounds reqFeatures mBounds restrictPtrs "janus_main" 0 (pure []) f)
-  withJanusCUmoduleWithFeatures reqFeatures dev ctx dir cufiles $ \pmod ->
-    bracket (mallocBytes cudaArgMaxSize) free $ \argbuf ->
-      bracket (mallocBytes (cudaArgMaxSize * sizeOf (undefined :: Ptr ()))) free $ \argPtrs ->
-        alloca $ \pfn -> withCString "janus_main" $ \s -> do
-          m <- peek pmod
-          fn <- cuModuleGetFunction pfn m s >> peek pfn
-          k fn (\kernelArgs -> jcudaeval fn argbuf 0 argPtrs 0 (pure ()) kernelArgs f)
+withRawJanusCUDAFnWithBounds reqFeatures mBounds restrictPtrs dev ctx config f k =
+  withRawJanusCUDAFnWithBoundsAndFiles False reqFeatures mBounds restrictPtrs dev ctx config f (const k)
 
 withRawJanusCUDACooperativeFnWithBounds ::
   (JanusCUDAParam r, JanusCUDAEvaluate r) =>
@@ -886,18 +937,8 @@ withRawJanusCUDACooperativeFnWithBounds ::
   r ->
   (CUfunction -> (CUlaunchConfig -> JanusCUDAEval r) -> IO a) ->
   IO a
-withRawJanusCUDACooperativeFnWithBounds reqFeatures mBounds restrictPtrs dev ctx config f k = do
-  observed <- observeCUDAFeatures dev
-  ensureCUDAAdmitted observed reqFeatures
-  let dir = config ^. cBuildConfigCacheDir
-  cufiles <- writeJanusCFiles JCUDA dir (jcudaparamWithBounds reqFeatures mBounds restrictPtrs "janus_main" 0 (pure []) f)
-  withJanusCUmoduleWithFeatures reqFeatures dev ctx dir cufiles $ \pmod ->
-    bracket (mallocBytes cudaArgMaxSize) free $ \argbuf ->
-      bracket (mallocBytes (cudaArgMaxSize * sizeOf (undefined :: Ptr ()))) free $ \argPtrs ->
-        alloca $ \pfn -> withCString "janus_main" $ \s -> do
-          m <- peek pmod
-          fn <- cuModuleGetFunction pfn m s >> peek pfn
-          k fn (\kernelArgs -> jcudaevalWith (launchCooperativeCUFunction dev) fn argbuf 0 argPtrs 0 (pure ()) kernelArgs f)
+withRawJanusCUDACooperativeFnWithBounds reqFeatures mBounds restrictPtrs dev ctx config f k =
+  withRawJanusCUDAFnWithBoundsAndFiles True reqFeatures mBounds restrictPtrs dev ctx config f (const k)
 
 withRawJanusCUDACooperativeWithBounds ::
   (JanusCUDAParam r, JanusCUDAEvaluate r) =>

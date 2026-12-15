@@ -58,6 +58,7 @@ module Janus.Backend.C.CUDA
     withJanusCUDACooperativeWithBounds,
     withJanusCUDAFnWithHints,
     withJanusCUDAWithHints,
+    withJanusCUDAWithHintsAndFiles,
     withJanusCUDACooperativeFnWithHints,
     withJanusCUDACooperativeWithHints,
     withJanusCUDAFnWith,
@@ -260,6 +261,31 @@ withJanusCUDAFnWithHints reqFeatures hints mBounds restrictPtrs dev ctx config f
     config
     (withCSEWithFeatures (mkCUDAFeatureMapWithHints reqFeatures hints) f)
     k
+
+withJanusCUDAWithHintsAndFiles ::
+  (JanusCUDACSEEvaluate r) =>
+  Bool ->
+  CUDAFeatures ->
+  SyncOptHints ->
+  Maybe (Int, Int) ->
+  Bool ->
+  CUdevice ->
+  CUctx ->
+  CBuildConfig ->
+  r ->
+  ([FilePath] -> (CUlaunchConfig -> JanusCUDACSEEval r) -> IO a) ->
+  IO a
+withJanusCUDAWithHintsAndFiles isCoop reqFeatures hints mBounds restrictPtrs dev ctx config f k =
+  withRawJanusCUDAFnWithBoundsAndFiles
+    isCoop
+    reqFeatures
+    mBounds
+    restrictPtrs
+    dev
+    ctx
+    config
+    (withCSEWithFeatures (mkCUDAFeatureMapWithHints reqFeatures hints) f)
+    (\cufiles _ launchFn -> k cufiles launchFn)
 
 withJanusCUDAWithHints ::
   (JanusCUDACSEEvaluate r) =>

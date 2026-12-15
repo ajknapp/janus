@@ -82,6 +82,7 @@ import Janus.Tensor
     emptyDimEnv,
     forIx,
     iterateStepsWithCtx,
+    iterateStepsWithHNodes,
     ixOrd,
     lit,
     matmul,
@@ -248,12 +249,17 @@ innerNewtonSolve xTr yTr rho =
           (xtx ! ab) / 24.0 + select (ixOrd a .== ixOrd b) (exp (rho ! a)) 0.0
       rhs0 = fmap (/ 24.0) (vecmat yTr xTr)
       w0 = choleskySolve hRidge rhs0
-      step wCur =
-        let g = innerGradW xTr yTr rho wCur
-            h = innerHessW xTr yTr rho wCur
-            delta = choleskySolve h g
-         in forIx @FeatIx (\j -> (wCur ! j) - (delta ! j))
-   in iterate step w0 !! 5
+   in fst $
+        iterateStepsWithHNodes @(IxFin 5)
+          ( \_ (HTCons xC (HTCons yC (HTCons rhoC HTNil))) wCur ->
+              let g = innerGradW xC yC rhoC wCur
+                  h = innerHessW xC yC rhoC wCur
+                  delta = choleskySolve h g
+                  wNext = forIx @FeatIx (\j -> (wCur ! j) - (delta ! j))
+               in concatTab wNext (forIx @IxUnit (const 0.0))
+          )
+          (HTCons xTr (HTCons yTr (HTCons rho HTNil)))
+          w0
 
 -- | Implicitly differentiable inner solution @rho -> w*(rho)@ via 'implicitDiff'
 -- with vectorized 'BatchLinSolver' ('choleskySolveMat').

@@ -18,6 +18,8 @@ module Janus.Tensor.Compile.Fuse
     fuseNode,
     fuseMultiNodes,
     canonicalizeForILP,
+    canonicalizeMultiForILP,
+    alphaCanonicalizeMulti,
     absorbIsoOperand,
     substIxVar,
     substIxVarInIx,
@@ -27,6 +29,7 @@ module Janus.Tensor.Compile.Fuse
 where
 
 import Control.Monad.State.Strict (State, evalState, execState, gets, modify', runState, state)
+import qualified Data.ByteString as BS
 import Data.Functor.Identity (Identity (..))
 import Data.Int (Int32, Int64)
 import qualified Data.IntMap.Strict as IM
@@ -35,17 +38,19 @@ import Data.List (isPrefixOf)
 import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
 import qualified Data.Set as Set
+import qualified Data.Text as Text
 import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (Typeable, eqT)
 import Janus.Tensor.Algebra (TensorScalar (..))
 import Janus.Tensor.Compile.CSE (CSEAnyNode (..), cseMultiRawNodes, cseRawNode, maxVarInIx, maxVarInRawExpr)
+import Janus.Tensor.Compile.Layout (layoutHintAttrKey)
 import Janus.Tensor.Contract.Recognize (lowerUnaryContracts, recognizeContractions)
 import Janus.Tensor.IR
   ( AccumProgram (..),
     AccumStmt (..),
     ContractOperand (..),
     ContractSpec (..),
-    Digest,
+    Digest (..),
     HExprArgs (..),
     HNodeArgs (..),
     IxExpr (..),
@@ -56,6 +61,7 @@ import Janus.Tensor.IR
     RawNode (..),
     STMTabSlice (..),
     STMultiCall (..),
+    STOutSpecs (..),
     STProgram (..),
     STStmt (..),
     ScalarBinOp (..),
@@ -83,6 +89,7 @@ import Janus.Tensor.IR
     mkMkComplex,
     mkOrd,
     mkReadMTab,
+    mkReadSTRef,
     mkRealPart,
     mkReduce,
     mkReindex,
@@ -102,6 +109,7 @@ import Janus.Tensor.IR
     rawNodeDigest,
     rawNodeShape,
   )
+import Janus.Tensor.Types (emptyPrimAttrs, insertPrimAttr, lookupPrimAttr, primTagAttrKey)
 import Janus.Tensor.Index
   ( DimSpec,
     IxIso (..),
@@ -576,8 +584,19 @@ data CanonExprBox where
 
 type CanonState = (Map.Map Digest FusedNodeBox, Map.Map Digest CanonExprBox, Map.Map Digest [STStmt], Map.Map Digest Bool)
 
-canonicalizeForILP :: (TensorScalar a) => RawNode i a -> RawNode i a
-canonicalizeForILP root = evalState (goNode root) (Map.empty, Map.empty, Map.empty, Map.empty)
+canonicalizeForILP :: forall i a. (TensorScalar a) => RawNode i a -> RawNode i a
+canonicalizeForILP root =
+  case canonicalizeMultiForILP [SomeRawNode root] of
+    [SomeRawNode (n' :: RawNode i' a')]
+      | Just Refl <- eqT @a @a', Just Refl <- eqSIx (rawNodeShape root) (rawNodeShape n') -> n'
+    _ -> root
+
+canonicalizeMultiForILP :: [SomeRawNode] -> [SomeRawNode]
+canonicalizeMultiForILP roots0 =
+  alphaCanonicalizeMulti $
+    evalState
+      (mapM (\(SomeRawNode n) -> SomeRawNode <$> goNode n) roots0)
+      (Map.empty, Map.empty, Map.empty, Map.empty)
   where
     isClosedCached :: RawNode j b -> State CanonState Bool
     isClosedCached n = do
@@ -629,7 +648,17 @@ canonicalizeForILP root = evalState (goNode root) (Map.empty, Map.empty, Map.emp
       NKernelPrim _ call idx -> (\args' -> mkKernelPrimOut (mkKernelCall (kcSpec call) args') idx) <$> goHNodes (kcArgs call)
       NIterate _ steps ctxs st diag initN stepBody ->
         mkIterate steps <$> goHNodes ctxs <*> pure st <*> pure diag <*> goNode initN <*> pure (canonicalizeForILP stepBody)
-      NAnnotate _ attrs inner -> mkAnnotateNode attrs <$> goNode inner
+      NAnnotate _ attrs inner -> do
+        inner' <- goNode inner
+        let mLay = lookupPrimAttr layoutHintAttrKey attrs
+            mRemat = case lookupPrimAttr primTagAttrKey attrs of
+              Just tag | Text.isPrefixOf (Text.pack "remat_bwd:") tag -> Just tag
+              _ -> Nothing
+            attrs1 = maybe emptyPrimAttrs (\lay -> insertPrimAttr layoutHintAttrKey lay emptyPrimAttrs) mLay
+            attrs2 = maybe attrs1 (\tag -> insertPrimAttr primTagAttrKey tag attrs1) mRemat
+        pure $ case (mLay, mRemat) of
+          (Nothing, Nothing) -> inner'
+          _ -> mkAnnotateNode attrs2 inner'
 
     goHNodes :: HNodeArgs specs -> State CanonState (HNodeArgs specs)
     goHNodes HNNil = pure HNNil
@@ -984,6 +1013,538 @@ canonicalizeForILP root = evalState (goNode root) (Map.empty, Map.empty, Map.emp
       STReduce m s v body rid -> (\b' -> [STReduce m s v b' rid]) <$> goExpr body
       STContractUpdate sr mode sA sB sC tri ->
         (\a' b' c' -> [STContractUpdate sr mode a' b' c' tri]) <$> goSlice sA <*> goSlice sB <*> goSlice sC
+
+alphaProbeLevel :: Int
+alphaProbeLevel = 100000
+
+alphaDigestBaseLevel :: Digest -> Int
+alphaDigestBaseLevel dig =
+  let bs = getDigest dig
+      b i = fromIntegral (BS.index bs i) :: Int
+      h32 =
+        if BS.length bs >= 4
+          then b 0 + b 1 * 256 + b 2 * 65536 + b 3 * 16777216
+          else 0
+   in 1000000 + h32 * 1024
+
+data AlphaGlobal = AlphaGlobal
+  { agNodes :: !(Map.Map Digest FusedNodeBox),
+    agExprs :: !(Map.Map Digest CanonExprBox),
+    agClosed :: !(Map.Map Digest Bool),
+    agMultiST :: !(Map.Map Digest ([STStmt], IM.IntMap Int))
+  }
+
+data LocalRenState = LocalRenState
+  { lrNextVar :: !Int,
+    lrNextRef :: !Int,
+    lrNextMTab :: !Int
+  }
+
+-- | Bottom-up alpha-canonicalization of all closed 'RawNode's across a
+-- multi-output DAG: every closed binder-bearing node ('NFor', 'NScatter',
+-- 'NRunAccum', 'NRunST', 'NRunSTOut', 'NScan') has its locally-bound index,
+-- scalar ('ELet'/'NScan'), and 'TensorST' ref\/mtab IDs renumbered
+-- deterministically to its canonical 'digestBaseLevel'.
+--
+-- This recovers 100% Merkle DAG sharing between semantically identical
+-- computations constructed under different symbolic AD input names (e.g.
+-- primal vs 'grad' vs 'hvp' vs 'laplacian' vs 'hessian' after
+-- 'substInputNodeHetero').
+alphaCanonicalizeMulti :: [SomeRawNode] -> [SomeRawNode]
+alphaCanonicalizeMulti [] = []
+alphaCanonicalizeMulti roots0 =
+  evalState
+    (mapM (\(SomeRawNode n) -> SomeRawNode <$> goNode n) roots0)
+    (AlphaGlobal Map.empty Map.empty Map.empty Map.empty)
+  where
+    isClosedM :: RawNode j b -> State AlphaGlobal Bool
+    isClosedM n = do
+      let d = rawNodeDigest n
+      mHit <- gets (Map.lookup d . agClosed)
+      case mHit of
+        Just c -> pure c
+        Nothing -> do
+          let c = nodeIsClosed n
+          modify' (\st -> st {agClosed = Map.insert d c (agClosed st)})
+          pure c
+
+    goNode :: forall j b. (TensorScalar b) => RawNode j b -> State AlphaGlobal (RawNode j b)
+    goNode node = do
+      let dig = rawNodeDigest node
+          sh0 = rawNodeShape node
+      mHit <- gets (Map.lookup dig . agNodes)
+      case mHit of
+        Just (FusedNodeBox sh' (n' :: RawNode j' b'))
+          | Just Refl <- eqT @b @b', Just Refl <- eqSIx sh0 sh' -> pure n'
+        _ -> do
+          res <- canonNodeChildren node
+          modify' (\st -> st {agNodes = Map.insert dig (FusedNodeBox sh0 res) (agNodes st)})
+          pure res
+
+    -- Phase 1: recursively canonicalize all child RawNodes bottom-up,
+    -- then if this node is closed and introduces local binders, renumber
+    -- its local binders to its canonical digestBaseLevel.
+    canonNodeChildren :: forall j b. (TensorScalar b) => RawNode j b -> State AlphaGlobal (RawNode j b)
+    canonNodeChildren = \case
+      n@(NInput {}) -> pure n
+      NReindex _ m inner -> mkReindex m <$> goNode inner
+      NAssocScan _ m s xs -> mkAssocScan m s <$> goNode xs
+      NContract _ sr spec -> do
+        ops' <- mapM (\(ContractOperand opN ls) -> (`ContractOperand` ls) <$> goNode opN) (csOperands spec)
+        pure (mkContract sr (spec {csOperands = ops'}))
+      NKernelPrim _ call idx -> (\args' -> mkKernelPrimOut (mkKernelCall (kcSpec call) args') idx) <$> goHNodes (kcArgs call)
+      NIterate _ steps ctxs st diag initN stepBody -> do
+        ctxs' <- goHNodes ctxs
+        initN' <- goNode initN
+        stepBody' <- goNode stepBody
+        pure (mkIterate steps ctxs' st diag initN' stepBody')
+      NAnnotate _ attrs inner -> mkAnnotateNode attrs <$> goNode inner
+      NFor _ s v body -> do
+        body' <- goExprChildren body
+        let n1 = mkFor s v body'
+        rebaseIfClosed n1
+      NScatter _ cm si sj v dstIx valE -> do
+        dstIx' <- goIxChildren dstIx
+        valE' <- goExprChildren valE
+        let n1 = mkScatter cm si sj v dstIx' valE'
+        rebaseIfClosed n1
+      NRunAccum _ cm s (AccumProgram stms) -> do
+        stms' <- mapM goAccChildren stms
+        let n1 = mkRunAccum cm s (AccumProgram stms')
+        rebaseIfClosed n1
+      NRunST _ s (STProgram stms res) -> do
+        stms' <- mapM goSTChildren stms
+        let n1 = mkRunST s (STProgram stms' res)
+        rebaseIfClosed n1
+      NRunSTOut _ call idx -> do
+        let callDig = smcDigest call
+        mHit <- gets (Map.lookup callDig . agMultiST)
+        (stmsFin, mtabMap) <- case mHit of
+          Just cached -> pure cached
+          Nothing -> do
+            stms1 <- mapM goSTChildren (smcStmts call)
+            let call1 = mkSTMultiCall stms1 (smcOuts call)
+                probeN = mkRunSTOut call1 idx
+            cl <- isClosedM probeN
+            resPair <-
+              if cl
+                then do
+                  closedMap <- gets agClosed
+                  let (stmsProbed, mMap0) = renameLocalSTMulti closedMap alphaProbeLevel stms1
+                      outsProbed = remapSTOutSpecs mMap0 (smcOuts call)
+                      callProbed = mkSTMultiCall stmsProbed outsProbed
+                      base = alphaDigestBaseLevel (smcDigest callProbed)
+                      (stmsFinal, mMapFinal) = renameLocalSTMulti closedMap base stms1
+                  pure (stmsFinal, mMapFinal)
+                else pure (stms1, IM.empty)
+            modify' (\st -> st {agMultiST = Map.insert callDig resPair (agMultiST st)})
+            pure resPair
+        let outsFin = if IM.null mtabMap then smcOuts call else remapSTOutSpecs mtabMap (smcOuts call)
+        pure (mkRunSTOut (mkSTMultiCall stmsFin outsFin) idx)
+      NScan _ s initE xs cv xv stepE -> do
+        initE' <- goExprChildren initE
+        xs' <- goNode xs
+        stepE' <- goExprChildren stepE
+        let n1 = mkScan s initE' xs' cv xv stepE'
+        rebaseIfClosed n1
+
+    rebaseIfClosed :: forall j b. (TensorScalar b) => RawNode j b -> State AlphaGlobal (RawNode j b)
+    rebaseIfClosed n1 = do
+      cl <- isClosedM n1
+      if not cl
+        then pure n1
+        else do
+          closedMap <- gets agClosed
+          let nProbed = renameLocalNode closedMap alphaProbeLevel n1
+              base = alphaDigestBaseLevel (rawNodeDigest nProbed)
+              nFinal = renameLocalNode closedMap base n1
+          pure nFinal
+
+    goHNodes :: HNodeArgs specs -> State AlphaGlobal (HNodeArgs specs)
+    goHNodes HNNil = pure HNNil
+    goHNodes (HNCons n rest) = HNCons <$> goNode n <*> goHNodes rest
+
+    goHExprsChildren :: HExprArgs ts -> State AlphaGlobal (HExprArgs ts)
+    goHExprsChildren HANil = pure HANil
+    goHExprsChildren (HACons e rest) = HACons <$> goExprChildren e <*> goHExprsChildren rest
+
+    goIxChildren :: IxExpr k -> State AlphaGlobal (IxExpr k)
+    goIxChildren = \case
+      RIxPair a b -> RIxPair <$> goIxChildren a <*> goIxChildren b
+      RIxFst p -> RIxFst <$> goIxChildren p
+      RIxSnd p -> RIxSnd <$> goIxChildren p
+      RIxInL sb a -> RIxInL sb <$> goIxChildren a
+      RIxInR sa b -> RIxInR sa <$> goIxChildren b
+      RIxTag p a -> RIxTag p <$> goIxChildren a
+      RIxUntag a -> RIxUntag <$> goIxChildren a
+      RIxApplyIso iso a -> RIxApplyIso iso <$> goIxChildren a
+      RIxApplyPrism pr a -> RIxApplyPrism pr <$> goIxChildren a
+      RIxFromOrd s e -> RIxFromOrd s <$> goExprChildren e
+      other -> pure other
+
+    goExprChildren :: forall b. (Typeable b) => RawExpr b -> State AlphaGlobal (RawExpr b)
+    goExprChildren expr = do
+      let dig = rawExprDigest expr
+      mHit <- gets (Map.lookup dig . agExprs)
+      case mHit of
+        Just (CanonExprBox (e' :: RawExpr b'))
+          | Just Refl <- eqT @b @b' -> pure e'
+        _ -> do
+          res <- case expr of
+            EOrd _ ix -> mkOrd <$> goIxChildren ix
+            EUnOp _ op x -> mkUnOp op <$> goExprChildren x
+            ERealPart _ x -> mkRealPart <$> goExprChildren x
+            EImagPart _ x -> mkImagPart <$> goExprChildren x
+            EMkComplex _ r i -> mkMkComplex <$> goExprChildren r <*> goExprChildren i
+            EBinOp _ op x y -> mkBinOp op <$> goExprChildren x <*> goExprChildren y
+            ECmp _ op x y -> mkCmp op <$> goExprChildren x <*> goExprChildren y
+            ESelect _ c t f -> mkSelect <$> goExprChildren c <*> goExprChildren t <*> goExprChildren f
+            EIf _ c t f -> mkIf <$> goExprChildren c <*> goExprChildren t <*> goExprChildren f
+            ELet _ v r b -> mkLet v <$> goExprChildren r <*> goExprChildren b
+            ECast _ x -> mkCast <$> goExprChildren x
+            EIndex _ n ix -> mkIndex <$> goNode n <*> goIxChildren ix
+            EReduce _ mon s v body -> mkReduce mon s v <$> goExprChildren body
+            EScalarPrim _ spec args -> mkScalarPrim spec <$> goHExprsChildren args
+            EAnnotate _ attrs x -> mkAnnotateExpr attrs <$> goExprChildren x
+            EReadMTab _ tid s ix -> mkReadMTab tid s <$> goIxChildren ix
+            ERunSTScalar _ (STProgram stms res) -> mkRunSTScalar <$> (STProgram <$> mapM goSTChildren stms <*> goExprChildren res)
+            EGuardedAffine _ aff ix dv body -> (\ix' b' -> mkGuardedAffine aff ix' dv b') <$> goIxChildren ix <*> goExprChildren body
+            other -> pure other
+          modify' (\st -> st {agExprs = Map.insert dig (CanonExprBox res) (agExprs st)})
+          pure res
+
+    goAccChildren :: (Typeable b) => AccumStmt k b -> State AlphaGlobal (AccumStmt k b)
+    goAccChildren = \case
+      AccumWrite ix e -> AccumWrite <$> goIxChildren ix <*> goExprChildren e
+      AccumParFor s v body -> AccumParFor s v <$> mapM goAccChildren body
+      AccumWhen c body -> AccumWhen <$> goExprChildren c <*> mapM goAccChildren body
+
+    goSliceChildren :: STMTabSlice b -> State AlphaGlobal (STMTabSlice b)
+    goSliceChildren s =
+      STMTabSlice (smsTabId s)
+        <$> goExprChildren (smsRowOff s)
+        <*> goExprChildren (smsColOff s)
+        <*> goExprChildren (smsRows s)
+        <*> goExprChildren (smsCols s)
+        <*> goExprChildren (smsRowStride s)
+        <*> pure (smsOp s)
+
+    goSTChildren :: STStmt -> State AlphaGlobal STStmt
+    goSTChildren = \case
+      STNewRef r e -> STNewRef r <$> goExprChildren e
+      STWriteRef r e -> STWriteRef r <$> goExprChildren e
+      STNewMTab t s n -> STNewMTab t s <$> goNode n
+      STWriteMTab t s ix e -> STWriteMTab t s <$> goIxChildren ix <*> goExprChildren e
+      STFor s v body -> STFor s v <$> mapM goSTChildren body
+      STWhile c body -> STWhile <$> goExprChildren c <*> mapM goSTChildren body
+      STWhen c body -> STWhen <$> goExprChildren c <*> mapM goSTChildren body
+      STParFor s v body -> STParFor s v <$> mapM goSTChildren body
+      STReduce m s v body rid -> STReduce m s v <$> goExprChildren body <*> pure rid
+      STContractUpdate sr mode sA sB sC tri ->
+        STContractUpdate sr mode <$> goSliceChildren sA <*> goSliceChildren sB <*> goSliceChildren sC <*> pure tri
+
+    remapSTOutSpecs :: IM.IntMap Int -> STOutSpecs os -> STOutSpecs os
+    remapSTOutSpecs _ STONil = STONil
+    remapSTOutSpecs mm (STOCons sh tid rest) =
+      STOCons sh (IM.findWithDefault tid tid mm) (remapSTOutSpecs mm rest)
+
+    isClosedPure :: Map.Map Digest Bool -> RawNode j b -> Bool
+    isClosedPure cm n = Map.findWithDefault (nodeIsClosed n) (rawNodeDigest n) cm
+
+    allocVar :: State LocalRenState Int
+    allocVar = state (\st -> let v = lrNextVar st in (v, st {lrNextVar = v + 1}))
+
+    allocRef :: State LocalRenState Int
+    allocRef = state (\st -> let r = lrNextRef st in (r, st {lrNextRef = r + 1}))
+
+    allocMTab :: State LocalRenState Int
+    allocMTab = state (\st -> let t = lrNextMTab st in (t, st {lrNextMTab = t + 1}))
+
+    renameLocalSTMulti :: Map.Map Digest Bool -> Int -> [STStmt] -> ([STStmt], IM.IntMap Int)
+    renameLocalSTMulti cm base stms =
+      evalState
+        ( do
+            (stms', _, mEnv) <- renSTBlock cm IM.empty IM.empty IM.empty IM.empty stms
+            pure (stms', mEnv)
+        )
+        (LocalRenState base 0 0)
+
+    renameLocalNode :: forall j b. (TensorScalar b) => Map.Map Digest Bool -> Int -> RawNode j b -> RawNode j b
+    renameLocalNode cm base node0 =
+      evalState (renNode cm IM.empty IM.empty IM.empty IM.empty node0) (LocalRenState base 0 0)
+
+    renNode ::
+      forall j b.
+      (TensorScalar b) =>
+      Map.Map Digest Bool ->
+      IM.IntMap Int ->
+      IM.IntMap Int ->
+      IM.IntMap Int ->
+      IM.IntMap Int ->
+      RawNode j b ->
+      State LocalRenState (RawNode j b)
+    renNode cm ixEnv scEnv rEnv mEnv = \case
+      n@(NInput {}) -> pure n
+      NFor _ s v body -> do
+        v' <- allocVar
+        body' <- renExpr cm (IM.insert v v' ixEnv) scEnv rEnv mEnv body
+        pure (mkFor s v' body')
+      NReindex _ m inner ->
+        if isClosedPure cm inner
+          then pure (mkReindex m inner)
+          else mkReindex m <$> renNode cm ixEnv scEnv rEnv mEnv inner
+      NScatter _ cmMon si sj v dstIx valE -> do
+        v' <- allocVar
+        let ixEnv' = IM.insert v v' ixEnv
+        dstIx' <- renIx cm ixEnv' scEnv rEnv mEnv dstIx
+        valE' <- renExpr cm ixEnv' scEnv rEnv mEnv valE
+        pure (mkScatter cmMon si sj v' dstIx' valE')
+      NRunAccum _ cmMon s (AccumProgram stms) ->
+        mkRunAccum cmMon s . AccumProgram <$> mapM (renAcc cm ixEnv scEnv rEnv mEnv) stms
+      NRunST _ s (STProgram stms resId) -> do
+        (stms', _, mEnv') <- renSTBlock cm ixEnv scEnv IM.empty IM.empty stms
+        let resId' = IM.findWithDefault resId resId mEnv'
+        pure (mkRunST s (STProgram stms' resId'))
+      n@(NRunSTOut {}) -> pure n
+      NScan _ s initE xs cv xv stepE -> do
+        initE' <- renExpr cm ixEnv scEnv rEnv mEnv initE
+        xs' <- if isClosedPure cm xs then pure xs else renNode cm ixEnv scEnv rEnv mEnv xs
+        cv' <- allocVar
+        xv' <- allocVar
+        let scEnv' = IM.insert xv xv' (IM.insert cv cv' scEnv)
+        stepE' <- renExpr cm ixEnv scEnv' rEnv mEnv stepE
+        pure (mkScan s initE' xs' cv' xv' stepE')
+      NAssocScan _ m s xs ->
+        if isClosedPure cm xs
+          then pure (mkAssocScan m s xs)
+          else mkAssocScan m s <$> renNode cm ixEnv scEnv rEnv mEnv xs
+      NContract _ sr spec -> do
+        ops' <-
+          mapM
+            ( \(ContractOperand opN ls) ->
+                if isClosedPure cm opN
+                  then pure (ContractOperand opN ls)
+                  else (`ContractOperand` ls) <$> renNode cm ixEnv scEnv rEnv mEnv opN
+            )
+            (csOperands spec)
+        pure (mkContract sr (spec {csOperands = ops'}))
+      NKernelPrim _ call idx -> do
+        args' <- renHNodes cm ixEnv scEnv rEnv mEnv (kcArgs call)
+        pure (mkKernelPrimOut (mkKernelCall (kcSpec call) args') idx)
+      n@(NIterate {}) -> pure n
+      NAnnotate _ attrs inner ->
+        if isClosedPure cm inner
+          then pure (mkAnnotateNode attrs inner)
+          else mkAnnotateNode attrs <$> renNode cm ixEnv scEnv rEnv mEnv inner
+
+    renHNodes ::
+      Map.Map Digest Bool ->
+      IM.IntMap Int ->
+      IM.IntMap Int ->
+      IM.IntMap Int ->
+      IM.IntMap Int ->
+      HNodeArgs specs ->
+      State LocalRenState (HNodeArgs specs)
+    renHNodes _ _ _ _ _ HNNil = pure HNNil
+    renHNodes cm ixEnv scEnv rEnv mEnv (HNCons n rest) = do
+      n' <- if isClosedPure cm n then pure n else renNode cm ixEnv scEnv rEnv mEnv n
+      HNCons n' <$> renHNodes cm ixEnv scEnv rEnv mEnv rest
+
+    renIx ::
+      Map.Map Digest Bool ->
+      IM.IntMap Int ->
+      IM.IntMap Int ->
+      IM.IntMap Int ->
+      IM.IntMap Int ->
+      IxExpr k ->
+      State LocalRenState (IxExpr k)
+    renIx cm ixEnv scEnv rEnv mEnv = \case
+      RIxVar v s -> pure (RIxVar (IM.findWithDefault v v ixEnv) s)
+      c@(RIxConst {}) -> pure c
+      RIxPair a b -> RIxPair <$> renIx cm ixEnv scEnv rEnv mEnv a <*> renIx cm ixEnv scEnv rEnv mEnv b
+      RIxFst p -> RIxFst <$> renIx cm ixEnv scEnv rEnv mEnv p
+      RIxSnd p -> RIxSnd <$> renIx cm ixEnv scEnv rEnv mEnv p
+      RIxInL sb a -> RIxInL sb <$> renIx cm ixEnv scEnv rEnv mEnv a
+      RIxInR sa b -> RIxInR sa <$> renIx cm ixEnv scEnv rEnv mEnv b
+      RIxTag p a -> RIxTag p <$> renIx cm ixEnv scEnv rEnv mEnv a
+      RIxUntag a -> RIxUntag <$> renIx cm ixEnv scEnv rEnv mEnv a
+      RIxApplyIso iso a -> RIxApplyIso iso <$> renIx cm ixEnv scEnv rEnv mEnv a
+      RIxApplyPrism pr a -> RIxApplyPrism pr <$> renIx cm ixEnv scEnv rEnv mEnv a
+      RIxFromOrd s e -> RIxFromOrd s <$> renExpr cm ixEnv scEnv rEnv mEnv e
+
+    renExpr ::
+      forall b.
+      Map.Map Digest Bool ->
+      IM.IntMap Int ->
+      IM.IntMap Int ->
+      IM.IntMap Int ->
+      IM.IntMap Int ->
+      RawExpr b ->
+      State LocalRenState (RawExpr b)
+    renExpr cm ixEnv scEnv rEnv mEnv = \case
+      e@(ELit {}) -> pure e
+      e@(EScalarVar _ v _) ->
+        case IM.lookup v scEnv of
+          Just v' -> pure (mkScalarVar v' (Text.pack ("v_" <> show v')))
+          Nothing -> pure e
+      EOrd _ ix -> mkOrd <$> renIx cm ixEnv scEnv rEnv mEnv ix
+      e@(EShapeSize {}) -> pure e
+      EUnOp _ op x -> mkUnOp op <$> renExpr cm ixEnv scEnv rEnv mEnv x
+      ERealPart _ x -> mkRealPart <$> renExpr cm ixEnv scEnv rEnv mEnv x
+      EImagPart _ x -> mkImagPart <$> renExpr cm ixEnv scEnv rEnv mEnv x
+      EMkComplex _ r i -> mkMkComplex <$> renExpr cm ixEnv scEnv rEnv mEnv r <*> renExpr cm ixEnv scEnv rEnv mEnv i
+      EBinOp _ op x y -> mkBinOp op <$> renExpr cm ixEnv scEnv rEnv mEnv x <*> renExpr cm ixEnv scEnv rEnv mEnv y
+      ECmp _ op x y -> mkCmp op <$> renExpr cm ixEnv scEnv rEnv mEnv x <*> renExpr cm ixEnv scEnv rEnv mEnv y
+      ESelect _ c t f ->
+        mkSelect
+          <$> renExpr cm ixEnv scEnv rEnv mEnv c
+          <*> renExpr cm ixEnv scEnv rEnv mEnv t
+          <*> renExpr cm ixEnv scEnv rEnv mEnv f
+      EIf _ c t f ->
+        mkIf
+          <$> renExpr cm ixEnv scEnv rEnv mEnv c
+          <*> renExpr cm ixEnv scEnv rEnv mEnv t
+          <*> renExpr cm ixEnv scEnv rEnv mEnv f
+      ELet _ v rhs body -> do
+        rhs' <- renExpr cm ixEnv scEnv rEnv mEnv rhs
+        v' <- allocVar
+        body' <- renExpr cm ixEnv (IM.insert v v' scEnv) rEnv mEnv body
+        pure (mkLet v' rhs' body')
+      ECast _ x -> mkCast <$> renExpr cm ixEnv scEnv rEnv mEnv x
+      EIndex _ n ix -> do
+        n' <- if isClosedPure cm n then pure n else renNode cm ixEnv scEnv rEnv mEnv n
+        ix' <- renIx cm ixEnv scEnv rEnv mEnv ix
+        pure (mkIndex n' ix')
+      EReduce _ mon s v body -> do
+        v' <- allocVar
+        body' <- renExpr cm (IM.insert v v' ixEnv) scEnv rEnv mEnv body
+        pure (mkReduce mon s v' body')
+      EScalarPrim _ spec args -> mkScalarPrim spec <$> renHExprs cm ixEnv scEnv rEnv mEnv args
+      EAnnotate _ attrs x -> mkAnnotateExpr attrs <$> renExpr cm ixEnv scEnv rEnv mEnv x
+      EReadSTRef _ rid -> pure (mkReadSTRef (IM.findWithDefault rid rid rEnv))
+      EReadMTab _ tid s ix -> mkReadMTab (IM.findWithDefault tid tid mEnv) s <$> renIx cm ixEnv scEnv rEnv mEnv ix
+      ERunSTScalar _ (STProgram stms resE) -> do
+        savedR <- gets lrNextRef
+        savedM <- gets lrNextMTab
+        modify' (\st -> st {lrNextRef = 0, lrNextMTab = 0})
+        (stms', rEnv', mEnv') <- renSTBlock cm ixEnv scEnv IM.empty IM.empty stms
+        resE' <- renExpr cm ixEnv scEnv rEnv' mEnv' resE
+        modify' (\st -> st {lrNextRef = savedR, lrNextMTab = savedM})
+        pure (mkRunSTScalar (STProgram stms' resE'))
+      EGuardedAffine _ aff ix dv body -> do
+        ix' <- renIx cm ixEnv scEnv rEnv mEnv ix
+        dv' <- allocVar
+        body' <- renExpr cm (IM.insert dv dv' ixEnv) scEnv rEnv mEnv body
+        pure (mkGuardedAffine aff ix' dv' body')
+
+    renHExprs ::
+      Map.Map Digest Bool ->
+      IM.IntMap Int ->
+      IM.IntMap Int ->
+      IM.IntMap Int ->
+      IM.IntMap Int ->
+      HExprArgs ts ->
+      State LocalRenState (HExprArgs ts)
+    renHExprs _ _ _ _ _ HANil = pure HANil
+    renHExprs cm ixEnv scEnv rEnv mEnv (HACons e rest) =
+      HACons <$> renExpr cm ixEnv scEnv rEnv mEnv e <*> renHExprs cm ixEnv scEnv rEnv mEnv rest
+
+    renAcc ::
+      Map.Map Digest Bool ->
+      IM.IntMap Int ->
+      IM.IntMap Int ->
+      IM.IntMap Int ->
+      IM.IntMap Int ->
+      AccumStmt k b ->
+      State LocalRenState (AccumStmt k b)
+    renAcc cm ixEnv scEnv rEnv mEnv = \case
+      AccumWrite ix e -> AccumWrite <$> renIx cm ixEnv scEnv rEnv mEnv ix <*> renExpr cm ixEnv scEnv rEnv mEnv e
+      AccumParFor s v body -> do
+        v' <- allocVar
+        AccumParFor s v' <$> mapM (renAcc cm (IM.insert v v' ixEnv) scEnv rEnv mEnv) body
+      AccumWhen c body ->
+        AccumWhen <$> renExpr cm ixEnv scEnv rEnv mEnv c <*> mapM (renAcc cm ixEnv scEnv rEnv mEnv) body
+
+    renSlice ::
+      Map.Map Digest Bool ->
+      IM.IntMap Int ->
+      IM.IntMap Int ->
+      IM.IntMap Int ->
+      IM.IntMap Int ->
+      STMTabSlice b ->
+      State LocalRenState (STMTabSlice b)
+    renSlice cm ixEnv scEnv rEnv mEnv s =
+      STMTabSlice (IM.findWithDefault (smsTabId s) (smsTabId s) mEnv)
+        <$> renExpr cm ixEnv scEnv rEnv mEnv (smsRowOff s)
+        <*> renExpr cm ixEnv scEnv rEnv mEnv (smsColOff s)
+        <*> renExpr cm ixEnv scEnv rEnv mEnv (smsRows s)
+        <*> renExpr cm ixEnv scEnv rEnv mEnv (smsCols s)
+        <*> renExpr cm ixEnv scEnv rEnv mEnv (smsRowStride s)
+        <*> pure (smsOp s)
+
+    renSTBlock ::
+      Map.Map Digest Bool ->
+      IM.IntMap Int ->
+      IM.IntMap Int ->
+      IM.IntMap Int ->
+      IM.IntMap Int ->
+      [STStmt] ->
+      State LocalRenState ([STStmt], IM.IntMap Int, IM.IntMap Int)
+    renSTBlock _ _ _ rEnv mEnv [] = pure ([], rEnv, mEnv)
+    renSTBlock cm ixEnv scEnv rEnv mEnv (stm : rest) = do
+      (stm', rEnv1, mEnv1) <- renSTStmt cm ixEnv scEnv rEnv mEnv stm
+      (rest', rEnv2, mEnv2) <- renSTBlock cm ixEnv scEnv rEnv1 mEnv1 rest
+      pure (stm' : rest', rEnv2, mEnv2)
+
+    renSTStmt ::
+      Map.Map Digest Bool ->
+      IM.IntMap Int ->
+      IM.IntMap Int ->
+      IM.IntMap Int ->
+      IM.IntMap Int ->
+      STStmt ->
+      State LocalRenState (STStmt, IM.IntMap Int, IM.IntMap Int)
+    renSTStmt cm ixEnv scEnv rEnv mEnv = \case
+      STNewRef r e -> do
+        e' <- renExpr cm ixEnv scEnv rEnv mEnv e
+        r' <- allocRef
+        pure (STNewRef r' e', IM.insert r r' rEnv, mEnv)
+      STWriteRef r e -> do
+        e' <- renExpr cm ixEnv scEnv rEnv mEnv e
+        pure (STWriteRef (IM.findWithDefault r r rEnv) e', rEnv, mEnv)
+      STNewMTab t s n -> do
+        n' <- if isClosedPure cm n then pure n else renNode cm ixEnv scEnv rEnv mEnv n
+        t' <- allocMTab
+        pure (STNewMTab t' s n', rEnv, IM.insert t t' mEnv)
+      STWriteMTab t s ix e -> do
+        ix' <- renIx cm ixEnv scEnv rEnv mEnv ix
+        e' <- renExpr cm ixEnv scEnv rEnv mEnv e
+        pure (STWriteMTab (IM.findWithDefault t t mEnv) s ix' e', rEnv, mEnv)
+      STFor s v body -> do
+        v' <- allocVar
+        (body', _, _) <- renSTBlock cm (IM.insert v v' ixEnv) scEnv rEnv mEnv body
+        pure (STFor s v' body', rEnv, mEnv)
+      STWhile c body -> do
+        c' <- renExpr cm ixEnv scEnv rEnv mEnv c
+        (body', _, _) <- renSTBlock cm ixEnv scEnv rEnv mEnv body
+        pure (STWhile c' body', rEnv, mEnv)
+      STWhen c body -> do
+        c' <- renExpr cm ixEnv scEnv rEnv mEnv c
+        (body', _, _) <- renSTBlock cm ixEnv scEnv rEnv mEnv body
+        pure (STWhen c' body', rEnv, mEnv)
+      STParFor s v body -> do
+        v' <- allocVar
+        (body', _, _) <- renSTBlock cm (IM.insert v v' ixEnv) scEnv rEnv mEnv body
+        pure (STParFor s v' body', rEnv, mEnv)
+      STReduce m s v body rid -> do
+        v' <- allocVar
+        body' <- renExpr cm (IM.insert v v' ixEnv) scEnv rEnv mEnv body
+        pure (STReduce m s v' body' (IM.findWithDefault rid rid rEnv), rEnv, mEnv)
+      STContractUpdate sr mode sA sB sC tri -> do
+        sA' <- renSlice cm ixEnv scEnv rEnv mEnv sA
+        sB' <- renSlice cm ixEnv scEnv rEnv mEnv sB
+        sC' <- renSlice cm ixEnv scEnv rEnv mEnv sC
+        pure (STContractUpdate sr mode sA' sB' sC' tri, rEnv, mEnv)
 
 -- | Memoized check whether scalar variable @targetV@ occurs free inside a 'RawExpr'
 -- (including inside any open 'RawNode' referenced via 'EIndex').

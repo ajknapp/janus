@@ -31,6 +31,7 @@
 module Janus.Tensor.Compile.CSE
   ( CSEAnyNode (..),
     cseRawNode,
+    cseRawNodeStopAt,
     cseMultiRawNodes,
     cseRawExpr,
     cseRawExprShallowAbove,
@@ -113,6 +114,7 @@ import Janus.Tensor.IR
     rawNodeShape,
   )
 import Janus.Tensor.Index (SIx (SIxUnit), eqSIx, sixStaticSize)
+import Janus.Tensor.Types (PrimAttrMap)
 
 --------------------------------------------------------------------------------
 -- 0. Existential Boxes & Core Helpers
@@ -698,6 +700,7 @@ analyzeExpr expr = do
 data CSEGlobal = CSEGlobal
   { cgNextVar :: !Int,
     cgRecurseNodes :: !Bool,
+    cgStopAtAnnotate :: !(PrimAttrMap -> Bool),
     cgNodeCache :: !(Map.Map Digest CSENodeBox),
     cgSTMultiCache :: !(Map.Map Digest [STStmt]),
     cgExprInfo :: !(Map.Map Digest ExprInfo)
@@ -755,7 +758,15 @@ data CSEAnyNode where
 cseRawNode :: (TensorScalar a) => RawNode i a -> RawNode i a
 cseRawNode root =
   let startVar = cseBaseLevelAbove (rawNodeDigest root) (maxVarInRawNode root)
-   in evalState (cseNodeM root) (CSEGlobal startVar True Map.empty Map.empty Map.empty)
+   in evalState (cseNodeM root) (CSEGlobal startVar True (const False) Map.empty Map.empty Map.empty)
+
+-- | Like 'cseRawNode', but stops descending into 'NAnnotate' nodes whose
+-- attributes satisfy @stopAt@ (used by AD engines so atomic custom AD
+-- primitives remain untouched opaque boundaries during differentiation).
+cseRawNodeStopAt :: (TensorScalar a) => (PrimAttrMap -> Bool) -> RawNode i a -> RawNode i a
+cseRawNodeStopAt stopAt root =
+  let startVar = cseBaseLevel (rawNodeDigest root)
+   in evalState (cseNodeM root) (CSEGlobal startVar True stopAt Map.empty Map.empty Map.empty)
 
 -- | Run automatic scalar CSE and reduction/'TensorST' LICM jointly across a
 -- multi-output DAG (e.g. 'valueAndGrad' @[valNode, gradNode]@) sharing one
@@ -768,14 +779,14 @@ cseMultiRawNodes roots@(CSEAnyNode firstN : _) =
       startVar = cseBaseLevelAbove (rawNodeDigest firstN) maxV
    in evalState
         (mapM (\(CSEAnyNode n) -> CSEAnyNode <$> cseNodeM n) roots)
-        (CSEGlobal startVar True Map.empty Map.empty Map.empty)
+        (CSEGlobal startVar True (const False) Map.empty Map.empty Map.empty)
 
 -- | Run automatic scalar CSE and reduction/'TensorST' LICM on a single
 -- 'RawExpr'.
 cseRawExpr :: RawExpr a -> RawExpr a
 cseRawExpr expr =
   let startVar = cseBaseLevelAbove (rawExprDigest expr) (maxVarInRawExpr expr)
-   in evalState (cseExprScope expr) (CSEGlobal startVar True Map.empty Map.empty Map.empty)
+   in evalState (cseExprScope expr) (CSEGlobal startVar True (const False) Map.empty Map.empty Map.empty)
 
 -- | Run post-fusion scalar CSE & LICM on a reconstructed cluster expression
 -- without mutating referenced manifest 'RawNode's (preserving buffer digests)
@@ -783,7 +794,7 @@ cseRawExpr expr =
 cseRawExprShallowAbove :: Int -> RawExpr a -> RawExpr a
 cseRawExprShallowAbove minVar expr =
   let startVar = cseBaseLevelAbove (rawExprDigest expr) (max minVar (maxVarInRawExpr expr))
-   in evalState (cseExprScope expr) (CSEGlobal startVar False Map.empty Map.empty Map.empty)
+   in evalState (cseExprScope expr) (CSEGlobal startVar False (const False) Map.empty Map.empty Map.empty)
 
 -- | Run automatic scalar CSE on a reified 'MonoidSpec' while preserving its
 -- pre-classified hardware 'MonoidFastKind'.
@@ -792,7 +803,7 @@ cseMonoidSpec ms =
   let minVar = max (msLhsVar ms) (msRhsVar ms) + 1
       empty' = cseRawExpr (msEmpty ms)
       combStart = cseBaseLevelAbove (rawExprDigest (msCombine ms)) (max minVar (maxVarInRawExpr (msCombine ms)))
-      comb' = evalState (cseExprScope (msCombine ms)) (CSEGlobal combStart True Map.empty Map.empty Map.empty)
+      comb' = evalState (cseExprScope (msCombine ms)) (CSEGlobal combStart True (const False) Map.empty Map.empty Map.empty)
    in mkMonoidSpecWithKind (msFastKind ms) empty' (msLhsVar ms) (msRhsVar ms) comb'
 
 --------------------------------------------------------------------------------
@@ -875,7 +886,11 @@ cseNodeMRec node = do
         NKernelPrim _ call idx -> (\args' -> mkKernelPrimOut (mkKernelCall (kcSpec call) args') idx) <$> cseHNodes (kcArgs call)
         NIterate _ steps ctxs st diag initN stepBody ->
           mkIterate steps <$> cseHNodes ctxs <*> pure st <*> pure diag <*> cseNodeM initN <*> pure (cseRawNode stepBody)
-        NAnnotate _ attrs inner -> mkAnnotateNode attrs <$> cseNodeM inner
+        NAnnotate _ attrs inner -> do
+          stopAt <- gets cgStopAtAnnotate
+          if stopAt attrs
+            then pure node
+            else mkAnnotateNode attrs <$> cseNodeM inner
       modify'
         ( \st ->
             st

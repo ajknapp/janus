@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE LambdaCase #-}
 
@@ -45,6 +46,7 @@ import Data.List (minimumBy, sortOn)
 import qualified Data.Map.Strict as Map
 import Data.Ord (Down (..), comparing)
 import qualified Data.Set as Set
+import qualified Data.Vector.Unboxed as VU
 import Janus.CBits.HiGHS (HighsSense (..))
 import Janus.Tensor.Compile.Cluster
   ( FusedCluster,
@@ -231,12 +233,19 @@ refineWavesMinPeak layouts layoutDims outputDigs aliases ordered maxW wave0 =
       -- Include WAR edges so a reader is never moved past a subsequent writer of the same digest
       readsByIdx = IM.fromList [(i, Set.map resolveA (clusterRawDeps aliases cl)) | (i, cl) <- indexed]
       writesByIdx = IM.fromList [(i, Set.fromList [resolveA d | (d, _, _) <- clusterManifestOutputs cl]) | (i, cl) <- indexed]
+      writersByDig =
+        Map.fromListWith
+          (<>)
+          [ (d, [j])
+            | (j, wSet) <- IM.toList writesByIdx,
+              d <- Set.toList wSet
+          ]
       warEdges =
         [ (i, j)
           | (i, rSet) <- IM.toList readsByIdx,
-            (j, wSet) <- IM.toList writesByIdx,
-            i < j,
-            not (Set.disjoint rSet wSet)
+            d <- Set.toList rSet,
+            j <- Map.findWithDefault [] d writersByDig,
+            i < j
         ]
       allPairs = Set.toList (Set.fromList [(u, v) | (u, v) <- dagEdges <> warEdges, u /= v])
       -- Preserve exact pointwise-same-wave edges (inc = 0) vs hard edges (inc = 1)
@@ -246,8 +255,8 @@ refineWavesMinPeak layouts layoutDims outputDigs aliases ordered maxW wave0 =
         ]
       outPrec = foldl' (\m (u, v, inc) -> IM.insertWith (++) u [(v, inc)] m) IM.empty precEdges
       inPrec = foldl' (\m (u, v, inc) -> IM.insertWith (++) v [(u, inc)] m) IM.empty precEdges
-      -- Per-cluster metadata for fast wave memory evaluation
-      exBytesArr = IM.fromList [(i, align64 (clusterExtraScratchBytes cl)) | (i, cl) <- indexed]
+      -- Per-cluster metadata for fast incremental wave memory evaluation
+      exBytesArr = VU.fromList [align64 (clusterExtraScratchBytes cl) | (_, cl) <- indexed]
       bufMeta =
         Map.fromListWith
           (\(s1, ws1, rs1) (s2, ws2, rs2) -> (max s1 s2, ws1 <> ws2, rs1 <> rs2))
@@ -264,55 +273,121 @@ refineWavesMinPeak layouts layoutDims outputDigs aliases ordered maxW wave0 =
                  ]
           )
       liveBufs = [(sz, ws, rs) | (sz, ws, rs) <- Map.elems bufMeta, sz > 0 && not (null ws)]
-      scoreWaves wMap =
-        let waveLoad w =
-              let exSum = sum [exBytesArr IM.! i | i <- [0 .. n - 1], wMap IM.! i == w]
-                  bufSum =
-                    sum
-                      [ sz
-                        | (sz, ws, rs) <- liveBufs,
-                          let dW = minimum [wMap IM.! i | i <- ws]
-                              eW = maximum (dW : [wMap IM.! i | i <- ws <> rs]),
-                          w >= dW && w <= eW
+      -- Index only incident buffers per cluster (typically 2-4 instead of all liveBufs)
+      clusterBufs :: IM.IntMap [(Int, [Int], [Int])]
+      clusterBufs =
+        foldl'
+          ( \acc b@(_, ws, rs) ->
+              let touched = IS.toList (IS.fromList (ws <> rs))
+               in foldl' (\m k -> IM.insertWith (++) k [b] m) acc touched
+          )
+          IM.empty
+          liveBufs
+      nWaves = maxW + 1
+      -- Initial per-wave load vector computed once in O(N + B + W) via difference array
+      initLoads :: VU.Vector Int
+      initLoads =
+        let bufDiffs =
+              concat
+                [ let dW = minimum [wave0 IM.! k | k <- ws]
+                      eW = maximum (dW : [wave0 IM.! k | k <- ws <> rs])
+                   in (dW, sz) : [(eW + 1, negate sz) | eW + 1 < nWaves]
+                  | (sz, ws, rs) <- liveBufs
+                ]
+            diffVec = VU.accum (+) (VU.replicate nWaves 0) bufDiffs
+            bufLoads = VU.scanl1' (+) diffVec
+            exUpdates = [(wave0 IM.! i, exBytesArr VU.! i) | i <- [0 .. n - 1], exBytesArr VU.! i /= 0]
+         in VU.accum (+) bufLoads exUpdates
+
+      -- Move cluster i to its optimal wave in [lo..hi], updating loads incrementally.
+      -- Exact same (peakWaveBytes, totalWaveBytes) objective and tie-breaking as full recomputation!
+      moveCluster :: (IM.IntMap Int, VU.Vector Int, Int) -> Int -> (IM.IntMap Int, VU.Vector Int, Int)
+      moveCluster st@(wm, loads, !totLoad) i =
+        let lo = foldl' (\acc (u, inc) -> max acc ((wm IM.! u) + inc)) 0 (IM.findWithDefault [] i inPrec)
+            hi = foldl' (\acc (v, inc) -> min acc ((wm IM.! v) - inc)) maxW (IM.findWithDefault [] i outPrec)
+         in if lo >= hi
+              then st
+              else
+                let oldW = wm IM.! i
+                    exI = exBytesArr VU.! i
+                    incBufs = IM.findWithDefault [] i clusterBufs
+                    -- Precompute old intervals and other-node bounds once for cluster i
+                    bufInfos =
+                      [ let dOld = minimum [wm IM.! k | k <- ws]
+                            eOld = maximum (dOld : [wm IM.! k | k <- ws <> rs])
+                            wsOther = [wm IM.! k | k <- ws, k /= i]
+                            allOther = [wm IM.! k | k <- ws <> rs, k /= i]
+                            inWs = i `elem` ws
+                            mMinWs = case wsOther of [] -> Nothing; xs -> Just (minimum xs)
+                            mMaxAll = case allOther of [] -> Nothing; xs -> Just (maximum xs)
+                         in (sz, dOld, eOld, inWs, mMinWs, mMaxAll)
+                        | (sz, ws, rs) <- incBufs
                       ]
-               in exSum + bufSum
-            loads = [waveLoad w | w <- [0 .. maxW]]
-         in (maximum loads, sum loads)
-      sweepOne wMap =
-        foldl'
-          ( \wm i ->
-              let lo = foldl' (\acc (u, inc) -> max acc ((wm IM.! u) + inc)) 0 (IM.findWithDefault [] i inPrec)
-                  hi = foldl' (\acc (v, inc) -> min acc ((wm IM.! v) - inc)) maxW (IM.findWithDefault [] i outPrec)
-               in if lo >= hi
-                    then wm
-                    else
-                      let cands =
-                            [ (scoreWaves (IM.insert i w wm), w)
-                              | w <- [lo .. hi]
+                    -- Subtract cluster i's current contribution from loads & totLoad
+                    subDiffs =
+                      concat
+                        [ (dOld, negate sz) : [(eOld + 1, sz) | eOld + 1 < nWaves]
+                          | (sz, dOld, eOld, _, _, _) <- bufInfos
+                        ]
+                    subPrefix = VU.scanl1' (+) (VU.accum (+) (VU.replicate nWaves 0) subDiffs)
+                    loadsWithout =
+                      let l1 = VU.zipWith (+) loads subPrefix
+                       in if exI == 0 then l1 else VU.accum (+) l1 [(oldW, negate exI)]
+                    totWithout =
+                      totLoad
+                        - exI
+                        - sum [sz * (eOld - dOld + 1) | (sz, dOld, eOld, _, _, _) <- bufInfos]
+                    -- Evaluate candidate wave w in O(W * deg_i) with zero allocation
+                    evalCand !w =
+                      let newSpans =
+                            [ let dNew = if inWs then maybe w (min w) mMinWs else maybe w id mMinWs
+                                  eNew = max dNew (maybe w (max w) mMaxAll)
+                               in (sz, dNew, eNew)
+                              | (sz, _, _, inWs, mMinWs, mMaxAll) <- bufInfos
                             ]
-                          (_, bestW) = minimumBy (comparing fst) cands
-                       in IM.insert i bestW wm
-          )
-          wMap
-          [0 .. n - 1]
-      sweepRev wMap =
-        foldl'
-          ( \wm i ->
-              let lo = foldl' (\acc (u, inc) -> max acc ((wm IM.! u) + inc)) 0 (IM.findWithDefault [] i inPrec)
-                  hi = foldl' (\acc (v, inc) -> min acc ((wm IM.! v) - inc)) maxW (IM.findWithDefault [] i outPrec)
-               in if lo >= hi
-                    then wm
-                    else
-                      let cands =
-                            [ (scoreWaves (IM.insert i w wm), w)
-                              | w <- [lo .. hi]
-                            ]
-                          (_, bestW) = minimumBy (comparing fst) cands
-                       in IM.insert i bestW wm
-          )
-          wMap
-          (reverse [0 .. n - 1])
-   in sweepOne (sweepRev wave0)
+                          !totW = totWithout + exI + sum [sz * (eN - dN + 1) | (sz, dN, eN) <- newSpans]
+                          -- Compute peak across u = 0 .. maxW
+                          goPeak !u !bestP
+                            | u > maxW = bestP
+                            | otherwise =
+                                let !baseU = loadsWithout VU.! u
+                                    !exU = if u == w then exI else 0
+                                    !bU = addSpans u 0 newSpans
+                                    !vU = baseU + exU + bU
+                                 in goPeak (u + 1) (max bestP vU)
+                          addSpans _ !acc [] = acc
+                          addSpans !u !acc ((sz, dN, eN) : rest)
+                            | u >= dN && u <= eN = addSpans u (acc + sz) rest
+                            | otherwise = addSpans u acc rest
+                          !peakW = goPeak 0 0
+                       in ((peakW, totW), w, newSpans)
+                    -- Find minimum by (peakW, totW) preserving leftmost tie-break (same as minimumBy on [lo..hi])
+                    pickBest !w !best@(bestSc, _, _)
+                      | w > hi = best
+                      | otherwise =
+                          let cur@(curSc, _, _) = evalCand w
+                           in if curSc < bestSc
+                                then pickBest (w + 1) cur
+                                else pickBest (w + 1) best
+                    ((_, bestTot), bestW, bestSpans) = pickBest (lo + 1) (evalCand lo)
+                 in if bestW == oldW
+                      then st
+                      else
+                        let addDiffs =
+                              concat
+                                [ (dN, sz) : [(eN + 1, negate sz) | eN + 1 < nWaves]
+                                  | (sz, dN, eN) <- bestSpans
+                                ]
+                            addPrefix = VU.scanl1' (+) (VU.accum (+) (VU.replicate nWaves 0) addDiffs)
+                            loadsNew =
+                              let l1 = VU.zipWith (+) loadsWithout addPrefix
+                               in if exI == 0 then l1 else VU.accum (+) l1 [(bestW, exI)]
+                         in (IM.insert i bestW wm, loadsNew, bestTot)
+
+      st0 = (wave0, initLoads, VU.sum initLoads)
+      stRev = foldl' moveCluster st0 (reverse [0 .. n - 1])
+      (wmFinal, _, _) = foldl' moveCluster stRev [0 .. n - 1]
+   in wmFinal
 
 packClusterOrderWithStepTime ::
   (Int -> Int) ->

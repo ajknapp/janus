@@ -210,7 +210,7 @@ jcTypeQuals :: JCFuncInfo -> [TypeQual]
 jcTypeQuals JCFuncInfo {_jcfiBackend = JC} = []
 jcTypeQuals JCFuncInfo {_jcfiBackend = JCUDA, _jcfiIsLocal = isLocal, _jcfiLaunchBounds = mLb} =
   if isLocal
-    then [TCUDAdevice noLoc]
+    then [TCUDAdevice noLoc, EscTypeQual "__noinline__" noLoc]
     else
       case mLb of
         Nothing -> [TCUDAglobal noLoc]
@@ -1137,16 +1137,25 @@ backendExt JC = ".c"
 backendExt JCUDA = ".cu"
 
 writeJanusCProgram :: FilePath -> String -> [JCFunc] -> IO [String]
-writeJanusCProgram dir entryName funcs = do
+writeJanusCProgram dir entryName funcs =
+  writeJanusProgramWithExt JC dir entryName funcs
+
+writeJanusCUDAProgram :: FilePath -> String -> [JCFunc] -> IO [String]
+writeJanusCUDAProgram dir entryName funcs =
+  writeJanusProgramWithExt JCUDA dir entryName funcs
+
+writeJanusProgramWithExt :: JanusCBackend -> FilePath -> String -> [JCFunc] -> IO [String]
+writeJanusProgramWithExt backend dir entryName funcs = do
   _ <- Rock.runTask janusRules (Rock.fetch $ CacheDir dir)
   let body = renderJCProgram entryName funcs
+      ext = backendExt backend
       sha = SHA256.hash (Text.encodeUtf8 $ Text.pack body)
-      filename = unpack (B16.encode sha) <> ".c"
+      filename = unpack (B16.encode sha) <> ext
       path = dir </> filename
   exist <- fileExist path
   unless exist $ do
     bracketOnError
-      (openTempFile dir "janus_src.c")
+      (openTempFile dir ("janus_src" <> ext))
       (\(tmpPath, hndl) -> hClose hndl >> removeLink tmpPath)
       $ \(tmpPath, hndl) -> do
         hPutStrLn hndl body

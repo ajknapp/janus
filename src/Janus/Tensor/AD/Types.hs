@@ -67,6 +67,7 @@ module Janus.Tensor.AD.Types
     rebuildCustomAnnotatedOuts,
     customNodeAllOutDigests,
     normalizeCustomADNode,
+    normalizeCustomADNodeWith,
 
     -- * Typed Singleton & IR Helpers
     SomeRawNodeBox (..),
@@ -900,6 +901,40 @@ customNodeAllOutDigests :: CustomNodeADCall -> [Digest]
 customNodeAllOutDigests call =
   [rawNodeDigest n | SomeRawNodeAny _ n <- rebuildCustomAnnotatedOuts call]
 
+withRawExprScalar :: RawExpr b -> ((TensorScalar b) => r) -> r
+withRawExprScalar expr k = case expr of
+  ELit {} -> k
+  EScalarVar {} -> k
+  EOrd {} -> k
+  EShapeSize {} -> k
+  EUnOp {} -> k
+  EBinOp {} -> k
+  ECmp {} -> k
+  ESelect {} -> k
+  EIf {} -> k
+  ELet {} -> k
+  ECast {} -> k
+  ERealPart {} -> k
+  EImagPart {} -> k
+  EMkComplex {} -> k
+  EIndex {} -> k
+  EReduce {} -> k
+  EScalarPrim {} -> k
+  EAnnotate {} -> k
+  EReadSTRef {} -> k
+  EReadMTab {} -> k
+  ERunSTScalar {} -> k
+  EGuardedAffine {} -> k
+
+data NormExprBox where
+  NormExprBox :: (TensorScalar b) => !(RawExpr b) -> NormExprBox
+
+data NormADState = NormADState
+  { nasNodes :: !(Map.Map Digest SomeRawNodeAny),
+    nasBoxes :: !(Map.Map Digest SomeRawNodeAny),
+    nasExprs :: !(Map.Map Digest NormExprBox)
+  }
+
 -- | Synchronize 'cnacInputs' and 'cnacOutputs' inside any 'CustomNodeADAttr'
 -- annotations with a bottom-up node normalizer (e.g. 'cseRawNode') so input
 -- digests inside custom AD attributes match the CSE'd parent nodes in the DAG.
@@ -909,27 +944,48 @@ normalizeCustomADNode ::
   (forall k b. (TensorScalar b) => RawNode k b -> RawNode k b) ->
   RawNode i a ->
   RawNode i a
-normalizeCustomADNode normFn rootNode = evalState (goN rootNode) Map.empty
-  where
-    goBox :: SomeRawNodeAny -> State (Map.Map Digest SomeRawNodeAny) SomeRawNodeAny
-    goBox (SomeRawNodeAny _ n) = do
-      n' <- goN (normFn n)
-      pure (SomeRawNodeAny (rawNodeShape n') n')
+normalizeCustomADNode = normalizeCustomADNodeWith (const False)
 
-    goN :: forall k b. (TensorScalar b) => RawNode k b -> State (Map.Map Digest SomeRawNodeAny) (RawNode k b)
+-- | Like 'normalizeCustomADNode', but treats any 'CustomNodeADCall' satisfying
+-- @isAtomic@ as an opaque AD boundary (synchronizing its 'cnacInputs' without
+-- traversing into its opaque primal @inner@ subgraph).
+normalizeCustomADNodeWith ::
+  forall i a.
+  (TensorScalar a) =>
+  (CustomNodeADCall -> Bool) ->
+  (forall k b. (TensorScalar b) => RawNode k b -> RawNode k b) ->
+  RawNode i a ->
+  RawNode i a
+normalizeCustomADNodeWith isAtomic normFn rootNode =
+  evalState (goN rootNode) (NormADState Map.empty Map.empty Map.empty)
+  where
+    goBox :: SomeRawNodeAny -> State NormADState SomeRawNodeAny
+    goBox (SomeRawNodeAny _ n) = do
+      let dig = rawNodeDigest n
+      mHit <- gets (Map.lookup dig . nasBoxes)
+      case mHit of
+        Just box -> pure box
+        Nothing -> do
+          let nNorm = normFn n
+          n' <- goN nNorm
+          let box = SomeRawNodeAny (rawNodeShape n') n'
+          modify' (\st -> st {nasBoxes = Map.insert dig box (nasBoxes st)})
+          pure box
+
+    goN :: forall k b. (TensorScalar b) => RawNode k b -> State NormADState (RawNode k b)
     goN node = do
       let dig = rawNodeDigest node
           sh0 = rawNodeShape node
-      mCached <- gets (Map.lookup dig)
+      mCached <- gets (Map.lookup dig . nasNodes)
       case mCached of
         Just (SomeRawNodeAny sh' (n' :: RawNode k' b'))
           | Just Refl <- eqT @b @b', Just Refl <- eqSIx sh0 sh' -> pure n'
         _ -> do
           res <- computeN node
-          modify' (Map.insert dig (SomeRawNodeAny sh0 res))
+          modify' (\st -> st {nasNodes = Map.insert dig (SomeRawNodeAny sh0 res) (nasNodes st)})
           pure res
 
-    computeN :: forall k b. (TensorScalar b) => RawNode k b -> State (Map.Map Digest SomeRawNodeAny) (RawNode k b)
+    computeN :: forall k b. (TensorScalar b) => RawNode k b -> State NormADState (RawNode k b)
     computeN = \case
       n@(NInput {}) -> pure n
       NFor _ s v body -> mkFor s v <$> goE body
@@ -948,59 +1004,81 @@ normalizeCustomADNode normFn rootNode = evalState (goN rootNode) Map.empty
         pure (mkKernelPrimOut (mkKernelCall (kcSpec call) args') idx)
       NIterate _ steps ctxs st diag initN stepBody ->
         mkIterate steps <$> goHNodes ctxs <*> pure st <*> pure diag <*> goN initN <*> goN stepBody
-      NAnnotate _ attrs inner -> do
-        inner' <- goN inner
-        attrs1 <- case lookupPrimAttr affineScanAttrKey attrs of
-          Nothing -> pure attrs
-          Just (AffineScanAttr shA asN bsN) -> do
-            asN' <- goN asN
-            bsN' <- goN bsN
-            pure (insertPrimAttr affineScanAttrKey (AffineScanAttr shA asN' bsN') attrs)
-        case lookupPrimAttr customNodeADKey attrs1 of
-          Nothing -> pure (mkAnnotateNode attrs1 inner')
-          Just (CustomNodeADAttr call outIdx) -> do
-            ins' <- mapM goBox (cnacInputs call)
-            outs0 <- mapM goBox (cnacOutputs call)
-            let outs' =
-                  [ if k == outIdx then SomeRawNodeAny (rawNodeShape inner') inner' else box
-                    | (k, box) <- zip [0 :: Int ..] outs0
-                  ]
-                newId = computeCustomADCallId (cnacName call) ins' (length outs')
-                call' = call {cnacId = newId, cnacInputs = ins', cnacOutputs = outs'}
-                attrs' = mkCustomNodeADAttrs call' outIdx attrs1
-            pure (mkAnnotateNode attrs' inner')
+      NAnnotate _ attrs inner ->
+        case lookupPrimAttr customNodeADKey attrs of
+          Just (CustomNodeADAttr call outIdx)
+            | isAtomic call -> do
+                ins' <- mapM goBox (cnacInputs call)
+                let outs' = cnacOutputs call
+                    newId = computeCustomADCallId (cnacName call) ins' (length outs')
+                    call' = call {cnacId = newId, cnacInputs = ins', cnacOutputs = outs'}
+                    attrs' = mkCustomNodeADAttrs call' outIdx attrs
+                pure (mkAnnotateNode attrs' inner)
+          _ -> do
+            inner' <- goN inner
+            attrs1 <- case lookupPrimAttr affineScanAttrKey attrs of
+              Nothing -> pure attrs
+              Just (AffineScanAttr shA asN bsN) -> do
+                asN' <- goN asN
+                bsN' <- goN bsN
+                pure (insertPrimAttr affineScanAttrKey (AffineScanAttr shA asN' bsN') attrs)
+            case lookupPrimAttr customNodeADKey attrs1 of
+              Nothing -> pure (mkAnnotateNode attrs1 inner')
+              Just (CustomNodeADAttr call outIdx) -> do
+                ins' <- mapM goBox (cnacInputs call)
+                outs' <-
+                  mapM
+                    ( \(k, box) ->
+                        if k == outIdx
+                          then pure (SomeRawNodeAny (rawNodeShape inner') inner')
+                          else goBox box
+                    )
+                    (zip [0 :: Int ..] (cnacOutputs call))
+                let newId = computeCustomADCallId (cnacName call) ins' (length outs')
+                    call' = call {cnacId = newId, cnacInputs = ins', cnacOutputs = outs'}
+                    attrs' = mkCustomNodeADAttrs call' outIdx attrs1
+                pure (mkAnnotateNode attrs' inner')
 
-    goHNodes :: HNodeArgs specs -> State (Map.Map Digest SomeRawNodeAny) (HNodeArgs specs)
+    goHNodes :: HNodeArgs specs -> State NormADState (HNodeArgs specs)
     goHNodes HNNil = pure HNNil
     goHNodes (HNCons n rest) = HNCons <$> goN n <*> goHNodes rest
 
-    goE :: forall b. RawExpr b -> State (Map.Map Digest SomeRawNodeAny) (RawExpr b)
-    goE = \case
-      EOrd _ ix -> mkOrd <$> goIxN ix
-      EUnOp _ op x -> mkUnOp op <$> goE x
-      ERealPart _ x -> mkRealPart <$> goE x
-      EImagPart _ x -> mkImagPart <$> goE x
-      EMkComplex _ re im -> mkMkComplex <$> goE re <*> goE im
-      EBinOp _ op x y -> mkBinOp op <$> goE x <*> goE y
-      ECmp _ op x y -> mkCmp op <$> goE x <*> goE y
-      ESelect _ c t f -> mkSelect <$> goE c <*> goE t <*> goE f
-      EIf _ c t f -> mkIf <$> goE c <*> goE t <*> goE f
-      ELet _ v rhs body -> mkLet v <$> goE rhs <*> goE body
-      ECast _ x -> mkCast <$> goE x
-      EIndex _ n ix -> mkIndex <$> goN n <*> goIxN ix
-      EReduce _ mon s v body -> mkReduce mon s v <$> goE body
-      EScalarPrim _ spec args -> mkScalarPrim spec <$> goHExprs args
-      EAnnotate _ attrs x -> mkAnnotateExpr attrs <$> goE x
-      EReadMTab _ tid s ix -> mkReadMTab tid s <$> goIxN ix
-      ERunSTScalar _ (STProgram stms r) -> mkRunSTScalar <$> (STProgram <$> mapM goSTN stms <*> goE r)
-      EGuardedAffine _ aff ix dv body -> (\ix' b' -> mkGuardedAffine aff ix' dv b') <$> goIxN ix <*> goE body
-      other -> pure other
+    goE :: forall b. RawExpr b -> State NormADState (RawExpr b)
+    goE expr = withRawExprScalar expr $ do
+      let dig = rawExprDigest expr
+      mHit <- gets (Map.lookup dig . nasExprs)
+      case mHit of
+        Just (NormExprBox (e' :: RawExpr b'))
+          | Just Refl <- eqT @b @b' -> pure e'
+        _ -> do
+          res <- case expr of
+            EOrd _ ix -> mkOrd <$> goIxN ix
+            EUnOp _ op x -> mkUnOp op <$> goE x
+            ERealPart _ x -> mkRealPart <$> goE x
+            EImagPart _ x -> mkImagPart <$> goE x
+            EMkComplex _ re im -> mkMkComplex <$> goE re <*> goE im
+            EBinOp _ op x y -> mkBinOp op <$> goE x <*> goE y
+            ECmp _ op x y -> mkCmp op <$> goE x <*> goE y
+            ESelect _ c t f -> mkSelect <$> goE c <*> goE t <*> goE f
+            EIf _ c t f -> mkIf <$> goE c <*> goE t <*> goE f
+            ELet _ v rhs body -> mkLet v <$> goE rhs <*> goE body
+            ECast _ x -> mkCast <$> goE x
+            EIndex _ n ix -> mkIndex <$> goN n <*> goIxN ix
+            EReduce _ mon s v body -> mkReduce mon s v <$> goE body
+            EScalarPrim _ spec args -> mkScalarPrim spec <$> goHExprs args
+            EAnnotate _ attrs x -> mkAnnotateExpr attrs <$> goE x
+            EReadMTab _ tid s ix -> mkReadMTab tid s <$> goIxN ix
+            ERunSTScalar _ (STProgram stms r) -> mkRunSTScalar <$> (STProgram <$> mapM goSTN stms <*> goE r)
+            EGuardedAffine _ aff ix dv body -> (\ix' b' -> mkGuardedAffine aff ix' dv b') <$> goIxN ix <*> goE body
+            other -> pure other
+          modify' (\st -> st {nasExprs = Map.insert dig (NormExprBox res) (nasExprs st)})
+          pure res
 
-    goHExprs :: HExprArgs ts -> State (Map.Map Digest SomeRawNodeAny) (HExprArgs ts)
+    goHExprs :: HExprArgs ts -> State NormADState (HExprArgs ts)
     goHExprs HANil = pure HANil
     goHExprs (HACons e rest) = HACons <$> goE e <*> goHExprs rest
 
-    goIxN :: IxExpr k -> State (Map.Map Digest SomeRawNodeAny) (IxExpr k)
+    goIxN :: IxExpr k -> State NormADState (IxExpr k)
     goIxN = \case
       RIxPair x y -> RIxPair <$> goIxN x <*> goIxN y
       RIxFst p -> RIxFst <$> goIxN p
@@ -1014,13 +1092,13 @@ normalizeCustomADNode normFn rootNode = evalState (goN rootNode) Map.empty
       RIxFromOrd s e -> RIxFromOrd s <$> goE e
       other -> pure other
 
-    goAccN :: AccumStmt k b -> State (Map.Map Digest SomeRawNodeAny) (AccumStmt k b)
+    goAccN :: AccumStmt k b -> State NormADState (AccumStmt k b)
     goAccN = \case
       AccumWrite ix e -> AccumWrite <$> goIxN ix <*> goE e
       AccumParFor s v body -> AccumParFor s v <$> mapM goAccN body
       AccumWhen c body -> AccumWhen <$> goE c <*> mapM goAccN body
 
-    goSliceN :: STMTabSlice b -> State (Map.Map Digest SomeRawNodeAny) (STMTabSlice b)
+    goSliceN :: STMTabSlice b -> State NormADState (STMTabSlice b)
     goSliceN s =
       STMTabSlice (smsTabId s)
         <$> goE (smsRowOff s)
@@ -1030,7 +1108,7 @@ normalizeCustomADNode normFn rootNode = evalState (goN rootNode) Map.empty
         <*> goE (smsRowStride s)
         <*> pure (smsOp s)
 
-    goSTN :: STStmt -> State (Map.Map Digest SomeRawNodeAny) STStmt
+    goSTN :: STStmt -> State NormADState STStmt
     goSTN = \case
       STNewRef r e -> STNewRef r <$> goE e
       STWriteRef r e -> STWriteRef r <$> goE e

@@ -27,6 +27,7 @@ module Janus.CSE.SyncOpt
   )
 where
 
+import Control.Monad (when)
 import Control.Monad.State.Strict (State, execState, get, modify', put, runState)
 import Data.Bits (shiftL, (.|.))
 import qualified Data.ByteString as BS
@@ -2051,6 +2052,53 @@ formsSameThread hints base p1 f1 p2 f2 =
 -- AST Free-Var, Def-Var, Ref-Access, & Sync Inspection Helpers
 --------------------------------------------------------------------------------
 
+varFreeInBlock :: VarKey -> Block m e -> Bool
+varFreeInBlock vk = varFreeInList vk . toList
+
+varFreeInList :: VarKey -> [ScopeItem m e] -> Bool
+varFreeInList _ [] = False
+varFreeInList vk (it : rest) =
+  varFreeInItem vk it || (not (Set.member vk (itemDefinedVars it)) && varFreeInList vk rest)
+
+varFreeInItem :: VarKey -> ScopeItem m e -> Bool
+varFreeInItem vk = \case
+  ItemStm stm -> case stm of
+    StmLetM _ _ rhs -> Set.member vk (emFreeVars (expMeta rhs))
+    StmEffectVal _ _ args _ -> hargsHasFreeVar vk args
+    StmEffectUnit _ args _ -> hargsHasFreeVar vk args
+    StmNewRef _ mbE -> maybe False (Set.member vk . emFreeVars . expMeta) mbE
+    StmReadRef _ _ -> False
+    StmWriteRef _ e -> Set.member vk (emFreeVars (expMeta e))
+    StmIf c t f -> Set.member vk (emFreeVars (expMeta c)) || varFreeInBlock vk t || varFreeInBlock vk f
+    StmWhile c _ b -> Set.member vk (emFreeVars (expMeta c)) || varFreeInBlock vk b
+    StmRange _ lo hi iv b ->
+      Set.member vk (emFreeVars (expMeta lo))
+        || Set.member vk (emFreeVars (expMeta hi))
+        || (vk /= vidKey iv && varFreeInBlock vk b)
+    StmSwitch tag cs defB ->
+      Set.member vk (emFreeVars (expMeta tag))
+        || varFreeInBlock vk defB
+        || any (varFreeInBlock vk . snd) cs
+    StmComputedGoto initE arms ->
+      Set.member vk (emFreeVars (expMeta initE)) || any (varFreeInProgTree vk) arms
+    StmCUDAAsk {} -> False
+    StmSync {} -> False
+    StmFixCall _ _ args -> hargsHasFreeVar vk args
+  ItemWithRefPtr _ vid b -> vk /= vidKey vid && varFreeInBlock vk b
+  ItemWithString _ vid b -> vk /= vidKey vid && varFreeInBlock vk b
+  ItemWithSharedArray _ vid b -> vk /= vidKey vid && varFreeInBlock vk b
+  ItemWithStackBytes _ vid b -> vk /= vidKey vid && varFreeInBlock vk b
+  ItemOptimalGang _ b2 b4 b8 b16 b32 -> any (varFreeInBlock vk) [b2, b4, b8, b16, b32]
+  where
+    hargsHasFreeVar :: VarKey -> HArgs (CSEExp e) ts -> Bool
+    hargsHasFreeVar _ HNil = False
+    hargsHasFreeVar k (HCons e xs) = Set.member k (emFreeVars (expMeta e)) || hargsHasFreeVar k xs
+
+    varFreeInProgTree :: VarKey -> ProgTree m e (CSEExp e a) -> Bool
+    varFreeInProgTree k = \case
+      ProgLinear b ret -> varFreeInBlock k b || (not (Set.member k (blockAllDefinedVars b)) && Set.member k (emFreeVars (expMeta ret)))
+      ProgOptimalGang _ b2 b4 b8 b16 b32 -> any (varFreeInProgTree k) [b2, b4, b8, b16, b32]
+
 blockFreeVars :: Block m e -> Set.Set VarKey
 blockFreeVars = foldr step Set.empty
   where
@@ -2167,6 +2215,26 @@ itemHasSync = \case
   ItemWithSharedArray _ _ b -> blockHasSync b
   ItemWithStackBytes _ _ b -> blockHasSync b
   ItemOptimalGang _ b2 b4 b8 b16 b32 -> any blockHasSync [b2, b4, b8, b16, b32]
+
+blockHasSyncWith :: AnaEnv -> Block m e -> Bool
+blockHasSyncWith env = any (itemHasSyncWith env)
+
+itemHasSyncWith :: AnaEnv -> ScopeItem m e -> Bool
+itemHasSyncWith env = \case
+  ItemStm stm -> case stm of
+    StmSync {} -> True
+    StmIf _ t f -> blockHasSyncWith env t || blockHasSyncWith env f
+    StmWhile _ _ b -> blockHasSyncWith env b
+    StmRange _ _ _ _ b -> blockHasSyncWith env b
+    StmSwitch _ cs defB -> blockHasSyncWith env defB || any (blockHasSyncWith env . snd) cs
+    StmComputedGoto {} -> True
+    StmFixCall _ mfd _ -> isOpaqueFixCall env mfd
+    _ -> False
+  ItemWithRefPtr _ _ b -> blockHasSyncWith env b
+  ItemWithString _ _ b -> blockHasSyncWith env b
+  ItemWithSharedArray _ _ b -> blockHasSyncWith env b
+  ItemWithStackBytes _ _ b -> blockHasSyncWith env b
+  ItemOptimalGang _ b2 b4 b8 b16 b32 -> any (blockHasSyncWith env) [b2, b4, b8, b16, b32]
 
 blockHasBlockOrGridSync :: Block m e -> Bool
 blockHasBlockOrGridSync = any itemHasBlockOrGridSync
@@ -2439,7 +2507,13 @@ collapseLeadLoopsBlock hints _isRoot blk0 =
       Block m e ->
       (AnaEnv, Set.Set VarKey, Set.Set VarKey, Set.Set RefKey, Set.Set RefKey, Block m e)
     collapseBlock env nuB nuG nurB nurG liveAfter blk =
-      let (env', nuB', nuG', nurB', nurG', items') = collapseList env nuB nuG nurB nurG liveAfter (toList blk)
+      let itemList = toList blk
+          suffixLives =
+            case scanr (\x acc -> Set.union (fst (itemRefAccesses x)) acc) liveAfter itemList of
+              (_ : tl) -> tl
+              [] -> []
+          (env', nuB', nuG', nurB', nurG', items') =
+            collapseList env nuB nuG nurB nurG (zip itemList suffixLives)
        in (env', nuB', nuG', nurB', nurG', Seq.fromList items')
 
     collapseList ::
@@ -2448,22 +2522,20 @@ collapseLeadLoopsBlock hints _isRoot blk0 =
       Set.Set VarKey ->
       Set.Set RefKey ->
       Set.Set RefKey ->
-      Set.Set RefKey ->
-      [ScopeItem m e] ->
+      [(ScopeItem m e, Set.Set RefKey)] ->
       (AnaEnv, Set.Set VarKey, Set.Set VarKey, Set.Set RefKey, Set.Set RefKey, [ScopeItem m e])
-    collapseList env nuB nuG nurB nurG _ [] = (env, nuB, nuG, nurB, nurG, [])
-    collapseList env nuB nuG nurB nurG liveAfter items@(it : rest) =
-      let restLive = Set.union liveAfter (fst (blockRefAccesses (Seq.fromList rest)))
-       in case tryCollapseLeadLoop env nuB nuG nurB nurG liveAfter items of
-            Just (collapsedItems, remItems) ->
-              let (envAfter, _) = foldl' (\(eA, _) x -> collectItemEvents eA x) (env, []) collapsedItems
-                  (envEnd, nuB', nuG', nurB', nurG', rem') = collapseList envAfter nuB nuG nurB nurG liveAfter remItems
-               in (envEnd, nuB', nuG', nurB', nurG', collapsedItems ++ rem')
-            Nothing ->
-              let (envNext, nuB', nuG', nurB', nurG', it') =
-                    collapseChild env nuB nuG nurB nurG restLive it
-                  (envEnd, nuB'', nuG'', nurB'', nurG'', rest') = collapseList envNext nuB' nuG' nurB' nurG' liveAfter rest
-               in (envEnd, nuB'', nuG'', nurB'', nurG'', it' : rest')
+    collapseList env nuB nuG nurB nurG [] = (env, nuB, nuG, nurB, nurG, [])
+    collapseList env nuB nuG nurB nurG items@((it, restLive) : rest) =
+      case tryCollapseLeadLoop env nuB nuG nurB nurG items of
+        Just (collapsedItems, remItems) ->
+          let (envAfter, _) = foldl' (\(eA, _) x -> collectItemEvents eA x) (env, []) collapsedItems
+              (envEnd, nuB', nuG', nurB', nurG', rem') = collapseList envAfter nuB nuG nurB nurG remItems
+           in (envEnd, nuB', nuG', nurB', nurG', collapsedItems ++ rem')
+        Nothing ->
+          let (envNext, nuB', nuG', nurB', nurG', it') =
+                collapseChild env nuB nuG nurB nurG restLive it
+              (envEnd, nuB'', nuG'', nurB'', nurG'', rest') = collapseList envNext nuB' nuG' nurB' nurG' rest
+           in (envEnd, nuB'', nuG'', nurB'', nurG'', it' : rest')
 
     tryCollapseLeadLoop ::
       AnaEnv ->
@@ -2471,17 +2543,16 @@ collapseLeadLoopsBlock hints _isRoot blk0 =
       Set.Set VarKey ->
       Set.Set RefKey ->
       Set.Set RefKey ->
-      Set.Set RefKey ->
-      [ScopeItem m e] ->
-      Maybe ([ScopeItem m e], [ScopeItem m e])
-    tryCollapseLeadLoop env nuB nuG nurB nurG liveAfter items = do
+      [(ScopeItem m e, Set.Set RefKey)] ->
+      Maybe ([ScopeItem m e], [(ScopeItem m e, Set.Set RefKey)])
+    tryCollapseLeadLoop env nuB nuG nurB nurG items = do
       -- Optionally gather immediately preceding StmNewRef items before a loop
-      let (preRefs, afterPre) = span isNewRefItem items
-      (loopItem, body, remItems) <- case afterPre of
-        (li@(ItemStm (StmWhile _ _ b)) : rs) | blockHasSync b -> Just (li, b, rs)
-        (li@(ItemStm (StmRange _ _ _ _ b)) : rs) | blockHasSync b -> Just (li, b, rs)
+      let (preRefPairs, afterPre) = span (isNewRefItem . fst) items
+          preRefs = map fst preRefPairs
+      (loopItem, body, liveAfterLoop, remItems) <- case afterPre of
+        ((li@(ItemStm (StmWhile _ _ b)), liveAft) : rs) | blockHasSync b -> Just (li, b, liveAft, rs)
+        ((li@(ItemStm (StmRange _ _ _ _ b)), liveAft) : rs) | blockHasSync b -> Just (li, b, liveAft, rs)
         _ -> Nothing
-      let liveAfterLoop = Set.union liveAfter (fst (blockRefAccesses (Seq.fromList remItems)))
       -- Only absorb preRefs that are dead after the loop; leave others outside
       let (keptOutside, absorbedPre) =
             span (\rIt -> not (Set.disjoint (snd (itemRefAccesses rIt)) liveAfterLoop)) preRefs
@@ -3169,21 +3240,22 @@ sinkLoadsBlock env0 extAfterWrites blk0 =
                         else Nothing
                 -- Rule 1a: Sink into StmIf branch when vk is free only in that branch
                 ItemStm (StmIf cond tBlk fBlk)
-                  | not (Set.member vk (emFreeVars (expMeta cond))),
-                    not (Set.member vk (blockFreeVars (Seq.fromList after))) ->
-                      let inT = Set.member vk (blockFreeVars tBlk)
-                          inF = Set.member vk (blockFreeVars fBlk)
-                       in if inT && not inF
+                  | not (Set.member vk (emFreeVars (expMeta cond))) ->
+                      let inT = varFreeInBlock vk tBlk
+                          inF = varFreeInBlock vk fBlk
+                       in if inT && not inF && not (varFreeInList vk after)
                             then Just (midOut ++ [ItemStm (StmIf cond (loadItem Seq.<| tBlk) fBlk)] ++ after)
                             else
-                              if inF && not inT
+                              if inF && not inT && not (varFreeInList vk after)
                                 then Just (midOut ++ [ItemStm (StmIf cond tBlk (loadItem Seq.<| fBlk))] ++ after)
                                 else continueScan curEnv revMid nxt after
                 -- Rule 1b: Sink into a single-thread StmIf inside StmRange when loop body has no aliasing write
                 ItemStm (StmRange h lo hi iv bodyBlk)
                   | not (Set.member vk (emFreeVars (expMeta lo))),
                     not (Set.member vk (emFreeVars (expMeta hi))),
-                    not (Set.member vk (blockFreeVars (Seq.fromList after))),
+                    vk /= vidKey iv,
+                    varFreeInBlock vk bodyBlk,
+                    not (varFreeInList vk after),
                     let envB = bindRangeVar curEnv lo hi iv
                         bodyWs = collectBlockWrites envB bodyBlk,
                     not (readsAliasAnyWrite readEvs bodyWs),
@@ -3192,8 +3264,8 @@ sinkLoadsBlock env0 extAfterWrites blk0 =
                 _ -> continueScan curEnv revMid nxt after
 
         continueScan curEnv revMid nxt after
-          | Set.member vk (itemFreeVars nxt) = Nothing
-          | itemHasSync nxt = Nothing
+          | varFreeInItem vk nxt = Nothing
+          | itemHasSyncWith curEnv nxt = Nothing
           | isOpaqueOrControl nxt = Nothing
           | otherwise =
               let (curEnv', evs) = collectItemEvents curEnv nxt
@@ -3220,75 +3292,92 @@ sinkLoadsBlock env0 extAfterWrites blk0 =
           ItemStm (StmIf guard innerT innerF)
             | Seq.null innerF,
               not (Set.member vk (emFreeVars (expMeta guard))),
-              not (Set.member vk (blockFreeVars (Seq.fromList rest))),
               aePred (refineByCond curEnv True guard) == TPSingleThread,
-              Set.member vk (blockFreeVars innerT) ->
+              varFreeInBlock vk innerT,
+              not (varFreeInList vk rest) ->
                 Just (Seq.fromList (reverse revPre ++ [ItemStm (StmIf guard (loadItem Seq.<| innerT) innerF)] ++ rest))
           _
-            | itemHasSync it || Set.member vk (itemFreeVars it) -> Nothing
+            | itemHasSyncWith curEnv it || varFreeInItem vk it -> Nothing
             | otherwise ->
                 let (curEnv', _) = collectItemEvents curEnv it
                  in goB curEnv' (it : revPre) rest
 
     sinkChildren :: AnaEnv -> [ScopeItem m e] -> (Bool, [ScopeItem m e])
-    sinkChildren _ [] = (False, [])
-    sinkChildren env (it : rest) =
-      let (envNext, _) = collectItemEvents env it
-          -- Writes after 'it' in this block up to the next SyncGrid (plus extAfterWrites if no barrier)
-          (wsFollow, hitGrid) = writesUntilBarrier envNext SyncGrid rest
-          afterWs = wsFollow ++ if hitGrid then [] else extAfterWrites
-          (chIt, it') = case it of
-            ItemStm stm -> case stm of
-              StmIf c t f ->
-                let (ct, t') = sinkLoadsBlock (refineByCond env True c) afterWs t
-                    (cf, f') = sinkLoadsBlock (refineByCond env False c) afterWs f
-                 in (ct || cf, ItemStm (StmIf c t' f'))
-              StmWhile c r b ->
-                let loopWs = collectBlockWrites env b ++ afterWs
-                    (cb, b') = sinkLoadsBlock env loopWs b
-                 in (cb, ItemStm (StmWhile c r b'))
-              StmRange h lo hi iv b ->
-                let envB = bindRangeVar env lo hi iv
-                    loopWs = collectBlockWrites envB b ++ afterWs
-                    (cb, b') = sinkLoadsBlock envB loopWs b
-                 in (cb, ItemStm (StmRange h lo hi iv b'))
-              StmSwitch tag cs defB ->
-                let (cd, defB') = sinkLoadsBlock env afterWs defB
-                    csRes = [(k, sinkLoadsBlock env afterWs b) | (k, b) <- cs]
-                    cc = any (fst . snd) csRes
-                 in (cd || cc, ItemStm (StmSwitch tag [(k, b') | (k, (_, b')) <- csRes] defB'))
-              _ -> (False, it)
-            ItemWithRefPtr r vid b ->
-              let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
-                  (cb, b') = sinkLoadsBlock envIn afterWs b
-               in (cb, ItemWithRefPtr r vid b')
-            ItemWithString s vid b ->
-              let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
-                  (cb, b') = sinkLoadsBlock envIn afterWs b
-               in (cb, ItemWithString s vid b')
-            ItemWithSharedArray (pn :: Proxy n) (vid :: VarId e (Ptr a)) b ->
-              let off0 = aeSmemOff env
-                  sz = sharedArrayBytes pn (Proxy @a)
-                  envIn =
-                    env
-                      { aeSmemOff = off0 + sz,
-                        aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBShared off0 (off0 + sz)) (idxConst 0))) (aePtrVars env)
-                      }
-                  (cb, b') = sinkLoadsBlock envIn afterWs b
-               in (cb, ItemWithSharedArray pn vid b')
-            ItemWithStackBytes nb vid b ->
-              let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
-                  (cb, b') = sinkLoadsBlock envIn afterWs b
-               in (cb, ItemWithStackBytes nb vid b')
-            ItemOptimalGang tr b2 b4 b8 b16 b32 ->
-              let (c2, b2') = sinkLoadsBlock env afterWs b2
-                  (c4, b4') = sinkLoadsBlock env afterWs b4
-                  (c8, b8') = sinkLoadsBlock env afterWs b8
-                  (c16, b16') = sinkLoadsBlock env afterWs b16
-                  (c32, b32') = sinkLoadsBlock env afterWs b32
-               in (c2 || c4 || c8 || c16 || c32, ItemOptimalGang tr b2' b4' b8' b16' b32')
-          (chRest, rest') = sinkChildren envNext rest
-       in (chIt || chRest, it' : rest')
+    sinkChildren envStart items0 =
+      let -- Forward pass: record (item, envBefore, writesOfItem, isStopBarrier) in O(N)
+          stopScope = if isSingleBlockGrid hints then SyncBlock else SyncGrid
+          fwd [] _ = []
+          fwd (it : rest) curEnv =
+            let (envNext, evs) = collectItemEvents curEnv it
+                ws = filter (isWriteKind . meKind) evs
+                isStop = case it of
+                  ItemStm (StmSync sk) -> effectiveSyncKind sk >= stopScope
+                  _ -> False
+             in (it, curEnv, ws, isStop) : fwd rest envNext
+          annotated = fwd items0 envStart
+          -- Backward pass: compute suffix writes until next stop-barrier in O(N)
+          suffixAfterWs =
+            case scanr
+              (\(_, _, ws, isStop) acc -> if isStop then [] else ws ++ acc)
+              extAfterWrites
+              annotated of
+              (_ : tl) -> tl
+              [] -> []
+          goChild [] = (False, [])
+          goChild (((it, env, _, _), afterWs) : rest) =
+            let (chIt, it') = case it of
+                  ItemStm stm -> case stm of
+                    StmIf c t f ->
+                      let (ct, t') = sinkLoadsBlock (refineByCond env True c) afterWs t
+                          (cf, f') = sinkLoadsBlock (refineByCond env False c) afterWs f
+                       in (ct || cf, ItemStm (StmIf c t' f'))
+                    StmWhile c r b ->
+                      let loopWs = collectBlockWrites env b ++ afterWs
+                          (cb, b') = sinkLoadsBlock env loopWs b
+                       in (cb, ItemStm (StmWhile c r b'))
+                    StmRange h lo hi iv b ->
+                      let envB = bindRangeVar env lo hi iv
+                          loopWs = collectBlockWrites envB b ++ afterWs
+                          (cb, b') = sinkLoadsBlock envB loopWs b
+                       in (cb, ItemStm (StmRange h lo hi iv b'))
+                    StmSwitch tag cs defB ->
+                      let (cd, defB') = sinkLoadsBlock env afterWs defB
+                          csRes = [(k, sinkLoadsBlock env afterWs b) | (k, b) <- cs]
+                          cc = any (fst . snd) csRes
+                       in (cd || cc, ItemStm (StmSwitch tag [(k, b') | (k, (_, b')) <- csRes] defB'))
+                    _ -> (False, it)
+                  ItemWithRefPtr r vid b ->
+                    let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
+                        (cb, b') = sinkLoadsBlock envIn afterWs b
+                     in (cb, ItemWithRefPtr r vid b')
+                  ItemWithString s vid b ->
+                    let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
+                        (cb, b') = sinkLoadsBlock envIn afterWs b
+                     in (cb, ItemWithString s vid b')
+                  ItemWithSharedArray (pn :: Proxy n) (vid :: VarId e (Ptr a)) b ->
+                    let off0 = aeSmemOff env
+                        sz = sharedArrayBytes pn (Proxy @a)
+                        envIn =
+                          env
+                            { aeSmemOff = off0 + sz,
+                              aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBShared off0 (off0 + sz)) (idxConst 0))) (aePtrVars env)
+                            }
+                        (cb, b') = sinkLoadsBlock envIn afterWs b
+                     in (cb, ItemWithSharedArray pn vid b')
+                  ItemWithStackBytes nb vid b ->
+                    let envIn = env {aePtrVars = Map.insert (vidKey vid) (Set.singleton (PtrVal (PBLocal (vidKey vid)) (idxConst 0))) (aePtrVars env)}
+                        (cb, b') = sinkLoadsBlock envIn afterWs b
+                     in (cb, ItemWithStackBytes nb vid b')
+                  ItemOptimalGang tr b2 b4 b8 b16 b32 ->
+                    let (c2, b2') = sinkLoadsBlock env afterWs b2
+                        (c4, b4') = sinkLoadsBlock env afterWs b4
+                        (c8, b8') = sinkLoadsBlock env afterWs b8
+                        (c16, b16') = sinkLoadsBlock env afterWs b16
+                        (c32, b32') = sinkLoadsBlock env afterWs b32
+                     in (c2 || c4 || c8 || c16 || c32, ItemOptimalGang tr b2' b4' b8' b16' b32')
+                (chRest, rest') = goChild rest
+             in (chIt || chRest, it' : rest')
+       in goChild (zip annotated suffixAfterWs)
 
 
 --------------------------------------------------------------------------------
@@ -3322,10 +3411,10 @@ unionBoundaryEvs a b =
       beNoBlock = beNoBlock a ++ beNoBlock b
     }
 
-addBoundaryEvs :: [MemEvent] -> BoundaryEvs -> BoundaryEvs
-addBoundaryEvs evs b =
+addBoundaryEvs :: Bool -> [MemEvent] -> BoundaryEvs -> BoundaryEvs
+addBoundaryEvs trackGrid evs b =
   BoundaryEvs
-    { beNoGrid = evs ++ beNoGrid b,
+    { beNoGrid = if trackGrid then evs ++ beNoGrid b else beNoGrid b,
       beNoBlock = evs ++ beNoBlock b
     }
 
@@ -3348,6 +3437,7 @@ flipBoundaryPingPong pids b
 advanceBoundaryForward :: AnaEnv -> BoundaryEvs -> [ScopeItem m e] -> (AnaEnv, BoundaryEvs)
 advanceBoundaryForward env0 bev0 = foldl' step (env0, bev0)
   where
+    trackGrid = not (isSingleBlockGrid (aeHints env0))
     step (env, bev) it = case it of
       ItemStm (StmSync sk) -> (env, clearBoundaryBySync sk bev)
       ItemWithSharedArray (pn :: Proxy n) (vid :: VarId e (Ptr a)) b ->
@@ -3374,7 +3464,7 @@ advanceBoundaryForward env0 bev0 = foldl' step (env0, bev0)
          in (exitTransparentScope env (vidKey vid) envOut, bev')
       _ ->
         let (env', evs) = collectItemEvents env it
-         in (env', addBoundaryEvs evs bev)
+         in (env', addBoundaryEvs trackGrid evs bev)
 
 -- | Collect forward-looking 'BoundaryEvs' from a sequence of items followed by
 -- an external continuation 'BoundaryEvs', stopping 'beNoBlock' at the first
@@ -3382,9 +3472,10 @@ advanceBoundaryForward env0 bev0 = foldl' step (env0, bev0)
 -- the first unconditional top-level 'SyncGrid'.
 collectForwardBoundary :: AnaEnv -> [ScopeItem m e] -> BoundaryEvs -> BoundaryEvs
 collectForwardBoundary env0 items0 extAfter =
-  let (_, ng, nb, hitG, hitB) = go env0 False False items0
+  let initHitG = isSingleBlockGrid (aeHints env0)
+      (_, ng, nb, hitG, hitB) = go env0 initHitG False items0
    in BoundaryEvs
-        { beNoGrid = ng ++ if hitG then [] else beNoGrid extAfter,
+        { beNoGrid = if initHitG then [] else ng ++ if hitG then [] else beNoGrid extAfter,
           beNoBlock = nb ++ if hitB then [] else beNoBlock extAfter
         }
   where
@@ -3456,20 +3547,20 @@ coalesceInBlock env0 extBefore extAfter blk0 =
         StmWhile {} -> True
         StmComputedGoto {} -> True
         StmFixCall _ mfd _ -> isOpaqueFixCall env0 mfd
-        StmIf _ t f -> blockHasSync t || blockHasSync f
-        StmRange _ _ _ _ b -> blockHasSync b
-        StmSwitch _ cs defB -> blockHasSync defB || any (blockHasSync . snd) cs
+        StmIf _ t f -> blockHasSyncWith env0 t || blockHasSyncWith env0 f
+        StmRange _ _ _ _ b -> blockHasSyncWith env0 b
+        StmSwitch _ cs defB -> blockHasSyncWith env0 defB || any (blockHasSyncWith env0 . snd) cs
         _ -> False
       ItemWithRefPtr {} -> True
       ItemWithString {} -> True
       ItemOptimalGang {} -> True
-      ItemWithSharedArray _ _ b -> blockHasSync b
-      ItemWithStackBytes _ _ b -> blockHasSync b
+      ItemWithSharedArray _ _ b -> blockHasSyncWith env0 b
+      ItemWithStackBytes _ _ b -> blockHasSyncWith env0 b
 
     mapRecurse :: AnaEnv -> BoundaryEvs -> [ScopeItem m e] -> [ScopeItem m e]
     mapRecurse _ _ [] = []
     mapRecurse env curBef (it : rest)
-      | not (itemHasSync it) =
+      | not (itemHasSyncWith env it) =
           let (envNext, curBef') = advanceBoundaryForward env curBef [it]
            in it : mapRecurse envNext curBef' rest
       | otherwise =
@@ -3613,33 +3704,51 @@ coalesceInBlock env0 extBefore extAfter blk0 =
       let -- Extract nodes and their cumulative barrier-sequence positions
           -- For each barrier between nodes, record its effectiveSyncKind.
           -- Tag each node with (idx, item, defs, fvs, refReads, refWrites, memEvs).
-          (_, revNodes, revSyncs) = foldl' extractNode (env, [], []) core
+          (_, !nNodes, revNodes, revSyncs) = foldl' extractNode (env, 0 :: Int, [], []) core
           nodes = reverse revNodes
           syncArr = reverse revSyncs -- [(afterNodeCount, SyncKind)]
           origCost = sum [scopeWeight sk | (_, sk) <- syncArr]
 
+          -- Precompute cumulative (nGrid, nBlock, nWarp) barrier counts at each node count 0..nNodes
+          -- so maxSyncBetween/Before/After are O(log N) instead of O(B) scans!
+          syncPrefix :: IntMap.IntMap (Int, Int, Int)
+          syncPrefix = buildPrefix 0 (0, 0, 0) syncArr IntMap.empty
+            where
+              buildPrefix !k !counts ss !acc
+                | k > nNodes = acc
+                | otherwise =
+                    let (!counts', ss') = consume k counts ss
+                     in buildPrefix (k + 1) counts' ss' (IntMap.insert k counts' acc)
+              consume !k (!g, !b, !w) ((pos, sk) : rest)
+                | pos <= k =
+                    let !counts' = case effectiveSyncKind sk of
+                          SyncGrid -> (g + 1, b, w)
+                          SyncBlock -> (g, b + 1, w)
+                          SyncBlockSmem -> (g, b + 1, w)
+                          SyncWarp -> (g, b, w + 1)
+                     in consume k counts' rest
+              consume _ counts rest = (counts, rest)
+
+          syncBetweenCounts :: (Int, Int, Int) -> (Int, Int, Int) -> Maybe SyncKind
+          syncBetweenCounts (g1, b1, w1) (g2, b2, w2)
+            | g2 > g1 = Just SyncGrid
+            | b2 > b1 = Just SyncBlock
+            | w2 > w1 = Just SyncWarp
+            | otherwise = Nothing
+
           maxSyncBetween :: Int -> Int -> Maybe SyncKind
           maxSyncBetween i j =
-            let relevant = [effectiveSyncKind sk | (pos, sk) <- syncArr, pos > i && pos <= j]
-             in case relevant of
-                  [] -> Nothing
-                  ms -> Just (maximum ms)
+            syncBetweenCounts (syncPrefix IntMap.! i) (syncPrefix IntMap.! j)
 
           -- Max original barrier before node j (from start of core)
           maxSyncBefore :: Int -> Maybe SyncKind
           maxSyncBefore j =
-            let relevant = [effectiveSyncKind sk | (pos, sk) <- syncArr, pos <= j]
-             in case relevant of
-                  [] -> Nothing
-                  ms -> Just (maximum ms)
+            syncBetweenCounts (0, 0, 0) (syncPrefix IntMap.! j)
 
           -- Max original barrier after node i (to end of core)
           maxSyncAfter :: Int -> Maybe SyncKind
           maxSyncAfter i =
-            let relevant = [effectiveSyncKind sk | (pos, sk) <- syncArr, pos > i]
-             in case relevant of
-                  [] -> Nothing
-                  ms -> Just (maximum ms)
+            syncBetweenCounts (syncPrefix IntMap.! i) (syncPrefix IntMap.! nNodes)
 
           -- Pairwise edge classification between nodes i < j
           edgeSoftAndHard ::
@@ -3647,57 +3756,74 @@ coalesceInBlock env0 extBefore extAfter blk0 =
             (Int, ScopeItem m e, Set.Set VarKey, Set.Set VarKey, Set.Set RefKey, Set.Set RefKey, [MemEvent]) ->
             (Bool, Maybe SyncKind)
           edgeSoftAndHard (i, _, defsI, _, rReadsI, rWritesI, evsI) (j, _, _, fvsJ, rReadsJ, rWritesJ, evsJ) =
-            let hasSoft =
+            let hasMem = not (null evsI) && not (null evsJ)
+                hasSoft =
                   not (Set.disjoint defsI fvsJ)
                     || not (Set.disjoint rWritesI rReadsJ)
                     || not (Set.disjoint rWritesI rWritesJ)
                     || not (Set.disjoint rReadsI rWritesJ)
-                    || any (\u -> any (\v -> eventsMayOverlap hints u v) evsJ) evsI
+                    || (hasMem && any (\u -> any (\v -> eventsMayOverlap hints u v) evsJ) evsI)
                 hardReq =
-                  case maxSyncBetween i j of
-                    Nothing -> Nothing
-                    Just sMid ->
-                      case [min r sMid | u <- evsI, v <- evsJ, Just r <- [hazardScope hints u v]] of
-                        [] -> Nothing
-                        rs -> Just (maximum rs)
+                  if not hasMem
+                    then Nothing
+                    else case maxSyncBetween i j of
+                      Nothing -> Nothing
+                      Just sMid ->
+                        case [min r sMid | u <- evsI, v <- evsJ, Just r <- [hazardScope hints u v]] of
+                          [] -> Nothing
+                          rs -> Just (maximum rs)
              in (hasSoft, hardReq)
 
           aftReqOf ::
             (Int, ScopeItem m e, Set.Set VarKey, Set.Set VarKey, Set.Set RefKey, Set.Set RefKey, [MemEvent]) ->
             Maybe SyncKind
           aftReqOf (i, _, _, _, _, _, evsI) =
-            case maxSyncAfter i of
-              Nothing -> Nothing
-              Just sAft ->
-                case boundaryHazardReqs aftEvs sAft evsI of
-                  [] -> Nothing
-                  rs -> Just (maximum rs)
+            if null evsI
+              then Nothing
+              else case maxSyncAfter i of
+                Nothing -> Nothing
+                Just sAft ->
+                  case boundaryHazardReqs aftEvs sAft evsI of
+                    [] -> Nothing
+                    rs -> Just (maximum rs)
 
           -- Compute hierarchical ASAP wave (gridWave, blockWave, warpWave) for each node [0..k-1]
           wavesASAP :: IntMap.IntMap (Int, Int, Int)
-          wavesASAP = foldl' computeWave IntMap.empty nodes
+          wavesASAP = fst (foldl' computeWave (IntMap.empty, []) nodes)
 
           computeWave ::
-            IntMap.IntMap (Int, Int, Int) ->
+            (IntMap.IntMap (Int, Int, Int), [(Int, ScopeItem m e, Set.Set VarKey, Set.Set VarKey, Set.Set RefKey, Set.Set RefKey, [MemEvent])]) ->
             (Int, ScopeItem m e, Set.Set VarKey, Set.Set VarKey, Set.Set RefKey, Set.Set RefKey, [MemEvent]) ->
-            IntMap.IntMap (Int, Int, Int)
-          computeWave wMap nodeJ@(j, _, _, _, _, _, evsJ) =
+            (IntMap.IntMap (Int, Int, Int), [(Int, ScopeItem m e, Set.Set VarKey, Set.Set VarKey, Set.Set RefKey, Set.Set RefKey, [MemEvent])])
+          computeWave (wMap, revPrev) nodeJ@(j, _, _, _, _, _, evsJ) =
             let w0 =
-                  case maxSyncBefore j of
-                    Nothing -> (0, 0, 0)
-                    Just sBef ->
-                      case boundaryHazardReqs befEvs sBef evsJ of
-                        [] -> (0, 0, 0)
-                        rs -> advanceWave (0, 0, 0) (maximum rs)
-                wFinal = foldl' stepPred w0 (take j nodes)
+                  if null evsJ
+                    then (0, 0, 0)
+                    else case maxSyncBefore j of
+                      Nothing -> (0, 0, 0)
+                      Just sBef ->
+                        case boundaryHazardReqs befEvs sBef evsJ of
+                          [] -> (0, 0, 0)
+                          rs -> advanceWave (0, 0, 0) (maximum rs)
+                -- Traverse revPrev (j-1 down to 0) so curW reaches its high wave quickly
+                -- and the exact short-circuit below skips almost all earlier predecessors!
+                wFinal = foldl' stepPred w0 revPrev
                 stepPred curW nodeI@(i, _, _, _, _, _, _) =
                   let wi = wMap IntMap.! i
-                      (hasSoft, hardReq) = edgeSoftAndHard nodeI nodeJ
-                      w1 = if hasSoft then max curW wi else curW
-                   in case hardReq of
-                        Nothing -> w1
-                        Just r -> max w1 (advanceWave wi r)
-             in IntMap.insert j wFinal wMap
+                      canImproveSoft = wi > curW
+                      canImproveHard =
+                        case maxSyncBetween i j of
+                          Nothing -> False
+                          Just sMid -> advanceWave wi sMid > curW
+                   in if not canImproveSoft && not canImproveHard
+                        then curW
+                        else
+                          let (hasSoft, hardReq) = edgeSoftAndHard nodeI nodeJ
+                              w1 = if hasSoft then max curW wi else curW
+                           in case hardReq of
+                                Nothing -> w1
+                                Just r -> max w1 (advanceWave wi r)
+             in (IntMap.insert j wFinal wMap, nodeJ : revPrev)
 
           -- Check boundary constraint to aftEvs: if node i conflicts with aftEvs AND had an original
           -- barrier after it in core, make sure a barrier of >= rEff still follows node i!
@@ -3778,14 +3904,13 @@ coalesceInBlock env0 extBefore extAfter blk0 =
             then emittedCore
             else core
       where
-        extractNode (curEnv, ns, ss) it = case it of
-          ItemStm (StmSync sk) -> (curEnv, ns, (length ns, sk) : ss)
+        extractNode (curEnv, !idx, ns, ss) it = case it of
+          ItemStm (StmSync sk) -> (curEnv, idx, ns, (idx, sk) : ss)
           _ ->
             let (curEnv', evs) = collectItemEvents curEnv it
                 (rR, rW) = itemRefAccesses it
-                idx = length ns
                 node = (idx, it, itemAllDefinedVars it, itemFreeVars it, rR, rW, evs)
-             in (curEnv', node : ns, ss)
+             in (curEnv', idx + 1, node : ns, ss)
 
         advanceWave (g, b, w) = \case
           SyncGrid -> (g + 1, 0, 0)
@@ -3893,7 +4018,7 @@ keyToEvent k =
       meIdxForm = ekForm k
     }
 
-type SyncState = Map.Map EventKey CutFamily
+type SyncState = Map.Map PtrBase (Map.Map EventKey CutFamily)
 
 data CFGRecord = CFGRecord
   { cfgNextBid :: !Int,
@@ -3925,7 +4050,7 @@ solveAndRewriteSyncBlock hints isRoot blk0 =
     initState =
       if isRoot
         then Map.empty
-        else Map.singleton (eventToKey opaqueEvent) [emptyCut]
+        else Map.singleton (meBase opaqueEvent) (Map.singleton (eventToKey opaqueEvent) [emptyCut])
 
     allocBarrier :: SyncKind -> Int -> State CFGRecord Int
     allocBarrier sk depth = do
@@ -3969,12 +4094,22 @@ solveAndRewriteSyncBlock hints isRoot blk0 =
     joinSyncState :: SyncState -> SyncState -> State CFGRecord SyncState
     joinSyncState sA sB =
       foldlM'
-        ( \acc (k, fam) ->
-            case Map.lookup k acc of
-              Nothing -> pure (Map.insert k fam acc)
-              Just fam0 -> do
-                fam' <- joinCutFamily fam0 fam
-                pure (Map.insert k fam' acc)
+        ( \acc (base, subB) ->
+            case Map.lookup base acc of
+              Nothing -> pure (Map.insert base subB acc)
+              Just subA -> do
+                sub' <-
+                  foldlM'
+                    ( \m (k, fam) ->
+                        case Map.lookup k m of
+                          Nothing -> pure (Map.insert k fam m)
+                          Just fam0 -> do
+                            fam' <- joinCutFamily fam0 fam
+                            pure (Map.insert k fam' m)
+                    )
+                    subA
+                    (Map.toList subB)
+                pure (Map.insert base sub' acc)
         )
         sA
         (Map.toList sB)
@@ -3982,53 +4117,61 @@ solveAndRewriteSyncBlock hints isRoot blk0 =
     advanceStateBarrier :: Int -> SyncKind -> SyncState -> State CFGRecord SyncState
     advanceStateBarrier bid sk st =
       let effSk = effectiveSyncKind sk
-       in mapM (dedupCuts . map (addBarrierToCut bid effSk)) st
+       in mapM (mapM (dedupCuts . map (addBarrierToCut bid effSk))) st
       where
         dedupCuts :: [BarrierCut] -> State CFGRecord CutFamily
         dedupCuts = foldlM' (flip insertCut) []
 
     recordEvent :: AnaEnv -> MemEvent -> SyncState -> State CFGRecord SyncState
-    recordEvent _env v st = do
-      bs <- cfgBarriers <$> get
-      -- Emit clauses for every active event u in st that hazards with v
-      mapM_
-        ( \(kU, cuts) ->
-            let u = keyToEvent kU
-             in case hazardScope hints u v of
-                  Nothing -> pure ()
-                  Just r ->
-                    mapM_
-                      ( \bc ->
-                          case bcMaxScope bc of
-                            Nothing -> pure ()
-                            Just sMax ->
-                              let rEff = min r sMax
-                                  cands =
-                                    IntSet.filter
-                                      (\bid -> maybe False (\bi -> biOrigScope bi >= rEff) (IntMap.lookup bid bs))
-                                      (bcIds bc)
-                               in if IntSet.null cands
-                                    then pure ()
-                                    else emitClause (SyncClause rEff cands)
-                      )
-                      cuts
-        )
-        (Map.toList st)
-      -- Insert v into state (widen if too many constant byte-range keys on same base)
-      let kRaw = eventToKey v
-          kIns =
-            if countKeysForBase (ekBase kRaw) st >= 256
-              then kRaw {ekByteLo = Nothing, ekByteHi = Nothing, ekAccessBytes = 0, ekForm = TIFArbitrary}
-              else kRaw
-      case Map.lookup kIns st of
-        Nothing -> pure (Map.insert kIns [emptyCut] st)
-        Just fam -> do
-          fam' <- insertCut emptyCut fam
-          pure (Map.insert kIns fam' st)
-
-    countKeysForBase :: PtrBase -> SyncState -> Int
-    countKeysForBase base =
-      Map.foldlWithKey' (\acc k _ -> if ekBase k == base then acc + 1 else acc) 0
+    recordEvent _env v st
+      | PBLocal {} <- meBase v = pure st
+      | otherwise = do
+          bs <- cfgBarriers <$> get
+          let vIsWrite = isWriteKind (meKind v)
+              vBase = meBase v
+          -- Emit clauses for every active event u in aliasing PtrBase buckets that hazards with v
+          mapM_
+            ( \(baseU, subU) ->
+                when (basesMayAlias hints baseU vBase) $
+                  mapM_
+                    ( \(kU, cuts) ->
+                        when (vIsWrite || isWriteKind (ekKind kU)) $
+                          let u = keyToEvent kU
+                           in case hazardScope hints u v of
+                                Nothing -> pure ()
+                                Just r ->
+                                  mapM_
+                                    ( \bc ->
+                                        case bcMaxScope bc of
+                                          Nothing -> pure ()
+                                          Just sMax ->
+                                            let rEff = min r sMax
+                                                cands =
+                                                  IntSet.filter
+                                                    (\bid -> maybe False (\bi -> biOrigScope bi >= rEff) (IntMap.lookup bid bs))
+                                                    (bcIds bc)
+                                             in if IntSet.null cands
+                                                  then pure ()
+                                                  else emitClause (SyncClause rEff cands)
+                                    )
+                                    cuts
+                    )
+                    (Map.toList subU)
+            )
+            (Map.toList st)
+          -- Insert v into state (widen if too many constant byte-range keys on same base)
+          let kRaw = eventToKey v
+              sub0 = Map.findWithDefault Map.empty vBase st
+              kIns =
+                if Map.size sub0 >= 256
+                  then kRaw {ekByteLo = Nothing, ekByteHi = Nothing, ekAccessBytes = 0, ekForm = TIFArbitrary}
+                  else kRaw
+          sub' <- case Map.lookup kIns sub0 of
+            Nothing -> pure (Map.insert kIns [emptyCut] sub0)
+            Just fam -> do
+              fam' <- insertCut emptyCut fam
+              pure (Map.insert kIns fam' sub0)
+          pure (Map.insert vBase sub' st)
 
     -- Deterministic traversal assigning barrier IDs once, then running CFG dataflow.
     -- Because loops execute body 2+ times during dataflow, we pre-assign barrier IDs
@@ -4135,18 +4278,29 @@ solveAndRewriteSyncBlock hints isRoot blk0 =
         sAll <- foldlM' joinSyncState s2 [s4, s8, s16, s32]
         pure (env', sAll)
 
+    insertSyncStateKey :: EventKey -> CutFamily -> SyncState -> State CFGRecord SyncState
+    insertSyncStateKey k' fam acc =
+      let base' = ekBase k'
+          sub0 = Map.findWithDefault Map.empty base' acc
+       in case Map.lookup k' sub0 of
+            Nothing -> pure (Map.insert base' (Map.insert k' fam sub0) acc)
+            Just fam0 -> do
+              fam' <- joinCutFamily fam0 fam
+              pure (Map.insert base' (Map.insert k' fam' sub0) acc)
+
     flipSyncState :: IntSet.IntSet -> SyncState -> State CFGRecord SyncState
     flipSyncState pids st
       | IntSet.null pids = pure st
       | otherwise =
           foldlM'
-            ( \acc (k, fam) ->
-                let k' = k {ekBase = flipPingPongBase pids (ekBase k)}
-                 in case Map.lookup k' acc of
-                      Nothing -> pure (Map.insert k' fam acc)
-                      Just fam0 -> do
-                        fam' <- joinCutFamily fam0 fam
-                        pure (Map.insert k' fam' acc)
+            ( \acc (_, sub) ->
+                foldlM'
+                  ( \acc' (k, fam) ->
+                      let k' = k {ekBase = flipPingPongBase pids (ekBase k)}
+                       in insertSyncStateKey k' fam acc'
+                  )
+                  acc
+                  (Map.toList sub)
             )
             Map.empty
             (Map.toList st)
@@ -4156,18 +4310,14 @@ solveAndRewriteSyncBlock hints isRoot blk0 =
       | IntSet.null pids = pure st
       | otherwise =
           foldlM'
-            ( \acc (k, fam) ->
-                let ks = map eventToKey (demotePingPongEvent pids (keyToEvent k))
-                 in foldlM'
-                      ( \acc' k' ->
-                          case Map.lookup k' acc' of
-                            Nothing -> pure (Map.insert k' fam acc')
-                            Just fam0 -> do
-                              fam' <- joinCutFamily fam0 fam
-                              pure (Map.insert k' fam' acc')
-                      )
-                      acc
-                      ks
+            ( \acc (_, sub) ->
+                foldlM'
+                  ( \acc' (k, fam) ->
+                      let ks = map eventToKey (demotePingPongEvent pids (keyToEvent k))
+                       in foldlM' (\a k' -> insertSyncStateKey k' fam a) acc' ks
+                  )
+                  acc
+                  (Map.toList sub)
             )
             Map.empty
             (Map.toList st)
@@ -4355,12 +4505,13 @@ reduceInstance costOf = go IntSet.empty
 
 subsumeClauses :: [IntSet.IntSet] -> [IntSet.IntSet]
 subsumeClauses cls =
-  let sorted = sortBy (comparing IntSet.size) (filter (not . IntSet.null) cls)
-   in foldl' addClause [] sorted
+  let uniq = Set.toList (Set.fromList (filter (not . IntSet.null) cls))
+      sorted = sortBy (comparing IntSet.size) uniq
+   in reverse (foldl' addClause [] sorted)
   where
     addClause acc c
       | any (`IntSet.isSubsetOf` c) acc = acc
-      | otherwise = acc ++ [c]
+      | otherwise = c : acc
 
 elimDominatedVars :: (Int -> Int) -> [IntSet.IntSet] -> (Bool, [IntSet.IntSet])
 elimDominatedVars costOf cls =

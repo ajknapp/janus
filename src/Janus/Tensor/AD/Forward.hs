@@ -99,7 +99,7 @@ import Janus.Tensor.AD.Types
     maxVarInNode,
     mkCustomNodeADAttrs,
     mulRawExpr,
-    normalizeCustomADNode,
+    normalizeCustomADNodeWith,
     rawExprToExpr,
     rawNodeToTab,
     rebuildCustomAnnotatedOuts,
@@ -117,7 +117,7 @@ import Janus.Tensor.AD.Types
 import Janus.Tensor.Algebra
   ( TensorScalar,
   )
-import Janus.Tensor.Compile.CSE (cseRawNode, maxVarInRawNode)
+import Janus.Tensor.Compile.CSE (cseRawNodeStopAt, maxVarInRawNode)
 import Janus.Tensor.Custom (KernelPrimSpec (..), ScalarPrimSpec (..), outIdxInt)
 import Janus.Tensor.DSL
   ( IxExpr (IxOrd, IxPair, IxUnit),
@@ -389,7 +389,16 @@ jvpNodeHetero ::
   RawNode i a ->
   (RawNode i a, RawNode i a)
 jvpNodeHetero tangAny root0 =
-  let root = normalizeCustomADNode cseRawNode (cseRawNode root0)
+  let isAtomicJVP call = case cnacJVP call of Just _ -> True; Nothing -> False
+      stopAtJVP attrs = case lookupPrimAttr customNodeADKey attrs of
+        Just (CustomNodeADAttr call _) -> isAtomicJVP call
+        Nothing -> False
+      stopAtAnyCustom attrs = case lookupPrimAttr customNodeADKey attrs of
+        Just _ -> True
+        Nothing -> False
+      cseForJVP :: (TensorScalar b) => RawNode k b -> RawNode k b
+      cseForJVP = cseRawNodeStopAt stopAtJVP
+      root = normalizeCustomADNodeWith isAtomicJVP cseForJVP (cseForJVP root0)
       initEnv = FwdEnv {feInputTangents = tangAny, feScalarTangents = IM.empty, feSTOffset = 0}
       initSt =
         FwdState
@@ -399,7 +408,7 @@ jvpNodeHetero tangAny root0 =
             fsCustomJVP = Map.empty
           }
       (pOut, dOut) = evalState (jvpNodeM initEnv root) initSt
-   in (pOut, cseRawNode dOut)
+   in (pOut, cseRawNodeStopAt stopAtAnyCustom dOut)
 
 -- | Differentiate a 'RawNode' DAG in dual-number semantics, memoizing by Merkle
 -- 'Digest' so shared subgraphs (including multi-output 'NKernelPrim' calls and
@@ -1219,19 +1228,49 @@ replaceNodesByDigest repls rootNode
           | Just Refl <- eqT @b @b', Just Refl <- eqSIx (rawNodeShape node) sh' -> Just replN
         _ -> Nothing
 
+data SubstExprBox where
+  SubstExprBox :: (TensorScalar b) => !(RawExpr b) -> SubstExprBox
+
+withSubstExprScalar :: RawExpr b -> ((TensorScalar b) => r) -> r
+withSubstExprScalar expr k = case expr of
+  ELit {} -> k
+  EScalarVar {} -> k
+  EOrd {} -> k
+  EShapeSize {} -> k
+  EUnOp {} -> k
+  EBinOp {} -> k
+  ECmp {} -> k
+  ESelect {} -> k
+  EIf {} -> k
+  ELet {} -> k
+  ECast {} -> k
+  ERealPart {} -> k
+  EImagPart {} -> k
+  EMkComplex {} -> k
+  EIndex {} -> k
+  EReduce {} -> k
+  EScalarPrim {} -> k
+  EAnnotate {} -> k
+  EReadSTRef {} -> k
+  EReadMTab {} -> k
+  ERunSTScalar {} -> k
+  EGuardedAffine {} -> k
+
+type SubstRewriteState = (Map.Map Digest SubstNodeBox, Map.Map Digest SubstExprBox)
+
 rewriteNodesHetero ::
   forall a j.
   (TensorScalar a) =>
   (forall k b. (TensorScalar b) => RawNode k b -> Maybe (RawNode k b)) ->
   RawNode j a ->
   RawNode j a
-rewriteNodesHetero matchRepl rootNode = evalState (goN rootNode) Map.empty
+rewriteNodesHetero matchRepl rootNode = evalState (goN rootNode) (Map.empty, Map.empty)
   where
-    goN :: forall k b. (TensorScalar b) => RawNode k b -> State (Map.Map Digest SubstNodeBox) (RawNode k b)
+    goN :: forall k b. (TensorScalar b) => RawNode k b -> State SubstRewriteState (RawNode k b)
     goN node = do
       let dig = rawNodeDigest node
           sh0 = rawNodeShape node
-      mCached <- gets (Map.lookup dig)
+      mCached <- gets (Map.lookup dig . fst)
       case mCached of
         Just (SubstNodeBox sh' (n' :: RawNode k' b'))
           | Just Refl <- eqT @b @b', Just Refl <- eqSIx sh0 sh' -> pure n'
@@ -1239,10 +1278,10 @@ rewriteNodesHetero matchRepl rootNode = evalState (goN rootNode) Map.empty
           res <- case matchRepl node of
             Just replN -> pure replN
             Nothing -> computeN node
-          modify' (Map.insert dig (SubstNodeBox sh0 res))
+          modify' (\(nm, em) -> (Map.insert dig (SubstNodeBox sh0 res) nm, em))
           pure res
 
-    computeN :: forall k b. (TensorScalar b) => RawNode k b -> State (Map.Map Digest SubstNodeBox) (RawNode k b)
+    computeN :: forall k b. (TensorScalar b) => RawNode k b -> State SubstRewriteState (RawNode k b)
     computeN = \case
       n@(NInput {}) -> pure n
       NFor _ s v body -> mkFor s v <$> goE body
@@ -1273,43 +1312,59 @@ rewriteNodesHetero matchRepl rootNode = evalState (goN rootNode) Map.empty
           Nothing -> pure (mkAnnotateNode attrs1 inner')
           Just (CustomNodeADAttr call outIdx) -> do
             ins' <- mapM (\(SomeRawNodeAny _ n) -> (\n' -> SomeRawNodeAny (rawNodeShape n') n') <$> goN n) (cnacInputs call)
-            outs' <- mapM (\(SomeRawNodeAny _ n) -> (\n' -> SomeRawNodeAny (rawNodeShape n') n') <$> goN n) (cnacOutputs call)
+            outs' <-
+              mapM
+                ( \(k, SomeRawNodeAny _ n) ->
+                    if k == outIdx
+                      then pure (SomeRawNodeAny (rawNodeShape inner') inner')
+                      else (\n' -> SomeRawNodeAny (rawNodeShape n') n') <$> goN n
+                )
+                (zip [0 :: Int ..] (cnacOutputs call))
             let newId = computeCustomADCallId (cnacName call) ins' (length outs')
                 call' = call {cnacId = newId, cnacInputs = ins', cnacOutputs = outs'}
                 attrs' = mkCustomNodeADAttrs call' outIdx attrs1
             pure (mkAnnotateNode attrs' inner')
 
-    goHNodes :: HNodeArgs specs -> State (Map.Map Digest SubstNodeBox) (HNodeArgs specs)
+    goHNodes :: HNodeArgs specs -> State SubstRewriteState (HNodeArgs specs)
     goHNodes HNNil = pure HNNil
     goHNodes (HNCons n rest) = HNCons <$> goN n <*> goHNodes rest
 
-    goE :: forall b. RawExpr b -> State (Map.Map Digest SubstNodeBox) (RawExpr b)
-    goE = \case
-      EOrd _ ix -> mkOrd <$> goIx ix
-      EUnOp _ op x -> mkUnOp op <$> goE x
-      ERealPart _ x -> mkRealPart <$> goE x
-      EImagPart _ x -> mkImagPart <$> goE x
-      EMkComplex _ re im -> mkMkComplex <$> goE re <*> goE im
-      EBinOp _ op x y -> mkBinOp op <$> goE x <*> goE y
-      ECmp _ op x y -> mkCmp op <$> goE x <*> goE y
-      ESelect _ c t f -> mkSelect <$> goE c <*> goE t <*> goE f
-      EIf _ c t f -> mkIf <$> goE c <*> goE t <*> goE f
-      ELet _ v rhs body -> mkLet v <$> goE rhs <*> goE body
-      ECast _ x -> mkCast <$> goE x
-      EIndex _ n ix -> mkIndex <$> goN n <*> goIx ix
-      EReduce _ mon s v body -> mkReduce mon s v <$> goE body
-      EScalarPrim _ spec args -> mkScalarPrim spec <$> goHExprs args
-      EAnnotate _ attrs x -> mkAnnotateExpr attrs <$> goE x
-      EReadMTab _ tid s ix -> mkReadMTab tid s <$> goIx ix
-      ERunSTScalar _ (STProgram stms r) -> mkRunSTScalar <$> (STProgram <$> mapM goST stms <*> goE r)
-      EGuardedAffine _ aff ix dv body -> (\ix' b' -> mkGuardedAffine aff ix' dv b') <$> goIx ix <*> goE body
-      other -> pure other
+    goE :: forall b. RawExpr b -> State SubstRewriteState (RawExpr b)
+    goE expr = withSubstExprScalar expr $ do
+      let dig = rawExprDigest expr
+      mCached <- gets (Map.lookup dig . snd)
+      case mCached of
+        Just (SubstExprBox (e' :: RawExpr b'))
+          | Just Refl <- eqT @b @b' -> pure e'
+        _ -> do
+          res <- case expr of
+            EOrd _ ix -> mkOrd <$> goIx ix
+            EUnOp _ op x -> mkUnOp op <$> goE x
+            ERealPart _ x -> mkRealPart <$> goE x
+            EImagPart _ x -> mkImagPart <$> goE x
+            EMkComplex _ re im -> mkMkComplex <$> goE re <*> goE im
+            EBinOp _ op x y -> mkBinOp op <$> goE x <*> goE y
+            ECmp _ op x y -> mkCmp op <$> goE x <*> goE y
+            ESelect _ c t f -> mkSelect <$> goE c <*> goE t <*> goE f
+            EIf _ c t f -> mkIf <$> goE c <*> goE t <*> goE f
+            ELet _ v rhs body -> mkLet v <$> goE rhs <*> goE body
+            ECast _ x -> mkCast <$> goE x
+            EIndex _ n ix -> mkIndex <$> goN n <*> goIx ix
+            EReduce _ mon s v body -> mkReduce mon s v <$> goE body
+            EScalarPrim _ spec args -> mkScalarPrim spec <$> goHExprs args
+            EAnnotate _ attrs x -> mkAnnotateExpr attrs <$> goE x
+            EReadMTab _ tid s ix -> mkReadMTab tid s <$> goIx ix
+            ERunSTScalar _ (STProgram stms r) -> mkRunSTScalar <$> (STProgram <$> mapM goST stms <*> goE r)
+            EGuardedAffine _ aff ix dv body -> (\ix' b' -> mkGuardedAffine aff ix' dv b') <$> goIx ix <*> goE body
+            other -> pure other
+          modify' (\(nm, em) -> (nm, Map.insert dig (SubstExprBox res) em))
+          pure res
 
-    goHExprs :: HExprArgs ts -> State (Map.Map Digest SubstNodeBox) (HExprArgs ts)
+    goHExprs :: HExprArgs ts -> State SubstRewriteState (HExprArgs ts)
     goHExprs HANil = pure HANil
     goHExprs (HACons e rest) = HACons <$> goE e <*> goHExprs rest
 
-    goIx :: IxExpr k -> State (Map.Map Digest SubstNodeBox) (IxExpr k)
+    goIx :: IxExpr k -> State SubstRewriteState (IxExpr k)
     goIx = \case
       RIxPair x y -> RIxPair <$> goIx x <*> goIx y
       RIxFst p -> RIxFst <$> goIx p
@@ -1323,13 +1378,13 @@ rewriteNodesHetero matchRepl rootNode = evalState (goN rootNode) Map.empty
       RIxFromOrd s e -> RIxFromOrd s <$> goE e
       other -> pure other
 
-    goAcc :: AccumStmt k b -> State (Map.Map Digest SubstNodeBox) (AccumStmt k b)
+    goAcc :: AccumStmt k b -> State SubstRewriteState (AccumStmt k b)
     goAcc = \case
       AccumWrite ix e -> AccumWrite <$> goIx ix <*> goE e
       AccumParFor s v body -> AccumParFor s v <$> mapM goAcc body
       AccumWhen c body -> AccumWhen <$> goE c <*> mapM goAcc body
 
-    goSlice :: STMTabSlice b -> State (Map.Map Digest SubstNodeBox) (STMTabSlice b)
+    goSlice :: STMTabSlice b -> State SubstRewriteState (STMTabSlice b)
     goSlice s =
       STMTabSlice (smsTabId s)
         <$> goE (smsRowOff s)
@@ -1339,7 +1394,7 @@ rewriteNodesHetero matchRepl rootNode = evalState (goN rootNode) Map.empty
         <*> goE (smsRowStride s)
         <*> pure (smsOp s)
 
-    goST :: STStmt -> State (Map.Map Digest SubstNodeBox) STStmt
+    goST :: STStmt -> State SubstRewriteState STStmt
     goST = \case
       STNewRef r e -> STNewRef r <$> goE e
       STWriteRef r e -> STWriteRef r <$> goE e

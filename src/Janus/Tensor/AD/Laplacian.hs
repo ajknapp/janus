@@ -97,7 +97,7 @@ import Janus.Tensor.AD.Types
     maxVarInIx,
     maxVarInNode,
     mulRawExpr,
-    normalizeCustomADNode,
+    normalizeCustomADNodeWith,
     rawExprToExpr,
     rawNodeToTab,
     scalarADRuleKey,
@@ -116,7 +116,7 @@ import Janus.Tensor.AD.Types
 import Janus.Tensor.Algebra
   ( TensorScalar,
   )
-import Janus.Tensor.Compile.CSE (cseRawNode, maxVarInRawNode)
+import Janus.Tensor.Compile.CSE (cseRawNodeStopAt, maxVarInRawNode)
 import Janus.Tensor.Custom (KernelPrimSpec (..), ScalarPrimSpec (..), outIdxInt)
 import Janus.Tensor.DSL
   ( IxExpr (IxPair, IxUnit),
@@ -395,7 +395,16 @@ dofNode ::
   RawNode i a ->
   DOFTripleNode r i a
 dofNode diagD seeds root =
-  let rootCSE = normalizeCustomADNode cseRawNode (cseRawNode root)
+  let isAtomicDOF call = case cnacDOF call of Just _ -> True; Nothing -> False
+      stopAtDOF attrs = case lookupPrimAttr customNodeADKey attrs of
+        Just (CustomNodeADAttr call _) -> isAtomicDOF call
+        Nothing -> False
+      stopAtAnyCustom attrs = case lookupPrimAttr customNodeADKey attrs of
+        Just _ -> True
+        Nothing -> False
+      cseForDOF :: (TensorScalar b) => RawNode k b -> RawNode k b
+      cseForDOF = cseRawNodeStopAt stopAtDOF
+      rootCSE = normalizeCustomADNodeWith isAtomicDOF cseForDOF (cseForDOF root)
       initEnv =
         DOFEnv
           { deDiagD = diagD,
@@ -418,7 +427,7 @@ dofNode diagD seeds root =
             dsMultiCache = Map.empty
           }
       DOFTripleNode pOut gOut sOut = evalState (dofNodeM initEnv rootCSE) initSt
-   in DOFTripleNode pOut (cseRawNode gOut) (cseRawNode sOut)
+   in DOFTripleNode pOut (cseRawNodeStopAt stopAtAnyCustom gOut) (cseRawNodeStopAt stopAtAnyCustom sOut)
 
 dofNodeM ::
   forall r i a.

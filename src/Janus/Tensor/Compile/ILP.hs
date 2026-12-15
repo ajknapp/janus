@@ -86,7 +86,7 @@ import Janus.Tensor.Compile.Layout
     layoutIsRowMajor,
     rowMajorLayout,
   )
-import Janus.Tensor.Compile.Fuse (canonicalizeForILP)
+import Janus.Tensor.Compile.Fuse (alphaCanonicalizeMulti, canonicalizeMultiForILP)
 import Janus.Tensor.Compile.ILP.Cost
   ( ILPCostModel (..),
     cpuILPCostModel,
@@ -413,17 +413,17 @@ optimizeMultiNodeILPUncached ::
   [SomeRawNode] ->
   Either String ClusterPlan
 optimizeMultiNodeILPUncached cfg planCfg dEnv roots0 = do
-  let rootsRec =
-        [ let nCan = canonicalizeForILP n
-              nRec =
+  let rootsCan = canonicalizeMultiForILP roots0
+      rootsRec =
+        [ let nRec =
                 lowerUnaryContracts $
                   if ilpRecognizeContractions cfg
                     then recognizeContractions nCan
                     else nCan
            in CSEAnyNode nRec
-          | SomeRawNode n <- roots0
+          | SomeRawNode nCan <- rootsCan
         ]
-      roots1 = [SomeRawNode n | CSEAnyNode n <- cseMultiRawNodes rootsRec]
+      roots1 = alphaCanonicalizeMulti [SomeRawNode n | CSEAnyNode n <- cseMultiRawNodes rootsRec]
       isGreedy = ilpOptTier cfg == ILPTierGreedy
       solverCfg =
         defaultSolverConfig

@@ -160,7 +160,7 @@ import Janus.Tensor.AD.Types
     maxVarInNode,
     mkRematBarrierAttrs,
     mulRawExpr,
-    normalizeCustomADNode,
+    normalizeCustomADNodeWith,
     rawExprToExpr,
     rawNodeToTab,
     rebuildCustomAnnotatedOuts,
@@ -179,7 +179,7 @@ import Janus.Tensor.AD.Types
 import Janus.Tensor.Algebra
   ( TensorScalar,
   )
-import Janus.Tensor.Compile.CSE (cseRawNode)
+import Janus.Tensor.Compile.CSE (cseRawNodeStopAt)
 import Janus.Tensor.Compile.ILP (SomeRawNode (..))
 import Janus.Tensor.Custom (HShapes (..), KernelPrimSpec (..), ScalarPrimSpec (..), outIdxInt)
 import Janus.Tensor.DSL
@@ -588,7 +588,13 @@ collectBoundaryDeps root =
 -- normalization (useful for verifying O(1) atomic custom AD boundaries).
 topoNodeCount :: (TensorScalar a) => RawNode i a -> Int
 topoNodeCount root0 =
-  length (collectTopoNodes (normalizeCustomADNode cseRawNode (cseRawNode root0)))
+  let isAtomicVJP call = case cnacVJP call of Just _ -> True; Nothing -> False
+      stopAtVJP attrs = case lookupPrimAttr customNodeADKey attrs of
+        Just (CustomNodeADAttr call _) -> isAtomicVJP call
+        Nothing -> False
+      cseForVJP :: (TensorScalar b) => RawNode k b -> RawNode k b
+      cseForVJP = cseRawNodeStopAt stopAtVJP
+   in length (collectTopoNodes (normalizeCustomADNodeWith isAtomicVJP cseForVJP (cseForVJP root0)))
 
 -- | Core pure-'ST' reverse-mode AD over a 'RawNode' DAG using Wang et al.'s
 -- 'shiftRev' / 'resetRev' delimited continuation callbacks. Supports mixed
@@ -604,10 +610,19 @@ vjpNodeHeteroWith ::
   (RawNode i a, Map.Map Text.Text SomeRawNodeAny)
 vjpNodeHeteroWith cfg root0 cotRoot =
   let topo = collectTopoNodes root
-      grads = Map.map (\(SomeRawNodeAny sh g) -> SomeRawNodeAny sh (cseRawNode g)) (runST (runRevST topo))
+      stopAtAnyCustom attrs = case lookupPrimAttr customNodeADKey attrs of
+        Just _ -> True
+        Nothing -> False
+      grads = Map.map (\(SomeRawNodeAny sh g) -> SomeRawNodeAny sh (cseRawNodeStopAt stopAtAnyCustom g)) (runST (runRevST topo))
    in (root, grads)
   where
-    root = normalizeCustomADNode cseRawNode (cseRawNode root0)
+    isAtomicVJP call = case cnacVJP call of Just _ -> True; Nothing -> False
+    stopAtVJP attrs = case lookupPrimAttr customNodeADKey attrs of
+      Just (CustomNodeADAttr call _) -> isAtomicVJP call
+      Nothing -> False
+    cseForVJP :: (TensorScalar b) => RawNode k b -> RawNode k b
+    cseForVJP = cseRawNodeStopAt stopAtVJP
+    root = normalizeCustomADNodeWith isAtomicVJP cseForVJP (cseForVJP root0)
     runRevST :: forall s. [SomeTopoNodeAny] -> ST s (Map.Map Text.Text SomeRawNodeAny)
     runRevST topo = do
       -- Allocate one STRef adjoint accumulator per node in topological order
