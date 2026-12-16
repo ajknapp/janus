@@ -85,6 +85,7 @@ import Janus.Tensor
     ind,
     iterateStepsWithCtx,
     ixOrd,
+    letTab,
     lgammaT,
     lit,
     matmul,
@@ -215,7 +216,8 @@ sampleEpsKernel seed =
             z = halfEps ! IxPair hIx j
          in select isFirst z (negate z)
 
--- | Unpack lower-triangular Cholesky factor @L@ (4x4) from structured 'VIParams'.
+-- | Unpack lower-triangular Cholesky factor @L@ (4x4) from structured 'VIParams'
+-- using constant index lookups so reverse-mode AD avoids indirect-index atomics.
 unpackCholL :: VIParams ADVal -> MatrixTab NDim NDim (Expr Double)
 unpackCholL (VIParams _ (ADTab logDiag) (ADTab offDiag)) =
   forIx @(IxProd DimIx DimIx) $ \(IxPair (IxOrd r) (IxOrd c)) ->
@@ -224,40 +226,57 @@ unpackCholL (VIParams _ (ADTab logDiag) (ADTab offDiag)) =
       (exp (logDiag ! IxOrd r))
       ( select
           (r .> c)
-          ( let offIdx =
-                  select
-                    ((r .== 1) .== (c .== 0))
-                    (select (r .== 1) 0 (select (r .== 2) (select (c .== 0) 1 2) (select (c .== 0) 3 (select (c .== 1) 4 5))))
-                    (select (r .== 2) (select (c .== 0) 1 2) (select (c .== 0) 3 (select (c .== 1) 4 5)))
-             in offDiag ! IxOrd offIdx
+          ( select
+              (r .== 1)
+              (offDiag ! IxConst 0)
+              ( select
+                  (r .== 2)
+                  (select (c .== 0) (offDiag ! IxConst 1) (offDiag ! IxConst 2))
+                  (select (c .== 0) (offDiag ! IxConst 3) (select (c .== 1) (offDiag ! IxConst 4) (offDiag ! IxConst 5)))
+              )
           )
           0.0
       )
 
+-- | Precomputed per-dimension constant @(a0 * log b0 - lgamma a0 + y_j * log n_j - lgamma(y_j + 1))@
+-- hoisted out of sample loops so 'lgammaT' and 'log' run 4x instead of 256x / 7,168x.
+poissonConstPerDim :: Tab VICtx (Expr Double) -> VectorTab NDim (Expr Double)
+poissonConstPerDim ctx =
+  let a0 = ctx ! IxConst 264
+      b0 = ctx ! IxConst 265
+      priorC = a0 * log b0 - lgammaT a0
+   in letTab $
+        forIx @DimIx $ \(IxOrd jOrd) ->
+          let yj = ctx ! IxOrd (256 + jOrd)
+              nj = ctx ! IxOrd (260 + jOrd)
+           in priorC + yj * log nj - lgammaT (yj + 1.0)
+
 -- | Negative Evidence Lower Bound @-ELBO(phi) = -E_q[log p(y, z)] - H[q(z)]@,
--- vectorized via BLIS 'matmul' and a 256-element parallel 'forIx' over
--- @(NSamples, NDim) = 64 x 4 = 256 == ccParallelThreshold@.
+-- vectorized via BLIS 'matmul' and contract-broadcasted @mu@ (zero AD atomics).
 negELBO :: Tab VICtx (Expr Double) -> VIParams ADVal -> Expr Double
 negELBO ctx phi@(VIParams (ADTab mu) (ADTab logDiag) _) =
   let lMat = unpackCholL phi
       a0 = ctx ! IxConst 264
       b0 = ctx ! IxConst 265
       epsMat = reshapeTab @(IxProd SampIx DimIx) (sliceTab @(IxFin 256) 0 ctx)
+      constDim = poissonConstPerDim ctx
       -- Exact entropy of Gaussian N(mu, L L^T): 0.5 * D * (1 + log(2 pi)) + sum_j log L_jj
       entropy =
         lit (0.5 * 4.0 * (1.0 + log (2.0 * pi)))
           + sumIx @DimIx (logDiag !)
-      -- Batched reparameterization Z = mu + eps * L^T via BLIS GEMM [64, 4] x [4, 4]
+      -- Batched reparameterization Z = 1 * mu^T + eps * L^T via BLIS GEMM / contract
+      onesS = forIx @SampIx (\_ -> (1.0 :: Expr Double))
+      muMat = contract $ \s j -> ind onesS s .* ind mu j
       lEps = matmul epsMat (transposeTab lMat)
+      zMat = letTab $ forIx @(IxProd SampIx DimIx) (\sj -> (muMat ! sj) + (lEps ! sj))
+      lamMat = letTab $ forIx @(IxProd SampIx DimIx) (\sj -> exp (zMat ! sj))
       logJointMat =
         forIx @(IxProd SampIx DimIx) $ \sj@(IxPair _ j@(IxOrd jOrd)) ->
-          let zj = (mu ! j) + (lEps ! sj)
-              lamJ = exp zj
+          let zj = zMat ! sj
+              lamJ = lamMat ! sj
               yj = ctx ! IxOrd (256 + jOrd)
               nj = ctx ! IxOrd (260 + jOrd)
-              logPrior = a0 * log b0 - lgammaT a0 + a0 * zj - b0 * lamJ
-              logLik = yj * (log nj + zj) - nj * lamJ - lgammaT (yj + 1.0)
-           in logPrior + logLik
+           in (constDim ! j) + (a0 + yj) * zj - (b0 + nj) * lamJ
       avgLogJoint = sumIx @(IxProd SampIx DimIx) (logJointMat !) / 64.0
    in negate (avgLogJoint + entropy)
 
@@ -301,15 +320,14 @@ negELBOFDBatch eps ctx phi0 =
       lEpsBatch =
         contract $ \p s j ->
           sumOver $ \k -> ind epsMat s k .* ind lBatch p j k
+      constDim = poissonConstPerDim ctx
       ljBatch =
-        forIx @(IxProd (IxFin 28) (IxProd SampIx DimIx)) $ \(IxPair p sj@(IxPair _ (IxOrd jOrd))) ->
+        forIx @(IxProd (IxFin 28) (IxProd SampIx DimIx)) $ \(IxPair p sj@(IxPair _ j@(IxOrd jOrd))) ->
           let zj = (phiBatch ! IxPair p (IxOrd jOrd)) + (lEpsBatch ! IxPair p sj)
               lamJ = exp zj
               yj = ctx ! IxOrd (256 + jOrd)
               nj = ctx ! IxOrd (260 + jOrd)
-              logPrior = a0 * log b0 - lgammaT a0 + a0 * zj - b0 * lamJ
-              logLik = yj * (log nj + zj) - nj * lamJ - lgammaT (yj + 1.0)
-           in logPrior + logLik
+           in (constDim ! j) + (a0 + yj) * zj - (b0 + nj) * lamJ
       logDiagBatch :: Tab (IxProd (IxFin 28) DimIx) (Expr Double)
       logDiagBatch = forIx (\(IxPair p (IxOrd jOrd)) -> phiBatch ! IxPair p (IxOrd (4 + jOrd)))
       entSumBatch = contract $ \p -> sumOver $ \j -> ind logDiagBatch p j

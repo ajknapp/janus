@@ -239,6 +239,7 @@ countNodeRefEdges root = fst $ execState (visitNode root) (Map.empty, Map.empty)
       STWriteRef _ e -> visitExpr e
       STNewMTab _ _ n -> visitNode n
       STWriteMTab _ _ ix e -> visitIx ix >> visitExpr e
+      STAtomicAddMTab _ _ ix e -> visitIx ix >> visitExpr e
       STFor _ _ body -> mapM_ visitST body
       STWhile c body -> visitExpr c >> mapM_ visitST body
       STWhen c body -> visitExpr c >> mapM_ visitST body
@@ -384,6 +385,7 @@ recognizeContractions root =
       STWriteRef r e -> STWriteRef r <$> recExpr rc e
       STNewMTab t s n -> STNewMTab t s <$> recNode rc n
       STWriteMTab t s ix e -> STWriteMTab t s <$> recIx rc ix <*> recExpr rc e
+      STAtomicAddMTab t s ix e -> STAtomicAddMTab t s <$> recIx rc ix <*> recExpr rc e
       STFor s v body -> STFor s v <$> mapM (recST rc) body
       STWhile c body -> STWhile <$> recExpr rc c <*> mapM (recST rc) body
       STWhen c body -> STWhen <$> recExpr rc c <*> mapM (recST rc) body
@@ -1197,6 +1199,7 @@ maxIxVarInNode root =
       STWriteRef _ e -> goE e
       STNewMTab _ _ n -> goN n
       STWriteMTab _ _ ix e -> goIx ix >> goE e
+      STAtomicAddMTab _ _ ix e -> goIx ix >> goE e
       STFor _ v b -> bump v >> mapM_ goST b
       STWhile c b -> goE c >> mapM_ goST b
       STWhen c b -> goE c >> mapM_ goST b
@@ -1508,6 +1511,7 @@ lowerUnaryContracts root = evalState (goNode root) (Map.empty, Map.empty)
       STWriteRef r e -> STWriteRef r <$> goExpr e
       STNewMTab t s n -> STNewMTab t s <$> goNode n
       STWriteMTab t s ix e -> STWriteMTab t s <$> goIx ix <*> goExpr e
+      STAtomicAddMTab t s ix e -> STAtomicAddMTab t s <$> goIx ix <*> goExpr e
       STFor s v body -> STFor s v <$> mapM goST body
       STWhile c body -> STWhile <$> goExpr c <*> mapM goST body
       STWhen c body -> STWhen <$> goExpr c <*> mapM goST body

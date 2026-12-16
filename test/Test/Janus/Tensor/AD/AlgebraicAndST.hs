@@ -393,6 +393,7 @@ hasContractNode = \case
       STWriteRef _ e -> hasContractExpr e
       STNewMTab _ _ n -> hasContractNode n
       STWriteMTab _ _ _ e -> hasContractExpr e
+      STAtomicAddMTab _ _ _ e -> hasContractExpr e
       STFor _ _ ss -> any hasContractST ss
       STParFor _ _ ss -> any hasContractST ss
       STReduce _ _ _ e _ -> hasContractExpr e

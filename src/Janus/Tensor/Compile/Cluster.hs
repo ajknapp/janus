@@ -609,6 +609,7 @@ clusterRawDeps aliases cl =
           Just (SomeSTInit _ _ e) -> exprDeps e
           Nothing -> nodeDep n
       STWriteMTab _ _ ix e -> ixDeps ix <> exprDeps e
+      STAtomicAddMTab _ _ ix e -> ixDeps ix <> exprDeps e
       STFor _ _ body -> foldMap (stStmtDeps inits) body
       STWhile c body -> exprDeps c <> foldMap (stStmtDeps inits) body
       STWhen c body -> exprDeps c <> foldMap (stStmtDeps inits) body
@@ -745,6 +746,7 @@ clusterInputNames aliases = \case
           Just (SomeSTInit _ _ e) -> exprIns e
           Nothing -> nodeIns n
       STWriteMTab _ _ ix e -> ixIns ix <> exprIns e
+      STAtomicAddMTab _ _ ix e -> ixIns ix <> exprIns e
       STFor _ _ body -> foldMap (stStmtIns inits) body
       STWhile c body -> exprIns c <> foldMap (stStmtIns inits) body
       STWhen c body -> exprIns c <> foldMap (stStmtIns inits) body
@@ -1450,6 +1452,7 @@ exprFreeScalarVars = goE
       STNewRef _ e -> goE e
       STWriteRef _ e -> goE e
       STWriteMTab _ _ ix e -> IS.union (goIx ix) (goE e)
+      STAtomicAddMTab _ _ ix e -> IS.union (goIx ix) (goE e)
       STFor _ _ ss -> foldMap goST ss
       STParFor _ _ ss -> foldMap goST ss
       STWhile c ss -> IS.union (goE c) (foldMap goST ss)

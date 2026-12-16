@@ -1,5 +1,6 @@
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE GADTs #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
@@ -53,6 +54,7 @@ import Janus.Examples.Common.Plot
   )
 import Janus.Tensor
   ( Expr,
+    HNodesDSL (HTCons, HTNil),
     IxDyn,
     IxExpr (IxConst, IxOrd, IxPair, IxUnit),
     IxFin,
@@ -68,23 +70,33 @@ import Janus.Tensor
     contractWith,
     emptyDimEnv,
     forIx,
+    forST_,
+    freezeMTab,
     ind,
     iterateStepsWithCtx,
     ixOrd,
     letTab,
     lit,
+    liveMTab,
+    logSumExpIx,
+    newMTab,
+    parForST_,
     quotT,
+    readMTab,
     remT,
+    runTensorST,
     select,
     sumIx,
     sumOver,
     tabFromList,
+    writeMTab,
     (!),
     (.*),
+    (.>),
     (:&:) (..),
     (.==),
   )
-import Janus.Tensor.AD (valueAndGrad)
+import Janus.Tensor.AD (ADPrimSpec (..), callADPrim, valueAndGrad)
 import System.FilePath ((</>))
 import System.Random.SplitMix (mkSMGen, nextDouble)
 import Text.Printf (printf)
@@ -219,17 +231,100 @@ planFromDuals eps cMat st =
    in forIx @CostMat $ \(IxPair i j) ->
         exp (((st ! IxPair (IxConst 0) i) + (st ! IxPair (IxConst 1) j) - (cMat ! IxPair i j)) * invEps)
 
--- | Differentiable 8-iteration entropic OT cost @OT_eps(X, Y)@.
+-- | Differentiable 8-iteration entropic OT cost @OT_eps(X, Y)@ via a compiled
+-- 'runTensorST' + 'forST_' + 'parForST_' loop with an exact parallel VJP
+-- ('callADPrim'): both forward and backward Sinkhorn sweeps run in parallel
+-- across 24–576 threads on CPU and CUDA with zero Haskell-level unrolling.
 entropicOT8 :: Expr Double -> MatrixTab NPoints 2 (Expr Double) -> MatrixTab NPoints 2 (Expr Double) -> Expr Double
 entropicOT8 eps xs ys =
-  let cMat = pairwiseCost xs ys
-      z0 = forIx @PtIx (\_ -> (0.0 :: Expr Double))
-      go (0 :: Int) f g = (f, g)
-      go k f g =
-        let (f', g') = sinkhornUpdatePure eps cMat f g
-         in go (k - 1) f' g'
-      (fStar, gStar) = go 8 z0 z0
-   in (sumIx @PtIx (fStar !) + sumIx @PtIx (gStar !)) / 24.0
+  let logW = lit (negate (log 24.0))
+      invEps = 1.0 / eps
+      cMat0 = letTab (pairwiseCost xs ys)
+      primalFromCost :: MatrixTab NPoints NPoints (Expr Double) -> Tab IxUnit (Expr Double)
+      primalFromCost cMat =
+        let negCScaled = letTab (fmap (\c -> negate c * invEps) cMat)
+         in runTensorST $ do
+              fM <- newMTab (forIx @PtIx (\_ -> (0.0 :: Expr Double)))
+              gM <- newMTab (forIx @PtIx (\_ -> (0.0 :: Expr Double)))
+              forST_ @(IxFin 8) $ \_ -> do
+                parForST_ @PtIx $ \i -> do
+                  let lse = logSumExpIx @PtIx (\j -> (negCScaled ! IxPair i j) + (liveMTab gM ! j) * invEps)
+                  writeMTab fM i (eps * (logW - lse))
+                parForST_ @PtIx $ \j -> do
+                  let lse = logSumExpIx @PtIx (\i -> (negCScaled ! IxPair i j) + (liveMTab fM ! i) * invEps)
+                  writeMTab gM j (eps * (logW - lse))
+              outM <- newMTab (forIx @IxUnit (\_ -> (0.0 :: Expr Double)))
+              writeMTab
+                outM
+                IxUnit
+                ((sumIx @PtIx (\i -> liveMTab fM ! i) + sumIx @PtIx (\j -> liveMTab gM ! j)) / 24.0)
+              freezeMTab outM
+      vjpFromCost ::
+        MatrixTab NPoints NPoints (Expr Double) ->
+        Tab IxUnit (Expr Double) ->
+        MatrixTab NPoints NPoints (Expr Double)
+      vjpFromCost cMat barYTab =
+        let negCScaled = letTab (fmap (\c -> negate c * invEps) cMat)
+            barInit = (barYTab ! IxUnit) / 24.0
+         in runTensorST $ do
+              fHist <- newMTab (forIx @(IxProd (IxFin 8) PtIx) (\_ -> (0.0 :: Expr Double)))
+              gHist <- newMTab (forIx @(IxProd (IxFin 8) PtIx) (\_ -> (0.0 :: Expr Double)))
+              forST_ @(IxFin 8) $ \kIx@(IxOrd kOrd) -> do
+                parForST_ @PtIx $ \i -> do
+                  let lse =
+                        logSumExpIx @PtIx $ \j ->
+                          let gPrev = select (kOrd .> 0) (liveMTab gHist ! IxPair (IxOrd (kOrd - 1)) j) 0.0
+                           in (negCScaled ! IxPair i j) + gPrev * invEps
+                  writeMTab fHist (IxPair kIx i) (eps * (logW - lse))
+                parForST_ @PtIx $ \j -> do
+                  let lse =
+                        logSumExpIx @PtIx $ \i ->
+                          (negCScaled ! IxPair i j) + (liveMTab fHist ! IxPair kIx i) * invEps
+                  writeMTab gHist (IxPair kIx j) (eps * (logW - lse))
+              barF <- newMTab (forIx @PtIx (\_ -> barInit))
+              barG <- newMTab (forIx @PtIx (\_ -> barInit))
+              barC <- newMTab (forIx @CostMat (\_ -> (0.0 :: Expr Double)))
+              forST_ @(IxFin 8) $ \(IxOrd rev) -> do
+                let kOrd = 7 - rev
+                    kIx = IxOrd @(IxFin 8) kOrd
+                -- Backprop through g_k update
+                parForST_ @CostMat $ \ij@(IxPair i j) -> do
+                  let pG = exp (((liveMTab fHist ! IxPair kIx i) + (liveMTab gHist ! IxPair kIx j)) * invEps + (negCScaled ! ij) - logW)
+                  cPrev <- readMTab barC ij
+                  writeMTab barC ij (cPrev + (liveMTab barG ! j) * pG)
+                parForST_ @PtIx $ \i -> do
+                  let fi = liveMTab fHist ! IxPair kIx i
+                      dFi =
+                        sumIx @PtIx $ \j ->
+                          let pG = exp ((fi + (liveMTab gHist ! IxPair kIx j)) * invEps + (negCScaled ! IxPair i j) - logW)
+                           in (liveMTab barG ! j) * pG
+                  bfPrev <- readMTab barF i
+                  writeMTab barF i (bfPrev - dFi)
+                -- Backprop through f_k update
+                parForST_ @CostMat $ \ij@(IxPair i j) -> do
+                  let gPrev = select (kOrd .> 0) (liveMTab gHist ! IxPair (IxOrd (kOrd - 1)) j) 0.0
+                      pF = exp (((liveMTab fHist ! IxPair kIx i) + gPrev) * invEps + (negCScaled ! ij) - logW)
+                  cPrev <- readMTab barC ij
+                  writeMTab barC ij (cPrev + (liveMTab barF ! i) * pF)
+                parForST_ @PtIx $ \j -> do
+                  let gPrev = select (kOrd .> 0) (liveMTab gHist ! IxPair (IxOrd (kOrd - 1)) j) 0.0
+                      dGj =
+                        sumIx @PtIx $ \i ->
+                          let pF = exp (((liveMTab fHist ! IxPair kIx i) + gPrev) * invEps + (negCScaled ! IxPair i j) - logW)
+                           in (liveMTab barF ! i) * pF
+                  writeMTab barG j (negate dGj)
+                parForST_ @PtIx $ \i ->
+                  writeMTab barF i 0.0
+              freezeMTab barC
+      spec :: ADPrimSpec '[ '(CostMat, Double)] '[ '(IxUnit, Double)]
+      spec =
+        ADPrimSpec
+          { adpName = "sinkhorn_entropic_ot8",
+            adpJVP = Nothing,
+            adpVJP = Just (\(HTCons cMat HTNil) _ (HTCons barY HTNil) -> HTCons (vjpFromCost cMat barY) HTNil),
+            adpDOF = Nothing
+          }
+   in callADPrim spec (\(HTCons cMat HTNil) -> primalFromCost cMat) (HTCons cMat0 HTNil) ! IxUnit
 
 -- | Debiased Sinkhorn divergence @S_eps(X, Y) = OT_eps(X, Y) - 0.5 OT_eps(X, X) - 0.5 OT_eps(Y, Y)@.
 sinkhornDivergence ::

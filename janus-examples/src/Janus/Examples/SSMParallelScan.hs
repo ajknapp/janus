@@ -2,10 +2,12 @@
 {-# LANGUAGE DeriveGeneric #-}
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE KindSignatures #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE StandaloneDeriving #-}
 {-# LANGUAGE TypeApplications #-}
 
 -- | Parallel Selective State-Space Model (Diagonal S4 / Mamba-Style Recurrence)
@@ -45,6 +47,7 @@ module Janus.Examples.SSMParallelScan
   )
 where
 
+import Data.Functor.Identity (Identity)
 import Data.Int (Int64)
 import qualified Data.Kind as K
 import qualified Data.Vector.Storable as VS
@@ -62,36 +65,33 @@ import Janus.Examples.Common.Plot
     writeLineSVGWith,
   )
 import Janus.Tensor
-  ( Axis,
-    Expr,
+  ( Expr,
     IxDyn,
-    IxExpr (IxConst, IxOrd, IxPair),
+    IxExpr (IxConst, IxOrd, IxPair, IxUnit),
     IxFin,
     IxProd,
     IxSum,
+    IxUnit,
+    JanusStruct,
     Tab,
     VectorTab,
+    assocScan,
     bindDim,
     concatTab,
-    contract,
     emptyDimEnv,
     forIx,
-    ind,
-    ind2,
     iterateStepsWithCtx,
     ixOrd,
-    letTab,
+    koggeStoneAffineScan,
     lit,
-    pairAxis,
     quadrance,
+    quotT,
+    remT,
     select,
-    sumOver,
     tabFromList,
     (!),
-    (.*),
     (:&:) (..),
     (.==),
-    (.>=),
   )
 import Janus.Tensor.AD
   ( ADVal (..),
@@ -188,64 +188,71 @@ data SSMResult = SSMResult
   }
   deriving (Eq, Show)
 
-type ChanIx = IxFin NChannels
+-- | 4-channel parallel associative affine monoid for non-AD batched scan.
+data Affine4 f = Affine4
+  { a4A0 :: !(f Double),
+    a4B0 :: !(f Double),
+    a4A1 :: !(f Double),
+    a4B1 :: !(f Double),
+    a4A2 :: !(f Double),
+    a4B2 :: !(f Double),
+    a4A3 :: !(f Double),
+    a4B3 :: !(f Double)
+  }
+  deriving stock (Generic)
 
-type ChanSeqIx = IxProd ChanIx SeqIx
+deriving stock instance Eq (Affine4 Identity)
 
-type PertIx = IxProd ParamIx (IxFin 2)
+instance JanusStruct Affine4
 
-type PertChanSeqIx = IxProd PertIx ChanSeqIx
+instance Semigroup (Affine4 Expr) where
+  l <> r =
+    Affine4
+      (a4A0 r * a4A0 l)
+      (a4A0 r * a4B0 l + a4B0 r)
+      (a4A1 r * a4A1 l)
+      (a4A1 r * a4B1 l + a4B1 r)
+      (a4A2 r * a4A2 l)
+      (a4A2 r * a4B2 l + a4B2 r)
+      (a4A3 r * a4A3 l)
+      (a4A3 r * a4B3 l + a4B3 r)
+
+instance Monoid (Affine4 Expr) where
+  mempty = Affine4 1.0 0.0 1.0 0.0 1.0 0.0 1.0 0.0
 
 sigmoidE :: Expr Double -> Expr Double
 sigmoidE x = 1.0 / (1.0 + exp (negate x))
 
--- | Batched 2D Kogge-Stone parallel affine scan across all 4 channels
--- simultaneously (@4 x 128 = 512 >= ccParallelThreshold@), activating CPU
--- Argobots multi-threading and 4x wider CUDA grids for both forward and
--- reverse-mode AD with 4x fewer kernel stages.
-batchedAffineScan ::
-  Tab ChanSeqIx (Expr Double) ->
-  Tab ChanSeqIx (Expr Double) ->
-  Tab ChanSeqIx (Expr Double)
-batchedAffineScan as0 bs0 =
-  let step (aCur, bCur) d =
-        let dE = lit (fromIntegral d :: Int64)
-            aNext =
-              letTab $
-                forIx @ChanSeqIx $ \ix@(IxPair c (IxOrd o)) ->
-                  let hasPrev = o .>= dE
-                      prevIx = IxPair c (IxOrd (select hasPrev (o - dE) 0))
-                   in select hasPrev ((aCur ! ix) * (aCur ! prevIx)) (aCur ! ix)
-            bNext =
-              letTab $
-                forIx @ChanSeqIx $ \ix@(IxPair c (IxOrd o)) ->
-                  let hasPrev = o .>= dE
-                      prevIx = IxPair c (IxOrd (select hasPrev (o - dE) 0))
-                   in select hasPrev ((aCur ! ix) * (bCur ! prevIx) + (bCur ! ix)) (bCur ! ix)
-         in (aNext, bNext)
-      offsets = takeWhile (< 128) (iterate (* 2) (1 :: Int))
-      (_, bFinal) = foldl step (letTab as0, letTab bs0) offsets
-   in bFinal
-
--- | 4-channel diagonal selective SSM forward pass via a single batched
--- @[4, 128]@ parallel affine scan parameterized by structured 'SSMParams'.
+-- | 4-channel diagonal selective SSM forward pass using compiled
+-- 'koggeStoneAffineScan' (native @O(log T)@ forward + backward AD scan, zero
+-- Haskell-level stage unrolling) parameterized by structured 'SSMParams'.
 ssmForward :: VectorTab SeqLen (Expr Double) -> SSMParams ADVal -> VectorTab SeqLen (Expr Double)
 ssmForward uSeq (SSMParams (ADTab aLogit) (ADTab alphaMod) (ADTab bProj) (ADTab cVec) (ADExpr dSkip)) =
-  let a2D =
-        forIx @ChanSeqIx $ \(IxPair c t) ->
-          0.96 * sigmoidE ((aLogit ! c) + (alphaMod ! c) * (uSeq ! t))
-      b2D =
-        forIx @ChanSeqIx $ \(IxPair c t) ->
-          (bProj ! c) * (uSeq ! t)
-      h2D = batchedAffineScan a2D b2D
-      cProj = contract $ \t -> sumOver $ \c -> ind cVec c .* ind h2D c t
+  let runCh c =
+        let aL = aLogit ! IxConst c
+            alp = alphaMod ! IxConst c
+            bP = bProj ! IxConst c
+            aSeq = forIx @SeqIx (\t -> 0.96 * sigmoidE (aL + alp * (uSeq ! t)))
+            bSeq = forIx @SeqIx (\t -> bP * (uSeq ! t))
+         in koggeStoneAffineScan aSeq bSeq
+      h0 = runCh 0
+      h1 = runCh 1
+      h2 = runCh 2
+      h3 = runCh 3
+      c0 = cVec ! IxConst 0
+      c1 = cVec ! IxConst 1
+      c2 = cVec ! IxConst 2
+      c3 = cVec ! IxConst 3
    in forIx @SeqIx $ \t ->
-        (cProj ! t) + dSkip * (uSeq ! t)
+        c0 * (h0 ! t)
+          + c1 * (h1 ! t)
+          + c2 * (h2 ! t)
+          + c3 * (h3 ! t)
+          + dSkip * (uSeq ! t)
 
--- | Parallel batched central finite-difference gradient kernel evaluating all
--- @17 x 2 = 34@ perturbed parameter vectors simultaneously across
--- @[34, 4, 128] = 17,408@ elements in 7 Kogge-Stone stages (1 kernel launch
--- instead of 34 sequential host launches!).
+-- | Single-loop compiled central finite-difference gradient kernel evaluating
+-- all @17 x 2 = 34@ perturbed parameter vectors via 'iterateStepsWithCtx' and a
+-- fused 4-channel 'Affine4' 'assocScan' (zero unrolled Kogge-Stone stages).
 ssmFiniteDiffBatch ::
   Expr Double ->
   VectorTab SeqLen (Expr Double) ->
@@ -253,55 +260,53 @@ ssmFiniteDiffBatch ::
   VectorTab NParams (Expr Double) ->
   VectorTab NParams (Expr Double)
 ssmFiniteDiffBatch eps uSeq ySeq p0 =
-  let pAt kIx signIx iOrd =
-        let delta = select (ixOrd signIx .== 0) eps (negate eps)
-         in (p0 ! IxOrd iOrd) + select (iOrd .== ixOrd kIx) delta 0.0
-      a3D =
-        forIx @PertChanSeqIx $ \(IxPair (IxPair kIx signIx) (IxPair (IxOrd c) t)) ->
-          let aLogit = pAt kIx signIx c
-              alphaMod = pAt kIx signIx (4 + c)
-           in 0.96 * sigmoidE (aLogit + alphaMod * (uSeq ! t))
-      b3D =
-        forIx @PertChanSeqIx $ \(IxPair (IxPair kIx signIx) (IxPair (IxOrd c) t)) ->
-          pAt kIx signIx (8 + c) * (uSeq ! t)
-      step3D (aCur, bCur) d =
-        let dE = lit (fromIntegral d :: Int64)
-            aNext =
-              letTab $
-                forIx @PertChanSeqIx $ \ix@(IxPair pIx (IxPair c (IxOrd o))) ->
-                  let hasPrev = o .>= dE
-                      prevIx = IxPair pIx (IxPair c (IxOrd (select hasPrev (o - dE) 0)))
-                   in select hasPrev ((aCur ! ix) * (aCur ! prevIx)) (aCur ! ix)
-            bNext =
-              letTab $
-                forIx @PertChanSeqIx $ \ix@(IxPair pIx (IxPair c (IxOrd o))) ->
-                  let hasPrev = o .>= dE
-                      prevIx = IxPair pIx (IxPair c (IxOrd (select hasPrev (o - dE) 0)))
-                   in select hasPrev ((aCur ! ix) * (bCur ! prevIx) + (bCur ! ix)) (bCur ! ix)
-         in (aNext, bNext)
-      offsets = takeWhile (< 128) (iterate (* 2) (1 :: Int))
-      (_, h3D) = foldl step3D (letTab a3D, letTab b3D) offsets
-      cPert :: Tab (IxProd PertIx ChanIx) (Expr Double)
-      cPert =
-        forIx $ \(IxPair (IxPair kIx signIx) (IxOrd cOrd)) ->
-          pAt kIx signIx (12 + cOrd)
-      cProj3D :: Tab (IxProd PertIx SeqIx) (Expr Double)
-      cProj3D =
-        contract $ \(p :: Axis PertIx) (t :: Axis SeqIx) ->
-          sumOver $ \(c :: Axis ChanIx) ->
-            ind2 cPert p c .* ind2 h3D p (pairAxis c t)
-      diffMat :: Tab (IxProd PertIx SeqIx) (Expr Double)
-      diffMat =
-        forIx $ \(IxPair pIx@(IxPair kIx signIx) t) ->
-          (cProj3D ! IxPair pIx t) + pAt kIx signIx 16 * (uSeq ! t) - (ySeq ! t)
-      losses :: Tab PertIx (Expr Double)
-      losses =
-        fmap (/ 128.0) $
-          contract $ \(p :: Axis PertIx) ->
-            sumOver $ \(t :: Axis SeqIx) ->
-              ind2 diffMat p t .* ind2 diffMat p t
-   in forIx @ParamIx $ \kIx ->
-        ((losses ! IxPair kIx (IxConst 0)) - (losses ! IxPair kIx (IxConst 1))) / (2.0 * eps)
+  let ctx = concatTab (concatTab uSeq ySeq) p0
+      fdStep idx cTab dummySt =
+        let kOrd = quotT idx 2
+            isPlus = remT idx 2 .== 0
+            delta = select isPlus eps (negate eps)
+            pAt iOrd = (cTab ! IxOrd (256 + iOrd)) + select (iOrd .== kOrd) delta 0.0
+            aL0 = pAt 0
+            aL1 = pAt 1
+            aL2 = pAt 2
+            aL3 = pAt 3
+            al0 = pAt 4
+            al1 = pAt 5
+            al2 = pAt 6
+            al3 = pAt 7
+            b0 = pAt 8
+            b1 = pAt 9
+            b2 = pAt 10
+            b3 = pAt 11
+            c0 = pAt 12
+            c1 = pAt 13
+            c2 = pAt 14
+            c3 = pAt 15
+            dS = pAt 16
+            scanned =
+              assocScan @SeqIx $
+                forIx @SeqIx $ \t ->
+                  let u = cTab ! IxOrd (ixOrd t)
+                   in Affine4
+                        (0.96 * sigmoidE (aL0 + al0 * u))
+                        (b0 * u)
+                        (0.96 * sigmoidE (aL1 + al1 * u))
+                        (b1 * u)
+                        (0.96 * sigmoidE (aL2 + al2 * u))
+                        (b2 * u)
+                        (0.96 * sigmoidE (aL3 + al3 * u))
+                        (b3 * u)
+            yHat =
+              forIx @SeqIx $ \t ->
+                let st = scanned ! t
+                    u = cTab ! IxOrd (ixOrd t)
+                 in c0 * a4B0 st + c1 * a4B1 st + c2 * a4B2 st + c3 * a4B3 st + dS * u
+            yRef = forIx @SeqIx (\t -> cTab ! IxOrd (128 + ixOrd t))
+            lossVal = quadrance (liftA2 (-) yHat yRef) / 128.0
+         in concatTab dummySt (forIx @IxUnit (const lossVal))
+      (_, losses) = iterateStepsWithCtx @(IxFin 34) fdStep ctx (forIx @IxUnit (const 0.0))
+   in forIx @ParamIx $ \(IxOrd k) ->
+        ((losses ! IxPair (IxOrd (2 * k)) IxUnit) - (losses ! IxPair (IxOrd (2 * k + 1)) IxUnit)) / (2.0 * eps)
 
 ssmLoss :: VectorTab SeqLen (Expr Double) -> VectorTab SeqLen (Expr Double) -> SSMParams ADVal -> Expr Double
 ssmLoss uSeq ySeq params =

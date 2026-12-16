@@ -113,7 +113,7 @@ import Janus.Tensor.IR
     rawNodeDigest,
     rawNodeShape,
   )
-import Janus.Tensor.Index (SIx (SIxUnit), eqSIx, sixStaticSize)
+import Janus.Tensor.Index (SIx (SIxUnit), SomeSIx (..), eqSIx, sixStaticSize)
 import Janus.Tensor.Types (PrimAttrMap)
 
 --------------------------------------------------------------------------------
@@ -281,6 +281,7 @@ maxVarInRawNode root =
       STWriteRef _ e -> goExpr e
       STNewMTab _ _ n -> goNode n
       STWriteMTab _ _ ix e -> goIx ix >> goExpr e
+      STAtomicAddMTab _ _ ix e -> goIx ix >> goExpr e
       STFor _ v body -> bumpMax v >> mapM_ goST body
       STWhile c body -> goExpr c >> mapM_ goST body
       STWhen c body -> goExpr c >> mapM_ goST body
@@ -372,6 +373,7 @@ maxVarInRawExpr root =
       STWriteRef _ e -> goExpr e
       STNewMTab _ _ n -> bumpMax (maxVarInRawNode n)
       STWriteMTab _ _ ix e -> goIx ix >> goExpr e
+      STAtomicAddMTab _ _ ix e -> goIx ix >> goExpr e
       STFor _ v body -> bumpMax v >> mapM_ goST body
       STWhile c body -> goExpr c >> mapM_ goST body
       STWhen c body -> goExpr c >> mapM_ goST body
@@ -399,6 +401,7 @@ maxSTIdInProg stms mRes =
       STWriteRef rid e -> bumpMax rid >> goE e
       STNewMTab tid _ _ -> bumpMax tid
       STWriteMTab tid _ ix e -> bumpMax tid >> goIx ix >> goE e
+      STAtomicAddMTab tid _ ix e -> bumpMax tid >> goIx ix >> goE e
       STFor _ _ b -> mapM_ goST b
       STWhile c b -> goE c >> mapM_ goST b
       STWhen c b -> goE c >> mapM_ goST b
@@ -845,7 +848,7 @@ cseNodeMRec node = do
           body1 <-
             if isScalarSh
               then pure body
-              else hoistNForClosedReduces allowSpec body
+              else hoistNForClosedReduces (Just (SomeSIx sh)) allowSpec body
           body2 <- cseExprScope body1
           pure (mkFor sh v body2)
         NReindex _ m inner -> mkReindex m <$> cseNodeM inner
@@ -854,7 +857,7 @@ cseNodeMRec node = do
                 Just n -> n > 0
                 Nothing -> False
               isScalarSh = case sj of SIxUnit -> True; _ -> False
-          val1 <- if isScalarSh then pure valE else hoistNForClosedReduces allowSpec valE
+          val1 <- if isScalarSh then pure valE else hoistNForClosedReduces (Just (SomeSIx sj)) allowSpec valE
           mkScatter (cseMonoidSpec cm) si sj v <$> cseIxInOuter dstIx <*> cseExprScope val1
         NRunAccum _ cm sh (AccumProgram stms) ->
           mkRunAccum (cseMonoidSpec cm) sh . AccumProgram <$> mapM (cseAccumStmt False True) stms
@@ -935,6 +938,7 @@ maxVarInSingleNode = \case
       STWriteRef _ e -> maxVarInRawExpr e
       STNewMTab {} -> 0
       STWriteMTab _ _ ix e -> max (maxVarInRawExpr (mkOrd ix)) (maxVarInRawExpr e)
+      STAtomicAddMTab _ _ ix e -> max (maxVarInRawExpr (mkOrd ix)) (maxVarInRawExpr e)
       STFor _ v b -> foldl max v (map maxST b)
       STWhile c b -> foldl max (maxVarInRawExpr c) (map maxST b)
       STWhen c b -> foldl max (maxVarInRawExpr c) (map maxST b)
@@ -963,7 +967,7 @@ cseIxInOuter = \case
 cseAccumStmt :: Bool -> Bool -> AccumStmt i a -> CSEM (AccumStmt i a)
 cseAccumStmt inLoop allowSpec = \case
   AccumWrite ix e -> do
-    e1 <- if inLoop then hoistNForClosedReduces allowSpec e else pure e
+    e1 <- if inLoop then hoistNForClosedReduces Nothing allowSpec e else pure e
     AccumWrite <$> cseIxInOuter ix <*> cseExprScope e1
   AccumParFor sh v body -> do
     let innerNonEmpty = case sixStaticSize sh of
@@ -972,7 +976,7 @@ cseAccumStmt inLoop allowSpec = \case
         isScalarSh = case sh of SIxUnit -> True; _ -> False
     AccumParFor sh v <$> mapM (cseAccumStmt (inLoop || not isScalarSh) (allowSpec && innerNonEmpty)) body
   AccumWhen c body -> do
-    c1 <- if inLoop then hoistNForClosedReduces allowSpec c else pure c
+    c1 <- if inLoop then hoistNForClosedReduces Nothing allowSpec c else pure c
     -- Inside a conditional AccumWhen, never speculate unsafe reductions!
     AccumWhen <$> cseExprScope c1 <*> mapM (cseAccumStmt inLoop False) body
 
@@ -1438,8 +1442,15 @@ isWorthHoisting e =
 -- | Hoist closed, loop-invariant 'EReduce' expressions out of a non-unit
 -- 'NFor' body into a scalar @NFor SIxUnit@ table so @O(N^2)@ expressions like
 -- @forIx (\i -> x!i / sumIx (\k -> x!k))@ become @O(N)@.
-hoistNForClosedReduces :: Bool -> RawExpr a -> CSEM (RawExpr a)
-hoistNForClosedReduces allowSpeculate = go
+--
+-- For dynamic outer shapes where @sixStaticSize outerSh == Nothing@:
+-- * If the reduction iterates over the exact same shape @rSh == outerSh@, the
+--   reduction executes zero iterations whenever @outerSh@ is empty, so it is
+--   always 100% sound to hoist unconditionally (enabling parallel GPU/CPU
+--   reduction lowering without an enclosing branch).
+-- * Otherwise, non-spec-safe closed reductions are guarded by @shapeSize outerSh > 0@.
+hoistNForClosedReduces :: Maybe SomeSIx -> Bool -> RawExpr a -> CSEM (RawExpr a)
+hoistNForClosedReduces mOuterSh allowSpeculate = go
   where
     go :: forall b. RawExpr b -> CSEM (RawExpr b)
     go expr = withExprScalar expr $ do
@@ -1447,19 +1458,31 @@ hoistNForClosedReduces allowSpeculate = go
       if not (eiHasReduce info)
         then pure expr
         else case expr of
-          EReduce {} ->
-            let isClosed =
+          EReduce _ mon rSh _ _ ->
+            let isClosedBase =
                   IS.null (eiFreeIx info)
                     && IS.null (eiFreeSc info)
                     && IS.null (eiReadRefs info)
                     && IS.null (eiReadMTabs info)
                     && not (eiHasRunST info)
-                    && (allowSpeculate || eiSpecSafe info)
-             in if isClosed
-                  then do
-                    n <- cseNodeM (mkFor SIxUnit 0 expr)
-                    pure (mkIndex n (RIxConst 0 SIxUnit))
-                  else pure expr
+                sameAsOuter = case mOuterSh of
+                  Just (SomeSIx oSh) -> case eqSIx oSh rSh of
+                    Just _ -> True
+                    Nothing -> False
+                  Nothing -> False
+             in if not isClosedBase
+                  then pure expr
+                  else
+                    if allowSpeculate || eiSpecSafe info || sameAsOuter
+                      then do
+                        n <- cseNodeM (mkFor SIxUnit 0 expr)
+                        pure (mkIndex n (RIxConst 0 SIxUnit))
+                      else case mOuterSh of
+                        Just (SomeSIx oSh) -> do
+                          let guardCond = mkCmp CGt (mkShapeSize oSh) (mkLit (0 :: Int64))
+                          n <- cseNodeM (mkFor SIxUnit 0 (mkIf guardCond expr (msEmpty mon)))
+                          pure (mkIndex n (RIxConst 0 SIxUnit))
+                        Nothing -> pure expr
           -- Never hoist out of EIf branches or EGuardedAffine body
           EIf _ c t f -> (\c' -> mkIf c' t f) <$> go c
           EGuardedAffine {} -> pure expr
@@ -1681,6 +1704,7 @@ collectSTWrites = foldl (\acc stm -> mergeSTWrites acc (go stm)) emptySTWrites
       STWriteRef rid _ -> emptySTWrites {stWrittenRefs = IS.singleton rid}
       STNewMTab tid _ _ -> emptySTWrites {stLocalMTabs = IS.singleton tid}
       STWriteMTab tid _ _ _ -> emptySTWrites {stWrittenMTabs = IS.singleton tid}
+      STAtomicAddMTab tid _ _ _ -> emptySTWrites {stWrittenMTabs = IS.singleton tid}
       STFor _ _ b -> collectSTWrites b
       STWhile _ b -> collectSTWrites b
       STWhen _ b -> collectSTWrites b
@@ -1725,6 +1749,7 @@ isStraightSTStmt = \case
   STNewRef {} -> True
   STWriteRef {} -> True
   STWriteMTab {} -> True
+  STAtomicAddMTab {} -> True
   _ -> False
 
 -- | Extract shared subexpressions occurring across @>= 2@ distinct statements
@@ -1747,6 +1772,9 @@ cseSTStraightRun run0 (nextId0, avail0) = do
         STWriteMTab tid sh ix e ->
           let av' = invalidateAvail (emptySTWrites {stWrittenMTabs = IS.singleton tid}) av
            in STWriteMTab tid sh (substAvailInIx av ix) (substAvailInExpr av e) : subRun av' ss
+        STAtomicAddMTab tid sh ix e ->
+          let av' = invalidateAvail (emptySTWrites {stWrittenMTabs = IS.singleton tid}) av
+           in STAtomicAddMTab tid sh (substAvailInIx av ix) (substAvailInExpr av e) : subRun av' ss
         other -> other : subRun av ss
       run1 = subRun avail0 run0
   -- Pass 1: count distinct statements referencing each state-epoch subexpression.
@@ -1777,6 +1805,7 @@ cseSTStraightRun run0 (nextId0, avail0) = do
     advanceVers s rVer mVer = case s of
       STWriteRef rid _ -> (IM.insertWith (+) rid 1 rVer, mVer)
       STWriteMTab tid _ _ _ -> (rVer, IM.insertWith (+) tid 1 mVer)
+      STAtomicAddMTab tid _ _ _ -> (rVer, IM.insertWith (+) tid 1 mVer)
       _ -> (rVer, mVer)
 
     countRun ::
@@ -1791,6 +1820,7 @@ cseSTStraightRun run0 (nextId0, avail0) = do
         STNewRef _ e -> countE rVer mVer e (Set.empty, cnts)
         STWriteRef _ e -> countE rVer mVer e (Set.empty, cnts)
         STWriteMTab _ _ ix e -> countIx rVer mVer ix (Set.empty, cnts) >>= countE rVer mVer e
+        STAtomicAddMTab _ _ ix e -> countIx rVer mVer ix (Set.empty, cnts) >>= countE rVer mVer e
         _ -> pure (Set.empty, cnts)
       let (rVer', mVer') = advanceVers s rVer mVer
       countRun ss rVer' mVer' cnts1
@@ -1905,6 +1935,10 @@ cseSTStraightRun run0 (nextId0, avail0) = do
           (ix', st1) <- rwIx cnts rVer mVer ix (hoisted0, nextId0', [])
           (rhs', (hoisted', nextId', revPre)) <- rwE cnts rVer mVer rhs st1
           pure (reverse revPre <> [STWriteMTab tid sh ix' rhs'], hoisted', nextId')
+        STAtomicAddMTab tid sh ix rhs -> do
+          (ix', st1) <- rwIx cnts rVer mVer ix (hoisted0, nextId0', [])
+          (rhs', (hoisted', nextId', revPre)) <- rwE cnts rVer mVer rhs st1
+          pure (reverse revPre <> [STAtomicAddMTab tid sh ix' rhs'], hoisted', nextId')
         other -> pure ([other], hoisted0, nextId0')
       let (rVer', mVer') = advanceVers s rVer mVer
       (restOut, nextIdFinal) <- rewriteRun writtenInRun cnts ss rVer' mVer' hoisted1 nextId1'
@@ -2101,6 +2135,13 @@ cseSTStraightRun run0 (nextId0, avail0) = do
           e' <- cseExprScope eSub
           let av1 = invalidateAvail (emptySTWrites {stWrittenMTabs = IS.singleton tid}) av
           pure (STWriteMTab tid sh ix' e', av1)
+        STAtomicAddMTab tid sh ix e -> do
+          let ixSub = substAvailInIx av ix
+              eSub = substAvailInExpr av e
+          ix' <- cseIxInOuter ixSub
+          e' <- cseExprScope eSub
+          let av1 = invalidateAvail (emptySTWrites {stWrittenMTabs = IS.singleton tid}) av
+          pure (STAtomicAddMTab tid sh ix' e', av1)
         other -> pure (other, av)
       (rest', stEnd) <- finalizeRun ss (nid, av')
       pure (s' : rest', stEnd)
@@ -2380,6 +2421,10 @@ hoistSTLoopReduces allowSpeculate initForbIx forbRefs forbMTabs stms startId = d
         (ix', st1) <- goIx curSpec forbIx IS.empty ix st
         (e', st2) <- goExpr curSpec forbIx IS.empty e st1
         pure (STWriteMTab tid sh ix' e', st2)
+      STAtomicAddMTab tid sh ix e -> do
+        (ix', st1) <- goIx curSpec forbIx IS.empty ix st
+        (e', st2) <- goExpr curSpec forbIx IS.empty e st1
+        pure (STAtomicAddMTab tid sh ix' e', st2)
       -- Do not hoist out of conditional STWhen body (cond itself is unconditional).
       STWhen c b -> do
         (c', st1) <- goExpr curSpec forbIx IS.empty c st

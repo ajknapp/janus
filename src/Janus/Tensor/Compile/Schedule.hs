@@ -409,6 +409,7 @@ analyzeSTMTabPlan stms directOutCand =
     stmtWritten :: STStmt -> IS.IntSet
     stmtWritten = \case
       STWriteMTab tid _ _ _ -> IS.singleton tid
+      STAtomicAddMTab tid _ _ _ -> IS.singleton tid
       STContractUpdate _ _ _ _ sliceC _ -> IS.singleton (smsTabId sliceC)
       STFor _ _ body -> collectWritten body
       STParFor _ _ body -> collectWritten body
@@ -472,6 +473,7 @@ analyzeSTMTabPlan stms directOutCand =
       STWriteRef _ e -> exprReadsTid tid e
       STNewMTab _ _ _ -> False
       STWriteMTab _ _ ix e -> ixReadsTid tid ix || exprReadsTid tid e
+      STAtomicAddMTab t _ ix e -> t == tid || ixReadsTid tid ix || exprReadsTid tid e
       STFor _ _ body -> stmtsReadTid tid body
       STParFor _ _ body -> stmtsReadTid tid body
       STWhile c body -> exprReadsTid tid c || stmtsReadTid tid body
@@ -879,6 +881,7 @@ collectNodeInputNames root =
       STWriteRef _ e -> goExpr e
       STNewMTab _ _ n -> goNode n
       STWriteMTab _ _ ix e -> goIx ix >> goExpr e
+      STAtomicAddMTab _ _ ix e -> goIx ix >> goExpr e
       STFor _ _ body -> mapM_ goST body
       STWhile c body -> goExpr c >> mapM_ goST body
       STWhen c body -> goExpr c >> mapM_ goST body

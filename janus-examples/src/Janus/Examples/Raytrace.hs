@@ -295,6 +295,33 @@ letNormV3 v k =
     letExpr (1.0 / sqrt (LM.dot v' v' + 1.0e-24)) $ \invL ->
       letV3 (invL *^ v') k
 
+-- | Fast non-AD SDF for sphere marching ('marchPrimary' / 'marchShadow'):
+-- avoids @0.0 * x@ IEEE multiplies on axis-aligned walls and uses hardware
+-- @minE@/@maxE@ instead of @abs@-based @minA@/@maxA@ while keeping 'sdObject'
+-- for exact reverse-mode AD surface normals in 'evalSurfaceHit'.
+sdObjectFast :: ObjectGeom -> V3 (Expr Double) -> Expr Double
+sdObjectFast (Wall (V3 nx ny nz) d) (V3 px py pz) =
+  let term c coord
+        | c == 0.0 = Nothing
+        | c == 1.0 = Just coord
+        | c == -1.0 = Just (negate coord)
+        | otherwise = Just (lit c * coord)
+      parts = [t | Just t <- [term nx px, term ny py, term nz pz]]
+   in case parts of
+        [] -> lit d
+        (t0 : ts) -> foldl (+) t0 ts + lit d
+sdObjectFast (Sphere c r) p =
+  let d = p ^-^ fmap lit c
+   in sqrt (LM.dot d d + 1.0e-24) - lit r
+sdObjectFast (Block c h angle) p =
+  let V3 qx qy qz = p ^-^ fmap lit c
+      cA = lit (cos angle)
+      sA = lit (sin angle)
+      qRot = V3 (cA * qx + sA * qz) qy (-sA * qx + cA * qz)
+      V3 dx dy dz = fmap abs qRot ^-^ fmap lit h
+      o = V3 (maxT dx 0.0) (maxT dy 0.0) (maxT dz 0.0)
+   in sqrt (LM.dot o o + 1.0e-24) + minT (maxT dx (maxT dy dz)) 0.0
+
 -- | Nearest occluder distance and object ID via pure functional sharing.
 withMinOccluders ::
   (TensorScalar a) =>
@@ -305,7 +332,7 @@ withMinOccluders pos k = go indexedCornellObjects (1.0e9 :: Expr Double) (-1 :: 
   where
     go [] minD minId = k minD minId
     go ((i, obj) : rest) minD minId =
-      letExpr (sdObject (soGeom obj) pos) $ \d ->
+      letExpr (sdObjectFast (soGeom obj) pos) $ \d ->
         let better = d .< minD
          in letExpr (select better d minD) $ \minD' ->
               letExpr (select better (lit i) minId) $ \minId' ->
@@ -336,7 +363,7 @@ marchPrimary ro rd maxStepsE =
             stp = msStep st
          in letV3 (ro ^+^ tCur *^ rd) $ \pos ->
               withMinOccluders pos $ \occD occId ->
-                letExpr (sdObject (Sphere lightCenter lightRadius) pos) $ \lightD ->
+                letExpr (sdObjectFast (Sphere lightCenter lightRadius) pos) $ \lightD ->
                   let hitL = lightD .< occD
                    in letExpr (select hitL lightD occD) $ \mD ->
                         letExpr (select hitL (lit lightObjId) occId) $ \mId ->
@@ -412,89 +439,89 @@ traceRaySample seedE hF wF maxStepsE p row col sIx =
       lightC = fmap lit lightCenter
       rL = lit lightRadius
       twoRL2 = lit (2.0 * lightRadius * lightRadius)
-      pixKey = randSplitKey seedE (castT (ixOrd p) + 1)
-      sKey = randSplitKey pixKey (castT (ixOrd sIx) + 1)
-      u1Init = -0.3 + ((castT col + randUniform01 sKey 0) / wF) * 0.6
-      u2Init = 0.3 - ((castT row + randUniform01 sKey 1) / hF) * 0.6
-      initSt =
-        letNormV3 (V3 u1Init u2Init (-1.0)) $ \rd0 ->
-          mkRayState (V3 0.0 0.0 0.0) (V3 0.0 0.0 10.0) rd0 (V3 1.0 1.0 1.0) trueT trueT
-      bounceStep bIx stE =
-        let st = unpackStructE stE
-            acc = V3 (rsAccR st) (rsAccG st) (rsAccB st)
-            ro = V3 (rsRoX st) (rsRoY st) (rsRoZ st)
-            rd = V3 (rsRdX st) (rsRdY st) (rsRdZ st)
-            tp = V3 (rsTpR st) (rsTpG st) (rsTpB st)
-            wasSpec = rsLastSpec st
-         in ifT
-              (bnot (rsAlive st))
-              stE
-              ( letExpr (marchPrimary ro rd maxStepsE) $ \hitE ->
-                  let hit = unpackStructE hitE
-                      hId = mhObjId hit
-                      tHit = mhT hit
-                      deadSt = mkRayState acc ro rd tp falseT wasSpec
-                      lightAcc = selectV3 wasSpec (acc ^+^ (tp * lightEmit)) acc
-                      lightHitSt = mkRayState lightAcc ro rd tp falseT wasSpec
-                      surfaceStep =
-                        letV3 (ro ^+^ tHit *^ rd) $ \hPos ->
-                          letExpr (evalSurfaceHit hId hPos) $ \surfE ->
-                            let surf = unpackStructE surfE
-                                rawN = V3 (shNx surf) (shNy surf) (shNz surf)
-                                alb = V3 (shAlbR surf) (shAlbG surf) (shAlbB surf)
-                                isMir = shIsMir surf
-                                bKey = randSplitKey sKey (castT (ixOrd bIx) + 17)
-                             in letNormV3 rawN $ \nUnit ->
-                                  letExpr (select (LM.dot nUnit rd .> 0.0) (-1.0 :: Expr Double) 1.0) $ \nSign ->
-                                    letV3 (nSign *^ nUnit) $ \nVec ->
-                                    letV3 (hPos ^+^ (3.0e-3 *^ nVec)) $ \shO ->
-                                      ifT
-                                        isMir
-                                        ( letExpr (LM.dot rd nVec) $ \rdDotN ->
-                                            letNormV3 (rd ^-^ ((2.0 * rdDotN) *^ nVec)) $ \rdRefl ->
-                                              mkRayState acc shO rdRefl (tp * alb) trueT trueT
-                                        )
-                                        ( -- Diffuse NEE direct lighting + cosine-weighted hemisphere bounce
-                                          letExpr (randUniform01 bKey 0) $ \cosTL ->
-                                            letExpr (2.0 * lit pi * randUniform01 bKey 1) $ \phiL ->
-                                              letExpr (sqrt (maxE 0.0 (1.0 - cosTL * cosTL))) $ \sinTL ->
-                                                letV3 (V3 (sinTL * cos phiL) (-cosTL) (sinTL * sin phiL)) $ \nl ->
-                                                  letV3 ((lightC ^+^ rL *^ nl) ^-^ shO) $ \toL ->
-                                                    letExpr (LM.dot toL toL) $ \dist2 ->
-                                                      letExpr (sqrt (dist2 + 1.0e-24)) $ \dL ->
-                                                        letV3 ((1.0 / dL) *^ toL) $ \wi ->
-                                                          letExpr (LM.dot nVec wi) $ \cosSurf ->
-                                                            letExpr (negate (LM.dot nl wi)) $ \cosLight ->
-                                                              letExpr
-                                                                ( ifT
-                                                                    (cosSurf .> 0.0 .&& cosLight .> 0.0)
-                                                                    ( ifT
-                                                                        (marchShadow shO wi dL maxStepsE)
-                                                                        0.0
-                                                                        (twoRL2 * cosSurf * cosLight / maxE 0.25 dist2)
-                                                                    )
-                                                                    0.0
-                                                                )
-                                                                $ \geomW ->
-                                                                  letV3 (acc ^+^ (geomW *^ (tp * alb * lightEmit))) $ \acc' ->
-                                                                    letExpr (randUniform01 bKey 2) $ \u1 ->
-                                                                      letExpr (2.0 * lit pi * randUniform01 bKey 3) $ \phiH ->
-                                                                        letExpr (sqrt u1) $ \rH ->
-                                                                          letExpr (sqrt (maxE 0.0 (1.0 - u1))) $ \lz ->
-                                                                            let V3 nx _ _ = nVec
-                                                                                isSmallX = abs nx .< 0.9
-                                                                                upVec = V3 (select isSmallX 1.0 0.0) (select isSmallX 0.0 1.0) 0.0
-                                                                             in letNormV3 (cross upVec nVec) $ \tVec ->
-                                                                                  letV3 (cross nVec tVec) $ \bVec ->
-                                                                                    letNormV3 ((rH * cos phiH) *^ tVec ^+^ (rH * sin phiH) *^ bVec ^+^ lz *^ nVec) $ \rdDiff ->
-                                                                                      mkRayState acc' shO rdDiff (tp * alb) trueT falseT
-                                        )
-                   in ifT (hId .< 0) deadSt (ifT (hId .== lit lightObjId) lightHitSt surfaceStep)
-              )
-      extractRGB stE =
-        let st = unpackStructE stE
-         in packStructE (RayRGB (rsAccR st) (rsAccG st) (rsAccB st))
-   in foldScalarIx @(IxDyn "Bounces") @(CStruct RayRGB) initSt bounceStep extractRGB
+   in letExpr (randSplitKey seedE (castT (ixOrd p) + 1)) $ \pixKey ->
+        letExpr (randSplitKey pixKey (castT (ixOrd sIx) + 1)) $ \sKey ->
+          let u1Init = -0.3 + ((castT col + randUniform01 sKey 0) / wF) * 0.6
+              u2Init = 0.3 - ((castT row + randUniform01 sKey 1) / hF) * 0.6
+              initSt =
+                letNormV3 (V3 u1Init u2Init (-1.0)) $ \rd0 ->
+                  mkRayState (V3 0.0 0.0 0.0) (V3 0.0 0.0 10.0) rd0 (V3 1.0 1.0 1.0) trueT trueT
+              bounceStep bIx stE =
+                let st = unpackStructE stE
+                    acc = V3 (rsAccR st) (rsAccG st) (rsAccB st)
+                    ro = V3 (rsRoX st) (rsRoY st) (rsRoZ st)
+                    rd = V3 (rsRdX st) (rsRdY st) (rsRdZ st)
+                    tp = V3 (rsTpR st) (rsTpG st) (rsTpB st)
+                    wasSpec = rsLastSpec st
+                 in ifT
+                      (bnot (rsAlive st))
+                      stE
+                      ( letExpr (marchPrimary ro rd maxStepsE) $ \hitE ->
+                          let hit = unpackStructE hitE
+                              hId = mhObjId hit
+                              tHit = mhT hit
+                              deadSt = mkRayState acc ro rd tp falseT wasSpec
+                              lightAcc = selectV3 wasSpec (acc ^+^ (tp * lightEmit)) acc
+                              lightHitSt = mkRayState lightAcc ro rd tp falseT wasSpec
+                              surfaceStep =
+                                letV3 (ro ^+^ tHit *^ rd) $ \hPos ->
+                                  letExpr (evalSurfaceHit hId hPos) $ \surfE ->
+                                    let surf = unpackStructE surfE
+                                        rawN = V3 (shNx surf) (shNy surf) (shNz surf)
+                                        alb = V3 (shAlbR surf) (shAlbG surf) (shAlbB surf)
+                                        isMir = shIsMir surf
+                                        bKey = randSplitKey sKey (castT (ixOrd bIx) + 17)
+                                     in letNormV3 rawN $ \nUnit ->
+                                          letExpr (select (LM.dot nUnit rd .> 0.0) (-1.0 :: Expr Double) 1.0) $ \nSign ->
+                                            letV3 (nSign *^ nUnit) $ \nVec ->
+                                              letV3 (hPos ^+^ (3.0e-3 *^ nVec)) $ \shO ->
+                                                ifT
+                                                  isMir
+                                                  ( letExpr (LM.dot rd nVec) $ \rdDotN ->
+                                                      letNormV3 (rd ^-^ ((2.0 * rdDotN) *^ nVec)) $ \rdRefl ->
+                                                        mkRayState acc shO rdRefl (tp * alb) trueT trueT
+                                                  )
+                                                  ( -- Diffuse NEE direct lighting + cosine-weighted hemisphere bounce
+                                                    letExpr (randUniform01 bKey 0) $ \cosTL ->
+                                                      letExpr (2.0 * lit pi * randUniform01 bKey 1) $ \phiL ->
+                                                        letExpr (sqrt (maxE 0.0 (1.0 - cosTL * cosTL))) $ \sinTL ->
+                                                          letV3 (V3 (sinTL * cos phiL) (-cosTL) (sinTL * sin phiL)) $ \nl ->
+                                                            letV3 ((lightC ^+^ rL *^ nl) ^-^ shO) $ \toL ->
+                                                              letExpr (LM.dot toL toL) $ \dist2 ->
+                                                                letExpr (sqrt (dist2 + 1.0e-24)) $ \dL ->
+                                                                  letV3 ((1.0 / dL) *^ toL) $ \wi ->
+                                                                    letExpr (LM.dot nVec wi) $ \cosSurf ->
+                                                                      letExpr (negate (LM.dot nl wi)) $ \cosLight ->
+                                                                        letExpr
+                                                                          ( ifT
+                                                                              (cosSurf .> 0.0 .&& cosLight .> 0.0)
+                                                                              ( ifT
+                                                                                  (marchShadow shO wi dL maxStepsE)
+                                                                                  0.0
+                                                                                  (twoRL2 * cosSurf * cosLight / maxE 0.25 dist2)
+                                                                              )
+                                                                              0.0
+                                                                          )
+                                                                          $ \geomW ->
+                                                                            letV3 (acc ^+^ (geomW *^ (tp * alb * lightEmit))) $ \acc' ->
+                                                                              letExpr (randUniform01 bKey 2) $ \u1 ->
+                                                                                letExpr (2.0 * lit pi * randUniform01 bKey 3) $ \phiH ->
+                                                                                  letExpr (sqrt u1) $ \rH ->
+                                                                                    letExpr (sqrt (maxE 0.0 (1.0 - u1))) $ \lz ->
+                                                                                      let V3 nx _ _ = nVec
+                                                                                          isSmallX = abs nx .< 0.9
+                                                                                          upVec = V3 (select isSmallX 1.0 0.0) (select isSmallX 0.0 1.0) 0.0
+                                                                                       in letNormV3 (cross upVec nVec) $ \tVec ->
+                                                                                            letV3 (cross nVec tVec) $ \bVec ->
+                                                                                              letNormV3 ((rH * cos phiH) *^ tVec ^+^ (rH * sin phiH) *^ bVec ^+^ lz *^ nVec) $ \rdDiff ->
+                                                                                                mkRayState acc' shO rdDiff (tp * alb) trueT falseT
+                                                  )
+                           in ifT (hId .< 0) deadSt (ifT (hId .== lit lightObjId) lightHitSt surfaceStep)
+                      )
+              extractRGB stE =
+                let st = unpackStructE stE
+                 in packStructE (RayRGB (rsAccR st) (rsAccG st) (rsAccB st))
+           in foldScalarIx @(IxDyn "Bounces") @(CStruct RayRGB) initSt bounceStep extractRGB
 
 -- | Parallel 2D path tracer packing RGB channels into 20-bit lanes of @Int64@
 -- purely functionally via 'forIx' + 'foldMapIx'.
@@ -514,21 +541,8 @@ raytracePacked seedE hF wF samplesF maxStepsE = forIx $ \p@(IxPair (IxOrd row) (
          in floorClampedInt64 1048575 ((clampE 0.0 1.0 (s / (1.0 + s)) ** (1.0 / 2.2)) * 1048575.0)
    in (tone20 finR * 1048576 + tone20 finG) * 1048576 + tone20 finB
 
--- | Parallel per-sample Monte Carlo ray tracer executing all @H x W x Samples@
--- ray paths concurrently via purely functional 'forIx' (Argobots on C,
--- multi-block 1D grid on CUDA).
-raytraceSamples ::
-  Expr Word64 ->
-  Expr Double ->
-  Expr Double ->
-  Expr Int64 ->
-  Tab (IxProd Grid2D (IxDyn "Samples")) (Expr (CStruct RayRGB))
-raytraceSamples seedE hF wF maxStepsE =
-  forIx @(IxProd Grid2D (IxDyn "Samples")) $ \(IxPair p@(IxPair (IxOrd row) (IxOrd col)) sIx) ->
-    traceRaySample seedE hF wF maxStepsE p row col sIx
-
--- | Parallel @[H, W, 3]@ tone-mapped RGB image reduced deterministically over
--- all @H x W x Samples@ parallel rays.
+-- | Parallel @[H, W, 3]@ tone-mapped RGB image accumulating samples directly
+-- per pixel via 'foldMapIx' (avoiding the 18 MB intermediate sample buffer).
 raytraceTensor ::
   Expr Word64 ->
   Expr Double ->
@@ -537,12 +551,11 @@ raytraceTensor ::
   Expr Int64 ->
   Tab (IxProd Grid2D (IxFin 3)) (Expr Double)
 raytraceTensor seedE hF wF samplesF maxStepsE =
-  let samplesRgb = letTab (raytraceSamples seedE hF wF maxStepsE)
-      pixelRgb =
+  let pixelRgb =
         letTab $
-          forIx @Grid2D $ \gridIx ->
+          forIx @Grid2D $ \gridIx@(IxPair (IxOrd row) (IxOrd col)) ->
             packStructE $
-              foldMapIx @(IxDyn "Samples") (\sIx -> unpackStructE (samplesRgb ! IxPair gridIx sIx) :: RayRGB Expr)
+              foldMapIx @(IxDyn "Samples") (\sIx -> unpackStructE (traceRaySample seedE hF wF maxStepsE gridIx row col sIx) :: RayRGB Expr)
    in forIx @(IxProd Grid2D (IxFin 3)) $ \(IxPair gridIx (IxOrd ch)) ->
         let RayRGB r g b = unpackStructE (pixelRgb ! gridIx)
             c = select (ch .== 0) r (select (ch .== 1) g b)

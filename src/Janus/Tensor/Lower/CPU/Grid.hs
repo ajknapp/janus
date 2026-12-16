@@ -301,9 +301,11 @@ import Janus.Tensor.Lower.CPU.Core
     SomeRef (..),
     SomeSIxSpec (..),
     SomeTensorView (..),
+    STLowerHooks (..),
     StrictFrame (..),
     analyzeSTOutline,
     atomicUpdateDigestElemE,
+    atomicAddScalarElemE,
     axisStrides,
     bindRowLocalMTabs,
     bindingsHaveBigReduce,
@@ -367,6 +369,7 @@ import Janus.Tensor.Lower.CPU.Core
     resolveEnvAlias,
     runCE,
     scalarSubE,
+    scalarAddE,
     serialUpdateDigestElemE,
     sfFst,
     sfSnd,
@@ -525,6 +528,7 @@ stStmtsParUnits cfg dEnv stms0 = goList False stms0
           STWriteRef _ e -> 2 + estExprWork dEnv e
           STNewMTab _ sh _ -> min 10000 (sixEvalSize dEnv sh)
           STWriteMTab _ _ _ e -> 4 + estExprWork dEnv e
+          STAtomicAddMTab _ _ _ e -> 8 + estExprWork dEnv e
           STFor sh _ b -> min 100000 (max 1 (sixEvalSize dEnv sh) * max 4 (sum (map goW b)))
           STParFor sh _ b -> min 100000 (max 1 (sixEvalSize dEnv sh) * max 4 (sum (map goW b)))
           STWhile _ b -> min 100000 (min 32 (max 4 maxTabDim) * max 4 (sum (map goW b)))
@@ -748,6 +752,7 @@ stStmtsMaxMonoidBytes = foldl' max 0 . map go
       STNewRef _ e -> exprMaxMonoidBytes e
       STWriteRef _ e -> exprMaxMonoidBytes e
       STWriteMTab _ _ _ e -> exprMaxMonoidBytes e
+      STAtomicAddMTab _ _ _ e -> exprMaxMonoidBytes e
       STFor _ _ b -> stStmtsMaxMonoidBytes b
       STParFor _ _ b -> stStmtsMaxMonoidBytes b
       STWhile c b -> max (exprMaxMonoidBytes c) (stStmtsMaxMonoidBytes b)
@@ -1908,7 +1913,11 @@ evalSTStmtsGridCPUWithPlan stPlan simdDict gctx cfg syncSt extraBuf extraOff env
             !preSync = when (stHasHazardLoc curSt rMap wMap) (gridSyncIfMulti gctx)
             !nextSt = stSyncAfterLoc curSt rMap wMap
             !dynIx' = IM.insert pv sfSnd (IM.map (. sfFst) dynIx)
-        !fPar <- compileSimpleSTStmts (\p ord val -> pokeElemOff p val ord) env dynIx' IM.empty parBody
+            !parHooks =
+              if parHere
+                then defaultSerialSTHooks {sthAtomicAddMTab = atomicAddScalarElemE}
+                else defaultSerialSTHooks
+        !fPar <- compileSimpleSTStmts (\p ord val -> pokeElemOff p val ord) (sthAtomicAddMTab parHooks) env dynIx' IM.empty parBody
         Just
           ( \r -> do
               preSync
@@ -2039,6 +2048,18 @@ evalSTStmtsGridCPUWithPlan stPlan simdDict gctx cfg syncSt extraBuf extraOff env
             v <- evalExprE env valE
             pokeElemOff p v ord
           pure (env, extraOff, stSyncMarkLoc st1 rMap wMap, aliased)
+      STAtomicAddMTab tid _ ix (valE :: RawExpr b) ->
+        withJanusType @b @e $ do
+          let rMap = stLocMapFromSet STLocThread0 (IS.insert tid (IS.union (ixReadMTabs ix) (exprReadMTabs valE)))
+              wMap = IM.singleton tid STLocThread0
+              p = lookupMTabPtr @b env tid
+          st1 <- syncIfHazardLoc syncSt rMap wMap
+          gridLeadOnlyNoSync gctx $ do
+            ord <- evalIxE env ix
+            v <- evalExprE env valE
+            old <- peekElemOff p ord
+            pokeElemOff p (scalarAddE old v) ord
+          pure (env, extraOff, stSyncMarkLoc st1 rMap wMap, aliased)
       STFor sh v body -> do
         let nInt = sixEvalSize (leDimEnv env) sh
             n = fromIntegral nInt :: e Int64
@@ -2081,18 +2102,22 @@ evalSTStmtsGridCPUWithPlan stPlan simdDict gctx cfg syncSt extraBuf extraOff env
                   let (rS, wS) = stmtsReadWriteMTabs inits body
                    in (stLocMapFromSet STLocThread0 rS, stLocMapFromSet STLocThread0 wS)
             runSlice lo hi =
-              case simdDict of
-                HasCPUSIMD CPUFastIO
-                  | Just runFast <- tryRunFastSimpleSTParForIO env v body ->
-                      runFast (runIdentity lo) (runIdentity hi) 1
-                _ ->
-                  case compileSimpleSTStmts (\p ord val -> pokeElemOff p val ord) env (IM.singleton v id) IM.empty body of
-                    Just fBody -> rangeHintM (LoopHint Nothing True 1) lo hi fBody
-                    Nothing ->
-                      rangeM lo hi $ \i -> do
-                        let env1 = env {leIxVars = IM.insert v i (leIxVars env)}
-                        _ <- evalSTStmtsWithHooks defaultSerialSTHooks extraBuf extraOff env1 inits body
-                        pure ()
+              let !parHooks =
+                    if parHere
+                      then defaultSerialSTHooks {sthAtomicAddMTab = atomicAddScalarElemE}
+                      else defaultSerialSTHooks
+               in case simdDict of
+                    HasCPUSIMD CPUFastIO
+                      | Just runFast <- tryRunFastSimpleSTParForIO env v body ->
+                          runFast (runIdentity lo) (runIdentity hi) 1
+                    _ ->
+                      case compileSimpleSTStmts (\p ord val -> pokeElemOff p val ord) (sthAtomicAddMTab parHooks) env (IM.singleton v id) IM.empty body of
+                        Just fBody -> rangeHintM (LoopHint Nothing True 1) lo hi fBody
+                        Nothing ->
+                          rangeM lo hi $ \i -> do
+                            let env1 = env {leIxVars = IM.insert v i (leIxVars env)}
+                            _ <- evalSTStmtsWithHooks parHooks extraBuf extraOff env1 inits body
+                            pure ()
         st1 <- syncIfHazardLoc syncSt rMap wMap
         if parHere
           then gridRangeNoSync gctx 0 nE runSlice

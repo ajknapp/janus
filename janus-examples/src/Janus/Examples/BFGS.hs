@@ -234,18 +234,19 @@ bfgsUpdateHTensor hMat s y =
       hSym = forIx (\p -> 0.5 * ((hRaw ! p) + (hRawT ! p)))
    in forIx (\p -> select valid (hSym ! p) (hMat ! p))
 
--- | Purely functional Nocedal & Wright BFGS iteration with parallel Armijo
--- backtracking line search over @IxDyn "LS"@ (@maxLS + 1@ trial steps
--- evaluated concurrently via 'forIx' + 'minIx').
-bfgsStepTensor ::
+-- | Shared BFGS core parameterized by a line-search evaluator
+-- @evalLineSearch x pEff alpha@ so linear models can precompute @X w@ and @X p@
+-- once instead of running @maxLS + 1@ matmuls in parallel.
+bfgsStepWith ::
   forall i.
   (IxSet i) =>
   (Tab i (Expr Double) -> Expr Double) ->
+  (Tab i (Expr Double) -> Tab i (Expr Double) -> Expr Double -> Expr Double) ->
   Expr Double ->
   Expr Int64 ->
   Tab (BFGSState i) (Expr Double) ->
   Tab (IxSum (BFGSState i) (IxFin 4)) (Expr Double)
-bfgsStepTensor objFn gtol it st =
+bfgsStepWith objFn evalCand gtol it st =
   let x = forIx @i (\k -> st ! IxInL (IxInL k))
       g = forIx @i (\k -> st ! IxInL (IxInR k))
       hMat = forIx @(IxProd i i) (\p -> st ! IxInR (IxInL p))
@@ -268,8 +269,7 @@ bfgsStepTensor objFn gtol it st =
         letTab $
           forIx @(IxDyn "LS") $ \(IxOrd k) ->
             let alpha = 0.5 ** castT k
-                xCand = forIx @i (\j -> (x ! j) + alpha * (pEff ! j))
-                fTry = objFn xCand
+                fTry = evalCand x pEff alpha
                 ok = isFinE fTry .&& (fTry .<= fCur + 1.0e-4 * alpha * slopeEff)
              in select ok k lsSize
       bestK = minIx @(IxDyn "LS") (armijoFlags !)
@@ -301,6 +301,60 @@ bfgsStepTensor objFn gtol it st =
           (concatTab hNext (tabFromList @(IxFin 3) [fNext, gNormNext, activeNext]))
       diag = tabFromList @(IxFin 4) [fNext, gNormNext, select accepted alphaAcc 0.0, didStep]
    in concatTab nextSt diag
+
+-- | Purely functional Nocedal & Wright BFGS iteration with parallel Armijo
+-- backtracking line search over @IxDyn "LS"@ (@maxLS + 1@ trial steps
+-- evaluated concurrently via 'forIx' + 'minIx').
+bfgsStepTensor ::
+  forall i.
+  (IxSet i) =>
+  (Tab i (Expr Double) -> Expr Double) ->
+  Expr Double ->
+  Expr Int64 ->
+  Tab (BFGSState i) (Expr Double) ->
+  Tab (IxSum (BFGSState i) (IxFin 4)) (Expr Double)
+bfgsStepTensor objFn =
+  bfgsStepWith objFn (\x pEff alpha -> objFn (forIx @i (\j -> (x ! j) + alpha * (pEff ! j))))
+
+-- | Specialized BFGS step for 'multiclassLogRegLoss' exploiting linearity
+-- @X (w + alpha p) = logits0 + alpha * dLogits@ across all @maxLS + 1@
+-- parallel Armijo trials (2 matmuls instead of 16 per step, zero serial loop).
+bfgsStepLogReg ::
+  Expr Double ->
+  MatrixTab LogRegN LogRegD (Expr Double) ->
+  VectorTab LogRegN (Expr Int64) ->
+  Expr Double ->
+  Expr Int64 ->
+  Tab (BFGSState (IxFin LogRegDim)) (Expr Double) ->
+  Tab (IxSum (BFGSState (IxFin LogRegDim)) (IxFin 4)) (Expr Double)
+bfgsStepLogReg l2Reg xMat labels gtol it st =
+  let x0 = forIx @(IxFin LogRegDim) (\k -> st ! IxInL (IxInL k))
+      g0 = forIx @(IxFin LogRegDim) (\k -> st ! IxInL (IxInR k))
+      hMat0 = forIx @(IxProd (IxFin LogRegDim) (IxFin LogRegDim)) (\p -> st ! IxInR (IxInL p))
+      pRaw = letTab (bfgsSearchDirTensor hMat0 g0)
+      slopeRaw = dot g0 pRaw
+      badDir = bnot ((slopeRaw - slopeRaw) .== 0.0) .|| (slopeRaw .>= 0.0)
+      pEff = letTab (forIx @(IxFin LogRegDim) (\k -> select badDir (negate (g0 ! k)) (pRaw ! k)))
+      logits0 = letTab (matmul xMat (reshapeTab @LogRegW x0))
+      dLogits = letTab (matmul xMat (reshapeTab @LogRegW pEff))
+      nSamples = lit (fromIntegral (natVal (Proxy @LogRegN)))
+      evalLinear x _ alpha =
+        let ceSum =
+              sumIx @(IxFin LogRegN) $ \i ->
+                let z0 = (logits0 ! IxPair i (IxConst 0)) + alpha * (dLogits ! IxPair i (IxConst 0))
+                    z1 = (logits0 ! IxPair i (IxConst 1)) + alpha * (dLogits ! IxPair i (IxConst 1))
+                    z2 = (logits0 ! IxPair i (IxConst 2)) + alpha * (dLogits ! IxPair i (IxConst 2))
+                    m = maxT z0 (maxT z1 z2)
+                    lse = m + log (exp (z0 - m) + exp (z1 - m) + exp (z2 - m))
+                    lbl = labels ! i
+                    zTgt = select (lbl .== 0) z0 (select (lbl .== 1) z1 z2)
+                 in lse - zTgt
+            wSq =
+              sumIx @(IxFin LogRegDim) $ \j ->
+                let wj = (x ! j) + alpha * (pEff ! j)
+                 in wj * wj
+         in ceSum / nSamples + 0.5 * l2Reg * wSq
+   in bfgsStepWith (multiclassLogRegLoss l2Reg xMat labels) evalLinear gtol it st
 
 buildInitBFGSStateTab ::
   forall i.
@@ -407,7 +461,7 @@ runBFGSWith opts cfg = do
       stepLogReg it ctx st =
         let xM = forIx @LogRegX (\ix -> ctx ! IxInL ix)
             lbls = forIx @LogRegLabels (\ix -> castT (ctx ! IxInR ix) :: Expr Int64)
-         in bfgsStepTensor (multiclassLogRegLoss (lit l2Reg) xM lbls) (lit gtol) it st
+         in bfgsStepLogReg (lit l2Reg) xM lbls (lit gtol) it st
   f0RVec :&: finR :&: diagsR :&: f0LVec :&: finL :&: diagsL :&: accVec <-
     runTensorMultiWith
       opts

@@ -878,6 +878,13 @@ jvpSTStmtM env = \case
           (pE, dE) <- jvpExprM env e
           pure [STWriteMTab (tid + feSTOffset env) sh ix dE, STWriteMTab tid sh ix pE]
       )
+  STAtomicAddMTab tid sh ix (e :: RawExpr b) ->
+    withDiffScalar @b
+      (pure [STAtomicAddMTab tid sh ix e])
+      ( do
+          (pE, dE) <- jvpExprM env e
+          pure [STAtomicAddMTab (tid + feSTOffset env) sh ix dE, STAtomicAddMTab tid sh ix pE]
+      )
   STFor sh v body -> do
     body' <- concat <$> mapM (jvpSTStmtM env) body
     pure [STFor sh v body']
@@ -930,6 +937,7 @@ maxSTId = foldl' (\acc s -> max acc (go s)) 0
       STWriteRef r _ -> r
       STNewMTab t _ _ -> t
       STWriteMTab t _ _ _ -> t
+      STAtomicAddMTab t _ _ _ -> t
       STFor _ _ body -> maxSTId body
       STWhile _ body -> maxSTId body
       STWhen _ body -> maxSTId body
@@ -1144,6 +1152,7 @@ substScalarVarsInExpr m = go
       STNewRef r e -> STNewRef r (go e)
       STWriteRef r e -> STWriteRef r (go e)
       STWriteMTab t s ix e -> STWriteMTab t s (goIx ix) (go e)
+      STAtomicAddMTab t s ix e -> STAtomicAddMTab t s (goIx ix) (go e)
       STFor s v body -> STFor s v (map goST body)
       STWhile c body -> STWhile (go c) (map goST body)
       STWhen c body -> STWhen (go c) (map goST body)
@@ -1215,6 +1224,7 @@ substIxVarExpr targetVar repl = goE
       STNewRef r e -> STNewRef r (goE e)
       STWriteRef r e -> STWriteRef r (goE e)
       STWriteMTab t s ix e -> STWriteMTab t s (goIx ix) (goE e)
+      STAtomicAddMTab t s ix e -> STAtomicAddMTab t s (goIx ix) (goE e)
       STFor s v body ->
         if v == targetVar then STFor s v body else STFor s v (map goST body)
       STWhile c body -> STWhile (goE c) (map goST body)
@@ -1454,6 +1464,7 @@ rewriteNodesHetero matchRepl rootNode = evalState (goN rootNode) (Map.empty, Map
       STWriteRef r e -> STWriteRef r <$> goE e
       STNewMTab t s n -> STNewMTab t s <$> goN n
       STWriteMTab t s ix e -> STWriteMTab t s <$> goIx ix <*> goE e
+      STAtomicAddMTab t s ix e -> STAtomicAddMTab t s <$> goIx ix <*> goE e
       STFor s v body -> STFor s v <$> mapM goST body
       STWhile c body -> STWhile <$> goE c <*> mapM goST body
       STWhen c body -> STWhen <$> goE c <*> mapM goST body
@@ -1537,6 +1548,7 @@ collectInputNamesNode root =
     goST (STWriteRef _ e) = goE e
     goST (STNewMTab _ _ n) = goN n
     goST (STWriteMTab _ _ ix e) = goIx ix >> goE e
+    goST (STAtomicAddMTab _ _ ix e) = goIx ix >> goE e
     goST (STFor _ _ b) = mapM_ goST b
     goST (STWhile c b) = goE c >> mapM_ goST b
     goST (STWhen c b) = goE c >> mapM_ goST b

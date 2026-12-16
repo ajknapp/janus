@@ -136,10 +136,12 @@ pfPredictAndLogWeightsTensor seed stepIdx procNoise obsNoise yObs particles =
             d = (yObs - xp) * invObs
          in select (c .== 0) xp ((-0.5) * d * d)
 
--- | Numerically stable softmax normalization via single-pass 'logSumExpIx'.
+-- | Numerically stable softmax normalization via single-pass hoisted 'LogSR'
+-- reduction (computed once per step instead of per particle).
 pfNormalizeWeightsTensor :: Tab (IxDyn "Np") (Expr Double) -> Tab (IxDyn "Np") (Expr Double)
 pfNormalizeWeightsTensor logW =
-  let lse = logSumExpIx @(IxDyn "Np") (logW !)
+  let lseTab = letTab (contractWith @LogSR $ sumOver $ \i -> ind logW i)
+      lse = lseTab ! IxUnit
    in forIx @(IxDyn "Np") (\i -> exp ((logW ! i) - lse))
 
 pfEstimateMeanTensor :: Tab (IxDyn "Np") (Expr Double) -> Tab (IxDyn "Np") (Expr Double) -> Expr Double
@@ -192,9 +194,9 @@ pfFilterStepTensor seed procNoise obsNoise t yObsTab particles =
       yObs = yObsTab ! IxOrd t
       kStep = randSplitKey (randSplitKey seed (lit 0x20)) (castT t)
       drift = 0.3 * sin (0.2 * castT t)
-      xPred = forIx @(IxDyn "Np") (\i -> 0.95 * (particles ! i) + drift + procNoise * randNormal01 kStep (castT (ixOrd i)))
-      logW = forIx @(IxDyn "Np") (\i -> let d = (yObs - (xPred ! i)) / obsNoise in (-0.5) * d * d)
-      wNorm = pfNormalizeWeightsTensor logW
+      xPred = letTab $ forIx @(IxDyn "Np") (\i -> 0.95 * (particles ! i) + drift + procNoise * randNormal01 kStep (castT (ixOrd i)))
+      logW = letTab $ forIx @(IxDyn "Np") (\i -> let d = (yObs - (xPred ! i)) / obsNoise in (-0.5) * d * d)
+      wNorm = letTab $ pfNormalizeWeightsTensor logW
       est = pfEstimateMeanTensor wNorm xPred
       wSum = pfWeightSumTensor wNorm
       resampled = pfResampleTensor seed t nP invNp wNorm xPred

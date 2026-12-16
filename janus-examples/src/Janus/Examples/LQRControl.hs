@@ -84,13 +84,23 @@ import Janus.Tensor
     dot,
     emptyDimEnv,
     forIx,
+    forST_,
+    freezeMTab,
     ixOrd,
+    letTab,
+    liveMTab,
     matmul,
     matvec,
+    newMTab,
+    newTRef,
+    peekTRef,
+    runTensorST,
     select,
     sumIx,
     tabFromList,
     transposeTab,
+    writeMTab,
+    writeTRef,
     (!),
     (.==),
     (:&:) (..),
@@ -734,7 +744,8 @@ lqrWeightsTemplate :: LQRCostWeights ADVal
 lqrWeightsTemplate = LQRCostWeights (ADExpr 0.0) (ADExpr 0.0) (ADExpr 0.0)
 
 -- | Differentiable 6-step finite-horizon LQR optimal value @x_0^T P_0(w) x_0@
--- w.r.t. structured 'LQRCostWeights' for exact AD verification.
+-- w.r.t. structured 'LQRCostWeights' via a compiled 'runTensorST' + 'forST_'
+-- Riccati loop (1 forward + 1 reverse loop, zero Haskell-level unrolling).
 diffLQRValue6 ::
   MatrixTab StateDim StateDim (Expr Double) ->
   MatrixTab StateDim 1 (Expr Double) ->
@@ -743,17 +754,35 @@ diffLQRValue6 ::
   Expr Double
 diffLQRValue6 aMat bMat x0 (LQRCostWeights (ADExpr qPos) (ADExpr qTh) (ADExpr rVal)) =
   let qMat =
-        forIx @(IxProd StIx StIx) $ \(IxPair (IxOrd r) (IxOrd c)) ->
-          select
-            (r .== c)
-            (select (r .== 0) qPos (select (r .== 2) qTh 0.5))
-            0.0
-      rMat = forIx @(IxProd CtrlIx CtrlIx) (\_ -> rVal)
-      go (0 :: Int) pCur = pCur
-      go k pCur =
-        let (pPrev, _) = riccatiBackupPure aMat bMat qMat rMat pCur
-         in go (k - 1) pPrev
-      p0 = go 6 qMat
+        letTab $
+          forIx @(IxProd StIx StIx) $ \(IxPair (IxOrd r) (IxOrd c)) ->
+            select
+              (r .== c)
+              (select (r .== 0) qPos (select (r .== 2) qTh 0.5))
+              0.0
+      p0 :: MatrixTab StateDim StateDim (Expr Double)
+      p0 = runTensorST $ do
+        pM <- newMTab qMat
+        paM <- newMTab (forIx @(IxProd StIx StIx) (\_ -> (0.0 :: Expr Double)))
+        pbM <- newMTab (forIx @StIx (\_ -> (0.0 :: Expr Double)))
+        btpaM <- newMTab (forIx @StIx (\_ -> (0.0 :: Expr Double)))
+        pCurM <- newMTab (forIx @(IxProd StIx StIx) (\_ -> (0.0 :: Expr Double)))
+        sRef <- newTRef (0.0 :: Expr Double)
+        forST_ @(IxFin 6) $ \_ -> do
+          forST_ @(IxProd StIx StIx) $ \(IxPair i j) ->
+            writeMTab paM (IxPair i j) (sumIx @StIx (\k -> (liveMTab pM ! IxPair i k) * (aMat ! IxPair k j)))
+          forST_ @StIx $ \i ->
+            writeMTab pbM i (sumIx @StIx (\k -> (liveMTab pM ! IxPair i k) * (bMat ! IxPair k (IxConst 0))))
+          writeTRef sRef (rVal + sumIx @StIx (\i -> (bMat ! IxPair i (IxConst 0)) * (liveMTab pbM ! i)))
+          forST_ @StIx $ \j ->
+            writeMTab btpaM j (sumIx @StIx (\i -> (bMat ! IxPair i (IxConst 0)) * (liveMTab paM ! IxPair i j)))
+          forST_ @(IxProd StIx StIx) $ \(IxPair i j) -> do
+            let atpaIJ = sumIx @StIx (\k -> (aMat ! IxPair k i) * (liveMTab paM ! IxPair k j))
+                gainIJ = (liveMTab btpaM ! i) * (liveMTab btpaM ! j) / peekTRef sRef
+            writeMTab pCurM (IxPair i j) ((qMat ! IxPair i j) + atpaIJ - gainIJ)
+          forST_ @(IxProd StIx StIx) $ \(IxPair i j) ->
+            writeMTab pM (IxPair i j) (0.5 * ((liveMTab pCurM ! IxPair i j) + (liveMTab pCurM ! IxPair j i)))
+        freezeMTab pM
    in dot x0 (matvec p0 x0)
 
 runLQRControl :: CommonOpts -> LQRConfig -> IO LQRResult
@@ -822,7 +851,7 @@ runLQRControl opts cfg = do
                   atpa = [[sum [aL !! k !! r * pa !! k !! c | k <- [0 .. 3]] | c <- [0 .. 3]] | r <- [0 .. 3]]
                   atpbk = [[(sum [aL !! k !! r * pb !! k | k <- [0 .. 3]]) * (kRow !! c) | c <- [0 .. 3]] | r <- [0 .. 3]]
                in [[(q0 !! r !! c) + (atpa !! r !! c) - (atpbk !! r !! c) | c <- [0 .. 3]] | r <- [0 .. 3]]
-            p0Pure = iterate stepP q0 !! 6
+            p0Pure = foldl' (\p _ -> stepP p) q0 [1 :: Int .. 6]
             xL = VS.toList x0
          in sum [(xL !! r) * (p0Pure !! r !! c) * (xL !! c) | r <- [0 .. 3], c <- [0 .. 3]]
       eps = 1.0e-6

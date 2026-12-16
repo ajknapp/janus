@@ -63,8 +63,11 @@ import Janus.Tensor
     emptyDimEnv,
     forIx,
     iterateSteps,
+    ixOrd,
     koggeStoneScan,
+    letTab,
     lit,
+    minIx,
     norm,
     remT,
     select,
@@ -158,15 +161,15 @@ newtonArmijoStep tol _ xCur =
       d = newtonStep coupledObjective xCur
       alphas = tabFromList @(IxFin 9) [1.0, 0.5, 0.25, 0.125, 0.0625, 0.03125, 0.015625, 0.0078125, 0.00390625]
       fCands =
-        forIx @(IxFin 9) $ \m ->
-          let a = alphas ! m
-           in coupledObjective (forIx @DimIx (\i -> (xCur ! i) + a * (d ! i)))
-      -- Pick largest (first) Armijo-accepted alpha in parallel
-      bestAlpha =
-        foldr
-          (\m acc -> select ((fCands ! IxOrd (lit (fromIntegral m))) .<= fCur + 1.0e-12) (alphas ! IxOrd (lit (fromIntegral m))) acc)
-          (alphas ! IxOrd 8)
-          [0 :: Int .. 7]
+        letTab $
+          forIx @(IxFin 9) $ \m ->
+            let a = alphas ! m
+             in coupledObjective (forIx @DimIx (\i -> (xCur ! i) + a * (d ! i)))
+      -- Pick largest (first) Armijo-accepted alpha via single parallel minIx
+      bestIdx =
+        minIx @(IxFin 9) $ \m ->
+          select ((fCands ! m) .<= fCur + 1.0e-12) (ixOrd m) (8 :: Expr Int64)
+      bestAlpha = alphas ! IxOrd bestIdx
       xNext =
         forIx @DimIx $ \i ->
           select done (xCur ! i) ((xCur ! i) + bestAlpha * (d ! i))

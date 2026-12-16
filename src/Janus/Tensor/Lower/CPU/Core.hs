@@ -87,6 +87,7 @@ module Janus.Tensor.Lower.CPU.Core
     readDigestElemE,
     writeDigestElemE,
     atomicUpdateDigestElemE,
+    atomicAddScalarElemE,
     serialUpdateDigestElemE,
     evalIxE,
     evalExprE,
@@ -121,6 +122,7 @@ module Janus.Tensor.Lower.CPU.Core
     tryRunFastSimpleSTParForIO,
     tryCompileFastExpr1IO,
     tryCompileFastBoolIO,
+    scalarAddE,
     scalarSubE,
     lookupMTabPtr,
     writeSTRefVal,
@@ -2093,6 +2095,7 @@ hoistScalarExprInState writtenDigs outerIxVar = go
       STWriteRef rid e -> STWriteRef rid (substSubExpr sm e)
       s@(STNewMTab {}) -> s
       STWriteMTab tid sh ix e -> STWriteMTab tid sh (substSubIx sm ix) (substSubExpr sm e)
+      STAtomicAddMTab tid sh ix e -> STAtomicAddMTab tid sh (substSubIx sm ix) (substSubExpr sm e)
       STFor sh v body -> STFor sh v (map (substSubST sm) body)
       STWhile c body -> STWhile (substSubExpr sm c) (map (substSubST sm) body)
       STWhen c body -> STWhen (substSubExpr sm c) (map (substSubST sm) body)
@@ -2814,6 +2817,32 @@ monoidSpecAtomicUpdate dEnv ms ptr val =
                 nxt <- evalMonoidCombineValE dEnv ms cur val
                 poke ptr nxt
 
+-- | Atomically add @val@ to @ptr[ord]@ for any numeric 'TensorScalar' using
+-- hardware/portable atomic add ('atomicAddPtr' / 'atomicAddComplex').
+atomicAddScalarElemE ::
+  forall a m e.
+  (CmdJanus m e, CmdAtomicAll m e, TensorScalar a) =>
+  e (Ptr a) ->
+  e Int64 ->
+  e a ->
+  m ()
+atomicAddScalarElemE basePtr ord val =
+  withJanusType @a @e $
+    let ptr = ptrIndex basePtr ord
+     in case () of
+          ()
+            | Just Refl <- eqT @a @Float -> atomicAddPtr ptr val >> pure ()
+            | Just Refl <- eqT @a @Double -> atomicAddPtr ptr val >> pure ()
+            | Just Refl <- eqT @a @Int32 -> atomicAddPtr ptr val >> pure ()
+            | Just Refl <- eqT @a @Int64 -> atomicAddPtr ptr val >> pure ()
+            | Just Refl <- eqT @a @Word32 -> atomicAddPtr ptr val >> pure ()
+            | Just Refl <- eqT @a @Word64 -> atomicAddPtr ptr val >> pure ()
+            | Just Refl <- eqT @a @(Complex Float) -> atomicAddComplex @Float ptr val
+            | Just Refl <- eqT @a @(Complex Double) -> atomicAddComplex @Double ptr val
+            | otherwise -> do
+                old <- peekElemOff basePtr ord
+                pokeElemOff basePtr (scalarAddE old val) ord
+
 -- | Atomically accumulate @val@ into manifest buffer @dig@ at logical flat
 -- row-major ordinal @flatOrd@ using commutative monoid @ms@, honoring any
 -- non-default physical 'TensorLayout' (and skipping out-of-memory masked cells).
@@ -3326,6 +3355,13 @@ data STLowerHooks m e = STLowerHooks
       e Int64 ->
       e b ->
       m (),
+    sthAtomicAddMTab ::
+      forall b.
+      (TensorScalar b) =>
+      e (Ptr b) ->
+      e Int64 ->
+      e b ->
+      m (),
     sthParFor ::
       forall i.
       e (Ptr Word8) ->
@@ -3468,17 +3504,18 @@ stStmtsHasParallelSized dEnv stms0 = goList stms0
 -- into a compiled closure @r -> m ()@ with all 'MTab' pointers, 'TRef'
 -- handles, indices, and expressions resolved ONCE outside loops!
 {-# INLINABLE compileSimpleSTStmts #-}
-{-# SPECIALIZE compileSimpleSTStmts :: (forall b. (TensorScalar b) => Identity (Ptr b) -> Identity Int64 -> Identity b -> IO ()) -> LowerEnv IO Identity -> IM.IntMap (r -> Identity Int64) -> IM.IntMap (SomeDynVal r Identity) -> [STStmt] -> Maybe (r -> IO ()) #-}
+{-# SPECIALIZE compileSimpleSTStmts :: (forall b. (TensorScalar b) => Identity (Ptr b) -> Identity Int64 -> Identity b -> IO ()) -> (forall b. (TensorScalar b) => Identity (Ptr b) -> Identity Int64 -> Identity b -> IO ()) -> LowerEnv IO Identity -> IM.IntMap (r -> Identity Int64) -> IM.IntMap (SomeDynVal r Identity) -> [STStmt] -> Maybe (r -> IO ()) #-}
 compileSimpleSTStmts ::
   forall m e r.
   (CmdJanus m e, CmdStackArray m e, ExpPair e, ExpSpecialMath e Float, ExpSpecialMath e Double) =>
+  (forall b. (TensorScalar b) => e (Ptr b) -> e Int64 -> e b -> m ()) ->
   (forall b. (TensorScalar b) => e (Ptr b) -> e Int64 -> e b -> m ()) ->
   LowerEnv m e ->
   IM.IntMap (r -> e Int64) ->
   IM.IntMap (SomeDynVal r e) ->
   [STStmt] ->
   Maybe (r -> m ())
-compileSimpleSTStmts writeMTab env dynIx dynSc = goList
+compileSimpleSTStmts writeMTab atomicAddMTab env dynIx dynSc = goList
   where
     goList :: [STStmt] -> Maybe (r -> m ())
     goList [] = Just (\_ -> pure ())
@@ -3507,6 +3544,23 @@ compileSimpleSTStmts writeMTab env dynIx dynSc = goList
                   ord <- mIx r
                   v <- mVal r
                   writeMTab p ord v
+      STAtomicAddMTab tid _ ix (valE :: RawExpr b) ->
+        withJanusType @b @e $
+          let !p = lookupMTabPtr @b env tid
+              !cIx = compileIxGo env dynIx dynSc ix
+              !cVal = compileExprGo env dynIx dynSc valE
+           in Just $ case (cIx, cVal) of
+                (CEPure fIx, CEPure fVal) -> \r -> atomicAddMTab p (fIx r) (fVal r)
+                (CEPure fIx, CEMonadic mVal) -> \r -> do
+                  v <- mVal r
+                  atomicAddMTab p (fIx r) v
+                (CEMonadic mIx, CEPure fVal) -> \r -> do
+                  ord <- mIx r
+                  atomicAddMTab p ord (fVal r)
+                (CEMonadic mIx, CEMonadic mVal) -> \r -> do
+                  ord <- mIx r
+                  v <- mVal r
+                  atomicAddMTab p ord v
       STWriteRef _ (EReduce {}) -> Nothing
       STWriteRef rid (valE :: RawExpr b) ->
         withJanusType @b @e $
@@ -3528,7 +3582,7 @@ compileSimpleSTStmts writeMTab env dynIx dynSc = goList
         let !n = fromIntegral (sixEvalSize (leDimEnv env) sh) :: e Int64
             !dynIx' = IM.insert v sfSnd (IM.map (. sfFst) dynIx)
             !dynSc' = IM.map (\(SomeDynVal g) -> SomeDynVal (g . sfFst)) dynSc
-        !fBody <- compileSimpleSTStmts writeMTab env dynIx' dynSc' body
+        !fBody <- compileSimpleSTStmts writeMTab atomicAddMTab env dynIx' dynSc' body
         Just (\r -> rangeM 0 n (\i -> fBody (StrictFrame r i)))
       STWhile cond body -> do
         let !fCond = runCE (compileExprGo env dynIx dynSc cond)
@@ -4461,9 +4515,15 @@ defaultSerialSTHooks = hooks
             rangeM 0 (fromIntegral n) $ \i ->
               getVal i >>= \v -> pokeElemOff dstPtr v i,
           sthWriteMTab = \dstPtr ord v -> pokeElemOff dstPtr v ord,
+          sthAtomicAddMTab = \dstPtr ord v -> do
+            old <- peekElemOff dstPtr ord
+            pokeElemOff dstPtr (scalarAddE old v) ord,
           sthParFor = \extraBuf curOff curEnv inits sh v body -> do
             let n = fromIntegral (sixEvalSize (leDimEnv curEnv) sh) :: e Int64
-            case compileSimpleSTStmts (\p ord val -> pokeElemOff p val ord) curEnv (IM.singleton v id) IM.empty body of
+                serialAdd p ord val = do
+                  old <- peekElemOff p ord
+                  pokeElemOff p (scalarAddE old val) ord
+            case compileSimpleSTStmts (\p ord val -> pokeElemOff p val ord) serialAdd curEnv (IM.singleton v id) IM.empty body of
               Just fBody -> rangeM 0 n fBody
               Nothing ->
                 rangeM 0 n $ \i -> do
@@ -4544,6 +4604,19 @@ lookupMTabPtr env tid =
         Just Refl -> p
         Nothing -> error ("lookupMTabPtr: MTab type mismatch for id " <> show tid)
     Nothing -> error ("lookupMTabPtr: unbound MTab " <> show tid)
+
+-- | Polymorphic addition over any numeric 'TensorScalar'.
+scalarAddE :: forall e a. (ExpJanus e, TensorScalar a) => e a -> e a -> e a
+scalarAddE x y
+  | Just Refl <- eqT @a @Float = x + y
+  | Just Refl <- eqT @a @Double = x + y
+  | Just Refl <- eqT @a @(Complex Float) = x + y
+  | Just Refl <- eqT @a @(Complex Double) = x + y
+  | Just Refl <- eqT @a @Int32 = x + y
+  | Just Refl <- eqT @a @Int64 = x + y
+  | Just Refl <- eqT @a @Word32 = x + y
+  | Just Refl <- eqT @a @Word64 = x + y
+  | otherwise = error "scalarAddE: non-numeric TensorScalar"
 
 -- | Polymorphic subtraction over any numeric 'TensorScalar'.
 scalarSubE :: forall e a. (ExpJanus e, TensorScalar a) => e a -> e a -> e a
@@ -4681,10 +4754,17 @@ evalSTStmtWithHooks hooks extraBuf extraOff env inits = \case
       let p = lookupMTabPtr @b env tid
       sthWriteMTab hooks p ord v
       pure (env, extraOff)
+  STAtomicAddMTab tid _ ix (valE :: RawExpr b) ->
+    withJanusType @b @e $ do
+      ord <- evalIxE env ix
+      v <- evalExprE env valE
+      let p = lookupMTabPtr @b env tid
+      sthAtomicAddMTab hooks p ord v
+      pure (env, extraOff)
   STFor sh v body -> do
     let nInt = sixEvalSize (leDimEnv env) sh
         n = fromIntegral nInt :: e Int64
-    case compileSimpleSTStmts (sthWriteMTab hooks) env (IM.singleton v id) IM.empty body of
+    case compileSimpleSTStmts (sthWriteMTab hooks) (sthAtomicAddMTab hooks) env (IM.singleton v id) IM.empty body of
       Just fBody
         | nInt <= 4 -> forM_ [0 .. nInt - 1] $ \k -> fBody (fromIntegral k)
         | otherwise -> rangeM 0 n fBody
@@ -4705,7 +4785,7 @@ evalSTStmtWithHooks hooks extraBuf extraOff env inits = \case
     pure (env, extraOff)
   STWhile cond body -> do
     let !fCond = runCE (compileExprGo env IM.empty IM.empty cond)
-    case compileSimpleSTStmts (sthWriteMTab hooks) env IM.empty IM.empty body of
+    case compileSimpleSTStmts (sthWriteMTab hooks) (sthAtomicAddMTab hooks) env IM.empty IM.empty body of
       Just fBody ->
         whileM true $ \cont -> do
           c <- fCond ()
@@ -4906,6 +4986,7 @@ estSTStmtsWork dEnv = min 100000 . sum . map goS
       STWriteRef _ e -> 2 + estExprWork dEnv e
       STNewMTab _ sh _ -> min 10000 (sixEvalSize dEnv sh)
       STWriteMTab _ _ _ e -> 4 + estExprWork dEnv e
+      STAtomicAddMTab _ _ _ e -> 8 + estExprWork dEnv e
       STFor sh _ body -> min 100000 (max 1 (sixEvalSize dEnv sh) * max 4 (sum (map goS body)))
       STParFor sh _ body -> min 100000 (max 1 (sixEvalSize dEnv sh) * max 4 (sum (map goS body)))
       STWhile _ body -> min 100000 (32 * max 8 (sum (map goS body)))
@@ -4992,6 +5073,8 @@ scopeLocalSTIds baseOff stms0 res0 =
                in (STNewMTab tid' sh n, (rm, IM.insert tid tid' mm))
             STWriteMTab tid sh ix e ->
               (STWriteMTab (IM.findWithDefault tid tid mm) sh (goIx rm mm ix) (goE rm mm e), (rm, mm))
+            STAtomicAddMTab tid sh ix e ->
+              (STAtomicAddMTab (IM.findWithDefault tid tid mm) sh (goIx rm mm ix) (goE rm mm e), (rm, mm))
             STFor sh v body ->
               let (body', _) = goStmts (rm, mm) body
                in (STFor sh v body', (rm, mm))
@@ -5077,6 +5160,8 @@ scopeLocalSTIds baseOff stms0 res0 =
               (STNewMTab tid sh n, (rm, IM.delete tid mm))
             STWriteMTab tid sh ix e ->
               (STWriteMTab (IM.findWithDefault tid tid mm) sh (goIx rm mm ix) (goE rm mm e), (rm, mm))
+            STAtomicAddMTab tid sh ix e ->
+              (STAtomicAddMTab (IM.findWithDefault tid tid mm) sh (goIx rm mm ix) (goE rm mm e), (rm, mm))
             STFor sh v body ->
               let (body', _) = substOuterStmts (rm, mm) body
                in (STFor sh v body', (rm, mm))
@@ -5810,6 +5895,7 @@ analyzeSTOutline cfg env outDigs outTids stPlan stms hdrTag
               s <- ndM
               pure ("NM(" <> show ct <> "," <> show sh <> "," <> show (sixEvalSize (leDimEnv env) sh) <> "," <> s <> ")")
             STWriteMTab tid sh ix e -> (\ct a b -> "WM(" <> show ct <> "," <> show (sixEvalSize (leDimEnv env) sh) <> "," <> a <> "," <> b <> ")") <$> canonTid tid <*> goIx ix <*> goExpr e
+            STAtomicAddMTab tid sh ix e -> (\ct a b -> "AAM(" <> show ct <> "," <> show (sixEvalSize (leDimEnv env) sh) <> "," <> a <> "," <> b <> ")") <$> canonTid tid <*> goIx ix <*> goExpr e
             STFor sh v ss -> (\cv s -> "F(" <> show (sixEvalSize (leDimEnv env) sh) <> "," <> show cv <> "," <> intercalate ";" s <> ")") <$> canonIx v <*> mapM (goST False) ss
             STParFor sh v ss -> (\cv s -> "PF(" <> show (sixEvalSize (leDimEnv env) sh) <> "," <> show cv <> "," <> intercalate ";" s <> ")") <$> canonIx v <*> mapM (goST False) ss
             STWhile c ss -> (\a b -> "W(" <> a <> "," <> intercalate ";" b <> ")") <$> goExpr c <*> mapM (goST False) ss

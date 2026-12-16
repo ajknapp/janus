@@ -526,6 +526,7 @@ exprComputeCost defDyn env root = evalState (go root) Map.empty
       STWriteRef _ e -> (1.0 +) <$> go e
       STNewMTab _ sh _ -> pure (fromIntegral (max 1 (evalSIxSafe defDyn env sh)) * 2.0)
       STWriteMTab _ _ ix e -> (\ic ec -> 2.0 + ic + ec) <$> ixCost ix <*> go e
+      STAtomicAddMTab _ _ ix e -> (\ic ec -> 4.0 + ic + ec) <$> ixCost ix <*> go e
       STFor sh _ body -> do
         bc <- sum <$> mapM stCost body
         pure (fromIntegral (max 1 (evalSIxSafe defDyn env sh)) * (1.0 + bc))

@@ -73,6 +73,8 @@ import Janus.Tensor
     emptyDimEnv,
     forIx,
     iterateStepsWithCtx,
+    ixOrd,
+    letTab,
     lit,
     norm,
     remT,
@@ -164,12 +166,17 @@ eqJacobianZ p z =
 eqNewtonSolve :: VectorTab NEq (Expr Double) -> VectorTab NEq (Expr Double)
 eqNewtonSolve p =
   let z0 = forIx @EqIx (\i -> (p ! i) / (1.5 + 0.15 * (p ! i) * (p ! i)))
-      step zCur =
-        let res = eqResidual p zCur
-            jac = eqJacobianZ p zCur
-            delta = solveLinear jac res
-         in forIx @EqIx (\i -> (zCur ! i) - (delta ! i))
-   in iterate step z0 !! 5
+   in fst $
+        iterateStepsWithCtx @(IxFin 5)
+          ( \_ pC zCur ->
+              let res = eqResidual pC zCur
+                  jac = eqJacobianZ pC zCur
+                  delta = solveLinear jac res
+                  zNext = forIx @EqIx (\i -> (zCur ! i) - (delta ! i))
+               in concatTab zNext (forIx @IxUnit (const 0.0))
+          )
+          p
+          z0
 
 -- | Implicitly differentiable equilibrium solver @p -> z*(p)@ via 'implicitDiff'
 -- with a vectorized 'BatchLinSolver' ('solveLinearMat') so 2nd-order Forward
@@ -246,22 +253,25 @@ runImplicitEquilibrium opts cfg = do
       bCfg
       dEnv
       ( \pT p0 v ->
-          let zO = eqImplicitSolve pT
+          let zO = letTab (eqImplicitSolve pT)
               rV = eqResidual pT zO
               aG = grad (inverseLoss zO) p0
               aJ = forIx @IxUnit (\_ -> snd (jvpScalar (inverseLoss zO) p0 v))
               aH = hvp (inverseLoss zO) p0 v
               aL = forIx @IxUnit (\_ -> laplacian (inverseLoss zO) p0)
               hM = hessian (inverseLoss zO) p0
-              pPlusG = forIx @EqIx (\i -> (p0 ! i) + lit epsG * (v ! i))
-              pMinusG = forIx @EqIx (\i -> (p0 ! i) - lit epsG * (v ! i))
-              pPlusH = forIx @EqIx (\i -> (p0 ! i) + lit epsH * (v ! i))
-              pMinusH = forIx @EqIx (\i -> (p0 ! i) - lit epsH * (v ! i))
-              fp = inverseLoss zO pPlusG
-              fm = inverseLoss zO pMinusG
-              gp = grad (inverseLoss zO) pPlusH
-              gm = grad (inverseLoss zO) pMinusH
-              fdOut = concatTab (tabFromList @(IxFin 2) [fp, fm]) (concatTab gp gm)
+              fdCtx = concatTab zO (concatTab p0 v)
+              fdStep t ctx dummySt =
+                let zCtx = forIx @EqIx (\i -> ctx ! IxOrd (ixOrd i))
+                    pCtx = forIx @EqIx (\i -> ctx ! IxOrd (6 + ixOrd i))
+                    vCtx = forIx @EqIx (\i -> ctx ! IxOrd (12 + ixOrd i))
+                    sgn = select (t .== 0) (1.0 :: Expr Double) (-1.0)
+                    pG = forIx @EqIx (\i -> (pCtx ! i) + sgn * lit epsG * (vCtx ! i))
+                    pH = forIx @EqIx (\i -> (pCtx ! i) + sgn * lit epsH * (vCtx ! i))
+                    fVal = inverseLoss zCtx pG
+                    gVal = grad (inverseLoss zCtx) pH
+                 in concatTab dummySt (concatTab (forIx @IxUnit (const fVal)) gVal)
+              (_, fdOut) = iterateStepsWithCtx @(IxFin 2) fdStep fdCtx (forIx @IxUnit (const 0.0))
               st0 = forIx @InvState (\(IxPair (IxOrd k) j) -> select (k .== 0) (p0 ! j) 0.0)
               (finSt, ds) = iterateStepsWithCtx @(IxDyn "Steps") (inverseAdamStep (lit (iecLearningRate cfg))) zO st0
               recP = forIx @EqIx (\j -> finSt ! IxPair (IxConst 0) j)
@@ -276,8 +286,8 @@ runImplicitEquilibrium opts cfg = do
       adJvp = adJvpVec VS.! 0
       adLap = adLapVec VS.! 0
       fpDir = fdPairOut VS.! 0
-      fmDir = fdPairOut VS.! 1
-      gp = VS.slice 2 6 fdPairOut
+      gp = VS.slice 1 6 fdPairOut
+      fmDir = fdPairOut VS.! 7
       gm = VS.slice 8 6 fdPairOut
       fdDirDeriv = (fpDir - fmDir) / (2.0 * epsG)
       adDirDeriv = VS.sum (VS.zipWith (*) adGrad vDir)

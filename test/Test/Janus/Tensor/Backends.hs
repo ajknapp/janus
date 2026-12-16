@@ -2080,3 +2080,162 @@ checkStreamlinedSyncRegressions = do
   case eSixGPU of
     Left cond -> assertFailure ("6-reduction CUDADejaFu failed: " <> show cond)
     Right gotSix -> assertVecApprox "6-reduction CUDADejaFu parity" 1e-10 refSix gotSix
+
+  -- 7) CSE dynamic-shape closed EReduce hoisting (fixes O(N^2) inlined logSumExpIx on IxDyn)
+  let dynSoftmaxFn :: Tab (IxDyn "Np") (Expr Double) -> Tab (IxDyn "Np") (Expr Double)
+      dynSoftmaxFn xs =
+        let logW = forIx @(IxDyn "Np") (\i -> let d = (xs ! i) / 1.5 in (-0.5) * d * d)
+            lse = logSumExpIx @(IxDyn "Np") (logW !)
+         in forIx @(IxDyn "Np") (\i -> exp ((logW ! i) - lse))
+      dEnv64 = bindDim "Np" 64 emptyDimEnv
+      dEnv0 = bindDim "Np" 0 emptyDimEnv
+      cuCfgDyn = defaultCUDACompileConfig {cudaBlockSize = 32, cudaSingleKernel = True}
+      dynCu = concatMap (\(_, _, s) -> s) (showTensorFnCUDAWithLaunch cuCfgDyn dEnv64 dynSoftmaxFn)
+  assertBool
+    ("Dynamic-shape logSumExpIx must be hoisted out of NFor (expected <= 1 exp per element, no nested 64-iter exp loop); got:\n" <> take 1200 dynCu)
+    (not ("< 64LL; " `isInfixOf` dynCu && countSub "exp(" dynCu >= 3))
+  refDyn64 <- runTensorIO defaultCompileConfig dEnv64 dynSoftmaxFn v64
+  (eDynDF, _) <- runTensorCUDADejaFu (defaultCUDACompileConfig {cudaBlockSize = 8}) (bindDim "Np" 16 emptyDimEnv) dynSoftmaxFn (VS.take 16 v64)
+  refDyn16 <- runTensorIO defaultCompileConfig (bindDim "Np" 16 emptyDimEnv) dynSoftmaxFn (VS.take 16 v64)
+  case eDynDF of
+    Left cond -> assertFailure ("Dynamic-shape hoisted EReduce CUDADejaFu failed: " <> show cond)
+    Right gotDyn -> assertVecApprox "Dynamic-shape hoisted EReduce CUDADejaFu parity" 1e-12 refDyn16 gotDyn
+  refDyn0 <- runTensorIO defaultCompileConfig dEnv0 dynSoftmaxFn VS.empty
+  assertEqual "Dynamic-shape N=0 empty output" 0 (VS.length refDyn0)
+  gotDyn0CU <- runTensorCUDAIO cuCfgDyn dEnv0 dynSoftmaxFn VS.empty
+  assertEqual "Dynamic-shape N=0 CUDAIO empty output" 0 (VS.length gotDyn0CU)
+  gotDyn64CU <- runTensorCUDAIO cuCfgDyn dEnv64 dynSoftmaxFn v64
+  assertVecApprox "Dynamic-shape N=64 hoisted EReduce CUDAIO parity" 1e-12 refDyn64 gotDyn64CU
+
+  -- 8) Reverse-mode AD nested-product gather-broadcast lowering (zero atomicAdd)
+  let gatherBroadcastLoss :: Tab (IxProd (IxFin 4) (IxFin 3)) (Expr Double) -> Expr Double
+      gatherBroadcastLoss wb =
+        sumIx @(IxProd (IxProd (IxFin 8) (IxFin 8)) (IxFin 4)) $ \(IxPair (IxPair (IxOrd r) (IxOrd c)) h) ->
+          let x = castT r * 0.1
+              y = castT c * 0.1
+              w0 = wb ! IxPair h (IxConst 0)
+              w1 = wb ! IxPair h (IxConst 1)
+              b = wb ! IxPair h (IxConst 2)
+              inner = sumIx @(IxFin 2) (\k -> (castT (ixOrd k) + 1.0) * tanh (w0 * x + w1 * y + b))
+           in inner * inner
+      gatherBroadcastGrad :: Tab (IxProd (IxFin 4) (IxFin 3)) (Expr Double) -> Tab (IxProd (IxFin 4) (IxFin 3)) (Expr Double)
+      gatherBroadcastGrad = snd . valueAndGrad gatherBroadcastLoss
+      wbVec = VS.generate 12 (\i -> fromIntegral (i + 1) * 0.07 - 0.3 :: Double)
+      gradCu = concatMap (\(_, _, s) -> s) (showTensorFnCUDAWithLaunch (defaultCUDACompileConfig {cudaBlockSize = 32, cudaSingleKernel = True}) emptyDimEnv gatherBroadcastGrad)
+  assertBool
+    ("Nested-product gather-broadcast AD must emit zero atomicAdd, got " <> show (countSub "atomicAdd" gradCu))
+    (countSub "atomicAdd" gradCu == 0)
+  refG <- runTensorIO defaultCompileConfig emptyDimEnv gatherBroadcastGrad wbVec
+  gotGCU <- runTensorCUDAIO (defaultCUDACompileConfig {cudaBlockSize = 32, cudaSingleKernel = True}) emptyDimEnv gatherBroadcastGrad wbVec
+  assertVecApprox "Nested-product gather-broadcast AD CUDAIO parity" 1e-11 refG gotGCU
+
+  -- 9) Multi-block cooperative CUDA lowering for STWhile + wide STParFor (whileTabWith)
+  let wideWhileFn :: Tab (IxFin 32) (Expr Double) -> Tab (IxFin 32) (Expr Double)
+      wideWhileFn xs =
+        runTensorST $ do
+          bufA <- newMTab xs
+          bufB <- newMTab xs
+          stepRef <- newTRef (0 :: Expr Int64)
+          whileSTM (readTRef stepRef >>= \k -> pure (k .< 4)) $ do
+            parForST_ @(IxFin 32) $ \i@(IxOrd iOrd) -> do
+              prev <- readMTab bufA i
+              nbr <- readMTab bufA (IxOrd (select (iOrd .< 31) (iOrd + 1) 0))
+              writeMTab bufB i (0.5 * (prev + nbr))
+            parForST_ @(IxFin 32) $ \i -> do
+              v <- readMTab bufB i
+              writeMTab bufA i v
+            modifyTRef stepRef (+ 1)
+          freezeMTab bufA
+      v32 = VS.generate 32 (\i -> sin (fromIntegral i * 0.3) :: Double)
+      cuCfgMB = defaultCUDACompileConfig {cudaBlockSize = 8, cudaSingleKernel = True}
+      mbCu = concatMap (\(_, _, s) -> s) (showTensorFnCUDAWithLaunch cuCfgMB emptyDimEnv wideWhileFn)
+  assertBool
+    ("Wide STWhile + STParFor CUDA must run full-grid with syncGrid, got:\n" <> take 1000 mbCu)
+    ("this_grid().sync()" `isInfixOf` mbCu)
+  refMB <- runTensorIO defaultCompileConfig emptyDimEnv wideWhileFn v32
+  (eMBDF, _) <- runTensorCUDADejaFu cuCfgMB emptyDimEnv wideWhileFn v32
+  case eMBDF of
+    Left cond -> assertFailure ("Wide STWhile full-grid CUDADejaFu failed: " <> show cond)
+    Right gotMB -> assertVecApprox "Wide STWhile full-grid CUDADejaFu parity" 1e-12 refMB gotMB
+
+  -- 10) Tall-skinny CUDA contractions: CTA-per-output, warp-per-output & CTA-0 dot reduce
+  let tallSkinnyFn :: Tab (IxProd (IxFin 128) (IxFin 8)) (Expr Double) -> Tab (IxFin 9) (Expr Double)
+      tallSkinnyFn mat =
+        let -- 128 -> 8 tall-skinny contraction (nOut = 8, K = 128 => CTA-per-output across grid)
+            w = forIx @(IxFin 128) (\k -> sin (castT (ixOrd k) * 0.13) + 0.5)
+            colSums = letTab (forIx @(IxFin 8) (\j -> sumIx @(IxFin 128) (\k -> mat ! IxPair k j * (w ! k))))
+            -- Scalar dot product (nOut = 1, K = 128 => CTA-0 block reduce)
+            wNorm = sumIx @(IxFin 128) (\k -> (w ! k) * (w ! k))
+         in forIx @(IxFin 9) $ \(IxOrd iOrd) ->
+              select (iOrd .< 8) (colSums ! IxOrd (select (iOrd .< 8) iOrd 0)) wNorm
+      vMat = VS.generate (128 * 8) (\i -> cos (fromIntegral i * 0.03) :: Double)
+      cuCfgTS = defaultCUDACompileConfig {cudaBlockSize = 32, cudaSingleKernel = True}
+      tsCu = concatMap (\(_, _, s) -> s) (showTensorFnCUDAWithLaunch cuCfgTS emptyDimEnv tallSkinnyFn)
+  assertBool
+    ("Tall-skinny CUDA contraction must use __shfl_down_sync parallel reduction, got:\n" <> take 1500 tsCu)
+    ("__shfl_down_sync" `isInfixOf` tsCu)
+  assertBool
+    ("Tall-skinny CUDA contraction must not run a 128-iteration serial loop, got:\n" <> take 1500 tsCu)
+    (not ("< 128LL;" `isInfixOf` tsCu))
+  refTS <- runTensorIO defaultCompileConfig emptyDimEnv tallSkinnyFn vMat
+  gotTSCU <- runTensorCUDAIO cuCfgTS emptyDimEnv tallSkinnyFn vMat
+  assertVecApprox "Tall-skinny CUDA contraction CUDAIO parity" 1e-11 refTS gotTSCU
+
+  -- 11) Parallel STParFor generic reverse-mode AD:
+  --     - disjoint MTab adjoints (zero atomics),
+  --     - colliding stencil MTab adjoints (STAtomicAddMTab),
+  --     - outer TRef read inside parForST_ (parallel STReduce adjoint),
+  --     - thread-local TRef mutated inside parForST_ (privatized end-of-iter tape).
+  let parSTLoss :: Tab (IxFin 16) (Expr Double) -> Expr Double
+      parSTLoss xs =
+        let outTab = runTensorST $ do
+              scaleRef <- newTRef (sumIx @(IxFin 16) (\i -> (xs ! i) * 0.05) + 1.0)
+              bufA <- newMTab xs
+              bufB <- newMTab (forIx @(IxFin 16) (\_ -> 0.0 :: Expr Double))
+              -- Step 1: disjoint parForST_ reading outer TRef + mutating thread-local TRef
+              parForST_ @(IxFin 16) $ \i -> do
+                loc <- newTRef (0.0 :: Expr Double)
+                v <- readMTab bufA i
+                writeTRef loc (v * v + 0.25 * v)
+                lv <- readTRef loc
+                sc <- readTRef scaleRef
+                writeMTab bufB i (lv * sc)
+              -- Step 2: colliding 2-point cyclic stencil parForST_ (triggers STAtomicAddMTab in rev!)
+              parForST_ @(IxFin 16) $ \i@(IxOrd iOrd) -> do
+                v0 <- readMTab bufB i
+                v1 <- readMTab bufB (IxOrd (select (iOrd .< 15) (iOrd + 1) 0))
+                writeMTab bufA i (0.6 * v0 + 0.4 * v1)
+              freezeMTab bufA
+         in sumIx @(IxFin 16) (\i -> (outTab ! i) * (castT (ixOrd i) * 0.1 + 0.5))
+      parSTGrad :: Tab (IxFin 16) (Expr Double) -> Tab (IxFin 16) (Expr Double)
+      parSTGrad = snd . valueAndGrad parSTLoss
+      v16 = VS.generate 16 (\i -> sin (fromIntegral (i + 1) * 0.4) * 0.5 + 0.2 :: Double)
+      parGradCu = concatMap (\(_, _, s) -> s) (showTensorFnCUDAWithLaunch (defaultCUDACompileConfig {cudaBlockSize = 8, cudaSingleKernel = True}) emptyDimEnv parSTGrad)
+  assertBool
+    ("Parallel STParFor AD with colliding stencil must emit atomicAdd in CUDA, got:\n" <> take 1500 parGradCu)
+    ("atomicAdd" `isInfixOf` parGradCu)
+  refPG <- runTensorIO defaultCompileConfig emptyDimEnv parSTGrad v16
+  -- Central finite-difference verification of exact gradients
+  let epsFD = 1e-6 :: Double
+  fdPG <-
+    VS.generateM 16 $ \idx -> do
+      let vp = v16 VS.// [(idx, (v16 VS.! idx) + epsFD)]
+          vm = v16 VS.// [(idx, (v16 VS.! idx) - epsFD)]
+      lp <- runTensorIO defaultCompileConfig emptyDimEnv (\t -> forIx @IxUnit (\_ -> parSTLoss t)) vp
+      lm <- runTensorIO defaultCompileConfig emptyDimEnv (\t -> forIx @IxUnit (\_ -> parSTLoss t)) vm
+      pure (((lp VS.! 0) - (lm VS.! 0)) / (2.0 * epsFD))
+  assertVecApprox "Parallel STParFor AD vs central finite differences" 1e-6 fdPG refPG
+  -- Parallel CPU C + CPU DejaFu + CUDAIO + CUDADejaFu race-freedom & parity!
+  gotPGC <- runTensorC defaultCBuildConfig parCfg emptyDimEnv parSTGrad v16
+  assertVecApprox "Parallel STParFor AD C parity" 1e-11 refPG gotPGC
+  (ePGCPU, _) <- runTensorDejaFu parCfg 4 emptyDimEnv parSTGrad v16
+  case ePGCPU of
+    Left cond -> assertFailure ("Parallel STParFor AD CPU DejaFu failed: " <> show cond)
+    Right gotDF -> assertVecApprox "Parallel STParFor AD CPU DejaFu parity" 1e-11 refPG gotDF
+  let cuCfgPG = defaultCUDACompileConfig {cudaBlockSize = 8, cudaSingleKernel = True}
+  gotPGCU <- runTensorCUDAIO cuCfgPG emptyDimEnv parSTGrad v16
+  assertVecApprox "Parallel STParFor AD CUDAIO parity" 1e-11 refPG gotPGCU
+  (ePGGPU, _) <- runTensorCUDADejaFu cuCfgPG emptyDimEnv parSTGrad v16
+  case ePGGPU of
+    Left cond -> assertFailure ("Parallel STParFor AD CUDADejaFu failed: " <> show cond)
+    Right gotDF -> assertVecApprox "Parallel STParFor AD CUDADejaFu parity" 1e-11 refPG gotDF

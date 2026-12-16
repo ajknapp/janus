@@ -63,7 +63,7 @@ import Janus.Examples.Common.Tensor (maxE)
 import Janus.Tensor
   ( Expr,
     IxDyn,
-    IxExpr (IxConst, IxOrd, IxPair),
+    IxExpr (IxConst, IxOrd, IxPair, IxUnit),
     IxFin,
     IxProd,
     IxSum,
@@ -85,6 +85,8 @@ import Janus.Tensor
     ixOrd,
     lit,
     logdetAndInvQuadForm,
+    quotT,
+    remT,
     select,
     solveTriangularLeft,
     solveTriangularVec,
@@ -340,12 +342,21 @@ runGaussianProcess opts cfg = do
           let th0Rec = adUnpackVec gpTemplate th0
               (l0, g0Rec) = valueAndGrad (gpNegMLL x y) th0Rec
               g0 = adPackVec @3 g0Rec
-              fdAt k =
-                let kE = lit (fromIntegral k :: Int64)
-                    tp = adUnpackVec gpTemplate (forIx @ParamIx (\i -> (th0 ! i) + select (ixOrd i .== kE) (lit eps) 0.0))
-                    tm = adUnpackVec gpTemplate (forIx @ParamIx (\i -> (th0 ! i) - select (ixOrd i .== kE) (lit eps) 0.0))
-                 in (gpNegMLL x y tp - gpNegMLL x y tm) / lit (2.0 * eps)
-              fdG = tabFromList @ParamIx [fdAt (0 :: Int), fdAt (1 :: Int), fdAt (2 :: Int)]
+              fdCtx = concatTab ctxT (th0 :: Tab ParamIx (Expr Double))
+              fdStep idx cTab dummySt =
+                let xC = forIx @TrainIx (\i -> cTab ! IxOrd (ixOrd i))
+                    yC = forIx @TrainIx (\i -> cTab ! IxOrd (32 + ixOrd i))
+                    kOrd = quotT idx 2
+                    delta = select (remT idx 2 .== 0) (lit eps) (negate (lit eps))
+                    thPert =
+                      adUnpackVec
+                        gpTemplate
+                        (forIx @ParamIx (\i -> (cTab ! IxOrd (64 + ixOrd i)) + select (ixOrd i .== kOrd) delta 0.0))
+                 in concatTab dummySt (forIx @IxUnit (const (gpNegMLL xC yC thPert)))
+              (_, fdVals) = iterateStepsWithCtx @(IxFin 6) fdStep fdCtx (forIx @IxUnit (const 0.0))
+              fdG =
+                forIx @ParamIx $ \(IxOrd k) ->
+                  ((fdVals ! IxPair (IxOrd (2 * k)) IxUnit) - (fdVals ! IxPair (IxOrd (2 * k + 1)) IxUnit)) / lit (2.0 * eps)
               (finSt, ds) = iterateStepsWithCtx @(IxDyn "Steps") (gpAdamStep (lit (gpLearningRate cfg))) ctxT stInit
               finTh = forIx @ParamIx (\j -> finSt ! IxPair (IxConst 0) j)
               finThRec = adUnpackVec gpTemplate finTh

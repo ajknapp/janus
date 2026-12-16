@@ -77,6 +77,7 @@ import Janus.Tensor
     forIx,
     fromStorageExpr,
     ind,
+    iterateStepsWithCtx,
     ixOrd,
     letTab,
     lit,
@@ -261,8 +262,8 @@ spectralKMeans qMat =
               embed ! IxPair maxFiedlerIx (IxConst 0),
               embed ! IxPair maxFiedlerIx (IxConst 1)
             ]
-      lloydStep :: VectorTab 4 (Expr Double) -> VectorTab 4 (Expr Double)
-      lloydStep cs =
+      lloydStep :: MatrixTab NPoints 2 (Expr Double) -> VectorTab 4 (Expr Double) -> VectorTab 4 (Expr Double)
+      lloydStep emb cs =
         let c00 = cs ! IxConst 0
             c01 = cs ! IxConst 1
             c10 = cs ! IxConst 2
@@ -272,8 +273,8 @@ spectralKMeans qMat =
                 forIx @IxUnit $ \_ ->
                   toStorageExpr $
                     foldMapIx @PtIx $ \i ->
-                      let e0 = embed ! IxPair i (IxConst 0)
-                          e1 = embed ! IxPair i (IxConst 1)
+                      let e0 = emb ! IxPair i (IxConst 0)
+                          e1 = emb ! IxPair i (IxConst 1)
                           d0 = (e0 - c00) * (e0 - c00) + (e1 - c01) * (e1 - c01)
                           d1 = (e0 - c10) * (e0 - c10) + (e1 - c11) * (e1 - c11)
                           is0 = d0 .<= d1
@@ -295,7 +296,11 @@ spectralKMeans qMat =
                   kmaS1x stats / cnt1,
                   kmaS1y stats / cnt1
                 ]
-      finalCs = iterate lloydStep initCentroids !! 12
+      (finalCs, _) =
+        iterateStepsWithCtx @(IxFin 12)
+          (\_ emb cs -> concatTab (lloydStep emb cs) (forIx @IxUnit (const 0.0)))
+          embed
+          initCentroids
       labelsOut =
         forIx @PtIx $ \i ->
           let e0 = embed ! IxPair i (IxConst 0)

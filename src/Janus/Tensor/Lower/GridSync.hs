@@ -533,6 +533,7 @@ stmtsReadMTabOnlyAtVar inits targetTid pv = all goS
           Just (SomeSTInit _ _ e) -> not (IS.member targetTid (exprReadMTabs e))
           Nothing -> True
       STWriteMTab _ _ ix e -> ixNoTarget ix && exprReadsMTabOnlyAtVar targetTid pv e
+      STAtomicAddMTab tid _ ix e -> tid /= targetTid && ixNoTarget ix && exprReadsMTabOnlyAtVar targetTid pv e
       STFor _ fv b ->
         if fv == pv
           then not (IS.member targetTid (fst (stmtsReadWriteMTabs inits b)))
@@ -553,6 +554,7 @@ stmtsWriteMTabOnlyAtVar inits targetTid pv = all goS
       STWriteMTab tid _ ix _
         | tid == targetTid -> isIxVarIdentity pv ix
         | otherwise -> True
+      STAtomicAddMTab tid _ _ _ -> tid /= targetTid
       STFor _ fv b ->
         if fv == pv
           then not (IS.member targetTid (snd (stmtsReadWriteMTabs inits b)))
@@ -616,6 +618,8 @@ stmtsReadWriteMTabs inits = foldl' step (IS.empty, IS.empty)
          in (IS.union rAcc rInit, IS.insert tid wAcc)
       STWriteMTab tid _ ix e ->
         (IS.union rAcc (IS.union (ixReadMTabs ix) (exprReadMTabs e)), IS.insert tid wAcc)
+      STAtomicAddMTab tid _ ix e ->
+        (IS.insert tid (IS.union rAcc (IS.union (ixReadMTabs ix) (exprReadMTabs e))), IS.insert tid wAcc)
       STFor _ _ b ->
         let (rB, wB) = stmtsReadWriteMTabs inits b
          in (IS.union rAcc rB, IS.union wAcc wB)
@@ -657,6 +661,8 @@ stmtsAccessLocs tgt dEnv inits = go (IM.empty, IM.empty)
                     STNewMTab tid sh _ -> stNewMTabAccessLocs inits tid (sixEvalSize dEnv sh)
                     STWriteMTab tid _ ix e ->
                       (stLocMapFromSet STLocThread0 (IS.union (ixReadMTabs ix) (exprReadMTabs e)), IM.singleton tid STLocThread0)
+                    STAtomicAddMTab tid _ ix e ->
+                      (stLocMapFromSet STLocThread0 (IS.insert tid (IS.union (ixReadMTabs ix) (exprReadMTabs e))), IM.singleton tid STLocThread0)
                     STParFor sh pv b -> stParForAccessLocs inits (sixEvalSize dEnv sh) pv b
                     STReduce _ _ _ e _ -> (stLocMapFromSet STLocArbitrary (exprReadMTabs e), IM.empty)
                     STContractUpdate _ mode sA sB sC _ -> stContractAccessLocs tgt mode sA sB sC
@@ -736,6 +742,10 @@ stStmtsExitState tgt dEnv inits cur stms@(s : rest) =
                   let rMap = stLocMapFromSet STLocThread0 (IS.union (ixReadMTabs ix) (exprReadMTabs e))
                       wMap = IM.singleton tid STLocThread0
                    in stSyncAfterLoc cur rMap wMap
+                STAtomicAddMTab tid _ ix e ->
+                  let rMap = stLocMapFromSet STLocThread0 (IS.insert tid (IS.union (ixReadMTabs ix) (exprReadMTabs e)))
+                      wMap = IM.singleton tid STLocThread0
+                   in stSyncAfterLoc cur rMap wMap
                 STParFor sh pv b ->
                   let (rMap, wMap) = stParForAccessLocs inits (sixEvalSize dEnv sh) pv b
                    in stSyncAfterLoc cur rMap wMap
@@ -809,6 +819,7 @@ isCoalesceableSerialST stmt =
       STWriteRef rid _ -> (IS.member rid loc, False)
       STNewMTab {} -> (False, False)
       STWriteMTab {} -> (True, True)
+      STAtomicAddMTab {} -> (True, True)
       STFor _ _ b -> checkList loc b
       STWhile _ b -> checkList loc b
       STWhen _ b -> checkList loc b
@@ -867,6 +878,7 @@ spanCoalesceableSerialST stms0 =
       STWriteRef rid _ -> (IS.member rid loc, False)
       STNewMTab {} -> (False, False)
       STWriteMTab {} -> (True, True)
+      STAtomicAddMTab {} -> (True, True)
       STFor _ _ b -> checkSerialList loc b
       STWhile _ b -> checkSerialList loc b
       STWhen _ b -> checkSerialList loc b
@@ -883,6 +895,7 @@ spanCoalesceableSerialST stms0 =
       STWriteRef rid e -> IS.insert rid (exprUsedRefs e)
       STNewMTab _ _ n -> nodeUsedRefs n
       STWriteMTab _ _ ix e -> IS.union (ixUsedRefs ix) (exprUsedRefs e)
+      STAtomicAddMTab _ _ ix e -> IS.union (ixUsedRefs ix) (exprUsedRefs e)
       STFor _ _ b -> stmtsUsedRefs b
       STWhile c b -> IS.union (exprUsedRefs c) (stmtsUsedRefs b)
       STWhen c b -> IS.union (exprUsedRefs c) (stmtsUsedRefs b)
@@ -1116,6 +1129,7 @@ iterStepScalarDigestsByName stepInputName root =
       STWriteRef _ e -> goExpr e
       STNewMTab _ _ n -> goNode n
       STWriteMTab _ _ ix e -> goIx ix >> goExpr e
+      STAtomicAddMTab _ _ ix e -> goIx ix >> goExpr e
       STFor _ _ ss -> mapM_ goST ss
       STWhile c ss -> goExpr c >> mapM_ goST ss
       STWhen c ss -> goExpr c >> mapM_ goST ss

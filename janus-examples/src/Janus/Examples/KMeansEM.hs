@@ -1,7 +1,11 @@
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE StandaloneDeriving #-}
 {-# LANGUAGE TypeApplications #-}
 
 -- | Full-Covariance 2D Gaussian Mixture Model (GMM) Expectation-Maximization
@@ -31,11 +35,13 @@ module Janus.Examples.KMeansEM
   )
 where
 
+import Data.Functor.Identity (Identity)
 import Data.Int (Int64)
 import Data.List (permutations)
 import Data.Maybe (fromMaybe)
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
+import GHC.Generics (Generic)
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
     ensureOutputDir,
@@ -52,10 +58,12 @@ import Janus.Examples.Common.Tensor (maxE)
 import Janus.Tensor
   ( Expr,
     IxDyn,
-    IxExpr (IxConst, IxOrd, IxPair),
+    IxExpr (IxConst, IxOrd, IxPair, IxUnit),
     IxFin,
     IxProd,
     IxSum,
+    IxUnit,
+    JanusStruct,
     LogSR,
     MatrixTab,
     Tab,
@@ -65,16 +73,18 @@ import Janus.Tensor
     concatTab,
     contractWith,
     emptyDimEnv,
+    foldMapIx,
     forIx,
+    fromStorageExpr,
     ind,
     iterateStepsWithCtx,
+    letTab,
     lit,
-    matmul,
     select,
     sumIx,
     sumOver,
     tabFromList,
-    transposeTab,
+    toStorageExpr,
     (!),
     (.==),
     (:&:) (..),
@@ -177,8 +187,64 @@ logJointMatrix pts st =
         quad = (syy * dx * dx - 2.0 * sxy * dx * dy + sxx * dy * dy) / det
      in log piK - 0.5 * (lit (2.0 * log (2.0 * pi)) + log det + quad)
 
--- | Single exact EM iteration (E-step via 'logSumExpIx' + BLIS GEMM M-step
--- over sufficient statistics @[1, x, y, x^2, x*y, y^2]@) for 'runIterateWithCtx'.
+-- | Single-pass HKD 'JanusStruct' monoid accumulating total log-likelihood and
+-- all @3 x 6 = 18@ cluster sufficient statistics in one parallel 'foldMapIx'
+-- reduction over all 256 points (eliminating 6x redundant @exp@/@log@ work).
+data GMMSuff f = GMMSuff
+  { gsLL :: !(f Double),
+    gsN0 :: !(f Double),
+    gsSx0 :: !(f Double),
+    gsSy0 :: !(f Double),
+    gsSxx0 :: !(f Double),
+    gsSxy0 :: !(f Double),
+    gsSyy0 :: !(f Double),
+    gsN1 :: !(f Double),
+    gsSx1 :: !(f Double),
+    gsSy1 :: !(f Double),
+    gsSxx1 :: !(f Double),
+    gsSxy1 :: !(f Double),
+    gsSyy1 :: !(f Double),
+    gsN2 :: !(f Double),
+    gsSx2 :: !(f Double),
+    gsSy2 :: !(f Double),
+    gsSxx2 :: !(f Double),
+    gsSxy2 :: !(f Double),
+    gsSyy2 :: !(f Double)
+  }
+  deriving stock (Generic)
+
+deriving stock instance Eq (GMMSuff Identity)
+
+instance JanusStruct GMMSuff
+
+instance Semigroup (GMMSuff Expr) where
+  a <> b =
+    GMMSuff
+      (gsLL a + gsLL b)
+      (gsN0 a + gsN0 b)
+      (gsSx0 a + gsSx0 b)
+      (gsSy0 a + gsSy0 b)
+      (gsSxx0 a + gsSxx0 b)
+      (gsSxy0 a + gsSxy0 b)
+      (gsSyy0 a + gsSyy0 b)
+      (gsN1 a + gsN1 b)
+      (gsSx1 a + gsSx1 b)
+      (gsSy1 a + gsSy1 b)
+      (gsSxx1 a + gsSxx1 b)
+      (gsSxy1 a + gsSxy1 b)
+      (gsSyy1 a + gsSyy1 b)
+      (gsN2 a + gsN2 b)
+      (gsSx2 a + gsSx2 b)
+      (gsSy2 a + gsSy2 b)
+      (gsSxx2 a + gsSxx2 b)
+      (gsSxy2 a + gsSxy2 b)
+      (gsSyy2 a + gsSyy2 b)
+
+instance Monoid (GMMSuff Expr) where
+  mempty = GMMSuff 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+
+-- | Single exact EM iteration fusing E-step log-responsibilities and M-step
+-- sufficient statistics into ONE parallel 256-thread 'foldMapIx' reduction.
 emStepKernel ::
   Expr Double ->
   Expr Int64 ->
@@ -186,32 +252,112 @@ emStepKernel ::
   Tab GMMState (Expr Double) ->
   Tab (IxSum GMMState GMMDiag) (Expr Double)
 emStepKernel reg _ pts st =
-  let lj = logJointMatrix pts st
-      logNorms = contractWith @LogSR $ \i -> sumOver $ \k -> ind lj i k
-      totalLL = sumIx @PtIx (logNorms !)
-      resp =
-        forIx @(IxProd PtIx ClustIx) $ \(IxPair i k) ->
-          exp ((lj ! IxPair i k) - (logNorms ! i))
-      -- Sufficient-statistic feature matrix [NPoints, 6]: [1, x, y, x^2, x*y, y^2]
-      feats :: MatrixTab NPoints 6 (Expr Double)
-      feats =
-        forIx @(IxProd PtIx (IxFin 6)) $ \(IxPair i (IxOrd col)) ->
-          let x = pts ! IxPair i (IxConst 0)
-              y = pts ! IxPair i (IxConst 1)
-           in select
-                (col .== 0)
-                1.0
-                ( select
-                    (col .== 1)
-                    x
-                    ( select
-                        (col .== 2)
-                        y
-                        (select (col .== 3) (x * x) (select (col .== 4) (x * y) (y * y)))
-                    )
-                )
-      -- Single BLIS GEMM [3, 256] x [256, 6] -> [3, 6] sufficient statistics
-      suff = matmul (transposeTab resp) feats
+  let cLog2Pi = lit (2.0 * log (2.0 * pi))
+      -- Precompute per-cluster precision & log-normalization constants once (3 clusters, not 768x!)
+      clustPre =
+        letTab $
+          forIx @(IxProd ClustIx (IxFin 6)) $ \(IxPair k (IxOrd slot)) ->
+            let piK = maxE 1.0e-12 (st ! IxPair k (IxConst 0))
+                mx = st ! IxPair k (IxConst 1)
+                my = st ! IxPair k (IxConst 2)
+                sxx = maxE 1.0e-6 (st ! IxPair k (IxConst 3))
+                sxy = st ! IxPair k (IxConst 4)
+                syy = maxE 1.0e-6 (st ! IxPair k (IxConst 5))
+                det = maxE 1.0e-10 (sxx * syy - sxy * sxy)
+                invDet = 1.0 / det
+                logNormC = log piK - 0.5 * (cLog2Pi + log det)
+             in select
+                  (slot .== 0)
+                  mx
+                  ( select
+                      (slot .== 1)
+                      my
+                      ( select
+                          (slot .== 2)
+                          (syy * invDet)
+                          (select (slot .== 3) (sxy * invDet) (select (slot .== 4) (sxx * invDet) logNormC))
+                      )
+                  )
+      evalLJ k x y =
+        let mx = clustPre ! IxPair (IxConst k) (IxConst 0)
+            my = clustPre ! IxPair (IxConst k) (IxConst 1)
+            p00 = clustPre ! IxPair (IxConst k) (IxConst 2)
+            p01 = clustPre ! IxPair (IxConst k) (IxConst 3)
+            p11 = clustPre ! IxPair (IxConst k) (IxConst 4)
+            lnc = clustPre ! IxPair (IxConst k) (IxConst 5)
+            dx = x - mx
+            dy = y - my
+            quad = p00 * dx * dx - 2.0 * p01 * dx * dy + p11 * dy * dy
+         in lnc - 0.5 * quad
+      suffTab =
+        letTab $
+          forIx @IxUnit $ \_ ->
+            toStorageExpr $
+              foldMapIx @PtIx $ \i ->
+                let x = pts ! IxPair i (IxConst 0)
+                    y = pts ! IxPair i (IxConst 1)
+                    xx = x * x
+                    xy = x * y
+                    yy = y * y
+                    l0 = evalLJ 0 x y
+                    l1 = evalLJ 1 x y
+                    l2 = evalLJ 2 x y
+                    m = maxE l0 (maxE l1 l2)
+                    e0 = exp (l0 - m)
+                    e1 = exp (l1 - m)
+                    e2 = exp (l2 - m)
+                    sE = e0 + e1 + e2
+                    invSE = 1.0 / sE
+                    ll = m + log sE
+                    r0 = e0 * invSE
+                    r1 = e1 * invSE
+                    r2 = e2 * invSE
+                 in GMMSuff
+                      ll
+                      r0
+                      (r0 * x)
+                      (r0 * y)
+                      (r0 * xx)
+                      (r0 * xy)
+                      (r0 * yy)
+                      r1
+                      (r1 * x)
+                      (r1 * y)
+                      (r1 * xx)
+                      (r1 * xy)
+                      (r1 * yy)
+                      r2
+                      (r2 * x)
+                      (r2 * y)
+                      (r2 * xx)
+                      (r2 * xy)
+                      (r2 * yy)
+      sf = fromStorageExpr (suffTab ! IxUnit)
+      totalLL = gsLL sf
+      suff =
+        letTab $
+          forIx @(IxProd ClustIx (IxFin 6)) $ \(IxPair (IxOrd k) (IxOrd f)) ->
+            let pick c0 c1 c2 = select (k .== 0) c0 (select (k .== 1) c1 c2)
+             in select
+                  (f .== 0)
+                  (pick (gsN0 sf) (gsN1 sf) (gsN2 sf))
+                  ( select
+                      (f .== 1)
+                      (pick (gsSx0 sf) (gsSx1 sf) (gsSx2 sf))
+                      ( select
+                          (f .== 2)
+                          (pick (gsSy0 sf) (gsSy1 sf) (gsSy2 sf))
+                          ( select
+                              (f .== 3)
+                              (pick (gsSxx0 sf) (gsSxx1 sf) (gsSxx2 sf))
+                              ( select
+                                  (f .== 4)
+                                  (pick (gsSxy0 sf) (gsSxy1 sf) (gsSxy2 sf))
+                                  (pick (gsSyy0 sf) (gsSyy1 sf) (gsSyy2 sf))
+                              )
+                          )
+                      )
+                  )
       nextSt =
         forIx @GMMState $ \(IxPair k (IxOrd f)) ->
           let nk = maxE 1.0e-9 (suff ! IxPair k (IxConst 0))
@@ -241,7 +387,7 @@ predictAndLogLikKernel ::
   Tab GMMState (Expr Double) ->
   Tab (IxSum PtIx GMMDiag) (Expr Double)
 predictAndLogLikKernel pts st =
-  let lj = logJointMatrix pts st
+  let lj = letTab (logJointMatrix pts st)
       logNorms = contractWith @LogSR $ \i -> sumOver $ \k -> ind lj i k
       totalLL = sumIx @PtIx (logNorms !)
       preds = forIx @PtIx (\i -> castT (argmaxIx @ClustIx (\k -> lj ! IxPair i k)))

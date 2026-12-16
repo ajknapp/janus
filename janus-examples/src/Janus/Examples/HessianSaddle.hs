@@ -57,6 +57,7 @@ import Janus.Tensor
     IxFin,
     IxProd,
     IxSum,
+    IxUnit,
     MatrixTab,
     Tab,
     VectorTab,
@@ -67,6 +68,8 @@ import Janus.Tensor
     emptyDimEnv,
     forIx,
     iterateSteps,
+    iterateStepsWithCtx,
+    ixOrd,
     lit,
     select,
     tabFromList,
@@ -185,8 +188,9 @@ dualCriticalStep ::
   Tab DualSearchState (Expr Double) ->
   Tab (IxSum DualSearchState DualSearchDiag) (Expr Double)
 dualCriticalStep stepCap _ st =
-  let stepOne isSaddle pt =
-        let jet = evalJetAndSpec pt
+  let stepMode mode stCtx dummy =
+        let pt = forIx @Ix2 (\c -> stCtx ! IxPair (IxOrd mode) c)
+            jet = evalJetAndSpec pt
             e = jet ! IxOrd 0
             gx = jet ! IxOrd 1
             gy = jet ! IxOrd 2
@@ -200,10 +204,9 @@ dualCriticalStep stepCap _ st =
             done = gNorm .< 1.0e-10
             g1 = gx * q1x + gy * q1y
             g2 = gx * q2x + gy * q2y
-            s1 =
-              if isSaddle
-                then negate (g1 / select (l1 .< -1.0e-4) l1 (negate (maxE 0.5 (abs l1))))
-                else negate (g1 / maxE 0.5 (abs l1))
+            s1Sad = negate (g1 / select (l1 .< -1.0e-4) l1 (negate (maxE 0.5 (abs l1))))
+            s1Min = negate (g1 / maxE 0.5 (abs l1))
+            s1 = select (mode .== 1) s1Sad s1Min
             s2 = negate (g2 / select (l2 .> 1.0e-4) l2 (maxE 0.5 (abs l2)))
             dxRaw = s1 * q1x + s2 * q2x
             dyRaw = s1 * q1y + s2 * q2y
@@ -211,13 +214,11 @@ dualCriticalStep stepCap _ st =
             scale = select (nrm .> stepCap) (stepCap / maxE 1.0e-30 nrm) 1.0
             nx = select done (pt ! IxConst 0) ((pt ! IxConst 0) + dxRaw * scale)
             ny = select done (pt ! IxConst 1) ((pt ! IxConst 1) + dyRaw * scale)
-         in (tabFromList @Ix2 [nx, ny], tabFromList @(IxFin 6) [pt ! IxConst 0, pt ! IxConst 1, e, gNorm, l1, l2])
-      ptMin = forIx @Ix2 (\c -> st ! IxPair (IxConst 0) c)
-      ptSad = forIx @Ix2 (\c -> st ! IxPair (IxConst 1) c)
-      (nextMin, diagMin) = stepOne False ptMin
-      (nextSad, diagSad) = stepOne True ptSad
-      nextSt = forIx @DualSearchState (\(IxPair (IxOrd r) c) -> select (r .== 0) (nextMin ! c) (nextSad ! c))
-      diag = forIx @DualSearchDiag (\(IxPair (IxOrd r) c) -> select (r .== 0) (diagMin ! c) (diagSad ! c))
+            packed = tabFromList @(IxFin 8) [nx, ny, pt ! IxConst 0, pt ! IxConst 1, e, gNorm, l1, l2]
+         in concatTab dummy packed
+      (_, bothOut) = iterateStepsWithCtx @Ix2 stepMode st (forIx @IxUnit (const 0.0))
+      nextSt = forIx @DualSearchState (\(IxPair r c) -> bothOut ! IxPair r (IxOrd (ixOrd c)))
+      diag = forIx @DualSearchDiag (\(IxPair r c) -> bothOut ! IxPair r (IxOrd (2 + ixOrd c)))
    in concatTab nextSt diag
 
 runHessianSaddle :: CommonOpts -> HessianSaddleConfig -> IO HessianSaddleResult
@@ -239,15 +240,14 @@ runHessianSaddle opts cfg = do
       ( \pr v s0 ->
           let pOut = probeHessianBundle pr v
               (finSt, sDiags) = iterateSteps @(IxDyn "Steps") (dualCriticalStep (lit (hscStepCap cfg))) s0
-              evalD r =
-                let pt = forIx @Ix2 (\c -> finSt ! IxPair (IxConst r) c)
+              evalStep r stCtx dummy =
+                let pt = forIx @Ix2 (\c -> stCtx ! IxPair (IxOrd r) c)
                     jet = evalJetAndSpec pt
                     gx = jet ! IxOrd 1
                     gy = jet ! IxOrd 2
-                 in tabFromList @(IxFin 6) [pt ! IxConst 0, pt ! IxConst 1, jet ! IxOrd 0, sqrt (gx * gx + gy * gy), jet ! IxOrd 3, jet ! IxOrd 4]
-              d0 = evalD 0
-              d1 = evalD 1
-              fDiag = forIx @DualSearchDiag (\(IxPair (IxOrd r) c) -> select (r .== 0) (d0 ! c) (d1 ! c))
+                    row = tabFromList @(IxFin 6) [pt ! IxConst 0, pt ! IxConst 1, jet ! IxOrd 0, sqrt (gx * gx + gy * gy), jet ! IxOrd 3, jet ! IxOrd 4]
+                 in concatTab dummy row
+              (_, fDiag) = iterateStepsWithCtx @Ix2 evalStep finSt (forIx @IxUnit (const 0.0))
            in pOut :&: sDiags :&: fDiag :&: mullerBrownGrid
       )
       probe

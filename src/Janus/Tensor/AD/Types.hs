@@ -1114,6 +1114,7 @@ normalizeCustomADNodeWith isAtomic normFn rootNode =
       STWriteRef r e -> STWriteRef r <$> goE e
       STNewMTab t s n -> STNewMTab t s <$> goN n
       STWriteMTab t s ix e -> STWriteMTab t s <$> goIxN ix <*> goE e
+      STAtomicAddMTab t s ix e -> STAtomicAddMTab t s <$> goIxN ix <*> goE e
       STFor s v body -> STFor s v <$> mapM goSTN body
       STWhile c body -> STWhile <$> goE c <*> mapM goSTN body
       STWhen c body -> STWhen <$> goE c <*> mapM goSTN body
@@ -1374,6 +1375,7 @@ goST = \case
   STWriteRef _ e -> goExpr e
   STNewMTab {} -> pure ()
   STWriteMTab _ _ ix e -> goIx ix >> goExpr e
+  STAtomicAddMTab _ _ ix e -> goIx ix >> goExpr e
   STFor _ v body -> bumpMV v >> mapM_ goST body
   STWhile c body -> goExpr c >> mapM_ goST body
   STWhen c body -> goExpr c >> mapM_ goST body

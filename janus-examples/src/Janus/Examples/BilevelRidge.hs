@@ -84,6 +84,7 @@ import Janus.Tensor
     iterateStepsWithCtx,
     iterateStepsWithHNodes,
     ixOrd,
+    letTab,
     lit,
     matmul,
     matvec,
@@ -371,21 +372,25 @@ runBilevelRidge opts cfg = do
       bCfg
       dEnv
       ( \x y xV yV r0 v ctxT ->
-          let w0 = innerSolveImplicit x y r0
+          let w0 = letTab (innerSolveImplicit x y r0)
               sGrad = innerGradW x y r0 w0
               eGrad = grad (stationaryEnergy x y) r0
               eHvp = hvp (stationaryEnergy x y) r0 v
               eLap = forIx @IxUnit (\_ -> laplacian (stationaryEnergy x y) r0)
               eHess = hessian (stationaryEnergy x y) r0
-              rPlusG = forIx @FeatIx (\i -> (r0 ! i) + lit epsG * (v ! i))
-              rMinusG = forIx @FeatIx (\i -> (r0 ! i) - lit epsG * (v ! i))
-              rPlusH = forIx @FeatIx (\i -> (r0 ! i) + lit epsH * (v ! i))
-              rMinusH = forIx @FeatIx (\i -> (r0 ! i) - lit epsH * (v ! i))
-              fp = stationaryEnergy x y rPlusG
-              fm = stationaryEnergy x y rMinusG
-              gp = grad (stationaryEnergy x y) rPlusH
-              gm = grad (stationaryEnergy x y) rMinusH
-              fdB = concatTab (tabFromList @(IxFin 2) [fp, fm]) (concatTab gp gm)
+              fdCtx = concatTab (concatTab (reshapeTab @(IxFin 144) x) y) (concatTab r0 v)
+              fdStep idx cTab dummySt =
+                let xC = reshapeTab @(IxProd TrIx FeatIx) (sliceTab @(IxFin 144) 0 cTab)
+                    yC = sliceTab @TrIx 144 cTab
+                    rC = sliceTab @FeatIx 168 cTab
+                    vC = sliceTab @FeatIx 174 cTab
+                    sgn = select (idx .== 0) (1.0 :: Expr Double) (-1.0)
+                    rG = forIx @FeatIx (\i -> (rC ! i) + sgn * lit epsG * (vC ! i))
+                    rH = forIx @FeatIx (\i -> (rC ! i) + sgn * lit epsH * (vC ! i))
+                    fdVal = stationaryEnergy xC yC rG
+                    gdVal = grad (stationaryEnergy xC yC) rH
+                 in concatTab dummySt (concatTab (forIx @IxUnit (const fdVal)) gdVal)
+              (_, fdB) = iterateStepsWithCtx @(IxFin 2) fdStep fdCtx (forIx @IxUnit (const 0.0))
               st0 = forIx @BilevelState (\(IxPair (IxOrd k) j) -> select (k .== 0) (r0 ! j) 0.0)
               (finSt, ds) = iterateStepsWithCtx @(IxDyn "Steps") (bilevelAdamStep (lit (bcLearningRate cfg))) ctxT st0
               fRho = forIx @FeatIx (\j -> finSt ! IxPair (IxConst 0) j)
@@ -404,8 +409,8 @@ runBilevelRidge opts cfg = do
   let statNorm = sqrt (VS.sum (VS.map (\x -> x * x) statGrad))
       envLap = envLapVec VS.! 0
       fpDir = fdBatchOut VS.! 0
-      fmDir = fdBatchOut VS.! 1
-      gp = VS.slice 2 6 fdBatchOut
+      gp = VS.slice 1 6 fdBatchOut
+      fmDir = fdBatchOut VS.! 7
       gm = VS.slice 8 6 fdBatchOut
       fdDirDeriv = (fpDir - fmDir) / (2.0 * epsG)
       adDirDeriv = VS.sum (VS.zipWith (*) envGrad vDir)

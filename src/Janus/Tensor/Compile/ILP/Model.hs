@@ -915,6 +915,7 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
             initMult = mult * (srcSz / fromIntegral (max 1 dstElems))
         pure [(srcId, False, True, initMult, 0.0, Nothing, RoleSTInit tid)]
       STWriteMTab _ _ ix e -> (<>) <$> collectIxDeps Nothing mult ix <*> collectExprDeps Nothing mult e
+      STAtomicAddMTab _ _ ix e -> (<>) <$> collectIxDeps Nothing mult ix <*> collectExprDeps Nothing mult e
       STFor sh v body -> do
         bumpMaxVar v
         let sz = fromIntegral (max 1 (evalSIxSafe defDyn dEnv sh))
@@ -3288,6 +3289,7 @@ reconstructClusters cfg cidBase fg dec chosenContractCtc nodeFlops =
             STWriteRef r e -> STWriteRef r <$> go Nothing e
             s@(STNewMTab {}) -> pure s
             STWriteMTab t s ix e -> STWriteMTab t s <$> goIx Nothing ix <*> go Nothing e
+            STAtomicAddMTab t s ix e -> STAtomicAddMTab t s <$> goIx Nothing ix <*> go Nothing e
             STFor s v body -> STFor s v <$> mapM goST body
             STWhile c body -> STWhile <$> go Nothing c <*> mapM goST body
             STWhen c body -> STWhen <$> go Nothing c <*> mapM goST body
@@ -3731,6 +3733,10 @@ reconstructClusters cfg cidBase fg dec chosenContractCtc nodeFlops =
               ix' <- rewriteIxOnly aid ix
               e' <- rewriteExpr aid Nothing IM.empty e
               pure (STWriteMTab t s ix' e', IM.empty)
+            STAtomicAddMTab t s ix e -> do
+              ix' <- rewriteIxOnly aid ix
+              e' <- rewriteExpr aid Nothing IM.empty e
+              pure (STAtomicAddMTab t s ix' e', IM.empty)
             STFor s v body -> do
               (b', m) <- rewriteSTProgram aid body
               pure (STFor s v b', m)

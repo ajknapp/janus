@@ -863,6 +863,18 @@ dofSTStmtM env = \case
             STWriteMTab tid sh ix pE
           ]
       Nothing -> pure [STWriteMTab tid sh ix e]
+  STAtomicAddMTab tid sh ix (e :: RawExpr b) ->
+    case eqT @a @b of
+      Just Refl -> do
+        (pE, gFn, sE) <- dofExprM env e
+        rVar <- allocDOFVar
+        let srSh = six @r
+        pure
+          [ STAtomicAddMTab (tid + deSTSOff env) sh ix sE,
+            STFor srSh rVar [STAtomicAddMTab (tid + deSTGOff env) (SIxProd srSh sh) (RIxPair (RIxVar rVar srSh) ix) (gFn (RIxVar rVar srSh))],
+            STAtomicAddMTab tid sh ix pE
+          ]
+      Nothing -> pure [STAtomicAddMTab tid sh ix e]
   STFor sh v body -> do
     body' <- concat <$> mapM (dofSTStmtM env) body
     pure [STFor sh v body']

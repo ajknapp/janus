@@ -84,9 +84,11 @@ ctcLoss targets logits =
   let yPrimeList = expandTargets targets
       yPrimeTab = tabFromList @s (map (lit . fromIntegral) yPrimeList :: [Expr Int64])
       canSkip2Tab = tabFromList @s (map (\b -> if b then trueT else falseT) (canSkip2Flags yPrimeList))
-      lseRow = contractWith @LogSR $ \tIx -> sumOver $ \vIx -> ind2 logits tIx vIx
-      logProbs = forIx @(IxProd t v) $ \tv@(IxPair tIx _) ->
-        (logits ! tv) - (lseRow ! tIx)
+      lseRow = letTab (contractWith @LogSR $ \tIx -> sumOver $ \vIx -> ind2 logits tIx vIx)
+      logProbs =
+        letTab $
+          forIx @(IxProd t v) $ \tv@(IxPair tIx _) ->
+            (logits ! tv) - (lseRow ! tIx)
       emit = forIx @(IxProd t s) $ \(IxPair tIx sIx) ->
         logProbs ! IxPair tIx (IxOrd (yPrimeTab ! sIx))
       sSize = shapeSize @s

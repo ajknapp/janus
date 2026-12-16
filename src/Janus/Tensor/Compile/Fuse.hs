@@ -235,6 +235,7 @@ countMultiNodeUses roots =
     goST (STWriteRef _ e) = goE e
     goST (STNewMTab _ _ n) = visitChild n
     goST (STWriteMTab _ _ ix e) = goIx ix >> goE e
+    goST (STAtomicAddMTab _ _ ix e) = goIx ix >> goE e
     goST (STFor _ _ b) = mapM_ goST b
     goST (STWhile c b) = goE c >> mapM_ goST b
     goST (STWhen c b) = goE c >> mapM_ goST b
@@ -554,6 +555,7 @@ fuseWithCounts cfg useCounts = goNode
       STWriteRef r e -> STWriteRef r <$> goExpr e
       STNewMTab t s n -> STNewMTab t s <$> goNode n
       STWriteMTab t s ix e -> STWriteMTab t s <$> goIx ix <*> goExpr e
+      STAtomicAddMTab t s ix e -> STAtomicAddMTab t s <$> goIx ix <*> goExpr e
       STFor s v body -> STFor s v <$> mapM goSTStmt body
       STWhile c body -> STWhile <$> goExpr c <*> mapM goSTStmt body
       STWhen c body -> STWhen <$> goExpr c <*> mapM goSTStmt body
@@ -1000,6 +1002,7 @@ canonicalizeMultiForILP roots0 =
       STWriteRef r e -> (: []) . STWriteRef r <$> goExpr e
       STNewMTab t s n -> (: []) . STNewMTab t s <$> goNode n
       STWriteMTab t s ix e -> (\ix' e' -> [STWriteMTab t s ix' e']) <$> goIx ix <*> goExpr e
+      STAtomicAddMTab t s ix e -> (\ix' e' -> [STAtomicAddMTab t s ix' e']) <$> goIx ix <*> goExpr e
       STFor s v body -> (: []) . STFor s v <$> goSTList body
       STWhile c body -> (\c' b' -> [STWhile c' b']) <$> goExpr c <*> goSTList body
       STWhen c body -> do
@@ -1236,6 +1239,7 @@ alphaCanonicalizeMulti roots0 =
       STWriteRef r e -> STWriteRef r <$> goExprChildren e
       STNewMTab t s n -> STNewMTab t s <$> goNode n
       STWriteMTab t s ix e -> STWriteMTab t s <$> goIxChildren ix <*> goExprChildren e
+      STAtomicAddMTab t s ix e -> STAtomicAddMTab t s <$> goIxChildren ix <*> goExprChildren e
       STFor s v body -> STFor s v <$> mapM goSTChildren body
       STWhile c body -> STWhile <$> goExprChildren c <*> mapM goSTChildren body
       STWhen c body -> STWhen <$> goExprChildren c <*> mapM goSTChildren body
@@ -1562,6 +1566,10 @@ alphaCanonicalizeMulti roots0 =
         ix' <- renIx cm ixEnv scEnv rEnv mEnv ix
         e' <- renExpr cm ixEnv scEnv rEnv mEnv e
         pure (STWriteMTab (IM.findWithDefault t t mEnv) s ix' e', rEnv, mEnv)
+      STAtomicAddMTab t s ix e -> do
+        ix' <- renIx cm ixEnv scEnv rEnv mEnv ix
+        e' <- renExpr cm ixEnv scEnv rEnv mEnv e
+        pure (STAtomicAddMTab (IM.findWithDefault t t mEnv) s ix' e', rEnv, mEnv)
       STFor s v body -> do
         v' <- allocVar
         (body', _, _) <- withFreshExprMemo (renSTBlock cm (IM.insert v v' ixEnv) scEnv rEnv mEnv body)
@@ -1691,6 +1699,7 @@ exprUsesScalarVar targetV root = fst (runState (goE root) Set.empty)
       STWriteRef _ e -> goE e
       STNewMTab _ _ initN -> goNode initN
       STWriteMTab _ _ ix e -> orM (goIx ix) (goE e)
+      STAtomicAddMTab _ _ ix e -> orM (goIx ix) (goE e)
       STFor _ _ body -> anyM goST body
       STWhile c body -> orM (goE c) (anyM goST body)
       STWhen c body -> orM (goE c) (anyM goST body)
@@ -1963,6 +1972,7 @@ freeVarsSTM = \case
   STWriteRef _ e -> freeVarsExprM e
   STNewMTab _ _ n -> freeVarsNodeM n
   STWriteMTab _ _ ix e -> mergeFV <$> freeVarsIxM ix <*> freeVarsExprM e
+  STAtomicAddMTab _ _ ix e -> mergeFV <$> freeVarsIxM ix <*> freeVarsExprM e
   STFor _ v body -> delIx v . foldl mergeFV emptyFV <$> mapM freeVarsSTM body
   STWhile c body -> mergeFV <$> freeVarsExprM c <*> (foldl mergeFV emptyFV <$> mapM freeVarsSTM body)
   STWhen c body -> mergeFV <$> freeVarsExprM c <*> (foldl mergeFV emptyFV <$> mapM freeVarsSTM body)
@@ -2244,6 +2254,7 @@ substIxVarM freeIx freeSc mTarget0 repl ixRen0 scRen0 = go mTarget0 ixRen0 scRen
       STWriteRef r e -> STWriteRef r <$> go mTarget ixRen scRen e
       STNewMTab t s n -> STNewMTab t s <$> goNode mTarget ixRen scRen n
       STWriteMTab t s ix e -> STWriteMTab t s <$> goIx mTarget ixRen scRen ix <*> go mTarget ixRen scRen e
+      STAtomicAddMTab t s ix e -> STAtomicAddMTab t s <$> goIx mTarget ixRen scRen ix <*> go mTarget ixRen scRen e
       STFor s v body ->
         if mTarget == Just v && IM.null ixRen && IM.null scRen
           then pure (STFor s v body)

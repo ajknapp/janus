@@ -77,8 +77,10 @@ import Janus.Tensor
     emptyDimEnv,
     forIx,
     ind,
+    ind1,
     ind2,
     iterateSteps,
+    letTab,
     lit,
     select,
     sumIx,
@@ -209,14 +211,23 @@ waveAnsatzBatch ::
   Tab dom (Expr Double) ->
   Tab dom (Expr Double)
 waveAnsatzBatch (WaveParams (ADTab w1) (ADTab b1) (ADTab w2) (ADExpr b2)) ts xs =
-  let hid :: Tab (IxProd dom (IxFin NHid)) (Expr Double)
-      hid =
-        forIx $ \(IxPair p h) ->
-          let tn = 2.0 * (ts ! p) - 1.0
-              xn = 2.0 * (xs ! p) - 1.0
-              w1t = w1 ! IxPair h (IxConst 0)
-              w1x = w1 ! IxPair h (IxConst 1)
-           in tanh (w1t * tn + w1x * xn + (b1 ! h))
+  let feats :: Tab (IxProd dom (IxFin 2)) (Expr Double)
+      feats =
+        forIx $ \(IxPair p (IxOrd k)) ->
+          select (k .== 0) (2.0 * (ts ! p) - 1.0) (2.0 * (xs ! p) - 1.0)
+      onesDom :: Tab dom (Expr Double)
+      onesDom = forIx @dom (\_ -> (1.0 :: Expr Double))
+      lin1 :: Tab (IxProd dom (IxFin NHid)) (Expr Double)
+      lin1 =
+        contract $ \(p :: Axis dom) (h :: Axis (IxFin NHid)) ->
+          sumOver $ \(k :: Axis (IxFin 2)) ->
+            ind2 feats p k .* ind w1 h k
+      b1Mat :: Tab (IxProd dom (IxFin NHid)) (Expr Double)
+      b1Mat =
+        contract $ \(p :: Axis dom) (h :: Axis (IxFin NHid)) ->
+          ind1 onesDom p .* ind b1 h
+      hid :: Tab (IxProd dom (IxFin NHid)) (Expr Double)
+      hid = letTab $ forIx $ \ph -> tanh ((lin1 ! ph) + (b1Mat ! ph))
       mlpProj :: Tab dom (Expr Double)
       mlpProj =
         contract $ \(p :: Axis dom) ->

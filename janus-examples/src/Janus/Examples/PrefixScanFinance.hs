@@ -50,7 +50,6 @@ module Janus.Examples.PrefixScanFinance
 where
 
 import Data.Functor.Identity (Identity)
-import Data.Int (Int64)
 import Data.Maybe (fromMaybe)
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
@@ -77,6 +76,7 @@ import Janus.Tensor
     MatrixTab,
     Tab,
     VectorTab,
+    assocScan,
     concatTab,
     contract,
     emptyDimEnv,
@@ -85,7 +85,6 @@ import Janus.Tensor
     ixOrd,
     koggeStoneAffineScan,
     koggeStoneScan,
-    letTab,
     lit,
     log1pT,
     matmul,
@@ -101,7 +100,6 @@ import Janus.Tensor
     (.&&),
     (.==),
     (.>),
-    (.>=),
     (:&:) (..),
   )
 import Janus.Tensor.AD (grad)
@@ -338,10 +336,46 @@ portfolioUtility ewmaLam riskAv retMat weights =
       sumVar = sumIx @DayIx (ewmaVar !)
    in termLogRet - 0.5 * riskAv * sumVar
 
+-- | 8-lane shared-decay affine monoid for single-pass parallel FD EWMA scan
+-- across all 8 perturbed portfolios simultaneously.
+data Affine8 f = Affine8
+  { a8A :: !(f Double),
+    a8B0 :: !(f Double),
+    a8B1 :: !(f Double),
+    a8B2 :: !(f Double),
+    a8B3 :: !(f Double),
+    a8B4 :: !(f Double),
+    a8B5 :: !(f Double),
+    a8B6 :: !(f Double),
+    a8B7 :: !(f Double)
+  }
+  deriving stock (Generic)
+
+deriving stock instance Eq (Affine8 Identity)
+
+instance JanusStruct Affine8
+
+instance Semigroup (Affine8 Expr) where
+  l <> r =
+    let ar = a8A r
+     in Affine8
+          (ar * a8A l)
+          (ar * a8B0 l + a8B0 r)
+          (ar * a8B1 l + a8B1 r)
+          (ar * a8B2 l + a8B2 r)
+          (ar * a8B3 l + a8B3 r)
+          (ar * a8B4 l + a8B4 r)
+          (ar * a8B5 l + a8B5 r)
+          (ar * a8B6 l + a8B6 r)
+          (ar * a8B7 l + a8B7 r)
+
+instance Monoid (Affine8 Expr) where
+  mempty = Affine8 1.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+
 -- | Single-launch batched central finite-difference gradient kernel for
 -- 'portfolioUtility' across all @4 x 2 = 8@ perturbed portfolios simultaneously
--- via BLIS 'matmul' (@[256, 4] x [4, 8]@) and batched 2D affine scan
--- (@8 x 256 = 2,048@ elements).
+-- via BLIS 'matmul' (@[256, 4] x [4, 8]@) and a single-pass 'Affine8'
+-- 'assocScan' (zero unrolled Kogge-Stone stages).
 portfolioUtilityFDBatch ::
   Expr Double ->
   Expr Double ->
@@ -358,30 +392,40 @@ portfolioUtilityFDBatch ewmaLam riskAv eps retMat weights =
          in (weights ! aIx) + select (ixOrd aIx .== k) delta 0.0
       retPert :: MatrixTab NDays 8 (Expr Double)
       retPert = matmul retMat wPert
-      a2D = forIx @(IxProd (IxFin 8) DayIx) (\_ -> ewmaLam)
-      b2D = forIx @(IxProd (IxFin 8) DayIx) $ \(IxPair col t) ->
-        let r = retPert ! IxPair t col
-         in (1.0 - ewmaLam) * r * r
-      step2D (aCur, bCur) d =
-        let dE = lit (fromIntegral d :: Int64)
-            aNext =
-              letTab $
-                forIx @(IxProd (IxFin 8) DayIx) $ \ix@(IxPair col (IxOrd o)) ->
-                  let hasPrev = o .>= dE
-                      prevIx = IxPair col (IxOrd (select hasPrev (o - dE) 0))
-                   in select hasPrev ((aCur ! ix) * (aCur ! prevIx)) (aCur ! ix)
-            bNext =
-              letTab $
-                forIx @(IxProd (IxFin 8) DayIx) $ \ix@(IxPair col (IxOrd o)) ->
-                  let hasPrev = o .>= dE
-                      prevIx = IxPair col (IxOrd (select hasPrev (o - dE) 0))
-                   in select hasPrev ((aCur ! ix) * (bCur ! prevIx) + (bCur ! ix)) (bCur ! ix)
-         in (aNext, bNext)
-      offsets = takeWhile (< nDaysInt) (iterate (* 2) (1 :: Int))
-      (_, ewma2D) = foldl step2D (letTab a2D, letTab b2D) offsets
+      oneMinusLam = 1.0 - ewmaLam
+      bOf t c =
+        let r = retPert ! IxPair t (IxConst c)
+         in oneMinusLam * r * r
+      scanned :: Tab DayIx (Affine8 Expr)
+      scanned =
+        assocScan @DayIx $
+          forIx @DayIx $ \t ->
+            Affine8 ewmaLam (bOf t 0) (bOf t 1) (bOf t 2) (bOf t 3) (bOf t 4) (bOf t 5) (bOf t 6) (bOf t 7)
+      ewmaAt t (IxOrd col) =
+        let st = scanned ! t
+         in select
+              (col .== 0)
+              (a8B0 st)
+              ( select
+                  (col .== 1)
+                  (a8B1 st)
+                  ( select
+                      (col .== 2)
+                      (a8B2 st)
+                      ( select
+                          (col .== 3)
+                          (a8B3 st)
+                          ( select
+                              (col .== 4)
+                              (a8B4 st)
+                              (select (col .== 5) (a8B5 st) (select (col .== 6) (a8B6 st) (a8B7 st)))
+                          )
+                      )
+                  )
+              )
       utilTerms =
         forIx @(IxProd (IxFin 8) DayIx) $ \(IxPair col t) ->
-          log1pT (retPert ! IxPair t col) - 0.5 * riskAv * (ewma2D ! IxPair col t)
+          log1pT (retPert ! IxPair t col) - 0.5 * riskAv * ewmaAt t col
       utils = contract $ \col -> sumOver $ \t -> ind utilTerms col t
    in forIx @(IxFin NAssets) $ \(IxOrd k) ->
         ((utils ! IxOrd (2 * k)) - (utils ! IxOrd (2 * k + 1))) / (2.0 * eps)

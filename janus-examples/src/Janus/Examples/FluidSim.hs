@@ -269,13 +269,16 @@ vanLeerFaceY uy dye r c =
    in select (r .>= 0 .&& r .< gridH - 1) (vF * dFace) 0.0
 
 fvStep :: Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double) -> Expr Double -> Tab Grid2D (Expr Double) -> Tab Grid2D (Expr Double)
-fvStep ux uy dtStep src = forIx @Grid2D $ \p@(IxPair (IxOrd r) (IxOrd c)) ->
-  let fxR = vanLeerFaceX ux src r c
-      fxL = vanLeerFaceX ux src r (c - 1)
-      fyD = vanLeerFaceY uy src r c
-      fyU = vanLeerFaceY uy src (r - 1) c
-      divF = (fxR - fxL) + (fyD - fyU)
-   in (src ! p) - dtStep * divF
+fvStep ux uy dtStep src =
+  let fluxX = letTab $ forIx @Grid2D $ \(IxPair (IxOrd r) (IxOrd c)) -> vanLeerFaceX ux src r c
+      fluxY = letTab $ forIx @Grid2D $ \(IxPair (IxOrd r) (IxOrd c)) -> vanLeerFaceY uy src r c
+   in forIx @Grid2D $ \p@(IxPair (IxOrd r) (IxOrd c)) ->
+        let fxR = fluxX ! p
+            fxL = select (c .> 0) (fluxX ! IxPair (IxOrd r) (IxOrd (c - 1))) 0.0
+            fyD = fluxY ! p
+            fyU = select (r .> 0) (fluxY ! IxPair (IxOrd (r - 1)) (IxOrd c)) 0.0
+            divF = (fxR - fxL) + (fyD - fyU)
+         in (src ! p) - dtStep * divF
 
 -- | Purely functional conservative finite-volume SSP-RK2 dye advection with
 -- adaptive CFL substepping via 2-phase 'whileTabWith' (parallel across @Grid2D@
@@ -294,10 +297,11 @@ advectDyeCFL dt ux uy dyeInit =
       step ((tRem, subIter, phase, dtCur), (dye, dyeStage)) =
         let dtStep = select (tRem * maxOut .<= 0.30) tRem (0.30 / select (maxOut .> 1.0e-12) maxOut 1.0)
             isP0 = phase .== 0
-            stage1 = fvStep ux uy dtStep dye
-            stage2 = fvStep ux uy dtCur dyeStage
-            dyeNext = forIx @Grid2D (\p -> ifT isP0 (dye ! p) (0.5 * ((dye ! p) + (stage2 ! p))))
-            dyeStageNext = forIx @Grid2D (\p -> ifT isP0 (stage1 ! p) (dyeStage ! p))
+            activeDt = select isP0 dtStep dtCur
+            activeSrc = letTab $ forIx @Grid2D (\p -> select isP0 (dye ! p) (dyeStage ! p))
+            fvOut = fvStep ux uy activeDt activeSrc
+            dyeNext = forIx @Grid2D (\p -> ifT isP0 (dye ! p) (0.5 * ((dye ! p) + (fvOut ! p))))
+            dyeStageNext = forIx @Grid2D (\p -> ifT isP0 (fvOut ! p) (dyeStage ! p))
             tRemNext = select isP0 tRem (tRem - dtCur)
             subIterNext = select isP0 subIter (subIter + 1)
             phaseNext = select isP0 1 0

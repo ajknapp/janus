@@ -79,7 +79,7 @@ import Janus.Tensor.AD
     ffoldMapDefault,
     gftraverse,
     gfzipWith,
-    valueAndGrad,
+    vjp,
   )
 import Numeric (showEFloat, showFFloat)
 import System.FilePath ((</>))
@@ -273,22 +273,44 @@ mlpLoss :: Expr Double -> MatrixTab NData NIn (Expr Double) -> VectorTab NData (
 mlpLoss weightDecay xMat labels params =
   crossEntropyLoss (mlpForward params xMat) labels + 0.5 * weightDecay * adQuadrance params
 
-mlpAccuracy :: MatrixTab NData NIn (Expr Double) -> VectorTab NData (Expr Int64) -> MLPParams ADVal -> Expr Double
-mlpAccuracy xMat labels params =
-  let logits = mlpForward params xMat
-      nSamples = lit (fromIntegral (natVal (Proxy @NData)))
+accuracyFromLogits :: MatrixTab NData NOut (Expr Double) -> VectorTab NData (Expr Int64) -> Expr Double
+accuracyFromLogits logits labels =
+  let nSamples = lit (fromIntegral (natVal (Proxy @NData)))
       correct = sumIx @(IxFin NData) $ \i ->
         select (argmaxIx @(IxFin NOut) (\c -> logits ! IxPair i c) .== (labels ! i)) 1.0 0.0
    in correct / nSamples
 
+mlpAccuracy :: MatrixTab NData NIn (Expr Double) -> VectorTab NData (Expr Int64) -> MLPParams ADVal -> Expr Double
+mlpAccuracy xMat labels params =
+  accuracyFromLogits (mlpForward params xMat) labels
+
+mlpLossLogitsAndGrad ::
+  Expr Double ->
+  MatrixTab NData NIn (Expr Double) ->
+  VectorTab NData (Expr Int64) ->
+  MLPParams ADVal ->
+  (Expr Double, MatrixTab NData NOut (Expr Double), MLPParams ADVal)
+mlpLossLogitsAndGrad weightDecay xMat labels params =
+  let zeroLogits :: MatrixTab NData NOut (Expr Double)
+      zeroLogits = forIx (const 0.0)
+      ((lossVal, logits), g) =
+        vjp
+          ( \p ->
+              let l = mlpForward p xMat
+               in (crossEntropyLoss l labels + 0.5 * weightDecay * adQuadrance p, l)
+          )
+          params
+          (1.0 :: Expr Double, zeroLogits)
+   in (lossVal, logits, g)
+
 evalNNDiagTensor :: Expr Double -> MatrixTab NData NIn (Expr Double) -> VectorTab NData (Expr Int64) -> MLPParams ADVal -> VectorTab 3 (Expr Double)
 evalNNDiagTensor weightDecay xMat labels params =
-  let (lossVal, g) = valueAndGrad (mlpLoss weightDecay xMat labels) params
-   in tabFromList [lossVal, adNorm g, mlpAccuracy xMat labels params]
+  let (lossVal, logits, g) = mlpLossLogitsAndGrad weightDecay xMat labels params
+   in tabFromList [lossVal, adNorm g, accuracyFromLogits logits labels]
 
 -- | Single bias-corrected Adam step over structured 'MLPParams' returning
 -- @concatTab nextState diag@, logging @[loss, gradNorm, accuracy]@ for the
--- current @params@ by reusing the single 'valueAndGrad' pass.
+-- current @params@ by reusing the single forward pass inside 'vjp'.
 adamStepTensor ::
   Expr Double ->
   Expr Double ->
@@ -301,8 +323,8 @@ adamStepTensor lr weightDecay t xMat st =
       params = adUnpackVec mlpTemplate (forIx @ParamVec (\i -> st ! IxPair (IxConst 0) i))
       m = adUnpackVec mlpTemplate (forIx @ParamVec (\i -> st ! IxPair (IxConst 1) i))
       v = adUnpackVec mlpTemplate (forIx @ParamVec (\i -> st ! IxPair (IxConst 2) i))
-      (lossVal, g) = valueAndGrad (mlpLoss weightDecay xMat labels) params
-      acc = mlpAccuracy xMat labels params
+      (lossVal, logits, g) = mlpLossLogitsAndGrad weightDecay xMat labels params
+      acc = accuracyFromLogits logits labels
       (newParams, newM, newV) = adAdamUpdate lr 0.9 0.999 1.0e-8 t params m v g
       newParamsVec = adPackVec @TotalParams newParams
       newMVec = adPackVec @TotalParams newM

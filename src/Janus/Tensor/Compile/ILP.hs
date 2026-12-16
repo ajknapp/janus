@@ -825,6 +825,7 @@ optimizeMultiNodeILPUncached cfg planCfg dEnv roots0 = do
           STWriteRef _ e -> goE e
           STNewMTab _ _ initN -> hit (rawNodeDigest initN)
           STWriteMTab _ _ ix e -> goIx ix + goE e
+          STAtomicAddMTab _ _ ix e -> goIx ix + goE e
           STFor _ _ body -> sum (map goST body)
           STParFor _ _ body -> sum (map goST body)
           STWhile c body -> goE c + sum (map goST body)
@@ -890,6 +891,7 @@ optimizeMultiNodeILPUncached cfg planCfg dEnv roots0 = do
           STWriteRef _ e -> countDigestRefsInExpr aliases targetD e
           STNewMTab _ _ initN -> hit (rawNodeDigest initN)
           STWriteMTab _ _ ix e -> goIx ix + countDigestRefsInExpr aliases targetD e
+          STAtomicAddMTab _ _ ix e -> goIx ix + countDigestRefsInExpr aliases targetD e
           STFor _ _ body -> sum (map goST body)
           STParFor _ _ body -> sum (map goST body)
           STWhile c body -> countDigestRefsInExpr aliases targetD c + sum (map goST body)

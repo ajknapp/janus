@@ -67,12 +67,15 @@ import Janus.Examples.Common.Plot
     writeLineSVGWith,
   )
 import Janus.Tensor
-  ( Expr,
+  ( Axis,
+    Expr,
     IxDyn,
-    IxExpr (IxConst, IxOrd, IxPair),
+    IxExpr (IxConst, IxOrd, IxPair, IxUnit),
     IxFin,
     IxProd,
     IxSum,
+    IxUnit,
+    LogSR,
     MatrixTab,
     Tab,
     VectorTab,
@@ -80,14 +83,16 @@ import Janus.Tensor
     castT,
     concatTab,
     contract,
+    contractWith,
     dot,
     emptyDimEnv,
     forIx,
     ind,
+    ind2,
     iterateStepsWithCtx,
+    letTab,
     lit,
     log1pT,
-    logSumExpIx,
     select,
     sumIx,
     sumOver,
@@ -221,14 +226,25 @@ logWavefunctionBatch ::
   Tab SampleIx (Expr Double)
 logWavefunctionBatch (NQSParams (ADExpr aRaw) (ADTab w1) (ADTab b1) (ADTab w2)) xs ys =
   let alpha = 0.1 + log1pT (exp aRaw)
+      feats :: Tab (IxProd SampleIx (IxFin 2)) (Expr Double)
+      feats =
+        forIx $ \(IxPair i (IxOrd k)) ->
+          let x = xs ! i
+              y = ys ! i
+           in select (k .== 0) (x * x) (y * y)
+      onesS :: Tab SampleIx (Expr Double)
+      onesS = forIx @SampleIx (\_ -> (1.0 :: Expr Double))
+      lin1 :: Tab (IxProd SampleIx (IxFin NHid)) (Expr Double)
+      lin1 =
+        contract $ \(i :: Axis SampleIx) (h :: Axis (IxFin NHid)) ->
+          sumOver $ \(k :: Axis (IxFin 2)) ->
+            ind2 feats i k .* ind w1 h k
+      b1Mat :: Tab (IxProd SampleIx (IxFin NHid)) (Expr Double)
+      b1Mat =
+        contract $ \(i :: Axis SampleIx) (h :: Axis (IxFin NHid)) ->
+          ind onesS i .* ind b1 h
       hid :: Tab (IxProd SampleIx (IxFin NHid)) (Expr Double)
-      hid =
-        forIx $ \(IxPair i h) ->
-          let f1 = (xs ! i) * (xs ! i)
-              f2 = (ys ! i) * (ys ! i)
-              w1a = w1 ! IxPair h (IxConst 0)
-              w1b = w1 ! IxPair h (IxConst 1)
-           in tanh (w1a * f1 + w1b * f2 + (b1 ! h))
+      hid = letTab $ forIx $ \ih -> tanh ((lin1 ! ih) + (b1Mat ! ih))
       mlpCorr = contract $ \i -> sumOver $ \h -> ind hid i h .* ind w2 h
    in forIx @SampleIx $ \i ->
         let x = xs ! i
@@ -269,19 +285,22 @@ variationalEnergyAndVar lam ctx params =
             ys = forIx @SampleIx (\i -> (ctx ! IxPair i (IxConst 1)) + dy)
          in logWavefunctionBatch params xs ys
       (logPsiVec, gradMat, lapVec) = forwardLaplacianTab evalBatch (tabFromList @(IxFin 2) [0.0, 0.0])
-      logWs = forIx @SampleIx (\i -> 2.0 * (logPsiVec ! i) - (ctx ! IxPair i (IxConst 2)))
+      logWs = letTab $ forIx @SampleIx (\i -> 2.0 * (logPsiVec ! i) - (ctx ! IxPair i (IxConst 2)))
       eLocs =
-        forIx @SampleIx $ \i ->
-          let gx = gradMat ! IxPair (IxConst 0) i
-              gy = gradMat ! IxPair (IxConst 1) i
-              kin = -0.5 * ((lapVec ! i) + gx * gx + gy * gy)
-              x = ctx ! IxPair i (IxConst 0)
-              y = ctx ! IxPair i (IxConst 1)
-              pot = 0.5 * (x * x + y * y) + lam * (x * x * x * x + y * y * y * y)
-           in kin + pot
-      logZ = logSumExpIx @SampleIx (logWs !)
-      ws = forIx @SampleIx (\i -> exp ((logWs ! i) - logZ))
-      meanE = dot ws eLocs
+        letTab $
+          forIx @SampleIx $ \i ->
+            let gx = gradMat ! IxPair (IxConst 0) i
+                gy = gradMat ! IxPair (IxConst 1) i
+                kin = -0.5 * ((lapVec ! i) + gx * gx + gy * gy)
+                x = ctx ! IxPair i (IxConst 0)
+                y = ctx ! IxPair i (IxConst 1)
+                pot = 0.5 * (x * x + y * y) + lam * (x * x * x * x + y * y * y * y)
+             in kin + pot
+      logZTab = letTab (contractWith @LogSR $ sumOver $ \i -> ind logWs i)
+      logZ = logZTab ! IxUnit
+      ws = letTab $ forIx @SampleIx (\i -> exp ((logWs ! i) - logZ))
+      meanETab = letTab (forIx @IxUnit (\_ -> dot ws eLocs))
+      meanE = meanETab ! IxUnit
       varE =
         sumIx @SampleIx $ \i ->
           let d = (eLocs ! i) - meanE

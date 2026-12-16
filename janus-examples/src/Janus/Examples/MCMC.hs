@@ -36,9 +36,11 @@ import Control.Monad (forM_)
 import Data.Functor.Identity (Identity)
 import Data.Int (Int64)
 import Data.Maybe (fromMaybe)
+import Data.Proxy (Proxy)
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
 import GHC.Generics (Generic)
+import GHC.TypeLits (SomeNat (..), someNatVal)
 import Janus.Backend.C.Build (CBuildConfig)
 import Janus.Examples.Common.CLI
   ( CommonOpts (..),
@@ -102,13 +104,51 @@ initStateTensor seed =
   let (x0, x1) = randNormalPair01 (randSplitKey seed (lit 1)) (lit 0)
    in v2ToTab (V2 x0 x1)
 
-packAccept :: Expr Bool -> VectorTab 2 (Expr Double) -> VectorTab 2 (Expr Double) -> VectorTab 3 (Expr Double)
-packAccept acc qProp qCur =
-  tabFromList
-    [ select acc (qProp ! IxConst 0) (qCur ! IxConst 0),
-      select acc (qProp ! IxConst 1) (qCur ! IxConst 1),
-      select acc 1.0 0.0
-    ]
+-- | Packed 3-double transition output @[x0, x1, accept]@ avoiding redundant
+-- recomputation of the accept predicate across output coordinates.
+data StepOut f = StepOut
+  { soX0 :: !(f Double),
+    soX1 :: !(f Double),
+    soAcc :: !(f Double)
+  }
+  deriving stock (Generic)
+
+deriving stock instance Eq (StepOut Identity)
+
+instance JanusStruct StepOut
+
+unpackStepOutTab :: Expr (TensorStorage (StepOut Expr)) -> VectorTab 3 (Expr Double)
+unpackStepOutTab packed =
+  forIx @(IxFin 3) $ \(IxOrd i) ->
+    letExpr packed $ \p ->
+      let o = fromStorageExpr p
+       in select (i .== 0) (soX0 o) (select (i .== 1) (soX1 o) (soAcc o))
+
+mhStepOut ::
+  Expr Word64 ->
+  Expr Int64 ->
+  Expr Double ->
+  Expr Double ->
+  Expr Double ->
+  Expr (TensorStorage (StepOut Expr))
+mhStepOut seed stepIdx scale q0 q1 =
+  runTensorSTScalar $ do
+    let k = randSplitKey seed (castT stepIdx)
+        (z0, z1) = randNormalPair01 k (lit 0)
+        uSafe = maxE 1.0e-300 (randUniform01 k (lit 1))
+    qp0 <- newTRef (q0 + scale * z0)
+    qp1 <- newTRef (q1 + scale * z1)
+    let lpProp = logProb (v2ToTab (V2 (peekTRef qp0) (peekTRef qp1)))
+        lpCur = logProb (v2ToTab (V2 q0 q1))
+    accRef <- newTRef (log uSafe .<= (lpProp - lpCur))
+    let a = peekTRef accRef
+    pure $
+      toStorageExpr $
+        StepOut
+          { soX0 = select a (peekTRef qp0) q0,
+            soX1 = select a (peekTRef qp1) q1,
+            soAcc = select a 1.0 0.0
+          }
 
 -- | Single Random-Walk Metropolis-Hastings transition returning @[x0, x1, accept]@.
 mhStepTensor ::
@@ -118,12 +158,62 @@ mhStepTensor ::
   VectorTab 2 (Expr Double) ->
   VectorTab 3 (Expr Double)
 mhStepTensor seed stepIdx scale qCur =
-  let k = randSplitKey seed (castT stepIdx)
-      (z0, z1) = randNormalPair01 k (lit 0)
-      uSafe = maxE 1.0e-300 (randUniform01 k (lit 1))
-      qProp = liftA2 (+) qCur (fmap (scale *) (v2ToTab (V2 z0 z1)))
-      acc = log uSafe .<= (logProb qProp - logProb qCur)
-   in packAccept acc qProp qCur
+  unpackStepOutTab (mhStepOut seed stepIdx scale (qCur ! IxConst 0) (qCur ! IxConst 1))
+
+hmcStepOut ::
+  Int ->
+  Expr Word64 ->
+  Expr Int64 ->
+  Expr Double ->
+  Expr Double ->
+  Expr Double ->
+  Expr (TensorStorage (StepOut Expr))
+hmcStepOut nsteps seed stepIdx dt q0x q0y =
+  let n = max 1 nsteps
+      gradLP qx qy =
+        let g = grad logProb (v2ToTab (V2 qx qy))
+         in (g ! IxConst 0, g ! IxConst 1)
+      hamiltonian2 qx qy px py =
+        negate (logProb (v2ToTab (V2 qx qy))) + 0.5 * (px * px + py * py)
+   in runTensorSTScalar $ do
+        let k = randSplitKey seed (castT stepIdx)
+            (p0xVal, p0yVal) = randNormalPair01 k (lit 0)
+            uSafeVal = maxE 1.0e-300 (randUniform01 k (lit 1))
+        p0xRef <- newTRef p0xVal
+        p0yRef <- newTRef p0yVal
+        uSafeRef <- newTRef uSafeVal
+        let (g0x, g0y) = gradLP q0x q0y
+        pxRef <- newTRef (peekTRef p0xRef + 0.5 * dt * g0x)
+        pyRef <- newTRef (peekTRef p0yRef + 0.5 * dt * g0y)
+        qxRef <- newTRef (q0x + dt * peekTRef pxRef)
+        qyRef <- newTRef (q0y + dt * peekTRef pyRef)
+        case someNatVal (fromIntegral (n - 1)) of
+          Just (SomeNat (_ :: Proxy m)) ->
+            forST_ @(IxFin m) $ \_ -> do
+              curQx <- readTRef qxRef
+              curQy <- readTRef qyRef
+              let (gx, gy) = gradLP curQx curQy
+              modifyTRef pxRef (\px -> px + dt * gx)
+              modifyTRef pyRef (\py -> py + dt * gy)
+              modifyTRef qxRef (\qx -> qx + dt * peekTRef pxRef)
+              modifyTRef qyRef (\qy -> qy + dt * peekTRef pyRef)
+          Nothing -> pure ()
+        endQx <- readTRef qxRef
+        endQy <- readTRef qyRef
+        let (gLx, gLy) = gradLP endQx endQy
+        modifyTRef pxRef (\px -> px + 0.5 * dt * gLx)
+        modifyTRef pyRef (\py -> py + 0.5 * dt * gLy)
+        let h0 = hamiltonian2 q0x q0y (peekTRef p0xRef) (peekTRef p0yRef)
+            hL = hamiltonian2 endQx endQy (peekTRef pxRef) (peekTRef pyRef)
+        accRef <- newTRef (log (peekTRef uSafeRef) .<= (h0 - hL))
+        let a = peekTRef accRef
+        pure $
+          toStorageExpr $
+            StepOut
+              { soX0 = select a endQx q0x,
+                soX1 = select a endQy q0y,
+                soAcc = select a 1.0 0.0
+              }
 
 -- | Single HMC transition with @nsteps@ symplectic leapfrog steps using
 -- reverse-mode AD ('grad' @logProb@), returning @[x0, x1, accept]@.
@@ -135,23 +225,7 @@ hmcStepTensor ::
   VectorTab 2 (Expr Double) ->
   VectorTab 3 (Expr Double)
 hmcStepTensor nsteps seed stepIdx dt q0 =
-  let n = max 1 nsteps
-      k = randSplitKey seed (castT stepIdx)
-      (p0x, p0y) = randNormalPair01 k (lit 0)
-      p0 = v2ToTab (V2 p0x p0y)
-      uSafe = maxE 1.0e-300 (randUniform01 k (lit 1))
-      hamiltonian q p = negate (logProb q) + 0.5 * quadrance p
-      pHalf0 = forIx (\i -> (p0 ! i) + 0.5 * dt * (grad logProb q0 ! i))
-      q1 = forIx (\i -> (q0 ! i) + dt * (pHalf0 ! i))
-      fullStep (q, p) =
-        let g = grad logProb q
-            p' = forIx (\i -> (p ! i) + dt * (g ! i))
-            q' = forIx (\i -> (q ! i) + dt * (p' ! i))
-         in (q', p')
-      (qL, pMid) = iterate fullStep (q1, pHalf0) !! (n - 1)
-      pL = forIx (\i -> (pMid ! i) + 0.5 * dt * (grad logProb qL ! i))
-      acc = log uSafe .<= (hamiltonian q0 p0 - hamiltonian qL pL)
-   in packAccept acc qL q0
+  unpackStepOutTab (hmcStepOut nsteps seed stepIdx dt (q0 ! IxConst 0) (q0 ! IxConst 1))
 
 -- | Empirical mean vector of @N x 2@ chain samples.
 meanTensor :: Expr Double -> TensorTab '[Dyn "N", Sta 2] (Expr Double) -> VectorTab 2 (Expr Double)
@@ -222,7 +296,51 @@ chainSummaryKernel invN invNm1 diags =
       accRate = msSumAcc st * invN
    in tabFromList [mx, my, c00, c01, c01, c11, accRate]
 
--- | Purely functional burn-in + sampling + summary subgraph for one chain.
+-- | Register-resident Markov chain subgraph using scalar 'TRef's inside
+-- 'runTensorST' + 'forST_', eliminating per-step barriers and scratchpad
+-- ping-pong while preserving exact single-chain transition semantics.
+chainGraphST ::
+  Int ->
+  Int ->
+  Double ->
+  (Expr Word64 -> Expr Int64 -> Expr Double -> Expr Double -> Expr Double -> Expr (TensorStorage (StepOut Expr))) ->
+  Expr Word64 ->
+  (Tab (IxProd (IxDyn "N") (IxFin 2)) (Expr Double), VectorTab 7 (Expr Double))
+chainGraphST burnIn nSamples param stepOutFn s =
+  let q0 = initStateTensor s
+      allDiags :: Tab (IxProd (IxDyn "Total") (IxFin 3)) (Expr Double)
+      allDiags = runTensorST $ do
+        q0Ref <- newTRef (q0 ! IxConst 0)
+        q1Ref <- newTRef (q0 ! IxConst 1)
+        diagsM <- newMTab (forIx @(IxProd (IxDyn "Total") (IxFin 3)) (\_ -> (0.0 :: Expr Double)))
+        forST_ @(IxDyn "Total") $ \tIx -> do
+          cur0 <- readTRef q0Ref
+          cur1 <- readTRef q1Ref
+          outRef <- newTRef (stepOutFn s (ixOrd tIx) (lit param) cur0 cur1)
+          let out = fromStorageExpr (peekTRef outRef)
+              nx0 = soX0 out
+              nx1 = soX1 out
+              nacc = soAcc out
+          writeTRef q0Ref nx0
+          writeTRef q1Ref nx1
+          writeMTab diagsM (IxPair tIx (IxConst 0)) nx0
+          writeMTab diagsM (IxPair tIx (IxConst 1)) nx1
+          writeMTab diagsM (IxPair tIx (IxConst 2)) nacc
+        freezeMTab diagsM
+      burnInE = lit (fromIntegral burnIn :: Int64)
+      postSlice =
+        forIx @(IxProd (IxDyn "N") (IxFin 3)) $ \(IxPair (IxOrd i) c) ->
+          allDiags ! IxPair (IxOrd (i + burnInE)) c
+      samplesTab =
+        forIx @(IxProd (IxDyn "N") (IxFin 2)) $ \(IxPair i c) ->
+          postSlice ! IxPair i (IxOrd (ixOrd c))
+      invN = lit (1.0 / fromIntegral (max 1 nSamples))
+      invNm1 = lit (1.0 / fromIntegral (max 1 (nSamples - 1)))
+      summaryTab = chainSummaryKernel invN invNm1 postSlice
+   in (samplesTab, summaryTab)
+
+-- | Purely functional burn-in + sampling + summary subgraph for an arbitrary
+-- 'stepFn' passed to 'runChain'.
 chainGraph ::
   Int ->
   Int ->
@@ -232,12 +350,24 @@ chainGraph ::
   (Tab (IxProd (IxDyn "N") (IxFin 2)) (Expr Double), VectorTab 7 (Expr Double))
 chainGraph burnIn nSamples param stepFn s =
   let q0 = initStateTensor s
-      sTab = forIx @IxUnit (\_ -> s)
-      iterStep t sCtx q =
-        let res = stepFn (sCtx ! IxUnit) t (lit param) q
-            qNext = forIx @(IxFin 2) (\(IxOrd dOrd) -> res ! IxOrd dOrd)
-         in concatTab qNext res
-      (_, allDiags) = iterateStepsWithCtx @(IxDyn "Total") iterStep sTab q0
+      allDiags :: Tab (IxProd (IxDyn "Total") (IxFin 3)) (Expr Double)
+      allDiags = runTensorST $ do
+        q0Ref <- newTRef (q0 ! IxConst 0)
+        q1Ref <- newTRef (q0 ! IxConst 1)
+        diagsM <- newMTab (forIx @(IxProd (IxDyn "Total") (IxFin 3)) (\_ -> (0.0 :: Expr Double)))
+        forST_ @(IxDyn "Total") $ \tIx -> do
+          cur0 <- readTRef q0Ref
+          cur1 <- readTRef q1Ref
+          let res = stepFn s (ixOrd tIx) (lit param) (v2ToTab (V2 cur0 cur1))
+          nx0 <- newTRef (res ! IxConst 0)
+          nx1 <- newTRef (res ! IxConst 1)
+          nacc <- newTRef (res ! IxConst 2)
+          writeTRef q0Ref (peekTRef nx0)
+          writeTRef q1Ref (peekTRef nx1)
+          writeMTab diagsM (IxPair tIx (IxConst 0)) (peekTRef nx0)
+          writeMTab diagsM (IxPair tIx (IxConst 1)) (peekTRef nx1)
+          writeMTab diagsM (IxPair tIx (IxConst 2)) (peekTRef nacc)
+        freezeMTab diagsM
       burnInE = lit (fromIntegral burnIn :: Int64)
       postSlice =
         forIx @(IxProd (IxDyn "N") (IxFin 3)) $ \(IxPair (IxOrd i) c) ->
@@ -321,8 +451,8 @@ runWithOpts opts mOpts = do
       bCfg
       dEnv
       ( \sH sM ->
-          let (hs, hSum) = chainGraph burnIn nSamples dt (hmcStepTensor nSteps) sH
-              (ms, mSum) = chainGraph burnIn nSamples mhScale mhStepTensor sM
+          let (hs, hSum) = chainGraphST burnIn nSamples dt (hmcStepOut nSteps) sH
+              (ms, mSum) = chainGraphST burnIn nSamples mhScale mhStepOut sM
            in hs :&: hSum :&: ms :&: mSum
       )
       seed

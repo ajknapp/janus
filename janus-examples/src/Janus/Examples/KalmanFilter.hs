@@ -69,10 +69,11 @@ import Janus.Examples.Common.Plot
   )
 import Janus.Tensor
   ( Expr,
-    IxExpr (IxConst, IxOrd, IxPair),
+    IxExpr (IxConst, IxOrd, IxPair, IxUnit),
     IxFin,
     IxProd,
     IxSum,
+    IxUnit,
     JanusStruct,
     MatrixTab,
     Tab,
@@ -83,15 +84,26 @@ import Janus.Tensor
     emptyDimEnv,
     eyeTab,
     forIx,
+    forST_,
+    freezeMTab,
     ixOrd,
+    letTab,
     lit,
+    liveMTab,
     logdetAndInvQuadForm,
     matmul,
     matvec,
+    modifyTRef,
+    newMTab,
+    newTRef,
+    peekTRef,
+    runTensorST,
     select,
     sumIx,
     tabFromList,
     transposeTab,
+    writeMTab,
+    writeTRef,
     (!),
     (.&&),
     (.<),
@@ -545,8 +557,8 @@ kalmanNoiseTemplate :: KalmanNoiseParams ADVal
 kalmanNoiseTemplate = KalmanNoiseParams (ADExpr 0.0) (ADExpr 0.0)
 
 -- | Differentiable 4-step Kalman innovation negative log-likelihood w.r.t.
--- structured 'KalmanNoiseParams' for exact AD verification through
--- 'choleskySolveMat' and 'logdetAndInvQuadForm'.
+-- structured 'KalmanNoiseParams' via a compiled 'runTensorST' + 'forST_'
+-- Joseph-form filter loop (1 forward + 1 reverse loop, zero unrolling).
 kalmanNegLogLik4 ::
   Expr Double ->
   MatrixTab 4 ObsDim (Expr Double) ->
@@ -557,14 +569,69 @@ kalmanNegLogLik4 dt obs4 (KalmanNoiseParams (ADExpr logQStd) (ADExpr logRStd)) =
       rStd = exp logRStd
       qVar = qStd * qStd
       rVar = rStd * rStd
-      x0 = forIx @StIx (\_ -> 0.0)
-      p0 = forIx @(IxProd StIx StIx) (\(IxPair i j) -> select (ixOrd i .== ixOrd j) 2.0 0.0)
-      go 4 _ _ acc = acc
-      go k xCur pCur acc =
-        let yk = forIx @ObsIx (\c -> obs4 ! IxPair (IxConst k) c)
-            (xNext, pNext, nllK) = kalmanStepPure dt qVar rVar xCur pCur yk
-         in go (k + 1) xNext pNext (acc + nllK)
-   in go 0 x0 p0 0.0
+      fMat = letTab (transitionMatrix dt)
+      qMat = letTab (processCov dt qVar)
+      rD = rVar + 1.0e-6
+      nllTab :: Tab IxUnit (Expr Double)
+      nllTab = runTensorST $ do
+        xM <- newMTab (forIx @StIx (\_ -> (0.0 :: Expr Double)))
+        pM <- newMTab (forIx @(IxProd StIx StIx) (\(IxPair i j) -> select (ixOrd i .== ixOrd j) (2.0 :: Expr Double) 0.0))
+        xPredM <- newMTab (forIx @StIx (\_ -> (0.0 :: Expr Double)))
+        fpM <- newMTab (forIx @(IxProd StIx StIx) (\_ -> (0.0 :: Expr Double)))
+        pPredM <- newMTab (forIx @(IxProd StIx StIx) (\_ -> (0.0 :: Expr Double)))
+        kM <- newMTab (forIx @(IxProd StIx ObsIx) (\_ -> (0.0 :: Expr Double)))
+        ikhM <- newMTab (forIx @(IxProd StIx StIx) (\_ -> (0.0 :: Expr Double)))
+        tmpM <- newMTab (forIx @(IxProd StIx StIx) (\_ -> (0.0 :: Expr Double)))
+        nllRef <- newTRef (0.0 :: Expr Double)
+        v0Ref <- newTRef (0.0 :: Expr Double)
+        v1Ref <- newTRef (0.0 :: Expr Double)
+        inv00Ref <- newTRef (0.0 :: Expr Double)
+        inv01Ref <- newTRef (0.0 :: Expr Double)
+        inv11Ref <- newTRef (0.0 :: Expr Double)
+        forST_ @(IxFin 4) $ \stepIx -> do
+          forST_ @StIx $ \i ->
+            writeMTab xPredM i (sumIx @StIx (\k -> (fMat ! IxPair i k) * (liveMTab xM ! k)))
+          forST_ @(IxProd StIx StIx) $ \(IxPair i j) ->
+            writeMTab fpM (IxPair i j) (sumIx @StIx (\k -> (fMat ! IxPair i k) * (liveMTab pM ! IxPair k j)))
+          forST_ @(IxProd StIx StIx) $ \(IxPair i j) ->
+            writeMTab pPredM (IxPair i j) (sumIx @StIx (\k -> (liveMTab fpM ! IxPair i k) * (fMat ! IxPair j k)) + (qMat ! IxPair i j))
+          writeTRef v0Ref ((obs4 ! IxPair stepIx (IxConst 0)) - (liveMTab xPredM ! IxConst 0))
+          writeTRef v1Ref ((obs4 ! IxPair stepIx (IxConst 1)) - (liveMTab xPredM ! IxConst 1))
+          let s00 = (liveMTab pPredM ! IxPair (IxConst 0) (IxConst 0)) + rD
+              s01 = liveMTab pPredM ! IxPair (IxConst 0) (IxConst 1)
+              s11 = (liveMTab pPredM ! IxPair (IxConst 1) (IxConst 1)) + rD
+              detS = s00 * s11 - s01 * s01
+          writeTRef inv00Ref (s11 / detS)
+          writeTRef inv01Ref (negate s01 / detS)
+          writeTRef inv11Ref (s00 / detS)
+          let v0 = peekTRef v0Ref
+              v1 = peekTRef v1Ref
+              i00 = peekTRef inv00Ref
+              i01 = peekTRef inv01Ref
+              i11 = peekTRef inv11Ref
+              quadS = v0 * (i00 * v0 + i01 * v1) + v1 * (i01 * v0 + i11 * v1)
+              stepNLL = 0.5 * (quadS + log detS + lit (2.0 * log (2.0 * pi)))
+          modifyTRef nllRef (+ stepNLL)
+          forST_ @StIx $ \r -> do
+            let p0 = liveMTab pPredM ! IxPair r (IxConst 0)
+                p1 = liveMTab pPredM ! IxPair r (IxConst 1)
+            writeMTab kM (IxPair r (IxConst 0)) (p0 * i00 + p1 * i01)
+            writeMTab kM (IxPair r (IxConst 1)) (p0 * i01 + p1 * i11)
+            writeMTab xM r ((liveMTab xPredM ! r) + (liveMTab kM ! IxPair r (IxConst 0)) * v0 + (liveMTab kM ! IxPair r (IxConst 1)) * v1)
+          forST_ @(IxProd StIx StIx) $ \(IxPair r c) -> do
+            let eyeRC = select (ixOrd r .== ixOrd c) (1.0 :: Expr Double) 0.0
+                khRC = select (ixOrd c .== 0) (liveMTab kM ! IxPair r (IxConst 0)) (select (ixOrd c .== 1) (liveMTab kM ! IxPair r (IxConst 1)) 0.0)
+            writeMTab ikhM (IxPair r c) (eyeRC - khRC)
+          forST_ @(IxProd StIx StIx) $ \(IxPair r c) ->
+            writeMTab tmpM (IxPair r c) (sumIx @StIx (\k -> (liveMTab ikhM ! IxPair r k) * (liveMTab pPredM ! IxPair k c)))
+          forST_ @(IxProd StIx StIx) $ \(IxPair r c) -> do
+            let t1 = sumIx @StIx (\k -> (liveMTab tmpM ! IxPair r k) * (liveMTab ikhM ! IxPair c k))
+                t2 = rD * ((liveMTab kM ! IxPair r (IxConst 0)) * (liveMTab kM ! IxPair c (IxConst 0)) + (liveMTab kM ! IxPair r (IxConst 1)) * (liveMTab kM ! IxPair c (IxConst 1)))
+            writeMTab pM (IxPair r c) (t1 + t2)
+        outM <- newMTab (forIx @IxUnit (\_ -> (0.0 :: Expr Double)))
+        writeMTab outM IxUnit (peekTRef nllRef)
+        freezeMTab outM
+   in nllTab ! IxUnit
 
 runKalmanFilter :: CommonOpts -> KalmanConfig -> IO KalmanResult
 runKalmanFilter opts cfg = do

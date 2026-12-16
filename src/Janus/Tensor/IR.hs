@@ -771,6 +771,12 @@ data STStmt where
   STWriteRef :: (TensorScalar a) => !Int -> !(RawExpr a) -> STStmt
   STNewMTab :: (TensorScalar a) => !Int -> !(SIx i) -> !(RawNode i a) -> STStmt
   STWriteMTab :: (TensorScalar a) => !Int -> !(SIx i) -> !(IxExpr i) -> !(RawExpr a) -> STStmt
+  -- | Atomic additive accumulation into a mutable 'MTab' slot (@mtab[ix] += val@),
+  -- used by parallel reverse-mode AD through 'STParFor' when multiple iterations
+  -- may accumulate adjoints into overlapping indices (lowers to @atomicAdd@ on
+  -- CUDA, atomic fetch-add / CAS on C/Argobots, and serial read-add-write outside
+  -- parallel loops).
+  STAtomicAddMTab :: (TensorScalar a) => !Int -> !(SIx i) -> !(IxExpr i) -> !(RawExpr a) -> STStmt
   STFor :: !(SIx i) -> !Int -> ![STStmt] -> STStmt
   STWhile :: !(RawExpr Bool) -> ![STStmt] -> STStmt
   STWhen :: !(RawExpr Bool) -> ![STStmt] -> STStmt
@@ -799,6 +805,7 @@ stStmtDigest = \case
   STWriteRef r e -> mkIRDigest "STWRef" [encInt r] [rawExprDigest e]
   STNewMTab t s n -> mkIRDigest "STNewMT" [encInt t, sixDigest s] [rawNodeDigest n]
   STWriteMTab t s ix e -> mkIRDigest "STWMT" [encInt t, sixDigest s] [ixExprDigest ix, rawExprDigest e]
+  STAtomicAddMTab t s ix e -> mkIRDigest "STAAMT" [encInt t, sixDigest s] [ixExprDigest ix, rawExprDigest e]
   STFor s v body -> mkIRDigest "STFor" [sixDigest s, encInt v] (map stStmtDigest body)
   STWhile c body -> mkIRDigest "STWhile" [] (rawExprDigest c : map stStmtDigest body)
   STWhen c body -> mkIRDigest "STWhen" [] (rawExprDigest c : map stStmtDigest body)
@@ -848,6 +855,7 @@ validateSTScalarStmts = mapM_ $ \case
   STWriteRef _ e -> validateExprNestedST e
   STNewMTab _ _ n -> validateNodeNestedST n
   STWriteMTab _ _ ix e -> validateIxNestedST ix >> validateExprNestedST e
+  STAtomicAddMTab _ _ ix e -> validateIxNestedST ix >> validateExprNestedST e
   STFor _ _ body -> validateSTScalarStmts body
   STWhile c body -> validateExprNestedST c >> validateSTScalarStmts body
   STWhen c body -> validateExprNestedST c >> validateSTScalarStmts body
@@ -881,6 +889,10 @@ validateSTStmts inPar0 localRefs0 stms0 = snd <$> goList inPar0 localRefs0 stms0
           then Left (STMTabAllocInParFor tid)
           else pure loc
       STWriteMTab _ _ ix e -> do
+        validateIxNestedST ix
+        validateExprNestedST e
+        pure loc
+      STAtomicAddMTab _ _ ix e -> do
         validateIxNestedST ix
         validateExprNestedST e
         pure loc
@@ -1384,6 +1396,8 @@ nodeIsClosed root =
             STNewMTab _ _ n -> goNode n
             STWriteMTab tid _ ix e ->
               mergeFV (IS.empty, IS.empty, not (IS.member tid boundMTabs)) <$> (mergeFV <$> goIx ix <*> goExpr e)
+            STAtomicAddMTab tid _ ix e ->
+              mergeFV (IS.empty, IS.empty, not (IS.member tid boundMTabs)) <$> (mergeFV <$> goIx ix <*> goExpr e)
             STFor _ v body -> delIx v . foldl mergeFV emptyFV <$> mapM goST body
             STWhile c body -> mergeFV <$> goExpr c <*> (foldl mergeFV emptyFV <$> mapM goST body)
             STWhen c body -> mergeFV <$> goExpr c <*> (foldl mergeFV emptyFV <$> mapM goST body)
@@ -1411,6 +1425,7 @@ nodeIsClosed root =
           STWriteRef r e -> not (IS.member r br) || chkE e
           STNewMTab {} -> False
           STWriteMTab t _ ix e -> not (IS.member t bm) || chkIx ix || chkE e
+          STAtomicAddMTab t _ ix e -> not (IS.member t bm) || chkIx ix || chkE e
           STFor _ _ b -> any chkST b
           STWhile c b -> chkE c || any chkST b
           STWhen c b -> chkE c || any chkST b
