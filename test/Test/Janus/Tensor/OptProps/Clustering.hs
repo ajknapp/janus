@@ -9,7 +9,13 @@
 -- fusion, virtual fusion, post-cluster rewrites, DejaFu concurrency parity,
 -- and C compilation parity.
 module Test.Janus.Tensor.OptProps.Clustering
-  ( clusteringTests,
+  ( hprop_phase1_greedy_and_ilp_sound,
+    hprop_optimize_cluster_plan_all_tiers,
+    hprop_virtual_fusion_contractions_sound,
+    hprop_post_cluster_rewrites_sound,
+    hprop_dejafu_concurrency_parity,
+    hprop_large_shape_cooperative_grid_parity,
+    hprop_c_compilation_parity,
   )
 where
 
@@ -97,21 +103,6 @@ import System.Environment (lookupEnv)
 import Test.Janus.Tensor.OptProps.Gen
 import Test.Janus.Tensor.OptProps.RefEval
 import Test.Janus.Tensor.OptProps.Verify
-import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.Hedgehog (testProperty)
-
-clusteringTests :: TestTree
-clusteringTests =
-  testGroup
-    "Clustering & Virtual Fusion"
-    [ testProperty "Phase-1 extractFusionGraph + greedy/ILP solve: deterministic & valid clusters" law_phase1GreedyAndILPSound,
-      testProperty "optimizeToClusterPlan & Multi across all tiers/exec-modes: verifyClusterPlan + IO/CUDAIO parity" law_optimizeClusterPlanAllTiers,
-      testProperty "Virtual fusion 2D contractions, layouts & row-local chains: verifyClusterPlan + IO/CUDAIO parity" law_virtualFusionContractionsSound,
-      testProperty "Post-cluster rewrites (root slices, assocScan unpack, ST handoff, prune/CSE): verify + parity" law_postClusterRewritesSound,
-      testProperty "Parallel CPU DejaFu & CUDA DejaFu parity on randomized DAGs" law_dejaFuConcurrencyParity,
-      testProperty "Large-shape cooperative grid (wavefront, multi-block reductions & scans): verify + 4-way parity" law_largeShapeCooperativeGridParity,
-      testProperty "Compiled C (evalTensorC) parity on randomized optimized DAGs" law_cCompilationParity
-    ]
 
 getBuildCfg :: IO CBuildConfig
 getBuildCfg = do
@@ -123,8 +114,8 @@ getBuildCfg = do
 -- 1. Phase-1 Fusion Graph Extraction & Greedy / ILP Solving
 --------------------------------------------------------------------------------
 
-law_phase1GreedyAndILPSound :: Property
-law_phase1GreedyAndILPSound = withTests 80 . property $ do
+hprop_phase1_greedy_and_ilp_sound :: Property
+hprop_phase1_greedy_and_ilp_sound = withTests 80 . property $ do
   dag1 <- forAll (genDag1DSpec 2 6)
   let roots = compileDag1DMulti dag1
       p1Cfg =
@@ -162,8 +153,8 @@ law_phase1GreedyAndILPSound = withTests 80 . property $ do
 -- 2. Full Pipeline Across All Optimization Tiers & Exec Modes (Single + Multi)
 --------------------------------------------------------------------------------
 
-law_optimizeClusterPlanAllTiers :: Property
-law_optimizeClusterPlanAllTiers = withTests 80 . property $ do
+hprop_optimize_cluster_plan_all_tiers :: Property
+hprop_optimize_cluster_plan_all_tiers = withTests 80 . property $ do
   dag1 <- forAll (genDag1DSpec 2 6)
   hIn <- forAllHostInputs1D
   let rawSingle = compileDag1DSpec dag1
@@ -218,8 +209,8 @@ law_optimizeClusterPlanAllTiers = withTests 80 . property $ do
 -- 3. 2D Virtual Fusion, Contractions, Layouts & Row-Local Chains
 --------------------------------------------------------------------------------
 
-law_virtualFusionContractionsSound :: Property
-law_virtualFusionContractionsSound = withTests 80 . property $ do
+hprop_virtual_fusion_contractions_sound :: Property
+hprop_virtual_fusion_contractions_sound = withTests 80 . property $ do
   dag2 <- forAll (genDag2DSpec 2 6)
   hIn <- forAllHostInputs2D
   let raw = compileDag2DSpec dag2
@@ -240,8 +231,8 @@ law_virtualFusionContractionsSound = withTests 80 . property $ do
 -- 4. Targeted Post-Cluster Rewrites (Root Slices, AssocScan Unpack, ST Handoff)
 --------------------------------------------------------------------------------
 
-law_postClusterRewritesSound :: Property
-law_postClusterRewritesSound = withTests 80 . property $ do
+hprop_post_cluster_rewrites_sound :: Property
+hprop_post_cluster_rewrites_sound = withTests 80 . property $ do
   hIn <- forAllHostInputs1D
   scaleA <- forAll (Gen.element [0.5, 1.5, -1.0 :: Double])
   scaleB <- forAll (Gen.element [0.25, -0.5, 2.0 :: Double])
@@ -332,8 +323,8 @@ law_postClusterRewritesSound = withTests 80 . property $ do
 -- 5. Parallel Concurrency Parity (`evalTensorDejaFu` & `evalTensorCUDADejaFu`)
 --------------------------------------------------------------------------------
 
-law_dejaFuConcurrencyParity :: Property
-law_dejaFuConcurrencyParity = withTests 40 . property $ do
+hprop_dejafu_concurrency_parity :: Property
+hprop_dejafu_concurrency_parity = withTests 40 . property $ do
   use2D <- forAll Gen.bool
   if use2D
     then do
@@ -367,8 +358,8 @@ law_dejaFuConcurrencyParity = withTests 40 . property $ do
 -- 6. Small-Count Compiled C (`evalTensorC`) Parity on Randomized DAGs
 --------------------------------------------------------------------------------
 
-law_cCompilationParity :: Property
-law_cCompilationParity = withTests 10 . property $ do
+hprop_c_compilation_parity :: Property
+hprop_c_compilation_parity = withTests 10 . property $ do
   use2D <- forAll Gen.bool
   useAggressive <- forAll Gen.bool
   let ilpC = if useAggressive then aggressiveCPUILPConfig else defaultCPUILPConfig
@@ -394,8 +385,8 @@ law_cCompilationParity = withTests 10 . property $ do
 -- 7. Large-Shape Cooperative Grid & Multi-Block Reduction / Wavefront Parity
 --------------------------------------------------------------------------------
 
-law_largeShapeCooperativeGridParity :: Property
-law_largeShapeCooperativeGridParity = withTests 30 . property $ do
+hprop_large_shape_cooperative_grid_parity :: Property
+hprop_large_shape_cooperative_grid_parity = withTests 30 . property $ do
   alpha <- forAll (Gen.element [0.25, 0.5, -0.5, 1.25 :: Double])
   beta <- forAll (Gen.element [0.125, -0.25, 0.75 :: Double])
   useBig1024 <- forAll Gen.bool

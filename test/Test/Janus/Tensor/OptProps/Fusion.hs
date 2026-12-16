@@ -9,7 +9,12 @@
 -- substitution, ILP canonicalization, alpha-canonicalization, and contraction
 -- iso absorption ('Janus.Tensor.Compile.Fuse').
 module Test.Janus.Tensor.OptProps.Fusion
-  ( fusionTests,
+  ( hprop_subst_ix_var_capture_avoiding,
+    hprop_fuse_node_all_configs,
+    hprop_fuse_multi_nodes_sound,
+    hprop_canonicalize_for_ilp_sound,
+    hprop_alpha_canonicalize_sound_and_unifies,
+    hprop_absorb_iso_operand_sound,
   )
 where
 
@@ -65,27 +70,13 @@ import Janus.Tensor.Index (emptyDimEnv)
 import Test.Janus.Tensor.OptProps.Gen
 import Test.Janus.Tensor.OptProps.RefEval
 import Test.Janus.Tensor.OptProps.Verify
-import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.Hedgehog (testProperty)
-
-fusionTests :: TestTree
-fusionTests =
-  testGroup
-    "Fusion & Canonicalization"
-    [ testProperty "substIxVar & substIxVarWithFresh: capture-avoiding substitution soundness" law_substIxVarCaptureAvoiding,
-      testProperty "fuseNode: all 8 FuseConfig combinations preserve semantics & IR scope" law_fuseNodeAllConfigs,
-      testProperty "fuseMultiNodes: multi-output diamond DAG soundness" law_fuseMultiNodesSound,
-      testProperty "canonicalizeForILP & canonicalizeMultiForILP: soundness & idempotence" law_canonicalizeForILPSound,
-      testProperty "alphaCanonicalizeMulti: soundness & identical digests for alpha-equivalent DAGs" law_alphaCanonicalizeSoundAndUnifies,
-      testProperty "absorbIsoOperand: contraction operand iso absorption soundness" law_absorbIsoOperandSound
-    ]
 
 --------------------------------------------------------------------------------
 -- 1. Capture-Avoiding Index Substitution (`substIxVar`, `substIxVarWithFresh`)
 --------------------------------------------------------------------------------
 
-law_substIxVarCaptureAvoiding :: Property
-law_substIxVarCaptureAvoiding = withTests 120 . property $ do
+hprop_subst_ix_var_capture_avoiding :: Property
+hprop_subst_ix_var_capture_avoiding = withTests 120 . property $ do
   eSpec <- forAll (genExprSpec 3 True True)
   -- Deliberately pick replacement var IDs that can collide with inner EReduce / STFor / ELet vars!
   replVar <- forAll (Gen.element [0, 1, 2, 50, 150])
@@ -127,8 +118,8 @@ law_substIxVarCaptureAvoiding = withTests 120 . property $ do
 -- 2. `fuseNode` & `fuseMultiNodes`
 --------------------------------------------------------------------------------
 
-law_fuseNodeAllConfigs :: Property
-law_fuseNodeAllConfigs = withTests 100 . property $ do
+hprop_fuse_node_all_configs :: Property
+hprop_fuse_node_all_configs = withTests 100 . property $ do
   dag1 <- forAll (genDag1DSpec 2 6)
   dag2 <- forAll (genDag2DSpec 2 5)
   hIn1 <- forAllHostInputs1D
@@ -153,8 +144,8 @@ law_fuseNodeAllConfigs = withTests 100 . property $ do
     assert (approxVecD 1e-10 ref1 got1)
     assert (approxVecD 1e-10 ref2 got2)
 
-law_fuseMultiNodesSound :: Property
-law_fuseMultiNodesSound = withTests 100 . property $ do
+hprop_fuse_multi_nodes_sound :: Property
+hprop_fuse_multi_nodes_sound = withTests 100 . property $ do
   dag1 <- forAll (genDag1DSpec 2 6)
   hIn <- forAllHostInputs1D
   let roots0 = compileDag1DMulti dag1
@@ -174,8 +165,8 @@ law_fuseMultiNodesSound = withTests 100 . property $ do
 -- 3. `canonicalizeForILP` & `canonicalizeMultiForILP`
 --------------------------------------------------------------------------------
 
-law_canonicalizeForILPSound :: Property
-law_canonicalizeForILPSound = withTests 100 . property $ do
+hprop_canonicalize_for_ilp_sound :: Property
+hprop_canonicalize_for_ilp_sound = withTests 100 . property $ do
   dag1 <- forAll (genDag1DSpec 2 6)
   dag2 <- forAll (genDag2DSpec 2 5)
   hIn1 <- forAllHostInputs1D
@@ -213,8 +204,8 @@ law_canonicalizeForILPSound = withTests 100 . property $ do
 -- 4. `alphaCanonicalizeMulti`: Semantics + Digest Unification
 --------------------------------------------------------------------------------
 
-law_alphaCanonicalizeSoundAndUnifies :: Property
-law_alphaCanonicalizeSoundAndUnifies = withTests 100 . property $ do
+hprop_alpha_canonicalize_sound_and_unifies :: Property
+hprop_alpha_canonicalize_sound_and_unifies = withTests 100 . property $ do
   dag1 <- forAll (genDag1DSpec 2 5)
   stSpec <- forAll genSTProgSpec
   vOff <- forAll (Gen.int (Range.linear 1 50))
@@ -249,8 +240,8 @@ law_alphaCanonicalizeSoundAndUnifies = withTests 100 . property $ do
 -- 5. `absorbIsoOperand`
 --------------------------------------------------------------------------------
 
-law_absorbIsoOperandSound :: Property
-law_absorbIsoOperandSound = withTests 100 . property $ do
+hprop_absorb_iso_operand_sound :: Property
+hprop_absorb_iso_operand_sound = withTests 100 . property $ do
   swapA <- forAll Gen.bool
   swapB <- forAll Gen.bool
   revA <- forAll Gen.bool

@@ -8,6 +8,7 @@
 
 module Test.Janus.Tensor.Contract
   ( test_tensor_contract,
+    hprop_exact_dp_optimal,
   )
 where
 
@@ -46,14 +47,12 @@ import System.Directory (createDirectoryIfMissing, doesFileExist, getTemporaryDi
 import System.FilePath ((</>))
 import Test.Tasty
 import Test.Tasty.HUnit hiding (assert)
-import Test.Tasty.Hedgehog (testProperty)
 
 test_tensor_contract :: TestTree
 test_tensor_contract =
   testGroup
     "Janus.Tensor.Contract"
-    [ testProperty "planExactDP matches exhaustive brute-force FLOP optimum on random matrix chains" law_exactDPOptimal,
-      testCase "planTopK returns distinct ordered contraction trees" checkTopKDistinctAndOrdered,
+    [ testCase "planTopK returns distinct ordered contraction trees" checkTopKDistinctAndOrdered,
       testCase "planHeuristic scales cleanly to 20-operand networks and beats left-to-right order" checkHeuristic20,
       testCase "recognizeContractions lifts Dex forIx/sumIx and LogAddExp into NContract" checkRecognize,
       testCase "open-world custom TensorSemiring works with contract3" checkCustomSemiring,
@@ -100,8 +99,8 @@ matrixChainMinFlops dims =
       memoFinal = foldl stepLen memo0 [2 .. n]
    in memoFinal IM.! key n 0
 
-law_exactDPOptimal :: Property
-law_exactDPOptimal = property $ do
+hprop_exact_dp_optimal :: Property
+hprop_exact_dp_optimal = property $ do
   n <- forAll $ Gen.int (Range.linear 3 6)
   dims <- forAll $ Gen.list (Range.singleton (n + 1)) (Gen.int (Range.linear 2 40))
   let hg = mkChainHypergraph dims

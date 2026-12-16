@@ -9,6 +9,7 @@
 
 module Test.Janus.Tensor.AD.ForwardReverse
   ( test_tensor_ad_forward_reverse,
+    hprop_jvp_vjp_adjointness,
   )
 where
 
@@ -47,7 +48,6 @@ import Linear (V2 (..), V3 (..))
 import System.Environment (lookupEnv)
 import Test.Tasty
 import Test.Tasty.HUnit hiding (assert)
-import Test.Tasty.Hedgehog (testProperty)
 
 getBuildCfg :: IO CBuildConfig
 getBuildCfg = do
@@ -109,8 +109,7 @@ test_tensor_ad_forward_reverse =
       testCase "Custom open-world ScalarPrimSpec & KernelPrimSpec AD rules" checkCustomPrimADRules,
       testCase "General Pure-DSL & Typed Kernel AD Primitives (customAD1/2, multi-out, residuals, O(1) tape)" checkGeneralPureDSLADPrimitives,
       testCase "General Implicit Function Theorem (implicitDiff), Envelope Theorem (stationaryValue) & TypedDOFRule" checkImplicitAndStationaryAD,
-      testCase "4-way backend parity (IO = Argobots C = CUDAIO = CUDADejaFu) for jvp, vjp, grad & joint runValueAndGrad" checkFourWayADParity,
-      testProperty "Hedgehog: jvp/vjp inner-product adjointness <J*v, u> == <v, J^T*u> on random nonlinear graphs" law_jvpVjpAdjointness
+      testCase "4-way backend parity (IO = Argobots C = CUDAIO = CUDADejaFu) for jvp, vjp, grad & joint runValueAndGrad" checkFourWayADParity
     ]
 
 --------------------------------------------------------------------------------
@@ -449,8 +448,8 @@ checkFourWayADParity = do
 -- 6. Hedgehog Property: <J*v, u> == <v, J^T*u> Adjointness + Finite-Diff Match
 --------------------------------------------------------------------------------
 
-law_jvpVjpAdjointness :: Property
-law_jvpVjpAdjointness = withTests 25 $ property $ do
+hprop_jvp_vjp_adjointness :: Property
+hprop_jvp_vjp_adjointness = withTests 25 $ property $ do
   xs <- forAll $ Gen.list (Range.singleton 4) (Gen.double (Range.linearFrac (-1.2) 1.2))
   vs <- forAll $ Gen.list (Range.singleton 4) (Gen.double (Range.linearFrac (-1.0) 1.0))
   us <- forAll $ Gen.list (Range.singleton 3) (Gen.double (Range.linearFrac (-1.0) 1.0))

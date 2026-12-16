@@ -9,7 +9,14 @@
 -- contraction scratch planning, ST MTab planning, wavefront scheduling,
 -- Checkmate-style rematerialization, and Phase-3 loop schedules.
 module Test.Janus.Tensor.OptProps.Scheduling
-  ( schedulingTests,
+  ( hprop_pack_intervals_sound,
+    hprop_plan_contract_scratch_and_wavefront,
+    hprop_analyze_st_mtab_plan_sound,
+    hprop_phase2_serial_scheduling_sound_and_optimal,
+    hprop_wavefront_scheduling_and_repack_sound,
+    hprop_rematerialization_budget_sound,
+    hprop_multi_output_remat_and_dynamic_shapes,
+    hprop_phase3_loop_schedule_valid,
   )
 where
 
@@ -102,29 +109,13 @@ import Janus.Tensor.Lower.CUDA
 import Test.Janus.Tensor.OptProps.Gen
 import Test.Janus.Tensor.OptProps.RefEval
 import Test.Janus.Tensor.OptProps.Verify
-import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.Hedgehog (testProperty)
-
-schedulingTests :: TestTree
-schedulingTests =
-  testGroup
-    "Scheduling, Packing & Rematerialization"
-    [ testProperty "packIntervals & packIntervalsWith: alignment, non-overlap & peak bound" law_packIntervalsSound,
-      testProperty "planContractScratch & planContractWavefront: exact post-order slot non-overlap & wave causality" law_planContractScratchAndWavefront,
-      testProperty "analyzeSTMTabPlan: read-only/direct-out safety & skip-init scratch monotonicity" law_analyzeSTMTabPlanSound,
-      testProperty "Phase-2 serial scheduling: permutation, non-overlap, peak bound, optimality & determinism" law_phase2SerialSchedulingSoundAndOptimal,
-      testProperty "Wavefront scheduling & repackClusterPlanWavefront: wave non-overlap, disjoint extra-scratch & parity" law_wavefrontSchedulingAndRepackSound,
-      testProperty "Checkmate rematerialization under memory budgets: per-step liveness & IO/CUDAIO parity" law_rematerializationBudgetSound,
-      testProperty "Dynamic IxDyn shapes & multi-output rematerialization: verify + IO/CUDAIO/DejaFu parity" law_multiOutputRematAndDynamicShapes,
-      testProperty "Phase-3 loop scheduling: determinism & hardware WMMA/precision policy soundness" law_phase3LoopScheduleValid
-    ]
 
 --------------------------------------------------------------------------------
 -- 1. Interval Packing (`packIntervals` & `packIntervalsWith`)
 --------------------------------------------------------------------------------
 
-law_packIntervalsSound :: Property
-law_packIntervalsSound = withTests 150 . property $ do
+hprop_pack_intervals_sound :: Property
+hprop_pack_intervals_sound = withTests 150 . property $ do
   rawReqs <- forAll genIntervals
   let reqs = [(d, e, dig, align64 sz, nEl, eB) | (d, e, dig, sz, nEl, eB) <- rawReqs]
       (slots1, peak1) = packIntervals reqs
@@ -153,8 +144,8 @@ law_packIntervalsSound = withTests 150 . property $ do
 -- 2. Contraction Scratch & Wavefront Planning
 --------------------------------------------------------------------------------
 
-law_planContractScratchAndWavefront :: Property
-law_planContractScratchAndWavefront = withTests 150 . property $ do
+hprop_plan_contract_scratch_and_wavefront :: Property
+hprop_plan_contract_scratch_and_wavefront = withTests 150 . property $ do
   (hg, tree) <- forAll genRandomHypergraphAndTree
   let csp = planContractScratch hg tree
       (cspW, waveGroups) = planContractWavefront True hg tree
@@ -167,8 +158,8 @@ law_planContractScratchAndWavefront = withTests 150 . property $ do
 -- 3. `analyzeSTMTabPlan`
 --------------------------------------------------------------------------------
 
-law_analyzeSTMTabPlanSound :: Property
-law_analyzeSTMTabPlanSound = withTests 120 . property $ do
+hprop_analyze_st_mtab_plan_sound :: Property
+hprop_analyze_st_mtab_plan_sound = withTests 120 . property $ do
   stSpec <- forAll genSTProgSpec
   let raw = compileSTProgSpec stSpec
   case raw of
@@ -186,8 +177,8 @@ law_analyzeSTMTabPlanSound = withTests 120 . property $ do
 -- 4. Phase-2 Serial Scheduling & 2D Strip Packing
 --------------------------------------------------------------------------------
 
-law_phase2SerialSchedulingSoundAndOptimal :: Property
-law_phase2SerialSchedulingSoundAndOptimal = withTests 80 . property $ do
+hprop_phase2_serial_scheduling_sound_and_optimal :: Property
+hprop_phase2_serial_scheduling_sound_and_optimal = withTests 80 . property $ do
   dag1 <- forAll (genDag1DSpec 3 7)
   let raw = compileDag1DSpec dag1
   cp0 <- either (\e -> annotate e >> failure) pure (optimizeNodeILP (defaultCPUILPConfig {ilpExecMode = ExecMultiKernel}) defaultPlanConfig emptyDimEnv raw)
@@ -239,8 +230,8 @@ law_phase2SerialSchedulingSoundAndOptimal = withTests 80 . property $ do
 -- 5. Wavefront Scheduling & `repackClusterPlanWavefront`
 --------------------------------------------------------------------------------
 
-law_wavefrontSchedulingAndRepackSound :: Property
-law_wavefrontSchedulingAndRepackSound = withTests 50 . property $ do
+hprop_wavefront_scheduling_and_repack_sound :: Property
+hprop_wavefront_scheduling_and_repack_sound = withTests 50 . property $ do
   dag1 <- forAll (genDag1DSpec 3 6)
   hIn <- forAllHostInputs1D
   let raw = compileDag1DSpec dag1
@@ -287,8 +278,8 @@ law_wavefrontSchedulingAndRepackSound = withTests 50 . property $ do
 -- 6. Checkmate Rematerialization Under Memory Budgets
 --------------------------------------------------------------------------------
 
-law_rematerializationBudgetSound :: Property
-law_rematerializationBudgetSound = withTests 60 . property $ do
+hprop_rematerialization_budget_sound :: Property
+hprop_rematerialization_budget_sound = withTests 60 . property $ do
   dag1 <- forAll (genDag1DSpec 4 8)
   budgetPct <- forAll (Gen.element [50, 70, 85, 100])
   hIn <- forAllHostInputs1D
@@ -314,8 +305,8 @@ law_rematerializationBudgetSound = withTests 60 . property $ do
 -- 7. Phase-3 Loop Schedule Soundness & Determinism
 --------------------------------------------------------------------------------
 
-law_phase3LoopScheduleValid :: Property
-law_phase3LoopScheduleValid = withTests 60 . property $ do
+hprop_phase3_loop_schedule_valid :: Property
+hprop_phase3_loop_schedule_valid = withTests 60 . property $ do
   dag2 <- forAll (genDag2DSpec 2 5)
   let raw = compileDag2DSpec dag2
   cp <- either (\e -> annotate e >> failure) pure (optimizeNodeILP defaultCPUILPConfig defaultPlanConfig emptyDimEnv raw)
@@ -339,8 +330,8 @@ law_phase3LoopScheduleValid = withTests 60 . property $ do
 -- 8. Dynamic `IxDyn` Shapes & Multi-Output Rematerialization
 --------------------------------------------------------------------------------
 
-law_multiOutputRematAndDynamicShapes :: Property
-law_multiOutputRematAndDynamicShapes = withTests 40 . property $ do
+hprop_multi_output_remat_and_dynamic_shapes :: Property
+hprop_multi_output_remat_and_dynamic_shapes = withTests 40 . property $ do
   nM <- forAll (Gen.element [1, 3, 5, 8])
   nN <- forAll (Gen.element [1, 2, 4, 7])
   seed <- forAll (Gen.int (Range.linear 1 50))

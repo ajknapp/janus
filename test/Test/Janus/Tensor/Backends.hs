@@ -13,6 +13,8 @@
 
 module Test.Janus.Tensor.Backends
   ( test_tensor_backends,
+    hprop_cuda_dejafu_kernels,
+    hprop_cpu_parallel_dejafu,
   )
 where
 
@@ -101,7 +103,6 @@ import Test.DejaFu.Schedule (roundRobinSched, roundRobinSchedNP)
 import Test.DejaFu.Settings (defaultMemType)
 import Test.Tasty
 import Test.Tasty.HUnit hiding (assert)
-import Test.Tasty.Hedgehog (testProperty)
 
 getBuildCfg :: IO CBuildConfig
 getBuildCfg = do
@@ -136,9 +137,7 @@ test_tensor_backends =
       testCase "Cooperative single-kernel GPU execution (1 .cu, 1 .cubin, 1 launch, Classic & ILP)" checkCooperativeSingleKernelGPU,
       testCase "Sync reduction & race-freedom regressions (TensorST, ContractionTree, SyncBlockSmem)" checkSyncReductionAndRaceFreedom,
       testCase "Streamlined sync regressions (Cholesky 32/128, static BLIS arena, 1-barrier double-buffered reduce DejaFu)" checkStreamlinedSyncRegressions,
-      testCase "Global synchronization optimization (Janus.CSE.SyncOpt) on CUDA, CUDADejaFu & Argobots C" checkGlobalSyncOpt,
-      testProperty "DejaFu property: GPU tiled semiring matmul, AssocScan, Scatter & Reduce (CUDADejaFuM)" law_cudaDejaFuKernels,
-      testProperty "DejaFu property: multi-threaded CPU parallel For, Contract & Atomic Scatter (ParallelDejaFuM)" law_cpuParallelDejaFu
+      testCase "Global synchronization optimization (Janus.CSE.SyncOpt) on CUDA, CUDADejaFu & Argobots C" checkGlobalSyncOpt
     ]
 
 --------------------------------------------------------------------------------
@@ -533,8 +532,8 @@ checkCUDACodegen = do
 -- 9. DejaFu Property Tests for GPU Kernels (`CUDADejaFuM`)
 --------------------------------------------------------------------------------
 
-law_cudaDejaFuKernels :: Property
-law_cudaDejaFuKernels = withTests 20 . property $ do
+hprop_cuda_dejafu_kernels :: Property
+hprop_cuda_dejafu_kernels = withTests 20 . property $ do
   -- Randomized 3x4 * 4x3 matmul, 8-elem AssocScan, and 6-elem atomic Scatter under DejaFu!
   aList <- forAll $ Gen.list (Range.singleton 12) (Gen.double (Range.linearFrac (-5) 5))
   bList <- forAll $ Gen.list (Range.singleton 12) (Gen.double (Range.linearFrac (-5) 5))
@@ -592,8 +591,8 @@ law_cudaDejaFuKernels = withTests 20 . property $ do
 -- 10. DejaFu Property Tests for Parallel CPU Kernels (`ParallelDejaFuM`)
 --------------------------------------------------------------------------------
 
-law_cpuParallelDejaFu :: Property
-law_cpuParallelDejaFu = withTests 20 . property $ do
+hprop_cpu_parallel_dejafu :: Property
+hprop_cpu_parallel_dejafu = withTests 20 . property $ do
   xsList <- forAll $ Gen.list (Range.singleton 12) (Gen.double (Range.linearFrac (-10) 10))
   nWorkers <- forAll $ Gen.int (Range.linear 2 4)
   let parCfg = defaultCompileConfig {ccParallelThreshold = 1, ccUseParallel = True}

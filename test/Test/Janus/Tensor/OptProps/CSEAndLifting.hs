@@ -12,7 +12,18 @@
 -- (LICM), contraction lifting, lowering-level hoisting/peeling,
 -- iterate-invariant cluster splitting, and standalone @Janus.CSE.SyncOpt@.
 module Test.Janus.Tensor.OptProps.CSEAndLifting
-  ( cseAndLiftingTests,
+  ( hprop_cse_raw_expr_sound,
+    hprop_cse_raw_node_sound_and_idempotent,
+    hprop_cse_multi_raw_nodes_sound,
+    hprop_licm_zero_trip_and_guarded_reduce,
+    hprop_st_licm_dependency_safety,
+    hprop_recognize_contractions_sound,
+    hprop_lower_hoist_reduces_sound,
+    hprop_lower_hoist_scalars_sound,
+    hprop_peel_ix_zero_sound,
+    hprop_split_cluster_plan_invariant_sound,
+    hprop_sync_opt_random_grid_kernels,
+    hprop_sync_opt_lead_loop_and_smem_coloring,
   )
 where
 
@@ -124,33 +135,13 @@ import Test.DejaFu.Settings (defaultMemType)
 import Test.Janus.Tensor.OptProps.Gen
 import Test.Janus.Tensor.OptProps.RefEval
 import Test.Janus.Tensor.OptProps.Verify
-import Test.Tasty (TestTree, testGroup)
-import Test.Tasty.Hedgehog (testProperty)
-
-cseAndLiftingTests :: TestTree
-cseAndLiftingTests =
-  testGroup
-    "CSE & Code Lifting"
-    [ testProperty "cseRawExpr & cseRawExprShallowAbove preserve semantics, scope & guarded traps" law_cseRawExprSound,
-      testProperty "cseRawNode & cseRawNodeStopAt: soundness, idempotence & stop-boundary preservation" law_cseRawNodeSoundAndIdempotent,
-      testProperty "cseMultiRawNodes: multi-output DAG soundness" law_cseMultiRawNodesSound,
-      testProperty "NFor/EReduce LICM: zero-trip IxDyn and guarded reduction trap safety" law_licmZeroTripAndGuardedReduce,
-      testProperty "TensorST LICM: mutable TRef/MTab dependency & trap safety" law_stLicmDependencySafety,
-      testProperty "recognizeContractions & lowerUnaryContracts: contraction lifting soundness" law_recognizeContractionsSound,
-      testProperty "hoistExpr/BindingsInvariantReduces: lowering reduction lifting soundness" law_lowerHoistReducesSound,
-      testProperty "hoistExpr/BindingsInvariantScalars: lowering scalar lifting & writtenDigs safety" law_lowerHoistScalarsSound,
-      testProperty "peelIxZeroExpr & peelIxZeroBindings: ix==0 vs ix>0 specialization soundness" law_peelIxZeroSound,
-      testProperty "splitClusterPlanInvariant: iterate-invariant lifting order, pinned slots & parity" law_splitClusterPlanInvariantSound,
-      testProperty "Janus.CSE.SyncOpt: randomized multi-barrier, guarded & non-exact guard kernels on CUDADejaFu" law_syncOptRandomGridKernels,
-      testProperty "Janus.CSE.SyncOpt: lead-loop collapse, broadcast & smem arena coloring on CUDADejaFu" law_syncOptLeadLoopAndSmemColoring
-    ]
 
 --------------------------------------------------------------------------------
 -- 1. Scalar CSE & Trap-Safe Guard Preservation
 --------------------------------------------------------------------------------
 
-law_cseRawExprSound :: Property
-law_cseRawExprSound = withTests 120 . property $ do
+hprop_cse_raw_expr_sound :: Property
+hprop_cse_raw_expr_sound = withTests 120 . property $ do
   eSpec <- forAll (genExprSpec 3 True True)
   hIn <- forAllHostInputs1D
   let sh8 = six @(IxFin 8)
@@ -181,8 +172,8 @@ law_cseRawExprSound = withTests 120 . property $ do
 -- 2. RawNode CSE: Soundness, Idempotence, Stop Boundary, and Multi-Output
 --------------------------------------------------------------------------------
 
-law_cseRawNodeSoundAndIdempotent :: Property
-law_cseRawNodeSoundAndIdempotent = withTests 100 . property $ do
+hprop_cse_raw_node_sound_and_idempotent :: Property
+hprop_cse_raw_node_sound_and_idempotent = withTests 100 . property $ do
   dagSpec <- forAll (genDag1DSpec 2 6)
   hIn <- forAllHostInputs1D
   let raw0 = compileDag1DSpec dagSpec
@@ -202,8 +193,8 @@ law_cseRawNodeSoundAndIdempotent = withTests 100 . property $ do
       stopped = cseRawNodeStopAt (\attrs -> lookupPrimAttr primTagAttrKey attrs == Just "STOP_BOUNDARY") wrapped
   rawNodeDigest stopped === rawNodeDigest wrapped
 
-law_cseMultiRawNodesSound :: Property
-law_cseMultiRawNodesSound = withTests 100 . property $ do
+hprop_cse_multi_raw_nodes_sound :: Property
+hprop_cse_multi_raw_nodes_sound = withTests 100 . property $ do
   dagSpec <- forAll (genDag1DSpec 2 6)
   hIn <- forAllHostInputs1D
   let roots0 = compileDag1DMulti dagSpec
@@ -223,8 +214,8 @@ law_cseMultiRawNodesSound = withTests 100 . property $ do
 -- 3. NFor / EReduce LICM: Zero-Trip IxDyn & Guarded Reduction Trap Safety
 --------------------------------------------------------------------------------
 
-law_licmZeroTripAndGuardedReduce :: Property
-law_licmZeroTripAndGuardedReduce = withTests 100 . property $ do
+hprop_licm_zero_trip_and_guarded_reduce :: Property
+hprop_licm_zero_trip_and_guarded_reduce = withTests 100 . property $ do
   nDyn <- forAll (Gen.element [0, 1, 2, 5])
   divVal <- forAll (Gen.element [0.0, 0.5, -2.0 :: Double])
   useGuard <- forAll Gen.bool
@@ -262,8 +253,8 @@ law_licmZeroTripAndGuardedReduce = withTests 100 . property $ do
 -- 4. TensorST LICM Dependency & Trap Safety
 --------------------------------------------------------------------------------
 
-law_stLicmDependencySafety :: Property
-law_stLicmDependencySafety = withTests 100 . property $ do
+hprop_st_licm_dependency_safety :: Property
+hprop_st_licm_dependency_safety = withTests 100 . property $ do
   stSpec <- forAll genSTProgSpec
   hIn <- forAllHostInputs1D
   let raw0 = compileSTProgSpec stSpec
@@ -279,8 +270,8 @@ law_stLicmDependencySafety = withTests 100 . property $ do
 -- 5. Contraction Lifting (`recognizeContractions` & `lowerUnaryContracts`)
 --------------------------------------------------------------------------------
 
-law_recognizeContractionsSound :: Property
-law_recognizeContractionsSound = withTests 100 . property $ do
+hprop_recognize_contractions_sound :: Property
+hprop_recognize_contractions_sound = withTests 100 . property $ do
   icSpec <- forAll genImplicitContractSpec
   hIn <- forAllHostInputs2D
   let raw0 = compileImplicitContractSpec icSpec
@@ -300,8 +291,8 @@ law_recognizeContractionsSound = withTests 100 . property $ do
 -- 6. Lowering-Level Hoisting & Peeling (`Lower/CPU/Core.hs`)
 --------------------------------------------------------------------------------
 
-law_lowerHoistReducesSound :: Property
-law_lowerHoistReducesSound = withTests 120 . property $ do
+hprop_lower_hoist_reduces_sound :: Property
+hprop_lower_hoist_reduces_sound = withTests 120 . property $ do
   eSpec1 <- forAll (genExprSpec 3 True False)
   eSpec2 <- forAll (genExprSpec 2 True False)
   hIn <- forAllHostInputs1D
@@ -348,8 +339,8 @@ law_lowerHoistReducesSound = withTests 120 . property $ do
         ) :: PropertyT IO ()
       _ -> failure
 
-law_lowerHoistScalarsSound :: Property
-law_lowerHoistScalarsSound = withTests 120 . property $ do
+hprop_lower_hoist_scalars_sound :: Property
+hprop_lower_hoist_scalars_sound = withTests 120 . property $ do
   eSpec1 <- forAll (genExprSpec 3 False False)
   eSpec2 <- forAll (genExprSpec 2 False False)
   markIn0Written <- forAll Gen.bool
@@ -400,8 +391,8 @@ law_lowerHoistScalarsSound = withTests 120 . property $ do
         ) :: PropertyT IO ()
       _ -> failure
 
-law_peelIxZeroSound :: Property
-law_peelIxZeroSound = withTests 120 . property $ do
+hprop_peel_ix_zero_sound :: Property
+hprop_peel_ix_zero_sound = withTests 120 . property $ do
   eSpec <- forAll (genExprSpec 3 True False)
   hIn <- forAllHostInputs1D
   let sh8 = six @(IxFin 8)
@@ -448,8 +439,8 @@ law_peelIxZeroSound = withTests 120 . property $ do
 -- 7. Iterate-Invariant Cluster Splitting (`splitClusterPlanInvariant`)
 --------------------------------------------------------------------------------
 
-law_splitClusterPlanInvariantSound :: Property
-law_splitClusterPlanInvariantSound = withTests 60 . property $ do
+hprop_split_cluster_plan_invariant_sound :: Property
+hprop_split_cluster_plan_invariant_sound = withTests 60 . property $ do
   itSpec <- forAll genIterateSpec
   hIn <- forAllHostInputs1D
   let rawIter = compileIterateSpec itSpec
@@ -610,8 +601,8 @@ runSyncKernel spec pA pB pOut pTag1 pTag2 = do
                 (do o <- peekElemOff pOut 0; pokeElemOff pOut (o + 20.0) 0)
         syncGrid
 
-law_syncOptRandomGridKernels :: Property
-law_syncOptRandomGridKernels = withTests 45 . property $ do
+hprop_sync_opt_random_grid_kernels :: Property
+hprop_sync_opt_random_grid_kernels = withTests 45 . property $ do
   spec <- forAll genSyncKernelSpec
   let nTot = skGridX spec * skBlockX spec
   initA <- forAll (Gen.list (Range.singleton nTot) (fromIntegral <$> Gen.int (Range.linear (-4) 4)))
@@ -798,8 +789,8 @@ runLeadSmemKernel spec pBuf pOut = do
         syncBlock
     else pure ()
 
-law_syncOptLeadLoopAndSmemColoring :: Property
-law_syncOptLeadLoopAndSmemColoring = withTests 45 . property $ do
+hprop_sync_opt_lead_loop_and_smem_coloring :: Property
+hprop_sync_opt_lead_loop_and_smem_coloring = withTests 45 . property $ do
   spec <- forAll genLeadSmemSpec
   let nTot = lsGridX spec * lsBlockX spec
   initBuf <- forAll (Gen.list (Range.singleton nTot) (fromIntegral <$> Gen.int (Range.linear (-4) 4)))

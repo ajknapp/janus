@@ -7,6 +7,9 @@
 
 module Test.Janus.Tensor.Core
   ( test_tensor_core,
+    hprop_ix_iso,
+    hprop_ix_prism,
+    hprop_ix_affine,
   )
 where
 
@@ -36,16 +39,12 @@ import qualified Linear.V as LV
 import System.Environment (lookupEnv)
 import Test.Tasty
 import Test.Tasty.HUnit hiding (assert)
-import Test.Tasty.Hedgehog (testProperty)
 
 test_tensor_core :: TestTree
 test_tensor_core =
   testGroup
     "Janus.Tensor.Core"
-    [ testProperty "IxIso bijection & host/embedded parity laws" law_ixIso,
-      testProperty "IxPrism partial-inverse & host/embedded parity laws" law_ixPrism,
-      testProperty "IxAffine broadcast & window1D host/embedded parity" law_ixAffine,
-      testCase "Merkle digest determinism, beta-reduction & eta-contraction" checkMerkleAndBetaEta,
+    [ testCase "Merkle digest determinism, beta-reduction & eta-contraction" checkMerkleAndBetaEta,
       testCase "Rank-indexed static/dynamic table synonyms (ScalarTab..Tensor9Tab & TensorTab)" checkRankTabSynonyms,
       testCase "N-dimensional Ix [Sta 5, Sta 6, Dyn \"n\"] & bidirectional pattern synonyms" checkIxPatternsAndNDim,
       testCase "Kmett Representable/Applicative/Distributive, dot/trace & V2..V4/M33/V interop" checkLinearInterop,
@@ -68,8 +67,8 @@ checkIsoLaws iso = do
   fwdE === fwd
   bwdE === k
 
-law_ixIso :: Property
-law_ixIso = property $ do
+hprop_ix_iso :: Property
+hprop_ix_iso = property $ do
   -- ixSwap on (3, 5)
   checkIsoLaws (ixSwap :: IxIso (IxProd (IxFin 3) (IxFin 5)) (IxProd (IxFin 5) (IxFin 3)))
   -- ixAssocL / ixAssocR on ((2, 3), 4)
@@ -130,8 +129,8 @@ checkPrismLaws p = do
       fromIntegral (runIdentity idxJ) === k'
       evalPrismForwardOrd env p k' === j
 
-law_ixPrism :: Property
-law_ixPrism = property $ do
+hprop_ix_prism :: Property
+hprop_ix_prism = property $ do
   -- ixSlice
   off <- forAll $ Gen.int (Range.linear 0 6)
   checkPrismLaws (ixSlice off :: IxPrism (IxFin 4) (IxFin 10))
@@ -149,8 +148,8 @@ law_ixPrism = property $ do
         (ixSlice 1 :: IxPrism (IxFin 4) (IxFin 6))
     )
 
-law_ixAffine :: Property
-law_ixAffine = property $ do
+hprop_ix_affine :: Property
+hprop_ix_affine = property $ do
   let env = emptyDimEnv
       bcast = ixBroadcast :: IxAffine (IxProd (IxFin 4) (IxFin 5)) IxUnit
   kB <- forAll $ Gen.int (Range.linear 0 19)

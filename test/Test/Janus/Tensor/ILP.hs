@@ -10,6 +10,7 @@
 
 module Test.Janus.Tensor.ILP
   ( test_tensor_ilp,
+    hprop_ilp_matches_classic,
   )
 where
 
@@ -76,7 +77,6 @@ import Janus.Tensor.Compile.ILP.Solver
 import System.Environment (lookupEnv)
 import Test.Tasty
 import Test.Tasty.HUnit hiding (assert)
-import Test.Tasty.Hedgehog (testProperty)
 
 getBuildCfg :: IO CBuildConfig
 getBuildCfg = do
@@ -137,8 +137,7 @@ test_tensor_ilp =
       testCase "Tier 1 ILP fidelity: complex SIMD, hierarchical/padded layout cost, pass order, epilogue BLIS, PrecisionIEEE, & CUDA env trim" checkTier1FidelityFixes,
       testCase "Tier 2 pipeline upgrades: algebraic/DCE canonicalization, general LICM, complex/chained contraction, planTopK co-opt, layouts/decode, & per-step Phase-3" checkTier2PipelineUpgrades,
       testCase "Tier 3 kernel synthesis: ClusterFor SIMD/SLEEF/float4, N-D transpose, 1D stencil halo, BLIS tropical/complex/affine/tri, CUDA WMMA/Split-K/4D, & reductions/scans/serial accum" checkTier3KernelSynthesis,
-      testCase "Tier 4 structured LAPACK & TensorST: Merkle CSE Cholesky sharing, parForST/reduceST/contractUpdateST/runTensorST2, Phase-3 nb, & zero NKernelPrim LAPACK" checkTier4StructuredLinalgAndST,
-      testProperty "Hedgehog + DejaFu parity: OptILP matches OptClassic on randomized pipelines" law_ilpMatchesClassic
+      testCase "Tier 4 structured LAPACK & TensorST: Merkle CSE Cholesky sharing, parForST/reduceST/contractUpdateST/runTensorST2, Phase-3 nb, & zero NKernelPrim LAPACK" checkTier4StructuredLinalgAndST
     ]
 
 --------------------------------------------------------------------------------
@@ -1966,8 +1965,8 @@ checkTier4StructuredLinalgAndST = do
 -- 11. Hedgehog Property Test: OptILP == OptClassic Across Backends
 --------------------------------------------------------------------------------
 
-law_ilpMatchesClassic :: Property
-law_ilpMatchesClassic = withTests 15 . property $ do
+hprop_ilp_matches_classic :: Property
+hprop_ilp_matches_classic = withTests 15 . property $ do
   xs <- forAll $ Gen.list (Range.singleton 8) (Gen.double (Range.linearFrac (-5) 5))
   ys <- forAll $ Gen.list (Range.singleton 8) (Gen.double (Range.linearFrac (-5) 5))
   let xVec = VS.fromList xs

@@ -370,7 +370,6 @@ test-suite janus-test
                       Test.Janus.Tensor.ILP
                       Test.Janus.Tensor.Linalg
                       Test.Janus.Tensor.Optimize
-                      Test.Janus.Tensor.OptProps
                       Test.Janus.Tensor.OptProps.RefEval
                       Test.Janus.Tensor.OptProps.Verify
                       Test.Janus.Tensor.OptProps.Gen
