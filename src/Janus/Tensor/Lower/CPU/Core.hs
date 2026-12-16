@@ -4826,7 +4826,9 @@ evalSTStmtWithPlan stPlan hooks extraBuf extraOff env inits aliasedOuts = \case
     withJanusType @b @e $ do
       let n = sixEvalSize (leDimEnv env) sh
           szAligned = ((n * sizeOf (undefined :: b) + 63) `div` 64) * 64
-          !initElem = case IM.lookup tid inits of
+          -- Build the initializer lazily so skipInit / readOnly MTabs never
+          -- force lookupNodePtr on an elided input (e.g. inside an outlined ST helper).
+          mkInitElem () = case IM.lookup tid inits of
             Just (SomeSTInit _ lv (initExpr :: RawExpr c)) ->
               case eqT @b @c of
                 Just Refl -> compileExpr1 env lv initExpr
@@ -4854,7 +4856,7 @@ evalSTStmtWithPlan stPlan hooks extraBuf extraOff env inits aliasedOuts = \case
                 IM.notMember tid inits
                   && resolveEnvAlias (leAliases env) (rawNodeDigest initNode) == resolveEnvAlias (leAliases env) outDig
               skipInit = IS.member tid (stmpSkipInitIds stPlan) || sameAsSrc
-          unless skipInit $ sthNewMTabInit hooks n initElem dstPtr
+          unless skipInit $ sthNewMTabInit hooks n (mkInitElem ()) dstPtr
           pure (env {leSTMTabs = IM.insert tid (SomeMTabPtr sh dstPtr) (leSTMTabs env)}, extraOff, IS.insert tid aliasedOuts)
         _
           | IS.member tid (stmpReadOnlyIds stPlan),
@@ -4865,7 +4867,7 @@ evalSTStmtWithPlan stPlan hooks extraBuf extraOff env inits aliasedOuts = \case
           | otherwise -> do
               let dstPtr = fromVoidPtr (toVoidPtr (ptrAdd extraBuf (fromIntegral extraOff))) :: e (Ptr b)
               unless (IS.member tid (stmpSkipInitIds stPlan)) $
-                sthNewMTabInit hooks n initElem dstPtr
+                sthNewMTabInit hooks n (mkInitElem ()) dstPtr
               pure (env {leSTMTabs = IM.insert tid (SomeMTabPtr sh dstPtr) (leSTMTabs env)}, extraOff + szAligned, aliasedOuts)
   other -> do
     (env', off') <- evalSTStmtWithHooks hooks extraBuf extraOff env inits other
@@ -5610,11 +5612,11 @@ copyFrozenMTabWithPost resId dig sVar isMan ixVar postBs env nElems =
 -- outside iterative loops ('compileTensor') so repeated invocations on
 -- 'BackendIO' or C avoid rebuilding\/re-optimizing IR.
 data PreparedNode (i :: IxKind) (a :: K.Type)
-  = PreparedNode !ClusterPlan !Int
+  = PreparedNode !ClusterPlan !Int !(Maybe (RawNode i a))
 
 -- | Peak scratchpad size in bytes required by a 'PreparedNode'.
 preparedScratchBytes :: PreparedNode i a -> Int
-preparedScratchBytes (PreparedNode cplan _) = cpScratchBytes cplan
+preparedScratchBytes (PreparedNode cplan _ _) = cpScratchBytes cplan
 
 -- | Partition a 'PreparedNode' into @(preLoopPrep, loopBodyPrep)@ for outer
 -- loop-invariant code motion across iterative step loops.
@@ -5622,14 +5624,14 @@ splitPreparedNodeInvariant ::
   Set.Set Text.Text ->
   PreparedNode i a ->
   Maybe (PreparedNode i a, PreparedNode i a)
-splitPreparedNodeInvariant varIns (PreparedNode cplan _) =
+splitPreparedNodeInvariant varIns (PreparedNode cplan _ mRaw) =
   case splitClusterPlanInvariant varIns cplan of
     Nothing -> Nothing
     Just (preP, loopP, _) ->
       let extraOf p =
             let pk = foldl (\acc s -> max acc (bsOffsetBytes s + bsSizeBytes s)) 0 (Map.elems (cpSlots p))
              in ((pk + 63) `div` 64) * 64
-       in Just (PreparedNode preP (extraOf preP), PreparedNode loopP (extraOf loopP))
+       in Just (PreparedNode preP (extraOf preP) Nothing, PreparedNode loopP (extraOf loopP) mRaw)
 
 -- | Optimize a 'RawNode' into a 'PreparedNode' once for a fixed
 -- @(CompileConfig, DimEnv)@.
@@ -5652,7 +5654,7 @@ prepareNodeCPU cfg dEnv rawRoot =
       !interPeak =
         foldl (\acc s -> max acc (bsOffsetBytes s + bsSizeBytes s)) 0 allSlots
       !extraBaseOff = ((interPeak + 63) `div` 64) * 64
-   in PreparedNode cplan extraBaseOff
+   in PreparedNode cplan extraBaseOff (Just rawRoot)
 
 -- | Helper packing a list of byte pointers into a 'LocalArgs' tuple for
 -- 'emitLocalFunArgsM_' static C helper outlining.

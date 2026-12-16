@@ -1,0 +1,855 @@
+{-# LANGUAGE DataKinds #-}
+{-# LANGUAGE DerivingStrategies #-}
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE GADTs #-}
+{-# LANGUAGE LambdaCase #-}
+{-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
+{-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TypeApplications #-}
+
+-- | Hedgehog property tests for Tensor DSL CSE, loop-invariant code motion
+-- (LICM), contraction lifting, lowering-level hoisting/peeling,
+-- iterate-invariant cluster splitting, and standalone @Janus.CSE.SyncOpt@.
+module Test.Janus.Tensor.OptProps.CSEAndLifting
+  ( cseAndLiftingTests,
+  )
+where
+
+import Control.Monad (forM_)
+import Control.Monad.Reader (MonadReader, ask)
+import Data.Int (Int32, Int64)
+import qualified Data.IntMap.Strict as IM
+import qualified Data.IntSet as IS
+import qualified Data.Set as Set
+import qualified Data.Vector.Storable as VS
+import Data.Word (Word64, Word8)
+import Foreign.Ptr (Ptr, nullPtr)
+import qualified Foreign.Storable as FS
+import Hedgehog
+import qualified Hedgehog.Gen as Gen
+import qualified Hedgehog.Range as Range
+import Janus.Backend.C.CUDA
+  ( CUDADejaFu (..),
+    CUDADejaFuM,
+    CUDAThreadInfo (..),
+    CmdSync (..),
+    launchCUDADejaFuM,
+    launchCUDADejaFuMWith,
+    mkCUDAFeatureMapWithHints,
+  )
+import Janus.Backend.C.CUDA.Foreign (CUlaunchConfig (..), CUstream (..))
+import Janus.Backend.C.CUDA.SharedMem (CmdSharedMem (..))
+import Janus.Backend.C.Target (SyncOptHints (..), cudaSM80)
+import Janus.CSE (CSEExp, CSEM, withCSEWithFeatures)
+import Janus.Command.Cond (CmdCond (..), whenM_)
+import Janus.Command.Memory (CmdStorable (..), allocaAligned)
+import Janus.Command.Range (CmdRange (..))
+import Janus.Command.Ref (CmdRef (..))
+import Janus.Command.While (CmdWhile (..))
+import Janus.Data.HKD (ExpPtrWord (..))
+import Janus.Expression.Bits (ExpBits (..))
+import Janus.Expression.Bool (ExpBool (..))
+import Janus.Expression.Cast (ExpIntegralCast (..))
+import Janus.Expression.Eq (ExpEq (..))
+import Janus.Expression.Ord (ExpOrd (..))
+import Janus.Typed (JanusTyped)
+import Janus.Tensor.Compile.CSE
+  ( CSEAnyNode (..),
+    cseMultiRawNodes,
+    cseRawExpr,
+    cseRawExprShallowAbove,
+    cseRawNode,
+    cseRawNodeStopAt,
+  )
+import Janus.Tensor.Compile.Cluster
+  ( SomeClusterBinding (..),
+    splitClusterPlanInvariant,
+  )
+import Janus.Tensor.Compile.ILP
+  ( aggressiveCPUILPConfig,
+    defaultCPUILPConfig,
+    greedyCPUILPConfig,
+    optimizeToClusterPlan,
+  )
+import Janus.Tensor.Contract.Plan (defaultPlanConfig)
+import Janus.Tensor.Contract.Recognize (lowerUnaryContracts, recognizeContractions)
+import Janus.Tensor.IR
+  ( IxExpr (..),
+    RawExpr,
+    RawNode (NIterate),
+    ScalarBinOp (..),
+    ScalarCmpOp (..),
+    ScalarUnOp (..),
+    SomeRawNode (..),
+    iterStateInputName,
+    iterStepInputName,
+    mkAnnotateNode,
+    mkBinOp,
+    mkCast,
+    mkCmp,
+    mkFor,
+    mkIf,
+    mkInput,
+    mkLit,
+    mkOrd,
+    mkReduce,
+    mkUnOp,
+    rawNodeDigest,
+  )
+import Janus.Tensor.Index (IxDyn, IxFin, bindDim, emptyDimEnv, six)
+import Janus.Tensor.Lower.CPU
+  ( CompileConfig (..),
+    defaultCompileConfig,
+    emptyHostInputs,
+    evalTensorIO,
+    hoistBindingsInvariantReduces,
+    hoistBindingsInvariantScalars,
+    hoistExprInvariantReduces,
+    hoistExprInvariantScalars,
+    peelIxZeroBindings,
+    peelIxZeroExpr,
+  )
+import Janus.Tensor.Lower.CUDA
+  ( CUDACompileConfig (..),
+    defaultCUDACompileConfig,
+    evalTensorCUDAIO,
+  )
+import Janus.Tensor.Types (emptyPrimAttrs, insertPrimAttr, lookupPrimAttr, primTagAttrKey)
+import Data.Proxy (Proxy (..))
+import Data.Type.Equality ((:~:) (..))
+import Data.Typeable (eqT)
+import Test.DejaFu.Schedule (roundRobinSchedNP)
+import Test.DejaFu.Settings (defaultMemType)
+import Test.Janus.Tensor.OptProps.Gen
+import Test.Janus.Tensor.OptProps.RefEval
+import Test.Janus.Tensor.OptProps.Verify
+import Test.Tasty (TestTree, testGroup)
+import Test.Tasty.Hedgehog (testProperty)
+
+cseAndLiftingTests :: TestTree
+cseAndLiftingTests =
+  testGroup
+    "CSE & Code Lifting"
+    [ testProperty "cseRawExpr & cseRawExprShallowAbove preserve semantics, scope & guarded traps" law_cseRawExprSound,
+      testProperty "cseRawNode & cseRawNodeStopAt: soundness, idempotence & stop-boundary preservation" law_cseRawNodeSoundAndIdempotent,
+      testProperty "cseMultiRawNodes: multi-output DAG soundness" law_cseMultiRawNodesSound,
+      testProperty "NFor/EReduce LICM: zero-trip IxDyn and guarded reduction trap safety" law_licmZeroTripAndGuardedReduce,
+      testProperty "TensorST LICM: mutable TRef/MTab dependency & trap safety" law_stLicmDependencySafety,
+      testProperty "recognizeContractions & lowerUnaryContracts: contraction lifting soundness" law_recognizeContractionsSound,
+      testProperty "hoistExpr/BindingsInvariantReduces: lowering reduction lifting soundness" law_lowerHoistReducesSound,
+      testProperty "hoistExpr/BindingsInvariantScalars: lowering scalar lifting & writtenDigs safety" law_lowerHoistScalarsSound,
+      testProperty "peelIxZeroExpr & peelIxZeroBindings: ix==0 vs ix>0 specialization soundness" law_peelIxZeroSound,
+      testProperty "splitClusterPlanInvariant: iterate-invariant lifting order, pinned slots & parity" law_splitClusterPlanInvariantSound,
+      testProperty "Janus.CSE.SyncOpt: randomized multi-barrier, guarded & non-exact guard kernels on CUDADejaFu" law_syncOptRandomGridKernels,
+      testProperty "Janus.CSE.SyncOpt: lead-loop collapse, broadcast & smem arena coloring on CUDADejaFu" law_syncOptLeadLoopAndSmemColoring
+    ]
+
+--------------------------------------------------------------------------------
+-- 1. Scalar CSE & Trap-Safe Guard Preservation
+--------------------------------------------------------------------------------
+
+law_cseRawExprSound :: Property
+law_cseRawExprSound = withTests 120 . property $ do
+  eSpec <- forAll (genExprSpec 3 True True)
+  hIn <- forAllHostInputs1D
+  let sh8 = six @(IxFin 8)
+      in0 = mkInput "x0" sh8
+      in1 = mkInput "x1" sh8
+      expr0 = compileExprSpec sh8 0 in0 in1 eSpec
+      exprCse = cseRawExpr expr0
+      exprShallow = cseRawExprShallowAbove 100 expr0
+  either (\e -> annotate e >> failure) pure (verifyRawExpr (IS.singleton 0) IS.empty exprCse)
+  either (\e -> annotate e >> failure) pure (verifyRawExpr (IS.singleton 0) IS.empty exprShallow)
+  forM_ [0 .. 7] $ \i -> do
+    let ixEnv = IM.singleton 0 i
+        r0 = evalRefExpr emptyDimEnv hIn ixEnv IM.empty expr0
+        r1 = evalRefExpr emptyDimEnv hIn ixEnv IM.empty exprCse
+        r2 = evalRefExpr emptyDimEnv hIn ixEnv IM.empty exprShallow
+    case (r0, r1, r2) of
+      (Right v0, Right v1, Right v2) -> do
+        annotateShow (i, v0, v1, v2)
+        assert (approxDouble 1e-10 v0 v1)
+        assert (approxDouble 1e-10 v0 v2)
+      (Left t0, Left _, Left _) ->
+        annotate ("all trapped as expected: " <> show t0)
+      other -> do
+        annotate ("trap mismatch at i=" <> show i <> ": " <> show other)
+        failure
+
+--------------------------------------------------------------------------------
+-- 2. RawNode CSE: Soundness, Idempotence, Stop Boundary, and Multi-Output
+--------------------------------------------------------------------------------
+
+law_cseRawNodeSoundAndIdempotent :: Property
+law_cseRawNodeSoundAndIdempotent = withTests 100 . property $ do
+  dagSpec <- forAll (genDag1DSpec 2 6)
+  hIn <- forAllHostInputs1D
+  let raw0 = compileDag1DSpec dagSpec
+      raw1 = cseRawNode raw0
+      raw2 = cseRawNode raw1
+  either (\e -> annotate e >> failure) pure (verifyRawNode raw1)
+  either (\e -> annotate e >> failure) pure (verifyRawNode raw2)
+  r0 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hIn raw0)
+  r1 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hIn raw1)
+  r2 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hIn raw2)
+  assert (approxVecD 1e-10 r0 r1)
+  assert (approxVecD 1e-10 r1 r2)
+
+  -- Test cseRawNodeStopAt leaves a tagged NAnnotate subtree untouched
+  let stopAttrs = insertPrimAttr primTagAttrKey "STOP_BOUNDARY" emptyPrimAttrs
+      wrapped = mkAnnotateNode stopAttrs raw0
+      stopped = cseRawNodeStopAt (\attrs -> lookupPrimAttr primTagAttrKey attrs == Just "STOP_BOUNDARY") wrapped
+  rawNodeDigest stopped === rawNodeDigest wrapped
+
+law_cseMultiRawNodesSound :: Property
+law_cseMultiRawNodesSound = withTests 100 . property $ do
+  dagSpec <- forAll (genDag1DSpec 2 6)
+  hIn <- forAllHostInputs1D
+  let roots0 = compileDag1DMulti dagSpec
+      roots1 = [SomeRawNode n | CSEAnyNode n <- cseMultiRawNodes [CSEAnyNode n | SomeRawNode n <- roots0]]
+  forM_ roots1 $ \(SomeRawNode n) ->
+    either (\e -> annotate e >> failure) pure (verifyRawNode n)
+  refs0 <- either (\t -> annotateShow t >> failure) pure (evalRefMulti emptyDimEnv hIn roots0)
+  refs1 <- either (\t -> annotateShow t >> failure) pure (evalRefMulti emptyDimEnv hIn roots1)
+  length refs0 === length refs1
+  forM_ (zip refs0 refs1) $ \(SomeRefVec (v0 :: VS.Vector a), SomeRefVec (v1 :: VS.Vector b)) ->
+    ( case eqT @a @b of
+        Just Refl -> assert (approxHostVec 1e-10 v0 v1)
+        Nothing -> annotate "type mismatch across multi-output CSE" >> failure
+    ) :: PropertyT IO ()
+
+--------------------------------------------------------------------------------
+-- 3. NFor / EReduce LICM: Zero-Trip IxDyn & Guarded Reduction Trap Safety
+--------------------------------------------------------------------------------
+
+law_licmZeroTripAndGuardedReduce :: Property
+law_licmZeroTripAndGuardedReduce = withTests 100 . property $ do
+  nDyn <- forAll (Gen.element [0, 1, 2, 5])
+  divVal <- forAll (Gen.element [0.0, 0.5, -2.0 :: Double])
+  useGuard <- forAll Gen.bool
+  let shDyn = six @(IxDyn "N")
+      sh4 = six @(IxFin 4)
+      dEnv = bindDim "N" nDyn emptyDimEnv
+      -- A closed reduction that divides by `divVal` (traps if divVal == 0!).
+      -- When nDyn == 0 OR when guarded by `if abs(divVal) > 0.1`, LICM MUST NOT
+      -- speculate this reduction unconditionally!
+      unsafeRed =
+        mkReduce
+          (reifyMonoidChoice MonSum)
+          sh4
+          1
+          (mkBinOp BDiv (mkBinOp BAdd (mkCast (mkOrd (RIxVar 1 sh4))) (mkLit (1.0 :: Double))) (mkLit divVal))
+      body =
+        if useGuard
+          then mkIf (mkCmp CGt (mkUnOp UAbs (mkLit divVal)) (mkLit (0.1 :: Double))) unsafeRed (mkLit (0.0 :: Double))
+          else
+            -- When divVal == 0 and nDyn == 0, the NFor loop has 0 trips so it must NOT trap!
+            mkBinOp BAdd (mkCast (mkOrd (RIxVar 0 shDyn))) unsafeRed
+      raw0 = mkFor shDyn 0 body
+      rawCse = cseRawNode raw0
+  either (\e -> annotate e >> failure) pure (verifyRawNode rawCse)
+  let r0 = evalRefNode dEnv emptyHostInputs raw0
+      r1 = evalRefNode dEnv emptyHostInputs rawCse
+  case (r0, r1) of
+    (Right v0, Right v1) -> assert (approxVecD 1e-10 v0 v1)
+    (Left _, Left _) -> pure ()
+    other -> do
+      annotate ("zero-trip / guarded LICM trap mismatch: " <> show other)
+      failure
+
+--------------------------------------------------------------------------------
+-- 4. TensorST LICM Dependency & Trap Safety
+--------------------------------------------------------------------------------
+
+law_stLicmDependencySafety :: Property
+law_stLicmDependencySafety = withTests 100 . property $ do
+  stSpec <- forAll genSTProgSpec
+  hIn <- forAllHostInputs1D
+  let raw0 = compileSTProgSpec stSpec
+      rawCse = cseRawNode raw0
+  either (\e -> annotate e >> failure) pure (verifyRawNode rawCse)
+  r0 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hIn raw0)
+  r1 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hIn rawCse)
+  assert (approxVecD 1e-10 r0 r1)
+  ioRes <- evalIO $ evalTensorIO defaultCompileConfig emptyDimEnv hIn (rawNodeToTab raw0)
+  assert (approxVecD 1e-10 r0 ioRes)
+
+--------------------------------------------------------------------------------
+-- 5. Contraction Lifting (`recognizeContractions` & `lowerUnaryContracts`)
+--------------------------------------------------------------------------------
+
+law_recognizeContractionsSound :: Property
+law_recognizeContractionsSound = withTests 100 . property $ do
+  icSpec <- forAll genImplicitContractSpec
+  hIn <- forAllHostInputs2D
+  let raw0 = compileImplicitContractSpec icSpec
+      rawRec = recognizeContractions raw0
+      rawLow = lowerUnaryContracts rawRec
+  either (\e -> annotate e >> failure) pure (verifyRawNode rawRec)
+  either (\e -> annotate e >> failure) pure (verifyRawNode rawLow)
+  r0 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hIn raw0)
+  r1 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hIn rawRec)
+  r2 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hIn rawLow)
+  assert (approxVecD 1e-10 r0 r1)
+  assert (approxVecD 1e-10 r0 r2)
+  ioRes <- evalIO $ evalTensorIO (defaultCompileConfig {ccILPConfig = defaultCPUILPConfig}) emptyDimEnv hIn (rawNodeToTab raw0)
+  assert (approxVecD 1e-10 r0 ioRes)
+
+--------------------------------------------------------------------------------
+-- 6. Lowering-Level Hoisting & Peeling (`Lower/CPU/Core.hs`)
+--------------------------------------------------------------------------------
+
+law_lowerHoistReducesSound :: Property
+law_lowerHoistReducesSound = withTests 120 . property $ do
+  eSpec1 <- forAll (genExprSpec 3 True False)
+  eSpec2 <- forAll (genExprSpec 2 True False)
+  hIn <- forAllHostInputs1D
+  let sh8 = six @(IxFin 8)
+      in0 = mkInput "x0" sh8
+      in1 = mkInput "x1" sh8
+      e1 = compileExprSpec sh8 0 in0 in1 eSpec1
+      e2 = compileExprSpec sh8 0 in0 in1 eSpec2
+      -- Single expression hoisting
+      (hReds1, e1') = hoistExprInvariantReduces emptyDimEnv 0 8 e1
+      b1 = SomeClusterBinding (rawNodeDigest in0) 10 True 8 8 e1'
+      -- Multi-binding hoisting
+      bs0 =
+        [ SomeClusterBinding (rawNodeDigest in0) 10 True 8 8 e1,
+          SomeClusterBinding (rawNodeDigest in1) 11 True 8 8 e2
+        ]
+      (hRedsB, bs') = hoistBindingsInvariantReduces emptyDimEnv 0 8 bs0
+  either (\e -> annotate e >> failure) pure (verifyHoistedReduces 0 hReds1 [b1])
+  either (\e -> annotate e >> failure) pure (verifyHoistedReduces 0 hRedsB bs')
+  forM_ [0 .. 7] $ \i -> do
+    let ixEnv = IM.singleton 0 i
+        ref1 = evalRefExpr emptyDimEnv hIn ixEnv IM.empty e1
+        got1 = evalRefExprWithHoisted emptyDimEnv hIn ixEnv IM.empty hReds1 [] e1'
+    case (ref1, got1) of
+      (Right a, Right b) -> assert (approxDouble 1e-10 a b)
+      (Left _, Left _) -> pure ()
+      other -> annotate (show other) >> failure
+    case bs' of
+      [SomeClusterBinding _ _ _ _ _ (be1 :: RawExpr a1), SomeClusterBinding _ _ _ _ _ (be2 :: RawExpr a2)] ->
+        ( case (eqT @a1 @Double, eqT @a2 @Double) of
+            (Just Refl, Just Refl) -> do
+              let ref2 = evalRefExpr emptyDimEnv hIn ixEnv IM.empty e2
+                  gotB1 = evalRefExprWithHoisted emptyDimEnv hIn ixEnv IM.empty hRedsB [] be1
+                  gotB2 = evalRefExprWithHoisted emptyDimEnv hIn ixEnv IM.empty hRedsB [] be2
+              case (ref1, gotB1) of
+                (Right a, Right b) -> assert (approxDouble 1e-10 a b)
+                (Left _, Left _) -> pure ()
+                other -> annotate (show other) >> failure
+              case (ref2, gotB2) of
+                (Right a, Right b) -> assert (approxDouble 1e-10 a b)
+                (Left _, Left _) -> pure ()
+                other -> annotate (show other) >> failure
+            _ -> failure
+        ) :: PropertyT IO ()
+      _ -> failure
+
+law_lowerHoistScalarsSound :: Property
+law_lowerHoistScalarsSound = withTests 120 . property $ do
+  eSpec1 <- forAll (genExprSpec 3 False False)
+  eSpec2 <- forAll (genExprSpec 2 False False)
+  markIn0Written <- forAll Gen.bool
+  markIn1Written <- forAll Gen.bool
+  hIn <- forAllHostInputs1D
+  let sh8 = six @(IxFin 8)
+      in0 = mkInput "x0" sh8
+      in1 = mkInput "x1" sh8
+      written =
+        Set.fromList $
+          [rawNodeDigest in0 | markIn0Written]
+            <> [rawNodeDigest in1 | markIn1Written]
+      e1 = compileExprSpec sh8 0 in0 in1 eSpec1
+      e2 = compileExprSpec sh8 0 in0 in1 eSpec2
+      (hLets1, e1') = hoistExprInvariantScalars written 0 8 e1
+      b1 = SomeClusterBinding (rawNodeDigest in0) 10 True 8 8 e1'
+      bs0 =
+        [ SomeClusterBinding (rawNodeDigest in0) 10 True 8 8 e1,
+          SomeClusterBinding (rawNodeDigest in1) 11 True 8 8 e2
+        ]
+      (hLetsB, bs') = hoistBindingsInvariantScalars written 0 8 bs0
+  either (\e -> annotate e >> failure) pure (verifyHoistedScalars written 0 hLets1 [b1])
+  either (\e -> annotate e >> failure) pure (verifyHoistedScalars written 0 hLetsB bs')
+  forM_ [0 .. 7] $ \i -> do
+    let ixEnv = IM.singleton 0 i
+        ref1 = evalRefExpr emptyDimEnv hIn ixEnv IM.empty e1
+        got1 = evalRefExprWithHoisted emptyDimEnv hIn ixEnv IM.empty [] hLets1 e1'
+    case (ref1, got1) of
+      (Right a, Right b) -> assert (approxDouble 1e-10 a b)
+      (Left _, Left _) -> pure ()
+      other -> annotate (show other) >> failure
+    case bs' of
+      [SomeClusterBinding _ _ _ _ _ (be1 :: RawExpr a1), SomeClusterBinding _ _ _ _ _ (be2 :: RawExpr a2)] ->
+        ( case (eqT @a1 @Double, eqT @a2 @Double) of
+            (Just Refl, Just Refl) -> do
+              let ref2 = evalRefExpr emptyDimEnv hIn ixEnv IM.empty e2
+                  gotB1 = evalRefExprWithHoisted emptyDimEnv hIn ixEnv IM.empty [] hLetsB be1
+                  gotB2 = evalRefExprWithHoisted emptyDimEnv hIn ixEnv IM.empty [] hLetsB be2
+              case (ref1, gotB1) of
+                (Right a, Right b) -> assert (approxDouble 1e-10 a b)
+                (Left _, Left _) -> pure ()
+                other -> annotate (show other) >> failure
+              case (ref2, gotB2) of
+                (Right a, Right b) -> assert (approxDouble 1e-10 a b)
+                (Left _, Left _) -> pure ()
+                other -> annotate (show other) >> failure
+            _ -> failure
+        ) :: PropertyT IO ()
+      _ -> failure
+
+law_peelIxZeroSound :: Property
+law_peelIxZeroSound = withTests 120 . property $ do
+  eSpec <- forAll (genExprSpec 3 True False)
+  hIn <- forAllHostInputs1D
+  let sh8 = six @(IxFin 8)
+      in0 = mkInput "x0" sh8
+      in1 = mkInput "x1" sh8
+      e0 = compileExprSpec sh8 0 in0 in1 eSpec
+      eZero = peelIxZeroExpr 0 True e0
+      ePos = peelIxZeroExpr 0 False e0
+  bZero <- case peelIxZeroBindings 0 True [SomeClusterBinding (rawNodeDigest in0) 10 True 8 8 e0] of
+    [SomeClusterBinding _ _ _ _ _ (be :: RawExpr a)] ->
+      case eqT @a @Double of
+        Just Refl -> pure be
+        Nothing -> failure
+    _ -> failure
+  bPos <- case peelIxZeroBindings 0 False [SomeClusterBinding (rawNodeDigest in0) 10 True 8 8 e0] of
+    [SomeClusterBinding _ _ _ _ _ (be :: RawExpr a)] ->
+      case eqT @a @Double of
+        Just Refl -> pure be
+        Nothing -> failure
+    _ -> failure
+  -- At ix == 0, eZero must match e0
+  let rZeroRef = evalRefExpr emptyDimEnv hIn (IM.singleton 0 0) IM.empty e0
+      rZeroGot = evalRefExpr emptyDimEnv hIn (IM.singleton 0 0) IM.empty eZero
+      rZeroB = evalRefExpr emptyDimEnv hIn (IM.singleton 0 0) IM.empty bZero
+  case (rZeroRef, rZeroGot, rZeroB) of
+    (Right a, Right b, Right c) -> do
+      assert (approxDouble 1e-10 a b)
+      assert (approxDouble 1e-10 a c)
+    (Left _, Left _, Left _) -> pure ()
+    other -> annotate (show other) >> failure
+  -- At ix in 1..7, ePos must match e0
+  forM_ [1 .. 7] $ \i -> do
+    let rPosRef = evalRefExpr emptyDimEnv hIn (IM.singleton 0 i) IM.empty e0
+        rPosGot = evalRefExpr emptyDimEnv hIn (IM.singleton 0 i) IM.empty ePos
+        rPosB = evalRefExpr emptyDimEnv hIn (IM.singleton 0 i) IM.empty bPos
+    case (rPosRef, rPosGot, rPosB) of
+      (Right a, Right b, Right c) -> do
+        assert (approxDouble 1e-10 a b)
+        assert (approxDouble 1e-10 a c)
+      (Left _, Left _, Left _) -> pure ()
+      other -> annotate (show other) >> failure
+
+--------------------------------------------------------------------------------
+-- 7. Iterate-Invariant Cluster Splitting (`splitClusterPlanInvariant`)
+--------------------------------------------------------------------------------
+
+law_splitClusterPlanInvariantSound :: Property
+law_splitClusterPlanInvariantSound = withTests 60 . property $ do
+  itSpec <- forAll genIterateSpec
+  hIn <- forAllHostInputs1D
+  let rawIter = compileIterateSpec itSpec
+      varIns = Set.fromList [iterStepInputName, iterStateInputName]
+  -- Verify split invariants directly on the step body plan under all 3 tiers
+  case rawIter of
+    NIterate _ _ _ _ _ _ stepBody -> do
+      forM_ [greedyCPUILPConfig, defaultCPUILPConfig, aggressiveCPUILPConfig] $ \ilpC -> do
+        let cplan0 = optimizeToClusterPlan ilpC defaultPlanConfig emptyDimEnv stepBody
+        either (\e -> annotate ("base step plan invalid: " <> e) >> failure) pure (verifyClusterPlan cplan0)
+        case splitClusterPlanInvariant varIns cplan0 of
+          Nothing -> pure ()
+          Just (preP, loopP, totSc) -> do
+            assert (totSc >= 0)
+            either (\e -> annotate ("iterate split invalid: " <> e) >> failure) pure (verifyIterateSplit varIns preP loopP)
+    _ -> failure
+  -- Verify end-to-end execution parity vs RefEval across Greedy, Balanced, Aggressive, and CUDAIO
+  refOut <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hIn rawIter)
+  forM_ [greedyCPUILPConfig, defaultCPUILPConfig, aggressiveCPUILPConfig] $ \ilpC -> do
+    let cfg = defaultCompileConfig {ccILPConfig = ilpC}
+    got <- evalIO $ evalTensorIO cfg emptyDimEnv hIn (rawNodeToTab rawIter)
+    assert (approxVecD 1e-9 refOut got)
+  let cuCfg = defaultCUDACompileConfig {cudaBlockSize = 8}
+  gotCU <- evalIO $ evalTensorCUDAIO cuCfg emptyDimEnv hIn (rawNodeToTab rawIter)
+  assert (approxVecD 1e-9 refOut gotCU)
+
+--------------------------------------------------------------------------------
+-- 8. Standalone `Janus.CSE.SyncOpt` Property Tests
+--------------------------------------------------------------------------------
+
+data SyncStageSpec
+  = SSGlobalNbr !Int !Int !Int -- write buf(dst) at gid, syncGrid, read buf(src) at (gid+shift)&7
+  | SSBlockSmem !Int !Int -- write smem[tid], syncBlock, read smem[(tid+shift)&3], add to buf(dst)[gid]
+  | SSGuardBlock0 !Int !Bool -- whenM_ (bid == 0): write buf, syncBlock, tid==0 reads & writes buf
+  | SSPingPong !Int -- 2-step rangeM loop exchanging across neighbors with syncGrid
+  | SSNonExactGuard !Bool !Bool -- two independent ptr==0 guards (regresses SIOther collision!)
+  deriving stock (Eq, Show)
+
+data SyncKernelSpec = SyncKernelSpec
+  { skGridX :: !Int,
+    skBlockX :: !Int,
+    skKnownGrid :: !Bool,
+    skKnownBlock :: !Bool,
+    skDisjoint :: !Bool,
+    skStages :: ![SyncStageSpec]
+  }
+  deriving stock (Eq, Show)
+
+genSyncKernelSpec :: Gen SyncKernelSpec
+genSyncKernelSpec = do
+  g <- Gen.element [1, 2]
+  b <- Gen.element [2, 4]
+  kg <- Gen.bool
+  kb <- Gen.bool
+  disj <- Gen.bool
+  stages <-
+    Gen.list
+      (Range.linear 1 4)
+      ( Gen.choice
+          [ SSGlobalNbr <$> Gen.int (Range.linear 0 1) <*> Gen.int (Range.linear 0 1) <*> Gen.int (Range.linear 0 3),
+            SSBlockSmem <$> Gen.int (Range.linear 0 1) <*> Gen.int (Range.linear 0 3),
+            SSGuardBlock0 <$> Gen.int (Range.linear 0 1) <*> Gen.bool,
+            SSPingPong <$> Gen.int (Range.linear 1 2),
+            SSNonExactGuard <$> Gen.bool <*> Gen.bool
+          ]
+      )
+  pure (SyncKernelSpec g b kg kb disj stages)
+
+runSyncKernel ::
+  forall m e.
+  ( Monad m,
+    CmdSync m,
+    CmdCond m e,
+    CmdRange m e,
+    CmdSharedMem m e,
+    CmdStorable m e Double,
+    MonadReader (CUDAThreadInfo e) m,
+    ExpPtrWord e,
+    ExpIntegralCast e Int32 Int64,
+    ExpBits e Int64,
+    ExpEq e Int64,
+    ExpEq e Word64,
+    ExpOrd e Int64,
+    Num (e Int32),
+    Num (e Int64),
+    Num (e Word64),
+    Fractional (e Double)
+  ) =>
+  SyncKernelSpec ->
+  e (Ptr Double) ->
+  e (Ptr Double) ->
+  e (Ptr Double) ->
+  e (Ptr Word8) ->
+  e (Ptr Word8) ->
+  m ()
+runSyncKernel spec pA pB pOut pTag1 pTag2 = do
+  ti <- ask
+  let bid = toIntegral (_cudaThreadInfoBlockIdxX ti) :: e Int64
+      tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+      bdim = toIntegral (_cudaThreadInfoBlockDimX ti) :: e Int64
+      gid = bid * bdim + tid
+      nTot = fromIntegral (skGridX spec * skBlockX spec) :: e Int64
+      nBlk = fromIntegral (skBlockX spec) :: e Int64
+      pickBuf 0 = pA
+      pickBuf _ = pB
+  withSharedArray (Proxy @4) $ \(smem :: e (Ptr Double)) -> do
+    forM_ (skStages spec) $ \case
+      SSGlobalNbr dst src shift -> do
+        let bDst = pickBuf dst
+            bSrc = pickBuf src
+            nbr = iand (gid + fromIntegral shift) (nTot - 1)
+        v0 <- peekElemOff bSrc gid
+        pokeElemOff bDst (v0 + 1.5) gid
+        syncGrid
+        vn <- peekElemOff bSrc nbr
+        oldO <- peekElemOff pOut gid
+        pokeElemOff pOut (oldO + vn) gid
+        syncGrid
+      SSBlockSmem dst shift -> do
+        let bDst = pickBuf dst
+            nbrT = iand (tid + fromIntegral shift) (nBlk - 1)
+        v <- peekElemOff bDst gid
+        pokeElemOff smem (v * 0.5 + 0.25) tid
+        syncBlock
+        vs <- peekElemOff smem nbrT
+        oldO <- peekElemOff pOut gid
+        pokeElemOff pOut (oldO + vs) gid
+        syncBlock
+      SSGuardBlock0 dst useNested -> do
+        let bDst = pickBuf dst
+        whenM_ (bid `eq` 0) $ do
+          if useNested
+            then whenM_ (bid `eq` 0) (pokeElemOff bDst (fromIntegral (dst + 2) :: e Double) tid)
+            else pokeElemOff bDst (fromIntegral (dst + 3) :: e Double) tid
+          syncBlock
+          whenM_ (tid `eq` 0) $ do
+            v <- peekElemOff bDst (nBlk - 1)
+            oldO <- peekElemOff pOut 0
+            pokeElemOff pOut (oldO + v) 0
+          syncBlock
+      SSPingPong nIters -> do
+        rangeM 0 (fromIntegral nIters :: e Int64) $ \_ -> do
+          let nbr = iand (gid + 1) (nTot - 1)
+          va <- peekElemOff pA gid
+          pokeElemOff pB (va + 0.5) gid
+          syncGrid
+          vb <- peekElemOff pB nbr
+          pokeElemOff pA (vb * 0.5) gid
+          syncGrid
+      SSNonExactGuard _ _ -> do
+        whenM_ (ptrToWord64Expr pTag1 `eq` (0 :: e Word64)) $ do
+          syncBlock
+          whenM_ (bid `eq` 0) $
+            whenM_ (tid `eq` 0) $
+              ifThenElseM_
+                (ptrToWord64Expr pTag2 `eq` (0 :: e Word64))
+                (do o <- peekElemOff pOut 0; pokeElemOff pOut (o + 10.0) 0)
+                (do o <- peekElemOff pOut 0; pokeElemOff pOut (o + 20.0) 0)
+        syncGrid
+
+law_syncOptRandomGridKernels :: Property
+law_syncOptRandomGridKernels = withTests 45 . property $ do
+  spec <- forAll genSyncKernelSpec
+  let nTot = skGridX spec * skBlockX spec
+  initA <- forAll (Gen.list (Range.singleton nTot) (fromIntegral <$> Gen.int (Range.linear (-4) 4)))
+  initB <- forAll (Gen.list (Range.singleton nTot) (fromIntegral <$> Gen.int (Range.linear (-4) 4)))
+  tag1Null <- forAll Gen.bool
+  tag2Null <- forAll Gen.bool
+  let lcfg =
+        CUlaunchConfig
+          (fromIntegral (skGridX spec))
+          1
+          1
+          (fromIntegral (skBlockX spec))
+          1
+          1
+          0
+          (CUstream nullPtr)
+      hints =
+        SyncOptHints
+          { sohKnownGridDimX = if skKnownGrid spec then Just (skGridX spec) else Nothing,
+            sohMaxGridDimX = Just (skGridX spec),
+            sohKnownBlockDimX = if skKnownBlock spec then Just (skBlockX spec) else Nothing,
+            sohDisjointParams = skDisjoint spec,
+            sohSmemBudget = 16384
+          }
+      runOnce useOpt useNP =
+        allocaAligned @Double nTot $ \pA ->
+          allocaAligned @Double nTot $ \pB ->
+            allocaAligned @Double nTot $ \pOut ->
+              allocaAligned @Word8 8 $ \pDummy -> do
+                forM_ (zip [0 ..] initA) $ \(i, v) -> FS.pokeElemOff pA i v
+                forM_ (zip [0 ..] initB) $ \(i, v) -> FS.pokeElemOff pB i v
+                forM_ [0 .. nTot - 1] $ \i -> FS.pokeElemOff pOut i (0.0 :: Double)
+                let t1 = if tag1Null then nullPtr else pDummy
+                    t2 = if tag2Null then nullPtr else pDummy
+                    act =
+                      if useOpt
+                        then
+                          withCSEWithFeatures
+                            (mkCUDAFeatureMapWithHints cudaSM80 hints)
+                            (runSyncKernel @(CSEM CUDADejaFuM CUDADejaFu) @(CSEExp CUDADejaFu) spec)
+                            (CUDADejaFu pA)
+                            (CUDADejaFu pB)
+                            (CUDADejaFu pOut)
+                            (CUDADejaFu t1)
+                            (CUDADejaFu t2)
+                        else
+                          runSyncKernel @CUDADejaFuM @CUDADejaFu
+                            spec
+                            (CUDADejaFu pA)
+                            (CUDADejaFu pB)
+                            (CUDADejaFu pOut)
+                            (CUDADejaFu t1)
+                            (CUDADejaFu t2)
+                eRes <-
+                  if useNP
+                    then (\(r, _, _) -> r) <$> launchCUDADejaFuMWith roundRobinSchedNP defaultMemType () lcfg act
+                    else fst <$> launchCUDADejaFuM lcfg act
+                outA <- VS.generateM nTot (FS.peekElemOff pA)
+                outB <- VS.generateM nTot (FS.peekElemOff pB)
+                outO <- VS.generateM nTot (FS.peekElemOff pOut)
+                pure (eRes, VS.concat [outA, outB, outO])
+  (rRaw, vRaw) <- evalIO (runOnce False False)
+  (rOptRR, vOptRR) <- evalIO (runOnce True False)
+  (rOptNP, vOptNP) <- evalIO (runOnce True True)
+  case (rRaw, rOptRR, rOptNP) of
+    (Right (), Right (), Right ()) -> do
+      assert (approxVecD 1e-10 vRaw vOptRR)
+      assert (approxVecD 1e-10 vRaw vOptNP)
+    other -> do
+      annotate ("SyncOpt DejaFu failure: " <> show other)
+      failure
+
+--------------------------------------------------------------------------------
+-- 9. Standalone `Janus.CSE.SyncOpt`: Lead-Loop, Broadcast & Smem Arena Coloring
+--------------------------------------------------------------------------------
+
+data LeadSmemSpec = LeadSmemSpec
+  { lsGridX :: !Int,
+    lsBlockX :: !Int,
+    lsLeadIters :: !Int,
+    lsUseTwoSmem :: !Bool,
+    lsUseLeadWhile :: !Bool,
+    lsSinkLoad :: !Bool,
+    lsKnownDims :: !Bool
+  }
+  deriving stock (Eq, Show)
+
+genLeadSmemSpec :: Gen LeadSmemSpec
+genLeadSmemSpec =
+  LeadSmemSpec
+    <$> Gen.element [1, 2]
+    <*> Gen.element [2, 4]
+    <*> Gen.int (Range.linear 0 4)
+    <*> Gen.bool
+    <*> Gen.bool
+    <*> Gen.bool
+    <*> Gen.bool
+
+runLeadSmemKernel ::
+  forall m e.
+  ( Monad m,
+    CmdSync m,
+    CmdCond m e,
+    CmdRange m e,
+    CmdWhile m e,
+    CmdRef m e,
+    JanusTyped e Int64,
+    JanusTyped e Double,
+    JanusTyped e Bool,
+    CmdSharedMem m e,
+    CmdStorable m e Double,
+    MonadReader (CUDAThreadInfo e) m,
+    ExpIntegralCast e Int32 Int64,
+    ExpBits e Int64,
+    ExpEq e Int64,
+    ExpOrd e Int64,
+    Num (e Int32),
+    Num (e Int64),
+    Fractional (e Double)
+  ) =>
+  LeadSmemSpec ->
+  e (Ptr Double) ->
+  e (Ptr Double) ->
+  m ()
+runLeadSmemKernel spec pBuf pOut = do
+  ti <- ask
+  let bid = toIntegral (_cudaThreadInfoBlockIdxX ti) :: e Int64
+      tid = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+      bdim = toIntegral (_cudaThreadInfoBlockDimX ti) :: e Int64
+      gid = bid * bdim + tid
+      nBlk = fromIntegral (lsBlockX spec) :: e Int64
+      nTot = fromIntegral (lsGridX spec * lsBlockX spec) :: e Int64
+  -- Phase 1: Optional lead-thread while/range loop over pBuf[0..iters-1] + broadcast
+  whenM_ (bid `eq` 0) $
+    whenM_ (tid `eq` 0) $ do
+      if lsUseLeadWhile spec
+        then do
+          iRef <- newRef (0 :: e Int64)
+          accRef <- newRef (1.0 :: e Double)
+          whileM true $ \cont -> do
+            i <- readRef iRef
+            ifThenElseM_
+              (i `lt` fromIntegral (lsLeadIters spec))
+              ( do
+                  let idx = iand i (nTot - 1)
+                  v <- peekElemOff pBuf idx
+                  a <- readRef accRef
+                  pokeElemOff pBuf (v + a) idx
+                  writeRef accRef (a + 0.5)
+                  writeRef iRef (i + 1)
+              )
+              (writeRef cont false)
+        else
+          rangeM 0 (fromIntegral (lsLeadIters spec) :: e Int64) $ \i -> do
+            let idx = iand i (nTot - 1)
+            v <- peekElemOff pBuf idx
+            pokeElemOff pBuf (v + 1.0) idx
+  syncGrid
+  -- Phase 2: Two sequential shared-memory scopes testing arena coloring & release barriers
+  withSharedArray (Proxy @4) $ \(sm1 :: e (Ptr Double)) -> do
+    v <- peekElemOff pBuf gid
+    pokeElemOff sm1 (v * 2.0 + 0.25) tid
+    syncBlock
+    let nbr = iand (tid + 1) (nBlk - 1)
+    s1 <- peekElemOff sm1 nbr
+    pokeElemOff pOut s1 gid
+    syncBlock
+  if lsUseTwoSmem spec
+    then
+      withSharedArray (Proxy @4) $ \(sm2 :: e (Ptr Double)) -> do
+        -- Thread-guarded load sinking + broadcast pattern
+        whenM_ (tid `eq` 0) $ do
+          v0 <- peekElemOff pBuf (bid * bdim)
+          pokeElemOff sm2 (v0 + 3.0) (0 :: e Int64)
+        syncBlock
+        bcast <- peekElemOff sm2 (0 :: e Int64)
+        if lsSinkLoad spec
+          then whenM_ (tid `eq` 0) $ do
+            o <- peekElemOff pOut gid
+            pokeElemOff pOut (o + bcast) gid
+          else do
+            o <- peekElemOff pOut gid
+            pokeElemOff pOut (o + bcast) gid
+        syncBlock
+    else pure ()
+
+law_syncOptLeadLoopAndSmemColoring :: Property
+law_syncOptLeadLoopAndSmemColoring = withTests 45 . property $ do
+  spec <- forAll genLeadSmemSpec
+  let nTot = lsGridX spec * lsBlockX spec
+  initBuf <- forAll (Gen.list (Range.singleton nTot) (fromIntegral <$> Gen.int (Range.linear (-4) 4)))
+  let lcfg =
+        CUlaunchConfig
+          (fromIntegral (lsGridX spec))
+          1
+          1
+          (fromIntegral (lsBlockX spec))
+          1
+          1
+          0
+          (CUstream nullPtr)
+      hints =
+        SyncOptHints
+          { sohKnownGridDimX = if lsKnownDims spec then Just (lsGridX spec) else Nothing,
+            sohMaxGridDimX = Just (lsGridX spec),
+            sohKnownBlockDimX = if lsKnownDims spec then Just (lsBlockX spec) else Nothing,
+            sohDisjointParams = True,
+            sohSmemBudget = 16384
+          }
+      runOnce useOpt useNP =
+        allocaAligned @Double nTot $ \pBuf ->
+          allocaAligned @Double nTot $ \pOut -> do
+            forM_ (zip [0 ..] initBuf) $ \(i, v) -> FS.pokeElemOff pBuf i v
+            forM_ [0 .. nTot - 1] $ \i -> FS.pokeElemOff pOut i (0.0 :: Double)
+            let act =
+                  if useOpt
+                    then
+                      withCSEWithFeatures
+                        (mkCUDAFeatureMapWithHints cudaSM80 hints)
+                        (runLeadSmemKernel @(CSEM CUDADejaFuM CUDADejaFu) @(CSEExp CUDADejaFu) spec)
+                        (CUDADejaFu pBuf)
+                        (CUDADejaFu pOut)
+                    else
+                      runLeadSmemKernel @CUDADejaFuM @CUDADejaFu spec (CUDADejaFu pBuf) (CUDADejaFu pOut)
+            eRes <-
+              if useNP
+                then (\(r, _, _) -> r) <$> launchCUDADejaFuMWith roundRobinSchedNP defaultMemType () lcfg act
+                else fst <$> launchCUDADejaFuM lcfg act
+            outB <- VS.generateM nTot (FS.peekElemOff pBuf)
+            outO <- VS.generateM nTot (FS.peekElemOff pOut)
+            pure (eRes, VS.concat [outB, outO])
+  (rRaw, vRaw) <- evalIO (runOnce False False)
+  (rOptRR, vOptRR) <- evalIO (runOnce True False)
+  (rOptNP, vOptNP) <- evalIO (runOnce True True)
+  case (rRaw, rOptRR, rOptNP) of
+    (Right (), Right (), Right ()) -> do
+      assert (approxVecD 1e-10 vRaw vOptRR)
+      assert (approxVecD 1e-10 vRaw vOptNP)
+    other -> do
+      annotate ("SyncOpt Lead/Smem DejaFu failure: " <> show other)
+      failure

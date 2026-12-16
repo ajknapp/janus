@@ -4558,7 +4558,7 @@ execClusterPlanGridCPU simdDict gctx cfg mTreeOverride plan envBase =
 --------------------------------------------------------------------------------
 
 repackPreparedGrid :: CompileConfig -> DimEnv -> PreparedNode i a -> (PreparedNode i a, CPUGridMode, Int, Int, Bool)
-repackPreparedGrid cfg dEnv (PreparedNode cplan0 extraBase0) =
+repackPreparedGrid cfg dEnv (PreparedNode cplan0 extraBase0 mRaw) =
   let mode = planCPUGridModeCluster cfg dEnv cplan0
       (cplan, extraBaseOff) =
         if mode /= CPUGridSerial && not (cpIsWavePacked cplan0)
@@ -4569,7 +4569,7 @@ repackPreparedGrid cfg dEnv (PreparedNode cplan0 extraBase0) =
              in (cp', align64 interPeak)
           else (cplan0, extraBase0)
       maxMon = clusterPlanMaxMonoidBytes cfg dEnv cplan
-   in (PreparedNode cplan extraBaseOff, mode, cpScratchBytes cplan, maxMon, cpIsStatic cplan)
+   in (PreparedNode cplan extraBaseOff mRaw, mode, cpScratchBytes cplan, maxMon, cpIsStatic cplan)
 
 peelPassthroughInput :: RawNode j b -> Maybe Text.Text
 peelPassthroughInput = \case
@@ -4610,7 +4610,7 @@ runPreparedInsideGridWithScalars ::
   e (Ptr Word8) -> -- scratchPtr
   e (Ptr Word8) -> -- rootOutPtr
   m ()
-runPreparedInsideGridWithScalars simdDict gctx cfg mTreeOverride dEnv mRawRoot (PreparedNode cplan _) inputs scNodes scratchPtr rootOutPtr =
+runPreparedInsideGridWithScalars simdDict gctx cfg mTreeOverride dEnv mRawRoot (PreparedNode cplan _ mPrepRaw) inputs scNodes scratchPtr rootOutPtr =
   let rawInputs =
         Map.map
           (\(SomeTensorView (tv :: TensorView e s b)) -> withJanusType @b @e (fromVoidPtr (toVoidPtr (tvPtr tv))))
@@ -4639,8 +4639,9 @@ runPreparedInsideGridWithScalars simdDict gctx cfg mTreeOverride dEnv mRawRoot (
             leSTRefs = IM.empty,
             leSTMTabs = IM.empty
           }
+      mEffRoot = case mRawRoot of Just r -> Just r; Nothing -> mPrepRaw
    in if null (cpClusters cplan)
-        then case mRawRoot >>= \rr -> (,) rr <$> peelPassthroughInput rr of
+        then case mEffRoot >>= \rr -> (,) rr <$> peelPassthroughInput rr of
           Just (rr, nm) ->
             let nEl = sixEvalSize dEnv (rawNodeShape rr)
                 srcRaw = Map.findWithDefault (error ("runPreparedInsideGrid: missing passthrough input " <> Text.unpack nm)) nm rawInputs
@@ -4668,7 +4669,7 @@ buildSingleGridHost ::
   JanusCMT t ()
 buildSingleGridHost cfg mTreeOverride dEnv inputSpecs rawNode inPtrArr outRaw = do
   let prep0 = prepareNodeCPU cfg dEnv rawNode
-      (prep@(PreparedNode cplan _), mode, baseSc, maxMon, isStatic) = repackPreparedGrid cfg dEnv prep0
+      (prep@(PreparedNode cplan _ _), mode, baseSc, maxMon, isStatic) = repackPreparedGrid cfg dEnv prep0
       maxT = modeMaxThreads mode
       blisSlotB = clusterPlanBLISSlotBytes cfg dEnv mode cplan
       (coopOff, slotStride, ptrSlotOff, blisOff, blisSlot, totalSc) = computeGridScratchLayout baseSc maxT maxMon blisSlotB
@@ -4697,7 +4698,7 @@ buildSingleGridHostPortable ::
   JanusCMT PortableC ()
 buildSingleGridHostPortable cfg mTreeOverride dEnv inputSpecs rawNode inPtrArr outRaw = do
   let prep0 = prepareNodeCPU cfg dEnv rawNode
-      (prep@(PreparedNode cplan _), mode, baseSc, maxMon, isStatic) = repackPreparedGrid cfg dEnv prep0
+      (prep@(PreparedNode cplan _ _), mode, baseSc, maxMon, isStatic) = repackPreparedGrid cfg dEnv prep0
       maxT = modeMaxThreads mode
       blisSlotB = clusterPlanBLISSlotBytes cfg dEnv mode cplan
       (coopOff, slotStride, ptrSlotOff, blisOff, blisSlot, totalSc) = computeGridScratchLayout baseSc maxT maxMon blisSlotB
@@ -4981,7 +4982,7 @@ evalIterateCGrid buildCfg cfg dEnv varIns (tName, ctxName, stName) stSize diagSi
             compileConfigCacheKey cfg
           ]
       prep0 = prepareNodeCPU cfg dEnv rawNode
-      (prep@(PreparedNode cplanIter _), mode, baseSubSc0, maxMon, isStatic) = repackPreparedGrid cfg dEnv prep0
+      (prep@(PreparedNode cplanIter _ _), mode, baseSubSc0, maxMon, isStatic) = repackPreparedGrid cfg dEnv prep0
       (mPrePrep, loopPrep) = case splitPreparedNodeInvariant varIns prep of
         Just (preP, lpP) -> (Just preP, lpP)
         Nothing -> (Nothing, prep)
@@ -5135,13 +5136,13 @@ lowerPreparedNodeCPUWithSIMD ::
   PreparedNode i a ->
   TensorView e i a ->
   m ()
-lowerPreparedNodeCPUWithSIMD simdDict cfg mTreeOverride dEnv inputs mCallerScratch prep@(PreparedNode cplan _) outView =
+lowerPreparedNodeCPUWithSIMD simdDict cfg mTreeOverride dEnv inputs mCallerScratch prep@(PreparedNode cplan _ mRaw) outView =
   withJanusType @a @e $
     withJanusType @Word8 @e $
       withScratchBytes (ccScratchPolicy cfg) (cpIsStatic cplan) (cpScratchBytes cplan) mCallerScratch $ \scratchPtr -> do
         let gctx = mkSerialCPUGridCtx simdDict scratchPtr
             rootOutPtr = fromVoidPtr (toVoidPtr (tvPtr outView)) :: e (Ptr Word8)
-        runPreparedInsideGrid simdDict gctx cfg mTreeOverride dEnv Nothing prep inputs scratchPtr rootOutPtr
+        runPreparedInsideGrid simdDict gctx cfg mTreeOverride dEnv mRaw prep inputs scratchPtr rootOutPtr
 
 -- | Lower a pre-built 'PreparedNode' into caller-supplied input\/output views
 -- (polymorphic over any 'CmdParWorker', including 'PortableC').
@@ -5200,7 +5201,7 @@ lowerNodeCPUWithOverride ::
   TensorView e i a ->
   m ()
 lowerNodeCPUWithOverride cfg mTreeOverride dEnv inputs mCallerScratch rawRoot outView =
-  let prep@(PreparedNode cplan _) = prepareNodeCPU cfg dEnv rawRoot
+  let prep@(PreparedNode cplan _ _) = prepareNodeCPU cfg dEnv rawRoot
    in withJanusType @a @e $
         withJanusType @Word8 @e $
           withScratchBytes (ccScratchPolicy cfg) (cpIsStatic cplan) (cpScratchBytes cplan) mCallerScratch $ \scratchPtr -> do
@@ -5413,22 +5414,22 @@ evalTensorDejaFu cfg nWorkers dEnv hostInputs tab = do
       nW = max 1 nWorkers
       rawNode = buildNode (materialize tab)
       prep0 = prepareNodeCPU cfg dEnv rawNode
-      (PreparedNode cplan1 exOff1, mode0, _, maxMon, _) = repackPreparedGrid cfg dEnv prep0
+      (PreparedNode cplan1 exOff1 mRaw1, mode0, _, maxMon, _) = repackPreparedGrid cfg dEnv prep0
       (prep, baseSc) =
         if nW > 1 && not (cpIsWavePacked cplan1)
           then
             let cpW = repackClusterPlanWavefront dEnv cplan1
                 allSlots = Map.elems (cpSlots cpW) <> concatMap Map.elems (IM.elems (cpStepSlots cpW))
                 interPeak = foldl (\acc s -> max acc (bsOffsetBytes s + bsSizeBytes s)) 0 allSlots
-             in (PreparedNode cpW (align64 interPeak), cpScratchBytes cpW)
-          else (PreparedNode cplan1 exOff1, cpScratchBytes cplan1)
+             in (PreparedNode cpW (align64 interPeak) mRaw1, cpScratchBytes cpW)
+          else (PreparedNode cplan1 exOff1 mRaw1, cpScratchBytes cplan1)
       mode = case mode0 of
         CPUGridBlocked _ blkD0 | nW >= blkD0 -> CPUGridExplicit (max 1 (nW `div` blkD0)) blkD0
         _ -> CPUGridExplicit nW 1
       maxT = modeMaxThreads mode
       blkD = modeBlockDim mode
       gridX = max 1 (maxT `div` max 1 blkD)
-      blisSlotB = case prep of PreparedNode cpDF _ -> clusterPlanBLISSlotBytes cfg dEnv mode cpDF
+      blisSlotB = case prep of PreparedNode cpDF _ _ -> clusterPlanBLISSlotBytes cfg dEnv mode cpDF
       (coopOff, slotStride, ptrSlotOff, blisOff, blisSlot, totalSc) = computeGridScratchLayout baseSc maxT maxMon blisSlotB
       launchCfg =
         CUlaunchConfig

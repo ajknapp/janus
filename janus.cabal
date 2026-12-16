@@ -370,6 +370,14 @@ test-suite janus-test
                       Test.Janus.Tensor.ILP
                       Test.Janus.Tensor.Linalg
                       Test.Janus.Tensor.Optimize
+                      Test.Janus.Tensor.OptProps
+                      Test.Janus.Tensor.OptProps.RefEval
+                      Test.Janus.Tensor.OptProps.Verify
+                      Test.Janus.Tensor.OptProps.Gen
+                      Test.Janus.Tensor.OptProps.CSEAndLifting
+                      Test.Janus.Tensor.OptProps.Fusion
+                      Test.Janus.Tensor.OptProps.Clustering
+                      Test.Janus.Tensor.OptProps.Scheduling
                       Test.Janus.Tensor.Validation
                       Test.Janus.Tensor.VirtualFusion
                       Test.Janus.Tensor.AD.ForwardReverse
@@ -413,6 +421,7 @@ test-suite janus-test
                     , tasty-hedgehog
                     , tasty-hunit
                     , template-haskell
+                    , text
                     , these
                     , transformers
                     , vector

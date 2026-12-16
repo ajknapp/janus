@@ -87,6 +87,7 @@ import Janus.Tensor.IR
     mkLet,
     mkLit,
     mkMkComplex,
+    mkMonoidSpecWithKind,
     mkOrd,
     mkReadMTab,
     mkReadSTRef,
@@ -1092,7 +1093,10 @@ alphaCanonicalizeMulti roots0 =
     canonNodeChildren = \case
       n@(NInput {}) -> pure n
       NReindex _ m inner -> mkReindex m <$> goNode inner
-      NAssocScan _ m s xs -> mkAssocScan m s <$> goNode xs
+      NAssocScan _ m s xs -> do
+        xs' <- goNode xs
+        closedMap <- gets agClosed
+        pure (mkAssocScan (renMonoid closedMap m) s xs')
       NContract _ sr spec -> do
         ops' <- mapM (\(ContractOperand opN ls) -> (`ContractOperand` ls) <$> goNode opN) (csOperands spec)
         pure (mkContract sr (spec {csOperands = ops'}))
@@ -1286,6 +1290,18 @@ alphaCanonicalizeMulti roots0 =
     renameLocalNode cm base node0 =
       evalState (renNode cm IM.empty IM.empty IM.empty IM.empty node0) (LocalRenState base 0 0 Map.empty)
 
+    renMonoid ::
+      forall b.
+      (TensorScalar b) =>
+      Map.Map Digest Bool ->
+      MonoidSpec b ->
+      MonoidSpec b
+    renMonoid cm mon =
+      let empty' = evalState (renExpr cm IM.empty IM.empty IM.empty IM.empty (msEmpty mon)) (LocalRenState 0 0 0 Map.empty)
+          scInit = IM.fromList [(msLhsVar mon, 0), (msRhsVar mon, 1)]
+          comb' = evalState (renExpr cm IM.empty scInit IM.empty IM.empty (msCombine mon)) (LocalRenState 2 0 0 Map.empty)
+       in mkMonoidSpecWithKind (msFastKind mon) empty' 0 1 comb'
+
     renNode ::
       forall j b.
       (TensorScalar b) =>
@@ -1313,9 +1329,9 @@ alphaCanonicalizeMulti roots0 =
           d' <- renIx cm ixEnv' scEnv rEnv mEnv dstIx
           e' <- renExpr cm ixEnv' scEnv rEnv mEnv valE
           pure (d', e')
-        pure (mkScatter cmMon si sj v' dstIx' valE')
+        pure (mkScatter (renMonoid cm cmMon) si sj v' dstIx' valE')
       NRunAccum _ cmMon s (AccumProgram stms) ->
-        mkRunAccum cmMon s . AccumProgram <$> mapM (renAcc cm ixEnv scEnv rEnv mEnv) stms
+        mkRunAccum (renMonoid cm cmMon) s . AccumProgram <$> mapM (renAcc cm ixEnv scEnv rEnv mEnv) stms
       NRunST _ s (STProgram stms resId) -> do
         savedR <- gets lrNextRef
         savedM <- gets lrNextMTab
@@ -1334,9 +1350,10 @@ alphaCanonicalizeMulti roots0 =
         stepE' <- withFreshExprMemo (renExpr cm ixEnv scEnv' rEnv mEnv stepE)
         pure (mkScan s initE' xs' cv' xv' stepE')
       NAssocScan _ m s xs ->
-        if isClosedPure cm xs
-          then pure (mkAssocScan m s xs)
-          else mkAssocScan m s <$> renNode cm ixEnv scEnv rEnv mEnv xs
+        let m' = renMonoid cm m
+         in if isClosedPure cm xs
+              then pure (mkAssocScan m' s xs)
+              else mkAssocScan m' s <$> renNode cm ixEnv scEnv rEnv mEnv xs
       NContract _ sr spec -> do
         ops' <-
           mapM
@@ -1459,7 +1476,7 @@ alphaCanonicalizeMulti roots0 =
       EReduce _ mon s v body -> do
         v' <- allocVar
         body' <- withFreshExprMemo (renExpr cm (IM.insert v v' ixEnv) scEnv rEnv mEnv body)
-        pure (mkReduce mon s v' body')
+        pure (mkReduce (renMonoid cm mon) s v' body')
       EScalarPrim _ spec args -> mkScalarPrim spec <$> renHExprs cm ixEnv scEnv rEnv mEnv args
       EAnnotate _ attrs x -> mkAnnotateExpr attrs <$> renExpr cm ixEnv scEnv rEnv mEnv x
       EReadSTRef _ rid -> pure (mkReadSTRef (IM.findWithDefault rid rid rEnv))
@@ -1589,7 +1606,7 @@ alphaCanonicalizeMulti roots0 =
       STReduce m s v body rid -> do
         v' <- allocVar
         body' <- withFreshExprMemo (renExpr cm (IM.insert v v' ixEnv) scEnv rEnv mEnv body)
-        pure (STReduce m s v' body' (IM.findWithDefault rid rid rEnv), rEnv, mEnv)
+        pure (STReduce (renMonoid cm m) s v' body' (IM.findWithDefault rid rid rEnv), rEnv, mEnv)
       STContractUpdate sr mode sA sB sC tri -> do
         sA' <- renSlice cm ixEnv scEnv rEnv mEnv sA
         sB' <- renSlice cm ixEnv scEnv rEnv mEnv sB
