@@ -21,14 +21,18 @@ module Janus.Tensor.PRNG
     threefryHash2Prim,
     splitKeyPrim,
     randUniform01Prim,
+    randUniform01F32Prim,
 
     -- * High-Level Tensor DSL Combinators
     randBits,
     randSplitKey,
     randUniform01,
+    randUniform01F32,
     randIndex,
     randNormal01,
+    randNormal01F32,
     randNormalPair01,
+    randNormalPair01F32,
   )
 where
 
@@ -123,6 +127,21 @@ randUniform01Prim =
     mkScalarPrim "prng_uniform01" $ \(HECons key (HECons ctr HENil)) ->
       randUniform01Core key ctr
 
+randUniform01F32Core :: forall e. (ExpJanus e) => e Word64 -> e Word64 -> e Float
+randUniform01F32Core key ctr =
+  withJanusType @Word64 @e $
+    withJanusType @Float @e $
+      let_ (splitMix64Mix (hash64WithSalt key ctr) `rshift` 40) $ \top24 ->
+        toFloating top24 * (1.0 / 16777216.0)
+
+-- | Uniform @[0, 1)@ 'Float' draw primitive using top 24 bits of the hash
+-- (avoids 64-bit FP64 promotion on F32 CPU and GPU backends).
+randUniform01F32Prim :: ScalarPrimSpec '[Word64, Word64] Float
+randUniform01F32Prim =
+  attachScalarADRule nonDiffPRNGRule $
+    mkScalarPrim "prng_uniform01_f32" $ \(HECons key (HECons ctr HENil)) ->
+      randUniform01F32Core key ctr
+
 -- | Draw 64 pseudo-random bits from @(key, counter)@.
 randBits :: Expr Word64 -> Expr Word64 -> Expr Word64
 randBits key ctr = callScalarPrim threefryHash2Prim (HDCons key (HDCons ctr HDNil))
@@ -134,6 +153,10 @@ randSplitKey key salt = callScalarPrim splitKeyPrim (HDCons key (HDCons salt HDN
 -- | Draw a uniform 'Double' in @[0, 1)@ from @(key, counter)@.
 randUniform01 :: Expr Word64 -> Expr Word64 -> Expr Double
 randUniform01 key ctr = callScalarPrim randUniform01Prim (HDCons key (HDCons ctr HDNil))
+
+-- | Draw a uniform 'Float' in @[0, 1)@ from @(key, counter)@.
+randUniform01F32 :: Expr Word64 -> Expr Word64 -> Expr Float
+randUniform01F32 key ctr = callScalarPrim randUniform01F32Prim (HDCons key (HDCons ctr HDNil))
 
 -- | Draw a uniform integer index in @[0, n)@, returning @0@ when @n <= 0@.
 randIndex :: Expr Word64 -> Expr Word64 -> Expr Int64 -> Expr Int64
@@ -152,12 +175,30 @@ randNormal01 key ctr =
         u2 = randUniform01 (randSplitKey key (lit 0x9e3779b97f4a7c15)) ctr
      in sqrt ((-2.0) * log u1) * cos (2.0 * pi * u2)
 
+-- | Draw a standard normal @N(0, 1)@ 'Float' variate via Box-Muller transform.
+randNormal01F32 :: Expr Word64 -> Expr Word64 -> Expr Float
+randNormal01F32 key ctr =
+  letExpr (randUniform01F32 key ctr) $ \u1Raw ->
+    let u1 = select (u1Raw .< 1.0e-7) 1.0e-7 u1Raw
+        u2 = randUniform01F32 (randSplitKey key (lit 0x9e3779b97f4a7c15)) ctr
+     in sqrt ((-2.0) * log u1) * cos (2.0 * pi * u2)
+
 -- | Draw a pair of independent standard normal @N(0, 1)@ variates via Box-Muller.
 randNormalPair01 :: Expr Word64 -> Expr Word64 -> (Expr Double, Expr Double)
 randNormalPair01 key ctr =
   let u1Raw = randUniform01 key ctr
       u1 = select (u1Raw .< 1.0e-15) 1.0e-15 u1Raw
       u2 = randUniform01 (randSplitKey key (lit 0x9e3779b97f4a7c15)) ctr
+      r = sqrt ((-2.0) * log u1)
+      theta = 2.0 * pi * u2
+   in (r * cos theta, r * sin theta)
+
+-- | Draw a pair of independent standard normal @N(0, 1)@ 'Float' variates via Box-Muller.
+randNormalPair01F32 :: Expr Word64 -> Expr Word64 -> (Expr Float, Expr Float)
+randNormalPair01F32 key ctr =
+  let u1Raw = randUniform01F32 key ctr
+      u1 = select (u1Raw .< 1.0e-7) 1.0e-7 u1Raw
+      u2 = randUniform01F32 (randSplitKey key (lit 0x9e3779b97f4a7c15)) ctr
       r = sqrt ((-2.0) * log u1)
       theta = 2.0 * pi * u2
    in (r * cos theta, r * sin theta)

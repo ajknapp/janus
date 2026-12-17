@@ -87,6 +87,9 @@ module Janus.Tensor.AD.Types
     subRawExpr,
     mulRawExpr,
     addRawNode,
+    addCotRawExpr,
+    addCotRawNode,
+    isCotAdditiveScalar,
     scaleRawNode,
     isZeroRawExpr,
     isOneRawExpr,
@@ -109,12 +112,14 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
+import Data.Proxy (Proxy (..))
 import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (eqT)
 import Data.Word (Word32, Word64)
 import Janus.Expression.SpecialMath (ExpSpecialMath (..))
-import Janus.Tensor.Algebra (TensorScalar)
-import Janus.Tensor.Custom (KernelPrimSpec (..), ScalarPrimSpec (..))
+import Janus.Tensor.Algebra (TensorScalar (..))
+import Janus.Tensor.Custom (HExprs (..), KernelPrimSpec (..), ScalarPrimSpec (..))
+import qualified Janus.Tensor.Custom as Custom
 import Janus.Tensor.DSL
   ( digammaT,
     erfT,
@@ -1222,7 +1227,10 @@ zeroRawExpr =
         (_, _, Just Refl, _, _) -> mkLit 0
         (_, _, _, Just Refl, _) -> mkLit 0
         (_, _, _, _, Just Refl) -> mkLit 0
-        _ -> error "zeroRawExpr: unsupported TensorScalar"
+        _ ->
+          mkScalarPrim
+            (Custom.mkScalarPrim ("scalar_zero:" <> scalarName (Proxy @a)) (\HENil -> scalarZeroE (Proxy @a)))
+            HANil
     )
     (mkLit 0)
 
@@ -1235,7 +1243,10 @@ oneRawExpr =
         (_, _, Just Refl, _, _) -> mkLit 1
         (_, _, _, Just Refl, _) -> mkLit 1
         (_, _, _, _, Just Refl) -> mkLit 1
-        _ -> error "oneRawExpr: unsupported TensorScalar"
+        _ ->
+          mkScalarPrim
+            (Custom.mkScalarPrim ("scalar_one:" <> scalarName (Proxy @a)) (\HENil -> scalarOneE (Proxy @a)))
+            HANil
     )
     (mkLit 1)
 
@@ -1250,6 +1261,7 @@ isZeroRawExpr (ELit _ v) =
         _ -> False
     )
     (v == 0)
+isZeroRawExpr (EScalarPrim _ sp HANil) = Text.isPrefixOf "scalar_zero:" (spName sp)
 isZeroRawExpr _ = False
 
 isOneRawExpr :: forall a. (TensorScalar a) => RawExpr a -> Bool
@@ -1291,6 +1303,39 @@ addRawNode a b
       let sh = rawNodeShape a
           v = 1 + max (maxVarInNode a) (maxVarInNode b)
        in mkFor sh v (mkBinOp BAdd (mkIndex a (RIxVar v sh)) (mkIndex b (RIxVar v sh)))
+
+-- | Whether reverse-mode AD can accumulate additive cotangents for @a@
+-- (floats, complex floats, 'SIMDPair's, and 'CStruct's with differentiable fields).
+isCotAdditiveScalar :: forall a. (TensorScalar a) => Bool
+isCotAdditiveScalar = scalarIsDiff (Proxy @a)
+
+-- | Polymorphic cotangent addition working on both primitive diff scalars
+-- (via 'BAdd') and composite 'CStruct' / 'SIMDPair' values (via 'scalarCotAddE').
+addCotRawExpr :: forall a. (TensorScalar a) => RawExpr a -> RawExpr a -> RawExpr a
+addCotRawExpr a b
+  | isZeroRawExpr a = b
+  | isZeroRawExpr b = a
+  | otherwise =
+      withDiffScalar @a
+        ( mkScalarPrim
+            ( Custom.mkScalarPrim
+                ("cot_add:" <> scalarName (Proxy @a))
+                (\(HECons x (HECons y HENil)) -> scalarCotAddE (Proxy @a) x y)
+            )
+            (HACons a (HACons b HANil))
+        )
+        (mkBinOp BAdd a b)
+
+-- | Elementwise cotangent node addition for any cotangent-additive 'TensorScalar'.
+addCotRawNode :: forall i a. (TensorScalar a) => RawNode i a -> RawNode i a -> RawNode i a
+addCotRawNode a b
+  | isZeroRawNode a = b
+  | isZeroRawNode b = a
+  | otherwise =
+      let sh = rawNodeShape a
+          v = 1 + max (maxVarInNode a) (maxVarInNode b)
+          ix = RIxVar v sh
+       in mkFor sh v (addCotRawExpr (mkIndex a ix) (mkIndex b ix))
 
 scaleRawNode :: (TensorScalar a, Num a, Show a) => RawExpr a -> RawNode i a -> RawNode i a
 scaleRawNode s a

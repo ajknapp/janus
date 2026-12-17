@@ -108,7 +108,7 @@ import Data.List (sort)
 import qualified Data.Text as Text
 import Data.Word (Word64)
 import GHC.Generics (Generic)
-import Janus.Backend.C.Hardware (HardwareProfile (..), CPUProfile (..), CacheLevel (..), GPUProfile (..))
+import Janus.Backend.C.Hardware (HardwareProfile (..), CPUProfile (..))
 import Janus.Command.Ref (CmdRef (..))
 import Janus.Constraints (CmdJanus, ExpJanus, withJanusType)
 import Janus.Expression.Bits (ExpBits (..))
@@ -1924,9 +1924,6 @@ candidateLayoutsForShapeWithPrefs hw dims elemB hasMultiAxis feedsContract prefA
           simdW = case hw of
             HWProfileCPU cp -> max 1 (cpuSimdBytes cp `div` max 1 elemB)
             HWProfileGPU _ -> max 1 (16 `div` max 1 elemB)
-          l2Bytes = case hw of
-            HWProfileCPU cp -> max (64 * 1024) (clSizeBytes (cpuL2 cp))
-            HWProfileGPU gp -> gpuL2Bytes gp
           totalBytes = product dims * elemB
           -- 1. Consumer-preferred axis permutations (placing each preferred axis innermost)
           prefPerms =
@@ -1947,14 +1944,17 @@ candidateLayoutsForShapeWithPrefs hw dims elemB hasMultiAxis feedsContract prefA
             if d >= 2 && last dims > simdW && (last dims `mod` simdW) /= 0
               then [paddedRowMajorLayout d simdW]
               else []
-          -- 3. AoSoA SIMD-interleaved layout for 3D/4D channel tensors
+          -- 3. AoSoA SIMD-interleaved layout for 3D/4D channel tensors (only when
+          -- not feeding a BLIS/tiled contraction that expects strided matrices)
           aosoaCand =
-            if d >= 3 && (dims !! 1) >= simdW
+            if not feedsContract && d >= 3 && (dims !! 1) >= simdW
               then [aosoaLayout d 1 simdW]
               else []
           -- 4. Single-level cache-blocked LayoutTiled for multi-axis tensors >= 4 KiB
+          -- (skip when feeding contractions so BLIS/CUDA GEMM stays on fast strided paths)
           tiledCand =
-            if d >= 2
+            if not feedsContract
+              && d >= 2
               && hasMultiAxis
               && totalBytes >= 4096
               && dims !! (d - 2) > 4
@@ -1964,14 +1964,10 @@ candidateLayoutsForShapeWithPrefs hw dims elemB hasMultiAxis feedsContract prefA
                     last2 = [(d - 2, min tTile (dims !! (d - 2))), (d - 1, min tTile (dims !! (d - 1)))]
                  in [tiledLayout d last2]
               else []
-          -- 5. Hierarchical Morton-of-Tiles / Hilbert-of-Tiles for large multi-axis tensors (> L2/2)
-          spaceFillCand =
-            if d >= 2 && hasMultiAxis && totalBytes >= (l2Bytes `div` 2)
-              then
-                let tTile = if elemB >= 8 then 16 else 32
-                    last2 = [(d - 2, min tTile (dims !! (d - 2))), (d - 1, min tTile (dims !! (d - 1)))]
-                 in [mortonOfTilesLayout d last2, hilbertOfTilesLayout d last2]
-              else []
+          -- 5. Space-filling curves (Morton/Hilbert) incur ~24 scalar bit-interleaving
+          -- instructions per element without hardware PDEP and defeat vectorization on
+          -- 1D-axis FFT sweeps; reserve them for explicit user hints (mHint).
+          spaceFillCand = []
        in dedupList (rm : prefPerms <> transCand <> padCand <> aosoaCand <> tiledCand <> spaceFillCand)
   where
     dedupList = go []

@@ -53,6 +53,7 @@ module Janus.Backend.C.Hardware
 
     -- * Live Host Hardware Probing
     observeHostCPUProfile,
+    observeDefaultCPUProfile,
     observeGPUProfile,
     observeDefaultGPUProfile,
     observeMachineProfile,
@@ -80,11 +81,13 @@ where
 
 import Control.Exception (SomeException, bracket, try)
 import Data.Hashable (Hashable)
+import Data.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
 import Data.List (isPrefixOf)
 import qualified Data.Text as Text
 import Foreign.Marshal.Alloc (free, malloc)
 import Foreign.Storable (peek)
 import GHC.Generics (Generic)
+import System.IO.Unsafe (unsafePerformIO)
 import Janus.Backend.C.CUDA.Foreign
   ( CUdevice,
     pattern CU_DEVICE_ATTRIBUTE_CLOCK_RATE,
@@ -455,6 +458,25 @@ observeHostCPUProfile = do
         cpuDramBandwidth = 5.0e10,
         cpuParLaunchNs = 150.0
       }
+
+{-# NOINLINE cachedHostCPUProfileRef #-}
+cachedHostCPUProfileRef :: IORef (Maybe CPUProfile)
+cachedHostCPUProfileRef = unsafePerformIO (newIORef Nothing)
+
+-- | Process-cached live host 'CPUProfile' probe (avoids re-reading sysfs/CPUID
+-- on every 'evalTensorC' call while still auto-detecting host AVX-512/AVX2,
+-- physical core count, and L1/L2/L3 caches).
+observeDefaultCPUProfile :: IO CPUProfile
+observeDefaultCPUProfile = do
+  m <- readIORef cachedHostCPUProfileRef
+  case m of
+    Just cp -> pure cp
+    Nothing -> do
+      cp <- observeHostCPUProfile
+      atomicModifyIORef' cachedHostCPUProfileRef $ \cur ->
+        case cur of
+          Just existing -> (Just existing, existing)
+          Nothing -> (Just cp, cp)
 
 -- | Query microarchitecture and memory-hierarchy limits directly from a live
 -- CUDA 'CUdevice'.

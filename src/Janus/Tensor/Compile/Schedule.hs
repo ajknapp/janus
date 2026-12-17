@@ -34,6 +34,7 @@ module Janus.Tensor.Compile.Schedule
     ContractWaveStep (..),
     planContractScratch,
     planContractWavefront,
+    planContractWavefrontWith,
     contractTreeMaxElems,
     contractInternalScratchBytes,
     stStmtsExtraBytes,
@@ -256,9 +257,15 @@ data ContractWaveStep
 -- compute a wavefront-safe 64-byte-aligned scratchpad layout ('ContractScratchPlan').
 -- Independent sibling subtrees execute in the same wave with disjoint scratch
 -- buffers, and same-index elementwise 'CBinary' steps (@null (bsK meta)@ with
--- identical output label order) chain onto their producer's wave with 0 barriers.
-planContractWavefront :: Bool -> Hypergraph -> ContractionTree -> (ContractScratchPlan, [[ContractWaveStep]])
-planContractWavefront allowElwiseAfterContract hg rootTree =
+-- identical output label order) chain onto their producer's wave with 0 barriers
+-- only when @canChainAfterRed nOut totalK@ confirms the producer uses the same
+-- thread-per-output mapping as the downstream elementwise consumer.
+planContractWavefrontWith ::
+  (Int -> Int -> Bool) ->
+  Hypergraph ->
+  ContractionTree ->
+  (ContractScratchPlan, [[ContractWaveStep]])
+planContractWavefrontWith canChainAfterRed hg rootTree =
   let verts = hgVerts hg
       elemB = hgElemBytes hg
       spanBytes ls =
@@ -277,10 +284,11 @@ planContractWavefront allowElwiseAfterContract hg rootTree =
               then (st0 + 1, CStepOperand eid, Nothing, [], [])
               else
                 let sz = spanBytes survLs
+                    nOut = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 survLs
                     contracted = [v | v <- rawLs, v `notElem` survLs]
                     totalC = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 contracted
                     isFastTrace = null survLs && length contracted == 1 && totalC >= 4
-                    canChain = allowElwiseAfterContract || not isFastTrace
+                    canChain = null contracted || (canChainAfterRed nOut totalC && not isFastTrace)
                     step = CWaveLeaf st0 0 isRoot eid survLs
                     mMat = if isRoot then Nothing else Just (st0, 0, sz, canChain)
                  in (st0 + 1, CStepBuf st0 survLs, mMat, [], [step])
@@ -297,8 +305,10 @@ planContractWavefront allowElwiseAfterContract hg rootTree =
                   _ -> cW + 1
             myW = max (reqWave mL lSrc) (reqWave mR rSrc)
             childIvs = [(cW, myW, cId, cSz) | Just (cId, cW, cSz, _) <- [mL, mR]]
+            nOut = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 (bsOutLabels meta)
+            totalK = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 (bsK meta)
             outSz = spanBytes (bsOutLabels meta)
-            myCanChain = allowElwiseAfterContract || isElwise
+            myCanChain = isElwise || canChainAfterRed nOut totalK
             step = CWaveBinary parentStep myW isRoot meta lSrc rSrc
             mMat = if isRoot then Nothing else Just (parentStep, myW, outSz, myCanChain)
          in (parentStep + 1, CStepBuf parentStep (bsOutLabels meta), mMat, ivsL <> ivsR <> childIvs, stepsL <> stepsR <> [step])
@@ -323,6 +333,10 @@ planContractWavefront allowElwiseAfterContract hg rootTree =
           IM.empty
           allSteps
    in (ContractScratchPlan offMap peakB, map snd (IM.toAscList waveMap))
+
+planContractWavefront :: Bool -> Hypergraph -> ContractionTree -> (ContractScratchPlan, [[ContractWaveStep]])
+planContractWavefront allowElwiseAfterContract =
+  planContractWavefrontWith (\_ _ -> allowElwiseAfterContract)
 
 -- | Maximum element count across all materialized leaves, intermediates, and
 -- root output of a 'ContractionTree' (used to allow multi-step small

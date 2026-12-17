@@ -17,6 +17,8 @@ module Janus.Tensor.Compile.Fuse
     defaultFuseConfig,
     fuseNode,
     fuseMultiNodes,
+    liftScopedNodes,
+    liftScopedNodesMulti,
     canonicalizeForILP,
     canonicalizeMultiForILP,
     alphaCanonicalizeMulti,
@@ -114,6 +116,7 @@ import Janus.Tensor.Types (emptyPrimAttrs, insertPrimAttr, lookupPrimAttr, primT
 import Janus.Tensor.Index
   ( DimSpec,
     IxIso (..),
+    IxKind (IxProd),
     IxMorph (..),
     IxPrism (..),
     SIx (..),
@@ -121,6 +124,7 @@ import Janus.Tensor.Index
     isoSrc,
     ixCompIso,
     ixCompPrism,
+    morphDst,
     sixFlatDims,
   )
 
@@ -262,7 +266,8 @@ inlineOpenIndex node ix = case node of
 fuseMultiNodes :: FuseConfig -> [SomeRawNode] -> [SomeRawNode]
 fuseMultiNodes _ [] = []
 fuseMultiNodes cfg roots0 =
-  let rootsCSE = [SomeRawNode n | CSEAnyNode n <- cseMultiRawNodes [CSEAnyNode n | SomeRawNode n <- roots0]]
+  let rootsLifted = liftScopedNodesMulti roots0
+      rootsCSE = [SomeRawNode n | CSEAnyNode n <- cseMultiRawNodes [CSEAnyNode n | SomeRawNode n <- rootsLifted]]
       roots1 =
         [ SomeRawNode (lowerUnaryContracts (if fcRecognizeContractions cfg then recognizeContractions n else n))
           | SomeRawNode n <- rootsCSE
@@ -276,7 +281,8 @@ fuseMultiNodes cfg roots0 =
 -- shared DAGs such as Kogge-Stone networks and AD graphs fuse in linear time).
 fuseNode :: (TensorScalar a) => FuseConfig -> RawNode i a -> RawNode i a
 fuseNode cfg n0 =
-  let n0CSE = cseRawNode n0
+  let n0Lifted = liftScopedNodes n0
+      n0CSE = cseRawNode n0Lifted
       n1 = lowerUnaryContracts (if fcRecognizeContractions cfg then recognizeContractions n0CSE else n0CSE)
       useCounts = countNodeUses n1
    in cseRawNode (evalState (fuseWithCounts cfg useCounts n1) (Map.empty, Map.empty, Map.empty))
@@ -596,10 +602,11 @@ canonicalizeForILP root =
 
 canonicalizeMultiForILP :: [SomeRawNode] -> [SomeRawNode]
 canonicalizeMultiForILP roots0 =
-  alphaCanonicalizeMulti $
-    evalState
-      (mapM (\(SomeRawNode n) -> SomeRawNode <$> goNode n) roots0)
-      (Map.empty, Map.empty, Map.empty, Map.empty)
+  let rootsLifted = liftScopedNodesMulti roots0
+   in alphaCanonicalizeMulti $
+        evalState
+          (mapM (\(SomeRawNode n) -> SomeRawNode <$> goNode n) rootsLifted)
+          (Map.empty, Map.empty, Map.empty, Map.empty)
   where
     isClosedCached :: RawNode j b -> State CanonState Bool
     isClosedCached n = do
@@ -2417,3 +2424,827 @@ absorbIsoOperand op@(ContractOperand rawN labels) =
         ls1 <- transformLabels f ls
         transformLabels g ls1
       _ -> Nothing
+
+--------------------------------------------------------------------------------
+-- 5. Scoped-Node Lifting & Local-STRef Inlining (P3.3, P3.4, P3.5)
+--------------------------------------------------------------------------------
+
+data SomeSIxLift where
+  SomeSIxLift :: !(SIx i) -> SomeSIxLift
+
+-- | Lift any non-closed nested 'RawNode's (e.g., 'NAssocScan', 'NScan',
+-- 'checkpointScanIx', 'NFor', 'NReindex', 'NAnnotate' capturing an enclosing
+-- 'NFor' index variable) into closed batched nodes, and β-inline any 'NFor'
+-- inside 'ERunSTScalar'/'NRunST' that captures local 'EReadSTRef'/'EReadMTab'.
+liftScopedNodesMulti :: [SomeRawNode] -> [SomeRawNode]
+liftScopedNodesMulti = map (\(SomeRawNode n) -> SomeRawNode (liftScopedNodes n))
+
+liftScopedNodes :: forall i a. (TensorScalar a) => RawNode i a -> RawNode i a
+liftScopedNodes root0
+  | not (needsLiftOrInline root0) = root0
+  | otherwise =
+      let root1 = evalState (inlineSTRefNodesNodeM root0) Map.empty
+       in if nodeIsClosed root1 && not (nodeHasScopedChild root1)
+            then root1
+            else evalState (liftNodeM [] root1) Map.empty
+  where
+    -- Strictly O(|V|+|E|) memoized check: True iff any EIndex in the DAG targets
+    -- a non-closed node (P3.3/P3.4) or a node capturing local STRef/MTab (P3.5).
+    needsLiftOrInline :: forall j b. RawNode j b -> Bool
+    needsLiftOrInline rootN = evalState (chkN rootN) (Set.empty, Set.empty)
+      where
+        chkN :: forall k c. RawNode k c -> State (Set.Set Digest, Set.Set Digest) Bool
+        chkN n = do
+          let d = rawNodeDigest n
+          seen <- gets (Set.member d . fst)
+          if seen
+            then pure False
+            else do
+              modify' (\(ns, es) -> (Set.insert d ns, es))
+              case n of
+                NInput {} -> pure False
+                NFor _ _ _ body -> chkE body
+                NReindex _ _ inner -> chkN inner
+                NScatter _ _ _ _ _ ix val -> (||) <$> chkIx ix <*> chkE val
+                NRunAccum _ _ _ (AccumProgram stms) -> chkAcc stms
+                NRunST _ _ (STProgram stms _) -> chkST stms
+                NRunSTOut _ call _ -> chkST (smcStmts call)
+                NScan _ _ initE xs _ _ stepE -> do
+                  a <- chkE initE
+                  if a then pure True else do b <- chkN xs; if b then pure True else chkE stepE
+                NAssocScan _ _ _ xs -> chkN xs
+                NContract _ _ spec -> chkOps (csOperands spec)
+                NKernelPrim _ call _ -> chkHN (kcArgs call)
+                NIterate _ _ ctxs _ _ initN stepBody -> do
+                  a <- chkHN ctxs
+                  if a then pure True else do b <- chkN initN; if b then pure True else chkN stepBody
+                NAnnotate _ _ inner -> chkN inner
+        chkOps [] = pure False
+        chkOps (ContractOperand op _ : rs) = do b <- chkN op; if b then pure True else chkOps rs
+        chkHN :: HNodeArgs ts -> State (Set.Set Digest, Set.Set Digest) Bool
+        chkHN HNNil = pure False
+        chkHN (HNCons x rs) = do b <- chkN x; if b then pure True else chkHN rs
+        chkAcc :: forall k c. [AccumStmt k c] -> State (Set.Set Digest, Set.Set Digest) Bool
+        chkAcc [] = pure False
+        chkAcc (s : ss) = do
+          b <- case s of
+            AccumWrite ix v -> (||) <$> chkIx ix <*> chkE v
+            AccumParFor _ _ bd -> chkAcc bd
+            AccumWhen c bd -> (||) <$> chkE c <*> chkAcc bd
+          if b then pure True else chkAcc ss
+        chkST :: [STStmt] -> State (Set.Set Digest, Set.Set Digest) Bool
+        chkST [] = pure False
+        chkST (s : ss) = do
+          b <- case s of
+            STNewRef _ e -> chkE e
+            STWriteRef _ e -> chkE e
+            STNewMTab _ _ initN -> chkN initN
+            STWriteMTab _ _ ix e -> (||) <$> chkIx ix <*> chkE e
+            STAtomicAddMTab _ _ ix e -> (||) <$> chkIx ix <*> chkE e
+            STFor _ _ bd -> chkST bd
+            STParFor _ _ bd -> chkST bd
+            STWhile c bd -> (||) <$> chkE c <*> chkST bd
+            STWhen c bd -> (||) <$> chkE c <*> chkST bd
+            STReduce _ _ _ bd _ -> chkE bd
+            STContractUpdate _ _ sA sB sC _ ->
+              chkEs (concatMap (\sl -> [smsRowOff sl, smsColOff sl, smsRows sl, smsCols sl, smsRowStride sl]) [sA, sB, sC])
+          if b then pure True else chkST ss
+        chkEs [] = pure False
+        chkEs (e : rs) = do b <- chkE e; if b then pure True else chkEs rs
+        chkIx :: IxExpr k -> State (Set.Set Digest, Set.Set Digest) Bool
+        chkIx = \case
+          RIxPair a b -> (||) <$> chkIx a <*> chkIx b
+          RIxFst p -> chkIx p
+          RIxSnd p -> chkIx p
+          RIxInL _ a -> chkIx a
+          RIxInR _ b -> chkIx b
+          RIxTag _ a -> chkIx a
+          RIxUntag a -> chkIx a
+          RIxApplyIso _ a -> chkIx a
+          RIxApplyPrism _ a -> chkIx a
+          RIxFromOrd _ e -> chkE e
+          _ -> pure False
+        chkH :: HExprArgs ts -> State (Set.Set Digest, Set.Set Digest) Bool
+        chkH HANil = pure False
+        chkH (HACons e rs) = do b <- chkE e; if b then pure True else chkH rs
+        chkE :: forall c. RawExpr c -> State (Set.Set Digest, Set.Set Digest) Bool
+        chkE e = do
+          let d = rawExprDigest e
+          seen <- gets (Set.member d . snd)
+          if seen
+            then pure False
+            else do
+              modify' (\(ns, es) -> (ns, Set.insert d es))
+              case e of
+                EIndex _ target ix ->
+                  if not (nodeIsClosed target) || nodeUsesLocalST target
+                    then pure True
+                    else do b <- chkIx ix; if b then pure True else chkN target
+                EOrd _ ix -> chkIx ix
+                EUnOp _ _ x -> chkE x
+                EBinOp _ _ x y -> do b <- chkE x; if b then pure True else chkE y
+                ECmp _ _ x y -> do b <- chkE x; if b then pure True else chkE y
+                ESelect _ c t f -> do b1 <- chkE c; if b1 then pure True else do b2 <- chkE t; if b2 then pure True else chkE f
+                EIf _ c t f -> do b1 <- chkE c; if b1 then pure True else do b2 <- chkE t; if b2 then pure True else chkE f
+                ELet _ _ r b -> do b1 <- chkE r; if b1 then pure True else chkE b
+                ECast _ x -> chkE x
+                ERealPart _ x -> chkE x
+                EImagPart _ x -> chkE x
+                EMkComplex _ r i -> do b <- chkE r; if b then pure True else chkE i
+                EReduce _ _ _ _ b -> chkE b
+                EScalarPrim _ _ args -> chkH args
+                EAnnotate _ _ x -> chkE x
+                EReadMTab _ _ _ ix -> chkIx ix
+                ERunSTScalar _ (STProgram stms res) -> do b <- chkST stms; if b then pure True else chkE res
+                EGuardedAffine _ _ ix _ b -> do b1 <- chkIx ix; if b1 then pure True else chkE b
+                _ -> pure False
+
+    -- Fast check: does any NFor body contain an EIndex of a non-closed node
+    -- (or any ERunSTScalar/NRunST containing an EIndex of an STRef-using node)?
+    nodeHasScopedChild :: forall j b. RawNode j b -> Bool
+    nodeHasScopedChild rootN = evalState (goN IS.empty rootN) Set.empty
+      where
+        goN :: forall k c. IS.IntSet -> RawNode k c -> State (Set.Set Digest) Bool
+        goN scope n = do
+          let d = rawNodeDigest n
+          seen <- gets (Set.member d)
+          if seen
+            then pure False
+            else do
+              modify' (Set.insert d)
+              case n of
+                NInput {} -> pure False
+                NFor _ _ v body -> goE (IS.insert v scope) body
+                NReindex _ _ inner -> goN scope inner
+                NScatter _ _ _ _ v ix val -> (||) <$> goIx (IS.insert v scope) ix <*> goE (IS.insert v scope) val
+                NRunAccum _ _ _ (AccumProgram stms) -> goAcc scope stms
+                NRunST _ _ (STProgram stms _) -> goST scope stms
+                NRunSTOut _ call _ -> goST scope (smcStmts call)
+                NScan _ _ initE xs _ _ stepE -> do
+                  a <- goE scope initE
+                  b <- goN scope xs
+                  c <- goE scope stepE
+                  pure (a || b || c)
+                NAssocScan _ _ _ xs -> goN scope xs
+                NContract _ _ spec -> or <$> mapM (\(ContractOperand op _) -> goN scope op) (csOperands spec)
+                NKernelPrim _ call _ -> goHN scope (kcArgs call)
+                NIterate _ _ ctxs _ _ initN stepBody -> do
+                  a <- goHN scope ctxs
+                  b <- goN scope initN
+                  c <- goN IS.empty stepBody
+                  pure (a || b || c)
+                NAnnotate _ _ inner -> goN scope inner
+        goHN :: IS.IntSet -> HNodeArgs ts -> State (Set.Set Digest) Bool
+        goHN _ HNNil = pure False
+        goHN scope (HNCons x rest) = (||) <$> goN scope x <*> goHN scope rest
+        goAcc :: forall k c. IS.IntSet -> [AccumStmt k c] -> State (Set.Set Digest) Bool
+        goAcc _ [] = pure False
+        goAcc scope (s : ss) = do
+          b1 <- case s of
+            AccumWrite ix v -> (||) <$> goIx scope ix <*> goE scope v
+            AccumParFor _ v b -> goAcc (IS.insert v scope) b
+            AccumWhen c b -> (||) <$> goE scope c <*> goAcc scope b
+          if b1 then pure True else goAcc scope ss
+        goST :: IS.IntSet -> [STStmt] -> State (Set.Set Digest) Bool
+        goST _ [] = pure False
+        goST scope (s : ss) = do
+          b1 <- case s of
+            STNewRef _ e -> goE scope e
+            STWriteRef _ e -> goE scope e
+            STNewMTab _ _ initN -> goN scope initN
+            STWriteMTab _ _ ix e -> (||) <$> goIx scope ix <*> goE scope e
+            STAtomicAddMTab _ _ ix e -> (||) <$> goIx scope ix <*> goE scope e
+            STFor _ v b -> goST (IS.insert v scope) b
+            STParFor _ v b -> goST (IS.insert v scope) b
+            STWhile c b -> (||) <$> goE scope c <*> goST scope b
+            STWhen c b -> (||) <$> goE scope c <*> goST scope b
+            STReduce _ _ v b _ -> goE (IS.insert v scope) b
+            STContractUpdate _ _ sA sB sC _ ->
+              or <$> mapM (goE scope) (concatMap sliceEs [sA, sB, sC])
+          if b1 then pure True else goST scope ss
+        sliceEs :: STMTabSlice c -> [RawExpr Int64]
+        sliceEs s = [smsRowOff s, smsColOff s, smsRows s, smsCols s, smsRowStride s]
+        goIx :: IS.IntSet -> IxExpr k -> State (Set.Set Digest) Bool
+        goIx scope = \case
+          RIxPair a b -> (||) <$> goIx scope a <*> goIx scope b
+          RIxFst p -> goIx scope p
+          RIxSnd p -> goIx scope p
+          RIxInL _ a -> goIx scope a
+          RIxInR _ b -> goIx scope b
+          RIxTag _ a -> goIx scope a
+          RIxUntag a -> goIx scope a
+          RIxApplyIso _ a -> goIx scope a
+          RIxApplyPrism _ a -> goIx scope a
+          RIxFromOrd _ e -> goE scope e
+          _ -> pure False
+        goH :: IS.IntSet -> HExprArgs ts -> State (Set.Set Digest) Bool
+        goH _ HANil = pure False
+        goH scope (HACons e r) = (||) <$> goE scope e <*> goH scope r
+        goE :: forall c. IS.IntSet -> RawExpr c -> State (Set.Set Digest) Bool
+        goE scope = \case
+          EIndex _ target ix ->
+            if not (IS.null scope) && not (IS.disjoint scope (freeIxVarsNode target))
+              then pure True
+              else (||) <$> goIx scope ix <*> goN scope target
+          EOrd _ ix -> goIx scope ix
+          EUnOp _ _ x -> goE scope x
+          EBinOp _ _ x y -> (||) <$> goE scope x <*> goE scope y
+          ECmp _ _ x y -> (||) <$> goE scope x <*> goE scope y
+          ESelect _ c t f -> do a <- goE scope c; b <- goE scope t; d <- goE scope f; pure (a || b || d)
+          EIf _ c t f -> do a <- goE scope c; b <- goE scope t; d <- goE scope f; pure (a || b || d)
+          ELet _ _ r b -> (||) <$> goE scope r <*> goE scope b
+          ECast _ x -> goE scope x
+          ERealPart _ x -> goE scope x
+          EImagPart _ x -> goE scope x
+          EMkComplex _ r i -> (||) <$> goE scope r <*> goE scope i
+          EReduce _ _ _ rv b -> goE (IS.insert rv scope) b
+          EScalarPrim _ _ args -> goH scope args
+          EAnnotate _ _ x -> goE scope x
+          ERunSTScalar _ (STProgram stms res) -> (||) <$> goST scope stms <*> goE scope res
+          EGuardedAffine _ _ ix dv b -> (||) <$> goIx scope ix <*> goE (IS.insert dv scope) b
+          _ -> pure False
+
+    -- Free index variables in an expression / node
+    freeIxVarsIx :: IxExpr k -> IS.IntSet
+    freeIxVarsIx = \case
+      RIxVar v _ -> IS.singleton v
+      RIxConst {} -> IS.empty
+      RIxPair a b -> freeIxVarsIx a <> freeIxVarsIx b
+      RIxFst p -> freeIxVarsIx p
+      RIxSnd p -> freeIxVarsIx p
+      RIxInL _ a -> freeIxVarsIx a
+      RIxInR _ b -> freeIxVarsIx b
+      RIxTag _ a -> freeIxVarsIx a
+      RIxUntag a -> freeIxVarsIx a
+      RIxApplyIso _ a -> freeIxVarsIx a
+      RIxApplyPrism _ a -> freeIxVarsIx a
+      RIxFromOrd _ e -> freeIxVarsExpr e
+
+    freeIxVarsH :: HExprArgs ts -> IS.IntSet
+    freeIxVarsH HANil = IS.empty
+    freeIxVarsH (HACons e r) = freeIxVarsExpr e <> freeIxVarsH r
+
+    freeIxVarsExpr :: forall c. RawExpr c -> IS.IntSet
+    freeIxVarsExpr = \case
+      EOrd _ ix -> freeIxVarsIx ix
+      EUnOp _ _ x -> freeIxVarsExpr x
+      EBinOp _ _ x y -> freeIxVarsExpr x <> freeIxVarsExpr y
+      ECmp _ _ x y -> freeIxVarsExpr x <> freeIxVarsExpr y
+      ESelect _ c t f -> freeIxVarsExpr c <> freeIxVarsExpr t <> freeIxVarsExpr f
+      EIf _ c t f -> freeIxVarsExpr c <> freeIxVarsExpr t <> freeIxVarsExpr f
+      ELet _ _ r b -> freeIxVarsExpr r <> freeIxVarsExpr b
+      ECast _ x -> freeIxVarsExpr x
+      ERealPart _ x -> freeIxVarsExpr x
+      EImagPart _ x -> freeIxVarsExpr x
+      EMkComplex _ r i -> freeIxVarsExpr r <> freeIxVarsExpr i
+      EIndex _ target ix -> freeIxVarsNode target <> freeIxVarsIx ix
+      EReduce _ _ _ rv b -> IS.delete rv (freeIxVarsExpr b)
+      EScalarPrim _ _ args -> freeIxVarsH args
+      EAnnotate _ _ x -> freeIxVarsExpr x
+      EReadMTab _ _ _ ix -> freeIxVarsIx ix
+      ERunSTScalar _ (STProgram stms res) -> freeIxVarsST stms <> freeIxVarsExpr res
+      EGuardedAffine _ _ ix dv b -> freeIxVarsIx ix <> IS.delete dv (freeIxVarsExpr b)
+      _ -> IS.empty
+
+    freeIxVarsST :: [STStmt] -> IS.IntSet
+    freeIxVarsST = foldMap $ \case
+      STNewRef _ e -> freeIxVarsExpr e
+      STWriteRef _ e -> freeIxVarsExpr e
+      STNewMTab _ _ n -> freeIxVarsNode n
+      STWriteMTab _ _ ix e -> freeIxVarsIx ix <> freeIxVarsExpr e
+      STAtomicAddMTab _ _ ix e -> freeIxVarsIx ix <> freeIxVarsExpr e
+      STFor _ v b -> IS.delete v (freeIxVarsST b)
+      STParFor _ v b -> IS.delete v (freeIxVarsST b)
+      STWhile c b -> freeIxVarsExpr c <> freeIxVarsST b
+      STWhen c b -> freeIxVarsExpr c <> freeIxVarsST b
+      STReduce _ _ v b _ -> IS.delete v (freeIxVarsExpr b)
+      STContractUpdate _ _ sA sB sC _ ->
+        foldMap (\s -> freeIxVarsExpr (smsRowOff s) <> freeIxVarsExpr (smsColOff s) <> freeIxVarsExpr (smsRows s) <> freeIxVarsExpr (smsCols s) <> freeIxVarsExpr (smsRowStride s)) [sA, sB, sC]
+
+    freeIxVarsAcc :: forall k c. [AccumStmt k c] -> IS.IntSet
+    freeIxVarsAcc = foldMap $ \case
+      AccumWrite ix e -> freeIxVarsIx ix <> freeIxVarsExpr e
+      AccumParFor _ v b -> IS.delete v (freeIxVarsAcc b)
+      AccumWhen c b -> freeIxVarsExpr c <> freeIxVarsAcc b
+
+    freeIxVarsHN :: HNodeArgs ts -> IS.IntSet
+    freeIxVarsHN HNNil = IS.empty
+    freeIxVarsHN (HNCons n r) = freeIxVarsNode n <> freeIxVarsHN r
+
+    freeIxVarsNode :: forall j b. RawNode j b -> IS.IntSet
+    freeIxVarsNode = \case
+      NInput {} -> IS.empty
+      NFor _ _ v body -> IS.delete v (freeIxVarsExpr body)
+      NReindex _ _ inner -> freeIxVarsNode inner
+      NScatter _ _ _ _ v ix val -> IS.delete v (freeIxVarsIx ix <> freeIxVarsExpr val)
+      NRunAccum _ _ _ (AccumProgram stms) -> freeIxVarsAcc stms
+      NRunST _ _ (STProgram stms _) -> freeIxVarsST stms
+      NRunSTOut _ call _ -> freeIxVarsST (smcStmts call)
+      NScan _ _ initE xs _ _ stepE -> freeIxVarsExpr initE <> freeIxVarsNode xs <> freeIxVarsExpr stepE
+      NAssocScan _ _ _ xs -> freeIxVarsNode xs
+      NContract _ _ spec -> foldMap (\(ContractOperand op _) -> freeIxVarsNode op) (csOperands spec)
+      NKernelPrim _ call _ -> freeIxVarsHN (kcArgs call)
+      NIterate _ _ ctxs _ _ initN _ -> freeIxVarsHN ctxs <> freeIxVarsNode initN
+      NAnnotate _ _ inner -> freeIxVarsNode inner
+
+    -- Check whether a node / expr references local STRef or MTab reads (P3.5), memoized O(|V|)
+    exprUsesLocalST :: forall c. RawExpr c -> Bool
+    exprUsesLocalST rootE = evalState (goE rootE) (Set.empty, Set.empty)
+      where
+        goE :: forall d. RawExpr d -> State (Set.Set Digest, Set.Set Digest) Bool
+        goE e = do
+          let d = rawExprDigest e
+          seen <- gets (Set.member d . snd)
+          if seen
+            then pure False
+            else do
+              modify' (\(ns, es) -> (ns, Set.insert d es))
+              case e of
+                EReadSTRef {} -> pure True
+                EReadMTab {} -> pure True
+                EOrd _ ix -> goIx ix
+                EUnOp _ _ x -> goE x
+                EBinOp _ _ x y -> do b <- goE x; if b then pure True else goE y
+                ECmp _ _ x y -> do b <- goE x; if b then pure True else goE y
+                ESelect _ c t f -> do b1 <- goE c; if b1 then pure True else do b2 <- goE t; if b2 then pure True else goE f
+                EIf _ c t f -> do b1 <- goE c; if b1 then pure True else do b2 <- goE t; if b2 then pure True else goE f
+                ELet _ _ r b -> do b1 <- goE r; if b1 then pure True else goE b
+                ECast _ x -> goE x
+                ERealPart _ x -> goE x
+                EImagPart _ x -> goE x
+                EMkComplex _ r i -> do b <- goE r; if b then pure True else goE i
+                EIndex _ target ix -> do b <- goIx ix; if b then pure True else goN target
+                EReduce _ _ _ _ b -> goE b
+                EScalarPrim _ _ args -> goH args
+                EAnnotate _ _ x -> goE x
+                ERunSTScalar {} -> pure False
+                EGuardedAffine _ _ ix _ b -> do b1 <- goIx ix; if b1 then pure True else goE b
+                _ -> pure False
+        goH :: HExprArgs ts -> State (Set.Set Digest, Set.Set Digest) Bool
+        goH HANil = pure False
+        goH (HACons e r) = do b <- goE e; if b then pure True else goH r
+        goIx :: IxExpr k -> State (Set.Set Digest, Set.Set Digest) Bool
+        goIx = \case
+          RIxPair a b -> do b1 <- goIx a; if b1 then pure True else goIx b
+          RIxFst p -> goIx p
+          RIxSnd p -> goIx p
+          RIxInL _ a -> goIx a
+          RIxInR _ b -> goIx b
+          RIxTag _ a -> goIx a
+          RIxUntag a -> goIx a
+          RIxApplyIso _ a -> goIx a
+          RIxApplyPrism _ a -> goIx a
+          RIxFromOrd _ e -> goE e
+          _ -> pure False
+        goN :: forall k c'. RawNode k c' -> State (Set.Set Digest, Set.Set Digest) Bool
+        goN n = do
+          let d = rawNodeDigest n
+          seen <- gets (Set.member d . fst)
+          if seen
+            then pure False
+            else do
+              modify' (\(ns, es) -> (Set.insert d ns, es))
+              case n of
+                NFor _ _ _ body -> goE body
+                NReindex _ _ inner -> goN inner
+                NAnnotate _ _ inner -> goN inner
+                _ -> pure False
+    nodeUsesLocalST :: forall j b. RawNode j b -> Bool
+    nodeUsesLocalST = \case
+      NFor _ _ _ body -> exprUsesLocalST body
+      NReindex _ _ inner -> nodeUsesLocalST inner
+      NAnnotate _ _ inner -> nodeUsesLocalST inner
+      _ -> False
+
+    -- P3.5: Memoized O(|V|+|E|) pass forcing β-inlining of any EIndex whose target
+    -- NFor/NReindex/NAnnotate captures EReadSTRef or EReadMTab.
+    inlineSTRefNodesNodeM :: forall j b. (TensorScalar b) => RawNode j b -> State (Map.Map Digest FusedNodeBox) (RawNode j b)
+    inlineSTRefNodesNodeM node = do
+      let dig = rawNodeDigest node
+          sh0 = rawNodeShape node
+      mHit <- gets (Map.lookup dig)
+      case mHit of
+        Just (FusedNodeBox sh' (n' :: RawNode j' b'))
+          | Just Refl <- eqT @b @b', Just Refl <- eqSIx sh0 sh' -> pure n'
+        _ -> do
+          res <- case node of
+            n@(NInput {}) -> pure n
+            NFor _ sh v body -> mkFor sh v <$> inlineSTRefNodesExprM body
+            NReindex _ morph inner -> mkReindex morph <$> inlineSTRefNodesNodeM inner
+            NScatter _ cm si sj v ix val -> mkScatter cm si sj v <$> inlineSTRefNodesIxM ix <*> inlineSTRefNodesExprM val
+            NRunAccum _ cm sh (AccumProgram stms) -> mkRunAccum cm sh . AccumProgram <$> mapM inlineSTRefNodesAccM stms
+            NRunST _ sh (STProgram stms outId) -> mkRunST sh . (`STProgram` outId) <$> mapM inlineSTRefNodesSTM stms
+            NRunSTOut _ call outIdx -> do
+              stms' <- mapM inlineSTRefNodesSTM (smcStmts call)
+              pure (mkRunSTOut (mkSTMultiCall stms' (smcOuts call)) outIdx)
+            NScan _ sh initE xs cVar xVar stepE ->
+              mkScan sh <$> inlineSTRefNodesExprM initE <*> inlineSTRefNodesNodeM xs <*> pure cVar <*> pure xVar <*> inlineSTRefNodesExprM stepE
+            NAssocScan _ mon sh xs -> mkAssocScan mon sh <$> inlineSTRefNodesNodeM xs
+            NContract _ sr spec -> do
+              ops' <- mapM (\(ContractOperand op ls) -> (\op' -> ContractOperand op' ls) <$> inlineSTRefNodesNodeM op) (csOperands spec)
+              pure (mkContract sr spec {csOperands = ops'})
+            NKernelPrim _ call outIdx -> do
+              args' <- inlineSTRefNodesHNM (kcArgs call)
+              pure (mkKernelPrimOut (mkKernelCall (kcSpec call) args') outIdx)
+            NIterate _ steps ctxs st diag initN stepBody ->
+              mkIterate steps <$> inlineSTRefNodesHNM ctxs <*> pure st <*> pure diag <*> inlineSTRefNodesNodeM initN <*> inlineSTRefNodesNodeM stepBody
+            NAnnotate _ attrs inner -> mkAnnotateNode attrs <$> inlineSTRefNodesNodeM inner
+          modify' (Map.insert dig (FusedNodeBox sh0 res))
+          pure res
+
+    inlineSTRefNodesHNM :: HNodeArgs ts -> State (Map.Map Digest FusedNodeBox) (HNodeArgs ts)
+    inlineSTRefNodesHNM HNNil = pure HNNil
+    inlineSTRefNodesHNM (HNCons n r) = HNCons <$> inlineSTRefNodesNodeM n <*> inlineSTRefNodesHNM r
+
+    inlineSTRefNodesAccM :: forall k c. (TensorScalar c) => AccumStmt k c -> State (Map.Map Digest FusedNodeBox) (AccumStmt k c)
+    inlineSTRefNodesAccM = \case
+      AccumWrite ix v -> AccumWrite <$> inlineSTRefNodesIxM ix <*> inlineSTRefNodesExprM v
+      AccumParFor sh v b -> AccumParFor sh v <$> mapM inlineSTRefNodesAccM b
+      AccumWhen c b -> AccumWhen <$> inlineSTRefNodesExprM c <*> mapM inlineSTRefNodesAccM b
+
+    inlineSTRefNodesSTM :: STStmt -> State (Map.Map Digest FusedNodeBox) STStmt
+    inlineSTRefNodesSTM = \case
+      STNewRef r e -> STNewRef r <$> inlineSTRefNodesExprM e
+      STWriteRef r e -> STWriteRef r <$> inlineSTRefNodesExprM e
+      STNewMTab t sh n -> STNewMTab t sh <$> inlineSTRefNodesNodeM n
+      STWriteMTab t sh ix e -> STWriteMTab t sh <$> inlineSTRefNodesIxM ix <*> inlineSTRefNodesExprM e
+      STAtomicAddMTab t sh ix e -> STAtomicAddMTab t sh <$> inlineSTRefNodesIxM ix <*> inlineSTRefNodesExprM e
+      STFor sh v b -> STFor sh v <$> mapM inlineSTRefNodesSTM b
+      STParFor sh v b -> STParFor sh v <$> mapM inlineSTRefNodesSTM b
+      STWhile c b -> STWhile <$> inlineSTRefNodesExprM c <*> mapM inlineSTRefNodesSTM b
+      STWhen c b -> STWhen <$> inlineSTRefNodesExprM c <*> mapM inlineSTRefNodesSTM b
+      STReduce m sh v b r -> STReduce m sh v <$> inlineSTRefNodesExprM b <*> pure r
+      STContractUpdate sr mode sA sB sC tri ->
+        STContractUpdate sr mode <$> inlineSlice sA <*> inlineSlice sB <*> inlineSlice sC <*> pure tri
+      where
+        inlineSlice :: forall x. STMTabSlice x -> State (Map.Map Digest FusedNodeBox) (STMTabSlice x)
+        inlineSlice s = do
+          rOff <- inlineSTRefNodesExprM (smsRowOff s)
+          cOff <- inlineSTRefNodesExprM (smsColOff s)
+          rs <- inlineSTRefNodesExprM (smsRows s)
+          cs <- inlineSTRefNodesExprM (smsCols s)
+          str <- inlineSTRefNodesExprM (smsRowStride s)
+          pure s {smsRowOff = rOff, smsColOff = cOff, smsRows = rs, smsCols = cs, smsRowStride = str}
+
+    inlineSTRefNodesIxM :: IxExpr k -> State (Map.Map Digest FusedNodeBox) (IxExpr k)
+    inlineSTRefNodesIxM = \case
+      RIxPair a b -> RIxPair <$> inlineSTRefNodesIxM a <*> inlineSTRefNodesIxM b
+      RIxFst p -> RIxFst <$> inlineSTRefNodesIxM p
+      RIxSnd p -> RIxSnd <$> inlineSTRefNodesIxM p
+      RIxInL s a -> RIxInL s <$> inlineSTRefNodesIxM a
+      RIxInR s b -> RIxInR s <$> inlineSTRefNodesIxM b
+      RIxTag p a -> RIxTag p <$> inlineSTRefNodesIxM a
+      RIxUntag a -> RIxUntag <$> inlineSTRefNodesIxM a
+      RIxApplyIso iso a -> RIxApplyIso iso <$> inlineSTRefNodesIxM a
+      RIxApplyPrism pr a -> RIxApplyPrism pr <$> inlineSTRefNodesIxM a
+      RIxFromOrd s e -> RIxFromOrd s <$> inlineSTRefNodesExprM e
+      other -> pure other
+
+    inlineSTRefNodesHM :: HExprArgs ts -> State (Map.Map Digest FusedNodeBox) (HExprArgs ts)
+    inlineSTRefNodesHM HANil = pure HANil
+    inlineSTRefNodesHM (HACons e r) = HACons <$> inlineSTRefNodesExprM e <*> inlineSTRefNodesHM r
+
+    inlineSTRefNodesExprM :: forall c. (TensorScalar c) => RawExpr c -> State (Map.Map Digest FusedNodeBox) (RawExpr c)
+    inlineSTRefNodesExprM expr = case expr of
+      EIndex _ target ix -> do
+        ix' <- inlineSTRefNodesIxM ix
+        if nodeUsesLocalST target
+          then inlineTargetST target ix'
+          else mkIndex <$> inlineSTRefNodesNodeM target <*> pure ix'
+      EOrd _ ix -> mkOrd <$> inlineSTRefNodesIxM ix
+      EUnOp _ op x -> mkUnOp op <$> inlineSTRefNodesExprM x
+      EBinOp _ op x y -> mkBinOp op <$> inlineSTRefNodesExprM x <*> inlineSTRefNodesExprM y
+      ECmp _ op x y -> mkCmp op <$> inlineSTRefNodesExprM x <*> inlineSTRefNodesExprM y
+      ESelect _ c t f -> mkSelect <$> inlineSTRefNodesExprM c <*> inlineSTRefNodesExprM t <*> inlineSTRefNodesExprM f
+      EIf _ c t f -> mkIf <$> inlineSTRefNodesExprM c <*> inlineSTRefNodesExprM t <*> inlineSTRefNodesExprM f
+      ELet _ v r b -> mkLet v <$> inlineSTRefNodesExprM r <*> inlineSTRefNodesExprM b
+      ECast _ x -> mkCast <$> inlineSTRefNodesExprM x
+      ERealPart _ x -> mkRealPart <$> inlineSTRefNodesExprM x
+      EImagPart _ x -> mkImagPart <$> inlineSTRefNodesExprM x
+      EMkComplex _ r i -> mkMkComplex <$> inlineSTRefNodesExprM r <*> inlineSTRefNodesExprM i
+      EReduce _ m s rv b -> mkReduce m s rv <$> inlineSTRefNodesExprM b
+      EScalarPrim _ sp args -> mkScalarPrim sp <$> inlineSTRefNodesHM args
+      EAnnotate _ attrs x -> mkAnnotateExpr attrs <$> inlineSTRefNodesExprM x
+      EReadMTab _ t sh ix -> mkReadMTab t sh <$> inlineSTRefNodesIxM ix
+      ERunSTScalar _ (STProgram stms res) ->
+        mkRunSTScalar <$> (STProgram <$> mapM inlineSTRefNodesSTM stms <*> inlineSTRefNodesExprM res)
+      EGuardedAffine _ aff ix dv b -> mkGuardedAffine aff <$> inlineSTRefNodesIxM ix <*> pure dv <*> inlineSTRefNodesExprM b
+      other -> pure other
+      where
+        inlineTargetST :: forall k. RawNode k c -> IxExpr k -> State (Map.Map Digest FusedNodeBox) (RawExpr c)
+        inlineTargetST tgt ix = case tgt of
+          NFor _ _ v body ->
+            let fresh = 1 + max v (max (maxVarInRawExpr body) (maxVarInIx ix))
+             in inlineSTRefNodesExprM (evalState (substIxVarWithFresh v ix body) fresh)
+          NAnnotate _ _ inner -> inlineTargetST inner ix
+          NReindex _ (MorphIso iso) inner -> inlineTargetST inner (RIxApplyIso iso ix)
+          NReindex _ (MorphPrism pr) inner -> inlineTargetST inner (RIxApplyPrism pr ix)
+          NReindex _ (MorphAffine aff) inner ->
+            let dv = 1 + maxVarInIx ix
+             in mkGuardedAffine aff ix dv <$> inlineTargetST inner (RIxVar dv (rawNodeShape inner))
+          _ -> mkIndex <$> inlineSTRefNodesNodeM tgt <*> pure ix
+
+    -- P3.3 & P3.4: Memoized O(|V|+|E|) lift of any node capturing enclosing NFor index variables
+    liftNodeM :: forall j b. (TensorScalar b) => [(SomeSIxLift, Int)] -> RawNode j b -> State (Map.Map Digest FusedNodeBox) (RawNode j b)
+    liftNodeM scope node
+      | null scope = do
+          let dig = rawNodeDigest node
+              sh0 = rawNodeShape node
+          mHit <- gets (Map.lookup dig)
+          case mHit of
+            Just (FusedNodeBox sh' (n' :: RawNode j' b'))
+              | Just Refl <- eqT @b @b', Just Refl <- eqSIx sh0 sh' -> pure n'
+            _ -> do
+              res <- liftNodeWork [] node
+              modify' (Map.insert dig (FusedNodeBox sh0 res))
+              pure res
+      | otherwise = liftNodeWork scope node
+
+    liftNodeWork :: forall j b. (TensorScalar b) => [(SomeSIxLift, Int)] -> RawNode j b -> State (Map.Map Digest FusedNodeBox) (RawNode j b)
+    liftNodeWork scope = \case
+      n@(NInput {}) -> pure n
+      NFor _ sh v body -> mkFor sh v <$> liftExprM ((SomeSIxLift sh, v) : scope) body
+      NReindex _ morph inner -> mkReindex morph <$> liftNodeM scope inner
+      NScatter _ cm si sj v ix val ->
+        let scope' = (SomeSIxLift si, v) : scope
+         in mkScatter cm si sj v <$> liftIxM scope' ix <*> liftExprM scope' val
+      NRunAccum _ cm sh (AccumProgram stms) -> mkRunAccum cm sh . AccumProgram <$> mapM (liftAccM scope) stms
+      NRunST _ sh (STProgram stms outId) -> mkRunST sh . (`STProgram` outId) <$> mapM (liftSTM scope) stms
+      NRunSTOut _ call outIdx -> do
+        stms' <- mapM (liftSTM scope) (smcStmts call)
+        pure (mkRunSTOut (mkSTMultiCall stms' (smcOuts call)) outIdx)
+      NScan _ sh initE xs cVar xVar stepE ->
+        mkScan sh <$> liftExprM scope initE <*> liftNodeM scope xs <*> pure cVar <*> pure xVar <*> liftExprM scope stepE
+      NAssocScan _ mon sh xs -> mkAssocScan mon sh <$> liftNodeM scope xs
+      NContract _ sr spec -> do
+        ops' <- mapM (\(ContractOperand op ls) -> (\op' -> ContractOperand op' ls) <$> liftNodeM scope op) (csOperands spec)
+        pure (mkContract sr spec {csOperands = ops'})
+      NKernelPrim _ call outIdx -> do
+        args' <- liftHNM scope (kcArgs call)
+        pure (mkKernelPrimOut (mkKernelCall (kcSpec call) args') outIdx)
+      NIterate _ steps ctxs st diag initN stepBody ->
+        mkIterate steps <$> liftHNM scope ctxs <*> pure st <*> pure diag <*> liftNodeM scope initN <*> liftNodeM [] stepBody
+      NAnnotate _ attrs inner -> mkAnnotateNode attrs <$> liftNodeM scope inner
+
+    liftHNM :: [(SomeSIxLift, Int)] -> HNodeArgs ts -> State (Map.Map Digest FusedNodeBox) (HNodeArgs ts)
+    liftHNM _ HNNil = pure HNNil
+    liftHNM scope (HNCons n r) = HNCons <$> liftNodeM scope n <*> liftHNM scope r
+
+    liftAccM :: forall k c. (TensorScalar c) => [(SomeSIxLift, Int)] -> AccumStmt k c -> State (Map.Map Digest FusedNodeBox) (AccumStmt k c)
+    liftAccM scope = \case
+      AccumWrite ix v -> AccumWrite <$> liftIxM scope ix <*> liftExprM scope v
+      AccumParFor sh v b -> AccumParFor sh v <$> mapM (liftAccM ((SomeSIxLift sh, v) : scope)) b
+      AccumWhen c b -> AccumWhen <$> liftExprM scope c <*> mapM (liftAccM scope) b
+
+    liftSTM :: [(SomeSIxLift, Int)] -> STStmt -> State (Map.Map Digest FusedNodeBox) STStmt
+    liftSTM scope = \case
+      STNewRef r e -> STNewRef r <$> liftExprM scope e
+      STWriteRef r e -> STWriteRef r <$> liftExprM scope e
+      STNewMTab t sh n -> STNewMTab t sh <$> liftNodeM scope n
+      STWriteMTab t sh ix e -> STWriteMTab t sh <$> liftIxM scope ix <*> liftExprM scope e
+      STAtomicAddMTab t sh ix e -> STAtomicAddMTab t sh <$> liftIxM scope ix <*> liftExprM scope e
+      STFor sh v b -> STFor sh v <$> mapM (liftSTM ((SomeSIxLift sh, v) : scope)) b
+      STParFor sh v b -> STParFor sh v <$> mapM (liftSTM ((SomeSIxLift sh, v) : scope)) b
+      STWhile c b -> STWhile <$> liftExprM scope c <*> mapM (liftSTM scope) b
+      STWhen c b -> STWhen <$> liftExprM scope c <*> mapM (liftSTM scope) b
+      STReduce m sh v b r -> STReduce m sh v <$> liftExprM ((SomeSIxLift sh, v) : scope) b <*> pure r
+      STContractUpdate sr mode sA sB sC tri ->
+        STContractUpdate sr mode <$> liftSlice sA <*> liftSlice sB <*> liftSlice sC <*> pure tri
+      where
+        liftSlice :: forall x. STMTabSlice x -> State (Map.Map Digest FusedNodeBox) (STMTabSlice x)
+        liftSlice s = do
+          rOff <- liftExprM scope (smsRowOff s)
+          cOff <- liftExprM scope (smsColOff s)
+          rs <- liftExprM scope (smsRows s)
+          cs <- liftExprM scope (smsCols s)
+          str <- liftExprM scope (smsRowStride s)
+          pure s {smsRowOff = rOff, smsColOff = cOff, smsRows = rs, smsCols = cs, smsRowStride = str}
+
+    liftIxM :: [(SomeSIxLift, Int)] -> IxExpr k -> State (Map.Map Digest FusedNodeBox) (IxExpr k)
+    liftIxM scope = \case
+      RIxPair a b -> RIxPair <$> liftIxM scope a <*> liftIxM scope b
+      RIxFst p -> RIxFst <$> liftIxM scope p
+      RIxSnd p -> RIxSnd <$> liftIxM scope p
+      RIxInL s a -> RIxInL s <$> liftIxM scope a
+      RIxInR s b -> RIxInR s <$> liftIxM scope b
+      RIxTag p a -> RIxTag p <$> liftIxM scope a
+      RIxUntag a -> RIxUntag <$> liftIxM scope a
+      RIxApplyIso iso a -> RIxApplyIso iso <$> liftIxM scope a
+      RIxApplyPrism pr a -> RIxApplyPrism pr <$> liftIxM scope a
+      RIxFromOrd s e -> RIxFromOrd s <$> liftExprM scope e
+      other -> pure other
+
+    liftHM :: [(SomeSIxLift, Int)] -> HExprArgs ts -> State (Map.Map Digest FusedNodeBox) (HExprArgs ts)
+    liftHM _ HANil = pure HANil
+    liftHM scope (HACons e r) = HACons <$> liftExprM scope e <*> liftHM scope r
+
+    liftExprM :: forall c. (TensorScalar c) => [(SomeSIxLift, Int)] -> RawExpr c -> State (Map.Map Digest FusedNodeBox) (RawExpr c)
+    liftExprM scope = \case
+      EIndex _ target ix -> do
+        ix' <- liftIxM scope ix
+        let freeVs = freeIxVarsNode target
+            capturing = [b | b@(_, vB) <- scope, IS.member vB freeVs]
+        case capturing of
+          [] -> mkIndex <$> liftNodeM [] target <*> pure ix'
+          _ -> liftIndexedTargetM scope capturing target ix'
+      EOrd _ ix -> mkOrd <$> liftIxM scope ix
+      EUnOp _ op x -> mkUnOp op <$> liftExprM scope x
+      EBinOp _ op x y -> mkBinOp op <$> liftExprM scope x <*> liftExprM scope y
+      ECmp _ op x y -> mkCmp op <$> liftExprM scope x <*> liftExprM scope y
+      ESelect _ c t f -> mkSelect <$> liftExprM scope c <*> liftExprM scope t <*> liftExprM scope f
+      EIf _ c t f -> mkIf <$> liftExprM scope c <*> liftExprM scope t <*> liftExprM scope f
+      ELet _ v r b -> mkLet v <$> liftExprM scope r <*> liftExprM scope b
+      ECast _ x -> mkCast <$> liftExprM scope x
+      ERealPart _ x -> mkRealPart <$> liftExprM scope x
+      EImagPart _ x -> mkImagPart <$> liftExprM scope x
+      EMkComplex _ r i -> mkMkComplex <$> liftExprM scope r <*> liftExprM scope i
+      EReduce _ m s rv b -> mkReduce m s rv <$> liftExprM ((SomeSIxLift s, rv) : scope) b
+      EScalarPrim _ sp args -> mkScalarPrim sp <$> liftHM scope args
+      EAnnotate _ attrs x -> mkAnnotateExpr attrs <$> liftExprM scope x
+      EReadMTab _ t sh ix -> mkReadMTab t sh <$> liftIxM scope ix
+      ERunSTScalar _ (STProgram stms res) ->
+        mkRunSTScalar <$> (STProgram <$> mapM (liftSTM scope) stms <*> liftExprM scope res)
+      EGuardedAffine _ aff ix dv b -> mkGuardedAffine aff <$> liftIxM scope ix <*> pure dv <*> liftExprM ((SomeSIxLift (morphDst (MorphAffine aff)), dv) : scope) b
+      other -> pure other
+
+    liftIndexedTargetM ::
+      forall k c.
+      (TensorScalar c) =>
+      [(SomeSIxLift, Int)] ->
+      [(SomeSIxLift, Int)] ->
+      RawNode k c ->
+      IxExpr k ->
+      State (Map.Map Digest FusedNodeBox) (RawExpr c)
+    liftIndexedTargetM _ [] target ix = mkIndex <$> liftNodeM [] target <*> pure ix
+    liftIndexedTargetM fullScope ((SomeSIxLift shB, vB) : restCap) target ix =
+      case liftNodeOverOne shB vB target of
+        Just lifted2D ->
+          let restScope = filter ((/= vB) . snd) fullScope
+           in liftIndexedTargetM restScope restCap lifted2D (RIxPair (RIxVar vB shB) ix)
+        Nothing ->
+          mkIndex <$> liftNodeM fullScope target <*> pure ix
+
+    -- Lift a node @target :: RawNode k c@ over a single free outer binder @(shB, vB)@
+    -- into a batched node @RawNode (IxProd shB k) c@ where @vB@ is NO LONGER FREE!
+    liftNodeOverOne ::
+      forall bIx k c.
+      (TensorScalar c) =>
+      SIx bIx ->
+      Int ->
+      RawNode k c ->
+      Maybe (RawNode (IxProd bIx k) c)
+    liftNodeOverOne shB vB target = case target of
+      NFor _ shC vC body ->
+        let pSh = SIxProd shB shC
+            vP = 1 + maximum [vB, vC, maxVarInRawExpr body]
+            bIxE = RIxFst (RIxVar vP pSh)
+            cIxE = RIxSnd (RIxVar vP pSh)
+            body1 = evalState (substIxVarWithFresh vC cIxE body) (vP + 1)
+            body2 = evalState (substIxVarWithFresh vB bIxE body1) (vP + 2)
+         in Just (mkFor pSh vP body2)
+      NAnnotate _ _ inner ->
+        liftNodeOverOne shB vB inner
+      NReindex _ (MorphIso iso) inner ->
+        case liftNodeOverOne shB vB inner of
+          Just innerL -> Just (mkReindex (MorphIso (IsoProd (IsoRefl shB) iso)) innerL)
+          Nothing -> Nothing
+      NAssocScan _ mon shC xs ->
+        let pSh = SIxProd shB shC
+            xsL =
+              case liftNodeOverOne shB vB xs of
+                Just l -> l
+                Nothing ->
+                  let vP = 1 + max vB (maxVarInNodeLift xs)
+                   in mkFor pSh vP (mkIndex xs (RIxSnd (RIxVar vP pSh)))
+            vBase = 1 + maximum [vB, msLhsVar mon, msRhsVar mon, maxVarInRawExpr (msEmpty mon), maxVarInRawExpr (msCombine mon), maxVarInNodeLift xsL]
+            bVar = vBase
+            tVar = vBase + 1
+            outTabId = 0
+            accRefId = 1
+            bIxE = RIxVar bVar shB
+            tIxE = RIxVar tVar shC
+            initNode = mkFor pSh (vBase + 2) (msEmpty mon)
+            stepSub =
+              substScalarVarsLift
+                (IM.fromList [(msLhsVar mon, mkReadSTRef accRefId), (msRhsVar mon, mkIndex xsL (RIxPair bIxE tIxE))])
+                (msCombine mon)
+            prog =
+              STProgram
+                { stStmts =
+                    [ STNewMTab outTabId pSh initNode,
+                      STParFor
+                        shB
+                        bVar
+                        [ STNewRef accRefId (msEmpty mon),
+                          STFor
+                            shC
+                            tVar
+                            [ STWriteRef accRefId stepSub,
+                              STWriteMTab outTabId pSh (RIxPair bIxE tIxE) (mkReadSTRef accRefId :: RawExpr c)
+                            ]
+                        ]
+                    ],
+                  stResult = outTabId
+                }
+         in Just (mkRunST pSh prog)
+      NScan _ shC initE xs cVar xVar stepE ->
+        let pSh = SIxProd shB shC
+            xsL =
+              case liftNodeOverOne shB vB xs of
+                Just l -> l
+                Nothing ->
+                  let vP = 1 + max vB (maxVarInNodeLift xs)
+                   in mkFor pSh vP (mkIndex xs (RIxSnd (RIxVar vP pSh)))
+            vBase = 1 + maximum [vB, cVar, xVar, maxVarInRawExpr initE, maxVarInRawExpr stepE, maxVarInNodeLift xsL]
+            bVar = vBase
+            tVar = vBase + 1
+            vInit = vBase + 2
+            outTabId = 0
+            accRefId = 1
+            bIxE = RIxVar bVar shB
+            tIxE = RIxVar tVar shC
+            initE_b = evalState (substIxVarWithFresh vB bIxE initE) (vBase + 3)
+            initNode = mkFor pSh vInit (evalState (substIxVarWithFresh vB (RIxFst (RIxVar vInit pSh)) initE) (vBase + 4))
+            stepE_b = evalState (substIxVarWithFresh vB bIxE stepE) (vBase + 5)
+            stepSub =
+              substScalarVarsLift
+                (IM.fromList [(cVar, mkReadSTRef accRefId), (xVar, mkIndex xsL (RIxPair bIxE tIxE))])
+                stepE_b
+            prog =
+              STProgram
+                { stStmts =
+                    [ STNewMTab outTabId pSh initNode,
+                      STParFor
+                        shB
+                        bVar
+                        [ STNewRef accRefId initE_b,
+                          STFor
+                            shC
+                            tVar
+                            [ STWriteRef accRefId stepSub,
+                              STWriteMTab outTabId pSh (RIxPair bIxE tIxE) (mkReadSTRef accRefId :: RawExpr c)
+                            ]
+                        ]
+                    ],
+                  stResult = outTabId
+                }
+         in Just (mkRunST pSh prog)
+      _ -> Nothing
+
+    maxVarInNodeLift :: forall j b. RawNode j b -> Int
+    maxVarInNodeLift = \case
+      NFor _ _ v b -> max v (maxVarInRawExpr b)
+      NReindex _ _ inner -> maxVarInNodeLift inner
+      NAnnotate _ _ inner -> maxVarInNodeLift inner
+      NAssocScan _ _ _ xs -> maxVarInNodeLift xs
+      NScan _ _ initE xs cV xV stE -> maximum [cV, xV, maxVarInRawExpr initE, maxVarInRawExpr stE, maxVarInNodeLift xs]
+      _ -> 0
+
+    substScalarVarsLift :: forall c. (TensorScalar c) => IM.IntMap (RawExpr c) -> RawExpr c -> RawExpr c
+    substScalarVarsLift mp = goS
+      where
+        goSIx :: IxExpr k -> IxExpr k
+        goSIx = \case
+          RIxPair a b -> RIxPair (goSIx a) (goSIx b)
+          RIxFst p -> RIxFst (goSIx p)
+          RIxSnd p -> RIxSnd (goSIx p)
+          RIxInL s a -> RIxInL s (goSIx a)
+          RIxInR s b -> RIxInR s (goSIx b)
+          RIxTag p a -> RIxTag p (goSIx a)
+          RIxUntag a -> RIxUntag (goSIx a)
+          RIxApplyIso iso a -> RIxApplyIso iso (goSIx a)
+          RIxApplyPrism pr a -> RIxApplyPrism pr (goSIx a)
+          RIxFromOrd s e -> RIxFromOrd s (goS e)
+          other -> other
+        goSH :: HExprArgs ts -> HExprArgs ts
+        goSH HANil = HANil
+        goSH (HACons e r) = HACons (goS e) (goSH r)
+        goS :: forall d. (TensorScalar d) => RawExpr d -> RawExpr d
+        goS = \case
+          e@(EScalarVar _ vid _) ->
+            case IM.lookup vid mp of
+              Just repl ->
+                case eqT @c @d of
+                  Just Refl -> repl
+                  Nothing -> e
+              Nothing -> e
+          EOrd _ ix -> mkOrd (goSIx ix)
+          EUnOp _ op x -> mkUnOp op (goS x)
+          EBinOp _ op x y -> mkBinOp op (goS x) (goS y)
+          ECmp _ op x y -> mkCmp op (goS x) (goS y)
+          ESelect _ c t f -> mkSelect (goS c) (goS t) (goS f)
+          EIf _ c t f -> mkIf (goS c) (goS t) (goS f)
+          ELet _ vid r b ->
+            if IM.member vid mp
+              then mkLet vid (goS r) b
+              else mkLet vid (goS r) (goS b)
+          ECast _ x -> mkCast (goS x)
+          ERealPart _ x -> mkRealPart (goS x)
+          EImagPart _ x -> mkImagPart (goS x)
+          EMkComplex _ r i -> mkMkComplex (goS r) (goS i)
+          EIndex _ n ix -> mkIndex n (goSIx ix)
+          EReduce _ m s rv b -> mkReduce m s rv (goS b)
+          EScalarPrim _ sp args -> mkScalarPrim sp (goSH args)
+          EAnnotate _ attrs x -> mkAnnotateExpr attrs (goS x)
+          EGuardedAffine _ aff ix dv b -> mkGuardedAffine aff (goSIx ix) dv (goS b)
+          other -> other

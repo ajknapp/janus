@@ -179,6 +179,8 @@ module Janus.Tensor.IR
     mkAnnotateNode,
     AffineScanAttr (..),
     affineScanAttrKey,
+    structPackFieldsKey,
+    structFieldNameKey,
   )
 where
 
@@ -2456,6 +2458,19 @@ instance
   where
   gPackDSLFields fname (G.K1 subVal) (nms, rest) = (fname : nms, HDCons (packStructE subVal) rest)
 
+type instance PrimAttrOf "janus.struct_pack_fields" = [String]
+type instance PrimAttrOf "janus.struct_field_name" = String
+
+-- | Metadata key attached to @struct_pack@ 'ScalarPrimSpec's carrying the
+-- ordered list of field names for automatic reverse-mode AD cotangent projection.
+structPackFieldsKey :: PrimAttrKey [String]
+structPackFieldsKey = primAttrKey @"janus.struct_pack_fields"
+
+-- | Metadata key attached to @struct_field@ 'ScalarPrimSpec's carrying the
+-- accessed field name for automatic reverse-mode AD cotangent injection.
+structFieldNameKey :: PrimAttrKey String
+structFieldNameKey = primAttrKey @"janus.struct_field_name"
+
 -- | Pack a higher-kinded tensor record @s Expr@ into a single by-value
 -- @Expr (CStruct s)@ (fuses directly inside @forIx@ / @ClusterAssocScan@!).
 packStructE ::
@@ -2477,8 +2492,13 @@ packStructE val =
         HExprs e (GStructPackTypes (G.Rep (s Identity)) '[]) ->
         e (CStruct s)
       lowerPack hs = withJanusType @(CStruct s) @e (mkStructVal build (hExprsToStructFields fnames hs))
+      attrs = insertPrimAttr structPackFieldsKey fnames emptyPrimAttrs
    in callScalarPrimIR
-        (Custom.mkScalarPrim ("struct_pack:" <> scalarName (Proxy @(CStruct s))) lowerPack)
+        ScalarPrimSpec
+          { spName = "struct_pack:" <> scalarName (Proxy @(CStruct s)),
+            spLower = lowerPack,
+            spAttrs = attrs
+          }
         hArgs
 
 structFieldE ::
@@ -2489,9 +2509,14 @@ structFieldE ::
   Expr (CStruct s) ->
   Expr a
 structFieldE getter fname es =
-  callScalarPrimIR
-    (Custom.mkScalarPrim ("struct_field:" <> scalarName (Proxy @(CStruct s)) <> "." <> Text.pack fname) lowerField)
-    (HDCons es HDNil)
+  let attrs = insertPrimAttr structFieldNameKey fname emptyPrimAttrs
+   in callScalarPrimIR
+        ScalarPrimSpec
+          { spName = "struct_field:" <> scalarName (Proxy @(CStruct s)) <> "." <> Text.pack fname,
+            spLower = lowerField,
+            spAttrs = attrs
+          }
+        (HDCons es HDNil)
   where
     lowerField :: forall e. (ExpJanus e, ExpPair e) => HExprs e '[CStruct s] -> e a
     lowerField (HECons sVal HENil) =

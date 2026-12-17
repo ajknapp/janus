@@ -57,14 +57,15 @@ import Data.Typeable (eqT)
 import Foreign.Storable (Storable (sizeOf))
 import Janus.Backend.C.Hardware (HardwareProfile (..), defaultCPUProfile)
 import Janus.Tensor.Algebra
-  ( RealPart,
+  ( MaxT (..),
+    RealPart,
     StandardSR,
     TensorScalar,
     TensorSemiring,
   )
 import Janus.Tensor.Compile.ILP.LoopModel (solvePhase3LinalgBlockSize)
 import Janus.Tensor.DSL
-  ( IxExpr (IxOrd, IxPair),
+  ( IxExpr (IxOrd, IxPair, IxUnit),
     conjT,
     forIx,
     imagPartT,
@@ -93,7 +94,7 @@ import Janus.Tensor.IR
     STUpdateMode (..),
     Tab,
   )
-import Janus.Tensor.Index (IxFin, IxProd, IxSet (..), sixStaticSize)
+import Janus.Tensor.Index (IxFin, IxProd, IxSet (..), IxUnit, sixStaticSize)
 import Janus.Tensor.Lower.CPU.BLIS (TriDiag (..), TriSide (..), TriTrans (..), TriUplo (..))
 import Janus.Tensor.ST
   ( MTab,
@@ -111,8 +112,10 @@ import Janus.Tensor.ST
     peekTRef,
     readMTab,
     readTRef,
+    reduceST,
     runTensorST,
     runTensorST2,
+    sumST,
     whenST,
     whileST,
     writeMTab,
@@ -744,25 +747,24 @@ larfgColST ::
   Expr Int64 -> -- startRow = k + 1
   Expr Int64 -> -- n
   TensorST s ()
-larfgColST workMut eMut tauMut col startRow nE = do
+larfgColST workMut eMut tauMut col startRow _nE = do
   alpha <- readMTab workMut (matIx startRow col)
   ar <- letValST (realE alpha)
   ai <- letValST (imagE alpha)
-  maxRef <- newTRef (maxAbsReImE alpha)
-  forRangeST (startRow + 1) nE $ \r -> do
-    let av = maxAbsReImE (readMat2 workMut r col)
-    cm <- readTRef maxRef
-    whenST (av .> cm) (writeTRef maxRef av)
+  maxRef <- newTRef (0 :: Expr (RealPart a))
+  reduceST @(MaxT (Expr (RealPart a))) @n maxRef $ \rIx ->
+    let r = ixOrd rIx
+     in MaxT (select (r .>= startRow) (maxAbsReImE (readMat2 workMut r col)) 0)
   maxA <- readTRef maxRef
   betaRef <- newTRef ar
   tauRef <- newTRef (0 :: Expr a)
   whenST (maxA .> 0) $ do
     invMax <- letValST (1 / maxA)
     ssqRef <- newTRef (0 :: Expr (RealPart a))
-    forRangeST (startRow + 1) nE $ \r -> do
-      let scaled = scaleRealE invMax (readMat2 workMut r col)
-      cur <- readTRef ssqRef
-      writeTRef ssqRef (cur + magSqE scaled)
+    sumST @n ssqRef $ \rIx ->
+      let r = ixOrd rIx
+          scaled = scaleRealE invMax (readMat2 workMut r col)
+       in select (r .> startRow) (magSqE scaled) 0
     tailSq <- readTRef ssqRef
     whenST ((tailSq .> 0) .|| (ai ./= 0)) $ do
       let arS = ar * invMax
@@ -797,133 +799,146 @@ tridiagBlockedST ::
   MTab s n a -> -- tau
   MTab s (IxProd n EighPanel) a -> -- V panel (n × 32)
   MTab s (IxProd n EighPanel) a -> -- W panel (n × 32)
-  MTab s n a -> -- pVec (n)
+  MTab s (IxProd n (IxFin 1)) a -> -- pCol (n × 1)
   TensorST s ()
-tridiagBlockedST workMut dMut eMut tauMut vPanel wPanel pVec = do
+tridiagBlockedST workMut dMut eMut tauMut vPanel wPanel pCol = do
   let nE = shapeSize @n
       nbE = 32 :: Expr Int64
       skipBlocked = maybe False (<= 33) (sixStaticSize (six @n))
       nPanels = if skipBlocked then 0 else select (nE .> (nbE + 1)) ((nE - (nbE + 1) + (nbE - 1)) `quotT` nbE) 0
+      mirrorUpper startR =
+        parForST_ @(IxProd n n) $ \(IxPair rIx cIx) -> do
+          let r = ixOrd rIx
+              c = ixOrd cIx
+          whenST ((r .>= startR) .&& (c .> r)) $ do
+            v <- readMTab workMut (matIx c r)
+            writeMat2 workMut r c (conjE v)
+          whenST ((r .>= startR) .&& (c .== r)) $ do
+            v <- readMTab workMut (matIx r r)
+            writeMat2 workMut r r (fromRealE (realE v))
+  t1Col <- newMTab (forIx @(IxProd EighPanel (IxFin 1)) (\_ -> 0 :: Expr a))
+  t2Col <- newMTab (forIx @(IxProd EighPanel (IxFin 1)) (\_ -> 0 :: Expr a))
   -- 1a. Blocked panels via LATRD + two STTriLower STContractUpdates
   if skipBlocked
     then pure ()
-    else forRangeST 0 nPanels $ \bp -> do
-    k0 <- letValST (bp * nbE)
-    m <- letValST (nE - k0)
-    forRangeST 0 nbE $ \j -> do
-      k <- letValST (k0 + j)
-      -- Update column k (rows k..n-1) from previous j panel reflectors
-      whenST (j .> 0) $
-        parForST_ @n $ \iIx -> do
-          let i = ixOrd iIx
-          whenST ((i .>= j) .&& (i .< m)) $ do
-            acc <- newTRef (0 :: Expr a)
-            forRangeST 0 j $ \p -> do
-              let vip = readMat2 vPanel i p
-                  wjp = readMat2 wPanel j p
-                  wip = readMat2 wPanel i p
-                  vjp = readMat2 vPanel j p
-              cur <- readTRef acc
-              writeTRef acc (cur + vip * conjE wjp + wip * conjE vjp)
-            s <- readTRef acc
-            old <- readMTab workMut (matIx (k0 + i) k)
-            let upd = old - s
-                fin = select (i .== j) (fromRealE (realE upd)) upd
-            writeMat2 workMut (k0 + i) k fin
-      -- Record real diagonal
-      writeMTab dMut (IxOrd k) (realE (readMat2 workMut k k))
-      -- Generate Householder reflector on work[k+1..n-1, k]
-      larfgColST workMut eMut tauMut k (k + 1) nE
-      tauK <- readMTab tauMut (IxOrd k)
-      -- Fill V[:, j]
-      parForST_ @n $ \iIx -> do
-        let i = ixOrd iIx
-        whenST (i .< m) $ do
-          let vVal =
-                select
-                  (i .<= j)
-                  0
-                  (select (i .== (j + 1)) 1 (readMat2 workMut (k0 + i) k))
-          writeMat2 vPanel i j vVal
-      -- Compute W[:, j]
-      let tauNonZero = l1NormE tauK .> 0
-      whenST (select tauNonZero (lit False) (lit True)) $
-        parForST_ @n $ \iIx -> do
-          let i = ixOrd iIx
-          whenST (i .< m) (writeMat2 wPanel i j 0)
-      whenST tauNonZero $ do
-        -- Zero W[0..j, j] and compute Hermitian matvec p[i] = sum_{c=j+1}^{m-1} A_herm[k0+i, k0+c] * V[c, j]
-        parForST_ @n $ \iIx -> do
-          let i = ixOrd iIx
-          whenST (i .<= j) (writeMat2 wPanel i j 0)
-          whenST ((i .> j) .&& (i .< m)) $ do
-            let rowI = k0 + i
-            acc <- newTRef (scaleRealE (realE (readMat2 workMut rowI rowI)) (readMat2 vPanel i j))
-            -- Lower part c < i: A[rowI, k0+c]
-            forRangeST (j + 1) i $ \c -> do
-              cur <- readTRef acc
-              writeTRef acc (cur + readMat2 workMut rowI (k0 + c) * readMat2 vPanel c j)
-            -- Upper part c > i: conj(A[k0+c, rowI])
-            forRangeST (i + 1) m $ \c -> do
-              cur <- readTRef acc
-              writeTRef acc (cur + conjE (readMat2 workMut (k0 + c) rowI) * readMat2 vPanel c j)
-            s <- readTRef acc
-            writeMTab pVec (IxOrd i) s
-        -- Deferred panel correction: p -= V_prev (W_prev^H v) + W_prev (V_prev^H v)
-        whenST (j .> 0) $
-          forRangeST 0 j $ \p -> do
-            t1Ref <- newTRef (0 :: Expr a)
-            t2Ref <- newTRef (0 :: Expr a)
-            forRangeST (j + 1) m $ \i -> do
-              let vi = readMat2 vPanel i j
-                  wip = readMat2 wPanel i p
-                  vip = readMat2 vPanel i p
-              c1 <- readTRef t1Ref
-              c2 <- readTRef t2Ref
-              writeTRef t1Ref (c1 + conjE wip * vi)
-              writeTRef t2Ref (c2 + conjE vip * vi)
-            t1 <- readTRef t1Ref
-            t2 <- readTRef t2Ref
+    else do
+      -- Mirror lower triangle to upper triangle once so dense GEMV reads contiguous rows
+      mirrorUpper 0
+      forRangeST 0 nPanels $ \bp -> do
+        k0 <- letValST (bp * nbE)
+        m <- letValST (nE - k0)
+        forRangeST 0 nbE $ \j -> do
+          k <- letValST (k0 + j)
+          -- Update column k (rows k..n-1) from previous j panel reflectors
+          whenST (j .> 0) $
+            parForST_ @n $ \iIx -> do
+              let i = ixOrd iIx
+              whenST ((i .>= j) .&& (i .< m)) $ do
+                acc <- newTRef (0 :: Expr a)
+                forRangeST 0 j $ \p -> do
+                  let vip = readMat2 vPanel i p
+                      wjp = readMat2 wPanel j p
+                      wip = readMat2 wPanel i p
+                      vjp = readMat2 vPanel j p
+                  cur <- readTRef acc
+                  writeTRef acc (cur + vip * conjE wjp + wip * conjE vjp)
+                s <- readTRef acc
+                old <- readMTab workMut (matIx (k0 + i) k)
+                let upd = old - s
+                    fin = select (i .== j) (fromRealE (realE upd)) upd
+                writeMat2 workMut (k0 + i) k fin
+          -- Record real diagonal
+          writeMTab dMut (IxOrd k) (realE (readMat2 workMut k k))
+          -- Generate Householder reflector on work[k+1..n-1, k]
+          larfgColST workMut eMut tauMut k (k + 1) nE
+          tauK <- readMTab tauMut (IxOrd k)
+          -- Fill V[:, j]
+          parForST_ @n $ \iIx -> do
+            let i = ixOrd iIx
+            whenST (i .< m) $ do
+              let vVal =
+                    select
+                      (i .<= j)
+                      0
+                      (select (i .== (j + 1)) 1 (readMat2 workMut (k0 + i) k))
+              writeMat2 vPanel i j vVal
+          -- Compute W[:, j]
+          let tauNonZero = l1NormE tauK .> 0
+          whenST (select tauNonZero (lit False) (lit True)) $
+            parForST_ @n $ \iIx -> do
+              let i = ixOrd iIx
+              whenST (i .< m) (writeMat2 wPanel i j 0)
+          whenST tauNonZero $ do
+            -- Zero W[0..j, j]
+            parForST_ @n $ \iIx -> do
+              let i = ixOrd iIx
+              whenST (i .<= j) (writeMat2 wPanel i j 0)
+            -- Hermitian matvec p[j+1..m-1] = A[k+1..n-1, k+1..n-1] * V[j+1..m-1, j]
+            -- via STContractUpdate (AVX-512 GEMV on CPU, 16-SM coalesced warp-per-row GEMV on CUDA)
+            subLen <- letValST (m - (j + 1))
+            whenST (subLen .> 0) $ do
+              let sA = mtabSlice2D workMut (k + 1) (k + 1) subLen subLen nE STOpNoTrans
+                  sVCol = mtabSlice2D vPanel (j + 1) j subLen 1 nbE STOpNoTrans
+                  sPSub = mtabSlice2D pCol (j + 1) 0 subLen 1 1 STOpNoTrans
+              contractUpdateST (Proxy @StandardSR) STAssign sA sVCol sPSub STTriNone
+            -- Deferred panel correction:
+            --   t1 = W_prev^H * v, t2 = V_prev^H * v (parallel warp GEMV)
+            --   p -= V_prev * t1 + W_prev * t2 (single parallel pass)
+            whenST ((j .> 0) .&& (subLen .> 0)) $ do
+              let sWHPrev = mtabSlice2D wPanel (j + 1) 0 j subLen nbE STOpConjTrans
+                  sVHPrev = mtabSlice2D vPanel (j + 1) 0 j subLen nbE STOpConjTrans
+                  sVCol = mtabSlice2D vPanel (j + 1) j subLen 1 nbE STOpNoTrans
+                  sT1 = mtabSlice2D t1Col 0 0 j 1 1 STOpNoTrans
+                  sT2 = mtabSlice2D t2Col 0 0 j 1 1 STOpNoTrans
+              contractUpdateST (Proxy @StandardSR) STAssign sWHPrev sVCol sT1 STTriNone
+              contractUpdateST (Proxy @StandardSR) STAssign sVHPrev sVCol sT2 STTriNone
+              parForST_ @n $ \iIx -> do
+                let i = ixOrd iIx
+                whenST ((i .> j) .&& (i .< m)) $ do
+                  acc <- newTRef (readMat2 pCol i 0)
+                  forRangeST 0 j $ \p -> do
+                    cur <- readTRef acc
+                    let t1p = readMat2 t1Col p 0
+                        t2p = readMat2 t2Col p 0
+                    writeTRef acc (cur - readMat2 vPanel i p * t1p - readMat2 wPanel i p * t2p)
+                  fin <- readTRef acc
+                  writeMat2 pCol i 0 fin
+            -- Scale p *= tau_k, alphaW = 0.5 * conj(tau_k) * (v^H p), W[:, j] = p - alphaW * v
             parForST_ @n $ \iIx -> do
               let i = ixOrd iIx
               whenST ((i .> j) .&& (i .< m)) $ do
-                oldP <- readMTab pVec (IxOrd i)
-                writeMTab pVec (IxOrd i) (oldP - readMat2 vPanel i p * t1 - readMat2 wPanel i p * t2)
-        -- Scale p *= tau_k, alphaW = 0.5 * conj(tau_k) * (v^H p), W[:, j] = p - alphaW * v
-        parForST_ @n $ \iIx -> do
-          let i = ixOrd iIx
-          whenST ((i .> j) .&& (i .< m)) $ do
-            pi0 <- readMTab pVec (IxOrd i)
-            writeMTab pVec (IxOrd i) (tauK * pi0)
-        vpRef <- newTRef (0 :: Expr a)
-        forRangeST (j + 1) m $ \i -> do
-          cur <- readTRef vpRef
-          writeTRef vpRef (cur + conjE (readMat2 vPanel i j) * (liveMTab pVec ! IxOrd i))
-        vp <- readTRef vpRef
-        alphaW <- letValST (scaleRealE 0.5 (conjE tauK) * vp)
-        parForST_ @n $ \iIx -> do
-          let i = ixOrd iIx
-          whenST ((i .> j) .&& (i .< m)) $ do
-            let piS = liveMTab pVec ! IxOrd i
-                vi = readMat2 vPanel i j
-            writeMat2 wPanel i j (piS - alphaW * vi)
-    -- Blocked HER2K/SYR2K trailing update: work[r0:, r0:] -= V_sub * W_sub^H + W_sub * V_sub^H
-    r0 <- letValST (k0 + nbE)
-    remN <- letValST (nE - r0)
-    whenST (remN .> 0) $ do
-      let sV = mtabSlice2D vPanel nbE 0 remN nbE nbE STOpNoTrans
-          sWH = mtabSlice2D wPanel nbE 0 nbE remN nbE STOpConjTrans
-          sW = mtabSlice2D wPanel nbE 0 remN nbE nbE STOpNoTrans
-          sVH = mtabSlice2D vPanel nbE 0 nbE remN nbE STOpConjTrans
-          sC = mtabSlice2D workMut r0 r0 remN remN nE STOpNoTrans
-      contractUpdateST (Proxy @StandardSR) STSubAssign sV sWH sC STTriLower
-      contractUpdateST (Proxy @StandardSR) STSubAssign sW sVH sC STTriLower
-      -- Keep trailing Hermitian diagonal strictly real
-      parForST_ @n $ \iIx -> do
-        let i = ixOrd iIx
-        whenST (i .>= r0) $ do
-          v <- readMTab workMut (matIx i i)
-          writeMat2 workMut i i (fromRealE (realE v))
+                pi0 <- readMTab pCol (matIx i 0)
+                writeMat2 pCol i 0 (tauK * pi0)
+            vpRef <- newTRef (0 :: Expr a)
+            sumST @n vpRef $ \iIx ->
+              let i = ixOrd iIx
+               in select ((i .> j) .&& (i .< m)) (conjE (readMat2 vPanel i j) * readMat2 pCol i 0) 0
+            vp <- readTRef vpRef
+            alphaW <- letValST (scaleRealE 0.5 (conjE tauK) * vp)
+            parForST_ @n $ \iIx -> do
+              let i = ixOrd iIx
+              whenST ((i .> j) .&& (i .< m)) $ do
+                let piS = readMat2 pCol i 0
+                    vi = readMat2 vPanel i j
+                writeMat2 wPanel i j (piS - alphaW * vi)
+        -- Blocked HER2K/SYR2K trailing update: work[r0:, r0:] -= V_sub * W_sub^H + W_sub * V_sub^H
+        r0 <- letValST (k0 + nbE)
+        remN <- letValST (nE - r0)
+        whenST (remN .> 0) $ do
+          let sV = mtabSlice2D vPanel nbE 0 remN nbE nbE STOpNoTrans
+              sWH = mtabSlice2D wPanel nbE 0 nbE remN nbE STOpConjTrans
+              sW = mtabSlice2D wPanel nbE 0 remN nbE nbE STOpNoTrans
+              sVH = mtabSlice2D vPanel nbE 0 nbE remN nbE STOpConjTrans
+              sC = mtabSlice2D workMut r0 r0 remN remN nE STOpNoTrans
+          contractUpdateST (Proxy @StandardSR) STSubAssign sV sWH sC STTriLower
+          contractUpdateST (Proxy @StandardSR) STSubAssign sW sVH sC STTriLower
+          -- Keep trailing Hermitian diagonal strictly real & mirror lower -> upper
+          parForST_ @n $ \iIx -> do
+            let i = ixOrd iIx
+            whenST (i .>= r0) $ do
+              v <- readMTab workMut (matIx i i)
+              writeMat2 workMut i i (fromRealE (realE v))
+          mirrorUpper r0
   -- 1b. Final unblocked HETD2 on trailing rows [startTail .. n-2]
   startTail <- letValST (nPanels * nbE)
   whenST (nE .> 1) $
@@ -952,28 +967,28 @@ tridiagBlockedST workMut dMut eMut tauMut vPanel wPanel pVec = do
               cur <- readTRef acc
               writeTRef acc (cur + conjE (readMat2 workMut (k + 1 + c) rowI) * readMat2 vPanel c 0)
             s <- readTRef acc
-            writeMTab pVec (IxOrd i) (tauK * s)
+            writeMat2 pCol i 0 (tauK * s)
         vpRef <- newTRef (0 :: Expr a)
-        forRangeST 0 subLen $ \i -> do
-          cur <- readTRef vpRef
-          writeTRef vpRef (cur + conjE (readMat2 vPanel i 0) * (liveMTab pVec ! IxOrd i))
+        sumST @n vpRef $ \iIx ->
+          let i = ixOrd iIx
+           in select (i .< subLen) (conjE (readMat2 vPanel i 0) * readMat2 pCol i 0) 0
         vp <- readTRef vpRef
         alphaW <- letValST (scaleRealE 0.5 (conjE tauK) * vp)
         parForST_ @n $ \iIx -> do
           let i = ixOrd iIx
           whenST (i .< subLen) $ do
-            piS <- readMTab pVec (IxOrd i)
-            writeMTab pVec (IxOrd i) (piS - alphaW * readMat2 vPanel i 0)
+            piS <- readMTab pCol (matIx i 0)
+            writeMat2 pCol i 0 (piS - alphaW * readMat2 vPanel i 0)
         -- Parallel rank-2 lower-triangle update
         parForST_ @n $ \iIx -> do
           let i = ixOrd iIx
           whenST (i .< subLen) $ do
             let vi = readMat2 vPanel i 0
-                wi = liveMTab pVec ! IxOrd i
+                wi = readMat2 pCol i 0
                 rowI = k + 1 + i
             forRangeST 0 (i + 1) $ \c -> do
               let vc = readMat2 vPanel c 0
-                  wc = liveMTab pVec ! IxOrd c
+                  wc = readMat2 pCol c 0
                   colC = k + 1 + c
               old <- readMTab workMut (matIx rowI colC)
               let upd = old - (vi * conjE wc + wi * conjE vc)
@@ -1107,81 +1122,170 @@ steqrBlockedST needVecs dMut eMut qhMut = do
         Just Refl -> 1.1920929e-7
         Nothing -> 2.220446049250313e-16
       maxIter = select (30 * nE .> 64) (30 * nE) 64
-  whenST (nE .> 1) $ do
-    lRef <- newTRef (0 :: Expr Int64)
-    iterRef <- newTRef (0 :: Expr Int64)
-    doneRef <- newTRef (lit False)
-    whileST ((peekTRef lRef .< nE) .&& select (peekTRef doneRef) (lit False) (lit True)) $ do
-      l <- readTRef lRef
-      -- Find smallest m >= l where |e[m]| <= eps * (|d[m]| + |d[m+1]|)
-      mRef <- newTRef l
-      mDoneRef <- newTRef (lit False)
-      whileST ((peekTRef mRef .< (nE - 1)) .&& select (peekTRef mDoneRef) (lit False) (lit True)) $ do
-        m <- readTRef mRef
-        em <- readMTab eMut (IxOrd m)
-        dm <- readMTab dMut (IxOrd m)
-        dm1 <- readMTab dMut (IxOrd (m + 1))
-        let thresh = epsE * (abs dm + abs dm1)
-            deflate = abs em .<= thresh
-        whenST deflate $ do
-          writeMTab eMut (IxOrd m) 0
-          writeTRef mDoneRef (lit True)
-        whenST (select deflate (lit False) (lit True)) $
-          writeTRef mRef (m + 1)
-      m <- readTRef mRef
-      whenST (m .== l) $
-        writeTRef lRef (l + 1)
-      whenST (m ./= l) $ do
-        it <- readTRef iterRef
-        whenST (it .>= maxIter) $
-          writeTRef doneRef (lit True)
-        whenST (it .< maxIter) $ do
-          writeTRef iterRef (it + 1)
-          dm1 <- readMTab dMut (IxOrd (m - 1))
-          dm <- readMTab dMut (IxOrd m)
-          em1 <- readMTab eMut (IxOrd (m - 1))
-          let delta = 0.5 * (dm1 - dm)
-              rShift = hypotE delta em1
-              denom = delta + select (delta .>= 0) rShift (negate rShift)
-              mu = select (denom .== 0) dm (dm - (em1 * em1) / denom)
-          dl <- readMTab dMut (IxOrd l)
-          el <- readMTab eMut (IxOrd l)
-          xRef <- newTRef (dl - mu)
-          zRef <- newTRef el
-          forRangeST l m $ \k -> do
-            x <- readTRef xRef
-            z <- readTRef zRef
-            let rG = hypotE x z
-                cG = select (z .== 0) 1 (select (rG .== 0) 1 (x / rG))
-                sG = select (z .== 0) 0 (select (rG .== 0) 0 (z / rG))
-            cGV <- letValST cG
-            sGV <- letValST sG
-            whenST (k .> l) $
-              writeMTab eMut (IxOrd (k - 1)) (select (z .== 0) x rG)
-            dk <- readMTab dMut (IxOrd k)
-            dk1 <- readMTab dMut (IxOrd (k + 1))
-            ek <- readMTab eMut (IxOrd k)
-            let newDk = cGV * cGV * dk + 2 * cGV * sGV * ek + sGV * sGV * dk1
-                newDk1 = sGV * sGV * dk - 2 * cGV * sGV * ek + cGV * cGV * dk1
-                newEk = cGV * sGV * (dk1 - dk) + (cGV * cGV - sGV * sGV) * ek
-            newEkV <- letValST newEk
-            writeMTab dMut (IxOrd k) newDk
-            writeMTab dMut (IxOrd (k + 1)) newDk1
-            writeMTab eMut (IxOrd k) newEkV
-            whenST ((k + 1) .< m) $ do
-              ek1 <- readMTab eMut (IxOrd (k + 1))
-              writeTRef xRef newEkV
-              writeTRef zRef (sGV * ek1)
-              writeMTab eMut (IxOrd (k + 1)) (cGV * ek1)
-            if needVecs
-              then
-                parForST_ @n $ \cIx -> do
-                  let c = ixOrd cIx
-                  aVal <- readMTab qhMut (matIx k c)
+  if needVecs
+    then do
+      -- Batched-Givens STEQR for eigenvectors:
+      -- Each QR sweep runs its deflation search and entire (m - l) bulge chase
+      -- inside leader-coalesceable serial blocks (ZERO grid syncs per Givens!),
+      -- storing (cVec[k], sVec[k]), then applies all (m - l) rotations to Q^H
+      -- in ONE fused coalesced parForST_ carrying the rotating row in a register.
+      cVec <- newMTab (forIx @n (\_ -> 0 :: Expr (RealPart a)))
+      sVec <- newMTab (forIx @n (\_ -> 0 :: Expr (RealPart a)))
+      mBox <- newMTab (forIx @IxUnit (\_ -> 0 :: Expr Int64))
+      whenST (nE .> 1) $ do
+        lRef <- newTRef (0 :: Expr Int64)
+        iterRef <- newTRef (0 :: Expr Int64)
+        doneRef <- newTRef (lit False)
+        whileST ((peekTRef lRef .< nE) .&& select (peekTRef doneRef) (lit False) (lit True)) $ do
+          l <- readTRef lRef
+          -- Coalesceable leader-only deflation scan (zero inner grid barriers)
+          whenST (lit True) $ do
+            mRef <- newTRef l
+            mDoneRef <- newTRef (lit False)
+            whileST ((peekTRef mRef .< (nE - 1)) .&& select (peekTRef mDoneRef) (lit False) (lit True)) $ do
+              mCur <- readTRef mRef
+              em <- readMTab eMut (IxOrd mCur)
+              dm <- readMTab dMut (IxOrd mCur)
+              dm1 <- readMTab dMut (IxOrd (mCur + 1))
+              let thresh = epsE * (abs dm + abs dm1)
+                  deflate = abs em .<= thresh
+              whenST deflate $ do
+                writeMTab eMut (IxOrd mCur) 0
+                writeTRef mDoneRef (lit True)
+              whenST (select deflate (lit False) (lit True)) $
+                writeTRef mRef (mCur + 1)
+            mFin <- readTRef mRef
+            writeMTab mBox IxUnit mFin
+          m <- readMTab mBox IxUnit
+          whenST (m .== l) $
+            writeTRef lRef (l + 1)
+          whenST (m ./= l) $ do
+            it <- readTRef iterRef
+            whenST (it .>= maxIter) $
+              writeTRef doneRef (lit True)
+            whenST (it .< maxIter) $ do
+              writeTRef iterRef (it + 1)
+              -- Coalesceable leader-only bulge chase recording (cVec, sVec)
+              whenST (m .> l) $ do
+                dm1 <- readMTab dMut (IxOrd (m - 1))
+                dm <- readMTab dMut (IxOrd m)
+                em1 <- readMTab eMut (IxOrd (m - 1))
+                let delta = 0.5 * (dm1 - dm)
+                    rShift = hypotE delta em1
+                    denom = delta + select (delta .>= 0) rShift (negate rShift)
+                    mu = select (denom .== 0) dm (dm - (em1 * em1) / denom)
+                dl <- readMTab dMut (IxOrd l)
+                el <- readMTab eMut (IxOrd l)
+                xRef <- newTRef (dl - mu)
+                zRef <- newTRef el
+                forRangeST l m $ \k -> do
+                  x <- readTRef xRef
+                  z <- readTRef zRef
+                  let rG = hypotE x z
+                      cG = select (z .== 0) 1 (select (rG .== 0) 1 (x / rG))
+                      sG = select (z .== 0) 0 (select (rG .== 0) 0 (z / rG))
+                  cGV <- letValST cG
+                  sGV <- letValST sG
+                  writeMTab cVec (IxOrd k) cGV
+                  writeMTab sVec (IxOrd k) sGV
+                  whenST (k .> l) $
+                    writeMTab eMut (IxOrd (k - 1)) (select (z .== 0) x rG)
+                  dk <- readMTab dMut (IxOrd k)
+                  dk1 <- readMTab dMut (IxOrd (k + 1))
+                  ek <- readMTab eMut (IxOrd k)
+                  let newDk = cGV * cGV * dk + 2 * cGV * sGV * ek + sGV * sGV * dk1
+                      newDk1 = sGV * sGV * dk - 2 * cGV * sGV * ek + cGV * cGV * dk1
+                      newEk = cGV * sGV * (dk1 - dk) + (cGV * cGV - sGV * sGV) * ek
+                  newEkV <- letValST newEk
+                  writeMTab dMut (IxOrd k) newDk
+                  writeMTab dMut (IxOrd (k + 1)) newDk1
+                  writeMTab eMut (IxOrd k) newEkV
+                  whenST ((k + 1) .< m) $ do
+                    ek1 <- readMTab eMut (IxOrd (k + 1))
+                    writeTRef xRef newEkV
+                    writeTRef zRef (sGV * ek1)
+                    writeMTab eMut (IxOrd (k + 1)) (cGV * ek1)
+              -- Single fused coalesced pass applying all (m - l) Givens rotations
+              parForST_ @n $ \cIx -> do
+                let c = ixOrd cIx
+                curRef <- newTRef (readMat2 qhMut l c)
+                forRangeST l m $ \k -> do
+                  cGV <- readMTab cVec (IxOrd k)
+                  sGV <- readMTab sVec (IxOrd k)
+                  aVal <- readTRef curRef
                   bVal <- readMTab qhMut (matIx (k + 1) c)
                   writeMat2 qhMut k c (scaleRealE cGV aVal + scaleRealE sGV bVal)
-                  writeMat2 qhMut (k + 1) c (scaleRealE cGV bVal - scaleRealE sGV aVal)
-              else pure ()
+                  writeTRef curRef (scaleRealE cGV bVal - scaleRealE sGV aVal)
+                finVal <- readTRef curRef
+                writeMat2 qhMut m c finVal
+    else
+      -- Eigenvalues-only STEQR: 100% collective-free so CUDA coalesces the entire
+      -- QR iteration onto thread 0 with zero grid barriers.
+      whenST (nE .> 1) $ do
+        lRef <- newTRef (0 :: Expr Int64)
+        iterRef <- newTRef (0 :: Expr Int64)
+        doneRef <- newTRef (lit False)
+        whileST ((peekTRef lRef .< nE) .&& select (peekTRef doneRef) (lit False) (lit True)) $ do
+          l <- readTRef lRef
+          mRef <- newTRef l
+          mDoneRef <- newTRef (lit False)
+          whileST ((peekTRef mRef .< (nE - 1)) .&& select (peekTRef mDoneRef) (lit False) (lit True)) $ do
+            m <- readTRef mRef
+            em <- readMTab eMut (IxOrd m)
+            dm <- readMTab dMut (IxOrd m)
+            dm1 <- readMTab dMut (IxOrd (m + 1))
+            let thresh = epsE * (abs dm + abs dm1)
+                deflate = abs em .<= thresh
+            whenST deflate $ do
+              writeMTab eMut (IxOrd m) 0
+              writeTRef mDoneRef (lit True)
+            whenST (select deflate (lit False) (lit True)) $
+              writeTRef mRef (m + 1)
+          m <- readTRef mRef
+          whenST (m .== l) $
+            writeTRef lRef (l + 1)
+          whenST (m ./= l) $ do
+            it <- readTRef iterRef
+            whenST (it .>= maxIter) $
+              writeTRef doneRef (lit True)
+            whenST (it .< maxIter) $ do
+              writeTRef iterRef (it + 1)
+              dm1 <- readMTab dMut (IxOrd (m - 1))
+              dm <- readMTab dMut (IxOrd m)
+              em1 <- readMTab eMut (IxOrd (m - 1))
+              let delta = 0.5 * (dm1 - dm)
+                  rShift = hypotE delta em1
+                  denom = delta + select (delta .>= 0) rShift (negate rShift)
+                  mu = select (denom .== 0) dm (dm - (em1 * em1) / denom)
+              dl <- readMTab dMut (IxOrd l)
+              el <- readMTab eMut (IxOrd l)
+              xRef <- newTRef (dl - mu)
+              zRef <- newTRef el
+              forRangeST l m $ \k -> do
+                x <- readTRef xRef
+                z <- readTRef zRef
+                let rG = hypotE x z
+                    cG = select (z .== 0) 1 (select (rG .== 0) 1 (x / rG))
+                    sG = select (z .== 0) 0 (select (rG .== 0) 0 (z / rG))
+                cGV <- letValST cG
+                sGV <- letValST sG
+                whenST (k .> l) $
+                  writeMTab eMut (IxOrd (k - 1)) (select (z .== 0) x rG)
+                dk <- readMTab dMut (IxOrd k)
+                dk1 <- readMTab dMut (IxOrd (k + 1))
+                ek <- readMTab eMut (IxOrd k)
+                let newDk = cGV * cGV * dk + 2 * cGV * sGV * ek + sGV * sGV * dk1
+                    newDk1 = sGV * sGV * dk - 2 * cGV * sGV * ek + cGV * cGV * dk1
+                    newEk = cGV * sGV * (dk1 - dk) + (cGV * cGV - sGV * sGV) * ek
+                newEkV <- letValST newEk
+                writeMTab dMut (IxOrd k) newDk
+                writeMTab dMut (IxOrd (k + 1)) newDk1
+                writeMTab eMut (IxOrd k) newEkV
+                whenST ((k + 1) .< m) $ do
+                  ek1 <- readMTab eMut (IxOrd (k + 1))
+                  writeTRef xRef newEkV
+                  writeTRef zRef (sGV * ek1)
+                  writeMTab eMut (IxOrd (k + 1)) (cGV * ek1)
 
 -- | Stage 4: Ascending selection sort of eigenvalues (permuting rows of @Q^H@
 -- in parallel) and conjugate-transpose @Q^H -> Q@ (parallel across rows).
@@ -1385,10 +1489,10 @@ eighBlockedST aTab
         tauMut <- newMTab (forIx @n (\_ -> 0 :: Expr a))
         vPanel <- newMTab (forIx @(IxProd n EighPanel) (\_ -> 0 :: Expr a))
         wPanel <- newMTab (forIx @(IxProd n EighPanel) (\_ -> 0 :: Expr a))
-        pVec <- newMTab (forIx @n (\_ -> 0 :: Expr a))
+        pCol <- newMTab (forIx @(IxProd n (IxFin 1)) (\_ -> 0 :: Expr a))
         qhMut <- newMTab (forIx @(IxProd n n) (\_ -> 0 :: Expr a))
         tMat <- newMTab (forIx @(IxProd EighPanel EighPanel) (\_ -> 0 :: Expr a))
-        tridiagBlockedST workMut dMut eMut tauMut vPanel wPanel pVec
+        tridiagBlockedST workMut dMut eMut tauMut vPanel wPanel pCol
         formQHBlockedST workMut tauMut qhMut vPanel wPanel tMat
         steqrBlockedST True dMut eMut qhMut
         sortAndFinishEighST True dMut qhMut workMut
@@ -1433,8 +1537,8 @@ eigvalshBlockedST aTab
         tauMut <- newMTab (forIx @n (\_ -> 0 :: Expr a))
         vPanel <- newMTab (forIx @(IxProd n EighPanel) (\_ -> 0 :: Expr a))
         wPanel <- newMTab (forIx @(IxProd n EighPanel) (\_ -> 0 :: Expr a))
-        pVec <- newMTab (forIx @n (\_ -> 0 :: Expr a))
-        tridiagBlockedST workMut dMut eMut tauMut vPanel wPanel pVec
+        pCol <- newMTab (forIx @(IxProd n (IxFin 1)) (\_ -> 0 :: Expr a))
+        tridiagBlockedST workMut dMut eMut tauMut vPanel wPanel pCol
         steqrBlockedST False dMut eMut workMut
         sortAndFinishEighST False dMut workMut workMut
         freezeMTab dMut

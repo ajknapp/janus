@@ -1507,7 +1507,7 @@ hoistExprInState dEnv outerIxVar outerElems initInvVars initInvLets rootExpr =
     evalMemo :: RawExpr a -> State HoistState (RawExpr a)
     evalMemo e0 = do
       st0 <- gets id
-      let (res, (st1, _)) = runState (go initInvVars initInvLets [] e0) (st0, Map.empty)
+      let (res, (st1, _)) = runState (go initBlockedIx initInvVars initInvLets [] e0) (st0, Map.empty)
       modify' (const st1)
       pure res
 
@@ -1582,12 +1582,12 @@ hoistExprInState dEnv outerIxVar outerElems initInvVars initInvLets rootExpr =
           EAnnotate _ _ x -> goTF x
           _ -> False
 
-    exprIsInvariant :: IS.IntSet -> RawExpr b -> Bool
-    exprIsInvariant invVars e0 = fst (runState (goInv IS.empty e0) Map.empty)
+    exprIsInvariant :: IS.IntSet -> IS.IntSet -> RawExpr b -> Bool
+    exprIsInvariant blockedIx invVars e0 = fst (runState (goInv IS.empty e0) Map.empty)
       where
         goIxInv :: IS.IntSet -> IxExpr k -> State (Map.Map (Digest, IS.IntSet) Bool) Bool
         goIxInv bound = \case
-          RIxVar v _ -> pure (v /= outerIxVar || IS.member v bound)
+          RIxVar v _ -> pure (not (IS.member v blockedIx) || IS.member v bound)
           RIxPair a b -> (&&) <$> goIxInv bound a <*> goIxInv bound b
           RIxFst p -> goIxInv bound p
           RIxSnd p -> goIxInv bound p
@@ -1748,33 +1748,35 @@ hoistExprInState dEnv outerIxVar outerElems initInvVars initInvLets rootExpr =
 
     goH ::
       IS.IntSet ->
+      IS.IntSet ->
       [(Int, HoistedLet)] ->
       [RawExpr Bool] ->
       HExprArgs ts ->
       State (HoistState, HoistMemoMap) (HExprArgs ts)
-    goH _ _ _ HANil = pure HANil
-    goH invVars invLets guards (HACons e rest) =
-      HACons <$> go invVars invLets guards e <*> goH invVars invLets guards rest
+    goH _ _ _ _ HANil = pure HANil
+    goH blockedIx invVars invLets guards (HACons e rest) =
+      HACons <$> go blockedIx invVars invLets guards e <*> goH blockedIx invVars invLets guards rest
 
     go ::
       forall b.
       (TensorScalar b) =>
       IS.IntSet ->
+      IS.IntSet ->
       [(Int, HoistedLet)] ->
       [RawExpr Bool] ->
       RawExpr b ->
       State (HoistState, HoistMemoMap) (RawExpr b)
-    go invVars invLets guards expr = do
+    go blockedIx invVars invLets guards expr = do
       let gDigs = map rawExprDigest guards
           mKey = (rawExprDigest expr, invVars, gDigs)
-      mMemo <- gets (\(_, mm) -> Map.lookup mKey mm)
+      mMemo <- gets (\(_, mm) -> if blockedIx == initBlockedIx then Map.lookup mKey mm else Nothing)
       case mMemo of
         Just (SomeRawExpr (cached :: RawExpr c))
           | Just Refl <- eqT @b @c -> pure cached
         _ -> do
           res <- case expr of
             EReduce _ mon rSh rv body
-              | sixEvalSize dEnv rSh >= 16 && exprIsInvariant invVars expr -> do
+              | sixEvalSize dEnv rSh >= 16 && exprIsInvariant blockedIx invVars expr -> do
                   let effGuards = if exprIsTrapFree body then [] else guards
                       effGDigs = map rawExprDigest effGuards
                       usedVars = freeScalarVarsExpr body <> foldMap freeScalarVarsExpr effGuards
@@ -1791,45 +1793,170 @@ hoistExprInState dEnv outerIxVar outerElems initInvVars initInvLets rootExpr =
                           let hr = HoistedReduce vid mon rSh rv body preLets effGuards
                           modify' (\((nxt, rs, d), mm) -> ((nxt - 1, hr : rs, Map.insert (rDig, effGDigs) vid d), mm))
                           pure (mkScalarVar vid "hoisted_red")
-            EUnOp _ op x -> mkUnOp op <$> go invVars invLets guards x
-            EBinOp _ op x y -> mkBinOp op <$> go invVars invLets guards x <*> go invVars invLets guards y
-            ECmp _ op x y -> mkCmp op <$> go invVars invLets guards x <*> go invVars invLets guards y
+              | otherwise -> do
+                  -- Recurse into EReduce body to hoist inner reductions invariant
+                  -- w.r.t. BOTH outerIxVar and rv all the way out, AND hoist any
+                  -- rv-invariant reductions (e.g. logSumExpIx inside sumIx!) into
+                  -- local ELet bindings right outside this EReduce!
+                  body1 <- go (IS.insert rv blockedIx) invVars invLets guards body
+                  let rSz = sixEvalSize dEnv rSh
+                  if rSz >= 2 && exprHasReduceMin dEnv 16 body1
+                    then do
+                      let (locReds, body2) = hoistExprInvariantReduces dEnv rv rSz body1
+                      if null locReds
+                        then pure (mkReduce mon rSh rv body1)
+                        else do
+                          let baseVid = 1 + max rv (maxVarInExprCore body2)
+                              vidPairs = zip [vid | HoistedReduce vid _ _ _ _ _ _ <- locReds] [baseVid ..]
+                              vidMap = IM.fromList vidPairs
+                              bodyRenamed = renameScalarVarsExpr vidMap body2
+                              wrapLocalRed (HoistedReduce oldV rMon locSh locV locB locPre locGs) inner =
+                                let newV = IM.findWithDefault oldV oldV vidMap
+                                    locB' = renameScalarVarsExpr vidMap locB
+                                    redE = mkReduce rMon locSh locV locB'
+                                    guardedE =
+                                      foldr
+                                        (\g acc -> mkIf (renameScalarVarsExpr vidMap g) acc (mkReduceZero rMon))
+                                        redE
+                                        locGs
+                                    withPre =
+                                      foldr
+                                        (\(HoistedLet lv lr) acc -> mkLet lv (renameScalarVarsExpr vidMap lr) acc)
+                                        guardedE
+                                        locPre
+                                 in mkLet newV withPre inner
+                          pure (foldr wrapLocalRed (mkReduce mon rSh rv bodyRenamed) locReds)
+                    else pure (mkReduce mon rSh rv body1)
+            EUnOp _ op x -> mkUnOp op <$> go blockedIx invVars invLets guards x
+            EBinOp _ op x y -> mkBinOp op <$> go blockedIx invVars invLets guards x <*> go blockedIx invVars invLets guards y
+            ECmp _ op x y -> mkCmp op <$> go blockedIx invVars invLets guards x <*> go blockedIx invVars invLets guards y
             ESelect _ c t f ->
               mkSelect
-                <$> go invVars invLets guards c
-                <*> go invVars invLets guards t
-                <*> go invVars invLets guards f
+                <$> go blockedIx invVars invLets guards c
+                <*> go blockedIx invVars invLets guards t
+                <*> go blockedIx invVars invLets guards f
             EIf _ c t f -> do
-              c' <- go invVars invLets guards c
+              c' <- go blockedIx invVars invLets guards c
               if isDomainPartitionCond c'
-                then mkIf c' <$> go invVars invLets guards t <*> go invVars invLets guards f
+                then mkIf c' <$> go blockedIx invVars invLets guards t <*> go blockedIx invVars invLets guards f
                 else
-                  if exprIsInvariant invVars c'
+                  if exprIsInvariant blockedIx invVars c'
                     then
                       mkIf c'
-                        <$> go invVars invLets (c' : guards) t
-                        <*> go invVars invLets (mkUnOp UNot c' : guards) f
+                        <$> go blockedIx invVars invLets (c' : guards) t
+                        <*> go blockedIx invVars invLets (mkUnOp UNot c' : guards) f
                     else pure (mkIf c' t f)
             ELet _ vid rhs body -> do
-              rhs' <- go invVars invLets guards rhs
-              if exprIsInvariant invVars rhs'
+              rhs' <- go blockedIx invVars invLets guards rhs
+              if exprIsInvariant blockedIx invVars rhs'
                 then do
                   let invVars' = IS.insert vid invVars
                       invLets' = (vid, HoistedLet vid rhs') : filter ((/= vid) . fst) invLets
-                  mkLet vid rhs' <$> go invVars' invLets' guards body
+                  mkLet vid rhs' <$> go blockedIx invVars' invLets' guards body
                 else do
                   let invVars' = IS.delete vid invVars
                       invLets' = filter ((/= vid) . fst) invLets
-                  mkLet vid rhs' <$> go invVars' invLets' guards body
-            ECast _ x -> mkCast <$> go invVars invLets guards x
-            ERealPart _ x -> mkRealPart <$> go invVars invLets guards x
-            EImagPart _ x -> mkImagPart <$> go invVars invLets guards x
-            EMkComplex _ r i -> mkMkComplex <$> go invVars invLets guards r <*> go invVars invLets guards i
-            EScalarPrim _ sp args -> mkScalarPrim sp <$> goH invVars invLets guards args
-            EAnnotate _ attrs x -> mkAnnotateExpr attrs <$> go invVars invLets guards x
+                  mkLet vid rhs' <$> go blockedIx invVars' invLets' guards body
+            ECast _ x -> mkCast <$> go blockedIx invVars invLets guards x
+            ERealPart _ x -> mkRealPart <$> go blockedIx invVars invLets guards x
+            EImagPart _ x -> mkImagPart <$> go blockedIx invVars invLets guards x
+            EMkComplex _ r i -> mkMkComplex <$> go blockedIx invVars invLets guards r <*> go blockedIx invVars invLets guards i
+            EScalarPrim _ sp args -> mkScalarPrim sp <$> goH blockedIx invVars invLets guards args
+            EAnnotate _ attrs x -> mkAnnotateExpr attrs <$> go blockedIx invVars invLets guards x
             _ -> pure expr
-          modify' (\(hs, mm) -> (hs, Map.insert mKey (SomeRawExpr res) mm))
+          when (blockedIx == initBlockedIx) $
+            modify' (\(hs, mm) -> (hs, Map.insert mKey (SomeRawExpr res) mm))
           pure res
+    initBlockedIx = if outerIxVar >= 0 then IS.singleton outerIxVar else IS.empty
+    mkReduceZero :: forall c. (TensorScalar c) => MonoidSpec c -> RawExpr c
+    mkReduceZero = msEmpty
+    maxVarInExprCore :: forall c. RawExpr c -> Int
+    maxVarInExprCore = goM
+      where
+        goMIx :: IxExpr k -> Int
+        goMIx = \case
+          RIxVar v _ -> v
+          RIxPair a b -> max (goMIx a) (goMIx b)
+          RIxFst p -> goMIx p
+          RIxSnd p -> goMIx p
+          RIxInL _ a -> goMIx a
+          RIxInR _ b -> goMIx b
+          RIxTag _ a -> goMIx a
+          RIxUntag a -> goMIx a
+          RIxApplyIso _ a -> goMIx a
+          RIxApplyPrism _ a -> goMIx a
+          RIxFromOrd _ e -> goM e
+          RIxConst {} -> 0
+        goMH :: HExprArgs ts -> Int
+        goMH HANil = 0
+        goMH (HACons e r) = max (goM e) (goMH r)
+        goM :: forall d. RawExpr d -> Int
+        goM = \case
+          EScalarVar _ v _ -> max 0 v
+          EOrd _ ix -> goMIx ix
+          EUnOp _ _ x -> goM x
+          EBinOp _ _ x y -> max (goM x) (goM y)
+          ECmp _ _ x y -> max (goM x) (goM y)
+          ESelect _ c t f -> max (goM c) (max (goM t) (goM f))
+          EIf _ c t f -> max (goM c) (max (goM t) (goM f))
+          ELet _ v r b -> max v (max (goM r) (goM b))
+          ECast _ x -> goM x
+          ERealPart _ x -> goM x
+          EImagPart _ x -> goM x
+          EMkComplex _ r i -> max (goM r) (goM i)
+          EIndex _ _ ix -> goMIx ix
+          EReduce _ _ _ v b -> max v (goM b)
+          EScalarPrim _ _ args -> goMH args
+          EAnnotate _ _ x -> goM x
+          EGuardedAffine _ _ ix dv b -> max dv (max (goMIx ix) (goM b))
+          _ -> 0
+    renameScalarVarsExpr :: forall c. IM.IntMap Int -> RawExpr c -> RawExpr c
+    renameScalarVarsExpr mp
+      | IM.null mp = id
+      | otherwise = goR
+      where
+        goRIx :: IxExpr k -> IxExpr k
+        goRIx = \case
+          RIxPair a b -> RIxPair (goRIx a) (goRIx b)
+          RIxFst p -> RIxFst (goRIx p)
+          RIxSnd p -> RIxSnd (goRIx p)
+          RIxInL s a -> RIxInL s (goRIx a)
+          RIxInR s b -> RIxInR s (goRIx b)
+          RIxTag p a -> RIxTag p (goRIx a)
+          RIxUntag a -> RIxUntag (goRIx a)
+          RIxApplyIso iso a -> RIxApplyIso iso (goRIx a)
+          RIxApplyPrism pr a -> RIxApplyPrism pr (goRIx a)
+          RIxFromOrd s e -> RIxFromOrd s (goR e)
+          other -> other
+        goRH :: HExprArgs ts -> HExprArgs ts
+        goRH HANil = HANil
+        goRH (HACons e r) = HACons (goR e) (goRH r)
+        goR :: forall d. RawExpr d -> RawExpr d
+        goR = \case
+          e@(EScalarVar _ v nm) ->
+            case IM.lookup v mp of
+              Just v' -> mkScalarVar v' nm
+              Nothing -> e
+          EOrd _ ix -> mkOrd (goRIx ix)
+          EUnOp _ op x -> mkUnOp op (goR x)
+          EBinOp _ op x y -> mkBinOp op (goR x) (goR y)
+          ECmp _ op x y -> mkCmp op (goR x) (goR y)
+          ESelect _ c t f -> mkSelect (goR c) (goR t) (goR f)
+          EIf _ c t f -> mkIf (goR c) (goR t) (goR f)
+          ELet _ v r b ->
+            if IM.member v mp
+              then mkLet v (goR r) b
+              else mkLet v (goR r) (goR b)
+          ECast _ x -> mkCast (goR x)
+          ERealPart _ x -> mkRealPart (goR x)
+          EImagPart _ x -> mkImagPart (goR x)
+          EMkComplex _ r i -> mkMkComplex (goR r) (goR i)
+          EIndex _ n ix -> mkIndex n (goRIx ix)
+          EReduce _ m s rv b -> mkReduce m s rv (goR b)
+          EScalarPrim _ sp args -> mkScalarPrim sp (goRH args)
+          EAnnotate _ attrs x -> mkAnnotateExpr attrs (goR x)
+          EGuardedAffine _ aff ix dv b -> mkGuardedAffine aff (goRIx ix) dv (goR b)
+          other -> other
 
 -- | Hoist loop-invariant 'EReduce' subexpressions (size >= 16) out of an
 -- expression with alpha-canonicalized CSE, invariant 'ELet' tracking,

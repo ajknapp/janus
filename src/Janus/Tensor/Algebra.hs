@@ -80,6 +80,8 @@ module Janus.Tensor.Algebra
     LogSR,
     TropicalMaxSR,
     TropicalMinSR,
+    MaxMinSR,
+    MinMaxSR,
     BooleanSR,
 
     -- * Embedded Numerically Stable Helpers
@@ -98,15 +100,17 @@ import Data.Complex (Complex (..))
 import Data.Functor.Identity (Identity (..))
 import Data.Int (Int32, Int64)
 import qualified Data.Kind as K
+import Data.Maybe (fromMaybe)
 import Data.Monoid (Product (..), Sum (..))
 import Data.Proxy (Proxy (..))
 import qualified Data.Text as Text
 import qualified Data.Text.Encoding as Text
-import Data.Typeable (Typeable)
+import Data.Type.Equality ((:~:) (..))
+import Data.Typeable (Typeable, eqT)
 import Data.Word (Word32, Word64)
 import Foreign.Ptr (Ptr)
 import Foreign.Storable (Storable)
-import GHC.Generics (C1, D1, Generic (..), K1 (..), Meta (..), S1, (:*:) (..))
+import GHC.Generics (C1, D1, Generic (..), K1 (..), M1 (..), Meta (..), S1, (:*:) (..))
 import GHC.TypeLits (KnownSymbol, symbolVal)
 import GHC.TypeNats (Nat)
 import Janus.Backend.C.CUDA.Atomic
@@ -196,6 +200,25 @@ class (Typeable a, Storable a, JanusCTyped a, Eq a) => TensorScalar a where
   scalarOneE :: (ExpJanus e, ExpPair e) => Proxy a -> e a
   scalarConjE :: (ExpJanus e) => Proxy a -> e a -> e a
   scalarConjE _ = id
+
+  -- | Whether reverse-mode AD can accumulate additive cotangents for @a@
+  -- (floating-point scalars, complex scalars, 'SIMDPair's, and 'CStruct's
+  -- containing differentiable fields).
+  scalarIsDiff :: Proxy a -> Bool
+  scalarIsDiff _ = False
+
+  -- | Field-wise additive cotangent merge for reverse-mode AD.
+  scalarCotAddE :: (ExpJanus e, ExpPair e) => Proxy a -> e a -> e a -> e a
+  scalarCotAddE _ _ _ = scalarZeroE (Proxy @a)
+
+  -- | Construct a cotangent of type @a@ (typically a 'CStruct') with a single
+  -- named field populated and all other fields zeroed.
+  scalarInjectFieldE :: (ExpJanus e, ExpPair e, TensorScalar b) => Proxy a -> String -> e b -> e a
+  scalarInjectFieldE _ _ _ = scalarZeroE (Proxy @a)
+
+  -- | Project a named field out of a cotangent of type @a@ (typically a 'CStruct').
+  scalarProjectFieldE :: (ExpJanus e, ExpPair e, TensorScalar b) => Proxy a -> String -> e a -> e b
+  scalarProjectFieldE _ _ _ = scalarZeroE Proxy
 
   -- | Identity bound for 'MaxT' (@-Infinity@ for floats, 'minBound' for bounded integrals).
   scalarMinIdentity :: Proxy a -> Maybe a
@@ -314,6 +337,8 @@ instance TensorScalar Float where
   scalarName _ = "f32"
   scalarZeroE _ = 0
   scalarOneE _ = 1
+  scalarIsDiff _ = True
+  scalarCotAddE _ = (+)
   scalarMinIdentity _ = Just (negate (1 / 0))
   scalarMaxIdentity _ = Just (1 / 0)
   scalarDefaultAtomic combine p v = genericAtomicCAS32Update combine p v
@@ -322,6 +347,8 @@ instance TensorScalar Double where
   scalarName _ = "f64"
   scalarZeroE _ = 0
   scalarOneE _ = 1
+  scalarIsDiff _ = True
+  scalarCotAddE _ = (+)
   scalarMinIdentity _ = Just (negate (1 / 0))
   scalarMaxIdentity _ = Just (1 / 0)
   scalarDefaultAtomic combine p v = genericAtomicCAS64Update combine p v
@@ -373,6 +400,8 @@ instance TensorScalar (Complex Float) where
   scalarZeroE _ = 0
   scalarOneE _ = 1
   scalarConjE _ = conjE
+  scalarIsDiff _ = True
+  scalarCotAddE _ = (+)
   scalarDefaultAtomic combine p v = genericAtomicCAS64Update combine p v
 
 instance TensorScalar (Complex Double) where
@@ -380,6 +409,8 @@ instance TensorScalar (Complex Double) where
   scalarZeroE _ = 0
   scalarOneE _ = 1
   scalarConjE _ = conjE
+  scalarIsDiff _ = True
+  scalarCotAddE _ = (+)
   scalarDefaultAtomic combine p v = do
     cur <- peek p
     poke p (combine cur v)
@@ -404,6 +435,16 @@ instance (TensorScalar a, TensorScalar b) => TensorScalar (SIMDPair a b) where
           withJanusType @b @e $
             mkPair (scalarOneE (Proxy @a)) (scalarOneE (Proxy @b))
   scalarConjE _ = id
+  scalarIsDiff _ = scalarIsDiff (Proxy @a) || scalarIsDiff (Proxy @b)
+  scalarCotAddE _ = go
+    where
+      go :: forall e. (ExpJanus e, ExpPair e) => e (SIMDPair a b) -> e (SIMDPair a b) -> e (SIMDPair a b)
+      go p1 p2 =
+        withJanusType @a @e $
+          withJanusType @b @e $
+            mkPair
+              (scalarCotAddE (Proxy @a) (fstPair p1) (fstPair p2))
+              (scalarCotAddE (Proxy @b) (sndPair p1) (sndPair p2))
   scalarDefaultAtomic combine p v = do
     cur <- peek p
     poke p (combine cur v)
@@ -411,6 +452,7 @@ instance (TensorScalar a, TensorScalar b) => TensorScalar (SIMDPair a b) where
 -- | Generic 'TensorScalar' witness over a 'JanusStruct' @Rep (s Identity)@.
 class (GJanusStructBuild repId) => GStructTensorScalar (repId :: K.Type -> K.Type) where
   gStructScalarFields :: Proxy repId -> String -> [Text.Text]
+  gStructIsDiff :: Proxy repId -> Bool
   gStructScalarZeroFields ::
     (ExpJanus e, ExpPair e) =>
     Proxy repId ->
@@ -423,41 +465,125 @@ class (GJanusStructBuild repId) => GStructTensorScalar (repId :: K.Type -> K.Typ
     String ->
     HStructFields e rest ->
     HStructFields e (GStructPackTypes repId rest)
+  gStructAddFields ::
+    (JanusStruct s, TensorScalar (CStruct s), ExpJanus e, ExpPair e) =>
+    Proxy repId ->
+    e (CStruct s) ->
+    e (CStruct s) ->
+    (s Identity -> repId ()) ->
+    String ->
+    HStructFields e rest ->
+    HStructFields e (GStructPackTypes repId rest)
+  gStructInjectField ::
+    (ExpJanus e, ExpPair e, TensorScalar b) =>
+    Proxy repId ->
+    String ->
+    String ->
+    e b ->
+    HStructFields e rest ->
+    HStructFields e (GStructPackTypes repId rest)
+  gStructProjectField ::
+    (JanusStruct s, TensorScalar (CStruct s), ExpJanus e, ExpPair e, TensorScalar b) =>
+    Proxy repId ->
+    e (CStruct s) ->
+    (s Identity -> repId ()) ->
+    String ->
+    String ->
+    Maybe (e b)
 
 instance (GStructTensorScalar fId) => GStructTensorScalar (D1 c fId) where
   gStructScalarFields _ = gStructScalarFields (Proxy @fId)
+  gStructIsDiff _ = gStructIsDiff (Proxy @fId)
   gStructScalarZeroFields _ = gStructScalarZeroFields (Proxy @fId)
   gStructScalarOneFields _ = gStructScalarOneFields (Proxy @fId)
+  gStructAddFields _ s1 s2 get = gStructAddFields (Proxy @fId) s1 s2 (unM1 . get)
+  gStructInjectField _ = gStructInjectField (Proxy @fId)
+  gStructProjectField _ sv get = gStructProjectField (Proxy @fId) sv (unM1 . get)
 
 instance (GStructTensorScalar fId) => GStructTensorScalar (C1 c fId) where
   gStructScalarFields _ = gStructScalarFields (Proxy @fId)
+  gStructIsDiff _ = gStructIsDiff (Proxy @fId)
   gStructScalarZeroFields _ = gStructScalarZeroFields (Proxy @fId)
   gStructScalarOneFields _ = gStructScalarOneFields (Proxy @fId)
+  gStructAddFields _ s1 s2 get = gStructAddFields (Proxy @fId) s1 s2 (unM1 . get)
+  gStructInjectField _ = gStructInjectField (Proxy @fId)
+  gStructProjectField _ sv get = gStructProjectField (Proxy @fId) sv (unM1 . get)
 
 instance
   (KnownSymbol name, GStructTensorScalar fId) =>
   GStructTensorScalar (S1 ('MetaSel ('Just name) u s l) fId)
   where
   gStructScalarFields _ _ = gStructScalarFields (Proxy @fId) (symbolVal (Proxy @name))
+  gStructIsDiff _ = gStructIsDiff (Proxy @fId)
   gStructScalarZeroFields _ _ = gStructScalarZeroFields (Proxy @fId) (symbolVal (Proxy @name))
   gStructScalarOneFields _ _ = gStructScalarOneFields (Proxy @fId) (symbolVal (Proxy @name))
+  gStructAddFields _ s1 s2 get _ = gStructAddFields (Proxy @fId) s1 s2 (unM1 . get) (symbolVal (Proxy @name))
+  gStructInjectField _ _ = gStructInjectField (Proxy @fId) (symbolVal (Proxy @name))
+  gStructProjectField _ sv get _ = gStructProjectField (Proxy @fId) sv (unM1 . get) (symbolVal (Proxy @name))
 
 instance (GStructTensorScalar fId, GStructTensorScalar gId) => GStructTensorScalar (fId :*: gId) where
   gStructScalarFields _ nm = gStructScalarFields (Proxy @fId) nm <> gStructScalarFields (Proxy @gId) nm
+  gStructIsDiff _ = gStructIsDiff (Proxy @fId) || gStructIsDiff (Proxy @gId)
   gStructScalarZeroFields _ nm rest =
     gStructScalarZeroFields (Proxy @fId) nm (gStructScalarZeroFields (Proxy @gId) nm rest)
   gStructScalarOneFields _ nm rest =
     gStructScalarOneFields (Proxy @fId) nm (gStructScalarOneFields (Proxy @gId) nm rest)
+  gStructAddFields _ s1 s2 get nm rest =
+    gStructAddFields (Proxy @fId) s1 s2 ((\(x :*: _) -> x) . get) nm
+      (gStructAddFields (Proxy @gId) s1 s2 ((\(_ :*: y) -> y) . get) nm rest)
+  gStructInjectField _ nm target val rest =
+    gStructInjectField (Proxy @fId) nm target val
+      (gStructInjectField (Proxy @gId) nm target val rest)
+  gStructProjectField _ sv get nm target =
+    case gStructProjectField (Proxy @fId) sv ((\(x :*: _) -> x) . get) nm target of
+      Just x -> Just x
+      Nothing -> gStructProjectField (Proxy @gId) sv ((\(_ :*: y) -> y) . get) nm target
 
 instance (TensorScalar a) => GStructTensorScalar (K1 i (Identity a)) where
   gStructScalarFields _ fname = [Text.pack fname <> ":" <> scalarName (Proxy @a)]
+  gStructIsDiff _ = scalarIsDiff (Proxy @a)
   gStructScalarZeroFields _ fname rest = HSFCons fname (scalarZeroE (Proxy @a)) rest
   gStructScalarOneFields _ fname rest = HSFCons fname (scalarOneE (Proxy @a)) rest
+  gStructAddFields _ (s1 :: e (CStruct s)) s2 get fname rest =
+    let getter = runIdentity . unK1 . get
+        v1 = withJanusType @(CStruct s) @e (withJanusType @a @e (structFieldVal s1 getter fname))
+        v2 = withJanusType @(CStruct s) @e (withJanusType @a @e (structFieldVal s2 getter fname))
+     in HSFCons fname (scalarCotAddE (Proxy @a) v1 v2) rest
+  gStructInjectField _ fname target (val :: e b) rest =
+    case (fname == target, eqT @a @b) of
+      (True, Just Refl) -> HSFCons fname val rest
+      _ -> HSFCons fname (scalarZeroE (Proxy @a)) rest
+  gStructProjectField _ (sv :: e (CStruct s)) get fname target = goP
+    where
+      goP :: forall b. (TensorScalar b) => Maybe (e b)
+      goP =
+        case (fname == target, eqT @a @b) of
+          (True, Just Refl) ->
+            Just (withJanusType @(CStruct s) @e (withJanusType @a @e (structFieldVal sv (runIdentity . unK1 . get) fname)))
+          _ -> Nothing
 
 instance (TensorScalar (CStruct sub)) => GStructTensorScalar (K1 i (sub Identity)) where
   gStructScalarFields _ fname = [Text.pack fname <> ":" <> scalarName (Proxy @(CStruct sub))]
+  gStructIsDiff _ = scalarIsDiff (Proxy @(CStruct sub))
   gStructScalarZeroFields _ fname rest = HSFCons fname (scalarZeroE (Proxy @(CStruct sub))) rest
   gStructScalarOneFields _ fname rest = HSFCons fname (scalarOneE (Proxy @(CStruct sub))) rest
+  gStructAddFields _ (s1 :: e (CStruct s)) s2 get fname rest =
+    let getter = CStruct . unK1 . get
+        v1 = withJanusType @(CStruct s) @e (withJanusType @(CStruct sub) @e (structFieldVal s1 getter fname))
+        v2 = withJanusType @(CStruct s) @e (withJanusType @(CStruct sub) @e (structFieldVal s2 getter fname))
+     in HSFCons fname (scalarCotAddE (Proxy @(CStruct sub)) v1 v2) rest
+  gStructInjectField _ fname target (val :: e b) rest =
+    case (fname == target, eqT @(CStruct sub) @b) of
+      (True, Just Refl) -> HSFCons fname val rest
+      _ -> HSFCons fname (scalarZeroE (Proxy @(CStruct sub))) rest
+  gStructProjectField _ (sv :: e (CStruct s)) get fname target = goP
+    where
+      goP :: forall b. (TensorScalar b) => Maybe (e b)
+      goP =
+        case (fname == target, eqT @(CStruct sub) @b) of
+          (True, Just Refl) ->
+            Just (withJanusType @(CStruct s) @e (withJanusType @(CStruct sub) @e (structFieldVal sv (CStruct . unK1 . get) fname)))
+          _ -> Nothing
 
 -- | Any higher-kinded 'JanusStruct' record whose fields are 'TensorScalar's is
 -- automatically a first-class 'TensorScalar' (@CStruct s@), enabling fused
@@ -490,6 +616,27 @@ instance
               build fs = to (fst (gBuildStructId @(Rep (s Identity)) @'[] fs))
            in mkStructVal build fields
   scalarConjE _ = id
+  scalarIsDiff _ = gStructIsDiff (Proxy @(Rep (s Identity)))
+  scalarCotAddE _ = go
+    where
+      go :: forall e. (ExpJanus e, ExpPair e) => e (CStruct s) -> e (CStruct s) -> e (CStruct s)
+      go s1 s2 =
+        withJanusType @(CStruct s) @e $
+          let fields = gStructAddFields (Proxy @(Rep (s Identity))) s1 s2 from "" HSFNil
+              build :: HStructFields Identity (GStructPackTypes (Rep (s Identity)) '[]) -> s Identity
+              build fs = to (fst (gBuildStructId @(Rep (s Identity)) @'[] fs))
+           in mkStructVal build fields
+  scalarInjectFieldE _ targetName = go
+    where
+      go :: forall e b. (ExpJanus e, ExpPair e, TensorScalar b) => e b -> e (CStruct s)
+      go val =
+        withJanusType @(CStruct s) @e $
+          let fields = gStructInjectField (Proxy @(Rep (s Identity))) "" targetName val HSFNil
+              build :: HStructFields Identity (GStructPackTypes (Rep (s Identity)) '[]) -> s Identity
+              build fs = to (fst (gBuildStructId @(Rep (s Identity)) @'[] fs))
+           in mkStructVal build fields
+  scalarProjectFieldE _ targetName sv =
+    fromMaybe (scalarZeroE Proxy) (gStructProjectField (Proxy @(Rep (s Identity))) sv from "" targetName)
   scalarDefaultAtomic combine p v = do
     cur <- peek p
     poke p (combine cur v)
@@ -684,6 +831,8 @@ data StandardSR
 data LogSR
 data TropicalMaxSR
 data TropicalMinSR
+data MaxMinSR
+data MinMaxSR
 data BooleanSR
 
 maxE ::
@@ -806,6 +955,36 @@ instance TensorSemiring TropicalMinSR Double where
   semiringAdd _ = minE
   semiringMul _ = (+)
 
+-- MaxMinSR (max, min) — widest-path / max-capacity network flow!
+instance TensorSemiring MaxMinSR Float where
+  semiringTag _ _ = "MaxMinSR:f32"
+  semiringZero _ _ = negate (1 / 0)
+  semiringOne _ _ = 1 / 0
+  semiringAdd _ = maxE
+  semiringMul _ = minE
+
+instance TensorSemiring MaxMinSR Double where
+  semiringTag _ _ = "MaxMinSR:f64"
+  semiringZero _ _ = negate (1 / 0)
+  semiringOne _ _ = 1 / 0
+  semiringAdd _ = maxE
+  semiringMul _ = minE
+
+-- MinMaxSR (min, max) — bottleneck / minimax paths!
+instance TensorSemiring MinMaxSR Float where
+  semiringTag _ _ = "MinMaxSR:f32"
+  semiringZero _ _ = 1 / 0
+  semiringOne _ _ = negate (1 / 0)
+  semiringAdd _ = minE
+  semiringMul _ = maxE
+
+instance TensorSemiring MinMaxSR Double where
+  semiringTag _ _ = "MinMaxSR:f64"
+  semiringZero _ _ = 1 / 0
+  semiringOne _ _ = negate (1 / 0)
+  semiringAdd _ = minE
+  semiringMul _ = maxE
+
 -- BooleanSR (||, &&) — support & reachability masks!
 instance TensorSemiring BooleanSR Bool where
   semiringTag _ _ = "BooleanSR:bool"
@@ -843,3 +1022,13 @@ instance (TensorSemiring TropicalMinSR a, ExpSIMDArith e v a, Fractional (e a)) 
   vSrZero _ _ _ = vsplat (1 / 0)
   vSrAdd _ = vmin
   vSrMul _ = vadd
+
+instance (TensorSemiring MaxMinSR a, ExpSIMDArith e v a, Fractional (e a)) => ExpSemiringSIMD MaxMinSR e v a where
+  vSrZero _ _ _ = vsplat (negate (1 / 0))
+  vSrAdd _ = vmax
+  vSrMul _ = vmin
+
+instance (TensorSemiring MinMaxSR a, ExpSIMDArith e v a, Fractional (e a)) => ExpSemiringSIMD MinMaxSR e v a where
+  vSrZero _ _ _ = vsplat (1 / 0)
+  vSrAdd _ = vmin
+  vSrMul _ = vmax

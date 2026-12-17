@@ -207,7 +207,10 @@ instance (MonadTargetFeatures m) => MonadTargetFeatures (ReaderT r m) where
   askTargetFeature = lift . askTargetFeature
 
 jcTypeQuals :: JCFuncInfo -> [TypeQual]
-jcTypeQuals JCFuncInfo {_jcfiBackend = JC} = []
+jcTypeQuals JCFuncInfo {_jcfiBackend = JC, _jcfiIsLocal = isLocal} =
+  if isLocal
+    then [EscTypeQual "__attribute__((noinline))" noLoc]
+    else []
 jcTypeQuals JCFuncInfo {_jcfiBackend = JCUDA, _jcfiIsLocal = isLocal, _jcfiLaunchBounds = mLb} =
   if isLocal
     then [TCUDAdevice noLoc, EscTypeQual "__noinline__" noLoc]
@@ -1530,7 +1533,11 @@ instance JanusLitC CBool where
   jabsC _ = pure
 
 instance JanusLitC Float where
-  jlitc a = pure $ C.Const (FloatConst (show a) a noLoc) noLoc
+  jlitc a
+    | isNaN a = pure $ C.Const (FloatConst "(0.0f / 0.0f)" a noLoc) noLoc
+    | isInfinite a =
+        pure $ C.Const (FloatConst (if a > 0 then "(1.0f / 0.0f)" else "(-1.0f / 0.0f)") a noLoc) noLoc
+    | otherwise = pure $ C.Const (FloatConst (show a <> "f") a noLoc) noLoc
   jabsC _ = cFabsExp "fabsf"
 
 instance JanusLitC CFloat where

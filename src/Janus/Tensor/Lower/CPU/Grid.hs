@@ -72,6 +72,7 @@ where
 
 import Control.Monad (foldM, forM, forM_, unless, when)
 import Control.Monad.Reader (MonadReader, ask)
+import qualified Crypto.Hash.SHA256 as SHA256
 import qualified Data.ByteString.Base16 as B16
 import qualified Data.ByteString.Char8 as BS8
 import Data.Complex (Complex)
@@ -119,6 +120,8 @@ import Janus.Backend.C.Hardware
     CacheLevel (..),
     HardwareProfile (..),
     MathPrecisionPolicy (..),
+    defaultCPUProfile,
+    observeDefaultCPUProfile,
   )
 import Janus.Backend.C.LinuxX86_64 (LinuxX86_64)
 import Janus.Backend.C.Raw (JanusCMT, JanusCT, PortableC)
@@ -2403,46 +2406,139 @@ lowerContractTreeGridCPU simdDict gctx cfg mClSched pSR hg spec rootTree extraBu
               stepSched = lookupStepCPUSchedule stId mClSched
               usePar = isParMode && cgcMaxThreads gctx > 1
               nCores = if usePar then cpuNumCores (ccHardwareProfile cfg) else 1
+              blisKey :: Bool -> String
+              blisKey isSimd =
+                let payload =
+                      unwords
+                        [ show isSimd,
+                          show (typeRep pSR),
+                          show (typeRep (Proxy @a)),
+                          show (usePar, isParMode, nCores),
+                          show (cpuSimdBytes (ccHardwareProfile cfg), clSizeBytes (cpuL2 (ccHardwareProfile cfg)), clSizeBytes (cpuL3 (ccHardwareProfile cfg))),
+                          show (ccParallelThreshold cfg, cgcMaxThreads gctx, cgcBlockDim gctx, cgcCoopSlotStride gctx, cgcBLISSlotBytes gctx),
+                          show (IM.toAscList verts),
+                          show meta,
+                          show stepSched,
+                          show (lhsLay, rhsLay, dstLay)
+                        ]
+                 in take 16 (BS8.unpack (B16.encode (SHA256.hash (BS8.pack payload))))
           if useBlis
             then case (ccEnableSIMD cfg && ccPrecisionPolicy cfg /= PrecisionIEEE, simdDict, cgcBLISSIMD gctx) of
               (True, HasCPUSIMD _, Just dispSimdGrid) ->
-                let dispSimd = if isParMode then dispSimdGrid else forkJoinBLISDispatchSIMD 1
-                 in lowerBLISContractSIMDWithIODispatch @sr @a
-                      dispSimd
-                      usePar
-                      (ccParallelThreshold cfg)
-                      nCores
-                      (cpuSimdBytes (ccHardwareProfile cfg))
-                      (clSizeBytes (cpuL2 (ccHardwareProfile cfg)))
-                      (clSizeBytes (cpuL3 (ccHardwareProfile cfg)))
-                      stepSched
-                      pSR
-                      verts
-                      meta
-                      LANil
-                      (BLISInputPtr lhsLay)
-                      (BLISInputPtr rhsLay)
-                      (BLISOutputPtr dstLay)
-                      lhsPtr
-                      rhsPtr
-                      dstPtr
+                case (isParMode, cgcCoop gctx) of
+                  (True, Just CPUGridCoopDict) ->
+                    withJanusType @a @e $
+                      withJanusType @Word8 @e $
+                        withJanusType @(Ptr Word8) @e $ do
+                          let ptrSlotRaw = fromVoidPtr (toVoidPtr (cgcPtrSlot gctx)) :: e (Ptr Word8)
+                              helperCoopBuf = ptrAdd (cgcCoopBuf gctx) (fromIntegral (2 * cgcCoopHalfBytes gctx))
+                          emitLocalFunArgsM_
+                            ("blis_grid_par_" <> blisKey True)
+                            ( \_ (LACons fL (LACons fR (LACons fD (LACons fCoop (LACons fPtrSlot (LACons fBlis LANil)))))) -> do
+                                gctx' <- rebuildCPUGridCtx simdDict gctx fCoop fPtrSlot fBlis
+                                case cgcBLISSIMD gctx' of
+                                  Just dSimd ->
+                                    lowerBLISContractSIMDWithIODispatch @sr @a
+                                      dSimd
+                                      usePar
+                                      (ccParallelThreshold cfg)
+                                      nCores
+                                      (cpuSimdBytes (ccHardwareProfile cfg))
+                                      (clSizeBytes (cpuL2 (ccHardwareProfile cfg)))
+                                      (clSizeBytes (cpuL3 (ccHardwareProfile cfg)))
+                                      stepSched
+                                      pSR
+                                      verts
+                                      meta
+                                      LANil
+                                      (BLISInputPtr lhsLay)
+                                      (BLISInputPtr rhsLay)
+                                      (BLISOutputPtr dstLay)
+                                      fL
+                                      fR
+                                      fD
+                                  Nothing -> pure ()
+                            )
+                            (LACons lhsPtr (LACons rhsPtr (LACons dstPtr (LACons helperCoopBuf (LACons ptrSlotRaw (LACons (cgcBLISBuf gctx) LANil))))))
+                  _ ->
+                    let dispSimd = if isParMode then dispSimdGrid else forkJoinBLISDispatchSIMD 1
+                     in withJanusType @a @e $
+                          emitLocalFunArgsM_
+                            ("blis_grid_seq_" <> blisKey True)
+                            ( \_ (LACons fL (LACons fR (LACons fD LANil))) ->
+                                lowerBLISContractSIMDWithIODispatch @sr @a
+                                  dispSimd
+                                  usePar
+                                  (ccParallelThreshold cfg)
+                                  nCores
+                                  (cpuSimdBytes (ccHardwareProfile cfg))
+                                  (clSizeBytes (cpuL2 (ccHardwareProfile cfg)))
+                                  (clSizeBytes (cpuL3 (ccHardwareProfile cfg)))
+                                  stepSched
+                                  pSR
+                                  verts
+                                  meta
+                                  LANil
+                                  (BLISInputPtr lhsLay)
+                                  (BLISInputPtr rhsLay)
+                                  (BLISOutputPtr dstLay)
+                                  fL
+                                  fR
+                                  fD
+                            )
+                            (LACons lhsPtr (LACons rhsPtr (LACons dstPtr LANil)))
               _ ->
-                let disp = if isParMode then cgcBLIS gctx else forkJoinBLISDispatch 1
-                 in lowerBLISContractGenericWithIODispatch @sr @a
-                      disp
-                      usePar
-                      (ccParallelThreshold cfg)
-                      stepSched
-                      pSR
-                      verts
-                      meta
-                      LANil
-                      (BLISInputPtr lhsLay)
-                      (BLISInputPtr rhsLay)
-                      (BLISOutputPtr dstLay)
-                      lhsPtr
-                      rhsPtr
-                      dstPtr
+                case (isParMode, cgcCoop gctx) of
+                  (True, Just CPUGridCoopDict) ->
+                    withJanusType @a @e $
+                      withJanusType @Word8 @e $
+                        withJanusType @(Ptr Word8) @e $ do
+                          let ptrSlotRaw = fromVoidPtr (toVoidPtr (cgcPtrSlot gctx)) :: e (Ptr Word8)
+                              helperCoopBuf = ptrAdd (cgcCoopBuf gctx) (fromIntegral (2 * cgcCoopHalfBytes gctx))
+                          emitLocalFunArgsM_
+                            ("blis_grid_gpar_" <> blisKey False)
+                            ( \_ (LACons fL (LACons fR (LACons fD (LACons fCoop (LACons fPtrSlot (LACons fBlis LANil)))))) -> do
+                                gctx' <- rebuildCPUGridCtx simdDict gctx fCoop fPtrSlot fBlis
+                                lowerBLISContractGenericWithIODispatch @sr @a
+                                  (cgcBLIS gctx')
+                                  usePar
+                                  (ccParallelThreshold cfg)
+                                  stepSched
+                                  pSR
+                                  verts
+                                  meta
+                                  LANil
+                                  (BLISInputPtr lhsLay)
+                                  (BLISInputPtr rhsLay)
+                                  (BLISOutputPtr dstLay)
+                                  fL
+                                  fR
+                                  fD
+                            )
+                            (LACons lhsPtr (LACons rhsPtr (LACons dstPtr (LACons helperCoopBuf (LACons ptrSlotRaw (LACons (cgcBLISBuf gctx) LANil))))))
+                  _ ->
+                    let disp = if isParMode then cgcBLIS gctx else forkJoinBLISDispatch 1
+                     in withJanusType @a @e $
+                          emitLocalFunArgsM_
+                            ("blis_grid_gseq_" <> blisKey False)
+                            ( \_ (LACons fL (LACons fR (LACons fD LANil))) ->
+                                lowerBLISContractGenericWithIODispatch @sr @a
+                                  disp
+                                  usePar
+                                  (ccParallelThreshold cfg)
+                                  stepSched
+                                  pSR
+                                  verts
+                                  meta
+                                  LANil
+                                  (BLISInputPtr lhsLay)
+                                  (BLISInputPtr rhsLay)
+                                  (BLISOutputPtr dstLay)
+                                  fL
+                                  fR
+                                  fD
+                            )
+                            (LACons lhsPtr (LACons rhsPtr (LACons dstPtr LANil)))
             else
               let runBin lo hi =
                     lowerBinaryContractWithFns
@@ -2679,8 +2775,85 @@ lowerContractClusterGridCPU simdDict gctx cfg mClSched pSR hg spec rootTree prol
                             then (BLISOutputPtr (digestLayoutInfo env dig), lookupDigestPtr @a dig env)
                             else (BLISOutputEpilogue (\wEA idx val -> writeRootOut (rebuildEnv wEA) idx val), dummyPtr)
                         else (BLISOutputPtr Nothing, dstPtr)
-                 in case (ccEnableSIMD cfg && ccPrecisionPolicy cfg /= PrecisionIEEE, simdDict, cgcBLISSIMD gctx) of
-                      (True, HasCPUSIMD _, Just dispSimdGrid) ->
+                 in case (inA, inB, outC, ccEnableSIMD cfg && ccPrecisionPolicy cfg /= PrecisionIEEE, simdDict, cgcBLISSIMD gctx) of
+                      (BLISInputPtr mLA, BLISInputPtr mLB, BLISOutputPtr mLC, True, HasCPUSIMD _, Just dispSimdGrid) ->
+                        let bKey =
+                              take 16 . BS8.unpack . B16.encode . SHA256.hash . BS8.pack $
+                                unwords
+                                  [ "treeSIMD",
+                                    show (typeRep pSR),
+                                    show (typeRep (Proxy @a)),
+                                    show (usePar, isParMode, nCores),
+                                    show (cpuSimdBytes (ccHardwareProfile cfg), clSizeBytes (cpuL2 (ccHardwareProfile cfg)), clSizeBytes (cpuL3 (ccHardwareProfile cfg))),
+                                    show (ccParallelThreshold cfg, cgcMaxThreads gctx, cgcBlockDim gctx, cgcCoopSlotStride gctx, cgcBLISSlotBytes gctx),
+                                    show (IM.toAscList verts),
+                                    show meta,
+                                    show stepSched,
+                                    show (mLA, mLB, mLC)
+                                  ]
+                         in case (isParMode, cgcCoop gctx) of
+                              (True, Just CPUGridCoopDict) ->
+                                withJanusType @a @e $
+                                  withJanusType @Word8 @e $
+                                    withJanusType @(Ptr Word8) @e $ do
+                                      let ptrSlotRaw = fromVoidPtr (toVoidPtr (cgcPtrSlot gctx)) :: e (Ptr Word8)
+                                          helperCoopBuf = ptrAdd (cgcCoopBuf gctx) (fromIntegral (2 * cgcCoopHalfBytes gctx))
+                                      emitLocalFunArgsM_
+                                        ("blis_tree_par_" <> bKey)
+                                        ( \_ (LACons fL (LACons fR (LACons fO (LACons fCoop (LACons fPtrSlot (LACons fBlis LANil)))))) -> do
+                                            gctx' <- rebuildCPUGridCtx simdDict gctx fCoop fPtrSlot fBlis
+                                            case cgcBLISSIMD gctx' of
+                                              Just dSimd ->
+                                                lowerBLISContractSIMDWithIODispatch @sr @a
+                                                  dSimd
+                                                  usePar
+                                                  (ccParallelThreshold cfg)
+                                                  nCores
+                                                  (cpuSimdBytes (ccHardwareProfile cfg))
+                                                  (clSizeBytes (cpuL2 (ccHardwareProfile cfg)))
+                                                  (clSizeBytes (cpuL3 (ccHardwareProfile cfg)))
+                                                  stepSched
+                                                  pSR
+                                                  verts
+                                                  meta
+                                                  LANil
+                                                  (BLISInputPtr mLA)
+                                                  (BLISInputPtr mLB)
+                                                  (BLISOutputPtr mLC)
+                                                  fL
+                                                  fR
+                                                  fO
+                                              Nothing -> pure ()
+                                        )
+                                        (LACons lP (LACons rP (LACons oP (LACons helperCoopBuf (LACons ptrSlotRaw (LACons (cgcBLISBuf gctx) LANil))))))
+                              _ ->
+                                let dispSimd = if isParMode then dispSimdGrid else forkJoinBLISDispatchSIMD 1
+                                 in withJanusType @a @e $
+                                      emitLocalFunArgsM_
+                                        ("blis_tree_seq_" <> bKey)
+                                        ( \_ (LACons fL (LACons fR (LACons fO LANil))) ->
+                                            lowerBLISContractSIMDWithIODispatch @sr @a
+                                              dispSimd
+                                              usePar
+                                              (ccParallelThreshold cfg)
+                                              nCores
+                                              (cpuSimdBytes (ccHardwareProfile cfg))
+                                              (clSizeBytes (cpuL2 (ccHardwareProfile cfg)))
+                                              (clSizeBytes (cpuL3 (ccHardwareProfile cfg)))
+                                              stepSched
+                                              pSR
+                                              verts
+                                              meta
+                                              LANil
+                                              (BLISInputPtr mLA)
+                                              (BLISInputPtr mLB)
+                                              (BLISOutputPtr mLC)
+                                              fL
+                                              fR
+                                              fO
+                                        )
+                                        (LACons lP (LACons rP (LACons oP LANil)))
+                      (_, _, _, True, HasCPUSIMD _, Just dispSimdGrid) ->
                         let dispSimd = if isParMode then dispSimdGrid else forkJoinBLISDispatchSIMD 1
                          in lowerBLISContractSIMDWithIODispatch @sr @a
                               dispSimd
@@ -2701,6 +2874,71 @@ lowerContractClusterGridCPU simdDict gctx cfg mClSched pSR hg spec rootTree prol
                               lP
                               rP
                               oP
+                      (BLISInputPtr mLA, BLISInputPtr mLB, BLISOutputPtr mLC, _, _, _) ->
+                        let bKey =
+                              take 16 . BS8.unpack . B16.encode . SHA256.hash . BS8.pack $
+                                unwords
+                                  [ "treeGen",
+                                    show (typeRep pSR),
+                                    show (typeRep (Proxy @a)),
+                                    show (usePar, isParMode, ccParallelThreshold cfg),
+                                    show (cgcMaxThreads gctx, cgcBlockDim gctx, cgcCoopSlotStride gctx, cgcBLISSlotBytes gctx),
+                                    show (IM.toAscList verts),
+                                    show meta,
+                                    show stepSched,
+                                    show (mLA, mLB, mLC)
+                                  ]
+                         in case (isParMode, cgcCoop gctx) of
+                              (True, Just CPUGridCoopDict) ->
+                                withJanusType @a @e $
+                                  withJanusType @Word8 @e $
+                                    withJanusType @(Ptr Word8) @e $ do
+                                      let ptrSlotRaw = fromVoidPtr (toVoidPtr (cgcPtrSlot gctx)) :: e (Ptr Word8)
+                                          helperCoopBuf = ptrAdd (cgcCoopBuf gctx) (fromIntegral (2 * cgcCoopHalfBytes gctx))
+                                      emitLocalFunArgsM_
+                                        ("blis_tree_gpar_" <> bKey)
+                                        ( \_ (LACons fL (LACons fR (LACons fO (LACons fCoop (LACons fPtrSlot (LACons fBlis LANil)))))) -> do
+                                            gctx' <- rebuildCPUGridCtx simdDict gctx fCoop fPtrSlot fBlis
+                                            lowerBLISContractGenericWithIODispatch @sr @a
+                                              (cgcBLIS gctx')
+                                              usePar
+                                              (ccParallelThreshold cfg)
+                                              stepSched
+                                              pSR
+                                              verts
+                                              meta
+                                              LANil
+                                              (BLISInputPtr mLA)
+                                              (BLISInputPtr mLB)
+                                              (BLISOutputPtr mLC)
+                                              fL
+                                              fR
+                                              fO
+                                        )
+                                        (LACons lP (LACons rP (LACons oP (LACons helperCoopBuf (LACons ptrSlotRaw (LACons (cgcBLISBuf gctx) LANil))))))
+                              _ ->
+                                let disp = if isParMode then cgcBLIS gctx else forkJoinBLISDispatch 1
+                                 in withJanusType @a @e $
+                                      emitLocalFunArgsM_
+                                        ("blis_tree_gseq_" <> bKey)
+                                        ( \_ (LACons fL (LACons fR (LACons fO LANil))) ->
+                                            lowerBLISContractGenericWithIODispatch @sr @a
+                                              disp
+                                              usePar
+                                              (ccParallelThreshold cfg)
+                                              stepSched
+                                              pSR
+                                              verts
+                                              meta
+                                              LANil
+                                              (BLISInputPtr mLA)
+                                              (BLISInputPtr mLB)
+                                              (BLISOutputPtr mLC)
+                                              fL
+                                              fR
+                                              fO
+                                        )
+                                        (LACons lP (LACons rP (LACons oP LANil)))
                       _ ->
                         let disp = if isParMode then cgcBLIS gctx else forkJoinBLISDispatch 1
                          in lowerBLISContractGenericWithIODispatch @sr @a
@@ -2772,37 +3010,45 @@ lowerAccumStmtsGridCPU gctx cm target nElems env stms0 = goList stms0
           case s of
             AccumParFor sh v body -> do
               let n = sixEvalSize (leDimEnv env) sh
-              if cgcMaxThreads gctx > 1 && n >= 2
-                then do
-                  if nElems > 0 && nElems <= 512 && targetBytes <= 4096
-                    then
-                      gridRangeNoSync gctx 0 (fromIntegral n) $ \lo hi ->
-                        withJanusType @a @e $
-                          withStackBytes (max 8 targetBytes) $ \rawPriv -> do
-                            let privPtr = fromVoidPtr (toVoidPtr rawPriv) :: e (Ptr a)
-                            lowerFillZero @a (leDimEnv env) cm privPtr 0 (fromIntegral nElems)
-                            rangeM lo hi $ \j ->
-                              lowerAccumSerial False cm privPtr (env {leIxVars = IM.insert v j (leIxVars env)}) body
-                            rangeM 0 (fromIntegral nElems) $ \k -> do
-                              pv <- peekElemOff privPtr k
-                              case target of
-                                Left outP -> monoidSpecAtomicUpdate (leDimEnv env) cm (ptrIndex outP k) pv
-                                Right dig -> atomicUpdateDigestElemE @a cm env dig k pv
-                    else
-                      gridRangeNoSync gctx 0 (fromIntegral n) $ \lo hi ->
-                        rangeM lo hi $ \j ->
-                          let env' = env {leIxVars = IM.insert v j (leIxVars env)}
-                           in case target of
-                                Left outP -> lowerAccumSerial True cm outP env' body
-                                Right dig -> lowerAccumSerialDigest True cm dig env' body
-                  unless (null rest) (gridSyncIfMulti gctx)
+              if n <= 0
+                then pure ()
                 else
-                  gridLeadOnlyNoSync gctx $
-                    rangeM 0 (fromIntegral n) $ \j ->
-                      let env' = env {leIxVars = IM.insert v j (leIxVars env)}
-                       in case target of
-                            Left outP -> lowerAccumSerial False cm outP env' body
-                            Right dig -> lowerAccumSerialDigest False cm dig env' body
+                  if n == 1
+                    then do
+                      lowerAccumStmtsGridCPU gctx cm target nElems (env {leIxVars = IM.insert v (0 :: e Int64) (leIxVars env)}) body
+                      unless (null rest) (gridSyncIfMulti gctx)
+                    else
+                      if cgcMaxThreads gctx > 1 && n >= 2
+                        then do
+                          if nElems > 0 && nElems <= 512 && targetBytes <= 4096
+                            then
+                              gridRangeNoSync gctx 0 (fromIntegral n) $ \lo hi ->
+                                withJanusType @a @e $
+                                  withStackBytes (max 8 targetBytes) $ \rawPriv -> do
+                                    let privPtr = fromVoidPtr (toVoidPtr rawPriv) :: e (Ptr a)
+                                    lowerFillZero @a (leDimEnv env) cm privPtr 0 (fromIntegral nElems)
+                                    rangeM lo hi $ \j ->
+                                      lowerAccumSerial False cm privPtr (env {leIxVars = IM.insert v j (leIxVars env)}) body
+                                    rangeM 0 (fromIntegral nElems) $ \k -> do
+                                      pv <- peekElemOff privPtr k
+                                      case target of
+                                        Left outP -> monoidSpecAtomicUpdate (leDimEnv env) cm (ptrIndex outP k) pv
+                                        Right dig -> atomicUpdateDigestElemE @a cm env dig k pv
+                            else
+                              gridRangeNoSync gctx 0 (fromIntegral n) $ \lo hi ->
+                                rangeM lo hi $ \j ->
+                                  let env' = env {leIxVars = IM.insert v j (leIxVars env)}
+                                   in case target of
+                                        Left outP -> lowerAccumSerial True cm outP env' body
+                                        Right dig -> lowerAccumSerialDigest True cm dig env' body
+                          unless (null rest) (gridSyncIfMulti gctx)
+                        else
+                          gridLeadOnlyNoSync gctx $
+                            rangeM 0 (fromIntegral n) $ \j ->
+                              let env' = env {leIxVars = IM.insert v j (leIxVars env)}
+                               in case target of
+                                    Left outP -> lowerAccumSerial False cm outP env' body
+                                    Right dig -> lowerAccumSerialDigest False cm dig env' body
             AccumWhen c body -> do
               cond <- evalExprE env c
               whenM_ cond (goList body)
@@ -4716,6 +4962,20 @@ buildSingleGridHostPortable cfg mTreeOverride dEnv inputSpecs rawNode inPtrArr o
 
 -- | Compile and execute a @Janus.Tensor@ program via single-launch Argobots
 -- CUDA-emulating x86-64 C (1 @.c@ file, 1 @.so@ file, 1 @janus_abt_launch_grid@).
+-- | Auto-probe live host 'CPUProfile' (AVX-512/AVX2, core count, L1/L2/L3)
+-- when the caller left 'ccHardwareProfile' at the static 'defaultCPUProfile'.
+resolveHostCompileConfig :: CompileConfig -> IO CompileConfig
+resolveHostCompileConfig cfg
+  | ccHardwareProfile cfg == defaultCPUProfile = do
+      hp <- observeDefaultCPUProfile
+      let ilp0 = ccILPConfig cfg
+          ilp1 =
+            if ilpHardwareProfile ilp0 == HWProfileCPU defaultCPUProfile
+              then ilp0 {ilpHardwareProfile = HWProfileCPU hp}
+              else ilp0
+      pure cfg {ccHardwareProfile = hp, ccILPConfig = ilp1}
+  | otherwise = pure cfg
+
 evalTensorCWithTreeGrid ::
   forall i a.
   (IxSet i, TensorScalar a) =>
@@ -4726,7 +4986,8 @@ evalTensorCWithTreeGrid ::
   HostInputMap ->
   Tab i (Expr a) ->
   IO (VS.Vector a)
-evalTensorCWithTreeGrid buildCfg cfg mTreeOverride dEnv hostInputs tab = do
+evalTensorCWithTreeGrid buildCfg cfg0 mTreeOverride dEnv hostInputs tab = do
+  cfg <- resolveHostCompileConfig cfg0
   let nOut = sixEvalSize dEnv (six @i)
       inputList = Map.toAscList hostInputs
       inputSpecs =
@@ -4831,7 +5092,8 @@ evalMultiTensorCGrid ::
   [SomeRawNode] ->
   IO [SomeHostOutput]
 evalMultiTensorCGrid _ _ _ _ [] = pure []
-evalMultiTensorCGrid buildCfg cfg dEnv hostInputs nodes = do
+evalMultiTensorCGrid buildCfg cfg0 dEnv hostInputs nodes = do
+  cfg <- resolveHostCompileConfig cfg0
   let inputList = Map.toAscList hostInputs
       inputSpecs =
         [ (nm, SomeSIxSpec sh (Proxy @b))

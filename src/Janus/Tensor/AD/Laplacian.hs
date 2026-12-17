@@ -56,7 +56,7 @@ module Janus.Tensor.AD.Laplacian
 where
 
 import Control.Monad.State.Strict (State, evalState, get, gets, modify', put, runState)
-import Data.HKD (FTraversable (..))
+import Data.HKD (FFunctor (..), FTraversable (..))
 import qualified Data.IntMap.Strict as IM
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
@@ -1216,6 +1216,29 @@ forwardLaplacianTab f x =
       diag1 = forIx @i (\_ -> 1)
    in forwardDOFTab eyeL diag1 f x
 
+-- | Cached single-pass DOF result for one output leaf of 'forwardLaplacianTabF'
+-- so @dofNode@ is evaluated once per leaf instead of three times.
+data DOFLeafRes (r :: IxKind) a z where
+  DOFLeafTabDiff ::
+    (IxSet j) =>
+    !(Tab j (Expr a)) ->
+    !(Tab (IxProd r j) (Expr a)) ->
+    !(Tab j (Expr a)) ->
+    DOFLeafRes r a (Tab j (Expr a))
+  DOFLeafTabConst ::
+    (IxSet j, TensorScalar b, Floating b, Show b) =>
+    !(Tab j (Expr b)) ->
+    DOFLeafRes r a (Tab j (Expr b))
+  DOFLeafExprDiff ::
+    !(Expr a) ->
+    !(Tab (IxProd r IxUnit) (Expr a)) ->
+    !(Expr a) ->
+    DOFLeafRes r a (Expr a)
+  DOFLeafExprConst ::
+    (TensorScalar b, Floating b, Show b) =>
+    !(Expr b) ->
+    DOFLeafRes r a (Expr b)
+
 -- | Single-pass Forward Laplacian for structured HKD multi-output functions
 -- @f :: t ADVal -> u ADVal@, returning @(f(x), Jacobian :: u (JacRow t), Laplacian :: u ADVal)@.
 forwardLaplacianTabF ::
@@ -1259,118 +1282,111 @@ forwardLaplacianTabF f x =
                 ]
               seedMap = Map.fromList seedPairs
               injMap = Map.fromList (zip (map fst matching) injs)
-              pU = evalState (ftraverse (runP replMap seedMap diag1) ySym) ()
-              jU = evalState (ftraverse (runJ replMap seedMap diag1 inNms injMap) ySym) ()
-              sU = evalState (ftraverse (runS replMap seedMap diag1) ySym) ()
+              -- Single-pass DOF evaluation per output leaf (avoids calling dofNode 3x per leaf!)
+              dofResults = evalState (ftraverse (evalLeafDOF replMap seedMap diag1) ySym) ()
+              pU = ffmap dofLeafP dofResults
+              jU = ffmap (dofLeafJ inNms injMap) dofResults
+              sU = ffmap dofLeafS dofResults
            in (pU, jU, sU)
   where
-    runP ::
+    evalLeafDOF ::
       forall r z.
       (IxSet r) =>
       Map.Map Text.Text SomeRawNodeAny ->
       Map.Map Text.Text (DOFInputSeed r a) ->
       Tab r (Expr a) ->
       ADVal z ->
-      State () (ADVal z)
-    runP replMap seedMap diag1 (ADTab (yTab :: Tab j (Expr b))) =
+      State () (DOFLeafRes r a z)
+    evalLeafDOF replMap seedMap diag1 (ADTab (yTab :: Tab j (Expr b))) =
       case eqT @a @b of
         Just Refl ->
-          let DOFTripleNode p0 _ _ = dofNode diag1 seedMap (buildNode (materialize yTab))
-           in pure (ADTab (rawNodeToTab (substInputNodeHetero replMap p0)))
-        Nothing -> pure (ADTab (rawNodeToTab (substInputNodeHetero replMap (buildNode (materialize yTab)))))
-    runP replMap seedMap diag1 (ADExpr (yExpr :: Expr b)) =
-      case eqT @a @b of
-        Just Refl ->
-          let DOFTripleNode p0 _ _ = dofNode diag1 seedMap (buildNode (materialize (forIx @IxUnit (const yExpr))))
-           in pure (ADExpr (rawNodeToTab (substInputNodeHetero replMap p0) ! IxUnit))
+          let DOFTripleNode p0 g0 s0 = dofNode diag1 seedMap (buildNode (materialize yTab))
+           in pure
+                ( DOFLeafTabDiff
+                    (rawNodeToTab (substInputNodeHetero replMap p0))
+                    (rawNodeToTab (substInputNodeHetero replMap g0))
+                    (rawNodeToTab (substInputNodeHetero replMap s0))
+                )
         Nothing ->
-          pure (ADExpr (rawNodeToTab (substInputNodeHetero replMap (buildNode (materialize (forIx @IxUnit (const yExpr))))) ! IxUnit))
-
-    runS ::
-      forall r z.
-      (IxSet r) =>
-      Map.Map Text.Text SomeRawNodeAny ->
-      Map.Map Text.Text (DOFInputSeed r a) ->
-      Tab r (Expr a) ->
-      ADVal z ->
-      State () (ADVal z)
-    runS replMap seedMap diag1 (ADTab (yTab :: Tab j (Expr b))) =
+          pure (DOFLeafTabConst (rawNodeToTab (substInputNodeHetero replMap (buildNode (materialize yTab)))))
+    evalLeafDOF replMap seedMap diag1 (ADExpr (yExpr :: Expr b)) =
       case eqT @a @b of
         Just Refl ->
-          let DOFTripleNode _ _ s0 = dofNode diag1 seedMap (buildNode (materialize yTab))
-           in pure (ADTab (rawNodeToTab (substInputNodeHetero replMap s0)))
-        Nothing -> pure (ADTab (rawNodeToTab (zeroRawNode (six @j))))
-    runS replMap seedMap diag1 (ADExpr (yExpr :: Expr b)) =
-      case eqT @a @b of
-        Just Refl ->
-          let DOFTripleNode _ _ s0 = dofNode diag1 seedMap (buildNode (materialize (forIx @IxUnit (const yExpr))))
-           in pure (ADExpr (rawNodeToTab (substInputNodeHetero replMap s0) ! IxUnit))
-        Nothing -> pure (ADExpr 0)
+          let DOFTripleNode p0 g0 s0 = dofNode diag1 seedMap (buildNode (materialize (forIx @IxUnit (const yExpr))))
+           in pure
+                ( DOFLeafExprDiff
+                    (rawNodeToTab (substInputNodeHetero replMap p0) ! IxUnit)
+                    (rawNodeToTab (substInputNodeHetero replMap g0))
+                    (rawNodeToTab (substInputNodeHetero replMap s0) ! IxUnit)
+                )
+        Nothing ->
+          pure (DOFLeafExprConst (rawNodeToTab (substInputNodeHetero replMap (buildNode (materialize (forIx @IxUnit (const yExpr))))) ! IxUnit))
 
-    runJ ::
+    dofLeafP :: forall r z. DOFLeafRes r a z -> ADVal z
+    dofLeafP (DOFLeafTabDiff p _ _) = ADTab p
+    dofLeafP (DOFLeafTabConst p) = ADTab p
+    dofLeafP (DOFLeafExprDiff p _ _) = ADExpr p
+    dofLeafP (DOFLeafExprConst p) = ADExpr p
+
+    dofLeafS :: forall r z. DOFLeafRes r a z -> ADVal z
+    dofLeafS (DOFLeafTabDiff _ _ s) = ADTab s
+    dofLeafS (DOFLeafTabConst (_ :: Tab j (Expr b))) = ADTab (rawNodeToTab (zeroRawNode (six @j)))
+    dofLeafS (DOFLeafExprDiff _ _ s) = ADExpr s
+    dofLeafS (DOFLeafExprConst _) = ADExpr 0
+
+    dofLeafJ ::
       forall r z.
       (IxSet r) =>
-      Map.Map Text.Text SomeRawNodeAny ->
-      Map.Map Text.Text (DOFInputSeed r a) ->
-      Tab r (Expr a) ->
       [Text.Text] ->
       Map.Map Text.Text (LeafInj r) ->
-      ADVal z ->
-      State () (JacRow t z)
-    runJ replMap seedMap diag1 inNms injMap (ADTab (yTab :: Tab j (Expr b))) =
-      case eqT @a @b of
-        Just Refl ->
-          let DOFTripleNode _ g0 _ = dofNode diag1 seedMap (buildNode (materialize yTab))
-              gTab = rawNodeToTab (substInputNodeHetero replMap g0) :: Tab (IxProd r j) (Expr a)
-              mkBlk :: ADVal w -> State [Text.Text] (JacBlock j b w)
-              mkBlk leaf = do
-                nms <- get
-                let (nm, rest) = case nms of (h : tl) -> (h, tl); [] -> error "forwardLaplacianTabF: name underflow"
-                put rest
-                case leaf of
-                  ADTab (_ :: Tab i (Expr s)) ->
-                    case Map.lookup nm injMap of
-                      Just (LeafInj sh' inj)
-                        | Just Refl <- eqSIx (six @i) sh' ->
-                            pure (JacBlockTab (forIx @(IxProd j i) (\(IxPair jIx iIx) -> gTab ! IxPair (inj iIx) jIx)))
-                      _ -> pure (JacBlockTab (forIx @(IxProd j i) (const 0)))
-                  ADExpr (_ :: Expr s) ->
-                    case Map.lookup nm injMap of
-                      Just (LeafInj sh' inj)
-                        | Just Refl <- eqSIx SIxUnit sh' ->
-                            pure (JacBlockExpr (forIx @j (\jIx -> gTab ! IxPair (inj IxUnit) jIx)))
-                      _ -> pure (JacBlockExpr (forIx @j (const 0)))
-           in pure (JacRowTab (evalState (ftraverse mkBlk x) inNms))
-        Nothing ->
-          let mkZ :: ADVal w -> State () (JacBlock j b w)
-              mkZ (ADTab (_ :: Tab i (Expr s))) = pure (JacBlockTab (forIx @(IxProd j i) (const 0)))
-              mkZ (ADExpr (_ :: Expr s)) = pure (JacBlockExpr (forIx @j (const 0)))
-           in pure (JacRowTab (evalState (ftraverse mkZ x) ()))
-    runJ replMap seedMap diag1 inNms injMap (ADExpr (yExpr :: Expr b)) =
-      case eqT @a @b of
-        Just Refl ->
-          let DOFTripleNode _ g0 _ = dofNode diag1 seedMap (buildNode (materialize (forIx @IxUnit (const yExpr))))
-              gTab = rawNodeToTab (substInputNodeHetero replMap g0) :: Tab (IxProd r IxUnit) (Expr a)
-              mkElem :: ADVal w -> State [Text.Text] (ADVal w)
-              mkElem leaf = do
-                nms <- get
-                let (nm, rest) = case nms of (h : tl) -> (h, tl); [] -> error "forwardLaplacianTabF: name underflow"
-                put rest
-                case leaf of
-                  ADTab (_ :: Tab i (Expr s)) ->
-                    case (eqT @a @s, Map.lookup nm injMap) of
-                      (Just Refl, Just (LeafInj sh' inj))
-                        | Just Refl <- eqSIx (six @i) sh' ->
-                            pure (ADTab (forIx @i (\iIx -> gTab ! IxPair (inj iIx) IxUnit)))
-                      _ -> pure (ADTab (rawNodeToTab (zeroRawNode (six @i))))
-                  ADExpr (_ :: Expr s) ->
-                    case (eqT @a @s, Map.lookup nm injMap) of
-                      (Just Refl, Just (LeafInj sh' inj))
-                        | Just Refl <- eqSIx SIxUnit sh' ->
-                            pure (ADExpr (gTab ! IxPair (inj IxUnit) IxUnit))
-                      _ -> pure (ADExpr 0)
-           in pure (JacRowExpr (evalState (ftraverse mkElem x) inNms))
-        Nothing -> pure (JacRowExpr (adZeroLike x))
+      DOFLeafRes r a z ->
+      JacRow t z
+    dofLeafJ inNms injMap (DOFLeafTabDiff (_ :: Tab j (Expr a)) gTab _) =
+      let mkBlk :: ADVal w -> State [Text.Text] (JacBlock j a w)
+          mkBlk leaf = do
+            nms <- get
+            let (nm, rest) = case nms of (h : tl) -> (h, tl); [] -> error "forwardLaplacianTabF: name underflow"
+            put rest
+            case leaf of
+              ADTab (_ :: Tab i (Expr s)) ->
+                case Map.lookup nm injMap of
+                  Just (LeafInj sh' inj)
+                    | Just Refl <- eqSIx (six @i) sh' ->
+                        pure (JacBlockTab (forIx @(IxProd j i) (\(IxPair jIx iIx) -> gTab ! IxPair (inj iIx) jIx)))
+                  _ -> pure (JacBlockTab (forIx @(IxProd j i) (const 0)))
+              ADExpr (_ :: Expr s) ->
+                case Map.lookup nm injMap of
+                  Just (LeafInj sh' inj)
+                    | Just Refl <- eqSIx SIxUnit sh' ->
+                        pure (JacBlockExpr (forIx @j (\jIx -> gTab ! IxPair (inj IxUnit) jIx)))
+                  _ -> pure (JacBlockExpr (forIx @j (const 0)))
+       in JacRowTab (evalState (ftraverse mkBlk x) inNms)
+    dofLeafJ _ _ (DOFLeafTabConst (_ :: Tab j (Expr b))) =
+      let mkZ :: ADVal w -> State () (JacBlock j b w)
+          mkZ (ADTab (_ :: Tab i (Expr s))) = pure (JacBlockTab (forIx @(IxProd j i) (const 0)))
+          mkZ (ADExpr (_ :: Expr s)) = pure (JacBlockExpr (forIx @j (const 0)))
+       in JacRowTab (evalState (ftraverse mkZ x) ())
+    dofLeafJ inNms injMap (DOFLeafExprDiff (_ :: Expr a) gTab _) =
+      let mkElem :: ADVal w -> State [Text.Text] (ADVal w)
+          mkElem leaf = do
+            nms <- get
+            let (nm, rest) = case nms of (h : tl) -> (h, tl); [] -> error "forwardLaplacianTabF: name underflow"
+            put rest
+            case leaf of
+              ADTab (_ :: Tab i (Expr s)) ->
+                case (eqT @a @s, Map.lookup nm injMap) of
+                  (Just Refl, Just (LeafInj sh' inj))
+                    | Just Refl <- eqSIx (six @i) sh' ->
+                        pure (ADTab (forIx @i (\iIx -> gTab ! IxPair (inj iIx) IxUnit)))
+                  _ -> pure (ADTab (rawNodeToTab (zeroRawNode (six @i))))
+              ADExpr (_ :: Expr s) ->
+                case (eqT @a @s, Map.lookup nm injMap) of
+                  (Just Refl, Just (LeafInj sh' inj))
+                    | Just Refl <- eqSIx SIxUnit sh' ->
+                        pure (ADExpr (gTab ! IxPair (inj IxUnit) IxUnit))
+                  _ -> pure (ADExpr 0)
+       in JacRowExpr (evalState (ftraverse mkElem x) inNms)
+    dofLeafJ _ _ (DOFLeafExprConst _) = JacRowExpr (adZeroLike x)
 
 -- | Single-pass general second-order differential operator (DOF, arXiv:2402.09730)
 -- computing @L[f](x) = sum_{a,b} (L^T D L)_{ab} d^2 f / (dx_a dx_b)@ given the

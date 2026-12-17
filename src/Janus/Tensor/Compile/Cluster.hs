@@ -1793,7 +1793,7 @@ fuseRowLocalChains ::
   [FusedCluster]
 fuseRowLocalChains dEnv aliases layouts layoutDims directOutDigSet = go
   where
-    maxRowLocalBytes = 16384 :: Int -- 16 KB L1 / __shared__ cap per row
+    maxRowLocalBytes = 32768 :: Int -- 32 KB L1 / __shared__ cap per row (fits 1024-pt Complex Double FFT)
     maxSkipLookahead = 8 :: Int
 
     resolveA d = case Map.lookup d aliases of
