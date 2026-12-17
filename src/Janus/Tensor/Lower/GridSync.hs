@@ -729,10 +729,18 @@ stStmtsExitState tgt dEnv inits cur stms@(s : rest) =
            in stStmtsExitState tgt dEnv inits (stSyncAfterLoc cur rMap wMap) restAfterSerial
         else
           let nextSt = case s of
-                STNewRef _ (EReduce {}) -> stSyncEmpty
+                STNewRef _ (EReduce _ _ sh _ bodyE) ->
+                  case tgt of
+                    STSyncCUDA | sixEvalSize dEnv sh <= 512 ->
+                      stDowngradeSlices (stSyncAfterLoc cur (stLocMapFromSet STLocArbitrary (exprReadMTabs bodyE)) IM.empty)
+                    _ -> stSyncEmpty
                 STNewRef _ e ->
                   stDowngradeSlices (stSyncAfterLoc cur (stLocMapFromSet STLocArbitrary (exprReadMTabs e)) IM.empty)
-                STWriteRef _ (EReduce {}) -> stSyncEmpty
+                STWriteRef _ (EReduce _ _ sh _ bodyE) ->
+                  case tgt of
+                    STSyncCUDA | sixEvalSize dEnv sh <= 512 ->
+                      stDowngradeSlices (stSyncAfterLoc cur (stLocMapFromSet STLocArbitrary (exprReadMTabs bodyE)) IM.empty)
+                    _ -> stSyncEmpty
                 STWriteRef _ e ->
                   stDowngradeSlices (stSyncAfterLoc cur (stLocMapFromSet STLocArbitrary (exprReadMTabs e)) IM.empty)
                 STNewMTab tid sh _ ->
@@ -749,7 +757,11 @@ stStmtsExitState tgt dEnv inits cur stms@(s : rest) =
                 STParFor sh pv b ->
                   let (rMap, wMap) = stParForAccessLocs inits (sixEvalSize dEnv sh) pv b
                    in stSyncAfterLoc cur rMap wMap
-                STReduce {} -> stSyncEmpty
+                STReduce _ sh _ bodyE _ ->
+                  case tgt of
+                    STSyncCUDA | sixEvalSize dEnv sh <= 512 ->
+                      stDowngradeSlices (stSyncAfterLoc cur (stLocMapFromSet STLocArbitrary (exprReadMTabs bodyE)) IM.empty)
+                    _ -> stSyncEmpty
                 STContractUpdate _ mode sA sB sC _ ->
                   let (rMap, wMap) = stContractAccessLocs tgt mode sA sB sC
                    in stSyncAfterLoc cur rMap wMap

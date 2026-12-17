@@ -79,7 +79,7 @@ where
 import Control.Concurrent (rtsSupportsBoundThreads, runInBoundThread)
 import Control.Exception (bracketOnError)
 import Control.Lens ((^.))
-import Control.Monad (foldM, forM_, unless, when)
+import Control.Monad (foldM, forM_, unless, when, zipWithM_)
 import Control.Monad.IO.Class (liftIO)
 import Control.Monad.Reader (ask)
 import Control.Monad.Writer.Strict (Writer, execWriter, tell)
@@ -324,7 +324,6 @@ import Janus.Tensor.Lower.GridSync
     stDowngradeSlices,
     stForPreSyncNeeded,
     stHasDirtyW,
-    stHasHazard,
     stHasHazardLoc,
     stLocMapFromSet,
     stMultiOutsDirty,
@@ -1396,11 +1395,35 @@ blockReduceValCUDA blkSz emptyM combFn valIn
 -- cooperative grid reduction (using @coopReduceBuf@ + 'syncGrid') rather than
 -- CTA-local warp-shuffle reduction ('evalHoistedReducesCUDA', zero 'syncGrid').
 isGridHoistedReduce :: DimEnv -> Int -> HoistedReduce -> Bool
-isGridHoistedReduce dEnv blkSz (HoistedReduce _ m sh _ _ _ gs) =
+isGridHoistedReduce dEnv blkSz (HoistedReduce _ m sh _ _ _ _) =
   sixEvalSize dEnv sh > max 32 blkSz
-    && null gs
     && case lowerMonoidSpec m of
       LoweredMonoid (_ :: Proxy acc) _ _ _ _ -> sizeOf (undefined :: acc) <= 16
+
+-- | Hoist loop-invariant 'EReduce' expressions out of an @nSrc <= 1@
+-- 'ClusterScatter' (both @preBs@ and every scatter value expression) by
+-- temporarily packing scatter value expressions as synthetic bindings and
+-- running 'hoistBindingsInvariantReduces' (giving full CSE across scatters).
+hoistScatterInvariantReduces ::
+  DimEnv ->
+  [SomeClusterBinding] ->
+  [SomeScatterOp] ->
+  ([HoistedReduce], [SomeClusterBinding], [SomeScatterOp])
+hoistScatterInvariantReduces dEnv preBs scats =
+  let nPre = length preBs
+      synBs =
+        [ SomeClusterBinding sDig (-200000 - idx) False nDst elemB valE
+        | (idx, SomeScatterOp sDig _ _ nDst elemB _ valE) <- zip [0 :: Int ..] scats
+        ]
+      (hReds, allBs') = hoistBindingsInvariantReduces dEnv (-1) 1 (preBs ++ synBs)
+      (preBs', synBs') = splitAt nPre allBs'
+      scats' = zipWith replaceVal scats synBs'
+      replaceVal :: SomeScatterOp -> SomeClusterBinding -> SomeScatterOp
+      replaceVal (SomeScatterOp sDig sMon sSh nDst elemB dstIx (_ :: RawExpr a)) (SomeClusterBinding _ _ _ _ _ (valE' :: RawExpr b)) =
+        case eqT @a @b of
+          Just Refl -> SomeScatterOp sDig sMon sSh nDst elemB dstIx valE'
+          Nothing -> error "hoistScatterInvariantReduces: type mismatch"
+   in (hReds, preBs', scats')
 
 -- | All-SM 2-phase cooperative grid reduction for hoisted loop-invariant
 -- 'EReduce' expressions using 4 disjoint slots in @coopReduceBuf@ + @syncGrid@.
@@ -1421,30 +1444,33 @@ evalHoistedReducesGridCUDA ::
   LowerEnv m e ->
   m (LowerEnv m e)
 evalHoistedReducesGridCUDA _ _ _ _ _ [] env = pure env
-evalHoistedReducesGridCUDA slotBytes blkSz coopReduceBuf slotBase usedSinceSync (hr0@(HoistedReduce vid0 _ rSh0 _ _ _ _) : rest0) env =
+evalHoistedReducesGridCUDA slotBytes blkSz coopReduceBuf slotBase usedSinceSync (hr0@(HoistedReduce vid0 _ rSh0 _ _ _ gs0) : rest0) env =
   let dEnv = leDimEnv env
       redDim = sixEvalSize dEnv rSh0
+      guardKey = map rawExprDigest
+      gKey0 = guardKey gs0
       canGridRed hr@(HoistedReduce _ _ sh _ _ _ _) =
         sixEvalSize dEnv sh == redDim && isGridHoistedReduce dEnv blkSz hr
-      peelFor :: Int -> Int -> IS.IntSet -> [HoistedReduce] -> ([HoistedReduce], [HoistedReduce])
-      peelFor _ 0 _ xs = ([], xs)
-      peelFor _ _ _ [] = ([], [])
-      peelFor targetDim remCap seenVids xs@(hr@(HoistedReduce v1 _ sh _ _ _ _) : more)
+      peelFor :: Int -> [Digest] -> Int -> IS.IntSet -> [HoistedReduce] -> ([HoistedReduce], [HoistedReduce])
+      peelFor _ _ 0 _ xs = ([], xs)
+      peelFor _ _ _ _ [] = ([], [])
+      peelFor targetDim targetGKey remCap seenVids xs@(hr@(HoistedReduce v1 _ sh _ _ _ gs1) : more)
         | sixEvalSize dEnv sh == targetDim
+            && guardKey gs1 == targetGKey
             && isGridHoistedReduce dEnv blkSz hr
             && not (hoistedReduceMentionsAnyVar seenVids hr) =
-            let (bs, tailRest) = peelFor targetDim (remCap - 1) (IS.insert v1 seenVids) more
+            let (bs, tailRest) = peelFor targetDim targetGKey (remCap - 1) (IS.insert v1 seenVids) more
              in (hr : bs, tailRest)
         | otherwise = ([], xs)
       nextGridBatchLen :: [HoistedReduce] -> Int
       nextGridBatchLen [] = 0
-      nextGridBatchLen (h@(HoistedReduce v _ sh _ _ _ _) : more)
+      nextGridBatchLen (h@(HoistedReduce v _ sh _ _ _ gs) : more)
         | isGridHoistedReduce dEnv blkSz h =
-            1 + length (fst (peelFor (sixEvalSize dEnv sh) 7 (IS.singleton v) more))
+            1 + length (fst (peelFor (sixEvalSize dEnv sh) (guardKey gs) 7 (IS.singleton v) more))
         | otherwise = nextGridBatchLen more
    in if canGridRed hr0
         then do
-          let (extraHrs, restAfter) = peelFor redDim 7 (IS.singleton vid0) rest0
+          let (extraHrs, restAfter) = peelFor redDim gKey0 7 (IS.singleton vid0) rest0
               batchHrs = hr0 : extraHrs
               batchLen = length batchHrs
           envBatch <-
@@ -1458,59 +1484,86 @@ evalHoistedReducesGridCUDA slotBytes blkSz coopReduceBuf slotBase usedSinceSync 
               gDimE = toIntegral (_cudaThreadInfoGridDimX ti) :: e Int64
               blkE = fromIntegral (max 1 blkSz) :: e Int64
               gIters = (gDimE + blkE - 1) `quotient` blkE
-          items <-
-            mapM
-              ( \(jIdx, HoistedReduce vid mon _ rVar (b :: RawExpr bA) _ _) ->
-                  case lowerMonoidSpec mon of
-                    LoweredMonoid (_ :: Proxy bAcc) emptyM injectM combineM finalizeM ->
-                      withJanusType @bA @e $
-                        withJanusType @bAcc @e $ do
-                          let !fBody = compileExpr1 envBatch rVar b
-                              !combFn = compileLoweredCombine dEnv mon combineM
-                              slotIdx = (slotBase + jIdx) `mod` 8
-                              slotPtr =
-                                if slotIdx == 0
-                                  then coopReduceBuf
-                                  else ptrAdd coopReduceBuf (fromIntegral (slotIdx * slotBytes))
-                              partBuf = fromVoidPtr (toVoidPtr slotPtr) :: e (Ptr bAcc)
-                          accRef <- emptyM dEnv >>= newRef
-                          let stepFn k = do
-                                v <- fBody k
-                                cur <- readRef accRef
-                                inj <- injectM dEnv v
-                                nxt <- combFn cur inj
-                                writeRef accRef nxt
-                              phase1Fn = do
-                                wIn <- readRef accRef
-                                blkOut <- blockReduceValCUDA @bAcc blkSz (emptyM dEnv) combFn wIn
-                                whenM_ (tx `eq` 0) $ JM.pokeElemOff partBuf blkOut bid
-                              phase2Fn = do
-                                gRef <- emptyM dEnv >>= newRef
-                                rangeM 0 gIters $ \step -> do
-                                  let bIdx = tx + step * blkE
-                                  whenM_ (bIdx `lt` gDimE) $ do
-                                    pv <- JM.peekElemOff partBuf bIdx
-                                    cur <- readRef gRef
-                                    nxt <- combFn cur pv
-                                    writeRef gRef nxt
-                                gIn <- readRef gRef
-                                gOut <- blockReduceValCUDA @bAcc blkSz (emptyM dEnv) combFn gIn
-                                whenM_ (tx `eq` 0) $ JM.pokeElemOff partBuf gOut 0
-                              readFinFn = do
-                                finAcc <- JM.peekElemOff partBuf 0
-                                fin <- finalizeM dEnv finAcc
-                                pure (vid, SomeExp fin)
-                          pure (CUDAGridBatchItem stepFn phase1Fn phase2Fn readFinFn)
-              )
-              (zip [0 :: Int ..] batchHrs)
-          gridStride1D redDim $ \k ->
-            mapM_ (\it -> cgbStep it k) items
-          mapM_ cgbPhase1 items
-          syncGrid
-          whenM_ (bid `eq` 0) $
-            mapM_ cgbPhase2 items
-          syncGrid
-          boundPairs <- mapM cgbReadFin items
+              runBatchCore :: m [(Int, SomeExp e)]
+              runBatchCore = do
+                items <-
+                  mapM
+                    ( \(jIdx, HoistedReduce vid mon _ rVar (b :: RawExpr bA) _ _) ->
+                        case lowerMonoidSpec mon of
+                          LoweredMonoid (_ :: Proxy bAcc) emptyM injectM combineM finalizeM ->
+                            withJanusType @bA @e $
+                              withJanusType @bAcc @e $ do
+                                let !fBody = compileExpr1 envBatch rVar b
+                                    !combFn = compileLoweredCombine dEnv mon combineM
+                                    slotIdx = (slotBase + jIdx) `mod` 8
+                                    slotPtr =
+                                      if slotIdx == 0
+                                        then coopReduceBuf
+                                        else ptrAdd coopReduceBuf (fromIntegral (slotIdx * slotBytes))
+                                    partBuf = fromVoidPtr (toVoidPtr slotPtr) :: e (Ptr bAcc)
+                                accRef <- emptyM dEnv >>= newRef
+                                let stepFn k = do
+                                      v <- fBody k
+                                      cur <- readRef accRef
+                                      inj <- injectM dEnv v
+                                      nxt <- combFn cur inj
+                                      writeRef accRef nxt
+                                    phase1Fn = do
+                                      wIn <- readRef accRef
+                                      blkOut <- blockReduceValCUDA @bAcc blkSz (emptyM dEnv) combFn wIn
+                                      whenM_ (tx `eq` 0) $ JM.pokeElemOff partBuf blkOut bid
+                                    phase2Fn = do
+                                      gRef <- emptyM dEnv >>= newRef
+                                      rangeM 0 gIters $ \step -> do
+                                        let bIdx = tx + step * blkE
+                                        whenM_ (bIdx `lt` gDimE) $ do
+                                          pv <- JM.peekElemOff partBuf bIdx
+                                          cur <- readRef gRef
+                                          nxt <- combFn cur pv
+                                          writeRef gRef nxt
+                                      gIn <- readRef gRef
+                                      gOut <- blockReduceValCUDA @bAcc blkSz (emptyM dEnv) combFn gIn
+                                      whenM_ (tx `eq` 0) $ JM.pokeElemOff partBuf gOut 0
+                                    readFinFn = do
+                                      finAcc <- JM.peekElemOff partBuf 0
+                                      fin <- finalizeM dEnv finAcc
+                                      pure (vid, SomeExp fin)
+                                pure (CUDAGridBatchItem stepFn phase1Fn phase2Fn readFinFn)
+                    )
+                    (zip [0 :: Int ..] batchHrs)
+                gridStride1D redDim $ \k ->
+                  mapM_ (\it -> cgbStep it k) items
+                mapM_ cgbPhase1 items
+                syncGrid
+                whenM_ (bid `eq` 0) $
+                  mapM_ cgbPhase2 items
+                syncGrid
+                mapM cgbReadFin items
+          boundPairs <-
+            if null gs0
+              then runBatchCore
+              else do
+                cond <- evalHoistedGuardsCPU gs0 envBatch
+                let allocGuardRef :: HoistedReduce -> m (Int, SomeRef m e)
+                    allocGuardRef (HoistedReduce vid mon _ _ (_ :: RawExpr bA) _ _) =
+                      withJanusType @bA @e $ do
+                        r <- evalMonoidEmptyValE dEnv mon >>= newRef
+                        pure (vid, SomeRef r)
+                    writeGuardRef :: (Int, SomeRef m e) -> (Int, SomeExp e) -> m ()
+                    writeGuardRef (_, SomeRef (r :: Ref m e rA)) (_, SomeExp (v :: e vA)) =
+                      case eqT @rA @vA of
+                        Just Refl -> writeRef r v
+                        Nothing -> error "evalHoistedReducesGridCUDA: guarded ref type mismatch"
+                    readGuardRef :: (Int, SomeRef m e) -> m (Int, SomeExp e)
+                    readGuardRef (vid, SomeRef (r :: Ref m e rA)) =
+                      withJanusType @rA @e $ do
+                        v <- readRef r
+                        pure (vid, SomeExp v)
+                resRefs <- mapM allocGuardRef batchHrs
+                whenM_ cond $ do
+                  vals <- runBatchCore
+                  zipWithM_ writeGuardRef resRefs vals
+                mapM readGuardRef resRefs
           let nextSlotBase = (slotBase + batchLen) `mod` 8
               usedAfter = usedSinceSync + batchLen
               nxtLen = nextGridBatchLen restAfter
@@ -3336,11 +3389,6 @@ evalSTStmtsCUDACoopScoped scope stPlan kind pBlk syncSt extraBuf extraOff env in
               let i = tx + k * stride
               whenM_ (i `lt` nE) (body i)
 
-    syncIfHazard :: STSyncState -> IS.IntSet -> IS.IntSet -> m STSyncState
-    syncIfHazard st rSet wSet
-      | stHasHazard st rSet wSet = syncScope >> pure stSyncEmpty
-      | otherwise = pure st
-
     syncIfHazardLoc :: STSyncState -> IM.IntMap STAccessLoc -> IM.IntMap STAccessLoc -> m STSyncState
     syncIfHazardLoc st rMap wMap
       | stHasHazardLoc st rMap wMap = syncScope >> pure stSyncEmpty
@@ -3491,13 +3539,19 @@ evalSTStmtsCUDACoopScoped scope stPlan kind pBlk syncSt extraBuf extraOff env in
     evalOne = \case
       STNewRef rid (EReduce _ mon sh v bodyE :: RawExpr b) ->
         withJanusType @b @e $ do
-          _ <- syncIfHazard syncSt (exprReadMTabs bodyE) IS.empty
+          let rMap = stLocMapFromSet STLocArbitrary (exprReadMTabs bodyE)
+          st1 <- syncIfHazardLoc syncSt rMap IM.empty
           r <- newRef (scalarZeroE (Proxy @b))
           let env' = env {leSTRefs = IM.insert rid (SomeRef r) (leSTRefs env)}
-          case scope of
-            STCoopBlock0 -> cudaCoopSTReduce pBlk mon sh v bodyE rid env'
-            STCoopFullGrid coopBuf -> cudaCoopSTReduceGrid pBlk coopBuf mon sh v bodyE rid env'
-          pure (env', extraOff, stSyncEmpty, aliased)
+              nRed = sixEvalSize (leDimEnv env) sh
+          endSt <- case scope of
+            STCoopBlock0 -> cudaCoopSTReduce pBlk mon sh v bodyE rid env' >> pure stSyncEmpty
+            STCoopFullGrid coopBuf
+              | nRed <= min 512 (2 * blkSz) ->
+                  cudaCoopSTReduce pBlk mon sh v bodyE rid env'
+                    >> pure (stDowngradeSlices (stSyncMarkLoc st1 rMap IM.empty))
+              | otherwise -> cudaCoopSTReduceGrid pBlk coopBuf mon sh v bodyE rid env' >> pure stSyncEmpty
+          pure (env', extraOff, endSt, aliased)
       STNewRef rid (initE :: RawExpr b) ->
         withJanusType @b @e $ do
           let rMap = stLocMapFromSet STLocArbitrary (exprReadMTabs initE)
@@ -3506,11 +3560,17 @@ evalSTStmtsCUDACoopScoped scope stPlan kind pBlk syncSt extraBuf extraOff env in
           r <- newRef v
           pure (env {leSTRefs = IM.insert rid (SomeRef r) (leSTRefs env)}, extraOff, stDowngradeSlices (stSyncMarkLoc st1 rMap IM.empty), aliased)
       STWriteRef rid (EReduce _ mon sh v bodyE :: RawExpr b) -> do
-        _ <- syncIfHazard syncSt (exprReadMTabs bodyE) IS.empty
-        case scope of
-          STCoopBlock0 -> cudaCoopSTReduce pBlk mon sh v bodyE rid env
-          STCoopFullGrid coopBuf -> cudaCoopSTReduceGrid pBlk coopBuf mon sh v bodyE rid env
-        pure (env, extraOff, stSyncEmpty, aliased)
+        let rMap = stLocMapFromSet STLocArbitrary (exprReadMTabs bodyE)
+        st1 <- syncIfHazardLoc syncSt rMap IM.empty
+        let nRed = sixEvalSize (leDimEnv env) sh
+        endSt <- case scope of
+          STCoopBlock0 -> cudaCoopSTReduce pBlk mon sh v bodyE rid env >> pure stSyncEmpty
+          STCoopFullGrid coopBuf
+            | nRed <= min 512 (2 * blkSz) ->
+                cudaCoopSTReduce pBlk mon sh v bodyE rid env
+                  >> pure (stDowngradeSlices (stSyncMarkLoc st1 rMap IM.empty))
+            | otherwise -> cudaCoopSTReduceGrid pBlk coopBuf mon sh v bodyE rid env >> pure stSyncEmpty
+        pure (env, extraOff, endSt, aliased)
       STWriteRef rid (valE :: RawExpr b) ->
         withJanusType @b @e $ do
           let rMap = stLocMapFromSet STLocArbitrary (exprReadMTabs valE)
@@ -3630,11 +3690,17 @@ evalSTStmtsCUDACoopScoped scope stPlan kind pBlk syncSt extraBuf extraOff env in
                   pure ()
         pure (env, extraOff, stSyncMarkLoc st1 rMap wMap, aliased)
       STReduce mon sh v bodyE rid -> do
-        _ <- syncIfHazard syncSt (exprReadMTabs bodyE) IS.empty
-        case scope of
-          STCoopBlock0 -> cudaCoopSTReduce pBlk mon sh v bodyE rid env
-          STCoopFullGrid coopBuf -> cudaCoopSTReduceGrid pBlk coopBuf mon sh v bodyE rid env
-        pure (env, extraOff, stSyncEmpty, aliased)
+        let rMap = stLocMapFromSet STLocArbitrary (exprReadMTabs bodyE)
+        st1 <- syncIfHazardLoc syncSt rMap IM.empty
+        let nRed = sixEvalSize (leDimEnv env) sh
+        endSt <- case scope of
+          STCoopBlock0 -> cudaCoopSTReduce pBlk mon sh v bodyE rid env >> pure stSyncEmpty
+          STCoopFullGrid coopBuf
+            | nRed <= min 512 (2 * blkSz) ->
+                cudaCoopSTReduce pBlk mon sh v bodyE rid env
+                  >> pure (stDowngradeSlices (stSyncMarkLoc st1 rMap IM.empty))
+            | otherwise -> cudaCoopSTReduceGrid pBlk coopBuf mon sh v bodyE rid env >> pure stSyncEmpty
+        pure (env, extraOff, endSt, aliased)
       STContractUpdate (SomeSemiring (pSR :: Proxy sr)) mode sA sB sC tri -> do
         let (rMap, wMap) = stContractAccessLocs STSyncCUDA mode sA sB sC
         st1 <- syncIfHazardLoc syncSt rMap wMap
@@ -7095,7 +7161,10 @@ execCoopTiledGemmGridCUDA pSR hg meta rdL rdR wrO =
           oSN = getS outS (bsN meta)
           elemB = sizeOf (undefined :: a)
           smallOut = bDim * mDim * nDim <= 65536
+          medOut = bDim * mDim * nDim >= 65536 && mDim >= 64
           (tm, tn, bk)
+            | smallOut && medOut && elemB <= 4 = (4 :: Int, 2 :: Int, 16 :: Int)
+            | smallOut && medOut && elemB <= 8 = (4 :: Int, 2 :: Int, 8 :: Int)
             | smallOut && elemB <= 4 = (2 :: Int, 2 :: Int, 16 :: Int)
             | smallOut = (2 :: Int, 2 :: Int, 8 :: Int)
             | elemB <= 4 = (4 :: Int, 4 :: Int, 16 :: Int)
@@ -7541,16 +7610,44 @@ execContractTreeGridCUDA blkSz pSR hg spec rootTree prols writeRoot extraBaseOff
 -- pullbacks) and collapses nested 'AccumParFor' loops into a single 1D
 -- 'gridStride1D' sweep so 2D/batched scatter-adds saturate the entire GPU.
 {-# INLINABLE execAccumStmtsGridCUDA #-}
+-- | Hoist loop-invariant 'EReduce' expressions out of consecutive serial
+-- 'AccumWrite' statements in 'execAccumStmtsGridCUDA' (so reverse-AD gradients
+-- accumulated into small parameter tensors execute all large reductions across
+-- the full GPU grid rather than serially on thread 0).
+hoistAccumWritesInvariantReduces ::
+  forall i a.
+  (TensorScalar a) =>
+  DimEnv ->
+  [AccumStmt i a] ->
+  ([HoistedReduce], [AccumStmt i a])
+hoistAccumWritesInvariantReduces dEnv writes =
+  let elemB = sizeOf (undefined :: a)
+      synBs =
+        [ SomeClusterBinding (rawExprDigest valE) (-210000 - idx) False 1 elemB valE
+        | (idx, AccumWrite _ valE) <- zip [0 :: Int ..] writes
+        ]
+      (hReds, synBs') = hoistBindingsInvariantReduces dEnv (-1) 1 synBs
+      replaceWrite :: AccumStmt i a -> SomeClusterBinding -> AccumStmt i a
+      replaceWrite (AccumWrite ix _) (SomeClusterBinding _ _ _ _ _ (valE' :: RawExpr b)) =
+        case eqT @a @b of
+          Just Refl -> AccumWrite ix valE'
+          Nothing -> error "hoistAccumWritesInvariantReduces: type mismatch"
+      replaceWrite st _ = st
+   in (hReds, zipWith replaceWrite writes synBs')
+
 execAccumStmtsGridCUDA ::
   forall i a m e.
   (CmdCUDA m e, TensorScalar a) =>
+  Int -> -- slotBytes (coopReduceSlotBytes cfg)
+  Int -> -- blkSz
+  e (Ptr Word8) -> -- coopReduceBuf
   DimEnv ->
   MonoidSpec a ->
   CUDABufRef ->
   LowerEnv m e ->
   [AccumStmt i a] ->
   m ()
-execAccumStmtsGridCUDA dEnv mon outRef = go
+execAccumStmtsGridCUDA slotBytes blkSz coopReduceBuf dEnv mon outRef = go
   where
     -- Peel nested single-statement AccumParFor chains into a flat list of
     -- (varId, dimSize) dimensions plus the inner body.
@@ -7580,7 +7677,7 @@ execAccumStmtsGridCUDA dEnv mon outRef = go
            in bindFlatDims rest nextRem (eAcc {leIxVars = IM.insert v coord (leIxVars eAcc)})
 
     go _ [] = pure ()
-    go env (s : rest) = do
+    go env stms@(s : rest) = do
       case s of
         AccumParFor sh v body -> do
           let nSrc = sixEvalSize dEnv sh
@@ -7597,15 +7694,29 @@ execAccumStmtsGridCUDA dEnv mon outRef = go
                           gridStride1D totalN $ \flatIdx ->
                             let env' = bindFlatDims dimsRev flatIdx env
                              in execAccumBodyCUDA mon outRef env' innerBody
+          unless (null rest) syncGrid
+          go env rest
         AccumWhen c body -> do
           cond <- evalExprE env c
           whenM_ cond (go env body)
-        other -> do
+          unless (null rest) syncGrid
+          go env rest
+        AccumWrite {} -> do
+          let (writes, restAfter) = span (\case AccumWrite {} -> True; _ -> False) stms
+              (hReds, writes') = hoistAccumWritesInvariantReduces dEnv writes
+              hasGridHoist = any (isGridHoistedReduce dEnv blkSz) hReds
+          envH <-
+            if null hReds
+              then pure env
+              else
+                if hasGridHoist
+                  then evalHoistedReducesGridCUDA slotBytes blkSz coopReduceBuf 0 0 hReds env
+                  else evalHoistedReducesCUDA blkSz hReds env
           (tid0, _) <- globalThreadId1D
           whenM_ (tid0 `eq` 0) $
-            execAccumBodySerialCUDA mon outRef env [other]
-      unless (null rest) syncGrid
-      go env rest
+            execAccumBodySerialCUDA mon outRef envH writes'
+          unless (null restAfter) syncGrid
+          go env restAfter
 
 -- | Cooperative grid-wide (or single-CTA @blockIdx.x == 0@ when @isB0@)
 -- execution of an 'NIterate' / 'ClusterIterate' loop entirely on the GPU using
@@ -8144,7 +8255,12 @@ execClusterGridCUDA kind cfg dEnv blkSz coopReduceBuf initSlotBase stepExtraOff 
                       pure ()
        in execAssocScanGridCUDA @elemA dEnv blkSz mon nElems readSrc writeDst stepExtraOff env
     ClusterScatter _ _ nSrc srcVar preBs scats -> do
-      let initScat :: SomeScatterOp -> m ()
+      let (hReds, preBs', scats') =
+            if nSrc <= 1
+              then hoistScatterInvariantReduces dEnv preBs scats
+              else ([], preBs, scats)
+          hasGridHoist = any (isGridHoistedReduce dEnv blkSz) hReds
+          initScat :: SomeScatterOp -> m ()
           initScat (SomeScatterOp sDig sMon _ nDst _ _ (_ :: RawExpr scA)) =
             withJanusType @scA @e $ do
               let physDst = digestPhysicalSize env sDig nDst
@@ -8159,20 +8275,27 @@ execClusterGridCUDA kind cfg dEnv blkSz coopReduceBuf initSlotBase stepExtraOff 
               if nSrc <= 1
                 then serialUpdateDigestElemE @scA sMon env1 sDig dstOrd val
                 else atomicUpdateDigestElemE @scA sMon env1 sDig dstOrd val
-      mapM_ initScat scats
+      mapM_ initScat scats'
       syncGrid
       if nSrc <= 1
         then do
+          let envIx0 = env {leIxVars = IM.insert srcVar (0 :: e Int64) (leIxVars env)}
+          envH <-
+            if null hReds
+              then pure envIx0
+              else
+                if hasGridHoist
+                  then evalHoistedReducesGridCUDA (coopReduceSlotBytes cfg) blkSz coopReduceBuf initSlotBase 0 hReds envIx0
+                  else evalHoistedReducesCUDA blkSz hReds envIx0
           (tid0, _) <- globalThreadId1D
           whenM_ ((tid0 `eq` 0) `land` (fromIntegral nSrc `eq` (1 :: e Int64))) $ do
-            let env0 = env {leIxVars = IM.insert srcVar (0 :: e Int64) (leIxVars env)}
-            env1 <- evalClusterBindings env0 (0 :: e Int64) preBs
-            mapM_ (applyScat env1) scats
+            env1 <- evalClusterBindings envH (0 :: e Int64) preBs'
+            mapM_ (applyScat env1) scats'
         else
           gridStride1D nSrc $ \j -> do
             let env0 = env {leIxVars = IM.insert srcVar j (leIxVars env)}
-            env1 <- evalClusterBindings env0 j preBs
-            mapM_ (applyScat env1) scats
+            env1 <- evalClusterBindings env0 j preBs'
+            mapM_ (applyScat env1) scats'
     ClusterContract _ dig sVar isMan (SomeSemiring (pSR :: Proxy sr)) spec tree _ _ ixVar prols postBs _ ->
       let hg = fromContractSpec dEnv spec
           writeRoot outIdx val = do
@@ -8192,7 +8315,7 @@ execClusterGridCUDA kind cfg dEnv blkSz coopReduceBuf initSlotBase stepExtraOff 
         z <- evalMonoidEmptyValE dEnv mon
         gridStride1D physN $ \k -> JM.pokeElemOff outP z k
         syncGrid
-        execAccumStmtsGridCUDA dEnv mon (BufDigest dig) env stms
+        execAccumStmtsGridCUDA (coopReduceSlotBytes cfg) blkSz coopReduceBuf dEnv mon (BufDigest dig) env stms
     ClusterRunST _ (pStA :: Proxy stA) dig sVar isMan sh nElems _ (STProgram stms resId) inits ixVar postBs _ -> do
       let directCand = if isMan && isNothing (digestLayoutInfo env dig) then IM.singleton resId dig else IM.empty
           stPlan = analyzeSTMTabPlan stms directCand
@@ -8622,7 +8745,17 @@ clusterGridAccess cfg dEnv blkSz extraBaseOff digMeta bankMap plan envBase stepI
            in if isB0
                 then (extraUnbounded, extraUnbounded, Nothing, Set.empty, False, True)
                 else (extraUnbounded <> [GMRCoopRed], extraUnbounded <> [GMRCoopRed], Nothing, Set.empty, False, False)
-        _ -> (extraRegion, extraRegion, Nothing, Set.empty, False, False)
+        ClusterRunAccum {} ->
+          let exReg = extraRegion <> [GMRCoopRed]
+           in (exReg, exReg, Nothing, Set.empty, False, False)
+        ClusterScatter _ _ nSrc _ preBs scats ->
+          let (hReds, _, _) =
+                if nSrc <= 1
+                  then hoistScatterInvariantReduces dEnv preBs scats
+                  else ([], preBs, scats)
+              hasGridHoist = any (isGridHoistedReduce dEnv blkSz) hReds
+              exReg = if hasGridHoist then extraRegion <> [GMRCoopRed] else extraRegion
+           in (exReg, exReg, Nothing, Set.empty, False, False)
    in GridStageAccess
         { gsaReadDigs = readMap,
           gsaWriteDigs = writeMap,
@@ -8758,7 +8891,11 @@ clusterIsSingleLaunchCUDA cfg dEnv envSpec = \case
   ClusterScanSeq {} -> True
   ClusterAssocScan _ _ _ nElems _ _ _ _ _ _ _ _ _ _ ->
     nElems <= max 4 (min 1024 (nextPow2 (max 4 (cudaBlockSize cfg))))
-  ClusterScatter _ _ nSrc _ _ _ -> nSrc <= 1
+  ClusterScatter _ _ nSrc _ preBs scats ->
+    nSrc <= 1
+      && let (hReds, _, _) = hoistScatterInvariantReduces dEnv preBs scats
+             hasHugeHoist = any (\(HoistedReduce _ _ rSh _ _ _ _) -> sixEvalSize dEnv rSh >= 2048) hReds
+          in not (hasHugeHoist && cudaBlockSize cfg >= 32)
   ClusterContract _ _ _ _ _ spec tree _ _ _ prols postBs _ ->
     IM.null prols && null postBs && contractTreeIsSingleLaunchCUDA cfg dEnv spec tree
   ClusterRunAccum {} -> False

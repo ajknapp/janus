@@ -84,7 +84,7 @@ import Data.Typeable (Typeable, eqT)
 import Data.Word (Word16, Word32, Word64)
 import Foreign.Ptr (Ptr)
 import Foreign.Storable (Storable (sizeOf))
-import GHC.TypeNats (KnownNat, natVal)
+import GHC.TypeNats (KnownNat, SomeNat (..), natVal, someNatVal)
 import Janus.Backend.C.CUDA
   ( CUDAThreadInfo (..),
     CmdAsyncCopy (..),
@@ -1609,11 +1609,15 @@ monoidSupportsWarpShfl _ =
                 Just Refl -> True
                 Nothing -> case eqT @acc @(SIMDPair Double Double) of
                   Just Refl -> True
-                  Nothing -> case eqT @acc @(Complex Float) of
+                  Nothing -> case eqT @acc @(SIMDPair Float Int64) of
                     Just Refl -> True
-                    Nothing -> case eqT @acc @(Complex Double) of
+                    Nothing -> case eqT @acc @(SIMDPair Double Int64) of
                       Just Refl -> True
-                      Nothing -> False
+                      Nothing -> case eqT @acc @(Complex Float) of
+                        Just Refl -> True
+                        Nothing -> case eqT @acc @(Complex Double) of
+                          Just Refl -> True
+                          Nothing -> False
 
 -- | Warp-level synchronous butterfly reduction using @__shfl_down_sync@
 -- across all 32 lanes of a warp. Supports all native hardware shuffle scalars
@@ -1642,14 +1646,18 @@ cudaWarpReduceVal combineM v0 =
             Nothing -> case eqT @acc @Word64 of
               Just Refl -> (,) True <$> shflReduceScalar v0
               Nothing -> case eqT @acc @(SIMDPair Float Float) of
-                Just Refl -> (,) True <$> shflReducePair @Float v0
+                Just Refl -> (,) True <$> shflReducePair @Float @Float v0
                 Nothing -> case eqT @acc @(SIMDPair Double Double) of
-                  Just Refl -> (,) True <$> shflReducePair @Double v0
-                  Nothing -> case eqT @acc @(Complex Float) of
-                    Just Refl -> (,) True <$> shflReduceComplex @Float v0
-                    Nothing -> case eqT @acc @(Complex Double) of
-                      Just Refl -> (,) True <$> shflReduceComplex @Double v0
-                      Nothing -> pure (False, v0)
+                  Just Refl -> (,) True <$> shflReducePair @Double @Double v0
+                  Nothing -> case eqT @acc @(SIMDPair Float Int64) of
+                    Just Refl -> (,) True <$> shflReducePair @Float @Int64 v0
+                    Nothing -> case eqT @acc @(SIMDPair Double Int64) of
+                      Just Refl -> (,) True <$> shflReducePair @Double @Int64 v0
+                      Nothing -> case eqT @acc @(Complex Float) of
+                        Just Refl -> (,) True <$> shflReduceComplex @Float v0
+                        Nothing -> case eqT @acc @(Complex Double) of
+                          Just Refl -> (,) True <$> shflReduceComplex @Double v0
+                          Nothing -> pure (False, v0)
   where
     fullMask = 0xffffffff :: e Word32
     deltas = [16, 8, 4, 2, 1 :: Int32]
@@ -1667,20 +1675,21 @@ cudaWarpReduceVal combineM v0 =
           go nxt ds
 
     shflReducePair ::
-      forall s.
-      (acc ~ SIMDPair s s, TensorScalar s, CmdWarpShuffle m e s) =>
-      e (SIMDPair s s) ->
-      m (e (SIMDPair s s))
+      forall s1 s2.
+      (acc ~ SIMDPair s1 s2, TensorScalar s1, TensorScalar s2, CmdWarpShuffle m e s1, CmdWarpShuffle m e s2) =>
+      e (SIMDPair s1 s2) ->
+      m (e (SIMDPair s1 s2))
     shflReducePair val0 =
-      withJanusType @s @e $
-        let go :: e (SIMDPair s s) -> [Int32] -> m (e (SIMDPair s s))
-            go acc [] = pure acc
-            go acc (d : ds) = do
-              o1 <- shflDownSync fullMask (fstPair acc) (fromIntegral d)
-              o2 <- shflDownSync fullMask (sndPair acc) (fromIntegral d)
-              nxt <- combineM acc (mkPair o1 o2)
-              go nxt ds
-         in go val0 deltas
+      withJanusType @s1 @e $
+        withJanusType @s2 @e $
+          let go :: e (SIMDPair s1 s2) -> [Int32] -> m (e (SIMDPair s1 s2))
+              go acc [] = pure acc
+              go acc (d : ds) = do
+                o1 <- shflDownSync fullMask (fstPair acc) (fromIntegral d)
+                o2 <- shflDownSync fullMask (sndPair acc) (fromIntegral d)
+                nxt <- combineM acc (mkPair o1 o2)
+                go nxt ds
+           in go val0 deltas
 
     shflReduceComplex ::
       forall s.
@@ -1723,14 +1732,18 @@ cudaWarpScanInclusiveVal combineM lane v0 =
               Nothing -> case eqT @acc @Word64 of
                 Just Refl -> (,) True <$> shflScanScalar v0
                 Nothing -> case eqT @acc @(SIMDPair Float Float) of
-                  Just Refl -> (,) True <$> shflScanPair @Float v0
+                  Just Refl -> (,) True <$> shflScanPair @Float @Float v0
                   Nothing -> case eqT @acc @(SIMDPair Double Double) of
-                    Just Refl -> (,) True <$> shflScanPair @Double v0
-                    Nothing -> case eqT @acc @(Complex Float) of
-                      Just Refl -> (,) True <$> shflScanComplex @Float v0
-                      Nothing -> case eqT @acc @(Complex Double) of
-                        Just Refl -> (,) True <$> shflScanComplex @Double v0
-                        Nothing -> pure (False, v0)
+                    Just Refl -> (,) True <$> shflScanPair @Double @Double v0
+                    Nothing -> case eqT @acc @(SIMDPair Float Int64) of
+                      Just Refl -> (,) True <$> shflScanPair @Float @Int64 v0
+                      Nothing -> case eqT @acc @(SIMDPair Double Int64) of
+                        Just Refl -> (,) True <$> shflScanPair @Double @Int64 v0
+                        Nothing -> case eqT @acc @(Complex Float) of
+                          Just Refl -> (,) True <$> shflScanComplex @Float v0
+                          Nothing -> case eqT @acc @(Complex Double) of
+                            Just Refl -> (,) True <$> shflScanComplex @Double v0
+                            Nothing -> pure (False, v0)
   where
     fullMask = 0xffffffff :: e Word32
     deltas = [1, 2, 4, 8, 16 :: Int32]
@@ -1752,23 +1765,24 @@ cudaWarpScanInclusiveVal combineM lane v0 =
           go nxt ds
 
     shflScanPair ::
-      forall s.
-      (acc ~ SIMDPair s s, TensorScalar s, CmdWarpShuffle m e s) =>
-      e (SIMDPair s s) ->
-      m (e (SIMDPair s s))
+      forall s1 s2.
+      (acc ~ SIMDPair s1 s2, TensorScalar s1, TensorScalar s2, CmdWarpShuffle m e s1, CmdWarpShuffle m e s2) =>
+      e (SIMDPair s1 s2) ->
+      m (e (SIMDPair s1 s2))
     shflScanPair val0 =
-      withJanusType @s @e $
-        let go acc [] = pure acc
-            go acc (d : ds) = do
-              o1 <- shflUpSync fullMask (fstPair acc) (fromIntegral d)
-              o2 <- shflUpSync fullMask (sndPair acc) (fromIntegral d)
-              accRef <- newRef acc
-              whenM_ (lane `ge` fromIntegral d) $ do
-                comb <- combineM (mkPair o1 o2) acc
-                writeRef accRef comb
-              nxt <- readRef accRef
-              go nxt ds
-         in go val0 deltas
+      withJanusType @s1 @e $
+        withJanusType @s2 @e $
+          let go acc [] = pure acc
+              go acc (d : ds) = do
+                o1 <- shflUpSync fullMask (fstPair acc) (fromIntegral d)
+                o2 <- shflUpSync fullMask (sndPair acc) (fromIntegral d)
+                accRef <- newRef acc
+                whenM_ (lane `ge` fromIntegral d) $ do
+                  comb <- combineM (mkPair o1 o2) acc
+                  writeRef accRef comb
+                nxt <- readRef accRef
+                go nxt ds
+           in go val0 deltas
 
     shflScanComplex ::
       forall s.
@@ -1871,34 +1885,67 @@ cudaWarpBlockScanAccWithBlk blkDim emptyM combineM pCap tid valIn =
                 syncBlockSmem
                 readRef outRef
           else
-            withSharedArray pCap $ \(sA :: e (Ptr acc)) ->
-              withSharedArray pCap $ \(sB :: e (Ptr acc)) -> do
-                whenM_ (tid `lt` capE) $
-                  pokeElemOff sA valIn tid
-                syncBlock
-                let offsets = takeWhile (< cap) (iterate (* 2) (1 :: Int))
-                    goSteps inA [] = pure inA
-                    goSteps inA (off : rest) = do
-                      let srcS = if inA then sA else sB
-                          dstS = if inA then sB else sA
-                      whenM_ (tid `lt` capE) $ do
-                        cur <- peekElemOff srcS tid
-                        ifThenElseM_
-                          (tid `ge` fromIntegral off)
-                          ( do
-                              prev <- peekElemOff srcS (tid - fromIntegral off)
-                              comb <- combineM prev cur
-                              pokeElemOff dstS comb tid
-                          )
-                          (pokeElemOff dstS cur tid)
-                      syncBlock
-                      goSteps (not inA) rest
-                finalInA <- goSteps True offsets
-                outRef <- newRef valIn
-                whenM_ (tid `lt` capE) $
-                  (if finalInA then peekElemOff sA tid else peekElemOff sB tid) >>= writeRef outRef
-                syncBlockSmem
-                readRef outRef
+            let offsets = takeWhile (< cap) (iterate (* 2) (1 :: Int))
+             in if sizeOf (undefined :: acc) > 16 && length offsets > 1
+                  then case someNatVal (fromIntegral (2 * cap)) of
+                    SomeNat pTwoCap ->
+                      withSharedArray pTwoCap $ \(sBuf :: e (Ptr acc)) -> do
+                        whenM_ (tid `lt` capE) $
+                          pokeElemOff sBuf valIn tid
+                        syncBlock
+                        srcBaseRef <- newRef (0 :: e Int64)
+                        offRef <- newRef (1 :: e Int64)
+                        rangeM 0 (fromIntegral (length offsets) :: e Int64) $ \_ -> do
+                          srcBase <- readRef srcBaseRef
+                          let dstBase = capE - srcBase
+                          off <- readRef offRef
+                          whenM_ (tid `lt` capE) $ do
+                            cur <- peekElemOff sBuf (srcBase + tid)
+                            ifThenElseM_
+                              (tid `ge` off)
+                              ( do
+                                  prev <- peekElemOff sBuf (srcBase + tid - off)
+                                  comb <- combineM prev cur
+                                  pokeElemOff sBuf comb (dstBase + tid)
+                              )
+                              (pokeElemOff sBuf cur (dstBase + tid))
+                          syncBlock
+                          writeRef srcBaseRef dstBase
+                          writeRef offRef (off + off)
+                        finBase <- readRef srcBaseRef
+                        outRef <- newRef valIn
+                        whenM_ (tid `lt` capE) $
+                          peekElemOff sBuf (finBase + tid) >>= writeRef outRef
+                        syncBlockSmem
+                        readRef outRef
+                  else
+                    withSharedArray pCap $ \(sA :: e (Ptr acc)) ->
+                      withSharedArray pCap $ \(sB :: e (Ptr acc)) -> do
+                        whenM_ (tid `lt` capE) $
+                          pokeElemOff sA valIn tid
+                        syncBlock
+                        let goSteps inA [] = pure inA
+                            goSteps inA (off : rest) = do
+                              let srcS = if inA then sA else sB
+                                  dstS = if inA then sB else sA
+                              whenM_ (tid `lt` capE) $ do
+                                cur <- peekElemOff srcS tid
+                                ifThenElseM_
+                                  (tid `ge` fromIntegral off)
+                                  ( do
+                                      prev <- peekElemOff srcS (tid - fromIntegral off)
+                                      comb <- combineM prev cur
+                                      pokeElemOff dstS comb tid
+                                  )
+                                  (pokeElemOff dstS cur tid)
+                              syncBlock
+                              goSteps (not inA) rest
+                        finalInA <- goSteps True offsets
+                        outRef <- newRef valIn
+                        whenM_ (tid `lt` capE) $
+                          (if finalInA then peekElemOff sA tid else peekElemOff sB tid) >>= writeRef outRef
+                        syncBlockSmem
+                        readRef outRef
 
 --------------------------------------------------------------------------------
 -- 6. Coalesced 128-bit Vectorized Global Copy (float4 / double2)

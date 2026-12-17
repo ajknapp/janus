@@ -1,3 +1,4 @@
+{-# LANGUAGE DeriveGeneric #-}
 {-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE ConstraintKinds #-}
 {-# LANGUAGE DataKinds #-}
@@ -55,6 +56,7 @@ import Data.Proxy (Proxy (..))
 import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (eqT)
 import Foreign.Storable (Storable (sizeOf))
+import qualified GHC.Generics as G
 import Janus.Backend.C.Hardware (HardwareProfile (..), defaultCPUProfile)
 import Janus.Tensor.Algebra
   ( MaxT (..),
@@ -93,6 +95,8 @@ import Janus.Tensor.IR
     STTriMask (..),
     STUpdateMode (..),
     Tab,
+    mkPairE,
+    sndPairE,
   )
 import Janus.Tensor.Index (IxFin, IxProd, IxSet (..), IxUnit, sixStaticSize)
 import Janus.Tensor.Lower.CPU.BLIS (TriDiag (..), TriSide (..), TriTrans (..), TriUplo (..))
@@ -292,7 +296,36 @@ calibratedBlockSizeInt :: forall i a. (IxSet i, TensorScalar a) => Int
 calibratedBlockSizeInt =
   let staticN = fromMaybe 0 (sixStaticSize (six @i))
       nb = solvePhase3LinalgBlockSize (HWProfileCPU defaultCPUProfile) staticN (sizeOf (undefined :: a))
-   in max 16 nb
+   in if staticN >= 1024
+        then max 64 nb
+        else
+          if staticN >= 256
+            then max 32 nb
+            else max 16 nb
+
+-- | Runtime block size aligned to CUDA's @TILE_K=16@ and CPU BLIS panels for
+-- both static and dynamic ('IxDyn') matrix dimensions.
+dynamicBlockSizeE :: forall i a. (IxSet i, TensorScalar a) => Expr Int64 -> Expr Int64
+dynamicBlockSizeE nE =
+  let nbBase = lit (fromIntegral (calibratedBlockSizeInt @i @a))
+   in select
+        (nE .>= 1024)
+        (select (nbBase .> 64) nbBase 64)
+        (select (nE .>= 256) (select (nbBase .> 32) nbBase 32) nbBase)
+
+-- | Single-pass associative\/commutative @(maxAbs, rowIdx)@ carrier for
+-- parallel partial-pivoting 'reduceST' in 'luFactorBlockedST' (stores as
+-- @SIMDPair r Int64@ using hardware CUDA @__shfl_down_sync@).
+data ArgMaxPivot a = ArgMaxPivot !(Expr a) !(Expr Int64)
+  deriving (G.Generic)
+
+instance (TensorScalar a, Ord a, Num a, Show a) => Semigroup (ArgMaxPivot a) where
+  ArgMaxPivot v1 i1 <> ArgMaxPivot v2 i2 =
+    let take1 = (i2 .< 0) .|| ((i1 .>= 0) .&& ((v1 .> v2) .|| ((v1 .== v2) .&& (i1 .<= i2))))
+     in ArgMaxPivot (select take1 v1 v2) (select take1 i1 i2)
+
+instance (TensorScalar a, Ord a, Num a, Show a) => Monoid (ArgMaxPivot a) where
+  mempty = ArgMaxPivot (lit (-1)) (lit (-1))
 
 isSmallStatic :: forall i a. (IxSet i, TensorScalar a) => Bool
 isSmallStatic =
@@ -403,7 +436,11 @@ trsmBlockedST side uplo trans diag aTab bTab
                       let d = readA col col
                        in select (l1NormE d .> 0) (s / d) 0
               writeMat2 xMut i col res
-    if isSmallStatic @k @a
+    let isSmallTrsm =
+          case sixStaticSize (six @k) of
+            Just sn -> sn <= max 64 (calibratedBlockSizeInt @k @a)
+            Nothing -> False
+    if isSmallTrsm
       then case side of
         SideLeft -> panelLeftWith (readTabOp trans aTab) 0 mE
         SideRight -> panelRightWith (readTabOp trans aTab) 0 nE
@@ -619,8 +656,8 @@ luFactorBlockedST aTab =
     luMut <- newMTab aTab
     permMut <- newMTab (forIx @n ixOrd)
     let nE = shapeSize @n
-        nbE = lit (fromIntegral (calibratedBlockSizeInt @n @a))
-        nBlks = (nE + nbE - 1) `quotT` nbE
+    nbE <- letValST (dynamicBlockSizeE @n @a nE)
+    let nBlks = (nE + nbE - 1) `quotT` nbE
     if isSmallStatic @n @a
       then
         forRangeST 0 nE $ \k -> do
@@ -663,17 +700,16 @@ luFactorBlockedST aTab =
           r0 <- letValST (k0 + curK)
           remN <- letValST (nE - r0)
           -- 1. Unblocked GETF2 on panel columns [k0 .. r0)
+          pivPairRef <- newTRef (mkPairE (lit (-1 :: RealPart a)) (lit (0 :: Int64)))
           forRangeST 0 curK $ \j -> do
             k <- letValST (k0 + j)
-            pivRef <- newTRef k
-            maxRef <- newTRef (l1NormE (readMat2 luMut k k))
-            forRangeST (k + 1) nE $ \r -> do
-              let av = l1NormE (readMat2 luMut r k)
-              curMax <- readTRef maxRef
-              whenST (av .> curMax) $ do
-                writeTRef maxRef av
-                writeTRef pivRef r
-            piv <- readTRef pivRef
+            reduceST @(ArgMaxPivot (RealPart a)) @n pivPairRef $ \rIx ->
+              let r = ixOrd rIx
+                  av = select (r .>= k) (l1NormE (readMat2 luMut r k)) (lit (-1))
+               in ArgMaxPivot av r
+            pivPair <- readTRef pivPairRef
+            let pivIdx = sndPairE pivPair
+            piv <- letValST (select (pivIdx .>= k) pivIdx k)
             writeMTab ipivMut (IxOrd j) piv
             whenST (piv ./= k) $ do
               pk <- readMTab permMut (IxOrd k)
