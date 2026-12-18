@@ -72,6 +72,18 @@ import Janus.Backend.C.Hardware
   )
 import Janus.CBits.HiGHS (HighsSense (..), HighsSolveStatus (..))
 import Janus.Tensor.Algebra (TensorScalar (..))
+import Janus.Tensor.Compile.Algebra.GraphDecomp
+  ( CospanF (..),
+    CospanTree (..),
+    DagView (..),
+    RepeatSpec (..),
+    decomposeDag,
+    defaultDecompConfig,
+  )
+import Janus.Tensor.Compile.Algebra.Lattice
+  ( Interval (..),
+    intRange,
+  )
 import Janus.Tensor.Compile.Cluster
   ( FusedCluster (..),
     SeqScanStep (..),
@@ -135,6 +147,7 @@ import Janus.Tensor.Compile.ILP.Solver
     addRowEq,
     addRowGe,
     addRowLe,
+    cutGe,
     cutLe,
     setVarHint,
     solveMILPWithLazyCuts,
@@ -1109,7 +1122,8 @@ data Phase1Vars s = Phase1Vars
     pvZeroCopyTr :: !(IM.IntMap [(Int, [Int], VarId s)]), -- EMZeroCopyAlias N-D layout-matching transpose
     pvRootDPS :: !(IM.IntMap (Int, [(Digest, Int, Int)], VarId s)), -- EMZeroCopyAlias root-slice DPS
     pvSTHandoff :: !(Map.Map (Int, Int) (VarId s)), -- EMZeroCopyAlias in-place ST handoff
-    pvLargeDomGroups :: ![[Int]] -- domain groups with |grp| > 10 for exact lazy triangle cuts
+    pvLargeDomGroups :: ![[Int]], -- domain groups with |grp| > 10 for exact lazy triangle cuts
+    pvConflictAnchors :: ![(Int, Int)] -- same-component conflicting anchor pairs enforced via Big-M-free lazy multicuts
   }
 
 -- | Anchor category for mutual-exclusion checks within a shared domain.
@@ -1485,20 +1499,33 @@ buildPhase1MILP cfg fg = do
          in foldl' step IM.empty (map fgnId nodes)
       baseEstPiMap =
         let step acc nid =
-              let nonClusPreds =
-                    [ fgeSrc e
-                      | e <- IM.findWithDefault [] nid inEdgeAdj,
-                        not (fgeCanCluster e),
-                        not (baseEdgeCanInline e),
-                        fgnKind (fgNodes fg IM.! fgeSrc e) /= NKInput
-                    ]
-                  lo = case nonClusPreds of
-                    [] -> 0 :: Int
-                    ps -> min maxRank (1 + maximum [IM.findWithDefault 0 p acc | p <- ps])
+              let lo =
+                    foldl'
+                      ( \best e ->
+                          let p = fgeSrc e
+                           in if fgnKind (fgNodes fg IM.! p) == NKInput
+                                then best
+                                else
+                                  let pLo = IM.findWithDefault 0 p acc
+                                      inc = if not (fgeCanCluster e) && not (baseEdgeCanInline e) then 1 else 0
+                                   in min maxRank (max best (pLo + inc))
+                      )
+                      (0 :: Int)
+                      (IM.findWithDefault [] nid inEdgeAdj)
                in IM.insert nid lo acc
          in foldl' step IM.empty (map fgnId nodes)
       (_, deferBreakEdges) =
         let maxDeferSpan = 4 :: Int
+            maxNonInputPredBytes nid =
+              foldl'
+                ( \acc ie ->
+                    let pN = fgNodes fg IM.! fgeSrc ie
+                     in if fgnKind pN == NKInput
+                          then acc
+                          else max acc (fgnNumElems pN * fgnElemBytes pN)
+                )
+                (0 :: Int)
+                (IM.findWithDefault [] nid inEdgeAdj)
             step (spanMap, breaks) nid =
               let dstN = fgNodes fg IM.! nid
                   dstPi = IM.findWithDefault 0 nid baseEstPiMap
@@ -1507,15 +1534,26 @@ buildPhase1MILP cfg fg = do
                         srcN = fgNodes fg IM.! srcId
                         srcPi = IM.findWithDefault 0 srcId baseEstPiMap
                         srcSpan = IM.findWithDefault 0 srcId spanMap
-                     in if fgeCanCluster e && fgnKind srcN == NKFor && fgnKind dstN == NKFor && not (fgnIsContigView srcN)
+                        srcBytes = fgnNumElems srcN * fgnElemBytes srcN
+                        shrinksLargeInput =
+                          dstPi > srcPi
+                            && srcBytes > 0
+                            && maxNonInputPredBytes srcId >= 2 * srcBytes
+                     in if fgeCanCluster e && not (fgnIsContigView srcN) && fgnKind srcN /= NKInput
                           then
-                            if dstPi > srcPi
-                              then
-                                let cand = srcSpan + 1
-                                 in if cand >= maxDeferSpan
-                                      then (bestSpan, Set.insert (srcId, nid) brk)
-                                      else (max bestSpan cand, brk)
-                              else (max bestSpan srcSpan, brk)
+                            if dstPi - srcPi >= maxDeferSpan || shrinksLargeInput
+                              then (bestSpan, Set.insert (srcId, nid) brk)
+                              else
+                                if fgnKind srcN == NKFor && fgnKind dstN == NKFor
+                                  then
+                                    if dstPi > srcPi
+                                      then
+                                        let cand = srcSpan + 1
+                                         in if cand >= maxDeferSpan
+                                              then (bestSpan, Set.insert (srcId, nid) brk)
+                                              else (max bestSpan cand, brk)
+                                      else (max bestSpan srcSpan, brk)
+                                  else (bestSpan, brk)
                           else (bestSpan, brk)
                   (mySpan, breaks') = foldl' goEdge (0, breaks) (IM.findWithDefault [] nid inEdgeAdj)
                in (IM.insert nid mySpan spanMap, breaks')
@@ -1627,31 +1665,98 @@ buildPhase1MILP cfg fg = do
             else addContVar 0.0 1.0 0.0
     pure (nid, v)
 
-  -- Tight longest-path lower bound estPi(u) along strictly mandatory edges
-  -- (non-clusterable, non-inlinable, non-input predecessors) to tighten LP relaxations.
-  let estPiMap =
+  -- Exact forward/backward Galois Interval rank bounds [estPi(u), lstPi(u)]
+  -- along strictly mandatory edges (non-clusterable, non-inlinable, non-row-local,
+  -- non-assoc-unpack, non-input predecessors) for tight per-edge local Big-Ms.
+  let edgeAssocUnpackOk e =
+        let srcN = fgNodes fg IM.! fgeSrc e
+            dstN = fgNodes fg IM.! fgeDst e
+         in fgnKind srcN == NKAssocScan
+              && fgnKind dstN == NKFor
+              && not (IS.member (fgeSrc e) rootIds)
+              && length (IM.findWithDefault [] (fgeSrc e) outAdjAll) == 1
+              && case (fgnShape srcN, fgnShape dstN) of
+                (SomeSIx scanSh, SomeSIx (SIxProd oSh iSh)) ->
+                  isJust (eqSIx oSh scanSh)
+                    && case sixStaticSize iSh of
+                      Just k -> k >= 2 && k <= 8
+                      Nothing -> False
+                _ -> False
+      isRowLocalCandEdge e =
+        not (crossesLicm (fgeSrc e) (fgeDst e))
+          && isRowLocalEdge cfg fg e
+      isStrictMandatoryEdge e =
+        not (effCanCluster e)
+          && not (effCanInline e)
+          && not (isRowLocalCandEdge e)
+          && not (edgeAssocUnpackOk e)
+          && fgnKind (fgNodes fg IM.! fgeSrc e) /= NKInput
+      estPiMap =
         let step acc nid =
-              let mandatoryPreds =
-                    [ fgeSrc e
-                      | e <- edges,
-                        fgeDst e == nid,
-                        not (effCanCluster e),
-                        not (effCanInline e),
-                        fgnKind (fgNodes fg IM.! fgeSrc e) /= NKInput
-                    ]
-                  lo = case mandatoryPreds of
-                    [] -> 0 :: Int
-                    ps -> min maxRank (1 + maximum [IM.findWithDefault 0 p acc | p <- ps])
+              let lo =
+                    foldl'
+                      ( \best e ->
+                          let p = fgeSrc e
+                           in if fgnKind (fgNodes fg IM.! p) == NKInput
+                                then best
+                                else
+                                  let pLo = IM.findWithDefault 0 p acc
+                                      inc = if isStrictMandatoryEdge e then 1 else 0
+                                   in min maxRank (max best (pLo + inc))
+                      )
+                      (0 :: Int)
+                      (IM.findWithDefault [] nid inEdgeAdj)
                in IM.insert nid lo acc
          in foldl' step IM.empty (map fgnId nodes)
+      lstPiMap =
+        let step acc nid =
+              let hi0 =
+                    foldl'
+                      ( \best e ->
+                          if effCanInline e
+                            then best
+                            else
+                              let s = fgeDst e
+                                  sHi = IM.findWithDefault maxRank s acc
+                                  dec = if isStrictMandatoryEdge e then 1 else 0
+                               in min best (sHi - dec)
+                      )
+                      maxRank
+                      (IM.findWithDefault [] nid outAdjAll)
+                  hi = max (IM.findWithDefault 0 nid estPiMap) hi0
+               in IM.insert nid hi acc
+         in foldl' step IM.empty (reverse (map fgnId nodes))
+      rankIntervals :: IM.IntMap Interval
+      rankIntervals =
+        IM.fromList
+          [ ( nid,
+              intRange
+                (IM.findWithDefault 0 nid estPiMap)
+                (IM.findWithDefault maxRank nid lstPiMap + 1)
+            )
+            | n <- nodes,
+              let nid = fgnId n
+          ]
+      estPiOf u = case IM.lookup u rankIntervals of
+        Just (IntRange lo _) -> lo
+        _ -> 0
+      lstPiOf u = case IM.lookup u rankIntervals of
+        Just (IntRange _ hi) -> hi - 1
+        _ -> maxRank
+      -- Per-edge tight local Big-M constants derived from Galois Interval bounds:
+      mSepOf u v = fromIntegral (max 1 (lstPiOf u - estPiOf v + 1)) :: Double
+      mFuseOf u v = fromIntegral (max 1 (lstPiOf v - estPiOf u)) :: Double
+      mHorizOf u v = fromIntegral (max 1 (lstPiOf u - estPiOf v)) :: Double
+      mTauOf v = fromIntegral (max 1 (maxRank + 1 - estPiOf v)) :: Double
 
   piMap <- fmap IM.fromList $ forM_nodes nodes $ \n -> do
     let nid = fgnId n
-        loRank = fromIntegral (IM.findWithDefault 0 nid estPiMap) :: Double
+        loRank = fromIntegral (estPiOf nid) :: Double
+        hiRank = fromIntegral (lstPiOf nid) :: Double
     v <-
       if fgnKind n == NKInput
         then addContVar 0.0 0.0 0.0
-        else addContVar loRank (fromIntegral maxRank) 0.0
+        else addContVar loRank (max loRank hiRank) 0.0
     pure (nid, v)
 
   tauMap <- fmap IM.fromList $ forM_nodes nodes $ \n -> do
@@ -1878,32 +1983,38 @@ buildPhase1MILP cfg fg = do
           case Map.lookup (u, v) xMap of
             Just xV -> addRowLe [(rlV, 1.0), (xV, -1.0)] 0.0
             Nothing -> pure ()
+          -- If v consumes a private row-local buffer (rl_uv == 1), v cannot be
+          -- pull-inlined into an external consumer w (inlining v would expose u,
+          -- which is only materialized inside ClusterRowLocal's shared memory!).
+          forM_ (IM.findWithDefault [] v outAdjAll) $ \oe ->
+            case Map.lookup (v, fgeDst oe) rMap of
+              Just rOut -> addRowLe [(rlV, 1.0), (rOut, 1.0)] 1.0
+              Nothing -> pure ()
           -- Convexity: if rl_uv == 1, u and v share the same ClusterRowLocal rank pi!
           let piU = piMap IM.! u
               piV = piMap IM.! v
-          addRowLe [(piV, 1.0), (piU, -1.0), (rlV, bigM)] bigM
-          addRowLe [(piU, 1.0), (piV, -1.0), (rlV, bigM)] bigM
+              mVU = mFuseOf u v
+              mUV = mHorizOf u v
+          addRowLe [(piV, 1.0), (piU, -1.0), (rlV, mVU)] mVU
+          addRowLe [(piU, 1.0), (piV, -1.0), (rlV, mUV)] mUV
           pure ((u, v), rlV)
         | e <- edges,
-          not (crossesLicm (fgeSrc e) (fgeDst e)),
-          isRowLocalEdge cfg fg e
+          isRowLocalCandEdge e
       ]
   let rlMap = Map.fromList rlPairs
+  -- Enforce FusionAlgebra's 32 KiB defaultRowLocalBudget on 2-step row-local chains:
+  -- if two simultaneously live ping-pong row buffers exceed defaultRowLocalBudget,
+  -- at most one of any two consecutive row-local edges (u->v, v->w) may fire.
+  let align8 x = ((x + 7) `div` 8) * 8
+      rowBytesOf nid = case fgnShape (fgNodes fg IM.! nid) of
+        SomeSIx (SIxProd _ iSh) ->
+          align8 (evalSIxSafe (icDefaultDynExtent cm) (fgDimEnv fg) iSh * fgnElemBytes (fgNodes fg IM.! nid))
+        _ -> 0
+  forM_ rlPairs $ \((u, v), rlUV) ->
+    forM_ rlPairs $ \((v', w), rlVW) ->
+      when (v == v' && u /= w && rowBytesOf u + rowBytesOf v > defaultRowLocalBudget) $
+        addRowLe [(rlUV, 1.0), (rlVW, 1.0)] 1.0
 
-  let edgeAssocUnpackOk e =
-        let srcN = fgNodes fg IM.! fgeSrc e
-            dstN = fgNodes fg IM.! fgeDst e
-         in fgnKind srcN == NKAssocScan
-              && fgnKind dstN == NKFor
-              && not (IS.member (fgeSrc e) rootIds)
-              && length (IM.findWithDefault [] (fgeSrc e) outAdjAll) == 1
-              && case (fgnShape srcN, fgnShape dstN) of
-                (SomeSIx scanSh, SomeSIx (SIxProd oSh iSh)) ->
-                  isJust (eqSIx oSh scanSh)
-                    && case sixStaticSize iSh of
-                      Just k -> k >= 2 && k <= 8
-                      Nothing -> False
-                _ -> False
   auPairs <-
     sequence
       [ do
@@ -1917,8 +2028,10 @@ buildPhase1MILP cfg fg = do
           addRowLe [(auV, 1.0), (execMap IM.! v, -1.0)] 0.0
           let piU = piMap IM.! u
               piV = piMap IM.! v
-          addRowLe [(piV, 1.0), (piU, -1.0), (auV, bigM)] bigM
-          addRowLe [(piU, 1.0), (piV, -1.0), (auV, bigM)] bigM
+              mVU = mFuseOf u v
+              mUV = mHorizOf u v
+          addRowLe [(piV, 1.0), (piU, -1.0), (auV, mVU)] mVU
+          addRowLe [(piU, 1.0), (piV, -1.0), (auV, mUV)] mUV
           pure ((u, v), auV)
         | e <- edges,
           edgeAssocUnpackOk e
@@ -2063,12 +2176,16 @@ buildPhase1MILP cfg fg = do
       (Nothing, Nothing) ->
         addRowGe [(mU, 1.0)] 1.0
 
-    -- 4d) Earliest valid inlined-body timestamp tau_v:
-    --     tau_v >= pi_u + 1 - M * r_uv  (if u not inlined into v, v's body needs u's buffer!)
-    --     tau_v >= tau_u - M * (1 - r_uv) (if u IS inlined into v, inherit u's body deps!)
+    -- 4d) Earliest valid inlined-body timestamp tau_v (tight per-edge Big-M):
+    --     tau_v >= pi_u + 1 - M_tauInl * r_uv  (if u not inlined into v, v's body needs u's buffer!)
+    --     tau_v >= tau_u - bigM * (1 - r_uv)   (if u IS inlined into v, inherit u's body deps!)
+    let mTauInl = fromIntegral (max 1 (lstPiOf u + 1)) :: Double
+        mSep = mSepOf u v
+        mFuse = mFuseOf u v
+        mTauV = mTauOf v
     case mR of
       Just rV -> do
-        addRowGe [(tauV, 1.0), (piU, -1.0), (rV, bigM)] 1.0
+        addRowGe [(tauV, 1.0), (piU, -1.0), (rV, mTauInl)] 1.0
         addRowGe [(tauV, 1.0), (tauU, -1.0), (rV, -bigM)] (negate bigM)
       Nothing ->
         addRowGe [(tauV, 1.0), (piU, -1.0)] 1.0
@@ -2078,19 +2195,19 @@ buildPhase1MILP cfg fg = do
         extraFTerm = maybe [] (\fv -> [(fv, 1.0)]) mExtraF
     case (mX, mR) of
       (Just xV, Just rV) -> do
-        -- When r_uv == 0: pi_v - pi_u >= x_uv AND pi_v - pi_u <= M * x_uv
-        addRowGe [(piV, 1.0), (piU, -1.0), (xV, -1.0), (rV, bigM)] 0.0
-        addRowLe [(piV, 1.0), (piU, -1.0), (xV, -bigM), (rV, -bigM)] 0.0
+        -- When r_uv == 0: pi_v - pi_u >= x_uv AND pi_v - pi_u <= mFuse * x_uv
+        addRowGe [(piV, 1.0), (piU, -1.0), (xV, -1.0), (rV, mSep)] 0.0
+        addRowLe [(piV, 1.0), (piU, -1.0), (xV, negate mFuse), (rV, negate mFuse)] 0.0
         -- When r_uv == 1: pi_v >= tau_u
-        addRowGe [(piV, 1.0), (tauU, -1.0), (rV, -bigM)] (negate bigM)
+        addRowGe [(piV, 1.0), (tauU, -1.0), (rV, negate mTauV)] (negate mTauV)
       (Just xV, Nothing) -> do
         addRowGe [(piV, 1.0), (piU, -1.0), (xV, -1.0)] 0.0
-        addRowLe [(piV, 1.0), (piU, -1.0), (xV, -bigM)] 0.0
+        addRowLe [(piV, 1.0), (piU, -1.0), (xV, negate mFuse)] 0.0
       (Nothing, Just rV) -> do
         -- When r_uv == 0 && f_uv == 0: pi_v >= pi_u + 1
-        addRowGe ([(piV, 1.0), (piU, -1.0), (rV, bigM)] <> extraFTerm) 1.0
+        addRowGe ([(piV, 1.0), (piU, -1.0), (rV, mSep)] <> extraFTerm) 1.0
         -- When r_uv == 1: pi_v >= tau_u
-        addRowGe [(piV, 1.0), (tauU, -1.0), (rV, -bigM)] (negate bigM)
+        addRowGe [(piV, 1.0), (tauU, -1.0), (rV, negate mTauV)] (negate mTauV)
       (Nothing, Nothing) ->
         when (fgnKind srcN /= NKInput) $
           addRowGe ([(piV, 1.0), (piU, -1.0)] <> extraFTerm) 1.0
@@ -2127,15 +2244,17 @@ buildPhase1MILP cfg fg = do
         inlVars = [(edgeEvalMap Map.! (nid, fgeDst e), -1.0) | e <- IM.findWithDefault [] nid outInlEdges]
     addRowGe ((eU, 1.0) : (exU, -1.0) : inlVars) 0.0
 
-  -- 6. Horizontal fusion constraints: -M * h_uv <= pi_u - pi_v <= M * h_uv
+  -- 6. Horizontal fusion constraints: -mVU * h_uv <= pi_u - pi_v <= mUV * h_uv
   --    and both nodes must execute if horizontally fused (exec_u >= 1 - h_uv, exec_v >= 1 - h_uv)
   forM_ (Map.toList hMap) $ \((u, v), hV) -> do
     let piU = piMap IM.! u
         piV = piMap IM.! v
         exU = execMap IM.! u
         exV = execMap IM.! v
-    addRowLe [(piU, 1.0), (piV, -1.0), (hV, -bigM)] 0.0
-    addRowLe [(piV, 1.0), (piU, -1.0), (hV, -bigM)] 0.0
+        mUV = mHorizOf u v
+        mVU = mHorizOf v u
+    addRowLe [(piU, 1.0), (piV, -1.0), (hV, negate mUV)] 0.0
+    addRowLe [(piV, 1.0), (piU, -1.0), (hV, negate mVU)] 0.0
     addRowGe [(exU, 1.0), (hV, 1.0)] 1.0
     addRowGe [(exV, 1.0), (hV, 1.0)] 1.0
 
@@ -2211,26 +2330,109 @@ buildPhase1MILP cfg fg = do
       addRowLe [(lamU, 1.0), (lamV, -1.0), (hV, -bigM)] 0.0
       addRowLe [(lamV, 1.0), (lamU, -1.0), (hV, -bigM)] 0.0
 
-  -- 7. Anchor mutual exclusion within each domain (ensuring at most 1 NContract /
-  --    NRunST / CUDA NAssocScan and no mixed Scan+Scatter in the same cluster!)
-  forM_ (Map.elems domGroups) $ \grp -> do
-    let anchors =
-          [ (nid, ac)
-            | nid <- sort grp,
-              let ac = nodeAnchorClass (p1TargetCUDA cfg) (fgNodes fg IM.! nid),
-              ac /= AnchorNone
-          ]
-    forM_ [(a1, a2) | a1@(u1, ac1) <- anchors, a2@(u2, ac2) <- anchors, u1 < u2, not (anchorsCanCoexist ac1 ac2)] $
-      \((u1, _), (u2, _)) -> do
-        let pi1 = piMap IM.! u1
-            pi2 = piMap IM.! u2
-        -- Enforce pi1 /= pi2 via binary order variable ord_12
-        ordV <- addBinaryVar 0.0
-        setVarHint ordV 0.0
-        -- ordV == 1 => pi1 >= pi2 + 1
-        addRowGe [(pi1, 1.0), (pi2, -1.0), (ordV, -bigM)] (1.0 - bigM)
-        -- ordV == 0 => pi2 >= pi1 + 1
-        addRowGe [(pi2, 1.0), (pi1, -1.0), (ordV, bigM)] 1.0
+  -- 7. Big-M-free Anchor Mutual Exclusion via Potential-Fusion Component Pruning
+  --    + Direct 1-Hop/2-Hop Facet Cuts + Lazy Multicut Path Separation:
+  --    Two conflicting anchors in different connected components of the
+  --    potential-fusion graph G_{xh} = (V, E_x ∪ E_h) can NEVER merge into the
+  --    same cluster (zero binaries, zero Big-M!). Same-component pairs get
+  --    direct Big-M-free facet cuts on 1-hop/2-hop bridges plus exact lazy
+  --    multicut path cuts ∑_{e ∈ P} s_e >= 1 in sepPhase1Cuts.
+  let lookupSepXH a b =
+        let p = if a < b then (a, b) else (b, a)
+         in Map.lookup p xMap <|> Map.lookup p hMap
+      xhAdj =
+        foldl'
+          (\m ((a, b), _) -> IM.insertWith (++) a [b] (IM.insertWith (++) b [a] m))
+          IM.empty
+          (Map.toList xMap <> Map.toList hMap)
+      xhCompOf :: IM.IntMap Int
+      xhCompOf =
+        let bfs vis _ [] = (IM.empty, vis)
+            bfs vis cid (q : qs)
+              | IS.member q vis = bfs vis cid qs
+              | otherwise =
+                  let vis' = IS.insert q vis
+                      nbrs = filter (`IS.notMember` vis') (IM.findWithDefault [] q xhAdj)
+                      (mp, vis'') = bfs vis' cid (qs <> nbrs)
+                   in (IM.insert q cid mp, vis'')
+            go _ _ [] = IM.empty
+            go vis !cid (u : us)
+              | IS.member u vis = go vis cid us
+              | otherwise =
+                  let (mp, vis') = bfs vis cid [u]
+                   in IM.union mp (go vis' (cid + 1) us)
+         in go IS.empty 0 (map fgnId nodes)
+      sameCompConflictAnchors =
+        [ (u1, u2)
+          | grp <- Map.elems domGroups,
+            let anchors =
+                  [ (nid, ac)
+                    | nid <- sort grp,
+                      let ac = nodeAnchorClass (p1TargetCUDA cfg) (fgNodes fg IM.! nid),
+                      ac /= AnchorNone
+                  ],
+            (u1, ac1) <- anchors,
+            (u2, ac2) <- anchors,
+            u1 < u2,
+            not (anchorsCanCoexist ac1 ac2),
+            IM.lookup u1 xhCompOf == IM.lookup u2 xhCompOf
+        ]
+      -- Partition same-component conflicting anchors into:
+      --   (a) Transitively ordered pairs (u1 ->+ u2 or u2 ->+ u1): separated
+      --       exactly with ZERO binaries & ZERO Big-M via linear pi_hi - pi_lo >= 1
+      --       (transitively reduced so O(A) rows instead of O(A^2)!).
+      --   (b) Incomparable pairs: separated via 1-hop/2-hop facet cuts + Big-M-free
+      --       lazy multicut path separation in sepPhase1Cuts.
+      orderedConflictEdges =
+        [ if IS.member u2 (IM.findWithDefault IS.empty u1 reachMap)
+            then (u1, u2)
+            else (u2, u1)
+          | (u1, u2) <- sameCompConflictAnchors,
+            IS.member u2 (IM.findWithDefault IS.empty u1 reachMap)
+              || IS.member u1 (IM.findWithDefault IS.empty u2 reachMap)
+        ]
+      orderedConflictAdj =
+        foldl' (\m (a, b) -> IM.insertWith IS.union a (IS.singleton b) m) IM.empty orderedConflictEdges
+      reducedOrderedConflicts =
+        [ (a, b)
+          | (a, b) <- orderedConflictEdges,
+            not $
+              any
+                (\w -> IS.member b (IM.findWithDefault IS.empty w reachMap))
+                (IS.toList (IS.delete b (IM.findWithDefault IS.empty a orderedConflictAdj)))
+        ]
+      incompConflictAnchors =
+        [ (u1, u2)
+          | (u1, u2) <- sameCompConflictAnchors,
+            not (IS.member u2 (IM.findWithDefault IS.empty u1 reachMap)),
+            not (IS.member u1 (IM.findWithDefault IS.empty u2 reachMap))
+        ]
+  forM_ reducedOrderedConflicts $ \(loA, hiA) ->
+    addRowGe [(piMap IM.! hiA, 1.0), (piMap IM.! loA, -1.0)] 1.0
+  forM_ incompConflictAnchors $ \(u1, u2) -> do
+    -- 1-hop direct edge separation: s_{u1,u2} == 1
+    case lookupSepXH u1 u2 of
+      Just s12 -> addRowGe [(s12, 1.0)] 1.0
+      Nothing -> pure ()
+    -- 2-hop common-neighbor facet cuts: s_{u1,w} + s_{w,u2} >= 1
+    let n1 = IS.fromList (IM.findWithDefault [] u1 xhAdj)
+        n2 = IS.fromList (IM.findWithDefault [] u2 xhAdj)
+        common2 = IS.toAscList (IS.intersection n1 n2)
+    forM_ common2 $ \w ->
+      case (lookupSepXH u1 w, lookupSepXH w u2) of
+        (Just s1w, Just sw2) -> addRowGe [(s1w, 1.0), (sw2, 1.0)] 1.0
+        _ -> pure ()
+    -- 3-hop bridge facet cuts: s_{u1,w1} + s_{w1,w2} + s_{w2,u2} >= 1
+    -- Anchors (NContract/NRunST) have tiny degree in G_{xh} (usually 1 epilogue),
+    -- so enumerating 3-hop bridges up front eliminates nearly all lazy rounds!
+    when (IS.size n1 <= 4 && IS.size n2 <= 4) $
+      forM_ (IS.toAscList n1) $ \w1 ->
+        when (w1 /= u2) $
+          forM_ (IS.toAscList n2) $ \w2 ->
+            when (w2 /= u1 && w2 /= w1) $
+              case (lookupSepXH u1 w1, lookupSepXH w1 w2, lookupSepXH w2 u2) of
+                (Just s1, Just s2, Just s3) -> addRowGe [(s1, 1.0), (s2, 1.0), (s3, 1.0)] 1.0
+                _ -> pure ()
 
   -- 7b. Cross-AssocScan barrier manifestness: in parallel CPU and multi-block
   --     CUDA ClusterAssocScan, preBs executes in Phase 1 and postBs executes
@@ -2353,18 +2555,29 @@ buildPhase1MILP cfg fg = do
                        _ -> False
                    )
           ]
-      greedyFusedEdges =
-        Set.fromList
-          [ (u, fgeDst e)
-            | n <- nodes,
-              let u = fgnId n,
-              not (isForcedManifest n),
-              not (IS.member u greedyInlinedViews),
-              nodeAnchorClass (p1TargetCUDA cfg) n == AnchorNone,
-              [e] <- [IM.findWithDefault [] u outAdjAll],
-              not (IS.member (fgeDst e) greedyInlinedViews),
-              Map.member (u, fgeDst e) xMap
-          ]
+      maxWarmClSz = max 1 (p1MaxClusterSize cfg)
+      (greedyFusedEdges, _) =
+        foldl'
+          ( \(fSet, szMap) n ->
+              let u = fgnId n
+               in if isForcedManifest n
+                    || IS.member u greedyInlinedViews
+                    || nodeAnchorClass (p1TargetCUDA cfg) n /= AnchorNone
+                    then (fSet, szMap)
+                    else case IM.findWithDefault [] u outAdjAll of
+                      [e] ->
+                        let v = fgeDst e
+                            szU = IM.findWithDefault 1 u szMap
+                            szV = IM.findWithDefault 1 v szMap
+                         in if not (IS.member v greedyInlinedViews)
+                              && Map.member (u, v) xMap
+                              && szU + szV <= maxWarmClSz
+                              then (Set.insert (u, v) fSet, IM.insert v (szU + szV) szMap)
+                              else (fSet, szMap)
+                      _ -> (fSet, szMap)
+          )
+          (Set.empty, IM.empty)
+          nodes
       greedyFusedSrcs = IS.fromList [u | (u, _) <- Set.toList greedyFusedEdges]
       greedyRowLocalEdges =
         computeGreedyRowLocalEdges cfg fg greedyInlinedViews greedyFusedEdges
@@ -2377,10 +2590,50 @@ buildPhase1MILP cfg fg = do
           greedyInlinedViews
           greedyFusedEdges
           (\k@(u, v) -> Map.member k hMap && not (IS.member u rlBlockedNodes) && not (IS.member v rlBlockedNodes))
+      -- Compute consistent quotient topological ranks for piMap warm-start hints
+      -- (respecting vertical fusion, row-local fusion, and effectful ordering).
+      warmRepOf u =
+        case [ v
+               | e <- IM.findWithDefault [] u outAdjAll,
+                 let v = fgeDst e,
+                 Set.member (u, v) greedyFusedEdges || Set.member (u, v) greedyRowLocalEdges
+             ] of
+          (v : _) -> warmRepOf v
+          [] -> u
+      warmPiMap =
+        let effPrev = IM.fromList (zip (drop 1 effectfulIds) effectfulIds)
+            step acc n =
+              let nid = fgnId n
+                  r = warmRepOf nid
+                  dagPreds =
+                    [ warmRepOf (fgeSrc e)
+                      | e <- IM.findWithDefault [] nid inEdgeAdj,
+                        let sr = warmRepOf (fgeSrc e),
+                        sr /= r,
+                        not (IS.member (fgeSrc e) greedyInlinedViews),
+                        fgnKind (fgNodes fg IM.! fgeSrc e) /= NKInput
+                    ]
+                  effPreds = maybe [] (\p -> [warmRepOf p]) (IM.lookup nid effPrev)
+                  baseLo = max (estPiOf nid) (IM.findWithDefault 0 r acc)
+                  rank1 = foldl' (\best p -> max best (1 + IM.findWithDefault 0 p acc)) baseLo (dagPreds <> effPreds)
+               in IM.insert r (min (lstPiOf nid) rank1) acc
+            repRanks = foldl' step IM.empty nodes
+         in IM.fromList
+              [ ( fgnId n,
+                  fromIntegral (max (estPiOf (fgnId n)) (min (lstPiOf (fgnId n)) (IM.findWithDefault 0 (warmRepOf (fgnId n)) repRanks))) :: Double
+                )
+                | n <- nodes,
+                  fgnKind n /= NKInput
+              ]
   forM_ nodes $ \n -> do
     let nid = fgnId n
+        isInl = IS.member nid greedyInlinedViews
     when (not (isForcedManifest n)) $
-      setVarHint (mMap IM.! nid) (if IS.member nid greedyFusedSrcs || IS.member nid greedyInlinedViews then 0.0 else 1.0)
+      setVarHint (mMap IM.! nid) (if IS.member nid greedyFusedSrcs || isInl then 0.0 else 1.0)
+    when (fgnKind n /= NKInput && fgnInlinable n && not (IS.member nid rootIds)) $
+      setVarHint (execMap IM.! nid) (if isInl then 0.0 else 1.0)
+    when (fgnKind n /= NKInput) $
+      setVarHint (piMap IM.! nid) (IM.findWithDefault (fromIntegral (estPiOf nid)) nid warmPiMap)
   forM_ (Map.toList xMap) $ \(key, xV) ->
     setVarHint xV (if Set.member key greedyFusedEdges then 0.0 else 1.0)
   forM_ (Map.toList rMap) $ \((u, _), rV) ->
@@ -2526,12 +2779,14 @@ buildPhase1MILP cfg fg = do
                   case mR of
                     Just rV -> addRowLe [(qVar, 1.0), (rV, 1.0)] 1.0
                     Nothing -> pure ()
+  let trueRootSet = IS.fromList (fgRootList fg)
   layoutPairs <- fmap IM.fromList $ forM_nodes nodes $ \n -> do
     let nid = fgnId n
         dims = fgnDims n
         d = length dims
         outEs = IM.findWithDefault [] nid outAdjAll
         isExtBoundary = fgnKind n == NKInput || IS.member nid rootIds
+        isTrueRoot = IS.member nid trueRootSet
         isRowMajLocked = Set.member (fgnDigest n) (fgRowMajorLocked fg)
         -- Every internal tensor operation (everything except external inputs
         -- and program output roots) has full layout-aware lowering on CPU and
@@ -2546,7 +2801,9 @@ buildPhase1MILP cfg fg = do
         allPrefAxes = concatMap (edgeAllPrefAxes n) outEs
         cands =
           case fgnLayoutHint n of
-            Just pinned | not isExtBoundary && not isRowMajLocked -> [pinned]
+            -- Respect explicit layout hints on interior nodes AND cospan separator
+            -- ports (promoted NKInputs or non-root separator outputs in CSSeries/CSRepeat).
+            Just pinned | not isTrueRoot && not isRowMajLocked -> [pinned]
             _ ->
               if isExtBoundary || isRowMajLocked || not (p1EnableLayoutOpt cfg) || d <= 1
                 then [rowMajorLayout d]
@@ -2576,27 +2833,67 @@ buildPhase1MILP cfg fg = do
       [] -> pure (nid, [])
       [onlyLay] -> do
         v <- addContVar 1.0 1.0 0.0
-        -- Even when u's layout is fixed (e.g. NKInput row-major), couple its
-        -- read-locality cost with any downstream multi-tree contraction choice!
+        -- When a cospan separator output is pinned to a non-row-major layout,
+        -- account for its incremental write/ALU cost so tropical (min, +)
+        -- comparison across boundary layouts matches the monolithic MILP.
+        let isPinnedNonRow = not (layoutIsRowMajor d onlyLay)
+        when (isPinnedNonRow && fgnKind n /= NKInput) $ do
+          let physElems = layoutPhysicalSize dims onlyLay
+              isCompactStruct = case onlyLay of
+                LayoutPackedTriangular {} -> True
+                LayoutDiagonal {ldBand = Just _} -> True
+                _ -> False
+              isTiled = case onlyLay of LayoutTiled {} -> True; LayoutHierarchical {} -> True; _ -> False
+              isStrided = case onlyLay of LayoutStrided {} -> True; _ -> False
+              hasOrthogonalReads = Set.size (Set.fromList allPrefAxes) >= 2
+              stagingExtraElems =
+                if not isCompactStruct && fgnKind n `elem` [NKKernelPrim, NKRunST, NKRunSTMulti]
+                  then fgnNumElems n
+                  else 0
+              nonRowWriteExtraElems
+                | isCompactStruct = 0
+                | isTiled && hasOrthogonalReads && not (p1TargetCUDA cfg) = 0
+                | fgnKind n == NKContract = fgnNumElems n
+                | p1TargetCUDA cfg = (fgnNumElems n * 3) `div` 4
+                | not isStrided = fgnNumElems n `div` 2
+                | otherwise = 0
+              deltaElems = fromIntegral (physElems - fgnNumElems n + stagingExtraElems + nonRowWriteExtraElems) :: Double
+              aluWriteC =
+                timeScale
+                  * fromIntegral (fgnNumElems n)
+                  * (layoutIndexAluFlops onlyLay / max 1.0 (effAluFlopsOf n))
+              deltaWriteC =
+                timeScale
+                  * icWriteWeight cm
+                  * (deltaElems * fromIntegral (fgnElemBytes n) / tierBwFor (max 64 (physElems * fgnElemBytes n)))
+                  + aluWriteC
+          when (abs deltaWriteC > 1.0e-9) $
+            addObjCoeff (mMap IM.! nid) deltaWriteC
+        -- Even when u's layout is fixed (e.g. NKInput row-major or pinned separator),
+        -- couple its read-locality cost with downstream contraction trees AND
+        -- with all consumers when pinned to a non-row-major boundary layout.
         forM_ outEs $ \e -> do
           let dstId = fgeDst e
               dstN = fgNodes fg IM.! dstId
               roleEids = [eid | RoleContractOp eid <- Set.toList (fgeRoles e)]
+              baseReadC = readCostOf n dstN (fgeMult e)
+              effReads =
+                min
+                  (fromIntegral (fgnNumElems n) * 4.0)
+                  (fromIntegral (fgnNumElems dstN) * fgeMult e)
+              mX = Map.lookup (nid, dstId) xMap
+              mR = Map.lookup (nid, dstId) rMap
           case IM.lookup dstId treeVarsMap of
             Just tVars | not (null roleEids) -> do
-              let baseReadC = readCostOf n dstN (fgeMult e) / fromIntegral (length roleEids)
-                  effReads =
-                    min
-                      (fromIntegral (fgnNumElems n) * 4.0)
-                      (fromIntegral (fgnNumElems dstN) * fgeMult e)
-                      / fromIntegral (length roleEids)
-                  mX = Map.lookup (nid, dstId) xMap
-                  mR = Map.lookup (nid, dstId) rMap
+              let perOpReadC = baseReadC / fromIntegral (length roleEids)
+                  perOpEffReads = effReads / fromIntegral (length roleEids)
               forM_ roleEids $ \eid ->
                 forM_ tVars $ \(ctc, tVar) ->
                   let prefAxK = IM.findWithDefault (edgePrefAxis n e) eid (ctcLeafPrefs ctc)
-                   in addEdgeReadPen n dstN d dims baseReadC effReads mX mR onlyLay Nothing (Just tVar) prefAxK
-            _ -> pure ()
+                   in addEdgeReadPen n dstN d dims perOpReadC perOpEffReads mX mR onlyLay Nothing (Just tVar) prefAxK
+            _ ->
+              when isPinnedNonRow $
+                addEdgeReadPen n dstN d dims baseReadC effReads mX mR onlyLay (Just v) Nothing (edgePrefAxis n e)
         pure (nid, [(onlyLay, v)])
       _ -> do
         layVars <- sequence
@@ -2716,11 +3013,24 @@ buildPhase1MILP cfg fg = do
                                     addRowLe [(z, 1.0), (dv, -1.0)] 0.0
                                     addRowLe [(z, 1.0), (mT, -1.0)] 0.0
                                     addRowLe [(z, 1.0), (execMap IM.! nid, -1.0)] 0.0
+                                    -- Zero-copy transpose aliases dstD -> srcD, so srcId MUST
+                                    -- be executed and materialized (never inlined/fused away!).
+                                    addRowLe [(z, 1.0), (mMap IM.! srcId, -1.0)] 0.0
+                                    addRowLe [(z, 1.0), (execMap IM.! srcId, -1.0)] 0.0
                                     -- Zero-copy transpose only eliminates a standalone materialized
-                                    -- transpose kernel (not one already fused or pull-inlined).
+                                    -- transpose kernel (not one fused, row-local, or pull-inlined).
                                     case Map.lookup (srcId, nid) xMap of
                                       Just xIn -> addRowLe [(z, 1.0), (xIn, -1.0)] 0.0
                                       Nothing -> pure ()
+                                    case Map.lookup (srcId, nid) rMap of
+                                      Just rIn -> addRowLe [(z, 1.0), (rIn, 1.0)] 1.0
+                                      Nothing -> pure ()
+                                    case Map.lookup (srcId, nid) rlMap of
+                                      Just rlIn -> addRowLe [(z, 1.0), (rlIn, 1.0)] 1.0
+                                      Nothing -> pure ()
+                                    forM_ (Map.toList hMap) $ \((ha, hb), hV) ->
+                                      when (ha == nid || hb == nid) $
+                                        addRowLe [(z, 1.0), (hV, -1.0)] 0.0
                                     forM_ (IM.findWithDefault [] nid outAdjAll) $ \oe -> do
                                       let oKey = (nid, fgeDst oe)
                                       case Map.lookup oKey xMap of
@@ -2728,6 +3038,9 @@ buildPhase1MILP cfg fg = do
                                         Nothing -> pure ()
                                       case Map.lookup oKey rMap of
                                         Just rOut -> addRowLe [(z, 1.0), (rOut, 1.0)] 1.0
+                                        Nothing -> pure ()
+                                      case Map.lookup oKey rlMap of
+                                        Just rlOut -> addRowLe [(z, 1.0), (rlOut, 1.0)] 1.0
                                         Nothing -> pure ()
                                     pure (Just (srcId, perm, z))
                                   | (LayoutStrided sPerm sPads, sv) <- srcLVs,
@@ -2788,6 +3101,7 @@ buildPhase1MILP cfg fg = do
                     then do
                       let credit = writeCostOf rN + launchCostOf rN + sum [readCostOf (fgNodes fg IM.! sid) rN 1.0 | (sid, _, _) <- sliceSrcIds]
                       dpsV <- addBinaryVar (negate credit)
+                      setVarHint dpsV 0.0
                       forM_ sliceSrcIds $ \(sid, _, _) -> do
                         addRowLe [(dpsV, 1.0), (mMap IM.! sid, -1.0)] 0.0
                         -- Slice producer must stay canonical row-major for direct DPS memcpy offset!
@@ -2904,7 +3218,8 @@ buildPhase1MILP cfg fg = do
         pvZeroCopyTr = zcTrMap,
         pvRootDPS = rootDPSMap,
         pvSTHandoff = stHandoffMap,
-        pvLargeDomGroups = largeDomGroups
+        pvLargeDomGroups = largeDomGroups,
+        pvConflictAnchors = incompConflictAnchors
       }
   where
     forM_nodes :: [a] -> (a -> MILPBuilder s b) -> MILPBuilder s [b]
@@ -3189,120 +3504,508 @@ data Phase1Solution = Phase1Solution
   }
 
 -- | Solve Phase-1 MILP via HiGHS and reconstruct executable 'FusedCluster's.
--- Automatically decomposes disconnected weakly connected components (only when
--- no shared inputs, effectful ordering, or cross-component same-domain
--- horizontal fusion exists) into independent sub-MILPs for zero-loss speedup.
+-- Uses structured cospan & coalgebraic decomposition ("Algebra.GraphDecomp")
+-- to factor large and wide graphs via:
+--   1. 'CSParallel': input-port-removed WCC tensor product (recoupling only on
+--      effectful ordering or shared high-bandwidth horizontal fusion).
+--   2. 'CSRepeat': Weisfeiler–Lehman periodic-chain quotienting with exact
+--      functorial transport across isomorphic interior iterations.
+--   3. 'CSSeries': balanced directed frontier-separator composition via
+--      tropical @(min, +)@ pushout over boundary layouts.
 solvePhase1Fusion ::
   ILPPhase1Config ->
   FusionGraph ->
   Either String Phase1Solution
 solvePhase1Fusion cfg fg =
-  case splitFusionGraphWCCs (p1EnableHorizontal cfg) fg of
-    [_] -> solvePhase1Single cfg 0 fg
-    subFgs -> do
-      sols <- goSub 0 subFgs
-      mergedAliases <-
-        foldl'
-          (\accE s -> accE >>= \a -> either (const (Right a)) Right (unionDigestAliases (p1Aliases s) a))
-          (Right (fgAliases fg))
-          sols
-      pure $
-        Phase1Solution
-          { p1Clusters = concatMap p1Clusters sols,
-            p1ClusterWork = IM.unions (map p1ClusterWork sols),
-            p1Layouts = Map.unions (map p1Layouts sols),
-            p1LayoutDims = Map.unions (map p1LayoutDims sols),
-            p1Aliases = mergedAliases,
-            p1OutputSlices = Map.unions (map p1OutputSlices sols),
-            p1Objective = sum (map p1Objective sols),
-            p1NumInlined = sum (map p1NumInlined sols),
-            p1NumFused = sum (map p1NumFused sols),
-            p1SolveTimeMs = sum (map p1SolveTimeMs sols),
-            p1MipGap = foldl' max 0.0 (map p1MipGap sols),
-            p1NumCols = sum (map p1NumCols sols),
-            p1NumRows = sum (map p1NumRows sols),
-            p1IsOptimal = all p1IsOptimal sols,
-            p1EstTotalFlops = sum (map p1EstTotalFlops sols),
-            p1EstMemoryBytes = sum (map p1EstMemoryBytes sols)
-          }
-  where
-    goSub _ [] = pure []
-    goSub cidBase (sfg : rest) = do
-      sol <- solvePhase1Single cfg cidBase sfg
-      more <- goSub (cidBase + length (p1Clusters sol)) rest
-      pure (sol : more)
+  let tree = decomposeDag defaultDecompConfig (fgToDagView cfg fg)
+   in solveCospanTree cfg fg 0 IS.empty IS.empty IM.empty tree
 
--- | Partition a 'FusionGraph' into independent weakly connected components,
--- merging any components that share an effectful node OR a same-domain
--- horizontally-fusible node (when @enableHoriz@ is 'True') so decomposition
--- has strictly zero optimality loss!
-splitFusionGraphWCCs :: Bool -> FusionGraph -> [FusionGraph]
-splitFusionGraphWCCs enableHoriz fg
-  | IM.size (fgNodes fg) <= 12 = [fg]
-  | otherwise =
-      let allIds = IM.keys (fgNodes fg)
-          baseAdj =
-            foldl'
-              (\m e -> IM.insertWith (++) (fgeSrc e) [fgeDst e] (IM.insertWith (++) (fgeDst e) [fgeSrc e] m))
-              IM.empty
-              (fgEdges fg)
-          linkChain adj xs =
-            foldl'
-              (\m (a, b) -> IM.insertWith (++) a [b] (IM.insertWith (++) b [a] m))
-              adj
-              (zip xs (drop 1 xs))
-          -- Link effectful nodes so effect ordering stays within one component
-          effIds = [fgnId n | n <- IM.elems (fgNodes fg), fgnIsEffectful n]
-          adjWithEff = linkChain baseAdj effIds
-          -- Link same-domain horizontally-fusible nodes across components so
-          -- cross-WCC horizontal fusion is solved globally!
-          adjFinal =
-            if not enableHoriz
-              then adjWithEff
-              else
-                let domGroups =
-                      Map.fromListWith
-                        (++)
-                        [ (fgnDomain n, [fgnId n])
-                          | n <- IM.elems (fgNodes fg),
-                            fgnKind n `elem` [NKFor, NKReindex, NKScanSeq, NKAssocScan, NKScatter]
-                        ]
-                 in foldl' linkChain adjWithEff (Map.elems domGroups)
-          bfs vis [] = ([], vis)
-          bfs vis (q : qs)
-            | IS.member q vis = bfs vis qs
-            | otherwise =
-                let vis' = IS.insert q vis
-                    nbrs = [y | y <- IM.findWithDefault [] q adjFinal, not (IS.member y vis')]
-                    (r, vis'') = bfs vis' (qs <> nbrs)
-                 in (q : r, vis'')
-          collect _ [] = []
-          collect vis (u : us)
-            | IS.member u vis = collect vis us
-            | otherwise =
-                let (comp, vis') = bfs vis [u]
-                 in sort comp : collect vis' us
-          rawComps = collect IS.empty allIds
-       in if length rawComps <= 1
-            then [fg]
-            else
-              [ let cSet = IS.fromList comp
-                    subNodes = IM.filterWithKey (\k _ -> IS.member k cSet) (fgNodes fg)
-                    subEdges = [e | e <- fgEdges fg, IS.member (fgeSrc e) cSet && IS.member (fgeDst e) cSet]
-                    subRoots = IS.intersection (fgRootIds fg) cSet
-                    subRootList = [r | r <- fgRootList fg, IS.member r cSet]
-                    primRoot = case IS.toList subRoots of
-                      (r : _) -> r
-                      [] -> case reverse comp of (x : _) -> x; [] -> 0
-                 in fg
-                      { fgNodes = subNodes,
-                        fgEdges = subEdges,
-                        fgRootId = primRoot,
-                        fgRootIds = subRoots,
-                        fgRootList = subRootList
-                      }
-                | comp <- rawComps
+-- | Merge a list of independent / sequential sub-'Phase1Solution's cleanly.
+mergePhase1Solutions :: FusionGraph -> [Phase1Solution] -> Either String Phase1Solution
+mergePhase1Solutions fg sols = do
+  mergedAliases <-
+    foldl'
+      (\accE s -> accE >>= \a -> either (const (Right a)) Right (unionDigestAliases (p1Aliases s) a))
+      (Right (fgAliases fg))
+      sols
+  pure $
+    Phase1Solution
+      { p1Clusters = concatMap p1Clusters sols,
+        p1ClusterWork = IM.unions (map p1ClusterWork sols),
+        p1Layouts = Map.unions (map p1Layouts sols),
+        p1LayoutDims = Map.unions (map p1LayoutDims sols),
+        p1Aliases = mergedAliases,
+        p1OutputSlices = Map.unions (map p1OutputSlices sols),
+        p1Objective = sum (map p1Objective sols),
+        p1NumInlined = sum (map p1NumInlined sols),
+        p1NumFused = sum (map p1NumFused sols),
+        p1SolveTimeMs = sum (map p1SolveTimeMs sols),
+        p1MipGap = foldl' max 0.0 (map p1MipGap sols),
+        p1NumCols = sum (map p1NumCols sols),
+        p1NumRows = sum (map p1NumRows sols),
+        p1IsOptimal = all p1IsOptimal sols,
+        p1EstTotalFlops = sum (map p1EstTotalFlops sols),
+        p1EstMemoryBytes = sum (map p1EstMemoryBytes sols)
+      }
+
+nextClusterIdBase :: Int -> Phase1Solution -> Int
+nextClusterIdBase cidBase sol =
+  max (cidBase + length (p1Clusters sol)) (1 + foldl' max (cidBase - 1) (map clusterId (p1Clusters sol)))
+
+-- | Candidate physical layouts for a potential separator node @nid@ in @fg@.
+separatorLayoutsFor :: ILPPhase1Config -> FusionGraph -> Int -> [TensorLayout]
+separatorLayoutsFor cfg fg nid =
+  case IM.lookup nid (fgNodes fg) of
+    Nothing -> []
+    Just n ->
+      let dims = fgnDims n
+          d = length dims
+          isRowMajLocked = Set.member (fgnDigest n) (fgRowMajorLocked fg)
+          isTrueRoot = nid `elem` fgRootList fg
+          totalBytes = fgnNumElems n * fgnElemBytes n
+       in case fgnLayoutHint n of
+            Just pinned | not isTrueRoot && not isRowMajLocked -> [pinned]
+            _ ->
+              if fgnKind n == NKInput || isTrueRoot || isRowMajLocked || not (p1EnableLayoutOpt cfg) || d <= 1
+                then [rowMajorLayout d]
+                else
+                  let outEs = [e | e <- fgEdges fg, fgeSrc e == nid]
+                      hasMulti = any (\e -> fgeStridePenalty e >= 0.35) outEs
+                      feedsContract = any (\e -> fgnKind (fgNodes fg IM.! fgeDst e) == NKContract) outEs
+                      structCands =
+                        if (d /= 2 && d /= 3) || totalBytes < 512
+                          then []
+                          else detectStructuralLayouts n
+                      worthLayoutOpt =
+                        totalBytes >= 4096
+                          || ((feedsContract || hasMulti) && totalBytes >= 1024)
+                          || not (null structCands)
+                   in if not worthLayoutOpt
+                        then [rowMajorLayout d]
+                        else
+                          let baseCands =
+                                candidateLayoutsForShapeWithPrefs
+                                  (p1HardwareProfile cfg)
+                                  dims
+                                  (fgnElemBytes n)
+                                  hasMulti
+                                  feedsContract
+                                  []
+                                  Nothing
+                           in baseCands <> filter (`notElem` baseCands) structCands
+
+-- | Enumerate all Cartesian boundary layout assignments for a small separator @S@.
+enumerateBoundaryLayouts :: ILPPhase1Config -> FusionGraph -> [Int] -> [IM.IntMap TensorLayout]
+enumerateBoundaryLayouts _ _ [] = [IM.empty]
+enumerateBoundaryLayouts cfg fg (s : rest) =
+  let lays = case separatorLayoutsFor cfg fg s of
+        [] -> [rowMajorLayout (maybe 1 (length . fgnDims) (IM.lookup s (fgNodes fg)))]
+        ls -> ls
+      restMaps = enumerateBoundaryLayouts cfg fg rest
+   in [IM.insert s lay mp | lay <- lays, mp <- restMaps]
+
+-- | Build an abstract 'DagView' from a 'FusionGraph' for structured cospan
+-- & coalgebraic decomposition.
+fgToDagView :: ILPPhase1Config -> FusionGraph -> DagView
+fgToDagView cfg fg =
+  let nodeMap = fgNodes fg
+      nodes = IM.elems nodeMap
+      edges = fgEdges fg
+      outAdjAll = foldl' (\m e -> IM.insertWith (++) (fgeSrc e) [e] m) IM.empty edges
+      inEdgeAdj = foldl' (\m e -> IM.insertWith (++) (fgeDst e) [e] m) IM.empty edges
+      edgeMap = Map.fromList [((fgeSrc e, fgeDst e), e) | e <- edges]
+      inInputsOf =
+        foldl'
+          ( \m e ->
+              let srcN = nodeMap IM.! fgeSrc e
+               in if fgnKind srcN == NKInput
+                    then IM.insertWith IS.union (fgeDst e) (IS.singleton (fgeSrc e)) m
+                    else m
+          )
+          IM.empty
+          edges
+      nInteriorNodes = length [() | n <- nodes, fgnKind n /= NKInput]
+      isHighBwInput pid =
+        case IM.lookup pid nodeMap of
+          Just p ->
+            nInteriorNodes <= 24
+              || fgnNumElems p >= 512
+              || fgnNumElems p * fgnElemBytes p >= 4096
+          Nothing -> False
+      horizEligible n =
+        fgnKind n `elem` [NKFor, NKReindex, NKScanSeq, NKAssocScan, NKScatter]
+          && isNothing (matchPurePermNDNode n)
+      coupleNodes a b
+        | not (p1EnableHorizontal cfg) = False
+        | otherwise =
+            case (IM.lookup a nodeMap, IM.lookup b nodeMap) of
+              (Just na, Just nb) ->
+                horizEligible na
+                  && horizEligible nb
+                  && fgnDomain na == fgnDomain nb
+                  && fgnElemTag na == fgnElemTag nb
+                  && fgnHasST na == fgnHasST nb
+                  && not (fgnHasReduce na && fgnHasReduce nb)
+                  && anchorsCanCoexist (nodeAnchorClass (p1TargetCUDA cfg) na) (nodeAnchorClass (p1TargetCUDA cfg) nb)
+                  && let shIns =
+                           IS.intersection
+                             (IM.findWithDefault IS.empty a inInputsOf)
+                             (IM.findWithDefault IS.empty b inInputsOf)
+                      in any isHighBwInput (IS.toList shIns)
+              _ -> False
+      edgeAssocUnpackOkLocal e =
+        let srcN = nodeMap IM.! fgeSrc e
+            dstN = nodeMap IM.! fgeDst e
+         in fgnKind srcN == NKAssocScan
+              && fgnKind dstN == NKFor
+              && not (IS.member (fgeSrc e) (fgRootIds fg))
+              && length (IM.findWithDefault [] (fgeSrc e) outAdjAll) == 1
+              && case (fgnShape srcN, fgnShape dstN) of
+                (SomeSIx scanSh, SomeSIx (SIxProd oSh iSh)) ->
+                  isJust (eqSIx oSh scanSh)
+                    && case sixStaticSize iSh of
+                      Just k -> k >= 2 && k <= 8
+                      Nothing -> False
+                _ -> False
+      isStrictMand e =
+        not (fgeCanCluster e)
+          && not (fgeCanInline e)
+          && not (isRowLocalEdge cfg fg e)
+          && not (edgeAssocUnpackOkLocal e)
+          && fgnKind (nodeMap IM.! fgeSrc e) /= NKInput
+      estPiMap =
+        let step acc nid =
+              let ps = [fgeSrc e | e <- IM.findWithDefault [] nid inEdgeAdj, isStrictMand e]
+                  lo = case ps of [] -> 0 :: Int; _ -> 1 + maximum [IM.findWithDefault 0 p acc | p <- ps]
+               in IM.insert nid lo acc
+         in foldl' step IM.empty (map fgnId nodes)
+      -- Reachability along paths containing >= 1 strict mandatory barrier edge:
+      -- if v is strictly-barrier-reachable from u, then pi_v >= pi_u + 1 holds
+      -- unconditionally so u and v can NEVER cluster-fuse!
+      reachAll = computeReachability fg
+      strictMandReach =
+        let step acc nid =
+              let outs = IM.findWithDefault [] nid outAdjAll
+                  directMand =
+                    IS.unions
+                      [ IS.insert (fgeDst e) (IM.findWithDefault IS.empty (fgeDst e) reachAll)
+                        | e <- outs,
+                          isStrictMand e
+                      ]
+                  viaKids =
+                    IS.unions
+                      [ IM.findWithDefault IS.empty (fgeDst e) acc
+                        | e <- outs
+                      ]
+               in IM.insert nid (IS.union directMand viaKids) acc
+         in foldl' step IM.empty (reverse (map fgnId nodes))
+      edgeCutBase u v =
+        case Map.lookup (u, v) edgeMap of
+          Nothing -> True
+          Just e ->
+            let dstN = nodeMap IM.! v
+             in not (fgeCanInline e)
+                  && not (isRowLocalEdge cfg fg e)
+                  && not (edgeAssocUnpackOkLocal e)
+                  && isNothing (matchPurePermNDNode dstN)
+                  && fgnKind dstN /= NKRunST
+      edgeCutSafe u v =
+        edgeCutBase u v
+          && case Map.lookup (u, v) edgeMap of
+            Nothing -> True
+            Just e ->
+              not (fgeCanCluster e)
+                || IS.member v (IM.findWithDefault IS.empty u strictMandReach)
+      edgeRepeatCutSafe u v =
+        case Map.lookup (u, v) edgeMap of
+          Nothing -> True
+          Just e ->
+            let dstN = nodeMap IM.! v
+             in not (isRowLocalEdge cfg fg e)
+                  && not (edgeAssocUnpackOkLocal e)
+                  && isNothing (matchPurePermNDNode dstN)
+                  && fgnKind dstN /= NKRunST
+      nodeSepSafe u =
+        case IM.lookup u nodeMap of
+          Just n -> fgnKind n /= NKInput && isNothing (matchPurePermNDNode n)
+          Nothing -> False
+      -- Deterministic structural node/edge signatures for Weisfeiler–Lehman coloring
+      nodeSigKey n =
+        ( ( fgnKind n,
+            fgnDomain n,
+            fgnNumElems n,
+            fgnElemBytes n,
+            fgnElemTag n,
+            fgnAstSize n
+          ),
+          ( round (fgnComputeCost n * 100.0) :: Int,
+            fgnRegPressure n,
+            fgnHasExpensiveOp n,
+            fgnHasReduce n,
+            fgnHasST n,
+            fgnInlinable n
+          ),
+          ( fgnIsContigView n,
+            fgnIsEffectful n,
+            fgnIsLoopVariant n,
+            fgnIsStatic n,
+            fgnLayoutHint n,
+            isJust (matchPurePermNDNode n)
+          )
+        )
+      uniqNodeKeys = Set.toAscList (Set.fromList (map nodeSigKey nodes))
+      nodeKeyToInt = Map.fromList (zip uniqNodeKeys [0 :: Int ..])
+      nodeSigMap = IM.fromList [(fgnId n, nodeKeyToInt Map.! nodeSigKey n) | n <- nodes]
+      edgeSigKey e =
+        ( fgeCanCluster e,
+          fgeCanInline e,
+          round (fgeMult e * 100.0) :: Int,
+          round (fgeStridePenalty e * 100.0) :: Int,
+          fgePrefAxis e,
+          fgeRoles e
+        )
+      uniqEdgeKeys = Set.toAscList (Set.fromList (map edgeSigKey edges))
+      edgeKeyToInt = Map.fromList (zip uniqEdgeKeys [0 :: Int ..])
+      edgeSigMap = Map.fromList [((fgeSrc e, fgeDst e), edgeKeyToInt Map.! edgeSigKey e) | e <- edges]
+      layCardMap = IM.fromList [(fgnId n, max 1 (length (separatorLayoutsFor cfg fg (fgnId n)))) | n <- nodes]
+   in DagView
+        { dvNodes = map fgnId nodes,
+          dvEdges = [(fgeSrc e, fgeDst e) | e <- edges],
+          dvIsPort = \nid -> maybe False (\n -> fgnKind n == NKInput) (IM.lookup nid nodeMap),
+          dvIsRoot = \nid -> IS.member nid (fgRootIds fg),
+          dvIsEffectful = \nid -> maybe False fgnIsEffectful (IM.lookup nid nodeMap),
+          dvCoupleNodes = coupleNodes,
+          dvEdgeCutSafe = edgeCutSafe,
+          dvEdgeRepeatCutSafe = edgeRepeatCutSafe,
+          dvNodeSepSafe = nodeSepSafe,
+          dvLayoutCard = \nid -> IM.findWithDefault 1 nid layCardMap,
+          dvEstRank = \nid -> IM.findWithDefault 0 nid estPiMap,
+          dvNodeSig = \nid -> IM.findWithDefault (-1) nid nodeSigMap,
+          dvEdgeSig = \u v -> Map.findWithDefault (-1) (u, v) edgeSigMap
+        }
+
+-- | Restrict a 'FusionGraph' to @keepNodes@, promoting @promotedInputs@ into
+-- read-only 'NKInput' boundary ports, adding @extraRoots@ to 'fgRootIds'
+-- (preserving global 'fgRootList' for exact root-DPS output indices!), and
+-- applying pinned separator layouts @pinnedLays@.
+restrictFusionGraph ::
+  FusionGraph ->
+  [Int] ->
+  IS.IntSet -> -- promotedInputs (boundary ports on RHS)
+  IS.IntSet -> -- extraRoots (boundary outputs on LHS)
+  IM.IntMap TensorLayout -> -- pinned separator layouts
+  FusionGraph
+restrictFusionGraph fg keepNodes promotedInputs extraRoots pinnedLays =
+  let keepSet = IS.fromList keepNodes
+      adjustNode nid n =
+        let n1 = case IM.lookup nid pinnedLays of
+              Just lay -> n {fgnLayoutHint = Just lay}
+              Nothing -> n
+         in if IS.member nid promotedInputs
+              then
+                n1
+                  { fgnKind = NKInput,
+                    fgnInlinable = False,
+                    fgnIsEffectful = False,
+                    fgnComputeCost = 0.0,
+                    fgnExtraScratch = 0
+                  }
+              else n1
+      subNodes = IM.mapWithKey adjustNode (IM.filterWithKey (\k _ -> IS.member k keepSet) (fgNodes fg))
+      subEdges =
+        [ e
+          | e <- fgEdges fg,
+            IS.member (fgeSrc e) keepSet,
+            IS.member (fgeDst e) keepSet,
+            not (IS.member (fgeDst e) promotedInputs)
+        ]
+      subRoots =
+        IS.difference
+          (IS.union (IS.intersection (fgRootIds fg) keepSet) (IS.intersection extraRoots keepSet))
+          promotedInputs
+      primRoot = case IS.toList subRoots of
+        (r : _) -> r
+        [] -> case reverse keepNodes of (x : _) -> x; [] -> 0
+   in fg
+        { fgNodes = subNodes,
+          fgEdges = subEdges,
+          fgRootId = primRoot,
+          fgRootIds = subRoots,
+          -- Keep global fgRootList intact so zip [0..] fgRootList preserves exact
+          -- global output indices for Root-Slice DPS and ignores non-present roots!
+          fgRootList = fgRootList fg
+        }
+
+-- | Functorially transport decoded Phase-1 decisions from canonical periodic
+-- block @B_0@ to isomorphic block @B_j@ along the verified bijection @phi@.
+transportPhase1Decoded ::
+  FusionGraph -> -- canonical block B_0
+  FusionGraph -> -- target block B_j
+  IM.IntMap Int -> -- phi : (inB_0 ++ B_0) -> (inB_j ++ B_j)
+  Phase1Decoded ->
+  Phase1Decoded
+transportPhase1Decoded canonFg targetFg phi dec0 =
+  let invPhi = IM.fromList [(t, c) | (c, t) <- IM.toList phi]
+      fwd u = IM.findWithDefault u u phi
+      inv u = IM.findWithDefault u u invPhi
+      canonNodes = fgNodes canonFg
+      targetNodes = fgNodes targetFg
+      -- Map canonical digest -> canonical node ID for layout transport
+      canonDigToId = Map.fromList [(fgnDigest n, fgnId n) | n <- IM.elems canonNodes]
+      transportLayouts =
+        [ (fgnDigest targetN, dims, lay)
+          | (cDig, dims, lay) <- pdChosenLayoutsList dec0,
+            Just cId <- [Map.lookup cDig canonDigToId],
+            Just targetN <- [IM.lookup (fwd cId) targetNodes]
+        ]
+      transportTree targetN =
+        case IM.lookup (inv (fgnId targetN)) canonNodes of
+          Just canonN ->
+            case pdChosenTree dec0 canonN of
+              Nothing -> case fgnContractTreeCands targetN of (c0 : _) -> Just c0; [] -> Nothing
+              Just ctc0 ->
+                case elemIndex ctc0 (fgnContractTreeCands canonN) of
+                  Just idx | idx < length (fgnContractTreeCands targetN) ->
+                    Just (fgnContractTreeCands targetN !! idx)
+                  _ -> case fgnContractTreeCands targetN of (c0 : _) -> Just c0; [] -> Nothing
+          Nothing -> case fgnContractTreeCands targetN of (c0 : _) -> Just c0; [] -> Nothing
+   in dec0
+        { pdExec = \nid -> pdExec dec0 (inv nid),
+          pdManifest = \nid -> pdManifest dec0 (inv nid),
+          pdInlined = \u v -> pdInlined dec0 (inv u) (inv v),
+          pdClusterFused = \u v -> pdClusterFused dec0 (inv u) (inv v),
+          pdRowLocalFused = \u v -> pdRowLocalFused dec0 (inv u) (inv v),
+          pdAssocUnpackEdges = [(fwd u, fwd v) | (u, v) <- pdAssocUnpackEdges dec0],
+          pdZeroCopyTransposes = [(fwd nid, fwd srcId, perm, dstLay) | (nid, srcId, perm, dstLay) <- pdZeroCopyTransposes dec0],
+          pdRootDPS = [],
+          pdSTHandoffs = [(fwd s, fwd d) | (s, d) <- pdSTHandoffs dec0],
+          pdPi = \nid -> pdPi dec0 (inv nid),
+          pdEvalMult = \nid -> pdEvalMult dec0 (inv nid),
+          pdChosenTree = transportTree,
+          pdChosenLayoutsList = transportLayouts,
+          pdSolveTimeMs = 0.0
+        }
+
+-- | Interpret a 'CospanTree' in the tropical @(min, +)@ Phase-1 optimization algebra.
+solveCospanTree ::
+  ILPPhase1Config ->
+  FusionGraph ->
+  Int ->
+  IS.IntSet -> -- promotedInputs
+  IS.IntSet -> -- extraRoots
+  IM.IntMap TensorLayout -> -- pinnedLayouts
+  CospanTree Int [Int] ->
+  Either String Phase1Solution
+solveCospanTree cfg fg cidBase promIn extraR pinnedL (FixCospan node) =
+  case node of
+    CSLeaf ns ->
+      let subFg = restrictFusionGraph fg ns promIn extraR pinnedL
+       in solvePhase1Single cfg cidBase subFg
+    CSParallel _ branches -> do
+      sols <- goPar cidBase branches
+      mergePhase1Solutions fg sols
+      where
+        goPar _ [] = pure []
+        goPar cb (b : bs) = do
+          s <- solveCospanTree cfg fg cb promIn extraR pinnedL b
+          more <- goPar (nextClusterIdBase cb s) bs
+          pure (s : more)
+    CSSeries sepNodes leftTree rightTree -> do
+      let sepSet = IS.fromList sepNodes
+          assignments = enumerateBoundaryLayouts cfg fg sepNodes
+          evalOne sigma = do
+            let pin' = IM.union sigma pinnedL
+            solL <- solveCospanTree cfg fg cidBase promIn (IS.union sepSet extraR) pin' leftTree
+            let cbR = nextClusterIdBase cidBase solL
+            solR <- solveCospanTree cfg fg cbR (IS.union sepSet promIn) extraR pin' rightTree
+            mergePhase1Solutions fg [solL, solR]
+      candSols <- mapM evalOne assignments
+      case sortOn p1Objective candSols of
+        (best : _) -> pure best
+        [] -> Left "solveCospanTree: empty CSSeries boundary layout assignment"
+    CSRepeat rSpec prefTree _midTree suffTree -> do
+      let entryB = rsEntryBoundary rSpec
+          exitB = rsExitBoundary rSpec
+          lastB = rsLastBoundary rSpec
+          invSet = IS.fromList (rsInvariantPorts rSpec)
+          portSet = IS.fromList [fgnId n | n <- IM.elems (fgNodes fg), fgnKind n == NKInput]
+          portsFor s =
+            IS.fromList
+              [ fgeSrc e
+                | e <- fgEdges fg,
+                  IS.member (fgeSrc e) portSet,
+                  IS.member (fgeDst e) s
               ]
+          allFgIds = map fgnId (IM.elems (fgNodes fg))
+          assignments = enumerateBoundaryLayouts cfg fg entryB
+          evalOne sigma = do
+            -- Align pinned boundary layouts across entryB -> exitB -> lastB (periodic fixed point!)
+            let layVec = [IM.lookup s sigma | s <- entryB]
+                pinFrom bs = IM.fromList [(b, l) | (b, Just l) <- zip bs layVec]
+                pinPref = IM.union (pinFrom entryB) pinnedL
+                pinMid0 = IM.unions [pinFrom entryB, pinFrom exitB, pinnedL]
+                pinSuff = IM.union (pinFrom lastB) pinnedL
+            solPref <-
+              solveCospanTree
+                cfg
+                fg
+                cidBase
+                promIn
+                (IS.unions [IS.fromList entryB, invSet, extraR])
+                pinPref
+                prefTree
+            let cb0 = nextClusterIdBase cidBase solPref
+                canonSet = IS.fromList (rsCanonNodes rSpec)
+                canonKeep = IS.unions [canonSet, IS.fromList entryB, invSet, portsFor canonSet]
+                canonNodesList = [v | v <- allFgIds, IS.member v canonKeep]
+                canonFg =
+                  restrictFusionGraph
+                    fg
+                    canonNodesList
+                    (IS.unions [IS.fromList entryB, invSet, promIn])
+                    (IS.fromList exitB)
+                    pinMid0
+            (solMid0, decMid0) <- solvePhase1SingleDecoded cfg cb0 canonFg
+            -- Functorially transport decMid0 across remaining interior blocks B_1 .. B_{m-1}
+            let blockMapsTail = drop 1 (rsBlockMaps rSpec)
+                blockNodesTail = drop 1 (rsBlockNodes rSpec)
+                transportBlocks _ _ [] = pure []
+                transportBlocks !cb prevOutB ((phi, bNodes) : rest) = do
+                  let bSet = IS.fromList bNodes
+                      inB = prevOutB
+                      outB = [IM.findWithDefault s s phi | s <- exitB]
+                      bKeep = IS.unions [bSet, IS.fromList inB, invSet, portsFor bSet]
+                      bNodesList = [v | v <- allFgIds, IS.member v bKeep]
+                      pinB = IM.unions [pinFrom inB, pinFrom outB, pinnedL]
+                      bFg =
+                        restrictFusionGraph
+                          fg
+                          bNodesList
+                          (IS.unions [IS.fromList inB, invSet, promIn])
+                          (IS.fromList outB)
+                          pinB
+                      decB = transportPhase1Decoded canonFg bFg phi decMid0
+                  solB <- case decodePhase1Solution cfg cb bFg decB of
+                    Right s -> pure s
+                    Left _ -> solvePhase1Single cfg cb bFg
+                  more <- transportBlocks (nextClusterIdBase cb solB) outB rest
+                  pure (solB : more)
+            solRest <- transportBlocks (nextClusterIdBase cb0 solMid0) exitB (zip blockMapsTail blockNodesTail)
+            let cbSuff = foldl' nextClusterIdBase cb0 (solMid0 : solRest)
+            solSuff <-
+              solveCospanTree
+                cfg
+                fg
+                cbSuff
+                (IS.unions [IS.fromList lastB, invSet, promIn])
+                extraR
+                pinSuff
+                suffTree
+            mergePhase1Solutions fg (solPref : solMid0 : solRest <> [solSuff])
+      candSols <- mapM evalOne assignments
+      case sortOn p1Objective candSols of
+        (best : _) -> pure best
+        [] -> Left "solveCospanTree: empty CSRepeat boundary layout assignment"
 
 data Phase1Decoded = Phase1Decoded
   { pdExec :: !(Int -> Bool),
@@ -3764,17 +4467,72 @@ solvePhase1Single ::
   Int ->
   FusionGraph ->
   Either String Phase1Solution
-solvePhase1Single cfg cidBase fg = do
-  -- Branded MILP solve with exact lazy triangle transitivity cuts for |grp| > 10!
-  let sepTriangleCuts :: forall s. Phase1Vars s -> MILPSolution s -> [Cut s]
-      sepTriangleCuts vars sol =
-        concatMap (sepGroup vars sol) (pvLargeDomGroups vars)
-      sepGroup :: forall s. Phase1Vars s -> MILPSolution s -> [Int] -> [Cut s]
-      sepGroup vars sol grp =
+solvePhase1Single cfg cidBase fg = fst <$> solvePhase1SingleDecoded cfg cidBase fg
+
+solvePhase1SingleDecoded ::
+  ILPPhase1Config ->
+  Int ->
+  FusionGraph ->
+  Either String (Phase1Solution, Phase1Decoded)
+solvePhase1SingleDecoded cfg cidBase fg = do
+  -- Branded MILP solve with exact lazy separation:
+  --   1. Big-M-free multicut path cuts ∑_{e ∈ P} s_e >= 1 separating any
+  --      conflicting anchor pair connected by fused edges (x == 0 or h == 0).
+  --   2. Exact lazy triangle transitivity cuts for |grp| > 10.
+  let sepPhase1Cuts :: forall s. Phase1Vars s -> MILPSolution s -> [Cut s]
+      sepPhase1Cuts vars sol =
         let lookupSep a b =
               let p = if a < b then (a, b) else (b, a)
                in Map.lookup p (pvX vars) <|> Map.lookup p (pvH vars)
-            fusedAdj =
+            fusedAdjGlobal =
+              foldl'
+                ( \m ((a, b), sv) ->
+                    if not (varBool sol sv)
+                      then IM.insertWith (++) a [(b, sv)] (IM.insertWith (++) b [(a, sv)] m)
+                      else m
+                )
+                IM.empty
+                (Map.toList (pvX vars) <> Map.toList (pvH vars))
+            -- Extract ALL edge-disjoint shortest fused paths between conflicting
+            -- anchors (u1, u2) in a single round to minimize lazy-cut iterations!
+            bfsDisjointPaths src dst = goDisjoint Set.empty
+              where
+                bfsOne usedEdges = go IS.empty [(src, [])]
+                  where
+                    go _ [] = Nothing
+                    go vis ((q, path) : qs)
+                      | q == dst = Just path
+                      | IS.member q vis = go vis qs
+                      | otherwise =
+                          let vis' = IS.insert q vis
+                              nbrs =
+                                [ (nxt, ((min q nxt, max q nxt), sv) : path)
+                                  | (nxt, sv) <- IM.findWithDefault [] q fusedAdjGlobal,
+                                    not (IS.member nxt vis'),
+                                    not (Set.member (min q nxt, max q nxt) usedEdges)
+                                ]
+                           in go vis' (qs <> nbrs)
+                goDisjoint usedEdges =
+                  case bfsOne usedEdges of
+                    Nothing -> []
+                    Just edgePath ->
+                      let used' = foldl' (\s (ek, _) -> Set.insert ek s) usedEdges edgePath
+                       in map snd edgePath : goDisjoint used'
+            anchorCuts =
+              take 64
+                [ cutGe [(sv, 1.0) | sv <- pathVars] 1.0
+                  | (u1, u2) <- pvConflictAnchors vars,
+                    pathVars <- bfsDisjointPaths u1 u2,
+                    not (null pathVars)
+                ]
+            triCuts =
+              if p1EnableTriangleCuts cfg && IM.size (fgNodes fg) <= 80
+                then concatMap (sepGroup lookupSep sol) (pvLargeDomGroups vars)
+                else []
+         in anchorCuts <> triCuts
+      sepGroup :: forall s. (Int -> Int -> Maybe (VarId s)) -> MILPSolution s -> [Int] -> [Cut s]
+      sepGroup lookupSep sol grp =
+        let fusedAdj =
               foldl'
                 ( \m (u, v) ->
                     case lookupSep u v of
@@ -3783,8 +4541,6 @@ solvePhase1Single cfg cidBase fg = do
                 )
                 IM.empty
                 [(u, v) | u <- grp, v <- grp, u < v]
-            -- BFS from each u finds any w reachable via fused edges (u -> ... -> w)
-            -- whose direct separation variable s_{u,w} is 1, yielding a violated triangle!
             cuts =
               [ cutLe [(sUW, 1.0), (sUV, -1.0), (sVW, -1.0)] 0.0
                 | u <- grp,
@@ -3799,23 +4555,33 @@ solvePhase1Single cfg cidBase fg = do
               ]
          in take 64 cuts
   -- Deterministic size-aware lazy-cut & solver-work scaling:
-  -- * |V| <= 80: up to 1 lazy triangle-cut refinement round for |grp| > 10.
-  -- * |V| > 80: single-pass MILP (decodePhase1Solution already forms exact
-  --   valid convex partitions via FusionAlgebra) with tighter deterministic
-  --   node/gap budgets so 200-400 node 2nd-order AD graphs compile fast!
+  -- Cospan + periodic decomposition already factors structured large graphs into
+  -- small bags (<= 48 nodes); for genuinely monolithic large bags, give
+  -- ILPTierAggressive a wider node/gap budget so it can close near 0.1%.
   let nFgNodes = IM.size (fgNodes fg)
-      lazyRounds = if p1EnableTriangleCuts cfg && nFgNodes <= 80 then 1 else 0
+      lazyRounds = if nFgNodes > 60 then 2 :: Int else 4 :: Int
       baseSc = p1SolverConfig cfg
+      isAggressive = maybe False (>= 500) (scMaxMipNodes baseSc)
       effSc
-        | nFgNodes > 150 =
+        | nFgNodes > 150 && isAggressive =
             baseSc
-              { scMaxMipNodes = fmap (min 32) (scMaxMipNodes baseSc),
-                scMipRelGap = max 2.0e-2 (scMipRelGap baseSc)
+              { scMaxMipNodes = fmap (min 128) (scMaxMipNodes baseSc),
+                scMipRelGap = max 5.0e-3 (scMipRelGap baseSc)
               }
-        | nFgNodes > 80 =
+        | nFgNodes > 150 =
             baseSc
               { scMaxMipNodes = fmap (min 64) (scMaxMipNodes baseSc),
                 scMipRelGap = max 1.0e-2 (scMipRelGap baseSc)
+              }
+        | nFgNodes > 80 && isAggressive =
+            baseSc
+              { scMaxMipNodes = fmap (min 256) (scMaxMipNodes baseSc),
+                scMipRelGap = max 1.0e-3 (scMipRelGap baseSc)
+              }
+        | nFgNodes > 80 =
+            baseSc
+              { scMaxMipNodes = fmap (min 128) (scMaxMipNodes baseSc),
+                scMipRelGap = max 5.0e-3 (scMipRelGap baseSc)
               }
         | otherwise = baseSc
   decoded <-
@@ -3824,7 +4590,7 @@ solvePhase1Single cfg cidBase fg = do
       effSc
       lazyRounds
       (buildPhase1MILP cfg fg)
-      sepTriangleCuts
+      sepPhase1Cuts
       ( \vars sol ->
           let chosenContractCtc :: FGNode -> Maybe ContractTreeCandidate
               chosenContractCtc n =
@@ -3910,7 +4676,8 @@ solvePhase1Single cfg cidBase fg = do
                   pdIsOptimal = msStatus sol == HighsOptimal
                 }
       )
-  decodePhase1Solution cfg cidBase fg decoded
+  sol <- decodePhase1Solution cfg cidBase fg decoded
+  pure (sol, decoded)
 
 decodePhase1Solution ::
   ILPPhase1Config ->
@@ -3938,7 +4705,11 @@ decodePhase1Solution cfg cidBase fg dec = do
              in max 0.0 mult * fromIntegral (fgnNumElems n) * fgnComputeCost n
       (clusters0, clusterWorkMap) = reconstructClusters cfg cidBase fg dec chosenContractCtc nodeFlops
       baseAliases = fgAliases fg
-      rootDigs = [resolveDigestKey baseAliases (fgnDigest (nodeMap IM.! rId)) | rId <- fgRootList fg]
+      rootDigs =
+        [ resolveDigestKey baseAliases (fgnDigest n)
+          | rId <- IS.toList (fgRootIds fg),
+            Just n <- [IM.lookup rId nodeMap]
+        ]
       outDigSet0 = Set.fromList rootDigs
       -- 1. Apply global Phase-1 Root-Slice Zero-Copy DPS decisions (EMZeroCopyAlias)
       (clustersDPS, outSlices) =
@@ -4156,7 +4927,7 @@ reconstructClusters cfg cidBase fg dec chosenContractCtc nodeFlops =
             fgnKind n /= NKInput,
             pdExec dec (fgnId n)
         ]
-      isManifest = pdManifest dec
+      isManifest nid = pdManifest dec nid || IS.member nid splitForceManIds
       isInlined = pdInlined dec
       isClusterFused = pdClusterFused dec
       isRowLocalFused = pdRowLocalFused dec
@@ -4165,7 +4936,12 @@ reconstructClusters cfg cidBase fg dec chosenContractCtc nodeFlops =
       resolveAliasDig = resolveDigestKey aliases
       digestMap = Map.fromList [(fgnDigest n, n) | n <- IM.elems nodeMap]
       lookupByDigest d = Map.lookup (resolveAliasDig d) digestMap
-      rootOutDigs = Set.fromList [resolveAliasDig (fgnDigest (nodeMap IM.! rId)) | rId <- fgRootList fg]
+      rootOutDigs =
+        Set.fromList
+          [ resolveAliasDig (fgnDigest n)
+            | rId <- IS.toList (fgRootIds fg),
+              Just n <- [IM.lookup rId nodeMap]
+          ]
 
       -- Group executed nodes by domain and partition into connected components
       -- of fused edges (x == 0 or h == 0 or rl == 1), ordered canonically by pi.
@@ -4220,8 +4996,34 @@ reconstructClusters cfg cidBase fg dec chosenContractCtc nodeFlops =
               | IS.member u vis = go vis us
               | otherwise =
                   let (comp, vis') = bfs vis [u]
-                   in comp : go vis' us
+                      -- Belt-and-suspenders guard: if two conflicting anchors ever
+                      -- landed in one component (e.g. node-cap cutoff before lazy
+                      -- multicut finished), split conflicting anchors safely.
+                      ancs =
+                        [ (nid, ac)
+                          | nid <- sort comp,
+                            let ac = nodeAnchorClass (p1TargetCUDA cfg) (nodeMap IM.! nid),
+                            ac /= AnchorNone
+                        ]
+                      hasConflict =
+                        any
+                          (\((a1, ac1), (a2, ac2)) -> a1 < a2 && not (anchorsCanCoexist ac1 ac2))
+                          [(x, y) | x <- ancs, y <- ancs]
+                      splitC = if hasConflict then [[nid] | nid <- sort comp] else [comp]
+                   in splitC <> go vis' us
          in singles <> go IS.empty mergeable
+
+      splitForceManIds :: IS.IntSet
+      splitForceManIds =
+        IS.fromList
+          [ fgeSrc e
+            | (_, _, comp) <- rawGroups,
+              let cSet = IS.fromList comp,
+              e <- fgEdges fg,
+              IS.member (fgeSrc e) cSet,
+              not (IS.member (fgeDst e) cSet),
+              not (isInlined (fgeSrc e) (fgeDst e))
+          ]
 
       -- Split a row-local group into sub-stages (maximal register-fused sub-components
       -- ordered topologically by node ID).
@@ -4671,13 +5473,31 @@ reconstructClusters cfg cidBase fg dec chosenContractCtc nodeFlops =
                    in case materializeRowLocalCluster scFin aliases cid outerSh innerSh oDim iDim extReads cands of
                         Just rlCl -> [rlCl]
                         Nothing ->
-                          -- Fallback if dynamic row-local budget exceeded: emit individual ClusterFors
-                          [ extendScopeTo emptyScope freshBase $ \(scF :: Scope lF) ->
-                              let (lv, scF1) = unsafeFreshBinderIn scF
-                                  ((bs, _), scF2) = runState (buildBindingsSeq prodSh lv IM.empty stIds) scF1
-                               in mkClusterFor scF2 (cid * 100 + k) prodSh (fgnNumElems firstN) lv bs
-                            | (k, stIds) <- zip [0 :: Int ..] stages
-                          ]
+                          -- Fallback if dynamic row-local budget exceeded: emit individual
+                          -- ClusterFors and force manifest=True on every inter-stage producer
+                          -- so downstream stages never reference an unmaterialized buffer!
+                          let interStageProds =
+                                IS.fromList
+                                  [ fgeSrc e
+                                    | e <- fgEdges fg,
+                                      IS.member (fgeSrc e) compSet,
+                                      IS.member (fgeDst e) compSet
+                                  ]
+                              forceManBinding :: forall lB. SomeClusterBinding lB -> SomeClusterBinding lB
+                              forceManBinding (SomeClusterBinding d sv isM nEl eB expr) =
+                                let mustMan =
+                                      isM
+                                        || Set.member (resolveAliasDig d) extReads
+                                        || case lookupByDigest (resolveAliasDig d) of
+                                          Just nd -> IS.member (fgnId nd) interStageProds
+                                          Nothing -> False
+                                 in SomeClusterBinding d sv mustMan nEl eB expr
+                           in [ extendScopeTo emptyScope freshBase $ \(scF :: Scope lF) ->
+                                  let (lv, scF1) = unsafeFreshBinderIn scF
+                                      ((bs, _), scF2) = runState (buildBindingsSeq prodSh lv IM.empty stIds) scF1
+                                   in mkClusterFor scF2 (cid * 100 + k) prodSh (fgnNumElems firstN) lv (map forceManBinding bs)
+                                | (k, stIds) <- zip [0 :: Int ..] stages
+                              ]
               _ ->
                 [ extendScopeTo emptyScope freshBase $ \(scF :: Scope lF) ->
                     case fgnShape firstN of

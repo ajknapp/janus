@@ -173,7 +173,9 @@ library
                       Janus.Tensor.Bench.BLIS
                       Janus.Tensor.Compile
                       Janus.Tensor.Compile.Algebra.GaloisT
+                      Janus.Tensor.Compile.Algebra.GraphDecomp
                       Janus.Tensor.Compile.Algebra.Lattice
+                      Janus.Tensor.Compile.Algebra.OrderIdeal
                       Janus.Tensor.Compile.CSE
                       Janus.Tensor.Compile.Cluster
                       Janus.Tensor.Compile.DagWalk
@@ -381,6 +383,7 @@ test-suite janus-test
                       Test.Janus.Tensor.OptProps.Verify
                       Test.Janus.Tensor.OptProps.Gen
                       Test.Janus.Tensor.OptProps.AlgebraLaws
+                      Test.Janus.Tensor.OptProps.DecompAndOrderIdeal
                       Test.Janus.Tensor.OptProps.FoilLaws
                       Test.Janus.Tensor.OptProps.FusionLaws
                       Test.Janus.Tensor.OptProps.CSEAndLifting
