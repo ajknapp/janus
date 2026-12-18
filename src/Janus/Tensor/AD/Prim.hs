@@ -140,6 +140,7 @@ import Janus.Tensor.DSL
     inputTab,
     (!),
   )
+import Janus.Tensor.Foil (S (VoidS))
 import Janus.Tensor.IR (Expr, RawNode, Tab, buildNode, materialize, rawNodeShape)
 import Janus.Tensor.Index (IxKind (..), IxSet (..), SIx (..), eqSIx)
 import Janus.Tensor.Types (emptyPrimAttrs)
@@ -188,7 +189,7 @@ instance HShapesIx '[] where
 
 instance (IxSet sh, TensorScalar a, HShapesIx rest) => HShapesIx ('(sh, a) ': rest) where
   hShapesReify = HSCons (six @sh) (hShapesReify @rest)
-  fromSomeRawNodes lbl (SomeRawNodeAny sh' (n :: RawNode sh' b) : rest)
+  fromSomeRawNodes lbl (SomeRawNodeAny sh' (n :: RawNode VoidS sh' b) : rest)
     | Just Refl <- eqT @a @b,
       Just Refl <- eqSIx (six @sh) sh' =
         HTCons (rawNodeToTab n) (fromSomeRawNodes @rest lbl rest)
@@ -204,7 +205,7 @@ instance (IxSet sh, TensorScalar a, HShapesIx rest) => HShapesIx ('(sh, a) ': re
     String ->
     [SomeRawNodeAny] ->
     HNodesDSL (LiftGrad r ('(sh, a) ': rest))
-  fromSomeRawNodesGrad lbl (SomeRawNodeAny sh' (n :: RawNode sh' b) : rest)
+  fromSomeRawNodesGrad lbl (SomeRawNodeAny sh' (n :: RawNode VoidS sh' b) : rest)
     | Just Refl <- eqT @a @b,
       Just Refl <- eqSIx (SIxProd (six @r) (six @sh)) sh' =
         HTCons (rawNodeToTab n) (fromSomeRawNodesGrad @rest @r lbl rest)
@@ -225,7 +226,7 @@ instance (IxSet sh, TensorScalar a, HShapesIx rest) => HShapesIx ('(sh, a) ': re
      in (HTCons (inputTab @sh @a nm) restTabs, nm : restNms)
   extractGradHNodes gMap (nm : nms) =
     let gTab = case Map.lookup nm gMap of
-          Just (SomeRawNodeAny sh' (gN :: RawNode sh' b))
+          Just (SomeRawNodeAny sh' (gN :: RawNode VoidS sh' b))
             | Just Refl <- eqT @a @b, Just Refl <- eqSIx (six @sh) sh' -> rawNodeToTab gN
           _ -> rawNodeToTab (zeroRawNode (six @sh))
      in HTCons gTab (extractGradHNodes @rest gMap nms)

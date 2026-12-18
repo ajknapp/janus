@@ -70,10 +70,23 @@ module Janus.Tensor.Compile.Layout
     layoutDigestTag,
 
     -- * Host Reference Encode / Decode (Exact Bijections & Masked Reads)
+    LayoutAddrMask (..),
+    layoutAddrMask,
     LayoutAddr (..),
     evalLayoutAddr,
     evalLayoutOrd,
     evalLayoutDecode,
+
+    -- * Layout Validation (Static Witness)
+    LayoutError (..),
+    ValidatedLayout,
+    validateLayout,
+    vlDims,
+    vlLayout,
+
+    -- * Unified Final-Tagless Layout Interpreter
+    LayoutDict (..),
+    evalLayoutGeneric,
 
     -- * Embedded Janus Codegen (`ExpJanus e` & Linear-AST `CmdJanus m e`)
     LayoutAddrE (..),
@@ -102,9 +115,14 @@ where
 
 import Control.Monad (forM_, when)
 import Data.Bits (Bits (..))
+import Data.Functor.Identity (Identity (..))
 import Data.Hashable (Hashable)
 import Data.Int (Int64)
 import Data.List (sort)
+import Data.Semilattice.Join (Join (..))
+import Data.Semilattice.Lower (Lower (..))
+import Data.Semilattice.Meet (Meet (..))
+import Data.Semilattice.Upper (Upper (..))
 import qualified Data.Text as Text
 import Data.Word (Word64)
 import GHC.Generics (Generic)
@@ -826,16 +844,6 @@ diagDiffPhysicalSize (d0 : ds) Nothing =
   let nDiags = product [d0 + dr - 1 | dr <- ds]
    in nDiags * d0
 
-diagDiff2DPrefix :: Int -> Int -> Int -> Int
-diagDiff2DPrefix m n d
-  | d <= -(m - 1) = 0
-  | otherwise = sum [diagLen k | k <- [-(m - 1) .. d - 1]]
-  where
-    diagLen k =
-      let iLo = max 0 (-k)
-          iHi = min (m - 1) (n - 1 - k)
-       in max 0 (iHi - iLo + 1)
-
 --------------------------------------------------------------------------------
 -- 8. Physical Storage Sizing & Metadata Queries
 --------------------------------------------------------------------------------
@@ -946,8 +954,41 @@ layoutDigestTag :: TensorLayout -> Text.Text
 layoutDigestTag = Text.pack . show
 
 --------------------------------------------------------------------------------
--- 9. Host Reference Address Evaluation & Exact Inverse Decoding
+-- 9. Layout Mask Semilattice, Static Validation & Unified Interpreter
 --------------------------------------------------------------------------------
+
+-- | 3-element commutative bounded lattice governing hierarchical composition of
+-- masked layouts (e.g., tiled banded or packed-triangular layouts):
+--
+-- @MaskInMem ⊑ MaskImplicitUnit ⊑ MaskImplicitZero@
+--
+-- Under join ('\/'):
+--
+-- * @MaskInMem \/ m = m@ (stored slot yields to any mask)
+-- * @MaskImplicitUnit \/ MaskImplicitUnit = MaskImplicitUnit@
+-- * @MaskImplicitZero \/ _ = MaskImplicitZero@ (absorbing element: out-of-band
+--   or out-of-simplex always dominates an inner implicit unit diagonal).
+data LayoutAddrMask
+  = MaskInMem
+  | MaskImplicitUnit
+  | MaskImplicitZero
+  deriving stock (Eq, Ord, Enum, Bounded, Show, Read, Generic)
+
+instance Join LayoutAddrMask where
+  (\/) = max
+  {-# INLINE (\/) #-}
+
+instance Lower LayoutAddrMask where
+  lowerBound = MaskInMem
+  {-# INLINE lowerBound #-}
+
+instance Meet LayoutAddrMask where
+  (/\) = min
+  {-# INLINE (/\) #-}
+
+instance Upper LayoutAddrMask where
+  upperBound = MaskImplicitZero
+  {-# INLINE upperBound #-}
 
 -- | Result of mapping logical coordinates to a physical buffer slot.
 data LayoutAddr
@@ -959,168 +1000,370 @@ data LayoutAddr
     AddrImplicitUnit
   deriving stock (Eq, Ord, Show)
 
-evalLayoutAddr :: [Int] -> TensorLayout -> [Int] -> LayoutAddr
-evalLayoutAddr dims lay coords = case lay of
+-- | Extract the 'LayoutAddrMask' from a 'LayoutAddr'.
+layoutAddrMask :: LayoutAddr -> LayoutAddrMask
+layoutAddrMask = \case
+  AddrSlot _ -> MaskInMem
+  AddrImplicitUnit -> MaskImplicitUnit
+  AddrImplicitZero -> MaskImplicitZero
+
+-- | Validation errors for a 'TensorLayout' paired with concrete logical extents.
+data LayoutError
+  = LayoutInvalidDims ![Int]
+  | LayoutInvalidPerm !Int ![Int]
+  | LayoutInvalidAxisPartition !Int ![Int] ![Int]
+  | LayoutInvalidTileAxis !Int !Int
+  | LayoutInvalidTileSize !Int !Int
+  | LayoutInvalidInterleaveAxis !Int !Int
+  | LayoutInvalidBand !Int !Int
+  | LayoutInvalidSubLayout !String !LayoutError
+  deriving stock (Eq, Show)
+
+-- | Kiselyov-style static witness that a 'TensorLayout' has valid axis
+-- permutations, partitions, positive tile sizes, and valid sub-layouts for
+-- 'vlDims'. Only constructible via 'validateLayout'.
+data ValidatedLayout = ValidatedLayout
+  { vlDims :: ![Int],
+    vlLayout :: !TensorLayout
+  }
+  deriving stock (Eq, Show)
+
+-- | Validate that @lay@ is well-formed for shape @dims@.
+validateLayout :: [Int] -> TensorLayout -> Either LayoutError ValidatedLayout
+validateLayout dims lay
+  | any (< 0) dims = Left (LayoutInvalidDims dims)
+  | otherwise = ValidatedLayout dims lay <$ go dims lay
+  where
+    checkPerm rank perm
+      | length perm == rank && sort perm == [0 .. rank - 1] = Right ()
+      | otherwise = Left (LayoutInvalidPerm rank perm)
+    checkPartition rank xs ys
+      | sort (xs <> ys) == [0 .. rank - 1] && length xs + length ys == rank = Right ()
+      | otherwise = Left (LayoutInvalidAxisPartition rank xs ys)
+    go ds l =
+      let rank = length ds
+       in case l of
+            LayoutStrided perm _ -> checkPerm rank perm
+            LayoutTiled tiles outerL innerL -> do
+              let seenAxes = map fst tiles
+              mapM_
+                ( \(a, t) -> do
+                    when (a < 0 || a >= rank) $ Left (LayoutInvalidTileAxis rank a)
+                    when (t <= 0) $ Left (LayoutInvalidTileSize a t)
+                )
+                tiles
+              when (length (sort seenAxes) /= length (dedupSorted (sort seenAxes))) $
+                Left (LayoutInvalidPerm rank seenAxes)
+              let outerDims =
+                    [ case lookup a tiles of
+                        Just t | t > 0 -> (d + t - 1) `div` t
+                        _ -> d
+                      | (a, d) <- zip [0 ..] ds
+                    ]
+                  innerDims = [t | (_, t) <- tiles]
+              mapLeft (LayoutInvalidSubLayout "tiled-outer") (go outerDims outerL)
+              mapLeft (LayoutInvalidSubLayout "tiled-inner") (go innerDims innerL)
+            LayoutMorton cAxes bAxes _ -> checkPartition rank cAxes bAxes
+            LayoutHilbert cAxes bAxes _ -> checkPartition rank cAxes bAxes
+            LayoutDiagonal dAxes bAxes _ mBand -> do
+              checkPartition rank dAxes bAxes
+              case mBand of
+                Just (lo, hi) | lo > hi -> Left (LayoutInvalidBand lo hi)
+                _ -> Right ()
+            LayoutPackedTriangular sAxes bAxes _ _ _ -> checkPartition rank sAxes bAxes
+            LayoutInterleaved ax style baseL -> do
+              when (ax < 0 || ax >= rank) $ Left (LayoutInvalidInterleaveAxis rank ax)
+              case style of
+                InterleaveAoS -> Right ()
+                InterleaveAoSoA w ->
+                  let w' = max 1 w
+                      dAx = ds !! ax
+                      outerDims = replaceAt ax ((dAx + w' - 1) `div` w') ds
+                   in mapLeft (LayoutInvalidSubLayout "interleave-aosoa") (go outerDims baseL)
+                InterleaveBankStripe _ _ ->
+                  mapLeft (LayoutInvalidSubLayout "interleave-swizzle") (go ds baseL)
+            LayoutHierarchical [] -> Right ()
+            LayoutHierarchical [LayoutLevelSpec [] subLay] ->
+              mapLeft (LayoutInvalidSubLayout "hierarchical-leaf") (go ds subLay)
+            LayoutHierarchical (LayoutLevelSpec tiles subLay : rest) ->
+              if null tiles
+                then mapLeft (LayoutInvalidSubLayout "hierarchical-level") (go ds subLay)
+                else go ds (LayoutTiled tiles subLay (LayoutHierarchical rest))
+    mapLeft f = either (Left . f) Right
+    dedupSorted [] = []
+    dedupSorted [x] = [x]
+    dedupSorted (x : y : rest)
+      | x == y = dedupSorted (y : rest)
+      | otherwise = x : dedupSorted (y : rest)
+
+-- | Unified final-tagless algebra dictionary parameterized over monad @m@,
+-- index type @i@, and boolean mask type @b@. Host ('evalLayoutAddr'), pure
+-- embedded ('evalLayoutAddrE'), and linear-AST monadic ('evalLayoutAddrM')
+-- evaluators all execute through 'evalLayoutGeneric' so host and embedded
+-- semantics can never diverge.
+data LayoutDict m i b = LayoutDict
+  { laLit :: !(Int -> i),
+    laAdd :: !(i -> i -> i),
+    laSub :: !(i -> i -> i),
+    laMul :: !(i -> i -> i),
+    laQuot :: !(i -> i -> i),
+    laRem :: !(i -> i -> i),
+    laMax :: !(i -> i -> i),
+    laEq :: !(i -> i -> b),
+    laLe :: !(i -> i -> b),
+    laLt :: !(i -> i -> b),
+    laGe :: !(i -> i -> b),
+    laTrue :: !b,
+    laFalse :: !b,
+    laAnd :: !(b -> b -> b),
+    laOr :: !(b -> b -> b),
+    laIf :: !(b -> i -> i -> i),
+    laXor :: !(i -> i -> i),
+    laAndBits :: !(i -> i -> i),
+    laBind :: !(i -> m i),
+    laMorton :: !([Int] -> MortonMode -> [i] -> m i),
+    laHilbert :: !([Int] -> [i] -> m i),
+    laAntiDiag :: !([Int] -> [i] -> m i),
+    laSimplex :: !([i] -> m i),
+    laSortAsc :: !([i] -> m [i])
+  }
+
+rowMajorIndexDict :: LayoutDict m i b -> [Int] -> [i] -> i
+rowMajorIndexDict d dims coords =
+  foldl' (\acc (dim, c) -> laAdd d (laMul d acc (laLit d dim)) c) (laLit d 0) (zip dims coords)
+
+-- | Single authoritative layout address evaluator shared by host, pure
+-- embedded, and monadic embedded backends. Returns @(offset, inMemory, isUnit)@,
+-- combining tiled masks via the exact 'LayoutAddrMask' join semilattice:
+--
+-- @
+-- inMem'  = oInMem && iInMem
+-- isUnit' = (oIsUnit && (iInMem || iIsUnit)) || (iIsUnit && oInMem)
+-- @
+evalLayoutGeneric ::
+  (Monad m) =>
+  LayoutDict m i b ->
+  [Int] ->
+  TensorLayout ->
+  [i] ->
+  m (i, b, b)
+evalLayoutGeneric d dims lay coords = case lay of
   LayoutStrided perm pads ->
     let permDims = [dims !! a | a <- perm]
         paddedDims = zipWith applyPadSpec (pads <> repeat PadNone) permDims
         permCoords = [coords !! a | a <- perm]
-     in AddrSlot (rowMajorIndex paddedDims permCoords)
-  LayoutTiled tiles outerL innerL ->
+     in pure (rowMajorIndexDict d paddedDims permCoords, laTrue d, laFalse d)
+  LayoutTiled tiles outerL innerL -> do
     let outerDims =
           [ case lookup a tiles of
-              Just t | t > 0 -> (d + t - 1) `div` t
-              _ -> d
-            | (a, d) <- zip [0 ..] dims
-          ]
-        outerCoords =
-          [ case lookup a tiles of
-              Just t | t > 0 -> c `div` t
-              _ -> c
-            | (a, c) <- zip [0 ..] coords
+              Just t | t > 0 -> (dim + t - 1) `div` t
+              _ -> dim
+            | (a, dim) <- zip [0 ..] dims
           ]
         innerDims = [max 1 t | (_, t) <- tiles]
-        innerCoords = [coords !! a `mod` max 1 t | (a, t) <- tiles]
-        innerSz = layoutPhysicalSize innerDims innerL
-     in case (evalLayoutAddr outerDims outerL outerCoords, evalLayoutAddr innerDims innerL innerCoords) of
-          (AddrSlot o, AddrSlot i) -> AddrSlot (o * innerSz + i)
-          (AddrImplicitZero, _) -> AddrImplicitZero
-          (_, AddrImplicitZero) -> AddrImplicitZero
-          _ -> AddrImplicitUnit
-  LayoutMorton cAxes bAxes mode ->
+        innerSz = laLit d (layoutPhysicalSize innerDims innerL)
+    outerCoords <-
+      mapM
+        ( \(a, c) ->
+            case lookup a tiles of
+              Just t | t > 0 -> laBind d (laQuot d c (laLit d t))
+              _ -> pure c
+        )
+        (zip [0 ..] coords)
+    innerCoords <-
+      mapM
+        (\(a, t) -> laBind d (laRem d (coords !! a) (laLit d (max 1 t))))
+        tiles
+    (oOff, oInMem, oIsUnit) <- evalLayoutGeneric d outerDims outerL outerCoords
+    (iOff, iInMem, iIsUnit) <- evalLayoutGeneric d innerDims innerL innerCoords
+    let off' = laAdd d (laMul d oOff innerSz) iOff
+        -- Exact boolean encoding of LayoutAddrMask join:
+        --   MaskInMem ⊑ MaskImplicitUnit ⊑ MaskImplicitZero
+        -- MaskImplicitZero (inMem=F, isUnit=F) absorbs MaskImplicitUnit!
+        inMem' = laAnd d oInMem iInMem
+        isUnit' =
+          laOr
+            d
+            (laAnd d oIsUnit (laOr d iInMem iIsUnit))
+            (laAnd d iIsUnit oInMem)
+    pure (off', inMem', isUnit')
+  LayoutMorton cAxes bAxes mode -> do
     let bDims = [dims !! a | a <- bAxes]
         bCoords = [coords !! a | a <- bAxes]
         cDims = [dims !! a | a <- cAxes]
         cCoords = [coords !! a | a <- cAxes]
-        cSz = mortonPhysicalSize cDims mode
-     in AddrSlot (rowMajorIndex bDims bCoords * cSz + mortonEncodeHost cDims mode cCoords)
-  LayoutHilbert cAxes bAxes _ ->
+        cSz = laLit d (mortonPhysicalSize cDims mode)
+    mOrd <- laMorton d cDims mode cCoords
+    pure (laAdd d (laMul d (rowMajorIndexDict d bDims bCoords) cSz) mOrd, laTrue d, laFalse d)
+  LayoutHilbert cAxes bAxes _ -> do
     let bDims = [dims !! a | a <- bAxes]
         bCoords = [coords !! a | a <- bAxes]
         cDims = [dims !! a | a <- cAxes]
         cCoords = [coords !! a | a <- cAxes]
-        cSz = hilbertPhysicalSize cDims
-     in AddrSlot (rowMajorIndex bDims bCoords * cSz + hilbertEncodeHost cDims cCoords)
-  LayoutDiagonal dAxes bAxes kind mBand ->
+        cSz = laLit d (hilbertPhysicalSize cDims)
+    hOrd <- laHilbert d cDims cCoords
+    pure (laAdd d (laMul d (rowMajorIndexDict d bDims bCoords) cSz) hOrd, laTrue d, laFalse d)
+  LayoutDiagonal dAxes bAxes kind mBand -> do
     let bDims = [dims !! a | a <- bAxes]
         bCoords = [coords !! a | a <- bAxes]
         dDims = [dims !! a | a <- dAxes]
         dCoords = [coords !! a | a <- dAxes]
-        bOrd = rowMajorIndex bDims bCoords
-     in case kind of
-          DiagAntiSum ->
-            let innerSz = product dDims
-             in AddrSlot (bOrd * innerSz + antiDiagEncodeHost dDims dCoords)
-          DiagDiff ->
-            let innerSz = diagDiffPhysicalSize dDims mBand
-             in case (dDims, dCoords, mBand) of
-                  ([m, n], [i, j], Nothing) ->
-                    let d = j - i
-                        pref = diagDiff2DPrefix m n d
-                        pos = i - max 0 (-d)
-                     in AddrSlot (bOrd * innerSz + pref + pos)
-                  (d0 : ds, c0 : cs, Just (lo, hi)) ->
-                    let diffs = map (\c -> c - c0) cs
-                        inBand = all (\df -> df >= lo && df <= hi) diffs
-                        bandW = max 1 (hi - lo + 1)
-                        shifted = map (\df -> df - lo) diffs
-                        diagId = rowMajorIndex (replicate (length ds) bandW) shifted
-                     in if inBand
-                          then AddrSlot (bOrd * innerSz + diagId * d0 + c0)
-                          else AddrImplicitZero
-                  (d0 : ds, c0 : cs, Nothing) ->
-                    let shiftedDims = [d0 + dr - 1 | dr <- ds]
-                        shifted = [c - c0 + (d0 - 1) | c <- cs]
-                        diagId = rowMajorIndex shiftedDims shifted
-                     in AddrSlot (bOrd * innerSz + diagId * d0 + c0)
-                  _ -> AddrSlot (bOrd * innerSz)
-  LayoutPackedTriangular sAxes bAxes triOrd dMode isSym ->
+        bOrd = rowMajorIndexDict d bDims bCoords
+    case kind of
+      DiagAntiSum -> do
+        let innerSz = laLit d (product dDims)
+        aOrd <- laAntiDiag d dDims dCoords
+        pure (laAdd d (laMul d bOrd innerSz) aOrd, laTrue d, laFalse d)
+      DiagDiff ->
+        let innerSz = laLit d (diagDiffPhysicalSize dDims mBand)
+         in case (dDims, dCoords, mBand) of
+              ([m, n], [i, j], Nothing) ->
+                let diff = laSub d j i
+                    mE = laLit d m
+                    nE = laLit d n
+                    u = laAdd d diff (laSub d mE (laLit d 1))
+                    minMN = laLit d (min m n)
+                    maxMN = laLit d (max m n)
+                    p1 = laQuot d (laMul d u (laAdd d u (laLit d 1))) (laLit d 2)
+                    p2 =
+                      laAdd
+                        d
+                        (laQuot d (laMul d minMN (laAdd d minMN (laLit d 1))) (laLit d 2))
+                        (laMul d (laSub d u minMN) minMN)
+                    remT = laSub d (laSub d (laAdd d mE nE) (laLit d 1)) u
+                    p3 = laSub d (laMul d mE nE) (laQuot d (laMul d remT (laAdd d remT (laLit d 1))) (laLit d 2))
+                    pref = laIf d (laLe d u minMN) p1 (laIf d (laLe d u maxMN) p2 p3)
+                    pos = laSub d i (laMax d (laLit d 0) (laSub d (laLit d 0) diff))
+                 in pure (laAdd d (laAdd d (laMul d bOrd innerSz) pref) pos, laTrue d, laFalse d)
+              (d0 : ds, c0 : cs, Just (lo, hi)) ->
+                let diffs = map (\c -> laSub d c c0) cs
+                    inBand =
+                      foldl'
+                        (\acc df -> laAnd d (laAnd d acc (laGe d df (laLit d lo))) (laLe d df (laLit d hi)))
+                        (laTrue d)
+                        diffs
+                    bandW = max 1 (hi - lo + 1)
+                    shifted = map (\df -> laSub d df (laLit d lo)) diffs
+                    diagId = rowMajorIndexDict d (replicate (length ds) bandW) shifted
+                 in pure (laAdd d (laAdd d (laMul d bOrd innerSz) (laMul d diagId (laLit d d0))) c0, inBand, laFalse d)
+              (d0 : ds, c0 : cs, Nothing) ->
+                let shiftedDims = [d0 + dr - 1 | dr <- ds]
+                    shifted = [laAdd d (laSub d c c0) (laLit d (d0 - 1)) | c <- cs]
+                    diagId = rowMajorIndexDict d shiftedDims shifted
+                 in pure (laAdd d (laAdd d (laMul d bOrd innerSz) (laMul d diagId (laLit d d0))) c0, laTrue d, laFalse d)
+              _ -> pure (laMul d bOrd innerSz, laTrue d, laFalse d)
+  LayoutPackedTriangular sAxes bAxes triOrd dMode isSym -> do
     let k = length sAxes
-        d = if null sAxes then 1 else minimum [dims !! a | a <- sAxes]
+        minD = if null sAxes then 1 else minimum [dims !! a | a <- sAxes]
         bDims = [dims !! a | a <- bAxes]
         bCoords = [coords !! a | a <- bAxes]
         sCoords = [coords !! a | a <- sAxes]
-        bOrd = rowMajorIndex bDims bCoords
-        simpSz = case dMode of
-          DiagStored -> binomialInt (d + k - 1) k
-          _ -> max 1 (binomialInt d k)
+        bOrd = rowMajorIndexDict d bDims bCoords
+        simpSz = laLit d $ case dMode of
+          DiagStored -> binomialInt (minD + k - 1) k
+          _ -> max 1 (binomialInt minD k)
         allEqual = case sCoords of
-          [] -> True
-          (c0 : rest) -> all (== c0) rest
-        isAsc xs = and (zipWith (<=) xs (drop 1 xs))
-        isStrictAsc xs = and (zipWith (<) xs (drop 1 xs))
+          [] -> laTrue d
+          (c0 : rest) -> foldl' (\acc c -> laAnd d acc (laEq d c c0)) (laTrue d) rest
+        isAsc xs = foldl' (\acc (a, b) -> laAnd d acc (laLe d a b)) (laTrue d) (zip xs (drop 1 xs))
+        isStrictAsc xs = foldl' (\acc (a, b) -> laAnd d acc (laLt d a b)) (laTrue d) (zip xs (drop 1 xs))
         canon0 = case triOrd of
           TriUpper -> sCoords
           TriLower -> reverse sCoords
-        sortedC = sort sCoords
-     in case dMode of
-          DiagStored ->
-            if isSym
-              then AddrSlot (bOrd * simpSz + simplexEncodeHost sortedC)
-              else
-                if isAsc canon0
-                  then AddrSlot (bOrd * simpSz + simplexEncodeHost canon0)
-                  else AddrImplicitZero
-          DiagImplicitZero ->
-            if isSym
-              then
-                if isStrictAsc sortedC
-                  then AddrSlot (bOrd * simpSz + simplexEncodeHost (zipWith (-) sortedC [0 ..]))
-                  else AddrImplicitZero
-              else
-                if isStrictAsc canon0
-                  then AddrSlot (bOrd * simpSz + simplexEncodeHost (zipWith (-) canon0 [0 ..]))
-                  else AddrImplicitZero
-          DiagImplicitUnit ->
-            if allEqual
-              then AddrImplicitUnit
-              else
-                if isSym
-                  then
-                    if isStrictAsc sortedC
-                      then AddrSlot (bOrd * simpSz + simplexEncodeHost (zipWith (-) sortedC [0 ..]))
-                      else AddrImplicitZero
-                  else
-                    if isStrictAsc canon0
-                      then AddrSlot (bOrd * simpSz + simplexEncodeHost (zipWith (-) canon0 [0 ..]))
-                      else AddrImplicitZero
+    sortedC <- laSortAsc d sCoords
+    case dMode of
+      DiagStored ->
+        if isSym
+          then do
+            sOrd <- laSimplex d sortedC
+            pure (laAdd d (laMul d bOrd simpSz) sOrd, laTrue d, laFalse d)
+          else do
+            sOrd <- laSimplex d canon0
+            pure (laAdd d (laMul d bOrd simpSz) sOrd, isAsc canon0, laFalse d)
+      DiagImplicitZero -> do
+        let cs = if isSym then sortedC else canon0
+            shifted = [laSub d c (laLit d r) | (r, c) <- zip [0 :: Int ..] cs]
+        sOrd <- laSimplex d shifted
+        pure (laAdd d (laMul d bOrd simpSz) sOrd, isStrictAsc cs, laFalse d)
+      DiagImplicitUnit -> do
+        let cs = if isSym then sortedC else canon0
+            shifted = [laSub d c (laLit d r) | (r, c) <- zip [0 :: Int ..] cs]
+        sOrd <- laSimplex d shifted
+        pure (laAdd d (laMul d bOrd simpSz) sOrd, isStrictAsc cs, allEqual)
   LayoutInterleaved ax style baseL ->
     case style of
       InterleaveAoS ->
         let otherAxes = [a | a <- [0 .. length dims - 1], a /= ax]
             perm = otherAxes <> [ax]
-         in evalLayoutAddr dims (LayoutStrided perm (replicate (length dims) PadNone)) coords
-      InterleaveAoSoA w ->
+         in evalLayoutGeneric d dims (LayoutStrided perm (replicate (length dims) PadNone)) coords
+      InterleaveAoSoA w -> do
         let w' = max 1 w
             dAx = dims !! ax
             outerDims = replaceAt ax ((dAx + w' - 1) `div` w') dims
-            outerCoords = replaceAt ax ((coords !! ax) `div` w') coords
-            lane = (coords !! ax) `mod` w'
-         in case evalLayoutAddr outerDims baseL outerCoords of
-              AddrSlot o -> AddrSlot (o * w' + lane)
-              other -> other
-      InterleaveBankStripe stripeW nBanks ->
+        qC <- laBind d (laQuot d (coords !! ax) (laLit d w'))
+        lane <- laBind d (laRem d (coords !! ax) (laLit d w'))
+        (oOff, oInMem, oIsUnit) <- evalLayoutGeneric d outerDims baseL (replaceAt ax qC coords)
+        pure (laAdd d (laMul d oOff (laLit d w')) lane, oInMem, oIsUnit)
+      InterleaveBankStripe stripeW nBanks -> do
         let sw = max 1 stripeW
             nb = max 1 nBanks
-            -- XOR-swizzle the bank-stripe bits of axis @ax@ using the preceding axis (if any)
             rowAx = if ax > 0 then ax - 1 else if length dims > 1 then 1 else 0
-            rowVal = if rowAx < length coords then coords !! rowAx else 0
+            rowVal = if rowAx < length coords then coords !! rowAx else laLit d 0
             cVal = coords !! ax
-            blk = cVal `div` sw
-            inBlk = cVal `mod` sw
             dAx = dims !! ax
             nBlks = dAx `div` sw
-            swizzledC =
-              if nb > 1 && nBlks >= nb && (nb .&. (nb - 1)) == 0 && blk < (nBlks `div` nb) * nb
-                then ((blk `xor` (rowVal .&. (nb - 1))) * sw) + inBlk
-                else cVal
-         in evalLayoutAddr dims baseL (replaceAt ax swizzledC coords)
-  LayoutHierarchical [] -> AddrSlot (rowMajorIndex dims coords)
-  LayoutHierarchical [LayoutLevelSpec [] subLay] -> evalLayoutAddr dims subLay coords
+        swizzledC <-
+          if nb > 1 && nBlks >= nb && (nb .&. (nb - 1)) == 0
+            then do
+              blk <- laBind d (laQuot d cVal (laLit d sw))
+              inBlk <- laBind d (laRem d cVal (laLit d sw))
+              let fullBlks = (nBlks `div` nb) * nb
+                  swBlk = laXor d blk (laAndBits d rowVal (laLit d (nb - 1)))
+              laBind d (laIf d (laLt d blk (laLit d fullBlks)) (laAdd d (laMul d swBlk (laLit d sw)) inBlk) cVal)
+            else pure cVal
+        evalLayoutGeneric d dims baseL (replaceAt ax swizzledC coords)
+  LayoutHierarchical [] -> pure (rowMajorIndexDict d dims coords, laTrue d, laFalse d)
+  LayoutHierarchical [LayoutLevelSpec [] subLay] -> evalLayoutGeneric d dims subLay coords
   LayoutHierarchical (LayoutLevelSpec tiles subLay : rest) ->
     if null tiles
-      then evalLayoutAddr dims subLay coords
-      else evalLayoutAddr dims (LayoutTiled tiles subLay (LayoutHierarchical rest)) coords
+      then evalLayoutGeneric d dims subLay coords
+      else evalLayoutGeneric d dims (LayoutTiled tiles subLay (LayoutHierarchical rest)) coords
+
+hostLayoutDict :: LayoutDict Identity Int Bool
+hostLayoutDict =
+  LayoutDict
+    { laLit = id,
+      laAdd = (+),
+      laSub = (-),
+      laMul = (*),
+      laQuot = quot,
+      laRem = rem,
+      laMax = max,
+      laEq = (==),
+      laLe = (<=),
+      laLt = (<),
+      laGe = (>=),
+      laTrue = True,
+      laFalse = False,
+      laAnd = (&&),
+      laOr = (||),
+      laIf = \c t f -> if c then t else f,
+      laXor = xor,
+      laAndBits = (.&.),
+      laBind = pure,
+      laMorton = \ds mode cs -> pure (mortonEncodeHost ds mode cs),
+      laHilbert = \ds cs -> pure (hilbertEncodeHost ds cs),
+      laAntiDiag = \ds cs -> pure (antiDiagEncodeHost ds cs),
+      laSimplex = \cs -> pure (simplexEncodeHost cs),
+      laSortAsc = \cs -> pure (sort cs)
+    }
+
+evalLayoutAddr :: [Int] -> TensorLayout -> [Int] -> LayoutAddr
+evalLayoutAddr dims lay coords =
+  let (off, inMem, isUnit) = runIdentity (evalLayoutGeneric hostLayoutDict dims lay coords)
+   in if inMem
+        then AddrSlot off
+        else if isUnit then AddrImplicitUnit else AddrImplicitZero
 
 evalLayoutOrd :: [Int] -> TensorLayout -> [Int] -> Int
 evalLayoutOrd dims lay coords =
@@ -1266,10 +1509,6 @@ decodeDiagDiff2D m n target = go (-(m - 1)) 0
                 then let i = iLo + (target - acc) in [i, i + d]
                 else go (d + 1) (acc + len)
 
-rowMajorIndex :: [Int] -> [Int] -> Int
-rowMajorIndex dims coords =
-  foldl' (\acc (d, c) -> acc * d + c) 0 (zip dims coords)
-
 decodeRowMajor :: [Int] -> Int -> [Int]
 decodeRowMajor dims0 idx0 = reverse (go (reverse dims0) idx0)
   where
@@ -1288,10 +1527,6 @@ data LayoutAddrE e = LayoutAddrE
     laeIsImplicitUnit :: !(e Bool)
   }
 
-rowMajorIndexE :: (ExpJanus e) => [Int] -> [e Int64] -> e Int64
-rowMajorIndexE dims coords =
-  foldl' (\acc (d, c) -> acc * fromIntegral d + c) 0 (zip dims coords)
-
 -- | Decompose a flat row-major @e Int64@ ordinal into multi-dimensional
 -- coordinates @[e Int64]@ for shape @dims@.
 decomposeFlatRowMajorE :: (ExpJanus e) => [Int] -> e Int64 -> [e Int64]
@@ -1303,169 +1538,42 @@ decomposeFlatRowMajorE dims flatOrd =
         | (d, st) <- zip dims strides
       ]
 
+-- | Pure embedded Janus layout dictionary.
+expLayoutDict :: (ExpJanus e) => LayoutDict Identity (e Int64) (e Bool)
+expLayoutDict =
+  LayoutDict
+    { laLit = fromIntegral,
+      laAdd = (+),
+      laSub = (-),
+      laMul = (*),
+      laQuot = quotient,
+      laRem = remainder,
+      laMax = max',
+      laEq = eq,
+      laLe = le,
+      laLt = lt,
+      laGe = ge,
+      laTrue = true,
+      laFalse = false,
+      laAnd = land,
+      laOr = lor,
+      laIf = ifThenElse,
+      laXor = ieor,
+      laAndBits = iand,
+      laBind = pure,
+      laMorton = \ds mode cs -> pure (mortonEncodeE ds mode cs),
+      laHilbert = \ds cs -> pure (hilbertEncodeE ds cs),
+      laAntiDiag = \ds cs -> pure (antiDiagEncodeE ds cs),
+      laSimplex = \cs -> pure (simplexEncodeE cs),
+      laSortAsc = \cs -> pure (sortNetAscE cs)
+    }
+
 -- | Emit embedded Janus index arithmetic mapping logical multi-indices
 -- @coords :: [e Int64]@ to a physical buffer slot + mask predicate.
 evalLayoutAddrE :: forall e. (ExpJanus e) => [Int] -> TensorLayout -> [e Int64] -> LayoutAddrE e
-evalLayoutAddrE dims lay coords = case lay of
-  LayoutStrided perm pads ->
-    let permDims = [dims !! a | a <- perm]
-        paddedDims = zipWith applyPadSpec (pads <> repeat PadNone) permDims
-        permCoords = [coords !! a | a <- perm]
-     in LayoutAddrE (rowMajorIndexE paddedDims permCoords) true false
-  LayoutTiled tiles outerL innerL ->
-    let outerDims =
-          [ case lookup a tiles of
-              Just t | t > 0 -> (d + t - 1) `div` t
-              _ -> d
-            | (a, d) <- zip [0 ..] dims
-          ]
-        outerCoords =
-          [ case lookup a tiles of
-              Just t | t > 0 -> c `quotient` fromIntegral t
-              _ -> c
-            | (a, c) <- zip [0 ..] coords
-          ]
-        innerDims = [max 1 t | (_, t) <- tiles]
-        innerCoords = [(coords !! a) `remainder` fromIntegral (max 1 t) | (a, t) <- tiles]
-        innerSz = fromIntegral (layoutPhysicalSize innerDims innerL) :: e Int64
-        oA = evalLayoutAddrE outerDims outerL outerCoords
-        iA = evalLayoutAddrE innerDims innerL innerCoords
-     in LayoutAddrE
-          (laeOffset oA * innerSz + laeOffset iA)
-          (laeInMemory oA `land` laeInMemory iA)
-          (laeIsImplicitUnit oA `lor` laeIsImplicitUnit iA)
-  LayoutMorton cAxes bAxes mode ->
-    let bDims = [dims !! a | a <- bAxes]
-        bCoords = [coords !! a | a <- bAxes]
-        cDims = [dims !! a | a <- cAxes]
-        cCoords = [coords !! a | a <- cAxes]
-        cSz = fromIntegral (mortonPhysicalSize cDims mode) :: e Int64
-     in LayoutAddrE
-          (rowMajorIndexE bDims bCoords * cSz + mortonEncodeE cDims mode cCoords)
-          true
-          false
-  LayoutHilbert cAxes bAxes _ ->
-    let bDims = [dims !! a | a <- bAxes]
-        bCoords = [coords !! a | a <- bAxes]
-        cDims = [dims !! a | a <- cAxes]
-        cCoords = [coords !! a | a <- cAxes]
-        cSz = fromIntegral (hilbertPhysicalSize cDims) :: e Int64
-     in LayoutAddrE
-          (rowMajorIndexE bDims bCoords * cSz + hilbertEncodeE cDims cCoords)
-          true
-          false
-  LayoutDiagonal dAxes bAxes kind mBand ->
-    let bDims = [dims !! a | a <- bAxes]
-        bCoords = [coords !! a | a <- bAxes]
-        dDims = [dims !! a | a <- dAxes]
-        dCoords = [coords !! a | a <- dAxes]
-        bOrd = rowMajorIndexE bDims bCoords
-     in case kind of
-          DiagAntiSum ->
-            let innerSz = fromIntegral (product dDims) :: e Int64
-             in LayoutAddrE (bOrd * innerSz + antiDiagEncodeE dDims dCoords) true false
-          DiagDiff ->
-            let innerSz = fromIntegral (diagDiffPhysicalSize dDims mBand) :: e Int64
-             in case (dDims, dCoords, mBand) of
-                  ([m, n], [i, j], Nothing) ->
-                    let d = j - i
-                        -- Closed-form 2D diagonal prefix count for d in [-(m-1), n-1]
-                        mE = fromIntegral m :: e Int64
-                        nE = fromIntegral n :: e Int64
-                        -- Map d to u = d + (m - 1) in [0 .. m + n - 2]
-                        u = d + (mE - 1)
-                        minMN = fromIntegral (min m n) :: e Int64
-                        maxMN = fromIntegral (max m n) :: e Int64
-                        p1 = (u * (u + 1)) `quotient` 2
-                        p2 = (minMN * (minMN + 1)) `quotient` 2 + (u - minMN) * minMN
-                        remT = (mE + nE - 1) - u
-                        p3 = mE * nE - (remT * (remT + 1)) `quotient` 2
-                        pref = ifThenElse (u `le` minMN) p1 (ifThenElse (u `le` maxMN) p2 p3)
-                        pos = i - max' 0 (0 - d)
-                     in LayoutAddrE (bOrd * innerSz + pref + pos) true false
-                  (d0 : ds, c0 : cs, Just (lo, hi)) ->
-                    let diffs = map (\c -> c - c0) cs
-                        inBand = foldl' (\acc df -> acc `land` (df `ge` fromIntegral lo) `land` (df `le` fromIntegral hi)) true diffs
-                        bandW = max 1 (hi - lo + 1)
-                        shifted = map (\df -> df - fromIntegral lo) diffs
-                        diagId = rowMajorIndexE (replicate (length ds) bandW) shifted
-                     in LayoutAddrE (bOrd * innerSz + diagId * fromIntegral d0 + c0) inBand false
-                  (d0 : ds, c0 : cs, Nothing) ->
-                    let shiftedDims = [d0 + dr - 1 | dr <- ds]
-                        shifted = [c - c0 + fromIntegral (d0 - 1) | c <- cs]
-                        diagId = rowMajorIndexE shiftedDims shifted
-                     in LayoutAddrE (bOrd * innerSz + diagId * fromIntegral d0 + c0) true false
-                  _ -> LayoutAddrE (bOrd * innerSz) true false
-  LayoutPackedTriangular sAxes bAxes triOrd dMode isSym ->
-    let k = length sAxes
-        d = if null sAxes then 1 else minimum [dims !! a | a <- sAxes]
-        bDims = [dims !! a | a <- bAxes]
-        bCoords = [coords !! a | a <- bAxes]
-        sCoords = [coords !! a | a <- sAxes]
-        bOrd = rowMajorIndexE bDims bCoords
-        simpSz = fromIntegral $ case dMode of
-          DiagStored -> binomialInt (d + k - 1) k
-          _ -> max 1 (binomialInt d k)
-        allEqual = case sCoords of
-          [] -> true
-          (c0 : rest) -> foldl' (\acc c -> acc `land` (c `eq` c0)) true rest
-        isAscE xs = foldl' (\acc (a, b) -> acc `land` (a `le` b)) true (zip xs (drop 1 xs))
-        isStrictAscE xs = foldl' (\acc (a, b) -> acc `land` (a `lt` b)) true (zip xs (drop 1 xs))
-        canon0 = case triOrd of
-          TriUpper -> sCoords
-          TriLower -> reverse sCoords
-        sortedC = sortNetAscE sCoords
-     in case dMode of
-          DiagStored ->
-            if isSym
-              then LayoutAddrE (bOrd * simpSz + simplexEncodeE sortedC) true false
-              else LayoutAddrE (bOrd * simpSz + simplexEncodeE canon0) (isAscE canon0) false
-          DiagImplicitZero ->
-            let cs = if isSym then sortedC else canon0
-                shifted = [c - fromIntegral r | (r, c) <- zip [0 :: Int ..] cs]
-             in LayoutAddrE (bOrd * simpSz + simplexEncodeE shifted) (isStrictAscE cs) false
-          DiagImplicitUnit ->
-            let cs = if isSym then sortedC else canon0
-                shifted = [c - fromIntegral r | (r, c) <- zip [0 :: Int ..] cs]
-             in LayoutAddrE (bOrd * simpSz + simplexEncodeE shifted) (isStrictAscE cs) allEqual
-  LayoutInterleaved ax style baseL ->
-    case style of
-      InterleaveAoS ->
-        let otherAxes = [a | a <- [0 .. length dims - 1], a /= ax]
-            perm = otherAxes <> [ax]
-         in evalLayoutAddrE dims (LayoutStrided perm (replicate (length dims) PadNone)) coords
-      InterleaveAoSoA w ->
-        let w' = max 1 w
-            dAx = dims !! ax
-            outerDims = replaceAt ax ((dAx + w' - 1) `div` w') dims
-            outerCoords = replaceAt ax ((coords !! ax) `quotient` fromIntegral w') coords
-            lane = (coords !! ax) `remainder` fromIntegral w'
-            oA = evalLayoutAddrE outerDims baseL outerCoords
-         in oA {laeOffset = laeOffset oA * fromIntegral w' + lane}
-      InterleaveBankStripe stripeW nBanks ->
-        let sw = max 1 stripeW
-            nb = max 1 nBanks
-            rowAx = if ax > 0 then ax - 1 else if length dims > 1 then 1 else 0
-            rowVal = if rowAx < length coords then coords !! rowAx else 0
-            cVal = coords !! ax
-            dAx = dims !! ax
-            nBlks = dAx `div` sw
-            swizzledC =
-              if nb > 1 && nBlks >= nb && (nb .&. (nb - 1)) == 0
-                then
-                  let blk = cVal `quotient` fromIntegral sw
-                      inBlk = cVal `remainder` fromIntegral sw
-                      fullBlks = (nBlks `div` nb) * nb
-                      swBlk = blk `ieor` (rowVal `iand` fromIntegral (nb - 1))
-                   in ifThenElse (blk `lt` fromIntegral fullBlks) (swBlk * fromIntegral sw + inBlk) cVal
-                else cVal
-         in evalLayoutAddrE dims baseL (replaceAt ax swizzledC coords)
-  LayoutHierarchical [] -> LayoutAddrE (rowMajorIndexE dims coords) true false
-  LayoutHierarchical [LayoutLevelSpec [] subLay] -> evalLayoutAddrE dims subLay coords
-  LayoutHierarchical (LayoutLevelSpec tiles subLay : rest) ->
-    if null tiles
-      then evalLayoutAddrE dims subLay coords
-      else evalLayoutAddrE dims (LayoutTiled tiles subLay (LayoutHierarchical rest)) coords
+evalLayoutAddrE dims lay coords =
+  let (off, inMem, isUnit) = runIdentity (evalLayoutGeneric expLayoutDict dims lay coords)
+   in LayoutAddrE off inMem isUnit
 
 evalLayoutOrdE :: (ExpJanus e) => [Int] -> TensorLayout -> [e Int64] -> e Int64
 evalLayoutOrdE dims lay = laeOffset . evalLayoutAddrE dims lay
@@ -1569,6 +1677,37 @@ hilbertEncodeM curveDims coords0
               writeRef resRef (curRes `ior` (bVal `lshift` fromIntegral dstBit))
           toIntegral <$> readRef resRef
 
+-- | Linear-AST monadic layout dictionary binding intermediate coordinates and
+-- space-filling curve states in local 'Ref's.
+cmdLayoutDict :: forall m e. (CmdJanus m e) => LayoutDict m (e Int64) (e Bool)
+cmdLayoutDict =
+  LayoutDict
+    { laLit = fromIntegral,
+      laAdd = (+),
+      laSub = (-),
+      laMul = (*),
+      laQuot = quotient,
+      laRem = remainder,
+      laMax = max',
+      laEq = eq,
+      laLe = le,
+      laLt = lt,
+      laGe = ge,
+      laTrue = true,
+      laFalse = false,
+      laAnd = land,
+      laOr = lor,
+      laIf = ifThenElse,
+      laXor = ieor,
+      laAndBits = iand,
+      laBind = \x -> withJanusType @Int64 @e (newRef x >>= readRef),
+      laMorton = mortonEncodeM,
+      laHilbert = hilbertEncodeM,
+      laAntiDiag = \ds cs -> pure (antiDiagEncodeE ds cs),
+      laSimplex = \cs -> pure (simplexEncodeE cs),
+      laSortAsc = \cs -> pure (sortNetAscE cs)
+    }
+
 -- | Linear-AST monadic variant of 'evalLayoutAddrE'. Binds intermediate
 -- coordinates and space-filling curve states in local 'Ref's so Morton,
 -- Hilbert, and hierarchical Morton/Hilbert-of-Tiles layouts generate compact
@@ -1580,94 +1719,9 @@ evalLayoutAddrM ::
   TensorLayout ->
   [e Int64] ->
   m (LayoutAddrE e)
-evalLayoutAddrM dims lay coords = case lay of
-  LayoutStrided {} -> pure (evalLayoutAddrE dims lay coords)
-  LayoutTiled tiles outerL innerL ->
-    withJanusType @Int64 @e $ do
-      let outerDims =
-            [ case lookup a tiles of
-                Just t | t > 0 -> (d + t - 1) `div` t
-                _ -> d
-              | (a, d) <- zip [0 ..] dims
-            ]
-          innerDims = [max 1 t | (_, t) <- tiles]
-          innerSz = fromIntegral (layoutPhysicalSize innerDims innerL) :: e Int64
-      outerCoords <-
-        mapM
-          ( \(a, c) ->
-              case lookup a tiles of
-                Just t | t > 0 -> newRef (c `quotient` fromIntegral t) >>= readRef
-                _ -> pure c
-          )
-          (zip [0 ..] coords)
-      innerCoords <-
-        mapM
-          (\(a, t) -> newRef ((coords !! a) `remainder` fromIntegral (max 1 t)) >>= readRef)
-          tiles
-      oA <- evalLayoutAddrM outerDims outerL outerCoords
-      iA <- evalLayoutAddrM innerDims innerL innerCoords
-      pure $
-        LayoutAddrE
-          (laeOffset oA * innerSz + laeOffset iA)
-          (laeInMemory oA `land` laeInMemory iA)
-          (laeIsImplicitUnit oA `lor` laeIsImplicitUnit iA)
-  LayoutMorton cAxes bAxes mode -> do
-    let bDims = [dims !! a | a <- bAxes]
-        bCoords = [coords !! a | a <- bAxes]
-        cDims = [dims !! a | a <- cAxes]
-        cCoords = [coords !! a | a <- cAxes]
-        cSz = fromIntegral (mortonPhysicalSize cDims mode) :: e Int64
-    mOrd <- mortonEncodeM cDims mode cCoords
-    pure (LayoutAddrE (rowMajorIndexE bDims bCoords * cSz + mOrd) true false)
-  LayoutHilbert cAxes bAxes _ -> do
-    let bDims = [dims !! a | a <- bAxes]
-        bCoords = [coords !! a | a <- bAxes]
-        cDims = [dims !! a | a <- cAxes]
-        cCoords = [coords !! a | a <- cAxes]
-        cSz = fromIntegral (hilbertPhysicalSize cDims) :: e Int64
-    hOrd <- hilbertEncodeM cDims cCoords
-    pure (LayoutAddrE (rowMajorIndexE bDims bCoords * cSz + hOrd) true false)
-  LayoutInterleaved ax style baseL ->
-    case style of
-      InterleaveAoS ->
-        let otherAxes = [a | a <- [0 .. length dims - 1], a /= ax]
-            perm = otherAxes <> [ax]
-         in pure (evalLayoutAddrE dims (LayoutStrided perm (replicate (length dims) PadNone)) coords)
-      InterleaveAoSoA w ->
-        withJanusType @Int64 @e $ do
-          let w' = max 1 w
-              dAx = dims !! ax
-              outerDims = replaceAt ax ((dAx + w' - 1) `div` w') dims
-          qC <- newRef ((coords !! ax) `quotient` fromIntegral w') >>= readRef
-          lane <- newRef ((coords !! ax) `remainder` fromIntegral w') >>= readRef
-          oA <- evalLayoutAddrM outerDims baseL (replaceAt ax qC coords)
-          pure (oA {laeOffset = laeOffset oA * fromIntegral w' + lane})
-      InterleaveBankStripe stripeW nBanks ->
-        withJanusType @Int64 @e $ do
-          let sw = max 1 stripeW
-              nb = max 1 nBanks
-              rowAx = if ax > 0 then ax - 1 else if length dims > 1 then 1 else 0
-              rowVal = if rowAx < length coords then coords !! rowAx else 0
-              cVal = coords !! ax
-              dAx = dims !! ax
-              nBlks = dAx `div` sw
-          swizzledC <-
-            if nb > 1 && nBlks >= nb && (nb .&. (nb - 1)) == 0
-              then do
-                blk <- newRef (cVal `quotient` fromIntegral sw) >>= readRef
-                inBlk <- newRef (cVal `remainder` fromIntegral sw) >>= readRef
-                let fullBlks = (nBlks `div` nb) * nb
-                    swBlk = blk `ieor` (rowVal `iand` fromIntegral (nb - 1))
-                newRef (ifThenElse (blk `lt` fromIntegral fullBlks) (swBlk * fromIntegral sw + inBlk) cVal) >>= readRef
-              else pure cVal
-          evalLayoutAddrM dims baseL (replaceAt ax swizzledC coords)
-  LayoutHierarchical [] -> pure (LayoutAddrE (rowMajorIndexE dims coords) true false)
-  LayoutHierarchical [LayoutLevelSpec [] subLay] -> evalLayoutAddrM dims subLay coords
-  LayoutHierarchical (LayoutLevelSpec tiles subLay : rest) ->
-    if null tiles
-      then evalLayoutAddrM dims subLay coords
-      else evalLayoutAddrM dims (LayoutTiled tiles subLay (LayoutHierarchical rest)) coords
-  _ -> pure (evalLayoutAddrE dims lay coords)
+evalLayoutAddrM dims lay coords = do
+  (off, inMem, isUnit) <- evalLayoutGeneric cmdLayoutDict dims lay coords
+  pure (LayoutAddrE off inMem isUnit)
 
 -- | Embedded Janus decoder mapping a physical buffer index back to logical coordinates
 -- (supports Strided, Tiled, Morton, Hilbert, Interleaved, and Hierarchical layouts!).
@@ -1823,6 +1877,21 @@ simplexDecodeE k d ord0 = reverse (go k ord0)
           c = bsearchTableE tbl remOrd
           rem' = remOrd - binomialE c (r - 1) r
        in c : go (r - 1) rem'
+
+-- | Prefix sum of element counts on diagonals @< d@ in an @m x n@ matrix.
+diagDiff2DPrefix :: Int -> Int -> Int -> Int
+diagDiff2DPrefix m n d =
+  let u = d + (m - 1)
+      minMN = min m n
+      maxMN = max m n
+   in if u <= minMN
+        then (u * (u + 1)) `div` 2
+        else
+          if u <= maxMN
+            then (minMN * (minMN + 1)) `div` 2 + (u - minMN) * minMN
+            else
+              let remT = (m + n - 1) - u
+               in m * n - (remT * (remT + 1)) `div` 2
 
 -- | Embedded Janus exact inverse of 2D unbanded diagonal-difference encoding.
 decodeDiagDiff2DE :: forall e. (ExpJanus e) => Int -> Int -> e Int64 -> [e Int64]

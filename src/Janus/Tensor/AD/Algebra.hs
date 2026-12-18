@@ -86,10 +86,9 @@ import Janus.Tensor.AD.Types
   ( addRawNode,
     conjRawNode,
     isZeroRawNode,
-    maxVarInExpr,
-    maxVarInNode,
-    rawExprToExpr,
-    rawNodeToTab,
+    rawExprInScope,
+    rawIxInScope,
+    rawNodeInScope,
     tabToRawNode,
     withIxSet,
     zeroRawNode,
@@ -120,29 +119,47 @@ import Janus.Tensor.DSL
     (.==),
     (.>),
   )
+import Janus.Tensor.Foil
+  ( DExt,
+    Distinct,
+    NameBinder (..),
+    S (..),
+    Scope,
+    VarRole (..),
+    binderExt,
+    emptyScope,
+    extendScope,
+    nameOf,
+    withDistinctExt,
+    withFresh,
+  )
 import Janus.Tensor.IR
   ( AccumProgram (..),
     AccumStmt (..),
     ContractOperand (..),
     ContractSpec (..),
     Expr (..),
-    IxExpr (..),
     MonoidFastKind (..),
     MonoidSpec (..),
     RawExpr (..),
+    RawIx (..),
     RawNode (..),
     ScalarBinOp (..),
     Tab (..),
-    buildNode,
+    fromNode,
+    ixExprFromVar,
     mapExpr2,
     materialize,
     mkBinOp,
     mkContract,
     mkLit,
+    mkReduce,
     mkRunAccum,
     mkShapeSize,
     rawNodeShape,
     reifyMonoid,
+    sinkExpr,
+    sinkIx,
     unExpr,
   )
 import Janus.Tensor.Index
@@ -613,9 +630,9 @@ mapRowScan ::
 mapRowScan scanSlice mat =
   case sixStaticSize (six @r) of
     Just rN ->
-      let matClosed = rawNodeToTab (buildNode (materialize mat))
+      let matClosed = fromNode (materialize mat)
           rows =
-            [ rawNodeToTab (buildNode (materialize (scanSlice (forIx @i (\u -> matClosed ! IxPair (IxConst c) u)))))
+            [ fromNode (materialize (scanSlice (forIx @i (\u -> matClosed ! IxPair (IxConst c) u))))
               | c <- [0 .. rN - 1]
             ]
        in forIx @(IxProd r i) $ \(IxPair rIx tIx) ->
@@ -657,93 +674,90 @@ dofMulScanRecurrence diagD xs gXs sXs =
    in (vTab, gOut, sOut)
 
 jvpAssocScanIR ::
-  forall i a.
-  (TensorScalar a, Floating a, Show a) =>
+  forall n i a.
+  (Distinct n, TensorScalar a, Floating a, Show a) =>
+  Scope n ->
   MonoidSpec a ->
   SIx i ->
-  RawNode i a ->
-  RawNode i a ->
-  RawNode i a ->
-  RawNode i a
-jvpAssocScanIR mon sh xsNode ysNode dxsNode =
+  RawNode n i a ->
+  RawNode n i a ->
+  RawNode n i a ->
+  RawNode n i a
+jvpAssocScanIR sc mon sh xsNode ysNode dxsNode =
   withIxSet sh $
     case msFastKind mon of
       MonoidFastAdd ->
         withDiffAddMonoid @a (zeroRawNode sh) $
-          let lvl = 1 + maximum [maxVarInNode xsNode, maxVarInNode ysNode, maxVarInNode dxsNode]
-           in tabToRawNode lvl (addJvpScan (rawNodeToTab xsNode) (rawNodeToTab ysNode) (rawNodeToTab dxsNode))
+          tabToRawNode sc (addJvpScan (rawNodeInScope sc xsNode) (rawNodeInScope sc ysNode) (rawNodeInScope sc dxsNode))
       kind ->
         withFloatAddMonoid @a (zeroRawNode sh) $
-          let xs = rawNodeToTab xsNode
-              ys = rawNodeToTab ysNode
-              dxs = rawNodeToTab dxsNode
-              lvl = 1 + maximum [maxVarInNode xsNode, maxVarInNode ysNode, maxVarInNode dxsNode]
+          let xs = rawNodeInScope sc xsNode
+              ys = rawNodeInScope sc ysNode
+              dxs = rawNodeInScope sc dxsNode
               resTab = case kind of
                 MonoidFastMul -> mulJvpScan xs ys dxs
                 MonoidFastMax -> extremumJvpScan xs ys dxs
                 MonoidFastMin -> extremumJvpScan xs ys dxs
                 MonoidFastLogAddExp -> lseJvpScan xs ys dxs
                 _ -> error "jvpAssocScanIR: unsupported non-fast MonoidSpec for Kogge-Stone scan JVP"
-           in tabToRawNode lvl resTab
+           in tabToRawNode sc resTab
 
 vjpAssocScanIR ::
   forall i a.
   (TensorScalar a, Floating a, Show a) =>
   MonoidSpec a ->
   SIx i ->
-  RawNode i a ->
-  RawNode i a ->
-  RawNode i a ->
-  RawNode i a
+  RawNode VoidS i a ->
+  RawNode VoidS i a ->
+  RawNode VoidS i a ->
+  RawNode VoidS i a
 vjpAssocScanIR mon sh xsNode ysNode cotNode =
   withIxSet sh $
     case msFastKind mon of
       MonoidFastAdd ->
         withDiffAddMonoid @a (zeroRawNode sh) $
-          let lvl = 1 + maximum [maxVarInNode xsNode, maxVarInNode ysNode, maxVarInNode cotNode]
-           in tabToRawNode lvl (addVjpScan (rawNodeToTab xsNode) (rawNodeToTab ysNode) (rawNodeToTab cotNode))
+          tabToRawNode emptyScope (addVjpScan (rawNodeInScope emptyScope xsNode) (rawNodeInScope emptyScope ysNode) (rawNodeInScope emptyScope cotNode))
       kind ->
         withFloatAddMonoid @a (zeroRawNode sh) $
-          let xs = rawNodeToTab xsNode
-              ys = rawNodeToTab ysNode
-              cot = rawNodeToTab cotNode
-              lvl = 1 + maximum [maxVarInNode xsNode, maxVarInNode ysNode, maxVarInNode cotNode]
+          let xs = rawNodeInScope emptyScope xsNode
+              ys = rawNodeInScope emptyScope ysNode
+              cot = rawNodeInScope emptyScope cotNode
               resTab = case kind of
                 MonoidFastMul -> mulVjpScan xs ys cot
                 MonoidFastMax -> extremumVjpScan xs ys cot
                 MonoidFastMin -> extremumVjpScan xs ys cot
                 MonoidFastLogAddExp -> lseVjpScan xs ys cot
                 _ -> error "vjpAssocScanIR: unsupported non-fast MonoidSpec for Kogge-Stone scan VJP"
-           in tabToRawNode lvl resTab
+           in tabToRawNode emptyScope resTab
 
 dofAssocScanIR ::
-  forall r i a.
-  (IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
+  forall n r i a.
+  (Distinct n, IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
+  Scope n ->
   MonoidSpec a ->
   SIx i ->
   Tab r (Expr a) ->
-  RawNode i a ->
-  RawNode i a ->
-  RawNode (IxProd r i) a ->
-  RawNode i a ->
-  (RawNode (IxProd r i) a, RawNode i a)
-dofAssocScanIR mon sh diagD xsNode ysNode gXsNode sXsNode =
+  RawNode n i a ->
+  RawNode n i a ->
+  RawNode n (IxProd r i) a ->
+  RawNode n i a ->
+  (RawNode n (IxProd r i) a, RawNode n i a)
+dofAssocScanIR sc mon sh diagD xsNode ysNode gXsNode sXsNode =
   withIxSet sh $
     withFloatAddMonoid @a (zeroRawNode (SIxProd (six @r) sh), zeroRawNode sh) $
-      let xs = rawNodeToTab xsNode
-          ys = rawNodeToTab ysNode
-          gXs = rawNodeToTab gXsNode
-          sXs = rawNodeToTab sXsNode
-          lvl = 1 + maximum [maxVarInNode xsNode, maxVarInNode ysNode, maxVarInNode gXsNode, maxVarInNode sXsNode]
+      let xs = rawNodeInScope sc xsNode
+          ys = rawNodeInScope sc ysNode
+          gXs = rawNodeInScope sc gXsNode
+          sXs = rawNodeInScope sc sXsNode
        in case msFastKind mon of
             MonoidFastAdd ->
               let sumScan t = fmap getSum (koggeStoneScan (fmap Sum t))
                   gOut = mapRowScan sumScan gXs
                   sOut = sumScan sXs
-               in (tabToRawNode lvl gOut, tabToRawNode lvl sOut)
+               in (tabToRawNode sc gOut, tabToRawNode sc sOut)
             MonoidFastMul ->
               let (_, gOut, sOut) = dofMulScanRecurrence diagD xs gXs sXs
-               in (tabToRawNode lvl gOut, tabToRawNode lvl sOut)
+               in (tabToRawNode sc gOut, tabToRawNode sc sOut)
             MonoidFastLogAddExp ->
               -- y_t = lse(y_{t-1}, x_t):
               -- g_t = alpha_t * g_{t-1} + beta_t * g_{x_t}
@@ -769,15 +783,15 @@ dofAssocScanIR mon sh diagD xsNode ysNode gXsNode sXsNode =
                             )
                      in (beta ! t) * (sXs ! t) + (alpha ! t) * (beta ! t) * diffNorm2
                   sOut = affineScanGeneral alpha sB
-               in (tabToRawNode lvl gOut, tabToRawNode lvl sOut)
+               in (tabToRawNode sc gOut, tabToRawNode sc sOut)
             MonoidFastMax ->
               let gOut = mapRowScan (extremumJvpScan xs ys) gXs
                   sOut = extremumJvpScan xs ys sXs
-               in (tabToRawNode lvl gOut, tabToRawNode lvl sOut)
+               in (tabToRawNode sc gOut, tabToRawNode sc sOut)
             MonoidFastMin ->
               let gOut = mapRowScan (extremumJvpScan xs ys) gXs
                   sOut = extremumJvpScan xs ys sXs
-               in (tabToRawNode lvl gOut, tabToRawNode lvl sOut)
+               in (tabToRawNode sc gOut, tabToRawNode sc sOut)
             _ -> error "dofAssocScanIR: unsupported non-fast MonoidSpec for DOF scan"
 
 -- | Exact 2nd-order DOF propagation through parallel associative affine scan
@@ -785,31 +799,31 @@ dofAssocScanIR mon sh diagD xsNode ysNode gXsNode sXsNode =
 --   @g_y[k, t] = a[t] * g_y[k, t-1] + (g_a[k, t] * y[t-1] + g_b[k, t])@
 --   @s_y[t]    = a[t] * s_y[t-1] + (s_a[t] * y[t-1] + s_b[t] + 2 * <g_a[:, t], g_y[:, t-1]>_D)@
 dofAffineScanIR ::
-  forall r i a.
-  (IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
+  forall n r i a.
+  (Distinct n, IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
+  Scope n ->
   SIx i ->
   Tab r (Expr a) ->
-  RawNode i a ->
-  RawNode i a ->
-  RawNode (IxProd r i) a ->
-  RawNode i a ->
-  RawNode (IxProd r i) a ->
-  RawNode i a ->
-  (RawNode (IxProd r i) a, RawNode i a)
-dofAffineScanIR sh diagD asNode ysNode gANode sANode gBNode sBNode =
+  RawNode n i a ->
+  RawNode n i a ->
+  RawNode n (IxProd r i) a ->
+  RawNode n i a ->
+  RawNode n (IxProd r i) a ->
+  RawNode n i a ->
+  (RawNode n (IxProd r i) a, RawNode n i a)
+dofAffineScanIR sc sh diagD asNode ysNode gANode sANode gBNode sBNode =
   withIxSet sh $
-    let as = rawNodeToTab asNode
-        ys = rawNodeToTab ysNode
-        gA = rawNodeToTab gANode
-        sA = rawNodeToTab sANode
-        gB = rawNodeToTab gBNode
-        sB = rawNodeToTab sBNode
+    let as = rawNodeInScope sc asNode
+        ys = rawNodeInScope sc ysNode
+        gA = rawNodeInScope sc gANode
+        sA = rawNodeInScope sc sANode
+        gB = rawNodeInScope sc gBNode
+        sB = rawNodeInScope sc sBNode
         yPrev = shiftRightTab 0 ys
         bAll = forIx @(IxProd r i) (\p@(IxPair _ tIx) -> (yPrev ! tIx) * (gA ! p) + (gB ! p))
         gOut = mapRowScan (koggeStoneAffineScan as) bAll
-        gLvl = 1 + maximum [maxVarInNode asNode, maxVarInNode ysNode, maxVarInNode gANode, maxVarInNode gBNode]
-        gOutNode = tabToRawNode gLvl gOut
-        gOutT = rawNodeToTab gOutNode
+        gOutNode = tabToRawNode sc gOut
+        gOutT = rawNodeInScope sc gOutNode
         sRhs = forIx @i $ \t ->
           let o = ixOrd t
               isFirst = o .== 0
@@ -821,8 +835,7 @@ dofAffineScanIR sh diagD asNode ysNode gANode sANode gBNode sBNode =
                   (sumIx @r (\k -> (diagD ! k) * (gOutT ! IxPair k prevIx) * (gA ! IxPair k t)))
            in (yPrev ! t) * (sA ! t) + (sB ! t) + 2 * cross
         sOut = koggeStoneAffineScan as sRhs
-        sLvl = 1 + maximum [maxVarInNode asNode, maxVarInNode sANode, maxVarInNode sBNode, maxVarInNode gOutNode]
-     in (gOutNode, tabToRawNode sLvl sOut)
+     in (gOutNode, tabToRawNode sc sOut)
 
 --------------------------------------------------------------------------------
 -- 5. Runtime Dispatch for `NScatter` & `NRunAccum` (`AccumM`)
@@ -848,234 +861,259 @@ commMonoidElementWeight cm v outV =
     _ -> error "commMonoidElementWeight: unsupported non-fast CommutativeMonoid for scatter/accum AD"
 
 jvpScatterIR ::
-  forall i j a.
-  (TensorScalar a, Floating a, Show a) =>
+  forall n l i j a.
+  (Distinct n, TensorScalar a, Floating a, Show a) =>
+  Scope n ->
   MonoidSpec a ->
   SIx i ->
   SIx j ->
-  Int ->
-  IxExpr i ->
-  RawExpr a ->
-  RawExpr a ->
-  RawNode i a ->
-  RawNode i a
-jvpScatterIR cm si sj srcVar dstIx valE dValE primalOut =
+  NameBinder IxR n l ->
+  RawIx l i ->
+  RawExpr l a ->
+  RawExpr l a ->
+  RawNode n i a ->
+  RawNode n i a
+jvpScatterIR sc cm si sj b@(Binder _) dstIx valE dValE primalOut =
   withIxSet si $
     withIxSet sj $
-      case msFastKind cm of
-        MonoidFastAdd ->
-          withDiffAddMonoid @a (zeroRawNode si) $
-            mkRunAccum (addMonoidSpec @a) si (AccumProgram [AccumParFor sj srcVar [AccumWrite dstIx dValE]])
-        kind ->
-          withFloatAddMonoid @a (zeroRawNode si) $
-            let outTab = rawNodeToTab primalOut
-                wExpr = case kind of
-                  MonoidFastLogAddExp ->
-                    let w = exp (rawExprToExpr valE - (outTab ! dstIx))
-                     in unExpr (w * rawExprToExpr dValE) (1 + max srcVar (maxVarInExpr valE))
-                  k | k == MonoidFastMax || k == MonoidFastMin ->
-                    let isWin = rawExprToExpr valE .== (outTab ! dstIx)
-                        -- Normalize ties via Sum scatter count
-                        cntNode =
-                          mkRunAccum
-                            (addMonoidSpec @a)
-                            si
-                            ( AccumProgram
-                                [ AccumParFor
-                                    sj
-                                    srcVar
-                                    [ AccumWrite
-                                        dstIx
-                                        (unExpr (select isWin 1 0) (1 + max srcVar (maxVarInExpr valE)))
-                                    ]
-                                ]
-                            )
-                        cntTab = rawNodeToTab cntNode
-                        c = cntTab ! dstIx
-                        w = select isWin (1 / select (c .> 0) c 1) 0
-                     in unExpr (w * rawExprToExpr dValE) (1 + max srcVar (maxVarInExpr valE))
-                  MonoidFastMul ->
-                    -- Zero-safe Product scatter JVP: for each bin, compute zero count and non-zero product
-                    let nzProdNode =
-                          mkRunAccum
-                            (mulMonoidSpec @a)
-                            si
-                            ( AccumProgram
-                                [ AccumParFor
-                                    sj
-                                    srcVar
-                                    [ AccumWrite
-                                        dstIx
-                                        (unExpr (select (rawExprToExpr valE .== 0) 1 (rawExprToExpr valE)) (1 + max srcVar (maxVarInExpr valE)))
-                                    ]
-                                ]
-                            )
-                        zCntNode =
-                          mkRunAccum
-                            (addMonoidSpec @a)
-                            si
-                            ( AccumProgram
-                                [ AccumParFor
-                                    sj
-                                    srcVar
-                                    [ AccumWrite
-                                        dstIx
-                                        (unExpr (select (rawExprToExpr valE .== 0) 1 0) (1 + max srcVar (maxVarInExpr valE)))
-                                    ]
-                                ]
-                            )
-                        nzP = rawNodeToTab nzProdNode ! dstIx
-                        zc = rawNodeToTab zCntNode ! dstIx
-                        vE = rawExprToExpr valE
-                        w =
-                          select
-                            (zc .== 0)
-                            (nzP / select (vE .== 0) 1 vE)
-                            (select ((zc .== 1) `andB` (vE .== 0)) nzP 0)
-                     in unExpr (w * rawExprToExpr dValE) (1 + max srcVar (maxVarInExpr valE))
-                  _ ->
-                    let w = commMonoidElementWeight cm (rawExprToExpr valE) (outTab ! dstIx)
-                     in unExpr (w * rawExprToExpr dValE) (1 + max srcVar (maxVarInExpr valE))
-             in mkRunAccum (addMonoidSpec @a) si (AccumProgram [AccumParFor sj srcVar [AccumWrite dstIx wExpr]])
+      withDistinctExt (binderExt b) $
+        let scL = extendScope sc b
+         in case msFastKind cm of
+              MonoidFastAdd ->
+                withDiffAddMonoid @a (zeroRawNode si) $
+                  mkRunAccum (addMonoidSpec @a) si (AccumProgram [AccumParFor sj b [AccumWrite dstIx dValE]])
+              kind ->
+                withFloatAddMonoid @a (zeroRawNode si) $
+                  let outTab = rawNodeInScope sc primalOut
+                      dstIxE = rawIxInScope scL dstIx
+                      valExpr = rawExprInScope scL valE
+                      dValExpr = rawExprInScope scL dValE
+                      wExpr = case kind of
+                        MonoidFastLogAddExp ->
+                          let w = exp (valExpr - (outTab ! dstIxE))
+                           in unExpr (w * dValExpr) scL
+                        k | k == MonoidFastMax || k == MonoidFastMin ->
+                          let isWin = valExpr .== (outTab ! dstIxE)
+                              cntNode =
+                                mkRunAccum
+                                  (addMonoidSpec @a)
+                                  si
+                                  ( AccumProgram
+                                      [ AccumParFor
+                                          sj
+                                          b
+                                          [ AccumWrite
+                                              dstIx
+                                              (unExpr (select isWin 1 0) scL)
+                                          ]
+                                      ]
+                                  )
+                              cntTab = rawNodeInScope sc cntNode
+                              c = cntTab ! dstIxE
+                              w = select isWin (1 / select (c .> 0) c 1) 0
+                           in unExpr (w * dValExpr) scL
+                        MonoidFastMul ->
+                          -- Zero-safe Product scatter JVP: for each bin, compute zero count and non-zero product
+                          let nzProdNode =
+                                mkRunAccum
+                                  (mulMonoidSpec @a)
+                                  si
+                                  ( AccumProgram
+                                      [ AccumParFor
+                                          sj
+                                          b
+                                          [ AccumWrite
+                                              dstIx
+                                              (unExpr (select (valExpr .== 0) 1 valExpr) scL)
+                                          ]
+                                      ]
+                                  )
+                              zCntNode =
+                                mkRunAccum
+                                  (addMonoidSpec @a)
+                                  si
+                                  ( AccumProgram
+                                      [ AccumParFor
+                                          sj
+                                          b
+                                          [ AccumWrite
+                                              dstIx
+                                              (unExpr (select (valExpr .== 0) 1 0) scL)
+                                          ]
+                                      ]
+                                  )
+                              nzP = rawNodeInScope sc nzProdNode ! dstIxE
+                              zc = rawNodeInScope sc zCntNode ! dstIxE
+                              w =
+                                select
+                                  (zc .== 0)
+                                  (nzP / select (valExpr .== 0) 1 valExpr)
+                                  (select ((zc .== 1) `andB` (valExpr .== 0)) nzP 0)
+                           in unExpr (w * dValExpr) scL
+                        _ ->
+                          let w = commMonoidElementWeight cm valExpr (outTab ! dstIxE)
+                           in unExpr (w * dValExpr) scL
+                   in mkRunAccum (addMonoidSpec @a) si (AccumProgram [AccumParFor sj b [AccumWrite dstIx wExpr]])
   where
     andB :: Expr Bool -> Expr Bool -> Expr Bool
     andB = mapExpr2 (mkBinOp BAnd)
 
--- | Compute per-source-element weight @d(out[dstIx]) / d(val)@ for 'NScatter'.
+-- | Compute per-source-element weight @d(out[dstIx]) / d(val)@ for a closed 'NScatter'.
 vjpScatterWeightsIR ::
-  forall i j a.
+  forall l i j a.
   (TensorScalar a, Floating a, Show a) =>
   MonoidSpec a ->
   SIx i ->
   SIx j ->
-  Int ->
-  IxExpr i ->
-  RawExpr a ->
-  RawNode i a ->
-  RawExpr a
-vjpScatterWeightsIR cm si sj srcVar dstIx valE primalOut =
+  NameBinder IxR VoidS l ->
+  RawIx l i ->
+  RawExpr l a ->
+  RawNode VoidS i a ->
+  RawExpr l a
+vjpScatterWeightsIR = vjpScatterWeightsIRIn emptyScope
+
+vjpScatterWeightsIRIn ::
+  forall n l i j a.
+  (Distinct n, TensorScalar a, Floating a, Show a) =>
+  Scope n ->
+  MonoidSpec a ->
+  SIx i ->
+  SIx j ->
+  NameBinder IxR n l ->
+  RawIx l i ->
+  RawExpr l a ->
+  RawNode n i a ->
+  RawExpr l a
+vjpScatterWeightsIRIn sc cm si sj b@(Binder _) dstIx valE primalOut =
   withIxSet si $
     withIxSet sj $
-      case msFastKind cm of
-        MonoidFastAdd -> mkLit 1
-        kind ->
-          withFloatAddMonoid @a (mkLit 0) $
-            let outTab = rawNodeToTab primalOut
-                lvl = 1 + max srcVar (maxVarInExpr valE)
-             in case kind of
-                  k | k == MonoidFastMax || k == MonoidFastMin ->
-                    let isWin = rawExprToExpr valE .== (outTab ! dstIx)
-                        cntNode =
-                          mkRunAccum
-                            (addMonoidSpec @a)
-                            si
-                            (AccumProgram [AccumParFor sj srcVar [AccumWrite dstIx (unExpr (select isWin 1 0) lvl)]])
-                        c = rawNodeToTab cntNode ! dstIx
-                     in unExpr (select isWin (1 / select (c .> 0) c 1) 0) lvl
-                  MonoidFastMul ->
-                    let vE = rawExprToExpr valE
-                        nzProdNode =
-                          mkRunAccum
-                            (mulMonoidSpec @a)
-                            si
-                            (AccumProgram [AccumParFor sj srcVar [AccumWrite dstIx (unExpr (select (vE .== 0) 1 vE) lvl)]])
-                        zCntNode =
-                          mkRunAccum
-                            (addMonoidSpec @a)
-                            si
-                            (AccumProgram [AccumParFor sj srcVar [AccumWrite dstIx (unExpr (select (vE .== 0) 1 0) lvl)]])
-                        nzP = rawNodeToTab nzProdNode ! dstIx
-                        zc = rawNodeToTab zCntNode ! dstIx
-                        andB = mapExpr2 (mkBinOp BAnd)
-                     in unExpr
-                          ( select
-                              (zc .== 0)
-                              (nzP / select (vE .== 0) 1 vE)
-                              (select ((zc .== 1) `andB` (vE .== 0)) nzP 0)
-                          )
-                          lvl
-                  _ -> unExpr (commMonoidElementWeight cm (rawExprToExpr valE) (outTab ! dstIx)) lvl
+      withDistinctExt (binderExt b) $
+        let scL = extendScope sc b
+         in case msFastKind cm of
+              MonoidFastAdd -> mkLit 1
+              kind ->
+                withFloatAddMonoid @a (mkLit 0) $
+                  let outTab = rawNodeInScope sc primalOut
+                      dstIxE = rawIxInScope scL dstIx
+                      vE = rawExprInScope scL valE
+                   in case kind of
+                        k | k == MonoidFastMax || k == MonoidFastMin ->
+                          let isWin = vE .== (outTab ! dstIxE)
+                              cntNode =
+                                mkRunAccum
+                                  (addMonoidSpec @a)
+                                  si
+                                  (AccumProgram [AccumParFor sj b [AccumWrite dstIx (unExpr (select isWin 1 0) scL)]])
+                              c = rawNodeInScope sc cntNode ! dstIxE
+                           in unExpr (select isWin (1 / select (c .> 0) c 1) 0) scL
+                        MonoidFastMul ->
+                          let nzProdNode =
+                                mkRunAccum
+                                  (mulMonoidSpec @a)
+                                  si
+                                  (AccumProgram [AccumParFor sj b [AccumWrite dstIx (unExpr (select (vE .== 0) 1 vE) scL)]])
+                              zCntNode =
+                                mkRunAccum
+                                  (addMonoidSpec @a)
+                                  si
+                                  (AccumProgram [AccumParFor sj b [AccumWrite dstIx (unExpr (select (vE .== 0) 1 0) scL)]])
+                              nzP = rawNodeInScope sc nzProdNode ! dstIxE
+                              zc = rawNodeInScope sc zCntNode ! dstIxE
+                              andB = mapExpr2 (mkBinOp BAnd)
+                           in unExpr
+                                ( select
+                                    (zc .== 0)
+                                    (nzP / select (vE .== 0) 1 vE)
+                                    (select ((zc .== 1) `andB` (vE .== 0)) nzP 0)
+                                )
+                                scL
+                        _ -> unExpr (commMonoidElementWeight cm vE (outTab ! dstIxE)) scL
 
 dofScatterIR ::
-  forall r i j a.
-  (IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
+  forall n l r i j a.
+  (Distinct n, IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
+  Scope n ->
   MonoidSpec a ->
   SIx i ->
   SIx j ->
   Tab r (Expr a) ->
-  Int ->
-  IxExpr i ->
-  RawExpr a ->
-  (IxExpr r -> RawExpr a) ->
-  RawExpr a ->
-  RawNode i a ->
-  (RawNode (IxProd r i) a, RawNode i a)
-dofScatterIR cm si sj diagD srcVar dstIx valE gValFn sValE primalOut =
+  NameBinder IxR n l ->
+  RawIx l i ->
+  RawExpr l a ->
+  (forall m. (Distinct m, DExt l m) => Scope m -> RawIx m r -> RawExpr m a) ->
+  RawExpr l a ->
+  RawNode n i a ->
+  (RawNode n (IxProd r i) a, RawNode n i a)
+dofScatterIR sc cm si sj diagD b@(Binder _) dstIx valE gValFn sValE primalOut =
   withIxSet si $
     withIxSet sj $
-      withFloatAddMonoid @a (zeroRawNode (SIxProd (six @r) si), zeroRawNode si) $
-        let lvl = 2 + maximum [srcVar, maxVarInExpr valE, maxVarInExpr sValE]
-            sr = six @r
-            rVar = lvl
-            outShG = SIxProd sr si
-            isAdd = commMonoidIsAdd cm
-            gOut =
-              mkRunAccum
-                (addMonoidSpec @a)
-                outShG
-                ( AccumProgram
-                    [ AccumParFor
-                        sr
-                        rVar
-                        [ AccumParFor
-                            sj
-                            srcVar
-                            [ AccumWrite
-                                (RIxPair (RIxVar rVar sr) dstIx)
-                                ( if isAdd
-                                    then gValFn (RIxVar rVar sr)
-                                    else
-                                      let w = vjpScatterWeightsIR cm si sj srcVar dstIx valE primalOut
-                                       in mkBinOp BMul w (gValFn (RIxVar rVar sr))
-                                )
-                            ]
-                        ]
-                    ]
-                )
-            sOut
-              | isAdd =
-                  mkRunAccum (addMonoidSpec @a) si (AccumProgram [AccumParFor sj srcVar [AccumWrite dstIx sValE]])
-              | msFastKind cm == MonoidFastLogAddExp =
-                  let outTab = rawNodeToTab primalOut
-                      gOutTab = rawNodeToTab gOut
-                      wSumNode =
-                        mkRunAccum
-                          (addMonoidSpec @a)
-                          si
-                          ( AccumProgram
-                              [ AccumParFor
-                                  sj
-                                  srcVar
-                                  [ AccumWrite
-                                      dstIx
-                                      ( unExpr
-                                          ( let p = exp (rawExprToExpr valE - (outTab ! dstIx))
-                                                gNorm2 = sumIx @r (\k -> (diagD ! k) * rawExprToExpr (gValFn k) * rawExprToExpr (gValFn k))
-                                             in p * (rawExprToExpr sValE + gNorm2)
-                                          )
-                                          (lvl + 1)
-                                      )
-                                  ]
-                              ]
-                          )
-                      wSumTab = rawNodeToTab wSumNode
-                   in tabToRawNode (lvl + 2) $
-                        forIx @i $ \ix ->
-                          (wSumTab ! ix) - sumIx @r (\k -> (diagD ! k) * (gOutTab ! IxPair k ix) * (gOutTab ! IxPair k ix))
-              | otherwise =
-                  let w = vjpScatterWeightsIR cm si sj srcVar dstIx valE primalOut
-                   in mkRunAccum (addMonoidSpec @a) si (AccumProgram [AccumParFor sj srcVar [AccumWrite dstIx (mkBinOp BMul w sValE)]])
-         in (gOut, sOut)
+      withDistinctExt (binderExt b) $
+        withFloatAddMonoid @a (zeroRawNode (SIxProd (six @r) si), zeroRawNode si) $
+          let scL = extendScope sc b
+              sr = six @r
+              outShG = SIxProd sr si
+              isAdd = commMonoidIsAdd cm
+              w = vjpScatterWeightsIRIn sc cm si sj b dstIx valE primalOut
+              gOut =
+                mkRunAccum
+                  (addMonoidSpec @a)
+                  outShG
+                  ( AccumProgram
+                      [ AccumParFor
+                          sj
+                          b
+                          [ withFresh scL $ \bR scLR ->
+                              let rIx = RIxVar (nameOf bR) sr
+                                  gVal = gValFn scLR rIx
+                                  rhs =
+                                    if isAdd
+                                      then gVal
+                                      else mkBinOp BMul (sinkExpr w) gVal
+                               in AccumParFor
+                                    sr
+                                    bR
+                                    [AccumWrite (RIxPair rIx (sinkIx dstIx)) rhs]
+                          ]
+                      ]
+                  )
+              sOut
+                | isAdd =
+                    mkRunAccum (addMonoidSpec @a) si (AccumProgram [AccumParFor sj b [AccumWrite dstIx sValE]])
+                | msFastKind cm == MonoidFastLogAddExp =
+                    let outTab = rawNodeInScope sc primalOut
+                        gOutTab = rawNodeInScope sc gOut
+                        gNorm2E =
+                          withFresh scL $ \bK scLK ->
+                            let kIx = RIxVar (nameOf bK) sr
+                                dK = unExpr (diagD ! ixExprFromVar (nameOf bK) sr) scLK
+                                gK = gValFn scLK kIx
+                             in mkReduce (addMonoidSpec @a) sr bK (mkBinOp BMul (mkBinOp BMul dK gK) gK)
+                        wSumNode =
+                          mkRunAccum
+                            (addMonoidSpec @a)
+                            si
+                            ( AccumProgram
+                                [ AccumParFor
+                                    sj
+                                    b
+                                    [ AccumWrite
+                                        dstIx
+                                        ( unExpr
+                                            ( let p = exp (rawExprInScope scL valE - (outTab ! rawIxInScope scL dstIx))
+                                               in p * (rawExprInScope scL sValE + rawExprInScope scL gNorm2E)
+                                            )
+                                            scL
+                                        )
+                                    ]
+                                ]
+                            )
+                        wSumTab = rawNodeInScope sc wSumNode
+                     in tabToRawNode sc $
+                          forIx @i $ \ix ->
+                            (wSumTab ! ix) - sumIx @r (\k -> (diagD ! k) * (gOutTab ! IxPair k ix) * (gOutTab ! IxPair k ix))
+                | otherwise =
+                    mkRunAccum (addMonoidSpec @a) si (AccumProgram [AccumParFor sj b [AccumWrite dstIx (mkBinOp BMul w sValE)]])
+           in (gOut, sOut)
 
 --------------------------------------------------------------------------------
 -- 6. Runtime Existential Dispatch for `NContract` (Commutative Semirings)
@@ -1142,15 +1180,16 @@ decomposeLabelsOrd verts ls flatOrd =
 
 -- | Forward-mode (JVP) differentiation of an N-ary semiring contraction 'NContract'.
 jvpContractIR ::
-  forall i a.
-  (TensorScalar a, Floating a, Show a) =>
+  forall n i a.
+  (Distinct n, TensorScalar a, Floating a, Show a) =>
+  Scope n ->
   SomeSemiring a ->
-  ContractSpec i a ->
-  RawNode i a ->
+  ContractSpec n i a ->
+  RawNode n i a ->
   -- | Tangents corresponding 1-to-1 with @csOperands spec@
-  [ContractOperand a] ->
-  RawNode i a
-jvpContractIR (SomeSemiring (_ :: Proxy sr)) spec primalOut dOps =
+  [ContractOperand n a] ->
+  RawNode n i a
+jvpContractIR sc (SomeSemiring (_ :: Proxy sr)) spec primalOut dOps =
   let outSh = csOutShape spec
       ops = csOperands spec
    in withIxSet outSh $
@@ -1171,32 +1210,32 @@ jvpContractIR (SomeSemiring (_ :: Proxy sr)) spec primalOut dOps =
           else
             withFloatAddMonoid @a (zeroRawNode outSh) $
               if isOp @sr @LogSR
-                then jvpLogOrTropicalContract True spec primalOut dOps
+                then jvpLogOrTropicalContract sc True spec primalOut dOps
                 else
                   if isOp @sr @TropicalMaxSR || isOp @sr @TropicalMinSR
-                    then jvpLogOrTropicalContract False spec primalOut dOps
+                    then jvpLogOrTropicalContract sc False spec primalOut dOps
                     else error "jvpContractIR: unsupported TensorSemiring"
 
 jvpLogOrTropicalContract ::
-  forall i a.
-  (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
+  forall n i a.
+  (Distinct n, IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
+  Scope n ->
   Bool -> -- True = LogSR, False = TropicalMax/Min
-  ContractSpec i a ->
-  RawNode i a ->
-  [ContractOperand a] ->
-  RawNode i a
-jvpLogOrTropicalContract isLog spec primalOut dOps =
+  ContractSpec n i a ->
+  RawNode n i a ->
+  [ContractOperand n a] ->
+  RawNode n i a
+jvpLogOrTropicalContract sc isLog spec primalOut dOps =
   let outLs = csOutLabels spec
       verts = csVertices spec
       ops = csOperands spec
       allLs = nub (outLs <> concatMap (\(ContractOperand _ ls) -> ls) ops)
       kLs = [v | v <- allLs, v `notElem` outLs]
-      outTab = rawNodeToTab primalOut
-      lvl = 1 + maximum (0 : [maxVarInNode n | ContractOperand n _ <- ops <> dOps])
+      outTab = rawNodeInScope sc primalOut
    in case labelsToSIx verts kLs of
         SomeSIx (kSh :: SIx kIxK) ->
           withIxSet kSh $
-            tabToRawNode lvl $
+            tabToRawNode sc $
               forIx @i $ \outIx ->
                 let outCoords = decomposeLabelsOrd verts outLs (ixOrd outIx)
                     sumTerm (kIx :: IxExpr kIxK) =
@@ -1206,14 +1245,14 @@ jvpLogOrTropicalContract isLog spec primalOut dOps =
                             foldl'
                               (+)
                               (0 :: Expr a)
-                              [ rawNodeToTab opN ! labelsToIxExpr coords (rawNodeShape opN) ls
+                              [ rawNodeInScope sc opN ! labelsToIxExpr coords (rawNodeShape opN) ls
                                 | ContractOperand opN ls <- ops
                               ]
                           dSum =
                             foldl'
                               (+)
                               (0 :: Expr a)
-                              [ rawNodeToTab dN ! labelsToIxExpr coords (rawNodeShape dN) ls
+                              [ rawNodeInScope sc dN ! labelsToIxExpr coords (rawNodeShape dN) ls
                                 | ContractOperand dN ls <- dOps,
                                   not (isZeroRawNode dN)
                               ]
@@ -1243,13 +1282,14 @@ vjpContractIR ::
   forall i a.
   (TensorScalar a, Floating a, Show a) =>
   SomeSemiring a ->
-  ContractSpec i a ->
-  RawNode i a ->
-  RawNode i a ->
-  [ContractOperand a]
+  ContractSpec VoidS i a ->
+  RawNode VoidS i a ->
+  RawNode VoidS i a ->
+  [ContractOperand VoidS a]
 vjpContractIR (SomeSemiring (_ :: Proxy sr)) spec primalOut cotNode =
   let outSh = csOutShape spec
       ops = csOperands spec
+      sc = emptyScope
    in withIxSet outSh $
         if isOp @sr @StandardSR
           then
@@ -1260,17 +1300,17 @@ vjpContractIR (SomeSemiring (_ :: Proxy sr)) spec primalOut cotNode =
           else
             withFloatAddMonoid @a [ContractOperand (zeroRawNode (rawNodeShape n)) ls | ContractOperand n ls <- ops] $
               if isOp @sr @LogSR
-                then vjpLogOrTropicalContract True spec primalOut cotNode
+                then vjpLogOrTropicalContract sc True spec primalOut cotNode
                 else
                   if isOp @sr @TropicalMaxSR || isOp @sr @TropicalMinSR
-                    then vjpLogOrTropicalContract False spec primalOut cotNode
+                    then vjpLogOrTropicalContract sc False spec primalOut cotNode
                     else error "vjpContractIR: unsupported TensorSemiring"
   where
     vjpStandardOperand ::
       (TensorSemiring StandardSR a) =>
       Int ->
-      ContractOperand a ->
-      ContractOperand a
+      ContractOperand VoidS a ->
+      ContractOperand VoidS a
     vjpStandardOperand m (ContractOperand opN opLs) =
       let opSh = rawNodeShape opN
           otherOps =
@@ -1304,27 +1344,27 @@ vjpContractIR (SomeSemiring (_ :: Proxy sr)) spec primalOut cotNode =
                                 csOperands = otherOps
                               }
                           diagNode = mkContract (someSemiring @StandardSR @a) adjSpec
-                          diagTab = rawNodeToTab diagNode
-                          lvl = 1 + maxVarInNode diagNode
+                          diagTab = rawNodeInScope emptyScope diagNode
                           scatTab = runAccumAdd $ \acc ->
                             parForAccum @uIx $ \uIx ->
                               let coords = decomposeLabelsOrd (csVertices spec) uniqLs (ixOrd uIx)
                                   dstIx = labelsToIxExpr coords opSh opLs
-                               in accumWrite acc ( dstIx) (Sum (diagTab ! uIx))
-                       in ContractOperand (tabToRawNode lvl scatTab) opLs
+                               in accumWrite acc dstIx (Sum (diagTab ! uIx))
+                       in ContractOperand (tabToRawNode emptyScope scatTab) opLs
 
 data SomeMsgTab a where
   SomeMsgTab :: !(Tab msgIx (Expr a)) -> !(SIx msgIx) -> ![Int] -> SomeMsgTab a
 
 vjpLogOrTropicalContract ::
-  forall i a.
-  (IxSet i, TensorScalar a, TensorSemiring LogSR a, Floating a, Ord a, Show a) =>
+  forall n i a.
+  (Distinct n, IxSet i, TensorScalar a, TensorSemiring LogSR a, Floating a, Ord a, Show a) =>
+  Scope n ->
   Bool ->
-  ContractSpec i a ->
-  RawNode i a ->
-  RawNode i a ->
-  [ContractOperand a]
-vjpLogOrTropicalContract isLog spec primalOut cotNode
+  ContractSpec n i a ->
+  RawNode n i a ->
+  RawNode n i a ->
+  [ContractOperand n a]
+vjpLogOrTropicalContract sc isLog spec primalOut cotNode
   | isLog =
       [ gradLogOp m op
         | (m, op) <- zip [0 :: Int ..] ops
@@ -1336,21 +1376,20 @@ vjpLogOrTropicalContract isLog spec primalOut cotNode
     ops = csOperands spec
     allLs = nub (outLs <> concatMap (\(ContractOperand _ ls) -> ls) ops)
     kLs = [v | v <- allLs, v `notElem` outLs]
-    outTab = rawNodeToTab primalOut
-    cotTab = rawNodeToTab cotNode
-    lvl = 1 + maximum (maxVarInNode cotNode : maxVarInNode primalOut : [maxVarInNode n | ContractOperand n _ <- ops])
+    outTab = rawNodeInScope sc primalOut
+    cotTab = rawNodeInScope sc cotNode
 
     -- Optimal LogSR VJP via hypergraph message contraction:
     --   msg_m(out, x_m) = LogContract(otherOps)
     --   bar_phi_m(x_m)  = sum_{out \ opLs} cot(out) * exp(phi_m(x_m) + msg_m(out, x_m) - primalOut(out))
     -- Stays 100% in overflow-free log-space and feeds straight into the optimal
     -- contraction tree planner (O(D^{tw+1}) instead of O(prod D_i)) with zero atomics!
-    gradLogOp :: Int -> ContractOperand a -> ContractOperand a
+    gradLogOp :: Int -> ContractOperand n a -> ContractOperand n a
     gradLogOp m op@(ContractOperand opN opLs)
       | length (nub opLs) /= length opLs = gradBruteOp op
       | otherwise =
           let opSh = rawNodeShape opN
-              opTab = rawNodeToTab opN
+              opTab = rawNodeInScope sc opN
               otherOps = [o | (k, o) <- zip [0 :: Int ..] ops, k /= m]
               otherVerts = Set.fromList (concatMap (\(ContractOperand _ ls) -> ls) otherOps)
               msgLs = [l | l <- nub (outLs <> opLs), Set.member l otherVerts]
@@ -1359,7 +1398,7 @@ vjpLogOrTropicalContract isLog spec primalOut cotNode
               mMsg = case otherOps of
                 [] -> Nothing
                 [ContractOperand n1 ls1]
-                  | ls1 == msgLs -> Just (SomeMsgTab (rawNodeToTab n1) (rawNodeShape n1) ls1)
+                  | ls1 == msgLs -> Just (SomeMsgTab (rawNodeInScope sc n1) (rawNodeShape n1) ls1)
                 _ ->
                   case labelsToSIx verts msgLs of
                     SomeSIx (msgSh :: SIx msgIx) ->
@@ -1371,7 +1410,7 @@ vjpLogOrTropicalContract isLog spec primalOut cotNode
                                 csOperands = otherOps
                               }
                           msgNode = mkContract (someSemiring @LogSR @a) msgSpec
-                       in Just (SomeMsgTab (rawNodeToTab msgNode) msgSh msgLs)
+                       in Just (SomeMsgTab (rawNodeInScope sc msgNode) msgSh msgLs)
            in withIxSet opSh $
                 let barTab =
                       if null remOutLs
@@ -1398,9 +1437,9 @@ vjpLogOrTropicalContract isLog spec primalOut cotNode
                                             Just (SomeMsgTab msgTab msgSh msgLs') ->
                                               msgTab ! labelsToIxExpr coords msgSh msgLs'
                                        in (cotTab ! outIx) * exp (opV + msgV - (outTab ! outIx))
-                 in ContractOperand (tabToRawNode lvl barTab) opLs
+                 in ContractOperand (tabToRawNode sc barTab) opLs
 
-    gradBruteOp :: ContractOperand a -> ContractOperand a
+    gradBruteOp :: ContractOperand n a -> ContractOperand n a
     gradBruteOp (ContractOperand opN opLs) =
       case labelsToSIx verts kLs of
         SomeSIx (kSh :: SIx kIxK) ->
@@ -1416,7 +1455,7 @@ vjpLogOrTropicalContract isLog spec primalOut cotNode
                                 foldl'
                                   (+)
                                   (0 :: Expr a)
-                                  [ rawNodeToTab n ! labelsToIxExpr coords (rawNodeShape n) ls
+                                  [ rawNodeInScope sc n ! labelsToIxExpr coords (rawNodeShape n) ls
                                     | ContractOperand n ls <- ops
                                   ]
                            in select (pSum .== outV) (1 :: Expr a) 0
@@ -1433,7 +1472,7 @@ vjpLogOrTropicalContract isLog spec primalOut cotNode
                                   foldl'
                                     (+)
                                     (0 :: Expr a)
-                                    [ rawNodeToTab n ! labelsToIxExpr coords (rawNodeShape n) ls
+                                    [ rawNodeInScope sc n ! labelsToIxExpr coords (rawNodeShape n) ls
                                       | ContractOperand n ls <- ops
                                     ]
                                 outV = outTab ! outIx
@@ -1443,22 +1482,23 @@ vjpLogOrTropicalContract isLog spec primalOut cotNode
                                     else select (pSum .== outV) (1 / (tieTab ! outIx)) 0
                                 dstIx = labelsToIxExpr coords opSh opLs
                              in accumWrite acc dstIx (Sum ((cotTab ! outIx) * w))
-                   in ContractOperand (tabToRawNode lvl barTab) opLs
+                   in ContractOperand (tabToRawNode sc barTab) opLs
 
 -- | Second-order DOF (Forward Laplacian) differentiation of an N-ary semiring
 -- contraction 'NContract'. For 'StandardSR', applies the generalized Leibniz
 -- rule emitting pure 'NContract' nodes!
 dofContractIR ::
-  forall r i a.
-  (IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
+  forall n r i a.
+  (Distinct n, IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
+  Scope n ->
   SomeSemiring a ->
-  ContractSpec i a ->
+  ContractSpec n i a ->
   Tab r (Expr a) ->
-  RawNode i a ->
-  -- | Per-operand @(gradNode :: RawNode ('IxProd r j) a, lapNode :: RawNode j a)@
-  [(ContractOperand a, ContractOperand a)] ->
-  (RawNode (IxProd r i) a, RawNode i a)
-dofContractIR (SomeSemiring (_ :: Proxy sr)) spec diagD primalOut opDOFs =
+  RawNode n i a ->
+  -- | Per-operand @(gradNode :: RawNode n ('IxProd r j) a, lapNode :: RawNode n j a)@
+  [(ContractOperand n a, ContractOperand n a)] ->
+  (RawNode n (IxProd r i) a, RawNode n i a)
+dofContractIR sc (SomeSemiring (_ :: Proxy sr)) spec diagD primalOut opDOFs =
   let outSh = csOutShape spec
       outLs = csOutLabels spec
       verts = csVertices spec
@@ -1470,7 +1510,6 @@ dofContractIR (SomeSemiring (_ :: Proxy sr)) spec diagD primalOut opDOFs =
       rFlatDims = sixFlatDims srSh
       rLabels = [maxV .. maxV + length rFlatDims - 1]
       vertsWithR = Map.union (Map.fromList (zip rLabels rFlatDims)) verts
-      lvl = 1 + maxVarInNode primalOut
    in withIxSet outSh $
         withFloatAddMonoid @a (zeroRawNode outShG, zeroRawNode outSh) $
           if isOp @sr @StandardSR
@@ -1503,7 +1542,7 @@ dofContractIR (SomeSemiring (_ :: Proxy sr)) spec diagD primalOut opDOFs =
                         not (isZeroRawNode sN)
                     ]
                   -- Second-order cross terms: 2 * sum_{m < m'} sum_r D_r * Contract(..., g_m[r,..], ..., g_{m'}[r,..], ...)
-                  diagNode = tabToRawNode lvl diagD
+                  diagNode = tabToRawNode sc diagD
                   crossTerms =
                     [ let cNode =
                             mkContract
@@ -1523,7 +1562,7 @@ dofContractIR (SomeSemiring (_ :: Proxy sr)) spec diagD primalOut opDOFs =
                                           | (k, o) <- zip [0 :: Int ..] ops
                                         ]
                                 }
-                       in tabToRawNode (lvl + 1) (forIx @i (\ix -> 2 * (rawNodeToTab cNode ! ix)))
+                       in tabToRawNode sc (forIx @i (\ix -> 2 * (rawNodeInScope sc cNode ! ix)))
                       | (m1, (ContractOperand gN1 gLs1, _)) <- zip [0 :: Int ..] opDOFs,
                         not (isZeroRawNode gN1),
                         (m2, (ContractOperand gN2 gLs2, _)) <- zip [0 :: Int ..] opDOFs,
@@ -1536,26 +1575,26 @@ dofContractIR (SomeSemiring (_ :: Proxy sr)) spec diagD primalOut opDOFs =
                in (gOut, sOut)
             else
               if isOp @sr @LogSR || isOp @sr @TropicalMaxSR || isOp @sr @TropicalMinSR
-                then dofLogOrTropicalContract (isOp @sr @LogSR) spec diagD primalOut opDOFs
+                then dofLogOrTropicalContract sc (isOp @sr @LogSR) spec diagD primalOut opDOFs
                 else error "dofContractIR: unsupported TensorSemiring"
 
 dofLogOrTropicalContract ::
-  forall r i a.
-  (IxSet r, IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
+  forall n r i a.
+  (Distinct n, IxSet r, IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
+  Scope n ->
   Bool ->
-  ContractSpec i a ->
+  ContractSpec n i a ->
   Tab r (Expr a) ->
-  RawNode i a ->
-  [(ContractOperand a, ContractOperand a)] ->
-  (RawNode (IxProd r i) a, RawNode i a)
-dofLogOrTropicalContract isLog spec diagD primalOut opDOFs =
+  RawNode n i a ->
+  [(ContractOperand n a, ContractOperand n a)] ->
+  (RawNode n (IxProd r i) a, RawNode n i a)
+dofLogOrTropicalContract sc isLog spec diagD primalOut opDOFs =
   let outLs = csOutLabels spec
       verts = csVertices spec
       ops = csOperands spec
       allLs = nub (outLs <> concatMap (\(ContractOperand _ ls) -> ls) ops)
       kLs = [v | v <- allLs, v `notElem` outLs]
-      outTab = rawNodeToTab primalOut
-      lvl = 1 + maxVarInNode primalOut
+      outTab = rawNodeInScope sc primalOut
    in case labelsToSIx verts kLs of
         SomeSIx (kSh :: SIx kIxK) ->
           withIxSet kSh $
@@ -1569,12 +1608,12 @@ dofLogOrTropicalContract isLog spec diagD primalOut opDOFs =
                             else
                               let t = sumIx @kIxK $ \kIx ->
                                     let coords = Map.union outCoords (decomposeLabelsOrd verts kLs (ixOrd kIx))
-                                        pSum = foldl' (+) 0 [rawNodeToTab n ! labelsToIxExpr coords (rawNodeShape n) ls | ContractOperand n ls <- ops]
+                                        pSum = foldl' (+) 0 [rawNodeInScope sc n ! labelsToIxExpr coords (rawNodeShape n) ls | ContractOperand n ls <- ops]
                                      in select (pSum .== outV) (1 :: Expr a) 0
                                in select (t .> 0) t 1
                      in sumIx @kIxK $ \kIx ->
                           let coords = Map.union outCoords (decomposeLabelsOrd verts kLs (ixOrd kIx))
-                              pSum = foldl' (+) 0 [rawNodeToTab n ! labelsToIxExpr coords (rawNodeShape n) ls | ContractOperand n ls <- ops]
+                              pSum = foldl' (+) 0 [rawNodeInScope sc n ! labelsToIxExpr coords (rawNodeShape n) ls | ContractOperand n ls <- ops]
                               gSum =
                                 foldl'
                                   (+)
@@ -1582,7 +1621,7 @@ dofLogOrTropicalContract isLog spec diagD primalOut opDOFs =
                                   [ case rawNodeShape gN of
                                       SIxProd sr' opSh
                                         | Just Refl <- eqSIx (six @r) sr' ->
-                                            rawNodeToTab gN ! IxPair rIx (labelsToIxExpr coords opSh gLs)
+                                            rawNodeInScope sc gN ! IxPair rIx (labelsToIxExpr coords opSh gLs)
                                       _ -> 0
                                     | (ContractOperand gN gLs, _) <- opDOFs,
                                       not (isZeroRawNode gN)
@@ -1599,17 +1638,17 @@ dofLogOrTropicalContract isLog spec diagD primalOut opDOFs =
                             else
                               let t = sumIx @kIxK $ \kIx ->
                                     let coords = Map.union outCoords (decomposeLabelsOrd verts kLs (ixOrd kIx))
-                                        pSum = foldl' (+) 0 [rawNodeToTab n ! labelsToIxExpr coords (rawNodeShape n) ls | ContractOperand n ls <- ops]
+                                        pSum = foldl' (+) 0 [rawNodeInScope sc n ! labelsToIxExpr coords (rawNodeShape n) ls | ContractOperand n ls <- ops]
                                      in select (pSum .== outV) (1 :: Expr a) 0
                                in select (t .> 0) t 1
                         weighted = sumIx @kIxK $ \kIx ->
                           let coords = Map.union outCoords (decomposeLabelsOrd verts kLs (ixOrd kIx))
-                              pSum = foldl' (+) 0 [rawNodeToTab n ! labelsToIxExpr coords (rawNodeShape n) ls | ContractOperand n ls <- ops]
+                              pSum = foldl' (+) 0 [rawNodeInScope sc n ! labelsToIxExpr coords (rawNodeShape n) ls | ContractOperand n ls <- ops]
                               sSum =
                                 foldl'
                                   (+)
                                   (0 :: Expr a)
-                                  [ rawNodeToTab sN ! labelsToIxExpr coords (rawNodeShape sN) sLs
+                                  [ rawNodeInScope sc sN ! labelsToIxExpr coords (rawNodeShape sN) sLs
                                     | (_, ContractOperand sN sLs) <- opDOFs,
                                       not (isZeroRawNode sN)
                                   ]
@@ -1624,7 +1663,7 @@ dofLogOrTropicalContract isLog spec diagD primalOut opDOFs =
                                             [ case rawNodeShape gN of
                                                 SIxProd sr' opSh
                                                   | Just Refl <- eqSIx (six @r) sr' ->
-                                                      rawNodeToTab gN ! IxPair rIx (labelsToIxExpr coords opSh gLs)
+                                                      rawNodeInScope sc gN ! IxPair rIx (labelsToIxExpr coords opSh gLs)
                                                 _ -> 0
                                               | (ContractOperand gN gLs, _) <- opDOFs,
                                                 not (isZeroRawNode gN)
@@ -1637,7 +1676,7 @@ dofLogOrTropicalContract isLog spec diagD primalOut opDOFs =
                             then sumIx @r (\rIx -> (diagD ! rIx) * (gOutTab ! IxPair rIx outIx) * (gOutTab ! IxPair rIx outIx))
                             else 0
                      in weighted - gOutNorm2
-             in (tabToRawNode lvl gOutTab, tabToRawNode (lvl + 1) sOutTab)
+             in (tabToRawNode sc gOutTab, tabToRawNode sc sOutTab)
 
 isOp :: forall a b. (Typeable a, Typeable b) => Bool
 isOp = case eqT @a @b of

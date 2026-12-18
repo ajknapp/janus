@@ -91,6 +91,7 @@ import Janus.Tensor.Compile.Schedule (ScratchPolicy (..))
 import Janus.Tensor.Contract.Hypergraph (ContractionTree)
 import Janus.Tensor.Contract.Plan (PlanConfig)
 import Janus.Tensor.DSL (IxExpr (IxUnit), forIx, inputTab, (!))
+import Janus.Tensor.Foil (S (VoidS))
 import Janus.Tensor.IR (Expr, RawNode, SomeRawNode (..), Tab, buildNode, materialize)
 import Janus.Tensor.Index (DimEnv, IxKind (..), IxSet (..), SIx (..))
 import Janus.Tensor.Lower.CPU
@@ -343,7 +344,7 @@ class TensorFn (f :: K.Type) where
   buildTensorFnGo ::
     Int ->
     f ->
-    RawNode (TensorOutShape f) (TensorOutElem f)
+    RawNode VoidS (TensorOutShape f) (TensorOutElem f)
 
 -- | Base case: tensor output @Tab i (Expr a)@.
 instance (IxSet i, TensorScalar a) => TensorFn (Tab i (Expr a)) where
@@ -911,7 +912,7 @@ planFnScratchBytesWith cfg dEnv = planFnScratchBytesWithGo 0 cfg dEnv
 
 -- | Reify a purely functional Haskell tensor function into its Merkle-hashed
 -- 'RawNode' IR graph without needing manual 'inputTab' calls.
-buildTensorFn :: (TensorFn f) => f -> RawNode (TensorOutShape f) (TensorOutElem f)
+buildTensorFn :: (TensorFn f) => f -> RawNode VoidS (TensorOutShape f) (TensorOutElem f)
 buildTensorFn = buildTensorFnGo 0
 
 --------------------------------------------------------------------------------

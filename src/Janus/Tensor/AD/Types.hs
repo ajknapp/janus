@@ -100,6 +100,13 @@ module Janus.Tensor.AD.Types
     rawExprToExpr,
     rawNodeToTab,
     tabToRawNode,
+    rawExprInScope,
+    rawIxInScope,
+    rawNodeInScope,
+    bindIxExprInScope,
+    bindIx2ExprInScope,
+    enterSTScope,
+    collectLocalSTNames,
   )
 where
 
@@ -108,6 +115,7 @@ import qualified Data.ByteString.Char8 as BS8
 import Data.Complex (Complex)
 import Data.Functor.Identity (Identity (..))
 import Data.Int (Int32, Int64)
+import qualified Data.IntSet as IS
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Data.Text as Text
@@ -120,6 +128,7 @@ import Janus.Expression.SpecialMath (ExpSpecialMath (..))
 import Janus.Tensor.Algebra (TensorScalar (..))
 import Janus.Tensor.Custom (HExprs (..), KernelPrimSpec (..), ScalarPrimSpec (..))
 import qualified Janus.Tensor.Custom as Custom
+import Janus.Tensor.Compile.DagWalk (ExprSummary (..), analyzeExprSummary, analyzeIxSummary, analyzeNodeSummary)
 import Janus.Tensor.DSL
   ( digammaT,
     erfT,
@@ -139,6 +148,27 @@ import Janus.Tensor.DSL
     (.==),
     (.||),
   )
+import Janus.Tensor.Foil
+  ( DExt,
+    Distinct,
+    ExtEvidence (..),
+    Name,
+    NameBinder (..),
+    S (..),
+    Scope,
+    VarRole (..),
+    binderId,
+    emptyScope,
+    extendScopeTo,
+    nameId,
+    nameOf,
+    scopeNext,
+    unsafeAdvanceScope,
+    unsafeBinderAtId,
+    unsafeCoerceBinderScope,
+    withDistinctExt,
+    withFresh,
+  )
 import Janus.Tensor.IR
   ( AccumProgram (..),
     AccumStmt (..),
@@ -152,6 +182,8 @@ import Janus.Tensor.IR
     IxExpr (..),
     KernelCall (..),
     RawExpr (..),
+    RawExprS (..),
+    RawIx (..),
     RawNode (..),
     STMTabSlice (..),
     STMultiCall (..),
@@ -173,6 +205,7 @@ import Janus.Tensor.IR
     mkCast,
     mkCmp,
     mkContract,
+    mkExprOpen,
     mkFor,
     mkGuardedAffine,
     mkIRDigest,
@@ -200,11 +233,18 @@ import Janus.Tensor.IR
     mkScatter,
     mkSelect,
     mkUnOp,
+    evalIxExpr,
     rawExprDigest,
+    rawIxShape,
     rawNodeDigest,
     rawNodeShape,
+    sinkClosedNode,
+    sinkExpr,
+    sinkNode,
+    tryCloseNode,
   )
-import Janus.Tensor.Index (IxSet (..), SIx (..), eqSIx)
+import Janus.Tensor.Index (IxSet (..), SIx (..), emptyDimEnv, eqSIx)
+import Janus.Tensor.Subst (extendSubSubstIx, idSub, substExpr, substSingleIx)
 import Janus.Tensor.Types
   ( PrimAttrKey,
     PrimAttrMap,
@@ -215,6 +255,7 @@ import Janus.Tensor.Types
     primAttrKey,
     primTagAttrKey,
   )
+import Unsafe.Coerce (unsafeCoerce)
 
 --------------------------------------------------------------------------------
 -- 1. AD Configuration
@@ -730,12 +771,12 @@ checkpointAttrKey :: PrimAttrKey CheckpointAttr
 checkpointAttrKey = primAttrKey @"ad_checkpoint"
 
 -- | Check whether a 'RawNode' carries an AD checkpoint annotation.
-isCheckpointNode :: RawNode i a -> Maybe CheckpointAttr
+isCheckpointNode :: RawNode n i a -> Maybe CheckpointAttr
 isCheckpointNode (NAnnotate _ attrs _) = lookupPrimAttr checkpointAttrKey attrs
 isCheckpointNode _ = Nothing
 
 -- | Check whether a 'RawExpr' carries an AD checkpoint annotation.
-isCheckpointExpr :: RawExpr a -> Maybe CheckpointAttr
+isCheckpointExpr :: RawExpr n a -> Maybe CheckpointAttr
 isCheckpointExpr (EAnnotate _ attrs _) = lookupPrimAttr checkpointAttrKey attrs
 isCheckpointExpr _ = Nothing
 
@@ -906,7 +947,7 @@ customNodeAllOutDigests :: CustomNodeADCall -> [Digest]
 customNodeAllOutDigests call =
   [rawNodeDigest n | SomeRawNodeAny _ n <- rebuildCustomAnnotatedOuts call]
 
-withRawExprScalar :: RawExpr b -> ((TensorScalar b) => r) -> r
+withRawExprScalar :: RawExpr m b -> ((TensorScalar b) => r) -> r
 withRawExprScalar expr k = case expr of
   ELit {} -> k
   EScalarVar {} -> k
@@ -931,11 +972,14 @@ withRawExprScalar expr k = case expr of
   ERunSTScalar {} -> k
   EGuardedAffine {} -> k
 
+data NormNodeBox where
+  NormNodeBox :: (TensorScalar b) => !(SIx k) -> !(RawNode m k b) -> NormNodeBox
+
 data NormExprBox where
-  NormExprBox :: (TensorScalar b) => !(RawExpr b) -> NormExprBox
+  NormExprBox :: (TensorScalar b) => !(RawExpr m b) -> NormExprBox
 
 data NormADState = NormADState
-  { nasNodes :: !(Map.Map Digest SomeRawNodeAny),
+  { nasNodes :: !(Map.Map Digest NormNodeBox),
     nasBoxes :: !(Map.Map Digest SomeRawNodeAny),
     nasExprs :: !(Map.Map Digest NormExprBox)
   }
@@ -946,9 +990,9 @@ data NormADState = NormADState
 normalizeCustomADNode ::
   forall i a.
   (TensorScalar a) =>
-  (forall k b. (TensorScalar b) => RawNode k b -> RawNode k b) ->
-  RawNode i a ->
-  RawNode i a
+  (forall k b. (TensorScalar b) => RawNode VoidS k b -> RawNode VoidS k b) ->
+  RawNode VoidS i a ->
+  RawNode VoidS i a
 normalizeCustomADNode = normalizeCustomADNodeWith (const False)
 
 -- | Like 'normalizeCustomADNode', but treats any 'CustomNodeADCall' satisfying
@@ -958,9 +1002,9 @@ normalizeCustomADNodeWith ::
   forall i a.
   (TensorScalar a) =>
   (CustomNodeADCall -> Bool) ->
-  (forall k b. (TensorScalar b) => RawNode k b -> RawNode k b) ->
-  RawNode i a ->
-  RawNode i a
+  (forall k b. (TensorScalar b) => RawNode VoidS k b -> RawNode VoidS k b) ->
+  RawNode VoidS i a ->
+  RawNode VoidS i a
 normalizeCustomADNodeWith isAtomic normFn rootNode =
   evalState (goN rootNode) (NormADState Map.empty Map.empty Map.empty)
   where
@@ -977,20 +1021,20 @@ normalizeCustomADNodeWith isAtomic normFn rootNode =
           modify' (\st -> st {nasBoxes = Map.insert dig box (nasBoxes st)})
           pure box
 
-    goN :: forall k b. (TensorScalar b) => RawNode k b -> State NormADState (RawNode k b)
+    goN :: forall m k b. (TensorScalar b) => RawNode m k b -> State NormADState (RawNode m k b)
     goN node = do
       let dig = rawNodeDigest node
           sh0 = rawNodeShape node
       mCached <- gets (Map.lookup dig . nasNodes)
       case mCached of
-        Just (SomeRawNodeAny sh' (n' :: RawNode k' b'))
-          | Just Refl <- eqT @b @b', Just Refl <- eqSIx sh0 sh' -> pure n'
+        Just (NormNodeBox sh' (n' :: RawNode m' k' b'))
+          | Just Refl <- eqT @b @b', Just Refl <- eqSIx sh0 sh' -> pure (unsafeCoerce n')
         _ -> do
           res <- computeN node
-          modify' (\st -> st {nasNodes = Map.insert dig (SomeRawNodeAny sh0 res) (nasNodes st)})
+          modify' (\st -> st {nasNodes = Map.insert dig (NormNodeBox sh0 res) (nasNodes st)})
           pure res
 
-    computeN :: forall k b. (TensorScalar b) => RawNode k b -> State NormADState (RawNode k b)
+    computeN :: forall m k b. (TensorScalar b) => RawNode m k b -> State NormADState (RawNode m k b)
     computeN = \case
       n@(NInput {}) -> pure n
       NFor _ s v body -> mkFor s v <$> goE body
@@ -998,7 +1042,7 @@ normalizeCustomADNodeWith isAtomic normFn rootNode =
       NScatter _ cm si sj v ix e -> mkScatter cm si sj v <$> goIxN ix <*> goE e
       NRunAccum _ cm s (AccumProgram stms) -> mkRunAccum cm s . AccumProgram <$> mapM goAccN stms
       NRunST _ s (STProgram stms r) -> mkRunST s . (`STProgram` r) <$> mapM goSTN stms
-      NRunSTOut _ call idx -> (\stms' -> mkRunSTOut (mkSTMultiCall stms' (smcOuts call)) idx) <$> mapM goSTN (smcStmts call)
+      NRunSTOut _ (STMultiCall _ stms outs) idx -> (\stms' -> mkRunSTOut (mkSTMultiCall stms' outs) idx) <$> mapM goSTN stms
       NScan _ s initE xs cv xv stepE -> (\ie xn se -> mkScan s ie xn cv xv se) <$> goE initE <*> goN xs <*> goE stepE
       NAssocScan _ m s xs -> mkAssocScan m s <$> goN xs
       NContract _ sr spec -> do
@@ -1035,7 +1079,9 @@ normalizeCustomADNodeWith isAtomic normFn rootNode =
                   mapM
                     ( \(k, box) ->
                         if k == outIdx
-                          then pure (SomeRawNodeAny (rawNodeShape inner') inner')
+                          then case tryCloseNode inner' of
+                            Just closedInner -> pure (SomeRawNodeAny (rawNodeShape closedInner) closedInner)
+                            Nothing -> goBox box
                           else goBox box
                     )
                     (zip [0 :: Int ..] (cnacOutputs call))
@@ -1044,17 +1090,17 @@ normalizeCustomADNodeWith isAtomic normFn rootNode =
                     attrs' = mkCustomNodeADAttrs call' outIdx attrs1
                 pure (mkAnnotateNode attrs' inner')
 
-    goHNodes :: HNodeArgs specs -> State NormADState (HNodeArgs specs)
+    goHNodes :: HNodeArgs m specs -> State NormADState (HNodeArgs m specs)
     goHNodes HNNil = pure HNNil
     goHNodes (HNCons n rest) = HNCons <$> goN n <*> goHNodes rest
 
-    goE :: forall b. RawExpr b -> State NormADState (RawExpr b)
+    goE :: forall m b. RawExpr m b -> State NormADState (RawExpr m b)
     goE expr = withRawExprScalar expr $ do
       let dig = rawExprDigest expr
       mHit <- gets (Map.lookup dig . nasExprs)
       case mHit of
-        Just (NormExprBox (e' :: RawExpr b'))
-          | Just Refl <- eqT @b @b' -> pure e'
+        Just (NormExprBox (e' :: RawExpr m' b'))
+          | Just Refl <- eqT @b @b' -> pure (unsafeCoerce e')
         _ -> do
           res <- case expr of
             EOrd _ ix -> mkOrd <$> goIxN ix
@@ -1073,17 +1119,18 @@ normalizeCustomADNodeWith isAtomic normFn rootNode =
             EScalarPrim _ spec args -> mkScalarPrim spec <$> goHExprs args
             EAnnotate _ attrs x -> mkAnnotateExpr attrs <$> goE x
             EReadMTab _ tid s ix -> mkReadMTab tid s <$> goIxN ix
-            ERunSTScalar _ (STProgram stms r) -> mkRunSTScalar <$> (STProgram <$> mapM goSTN stms <*> goE r)
+            ERunSTScalar _ (STProgram stms (RawExprS r)) ->
+              mkRunSTScalar <$> (STProgram <$> mapM goSTN stms <*> (RawExprS <$> goE r))
             EGuardedAffine _ aff ix dv body -> (\ix' b' -> mkGuardedAffine aff ix' dv b') <$> goIxN ix <*> goE body
             other -> pure other
           modify' (\st -> st {nasExprs = Map.insert dig (NormExprBox res) (nasExprs st)})
           pure res
 
-    goHExprs :: HExprArgs ts -> State NormADState (HExprArgs ts)
+    goHExprs :: HExprArgs m ts -> State NormADState (HExprArgs m ts)
     goHExprs HANil = pure HANil
     goHExprs (HACons e rest) = HACons <$> goE e <*> goHExprs rest
 
-    goIxN :: IxExpr k -> State NormADState (IxExpr k)
+    goIxN :: RawIx m k -> State NormADState (RawIx m k)
     goIxN = \case
       RIxPair x y -> RIxPair <$> goIxN x <*> goIxN y
       RIxFst p -> RIxFst <$> goIxN p
@@ -1097,13 +1144,13 @@ normalizeCustomADNodeWith isAtomic normFn rootNode =
       RIxFromOrd s e -> RIxFromOrd s <$> goE e
       other -> pure other
 
-    goAccN :: AccumStmt k b -> State NormADState (AccumStmt k b)
+    goAccN :: AccumStmt m k b -> State NormADState (AccumStmt m k b)
     goAccN = \case
       AccumWrite ix e -> AccumWrite <$> goIxN ix <*> goE e
       AccumParFor s v body -> AccumParFor s v <$> mapM goAccN body
       AccumWhen c body -> AccumWhen <$> goE c <*> mapM goAccN body
 
-    goSliceN :: STMTabSlice b -> State NormADState (STMTabSlice b)
+    goSliceN :: STMTabSlice m b -> State NormADState (STMTabSlice m b)
     goSliceN s =
       STMTabSlice (smsTabId s)
         <$> goE (smsRowOff s)
@@ -1113,7 +1160,7 @@ normalizeCustomADNodeWith isAtomic normFn rootNode =
         <*> goE (smsRowStride s)
         <*> pure (smsOp s)
 
-    goSTN :: STStmt -> State NormADState STStmt
+    goSTN :: STStmt m -> State NormADState (STStmt m)
     goSTN = \case
       STNewRef r e -> STNewRef r <$> goE e
       STWriteRef r e -> STWriteRef r <$> goE e
@@ -1133,16 +1180,17 @@ normalizeCustomADNodeWith isAtomic normFn rootNode =
 --------------------------------------------------------------------------------
 
 data SomeRawNodeBox a where
-  SomeRawNodeBox :: !(RawNode i a) -> SomeRawNodeBox a
+  SomeRawNodeBox :: !(RawNode VoidS i a) -> SomeRawNodeBox a
 
--- | Heterogeneous existential 'RawNode' carrying both shape and 'TensorScalar'
--- witnesses (used by multi-output 'CustomKernelADRule' and mixed real/complex AD).
+-- | Heterogeneous existential closed 'RawNode' carrying both shape and
+-- 'TensorScalar' witnesses (used by multi-output 'CustomKernelADRule' and
+-- mixed real/complex AD).
 data SomeRawNodeAny where
-  SomeRawNodeAny :: (TensorScalar b) => !(SIx i) -> !(RawNode i b) -> SomeRawNodeAny
+  SomeRawNodeAny :: (TensorScalar b) => !(SIx i) -> !(RawNode VoidS i b) -> SomeRawNodeAny
 
--- | Existential tangent/cotangent tensor binding indexed by shape @i@.
+-- | Existential closed tangent/cotangent tensor binding indexed by shape @i@.
 data RawNodeDyn a where
-  RawNodeDyn :: !(SIx i) -> !(RawNode i a) -> RawNodeDyn a
+  RawNodeDyn :: !(SIx i) -> !(RawNode VoidS i a) -> RawNodeDyn a
 
 -- | Reify an 'IxSet' dictionary from any runtime 'SIx' singleton.
 withIxSet :: SIx i -> ((IxSet i) => r) -> r
@@ -1196,29 +1244,31 @@ withDiffScalar fallback k =
     (_, _, _, Just Refl) -> k
     _ -> fallback
 
--- | Complex conjugate of a 'RawExpr a' (identity for real scalars).
-conjRawExpr :: forall a. (TensorScalar a) => RawExpr a -> RawExpr a
+-- | Complex conjugate of a 'RawExpr n a' (identity for real scalars).
+conjRawExpr :: forall n a. (TensorScalar a) => RawExpr n a -> RawExpr n a
 conjRawExpr e =
   case (eqT @a @(Complex Double), eqT @a @(Complex Float)) of
     (Just Refl, _) -> mkUnOp UConj e
     (_, Just Refl) -> mkUnOp UConj e
     _ -> e
 
--- | Elementwise complex conjugate of a 'RawNode i a' (zero-cost identity for real scalars).
-conjRawNode :: forall i a. (TensorScalar a) => RawNode i a -> RawNode i a
+-- | Elementwise complex conjugate of a 'RawNode n i a' (zero-cost identity for real scalars).
+conjRawNode :: forall n i a. (TensorScalar a) => RawNode n i a -> RawNode n i a
 conjRawNode n =
   case (eqT @a @(Complex Double), eqT @a @(Complex Float)) of
     (Just Refl, _) ->
       let sh = rawNodeShape n
-          v = 1 + maxVarInNode n
-       in mkFor sh v (mkUnOp UConj (mkIndex n (RIxVar v sh)))
+          v = max 0 (1 + maxVarInNode n)
+       in unsafeBinderAtId v $ \b ->
+            mkFor sh b (mkUnOp UConj (mkIndex (sinkNode n) (RIxVar (nameOf b) sh)))
     (_, Just Refl) ->
       let sh = rawNodeShape n
-          v = 1 + maxVarInNode n
-       in mkFor sh v (mkUnOp UConj (mkIndex n (RIxVar v sh)))
+          v = max 0 (1 + maxVarInNode n)
+       in unsafeBinderAtId v $ \b ->
+            mkFor sh b (mkUnOp UConj (mkIndex (sinkNode n) (RIxVar (nameOf b) sh)))
     _ -> n
 
-zeroRawExpr :: forall a. (TensorScalar a) => RawExpr a
+zeroRawExpr :: forall n a. (TensorScalar a) => RawExpr n a
 zeroRawExpr =
   withDiffScalar @a
     ( case (eqT @a @Bool, eqT @a @Int64, eqT @a @Int32, eqT @a @Word32, eqT @a @Word64) of
@@ -1234,7 +1284,7 @@ zeroRawExpr =
     )
     (mkLit 0)
 
-oneRawExpr :: forall a. (TensorScalar a) => RawExpr a
+oneRawExpr :: forall n a. (TensorScalar a) => RawExpr n a
 oneRawExpr =
   withDiffScalar @a
     ( case (eqT @a @Bool, eqT @a @Int64, eqT @a @Int32, eqT @a @Word32, eqT @a @Word64) of
@@ -1250,7 +1300,7 @@ oneRawExpr =
     )
     (mkLit 1)
 
-isZeroRawExpr :: forall a. (TensorScalar a) => RawExpr a -> Bool
+isZeroRawExpr :: forall n a. (TensorScalar a) => RawExpr n a -> Bool
 isZeroRawExpr (ELit _ v) =
   withDiffScalar @a
     ( case (eqT @a @Int64, eqT @a @Int32, eqT @a @Word32, eqT @a @Word64) of
@@ -1264,27 +1314,27 @@ isZeroRawExpr (ELit _ v) =
 isZeroRawExpr (EScalarPrim _ sp HANil) = Text.isPrefixOf "scalar_zero:" (spName sp)
 isZeroRawExpr _ = False
 
-isOneRawExpr :: forall a. (TensorScalar a) => RawExpr a -> Bool
+isOneRawExpr :: forall n a. (TensorScalar a) => RawExpr n a -> Bool
 isOneRawExpr (ELit _ v) =
   withDiffScalar @a False (v == 1)
 isOneRawExpr _ = False
 
-isZeroRawNode :: forall i a. (TensorScalar a) => RawNode i a -> Bool
+isZeroRawNode :: forall n i a. (TensorScalar a) => RawNode n i a -> Bool
 isZeroRawNode (NFor _ _ _ body) = isZeroRawExpr body
 isZeroRawNode _ = False
 
-addRawExpr :: (TensorScalar a, Num a, Show a) => RawExpr a -> RawExpr a -> RawExpr a
+addRawExpr :: (TensorScalar a, Num a, Show a) => RawExpr n a -> RawExpr n a -> RawExpr n a
 addRawExpr a b
   | isZeroRawExpr a = b
   | isZeroRawExpr b = a
   | otherwise = mkBinOp BAdd a b
 
-subRawExpr :: (TensorScalar a, Num a, Show a) => RawExpr a -> RawExpr a -> RawExpr a
+subRawExpr :: (TensorScalar a, Num a, Show a) => RawExpr n a -> RawExpr n a -> RawExpr n a
 subRawExpr a b
   | isZeroRawExpr b = a
   | otherwise = mkBinOp BSub a b
 
-mulRawExpr :: (TensorScalar a, Num a, Show a) => RawExpr a -> RawExpr a -> RawExpr a
+mulRawExpr :: (TensorScalar a, Num a, Show a) => RawExpr n a -> RawExpr n a -> RawExpr n a
 mulRawExpr a b
   | isZeroRawExpr a = mkLit 0
   | isZeroRawExpr b = mkLit 0
@@ -1292,17 +1342,20 @@ mulRawExpr a b
   | isOneRawExpr b = a
   | otherwise = mkBinOp BMul a b
 
-zeroRawNode :: (TensorScalar a) => SIx i -> RawNode i a
-zeroRawNode sh = mkFor sh 0 zeroRawExpr
+zeroRawNode :: forall n i a. (TensorScalar a) => SIx i -> RawNode n i a
+zeroRawNode sh =
+  sinkClosedNode (withFresh emptyScope $ \b _ -> mkFor sh b zeroRawExpr)
 
-addRawNode :: (TensorScalar a, Num a, Show a) => RawNode i a -> RawNode i a -> RawNode i a
+addRawNode :: (TensorScalar a, Num a, Show a) => RawNode n i a -> RawNode n i a -> RawNode n i a
 addRawNode a b
   | isZeroRawNode a = b
   | isZeroRawNode b = a
   | otherwise =
       let sh = rawNodeShape a
-          v = 1 + max (maxVarInNode a) (maxVarInNode b)
-       in mkFor sh v (mkBinOp BAdd (mkIndex a (RIxVar v sh)) (mkIndex b (RIxVar v sh)))
+          v = max 0 (1 + max (maxVarInNode a) (maxVarInNode b))
+       in unsafeBinderAtId v $ \bv ->
+            let ix = RIxVar (nameOf bv) sh
+             in mkFor sh bv (mkBinOp BAdd (mkIndex (sinkNode a) ix) (mkIndex (sinkNode b) ix))
 
 -- | Whether reverse-mode AD can accumulate additive cotangents for @a@
 -- (floats, complex floats, 'SIMDPair's, and 'CStruct's with differentiable fields).
@@ -1311,7 +1364,7 @@ isCotAdditiveScalar = scalarIsDiff (Proxy @a)
 
 -- | Polymorphic cotangent addition working on both primitive diff scalars
 -- (via 'BAdd') and composite 'CStruct' / 'SIMDPair' values (via 'scalarCotAddE').
-addCotRawExpr :: forall a. (TensorScalar a) => RawExpr a -> RawExpr a -> RawExpr a
+addCotRawExpr :: forall n a. (TensorScalar a) => RawExpr n a -> RawExpr n a -> RawExpr n a
 addCotRawExpr a b
   | isZeroRawExpr a = b
   | isZeroRawExpr b = a
@@ -1327,37 +1380,39 @@ addCotRawExpr a b
         (mkBinOp BAdd a b)
 
 -- | Elementwise cotangent node addition for any cotangent-additive 'TensorScalar'.
-addCotRawNode :: forall i a. (TensorScalar a) => RawNode i a -> RawNode i a -> RawNode i a
+addCotRawNode :: forall n i a. (TensorScalar a) => RawNode n i a -> RawNode n i a -> RawNode n i a
 addCotRawNode a b
   | isZeroRawNode a = b
   | isZeroRawNode b = a
   | otherwise =
       let sh = rawNodeShape a
-          v = 1 + max (maxVarInNode a) (maxVarInNode b)
-          ix = RIxVar v sh
-       in mkFor sh v (addCotRawExpr (mkIndex a ix) (mkIndex b ix))
+          v = max 0 (1 + max (maxVarInNode a) (maxVarInNode b))
+       in unsafeBinderAtId v $ \bv ->
+            let ix = RIxVar (nameOf bv) sh
+             in mkFor sh bv (addCotRawExpr (mkIndex (sinkNode a) ix) (mkIndex (sinkNode b) ix))
 
-scaleRawNode :: (TensorScalar a, Num a, Show a) => RawExpr a -> RawNode i a -> RawNode i a
+scaleRawNode :: (TensorScalar a, Num a, Show a) => RawExpr n a -> RawNode n i a -> RawNode n i a
 scaleRawNode s a
   | isZeroRawExpr s || isZeroRawNode a = zeroRawNode (rawNodeShape a)
   | isOneRawExpr s = a
   | otherwise =
       let sh = rawNodeShape a
-          v = 1 + max (maxVarInExpr s) (maxVarInNode a)
-       in mkFor sh v (mkBinOp BMul s (mkIndex a (RIxVar v sh)))
+          v = max 0 (1 + max (maxVarInExpr s) (maxVarInNode a))
+       in unsafeBinderAtId v $ \bv ->
+            mkFor sh bv (mkBinOp BMul (sinkExpr s) (mkIndex (sinkNode a) (RIxVar (nameOf bv) sh)))
 
-maxVarInIx :: IxExpr i -> Int
+maxVarInIx :: RawIx n i -> Int
 maxVarInIx ix = snd (execState (goIx ix) (Set.empty, -1))
 
-maxVarInExpr :: RawExpr a -> Int
+maxVarInExpr :: RawExpr n a -> Int
 maxVarInExpr expr = snd (execState (goExpr expr) (Set.empty, -1))
 
 bumpMV :: Int -> State (Set.Set Digest, Int) ()
 bumpMV v = modify' (\(s, m) -> if v > m then (s, v) else (s, m))
 
-goIx :: IxExpr i -> State (Set.Set Digest, Int) ()
+goIx :: RawIx n i -> State (Set.Set Digest, Int) ()
 goIx = \case
-  RIxVar v _ -> bumpMV v
+  RIxVar v _ -> bumpMV (nameId v)
   RIxConst {} -> pure ()
   RIxPair a b -> goIx a >> goIx b
   RIxFst a -> goIx a
@@ -1370,7 +1425,7 @@ goIx = \case
   RIxApplyPrism _ a -> goIx a
   RIxFromOrd _ e -> goExpr e
 
-goExpr :: RawExpr a -> State (Set.Set Digest, Int) ()
+goExpr :: RawExpr n a -> State (Set.Set Digest, Int) ()
 goExpr expr = do
   let d = rawExprDigest expr
   seen <- gets (Set.member d . fst)
@@ -1380,7 +1435,7 @@ goExpr expr = do
       modify' (\(s, m) -> (Set.insert d s, m))
       case expr of
         ELit {} -> pure ()
-        EScalarVar _ v _ -> bumpMV v
+        EScalarVar _ v _ -> bumpMV (nameId v)
         EOrd _ ix -> goIx ix
         EShapeSize {} -> pure ()
         EUnOp _ _ x -> goExpr x
@@ -1391,62 +1446,63 @@ goExpr expr = do
         ECmp _ _ x y -> goExpr x >> goExpr y
         ESelect _ c t f -> goExpr c >> goExpr t >> goExpr f
         EIf _ c t f -> goExpr c >> goExpr t >> goExpr f
-        ELet _ v rhs body -> bumpMV v >> goExpr rhs >> goExpr body
+        ELet _ b rhs body -> bumpMV (binderId b) >> goExpr rhs >> goExpr body
         ECast _ x -> goExpr x
         EIndex _ _ ix -> goIx ix
-        EReduce _ _ _ v body -> bumpMV v >> goExpr body
+        EReduce _ _ _ b body -> bumpMV (binderId b) >> goExpr body
         EScalarPrim _ _ args -> goHExpr args
         EAnnotate _ _ x -> goExpr x
-        EReadSTRef {} -> pure ()
-        EReadMTab _ _ _ ix -> goIx ix
-        ERunSTScalar _ (STProgram stms r) -> mapM_ goST stms >> goExpr r
-        EGuardedAffine _ _ ix dv body -> bumpMV dv >> goIx ix >> goExpr body
+        EReadSTRef _ rid -> bumpMV (nameId rid)
+        EReadMTab _ tid _ ix -> bumpMV (nameId tid) >> goIx ix
+        ERunSTScalar _ (STProgram stms (RawExprS r)) -> mapM_ goST stms >> goExpr r
+        EGuardedAffine _ _ ix dv body -> bumpMV (binderId dv) >> goIx ix >> goExpr body
   where
-    goHExpr :: HExprArgs ts -> State (Set.Set Digest, Int) ()
+    goHExpr :: HExprArgs m ts -> State (Set.Set Digest, Int) ()
     goHExpr HANil = pure ()
     goHExpr (HACons e rest) = goExpr e >> goHExpr rest
 
-goSliceMV :: STMTabSlice b -> State (Set.Set Digest, Int) ()
+goSliceMV :: STMTabSlice m b -> State (Set.Set Digest, Int) ()
 goSliceMV s =
-  goExpr (smsRowOff s)
+  bumpMV (nameId (smsTabId s))
+    >> goExpr (smsRowOff s)
     >> goExpr (smsColOff s)
     >> goExpr (smsRows s)
     >> goExpr (smsCols s)
     >> goExpr (smsRowStride s)
 
-goST :: STStmt -> State (Set.Set Digest, Int) ()
+goST :: STStmt m -> State (Set.Set Digest, Int) ()
 goST = \case
-  STNewRef _ e -> goExpr e
-  STWriteRef _ e -> goExpr e
-  STNewMTab {} -> pure ()
-  STWriteMTab _ _ ix e -> goIx ix >> goExpr e
-  STAtomicAddMTab _ _ ix e -> goIx ix >> goExpr e
-  STFor _ v body -> bumpMV v >> mapM_ goST body
+  STNewRef r e -> bumpMV (nameId r) >> goExpr e
+  STWriteRef r e -> bumpMV (nameId r) >> goExpr e
+  STNewMTab t _ _ -> bumpMV (nameId t)
+  STWriteMTab t _ ix e -> bumpMV (nameId t) >> goIx ix >> goExpr e
+  STAtomicAddMTab t _ ix e -> bumpMV (nameId t) >> goIx ix >> goExpr e
+  STFor _ b body -> bumpMV (binderId b) >> mapM_ goST body
   STWhile c body -> goExpr c >> mapM_ goST body
   STWhen c body -> goExpr c >> mapM_ goST body
-  STParFor _ v body -> bumpMV v >> mapM_ goST body
-  STReduce _ _ v body _ -> bumpMV v >> goExpr body
+  STParFor _ b body -> bumpMV (binderId b) >> mapM_ goST body
+  STReduce _ _ b body rid -> bumpMV (binderId b) >> bumpMV (nameId rid) >> goExpr body
   STContractUpdate _ _ sA sB sC _ -> goSliceMV sA >> goSliceMV sB >> goSliceMV sC
 
-goAcc :: AccumStmt i a -> State (Set.Set Digest, Int) ()
+goAcc :: AccumStmt m i a -> State (Set.Set Digest, Int) ()
 goAcc = \case
   AccumWrite ix e -> goIx ix >> goExpr e
-  AccumParFor _ v body -> bumpMV v >> mapM_ goAcc body
+  AccumParFor _ b body -> bumpMV (binderId b) >> mapM_ goAcc body
   AccumWhen c body -> goExpr c >> mapM_ goAcc body
 
-maxVarInNode :: RawNode i a -> Int
+maxVarInNode :: RawNode n i a -> Int
 maxVarInNode node = snd (execState (goN node) (Set.empty, -1))
   where
-    goN :: forall k b. RawNode k b -> State (Set.Set Digest, Int) ()
+    goN :: forall m k b. RawNode m k b -> State (Set.Set Digest, Int) ()
     goN = \case
       NInput {} -> pure ()
-      NFor _ _ v body -> bumpMV v >> goExpr body
+      NFor _ _ b body -> bumpMV (binderId b) >> goExpr body
       NReindex {} -> pure ()
-      NScatter _ _ _ _ v ix e -> bumpMV v >> goIx ix >> goExpr e
+      NScatter _ _ _ _ b ix e -> bumpMV (binderId b) >> goIx ix >> goExpr e
       NRunAccum _ _ _ (AccumProgram stms) -> mapM_ goAcc stms
       NRunST _ _ (STProgram stms _) -> mapM_ goST stms
-      NRunSTOut _ call _ -> mapM_ goST (smcStmts call)
-      NScan _ _ initE _ cv xv stepE -> bumpMV cv >> bumpMV xv >> goExpr initE >> goExpr stepE
+      NRunSTOut _ (STMultiCall _ stms _) _ -> mapM_ goST stms
+      NScan _ _ initE _ bC bX stepE -> bumpMV (binderId bC) >> bumpMV (binderId bX) >> goExpr initE >> goExpr stepE
       NAssocScan {} -> pure ()
       NContract {} -> pure ()
       NKernelPrim {} -> pure ()
@@ -1461,11 +1517,184 @@ maxVarInNode node = snd (execState (goN node) (Set.empty, -1))
             mapM_ (\(SomeRawNodeAny _ n) -> goN n) (cnacInputs call)
           Nothing -> pure ()
 
-rawExprToExpr :: RawExpr a -> Expr a
+rawExprToExpr :: RawExpr VoidS a -> Expr a
 rawExprToExpr = liftRawExpr
 
-rawNodeToTab :: (TensorScalar a) => RawNode i a -> Tab i (Expr a)
+rawNodeToTab :: (TensorScalar a) => RawNode VoidS i a -> Tab i (Expr a)
 rawNodeToTab = fromNode . liftRawNode
 
-tabToRawNode :: (TensorScalar a) => Int -> Tab i (Expr a) -> RawNode i a
-tabToRawNode lvl tab = unTNode (materialize tab) lvl
+tabToRawNode :: (TensorScalar a, Distinct n) => Scope n -> Tab i (Expr a) -> RawNode n i a
+tabToRawNode sc tab = unTNode (materialize tab) sc
+
+summaryFreeVarsBelow :: Int -> ExprSummary -> Bool
+summaryFreeVarsBelow hi summ =
+  let okSet s = IS.null s || IS.findMax s < hi
+   in okSet (esFreeIx summ)
+        && okSet (esFreeSc summ)
+        && okSet (esReadRefs summ)
+        && okSet (esReadMTabs summ)
+
+allFreeVarsBelow :: Int -> RawExpr m a -> Bool
+allFreeVarsBelow hi = summaryFreeVarsBelow hi . analyzeExprSummary emptyDimEnv
+
+-- | Lift a scoped 'RawExpr n a' valid in @sc0 :: Scope n@ into a surface HOAS
+-- 'Expr a' for evaluation in any extending scope (trapping immediately if an
+-- open expression ever escapes its enclosing scope).
+rawExprInScope :: Scope n -> RawExpr n a -> Expr a
+rawExprInScope sc0 e =
+  mkExprOpen $ \sc ->
+    if scopeNext sc >= scopeNext sc0 || allFreeVarsBelow (scopeNext sc) e
+      then unsafeCoerce e
+      else
+        error $
+          "Janus.Tensor.AD.Types.rawExprInScope: open RawExpr (scopeNext="
+            <> show (scopeNext sc0)
+            <> ") escaped its enclosing scope (current scopeNext="
+            <> show (scopeNext sc)
+            <> ")"
+
+-- | Lift a scoped 'RawIx n i' valid in @sc0 :: Scope n@ into a surface HOAS
+-- 'IxExpr i'.
+rawIxInScope :: Scope n -> RawIx n i -> IxExpr i
+rawIxInScope sc0 ix =
+  IxExprOpen (rawIxShape ix) $ \sc ->
+    if scopeNext sc >= scopeNext sc0 || summaryFreeVarsBelow (scopeNext sc) (analyzeIxSummary emptyDimEnv ix)
+      then unsafeCoerce ix
+      else
+        error $
+          "Janus.Tensor.AD.Types.rawIxInScope: open RawIx (scopeNext="
+            <> show (scopeNext sc0)
+            <> ") escaped its enclosing scope (current scopeNext="
+            <> show (scopeNext sc)
+            <> ")"
+
+-- | Lift a scoped 'RawNode n i a' valid in @sc0 :: Scope n@ into a surface
+-- 'Tab i (Expr a)'.
+rawNodeInScope :: (TensorScalar a) => Scope n -> RawNode n i a -> Tab i (Expr a)
+rawNodeInScope sc0 n =
+  fromNode $ TNode $ \sc ->
+    if scopeNext sc >= scopeNext sc0 || summaryFreeVarsBelow (scopeNext sc) (analyzeNodeSummary emptyDimEnv n)
+      then unsafeCoerce n
+      else
+        error $
+          "Janus.Tensor.AD.Types.rawNodeInScope: open RawNode (scopeNext="
+            <> show (scopeNext sc0)
+            <> ") escaped its enclosing scope (current scopeNext="
+            <> show (scopeNext sc)
+            <> ")"
+
+-- | Build a capture-avoiding HOAS function @IxExpr i -> Expr a@ from a scoped
+-- index binder @b :: NameBinder IxR n l@ and body @RawExpr l a@.
+bindIxExprInScope ::
+  forall n l i a.
+  (TensorScalar a) =>
+  Scope n ->
+  NameBinder IxR n l ->
+  RawExpr l a ->
+  IxExpr i ->
+  Expr a
+bindIxExprInScope sc0 b@(Binder _) body ix =
+  mkExprOpen $ \scUse ->
+    let rawIx = evalIxExpr scUse ix
+     in if scopeNext scUse >= scopeNext sc0
+          then case unsafeCoerceBinderScope b of
+            b'@(Binder _) -> substSingleIx scUse b' rawIx body
+          else
+            extendScopeTo sc0 (scopeNext scUse) $ \scBig ->
+              let resBig = case unsafeCoerceBinderScope b of
+                    b'@(Binder _) -> substSingleIx scBig b' (unsafeCoerce rawIx) body
+               in if allFreeVarsBelow (scopeNext scUse) resBig
+                    then unsafeCoerce resBig
+                    else
+                      error $
+                        "Janus.Tensor.AD.Types.bindIxExprInScope: open body (scopeNext="
+                          <> show (scopeNext sc0)
+                          <> ") escaped its enclosing scope (current scopeNext="
+                          <> show (scopeNext scUse)
+                          <> ")"
+
+-- | Build a capture-avoiding HOAS function @IxExpr i -> IxExpr j -> Expr a@
+-- from two nested scoped index binders.
+bindIx2ExprInScope ::
+  forall n l1 l2 i j a.
+  (TensorScalar a) =>
+  Scope n ->
+  NameBinder IxR n l1 ->
+  NameBinder IxR l1 l2 ->
+  RawExpr l2 a ->
+  IxExpr i ->
+  IxExpr j ->
+  Expr a
+bindIx2ExprInScope sc0 b1@(Binder _) b2@(Binder _) body ix1 ix2 =
+  mkExprOpen $ \scUse ->
+    let r1 = evalIxExpr scUse ix1
+        r2 = evalIxExpr scUse ix2
+     in if scopeNext scUse >= scopeNext sc0
+          then case unsafeCoerceBinderScope b1 of
+            b1'@(Binder _) ->
+              let s1 = extendSubSubstIx b1' r1 idSub
+                  s2 = extendSubSubstIx b2 r2 s1
+               in substExpr scUse s2 body
+          else
+            extendScopeTo sc0 (scopeNext scUse) $ \scBig ->
+              let resBig = case unsafeCoerceBinderScope b1 of
+                    b1'@(Binder _) ->
+                      let s1 = extendSubSubstIx b1' (unsafeCoerce r1) idSub
+                          s2 = extendSubSubstIx b2 (unsafeCoerce r2) s1
+                       in substExpr scBig s2 body
+               in if allFreeVarsBelow (scopeNext scUse) resBig
+                    then unsafeCoerce resBig
+                    else
+                      error $
+                        "Janus.Tensor.AD.Types.bindIx2ExprInScope: open body (scopeNext="
+                          <> show (scopeNext sc0)
+                          <> ") escaped its enclosing scope (current scopeNext="
+                          <> show (scopeNext scUse)
+                          <> ")"
+
+-- | Enter an already-opened 'STProgram' \/ 'STMultiCall' scope @l@ extending @n@,
+-- advancing the monotonic counter past @hi@ so subsequent 'withRefreshedList' \/
+-- 'withFresh' allocations never collide with existing local 'RefR'\/'MTabR' IDs.
+enterSTScope ::
+  forall n l r.
+  (Distinct n, DExt n l) =>
+  Scope n ->
+  Int ->
+  ((Distinct l) => Scope l -> r) ->
+  r
+enterSTScope sc hi k =
+  withDistinctExt (Ext :: ExtEvidence n l) $
+    k (unsafeAdvanceScope (unsafeCoerce sc) hi)
+
+-- | Collect all deduplicated local 'RefR' and 'MTabR' declarations inside a
+-- 'TensorST' statement block in declaration order.
+collectLocalSTNames :: [STStmt l] -> ([Name RefR l], [Name MTabR l])
+collectLocalSTNames stms0 =
+  let (rs, ms) = go ([], []) stms0
+   in (dedup (reverse rs), dedup (reverse ms))
+  where
+    go :: ([Name RefR m], [Name MTabR m]) -> [STStmt m] -> ([Name RefR m], [Name MTabR m])
+    go acc [] = acc
+    go (rs, ms) (st : rest) =
+      let acc' = case st of
+            STNewRef r _ -> (r : rs, ms)
+            STNewMTab t _ _ -> (rs, t : ms)
+            STFor _ _ b ->
+              let (rs', ms') = go ([], []) b
+               in (map unsafeCoerce rs' <> rs, map unsafeCoerce ms' <> ms)
+            STParFor _ _ b ->
+              let (rs', ms') = go ([], []) b
+               in (map unsafeCoerce rs' <> rs, map unsafeCoerce ms' <> ms)
+            STWhile _ b ->
+              let (rs', ms') = go ([], []) b
+               in (rs' <> rs, ms' <> ms)
+            STWhen _ b ->
+              let (rs', ms') = go ([], []) b
+               in (rs' <> rs, ms' <> ms)
+            _ -> (rs, ms)
+       in go acc' rest
+    dedup :: [Name r m] -> [Name r m]
+    dedup = reverse . snd . foldl' step (Set.empty, [])
+    step (seen, acc) v
+      | Set.member (nameId v) seen = (seen, acc)
+      | otherwise = (Set.insert (nameId v) seen, v : acc)

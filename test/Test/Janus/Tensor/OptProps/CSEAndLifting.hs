@@ -69,7 +69,7 @@ import Janus.Tensor.Compile.CSE
   ( CSEAnyNode (..),
     cseMultiRawNodes,
     cseRawExpr,
-    cseRawExprShallowAbove,
+    cseRawExprShallow,
     cseRawNode,
     cseRawNodeStopAt,
   )
@@ -85,9 +85,20 @@ import Janus.Tensor.Compile.ILP
   )
 import Janus.Tensor.Contract.Plan (defaultPlanConfig)
 import Janus.Tensor.Contract.Recognize (lowerUnaryContracts, recognizeContractions)
+import Janus.Tensor.Foil
+  ( ExtEvidence (..),
+    Scope,
+    binderExt,
+    dExtTrans,
+    emptyScope,
+    nameId,
+    nameOf,
+    sinkName,
+    withFresh,
+  )
 import Janus.Tensor.IR
-  ( IxExpr (..),
-    RawExpr,
+  ( RawExpr,
+    RawIx (..),
     RawNode (NIterate),
     ScalarBinOp (..),
     ScalarCmpOp (..),
@@ -147,26 +158,29 @@ hprop_cse_raw_expr_sound = withTests 120 . property $ do
   let sh8 = six @(IxFin 8)
       in0 = mkInput "x0" sh8
       in1 = mkInput "x1" sh8
-      expr0 = compileExprSpec sh8 0 in0 in1 eSpec
-      exprCse = cseRawExpr expr0
-      exprShallow = cseRawExprShallowAbove 100 expr0
-  either (\e -> annotate e >> failure) pure (verifyRawExpr (IS.singleton 0) IS.empty exprCse)
-  either (\e -> annotate e >> failure) pure (verifyRawExpr (IS.singleton 0) IS.empty exprShallow)
-  forM_ [0 .. 7] $ \i -> do
-    let ixEnv = IM.singleton 0 i
-        r0 = evalRefExpr emptyDimEnv hIn ixEnv IM.empty expr0
-        r1 = evalRefExpr emptyDimEnv hIn ixEnv IM.empty exprCse
-        r2 = evalRefExpr emptyDimEnv hIn ixEnv IM.empty exprShallow
-    case (r0, r1, r2) of
-      (Right v0, Right v1, Right v2) -> do
-        annotateShow (i, v0, v1, v2)
-        assert (approxDouble 1e-10 v0 v1)
-        assert (approxDouble 1e-10 v0 v2)
-      (Left t0, Left _, Left _) ->
-        annotate ("all trapped as expected: " <> show t0)
-      other -> do
-        annotate ("trap mismatch at i=" <> show i <> ": " <> show other)
-        failure
+  withFresh emptyScope $ \bIx sc1 -> do
+    let ixNm = nameOf bIx
+        ixId = nameId ixNm
+        expr0 = compileExprSpec sc1 sh8 ixNm in0 in1 eSpec
+        exprCse = cseRawExpr sc1 expr0
+        exprShallow = cseRawExprShallow sc1 expr0
+    either (\e -> annotate e >> failure) pure (verifyRawExpr (IS.singleton ixId) IS.empty exprCse)
+    either (\e -> annotate e >> failure) pure (verifyRawExpr (IS.singleton ixId) IS.empty exprShallow)
+    forM_ [0 .. 7] $ \i -> do
+      let ixEnv = IM.singleton ixId i
+          r0 = evalRefExpr emptyDimEnv hIn ixEnv IM.empty expr0
+          r1 = evalRefExpr emptyDimEnv hIn ixEnv IM.empty exprCse
+          r2 = evalRefExpr emptyDimEnv hIn ixEnv IM.empty exprShallow
+      case (r0, r1, r2) of
+        (Right v0, Right v1, Right v2) -> do
+          annotateShow (i, v0, v1, v2)
+          assert (approxDouble 1e-10 v0 v1)
+          assert (approxDouble 1e-10 v0 v2)
+        (Left t0, Left _, Left _) ->
+          annotate ("all trapped as expected: " <> show t0)
+        other -> do
+          annotate ("trap mismatch at i=" <> show i <> ": " <> show other)
+          failure
 
 --------------------------------------------------------------------------------
 -- 2. RawNode CSE: Soundness, Idempotence, Stop Boundary, and Multi-Output
@@ -225,19 +239,22 @@ hprop_licm_zero_trip_and_guarded_reduce = withTests 100 . property $ do
       -- A closed reduction that divides by `divVal` (traps if divVal == 0!).
       -- When nDyn == 0 OR when guarded by `if abs(divVal) > 0.1`, LICM MUST NOT
       -- speculate this reduction unconditionally!
-      unsafeRed =
-        mkReduce
-          (reifyMonoidChoice MonSum)
-          sh4
-          1
-          (mkBinOp BDiv (mkBinOp BAdd (mkCast (mkOrd (RIxVar 1 sh4))) (mkLit (1.0 :: Double))) (mkLit divVal))
-      body =
-        if useGuard
-          then mkIf (mkCmp CGt (mkUnOp UAbs (mkLit divVal)) (mkLit (0.1 :: Double))) unsafeRed (mkLit (0.0 :: Double))
-          else
-            -- When divVal == 0 and nDyn == 0, the NFor loop has 0 trips so it must NOT trap!
-            mkBinOp BAdd (mkCast (mkOrd (RIxVar 0 shDyn))) unsafeRed
-      raw0 = mkFor shDyn 0 body
+      raw0 =
+        withFresh emptyScope $ \b0 sc1 ->
+          let unsafeRed =
+                withFresh sc1 $ \b1 _ ->
+                  mkReduce
+                    (reifyMonoidChoice MonSum)
+                    sh4
+                    b1
+                    (mkBinOp BDiv (mkBinOp BAdd (mkCast (mkOrd (RIxVar (nameOf b1) sh4))) (mkLit (1.0 :: Double))) (mkLit divVal))
+              body =
+                if useGuard
+                  then mkIf (mkCmp CGt (mkUnOp UAbs (mkLit divVal)) (mkLit (0.1 :: Double))) unsafeRed (mkLit (0.0 :: Double))
+                  else
+                    -- When divVal == 0 and nDyn == 0, the NFor loop has 0 trips so it must NOT trap!
+                    mkBinOp BAdd (mkCast (mkOrd (RIxVar (nameOf b0) shDyn))) unsafeRed
+           in mkFor shDyn b0 body
       rawCse = cseRawNode raw0
   either (\e -> annotate e >> failure) pure (verifyRawNode rawCse)
   let r0 = evalRefNode dEnv emptyHostInputs raw0
@@ -299,45 +316,54 @@ hprop_lower_hoist_reduces_sound = withTests 120 . property $ do
   let sh8 = six @(IxFin 8)
       in0 = mkInput "x0" sh8
       in1 = mkInput "x1" sh8
-      e1 = compileExprSpec sh8 0 in0 in1 eSpec1
-      e2 = compileExprSpec sh8 0 in0 in1 eSpec2
-      -- Single expression hoisting
-      (hReds1, e1') = hoistExprInvariantReduces emptyDimEnv 0 8 e1
-      b1 = SomeClusterBinding (rawNodeDigest in0) 10 True 8 8 e1'
-      -- Multi-binding hoisting
-      bs0 =
-        [ SomeClusterBinding (rawNodeDigest in0) 10 True 8 8 e1,
-          SomeClusterBinding (rawNodeDigest in1) 11 True 8 8 e2
-        ]
-      (hRedsB, bs') = hoistBindingsInvariantReduces emptyDimEnv 0 8 bs0
-  either (\e -> annotate e >> failure) pure (verifyHoistedReduces 0 hReds1 [b1])
-  either (\e -> annotate e >> failure) pure (verifyHoistedReduces 0 hRedsB bs')
-  forM_ [0 .. 7] $ \i -> do
-    let ixEnv = IM.singleton 0 i
-        ref1 = evalRefExpr emptyDimEnv hIn ixEnv IM.empty e1
-        got1 = evalRefExprWithHoisted emptyDimEnv hIn ixEnv IM.empty hReds1 [] e1'
-    case (ref1, got1) of
-      (Right a, Right b) -> assert (approxDouble 1e-10 a b)
-      (Left _, Left _) -> pure ()
-      other -> annotate (show other) >> failure
-    case bs' of
-      [SomeClusterBinding _ _ _ _ _ (be1 :: RawExpr a1), SomeClusterBinding _ _ _ _ _ (be2 :: RawExpr a2)] ->
-        ( case (eqT @a1 @Double, eqT @a2 @Double) of
-            (Just Refl, Just Refl) -> do
-              let ref2 = evalRefExpr emptyDimEnv hIn ixEnv IM.empty e2
-                  gotB1 = evalRefExprWithHoisted emptyDimEnv hIn ixEnv IM.empty hRedsB [] be1
-                  gotB2 = evalRefExprWithHoisted emptyDimEnv hIn ixEnv IM.empty hRedsB [] be2
-              case (ref1, gotB1) of
+  withFresh emptyScope $ \bIx sc1 ->
+    withFresh sc1 $ \bS0 sc2 ->
+      withFresh sc2 $ \bS1 (sc3 :: Scope l3) ->
+        case dExtTrans (binderExt bS0) (binderExt bS1) of
+          Ext -> do
+            let ixNm = sinkName (nameOf bIx)
+                ixId = nameId ixNm
+                sv0 = sinkName (nameOf bS0)
+                sv1 = nameOf bS1
+                e1 = compileExprSpec sc3 sh8 ixNm in0 in1 eSpec1
+                e2 = compileExprSpec sc3 sh8 ixNm in0 in1 eSpec2
+                -- Single expression hoisting
+                (hReds1, e1') = hoistExprInvariantReduces emptyDimEnv ixId 8 e1
+                b1 = SomeClusterBinding (rawNodeDigest in0) sv0 True 8 8 e1'
+                -- Multi-binding hoisting
+                bs0 =
+                  [ SomeClusterBinding (rawNodeDigest in0) sv0 True 8 8 e1,
+                    SomeClusterBinding (rawNodeDigest in1) sv1 True 8 8 e2
+                  ]
+                (hRedsB, bs') = hoistBindingsInvariantReduces emptyDimEnv ixId 8 bs0
+            either (\e -> annotate e >> failure) pure (verifyHoistedReduces ixId hReds1 [b1])
+            either (\e -> annotate e >> failure) pure (verifyHoistedReduces ixId hRedsB bs')
+            forM_ [0 .. 7] $ \i -> do
+              let ixEnv = IM.singleton ixId i
+                  ref1 = evalRefExpr emptyDimEnv hIn ixEnv IM.empty e1
+                  got1 = evalRefExprWithHoisted emptyDimEnv hIn ixEnv IM.empty hReds1 [] e1'
+              case (ref1, got1) of
                 (Right a, Right b) -> assert (approxDouble 1e-10 a b)
                 (Left _, Left _) -> pure ()
                 other -> annotate (show other) >> failure
-              case (ref2, gotB2) of
-                (Right a, Right b) -> assert (approxDouble 1e-10 a b)
-                (Left _, Left _) -> pure ()
-                other -> annotate (show other) >> failure
-            _ -> failure
-        ) :: PropertyT IO ()
-      _ -> failure
+              case bs' of
+                [SomeClusterBinding _ _ _ _ _ (be1 :: RawExpr l3 a1), SomeClusterBinding _ _ _ _ _ (be2 :: RawExpr l3 a2)] ->
+                  ( case (eqT @a1 @Double, eqT @a2 @Double) of
+                      (Just Refl, Just Refl) -> do
+                        let ref2 = evalRefExpr emptyDimEnv hIn ixEnv IM.empty e2
+                            gotB1 = evalRefExprWithHoisted emptyDimEnv hIn ixEnv IM.empty hRedsB [] be1
+                            gotB2 = evalRefExprWithHoisted emptyDimEnv hIn ixEnv IM.empty hRedsB [] be2
+                        case (ref1, gotB1) of
+                          (Right a, Right b) -> assert (approxDouble 1e-10 a b)
+                          (Left _, Left _) -> pure ()
+                          other -> annotate (show other) >> failure
+                        case (ref2, gotB2) of
+                          (Right a, Right b) -> assert (approxDouble 1e-10 a b)
+                          (Left _, Left _) -> pure ()
+                          other -> annotate (show other) >> failure
+                      _ -> failure
+                  ) :: PropertyT IO ()
+                _ -> failure
 
 hprop_lower_hoist_scalars_sound :: Property
 hprop_lower_hoist_scalars_sound = withTests 120 . property $ do
@@ -353,43 +379,52 @@ hprop_lower_hoist_scalars_sound = withTests 120 . property $ do
         Set.fromList $
           [rawNodeDigest in0 | markIn0Written]
             <> [rawNodeDigest in1 | markIn1Written]
-      e1 = compileExprSpec sh8 0 in0 in1 eSpec1
-      e2 = compileExprSpec sh8 0 in0 in1 eSpec2
-      (hLets1, e1') = hoistExprInvariantScalars written 0 8 e1
-      b1 = SomeClusterBinding (rawNodeDigest in0) 10 True 8 8 e1'
-      bs0 =
-        [ SomeClusterBinding (rawNodeDigest in0) 10 True 8 8 e1,
-          SomeClusterBinding (rawNodeDigest in1) 11 True 8 8 e2
-        ]
-      (hLetsB, bs') = hoistBindingsInvariantScalars written 0 8 bs0
-  either (\e -> annotate e >> failure) pure (verifyHoistedScalars written 0 hLets1 [b1])
-  either (\e -> annotate e >> failure) pure (verifyHoistedScalars written 0 hLetsB bs')
-  forM_ [0 .. 7] $ \i -> do
-    let ixEnv = IM.singleton 0 i
-        ref1 = evalRefExpr emptyDimEnv hIn ixEnv IM.empty e1
-        got1 = evalRefExprWithHoisted emptyDimEnv hIn ixEnv IM.empty [] hLets1 e1'
-    case (ref1, got1) of
-      (Right a, Right b) -> assert (approxDouble 1e-10 a b)
-      (Left _, Left _) -> pure ()
-      other -> annotate (show other) >> failure
-    case bs' of
-      [SomeClusterBinding _ _ _ _ _ (be1 :: RawExpr a1), SomeClusterBinding _ _ _ _ _ (be2 :: RawExpr a2)] ->
-        ( case (eqT @a1 @Double, eqT @a2 @Double) of
-            (Just Refl, Just Refl) -> do
-              let ref2 = evalRefExpr emptyDimEnv hIn ixEnv IM.empty e2
-                  gotB1 = evalRefExprWithHoisted emptyDimEnv hIn ixEnv IM.empty [] hLetsB be1
-                  gotB2 = evalRefExprWithHoisted emptyDimEnv hIn ixEnv IM.empty [] hLetsB be2
-              case (ref1, gotB1) of
+  withFresh emptyScope $ \bIx sc1 ->
+    withFresh sc1 $ \bS0 sc2 ->
+      withFresh sc2 $ \bS1 (sc3 :: Scope l3) ->
+        case dExtTrans (binderExt bS0) (binderExt bS1) of
+          Ext -> do
+            let ixNm = sinkName (nameOf bIx)
+                ixId = nameId ixNm
+                sv0 = sinkName (nameOf bS0)
+                sv1 = nameOf bS1
+                e1 = compileExprSpec sc3 sh8 ixNm in0 in1 eSpec1
+                e2 = compileExprSpec sc3 sh8 ixNm in0 in1 eSpec2
+                (hLets1, e1') = hoistExprInvariantScalars written ixId 8 e1
+                b1 = SomeClusterBinding (rawNodeDigest in0) sv0 True 8 8 e1'
+                bs0 =
+                  [ SomeClusterBinding (rawNodeDigest in0) sv0 True 8 8 e1,
+                    SomeClusterBinding (rawNodeDigest in1) sv1 True 8 8 e2
+                  ]
+                (hLetsB, bs') = hoistBindingsInvariantScalars written ixId 8 bs0
+            either (\e -> annotate e >> failure) pure (verifyHoistedScalars written ixId hLets1 [b1])
+            either (\e -> annotate e >> failure) pure (verifyHoistedScalars written ixId hLetsB bs')
+            forM_ [0 .. 7] $ \i -> do
+              let ixEnv = IM.singleton ixId i
+                  ref1 = evalRefExpr emptyDimEnv hIn ixEnv IM.empty e1
+                  got1 = evalRefExprWithHoisted emptyDimEnv hIn ixEnv IM.empty [] hLets1 e1'
+              case (ref1, got1) of
                 (Right a, Right b) -> assert (approxDouble 1e-10 a b)
                 (Left _, Left _) -> pure ()
                 other -> annotate (show other) >> failure
-              case (ref2, gotB2) of
-                (Right a, Right b) -> assert (approxDouble 1e-10 a b)
-                (Left _, Left _) -> pure ()
-                other -> annotate (show other) >> failure
-            _ -> failure
-        ) :: PropertyT IO ()
-      _ -> failure
+              case bs' of
+                [SomeClusterBinding _ _ _ _ _ (be1 :: RawExpr l3 a1), SomeClusterBinding _ _ _ _ _ (be2 :: RawExpr l3 a2)] ->
+                  ( case (eqT @a1 @Double, eqT @a2 @Double) of
+                      (Just Refl, Just Refl) -> do
+                        let ref2 = evalRefExpr emptyDimEnv hIn ixEnv IM.empty e2
+                            gotB1 = evalRefExprWithHoisted emptyDimEnv hIn ixEnv IM.empty [] hLetsB be1
+                            gotB2 = evalRefExprWithHoisted emptyDimEnv hIn ixEnv IM.empty [] hLetsB be2
+                        case (ref1, gotB1) of
+                          (Right a, Right b) -> assert (approxDouble 1e-10 a b)
+                          (Left _, Left _) -> pure ()
+                          other -> annotate (show other) >> failure
+                        case (ref2, gotB2) of
+                          (Right a, Right b) -> assert (approxDouble 1e-10 a b)
+                          (Left _, Left _) -> pure ()
+                          other -> annotate (show other) >> failure
+                      _ -> failure
+                  ) :: PropertyT IO ()
+                _ -> failure
 
 hprop_peel_ix_zero_sound :: Property
 hprop_peel_ix_zero_sound = withTests 120 . property $ do
@@ -398,42 +433,47 @@ hprop_peel_ix_zero_sound = withTests 120 . property $ do
   let sh8 = six @(IxFin 8)
       in0 = mkInput "x0" sh8
       in1 = mkInput "x1" sh8
-      e0 = compileExprSpec sh8 0 in0 in1 eSpec
-      eZero = peelIxZeroExpr 0 True e0
-      ePos = peelIxZeroExpr 0 False e0
-  bZero <- case peelIxZeroBindings 0 True [SomeClusterBinding (rawNodeDigest in0) 10 True 8 8 e0] of
-    [SomeClusterBinding _ _ _ _ _ (be :: RawExpr a)] ->
-      case eqT @a @Double of
-        Just Refl -> pure be
-        Nothing -> failure
-    _ -> failure
-  bPos <- case peelIxZeroBindings 0 False [SomeClusterBinding (rawNodeDigest in0) 10 True 8 8 e0] of
-    [SomeClusterBinding _ _ _ _ _ (be :: RawExpr a)] ->
-      case eqT @a @Double of
-        Just Refl -> pure be
-        Nothing -> failure
-    _ -> failure
-  -- At ix == 0, eZero must match e0
-  let rZeroRef = evalRefExpr emptyDimEnv hIn (IM.singleton 0 0) IM.empty e0
-      rZeroGot = evalRefExpr emptyDimEnv hIn (IM.singleton 0 0) IM.empty eZero
-      rZeroB = evalRefExpr emptyDimEnv hIn (IM.singleton 0 0) IM.empty bZero
-  case (rZeroRef, rZeroGot, rZeroB) of
-    (Right a, Right b, Right c) -> do
-      assert (approxDouble 1e-10 a b)
-      assert (approxDouble 1e-10 a c)
-    (Left _, Left _, Left _) -> pure ()
-    other -> annotate (show other) >> failure
-  -- At ix in 1..7, ePos must match e0
-  forM_ [1 .. 7] $ \i -> do
-    let rPosRef = evalRefExpr emptyDimEnv hIn (IM.singleton 0 i) IM.empty e0
-        rPosGot = evalRefExpr emptyDimEnv hIn (IM.singleton 0 i) IM.empty ePos
-        rPosB = evalRefExpr emptyDimEnv hIn (IM.singleton 0 i) IM.empty bPos
-    case (rPosRef, rPosGot, rPosB) of
-      (Right a, Right b, Right c) -> do
-        assert (approxDouble 1e-10 a b)
-        assert (approxDouble 1e-10 a c)
-      (Left _, Left _, Left _) -> pure ()
-      other -> annotate (show other) >> failure
+  withFresh emptyScope $ \bIx sc1 ->
+    withFresh sc1 $ \bS0 (sc2 :: Scope l2) -> do
+      let ixNm = sinkName (nameOf bIx)
+          ixId = nameId ixNm
+          sv0 = nameOf bS0
+          e0 = compileExprSpec sc2 sh8 ixNm in0 in1 eSpec
+          eZero = peelIxZeroExpr ixId True e0
+          ePos = peelIxZeroExpr ixId False e0
+      (bZero :: RawExpr l2 Double) <- case peelIxZeroBindings ixId True [SomeClusterBinding (rawNodeDigest in0) sv0 True 8 8 e0] of
+        [SomeClusterBinding _ _ _ _ _ (be :: RawExpr l2 a)] ->
+          case eqT @a @Double of
+            Just Refl -> pure be
+            Nothing -> failure
+        _ -> failure
+      (bPos :: RawExpr l2 Double) <- case peelIxZeroBindings ixId False [SomeClusterBinding (rawNodeDigest in0) sv0 True 8 8 e0] of
+        [SomeClusterBinding _ _ _ _ _ (be :: RawExpr l2 a)] ->
+          case eqT @a @Double of
+            Just Refl -> pure be
+            Nothing -> failure
+        _ -> failure
+      -- At ix == 0, eZero must match e0
+      let rZeroRef = evalRefExpr emptyDimEnv hIn (IM.singleton ixId 0) IM.empty e0
+          rZeroGot = evalRefExpr emptyDimEnv hIn (IM.singleton ixId 0) IM.empty eZero
+          rZeroB = evalRefExpr emptyDimEnv hIn (IM.singleton ixId 0) IM.empty bZero
+      case (rZeroRef, rZeroGot, rZeroB) of
+        (Right a, Right b, Right c) -> do
+          assert (approxDouble 1e-10 a b)
+          assert (approxDouble 1e-10 a c)
+        (Left _, Left _, Left _) -> pure ()
+        other -> annotate (show other) >> failure
+      -- At ix in 1..7, ePos must match e0
+      forM_ [1 .. 7] $ \i -> do
+        let rPosRef = evalRefExpr emptyDimEnv hIn (IM.singleton ixId i) IM.empty e0
+            rPosGot = evalRefExpr emptyDimEnv hIn (IM.singleton ixId i) IM.empty ePos
+            rPosB = evalRefExpr emptyDimEnv hIn (IM.singleton ixId i) IM.empty bPos
+        case (rPosRef, rPosGot, rPosB) of
+          (Right a, Right b, Right c) -> do
+            assert (approxDouble 1e-10 a b)
+            assert (approxDouble 1e-10 a c)
+          (Left _, Left _, Left _) -> pure ()
+          other -> annotate (show other) >> failure
 
 --------------------------------------------------------------------------------
 -- 7. Iterate-Invariant Cluster Splitting (`splitClusterPlanInvariant`)

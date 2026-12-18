@@ -105,6 +105,7 @@ import Janus.Tensor.DSL
     scanIx,
     (!),
   )
+import Janus.Tensor.Foil (S (VoidS))
 import Janus.Tensor.IR (Expr, RawNode, Tab, buildNode, materialize, mkAnnotateNode)
 import Janus.Tensor.Index (IxKind (..), IxSet, eqSIx)
 import Janus.Tensor.Lower.CPU (CompileConfig (..))
@@ -128,8 +129,8 @@ mergeHeteroGrads ::
 mergeHeteroGrads = Map.unionWith combineBox
   where
     combineBox
-      (SomeRawNodeAny sh1 (n1 :: RawNode i1 a1))
-      (SomeRawNodeAny sh2 (n2 :: RawNode i2 a2)) =
+      (SomeRawNodeAny sh1 (n1 :: RawNode VoidS i1 a1))
+      (SomeRawNodeAny sh2 (n2 :: RawNode VoidS i2 a2)) =
         case (eqT @a1 @a2, eqSIx sh1 sh2) of
           (Just Refl, Just Refl) ->
             withDiffScalar @a1

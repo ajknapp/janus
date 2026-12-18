@@ -22,7 +22,6 @@ where
 import Control.Lens ((&), (.~))
 import Control.Monad (forM_)
 import qualified Data.IntSet as IS
-import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Data.Vector.Storable as VS
 import Hedgehog
@@ -57,11 +56,21 @@ import Janus.Tensor.Compile.ILP.Model
     solvePhase1Greedy,
   )
 import Janus.Tensor.Compile.ILP.Solver (defaultSolverConfig)
+import Janus.Tensor.Compile.Verified (emptyDigestAliases)
 import Janus.Tensor.Contract.Plan (defaultPlanConfig)
 import Janus.Tensor.DSL (concatTab, forIx, inputTab, letTab, sumIx, (!))
+import Janus.Tensor.Foil
+  ( S (VoidS),
+    emptyScope,
+    nameOf,
+    sinkName,
+    unsafeFreshBinderIn,
+    withFresh,
+    withOpenedScope,
+  )
 import Janus.Tensor.IR
   ( Expr,
-    IxExpr (..),
+    RawIx (..),
     RawNode,
     STProgram (..),
     STStmt (..),
@@ -80,6 +89,7 @@ import Janus.Tensor.IR
     mkOrd,
     mkReadMTab,
     mkRunST,
+    sinkClosedNode,
   )
 import Janus.Tensor.Index (IxFin, IxKind (..), IxProd, emptyDimEnv, six)
 import Janus.Tensor.Lower.CPU
@@ -146,7 +156,7 @@ hprop_phase1_greedy_and_ilp_sound = withTests 80 . property $ do
       idsI = map clusterId (p1Clusters solI1)
   IS.size (IS.fromList idsG) === length idsG
   IS.size (IS.fromList idsI) === length idsI
-  let pruned = map cseClusterForBindings (pruneDeadClusterManifests Map.empty Set.empty (p1Clusters solI1))
+  let pruned = map cseClusterForBindings (pruneDeadClusterManifests emptyDigestAliases Set.empty (p1Clusters solI1))
   assert (length pruned <= length (p1Clusters solI1))
 
 --------------------------------------------------------------------------------
@@ -249,32 +259,37 @@ hprop_post_cluster_rewrites_sound = withTests 80 . property $ do
       sliceTab = concatTab part1 part2
       sliceRaw = buildNode (materialize sliceTab)
 
-      -- (B) AssocScan -> [8, 2] unpack ClusterFor (`fuseAssocScanUnpacks`)
-      scanRaw :: RawNode (IxFin 8) Double
+      -- (B) AssocScan -> [8, 2] unpack ClusterFor (Phase-1 unified AssocScan unpack fusion)
+      scanRaw :: RawNode VoidS (IxFin 8) Double
       scanRaw = mkAssocScan (reifyMonoidChoice MonSum) sh8 (mkInput "x0" sh8)
       sh82 = six @(IxProd (IxFin 8) (IxFin 2))
-      unpackRaw :: RawNode (IxProd (IxFin 8) (IxFin 2)) Double
+      unpackRaw :: RawNode VoidS (IxProd (IxFin 8) (IxFin 2)) Double
       unpackRaw =
-        mkFor sh82 0 $
-          let r = RIxFst (RIxVar 0 sh82)
-              c = mkOrd (RIxSnd (RIxVar 0 sh82))
-              sv = mkIndex scanRaw r
-           in mkBinOp BAdd sv (mkBinOp BMul (mkCast c) (mkLit scaleA))
+        withFresh emptyScope $ \b0 _ ->
+          mkFor sh82 b0 $
+            let r = RIxFst (RIxVar (nameOf b0) sh82)
+                c = mkOrd (RIxSnd (RIxVar (nameOf b0) sh82))
+                sv = mkIndex (sinkClosedNode scanRaw) r
+             in mkBinOp BAdd sv (mkBinOp BMul (mkCast c) (mkLit scaleA))
 
       -- (C) Producer -> NRunST handoff (positive when single-consumer, negative when shared!)
-      prodN = mkFor sh8 0 (mkBinOp BAdd (mkBinOp BMul (mkIndex (mkInput "x0" sh8) (RIxVar 0 sh8)) (mkLit scaleA)) (mkLit (0.5 :: Double)))
+      prodN =
+        withFresh emptyScope $ \b0 _ ->
+          mkFor sh8 b0 (mkBinOp BAdd (mkBinOp BMul (mkIndex (mkInput "x0" sh8) (RIxVar (nameOf b0) sh8)) (mkLit scaleA)) (mkLit (0.5 :: Double)))
       stN =
-        mkRunST
-          sh8
-          ( STProgram
-              [ STNewMTab 0 sh8 prodN,
-                STFor sh8 0 [STWriteMTab 0 sh8 (RIxVar 0 sh8) (mkBinOp BAdd (mkReadMTab 0 sh8 (RIxVar 0 sh8)) (mkLit scaleB))]
-              ]
-              0
-          )
+        withOpenedScope emptyScope $ \scST ->
+          let (mt0, scST1) = unsafeFreshBinderIn scST
+              loopStmt =
+                withFresh scST1 $ \b0 _ ->
+                  let mt0' = sinkName mt0
+                      ix0 = RIxVar (nameOf b0) sh8
+                   in STFor sh8 b0 [STWriteMTab mt0' sh8 ix0 (mkBinOp BAdd (mkReadMTab mt0' sh8 ix0) (mkLit scaleB))]
+           in mkRunST sh8 (STProgram [STNewMTab mt0 sh8 (sinkClosedNode prodN), loopStmt] mt0)
       handoffRaw =
         if shareSTProducer
-          then mkFor sh8 0 (mkBinOp BAdd (mkIndex stN (RIxVar 0 sh8)) (mkIndex prodN (RIxVar 0 sh8)))
+          then
+            withFresh emptyScope $ \b0 _ ->
+              mkFor sh8 b0 (mkBinOp BAdd (mkIndex (sinkClosedNode stN) (RIxVar (nameOf b0) sh8)) (mkIndex (sinkClosedNode prodN) (RIxVar (nameOf b0) sh8)))
           else stN
 
   let cuCfg = defaultCUDACompileConfig {cudaBlockSize = 8, cudaILPConfig = defaultGPUILPConfig}
@@ -400,11 +415,12 @@ hprop_large_shape_cooperative_grid_parity = withTests 30 . property $ do
           sA = mkAssocScan (reifyMonoidChoice MonSum) sh1024 in0
           sB = mkAssocScan (reifyMonoidChoice MonMax) sh1024 in1
           raw =
-            mkFor sh1024 0 $
-              mkBinOp
-                BAdd
-                (mkBinOp BMul (mkLit alpha) (mkIndex sA (RIxVar 0 sh1024)))
-                (mkBinOp BMul (mkLit beta) (mkIndex sB (RIxVar 0 sh1024)))
+            withFresh emptyScope $ \b0 _ ->
+              mkFor sh1024 b0 $
+                mkBinOp
+                  BAdd
+                  (mkBinOp BMul (mkLit alpha) (mkIndex (sinkClosedNode sA) (RIxVar (nameOf b0) sh1024)))
+                  (mkBinOp BMul (mkLit beta) (mkIndex (sinkClosedNode sB) (RIxVar (nameOf b0) sh1024)))
           v0 = VS.generate 1024 (\k -> fromIntegral (((k + seed) `mod` 9) - 4) * 0.125 :: Double)
           v1 = VS.generate 1024 (\k -> fromIntegral (((k * 3 + seed) `mod` 7) - 3) * 0.25 :: Double)
           hIn = bindHostInput @(IxFin 1024) "x0" v0 (bindHostInput @(IxFin 1024) "x1" v1 emptyHostInputs)

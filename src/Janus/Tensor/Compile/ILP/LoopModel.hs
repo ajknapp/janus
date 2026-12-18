@@ -1,7 +1,9 @@
+{-# LANGUAGE DataKinds #-}
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
 
@@ -81,11 +83,23 @@ import Janus.Tensor.Algebra
     StandardSR,
     TensorScalar (..),
   )
+import Janus.Tensor.Compile.Algebra.GaloisT (GaloisId (..))
 import Janus.Tensor.Compile.Cluster
   ( FusedCluster (..),
     SomeClusterBinding (..),
   )
-import Janus.Tensor.Compile.ILP.Cost (exprComputeCost)
+import Janus.Tensor.Compile.DagWalk
+  ( DagFoldAlg (..),
+    DagRec,
+    recExpr,
+    recIx,
+    runMemoDagExpr,
+  )
+import Janus.Tensor.Compile.ILP.Cost
+  ( RooflineExpr (..),
+    emitRooflineMILP,
+    exprComputeCost,
+  )
 import Janus.Tensor.Compile.ILP.Solver
   ( MILPBuilder,
     MILPSolution,
@@ -98,18 +112,25 @@ import Janus.Tensor.Compile.ILP.Solver
     addRowLe,
     defaultSolverConfig,
     msObjective,
-    runMILPBuilderWith,
     setVarHint,
-    solveMILPTopK,
     varBool,
+    withSolvedMILPTopK,
   )
 import Janus.Tensor.Compile.LoopSchedule
-  ( CPUMicroSchedule (..),
+  ( CPUContractionSched (..),
+    CPUElementwiseSched (..),
+    CPUMicroSchedule (..),
     ClusterSchedule (..),
+    GPUContractionSched (..),
+    GPUElementwiseSched (..),
     GPUMicroSchedule (..),
     TileTraversalOrder (..),
+    cpuContractionToMicro,
+    cpuElementwiseToMicro,
     defaultCPUMicroSchedule,
     defaultGPUMicroSchedule,
+    gpuContractionToMicro,
+    gpuElementwiseToMicro,
   )
 import Janus.Tensor.Contract.Hypergraph
   ( BinaryStepMeta (..),
@@ -117,7 +138,16 @@ import Janus.Tensor.Contract.Hypergraph
     Hypergraph (..),
     fromContractSpec,
   )
-import Janus.Tensor.IR (ContractSpec, HExprArgs (..), IxExpr (..), RawExpr (..), STProgram (..), STStmt (..))
+import Janus.Tensor.Foil (S (VoidS))
+import Janus.Tensor.IR
+  ( ContractSpec,
+    HExprArgs (..),
+    RawExpr (..),
+    RawExprS (..),
+    RawIx (..),
+    STProgram (..),
+    STStmt (..),
+  )
 import Janus.Tensor.Index (DimEnv, IxIso (..), SIx (..), sixEvalSize)
 
 --------------------------------------------------------------------------------
@@ -138,8 +168,10 @@ defaultPhase3Config hw =
       p3Precision = PrecisionRelaxedAssoc,
       p3SolverConfig =
         defaultSolverConfig
-          { scTimeLimitMs = 100,
+          { scTimeLimitMs = 0,
             scMipRelGap = 1.0e-3,
+            scMaxMipNodes = Just 2000,
+            scMaxSimplexIters = Just 100000,
             scThreads = 1,
             scQuiet = True
           }
@@ -180,7 +212,7 @@ data ElementwiseProfile = ElementwiseProfile
 
 -- | Create a one-hot SOS1 family of binary variables over @cands@, hinting the
 -- index @hintIdx@ to 1.0.
-addOneHot :: Int -> [a] -> MILPBuilder [(a, VarId)]
+addOneHot :: Int -> [a] -> MILPBuilder s [(a, VarId s)]
 addOneHot _ [] = error "LoopModel.addOneHot: empty candidate list"
 addOneHot _ [single] = do
   v <- addContVar 1.0 1.0 0.0
@@ -202,9 +234,9 @@ addOneHot hintIdx cands = do
 -- \(\sum_j w_{i,j} = x_i\) and \(\sum_i w_{i,j} = y_j\) with \(w_{i,j} \in [0, 1]\).
 -- Introduces **zero** additional binary variables!
 addBilinearPairing ::
-  [(a, VarId)] ->
-  [(b, VarId)] ->
-  MILPBuilder [((a, b), VarId)]
+  [(a, VarId s)] ->
+  [(b, VarId s)] ->
+  MILPBuilder s [((a, b), VarId s)]
 addBilinearPairing xs ys = do
   rows <-
     sequence
@@ -231,24 +263,28 @@ addBilinearPairing xs ys = do
     safeHead [] = Nothing
     safeHead (h : _) = Just h
 
--- | Solve a parameterized MILP up to @k@ times incrementally on a single HiGHS
--- model instance using exact binary no-good cuts via @Highs_addRow@.
+-- | Solve a parameterized rank-2 phantom-branded MILP up to @k@ times
+-- incrementally on a single HiGHS model instance using exact binary no-good
+-- cuts via @Highs_addRow@.
 solveTopKLoop ::
   SolverConfig ->
   Int ->
-  MILPBuilder (a, [VarId]) ->
-  (a -> MILPSolution -> b) ->
+  (forall s. MILPBuilder s (h s, [VarId s])) ->
+  (forall s. h s -> MILPSolution s -> b) ->
   [(Double, b)]
 solveTopKLoop solverCfg maxK buildProb decode =
-  let ((handle, binVars), prob) = runMILPBuilderWith HighsMinimize buildProb
-      -- When enumerating top-K distinct schedules, require exact optimality
+  let -- When enumerating top-K distinct schedules, require exact optimality
       -- (0 gap) so returned objectives are strictly monotonically non-decreasing.
       effCfg = if maxK > 1 then solverCfg {scMipRelGap = 0.0} else solverCfg
-      sols = solveMILPTopK effCfg (max 1 maxK) binVars prob
-   in [(msObjective sol, decode handle sol) | sol <- sols]
+   in withSolvedMILPTopK
+        HighsMinimize
+        effCfg
+        (max 1 maxK)
+        buildProb
+        (\handle sol -> (msObjective sol, decode handle sol))
 
 -- | Extract the unique chosen element from a one-hot family.
-pickOneHot :: MILPSolution -> [(a, VarId)] -> a
+pickOneHot :: MILPSolution s -> [(a, VarId s)] -> a
 pickOneHot _ [] = error "LoopModel.pickOneHot: empty family"
 pickOneHot sol pairs =
   case [a | (a, v) <- pairs, varBool sol v] of
@@ -308,17 +344,17 @@ eligibleWMMAShape gpu prec cd
 -- 3. Phase-3 CPU Contraction (BLIS 5-Loop) HiGHS MILP
 --------------------------------------------------------------------------------
 
-data CPUContractHandles = CPUContractHandles
-  { cchMR :: ![(Int, VarId)],
-    cchNR :: ![(Int, VarId)],
-    cchMC :: ![(Int, VarId)],
-    cchKC :: ![(Int, VarId)],
-    cchNC :: ![(Int, VarId)],
-    cchUnrollK :: ![(Int, VarId)],
-    cchPackA :: !VarId,
-    cchPackB :: !VarId,
-    cchTrav :: ![(TileTraversalOrder, VarId)],
-    cchLoopOrd :: ![(Int, VarId)],
+data CPUContractHandles s = CPUContractHandles
+  { cchMR :: ![(Int, VarId s)],
+    cchNR :: ![(Int, VarId s)],
+    cchMC :: ![(Int, VarId s)],
+    cchKC :: ![(Int, VarId s)],
+    cchNC :: ![(Int, VarId s)],
+    cchUnrollK :: ![(Int, VarId s)],
+    cchPackA :: !(VarId s),
+    cchPackB :: !(VarId s),
+    cchTrav :: ![(TileTraversalOrder, VarId s)],
+    cchLoopOrd :: ![(Int, VarId s)],
     cchVecW :: !Int
   }
 
@@ -394,7 +430,7 @@ solvePhase3CPUContractionTopK cfg cpu maxK cd =
     totalFlops = 2.0 * fromIntegral bDim * fromIntegral mDim * fromIntegral nDim * fromIntegral kDim
     baseCompTime = timeScale * (totalFlops / peakFlops)
 
-    build :: MILPBuilder (CPUContractHandles, [VarId])
+    build :: MILPBuilder s (CPUContractHandles s, [VarId s])
     build = do
       mrVars <- addOneHot (max 0 (length mrCands - 2)) mrCands
       nrVars <- addOneHot (min 1 (max 0 (length nrCands - 1))) nrCands
@@ -582,14 +618,21 @@ solvePhase3CPUContractionTopK cfg cpu maxK cd =
 
       -- Roofline Epigraph Objective: T_roof >= max(T_comp, T_L1, T_L2, T_L3, T_DRAM)
       -- plus small weighted sum tie-breaker (0.05) to prefer cleaner schedules.
-      tRoof <- addContVar 0.0 1.0e18 1.0
-      tMemTie <- addContVar 0.0 1.0e18 0.05
-      addRowGe [(tRoof, 1.0), (tComp, -1.0)] 0.0
-      addRowGe [(tRoof, 1.0), (tL1, -1.0)] 0.0
-      addRowGe [(tRoof, 1.0), (tL2, -1.0)] 0.0
-      addRowGe [(tRoof, 1.0), (tL3, -1.0)] 0.0
-      addRowGe [(tRoof, 1.0), (tDram, -1.0)] 0.0
-      addRowEq [(tMemTie, -1.0), (tL1, 1.0), (tL2, 1.0), (tL3, 1.0), (tDram, 1.0)] 0.0
+      _tRoof <-
+        emitRooflineMILP
+          1.0
+          ( RoofMax
+              [ RoofLinear [(tComp, 1.0)] 0.0,
+                RoofLinear [(tL1, 1.0)] 0.0,
+                RoofLinear [(tL2, 1.0)] 0.0,
+                RoofLinear [(tL3, 1.0)] 0.0,
+                RoofLinear [(tDram, 1.0)] 0.0
+              ]
+          )
+      _tMemTie <-
+        emitRooflineMILP
+          0.05
+          (RoofLinear [(tL1, 1.0), (tL2, 1.0), (tL3, 1.0), (tDram, 1.0)] 0.0)
 
       -- Collect true binary decision variables for no-good cuts
       let binVars =
@@ -621,7 +664,7 @@ solvePhase3CPUContractionTopK cfg cpu maxK cd =
               }
       pure (handles, binVars)
 
-    decode :: CPUContractHandles -> MILPSolution -> CPUMicroSchedule
+    decode :: CPUContractHandles s -> MILPSolution s -> CPUMicroSchedule
     decode h sol =
       let mr = pickOneHot sol (cchMR h)
           nr = pickOneHot sol (cchNR h)
@@ -636,20 +679,26 @@ solvePhase3CPUContractionTopK cfg cpu maxK cd =
           nCores = max 1 (cpuNumCores cpu)
           parAxes = if bDim >= nCores then [0] else [0, 1]
           grain = max 1 (ceilDiv (bDim * ceilDiv mDim mc) (max 1 (2 * nCores)))
-       in CPUMicroSchedule
+          sched =
+            CPUContractionSched
+              { ccsMR = mr,
+                ccsNR = nr,
+                ccsMC = mc,
+                ccsKC = kc,
+                ccsNC = nc,
+                ccsVecWidth = cchVecW h,
+                ccsPackA = pkA,
+                ccsPackB = pkB,
+                ccsUnrollK = uk,
+                ccsTraversal = trav,
+                ccsPrefetchDist = if kDim >= 64 then 4 else 0,
+                ccsGrainSize = grain
+              }
+       in (cpuContractionToMicro sched)
             { cmsLoopOrder = if ordCode == 0 then [0, 2, 3, 1] else [0, 1, 3, 2],
-              cmsTileTraversal = trav,
-              cmsTileL3 = [nc],
-              cmsTileL2 = [mc],
-              cmsTileL1 = [kc],
-              cmsRegTile = [mr, nr],
               cmsVecAxis = if cchVecW h > 1 then Just 2 else Nothing,
-              cmsVecWidth = cchVecW h,
               cmsUnroll = [(3, uk) | uk > 1],
-              cmsPackOperands = (pkA, pkB),
-              cmsPrefetchDist = if kDim >= 64 then 4 else 0,
-              cmsParallelAxes = parAxes,
-              cmsGrainSize = grain
+              cmsParallelAxes = parAxes
             }
 
 fallbackCPUContractionSchedule :: CPUProfile -> ContractionDims -> CPUMicroSchedule
@@ -660,37 +709,43 @@ fallbackCPUContractionSchedule cpu cd =
       kc = min (max 1 (cdK cd)) 128
       mc = min (max 1 (cdM cd)) 96
       nc = min (max 1 (cdN cd)) 256
-   in CPUMicroSchedule
+      sched =
+        CPUContractionSched
+          { ccsMR = mr,
+            ccsNR = nr,
+            ccsMC = mc,
+            ccsKC = kc,
+            ccsNC = nc,
+            ccsVecWidth = vecW,
+            ccsPackA = True,
+            ccsPackB = True,
+            ccsUnrollK = 4,
+            ccsTraversal = TravRowMajor,
+            ccsPrefetchDist = 4,
+            ccsGrainSize = 1
+          }
+   in (cpuContractionToMicro sched)
         { cmsLoopOrder = [0, 2, 3, 1],
-          cmsTileTraversal = TravRowMajor,
-          cmsTileL3 = [nc],
-          cmsTileL2 = [mc],
-          cmsTileL1 = [kc],
-          cmsRegTile = [mr, nr],
           cmsVecAxis = if vecW > 1 then Just 2 else Nothing,
-          cmsVecWidth = vecW,
           cmsUnroll = [(3, 4)],
-          cmsPackOperands = (True, True),
-          cmsPrefetchDist = 4,
-          cmsParallelAxes = [0, 1],
-          cmsGrainSize = 1
+          cmsParallelAxes = [0, 1]
         }
 
 --------------------------------------------------------------------------------
 -- 4. Phase-3 GPU Contraction (Register-Tiled / Double-Buf / WMMA) HiGHS MILP
 --------------------------------------------------------------------------------
 
-data GPUContractHandles = GPUContractHandles
-  { gchBX :: ![(Int, VarId)],
-    gchBY :: ![(Int, VarId)],
-    gchTM :: ![(Int, VarId)],
-    gchTN :: ![(Int, VarId)],
-    gchBKDB :: ![((Int, Bool), VarId)],
-    gchSplitK :: ![(Int, VarId)],
-    gchUseCpAsync :: !VarId,
-    gchUseWMMA :: !VarId,
+data GPUContractHandles s = GPUContractHandles
+  { gchBX :: ![(Int, VarId s)],
+    gchBY :: ![(Int, VarId s)],
+    gchTM :: ![(Int, VarId s)],
+    gchTN :: ![(Int, VarId s)],
+    gchBKDB :: ![((Int, Bool), VarId s)],
+    gchSplitK :: ![(Int, VarId s)],
+    gchUseCpAsync :: !(VarId s),
+    gchUseWMMA :: !(VarId s),
     gchWMMAShape :: !(Maybe WMMAShape),
-    gchTrav :: ![(TileTraversalOrder, VarId)]
+    gchTrav :: ![(TileTraversalOrder, VarId s)]
   }
 
 solvePhase3GPUContraction ::
@@ -753,7 +808,7 @@ solvePhase3GPUContractionTopK cfg gpu maxK cd =
     timeScale = 1.0e9 :: Double
     totalFlops = 2.0 * fromIntegral bDim * fromIntegral mDim * fromIntegral nDim * fromIntegral kDim
 
-    build :: MILPBuilder (GPUContractHandles, [VarId])
+    build :: MILPBuilder s (GPUContractHandles s, [VarId s])
     build = do
       bxVars <- addOneHot 1 bxCands
       byVars <- addOneHot 2 byCands
@@ -840,7 +895,6 @@ solvePhase3GPUContractionTopK cfg gpu maxK cd =
           when (not (null badK)) $ addRowLe ((useWMMA, 1.0) : badK) 1.0
 
       -- Roofline Component 1: Compute time (standard vs Tensor Core + SM wave quantization!)
-      tComp <- addContVar 0.0 1.0e18 0.0
       let baseStdComp = timeScale * (totalFlops / peakFp32)
           wmmaSaving =
             case mWmma of
@@ -878,15 +932,18 @@ solvePhase3GPUContractionTopK cfg gpu maxK cd =
                 let ctas = bDim * estMTiles * ceilDiv nDim (bx * tn) * sk
                     smFill = min 1.0 (fromIntegral ctas / fromIntegral numSMs)
                  in baseStdComp * (1.0 / max minSmFill smFill - 1.0) * 0.5
-      addRowGe
-        ( (tComp, 1.0)
-            : (useWMMA, wmmaSaving)
-            : [(w, negate (regOccPen p)) | (p, w) <- wReg]
-            <> [(w, negate (thrPen p)) | (p, w) <- wThr]
-            <> [(w, negate (wavePenM p)) | (p, w) <- wMsk]
-            <> [(w, negate (wavePenN p)) | (p, w) <- wNsk]
-        )
-        baseStdComp
+      tComp <-
+        emitRooflineMILP
+          0.0
+          ( RoofLinear
+              ( (useWMMA, negate wmmaSaving)
+                  : [(w, regOccPen p) | (p, w) <- wReg]
+                  <> [(w, thrPen p) | (p, w) <- wThr]
+                  <> [(w, wavePenM p) | (p, w) <- wMsk]
+                  <> [(w, wavePenN p) | (p, w) <- wNsk]
+              )
+              baseStdComp
+          )
 
       -- Roofline Component 2: Shared-memory read traffic = B*M*N*K*eb * (1/TM + 1/TN)
       tSmem <- addContVar 0.0 1.0e18 0.0
@@ -899,7 +956,6 @@ solvePhase3GPUContractionTopK cfg gpu maxK cd =
         0.0
 
       -- Roofline Component 3: HBM traffic + double-buffer/cp.async latency hiding + total-smem occupancy
-      tHbm <- addContVar 0.0 1.0e18 0.0
       let aBytes = fromIntegral (bDim * mDim * kDim * eb) :: Double
           bBytes = fromIntegral (bDim * kDim * nDim * eb) :: Double
           cBytes = fromIntegral (bDim * mDim * nDim * eb) :: Double
@@ -915,25 +971,35 @@ solvePhase3GPUContractionTopK cfg gpu maxK cd =
           pipeHbmBonus (_, db) = if db then negate (0.08 * baseHbmIo) else 0.0
           cpAsyncHbmBonus = if gpuSupportsCpAsync gpu then negate (0.06 * baseHbmIo) else 0.0
           smemOccSlope = 0.08 * baseHbmIo / fromIntegral (max 1 smemPerSM)
-      addRowGe
-        ( (tHbm, 1.0)
-            : (useCpAsync, negate cpAsyncHbmBonus)
-            : (smemOverHalf, negate smemOccSlope)
-            : [(w, negate (hbmScale * aBytes * fromIntegral (ceilDiv nDim (bx * tn)))) | ((bx, tn), w) <- wN]
-            <> [(w, negate (hbmScale * bBytes * fromIntegral (ceilDiv mDim (by * tm)))) | ((by, tm), w) <- wM]
-            <> [(v, negate (hbmScale * 2.0 * cBytes * fromIntegral sk)) | (sk, v) <- skVars]
-            <> [(v, negate (travPen tr)) | (tr, v) <- travVars]
-            <> [(v, negate (pipeHbmBonus p)) | (p, v) <- bkdbVars]
-        )
-        0.0
+      tHbm <-
+        emitRooflineMILP
+          0.0
+          ( RoofLinear
+              ( (useCpAsync, cpAsyncHbmBonus)
+                  : (smemOverHalf, smemOccSlope)
+                  : [(w, hbmScale * aBytes * fromIntegral (ceilDiv nDim (bx * tn))) | ((bx, tn), w) <- wN]
+                  <> [(w, hbmScale * bBytes * fromIntegral (ceilDiv mDim (by * tm))) | ((by, tm), w) <- wM]
+                  <> [(v, hbmScale * 2.0 * cBytes * fromIntegral sk) | (sk, v) <- skVars]
+                  <> [(v, travPen tr) | (tr, v) <- travVars]
+                  <> [(v, pipeHbmBonus p) | (p, v) <- bkdbVars]
+              )
+              0.0
+          )
 
       -- Roofline Epigraph Objective
-      tRoof <- addContVar 0.0 1.0e18 1.0
-      tTie <- addContVar 0.0 1.0e18 0.05
-      addRowGe [(tRoof, 1.0), (tComp, -1.0)] 0.0
-      addRowGe [(tRoof, 1.0), (tSmem, -1.0)] 0.0
-      addRowGe [(tRoof, 1.0), (tHbm, -1.0)] 0.0
-      addRowEq [(tTie, -1.0), (tComp, 1.0), (tSmem, 1.0), (tHbm, 1.0)] 0.0
+      _tRoof <-
+        emitRooflineMILP
+          1.0
+          ( RoofMax
+              [ RoofLinear [(tComp, 1.0)] 0.0,
+                RoofLinear [(tSmem, 1.0)] 0.0,
+                RoofLinear [(tHbm, 1.0)] 0.0
+              ]
+          )
+      _tTie <-
+        emitRooflineMILP
+          0.05
+          (RoofLinear [(tComp, 1.0), (tSmem, 1.0), (tHbm, 1.0)] 0.0)
 
       let binVars =
             concat
@@ -963,7 +1029,7 @@ solvePhase3GPUContractionTopK cfg gpu maxK cd =
               }
       pure (handles, binVars)
 
-    decode :: GPUContractHandles -> MILPSolution -> GPUMicroSchedule
+    decode :: GPUContractHandles s -> MILPSolution s -> GPUMicroSchedule
     decode h sol =
       let bx = pickOneHot sol (gchBX h)
           by = pickOneHot sol (gchBY h)
@@ -979,46 +1045,47 @@ solvePhase3GPUContractionTopK cfg gpu maxK cd =
           vecW = if eb == 4 && nDim `mod` 4 == 0 then 4 else if eb == 8 && nDim `mod` 2 == 0 then 2 else 1
           threads = bx * by
           minBlks = max 1 (min (gpuMaxBlocksPerSM gpu) (gpuMaxThreadsPerSM gpu `div` max 1 threads))
-       in GPUMicroSchedule
-            { gmsGridTile = [bm, bn],
-              gmsTileTraversal = trav,
-              gmsBlockDims = (bx, by, 1),
-              gmsThreadTile = [tm, tn],
-              gmsKTile = bk,
-              gmsSplitK = sk,
-              gmsUseShared = True,
-              gmsSmemPad = smemPad,
-              gmsDoubleBuffer = db,
-              gmsUseCpAsync = cpA,
-              gmsUseWMMA = wmmaUsed,
-              gmsVecLoadWidth = vecW,
-              gmsUnrollK = min 8 bk,
-              gmsMinBlocksPerSM = minBlks
-            }
+       in gpuContractionToMicro
+            GPUContractionSched
+              { gcsBM = bm,
+                gcsBN = bn,
+                gcsBK = bk,
+                gcsTM = tm,
+                gcsTN = tn,
+                gcsBlockDims = (bx, by, 1),
+                gcsSplitK = sk,
+                gcsUseShared = True,
+                gcsSmemPad = smemPad,
+                gcsDoubleBuffer = db,
+                gcsUseCpAsync = cpA,
+                gcsUseWMMA = wmmaUsed,
+                gcsVecLoadWidth = vecW,
+                gcsUnrollK = min 8 bk,
+                gcsMinBlocksPerSM = minBlks,
+                gcsTraversal = trav
+              }
 
 fallbackGPUContractionSchedule :: GPUProfile -> ContractionDims -> GPUMicroSchedule
 fallbackGPUContractionSchedule gpu cd =
-  let bm = 64
-      bn = 64
-      tm = 4
-      tn = 4
-      bk = 16
-   in GPUMicroSchedule
-        { gmsGridTile = [bm, bn],
-          gmsTileTraversal = TravRowMajor,
-          gmsBlockDims = (16, 16, 1),
-          gmsThreadTile = [tm, tn],
-          gmsKTile = bk,
-          gmsSplitK = 1,
-          gmsUseShared = True,
-          gmsSmemPad = 1,
-          gmsDoubleBuffer = False,
-          gmsUseCpAsync = False,
-          gmsUseWMMA = eligibleWMMAShape gpu PrecisionRelaxedAssoc cd,
-          gmsVecLoadWidth = if cdElemBytes cd == 4 then 4 else 1,
-          gmsUnrollK = 8,
-          gmsMinBlocksPerSM = 2
-        }
+  gpuContractionToMicro
+    GPUContractionSched
+      { gcsBM = 64,
+        gcsBN = 64,
+        gcsBK = 16,
+        gcsTM = 4,
+        gcsTN = 4,
+        gcsBlockDims = (16, 16, 1),
+        gcsSplitK = 1,
+        gcsUseShared = True,
+        gcsSmemPad = 1,
+        gcsDoubleBuffer = False,
+        gcsUseCpAsync = False,
+        gcsUseWMMA = eligibleWMMAShape gpu PrecisionRelaxedAssoc cd,
+        gcsVecLoadWidth = if cdElemBytes cd == 4 then 4 else 1,
+        gcsUnrollK = 8,
+        gcsMinBlocksPerSM = 2,
+        gcsTraversal = TravRowMajor
+      }
 
 --------------------------------------------------------------------------------
 -- 5. Phase-3 CPU & GPU Elementwise / Transpose / Stencil / Reduction Evaluators
@@ -1123,20 +1190,20 @@ solvePhase3CPUElementwiseTopK cfg cpu maxK ep =
         else max minChunkElems (ceilDiv totalElems (max 1 (4 * nCores)))
 
     mkSched t u vw tr =
-      CPUMicroSchedule
-        { cmsLoopOrder = [0 .. rank - 1],
-          cmsTileTraversal = tr,
-          cmsTileL3 = [],
-          cmsTileL2 = [],
-          cmsTileL1 = if t > 0 then [t, t] else [],
-          cmsRegTile = [],
-          cmsVecAxis = if vw > 1 then Just (rank - 1) else Nothing,
-          cmsVecWidth = vw,
-          cmsUnroll = [(rank - 1, u) | u > 1],
-          cmsPackOperands = (False, False),
-          cmsPrefetchDist = if totalElems * eb > clSizeBytes (cpuL2 cpu) then 4 else 0,
-          cmsParallelAxes = [0],
-          cmsGrainSize = grain
+      ( cpuElementwiseToMicro
+          CPUElementwiseSched
+            { cesLoopOrder = [0 .. rank - 1],
+              cesTileL2 = [],
+              cesTileL1 = if t > 0 then [t, t] else [],
+              cesVecAxis = if vw > 1 then Just (rank - 1) else Nothing,
+              cesVecWidth = vw,
+              cesUnroll = [(rank - 1, u) | u > 1],
+              cesTraversal = tr,
+              cesParallelAxes = [0],
+              cesGrainSize = grain
+            }
+      )
+        { cmsPrefetchDist = if totalElems * eb > clSizeBytes (cpuL2 cpu) then 4 else 0
         }
 
     -- Exact enumeration over the tiny (<= 48-element) discrete elementwise
@@ -1215,21 +1282,19 @@ solvePhase3GPUElementwiseTopK _cfg gpu maxK ep =
       let blkDims = if isTransp then (t, min 8 t, 1) else (b, 1, 1)
           threads = let (x, y, z) = blkDims in max 1 (x * y * z)
           minBlks = max 1 (min (gpuMaxBlocksPerSM gpu) (gpuMaxThreadsPerSM gpu `div` threads))
-       in GPUMicroSchedule
-            { gmsGridTile = if isTransp then [t, t] else [],
-              gmsTileTraversal = tr,
-              gmsBlockDims = blkDims,
-              gmsThreadTile = if isTransp then [max 1 (t `div` min 8 t), 1] else [vw],
-              gmsKTile = 1,
-              gmsSplitK = 1,
-              gmsUseShared = isTransp || epHasStencil ep,
-              gmsSmemPad = if isTransp then 1 else 0,
-              gmsDoubleBuffer = False,
-              gmsUseCpAsync = False,
-              gmsUseWMMA = Nothing,
-              gmsVecLoadWidth = vw,
-              gmsUnrollK = if not (epHasInnerReduce ep) && totalElems >= 64 then 4 else 1,
-              gmsMinBlocksPerSM = minBlks
+       in ( gpuElementwiseToMicro
+              GPUElementwiseSched
+                { gesGridTile = if isTransp then [t, t] else [],
+                  gesBlockDims = blkDims,
+                  gesThreadTile = if isTransp then [max 1 (t `div` min 8 t), 1] else [vw],
+                  gesUseShared = isTransp || epHasStencil ep,
+                  gesSmemPad = if isTransp then 1 else 0,
+                  gesVecLoadWidth = vw,
+                  gesMinBlocksPerSM = minBlks,
+                  gesTraversal = tr
+                }
+          )
+            { gmsUnrollK = if not (epHasInnerReduce ep) && totalElems >= 64 then 4 else 1
             }
 
     feasibleCands =
@@ -1260,7 +1325,7 @@ extractRootContractionDims :: DimEnv -> FusedCluster -> Maybe ContractionDims
 extractRootContractionDims dEnv = \case
   ClusterContract
     { ccSemiring = SomeSemiring (_ :: Proxy sr),
-      ccSpec = (spec :: ContractSpec i a),
+      ccSpec = (spec :: ContractSpec VoidS i a),
       ccTree = tree,
       ccElemBytes = eb,
       ccLeafPrologues = prols,
@@ -1305,7 +1370,7 @@ extractAllContractionDims :: DimEnv -> FusedCluster -> [(Int, ContractionDims)]
 extractAllContractionDims dEnv = \case
   ClusterContract
     { ccSemiring = SomeSemiring (_ :: Proxy sr),
-      ccSpec = (spec :: ContractSpec i a),
+      ccSpec = (spec :: ContractSpec VoidS i a),
       ccTree = tree,
       ccElemBytes = eb,
       ccLeafPrologues = prols,
@@ -1346,11 +1411,11 @@ extractElementwiseProfile dEnv = \case
   ClusterFor {cfShape = sh, cfBindings = bs} ->
     let dims = sixDimsLocal dEnv sh
         (eb, eTag) = case bs of
-          (SomeClusterBinding {cbElemBytes = b, cbExpr = (_ :: RawExpr a)} : _) ->
+          (SomeClusterBinding {cbElemBytes = b, cbExpr = (_ :: RawExpr l a)} : _) ->
             (b, scalarName (Proxy @a))
           [] -> (8, "f64")
         stats = mconcat [scanExpr ex | SomeClusterBinding {cbExpr = ex} <- bs]
-        trueFlops = sum [exprComputeCost 64 dEnv ex | SomeClusterBinding {cbExpr = ex} <- bs]
+        trueFlops = sum [exprComputeCost dEnv ex | SomeClusterBinding {cbExpr = ex} <- bs]
         nStores = length [() | b <- bs, cbManifest b]
      in Just
           ElementwiseProfile
@@ -1366,8 +1431,8 @@ extractElementwiseProfile dEnv = \case
             }
   ClusterAssocScan {casShape = sh, casElemBytes = eb, casPreBindings = preBs, casPostBindings = postBs} ->
     let dims = sixDimsLocal dEnv sh
-        preFlops = sum [exprComputeCost 64 dEnv ex | SomeClusterBinding {cbExpr = ex} <- preBs]
-        postFlops = sum [exprComputeCost 64 dEnv ex | SomeClusterBinding {cbExpr = ex} <- postBs]
+        preFlops = sum [exprComputeCost dEnv ex | SomeClusterBinding {cbExpr = ex} <- preBs]
+        postFlops = sum [exprComputeCost dEnv ex | SomeClusterBinding {cbExpr = ex} <- postBs]
      in Just
           ElementwiseProfile
             { epDims = if null dims then [1] else dims,
@@ -1396,28 +1461,49 @@ instance Semigroup ExprStats where
 instance Monoid ExprStats where
   mempty = ExprStats 0 False False False
 
-scanExpr :: RawExpr a -> ExprStats
-scanExpr = \case
-  EUnOp _ _ x -> scanExpr x
-  EBinOp _ _ x y -> scanExpr x <> scanExpr y
-  ECmp _ _ x y -> scanExpr x <> scanExpr y
-  ESelect _ c t f -> scanExpr c <> scanExpr t <> scanExpr f
-  EIf _ c t f -> scanExpr c <> scanExpr t <> scanExpr f
-  ELet _ _ r b -> scanExpr r <> scanExpr b
-  ECast _ x -> scanExpr x
-  ERealPart _ x -> scanExpr x
-  EImagPart _ x -> scanExpr x
-  EMkComplex _ r i -> scanExpr r <> scanExpr i
-  EIndex _ _ ix -> ExprStats 1 (ixHasSwap ix) False False <> scanIx ix
-  EReduce _ _ _ _ b -> ExprStats 0 False True False <> scanExpr b
-  ERunSTScalar _ (STProgram stms res) ->
-    ExprStats 0 False (any stHasLoop stms) False <> scanExpr res
-  EScalarPrim _ _ args -> scanHArgs args
-  EAnnotate _ _ x -> scanExpr x
-  EGuardedAffine _ _ ix _ b -> ExprStats 0 False False True <> scanIx ix <> scanExpr b
-  _ -> mempty
+scanExpr :: RawExpr n a -> ExprStats
+scanExpr = runGaloisId . runMemoDagExpr id scanStatsAlg ()
   where
-    stHasLoop :: STStmt -> Bool
+    scanStatsAlg =
+      DagFoldAlg
+        { dfNode = \_ () _ -> pure mempty,
+          dfExpr = \rec () -> \case
+            EUnOp _ _ x -> recExpr rec () x
+            EBinOp _ _ x y -> (<>) <$> recExpr rec () x <*> recExpr rec () y
+            ECmp _ _ x y -> (<>) <$> recExpr rec () x <*> recExpr rec () y
+            ESelect _ c t f -> (\a b d -> a <> b <> d) <$> recExpr rec () c <*> recExpr rec () t <*> recExpr rec () f
+            EIf _ c t f -> (\a b d -> a <> b <> d) <$> recExpr rec () c <*> recExpr rec () t <*> recExpr rec () f
+            ELet _ _ r b -> (<>) <$> recExpr rec () r <*> recExpr rec () b
+            ECast _ x -> recExpr rec () x
+            ERealPart _ x -> recExpr rec () x
+            EImagPart _ x -> recExpr rec () x
+            EMkComplex _ r i -> (<>) <$> recExpr rec () r <*> recExpr rec () i
+            EIndex _ _ ix -> (ExprStats 1 (ixHasSwap ix) False False <>) <$> recIx rec () ix
+            EReduce _ _ _ _ b -> (ExprStats 0 False True False <>) <$> recExpr rec () b
+            ERunSTScalar _ (STProgram stms (RawExprS res)) ->
+              (ExprStats 0 False (any stHasLoop stms) False <>) <$> recExpr rec () res
+            EScalarPrim _ _ args -> goHArgs rec args
+            EAnnotate _ _ x -> recExpr rec () x
+            EGuardedAffine _ _ ix _ b ->
+              (\a d -> ExprStats 0 False False True <> a <> d) <$> recIx rec () ix <*> recExpr rec () b
+            _ -> pure mempty,
+          dfIx = \rec () -> \case
+            RIxPair a b -> (<>) <$> recIx rec () a <*> recIx rec () b
+            RIxFst p -> recIx rec () p
+            RIxSnd p -> recIx rec () p
+            RIxInL _ a -> recIx rec () a
+            RIxInR _ b -> recIx rec () b
+            RIxTag _ a -> recIx rec () a
+            RIxUntag a -> recIx rec () a
+            RIxApplyIso _ a -> recIx rec () a
+            RIxApplyPrism _ a -> recIx rec () a
+            RIxFromOrd _ e -> recExpr rec () e
+            _ -> pure mempty
+        }
+    goHArgs :: forall s m n0 ts. (Applicative m) => DagRec s () ExprStats m -> HExprArgs n0 ts -> m ExprStats
+    goHArgs _ HANil = pure mempty
+    goHArgs rec (HACons e rest) = (<>) <$> recExpr rec () e <*> goHArgs rec rest
+    stHasLoop :: STStmt m -> Bool
     stHasLoop = \case
       STFor {} -> True
       STWhile {} -> True
@@ -1426,25 +1512,7 @@ scanExpr = \case
       STWhen _ b -> any stHasLoop b
       _ -> False
 
-scanHArgs :: HExprArgs ts -> ExprStats
-scanHArgs HANil = mempty
-scanHArgs (HACons e rest) = scanExpr e <> scanHArgs rest
-
-scanIx :: IxExpr k -> ExprStats
-scanIx = \case
-  RIxPair a b -> scanIx a <> scanIx b
-  RIxFst p -> scanIx p
-  RIxSnd p -> scanIx p
-  RIxInL _ a -> scanIx a
-  RIxInR _ b -> scanIx b
-  RIxTag _ a -> scanIx a
-  RIxUntag a -> scanIx a
-  RIxApplyIso _ a -> scanIx a
-  RIxApplyPrism _ a -> scanIx a
-  RIxFromOrd _ e -> scanExpr e
-  _ -> mempty
-
-ixHasSwap :: IxExpr k -> Bool
+ixHasSwap :: RawIx n k -> Bool
 ixHasSwap = \case
   RIxApplyIso iso inner -> isoHasSwap iso || ixHasSwap inner
   RIxPair a b -> ixHasSwap a || ixHasSwap b

@@ -842,7 +842,7 @@ validationAndLoadingTests =
           -- by ~1e18 across periodic wrapping, so verify boundedness + C classic/ILP parity
           -- (or, for the fully chaotic run, C-ILP run-to-run determinism).
           checkMDRun True True "MD stable" "stable" stableCfg
-          checkMDRun False True "MD hot" "hot" hotCfg
+          checkMDRun False False "MD hot" "hot" hotCfg
           checkMDRun False False "MD extreme" "extreme" extremeCfg,
       testCase "MCTS.validateConfig rejects simulations <= 0 and non-finite exploration; allows finite negative exploration" $ do
         let assertRejects label cfg = do

@@ -29,7 +29,9 @@ module Janus.Tensor.Bench.BLIS
   ( -- * Choice & Result Types
     BLISTuneChoice (..),
     BLISKernelResult (..),
+    BLISBenchSuite (..),
     blisContractionChoiceSpace,
+    blisLargeContractionChoiceSpace,
     blisElementwiseChoiceSpace,
     blisParallelChoiceSpace,
     describeBLISChoice,
@@ -37,6 +39,7 @@ module Janus.Tensor.Bench.BLIS
     -- * Full Suite & Single-Kernel Runners (Saves Selections via `saveSelection`)
     defaultBLISBenchConfig,
     tuneAllBLISKernels,
+    tuneBLISKernelsForSuite,
     tuneBLISGemmFloatQuick,
     loadBLISSelection,
     formatBLISSummaryCSV,
@@ -146,6 +149,16 @@ data BLISTuneChoice = BLISTuneChoice
   }
   deriving stock (Eq, Ord, Show, Generic)
 
+-- | Selector for which subset of the BLIS kernel benchmark suite to run.
+data BLISBenchSuite
+  = -- | Original 12 small/medium baseline kernels.
+    BLISSuiteSmall
+  | -- | Large & XLarge kernels up through 2048x2048 and 4096x4096 square matrices.
+    BLISSuiteLarge
+  | -- | Both small baseline and large/xlarge suites.
+    BLISSuiteAll
+  deriving stock (Eq, Ord, Show, Read, Enum, Bounded, Generic)
+
 -- | Summary report for a tuned BLIS kernel benchmark.
 data BLISKernelResult = BLISKernelResult
   { bkrName :: !String,
@@ -214,6 +227,24 @@ blisContractionChoiceSpace cpu topK cd =
           [] -> []
       allC = parChoices <> serChoice
    in simpleChoiceSpace [implWithId (btcId c) (describeBLISChoice c) c | c <- allC]
+
+-- | Build a parallel-only 'ChoiceSpace' of top-@K@ Phase-3 BLIS contraction
+-- schedules for large matrices (@N >= 2048@) where serial execution is
+-- non-competitive.
+blisLargeContractionChoiceSpace ::
+  CPUProfile ->
+  Int ->
+  ContractionDims ->
+  ChoiceSpace (SimpleChoice BLISTuneChoice)
+blisLargeContractionChoiceSpace cpu topK cd =
+  let p3Cfg = defaultPhase3Config (HWProfileCPU cpu)
+      rawTop = map snd (solvePhase3CPUContractionTopK p3Cfg cpu (max 1 topK) cd)
+      dedup = nubBy (\a b -> cmsRegTile a == cmsRegTile b && cmsTileL1 a == cmsTileL1 b && cmsTileL2 a == cmsTileL2 b && cmsTileL3 a == cmsTileL3 b && cmsUnroll a == cmsUnroll b) rawTop
+      parChoices =
+        [ BLISTuneChoice ("p3_k" <> show idx <> "_par") s True
+          | (idx, s) <- zip [1 :: Int ..] dedup
+        ]
+   in simpleChoiceSpace [implWithId (btcId c) (describeBLISChoice c) c | c <- parChoices]
 
 -- | Build a 'ChoiceSpace' of Phase-3 L1-tile / traversal / parallel candidates
 -- for tiled 2D transpose ('lowerTiledTransposeCPUWithIO').
@@ -381,7 +412,13 @@ tuneBinaryBLISKernel buildCfg benchCfg cpu outDir kName kFamily flops bytes nA n
   saveSelection selPath winner
   let SimpleChoice (Identity winChoice) = selChoices winner
       winCfg = mkBLISCompileConfig cpu winChoice
-      wallIters = if flops >= 1.0e7 then 20 else if flops >= 1.0e6 then 100 else 500
+      wallIters
+        | flops >= 5.0e10 = 1
+        | flops >= 5.0e9 = 3
+        | flops >= 5.0e8 = 6
+        | flops >= 1.0e7 = 20
+        | flops >= 1.0e6 = 100
+        | otherwise = 500
   medMs <- measureWinnerWallMs buildCfg wallIters $ \nRunsE -> withJanusType @a @BLISHostE $ do
     bufA <- allocAlignedArray @a nA
     bufB <- allocAlignedArray @a nB
@@ -472,7 +509,12 @@ tuneUnaryBLISKernel buildCfg benchCfg cpu outDir kName kFamily flops bytes nA nC
   saveSelection selPath winner
   let SimpleChoice (Identity winChoice) = selChoices winner
       winCfg = mkBLISCompileConfig cpu winChoice
-  medMs <- measureWinnerWallMs buildCfg 300 $ \nRunsE -> withJanusType @a @BLISHostE $ do
+      wallIters
+        | bytes >= 1.0e8 = 5
+        | bytes >= 1.0e7 = 15
+        | bytes >= 2.0e6 = 50
+        | otherwise = 300
+  medMs <- measureWinnerWallMs buildCfg wallIters $ \nRunsE -> withJanusType @a @BLISHostE $ do
     bufA <- allocAlignedArray @a nA
     bufC <- allocAlignedArray @a nC
     rangeM 0 (fromIntegral nA) $ \idx -> pokeElemOff bufA (initFn 1) idx
@@ -552,17 +594,48 @@ tuneBLISGemmFloatQuick buildCfg cpu outDir = do
       space
   pure (res, space)
 
--- | Tune ALL 6 CPU BLIS kernel families (12 kernels) via "Janus.Bench",
--- save every winning 'ChoiceSelection' to @<outDir>/<kernel>.sel@ via
--- 'saveSelection', and write @<outDir>/blis_summary.csv@.
+-- | Tune ALL CPU BLIS kernel families (both small baseline and large/xlarge
+-- suites up through 2048x2048 and 4096x4096) via "Janus.Bench", save every
+-- winning 'ChoiceSelection' to @<outDir>/<kernel>.sel@, and write
+-- @<outDir>/blis_summary.csv@.
 tuneAllBLISKernels ::
   CBuildConfig ->
   BenchConfig ->
   CPUProfile ->
   FilePath ->
   IO [BLISKernelResult]
-tuneAllBLISKernels buildCfg benchCfg cpu outDir = do
+tuneAllBLISKernels buildCfg benchCfg cpu outDir =
+  tuneBLISKernelsForSuite BLISSuiteAll buildCfg benchCfg cpu outDir
+
+-- | Tune the requested 'BLISBenchSuite' (@small@, @large@, or @all@).
+tuneBLISKernelsForSuite ::
+  BLISBenchSuite ->
+  CBuildConfig ->
+  BenchConfig ->
+  CPUProfile ->
+  FilePath ->
+  IO [BLISKernelResult]
+tuneBLISKernelsForSuite suite buildCfg benchCfg cpu outDir = do
   createDirectoryIfMissing True outDir
+  smallResults <-
+    if suite == BLISSuiteSmall || suite == BLISSuiteAll
+      then tuneSmallBLISKernels buildCfg benchCfg cpu outDir
+      else pure []
+  largeResults <-
+    if suite == BLISSuiteLarge || suite == BLISSuiteAll
+      then tuneLargeBLISKernels buildCfg benchCfg cpu outDir
+      else pure []
+  let results = smallResults <> largeResults
+  writeFile (outDir </> "blis_summary.csv") (formatBLISSummaryCSV results)
+  pure results
+
+tuneSmallBLISKernels ::
+  CBuildConfig ->
+  BenchConfig ->
+  CPUProfile ->
+  FilePath ->
+  IO [BLISKernelResult]
+tuneSmallBLISKernels buildCfg benchCfg cpu outDir = do
 
   -- Family 1a: runBLISSIMD Float GEMM (256x256x256)
   (rGemmF32, _, _) <-
@@ -826,22 +899,238 @@ tuneAllBLISKernels buildCfg benchCfg cpu outDir = do
       transposeTab
       (blisElementwiseChoiceSpace cpu 4 transpEp)
 
-  let results =
-        [ rGemmF32,
-          rGemmF64,
-          rBatchF32,
-          rDotF32,
-          rGemvF64,
-          rGevmF64,
-          rCpxGemm,
-          rCpxDot,
-          rCpxGemv,
-          rTrace,
-          rTrop,
-          rTransp
-        ]
-  writeFile (outDir </> "blis_summary.csv") (formatBLISSummaryCSV results)
-  pure results
+  pure
+    [ rGemmF32,
+      rGemmF64,
+      rBatchF32,
+      rDotF32,
+      rGemvF64,
+      rGevmF64,
+      rCpxGemm,
+      rCpxDot,
+      rCpxGemv,
+      rTrace,
+      rTrop,
+      rTransp
+    ]
+
+-- | Large and XLarge BLIS kernel suite up through 2048x2048 and 4096x4096
+-- square matrices (GEMM f32/f64, rectangular GEMM, batched GEMM, Dot 1M,
+-- GEMV/GEVM 1024..4096, Complex GEMM 256/512, Tropical 256, Transpose 1024..4096).
+tuneLargeBLISKernels ::
+  CBuildConfig ->
+  BenchConfig ->
+  CPUProfile ->
+  FilePath ->
+  IO [BLISKernelResult]
+tuneLargeBLISKernels buildCfg benchCfg cpu outDir = do
+  let largeCfg =
+        benchCfg
+          { benchWarmupIters = 1,
+            benchSamples = 5,
+            benchBootstrapDraws = 50,
+            benchMinBatchTicks = 100000
+          }
+      xlargeCfg =
+        benchCfg
+          { benchWarmupIters = 1,
+            benchSamples = 3,
+            benchBootstrapDraws = 40,
+            benchMinBatchTicks = 100000
+          }
+      parOnlyChoiceSpace =
+        let s4 = (defaultCPUMicroSchedule 1) {cmsUnroll = [(0, 4)]}
+            cands =
+              [ BLISTuneChoice "par_u4" s4 True,
+                BLISTuneChoice "par_u1" ((defaultCPUMicroSchedule 1) {cmsUnroll = [(0, 1)]}) True
+              ]
+         in simpleChoiceSpace [implWithId (btcId c) (describeBLISChoice c) c | c <- cands]
+
+  -- Large Square Float GEMMs: 512, 1024, 2048, 4096
+  (rGemmF32_512, _, _) <-
+    tuneBinaryBLISKernel @(IxProd (IxFin 512) (IxFin 512)) @(IxProd (IxFin 512) (IxFin 512)) @(IxProd (IxFin 512) (IxFin 512)) @Float
+      buildCfg largeCfg cpu outDir "blis_gemm_f32_512" "runBLISSIMD"
+      (2.0 * 512 * 512 * 512) (3.0 * 512 * 512 * 4) (512 * 512) (512 * 512) (512 * 512)
+      (\k -> fromIntegral k * 0.125) matmul
+      (blisLargeContractionChoiceSpace cpu 3 (ContractionDims 1 512 512 512 4 "f32" True False False))
+
+  (rGemmF32_1024, _, _) <-
+    tuneBinaryBLISKernel @(IxProd (IxFin 1024) (IxFin 1024)) @(IxProd (IxFin 1024) (IxFin 1024)) @(IxProd (IxFin 1024) (IxFin 1024)) @Float
+      buildCfg largeCfg cpu outDir "blis_gemm_f32_1024" "runBLISSIMD"
+      (2.0 * 1024 * 1024 * 1024) (3.0 * 1024 * 1024 * 4) (1024 * 1024) (1024 * 1024) (1024 * 1024)
+      (\k -> fromIntegral k * 0.125) matmul
+      (blisLargeContractionChoiceSpace cpu 3 (ContractionDims 1 1024 1024 1024 4 "f32" True False False))
+
+  (rGemmF32_2048, _, _) <-
+    tuneBinaryBLISKernel @(IxProd (IxFin 2048) (IxFin 2048)) @(IxProd (IxFin 2048) (IxFin 2048)) @(IxProd (IxFin 2048) (IxFin 2048)) @Float
+      buildCfg xlargeCfg cpu outDir "blis_gemm_f32_2048" "runBLISSIMD"
+      (2.0 * 2048 * 2048 * 2048) (3.0 * 2048 * 2048 * 4) (2048 * 2048) (2048 * 2048) (2048 * 2048)
+      (\k -> fromIntegral k * 0.125) matmul
+      (blisLargeContractionChoiceSpace cpu 2 (ContractionDims 1 2048 2048 2048 4 "f32" True False False))
+
+  (rGemmF32_4096, _, _) <-
+    tuneBinaryBLISKernel @(IxProd (IxFin 4096) (IxFin 4096)) @(IxProd (IxFin 4096) (IxFin 4096)) @(IxProd (IxFin 4096) (IxFin 4096)) @Float
+      buildCfg xlargeCfg cpu outDir "blis_gemm_f32_4096" "runBLISSIMD"
+      (2.0 * 4096 * 4096 * 4096) (3.0 * 4096 * 4096 * 4) (4096 * 4096) (4096 * 4096) (4096 * 4096)
+      (\k -> fromIntegral k * 0.125) matmul
+      (blisLargeContractionChoiceSpace cpu 2 (ContractionDims 1 4096 4096 4096 4 "f32" True False False))
+
+  -- Large Square Double GEMMs: 512, 1024, 2048, 4096
+  (rGemmF64_512, _, _) <-
+    tuneBinaryBLISKernel @(IxProd (IxFin 512) (IxFin 512)) @(IxProd (IxFin 512) (IxFin 512)) @(IxProd (IxFin 512) (IxFin 512)) @Double
+      buildCfg largeCfg cpu outDir "blis_gemm_f64_512" "runBLISSIMD"
+      (2.0 * 512 * 512 * 512) (3.0 * 512 * 512 * 8) (512 * 512) (512 * 512) (512 * 512)
+      (\k -> fromIntegral k * 0.125) matmul
+      (blisLargeContractionChoiceSpace cpu 3 (ContractionDims 1 512 512 512 8 "f64" True False False))
+
+  (rGemmF64_1024, _, _) <-
+    tuneBinaryBLISKernel @(IxProd (IxFin 1024) (IxFin 1024)) @(IxProd (IxFin 1024) (IxFin 1024)) @(IxProd (IxFin 1024) (IxFin 1024)) @Double
+      buildCfg largeCfg cpu outDir "blis_gemm_f64_1024" "runBLISSIMD"
+      (2.0 * 1024 * 1024 * 1024) (3.0 * 1024 * 1024 * 8) (1024 * 1024) (1024 * 1024) (1024 * 1024)
+      (\k -> fromIntegral k * 0.125) matmul
+      (blisLargeContractionChoiceSpace cpu 3 (ContractionDims 1 1024 1024 1024 8 "f64" True False False))
+
+  (rGemmF64_2048, _, _) <-
+    tuneBinaryBLISKernel @(IxProd (IxFin 2048) (IxFin 2048)) @(IxProd (IxFin 2048) (IxFin 2048)) @(IxProd (IxFin 2048) (IxFin 2048)) @Double
+      buildCfg xlargeCfg cpu outDir "blis_gemm_f64_2048" "runBLISSIMD"
+      (2.0 * 2048 * 2048 * 2048) (3.0 * 2048 * 2048 * 8) (2048 * 2048) (2048 * 2048) (2048 * 2048)
+      (\k -> fromIntegral k * 0.125) matmul
+      (blisLargeContractionChoiceSpace cpu 2 (ContractionDims 1 2048 2048 2048 8 "f64" True False False))
+
+  (rGemmF64_4096, _, _) <-
+    tuneBinaryBLISKernel @(IxProd (IxFin 4096) (IxFin 4096)) @(IxProd (IxFin 4096) (IxFin 4096)) @(IxProd (IxFin 4096) (IxFin 4096)) @Double
+      buildCfg xlargeCfg cpu outDir "blis_gemm_f64_4096" "runBLISSIMD"
+      (2.0 * 4096 * 4096 * 4096) (3.0 * 4096 * 4096 * 8) (4096 * 4096) (4096 * 4096) (4096 * 4096)
+      (\k -> fromIntegral k * 0.125) matmul
+      (blisLargeContractionChoiceSpace cpu 2 (ContractionDims 1 4096 4096 4096 8 "f64" True False False))
+
+  -- Rectangular GEMM (1024x256 * 256x1024 Float)
+  (rGemmRectF32, _, _) <-
+    tuneBinaryBLISKernel @(IxProd (IxFin 1024) (IxFin 256)) @(IxProd (IxFin 256) (IxFin 1024)) @(IxProd (IxFin 1024) (IxFin 1024)) @Float
+      buildCfg largeCfg cpu outDir "blis_gemm_f32_1024x256x1024" "runBLISSIMD"
+      (2.0 * 1024 * 1024 * 256) ((1024 * 256 + 256 * 1024 + 1024 * 1024) * 4) (1024 * 256) (256 * 1024) (1024 * 1024)
+      (\k -> fromIntegral k * 0.125) matmul
+      (blisLargeContractionChoiceSpace cpu 3 (ContractionDims 1 1024 1024 256 4 "f32" True False False))
+
+  -- Large Batched GEMM (16 x 128x128x128 Float)
+  let batched16x128 ::
+        Tab (IxProd (IxFin 16) (IxProd (IxFin 128) (IxFin 128))) (Expr Float) ->
+        Tab (IxProd (IxFin 16) (IxProd (IxFin 128) (IxFin 128))) (Expr Float) ->
+        Tab (IxProd (IxFin 16) (IxProd (IxFin 128) (IxFin 128))) (Expr Float)
+      batched16x128 a b =
+        forIx $ \(IxPair batch (IxPair i j)) ->
+          sumIx @(IxFin 128) (\k -> (a ! IxPair batch (IxPair i k)) * (b ! IxPair batch (IxPair k j)))
+  (rBatch16x128, _, _) <-
+    tuneBinaryBLISKernel buildCfg largeCfg cpu outDir "blis_batched_gemm_f32_16x128" "runBLISSIMD"
+      (16.0 * 2.0 * 128 * 128 * 128) (16.0 * 3.0 * 128 * 128 * 4)
+      (16 * 128 * 128) (16 * 128 * 128) (16 * 128 * 128)
+      (\k -> fromIntegral k * 0.25) batched16x128
+      (blisLargeContractionChoiceSpace cpu 3 (ContractionDims 16 128 128 128 4 "f32" True False False))
+
+  -- Large Dot (1M Float), GEMV/GEVM (1024, 2048, 4096 Double)
+  let dot1M :: Tab (IxFin 1048576) (Expr Float) -> Tab (IxFin 1048576) (Expr Float) -> Tab (IxFin 1) (Expr Float)
+      dot1M x y = forIx (\_ -> dot x y)
+  (rDot1M, _, _) <-
+    tuneBinaryBLISKernel buildCfg largeCfg cpu outDir "blis_dot_f32_1m" "runBLISDotReal"
+      (2.0 * 1048576) (2.0 * 1048576 * 4) 1048576 1048576 1
+      (\k -> fromIntegral k * 0.01) dot1M parOnlyChoiceSpace
+
+  (rGemv1024, _, _) <-
+    tuneBinaryBLISKernel @(IxProd (IxFin 1024) (IxFin 1024)) @(IxFin 1024) @(IxFin 1024) @Double
+      buildCfg largeCfg cpu outDir "blis_gemv_f64_1024" "runBLISGemvReal"
+      (2.0 * 1024 * 1024) ((1024 * 1024 + 2 * 1024) * 8) (1024 * 1024) 1024 1024
+      (\k -> fromIntegral k * 0.1) matvec parOnlyChoiceSpace
+
+  (rGemv2048, _, _) <-
+    tuneBinaryBLISKernel @(IxProd (IxFin 2048) (IxFin 2048)) @(IxFin 2048) @(IxFin 2048) @Double
+      buildCfg largeCfg cpu outDir "blis_gemv_f64_2048" "runBLISGemvReal"
+      (2.0 * 2048 * 2048) ((2048 * 2048 + 2 * 2048) * 8) (2048 * 2048) 2048 2048
+      (\k -> fromIntegral k * 0.1) matvec parOnlyChoiceSpace
+
+  (rGemv4096, _, _) <-
+    tuneBinaryBLISKernel @(IxProd (IxFin 4096) (IxFin 4096)) @(IxFin 4096) @(IxFin 4096) @Double
+      buildCfg xlargeCfg cpu outDir "blis_gemv_f64_4096" "runBLISGemvReal"
+      (2.0 * 4096 * 4096) ((4096 * 4096 + 2 * 4096) * 8) (4096 * 4096) 4096 4096
+      (\k -> fromIntegral k * 0.1) matvec parOnlyChoiceSpace
+
+  (rGevm1024, _, _) <-
+    tuneBinaryBLISKernel @(IxFin 1024) @(IxProd (IxFin 1024) (IxFin 1024)) @(IxFin 1024) @Double
+      buildCfg largeCfg cpu outDir "blis_gevm_f64_1024" "runBLISGevmReal"
+      (2.0 * 1024 * 1024) ((1024 * 1024 + 2 * 1024) * 8) 1024 (1024 * 1024) 1024
+      (\k -> fromIntegral k * 0.1) vecmat parOnlyChoiceSpace
+
+  -- Complex GEMM 256, 512 (Complex Double)
+  (rCpxGemm256, _, _) <-
+    tuneBinaryBLISKernel @(IxProd (IxFin 256) (IxFin 256)) @(IxProd (IxFin 256) (IxFin 256)) @(IxProd (IxFin 256) (IxFin 256)) @(Complex Double)
+      buildCfg largeCfg cpu outDir "blis_complex_gemm_c64_256" "runBLISComplexContract"
+      (8.0 * 256 * 256 * 256) (3.0 * 256 * 256 * 16) (256 * 256) (256 * 256) (256 * 256)
+      (\k -> fromIntegral k * inject (0.1 :+ 0.05)) matmul
+      (blisLargeContractionChoiceSpace cpu 2 (ContractionDims 1 256 256 256 16 "cf64" True False False))
+
+  (rCpxGemm512, _, _) <-
+    tuneBinaryBLISKernel @(IxProd (IxFin 512) (IxFin 512)) @(IxProd (IxFin 512) (IxFin 512)) @(IxProd (IxFin 512) (IxFin 512)) @(Complex Double)
+      buildCfg xlargeCfg cpu outDir "blis_complex_gemm_c64_512" "runBLISComplexContract"
+      (8.0 * 512 * 512 * 512) (3.0 * 512 * 512 * 16) (512 * 512) (512 * 512) (512 * 512)
+      (\k -> fromIntegral k * inject (0.1 :+ 0.05)) matmul
+      (blisLargeContractionChoiceSpace cpu 2 (ContractionDims 1 512 512 512 16 "cf64" True False False))
+
+  -- Tropical GEMM 256 (TropicalMaxSR Double)
+  let tropGemm256 ::
+        Tab (IxProd (IxFin 256) (IxFin 256)) (Expr Double) ->
+        Tab (IxProd (IxFin 256) (IxFin 256)) (Expr Double) ->
+        Tab (IxProd (IxFin 256) (IxFin 256)) (Expr Double)
+      tropGemm256 a b =
+        contractWith @TropicalMaxSR $ \i j ->
+          sumOver $ \k -> ind a i k .* ind b k j
+  (rTrop256, _, _) <-
+    tuneBinaryBLISKernel buildCfg largeCfg cpu outDir "blis_semiring_tropical_256" "lowerBLISContractGenericWithIO"
+      (2.0 * 256 * 256 * 256) (3.0 * 256 * 256 * 8) (256 * 256) (256 * 256) (256 * 256)
+      (\k -> fromIntegral k * 0.25) tropGemm256
+      (blisLargeContractionChoiceSpace cpu 2 (ContractionDims 1 256 256 256 8 "f64" False False False))
+
+  -- Large Tiled Transposes: 1024, 2048, 4096 (Double)
+  let transpSpace d = blisElementwiseChoiceSpace cpu 3 (ElementwiseProfile [d, d] 8 "f64" 1.0 1 1 True False False)
+  (rTransp1024, _, _) <-
+    tuneUnaryBLISKernel @(IxProd (IxFin 1024) (IxFin 1024)) @(IxProd (IxFin 1024) (IxFin 1024)) @Double
+      buildCfg largeCfg cpu outDir "blis_transpose_f64_1024" "lowerTiledTransposeCPUWithIO"
+      0.0 (2.0 * 1024 * 1024 * 8) (1024 * 1024) (1024 * 1024)
+      (\k -> fromIntegral k * 0.25) transposeTab (transpSpace 1024)
+
+  (rTransp2048, _, _) <-
+    tuneUnaryBLISKernel @(IxProd (IxFin 2048) (IxFin 2048)) @(IxProd (IxFin 2048) (IxFin 2048)) @Double
+      buildCfg largeCfg cpu outDir "blis_transpose_f64_2048" "lowerTiledTransposeCPUWithIO"
+      0.0 (2.0 * 2048 * 2048 * 8) (2048 * 2048) (2048 * 2048)
+      (\k -> fromIntegral k * 0.25) transposeTab (transpSpace 2048)
+
+  (rTransp4096, _, _) <-
+    tuneUnaryBLISKernel @(IxProd (IxFin 4096) (IxFin 4096)) @(IxProd (IxFin 4096) (IxFin 4096)) @Double
+      buildCfg xlargeCfg cpu outDir "blis_transpose_f64_4096" "lowerTiledTransposeCPUWithIO"
+      0.0 (2.0 * 4096 * 4096 * 8) (4096 * 4096) (4096 * 4096)
+      (\k -> fromIntegral k * 0.25) transposeTab (transpSpace 4096)
+
+  pure
+    [ rGemmF32_512,
+      rGemmF32_1024,
+      rGemmF32_2048,
+      rGemmF32_4096,
+      rGemmF64_512,
+      rGemmF64_1024,
+      rGemmF64_2048,
+      rGemmF64_4096,
+      rGemmRectF32,
+      rBatch16x128,
+      rDot1M,
+      rGemv1024,
+      rGemv2048,
+      rGemv4096,
+      rGevm1024,
+      rCpxGemm256,
+      rCpxGemm512,
+      rTrop256,
+      rTransp1024,
+      rTransp2048,
+      rTransp4096
+    ]
 
 formatBLISSummaryCSV :: [BLISKernelResult] -> String
 formatBLISSummaryCSV rs =

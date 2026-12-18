@@ -78,8 +78,15 @@ import Janus.Tensor.Compile.Schedule
     stStmtsExtraBytesWithSkip,
   )
 import Janus.Tensor.Contract.Plan (defaultPlanConfig)
+import Janus.Tensor.Foil
+  ( emptyScope,
+    nameId,
+    nameOf,
+    sinkName,
+    withFresh,
+  )
 import Janus.Tensor.IR
-  ( IxExpr (..),
+  ( RawIx (..),
     RawNode (NRunST),
     STProgram (..),
     ScalarBinOp (..),
@@ -89,6 +96,7 @@ import Janus.Tensor.IR
     mkInput,
     mkLit,
     mkReduce,
+    sinkClosedNode,
   )
 import Janus.Tensor.Index (IxDyn, IxKind (..), SIx (SIxProd), bindDim, emptyDimEnv, six)
 import Janus.Tensor.Lower.CPU
@@ -163,8 +171,8 @@ hprop_analyze_st_mtab_plan_sound = withTests 120 . property $ do
   stSpec <- forAll genSTProgSpec
   let raw = compileSTProgSpec stSpec
   case raw of
-    NRunST d _ (STProgram stms resId) -> do
-      let plan = analyzeSTMTabPlan stms (IM.singleton resId d)
+    NRunST d _ (STProgram stms resNm) -> do
+      let plan = analyzeSTMTabPlan stms (IM.singleton (nameId resNm) d)
           exFull = stStmtsExtraBytes emptyDimEnv stms
           skipIds = IS.union (stmpReadOnlyIds plan) (IM.keysSet (stmpDirectOutIds plan))
           exSkip = stStmtsExtraBytesWithSkip emptyDimEnv skipIds stms
@@ -343,9 +351,16 @@ hprop_multi_output_remat_and_dynamic_shapes = withTests 40 . property $ do
       shMN = SIxProd shM shN
       dEnv = bindDim "M" nM (bindDim "N" nN emptyDimEnv)
       matIn = mkInput "mat" shMN
-      scaled = mkFor shMN 0 (mkBinOp BAdd (mkBinOp BMul (mkIndex matIn (RIxVar 0 shMN)) (mkLit (1.5 :: Double))) (mkLit (0.25 :: Double)))
-      rowSum = mkFor shM 0 (mkReduce (reifyMonoidChoice MonSum) shN 1 (mkIndex scaled (RIxPair (RIxVar 0 shM) (RIxVar 1 shN))))
-      dynRaw = mkFor shMN 0 (mkBinOp BSub (mkIndex scaled (RIxVar 0 shMN)) (mkBinOp BMul (mkLit (0.1 :: Double)) (mkIndex rowSum (RIxFst (RIxVar 0 shMN)))))
+      scaled =
+        withFresh emptyScope $ \b0 _ ->
+          mkFor shMN b0 (mkBinOp BAdd (mkBinOp BMul (mkIndex (sinkClosedNode matIn) (RIxVar (nameOf b0) shMN)) (mkLit (1.5 :: Double))) (mkLit (0.25 :: Double)))
+      rowSum =
+        withFresh emptyScope $ \b0 sc1 ->
+          withFresh sc1 $ \b1 _ ->
+            mkFor shM b0 (mkReduce (reifyMonoidChoice MonSum) shN b1 (mkIndex (sinkClosedNode scaled) (RIxPair (RIxVar (sinkName (nameOf b0)) shM) (RIxVar (nameOf b1) shN))))
+      dynRaw =
+        withFresh emptyScope $ \b0 _ ->
+          mkFor shMN b0 (mkBinOp BSub (mkIndex (sinkClosedNode scaled) (RIxVar (nameOf b0) shMN)) (mkBinOp BMul (mkLit (0.1 :: Double)) (mkIndex (sinkClosedNode rowSum) (RIxFst (RIxVar (nameOf b0) shMN)))))
       mVec = VS.generate (nM * nN) (\k -> fromIntegral (((k + seed) `mod` 9) - 4) * 0.25 :: Double)
       hInDyn = bindHostInput @(IxProd (IxDyn "M") (IxDyn "N")) "mat" mVec emptyHostInputs
       cpuCfg = defaultCompileConfig {ccILPConfig = defaultCPUILPConfig}

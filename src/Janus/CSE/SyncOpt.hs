@@ -57,6 +57,7 @@ import Janus.Backend.C.Target
     syncOptHintsKey,
   )
 import Janus.CSE.Types
+import Janus.Tensor.Compile.Algebra.Lattice (Topped (..), exactEq)
 import qualified Type.Reflection as TR
 
 --------------------------------------------------------------------------------
@@ -1026,16 +1027,18 @@ evalSymInt env = go (0 :: Int)
                 let cs = evalSymBool env cond
                     ts = go (d + 1) tE
                     fs = go (d + 1) fE
+                    tsT = toppedSymInt ts
+                    fsT = toppedSymInt fs
                  in cap $ case cs of
                       SBLt _ a _ b
-                        | a /= SIOther && b /= SIOther && ts == a && fs == b -> SIMin a b
-                        | a /= SIOther && b /= SIOther && ts == b && fs == a -> SIMax a b
+                        | exactEq tsT (toppedSymInt a) && exactEq fsT (toppedSymInt b) -> SIMin a b
+                        | exactEq tsT (toppedSymInt b) && exactEq fsT (toppedSymInt a) -> SIMax a b
                       SBLe _ a _ b
-                        | a /= SIOther && b /= SIOther && ts == a && fs == b -> SIMin a b
-                        | a /= SIOther && b /= SIOther && ts == b && fs == a -> SIMax a b
+                        | exactEq tsT (toppedSymInt a) && exactEq fsT (toppedSymInt b) -> SIMin a b
+                        | exactEq tsT (toppedSymInt b) && exactEq fsT (toppedSymInt a) -> SIMax a b
                       _
-                        | ts == SIConst 1 && fs == SIConst 0 -> SIIndicator cs
-                        | ts == SIConst 0 && fs == SIConst 1 -> SIIndicator (SBNot cs)
+                        | exactEq tsT (Exact (SIConst 1)) && exactEq fsT (Exact (SIConst 0)) -> SIIndicator cs
+                        | exactEq tsT (Exact (SIConst 0)) && exactEq fsT (Exact (SIConst 1)) -> SIIndicator (SBNot cs)
                         | otherwise -> SIOther
               ExpOp _ tag _ _ _ args _ -> case (tag, args) of
                 ("ExpIntegralCast.toIntegral", HCons x HNil) -> go d x
@@ -2318,15 +2321,21 @@ symBoolIsExact = \case
   where
     opExact mv si = symIntIsExact si || maybe False (const True) mv
 
+toppedSymInt :: SymInt -> Topped SymInt
+toppedSymInt si = if symIntIsExact si then Exact si else Top
+
+toppedSymBool :: SymBool -> Topped SymBool
+toppedSymBool sb = if symBoolIsExact sb then Exact sb else Top
+
 guardKeysOf :: AnaEnv -> CSEExp e Bool -> Set.Set GuardKey
 guardKeysOf env condE
   | emHasTrapOrFix (expMeta condE) = Set.empty
   | otherwise =
       let sVar = maybe Set.empty (Set.singleton . GKVar) (varKeyOfExp condE)
-          sSym = case evalSymBool env condE of
-            SBConst _ -> Set.empty
-            sb | symBoolIsExact sb -> Set.singleton (GKSym sb)
-            _ -> Set.empty
+          sSym = case toppedSymBool (evalSymBool env condE) of
+            Exact (SBConst _) -> Set.empty
+            Exact sb -> Set.singleton (GKSym sb)
+            Top -> Set.empty
        in Set.union sVar sSym
 
 samePureGuard :: AnaEnv -> CSEExp e Bool -> AnaEnv -> CSEExp e Bool -> Bool

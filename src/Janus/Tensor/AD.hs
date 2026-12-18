@@ -76,7 +76,8 @@ import Janus.Tensor.AD.Reverse
 import Janus.Tensor.AD.Types
 import Janus.Tensor.Algebra (TensorScalar)
 import Janus.Tensor.DSL (forIx, inputTab, ixOrd, lit, select, (!), (.==))
-import Janus.Tensor.IR (Expr, IxExpr (..), RawNode, Tab, buildNode, materialize, mkCmp, mkFor, mkLit, mkOrd, mkSelect, ScalarCmpOp (..))
+import Janus.Tensor.Foil (S (VoidS), emptyScope, nameOf, withFresh)
+import Janus.Tensor.IR (Expr, RawIx (..), RawNode, ScalarCmpOp (..), Tab, buildNode, evalIxExpr, materialize, mkCmp, mkExprOpen, mkFor, mkIndex, mkLit, mkOrd, mkSelect)
 import Janus.Tensor.Index (IxKind (..), IxSet (..), eqSIx, sixStaticSize)
 
 -- | Forward-over-Reverse Hessian-vector product @H_f(x) * v@ in O(1) passes
@@ -189,7 +190,7 @@ hessianDiag f x =
     diagLeaf used1 replMap _ = do
       pairs <- get
       case pairs of
-        ((nmI, SomeRawNodeAny shG (gNode :: RawNode iG sG)) : rest) -> do
+        ((nmI, SomeRawNodeAny shG (gNode :: RawNode VoidS iG sG)) : rest) -> do
           put rest
           case (eqT @s @sG, eqSIx (six @i) shG) of
             (Just Refl, Just Refl) ->
@@ -201,7 +202,8 @@ hessianDiag f x =
                in case sixStaticSize shI of
                     Just n ->
                       let oneHot c =
-                            mkFor shI 0 (mkSelect (mkCmp CEq (mkOrd (RIxVar 0 shI)) (mkLit (fromIntegral c :: Int64))) (mkLit 1) (mkLit 0)) :: RawNode i s
+                            withFresh emptyScope $ \bv _ ->
+                              mkFor shI bv (mkSelect (mkCmp CEq (mkOrd (RIxVar (nameOf bv) shI)) (mkLit (fromIntegral c :: Int64))) (mkLit 1) (mkLit 0)) :: RawNode VoidS i s
                           cols =
                             [ rawNodeToTab (substInputNodeHetero (Map.singleton nmV (SomeRawNodeAny shI (oneHot c))) dSym)
                               | c <- [0 .. n - 1]
@@ -216,9 +218,10 @@ hessianDiag f x =
                     Nothing ->
                       pure $
                         forIx @i $ \ix ->
-                          let basis = tabToRawNode (1 + maxVarInIx ix) (forIx @i (\k -> select (ixOrd k .== ixOrd ix) (1 :: Expr s) 0))
-                              col = rawNodeToTab (substInputNodeHetero (Map.singleton nmV (SomeRawNodeAny shI basis)) dSym)
-                           in col ! ix
+                          mkExprOpen $ \sc ->
+                            let basis = tabToRawNode sc (forIx @i (\k -> select (ixOrd k .== ixOrd ix) (1 :: Expr s) 0))
+                                col = substInputNodeOpen sc nmV shI basis dSym
+                             in mkIndex col (evalIxExpr sc ix)
             _ -> error "hessianDiag: internal gradient leaf shape/scalar mismatch"
         [] -> error "hessianDiag: internal leaf count mismatch"
 

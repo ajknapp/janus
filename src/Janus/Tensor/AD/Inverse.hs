@@ -89,7 +89,6 @@ import Janus.Tensor.AD.Forward
     substInputExpr,
     substInputNode,
     substInputNodeHetero,
-    substIxVarExpr,
   )
 import Janus.Tensor.AD.HKD
   ( ADArg (..),
@@ -136,38 +135,50 @@ import Janus.Tensor.DSL
     (.==),
     (.>),
   )
+import Janus.Tensor.Foil
+  ( Name,
+    NameBinder (..),
+    S (VoidS),
+    VarRole (..),
+    emptyScope,
+    nameId,
+    withFresh,
+  )
 import Janus.Tensor.IR
   ( Digest,
     Expr (..),
-    IxExpr (..),
     MonoidFastKind (..),
     MonoidSpec (..),
     RawExpr (..),
+    RawIx (..),
     RawNode (..),
     ScalarBinOp (..),
     Tab (..),
+    buildExpr,
     buildNode,
-    ixExprShape,
     materialize,
     mkAnnotateExpr,
     mkBinOp,
-    mkMkComplex,
     mkFor,
     mkIf,
     mkImagPart,
     mkIndex,
     mkLet,
     mkLit,
+    mkMkComplex,
     mkRealPart,
     mkReindex,
     mkSelect,
     mkShapeSize,
     mkUnOp,
     rawExprDigest,
+    rawIxShape,
     rawNodeDigest,
     rawNodeShape,
-    unExpr,
+    sinkClosedNode,
+    tryCloseNode,
   )
+import Janus.Tensor.Subst (substSingleIx)
 import Janus.Tensor.Index
   ( IxFin,
     IxKind (..),
@@ -234,12 +245,12 @@ tryBlockInverse ::
   (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
   Bool -> -- False = J^{-1} u, True = J^{-T} u
   Text.Text -> -- target input name
-  RawNode i a -> -- forward output node
-  RawNode i a -> -- vector u (same shape i)
-  Maybe (RawNode i a)
+  RawNode VoidS i a -> -- forward output node
+  RawNode VoidS i a -> -- vector u (same shape i)
+  Maybe (RawNode VoidS i a)
 tryBlockInverse isTranspose targetNm node u = go node u
   where
-    go :: forall j. (IxSet j) => RawNode j a -> RawNode j a -> Maybe (RawNode i a)
+    go :: forall j. (IxSet j) => RawNode VoidS j a -> RawNode VoidS j a -> Maybe (RawNode VoidS i a)
     go cur curU = case cur of
       NInput _ nm sh
         | nm == targetNm, Just Refl <- eqSIx (six @i) sh ->
@@ -249,28 +260,11 @@ tryBlockInverse isTranspose targetNm node u = go node u
       NReindex _ (MorphIso iso) inner ->
         case rawNodeShape inner of
           inSh ->
-            -- y[k] = x[iso(k)] => (P x)[k] = x[iso(k)]
-            -- P^{-1} u = P^T u = Reindex (invIso iso) u
-            -- P^{-T} u = P u   = Reindex iso u  (Wait: P is orthogonal so P^{-T} = P!)
-            -- Let's double-check carefully:
-            --   Forward: y = P x, so y[i] = x[iso(i)].
-            --   Reverse-Inverse (J^{-1} u): solve P v = u => v[iso(i)] = u[i] => v[j] = u[invIso(j)] = Reindex (invIso iso) u!
-            --   Forward-Inverse (J^{-T} u): solve P^T w = u => (P^T w)[j] = w[invIso(j)] = u[j] => w[i] = u[iso(i)]!
-            --   In Forward-Inverse we apply J_1^{-T} FIRST (to input u), then J_2^{-T}, ..., J_T^{-T}!
-            --   So for composition f = g . h, (J_g J_h)^{-T} = J_g^{-T} J_h^{-T}:
-            --   we recurse into h first to get w_h = J_h^{-T} u, then apply J_g^{-T} = Reindex (invIso? No, P)!
-            --   Wait: let's check both directions!
-            --   If isTranspose == False: (J_g J_h)^{-1} u = J_h^{-1} (J_g^{-1} u):
-            --     apply J_g^{-1} to curU, then recurse into inner!
-            --   If isTranspose == True:  (J_g J_h)^{-T} u = J_g^{-T} (J_h^{-T} u):
-            --     recurse into inner first to get innerRes, then apply J_g^{-T}!
-            --   Wait: the recursion below returns `RawNode i a` (input shape), so for `isTranspose == True`
-            --   we should apply `J_g^{-T}` on the way OUT of recursion (returning output shape `j`)!
             if not isTranspose
               then
                 let nextU = mkReindex (MorphIso (invIso iso)) curU
                  in withShapeIx inSh (go inner nextU)
-              else Nothing -- handled by goFwdInv below!
+              else Nothing -- handled by tryBlockForwardInverse below!
       NAssocScan _ mon _sh inner
         | not isTranspose, msFastKind mon == MonoidFastAdd ->
             -- y[t] = sum_{k <= t} z[k] => (L^{-1} u)[t] = u[t] - u[t-1] (parallel O(n)!)
@@ -282,9 +276,9 @@ tryBlockInverse isTranspose targetNm node u = go node u
                    in select isFirst (uTab ! ix) ((uTab ! ix) - (uTab ! prevIx))
                 nextU = buildNode (materialize diffTab)
              in go inner nextU
-      NFor _ sh v body
+      NFor _ sh b@(Binder v) body
         | not isTranspose ->
-            -- Check if body is a pure pointwise invertible map of a single `EIndex inner (IxVar v sh)`!
+            -- Check if body is a pure pointwise invertible map of a single `EIndex inner (RIxVar v sh)`!
             case findSinglePointwiseInner targetNm v sh body of
               Just (inner, isPureShift)
                 | Just Refl <- eqSIx sh (rawNodeShape inner) ->
@@ -293,9 +287,11 @@ tryBlockInverse isTranspose targetNm node u = go node u
                       else
                         -- Compute exact pointwise derivative df/dz via jvpNode with unit tangent on inner!
                         let innerNm = "__ad_inv_blk"
-                            bodyWithStub = replaceNodeInExpr (rawNodeDigest inner) (mkFor sh v (mkIndex (buildNode (materialize (inputTab @j @a innerNm))) (RIxVar v sh))) body
-                            stubNode = mkFor sh v bodyWithStub
-                            (_, dfNode0) = jvpNode (Map.singleton innerNm (RawNodeDyn sh (mkFor sh 0 (mkLit 1)))) stubNode
+                            stubIn = buildNode (materialize (inputTab @j @a innerNm))
+                            bodyWithStub = replaceNodeInExpr (rawNodeDigest inner) stubIn body
+                            stubNode = mkFor sh b bodyWithStub
+                            onesNode = withFresh emptyScope $ \b1 _ -> mkFor sh b1 (mkLit 1)
+                            (_, dfNode0) = jvpNode (Map.singleton innerNm (RawNodeDyn sh onesNode)) stubNode
                             dfNode = substInputNode (Map.singleton innerNm (RawNodeDyn sh inner)) dfNode0
                             dfTab = rawNodeToTab dfNode
                             uTab = rawNodeToTab curU
@@ -317,12 +313,12 @@ tryBlockForwardInverse ::
   forall i a.
   (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
   Text.Text ->
-  RawNode i a ->
-  RawNode i a ->
-  Maybe (RawNode i a)
+  RawNode VoidS i a ->
+  RawNode VoidS i a ->
+  Maybe (RawNode VoidS i a)
 tryBlockForwardInverse targetNm root uIn = go root
   where
-    go :: forall j. (IxSet j) => RawNode j a -> Maybe (RawNode j a)
+    go :: forall j. (IxSet j) => RawNode VoidS j a -> Maybe (RawNode VoidS j a)
     go cur = case cur of
       NInput _ nm sh
         | nm == targetNm, Just Refl <- eqSIx (six @i) sh ->
@@ -346,7 +342,7 @@ tryBlockForwardInverse targetNm root uIn = go root
                       nextIx = IxOrd @j (select isLast 0 (o + 1))
                    in select isLast (wTab ! ix) ((wTab ! ix) - (wTab ! nextIx))
             pure (buildNode (materialize diffTab))
-      NFor _ sh v body ->
+      NFor _ sh b@(Binder v) body ->
         case findSinglePointwiseInner targetNm v sh body of
           Just (inner, isPureShift)
             | Just Refl <- eqSIx sh (rawNodeShape inner) -> do
@@ -355,9 +351,11 @@ tryBlockForwardInverse targetNm root uIn = go root
                   then pure wInner
                   else
                     let innerNm = "__ad_inv_fblk"
-                        bodyWithStub = replaceNodeInExpr (rawNodeDigest inner) (mkFor sh v (mkIndex (buildNode (materialize (inputTab @j @a innerNm))) (RIxVar v sh))) body
-                        stubNode = mkFor sh v bodyWithStub
-                        (_, dfNode0) = jvpNode (Map.singleton innerNm (RawNodeDyn sh (mkFor sh 0 (mkLit 1)))) stubNode
+                        stubIn = buildNode (materialize (inputTab @j @a innerNm))
+                        bodyWithStub = replaceNodeInExpr (rawNodeDigest inner) stubIn body
+                        stubNode = mkFor sh b bodyWithStub
+                        onesNode = withFresh emptyScope $ \b1 _ -> mkFor sh b1 (mkLit 1)
+                        (_, dfNode0) = jvpNode (Map.singleton innerNm (RawNodeDyn sh onesNode)) stubNode
                         dfNode = substInputNode (Map.singleton innerNm (RawNodeDyn sh inner)) dfNode0
                         dfTab = rawNodeToTab dfNode
                         wTab = rawNodeToTab wInner
@@ -374,15 +372,15 @@ tryBlockForwardInverse targetNm root uIn = go root
     withShapeIx (SIxTagged _ a) k = withShapeIx a k
 
 -- | Check whether a 'NFor' body depends on @targetNm@ exclusively through a
--- single same-shape inner node indexed by @IxVar v sh@.
+-- single same-shape closed inner node indexed by @RIxVar v sh@.
 findSinglePointwiseInner ::
-  forall j a.
+  forall n j a.
   (TensorScalar a) =>
   Text.Text ->
-  Int ->
+  Name IxR n ->
   SIx j ->
-  RawExpr a ->
-  Maybe (RawNode j a, Bool)
+  RawExpr n a ->
+  Maybe (RawNode VoidS j a, Bool)
 findSinglePointwiseInner targetNm v sh body =
   case collectDepNodes body of
     [(n, isSameIx)]
@@ -390,9 +388,10 @@ findSinglePointwiseInner targetNm v sh body =
           Just (n, isPureTranslation body)
     _ -> Nothing
   where
-    hasTarget :: RawNode k b -> Bool
+    hasTarget :: forall m k b. RawNode m k b -> Bool
     hasTarget n = targetNm `elem` collectInputNamesNode n
 
+    isPureTranslation :: forall m b. RawExpr m b -> Bool
     isPureTranslation (EIndex {}) = True
     isPureTranslation (EBinOp _ BAdd l r) =
       (isPureTranslation l && not (exprHasTarget r))
@@ -401,7 +400,7 @@ findSinglePointwiseInner targetNm v sh body =
       isPureTranslation l && not (exprHasTarget r)
     isPureTranslation _ = False
 
-    exprHasTarget :: RawExpr b -> Bool
+    exprHasTarget :: forall m b. RawExpr m b -> Bool
     exprHasTarget = \case
       EUnOp _ _ x -> exprHasTarget x
       ERealPart _ x -> exprHasTarget x
@@ -416,7 +415,7 @@ findSinglePointwiseInner targetNm v sh body =
       EAnnotate _ _ x -> exprHasTarget x
       _ -> False
 
-    collectDepNodes :: RawExpr b -> [(RawNode j a, Bool)]
+    collectDepNodes :: forall m b. RawExpr m b -> [(RawNode VoidS j a, Bool)]
     collectDepNodes = \case
       EUnOp _ _ x -> collectDepNodes x
       ERealPart _ x -> collectDepNodes x
@@ -426,13 +425,13 @@ findSinglePointwiseInner targetNm v sh body =
       ESelect _ _ t f -> mergeDeps (collectDepNodes t) (collectDepNodes f)
       EIf _ _ t f -> mergeDeps (collectDepNodes t) (collectDepNodes f)
       ELet _ _ rhs bExpr -> mergeDeps (collectDepNodes rhs) (collectDepNodes bExpr)
-      EIndex _ (n :: RawNode k b) ix
+      EIndex _ (n :: RawNode m k b) ix
         | hasTarget n ->
-            case (eqT @a @b, eqSIx sh (rawNodeShape n)) of
-              (Just Refl, Just Refl) ->
+            case (eqT @a @b, eqSIx sh (rawNodeShape n), tryCloseNode n) of
+              (Just Refl, Just Refl, Just nClosed) ->
                 case ix of
-                  RIxVar v' _ | v' == v -> [(n, True)]
-                  _ -> [(n, False)]
+                  RIxVar v' _ | nameId v' == nameId v -> [(nClosed, True)]
+                  _ -> [(nClosed, False)]
               _ -> [(zeroRawNode sh, False)]
         | otherwise -> []
       EReduce {} -> [(zeroRawNode sh, False)]
@@ -446,15 +445,15 @@ findSinglePointwiseInner targetNm v sh body =
     combineDep (n, a1) (_, a2) = (n, a1 && a2)
 
 replaceNodeInExpr ::
-  forall j a.
+  forall n j a.
   (TensorScalar a) =>
   Digest ->
-  RawNode j a ->
-  RawExpr a ->
-  RawExpr a
+  RawNode VoidS j a ->
+  RawExpr n a ->
+  RawExpr n a
 replaceNodeInExpr targetDig repl = go
   where
-    go :: forall b. RawExpr b -> RawExpr b
+    go :: forall m b. RawExpr m b -> RawExpr m b
     go = \case
       EUnOp _ op x -> mkUnOp op (go x)
       ERealPart _ x -> mkRealPart (go x)
@@ -463,11 +462,11 @@ replaceNodeInExpr targetDig repl = go
       EBinOp _ op x y -> mkBinOp op (go x) (go y)
       ESelect _ c t f -> mkSelect c (go t) (go f)
       EIf _ c t f -> mkIf c (go t) (go f)
-      ELet _ v rhs body -> mkLet v (go rhs) (go body)
-      EIndex _ (n :: RawNode k b) ix
+      ELet _ b rhs body -> mkLet b (go rhs) (go body)
+      EIndex _ (n :: RawNode m k b) ix
         | rawNodeDigest n == targetDig ->
             case (eqT @a @b, eqSIx (rawNodeShape repl) (rawNodeShape n)) of
-              (Just Refl, Just Refl) -> mkIndex repl ix
+              (Just Refl, Just Refl) -> mkIndex (sinkClosedNode repl) ix
               _ -> mkIndex n ix
         | otherwise -> mkIndex n ix
       EAnnotate _ attrs x -> mkAnnotateExpr attrs (go x)
@@ -509,7 +508,7 @@ tryBuildSparseSSATrace ::
   (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
   Int -> -- n = static size of i
   Text.Text -> -- input name
-  RawNode i a ->
+  RawNode VoidS i a ->
   Maybe (Int, [Int], [Int], [ElemStep a])
 tryBuildSparseSSATrace n targetNm rootNode =
   let inSlots = [0 .. n - 1]
@@ -531,7 +530,7 @@ tryBuildSparseSSATrace n targetNm rootNode =
               Just (slot, st') -> go st' es (slot : acc)
        in go st0 exprs []
 
-    traceExpr :: TraceState a -> RawExpr a -> Maybe (Int, TraceState a)
+    traceExpr :: TraceState a -> RawExpr VoidS a -> Maybe (Int, TraceState a)
     traceExpr st expr =
       let dig = rawExprDigest expr
        in case Map.lookup dig (tsCache st) of
@@ -570,7 +569,7 @@ tryBuildSparseSSATrace n targetNm rootNode =
                 traceIndex st node ix
               _ -> Nothing
 
-    traceIndex :: forall j. TraceState a -> RawNode j a -> IxExpr j -> Maybe (Int, TraceState a)
+    traceIndex :: forall j. TraceState a -> RawNode VoidS j a -> RawIx VoidS j -> Maybe (Int, TraceState a)
     traceIndex st node ix = case node of
       NInput _ nm sh
         | nm == targetNm, Just Refl <- eqSIx (six @i) sh ->
@@ -578,10 +577,10 @@ tryBuildSparseSSATrace n targetNm rootNode =
               Just k | k >= 0 && k < n -> Just (k, st)
               _ -> Nothing
         | otherwise -> emitDef st (rawExprDigest (mkIndex node ix)) []
-      NFor _ sh v body ->
+      NFor _ sh b body ->
         case evalConstIx ix of
           Just k ->
-            let bodyAtK = substConstIx v (RIxConst k sh) body
+            let bodyAtK = substSingleIx emptyScope b (RIxConst k sh) body
              in traceExpr st bodyAtK
           Nothing -> Nothing
       NAnnotate _ _ inner -> traceIndex st inner ix
@@ -598,32 +597,29 @@ tryBuildSparseSSATrace n targetNm rootNode =
               }
        in Just (slot, st')
 
-    evalConstIx :: IxExpr j -> Maybe Int
+    evalConstIx :: RawIx VoidS j -> Maybe Int
     evalConstIx = \case
       RIxConst k _ -> Just k
       RIxPair a b -> do
         oa <- evalConstIx a
         ob <- evalConstIx b
-        sb <- sixStaticSize (ixExprShape b)
+        sb <- sixStaticSize (rawIxShape b)
         pure (oa * sb + ob)
       RIxFst p -> do
         op <- evalConstIx p
-        case ixExprShape p of
+        case rawIxShape p of
           SIxProd _ sb -> do
             nb <- sixStaticSize sb
             pure (op `quot` nb)
       RIxSnd p -> do
         op <- evalConstIx p
-        case ixExprShape p of
+        case rawIxShape p of
           SIxProd _ sb -> do
             nb <- sixStaticSize sb
             pure (op `rem` nb)
       RIxTag _ a -> evalConstIx a
       RIxUntag a -> evalConstIx a
       _ -> Nothing
-
-    substConstIx :: Int -> IxExpr j -> RawExpr a -> RawExpr a
-    substConstIx v repl = substIxVarExpr v repl
 
 -- | Perform liveness analysis on a sparse SSA definition list, recognizing
 -- division-free unit-diagonal shears (@StepShear@) and in-place updates
@@ -1015,7 +1011,7 @@ inverseJVPTabWith cfg f x v =
     stepSlots (StepDrop k) = [k]
 
     substExpr repl e =
-      rawExprToExpr (substInputExpr repl (unExpr e 0))
+      rawExprToExpr (substInputExpr repl (buildExpr e))
 
     substStepInputs repl = \case
       StepShear k ts -> StepShear k [(j, substExpr repl w) | (j, w) <- ts]
@@ -1037,7 +1033,7 @@ inverseJVPWith ::
 inverseJVPWith cfg f x v =
   case (adToNodes x, adToNodes v) of
     ([], []) -> x
-    ([SomeRawNodeAny sh (xN :: RawNode i a)], [SomeRawNodeAny shV (vN :: RawNode iv av)])
+    ([SomeRawNodeAny sh (xN :: RawNode VoidS i a)], [SomeRawNodeAny shV (vN :: RawNode VoidS iv av)])
       | Just Refl <- eqT @a @av,
         Just Refl <- eqSIx sh shV ->
           withIxSet sh $
@@ -1047,7 +1043,7 @@ inverseJVPWith cfg f x v =
                     fTab t =
                       let outX = f (adRebuildFromNodes "inverseJVP(in)" [SomeRawNodeAny sh (buildNode (materialize t))] x)
                        in case adToNodes outX of
-                            [SomeRawNodeAny shO (oN :: RawNode io ao)]
+                            [SomeRawNodeAny shO (oN :: RawNode VoidS io ao)]
                               | Just Refl <- eqT @a @ao,
                                 Just Refl <- eqSIx sh shO ->
                                   rawNodeToTab oN
@@ -1055,7 +1051,7 @@ inverseJVPWith cfg f x v =
                     resTab = inverseJVPTabWith cfg fTab (rawNodeToTab xN) (rawNodeToTab vN)
                  in adRebuildFromNodes "inverseJVP(out)" [SomeRawNodeAny sh (buildNode (materialize resTab))] x
               )
-    (SomeRawNodeAny _ (_ :: RawNode i0 a0) : _, _) ->
+    (SomeRawNodeAny _ (_ :: RawNode VoidS i0 a0) : _, _) ->
       withFloatScalar @a0
         (error "inverseJVPWith: structured inverseJVP requires real Float or Double leaves")
         ( case adFlatSize x of
@@ -1129,7 +1125,7 @@ inverseVJPWith ::
 inverseVJPWith cfg f x v =
   case (adToNodes x, adToNodes v) of
     ([], []) -> x
-    ([SomeRawNodeAny sh (xN :: RawNode i a)], [SomeRawNodeAny shV (vN :: RawNode iv av)])
+    ([SomeRawNodeAny sh (xN :: RawNode VoidS i a)], [SomeRawNodeAny shV (vN :: RawNode VoidS iv av)])
       | Just Refl <- eqT @a @av,
         Just Refl <- eqSIx sh shV ->
           withIxSet sh $
@@ -1139,7 +1135,7 @@ inverseVJPWith cfg f x v =
                     fTab t =
                       let outX = f (adRebuildFromNodes "inverseVJP(in)" [SomeRawNodeAny sh (buildNode (materialize t))] x)
                        in case adToNodes outX of
-                            [SomeRawNodeAny shO (oN :: RawNode io ao)]
+                            [SomeRawNodeAny shO (oN :: RawNode VoidS io ao)]
                               | Just Refl <- eqT @a @ao,
                                 Just Refl <- eqSIx sh shO ->
                                   rawNodeToTab oN
@@ -1147,7 +1143,7 @@ inverseVJPWith cfg f x v =
                     resTab = inverseVJPTabWith cfg fTab (rawNodeToTab xN) (rawNodeToTab vN)
                  in adRebuildFromNodes "inverseVJP(out)" [SomeRawNodeAny sh (buildNode (materialize resTab))] x
               )
-    (SomeRawNodeAny _ (_ :: RawNode i0 a0) : _, _) ->
+    (SomeRawNodeAny _ (_ :: RawNode VoidS i0 a0) : _, _) ->
       withFloatScalar @a0
         (error "inverseVJPWith: structured inverseVJP requires real Float or Double leaves")
         ( case adFlatSize x of

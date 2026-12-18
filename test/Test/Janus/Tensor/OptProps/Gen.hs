@@ -67,7 +67,6 @@ where
 
 import Data.Int (Int64)
 import qualified Data.IntMap.Strict as IM
-import qualified Data.IntSet as IS
 import qualified Data.Map.Strict as Map
 import Data.Monoid (Sum (..))
 import qualified Data.Text as Text
@@ -100,6 +99,27 @@ import Janus.Tensor.Contract.Hypergraph
     HyperEdge (..),
     Hypergraph (..),
   )
+import Janus.Tensor.Foil
+  ( DExt,
+    Distinct,
+    ExtEvidence (..),
+    Name,
+    S (VoidS),
+    Scope,
+    VarRole (..),
+    binderId,
+    dExtRefl,
+    emptyScope,
+    nameId,
+    nameOf,
+    sinkName,
+    unsafeBinderAtId,
+    unsafeFreshBinderIn,
+    unsafeNameInScope,
+    withFresh,
+    withFresh2,
+    withOpenedScope,
+  )
 import Janus.Tensor.IR
   ( AccumProgram (..),
     AccumStmt (..),
@@ -109,10 +129,12 @@ import Janus.Tensor.IR
     Expr,
     HExprArgs (..),
     HNodeArgs (..),
-    IxExpr (..),
     MonoidSpec (..),
     RawExpr (..),
+    RawExprS (..),
+    RawIx (..),
     RawNode (..),
+    STMTabSlice (..),
     STProgram (..),
     STStmt (..),
     ScalarBinOp (..),
@@ -159,6 +181,8 @@ import Janus.Tensor.IR
     mkSelect,
     mkUnOp,
     reifyMonoid,
+    sinkClosedNode,
+    sinkExpr,
   )
 import Janus.Tensor.Index
   ( DimSpec (..),
@@ -182,7 +206,7 @@ import Janus.Tensor.Types (emptyPrimAttrs, insertPrimAttr, primTagAttrKey)
 
 -- | Wrap a closed 'RawNode' as a surface 'Tab' without adding an extra 'NFor'
 -- layer (thanks to η-contraction in 'materialize').
-rawNodeToTab :: (TensorScalar a) => RawNode i a -> Tab i (Expr a)
+rawNodeToTab :: (TensorScalar a) => RawNode VoidS i a -> Tab i (Expr a)
 rawNodeToTab = fromNode . liftRawNode
 
 --------------------------------------------------------------------------------
@@ -278,25 +302,37 @@ genExprSpec depth allowReduce allowST = go depth []
                      ]
 
 compileExprSpec ::
-  forall i.
+  forall n i.
+  (Distinct n) =>
+  Scope n ->
   SIx i ->
-  Int -> -- outer ix var
-  RawNode i Double -> -- input 0
-  RawNode i Double -> -- input 1
+  Name IxR n -> -- outer ix var
+  RawNode VoidS i Double -> -- input 0
+  RawNode VoidS i Double -> -- input 1
   ExprSpec ->
-  RawExpr Double
-compileExprSpec sh outerVar in0 in1 = go 50 IS.empty Nothing
+  RawExpr n Double
+compileExprSpec sc0 sh outerVar0 in0 in1 = go sc0 50 outerVar0 IM.empty Nothing
   where
-    pickIn 0 = in0
-    pickIn _ = in1
+    pickIn :: Int -> RawNode m i Double
+    pickIn 0 = sinkClosedNode in0
+    pickIn _ = sinkClosedNode in1
     nStatic = maybe 8 (max 1) (sixStaticSize sh)
 
     -- Safe constant index in [0, n)
-    mkConstIx :: Int -> IxExpr i
+    mkConstIx :: Int -> RawIx m i
     mkConstIx k = RIxConst (k `mod` max 1 nStatic) sh
 
-    go :: Int -> IS.IntSet -> Maybe (Int, RawExpr Double) -> ExprSpec -> RawExpr Double
-    go nextLet inScope mRed = \case
+    go ::
+      forall m.
+      (Distinct m) =>
+      Scope m ->
+      Int ->
+      Name IxR m ->
+      IM.IntMap (Name ScR m) ->
+      Maybe (Name IxR m, RawExpr m Double) ->
+      ExprSpec ->
+      RawExpr m Double
+    go sc nextLet outerVar letEnv mRed = \case
       ESConst c -> mkLit c
       ESIxOrd ->
         case mRed of
@@ -308,85 +344,103 @@ compileExprSpec sh outerVar in0 in1 = go 50 IS.empty Nothing
          in mkIndex n ix
       ESReadConstIdx idx k ->
         mkIndex (pickIn idx) (mkConstIx k)
-      ESNeg a -> mkUnOp UNeg (go nextLet inScope mRed a)
-      ESAbs a -> mkUnOp UAbs (go nextLet inScope mRed a)
-      ESSin a -> mkUnOp USin (go nextLet inScope mRed a)
-      ESCos a -> mkUnOp UCos (go nextLet inScope mRed a)
-      ESExpClamp a -> mkUnOp UExp (mkBinOp BMul (mkLit (0.25 :: Double)) (mkUnOp USin (go nextLet inScope mRed a)))
-      ESAdd a b -> mkBinOp BAdd (go nextLet inScope mRed a) (go nextLet inScope mRed b)
-      ESSub a b -> mkBinOp BSub (go nextLet inScope mRed a) (go nextLet inScope mRed b)
-      ESMul a b -> mkBinOp BMul (go nextLet inScope mRed a) (go nextLet inScope mRed b)
+      ESNeg a -> mkUnOp UNeg (go sc nextLet outerVar letEnv mRed a)
+      ESAbs a -> mkUnOp UAbs (go sc nextLet outerVar letEnv mRed a)
+      ESSin a -> mkUnOp USin (go sc nextLet outerVar letEnv mRed a)
+      ESCos a -> mkUnOp UCos (go sc nextLet outerVar letEnv mRed a)
+      ESExpClamp a -> mkUnOp UExp (mkBinOp BMul (mkLit (0.25 :: Double)) (mkUnOp USin (go sc nextLet outerVar letEnv mRed a)))
+      ESAdd a b -> mkBinOp BAdd (go sc nextLet outerVar letEnv mRed a) (go sc nextLet outerVar letEnv mRed b)
+      ESSub a b -> mkBinOp BSub (go sc nextLet outerVar letEnv mRed a) (go sc nextLet outerVar letEnv mRed b)
+      ESMul a b -> mkBinOp BMul (go sc nextLet outerVar letEnv mRed a) (go sc nextLet outerVar letEnv mRed b)
       ESDivSafe a b ->
-        mkBinOp BDiv (go nextLet inScope mRed a) (mkBinOp BAdd (mkUnOp UAbs (go nextLet inScope mRed b)) (mkLit (0.5 :: Double)))
+        mkBinOp BDiv (go sc nextLet outerVar letEnv mRed a) (mkBinOp BAdd (mkUnOp UAbs (go sc nextLet outerVar letEnv mRed b)) (mkLit (0.5 :: Double)))
       ESDupCSE a b ->
-        let ea = go nextLet inScope mRed a
-            eb = go nextLet inScope mRed b
+        let ea = go sc nextLet outerVar letEnv mRed a
+            eb = go sc nextLet outerVar letEnv mRed b
          in mkBinOp BAdd (mkBinOp BAdd (mkBinOp BMul ea ea) ea) eb
       ESLetBind rhs body ->
-        let v = nextLet
-            er = go (nextLet + 1) inScope mRed rhs
-            eb = go (nextLet + 1) (IS.insert v inScope) mRed body
-         in mkLet v er eb
+        let er = go sc (nextLet + 1) outerVar letEnv mRed rhs
+         in withFresh sc $ \bLet scL ->
+              let letEnv' = IM.insert nextLet (nameOf bLet) (IM.map sinkName letEnv)
+                  mRed' = fmap (\(rv, rOrd) -> (sinkName rv, sinkExpr rOrd)) mRed
+                  eb = go scL (nextLet + 1) (sinkName outerVar) letEnv' mRed' body
+               in mkLet bLet er eb
       ESRefLet v ->
-        if IS.member v inScope
-          then mkScalarVar v "t"
-          else mkLit (0.0 :: Double)
+        case IM.lookup v letEnv of
+          Just nm -> mkScalarVar nm "t"
+          Nothing -> mkLit (0.0 :: Double)
       ESSelect c t f ->
-        mkSelect (mkCmp CGt (go nextLet inScope mRed c) (mkLit (0.0 :: Double))) (go nextLet inScope mRed t) (go nextLet inScope mRed f)
+        mkSelect
+          (mkCmp CGt (go sc nextLet outerVar letEnv mRed c) (mkLit (0.0 :: Double)))
+          (go sc nextLet outerVar letEnv mRed t)
+          (go sc nextLet outerVar letEnv mRed f)
       ESIfGuardDiv d n f ->
-        let ed = go nextLet inScope mRed d
-            en = go nextLet inScope mRed n
-            ef = go nextLet inScope mRed f
+        let ed = go sc nextLet outerVar letEnv mRed d
+            en = go sc nextLet outerVar letEnv mRed n
+            ef = go sc nextLet outerVar letEnv mRed f
          in mkIf (mkCmp CGt (mkUnOp UAbs ed) (mkLit (0.25 :: Double))) (mkBinOp BDiv en ed) ef
       ESIfGuardLog a f ->
-        let ea = go nextLet inScope mRed a
-            ef = go nextLet inScope mRed f
+        let ea = go sc nextLet outerVar letEnv mRed a
+            ef = go sc nextLet outerVar letEnv mRed f
          in mkIf (mkCmp CGt ea (mkLit (0.05 :: Double))) (mkUnOp ULog ea) ef
       ESIfGuardSqrt a f ->
-        let ea = go nextLet inScope mRed a
-            ef = go nextLet inScope mRed f
+        let ea = go sc nextLet outerVar letEnv mRed a
+            ef = go sc nextLet outerVar letEnv mRed f
          in mkIf (mkCmp CGe ea (mkLit (0.0 :: Double))) (mkUnOp USqrt ea) ef
       ESIfIxZero t f ->
-        mkIf (mkCmp CEq (mkOrd (RIxVar outerVar sh)) (mkLit (0 :: Int64))) (go nextLet inScope mRed t) (go nextLet inScope mRed f)
+        mkIf (mkCmp CEq (mkOrd (RIxVar outerVar sh)) (mkLit (0 :: Int64))) (go sc nextLet outerVar letEnv mRed t) (go sc nextLet outerVar letEnv mRed f)
       ESReduceInv mc rLen bodySpec ->
         let mon = reifyMonoidChoice mc
-            rv = nextLet + 100
-            evalR :: forall m. SIx (IxFin m) -> RawExpr Double
+            evalR :: forall k. SIx (IxFin k) -> RawExpr m Double
             evalR rSh =
-              let rVal = mkBinOp BMul (mkCast (mkOrd (RIxVar rv rSh))) (mkLit (0.125 :: Double))
-                  -- Replace outerVar reads with invariant const index so this reduction is genuinely loop-invariant!
-                  bInv = goInv (nextLet + 1) inScope rv rSh rVal bodySpec
-               in mkReduce mon rSh rv bInv
+              withFresh sc $ \bRv scR ->
+                let rv = nameOf bRv
+                    rVal = mkBinOp BMul (mkCast (mkOrd (RIxVar rv rSh))) (mkLit (0.125 :: Double))
+                    -- Replace outerVar reads with invariant const index so this reduction is genuinely loop-invariant!
+                    bInv = goInv scR (nextLet + 1) (IM.map sinkName letEnv) rv rSh rVal bodySpec
+                 in mkReduce mon rSh bRv bInv
          in if rLen >= 16 then evalR (six @(IxFin 16)) else evalR (six @(IxFin 4))
       ESReduceVar mc rLen bodySpec ->
         let mon = reifyMonoidChoice mc
-            rv = nextLet + 100
-            evalR :: forall m. SIx (IxFin m) -> RawExpr Double
+            evalR :: forall k. SIx (IxFin k) -> RawExpr m Double
             evalR rSh =
-              let rVal = mkBinOp BMul (mkCast (mkOrd (RIxVar rv rSh))) (mkLit (0.125 :: Double))
-                  bVar = go (nextLet + 1) inScope (Just (rv, rVal)) bodySpec
-               in mkReduce mon rSh rv bVar
+              withFresh sc $ \bRv scR ->
+                let rv = nameOf bRv
+                    rVal = mkBinOp BMul (mkCast (mkOrd (RIxVar rv rSh))) (mkLit (0.125 :: Double))
+                    bVar = go scR (nextLet + 1) (sinkName outerVar) (IM.map sinkName letEnv) (Just (rv, rVal)) bodySpec
+                 in mkReduce mon rSh bRv bVar
          in if rLen >= 16 then evalR (six @(IxFin 16)) else evalR (six @(IxFin 4))
       ESRunSTScalarLoop nIters initSpec ->
-        let accRef = 0
-            cntRef = 1
-            initE = go nextLet inScope mRed initSpec
-            -- Bounded STWhile loop that executes nIters times (including 0 times!)
-            condE = mkCmp CLt (mkReadSTRef cntRef) (mkLit (fromIntegral nIters :: Int64))
-            bodyStms =
-              [ STWriteRef accRef (mkBinOp BAdd (mkBinOp BMul (mkReadSTRef accRef) (mkLit (0.5 :: Double))) (mkLit (0.25 :: Double))),
-                STWriteRef cntRef (mkBinOp BAdd (mkReadSTRef cntRef) (mkLit (1 :: Int64)))
-              ]
-            stms =
-              [ STNewRef accRef initE,
-                STNewRef cntRef (mkLit (0 :: Int64)),
-                STWhile condE bodyStms
-              ]
-         in mkRunSTScalar (STProgram stms (mkReadSTRef accRef))
+        withOpenedScope sc $ \scST ->
+          let (accRef, scST1) = unsafeFreshBinderIn scST
+              (cntRef, _) = unsafeFreshBinderIn scST1
+              initE = sinkExpr (go sc nextLet outerVar letEnv mRed initSpec)
+              -- Bounded STWhile loop that executes nIters times (including 0 times!)
+              condE = mkCmp CLt (mkReadSTRef cntRef) (mkLit (fromIntegral nIters :: Int64))
+              bodyStms =
+                [ STWriteRef accRef (mkBinOp BAdd (mkBinOp BMul (mkReadSTRef accRef) (mkLit (0.5 :: Double))) (mkLit (0.25 :: Double))),
+                  STWriteRef cntRef (mkBinOp BAdd (mkReadSTRef cntRef) (mkLit (1 :: Int64)))
+                ]
+              stms =
+                [ STNewRef accRef initE,
+                  STNewRef cntRef (mkLit (0 :: Int64)),
+                  STWhile condE bodyStms
+                ]
+           in mkRunSTScalar (STProgram stms (RawExprS (mkReadSTRef accRef)))
 
     -- Compile an expression inside an invariant reduction (no reference to outerVar!)
-    goInv :: forall m. Int -> IS.IntSet -> Int -> SIx (IxFin m) -> RawExpr Double -> ExprSpec -> RawExpr Double
-    goInv nextLet inScope rv rSh rVal = \case
+    goInv ::
+      forall m k.
+      (Distinct m) =>
+      Scope m ->
+      Int ->
+      IM.IntMap (Name ScR m) ->
+      Name IxR m ->
+      SIx (IxFin k) ->
+      RawExpr m Double ->
+      ExprSpec ->
+      RawExpr m Double
+    goInv sc nextLet letEnv rv rSh rVal = \case
       ESConst c -> mkLit c
       ESIxOrd -> rVal
       ESReadIn idx _ ->
@@ -394,47 +448,53 @@ compileExprSpec sh outerVar in0 in1 = go 50 IS.empty Nothing
         let idxE = mkBinOp BRem (mkOrd (RIxVar rv rSh)) (mkLit (4 :: Int64))
          in mkIndex (pickIn idx) (RIxFromOrd sh idxE)
       ESReadConstIdx idx k -> mkIndex (pickIn idx) (mkConstIx k)
-      ESNeg a -> mkUnOp UNeg (goInv nextLet inScope rv rSh rVal a)
-      ESAbs a -> mkUnOp UAbs (goInv nextLet inScope rv rSh rVal a)
-      ESSin a -> mkUnOp USin (goInv nextLet inScope rv rSh rVal a)
-      ESCos a -> mkUnOp UCos (goInv nextLet inScope rv rSh rVal a)
-      ESExpClamp a -> mkUnOp UExp (mkBinOp BMul (mkLit (0.25 :: Double)) (mkUnOp USin (goInv nextLet inScope rv rSh rVal a)))
-      ESAdd a b -> mkBinOp BAdd (goInv nextLet inScope rv rSh rVal a) (goInv nextLet inScope rv rSh rVal b)
-      ESSub a b -> mkBinOp BSub (goInv nextLet inScope rv rSh rVal a) (goInv nextLet inScope rv rSh rVal b)
-      ESMul a b -> mkBinOp BMul (goInv nextLet inScope rv rSh rVal a) (goInv nextLet inScope rv rSh rVal b)
+      ESNeg a -> mkUnOp UNeg (goInv sc nextLet letEnv rv rSh rVal a)
+      ESAbs a -> mkUnOp UAbs (goInv sc nextLet letEnv rv rSh rVal a)
+      ESSin a -> mkUnOp USin (goInv sc nextLet letEnv rv rSh rVal a)
+      ESCos a -> mkUnOp UCos (goInv sc nextLet letEnv rv rSh rVal a)
+      ESExpClamp a -> mkUnOp UExp (mkBinOp BMul (mkLit (0.25 :: Double)) (mkUnOp USin (goInv sc nextLet letEnv rv rSh rVal a)))
+      ESAdd a b -> mkBinOp BAdd (goInv sc nextLet letEnv rv rSh rVal a) (goInv sc nextLet letEnv rv rSh rVal b)
+      ESSub a b -> mkBinOp BSub (goInv sc nextLet letEnv rv rSh rVal a) (goInv sc nextLet letEnv rv rSh rVal b)
+      ESMul a b -> mkBinOp BMul (goInv sc nextLet letEnv rv rSh rVal a) (goInv sc nextLet letEnv rv rSh rVal b)
       ESDivSafe a b ->
-        mkBinOp BDiv (goInv nextLet inScope rv rSh rVal a) (mkBinOp BAdd (mkUnOp UAbs (goInv nextLet inScope rv rSh rVal b)) (mkLit (0.5 :: Double)))
+        mkBinOp BDiv (goInv sc nextLet letEnv rv rSh rVal a) (mkBinOp BAdd (mkUnOp UAbs (goInv sc nextLet letEnv rv rSh rVal b)) (mkLit (0.5 :: Double)))
       ESDupCSE a b ->
-        let ea = goInv nextLet inScope rv rSh rVal a
-            eb = goInv nextLet inScope rv rSh rVal b
+        let ea = goInv sc nextLet letEnv rv rSh rVal a
+            eb = goInv sc nextLet letEnv rv rSh rVal b
          in mkBinOp BAdd (mkBinOp BAdd (mkBinOp BMul ea ea) ea) eb
       ESLetBind rhs body ->
-        let v = nextLet
-            er = goInv (nextLet + 1) inScope rv rSh rVal rhs
-            eb = goInv (nextLet + 1) (IS.insert v inScope) rv rSh rVal body
-         in mkLet v er eb
+        let er = goInv sc (nextLet + 1) letEnv rv rSh rVal rhs
+         in withFresh sc $ \bLet scL ->
+              let letEnv' = IM.insert nextLet (nameOf bLet) (IM.map sinkName letEnv)
+                  eb = goInv scL (nextLet + 1) letEnv' (sinkName rv) rSh (sinkExpr rVal) body
+               in mkLet bLet er eb
       ESRefLet v ->
-        if IS.member v inScope then mkScalarVar v "t" else rVal
+        case IM.lookup v letEnv of
+          Just nm -> mkScalarVar nm "t"
+          Nothing -> rVal
       ESSelect c t f ->
-        mkSelect (mkCmp CGt (goInv nextLet inScope rv rSh rVal c) (mkLit (0.0 :: Double))) (goInv nextLet inScope rv rSh rVal t) (goInv nextLet inScope rv rSh rVal f)
+        mkSelect
+          (mkCmp CGt (goInv sc nextLet letEnv rv rSh rVal c) (mkLit (0.0 :: Double)))
+          (goInv sc nextLet letEnv rv rSh rVal t)
+          (goInv sc nextLet letEnv rv rSh rVal f)
       ESIfGuardDiv d n f ->
-        let ed = goInv nextLet inScope rv rSh rVal d
-            en = goInv nextLet inScope rv rSh rVal n
-            ef = goInv nextLet inScope rv rSh rVal f
+        let ed = goInv sc nextLet letEnv rv rSh rVal d
+            en = goInv sc nextLet letEnv rv rSh rVal n
+            ef = goInv sc nextLet letEnv rv rSh rVal f
          in mkIf (mkCmp CGt (mkUnOp UAbs ed) (mkLit (0.25 :: Double))) (mkBinOp BDiv en ed) ef
       ESIfGuardLog a f ->
-        let ea = goInv nextLet inScope rv rSh rVal a
-            ef = goInv nextLet inScope rv rSh rVal f
+        let ea = goInv sc nextLet letEnv rv rSh rVal a
+            ef = goInv sc nextLet letEnv rv rSh rVal f
          in mkIf (mkCmp CGt ea (mkLit (0.05 :: Double))) (mkUnOp ULog ea) ef
       ESIfGuardSqrt a f ->
-        let ea = goInv nextLet inScope rv rSh rVal a
-            ef = goInv nextLet inScope rv rSh rVal f
+        let ea = goInv sc nextLet letEnv rv rSh rVal a
+            ef = goInv sc nextLet letEnv rv rSh rVal f
          in mkIf (mkCmp CGe ea (mkLit (0.0 :: Double))) (mkUnOp USqrt ea) ef
       ESIfIxZero t f ->
-        mkIf (mkCmp CEq (mkOrd (RIxVar rv rSh)) (mkLit (0 :: Int64))) (goInv nextLet inScope rv rSh rVal t) (goInv nextLet inScope rv rSh rVal f)
+        mkIf (mkCmp CEq (mkOrd (RIxVar rv rSh)) (mkLit (0 :: Int64))) (goInv sc nextLet letEnv rv rSh rVal t) (goInv sc nextLet letEnv rv rSh rVal f)
       ESReduceInv {} -> rVal
       ESReduceVar {} -> rVal
-      ESRunSTScalarLoop _ initS -> goInv nextLet inScope rv rSh rVal initS
+      ESRunSTScalarLoop _ initS -> goInv sc nextLet letEnv rv rSh rVal initS
 
 --------------------------------------------------------------------------------
 -- 2. 1D Multi-Stage Tensor DAG Specs (`Dag1DSpec`, shape `IxFin 8`)
@@ -494,18 +554,19 @@ genDag1DSpec minStages maxStages = do
       st <- genStage1DSpec avail
       go (avail + 1) (k - 1) (st : acc)
 
-compileDag1DNodes :: Dag1DSpec -> [RawNode (IxFin 8) Double]
+compileDag1DNodes :: Dag1DSpec -> [RawNode VoidS (IxFin 8) Double]
 compileDag1DNodes spec =
   let sh8 = six @(IxFin 8)
-      in0 :: RawNode (IxFin 8) Double
+      in0 :: RawNode VoidS (IxFin 8) Double
       in0 = mkInput "x0" sh8
-      in1 :: RawNode (IxFin 8) Double
+      in1 :: RawNode VoidS (IxFin 8) Double
       in1 = mkInput "x1" sh8
       step nodes st =
         let pick i = nodes !! (i `mod` length nodes)
             newN = case st of
               S1For a b es ->
-                mkFor sh8 0 (compileExprSpec sh8 0 (pick a) (pick b) es)
+                withFresh emptyScope $ \b0 sc1 ->
+                  mkFor sh8 b0 (compileExprSpec sc1 sh8 (nameOf b0) (pick a) (pick b) es)
               S1Rev a ->
                 mkReindex (MorphIso ixRev) (pick a)
               S1Shift a k ->
@@ -514,76 +575,88 @@ compileDag1DNodes spec =
                 let winAff = ixWindow1D @(IxFin 8) @(IxFin 3) @(IxFin 8) (max 1 stride) 1 1
                     winN = mkReindex (MorphAffine winAff) (pick a)
                     sh3 = six @(IxFin 3)
-                    body =
-                      mkReduce
-                        (reifyMonoidChoice MonSum)
-                        sh3
-                        1
-                        (mkBinOp BMul (mkIndex winN (RIxPair (RIxVar 0 sh8) (RIxVar 1 sh3))) (mkBinOp BAdd (mkCast (mkOrd (RIxVar 1 sh3))) (mkLit (1.0 :: Double))))
-                 in mkFor sh8 0 body
+                 in withFresh emptyScope $ \b0 sc1 ->
+                      withFresh sc1 $ \b1 _ ->
+                        let body =
+                              mkReduce
+                                (reifyMonoidChoice MonSum)
+                                sh3
+                                b1
+                                (mkBinOp BMul (mkIndex (sinkClosedNode winN) (RIxPair (RIxVar (sinkName (nameOf b0)) sh8) (RIxVar (nameOf b1) sh3))) (mkBinOp BAdd (mkCast (mkOrd (RIxVar (nameOf b1) sh3))) (mkLit (1.0 :: Double))))
+                         in mkFor sh8 b0 body
               S1Scan a alpha beta ->
-                mkScan
-                  sh8
-                  (mkLit (0.0 :: Double))
-                  (pick a)
-                  0
-                  1
-                  (mkBinOp BAdd (mkBinOp BMul (mkLit alpha) (mkScalarVar 0 "c")) (mkBinOp BMul (mkLit beta) (mkScalarVar 1 "x")))
+                withFresh2 emptyScope $ \bC bX _ ->
+                  mkScan
+                    sh8
+                    (mkLit (0.0 :: Double))
+                    (pick a)
+                    bC
+                    bX
+                    (mkBinOp BAdd (mkBinOp BMul (mkLit alpha) (sinkExpr (mkScalarVar (nameOf bC) "c"))) (mkBinOp BMul (mkLit beta) (mkScalarVar (nameOf bX) "x")))
               S1AssocScan mc a ->
                 mkAssocScan (reifyMonoidChoice mc) sh8 (pick a)
               S1Scatter mc a stride ->
                 let effStride = case mc of
                       MonSum -> stride
                       _ -> if even stride then stride + 1 else stride
-                    dstOrd = mkBinOp BRem (mkBinOp BAdd (mkBinOp BMul (mkOrd (RIxVar 0 sh8)) (mkLit (fromIntegral effStride :: Int64))) (mkLit (1 :: Int64))) (mkLit (8 :: Int64))
-                 in mkScatter (reifyMonoidChoice mc) sh8 sh8 0 (RIxFromOrd sh8 dstOrd) (mkIndex (pick a) (RIxVar 0 sh8))
+                 in withFresh emptyScope $ \b0 _ ->
+                      let dstOrd = mkBinOp BRem (mkBinOp BAdd (mkBinOp BMul (mkOrd (RIxVar (nameOf b0) sh8)) (mkLit (fromIntegral effStride :: Int64))) (mkLit (1 :: Int64))) (mkLit (8 :: Int64))
+                       in mkScatter (reifyMonoidChoice mc) sh8 sh8 b0 (RIxFromOrd sh8 dstOrd) (mkIndex (sinkClosedNode (pick a)) (RIxVar (nameOf b0) sh8))
               S1RunAccum a thresh ->
-                let src = pick a
-                    cond = mkCmp CGe (mkOrd (RIxVar 0 sh8)) (mkLit (fromIntegral thresh :: Int64))
-                    dstOrd = mkBinOp BRem (mkBinOp BAdd (mkOrd (RIxVar 0 sh8)) (mkLit (3 :: Int64))) (mkLit (8 :: Int64))
-                    stms =
-                      [ AccumParFor
-                          sh8
-                          0
-                          [ AccumWhen cond [AccumWrite (RIxFromOrd sh8 dstOrd) (mkIndex src (RIxVar 0 sh8))]
-                          ]
-                      ]
-                 in mkRunAccum (reifyMonoidChoice MonSum) sh8 (AccumProgram stms)
+                withFresh emptyScope $ \b0 _ ->
+                  let src = sinkClosedNode (pick a)
+                      cond = mkCmp CGe (mkOrd (RIxVar (nameOf b0) sh8)) (mkLit (fromIntegral thresh :: Int64))
+                      dstOrd = mkBinOp BRem (mkBinOp BAdd (mkOrd (RIxVar (nameOf b0) sh8)) (mkLit (3 :: Int64))) (mkLit (8 :: Int64))
+                      stms =
+                        [ AccumParFor
+                            sh8
+                            b0
+                            [ AccumWhen cond [AccumWrite (RIxFromOrd sh8 dstOrd) (mkIndex src (RIxVar (nameOf b0) sh8))]
+                            ]
+                        ]
+                   in mkRunAccum (reifyMonoidChoice MonSum) sh8 (AccumProgram stms)
               S1DotBroadcast a b ->
                 let na = pick a
                     nb = pick b
-                    dotE =
-                      mkReduce
-                        (reifyMonoidChoice MonSum)
-                        sh8
-                        1
-                        (mkBinOp BMul (mkIndex na (RIxVar 1 sh8)) (mkIndex nb (RIxVar 1 sh8)))
-                 in mkFor sh8 0 (mkBinOp BAdd (mkIndex na (RIxVar 0 sh8)) (mkBinOp BMul (mkLit (0.1 :: Double)) dotE))
+                 in withFresh emptyScope $ \b0 sc1 ->
+                      withFresh sc1 $ \b1 _ ->
+                        let dotE =
+                              mkReduce
+                                (reifyMonoidChoice MonSum)
+                                sh8
+                                b1
+                                (mkBinOp BMul (mkIndex (sinkClosedNode na) (RIxVar (nameOf b1) sh8)) (mkIndex (sinkClosedNode nb) (RIxVar (nameOf b1) sh8)))
+                         in mkFor sh8 b0 (mkBinOp BAdd (mkIndex (sinkClosedNode na) (RIxVar (nameOf b0) sh8)) (mkBinOp BMul (mkLit (0.1 :: Double)) dotE))
               S1RunSTSimple a usePar ->
-                let src = pick a
-                    loopStmt =
-                      if usePar
-                        then
-                          STParFor
-                            sh8
-                            0
-                            [ STWriteMTab 0 sh8 (RIxVar 0 sh8) (mkBinOp BAdd (mkBinOp BMul (mkReadMTab 0 sh8 (RIxVar 0 sh8)) (mkLit (1.5 :: Double))) (mkLit (0.25 :: Double)))
-                            ]
-                        else
-                          STFor
-                            sh8
-                            0
-                            [ STWriteMTab 0 sh8 (RIxVar 0 sh8) (mkBinOp BAdd (mkReadMTab 0 sh8 (RIxVar 0 sh8)) (mkLit (0.5 :: Double)))
-                            ]
-                    stms = [STNewMTab 0 sh8 src, loopStmt]
-                 in mkRunST sh8 (STProgram stms 0)
+                withOpenedScope emptyScope $ \scST ->
+                  let (mt0, scST1) = unsafeFreshBinderIn scST
+                      src = sinkClosedNode (pick a)
+                      loopStmt =
+                        withFresh scST1 $ \b0 _ ->
+                          let mt0' = sinkName mt0
+                              ix0 = RIxVar (nameOf b0) sh8
+                           in if usePar
+                                then
+                                  STParFor
+                                    sh8
+                                    b0
+                                    [ STWriteMTab mt0' sh8 ix0 (mkBinOp BAdd (mkBinOp BMul (mkReadMTab mt0' sh8 ix0) (mkLit (1.5 :: Double))) (mkLit (0.25 :: Double)))
+                                    ]
+                                else
+                                  STFor
+                                    sh8
+                                    b0
+                                    [ STWriteMTab mt0' sh8 ix0 (mkBinOp BAdd (mkReadMTab mt0' sh8 ix0) (mkLit (0.5 :: Double)))
+                                    ]
+                      stms = [STNewMTab mt0 sh8 src, loopStmt]
+                   in mkRunST sh8 (STProgram stms mt0)
               S1Annotate a tagId ->
                 let attrs = insertPrimAttr primTagAttrKey (Text.pack ("tag_" <> show tagId)) emptyPrimAttrs
                  in mkAnnotateNode attrs (pick a)
          in nodes <> [newN]
    in foldl step [in0, in1] (d1Stages spec)
 
-compileDag1DSpec :: Dag1DSpec -> RawNode (IxFin 8) Double
+compileDag1DSpec :: Dag1DSpec -> RawNode VoidS (IxFin 8) Double
 compileDag1DSpec spec =
   let nodes = compileDag1DNodes spec
    in last nodes
@@ -665,7 +738,7 @@ semiringOf = \case
   SRTropMin -> someSemiring @TropicalMinSR @Double
   SRLog -> someSemiring @LogSR @Double
 
-mkMatmulNode :: SemiringChoice -> RawNode Mat4 Double -> RawNode Mat4 Double -> RawNode Mat4 Double
+mkMatmulNode :: SemiringChoice -> RawNode VoidS Mat4 Double -> RawNode VoidS Mat4 Double -> RawNode VoidS Mat4 Double
 mkMatmulNode src a b =
   let sh44 = six @Mat4
       verts = Map.fromList [(0, DimStatic 4), (1, DimStatic 4), (2, DimStatic 4)]
@@ -678,7 +751,7 @@ mkMatmulNode src a b =
           }
    in mkContract (semiringOf src) spec
 
-compileDag2DSpec :: Dag2DSpec -> RawNode Mat4 Double
+compileDag2DSpec :: Dag2DSpec -> RawNode VoidS Mat4 Double
 compileDag2DSpec spec =
   let sh44 = six @Mat4
       sh4 = six @(IxFin 4)
@@ -688,56 +761,74 @@ compileDag2DSpec spec =
         let pick i = nodes !! (i `mod` length nodes)
             newN = case st of
               S2Elem a b al be ->
-                mkFor sh44 0 $
-                  mkBinOp
-                    BAdd
-                    (mkBinOp BMul (mkLit al) (mkIndex (pick a) (RIxVar 0 sh44)))
-                    (mkBinOp BMul (mkLit be) (mkIndex (pick b) (RIxVar 0 sh44)))
+                withFresh emptyScope $ \b0 _ ->
+                  mkFor sh44 b0 $
+                    mkBinOp
+                      BAdd
+                      (mkBinOp BMul (mkLit al) (mkIndex (sinkClosedNode (pick a)) (RIxVar (nameOf b0) sh44)))
+                      (mkBinOp BMul (mkLit be) (mkIndex (sinkClosedNode (pick b)) (RIxVar (nameOf b0) sh44)))
               S2Transpose a ->
                 mkReindex (MorphIso ixSwap) (pick a)
               S2Contract src a b ->
                 mkMatmulNode src (pick a) (pick b)
               S2ContractVirt src a b sA sB sE ->
-                let aVirt = mkFor sh44 0 (mkBinOp BAdd (mkBinOp BMul (mkIndex (pick a) (RIxVar 0 sh44)) (mkLit sA)) (mkLit (0.125 :: Double)))
-                    bVirt = mkFor sh44 0 (mkBinOp BAdd (mkIndex (pick b) (RIxVar 0 sh44)) (mkLit sB))
+                let aVirt =
+                      withFresh emptyScope $ \b0 _ ->
+                        mkFor sh44 b0 (mkBinOp BAdd (mkBinOp BMul (mkIndex (sinkClosedNode (pick a)) (RIxVar (nameOf b0) sh44)) (mkLit sA)) (mkLit (0.125 :: Double)))
+                    bVirt =
+                      withFresh emptyScope $ \b0 _ ->
+                        mkFor sh44 b0 (mkBinOp BAdd (mkIndex (sinkClosedNode (pick b)) (RIxVar (nameOf b0) sh44)) (mkLit sB))
                     mm = mkMatmulNode src aVirt bVirt
-                 in mkFor sh44 0 (mkBinOp BAdd (mkBinOp BMul (mkIndex mm (RIxVar 0 sh44)) (mkLit sE)) (mkLit (0.25 :: Double)))
+                 in withFresh emptyScope $ \b0 _ ->
+                      mkFor sh44 b0 (mkBinOp BAdd (mkBinOp BMul (mkIndex (sinkClosedNode mm) (RIxVar (nameOf b0) sh44)) (mkLit sE)) (mkLit (0.25 :: Double)))
               S2RowNorm a ->
                 let shifted =
-                      mkFor sh44 0 $
-                        mkBinOp BAdd (mkIndex (pick a) (RIxVar 0 sh44)) (mkLit (0.1 :: Double))
+                      withFresh emptyScope $ \b0 _ ->
+                        mkFor sh44 b0 $
+                          mkBinOp BAdd (mkIndex (sinkClosedNode (pick a)) (RIxVar (nameOf b0) sh44)) (mkLit (0.1 :: Double))
                     rowMax =
-                      mkFor sh4 0 $
-                        mkReduce (reifyMonoidChoice MonMax) sh4 1 (mkIndex shifted (RIxPair (RIxVar 0 sh4) (RIxVar 1 sh4)))
+                      withFresh emptyScope $ \b0 sc1 ->
+                        withFresh sc1 $ \b1 _ ->
+                          mkFor sh4 b0 $
+                            mkReduce (reifyMonoidChoice MonMax) sh4 b1 (mkIndex (sinkClosedNode shifted) (RIxPair (RIxVar (sinkName (nameOf b0)) sh4) (RIxVar (nameOf b1) sh4)))
                     exps =
-                      mkFor sh44 0 $
-                        mkUnOp UExp (mkBinOp BSub (mkIndex shifted (RIxVar 0 sh44)) (mkIndex rowMax (RIxFst (RIxVar 0 sh44))))
+                      withFresh emptyScope $ \b0 _ ->
+                        mkFor sh44 b0 $
+                          mkUnOp UExp (mkBinOp BSub (mkIndex (sinkClosedNode shifted) (RIxVar (nameOf b0) sh44)) (mkIndex (sinkClosedNode rowMax) (RIxFst (RIxVar (nameOf b0) sh44))))
                     rowSum =
-                      mkFor sh4 0 $
-                        mkReduce (reifyMonoidChoice MonSum) sh4 1 (mkIndex exps (RIxPair (RIxVar 0 sh4) (RIxVar 1 sh4)))
-                 in mkFor sh44 0 $
-                      mkBinOp BDiv (mkIndex exps (RIxVar 0 sh44)) (mkIndex rowSum (RIxFst (RIxVar 0 sh44)))
+                      withFresh emptyScope $ \b0 sc1 ->
+                        withFresh sc1 $ \b1 _ ->
+                          mkFor sh4 b0 $
+                            mkReduce (reifyMonoidChoice MonSum) sh4 b1 (mkIndex (sinkClosedNode exps) (RIxPair (RIxVar (sinkName (nameOf b0)) sh4) (RIxVar (nameOf b1) sh4)))
+                 in withFresh emptyScope $ \b0 _ ->
+                      mkFor sh44 b0 $
+                        mkBinOp BDiv (mkIndex (sinkClosedNode exps) (RIxVar (nameOf b0) sh44)) (mkIndex (sinkClosedNode rowSum) (RIxFst (RIxVar (nameOf b0) sh44)))
               S2LayoutHint a useCol ->
                 let lay = if useCol then colMajorLayout 2 else rowMajorLayout 2
                     attrs = insertPrimAttr layoutHintAttrKey lay emptyPrimAttrs
                  in mkAnnotateNode attrs (pick a)
               S2STUpdate a usePar ->
-                let src = pick a
-                    loopS =
-                      if usePar
-                        then
-                          STParFor
-                            sh44
-                            0
-                            [ STWriteMTab 0 sh44 (RIxVar 0 sh44) (mkBinOp BAdd (mkBinOp BMul (mkReadMTab 0 sh44 (RIxVar 0 sh44)) (mkLit (0.75 :: Double))) (mkLit (0.5 :: Double)))
-                            ]
-                        else
-                          STFor
-                            sh44
-                            0
-                            [ STWriteMTab 0 sh44 (RIxVar 0 sh44) (mkBinOp BSub (mkReadMTab 0 sh44 (RIxVar 0 sh44)) (mkLit (0.25 :: Double)))
-                            ]
-                 in mkRunST sh44 (STProgram [STNewMTab 0 sh44 src, loopS] 0)
+                withOpenedScope emptyScope $ \scST ->
+                  let (mt0, scST1) = unsafeFreshBinderIn scST
+                      src = sinkClosedNode (pick a)
+                      loopS =
+                        withFresh scST1 $ \b0 _ ->
+                          let mt0' = sinkName mt0
+                              ix0 = RIxVar (nameOf b0) sh44
+                           in if usePar
+                                then
+                                  STParFor
+                                    sh44
+                                    b0
+                                    [ STWriteMTab mt0' sh44 ix0 (mkBinOp BAdd (mkBinOp BMul (mkReadMTab mt0' sh44 ix0) (mkLit (0.75 :: Double))) (mkLit (0.5 :: Double)))
+                                    ]
+                                else
+                                  STFor
+                                    sh44
+                                    b0
+                                    [ STWriteMTab mt0' sh44 ix0 (mkBinOp BSub (mkReadMTab mt0' sh44 ix0) (mkLit (0.25 :: Double)))
+                                    ]
+                   in mkRunST sh44 (STProgram [STNewMTab mt0 sh44 src, loopS] mt0)
          in nodes <> [newN]
    in last (foldl step [m0, m1] (d2Stages spec))
 
@@ -793,86 +884,118 @@ genSTProgSpec =
           ]
       )
 
-compileSTProgSpec :: STProgSpec -> RawNode (IxFin 8) Double
+compileSTProgSpec :: STProgSpec -> RawNode VoidS (IxFin 8) Double
 compileSTProgSpec (STProgSpec ops) =
   let sh8 = six @(IxFin 8)
-      in0 :: RawNode (IxFin 8) Double
+      in0 :: RawNode VoidS (IxFin 8) Double
       in0 = mkInput "x0" sh8
-      in1 :: RawNode (IxFin 8) Double
+      in1 :: RawNode VoidS (IxFin 8) Double
       in1 = mkInput "x1" sh8
-      initStms =
-        [ STNewMTab 0 sh8 in0,
-          STNewMTab 1 sh8 in1,
-          STNewRef 0 (mkLit (1.0 :: Double)),
-          STNewRef 1 (mkLit (0 :: Int64))
-        ]
-      invRedIn1 =
-        mkReduce (reifyMonoidChoice MonSum) sh8 10 (mkIndex in1 (RIxVar 10 sh8))
-      redMTab tid =
-        mkReduce (reifyMonoidChoice MonSum) sh8 11 (mkReadMTab tid sh8 (RIxVar 11 sh8))
-      compileOp = \case
-        STOWriteRefMut mutRef ->
-          STFor
-            sh8
-            0
-            ( [STWriteRef 0 (mkBinOp BAdd (mkReadSTRef 0) (mkLit (0.25 :: Double))) | mutRef]
-                <> [ STWriteMTab
-                       0
-                       sh8
-                       (RIxVar 0 sh8)
-                       (mkBinOp BAdd (mkReadMTab 0 sh8 (RIxVar 0 sh8)) (mkBinOp BAdd (mkReadSTRef 0) (mkBinOp BMul (mkLit (0.1 :: Double)) invRedIn1)))
-                   ]
-            )
-        STOWriteMTabMut tid mutTab ->
-          STFor
-            sh8
-            1
-            ( [ STWriteMTab tid sh8 (RIxVar 1 sh8) (mkBinOp BAdd (mkReadMTab tid sh8 (RIxVar 1 sh8)) (mkLit (0.5 :: Double)))
-                | mutTab
+   in withOpenedScope emptyScope $ \sc0 ->
+        let (mt0, sc1) = unsafeFreshBinderIn sc0
+            (mt1, sc2) = unsafeFreshBinderIn sc1
+            (ref0, sc3) = unsafeFreshBinderIn sc2
+            (ref1, sc4) = unsafeFreshBinderIn sc3
+            pickMt :: (DExt l m) => Name MTabR l -> Name MTabR l -> Int -> Name MTabR m
+            pickMt t0 _ 0 = sinkName t0
+            pickMt _ t1 _ = sinkName t1
+            initStms =
+              [ STNewMTab mt0 sh8 (sinkClosedNode in0),
+                STNewMTab mt1 sh8 (sinkClosedNode in1),
+                STNewRef ref0 (mkLit (1.0 :: Double)),
+                STNewRef ref1 (mkLit (0 :: Int64))
               ]
-                <> [ STWriteMTab
-                       0
-                       sh8
-                       (RIxVar 1 sh8)
-                       (mkBinOp BAdd (mkReadMTab 0 sh8 (RIxVar 1 sh8)) (mkBinOp BMul (mkLit (0.1 :: Double)) (redMTab tid)))
-                   ]
-            )
-        STOWhileCount nIters mutMTab0 ->
-          STFor
-            (six @(IxFin 1))
-            2
-            [ STWriteRef 1 (mkLit (0 :: Int64)),
-              STWhile
-                (mkCmp CLt (mkReadSTRef 1) (mkLit (fromIntegral nIters :: Int64)))
-                ( [ STWriteMTab
-                      0
-                      sh8
-                      (RIxFromOrd sh8 (mkBinOp BRem (mkReadSTRef 1) (mkLit (8 :: Int64))))
-                      (mkBinOp BAdd (mkReadMTab 0 sh8 (RIxFromOrd sh8 (mkBinOp BRem (mkReadSTRef 1) (mkLit (8 :: Int64))))) (mkBinOp BMul (mkLit (0.1 :: Double)) (redMTab (if mutMTab0 then 0 else 1))))
-                  ]
-                    <> [STWriteRef 1 (mkBinOp BAdd (mkReadSTRef 1) (mkLit (1 :: Int64)))]
-                )
-            ]
-        STOWhenGuard guardTrue ->
-          let denom = if guardTrue then mkLit (2.0 :: Double) else mkLit (0.0 :: Double)
-              cond = mkCmp CGt (mkUnOp UAbs denom) (mkLit (0.5 :: Double))
-           in STWhen
-                cond
-                [ STWriteMTab 0 sh8 (RIxConst 0 sh8) (mkBinOp BAdd (mkReadMTab 0 sh8 (RIxConst 0 sh8)) (mkBinOp BDiv (mkLit (1.0 :: Double)) denom))
-                ]
-        STOParForScale tid ->
-          STParFor
-            sh8
-            3
-            [ STWriteMTab
-                0
-                sh8
-                (RIxVar 3 sh8)
-                (mkBinOp BAdd (mkReadMTab tid sh8 (RIxVar 3 sh8)) (mkBinOp BMul (mkReadSTRef 0) (mkLit (0.25 :: Double))))
-            ]
-        STOReduceIntoRef mc tid ->
-          STReduce (reifyMonoidChoice mc) sh8 4 (mkReadMTab tid sh8 (RIxVar 4 sh8)) 0
-   in mkRunST sh8 (STProgram (initStms <> map compileOp ops) 0)
+            invRedIn1 :: (Distinct m) => Scope m -> RawExpr m Double
+            invRedIn1 scM =
+              withFresh scM $ \bR _ ->
+                mkReduce (reifyMonoidChoice MonSum) sh8 bR (mkIndex (sinkClosedNode in1) (RIxVar (nameOf bR) sh8))
+            redMTab :: (Distinct m) => Scope m -> Name MTabR m -> RawExpr m Double
+            redMTab scM tid =
+              withFresh scM $ \bR _ ->
+                mkReduce (reifyMonoidChoice MonSum) sh8 bR (mkReadMTab (sinkName tid) sh8 (RIxVar (nameOf bR) sh8))
+            compileOp = \case
+              STOWriteRefMut mutRef ->
+                withFresh sc4 $ \b0 scB ->
+                  let r0 = sinkName ref0
+                      t0 = sinkName mt0
+                      ix0 = RIxVar (nameOf b0) sh8
+                   in STFor
+                        sh8
+                        b0
+                        ( [STWriteRef r0 (mkBinOp BAdd (mkReadSTRef r0) (mkLit (0.25 :: Double))) | mutRef]
+                            <> [ STWriteMTab
+                                   t0
+                                   sh8
+                                   ix0
+                                   (mkBinOp BAdd (mkReadMTab t0 sh8 ix0) (mkBinOp BAdd (mkReadSTRef r0) (mkBinOp BMul (mkLit (0.1 :: Double)) (invRedIn1 scB))))
+                               ]
+                        )
+              STOWriteMTabMut tid mutTab ->
+                withFresh sc4 $ \b1 scB ->
+                  let t0 = sinkName mt0
+                      tSel = pickMt mt0 mt1 tid
+                      ix1 = RIxVar (nameOf b1) sh8
+                   in STFor
+                        sh8
+                        b1
+                        ( [ STWriteMTab tSel sh8 ix1 (mkBinOp BAdd (mkReadMTab tSel sh8 ix1) (mkLit (0.5 :: Double)))
+                            | mutTab
+                          ]
+                            <> [ STWriteMTab
+                                   t0
+                                   sh8
+                                   ix1
+                                   (mkBinOp BAdd (mkReadMTab t0 sh8 ix1) (mkBinOp BMul (mkLit (0.1 :: Double)) (redMTab scB tSel)))
+                               ]
+                        )
+              STOWhileCount nIters mutMTab0 ->
+                withFresh sc4 $ \b2 scB ->
+                  let r1 = sinkName ref1
+                      t0 = sinkName mt0
+                      tSel = if mutMTab0 then sinkName mt0 else sinkName mt1
+                      idxE = RIxFromOrd sh8 (mkBinOp BRem (mkReadSTRef r1) (mkLit (8 :: Int64)))
+                   in STFor
+                        (six @(IxFin 1))
+                        b2
+                        [ STWriteRef r1 (mkLit (0 :: Int64)),
+                          STWhile
+                            (mkCmp CLt (mkReadSTRef r1) (mkLit (fromIntegral nIters :: Int64)))
+                            ( [ STWriteMTab
+                                  t0
+                                  sh8
+                                  idxE
+                                  (mkBinOp BAdd (mkReadMTab t0 sh8 idxE) (mkBinOp BMul (mkLit (0.1 :: Double)) (redMTab scB tSel)))
+                              ]
+                                <> [STWriteRef r1 (mkBinOp BAdd (mkReadSTRef r1) (mkLit (1 :: Int64)))]
+                            )
+                        ]
+              STOWhenGuard guardTrue ->
+                let denom = if guardTrue then mkLit (2.0 :: Double) else mkLit (0.0 :: Double)
+                    cond = mkCmp CGt (mkUnOp UAbs denom) (mkLit (0.5 :: Double))
+                 in STWhen
+                      cond
+                      [ STWriteMTab mt0 sh8 (RIxConst 0 sh8) (mkBinOp BAdd (mkReadMTab mt0 sh8 (RIxConst 0 sh8)) (mkBinOp BDiv (mkLit (1.0 :: Double)) denom))
+                      ]
+              STOParForScale tid ->
+                withFresh sc4 $ \b3 _ ->
+                  let t0 = sinkName mt0
+                      tSel = pickMt mt0 mt1 tid
+                      r0 = sinkName ref0
+                      ix3 = RIxVar (nameOf b3) sh8
+                   in STParFor
+                        sh8
+                        b3
+                        [ STWriteMTab
+                            t0
+                            sh8
+                            ix3
+                            (mkBinOp BAdd (mkReadMTab tSel sh8 ix3) (mkBinOp BMul (mkReadSTRef r0) (mkLit (0.25 :: Double))))
+                        ]
+              STOReduceIntoRef mc tid ->
+                withFresh sc4 $ \b4 _ ->
+                  let tSel = pickMt mt0 mt1 tid
+                   in STReduce (reifyMonoidChoice mc) sh8 b4 (mkReadMTab tSel sh8 (RIxVar (nameOf b4) sh8)) ref0
+         in mkRunST sh8 (STProgram (initStms <> map compileOp ops) mt0)
 
 --------------------------------------------------------------------------------
 -- 5. Iterate Spec (for `splitClusterPlanInvariant` & Phase-2 Order Properties)
@@ -896,71 +1019,79 @@ genIterateSpec =
     <*> Gen.bool
     <*> Gen.bool
 
-compileIterateSpec :: IterateSpec -> RawNode (IxSum (IxFin 8) (IxProd (IxFin 4) (IxFin 2))) Double
+compileIterateSpec :: IterateSpec -> RawNode VoidS (IxSum (IxFin 8) (IxProd (IxFin 4) (IxFin 2))) Double
 compileIterateSpec spec =
   let sh8 = six @(IxFin 8)
       sh4 = six @(IxFin 4)
       sh2 = six @(IxFin 2)
       shOut = SIxSum sh8 sh2
-      ctx0 :: RawNode (IxFin 8) Double
+      ctx0 :: RawNode VoidS (IxFin 8) Double
       ctx0 = mkInput "x0" sh8
       initN = mkInput "x1" sh8
       -- Inside stepBody: context input is iterCtxInputName 0, state is iterStateInputName, step is iterStepInputName
-      symCtx :: RawNode (IxFin 8) Double
+      symCtx :: RawNode VoidS (IxFin 8) Double
       symCtx = mkInput (iterCtxInputName 0) sh8
-      symSt :: RawNode (IxFin 8) Double
+      symSt :: RawNode VoidS (IxFin 8) Double
       symSt = mkInput iterStateInputName sh8
-      symT :: RawNode IxUnit Int64
+      symT :: RawNode VoidS IxUnit Int64
       symT = mkInput iterStepInputName SIxUnit
       -- Build multi-stage loop-INVARIANT chain (depends ONLY on symCtx)
+      mkInvChain :: Int -> RawNode VoidS (IxFin 8) Double -> RawNode VoidS (IxFin 8) Double
       mkInvChain 0 n = n
       mkInvChain k n =
         let n' =
-              mkFor sh8 0 $
-                mkBinOp
-                  BAdd
-                  (mkUnOp USin (mkIndex n (RIxVar 0 sh8)))
-                  (mkBinOp BMul (mkLit (0.1 * fromIntegral k :: Double)) (mkReduce (reifyMonoidChoice MonSum) sh8 1 (mkIndex n (RIxVar 1 sh8))))
+              withFresh emptyScope $ \b0 sc1 ->
+                withFresh sc1 $ \b1 _ ->
+                  mkFor sh8 b0 $
+                    mkBinOp
+                      BAdd
+                      (mkUnOp USin (mkIndex (sinkClosedNode n) (RIxVar (nameOf b0) sh8)))
+                      (mkBinOp BMul (mkLit (0.1 * fromIntegral k :: Double)) (mkReduce (reifyMonoidChoice MonSum) sh8 b1 (mkIndex (sinkClosedNode n) (RIxVar (nameOf b1) sh8))))
          in mkInvChain (k - 1) n'
       invA = mkInvChain (itInvDepth spec) symCtx
       invB =
         if itUseSharedInv spec
-          then mkFor sh8 0 (mkBinOp BAdd (mkIndex invA (RIxVar 0 sh8)) (mkUnOp UCos (mkIndex symCtx (RIxVar 0 sh8))))
+          then
+            withFresh emptyScope $ \b0 _ ->
+              mkFor sh8 b0 (mkBinOp BAdd (mkIndex (sinkClosedNode invA) (RIxVar (nameOf b0) sh8)) (mkUnOp UCos (mkIndex (sinkClosedNode symCtx) (RIxVar (nameOf b0) sh8))))
           else invA
       -- Build loop-VARIANT chain depending on symSt, symT, invA, invB
-      tScale = mkBinOp BMul (mkCast (mkIndex symT (RIxConst 0 SIxUnit))) (mkLit (0.05 :: Double))
+      mkVarChain :: Int -> RawNode VoidS (IxFin 8) Double -> RawNode VoidS (IxFin 8) Double
       mkVarChain 0 n = n
       mkVarChain k n =
         let n' =
-              mkFor sh8 0 $
-                mkBinOp
-                  BAdd
-                  (mkBinOp BMul (mkLit (0.5 :: Double)) (mkIndex n (RIxVar 0 sh8)))
-                  (mkBinOp BAdd (mkBinOp BMul (mkLit (0.25 :: Double)) (mkIndex invB (RIxVar 0 sh8))) (mkBinOp BMul (mkLit (0.1 * fromIntegral k :: Double)) tScale))
+              withFresh emptyScope $ \b0 _ ->
+                let tScale = mkBinOp BMul (mkCast (mkIndex (sinkClosedNode symT) (RIxConst 0 SIxUnit))) (mkLit (0.05 :: Double))
+                 in mkFor sh8 b0 $
+                      mkBinOp
+                        BAdd
+                        (mkBinOp BMul (mkLit (0.5 :: Double)) (mkIndex (sinkClosedNode n) (RIxVar (nameOf b0) sh8)))
+                        (mkBinOp BAdd (mkBinOp BMul (mkLit (0.25 :: Double)) (mkIndex (sinkClosedNode invB) (RIxVar (nameOf b0) sh8))) (mkBinOp BMul (mkLit (0.1 * fromIntegral k :: Double)) tScale))
          in mkVarChain (k - 1) n'
       varBase = mkVarChain (itVarDepth spec) symSt
       nxtSt =
         if itUseSTInLoop spec
           then
-            mkRunST
-              sh8
-              ( STProgram
-                  [ STNewMTab 0 sh8 varBase,
-                    STFor sh8 0 [STWriteMTab 0 sh8 (RIxVar 0 sh8) (mkBinOp BAdd (mkReadMTab 0 sh8 (RIxVar 0 sh8)) (mkBinOp BMul (mkLit (0.1 :: Double)) (mkIndex invA (RIxVar 0 sh8))))]
-                  ]
-                  0
-              )
+            withOpenedScope emptyScope $ \scST ->
+              let (mt0, sc1) = unsafeFreshBinderIn scST
+                  loopS =
+                    withFresh sc1 $ \b0 _ ->
+                      let mt0' = sinkName mt0
+                          ix0 = RIxVar (nameOf b0) sh8
+                       in STFor sh8 b0 [STWriteMTab mt0' sh8 ix0 (mkBinOp BAdd (mkReadMTab mt0' sh8 ix0) (mkBinOp BMul (mkLit (0.1 :: Double)) (mkIndex (sinkClosedNode invA) ix0)))]
+               in mkRunST sh8 (STProgram [STNewMTab mt0 sh8 (sinkClosedNode varBase), loopS] mt0)
           else varBase
       -- Pack state (8) + diag (2) into IxSum (IxFin 8) (IxFin 2)
       stepBody =
-        mkFor shOut 0 $
-          let o = mkOrd (RIxVar 0 shOut)
-              isSt = mkCmp CLt o (mkLit (8 :: Int64))
-              diagIdx = mkBinOp BSub o (mkLit (8 :: Int64))
-           in mkIf
-                isSt
-                (mkIndex nxtSt (RIxFromOrd sh8 o))
-                (mkBinOp BAdd (mkIndex nxtSt (RIxFromOrd sh8 diagIdx)) (mkIndex invA (RIxFromOrd sh8 diagIdx)))
+        withFresh emptyScope $ \b0 _ ->
+          mkFor shOut b0 $
+            let o = mkOrd (RIxVar (nameOf b0) shOut)
+                isSt = mkCmp CLt o (mkLit (8 :: Int64))
+                diagIdx = mkBinOp BSub o (mkLit (8 :: Int64))
+             in mkIf
+                  isSt
+                  (mkIndex (sinkClosedNode nxtSt) (RIxFromOrd sh8 o))
+                  (mkBinOp BAdd (mkIndex (sinkClosedNode nxtSt) (RIxFromOrd sh8 diagIdx)) (mkIndex (sinkClosedNode invA) (RIxFromOrd sh8 diagIdx)))
    in mkIterate sh4 (HNCons ctx0 HNNil) sh8 sh2 initN stepBody
 
 --------------------------------------------------------------------------------
@@ -987,7 +1118,7 @@ genImplicitContractSpec =
     <*> Gen.bool
     <*> Gen.bool
 
-compileImplicitContractSpec :: ImplicitContractSpec -> RawNode Mat4 Double
+compileImplicitContractSpec :: ImplicitContractSpec -> RawNode VoidS Mat4 Double
 compileImplicitContractSpec spec =
   let sh44 = six @Mat4
       sh4 = six @(IxFin 4)
@@ -1001,26 +1132,29 @@ compileImplicitContractSpec spec =
       mulOp = case icSemiring spec of
         SRStd -> BMul
         _ -> BAdd
-      iIx = RIxFst (RIxVar 0 sh44)
-      jIx = RIxSnd (RIxVar 0 sh44)
-      kIx = RIxVar 1 sh4
-      aIx = if icTransposeA spec then RIxPair kIx iIx else RIxPair iIx kIx
-      bIx = RIxPair kIx jIx
-      aRaw = mkIndex m0 aIx
-      aVal = if icUseUnaryWrap spec then mkUnOp USin aRaw else aRaw
-      bVal = mkIndex m1 bIx
-      prodCore = mkBinOp mulOp aVal bVal
-      -- Optional peeled reduction-invariant scalar factor inside reduction body
-      redBody =
-        if icUsePeeledScale spec && icSemiring spec == SRStd
-          then mkBinOp BMul (mkLit (icScale spec)) prodCore
-          else prodCore
-      redE = mkReduce mon sh4 1 redBody
-      fullBody =
-        if icInnerEmbed spec
-          then mkBinOp BAdd (mkBinOp BMul (mkLit (0.5 :: Double)) redE) (mkIndex m0 (RIxVar 0 sh44))
-          else redE
-   in mkFor sh44 0 fullBody
+   in withFresh emptyScope $ \b0 sc1 ->
+        let redE =
+              withFresh sc1 $ \b1 _ ->
+                let iIx = RIxFst (RIxVar (sinkName (nameOf b0)) sh44)
+                    jIx = RIxSnd (RIxVar (sinkName (nameOf b0)) sh44)
+                    kIx = RIxVar (nameOf b1) sh4
+                    aIx = if icTransposeA spec then RIxPair kIx iIx else RIxPair iIx kIx
+                    bIx = RIxPair kIx jIx
+                    aRaw = mkIndex (sinkClosedNode m0) aIx
+                    aVal = if icUseUnaryWrap spec then mkUnOp USin aRaw else aRaw
+                    bVal = mkIndex (sinkClosedNode m1) bIx
+                    prodCore = mkBinOp mulOp aVal bVal
+                    -- Optional peeled reduction-invariant scalar factor inside reduction body
+                    redBody =
+                      if icUsePeeledScale spec && icSemiring spec == SRStd
+                        then mkBinOp BMul (mkLit (icScale spec)) prodCore
+                        else prodCore
+                 in mkReduce mon sh4 b1 redBody
+            fullBody =
+              if icInnerEmbed spec
+                then mkBinOp BAdd (mkBinOp BMul (mkLit (0.5 :: Double)) redE) (mkIndex (sinkClosedNode m0) (RIxVar (nameOf b0) sh44))
+                else redE
+         in mkFor sh44 b0 fullBody
 
 --------------------------------------------------------------------------------
 -- 7. Scheduling, Interval Packing & Contraction Tree Generators
@@ -1094,44 +1228,50 @@ genRandomHypergraphAndTree = do
 -- | Shift every bound index, scalar, ST ref, and ST MTab ID inside a closed
 -- 'RawNode' by fixed positive offsets, producing a semantically identical
 -- alpha-equivalent IR graph with different digests.
-scrambleNodeVarIds :: (TensorScalar a) => Int -> Int -> Int -> RawNode i a -> RawNode i a
+scrambleNodeVarIds :: (TensorScalar a) => Int -> Int -> Int -> RawNode VoidS i a -> RawNode VoidS i a
 scrambleNodeVarIds vOff rOff mOff = goNode
   where
-    goNode :: (TensorScalar b) => RawNode j b -> RawNode j b
+    goNode :: forall m m' j b. (TensorScalar b) => RawNode m j b -> RawNode m' j b
     goNode = \case
-      n@(NInput {}) -> n
-      NFor _ s v b -> mkFor s (v + vOff) (goExpr b)
+      NInput _ nm sh -> mkInput nm sh
+      NFor _ s b body ->
+        unsafeBinderAtId (binderId b + vOff) $ \b' ->
+          mkFor s b' (goExpr body)
       NReindex _ m inner -> mkReindex m (goNode inner)
-      NScatter _ cm si sj v ix e -> mkScatter (goMon cm) si sj (v + vOff) (goIx ix) (goExpr e)
+      NScatter _ cm si sj b ix e ->
+        unsafeBinderAtId (binderId b + vOff) $ \b' ->
+          mkScatter (goMon cm) si sj b' (goIx ix) (goExpr e)
       NRunAccum _ cm s (AccumProgram stms) -> mkRunAccum (goMon cm) s (AccumProgram (map goAcc stms))
-      NRunST _ s (STProgram stms res) -> mkRunST s (STProgram (map goST stms) (res + mOff))
-      n@(NRunSTOut {}) -> n
-      NScan _ s initE xs cv xv stepE -> mkScan s (goExpr initE) (goNode xs) (cv + vOff) (xv + vOff) (goExpr stepE)
+      NRunST _ s (STProgram stms res) ->
+        case dExtRefl @m' of
+          Ext -> mkRunST s (STProgram (map (goST @_ @m') stms) (unsafeNameInScope @MTabR @m' (nameId res + mOff)))
+      NRunSTOut _ _ _ -> error "scrambleNodeVarIds: NRunSTOut not supported"
+      NScan _ s initE xs bC bX stepE ->
+        unsafeBinderAtId (binderId bC + vOff) $ \bC' ->
+          unsafeBinderAtId (binderId bX + vOff) $ \bX' ->
+            mkScan s (goExpr initE) (goNode xs) bC' bX' (goExpr stepE)
       NAssocScan _ mon s xs -> mkAssocScan (goMon mon) s (goNode xs)
       NContract _ sr spec ->
         mkContract sr (spec {csOperands = [ContractOperand (goNode n) ls | ContractOperand n ls <- csOperands spec]})
-      n@(NKernelPrim {}) -> n
+      NKernelPrim _ _ _ -> error "scrambleNodeVarIds: NKernelPrim not supported"
       NIterate _ steps ctxs st diag initN body ->
         mkIterate steps (goHNodes ctxs) st diag (goNode initN) (scrambleNodeVarIds vOff rOff mOff body)
       NAnnotate _ attrs inner -> mkAnnotateNode attrs (goNode inner)
 
-    goHNodes :: HNodeArgs specs -> HNodeArgs specs
+    goHNodes :: forall m m' specs. HNodeArgs m specs -> HNodeArgs m' specs
     goHNodes HNNil = HNNil
     goHNodes (HNCons n rest) = HNCons (goNode n) (goHNodes rest)
 
     goMon :: (TensorScalar b) => MonoidSpec b -> MonoidSpec b
-    goMon mon =
-      mkMonoidSpecWithKind
-        (msFastKind mon)
-        (goExpr (msEmpty mon))
-        (msLhsVar mon + vOff)
-        (msRhsVar mon + vOff)
-        (goExpr (msCombine mon))
+    goMon (MonoidSpec _ emptyE bL bR combE _ _ fk) =
+      unsafeBinderAtId (binderId bL + vOff) $ \bL' ->
+        unsafeBinderAtId (binderId bR + vOff) $ \bR' ->
+          mkMonoidSpecWithKind fk (goExpr emptyE) bL' bR' (goExpr combE)
 
-    goIx :: IxExpr k -> IxExpr k
+    goIx :: forall m m' k. RawIx m k -> RawIx m' k
     goIx = \case
-      RIxVar v s -> RIxVar (v + vOff) s
-      c@(RIxConst {}) -> c
+      RIxVar v s -> RIxVar (unsafeNameInScope (nameId v + vOff)) s
+      RIxConst c s -> RIxConst c s
       RIxPair a b -> RIxPair (goIx a) (goIx b)
       RIxFst p -> RIxFst (goIx p)
       RIxSnd p -> RIxSnd (goIx p)
@@ -1143,51 +1283,79 @@ scrambleNodeVarIds vOff rOff mOff = goNode
       RIxApplyPrism pr a -> RIxApplyPrism pr (goIx a)
       RIxFromOrd s e -> RIxFromOrd s (goExpr e)
 
-    goExpr :: RawExpr b -> RawExpr b
+    goExpr :: forall m m' b. RawExpr m b -> RawExpr m' b
     goExpr = \case
-      e@(ELit {}) -> e
-      EScalarVar _ v nm -> mkScalarVar (v + vOff) nm
+      ELit _ v -> mkLit v
+      EScalarVar _ v nm -> mkScalarVar (unsafeNameInScope (nameId v + vOff)) nm
       EOrd _ ix -> mkOrd (goIx ix)
-      e@(EShapeSize {}) -> e
+      EShapeSize d s -> EShapeSize d s
       EUnOp _ op x -> mkUnOp op (goExpr x)
       EBinOp _ op x y -> mkBinOp op (goExpr x) (goExpr y)
       ECmp _ op x y -> mkCmp op (goExpr x) (goExpr y)
       ESelect _ c t f -> mkSelect (goExpr c) (goExpr t) (goExpr f)
       EIf _ c t f -> mkIf (goExpr c) (goExpr t) (goExpr f)
-      ELet _ v r b -> mkLet (v + vOff) (goExpr r) (goExpr b)
+      ELet _ b r body ->
+        unsafeBinderAtId (binderId b + vOff) $ \b' ->
+          mkLet b' (goExpr r) (goExpr body)
       ECast _ x -> mkCast (goExpr x)
       ERealPart _ x -> mkRealPart (goExpr x)
       EImagPart _ x -> mkImagPart (goExpr x)
       EMkComplex _ r i -> mkMkComplex (goExpr r) (goExpr i)
       EIndex _ n ix -> mkIndex (goNode n) (goIx ix)
-      EReduce _ mon s v b -> mkReduce (goMon mon) s (v + vOff) (goExpr b)
+      EReduce _ mon s b body ->
+        unsafeBinderAtId (binderId b + vOff) $ \b' ->
+          mkReduce (goMon mon) s b' (goExpr body)
       EScalarPrim _ sp args -> mkScalarPrim sp (goHExprs args)
       EAnnotate _ attrs x -> mkAnnotateExpr attrs (goExpr x)
-      EReadSTRef _ rid -> mkReadSTRef (rid + rOff)
-      EReadMTab _ tid s ix -> mkReadMTab (tid + mOff) s (goIx ix)
-      ERunSTScalar _ (STProgram stms r) -> mkRunSTScalar (STProgram (map goST stms) (goExpr r))
-      EGuardedAffine _ aff ix dv b -> mkGuardedAffine aff (goIx ix) (dv + vOff) (goExpr b)
+      EReadSTRef _ rid -> mkReadSTRef (unsafeNameInScope (nameId rid + rOff))
+      EReadMTab _ tid s ix -> mkReadMTab (unsafeNameInScope (nameId tid + mOff)) s (goIx ix)
+      ERunSTScalar _ (STProgram stms (RawExprS r)) ->
+        case dExtRefl @m' of
+          Ext -> mkRunSTScalar (STProgram (map (goST @_ @m') stms) (RawExprS (goExpr @_ @m' r)))
+      EGuardedAffine _ aff ix dv b ->
+        unsafeBinderAtId (binderId dv + vOff) $ \dv' ->
+          mkGuardedAffine aff (goIx ix) dv' (goExpr b)
 
-    goHExprs :: HExprArgs ts -> HExprArgs ts
+    goHExprs :: forall m m' ts. HExprArgs m ts -> HExprArgs m' ts
     goHExprs HANil = HANil
     goHExprs (HACons e r) = HACons (goExpr e) (goHExprs r)
 
-    goAcc :: AccumStmt k b -> AccumStmt k b
+    goAcc :: forall m m' k b. AccumStmt m k b -> AccumStmt m' k b
     goAcc = \case
       AccumWrite ix e -> AccumWrite (goIx ix) (goExpr e)
-      AccumParFor s v b -> AccumParFor s (v + vOff) (map goAcc b)
-      AccumWhen c b -> AccumWhen (goExpr c) (map goAcc b)
+      AccumParFor s b body ->
+        unsafeBinderAtId (binderId b + vOff) $ \b' ->
+          AccumParFor s b' (map goAcc body)
+      AccumWhen c body -> AccumWhen (goExpr c) (map goAcc body)
 
-    goST :: STStmt -> STStmt
+    goSlice :: forall m m' b. STMTabSlice m b -> STMTabSlice m' b
+    goSlice sl =
+      STMTabSlice
+        (unsafeNameInScope (nameId (smsTabId sl) + mOff))
+        (goExpr (smsRowOff sl))
+        (goExpr (smsColOff sl))
+        (goExpr (smsRows sl))
+        (goExpr (smsCols sl))
+        (goExpr (smsRowStride sl))
+        (smsOp sl)
+
+    goST :: forall m m'. STStmt m -> STStmt m'
     goST = \case
-      STNewRef rid e -> STNewRef (rid + rOff) (goExpr e)
-      STWriteRef rid e -> STWriteRef (rid + rOff) (goExpr e)
-      STNewMTab tid s n -> STNewMTab (tid + mOff) s (goNode n)
-      STWriteMTab tid s ix e -> STWriteMTab (tid + mOff) s (goIx ix) (goExpr e)
-      STAtomicAddMTab tid s ix e -> STAtomicAddMTab (tid + mOff) s (goIx ix) (goExpr e)
-      STFor s v b -> STFor s (v + vOff) (map goST b)
-      STParFor s v b -> STParFor s (v + vOff) (map goST b)
-      STWhile c b -> STWhile (goExpr c) (map goST b)
-      STWhen c b -> STWhen (goExpr c) (map goST b)
-      STReduce mon s v b rid -> STReduce (goMon mon) s (v + vOff) (goExpr b) (rid + rOff)
-      s@(STContractUpdate {}) -> s
+      STNewRef rid e -> STNewRef (unsafeNameInScope (nameId rid + rOff)) (goExpr e)
+      STWriteRef rid e -> STWriteRef (unsafeNameInScope (nameId rid + rOff)) (goExpr e)
+      STNewMTab tid s n -> STNewMTab (unsafeNameInScope (nameId tid + mOff)) s (goNode n)
+      STWriteMTab tid s ix e -> STWriteMTab (unsafeNameInScope (nameId tid + mOff)) s (goIx ix) (goExpr e)
+      STAtomicAddMTab tid s ix e -> STAtomicAddMTab (unsafeNameInScope (nameId tid + mOff)) s (goIx ix) (goExpr e)
+      STFor s b body ->
+        unsafeBinderAtId (binderId b + vOff) $ \b' ->
+          STFor s b' (map goST body)
+      STParFor s b body ->
+        unsafeBinderAtId (binderId b + vOff) $ \b' ->
+          STParFor s b' (map goST body)
+      STWhile c body -> STWhile (goExpr c) (map goST body)
+      STWhen c body -> STWhen (goExpr c) (map goST body)
+      STReduce mon s b body rid ->
+        unsafeBinderAtId (binderId b + vOff) $ \b' ->
+          STReduce (goMon mon) s b' (goExpr body) (unsafeNameInScope (nameId rid + rOff))
+      STContractUpdate sr mode sA sB sC tri ->
+        STContractUpdate sr mode (goSlice sA) (goSlice sB) (goSlice sC) tri

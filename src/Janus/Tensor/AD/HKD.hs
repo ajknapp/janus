@@ -38,14 +38,18 @@ module Janus.Tensor.AD.HKD
     toIdentity,
 
     -- * Structured AD Argument / Output Class (`ADArg`)
+    SomeTNodeAny (..),
     ADArg (..),
     adMapTabs,
     adLeafCount,
     adToNodes,
+    adToTNodes,
     adToSomeRawNodes,
     adMkSymbolic,
+    adMkSymbolicT,
     adExtractGrads,
     adRebuildFromNodes,
+    adRebuildFromTNodes,
     adZipNodesChecked,
     zipWithChecked,
     freshADName,
@@ -124,7 +128,6 @@ import Janus.Tensor.AD.Types
     zeroRawNode,
   )
 import Janus.Tensor.Algebra (TensorScalar)
-import Janus.Tensor.Compile.ILP (SomeRawNode (..))
 import Janus.Tensor.DSL
   ( IxExpr (IxOrd, IxUnit),
     castT,
@@ -143,8 +146,9 @@ import Janus.Tensor.DSL
     (.<),
     (.>=),
   )
-import Janus.Tensor.IR (Expr, RawNode, Tab, VectorTab, buildNode, materialize)
-import Janus.Tensor.Index (IxFin, IxKind (..), IxSet (..), eqSIx, sixStaticSize)
+import Janus.Tensor.Foil (S (VoidS))
+import Janus.Tensor.IR (Expr, RawNode, SomeRawNode (..), TNode, Tab, VectorTab, buildNode, fromNode, materialize)
+import Janus.Tensor.Index (IxFin, IxKind (..), IxSet (..), SIx, eqSIx, sixStaticSize)
 import Linear.V2 (V2)
 import Linear.V3 (V3)
 import Linear.V4 (V4)
@@ -285,6 +289,12 @@ adMapTabs f = runIdentity . adTraverseTabs (Identity . f)
 adLeafCount :: (ADArg x) => x -> Int
 adLeafCount = length . adToNodes
 
+-- | Existential wrapper around a scope-polymorphic 'TNode' (preserving
+-- enclosing Foil scopes such as 'TensorST' 'TRef's or outer 'forIx' indices
+-- when 'grad'\/'vjp'\/'jvp' is invoked on open expressions).
+data SomeTNodeAny where
+  SomeTNodeAny :: (TensorScalar b) => !(SIx i) -> !(TNode i b) -> SomeTNodeAny
+
 -- | Collect every leaf in an 'ADArg' as an existential 'SomeRawNodeAny' in
 -- canonical traversal order.
 adToNodes :: (ADArg x) => x -> [SomeRawNodeAny]
@@ -296,6 +306,18 @@ adToNodes x =
               let n = buildNode (materialize t)
                in Const (Endo (SomeRawNodeAny (six) n :))
           )
+          x
+    )
+    []
+
+-- | Scope-polymorphic counterpart of 'adToNodes' that preserves enclosing
+-- binders (e.g. 'TensorST' 'TRef's) without prematurely evaluating at 'emptyScope'.
+adToTNodes :: (ADArg x) => x -> [SomeTNodeAny]
+adToTNodes x =
+  appEndo
+    ( getConst $
+        adTraverseTabs
+          (\t -> Const (Endo (SomeTNodeAny six (materialize t) :)))
           x
     )
     []
@@ -338,6 +360,31 @@ adMkSymbolic prefix used0 x =
       put (nm : used, (nm, SomeRawNodeAny (six @i) n) : acc)
       pure (inputTab @i @s nm)
 
+-- | Scope-polymorphic counterpart of 'adMkSymbolic' that keeps each primal
+-- leaf as a 'TNode' so 'grad'\/'vjp'\/'jvp' can differentiate open expressions
+-- referencing enclosing 'TensorST' 'TRef's or outer loop indices.
+adMkSymbolicT ::
+  (ADArg x) =>
+  Text.Text ->
+  [Text.Text] ->
+  x ->
+  (x, [(Text.Text, SomeTNodeAny)])
+adMkSymbolicT prefix used0 x =
+  let (symX, (_, revPairs)) = runState (adTraverseTabs step x) (used0, [])
+   in (symX, reverse revPairs)
+  where
+    step ::
+      forall i s.
+      (IxSet i, TensorScalar s, Floating s, Show s) =>
+      Tab i (Expr s) ->
+      State ([Text.Text], [(Text.Text, SomeTNodeAny)]) (Tab i (Expr s))
+    step tab = do
+      (used, acc) <- get
+      let nm = freshADName prefix used
+          tn = materialize tab
+      put (nm : used, (nm, SomeTNodeAny (six @i) tn) : acc)
+      pure (inputTab @i @s nm)
+
 -- | Extract accumulated gradients for every leaf in @template@ from a gradient
 -- map using the ordered symbolic input names @inNms@ (filling missing entries
 -- with zeros of matching shape and scalar type).
@@ -360,7 +407,7 @@ adExtractGrads gMap inNms template = evalState (adTraverseTabs step template) in
         (nm : rest) -> do
           put rest
           pure $ case Map.lookup nm gMap of
-            Just (SomeRawNodeAny sh' (gN :: RawNode i' b))
+            Just (SomeRawNodeAny sh' (gN :: RawNode VoidS i' b))
               | Just Refl <- eqT @s @b,
                 Just Refl <- eqSIx (six @i) sh' ->
                   rawNodeToTab gN
@@ -389,11 +436,42 @@ adRebuildFromNodes lbl nodes template =
     step _ = do
       remNodes <- get
       case remNodes of
-        (SomeRawNodeAny sh' (n :: RawNode i' b) : rest)
+        (SomeRawNodeAny sh' (n :: RawNode VoidS i' b) : rest)
           | Just Refl <- eqT @s @b,
             Just Refl <- eqSIx (six @i) sh' -> do
               put rest
               pure (rawNodeToTab n)
+          | otherwise ->
+              error (lbl <> ": tensor shape or scalar type mismatch during reconstruction")
+        [] ->
+          error (lbl <> ": too few tensor nodes during reconstruction")
+
+-- | Scope-polymorphic counterpart of 'adRebuildFromNodes'.
+adRebuildFromTNodes ::
+  (ADArg x) =>
+  String ->
+  [SomeTNodeAny] ->
+  x ->
+  x
+adRebuildFromTNodes lbl nodes template =
+  let (res, leftover) = runState (adTraverseTabs step template) nodes
+   in case leftover of
+        [] -> res
+        _ -> error (lbl <> ": extra tensor nodes remaining after reconstruction")
+  where
+    step ::
+      forall i s.
+      (IxSet i, TensorScalar s, Floating s, Show s) =>
+      Tab i (Expr s) ->
+      State [SomeTNodeAny] (Tab i (Expr s))
+    step _ = do
+      remNodes <- get
+      case remNodes of
+        (SomeTNodeAny sh' (tn :: TNode i' b) : rest)
+          | Just Refl <- eqT @s @b,
+            Just Refl <- eqSIx (six @i) sh' -> do
+              put rest
+              pure (fromNode tn)
           | otherwise ->
               error (lbl <> ": tensor shape or scalar type mismatch during reconstruction")
         [] ->
@@ -410,7 +488,7 @@ zipWithChecked lbl _ _ = error (lbl <> ": container structure length mismatch")
 adZipNodesChecked :: String -> [SomeRawNodeAny] -> [SomeRawNodeAny] -> [(SomeRawNodeAny, SomeRawNodeAny)]
 adZipNodesChecked lbl xs ys = map checkPair (zipWithChecked lbl xs ys)
   where
-    checkPair p@(SomeRawNodeAny sh1 (_ :: RawNode i1 a1), SomeRawNodeAny sh2 (_ :: RawNode i2 a2)) =
+    checkPair p@(SomeRawNodeAny sh1 (_ :: RawNode VoidS i1 a1), SomeRawNodeAny sh2 (_ :: RawNode VoidS i2 a2)) =
       case (eqT @a1 @a2, eqSIx sh1 sh2) of
         (Just Refl, Just Refl) -> p
         _ -> error (lbl <> ": tensor shape or scalar type mismatch between paired containers")
@@ -513,7 +591,7 @@ adZipTabsWith lbl f lhs rhs =
     step aTab = do
       remNodes <- get
       case remNodes of
-        (SomeRawNodeAny sh' (bN :: RawNode i' b) : rest)
+        (SomeRawNodeAny sh' (bN :: RawNode VoidS i' b) : rest)
           | Just Refl <- eqT @s @b,
             Just Refl <- eqSIx (six @i) sh' -> do
               put rest
@@ -627,7 +705,7 @@ adDotDouble lhs rhs =
     step aTab = do
       (remNs, acc) <- get
       case remNs of
-        (SomeRawNodeAny sh' (bN :: RawNode i' b) : rest)
+        (SomeRawNodeAny sh' (bN :: RawNode VoidS i' b) : rest)
           | Just Refl <- eqT @s @b,
             Just Refl <- eqSIx (six @i) sh' -> do
               let bTab = rawNodeToTab bN

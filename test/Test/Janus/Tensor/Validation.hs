@@ -316,11 +316,11 @@ checkDifferentialClosure = do
         Tab (IxProd (IxFin 3) (IxFin 5)) (Expr Double) ->
         Tab (IxProd (IxFin 4) (IxFin 5)) (Expr Double)
       dWFn x cot = matmul (transposeTab x) cot
-      dWNode = fuseNode defaultFuseConfig (buildTensorFn dWFn)
+      dWNode = canonicalizeForILP (buildTensorFn dWFn)
   case dWNode of
     NContract _ _ spec ->
       assertEqual "Adjoint contraction recognized for optimal planning" 2 (length (csOperands spec))
-    _ -> pure ()
+    _ -> assertFailure "Expected canonicalizeForILP to preserve NContract for adjoint contraction"
   let xVec = VS.generate 12 (\i -> fromIntegral (i + 1) :: Double)
       cotVec = VS.generate 15 (\i -> fromIntegral (i + 1) * 0.5 :: Double)
   vIO <- runTensorIO defaultCompileConfig emptyDimEnv dWFn xVec cotVec

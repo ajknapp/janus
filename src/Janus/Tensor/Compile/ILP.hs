@@ -1,3 +1,4 @@
+{-# LANGUAGE DataKinds #-}
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE LambdaCase #-}
@@ -12,7 +13,11 @@
 -- construct in @Janus.Tensor@ ('NFor', 'NReindex' Iso/Prism/Affine, 'NScan',
 -- 'NAssocScan', 'NScatter', 'NRunAccum', 'NRunST', 'NContract' transpose
 -- absorption & prologue/epilogue fusion, 'NKernelPrim', and zero-copy
--- 'NAnnotate'), plus Phase-2 exact minimum-peak-memory cluster scheduling.
+-- 'NAnnotate'), with global Phase-1 fusion (including row-local chains,
+-- AssocScan+unpack, N-D layout-matching transpose elimination, root-slice DPS,
+-- and in-place ST handoffs), Phase-2 exact minimum-peak-memory cluster
+-- scheduling, optional Checkmate rematerialization, and Phase-3 roofline loop
+-- micro-scheduling.
 module Janus.Tensor.Compile.ILP
   ( -- * Optimizer Tiers & Configuration
     ILPOptTier (..),
@@ -63,28 +68,18 @@ import Janus.Backend.C.Hardware
     defaultCPUProfile,
   )
 import Janus.Tensor.Algebra (TensorScalar)
+import Janus.Tensor.Compile.CSE (CSEAnyNode (..), cseMultiRawNodes)
 import Janus.Tensor.Compile.Cluster
   ( ClusterPlan (..),
     FusedCluster (..),
     ILPStats (..),
-    SomeClusterBinding (..),
     adjustClusterSTExtraScratch,
-    clusterDeps,
     clusterId,
     clusterManifestOutputs,
     cseClusterForBindings,
-    fuseAssocScanUnpacks,
-    fuseRowLocalChains,
-    matchRootDisjointSlices,
     pruneDeadClusterManifests,
     splitClusterPlanInvariant,
-  )
-import Janus.Tensor.Compile.Layout
-  ( PadSpec (..),
-    TensorLayout (..),
-    colMajorLayout,
-    layoutIsRowMajor,
-    rowMajorLayout,
+    verifyClusterPlanTopo,
   )
 import Janus.Tensor.Compile.Fuse (alphaCanonicalizeMulti, canonicalizeMultiForILP)
 import Janus.Tensor.Compile.ILP.Cost
@@ -117,35 +112,31 @@ import Janus.Tensor.Compile.ILP.Schedule
     scheduleClustersWavefrontAndPackWithConfig,
   )
 import Janus.Tensor.Compile.ILP.Solver (SolverConfig (..), defaultSolverConfig)
+import Janus.Tensor.Compile.Layout (layoutIsRowMajor)
 import Janus.Tensor.Compile.LoopSchedule
   ( scheduleIsTiled,
     scheduleIsVectorized,
     scheduleUsesWMMA,
   )
 import Janus.Tensor.Compile.Schedule (align64)
-import Janus.Tensor.Compile.CSE (CSEAnyNode (..), cseMultiRawNodes)
+import Janus.Tensor.Compile.Verified
+  ( StepIdx (..),
+    insertDigestAliasOrKeep,
+    resolveDigestKey,
+  )
 import Janus.Tensor.Contract.Hypergraph (CostModel (..))
 import Janus.Tensor.Contract.Plan (PlanConfig (..))
 import Janus.Tensor.Contract.Recognize (lowerUnaryContracts, recognizeContractions)
+import Janus.Tensor.Foil (S (VoidS))
 import Janus.Tensor.IR
   ( Digest,
-    HExprArgs (..),
-    IxExpr (..),
-    RawExpr (..),
-    RawNode (..),
-    STProgram (..),
-    STStmt (..),
+    RawNode,
     iterStateInputName,
     iterStepInputName,
-    mkLet,
     rawNodeDigest,
-    rawNodeShape,
   )
-import Janus.Tensor.Index (DimEnv, IxIso (..), SIx (..), sixEvalSize)
+import Janus.Tensor.Index (DimEnv, sixEvalSize)
 import System.IO.Unsafe (unsafePerformIO)
-
-data SomeBindLet where
-  SomeBindLet :: (TensorScalar b) => !(RawExpr b) -> SomeBindLet
 
 -- | Optimization tier governing solver budgets, optimality gaps, and
 -- search depth. 'ILPTierGreedy' skips HiGHS completely and decodes the
@@ -184,6 +175,7 @@ data ILPConfig = ILPConfig
     ilpPrecisionPolicy :: !MathPrecisionPolicy,
     -- | Wall-clock safety ceiling (ms); @<= 0@ disables wall-clock cutoff so
     -- termination depends strictly on deterministic node\/iteration limits.
+    -- Defaults to @0@ across all tiers for bit-identical determinism.
     ilpTimeLimitMs :: !Int,
     -- | Deterministic HiGHS branch-and-bound node cap (@mip_max_nodes@).
     ilpMaxMipNodes :: !(Maybe Int),
@@ -211,7 +203,8 @@ data ILPConfig = ILPConfig
   deriving stock (Eq, Ord, Show)
 
 -- | Build an 'ILPConfig' calibrated for a target 'HardwareProfile' and
--- 'ILPOptTier'.
+-- 'ILPOptTier'. All tiers default to @ilpTimeLimitMs = 0@ (strictly
+-- deterministic node and iteration limits, single-threaded, seed 0).
 ilpConfigForTier :: HardwareProfile -> ILPOptTier -> ILPConfig
 ilpConfigForTier hw tier =
   let isGpu = case hw of
@@ -225,7 +218,7 @@ ilpConfigForTier hw tier =
             ilpAutoCalibrateCostModel = True,
             ilpHardwareProfile = hw,
             ilpPrecisionPolicy = PrecisionRelaxedAssoc,
-            ilpTimeLimitMs = 5000,
+            ilpTimeLimitMs = 0,
             ilpMaxMipNodes = Just 2000,
             ilpMaxSimplexIters = Just 100000,
             ilpMipRelGap = 1.0e-4,
@@ -257,26 +250,26 @@ ilpConfigForTier hw tier =
             }
         ILPTierFast ->
           base
-            { ilpTimeLimitMs = 2000,
-              ilpMaxMipNodes = Just 500,
+            { ilpTimeLimitMs = 0,
+              ilpMaxMipNodes = Just 32,
               ilpMaxSimplexIters = Just 30000,
-              ilpMipRelGap = 1.0e-2,
+              ilpMipRelGap = 2.0e-2,
               ilpMaxHorizDegree = 8
             }
         ILPTierBalanced ->
           base
-            { ilpTimeLimitMs = 5000,
-              ilpMaxMipNodes = Just 2000,
+            { ilpTimeLimitMs = 0,
+              ilpMaxMipNodes = Just 128,
               ilpMaxSimplexIters = Just 100000,
-              ilpMipRelGap = 1.0e-4,
+              ilpMipRelGap = 1.0e-2,
               ilpMaxHorizDegree = 16
             }
         ILPTierAggressive ->
           base
-            { ilpTimeLimitMs = 20000,
-              ilpMaxMipNodes = Just 10000,
+            { ilpTimeLimitMs = 0,
+              ilpMaxMipNodes = Just 1000,
               ilpMaxSimplexIters = Just 500000,
-              ilpMipRelGap = 1.0e-5,
+              ilpMipRelGap = 1.0e-3,
               ilpMaxClusterSize = 24,
               ilpMaxHorizDegree = 24
             }
@@ -315,19 +308,21 @@ defaultMemoryFirstILPConfig =
 defaultILPConfig :: ILPConfig
 defaultILPConfig = defaultCPUILPConfig
 
--- | Optimize a 'RawNode' DAG using HiGHS ILP, returning @Left err@ if the
--- solver fails or times out without a feasible solution.
+-- | Optimize a closed 'RawNode VoidS' DAG using HiGHS ILP, returning
+-- @Left err@ if the solver fails or times out without a feasible solution.
 optimizeNodeILP ::
   forall i a.
   (TensorScalar a) =>
   ILPConfig ->
   PlanConfig ->
   DimEnv ->
-  RawNode i a ->
+  RawNode VoidS i a ->
   Either String ClusterPlan
 optimizeNodeILP cfg planCfg dEnv raw0 =
   optimizeMultiNodeILP cfg planCfg dEnv [SomeRawNode raw0]
 
+-- | Total projection cache key over roots, 'DimEnv', 'ILPConfig', and every
+-- field of 'PlanConfig'.
 data PlanCacheKey = PlanCacheKey
   { pckRoots :: ![Digest],
     pckDimEnv :: !DimEnv,
@@ -340,6 +335,20 @@ data PlanCacheKey = PlanCacheKey
     pckRestarts :: !Int
   }
   deriving stock (Eq, Ord)
+
+mkPlanCacheKey :: [SomeRawNode] -> DimEnv -> ILPConfig -> PlanConfig -> PlanCacheKey
+mkPlanCacheKey roots0 dEnv cfg (PlanConfig (CostModel cmNm _ cmMemW) maxMem exactT topK restarts) =
+  PlanCacheKey
+    { pckRoots = [rawNodeDigest n | SomeRawNode n <- roots0],
+      pckDimEnv = dEnv,
+      pckILPConfig = cfg,
+      pckCostModelName = cmNm,
+      pckCostMemWeight = cmMemW,
+      pckMaxMemBytes = maxMem,
+      pckExactThresh = exactT,
+      pckTopK = topK,
+      pckRestarts = restarts
+    }
 
 -- | Thread-safe two-generation bounded deterministic cache of solved
 -- 'ClusterPlan's so repeated compilations avoid redundant HiGHS solves
@@ -376,7 +385,7 @@ lookupOrComputePlan key compute = unsafePerformIO $ do
               pure (Right plan)
 {-# NOINLINE lookupOrComputePlan #-}
 
--- | Optimize a multi-output 'RawNode' DAG (e.g., reverse-mode AD
+-- | Optimize a multi-output 'RawNode VoidS' DAG (e.g., reverse-mode AD
 -- @[loss, dW_1, ..., dW_L]@) jointly using HiGHS ILP. All requested outputs are
 -- kept manifest and written directly to caller-owned output buffers (occupying
 -- zero scratchpad bytes).
@@ -392,18 +401,7 @@ optimizeMultiNodeILP cfg planCfg0 dEnv roots0 =
         case (ilpMemoryBudgetBytes cfg, pcMaxMemoryBytes planCfg0) of
           (Just b, Nothing) -> planCfg0 {pcMaxMemoryBytes = Just (fromIntegral b)}
           _ -> planCfg0
-      cacheKey =
-        PlanCacheKey
-          { pckRoots = [rawNodeDigest n | SomeRawNode n <- roots0],
-            pckDimEnv = dEnv,
-            pckILPConfig = cfg,
-            pckCostModelName = cmName (pcCostModel planCfg),
-            pckCostMemWeight = cmMemoryWeight (pcCostModel planCfg),
-            pckMaxMemBytes = pcMaxMemoryBytes planCfg,
-            pckExactThresh = pcExactThreshold planCfg,
-            pckTopK = pcTopK planCfg,
-            pckRestarts = pcNumGreedyRestarts planCfg
-          }
+      cacheKey = mkPlanCacheKey roots0 dEnv cfg planCfg
    in lookupOrComputePlan cacheKey (optimizeMultiNodeILPUncached cfg planCfg dEnv roots0)
 
 optimizeMultiNodeILPUncached ::
@@ -466,38 +464,43 @@ optimizeMultiNodeILPUncached cfg planCfg dEnv roots0 = do
                 else 0.0
           }
       fg = extractFusionGraphMulti p1Cfg planCfg dEnv roots1
-      rawDigs = [resolveAlias (fgAliases fg) (rawNodeDigest n) | SomeRawNode n <- roots1]
-      -- Also alias pre-contraction-recognition root digests to their resolved digests
-      recRootAliases =
-        Map.fromList
-          [ (rawNodeDigest n0, d1)
-            | (SomeRawNode n0, d1) <- zip roots0 rawDigs,
-              rawNodeDigest n0 /= d1
-          ]
-      allAliases = Map.union recRootAliases (fgAliases fg)
-      rootDig = case rawDigs of (d : _) -> d; [] -> error "optimizeMultiNodeILP: impossible"
-      outDigSet = Set.fromList rawDigs
+      rawDigs = [resolveDigestKey (fgAliases fg) (rawNodeDigest n) | SomeRawNode n <- roots1]
+      -- Alias pre-contraction-recognition root digests to their resolved digests
+      recRootPairs =
+        [ (rawNodeDigest n0, d1)
+          | (SomeRawNode n0, d1) <- zip roots0 rawDigs,
+            rawNodeDigest n0 /= d1
+        ]
   p1Sol <-
     if isGreedy
       then solvePhase1Greedy p1Cfg fg
       else solvePhase1Fusion p1Cfg fg
-  let layouts0 = p1Layouts p1Sol
-      layoutDims0 = p1LayoutDims p1Sol
-      clustersPruned = map cseClusterForBindings (pruneDeadClusterManifests allAliases outDigSet (p1Clusters p1Sol))
+  let allAliasesFinal =
+        foldl'
+          (\acc (srcD, dstD) -> insertDigestAliasOrKeep srcD dstD acc)
+          (p1Aliases p1Sol)
+          recRootPairs
+      rawDigsFinal = [resolveDigestKey allAliasesFinal d | d <- rawDigs]
+      rootDig = case rawDigsFinal of
+        (d : _) -> d
+        [] -> error "optimizeMultiNodeILP: impossible"
+      outDigSet = Set.fromList rawDigsFinal
+      outputSlices = p1OutputSlices p1Sol
+      directOutDigSet =
+        Set.union
+          outDigSet
+          (Set.map (resolveDigestKey allAliasesFinal) (Map.keysSet outputSlices))
+      layouts = p1Layouts p1Sol
+      layoutDims = p1LayoutDims p1Sol
+      clustersPruned =
+        map
+          cseClusterForBindings
+          (pruneDeadClusterManifests allAliasesFinal directOutDigSet (p1Clusters p1Sol))
       clustersIterPlanned = map (planClusterIterate cfg planCfg dEnv) clustersPruned
-      -- All cluster-level zero-copy / fusion rewrites run STRICTLY BEFORE Phase 2
-      -- so Phase 2 schedules and packs the final clusters ONCE (including under
-      -- memory budgets!) without any second re-pack pass.
-      (clustersDPS, outputSlices) =
-        eliminateRootSlicePacks dEnv allAliases layouts0 rawDigs outDigSet clustersIterPlanned
-      directOutDigSet = Set.union outDigSet (Map.keysSet outputSlices)
-      (allAliasesTr, layouts, layoutDims, clustersTr) =
-        eliminateLayoutMatchingTransposes dEnv allAliases layouts0 layoutDims0 directOutDigSet clustersDPS
-      clustersAU = fuseAssocScanUnpacks allAliasesTr directOutDigSet clustersTr
-      clustersRL = fuseRowLocalChains dEnv allAliasesTr layouts layoutDims directOutDigSet clustersAU
-      handoffs = findInPlaceSTHandoffs allAliasesTr layouts layoutDims directOutDigSet clustersRL
-      allAliasesFinal = Map.union handoffs allAliasesTr
-      clustersPreP2 = map (adjustClusterSTExtraScratch dEnv allAliasesFinal layouts layoutDims) clustersRL
+      clustersPreP2 =
+        map
+          (adjustClusterSTExtraScratch dEnv allAliasesFinal layouts layoutDims)
+          clustersIterPlanned
       p2Cfg = case ilpOptTier cfg of
         ILPTierGreedy -> fastPhase2Config
         ILPTierFast -> fastPhase2Config
@@ -507,13 +510,18 @@ optimizeMultiNodeILPUncached cfg planCfg dEnv roots0 = do
         ilpExecMode cfg == ExecGrid
           && isNothing (ilpMemoryBudgetBytes cfg)
           && (ilpTargetCUDA cfg || planNeedsMultiThreadGrid clustersPreP2)
+      p2SolverCfg =
+        solverCfg
+          { scMaxMipNodes = fmap (min 32) (scMaxMipNodes solverCfg),
+            scMipRelGap = max 2.0e-2 (scMipRelGap solverCfg)
+          }
       (orderedHandoff, slotMapH, extraOffsH, totalScratchH) =
         (if useWavePack then scheduleClustersWavefrontAndPackWithConfig else scheduleClustersAndPackWithConfig)
           p2Cfg
           layouts
           layoutDims
           (not isGreedy && ilpEnablePeakMemSchedule cfg)
-          solverCfg
+          p2SolverCfg
           directOutDigSet
           allAliasesFinal
           clustersPreP2
@@ -533,7 +541,7 @@ optimizeMultiNodeILPUncached cfg planCfg dEnv roots0 = do
           [ ()
             | cl <- orderedHandoff,
               (d, _, _) <- clusterManifestOutputs cl,
-              not (Set.member (resolveAlias allAliasesFinal d) directOutDigSet)
+              not (Set.member (resolveDigestKey allAliasesFinal d) directOutDigSet)
           ]
       p3Cfg =
         Phase3Config
@@ -547,17 +555,18 @@ optimizeMultiNodeILPUncached cfg planCfg dEnv roots0 = do
                   scMipRelGap = 1.0e-3
                 }
           }
-      schedules =
+      solvedScheds =
         if isGreedy || not (ilpEnableLoopSchedule cfg)
-          then IM.empty
+          then []
           else
-            IM.fromList
-              [ (clusterId cl, solvePhase3ForCluster p3Cfg dEnv cl)
-                | cl <- finalClusters
-              ]
-      nTiled = length [() | s <- IM.elems schedules, scheduleIsTiled s]
-      nVec = length [() | s <- IM.elems schedules, scheduleIsVectorized s]
-      nWmma = length [() | s <- IM.elems schedules, scheduleUsesWMMA s]
+            [ (StepIdx idx, clusterId cl, solvePhase3ForCluster p3Cfg dEnv cl)
+              | (idx, cl) <- zip [0 :: Int ..] finalClusters
+            ]
+      schedules = IM.fromList [(cid, s) | (_, cid, s) <- solvedScheds]
+      stepSchedules = Map.fromList [(stIdx, s) | (stIdx, _, s) <- solvedScheds]
+      nTiled = length [() | (_, _, s) <- solvedScheds, scheduleIsTiled s]
+      nVec = length [() | (_, _, s) <- solvedScheds, scheduleIsVectorized s]
+      nWmma = length [() | (_, _, s) <- solvedScheds, scheduleUsesWMMA s]
       theoLivePeak = evalTheoreticalLivePeakBytes layouts layoutDims directOutDigSet allAliasesFinal finalClusters
       estFlops = p1EstTotalFlops p1Sol
       estBytes = p1EstMemoryBytes p1Sol
@@ -593,26 +602,30 @@ optimizeMultiNodeILPUncached cfg planCfg dEnv roots0 = do
             isNumWMMAClusters = nWmma,
             isUsedFallback = False
           }
-  pure
-    ClusterPlan
-      { cpRootDigest = rootDig,
-        cpOutputList = rawDigs,
-        cpOutputDigests = outDigSet,
-        cpOutputSlices = outputSlices,
-        cpAliases = allAliasesFinal,
-        cpClusters = finalClusters,
-        cpSlots = finalSlotMap,
-        cpStepSlots = finalStepSlots,
-        cpExtraOffsets = finalExtraOffs,
-        cpLayouts = layouts,
-        cpLayoutDims = layoutDims,
-        cpSchedules = schedules,
-        cpHardware = Just effHw,
-        cpScratchBytes = finalScratch,
-        cpIsStatic = fgAllStatic fg,
-        cpIsWavePacked = useWavePack && nRemats == 0,
-        cpStats = stats
-      }
+      plan =
+        ClusterPlan
+          { cpRootDigest = rootDig,
+            cpOutputList = rawDigsFinal,
+            cpOutputDigests = outDigSet,
+            cpOutputSlices = outputSlices,
+            cpAliases = allAliasesFinal,
+            cpClusters = finalClusters,
+            cpSlots = finalSlotMap,
+            cpStepSlots = finalStepSlots,
+            cpExtraOffsets = finalExtraOffs,
+            cpLayouts = layouts,
+            cpLayoutDims = layoutDims,
+            cpSchedules = schedules,
+            cpStepSchedules = stepSchedules,
+            cpHardware = Just effHw,
+            cpScratchBytes = finalScratch,
+            cpIsStatic = fgAllStatic fg,
+            cpIsWavePacked = useWavePack && nRemats == 0,
+            cpStats = stats
+          }
+  case verifyClusterPlanTopo plan of
+    Left topoErr -> Left ("optimizeMultiNodeILP: invalid cluster topology: " <> show topoErr)
+    Right _ -> Right plan
   where
     planNeedsMultiThreadGrid :: [FusedCluster] -> Bool
     planNeedsMultiThreadGrid = any clNeedsPar
@@ -630,279 +643,11 @@ optimizeMultiNodeILPUncached cfg planCfg dEnv roots0 = do
             maybe False (planNeedsMultiThreadGrid . cpClusters) mPre
               || maybe False (planNeedsMultiThreadGrid . cpClusters) mLp
           _ -> False
-    resolveAlias aliases d =
-      case Map.lookup d aliases of
-        Just d' | d' /= d -> resolveAlias aliases d'
-        _ -> d
 
-    eliminateRootSlicePacks de aliases lays rDigs oDigSet clusters0 =
-      let rootCounts = foldl' (\m d -> Map.insertWith (+) d (1 :: Int) m) Map.empty rDigs
-          step (cls, slicesAcc) (outIdx, outDig)
-            | Map.lookup outDig rootCounts /= Just 1 = (cls, slicesAcc)
-            | Map.member outDig lays = (cls, slicesAcc)
-            | otherwise =
-                let allDepsOther cid =
-                      Set.unions [clusterDeps aliases c | c <- cls, clusterId c /= cid]
-                    producedOther cid =
-                      Map.fromList
-                        [ (resolveAlias aliases d, (nEl, eB))
-                          | c <- cls,
-                            clusterId c /= cid,
-                            (d, nEl, eB) <- clusterManifestOutputs c
-                        ]
-                 in case [c | c <- cls, [(d, _, _)] <- [clusterManifestOutputs c], resolveAlias aliases d == outDig] of
-                      [ClusterFor cid _ nElems ixVar bindings]
-                        | not (Set.member outDig (allDepsOther cid)),
-                          Just (rootEB, SomeBindLet wrappedE) <- extractSingleRootExpr aliases outDig bindings,
-                          Just rawSlices <- matchRootDisjointSlices de nElems ixVar wrappedE,
-                          let prodMap = producedOther cid,
-                          let resolvedSlices = [(resolveAlias aliases d, off, cnt) | (d, off, cnt) <- rawSlices],
-                          let sliceDigs = [d | (d, _, _) <- resolvedSlices],
-                          length sliceDigs == Set.size (Set.fromList sliceDigs),
-                          all
-                            ( \(d, off, cnt) ->
-                                Map.lookup d prodMap == Just (cnt, rootEB)
-                                  && Map.notMember d lays
-                                  && not (Set.member d oDigSet)
-                                  && Map.notMember d slicesAcc
-                                  && ((off * rootEB) `mod` 16 == 0 || cnt == 1)
-                            )
-                            resolvedSlices ->
-                            let cls' = filter (\c -> clusterId c /= cid) cls
-                                slicesAcc' =
-                                  foldl'
-                                    (\m (d, off, _) -> Map.insert d (outIdx, off * rootEB) m)
-                                    slicesAcc
-                                    resolvedSlices
-                             in (cls', slicesAcc')
-                      _ -> (cls, slicesAcc)
-       in foldl' step (clusters0, Map.empty) (zip [0 :: Int ..] rDigs)
-
-    extractSingleRootExpr aliases targetDig bs = go [] bs
-      where
-        go _ [] = Nothing
-        go lets (SomeClusterBinding d sv isMan _ eB ex : rest)
-          | isMan && resolveAlias aliases d == targetDig && null [() | SomeClusterBinding _ _ True _ _ _ <- rest] =
-              Just (eB, SomeBindLet (foldr (\(v, SomeBindLet rhs) acc -> mkLet v rhs acc) ex (reverse lets)))
-          | not isMan = go ((sv, SomeBindLet ex) : lets) rest
-          | otherwise = Nothing
-
-    eliminateLayoutMatchingTransposes ::
-      DimEnv ->
-      Map.Map Digest Digest ->
-      Map.Map Digest TensorLayout ->
-      Map.Map Digest [Int] ->
-      Set.Set Digest ->
-      [FusedCluster] ->
-      (Map.Map Digest Digest, Map.Map Digest TensorLayout, Map.Map Digest [Int], [FusedCluster])
-    eliminateLayoutMatchingTransposes de aliases0 lays0 lDims0 dOutSet clusters0 =
-      let producedSet =
-            Set.fromList
-              [ resolveAlias aliases0 d
-                | cl <- clusters0,
-                  (d, _, _) <- clusterManifestOutputs cl
-              ]
-          -- Classify effective 2D unpadded layout: Just False = row-major [0,1],
-          -- Just True = col-major [1,0], Nothing = padded/other.
-          classify2D lays lDims aliases dig =
-            case (Map.lookup dig lays, Map.lookup dig lDims) of
-              (Just (LayoutStrided [0, 1] pads), Just [_, _]) | all (== PadNone) (take 2 pads) -> Just False
-              (Just (LayoutStrided [1, 0] pads), Just [_, _]) | all (== PadNone) (take 2 pads) -> Just True
-              (Just _, _) -> Nothing
-              _ ->
-                let d = resolveAlias aliases dig
-                 in case (Map.lookup d lays, Map.lookup d lDims) of
-                      (Just (LayoutStrided [0, 1] pads), Just [_, _]) | all (== PadNone) (take 2 pads) -> Just False
-                      (Just (LayoutStrided [1, 0] pads), Just [_, _]) | all (== PadNone) (take 2 pads) -> Just True
-                      (Just _, _) -> Nothing
-                      _ -> Just False
-          isPureSwap2D :: forall k. Int -> IxExpr k -> Bool
-          isPureSwap2D ixVar = goIx
-            where
-              isFstV :: forall m. IxExpr m -> Bool
-              isFstV = \case
-                RIxFst (RIxVar v _) -> v == ixVar
-                RIxTag _ a -> isFstV a
-                RIxUntag a -> isFstV a
-                RIxApplyIso (IsoRefl _) a -> isFstV a
-                _ -> False
-              isSndV :: forall m. IxExpr m -> Bool
-              isSndV = \case
-                RIxSnd (RIxVar v _) -> v == ixVar
-                RIxTag _ a -> isSndV a
-                RIxUntag a -> isSndV a
-                RIxApplyIso (IsoRefl _) a -> isSndV a
-                _ -> False
-              goIx :: forall m. IxExpr m -> Bool
-              goIx = \case
-                RIxApplyIso (IsoSwap _ _) (RIxVar v _) -> v == ixVar
-                RIxPair a b -> isSndV a && isFstV b
-                RIxTag _ a -> goIx a
-                RIxUntag a -> goIx a
-                RIxApplyIso (IsoRefl _) a -> goIx a
-                _ -> False
-          step (al, ls, lds, revKept) cl =
-            case cl of
-              ClusterFor _ (SIxProd sA sB) _ ixVar [SomeClusterBinding dstDig _ True _ _ (EIndex _ srcN ix)]
-                | isPureSwap2D ixVar ix,
-                  SIxProd sSrc0 sSrc1 <- rawNodeShape srcN,
-                  let rDst = sixEvalSize de sA
-                      cDst = sixEvalSize de sB
-                      dstCanon = resolveAlias al dstDig
-                      srcDig = rawNodeDigest srcN
-                      srcCanon = resolveAlias al srcDig,
-                  sixEvalSize de sSrc0 == cDst && sixEvalSize de sSrc1 == rDst,
-                  not (Set.member dstCanon dOutSet),
-                  Set.member srcCanon producedSet,
-                  srcCanon /= dstCanon,
-                  Map.notMember dstDig al,
-                  Just srcIsCol <- classify2D ls lds al srcDig,
-                  Just dstIsCol <- classify2D ls lds al dstDig,
-                  srcIsCol /= dstIsCol ->
-                    let dstExplicitLay = if dstIsCol then colMajorLayout 2 else rowMajorLayout 2
-                        al' = Map.insert dstDig srcCanon al
-                        ls' = Map.insert dstDig dstExplicitLay ls
-                        lds' = Map.insert dstDig [rDst, cDst] lds
-                     in (al', ls', lds', revKept)
-              _ -> (al, ls, lds, cl : revKept)
-          (alF, lsF, ldsF, revF) = foldl' step (aliases0, lays0, lDims0, []) clusters0
-       in (alF, lsF, ldsF, reverse revF)
-
-    findInPlaceSTHandoffs aliases0 lays lDims dOutSet ordered =
-      let hasNonDefaultLay dig =
-            case (Map.lookup dig lays, Map.lookup dig lDims) of
-              (Just lay, Just dims) -> not (layoutIsRowMajor (length dims) lay)
-              _ ->
-                let d = resolveAlias aliases0 dig
-                 in case (Map.lookup d lays, Map.lookup d lDims) of
-                      (Just lay, Just dims) -> not (layoutIsRowMajor (length dims) lay)
-                      _ -> Map.member d lays
-          consumerCounts =
-            foldl'
-              (\m cl -> foldl' (\acc d -> Map.insertWith (+) d (1 :: Int) acc) m (Set.toList (clusterDeps aliases0 cl)))
-              Map.empty
-              ordered
-          producedMap =
-            Map.fromList
-              [ (resolveAlias aliases0 d, (nEl, eB))
-                | cl <- ordered,
-                  (d, nEl, eB) <- clusterManifestOutputs cl
-              ]
-          step acc cl = case cl of
-            ClusterRunST {crstDigest = digV0, crstManifest = True, crstPostBindings = postBs, crstNumElems = nV, crstElemBytes = ebV, crstProgram = STProgram stms resId, crstInlinedInits = inits}
-              | IM.notMember resId inits ->
-                  let curAliases = Map.union acc aliases0
-                      digV = resolveAlias curAliases digV0
-                      resAllocs = [(tid, rawNodeDigest initN) | STNewMTab tid _ initN <- stms, tid == resId]
-                   in case resAllocs of
-                        [(_, initDigRaw)]
-                          | not (hasNonDefaultLay digV) ->
-                              let digU = resolveAlias curAliases initDigRaw
-                                  digU0 = resolveAlias aliases0 initDigRaw
-                               in if digU /= digV
-                                    && Map.notMember digU acc
-                                    && Map.lookup digU0 producedMap == Just (nV, ebV)
-                                    && not (Set.member digU dOutSet)
-                                    && not (hasNonDefaultLay digU)
-                                    && Map.lookup digU0 consumerCounts == Just 1
-                                    && countDigestRefsInST stms aliases0 digU0 == 1
-                                    && countDigestRefsInBindings postBs aliases0 digU0 == 0
-                                    && resolveAlias curAliases digV /= digU
-                                    then Map.insert digU digV acc
-                                    else acc
-                        _ -> acc
-            _ -> acc
-       in foldl' step Map.empty ordered
-
-    countDigestRefsInBindings bs aliases targetD =
-      sum [countDigestRefsInExpr aliases targetD ex | SomeClusterBinding _ _ _ _ _ ex <- bs]
-
-    countDigestRefsInExpr aliases targetD = goE
-      where
-        hit d = if resolveAlias aliases d == targetD then (1 :: Int) else 0
-        goST = \case
-          STNewRef _ e -> goE e
-          STWriteRef _ e -> goE e
-          STNewMTab _ _ initN -> hit (rawNodeDigest initN)
-          STWriteMTab _ _ ix e -> goIx ix + goE e
-          STAtomicAddMTab _ _ ix e -> goIx ix + goE e
-          STFor _ _ body -> sum (map goST body)
-          STParFor _ _ body -> sum (map goST body)
-          STWhile c body -> goE c + sum (map goST body)
-          STWhen c body -> goE c + sum (map goST body)
-          STReduce _ _ _ e _ -> goE e
-          STContractUpdate {} -> 0
-        goE :: RawExpr b -> Int
-        goE = \case
-          EIndex _ n ix -> hit (rawNodeDigest n) + goIx ix
-          EOrd _ ix -> goIx ix
-          EUnOp _ _ x -> goE x
-          EBinOp _ _ x y -> goE x + goE y
-          ECmp _ _ x y -> goE x + goE y
-          ESelect _ c t f -> goE c + goE t + goE f
-          EIf _ c t f -> goE c + goE t + goE f
-          ELet _ _ r b -> goE r + goE b
-          ECast _ x -> goE x
-          ERealPart _ x -> goE x
-          EImagPart _ x -> goE x
-          EMkComplex _ r i -> goE r + goE i
-          EReduce _ _ _ _ b -> goE b
-          EScalarPrim _ _ args -> goH args
-          EAnnotate _ _ x -> goE x
-          EReadMTab _ _ _ ix -> goIx ix
-          ERunSTScalar _ (STProgram body r) -> sum (map goST body) + goE r
-          EGuardedAffine _ _ ix _ b -> goIx ix + goE b
-          _ -> 0
-        goH :: HExprArgs ts -> Int
-        goH HANil = 0
-        goH (HACons e rest) = goE e + goH rest
-        goIx :: IxExpr k -> Int
-        goIx = \case
-          RIxPair a b -> goIx a + goIx b
-          RIxFst p -> goIx p
-          RIxSnd p -> goIx p
-          RIxInL _ a -> goIx a
-          RIxInR _ b -> goIx b
-          RIxTag _ a -> goIx a
-          RIxUntag a -> goIx a
-          RIxApplyIso _ a -> goIx a
-          RIxApplyPrism _ a -> goIx a
-          RIxFromOrd _ e -> goE e
-          _ -> 0
-
-    countDigestRefsInST stms aliases targetD = sum (map goST stms)
-      where
-        hit d = if resolveAlias aliases d == targetD then (1 :: Int) else 0
-        goIx :: IxExpr k -> Int
-        goIx = \case
-          RIxPair a b -> goIx a + goIx b
-          RIxFst p -> goIx p
-          RIxSnd p -> goIx p
-          RIxInL _ a -> goIx a
-          RIxInR _ b -> goIx b
-          RIxTag _ a -> goIx a
-          RIxUntag a -> goIx a
-          RIxApplyIso _ a -> goIx a
-          RIxApplyPrism _ a -> goIx a
-          RIxFromOrd _ e -> countDigestRefsInExpr aliases targetD e
-          _ -> 0
-        goST = \case
-          STNewRef _ e -> countDigestRefsInExpr aliases targetD e
-          STWriteRef _ e -> countDigestRefsInExpr aliases targetD e
-          STNewMTab _ _ initN -> hit (rawNodeDigest initN)
-          STWriteMTab _ _ ix e -> goIx ix + countDigestRefsInExpr aliases targetD e
-          STAtomicAddMTab _ _ ix e -> goIx ix + countDigestRefsInExpr aliases targetD e
-          STFor _ _ body -> sum (map goST body)
-          STParFor _ _ body -> sum (map goST body)
-          STWhile c body -> countDigestRefsInExpr aliases targetD c + sum (map goST body)
-          STWhen c body -> countDigestRefsInExpr aliases targetD c + sum (map goST body)
-          STReduce _ _ _ e _ -> countDigestRefsInExpr aliases targetD e
-          STContractUpdate {} -> 0
-
--- | Optimize a multi-output 'RawNode' DAG into a 'ClusterPlan', automatically
--- falling back to 'ILPTierGreedy' (deterministic zero-solver greedy decode) if
--- @ilpFallbackOnTimeout@ is enabled and HiGHS cannot produce a feasible
--- solution within budget.
+-- | Optimize a multi-output 'RawNode VoidS' DAG into a 'ClusterPlan',
+-- automatically falling back to 'ILPTierGreedy' (deterministic zero-solver
+-- greedy decode) if @ilpFallbackOnTimeout@ is enabled and HiGHS cannot produce
+-- a feasible solution within budget.
 optimizeMultiToClusterPlan ::
   ILPConfig ->
   PlanConfig ->
@@ -941,16 +686,16 @@ planMultiScratchBytesILP ::
 planMultiScratchBytesILP cfg planCfg dEnv =
   cpScratchBytes . optimizeMultiToClusterPlan cfg planCfg dEnv
 
--- | Optimize a 'RawNode' DAG into a 'ClusterPlan', automatically falling back
--- to 'ILPTierGreedy' if @ilpFallbackOnTimeout@ is enabled and HiGHS cannot
--- produce a feasible solution within budget.
+-- | Optimize a closed 'RawNode VoidS' DAG into a 'ClusterPlan', automatically
+-- falling back to 'ILPTierGreedy' if @ilpFallbackOnTimeout@ is enabled and
+-- HiGHS cannot produce a feasible solution within budget.
 optimizeToClusterPlan ::
   forall i a.
   (TensorScalar a) =>
   ILPConfig ->
   PlanConfig ->
   DimEnv ->
-  RawNode i a ->
+  RawNode VoidS i a ->
   ClusterPlan
 optimizeToClusterPlan cfg planCfg dEnv raw0 =
   optimizeMultiToClusterPlan cfg planCfg dEnv [SomeRawNode raw0]
@@ -978,7 +723,7 @@ planScratchBytesILP ::
   ILPConfig ->
   PlanConfig ->
   DimEnv ->
-  RawNode i a ->
+  RawNode VoidS i a ->
   Int
 planScratchBytesILP cfg planCfg dEnv =
   cpScratchBytes . optimizeToClusterPlan cfg planCfg dEnv

@@ -10,7 +10,7 @@
 {-# LANGUAGE TypeOperators #-}
 
 -- | Independent, unoptimized denotational reference evaluator for @Janus.Tensor@
--- IR ('RawNode', 'RawExpr', 'IxExpr', 'STStmt', 'AccumStmt').
+-- IR ('RawNode', 'RawExpr', 'RawIx', 'STStmt', 'AccumStmt').
 --
 -- Performs ZERO fusion, ZERO CSE, ZERO code lifting, ZERO clustering, and ZERO
 -- scratchpad slot reuse. Strictly short-circuits 'EIf', 'EGuardedAffine',
@@ -52,6 +52,7 @@ import Janus.Tensor.Algebra
     TensorSemiring (..),
   )
 import Janus.Tensor.Custom (OutIdx (..))
+import Janus.Tensor.Foil (S (VoidS), binderId, nameId)
 import Janus.Tensor.IR
   ( AccumProgram (..),
     AccumStmt (..),
@@ -59,9 +60,10 @@ import Janus.Tensor.IR
     ContractSpec (..),
     Digest,
     HNodeArgs (..),
-    IxExpr (..),
     MonoidSpec (..),
     RawExpr (..),
+    RawExprS (..),
+    RawIx (..),
     RawNode (..),
     STMTabSlice (..),
     STMultiCall (..),
@@ -77,8 +79,8 @@ import Janus.Tensor.IR
     iterCtxInputName,
     iterStateInputName,
     iterStepInputName,
-    ixExprShape,
     nodeIsClosed,
+    rawIxShape,
     rawNodeDigest,
     rawNodeShape,
   )
@@ -153,11 +155,11 @@ emptyRefState = RefState Map.empty IM.empty IM.empty
 --------------------------------------------------------------------------------
 
 evalRefNode ::
-  forall i a.
+  forall n i a.
   (TensorScalar a) =>
   DimEnv ->
   HostInputMap ->
-  RawNode i a ->
+  RawNode n i a ->
   Either RefTrap (VS.Vector a)
 evalRefNode dEnv hIn node =
   evalStateT (evalNodeM (RefEnv dEnv hIn IM.empty IM.empty) node) emptyRefState
@@ -173,13 +175,13 @@ evalRefMulti dEnv hIn nodes =
     emptyRefState
 
 evalRefExpr ::
-  forall a.
+  forall n a.
   (TensorScalar a) =>
   DimEnv ->
   HostInputMap ->
   IM.IntMap Int ->
   IM.IntMap SomeRefVal ->
-  RawExpr a ->
+  RawExpr n a ->
   Either RefTrap a
 evalRefExpr dEnv hIn ixVars scVars expr =
   evalStateT (evalExprM (RefEnv dEnv hIn ixVars scVars) expr) emptyRefState
@@ -187,7 +189,7 @@ evalRefExpr dEnv hIn ixVars scVars expr =
 -- | Evaluate a rewritten expression after first evaluating hoisted reductions
 -- and hoisted scalar lets in topological order, binding them into @reScVars@.
 evalRefExprWithHoisted ::
-  forall a.
+  forall n a.
   (TensorScalar a) =>
   DimEnv ->
   HostInputMap ->
@@ -195,7 +197,7 @@ evalRefExprWithHoisted ::
   IM.IntMap SomeRefVal ->
   [HoistedReduce] ->
   [HoistedLet] ->
-  RawExpr a ->
+  RawExpr n a ->
   Either RefTrap a
 evalRefExprWithHoisted dEnv hIn ixVars scVars0 hReds hLets expr =
   evalStateT go emptyRefState
@@ -226,21 +228,21 @@ evalRefExprWithHoisted dEnv hIn ixVars scVars0 hReds hLets expr =
 -- 3. Index Evaluation
 --------------------------------------------------------------------------------
 
-evalIxM :: forall k. RefEnv -> IxExpr k -> RefM Int
+evalIxM :: forall n k. RefEnv -> RawIx n k -> RefM Int
 evalIxM env = \case
   RIxVar v _ ->
-    case IM.lookup v (reIxVars env) of
+    case IM.lookup (nameId v) (reIxVars env) of
       Just o -> pure o
-      Nothing -> lift (Left (TrapUnboundVar "RIxVar" v))
+      Nothing -> lift (Left (TrapUnboundVar "RIxVar" (nameId v)))
   RIxConst c _ -> pure c
   RIxPair a b -> do
     oa <- evalIxM env a
     ob <- evalIxM env b
-    let sb = sixEvalSize (reDimEnv env) (ixExprShape b)
+    let sb = sixEvalSize (reDimEnv env) (rawIxShape b)
     pure (oa * sb + ob)
   RIxFst p -> do
     op <- evalIxM env p
-    case ixExprShape p of
+    case rawIxShape p of
       SIxProd _ sb ->
         let nB = sixEvalSize (reDimEnv env) sb
          in if nB <= 0
@@ -248,7 +250,7 @@ evalIxM env = \case
               else pure (op `div` nB)
   RIxSnd p -> do
     op <- evalIxM env p
-    case ixExprShape p of
+    case rawIxShape p of
       SIxProd _ sb ->
         let nB = sixEvalSize (reDimEnv env) sb
          in if nB <= 0
@@ -317,16 +319,17 @@ checkBinOpTrap op _ y = case op of
     | Just Refl <- eqT @a @Float, y == 0 -> Left (TrapDivByZero "BFMod Float 0")
   _ -> Right ()
 
-evalExprM :: forall a. (TensorScalar a) => RefEnv -> RawExpr a -> RefM a
+evalExprM :: forall n a. (TensorScalar a) => RefEnv -> RawExpr n a -> RefM a
 evalExprM env = \case
   ELit _ v -> pure v
   EScalarVar _ v _ ->
-    case IM.lookup v (reScVars env) of
-      Just (SomeRefVal (val :: b)) ->
-        case eqT @a @b of
-          Just Refl -> pure val
-          Nothing -> lift (Left (TrapTypeMismatch ("EScalarVar " <> show v)))
-      Nothing -> lift (Left (TrapUnboundVar "EScalarVar" v))
+    let vid = nameId v
+     in case IM.lookup vid (reScVars env) of
+          Just (SomeRefVal (val :: b)) ->
+            case eqT @a @b of
+              Just Refl -> pure val
+              Nothing -> lift (Left (TrapTypeMismatch ("EScalarVar " <> show vid)))
+          Nothing -> lift (Left (TrapUnboundVar "EScalarVar" vid))
   EOrd _ ix -> fromIntegral <$> evalIxM env ix
   EShapeSize _ s -> pure (fromIntegral (sixEvalSize (reDimEnv env) s))
   EUnOp _ op x -> do
@@ -355,9 +358,9 @@ evalExprM env = \case
   EIf _ c t f -> do
     vc <- evalExprM env c
     if vc then evalExprM env t else evalExprM env f
-  ELet _ v rhs body -> do
+  ELet _ b rhs body -> do
     vr <- evalExprM env rhs
-    let env' = env {reScVars = IM.insert v (SomeRefVal vr) (reScVars env)}
+    let env' = env {reScVars = IM.insert (binderId b) (SomeRefVal vr) (reScVars env)}
     evalExprM env' body
   ECast _ x -> do
     vx <- evalExprM env x
@@ -375,12 +378,13 @@ evalExprM env = \case
     if o < 0 || o >= VS.length vec
       then lift (Left (TrapOOB "EIndex" o (VS.length vec)))
       else pure (vec VS.! o)
-  EReduce _ mon sh v body ->
-    evalReduceM env mon sh v body
+  EReduce _ mon sh b body ->
+    evalReduceM env mon sh (binderId b) body
   EScalarPrim {} ->
     lift (Left (TrapUnsupported "EScalarPrim"))
   EAnnotate _ _ x -> evalExprM env x
-  EReadSTRef _ rid -> do
+  EReadSTRef _ r -> do
+    let rid = nameId r
     refs <- gets rsSTRefs
     case IM.lookup rid refs of
       Just (SomeRefVal (val :: b)) ->
@@ -388,7 +392,8 @@ evalExprM env = \case
           Just Refl -> pure val
           Nothing -> lift (Left (TrapTypeMismatch ("EReadSTRef " <> show rid)))
       Nothing -> lift (Left (TrapUnboundVar "EReadSTRef" rid))
-  EReadMTab _ tid _ ix -> do
+  EReadMTab _ t _ ix -> do
+    let tid = nameId t
     o <- evalIxM env ix
     mtabs <- gets rsSTMTabs
     case IM.lookup tid mtabs of
@@ -400,7 +405,7 @@ evalExprM env = \case
               else pure (vec VS.! o)
           Nothing -> lift (Left (TrapTypeMismatch ("EReadMTab " <> show tid)))
       Nothing -> lift (Left (TrapUnboundVar "EReadMTab" tid))
-  ERunSTScalar _ (STProgram stms resE) -> do
+  ERunSTScalar _ (STProgram stms (RawExprS resE)) -> do
     saved <- get
     -- Isolate local ST refs/mtabs while preserving memoized closed nodes
     modify' (\s -> s {rsSTRefs = IM.empty, rsSTMTabs = IM.empty})
@@ -409,15 +414,15 @@ evalExprM env = \case
     curMemo <- gets rsNodeMemo
     put (saved {rsNodeMemo = curMemo})
     pure res
-  EGuardedAffine _ aff ix dstVar body -> do
+  EGuardedAffine _ aff ix dstB body -> do
     o <- evalIxM env ix
     case evalAffineForwardOrd (reDimEnv env) aff o of
       (False, _) -> pure (runIdentity (scalarZeroE (Proxy @a)))
       (True, dstO) ->
-        let env' = env {reIxVars = IM.insert dstVar dstO (reIxVars env)}
+        let env' = env {reIxVars = IM.insert (binderId dstB) dstO (reIxVars env)}
          in evalExprM env' body
 
-exprHasMemOrCtrl :: RawExpr a -> Bool
+exprHasMemOrCtrl :: RawExpr n a -> Bool
 exprHasMemOrCtrl = \case
   ELit {} -> False
   EScalarVar {} -> False
@@ -442,7 +447,7 @@ exprHasMemOrCtrl = \case
   ERunSTScalar {} -> True
   EGuardedAffine {} -> True
 
-ixHasMemOrCtrl :: IxExpr k -> Bool
+ixHasMemOrCtrl :: RawIx n k -> Bool
 ixHasMemOrCtrl = \case
   RIxPair a b -> ixHasMemOrCtrl a || ixHasMemOrCtrl b
   RIxFst p -> ixHasMemOrCtrl p
@@ -457,17 +462,17 @@ ixHasMemOrCtrl = \case
   _ -> False
 
 evalMonoidCombineM :: (TensorScalar a) => RefEnv -> MonoidSpec a -> a -> a -> RefM a
-evalMonoidCombineM env mon lhs rhs =
+evalMonoidCombineM env (MonoidSpec {msLhsBinder = bL, msRhsBinder = bR, msCombine = combE}) lhs rhs =
   let env' =
         env
           { reScVars =
-              IM.insert (msRhsVar mon) (SomeRefVal rhs)
-                . IM.insert (msLhsVar mon) (SomeRefVal lhs)
+              IM.insert (binderId bR) (SomeRefVal rhs)
+                . IM.insert (binderId bL) (SomeRefVal lhs)
                 $ reScVars env
           }
-   in evalExprM env' (msCombine mon)
+   in evalExprM env' combE
 
-evalReduceM :: (TensorScalar a) => RefEnv -> MonoidSpec a -> SIx r -> Int -> RawExpr a -> RefM a
+evalReduceM :: (TensorScalar a) => RefEnv -> MonoidSpec a -> SIx r -> Int -> RawExpr n a -> RefM a
 evalReduceM env mon sh v body = do
   let n = sixEvalSize (reDimEnv env) sh
   acc0 <- evalExprM env (msEmpty mon)
@@ -484,7 +489,7 @@ evalReduceM env mon sh v body = do
 -- 5. Table Node Evaluation
 --------------------------------------------------------------------------------
 
-evalNodeM :: forall i a. (TensorScalar a) => RefEnv -> RawNode i a -> RefM (VS.Vector a)
+evalNodeM :: forall n i a. (TensorScalar a) => RefEnv -> RawNode n i a -> RefM (VS.Vector a)
 evalNodeM env node = do
   let closed = nodeIsClosed node
       dig = rawNodeDigest node
@@ -502,7 +507,7 @@ evalNodeM env node = do
           pure v
     else evalNodeWork env node
 
-evalNodeWork :: forall i a. (TensorScalar a) => RefEnv -> RawNode i a -> RefM (VS.Vector a)
+evalNodeWork :: forall n i a. (TensorScalar a) => RefEnv -> RawNode n i a -> RefM (VS.Vector a)
 evalNodeWork env = \case
   NInput _ nm sh ->
     case Map.lookup nm (reInputs env) of
@@ -515,8 +520,9 @@ evalNodeWork env = \case
               else pure (VS.take n vec)
           Nothing -> lift (Left (TrapTypeMismatch ("NInput " <> Text.unpack nm)))
       Nothing -> lift (Left (TrapMissingInput nm))
-  NFor _ sh v body -> do
+  NFor _ sh b body -> do
     let n = sixEvalSize (reDimEnv env) sh
+        v = binderId b
     vals <- mapM (\o -> evalExprM (env {reIxVars = IM.insert v o (reIxVars env)}) body) [0 .. n - 1]
     pure (VS.fromList vals)
   NReindex _ morph inner -> do
@@ -540,9 +546,10 @@ evalNodeWork env = \case
         )
         [0 .. nOut - 1]
     pure (VS.fromList vals)
-  NScatter _ cm si sj v dstIx valE -> do
+  NScatter _ cm si sj b dstIx valE -> do
     let nDst = sixEvalSize (reDimEnv env) si
         nSrc = sixEvalSize (reDimEnv env) sj
+        v = binderId b
     e0 <- evalExprM env (msEmpty cm)
     arr0 <- pure (IM.fromList [(k, e0) | k <- [0 .. nDst - 1]])
     arrF <-
@@ -567,7 +574,8 @@ evalNodeWork env = \case
     let arr0 = IM.fromList [(k, e0) | k <- [0 .. nDst - 1]]
     arrF <- foldM (evalAccumStmtM env cm nDst) arr0 stms
     pure (VS.generate nDst (arrF IM.!))
-  NRunST _ _ (STProgram stms resId) -> do
+  NRunST _ _ (STProgram stms resNm) -> do
+    let resId = nameId resNm
     saved <- get
     modify' (\s -> s {rsSTRefs = IM.empty, rsSTMTabs = IM.empty})
     mapM_ (evalSTStmtM env) stms
@@ -581,12 +589,12 @@ evalNodeWork env = \case
     curMemo <- gets rsNodeMemo
     put (saved {rsNodeMemo = curMemo})
     pure res
-  NRunSTOut _ call outIdx -> do
+  NRunSTOut _ (STMultiCall _ stms outs) outIdx -> do
     saved <- get
     modify' (\s -> s {rsSTRefs = IM.empty, rsSTMTabs = IM.empty})
-    mapM_ (evalSTStmtM env) (smcStmts call)
+    mapM_ (evalSTStmtM env) stms
     mtabs <- gets rsSTMTabs
-    let resId = lookupSTOutId (smcOuts call) outIdx
+    let resId = lookupSTOutId outs outIdx
     res <- case IM.lookup resId mtabs of
       Just (SomeRefVec (v :: VS.Vector b)) ->
         case eqT @a @b of
@@ -596,8 +604,10 @@ evalNodeWork env = \case
     curMemo <- gets rsNodeMemo
     put (saved {rsNodeMemo = curMemo})
     pure res
-  NScan _ sh initE xs cv xv stepE -> do
+  NScan _ sh initE xs bC bX stepE -> do
     let n = sixEvalSize (reDimEnv env) sh
+        cv = binderId bC
+        xv = binderId bX
     inVec <- evalNodeM env xs
     c0 <- evalExprM env initE
     (_, revVals) <-
@@ -638,9 +648,9 @@ evalNodeWork env = \case
     evalIterateM env stepsSh ctxs stSh diagSh initN stepBody
   NAnnotate _ _ inner -> evalNodeM env inner
 
-lookupSTOutId :: STOutSpecs outs -> OutIdx outs i a -> Int
+lookupSTOutId :: STOutSpecs n outs -> OutIdx outs i a -> Int
 lookupSTOutId specs = \case
-  OZ -> case specs of STOCons _ rid _ -> rid
+  OZ -> case specs of STOCons _ rid _ -> nameId rid
   OS idx -> case specs of STOCons _ _ rest -> lookupSTOutId rest idx
 
 --------------------------------------------------------------------------------
@@ -653,7 +663,7 @@ evalAccumStmtM ::
   MonoidSpec a ->
   Int ->
   IM.IntMap a ->
-  AccumStmt i a ->
+  AccumStmt n i a ->
   RefM (IM.IntMap a)
 evalAccumStmtM env cm nDst arr = \case
   AccumWrite ix valE -> do
@@ -664,8 +674,9 @@ evalAccumStmtM env cm nDst arr = \case
         val <- evalExprM env valE
         nxt <- evalMonoidCombineM env cm (arr IM.! d) val
         pure (IM.insert d nxt arr)
-  AccumParFor sh v body -> do
+  AccumParFor sh b body -> do
     let n = sixEvalSize (reDimEnv env) sh
+        v = binderId b
     foldM
       ( \a o ->
           let env' = env {reIxVars = IM.insert v o (reIxVars env)}
@@ -677,21 +688,23 @@ evalAccumStmtM env cm nDst arr = \case
     vc <- evalExprM env c
     if vc then foldM (evalAccumStmtM env cm nDst) arr body else pure arr
 
-evalSTStmtM :: RefEnv -> STStmt -> RefM ()
+evalSTStmtM :: RefEnv -> STStmt n -> RefM ()
 evalSTStmtM env = \case
-  STNewRef rid e -> do
+  STNewRef r e -> do
     v <- evalExprM env e
-    modify' (\s -> s {rsSTRefs = IM.insert rid (SomeRefVal v) (rsSTRefs s)})
-  STWriteRef rid e -> do
+    modify' (\s -> s {rsSTRefs = IM.insert (nameId r) (SomeRefVal v) (rsSTRefs s)})
+  STWriteRef r e -> do
+    let rid = nameId r
     v <- evalExprM env e
     refs <- gets rsSTRefs
     if IM.member rid refs
       then modify' (\s -> s {rsSTRefs = IM.insert rid (SomeRefVal v) (rsSTRefs s)})
       else lift (Left (TrapUnboundVar "STWriteRef" rid))
-  STNewMTab tid _ initN -> do
+  STNewMTab t _ initN -> do
     vec <- evalNodeM env initN
-    modify' (\s -> s {rsSTMTabs = IM.insert tid (SomeRefVec vec) (rsSTMTabs s)})
-  STWriteMTab tid _ ix (e :: RawExpr b) -> do
+    modify' (\s -> s {rsSTMTabs = IM.insert (nameId t) (SomeRefVec vec) (rsSTMTabs s)})
+  STWriteMTab t _ ix (e :: RawExpr n b) -> do
+    let tid = nameId t
     o <- evalIxM env ix
     v <- evalExprM env e
     mtabs <- gets rsSTMTabs
@@ -706,7 +719,8 @@ evalSTStmtM env = \case
                  in modify' (\s -> s {rsSTMTabs = IM.insert tid (SomeRefVec vec') (rsSTMTabs s)})
           Nothing -> lift (Left (TrapTypeMismatch ("STWriteMTab " <> show tid)))
       Nothing -> lift (Left (TrapUnboundVar "STWriteMTab" tid))
-  STAtomicAddMTab tid _ ix (e :: RawExpr b) -> do
+  STAtomicAddMTab t _ ix (e :: RawExpr n b) -> do
+    let tid = nameId t
     o <- evalIxM env ix
     v <- evalExprM env e
     mtabs <- gets rsSTMTabs
@@ -723,11 +737,13 @@ evalSTStmtM env = \case
                 modify' (\s -> s {rsSTMTabs = IM.insert tid (SomeRefVec vec') (rsSTMTabs s)})
           Nothing -> lift (Left (TrapTypeMismatch ("STAtomicAddMTab " <> show tid)))
       Nothing -> lift (Left (TrapUnboundVar "STAtomicAddMTab" tid))
-  STFor sh v body -> do
+  STFor sh b body -> do
     let n = sixEvalSize (reDimEnv env) sh
+        v = binderId b
     mapM_ (\o -> mapM_ (evalSTStmtM (env {reIxVars = IM.insert v o (reIxVars env)})) body) [0 .. n - 1]
-  STParFor sh v body -> do
+  STParFor sh b body -> do
     let n = sixEvalSize (reDimEnv env) sh
+        v = binderId b
     mapM_ (\o -> mapM_ (evalSTStmtM (env {reIxVars = IM.insert v o (reIxVars env)})) body) [0 .. n - 1]
   STWhile c body -> goWhile (0 :: Int)
     where
@@ -741,8 +757,9 @@ evalSTStmtM env = \case
   STWhen c body -> do
     vc <- evalExprM env c
     when vc $ mapM_ (evalSTStmtM env) body
-  STReduce mon sh v body rid -> do
-    res <- evalReduceM env mon sh v body
+  STReduce mon sh b body r -> do
+    let rid = nameId r
+    res <- evalReduceM env mon sh (binderId b) body
     refs <- gets rsSTRefs
     if IM.member rid refs
       then modify' (\s -> s {rsSTRefs = IM.insert rid (SomeRefVal res) (rsSTRefs s)})
@@ -783,14 +800,14 @@ applySliceOp STOpConjTrans v
   | otherwise = v
 
 evalSTContractUpdateM ::
-  forall sr a.
+  forall n sr a.
   (TensorSemiring sr a) =>
   RefEnv ->
   Proxy sr ->
   STUpdateMode ->
-  STMTabSlice a ->
-  STMTabSlice a ->
-  STMTabSlice a ->
+  STMTabSlice n a ->
+  STMTabSlice n a ->
+  STMTabSlice n a ->
   STTriMask ->
   RefM ()
 evalSTContractUpdateM env pSr mode sA sB sC tri = do
@@ -816,9 +833,9 @@ evalSTContractUpdateM env pSr mode sA sB sC tri = do
             Just Refl -> pure v
             Nothing -> lift (Left (TrapTypeMismatch lbl))
         Nothing -> lift (Left (TrapUnboundVar lbl tid))
-  vecA <- lookupVec (smsTabId sA) "STContractUpdate A"
-  vecB <- lookupVec (smsTabId sB) "STContractUpdate B"
-  vecC0 <- lookupVec (smsTabId sC) "STContractUpdate C"
+  vecA <- lookupVec (nameId (smsTabId sA)) "STContractUpdate A"
+  vecB <- lookupVec (nameId (smsTabId sB)) "STContractUpdate B"
+  vecC0 <- lookupVec (nameId (smsTabId sC)) "STContractUpdate C"
 
   let readMat vec rOff cOff ld op r c =
         let (pr, pc) = case op of
@@ -864,14 +881,14 @@ evalSTContractUpdateM env pSr mode sA sB sC tri = do
           ]
   updates <- lift updatesE
   let vecC' = vecC0 VS.// updates
-  modify' (\s -> s {rsSTMTabs = IM.insert (smsTabId sC) (SomeRefVec vecC') (rsSTMTabs s)})
+  modify' (\s -> s {rsSTMTabs = IM.insert (nameId (smsTabId sC)) (SomeRefVec vecC') (rsSTMTabs s)})
 
 evalContractM ::
-  forall sr i a.
+  forall n sr i a.
   (TensorSemiring sr a) =>
   RefEnv ->
   Proxy sr ->
-  ContractSpec i a ->
+  ContractSpec n i a ->
   RefM (VS.Vector a)
 evalContractM env pSr spec = do
   let dEnv = reDimEnv env
@@ -920,15 +937,15 @@ evalContractM env pSr spec = do
   pure (VS.fromList (map evalAt outAssigns))
 
 evalIterateM ::
-  forall steps ctxSpecs st diag a.
+  forall n steps ctxSpecs st diag a.
   (TensorScalar a) =>
   RefEnv ->
   SIx steps ->
-  HNodeArgs ctxSpecs ->
+  HNodeArgs n ctxSpecs ->
   SIx st ->
   SIx diag ->
-  RawNode st a ->
-  RawNode (IxSum st diag) a ->
+  RawNode n st a ->
+  RawNode VoidS (IxSum st diag) a ->
   RefM (VS.Vector a)
 evalIterateM env stepsSh ctxs stSh diagSh initN stepBody = do
   let dEnv = reDimEnv env
@@ -954,12 +971,12 @@ evalIterateM env stepsSh ctxs stSh diagSh initN stepBody = do
       [0 .. nSteps - 1]
   pure (VS.concat (stF : reverse revDiags))
   where
-    bindCtxArgs :: forall specs. Int -> HNodeArgs specs -> HostInputMap -> RefM HostInputMap
+    bindCtxArgs :: forall specs. Int -> HNodeArgs n specs -> HostInputMap -> RefM HostInputMap
     bindCtxArgs _ HNNil hIn = pure hIn
-    bindCtxArgs !k (HNCons (n :: RawNode sh b) rest) hIn = do
-      v <- evalNodeM env n
+    bindCtxArgs !k (HNCons (nd :: RawNode n sh b) rest) hIn = do
+      v <- evalNodeM env nd
       let nm = iterCtxInputName k
-          hIn' = Map.insert nm (HostInput (rawNodeShape n) v) hIn
+          hIn' = Map.insert nm (HostInput (rawNodeShape nd) v) hIn
       bindCtxArgs (k + 1) rest hIn'
 
 --------------------------------------------------------------------------------

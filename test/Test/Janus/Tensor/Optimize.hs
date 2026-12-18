@@ -603,8 +603,8 @@ testAllInternalOpsLayoutLowering =
            in forIx @(IxProd (IxFin 16) (IxFin 16)) $ \ij -> (st ! ij) * 2.0 + 1.0
         autoPlanTrans = optimizeToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn autoScanTrans)
     assertBool
-      ("Phase-1 ILP should automatically pick Morton/Hilbert hierarchical layout for 256x256 multi-axis matmul; got " <> show (cpLayouts autoPlan256))
-      (any (\case LayoutHierarchical _ -> True; _ -> False) (Map.elems (cpLayouts autoPlan256)))
+      ("Phase-1 ILP should automatically pick cache-blocked LayoutTiled/Hierarchical layout for 256x256 multi-axis matmul; got " <> show (cpLayouts autoPlan256))
+      (any (\case LayoutTiled {} -> True; LayoutHierarchical _ -> True; _ -> False) (Map.elems (cpLayouts autoPlan256)))
     assertBool
       ("Phase-1 ILP should automatically pick ColMajor layout for transposed 16x16 assocScan; got " <> show (cpLayouts autoPlanTrans))
       (not (Map.null (cpLayouts autoPlanTrans)))

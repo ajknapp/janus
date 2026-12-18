@@ -1,9 +1,12 @@
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE DerivingStrategies #-}
+{-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE KindSignatures #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE PatternSynonyms #-}
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
@@ -58,6 +61,7 @@ import qualified Data.Text as Text
 import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (eqT)
 import Foreign.Storable (Storable (sizeOf))
+import qualified Unsafe.Coerce
 import Janus.Backend.C.Hardware
   ( CPUProfile (..),
     GPUProfile (..),
@@ -73,15 +77,36 @@ import Janus.Tensor.Compile.Cluster
     SeqScanStep (..),
     SomeClusterBinding (..),
     SomeKernelArgPrologue (..),
-    SomeLeafPrologue (..),
     SomeSTInit (..),
     SomeScatterOp (..),
     SomeSeqScanOp (..),
     clusterDeps,
+    clusterId,
     clusterManifestOutputs,
+    clusterRawDeps,
+    matchRootDisjointSlices,
+    mkClusterAssocScan,
+    mkClusterContract,
+    mkClusterFor,
+    mkClusterIterate,
+    mkClusterKernelPrim,
+    mkClusterRunAccum,
+    mkClusterRunST,
+    mkClusterRunSTMulti,
+    mkClusterScanSeq,
+    mkClusterScatter,
+    mkKernelArgPrologue,
+    mkLeafPrologue,
+    mkSTInit,
+    pruneDeadClusterManifests,
   )
-import Janus.Tensor.Compile.CSE (cseRawExprShallowAbove)
-import Janus.Tensor.Compile.Fuse (absorbIsoOperand, substIxVarInIxWithFresh, substIxVarWithFresh)
+import Janus.Tensor.Compile.Fuse (absorbIsoOperand)
+import Janus.Tensor.Compile.FusionAlgebra
+  ( RowLocalCandidate (..),
+    defaultRowLocalBudget,
+    materializeAssocScanUnpack,
+    materializeRowLocalCluster,
+  )
 import Janus.Tensor.Compile.ILP.Cost
   ( ILPCostModel (..),
     evalSIxSafe,
@@ -99,9 +124,10 @@ import Janus.Tensor.Compile.ILP.Cost
     morphGatherPenalty,
   )
 import Janus.Tensor.Compile.ILP.Solver
-  ( MILPBuilder,
+  ( Cut (..),
+    MILPBuilder,
     MILPSolution (..),
-    SolverConfig,
+    SolverConfig (..),
     VarId,
     addBinaryVar,
     addContVar,
@@ -109,9 +135,9 @@ import Janus.Tensor.Compile.ILP.Solver
     addRowEq,
     addRowGe,
     addRowLe,
-    runMILPBuilderWith,
+    cutLe,
     setVarHint,
-    solveMILP,
+    solveMILPWithLazyCuts,
     varBool,
     varValue,
   )
@@ -128,7 +154,15 @@ import Janus.Tensor.Compile.Layout
     packedUpperTriLayout,
     rowMajorLayout,
   )
-import Janus.Tensor.Compile.Schedule (align64, assocScanCPUScratchBytes, iterateExtraBytes, kernelOutEntries, stMultiOutEntries, stageExtraBytes)
+import Janus.Tensor.Compile.Schedule (STMTabPlan (..), align64, analyzeSTMTabPlan, assocScanCPUScratchBytes, iterateExtraBytes, kernelOutEntries, stMultiOutEntries, stageExtraBytes)
+import Janus.Tensor.Compile.Verified
+  ( DigestAliases,
+    digestAliasesToMap,
+    emptyDigestAliases,
+    insertDigestAliasOrKeep,
+    resolveDigestKey,
+    unionDigestAliases,
+  )
 import Janus.Tensor.Contract.Hypergraph
   ( BinaryStepMeta (..),
     ContractionTree (..),
@@ -140,6 +174,32 @@ import Janus.Tensor.Contract.Hypergraph
   )
 import Janus.Tensor.Contract.Plan (PlanCandidate (..), PlanConfig (..), planContraction, planTopK)
 import Janus.Tensor.Custom (KernelPrimSpec (..), PrimPurity (..))
+import Janus.Tensor.Foil
+  ( DExt,
+    Distinct,
+    ExtEvidence (..),
+    Name,
+    NameBinder,
+    S (..),
+    Scope,
+    VarRole (..),
+    binderExt,
+    binderId,
+    dExtTrans,
+    emptyScope,
+    extendScope,
+    extendScopeTo,
+    nameId,
+    nameOf,
+    sinkName,
+    sinkScope,
+    unsafeAdvanceScope,
+    unsafeFreshBinderIn,
+    unsafeNameInScope,
+    withDistinctExt,
+    withFresh,
+    pattern Binder,
+  )
 import Janus.Tensor.IR
   ( AccumProgram (..),
     AccumStmt (..),
@@ -148,9 +208,10 @@ import Janus.Tensor.IR
     Digest,
     HExprArgs (..),
     HNodeArgs (..),
-    IxExpr (..),
     KernelCall (..),
     RawExpr (..),
+    RawExprS (..),
+    RawIx (..),
     RawNode (..),
     STMTabSlice (..),
     STMultiCall (..),
@@ -177,29 +238,36 @@ import Janus.Tensor.IR
     mkRealPart,
     mkReduce,
     mkRunSTScalar,
+    mkSTMultiCall,
     mkScalarPrim,
     mkScalarVar,
     mkSelect,
     mkUnOp,
     monoidSpecAccBytes,
-    ixExprShape,
+    rawIxShape,
     rawNodeDigest,
     rawNodeShape,
+    sinkClosedNode,
+    sinkNode,
     stMultiAllOutDigests,
+    tryCloseNode,
   )
 import Janus.Tensor.Index
   ( DimEnv,
     DimSpec (..),
     IxIso (..),
+    IxKind (IxProd),
     IxMorph (..),
     SIx (..),
     SomeSIx (..),
     eqSIx,
     isOrdinalIdentityIso,
     sixDigest,
+    sixEvalSize,
     sixFlatDims,
     sixStaticSize,
   )
+import Janus.Tensor.Subst (substSingleIx, substSingleIxInIx)
 import Janus.Tensor.Types (lookupPrimAttr)
 
 --------------------------------------------------------------------------------
@@ -305,7 +373,8 @@ data FusionGraph = FusionGraph
     fgEdges :: ![FGEdge],
     fgRootId :: !Int,
     fgRootIds :: !IS.IntSet,
-    fgAliases :: !(Map.Map Digest Digest),
+    fgRootList :: ![Int],
+    fgAliases :: !DigestAliases,
     fgRowMajorLocked :: !(Set.Set Digest),
     fgAllStatic :: !Bool,
     fgMaxVarId :: !Int,
@@ -317,9 +386,9 @@ data FusionGraph = FusionGraph
 --------------------------------------------------------------------------------
 
 data SomeTypedNode a where
-  SomeTypedNode :: !(RawNode j a) -> SomeTypedNode a
+  SomeTypedNode :: !(RawNode VoidS j a) -> SomeTypedNode a
 
-isNInputNode :: RawNode j a -> Bool
+isNInputNode :: RawNode n j a -> Bool
 isNInputNode (NInput {}) = True
 isNInputNode _ = False
 
@@ -333,11 +402,11 @@ stripZeroCopyViews ::
   forall i a.
   (TensorScalar a) =>
   Bool -> -- isRoot (never strip NReindex directly wrapping NInput at root!)
-  RawNode i a ->
+  RawNode VoidS i a ->
   (SomeTypedNode a, [(Digest, Digest)], Maybe TensorLayout, [Digest])
 stripZeroCopyViews isRoot = go isRoot Nothing
   where
-    go :: forall j. Bool -> Maybe TensorLayout -> RawNode j a -> (SomeTypedNode a, [(Digest, Digest)], Maybe TensorLayout, [Digest])
+    go :: forall j. Bool -> Maybe TensorLayout -> RawNode VoidS j a -> (SomeTypedNode a, [(Digest, Digest)], Maybe TensorLayout, [Digest])
     go atRoot mLay n = case n of
       NAnnotate d attrs inner ->
         let mLay' = case mLay of
@@ -431,7 +500,7 @@ data ExtractState = ExtractState
     esNextId :: !Int,
     esNodes :: !(IM.IntMap FGNode),
     esEdgeMap :: !(Map.Map (Int, Int) FGEdge),
-    esAliases :: !(Map.Map Digest Digest),
+    esAliases :: !DigestAliases,
     esRowMajorLocked :: !(Set.Set Digest),
     esAllStatic :: !Bool,
     esMaxVar :: !Int
@@ -443,7 +512,7 @@ bumpMaxVar v = modify' (\st -> st {esMaxVar = max (esMaxVar st) v})
 recordAlias :: Digest -> Digest -> State ExtractState ()
 recordAlias fromD toD
   | fromD == toD = pure ()
-  | otherwise = modify' (\st -> st {esAliases = Map.insert fromD toD (esAliases st)})
+  | otherwise = modify' (\st -> st {esAliases = insertDigestAliasOrKeep fromD toD (esAliases st)})
 
 addEdgeInfo ::
   Int ->
@@ -494,7 +563,7 @@ extractFusionGraph ::
   ILPPhase1Config ->
   PlanConfig ->
   DimEnv ->
-  RawNode i a ->
+  RawNode VoidS i a ->
   FusionGraph
 extractFusionGraph cfg planCfg dEnv root0 =
   extractFusionGraphMulti cfg planCfg dEnv [SomeRawNode root0]
@@ -515,7 +584,7 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
             esNextId = 0,
             esNodes = IM.empty,
             esEdgeMap = Map.empty,
-            esAliases = Map.empty,
+            esAliases = emptyDigestAliases,
             esRowMajorLocked = Set.empty,
             esAllStatic = True,
             esMaxVar = 0
@@ -531,6 +600,7 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
           fgEdges = finalEdges,
           fgRootId = primaryRoot,
           fgRootIds = IS.fromList rootIds,
+          fgRootList = rootIds,
           fgAliases = esAliases finSt,
           fgRowMajorLocked = esRowMajorLocked finSt,
           fgAllStatic = esAllStatic finSt,
@@ -576,10 +646,10 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
               && fgnInlinable srcN
        in e {fgeCanCluster = canClus, fgeCanInline = canInl}
 
-    visitNode :: forall j b. (TensorScalar b) => RawNode j b -> State ExtractState Int
+    visitNode :: forall j b. (TensorScalar b) => RawNode VoidS j b -> State ExtractState Int
     visitNode = visitNodeWith False
 
-    visitNodeWith :: forall j b. (TensorScalar b) => Bool -> RawNode j b -> State ExtractState Int
+    visitNodeWith :: forall j b. (TensorScalar b) => Bool -> RawNode VoidS j b -> State ExtractState Int
     visitNodeWith isRoot raw0 =
       case stripZeroCopyViews isRoot raw0 of
         (SomeTypedNode node0, annAliases, mLayoutHint, lockedDigs) ->
@@ -588,7 +658,7 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
     visitUnwrapped ::
       forall j b.
       (TensorScalar b) =>
-      RawNode j b ->
+      RawNode VoidS j b ->
       [(Digest, Digest)] ->
       Maybe TensorLayout ->
       [Digest] ->
@@ -622,13 +692,14 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
             case node of
               NInput {} ->
                 pure (SomeSIx sh, nElems, NKInput, False, False, False, 0.0, 1, Nothing, [], 0, [])
-              NFor _ _ v body -> do
+              NFor _ _ b body -> do
+                let v = binderId b
                 bumpMaxVar v
                 es <- collectExprDeps (Just v) 1.0 body
                 let hasST = exprContainsST body
                     hasRed = exprContainsReduce body
                     isView = not hasST && not hasRed && isPureContigViewExpr v body
-                    cost = if isView then 0.05 else max 0.5 (exprComputeCost defDyn dEnv body)
+                    cost = if isView then 0.05 else max 0.5 (exprComputeCost dEnv body)
                     rp = if isView then 1 else exprRegPressure body
                 pure (SomeSIx sh, nElems, NKFor, not hasST && not hasRed, isView, False, cost, rp, Nothing, [], 0, es)
               NReindex _ morph inner -> do
@@ -638,12 +709,13 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
                     cost = 2.0 + sp * 2.0
                     edge = (srcId, False, True, 1.0, sp, Nothing, RoleExpr)
                 pure (SomeSIx sh, nElems, NKReindex, True, False, False, cost, 2, Nothing, [], 0, [edge])
-              NScatter _ _ _ sj v dstIx valE -> do
+              NScatter _ _ _ sj b dstIx valE -> do
+                let v = binderId b
                 bumpMaxVar v
                 let nSrc = max 1 (evalSIxSafe defDyn dEnv sj)
                 e1 <- collectIxDeps (Just v) 1.0 dstIx
                 e2 <- collectExprDeps (Just v) 1.0 valE
-                let cost = 4.0 + exprComputeCost defDyn dEnv valE
+                let cost = 4.0 + exprComputeCost dEnv valE
                     rp = exprRegPressure valE + 2
                 pure (SomeSIx sj, nSrc, NKScatter, False, False, False, cost, rp, Nothing, [], 0, e1 <> e2)
               NRunAccum _ _ _ (AccumProgram stms) -> do
@@ -653,18 +725,18 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
                 es <- concat <$> mapM (collectSTDeps nElems 1.0) stms
                 let ex = stageExtraBytes dEnv node Nothing
                 pure (SomeSIx sh, nElems, NKRunST, False, False, False, 16.0, 12, Nothing, [], ex, es)
-              NRunSTOut _ call _ -> do
-                es <- concat <$> mapM (collectSTDeps nElems 1.0) (smcStmts call)
+              NRunSTOut _ (STMultiCall _ stms _) _ -> do
+                es <- concat <$> mapM (collectSTDeps nElems 1.0) stms
                 let ex = stageExtraBytes dEnv node Nothing
                 pure (SomeSIx sh, nElems, NKRunSTMulti, False, False, False, 16.0, 12, Nothing, [], ex, es)
-              NScan _ _ initE xs cv xv stepE -> do
-                bumpMaxVar cv
-                bumpMaxVar xv
+              NScan _ _ initE xs bC bX stepE -> do
+                bumpMaxVar (binderId bC)
+                bumpMaxVar (binderId bX)
                 eInit <- collectExprDeps Nothing 1.0 initE
                 xsId <- visitNode xs
                 eStep <- collectExprDeps Nothing 1.0 stepE
                 let xsEdge = (xsId, True, True, 1.0, 0.0, Nothing, RoleScanInput)
-                    cost = 2.0 + exprComputeCost defDyn dEnv stepE
+                    cost = 2.0 + exprComputeCost dEnv stepE
                     rp = exprRegPressure stepE + 2
                 pure (SomeSIx sh, nElems, NKScanSeq, False, False, False, cost, rp, Nothing, [], 0, xsEdge : eInit <> eStep)
               NAssocScan _ _ _ xs -> do
@@ -807,18 +879,18 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
             addEdgeInfo srcId nid canC canI mult sp prefAx role
           pure nid
 
-    visitHNodeArgs :: HNodeArgs specs -> State ExtractState [Int]
+    visitHNodeArgs :: HNodeArgs VoidS specs -> State ExtractState [Int]
     visitHNodeArgs HNNil = pure []
     visitHNodeArgs (HNCons n rest) = (:) <$> visitNode n <*> visitHNodeArgs rest
 
-    collectHExprDeps :: Maybe Int -> Double -> HExprArgs ts -> State ExtractState [(Int, Bool, Bool, Double, Double, Maybe Int, EdgeRole)]
+    collectHExprDeps :: Maybe Int -> Double -> HExprArgs m ts -> State ExtractState [(Int, Bool, Bool, Double, Double, Maybe Int, EdgeRole)]
     collectHExprDeps _ _ HANil = pure []
     collectHExprDeps mLoop mult (HACons e rest) =
       (<>) <$> collectExprDeps mLoop mult e <*> collectHExprDeps mLoop mult rest
 
-    collectIxDeps :: Maybe Int -> Double -> IxExpr k -> State ExtractState [(Int, Bool, Bool, Double, Double, Maybe Int, EdgeRole)]
+    collectIxDeps :: Maybe Int -> Double -> RawIx m k -> State ExtractState [(Int, Bool, Bool, Double, Double, Maybe Int, EdgeRole)]
     collectIxDeps mLoop mult = \case
-      RIxVar v _ -> bumpMaxVar v >> pure []
+      RIxVar v _ -> bumpMaxVar (nameId v) >> pure []
       RIxPair a b -> (<>) <$> collectIxDeps mLoop mult a <*> collectIxDeps mLoop mult b
       RIxFst p -> collectIxDeps mLoop mult p
       RIxSnd p -> collectIxDeps mLoop mult p
@@ -831,10 +903,10 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
       RIxFromOrd _ e -> collectExprDeps mLoop mult e
       RIxConst {} -> pure []
 
-    collectExprDeps :: Maybe Int -> Double -> RawExpr b -> State ExtractState [(Int, Bool, Bool, Double, Double, Maybe Int, EdgeRole)]
+    collectExprDeps :: Maybe Int -> Double -> RawExpr m b -> State ExtractState [(Int, Bool, Bool, Double, Double, Maybe Int, EdgeRole)]
     collectExprDeps mLoop mult = \case
       ELit {} -> pure []
-      EScalarVar _ v _ -> bumpMaxVar v >> pure []
+      EScalarVar _ v _ -> bumpMaxVar (nameId v) >> pure []
       EOrd _ ix -> collectIxDeps mLoop mult ix
       EShapeSize {} -> pure []
       EUnOp _ _ x -> collectExprDeps mLoop mult x
@@ -850,86 +922,90 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
         e2 <- collectExprDeps mLoop mult t
         e3 <- collectExprDeps mLoop mult f
         pure (e1 <> e2 <> e3)
-      ELet _ v rhs body -> do
-        bumpMaxVar v
+      ELet _ b rhs body -> do
+        bumpMaxVar (binderId b)
         e1 <- collectExprDeps mLoop mult rhs
         e2 <- collectExprDeps mLoop mult body
         pure (e1 <> e2)
       ECast _ x -> collectExprDeps mLoop mult x
       ERealPart _ x -> collectExprDeps mLoop mult x
       EImagPart _ x -> collectExprDeps mLoop mult x
-      EMkComplex _ r i -> (<>) <$> collectExprDeps mLoop mult r <*> collectExprDeps mLoop mult i
+      EMkComplex _ r im -> (<>) <$> collectExprDeps mLoop mult r <*> collectExprDeps mLoop mult im
       EIndex _ n ix -> do
-        srcId <- visitNode n
         ixEs <- collectIxDeps mLoop mult ix
-        let (is1to1, sp) = case mLoop of
-              Just lv -> case rawNodeShape n of
-                SIxUnit -> (True, 0.0)
-                _ -> ixGatherInfo lv ix
-              Nothing -> (False, 0.25)
-            -- Only allow cluster-fusion when we are NOT nested inside an inner reduction/loop (mult == 1.0)
-            canC = is1to1 && mult == 1.0
-        pure ((srcId, canC, True, mult, sp, Nothing, RoleExpr) : ixEs)
-      EReduce _ _ rSh rv body -> do
-        bumpMaxVar rv
+        case tryCloseNode n of
+          Just closedN -> do
+            srcId <- visitNode closedN
+            let (is1to1, sp) = case mLoop of
+                  Just lv -> case rawNodeShape n of
+                    SIxUnit -> (True, 0.0)
+                    _ -> ixGatherInfo lv ix
+                  Nothing -> (False, 0.25)
+                canC = is1to1 && mult == 1.0
+            pure ((srcId, canC, True, mult, sp, Nothing, RoleExpr) : ixEs)
+          Nothing -> pure ixEs
+      EReduce _ _ rSh b body -> do
+        bumpMaxVar (binderId b)
         let rSize = fromIntegral (max 1 (evalSIxSafe defDyn dEnv rSh))
-        -- Inside an EReduce, outer loopVar is no longer a 1-to-1 cluster access
         collectExprDeps Nothing (mult * rSize) body
       EScalarPrim _ _ args -> collectHExprDeps mLoop mult args
       EAnnotate _ _ x -> collectExprDeps mLoop mult x
       EReadSTRef {} -> pure []
       EReadMTab _ _ _ ix -> collectIxDeps mLoop mult ix
-      ERunSTScalar _ (STProgram stms res) -> do
+      ERunSTScalar _ (STProgram stms (RawExprS res)) -> do
         e1 <- concat <$> mapM (collectSTDeps 1 mult) stms
         e2 <- collectExprDeps Nothing mult res
         pure (e1 <> e2)
-      EGuardedAffine _ _ ix dv body -> do
-        bumpMaxVar dv
+      EGuardedAffine _ _ ix b body -> do
+        bumpMaxVar (binderId b)
         e1 <- collectIxDeps mLoop mult ix
         e2 <- collectExprDeps Nothing mult body
         pure (e1 <> e2)
 
-    collectAccDeps :: Double -> AccumStmt k b -> State ExtractState [(Int, Bool, Bool, Double, Double, Maybe Int, EdgeRole)]
+    collectAccDeps :: Double -> AccumStmt m k b -> State ExtractState [(Int, Bool, Bool, Double, Double, Maybe Int, EdgeRole)]
     collectAccDeps mult = \case
       AccumWrite ix e -> (<>) <$> collectIxDeps Nothing mult ix <*> collectExprDeps Nothing mult e
-      AccumParFor sh v body -> do
-        bumpMaxVar v
+      AccumParFor sh b body -> do
+        bumpMaxVar (binderId b)
         let sz = fromIntegral (max 1 (evalSIxSafe defDyn dEnv sh))
         concat <$> mapM (collectAccDeps (mult * sz)) body
       AccumWhen c body -> (<>) <$> collectExprDeps Nothing mult c <*> (concat <$> mapM (collectAccDeps mult) body)
 
-    collectSliceDeps :: Double -> STMTabSlice b -> State ExtractState [(Int, Bool, Bool, Double, Double, Maybe Int, EdgeRole)]
+    collectSliceDeps :: Double -> STMTabSlice m b -> State ExtractState [(Int, Bool, Bool, Double, Double, Maybe Int, EdgeRole)]
     collectSliceDeps mult s =
       concat
         <$> mapM
           (collectExprDeps Nothing mult)
           [smsRowOff s, smsColOff s, smsRows s, smsCols s, smsRowStride s]
 
-    collectSTDeps :: Int -> Double -> STStmt -> State ExtractState [(Int, Bool, Bool, Double, Double, Maybe Int, EdgeRole)]
+    collectSTDeps :: Int -> Double -> STStmt m -> State ExtractState [(Int, Bool, Bool, Double, Double, Maybe Int, EdgeRole)]
     collectSTDeps dstElems mult = \case
       STNewRef _ e -> collectExprDeps Nothing mult e
       STWriteRef _ e -> collectExprDeps Nothing mult e
-      STNewMTab tid mSh initN -> do
-        srcId <- visitNode initN
-        let srcSz = fromIntegral (max 1 (evalSIxSafe defDyn dEnv mSh)) :: Double
-            initMult = mult * (srcSz / fromIntegral (max 1 dstElems))
-        pure [(srcId, False, True, initMult, 0.0, Nothing, RoleSTInit tid)]
+      STNewMTab tid mSh initN ->
+        case tryCloseNode initN of
+          Just closedInit -> do
+            srcId <- visitNode closedInit
+            let srcSz = fromIntegral (max 1 (evalSIxSafe defDyn dEnv mSh)) :: Double
+                initMult = mult * (srcSz / fromIntegral (max 1 dstElems))
+            pure [(srcId, False, True, initMult, 0.0, Nothing, RoleSTInit (nameId tid))]
+          Nothing -> pure []
       STWriteMTab _ _ ix e -> (<>) <$> collectIxDeps Nothing mult ix <*> collectExprDeps Nothing mult e
       STAtomicAddMTab _ _ ix e -> (<>) <$> collectIxDeps Nothing mult ix <*> collectExprDeps Nothing mult e
-      STFor sh v body -> do
-        bumpMaxVar v
+      STFor sh b body -> do
+        bumpMaxVar (binderId b)
         let sz = fromIntegral (max 1 (evalSIxSafe defDyn dEnv sh))
         concat <$> mapM (collectSTDeps dstElems (mult * sz)) body
       STWhile c body ->
         (<>) <$> collectExprDeps Nothing (mult * 8.0) c <*> (concat <$> mapM (collectSTDeps dstElems (mult * 8.0)) body)
       STWhen c body ->
         (<>) <$> collectExprDeps Nothing mult c <*> (concat <$> mapM (collectSTDeps dstElems mult) body)
-      STParFor sh v body -> do
-        bumpMaxVar v
+      STParFor sh b body -> do
+        bumpMaxVar (binderId b)
         let sz = fromIntegral (max 1 (evalSIxSafe defDyn dEnv sh))
         concat <$> mapM (collectSTDeps dstElems (mult * sz)) body
-      STReduce _ sh v body _ -> do
-        bumpMaxVar v
+      STReduce _ sh b body _ -> do
+        bumpMaxVar (binderId b)
         let sz = fromIntegral (max 1 (evalSIxSafe defDyn dEnv sh))
         collectExprDeps Nothing (mult * sz) body
       STContractUpdate _ _ sA sB sC _ ->
@@ -939,18 +1015,24 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
 -- 4. Phase-1 MILP Construction (van Balen et al. 2024 + Full DSL Extension)
 --------------------------------------------------------------------------------
 
-data Phase1Vars = Phase1Vars
-  { pvX :: !(Map.Map (Int, Int) VarId), -- cluster separation x_uv (0 = fused, 1 = separate)
-    pvH :: !(Map.Map (Int, Int) VarId), -- horizontal separation h_uv (0 = fused, 1 = separate)
-    pvR :: !(Map.Map (Int, Int) VarId), -- pull-inlining r_uv (1 = inline u into v)
-    pvM :: !(IM.IntMap VarId), -- manifestness m_u
-    pvExec :: !(IM.IntMap VarId), -- executed as cluster node exec_u
-    pvPi :: !(IM.IntMap VarId), -- cluster topological rank pi_u
-    pvTau :: !(IM.IntMap VarId), -- earliest inlined-body rank tau_u
-    pvEval :: !(IM.IntMap VarId), -- total element evaluations e_u
-    pvEdgeEval :: !(Map.Map (Int, Int) VarId), -- per-inlined-edge evaluations evals_uv
-    pvTree :: !(IM.IntMap [(ContractTreeCandidate, VarId)]), -- SOS1 top-K contraction-tree choice t_{v,k}
-    pvLayout :: !(IM.IntMap [(TensorLayout, VarId)]) -- one-hot N-D physical layout choice l_{u,p}
+data Phase1Vars s = Phase1Vars
+  { pvX :: !(Map.Map (Int, Int) (VarId s)), -- cluster separation x_uv (0 = fused, 1 = separate)
+    pvH :: !(Map.Map (Int, Int) (VarId s)), -- horizontal separation h_uv (0 = fused, 1 = separate)
+    pvR :: !(Map.Map (Int, Int) (VarId s)), -- pull-inlining r_uv (1 = inline u into v)
+    pvM :: !(IM.IntMap (VarId s)), -- manifestness m_u
+    pvExec :: !(IM.IntMap (VarId s)), -- executed as cluster node exec_u
+    pvPi :: !(IM.IntMap (VarId s)), -- cluster topological rank pi_u
+    pvTau :: !(IM.IntMap (VarId s)), -- earliest inlined-body rank tau_u
+    pvEval :: !(IM.IntMap (VarId s)), -- total element evaluations e_u
+    pvEdgeEval :: !(Map.Map (Int, Int) (VarId s)), -- per-inlined-edge evaluations evals_uv
+    pvTree :: !(IM.IntMap [(ContractTreeCandidate, VarId s)]), -- SOS1 top-K contraction-tree choice t_{v,k}
+    pvLayout :: !(IM.IntMap [(TensorLayout, VarId s)]), -- one-hot N-D physical layout choice l_{u,p}
+    pvRL :: !(Map.Map (Int, Int) (VarId s)), -- EMRowLocal binary rl_uv (1 = co-locate in ClusterRowLocal)
+    pvAU :: !(Map.Map (Int, Int) (VarId s)), -- EMAssocUnpack binary au_uv (1 = attach unpack v to AssocScan u)
+    pvZeroCopyTr :: !(IM.IntMap [(Int, [Int], VarId s)]), -- EMZeroCopyAlias N-D layout-matching transpose
+    pvRootDPS :: !(IM.IntMap (Int, [(Digest, Int, Int)], VarId s)), -- EMZeroCopyAlias root-slice DPS
+    pvSTHandoff :: !(Map.Map (Int, Int) (VarId s)), -- EMZeroCopyAlias in-place ST handoff
+    pvLargeDomGroups :: ![[Int]] -- domain groups with |grp| > 10 for exact lazy triangle cuts
   }
 
 -- | Anchor category for mutual-exclusion checks within a shared domain.
@@ -1019,11 +1101,12 @@ computeMaxMuls canInlEdge compCostOf matBoundOf fg =
          in IM.insert nid bound acc
    in foldl' step IM.empty revIds
 
--- | Build the Phase-1 joint fusion/gather/manifestation MILP.
+-- | Build the Phase-1 joint fusion/gather/manifestation/layout MILP (branded by phantom @s@).
 buildPhase1MILP ::
+  forall s.
   ILPPhase1Config ->
   FusionGraph ->
-  MILPBuilder Phase1Vars
+  MILPBuilder s (Phase1Vars s)
 buildPhase1MILP cfg fg = do
   let cm = p1CostModel cfg
       nodes = IM.elems (fgNodes fg)
@@ -1554,7 +1637,10 @@ buildPhase1MILP cfg fg = do
             concat
               [ let sortedGrp = sort grp
                     largeGrp = length sortedGrp > 8
-                    maxPerNode = if largeGrp then min 6 (p1MaxHorizDegree cfg) else p1MaxHorizDegree cfg
+                    maxPerNode
+                      | nNodes > 150 = min 2 (p1MaxHorizDegree cfg)
+                      | largeGrp = min 6 (p1MaxHorizDegree cfg)
+                      | otherwise = p1MaxHorizDegree cfg
                  in concat
                       [ map snd $
                           take maxPerNode $
@@ -1604,6 +1690,76 @@ buildPhase1MILP cfg fg = do
         | p@(u, v) <- horizPairs
       ]
   let hMap = Map.fromList hPairs
+
+  -- 3c. Global Row-Local Vertical Fusion (EMRowLocal) & AssocScan-Unpack
+  --     (EMAssocUnpack) decision variables allocated BEFORE Step 4e/6b so
+  --     pi/lambda acyclicity constraints cleanly relax when rl_uv == 1 or au_uv == 1!
+  rlPairs <-
+    sequence
+      [ do
+          let u = fgeSrc e
+              v = fgeDst e
+              srcN = fgNodes fg IM.! u
+              dstN = fgNodes fg IM.! v
+              outCnt = length (IM.findWithDefault [] u outAdjAll)
+              saveWrite = if not (IS.member u rootIds) && outCnt == 1 then writeCostOf srcN else 0.0
+              saveRead = readCostOf srcN dstN (fgeMult e)
+              saveLaunch = 0.8 * launchCostOf dstN
+              rlCredit = saveWrite + saveRead + saveLaunch
+          rlV <- addBinaryVar (negate rlCredit)
+          addRowLe [(rlV, 1.0), (execMap IM.! u, -1.0)] 0.0
+          addRowLe [(rlV, 1.0), (execMap IM.! v, -1.0)] 0.0
+          case Map.lookup (u, v) rMap of
+            Just rV -> addRowLe [(rlV, 1.0), (rV, 1.0)] 1.0
+            Nothing -> pure ()
+          case Map.lookup (u, v) xMap of
+            Just xV -> addRowLe [(rlV, 1.0), (xV, -1.0)] 0.0
+            Nothing -> pure ()
+          -- Convexity: if rl_uv == 1, u and v share the same ClusterRowLocal rank pi!
+          let piU = piMap IM.! u
+              piV = piMap IM.! v
+          addRowLe [(piV, 1.0), (piU, -1.0), (rlV, bigM)] bigM
+          addRowLe [(piU, 1.0), (piV, -1.0), (rlV, bigM)] bigM
+          pure ((u, v), rlV)
+        | e <- edges,
+          isRowLocalEdge cfg fg e
+      ]
+  let rlMap = Map.fromList rlPairs
+
+  let edgeAssocUnpackOk e =
+        let srcN = fgNodes fg IM.! fgeSrc e
+            dstN = fgNodes fg IM.! fgeDst e
+         in fgnKind srcN == NKAssocScan
+              && fgnKind dstN == NKFor
+              && not (IS.member (fgeSrc e) rootIds)
+              && length (IM.findWithDefault [] (fgeSrc e) outAdjAll) == 1
+              && case (fgnShape srcN, fgnShape dstN) of
+                (SomeSIx scanSh, SomeSIx (SIxProd oSh iSh)) ->
+                  isJust (eqSIx oSh scanSh)
+                    && case sixStaticSize iSh of
+                      Just k -> k >= 2 && k <= 8
+                      Nothing -> False
+                _ -> False
+  auPairs <-
+    sequence
+      [ do
+          let u = fgeSrc e
+              v = fgeDst e
+              srcN = fgNodes fg IM.! u
+              dstN = fgNodes fg IM.! v
+              credit = writeCostOf srcN + readCostOf srcN dstN (fgeMult e) + launchCostOf dstN
+          auV <- addBinaryVar (negate credit)
+          addRowLe [(auV, 1.0), (execMap IM.! u, -1.0)] 0.0
+          addRowLe [(auV, 1.0), (execMap IM.! v, -1.0)] 0.0
+          let piU = piMap IM.! u
+              piV = piMap IM.! v
+          addRowLe [(piV, 1.0), (piU, -1.0), (auV, bigM)] bigM
+          addRowLe [(piU, 1.0), (piV, -1.0), (auV, bigM)] bigM
+          pure ((u, v), auV)
+        | e <- edges,
+          edgeAssocUnpackOk e
+      ]
+  let auMap = Map.fromList auPairs
 
   -- 3b. Enforce p1MaxClusterSize (degree cap per node in large domain groups) and
   --     optional triangle transitivity cuts so MILP launch/read counts match connected components.
@@ -1753,7 +1909,9 @@ buildPhase1MILP cfg fg = do
       Nothing ->
         addRowGe [(tauV, 1.0), (piU, -1.0)] 1.0
 
-    -- 4e) Acyclicity & cluster timestamp pi:
+    -- 4e) Acyclicity & cluster timestamp pi (relaxing by +f_uv for EMRowLocal/EMAssocUnpack):
+    let mExtraF = Map.lookup key rlMap <|> Map.lookup key auMap
+        extraFTerm = maybe [] (\fv -> [(fv, 1.0)]) mExtraF
     case (mX, mR) of
       (Just xV, Just rV) -> do
         -- When r_uv == 0: pi_v - pi_u >= x_uv AND pi_v - pi_u <= M * x_uv
@@ -1765,13 +1923,13 @@ buildPhase1MILP cfg fg = do
         addRowGe [(piV, 1.0), (piU, -1.0), (xV, -1.0)] 0.0
         addRowLe [(piV, 1.0), (piU, -1.0), (xV, -bigM)] 0.0
       (Nothing, Just rV) -> do
-        -- When r_uv == 0: pi_v >= pi_u + 1
-        addRowGe [(piV, 1.0), (piU, -1.0), (rV, bigM)] 1.0
+        -- When r_uv == 0 && f_uv == 0: pi_v >= pi_u + 1
+        addRowGe ([(piV, 1.0), (piU, -1.0), (rV, bigM)] <> extraFTerm) 1.0
         -- When r_uv == 1: pi_v >= tau_u
         addRowGe [(piV, 1.0), (tauU, -1.0), (rV, -bigM)] (negate bigM)
       (Nothing, Nothing) ->
         when (fgnKind srcN /= NKInput) $
-          addRowGe [(piV, 1.0), (piU, -1.0)] 1.0
+          addRowGe ([(piV, 1.0), (piU, -1.0)] <> extraFTerm) 1.0
 
     -- 4f) Exact normalized work-duplication accounting for inlinable edges:
     --     mulEdge_uv >= relMult_uv * mul_v - M_uv * (1 - r_uv)
@@ -1861,13 +2019,15 @@ buildPhase1MILP cfg fg = do
               && fgnKind srcN /= NKIterate
               && fgnKind dstN /= NKIterate
           stepInc = if samePt || bothTinySerial then 0.0 else 1.0
+      let mExtraF = Map.lookup key rlMap <|> Map.lookup key auMap
+          extraLamTerm = maybe [] (\fv -> [(fv, stepInc)]) mExtraF
       when (fgnKind srcN /= NKInput) $ do
         case mR of
           Just rV -> do
-            addRowGe [(ltV, 1.0), (lamU, -1.0), (rV, bigM)] stepInc
+            addRowGe ([(ltV, 1.0), (lamU, -1.0), (rV, bigM)] <> extraLamTerm) stepInc
             addRowGe [(ltV, 1.0), (ltU, -1.0), (rV, -bigM)] (negate bigM)
           Nothing ->
-            addRowGe [(ltV, 1.0), (lamU, -1.0)] stepInc
+            addRowGe ([(ltV, 1.0), (lamU, -1.0)] <> extraLamTerm) stepInc
         case (mX, mR) of
           (Just xV, Just rV) -> do
             addRowGe [(lamV, 1.0), (lamU, -1.0), (xV, negate stepInc), (rV, bigM)] 0.0
@@ -1877,10 +2037,10 @@ buildPhase1MILP cfg fg = do
             addRowGe [(lamV, 1.0), (lamU, -1.0), (xV, negate stepInc)] 0.0
             addRowLe [(lamV, 1.0), (lamU, -1.0), (xV, -bigM)] 0.0
           (Nothing, Just rV) -> do
-            addRowGe [(lamV, 1.0), (lamU, -1.0), (rV, bigM)] stepInc
+            addRowGe ([(lamV, 1.0), (lamU, -1.0), (rV, bigM)] <> extraLamTerm) stepInc
             addRowGe [(lamV, 1.0), (ltU, -1.0), (rV, -bigM)] (negate bigM)
           (Nothing, Nothing) ->
-            addRowGe [(lamV, 1.0), (lamU, -1.0)] stepInc
+            addRowGe ([(lamV, 1.0), (lamU, -1.0)] <> extraLamTerm) stepInc
     forM_ (Map.toList hMap) $ \((u, v), hV) -> do
       let lamU = lamMap IM.! u
           lamV = lamMap IM.! v
@@ -2032,6 +2192,17 @@ buildPhase1MILP cfg fg = do
               Map.member (u, fgeDst e) xMap
           ]
       greedyFusedSrcs = IS.fromList [u | (u, _) <- Set.toList greedyFusedEdges]
+      greedyRowLocalEdges =
+        computeGreedyRowLocalEdges cfg fg greedyInlinedViews greedyFusedEdges
+      rlBlockedNodes =
+        IS.fromList (concat [[u, v] | (u, v) <- Set.toList greedyRowLocalEdges])
+      greedyHorizEdges =
+        computeGreedyHorizPairs
+          cfg
+          fg
+          greedyInlinedViews
+          greedyFusedEdges
+          (\k@(u, v) -> Map.member k hMap && not (IS.member u rlBlockedNodes) && not (IS.member v rlBlockedNodes))
   forM_ nodes $ \n -> do
     let nid = fgnId n
     when (not (isForcedManifest n)) $
@@ -2040,8 +2211,10 @@ buildPhase1MILP cfg fg = do
     setVarHint xV (if Set.member key greedyFusedEdges then 0.0 else 1.0)
   forM_ (Map.toList rMap) $ \((u, _), rV) ->
     setVarHint rV (if IS.member u greedyInlinedViews then 1.0 else 0.0)
-  forM_ (Map.elems hMap) $ \hV ->
-    setVarHint hV 1.0
+  forM_ (Map.toList hMap) $ \(key, hV) ->
+    setVarHint hV (if Set.member key greedyHorizEdges then 0.0 else 1.0)
+  forM_ (Map.toList rlMap) $ \(key, rlV) ->
+    setVarHint rlV (if Set.member key greedyRowLocalEdges then 1.0 else 0.0)
 
   -- 10b. Phase-1 <-> planTopK Contraction-Tree Co-Optimization:
   --      For any N-ary contraction (N >= 3) with multiple top-K candidate trees,
@@ -2109,13 +2282,13 @@ buildPhase1MILP cfg fg = do
         [Int] ->
         Double ->
         Double ->
-        Maybe VarId ->
-        Maybe VarId ->
+        Maybe (VarId s) ->
+        Maybe (VarId s) ->
         TensorLayout ->
-        Maybe VarId -> -- Nothing => fixed layout (l == 1)
-        Maybe VarId -> -- Just tVar => conditioned on contraction tree t_{dst,k}
+        Maybe (VarId s) -> -- Nothing => fixed layout (l == 1)
+        Maybe (VarId s) -> -- Just tVar => conditioned on contraction tree t_{dst,k}
         Maybe Int ->
-        MILPBuilder ()
+        MILPBuilder s ()
       addEdgeReadPen srcN dstN d dims baseReadC effReads mX mR lay mLVar mTVar prefAx = do
         let isNonRow = not (layoutIsRowMajor d lay)
             physElems = layoutPhysicalSize dims lay
@@ -2299,75 +2472,246 @@ buildPhase1MILP cfg fg = do
                 addEdgeReadPen n dstN d dims baseReadC effReads mX mR lay (Just lVar) Nothing prefAx
         pure (nid, layVars)
 
-  -- 9b. Zero-copy layout-matching 2D transpose credit: when layout optimization
-  --     gives a 2D producer and its pure 2D transpose consumer opposite unpadded
-  --     layouts ([0,1] vs [1,0]), eliminateLayoutMatchingTransposes deletes the
-  --     transpose cluster at zero cost. Credit -(write + launch + read) in the
-  --     Phase-1 objective using continuous variables (0 new binaries!).
-  when (p1EnableLayoutOpt cfg) $ do
-    let findUnpadded2D isCol lvs =
-          let wantPerm = if isCol then [1, 0] else [0, 1]
-           in case [v | (LayoutStrided perm pads, v) <- lvs, perm == wantPerm, all (== PadNone) (take 2 pads)] of
-                (v : _) -> Just v
-                [] -> Nothing
-        isPureSwapIx :: forall k. Int -> IxExpr k -> Bool
-        isPureSwapIx ixVar = goIx
-          where
-            isFstV :: forall m. IxExpr m -> Bool
-            isFstV = \case
-              RIxFst (RIxVar v _) -> v == ixVar
-              RIxTag _ a -> isFstV a
-              RIxUntag a -> isFstV a
-              RIxApplyIso (IsoRefl _) a -> isFstV a
-              _ -> False
-            isSndV :: forall m. IxExpr m -> Bool
-            isSndV = \case
-              RIxSnd (RIxVar v _) -> v == ixVar
-              RIxTag _ a -> isSndV a
-              RIxUntag a -> isSndV a
-              RIxApplyIso (IsoRefl _) a -> isSndV a
-              _ -> False
-            goIx :: forall m. IxExpr m -> Bool
-            goIx = \case
-              RIxApplyIso (IsoSwap _ _) (RIxVar v _) -> v == ixVar
-              RIxPair a b -> isSndV a && isFstV b
-              RIxTag _ a -> goIx a
-              RIxUntag a -> goIx a
-              RIxApplyIso (IsoRefl _) a -> goIx a
-              _ -> False
-    forM_ nodes $ \n -> do
-      let nid = fgnId n
-      when (fgnKind n == NKFor && not (IS.member nid rootIds) && length (fgnDims n) == 2) $
-        case fgnRaw n of
-          SomeRawNode (NFor _ (SIxProd _ _) ixVar (EIndex _ _srcN ix))
-            | isPureSwapIx ixVar ix ->
+  -- 9b. Zero-copy layout-matching N-D transpose credit & decision:
+  --     when layout optimization gives a producer u and a pure N-D axis
+  --     permutation consumer v matching unpadded strided layouts
+  --     ([perm !! a | a <- dstPerm] == srcPerm), v is eliminated at zero cost
+  --     via EMZeroCopyAlias directly inside Phase-1!
+  let extractAxisSpanPerm :: forall m sh. Int -> RawIx m sh -> Maybe [Int]
+      extractAxisSpanPerm lv = \case
+        RIxVar v s | nameId v == lv -> Just [0 .. length (sixFlatDims s) - 1]
+        RIxFst p -> do
+          sp <- extractAxisSpanPerm lv p
+          case rawIxShape p of SIxProd sa _ -> Just (take (length (sixFlatDims sa)) sp)
+        RIxSnd p -> do
+          sp <- extractAxisSpanPerm lv p
+          case rawIxShape p of SIxProd sa _ -> Just (drop (length (sixFlatDims sa)) sp)
+        RIxPair a b -> (<>) <$> extractAxisSpanPerm lv a <*> extractAxisSpanPerm lv b
+        RIxTag _ p -> extractAxisSpanPerm lv p
+        RIxUntag p -> extractAxisSpanPerm lv p
+        RIxApplyIso (IsoRefl _) p -> extractAxisSpanPerm lv p
+        RIxApplyIso (IsoSwap sa _) p -> do
+          sp <- extractAxisSpanPerm lv p
+          let k = length (sixFlatDims sa)
+              (aSp, bSp) = splitAt k sp
+          Just (bSp <> aSp)
+        _ -> Nothing
+
+      matchPurePermND :: FGNode -> Maybe [Int]
+      matchPurePermND nd = case fgnRaw nd of
+        SomeRawNode (NFor _ _ b (EIndex _ _ ix)) ->
+          let d = length (fgnDims nd)
+           in case extractAxisSpanPerm (binderId b) ix of
+                Just p | length p == d && sort p == [0 .. d - 1] && p /= [0 .. d - 1] -> Just p
+                _ -> Nothing
+        SomeRawNode (NReindex _ (MorphIso (IsoSwap sa _)) _) ->
+          let d = length (fgnDims nd)
+              k = length (sixFlatDims sa)
+           in if d >= 2 && k > 0 && k < d
+                then Just ([k .. d - 1] <> [0 .. k - 1])
+                else Nothing
+        _ -> Nothing
+
+  zcTrEntries <-
+    if not (p1EnableLayoutOpt cfg)
+      then pure []
+      else fmap catMaybes $
+        forM_nodes nodes $ \n -> do
+          let nid = fgnId n
+              d = length (fgnDims n)
+          if fgnKind n `elem` [NKFor, NKReindex] && not (IS.member nid rootIds) && d >= 2
+            then case matchPurePermND n of
+              Just perm ->
                 case [fgeSrc e | e <- IM.findWithDefault [] nid inEdgeAdj] of
                   [srcId]
                     | let srcNd = fgNodes fg IM.! srcId,
                       fgnKind srcNd /= NKInput,
-                      length (fgnDims srcNd) == 2,
-                      fgnDims srcNd == reverse (fgnDims n) -> do
+                      length (fgnDims srcNd) == d,
+                      [fgnDims n !! a | a <- perm] == fgnDims srcNd -> do
                         let srcLVs = IM.findWithDefault [] srcId layoutPairs
                             dstLVs = IM.findWithDefault [] nid layoutPairs
                             credit = writeCostOf n + launchCostOf n + readCostOf srcNd n 1.0
                             mT = mMap IM.! nid
-                        when (credit > 1.0e-9) $ do
-                          zVars <- fmap catMaybes $
-                            sequence
-                              [ case (findUnpadded2D sCol srcLVs, findUnpadded2D dCol dstLVs) of
-                                  (Just sv, Just dv) -> do
+                        if credit <= 1.0e-9
+                          then pure Nothing
+                          else do
+                            zVars <- fmap catMaybes $
+                              sequence
+                                [ do
                                     z <- addContVar 0.0 1.0 (negate credit)
                                     addRowLe [(z, 1.0), (sv, -1.0)] 0.0
                                     addRowLe [(z, 1.0), (dv, -1.0)] 0.0
                                     addRowLe [(z, 1.0), (mT, -1.0)] 0.0
-                                    pure (Just z)
-                                  _ -> pure Nothing
-                                | (sCol, dCol) <- [(True, False), (False, True)]
-                              ]
-                          when (length zVars == 2) $
-                            addRowLe [(z, 1.0) | z <- zVars] 1.0
-                  _ -> pure ()
-          _ -> pure ()
+                                    addRowLe [(z, 1.0), (execMap IM.! nid, -1.0)] 0.0
+                                    -- Zero-copy transpose only eliminates a standalone materialized
+                                    -- transpose kernel (not one already fused or pull-inlined).
+                                    case Map.lookup (srcId, nid) xMap of
+                                      Just xIn -> addRowLe [(z, 1.0), (xIn, -1.0)] 0.0
+                                      Nothing -> pure ()
+                                    forM_ (IM.findWithDefault [] nid outAdjAll) $ \oe -> do
+                                      let oKey = (nid, fgeDst oe)
+                                      case Map.lookup oKey xMap of
+                                        Just xOut -> addRowLe [(z, 1.0), (xOut, -1.0)] 0.0
+                                        Nothing -> pure ()
+                                      case Map.lookup oKey rMap of
+                                        Just rOut -> addRowLe [(z, 1.0), (rOut, 1.0)] 1.0
+                                        Nothing -> pure ()
+                                    pure (Just (srcId, perm, z))
+                                  | (LayoutStrided sPerm sPads, sv) <- srcLVs,
+                                    all (== PadNone) (take d sPads),
+                                    (LayoutStrided dPerm dPads, dv) <- dstLVs,
+                                    all (== PadNone) (take d dPads),
+                                    length sPerm == d && length dPerm == d,
+                                    [perm !! a | a <- dPerm] == sPerm
+                                ]
+                            when (length zVars >= 2) $
+                              addRowLe [(z, 1.0) | (_, _, z) <- zVars] 1.0
+                            pure (if null zVars then Nothing else Just (nid, zVars))
+                  _ -> pure Nothing
+              Nothing -> pure Nothing
+            else pure Nothing
+  let zcTrMap = IM.fromList zcTrEntries
+
+  -- 9c. Row-Local physical layout constraints (ClusterRowLocal accesses rows
+  --     contiguously in canonical row-major order).
+  forM_ (Map.toList rlMap) $ \((u, v), rlV) -> do
+    let requireRLRM nid =
+          let nLays = IM.findWithDefault [] nid layoutPairs
+              nRank = length (fgnDims (fgNodes fg IM.! nid))
+           in case [lv | (lay, lv) <- nLays, layoutIsRowMajor nRank lay] of
+                (rmV : _) -> addRowLe [(rlV, 1.0), (rmV, -1.0)] 0.0
+                [] -> pure ()
+    requireRLRM u
+    requireRLRM v
+
+  -- 9e. Global Root-Slice Zero-Copy DPS (EMZeroCopyAlias)
+  let rootCountsMap = foldl' (\m r -> IM.insertWith (+) r (1 :: Int) m) IM.empty (fgRootList fg)
+      digestToNodeId = Map.fromList [(fgnDigest nd, fgnId nd) | nd <- nodes]
+  rootDPSEntries <- fmap catMaybes $
+    forM_nodes (zip [0 :: Int ..] (fgRootList fg)) $ \(outIdx, rId) ->
+      case IM.lookup rId (fgNodes fg) of
+        Just rN
+          | IM.lookup rId rootCountsMap == Just 1,
+            fgnKind rN == NKFor,
+            isNothing (fgnLayoutHint rN),
+            SomeRawNode (NFor _ _ b body) <- fgnRaw rN,
+            Just rawSlices <- matchRootDisjointSlices (fgDimEnv fg) (fgnNumElems rN) (nameOf b) body ->
+              let resA = resolveDigestKey (fgAliases fg)
+                  resolved = [(resA d, off, cnt) | (d, off, cnt) <- rawSlices]
+                  sliceDigs = [d | (d, _, _) <- resolved]
+                  eB = fgnElemBytes rN
+                  sliceSrcIds =
+                    [ (sid, off, cnt)
+                      | (d, off, cnt) <- resolved,
+                        Just sid <- [Map.lookup d digestToNodeId],
+                        let sN = fgNodes fg IM.! sid,
+                        fgnKind sN /= NKInput,
+                        not (IS.member sid rootIds),
+                        fgnNumElems sN == cnt,
+                        fgnElemBytes sN == eB,
+                        ((off * eB) `mod` 16 == 0 || cnt == 1)
+                    ]
+               in if length sliceSrcIds == length resolved && length sliceDigs == Set.size (Set.fromList sliceDigs)
+                    then do
+                      let credit = writeCostOf rN + launchCostOf rN + sum [readCostOf (fgNodes fg IM.! sid) rN 1.0 | (sid, _, _) <- sliceSrcIds]
+                      dpsV <- addBinaryVar (negate credit)
+                      forM_ sliceSrcIds $ \(sid, _, _) -> do
+                        addRowLe [(dpsV, 1.0), (mMap IM.! sid, -1.0)] 0.0
+                        -- Slice producer must stay canonical row-major for direct DPS memcpy offset!
+                        let sLays = IM.findWithDefault [] sid layoutPairs
+                            sRank = length (fgnDims (fgNodes fg IM.! sid))
+                        case [lv | (lay, lv) <- sLays, layoutIsRowMajor sRank lay] of
+                          (rmV : _) -> addRowLe [(dpsV, 1.0), (rmV, -1.0)] 0.0
+                          [] -> addRowLe [(dpsV, 1.0)] 0.0
+                      pure (Just (rId, (outIdx, resolved, dpsV)))
+                    else pure Nothing
+        _ -> pure Nothing
+  let rootDPSMap = IM.fromList rootDPSEntries
+
+  -- 9f. Global In-Place ST Handoff (EMZeroCopyAlias)
+  let collectSTHandoffs :: forall m. Int -> [STStmt m] -> STMTabPlan -> MILPBuilder s [((Int, Int), VarId s)]
+      collectSTHandoffs dstId stms stPlan =
+        let resA = resolveDigestKey (fgAliases fg)
+            dstNd = fgNodes fg IM.! dstId
+            digestToId = Map.fromList [(fgnDigest nd, fgnId nd) | nd <- nodes]
+            cands =
+              [ (srcId, srcNd)
+                | STNewMTab tid _ initN <- stms,
+                  let tidInt = nameId tid,
+                  IM.member tidInt (stmpDirectOutIds stPlan),
+                  not (IS.member tidInt (stmpSkipInitIds stPlan)),
+                  Just srcId <- [Map.lookup (resA (rawNodeDigest initN)) digestToId],
+                  let srcNd = fgNodes fg IM.! srcId,
+                  fgnKind srcNd /= NKInput,
+                  not (IS.member srcId rootIds),
+                  fgnNumElems srcNd == fgnNumElems dstNd,
+                  fgnElemBytes srcNd == fgnElemBytes dstNd,
+                  length (IM.findWithDefault [] srcId outAdjAll) == 1
+              ]
+         in sequence
+              [ do
+                  let isNonFusableSrc =
+                        not (Map.member (srcId, dstId) xMap)
+                          && not (Map.member (srcId, dstId) rMap)
+                      -- Eliminating STNewMTab's copy loop saves copy read+write traffic;
+                      -- for non-fusable/non-inlinable producers (e.g. ST -> ST chains like cholesky -> triSolve),
+                      -- it also avoids an extra-scratchpad allocation & barrier.
+                      credit =
+                        writeCostOf srcNd
+                          + readCostOf srcNd dstNd 1.0
+                          + if isNonFusableSrc
+                            then launchCostOf dstNd + timeScale * p1SyncPenalty cfg
+                            else 0.0
+                  v <- addContVar 0.0 1.0 (negate credit)
+                  -- In-place ST handoff writes src directly into dst's manifest
+                  -- output slot, so src and dst must be separate clusters (if
+                  -- fusable, fusion already dominates handoff), BOTH src and dst
+                  -- must be manifest, canonical row-major, not aliased by a
+                  -- zero-copy transpose, and not fusing a post-binding onto dst.
+                  case Map.lookup (srcId, dstId) xMap of
+                    Just xIn -> addRowLe [(v, 1.0), (xIn, -1.0)] 0.0
+                    Nothing -> pure ()
+                  addRowLe [(v, 1.0), (mMap IM.! srcId, -1.0)] 0.0
+                  addRowLe [(v, 1.0), (mMap IM.! dstId, -1.0)] 0.0
+                  forM_ (IM.findWithDefault [] srcId zcTrMap) $ \(_, _, zV) ->
+                    addRowLe [(v, 1.0), (zV, 1.0)] 1.0
+                  forM_ (IM.elems zcTrMap) $ \zs ->
+                    forM_ zs $ \(zSrc, _, zV) ->
+                      when (zSrc == srcId) $
+                        addRowLe [(v, 1.0), (zV, 1.0)] 1.0
+                  forM_ (IM.findWithDefault [] dstId outAdjAll) $ \oe ->
+                    case Map.lookup (dstId, fgeDst oe) xMap of
+                      Just xOut -> addRowLe [(v, 1.0), (xOut, -1.0)] 0.0
+                      Nothing -> pure ()
+                  let requireRM nid =
+                        let nLays = IM.findWithDefault [] nid layoutPairs
+                            nRank = length (fgnDims (fgNodes fg IM.! nid))
+                         in case [lv | (lay, lv) <- nLays, layoutIsRowMajor nRank lay] of
+                              (rmV : _) -> addRowLe [(v, 1.0), (rmV, -1.0)] 0.0
+                              [] -> pure ()
+                  requireRM srcId
+                  requireRM dstId
+                  case Map.lookup (srcId, dstId) rMap of
+                    Just rV -> addRowLe [(v, 1.0), (rV, 1.0)] 1.0
+                    Nothing -> pure ()
+                  pure ((srcId, dstId), v)
+                | (srcId, srcNd) <- cands
+              ]
+  stHandoffPairs <- fmap concat $
+    forM_nodes nodes $ \n ->
+      case fgnRaw n of
+        SomeRawNode (NRunST _ _ (STProgram stms resNm)) ->
+          let stPlan = analyzeSTMTabPlan stms (IM.singleton (nameId resNm) (fgnDigest n))
+           in collectSTHandoffs (fgnId n) stms stPlan
+        _ -> pure []
+  let stHandoffMap = Map.fromList stHandoffPairs
+
+  -- Record domain groups with |grp| > 10 for exact lazy triangle cut separation!
+  let largeDomGroups =
+        [ sort grp
+          | grp <- Map.elems domGroups,
+            p1EnableTriangleCuts cfg && length grp > 10
+        ]
 
   pure
     Phase1Vars
@@ -2381,10 +2725,16 @@ buildPhase1MILP cfg fg = do
         pvEval = evalMap,
         pvEdgeEval = edgeEvalMap,
         pvTree = treeVarsMap,
-        pvLayout = layoutPairs
+        pvLayout = layoutPairs,
+        pvRL = rlMap,
+        pvAU = auMap,
+        pvZeroCopyTr = zcTrMap,
+        pvRootDPS = rootDPSMap,
+        pvSTHandoff = stHandoffMap,
+        pvLargeDomGroups = largeDomGroups
       }
   where
-    forM_nodes :: [FGNode] -> (FGNode -> MILPBuilder b) -> MILPBuilder [b]
+    forM_nodes :: [a] -> (a -> MILPBuilder s b) -> MILPBuilder s [b]
     forM_nodes xs f = mapM f xs
 
 -- | Detect 2D or 3D batched square triangular, unit-diagonal triangular,
@@ -2395,21 +2745,21 @@ buildPhase1MILP cfg fg = do
 detectStructuralLayouts :: FGNode -> [TensorLayout]
 detectStructuralLayouts n =
   case (fgnDims n, fgnRaw n) of
-    ([r, c], SomeRawNode (NFor _ _ lv body))
-      | r == c && r >= 8 -> detectForAxes lv r 0 1 [] body
-    ([_b, r, c], SomeRawNode (NFor _ _ lv body))
-      | r == c && r >= 8 -> detectForAxes lv r 1 2 [0] body
+    ([r, c], SomeRawNode (NFor _ _ b body))
+      | r == c && r >= 8 -> detectForAxes (binderId b) r 0 1 [] body
+    ([_b, r, c], SomeRawNode (NFor _ _ b body))
+      | r == c && r >= 8 -> detectForAxes (binderId b) r 1 2 [0] body
     _ -> []
   where
     detectForAxes ::
-      forall a.
+      forall m a.
       (TensorScalar a) =>
       Int ->
       Int ->
       Int ->
       Int ->
       [Int] ->
-      RawExpr a ->
+      RawExpr m a ->
       [TensorLayout]
     detectForAxes lv matN axI axJ batchAxes body =
       let triCands = case matchTriMask IM.empty lv axI axJ body of
@@ -2421,40 +2771,39 @@ detectStructuralLayouts n =
             Nothing -> []
        in triCands <> bandCands
 
-    extendAxEnv :: IM.IntMap Int -> Int -> Int -> RawExpr c -> IM.IntMap Int
+    extendAxEnv :: forall m c. IM.IntMap Int -> Int -> Int -> RawExpr m c -> IM.IntMap Int
     extendAxEnv axEnv lv v rhs =
       case matchAxisExpr axEnv lv rhs of
         Just ax -> IM.insert v ax axEnv
         Nothing -> IM.delete v axEnv
 
-    matchAxisExpr :: IM.IntMap Int -> Int -> RawExpr c -> Maybe Int
+    matchAxisExpr :: forall m c. IM.IntMap Int -> Int -> RawExpr m c -> Maybe Int
     matchAxisExpr axEnv lv = \case
       EOrd _ ix -> extractAxisCoord lv ix
-      EScalarVar _ v _ -> IM.lookup v axEnv
+      EScalarVar _ v _ -> IM.lookup (nameId v) axEnv
       EAnnotate _ _ x -> matchAxisExpr axEnv lv x
       _ -> Nothing
 
-    matchInt64Lit :: forall c. (TensorScalar c) => RawExpr c -> Maybe Int
+    matchInt64Lit :: forall m c. (TensorScalar c) => RawExpr m c -> Maybe Int
     matchInt64Lit (ELit _ v) =
       case eqT @c @Int64 of
         Just Refl -> Just (fromIntegral v)
         Nothing -> Nothing
     matchInt64Lit _ = Nothing
 
-    isZeroLit :: forall a. (TensorScalar a) => RawExpr a -> Bool
+    isZeroLit :: forall m a. (TensorScalar a) => RawExpr m a -> Bool
     isZeroLit (ELit _ z) = z == runIdentity (scalarZeroE (Proxy @a))
     isZeroLit _ = False
 
-    isOneLit :: forall a. (TensorScalar a) => RawExpr a -> Bool
+    isOneLit :: forall m a. (TensorScalar a) => RawExpr m a -> Bool
     isOneLit (ELit _ o) = o == runIdentity (scalarOneE (Proxy @a))
     isOneLit _ = False
 
     -- Match triangular or unit-diagonal triangular mask (tracking CSE ELet-bound axis ordinals).
-    matchTriMask :: forall a. (TensorScalar a) => IM.IntMap Int -> Int -> Int -> Int -> RawExpr a -> Maybe (Bool, DiagMode)
+    matchTriMask :: forall m a. (TensorScalar a) => IM.IntMap Int -> Int -> Int -> Int -> RawExpr m a -> Maybe (Bool, DiagMode)
     matchTriMask axEnv lv axI axJ = \case
-      ELet _ v rhs x -> matchTriMask (extendAxEnv axEnv lv v rhs) lv axI axJ x
+      ELet _ b rhs x -> matchTriMask (extendAxEnv axEnv lv (binderId b) rhs) lv axI axJ x
       EAnnotate _ _ x -> matchTriMask axEnv lv axI axJ x
-      -- Unit-diagonal: select (i < j) expr (select (i == j) 1 0) or (i > j)
       ESelect _ cond _ fallback
         | Just (isUpper, DiagImplicitZero) <- matchTriCond axEnv lv axI axJ False cond,
           isUnitDiagFallback axEnv lv axI axJ fallback ->
@@ -2463,7 +2812,6 @@ detectStructuralLayouts n =
         | Just (isUpper, DiagImplicitZero) <- matchTriCond axEnv lv axI axJ False cond,
           isUnitDiagFallback axEnv lv axI axJ fallback ->
             Just (isUpper, DiagImplicitUnit)
-      -- Unit-diagonal: select (i == j) 1 (select (i < j) expr 0)
       ESelect _ cond tBr fBr
         | isEqCond axEnv lv axI axJ False cond,
           isOneLit tBr,
@@ -2474,7 +2822,6 @@ detectStructuralLayouts n =
           isOneLit tBr,
           Just (isUpper, DiagImplicitZero) <- matchTriMask axEnv lv axI axJ fBr ->
             Just (isUpper, DiagImplicitUnit)
-      -- Unit-diagonal: select (i <= j) (select (i == j) 1 expr) 0
       ESelect _ cond tBr fBr
         | isZeroLit fBr,
           Just (isUpper, DiagStored) <- matchTriCond axEnv lv axI axJ False cond,
@@ -2485,7 +2832,6 @@ detectStructuralLayouts n =
           Just (isUpper, DiagStored) <- matchTriCond axEnv lv axI axJ False cond,
           hasUnitDiagOnEq axEnv lv axI axJ tBr ->
             Just (isUpper, DiagImplicitUnit)
-      -- Standard triangular: off-simplex branch is exact scalarZero
       ESelect _ cond _ fBr
         | isZeroLit fBr -> matchTriCond axEnv lv axI axJ False cond
       ESelect _ cond tBr _
@@ -2496,9 +2842,9 @@ detectStructuralLayouts n =
         | isZeroLit tBr -> matchTriCond axEnv lv axI axJ True cond
       _ -> Nothing
 
-    isUnitDiagFallback :: forall a. (TensorScalar a) => IM.IntMap Int -> Int -> Int -> Int -> RawExpr a -> Bool
+    isUnitDiagFallback :: forall m a. (TensorScalar a) => IM.IntMap Int -> Int -> Int -> Int -> RawExpr m a -> Bool
     isUnitDiagFallback axEnv lv axI axJ = \case
-      ELet _ v rhs x -> isUnitDiagFallback (extendAxEnv axEnv lv v rhs) lv axI axJ x
+      ELet _ b rhs x -> isUnitDiagFallback (extendAxEnv axEnv lv (binderId b) rhs) lv axI axJ x
       EAnnotate _ _ x -> isUnitDiagFallback axEnv lv axI axJ x
       ESelect _ c t f ->
         (isEqCond axEnv lv axI axJ False c && isOneLit t && isZeroLit f)
@@ -2508,15 +2854,15 @@ detectStructuralLayouts n =
           || (isEqCond axEnv lv axI axJ True c && isZeroLit t && isOneLit f)
       _ -> False
 
-    hasUnitDiagOnEq :: forall a. (TensorScalar a) => IM.IntMap Int -> Int -> Int -> Int -> RawExpr a -> Bool
+    hasUnitDiagOnEq :: forall m a. (TensorScalar a) => IM.IntMap Int -> Int -> Int -> Int -> RawExpr m a -> Bool
     hasUnitDiagOnEq axEnv lv axI axJ = \case
-      ELet _ v rhs x -> hasUnitDiagOnEq (extendAxEnv axEnv lv v rhs) lv axI axJ x
+      ELet _ b rhs x -> hasUnitDiagOnEq (extendAxEnv axEnv lv (binderId b) rhs) lv axI axJ x
       EAnnotate _ _ x -> hasUnitDiagOnEq axEnv lv axI axJ x
       ESelect _ c t _ -> isEqCond axEnv lv axI axJ False c && isOneLit t
       EIf _ c t _ -> isEqCond axEnv lv axI axJ False c && isOneLit t
       _ -> False
 
-    isEqCond :: IM.IntMap Int -> Int -> Int -> Int -> Bool -> RawExpr Bool -> Bool
+    isEqCond :: forall m. IM.IntMap Int -> Int -> Int -> Int -> Bool -> RawExpr m Bool -> Bool
     isEqCond axEnv lv axI axJ invert = \case
       ECmp _ op0 lhs rhs
         | (matchAxisExpr axEnv lv lhs == Just axI && matchAxisExpr axEnv lv rhs == Just axJ)
@@ -2526,7 +2872,7 @@ detectStructuralLayouts n =
               _ -> False
       _ -> False
 
-    matchTriCond :: IM.IntMap Int -> Int -> Int -> Int -> Bool -> RawExpr Bool -> Maybe (Bool, DiagMode)
+    matchTriCond :: forall m. IM.IntMap Int -> Int -> Int -> Int -> Bool -> RawExpr m Bool -> Maybe (Bool, DiagMode)
     matchTriCond axEnv lv axI axJ invert = \case
       ECmp _ op0 lhs rhs
         | matchAxisExpr axEnv lv lhs == Just axI && matchAxisExpr axEnv lv rhs == Just axJ ->
@@ -2545,10 +2891,9 @@ detectStructuralLayouts n =
               _ -> Nothing
       _ -> Nothing
 
-    -- Match exact diagonal (i == j) or banded (abs(i - j) <= bw or lo <= j - i <= hi).
-    matchBandMask :: forall a. (TensorScalar a) => IM.IntMap Int -> Int -> Int -> Int -> Int -> RawExpr a -> Maybe (Int, Int)
+    matchBandMask :: forall m a. (TensorScalar a) => IM.IntMap Int -> Int -> Int -> Int -> Int -> RawExpr m a -> Maybe (Int, Int)
     matchBandMask axEnv lv matN axI axJ = \case
-      ELet _ v rhs x -> matchBandMask (extendAxEnv axEnv lv v rhs) lv matN axI axJ x
+      ELet _ b rhs x -> matchBandMask (extendAxEnv axEnv lv (binderId b) rhs) lv matN axI axJ x
       EAnnotate _ _ x -> matchBandMask axEnv lv matN axI axJ x
       ESelect _ cond _ fBr
         | isZeroLit fBr -> matchBandCond axEnv lv matN axI axJ False cond
@@ -2560,11 +2905,10 @@ detectStructuralLayouts n =
         | isZeroLit tBr -> matchBandCond axEnv lv matN axI axJ True cond
       _ -> Nothing
 
-    matchBandCond :: IM.IntMap Int -> Int -> Int -> Int -> Int -> Bool -> RawExpr Bool -> Maybe (Int, Int)
+    matchBandCond :: forall m. IM.IntMap Int -> Int -> Int -> Int -> Int -> Bool -> RawExpr m Bool -> Maybe (Int, Int)
     matchBandCond axEnv lv matN axI axJ invert cond
       | isEqCond axEnv lv axI axJ invert cond = Just (0, 0)
       | not invert = case cond of
-          -- abs (i - j) <= bw  or  abs (j - i) < bw
           ECmp _ op0 (EUnOp _ UAbs (EBinOp _ BSub lhs rhs)) bwExpr
             | Just bw <- matchInt64Lit bwExpr,
               (matchAxisExpr axEnv lv lhs == Just axI && matchAxisExpr axEnv lv rhs == Just axJ)
@@ -2573,7 +2917,6 @@ detectStructuralLayouts n =
                   CLe | bw >= 0 && (2 * bw + 1) < matN -> Just (-bw, bw)
                   CLt | bw >= 1 && (2 * (bw - 1) + 1) < matN -> Just (-(bw - 1), bw - 1)
                   _ -> Nothing
-          -- Conjunction: (j - i >= lo) && (j - i <= hi)
           EBinOp _ BAnd c1 c2 -> do
             (lo1, hi1) <- matchHalfBand axEnv lv axI axJ c1
             (lo2, hi2) <- matchHalfBand axEnv lv axI axJ c2
@@ -2585,8 +2928,7 @@ detectStructuralLayouts n =
           _ -> Nothing
       | otherwise = Nothing
 
-    -- Returns (Just lo, Nothing) for j - i >= lo, or (Nothing, Just hi) for j - i <= hi.
-    matchHalfBand :: IM.IntMap Int -> Int -> Int -> Int -> RawExpr Bool -> Maybe (Maybe Int, Maybe Int)
+    matchHalfBand :: forall m. IM.IntMap Int -> Int -> Int -> Int -> RawExpr m Bool -> Maybe (Maybe Int, Maybe Int)
     matchHalfBand axEnv lv axI axJ = \case
       ECmp _ op0 (EBinOp _ BSub lhs rhs) kExpr
         | Just k <- matchInt64Lit kExpr ->
@@ -2600,7 +2942,6 @@ detectStructuralLayouts n =
               else
                 if matchAxisExpr axEnv lv lhs == Just axI && matchAxisExpr axEnv lv rhs == Just axJ
                   then case op0 of
-                    -- i - j <= k  <=>  j - i >= -k
                     CLe -> Just (Just (-k), Nothing)
                     CLt -> Just (Just (-(k - 1)), Nothing)
                     CGe -> Just (Nothing, Just (-k))
@@ -2616,22 +2957,22 @@ detectStructuralLayouts n =
     invertOp CEq = CNe
     invertOp CNe = CEq
 
-    extractAxisSpan :: forall sh. Int -> IxExpr sh -> Maybe [Int]
+    extractAxisSpan :: forall m sh. Int -> RawIx m sh -> Maybe [Int]
     extractAxisSpan lv = \case
-      RIxVar v s | v == lv -> Just [0 .. length (sixFlatDims s) - 1]
+      RIxVar v s | nameId v == lv -> Just [0 .. length (sixFlatDims s) - 1]
       RIxFst p -> do
         spanP <- extractAxisSpan lv p
-        case ixExprShape p of
+        case rawIxShape p of
           SIxProd sa _ -> Just (take (length (sixFlatDims sa)) spanP)
       RIxSnd p -> do
         spanP <- extractAxisSpan lv p
-        case ixExprShape p of
+        case rawIxShape p of
           SIxProd sa _ -> Just (drop (length (sixFlatDims sa)) spanP)
       RIxTag _ p -> extractAxisSpan lv p
       RIxUntag p -> extractAxisSpan lv p
       _ -> Nothing
 
-    extractAxisCoord :: forall sh. Int -> IxExpr sh -> Maybe Int
+    extractAxisCoord :: forall m sh. Int -> RawIx m sh -> Maybe Int
     extractAxisCoord lv ix = case extractAxisSpan lv ix of
       Just [ax] -> Just ax
       _ -> Nothing
@@ -2660,6 +3001,8 @@ data Phase1Solution = Phase1Solution
     p1ClusterWork :: !(IM.IntMap Double),
     p1Layouts :: !(Map.Map Digest TensorLayout),
     p1LayoutDims :: !(Map.Map Digest [Int]),
+    p1Aliases :: !DigestAliases,
+    p1OutputSlices :: !(Map.Map Digest (Int, Int)),
     p1Objective :: !Double,
     p1NumInlined :: !Int,
     p1NumFused :: !Int,
@@ -2673,24 +3016,31 @@ data Phase1Solution = Phase1Solution
   }
 
 -- | Solve Phase-1 MILP via HiGHS and reconstruct executable 'FusedCluster's.
--- Automatically decomposes disconnected weakly connected components (when no
--- shared inputs or cross-component same-domain horizontal fusion exists) into
--- independent sub-MILPs for zero-loss speedup on multi-output / independent DAGs.
+-- Automatically decomposes disconnected weakly connected components (only when
+-- no shared inputs, effectful ordering, or cross-component same-domain
+-- horizontal fusion exists) into independent sub-MILPs for zero-loss speedup.
 solvePhase1Fusion ::
   ILPPhase1Config ->
   FusionGraph ->
   Either String Phase1Solution
 solvePhase1Fusion cfg fg =
-  case splitFusionGraphWCCs fg of
+  case splitFusionGraphWCCs (p1EnableHorizontal cfg) fg of
     [_] -> solvePhase1Single cfg 0 fg
     subFgs -> do
       sols <- goSub 0 subFgs
+      mergedAliases <-
+        foldl'
+          (\accE s -> accE >>= \a -> either (const (Right a)) Right (unionDigestAliases (p1Aliases s) a))
+          (Right (fgAliases fg))
+          sols
       pure $
         Phase1Solution
           { p1Clusters = concatMap p1Clusters sols,
             p1ClusterWork = IM.unions (map p1ClusterWork sols),
             p1Layouts = Map.unions (map p1Layouts sols),
             p1LayoutDims = Map.unions (map p1LayoutDims sols),
+            p1Aliases = mergedAliases,
+            p1OutputSlices = Map.unions (map p1OutputSlices sols),
             p1Objective = sum (map p1Objective sols),
             p1NumInlined = sum (map p1NumInlined sols),
             p1NumFused = sum (map p1NumFused sols),
@@ -2710,10 +3060,11 @@ solvePhase1Fusion cfg fg =
       pure (sol : more)
 
 -- | Partition a 'FusionGraph' into independent weakly connected components,
--- merging any components that share an effectful node or a same-domain
--- horizontally-fusible node so decomposition has strictly zero optimality loss.
-splitFusionGraphWCCs :: FusionGraph -> [FusionGraph]
-splitFusionGraphWCCs fg
+-- merging any components that share an effectful node OR a same-domain
+-- horizontally-fusible node (when @enableHoriz@ is 'True') so decomposition
+-- has strictly zero optimality loss!
+splitFusionGraphWCCs :: Bool -> FusionGraph -> [FusionGraph]
+splitFusionGraphWCCs enableHoriz fg
   | IM.size (fgNodes fg) <= 12 = [fg]
   | otherwise =
       let allIds = IM.keys (fgNodes fg)
@@ -2722,19 +3073,34 @@ splitFusionGraphWCCs fg
               (\m e -> IM.insertWith (++) (fgeSrc e) [fgeDst e] (IM.insertWith (++) (fgeDst e) [fgeSrc e] m))
               IM.empty
               (fgEdges fg)
-          -- Also link effectful nodes so effect ordering stays within one component
-          effIds = [fgnId n | n <- IM.elems (fgNodes fg), fgnIsEffectful n]
-          adjWithEff =
+          linkChain adj xs =
             foldl'
               (\m (a, b) -> IM.insertWith (++) a [b] (IM.insertWith (++) b [a] m))
-              baseAdj
-              (zip effIds (drop 1 effIds))
+              adj
+              (zip xs (drop 1 xs))
+          -- Link effectful nodes so effect ordering stays within one component
+          effIds = [fgnId n | n <- IM.elems (fgNodes fg), fgnIsEffectful n]
+          adjWithEff = linkChain baseAdj effIds
+          -- Link same-domain horizontally-fusible nodes across components so
+          -- cross-WCC horizontal fusion is solved globally!
+          adjFinal =
+            if not enableHoriz
+              then adjWithEff
+              else
+                let domGroups =
+                      Map.fromListWith
+                        (++)
+                        [ (fgnDomain n, [fgnId n])
+                          | n <- IM.elems (fgNodes fg),
+                            fgnKind n `elem` [NKFor, NKReindex, NKScanSeq, NKAssocScan, NKScatter]
+                        ]
+                 in foldl' linkChain adjWithEff (Map.elems domGroups)
           bfs vis [] = ([], vis)
           bfs vis (q : qs)
             | IS.member q vis = bfs vis qs
             | otherwise =
                 let vis' = IS.insert q vis
-                    nbrs = [y | y <- IM.findWithDefault [] q adjWithEff, not (IS.member y vis')]
+                    nbrs = [y | y <- IM.findWithDefault [] q adjFinal, not (IS.member y vis')]
                     (r, vis'') = bfs vis' (qs <> nbrs)
                  in (q : r, vis'')
           collect _ [] = []
@@ -2751,6 +3117,7 @@ splitFusionGraphWCCs fg
                     subNodes = IM.filterWithKey (\k _ -> IS.member k cSet) (fgNodes fg)
                     subEdges = [e | e <- fgEdges fg, IS.member (fgeSrc e) cSet && IS.member (fgeDst e) cSet]
                     subRoots = IS.intersection (fgRootIds fg) cSet
+                    subRootList = [r | r <- fgRootList fg, IS.member r cSet]
                     primRoot = case IS.toList subRoots of
                       (r : _) -> r
                       [] -> case reverse comp of (x : _) -> x; [] -> 0
@@ -2758,7 +3125,8 @@ splitFusionGraphWCCs fg
                       { fgNodes = subNodes,
                         fgEdges = subEdges,
                         fgRootId = primRoot,
-                        fgRootIds = subRoots
+                        fgRootIds = subRoots,
+                        fgRootList = subRootList
                       }
                 | comp <- rawComps
               ]
@@ -2768,6 +3136,11 @@ data Phase1Decoded = Phase1Decoded
     pdManifest :: !(Int -> Bool),
     pdInlined :: !(Int -> Int -> Bool),
     pdClusterFused :: !(Int -> Int -> Bool),
+    pdRowLocalFused :: !(Int -> Int -> Bool),
+    pdAssocUnpackEdges :: ![(Int, Int)],
+    pdZeroCopyTransposes :: ![(Int, Int, [Int], TensorLayout)],
+    pdRootDPS :: ![(Int, Int, [(Digest, Int, Int)])],
+    pdSTHandoffs :: ![(Int, Int)],
     pdPi :: !(Int -> Double),
     pdEvalMult :: !(Int -> Double),
     pdChosenTree :: !(FGNode -> Maybe ContractTreeCandidate),
@@ -2781,6 +3154,233 @@ data Phase1Decoded = Phase1Decoded
     pdNumRows :: !Int,
     pdIsOptimal :: !Bool
   }
+
+-- | Predicate testing whether a non-pointwise same-domain @NKFor -> NKFor@
+-- edge over @SIxProd outer inner@ is strictly row-local within the 32 KiB
+-- L1\/@__shared__@ row budget (e.g., 1D radix-2 row FFT butterfly chains).
+isRowLocalEdge :: ILPPhase1Config -> FusionGraph -> FGEdge -> Bool
+isRowLocalEdge cfg fg e =
+  let cm = p1CostModel cfg
+      srcN = fgNodes fg IM.! fgeSrc e
+      dstN = fgNodes fg IM.! fgeDst e
+      nodeRowLocalOk nd = case fgnRaw nd of
+        SomeRawNode (NFor _ (SIxProd oSh iSh) _ body) ->
+          let oDim = evalSIxSafe (icDefaultDynExtent cm) (fgDimEnv fg) oSh
+              iDim = evalSIxSafe (icDefaultDynExtent cm) (fgDimEnv fg) iSh
+              rowB = iDim * fgnElemBytes nd
+           in oDim >= 2
+                && iDim >= 2
+                && rowB > 0
+                && rowB <= defaultRowLocalBudget
+                && not (exprContainsST body)
+                && not (exprContainsReduce body)
+        _ -> False
+      allReadsRowLocal :: forall m outer inner t. (Digest -> Digest) -> Digest -> Int -> SIx (IxProd outer inner) -> SIx inner -> RawExpr m t -> Bool
+      allReadsRowLocal resA targetD ixV prodSh iSh = goE
+        where
+          targetC = resA targetD
+          isOuterFst :: forall m2 k2. RawIx m2 k2 -> Bool
+          isOuterFst = \case
+            RIxFst (RIxVar v s) -> nameId v == ixV && isJust (eqSIx s prodSh)
+            RIxTag _ a -> isOuterFst a
+            RIxUntag a -> isOuterFst a
+            RIxApplyIso (IsoRefl _) a -> isOuterFst a
+            _ -> False
+          isRowIx :: forall m2 k2. RawIx m2 k2 -> Bool
+          isRowIx = \case
+            RIxVar v s -> nameId v == ixV && isJust (eqSIx s prodSh)
+            RIxPair a b -> isOuterFst a && isJust (eqSIx (rawIxShape b) iSh)
+            RIxTag _ a -> isRowIx a
+            RIxUntag a -> isRowIx a
+            RIxApplyIso (IsoRefl _) a -> isRowIx a
+            _ -> False
+          goIx :: forall m2 k2. RawIx m2 k2 -> Bool
+          goIx = \case
+            RIxPair a b -> goIx a && goIx b
+            RIxFst a -> goIx a
+            RIxSnd a -> goIx a
+            RIxInL _ a -> goIx a
+            RIxInR _ b -> goIx b
+            RIxTag _ a -> goIx a
+            RIxUntag a -> goIx a
+            RIxApplyIso _ a -> goIx a
+            RIxApplyPrism _ a -> goIx a
+            RIxFromOrd _ e' -> goE e'
+            _ -> True
+          goH :: forall m2 ts. HExprArgs m2 ts -> Bool
+          goH HANil = True
+          goH (HACons e' r) = goE e' && goH r
+          goE :: forall m2 c. RawExpr m2 c -> Bool
+          goE = \case
+            EOrd _ ix -> goIx ix
+            EUnOp _ _ x -> goE x
+            EBinOp _ _ x y -> goE x && goE y
+            ECmp _ _ x y -> goE x && goE y
+            ESelect _ c t f -> goE c && goE t && goE f
+            EIf _ c t f -> goE c && goE t && goE f
+            ELet _ _ r bd -> goE r && goE bd
+            ECast _ x -> goE x
+            ERealPart _ x -> goE x
+            EImagPart _ x -> goE x
+            EMkComplex _ r im -> goE r && goE im
+            EIndex _ sNode ix ->
+              goIx ix && (resA (rawNodeDigest sNode) /= targetC || isRowIx ix)
+            EReduce _ _ _ b bd -> binderId b == ixV || goE bd
+            EScalarPrim _ _ args -> goH args
+            EAnnotate _ _ x -> goE x
+            EGuardedAffine {} -> False
+            ERunSTScalar {} -> False
+            _ -> True
+   in fgnKind srcN == NKFor
+        && fgnKind dstN == NKFor
+        && fgnDomain srcN == fgnDomain dstN
+        && not (fgeCanCluster e)
+        && nodeRowLocalOk srcN
+        && nodeRowLocalOk dstN
+        && case fgnRaw dstN of
+          SomeRawNode (NFor _ prodSh@(SIxProd _ iSh) b body) ->
+            allReadsRowLocal (resolveDigestKey (fgAliases fg)) (fgnDigest srcN) (binderId b) prodSh iSh body
+          _ -> False
+
+-- | Linear single-consumer row-local chains (guaranteed convex & acyclic and
+-- within the 32 KiB ping-pong row budget), shared by 'solvePhase1Greedy' and
+-- 'buildPhase1MILP' warm-start hints.
+computeGreedyRowLocalEdges ::
+  ILPPhase1Config ->
+  FusionGraph ->
+  IS.IntSet ->
+  Set.Set (Int, Int) ->
+  Set.Set (Int, Int)
+computeGreedyRowLocalEdges cfg fg inlinedSet vertFusedEdges =
+  let edges = fgEdges fg
+      rootIds = fgRootIds fg
+      outAdjAll = foldl' (\m e -> IM.insertWith (++) (fgeSrc e) [e] m) IM.empty edges
+      vertNodes = IS.fromList (concat [[u, v] | (u, v) <- Set.toList vertFusedEdges])
+      step (acc, usedDst) e =
+        let u = fgeSrc e
+            v = fgeDst e
+         in if isRowLocalEdge cfg fg e
+              && not (IS.member u rootIds)
+              && not (IS.member u inlinedSet)
+              && not (IS.member v inlinedSet)
+              && not (IS.member u vertNodes)
+              && not (IS.member v vertNodes)
+              && not (IS.member v usedDst)
+              && length (IM.findWithDefault [] u outAdjAll) == 1
+              then (Set.insert (u, v) acc, IS.insert v usedDst)
+              else (acc, usedDst)
+   in fst (foldl' step (Set.empty, IS.empty) edges)
+
+-- | Equal-rank shared-input horizontal fusion for same-domain non-anchor
+-- @NKFor@ components. Because any two components with identical topological
+-- rank in the quotient DAG have no directed path between them and share no
+-- intermediate vertex of strictly-between rank, merging them is O(1)-guaranteed
+-- convex and acyclic and preserves existing topological @pi@ ranks.
+computeGreedyHorizPairs ::
+  ILPPhase1Config ->
+  FusionGraph ->
+  IS.IntSet ->
+  Set.Set (Int, Int) ->
+  ((Int, Int) -> Bool) ->
+  Set.Set (Int, Int)
+computeGreedyHorizPairs cfg fg inlinedSet vertFusedEdges allowedPair =
+  let nodes = IM.elems (fgNodes fg)
+      nodeMap = fgNodes fg
+      edges = fgEdges fg
+      maxSz = max 1 (p1MaxClusterSize cfg)
+      maxHorizOuts = 4 :: Int
+      outAdjAll = foldl' (\m e -> IM.insertWith (++) (fgeSrc e) [e] m) IM.empty edges
+      repOf u =
+        case [v | e <- IM.findWithDefault [] u outAdjAll, let v = fgeDst e, Set.member (u, v) vertFusedEdges] of
+          (v : _) -> repOf v
+          [] -> u
+      repRanks =
+        let step acc n =
+              let nid = fgnId n
+                  r = repOf nid
+                  preds =
+                    [ repOf (fgeSrc e)
+                      | e <- edges,
+                        fgeDst e == nid,
+                        let sr = repOf (fgeSrc e),
+                        sr /= r,
+                        fgnKind (nodeMap IM.! fgeSrc e) /= NKInput
+                    ]
+                  rank0 = IM.findWithDefault (0 :: Int) r acc
+                  rank1 = foldl' (\best p -> max best (1 + IM.findWithDefault 0 p acc)) rank0 preds
+               in IM.insert r rank1 acc
+         in foldl' step IM.empty nodes
+      compMembers =
+        foldl'
+          ( \m n ->
+              let nid = fgnId n
+               in if fgnKind n == NKInput || IS.member nid inlinedSet
+                    then m
+                    else IM.insertWith (++) (repOf nid) [nid] m
+          )
+          IM.empty
+          nodes
+      compInputs =
+        foldl'
+          ( \m e ->
+              let u = fgeSrc e
+                  v = fgeDst e
+                  ru = repOf u
+                  rv = repOf v
+                  nu = nodeMap IM.! u
+               in if ru /= rv && fgnNumElems nu >= 2 && not (IS.member v inlinedSet)
+                    then IM.insertWith IS.union rv (IS.singleton u) m
+                    else m
+          )
+          IM.empty
+          edges
+      isHorizEligible r mems =
+        not (null mems)
+          && all
+            ( \nid ->
+                let n = nodeMap IM.! nid
+                 in fgnKind n == NKFor
+                      && nodeAnchorClass (p1TargetCUDA cfg) n == AnchorNone
+            )
+            mems
+          && IM.member r repRanks
+      buckets =
+        foldl'
+          ( \m (r, mems) ->
+              if isHorizEligible r mems
+                then
+                  let dom = fgnDomain (nodeMap IM.! r)
+                      rk = IM.findWithDefault 0 r repRanks
+                   in Map.insertWith (++) (dom, rk) [(r, sort mems, IM.findWithDefault IS.empty r compInputs)] m
+                else m
+          )
+          Map.empty
+          (IM.toList compMembers)
+      mergeBucket comps =
+        let sorted = sortOn (\(r, _, _) -> r) comps
+            addComp groups (_, mems, ins) =
+              let szM = length mems
+                  fits (gMems, gIns, gOuts) =
+                    length gMems + szM <= maxSz
+                      && gOuts + 1 <= maxHorizOuts
+                      && not (IS.null (IS.intersection gIns ins))
+                      && all (\a -> all (\b -> allowedPair (if a < b then (a, b) else (b, a))) mems) gMems
+                  go [] = ([(mems, ins, 1)], False)
+                  go (g@(gMems, gIns, gOuts) : rest)
+                    | fits g = ((sort (gMems <> mems), IS.union gIns ins, gOuts + 1) : rest, True)
+                    | otherwise =
+                        let (rest', placed) = go rest
+                         in (g : rest', placed)
+               in fst (go groups)
+            finalGroups = foldl' addComp [] sorted
+         in Set.fromList
+              [ (a, b)
+                | (gMems, _, _) <- finalGroups,
+                  a <- gMems,
+                  b <- gMems,
+                  a < b
+              ]
+   in Set.unions (map mergeBucket (Map.elems buckets))
 
 -- | Fast, deterministic, zero-solver greedy Phase-1 fusion decoder
 -- (replaces classic local beta-fusion & serves as both 'ILPTierGreedy'
@@ -2857,6 +3457,17 @@ solvePhase1Greedy cfg fg =
           (Set.empty, IM.empty)
           nodes
       greedyFusedSrcs = IS.fromList [u | (u, _) <- Set.toList greedyFusedEdges]
+      greedyRowLocalEdges =
+        computeGreedyRowLocalEdges cfg fg greedyInlinedViews greedyFusedEdges
+      rlBlockedNodes =
+        IS.fromList (concat [[u, v] | (u, v) <- Set.toList greedyRowLocalEdges])
+      greedyHorizEdges =
+        computeGreedyHorizPairs
+          cfg
+          fg
+          greedyInlinedViews
+          greedyFusedEdges
+          (\(u, v) -> not (IS.member u rlBlockedNodes) && not (IS.member v rlBlockedNodes))
       isExec nid =
         case IM.lookup nid nodeMap of
           Just n -> fgnKind n /= NKInput && not (IS.member nid greedyInlinedViews)
@@ -2870,7 +3481,7 @@ solvePhase1Greedy cfg fg =
       -- Compute topological pi respecting fused components:
       -- find the sink representative of each vertical chain, then longest path on the DAG.
       repOf u =
-        case [v | e <- IM.findWithDefault [] u outAdjAll, let v = fgeDst e, Set.member (u, v) greedyFusedEdges] of
+        case [v | e <- IM.findWithDefault [] u outAdjAll, let v = fgeDst e, Set.member (u, v) greedyFusedEdges || Set.member (u, v) greedyRowLocalEdges] of
           (v : _) -> repOf v
           [] -> u
       piMap =
@@ -2892,13 +3503,24 @@ solvePhase1Greedy cfg fg =
             repRanks = foldl' step IM.empty nodes
          in IM.fromList [(fgnId n, fromIntegral (IM.findWithDefault 0 (repOf (fgnId n)) repRanks) :: Double) | n <- nodes]
       numInl = length [() | e <- edges, IS.member (fgeSrc e) greedyInlinedViews]
-      numFused = Set.size greedyFusedEdges
+      numFused = Set.size greedyFusedEdges + Set.size greedyHorizEdges + Set.size greedyRowLocalEdges
       decoded =
         Phase1Decoded
           { pdExec = isExec,
             pdManifest = isMan,
             pdInlined = \u _ -> IS.member u greedyInlinedViews,
-            pdClusterFused = \u v -> Set.member (u, v) greedyFusedEdges || Set.member (v, u) greedyFusedEdges,
+            pdClusterFused = \u v ->
+              Set.member (u, v) greedyFusedEdges
+                || Set.member (v, u) greedyFusedEdges
+                || Set.member (u, v) greedyHorizEdges
+                || Set.member (v, u) greedyHorizEdges,
+            pdRowLocalFused = \u v ->
+              Set.member (u, v) greedyRowLocalEdges
+                || Set.member (v, u) greedyRowLocalEdges,
+            pdAssocUnpackEdges = [],
+            pdZeroCopyTransposes = [],
+            pdRootDPS = [],
+            pdSTHandoffs = [],
             pdPi = \nid -> IM.findWithDefault 0.0 nid piMap,
             pdEvalMult = \nid -> if isExec nid then 1.0 else 0.0,
             pdChosenTree = \n -> case fgnContractTreeCands n of (c0 : _) -> Just c0; [] -> Nothing,
@@ -2920,57 +3542,151 @@ solvePhase1Single ::
   FusionGraph ->
   Either String Phase1Solution
 solvePhase1Single cfg cidBase fg = do
-  let (vars, prob) = runMILPBuilderWith HighsMinimize (buildPhase1MILP cfg fg)
-  sol <- solveMILP (p1SolverConfig cfg) prob
-  let chosenContractCtc :: FGNode -> Maybe ContractTreeCandidate
-      chosenContractCtc n =
-        case IM.lookup (fgnId n) (pvTree vars) of
-          Just opts@((c0, _) : _) ->
-            case [ctc | (ctc, v) <- opts, varBool sol v] of
-              (c : _) -> Just c
-              [] -> Just c0
-          _ -> case fgnContractTreeCands n of
-            (c0 : _) -> Just c0
-            [] -> Nothing
-      pickChosen [] = Nothing
-      pickChosen [(l, _)] = Just l
-      pickChosen opts@((l0, _) : _) =
-        case [l | (l, v) <- opts, varBool sol v] of
-          (l : _) -> Just l
-          [] -> Just l0
-      chosenLayoutsList =
-        [ (fgnDigest n, fgnDims n, lay)
-          | n <- IM.elems (fgNodes fg),
-            let nid = fgnId n,
-            let layOpts = IM.findWithDefault [] nid (pvLayout vars),
-            Just lay <- [pickChosen layOpts],
-            not (layoutIsRowMajor (length (fgnDims n)) lay) || isJust (fgnLayoutHint n)
-        ]
-      decoded =
-        Phase1Decoded
-          { pdExec = \nid -> varBool sol (pvExec vars IM.! nid),
-            pdManifest = \nid -> varBool sol (pvM vars IM.! nid),
-            pdInlined = \u v -> maybe False (varBool sol) (Map.lookup (u, v) (pvR vars)),
-            pdClusterFused = \u v ->
-              maybe False (not . varBool sol) (Map.lookup (u, v) (pvX vars))
-                || maybe False (not . varBool sol) (Map.lookup (v, u) (pvX vars))
-                || maybe False (not . varBool sol) (Map.lookup (u, v) (pvH vars))
-                || maybe False (not . varBool sol) (Map.lookup (v, u) (pvH vars)),
-            pdPi = \nid -> varValue sol (pvPi vars IM.! nid),
-            pdEvalMult = \nid -> varValue sol (pvEval vars IM.! nid),
-            pdChosenTree = chosenContractCtc,
-            pdChosenLayoutsList = chosenLayoutsList,
-            pdNumInlined = length [() | v <- Map.elems (pvR vars), varBool sol v],
-            pdNumFused =
-              length [() | v <- Map.elems (pvX vars), not (varBool sol v)]
-                + length [() | v <- Map.elems (pvH vars), not (varBool sol v)],
-            pdObjective = msObjective sol,
-            pdSolveTimeMs = msSolveTimeMs sol,
-            pdMipGap = msMipGap sol,
-            pdNumCols = msNumCols sol,
-            pdNumRows = msNumRows sol,
-            pdIsOptimal = msStatus sol == HighsOptimal
-          }
+  -- Branded MILP solve with exact lazy triangle transitivity cuts for |grp| > 10!
+  let sepTriangleCuts :: forall s. Phase1Vars s -> MILPSolution s -> [Cut s]
+      sepTriangleCuts vars sol =
+        concatMap (sepGroup vars sol) (pvLargeDomGroups vars)
+      sepGroup :: forall s. Phase1Vars s -> MILPSolution s -> [Int] -> [Cut s]
+      sepGroup vars sol grp =
+        let lookupSep a b =
+              let p = if a < b then (a, b) else (b, a)
+               in Map.lookup p (pvX vars) <|> Map.lookup p (pvH vars)
+            fusedAdj =
+              foldl'
+                ( \m (u, v) ->
+                    case lookupSep u v of
+                      Just sv | not (varBool sol sv) -> IM.insertWith (++) u [v] (IM.insertWith (++) v [u] m)
+                      _ -> m
+                )
+                IM.empty
+                [(u, v) | u <- grp, v <- grp, u < v]
+            -- BFS from each u finds any w reachable via fused edges (u -> ... -> w)
+            -- whose direct separation variable s_{u,w} is 1, yielding a violated triangle!
+            cuts =
+              [ cutLe [(sUW, 1.0), (sUV, -1.0), (sVW, -1.0)] 0.0
+                | u <- grp,
+                  v <- IM.findWithDefault [] u fusedAdj,
+                  Just sUV <- [lookupSep u v],
+                  w <- IM.findWithDefault [] v fusedAdj,
+                  w > u,
+                  w /= v,
+                  Just sVW <- [lookupSep v w],
+                  Just sUW <- [lookupSep u w],
+                  varBool sol sUW
+              ]
+         in take 64 cuts
+  -- Deterministic size-aware lazy-cut & solver-work scaling:
+  -- * |V| <= 80: up to 1 lazy triangle-cut refinement round for |grp| > 10.
+  -- * |V| > 80: single-pass MILP (decodePhase1Solution already forms exact
+  --   valid convex partitions via FusionAlgebra) with tighter deterministic
+  --   node/gap budgets so 200-400 node 2nd-order AD graphs compile fast!
+  let nFgNodes = IM.size (fgNodes fg)
+      lazyRounds = if p1EnableTriangleCuts cfg && nFgNodes <= 80 then 1 else 0
+      baseSc = p1SolverConfig cfg
+      effSc
+        | nFgNodes > 150 =
+            baseSc
+              { scMaxMipNodes = fmap (min 32) (scMaxMipNodes baseSc),
+                scMipRelGap = max 2.0e-2 (scMipRelGap baseSc)
+              }
+        | nFgNodes > 80 =
+            baseSc
+              { scMaxMipNodes = fmap (min 64) (scMaxMipNodes baseSc),
+                scMipRelGap = max 1.0e-2 (scMipRelGap baseSc)
+              }
+        | otherwise = baseSc
+  decoded <-
+    solveMILPWithLazyCuts
+      HighsMinimize
+      effSc
+      lazyRounds
+      (buildPhase1MILP cfg fg)
+      sepTriangleCuts
+      ( \vars sol ->
+          let chosenContractCtc :: FGNode -> Maybe ContractTreeCandidate
+              chosenContractCtc n =
+                case IM.lookup (fgnId n) (pvTree vars) of
+                  Just opts@((c0, _) : _) ->
+                    case [ctc | (ctc, v) <- opts, varBool sol v] of
+                      (c : _) -> Just c
+                      [] -> Just c0
+                  _ -> case fgnContractTreeCands n of
+                    (c0 : _) -> Just c0
+                    [] -> Nothing
+              pickChosen [] = Nothing
+              pickChosen [(l, _)] = Just l
+              pickChosen opts@((l0, _) : _) =
+                case [l | (l, v) <- opts, varBool sol v] of
+                  (l : _) -> Just l
+                  [] -> Just l0
+              zcTransposes =
+                [ (nid, srcId, perm, dstLay)
+                  | (nid, entries) <- IM.toList (pvZeroCopyTr vars),
+                    (srcId, perm, zV) <- entries,
+                    varValue sol zV > 0.5,
+                    let n = fgNodes fg IM.! nid
+                        layOpts = IM.findWithDefault [] nid (pvLayout vars)
+                        dstLay = maybe (rowMajorLayout (length (fgnDims n))) id (pickChosen layOpts)
+                ]
+              zcTrNodeIds = IS.fromList [nid | (nid, _, _, _) <- zcTransposes]
+              chosenLayoutsList =
+                [ (fgnDigest n, fgnDims n, lay)
+                  | n <- IM.elems (fgNodes fg),
+                    let nid = fgnId n,
+                    not (IS.member nid zcTrNodeIds),
+                    let layOpts = IM.findWithDefault [] nid (pvLayout vars),
+                    Just lay <- [pickChosen layOpts],
+                    not (layoutIsRowMajor (length (fgnDims n)) lay) || isJust (fgnLayoutHint n)
+                ]
+              rootDPSList =
+                [ (rId, outIdx, slices)
+                  | (rId, (outIdx, slices, dpsV)) <- IM.toList (pvRootDPS vars),
+                    varBool sol dpsV
+                ]
+              stHandoffsList =
+                [ (srcId, dstId)
+                  | ((srcId, dstId), hV) <- Map.toList (pvSTHandoff vars),
+                    varValue sol hV > 0.5
+                ]
+              auEdges =
+                [ (u, v)
+                  | ((u, v), auV) <- Map.toList (pvAU vars),
+                    varBool sol auV
+                ]
+           in Phase1Decoded
+                { pdExec = \nid -> varBool sol (pvExec vars IM.! nid),
+                  pdManifest = \nid -> varBool sol (pvM vars IM.! nid),
+                  pdInlined = \u v -> maybe False (varBool sol) (Map.lookup (u, v) (pvR vars)),
+                  pdClusterFused = \u v ->
+                    maybe False (not . varBool sol) (Map.lookup (u, v) (pvX vars))
+                      || maybe False (not . varBool sol) (Map.lookup (v, u) (pvX vars))
+                      || maybe False (not . varBool sol) (Map.lookup (u, v) (pvH vars))
+                      || maybe False (not . varBool sol) (Map.lookup (v, u) (pvH vars)),
+                  pdRowLocalFused = \u v ->
+                    maybe False (varBool sol) (Map.lookup (u, v) (pvRL vars))
+                      || maybe False (varBool sol) (Map.lookup (v, u) (pvRL vars)),
+                  pdAssocUnpackEdges = auEdges,
+                  pdZeroCopyTransposes = zcTransposes,
+                  pdRootDPS = rootDPSList,
+                  pdSTHandoffs = stHandoffsList,
+                  pdPi = \nid -> varValue sol (pvPi vars IM.! nid),
+                  pdEvalMult = \nid -> varValue sol (pvEval vars IM.! nid),
+                  pdChosenTree = chosenContractCtc,
+                  pdChosenLayoutsList = chosenLayoutsList,
+                  pdNumInlined = length [() | v <- Map.elems (pvR vars), varBool sol v],
+                  pdNumFused =
+                    length [() | v <- Map.elems (pvX vars), not (varBool sol v)]
+                      + length [() | v <- Map.elems (pvH vars), not (varBool sol v)]
+                      + length [() | v <- Map.elems (pvRL vars), varBool sol v]
+                      + length auEdges,
+                  pdObjective = msObjective sol,
+                  pdSolveTimeMs = msSolveTimeMs sol,
+                  pdMipGap = msMipGap sol,
+                  pdNumCols = msNumCols sol,
+                  pdNumRows = msNumRows sol,
+                  pdIsOptimal = msStatus sol == HighsOptimal
+                }
+      )
   decodePhase1Solution cfg cidBase fg decoded
 
 decodePhase1Solution ::
@@ -2982,6 +3698,7 @@ decodePhase1Solution ::
 decodePhase1Solution cfg cidBase fg dec = do
   let hwCm = costModelFromHardware (p1HardwareProfile cfg)
       chosenContractCtc = pdChosenTree dec
+      nodeMap = fgNodes fg
       nodeFlops n =
         case fgnKind n of
           NKInput -> 0.0
@@ -2996,29 +3713,143 @@ decodePhase1Solution cfg cidBase fg dec = do
           _ ->
             let mult = pdEvalMult dec (fgnId n)
              in max 0.0 mult * fromIntegral (fgnNumElems n) * fgnComputeCost n
-      (clusters, clusterWorkMap) = reconstructClusters cfg cidBase fg dec chosenContractCtc nodeFlops
-      written = Set.fromList [d | cl <- clusters, (d, _, _) <- clusterManifestOutputs cl]
-      needed = Set.unions [clusterDeps (fgAliases fg) cl | cl <- clusters]
+      (clusters0, clusterWorkMap) = reconstructClusters cfg cidBase fg dec chosenContractCtc nodeFlops
+      baseAliases = fgAliases fg
+      rootDigs = [resolveDigestKey baseAliases (fgnDigest (nodeMap IM.! rId)) | rId <- fgRootList fg]
+      outDigSet0 = Set.fromList rootDigs
+      -- 1. Apply global Phase-1 Root-Slice Zero-Copy DPS decisions (EMZeroCopyAlias)
+      (clustersDPS, outSlices) =
+        foldl'
+          ( \(cls, slMap) (rId, outIdx, slices) ->
+              let rDig = resolveDigestKey baseAliases (fgnDigest (nodeMap IM.! rId))
+                  rEB = fgnElemBytes (nodeMap IM.! rId)
+                  allDepsOther cid = Set.unions [clusterDeps baseAliases c | c <- cls, clusterId c /= cid]
+               in case [c | c <- cls, [(d, _, _)] <- [clusterManifestOutputs c], resolveDigestKey baseAliases d == rDig] of
+                    [cl]
+                      | not (Set.member rDig (allDepsOther (clusterId cl))) ->
+                          let cls' = filter (\c -> clusterId c /= clusterId cl) cls
+                              slMap' = foldl' (\m (d, off, _) -> Map.insert d (outIdx, off * rEB) m) slMap slices
+                           in (cls', slMap')
+                    _ -> (cls, slMap)
+          )
+          (clusters0, Map.empty)
+          (pdRootDPS dec)
+      directOutDigSet = Set.union outDigSet0 (Map.keysSet outSlices)
+      -- 2. Apply global Phase-1 N-D Layout-Matching Zero-Copy Transpose decisions
+      baseAliasPairs = Map.toList (digestAliasesToMap baseAliases)
+      (aliasesTr, clustersTr, zcTrLayoutEntries) =
+        foldl'
+          ( \(al, cls, zLays) (dstId, srcId, _, dstLay) ->
+              let dstN = nodeMap IM.! dstId
+                  dstRawD = fgnDigest dstN
+                  dstD = resolveDigestKey al dstRawD
+                  srcD = resolveDigestKey al (fgnDigest (nodeMap IM.! srcId))
+               in if Set.member dstD directOutDigSet
+                    then (al, cls, zLays)
+                    else case [c | c <- cls, [(d, _, _)] <- [clusterManifestOutputs c], resolveDigestKey al d == dstD] of
+                      [cl] ->
+                        let al' = insertDigestAliasOrKeep dstD srcD al
+                            cls' = filter (\c -> clusterId c /= clusterId cl) cls
+                            dstDims = fgnDims dstN
+                            -- Record dst's own physical layout under dstD (and any
+                            -- pre-existing alias pointing to dstD) WITHOUT resolving
+                            -- through dstD -> srcD, so digestLayoutInfo reads dst with
+                            -- dstLay instead of inheriting srcD's transposed layout!
+                            extraDigs =
+                              [ k
+                                | (k, _) <- baseAliasPairs,
+                                  resolveDigestKey baseAliases k == dstD
+                              ]
+                            newEntries =
+                              [(dKey, dstDims, dstLay) | dKey <- dstD : dstRawD : extraDigs]
+                         in (al', cls', newEntries <> zLays)
+                      _ -> (al, cls, zLays)
+          )
+          (baseAliases, clustersDPS, [])
+          (pdZeroCopyTransposes dec)
+      -- 3. Apply global Phase-1 AssocScan + Unpack decisions (EMAssocUnpack)
+      clustersAU =
+        foldl'
+          ( \cls (uId, vId) ->
+              let uDig = resolveDigestKey aliasesTr (fgnDigest (nodeMap IM.! uId))
+                  vDig = resolveDigestKey aliasesTr (fgnDigest (nodeMap IM.! vId))
+               in case ( [c | c <- cls, any (\(d, _, _) -> resolveDigestKey aliasesTr d == uDig) (clusterManifestOutputs c)],
+                         [c | c <- cls, any (\(d, _, _) -> resolveDigestKey aliasesTr d == vDig) (clusterManifestOutputs c)]
+                       ) of
+                    ([clU], [clV])
+                      | clusterId clU /= clusterId clV ->
+                          let otherReads =
+                                Set.union
+                                  directOutDigSet
+                                  (Set.unions [clusterRawDeps aliasesTr c | c <- cls, clusterId c /= clusterId clU && clusterId c /= clusterId clV])
+                           in case materializeAssocScanUnpack aliasesTr otherReads clU clV of
+                                Just fused ->
+                                  map (\c -> if clusterId c == clusterId clU then fused else c) (filter (\c -> clusterId c /= clusterId clV) cls)
+                                Nothing -> cls
+                    _ -> cls
+          )
+          clustersTr
+          (pdAssocUnpackEdges dec)
+      -- 4. Apply global Phase-1 In-Place ST Handoff decisions (EMZeroCopyAlias)
+      manifestSizeAU =
+        Map.fromList
+          [ (resolveDigestKey aliasesTr d, (nEl, eB))
+            | cl <- clustersAU,
+              (d, nEl, eB) <- clusterManifestOutputs cl
+          ]
+      consumerCountsAU =
+        foldl'
+          (\m cl -> foldl' (\acc d -> Map.insertWith (+) d (1 :: Int) acc) m (Set.toList (clusterDeps aliasesTr cl)))
+          Map.empty
+          clustersAU
+      aliasesFinal =
+        foldl'
+          ( \al (srcId, dstId) ->
+              let srcD = resolveDigestKey al (fgnDigest (nodeMap IM.! srcId))
+                  dstD = resolveDigestKey al (fgnDigest (nodeMap IM.! dstId))
+                  mSrcSz = Map.lookup srcD manifestSizeAU
+                  mDstSz = Map.lookup dstD manifestSizeAU
+               in if srcD == dstD
+                    || Set.member srcD directOutDigSet
+                    || Set.member dstD directOutDigSet
+                    || isNothing mSrcSz
+                    || mSrcSz /= mDstSz
+                    || Map.lookup srcD consumerCountsAU /= Just 1
+                    then al
+                    else insertDigestAliasOrKeep srcD dstD al
+          )
+          aliasesTr
+          (pdSTHandoffs dec)
+      clusters = pruneDeadClusterManifests aliasesFinal directOutDigSet clustersAU
+      written = Set.fromList [resolveDigestKey aliasesFinal d | cl <- clusters, (d, _, _) <- clusterManifestOutputs cl]
+      needed = Set.unions [clusterDeps aliasesFinal cl | cl <- clusters]
       missing = Set.difference needed written
       chosenLayoutsList =
-        [ (d, ds, l)
+        [ (resolveDigestKey aliasesFinal d, ds, l)
           | (d, ds, l) <- pdChosenLayoutsList dec,
-            Set.member d written
+            Set.member (resolveDigestKey aliasesFinal d) written
         ]
-      chosenLayouts = Map.fromList [(d, l) | (d, _, l) <- chosenLayoutsList]
-      chosenDims = Map.fromList [(d, ds) | (d, ds, _) <- chosenLayoutsList]
-      resolveAlias0 d =
-        case Map.lookup d (fgAliases fg) of
-          Just d' | d' /= d -> resolveAlias0 d'
-          _ -> d
+      zcTrLayoutsFiltered =
+        [ (d, ds, l)
+          | (d, ds, l) <- zcTrLayoutEntries,
+            Set.member (resolveDigestKey aliasesFinal d) written
+        ]
+      chosenLayouts =
+        Map.union
+          (Map.fromList [(d, l) | (d, _, l) <- zcTrLayoutsFiltered])
+          (Map.fromList [(d, l) | (d, _, l) <- chosenLayoutsList])
+      chosenDims =
+        Map.union
+          (Map.fromList [(d, ds) | (d, ds, _) <- zcTrLayoutsFiltered])
+          (Map.fromList [(d, ds) | (d, ds, _) <- chosenLayoutsList])
       customCanonicalElems d =
-        let d' = resolveAlias0 d
+        let d' = resolveDigestKey aliasesFinal d
          in case (Map.lookup d' chosenLayouts, Map.lookup d' chosenDims) of
               (Just lay, Just ds) | not (layoutIsRowMajor (length ds) lay) -> Just (product ds)
               _ -> Nothing
-      argsStageBytes :: IM.IntMap SomeKernelArgPrologue -> Int -> HNodeArgs specs -> Int
+      argsStageBytes :: IM.IntMap SomeKernelArgPrologue -> Int -> HNodeArgs VoidS specs -> Int
       argsStageBytes _ _ HNNil = 0
-      argsStageBytes argProls idx (HNCons (argN :: RawNode sh b) rest) =
+      argsStageBytes argProls idx (HNCons (argN :: RawNode VoidS sh b) rest) =
         let b =
               if IM.member idx argProls
                 then 0
@@ -3028,12 +3859,12 @@ decodePhase1Solution cfg cidBase fg dec = do
         ClusterKernelPrim cid callD call outs argProls baseExtra ->
           let outB = sum [maybe 0 (\outN -> align64 (outN * eb)) (customCanonicalElems d) | (d, _, eb) <- outs]
               inB = argsStageBytes argProls 0 (kcArgs call)
-           in ClusterKernelPrim cid callD call outs argProls (baseExtra + outB + inB)
+           in mkClusterKernelPrim cid callD call outs argProls (baseExtra + outB + inB)
         cl -> cl
       clustersPatched = map patchKernelPrimScratch clusters
       estTotalFlops = sum (map nodeFlops (IM.elems (fgNodes fg)))
       physBytesOf n =
-        let d = fgnDigest n
+        let d = resolveDigestKey aliasesFinal (fgnDigest n)
             nEl = case (Map.lookup d chosenLayouts, Map.lookup d chosenDims) of
               (Just lay, Just ds) -> layoutPhysicalSize ds lay
               _ -> fgnNumElems n
@@ -3050,7 +3881,7 @@ decodePhase1Solution cfg cidBase fg dec = do
           [ let srcN = fgNodes fg IM.! fgeSrc e
                 dstN = fgNodes fg IM.! fgeDst e
                 inlined = pdInlined dec (fgeSrc e) (fgeDst e)
-                fused = pdClusterFused dec (fgeSrc e) (fgeDst e)
+                fused = pdClusterFused dec (fgeSrc e) (fgeDst e) || pdRowLocalFused dec (fgeSrc e) (fgeDst e)
                 dstExec = pdExec dec (fgeDst e)
              in if dstExec && not inlined && not fused
                   then
@@ -3070,6 +3901,8 @@ decodePhase1Solution cfg cidBase fg dec = do
             p1ClusterWork = clusterWorkMap,
             p1Layouts = chosenLayouts,
             p1LayoutDims = chosenDims,
+            p1Aliases = aliasesFinal,
+            p1OutputSlices = outSlices,
             p1Objective = pdObjective dec,
             p1NumInlined = pdNumInlined dec,
             p1NumFused = pdNumFused dec,
@@ -3103,10 +3936,16 @@ reconstructClusters cfg cidBase fg dec chosenContractCtc nodeFlops =
       isManifest = pdManifest dec
       isInlined = pdInlined dec
       isClusterFused = pdClusterFused dec
+      isRowLocalFused = pdRowLocalFused dec
       piOf = pdPi dec
+      aliases = fgAliases fg
+      resolveAliasDig = resolveDigestKey aliases
+      digestMap = Map.fromList [(fgnDigest n, n) | n <- IM.elems nodeMap]
+      lookupByDigest d = Map.lookup (resolveAliasDig d) digestMap
+      rootOutDigs = Set.fromList [resolveAliasDig (fgnDigest (nodeMap IM.! rId)) | rId <- fgRootList fg]
 
       -- Group executed nodes by domain and partition into connected components
-      -- of fused edges (x == 0 or h == 0), then order by continuous cluster rank pi.
+      -- of fused edges (x == 0 or h == 0 or rl == 1), ordered canonically by pi.
       byDom =
         Map.fromListWith
           (++)
@@ -3114,11 +3953,12 @@ reconstructClusters cfg cidBase fg dec chosenContractCtc nodeFlops =
             | nid <- executedIds
           ]
 
-      rawGroups :: [(Double, [Int])]
+      rawGroups :: [(Double, Bool, [Int])]
       rawGroups =
-        sortOn (\(p, c) -> (p, c)) $
+        sortOn (\(p, _, c) -> (p, c)) $
           concat
-            [ [ (minimum (map piOf comp), sort comp)
+            [ [ let hasRL = any (\u -> any (\v -> u < v && isRowLocalFused u v) comp) comp
+                 in (minimum (map piOf comp), hasRL, sort comp)
                 | comp <- splitComponents (sort grp)
               ]
               | grp <- Map.elems byDom
@@ -3128,7 +3968,6 @@ reconstructClusters cfg cidBase fg dec chosenContractCtc nodeFlops =
       splitComponents [] = []
       splitComponents xs =
         let xSet = IS.fromList xs
-            -- Singleton kinds never merge with others
             (singles, mergeable) =
               foldr
                 ( \nid (ss, ms) ->
@@ -3143,7 +3982,7 @@ reconstructClusters cfg cidBase fg dec chosenContractCtc nodeFlops =
                 | v <- mergeable,
                   v /= u,
                   IS.member v xSet,
-                  isClusterFused u v
+                  isClusterFused u v || isRowLocalFused u v
               ]
             bfs vis [] = ([], vis)
             bfs vis (q : qs)
@@ -3161,613 +4000,688 @@ reconstructClusters cfg cidBase fg dec chosenContractCtc nodeFlops =
                    in comp : go vis' us
          in singles <> go IS.empty mergeable
 
-      -- Global fresh variable counter starting well above any IR variable ID
-      freshStart = fgMaxVarId fg + 1000
-      aliases = fgAliases fg
+      -- Split a row-local group into sub-stages (maximal register-fused sub-components
+      -- ordered topologically by node ID).
+      splitRegStages :: [Int] -> [[Int]]
+      splitRegStages xs =
+        let xSet = IS.fromList xs
+            adj u = [v | v <- xs, v /= u, IS.member v xSet, isClusterFused u v]
+            bfs vis [] = ([], vis)
+            bfs vis (q : qs)
+              | IS.member q vis = bfs vis qs
+              | otherwise =
+                  let vis' = IS.insert q vis
+                      nbrs = filter (`IS.notMember` vis') (adj q)
+                      (rest, vis'') = bfs vis' (qs <> nbrs)
+                   in (q : rest, vis'')
+            go _ [] = []
+            go vis (u : us)
+              | IS.member u vis = go vis us
+              | otherwise =
+                  let (comp, vis') = bfs vis [u]
+                   in sort comp : go vis' us
+         in sortOn head' (go IS.empty xs)
 
-      -- Map each digest -> FGNode for inline substitution
-      digestMap = Map.fromList [(fgnDigest n, n) | n <- IM.elems nodeMap]
+      -- Foil scope helpers
+      freshBase = fgMaxVarId fg + 100
 
-      resolveAliasDig d =
-        case Map.lookup d aliases of
-          Just d' | d' /= d -> resolveAliasDig d'
-          _ -> d
+      withExtendedScope ::
+        forall r n l a.
+        (Distinct n) =>
+        Scope n ->
+        NameBinder r n l ->
+        ((Distinct l, DExt n l) => Scope l -> a) ->
+        a
+      withExtendedScope sc b@(Binder _) k =
+        withDistinctExt (binderExt b) (k (extendScope sc b))
 
-      lookupByDigest d = Map.lookup (resolveAliasDig d) digestMap
-
-      -- State monad for fresh variable allocation while building clusters
-      buildAll :: State Int ([FusedCluster], IM.IntMap Double)
-      buildAll = do
-        pairs <-
-          mapM
-            ( \(cid, (_, comp)) -> do
-                cl <- buildCluster cid comp
-                let work = max 1.0 (sum [nodeFlops (nodeMap IM.! nid) | nid <- comp])
-                pure (cl, (cid, work))
-            )
-            (zip [cidBase ..] rawGroups)
-        pure (map fst pairs, IM.fromList (map snd pairs))
-
-      freshVar :: State Int Int
-      freshVar = do
-        v <- gets id
-        modify' (+ 1)
-        pure v
-
-      -- Rewrite an expression inside consumer `dstId`:
-      --   * First: if `isInlined u dstId`, ALWAYS pull-inline `u` at `ix'`
-      --     (even if `u` also happens to live in the same cluster via another path!).
-      --   * Second: if `u` is in the SAME cluster (`regMap`), AND we are at top-level
-      --     of `mLoopVar` with a direct 1-to-1 access `ixIsSimpleVar lv ix'`,
-      --     replace `EIndex u ix'` with `EScalarVar sVar` (register fusion!).
-      rewriteExpr ::
-        forall b.
-        Int ->
-        Maybe Int -> -- active 1-to-1 cluster loop variable (Nothing inside EReduce/ST/Affine)
-        IM.IntMap Int -> -- nodeId -> scalarVarId for already-computed cluster bindings
-        RawExpr b ->
-        State Int (RawExpr b)
-      rewriteExpr dstId mLoopVar regMap = go mLoopVar
+      withSTScopeLocal ::
+        forall n l a.
+        (Distinct n, DExt n l) =>
+        Scope n ->
+        [STStmt l] ->
+        ((Distinct l) => Scope l -> a) ->
+        a
+      withSTScopeLocal sc stms k =
+        withDistinctExt (Ext @n @l) (k (unsafeAdvanceScope (sinkScope sc :: Scope l) (maxST stms + 1)))
         where
-          go :: forall c. Maybe Int -> RawExpr c -> State Int (RawExpr c)
-          go mLV = \case
-            e@(ELit {}) -> pure e
-            e@(EScalarVar {}) -> pure e
-            EOrd _ ix -> mkOrd <$> goIx mLV ix
-            e@(EShapeSize {}) -> pure e
-            EUnOp _ op x -> mkUnOp op <$> go mLV x
-            EBinOp _ op x y -> mkBinOp op <$> go mLV x <*> go mLV y
-            ECmp _ op x y -> mkCmp op <$> go mLV x <*> go mLV y
-            ESelect _ c t f -> mkSelect <$> go mLV c <*> go mLV t <*> go mLV f
-            EIf _ c t f -> mkIf <$> go mLV c <*> go mLV t <*> go mLV f
-            ELet _ v rhs body -> mkLet v <$> go mLV rhs <*> go mLV body
-            ECast _ x -> mkCast <$> go mLV x
-            ERealPart _ x -> mkRealPart <$> go mLV x
-            EImagPart _ x -> mkImagPart <$> go mLV x
-            EMkComplex _ r i -> mkMkComplex <$> go mLV r <*> go mLV i
-            EIndex _ (rawN :: RawNode j c) ix -> do
-              ix' <- goIx mLV ix
-              let dig = resolveAliasDig (rawNodeDigest rawN)
-              case lookupByDigest dig of
-                Nothing -> pure (mkIndex rawN ix')
-                Just srcN ->
-                  let srcId = fgnId srcN
-                   in case (IM.lookup srcId regMap, mLV) of
-                        (Just sVar, Just lv)
-                          | (case rawNodeShape rawN of SIxUnit -> True; _ -> False) || ixIsSimpleVar lv ix' ->
-                              -- Vertical/diagonal register fusion takes priority over pull-inlining!
-                              pure (mkScalarVar sVar (Text.pack ("fused_" <> show srcId)))
-                        _ ->
-                          if isInlined srcId dstId
-                            then inlineNodeAt mLV srcN ix'
-                            else pure (mkIndex rawN ix')
-            EReduce _ m s v body -> mkReduce m s v <$> go Nothing body
-            EScalarPrim _ spec args -> mkScalarPrim spec <$> goHArgs mLV args
-            EAnnotate _ attrs e -> mkAnnotateExpr attrs <$> go mLV e
-            e@(EReadSTRef {}) -> pure e
-            EReadMTab _ tid s ix -> mkReadMTab tid s <$> goIx mLV ix
-            ERunSTScalar _ (STProgram stms res) -> do
-              stms' <- mapM goST stms
-              res' <- go Nothing res
-              pure (mkRunSTScalar (STProgram stms' res'))
-            EGuardedAffine _ aff ix dv body -> do
-              ix' <- goIx mLV ix
-              body' <- go Nothing body
-              pure (mkGuardedAffine aff ix' dv body')
+          maxST :: forall m. [STStmt m] -> Int
+          maxST = foldl' go (-1)
+          go :: forall m. Int -> STStmt m -> Int
+          go !acc = \case
+            STNewRef r _ -> max acc (nameId r)
+            STNewMTab t _ _ -> max acc (nameId t)
+            STFor _ _ bd -> max acc (maxST bd)
+            STParFor _ _ bd -> max acc (maxST bd)
+            STWhile _ bd -> max acc (maxST bd)
+            STWhen _ bd -> max acc (maxST bd)
+            _ -> acc
 
-          goHArgs :: Maybe Int -> HExprArgs ts -> State Int (HExprArgs ts)
-          goHArgs _ HANil = pure HANil
-          goHArgs mLV (HACons e rest) = HACons <$> go mLV e <*> goHArgs mLV rest
+      -- Capture-avoiding, Foil-scoped expression rewriter inside consumer `dstId`:
+      --   * Register fusion (`EMRegFuse`, `regMap` hit at direct 1-to-1 `ixIsSimpleVar`)
+      --     and pull-inlining (`EMPullInline`, `isInlined srcId dstId`) are mutually
+      --     exclusive in the Phase-1 MILP; direct 1-to-1 intra-cluster references
+      --     resolve to `EScalarVar`, while inlined edges β-substitute capture-avoidingly
+      --     via `Subst.substSingleIx`.
+      rewriteExpr ::
+        forall m b.
+        (Distinct m, TensorScalar b) =>
+        Scope m ->
+        Int ->
+        Maybe Int ->
+        IM.IntMap (Name ScR m) ->
+        RawExpr m b ->
+        RawExpr m b
+      rewriteExpr sc0 dstId mLoopVar regMap0 = go sc0 mLoopVar regMap0
+        where
+          go :: forall n c. (Distinct n, TensorScalar c) => Scope n -> Maybe Int -> IM.IntMap (Name ScR n) -> RawExpr n c -> RawExpr n c
+          go sc mLV regMap = \case
+            e@(ELit {}) -> e
+            e@(EScalarVar {}) -> e
+            EOrd _ ix -> mkOrd (goIx sc mLV regMap ix)
+            e@(EShapeSize {}) -> e
+            EUnOp _ op x -> mkUnOp op (go sc mLV regMap x)
+            EBinOp _ op x y -> mkBinOp op (go sc mLV regMap x) (go sc mLV regMap y)
+            ECmp _ op x y -> mkCmp op (go sc mLV regMap x) (go sc mLV regMap y)
+            ESelect _ c t f -> mkSelect (go sc mLV regMap c) (go sc mLV regMap t) (go sc mLV regMap f)
+            EIf _ c t f -> mkIf (go sc mLV regMap c) (go sc mLV regMap t) (go sc mLV regMap f)
+            ELet _ b rhs body ->
+              let rhs' = go sc mLV regMap rhs
+                  body' = withExtendedScope sc b $ \sc' -> go sc' mLV (IM.map sinkName regMap) body
+               in mkLet b rhs' body'
+            ECast _ x -> mkCast (go sc mLV regMap x)
+            ERealPart _ x -> mkRealPart (go sc mLV regMap x)
+            EImagPart _ x -> mkImagPart (go sc mLV regMap x)
+            EMkComplex _ r im -> mkMkComplex (go sc mLV regMap r) (go sc mLV regMap im)
+            EIndex _ (rawN :: RawNode n j c) ix ->
+              let ix' = goIx sc mLV regMap ix
+                  dig = resolveAliasDig (rawNodeDigest rawN)
+               in case lookupByDigest dig of
+                    Nothing -> mkIndex rawN ix'
+                    Just srcN ->
+                      let srcId = fgnId srcN
+                       in case (IM.lookup srcId regMap, mLV) of
+                            (Just sVar, Just lv)
+                              | (case rawNodeShape rawN of SIxUnit -> True; _ -> False) || ixIsSimpleVar lv ix' ->
+                                  mkScalarVar @c sVar (Text.pack ("fused_" <> show srcId))
+                            _ ->
+                              if isInlined srcId dstId
+                                then inlineNodeAt sc mLV regMap srcN ix'
+                                else mkIndex rawN ix'
+            EReduce _ m s b body ->
+              withExtendedScope sc b $ \sc' ->
+                mkReduce m s b (go sc' Nothing (IM.map sinkName regMap) body)
+            EScalarPrim _ spec args -> mkScalarPrim spec (goHArgs sc mLV regMap args)
+            EAnnotate _ attrs e -> mkAnnotateExpr attrs (go sc mLV regMap e)
+            e@(EReadSTRef {}) -> e
+            EReadMTab _ tid s ix -> mkReadMTab tid s (goIx sc mLV regMap ix)
+            ERunSTScalar _ (STProgram stms (RawExprS res)) ->
+              withSTScopeLocal sc stms $ \scL ->
+                let regL = IM.map sinkName regMap
+                 in mkRunSTScalar (STProgram (map (goST scL regL) stms) (RawExprS (go scL Nothing regL res)))
+            EGuardedAffine _ aff ix b body ->
+              let ix' = goIx sc mLV regMap ix
+                  body' = withExtendedScope sc b $ \sc' -> go sc' Nothing (IM.map sinkName regMap) body
+               in mkGuardedAffine aff ix' b body'
 
-          goIx :: forall k. Maybe Int -> IxExpr k -> State Int (IxExpr k)
-          goIx mLV = \case
-            RIxPair a b -> RIxPair <$> goIx mLV a <*> goIx mLV b
-            RIxFst p -> RIxFst <$> goIx mLV p
-            RIxSnd p -> RIxSnd <$> goIx mLV p
-            RIxInL sb a -> RIxInL sb <$> goIx mLV a
-            RIxInR sa b -> RIxInR sa <$> goIx mLV b
-            RIxTag p a -> RIxTag p <$> goIx mLV a
-            RIxUntag a -> RIxUntag <$> goIx mLV a
-            RIxApplyIso iso a -> RIxApplyIso iso <$> goIx mLV a
-            RIxApplyPrism pr a -> RIxApplyPrism pr <$> goIx mLV a
-            RIxFromOrd s e -> RIxFromOrd s <$> go mLV e
-            other -> pure other
+          goHArgs :: forall n ts. (Distinct n) => Scope n -> Maybe Int -> IM.IntMap (Name ScR n) -> HExprArgs n ts -> HExprArgs n ts
+          goHArgs _ _ _ HANil = HANil
+          goHArgs sc mLV regMap (HACons e rest) = HACons (go sc mLV regMap e) (goHArgs sc mLV regMap rest)
 
-          goSlice :: forall c. STMTabSlice c -> State Int (STMTabSlice c)
-          goSlice s =
-            STMTabSlice (smsTabId s)
-              <$> go Nothing (smsRowOff s)
-              <*> go Nothing (smsColOff s)
-              <*> go Nothing (smsRows s)
-              <*> go Nothing (smsCols s)
-              <*> go Nothing (smsRowStride s)
-              <*> pure (smsOp s)
+          goIx :: forall n k. (Distinct n) => Scope n -> Maybe Int -> IM.IntMap (Name ScR n) -> RawIx n k -> RawIx n k
+          goIx sc mLV regMap = \case
+            RIxPair a b -> RIxPair (goIx sc mLV regMap a) (goIx sc mLV regMap b)
+            RIxFst p -> RIxFst (goIx sc mLV regMap p)
+            RIxSnd p -> RIxSnd (goIx sc mLV regMap p)
+            RIxInL sb a -> RIxInL sb (goIx sc mLV regMap a)
+            RIxInR sa b -> RIxInR sa (goIx sc mLV regMap b)
+            RIxTag p a -> RIxTag p (goIx sc mLV regMap a)
+            RIxUntag a -> RIxUntag (goIx sc mLV regMap a)
+            RIxApplyIso iso a -> RIxApplyIso iso (goIx sc mLV regMap a)
+            RIxApplyPrism pr a -> RIxApplyPrism pr (goIx sc mLV regMap a)
+            RIxFromOrd s e -> RIxFromOrd s (go sc mLV regMap e)
+            other -> other
 
-          goST :: STStmt -> State Int STStmt
-          goST = \case
-            STNewRef r e -> STNewRef r <$> go Nothing e
-            STWriteRef r e -> STWriteRef r <$> go Nothing e
-            s@(STNewMTab {}) -> pure s
-            STWriteMTab t s ix e -> STWriteMTab t s <$> goIx Nothing ix <*> go Nothing e
-            STAtomicAddMTab t s ix e -> STAtomicAddMTab t s <$> goIx Nothing ix <*> go Nothing e
-            STFor s v body -> STFor s v <$> mapM goST body
-            STWhile c body -> STWhile <$> go Nothing c <*> mapM goST body
-            STWhen c body -> STWhen <$> go Nothing c <*> mapM goST body
-            STParFor s v body -> STParFor s v <$> mapM goST body
-            STReduce m s v body rid -> STReduce m s v <$> go Nothing body <*> pure rid
+          goSlice :: forall n c. (Distinct n) => Scope n -> IM.IntMap (Name ScR n) -> STMTabSlice n c -> STMTabSlice n c
+          goSlice sc regMap s =
+            STMTabSlice
+              (smsTabId s)
+              (go sc Nothing regMap (smsRowOff s))
+              (go sc Nothing regMap (smsColOff s))
+              (go sc Nothing regMap (smsRows s))
+              (go sc Nothing regMap (smsCols s))
+              (go sc Nothing regMap (smsRowStride s))
+              (smsOp s)
+
+          goST :: forall n. (Distinct n) => Scope n -> IM.IntMap (Name ScR n) -> STStmt n -> STStmt n
+          goST sc regMap = \case
+            STNewRef r e -> STNewRef r (go sc Nothing regMap e)
+            STWriteRef r e -> STWriteRef r (go sc Nothing regMap e)
+            s@(STNewMTab {}) -> s
+            STWriteMTab t s ix e -> STWriteMTab t s (goIx sc Nothing regMap ix) (go sc Nothing regMap e)
+            STAtomicAddMTab t s ix e -> STAtomicAddMTab t s (goIx sc Nothing regMap ix) (go sc Nothing regMap e)
+            STFor s b body -> withExtendedScope sc b $ \sc' -> STFor s b (map (goST sc' (IM.map sinkName regMap)) body)
+            STWhile c body -> STWhile (go sc Nothing regMap c) (map (goST sc regMap) body)
+            STWhen c body -> STWhen (go sc Nothing regMap c) (map (goST sc regMap) body)
+            STParFor s b body -> withExtendedScope sc b $ \sc' -> STParFor s b (map (goST sc' (IM.map sinkName regMap)) body)
+            STReduce m s b body rid -> withExtendedScope sc b $ \sc' -> STReduce m s b (go sc' Nothing (IM.map sinkName regMap) body) rid
             STContractUpdate sr mode sA sB sC tri ->
-              STContractUpdate sr mode <$> goSlice sA <*> goSlice sB <*> goSlice sC <*> pure tri
+              STContractUpdate sr mode (goSlice sc regMap sA) (goSlice sc regMap sB) (goSlice sc regMap sC) tri
 
-          -- Inline node `srcN` evaluated at index `ix'` (with recursive transitive inlining!)
-          inlineNodeAt :: forall j c. (TensorScalar c) => Maybe Int -> FGNode -> IxExpr j -> State Int (RawExpr c)
-          inlineNodeAt mLV srcN ix' =
+          inlineNodeAt :: forall n j c. (Distinct n, TensorScalar c) => Scope n -> Maybe Int -> IM.IntMap (Name ScR n) -> FGNode -> RawIx n j -> RawExpr n c
+          inlineNodeAt sc mLV regMap srcN ix' =
             case fgnRaw srcN of
-              SomeRawNode (rawSrc :: RawNode k d) ->
+              SomeRawNode (rawSrc0 :: RawNode VoidS k d) ->
                 case eqT @c @d of
                   Nothing -> error "reconstructClusters: scalar type mismatch during inlining"
                   Just Refl ->
-                    case rawSrc of
-                      NFor _ sh v body ->
-                        case eqSIx (ixExprShape ix') sh of
-                          Just Refl -> do
-                            substBody <- substIxVarWithFresh v ix' body
-                            rewriteExpr (fgnId srcN) mLV regMap substBody
-                          Nothing -> do
-                            substBody <- substIxVarWithFresh v (RIxFromOrd sh (mkOrd ix')) body
-                            rewriteExpr (fgnId srcN) mLV regMap substBody
-                      NReindex _ morph inner ->
-                        case morph of
-                          MorphIso iso ->
-                            case eqSIx (ixExprShape ix') (rawNodeShape rawSrc) of
-                              Just Refl ->
-                                rewriteExpr (fgnId srcN) mLV regMap (mkIndex inner (RIxApplyIso iso ix'))
-                              Nothing ->
-                                let ixCast = RIxFromOrd (rawNodeShape rawSrc) (mkOrd ix')
-                                 in rewriteExpr (fgnId srcN) mLV regMap (mkIndex inner (RIxApplyIso iso ixCast))
-                          MorphPrism pr ->
-                            case eqSIx (ixExprShape ix') (rawNodeShape rawSrc) of
-                              Just Refl ->
-                                rewriteExpr (fgnId srcN) mLV regMap (mkIndex inner (RIxApplyPrism pr ix'))
-                              Nothing ->
-                                let ixCast = RIxFromOrd (rawNodeShape rawSrc) (mkOrd ix')
-                                 in rewriteExpr (fgnId srcN) mLV regMap (mkIndex inner (RIxApplyPrism pr ixCast))
-                          MorphAffine aff -> do
-                            dv <- freshVar
-                            let dstSh = rawNodeShape inner
-                                innerIdxExpr = mkIndex inner (RIxVar dv dstSh)
-                            innerRewritten <- rewriteExpr (fgnId srcN) Nothing IM.empty innerIdxExpr
-                            case eqSIx (ixExprShape ix') (rawNodeShape rawSrc) of
-                              Just Refl ->
-                                pure (mkGuardedAffine aff ix' dv innerRewritten)
-                              Nothing ->
-                                let ixCast = RIxFromOrd (rawNodeShape rawSrc) (mkOrd ix')
-                                 in pure (mkGuardedAffine aff ixCast dv innerRewritten)
-                      _ ->
-                        case eqSIx (ixExprShape ix') (rawNodeShape rawSrc) of
-                          Just Refl -> pure (mkIndex rawSrc ix')
-                          Nothing -> pure (mkIndex rawSrc (RIxFromOrd (rawNodeShape rawSrc) (mkOrd ix')))
+                    let rawSrc = sinkClosedNode rawSrc0 :: RawNode n k c
+                     in case rawSrc of
+                          NFor _ sh b body ->
+                            let replIx = case eqSIx (rawIxShape ix') sh of
+                                  Just Refl -> ix'
+                                  Nothing -> RIxFromOrd sh (mkOrd ix')
+                                substBody = substSingleIx sc b replIx body
+                             in rewriteExpr sc (fgnId srcN) mLV regMap substBody
+                          NReindex _ morph inner ->
+                            let ixForRe = case eqSIx (rawIxShape ix') (rawNodeShape rawSrc) of
+                                  Just Refl -> ix'
+                                  Nothing -> RIxFromOrd (rawNodeShape rawSrc) (mkOrd ix')
+                             in case morph of
+                                  MorphIso iso ->
+                                    rewriteExpr sc (fgnId srcN) mLV regMap (mkIndex inner (RIxApplyIso iso ixForRe))
+                                  MorphPrism pr ->
+                                    rewriteExpr sc (fgnId srcN) mLV regMap (mkIndex inner (RIxApplyPrism pr ixForRe))
+                                  MorphAffine aff ->
+                                    withFresh sc $ \bDv scDv ->
+                                      let dstSh = rawNodeShape inner
+                                          innerIdxExpr = mkIndex (sinkNode inner) (RIxVar (nameOf bDv) dstSh)
+                                          innerRewritten = rewriteExpr scDv (fgnId srcN) Nothing IM.empty innerIdxExpr
+                                       in mkGuardedAffine aff ixForRe bDv innerRewritten
+                          _ ->
+                            let ixForN = case eqSIx (rawIxShape ix') (rawNodeShape rawSrc) of
+                                  Just Refl -> ix'
+                                  Nothing -> RIxFromOrd (rawNodeShape rawSrc) (mkOrd ix')
+                             in mkIndex rawSrc ixForN
 
-      -- Convert a single NFor or NReindex node into a ClusterBinding inside a loop
-      -- parameterized by (loopShape, loopVar)
+      rewriteIxOnly :: forall m k. (Distinct m) => Scope m -> Int -> RawIx m k -> RawIx m k
+      rewriteIxOnly sc nid = \case
+        RIxPair a b -> RIxPair (rewriteIxOnly sc nid a) (rewriteIxOnly sc nid b)
+        RIxFst p -> RIxFst (rewriteIxOnly sc nid p)
+        RIxSnd p -> RIxSnd (rewriteIxOnly sc nid p)
+        RIxInL sb a -> RIxInL sb (rewriteIxOnly sc nid a)
+        RIxInR sa b -> RIxInR sa (rewriteIxOnly sc nid b)
+        RIxTag p a -> RIxTag p (rewriteIxOnly sc nid a)
+        RIxUntag a -> RIxUntag (rewriteIxOnly sc nid a)
+        RIxApplyIso iso a -> RIxApplyIso iso (rewriteIxOnly sc nid a)
+        RIxApplyPrism pr a -> RIxApplyPrism pr (rewriteIxOnly sc nid a)
+        RIxFromOrd s e -> RIxFromOrd s (rewriteExpr sc nid Nothing IM.empty e)
+        other -> other
+
+      rewriteAccStmt :: forall m k b. (Distinct m, TensorScalar b) => Scope m -> Int -> AccumStmt m k b -> AccumStmt m k b
+      rewriteAccStmt sc nid = \case
+        AccumWrite ix e -> AccumWrite (rewriteIxOnly sc nid ix) (rewriteExpr sc nid Nothing IM.empty e)
+        AccumParFor sh b body ->
+          withExtendedScope sc b $ \sc' ->
+            AccumParFor sh b (map (rewriteAccStmt sc' nid) body)
+        AccumWhen c body -> AccumWhen (rewriteExpr sc nid Nothing IM.empty c) (map (rewriteAccStmt sc nid) body)
+
+      rewriteSTProgram :: forall m. (Distinct m) => Scope m -> Int -> [STStmt m] -> ([STStmt m], IM.IntMap SomeSTInit)
+      rewriteSTProgram sc aid stms =
+        let pairs = map go stms
+         in (map fst pairs, IM.unions (map snd pairs))
+        where
+          go = \case
+            STNewRef r e -> (STNewRef r (rewriteExpr sc aid Nothing IM.empty e), IM.empty)
+            STWriteRef r e -> (STWriteRef r (rewriteExpr sc aid Nothing IM.empty e), IM.empty)
+            s@(STNewMTab tid mSh initN) ->
+              case lookupByDigest (rawNodeDigest initN) of
+                Just srcN
+                  | isInlined (fgnId srcN) aid ->
+                      case tryCloseNode initN of
+                        Just closedInit ->
+                          extendScopeTo emptyScope freshBase $ \(scI :: Scope lI) ->
+                            let (lv, scI1) = unsafeFreshBinderIn scI
+                                e' = rewriteExpr scI1 aid Nothing IM.empty (mkIndex (sinkClosedNode closedInit) (RIxVar lv mSh))
+                             in (s, IM.singleton (nameId tid) (mkSTInit scI1 mSh lv e'))
+                        Nothing -> (s, IM.empty)
+                _ -> (s, IM.empty)
+            STWriteMTab t s ix e -> (STWriteMTab t s (rewriteIxOnly sc aid ix) (rewriteExpr sc aid Nothing IM.empty e), IM.empty)
+            STAtomicAddMTab t s ix e -> (STAtomicAddMTab t s (rewriteIxOnly sc aid ix) (rewriteExpr sc aid Nothing IM.empty e), IM.empty)
+            STFor s b body ->
+              withExtendedScope sc b $ \sc' ->
+                let (b', m) = rewriteSTProgram sc' aid body
+                 in (STFor s b b', m)
+            STWhile c body ->
+              let (b', m) = rewriteSTProgram sc aid body
+               in (STWhile (rewriteExpr sc aid Nothing IM.empty c) b', m)
+            STWhen c body ->
+              let (b', m) = rewriteSTProgram sc aid body
+               in (STWhen (rewriteExpr sc aid Nothing IM.empty c) b', m)
+            STParFor s b body ->
+              withExtendedScope sc b $ \sc' ->
+                let (b', m) = rewriteSTProgram sc' aid body
+                 in (STParFor s b b', m)
+            STReduce m s b body rid ->
+              withExtendedScope sc b $ \sc' ->
+                (STReduce m s b (rewriteExpr sc' aid Nothing IM.empty body) rid, IM.empty)
+            STContractUpdate sr mode sA sB sC tri ->
+              let rwSl s =
+                    STMTabSlice
+                      (smsTabId s)
+                      (rewriteExpr sc aid Nothing IM.empty (smsRowOff s))
+                      (rewriteExpr sc aid Nothing IM.empty (smsColOff s))
+                      (rewriteExpr sc aid Nothing IM.empty (smsRows s))
+                      (rewriteExpr sc aid Nothing IM.empty (smsCols s))
+                      (rewriteExpr sc aid Nothing IM.empty (smsRowStride s))
+                      (smsOp s)
+               in (STContractUpdate sr mode (rwSl sA) (rwSl sB) (rwSl sC) tri, IM.empty)
+
       buildBinding ::
-        forall dom.
+        forall l dom.
+        (Distinct l) =>
         SIx dom ->
+        Name IxR l ->
+        IM.IntMap (Name ScR l) ->
         Int ->
-        IM.IntMap Int ->
-        Int ->
-        State Int (SomeClusterBinding, IM.IntMap Int)
+        State (Scope l) (SomeClusterBinding l, IM.IntMap (Name ScR l))
       buildBinding loopSh loopVar regMap nid = do
+        sc0 <- gets id
+        let (sVar, sc1) = unsafeFreshBinderIn sc0
+        modify' (const sc1)
         let n = nodeMap IM.! nid
-        sVar <- freshVar
-        let regMap' = IM.insert nid sVar regMap
+            regMap' = IM.insert nid sVar regMap
             man = isManifest nid
             nEl = fgnNumElems n
             eB = fgnElemBytes n
             dig = fgnDigest n
             ixV = RIxVar loopVar loopSh
         case fgnRaw n of
-          SomeRawNode (NFor _ sh v body) -> do
-            bodyAtLoop <- case eqSIx loopSh sh of
-              Just Refl -> substIxVarWithFresh v ixV body
-              Nothing -> substIxVarWithFresh v (RIxFromOrd sh (mkOrd ixV)) body
-            body' <- rewriteExpr nid (Just loopVar) regMap bodyAtLoop
-            curV <- gets id
-            let bodyCSE = cseRawExprShallowAbove (curV + 10000) body'
-            pure (SomeClusterBinding dig sVar man nEl eB bodyCSE, regMap')
-          SomeRawNode (NReindex _ morph inner) -> do
-            expr' <- case morph of
-              MorphIso iso ->
-                let rawExpr = case eqSIx loopSh (rawNodeShape (mkReindexTmp morph inner)) of
-                      Just Refl -> mkIndex inner (RIxApplyIso iso ixV)
-                      Nothing -> mkIndex inner (RIxApplyIso iso (RIxFromOrd (rawNodeShape (mkReindexTmp morph inner)) (mkOrd ixV)))
-                 in rewriteExpr nid (Just loopVar) regMap rawExpr
-              MorphPrism pr ->
-                let rawExpr = case eqSIx loopSh (rawNodeShape (mkReindexTmp morph inner)) of
-                      Just Refl -> mkIndex inner (RIxApplyPrism pr ixV)
-                      Nothing -> mkIndex inner (RIxApplyPrism pr (RIxFromOrd (rawNodeShape (mkReindexTmp morph inner)) (mkOrd ixV)))
-                 in rewriteExpr nid (Just loopVar) regMap rawExpr
-              MorphAffine aff -> do
-                dv <- freshVar
-                let ixArg = case eqSIx loopSh (rawNodeShape (mkReindexTmp morph inner)) of
+          SomeRawNode (rawN0 :: RawNode VoidS k a) ->
+            case sinkClosedNode rawN0 :: RawNode l k a of
+              NFor _ sh b body ->
+                let replIx = case eqSIx loopSh sh of
                       Just Refl -> ixV
-                      Nothing -> RIxFromOrd (rawNodeShape (mkReindexTmp morph inner)) (mkOrd ixV)
-                innerE <- rewriteExpr nid Nothing regMap (mkIndex inner (RIxVar dv (rawNodeShape inner)))
-                pure (mkGuardedAffine aff ixArg dv innerE)
-            curV <- gets id
-            let exprCSE = cseRawExprShallowAbove (curV + 10000) expr'
-            pure (SomeClusterBinding dig sVar man nEl eB exprCSE, regMap')
-          _ -> error "reconstructClusters.buildBinding: unexpected non-For/Reindex node"
-        where
-          mkReindexTmp :: (TensorScalar c) => IxMorph p q -> RawNode q c -> RawNode p c
-          mkReindexTmp m inn = case fgnRaw (nodeMap IM.! nid) of
-            SomeRawNode _ -> NReindex (fgnDigest (nodeMap IM.! nid)) m inn
+                      Nothing -> RIxFromOrd sh (mkOrd ixV)
+                    bodyAtLoop = substSingleIx sc1 b replIx body
+                    body' = rewriteExpr sc1 nid (Just (nameId loopVar)) regMap bodyAtLoop
+                 in pure (SomeClusterBinding dig sVar man nEl eB body', regMap')
+              re@(NReindex _ morph inner) ->
+                let ixForRe = case eqSIx loopSh (rawNodeShape re) of
+                      Just Refl -> ixV
+                      Nothing -> RIxFromOrd (rawNodeShape re) (mkOrd ixV)
+                    expr' = case morph of
+                      MorphIso iso ->
+                        rewriteExpr sc1 nid (Just (nameId loopVar)) regMap (mkIndex inner (RIxApplyIso iso ixForRe))
+                      MorphPrism pr ->
+                        rewriteExpr sc1 nid (Just (nameId loopVar)) regMap (mkIndex inner (RIxApplyPrism pr ixForRe))
+                      MorphAffine aff ->
+                        withFresh sc1 $ \bDv scDv ->
+                          let innerE = rewriteExpr scDv nid Nothing (IM.map sinkName regMap) (mkIndex (sinkNode inner) (RIxVar (nameOf bDv) (rawNodeShape inner)))
+                           in mkGuardedAffine aff ixForRe bDv innerE
+                 in pure (SomeClusterBinding dig sVar man nEl eB expr', regMap')
+              _ -> error "reconstructClusters.buildBinding: unexpected non-For/Reindex node"
 
       buildBindingsSeq ::
-        forall dom.
+        forall l dom.
+        (Distinct l) =>
         SIx dom ->
-        Int ->
-        IM.IntMap Int ->
+        Name IxR l ->
+        IM.IntMap (Name ScR l) ->
         [Int] ->
-        State Int ([SomeClusterBinding], IM.IntMap Int)
+        State (Scope l) ([SomeClusterBinding l], IM.IntMap (Name ScR l))
       buildBindingsSeq _ _ regMap [] = pure ([], regMap)
       buildBindingsSeq loopSh loopVar regMap (nid : rest) = do
         (b, reg1) <- buildBinding loopSh loopVar regMap nid
         (bs, reg2) <- buildBindingsSeq loopSh loopVar reg1 rest
         pure (b : bs, reg2)
 
-      -- Build a single FusedCluster from a sorted list of node IDs in the component
-      buildCluster :: Int -> [Int] -> State Int FusedCluster
-      buildCluster cid comp =
-        let compNodes = map (nodeMap IM.!) comp
-            anchors = filter (\n -> nodeAnchorClass (p1TargetCUDA cfg) n /= AnchorNone) compNodes
-         in case anchors of
-              -- Singleton non-anchor barriers
-              [] ->
-                case compNodes of
-                  [n] | fgnKind n == NKRunAccum ->
-                    case fgnRaw n of
-                      SomeRawNode (NRunAccum _ cm sh (AccumProgram stms)) -> do
-                        stms' <- mapM (rewriteAccStmt (fgnId n)) stms
-                        pure (ClusterRunAccum cid (fgnDigest n) cm sh (fgnNumElems n) (fgnElemBytes n) (AccumProgram stms'))
-                      _ -> error "buildCluster: expected NRunAccum"
-                  [n] | fgnKind n == NKRunSTMulti ->
-                    case fgnRaw n of
-                      SomeRawNode (NRunSTOut _ call _) -> do
-                        (stms', initsMap) <- rewriteSTProgram (fgnId n) (smcStmts call)
-                        let outs = stMultiOutEntries (fgDimEnv fg) call
-                            call' = call {smcStmts = stms'}
-                        pure (ClusterRunSTMulti cid (smcDigest call) call' outs initsMap (fgnExtraScratch n))
-                      _ -> error "buildCluster: expected NRunSTOut"
-                  [n] | fgnKind n == NKKernelPrim ->
-                    case fgnRaw n of
-                      SomeRawNode (NKernelPrim _ call _) -> do
-                        let outs = kernelOutEntries (fgDimEnv fg) call
-                            inPlaceMap = kpInPlaceInitFrom (kcSpec call)
-                            collectArgProls :: Int -> HNodeArgs specs -> State Int (IM.IntMap SomeKernelArgPrologue)
-                            collectArgProls _ HNNil = pure IM.empty
-                            collectArgProls idx (HNCons (argN :: RawNode sh b) rest) = do
-                              restMap <- collectArgProls (idx + 1) rest
-                              case (lookup idx inPlaceMap, lookupByDigest (rawNodeDigest argN)) of
-                                (Just targetOutIdx, Just srcN)
-                                  | isInlined (fgnId srcN) (fgnId n) -> do
-                                      lv <- freshVar
-                                      let sh = rawNodeShape argN
-                                      e' <- rewriteExpr (fgnId n) Nothing IM.empty (mkIndex argN (RIxVar lv sh))
-                                      pure (IM.insert idx (SomeKernelArgPrologue sh lv e' targetOutIdx) restMap)
-                                _ -> pure restMap
-                        argProls <- collectArgProls 0 (kcArgs call)
-                        pure (ClusterKernelPrim cid (kcDigest call) call outs argProls (fgnExtraScratch n))
-                      _ -> error "buildCluster: expected NKernelPrim"
-                  [n] | fgnKind n == NKIterate ->
-                    case fgnRaw n of
-                      SomeRawNode (NIterate _ steps ctxs st diag initN stepBody) ->
-                        pure (ClusterIterate cid (fgnDigest n) steps ctxs st diag initN stepBody (fgnNumElems n) (fgnElemBytes n) Nothing Nothing (fgnExtraScratch n))
-                      _ -> error "buildCluster: expected NIterate"
-                  (firstN : _) ->
-                    -- Pure ClusterFor over shared domain!
-                    case fgnShape firstN of
-                      SomeSIx loopSh -> do
-                        lv <- freshVar
-                        (bs, _) <- buildBindingsSeq loopSh lv IM.empty comp
-                        pure (ClusterFor cid loopSh (fgnNumElems firstN) lv bs)
-                  [] -> error "buildCluster: empty component"
-              -- Anchored clusters (ScanSeq, AssocScan, Scatter, Contract, RunST)
-              (anc0 : _) ->
-                case fgnKind anc0 of
-                  NKScanSeq -> buildScanSeqCluster cid comp
-                  NKAssocScan
-                    | not (p1TargetCUDA cfg) && any (\a -> fgnKind a == NKScanSeq) anchors ->
-                        buildScanSeqCluster cid comp
-                    | not (p1TargetCUDA cfg) && length anchors > 1 ->
-                        buildScanSeqCluster cid comp
-                    | otherwise ->
-                        buildAssocScanCluster cid anc0 comp
-                  NKScatter -> buildScatterCluster cid comp
-                  NKContract -> buildContractCluster cid anc0 comp
-                  NKRunST -> buildRunSTCluster cid anc0 comp
-                  _ -> error "buildCluster: unexpected anchor kind"
-
-      rewriteAccStmt :: Int -> AccumStmt k b -> State Int (AccumStmt k b)
-      rewriteAccStmt nid = \case
-        AccumWrite ix e -> AccumWrite <$> rewriteIxOnly nid ix <*> rewriteExpr nid Nothing IM.empty e
-        AccumParFor sh v body -> AccumParFor sh v <$> mapM (rewriteAccStmt nid) body
-        AccumWhen c body -> AccumWhen <$> rewriteExpr nid Nothing IM.empty c <*> mapM (rewriteAccStmt nid) body
-
-      rewriteIxOnly :: forall k. Int -> IxExpr k -> State Int (IxExpr k)
-      rewriteIxOnly nid = \case
-        RIxPair a b -> RIxPair <$> rewriteIxOnly nid a <*> rewriteIxOnly nid b
-        RIxFst p -> RIxFst <$> rewriteIxOnly nid p
-        RIxSnd p -> RIxSnd <$> rewriteIxOnly nid p
-        RIxInL sb a -> RIxInL sb <$> rewriteIxOnly nid a
-        RIxInR sa b -> RIxInR sa <$> rewriteIxOnly nid b
-        RIxTag p a -> RIxTag p <$> rewriteIxOnly nid a
-        RIxUntag a -> RIxUntag <$> rewriteIxOnly nid a
-        RIxApplyIso iso a -> RIxApplyIso iso <$> rewriteIxOnly nid a
-        RIxApplyPrism pr a -> RIxApplyPrism pr <$> rewriteIxOnly nid a
-        RIxFromOrd s e -> RIxFromOrd s <$> rewriteExpr nid Nothing IM.empty e
-        other -> pure other
-
-      -- Split non-anchor nodes into (preNodes, postNodes) relative to anchor set using reachability
       splitPrePost :: [Int] -> [Int] -> ([Int], [Int])
       splitPrePost anchorIds comp =
         let reach = computeReachability fg
             ancSet = IS.fromList anchorIds
-            isPost nid =
-              any (\a -> IS.member nid (IM.findWithDefault IS.empty a reach)) anchorIds
+            isPost nid = any (\a -> IS.member nid (IM.findWithDefault IS.empty a reach)) anchorIds
             others = filter (`IS.notMember` ancSet) comp
-            posts = filter isPost others
-            pres = filter (not . isPost) others
-         in (pres, posts)
+         in (filter (not . isPost) others, filter isPost others)
 
-      buildScanSeqCluster :: Int -> [Int] -> State Int FusedCluster
+      buildCluster :: Int -> Bool -> [Int] -> [FusedCluster]
+      buildCluster cid isRL comp =
+        let compNodes = map (nodeMap IM.!) comp
+            anchors = filter (\n -> nodeAnchorClass (p1TargetCUDA cfg) n /= AnchorNone) compNodes
+         in if isRL && null anchors
+              then buildRowLocalGroup cid comp
+              else case anchors of
+                [] ->
+                  case compNodes of
+                    [n] | fgnKind n == NKRunAccum ->
+                      case fgnRaw n of
+                        SomeRawNode (NRunAccum _ cm sh (AccumProgram stms)) ->
+                          let stms' = map (rewriteAccStmt emptyScope (fgnId n)) stms
+                           in [mkClusterRunAccum cid (fgnDigest n) cm sh (fgnNumElems n) (fgnElemBytes n) (AccumProgram stms')]
+                        _ -> error "buildCluster: expected NRunAccum"
+                    [n] | fgnKind n == NKRunSTMulti ->
+                      case fgnRaw n of
+                        SomeRawNode (NRunSTOut _ call@(STMultiCall _ stms outsSpec) _) ->
+                          withSTScopeLocal emptyScope stms $ \scL ->
+                            let (stms', initsMap) = rewriteSTProgram scL (fgnId n) stms
+                                outs = stMultiOutEntries (fgDimEnv fg) call
+                                call' = mkSTMultiCall stms' outsSpec
+                             in [mkClusterRunSTMulti cid (smcDigest call) call' outs initsMap (fgnExtraScratch n)]
+                        _ -> error "buildCluster: expected NRunSTOut"
+                    [n] | fgnKind n == NKKernelPrim ->
+                      case fgnRaw n of
+                        SomeRawNode (NKernelPrim _ call _) ->
+                          let outs = kernelOutEntries (fgDimEnv fg) call
+                              inPlaceMap = kpInPlaceInitFrom (kcSpec call)
+                              collectArgProls :: Int -> HNodeArgs VoidS specs -> IM.IntMap SomeKernelArgPrologue
+                              collectArgProls _ HNNil = IM.empty
+                              collectArgProls idx (HNCons (argN :: RawNode VoidS sh b) rest) =
+                                let restMap = collectArgProls (idx + 1) rest
+                                 in case (lookup idx inPlaceMap, lookupByDigest (rawNodeDigest argN)) of
+                                      (Just targetOutIdx, Just srcN)
+                                        | isInlined (fgnId srcN) (fgnId n) ->
+                                            extendScopeTo emptyScope freshBase $ \(scP :: Scope lP) ->
+                                              let (lv, scP1) = unsafeFreshBinderIn scP
+                                                  sh = rawNodeShape argN
+                                                  e' = rewriteExpr scP1 (fgnId n) Nothing IM.empty (mkIndex (sinkClosedNode argN) (RIxVar lv sh))
+                                               in IM.insert idx (mkKernelArgPrologue scP1 sh lv e' targetOutIdx) restMap
+                                      _ -> restMap
+                              argProls = collectArgProls 0 (kcArgs call)
+                           in [mkClusterKernelPrim cid (kcDigest call) call outs argProls (fgnExtraScratch n)]
+                        _ -> error "buildCluster: expected NKernelPrim"
+                    [n] | fgnKind n == NKIterate ->
+                      case fgnRaw n of
+                        SomeRawNode (NIterate _ steps ctxs st diag initN stepBody) ->
+                          [mkClusterIterate cid (fgnDigest n) steps ctxs st diag initN stepBody (fgnNumElems n) (fgnElemBytes n) Nothing Nothing (fgnExtraScratch n)]
+                        _ -> error "buildCluster: expected NIterate"
+                    (firstN : _) ->
+                      case fgnShape firstN of
+                        SomeSIx loopSh ->
+                          extendScopeTo emptyScope freshBase $ \(sc0 :: Scope l) ->
+                            let (lv, sc1) = unsafeFreshBinderIn sc0
+                                ((bs, _), scFin) = runState (buildBindingsSeq loopSh lv IM.empty comp) sc1
+                             in [mkClusterFor scFin cid loopSh (fgnNumElems firstN) lv bs]
+                    [] -> error "buildCluster: empty component"
+                (anc0 : _) ->
+                  case fgnKind anc0 of
+                    NKScanSeq -> [buildScanSeqCluster cid comp]
+                    NKAssocScan
+                      | not (p1TargetCUDA cfg) && any (\a -> fgnKind a == NKScanSeq) anchors ->
+                          [buildScanSeqCluster cid comp]
+                      | not (p1TargetCUDA cfg) && length anchors > 1 ->
+                          [buildScanSeqCluster cid comp]
+                      | otherwise ->
+                          [buildAssocScanCluster cid anc0 comp]
+                    NKScatter -> [buildScatterCluster cid comp]
+                    NKContract -> [buildContractCluster cid anc0 comp]
+                    NKRunST -> [buildRunSTCluster cid anc0 comp]
+                    _ -> error "buildCluster: unexpected anchor kind"
+
+      buildRowLocalGroup :: Int -> [Int] -> [FusedCluster]
+      buildRowLocalGroup cid comp =
+        let firstN = nodeMap IM.! head' comp
+            stages = splitRegStages comp
+            compSet = IS.fromList comp
+            extReads =
+              Set.union
+                rootOutDigs
+                ( Set.fromList
+                    [ resolveAliasDig (fgnDigest (nodeMap IM.! fgeSrc e))
+                      | e <- fgEdges fg,
+                        IS.member (fgeSrc e) compSet,
+                        not (IS.member (fgeDst e) compSet)
+                    ]
+                )
+         in case fgnShape firstN of
+              SomeSIx prodSh@(SIxProd outerSh innerSh) ->
+                extendScopeTo emptyScope freshBase $ \(sc0 :: Scope l) ->
+                  let oDim = sixEvalSize (fgDimEnv fg) outerSh
+                      iDim = sixEvalSize (fgDimEnv fg) innerSh
+                      buildStage :: [Int] -> State (Scope l) (RowLocalCandidate l)
+                      buildStage stIds = do
+                        scA <- gets id
+                        let (lv, scB) = unsafeFreshBinderIn scA
+                        modify' (const scB)
+                        (bs, _) <- buildBindingsSeq prodSh lv IM.empty stIds
+                        pure (RowLocalCandidate lv bs)
+                      (cands, scFin) = runState (mapM buildStage stages) sc0
+                   in case materializeRowLocalCluster scFin aliases cid outerSh innerSh oDim iDim extReads cands of
+                        Just rlCl -> [rlCl]
+                        Nothing ->
+                          -- Fallback if dynamic row-local budget exceeded: emit individual ClusterFors
+                          [ extendScopeTo emptyScope freshBase $ \(scF :: Scope lF) ->
+                              let (lv, scF1) = unsafeFreshBinderIn scF
+                                  ((bs, _), scF2) = runState (buildBindingsSeq prodSh lv IM.empty stIds) scF1
+                               in mkClusterFor scF2 (cid * 100 + k) prodSh (fgnNumElems firstN) lv bs
+                            | (k, stIds) <- zip [0 :: Int ..] stages
+                          ]
+              _ ->
+                [ extendScopeTo emptyScope freshBase $ \(scF :: Scope lF) ->
+                    case fgnShape firstN of
+                      SomeSIx loopSh ->
+                        let (lv, scF1) = unsafeFreshBinderIn scF
+                            ((bs, _), scF2) = runState (buildBindingsSeq loopSh lv IM.empty comp) scF1
+                         in mkClusterFor scF2 cid loopSh (fgnNumElems firstN) lv bs
+                ]
+
+      buildScanSeqCluster :: Int -> [Int] -> FusedCluster
       buildScanSeqCluster cid comp =
         let firstN = nodeMap IM.! head' comp
          in case fgnShape firstN of
-              SomeSIx loopSh -> do
-                lv <- freshVar
-                (steps, _) <- buildSeqSteps loopSh lv IM.empty comp
-                pure (ClusterScanSeq cid loopSh (fgnNumElems firstN) lv steps)
+              SomeSIx loopSh ->
+                extendScopeTo emptyScope freshBase $ \(sc0 :: Scope l) ->
+                  let (lv, sc1) = unsafeFreshBinderIn sc0
+                      ((steps, _), scFin) = runState (buildSeqSteps loopSh lv IM.empty comp) sc1
+                   in mkClusterScanSeq scFin cid loopSh (fgnNumElems firstN) lv steps
+        where
+          buildSeqSteps ::
+            forall l dom.
+            (Distinct l) =>
+            SIx dom ->
+            Name IxR l ->
+            IM.IntMap (Name ScR l) ->
+            [Int] ->
+            State (Scope l) ([SeqScanStep l], IM.IntMap (Name ScR l))
+          buildSeqSteps _ _ reg [] = pure ([], reg)
+          buildSeqSteps loopSh lv reg (nid : rest) = do
+            let n = nodeMap IM.! nid
+            (step, reg1) <-
+              if fgnKind n `elem` [NKScanSeq, NKAssocScan]
+                then do
+                  scA <- gets id
+                  let (sVar, scB) = unsafeFreshBinderIn scA
+                  modify' (const scB)
+                  let reg' = IM.insert nid sVar reg
+                      ixV = RIxVar lv loopSh
+                  op <- case fgnRaw n of
+                    SomeRawNode (rawN0 :: RawNode VoidS k a) ->
+                      case sinkClosedNode rawN0 :: RawNode l k a of
+                        NScan _ sh initE xs bC bX stepE ->
+                          let initE' = rewriteExpr scB nid Nothing reg initE
+                              rawIn = case eqSIx loopSh sh of
+                                Just Refl -> mkIndex xs ixV
+                                Nothing -> mkIndex xs (RIxFromOrd sh (mkOrd ixV))
+                              inE' = rewriteExpr scB nid (Just (nameId lv)) reg rawIn
+                              -- Transport stepE into cluster scope l with fresh carry/elem names
+                              cNm = unsafeNameInScope (binderId bC) :: Name ScR l
+                              xNm = unsafeNameInScope (binderId bX) :: Name ScR l
+                              scStep = unsafeAdvanceScope scB (max (binderId bC) (binderId bX) + 1)
+                              stepE' =
+                                withExtendedScope scStep bC $ \sc1 ->
+                                  withExtendedScope sc1 bX $ \sc2 ->
+                                    case dExtTrans (binderExt bC) (binderExt bX) of
+                                      Ext -> rewriteExpr sc2 nid Nothing (IM.map sinkName reg) stepE
+                           in pure (SomeSeqScan (fgnDigest n) sVar (isManifest nid) (fgnNumElems n) (fgnElemBytes n) initE' inE' cNm xNm (unsafeCoerceStep stepE'))
+                        NAssocScan _ mon sh xs ->
+                          let rawIn = case eqSIx loopSh sh of
+                                Just Refl -> mkIndex xs ixV
+                                Nothing -> mkIndex xs (RIxFromOrd sh (mkOrd ixV))
+                              inE' = rewriteExpr scB nid (Just (nameId lv)) reg rawIn
+                           in pure (SomeSeqAssocScan (fgnDigest n) sVar (isManifest nid) (fgnNumElems n) (fgnElemBytes n) mon inE')
+                        _ -> error "buildSeqSteps: expected scan node"
+                  pure (SeqStepScan op, reg')
+                else do
+                  (b, reg') <- buildBinding loopSh lv reg nid
+                  pure (SeqStepBind b, reg')
+            (more, regFin) <- buildSeqSteps loopSh lv reg1 rest
+            pure (step : more, regFin)
 
-      buildSeqSteps ::
-        forall dom.
-        SIx dom ->
-        Int ->
-        IM.IntMap Int ->
-        [Int] ->
-        State Int ([SeqScanStep], IM.IntMap Int)
-      buildSeqSteps _ _ reg [] = pure ([], reg)
-      buildSeqSteps loopSh lv reg (nid : rest) = do
-        let n = nodeMap IM.! nid
-        (step, reg1) <-
-          if fgnKind n `elem` [NKScanSeq, NKAssocScan]
-            then do
-              sVar <- freshVar
-              let reg' = IM.insert nid sVar reg
-                  ixV = RIxVar lv loopSh
-              op <- case fgnRaw n of
-                SomeRawNode (NScan _ sh initE xs cv xv stepE) -> do
-                  initE' <- rewriteExpr nid Nothing reg initE
-                  let rawIn = case eqSIx loopSh sh of
-                        Just Refl -> mkIndex xs ixV
-                        Nothing -> mkIndex xs (RIxFromOrd sh (mkOrd ixV))
-                  inE' <- rewriteExpr nid (Just lv) reg rawIn
-                  stepE' <- rewriteExpr nid Nothing reg stepE
-                  pure (SomeSeqScan (fgnDigest n) sVar (isManifest nid) (fgnNumElems n) (fgnElemBytes n) initE' inE' cv xv stepE')
-                SomeRawNode (NAssocScan _ mon sh xs) -> do
-                  let rawIn = case eqSIx loopSh sh of
-                        Just Refl -> mkIndex xs ixV
-                        Nothing -> mkIndex xs (RIxFromOrd sh (mkOrd ixV))
-                  inE' <- rewriteExpr nid (Just lv) reg rawIn
-                  pure (SomeSeqAssocScan (fgnDigest n) sVar (isManifest nid) (fgnNumElems n) (fgnElemBytes n) mon inE')
-                _ -> error "buildSeqSteps: expected scan node"
-              pure (SeqStepScan op, reg')
-            else do
-              (b, reg') <- buildBinding loopSh lv reg nid
-              pure (SeqStepBind b, reg')
-        (more, regFin) <- buildSeqSteps loopSh lv reg1 rest
-        pure (step : more, regFin)
-
-      buildAssocScanCluster :: Int -> FGNode -> [Int] -> State Int FusedCluster
+      buildAssocScanCluster :: Int -> FGNode -> [Int] -> FusedCluster
       buildAssocScanCluster cid anc comp =
         let aid = fgnId anc
             (preIds, postIds) = splitPrePost [aid] comp
          in case fgnRaw anc of
-              SomeRawNode (NAssocScan _ mon sh xs) -> do
-                lv <- freshVar
-                (preBs, reg1) <- buildBindingsSeq sh lv IM.empty preIds
-                inE' <- rewriteExpr aid (Just lv) reg1 (mkIndex xs (RIxVar lv sh))
-                sVar <- freshVar
-                -- Only bind the scan's own result scalar var for postBs: preBs
-                -- runs in Phase 1 while postBs runs in Phase 3 (separate kernel
-                -- / parallel loop), so any preBs node referenced by postBs is
-                -- guaranteed manifest (via constraint 7b) and read from memory!
-                let reg2 = IM.singleton aid sVar
-                (postBs, _) <- buildBindingsSeq sh lv reg2 postIds
-                let preHasMan = any (\(SomeClusterBinding _ _ isM _ _ _) -> isM) preBs
-                    extraScanB =
-                      if p1TargetCUDA cfg
-                        then fgnExtraScratch anc
-                        else assocScanCPUScratchBytes preHasMan (monoidSpecAccBytes mon) (fgnNumElems anc)
-                pure $
-                  ClusterAssocScan
-                    cid
-                    mon
-                    sh
-                    (fgnNumElems anc)
-                    lv
-                    preBs
-                    inE'
-                    (fgnDigest anc)
-                    sVar
-                    (isManifest aid)
-                    (fgnElemBytes anc)
-                    postBs
-                    Nothing
-                    extraScanB
+              SomeRawNode (NAssocScan _ mon sh xs) ->
+                extendScopeTo emptyScope freshBase $ \(sc0 :: Scope l) ->
+                  let (lv, sc1) = unsafeFreshBinderIn sc0
+                      ((preBs, reg1), sc2) = runState (buildBindingsSeq sh lv IM.empty preIds) sc1
+                      inE' = rewriteExpr sc2 aid (Just (nameId lv)) reg1 (mkIndex (sinkClosedNode xs) (RIxVar lv sh))
+                      (sVar, sc3) = unsafeFreshBinderIn sc2
+                      reg2 = IM.singleton aid sVar
+                      ((postBs, _), scFin) = runState (buildBindingsSeq sh lv reg2 postIds) sc3
+                      preHasMan = any (\(SomeClusterBinding _ _ isM _ _ _) -> isM) preBs
+                      extraScanB =
+                        if p1TargetCUDA cfg
+                          then fgnExtraScratch anc
+                          else assocScanCPUScratchBytes preHasMan (monoidSpecAccBytes mon) (fgnNumElems anc)
+                   in mkClusterAssocScan
+                        scFin
+                        cid
+                        mon
+                        sh
+                        (fgnNumElems anc)
+                        lv
+                        preBs
+                        inE'
+                        (fgnDigest anc)
+                        sVar
+                        (isManifest aid)
+                        (fgnElemBytes anc)
+                        postBs
+                        Nothing
+                        extraScanB
               _ -> error "buildAssocScanCluster: expected NAssocScan"
 
-      buildScatterCluster :: Int -> [Int] -> State Int FusedCluster
+      buildScatterCluster :: Int -> [Int] -> FusedCluster
       buildScatterCluster cid comp =
         let scatIds = [nid | nid <- comp, fgnKind (nodeMap IM.! nid) == NKScatter]
             preIds = filter (`notElem` scatIds) comp
             firstScat = nodeMap IM.! head' scatIds
          in case fgnShape firstScat of
-              SomeSIx srcSh -> do
-                lv <- freshVar
-                (preBs, reg1) <- buildBindingsSeq srcSh lv IM.empty preIds
-                scOps <- mapM (buildOneScatter srcSh lv reg1) scatIds
-                pure (ClusterScatter cid srcSh (dkNumElems (fgnDomain firstScat)) lv preBs scOps)
+              SomeSIx srcSh ->
+                extendScopeTo emptyScope freshBase $ \(sc0 :: Scope l) ->
+                  let (lv, sc1) = unsafeFreshBinderIn sc0
+                      ((preBs, reg1), sc2) = runState (buildBindingsSeq srcSh lv IM.empty preIds) sc1
+                      scOps = map (buildOneScatter sc2 srcSh lv reg1) scatIds
+                   in mkClusterScatter sc2 cid srcSh (dkNumElems (fgnDomain firstScat)) lv preBs scOps
         where
-          buildOneScatter :: forall dom. SIx dom -> Int -> IM.IntMap Int -> Int -> State Int SomeScatterOp
-          buildOneScatter srcSh lv reg nid = do
+          buildOneScatter :: forall l dom. (Distinct l) => Scope l -> SIx dom -> Name IxR l -> IM.IntMap (Name ScR l) -> Int -> SomeScatterOp l
+          buildOneScatter sc srcSh lv reg nid =
             let n = nodeMap IM.! nid
                 ixV = RIxVar lv srcSh
-            case fgnRaw n of
-              SomeRawNode (NScatter _ cm dstSh sj v dstIx valE) -> do
-                let replIx = case eqSIx srcSh sj of
-                      Just Refl -> ixV
-                      Nothing -> RIxFromOrd sj (mkOrd ixV)
-                dstIxSubst <- substIxVarInIxWithFresh v replIx dstIx
-                valSubst <- substIxVarWithFresh v replIx valE
-                dstIx' <- rewriteIxOnly nid dstIxSubst
-                valE' <- rewriteExpr nid (Just lv) reg valSubst
-                pure (SomeScatterOp (fgnDigest n) cm dstSh (fgnNumElems n) (fgnElemBytes n) dstIx' valE')
-              _ -> error "buildScatterCluster: expected NScatter"
+             in case fgnRaw n of
+                  SomeRawNode (rawN0 :: RawNode VoidS k a) ->
+                    case sinkClosedNode rawN0 :: RawNode l k a of
+                      NScatter _ cm dstSh sj b dstIx valE ->
+                        let replIx = case eqSIx srcSh sj of
+                              Just Refl -> ixV
+                              Nothing -> RIxFromOrd sj (mkOrd ixV)
+                            dstIxSubst = substSingleIxInIx sc b replIx dstIx
+                            valSubst = substSingleIx sc b replIx valE
+                            dstIx' = rewriteIxOnly sc nid dstIxSubst
+                            valE' = rewriteExpr sc nid (Just (nameId lv)) reg valSubst
+                         in SomeScatterOp (fgnDigest n) cm dstSh (fgnNumElems n) (fgnElemBytes n) dstIx' valE'
+                      _ -> error "buildScatterCluster: expected NScatter"
 
-      buildContractCluster :: Int -> FGNode -> [Int] -> State Int FusedCluster
+      buildContractCluster :: Int -> FGNode -> [Int] -> FusedCluster
       buildContractCluster cid anc comp =
         let aid = fgnId anc
             postIds = filter (/= aid) comp
          in case fgnRaw anc of
-              SomeRawNode (NContract _ sr spec) -> do
+              SomeRawNode (NContract _ sr spec) ->
                 let (tree, extraScr) = case chosenContractCtc anc of
                       Just ctc -> (ctcTree ctc, ctcExtraScratch ctc)
                       Nothing -> case fgnContractTree anc of
                         Just t -> (t, fgnExtraScratch anc)
                         Nothing -> error "buildContractCluster: missing ContractionTree"
-                prols <-
-                  fmap IM.fromList $
-                    fmap concat $
-                      mapM
-                        ( \(eid, ContractOperand opN _) ->
-                            case lookupByDigest (rawNodeDigest opN) of
-                              Just srcN
-                                | isInlined (fgnId srcN) aid -> do
-                                    lv <- freshVar
-                                    let sh = rawNodeShape opN
-                                    e' <- rewriteExpr aid Nothing IM.empty (mkIndex opN (RIxVar lv sh))
-                                    pure [(eid, SomeLeafPrologue sh lv e')]
-                              _ -> pure []
-                        )
-                        (zip [0 ..] (csOperands spec))
-                lv <- freshVar
-                sVar <- freshVar
-                let reg1 = IM.singleton aid sVar
-                (postBs, _) <- buildBindingsSeq (csOutShape spec) lv reg1 postIds
-                pure $
-                  ClusterContract
-                    cid
-                    (fgnDigest anc)
-                    sVar
-                    (isManifest aid)
-                    sr
-                    spec
-                    tree
-                    (fgnNumElems anc)
-                    (fgnElemBytes anc)
-                    lv
-                    prols
-                    postBs
-                    extraScr
+                    prols =
+                      IM.fromList $
+                        concatMap
+                          ( \(eid, ContractOperand opN _) ->
+                              case lookupByDigest (rawNodeDigest opN) of
+                                Just srcN
+                                  | isInlined (fgnId srcN) aid ->
+                                      extendScopeTo emptyScope freshBase $ \(scP :: Scope lP) ->
+                                        let (lv, scP1) = unsafeFreshBinderIn scP
+                                            sh = rawNodeShape opN
+                                            e' = rewriteExpr scP1 aid Nothing IM.empty (mkIndex (sinkClosedNode opN) (RIxVar lv sh))
+                                         in [(eid, mkLeafPrologue scP1 sh lv e')]
+                                _ -> []
+                          )
+                          (zip [0 ..] (csOperands spec))
+                 in extendScopeTo emptyScope freshBase $ \(sc0 :: Scope l) ->
+                      let (lv, sc1) = unsafeFreshBinderIn sc0
+                          (sVar, sc2) = unsafeFreshBinderIn sc1
+                          reg1 = IM.singleton aid sVar
+                          ((postBs, _), scFin) = runState (buildBindingsSeq (csOutShape spec) lv reg1 postIds) sc2
+                       in mkClusterContract
+                            scFin
+                            cid
+                            (fgnDigest anc)
+                            sVar
+                            (isManifest aid)
+                            sr
+                            spec
+                            tree
+                            (fgnNumElems anc)
+                            (fgnElemBytes anc)
+                            lv
+                            prols
+                            postBs
+                            extraScr
               _ -> error "buildContractCluster: expected NContract"
 
-      buildRunSTCluster :: Int -> FGNode -> [Int] -> State Int FusedCluster
+      buildRunSTCluster :: Int -> FGNode -> [Int] -> FusedCluster
       buildRunSTCluster cid anc comp =
         let aid = fgnId anc
             postIds = filter (/= aid) comp
          in case fgnRaw anc of
-              SomeRawNode (NRunST _ sh (STProgram stms resId) :: RawNode stSh stElem) -> do
-                (stms', initsMap) <- rewriteSTProgram aid stms
-                lv <- freshVar
-                sVar <- freshVar
-                let reg1 = IM.singleton aid sVar
-                (postBs, _) <- buildBindingsSeq sh lv reg1 postIds
-                pure $
-                  ClusterRunST
-                    cid
-                    (Proxy @stElem)
-                    (fgnDigest anc)
-                    sVar
-                    (isManifest aid)
-                    sh
-                    (fgnNumElems anc)
-                    (fgnElemBytes anc)
-                    (STProgram stms' resId)
-                    initsMap
-                    lv
-                    postBs
-                    (fgnExtraScratch anc)
+              SomeRawNode (NRunST _ sh (STProgram stms resId) :: RawNode VoidS stSh stElem) ->
+                withSTScopeLocal emptyScope stms $ \scL ->
+                  let (stms', initsMap) = rewriteSTProgram scL aid stms
+                   in extendScopeTo emptyScope freshBase $ \(sc0 :: Scope l) ->
+                        let (lv, sc1) = unsafeFreshBinderIn sc0
+                            (sVar, sc2) = unsafeFreshBinderIn sc1
+                            reg1 = IM.singleton aid sVar
+                            ((postBs, _), scFin) = runState (buildBindingsSeq sh lv reg1 postIds) sc2
+                         in mkClusterRunST
+                              scFin
+                              cid
+                              (Proxy @stElem)
+                              (fgnDigest anc)
+                              sVar
+                              (isManifest aid)
+                              sh
+                              (fgnNumElems anc)
+                              (fgnElemBytes anc)
+                              (STProgram stms' resId)
+                              initsMap
+                              lv
+                              postBs
+                              (fgnExtraScratch anc)
               _ -> error "buildRunSTCluster: expected NRunST"
 
-      rewriteSTProgram :: Int -> [STStmt] -> State Int ([STStmt], IM.IntMap SomeSTInit)
-      rewriteSTProgram aid stms = do
-        pairs <- mapM go stms
-        pure (map fst pairs, IM.unions (map snd pairs))
-        where
-          go = \case
-            STNewRef r e -> do
-              e' <- rewriteExpr aid Nothing IM.empty e
-              pure (STNewRef r e', IM.empty)
-            STWriteRef r e -> do
-              e' <- rewriteExpr aid Nothing IM.empty e
-              pure (STWriteRef r e', IM.empty)
-            s@(STNewMTab tid mSh initN) ->
-              case lookupByDigest (rawNodeDigest initN) of
-                Just srcN
-                  | isInlined (fgnId srcN) aid -> do
-                      lv <- freshVar
-                      e' <- rewriteExpr aid Nothing IM.empty (mkIndex initN (RIxVar lv mSh))
-                      pure (s, IM.singleton tid (SomeSTInit mSh lv e'))
-                _ -> pure (s, IM.empty)
-            STWriteMTab t s ix e -> do
-              ix' <- rewriteIxOnly aid ix
-              e' <- rewriteExpr aid Nothing IM.empty e
-              pure (STWriteMTab t s ix' e', IM.empty)
-            STAtomicAddMTab t s ix e -> do
-              ix' <- rewriteIxOnly aid ix
-              e' <- rewriteExpr aid Nothing IM.empty e
-              pure (STAtomicAddMTab t s ix' e', IM.empty)
-            STFor s v body -> do
-              (b', m) <- rewriteSTProgram aid body
-              pure (STFor s v b', m)
-            STWhile c body -> do
-              c' <- rewriteExpr aid Nothing IM.empty c
-              (b', m) <- rewriteSTProgram aid body
-              pure (STWhile c' b', m)
-            STWhen c body -> do
-              c' <- rewriteExpr aid Nothing IM.empty c
-              (b', m) <- rewriteSTProgram aid body
-              pure (STWhen c' b', m)
-            STParFor s v body -> do
-              (b', m) <- rewriteSTProgram aid body
-              pure (STParFor s v b', m)
-            STReduce m s v body rid -> do
-              body' <- rewriteExpr aid Nothing IM.empty body
-              pure (STReduce m s v body' rid, IM.empty)
-            STContractUpdate sr mode sA sB sC tri -> do
-              let rwSl s =
-                    STMTabSlice (smsTabId s)
-                      <$> rewriteExpr aid Nothing IM.empty (smsRowOff s)
-                      <*> rewriteExpr aid Nothing IM.empty (smsColOff s)
-                      <*> rewriteExpr aid Nothing IM.empty (smsRows s)
-                      <*> rewriteExpr aid Nothing IM.empty (smsCols s)
-                      <*> rewriteExpr aid Nothing IM.empty (smsRowStride s)
-                      <*> pure (smsOp s)
-              sA' <- rwSl sA
-              sB' <- rwSl sB
-              sC' <- rwSl sC
-              pure (STContractUpdate sr mode sA' sB' sC' tri, IM.empty)
+      -- Zero-cost scope transport for NScan step body whose carry/elem binders
+      -- live at the exact IDs bound in SomeSeqScan.
+      unsafeCoerceStep :: forall s1 s2 a. RawExpr s1 a -> RawExpr s2 a
+      unsafeCoerceStep = Unsafe.Coerce.unsafeCoerce
+
+      builtPairs =
+        [ (cl, (clusterId cl, max 1.0 (sum [nodeFlops (nodeMap IM.! nid) | nid <- comp])))
+          | (cid, (_, isRL, comp)) <- zip [cidBase ..] rawGroups,
+            cl <- buildCluster cid isRL comp
+        ]
 
       head' (x : _) = x
       head' [] = error "reconstructClusters: empty list"
-   in fst (runState buildAll freshStart)
+   in (map fst builtPairs, IM.fromList (map snd builtPairs))

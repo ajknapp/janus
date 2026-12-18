@@ -183,6 +183,7 @@ import Foreign.Ptr (Ptr)
 import Janus.Backend.C.Build (CBuildConfig (..), defaultCBuildConfig)
 import Janus.Tensor.Algebra (TensorScalar)
 import Janus.Tensor.Contract.Hypergraph (ContractionTree)
+import Janus.Tensor.Foil (S (VoidS))
 import Janus.Tensor.IR (Expr, RawNode, SomeRawNode, Tab)
 import Janus.Tensor.Index (DimEnv, IxKind (IxSum), IxSet)
 import Janus.Tensor.Lower.CPU.Core
@@ -281,7 +282,7 @@ evalIterateC ::
   Int ->
   Int ->
   Int64 ->
-  RawNode (IxSum st diag) a ->
+  RawNode VoidS (IxSum st diag) a ->
   Ptr a ->
   Ptr a ->
   Ptr a ->

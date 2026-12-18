@@ -110,12 +110,28 @@ import Data.Typeable (Typeable, eqT)
 import GHC.TypeLits (ErrorMessage (..), TypeError)
 import Janus.Tensor.Algebra (CommutativeMonoid, TensorScalar, TensorSemiring, someSemiring)
 import Janus.Tensor.Custom (OutIdx (..))
+import Janus.Tensor.Foil
+  ( Distinct,
+    Name,
+    S,
+    Scope,
+    emptyScope,
+    mkHOASName,
+    nameId,
+    nameOf,
+    scopeNext,
+    unsafeAdvanceScope,
+    unsafeFreshBinderIn,
+    unsafeNameInScope,
+    withFresh,
+    withOpenedScope,
+  )
 import Janus.Tensor.IR
   ( AccumProgram (..),
     AccumStmt (..),
     Expr (..),
-    IxExpr (..),
-    RawExpr (..),
+    IxExpr,
+    RawExprS (..),
     RawNode (..),
     STMTabSlice (..),
     STMultiCall (..),
@@ -129,7 +145,9 @@ import Janus.Tensor.IR
     Tab (..),
     TensorCarrier (..),
     TensorStorage,
+    evalIxExpr,
     fromNode,
+    ixExprFromVar,
     liftRawNode,
     materialize,
     memoClosedNode,
@@ -215,14 +233,24 @@ data MTab s (i :: IxKind) (a :: K.Type) = MTab
     mtabShape :: !(SIx i)
   }
 
-data STBuildState = STBuildState
-  { sbNextId :: !Int,
-    sbNextVar :: !Int,
-    sbRevStmts :: ![STStmt]
+data STBuildState (n :: S) = STBuildState
+  { sbScope :: !(Scope n),
+    sbRevStmts :: ![STStmt n]
   }
 
-newtype TensorSTM (scope :: STScope) (s :: K.Type) a = TensorSTM {unTensorSTM :: State STBuildState a}
-  deriving newtype (Functor, Applicative, Monad)
+newtype TensorSTM (scope :: STScope) (s :: K.Type) a = TensorSTM
+  { unTensorSTM :: forall n. (Distinct n) => State (STBuildState n) a
+  }
+
+instance Functor (TensorSTM scope s) where
+  fmap f (TensorSTM m) = TensorSTM (fmap f m)
+
+instance Applicative (TensorSTM scope s) where
+  pure x = TensorSTM (pure x)
+  TensorSTM mf <*> TensorSTM mx = TensorSTM (mf <*> mx)
+
+instance Monad (TensorSTM scope s) where
+  TensorSTM m >>= k = TensorSTM (m >>= \a -> unTensorSTM (k a))
 
 -- | Grid-wide collective locally stateful tensor builder.
 type TensorST s = TensorSTM 'STCollective s
@@ -233,47 +261,39 @@ type TensorParST sOuter sLoc = TensorSTM ('STParallel sOuter) (ParReg sOuter sLo
 -- | Element-local sequential stateful builder inside 'runTensorSTScalar'.
 type TensorScalarST s = TensorSTM 'STScalarLocal s
 
-emitST :: STStmt -> TensorSTM scope s ()
-emitST stm = TensorSTM $ modify' (\st -> st {sbRevStmts = stm : sbRevStmts st})
+emitSTM :: STStmt n -> State (STBuildState n) ()
+emitSTM stm = modify' (\st -> st {sbRevStmts = stm : sbRevStmts st})
 
-allocSTId :: TensorSTM scope s Int
-allocSTId = TensorSTM $ do
-  i <- gets sbNextId
-  v <- gets sbNextVar
-  modify' (\st -> st {sbNextId = i + 1, sbNextVar = v + 1})
-  pure i
-
-allocSTVar :: TensorSTM scope s Int
-allocSTVar = TensorSTM $ do
-  v <- gets sbNextVar
-  modify' (\st -> st {sbNextVar = v + 1})
-  pure v
-
-currentSTVar :: TensorSTM scope s Int
-currentSTVar = TensorSTM (gets sbNextVar)
+allocNameM :: State (STBuildState n) (Name r n)
+allocNameM = do
+  sc <- gets sbScope
+  let (nm, sc') = unsafeFreshBinderIn sc
+  modify' (\st -> st {sbScope = sc'})
+  pure nm
 
 newTRef :: (TensorScalar a) => Expr a -> TensorSTM scope s (TRef s a)
-newTRef e = do
-  rid <- allocSTId
-  lvl <- currentSTVar
-  emitST (STNewRef rid (unExpr e lvl))
-  pure (TRef rid)
+newTRef e = TensorSTM $ do
+  sc <- gets sbScope
+  let rhs = unExpr e sc
+  rid <- allocNameM
+  emitSTM (STNewRef rid rhs)
+  pure (TRef (nameId rid))
 
 readTRef :: forall a scope s sRef. (TensorScalar a, STCanReadRef scope s sRef) => TRef sRef a -> TensorSTM scope s (Expr a)
-readTRef (TRef rid) = do
-  snapId <- allocSTId
-  emitST (STNewRef snapId (mkReadSTRef rid :: RawExpr a))
-  pure $ ExprConst $ mkReadSTRef snapId
+readTRef (TRef rid) = TensorSTM $ do
+  snapId <- allocNameM
+  emitSTM (STNewRef snapId (mkReadSTRef @a (unsafeNameInScope rid)))
+  pure (mkExprOpen (\sc -> mkReadSTRef (mkHOASName snapId sc)))
 
 -- | Live (non-snapshotting) read of a 'TRef' inside 'TensorSTM', safe inside
 -- 'whileST' predicates and repeated reads without allocating snapshot refs.
 peekTRef :: forall a s. (TensorScalar a) => TRef s a -> Expr a
-peekTRef (TRef rid) = ExprConst (mkReadSTRef rid)
+peekTRef (TRef rid) = mkExprOpen (\sc -> mkReadSTRef (mkHOASName (unsafeNameInScope rid) sc))
 
 writeTRef :: (TensorScalar a, STCanWriteRef scope s sRef) => TRef sRef a -> Expr a -> TensorSTM scope s ()
-writeTRef (TRef rid) e = do
-  lvl <- currentSTVar
-  emitST (STWriteRef rid (unExpr e lvl))
+writeTRef (TRef rid) e = TensorSTM $ do
+  sc <- gets sbScope
+  emitSTM (STWriteRef (unsafeNameInScope rid) (unExpr e sc))
 
 modifyTRef :: (TensorScalar a, STCanReadRef scope s sRef, STCanWriteRef scope s sRef) => TRef sRef a -> (Expr a -> Expr a) -> TensorSTM scope s ()
 modifyTRef ref f = do
@@ -281,18 +301,20 @@ modifyTRef ref f = do
   writeTRef ref (f v)
 
 newMTab :: (TensorScalar a, STCanAllocMTab scope) => Tab i (Expr a) -> TensorSTM scope s (MTab s i a)
-newMTab tab = do
-  tid <- allocSTId
-  lvl <- currentSTVar
-  let node = unTNode (materialize tab) lvl
-  emitST (STNewMTab tid (tabShape tab) node)
-  pure (MTab tid (tabShape tab))
+newMTab tab = TensorSTM $ do
+  sc <- gets sbScope
+  let node = unTNode (materialize tab) sc
+  tid <- allocNameM
+  emitSTM (STNewMTab tid (tabShape tab) node)
+  pure (MTab (nameId tid) (tabShape tab))
 
 readMTab :: forall a scope s sTab i. (TensorScalar a, STCanAccessMTab scope s sTab) => MTab sTab i a -> IxExpr i -> TensorSTM scope s (Expr a)
-readMTab (MTab tid sh) ix = do
-  snapId <- allocSTId
-  emitST (STNewRef snapId (mkReadMTab tid sh ix :: RawExpr a))
-  pure $ ExprConst $ mkReadSTRef snapId
+readMTab (MTab tid sh) ix = TensorSTM $ do
+  sc <- gets sbScope
+  let rIx = evalIxExpr sc ix
+  snapId <- allocNameM
+  emitSTM (STNewRef snapId (mkReadMTab @i @a (unsafeNameInScope tid) sh rIx))
+  pure (mkExprOpen (\scUse -> mkReadSTRef (mkHOASName snapId scUse)))
 
 -- | Live read-only 'Tab' view over a mutable 'MTab' inside 'TensorSTM',
 -- allowing pure index-first 'Tab' expressions to read live mutable buffers.
@@ -300,56 +322,49 @@ liveMTab :: forall a s i. (TensorScalar a) => MTab s i a -> Tab i (Expr a)
 liveMTab (MTab tid sh) =
   Tab
     sh
-    (\ix -> ExprConst (mkReadMTab tid sh ix))
+    (\ix -> mkExprOpen (\sc -> mkReadMTab (mkHOASName (unsafeNameInScope tid) sc) sh (evalIxExpr sc ix)))
 
 writeMTab :: (TensorScalar a, STCanAccessMTab scope s sTab) => MTab sTab i a -> IxExpr i -> Expr a -> TensorSTM scope s ()
-writeMTab (MTab tid sh) ix val = do
-  lvl <- currentSTVar
-  emitST (STWriteMTab tid sh ix (unExpr val lvl))
+writeMTab (MTab tid sh) ix val = TensorSTM $ do
+  sc <- gets sbScope
+  emitSTM (STWriteMTab (unsafeNameInScope tid) sh (evalIxExpr sc ix) (unExpr val sc))
 
 -- | Capture a handle to the final frozen table returned by 'runTensorST'.
 freezeMTab :: MTab s i a -> TensorST s (MTab s i a)
 freezeMTab = pure
 
 forST_ :: forall i scope s. (IxSet i) => (IxExpr i -> TensorSTM scope s ()) -> TensorSTM scope s ()
-forST_ bodyFn = do
-  v <- allocSTVar
+forST_ bodyFn = TensorSTM $ do
   let sh = six @i
-  st0 <- TensorSTM $ gets id
-  let (_, st1) = runState (unTensorSTM (bodyFn (RIxVar v sh))) st0 {sbRevStmts = []}
-  TensorSTM $ modify' (\st -> st {sbNextId = sbNextId st1, sbNextVar = sbNextVar st1})
-  emitST (STFor sh v (reverse (sbRevStmts st1)))
+  st0 <- gets id
+  withFresh (sbScope st0) $ \b scInner -> do
+    let (_, st1) = runState (unTensorSTM (bodyFn (ixExprFromVar (nameOf b) sh))) (STBuildState scInner [])
+    modify' (\st -> st {sbScope = unsafeAdvanceScope (sbScope st) (scopeNext (sbScope st1))})
+    emitSTM (STFor sh b (reverse (sbRevStmts st1)))
 
--- | Grid-wide data-parallel loop over disjoint iterations inside collective
--- 'TensorST'. The loop body runs in rank-2 'TensorParST': outer 'TRef's are
--- read-only, local 'TRef's are private per iteration, 'newMTab' and nested
--- collectives are statically disallowed, and writes to outer 'MTab's must
--- target disjoint indices across iterations.
 parForST_ :: forall i s. (IxSet i) => (forall sLoc. IxExpr i -> TensorParST s sLoc ()) -> TensorST s ()
-parForST_ bodyFn = do
-  v <- allocSTVar
+parForST_ bodyFn = TensorSTM $ do
   let sh = six @i
-  st0 <- TensorSTM $ gets id
-  let (_, st1) = runState (unTensorSTM (bodyFn (RIxVar v sh))) st0 {sbRevStmts = []}
-  TensorSTM $ modify' (\st -> st {sbNextId = sbNextId st1, sbNextVar = sbNextVar st1})
-  emitST (STParFor sh v (reverse (sbRevStmts st1)))
+  st0 <- gets id
+  withFresh (sbScope st0) $ \b scInner -> do
+    let (_, st1) = runState (unTensorSTM (bodyFn (ixExprFromVar (nameOf b) sh))) (STBuildState scInner [])
+    modify' (\st -> st {sbScope = unsafeAdvanceScope (sbScope st) (scopeNext (sbScope st1))})
+    emitSTM (STParFor sh b (reverse (sbRevStmts st1)))
 
--- | Parallel monoid reduction over @i@ writing the finalized result into an
--- existing 'TRef' inside 'TensorST' (SIMD horizontal reduction on CPU;
--- cooperative warp\/block reduction on CUDA).
 reduceST ::
   forall m i s.
   (IxSet i, Monoid m, TensorCarrier m) =>
   TRef s (TensorStorage m) ->
   (IxExpr i -> m) ->
   TensorST s ()
-reduceST (TRef rid) bodyFn = do
-  v <- allocSTVar
+reduceST (TRef rid) bodyFn = TensorSTM $ do
   let sh = six @i
-      bodyE = unExpr (toStorageExpr (bodyFn (RIxVar v sh))) (v + 1)
-  emitST (STReduce (reifyMonoid @m) sh v bodyE rid)
+  sc <- gets sbScope
+  withFresh sc $ \b scInner -> do
+    let bodyE = unExpr (toStorageExpr (bodyFn (ixExprFromVar (nameOf b) sh))) scInner
+    modify' (\st -> st {sbScope = unsafeAdvanceScope (sbScope st) (scopeNext scInner)})
+    emitSTM (STReduce (reifyMonoid @m) sh b bodyE (unsafeNameInScope rid))
 
--- | Convenience wrapper for additive 'reduceST' via 'Data.Monoid.Sum'.
 sumST ::
   forall i a s.
   (IxSet i, TensorScalar a, Num a, Show a) =>
@@ -369,21 +384,17 @@ data STSlice s (a :: K.Type) = STSlice
     stSliceOp :: !STSliceOp
   }
 
--- | Construct a 2D strided sub-matrix slice over an @MTab s (IxProd r c) a@.
 mtabSlice2D ::
   MTab s (IxProd r c) a ->
-  Expr Int64 -> -- row offset
-  Expr Int64 -> -- col offset
-  Expr Int64 -> -- logical rows (after op)
-  Expr Int64 -> -- logical cols (after op)
-  Expr Int64 -> -- physical row stride (lda)
+  Expr Int64 ->
+  Expr Int64 ->
+  Expr Int64 ->
+  Expr Int64 ->
+  Expr Int64 ->
   STSliceOp ->
   STSlice s a
 mtabSlice2D (MTab tid _) = STSlice tid
 
--- | In-place strided 2D sub-matrix contraction update inside 'TensorST':
--- @C {:=, +=, -=} op(A) * op(B)@ with optional triangular mask, dispatching
--- directly to BLIS-3 SIMD (CPU) and cooperative tiled GEMM (CUDA).
 contractUpdateST ::
   forall sr a s.
   (TensorSemiring sr a) =>
@@ -394,30 +405,28 @@ contractUpdateST ::
   STSlice s a ->
   STTriMask ->
   TensorST s ()
-contractUpdateST _ mode sA sB sC tri = do
-  lvl <- currentSTVar
+contractUpdateST _ mode sA sB sC tri = TensorSTM $ do
+  sc <- gets sbScope
   let toRaw s =
         STMTabSlice
-          { smsTabId = stSliceTabId s,
-            smsRowOff = unExpr (stSliceRowOff s) lvl,
-            smsColOff = unExpr (stSliceColOff s) lvl,
-            smsRows = unExpr (stSliceRows s) lvl,
-            smsCols = unExpr (stSliceCols s) lvl,
-            smsRowStride = unExpr (stSliceRowStride s) lvl,
+          { smsTabId = unsafeNameInScope (stSliceTabId s),
+            smsRowOff = unExpr (stSliceRowOff s) sc,
+            smsColOff = unExpr (stSliceColOff s) sc,
+            smsRows = unExpr (stSliceRows s) sc,
+            smsCols = unExpr (stSliceCols s) sc,
+            smsRowStride = unExpr (stSliceRowStride s) sc,
             smsOp = stSliceOp s
           }
-  emitST (STContractUpdate (someSemiring @sr @a) mode (toRaw sA) (toRaw sB) (toRaw sC) tri)
+  emitSTM (STContractUpdate (someSemiring @sr @a) mode (toRaw sA) (toRaw sB) (toRaw sC) tri)
 
 whileST :: Expr Bool -> TensorSTM scope s () -> TensorSTM scope s ()
-whileST cond body = do
-  lvl <- currentSTVar
-  st0 <- TensorSTM $ gets id
-  let (_, st1) = runState (unTensorSTM body) st0 {sbRevStmts = []}
-  TensorSTM $ modify' (\st -> st {sbNextId = sbNextId st1, sbNextVar = sbNextVar st1})
-  emitST (STWhile (unExpr cond lvl) (reverse (sbRevStmts st1)))
+whileST cond body = TensorSTM $ do
+  st0 <- gets id
+  let condE = unExpr cond (sbScope st0)
+      (_, st1) = runState (unTensorSTM body) st0 {sbRevStmts = []}
+  modify' (\st -> st {sbScope = sbScope st1})
+  emitSTM (STWhile condE (reverse (sbRevStmts st1)))
 
--- | Monadic-predicate while loop: evaluates @condAct@ before every iteration
--- (so ordinary 'readTRef' and 'readMTab' work naturally in loop conditions).
 whileSTM :: TensorSTM scope s (Expr Bool) -> TensorSTM scope s () -> TensorSTM scope s ()
 whileSTM condAct body = do
   condRef <- newTRef (ExprConst (mkLit True))
@@ -429,84 +438,75 @@ whileSTM condAct body = do
     writeTRef condRef cNext
 
 whenST :: Expr Bool -> TensorSTM scope s () -> TensorSTM scope s ()
-whenST cond body = do
-  lvl <- currentSTVar
-  st0 <- TensorSTM $ gets id
-  let (_, st1) = runState (unTensorSTM body) st0 {sbRevStmts = []}
-  TensorSTM $ modify' (\st -> st {sbNextId = sbNextId st1, sbNextVar = sbNextVar st1})
-  emitST (STWhen (unExpr cond lvl) (reverse (sbRevStmts st1)))
+whenST cond body = TensorSTM $ do
+  st0 <- gets id
+  let condE = unExpr cond (sbScope st0)
+      (_, st1) = runState (unTensorSTM body) st0 {sbRevStmts = []}
+  modify' (\st -> st {sbScope = sbScope st1})
+  emitSTM (STWhen condE (reverse (sbRevStmts st1)))
 
--- | Execute a rank-2 locally stateful computation returning a pure immutable
--- table @Tab i (Expr a)@. The region skolem @s@ prevents any 'TRef' or 'MTab'
--- from escaping.
 runTensorST ::
   forall i a.
   (IxSet i, TensorScalar a) =>
   (forall s. TensorST s (MTab s i a)) ->
   Tab i (Expr a)
 runTensorST act =
-  let tn = TNode $ \lvl ->
-        let initSt = STBuildState {sbNextId = lvl * 65536, sbNextVar = lvl, sbRevStmts = []}
-            (MTab resId sh, finalSt) = runState (unTensorSTM act) initSt
-            prog = STProgram {stStmts = reverse (sbRevStmts finalSt), stResult = resId}
-         in mkRunST sh prog
-   in fromNode (either liftRawNode TNode (memoClosedNode tn))
+  let tn = TNode $ \sc ->
+        withOpenedScope sc $ \scBlock ->
+          let initSt = STBuildState {sbScope = scBlock, sbRevStmts = []}
+              (MTab resId sh, finalSt) = runState (unTensorSTM act) initSt
+              prog = STProgram (reverse (sbRevStmts finalSt)) (unsafeNameInScope resId)
+           in mkRunST sh prog
+   in fromNode (either liftRawNode id (memoClosedNode tn))
 
--- | Execute a rank-2 locally stateful computation returning TWO pure immutable
--- tables @(Tab i1 (Expr a1), Tab i2 (Expr a2))@ from a SINGLE shared
--- 'STMultiCall' execution (e.g., @(LU, perm)@ or @(w, Q)@).
 runTensorST2 ::
   forall i1 a1 i2 a2.
   (IxSet i1, TensorScalar a1, IxSet i2, TensorScalar a2) =>
   (forall s. TensorST s (MTab s i1 a1, MTab s i2 a2)) ->
   (Tab i1 (Expr a1), Tab i2 (Expr a2))
 runTensorST2 act =
-  let buildCall lvl =
-        let initSt = STBuildState {sbNextId = lvl * 65536, sbNextVar = lvl, sbRevStmts = []}
-            ((MTab id1 sh1, MTab id2 sh2), finalSt) = runState (unTensorSTM act) initSt
-            outs = STOCons sh1 id1 (STOCons sh2 id2 STONil)
-         in mkSTMultiCall (reverse (sbRevStmts finalSt)) outs
-      -- Bucket open call levels to a shared canonical stride > lvl so both
-      -- outputs produce identical internal ST variable IDs (and share one
-      -- smcDigest) even when forced at slightly different binder depths.
-      openBase lvl = ((lvl `div` 4096) + 1) * 4096
-      tn1 = TNode $ \lvl -> mkRunSTOut (buildCall lvl) OZ
-      secondOutProxy :: STOutSpecs ('(p1, b1) ': '(p2, b2) ': rest) -> Proxy b2
+  let buildCall :: forall n. (Distinct n) => Scope n -> STMultiCall n '[ '(i1, a1), '(i2, a2)]
+      buildCall sc =
+        withOpenedScope sc $ \scBlock ->
+          let initSt = STBuildState {sbScope = scBlock, sbRevStmts = []}
+              ((MTab id1 sh1, MTab id2 sh2), finalSt) = runState (unTensorSTM act) initSt
+              outs = STOCons sh1 (unsafeNameInScope id1) (STOCons sh2 (unsafeNameInScope id2) STONil)
+           in mkSTMultiCall (reverse (sbRevStmts finalSt)) outs
+      tn1 = TNode $ \sc -> mkRunSTOut (buildCall sc) OZ
+      secondOutProxy :: STOutSpecs l ('(p1, b1) ': '(p2, b2) ': rest) -> Proxy b2
       secondOutProxy _ = Proxy
       eqProxy :: forall x y. (Typeable x, Typeable y) => Proxy x -> Proxy y -> Maybe (x :~: y)
       eqProxy _ _ = eqT
    in case memoClosedNode tn1 of
-        Left raw1@(NRunSTOut _ call0 OZ) ->
-          case smcOuts call0 of
-            outs@(STOCons _ _ (STOCons sh2' _ STONil))
+        Left raw1@(NRunSTOut _ call0@(STMultiCall _ _ outs) OZ) ->
+          case outs of
+            STOCons _ _ (STOCons sh2' _ STONil)
               | Just Refl <- eqSIx (six @i2) sh2',
                 Just Refl <- eqProxy (Proxy @a2) (secondOutProxy outs) ->
                   (fromNode (liftRawNode raw1), fromNode (liftRawNode (mkRunSTOut call0 (OS OZ))))
             _ ->
-              let call1 = buildCall 1000000
+              let call1 = buildCall emptyScope
                in (fromNode (liftRawNode (mkRunSTOut call1 OZ)), fromNode (liftRawNode (mkRunSTOut call1 (OS OZ))))
         Left _ ->
-          let call1 = buildCall 1000000
+          let call1 = buildCall emptyScope
            in (fromNode (liftRawNode (mkRunSTOut call1 OZ)), fromNode (liftRawNode (mkRunSTOut call1 (OS OZ))))
         Right _ ->
-          let tn1' = TNode $ \lvl -> mkRunSTOut (buildCall (openBase lvl)) OZ
-              tn2' = TNode $ \lvl -> mkRunSTOut (buildCall (openBase lvl)) (OS OZ)
+          let tn1' = TNode $ \sc -> mkRunSTOut (buildCall sc) OZ
+              tn2' = TNode $ \sc -> mkRunSTOut (buildCall sc) (OS OZ)
            in (fromNode tn1', fromNode tn2')
 
--- | Execute a rank-2 locally stateful element-local computation returning a pure
--- scalar 'Expr a'. Collective parallel ops ('parForST_', 'reduceST',
--- 'contractUpdateST') are statically disallowed inside 'TensorScalarST'.
 runTensorSTScalar ::
   forall a.
   (TensorScalar a) =>
   (forall s. TensorScalarST s (Expr a)) ->
   Expr a
 runTensorSTScalar act =
-  mkExprOpen $ \lvl ->
-    let initSt = STBuildState {sbNextId = lvl * 65536, sbNextVar = lvl, sbRevStmts = []}
-        (resE, finalSt) = runState (unTensorSTM act) initSt
-        prog = STProgram {stStmts = reverse (sbRevStmts finalSt), stResult = unExpr resE (sbNextVar finalSt)}
-     in mkRunSTScalar prog
+  mkExprOpen $ \sc ->
+    withOpenedScope sc $ \scBlock ->
+      let initSt = STBuildState {sbScope = scBlock, sbRevStmts = []}
+          (resE, finalSt) = runState (unTensorSTM act) initSt
+          prog = STProgram (reverse (sbRevStmts finalSt)) (RawExprS (unExpr resE (sbScope finalSt)))
+       in mkRunSTScalar prog
 
 --------------------------------------------------------------------------------
 -- 2. Dex-Style Commutative-Monoid Accumulator (`AccumM`)
@@ -516,49 +516,59 @@ data AccumRef s (m :: K.Type) (i :: IxKind) = AccumRef
   { accRefShape :: !(SIx i)
   }
 
-data AccumBuildState i a = AccumBuildState
-  { abNextVar :: !Int,
-    abRevStmts :: ![AccumStmt i a]
+data AccumBuildState (n :: S) i a = AccumBuildState
+  { abScope :: !(Scope n),
+    abRevStmts :: ![AccumStmt n i a]
   }
 
 newtype AccumM s (m :: K.Type) (i :: IxKind) r = AccumM
-  { unAccumM :: State (AccumBuildState i (TensorStorage m)) r
+  { unAccumM :: forall n. (Distinct n) => State (AccumBuildState n i (TensorStorage m)) r
   }
-  deriving newtype (Functor, Applicative, Monad)
 
-emitAccum :: AccumStmt i (TensorStorage m) -> AccumM s m i ()
-emitAccum stm = AccumM $ modify' (\st -> st {abRevStmts = stm : abRevStmts st})
+instance Functor (AccumM s m i) where
+  fmap f (AccumM act) = AccumM (fmap f act)
+
+instance Applicative (AccumM s m i) where
+  pure x = AccumM (pure x)
+  AccumM mf <*> AccumM mx = AccumM (mf <*> mx)
+
+instance Monad (AccumM s m i) where
+  AccumM m >>= k = AccumM (m >>= \a -> unAccumM (k a))
+
+emitAccumM :: AccumStmt n i a -> State (AccumBuildState n i a) ()
+emitAccumM stm = modify' (\st -> st {abRevStmts = stm : abRevStmts st})
 
 accumWrite :: (TensorCarrier m) => AccumRef s m i -> IxExpr i -> m -> AccumM s m i ()
-accumWrite _ ix val = do
-  lvl <- AccumM (gets abNextVar)
-  emitAccum (AccumWrite ix (unExpr (toStorageExpr val) lvl))
+accumWrite _ ix val = AccumM $ do
+  sc <- gets abScope
+  emitAccumM (AccumWrite (evalIxExpr sc ix) (unExpr (toStorageExpr val) sc))
 
 parForAccum :: forall j s m i. (IxSet j) => (IxExpr j -> AccumM s m i ()) -> AccumM s m i ()
-parForAccum bodyFn = do
-  st0 <- AccumM (gets id)
-  let v = abNextVar st0
-      sh = six @j
-      st1 = execState (unAccumM (bodyFn (RIxVar v sh))) st0 {abNextVar = v + 1, abRevStmts = []}
-  AccumM $ modify' (\st -> st {abNextVar = abNextVar st1})
-  emitAccum (AccumParFor sh v (reverse (abRevStmts st1)))
+parForAccum bodyFn = AccumM $ do
+  let sh = six @j
+  st0 <- gets id
+  withFresh (abScope st0) $ \b scInner -> do
+    let st1 = execState (unAccumM (bodyFn (ixExprFromVar (nameOf b) sh))) (AccumBuildState scInner [])
+    modify' (\st -> st {abScope = unsafeAdvanceScope (abScope st) (scopeNext (abScope st1))})
+    emitAccumM (AccumParFor sh b (reverse (abRevStmts st1)))
 
 whenAccum :: Expr Bool -> AccumM s m i () -> AccumM s m i ()
-whenAccum cond body = do
-  st0 <- AccumM (gets id)
-  let st1 = execState (unAccumM body) st0 {abRevStmts = []}
-  AccumM $ modify' (\st -> st {abNextVar = abNextVar st1})
-  emitAccum (AccumWhen (unExpr cond (abNextVar st0)) (reverse (abRevStmts st1)))
+whenAccum cond body = AccumM $ do
+  st0 <- gets id
+  let condE = unExpr cond (abScope st0)
+      st1 = execState (unAccumM body) st0 {abRevStmts = []}
+  modify' (\st -> st {abScope = abScope st1})
+  emitAccumM (AccumWhen condE (reverse (abRevStmts st1)))
 
 runAccumNode ::
   forall m i.
   (IxSet i, CommutativeMonoid m, TensorCarrier m) =>
   (forall s. AccumRef s m i -> AccumM s m i ()) ->
   TNode i (TensorStorage m)
-runAccumNode bodyFn = TNode $ \lvl ->
+runAccumNode bodyFn = TNode $ \sc ->
   let sh = six @i
       ref = AccumRef sh
-      initSt = AccumBuildState {abNextVar = lvl, abRevStmts = []}
+      initSt = AccumBuildState {abScope = sc, abRevStmts = []}
       finalSt = execState (unAccumM (bodyFn ref)) initSt
       prog = AccumProgram (reverse (abRevStmts finalSt))
    in mkRunAccum (reifyMonoid @m) sh prog

@@ -5,11 +5,12 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeOperators #-}
 
--- | Topological DAG scheduling, liveness-interval buffer coloring, and
--- zero-allocation static scratchpad planning for @Janus.Tensor@.
+-- | Topological DAG scheduling, liveness-interval buffer coloring, polymorphic
+-- schedule graph construction, and zero-allocation static scratchpad planning
+-- for @Janus.Tensor@.
 --
--- For statically-sized graphs, 'planScratchBytes' computes the exact peak byte
--- requirement of all intermediate buffers (with 64-byte SIMD alignment and
+-- For statically-sized graphs, 'packIntervalsGeneric' computes the exact peak
+-- byte requirement of all intermediate buffers (with 64-byte SIMD alignment and
 -- aggressive slot reuse across non-overlapping lifetimes). Under 'ScratchAuto'
 -- (the default, 64 KiB budget) or 'ScratchCallerBuf', compiled C programs emit
 -- **zero** @malloc@/@calloc@/@aligned_alloc@/@free@ calls!
@@ -17,6 +18,11 @@ module Janus.Tensor.Compile.Schedule
   ( -- * Memory & Scratchpad Allocation Policy
     ScratchPolicy (..),
     defaultScratchPolicy,
+
+    -- * Polymorphic Schedule Graph & Greedy Min-Peak Scheduler
+    SchedGraph (..),
+    buildSchedGraph,
+    greedyMinPeakOrder,
 
     -- * Shared Scratch, Alias & Interval Packing Utilities
     resolvePlanAlias,
@@ -28,6 +34,7 @@ module Janus.Tensor.Compile.Schedule
     collectNodeInputNames,
     iterateExtraBytes,
     align64,
+    packIntervalsGeneric,
     packIntervals,
     ContractScratchPlan (..),
     ContractStepSrc (..),
@@ -49,16 +56,32 @@ module Janus.Tensor.Compile.Schedule
   )
 where
 
-import Control.Monad.State.Strict (State, execState, gets, modify')
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
 import Data.List (sortOn)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust)
 import qualified Data.Set as Set
+import Data.Functor.Identity (runIdentity)
 import qualified Data.Text as Text
 import Foreign.Storable (Storable (sizeOf))
 import Janus.Tensor.Algebra (TensorScalar)
+import Janus.Tensor.Compile.DagWalk
+  ( DagFoldAlg (..),
+    DagRec,
+    ExprSummary (..),
+    analyzeExprSummary,
+    analyzeIxSummary,
+    recExpr,
+    recIx,
+    recNode,
+    runMemoDagExpr,
+    runMemoDagNode,
+  )
+import Janus.Tensor.Compile.Verified
+  ( DigestAliases,
+    resolveDigestKey,
+  )
 import Janus.Tensor.Contract.Hypergraph
   ( BinaryStepMeta (..),
     ContractionTree (..),
@@ -68,6 +91,7 @@ import Janus.Tensor.Contract.Hypergraph
   )
 import Janus.Tensor.Contract.Plan (PlanConfig, defaultPlanConfig)
 import Janus.Tensor.Custom (HShapes (..), KernelPrimSpec (..))
+import Janus.Tensor.Foil (Name, S (..), VarRole (..), binderId, nameId)
 import Janus.Tensor.IR
   ( AccumProgram (..),
     AccumStmt (..),
@@ -76,9 +100,10 @@ import Janus.Tensor.IR
     Digest (..),
     HExprArgs (..),
     HNodeArgs (..),
-    IxExpr (..),
     KernelCall (..),
     RawExpr (..),
+    RawExprS (..),
+    RawIx (..),
     RawNode (..),
     STMTabSlice (..),
     STMultiCall (..),
@@ -117,23 +142,104 @@ defaultScratchPolicy :: ScratchPolicy
 defaultScratchPolicy = ScratchAuto (64 * 1024)
 
 --------------------------------------------------------------------------------
--- 2. Scheduled Stages & Interval-Colored Buffer Slots
+-- 2. Polymorphic Schedule Graph & Greedy Min-Peak Ordering
 --------------------------------------------------------------------------------
 
-stMultiOutEntries :: DimEnv -> STMultiCall outs -> [(Digest, Int, Int)]
-stMultiOutEntries env call = go 0 (smcOuts call)
+-- | Polymorphic DAG representation shared by both cluster-level and
+-- macro-component-level peak-memory schedulers in "Janus.Tensor.Compile.ILP.Schedule".
+data SchedGraph a = SchedGraph
+  { sgNodes :: !(IM.IntMap a),
+    sgEdges :: ![(Int, Int)],
+    sgPreds :: !(IM.IntMap IS.IntSet),
+    sgSuccs :: !(IM.IntMap IS.IntSet),
+    sgOutBytes :: !(IM.IntMap Int),
+    sgExtraBytes :: !(IM.IntMap Int)
+  }
+  deriving (Eq, Show)
+
+-- | Construct a 'SchedGraph' from indexed nodes, edge list @(u, v)@, and
+-- per-node output/extra scratch sizes.
+buildSchedGraph ::
+  [(Int, a, Int, Int)] -> -- ^ @(nodeId, payload, outBytes, extraBytes)@
+  [(Int, Int)] -> -- ^ Directed dependency edges @(producer, consumer)@
+  SchedGraph a
+buildSchedGraph items edges0 =
+  let nodes = IM.fromList [(i, a) | (i, a, _, _) <- items]
+      outB = IM.fromList [(i, ob) | (i, _, ob, _) <- items]
+      extB = IM.fromList [(i, eb) | (i, _, _, eb) <- items]
+      validEdges = [(u, v) | (u, v) <- edges0, u /= v, IM.member u nodes, IM.member v nodes]
+      preds =
+        foldl'
+          (\m (u, v) -> IM.insertWith IS.union v (IS.singleton u) m)
+          (IM.map (const IS.empty) nodes)
+          validEdges
+      succs =
+        foldl'
+          (\m (u, v) -> IM.insertWith IS.union u (IS.singleton v) m)
+          (IM.map (const IS.empty) nodes)
+          validEdges
+   in SchedGraph nodes validEdges preds succs outB extB
+
+-- | Deterministic Sethi-Ullman \/ greedy minimum-live-memory topological
+-- scheduler over any 'SchedGraph'. At each step, chooses the ready node that
+-- minimizes net live-memory growth (preferring nodes that free the most dead
+-- predecessors and have minimal extra scratch).
+greedyMinPeakOrder :: SchedGraph a -> [Int]
+greedyMinPeakOrder g =
+  let allIds = IM.keys (sgNodes g)
+      initRemPred = IM.map IS.size (sgPreds g)
+      initRemCons = IM.map IS.size (sgSuccs g)
+      initReady = IS.fromList [i | i <- allIds, IM.findWithDefault 0 i initRemPred == 0]
+      go ready remPred remCons acc
+        | IS.null ready = reverse acc
+        | otherwise =
+            let score i =
+                  let freed =
+                        sum
+                          [ IM.findWithDefault 0 p (sgOutBytes g)
+                            | p <- IS.toList (IM.findWithDefault IS.empty i (sgPreds g)),
+                              IM.findWithDefault 0 p remCons == 1
+                          ]
+                      born = IM.findWithDefault 0 i (sgOutBytes g)
+                      ext = IM.findWithDefault 0 i (sgExtraBytes g)
+                   in (born + ext - freed, ext, i)
+                best = snd $ minimum [(score i, i) | i <- IS.toList ready]
+                ready1 = IS.delete best ready
+                remCons' =
+                  foldl'
+                    (\m p -> IM.adjust (\c -> max 0 (c - 1)) p m)
+                    remCons
+                    (IS.toList (IM.findWithDefault IS.empty best (sgPreds g)))
+                (ready2, remPred') =
+                  foldl'
+                    ( \(r, rp) s ->
+                        let c' = max 0 (IM.findWithDefault 1 s rp - 1)
+                            rp' = IM.insert s c' rp
+                            r' = if c' == 0 then IS.insert s r else r
+                         in (r', rp')
+                    )
+                    (ready1, remPred)
+                    (IS.toList (IM.findWithDefault IS.empty best (sgSuccs g)))
+             in go ready2 remPred' remCons' (best : acc)
+   in go initReady initRemPred initRemCons []
+
+--------------------------------------------------------------------------------
+-- 3. Scheduled Stages & Unified Interval-Colored Buffer Slots
+--------------------------------------------------------------------------------
+
+stMultiOutEntries :: DimEnv -> STMultiCall n outs -> [(Digest, Int, Int)]
+stMultiOutEntries env (STMultiCall callD _ outs) = go 0 outs
   where
-    callD = smcDigest call
-    go :: forall os. Int -> STOutSpecs os -> [(Digest, Int, Int)]
+    go :: forall l os. Int -> STOutSpecs l os -> [(Digest, Int, Int)]
     go _ STONil = []
     go !k h@(STOCons {}) = goCons k h
-    goCons :: forall sh b rs. (TensorScalar b) => Int -> STOutSpecs ('(sh, b) ': rs) -> [(Digest, Int, Int)]
+    goCons :: forall l sh b rs. (TensorScalar b) => Int -> STOutSpecs l ('(sh, b) ': rs) -> [(Digest, Int, Int)]
     goCons !k (STOCons sh _ rest) =
       (stMultiOutDigest callD k, sixEvalSize env sh, sizeOf (undefined :: b)) : go (k + 1) rest
 
 -- | Compute @(outDigest, numElems, elemBytes)@ for every output of a
 -- multi-output 'KernelCall'.
-kernelOutEntries :: DimEnv -> KernelCall inSpecs outSpecs -> [(Digest, Int, Int)]
+kernelOutEntries :: DimEnv -> KernelCall n inSpecs outSpecs -> [(Digest, Int, Int)]
 kernelOutEntries env call = go 0 (kpOutShapes (kcSpec call))
   where
     callD = kcDigest call
@@ -154,16 +260,48 @@ data BufferSlot = BufferSlot
   deriving (Eq, Show)
 
 slotsPeakBytes :: [BufferSlot] -> Int
-slotsPeakBytes = foldl (\acc s -> max acc (bsOffsetBytes s + bsSizeBytes s)) 0
+slotsPeakBytes = foldl' (\acc s -> max acc (bsOffsetBytes s + bsSizeBytes s)) 0
 
-resolvePlanAlias :: Map.Map Digest Digest -> Digest -> Digest
-resolvePlanAlias aliases d =
-  case Map.lookup d aliases of
-    Just d' | d' /= d -> resolvePlanAlias aliases d'
-    _ -> d
+-- | Path-compressed lookup via 'DigestAliases'.
+resolvePlanAlias :: DigestAliases -> Digest -> Digest
+resolvePlanAlias = resolveDigestKey
+{-# INLINE resolvePlanAlias #-}
 
 align64 :: Int -> Int
 align64 n = if n <= 0 then 0 else ((n + 63) `div` 64) * 64
+
+-- | Single authoritative first-fit 64-byte-aligned linear-scan interval packer
+-- shared by contraction trees, wavefront schedules, and global scratchpad
+-- allocation. Input tuples are @(defTime, endTime, key, sizeBytes)@.
+packIntervalsGeneric ::
+  (Ord k) =>
+  [(Int, Int, k, Int)] ->
+  (Map.Map k Int, Int)
+packIntervalsGeneric reqs =
+  let sorted = sortOn (\(defT, _, k, _) -> (defT, k)) reqs
+      go [] _ acc peak = (acc, peak)
+      go ((defT, endT, k, sz) : rest) active acc peak =
+        let live = filter (\(_, _, e) -> e >= defT) active
+            off = findFreeOffset 0 sz (sortOn (\(o, _, _) -> o) live)
+            newPeak = max peak (off + sz)
+         in go rest ((off, off + sz, endT) : live) (Map.insert k off acc) newPeak
+      findFreeOffset cand _ [] = align64 cand
+      findFreeOffset cand sz ((o, oEnd, _) : more)
+        | align64 cand + sz <= o = align64 cand
+        | otherwise = findFreeOffset (max cand oEnd) sz more
+   in go sorted [] Map.empty 0
+
+packIntervals ::
+  [(Int, Int, Digest, Int, Int, Int)] ->
+  (Map.Map Digest BufferSlot, Int)
+packIntervals reqs =
+  let (offMap, peak) = packIntervalsGeneric [(d, e, dig, sz) | (d, e, dig, sz, _, _) <- reqs]
+      slotMap =
+        Map.fromList
+          [ (dig, BufferSlot dig (Map.findWithDefault 0 dig offMap) sz nE eB)
+            | (_, _, dig, sz, nE, eB) <- reqs
+          ]
+   in (slotMap, peak)
 
 -- | Exact post-order interval-colored scratchpad plan for all intermediate
 -- tensors inside a binary 'ContractionTree'. Dead child buffers are reclaimed
@@ -181,7 +319,7 @@ data ContractScratchPlan = ContractScratchPlan
 -- | Compute an exact reclaimed scratchpad layout for a 'ContractionTree'.
 -- Post-order traversal assigns each materialized non-root node a liveness
 -- interval @(defStep, parentStep)@ and packs them with 64-byte alignment via
--- 'packIntervals'.
+-- 'packIntervalsGeneric'.
 planContractScratch :: Hypergraph -> ContractionTree -> ContractScratchPlan
 planContractScratch hg rootTree =
   let verts = hgVerts hg
@@ -189,7 +327,6 @@ planContractScratch hg rootTree =
       spanBytes ls =
         let nOut = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 ls
          in align64 (nOut * elemB)
-      -- Post-order collect: returns (nextStep, mSelfStepAndSize, accIntervals)
       go :: Bool -> Int -> ContractionTree -> (Int, Maybe (Int, Int), [(Int, Int, Int, Int)])
       go isRoot st0 (CLeaf eid survLs) =
         let rawLs = maybe [] heLabels (IM.lookup eid (hgEdges hg))
@@ -203,27 +340,15 @@ planContractScratch hg rootTree =
             (st2, mR, ivsR) = go False st1 r
             parentStep = st2
             childIvs =
-              [ (defS, parentStep, defS, sz) | Just (defS, sz) <- [mL, mR] ]
+              [(defS, parentStep, defS, sz) | Just (defS, sz) <- [mL, mR]]
             allIvs = ivsL <> ivsR <> childIvs
             outSz = spanBytes (bsOutLabels m)
          in if isRoot
               then (parentStep + 1, Nothing, allIvs)
               else (parentStep + 1, Just (parentStep, outSz), allIvs)
       (_, _, rawIvs) = go True 0 rootTree
-      -- First-fit 64-byte aligned interval coloring over integer step IDs
-      sorted = sortOn (\(defI, _, _, _) -> defI) rawIvs
-      packStep [] _ acc peak = (acc, peak)
-      packStep ((defI, endI, nid, sz) : rest) active acc peak =
-        let live = filter (\(_, _, e) -> e >= defI) active
-            off = findFree 0 sz (sortOn (\(o, _, _) -> o) live)
-            newPeak = max peak (off + sz)
-         in packStep rest ((off, off + sz, endI) : live) (IM.insert nid off acc) newPeak
-      findFree cand _ [] = align64 cand
-      findFree cand sz ((o, oEnd, _) : more)
-        | align64 cand + sz <= o = align64 cand
-        | otherwise = findFree (max cand oEnd) sz more
-      (offMap, peakB) = packStep sorted [] IM.empty 0
-   in ContractScratchPlan offMap peakB
+      (offMap, peakB) = packIntervalsGeneric rawIvs
+   in ContractScratchPlan (IM.fromList (Map.toList offMap)) peakB
 
 -- | Operand source for a flattened 'ContractionTree' step: either an
 -- unmaterialized leaf operand ID (@rawLs == survLs@) or a materialized
@@ -255,11 +380,6 @@ data ContractWaveStep
 
 -- | Schedule a 'ContractionTree' into minimum-barrier bottom-up wavefronts and
 -- compute a wavefront-safe 64-byte-aligned scratchpad layout ('ContractScratchPlan').
--- Independent sibling subtrees execute in the same wave with disjoint scratch
--- buffers, and same-index elementwise 'CBinary' steps (@null (bsK meta)@ with
--- identical output label order) chain onto their producer's wave with 0 barriers
--- only when @canChainAfterRed nOut totalK@ confirms the producer uses the same
--- thread-per-output mapping as the downstream elementwise consumer.
 planContractWavefrontWith ::
   (Int -> Int -> Bool) ->
   Hypergraph ->
@@ -271,7 +391,6 @@ planContractWavefrontWith canChainAfterRed hg rootTree =
       spanBytes ls =
         let nOut = foldr (\v acc -> acc * IM.findWithDefault 1 v verts) 1 ls
          in align64 (nOut * elemB)
-      -- Post-order traversal assigning exact post-order step IDs 0, 1, ...
       go ::
         Bool ->
         Int ->
@@ -313,35 +432,21 @@ planContractWavefrontWith canChainAfterRed hg rootTree =
             mMat = if isRoot then Nothing else Just (parentStep, myW, outSz, myCanChain)
          in (parentStep + 1, CStepBuf parentStep (bsOutLabels meta), mMat, ivsL <> ivsR <> childIvs, stepsL <> stepsR <> [step])
       (_, _, _, rawIvs, allSteps) = go True 0 rootTree
-      -- Pack intervals over wave numbers so concurrent same-wave steps get strictly disjoint scratch buffers
-      sortedIvs = sortOn (\(defW, _, nid, _) -> (defW, nid)) rawIvs
-      packStep [] _ acc peak = (acc, peak)
-      packStep ((defW, endW, nid, sz) : rest) active acc peak =
-        let live = filter (\(_, _, e) -> e >= defW) active
-            off = findFree 0 sz (sortOn (\(o, _, _) -> o) live)
-            newPeak = max peak (off + sz)
-         in packStep rest ((off, off + sz, endW) : live) (IM.insert nid off acc) newPeak
-      findFree cand _ [] = align64 cand
-      findFree cand sz ((o, oEnd, _) : more)
-        | align64 cand + sz <= o = align64 cand
-        | otherwise = findFree (max cand oEnd) sz more
-      (offMap, peakB) = packStep sortedIvs [] IM.empty 0
-      -- Group steps by wave while preserving post-order step ID order within each wave
+      (offMap, peakB) = packIntervalsGeneric rawIvs
       waveMap =
-        foldl
+        foldl'
           (\mp st -> IM.insertWith (\new old -> old <> new) (cwsWave st) [st] mp)
           IM.empty
           allSteps
-   in (ContractScratchPlan offMap peakB, map snd (IM.toAscList waveMap))
+   in (ContractScratchPlan (IM.fromList (Map.toList offMap)) peakB, map snd (IM.toAscList waveMap))
 
 planContractWavefront :: Bool -> Hypergraph -> ContractionTree -> (ContractScratchPlan, [[ContractWaveStep]])
 planContractWavefront allowElwiseAfterContract =
   planContractWavefrontWith (\_ _ -> allowElwiseAfterContract)
 
 -- | Maximum element count across all materialized leaves, intermediates, and
--- root output of a 'ContractionTree' (used to allow multi-step small
--- contractions to execute inside @blockIdx.x == 0@ with fast @syncBlock@).
-contractTreeMaxElems :: Hypergraph -> ContractSpec i a -> ContractionTree -> Int
+-- root output of a 'ContractionTree'.
+contractTreeMaxElems :: Hypergraph -> ContractSpec n i a -> ContractionTree -> Int
 contractTreeMaxElems hg spec = go True
   where
     verts = hgVerts hg
@@ -356,8 +461,7 @@ contractTreeMaxElems hg spec = go True
         max (sizeOfLs (bsOutLabels meta)) (max (go False l) (go False r))
 
 -- | Compute the exact internal scratch bytes needed while executing a binary
--- 'ContractionTree' with dead-buffer reclamation (safe for both DFS post-order
--- and bottom-up wavefront execution, excluding the final root output).
+-- 'ContractionTree' with dead-buffer reclamation.
 contractInternalScratchBytes :: Hypergraph -> ContractionTree -> Int
 contractInternalScratchBytes hg tr =
   max
@@ -367,15 +471,8 @@ contractInternalScratchBytes hg tr =
 -- | Destination-Passing Style (DPS) & copy-elimination plan for top-level
 -- 'STNewMTab' allocations in a 'TensorST' block.
 data STMTabPlan = STMTabPlan
-  { -- | Top-level 'MTab' IDs that are NEVER written anywhere in the block
-    -- (and not aliased to a direct output): read directly from contiguous
-    -- 'initNode' with zero copy and zero scratch!
-    stmpReadOnlyIds :: !IS.IntSet,
-    -- | Top-level 'MTab' IDs that are unconditionally overwritten across every
-    -- element before their first read: skip the initial zero/copy fill loop!
+  { stmpReadOnlyIds :: !IS.IntSet,
     stmpSkipInitIds :: !IS.IntSet,
-    -- | Top-level 'MTab' IDs mapped directly to a final output digest buffer
-    -- (eliminates BOTH scratch allocation AND trailing 'copyFrozenMTab'!).
     stmpDirectOutIds :: !(IM.IntMap Digest)
   }
   deriving (Eq, Show)
@@ -384,25 +481,22 @@ emptySTMTabPlan :: STMTabPlan
 emptySTMTabPlan = STMTabPlan IS.empty IS.empty IM.empty
 
 -- | Map each unique frozen 'MTab' ID in an 'STMultiCall' to its output digest.
--- Any ID returned more than once is omitted so it is never aliased to two
--- distinct output buffers.
-stMultiDirectOutMap :: Digest -> STOutSpecs outs -> IM.IntMap Digest
+stMultiDirectOutMap :: forall n outs. Digest -> STOutSpecs n outs -> IM.IntMap Digest
 stMultiDirectOutMap callD outs0 =
   let pairs = go 0 outs0
       counts = foldl' (\m (rid, _) -> IM.insertWith (+) rid (1 :: Int) m) IM.empty pairs
    in IM.fromList [(rid, dig) | (rid, dig) <- pairs, IM.lookup rid counts == Just 1]
   where
-    go :: forall os. Int -> STOutSpecs os -> [(Int, Digest)]
+    go :: forall os. Int -> STOutSpecs n os -> [(Int, Digest)]
     go _ STONil = []
-    go !k (STOCons _ rid rest) = (rid, stMultiOutDigest callD k) : go (k + 1) rest
+    go !k (STOCons _ rid rest) = (nameId rid, stMultiOutDigest callD k) : go (k + 1) rest
 
 -- | Analyze top-level 'STNewMTab' statements in @stms@ for zero-copy read-only
 -- aliasing, overwrite-before-read init elision, and direct-output DPS aliasing.
-analyzeSTMTabPlan :: [STStmt] -> IM.IntMap Digest -> STMTabPlan
+analyzeSTMTabPlan :: forall n. [STStmt n] -> IM.IntMap Digest -> STMTabPlan
 analyzeSTMTabPlan stms directOutCand =
-  let -- Top-level MTab allocations (only those allocated exactly once at top-level)
-      topAllocs = [(tid, dig) | STNewMTab tid _ _ <- stms, let dig = tid]
-      allocCounts = foldl' (\m (tid, _) -> IM.insertWith (+) tid (1 :: Int) m) IM.empty topAllocs
+  let topAllocs = [nameId tid | STNewMTab tid _ _ <- stms]
+      allocCounts = foldl' (\m tid -> IM.insertWith (+) tid (1 :: Int) m) IM.empty topAllocs
       uniqueTopIds = IS.fromList [tid | (tid, c) <- IM.toList allocCounts, c == 1]
       writtenIds = collectWritten stms
       directOuts = IM.filterWithKey (\tid _ -> IS.member tid uniqueTopIds) directOutCand
@@ -417,77 +511,42 @@ analyzeSTMTabPlan stms directOutCand =
           stmpDirectOutIds = directOuts
         }
   where
-    collectWritten :: [STStmt] -> IS.IntSet
+    collectWritten :: forall m. [STStmt m] -> IS.IntSet
     collectWritten = foldl' (\acc s -> IS.union acc (stmtWritten s)) IS.empty
 
-    stmtWritten :: STStmt -> IS.IntSet
+    stmtWritten :: forall m. STStmt m -> IS.IntSet
     stmtWritten = \case
-      STWriteMTab tid _ _ _ -> IS.singleton tid
-      STAtomicAddMTab tid _ _ _ -> IS.singleton tid
-      STContractUpdate _ _ _ _ sliceC _ -> IS.singleton (smsTabId sliceC)
+      STWriteMTab tid _ _ _ -> IS.singleton (nameId tid)
+      STAtomicAddMTab tid _ _ _ -> IS.singleton (nameId tid)
+      STContractUpdate _ _ _ _ sliceC _ -> IS.singleton (nameId (smsTabId sliceC))
       STFor _ _ body -> collectWritten body
       STParFor _ _ body -> collectWritten body
       STWhile _ body -> collectWritten body
       STWhen _ body -> collectWritten body
       _ -> IS.empty
 
-    exprReadsTid :: Int -> RawExpr b -> Bool
-    exprReadsTid tid = goE
-      where
-        goE :: RawExpr c -> Bool
-        goE = \case
-          EReadMTab _ t _ ix -> t == tid || goIx ix
-          EOrd _ ix -> goIx ix
-          EUnOp _ _ x -> goE x
-          EBinOp _ _ x y -> goE x || goE y
-          ECmp _ _ x y -> goE x || goE y
-          ESelect _ c t f -> goE c || goE t || goE f
-          EIf _ c t f -> goE c || goE t || goE f
-          ELet _ _ r b -> goE r || goE b
-          ECast _ x -> goE x
-          ERealPart _ x -> goE x
-          EImagPart _ x -> goE x
-          EMkComplex _ r i -> goE r || goE i
-          EIndex _ _ ix -> goIx ix
-          EReduce _ _ _ _ b -> goE b
-          EScalarPrim _ _ args -> goH args
-          EAnnotate _ _ x -> goE x
-          ERunSTScalar _ (STProgram body r) -> stmtsReadTid tid body || goE r
-          EGuardedAffine _ _ ix _ b -> goIx ix || goE b
-          _ -> False
-        goH :: HExprArgs ts -> Bool
-        goH HANil = False
-        goH (HACons e rest) = goE e || goH rest
-        goIx :: IxExpr k -> Bool
-        goIx = \case
-          RIxPair a b -> goIx a || goIx b
-          RIxFst p -> goIx p
-          RIxSnd p -> goIx p
-          RIxInL _ a -> goIx a
-          RIxInR _ b -> goIx b
-          RIxTag _ a -> goIx a
-          RIxUntag a -> goIx a
-          RIxApplyIso _ a -> goIx a
-          RIxApplyPrism _ a -> goIx a
-          RIxFromOrd _ e -> goE e
-          _ -> False
+    exprReadsTid :: forall m b. Int -> RawExpr m b -> Bool
+    exprReadsTid tid e = IS.member tid (esReadMTabs (analyzeExprSummary Map.empty e))
 
-    sliceReadsTid :: Int -> STMTabSlice c -> Bool
+    ixReadsTid :: forall m k. Int -> RawIx m k -> Bool
+    ixReadsTid tid ix = IS.member tid (esReadMTabs (analyzeIxSummary Map.empty ix))
+
+    sliceReadsTid :: forall m c. Int -> STMTabSlice m c -> Bool
     sliceReadsTid tid sl =
-      smsTabId sl == tid
+      nameId (smsTabId sl) == tid
         || exprReadsTid tid (smsRowOff sl)
         || exprReadsTid tid (smsColOff sl)
         || exprReadsTid tid (smsRows sl)
         || exprReadsTid tid (smsCols sl)
         || exprReadsTid tid (smsRowStride sl)
 
-    stmtReadsTid :: Int -> STStmt -> Bool
+    stmtReadsTid :: forall m. Int -> STStmt m -> Bool
     stmtReadsTid tid = \case
       STNewRef _ e -> exprReadsTid tid e
       STWriteRef _ e -> exprReadsTid tid e
       STNewMTab _ _ _ -> False
       STWriteMTab _ _ ix e -> ixReadsTid tid ix || exprReadsTid tid e
-      STAtomicAddMTab t _ ix e -> t == tid || ixReadsTid tid ix || exprReadsTid tid e
+      STAtomicAddMTab t _ ix e -> nameId t == tid || ixReadsTid tid ix || exprReadsTid tid e
       STFor _ _ body -> stmtsReadTid tid body
       STParFor _ _ body -> stmtsReadTid tid body
       STWhile c body -> exprReadsTid tid c || stmtsReadTid tid body
@@ -496,25 +555,25 @@ analyzeSTMTabPlan stms directOutCand =
       STContractUpdate _ _ sA sB sC _ ->
         sliceReadsTid tid sA || sliceReadsTid tid sB || sliceReadsTid tid sC
 
-    stmtsReadTid :: Int -> [STStmt] -> Bool
+    stmtsReadTid :: forall m. Int -> [STStmt m] -> Bool
     stmtsReadTid tid = any (stmtReadsTid tid)
 
-    isFullVarIx :: Int -> IxExpr k -> Bool
+    isFullVarIx :: Int -> RawIx m k -> Bool
     isFullVarIx v = \case
-      RIxVar v' _ -> v == v'
-      RIxPair (RIxFst (RIxVar v1 _)) (RIxSnd (RIxVar v2 _)) -> v1 == v && v2 == v
+      RIxVar v' _ -> nameId v' == v
+      RIxPair (RIxFst (RIxVar v1 _)) (RIxSnd (RIxVar v2 _)) -> nameId v1 == v && nameId v2 == v
       _ -> False
 
-    isFullPairIx :: Int -> Int -> IxExpr k -> Bool
+    isFullPairIx :: Int -> Int -> RawIx m k -> Bool
     isFullPairIx v1 v2 = \case
-      RIxPair (RIxVar a _) (RIxVar b _) -> a == v1 && b == v2
+      RIxPair (RIxVar a _) (RIxVar b _) -> nameId a == v1 && nameId b == v2
       _ -> False
 
-    bodyOverwritesFull1D :: Int -> Int -> [STStmt] -> Bool
+    bodyOverwritesFull1D :: forall m. Int -> Int -> [STStmt m] -> Bool
     bodyOverwritesFull1D _ _ [] = False
     bodyOverwritesFull1D tid v (s : rest) = case s of
       STWriteMTab t _ ix valE
-        | t == tid ->
+        | nameId t == tid ->
             not (exprReadsTid tid valE)
               && not (ixReadsTid tid ix)
               && isFullVarIx v ix
@@ -522,11 +581,11 @@ analyzeSTMTabPlan stms directOutCand =
         | stmtReadsTid tid s || IS.member tid (stmtWritten s) -> False
         | otherwise -> bodyOverwritesFull1D tid v rest
 
-    bodyOverwritesFull2D :: Int -> Int -> Int -> [STStmt] -> Bool
+    bodyOverwritesFull2D :: forall m. Int -> Int -> Int -> [STStmt m] -> Bool
     bodyOverwritesFull2D _ _ _ [] = False
     bodyOverwritesFull2D tid v1 v2 (s : rest) = case s of
       STWriteMTab t _ ix valE
-        | t == tid ->
+        | nameId t == tid ->
             not (exprReadsTid tid valE)
               && not (ixReadsTid tid ix)
               && isFullPairIx v1 v2 ix
@@ -534,15 +593,13 @@ analyzeSTMTabPlan stms directOutCand =
         | stmtReadsTid tid s || IS.member tid (stmtWritten s) -> False
         | otherwise -> bodyOverwritesFull2D tid v1 v2 rest
 
-    -- Check whether @body@ writes every static channel @0 .. k-1@ of
-    -- @RIxPair (RIxVar v _) (RIxConst c _)@ before any read of @tid@.
-    bodyOverwritesAllChannels :: Int -> Int -> Int -> [STStmt] -> Bool
+    bodyOverwritesAllChannels :: forall m. Int -> Int -> Int -> [STStmt m] -> Bool
     bodyOverwritesAllChannels tid v k = go IS.empty
       where
         go seen [] = IS.size seen == k
         go seen (s : rest) = case s of
           STWriteMTab t _ ix valE
-            | t == tid ->
+            | nameId t == tid ->
                 if exprReadsTid tid valE || ixReadsTid tid ix
                   then False
                   else case ix of
@@ -555,76 +612,62 @@ analyzeSTMTabPlan stms directOutCand =
             | stmtReadsTid tid s || IS.member tid (stmtWritten s) -> False
             | otherwise -> go seen rest
 
-    ixReadsTid :: Int -> IxExpr k -> Bool
-    ixReadsTid tid = \case
-      RIxPair a b -> ixReadsTid tid a || ixReadsTid tid b
-      RIxFst p -> ixReadsTid tid p
-      RIxSnd p -> ixReadsTid tid p
-      RIxInL _ a -> ixReadsTid tid a
-      RIxInR _ b -> ixReadsTid tid b
-      RIxTag _ a -> ixReadsTid tid a
-      RIxUntag a -> ixReadsTid tid a
-      RIxApplyIso _ a -> ixReadsTid tid a
-      RIxApplyPrism _ a -> ixReadsTid tid a
-      RIxFromOrd _ e -> exprReadsTid tid e
-      _ -> False
-
-    overwrittenBeforeRead :: forall sh. Int -> SIx sh -> [STStmt] -> Bool
+    overwrittenBeforeRead :: forall m sh. Int -> SIx sh -> [STStmt m] -> Bool
     overwrittenBeforeRead _ _ [] = False
     overwrittenBeforeRead tid sh (s : rest) = case s of
       STParFor sh' v body
-        | isJust (eqSIx sh sh') -> bodyOverwritesFull1D tid v body
+        | isJust (eqSIx sh sh') -> bodyOverwritesFull1D tid (binderId v) body
         | SIxProd a b <- sh,
           isJust (eqSIx a sh'),
           Just k <- sixStaticSize b,
           k >= 1 && k <= 16 ->
-            bodyOverwritesAllChannels tid v k body
+            bodyOverwritesAllChannels tid (binderId v) k body
       STFor sh' v body
-        | isJust (eqSIx sh sh') -> bodyOverwritesFull1D tid v body
+        | isJust (eqSIx sh sh') -> bodyOverwritesFull1D tid (binderId v) body
         | SIxProd a b <- sh,
           isJust (eqSIx a sh'),
           Just k <- sixStaticSize b,
           k >= 1 && k <= 16 ->
-            bodyOverwritesAllChannels tid v k body
+            bodyOverwritesAllChannels tid (binderId v) k body
       STParFor s1 v1 [STFor s2 v2 body]
         | SIxProd a b <- sh, isJust (eqSIx a s1), isJust (eqSIx b s2) ->
-            bodyOverwritesFull2D tid v1 v2 body
+            bodyOverwritesFull2D tid (binderId v1) (binderId v2) body
       STFor s1 v1 [STFor s2 v2 body]
         | SIxProd a b <- sh, isJust (eqSIx a s1), isJust (eqSIx b s2) ->
-            bodyOverwritesFull2D tid v1 v2 body
+            bodyOverwritesFull2D tid (binderId v1) (binderId v2) body
       STParFor s1 v1 [STParFor s2 v2 body]
         | SIxProd a b <- sh, isJust (eqSIx a s1), isJust (eqSIx b s2) ->
-            bodyOverwritesFull2D tid v1 v2 body
+            bodyOverwritesFull2D tid (binderId v1) (binderId v2) body
       _
         | stmtReadsTid tid s || IS.member tid (stmtWritten s) -> False
         | otherwise -> overwrittenBeforeRead tid sh rest
 
-    collectSkipInit :: IS.IntSet -> [STStmt] -> IS.IntSet
+    collectSkipInit :: IS.IntSet -> [STStmt n] -> IS.IntSet
     collectSkipInit _ [] = IS.empty
     collectSkipInit validIds (s : rest) =
       let tailSet = collectSkipInit validIds rest
        in case s of
             STNewMTab tid sh _
-              | IS.member tid validIds,
-                overwrittenBeforeRead tid sh rest ->
-                  IS.insert tid tailSet
+              | let t = nameId tid,
+                IS.member t validIds,
+                overwrittenBeforeRead t sh rest ->
+                  IS.insert t tailSet
             _ -> tailSet
 
 -- | Recursively compute exact 64-byte-aligned scratchpad bytes required by all
--- 'STNewMTab' allocations inside a list of 'STStmt's (including nested
--- 'STFor', 'STWhile', and 'STWhen' blocks, using exact element sizes).
-stStmtsExtraBytes :: DimEnv -> [STStmt] -> Int
+-- 'STNewMTab' allocations inside a list of 'STStmt's.
+stStmtsExtraBytes :: DimEnv -> [STStmt n] -> Int
 stStmtsExtraBytes env = stStmtsExtraBytesWithSkip env IS.empty
 
 -- | Like 'stStmtsExtraBytes', skipping top-level 'STNewMTab' allocations whose
--- IDs are in @skipTopIds@ (e.g., direct-output DPS aliased or read-only
--- zero-copy 'MTab's).
-stStmtsExtraBytesWithSkip :: DimEnv -> IS.IntSet -> [STStmt] -> Int
+-- IDs are in @skipTopIds@.
+stStmtsExtraBytesWithSkip :: DimEnv -> IS.IntSet -> [STStmt n] -> Int
 stStmtsExtraBytesWithSkip env skipTopIds = sum . map goTop
   where
+    goTop :: STStmt m -> Int
     goTop = \case
-      STNewMTab tid s (_ :: RawNode j b)
-        | IS.member tid skipTopIds -> 0
+      STNewMTab tid s (_ :: RawNode m j b)
+        | IS.member (nameId tid) skipTopIds -> 0
         | otherwise -> align64 (sixEvalSize env s * sizeOf (undefined :: b))
       STFor _ _ body -> stStmtsExtraBytes env body
       STWhile _ body -> stStmtsExtraBytes env body
@@ -633,8 +676,7 @@ stStmtsExtraBytesWithSkip env skipTopIds = sum . map goTop
       _ -> 0
 
 -- | Compute exact 64-byte-aligned scratchpad bytes required for multi-block
--- associative scan (double buffer + recursive block-total/prefix pyramid)
--- assuming block capacity @>= 4@.
+-- associative scan.
 assocScanScratchBytes :: Int -> Int -> Int
 assocScanScratchBytes accElemBytes nElems
   | nElems <= 0 = 0
@@ -649,9 +691,7 @@ assocScanScratchBytes accElemBytes nElems
        in base + goBlocks ((nElems + 3) `div` 4)
 
 -- | Exact 64-byte-aligned scratchpad bytes required for CPU 2-pass parallel
--- associative scan (at most 32 chunk totals when @not preHasManifest@, or
--- @nElems@ accumulator buffer + 64 chunk totals when @preHasManifest@),
--- instead of CUDA's 4-way pyramid scratch.
+-- associative scan.
 assocScanCPUScratchBytes :: Bool -> Int -> Int -> Int
 assocScanCPUScratchBytes preHasManifest accElemBytes nElems
   | nElems < 2 = 0
@@ -659,7 +699,7 @@ assocScanCPUScratchBytes preHasManifest accElemBytes nElems
   | otherwise = align64 (nElems * accElemBytes) + align64 (65 * accElemBytes)
 
 -- | Base extra scratchpad bytes needed for an 'NIterate' stage's ping-pong
--- buffers and @tBox@ (exact sub-plan scratch is computed by 'planClusterIterate').
+-- buffers and @tBox@.
 iterateExtraBytes ::
   (TensorScalar a) =>
   PlanConfig ->
@@ -667,7 +707,7 @@ iterateExtraBytes ::
   SIx st ->
   SIx diag ->
   Int ->
-  RawNode (IxSum st diag) a ->
+  RawNode VoidS (IxSum st diag) a ->
   Int
 iterateExtraBytes _ env st diag elemB _ =
   let stSize = sixEvalSize env st
@@ -675,10 +715,8 @@ iterateExtraBytes _ env st diag elemB _ =
       bufBytes = align64 (max 1 (stSize + diagSize) * elemB)
    in 2 * bufBytes + 64
 
--- | Compute extra internal scratchpad bytes needed inside a stage (e.g. local
--- 'MTab' buffers inside 'NRunST', or intermediate contraction tensors inside
--- 'NContract').
-stageExtraBytes :: forall i a. (TensorScalar a) => DimEnv -> RawNode i a -> Maybe ContractionTree -> Int
+-- | Compute extra internal scratchpad bytes needed inside a stage.
+stageExtraBytes :: forall n i a. (TensorScalar a) => DimEnv -> RawNode n i a -> Maybe ContractionTree -> Int
 stageExtraBytes env node mTree = case node of
   NContract _ _ spec ->
     case mTree of
@@ -686,8 +724,8 @@ stageExtraBytes env node mTree = case node of
       Nothing -> 0
   NRunST _ _ (STProgram stms _) ->
     stStmtsExtraBytes env stms
-  NRunSTOut _ call _ ->
-    stStmtsExtraBytes env (smcStmts call)
+  NRunSTOut _ (STMultiCall _ stms _) _ ->
+    stStmtsExtraBytes env stms
   NAssocScan _ ms s _ ->
     assocScanScratchBytes (monoidSpecAccBytes ms) (sixEvalSize env s)
   NKernelPrim _ call _ ->
@@ -697,208 +735,181 @@ stageExtraBytes env node mTree = case node of
   _ -> 0
 
 --------------------------------------------------------------------------------
--- 3. Post-Order DAG Traversal & Linear-Scan Interval Coloring
+-- 4. Memoized DAG Queries (`exprReadsDigestOnlyAtVar`, `collectNodeInputNames`)
 --------------------------------------------------------------------------------
 
-packIntervals ::
-  [(Int, Int, Digest, Int, Int, Int)] ->
-  (Map.Map Digest BufferSlot, Int)
-packIntervals reqs =
-  let sorted = sortOn (\(defI, _, _, _, _, _) -> defI) reqs
-      go [] _ acc peak = (acc, peak)
-      go ((defI, endI, dig, sz, nE, eB) : rest) active acc peak =
-        -- Evict intervals whose lifetime ended strictly before defI
-        let live = filter (\(_, _, e) -> e >= defI) active
-            -- Find lowest 64-byte-aligned offset not overlapping any live [off, off+len)
-            off = findFreeOffset 0 sz (sortOn (\(o, _, _) -> o) live)
-            slot = BufferSlot dig off sz nE eB
-            newPeak = max peak (off + sz)
-         in go rest ((off, off + sz, endI) : live) (Map.insert dig slot acc) newPeak
-      findFreeOffset cand _ [] = align64 cand
-      findFreeOffset cand sz ((o, oEnd, _) : more)
-        | align64 cand + sz <= o = align64 cand
-        | otherwise = findFreeOffset (max cand oEnd) sz more
-   in go sorted [] Map.empty 0
-
--- | Repack intermediate scratchpad slots of a 'ScheduledPlan' by true-RAW
--- wavefront intervals rather than DFS post-order step indices, eliminating
--- false WAR \/ WAW slot-reuse hazards between independent parallel branches
--- inside cooperative single-kernel GPU execution. Also recursively repacks
--- nested 'NIterate' step plans and updates 'stExtraScratch' accordingly.
-exprReadsDigestOnlyAtVar :: Map.Map Digest Digest -> Digest -> Int -> RawExpr a -> Bool
-exprReadsDigestOnlyAtVar aliases targetDig ixVar = goE
+-- | Memoized check that every read of @targetDig@ (modulo @aliases@) inside
+-- @expr@ occurs solely as @EIndex target (RIxVar ixVar _)@ outside nested
+-- reductions or ST blocks.
+exprReadsDigestOnlyAtVar ::
+  DigestAliases ->
+  Digest ->
+  Name IxR n ->
+  RawExpr n a ->
+  Bool
+exprReadsDigestOnlyAtVar aliases targetDig ixVar =
+  runIdentity . runMemoDagExpr id alg True
   where
-    resolveA = resolvePlanAlias aliases
-    goH :: HExprArgs ts -> Bool
-    goH HANil = True
-    goH (HACons e rest) = goE e && goH rest
-    ixHasNoTarget :: IxExpr k -> Bool
-    ixHasNoTarget = \case
-      RIxPair a b -> ixHasNoTarget a && ixHasNoTarget b
-      RIxFst p -> ixHasNoTarget p
-      RIxSnd p -> ixHasNoTarget p
-      RIxInL _ a -> ixHasNoTarget a
-      RIxInR _ b -> ixHasNoTarget b
-      RIxTag _ a -> ixHasNoTarget a
-      RIxUntag a -> ixHasNoTarget a
-      RIxApplyIso _ a -> ixHasNoTarget a
-      RIxApplyPrism _ a -> ixHasNoTarget a
-      RIxFromOrd _ e -> exprHasNoTarget e
-      _ -> True
-    exprHasNoTarget :: RawExpr b -> Bool
-    exprHasNoTarget = \case
-      EIndex _ n ix -> resolveA (rawNodeDigest n) /= targetDig && ixHasNoTarget ix
-      EOrd _ ix -> ixHasNoTarget ix
-      EUnOp _ _ x -> exprHasNoTarget x
-      EBinOp _ _ x y -> exprHasNoTarget x && exprHasNoTarget y
-      ECmp _ _ x y -> exprHasNoTarget x && exprHasNoTarget y
-      ESelect _ c t f -> exprHasNoTarget c && exprHasNoTarget t && exprHasNoTarget f
-      EIf _ c t f -> exprHasNoTarget c && exprHasNoTarget t && exprHasNoTarget f
-      ELet _ _ r b -> exprHasNoTarget r && exprHasNoTarget b
-      ECast _ x -> exprHasNoTarget x
-      ERealPart _ x -> exprHasNoTarget x
-      EImagPart _ x -> exprHasNoTarget x
-      EMkComplex _ r i -> exprHasNoTarget r && exprHasNoTarget i
-      EReduce _ _ _ _ b -> exprHasNoTarget b
-      EScalarPrim _ _ args -> hNoTarget args
-      EAnnotate _ _ x -> exprHasNoTarget x
-      EReadMTab _ _ _ ix -> ixHasNoTarget ix
-      ERunSTScalar {} -> False
-      EGuardedAffine _ _ ix _ b -> ixHasNoTarget ix && exprHasNoTarget b
-      _ -> True
-    hNoTarget :: HExprArgs ts -> Bool
-    hNoTarget HANil = True
-    hNoTarget (HACons e rest) = exprHasNoTarget e && hNoTarget rest
-    goE :: RawExpr b -> Bool
-    goE = \case
-      EIndex _ n ix
-        | resolveA (rawNodeDigest n) == targetDig ->
-            case ix of
-              RIxVar v _ -> v == ixVar
-              _ -> False
-        | otherwise -> ixHasNoTarget ix
-      EOrd _ ix -> ixHasNoTarget ix
-      EUnOp _ _ x -> goE x
-      EBinOp _ _ x y -> goE x && goE y
-      ECmp _ _ x y -> goE x && goE y
-      ESelect _ c t f -> goE c && goE t && goE f
-      EIf _ c t f -> goE c && goE t && goE f
-      ELet _ _ r b -> goE r && goE b
-      ECast _ x -> goE x
-      ERealPart _ x -> goE x
-      EImagPart _ x -> goE x
-      EMkComplex _ r i -> goE r && goE i
-      EReduce _ _ _ _ b -> exprHasNoTarget b
-      EScalarPrim _ _ args -> goH args
-      EAnnotate _ _ x -> goE x
-      EReadMTab _ _ _ ix -> ixHasNoTarget ix
-      ERunSTScalar {} -> False
-      EGuardedAffine _ _ ix _ b -> ixHasNoTarget ix && goE b
-      _ -> True
+    targetCanon = resolveDigestKey aliases targetDig
+    targetVarId = nameId ixVar
+    alg :: forall s m. (Monad m) => DagFoldAlg s Bool Bool m
+    alg =
+      DagFoldAlg
+        { dfNode = \_ _ _ -> pure True,
+          dfIx = \rec _ ix -> case ix of
+            RIxPair a b -> (&&) <$> recIx rec False a <*> recIx rec False b
+            RIxFst p -> recIx rec False p
+            RIxSnd p -> recIx rec False p
+            RIxInL _ a -> recIx rec False a
+            RIxInR _ b -> recIx rec False b
+            RIxTag _ a -> recIx rec False a
+            RIxUntag a -> recIx rec False a
+            RIxApplyIso _ a -> recIx rec False a
+            RIxApplyPrism _ a -> recIx rec False a
+            RIxFromOrd _ e -> recExpr rec False e
+            _ -> pure True,
+          dfExpr = \rec allowDirect e -> case e of
+            EIndex _ n ix
+              | resolveDigestKey aliases (rawNodeDigest n) == targetCanon ->
+                  if not allowDirect
+                    then pure False
+                    else case ix of
+                      RIxVar v _ -> pure (nameId v == targetVarId)
+                      _ -> pure False
+              | otherwise -> recIx rec False ix
+            EOrd _ ix -> recIx rec False ix
+            EUnOp _ _ x -> recExpr rec allowDirect x
+            EBinOp _ _ x y -> (&&) <$> recExpr rec allowDirect x <*> recExpr rec allowDirect y
+            ECmp _ _ x y -> (&&) <$> recExpr rec allowDirect x <*> recExpr rec allowDirect y
+            ESelect _ c t f -> do
+              okC <- recExpr rec allowDirect c
+              okT <- recExpr rec allowDirect t
+              okF <- recExpr rec allowDirect f
+              pure (okC && okT && okF)
+            EIf _ c t f -> do
+              okC <- recExpr rec allowDirect c
+              okT <- recExpr rec allowDirect t
+              okF <- recExpr rec allowDirect f
+              pure (okC && okT && okF)
+            ELet _ _ r b -> (&&) <$> recExpr rec allowDirect r <*> recExpr rec allowDirect b
+            ECast _ x -> recExpr rec allowDirect x
+            ERealPart _ x -> recExpr rec allowDirect x
+            EImagPart _ x -> recExpr rec allowDirect x
+            EMkComplex _ r i -> (&&) <$> recExpr rec allowDirect r <*> recExpr rec allowDirect i
+            EReduce _ _ _ _ b -> recExpr rec False b
+            EScalarPrim _ _ args -> goH rec allowDirect args
+            EAnnotate _ _ x -> recExpr rec allowDirect x
+            EReadMTab _ _ _ ix -> recIx rec False ix
+            ERunSTScalar {} -> pure False
+            EGuardedAffine _ _ ix _ b -> (&&) <$> recIx rec False ix <*> recExpr rec allowDirect b
+            _ -> pure True
+        }
+    goH :: forall s m n0 ts. (Monad m) => DagRec s Bool Bool m -> Bool -> HExprArgs n0 ts -> m Bool
+    goH _ _ HANil = pure True
+    goH rec allowDirect (HACons e rest) =
+      (&&) <$> recExpr rec allowDirect e <*> goH rec allowDirect rest
 
--- | Collect all non-'NInput' buffer 'Digest's directly read by a 'SomeStage',
--- resolving zero-copy aliases in @aliases@.
-collectNodeInputNames :: RawNode i a -> Set.Set Text.Text
-collectNodeInputNames root =
-  snd (execState (goNode root) (Set.empty, Set.empty))
+-- | Memoized collection of all external 'NInput' names referenced by a DAG.
+-- Memoizes BOTH 'RawNode' and 'RawExpr' via 'runMemoDagNode'.
+collectNodeInputNames :: RawNode n i a -> Set.Set Text.Text
+collectNodeInputNames = runIdentity . runMemoDagNode id alg ()
   where
-    goNode :: forall j b. RawNode j b -> State (Set.Set Digest, Set.Set Text.Text) ()
-    goNode n = do
-      let d = rawNodeDigest n
-      seen <- gets (Set.member d . fst)
-      if seen
-        then pure ()
-        else do
-          modify' (\(vis, ins) -> (Set.insert d vis, ins))
-          case n of
-            NInput _ nm _ -> modify' (\(vis, ins) -> (vis, Set.insert nm ins))
-            NFor _ _ _ body -> goExpr body
-            NReindex _ _ inner -> goNode inner
-            NScatter _ _ _ _ _ ix valE -> goIx ix >> goExpr valE
-            NRunAccum _ _ _ (AccumProgram stms) -> mapM_ goAcc stms
-            NRunST _ _ (STProgram stms _) -> mapM_ goST stms
-            NRunSTOut _ call _ -> mapM_ goST (smcStmts call)
-            NScan _ _ initE xs _ _ stepE -> goExpr initE >> goNode xs >> goExpr stepE
-            NAssocScan _ _ _ xs -> goNode xs
-            NContract _ _ spec -> mapM_ (\(ContractOperand opN _) -> goNode opN) (csOperands spec)
-            NKernelPrim _ call _ -> goHNodes (kcArgs call)
+    alg :: forall s m. (Monad m) => DagFoldAlg s () (Set.Set Text.Text) m
+    alg =
+      DagFoldAlg
+        { dfNode = \rec () n -> case n of
+            NInput _ nm _ -> pure (Set.singleton nm)
+            NFor _ _ _ body -> recExpr rec () body
+            NReindex _ _ inner -> recNode rec () inner
+            NScatter _ _ _ _ _ ix valE -> Set.union <$> recIx rec () ix <*> recExpr rec () valE
+            NRunAccum _ _ _ (AccumProgram stms) -> Set.unions <$> mapM (goAcc rec) stms
+            NRunST _ _ (STProgram stms _) -> Set.unions <$> mapM (goST rec) stms
+            NRunSTOut _ (STMultiCall _ stms _) _ -> Set.unions <$> mapM (goST rec) stms
+            NScan _ _ initE xs _ _ stepE -> do
+              s1 <- recExpr rec () initE
+              s2 <- recNode rec () xs
+              s3 <- recExpr rec () stepE
+              pure (Set.unions [s1, s2, s3])
+            NAssocScan _ _ _ xs -> recNode rec () xs
+            NContract _ _ spec ->
+              Set.unions <$> mapM (\(ContractOperand opN _) -> recNode rec () opN) (csOperands spec)
+            NKernelPrim _ call _ -> goHNodes rec (kcArgs call)
             NIterate _ _ ctxs _ _ initN stepBody -> do
-              goHNodes ctxs
-              goNode initN
+              sCtx <- goHNodes rec ctxs
+              sInit <- recNode rec () initN
+              sBody <- recNode rec () stepBody
               let bound =
                     Set.fromList
                       ( iterStepInputName
                           : iterStateInputName
                           : [iterCtxInputName k | k <- [0 .. hNodeArgsLen ctxs - 1]]
                       )
-                  freeBody = Set.difference (collectNodeInputNames stepBody) bound
-              modify' (\(vis, ins) -> (vis, Set.union freeBody ins))
-            NAnnotate _ _ inner -> goNode inner
-
-    goHNodes :: HNodeArgs specs -> State (Set.Set Digest, Set.Set Text.Text) ()
-    goHNodes HNNil = pure ()
-    goHNodes (HNCons n rest) = goNode n >> goHNodes rest
-
-    goHExprs :: HExprArgs ts -> State (Set.Set Digest, Set.Set Text.Text) ()
-    goHExprs HANil = pure ()
-    goHExprs (HACons e rest) = goExpr e >> goHExprs rest
-
-    goIx :: IxExpr k -> State (Set.Set Digest, Set.Set Text.Text) ()
-    goIx = \case
-      RIxPair a b -> goIx a >> goIx b
-      RIxFst p -> goIx p
-      RIxSnd p -> goIx p
-      RIxInL _ a -> goIx a
-      RIxInR _ b -> goIx b
-      RIxTag _ a -> goIx a
-      RIxUntag a -> goIx a
-      RIxApplyIso _ a -> goIx a
-      RIxApplyPrism _ a -> goIx a
-      RIxFromOrd _ e -> goExpr e
-      _ -> pure ()
-
-    goExpr :: RawExpr b -> State (Set.Set Digest, Set.Set Text.Text) ()
-    goExpr = \case
-      EOrd _ ix -> goIx ix
-      EUnOp _ _ x -> goExpr x
-      EBinOp _ _ x y -> goExpr x >> goExpr y
-      ECmp _ _ x y -> goExpr x >> goExpr y
-      ESelect _ c t f -> goExpr c >> goExpr t >> goExpr f
-      EIf _ c t f -> goExpr c >> goExpr t >> goExpr f
-      ELet _ _ rhs body -> goExpr rhs >> goExpr body
-      ECast _ x -> goExpr x
-      ERealPart _ x -> goExpr x
-      EImagPart _ x -> goExpr x
-      EMkComplex _ r i -> goExpr r >> goExpr i
-      EIndex _ n ix -> goNode n >> goIx ix
-      EReduce _ _ _ _ body -> goExpr body
-      EScalarPrim _ _ args -> goHExprs args
-      EAnnotate _ _ e -> goExpr e
-      EReadMTab _ _ _ ix -> goIx ix
-      ERunSTScalar _ (STProgram stms res) -> mapM_ goST stms >> goExpr res
-      EGuardedAffine _ _ ix _ body -> goIx ix >> goExpr body
-      _ -> pure ()
-
-    goAcc :: AccumStmt k b -> State (Set.Set Digest, Set.Set Text.Text) ()
-    goAcc = \case
-      AccumWrite ix e -> goIx ix >> goExpr e
-      AccumParFor _ _ body -> mapM_ goAcc body
-      AccumWhen c body -> goExpr c >> mapM_ goAcc body
-
-    goSlice :: STMTabSlice b -> State (Set.Set Digest, Set.Set Text.Text) ()
-    goSlice s =
-      mapM_ goExpr [smsRowOff s, smsColOff s, smsRows s, smsCols s, smsRowStride s]
-
-    goST :: STStmt -> State (Set.Set Digest, Set.Set Text.Text) ()
-    goST = \case
-      STNewRef _ e -> goExpr e
-      STWriteRef _ e -> goExpr e
-      STNewMTab _ _ n -> goNode n
-      STWriteMTab _ _ ix e -> goIx ix >> goExpr e
-      STAtomicAddMTab _ _ ix e -> goIx ix >> goExpr e
-      STFor _ _ body -> mapM_ goST body
-      STWhile c body -> goExpr c >> mapM_ goST body
-      STWhen c body -> goExpr c >> mapM_ goST body
-      STParFor _ _ body -> mapM_ goST body
-      STReduce _ _ _ body _ -> goExpr body
-      STContractUpdate _ _ sA sB sC _ -> goSlice sA >> goSlice sB >> goSlice sC
+              pure (Set.unions [sCtx, sInit, Set.difference sBody bound])
+            NAnnotate _ _ inner -> recNode rec () inner,
+          dfIx = \rec () ix -> case ix of
+            RIxPair a b -> Set.union <$> recIx rec () a <*> recIx rec () b
+            RIxFst p -> recIx rec () p
+            RIxSnd p -> recIx rec () p
+            RIxInL _ a -> recIx rec () a
+            RIxInR _ b -> recIx rec () b
+            RIxTag _ a -> recIx rec () a
+            RIxUntag a -> recIx rec () a
+            RIxApplyIso _ a -> recIx rec () a
+            RIxApplyPrism _ a -> recIx rec () a
+            RIxFromOrd _ e -> recExpr rec () e
+            _ -> pure Set.empty,
+          dfExpr = \rec () e -> case e of
+            EOrd _ ix -> recIx rec () ix
+            EUnOp _ _ x -> recExpr rec () x
+            EBinOp _ _ x y -> Set.union <$> recExpr rec () x <*> recExpr rec () y
+            ECmp _ _ x y -> Set.union <$> recExpr rec () x <*> recExpr rec () y
+            ESelect _ c t f -> Set.unions <$> sequence [recExpr rec () c, recExpr rec () t, recExpr rec () f]
+            EIf _ c t f -> Set.unions <$> sequence [recExpr rec () c, recExpr rec () t, recExpr rec () f]
+            ELet _ _ rhs body -> Set.union <$> recExpr rec () rhs <*> recExpr rec () body
+            ECast _ x -> recExpr rec () x
+            ERealPart _ x -> recExpr rec () x
+            EImagPart _ x -> recExpr rec () x
+            EMkComplex _ r i -> Set.union <$> recExpr rec () r <*> recExpr rec () i
+            EIndex _ n ix -> Set.union <$> recNode rec () n <*> recIx rec () ix
+            EReduce _ _ _ _ body -> recExpr rec () body
+            EScalarPrim _ _ args -> goHExprs rec args
+            EAnnotate _ _ x -> recExpr rec () x
+            EReadMTab _ _ _ ix -> recIx rec () ix
+            ERunSTScalar _ (STProgram stms (RawExprS res)) -> do
+              ss <- mapM (goST rec) stms
+              sr <- recExpr rec () res
+              pure (Set.unions (sr : ss))
+            EGuardedAffine _ _ ix _ body -> Set.union <$> recIx rec () ix <*> recExpr rec () body
+            _ -> pure Set.empty
+        }
+    goHNodes :: forall s m n0 specs. (Monad m) => DagRec s () (Set.Set Text.Text) m -> HNodeArgs n0 specs -> m (Set.Set Text.Text)
+    goHNodes _ HNNil = pure Set.empty
+    goHNodes rec (HNCons n rest) = Set.union <$> recNode rec () n <*> goHNodes rec rest
+    goHExprs :: forall s m n0 ts. (Monad m) => DagRec s () (Set.Set Text.Text) m -> HExprArgs n0 ts -> m (Set.Set Text.Text)
+    goHExprs _ HANil = pure Set.empty
+    goHExprs rec (HACons e rest) = Set.union <$> recExpr rec () e <*> goHExprs rec rest
+    goAcc :: forall s m n0 k c. (Monad m) => DagRec s () (Set.Set Text.Text) m -> AccumStmt n0 k c -> m (Set.Set Text.Text)
+    goAcc rec = \case
+      AccumWrite ix e -> Set.union <$> recIx rec () ix <*> recExpr rec () e
+      AccumParFor _ _ body -> Set.unions <$> mapM (goAcc rec) body
+      AccumWhen c body -> Set.union <$> recExpr rec () c <*> (Set.unions <$> mapM (goAcc rec) body)
+    goSlice :: forall s m n0 c. (Monad m) => DagRec s () (Set.Set Text.Text) m -> STMTabSlice n0 c -> m (Set.Set Text.Text)
+    goSlice rec s =
+      Set.unions
+        <$> mapM
+          (recExpr rec ())
+          [smsRowOff s, smsColOff s, smsRows s, smsCols s, smsRowStride s]
+    goST :: forall s m n0. (Monad m) => DagRec s () (Set.Set Text.Text) m -> STStmt n0 -> m (Set.Set Text.Text)
+    goST rec = \case
+      STNewRef _ e -> recExpr rec () e
+      STWriteRef _ e -> recExpr rec () e
+      STNewMTab _ _ n -> recNode rec () n
+      STWriteMTab _ _ ix e -> Set.union <$> recIx rec () ix <*> recExpr rec () e
+      STAtomicAddMTab _ _ ix e -> Set.union <$> recIx rec () ix <*> recExpr rec () e
+      STFor _ _ body -> Set.unions <$> mapM (goST rec) body
+      STWhile c body -> Set.union <$> recExpr rec () c <*> (Set.unions <$> mapM (goST rec) body)
+      STWhen c body -> Set.union <$> recExpr rec () c <*> (Set.unions <$> mapM (goST rec) body)
+      STParFor _ _ body -> Set.unions <$> mapM (goST rec) body
+      STReduce _ _ _ body _ -> recExpr rec () body
+      STContractUpdate _ _ sA sB sC _ ->
+        Set.unions <$> sequence [goSlice rec sA, goSlice rec sB, goSlice rec sC]

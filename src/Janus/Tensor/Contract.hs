@@ -4,6 +4,7 @@
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE KindSignatures #-}
+{-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE TypeFamilies #-}
@@ -93,11 +94,13 @@ import Janus.Tensor.Algebra
 import Janus.Tensor.Contract.Hypergraph
 import Janus.Tensor.Contract.Plan
 import Janus.Tensor.Contract.Recognize
+import Janus.Tensor.Foil (Distinct, S, Scope)
 import Janus.Tensor.IR
   ( ContractOperand (..),
     ContractSpec (..),
     Expr,
-    IxExpr (RIxConst),
+    IxExpr (IxExprConst),
+    RawIx (RIxConst),
     TNode (..),
     Tab (..),
     fromNode,
@@ -141,14 +144,14 @@ splitAxis (Axis ls) =
   let n = length (sixFlatDims (six @i))
    in (Axis (take n ls), Axis (drop n ls))
 
-data CBState a = CBState
+data CBState (n :: S) a = CBState
   { cbNextId :: !Int,
     cbVerts :: !(Map.Map Int DimSpec),
-    cbRevOperands :: ![ContractOperand a],
-    cbLevel :: !Int
+    cbRevOperands :: ![ContractOperand n a],
+    cbScope :: !(Scope n)
   }
 
-allocAxis :: forall i a. (IxSet i) => State (CBState a) (Axis i)
+allocAxis :: forall i n a. (IxSet i) => State (CBState n a) (Axis i)
 allocAxis = do
   let dims = sixFlatDims (six @i)
   start <- gets cbNextId
@@ -159,8 +162,8 @@ allocAxis = do
 
 emitOperand :: (TensorScalar a) => Tab i (Expr a) -> [Int] -> IxTerm a
 emitOperand tab ls = IxTerm $ do
-  lvl <- gets cbLevel
-  let op = ContractOperand (unTNode (materialize tab) lvl) ls
+  sc <- gets cbScope
+  let op = ContractOperand (unTNode (materialize tab) sc) ls
   modify' (\st -> st {cbRevOperands = op : cbRevOperands st})
 
 --------------------------------------------------------------------------------
@@ -172,7 +175,7 @@ emitOperand tab ls = IxTerm $ do
 -- and supports nested 'sumOver' contractions that flatten automatically into
 -- a single optimal 'NContract' hypergraph.
 newtype IxTerm (a :: K.Type) = IxTerm
-  { evalIxTerm :: State (CBState a) ()
+  { evalIxTerm :: forall n. (Distinct n) => State (CBState n a) ()
   }
 
 instance Semigroup (IxTerm a) where
@@ -244,7 +247,7 @@ ind2 tab ax1 ax2 = emitOperand tab (axisLabels ax1 <> axisLabels ax2)
 -- variables over an 'IxTerm'.
 class SumFn (f :: K.Type) where
   type SumElem f :: K.Type
-  evalSumFn :: f -> State (CBState (SumElem f)) ()
+  evalSumFn :: (Distinct n) => f -> State (CBState n (SumElem f)) ()
 
 instance SumFn (IxTerm a) where
   type SumElem (IxTerm a) = a
@@ -259,7 +262,7 @@ instance (arg ~ Axis j, IxSet j, SumFn r) => SumFn (arg -> r) where
 -- May be nested arbitrarily (e.g. for recursive runtime-length chains);
 -- all nested sums flatten into a single optimal 'NContract' hypergraph.
 sumOver :: (SumFn f) => f -> IxTerm (SumElem f)
-sumOver = IxTerm . evalSumFn
+sumOver f = IxTerm (evalSumFn f)
 
 --------------------------------------------------------------------------------
 -- 4. Free Output-Index Contraction Entry Points (`OutFn`)
@@ -276,7 +279,7 @@ type family AxisOf (arg :: K.Type) :: IxKind where
 class OutFn (f :: K.Type) where
   type OutIx f :: IxKind
   type OutElem f :: K.Type
-  evalOutFn :: f -> State (CBState (OutElem f)) [Int]
+  evalOutFn :: (Distinct n) => f -> State (CBState n (OutElem f)) [Int]
 
 instance OutFn (IxTerm a) where
   type OutIx (IxTerm a) = IxUnit
@@ -306,8 +309,8 @@ contractNodeWith ::
   (OutFn f, IxSet (OutIx f), TensorSemiring sr (OutElem f)) =>
   f ->
   TNode (OutIx f) (OutElem f)
-contractNodeWith fn = TNode $ \lvl ->
-  let initSt = CBState {cbNextId = 0, cbVerts = Map.empty, cbRevOperands = [], cbLevel = lvl}
+contractNodeWith fn = TNode $ \sc ->
+  let initSt = CBState {cbNextId = 0, cbVerts = Map.empty, cbRevOperands = [], cbScope = sc}
       (outLabels, finalSt) = runState (evalOutFn fn) initSt
       ops = reverse (cbRevOperands finalSt)
       spec =
@@ -320,7 +323,7 @@ contractNodeWith fn = TNode $ \lvl ->
       sr = someSemiring @sr @(OutElem f)
    in if all (\(ContractOperand opN _) -> nodeIsClosed opN) ops
         then mkContract sr spec
-        else case tryLowerContractToFor lvl sr spec of
+        else case tryLowerContractToFor sc sr spec of
           Just lowered -> lowered
           Nothing -> mkContract sr spec
 
@@ -348,7 +351,7 @@ contractScalarWith ::
   (TensorSemiring sr a) =>
   IxTerm a ->
   Expr a
-contractScalarWith term = tabIndex (contractWith @sr term) (RIxConst 0 SIxUnit)
+contractScalarWith term = tabIndex (contractWith @sr term) (IxExprConst (RIxConst 0 SIxUnit))
 
 -- | Build a scalar-valued N-ary Einstein contraction returning @Expr a@
 -- directly over 'StandardSR' @(+, *)@.

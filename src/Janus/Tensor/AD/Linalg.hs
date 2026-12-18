@@ -95,6 +95,7 @@ import Janus.Tensor.DSL
     (.>),
     (.>=),
   )
+import Janus.Tensor.Foil (S (VoidS))
 import Janus.Tensor.IR
   ( ContractOperand (..),
     ContractSpec (..),
@@ -419,8 +420,8 @@ trsmADRule side uplo trans diag trsmFn =
     CustomKernelADRule
       { ckadJVP = \pIns dIns ->
           case (pIns, dIns) of
-            ( [SomeRawNodeAny shA (nA :: RawNode shAK bA), SomeRawNodeAny shB (nB :: RawNode shBK bB)],
-              [SomeRawNodeAny shDA (nDA :: RawNode shDAK bDA), SomeRawNodeAny shDB (nDB :: RawNode shDBK bDB)]
+            ( [SomeRawNodeAny shA (nA :: RawNode VoidS shAK bA), SomeRawNodeAny shB (nB :: RawNode VoidS shBK bB)],
+              [SomeRawNodeAny shDA (nDA :: RawNode VoidS shDAK bDA), SomeRawNodeAny shDB (nDB :: RawNode VoidS shDBK bDB)]
               )
                 | Just Refl <- eqT @a @bA,
                   Just Refl <- eqT @a @bB,
@@ -451,8 +452,8 @@ trsmADRule side uplo trans diag trsmFn =
             _ -> error "trsmADRule(JVP): arity or type mismatch",
         ckadVJP = \pIns outCots ->
           case (pIns, outCots) of
-            ( [SomeRawNodeAny shA (nA :: RawNode shAK bA), SomeRawNodeAny shB (nB :: RawNode shBK bB)],
-              [SomeRawNodeAny shX (nBarX :: RawNode shXK bX)]
+            ( [SomeRawNodeAny shA (nA :: RawNode VoidS shAK bA), SomeRawNodeAny shB (nB :: RawNode VoidS shBK bB)],
+              [SomeRawNodeAny shX (nBarX :: RawNode VoidS shXK bX)]
               )
                 | Just Refl <- eqT @a @bA,
                   Just Refl <- eqT @a @bB,
@@ -511,7 +512,7 @@ choleskyADRule uplo cholFn trsmFn =
     CustomKernelADRule
       { ckadJVP = \pIns dIns ->
           case (pIns, dIns) of
-            ([SomeRawNodeAny shA (nA :: RawNode shAK bA)], [SomeRawNodeAny shDA (nDA :: RawNode shDAK bDA)])
+            ([SomeRawNodeAny shA (nA :: RawNode VoidS shAK bA)], [SomeRawNodeAny shDA (nDA :: RawNode VoidS shDAK bDA)])
               | Just Refl <- eqT @a @bA,
                 Just Refl <- eqT @a @bDA,
                 Just Refl <- eqSIx (SIxProd (six @n) (six @n)) shA,
@@ -534,7 +535,7 @@ choleskyADRule uplo cholFn trsmFn =
             _ -> error "choleskyADRule(JVP): arity or type mismatch",
         ckadVJP = \pIns outCots ->
           case (pIns, outCots) of
-            ([SomeRawNodeAny shA (nA :: RawNode shAK bA)], [SomeRawNodeAny shL (nBarL :: RawNode shLK bL)])
+            ([SomeRawNodeAny shA (nA :: RawNode VoidS shAK bA)], [SomeRawNodeAny shL (nBarL :: RawNode VoidS shLK bL)])
               | Just Refl <- eqT @a @bA,
                 Just Refl <- eqT @a @bL,
                 Just Refl <- eqSIx (SIxProd (six @n) (six @n)) shA,
@@ -580,7 +581,7 @@ luFactorADRule luFn trsmFn =
     CustomKernelADRule
       { ckadJVP = \pIns dIns ->
           case (pIns, dIns) of
-            ([SomeRawNodeAny shA (nA :: RawNode shAK bA)], [SomeRawNodeAny shDA (nDA :: RawNode shDAK bDA)])
+            ([SomeRawNodeAny shA (nA :: RawNode VoidS shAK bA)], [SomeRawNodeAny shDA (nDA :: RawNode VoidS shDAK bDA)])
               | Just Refl <- eqT @a @bA,
                 Just Refl <- eqT @a @bDA,
                 Just Refl <- eqSIx (SIxProd (six @n) (six @n)) shA,
@@ -598,12 +599,12 @@ luFactorADRule luFn trsmFn =
                       dLU =
                         forIx @(IxProd n n) $ \(IxPair i j) ->
                           select (ixOrd j .< ixOrd i) (dL ! IxPair i j) (dU ! IxPair i j)
-                      dPerm = zeroRawNode (six @n) :: RawNode n Int64
+                      dPerm = zeroRawNode (six @n) :: RawNode VoidS n Int64
                    in [toRawBox dLU, SomeRawNodeAny (six @n) dPerm]
             _ -> error "luFactorADRule(JVP): arity or type mismatch",
         ckadVJP = \pIns outCots ->
           case (pIns, outCots) of
-            ([SomeRawNodeAny shA (nA :: RawNode shAK bA)], SomeRawNodeAny shLU (nBarLU :: RawNode shLUK bLU) : _)
+            ([SomeRawNodeAny shA (nA :: RawNode VoidS shAK bA)], SomeRawNodeAny shLU (nBarLU :: RawNode VoidS shLUK bLU) : _)
               | Just Refl <- eqT @a @bA,
                 Just Refl <- eqT @a @bLU,
                 Just Refl <- eqSIx (SIxProd (six @n) (six @n)) shA,
@@ -646,7 +647,7 @@ eighADRule eighFn =
     CustomKernelADRule
       { ckadJVP = \pIns dIns ->
           case (pIns, dIns) of
-            ([SomeRawNodeAny shA (nA :: RawNode shAK bA)], [SomeRawNodeAny shDA (nDA :: RawNode shDAK bDA)])
+            ([SomeRawNodeAny shA (nA :: RawNode VoidS shAK bA)], [SomeRawNodeAny shDA (nDA :: RawNode VoidS shDAK bDA)])
               | Just Refl <- eqT @a @bA,
                 Just Refl <- eqT @a @bDA,
                 Just Refl <- eqSIx (SIxProd (six @n) (six @n)) shA,
@@ -667,8 +668,8 @@ eighADRule eighFn =
             _ -> error "eighADRule(JVP): arity or type mismatch",
         ckadVJP = \pIns outCots ->
           case (pIns, outCots) of
-            ( [SomeRawNodeAny shA (nA :: RawNode shAK bA)],
-              [SomeRawNodeAny shW (nBarW :: RawNode shWK bW), SomeRawNodeAny shQ (nBarQ :: RawNode shQK bQ)]
+            ( [SomeRawNodeAny shA (nA :: RawNode VoidS shAK bA)],
+              [SomeRawNodeAny shW (nBarW :: RawNode VoidS shWK bW), SomeRawNodeAny shQ (nBarQ :: RawNode VoidS shQK bQ)]
               )
                 | Just Refl <- eqT @a @bA,
                   Just Refl <- eqT @(RealPart a) @bW,
@@ -712,7 +713,7 @@ eigvalshADRule eighFn =
     CustomKernelADRule
       { ckadJVP = \pIns dIns ->
           case (pIns, dIns) of
-            ([SomeRawNodeAny shA (nA :: RawNode shAK bA)], [SomeRawNodeAny shDA (nDA :: RawNode shDAK bDA)])
+            ([SomeRawNodeAny shA (nA :: RawNode VoidS shAK bA)], [SomeRawNodeAny shDA (nDA :: RawNode VoidS shDAK bDA)])
               | Just Refl <- eqT @a @bA,
                 Just Refl <- eqT @a @bDA,
                 Just Refl <- eqSIx (SIxProd (six @n) (six @n)) shA,
@@ -727,7 +728,7 @@ eigvalshADRule eighFn =
             _ -> error "eigvalshADRule(JVP): arity or type mismatch",
         ckadVJP = \pIns outCots ->
           case (pIns, outCots) of
-            ([SomeRawNodeAny shA (nA :: RawNode shAK bA)], [SomeRawNodeAny shW (nBarW :: RawNode shWK bW)])
+            ([SomeRawNodeAny shA (nA :: RawNode VoidS shAK bA)], [SomeRawNodeAny shW (nBarW :: RawNode VoidS shWK bW)])
               | Just Refl <- eqT @a @bA,
                 Just Refl <- eqT @(RealPart a) @bW,
                 Just Refl <- eqSIx (SIxProd (six @n) (six @n)) shA,

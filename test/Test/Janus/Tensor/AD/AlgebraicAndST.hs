@@ -33,12 +33,27 @@ import Janus.Tensor.Compile
   )
 import Janus.Tensor.Contract (contract3, contract4)
 import Janus.Tensor.DSL
+import Janus.Tensor.Foil
+  ( ExtEvidence (..),
+    Name,
+    S (VoidS),
+    VarRole (..),
+    binderExt,
+    dExtTrans,
+    emptyScope,
+    nameOf,
+    scopeNext,
+    sinkName,
+    unsafeNameInScope,
+    withFresh,
+  )
 import Janus.Tensor.IR
   ( AccumProgram (..),
     AccumStmt (..),
     Expr,
     Ix,
     RawExpr (..),
+    RawExprS (..),
     RawNode (..),
     STMTabSlice (..),
     STMultiCall (..),
@@ -54,6 +69,8 @@ import Janus.Tensor.IR
     mkLit,
     mkReadSTRef,
     reifyMonoid,
+    sinkClosedExpr,
+    sinkClosedNode,
     validateSTProgram,
     validateSTScalarProgram,
   )
@@ -357,7 +374,7 @@ checkAccumAndScatterAD = do
 -- 4. AD of Commutative Semiring Tensor Contractions (2/3/4-way NContract)
 --------------------------------------------------------------------------------
 
-hasContractNode :: RawNode i a -> Bool
+hasContractNode :: RawNode n i a -> Bool
 hasContractNode = \case
   NContract {} -> True
   NFor _ _ _ body -> hasContractExpr body
@@ -368,26 +385,30 @@ hasContractNode = \case
   NScatter _ _ _ _ _ _ valE -> hasContractExpr valE
   NRunAccum _ _ _ (AccumProgram stmts) -> any hasContractAccum stmts
   NRunST _ _ (STProgram stms _) -> any hasContractST stms
-  NRunSTOut _ call _ -> any hasContractST (smcStmts call)
+  NRunSTOut _ (STMultiCall _ stms _) _ -> any hasContractST stms
   NKernelPrim _ _ _ -> False
   NIterate _ _ _ _ _ initN stepBody -> hasContractNode initN || hasContractNode stepBody
   NInput {} -> False
   where
-    hasContractExpr :: RawExpr b -> Bool
+    hasContractExpr :: RawExpr m b -> Bool
     hasContractExpr = \case
       EIndex _ n _ -> hasContractNode n
       EUnOp _ _ x -> hasContractExpr x
       EBinOp _ _ x y -> hasContractExpr x || hasContractExpr y
       ESelect _ c t f -> hasContractExpr c || hasContractExpr t || hasContractExpr f
+      EIf _ c t f -> hasContractExpr c || hasContractExpr t || hasContractExpr f
+      ELet _ _ rhs body -> hasContractExpr rhs || hasContractExpr body
       EReduce _ _ _ _ b -> hasContractExpr b
-      ERunSTScalar _ (STProgram stms res) -> any hasContractST stms || hasContractExpr res
+      ERunSTScalar _ (STProgram stms (RawExprS res)) -> any hasContractST stms || hasContractExpr res
       EAnnotate _ _ x -> hasContractExpr x
       EScalarPrim _ _ _ -> False
       _ -> False
+    hasContractAccum :: AccumStmt m j b -> Bool
     hasContractAccum = \case
       AccumWrite _ e -> hasContractExpr e
       AccumParFor _ _ ss -> any hasContractAccum ss
       AccumWhen _ ss -> any hasContractAccum ss
+    hasContractST :: STStmt m -> Bool
     hasContractST = \case
       STNewRef _ e -> hasContractExpr e
       STWriteRef _ e -> hasContractExpr e
@@ -483,8 +504,8 @@ checkTensorSTAD = do
             pVal <- readMTab buf (IxOrd (ixOrd i - 1))
             writeMTab buf i (cur + 0.3 * pVal + 0.2 * nxt)
         -- Loop 2: bounded whileST (3 iterations of nonlinear relaxation on accRef)
-        iterRef@(TRef iterId) <- newTRef (0 :: Expr Int64)
-        whileST (rawExprToExpr (mkReadRef @Int64 iterId) .< (3 :: Expr Int64)) $ do
+        iterRef <- newTRef (0 :: Expr Int64)
+        whileST (peekTRef iterRef .< (3 :: Expr Int64)) $ do
           k <- readTRef iterRef
           aVal <- readTRef accRef
           writeTRef accRef (aVal * 0.75 + cos aVal * 0.2)
@@ -539,9 +560,10 @@ checkTensorSTValidation = do
       oneD = mkLit (1.0 :: Double)
       zeroNode = buildNode (materialize (forIx @(IxFin 4) (\_ -> (0.0 :: Expr Double))))
       sumSpec = reifyMonoid @(Sum (Expr Double))
-      dummySlice =
+      mkDummySlice :: Name MTabR n -> STMTabSlice n Double
+      mkDummySlice tid =
         STMTabSlice
-          { smsTabId = 0,
+          { smsTabId = tid,
             smsRowOff = mkLit (0 :: Int64),
             smsColOff = mkLit (0 :: Int64),
             smsRows = mkLit (2 :: Int64),
@@ -549,72 +571,128 @@ checkTensorSTValidation = do
             smsRowStride = mkLit (2 :: Int64),
             smsOp = STOpNoTrans
           }
-      cuStmt = STContractUpdate (someSemiring @StandardSR @Double) STAddAssign dummySlice dummySlice dummySlice STTriNone
+      mkCuStmt :: Name MTabR n -> STStmt n
+      mkCuStmt tid =
+        let sl = mkDummySlice tid
+         in STContractUpdate (someSemiring @StandardSR @Double) STAddAssign sl sl sl STTriNone
 
   -- 1. Writing an outer TRef inside STParFor -> STOuterRefWriteInParFor
-  let badOuterWrite =
-        STProgram
-          [ STNewRef 0 zeroD,
-            STParFor s4 1 [STWriteRef 0 oneD]
-          ]
-          (0 :: Int)
+  let badOuterWrite :: STProgram VoidS Proxy
+      badOuterWrite =
+        withFresh @RefR emptyScope $ \bRef sc1 ->
+          let r0 = nameOf bRef
+           in withFresh @IxR sc1 $ \bIx _ ->
+                STProgram
+                  [ STNewRef r0 (sinkClosedExpr zeroD),
+                    STParFor s4 bIx [STWriteRef (sinkName r0) (sinkClosedExpr oneD)]
+                  ]
+                  Proxy
   assertEqual
     "outer TRef write inside STParFor must fail validation"
     (Left (STOuterRefWriteInParFor 0))
     (validateSTProgram badOuterWrite)
 
   -- 2. Allocating an MTab inside STParFor -> STMTabAllocInParFor
-  let badMTabAlloc =
-        STProgram
-          [ STParFor s4 0 [STNewMTab 7 s4 zeroNode]
-          ]
-          (0 :: Int)
+  let badMTabAlloc :: STProgram VoidS Proxy
+      badMTabAlloc =
+        withFresh @IxR emptyScope $ \bIx _ ->
+          STProgram
+            [ STParFor s4 bIx [STNewMTab (unsafeNameInScope 7) s4 (sinkClosedNode zeroNode)]
+            ]
+            Proxy
   assertEqual
     "MTab allocation inside STParFor must fail validation"
     (Left (STMTabAllocInParFor 7))
     (validateSTProgram badMTabAlloc)
 
   -- 3. Nested collective operations inside STParFor -> STNestedCollectiveInParFor
+  let badNestedParFor :: STProgram VoidS Proxy
+      badNestedParFor =
+        withFresh @IxR emptyScope $ \bIx0 sc1 ->
+          withFresh @IxR sc1 $ \bIx1 _ ->
+            STProgram [STParFor s4 bIx0 [STParFor s4 bIx1 []]] Proxy
+      badNestedReduce :: STProgram VoidS Proxy
+      badNestedReduce =
+        withFresh @RefR emptyScope $ \bRef0 sc1 ->
+          let r0 = nameOf bRef0
+           in withFresh @IxR sc1 $ \bIx1 sc2 ->
+                withFresh @IxR sc2 $ \bIx2 _ ->
+                  STProgram
+                    [ STNewRef r0 (sinkClosedExpr zeroD),
+                      STParFor s4 bIx1 [STReduce sumSpec s4 bIx2 (sinkClosedExpr zeroD) (sinkName r0)]
+                    ]
+                    Proxy
+      badNestedCU :: STProgram VoidS Proxy
+      badNestedCU =
+        withFresh @IxR emptyScope $ \bIx0 _ ->
+          STProgram [STParFor s4 bIx0 [mkCuStmt (unsafeNameInScope 0)]] Proxy
   assertEqual
     "nested STParFor inside STParFor must fail validation"
     (Left (STNestedCollectiveInParFor "STParFor"))
-    (validateSTProgram (STProgram [STParFor s4 0 [STParFor s4 1 []]] (0 :: Int)))
+    (validateSTProgram badNestedParFor)
   assertEqual
     "nested STReduce inside STParFor must fail validation"
     (Left (STNestedCollectiveInParFor "STReduce"))
-    (validateSTProgram (STProgram [STNewRef 0 zeroD, STParFor s4 1 [STReduce sumSpec s4 2 zeroD 0]] (0 :: Int)))
+    (validateSTProgram badNestedReduce)
   assertEqual
     "nested STContractUpdate inside STParFor must fail validation"
     (Left (STNestedCollectiveInParFor "STContractUpdate"))
-    (validateSTProgram (STProgram [STParFor s4 0 [cuStmt]] (0 :: Int)))
+    (validateSTProgram badNestedCU)
 
   -- 4. Collective ops inside ERunSTScalar -> STCollectiveInScalarST
+  let badScalarParFor :: STProgram VoidS (RawExprS Double)
+      badScalarParFor =
+        withFresh @IxR emptyScope $ \bIx0 _ ->
+          STProgram [STParFor s4 bIx0 []] (RawExprS zeroD)
+      badScalarReduce :: STProgram VoidS (RawExprS Double)
+      badScalarReduce =
+        withFresh @RefR emptyScope $ \bRef0 sc1 ->
+          let r0 = nameOf bRef0
+           in withFresh @IxR sc1 $ \bIx1 _ ->
+                STProgram
+                  [ STNewRef r0 (sinkClosedExpr zeroD),
+                    STReduce sumSpec s4 bIx1 (sinkClosedExpr zeroD) r0
+                  ]
+                  (RawExprS (sinkClosedExpr zeroD))
+      badScalarCU :: STProgram VoidS (RawExprS Double)
+      badScalarCU =
+        STProgram [mkCuStmt (unsafeNameInScope 0 :: Name MTabR VoidS)] (RawExprS zeroD)
   assertEqual
     "STParFor inside ERunSTScalar must fail validation"
     (Left (STCollectiveInScalarST "STParFor"))
-    (validateSTScalarProgram (STProgram [STParFor s4 0 []] zeroD))
+    (validateSTScalarProgram badScalarParFor)
   assertEqual
     "STReduce inside ERunSTScalar must fail validation"
     (Left (STCollectiveInScalarST "STReduce"))
-    (validateSTScalarProgram (STProgram [STNewRef 0 zeroD, STReduce sumSpec s4 1 zeroD 0] zeroD))
+    (validateSTScalarProgram badScalarReduce)
   assertEqual
     "STContractUpdate inside ERunSTScalar must fail validation"
     (Left (STCollectiveInScalarST "STContractUpdate"))
-    (validateSTScalarProgram (STProgram [cuStmt] zeroD))
+    (validateSTScalarProgram badScalarCU)
 
   -- 5. Valid program: outer TRef read + local TRef allocation & write inside STParFor
-  let validPar =
-        STProgram
-          [ STNewRef 0 oneD,
-            STNewMTab 1 s4 zeroNode,
-            STParFor
-              s4
-              2
-              [ STNewRef 3 (mkReadSTRef @Double 0),
-                STWriteRef 3 oneD
-              ]
-          ]
-          (1 :: Int)
+  let validPar :: STProgram VoidS (Name MTabR)
+      validPar =
+        withFresh @RefR emptyScope $ \bRef0 sc1 ->
+          let r0 = nameOf bRef0
+           in withFresh @MTabR sc1 $ \bTab1 sc2 ->
+                let t1 = nameOf bTab1
+                    r0' = sinkName r0
+                 in withFresh @IxR sc2 $ \bIx2 sc3 ->
+                      let rLoc = unsafeNameInScope (scopeNext sc3)
+                       in case dExtTrans (binderExt bRef0) (binderExt bTab1) of
+                            Ext ->
+                              STProgram
+                                [ STNewRef r0' (sinkClosedExpr oneD),
+                                  STNewMTab t1 s4 (sinkClosedNode zeroNode),
+                                  STParFor
+                                    s4
+                                    bIx2
+                                    [ STNewRef rLoc (mkReadSTRef @Double (sinkName r0')),
+                                      STWriteRef rLoc (sinkClosedExpr oneD)
+                                    ]
+                                ]
+                                t1
   assertEqual
     "valid parForST_ (outer TRef read + local TRef write) must pass validation"
     (Right ())

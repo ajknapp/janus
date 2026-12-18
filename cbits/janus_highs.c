@@ -165,6 +165,10 @@ int32_t janus_highs_solve_mip(
   }
   if (max_mip_nodes > 0) {
     Highs_setIntOptionValue(highs, "mip_max_nodes", (HighsInt)max_mip_nodes);
+    int32_t stall_cap = max_mip_nodes / 4;
+    if (stall_cap < 16) stall_cap = 16;
+    if (stall_cap > 64) stall_cap = 64;
+    Highs_setIntOptionValue(highs, "mip_max_stall_nodes", (HighsInt)stall_cap);
   }
   if (max_simplex_iters > 0) {
     Highs_setIntOptionValue(highs, "simplex_iteration_limit", (HighsInt)max_simplex_iters);
@@ -347,6 +351,10 @@ int32_t janus_highs_solve_mip_topk(
   }
   if (max_mip_nodes > 0) {
     Highs_setIntOptionValue(highs, "mip_max_nodes", (HighsInt)max_mip_nodes);
+    int32_t stall_cap = max_mip_nodes / 4;
+    if (stall_cap < 16) stall_cap = 16;
+    if (stall_cap > 64) stall_cap = 64;
+    Highs_setIntOptionValue(highs, "mip_max_stall_nodes", (HighsInt)stall_cap);
   }
   if (max_simplex_iters > 0) {
     Highs_setIntOptionValue(highs, "simplex_iteration_limit", (HighsInt)max_simplex_iters);

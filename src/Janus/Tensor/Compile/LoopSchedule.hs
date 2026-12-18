@@ -15,6 +15,18 @@ module Janus.Tensor.Compile.LoopSchedule
     ClusterExecPlan (..),
     defaultClusterExecPlan,
 
+    -- * Structured Contraction vs. Elementwise Schedules (Typed Views)
+    CPUContractionSched (..),
+    CPUElementwiseSched (..),
+    GPUContractionSched (..),
+    GPUElementwiseSched (..),
+    cpuContractionToMicro,
+    cpuMicroToContraction,
+    cpuElementwiseToMicro,
+    gpuContractionToMicro,
+    gpuMicroToContraction,
+    gpuElementwiseToMicro,
+
     -- * CPU & GPU Micro-Schedules
     CPUMicroSchedule (..),
     GPUMicroSchedule (..),
@@ -92,6 +104,190 @@ defaultClusterExecPlan =
       cepUseCoopReduce = False,
       cepBlock0Only = False,
       cepThread0Only = False
+    }
+
+-- | Typed CPU BLIS 5-loop contraction schedule (replaces untyped list fields
+-- like @cmsRegTile = [mr, nr]@ and @cmsTileL2 = [mc]@ with named fields).
+data CPUContractionSched = CPUContractionSched
+  { ccsMR :: !Int,
+    ccsNR :: !Int,
+    ccsMC :: !Int,
+    ccsKC :: !Int,
+    ccsNC :: !Int,
+    ccsVecWidth :: !Int,
+    ccsPackA :: !Bool,
+    ccsPackB :: !Bool,
+    ccsUnrollK :: !Int,
+    ccsTraversal :: !TileTraversalOrder,
+    ccsPrefetchDist :: !Int,
+    ccsGrainSize :: !Int
+  }
+  deriving stock (Eq, Ord, Show, Read, Lift)
+
+-- | Typed CPU elementwise \/ transpose \/ reduction \/ stencil schedule.
+data CPUElementwiseSched = CPUElementwiseSched
+  { cesLoopOrder :: ![Int],
+    cesTileL2 :: ![Int],
+    cesTileL1 :: ![Int],
+    cesVecAxis :: !(Maybe Int),
+    cesVecWidth :: !Int,
+    cesUnroll :: ![(Int, Int)],
+    cesTraversal :: !TileTraversalOrder,
+    cesParallelAxes :: ![Int],
+    cesGrainSize :: !Int
+  }
+  deriving stock (Eq, Ord, Show, Read, Lift)
+
+-- | Typed GPU contraction schedule (CTA macro-tiles, thread tiles, SMEM, WMMA).
+data GPUContractionSched = GPUContractionSched
+  { gcsBM :: !Int,
+    gcsBN :: !Int,
+    gcsBK :: !Int,
+    gcsTM :: !Int,
+    gcsTN :: !Int,
+    gcsBlockDims :: !(Int, Int, Int),
+    gcsSplitK :: !Int,
+    gcsUseShared :: !Bool,
+    gcsSmemPad :: !Int,
+    gcsDoubleBuffer :: !Bool,
+    gcsUseCpAsync :: !Bool,
+    gcsUseWMMA :: !(Maybe WMMAShape),
+    gcsVecLoadWidth :: !Int,
+    gcsUnrollK :: !Int,
+    gcsMinBlocksPerSM :: !Int,
+    gcsTraversal :: !TileTraversalOrder
+  }
+  deriving stock (Eq, Ord, Show, Read, Lift)
+
+-- | Typed GPU elementwise \/ transpose \/ reduction \/ stencil schedule.
+data GPUElementwiseSched = GPUElementwiseSched
+  { gesGridTile :: ![Int],
+    gesBlockDims :: !(Int, Int, Int),
+    gesThreadTile :: ![Int],
+    gesUseShared :: !Bool,
+    gesSmemPad :: !Int,
+    gesVecLoadWidth :: !Int,
+    gesMinBlocksPerSM :: !Int,
+    gesTraversal :: !TileTraversalOrder
+  }
+  deriving stock (Eq, Ord, Show, Read, Lift)
+
+cpuContractionToMicro :: CPUContractionSched -> CPUMicroSchedule
+cpuContractionToMicro s =
+  CPUMicroSchedule
+    { cmsLoopOrder = [0, 1, 2],
+      cmsTileTraversal = ccsTraversal s,
+      cmsTileL3 = [ccsNC s],
+      cmsTileL2 = [ccsMC s],
+      cmsTileL1 = [ccsKC s],
+      cmsRegTile = [ccsMR s, ccsNR s],
+      cmsVecAxis = Just 1,
+      cmsVecWidth = ccsVecWidth s,
+      cmsUnroll = [(2, ccsUnrollK s) | ccsUnrollK s > 1],
+      cmsPackOperands = (ccsPackA s, ccsPackB s),
+      cmsPrefetchDist = ccsPrefetchDist s,
+      cmsParallelAxes = [0, 1],
+      cmsGrainSize = ccsGrainSize s
+    }
+
+cpuMicroToContraction :: CPUMicroSchedule -> Maybe CPUContractionSched
+cpuMicroToContraction m = case (cmsRegTile m, cmsTileL2 m, cmsTileL1 m, cmsTileL3 m) of
+  (mr : nr : _, mc : _, kc : _, nc : _) ->
+    Just
+      CPUContractionSched
+        { ccsMR = mr,
+          ccsNR = nr,
+          ccsMC = mc,
+          ccsKC = kc,
+          ccsNC = nc,
+          ccsVecWidth = cmsVecWidth m,
+          ccsPackA = fst (cmsPackOperands m),
+          ccsPackB = snd (cmsPackOperands m),
+          ccsUnrollK = maybe 1 id (lookup 2 (cmsUnroll m)),
+          ccsTraversal = cmsTileTraversal m,
+          ccsPrefetchDist = cmsPrefetchDist m,
+          ccsGrainSize = cmsGrainSize m
+        }
+  _ -> Nothing
+
+cpuElementwiseToMicro :: CPUElementwiseSched -> CPUMicroSchedule
+cpuElementwiseToMicro s =
+  CPUMicroSchedule
+    { cmsLoopOrder = cesLoopOrder s,
+      cmsTileTraversal = cesTraversal s,
+      cmsTileL3 = [],
+      cmsTileL2 = cesTileL2 s,
+      cmsTileL1 = cesTileL1 s,
+      cmsRegTile = [],
+      cmsVecAxis = cesVecAxis s,
+      cmsVecWidth = cesVecWidth s,
+      cmsUnroll = cesUnroll s,
+      cmsPackOperands = (False, False),
+      cmsPrefetchDist = 0,
+      cmsParallelAxes = cesParallelAxes s,
+      cmsGrainSize = cesGrainSize s
+    }
+
+gpuContractionToMicro :: GPUContractionSched -> GPUMicroSchedule
+gpuContractionToMicro s =
+  GPUMicroSchedule
+    { gmsGridTile = [gcsBM s, gcsBN s],
+      gmsTileTraversal = gcsTraversal s,
+      gmsBlockDims = gcsBlockDims s,
+      gmsThreadTile = [gcsTM s, gcsTN s],
+      gmsKTile = gcsBK s,
+      gmsSplitK = gcsSplitK s,
+      gmsUseShared = gcsUseShared s,
+      gmsSmemPad = gcsSmemPad s,
+      gmsDoubleBuffer = gcsDoubleBuffer s,
+      gmsUseCpAsync = gcsUseCpAsync s,
+      gmsUseWMMA = gcsUseWMMA s,
+      gmsVecLoadWidth = gcsVecLoadWidth s,
+      gmsUnrollK = gcsUnrollK s,
+      gmsMinBlocksPerSM = gcsMinBlocksPerSM s
+    }
+
+gpuMicroToContraction :: GPUMicroSchedule -> Maybe GPUContractionSched
+gpuMicroToContraction g = case (gmsGridTile g, gmsThreadTile g) of
+  (bm : bn : _, tm : tn : _) ->
+    Just
+      GPUContractionSched
+        { gcsBM = bm,
+          gcsBN = bn,
+          gcsBK = gmsKTile g,
+          gcsTM = tm,
+          gcsTN = tn,
+          gcsBlockDims = gmsBlockDims g,
+          gcsSplitK = gmsSplitK g,
+          gcsUseShared = gmsUseShared g,
+          gcsSmemPad = gmsSmemPad g,
+          gcsDoubleBuffer = gmsDoubleBuffer g,
+          gcsUseCpAsync = gmsUseCpAsync g,
+          gcsUseWMMA = gmsUseWMMA g,
+          gcsVecLoadWidth = gmsVecLoadWidth g,
+          gcsUnrollK = gmsUnrollK g,
+          gcsMinBlocksPerSM = gmsMinBlocksPerSM g,
+          gcsTraversal = gmsTileTraversal g
+        }
+  _ -> Nothing
+
+gpuElementwiseToMicro :: GPUElementwiseSched -> GPUMicroSchedule
+gpuElementwiseToMicro s =
+  GPUMicroSchedule
+    { gmsGridTile = gesGridTile s,
+      gmsTileTraversal = gesTraversal s,
+      gmsBlockDims = gesBlockDims s,
+      gmsThreadTile = gesThreadTile s,
+      gmsKTile = 1,
+      gmsSplitK = 1,
+      gmsUseShared = gesUseShared s,
+      gmsSmemPad = gesSmemPad s,
+      gmsDoubleBuffer = False,
+      gmsUseCpAsync = False,
+      gmsUseWMMA = Nothing,
+      gmsVecLoadWidth = gesVecLoadWidth s,
+      gmsUnrollK = 1,
+      gmsMinBlocksPerSM = gesMinBlocksPerSM s
     }
 
 -- | Per-cluster CPU loop-nest, multi-level cache tiling, BLIS packing,

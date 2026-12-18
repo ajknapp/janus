@@ -172,9 +172,13 @@ library
                       Janus.Tensor.Bench
                       Janus.Tensor.Bench.BLIS
                       Janus.Tensor.Compile
+                      Janus.Tensor.Compile.Algebra.GaloisT
+                      Janus.Tensor.Compile.Algebra.Lattice
                       Janus.Tensor.Compile.CSE
                       Janus.Tensor.Compile.Cluster
+                      Janus.Tensor.Compile.DagWalk
                       Janus.Tensor.Compile.Fuse
+                      Janus.Tensor.Compile.FusionAlgebra
                       Janus.Tensor.Compile.ILP
                       Janus.Tensor.Compile.ILP.Cost
                       Janus.Tensor.Compile.ILP.LoopModel
@@ -185,12 +189,14 @@ library
                       Janus.Tensor.Compile.Layout
                       Janus.Tensor.Compile.LoopSchedule
                       Janus.Tensor.Compile.Schedule
+                      Janus.Tensor.Compile.Verified
                       Janus.Tensor.Contract
                       Janus.Tensor.Contract.Hypergraph
                       Janus.Tensor.Contract.Plan
                       Janus.Tensor.Contract.Recognize
                       Janus.Tensor.Custom
                       Janus.Tensor.DSL
+                      Janus.Tensor.Foil
                       Janus.Tensor.IR
                       Janus.Tensor.Index
                       Janus.Tensor.Linalg
@@ -208,6 +214,7 @@ library
                       Janus.Tensor.PRNG
                       Janus.Tensor.Pack
                       Janus.Tensor.ST
+                      Janus.Tensor.Subst
                       Janus.Tensor.Types
                       Janus.Typed
     -- Modules included in this library but not exported.
@@ -373,6 +380,9 @@ test-suite janus-test
                       Test.Janus.Tensor.OptProps.RefEval
                       Test.Janus.Tensor.OptProps.Verify
                       Test.Janus.Tensor.OptProps.Gen
+                      Test.Janus.Tensor.OptProps.AlgebraLaws
+                      Test.Janus.Tensor.OptProps.FoilLaws
+                      Test.Janus.Tensor.OptProps.FusionLaws
                       Test.Janus.Tensor.OptProps.CSEAndLifting
                       Test.Janus.Tensor.OptProps.Fusion
                       Test.Janus.Tensor.OptProps.Clustering

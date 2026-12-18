@@ -72,7 +72,7 @@ resolveDim _ (DimStatic n) = n
 resolveDim env (DimDyn nm) = lookupDim nm env
 
 -- | Build a concrete 'Hypergraph' from an IR 'ContractSpec' and runtime 'DimEnv'.
-fromContractSpec :: forall i a. (Storable a) => DimEnv -> ContractSpec i a -> Hypergraph
+fromContractSpec :: forall n i a. (Storable a) => DimEnv -> ContractSpec n i a -> Hypergraph
 fromContractSpec env spec =
   let verts =
         IM.fromList

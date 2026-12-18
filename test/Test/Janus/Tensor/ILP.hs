@@ -56,8 +56,19 @@ import Janus.Tensor.Compile.ILP.Schedule
     packClusterOrderFullWithConfig,
     scheduleClustersAndPack,
   )
+import Janus.Tensor.Compile.Verified (emptyDigestAliases)
 import Janus.Tensor.DSL (inputTab)
-import Janus.Tensor.IR (IxExpr (RIxVar))
+import Janus.Tensor.Foil
+  ( ExtEvidence (..),
+    S (VoidS),
+    VarRole (..),
+    binderExt,
+    dExtTrans,
+    emptyScope,
+    nameOf,
+    sinkName,
+    withFresh,
+  )
 import Janus.Tensor.Compile.ILP.Solver
   ( SolverConfig (..),
     addBinaryVar,
@@ -577,31 +588,42 @@ checkPhase2DecompositionScaling :: Assertion
 checkPhase2DecompositionScaling = do
   let sh = SIxFin (Proxy @16)
       mkDag k edges sizesElems =
-        let nodes = [mkFor sh 0 (mkLit (fromIntegral i :: Float)) :: RawNode (IxFin 16) Float | i <- [0 .. k - 1]]
-            digs = map rawNodeDigest nodes
-            inAdj = foldl' (\m (u, v) -> IM.insertWith (++) v [u] m) IM.empty edges
-            mkBody [] = mkLit (1.0 :: Float)
-            mkBody (p : ps) =
-              foldl'
-                (\acc q -> mkBinOp BAdd acc (mkIndex (nodes !! q) (RIxVar 0 sh)))
-                (mkIndex (nodes !! p) (RIxVar 0 sh))
-                ps
-            cls =
-              [ ClusterFor
-                  i
-                  sh
-                  (sizesElems !! i)
-                  0
-                  [ SomeClusterBinding
-                      (digs !! i)
-                      (i + 1)
-                      True
-                      (sizesElems !! i)
-                      4
-                      (mkBody (IM.findWithDefault [] i inAdj))
-                  ]
+        let nodes :: [RawNode VoidS (IxFin 16) Float]
+            nodes =
+              [ withFresh @IxR emptyScope $ \bIx _ ->
+                  mkFor sh bIx (mkLit (fromIntegral i :: Float))
                 | i <- [0 .. k - 1]
               ]
+            digs = map rawNodeDigest nodes
+            inAdj = foldl' (\m (u, v) -> IM.insertWith (++) v [u] m) IM.empty edges
+            mkCluster i =
+              withFresh @IxR emptyScope $ \bIx sc1 ->
+                withFresh @ScR sc1 $ \bSc sc2 ->
+                  let ixV = sinkName (nameOf bIx)
+                      scV = nameOf bSc
+                      mkBody [] = mkLit (1.0 :: Float)
+                      mkBody (p : ps) =
+                        foldl'
+                          (\acc q -> mkBinOp BAdd acc (mkIndex (sinkClosedNode (nodes !! q)) (RIxVar ixV sh)))
+                          (mkIndex (sinkClosedNode (nodes !! p)) (RIxVar ixV sh))
+                          ps
+                   in case dExtTrans (binderExt bIx) (binderExt bSc) of
+                        Ext ->
+                          mkClusterFor
+                            sc2
+                            i
+                            sh
+                            (sizesElems !! i)
+                            ixV
+                            [ SomeClusterBinding
+                                (digs !! i)
+                                scV
+                                True
+                                (sizesElems !! i)
+                                4
+                                (mkBody (IM.findWithDefault [] i inAdj))
+                            ]
+            cls = [mkCluster i | i <- [0 .. k - 1]]
          in (digs !! (k - 1), cls)
       assertValidOrder tag k edges ordered = do
         assertEqual (tag <> ": length") k (length ordered)
@@ -627,8 +649,8 @@ checkPhase2DecompositionScaling = do
               | l <- [0 .. 9]
             ]
       (tfRoot, tfCls) = mkDag 80 tfEdges (szOf 80)
-      (_, _, tfTopo) = scheduleClustersAndPack False cfg tfRoot Map.empty tfCls
-      (tfOrd, _, tfOpt) = scheduleClustersAndPack True cfg tfRoot Map.empty tfCls
+      (_, _, tfTopo) = scheduleClustersAndPack False cfg tfRoot emptyDigestAliases tfCls
+      (tfOrd, _, tfOpt) = scheduleClustersAndPack True cfg tfRoot emptyDigestAliases tfCls
   assertValidOrder "10-layer-transformer" 80 tfEdges tfOrd
   assertBool ("10-layer-transformer beats topo (" <> show tfOpt <> " < " <> show tfTopo <> ")") (tfOpt < tfTopo)
 
@@ -644,8 +666,8 @@ checkPhase2DecompositionScaling = do
               | p <- [0 .. 5]
             ]
       (plRoot, plCls) = mkDag 61 plateEdges (szOf 61)
-      (_, _, plTopo) = scheduleClustersAndPack False cfg plRoot Map.empty plCls
-      (plOrd, _, plOpt) = scheduleClustersAndPack True cfg plRoot Map.empty plCls
+      (_, _, plTopo) = scheduleClustersAndPack False cfg plRoot emptyDigestAliases plCls
+      (plOrd, _, plOpt) = scheduleClustersAndPack True cfg plRoot emptyDigestAliases plCls
   assertValidOrder "6-independent-plates" 61 plateEdges plOrd
   assertBool ("6-independent-plates beats topo (" <> show plOpt <> " < " <> show plTopo <> ")") (plOpt < plTopo)
 
@@ -659,8 +681,8 @@ checkPhase2DecompositionScaling = do
             <> [(89 + i, 93 + i `div` 2) | i <- [0 .. 3]]
             <> [(93, 95), (94, 95)]
       (trRoot, trCls) = mkDag 96 treeEdges (szOf 96)
-      (_, _, trTopo) = scheduleClustersAndPack False cfg trRoot Map.empty trCls
-      (trOrd, _, trOpt) = scheduleClustersAndPack True cfg trRoot Map.empty trCls
+      (_, _, trTopo) = scheduleClustersAndPack False cfg trRoot emptyDigestAliases trCls
+      (trOrd, _, trOpt) = scheduleClustersAndPack True cfg trRoot emptyDigestAliases trCls
   assertValidOrder "16-branch-binary-tree" 96 treeEdges trOrd
   assertBool ("16-branch-binary-tree cuts peak sharply (" <> show trOpt <> " < " <> show trTopo <> ")") (trOpt * 2 < trTopo)
 
@@ -672,31 +694,42 @@ checkBayesianAndADLadderScheduling :: Assertion
 checkBayesianAndADLadderScheduling = do
   let sh = SIxFin (Proxy @16)
       mkDag k edges sizesElems =
-        let nodes = [mkFor sh 0 (mkLit (fromIntegral i :: Float)) :: RawNode (IxFin 16) Float | i <- [0 .. k - 1]]
-            digs = map rawNodeDigest nodes
-            inAdj = foldl' (\m (u, v) -> IM.insertWith (++) v [u] m) IM.empty edges
-            mkBody [] = mkLit (1.0 :: Float)
-            mkBody (p : ps) =
-              foldl'
-                (\acc q -> mkBinOp BAdd acc (mkIndex (nodes !! q) (RIxVar 0 sh)))
-                (mkIndex (nodes !! p) (RIxVar 0 sh))
-                ps
-            cls =
-              [ ClusterFor
-                  i
-                  sh
-                  (sizesElems !! i)
-                  0
-                  [ SomeClusterBinding
-                      (digs !! i)
-                      (i + 1)
-                      True
-                      (sizesElems !! i)
-                      4
-                      (mkBody (IM.findWithDefault [] i inAdj))
-                  ]
+        let nodes :: [RawNode VoidS (IxFin 16) Float]
+            nodes =
+              [ withFresh @IxR emptyScope $ \bIx _ ->
+                  mkFor sh bIx (mkLit (fromIntegral i :: Float))
                 | i <- [0 .. k - 1]
               ]
+            digs = map rawNodeDigest nodes
+            inAdj = foldl' (\m (u, v) -> IM.insertWith (++) v [u] m) IM.empty edges
+            mkCluster i =
+              withFresh @IxR emptyScope $ \bIx sc1 ->
+                withFresh @ScR sc1 $ \bSc sc2 ->
+                  let ixV = sinkName (nameOf bIx)
+                      scV = nameOf bSc
+                      mkBody [] = mkLit (1.0 :: Float)
+                      mkBody (p : ps) =
+                        foldl'
+                          (\acc q -> mkBinOp BAdd acc (mkIndex (sinkClosedNode (nodes !! q)) (RIxVar ixV sh)))
+                          (mkIndex (sinkClosedNode (nodes !! p)) (RIxVar ixV sh))
+                          ps
+                   in case dExtTrans (binderExt bIx) (binderExt bSc) of
+                        Ext ->
+                          mkClusterFor
+                            sc2
+                            i
+                            sh
+                            (sizesElems !! i)
+                            ixV
+                            [ SomeClusterBinding
+                                (digs !! i)
+                                scV
+                                True
+                                (sizesElems !! i)
+                                4
+                                (mkBody (IM.findWithDefault [] i inAdj))
+                            ]
+            cls = [mkCluster i | i <- [0 .. k - 1]]
          in (digs !! (k - 1), cls)
       assertValidOrder tag k edges ordered = do
         assertEqual (tag <> ": length") k (length ordered)
@@ -739,8 +772,8 @@ checkBayesianAndADLadderScheduling = do
           | i <- [0 .. 85]
         ]
       (hRoot, hCls) = mkDag 86 hierEdges hierSizes
-      (_, _, hTopo) = scheduleClustersAndPack False cfg hRoot Map.empty hCls
-      (hOrd, _, hOpt) = scheduleClustersAndPack True cfg hRoot Map.empty hCls
+      (_, _, hTopo) = scheduleClustersAndPack False cfg hRoot emptyDigestAliases hCls
+      (hOrd, _, hOpt) = scheduleClustersAndPack True cfg hRoot emptyDigestAliases hCls
   assertValidOrder "hierarchical-bayesian-3level" 86 hierEdges hOrd
   assertBool ("hierarchical-bayesian beats topo (" <> show hOpt <> " < " <> show hTopo <> ")") (hOpt < hTopo)
 
@@ -779,8 +812,8 @@ checkBayesianAndADLadderScheduling = do
           | i <- [0 .. 65]
         ]
       (adRoot, adCls) = mkDag 66 adEdges adSizes
-      (_, _, adTopo) = scheduleClustersAndPack False cfg adRoot Map.empty adCls
-      (adOrd, _, adOpt) = scheduleClustersAndPack True cfg adRoot Map.empty adCls
+      (_, _, adTopo) = scheduleClustersAndPack False cfg adRoot emptyDigestAliases adCls
+      (adOrd, _, adOpt) = scheduleClustersAndPack True cfg adRoot emptyDigestAliases adCls
   assertValidOrder "deep-ad-ladder-66" 66 adEdges adOrd
   assertBool ("deep-ad-ladder beats topo (" <> show adOpt <> " <= " <> show adTopo <> ")") (adOpt <= adTopo)
 
@@ -870,11 +903,11 @@ checkCheckmateRematerialization = do
   -- discards h1/h2 during forward and rematerializes them during backward!
   let sh :: SIx (IxProd (IxFin 8) (IxFin 8))
       sh = six @(IxProd (IxFin 8) (IxFin 8))
-      xN = mkInput "X" sh :: RawNode (IxProd (IxFin 8) (IxFin 8)) Double
-      w1N = mkInput "W1" sh :: RawNode (IxProd (IxFin 8) (IxFin 8)) Double
-      w2N = mkInput "W2" sh :: RawNode (IxProd (IxFin 8) (IxFin 8)) Double
-      w3N = mkInput "W3" sh :: RawNode (IxProd (IxFin 8) (IxFin 8)) Double
-      w4N = mkInput "W4" sh :: RawNode (IxProd (IxFin 8) (IxFin 8)) Double
+      xN = mkInput "X" sh :: RawNode VoidS (IxProd (IxFin 8) (IxFin 8)) Double
+      w1N = mkInput "W1" sh :: RawNode VoidS (IxProd (IxFin 8) (IxFin 8)) Double
+      w2N = mkInput "W2" sh :: RawNode VoidS (IxProd (IxFin 8) (IxFin 8)) Double
+      w3N = mkInput "W3" sh :: RawNode VoidS (IxProd (IxFin 8) (IxFin 8)) Double
+      w4N = mkInput "W4" sh :: RawNode VoidS (IxProd (IxFin 8) (IxFin 8)) Double
       mkMM a b =
         mkContract
           (SomeSemiring (Proxy @StandardSR))
@@ -885,7 +918,9 @@ checkCheckmateRematerialization = do
               csOutLabels = [0, 2]
             }
       mkAdd a b =
-        mkFor sh 0 (mkBinOp BAdd (mkIndex a (RIxVar 0 sh)) (mkIndex b (RIxVar 0 sh)))
+        withFresh @IxR emptyScope $ \bIx _ ->
+          let ix = RIxVar (nameOf bIx) sh
+           in mkFor sh bIx (mkBinOp BAdd (mkIndex (sinkClosedNode a) ix) (mkIndex (sinkClosedNode b) ix))
       h1 = mkMM xN w1N
       h2 = mkMM h1 w2N
       h3 = mkMM h2 w3N
@@ -1346,7 +1381,7 @@ checkTier2PipelineUpgrades = do
   ilpAlg <- runTensorC bCfg ilpCpuCfg emptyDimEnv algFn vx8
   assertVecApprox "Algebraic folding & dead-ELet native C parity" 1e-12 refAlg ilpAlg
   -- Dead ELet must be eliminated (no ELet node in canonicalized body)
-  let exprHasLet :: RawExpr b -> Bool
+  let exprHasLet :: RawExpr n b -> Bool
       exprHasLet = \case
         ELet {} -> True
         EUnOp _ _ a -> exprHasLet a
@@ -1475,15 +1510,27 @@ checkTier2PipelineUpgrades = do
           [16, 16, 16]
           8
           True
+          False
+          [0]
+          Nothing
+      prefContractCands =
+        candidateLayoutsForShapeWithPrefs
+          (HWProfileCPU defaultCPUProfile)
+          [16, 16, 16]
+          8
+          True
           True
           [0]
           Nothing
   assertBool
     "candidateLayoutsForShapeWithPrefs places consumer-preferred axis 0 innermost"
-    (permutedLayout [1, 2, 0] `elem` prefCands)
+    (permutedLayout [1, 2, 0] `elem` prefCands && permutedLayout [1, 2, 0] `elem` prefContractCands)
   assertBool
-    "candidateLayoutsForShapeWithPrefs proposes LayoutTiled for multi-axis tensor >= 4 KiB"
+    "candidateLayoutsForShapeWithPrefs proposes LayoutTiled for non-contraction multi-axis tensor >= 4 KiB"
     (any (\case LayoutTiled {} -> True; _ -> False) prefCands)
+  assertBool
+    "candidateLayoutsForShapeWithPrefs keeps contraction operands strided (no LayoutTiled)"
+    (not (any (\case LayoutTiled {} -> True; _ -> False) prefContractCands))
 
   -- Structural layout auto-detection: banded diagonal + unit-diagonal triangular
   let bandFn :: Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Double) -> Tab (IxProd (IxFin 16) (IxFin 16)) (Expr Double)

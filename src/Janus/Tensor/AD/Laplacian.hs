@@ -1,4 +1,5 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE FlexibleContexts #-}
@@ -57,7 +58,6 @@ where
 
 import Control.Monad.State.Strict (State, evalState, get, gets, modify', put, runState)
 import Data.HKD (FFunctor (..), FTraversable (..))
-import qualified Data.IntMap.Strict as IM
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Data.Text as Text
@@ -82,8 +82,6 @@ import Janus.Tensor.AD.Forward
     mkReadRef,
     substInputNode,
     substInputNodeHetero,
-    substIxVarExpr,
-    substScalarVarsInExpr,
   )
 import Janus.Tensor.AD.HKD
   ( ADArg (..),
@@ -107,15 +105,18 @@ import Janus.Tensor.AD.Types
     addRawExpr,
     binOpDeriv1,
     binOpDeriv2,
+    bindIx2ExprInScope,
+    bindIxExprInScope,
+    collectLocalSTNames,
     customNodeADKey,
+    enterSTScope,
     isZeroRawExpr,
     kernelDOFRuleKey,
-    maxVarInExpr,
-    maxVarInIx,
-    maxVarInNode,
     mulRawExpr,
     normalizeCustomADNodeWith,
-    rawExprToExpr,
+    rawExprInScope,
+    rawIxInScope,
+    rawNodeInScope,
     rawNodeToTab,
     scalarADRuleKey,
     scalarBinOp1,
@@ -133,7 +134,8 @@ import Janus.Tensor.AD.Types
 import Janus.Tensor.Algebra
   ( TensorScalar,
   )
-import Janus.Tensor.Compile.CSE (cseRawNodeStopAt, maxVarInRawNode)
+import Janus.Tensor.Compile.CSE (cseRawNodeStopAt)
+import Janus.Tensor.Compile.DagWalk (maxBinderIdNode)
 import Janus.Tensor.Custom (KernelPrimSpec (..), ScalarPrimSpec (..), outIdxInt)
 import Janus.Tensor.DSL
   ( IxExpr (IxPair, IxUnit),
@@ -146,6 +148,40 @@ import Janus.Tensor.DSL
     (!),
     (.==),
   )
+import Janus.Tensor.Foil
+  ( DExt,
+    Distinct,
+    ExtEvidence (..),
+    Name,
+    NameBinder (..),
+    NameMap,
+    S (..),
+    Scope,
+    VarRole (..),
+    binderExt,
+    binderId,
+    dExtRefl,
+    dExtTrans,
+    emptyScope,
+    extendScope,
+    nameId,
+    nameOf,
+    nmEmpty,
+    nmInsert,
+    nmLookup,
+    nmMap,
+    nmSink,
+    scopeNext,
+    sinkName,
+    unsafeAdvanceScope,
+    unsafeBinderAtId,
+    unsafeCoerceBinderScope,
+    unsafeFreshBinderIn,
+    withDistinctExt,
+    withFresh,
+    withFresh2,
+    withOpenedScope,
+  )
 import Janus.Tensor.IR
   ( AccumProgram (..),
     AccumStmt (..),
@@ -153,22 +189,25 @@ import Janus.Tensor.IR
     ContractOperand (..),
     ContractSpec (..),
     Digest,
-    affineScanAttrKey,
     Expr (..),
     HExprArgs (..),
     HNodeArgs (..),
-    IxExpr (..),
+    IxExpr (IxExprConst, IxExprInL, IxExprInR),
     KernelCall (..),
     MonoidFastKind (..),
     MonoidSpec (..),
     RawExpr (..),
+    RawExprS (..),
+    RawIx (..),
     RawNode (..),
     STMultiCall (..),
     STProgram (..),
     STStmt (..),
     ScalarBinOp (..),
     Tab (..),
+    affineScanAttrKey,
     buildNode,
+    ixExprFromVar,
     materialize,
     mkAnnotateNode,
     mkFor,
@@ -178,6 +217,7 @@ import Janus.Tensor.IR
     mkLet,
     mkLit,
     mkReadMTab,
+    mkReadSTRef,
     mkReduce,
     mkReindex,
     mkRunAccum,
@@ -187,11 +227,34 @@ import Janus.Tensor.IR
     mkSelect,
     rawNodeDigest,
     rawNodeShape,
-    stOutSpecsIds,
+    sinkAccumStmt,
+    sinkClosedExpr,
+    sinkClosedNode,
+    sinkExpr,
+    sinkIx,
+    sinkNode,
+    sinkSTStmt,
+    stOutSpecsNames,
+    tryCloseNode,
     unExpr,
   )
 import Janus.Tensor.Index (IxIso (..), IxKind (..), IxMorph (..), IxPrism (..), IxSet (..), SIx (..), eqSIx, sixStaticSize)
+import Janus.Tensor.Subst
+  ( Sub,
+    emptyVoidSub,
+    extendSubBinderIx,
+    extendSubBinderSc,
+    extendSubSubstIx,
+    extendSubSubstSc,
+    idSub,
+    sinkSub,
+    substDualSc,
+    substExpr,
+    substSTProgramExpr,
+    substSingleIx,
+  )
 import Janus.Tensor.Types (lookupPrimAttr)
+import Unsafe.Coerce (unsafeCoerce)
 
 --------------------------------------------------------------------------------
 -- 1. Polymorphic Value-Level DOF Jet (`DOFJet s r a`)
@@ -207,7 +270,7 @@ hostDofDotD :: forall r a. (IxSet r, Num a) => Tab r a -> Tab r a -> Tab r a -> 
 hostDofDotD d u v =
   let sh = six @r :: SIx r
    in case sixStaticSize sh of
-        Just n -> sum [let ix = RIxConst k sh in tabIndex d ix * tabIndex u ix * tabIndex v ix | k <- [0 .. n - 1]]
+        Just n -> sum [let ix = IxExprConst (RIxConst k sh) in tabIndex d ix * tabIndex u ix * tabIndex v ix | k <- [0 .. n - 1]]
         Nothing -> error "Janus.Tensor.AD.Laplacian: host DOFJet requires statically-sized index set"
 
 instance (IxSet r) => DOFInner r Double where
@@ -341,7 +404,7 @@ laplacianDOFPoly f xs =
           seeded = Tab (six @i) $ \ix ->
             let eIx = Tab (six @i) $ \k ->
                   case (ix, k) of
-                    (RIxConst a _, RIxConst b _) -> if a == b then 1 else 0
+                    (IxExprConst (RIxConst a _), IxExprConst (RIxConst b _)) -> if a == b then 1 else 0
                     _ -> 0
              in DOFJet (xs ! ix) eIx 0 diag1
           DOFJet v g s _ = f seeded
@@ -354,62 +417,98 @@ laplacianDOFPoly f xs =
 --------------------------------------------------------------------------------
 
 data DOFTripleNode (r :: IxKind) (i :: IxKind) a = DOFTripleNode
-  { dtPrimal :: !(RawNode i a),
-    dtGrad :: !(RawNode (IxProd r i) a),
-    dtLap :: !(RawNode i a)
+  { dtPrimal :: !(RawNode VoidS i a),
+    dtGrad :: !(RawNode VoidS (IxProd r i) a),
+    dtLap :: !(RawNode VoidS i a)
   }
+
+data DOFTripleScoped (n :: S) (r :: IxKind) (i :: IxKind) a
+  = DOFTripleScoped !(RawNode n i a) !(RawNode n (IxProd r i) a) !(RawNode n i a)
 
 data SomeDOFTriple (r :: IxKind) a where
   SomeDOFTriple :: !(SIx i) -> !(DOFTripleNode r i a) -> SomeDOFTriple r a
 
 data DOFInputSeed (r :: IxKind) a where
-  DOFInputSeed :: !(SIx i) -> !(RawNode (IxProd r i) a) -> !(RawNode i a) -> DOFInputSeed r a
+  DOFInputSeed :: !(SIx i) -> !(RawNode VoidS (IxProd r i) a) -> !(RawNode VoidS i a) -> DOFInputSeed r a
 
-data DOFEnv (r :: IxKind) a = DOFEnv
-  { deDiagD :: !(Tab r (Expr a)),
-    deInputSeeds :: !(Map.Map Text.Text (DOFInputSeed r a)),
-    -- | Scalar variable DOF bindings: vid -> (gradExpr(rIx), lapExpr)
-    deScalarSeeds :: !(IM.IntMap (IxExpr r -> RawExpr a, RawExpr a)),
-    -- | Enclosing ELet gradient bindings (innermost-first) so `dofDotRaw` and
-    -- nested reductions bind each let-gradient once in linear time.
-    deLetGrads :: ![(Int, IxExpr r -> RawExpr a)],
-    -- | STRef/MTab offsets for lockstep 3-channel TensorST DOF propagation:
-    -- primal id -> gMTab id = id + stGOff, sRef/sMTab id = id + stSOff
-    deSTGOff :: !Int,
-    deSTSOff :: !Int
+newtype DOFGradFn (n :: S) (r :: IxKind) a = DOFGradFn
+  { runDOFGradFn :: forall m. (Distinct m, DExt n m) => Scope m -> RawIx m r -> RawExpr m a
   }
 
+sinkDOFGradFn :: forall n l r a. (DExt n l) => DOFGradFn n r a -> DOFGradFn l r a
+sinkDOFGradFn (DOFGradFn f) = DOFGradFn $ \(scM :: Scope m) rIx ->
+  case dExtTrans (Ext :: ExtEvidence n l) (Ext :: ExtEvidence l m) of
+    Ext -> f scM rIx
+
+data DOFEnv (n :: S) (r :: IxKind) a = DOFEnv
+  { deDiagD :: !(Tab r (Expr a)),
+    deInputSeeds :: !(Map.Map Text.Text (DOFInputSeed r a)),
+    -- | Scalar variable DOF bindings: vid -> (gradFn, lapExpr)
+    deScalarSeeds :: !(NameMap ScR n (DOFGradFn n r a, RawExpr n a)),
+    -- | Enclosing ELet gradient bindings (innermost-first) so `dofDotRaw` and
+    -- nested reductions bind each let-gradient once in linear time.
+    deLetGrads :: ![(Name ScR n, DOFGradFn n r a)],
+    -- | Companion MTab/TRef names for lockstep 3-channel TensorST DOF propagation
+    deRefGMTab :: !(NameMap RefR n (Name MTabR n)),
+    deRefSRef :: !(NameMap RefR n (Name RefR n)),
+    deMTabGMTab :: !(NameMap MTabR n (Name MTabR n)),
+    deMTabSMTab :: !(NameMap MTabR n (Name MTabR n))
+  }
+
+sinkDOFEnv :: (DExt n l) => DOFEnv n r a -> DOFEnv l r a
+sinkDOFEnv env =
+  DOFEnv
+    { deDiagD = deDiagD env,
+      deInputSeeds = deInputSeeds env,
+      deScalarSeeds = nmMap (\(g, s) -> (sinkDOFGradFn g, sinkExpr s)) (nmSink (deScalarSeeds env)),
+      deLetGrads = map (\(v, g) -> (sinkName v, sinkDOFGradFn g)) (deLetGrads env),
+      deRefGMTab = nmMap sinkName (nmSink (deRefGMTab env)),
+      deRefSRef = nmMap sinkName (nmSink (deRefSRef env)),
+      deMTabGMTab = nmMap sinkName (nmSink (deMTabGMTab env)),
+      deMTabSMTab = nmMap sinkName (nmSink (deMTabSMTab env))
+    }
+
 data DOFState r a = DOFState
-  { dsNextVar :: !Int,
-    dsNodeCache :: !(Map.Map Digest (SomeDOFTriple r a)),
+  { dsNodeCache :: !(Map.Map Digest (SomeDOFTriple r a)),
     dsMultiCache :: !(Map.Map Digest ([SomeRawNodeAny], [SomeRawNodeAny]))
   }
 
 type DOFM r a = State (DOFState r a)
 
-allocDOFVar :: DOFM r a Int
-allocDOFVar = do
-  v <- gets dsNextVar
-  modify' (\st -> st {dsNextVar = v + 1})
-  pure v
+allocFreshList :: forall rSrc rDst n s. [Name rSrc n] -> Scope s -> ([(Name rSrc n, Name rDst s)], Scope s)
+allocFreshList [] sc = ([], sc)
+allocFreshList (x : xs) sc =
+  let (y, sc1) = unsafeFreshBinderIn sc
+      (ys, sc2) = allocFreshList @rSrc @rDst xs sc1
+   in ((x, y) : ys, sc2)
 
 wrapLetGrads ::
-  (TensorScalar a) =>
-  [(Int, IxExpr r -> RawExpr a)] ->
-  IxExpr r ->
-  RawExpr a ->
-  RawExpr a
-wrapLetGrads revLets k body =
-  foldl (\acc (gv, gRhs) -> mkLet gv (gRhs k) acc) body revLets
+  forall m r a.
+  (Distinct m, TensorScalar a) =>
+  Scope m ->
+  [(Name ScR m, DOFGradFn m r a)] ->
+  RawIx m r ->
+  RawExpr m a ->
+  RawExpr m a
+wrapLetGrads sc0 revLets rIx0 body0 =
+  case dExtRefl @m of
+    Ext ->
+      foldr
+        ( \(gv, gRhs) acc ->
+            unsafeBinderAtId @ScR @m (nameId gv) $ \bG ->
+              mkLet bG (runDOFGradFn gRhs sc0 rIx0) (unsafeCoerce acc)
+        )
+        body0
+        (reverse revLets)
 
--- | Propagate DOF triples @(v, g :: r x sh, s :: sh)@ across an entire 'RawNode'
--- DAG, memoizing by Merkle 'Digest'.
+-- | Propagate DOF triples @(v, g :: r x sh, s :: sh)@ across a closed
+-- 'RawNode VoidS' DAG, memoizing by Merkle 'Digest'.
 dofNode ::
   forall r i a.
   (IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
   Tab r (Expr a) ->
   Map.Map Text.Text (DOFInputSeed r a) ->
-  RawNode i a ->
+  RawNode VoidS i a ->
   DOFTripleNode r i a
 dofNode diagD seeds root =
   let isAtomicDOF call = case cnacDOF call of Just _ -> True; Nothing -> False
@@ -419,40 +518,25 @@ dofNode diagD seeds root =
       stopAtAnyCustom attrs = case lookupPrimAttr customNodeADKey attrs of
         Just _ -> True
         Nothing -> False
-      cseForDOF :: (TensorScalar b) => RawNode k b -> RawNode k b
+      cseForDOF :: (TensorScalar b) => RawNode VoidS k b -> RawNode VoidS k b
       cseForDOF = cseRawNodeStopAt stopAtDOF
       rootCSE = normalizeCustomADNodeWith isAtomicDOF cseForDOF (cseForDOF root)
-      initEnv =
-        DOFEnv
-          { deDiagD = diagD,
-            deInputSeeds = seeds,
-            deScalarSeeds = IM.empty,
-            deLetGrads = [],
-            deSTGOff = 0,
-            deSTSOff = 0
-          }
-      seedMaxVar =
-        foldl
-          (\acc (DOFInputSeed _ gIn sIn) -> maximum [acc, maxVarInRawNode gIn, maxVarInRawNode sIn])
-          0
-          (Map.elems seeds)
-      initNextVar = max 200000 (1 + max (maxVarInRawNode rootCSE) seedMaxVar)
       initSt =
         DOFState
-          { dsNextVar = initNextVar,
-            dsNodeCache = Map.empty,
+          { dsNodeCache = Map.empty,
             dsMultiCache = Map.empty
           }
-      DOFTripleNode pOut gOut sOut = evalState (dofNodeM initEnv rootCSE) initSt
+      DOFTripleNode pOut gOut sOut = evalState (dofClosedNodeM diagD seeds rootCSE) initSt
    in DOFTripleNode pOut (cseRawNodeStopAt stopAtAnyCustom gOut) (cseRawNodeStopAt stopAtAnyCustom sOut)
 
-dofNodeM ::
+dofClosedNodeM ::
   forall r i a.
   (IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
-  DOFEnv r a ->
-  RawNode i a ->
+  Tab r (Expr a) ->
+  Map.Map Text.Text (DOFInputSeed r a) ->
+  RawNode VoidS i a ->
   DOFM r a (DOFTripleNode r i a)
-dofNodeM env0 node = do
+dofClosedNodeM diagD seeds node = do
   let dig = rawNodeDigest node
       sh = rawNodeShape node
   mCached <- gets (Map.lookup dig . dsNodeCache)
@@ -460,231 +544,369 @@ dofNodeM env0 node = do
     Just (SomeDOFTriple sh' tr)
       | Just Refl <- eqSIx sh sh' -> pure tr
     _ -> do
-      tr <- computeDOFNode node
+      let closedEnv =
+            DOFEnv
+              { deDiagD = diagD,
+                deInputSeeds = seeds,
+                deScalarSeeds = nmEmpty,
+                deLetGrads = [],
+                deRefGMTab = nmEmpty,
+                deRefSRef = nmEmpty,
+                deMTabGMTab = nmEmpty,
+                deMTabSMTab = nmEmpty
+              }
+      let scInit = unsafeAdvanceScope emptyScope (1 + maxBinderIdNode node)
+      DOFTripleScoped pN gN sN <- computeDOFNode scInit closedEnv node
+      let tr = DOFTripleNode pN gN sN
       modify' (\st -> st {dsNodeCache = Map.insert dig (SomeDOFTriple sh tr) (dsNodeCache st)})
       pure tr
+
+dofNodeM ::
+  forall n r i a.
+  (Distinct n, IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
+  Scope n ->
+  DOFEnv n r a ->
+  RawNode n i a ->
+  DOFM r a (DOFTripleScoped n r i a)
+dofNodeM sc env node =
+  case tryCloseNode node of
+    Just closed -> do
+      DOFTripleNode pC gC sC <- dofClosedNodeM (deDiagD env) (deInputSeeds env) closed
+      pure (DOFTripleScoped (sinkClosedNode pC) (sinkClosedNode gC) (sinkClosedNode sC))
+    Nothing ->
+      computeDOFNode sc env node
+
+computeDOFNode ::
+  forall n r i a.
+  (Distinct n, IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
+  Scope n ->
+  DOFEnv n r a ->
+  RawNode n i a ->
+  DOFM r a (DOFTripleScoped n r i a)
+computeDOFNode sc env = \case
+  n@(NInput _ nm sh) ->
+    case Map.lookup nm (deInputSeeds env) of
+      Just (DOFInputSeed sh' gIn sIn)
+        | Just Refl <- eqSIx sh sh' -> pure (DOFTripleScoped n (sinkClosedNode gIn) (sinkClosedNode sIn))
+      _ -> pure (DOFTripleScoped n (zeroRawNode (SIxProd srSh sh)) (zeroRawNode sh))
+  n@(NFor _ sh b@(Binder _) body) ->
+    withDistinctExt (binderExt b) $ do
+      let sc1 = extendScope sc b
+      (_, gBodyFn, sBody) <- dofExprM sc1 (sinkDOFEnv env) body
+      let pSh = SIxProd srSh sh
+          gNode =
+            withFresh sc1 $ \bR sc1R ->
+              let gBodyAtR = runDOFGradFn gBodyFn sc1R (RIxVar (nameOf bR) srSh)
+               in withFresh sc $ \bP scP ->
+                    let pIx = RIxVar (nameOf bP) pSh
+                        s0 = sinkSub (idSub :: Sub n n)
+                        s1 = extendSubSubstIx b (RIxSnd pIx) s0
+                        s2 = extendSubSubstIx bR (RIxFst pIx) s1
+                     in mkFor pSh bP (substExpr scP s2 gBodyAtR)
+      pure (DOFTripleScoped n gNode (mkFor sh b sBody))
+  n@(NReindex _ morph inner) -> do
+    DOFTripleScoped _ gIn sIn <- dofNodeM sc env inner
+    let gOut = case morph of
+          MorphIso iso -> mkReindex (MorphIso (IsoProd (IsoRefl srSh) iso)) gIn
+          MorphPrism pr -> mkReindex (MorphPrism (PrismProd (PrismIso (IsoRefl srSh)) pr)) gIn
+          MorphAffine aff ->
+            let srcSh = SIxProd srSh (rawNodeShape n)
+                dstSh = rawNodeShape inner
+             in withFresh sc $ \bP scP ->
+                  withFresh scP $ \bDst _ ->
+                    case dExtTrans (binderExt bP) (binderExt bDst) of
+                      Ext ->
+                        let pIx = RIxVar (nameOf bP) srcSh
+                         in mkFor
+                              srcSh
+                              bP
+                              (mkGuardedAffine aff (RIxSnd pIx) bDst (mkIndex (sinkNode gIn) (RIxPair (sinkIx (RIxFst pIx)) (RIxVar (nameOf bDst) dstSh))))
+    pure (DOFTripleScoped n gOut (mkReindex morph sIn))
+  n@(NScatter _ cm si sj b@(Binder _) dstIx valE) ->
+    withDistinctExt (binderExt b) $ do
+      let sc1 = extendScope sc b
+      (_, gValFn, sVal) <- dofExprM sc1 (sinkDOFEnv env) valE
+      let (gOut, sOut) = dofScatterIR sc cm si sj diagD b dstIx valE (runDOFGradFn gValFn) sVal n
+      pure (DOFTripleScoped n gOut sOut)
+  n@(NRunAccum _ cm sh (AccumProgram stms)) -> do
+    (gOut, sOut) <- dofRunAccumM sc env cm sh stms n
+    pure (DOFTripleScoped n gOut sOut)
+  n@(NRunST _ sh (STProgram (stms :: [STStmt l]) resMTab)) ->
+    enterSTScope sc (1 + maxSTId stms) $ \(scL :: Scope l) ->
+      withOpenedScope scL $ \(sc0 :: Scope s) ->
+        case dExtTrans (Ext :: ExtEvidence n l) (Ext :: ExtEvidence l s) of
+          Ext -> do
+            let (localRefs, localMTabs) = collectLocalSTNames stms
+                (refGPairs, sc1) = allocFreshList @RefR @MTabR localRefs sc0
+                (refSPairs, sc2) = allocFreshList @RefR @RefR localRefs sc1
+                (mtabGPairs, sc3) = allocFreshList @MTabR @MTabR localMTabs sc2
+                (mtabSPairs, sc4) = allocFreshList @MTabR @MTabR localMTabs sc3
+                baseEnv = sinkDOFEnv env
+                mtabGMap = foldl' (\acc (o, nw) -> nmInsert (sinkName o) nw acc) (deMTabGMTab baseEnv) mtabGPairs
+                mtabSMap = foldl' (\acc (o, nw) -> nmInsert (sinkName o) nw acc) (deMTabSMTab baseEnv) mtabSPairs
+                envST =
+                  baseEnv
+                    { deRefGMTab = foldl' (\acc (o, nw) -> nmInsert (sinkName o) nw acc) (deRefGMTab baseEnv) refGPairs,
+                      deRefSRef = foldl' (\acc (o, nw) -> nmInsert (sinkName o) nw acc) (deRefSRef baseEnv) refSPairs,
+                      deMTabGMTab = mtabGMap,
+                      deMTabSMTab = mtabSMap
+                    }
+                stmsS = map sinkSTStmt stms
+            stms' <- concat <$> mapM (dofSTStmtM sc4 envST) stmsS
+            let resMTabS = sinkName resMTab
+                gRes = maybe resMTabS id (nmLookup resMTabS mtabGMap)
+                sRes = maybe resMTabS id (nmLookup resMTabS mtabSMap)
+                gNode = mkRunST (SIxProd srSh sh) (STProgram stms' gRes)
+                sNode = mkRunST sh (STProgram stms' sRes)
+            pure (DOFTripleScoped n gNode sNode)
+  n@(NRunSTOut _ (STMultiCall _ (stms :: [STStmt l]) outs) idx) ->
+    let sh = rawNodeShape n
+        resMTab = stOutSpecsNames outs !! outIdxInt idx
+     in enterSTScope sc (1 + maxSTId stms) $ \(scL :: Scope l) ->
+          withOpenedScope scL $ \(sc0 :: Scope s) ->
+            case dExtTrans (Ext :: ExtEvidence n l) (Ext :: ExtEvidence l s) of
+              Ext -> do
+                let (localRefs, localMTabs) = collectLocalSTNames stms
+                    (refGPairs, sc1) = allocFreshList @RefR @MTabR localRefs sc0
+                    (refSPairs, sc2) = allocFreshList @RefR @RefR localRefs sc1
+                    (mtabGPairs, sc3) = allocFreshList @MTabR @MTabR localMTabs sc2
+                    (mtabSPairs, sc4) = allocFreshList @MTabR @MTabR localMTabs sc3
+                    baseEnv = sinkDOFEnv env
+                    mtabGMap = foldl' (\acc (o, nw) -> nmInsert (sinkName o) nw acc) (deMTabGMTab baseEnv) mtabGPairs
+                    mtabSMap = foldl' (\acc (o, nw) -> nmInsert (sinkName o) nw acc) (deMTabSMTab baseEnv) mtabSPairs
+                    envST =
+                      baseEnv
+                        { deRefGMTab = foldl' (\acc (o, nw) -> nmInsert (sinkName o) nw acc) (deRefGMTab baseEnv) refGPairs,
+                          deRefSRef = foldl' (\acc (o, nw) -> nmInsert (sinkName o) nw acc) (deRefSRef baseEnv) refSPairs,
+                          deMTabGMTab = mtabGMap,
+                          deMTabSMTab = mtabSMap
+                        }
+                    stmsS = map sinkSTStmt stms
+                stms' <- concat <$> mapM (dofSTStmtM sc4 envST) stmsS
+                let resMTabS = sinkName resMTab
+                    gRes = maybe resMTabS id (nmLookup resMTabS mtabGMap)
+                    sRes = maybe resMTabS id (nmLookup resMTabS mtabSMap)
+                    gNode = mkRunST (SIxProd srSh sh) (STProgram stms' gRes)
+                    sNode = mkRunST sh (STProgram stms' sRes)
+                pure (DOFTripleScoped n gNode sNode)
+  n@(NScan _ sh initE xs bC@(Binder _) bX@(Binder _) stepE) -> do
+    (gOut, sOut) <- dofScanRecurrenceM sc env sh initE xs bC bX stepE
+    pure (DOFTripleScoped n gOut sOut)
+  n@(NAssocScan _ mon sh xs)
+    | msFastKind mon == MonoidFastCustom ->
+        case mon of
+          MonoidSpec {msEmpty = emptyE, msLhsBinder = bL, msRhsBinder = bR, msCombine = combE} ->
+            withFresh2 sc $ \bC bX (sc2 :: Scope l2) ->
+              let s =
+                    extendSubSubstSc bR (mkScalarVar (nameOf bX) "mon_r" :: RawExpr l2 a) $
+                      extendSubSubstSc bL (mkScalarVar (sinkName (nameOf bC)) "mon_l" :: RawExpr l2 a) emptyVoidSub
+                  stepE = substExpr sc2 s combE
+               in do
+                    (gOut, sOut) <- dofScanRecurrenceM sc env sh (sinkClosedExpr emptyE) xs bC bX stepE
+                    pure (DOFTripleScoped n gOut sOut)
+    | otherwise -> do
+        DOFTripleScoped pXs gXs sXs <- dofNodeM sc env xs
+        let (gOut, sOut) = dofAssocScanIR sc mon sh diagD pXs n gXs sXs
+        pure (DOFTripleScoped n gOut sOut)
+  n@(NContract _ sr spec) -> do
+    opDOFs <-
+      mapM
+        ( \(ContractOperand opN ls) -> do
+            DOFTripleScoped _ gN sN <- dofNodeM sc env opN
+            pure (ContractOperand gN ls, ContractOperand sN ls)
+        )
+        (csOperands spec)
+    let (gOut, sOut) = dofContractIR sc sr spec diagD n opDOFs
+    pure (DOFTripleScoped n gOut sOut)
+  n@(NKernelPrim _ call idx) -> do
+    let spec = kcSpec call
+        cDig = kcDigest call
+        outSh = rawNodeShape n
+        k = outIdxInt idx
+    case lookupPrimAttr kernelDOFRuleKey (kpAttrs spec) of
+      Just dofRule -> do
+        (gOuts, sOuts) <- evalMultiDOFCall (deDiagD env) (deInputSeeds env) cDig dofRule (hNodeArgsToAnyDOF (kcArgs call))
+        DOFTripleNode _ gN sN <- projectMultiDOF ("KernelPrimSpec " <> Text.unpack (kpName spec)) outSh k gOuts sOuts
+        pure (DOFTripleScoped n (sinkClosedNode gN) (sinkClosedNode sN))
+      Nothing ->
+        error ("dofNode: KernelPrimSpec " <> Text.unpack (kpName spec) <> " has no ad_kernel_dof_rule in PrimAttrMap")
+  n@(NIterate {}) ->
+    if Set.disjoint (Set.fromList (collectInputNamesNode n)) (Map.keysSet (deInputSeeds env))
+      then pure (DOFTripleScoped n (zeroRawNode (SIxProd srSh (rawNodeShape n))) (zeroRawNode (rawNodeShape n)))
+      else error "dofNode: direct forward-Laplacian AD through NIterate is not supported; differentiate inside the step function instead"
+  n@(NAnnotate _ attrs _)
+    | Just (AffineScanAttr shA (asN :: RawNode VoidS iA aA) bsN) <- lookupPrimAttr affineScanAttrKey attrs,
+      Just Refl <- eqT @a @aA,
+      Just Refl <- eqSIx (rawNodeShape n) shA -> do
+        DOFTripleScoped pA gA sA <- dofNodeM sc env (sinkClosedNode asN)
+        DOFTripleScoped pB gB sB <- dofNodeM sc env (sinkClosedNode bsN)
+        let pY =
+              if rawNodeDigest pA == rawNodeDigest asN && rawNodeDigest pB == rawNodeDigest bsN
+                then n
+                else withIxSet shA $
+                  tabToRawNode sc (koggeStoneAffineScan (rawNodeInScope sc pA) (rawNodeInScope sc pB))
+            (gY, sY) = dofAffineScanIR sc shA (deDiagD env) pA pY gA sA gB sB
+        pure (DOFTripleScoped pY gY sY)
+  n@(NAnnotate _ attrs inner) ->
+    case lookupPrimAttr customNodeADKey attrs of
+      Just (CustomNodeADAttr call outIdx)
+        | Just dofRule <- cnacDOF call -> do
+            let cDig = cnacId call
+                outSh = rawNodeShape n
+            (gOuts, sOuts) <- evalMultiDOFCall (deDiagD env) (deInputSeeds env) cDig dofRule (cnacInputs call)
+            DOFTripleNode _ gN sN <- projectMultiDOF ("CustomNodeADCall " <> Text.unpack (cnacName call)) outSh outIdx gOuts sOuts
+            pure (DOFTripleScoped n (sinkClosedNode gN) (sinkClosedNode sN))
+      _ -> do
+        DOFTripleScoped pIn gIn sIn <- dofNodeM sc env inner
+        pure (DOFTripleScoped (mkAnnotateNode attrs pIn) gIn sIn)
   where
-    -- A RawNode is an independent table scope: never leak an enclosing
-    -- consumer's local ELet / TensorST bindings into a child RawNode!
-    env = env0 {deScalarSeeds = IM.empty, deLetGrads = [], deSTGOff = 0, deSTSOff = 0}
     srSh = six @r
     diagD = deDiagD env
 
-    computeDOFNode :: RawNode i a -> DOFM r a (DOFTripleNode r i a)
-    computeDOFNode = \case
-      n@(NInput _ nm sh) ->
-        case Map.lookup nm (deInputSeeds env) of
-          Just (DOFInputSeed sh' gIn sIn)
-            | Just Refl <- eqSIx sh sh' -> pure (DOFTripleNode n gIn sIn)
-          _ -> pure (DOFTripleNode n (zeroRawNode (SIxProd srSh sh)) (zeroRawNode sh))
-      n@(NFor _ sh v body) -> do
-        (_, gBodyFn, sBody) <- dofExprM env body
-        pVar <- allocDOFVar
-        let pSh = SIxProd srSh sh
-            gBody = substIxVarExpr v (RIxSnd (RIxVar pVar pSh)) (gBodyFn (RIxFst (RIxVar pVar pSh)))
-        pure (DOFTripleNode n (mkFor pSh pVar gBody) (mkFor sh v sBody))
-      n@(NReindex _ morph inner) -> do
-        DOFTripleNode _ gIn sIn <- dofNodeM env inner
-        gOut <- case morph of
-          MorphIso iso -> pure (mkReindex (MorphIso (IsoProd (IsoRefl srSh) iso)) gIn)
-          MorphPrism pr -> pure (mkReindex (MorphPrism (PrismProd (PrismIso (IsoRefl srSh)) pr)) gIn)
-          MorphAffine aff -> do
-            pVar <- allocDOFVar
-            dv <- allocDOFVar
-            let srcSh = SIxProd srSh (rawNodeShape n)
-                dstSh = rawNodeShape inner
-                pIx = RIxVar pVar srcSh
-            pure
-              ( mkFor
-                  srcSh
-                  pVar
-                  (mkGuardedAffine aff (RIxSnd pIx) dv (mkIndex gIn (RIxPair (RIxFst pIx) (RIxVar dv dstSh))))
-              )
-        pure (DOFTripleNode n gOut (mkReindex morph sIn))
-      n@(NScatter _ cm si sj v dstIx valE) -> do
-        (_, gValFn, sVal) <- dofExprM env valE
-        let (gOut, sOut) = dofScatterIR cm si sj diagD v dstIx valE gValFn sVal n
-        pure (DOFTripleNode n gOut sOut)
-      n@(NRunAccum _ cm sh (AccumProgram stms)) -> do
-        (gOut, sOut) <- dofRunAccumM env cm sh stms n
-        pure (DOFTripleNode n gOut sOut)
-      n@(NRunST _ sh (STProgram stms resId)) -> do
-        let baseOff = 1 + maxSTId stms
-            gOff = baseOff
-            sOff = 2 * baseOff
-            envST = env {deSTGOff = gOff, deSTSOff = sOff}
-        stms' <- concat <$> mapM (dofSTStmtM envST) stms
-        let gNode = mkRunST (SIxProd srSh sh) (STProgram stms' (resId + gOff))
-            sNode = mkRunST sh (STProgram stms' (resId + sOff))
-        pure (DOFTripleNode n gNode sNode)
-      n@(NRunSTOut _ call idx) -> do
-        let stms = smcStmts call
-            sh = rawNodeShape n
-            resId = stOutSpecsIds (smcOuts call) !! outIdxInt idx
-            baseOff = 1 + maxSTId stms
-            gOff = baseOff
-            sOff = 2 * baseOff
-            envST = env {deSTGOff = gOff, deSTSOff = sOff}
-        stms' <- concat <$> mapM (dofSTStmtM envST) stms
-        let gNode = mkRunST (SIxProd srSh sh) (STProgram stms' (resId + gOff))
-            sNode = mkRunST sh (STProgram stms' (resId + sOff))
-        pure (DOFTripleNode n gNode sNode)
-      n@(NScan _ sh initE xs cVar xVar stepE) -> do
-        (gOut, sOut) <- dofScanRecurrenceM env sh initE xs cVar xVar stepE
-        pure (DOFTripleNode n gOut sOut)
-      n@(NAssocScan _ mon sh xs)
-        | msFastKind mon == MonoidFastCustom -> do
-            (gOut, sOut) <- dofScanRecurrenceM env sh (msEmpty mon) xs (msLhsVar mon) (msRhsVar mon) (msCombine mon)
-            pure (DOFTripleNode n gOut sOut)
-        | otherwise -> do
-            DOFTripleNode pXs gXs sXs <- dofNodeM env xs
-            let (gOut, sOut) = dofAssocScanIR mon sh diagD pXs n gXs sXs
-            pure (DOFTripleNode n gOut sOut)
-      n@(NContract _ sr spec) -> do
-        opDOFs <-
-          mapM
-            ( \(ContractOperand opN ls) -> do
-                DOFTripleNode _ gN sN <- dofNodeM env opN
-                pure (ContractOperand gN ls, ContractOperand sN ls)
-            )
-            (csOperands spec)
-        let (gOut, sOut) = dofContractIR sr spec diagD n opDOFs
-        pure (DOFTripleNode n gOut sOut)
-      n@(NKernelPrim _ call idx) -> do
-        let spec = kcSpec call
-            cDig = kcDigest call
-            outSh = rawNodeShape n
-            k = outIdxInt idx
-        case lookupPrimAttr kernelDOFRuleKey (kpAttrs spec) of
-          Just dofRule -> do
-            (gOuts, sOuts) <- evalMultiDOFCall env cDig dofRule (hNodeArgsToAnyDOF (kcArgs call))
-            projectMultiDOF ("KernelPrimSpec " <> Text.unpack (kpName spec)) n outSh k gOuts sOuts
-          Nothing ->
-            error ("dofNode: KernelPrimSpec " <> Text.unpack (kpName spec) <> " has no ad_kernel_dof_rule in PrimAttrMap")
-      n@(NIterate {}) ->
-        if Set.disjoint (Set.fromList (collectInputNamesNode n)) (Map.keysSet (deInputSeeds env))
-          then pure (DOFTripleNode n (zeroRawNode (SIxProd srSh (rawNodeShape n))) (zeroRawNode (rawNodeShape n)))
-          else error "dofNode: direct forward-Laplacian AD through NIterate is not supported; differentiate inside the step function instead"
-      n@(NAnnotate _ attrs _)
-        | Just (AffineScanAttr shA (asN :: RawNode iA aA) bsN) <- lookupPrimAttr affineScanAttrKey attrs,
-          Just Refl <- eqT @a @aA,
-          Just Refl <- eqSIx (rawNodeShape n) shA -> do
-            DOFTripleNode pA gA sA <- dofNodeM env asN
-            DOFTripleNode pB gB sB <- dofNodeM env bsN
-            let pY =
-                  if rawNodeDigest pA == rawNodeDigest asN && rawNodeDigest pB == rawNodeDigest bsN
-                    then n
-                    else withIxSet shA $
-                      let lvl = 1 + max (maxVarInNode pA) (maxVarInNode pB)
-                       in tabToRawNode lvl (koggeStoneAffineScan (rawNodeToTab pA) (rawNodeToTab pB))
-                (gY, sY) = dofAffineScanIR shA (deDiagD env) pA pY gA sA gB sB
-            pure (DOFTripleNode pY gY sY)
-      n@(NAnnotate _ attrs inner) ->
-        case lookupPrimAttr customNodeADKey attrs of
-          Just (CustomNodeADAttr call outIdx)
-            | Just dofRule <- cnacDOF call -> do
-                let cDig = cnacId call
-                    outSh = rawNodeShape n
-                (gOuts, sOuts) <- evalMultiDOFCall env cDig dofRule (cnacInputs call)
-                projectMultiDOF ("CustomNodeADCall " <> Text.unpack (cnacName call)) n outSh outIdx gOuts sOuts
-          _ -> do
-            DOFTripleNode pIn gIn sIn <- dofNodeM env inner
-            pure (DOFTripleNode (mkAnnotateNode attrs pIn) gIn sIn)
-
 dofScanRecurrenceM ::
-  forall r i a.
-  (IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
-  DOFEnv r a ->
+  forall n l1 l2 r i a.
+  (Distinct n, DExt n l1, DExt l1 l2, IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
+  Scope n ->
+  DOFEnv n r a ->
   SIx i ->
-  RawExpr a ->
-  RawNode i a ->
-  Int ->
-  Int ->
-  RawExpr a ->
-  DOFM r a (RawNode (IxProd r i) a, RawNode i a)
-dofScanRecurrenceM env sh initE xs cVar xVar stepE = do
+  RawExpr n a ->
+  RawNode n i a ->
+  NameBinder ScR n l1 ->
+  NameBinder ScR l1 l2 ->
+  RawExpr l2 a ->
+  DOFM r a (RawNode n (IxProd r i) a, RawNode n i a)
+dofScanRecurrenceM sc env sh initE xs bC bX stepE = do
   let srSh = six @r
-  (_, gInitFn, sInit) <- dofExprM env initE
-  DOFTripleNode pXs gXs sXs <- dofNodeM env xs
-  ixVar <- allocDOFVar
-  rVar <- allocDOFVar
-  let cId = 0
-      gCId = 1 -- MTab r a
-      sCId = 2
-      outGId = 3 -- MTab (r x sh) a
-      outSId = 4 -- MTab sh a
-      tmpVId = 5
-      tmpGId = 6 -- MTab r a
-      tmpSId = 7
-      gCRead rIx = mkReadMTab gCId srSh rIx
-      gXRead rIx = mkIndex gXs (RIxPair rIx (RIxVar ixVar sh))
-      envStep =
-        env
-          { deScalarSeeds =
-              IM.insert cVar (gCRead, mkReadRef @a sCId) $
-                IM.insert xVar (gXRead, mkIndex sXs (RIxVar ixVar sh)) (deScalarSeeds env)
-          }
-  (_, gStepFn, sStep0) <- dofExprM envStep stepE
-  let subStep = substScalarVarsInExpr (IM.fromList [(cVar, mkReadRef @a cId), (xVar, mkIndex pXs (RIxVar ixVar sh))])
-      stepP = subStep stepE
-      stepG rIx = subStep (gStepFn rIx)
-      stepS = subStep sStep0
-      initGNode = mkFor srSh rVar (gInitFn (RIxVar rVar srSh))
-      stms =
-        [ STNewRef cId initE,
-          STNewMTab gCId srSh initGNode,
-          STNewRef sCId sInit,
-          STNewMTab outGId (SIxProd srSh sh) (zeroRawNode (SIxProd srSh sh) :: RawNode (IxProd r i) a),
-          STNewMTab outSId sh (zeroRawNode sh :: RawNode i a),
-          STNewMTab tmpGId srSh (zeroRawNode srSh :: RawNode r a),
-          STFor
-            sh
-            ixVar
-            [ STNewRef tmpVId stepP,
-              STFor srSh rVar [STWriteMTab tmpGId srSh (RIxVar rVar srSh) (stepG (RIxVar rVar srSh))],
-              STNewRef tmpSId stepS,
-              STWriteRef cId (mkReadRef @a tmpVId),
-              STFor
-                srSh
-                rVar
-                [ STWriteMTab gCId srSh (RIxVar rVar srSh) (mkReadMTab tmpGId srSh (RIxVar rVar srSh) :: RawExpr a),
-                  STWriteMTab outGId (SIxProd srSh sh) (RIxPair (RIxVar rVar srSh) (RIxVar ixVar sh)) (mkReadMTab tmpGId srSh (RIxVar rVar srSh) :: RawExpr a)
-                ],
-              STWriteRef sCId (mkReadRef @a tmpSId),
-              STWriteMTab outSId sh (RIxVar ixVar sh) (mkReadRef @a tmpSId)
-            ]
-        ]
-  pure (mkRunST (SIxProd srSh sh) (STProgram stms outGId), mkRunST sh (STProgram stms outSId))
+  (_, gInitFn, sInit) <- dofExprM sc env initE
+  DOFTripleScoped pXs gXs sXs <- dofNodeM sc env xs
+  withOpenedScope sc $ \(sc0 :: Scope s0) ->
+    let (cId, sc1) = unsafeFreshBinderIn sc0
+        (gCId, sc2) = unsafeFreshBinderIn sc1
+        (sCId, sc3) = unsafeFreshBinderIn sc2
+        (outGId, sc4) = unsafeFreshBinderIn sc3
+        (outSId, sc5) = unsafeFreshBinderIn sc4
+        (tmpVId, sc6) = unsafeFreshBinderIn sc5
+        (tmpGId, sc7) = unsafeFreshBinderIn sc6
+        (tmpSId, sc8) = unsafeFreshBinderIn sc7
+        initGNode =
+          withFresh sc8 $ \bR0 scR0 ->
+            case dExtTrans (Ext :: ExtEvidence n s0) (binderExt bR0) of
+              Ext -> mkFor srSh bR0 (runDOFGradFn gInitFn scR0 (RIxVar (nameOf bR0) srSh))
+     in withFresh sc8 $ \(bIx :: NameBinder IxR s0 lIx) scIx ->
+          case dExtTrans (Ext :: ExtEvidence n s0) (binderExt bIx) of
+            Ext ->
+              withFresh2 scIx $ \bC' bX' scStep ->
+                case dExtTrans (binderExt bC') (binderExt bX') of
+                  Ext -> do
+                    let subRename =
+                          extendSubBinderSc bX bX' $
+                            extendSubBinderSc bC bC' $
+                              sinkSub (idSub :: Sub n n)
+                        stepE' = substExpr scStep subRename stepE
+                        gCIdIx = sinkName gCId :: Name MTabR lIx
+                        outGIdIx = sinkName outGId :: Name MTabR lIx
+                        tmpGIdIx = sinkName tmpGId :: Name MTabR lIx
+                        gXsIx = sinkNode gXs :: RawNode lIx (IxProd r i) a
+                        gCRead :: DOFGradFn lIx r a
+                        gCRead = DOFGradFn $ \_ rIx -> mkReadMTab (sinkName gCIdIx) srSh rIx
+                        gXRead :: DOFGradFn lIx r a
+                        gXRead = DOFGradFn $ \_ rIx -> mkIndex (sinkNode gXsIx) (RIxPair rIx (sinkIx (RIxVar (nameOf bIx) sh)))
+                        sCRead = mkReadSTRef @a (sinkName sCId) :: RawExpr lIx a
+                        sXRead = mkIndex (sinkNode sXs) (RIxVar (nameOf bIx) sh) :: RawExpr lIx a
+                        envIx = sinkDOFEnv env :: DOFEnv lIx r a
+                        envStep0 = sinkDOFEnv envIx
+                        envStep =
+                          envStep0
+                            { deScalarSeeds =
+                                nmInsert (sinkName (nameOf bC')) (sinkDOFGradFn gCRead, sinkExpr sCRead) $
+                                  nmInsert (nameOf bX') (sinkDOFGradFn gXRead, sinkExpr sXRead) (deScalarSeeds envStep0)
+                            }
+                    (_, gStepFn, sStep0) <- dofExprM scStep envStep stepE'
+                    let cRead = mkReadSTRef @a (sinkName cId)
+                        xRead = mkIndex (sinkNode pXs) (RIxVar (nameOf bIx) sh)
+                        stepP = substDualSc scIx bC' bX' cRead xRead stepE'
+                        stepS = substDualSc scIx bC' bX' cRead xRead sStep0
+                        writeTmpG =
+                          withFresh scIx $ \bR scIxR ->
+                            withFresh2 scIxR $ \bC'' bX'' scSub ->
+                              case dExtTrans (binderExt bC'') (binderExt bX'') of
+                                Ext ->
+                                  let rIx = RIxVar (nameOf bR) srSh
+                                      gAtR =
+                                        withFresh scStep $ \bR0 scStepR ->
+                                          let gRaw0 = runDOFGradFn gStepFn scStepR (RIxVar (nameOf bR0) srSh)
+                                              sRen =
+                                                extendSubSubstIx bR0 (sinkIx rIx) $
+                                                  extendSubBinderSc bX' bX'' $
+                                                    extendSubBinderSc bC' bC'' $
+                                                      sinkSub (idSub :: Sub lIx lIx)
+                                           in substExpr scSub sRen gRaw0
+                                      stepGR = substDualSc scIxR bC'' bX'' (sinkExpr cRead) (sinkExpr xRead) gAtR
+                                   in STFor srSh bR [STWriteMTab (sinkName tmpGIdIx) srSh rIx stepGR]
+                        copyG =
+                          withFresh scIx $ \bR (_ :: Scope lR) ->
+                            let rIx = RIxVar (nameOf bR) srSh
+                                tmpGRead = mkReadMTab (sinkName tmpGIdIx) srSh rIx :: RawExpr lR a
+                             in STFor
+                                  srSh
+                                  bR
+                                  [ STWriteMTab (sinkName gCIdIx) srSh rIx tmpGRead,
+                                    STWriteMTab (sinkName outGIdIx) (SIxProd srSh sh) (RIxPair rIx (sinkIx (RIxVar (nameOf bIx) sh))) tmpGRead
+                                  ]
+                        stms =
+                          [ STNewRef cId (sinkExpr initE),
+                            STNewMTab gCId srSh initGNode,
+                            STNewRef sCId (sinkExpr sInit),
+                            STNewMTab outGId (SIxProd srSh sh) (zeroRawNode (SIxProd srSh sh) :: RawNode s0 (IxProd r i) a),
+                            STNewMTab outSId sh (zeroRawNode sh :: RawNode s0 i a),
+                            STNewMTab tmpGId srSh (zeroRawNode srSh :: RawNode s0 r a),
+                            STFor
+                              sh
+                              bIx
+                              [ STNewRef (sinkName tmpVId) stepP,
+                                writeTmpG,
+                                STNewRef (sinkName tmpSId) stepS,
+                                STWriteRef (sinkName cId) (mkReadRef @a (sinkName tmpVId)),
+                                copyG,
+                                STWriteRef (sinkName sCId) (mkReadRef @a (sinkName tmpSId)),
+                                STWriteMTab (sinkName outSId) sh (RIxVar (nameOf bIx) sh) (mkReadRef @a (sinkName tmpSId))
+                              ]
+                          ]
+                    pure (mkRunST (SIxProd srSh sh) (STProgram stms outGId), mkRunST sh (STProgram stms outSId))
 
-hNodeArgsToAnyDOF :: HNodeArgs specs -> [SomeRawNodeAny]
+hNodeArgsToAnyDOF :: HNodeArgs n specs -> [SomeRawNodeAny]
 hNodeArgsToAnyDOF HNNil = []
-hNodeArgsToAnyDOF (HNCons n rest) = SomeRawNodeAny (rawNodeShape n) n : hNodeArgsToAnyDOF rest
+hNodeArgsToAnyDOF (HNCons n rest) =
+  case tryCloseNode n of
+    Just closed -> SomeRawNodeAny (rawNodeShape closed) closed : hNodeArgsToAnyDOF rest
+    Nothing -> error "dofNode: NKernelPrim arguments must be closed nodes"
 
 evalMultiDOFCall ::
   forall r a.
   (IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
-  DOFEnv r a ->
+  Tab r (Expr a) ->
+  Map.Map Text.Text (DOFInputSeed r a) ->
   Digest ->
   CustomKernelDOFRule ->
   [SomeRawNodeAny] ->
   DOFM r a ([SomeRawNodeAny], [SomeRawNodeAny])
-evalMultiDOFCall env cDig dofRule inBoxes = do
+evalMultiDOFCall diagD seeds cDig dofRule inBoxes = do
   mCached <- gets (Map.lookup cDig . dsMultiCache)
   case mCached of
     Just res -> pure res
     Nothing -> do
       (pIns, gIns, sIns) <- collectInDOFs inBoxes
-      let res = runCustomKernelDOF dofRule (deDiagD env) pIns gIns sIns
+      let res = runCustomKernelDOF dofRule diagD pIns gIns sIns
       modify' (\st -> st {dsMultiCache = Map.insert cDig res (dsMultiCache st)})
       pure res
   where
     srSh = six @r
     collectInDOFs [] = pure ([], [], [])
-    collectInDOFs (SomeRawNodeAny sh (inN :: RawNode ish ib) : rest) = do
+    collectInDOFs (SomeRawNodeAny sh (inN :: RawNode VoidS ish ib) : rest) = do
       (pR, gR, sR) <- collectInDOFs rest
       case eqT @a @ib of
         Just Refl -> do
-          DOFTripleNode pN gN sN <- dofNodeM env inN
+          DOFTripleNode pN gN sN <- dofClosedNodeM diagD seeds inN
           pure
             ( SomeRawNodeAny sh pN : pR,
               SomeRawNodeAny (SIxProd srSh sh) gN : gR,
@@ -693,266 +915,335 @@ evalMultiDOFCall env cDig dofRule inBoxes = do
         Nothing ->
           pure
             ( SomeRawNodeAny sh inN : pR,
-              SomeRawNodeAny (SIxProd srSh sh) (zeroRawNode (SIxProd srSh sh) :: RawNode (IxProd r ish) ib) : gR,
-              SomeRawNodeAny sh (zeroRawNode sh :: RawNode ish ib) : sR
+              SomeRawNodeAny (SIxProd srSh sh) (zeroRawNode (SIxProd srSh sh) :: RawNode VoidS (IxProd r ish) ib) : gR,
+              SomeRawNodeAny sh (zeroRawNode sh :: RawNode VoidS ish ib) : sR
             )
 
 projectMultiDOF ::
   forall r i a.
   (IxSet r, TensorScalar a) =>
   String ->
-  RawNode i a ->
   SIx i ->
   Int ->
   [SomeRawNodeAny] ->
   [SomeRawNodeAny] ->
   DOFM r a (DOFTripleNode r i a)
-projectMultiDOF label primalNode outSh k gOuts sOuts =
+projectMultiDOF label outSh k gOuts sOuts =
   case (drop k gOuts, drop k sOuts) of
-    (SomeRawNodeAny gSh (gN :: RawNode gK gb) : _, SomeRawNodeAny sSh (sN :: RawNode sK sb) : _)
+    (SomeRawNodeAny gSh (gN :: RawNode VoidS gK gb) : _, SomeRawNodeAny sSh (sN :: RawNode VoidS sK sb) : _)
       | Just Refl <- eqT @a @gb,
         Just Refl <- eqT @a @sb,
         Just Refl <- eqSIx (SIxProd (six @r) outSh) gSh,
         Just Refl <- eqSIx outSh sSh ->
-          pure (DOFTripleNode primalNode gN sN)
+          pure (DOFTripleNode (zeroRawNode outSh) gN sN)
     _ ->
       error ("dofNode: " <> label <> " DOF rule output #" <> show k <> " shape/scalar mismatch")
 
 dofRunAccumM ::
-  forall r i a.
-  (IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
-  DOFEnv r a ->
+  forall n r i a.
+  (Distinct n, IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
+  Scope n ->
+  DOFEnv n r a ->
   MonoidSpec a ->
   SIx i ->
-  [AccumStmt i a] ->
-  RawNode i a ->
-  DOFM r a (RawNode (IxProd r i) a, RawNode i a)
-dofRunAccumM env cm sh stms primalOut =
+  [AccumStmt n i a] ->
+  RawNode n i a ->
+  DOFM r a (RawNode n (IxProd r i) a, RawNode n i a)
+dofRunAccumM sc env cm sh stms primalOut =
   withIxSet sh $
     withFloatAdd @a (pure (zeroRawNode (SIxProd (six @r) sh), zeroRawNode sh)) $ do
       let srSh = six @r
           outShG = SIxProd srSh sh
           diagD = deDiagD env
-          outTab = rawNodeToTab primalOut
-      rVar <- allocDOFVar
-      gBody <- mapM (dofAccG rVar outTab) stms
-      let gOut = mkRunAccum (addMonoidSpec @a) outShG (AccumProgram [AccumParFor srSh rVar gBody])
+          outTab = rawNodeInScope sc primalOut
+      gOut <- withFresh sc $ \bR scR -> do
+        let rIx = RIxVar (nameOf bR) srSh
+            stmsR = map sinkAccumStmt stms
+        gBody <- mapM (dofAccG scR (sinkDOFEnv env) rIx outTab) stmsR
+        pure (mkRunAccum (addMonoidSpec @a) outShG (AccumProgram [AccumParFor srSh bR gBody]))
       sOut <-
         if commMonoidIsAdd cm
           then do
-            sBody <- mapM dofAccSAdd stms
+            sBody <- mapM (dofAccSAdd sc env) stms
             pure (mkRunAccum (addMonoidSpec @a) sh (AccumProgram sBody))
           else
             if msFastKind cm == MonoidFastLogAddExp
               then do
-                sBody <- mapM (dofAccSLSE diagD outTab) stms
+                sBody <- mapM (dofAccSLSE sc env diagD outTab) stms
                 let wSumNode = mkRunAccum (addMonoidSpec @a) sh (AccumProgram sBody)
-                    wSumTab = rawNodeToTab wSumNode
-                    gOutTab = rawNodeToTab gOut
-                    lvl = rVar + 2
+                    wSumTab = rawNodeInScope sc wSumNode
+                    gOutTab = rawNodeInScope sc gOut
                 pure $
-                  tabToRawNode lvl $
+                  tabToRawNode sc $
                     forIx @i $ \ix ->
                       (wSumTab ! ix) - sumIx @r (\k -> (diagD ! k) * (gOutTab ! IxPair k ix) * (gOutTab ! IxPair k ix))
               else do
-                sBody <- mapM (dofAccSWeight outTab) stms
+                sBody <- mapM (dofAccSWeight sc env outTab) stms
                 pure (mkRunAccum (addMonoidSpec @a) sh (AccumProgram sBody))
       pure (gOut, sOut)
   where
-    dofAccG :: Int -> Tab i (Expr a) -> AccumStmt i a -> DOFM r a (AccumStmt (IxProd r i) a)
-    dofAccG rVar outTab = \case
+    dofAccG ::
+      forall m.
+      (Distinct m) =>
+      Scope m ->
+      DOFEnv m r a ->
+      RawIx m r ->
+      Tab i (Expr a) ->
+      AccumStmt m i a ->
+      DOFM r a (AccumStmt m (IxProd r i) a)
+    dofAccG scM envM rIx outTab = \case
       AccumWrite ix valE -> do
-        (pV, gFn, _) <- dofExprM env valE
-        let rIx = RIxVar rVar (six @r)
-            gV = gFn rIx
+        (pV, gFn, _) <- dofExprM scM envM valE
+        let gV = case dExtRefl @m of
+              Ext -> runDOFGradFn gFn scM rIx
             outE =
               if commMonoidIsAdd cm
                 then gV
                 else
-                  let w = commMonoidElementWeight cm (rawExprToExpr pV) (outTab ! ix)
-                   in mulRawExpr (unExpr w (1 + max rVar (maxVarInExpr pV))) gV
+                  let w = commMonoidElementWeight cm (rawExprInScope scM pV) (outTab ! rawIxInScope scM ix)
+                   in mulRawExpr (unExpr w scM) gV
         pure (AccumWrite (RIxPair rIx ix) outE)
-      AccumParFor jSh v body -> AccumParFor jSh v <$> mapM (dofAccG rVar outTab) body
-      AccumWhen c body -> AccumWhen c <$> mapM (dofAccG rVar outTab) body
+      AccumParFor jSh b@(Binder _) body ->
+        withDistinctExt (binderExt b) $
+          AccumParFor jSh b <$> mapM (dofAccG (extendScope scM b) (sinkDOFEnv envM) (sinkIx rIx) outTab) body
+      AccumWhen c body ->
+        AccumWhen c <$> mapM (dofAccG scM envM rIx outTab) body
 
-    dofAccSAdd :: AccumStmt i a -> DOFM r a (AccumStmt i a)
-    dofAccSAdd = \case
+    dofAccSAdd ::
+      forall m.
+      (Distinct m) =>
+      Scope m ->
+      DOFEnv m r a ->
+      AccumStmt m i a ->
+      DOFM r a (AccumStmt m i a)
+    dofAccSAdd scM envM = \case
       AccumWrite ix valE -> do
-        (_, _, sV) <- dofExprM env valE
+        (_, _, sV) <- dofExprM scM envM valE
         pure (AccumWrite ix sV)
-      AccumParFor jSh v body -> AccumParFor jSh v <$> mapM dofAccSAdd body
-      AccumWhen c body -> AccumWhen c <$> mapM dofAccSAdd body
+      AccumParFor jSh b@(Binder _) body ->
+        withDistinctExt (binderExt b) $
+          AccumParFor jSh b <$> mapM (dofAccSAdd (extendScope scM b) (sinkDOFEnv envM)) body
+      AccumWhen c body ->
+        AccumWhen c <$> mapM (dofAccSAdd scM envM) body
 
-    dofAccSLSE :: Tab r (Expr a) -> Tab i (Expr a) -> AccumStmt i a -> DOFM r a (AccumStmt i a)
-    dofAccSLSE diagD outTab = \case
+    dofAccSLSE ::
+      forall m.
+      (Distinct m) =>
+      Scope m ->
+      DOFEnv m r a ->
+      Tab r (Expr a) ->
+      Tab i (Expr a) ->
+      AccumStmt m i a ->
+      DOFM r a (AccumStmt m i a)
+    dofAccSLSE scM envM diagD outTab = \case
       AccumWrite ix valE -> do
-        (pV, gFn, sV) <- dofExprM env valE
-        let lvl = 1 + maximum [maxVarInIx ix, maxVarInExpr pV, maxVarInExpr sV]
+        (pV, gFn, sV) <- dofExprM scM envM valE
+        let gn2Raw = dofDotRaw scM diagD (deLetGrads envM) gFn gFn
             contrib =
               unExpr
-                ( let p = exp (rawExprToExpr pV - (outTab ! ix))
-                      gn2 = sumIx @r (\k -> (diagD ! k) * rawExprToExpr (gFn k) * rawExprToExpr (gFn k))
-                   in p * (rawExprToExpr sV + gn2)
+                ( let p = exp (rawExprInScope scM pV - (outTab ! rawIxInScope scM ix))
+                   in p * (rawExprInScope scM sV + rawExprInScope scM gn2Raw)
                 )
-                lvl
+                scM
         pure (AccumWrite ix contrib)
-      AccumParFor jSh v body -> AccumParFor jSh v <$> mapM (dofAccSLSE diagD outTab) body
-      AccumWhen c body -> AccumWhen c <$> mapM (dofAccSLSE diagD outTab) body
+      AccumParFor jSh b@(Binder _) body ->
+        withDistinctExt (binderExt b) $
+          AccumParFor jSh b <$> mapM (dofAccSLSE (extendScope scM b) (sinkDOFEnv envM) diagD outTab) body
+      AccumWhen c body ->
+        AccumWhen c <$> mapM (dofAccSLSE scM envM diagD outTab) body
 
-    dofAccSWeight :: Tab i (Expr a) -> AccumStmt i a -> DOFM r a (AccumStmt i a)
-    dofAccSWeight outTab = \case
+    dofAccSWeight ::
+      forall m.
+      (Distinct m) =>
+      Scope m ->
+      DOFEnv m r a ->
+      Tab i (Expr a) ->
+      AccumStmt m i a ->
+      DOFM r a (AccumStmt m i a)
+    dofAccSWeight scM envM outTab = \case
       AccumWrite ix valE -> do
-        (pV, _, sV) <- dofExprM env valE
-        let lvl = 1 + max (maxVarInExpr pV) (maxVarInExpr sV)
-            w = commMonoidElementWeight cm (rawExprToExpr pV) (outTab ! ix)
-        pure (AccumWrite ix (mulRawExpr (unExpr w lvl) sV))
-      AccumParFor jSh v body -> AccumParFor jSh v <$> mapM (dofAccSWeight outTab) body
-      AccumWhen c body -> AccumWhen c <$> mapM (dofAccSWeight outTab) body
+        (pV, _, sV) <- dofExprM scM envM valE
+        let w = commMonoidElementWeight cm (rawExprInScope scM pV) (outTab ! rawIxInScope scM ix)
+        pure (AccumWrite ix (mulRawExpr (unExpr w scM) sV))
+      AccumParFor jSh b@(Binder _) body ->
+        withDistinctExt (binderExt b) $
+          AccumParFor jSh b <$> mapM (dofAccSWeight (extendScope scM b) (sinkDOFEnv envM) outTab) body
+      AccumWhen c body ->
+        AccumWhen c <$> mapM (dofAccSWeight scM envM outTab) body
 
 dofSTStmtM ::
-  forall r a.
-  (IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
-  DOFEnv r a ->
-  STStmt ->
-  DOFM r a [STStmt]
-dofSTStmtM env = \case
-  STNewRef rid (e :: RawExpr b) ->
+  forall n r a.
+  (Distinct n, IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
+  Scope n ->
+  DOFEnv n r a ->
+  STStmt n ->
+  DOFM r a [STStmt n]
+dofSTStmtM sc env = \case
+  STNewRef rid (e :: RawExpr n b) ->
     case eqT @a @b of
       Just Refl -> do
-        (pE, gFn, sE) <- dofExprM env e
-        rVar <- allocDOFVar
+        (pE, gFn, sE) <- dofExprM sc env e
         let srSh = six @r
-        pure
-          [ STNewRef rid pE,
-            STNewMTab (rid + deSTGOff env) srSh (zeroRawNode srSh :: RawNode r a),
-            STFor srSh rVar [STWriteMTab (rid + deSTGOff env) srSh (RIxVar rVar srSh) (gFn (RIxVar rVar srSh))],
-            STNewRef (rid + deSTSOff env) sE
-          ]
+        pure $ case (nmLookup rid (deRefGMTab env), nmLookup rid (deRefSRef env)) of
+          (Just gTid, Just sRid) ->
+            let writeG =
+                  withFresh sc $ \bR scR ->
+                    let rIx = RIxVar (nameOf bR) srSh
+                     in STFor srSh bR [STWriteMTab (sinkName gTid) srSh rIx (runDOFGradFn gFn scR rIx)]
+             in [ STNewRef rid pE,
+                  STNewMTab gTid srSh (zeroRawNode srSh :: RawNode n r a),
+                  writeG,
+                  STNewRef sRid sE
+                ]
+          _ -> [STNewRef rid pE]
       Nothing -> pure [STNewRef rid e]
-  STWriteRef rid (e :: RawExpr b) ->
+  STWriteRef rid (e :: RawExpr n b) ->
     case eqT @a @b of
       Just Refl -> do
-        (pE, gFn, sE) <- dofExprM env e
-        rVar <- allocDOFVar
+        (pE, gFn, sE) <- dofExprM sc env e
         let srSh = six @r
-        pure
-          [ STWriteRef (rid + deSTSOff env) sE,
-            STFor srSh rVar [STWriteMTab (rid + deSTGOff env) srSh (RIxVar rVar srSh) (gFn (RIxVar rVar srSh))],
-            STWriteRef rid pE
-          ]
+        pure $ case (nmLookup rid (deRefGMTab env), nmLookup rid (deRefSRef env)) of
+          (Just gTid, Just sRid) ->
+            let writeG =
+                  withFresh sc $ \bR scR ->
+                    let rIx = RIxVar (nameOf bR) srSh
+                     in STFor srSh bR [STWriteMTab (sinkName gTid) srSh rIx (runDOFGradFn gFn scR rIx)]
+             in [ STWriteRef sRid sE,
+                  writeG,
+                  STWriteRef rid pE
+                ]
+          _ -> [STWriteRef rid pE]
       Nothing -> pure [STWriteRef rid e]
-  STNewMTab tid sh (n :: RawNode j b) ->
+  STNewMTab tid sh (n :: RawNode n j b) ->
     case eqT @a @b of
       Just Refl -> do
-        DOFTripleNode pN gN sN <- dofNodeM env n
-        pure
-          [ STNewMTab tid sh pN,
-            STNewMTab (tid + deSTGOff env) (SIxProd (six @r) sh) gN,
-            STNewMTab (tid + deSTSOff env) sh sN
-          ]
+        DOFTripleScoped pN gN sN <- dofNodeM sc env n
+        pure $ case (nmLookup tid (deMTabGMTab env), nmLookup tid (deMTabSMTab env)) of
+          (Just gTid, Just sTid) ->
+            [ STNewMTab tid sh pN,
+              STNewMTab gTid (SIxProd (six @r) sh) gN,
+              STNewMTab sTid sh sN
+            ]
+          _ -> [STNewMTab tid sh pN]
       Nothing -> pure [STNewMTab tid sh n]
-  STWriteMTab tid sh ix (e :: RawExpr b) ->
+  STWriteMTab tid sh ix (e :: RawExpr n b) ->
     case eqT @a @b of
       Just Refl -> do
-        (pE, gFn, sE) <- dofExprM env e
-        rVar <- allocDOFVar
+        (pE, gFn, sE) <- dofExprM sc env e
         let srSh = six @r
-        pure
-          [ STWriteMTab (tid + deSTSOff env) sh ix sE,
-            STFor srSh rVar [STWriteMTab (tid + deSTGOff env) (SIxProd srSh sh) (RIxPair (RIxVar rVar srSh) ix) (gFn (RIxVar rVar srSh))],
-            STWriteMTab tid sh ix pE
-          ]
+        pure $ case (nmLookup tid (deMTabGMTab env), nmLookup tid (deMTabSMTab env)) of
+          (Just gTid, Just sTid) ->
+            let writeG =
+                  withFresh sc $ \bR scR ->
+                    let rIx = RIxVar (nameOf bR) srSh
+                     in STFor srSh bR [STWriteMTab (sinkName gTid) (SIxProd srSh sh) (RIxPair rIx (sinkIx ix)) (runDOFGradFn gFn scR rIx)]
+             in [ STWriteMTab sTid sh ix sE,
+                  writeG,
+                  STWriteMTab tid sh ix pE
+                ]
+          _ -> [STWriteMTab tid sh ix pE]
       Nothing -> pure [STWriteMTab tid sh ix e]
-  STAtomicAddMTab tid sh ix (e :: RawExpr b) ->
+  STAtomicAddMTab tid sh ix (e :: RawExpr n b) ->
     case eqT @a @b of
       Just Refl -> do
-        (pE, gFn, sE) <- dofExprM env e
-        rVar <- allocDOFVar
+        (pE, gFn, sE) <- dofExprM sc env e
         let srSh = six @r
-        pure
-          [ STAtomicAddMTab (tid + deSTSOff env) sh ix sE,
-            STFor srSh rVar [STAtomicAddMTab (tid + deSTGOff env) (SIxProd srSh sh) (RIxPair (RIxVar rVar srSh) ix) (gFn (RIxVar rVar srSh))],
-            STAtomicAddMTab tid sh ix pE
-          ]
+        pure $ case (nmLookup tid (deMTabGMTab env), nmLookup tid (deMTabSMTab env)) of
+          (Just gTid, Just sTid) ->
+            let writeG =
+                  withFresh sc $ \bR scR ->
+                    let rIx = RIxVar (nameOf bR) srSh
+                     in STFor srSh bR [STAtomicAddMTab (sinkName gTid) (SIxProd srSh sh) (RIxPair rIx (sinkIx ix)) (runDOFGradFn gFn scR rIx)]
+             in [ STAtomicAddMTab sTid sh ix sE,
+                  writeG,
+                  STAtomicAddMTab tid sh ix pE
+                ]
+          _ -> [STAtomicAddMTab tid sh ix pE]
       Nothing -> pure [STAtomicAddMTab tid sh ix e]
-  STFor sh v body -> do
-    body' <- concat <$> mapM (dofSTStmtM env) body
-    pure [STFor sh v body']
+  STFor sh b@(Binder _) body ->
+    withDistinctExt (binderExt b) $ do
+      body' <- concat <$> mapM (dofSTStmtM (extendScope sc b) (sinkDOFEnv env)) body
+      pure [STFor sh b body']
   STWhile cond body -> do
-    body' <- concat <$> mapM (dofSTStmtM env) body
+    body' <- concat <$> mapM (dofSTStmtM sc env) body
     pure [STWhile cond body']
   STWhen cond body -> do
-    body' <- concat <$> mapM (dofSTStmtM env) body
+    body' <- concat <$> mapM (dofSTStmtM sc env) body
     pure [STWhen cond body']
-  STParFor sh v body -> do
-    body' <- concat <$> mapM (dofSTStmtM env) body
-    pure [STParFor sh v body']
-  STReduce (mon :: MonoidSpec b) sh v body rid ->
+  STParFor sh b@(Binder _) body ->
+    withDistinctExt (binderExt b) $ do
+      body' <- concat <$> mapM (dofSTStmtM (extendScope sc b) (sinkDOFEnv env)) body
+      pure [STParFor sh b body']
+  STReduce (mon :: MonoidSpec b) sh b@(Binder _) body rid ->
     if msFastKind mon == MonoidFastCustom
-      then do
-        let stepE =
-              substScalarVarsInExpr
-                (IM.fromList [(msLhsVar mon, mkReadRef @b rid), (msRhsVar mon, body)])
-                (msCombine mon)
-        concat <$> mapM (dofSTStmtM env) [STWriteRef rid (msEmpty mon), STFor sh v [STWriteRef rid stepE]]
-      else dofSTStmtM env (STWriteRef rid (mkReduce mon sh v body))
+      then
+        case mon of
+          MonoidSpec {msEmpty = emptyE, msLhsBinder = bL, msRhsBinder = bR, msCombine = combE} ->
+            withDistinctExt (binderExt b) $
+              let sc1 = extendScope sc b
+                  subMon =
+                    extendSubSubstSc bR body $
+                      extendSubSubstSc bL (mkReadSTRef @b (sinkName rid)) emptyVoidSub
+                  stepE = substExpr sc1 subMon combE
+               in concat <$> mapM (dofSTStmtM sc env) [STWriteRef rid (sinkClosedExpr emptyE), STFor sh b [STWriteRef (sinkName rid) stepE]]
+      else dofSTStmtM sc env (STWriteRef rid (mkReduce mon sh b body))
   STContractUpdate {} ->
     error "Janus.Tensor.AD.Laplacian: direct DOF through STContractUpdate requires a custom AD boundary (callADPrim)"
 
--- | Scalar DOF propagation returning @(primal, rIx -> grad[rIx], laplacian)@.
+-- | Scalar DOF propagation returning @(primal, DOFGradFn, laplacian)@.
 dofExprM ::
-  forall r a.
-  (IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
-  DOFEnv r a ->
-  RawExpr a ->
-  DOFM r a (RawExpr a, IxExpr r -> RawExpr a, RawExpr a)
-dofExprM env = \case
-  e@(ELit {}) -> pure (e, const zeroRawExpr, zeroRawExpr)
+  forall n r a.
+  (Distinct n, IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
+  Scope n ->
+  DOFEnv n r a ->
+  RawExpr n a ->
+  DOFM r a (RawExpr n a, DOFGradFn n r a, RawExpr n a)
+dofExprM sc env = \case
+  e@(ELit {}) -> pure (e, DOFGradFn (\_ _ -> zeroRawExpr), zeroRawExpr)
   e@(EScalarVar _ vid _) ->
-    case IM.lookup vid (deScalarSeeds env) of
+    case nmLookup vid (deScalarSeeds env) of
       Just (gFn, sE) -> pure (e, gFn, sE)
-      Nothing -> pure (e, const zeroRawExpr, zeroRawExpr)
-  e@(EOrd {}) -> pure (e, const zeroRawExpr, zeroRawExpr)
-  e@(EShapeSize {}) -> pure (e, const zeroRawExpr, zeroRawExpr)
+      Nothing -> pure (e, DOFGradFn (\_ _ -> zeroRawExpr), zeroRawExpr)
+  e@(EOrd {}) -> pure (e, DOFGradFn (\_ _ -> zeroRawExpr), zeroRawExpr)
+  e@(EShapeSize {}) -> pure (e, DOFGradFn (\_ _ -> zeroRawExpr), zeroRawExpr)
   e@(EUnOp _ op x) -> do
-    (px, gx, sx) <- dofExprM env x
-    lvl <- allocDOFVar
-    let fp = unExpr (unOpDeriv1 op (rawExprToExpr px)) lvl
-        fpp = unExpr (unOpDeriv2 op (rawExprToExpr px)) lvl
-        g2 = dofDotRaw (deDiagD env) (deLetGrads env) lvl gx gx
-        gOut rIx = mulRawExpr fp (gx rIx)
+    (px, gx, sx) <- dofExprM sc env x
+    let fp = unExpr (unOpDeriv1 op (rawExprInScope sc px)) sc
+        fpp = unExpr (unOpDeriv2 op (rawExprInScope sc px)) sc
+        g2 = dofDotRaw sc (deDiagD env) (deLetGrads env) gx gx
+        gOut = DOFGradFn $ \scM rIx -> mulRawExpr (sinkExpr fp) (runDOFGradFn gx scM rIx)
         sOut = addRawExpr (mulRawExpr fp sx) (mulRawExpr fpp g2)
     pure (e, gOut, sOut)
   ERealPart {} -> error "dofExprM: complex scalars are not supported in real Forward Laplacian (DOF)"
   EImagPart {} -> error "dofExprM: complex scalars are not supported in real Forward Laplacian (DOF)"
   EMkComplex {} -> error "dofExprM: complex scalars are not supported in real Forward Laplacian (DOF)"
   e@(EBinOp _ op x y) -> do
-    (px, gx, sx) <- dofExprM env x
-    (py, gy, sy) <- dofExprM env y
+    (px, gx, sx) <- dofExprM sc env x
+    (py, gy, sy) <- dofExprM sc env y
     case op of
       BAdd ->
-        pure (e, \rIx -> addRawExpr (gx rIx) (gy rIx), addRawExpr sx sy)
+        pure (e, DOFGradFn (\scM rIx -> addRawExpr (runDOFGradFn gx scM rIx) (runDOFGradFn gy scM rIx)), addRawExpr sx sy)
       BSub ->
-        pure (e, \rIx -> subRawExpr (gx rIx) (gy rIx), subRawExpr sx sy)
-      BMul -> do
-        lvl <- allocDOFVar
-        let cross = dofDotRaw (deDiagD env) (deLetGrads env) lvl gx gy
-            gOut rIx = addRawExpr (mulRawExpr py (gx rIx)) (mulRawExpr px (gy rIx))
+        pure (e, DOFGradFn (\scM rIx -> subRawExpr (runDOFGradFn gx scM rIx) (runDOFGradFn gy scM rIx)), subRawExpr sx sy)
+      BMul ->
+        let cross = dofDotRaw sc (deDiagD env) (deLetGrads env) gx gy
+            gOut = DOFGradFn $ \scM rIx ->
+              addRawExpr (mulRawExpr (sinkExpr py) (runDOFGradFn gx scM rIx)) (mulRawExpr (sinkExpr px) (runDOFGradFn gy scM rIx))
             sOut = addRawExpr (addRawExpr (mulRawExpr py sx) (mulRawExpr px sy)) (mulRawExpr (mkLit 2) cross)
-        pure (e, gOut, sOut)
-      _ -> do
-        lvl <- allocDOFVar
-        let (fxE, fyE) = binOpDeriv1 op (rawExprToExpr px) (rawExprToExpr py)
-            (fxxE, fxyE, fyyE) = binOpDeriv2 op (rawExprToExpr px) (rawExprToExpr py)
-            fx = unExpr fxE lvl
-            fy = unExpr fyE lvl
-            fxx = unExpr fxxE lvl
-            fxy = unExpr fxyE lvl
-            fyy = unExpr fyyE lvl
-            gxx = dofDotRaw (deDiagD env) (deLetGrads env) lvl gx gx
-            gxy = dofDotRaw (deDiagD env) (deLetGrads env) lvl gx gy
-            gyy = dofDotRaw (deDiagD env) (deLetGrads env) lvl gy gy
-            gOut rIx = addRawExpr (mulRawExpr fx (gx rIx)) (mulRawExpr fy (gy rIx))
+         in pure (e, gOut, sOut)
+      _ ->
+        let (fxE, fyE) = binOpDeriv1 op (rawExprInScope sc px) (rawExprInScope sc py)
+            (fxxE, fxyE, fyyE) = binOpDeriv2 op (rawExprInScope sc px) (rawExprInScope sc py)
+            fx = unExpr fxE sc
+            fy = unExpr fyE sc
+            fxx = unExpr fxxE sc
+            fxy = unExpr fxyE sc
+            fyy = unExpr fyyE sc
+            gxx = dofDotRaw sc (deDiagD env) (deLetGrads env) gx gx
+            gxy = dofDotRaw sc (deDiagD env) (deLetGrads env) gx gy
+            gyy = dofDotRaw sc (deDiagD env) (deLetGrads env) gy gy
+            gOut = DOFGradFn $ \scM rIx ->
+              addRawExpr (mulRawExpr (sinkExpr fx) (runDOFGradFn gx scM rIx)) (mulRawExpr (sinkExpr fy) (runDOFGradFn gy scM rIx))
             sOut =
               foldl'
                 addRawExpr
@@ -963,138 +1254,223 @@ dofExprM env = \case
                   mulRawExpr (mulRawExpr (mkLit 2) fxy) gxy,
                   mulRawExpr fyy gyy
                 ]
-        pure (e, gOut, sOut)
-  e@(ECmp {}) -> pure (e, const zeroRawExpr, zeroRawExpr)
+         in pure (e, gOut, sOut)
+  e@(ECmp {}) -> pure (e, DOFGradFn (\_ _ -> zeroRawExpr), zeroRawExpr)
   e@(ESelect _ c t f) -> do
-    (_, gt, st) <- dofExprM env t
-    (_, gf, sf) <- dofExprM env f
-    pure (e, \rIx -> mkSelect c (gt rIx) (gf rIx), mkSelect c st sf)
+    (_, gt, st) <- dofExprM sc env t
+    (_, gf, sf) <- dofExprM sc env f
+    pure (e, DOFGradFn (\scM rIx -> mkSelect (sinkExpr c) (runDOFGradFn gt scM rIx) (runDOFGradFn gf scM rIx)), mkSelect c st sf)
   e@(EIf _ c t f) -> do
-    (_, gt, st) <- dofExprM env t
-    (_, gf, sf) <- dofExprM env f
-    pure (e, \rIx -> mkIf c (gt rIx) (gf rIx), mkIf c st sf)
-  e@(ELet _ v (rhs :: RawExpr b) body) ->
-    case eqT @a @b of
-      Just Refl -> do
-        (_, gRhs, sRhs) <- dofExprM env rhs
-        gv <- allocDOFVar
-        sv <- allocDOFVar
-        let gvExpr = mkScalarVar gv (Text.pack ("glet_" <> show v))
-            svExpr = mkScalarVar sv (Text.pack ("slet_" <> show v))
-            env' =
-              env
-                { deScalarSeeds = IM.insert v (const gvExpr, svExpr) (deScalarSeeds env),
-                  deLetGrads = (gv, gRhs) : deLetGrads env
-                }
-        (_, gBody, sBody) <- dofExprM env' body
-        pure (e, \rIx -> mkLet v rhs (mkLet gv (gRhs rIx) (gBody rIx)), mkLet v rhs (mkLet sv sRhs sBody))
-      Nothing -> do
-        (_, gBody, sBody) <- dofExprM env body
-        pure (e, \rIx -> mkLet v rhs (gBody rIx), mkLet v rhs sBody)
-  e@(ECast {}) -> pure (e, const zeroRawExpr, zeroRawExpr)
+    (_, gt, st) <- dofExprM sc env t
+    (_, gf, sf) <- dofExprM sc env f
+    pure (e, DOFGradFn (\scM rIx -> mkIf (sinkExpr c) (runDOFGradFn gt scM rIx) (runDOFGradFn gf scM rIx)), mkIf c st sf)
+  e@(ELet _ (b@(Binder v) :: NameBinder ScR n l1) (rhs :: RawExpr n b) body) ->
+    withDistinctExt (binderExt b) $
+      let sc1 = extendScope sc b
+       in case eqT @a @b of
+            Just Refl -> do
+              (_, gRhs, sRhs) <- dofExprM sc env rhs
+              withFresh2 sc1 $ \(bG :: NameBinder ScR l1 l2) (bS :: NameBinder ScR l2 l3) sc3 ->
+                case (dExtTrans (binderExt b) (binderExt bG), dExtTrans (binderExt bG) (binderExt bS)) of
+                  (Ext, Ext) ->
+                    case dExtTrans (Ext :: ExtEvidence n l2) (binderExt bS) of
+                      Ext -> do
+                        let gvName = sinkName (nameOf bG)
+                            gvExpr = mkScalarVar gvName (Text.pack ("glet_" <> show (nameId v)))
+                            svExpr = mkScalarVar (nameOf bS) (Text.pack ("slet_" <> show (nameId v)))
+                            env3Base = sinkDOFEnv env
+                            env3 =
+                              env3Base
+                                { deScalarSeeds =
+                                    nmInsert
+                                      (sinkName v)
+                                      (DOFGradFn (\_ _ -> sinkExpr gvExpr), svExpr)
+                                      (deScalarSeeds env3Base),
+                                  deLetGrads = (gvName, sinkDOFGradFn gRhs) : deLetGrads env3Base
+                                }
+                        (_, gBody, sBody) <- dofExprM sc3 env3 (sinkExpr body)
+                        -- O(1) sOut & gOut: bG and bS are globally fresh above maxBinderIdNode,
+                        -- and bG is never free in sBody (every dofDotRaw binds bG locally),
+                        -- preserving O(N) sharing on depth-30 plain Haskell let chains!
+                        let sOut =
+                              unsafeBinderAtId @ScR (binderId bS) $ \bS1 ->
+                                mkLet b rhs (mkLet bS1 (sinkExpr sRhs) (unsafeCoerce sBody))
+                            gOut = DOFGradFn $ \(scM :: Scope m) rIx ->
+                              case dExtRefl @l3 of
+                                Ext ->
+                                  let scM' = unsafeAdvanceScope scM (scopeNext sc3)
+                                      b' = unsafeCoerceBinderScope b :: NameBinder ScR m m
+                                      bG' = unsafeCoerceBinderScope bG :: NameBinder ScR m m
+                                      gRhsM = runDOFGradFn gRhs scM rIx
+                                      gBodyM = runDOFGradFn gBody (unsafeCoerce scM' :: Scope l3) (unsafeCoerce rIx)
+                                   in mkLet b' (sinkExpr rhs) (mkLet bG' gRhsM (unsafeCoerce gBodyM))
+                        pure (e, gOut, sOut)
+            Nothing -> do
+              (_, gBody, sBody) <- dofExprM sc1 (sinkDOFEnv env) body
+              let gOut = DOFGradFn $ \(scM :: Scope m) rIx ->
+                    case dExtRefl @l1 of
+                      Ext ->
+                        let scM' = unsafeAdvanceScope scM (scopeNext sc1)
+                            b' = unsafeCoerceBinderScope b :: NameBinder ScR m m
+                            gBodyM = runDOFGradFn gBody (unsafeCoerce scM' :: Scope l1) (unsafeCoerce rIx)
+                         in mkLet b' (sinkExpr rhs) (unsafeCoerce gBodyM)
+              pure (e, gOut, mkLet b rhs sBody)
+  e@(ECast {}) -> pure (e, DOFGradFn (\_ _ -> zeroRawExpr), zeroRawExpr)
   e@(EIndex _ node ix) -> do
-    DOFTripleNode _ gN sN <- dofNodeM env node
-    pure (e, \rIx -> mkIndex gN (RIxPair rIx ix), mkIndex sN ix)
-  e@(EReduce _ mon sh v body)
+    DOFTripleScoped _ gN sN <- dofNodeM sc env node
+    pure (e, DOFGradFn (\_ rIx -> mkIndex (sinkNode gN) (RIxPair rIx (sinkIx ix))), mkIndex sN ix)
+  e@(EReduce _ mon sh b@(Binder _) body)
     | msFastKind mon == MonoidFastCustom -> do
-        (_, gx, sx) <- dofExprM env (desugarCustomReduceExpr mon sh v body)
+        (_, gx, sx) <- dofExprM sc env (desugarCustomReduceExpr sc mon sh b body)
         pure (e, gx, sx)
-    | otherwise -> do
-        (pBody, gBodyFn, sBody) <- dofExprM env body
-        lvl <- allocDOFVar
-        let fv ix = rawExprToExpr (substIxVarExpr v ix pBody)
-            fg rIx ix = rawExprToExpr (substIxVarExpr v ix (wrapLetGrads (deLetGrads env) rIx (gBodyFn rIx)))
-            fs ix = rawExprToExpr (substIxVarExpr v ix sBody)
-            (gTab, sExpr) = dofReduceIR mon sh (deDiagD env) fv fg fs (rawExprToExpr e)
-        pure (e, \rIx -> unExpr (gTab ! rIx) lvl, unExpr sExpr lvl)
+    | otherwise ->
+        withDistinctExt (binderExt b) $ do
+          let sc1 = extendScope sc b
+              srSh = six @r
+              env1 = sinkDOFEnv env
+          (pBody, gBodyFn, sBody) <- dofExprM sc1 env1 body
+          let fv = bindIxExprInScope sc b pBody
+              fs = bindIxExprInScope sc b sBody
+              fg rIx ix =
+                withFresh sc1 $ \bR sc1R ->
+                  let rRaw = RIxVar (nameOf bR) srSh
+                      revLetsR = map (\(v, g) -> (sinkName v, sinkDOFGradFn g)) (deLetGrads env1)
+                      gRaw = wrapLetGrads sc1R revLetsR rRaw (runDOFGradFn gBodyFn sc1R rRaw)
+                   in bindIx2ExprInScope sc b bR gRaw ix rIx
+              (gTab, sExpr) = dofReduceIR mon sh (deDiagD env) fv fg fs (rawExprInScope sc e)
+              gOut = DOFGradFn $ \scM rIx -> unExpr (gTab ! rawIxInScope scM rIx) scM
+          pure (e, gOut, unExpr sExpr sc)
   e@(EScalarPrim _ spec args) ->
     case lookupPrimAttr scalarADRuleKey (spAttrs spec) of
       Just rule ->
         case csadDOF rule of
           Just dofRule -> do
-            (ps, gs, ss) <- dofHExprArgsM env args
-            lvl <- allocDOFVar
-            _ <- allocDOFVar
+            (ps, gs, ss) <- dofHExprArgsM sc env args
             let (gTab, sE) = runCustomScalarDOF dofRule (deDiagD env) ps gs ss
-            pure (e, \rIx -> unExpr (gTab ! rIx) lvl, unExpr sE lvl)
+                gOut = DOFGradFn $ \scM rIx -> unExpr (gTab ! rawIxInScope scM rIx) scM
+            pure (e, gOut, unExpr sE sc)
           Nothing ->
             error ("dofExprM: ScalarPrimSpec " <> Text.unpack (spName spec) <> " has no csadDOF rule")
       Nothing ->
         error ("dofExprM: ScalarPrimSpec " <> Text.unpack (spName spec) <> " has no ad_scalar_rule")
   e@(EAnnotate _ _ x) -> do
-    (_, gx, sx) <- dofExprM env x
+    (_, gx, sx) <- dofExprM sc env x
     pure (e, gx, sx)
   e@(EReadSTRef _ rid) ->
-    if deSTSOff env > 0
-      then
+    case (nmLookup rid (deRefGMTab env), nmLookup rid (deRefSRef env)) of
+      (Just gTid, Just sRid) ->
         pure
           ( e,
-            \rIx -> mkReadMTab (rid + deSTGOff env) (six @r) rIx,
-            mkReadRef (rid + deSTSOff env)
+            DOFGradFn (\_ rIx -> mkReadMTab (sinkName gTid) (six @r) rIx),
+            mkReadRef sRid
           )
-      else pure (e, const zeroRawExpr, zeroRawExpr)
+      _ -> pure (e, DOFGradFn (\_ _ -> zeroRawExpr), zeroRawExpr)
   e@(EReadMTab _ tid sh ix) ->
-    if deSTSOff env > 0
-      then
+    case (nmLookup tid (deMTabGMTab env), nmLookup tid (deMTabSMTab env)) of
+      (Just gTid, Just sTid) ->
         pure
           ( e,
-            \rIx -> mkReadMTab (tid + deSTGOff env) (SIxProd (six @r) sh) (RIxPair rIx ix),
-            mkReadMTab (tid + deSTSOff env) sh ix
+            DOFGradFn (\_ rIx -> mkReadMTab (sinkName gTid) (SIxProd (six @r) sh) (RIxPair rIx (sinkIx ix))),
+            mkReadMTab sTid sh ix
           )
-      else pure (e, const zeroRawExpr, zeroRawExpr)
-  e@(ERunSTScalar _ (STProgram stms resE)) -> do
-    let baseOff = 1 + maxSTId stms
-        gOff = baseOff
-        sOff = 2 * baseOff
-        envST = env {deSTGOff = gOff, deSTSOff = sOff}
-    stms' <- concat <$> mapM (dofSTStmtM envST) stms
-    (_, gResFn, sRes) <- dofExprM envST resE
-    pure
-      ( e,
-        \rIx -> mkRunSTScalar (STProgram stms' (gResFn rIx)),
-        mkRunSTScalar (STProgram stms' sRes)
-      )
-  e@(EGuardedAffine _ aff ix dv body) -> do
-    (_, gBodyFn, sBody) <- dofExprM env body
-    pure
-      ( e,
-        \rIx -> mkGuardedAffine aff ix dv (gBodyFn rIx),
-        mkGuardedAffine aff ix dv sBody
-      )
+      _ -> pure (e, DOFGradFn (\_ _ -> zeroRawExpr), zeroRawExpr)
+  e@(ERunSTScalar _ prog) ->
+    withFresh sc $ \(bR :: NameBinder IxR n nR) scR ->
+      let srSh = six @r
+       in case substSTProgramExpr scR (sinkSub idSub) prog of
+            STProgram (stms :: [STStmt l]) (RawExprS resE) ->
+              enterSTScope scR (1 + maxSTId stms) $ \(scL :: Scope l) ->
+                withOpenedScope scL $ \(sc0 :: Scope s) ->
+                  case dExtTrans (Ext :: ExtEvidence nR l) (Ext :: ExtEvidence l s) of
+                    Ext ->
+                      case dExtTrans (binderExt bR) (Ext :: ExtEvidence nR s) of
+                        Ext -> do
+                          let (localRefs, localMTabs) = collectLocalSTNames stms
+                              (refGPairs, sc1) = allocFreshList @RefR @MTabR localRefs sc0
+                              (refSPairs, sc2) = allocFreshList @RefR @RefR localRefs sc1
+                              (mtabGPairs, sc3) = allocFreshList @MTabR @MTabR localMTabs sc2
+                              (mtabSPairs, sc4) = allocFreshList @MTabR @MTabR localMTabs sc3
+                              baseEnv = sinkDOFEnv env
+                              envST =
+                                baseEnv
+                                  { deRefGMTab = foldl' (\acc (o, nw) -> nmInsert (sinkName o) nw acc) (deRefGMTab baseEnv) refGPairs,
+                                    deRefSRef = foldl' (\acc (o, nw) -> nmInsert (sinkName o) nw acc) (deRefSRef baseEnv) refSPairs,
+                                    deMTabGMTab = foldl' (\acc (o, nw) -> nmInsert (sinkName o) nw acc) (deMTabGMTab baseEnv) mtabGPairs,
+                                    deMTabSMTab = foldl' (\acc (o, nw) -> nmInsert (sinkName o) nw acc) (deMTabSMTab baseEnv) mtabSPairs
+                                  }
+                              stmsS = map sinkSTStmt stms
+                          stms' <- concat <$> mapM (dofSTStmtM sc4 envST) stmsS
+                          (_, gResFn, sRes) <- dofExprM sc4 envST (sinkExpr resE)
+                          let gProgR = case dExtRefl @s of
+                                Ext -> mkRunSTScalar (STProgram stms' (RawExprS (runDOFGradFn gResFn sc4 (sinkIx (RIxVar (nameOf bR) srSh)))))
+                              sProgR = mkRunSTScalar (STProgram stms' (RawExprS sRes))
+                              gOut = DOFGradFn $ \scM rIx ->
+                                substExpr scM (extendSubSubstIx bR rIx (sinkSub (idSub :: Sub n n))) gProgR
+                              sOut = substSingleIx sc bR (RIxConst 0 srSh) sProgR
+                          pure (e, gOut, sOut)
+  e@(EGuardedAffine _ aff ix b@(Binder _) body) ->
+    withDistinctExt (binderExt b) $ do
+      let sc1 = extendScope sc b
+          srSh = six @r
+      (_, gBodyFn, sBody) <- dofExprM sc1 (sinkDOFEnv env) body
+      let gOut = withFresh sc1 $ \bR sc1R ->
+            let !gBodyAtR = runDOFGradFn gBodyFn sc1R (RIxVar (nameOf bR) srSh)
+             in DOFGradFn $ \scM rIx ->
+                  withFresh scM $ \b' scM1 ->
+                    let s0 = sinkSub (idSub :: Sub n n)
+                        s1 = extendSubBinderIx b b' s0
+                        s2 = extendSubSubstIx bR (sinkIx rIx) s1
+                     in mkGuardedAffine aff (sinkIx ix) b' (substExpr scM1 s2 gBodyAtR)
+      pure (e, gOut, mkGuardedAffine aff ix b sBody)
 
 dofHExprArgsM ::
-  forall r a ts.
-  (IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
-  DOFEnv r a ->
-  HExprArgs ts ->
+  forall n r a ts.
+  (Distinct n, IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
+  Scope n ->
+  DOFEnv n r a ->
+  HExprArgs n ts ->
   DOFM r a ([Expr a], [Tab r (Expr a)], [Expr a])
-dofHExprArgsM _ HANil = pure ([], [], [])
-dofHExprArgsM env (HACons (e :: RawExpr b) rest) = do
-  (ps, gs, ss) <- dofHExprArgsM env rest
+dofHExprArgsM _ _ HANil = pure ([], [], [])
+dofHExprArgsM sc env (HACons (e :: RawExpr n b) rest) = do
+  (ps, gs, ss) <- dofHExprArgsM sc env rest
   case eqT @a @b of
     Just Refl -> do
-      (pe, geFn, se) <- dofExprM env e
-      pure (rawExprToExpr pe : ps, forIx @r (\rIx -> rawExprToExpr (wrapLetGrads (deLetGrads env) rIx (geFn rIx))) : gs, rawExprToExpr se : ss)
+      (pe, geFn, se) <- dofExprM sc env e
+      let srSh = six @r
+          gTab =
+            withFresh sc $ \bR scR ->
+              let rRaw = RIxVar (nameOf bR) srSh
+                  revLetsR = map (\(v, g) -> (sinkName v, sinkDOFGradFn g)) (deLetGrads env)
+                  gRaw = wrapLetGrads scR revLetsR rRaw (runDOFGradFn geFn scR rRaw)
+               in forIx @r (bindIxExprInScope sc bR gRaw)
+      pure (rawExprInScope sc pe : ps, gTab : gs, rawExprInScope sc se : ss)
     Nothing -> pure (ps, gs, ss)
 
 dofDotRaw ::
-  forall r a.
-  (IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
+  forall n r a.
+  (Distinct n, IxSet r, TensorScalar a, Floating a, Ord a, Show a) =>
+  Scope n ->
   Tab r (Expr a) ->
-  [(Int, IxExpr r -> RawExpr a)] ->
-  Int ->
-  (IxExpr r -> RawExpr a) ->
-  (IxExpr r -> RawExpr a) ->
-  RawExpr a
-dofDotRaw diagD revLets lvl g1 g2 =
+  [(Name ScR n, DOFGradFn n r a)] ->
+  DOFGradFn n r a ->
+  DOFGradFn n r a ->
+  RawExpr n a
+dofDotRaw sc diagD revLets g1 g2 =
   withFloatAdd @a zeroRawExpr $
-    let kVar = lvl
-        kIx = RIxVar kVar (six @r)
-        dK = unExpr (diagD ! kIx) (lvl + 1)
-        term = wrapLetGrads revLets kIx (mulRawExpr (mulRawExpr dK (g1 kIx)) (g2 kIx))
-     in if isZeroRawExpr term
-          then zeroRawExpr
-          else mkReduce (addMonoidSpec @a) (six @r) kVar term
+    withFresh sc $ \bK scK ->
+      let srSh = six @r
+          kIx = RIxVar (nameOf bK) srSh
+          dK = unExpr (diagD ! ixExprFromVar (nameOf bK) srSh) scK
+          revLetsK = map (\(v, g) -> (sinkName v, sinkDOFGradFn g)) revLets
+          term =
+            wrapLetGrads
+              scK
+              revLetsK
+              kIx
+              (mulRawExpr (mulRawExpr dK (runDOFGradFn g1 scK kIx)) (runDOFGradFn g2 scK kIx))
+       in if isZeroRawExpr term
+            then zeroRawExpr
+            else mkReduce (addMonoidSpec @a) srSh bK term
 
 withFloatAdd ::
   forall a r.
@@ -1133,8 +1509,8 @@ buildCoprodPlan (SomeRawNodeAny sh _ : rest) =
       Just
         ( CoprodPlan
             (SIxSum sh rRest)
-            ( LeafInj sh (RIxInL rRest)
-                : map (\(LeafInj s inj) -> LeafInj s (RIxInR sh . inj)) injsRest
+            ( LeafInj sh (IxExprInL rRest)
+                : map (\(LeafInj s inj) -> LeafInj s (IxExprInR sh . inj)) injsRest
             )
         )
 
@@ -1157,7 +1533,7 @@ forwardLaplacian f x =
       rawOut = buildNode (materialize (forIx @IxUnit (\_ -> f symX)))
       matching =
         [ (nm, box)
-          | (nm, box@(SomeRawNodeAny _ (_ :: RawNode sh b))) <- namedX,
+          | (nm, box@(SomeRawNodeAny _ (_ :: RawNode VoidS sh b))) <- namedX,
             Just Refl <- [eqT @a @b]
         ]
    in case buildCoprodPlan (map snd matching) of
@@ -1186,8 +1562,8 @@ forwardLaplacian f x =
                        in SomeRawNodeAny sh (buildNode (materialize gLeaf))
                     Nothing ->
                       case box of
-                        SomeRawNodeAny sh (_ :: RawNode sh b) ->
-                          SomeRawNodeAny sh (zeroRawNode sh :: RawNode sh b)
+                        SomeRawNodeAny sh (_ :: RawNode VoidS sh b) ->
+                          SomeRawNodeAny sh (zeroRawNode sh :: RawNode VoidS sh b)
                   | (nm, box) <- namedX
                 ]
               gradX = adRebuildFromNodes "forwardLaplacian(grad)" gradBoxes x
@@ -1255,7 +1631,7 @@ forwardLaplacianTabF f x =
       ySym = f symX
       matching =
         [ (nm, box)
-          | (nm, box@(SomeRawNodeAny _ (_ :: RawNode sh b))) <- namedX,
+          | (nm, box@(SomeRawNodeAny _ (_ :: RawNode VoidS sh b))) <- namedX,
             Just Refl <- [eqT @a @b]
         ]
    in case buildCoprodPlan (map snd matching) of

@@ -181,7 +181,7 @@ import Data.Proxy (Proxy (..))
 import qualified Data.Text as Text
 import Data.Type.Equality ((:~:) (..))
 import qualified GHC.Generics as G
-import GHC.TypeLits (KnownSymbol, sameSymbol)
+import GHC.TypeLits (KnownSymbol)
 import Janus.Tensor.Algebra
   ( AllT (..),
     AnyT (..),
@@ -197,6 +197,14 @@ import Janus.Tensor.Algebra
   )
 import Janus.Tensor.Compile.Layout (TensorLayout, layoutHintAttrKey)
 import Janus.Tensor.Custom (KernelPrimSpec, OutIdx (..), ScalarPrimSpec)
+import Janus.Tensor.Foil
+  ( Distinct,
+    Scope,
+    mkHOASName,
+    nameOf,
+    withFresh,
+    withFresh2,
+  )
 import Janus.Tensor.IR
   ( Expr (..),
     GStructPackDSL (..),
@@ -206,6 +214,7 @@ import Janus.Tensor.IR
     Ix,
     IxExpr (..),
     RawExpr (EOrd),
+    RawIx (..),
     ScalarBinOp (..),
     ScalarCmpOp (..),
     ScalarUnOp (..),
@@ -214,16 +223,16 @@ import Janus.Tensor.IR
     TensorCarrier (..),
     TensorStorage,
     TensorTab,
-    buildExpr,
     buildNode,
     evalHExprsDSL,
     evalHExprsDSLConst,
+    evalIxExpr,
     fromNode,
     fstPairE,
     iterCtxInputName,
     iterStateInputName,
     iterStepInputName,
-    ixExprDigest,
+    ixExprFromVar,
     ixExprShape,
     liftRawNode,
     logAddExpT,
@@ -255,6 +264,8 @@ import Janus.Tensor.IR
     mkMkComplex,
     mkOrd,
     mkPairE,
+    mkRawIxPair,
+    mkRawIxTag,
     mkRealPart,
     mkReduce,
     mkReindex,
@@ -266,9 +277,12 @@ import Janus.Tensor.IR
     mkShapeSize,
     mkUnOp,
     packStructE,
+    rawIxShape,
     rawNodeShape,
     reifyMonoid,
+    sinkClosedNode,
     sndPairE,
+    tryCloseNode,
     unExpr,
     unpackStructE,
   )
@@ -285,6 +299,7 @@ import Janus.Tensor.Index
     affineDst,
     affineSrc,
     eqSIx,
+    isoDst,
     isoSrc,
     ixDiag,
     ixRev,
@@ -293,6 +308,7 @@ import Janus.Tensor.Index
     ixStride,
     ixSwap,
     ixWindow1D,
+    prismDst,
     prismSrc,
     sixStaticSize,
   )
@@ -439,11 +455,12 @@ letExpr ::
   Expr a ->
   (Expr a -> Expr b) ->
   Expr b
-letExpr rhsE bodyF = mkExprOpen $ \l ->
-  let rhs = unExpr rhsE l
-      vRef = ExprConst (mkScalarVar l (Text.pack ("let_" <> show l)))
-      body = unExpr (bodyF vRef) (l + 1)
-   in mkLet l rhs body
+letExpr rhsE bodyF = mkExprOpen $ \sc ->
+  let rhs = unExpr rhsE sc
+   in withFresh sc $ \b sc' ->
+        let vRef = mkExprOpen (\scUse -> mkScalarVar (mkHOASName (nameOf b) scUse) "let_v")
+            body = unExpr (bodyF vRef) sc'
+         in mkLet b rhs body
 
 castT :: (TensorScalar a, TensorScalar b) => Expr a -> Expr b
 castT = mapExpr1 mkCast
@@ -496,56 +513,73 @@ forDims = forIx @(DimsToIx ds)
 infixl 9 !
 
 ixOrd :: IxExpr i -> Expr Int64
-ixOrd (RIxFromOrd _ e) = ExprConst e
-ixOrd ix = ExprConst (mkOrd ix)
+ixOrd (IxExprConst (RIxFromOrd _ e)) = ExprConst e
+ixOrd (IxExprConst ix) = ExprConst (mkOrd ix)
+ixOrd ix = mkExprOpen (\sc -> case evalIxExpr sc ix of RIxFromOrd _ e -> e; r -> mkOrd r)
 
 ixFstView :: IxExpr (IxProd i j) -> IxExpr i
-ixFstView (RIxPair a _) = a
-ixFstView p = RIxFst p
+ixFstView (IxExprConst (RIxPair a _)) = IxExprConst a
+ixFstView (IxExprConst p) = IxExprConst (RIxFst p)
+ixFstView ix =
+  let SIxProd sa _ = ixExprShape ix
+   in IxExprOpen sa (\sc -> case evalIxExpr sc ix of RIxPair a _ -> a; p -> RIxFst p)
 
 ixSndView :: IxExpr (IxProd i j) -> IxExpr j
-ixSndView (RIxPair _ b) = b
-ixSndView p = RIxSnd p
+ixSndView (IxExprConst (RIxPair _ b)) = IxExprConst b
+ixSndView (IxExprConst p) = IxExprConst (RIxSnd p)
+ixSndView ix =
+  let SIxProd _ sb = ixExprShape ix
+   in IxExprOpen sb (\sc -> case evalIxExpr sc ix of RIxPair _ b -> b; p -> RIxSnd p)
 
 -- | Smart pair constructor with η-collapse: @IxPair (RIxFst p) (RIxSnd p) === p@,
 -- preserving 1-to-1 'RIxVar' identity for fusion, contraction recognition, and ILP.
 mkIxPair :: IxExpr i -> IxExpr j -> IxExpr (IxProd i j)
-mkIxPair (RIxFst p) (RIxSnd q)
-  | Just Refl <- eqSIx (ixExprShape p) (ixExprShape q),
-    ixExprDigest p == ixExprDigest q =
-      p
-mkIxPair a b = RIxPair a b
+mkIxPair (IxExprConst a) (IxExprConst b) = IxExprConst (mkRawIxPair a b)
+mkIxPair a b =
+  IxExprOpen (SIxProd (ixExprShape a) (ixExprShape b)) (\sc -> mkRawIxPair (evalIxExpr sc a) (evalIxExpr sc b))
 
 ixUntagView :: IxExpr (IxTagged s i) -> IxExpr i
-ixUntagView (RIxTag _ a) = a
-ixUntagView p = RIxUntag p
+ixUntagView (IxExprConst (RIxTag _ a)) = IxExprConst a
+ixUntagView (IxExprConst p) = IxExprConst (RIxUntag p)
+ixUntagView ix =
+  let SIxTagged _ s = ixExprShape ix
+   in IxExprOpen s (\sc -> case evalIxExpr sc ix of RIxTag _ a -> a; p -> RIxUntag p)
 
 mkIxTag :: (KnownSymbol s) => Proxy s -> IxExpr i -> IxExpr (IxTagged s i)
-mkIxTag p (RIxUntag q)
-  | SIxTagged p' _ <- ixExprShape q,
-    Just Refl <- sameSymbol p p' =
-      q
-mkIxTag p a = RIxTag p a
+mkIxTag p (IxExprConst a) = IxExprConst (mkRawIxTag p a)
+mkIxTag p a =
+  IxExprOpen (SIxTagged p (ixExprShape a)) (\sc -> mkRawIxTag p (evalIxExpr sc a))
 
 mkIxFromOrd :: SIx i -> Expr Int64 -> IxExpr i
 mkIxFromOrd sh (ExprConst (EOrd _ ix))
-  | Just Refl <- eqSIx sh (ixExprShape ix) = ix
-mkIxFromOrd sh e = RIxFromOrd sh (buildExpr e)
+  | Just Refl <- eqSIx sh (rawIxShape ix) = IxExprConst ix
+mkIxFromOrd sh (ExprConst e) = IxExprConst (RIxFromOrd sh e)
+mkIxFromOrd sh (ExprOpen f) =
+  IxExprOpen sh $ \sc ->
+    case f sc of
+      EOrd _ ix | Just Refl <- eqSIx sh (rawIxShape ix) -> ix
+      e -> RIxFromOrd sh e
+
+ixConstView :: IxExpr i -> Maybe Int
+ixConstView (IxExprConst (RIxConst k _)) = Just k
+ixConstView _ = Nothing
 
 ixInLView :: IxExpr (IxSum i j) -> Maybe (IxExpr i)
-ixInLView (RIxInL _ a) = Just a
-ixInLView (RIxConst k (SIxSum sa _))
+ixInLView (IxExprInL _ a) = Just a
+ixInLView (IxExprConst (RIxInL _ a)) = Just (IxExprConst a)
+ixInLView (IxExprConst (RIxConst k (SIxSum sa _)))
   | Just nA <- sixStaticSize sa,
     k >= 0 && k < nA =
-      Just (RIxConst k sa)
+      Just (IxExprConst (RIxConst k sa))
 ixInLView _ = Nothing
 
 ixInRView :: IxExpr (IxSum i j) -> Maybe (IxExpr j)
-ixInRView (RIxInR _ b) = Just b
-ixInRView (RIxConst k (SIxSum sa sb))
+ixInRView (IxExprInR _ b) = Just b
+ixInRView (IxExprConst (RIxInR _ b)) = Just (IxExprConst b)
+ixInRView (IxExprConst (RIxConst k (SIxSum sa sb)))
   | Just nA <- sixStaticSize sa,
     k >= nA =
-      Just (RIxConst (k - nA) sb)
+      Just (IxExprConst (RIxConst (k - nA) sb))
 ixInRView _ = Nothing
 
 -- | Structural cons/uncons witness for N-dimensional indices @Ix (d ': ds)@
@@ -555,7 +589,7 @@ class IxConsShape (d :: Dim) (ds :: [Dim]) where
   ixMkCons :: Ix '[d] -> Ix ds -> Ix (d ': ds)
 
 instance IxConsShape d '[] where
-  ixSplitCons x = (x, RIxConst 0 SIxUnit)
+  ixSplitCons x = (x, IxExprConst (RIxConst 0 SIxUnit))
   ixMkCons x _ = x
 
 instance IxConsShape d (d2 ': ds) where
@@ -566,7 +600,7 @@ instance IxConsShape d (d2 ': ds) where
 pattern IxUnit :: IxExpr IxUnit
 pattern IxUnit <- (const () -> ())
   where
-    IxUnit = RIxConst 0 SIxUnit
+    IxUnit = IxExprConst (RIxConst 0 SIxUnit)
 
 {-# COMPLETE IxUnit :: IxExpr #-}
 
@@ -625,23 +659,27 @@ pattern IxOrd e <- (ixOrd -> e)
 
 -- | Static constant index literal (bidirectional; partial match for host 'tabulate').
 pattern IxConst :: (IxSet i) => Int -> IxExpr i
-pattern IxConst k <- RIxConst k _
+pattern IxConst k <- (ixConstView -> Just k)
   where
-    IxConst k = RIxConst k six
+    IxConst k = IxExprConst (RIxConst k six)
 
 -- | Left sum injection (bidirectional for static/const sums; use 'ixCase' for
 -- runtime branching on @IxSum@ loop variables).
 pattern IxInL :: (IxSet j) => IxExpr i -> IxExpr (IxSum i j)
 pattern IxInL a <- (ixInLView -> Just a)
   where
-    IxInL = RIxInL six
+    IxInL a = case a of
+      IxExprConst r -> IxExprConst (RIxInL six r)
+      _ -> IxExprInL six a
 
 -- | Right sum injection (bidirectional for static/const sums; use 'ixCase' for
 -- runtime branching on @IxSum@ loop variables).
 pattern IxInR :: (IxSet i) => IxExpr j -> IxExpr (IxSum i j)
 pattern IxInR b <- (ixInRView -> Just b)
   where
-    IxInR = RIxInR six
+    IxInR b = case b of
+      IxExprConst r -> IxExprConst (RIxInR six r)
+      _ -> IxExprInR six b
 
 -- | Eliminator for coproduct index sets @IxSum i j@ (enables pure block concat
 -- and piecewise padding without collective primitives!).
@@ -658,8 +696,8 @@ ixCase ix fL fR =
       o = ixOrd ix
       nA = ixSizeExpr sa
       isL = o .< nA
-      ixL = RIxFromOrd sa (buildExpr (select isL o 0))
-      ixR = RIxFromOrd sb (buildExpr (select isL 0 (o - nA)))
+      ixL = mkIxFromOrd sa (select isL o 0)
+      ixR = mkIxFromOrd sb (select isL 0 (o - nA))
    in select isL (fL ixL) (fR ixR)
 
 ixSizeExpr :: SIx i -> Expr Int64
@@ -680,7 +718,10 @@ inputTab = fromNode . inputNode
 letTab :: (TensorScalar a) => Tab i (Expr a) -> Tab i (Expr a)
 letTab tab =
   case memoClosedNode (materialize tab) of
-    Left raw -> Tab (rawNodeShape raw) (\ix -> ExprConst (mkIndex raw ix))
+    Left raw ->
+      Tab (rawNodeShape raw) $ \case
+        IxExprConst rIx -> ExprConst (mkIndex raw rIx)
+        ix -> mkExprOpen (\sc -> mkIndex (sinkClosedNode raw) (evalIxExpr sc ix))
     Right _ -> tab
 
 --------------------------------------------------------------------------------
@@ -692,11 +733,20 @@ reindex morph tab =
   case memoClosedNode (materialize tab) of
     Left raw -> fromNode (liftRawNode (mkReindex morph raw))
     Right _ -> case morph of
-      MorphIso iso -> Tab (isoSrc iso) (\ix -> tab ! RIxApplyIso iso ix)
-      MorphPrism pr -> Tab (prismSrc pr) (\ix -> tab ! RIxApplyPrism pr ix)
+      MorphIso iso ->
+        Tab (isoSrc iso) $ \case
+          IxExprConst r -> tab ! IxExprConst (RIxApplyIso iso r)
+          ix -> tab ! IxExprOpen (isoDst iso) (\sc -> RIxApplyIso iso (evalIxExpr sc ix))
+      MorphPrism pr ->
+        Tab (prismSrc pr) $ \case
+          IxExprConst r -> tab ! IxExprConst (RIxApplyPrism pr r)
+          ix -> tab ! IxExprOpen (prismDst pr) (\sc -> RIxApplyPrism pr (evalIxExpr sc ix))
       MorphAffine aff ->
         Tab (affineSrc aff) $ \ix ->
-          mkExprOpen (\lvl -> mkGuardedAffine aff ix lvl (unExpr (tab ! RIxVar lvl (affineDst aff)) (lvl + 1)))
+          mkExprOpen $ \sc ->
+            let rIx = evalIxExpr sc ix
+             in withFresh sc $ \b sc' ->
+                  mkGuardedAffine aff rIx b (unExpr (tab ! ixExprFromVar (nameOf b) (affineDst aff)) sc')
 
 reindexIso :: (TensorScalar a) => IxIso i j -> Tab j (Expr a) -> Tab i (Expr a)
 reindexIso = reindex . MorphIso
@@ -756,10 +806,11 @@ foldMapIx ::
   m
 foldMapIx bodyFn =
   fromStorageExpr $
-    mkExprOpen $ \lvl ->
+    mkExprOpen $ \sc ->
       let sh = six @i
-          body = unExpr (toStorageExpr (bodyFn (RIxVar lvl sh))) (lvl + 1)
-       in mkReduce (reifyMonoid @m) sh lvl body
+       in withFresh sc $ \b sc' ->
+            let body = unExpr (toStorageExpr (bodyFn (ixExprFromVar (nameOf b) sh))) sc'
+             in mkReduce (reifyMonoid @m) sh b body
 
 -- | Alias for 'foldMapIx'.
 reduceIx ::
@@ -867,13 +918,14 @@ scatter ::
 scatter dstIxFn valFn =
   fmap fromStorageExpr $
     fromNode $
-      TNode $ \lvl ->
+      TNode $ \sc ->
         let si = six @i
             sj = six @j
-            ixVar = RIxVar lvl sj
-            dstIx = dstIxFn ixVar
-            valE = unExpr (toStorageExpr (valFn ixVar)) (lvl + 1)
-         in mkScatter (reifyMonoid @m) si sj lvl dstIx valE
+         in withFresh sc $ \b sc' ->
+              let ixVar = ixExprFromVar (nameOf b) sj
+                  dstIx = evalIxExpr sc' (dstIxFn ixVar)
+                  valE = unExpr (toStorageExpr (valFn ixVar)) sc'
+               in mkScatter (reifyMonoid @m) si sj b dstIx valE
 
 -- | Alias for 'scatter'.
 scatterM ::
@@ -905,14 +957,15 @@ scanIx ::
   Tab i (Expr a) ->
   (Expr a -> Expr a -> Expr a) ->
   Tab i (Expr a)
-scanIx initE xs stepFn = fromNode $ TNode $ \lvl ->
+scanIx initE xs stepFn = fromNode $ TNode $ \sc ->
   let sh = six @i
-      cVar = lvl
-      xVar = lvl + 1
-      cExpr = ExprConst (mkScalarVar cVar "scan_c")
-      xExpr = ExprConst (mkScalarVar xVar "scan_x")
-      stepBody = unExpr (stepFn cExpr xExpr) (lvl + 2)
-   in mkScan sh (unExpr initE lvl) (unTNode (materialize xs) lvl) cVar xVar stepBody
+      initR = unExpr initE sc
+      xsR = unTNode (materialize xs) sc
+   in withFresh2 sc $ \bC bX sc2 ->
+        let cExpr = mkExprOpen (\scUse -> mkScalarVar (mkHOASName (nameOf bC) scUse) "scan_c")
+            xExpr = mkExprOpen (\scUse -> mkScalarVar (mkHOASName (nameOf bX) scUse) "scan_x")
+            stepBody = unExpr (stepFn cExpr xExpr) sc2
+         in mkScan sh initR xsR bC bX stepBody
 
 -- | Work-efficient parallel associative inclusive prefix scan over any standard
 -- Haskell 'Monoid' (order-preserving for non-commutative monoids on both
@@ -1021,12 +1074,15 @@ koggeStoneAffineScan as0 bs0 =
       scanned = assocScan (forIx @i (\ix -> AffineScanPair (asT ! ix) (bsT ! ix)))
       outTab = forIx @i (\ix -> let AffineScanPair _ h = scanned ! ix in h)
       outNode = materialize outTab
-   in fromNode $ TNode $ \lvl ->
-        let asR = unTNode asN lvl
-            bsR = unTNode bsN lvl
-            outR = unTNode outNode lvl
-            attrs = insertPrimAttr affineScanAttrKey (AffineScanAttr (six @i) asR bsR) emptyPrimAttrs
-         in mkAnnotateNode attrs outR
+   in fromNode $ TNode $ \sc ->
+        let asR = unTNode asN sc
+            bsR = unTNode bsN sc
+            outR = unTNode outNode sc
+         in case (tryCloseNode asR, tryCloseNode bsR) of
+              (Just asC, Just bsC) ->
+                let attrs = insertPrimAttr affineScanAttrKey (AffineScanAttr (six @i) asC bsC) emptyPrimAttrs
+                 in mkAnnotateNode attrs outR
+              _ -> outR
 
 --------------------------------------------------------------------------------
 -- 8. Open-World Backdoor Primitives & Metadata Annotations
@@ -1036,9 +1092,9 @@ data HNodesDSL (specs :: [(IxKind, K.Type)]) where
   HTNil :: HNodesDSL '[]
   HTCons :: (TensorScalar a) => !(Tab sh (Expr a)) -> !(HNodesDSL rest) -> HNodesDSL ('(sh, a) ': rest)
 
-evalHNodesDSL :: Int -> HNodesDSL specs -> HNodeArgs specs
+evalHNodesDSL :: (Distinct n) => Scope n -> HNodesDSL specs -> HNodeArgs n specs
 evalHNodesDSL _ HTNil = HNNil
-evalHNodesDSL l (HTCons t rest) = HNCons (unTNode (materialize t) l) (evalHNodesDSL l rest)
+evalHNodesDSL sc (HTCons t rest) = HNCons (unTNode (materialize t) sc) (evalHNodesDSL sc rest)
 
 mkSymCtxTabs :: Int -> HNodesDSL specs -> HNodesDSL specs
 mkSymCtxTabs _ HTNil = HTNil

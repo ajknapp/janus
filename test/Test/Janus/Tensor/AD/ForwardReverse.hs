@@ -35,6 +35,7 @@ import Janus.Tensor.Compile
   )
 import Janus.Tensor.Custom
 import Janus.Tensor.DSL
+import Janus.Tensor.Foil (S (VoidS))
 import Janus.Tensor.IR (Expr, RawNode, Tab, buildNode, materialize)
 import Janus.Tensor.Index
 import Janus.Tensor.ST (forST_, newTRef, readTRef, runTensorSTScalar, writeTRef)
@@ -334,7 +335,7 @@ checkCustomPrimADRules = do
         CustomKernelADRule
           { ckadJVP = \args dargs ->
               case (args, dargs) of
-                ([SomeRawNodeAny shX (nX :: RawNode shXK bX)], [SomeRawNodeAny shDX (nDX :: RawNode shDXK bDX)])
+                ([SomeRawNodeAny shX (nX :: RawNode VoidS shXK bX)], [SomeRawNodeAny shDX (nDX :: RawNode VoidS shDXK bDX)])
                   | Just Refl <- eqT @Double @bX,
                     Just Refl <- eqT @Double @bDX,
                     Just Refl <- eqSIx (six @(IxFin 4)) shX,
@@ -346,7 +347,7 @@ checkCustomPrimADRules = do
                 _ -> [],
             ckadVJP = \args cots ->
               case (args, cots) of
-                ([SomeRawNodeAny shX (nX :: RawNode shXK bX)], [SomeRawNodeAny shC (cot :: RawNode shCK bC)])
+                ([SomeRawNodeAny shX (nX :: RawNode VoidS shXK bX)], [SomeRawNodeAny shC (cot :: RawNode VoidS shCK bC)])
                   | Just Refl <- eqT @Double @bX,
                     Just Refl <- eqT @Double @bC,
                     Just Refl <- eqSIx (six @(IxFin 4)) shX,

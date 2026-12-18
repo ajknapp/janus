@@ -160,6 +160,7 @@ import Janus.Tensor.IR
   ( ContractOperand (..),
     ContractSpec (..),
     Expr (..),
+    RawIx (RIxConst),
     Tab,
     fromNode,
     liftRawNode,
@@ -353,7 +354,7 @@ dot u v =
                     ]
                 }
             cNode = mkContract (someSemiring @StandardSR @a) spec
-         in ExprConst (mkIndex cNode IxUnit)
+         in ExprConst (mkIndex cNode (RIxConst 0 SIxUnit))
       _ -> fallback
   where
     fallback = sumIx @i (\ix -> (u ! ix) * (v ! ix))
@@ -407,7 +408,7 @@ trace m =
                   csOperands = [ContractOperand mRaw (iLs <> iLs)]
                 }
             cNode = mkContract (someSemiring @StandardSR @a) spec
-         in ExprConst (mkIndex cNode IxUnit)
+         in ExprConst (mkIndex cNode (RIxConst 0 SIxUnit))
       _ -> fallback
   where
     fallback = sumIx @i (\ix -> m ! IxPair ix ix)
