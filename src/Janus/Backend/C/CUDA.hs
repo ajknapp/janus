@@ -41,9 +41,22 @@ module Janus.Backend.C.CUDA
     mkCUDAFeatureMap,
     mkCUDAFeatureMapWithHints,
 
-    -- * CUDA Driver Error Types
+    -- * CUDA Driver Types & Memory Transfers
     CUException (..),
     CUresult (..),
+    CUdevice,
+    CUctx,
+    CUdeviceptr (..),
+    CUlaunchConfig (..),
+    CUstream (..),
+    cuMemcpyHtoD,
+    cuMemcpyDtoH,
+    cuMemcpyDtoD,
+
+    -- * CUDA Device Availability Helpers
+    hasCUDADevice,
+    runIfCUDADevice,
+    withCUDADeviceIfAvailable,
 
     -- * CSE-Backed CUDA Inspection & Kernel Launch Entrypoints
     showJanusCUDAWithBounds,
@@ -68,17 +81,35 @@ module Janus.Backend.C.CUDA
   )
 where
 
+import Control.Exception (try)
 import Control.Monad.Reader (MonadReader)
 import qualified Data.Dependent.HashMap as DHM
 import Data.Functor.Identity (Identity (..))
 import Data.Int (Int32, Int64)
 import Data.Word (Word32, Word64)
+import Foreign.Marshal.Alloc (alloca)
+import System.IO (hPutStrLn, stderr)
 import Janus.Backend.C.Build (CBuildConfig)
 import Janus.Backend.C.CUDA.AsyncCopy
 import Janus.Backend.C.CUDA.Atomic
 import Janus.Backend.C.CUDA.CPU ()
 import Janus.Backend.C.CUDA.CPUSIMD
-import Janus.Backend.C.CUDA.Foreign (CUException (..), CUctx, CUdevice, CUfunction, CUlaunchConfig, CUresult (..))
+import Janus.Backend.C.CUDA.Foreign
+  ( CUException (..),
+    CUctx,
+    CUdevice,
+    CUdeviceptr (..),
+    CUfunction,
+    CUlaunchConfig (..),
+    CUresult (..),
+    CUstream (..),
+    cuInit,
+    cuMemcpyDtoD,
+    cuMemcpyDtoH,
+    cuMemcpyHtoD,
+    withCuCtx,
+    withCuDevice,
+  )
 import Janus.Backend.C.CUDA.Gang ()
 import Janus.Backend.C.CUDA.Kernel
 import Janus.Backend.C.CUDA.Runtime
@@ -442,3 +473,33 @@ withJanusCUDA ::
   ((CUlaunchConfig -> JanusCUDACSEEval r) -> IO a) ->
   IO a
 withJanusCUDA dev ctx config f k = withJanusCUDAFn dev ctx config f (const k)
+
+-- | Check whether at least one CUDA device can be initialized on this machine.
+-- Returns 'False' cleanly when no GPU is present, CUDA is disabled via
+-- @CUDA_VISIBLE_DEVICES=""@, or only the CUDA stub library is linked.
+hasCUDADevice :: IO Bool
+hasCUDADevice = do
+  r <- try (cuInit 0 >> withCuDevice 0 (\_ -> pure ()))
+  case r of
+    Right () -> pure True
+    Left (CUException _) -> pure False
+
+-- | Run an 'IO' action if a CUDA device is available; otherwise print a warning
+-- to 'stderr' and succeed cleanly. Useful for GPU examples and doctests that
+-- should also pass on CPU-only machines.
+runIfCUDADevice :: IO () -> IO ()
+runIfCUDADevice action = do
+  avail <- hasCUDADevice
+  if avail
+    then action
+    else hPutStrLn stderr "Warning: no CUDA device available; skipping GPU execution."
+
+-- | Initialize CUDA device 0 and a temporary 'CUctx' if a GPU is available,
+-- passing them to the callback; otherwise print a warning to 'stderr' and
+-- succeed cleanly.
+withCUDADeviceIfAvailable :: (CUdevice -> CUctx -> IO ()) -> IO ()
+withCUDADeviceIfAvailable k =
+  runIfCUDADevice $
+    alloca $ \pctx ->
+      withCuDevice 0 $ \dev ->
+        withCuCtx pctx 0 dev (k dev)

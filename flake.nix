@@ -66,6 +66,7 @@
           , dependent-sum
           , dependent-sum-template
           , distributive
+          , doctest-parallel
           , exceptions
           , gcc
           , half
@@ -134,7 +135,7 @@ substituteInPlace $dev/share/pkgconfig/nvjitlink.pc --replace "-lnvjitlink" "-ln
 substituteInPlace $dev/share/pkgconfig/nvjitlink-12.9.pc --replace "-lnvjitlink" "-lnvJitLink"'';
             })) ];
             librarySystemDepends = [ argobots cudaPackages.cudatoolkit gcc highs linuxPackages.nvidia_x11 sleef ];
-            testHaskellDepends = [ concurrency dejafu hkd linear semialign semilattices tasty-dejafu tasty-discover tasty-hedgehog tasty-hunit ];
+            testHaskellDepends = [ concurrency dejafu doctest-parallel hkd linear semialign semilattices tasty-dejafu tasty-discover tasty-hedgehog tasty-hunit ];
             description = "An extensible EDSL for high-performance computing.";
             license = "unknown";
             hydraPlatforms = lib.platforms.none;
@@ -280,6 +281,8 @@ substituteInPlace $dev/share/pkgconfig/nvjitlink-12.9.pc --replace "-lnvjitlink"
           buildInputs = with haskellPackages; pkg.env.buildInputs ++ [
             argobots
             cabal-install
+            doctest
+            doctest-parallel
             haskell-language-server
             pkgs.highs
             pkgs.zlib

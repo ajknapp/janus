@@ -1,0 +1,313 @@
+{-# OPTIONS_GHC -Wno-unused-imports #-}
+
+-- |
+-- Module      : Janus.Tutorial.Tensor
+-- Description : The Tensor DSL: compilers as interpreters in Janus
+--
+-- Previous: "Janus.Tutorial.Data" | Home: "Janus.Tutorial"
+--
+-- "Janus.Tensor" is the flagship demonstration of what Janus was built for:
+-- __compilers as interpreters__. Rather than building a monolithic black-box
+-- compiler in C++, the Tensor DSL layers three small, composable interpreters
+-- on top of Janus's tagless-final primitives:
+--
+-- 1. __Surface HOAS → Foil-Scoped Merkle DAG IR__: users write ordinary pure
+--    Haskell functions over representable tables @'Tab' i ('Expr' a)@ and
+--    scalars @'Expr' a@. Applying those functions to symbolic inputs stages a
+--    closed, capture-avoiding (Foil-scoped), SHA-256 content-addressed DAG IR.
+-- 2. __Pure IR-to-IR Interpreters & Optimizers__: automatic differentiation
+--    (forward, reverse, higher-order, Forward-Laplacian\/DOF, inverse
+--    accumulation, implicit\/envelope, checkpointing), Einstein contraction
+--    planning, sparse Kronecker\/Levi-Civita simplification, CSE\/LICM,
+--    associative algebraic fusion ('Janus.Tensor.Compile.FusionAlgebra'), and
+--    3-phase HiGHS MILP scheduling\/rematerialization operate as pure
+--    transformations over that IR.
+-- 3. __Tagless-Final Lowering__: a /single/ lowering pass written
+--    polymorphically against Janus typeclasses ('ExpJanus',
+--    'Janus.Command.Parallel.CmdParWorker',
+--    'Janus.Command.Parallel.SIMD.CmdParSIMDWorker',
+--    'Janus.Backend.C.CUDA.CmdCUDA') executes identically as an 'IO' oracle,
+--    a single-launch Argobots x86-64 SIMD + BLIS C compiler, a native NVIDIA
+--    CUDA compiler, a CPU CUDA simulator, a DejaFu concurrency verifier, or an
+--    embedded zero-copy call inside a larger Janus C program!
+module Janus.Tutorial.Tensor
+  ( -- * 1. Architecture: Compilers as Interpreters
+    -- $architecture
+
+    -- * 2. Index Sets, Representable Tables, Optics, Reductions & Scans
+    -- $dsl
+
+    -- * 3. Semirings & Einstein Tensor Contractions
+    -- $contractions
+
+    -- * 4. Multi-Backend Compilation, Inspection & Zero-Copy C Embedding
+    -- $backends
+
+    -- * 5. Automatic Differentiation (Forward, Reverse, Laplacian, Inverse & HKD)
+    -- $ad
+
+    -- * 6. Linear Algebra, Stateful TensorST, PRNG & Open-World Primitives
+    -- $linalg_ext
+  )
+where
+
+import Janus.Backend.C.CUDA (runIfCUDADevice)
+import Janus.Tensor
+import Janus.Tensor.AD
+import Janus.Tensor.Contract (contract, contract3, ind, sumOver, (.*))
+
+-- $setup
+-- >>> :set -XDataKinds -XFlexibleContexts -XGADTs -XOverloadedStrings -XRankNTypes -XScopedTypeVariables -XTypeApplications
+-- >>> import Data.List (isInfixOf)
+-- >>> import Data.Monoid (Sum (..))
+-- >>> import Data.Proxy (Proxy (..))
+-- >>> import qualified Data.Vector.Storable as VS
+-- >>> import Foreign.Marshal.Array (withArray)
+-- >>> import Foreign.Ptr (Ptr)
+-- >>> import Janus.Backend.C (JanusCCSE, JanusCMCSE, withJanusC)
+-- >>> import Janus.Backend.C.Build (defaultCBuildConfig)
+-- >>> import Janus.Backend.C.CUDA (runIfCUDADevice)
+-- >>> import qualified Janus.Data.Tensor as DT
+-- >>> import Janus.Tensor
+-- >>> import Janus.Tensor.AD (forwardLaplacian, grad, hessian, hvp, jvpScalar, laplacian, newtonStep, runValueAndGradC, runValueAndGradIO)
+-- >>> import Janus.Tensor.Contract (contract, contract3, ind, sumOver, (.*))
+
+-- $architecture
+-- Every Tensor DSL program flows through the same modular pipeline:
+--
+-- @
+-- Pure Haskell (Tab i (Expr a))
+--   │  symbolic evaluation + β/η simplification
+--   ▼
+-- Foil-Scoped Merkle DAG IR (RawNode VoidS i a)
+--   │  AD (Forward / Reverse / Laplacian / Inverse / Implicit / Checkpoint)
+--   │  Sparse Kronecker/Levi-Civita · Contraction DP · CSE/LICM
+--   │  Algebraic Fusion (ClusterCap lattice) · 3-Phase HiGHS MILP + Birkhoff Schedule
+--   ▼
+-- Verified ClusterPlan
+--   │  Tagless-final lowering into Janus typeclasses
+--   ├──► runTensorIO          (IO / Identity reference oracle)
+--   ├──► runTensorC           (1 .so, 1 Argobots grid launch + AVX2/AVX-512 + BLIS)
+--   ├──► runTensorCUDAIO      (multi-threaded CPU CUDA simulator)
+--   ├──► runTensorCUDADejaFu  (deterministic CUDA race/barrier verifier)
+--   ├──► runTensorCUDA        (native NVCC/PTX GPU kernel)
+--   └──► compileTensor        (zero-copy embedding inside any Janus C program)
+-- @
+
+-- $dsl
+-- === Index Sets, Representable Tables, Optics, & Parallel Scans
+--
+-- "Janus.Tensor.Index" models finite algebraic index sets: static
+-- @'IxFin' n@, runtime-sized @'IxDyn' s@ (bound in a 'DimEnv'), products
+-- (@'IxProd'@), sums (@'IxSum'@), and tagged axes (@'IxTagged'@).
+--
+-- A tensor @'Tab' i ('Expr' a)@ is a 'Data.Functor.Rep.Representable' functor
+-- created with 'forIx' and indexed with '(!)'. Because indexing is functional,
+-- 'transposeTab', 'sliceTab', 'strideTab', 'window1DTab', and 'reshapeTab'
+-- compose as zero-cost index optics that fuse straight into consumers!
+--
+-- Here is a numerically stable softmax (using 'logSumExpIx') and an
+-- @O(\log N)@ parallel prefix sum ('koggeStoneScan'):
+--
+-- >>> :{
+-- let softmax4 :: VectorTab 4 (Expr Double) -> VectorTab 4 (Expr Double)
+--     softmax4 x =
+--       let lse = logSumExpIx @(IxFin 4) (x !)
+--        in forIx (\i -> exp (x ! i - lse))
+--     prefixSum4 :: VectorTab 4 (Expr Double) -> VectorTab 4 (Expr Double)
+--     prefixSum4 x = fmap getSum (koggeStoneScan (fmap Sum x))
+-- :}
+--
+-- >>> let xs = VS.fromList [1.0, 2.0, 3.0, 4.0 :: Double]
+-- >>> smIO <- runTensorIO defaultCompileConfig emptyDimEnv softmax4 xs
+-- >>> smC  <- runTensorC defaultCBuildConfig defaultCompileConfig emptyDimEnv softmax4 xs
+-- >>> psC  <- runTensorC defaultCBuildConfig defaultCompileConfig emptyDimEnv prefixSum4 xs
+-- >>> (abs (VS.sum smIO - 1.0) < 1e-12, VS.maximum (VS.zipWith (\a b -> abs (a - b)) smIO smC) < 1e-12, VS.toList psC)
+-- (True,True,[1.0,3.0,6.0,10.0])
+
+-- $contractions
+-- "Janus.Tensor.Contract" provides a Bernardy–Jansson-inspired indicial
+-- Einstein contraction DSL ('contract', 'sumOver', 'ind', '(.*)') backed by
+-- an exact dynamic-programming hypergraph contraction planner ('planExactDP'
+-- for \(N \le 14\), min-fill + 2-opt heuristic above) and automatic
+-- 'recognizeContractions' lifting.
+--
+-- Contractions are polymorphic over any commutative semiring
+-- ('TensorSemiring'): 'StandardSR' @((+), (*))@, 'LogSR' @(logAddExp, (+))@,
+-- 'TropicalMaxSR' @(max, (+))@, 'TropicalMinSR' @(min, (+))@, and 'BooleanSR'
+-- @(||, &&)@:
+--
+-- >>> :{
+-- let chain3 ::
+--       MatrixTab 2 3 (Expr Double) ->
+--       MatrixTab 3 2 (Expr Double) ->
+--       MatrixTab 2 2 (Expr Double) ->
+--       MatrixTab 2 2 (Expr Double)
+--     chain3 a b c =
+--       contract $ \i l ->
+--         sumOver $ \j k ->
+--           ind a i j .* ind b j k .* ind c k l
+-- :}
+--
+-- >>> let mA = VS.fromList [1, 2, 3, 4, 5, 6 :: Double]
+-- >>> let mB = VS.fromList [1, 0, 0, 1, 1, 1 :: Double]
+-- >>> let mC = VS.fromList [2, 0, 0, 3 :: Double]
+-- >>> resStd  <- runTensorC defaultCBuildConfig defaultCompileConfig emptyDimEnv chain3 mA mB mC
+-- >>> resTrop <- runTensorC defaultCBuildConfig defaultCompileConfig emptyDimEnv (contract3 @TropicalMaxSR @(IxFin 2) @(IxFin 3) @(IxFin 2) @(IxFin 2) @Double) mA mB mC
+-- >>> (VS.toList resStd, VS.toList resTrop)
+-- ([8.0,15.0,20.0,33.0],[6.0,7.0,9.0,10.0])
+
+-- $backends
+-- === Multi-Backend Execution & Generated Code Inspection
+--
+-- The /exact same/ curried Haskell function runs on all five execution targets
+-- via 'TensorFn'—and you can inspect the generated C or CUDA source at any
+-- time with 'showTensorFnC' and 'showTensorFnCUDA':
+--
+-- >>> :{
+-- let energy :: VectorTab 4 (Expr Double) -> Expr Double
+--     energy x = sumIx @(IxFin 4) (\i -> let v = x ! i in 0.5 * v * v + sin v)
+--     gradEnergy :: VectorTab 4 (Expr Double) -> VectorTab 4 (Expr Double)
+--     gradEnergy = grad energy
+-- :}
+--
+-- >>> let vIn = VS.fromList [0.25, 0.5, 0.75, 1.0 :: Double]
+-- >>> let cuCfg = defaultCUDACompileConfig { cudaBlockSize = 8 }
+-- >>> gIO     <- runTensorIO         defaultCompileConfig emptyDimEnv gradEnergy vIn
+-- >>> gC      <- runTensorC defaultCBuildConfig defaultCompileConfig emptyDimEnv gradEnergy vIn
+-- >>> gCUDAIO <- runTensorCUDAIO     cuCfg emptyDimEnv gradEnergy vIn
+-- >>> (eDF,_) <- runTensorCUDADejaFu cuCfg emptyDimEnv gradEnergy vIn
+-- >>> let close a b = VS.maximum (VS.zipWith (\x y -> abs (x - y)) a b) < 1e-12
+-- >>> (close gIO gC, close gIO gCUDAIO, either (const False) (close gIO) eDF)
+-- (True,True,True)
+--
+-- Inspect generated C and CUDA source:
+--
+-- >>> cSrc <- showTensorFnC defaultCompileConfig emptyDimEnv "grad_energy" gradEnergy
+-- >>> let cuSrcs = showTensorFnCUDA cuCfg emptyDimEnv gradEnergy
+-- >>> ("grad_energy" `isInfixOf` cSrc, any ("__global__" `isInfixOf`) cuSrcs)
+-- (True,True)
+--
+-- Run on a native NVIDIA GPU when one is available ('runIfCUDADevice' prints a
+-- warning and succeeds cleanly on CPU-only machines):
+--
+-- >>> :{
+-- runIfCUDADevice $ do
+--   gGPU <- runTensorCUDA defaultCBuildConfig cuCfg emptyDimEnv gradEnergy vIn
+--   if close gIO gGPU then pure () else fail "GPU gradient mismatch"
+-- :}
+-- ...
+--
+-- === Zero-Copy Embedding Inside a Larger Janus C Program
+--
+-- Because 'TensorView' bridges zero-copy to "Janus.Data.Tensor" via
+-- 'fromJanusTensor', you can invoke the full optimizing Tensor compiler
+-- /inside/ any ordinary Janus C program with 'compileTensor':
+--
+-- >>> :{
+-- let embeddedMatmulTrace ::
+--       JanusCCSE (Ptr Double) ->
+--       JanusCCSE (Ptr Double) ->
+--       JanusCCSE (Ptr Double) ->
+--       JanusCMCSE (JanusCCSE Double)
+--     embeddedMatmulTrace pA pB pOut = do
+--       let bds  = DT.reifyTensorBounds (Proxy @'[2, 2])
+--           tA   = DT.Tensor bds pA   :: DT.Tensor '[2, 2] JanusCCSE Double
+--           tB   = DT.Tensor bds pB   :: DT.Tensor '[2, 2] JanusCCSE Double
+--           tOut = DT.Tensor bds pOut :: DT.Tensor '[2, 2] JanusCCSE Double
+--       compileTensor defaultCompileConfig emptyDimEnv
+--         (matmul @(IxFin 2) @(IxFin 2) @(IxFin 2) @Double)
+--         (fromJanusTensor tA) (fromJanusTensor tB) (fromJanusTensor tOut)
+--       d0 <- DT.readTensor tOut (0 DT.:. 0 DT.:. DT.Z)
+--       d1 <- DT.readTensor tOut (1 DT.:. 1 DT.:. DT.Z)
+--       pure (d0 + d1)
+-- :}
+--
+-- >>> :{
+-- withArray ([1, 2, 3, 4] :: [Double]) $ \pA ->
+--   withArray ([5, 6, 7, 8] :: [Double]) $ \pB ->
+--     withArray ([0, 0, 0, 0] :: [Double]) $ \pOut ->
+--       withJanusC defaultCBuildConfig embeddedMatmulTrace (\f -> f pA pB pOut)
+-- :}
+-- 69.0
+
+-- $ad
+-- "Janus.Tensor.AD" provides composable, higher-order differentiation directly
+-- on the Tensor IR—so derivatives are themselves pure @Tab@\/@Expr@ graphs
+-- that fuse, optimize, and lower identically to primal code!
+--
+-- * __Forward & Reverse__: 'jvp', 'jvpScalar', 'vjp', 'grad',
+--   'Janus.Tensor.AD.valueAndGrad', and joint multi-output 'runValueAndGradC'
+--   (shares the forward pass and supports Checkmate MILP rematerialization
+--   via 'Janus.Tensor.AD.withMemoryBudget' \/ 'Janus.Tensor.AD.checkpointScanIx').
+-- * __Higher-Order & Forward-Laplacian__: 'hvp', 'vhp', 'hessian', 'laplacian',
+--   and single-pass 'forwardLaplacian' \/ 'Janus.Tensor.AD.forwardDOF' (ideal
+--   for PINNs and Neural Quantum States).
+-- * __Inverse Accumulation__: 'Janus.Tensor.AD.ihvp' (\(H^{-1} v\)) and exact
+--   'newtonStep' (\(-H^{-1} \nabla f\)) without forming an explicit dense
+--   inverse.
+-- * __Implicit, Envelope & HKD AD__: 'Janus.Tensor.AD.implicitDiff1',
+--   'Janus.Tensor.AD.stationaryValue1Scalar', and 'Janus.Tensor.AD.gradF' over
+--   arbitrary @FTraversable@ HKD parameter records.
+--
+-- >>> :{
+-- let quadFn :: VectorTab 2 (Expr Double) -> Expr Double
+--     quadFn x =
+--       let a = x ! IxConst 0
+--           b = x ! IxConst 1
+--        in 2 * a * a + a * b + 3 * b * b - 5 * a - 7 * b
+-- :}
+--
+-- >>> let x0 = VS.fromList [0.0, 0.0 :: Double]
+-- >>> (v0, g0) <- runValueAndGradC defaultCBuildConfig defaultCompileConfig emptyDimEnv quadFn x0
+-- >>> lapSlow <- runTensorC defaultCBuildConfig defaultCompileConfig emptyDimEnv (laplacian quadFn) x0
+-- >>> lapFast <- runTensorC defaultCBuildConfig defaultCompileConfig emptyDimEnv (\x -> let (_, _, lp) = forwardLaplacian quadFn x in lp) x0
+-- >>> step    <- runTensorC defaultCBuildConfig defaultCompileConfig emptyDimEnv (newtonStep quadFn) x0
+-- >>> (v0, VS.toList g0, abs (lapSlow - 10.0) < 1e-12 && abs (lapFast - 10.0) < 1e-12, abs (step VS.! 0 - 1.0) < 1e-10 && abs (step VS.! 1 - 1.0) < 1e-10)
+-- (0.0,[-5.0,-7.0],True,True)
+
+-- $linalg_ext
+-- === Differentiable Linear Algebra ("Janus.Tensor.Linalg")
+--
+-- Dense factorizations and solves ('matmul', 'cholesky', 'choleskySolve',
+-- 'luFactor', 'solveLinear', 'eigh', 'logdetAndInvQuadForm') are built from
+-- BLIS microkernels and locally stateful 'TensorST' algorithms, with analytic
+-- real and Wirtinger complex AD rules:
+--
+-- >>> :{
+-- let spdObj :: MatrixTab 2 2 (Expr Double) -> VectorTab 2 (Expr Double) -> Expr Double
+--     spdObj k y =
+--       let (ld, qf) = logdetAndInvQuadForm k y
+--        in 0.5 * (ld + qf)
+-- :}
+--
+-- >>> let yVec = VS.fromList [1.0, 2.0 :: Double]
+-- >>> (val2, gY) <- runValueAndGradC defaultCBuildConfig defaultCompileConfig emptyDimEnv (\y -> spdObj (tabFromList [4, 1, 1, 3]) y) yVec
+-- >>> abs (val2 - 0.5 * (log 11.0 + 15.0 / 11.0)) < 1e-12 && abs (gY VS.! 0 - 1.0 / 11.0) < 1e-12
+-- True
+--
+-- === Counter-Based PRNG & Open-World Custom Primitives ("Janus.Tensor.PRNG", "Janus.Tensor.Custom")
+--
+-- * "Janus.Tensor.PRNG" provides bit-exact counter-based SplitMix64\/MurmurHash64
+--   random streams ('randUniform01', 'randNormal01') with zero-derivative AD rules.
+-- * "Janus.Tensor.Custom" lets users extend the Tensor IR with new fusible
+--   pointwise ops ('mkScalarPrim' \/ 'callScalarPrim') or custom multi-output
+--   CPU\/SIMD\/CUDA kernels ('KernelPrimSpec'), optionally attaching custom AD
+--   rules via 'Janus.Tensor.AD.ADPrimSpec':
+--
+-- >>> :{
+-- let swishSpec :: ScalarPrimSpec '[Double] Double
+--     swishSpec = mkScalarPrim "tutorial_swish" $ \(HECons z HENil) -> z / (1 + exp (negate z))
+--     applySwish :: VectorTab 3 (Expr Double) -> VectorTab 3 (Expr Double)
+--     applySwish x = forIx (\i -> callScalarPrim swishSpec (HDCons (x ! i) HDNil))
+-- :}
+--
+-- >>> outSwish <- runTensorC defaultCBuildConfig defaultCompileConfig emptyDimEnv applySwish (VS.fromList [0.0, 1.0, -1.0])
+-- >>> abs (outSwish VS.! 0) < 1e-12 && abs (outSwish VS.! 1 - 1 / (1 + exp (-1))) < 1e-12
+-- True
+--
+-- For 52 complete production programs built on @Janus.Tensor@—including
+-- Gaussian Processes, Kalman Filters, FEM Elasticity, Physics-Informed Neural
+-- Networks (PINNs), Implicit & Bilevel Optimization, Checkpointed RNNs,
+-- State-Space Models, Bayesian VI, and Optimal Transport—see the
+-- @janus-examples/@ package in this repository.
