@@ -194,7 +194,9 @@ data BenchRunEnv = BenchRunEnv
     breWarmRuns :: !Int,
     breFpContractFast :: !Bool,
     breDumpCodeDir :: !(Maybe FilePath),
-    breCUDACtx :: !(Maybe BenchCUDACtx)
+    breCPUProfile :: !(Maybe CPUProfile),
+    breCUDACtx :: !(Maybe BenchCUDACtx),
+    breObserveNode :: !(Maybe (DimEnv -> SomeRawNode -> IO ()))
   }
 
 data BenchRunOut = BenchRunOut
@@ -204,6 +206,7 @@ data BenchRunOut = BenchRunOut
     broMedianSec :: !Double,
     broMinSec :: !Double,
     broMaxSec :: !Double,
+    broPredRuntimeSec :: !Double,
     broScratchBytes :: !Int,
     broSummary :: !(VS.Vector Double),
     broCheckMsg :: !String
@@ -265,10 +268,11 @@ mkBenchCUDAConfig opt gpu =
             cudaSingleKernel = True,
             cudaHardwareProfile = gpu
           }
+      setHw ilp = ilp {ilpHardwareProfile = HWProfileGPU gpu, ilpTargetCUDA = True, ilpExecMode = ExecGrid}
    in case opt of
-        BenchClassic -> baseCfg {cudaILPConfig = greedyGPUILPConfig}
-        BenchILP -> baseCfg {cudaILPConfig = defaultGPUILPConfig}
-        BenchILPFast -> baseCfg {cudaILPConfig = fastGPUILPConfig}
+        BenchClassic -> baseCfg {cudaILPConfig = setHw greedyGPUILPConfig}
+        BenchILP -> baseCfg {cudaILPConfig = setHw defaultGPUILPConfig}
+        BenchILPFast -> baseCfg {cudaILPConfig = setHw fastGPUILPConfig}
 
 timeIO :: IO a -> IO (Double, a)
 timeIO act = do
@@ -359,9 +363,10 @@ runTabBenchWithConfig ::
 runTabBenchWithConfig label env modCPU modCUDA dEnv hostInputs tab checkFn = do
   bCfg <- mkBenchCBuildConfig env
   let rawNode = buildNode (materialize tab)
-      cpuCfg = modCPU (mkBenchCPUConfig (breOpt env))
-      scratchB = planScratchBytesILP (ccILPConfig cpuCfg) (ccPlanConfig cpuCfg) dEnv rawNode
-      inputList = Map.toAscList hostInputs
+  case breObserveNode env of
+    Nothing -> pure ()
+    Just obs -> obs dEnv (SomeRawNode rawNode)
+  let inputList = Map.toAscList hostInputs
       inputSpecs =
         [ (nm, SomeSIxSpec sh (Proxy @b))
           | (nm, HostInput sh (_ :: VS.Vector b)) <- inputList
@@ -378,6 +383,24 @@ runTabBenchWithConfig label env modCPU modCUDA dEnv hostInputs tab checkFn = do
           <> (case breOpt env of BenchClassic -> "classic"; BenchILP -> "ilp"; BenchILPFast -> "ilp_fast")
   case breBackend env of
     BenchC -> do
+      hostCpu <- case breCPUProfile env of
+        Just cp -> pure cp
+        Nothing -> observeDefaultCPUProfile
+      let cpuCfg0 = modCPU (mkBenchCPUConfig (breOpt env))
+          cpuCfg =
+            cpuCfg0
+              { ccHardwareProfile = hostCpu,
+                ccILPConfig =
+                  (ccILPConfig cpuCfg0)
+                    { ilpExecMode = ExecGrid,
+                      ilpHardwareProfile = HWProfileCPU hostCpu,
+                      ilpPrecisionPolicy = ccPrecisionPolicy cpuCfg0,
+                      ilpUseParallel = ccUseParallel cpuCfg0
+                    }
+              }
+          cplan = optimizeToClusterPlan (ccILPConfig cpuCfg) (ccPlanConfig cpuCfg) dEnv rawNode
+          scratchB = cpScratchBytes cplan
+          predSec = isEstRuntimeSec (cpStats cplan)
       case breDumpCodeDir env of
         Nothing -> pure ()
         Just dir -> do
@@ -400,6 +423,7 @@ runTabBenchWithConfig label env modCPU modCUDA dEnv hostInputs tab checkFn = do
             broMedianSec = med,
             broMinSec = minimum warmTs,
             broMaxSec = maximum warmTs,
+            broPredRuntimeSec = predSec,
             broScratchBytes = scratchB,
             broSummary = summary,
             broCheckMsg = msg
@@ -408,8 +432,18 @@ runTabBenchWithConfig label env modCPU modCUDA dEnv hostInputs tab checkFn = do
       case breCUDACtx env of
         Nothing -> ioError (userError "CUDA backend requested but no CUDA context available")
         Just (BenchCUDACtx gpu) -> do
-          let cudaCfg = modCUDA (mkBenchCUDAConfig (breOpt env) gpu)
-              cudaScratchB = planScratchBytesILP (cudaILPConfig cudaCfg) (cudaPlanConfig cudaCfg) dEnv rawNode
+          let cudaCfg0 = modCUDA (mkBenchCUDAConfig (breOpt env) gpu)
+              cudaIlp =
+                (cudaILPConfig cudaCfg0)
+                  { ilpExecMode = if cudaSingleKernel cudaCfg0 then ExecGrid else ExecMultiKernel,
+                    ilpTargetCUDA = True,
+                    ilpHardwareProfile = HWProfileGPU (cudaHardwareProfile cudaCfg0),
+                    ilpPrecisionPolicy = cudaPrecisionPolicy cudaCfg0
+                  }
+              cudaCfg = cudaCfg0 {cudaILPConfig = cudaIlp}
+              cplan = optimizeToClusterPlan cudaIlp (cudaPlanConfig cudaCfg) dEnv rawNode
+              cudaScratchB = cpScratchBytes cplan
+              predSec = isEstRuntimeSec (cpStats cplan)
           case breDumpCodeDir env of
             Nothing -> pure ()
             Just dir -> do
@@ -437,6 +471,7 @@ runTabBenchWithConfig label env modCPU modCUDA dEnv hostInputs tab checkFn = do
                 broMedianSec = med,
                 broMinSec = minimum warmTs,
                 broMaxSec = maximum warmTs,
+                broPredRuntimeSec = predSec,
                 broScratchBytes = cudaScratchB,
                 broSummary = summary,
                 broCheckMsg = msg

@@ -159,10 +159,12 @@ import Janus.Backend.C.CUDA.Warp (CmdWarpShuffle (shflSync))
 import Janus.Backend.C.Hardware
   ( GPUProfile (..),
     HardwareProfile (..),
+    MachineProfile (..),
     MathPrecisionPolicy (..),
     WMMAShape (..),
     a100Profile,
     observeGPUProfile,
+    resolveEnvMachineProfile,
   )
 import Janus.Backend.C.Target (CUDAFeatures (..), SyncOptHints (..), cudaSM80, observeCUDAFeatures)
 import Janus.Command.Cond (CmdCond (..), whenM_)
@@ -9404,9 +9406,22 @@ runInBoundThreadIfSupported act
   | rtsSupportsBoundThreads = runInBoundThread act
   | otherwise = act
 
+-- | Resolve the target 'GPUProfile' for native CUDA execution: preserve any
+-- caller-supplied or info-file profile, otherwise check @JANUS_HW_PROFILE@,
+-- falling back to live 'observeGPUProfile' on @dev@.
+resolveHostCUDAConfig :: CUdevice -> CUDACompileConfig -> IO CUDACompileConfig
+resolveHostCUDAConfig dev cfg
+  | cudaHardwareProfile cfg == a100Profile = do
+      mEnv <- resolveEnvMachineProfile
+      gpu <- case mEnv >>= mpGPU of
+        Just gp -> pure gp
+        Nothing -> observeGPUProfile dev
+      pure cfg {cudaHardwareProfile = gpu}
+  | otherwise = pure cfg
+
 -- | Compile and execute a @Janus.Tensor@ program on CUDA device 0 (creating a
 -- bound OS thread and CUDA context automatically, probing 'observeGPUProfile'
--- to calibrate the hardware profile!).
+-- when 'cudaHardwareProfile' is left at the static default!).
 evalTensorCUDA ::
   forall i a.
   (IxSet i, TensorScalar a) =>
@@ -9422,8 +9437,7 @@ evalTensorCUDA buildCfg cfg dEnv hostInputs tab =
     alloca $ \pctx ->
       withCuDevice 0 $ \dev ->
         withCuCtx pctx 0 dev $ \ctx -> do
-          gpu <- observeGPUProfile dev
-          let cfg' = cfg {cudaHardwareProfile = gpu}
+          cfg' <- resolveHostCUDAConfig dev cfg
           evalTensorCUDAOnDevice dev ctx buildCfg cfg' dEnv hostInputs tab
 
 -- | Multi-output native CUDA GPU evaluator writing every requested output
@@ -9478,8 +9492,7 @@ evalMultiTensorCUDA buildCfg cfg dEnv hostInputs nodes =
     alloca $ \pctx ->
       withCuDevice 0 $ \dev ->
         withCuCtx pctx 0 dev $ \ctx -> do
-          gpu <- observeGPUProfile dev
-          let cfg' = cfg {cudaHardwareProfile = gpu}
+          cfg' <- resolveHostCUDAConfig dev cfg
           evalMultiTensorCUDAOnDevice dev ctx buildCfg cfg' dEnv hostInputs nodes
 
 -- | Render EVERY generated native CUDA C++ (@__global__@ kernel source via
@@ -9672,10 +9685,9 @@ evalIterateCUDA buildCfg cfg dEnv variantInputs inNames ctxSize stSize diagSize 
         alloca $ \pctx ->
           withCuDevice 0 $ \dev ->
             withCuCtx pctx 0 dev $ \ctx -> do
-              gpu <- observeGPUProfile dev
+              cfg' <- resolveHostCUDAConfig dev cfg
               feats <- observeCUDAFeatures dev
-              let cfg' = cfg {cudaHardwareProfile = gpu}
-                  !prep0 = prepareNodeCUDA cfg' dEnv rawNode
+              let !prep0 = prepareNodeCUDA cfg' dEnv rawNode
                   !(mPrePrep, loopPrep) = case splitPreparedCUDAInvariant variantInputs prep0 of
                     Just (preP, lpP) -> (Just preP, lpP)
                     Nothing -> (Nothing, prep0)

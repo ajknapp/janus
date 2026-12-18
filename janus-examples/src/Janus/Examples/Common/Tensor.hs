@@ -27,7 +27,13 @@ import Data.Int (Int64)
 import qualified Data.Vector.Storable as VS
 import qualified Data.Vector.Storable.Mutable as VSM
 import Janus.Backend.C.Build (CBuildConfig)
-import Janus.Examples.Common.CLI (CommonOpts (..), ExampleBackend (..), mkCUDACompileConfig, mkCompileConfig, mkNativeCUDACompileConfig)
+import Janus.Examples.Common.CLI
+  ( CommonOpts (..),
+    ExampleBackend (..),
+    mkCUDACompileConfig,
+    resolveCompileConfigWith,
+    resolveNativeCUDACompileConfigWith,
+  )
 import Janus.Tensor
 
 -- | Clamp a scalar expression to @[lo, hi]@.
@@ -63,7 +69,11 @@ runIterateWithCtx opts bCfg dEnv nSteps stepFn ctxVec initVec
       let stSize = sixEvalSize dEnv (six @st)
           diagSize = sixEvalSize dEnv (six @diag)
           nStepsI = fromIntegral nSteps :: Int64
-          stepCfg = mkCompileConfig opts
+      stepCfg <- resolveCompileConfigWith opts
+      cudaStepCfg <-
+        case optBackend opts of
+          BackendCUDA -> resolveNativeCUDACompileConfigWith opts
+          _ -> pure (mkCUDACompileConfig opts)
       mFinal <- VSM.new stSize
       mDiags <- VSM.new (nSteps * diagSize)
       VS.unsafeWith ctxVec $ \pCtx ->
@@ -95,7 +105,7 @@ runIterateWithCtx opts bCfg dEnv nSteps stepFn ctxVec initVec
                 BackendCUDA ->
                   iterateStepCUDA @ctx @st @diag @Double
                     bCfg
-                    (mkNativeCUDACompileConfig opts)
+                    cudaStepCfg
                     dEnv
                     stepFn
                     nStepsI

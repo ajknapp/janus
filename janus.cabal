@@ -171,6 +171,7 @@ library
                       Janus.Tensor.Algebra
                       Janus.Tensor.Bench
                       Janus.Tensor.Bench.BLIS
+                      Janus.Tensor.Bench.Calibrate
                       Janus.Tensor.Compile
                       Janus.Tensor.Compile.Algebra.GaloisT
                       Janus.Tensor.Compile.Algebra.GraphDecomp
@@ -183,6 +184,7 @@ library
                       Janus.Tensor.Compile.FusionAlgebra
                       Janus.Tensor.Compile.ILP
                       Janus.Tensor.Compile.ILP.Cost
+                      Janus.Tensor.Compile.ILP.Estimate
                       Janus.Tensor.Compile.ILP.LoopModel
                       Janus.Tensor.Compile.ILP.Model
                       Janus.Tensor.Compile.ILP.Remat

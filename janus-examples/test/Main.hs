@@ -228,7 +228,7 @@ pngTests =
           Right chunks -> assertFailure ("Unexpected PNG chunks: " ++ show (map fst chunks)),
       testCase "writePNGGray, writePNGRGB, writePNGViridis, and writePPM files" $
         withTempDir "img" $ \dir -> do
-          ensureOutputDir (CommonOpts dir (dir </> "cache") BackendIO Nothing OptModeClassic) >>= \_ -> pure ()
+          ensureOutputDir (CommonOpts dir (dir </> "cache") BackendIO Nothing OptModeClassic Nothing) >>= \_ -> pure ()
           let grayVals = VS.fromList [-0.5, 0.0, 0.5, 1.0, 1.5, 0.0 / 0.0]
               rgbVals = VS.fromList [0.0, 0.5, 1.0, 1.0, 0.5, 0.0]
               ppmBytes = VS.fromList [10, 20, 30, 40, 50, 60]
@@ -282,7 +282,7 @@ pngTests =
         assertBool "invalid width throws IOError" caught,
       testCase "64-bit Int overflow and >Word32 dims throw IOError without writing file" $
         withTempDir "img-overflow" $ \dir -> do
-          _ <- ensureOutputDir (CommonOpts dir (dir </> "cache") BackendIO Nothing OptModeClassic)
+          _ <- ensureOutputDir (CommonOpts dir (dir </> "cache") BackendIO Nothing OptModeClassic Nothing)
           let badGray = dir </> "overflow_gray.png"
               badRgb = dir </> "overflow_rgb.png"
               bad32 = dir </> "over32.png"
@@ -336,7 +336,7 @@ plotTests =
           (escapeXML "<tag attr=\"a\" & 'b'>"),
       testCase "writeScatterSVG and writeLineSVG handle empty, NaN, zero-span, and XML chars" $
         withTempDir "plot" $ \dir -> do
-          _ <- ensureOutputDir (CommonOpts dir (dir </> "cache") BackendIO Nothing OptModeClassic)
+          _ <- ensureOutputDir (CommonOpts dir (dir </> "cache") BackendIO Nothing OptModeClassic Nothing)
           let emptySvg = dir </> "empty.svg"
               constSvg = dir </> "const.svg"
               lineSvg = dir </> "line.svg"
@@ -379,7 +379,7 @@ plotTests =
           assertBool "Custom line no 100%" (not ("100%" `isInfixOf` customLineTxt)),
       testCase "writeStringCSV and writeCSV RFC 4180 quoting" $
         withTempDir "csv" $ \dir -> do
-          _ <- ensureOutputDir (CommonOpts dir (dir </> "cache") BackendIO Nothing OptModeClassic)
+          _ <- ensureOutputDir (CommonOpts dir (dir </> "cache") BackendIO Nothing OptModeClassic Nothing)
           let strPath = dir </> "strings.csv"
               numPath = dir </> "nums.csv"
           writeStringCSV strPath ["col,1", "plain"] [["a\"b", "ok"], ["line1\nline2", "x"]]
@@ -398,7 +398,7 @@ plotTests =
         assertBool "asciiPlot bordered" ("+--------------------+" `isPrefixOf` out),
       testCase "extreme finite Double spans produce finite SVG coords, concise ticks, and distinct asciiPlot points" $
         withTempDir "plot-extreme" $ \dir -> do
-          _ <- ensureOutputDir (CommonOpts dir (dir </> "cache") BackendIO Nothing OptModeClassic)
+          _ <- ensureOutputDir (CommonOpts dir (dir </> "cache") BackendIO Nothing OptModeClassic Nothing)
           let widePts = [(-1.0e308, 0.0), (1.0e308, 0.0)]
               singleExtreme = [(1.0e308, -1.0e308)]
               scatterWide = dir </> "scatter_wide.svg"
@@ -457,14 +457,16 @@ cliTests =
             assertEqual "default backend" BackendC (optBackend opts)
             assertEqual "default seed" Nothing (optSeed opts)
             assertEqual "default opt" OptModeClassic (optOptimizer opts)
+            assertEqual "default hw-profile" Nothing (optHwProfile opts)
           res -> assertFailure ("Default parse failed: " ++ show res)
-        case execParserPure defaultPrefs p ["-o", "/tmp/out", "--cache-dir", "/tmp/c2", "--backend", "IO", "--seed", "42", "--opt", "ilp"] of
+        case execParserPure defaultPrefs p ["-o", "/tmp/out", "--cache-dir", "/tmp/c2", "--backend", "IO", "--seed", "42", "--opt", "ilp", "--hw-profile", "/tmp/my.hw"] of
           Success opts -> do
             assertEqual "custom output" "/tmp/out" (optOutputDir opts)
             assertEqual "custom cache" "/tmp/c2" (optCacheDir opts)
             assertEqual "custom backend" BackendIO (optBackend opts)
             assertEqual "custom seed" (Just 42) (optSeed opts)
             assertEqual "custom opt" OptModeILP (optOptimizer opts)
+            assertEqual "custom hw-profile" (Just "/tmp/my.hw") (optHwProfile opts)
           res -> assertFailure ("Flag parse failed: " ++ show res)
         case execParserPure defaultPrefs p ["--backend", "cuda"] of
           Success opts -> assertEqual "cuda backend" BackendCUDA (optBackend opts)
@@ -494,8 +496,8 @@ cliTests =
         withTempDir "cli" $ \dir -> do
           let outDir = dir </> "out"
               cacheDir = dir </> "cache"
-              optsIO = CommonOpts outDir cacheDir BackendIO (Just 7) OptModeClassic
-              optsC = CommonOpts outDir cacheDir BackendC (Just 7) OptModeClassic
+              optsIO = CommonOpts outDir cacheDir BackendIO (Just 7) OptModeClassic Nothing
+              optsC = CommonOpts outDir cacheDir BackendC (Just 7) OptModeClassic Nothing
           createdOut <- ensureOutputDir optsIO
           assertEqual "ensureOutputDir returns path" outDir createdOut
           assertBool "output dir exists" =<< doesDirectoryExist outDir
@@ -526,7 +528,7 @@ cliTests =
           -- Native GPU CUDA dispatch (runTensorWith, runValueAndGradWith, runIterateWithCtx)
           -- emits .cu/.cubin artifacts into cacheDir and matches IO; skips cleanly without a GPU.
           let cudaCacheDir = dir </> "cuda-cache"
-              optsCUDA = CommonOpts outDir cudaCacheDir BackendCUDA (Just 7) OptModeClassic
+              optsCUDA = CommonOpts outDir cudaCacheDir BackendCUDA (Just 7) OptModeClassic Nothing
               stepFn ::
                 Expr Int64 ->
                 Tab (IxFin 2) (Expr Double) ->
@@ -570,7 +572,7 @@ prngTests =
     "PRNG (Janus.Tensor IO & C parity)"
     [ testCase "randUniform01 parity (|io - c| <= 1e-15) and [0, 1) bounds" $
         withTempDir "prng-u01" $ \dir -> do
-          bCfg <- mkCBuildConfig (CommonOpts dir (dir </> "cache") BackendC Nothing OptModeClassic)
+          bCfg <- mkCBuildConfig (CommonOpts dir (dir </> "cache") BackendC Nothing OptModeClassic Nothing)
           let prog :: Expr Word64 -> VectorTab 1024 (Expr Double)
               prog seed = forIx (\i -> randUniform01 seed (castT (ixOrd i)))
               seedVal = 0x123456789abcdef0 :: Word64
@@ -581,7 +583,7 @@ prngTests =
           assertBool "IO vs C parity <= 1e-15" (VS.and (VS.zipWith (\a b -> abs (a - b) <= 1e-15) uIO uC)),
       testCase "randIndex bounds, n <= 0 guard, and IO/C parity" $
         withTempDir "prng-idx" $ \dir -> do
-          bCfg <- mkCBuildConfig (CommonOpts dir (dir </> "cache") BackendC Nothing OptModeClassic)
+          bCfg <- mkCBuildConfig (CommonOpts dir (dir </> "cache") BackendC Nothing OptModeClassic Nothing)
           let prog :: Expr Word64 -> Expr Int64 -> VectorTab 256 (Expr Int64)
               prog seed n = forIx (\i -> randIndex seed (castT (ixOrd i)) n)
           idxIO <- runTensorIO defaultCompileConfig emptyDimEnv prog 99 10
@@ -599,7 +601,7 @@ prngTests =
           assertBool "n=-5 returns 0 in C" (VS.all (== 0) negC),
       testCase "randNormal01 & randNormalPair01 parity, finite stats, and randSplitKey" $
         withTempDir "prng-norm" $ \dir -> do
-          bCfg <- mkCBuildConfig (CommonOpts dir (dir </> "cache") BackendC Nothing OptModeClassic)
+          bCfg <- mkCBuildConfig (CommonOpts dir (dir </> "cache") BackendC Nothing OptModeClassic Nothing)
           let nSamples = 4096 :: Int
               prog :: Expr Word64 -> VectorTab 4096 (Expr Double)
               prog seed = forIx (\i -> randNormal01 seed (castT (ixOrd i)))
@@ -635,7 +637,7 @@ prngTests =
           assertBool "randSplitKey produces distinct stream" (sIO /= bIO),
       testCase "gradScalar with CustomScalarADRule does not abort" $
         withTempDir "prng-ad" $ \dir -> do
-          bCfg <- mkCBuildConfig (CommonOpts dir (dir </> "cache") BackendC Nothing OptModeClassic)
+          bCfg <- mkCBuildConfig (CommonOpts dir (dir </> "cache") BackendC Nothing OptModeClassic Nothing)
           let gradProg :: Expr Double -> Expr Double
               gradProg x0 =
                 gradScalar (\x -> x * randNormal01 (lit 42) (lit 0)) x0
@@ -651,7 +653,7 @@ prngTests =
           seed <- forAll (Gen.word64 Range.constantBounded)
           (uIO, uC) <- H.evalIO $
             withTempDir ("hh-" ++ show (seed `mod` 1000)) $ \dir -> do
-              bCfg <- mkCBuildConfig (CommonOpts dir (dir </> "cache") BackendC Nothing OptModeClassic)
+              bCfg <- mkCBuildConfig (CommonOpts dir (dir </> "cache") BackendC Nothing OptModeClassic Nothing)
               let prog :: Expr Word64 -> VectorTab 16 (Expr Double)
                   prog s = forIx (\i -> randUniform01 s (castT (ixOrd i)))
               a <- runTensorIO defaultCompileConfig emptyDimEnv prog seed
@@ -712,7 +714,7 @@ validationAndLoadingTests =
             },
       testCase "FluidSim.floorClampedInt64 handles 2048 without 2047 clamp and oversized grid creates no output dir" $
         withTempDir "fluid-2048" $ \dir -> do
-          bCfg <- mkCBuildConfig (CommonOpts dir (dir </> "cache") BackendC Nothing OptModeClassic)
+          bCfg <- mkCBuildConfig (CommonOpts dir (dir </> "cache") BackendC Nothing OptModeClassic Nothing)
           let prog :: Expr Double -> Expr Int64
               prog x = FluidSim.floorClampedInt64 (lit 2048) x
           fIO <- runTensorIO defaultCompileConfig emptyDimEnv prog 2048.75
@@ -722,7 +724,7 @@ validationAndLoadingTests =
           let uncreatedOut = dir </> "oversize_out"
           threw <-
             ( FluidSim.runWith
-                (CommonOpts uncreatedOut (dir </> "cache") BackendC Nothing OptModeClassic)
+                (CommonOpts uncreatedOut (dir </> "cache") BackendC Nothing OptModeClassic Nothing)
                 (FluidSim.defaultFluidConfig {FluidSim.fcWidth = 2052, FluidSim.fcHeight = 4, FluidSim.fcSteps = 2})
                 >> pure False
             )
@@ -731,7 +733,7 @@ validationAndLoadingTests =
           assertBool "oversize_out must not be created" . not =<< doesDirectoryExist uncreatedOut,
       testCase "MD.floorE, MD.wrapBoxE, MD.minImageE, AD ljPotential, and MD.runMD (--dt 2.0/--temp 100.0 and --dt 1e10/--temp 1e14) stay bounded in [0, L) on IO and C" $
         withTempDir "md-wrap" $ \dir -> do
-          bCfg <- mkCBuildConfig (CommonOpts dir (dir </> "cache") BackendC Nothing OptModeClassic)
+          bCfg <- mkCBuildConfig (CommonOpts dir (dir </> "cache") BackendC Nothing OptModeClassic Nothing)
           let boxL = 6.4 :: Double
               inputs =
                 [ -3.141592653589793e22,
@@ -777,8 +779,8 @@ validationAndLoadingTests =
               epsFd = 1.0e-6
               ljFn :: Tab MD.Pos2D (Expr Double) -> Expr Double
               ljFn = MD.ljPotential (lit boxL) (lit 2.5) (lit 1.0) (lit 1.0)
-          (uPairIO, gPairIO) <- runValueAndGradWith (CommonOpts dir (dir </> "cache") BackendIO Nothing OptModeClassic) bCfg dEnv2 ljFn posPair
-          (uPairC, gPairC) <- runValueAndGradWith (CommonOpts dir (dir </> "cache") BackendC Nothing OptModeClassic) bCfg dEnv2 ljFn posPair
+          (uPairIO, gPairIO) <- runValueAndGradWith (CommonOpts dir (dir </> "cache") BackendIO Nothing OptModeClassic Nothing) bCfg dEnv2 ljFn posPair
+          (uPairC, gPairC) <- runValueAndGradWith (CommonOpts dir (dir </> "cache") BackendC Nothing OptModeClassic Nothing) bCfg dEnv2 ljFn posPair
           assertBool "ljPotential IO vs C value" (abs (uPairIO - uPairC) < 1e-12)
           assertBool "ljPotential IO vs C grad" (VS.and (VS.zipWith (\a b -> abs (a - b) < 1e-10) gPairIO gPairC))
           mapM_
@@ -815,9 +817,9 @@ validationAndLoadingTests =
                 assertBool (tag ++ " finalPos all finite in [0, 6.4)") (VS.all (\v -> not (isNaN v || isInfinite v) && v >= 0.0 && v < boxL) ps)
                 assertBool (tag ++ " records all finite") (all (\r -> not (isNaN (MD.mrPotential r) || isInfinite (MD.mrPotential r) || isNaN (MD.mrKinetic r) || isInfinite (MD.mrKinetic r))) recs)
               checkMDRun checkIOParity checkPlanParity lbl sub cfg = do
-                resIO <- MD.runMD (CommonOpts (dir </> (sub ++ "-io")) (dir </> "cache") BackendIO (Just 42) OptModeClassic) cfg
-                resC <- MD.runMD (CommonOpts (dir </> (sub ++ "-c")) (dir </> "cache") BackendC (Just 42) OptModeClassic) cfg
-                resILP <- MD.runMD (CommonOpts (dir </> (sub ++ "-ilp")) (dir </> "cache") BackendC (Just 42) OptModeILP) cfg
+                resIO <- MD.runMD (CommonOpts (dir </> (sub ++ "-io")) (dir </> "cache") BackendIO (Just 42) OptModeClassic Nothing) cfg
+                resC <- MD.runMD (CommonOpts (dir </> (sub ++ "-c")) (dir </> "cache") BackendC (Just 42) OptModeClassic Nothing) cfg
+                resILP <- MD.runMD (CommonOpts (dir </> (sub ++ "-ilp")) (dir </> "cache") BackendC (Just 42) OptModeILP Nothing) cfg
                 checkMDRes (lbl ++ " IO") resIO
                 checkMDRes (lbl ++ " C") resC
                 checkMDRes (lbl ++ " C-ILP") resILP
@@ -831,7 +833,7 @@ validationAndLoadingTests =
                     -- momentum & energy reductions differently; chaotic dynamics amplify
                     -- that 1-ULP difference to O(box). Instead require bit-exact
                     -- run-to-run determinism of the multi-threaded C-ILP grid (race-freedom).
-                    resILP2 <- MD.runMD (CommonOpts (dir </> (sub ++ "-ilp2")) (dir </> "cache") BackendC (Just 42) OptModeILP) cfg
+                    resILP2 <- MD.runMD (CommonOpts (dir </> (sub ++ "-ilp2")) (dir </> "cache") BackendC (Just 42) OptModeILP Nothing) cfg
                     assertEqual (lbl ++ " C-ILP run-to-run determinism") (MD.mdrFinalPos resILP) (MD.mdrFinalPos resILP2)
                 when checkIOParity $
                   assertBool
@@ -864,7 +866,7 @@ validationAndLoadingTests =
         MCTS.validateConfig (base {MCTS.mctsExploration = -1.0}),
       testCase "LevenshteinDistance.cleanDictLines, loadDictionary, and runWithOpts handle CRLF/whitespace, reject invalid --dict, and preserve fallback" $
         withTempDir "lev-dict" $ \dir -> do
-          _ <- ensureOutputDir (CommonOpts dir (dir </> "cache") BackendIO Nothing OptModeClassic)
+          _ <- ensureOutputDir (CommonOpts dir (dir </> "cache") BackendIO Nothing OptModeClassic Nothing)
           assertEqual
             "cleanDictLines CRLF"
             ["alpha", "beta", "gamma"]
@@ -917,7 +919,7 @@ validationAndLoadingTests =
 
           runThrew <-
             ( Lev.runWithOpts
-                (CommonOpts uncreatedOut (dir </> "uncreated_cache") BackendIO Nothing OptModeClassic)
+                (CommonOpts uncreatedOut (dir </> "uncreated_cache") BackendIO Nothing OptModeClassic Nothing)
                 (Lev.LevenshteinOpts Nothing Nothing Nothing (Just missingPath))
                 >> pure False
             )
@@ -932,7 +934,7 @@ semiringContractionTests =
     "Semiring Tensor Contraction Examples"
     [ testCase "FactorGraph (LogSR, TropicalMaxSR, StandardSR, AD) matches oracle across IO, C classic, C ILP & CUDA" $
         withTempDir "factor-graph-test" $ \dir -> do
-          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o Nothing
           resIO <- FactorGraph.runFactorGraph (mkOpts BackendIO OptModeClassic) FactorGraph.defaultFactorGraphConfig
           resC <- FactorGraph.runFactorGraph (mkOpts BackendC OptModeClassic) FactorGraph.defaultFactorGraphConfig
           resILP <- FactorGraph.runFactorGraph (mkOpts BackendC OptModeILP) FactorGraph.defaultFactorGraphConfig
@@ -950,7 +952,7 @@ semiringContractionTests =
             [("IO", resIO), ("C-Classic", resC), ("C-ILP", resILP), ("CUDA", resCU)],
       testCase "GraphPaths (TropicalMinSR, BooleanSR, StandardSR Int64, custom WidestPathSR) matches oracles across IO, C classic, C ILP & CUDA" $
         withTempDir "graph-paths-test" $ \dir -> do
-          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o Nothing
               cfg = GraphPaths.GraphPathsConfig {GraphPaths.gpVertices = 10, GraphPaths.gpEdgeProb = 0.25}
           resIO <- GraphPaths.runGraphPaths (mkOpts BackendIO OptModeClassic) cfg
           resC <- GraphPaths.runGraphPaths (mkOpts BackendC OptModeClassic) cfg
@@ -968,7 +970,7 @@ semiringContractionTests =
             [("IO", resIO), ("C-Classic", resC), ("C-ILP", resILP), ("CUDA", resCU)],
       testCase "TensorNetwork (StandardSR Double/Float, Tucker, AD, Potts chain) matches baselines across IO, C classic, C ILP & CUDA" $
         withTempDir "tensor-network-test" $ \dir -> do
-          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o Nothing
               cfg = TensorNetwork.defaultTensorNetworkConfig {TensorNetwork.tnNumTemps = 4}
           resIO <- TensorNetwork.runTensorNetwork (mkOpts BackendIO OptModeClassic) cfg
           resC <- TensorNetwork.runTensorNetwork (mkOpts BackendC OptModeClassic) cfg
@@ -995,7 +997,7 @@ linalgAndComplexTests =
     "Batch 2 Group A: Dense Linalg, Spectral & Complex/Wirtinger AD"
     [ testCase "GaussianProcess (logdetAndInvQuadForm + AD + Cholesky posterior) across IO, C classic, C ILP & CUDA" $
         withTempDir "gp-test" $ \dir -> do
-          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o Nothing
               cfg = GaussianProcess.defaultGPConfig {GaussianProcess.gpSteps = 20}
           resIO <- GaussianProcess.runGaussianProcess (mkOpts BackendIO OptModeClassic) cfg
           resC <- GaussianProcess.runGaussianProcess (mkOpts BackendC OptModeClassic) cfg
@@ -1011,7 +1013,7 @@ linalgAndComplexTests =
             [("IO", resIO), ("C-Classic", resC), ("C-ILP", resILP), ("CUDA", resCU)],
       testCase "SpectralClustering (eigh + TensorST + AccumM) across IO, C classic, C ILP & CUDA" $
         withTempDir "spectral-test" $ \dir -> do
-          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o Nothing
               cfg = SpectralClustering.defaultSpectralConfig
           resIO <- SpectralClustering.runSpectralClustering (mkOpts BackendIO OptModeClassic) cfg
           resC <- SpectralClustering.runSpectralClustering (mkOpts BackendC OptModeClassic) cfg
@@ -1028,7 +1030,7 @@ linalgAndComplexTests =
             [("IO", resIO), ("C-Classic", resC), ("C-ILP", resILP), ("CUDA", resCU)],
       testCase "QuantumSpinChain (Complex eigh + Wirtinger Hellmann-Feynman AD) across IO, C classic, C ILP & CUDA" $
         withTempDir "spin-chain-test" $ \dir -> do
-          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o Nothing
               cfg = QuantumSpinChain.defaultSpinChainConfig {QuantumSpinChain.sccSweepPoints = 3}
           resIO <- QuantumSpinChain.runQuantumSpinChain (mkOpts BackendIO OptModeClassic) cfg
           resC <- QuantumSpinChain.runQuantumSpinChain (mkOpts BackendC OptModeClassic) cfg
@@ -1044,7 +1046,7 @@ linalgAndComplexTests =
             [("IO", resIO), ("C-Classic", resC), ("C-ILP", resILP), ("CUDA", resCU)],
       testCase "KalmanFilter (choleskySolveMat + logdetAndInvQuadForm + AD) across IO, C classic, C ILP & CUDA" $
         withTempDir "kalman-test" $ \dir -> do
-          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o Nothing
               cfg = KalmanFilter.defaultKalmanConfig
           resIO <- KalmanFilter.runKalmanFilter (mkOpts BackendIO OptModeClassic) cfg
           resC <- KalmanFilter.runKalmanFilter (mkOpts BackendC OptModeClassic) cfg
@@ -1059,7 +1061,7 @@ linalgAndComplexTests =
             [("IO", resIO), ("C-Classic", resC), ("C-ILP", resILP), ("CUDA", resCU)],
       testCase "ElasticTruss (AccumM + choleskySolve + AD sizing) across IO, C classic, C ILP & CUDA" $
         withTempDir "truss-test" $ \dir -> do
-          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o Nothing
               cfg = ElasticTruss.defaultTrussConfig {ElasticTruss.tcSteps = 15}
           resIO <- ElasticTruss.runElasticTruss (mkOpts BackendIO OptModeClassic) cfg
           resC <- ElasticTruss.runElasticTruss (mkOpts BackendC OptModeClassic) cfg
@@ -1076,7 +1078,7 @@ linalgAndComplexTests =
             [("IO", resIO), ("C-Classic", resC), ("C-ILP", resILP), ("CUDA", resCU)],
       testCase "PCAWhitening (IxDyn + eigh + cholesky + solveTriangularLeft) across IO, C classic, C ILP & CUDA" $
         withTempDir "pca-test" $ \dir -> do
-          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o Nothing
               cfg = PCAWhitening.defaultPCAConfig {PCAWhitening.pcaSamples = 96, PCAWhitening.pcaDim = 6, PCAWhitening.pcaOutliers = 6}
           resIO <- PCAWhitening.runPCAWhitening (mkOpts BackendIO OptModeClassic) cfg
           resC <- PCAWhitening.runPCAWhitening (mkOpts BackendC OptModeClassic) cfg
@@ -1098,7 +1100,7 @@ implicitInverseLaplacianTests =
     "Batch 2 Group B: Implicit, Variational, Inverse & Forward-Laplacian AD"
     [ testCase "PINNPoisson (forwardLaplacian + grad) convergence & 4-backend parity" $
         withTempDir "pinn-test" $ \dir -> do
-          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o Nothing
               fullCfg = PINNPoisson.defaultPINNConfig {PINNPoisson.pinnSteps = 80}
               fastCfg = PINNPoisson.defaultPINNConfig {PINNPoisson.pinnSteps = 4}
           resC <- PINNPoisson.runPINNPoisson (mkOpts BackendC OptModeClassic) fullCfg
@@ -1115,7 +1117,7 @@ implicitInverseLaplacianTests =
           assertBool "Fast CUDA vs IO parity" (abs (PINNPoisson.prFinalLoss fCU - PINNPoisson.prFinalLoss fIO) < 1e-8),
       testCase "WaveDOF (forwardDOF + decomposeSymOperator + grad) convergence & 4-backend parity" $
         withTempDir "wave-dof-test" $ \dir -> do
-          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o Nothing
               fullCfg = WaveDOF.defaultWaveDOFConfig {WaveDOF.wdSteps = 140}
               fastCfg = WaveDOF.defaultWaveDOFConfig {WaveDOF.wdSteps = 4}
           resC <- WaveDOF.runWaveDOF (mkOpts BackendC OptModeClassic) fullCfg
@@ -1132,7 +1134,7 @@ implicitInverseLaplacianTests =
           assertBool "Fast CUDA vs IO parity" (abs (WaveDOF.wdrFinalLoss fCU - WaveDOF.wdrFinalLoss fIO) < 1e-8),
       testCase "ImplicitEquilibrium (implicitDiff1 + solveLinear + 2nd-order HVP/DOF) convergence & 4-backend parity" $
         withTempDir "implicit-eq-test" $ \dir -> do
-          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o Nothing
               fullCfg = ImplicitEquilibrium.defaultImplicitEqConfig {ImplicitEquilibrium.iecSteps = 80}
               fastCfg = ImplicitEquilibrium.defaultImplicitEqConfig {ImplicitEquilibrium.iecSteps = 4}
           resC <- ImplicitEquilibrium.runImplicitEquilibrium (mkOpts BackendC OptModeClassic) fullCfg
@@ -1151,7 +1153,7 @@ implicitInverseLaplacianTests =
           assertBool "Fast CUDA vs IO parity" (abs (ImplicitEquilibrium.ierFinalLoss fCU - ImplicitEquilibrium.ierFinalLoss fIO) < 1e-8),
       testCase "BilevelRidge (stationaryValue1Scalar + implicitDiff1 + Schur DOF) convergence & 4-backend parity" $
         withTempDir "bilevel-test" $ \dir -> do
-          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o Nothing
               fullCfg = BilevelRidge.defaultBilevelConfig {BilevelRidge.bcSteps = 30}
               fastCfg = BilevelRidge.defaultBilevelConfig {BilevelRidge.bcSteps = 4}
           resC <- BilevelRidge.runBilevelRidge (mkOpts BackendC OptModeClassic) fullCfg
@@ -1169,7 +1171,7 @@ implicitInverseLaplacianTests =
           assertBool "Fast CUDA vs IO parity" (abs (BilevelRidge.brFinalValMSE fCU - BilevelRidge.brFinalValMSE fIO) < 1e-8),
       testCase "InverseNewton (newtonStep + ihvp + ihvpCG + inverseJVP/VJP) across IO, C classic, C ILP & CUDA" $
         withTempDir "inv-newton-test" $ \dir -> do
-          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o Nothing
               cfg = InverseNewton.defaultInverseNewtonConfig
           resIO <- InverseNewton.runInverseNewton (mkOpts BackendIO OptModeClassic) cfg
           resC <- InverseNewton.runInverseNewton (mkOpts BackendC OptModeClassic) cfg
@@ -1187,7 +1189,7 @@ implicitInverseLaplacianTests =
             [("IO", resIO), ("C-Classic", resC), ("C-ILP", resILP), ("CUDA", resCU)],
       testCase "NeuralQuantumState (forwardLaplacian VMC + grad) convergence & 4-backend parity" $
         withTempDir "nqs-test" $ \dir -> do
-          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o Nothing
               fullCfg = NeuralQuantumState.defaultNQSConfig {NeuralQuantumState.nqsSteps = 70}
               fastCfg = NeuralQuantumState.defaultNQSConfig {NeuralQuantumState.nqsSteps = 4}
           resC <- NeuralQuantumState.runNeuralQuantumState (mkOpts BackendC OptModeClassic) fullCfg
@@ -1210,7 +1212,7 @@ higherOrderCheckpointScanTests =
     "Batch 2 Group C: Higher-Order AD, Checkpointing & Parallel Scans"
     [ testCase "HessianSaddle (4-way HVP + hessian + eigh on Müller-Brown) across IO, C classic, C ILP & CUDA" $
         withTempDir "hessian-saddle-test" $ \dir -> do
-          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o Nothing
               cfg = HessianSaddle.defaultHessianSaddleConfig
           resIO <- HessianSaddle.runHessianSaddle (mkOpts BackendIO OptModeClassic) cfg
           resC <- HessianSaddle.runHessianSaddle (mkOpts BackendC OptModeClassic) cfg
@@ -1231,7 +1233,7 @@ higherOrderCheckpointScanTests =
             [("IO", resIO), ("C-Classic", resC), ("C-ILP", resILP), ("CUDA", resCU)],
       testCase "CheckpointedRNN (checkpointScanIx + remat1 + checkpointTab + Checkmate MILP) convergence & 4-backend parity" $
         withTempDir "ckpt-rnn-test" $ \dir -> do
-          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o Nothing
               fullCfg = CheckpointedRNN.defaultCheckpointedRNNConfig {CheckpointedRNN.crnnSteps = 100}
               fastCfg = CheckpointedRNN.defaultCheckpointedRNNConfig {CheckpointedRNN.crnnSteps = 4}
           resC <- CheckpointedRNN.runCheckpointedRNN (mkOpts BackendC OptModeClassic) fullCfg
@@ -1248,7 +1250,7 @@ higherOrderCheckpointScanTests =
           assertBool "Fast CUDA vs IO parity" (abs (CheckpointedRNN.crrFinalMSE fCU - CheckpointedRNN.crrFinalMSE fIO) < 1e-8),
       testCase "SSMParallelScan (koggeStoneAffineScan + AD) convergence & 4-backend parity" $
         withTempDir "ssm-scan-test" $ \dir -> do
-          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o Nothing
               fullCfg = SSMParallelScan.defaultSSMConfig {SSMParallelScan.ssmSteps = 60}
               fastCfg = SSMParallelScan.defaultSSMConfig {SSMParallelScan.ssmSteps = 4}
           resC <- SSMParallelScan.runSSMParallelScan (mkOpts BackendC OptModeClassic) fullCfg
@@ -1264,7 +1266,7 @@ higherOrderCheckpointScanTests =
           assertBool "Fast CUDA vs IO parity" (abs (SSMParallelScan.ssmFinalMSE fCU - SSMParallelScan.ssmFinalMSE fIO) < 1e-8),
       testCase "PrefixScanFinance (fused HKD Monoid + window1DTab + AD) across IO, C classic, C ILP & CUDA" $
         withTempDir "finance-scan-test" $ \dir -> do
-          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o Nothing
               cfg = PrefixScanFinance.defaultFinanceConfig
           resIO <- PrefixScanFinance.runPrefixScanFinance (mkOpts BackendIO OptModeClassic) cfg
           resC <- PrefixScanFinance.runPrefixScanFinance (mkOpts BackendC OptModeClassic) cfg
@@ -1280,7 +1282,7 @@ higherOrderCheckpointScanTests =
             [("IO", resIO), ("C-Classic", resC), ("C-ILP", resILP), ("CUDA", resCU)],
       testCase "TaylorSensitivity (Black-Scholes Greeks via jvp/hessian/nthDeriv + Polygamma) across IO, C classic, C ILP & CUDA" $
         withTempDir "taylor-test" $ \dir -> do
-          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o Nothing
               cfg = TaylorSensitivity.defaultTaylorConfig
           resIO <- TaylorSensitivity.runTaylorSensitivity (mkOpts BackendIO OptModeClassic) cfg
           resC <- TaylorSensitivity.runTaylorSensitivity (mkOpts BackendC OptModeClassic) cfg
@@ -1304,7 +1306,7 @@ statefulAndScatterTests =
     "Batch 2 Group D: Stateful TensorST, Parallel AccumM & Scatters"
     [ testCase "ReactionDiffusion (Gray-Scott 64x64) evolution & 4-backend parity" $
         withTempDir "rd-test" $ \dir -> do
-          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o Nothing
               fullCfg = ReactionDiffusion.defaultRDConfig {ReactionDiffusion.rdSteps = 200}
               fastCfg = ReactionDiffusion.defaultRDConfig {ReactionDiffusion.rdSteps = 4}
           resC <- ReactionDiffusion.runReactionDiffusion (mkOpts BackendC OptModeClassic) fullCfg
@@ -1319,7 +1321,7 @@ statefulAndScatterTests =
           assertBool "Fast CUDA vs IO parity" (abs (ReactionDiffusion.rdrFinalVarV fCU - ReactionDiffusion.rdrFinalVarV fIO) < 1e-10),
       testCase "ConjugateGradientPDE (in-kernel TensorST matrix-free CG) across IO, C classic, C ILP & CUDA" $
         withTempDir "cg-pde-test" $ \dir -> do
-          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o Nothing
               cfg = ConjugateGradientPDE.defaultCGPDEConfig
           resIO <- ConjugateGradientPDE.runConjugateGradientPDE (mkOpts BackendIO OptModeClassic) cfg
           resC <- ConjugateGradientPDE.runConjugateGradientPDE (mkOpts BackendC OptModeClassic) cfg
@@ -1334,7 +1336,7 @@ statefulAndScatterTests =
             [("IO", resIO), ("C-Classic", resC), ("C-ILP", resILP), ("CUDA", resCU)],
       testCase "HistogramKDE (AccumM + scatterAdd + scatter MaxT + AD KDE) across IO, C classic, C ILP & CUDA" $
         withTempDir "hist-kde-test" $ \dir -> do
-          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o Nothing
               fullCfg = HistogramKDE.defaultKDEConfig {HistogramKDE.kdeSteps = 20}
               fastCfg = HistogramKDE.defaultKDEConfig {HistogramKDE.kdeSteps = 3}
           resC <- HistogramKDE.runHistogramKDE (mkOpts BackendC OptModeClassic) fullCfg
@@ -1351,7 +1353,7 @@ statefulAndScatterTests =
           assertBool "Fast CUDA vs IO parity" (abs (HistogramKDE.kdrFinalLOONLL fCU - HistogramKDE.kdrFinalLOONLL fIO) < 1e-8),
       testCase "KMeansEM (full-cov 2D GMM EM monotonicity & accuracy) across IO, C classic, C ILP & CUDA" $
         withTempDir "gmm-em-test" $ \dir -> do
-          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o Nothing
               fullCfg = KMeansEM.defaultGMMConfig {KMeansEM.gmmSteps = 25}
               fastCfg = KMeansEM.defaultGMMConfig {KMeansEM.gmmSteps = 4}
           resC <- KMeansEM.runKMeansEM (mkOpts BackendC OptModeClassic) fullCfg
@@ -1374,7 +1376,7 @@ scientificControlInverseTests =
     "Batch 2 Group E: Scientific Computing, Stats, Control & Inverse PDE"
     [ testCase "BayesianVI (Cholesky ADVI + lgammaT/digammaT/trigammaT) convergence & 4-backend parity" $
         withTempDir "vi-test" $ \dir -> do
-          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o Nothing
               fullCfg = BayesianVI.defaultVIConfig {BayesianVI.viSteps = 80}
               fastCfg = BayesianVI.defaultVIConfig {BayesianVI.viSteps = 4}
           resC <- BayesianVI.runBayesianVI (mkOpts BackendC OptModeClassic) fullCfg
@@ -1391,7 +1393,7 @@ scientificControlInverseTests =
           assertBool "Fast CUDA vs IO parity" (abs (BayesianVI.virFinalELBO fCU - BayesianVI.virFinalELBO fIO) < 1e-8),
       testCase "LQRControl (Riccati + choleskySolveMat + Bellman identity + AD) across IO, C classic, C ILP & CUDA" $
         withTempDir "lqr-test" $ \dir -> do
-          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o Nothing
               cfg = LQRControl.defaultLQRConfig
           resIO <- LQRControl.runLQRControl (mkOpts BackendIO OptModeClassic) cfg
           resC <- LQRControl.runLQRControl (mkOpts BackendC OptModeClassic) cfg
@@ -1407,7 +1409,7 @@ scientificControlInverseTests =
             [("IO", resIO), ("C-Classic", resC), ("C-ILP", resILP), ("CUDA", resCU)],
       testCase "OptimalTransport (log-domain Sinkhorn + gradient flow) convergence & 4-backend parity" $
         withTempDir "ot-test" $ \dir -> do
-          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o Nothing
               fullCfg = OptimalTransport.defaultOTConfig {OptimalTransport.otFlowSteps = 18}
               fastCfg = OptimalTransport.defaultOTConfig {OptimalTransport.otSinkhornIters = 10, OptimalTransport.otFlowSteps = 2}
           resC <- OptimalTransport.runOptimalTransport (mkOpts BackendC OptModeClassic) fullCfg
@@ -1425,7 +1427,7 @@ scientificControlInverseTests =
           assertBool "Fast CUDA vs IO parity" (abs (OptimalTransport.otrFinalDivergence fCU - OptimalTransport.otrFinalDivergence fIO) < 1e-8),
       testCase "FFTConvDeblur (Complex 2D DFT/IDFT + Wiener + AD TV) quality & 4-backend parity" $
         withTempDir "deblur-test" $ \dir -> do
-          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o Nothing
               fullCfg = FFTConvDeblur.defaultDeblurConfig {FFTConvDeblur.dbTVSteps = 40}
               fastCfg = FFTConvDeblur.defaultDeblurConfig {FFTConvDeblur.dbTVSteps = 3}
           resC <- FFTConvDeblur.runFFTConvDeblur (mkOpts BackendC OptModeClassic) fullCfg
@@ -1442,7 +1444,7 @@ scientificControlInverseTests =
           assertBool "Fast CUDA vs IO parity" (abs (FFTConvDeblur.dbrWienerPSNR fCU - FFTConvDeblur.dbrWienerPSNR fIO) < 1e-8),
       testCase "HeatInverse (choleskySolveMat propagator + Tikhonov AD + HVP) convergence & 4-backend parity" $
         withTempDir "heat-inv-test" $ \dir -> do
-          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o
+          let mkOpts b o = CommonOpts (dir </> "out") (dir </> "cache") b (Just 42) o Nothing
               fullCfg = HeatInverse.defaultHeatInvConfig {HeatInverse.hicSteps = 70}
               fastCfg = HeatInverse.defaultHeatInvConfig {HeatInverse.hicSteps = 4}
           resC <- HeatInverse.runHeatInverse (mkOpts BackendC OptModeClassic) fullCfg
@@ -1491,7 +1493,7 @@ nativeCUDASingleKernelTests =
                 let runOne name act =
                       withTempDir ("cuda-1k-" ++ optLbl ++ "-" ++ name) $ \dir -> do
                         let cacheDir = dir </> "cache"
-                            opts = CommonOpts (dir </> "out") cacheDir BackendCUDA (Just 42) optMode
+                            opts = CommonOpts (dir </> "out") cacheDir BackendCUDA (Just 42) optMode Nothing
                         (launches, res) <- withCUDALaunchCount (act opts)
                         assertEqual (optLbl ++ "/" ++ name ++ ": expected 1 CUDA launch") 1 launches
                         files <- listDirectory cacheDir
@@ -1500,7 +1502,7 @@ nativeCUDASingleKernelTests =
                         assertEqual (optLbl ++ "/" ++ name ++ ": expected 1 .cu file, got " ++ show cuFiles) 1 (length cuFiles)
                         assertEqual (optLbl ++ "/" ++ name ++ ": expected 1 .cubin file, got " ++ show cubinFiles) 1 (length cubinFiles)
                         pure res
-                    ioOpts dir = CommonOpts (dir </> "out") (dir </> "cache") BackendIO (Just 42) OptModeClassic
+                    ioOpts dir = CommonOpts (dir </> "out") (dir </> "cache") BackendIO (Just 42) OptModeClassic Nothing
 
                 -- G1: Pi (multi-SM cooperative grid reduction)
                 (rPiA, rPiV) <- runOne "pi" (`Pi.estimatePi` Pi.PiConfig 8192)
@@ -1569,7 +1571,7 @@ cpuAbtSingleKernelTests =
               let runOne name act =
                     withTempDir ("cpu-abt-1k-" ++ optLbl ++ "-" ++ name) $ \dir -> do
                       let cacheDir = dir </> "cache"
-                          opts = CommonOpts (dir </> "out") cacheDir BackendC (Just 42) optMode
+                          opts = CommonOpts (dir </> "out") cacheDir BackendC (Just 42) optMode Nothing
                       (res, gCnt, pCnt) <- withAbtLaunchCounts (act opts)
                       assertEqual (optLbl ++ "/" ++ name ++ ": expected 1 janus_abt_launch_grid launch") 1 gCnt
                       assertEqual (optLbl ++ "/" ++ name ++ ": expected 0 janus_abt_parallel_for launches") 0 pCnt
@@ -1584,7 +1586,7 @@ cpuAbtSingleKernelTests =
                       assertBool (optLbl ++ "/" ++ name ++ ": .c must invoke janus_abt_launch_grid") ("janus_abt_launch_grid" `isInfixOf` cSrc)
                       assertBool (optLbl ++ "/" ++ name ++ ": .c must NOT invoke janus_abt_parallel_for") (not ("janus_abt_parallel_for" `isInfixOf` cSrc))
                       pure res
-                  ioOpts dir = CommonOpts (dir </> "out") (dir </> "cache") BackendIO (Just 42) OptModeClassic
+                  ioOpts dir = CommonOpts (dir </> "out") (dir </> "cache") BackendIO (Just 42) OptModeClassic Nothing
 
               -- 1. Pi (cooperative grid reduction)
               (rPiA, rPiV) <- runOne "pi" (`Pi.estimatePi` Pi.PiConfig 8192)

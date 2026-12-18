@@ -35,9 +35,12 @@ module Janus.Tensor.Compile.DagWalk
 
     -- * Single-Pass Galois `ExprSummary` Analysis
     ExprSummary (..),
+    STCostSummary (..),
     analyzeExprSummary,
     analyzeNodeSummary,
     analyzeIxSummary,
+    analyzeSTProgramCost,
+    estimateWhileIters,
     unOpSpecSafe,
     binOpSpecSafe,
     unOpFlops,
@@ -54,7 +57,8 @@ module Janus.Tensor.Compile.DagWalk
   )
 where
 
-import Data.Int (Int64)
+import Data.Int (Int32, Int64)
+import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
 import qualified Data.Kind as K
 import qualified Data.Map.Strict as Map
@@ -62,6 +66,7 @@ import Data.Maybe (fromMaybe)
 import qualified Data.Text as Text
 import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (eqT)
+import Foreign.Storable (Storable (sizeOf))
 import GHC.TypeLits (symbolVal)
 import GHC.TypeNats (natVal)
 import Janus.Tensor.Compile.Algebra.GaloisT
@@ -108,6 +113,7 @@ import Janus.Tensor.IR
     STMultiCall (..),
     STProgram (..),
     STStmt (..),
+    STTriMask (..),
     ScalarBinOp (..),
     ScalarCmpOp (..),
     ScalarUnOp (..),
@@ -239,7 +245,9 @@ data ExprSummary = ExprSummary
     esHasMemOrCtrl :: !Bool,
     esUnsafeSpec :: !Bool,
     esHasExpensiveOp :: !Bool,
+    esHasWhile :: !Bool,
     esFlops :: !Double,
+    esTranscFlops :: !Double,
     esAstSize :: !Int,
     esRegPressure :: !(MaxPlus Int)
   }
@@ -260,7 +268,9 @@ instance Join ExprSummary where
         esHasMemOrCtrl = esHasMemOrCtrl a || esHasMemOrCtrl b,
         esUnsafeSpec = esUnsafeSpec a || esUnsafeSpec b,
         esHasExpensiveOp = esHasExpensiveOp a || esHasExpensiveOp b,
+        esHasWhile = esHasWhile a || esHasWhile b,
         esFlops = max (esFlops a) (esFlops b),
+        esTranscFlops = max (esTranscFlops a) (esTranscFlops b),
         esAstSize = max (esAstSize a) (esAstSize b),
         esRegPressure = esRegPressure a \/ esRegPressure b
       }
@@ -277,7 +287,9 @@ instance Lower ExprSummary where
         esHasMemOrCtrl = False,
         esUnsafeSpec = False,
         esHasExpensiveOp = False,
+        esHasWhile = False,
         esFlops = 0.0,
+        esTranscFlops = 0.0,
         esAstSize = 0,
         esRegPressure = lowerBound
       }
@@ -299,7 +311,9 @@ combineSummary a b =
           esHasMemOrCtrl = esHasMemOrCtrl a || esHasMemOrCtrl b,
           esUnsafeSpec = esUnsafeSpec a || esUnsafeSpec b,
           esHasExpensiveOp = esHasExpensiveOp a || esHasExpensiveOp b,
+          esHasWhile = esHasWhile a || esHasWhile b,
           esFlops = esFlops a + esFlops b,
+          esTranscFlops = esTranscFlops a + esTranscFlops b,
           esAstSize = min 100000 (esAstSize a + esAstSize b),
           esRegPressure = MaxPlus rComb
         }
@@ -308,6 +322,7 @@ addCost :: Double -> Int -> Bool -> ExprSummary -> ExprSummary
 addCost fl ast expOp s =
   s
     { esFlops = esFlops s + fl,
+      esTranscFlops = esTranscFlops s + (if expOp then fl else 0.0),
       esAstSize = min 100000 (esAstSize s + ast),
       esHasExpensiveOp = esHasExpensiveOp s || expOp,
       esRegPressure = esRegPressure s \/ MaxPlus 1
@@ -359,8 +374,8 @@ unOpFlops = \case
   UTrunc -> (2.0, False)
   URound -> (2.0, False)
   URecip -> (6.0, False)
-  USqrt -> (12.0, True)
-  URsqrt -> (10.0, True)
+  USqrt -> (8.0, False)
+  URsqrt -> (6.0, False)
   UExp -> (20.0, True)
   UExpm1 -> (24.0, True)
   ULog -> (20.0, True)
@@ -464,12 +479,13 @@ exprSummaryAlg dEnv =
                     esHasMemOrCtrl = True,
                     esHasExpensiveOp = True,
                     esFlops = fromIntegral n * max 1.0 (esFlops sb + 1.0),
+                    esTranscFlops = fromIntegral n * esTranscFlops sb,
                     esAstSize = min 100000 (esAstSize sb + 2)
                   }
           pure sb'
         EScalarPrim _ _ args -> do
           sa <- goHExprs rec args
-          pure (addCost 48.0 4 True sa {esUnsafeSpec = True})
+          pure (addCost 12.0 4 False sa {esUnsafeSpec = True})
         EAnnotate _ _ x -> recExpr rec () x
         EReadSTRef _ r ->
           pure (lowerBound {esReadRefs = IS.singleton (nameId r), esHasMemOrCtrl = True, esAstSize = 1, esRegPressure = MaxPlus 1})
@@ -595,26 +611,434 @@ exprSummaryAlg dEnv =
           STAtomicAddMTab _ _ ix e -> combineSummary <$> recIx rec () ix <*> recExpr rec () e
           STFor sh b body -> do
             s <- goSTStmts rec body
-            let n = max 1 (sixEvalSizeDefault 8 dEnv sh)
-            pure s {esFreeIx = IS.delete (binderId b) (esFreeIx s), esFlops = fromIntegral n * esFlops s}
+            let n = fromIntegral (max 1 (sixEvalSizeDefault 8 dEnv sh)) :: Double
+            pure s {esFreeIx = IS.delete (binderId b) (esFreeIx s), esFlops = n * esFlops s, esTranscFlops = n * esTranscFlops s}
           STWhile c body -> do
             sc <- recExpr rec () c
             sb <- goSTStmts rec body
-            pure (addCost (16.0 * max 1.0 (esFlops sb)) 2 True (combineSummary sc sb))
+            let iters = estimateWhileIters dEnv (resolveWhileCond c body)
+                comb = combineSummary sc sb
+                bodyFl = max 2.0 (esFlops sc + esFlops sb)
+                bodyTr = esTranscFlops sc + esTranscFlops sb
+            pure
+              comb
+                { esFlops = iters * bodyFl,
+                  esTranscFlops = iters * bodyTr,
+                  esAstSize = min 100000 (esAstSize comb + 2),
+                  esHasExpensiveOp = True,
+                  esHasWhile = True
+                }
           STWhen c body -> combineSummary <$> recExpr rec () c <*> goSTStmts rec body
           STParFor sh b body -> do
             s <- goSTStmts rec body
-            let n = max 1 (sixEvalSizeDefault 8 dEnv sh)
-            pure s {esFreeIx = IS.delete (binderId b) (esFreeIx s), esFlops = fromIntegral n * esFlops s}
+            let n = fromIntegral (max 1 (sixEvalSizeDefault 8 dEnv sh)) :: Double
+            pure s {esFreeIx = IS.delete (binderId b) (esFreeIx s), esFlops = n * esFlops s, esTranscFlops = n * esTranscFlops s}
           STReduce _ sh b body _ -> do
             sb <- recExpr rec () body
-            let n = max 1 (sixEvalSizeDefault 8 dEnv sh)
-            pure sb {esFreeIx = IS.delete (binderId b) (esFreeIx sb), esHasReduce = True, esFlops = fromIntegral n * max 1.0 (esFlops sb + 1.0)}
-          STContractUpdate _ _ sA sB sC _ -> do
+            let n = fromIntegral (max 1 (sixEvalSizeDefault 8 dEnv sh)) :: Double
+            pure sb {esFreeIx = IS.delete (binderId b) (esFreeIx sb), esHasReduce = True, esFlops = n * max 1.0 (esFlops sb + 1.0), esTranscFlops = n * esTranscFlops sb}
+          STContractUpdate _ _ sA sB sC triMask -> do
             a <- goSlice sA
             b <- goSlice sB
             c <- goSlice sC
-            pure (addCost 4096.0 4 True (combineSummary a (combineSummary b c)))
+            let mDim = max 1.0 (evalIntExprApprox dEnv IM.empty (smsRows sC))
+                nDim = max 1.0 (evalIntExprApprox dEnv IM.empty (smsCols sC))
+                kDim = max 1.0 (evalIntExprApprox dEnv IM.empty (smsCols sA))
+                triF = if triMask == STTriNone then 1.0 else 0.5
+                fl = max 64.0 (2.0 * triF * mDim * nDim * kDim)
+            pure (addCost fl 4 True (combineSummary a (combineSummary b c)))
+
+-- | Extract a positive constant bound from a scalar expression if statically known.
+extractConstDouble :: forall m a. DimEnv -> IM.IntMap Double -> RawExpr m a -> Maybe Double
+extractConstDouble dEnv scEnv = go
+  where
+    go :: forall b. RawExpr m b -> Maybe Double
+    go = \case
+      EAnnotate _ _ x -> go x
+      ECast _ x -> go x
+      ELit _ (v :: b)
+        | Just Refl <- eqT @b @Int64 -> Just (fromIntegral v)
+        | Just Refl <- eqT @b @Int32 -> Just (fromIntegral v)
+        | Just Refl <- eqT @b @Double -> Just v
+        | Just Refl <- eqT @b @Float -> Just (realToFrac v)
+        | otherwise -> Nothing
+      EShapeSize _ sh -> fromIntegral <$> sixEvalSizeMaybe dEnv sh
+      EScalarVar _ v _ -> IM.lookup (nameId v) scEnv
+      EUnOp _ UNeg x -> negate <$> go x
+      EBinOp _ BAdd x y -> (+) <$> go x <*> go y
+      EBinOp _ BSub x y -> (-) <$> go x <*> go y
+      EBinOp _ BMul x y -> (*) <$> go x <*> go y
+      _ -> Nothing
+
+-- | Resolve the effective boolean loop condition of an 'STWhile'. When
+-- emitted by 'whileSTM', the header condition is @EReadSTRef condRef@ and the
+-- real exit predicate is written into @condRef@ at the end of @body@.
+resolveWhileCond :: RawExpr n Bool -> [STStmt n] -> RawExpr n Bool
+resolveWhileCond cond0 body =
+  case unwrapRef cond0 of
+    Nothing -> cond0
+    Just rid ->
+      case [e | STWriteRef r (e :: RawExpr n b) <- reverse body, nameId r == rid, Just Refl <- [eqT @b @Bool]] of
+        (cNext : _) -> cNext
+        [] -> cond0
+  where
+    unwrapRef :: RawExpr m Bool -> Maybe Int
+    unwrapRef = \case
+      EAnnotate _ _ x -> unwrapRef x
+      EReadSTRef _ r -> Just (nameId r)
+      _ -> Nothing
+
+-- | Estimate expected trip count of an 'STWhile' loop by inspecting bounded
+-- counter comparisons (e.g. @z2 < 4.0 && iter < 1000@ -> ~250 iters).
+-- Prefers direct variable/ref counter comparisons over compound arithmetic
+-- escape thresholds (like @zr*zr + zi*zi < 4.0@).
+estimateWhileIters :: DimEnv -> RawExpr n Bool -> Double
+estimateWhileIters dEnv cond0 =
+  case extractBound IM.empty cond0 of
+    (Just k, _, True) | k > 0.0 -> max 4.0 (min 2000.0 (0.25 * k))
+    (Just k, _, False) | k > 0.0 -> max 4.0 (min 2000.0 (0.5 * k))
+    _ -> 16.0
+  where
+    isSimpleCounter :: forall m b. RawExpr m b -> Bool
+    isSimpleCounter = \case
+      EAnnotate _ _ x -> isSimpleCounter x
+      ECast _ x -> isSimpleCounter x
+      EScalarVar {} -> True
+      EReadSTRef {} -> True
+      _ -> False
+
+    -- Returns (bound, isDirectCounterCmp, hasEarlyExitConjunct)
+    extractBound :: IM.IntMap Double -> RawExpr m Bool -> (Maybe Double, Bool, Bool)
+    extractBound scEnv = \case
+      EAnnotate _ _ x -> extractBound scEnv x
+      ELet _ b rhs body ->
+        let scEnv' = case extractConstDouble dEnv scEnv rhs of
+              Just c -> IM.insert (binderId b) c scEnv
+              Nothing -> scEnv
+         in extractBound scEnv' body
+      EBinOp _ BAnd a b ->
+        let (ka, ca, ea) = extractBound scEnv a
+            (kb, cb, eb) = extractBound scEnv b
+         in case (ka, kb) of
+              (Just x, Just y)
+                | ca && not cb -> (Just x, True, True)
+                | cb && not ca -> (Just y, True, True)
+                | otherwise -> (Just (max x y), ca || cb, True)
+              (Just x, Nothing) -> (Just x, ca, True)
+              (Nothing, Just y) -> (Just y, cb, True)
+              (Nothing, Nothing) -> (Nothing, False, ea || eb)
+      ECmp _ op lhs rhs ->
+        case op of
+          CLt -> (extractConstDouble dEnv scEnv rhs, isSimpleCounter lhs, False)
+          CLe -> (extractConstDouble dEnv scEnv rhs, isSimpleCounter lhs, False)
+          CGt -> (extractConstDouble dEnv scEnv lhs, isSimpleCounter rhs, False)
+          CGe -> (extractConstDouble dEnv scEnv lhs, isSimpleCounter rhs, False)
+          _ -> (Nothing, False, False)
+      _ -> (Nothing, False, False)
+
+-- | Approximate integer expression evaluator using 'DimEnv', scalar/index
+-- loop variables (@varVals@), and mutable 'STNewRef' bindings (@refVals@).
+-- Evaluates 'ESelect' with integer comparisons accurately (e.g. @minI64@).
+evalIntExprApprox :: DimEnv -> IM.IntMap Double -> RawExpr n Int64 -> Double
+evalIntExprApprox dEnv varVals = evalIntExprApproxWithRefs dEnv varVals IM.empty
+
+evalIntExprApproxWithRefs :: DimEnv -> IM.IntMap Double -> IM.IntMap Double -> RawExpr n Int64 -> Double
+evalIntExprApproxWithRefs dEnv varVals refVals = goI
+  where
+    goI :: RawExpr m Int64 -> Double
+    goI = \case
+      EAnnotate _ _ x -> goI x
+      ELit _ k -> fromIntegral k
+      EShapeSize _ sh -> fromIntegral (max 1 (sixEvalSizeDefault 16 dEnv sh))
+      EScalarVar _ v _ -> IM.findWithDefault 16.0 (nameId v) varVals
+      EReadSTRef _ r -> IM.findWithDefault 0.0 (nameId r) refVals
+      EOrd _ ix -> goIx ix
+      EUnOp _ UNeg x -> negate (goI x)
+      EBinOp _ BAdd x y -> goI x + goI y
+      EBinOp _ BSub x y -> goI x - goI y
+      EBinOp _ BMul x y -> goI x * goI y
+      EBinOp _ BQuot x y ->
+        let d = goI y
+         in if abs d > 1.0e-6 then goI x / d else goI x
+      EBinOp _ BRem x y ->
+        let d = max 1.0 (abs (goI y))
+         in min (abs (goI x)) (0.5 * d)
+      ESelect _ cond t f ->
+        case evalBoolApprox cond of
+          Just True -> goI t
+          Just False -> goI f
+          Nothing -> 0.5 * (goI t + goI f)
+      EIf _ cond t f ->
+        case evalBoolApprox cond of
+          Just True -> goI t
+          Just False -> goI f
+          Nothing -> 0.5 * (goI t + goI f)
+      ELet _ b (rhs :: RawExpr m rTy) body ->
+        let vv' = case eqT @rTy @Int64 of
+              Just Refl -> IM.insert (binderId b) (goI rhs) varVals
+              Nothing -> varVals
+         in evalIntExprApproxWithRefs dEnv vv' refVals body
+      _ -> 16.0
+
+    evalBoolApprox :: forall m. RawExpr m Bool -> Maybe Bool
+    evalBoolApprox = \case
+      EAnnotate _ _ x -> evalBoolApprox x
+      ELit _ b -> Just b
+      ECmp _ op (l :: RawExpr m b) (r :: RawExpr m b)
+        | Just Refl <- eqT @b @Int64 ->
+            let lv = goI l
+                rv = goI r
+             in Just $ case op of
+                  CEq -> abs (lv - rv) < 0.5
+                  CNe -> abs (lv - rv) >= 0.5
+                  CLt -> lv < rv
+                  CLe -> lv <= rv
+                  CGt -> lv > rv
+                  CGe -> lv >= rv
+      EBinOp _ BAnd a b -> (&&) <$> evalBoolApprox a <*> evalBoolApprox b
+      EBinOp _ BOr a b -> (||) <$> evalBoolApprox a <*> evalBoolApprox b
+      EUnOp _ UNot a -> not <$> evalBoolApprox a
+      _ -> Nothing
+
+    goIx :: RawIx m k -> Double
+    goIx = \case
+      RIxVar v _ -> IM.findWithDefault 8.0 (nameId v) varVals
+      RIxConst c _ -> fromIntegral c
+      RIxPair a b ->
+        let nB = fromIntegral (max 1 (sixEvalSizeDefault 16 dEnv (rawIxShape b)))
+         in goIx a * nB + goIx b
+      RIxFst p ->
+        let nSnd = fromIntegral (max 1 (sixEvalSizeDefault 16 dEnv (rawIxShape p)))
+         in goIx p / max 1.0 (sqrt nSnd)
+      RIxSnd p -> goIx p
+      RIxInL _ a -> goIx a
+      RIxInR sa b -> fromIntegral (max 0 (sixEvalSizeDefault 0 dEnv sa)) + goIx b
+      RIxTag _ a -> goIx a
+      RIxUntag a -> goIx a
+      RIxApplyIso _ a -> goIx a
+      RIxApplyPrism _ a -> goIx a
+      RIxFromOrd _ e -> goI e
+
+-- | Structured cost breakdown for a 'STProgram' ('NRunST' / 'NRunSTOut'),
+-- separating BLIS-accelerated 'STContractUpdate' FLOPs, general parallel
+-- ('STParFor'/'STReduce') FLOPs, serial scalar ('STFor'/panel) FLOPs,
+-- transcendental FLOPs, memory traffic, and internal cooperative sync barriers.
+data STCostSummary = STCostSummary
+  { stBlisFlops :: !Double,
+    stParFlops :: !Double,
+    stParTranscFlops :: !Double,
+    stSerialFlops :: !Double,
+    stSerialTranscFlops :: !Double,
+    stSerialSteps :: !Double,
+    stMemBytes :: !Double,
+    stNumBarriers :: !Double,
+    stHasWhile :: !Bool
+  }
+  deriving stock (Eq, Ord, Show)
+
+emptySTCost :: STCostSummary
+emptySTCost = STCostSummary 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 False
+
+addSTCost :: STCostSummary -> STCostSummary -> STCostSummary
+addSTCost a b =
+  STCostSummary
+    { stBlisFlops = stBlisFlops a + stBlisFlops b,
+      stParFlops = stParFlops a + stParFlops b,
+      stParTranscFlops = stParTranscFlops a + stParTranscFlops b,
+      stSerialFlops = stSerialFlops a + stSerialFlops b,
+      stSerialTranscFlops = stSerialTranscFlops a + stSerialTranscFlops b,
+      stSerialSteps = stSerialSteps a + stSerialSteps b,
+      stMemBytes = stMemBytes a + stMemBytes b,
+      stNumBarriers = stNumBarriers a + stNumBarriers b,
+      stHasWhile = stHasWhile a || stHasWhile b
+    }
+
+scaleSTCost :: Double -> STCostSummary -> STCostSummary
+scaleSTCost k s =
+  STCostSummary
+    { stBlisFlops = k * stBlisFlops s,
+      stParFlops = k * stParFlops s,
+      stParTranscFlops = k * stParTranscFlops s,
+      stSerialFlops = k * stSerialFlops s,
+      stSerialTranscFlops = k * stSerialTranscFlops s,
+      stSerialSteps = k * stSerialSteps s,
+      stMemBytes = k * stMemBytes s,
+      stNumBarriers = k * stNumBarriers s,
+      stHasWhile = stHasWhile s
+    }
+
+-- | Analyze an 'STStmt' list to separate BLIS-accelerated 'STContractUpdate',
+-- parallel work ('STParFor', 'STReduce'), and serial work ('STFor' / panel
+-- 'forRangeST' loops), while tracking 'STNewRef' integer bindings (such as
+-- @letValST@ and @forRangeST@ loop counters) and integrating outer loops via
+-- 2-point Gauss-Legendre quadrature (exact for cubic Cholesky/LU/QR/TRSM).
+analyzeSTProgramCost :: DimEnv -> Int -> [STStmt n] -> STCostSummary
+analyzeSTProgramCost dEnv defaultElemBytes stms0 =
+  fst (goList False (0 :: Int) IM.empty IM.empty stms0)
+  where
+    ebDefault = fromIntegral (max 1 defaultElemBytes) :: Double
+
+    exprCost :: Bool -> RawExpr m a -> STCostSummary
+    exprCost inPar e =
+      let s = analyzeExprSummary dEnv e
+          fl = esFlops s
+          tr = esTranscFlops s
+          memB = fromIntegral (IS.size (esReadMTabs s)) * ebDefault
+       in if inPar
+            then emptySTCost {stParFlops = fl, stParTranscFlops = tr, stMemBytes = memB, stHasWhile = esHasWhile s}
+            else emptySTCost {stSerialFlops = fl, stSerialTranscFlops = tr, stSerialSteps = if fl > 0 then 1.0 else 0.0, stMemBytes = memB, stHasWhile = esHasWhile s}
+
+    -- Recognize the @forRangeST lo hi@ pattern: @STWhile (EReadSTRef r < hi)@
+    matchForRangeCond :: forall m. RawExpr m Bool -> Maybe (Int, RawExpr m Int64, Bool)
+    matchForRangeCond = \case
+      EAnnotate _ _ x -> matchForRangeCond x
+      ECmp _ CLt (lhs :: RawExpr m b) rhs
+        | Just Refl <- eqT @b @Int64,
+          Just rid <- unwrapRef lhs ->
+            Just (rid, rhs, False)
+      ECmp _ CLe (lhs :: RawExpr m b) rhs
+        | Just Refl <- eqT @b @Int64,
+          Just rid <- unwrapRef lhs ->
+            Just (rid, rhs, True)
+      _ -> Nothing
+      where
+        unwrapRef :: RawExpr m Int64 -> Maybe Int
+        unwrapRef = \case
+          EAnnotate _ _ x -> unwrapRef x
+          EReadSTRef _ r -> Just (nameId r)
+          _ -> Nothing
+
+    goList :: Bool -> Int -> IM.IntMap Double -> IM.IntMap Double -> [STStmt m] -> (STCostSummary, IM.IntMap Double)
+    goList inPar depth vEnv = go emptySTCost
+      where
+        go !acc !rEnv [] = (acc, rEnv)
+        go !acc !rEnv (st : rest) =
+          let (c, rEnv') = goStmt inPar depth vEnv rEnv st
+           in go (addSTCost acc c) rEnv' rest
+
+    goStmt :: Bool -> Int -> IM.IntMap Double -> IM.IntMap Double -> STStmt m -> (STCostSummary, IM.IntMap Double)
+    goStmt inPar depth vEnv rEnv = \case
+      STNewRef r (e :: RawExpr m b) ->
+        let c = exprCost inPar e
+            rEnv' = case eqT @b @Int64 of
+              Just Refl ->
+                let val = evalIntExprApproxWithRefs dEnv vEnv rEnv e
+                 in IM.insert (nameId r) val rEnv
+              Nothing -> rEnv
+         in (c, rEnv')
+      STWriteRef _ e -> (exprCost inPar e, rEnv)
+      STNewMTab _ sh (_ :: RawNode m j b) ->
+        let n = fromIntegral (max 1 (sixEvalSizeDefault 16 dEnv sh))
+            eb = fromIntegral (sizeOf (undefined :: b))
+         in (emptySTCost {stMemBytes = 2.0 * n * eb, stNumBarriers = if inPar then 0.0 else 1.0}, rEnv)
+      STWriteMTab _ _ _ (e :: RawExpr m b) ->
+        let c = exprCost inPar e
+            eb = fromIntegral (sizeOf (undefined :: b))
+         in (c {stMemBytes = stMemBytes c + eb}, rEnv)
+      STAtomicAddMTab _ _ _ (e :: RawExpr m b) ->
+        let c = exprCost inPar e
+            eb = fromIntegral (sizeOf (undefined :: b))
+         in (c {stMemBytes = stMemBytes c + 2.0 * eb}, rEnv)
+      STFor sh b body ->
+        let nInt = max 1 (sixEvalSizeDefault 8 dEnv sh)
+            n = fromIntegral nInt :: Double
+            bid = binderId b
+            res =
+              if not inPar && depth == 0 && nInt >= 4
+                then
+                  let x1 = 0.2113248654 * (n - 1.0)
+                      x2 = 0.7886751346 * (n - 1.0)
+                      (c1, _) = goList False (depth + 1) (IM.insert bid x1 vEnv) rEnv body
+                      (c2, _) = goList False (depth + 1) (IM.insert bid x2 vEnv) rEnv body
+                   in scaleSTCost (0.5 * n) (addSTCost c1 c2)
+                else
+                  let mid = 0.5 * max 0.0 (n - 1.0)
+                      (cBody, _) = goList inPar (depth + 1) (IM.insert bid mid vEnv) rEnv body
+                   in scaleSTCost n cBody
+         in (res, rEnv)
+      STParFor sh b body ->
+        let n = fromIntegral (max 1 (sixEvalSizeDefault 8 dEnv sh)) :: Double
+            mid = 0.5 * max 0.0 (n - 1.0)
+            (cBody, _) = goList True (depth + 1) (IM.insert (binderId b) mid vEnv) rEnv body
+            scaled = scaleSTCost n cBody
+            bar = if inPar then 0.0 else 1.0
+         in (scaled {stNumBarriers = stNumBarriers scaled + bar}, rEnv)
+      STWhile c body ->
+        case matchForRangeCond c of
+          Just (rid, hiE, isIncl) ->
+            let lo = IM.findWithDefault 0.0 rid rEnv
+                hi = evalIntExprApproxWithRefs dEnv vEnv rEnv hiE + if isIncl then 1.0 else 0.0
+                trip = max 0.0 (hi - lo)
+                cCond = exprCost inPar c
+                res
+                  | trip <= 0.0 = cCond
+                  | not inPar && depth == 0 && trip >= 2.0 =
+                      -- 2-point Gauss-Legendre quadrature over [lo, hi-1]: exact for cubic blocked linalg!
+                      let x1 = lo + 0.2113248654 * max 0.0 (trip - 1.0)
+                          x2 = lo + 0.7886751346 * max 0.0 (trip - 1.0)
+                          (c1, _) = goList False (depth + 1) vEnv (IM.insert rid x1 rEnv) body
+                          (c2, _) = goList False (depth + 1) vEnv (IM.insert rid x2 rEnv) body
+                       in scaleSTCost (0.5 * trip) (addSTCost (addSTCost cCond c1) (addSTCost cCond c2))
+                  | otherwise =
+                      let mid = lo + 0.5 * max 0.0 (trip - 1.0)
+                          (cBody, _) = goList inPar (depth + 1) vEnv (IM.insert rid mid rEnv) body
+                          scaled = scaleSTCost trip (addSTCost cCond cBody)
+                       in scaled {stHasWhile = stHasWhile scaled || inPar}
+             in (res, IM.insert rid hi rEnv)
+          Nothing ->
+            -- General data-dependent while loop:
+            --   * Uniform outer @whileTabWith@ (not inPar): typically converges
+            --     in a small number of steps (e.g. CFL sub-steps) with ZERO warp
+            --     divergence -> do NOT set stHasWhile!
+            --   * Per-thread divergent @STWhile@ inside @STParFor@ (inPar): set stHasWhile = True.
+            let rawIters = estimateWhileIters dEnv (resolveWhileCond c body)
+                iters = if inPar then rawIters else min 8.0 rawIters
+                cCond = exprCost inPar c
+                (cBody, _) = goList inPar (depth + 1) vEnv rEnv body
+                scaled = scaleSTCost iters (addSTCost cCond cBody)
+             in (scaled {stHasWhile = stHasWhile scaled || inPar}, rEnv)
+      STWhen c body ->
+        let cCond = exprCost inPar c
+            (cBody, _) = goList inPar depth vEnv rEnv body
+            prob = case c of
+              ECmp _ op (l :: RawExpr m b) (r :: RawExpr m b)
+                | Just Refl <- eqT @b @Int64 ->
+                    let lv = evalIntExprApproxWithRefs dEnv vEnv rEnv l
+                        rv = evalIntExprApproxWithRefs dEnv vEnv rEnv r
+                        ok = case op of
+                          CEq -> abs (lv - rv) < 0.5
+                          CNe -> abs (lv - rv) >= 0.5
+                          CLt -> lv < rv
+                          CLe -> lv <= rv
+                          CGt -> lv > rv
+                          CGe -> lv >= rv
+                     in if ok then 1.0 else 0.0
+                | op `elem` [CLt, CLe, CGt, CGe] -> 0.5
+              _ -> 0.75
+         in (addSTCost cCond (scaleSTCost prob cBody), rEnv)
+      STReduce _ sh _b body _ ->
+        let n = fromIntegral (max 1 (sixEvalSizeDefault 8 dEnv sh)) :: Double
+            cBody = exprCost True body
+            scaled = scaleSTCost n (cBody {stParFlops = max 1.0 (stParFlops cBody + 1.0)})
+         in (scaled {stNumBarriers = stNumBarriers scaled + (if inPar then 0.0 else 1.0)}, rEnv)
+      STContractUpdate _ _ (sA :: STMTabSlice m b) _sB sC triMask ->
+        let mDim = max 0.0 (evalIntExprApproxWithRefs dEnv vEnv rEnv (smsRows sC))
+            nDim = max 0.0 (evalIntExprApproxWithRefs dEnv vEnv rEnv (smsCols sC))
+            kDim = max 0.0 (evalIntExprApproxWithRefs dEnv vEnv rEnv (smsCols sA))
+            eb = fromIntegral (sizeOf (undefined :: b)) :: Double
+            triF = if triMask == STTriNone then 1.0 else 0.5
+            fl = 2.0 * triF * mDim * nDim * kDim
+            ioB = (mDim * kDim + kDim * nDim + 2.0 * triF * mDim * nDim) * eb
+            -- Blocked SYRK/GEMM over sub-blocks of size ~48 introduces internal sync barriers
+            subBlks = max 1.0 (mDim / 48.0)
+            estBars = if inPar then 0.0 else if triMask == STTriNone then 1.0 else subBlks
+         in ( emptySTCost
+                { stBlisFlops = fl,
+                  stMemBytes = ioB,
+                  stNumBarriers = estBars
+                },
+              rEnv
+            )
 
 analyzeExprSummary :: DimEnv -> RawExpr n a -> ExprSummary
 analyzeExprSummary dEnv e = runGaloisId (runMemoDagExpr id (exprSummaryAlg dEnv) () e)

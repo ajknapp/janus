@@ -74,8 +74,12 @@ import Janus.Backend.C.Hardware
     HardwareProfile (..),
     MathPrecisionPolicy (..),
     WMMAShape (..),
+    cpuEffectiveBandwidth,
     cpuPeakFlopsDouble,
     cpuPeakFlopsFloat,
+    gpuEffectiveBandwidth,
+    gpuPeakFlopsDouble,
+    hardwareTransposeBwRatio,
   )
 import Janus.CBits.HiGHS (HighsSense (..))
 import Janus.Tensor.Algebra
@@ -792,8 +796,11 @@ solvePhase3GPUContractionTopK cfg gpu maxK cd =
     numSMs = max 1 (gpuNumSMs gpu)
     bwHbm = max 1.0e9 (gpuHbmBandwidth gpu)
     bwSmem = max (4.0 * bwHbm) (fromIntegral numSMs * 128.0 * 1.5e9)
-    peakFp32 = max 1.0e9 (gpuPeakFP32Flops gpu)
-    peakTensor = max peakFp32 (gpuPeakTensorFlops gpu)
+    peakFp =
+      if cdElemTag cd `elem` ["f64", "cf64", "c64"]
+        then max 1.0e8 (gpuPeakFlopsDouble gpu)
+        else max 1.0e9 (gpuPeakFP32Flops gpu)
+    peakTensor = max peakFp (gpuPeakTensorFlops gpu)
 
     bxCands = [8, 16, 32]
     byCands = [4, 8, 16, 32]
@@ -916,11 +923,11 @@ solvePhase3GPUContractionTopK cfg gpu maxK cd =
           when (not (null badK)) $ addRowLe ((useWMMA, 1.0) : badK) 1.0
 
       -- Roofline Component 1: Compute time (standard vs Tensor Core + SM wave quantization!)
-      let baseStdComp = timeScale * (totalFlops / peakFp32)
+      let baseStdComp = timeScale * (totalFlops / peakFp)
           wmmaSaving =
             case mWmma of
               Nothing -> 0.0
-              Just _ -> timeScale * (totalFlops / peakFp32 - totalFlops / peakTensor)
+              Just _ -> timeScale * (totalFlops / peakFp - totalFlops / peakTensor)
           -- Penalize excessive register pressure per thread (lowers occupancy)
           regOccPen (tm, tn) =
             let r = regsPerElem * (tm * tn + tm + tn) + 16
@@ -1187,9 +1194,14 @@ solvePhase3CPUElementwiseTopK cfg cpu maxK ep =
       not (epHasTranspose ep && rank >= 2 && any (> 0) tileCands)
         || fromIntegral (2 * t * t * eb) <= l1TileBudget + 1.0e-6
 
-    bwDram = max 1.0e9 (cpuDramBandwidth cpu)
+    workBytes = totalElems * eb * max 1 (epNumLoads ep + epNumStores ep)
+    effBw =
+      let baseBw = max 1.0e9 (cpuEffectiveBandwidth cpu workBytes)
+       in if epHasTranspose ep
+            then baseBw * hardwareTransposeBwRatio (HWProfileCPU cpu)
+            else baseBw
     peakFlops = max 1.0e9 (if eb <= 4 then cpuPeakFlopsFloat cpu else cpuPeakFlopsDouble cpu)
-    baseMemNs = 1.0e9 * fromIntegral (totalElems * eb * max 1 (epNumLoads ep + epNumStores ep)) / bwDram
+    baseMemNs = 1.0e9 * fromIntegral workBytes / effBw
     baseCompNs = 1.0e9 * (fromIntegral totalElems * max 1.0 (epFlopsPerElem ep)) / peakFlops
     tileCost t
       | t <= 0 = 0.0
@@ -1290,8 +1302,9 @@ solvePhase3GPUElementwiseTopK _cfg gpu maxK ep =
     tileFeasible t =
       not isTransp || t * (t + 1) * eb <= gpuSmemPerBlockBytes gpu
 
-    bwHbm = max 1.0e9 (gpuHbmBandwidth gpu)
-    baseNs = 1.0e9 * fromIntegral (totalElems * eb * max 1 (epNumLoads ep + epNumStores ep)) / bwHbm
+    workBytes = totalElems * eb * max 1 (epNumLoads ep + epNumStores ep)
+    effBw = max 1.0e9 (gpuEffectiveBandwidth gpu workBytes)
+    baseNs = 1.0e9 * fromIntegral workBytes / effBw
     blkCost b =
       let nBlks = ceilDiv totalElems (if isTransp then b * b else b)
           smFill = min 1.0 (fromIntegral nBlks / fromIntegral (max 1 (gpuNumSMs gpu)))

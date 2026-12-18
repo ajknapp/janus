@@ -30,6 +30,7 @@ module Janus.Tensor.Contract.Hypergraph
     cpuCostModel,
     gpuRooflineCostModel,
     costModelFromHardware,
+    costModelFromHardwareFor,
     evalTreeMetrics,
   )
 where
@@ -42,9 +43,11 @@ import qualified Data.Text as Text
 import Foreign.Storable (Storable (sizeOf))
 import Janus.Backend.C.Hardware
   ( HardwareProfile (..),
+    cpuEffectiveBandwidth,
+    gpuEffectiveBandwidth,
     hardwareLaunchLatencySec,
     hardwareMemBandwidth,
-    hardwarePeakFlops,
+    hardwarePeakFlopsFor,
   )
 import Janus.Tensor.IR (ContractOperand (..), ContractSpec (..))
 import Janus.Tensor.Index (DimEnv, DimSpec (..), lookupDim)
@@ -253,17 +256,27 @@ gpuRooflineCostModel =
 -- | Hardware-profile-calibrated Roofline cost model for contraction planning.
 costModelFromHardware :: HardwareProfile -> CostModel
 costModelFromHardware hw =
-  let peak = max 1.0 (hardwarePeakFlops hw)
-      bw = max 1.0 (hardwareMemBandwidth hw)
+  costModelFromHardwareFor hw (case hw of HWProfileCPU _ -> "f64"; HWProfileGPU _ -> "f32") (case hw of HWProfileCPU _ -> 8; HWProfileGPU _ -> 4)
+
+-- | Precision- and memory-hierarchy-aware Roofline cost model for contraction planning.
+costModelFromHardwareFor :: HardwareProfile -> Text.Text -> Int -> CostModel
+costModelFromHardwareFor hw elemTag elemBytes =
+  let peak = max 1.0 (hardwarePeakFlopsFor hw elemTag elemBytes)
+      baseBw = max 1.0 (hardwareMemBandwidth hw)
       lat = max 0.0 (hardwareLaunchLatencySec hw)
+      effBw bytesD =
+        let b = max 64 (min (maxBound :: Int) (round bytesD :: Int))
+         in case hw of
+              HWProfileCPU cp -> max baseBw (cpuEffectiveBandwidth cp b)
+              HWProfileGPU gp -> max baseBw (gpuEffectiveBandwidth gp b)
       nm = case hw of
-        HWProfileCPU _ -> "CPU-Hardware-Roofline"
-        HWProfileGPU _ -> "GPU-Hardware-Roofline"
+        HWProfileCPU _ -> "CPU-Hardware-Roofline[" <> elemTag <> "]"
+        HWProfileGPU _ -> "GPU-Hardware-Roofline[" <> elemTag <> "]"
    in CostModel
         { cmName = nm,
           cmStepScore = \m ->
             let computeTime = bsFlops m / peak
-                memTime = bsIoBytes m / bw
+                memTime = bsIoBytes m / effBw (bsIoBytes m)
              in max computeTime memTime + lat,
           cmMemoryWeight = 1.0e-12
         }

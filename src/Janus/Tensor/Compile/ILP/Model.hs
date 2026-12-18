@@ -66,6 +66,7 @@ import Janus.Backend.C.Hardware
   ( CPUProfile (..),
     GPUProfile (..),
     HardwareProfile (..),
+    PerfCalibrationSource (..),
     cpuEffectiveBandwidth,
     gpuEffectiveBandwidth,
     hardwareMemBandwidth,
@@ -119,15 +120,21 @@ import Janus.Tensor.Compile.FusionAlgebra
     materializeAssocScanUnpack,
     materializeRowLocalCluster,
   )
+import Janus.Tensor.Compile.DagWalk
+  ( ExprSummary (..),
+    STCostSummary (..),
+    analyzeExprSummary,
+    analyzeNodeSummary,
+    analyzeSTProgramCost,
+  )
 import Janus.Tensor.Compile.ILP.Cost
   ( ILPCostModel (..),
     evalSIxSafe,
-    exprAstSize,
-    exprComputeCost,
     exprContainsReduce,
     exprContainsST,
-    exprHasExpensiveOp,
     exprRegPressure,
+    icPeakFlopsFor,
+    icTranscFlopsFor,
     isPureContigViewExpr,
     ixGatherInfo,
     ixIsSimpleVar,
@@ -182,6 +189,7 @@ import Janus.Tensor.Contract.Hypergraph
     Hypergraph (..),
     PlanMetrics (..),
     costModelFromHardware,
+    costModelFromHardwareFor,
     evalTreeMetrics,
     fromContractSpec,
   )
@@ -359,8 +367,10 @@ data FGNode = FGNode
     fgnElemBytes :: !Int,
     fgnElemTag :: !Text.Text,
     fgnComputeCost :: !Double,
+    fgnTranscCost :: !Double,
     fgnAstSize :: !Int,
     fgnHasExpensiveOp :: !Bool,
+    fgnHasWhile :: !Bool,
     fgnHasReduce :: !Bool,
     fgnHasST :: !Bool,
     fgnRegPressure :: !Int,
@@ -372,7 +382,10 @@ data FGNode = FGNode
     fgnIsStatic :: !Bool,
     fgnContractTree :: !(Maybe ContractionTree),
     fgnContractTreeCands :: ![ContractTreeCandidate],
-    fgnExtraScratch :: !Int
+    fgnExtraScratch :: !Int,
+    fgnSTCost :: !(Maybe STCostSummary),
+    fgnIterSteps :: !Int,
+    fgnMonoidAccBytes :: !Int
   }
 
 data FGEdge = FGEdge
@@ -707,47 +720,64 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
               isSt = isJust (sixStaticSize sh)
           modify' (\st -> st {esAllStatic = esAllStatic st && isSt})
           -- First visit dependencies (ensuring topological numbering: srcId < dstId)
-          (domSh, domElems, kind, inlinable, isContigView, isEff, compCost, regPress, mTree, treeCands, extraB, pendingEdges) <-
+          (domSh, domElems, kind, inlinable, isContigView, isEff, compCost, transcCost, regPress, mTree, treeCands, extraB, mSTCost, iterSteps, monAccB, pendingEdges) <-
             case node of
               NInput {} ->
-                pure (SomeSIx sh, nElems, NKInput, False, False, False, 0.0, 1, Nothing, [], 0, [])
+                pure (SomeSIx sh, nElems, NKInput, False, False, False, 0.0, 0.0, 1, Nothing, [], 0, Nothing, 1, elemB, [])
               NFor _ _ b body -> do
                 let v = binderId b
                 bumpMaxVar v
                 es <- collectExprDeps (Just v) 1.0 body
-                let hasST = exprContainsST body
-                    hasRed = exprContainsReduce body
+                let summ = analyzeExprSummary dEnv body
+                    hasST = esHasRunST summ
+                    hasRed = esHasReduce summ
                     isView = not hasST && not hasRed && isPureContigViewExpr v body
-                    cost = if isView then 0.05 else max 0.5 (exprComputeCost dEnv body)
+                    cost = if isView then 0.05 else max 0.5 (esFlops summ)
+                    trCost = if isView then 0.0 else esTranscFlops summ
                     rp = if isView then 1 else exprRegPressure body
-                pure (SomeSIx sh, nElems, NKFor, not hasST && not hasRed, isView, False, cost, rp, Nothing, [], 0, es)
+                pure (SomeSIx sh, nElems, NKFor, not hasST && not hasRed, isView, False, cost, trCost, rp, Nothing, [], 0, Nothing, 1, elemB, es)
               NReindex _ morph inner -> do
                 srcId <- visitNode inner
                 let sp = morphGatherPenalty morph
                     -- For MorphAffine/Prism/Iso, cost of index arithmetic per element
                     cost = 2.0 + sp * 2.0
                     edge = (srcId, False, True, 1.0, sp, Nothing, RoleExpr)
-                pure (SomeSIx sh, nElems, NKReindex, True, False, False, cost, 2, Nothing, [], 0, [edge])
+                pure (SomeSIx sh, nElems, NKReindex, True, False, False, cost, 0.0, 2, Nothing, [], 0, Nothing, 1, elemB, [edge])
               NScatter _ _ _ sj b dstIx valE -> do
                 let v = binderId b
                 bumpMaxVar v
                 let nSrc = max 1 (evalSIxSafe defDyn dEnv sj)
                 e1 <- collectIxDeps (Just v) 1.0 dstIx
                 e2 <- collectExprDeps (Just v) 1.0 valE
-                let cost = 4.0 + exprComputeCost dEnv valE
+                let summ = analyzeExprSummary dEnv valE
+                    cost = 4.0 + esFlops summ
+                    trCost = esTranscFlops summ
                     rp = exprRegPressure valE + 2
-                pure (SomeSIx sj, nSrc, NKScatter, False, False, False, cost, rp, Nothing, [], 0, e1 <> e2)
+                pure (SomeSIx sj, nSrc, NKScatter, False, False, False, cost, trCost, rp, Nothing, [], 0, Nothing, 1, elemB, e1 <> e2)
               NRunAccum _ _ _ (AccumProgram stms) -> do
                 es <- concat <$> mapM (collectAccDeps 1.0) stms
-                pure (SomeSIx sh, nElems, NKRunAccum, False, False, False, 8.0, 8, Nothing, [], 0, es)
+                let summ = analyzeNodeSummary dEnv node
+                    cost = max 8.0 (esFlops summ / fromIntegral (max 1 nElems))
+                    trCost = esTranscFlops summ / fromIntegral (max 1 nElems)
+                pure (SomeSIx sh, nElems, NKRunAccum, False, False, False, cost, trCost, 8, Nothing, [], 0, Nothing, 1, elemB, es)
               NRunST _ _ (STProgram stms _) -> do
                 es <- concat <$> mapM (collectSTDeps nElems 1.0) stms
                 let ex = stageExtraBytes dEnv node Nothing
-                pure (SomeSIx sh, nElems, NKRunST, False, False, False, 16.0, 12, Nothing, [], ex, es)
+                    stc = analyzeSTProgramCost dEnv elemB stms
+                    totFl = stBlisFlops stc + stParFlops stc + stSerialFlops stc
+                    totTr = stParTranscFlops stc + stSerialTranscFlops stc
+                    cost = max 16.0 (totFl / fromIntegral (max 1 nElems))
+                    trCost = totTr / fromIntegral (max 1 nElems)
+                pure (SomeSIx sh, nElems, NKRunST, False, False, False, cost, trCost, 12, Nothing, [], ex, Just stc, 1, elemB, es)
               NRunSTOut _ (STMultiCall _ stms _) _ -> do
                 es <- concat <$> mapM (collectSTDeps nElems 1.0) stms
                 let ex = stageExtraBytes dEnv node Nothing
-                pure (SomeSIx sh, nElems, NKRunSTMulti, False, False, False, 16.0, 12, Nothing, [], ex, es)
+                    stc = analyzeSTProgramCost dEnv elemB stms
+                    totFl = stBlisFlops stc + stParFlops stc + stSerialFlops stc
+                    totTr = stParTranscFlops stc + stSerialTranscFlops stc
+                    cost = max 16.0 (totFl / fromIntegral (max 1 nElems))
+                    trCost = totTr / fromIntegral (max 1 nElems)
+                pure (SomeSIx sh, nElems, NKRunSTMulti, False, False, False, cost, trCost, 12, Nothing, [], ex, Just stc, 1, elemB, es)
               NScan _ _ initE xs bC bX stepE -> do
                 bumpMaxVar (binderId bC)
                 bumpMaxVar (binderId bX)
@@ -755,17 +785,21 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
                 xsId <- visitNode xs
                 eStep <- collectExprDeps Nothing 1.0 stepE
                 let xsEdge = (xsId, True, True, 1.0, 0.0, Nothing, RoleScanInput)
-                    cost = 2.0 + exprComputeCost dEnv stepE
+                    summ = analyzeExprSummary dEnv stepE
+                    cost = 2.0 + esFlops summ
+                    trCost = esTranscFlops summ
                     rp = exprRegPressure stepE + 2
-                pure (SomeSIx sh, nElems, NKScanSeq, False, False, False, cost, rp, Nothing, [], 0, xsEdge : eInit <> eStep)
-              NAssocScan _ _ _ xs -> do
+                pure (SomeSIx sh, nElems, NKScanSeq, False, False, False, cost, trCost, rp, Nothing, [], 0, Nothing, 1, elemB, xsEdge : eInit <> eStep)
+              NAssocScan _ mspec _ xs -> do
                 xsId <- visitNode xs
                 let xsEdge = (xsId, True, True, 1.0, 0.0, Nothing, RoleScanInput)
                     ex = stageExtraBytes dEnv node Nothing
-                pure (SomeSIx sh, nElems, NKAssocScan, False, False, False, 6.0, 4, Nothing, [], ex, [xsEdge])
+                    accB = max elemB (monoidSpecAccBytes mspec)
+                    cost = max 6.0 (2.0 * fromIntegral (max 1 (accB `div` max 1 elemB)))
+                pure (SomeSIx sh, nElems, NKAssocScan, False, False, False, cost, 0.0, 4, Nothing, [], ex, Nothing, 1, accB, [xsEdge])
               NContract _ _ spec -> do
                 let hg = fromContractSpec dEnv spec
-                    hwCm = costModelFromHardware (p1HardwareProfile cfg)
+                    hwCm = costModelFromHardwareFor (p1HardwareProfile cfg) (scalarName (Proxy @b)) elemB
                     topK = max 1 (p1ContractTopK cfg)
                     effPlanCfg = planCfg {pcCostModel = hwCm, pcTopK = topK}
                     opsIndexed = zip [0 ..] (csOperands spec)
@@ -811,7 +845,7 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
                         pure (srcId, False, True, mult, 0.0, prefAx, RoleContractOp eid)
                     )
                     opsIndexed
-                pure (SomeSIx sh, nElems, NKContract, False, False, False, trueFlopsPerOut, 16, Just tree, cands, ex, opEdges)
+                pure (SomeSIx sh, nElems, NKContract, False, False, False, trueFlopsPerOut, 0.0, 16, Just tree, cands, ex, Nothing, 1, elemB, opEdges)
               NKernelPrim _ call _ -> do
                 argIds <- visitHNodeArgs (kcArgs call)
                 curNodes <- gets esNodes
@@ -825,8 +859,8 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
                       ]
                     eff = kpPurity spec == PrimEffectful
                     ex = align64 (kpExtraScratchBytes spec dEnv)
-                pure (SomeSIx sh, nElems, NKKernelPrim, False, False, eff, 16.0, 16, Nothing, [], ex, es)
-              NIterate _ _ ctxs st diag initN stepBody -> do
+                pure (SomeSIx sh, nElems, NKKernelPrim, False, False, eff, 16.0, 0.0, 16, Nothing, [], ex, Nothing, 1, elemB, es)
+              NIterate _ stepsSh ctxs st diag initN stepBody -> do
                 ctxIds <- visitHNodeArgs ctxs
                 initId <- visitNode initN
                 curNodes <- gets esNodes
@@ -840,7 +874,13 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
                         | aid <- depIds
                       ]
                     ex = iterateExtraBytes planCfg dEnv st diag elemB stepBody
-                pure (SomeSIx sh, nElems, NKIterate, False, False, False, 64.0, 16, Nothing, [], ex, es)
+                    nSteps = max 1 (evalSIxSafe defDyn dEnv stepsSh)
+                    stepSumm = analyzeNodeSummary dEnv stepBody
+                    stepElems = max 1 (evalSIxSafe defDyn dEnv (rawNodeShape stepBody))
+                    stepFlops = max (fromIntegral stepElems * 4.0) (esFlops stepSumm)
+                    estPerOut = max 64.0 ((fromIntegral nSteps * stepFlops) / fromIntegral (max 1 nElems))
+                    estTrPerOut = (fromIntegral nSteps * esTranscFlops stepSumm) / fromIntegral (max 1 nElems)
+                pure (SomeSIx sh, nElems, NKIterate, False, False, False, estPerOut, estTrPerOut, 16, Nothing, [], ex, Nothing, nSteps, elemB, es)
               NAnnotate {} -> error "extractFusionGraph: impossible stripped NAnnotate"
 
           nid <- gets esNextId
@@ -858,15 +898,21 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
               nodeDims = case map evalDimSpec (sixFlatDims sh) of
                 [] -> [1]
                 ds -> ds
-              (astSz, hasExp, hasRed, hasSt) = case node of
+              (astSz, hasExp, hasWhile, hasRed, hasSt) = case node of
                 NFor _ _ _ body ->
                   if isContigView
-                    then (1, False, False, False)
-                    else (exprAstSize body, exprHasExpensiveOp body, exprContainsReduce body, exprContainsST body)
-                NReindex {} -> (2, False, False, False)
-                NScatter _ _ _ _ _ _ valE -> (4 + exprAstSize valE, exprHasExpensiveOp valE, exprContainsReduce valE, exprContainsST valE)
-                NScan _ _ _ _ _ _ stepE -> (4 + exprAstSize stepE, exprHasExpensiveOp stepE, exprContainsReduce stepE, exprContainsST stepE)
-                _ -> (16, False, False, False)
+                    then (1, False, False, False, False)
+                    else
+                      let sm = analyzeExprSummary dEnv body
+                       in (esAstSize sm, esHasExpensiveOp sm, esHasWhile sm, esHasReduce sm, esHasRunST sm)
+                NReindex {} -> (2, False, False, False, False)
+                NScatter _ _ _ _ _ _ valE ->
+                  let sm = analyzeExprSummary dEnv valE
+                   in (4 + esAstSize sm, esHasExpensiveOp sm, esHasWhile sm, esHasReduce sm, esHasRunST sm)
+                NScan _ _ _ _ _ _ stepE ->
+                  let sm = analyzeExprSummary dEnv stepE
+                   in (4 + esAstSize sm, esHasExpensiveOp sm, esHasWhile sm, esHasReduce sm, esHasRunST sm)
+                _ -> (16, False, maybe False stHasWhile mSTCost, False, False)
               fgNode =
                 FGNode
                   { fgnId = nid,
@@ -880,8 +926,10 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
                     fgnElemBytes = elemB,
                     fgnElemTag = scalarName (Proxy @b),
                     fgnComputeCost = compCost,
+                    fgnTranscCost = transcCost,
                     fgnAstSize = astSz,
                     fgnHasExpensiveOp = hasExp,
+                    fgnHasWhile = hasWhile,
                     fgnHasReduce = hasRed,
                     fgnHasST = hasSt,
                     fgnRegPressure = regPress,
@@ -893,7 +941,10 @@ extractFusionGraphMulti cfg planCfg dEnv roots0 =
                     fgnIsStatic = isSt,
                     fgnContractTree = mTree,
                     fgnContractTreeCands = treeCands,
-                    fgnExtraScratch = extraB
+                    fgnExtraScratch = extraB,
+                    fgnSTCost = mSTCost,
+                    fgnIterSteps = iterSteps,
+                    fgnMonoidAccBytes = monAccB
                   }
               allDigs = case node of
                 NKernelPrim _ call _ -> dig : kernelAllOutDigests call
@@ -1123,7 +1174,8 @@ data Phase1Vars s = Phase1Vars
     pvRootDPS :: !(IM.IntMap (Int, [(Digest, Int, Int)], VarId s)), -- EMZeroCopyAlias root-slice DPS
     pvSTHandoff :: !(Map.Map (Int, Int) (VarId s)), -- EMZeroCopyAlias in-place ST handoff
     pvLargeDomGroups :: ![[Int]], -- domain groups with |grp| > 10 for exact lazy triangle cuts
-    pvConflictAnchors :: ![(Int, Int)] -- same-component conflicting anchor pairs enforced via Big-M-free lazy multicuts
+    pvConflictAnchors :: ![(Int, Int)], -- same-component conflicting anchor pairs enforced via Big-M-free lazy multicuts
+    pvObjOffset :: !Double -- exact constant offset for shifted negative bonuses & root output writes
   }
 
 -- | Anchor category for mutual-exclusion checks within a shared domain.
@@ -1238,60 +1290,138 @@ buildPhase1MILP cfg fg = do
       timeScale = 1.0e8 :: Double
       -- Cache-tier-aware effective memory bandwidth (rewarding L1/L2/L3-resident
       -- working sets smoothly relative to DRAM/HBM without overriding custom weights).
+      -- Evaluates cache residency against the R+W working-set footprint (2 * bytes).
       tierBwFor bytes =
         let hw0 = p1HardwareProfile cfg
             baseBw = max 1.0 (hardwareMemBandwidth hw0)
+            workBytes = max 64 (2 * bytes)
             effHwBw = case hw0 of
-              HWProfileCPU cp -> cpuEffectiveBandwidth cp bytes
-              HWProfileGPU gp -> gpuEffectiveBandwidth gp bytes
-            ratio = min 3.5 (max 1.0 (effHwBw / baseBw))
+              HWProfileCPU cp -> cpuEffectiveBandwidth cp workBytes
+              HWProfileGPU gp -> gpuEffectiveBandwidth gp workBytes
+            isMeasured = case hw0 of
+              HWProfileCPU cp -> cpuPerfSource cp == PerfMeasured
+              HWProfileGPU gp -> gpuPerfSource gp == PerfMeasured
+            capRatio = if isMeasured then 16.0 else 3.5
+            ratio = min capRatio (max 1.0 (effHwBw / baseBw))
          in max 1.0 (icMemBandwidth cm) * ratio
-      -- Effective compute throughput per node: multi-core SIMD peak only applies
-      -- to parallel contractions on CPU; serial CPU loops (or scalar/transcendental
-      -- elementwise loops) run on a single core without full multi-core FMA peak.
-      -- On GPU, small kernels cannot saturate all SMs, so scale peak FLOPs by
-      -- active SM occupancy to avoid underestimating small-kernel recomputation.
-      effPeakFlopsOf n = effFlopsWith (fgnHasExpensiveOp n) n
-      effAluFlopsOf n = effFlopsWith False n
-      effFlopsWith hasExp n =
-        let basePeak = max 1.0 (icPeakFlops cm)
+      -- Precision- and parallelism-aware effective compute throughput per node.
+      effAluFlopsOf n = effStdPeak n
+      gpuSMCount = case p1HardwareProfile cfg of
+        HWProfileGPU gp -> max 1 (gpuNumSMs gp)
+        HWProfileCPU _ -> 64
+      cpuCoreSimd n = case p1HardwareProfile cfg of
+        HWProfileCPU cp ->
+          ( max 1 (cpuNumCores cp),
+            max 1 (cpuSimdBytes cp `div` max 1 (fgnElemBytes n))
+          )
+        HWProfileGPU _ -> (1, 4)
+      effOccGPU n =
+        let fullSatElems = fromIntegral (gpuSMCount * 256) :: Double
+         in min 1.0 (max (1.0 / fromIntegral gpuSMCount) (domSzOf n / fullSatElems))
+      effStdPeak n =
+        let basePeak = max 1.0 (icPeakFlopsFor cm (fgnElemTag n) (fgnElemBytes n))
          in if p1TargetCUDA cfg
               then
-                let gpuSMs = case p1HardwareProfile cfg of
-                      HWProfileGPU gp -> max 1 (gpuNumSMs gp)
-                      HWProfileCPU _ -> 64
-                    fullSatElems = fromIntegral (gpuSMs * 256) :: Double
-                    occ = min 1.0 (max (1.0 / fromIntegral gpuSMs) (domSzOf n / fullSatElems))
+                let occ = effOccGPU n
                     opDiv = case fgnKind n of
                       NKContract -> 1.0
-                      _ -> if hasExp then 8.0 else 2.0
-                 in max 1.0e8 (basePeak * occ / opDiv)
+                      _
+                        | fgnHasWhile n -> 2.5
+                        | otherwise -> 1.5
+                 in max 1.0e7 (basePeak * occ / opDiv)
               else
-                let (nCores, simdLanes) = case p1HardwareProfile cfg of
-                      HWProfileCPU cp ->
-                        ( max 1 (cpuNumCores cp),
-                          max 1 (cpuSimdBytes cp `div` max 1 (fgnElemBytes n))
-                        )
-                      HWProfileGPU _ -> (1, 4)
-                    isParNode = p1UseParallel cfg && fgnNumElems n >= 256
+                let (nCores, simdLanes) = cpuCoreSimd n
+                    isParNode =
+                      p1UseParallel cfg
+                        && ( fgnKind n == NKContract
+                               || fgnNumElems n >= 1024
+                               || (fgnNumElems n >= 64 && (fgnHasExpensiveOp n || fgnHasWhile n))
+                           )
                     coreDiv = if isParNode then 1.0 else fromIntegral nCores
                     simdDiv = case fgnKind n of
                       NKContract -> 1.0
                       _
-                        | hasExp -> fromIntegral (max 16 (simdLanes * 2))
-                        | isParNode -> 4.0
-                        | otherwise -> fromIntegral (max 4 (simdLanes * 2))
+                        | fgnHasWhile n -> fromIntegral (max 2 simdLanes)
+                        | isParNode -> 2.0
+                        | otherwise -> fromIntegral (max 2 simdLanes)
                  in max 1.0e6 (basePeak / (coreDiv * simdDiv))
+      effTranscPeak n =
+        let baseTr = max 1.0 (icTranscFlopsFor cm (fgnElemTag n) (fgnElemBytes n))
+         in if p1TargetCUDA cfg
+              then
+                let occ = effOccGPU n
+                    divF = if fgnHasWhile n then 2.5 else 1.0
+                 in max 1.0e6 (baseTr * occ / divF)
+              else
+                let (nCores, _) = cpuCoreSimd n
+                    isParNode =
+                      p1UseParallel cfg
+                        && (fgnNumElems n >= 1024 || (fgnNumElems n >= 64 && (fgnHasExpensiveOp n || fgnHasWhile n)))
+                    coreDiv = if isParNode then 1.0 else fromIntegral nCores
+                 in max 1.0e6 (baseTr / coreDiv)
       compCostTotal n =
-        timeScale * domSzOf n * (fgnComputeCost n / effPeakFlopsOf n)
-      writeCostOf n =
-        if fgnKind n == NKInput || IS.member (fgnId n) rootIds
+        let barLat = icBarrierLatency cm
+            serStep = icSerialStepSec cm
+         in case fgnKind n of
+              NKInput -> 0.0
+              NKScanSeq ->
+                -- Sequential scan runs on 1 thread (loop-carried latency-bound recurrence!)
+                let stepDepth = max 1.0 (min 4.0 (fgnComputeCost n / 2.0))
+                    serFlopRate =
+                      if p1TargetCUDA cfg
+                        then max 1.0e7 (icPeakFlopsFor cm (fgnElemTag n) (fgnElemBytes n) / fromIntegral (max 1 (gpuSMCount * 64)))
+                        else max 1.0e8 (icSingleCoreFlopsF64 cm)
+                    perElemT = max (serStep * stepDepth) (fgnComputeCost n / serFlopRate)
+                 in timeScale * domSzOf n * perElemT
+              NKAssocScan ->
+                -- Parallel associative scan: ~3 memory passes at monoid width + 2 barriers
+                let accB = max (fgnElemBytes n) (fgnMonoidAccBytes n)
+                    scanBytes = 3.0 * domSzOf n * fromIntegral accB
+                    memT = scanBytes / tierBwFor (max 64 (round (min 1.0e9 scanBytes)))
+                    compT = domSzOf n * (fgnComputeCost n / effStdPeak n)
+                 in timeScale * (max compT memT + 2.0 * barLat)
+              k
+                | k `elem` [NKRunST, NKRunSTMulti],
+                  Just stc <- fgnSTCost n ->
+                    let parStdFl = stBlisFlops stc + max 0.0 (stParFlops stc - stParTranscFlops stc)
+                        parPeak = max 1.0e7 (icPeakFlopsFor cm (fgnElemTag n) (fgnElemBytes n))
+                        parTrPeak = max 1.0e6 (icTranscFlopsFor cm (fgnElemTag n) (fgnElemBytes n))
+                        serPeak =
+                          if p1TargetCUDA cfg
+                            then max 1.0e7 (parPeak / fromIntegral (max 1 (gpuSMCount * 32)))
+                            else max 1.0e8 (icSingleCoreFlopsF64 cm)
+                        parT = parStdFl / parPeak + stParTranscFlops stc / parTrPeak
+                        serT = max (stSerialSteps stc * serStep) (stSerialFlops stc / serPeak)
+                        wsBytes = max 64 (round (min 1.0e9 (stMemBytes stc / max 1.0 (1.0 + stNumBarriers stc))))
+                        memT = stMemBytes stc / tierBwFor wsBytes
+                        barT = stNumBarriers stc * barLat
+                     in timeScale * (max (parT + serT) memT + barT)
+              _ ->
+                let stdFl = max 0.0 (fgnComputeCost n - fgnTranscCost n)
+                    trFl = max 0.0 (fgnTranscCost n)
+                    stdT = domSzOf n * (stdFl / effStdPeak n)
+                    trT = domSzOf n * (trFl / effTranscPeak n)
+                    trPenalty =
+                      if fgnKind n == NKReindex && isJust (matchPurePermNDNode n)
+                        then
+                          let nBytes = fromIntegral (fgnNumElems n * fgnElemBytes n) :: Double
+                              baseBw = tierBwFor (fgnNumElems n * fgnElemBytes n)
+                              trRatio = max 0.15 (min 1.0 (icTransposeBwRatio cm))
+                           in (1.0 / trRatio - 1.0) * (nBytes / baseBw)
+                        else 0.0
+                 in timeScale * (stdT + trT + trPenalty)
+      rootWriteCostOf n =
+        if fgnKind n == NKInput
           then 0.0
           else
             let nBytes = fgnNumElems n * fgnElemBytes n
              in timeScale
                   * icWriteWeight cm
                   * (fromIntegral nBytes / tierBwFor nBytes)
+      writeCostOf n =
+        if fgnKind n == NKInput || IS.member (fgnId n) rootIds
+          then 0.0
+          else rootWriteCostOf n
       readCostOf srcN dstN mult =
         let srcBytes = fgnNumElems srcN * fgnElemBytes srcN
             effBytes =
@@ -1313,7 +1443,7 @@ buildPhase1MILP cfg fg = do
               then 0.2 * launchCost
               else launchCost
           else
-            if p1UseParallel cfg && fgnNumElems n >= 256
+            if p1UseParallel cfg && (fgnNumElems n >= 1024 || fgnKind n == NKContract)
               then launchCost
               else min launchCost (timeScale * 3.0e-9)
       outAdjAll =
@@ -1778,14 +1908,14 @@ buildPhase1MILP cfg fg = do
   --    Include a vertical register-pressure spill guard for heavy NKFor -> NKFor
   --    chains whose combined register footprint exceeds the occupancy knee.
   let vertRegKnee = if p1TargetCUDA cfg then 40 else 32
-  xPairs <-
+  xEntries <-
     sequence
       [ do
           let nu = fgNodes fg IM.! fgeSrc e
               nv = fgNodes fg IM.! fgeDst e
               combReg = fgnRegPressure nu + fgnRegPressure nv
               -- x_uv = 0 means fused, x_uv = 1 means separate.
-              -- Negative coeff on x_uv = positive spill penalty when fused!
+              -- spillCost * (1 - x_uv) = spillCost - spillCost * x_uv (track +spillCost in pvObjOffset!).
               spillBonus =
                 if combReg > vertRegKnee && fgnKind nu == NKFor && fgnKind nv == NKFor
                   then
@@ -1795,11 +1925,13 @@ buildPhase1MILP cfg fg = do
                      in negate (min (0.5 * (launchCostOf nu + writeCostOf nu)) spillCost)
                   else 0.0
           v <- addBinaryVar spillBonus
-          pure ((fgeSrc e, fgeDst e), v)
+          pure (((fgeSrc e, fgeDst e), v), negate spillBonus)
         | e <- edges,
           effCanCluster e
       ]
-  let xMap = Map.fromList xPairs
+  let xPairs = map fst xEntries
+      xSpillOffset = sum (map snd xEntries)
+      xMap = Map.fromList xPairs
 
   rPairs <-
     sequence
@@ -1937,14 +2069,13 @@ buildPhase1MILP cfg fg = do
   -- Register-pressure spill guard: penalize horizontal fusion of two heavy independent
   -- loops whose combined live register footprint exceeds the hardware occupancy knee.
   let regKnee = if p1TargetCUDA cfg then 32 else 24
-  hPairs <-
+  hEntries <-
     sequence
       [ do
           let nu = fgNodes fg IM.! u
               nv = fgNodes fg IM.! v
               combReg = fgnRegPressure nu + fgnRegPressure nv
-              -- Objective coeff on h_uv (0 = fused, 1 = separate): a negative coeff on h_uv
-              -- is equivalent to a positive spill penalty on (1 - h_uv) when fused!
+              -- spillCost * (1 - h_uv) = spillCost - spillCost * h_uv (track +spillCost in pvObjOffset!).
               spillBonus =
                 if combReg > regKnee
                   then
@@ -1954,10 +2085,12 @@ buildPhase1MILP cfg fg = do
                      in negate (min (0.5 * launchCostOf nu) spillCost)
                   else 0.0
           vVar <- addBinaryVar spillBonus
-          pure (p, vVar)
+          pure ((p, vVar), negate spillBonus)
         | p@(u, v) <- horizPairs
       ]
-  let hMap = Map.fromList hPairs
+  let hPairs = map fst hEntries
+      hSpillOffset = sum (map snd hEntries)
+      hMap = Map.fromList hPairs
 
   -- 3c. Global Row-Local Vertical Fusion (EMRowLocal) & AssocScan-Unpack
   --     (EMAssocUnpack) decision variables allocated BEFORE Step 4e/6b so
@@ -3200,6 +3333,15 @@ buildPhase1MILP cfg fg = do
             p1EnableTriangleCuts cfg && length grp > 10
         ]
 
+  let rootWriteOffset =
+        sum
+          [ rootWriteCostOf n
+            | n <- nodes,
+              IS.member (fgnId n) rootIds,
+              fgnKind n /= NKInput
+          ]
+      totalObjOffset = xSpillOffset + hSpillOffset + rootWriteOffset
+
   pure
     Phase1Vars
       { pvX = xMap,
@@ -3219,7 +3361,8 @@ buildPhase1MILP cfg fg = do
         pvRootDPS = rootDPSMap,
         pvSTHandoff = stHandoffMap,
         pvLargeDomGroups = largeDomGroups,
-        pvConflictAnchors = incompConflictAnchors
+        pvConflictAnchors = incompConflictAnchors,
+        pvObjOffset = totalObjOffset
       }
   where
     forM_nodes :: [a] -> (a -> MILPBuilder s b) -> MILPBuilder s [b]
@@ -4668,7 +4811,7 @@ solvePhase1SingleDecoded cfg cidBase fg = do
                       + length [() | v <- Map.elems (pvH vars), not (varBool sol v)]
                       + length [() | v <- Map.elems (pvRL vars), varBool sol v]
                       + length auEdges,
-                  pdObjective = msObjective sol,
+                  pdObjective = max 0.0 (msObjective sol + pvObjOffset vars),
                   pdSolveTimeMs = msSolveTimeMs sol,
                   pdMipGap = msMipGap sol,
                   pdNumCols = msNumCols sol,

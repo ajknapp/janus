@@ -37,6 +37,7 @@ module Janus.Tensor
     module Janus.Tensor.PRNG,
     module Janus.Tensor.Contract,
     module Janus.Tensor.Bench,
+    module Janus.Tensor.Bench.Calibrate,
     module Janus.Backend.C.Hardware,
     module Janus.Tensor.Compile,
     module Janus.Tensor.Compile.CSE,
@@ -54,6 +55,7 @@ where
 import Janus.Backend.C.Hardware
 import Janus.Tensor.Algebra
 import Janus.Tensor.Bench
+import Janus.Tensor.Bench.Calibrate
 import Janus.Tensor.Compile
 import Janus.Tensor.Compile.CSE
 import Janus.Tensor.Compile.Cluster

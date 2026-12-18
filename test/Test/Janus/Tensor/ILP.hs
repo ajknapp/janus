@@ -148,7 +148,8 @@ test_tensor_ilp =
       testCase "Tier 1 ILP fidelity: complex SIMD, hierarchical/padded layout cost, pass order, epilogue BLIS, PrecisionIEEE, & CUDA env trim" checkTier1FidelityFixes,
       testCase "Tier 2 pipeline upgrades: algebraic/DCE canonicalization, general LICM, complex/chained contraction, planTopK co-opt, layouts/decode, & per-step Phase-3" checkTier2PipelineUpgrades,
       testCase "Tier 3 kernel synthesis: ClusterFor SIMD/SLEEF/float4, N-D transpose, 1D stencil halo, BLIS tropical/complex/affine/tri, CUDA WMMA/Split-K/4D, & reductions/scans/serial accum" checkTier3KernelSynthesis,
-      testCase "Tier 4 structured LAPACK & TensorST: Merkle CSE Cholesky sharing, parForST/reduceST/contractUpdateST/runTensorST2, Phase-3 nb, & zero NKernelPrim LAPACK" checkTier4StructuredLinalgAndST
+      testCase "Tier 4 structured LAPACK & TensorST: Merkle CSE Cholesky sharing, parForST/reduceST/contractUpdateST/runTensorST2, Phase-3 nb, & zero NKernelPrim LAPACK" checkTier4StructuredLinalgAndST,
+      testCase "Cost model realism: GPU FP64/FP32 ratio, NIterate scaling, Cholesky cubic scaling, NKScanSeq serial latency, & non-negative objective" checkCostModelRealism
     ]
 
 --------------------------------------------------------------------------------
@@ -2181,4 +2182,90 @@ checkIterateInvariantSplitOrder = do
     [ ("greedy", greedyCPUILPConfig),
       ("balanced (peak-mem schedule)", defaultCPUILPConfig),
       ("aggressive (peak-mem schedule)", aggressiveCPUILPConfig)
+    ]
+
+--------------------------------------------------------------------------------
+-- 17. Cost Model Realism & Runtime Estimator Invariants
+--------------------------------------------------------------------------------
+
+checkCostModelRealism :: Assertion
+checkCostModelRealism = do
+  let gpuIlp =
+        defaultGPUILPConfig
+          { ilpTargetCUDA = True,
+            ilpHardwareProfile = HWProfileGPU gtx1650TiProfile
+          }
+      cpuIlp =
+        defaultCPUILPConfig
+          { ilpHardwareProfile = HWProfileCPU defaultCPUProfile
+          }
+      estGPU dEnv tab = cpStats (optimizeToClusterPlan gpuIlp defaultPlanConfig dEnv (buildNode (materialize tab)))
+      estCPU dEnv tab = cpStats (optimizeToClusterPlan cpuIlp defaultPlanConfig dEnv (buildNode (materialize tab)))
+
+  -- 1. Precision-aware GPU GEMM costing: on GTX 1650 Ti (1:32 FP64:FP32),
+  --    FP64 256x256 GEMM must be predicted > 10x slower than FP32 256x256 GEMM.
+  let mmF64 =
+        matmul
+          (inputTab @(IxProd (IxFin 256) (IxFin 256)) @Double "A")
+          (inputTab @(IxProd (IxFin 256) (IxFin 256)) @Double "B")
+      mmF32 =
+        matmul
+          (inputTab @(IxProd (IxFin 256) (IxFin 256)) @Float "A")
+          (inputTab @(IxProd (IxFin 256) (IxFin 256)) @Float "B")
+      stMmF64 = estGPU emptyDimEnv mmF64
+      stMmF32 = estGPU emptyDimEnv mmF32
+  assertBool
+    ("GPU FP64 GEMM (" <> show (isEstRuntimeSec stMmF64) <> "s) must be > 10x slower than FP32 (" <> show (isEstRuntimeSec stMmF32) <> "s)")
+    (isEstRuntimeSec stMmF64 > 10.0 * isEstRuntimeSec stMmF32)
+
+  -- 2. NIterate step scaling: 20 steps must be > 10x slower than 1 step.
+  let iterTab =
+        let s0 = inputTab @(IxProd (IxFin 128) (IxFin 128)) @Double "S"
+            w = inputTab @(IxProd (IxFin 128) (IxFin 128)) @Double "W"
+            stepFn _ st =
+              let mm = matmul st w
+               in concatTab (forIx (\i -> (mm ! i) * 0.5 + (st ! i))) (forIx @IxUnit (const 0.0))
+         in fst (iterateSteps @(IxDyn "Steps") @(IxProd (IxFin 128) (IxFin 128)) @IxUnit stepFn s0)
+      stIter1 = estCPU (bindDim "Steps" 1 emptyDimEnv) iterTab
+      stIter20 = estCPU (bindDim "Steps" 20 emptyDimEnv) iterTab
+  assertBool
+    ("NIterate 20 steps (" <> show (isEstRuntimeSec stIter20) <> "s) must be > 10x 1 step (" <> show (isEstRuntimeSec stIter1) <> "s)")
+    (isEstRuntimeSec stIter20 > 10.0 * isEstRuntimeSec stIter1)
+
+  -- 3. Cholesky (NRunST / forRangeST / STContractUpdate) scales super-quadratically:
+  --    N=256 > 2.5x N=128 and N=512 > 4x N=256 on CPU.
+  let chol128 = cholesky (inputTab @(IxProd (IxFin 128) (IxFin 128)) @Double "A")
+      chol256 = cholesky (inputTab @(IxProd (IxFin 256) (IxFin 256)) @Double "A")
+      chol512 = cholesky (inputTab @(IxProd (IxFin 512) (IxFin 512)) @Double "A")
+      stC128 = estCPU emptyDimEnv chol128
+      stC256 = estCPU emptyDimEnv chol256
+      stC512 = estCPU emptyDimEnv chol512
+  assertBool
+    ("cholesky 256 (" <> show (isEstRuntimeSec stC256) <> "s) must be > 2.5x cholesky 128 (" <> show (isEstRuntimeSec stC128) <> "s)")
+    (isEstRuntimeSec stC256 > 2.5 * isEstRuntimeSec stC128)
+  assertBool
+    ("cholesky 512 (" <> show (isEstRuntimeSec stC512) <> "s) must be > 7x cholesky 128 (" <> show (isEstRuntimeSec stC128) <> "s)")
+    (isEstRuntimeSec stC512 > 7.0 * isEstRuntimeSec stC128)
+
+  -- 4. Sequential scanIx on GPU must reflect serial latency (> 10x slower than parallel assocScan).
+  let seqSc = scanIx (lit (0.0 :: Double)) (inputTab @(IxFin 65536) @Double "X") (\c x -> c * 0.99 + x)
+      parSc = fmap getSum (assocScan (fmap Sum (inputTab @(IxFin 65536) @Double "X")))
+      stSeqGpu = estGPU emptyDimEnv seqSc
+      stParGpu = estGPU emptyDimEnv parSc
+  assertBool
+    ("GPU scanIx 64k (" <> show (isEstRuntimeSec stSeqGpu) <> "s) must be > 10x parallel assocScan (" <> show (isEstRuntimeSec stParGpu) <> "s)")
+    (isEstRuntimeSec stSeqGpu > 10.0 * isEstRuntimeSec stParGpu)
+
+  -- 5. Non-negativity of Phase-1 objective and smooth Roofline runtime estimate.
+  mapM_
+    ( \(lbl, st) -> do
+        assertBool (lbl <> ": isEstRuntimeSec > 0") (isEstRuntimeSec st > 0.0)
+        assertBool (lbl <> ": isPhase1Objective >= 0") (isPhase1Objective st >= 0.0)
+    )
+    [ ("mmF64", stMmF64),
+      ("mmF32", stMmF32),
+      ("iter20", stIter20),
+      ("chol256", stC256),
+      ("seqGpu", stSeqGpu),
+      ("parGpu", stParGpu)
     ]

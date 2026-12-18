@@ -41,6 +41,9 @@ module Janus.Tensor.Compile.ILP
     gpuILPCostModel,
     memoryFirstILPCostModel,
     ILPStats (..),
+    PlanRuntimeEstimate (..),
+    estimateClusterPlanRuntime,
+    estimateClusterPlanRuntimeDefault,
     SomeRawNode (..),
 
     -- * Graph Optimization Entry Points
@@ -66,6 +69,7 @@ import Janus.Backend.C.Hardware
     MathPrecisionPolicy (..),
     a100Profile,
     defaultCPUProfile,
+    hardwareBarrierLatencySec,
   )
 import Janus.Tensor.Algebra (TensorScalar)
 import Janus.Tensor.Compile.CSE (CSEAnyNode (..), cseMultiRawNodes)
@@ -88,6 +92,11 @@ import Janus.Tensor.Compile.ILP.Cost
     gpuILPCostModel,
     ilpCostModelFromHardware,
     memoryFirstILPCostModel,
+  )
+import Janus.Tensor.Compile.ILP.Estimate
+  ( PlanRuntimeEstimate (..),
+    estimateClusterPlanRuntime,
+    estimateClusterPlanRuntimeDefault,
   )
 import Janus.Tensor.Compile.ILP.LoopModel
   ( Phase3Config (..),
@@ -460,7 +469,7 @@ optimizeMultiNodeILPUncached cfg planCfg dEnv roots0 = do
             p1UseParallel = ilpUseParallel cfg,
             p1SyncPenalty =
               if ilpExecMode cfg == ExecGrid && ilpUseParallel cfg
-                then if ilpTargetCUDA cfg then 4.0e-6 else 2.5e-6
+                then hardwareBarrierLatencySec effHw
                 else 0.0
           }
       fg = extractFusionGraphMulti p1Cfg planCfg dEnv roots1
@@ -568,8 +577,59 @@ optimizeMultiNodeILPUncached cfg planCfg dEnv roots0 = do
       nVec = length [() | (_, _, s) <- solvedScheds, scheduleIsVectorized s]
       nWmma = length [() | (_, _, s) <- solvedScheds, scheduleUsesWMMA s]
       theoLivePeak = evalTheoreticalLivePeakBytes layouts layoutDims directOutDigSet allAliasesFinal finalClusters
-      estFlops = p1EstTotalFlops p1Sol
-      estBytes = p1EstMemoryBytes p1Sol
+      draftPlan =
+        ClusterPlan
+          { cpRootDigest = rootDig,
+            cpOutputList = rawDigsFinal,
+            cpOutputDigests = outDigSet,
+            cpOutputSlices = outputSlices,
+            cpAliases = allAliasesFinal,
+            cpClusters = finalClusters,
+            cpSlots = finalSlotMap,
+            cpStepSlots = finalStepSlots,
+            cpExtraOffsets = finalExtraOffs,
+            cpLayouts = layouts,
+            cpLayoutDims = layoutDims,
+            cpSchedules = schedules,
+            cpStepSchedules = stepSchedules,
+            cpHardware = Just effHw,
+            cpScratchBytes = finalScratch,
+            cpIsStatic = fgAllStatic fg,
+            cpIsWavePacked = useWavePack && nRemats == 0,
+            cpStats = emptyStatsPlaceholder
+          }
+      emptyStatsPlaceholder =
+        ILPStats
+          { isNumIRNodes = 0,
+            isNumClusters = 0,
+            isNumManifestBuffers = 0,
+            isNumInlinedEdges = 0,
+            isNumFusedEdges = 0,
+            isPhase1Objective = 0.0,
+            isPhase1SolveTimeMs = 0.0,
+            isPhase1MipGap = 0.0,
+            isPhase1Cols = 0,
+            isPhase1Rows = 0,
+            isPhase1Optimal = False,
+            isPhase2PeakBytes = 0,
+            isTheoreticalLivePeakBytes = 0,
+            isEstTotalFlops = 0.0,
+            isEstMemoryBytes = 0.0,
+            isEstFlopsPerByte = 0.0,
+            isEstRuntimeSec = 0.0,
+            isEstComputeSec = 0.0,
+            isEstMemorySec = 0.0,
+            isEstOverheadSec = 0.0,
+            isNumRematClusters = 0,
+            isNumNonDefaultLayouts = 0,
+            isNumTiledClusters = 0,
+            isNumVectorizedClusters = 0,
+            isNumWMMAClusters = 0,
+            isUsedFallback = False
+          }
+      rtEst = estimateClusterPlanRuntime effHw (ilpExecMode cfg == ExecGrid) (ilpUseParallel cfg) dEnv draftPlan
+      estFlops = max (p1EstTotalFlops p1Sol) (preTotalFlops rtEst)
+      estBytes = max (p1EstMemoryBytes p1Sol) (preTotalMemBytes rtEst)
       estAI = if estBytes > 0.0 then estFlops / estBytes else 0.0
       stats =
         ILPStats
@@ -589,6 +649,10 @@ optimizeMultiNodeILPUncached cfg planCfg dEnv roots0 = do
             isEstTotalFlops = estFlops,
             isEstMemoryBytes = estBytes,
             isEstFlopsPerByte = estAI,
+            isEstRuntimeSec = preTotalSec rtEst,
+            isEstComputeSec = preComputeSec rtEst,
+            isEstMemorySec = preMemorySec rtEst,
+            isEstOverheadSec = preOverheadSec rtEst,
             isNumRematClusters = nRemats,
             isNumNonDefaultLayouts =
               length
@@ -602,27 +666,7 @@ optimizeMultiNodeILPUncached cfg planCfg dEnv roots0 = do
             isNumWMMAClusters = nWmma,
             isUsedFallback = False
           }
-      plan =
-        ClusterPlan
-          { cpRootDigest = rootDig,
-            cpOutputList = rawDigsFinal,
-            cpOutputDigests = outDigSet,
-            cpOutputSlices = outputSlices,
-            cpAliases = allAliasesFinal,
-            cpClusters = finalClusters,
-            cpSlots = finalSlotMap,
-            cpStepSlots = finalStepSlots,
-            cpExtraOffsets = finalExtraOffs,
-            cpLayouts = layouts,
-            cpLayoutDims = layoutDims,
-            cpSchedules = schedules,
-            cpStepSchedules = stepSchedules,
-            cpHardware = Just effHw,
-            cpScratchBytes = finalScratch,
-            cpIsStatic = fgAllStatic fg,
-            cpIsWavePacked = useWavePack && nRemats == 0,
-            cpStats = stats
-          }
+      plan = draftPlan {cpStats = stats}
   case verifyClusterPlanTopo plan of
     Left topoErr -> Left ("optimizeMultiNodeILP: invalid cluster topology: " <> show topoErr)
     Right _ -> Right plan

@@ -11,7 +11,16 @@ import Data.List (intercalate)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as Text
 import qualified Data.Vector.Storable as VS
-import Janus.Backend.C.Hardware (CPUProfile (..), GPUProfile (..), observeHostCPUProfile)
+import Janus.Backend.C.Build (CBuildConfig (..), defaultCBuildConfig)
+import Janus.Backend.C.Hardware
+  ( CPUProfile (..),
+    GPUProfile (..),
+    MachineProfile (..),
+    PerfCalibrationSource (..),
+    loadAnyMachineProfileEither,
+    observeHostCPUProfile,
+  )
+import Janus.Tensor.Bench.Calibrate (calibrateAndSaveMachineProfile)
 import Options.Applicative
 import ScaleBench.Common
 import ScaleBench.GraphsAndScans (graphsAndScansBenches)
@@ -33,6 +42,8 @@ data CLIOpts = CLIOpts
     cliFpContractFast :: !Bool,
     cliDumpCodeDir :: !(Maybe FilePath),
     cliCsvPath :: !(Maybe FilePath),
+    cliHwProfile :: !(Maybe FilePath),
+    cliCalibrateHw :: !(Maybe FilePath),
     cliListOnly :: !Bool
   }
   deriving (Eq, Show)
@@ -102,6 +113,20 @@ cliParser =
               <> help "Write/append structured CSV benchmark results to FILE"
           )
       )
+    <*> optional
+      ( strOption
+          ( long "hw-profile"
+              <> metavar "FILE"
+              <> help "Load CPU/GPU hardware profile info file (.hw) for the ILP cost model"
+          )
+      )
+    <*> optional
+      ( strOption
+          ( long "calibrate-hw"
+              <> metavar "FILE"
+              <> help "Run live CPU/GPU microbenchmark calibration, save profile to FILE, and use it"
+          )
+      )
     <*> switch
       ( long "list"
           <> help "List all 24 benchmarks and exit"
@@ -169,7 +194,7 @@ dtypeName BenchF64 = "f64"
 
 csvHeader :: String
 csvHeader =
-  "bench,group,regime,dtype,backend,opt,fp_contract,scale,cold_s,compile_s,warm_med_s,warm_min_s,warm_max_s,gflops,gb_s,ai_flop_per_byte,scratch_bytes,parity_rel_diff,status,check"
+  "bench,group,regime,dtype,backend,opt,fp_contract,scale,cold_s,compile_s,warm_med_s,warm_min_s,warm_max_s,pred_s,pred_ratio,gflops,gb_s,ai_flop_per_byte,scratch_bytes,parity_rel_diff,status,check"
 
 csvEscape :: String -> String
 csvEscape s = "\"" <> concatMap (\c -> if c == '"' then "\"\"" else [c]) s <> "\""
@@ -197,9 +222,32 @@ runSuite opts = do
   tmpDir <- getTemporaryDirectory
   let cacheDir = maybe (tmpDir </> "janus-scale-bench-cache") id (cliCacheDir opts)
   createDirectoryIfMissing True cacheDir
-  cpu <- observeHostCPUProfile
+  mLoadedProfile <- case cliCalibrateHw opts of
+    Just outPath -> do
+      putStrLn $ "Calibrating host CPU/GPU hardware profile -> " <> outPath <> " ..."
+      let calBuildCfg = defaultCBuildConfig {_cBuildConfigCacheDir = cacheDir}
+      mp <- calibrateAndSaveMachineProfile calBuildCfg outPath
+      pure (Just mp)
+    Nothing -> case cliHwProfile opts of
+      Nothing -> pure Nothing
+      Just inPath -> do
+        eProf <- loadAnyMachineProfileEither inPath
+        case eProf of
+          Left err -> ioError (userError ("Failed to load --hw-profile '" <> inPath <> "': " <> err))
+          Right mp -> pure (Just mp)
+  cpu <- case mLoadedProfile of
+    Just mp -> pure (mpCPU mp)
+    Nothing -> observeHostCPUProfile
+  let cpuSrcTag = case cpuPerfSource cpu of
+        PerfMeasured -> "measured"
+        PerfAnalytical -> "analytical"
   putStrLn "=== Janus Tensor Scaled-Up C & CUDA Benchmark Suite ==="
-  putStrLn $ "Host CPU : " <> Text.unpack (cpuName cpu) <> " (" <> show (cpuNumCores cpu) <> " cores)"
+  putStrLn $ "Host CPU : " <> Text.unpack (cpuName cpu) <> " (" <> show (cpuNumCores cpu) <> " cores, " <> cpuSrcTag <> ")"
+  case cliCalibrateHw opts of
+    Just p -> putStrLn $ "HW Prof  : calibrated & saved to " <> p
+    Nothing -> case cliHwProfile opts of
+      Just p -> putStrLn $ "HW Prof  : loaded from " <> p
+      Nothing -> pure ()
   putStrLn $ "Cache dir: " <> cacheDir
   putStrLn $ "FP flag  : " <> if cliFpContractFast opts then "-ffp-contract=fast" else "-ffp-contract=off"
   putStrLn $ "Running  : " <> show (length selected) <> " bench(es) x " <> show (map dtypeName dtypes) <> " x " <> show (map backendName backends) <> " x " <> show (map optName optModes)
@@ -209,13 +257,20 @@ runSuite opts = do
       createDirectoryIfMissing True (takeDirectory p)
       writeFile p (csvHeader <> "\n")
 
-  withPersistentCUDA needCUDA $ \mCudaCtx -> do
+  withPersistentCUDA needCUDA $ \mCudaCtx0 -> do
+    let mCudaCtx = case (mLoadedProfile >>= mpGPU, mCudaCtx0) of
+          (Just profGpu, Just _) -> Just (BenchCUDACtx profGpu)
+          (_, other) -> other
     case mCudaCtx of
-      Just c -> putStrLn $ "Host GPU : " <> Text.unpack (gpuName (bccProfile c)) <> " (" <> show (gpuNumSMs (bccProfile c)) <> " SMs)"
+      Just c ->
+        let gpuSrcTag = case gpuPerfSource (bccProfile c) of
+              PerfMeasured -> "measured"
+              PerfAnalytical -> "analytical"
+         in putStrLn $ "Host GPU : " <> Text.unpack (gpuName (bccProfile c)) <> " (" <> show (gpuNumSMs (bccProfile c)) <> " SMs, " <> gpuSrcTag <> ")"
       Nothing -> when needCUDA $ putStrLn "Host GPU : UNAVAILABLE"
     putStrLn ""
     printf
-      "%-23s %-3s %-4s %-7s | %7s %7s %8s | %8s %7s | %9s | %8s | %s\n"
+      "%-23s %-3s %-4s %-7s | %7s %7s %8s %7s %6s | %8s %7s | %9s | %8s | %s\n"
       ("Benchmark" :: String)
       ("DT" :: String)
       ("Back" :: String)
@@ -223,12 +278,14 @@ runSuite opts = do
       ("Compile" :: String)
       ("WarmMed" :: String)
       ("WarmMin" :: String)
+      ("Pred" :: String)
+      ("P/A" :: String)
       ("GFLOP/s" :: String)
       ("GB/s" :: String)
       ("Scratch" :: String)
       ("Parity" :: String)
       ("Check" :: String)
-    putStrLn (replicate 135 '-')
+    putStrLn (replicate 150 '-')
 
     forM_ selected $ \b -> do
       forM_ dtypes $ \dt -> do
@@ -248,18 +305,22 @@ runSuite opts = do
                     breWarmRuns = cliRuns opts,
                     breFpContractFast = cliFpContractFast opts,
                     breDumpCodeDir = cliDumpCodeDir opts,
-                    breCUDACtx = mCudaCtx
+                    breCPUProfile = Just cpu,
+                    breCUDACtx = mCudaCtx,
+                    breObserveNode = Nothing
                   }
           eRes <- try @SomeException (runFn env)
           case eRes of
             Left err -> do
               let errStr = take 80 (filter (/= '\n') (show err))
               printf
-                "%-23s %-3s %-4s %-7s | %7s %7s %8s | %8s %7s | %9s | %8s | FAIL: %s\n"
+                "%-23s %-3s %-4s %-7s | %7s %7s %8s %7s %6s | %8s %7s | %9s | %8s | FAIL: %s\n"
                 (bsName b)
                 (dtypeName dt)
                 (backendName be)
                 (optName om)
+                ("-" :: String)
+                ("-" :: String)
                 ("-" :: String)
                 ("-" :: String)
                 ("-" :: String)
@@ -286,6 +347,8 @@ runSuite opts = do
                     "0",
                     "0",
                     "0",
+                    "NaN",
+                    "0",
                     "0",
                     printf "%.3f" ai,
                     "0",
@@ -296,6 +359,8 @@ runSuite opts = do
               pure refSumm
             Right out -> do
               let med = max 1.0e-9 (broMedianSec out)
+                  predSec = broPredRuntimeSec out
+                  predRatio = predSec / med
                   gflops = bsEstFlops b / med * 1.0e-9
                   gbs = estBytes / med * 1.0e-9
                   (newRef, parDiff) =
@@ -304,7 +369,7 @@ runSuite opts = do
                       Just refV -> (Just refV, maxRelDiff refV (broSummary out))
                   parStr = if isNaN parDiff || isInfinite parDiff then "NaN" else printf "%.2e" parDiff
               printf
-                "%-23s %-3s %-4s %-7s | %6.2fs %6.3fs %7.3fs | %8.2f %7.2f | %9s | %8s | %s\n"
+                "%-23s %-3s %-4s %-7s | %6.2fs %6.3fs %7.3fs %6.3fs %5.2fx | %8.2f %7.2f | %9s | %8s | %s\n"
                 (bsName b)
                 (dtypeName dt)
                 (backendName be)
@@ -312,6 +377,8 @@ runSuite opts = do
                 (broCompileSec out)
                 (broMedianSec out)
                 (broMinSec out)
+                predSec
+                predRatio
                 gflops
                 gbs
                 (formatBytes (broScratchBytes out))
@@ -334,6 +401,8 @@ runSuite opts = do
                     printf "%.6f" (broMedianSec out),
                     printf "%.6f" (broMinSec out),
                     printf "%.6f" (broMaxSec out),
+                    printf "%.6f" predSec,
+                    printf "%.3f" predRatio,
                     printf "%.3f" gflops,
                     printf "%.3f" gbs,
                     printf "%.3f" ai,

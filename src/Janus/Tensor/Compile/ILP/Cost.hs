@@ -19,6 +19,8 @@ module Janus.Tensor.Compile.ILP.Cost
     gpuILPCostModel,
     memoryFirstILPCostModel,
     ilpCostModelFromHardware,
+    icPeakFlopsFor,
+    icTranscFlopsFor,
     RooflineExpr (..),
     evalRoofline,
     emitRooflineMILP,
@@ -31,6 +33,8 @@ module Janus.Tensor.Compile.ILP.Cost
     -- * Single-Pass Foil Expression & Gather Analyzers
     evalSIxSafe,
     exprComputeCost,
+    exprTranscCost,
+    exprHasWhile,
     exprAstSize,
     exprHasExpensiveOp,
     exprRegPressure,
@@ -53,9 +57,17 @@ import Janus.Backend.C.Hardware
     CacheLevel (..),
     GPUProfile (..),
     HardwareProfile (..),
+    cpuPeakFlopsDouble,
+    cpuPeakFlopsFloat,
+    cpuSingleCorePeakFlopsDouble,
+    gpuPeakFlopsDouble,
+    hardwareBarrierLatencySec,
     hardwareLaunchLatencySec,
     hardwareMemBandwidth,
     hardwarePeakFlops,
+    hardwareSerialStepSec,
+    hardwareTranscFlopsFor,
+    hardwareTransposeBwRatio,
   )
 import Janus.Tensor.Compile.Algebra.Lattice (MaxPlus (..))
 import Janus.Tensor.Compile.DagWalk (ExprSummary (..), analyzeExprSummary)
@@ -91,7 +103,16 @@ data ILPCostModel = ILPCostModel
     icStridedGatherPenalty :: !Double,
     icWriteWeight :: !Double,
     icReadWeight :: !Double,
-    icDefaultDynExtent :: !Int
+    icDefaultDynExtent :: !Int,
+    -- | Precision-aware & empirically calibrated hardware rates
+    icPeakFlopsF32 :: !Double,
+    icPeakFlopsF64 :: !Double,
+    icSingleCoreFlopsF64 :: !Double,
+    icTranscFlopsF32 :: !Double,
+    icTranscFlopsF64 :: !Double,
+    icBarrierLatency :: !Double,
+    icSerialStepSec :: !Double,
+    icTransposeBwRatio :: !Double
   }
   deriving stock (Eq, Ord, Show)
 
@@ -105,7 +126,15 @@ cpuILPCostModel =
       icStridedGatherPenalty = 2.0e-10,
       icWriteWeight = 1.0,
       icReadWeight = 1.0,
-      icDefaultDynExtent = 64
+      icDefaultDynExtent = 64,
+      icPeakFlopsF32 = 4.0e11,
+      icPeakFlopsF64 = 2.0e11,
+      icSingleCoreFlopsF64 = 2.5e10,
+      icTranscFlopsF32 = 4.0e10,
+      icTranscFlopsF64 = 2.0e10,
+      icBarrierLatency = 2.5e-6,
+      icSerialStepSec = 2.0e-9,
+      icTransposeBwRatio = 0.55
     }
 
 gpuILPCostModel :: ILPCostModel
@@ -118,7 +147,15 @@ gpuILPCostModel =
       icStridedGatherPenalty = 1.5e-10,
       icWriteWeight = 1.0,
       icReadWeight = 1.0,
-      icDefaultDynExtent = 64
+      icDefaultDynExtent = 64,
+      icPeakFlopsF32 = 2.0e13,
+      icPeakFlopsF64 = 1.0e13,
+      icSingleCoreFlopsF64 = 1.0e10,
+      icTranscFlopsF32 = 2.5e12,
+      icTranscFlopsF64 = 4.5e12,
+      icBarrierLatency = 4.0e-6,
+      icSerialStepSec = 9.0e-8,
+      icTransposeBwRatio = 0.80
     }
 
 memoryFirstILPCostModel :: ILPCostModel
@@ -131,34 +168,78 @@ memoryFirstILPCostModel =
       icStridedGatherPenalty = 5.0e-11,
       icWriteWeight = 3.0,
       icReadWeight = 2.0,
-      icDefaultDynExtent = 64
+      icDefaultDynExtent = 64,
+      icPeakFlopsF32 = 1.0e12,
+      icPeakFlopsF64 = 5.0e11,
+      icSingleCoreFlopsF64 = 6.25e10,
+      icTranscFlopsF32 = 1.0e11,
+      icTranscFlopsF64 = 5.0e10,
+      icBarrierLatency = 2.5e-6,
+      icSerialStepSec = 2.0e-9,
+      icTransposeBwRatio = 0.55
     }
 
 ilpCostModelFromHardware :: HardwareProfile -> ILPCostModel
 ilpCostModelFromHardware hw =
   case hw of
     HWProfileCPU cp ->
-      ILPCostModel
-        { icName = "CPU-ILP[" <> cpuName cp <> "]",
-          icPeakFlops = max 1.0e9 (hardwarePeakFlops hw),
-          icMemBandwidth = max 1.0e9 (hardwareMemBandwidth hw),
-          icLaunchLatency = max 1.0e-8 (hardwareLaunchLatencySec hw),
-          icStridedGatherPenalty = 2.0e-10,
-          icWriteWeight = 1.0,
-          icReadWeight = 1.0,
-          icDefaultDynExtent = 64
-        }
+      let f64 = max 1.0e9 (cpuPeakFlopsDouble cp)
+          f32 = max 1.0e9 (cpuPeakFlopsFloat cp)
+       in ILPCostModel
+            { icName = "CPU-ILP[" <> cpuName cp <> "]",
+              icPeakFlops = max 1.0e9 (hardwarePeakFlops hw),
+              icMemBandwidth = max 1.0e9 (hardwareMemBandwidth hw),
+              icLaunchLatency = max 1.0e-8 (hardwareLaunchLatencySec hw),
+              icStridedGatherPenalty = 2.0e-10,
+              icWriteWeight = 1.0,
+              icReadWeight = 1.0,
+              icDefaultDynExtent = 64,
+              icPeakFlopsF32 = f32,
+              icPeakFlopsF64 = f64,
+              icSingleCoreFlopsF64 = max 1.0e8 (cpuSingleCorePeakFlopsDouble cp),
+              icTranscFlopsF32 = max 1.0e8 (hardwareTranscFlopsFor hw "f32" 4),
+              icTranscFlopsF64 = max 1.0e8 (hardwareTranscFlopsFor hw "f64" 8),
+              icBarrierLatency = hardwareBarrierLatencySec hw,
+              icSerialStepSec = hardwareSerialStepSec hw,
+              icTransposeBwRatio = hardwareTransposeBwRatio hw
+            }
     HWProfileGPU gp ->
-      ILPCostModel
-        { icName = "GPU-ILP[" <> gpuName gp <> "]",
-          icPeakFlops = max 1.0e10 (hardwarePeakFlops hw),
-          icMemBandwidth = max 1.0e10 (hardwareMemBandwidth hw),
-          icLaunchLatency = max 1.0e-7 (hardwareLaunchLatencySec hw),
-          icStridedGatherPenalty = 1.5e-10,
-          icWriteWeight = 1.0,
-          icReadWeight = 1.0,
-          icDefaultDynExtent = 64
-        }
+      let f32 = max 1.0e10 (gpuPeakFP32Flops gp)
+          f64 = max 1.0e9 (gpuPeakFlopsDouble gp)
+       in ILPCostModel
+            { icName = "GPU-ILP[" <> gpuName gp <> "]",
+              icPeakFlops = max 1.0e10 (hardwarePeakFlops hw),
+              icMemBandwidth = max 1.0e10 (hardwareMemBandwidth hw),
+              icLaunchLatency = max 1.0e-7 (hardwareLaunchLatencySec hw),
+              icStridedGatherPenalty = 1.5e-10,
+              icWriteWeight = 1.0,
+              icReadWeight = 1.0,
+              icDefaultDynExtent = 64,
+              icPeakFlopsF32 = f32,
+              icPeakFlopsF64 = f64,
+              icSingleCoreFlopsF64 = max 1.0e7 (f64 / fromIntegral (max 1 (gpuNumSMs gp * 32))),
+              icTranscFlopsF32 = max 1.0e8 (hardwareTranscFlopsFor hw "f32" 4),
+              icTranscFlopsF64 = max 1.0e8 (hardwareTranscFlopsFor hw "f64" 8),
+              icBarrierLatency = hardwareBarrierLatencySec hw,
+              icSerialStepSec = hardwareSerialStepSec hw,
+              icTransposeBwRatio = hardwareTransposeBwRatio hw
+            }
+
+-- | Precision-aware sustained peak FLOP/s from an 'ILPCostModel'.
+icPeakFlopsFor :: ILPCostModel -> Text.Text -> Int -> Double
+icPeakFlopsFor cm elemTag elemBytes
+  | elemTag `elem` ["f32", "cf32", "c32", "i32", "u32", "f16", "bf16"] || (elemTag == "" && elemBytes <= 4) =
+      max 1.0e8 (icPeakFlopsF32 cm)
+  | otherwise =
+      max 1.0e8 (icPeakFlopsF64 cm)
+
+-- | Precision-aware sustained transcendental (@exp@/@sin@/@log@) ops/s from an 'ILPCostModel'.
+icTranscFlopsFor :: ILPCostModel -> Text.Text -> Int -> Double
+icTranscFlopsFor cm elemTag elemBytes
+  | elemTag `elem` ["f32", "cf32", "c32", "f16", "bf16"] || (elemTag == "" && elemBytes <= 4) =
+      max 1.0e7 (icTranscFlopsF32 cm)
+  | otherwise =
+      max 1.0e7 (icTranscFlopsF64 cm)
 
 --------------------------------------------------------------------------------
 -- 2. Unified Tropical `(max, +)` Roofline Algebra
@@ -333,6 +414,12 @@ exprRegPressure e =
 
 exprComputeCost :: DimEnv -> RawExpr n a -> Double
 exprComputeCost dEnv e = esFlops (analyzeExprSummary dEnv e)
+
+exprTranscCost :: DimEnv -> RawExpr n a -> Double
+exprTranscCost dEnv e = esTranscFlops (analyzeExprSummary dEnv e)
+
+exprHasWhile :: RawExpr n a -> Bool
+exprHasWhile e = esHasWhile (analyzeExprSummary Map.empty e)
 
 exprAstSize :: RawExpr n a -> Int
 exprAstSize e = esAstSize (analyzeExprSummary Map.empty e)

@@ -91,6 +91,10 @@ import Janus.Expression.Cast (ExpFloatingCast (..), ExpPtrCast (..))
 import Janus.Expression.Inject (ExpInject (..))
 import Janus.Expression.Integral (ExpIntegral (..))
 import Janus.Tensor.Algebra (TensorScalar, TropicalMaxSR)
+import Janus.Tensor.Bench.Calibrate
+  ( calibrateCPUProfile,
+    calibrateDefaultGPUProfile,
+  )
 import Janus.Tensor.Compile.ILP
   ( ILPConfig (..),
     defaultCPUILPConfig,
@@ -1155,77 +1159,10 @@ formatBLISSummaryCSV rs =
 -- 5. Empirical Host ILP Cost Model Calibration
 --------------------------------------------------------------------------------
 
--- | Empirically calibrate an 'ILPCostModel' on the host CPU by measuring a
--- native C AVX-512/AVX2 BLIS Float GEMM (peak FLOP/s) and a streaming copy
--- (effective bandwidth), seeded from 'ilpCostModelFromHardware'.
--- For GPU profiles, returns the hardware-derived 'ilpCostModelFromHardware'.
+-- | Empirically calibrate an 'ILPCostModel' on the host CPU or GPU via
+-- "Janus.Tensor.Bench.Calibrate" and convert it with 'ilpCostModelFromHardware'.
 calibrateILPCostModel :: CBuildConfig -> HardwareProfile -> IO ILPCostModel
 calibrateILPCostModel buildCfg hw =
   case hw of
-    HWProfileGPU _ -> pure (ilpCostModelFromHardware hw)
-    HWProfileCPU cpu -> do
-      let base = ilpCostModelFromHardware (HWProfileCPU cpu)
-          cfg =
-            defaultCompileConfig
-              { ccUseParallel = True,
-                ccParallelThreshold = 1,
-                ccHardwareProfile = cpu,
-                ccEnableSIMD = True,
-                ccEnableTiling = True,
-                ccILPConfig = defaultCPUILPConfig {ilpHardwareProfile = HWProfileCPU cpu}
-              }
-      -- Measure 192x192 Float GEMM for empirical peak FLOP/s
-      gemmMs <- measureWinnerWallMs buildCfg 12 $ \nRunsE -> withJanusType @Float @BLISHostE $ do
-        bufA <- allocAlignedArray @Float (192 * 192)
-        bufB <- allocAlignedArray @Float (192 * 192)
-        bufC <- allocAlignedArray @Float (192 * 192)
-        rangeM 0 (192 * 192) $ \idx -> do
-          pokeElemOff bufA 0.25 idx
-          pokeElemOff bufB 0.5 idx
-        let aT = inputTab @(IxProd (IxFin 192) (IxFin 192)) @Float "A"
-            bT = inputTab @(IxProd (IxFin 192) (IxFin 192)) @Float "B"
-            inMap =
-              bindInputView "A" (mkTensorView (six @(IxProd (IxFin 192) (IxFin 192))) bufA)
-                . bindInputView "B" (mkTensorView (six @(IxProd (IxFin 192) (IxFin 192))) bufB)
-                $ emptyInputs
-            outV = mkTensorView (six @(IxProd (IxFin 192) (IxFin 192))) bufC
-        accRef <- newRef (0.0 :: BLISHostE Double)
-        rangeM 0 nRunsE $ \_ -> do
-          lowerTensorCPUSIMD cfg emptyDimEnv inMap (matmul aT bT) outV
-          s <- peekSinkDouble bufC
-          cur <- readRef accRef
-          writeRef accRef (cur + s)
-        chk <- readRef accRef
-        freeAlignedArray bufA
-        freeAlignedArray bufB
-        freeAlignedArray bufC
-        pure chk
-      -- Measure 262144-element Double copy (4 MiB read+write) for empirical bandwidth
-      copyMs <- measureWinnerWallMs buildCfg 25 $ \nRunsE -> withJanusType @Double @BLISHostE $ do
-        bufA <- allocAlignedArray @Double 262144
-        bufC <- allocAlignedArray @Double 262144
-        rangeM 0 262144 $ \idx -> pokeElemOff bufA 1.25 idx
-        let aT = inputTab @(IxFin 262144) @Double "A"
-            inMap = bindInputView "A" (mkTensorView (six @(IxFin 262144)) bufA) emptyInputs
-            outV = mkTensorView (six @(IxFin 262144)) bufC
-        accRef <- newRef (0.0 :: BLISHostE Double)
-        rangeM 0 nRunsE $ \_ -> do
-          lowerTensorCPUSIMD cfg emptyDimEnv inMap (forIx (\i -> (aT ! i) * 1.001 + 0.5)) outV
-          s <- peekSinkDouble bufC
-          cur <- readRef accRef
-          writeRef accRef (cur + s)
-        chk <- readRef accRef
-        freeAlignedArray bufA
-        freeAlignedArray bufC
-        pure chk
-      let measFlops = (2.0 * 192 * 192 * 192) / max 1.0e-6 (gemmMs / 1.0e3)
-          measBw = (2.0 * 262144 * 8.0) / max 1.0e-6 (copyMs / 1.0e3)
-          -- Clamp within [0.2x, 2.0x] of analytical profile so transient noise never skews ILP
-          clampedFlops = max (0.2 * icPeakFlops base) (min (2.0 * icPeakFlops base) measFlops)
-          clampedBw = max (0.2 * icMemBandwidth base) (min (2.0 * icMemBandwidth base) measBw)
-      pure
-        base
-          { icName = "Calibrated-" <> cpuName cpu,
-            icPeakFlops = clampedFlops,
-            icMemBandwidth = clampedBw
-          }
+    HWProfileGPU _ -> ilpCostModelFromHardware . HWProfileGPU <$> calibrateDefaultGPUProfile buildCfg
+    HWProfileCPU _ -> ilpCostModelFromHardware . HWProfileCPU <$> calibrateCPUProfile buildCfg

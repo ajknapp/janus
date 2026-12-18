@@ -11,6 +11,10 @@ module Janus.Examples.Common.CLI
     mkCompileConfig,
     mkCUDACompileConfig,
     mkNativeCUDACompileConfig,
+    applyMachineProfileCPU,
+    applyMachineProfileCUDA,
+    resolveCompileConfigWith,
+    resolveNativeCUDACompileConfigWith,
     ensureOutputDir,
     runTensorWith,
     runTensorMultiWith,
@@ -22,6 +26,11 @@ import Data.Char (isSpace, toLower)
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
 import Janus.Backend.C.Build (CBuildConfig (..), defaultCBuildConfig)
+import Janus.Backend.C.Hardware
+  ( HardwareProfile (..),
+    MachineProfile (..),
+    loadAnyMachineProfileEither,
+  )
 import Janus.Tensor.AD.Reverse
   ( runValueAndGradC,
     runValueAndGradCUDA,
@@ -42,7 +51,8 @@ import Janus.Tensor.Compile
     runTensorMultiIO,
   )
 import Janus.Tensor.Compile.ILP
-  ( aggressiveCPUILPConfig,
+  ( ILPConfig (..),
+    aggressiveCPUILPConfig,
     aggressiveGPUILPConfig,
     defaultCPUILPConfig,
     defaultGPUILPConfig,
@@ -57,6 +67,7 @@ import Janus.Tensor.Lower.CPU (CompileConfig (..), defaultCompileConfig)
 import Janus.Tensor.Lower.CUDA (CUDACompileConfig (..), defaultCUDACompileConfig)
 import Options.Applicative
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory)
+import System.Environment (setEnv)
 import System.FilePath ((</>))
 import Text.Read (readEither)
 
@@ -82,7 +93,8 @@ data CommonOpts = CommonOpts
     optCacheDir :: !FilePath,
     optBackend :: !ExampleBackend,
     optSeed :: !(Maybe Word64),
-    optOptimizer :: !ExampleOpt
+    optOptimizer :: !ExampleOpt,
+    optHwProfile :: !(Maybe FilePath)
   }
   deriving (Eq, Show)
 
@@ -166,6 +178,13 @@ commonOptsParser defaultCacheDir slug =
           <> showDefaultWith renderOpt
           <> help "Janus tensor optimizer (classic, ilp, ilp-fast, or ilp-aggressive)"
       )
+    <*> optional
+      ( strOption
+          ( long "hw-profile"
+              <> metavar "FILE"
+              <> help "Optional measured hardware profile info file (.hw) for the ILP cost model"
+          )
+      )
   where
     renderBackend BackendC = "c"
     renderBackend BackendIO = "io"
@@ -189,7 +208,16 @@ parseCommonOpts slug extraParser = do
               <> progDesc ("Run the Janus '" ++ slug ++ "' example")
               <> header ("janus-example-" ++ slug ++ " — Janus Tensor EDSL example")
           )
-  execParser parserInfo
+  res@(opts, _) <- execParser parserInfo
+  case optHwProfile opts of
+    Nothing -> pure res
+    Just fp -> do
+      eProf <- loadAnyMachineProfileEither fp
+      case eProf of
+        Left err -> ioError (userError ("Failed to load --hw-profile '" ++ fp ++ "': " ++ err))
+        Right _ -> do
+          setEnv "JANUS_HW_PROFILE" fp
+          pure res
 
 -- | Create the C cache directory if needed and return a configured 'CBuildConfig'.
 -- Passes @-ffp-contract=off@ so GCC preserves strict IEEE-754 double rounding
@@ -239,6 +267,51 @@ mkNativeCUDACompileConfig opts =
         OptModeILP -> baseCfg {cudaILPConfig = defaultGPUILPConfig}
         OptModeILPFast -> baseCfg {cudaILPConfig = fastGPUILPConfig}
         OptModeILPAggressive -> baseCfg {cudaILPConfig = aggressiveGPUILPConfig}
+
+-- | Apply a loaded 'MachineProfile' to a CPU 'CompileConfig'.
+applyMachineProfileCPU :: MachineProfile -> CompileConfig -> CompileConfig
+applyMachineProfileCPU mp cfg =
+  let cpu = mpCPU mp
+   in cfg
+        { ccHardwareProfile = cpu,
+          ccILPConfig = (ccILPConfig cfg) {ilpHardwareProfile = HWProfileCPU cpu}
+        }
+
+-- | Apply a loaded 'MachineProfile' to a GPU 'CUDACompileConfig' (if the
+-- profile contains a GPU section).
+applyMachineProfileCUDA :: MachineProfile -> CUDACompileConfig -> CUDACompileConfig
+applyMachineProfileCUDA mp cfg =
+  case mpGPU mp of
+    Nothing -> cfg
+    Just gpu ->
+      cfg
+        { cudaHardwareProfile = gpu,
+          cudaILPConfig = (cudaILPConfig cfg) {ilpHardwareProfile = HWProfileGPU gpu}
+        }
+
+-- | Build a CPU 'CompileConfig', loading 'optHwProfile' if specified.
+resolveCompileConfigWith :: CommonOpts -> IO CompileConfig
+resolveCompileConfigWith opts = do
+  let baseCfg = mkCompileConfig opts
+  case optHwProfile opts of
+    Nothing -> pure baseCfg
+    Just fp -> do
+      eProf <- loadAnyMachineProfileEither fp
+      case eProf of
+        Left err -> ioError (userError ("Failed to load --hw-profile '" ++ fp ++ "': " ++ err))
+        Right mp -> pure (applyMachineProfileCPU mp baseCfg)
+
+-- | Build a native GPU 'CUDACompileConfig', loading 'optHwProfile' if specified.
+resolveNativeCUDACompileConfigWith :: CommonOpts -> IO CUDACompileConfig
+resolveNativeCUDACompileConfigWith opts = do
+  let baseCfg = mkNativeCUDACompileConfig opts
+  case optHwProfile opts of
+    Nothing -> pure baseCfg
+    Just fp -> do
+      eProf <- loadAnyMachineProfileEither fp
+      case eProf of
+        Left err -> ioError (userError ("Failed to load --hw-profile '" ++ fp ++ "': " ++ err))
+        Right mp -> pure (applyMachineProfileCUDA mp baseCfg)
 
 -- | Create the configured output directory if needed and return its path.
 ensureOutputDir :: CommonOpts -> IO FilePath
@@ -290,7 +363,13 @@ runValueAndGradWith ::
   IO (a, VS.Vector a)
 runValueAndGradWith opts bCfg dEnv fn xVec =
   case optBackend opts of
-    BackendC -> runValueAndGradC bCfg (mkCompileConfig opts) dEnv fn xVec
-    BackendIO -> runValueAndGradIO (mkCompileConfig opts) dEnv fn xVec
-    BackendCUDA -> runValueAndGradCUDA bCfg (mkNativeCUDACompileConfig opts) dEnv fn xVec
+    BackendC -> do
+      cfg <- resolveCompileConfigWith opts
+      runValueAndGradC bCfg cfg dEnv fn xVec
+    BackendIO -> do
+      cfg <- resolveCompileConfigWith opts
+      runValueAndGradIO cfg dEnv fn xVec
+    BackendCUDA -> do
+      cfg <- resolveNativeCUDACompileConfigWith opts
+      runValueAndGradCUDA bCfg cfg dEnv fn xVec
     BackendCUDAIO -> runValueAndGradCUDAIO (mkCUDACompileConfig opts) dEnv fn xVec

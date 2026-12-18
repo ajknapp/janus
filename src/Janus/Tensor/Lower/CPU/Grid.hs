@@ -119,9 +119,11 @@ import Janus.Backend.C.Hardware
   ( CPUProfile (..),
     CacheLevel (..),
     HardwareProfile (..),
+    MachineProfile (..),
     MathPrecisionPolicy (..),
     defaultCPUProfile,
     observeDefaultCPUProfile,
+    resolveEnvMachineProfile,
   )
 import Janus.Backend.C.LinuxX86_64 (LinuxX86_64)
 import Janus.Backend.C.Raw (JanusCMT, JanusCT, PortableC)
@@ -5043,12 +5045,15 @@ buildSingleGridHostPortable cfg mTreeOverride dEnv inputSpecs rawNode inPtrArr o
 
 -- | Compile and execute a @Janus.Tensor@ program via single-launch Argobots
 -- CUDA-emulating x86-64 C (1 @.c@ file, 1 @.so@ file, 1 @janus_abt_launch_grid@).
--- | Auto-probe live host 'CPUProfile' (AVX-512/AVX2, core count, L1/L2/L3)
--- when the caller left 'ccHardwareProfile' at the static 'defaultCPUProfile'.
+-- | Auto-probe live host 'CPUProfile' (or load from @JANUS_HW_PROFILE@ when
+-- set) whenever the caller left 'ccHardwareProfile' at static 'defaultCPUProfile'.
 resolveHostCompileConfig :: CompileConfig -> IO CompileConfig
 resolveHostCompileConfig cfg
   | ccHardwareProfile cfg == defaultCPUProfile = do
-      hp <- observeDefaultCPUProfile
+      mEnv <- resolveEnvMachineProfile
+      hp <- case mEnv of
+        Just mp | mpCPU mp /= defaultCPUProfile -> pure (mpCPU mp)
+        _ -> observeDefaultCPUProfile
       let ilp0 = ccILPConfig cfg
           ilp1 =
             if ilpHardwareProfile ilp0 == HWProfileCPU defaultCPUProfile
