@@ -207,13 +207,10 @@ instance (MonadTargetFeatures m) => MonadTargetFeatures (ReaderT r m) where
   askTargetFeature = lift . askTargetFeature
 
 jcTypeQuals :: JCFuncInfo -> [TypeQual]
-jcTypeQuals JCFuncInfo {_jcfiBackend = JC, _jcfiIsLocal = isLocal} =
-  if isLocal
-    then [EscTypeQual "__attribute__((noinline))" noLoc]
-    else []
+jcTypeQuals JCFuncInfo {_jcfiBackend = JC} = []
 jcTypeQuals JCFuncInfo {_jcfiBackend = JCUDA, _jcfiIsLocal = isLocal, _jcfiLaunchBounds = mLb} =
   if isLocal
-    then [TCUDAdevice noLoc, EscTypeQual "__noinline__" noLoc]
+    then [TCUDAdevice noLoc]
     else
       case mLb of
         Nothing -> [TCUDAglobal noLoc]
