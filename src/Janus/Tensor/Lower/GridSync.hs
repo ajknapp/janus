@@ -747,12 +747,16 @@ stStmtsExitState tgt dEnv inits cur stms@(s : rest) =
                   case tgt of
                     STSyncCUDA | sixEvalSize dEnv sh <= 512 ->
                       stDowngradeSlices (stSyncAfterLoc cur (stLocMapFromSet STLocArbitrary (exprReadMTabs bodyE)) IM.empty)
+                    STSyncCPU ->
+                      stDowngradeSlices (stSyncAfterLoc cur (stLocMapFromSet STLocArbitrary (exprReadMTabs bodyE)) IM.empty)
                     _ -> stSyncEmpty
                 STNewRef _ e ->
                   stDowngradeSlices (stSyncAfterLoc cur (stLocMapFromSet STLocArbitrary (exprReadMTabs e)) IM.empty)
                 STWriteRef _ (EReduce _ _ sh _ bodyE) ->
                   case tgt of
                     STSyncCUDA | sixEvalSize dEnv sh <= 512 ->
+                      stDowngradeSlices (stSyncAfterLoc cur (stLocMapFromSet STLocArbitrary (exprReadMTabs bodyE)) IM.empty)
+                    STSyncCPU ->
                       stDowngradeSlices (stSyncAfterLoc cur (stLocMapFromSet STLocArbitrary (exprReadMTabs bodyE)) IM.empty)
                     _ -> stSyncEmpty
                 STWriteRef _ e ->
@@ -775,6 +779,8 @@ stStmtsExitState tgt dEnv inits cur stms@(s : rest) =
                 STReduce _ sh _ bodyE _ ->
                   case tgt of
                     STSyncCUDA | sixEvalSize dEnv sh <= 512 ->
+                      stDowngradeSlices (stSyncAfterLoc cur (stLocMapFromSet STLocArbitrary (exprReadMTabs bodyE)) IM.empty)
+                    STSyncCPU ->
                       stDowngradeSlices (stSyncAfterLoc cur (stLocMapFromSet STLocArbitrary (exprReadMTabs bodyE)) IM.empty)
                     _ -> stSyncEmpty
                 STContractUpdate _ mode sA sB sC _ ->

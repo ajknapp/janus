@@ -27,6 +27,8 @@
 module Janus.Tensor.Compile.Cluster
   ( -- * Foil-Scoped Cluster Bindings & Sub-Ops
     SomeClusterBinding (..),
+    SparsePatchMode (..),
+    SomeSparsePatch (..),
     SomeSeqScanOp (..),
     SeqScanStep (..),
     SomeScatterOp (..),
@@ -38,15 +40,18 @@ module Janus.Tensor.Compile.Cluster
 
     -- * Executable Fused Clusters & CSE-Enforcing Smart Constructors
     FusedCluster (..),
+    mkSparsePatch,
     mkLeafPrologue,
     mkKernelArgPrologue,
     mkSTInit,
     mkClusterFor,
+    mkClusterForWithSparse,
     mkClusterRowLocal,
     mkClusterScanSeq,
     mkClusterAssocScan,
     mkClusterScatter,
     mkClusterContract,
+    mkClusterContractWithSparse,
     mkClusterRunAccum,
     mkClusterRunST,
     mkClusterRunSTMulti,
@@ -99,6 +104,7 @@ import qualified Data.Set as Set
 import qualified Data.Text as Text
 import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (eqT)
+import Unsafe.Coerce (unsafeCoerce)
 import Janus.Backend.C.Hardware (HardwareProfile)
 import Janus.Tensor.Algebra (SomeSemiring, TensorScalar)
 import Janus.Tensor.Compile.CSE
@@ -127,6 +133,13 @@ import Janus.Tensor.Compile.Schedule
     stMultiDirectOutMap,
     stStmtsExtraBytesWithSkip,
   )
+import Janus.Tensor.Compile.SparseIndex
+  ( SomeInvScalar (..),
+    SparsePatchSpec (..),
+    exprMentionsIx,
+    extractSparseTerms,
+    mkZeroExpr,
+  )
 import Janus.Tensor.Compile.Verified
   ( CanonDigest,
     DigestAliases,
@@ -149,6 +162,7 @@ import Janus.Tensor.Foil
     Scope,
     VarRole (..),
     binderExt,
+    binderId,
     dExtFromVoid,
     dExtRefl,
     dExtTrans,
@@ -226,6 +240,38 @@ data SomeClusterBinding (l :: S) where
       cbExpr :: !(RawExpr l a)
     } ->
     SomeClusterBinding l
+
+-- | Update mode for a 'SomeSparsePatch' attached to 'ClusterFor' or 'ClusterContract'.
+data SparsePatchMode
+  = -- | Overwrite target element (used when dense base is identically zero
+    --   and this is the first patch writing to 'spTargetDigest').
+    PatchAssign
+  | -- | Read-modify-write additive update into target element (used when the
+    --   dense base is non-zero or a prior patch already wrote 'spTargetDigest').
+    PatchAddAssign
+  deriving stock (Eq, Ord, Show)
+
+-- | A provably injective, lower-dimensional sparse update executed immediately
+-- after the dense loop of a 'ClusterFor' or 'ClusterContract'.
+--
+-- Lives in its own closed Foil scope @(DExt VoidS lP)@ extending 'VoidS' with
+-- ONLY 'spParamVar' (zero dangling references to dense-loop variables), and
+-- carries a Kiselyov 'CSEd ()' proof.
+data SomeSparsePatch where
+  SomeSparsePatch ::
+    (TensorScalar a, DExt VoidS lP) =>
+    { spTargetDigest :: !Digest,
+      spTargetShape :: !(SIx dst),
+      spParamShape :: !(SIx p),
+      spParamElems :: !Int,
+      spParamVar :: !(Name IxR lP),
+      spTargetIx :: !(RawIx lP dst),
+      spGuard :: !(Maybe (RawExpr lP Bool)),
+      spMode :: !SparsePatchMode,
+      spValExpr :: !(RawExpr lP a),
+      spCSE :: !(CSEd ())
+    } ->
+    SomeSparsePatch
 
 -- | A single sequential scan step inside 'ClusterScanSeq' in scope @l@.
 data SomeSeqScanOp (l :: S) where
@@ -340,6 +386,7 @@ data FusedCluster where
       cfNumElems :: !Int,
       cfIxVar :: !(Name IxR l),
       cfBindings :: ![SomeClusterBinding l],
+      cfSparsePatches :: ![SomeSparsePatch],
       cfCSE :: !(CSEd ())
     } ->
     FusedCluster
@@ -413,6 +460,7 @@ data FusedCluster where
       ccLeafPrologues :: !(IM.IntMap (SomeLeafPrologue a)),
       ccPostBindings :: ![SomeClusterBinding l],
       ccExtraScratchBytes :: !Int,
+      ccSparsePatches :: ![SomeSparsePatch],
       ccCSE :: !(CSEd ())
     } ->
     FusedCluster
@@ -504,6 +552,212 @@ cseBindingsListShallow sc bs =
       w = foldl' (\acc (_, wi) -> cseWitness (cseCombine acc wi)) baseCSEProof pairs
    in (map fst pairs, w)
 
+mkSparsePatch ::
+  (TensorScalar a, Distinct lP, DExt VoidS lP) =>
+  Scope lP ->
+  Digest ->
+  SIx dst ->
+  SIx p ->
+  Int ->
+  Name IxR lP ->
+  RawIx lP dst ->
+  Maybe (RawExpr lP Bool) ->
+  SparsePatchMode ->
+  RawExpr lP a ->
+  SomeSparsePatch
+mkSparsePatch sc dig dstSh pSh pElems pVar tIx mGuard mode valE =
+  let (valE', wVal) = cseAndWitness sc valE
+      (mGuard', wAll) = case mGuard of
+        Nothing -> (Nothing, wVal)
+        Just g ->
+          let (g', wG) = cseAndWitness sc g
+           in (Just g', cseWitness (cseCombine wVal wG))
+   in SomeSparsePatch dig dstSh pSh pElems pVar tIx mGuard' mode valE' wAll
+
+-- | Extract provably injective lower-dimensional sparse patches from leaf
+-- manifest bindings of a 'ClusterFor' or 'ClusterContract'.
+extractBindingsSparsePatches ::
+  forall l dst.
+  (Distinct l, DExt VoidS l) =>
+  DimEnv ->
+  SIx dst ->
+  Name IxR l ->
+  [SomeClusterBinding l] ->
+  ([SomeClusterBinding l], [SomeSparsePatch])
+extractBindingsSparsePatches dEnv sh ixVar bs0 =
+  let usedAfter = suffixFreeSc bs0
+      (_, bsRev, patchesRev) = foldl' step (IM.empty, [], []) (zip bs0 usedAfter)
+      patches = reverse patchesRev
+      bs1 = reverse bsRev
+      bsFin =
+        if null patches
+          then bs1
+          else pruneDeadBinds bs1
+   in (bsFin, patches)
+  where
+    suffixFreeSc :: [SomeClusterBinding l] -> [IS.IntSet]
+    suffixFreeSc [] = []
+    suffixFreeSc [_] = [IS.empty]
+    suffixFreeSc (_ : rest) =
+      let tl = suffixFreeSc rest
+          hd = case (rest, tl) of
+            (SomeClusterBinding _ _ _ _ _ ex : _, nextS : _) ->
+              IS.union nextS (esFreeSc (analyzeExprSummary Map.empty ex))
+            _ -> IS.empty
+       in hd : tl
+
+    isZeroExpr :: forall m a. (TensorScalar a) => RawExpr m a -> Bool
+    isZeroExpr e =
+      case mkZeroExpr @m @a of
+        Just z -> rawExprDigest e == rawExprDigest z
+        Nothing -> False
+
+    resolveInvExpr ::
+      forall m b.
+      (TensorScalar b) =>
+      IM.IntMap (SomeInvScalar l) ->
+      IS.IntSet ->
+      RawExpr m b ->
+      Maybe (RawExpr m b)
+    resolveInvExpr invMap boundSc = goE
+      where
+        goE :: forall s c. (TensorScalar c) => RawExpr s c -> Maybe (RawExpr s c)
+        goE = \case
+          e@(ELit {}) -> Just e
+          e@(EShapeSize {}) -> Just e
+          e@(EScalarVar _ v _)
+            | IS.member (nameId v) boundSc -> Just e
+            | otherwise ->
+                case IM.lookup (nameId v) invMap of
+                  Just (SomeInvScalar (rhs :: RawExpr l r))
+                    | Just Refl <- eqT @c @r -> Just (unsafeCoerce rhs)
+                  _ -> Nothing
+          EOrd _ ix -> mkOrd <$> goIx ix
+          EUnOp _ op x -> mkUnOp op <$> goE x
+          EBinOp _ op x y -> mkBinOp op <$> goE x <*> goE y
+          ECmp _ op x y -> mkCmp op <$> goE x <*> goE y
+          ESelect _ c t f -> mkSelect <$> goE c <*> goE t <*> goE f
+          EIf _ c t f -> mkIf <$> goE c <*> goE t <*> goE f
+          ELet _ b rhs body ->
+            mkLet b <$> goE rhs <*> resolveInvExpr invMap (IS.insert (binderId b) boundSc) body
+          ECast _ x -> mkCast <$> goE x
+          ERealPart _ x -> mkRealPart <$> goE x
+          EImagPart _ x -> mkImagPart <$> goE x
+          EMkComplex _ r i -> mkMkComplex <$> goE r <*> goE i
+          EIndex _ n ix -> mkIndex n <$> goIx ix
+          EReduce _ m s b body -> mkReduce m s b <$> goE body
+          EScalarPrim _ sp args -> mkScalarPrim sp <$> goH args
+          EAnnotate _ at x -> mkAnnotateExpr at <$> goE x
+          EReadSTRef {} -> Nothing
+          EReadMTab _ t s ix -> mkReadMTab t s <$> goIx ix
+          ERunSTScalar {} -> Nothing
+          EGuardedAffine {} -> Nothing
+
+        goH :: forall s ts. HExprArgs s ts -> Maybe (HExprArgs s ts)
+        goH HANil = Just HANil
+        goH (HACons e rest) = HACons <$> goE e <*> goH rest
+
+        goIx :: forall s k. RawIx s k -> Maybe (RawIx s k)
+        goIx = \case
+          RIxPair a b -> RIxPair <$> goIx a <*> goIx b
+          RIxFst p -> RIxFst <$> goIx p
+          RIxSnd p -> RIxSnd <$> goIx p
+          RIxInL s a -> RIxInL s <$> goIx a
+          RIxInR s b -> RIxInR s <$> goIx b
+          RIxTag p a -> RIxTag p <$> goIx a
+          RIxUntag a -> RIxUntag <$> goIx a
+          RIxApplyIso iso a -> RIxApplyIso iso <$> goIx a
+          RIxApplyPrism pr a -> RIxApplyPrism pr <$> goIx a
+          RIxFromOrd s e -> RIxFromOrd s <$> goE e
+          other -> Just other
+
+    maxIdExpr :: forall m c. RawExpr m c -> Int
+    maxIdExpr = \case
+      EScalarVar _ v _ -> nameId v
+      EOrd _ ix -> maxIdIx ix
+      EUnOp _ _ x -> maxIdExpr x
+      EBinOp _ _ x y -> max (maxIdExpr x) (maxIdExpr y)
+      ECmp _ _ x y -> max (maxIdExpr x) (maxIdExpr y)
+      ESelect _ c t f -> max (maxIdExpr c) (max (maxIdExpr t) (maxIdExpr f))
+      EIf _ c t f -> max (maxIdExpr c) (max (maxIdExpr t) (maxIdExpr f))
+      ELet _ b r bd -> max (nameId (nameOf b)) (max (maxIdExpr r) (maxIdExpr bd))
+      ECast _ x -> maxIdExpr x
+      ERealPart _ x -> maxIdExpr x
+      EImagPart _ x -> maxIdExpr x
+      EMkComplex _ r i -> max (maxIdExpr r) (maxIdExpr i)
+      EIndex _ _ ix -> maxIdIx ix
+      EReduce _ _ _ b bd -> max (nameId (nameOf b)) (maxIdExpr bd)
+      EScalarPrim _ _ args -> maxIdH args
+      EAnnotate _ _ x -> maxIdExpr x
+      EReadMTab _ _ _ ix -> maxIdIx ix
+      EGuardedAffine _ _ ix b bd -> max (nameId (nameOf b)) (max (maxIdIx ix) (maxIdExpr bd))
+      _ -> 0
+
+    maxIdH :: forall m ts. HExprArgs m ts -> Int
+    maxIdH HANil = 0
+    maxIdH (HACons e r) = max (maxIdExpr e) (maxIdH r)
+
+    maxIdIx :: forall m k. RawIx m k -> Int
+    maxIdIx = \case
+      RIxVar v _ -> nameId v
+      RIxPair a b -> max (maxIdIx a) (maxIdIx b)
+      RIxFst p -> maxIdIx p
+      RIxSnd p -> maxIdIx p
+      RIxInL _ a -> maxIdIx a
+      RIxInR _ b -> maxIdIx b
+      RIxTag _ a -> maxIdIx a
+      RIxUntag a -> maxIdIx a
+      RIxApplyIso _ a -> maxIdIx a
+      RIxApplyPrism _ a -> maxIdIx a
+      RIxFromOrd _ e -> maxIdExpr e
+      RIxConst {} -> 0
+
+    buildPatch ::
+      forall a.
+      (TensorScalar a) =>
+      Digest ->
+      Bool ->
+      (Int, SparsePatchSpec dst a) ->
+      SomeSparsePatch
+    buildPatch dig baseIsZero (idx, SparsePatchSpec {spsParamShape = pSh, spsParamElems = pEl, spsParamVar = (pVar :: Name IxR lP), spsTargetIx = tIx, spsGuard = mG, spsValExpr = vE}) =
+      let mode = if baseIsZero && idx == 0 then PatchAssign else PatchAddAssign
+          maxUsed = max (nameId pVar) (max (maxIdIx tIx) (max (maxIdExpr vE) (maybe 0 maxIdExpr mG)))
+          scP = unsafeAdvanceScope (sinkScope emptyScope :: Scope lP) (maxUsed + 1)
+       in withDistinctExt (dExtFromVoid @lP) $
+            mkSparsePatch scP dig sh pSh pEl pVar tIx mG mode vE
+
+    step ::
+      (IM.IntMap (SomeInvScalar l), [SomeClusterBinding l], [SomeSparsePatch]) ->
+      (SomeClusterBinding l, IS.IntSet) ->
+      (IM.IntMap (SomeInvScalar l), [SomeClusterBinding l], [SomeSparsePatch])
+    step (invMap, bsAcc, psAcc) (b@(SomeClusterBinding dig sv isMan nEl eb ex), usedLater) =
+      let invMap' =
+            if not (exprMentionsIx (nameId ixVar) ex)
+              then case resolveInvExpr invMap IS.empty ex of
+                Just exRes -> IM.insert (nameId sv) (SomeInvScalar exRes) invMap
+                Nothing -> invMap
+              else invMap
+       in if isMan && not (IS.member (nameId sv) usedLater)
+            then
+              let (baseEx, specs) = extractSparseTerms dEnv sh ixVar invMap ex
+               in if null specs
+                    then (invMap', b : bsAcc, psAcc)
+                    else
+                      let baseIsZero = isZeroExpr baseEx
+                          newPs = map (buildPatch dig baseIsZero) (zip [0 :: Int ..] specs)
+                          b' = SomeClusterBinding dig sv isMan nEl eb baseEx
+                       in (invMap', b' : bsAcc, reverse newPs <> psAcc)
+            else (invMap', b : bsAcc, psAcc)
+
+    pruneDeadBinds :: [SomeClusterBinding l] -> [SomeClusterBinding l]
+    pruneDeadBinds = fst . foldr pruneStep ([], IS.empty)
+      where
+        pruneStep b@(SomeClusterBinding _ sVar isMan _ _ ex) (acc, usedSc) =
+          let sv = nameId sVar
+           in if isMan || IS.member sv usedSc
+                then (b : acc, IS.union (IS.delete sv usedSc) (esFreeSc (analyzeExprSummary Map.empty ex)))
+                else (acc, usedSc)
+
 mkLeafPrologue ::
   (TensorScalar a, Distinct l, DExt VoidS l) =>
   Scope l ->
@@ -549,7 +803,25 @@ mkClusterFor ::
   FusedCluster
 mkClusterFor sc cid sh nEl ixV bs0 =
   let (bs', w) = cseBindingsScoped sc nEl bs0
-   in ClusterFor cid sh nEl ixV bs' w
+   in ClusterFor cid sh nEl ixV bs' [] w
+
+-- | Construct a 'ClusterFor' while extracting any provably injective
+-- lower-dimensional Kronecker / Levi-Civita sparse additive terms into
+-- 'cfSparsePatches' so the dense loop stays branch-free and SIMD-vectorizable.
+mkClusterForWithSparse ::
+  (Distinct l, DExt VoidS l) =>
+  DimEnv ->
+  Scope l ->
+  Int ->
+  SIx i ->
+  Int ->
+  Name IxR l ->
+  [SomeClusterBinding l] ->
+  FusedCluster
+mkClusterForWithSparse dEnv sc cid sh nEl ixV bs0 =
+  let (bs1, patches) = extractBindingsSparsePatches dEnv sh ixV bs0
+      (bs', w) = cseBindingsScoped sc nEl bs1
+   in ClusterFor cid sh nEl ixV bs' patches w
 
 mkClusterRowLocal ::
   (Distinct l, DExt VoidS l) =>
@@ -668,7 +940,44 @@ mkClusterContract ::
   FusedCluster
 mkClusterContract sc cid dig sv man sr spec tr outEl eB ixV prols post0 exB =
   let (post', w) = cseBindingsListShallow sc post0
-   in ClusterContract cid dig sv man sr spec tr outEl eB ixV prols post' exB w
+   in ClusterContract cid dig sv man sr spec tr outEl eB ixV prols post' exB [] w
+
+-- | Construct a 'ClusterContract' while extracting sparse Kronecker / Levi-Civita
+-- updates from post-bindings into 'ccSparsePatches'. When stripping sparse
+-- patches turns the sole post-binding into an identity reference to the
+-- contraction result (and the un-patched contraction itself is not manifest),
+-- collapses the post-binding completely so GEMM writes directly to the output
+-- buffer with zero epilogue loop and zero extra scratch.
+mkClusterContractWithSparse ::
+  forall a i l.
+  (TensorScalar a, Distinct l, DExt VoidS l) =>
+  DimEnv ->
+  Scope l ->
+  Int ->
+  Digest ->
+  Name ScR l ->
+  Bool ->
+  SomeSemiring a ->
+  ContractSpec VoidS i a ->
+  ContractionTree ->
+  Int ->
+  Int ->
+  Name IxR l ->
+  IM.IntMap (SomeLeafPrologue a) ->
+  [SomeClusterBinding l] ->
+  Int ->
+  FusedCluster
+mkClusterContractWithSparse dEnv sc cid dig sv man sr spec tr outEl eB ixV prols post0 exB =
+  let (post1, patches) = extractBindingsSparsePatches dEnv (csOutShape spec) ixV post0
+      (digFin, manFin, postFin) =
+        case (man, post1) of
+          (False, [SomeClusterBinding dOut _ True _ _ (EScalarVar _ v _ :: RawExpr l b)])
+            | nameId v == nameId sv,
+              Just Refl <- eqT @a @b ->
+                (dOut, True, [])
+          _ -> (dig, man, post1)
+      (post', w) = cseBindingsListShallow sc postFin
+   in ClusterContract cid digFin sv manFin sr spec tr outEl eB ixV prols post' exB patches w
 
 mkClusterRunAccum ::
   (TensorScalar a) =>
@@ -832,14 +1141,15 @@ clusterCanonDeps aliases = Set.map (resolveCanonDigest aliases) . clusterDeps al
 clusterRawDeps :: DigestAliases -> FusedCluster -> Set.Set Digest
 clusterRawDeps aliases cl =
   case cl of
-    ClusterFor {cfBindings = bs} -> foldMap bindingDeps bs
+    ClusterFor {cfBindings = bs, cfSparsePatches = patches} ->
+      foldMap bindingDeps bs <> foldMap patchDeps patches
     ClusterRowLocal {crlSteps = stps} -> foldMap (foldMap bindingDeps . rlsBindings) stps
     ClusterScanSeq {cssSteps = steps} -> foldMap stepDeps steps
     ClusterAssocScan {casPreBindings = pre, casInputExpr = inpE, casPostBindings = post, casPostUnpack = mUnp} ->
       foldMap bindingDeps pre <> exprDeps inpE <> foldMap bindingDeps post <> maybe Set.empty (\(_, _, ubs) -> foldMap bindingDeps ubs) mUnp
     ClusterScatter {cscPreBindings = pre, cscScatters = scs} ->
       foldMap bindingDeps pre <> foldMap scatterDeps scs
-    ClusterContract {ccSpec = spec, ccLeafPrologues = prols, ccPostBindings = post} ->
+    ClusterContract {ccSpec = spec, ccLeafPrologues = prols, ccPostBindings = post, ccSparsePatches = patches} ->
       let opDeps =
             foldMap
               ( \(eid, ContractOperand opN _) ->
@@ -848,7 +1158,7 @@ clusterRawDeps aliases cl =
                     Nothing -> nodeDep opN
               )
               (zip [0 ..] (csOperands spec))
-       in opDeps <> foldMap bindingDeps post
+       in opDeps <> foldMap bindingDeps post <> foldMap patchDeps patches
     ClusterRunAccum {craProgram = AccumProgram stms} ->
       foldMap accStmtDeps stms
     ClusterRunST {crstProgram = STProgram stms _, crstInlinedInits = inits, crstPostBindings = post} ->
@@ -871,6 +1181,10 @@ clusterRawDeps aliases cl =
 
     bindingDeps :: SomeClusterBinding l -> Set.Set Digest
     bindingDeps (SomeClusterBinding {cbExpr = e}) = exprDeps e
+
+    patchDeps :: SomeSparsePatch -> Set.Set Digest
+    patchDeps (SomeSparsePatch {spTargetIx = tIx, spGuard = mG, spValExpr = vE}) =
+      ixDeps tIx <> maybe Set.empty exprDeps mG <> exprDeps vE
 
     stepDeps :: SeqScanStep l -> Set.Set Digest
     stepDeps (SeqStepBind b) = bindingDeps b
@@ -967,14 +1281,15 @@ clusterRawDeps aliases cl =
 -- | Collect all external 'NInput' tensor names directly referenced by a cluster.
 clusterInputNames :: DigestAliases -> FusedCluster -> Set.Set Text.Text
 clusterInputNames aliases = \case
-  ClusterFor {cfBindings = bs} -> foldMap bindingIns bs
+  ClusterFor {cfBindings = bs, cfSparsePatches = patches} ->
+    foldMap bindingIns bs <> foldMap patchIns patches
   ClusterRowLocal {crlSteps = stps} -> foldMap (foldMap bindingIns . rlsBindings) stps
   ClusterScanSeq {cssSteps = steps} -> foldMap stepIns steps
   ClusterAssocScan {casPreBindings = pre, casInputExpr = inpE, casPostBindings = post, casPostUnpack = mUnp} ->
     foldMap bindingIns pre <> exprIns inpE <> foldMap bindingIns post <> maybe Set.empty (\(_, _, ubs) -> foldMap bindingIns ubs) mUnp
   ClusterScatter {cscPreBindings = pre, cscScatters = scs} ->
     foldMap bindingIns pre <> foldMap scatterIns scs
-  ClusterContract {ccSpec = spec, ccLeafPrologues = prols, ccPostBindings = post} ->
+  ClusterContract {ccSpec = spec, ccLeafPrologues = prols, ccPostBindings = post, ccSparsePatches = patches} ->
     let opIns =
           foldMap
             ( \(eid, ContractOperand opN _) ->
@@ -983,7 +1298,7 @@ clusterInputNames aliases = \case
                   Nothing -> nodeIns opN
             )
             (zip [0 ..] (csOperands spec))
-     in opIns <> foldMap bindingIns post
+     in opIns <> foldMap bindingIns post <> foldMap patchIns patches
   ClusterRunAccum {craProgram = AccumProgram stms} ->
     foldMap accStmtIns stms
   ClusterRunST {crstProgram = STProgram stms _, crstInlinedInits = inits, crstPostBindings = post} ->
@@ -1013,6 +1328,10 @@ clusterInputNames aliases = \case
 
     bindingIns :: SomeClusterBinding l -> Set.Set Text.Text
     bindingIns (SomeClusterBinding {cbExpr = e}) = exprIns e
+
+    patchIns :: SomeSparsePatch -> Set.Set Text.Text
+    patchIns (SomeSparsePatch {spTargetIx = tIx, spGuard = mG, spValExpr = vE}) =
+      ixIns tIx <> maybe Set.empty exprIns mG <> exprIns vE
 
     stepIns :: SeqScanStep l -> Set.Set Text.Text
     stepIns (SeqStepBind b) = bindingIns b
@@ -1113,8 +1432,8 @@ clusterIsPureForRemat = \case
 
 clusterApproxWork :: FusedCluster -> Double
 clusterApproxWork = \case
-  ClusterFor {cfNumElems = n, cfBindings = bs} ->
-    fromIntegral (max 1 n * max 1 (length bs))
+  ClusterFor {cfNumElems = n, cfBindings = bs, cfSparsePatches = patches} ->
+    fromIntegral (max 1 n * max 1 (length bs) + sum [max 1 (spParamElems p) | p <- patches])
   ClusterRowLocal {crlOuterDim = o, crlInnerDim = i, crlSteps = stps} ->
     fromIntegral (max 1 (o * i) * max 1 (sum (map (length . rlsBindings) stps)))
   ClusterScanSeq {cssNumElems = n, cssSteps = st} ->
@@ -1123,8 +1442,8 @@ clusterApproxWork = \case
     fromIntegral (max 1 n) * 4.0
   ClusterScatter {cscSrcElems = n, cscScatters = scs} ->
     fromIntegral (max 1 n * max 1 (length scs)) * 3.0
-  ClusterContract {ccOutElems = n} ->
-    fromIntegral (max 1 n) * 32.0
+  ClusterContract {ccOutElems = n, ccSparsePatches = patches} ->
+    fromIntegral (max 1 n) * 32.0 + fromIntegral (sum [max 1 (spParamElems p) | p <- patches])
   ClusterRunAccum {craNumElems = n} ->
     fromIntegral (max 1 n) * 4.0
   ClusterRunST {crstNumElems = n} ->
@@ -1452,8 +1771,10 @@ pruneDeadClusterManifests aliases outDigs clusters0 =
         s@(SomeSeqAssocScan {sasDigest = d, sasManifest = m}) ->
           if m && not (isLive d) then s {sasManifest = False} else s
       pruneCl = \case
-        ClusterFor cid sh nEl ixV bs w ->
-          ClusterFor cid sh nEl ixV (pruneDeadForBinds (map pruneBind bs)) w
+        ClusterFor cid sh nEl ixV bs patches w ->
+          let bs' = pruneDeadForBinds (map pruneBind bs)
+              patches' = filter (isLive . spTargetDigest) patches
+           in ClusterFor cid sh nEl ixV bs' patches' w
         ClusterScanSeq cid sh nEl ixV ss w ->
           ClusterScanSeq cid sh nEl ixV (map pruneStep ss) w
         ClusterAssocScan cid mon sh nEl ixV pre inE d sV m eB post mUnp ex w ->
@@ -1463,10 +1784,11 @@ pruneDeadClusterManifests aliases outDigs clusters0 =
            in ClusterAssocScan cid mon sh nEl ixV (map pruneBind pre) inE d sV m' eB post' mUnp' ex w
         ClusterScatter cid sh nEl ixV pre ops w ->
           ClusterScatter cid sh nEl ixV (map pruneBind pre) ops w
-        ClusterContract cid d sV m sr spec tr oEl eB ixV prols post ex w ->
+        ClusterContract cid d sV m sr spec tr oEl eB ixV prols post ex patches w ->
           let post' = map pruneBind post
+              patches' = filter (isLive . spTargetDigest) patches
               m' = m && (isLive d || null post')
-           in ClusterContract cid d sV m' sr spec tr oEl eB ixV prols post' ex w
+           in ClusterContract cid d sV m' sr spec tr oEl eB ixV prols post' ex patches' w
         ClusterRunST cid p d sV m sh nEl eB prog inits ixV post ex w ->
           let post' = map pruneBind post
               m' = m && (isLive d || null post')
@@ -1787,12 +2109,12 @@ cseBindingsScoped sc cfN bs0 =
 
 -- | Re-run Foil-safe intra-cluster sibling CSE on a 'ClusterFor'.
 cseClusterForBindings :: FusedCluster -> FusedCluster
-cseClusterForBindings (ClusterFor cid sh nEl (ixVar :: Name IxR l) bs _) =
+cseClusterForBindings (ClusterFor cid sh nEl (ixVar :: Name IxR l) bs patches _) =
   let maxId = maximum (nameId ixVar : [nameId sVar | SomeClusterBinding _ sVar _ _ _ _ <- bs])
       scL = unsafeAdvanceScope (sinkScope emptyScope :: Scope l) (maxId + 1)
    in withDistinctExt (dExtFromVoid @l) $
         let (bs', w) = cseBindingsScoped scL nEl bs
-         in ClusterFor cid sh nEl ixVar bs' w
+         in ClusterFor cid sh nEl ixVar bs' patches w
 cseClusterForBindings cl = cl
 
 -- | Refine 'ClusterRunST' and 'ClusterRunSTMulti' extra scratchpad sizes once
@@ -1959,13 +2281,13 @@ assignClusterWaves aliases cls = assignW cls Map.empty Map.empty []
   where
     resolveA = resolveDigestKey aliases
     clusterPtInfo rDigs = \case
-      ClusterFor _ _ nElems ixVar bs _ | nElems > 1 ->
+      ClusterFor _ _ nElems ixVar bs patches _ | nElems > 1 && null patches ->
         let locSet =
               Set.filter
                 (\d -> all (\(SomeClusterBinding _ _ _ _ _ e) -> exprReadsDigestOnlyAtVar aliases d ixVar e) bs)
                 rDigs
          in Just (nElems, locSet)
-      ClusterContract {ccOutElems = nOut} | nOut > 1 ->
+      ClusterContract {ccOutElems = nOut, ccSparsePatches = patches} | nOut > 1 && null patches ->
         Just (nOut, Set.empty)
       _ -> Nothing
     assignW [] _ _ acc = reverse acc

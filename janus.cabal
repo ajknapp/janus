@@ -193,6 +193,7 @@ library
                       Janus.Tensor.Compile.Layout
                       Janus.Tensor.Compile.LoopSchedule
                       Janus.Tensor.Compile.Schedule
+                      Janus.Tensor.Compile.SparseIndex
                       Janus.Tensor.Compile.Verified
                       Janus.Tensor.Contract
                       Janus.Tensor.Contract.Hypergraph
@@ -379,8 +380,10 @@ test-suite janus-test
                       Test.Janus.Tensor.Backends
                       Test.Janus.Tensor.Extensions
                       Test.Janus.Tensor.ILP
+                      Test.Janus.Tensor.KeOps
                       Test.Janus.Tensor.Linalg
                       Test.Janus.Tensor.Optimize
+                      Test.Janus.Tensor.SparseIndex
                       Test.Janus.Tensor.OptProps.RefEval
                       Test.Janus.Tensor.OptProps.Verify
                       Test.Janus.Tensor.OptProps.Gen

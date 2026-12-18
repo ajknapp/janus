@@ -51,7 +51,7 @@ import Janus.Tensor.Algebra
     TensorScalar (..),
     TensorSemiring (..),
   )
-import Janus.Tensor.Custom (OutIdx (..))
+import Janus.Tensor.Custom (HExprs (..), OutIdx (..), ScalarPrimSpec (..))
 import Janus.Tensor.Foil (S (VoidS), binderId, nameId)
 import Janus.Tensor.IR
   ( AccumProgram (..),
@@ -59,6 +59,7 @@ import Janus.Tensor.IR
     ContractOperand (..),
     ContractSpec (..),
     Digest,
+    HExprArgs (..),
     HNodeArgs (..),
     MonoidSpec (..),
     RawExpr (..),
@@ -79,11 +80,13 @@ import Janus.Tensor.IR
     iterCtxInputName,
     iterStateInputName,
     iterStepInputName,
+    leviCivitaDimAttrKey,
     nodeIsClosed,
     rawIxShape,
     rawNodeDigest,
     rawNodeShape,
   )
+import Janus.Tensor.Types (lookupPrimAttr)
 import Janus.Tensor.Index
   ( DimEnv,
     DimSpec (..),
@@ -380,8 +383,16 @@ evalExprM env = \case
       else pure (vec VS.! o)
   EReduce _ mon sh b body ->
     evalReduceM env mon sh (binderId b) body
-  EScalarPrim {} ->
-    lift (Left (TrapUnsupported "EScalarPrim"))
+  EScalarPrim _ (ScalarPrimSpec {spLower = lowerFn}) args -> do
+    hVals <- evalHArgs env args
+    pure (runIdentity (lowerFn hVals))
+    where
+      evalHArgs :: forall s ts. RefEnv -> HExprArgs s ts -> RefM (HExprs Identity ts)
+      evalHArgs _ HANil = pure HENil
+      evalHArgs eEnv (HACons ex rest) = do
+        v <- evalExprM eEnv ex
+        r <- evalHArgs eEnv rest
+        pure (HECons (Identity v) r)
   EAnnotate _ _ x -> evalExprM env x
   EReadSTRef _ r -> do
     let rid = nameId r
@@ -440,7 +451,14 @@ exprHasMemOrCtrl = \case
   EMkComplex _ r im -> exprHasMemOrCtrl r || exprHasMemOrCtrl im
   EIndex {} -> True
   EReduce {} -> True
-  EScalarPrim {} -> True
+  EScalarPrim _ sp args ->
+    case lookupPrimAttr leviCivitaDimAttrKey (spAttrs sp) of
+      Just _ -> hArgsHasMemOrCtrl args
+      Nothing -> True
+    where
+      hArgsHasMemOrCtrl :: forall s ts. HExprArgs s ts -> Bool
+      hArgsHasMemOrCtrl HANil = False
+      hArgsHasMemOrCtrl (HACons ex rest) = exprHasMemOrCtrl ex || hArgsHasMemOrCtrl rest
   EAnnotate _ _ x -> exprHasMemOrCtrl x
   EReadSTRef {} -> True
   EReadMTab {} -> True

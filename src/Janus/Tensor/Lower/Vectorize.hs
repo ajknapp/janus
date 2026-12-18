@@ -52,6 +52,12 @@ module Janus.Tensor.Lower.Vectorize
     checkSingleVecExpr,
     exprUsesSplit,
     emitReduceBodyVecStep,
+
+    -- * KeOps-Style 2D Symbolic Kernel Reduction Matcher (Single-RHS & Multi-RHS Block-CG)
+    SKTileSource (..),
+    SKMultiRHS (..),
+    SymbolicKernel2DMatch (..),
+    matchSymbolicKernel2D,
   )
 where
 
@@ -66,8 +72,11 @@ import Data.Maybe (isJust)
 import Data.Ord (Down (..))
 import Data.Proxy (Proxy (..))
 import qualified Data.Set as Set
+import qualified Data.Text as Text
 import Data.Typeable ((:~:) (Refl), Typeable, eqT)
 import Foreign.Ptr (Ptr)
+import Foreign.Storable (Storable (sizeOf))
+import Unsafe.Coerce (unsafeCoerce)
 import GHC.Float (expm1, log1p)
 import GHC.TypeNats (KnownNat, SomeNat (..), natVal, someNatVal)
 import Janus.Command.Cond (CmdCond (..))
@@ -151,6 +160,7 @@ import Janus.Tensor.IR
     rawNodeShape,
     sinkExpr,
     sinkIx,
+    tryCloseNode,
   )
 import Janus.Tensor.Index
   ( DimEnv,
@@ -2132,53 +2142,182 @@ data TopReduceMatch where
     } ->
     TopReduceMatch
 
+-- | Existential helper for lifting a single 'EReduce' out of enclosing pure
+-- unary/binary post-processing (e.g. @sumIx (...) + sn2 * (v ! i)@ or
+-- @eps * (logA - logSumExpIx ...)@).
+data SomeExtractedTopRed where
+  SomeExtractedTopRed ::
+    (TensorScalar r) =>
+    !(MonoidSpec r) ->
+    !(SIx sR) ->
+    !Int ->
+    !(RawExpr m r) ->
+    SomeExtractedTopRed
+
 -- | Match a 'ClusterFor' whose first binding is a top-level 'EReduce' (possibly
--- wrapped in leading 'ELet's from CSE/LICM) with @redDim >= 8@, checking
--- whether its body is SIMD-vectorizable along @redVar@ for CPU SIMD and
--- exposing full metadata for CUDA warp-shuffle \/ block-tree parallel reduction.
+-- wrapped in leading 'ELet's from CSE/LICM and/or pure scalar post-processing
+-- such as @sumIx (...) + sn2 * (v ! i)@ or @eps * (logA - logSumExpIx ...)@)
+-- with @redDim >= 8@, checking whether its body is SIMD-vectorizable along
+-- @redVar@ for CPU SIMD and exposing full metadata for CUDA warp-shuffle \/
+-- block-tree \/ KeOps 2D tiled parallel reduction.
 matchTopReduce ::
   forall l.
   DimEnv ->
   (Digest -> LayoutVecCap) ->
   [SomeClusterBinding l] ->
   Maybe TopReduceMatch
-matchTopReduce dEnv layoutCap = \case
-  (SomeClusterBinding dig sVar isMan _ _ topExpr : postBs) ->
-    peelLets [] topExpr
+matchTopReduce dEnv layoutCap bsAll = case bsAll of
+  (SomeClusterBinding dig sVar isMan nEl eb topExpr : postBs) ->
+    case peelLets [] topExpr of
+      Just m -> Just m
+      Nothing -> peelWrappedLets [] topExpr
     where
+      mkMatch ::
+        forall r m sR.
+        (TensorScalar r) =>
+        [TopReduceLet] ->
+        MonoidSpec r ->
+        SIx sR ->
+        Int ->
+        RawExpr m r ->
+        Digest ->
+        Int ->
+        Bool ->
+        [SomeClusterBinding l] ->
+        Maybe TopReduceMatch
+      mkMatch revLets mon sRed redVarId body rDig rSVar rMan rPostBs =
+        let redDim = sixEvalSize dEnv sRed
+         in if redDim < 8
+              then Nothing
+              else
+                let mOpTag :: Maybe SimdReduceOp
+                    mOpTag = case msFastKind mon of
+                      MonoidFastAdd -> Just SimdRedAdd
+                      MonoidFastMax -> Just SimdRedMax
+                      MonoidFastMin -> Just SimdRedMin
+                      _ -> Nothing
+                    mVecPlan = case mOpTag of
+                      Just _ -> analyzeReduceVec dEnv layoutCap sRed redVarId body
+                      Nothing -> Nothing
+                 in Just
+                      TopReduceMatch
+                        { trPreLets = reverse revLets,
+                          trMonoid = mon,
+                          trElemProxy = Proxy @r,
+                          trRedDim = redDim,
+                          trRedVar = redVarId,
+                          trBody = body,
+                          trDigest = rDig,
+                          trScalarVar = rSVar,
+                          trManifest = rMan,
+                          trPostBindings = rPostBs,
+                          trSimdOp = mOpTag,
+                          trSimdVecPlan = mVecPlan
+                        }
+
       peelLets :: forall m a. (TensorScalar a) => [TopReduceLet] -> RawExpr m a -> Maybe TopReduceMatch
       peelLets revLets = \case
         ELet _ b rhs inner -> peelLets (TopReduceLet (binderId b) rhs : revLets) inner
         EReduce _ mon sRed redVar body ->
+          mkMatch revLets mon sRed (binderId redVar) body dig (nameId sVar) isMan postBs
+        _ -> Nothing
+
+      hasReduceAtLeast :: forall m b. Int -> RawExpr m b -> Bool
+      hasReduceAtLeast thresh = go
+        where
+          goH :: forall s ts. HExprArgs s ts -> Bool
+          goH HANil = False
+          goH (HACons e r) = go e || goH r
+          go :: forall s c. RawExpr s c -> Bool
+          go = \case
+            EReduce _ _ s _ bd -> sixEvalSize dEnv s >= thresh || go bd
+            EUnOp _ _ x -> go x
+            EBinOp _ _ x y -> go x || go y
+            ECmp _ _ x y -> go x || go y
+            ESelect _ c t f -> go c || go t || go f
+            EIf _ c t f -> go c || go t || go f
+            ELet _ _ r bd -> go r || go bd
+            ECast _ x -> go x
+            ERealPart _ x -> go x
+            EImagPart _ x -> go x
+            EMkComplex _ r im -> go r || go im
+            EScalarPrim _ _ args -> goH args
+            EAnnotate _ _ x -> go x
+            ERunSTScalar {} -> True
+            EGuardedAffine _ _ _ _ bd -> go bd
+            _ -> False
+
+      maxScIdExpr :: forall m b. RawExpr m b -> Int
+      maxScIdExpr = go
+        where
+          goH :: forall s ts. HExprArgs s ts -> Int
+          goH HANil = 0
+          goH (HACons e r) = max (go e) (goH r)
+          go :: forall s c. RawExpr s c -> Int
+          go = \case
+            EScalarVar _ v _ -> nameId v
+            EUnOp _ _ x -> go x
+            EBinOp _ _ x y -> max (go x) (go y)
+            ECmp _ _ x y -> max (go x) (go y)
+            ESelect _ c t f -> max (go c) (max (go t) (go f))
+            EIf _ c t f -> max (go c) (max (go t) (go f))
+            ELet _ b r bd -> max (binderId b) (max (go r) (go bd))
+            ECast _ x -> go x
+            ERealPart _ x -> go x
+            EImagPart _ x -> go x
+            EMkComplex _ r im -> max (go r) (go im)
+            EReduce _ _ _ b bd -> max (binderId b) (go bd)
+            EScalarPrim _ _ args -> goH args
+            EAnnotate _ _ x -> go x
+            EGuardedAffine _ _ _ b bd -> max (binderId b) (go bd)
+            _ -> 0
+
+      freshSVarId :: Int
+      freshSVarId =
+        1 + foldl' (\acc (SomeClusterBinding _ sv _ _ _ ex) -> max acc (max (nameId sv) (maxScIdExpr ex))) 0 bsAll
+
+      peelWrappedLets :: forall m a. (TensorScalar a) => [TopReduceLet] -> RawExpr m a -> Maybe TopReduceMatch
+      peelWrappedLets revLets = \case
+        ELet _ b rhs inner
+          | not (hasReduceAtLeast 8 rhs) ->
+              peelWrappedLets (TopReduceLet (binderId b) rhs : revLets) inner
+        expr ->
+          case extractWrap expr of
+            Just (wrappedExpr, SomeExtractedTopRed mon sRed redVarId body) ->
+              let postB = SomeClusterBinding dig sVar isMan nEl eb (unsafeCoerce wrappedExpr :: RawExpr l a)
+               in mkMatch revLets mon sRed redVarId body dig freshSVarId False (postB : postBs)
+            Nothing -> Nothing
+
+      extractWrap ::
+        forall m a.
+        (TensorScalar a) =>
+        RawExpr m a ->
+        Maybe (RawExpr m a, SomeExtractedTopRed)
+      extractWrap = \case
+        EReduce redDig mon sRed redVar body ->
           let redDim = sixEvalSize dEnv sRed
-              redVarId = binderId redVar
-           in if redDim < 8
-                then Nothing
-                else
-                  let mOpTag :: Maybe SimdReduceOp
-                      mOpTag = case msFastKind mon of
-                        MonoidFastAdd -> Just SimdRedAdd
-                        MonoidFastMax -> Just SimdRedMax
-                        MonoidFastMin -> Just SimdRedMin
-                        _ -> Nothing
-                      mVecPlan = case mOpTag of
-                        Just _ -> analyzeReduceVec dEnv layoutCap sRed redVarId body
-                        Nothing -> Nothing
-                   in Just
-                        TopReduceMatch
-                          { trPreLets = reverse revLets,
-                            trMonoid = mon,
-                            trElemProxy = Proxy @a,
-                            trRedDim = redDim,
-                            trRedVar = redVarId,
-                            trBody = body,
-                            trDigest = dig,
-                            trScalarVar = nameId sVar,
-                            trManifest = isMan,
-                            trPostBindings = postBs,
-                            trSimdOp = mOpTag,
-                            trSimdVecPlan = mVecPlan
-                          }
+           in if redDim >= 8 && not (hasReduceAtLeast 8 body)
+                then
+                  let fv :: Name ScR m
+                      fv = unsafeNameInScope freshSVarId
+                   in Just (EScalarVar redDig fv (Text.pack "wred"), SomeExtractedTopRed mon sRed (binderId redVar) body)
+                else Nothing
+        EAnnotate _ at x -> do
+          (x', ex) <- extractWrap x
+          pure (mkAnnotateExpr at x', ex)
+        EUnOp _ op x -> do
+          (x', ex) <- extractWrap x
+          pure (mkUnOp op x', ex)
+        ECast _ x -> do
+          (x', ex) <- extractWrap x
+          pure (mkCast x', ex)
+        EBinOp _ op x y
+          | not (hasReduceAtLeast 8 y) -> do
+              (x', ex) <- extractWrap x
+              pure (mkBinOp op x' y, ex)
+          | not (hasReduceAtLeast 8 x) -> do
+              (y', ex) <- extractWrap y
+              pure (mkBinOp op x y', ex)
         _ -> Nothing
   _ -> Nothing
 
@@ -2499,3 +2638,571 @@ emitReduceBodyVecStep dEnv _ _ allowFMA flatMode redVar cb baseOrd = evalV IM.em
                     evalM (IM.delete vid valEnv) (IM.insert vid vm maskEnv) (IS.insert vid nuVs) body
                   _ -> error "emitReduceBodyVecStep: unsupported ELet type in mask"
           _ -> error "emitReduceBodyVecStep: unexpected Bool RawExpr"
+
+--------------------------------------------------------------------------------
+-- 6. KeOps-Style 2D Symbolic Kernel Reduction Matcher (CPU L1 & CUDA __shared__)
+--------------------------------------------------------------------------------
+
+-- | One @j@-indexed source array to be cooperatively tiled into @__shared__@
+-- memory (CUDA) or L1 stack memory (CPU) during a KeOps 2D symbolic kernel
+-- reduction @forIx @I (\\i -> reduceIx @J (\\j -> F(X_i, Y_j)))@.
+data SKTileSource where
+  SKTileSource ::
+    (TensorScalar b) =>
+    { sktsTabId :: !Int,
+      sktsNode :: !(RawNode VoidS srcIx b),
+      sktsElemProxy :: !(Proxy b),
+      sktsElemBytes :: !Int,
+      sktsBaseOff :: !Int,
+      sktsWidth :: !Int,
+      sktsTileElems :: !Int
+    } ->
+    SKTileSource
+
+-- | Multi-RHS / Block-CG factorization of a symbolic kernel reduction over
+-- @SIxProd I P@: @body(i, j, p) === skmrKernel(i, j) * (V ! (j, p))@, where
+-- @skmrKernel@ is independent of @p@ and evaluated ONCE per @(i, j)@ pair
+-- across all @P@ right-hand sides.
+data SKMultiRHS (a :: Type) where
+  SKMultiRHS ::
+    { skmrNumRHS :: !Int,
+      skmrTiledKernel :: !(RawExpr m a),
+      skmrRawKernel :: !(RawExpr mRaw a),
+      skmrKernelSimdPlan :: !(Maybe ReduceVecPlan),
+      skmrRhsNode :: !(RawNode VoidS vIx a),
+      skmrRhsBaseOff :: !Int,
+      skmrRhsTabId :: !Int
+    } ->
+    SKMultiRHS a
+
+-- | Match result for a KeOps-style 2D symbolic kernel reduction (both
+-- single-RHS @I -> sum_J F(X_i, Y_j)@ and multi-RHS Block-CG
+-- @(I x P) -> sum_J K(X_i, Y_j) * V(j, p)@).
+data SymbolicKernel2DMatch where
+  SymbolicKernel2DMatch ::
+    (TensorScalar a) =>
+    { skPreLets :: ![TopReduceLet],
+      skMonoid :: !(MonoidSpec a),
+      skElemProxy :: !(Proxy a),
+      skNumI :: !Int,
+      skNumJ :: !Int,
+      skNumRHS :: !Int,
+      skTileJ :: !Int,
+      skRedVar :: !Int,
+      skLocalJVar :: !Int,
+      skTileSources :: ![SKTileSource],
+      skTiledBody :: !(RawExpr m a),
+      skRawBody :: !(RawExpr mRaw a),
+      skMultiRHS :: !(Maybe (SKMultiRHS a)),
+      skDigest :: !Digest,
+      skScalarVar :: !Int,
+      skManifest :: !Bool,
+      skPostBindings :: ![SomeClusterBinding lPost],
+      skSimdOp :: !(Maybe SimdReduceOp),
+      skSimdVecPlan :: !(Maybe ReduceVecPlan)
+    } ->
+    SymbolicKernel2DMatch
+
+-- | Recognize a KeOps-style 2D symbolic kernel reduction in a 'ClusterFor':
+--
+-- * Outer domain is either @I@ (single-RHS, @nI >= 16@) or @SIxProd I P@
+--   (multi-RHS Block-CG, @nI >= 16@, @2 <= P <= 32@).
+-- * Inner reduction domain @J@ has @nJ >= 32@.
+-- * Every 'EIndex' inside the reduction body is either:
+--   1. Invariant (mentions neither @ixVar@ nor @redVar@),
+--   2. @i@-only (mentions @ixVar@, never @redVar@), or
+--   3. Contiguous row-major @j@-only (@x ! j@, @x ! (j, d)@ for @D <= 32@, or
+--      @V ! (j, p)@ for @P <= 32@), never mentioning @i@.
+-- * At least one @i@-read (in @preLets@ or @body@) and at least one @j@-read
+--   exist (so tiling @J@ across @B_i@ rows genuinely amortizes global bandwidth).
+-- * Rewrites every tiled @j@-read in @body@ (and in the @p@-invariant kernel
+--   factor when multi-RHS) to 'EReadMTab' targeting a synthetic MTab ID so
+--   CUDA binds it to @__shared__@ memory and CPU binds it to L1 stack memory!
+matchSymbolicKernel2D ::
+  forall l i.
+  DimEnv ->
+  (Digest -> LayoutVecCap) ->
+  SIx i ->
+  Int -> -- nElems
+  Int -> -- ixVarId
+  [SomeClusterBinding l] ->
+  Maybe SymbolicKernel2DMatch
+matchSymbolicKernel2D dEnv layoutCap cfSh nElems ixVarId bindings = do
+  TopReduceMatch preLets mon (pRedA :: Proxy redA) redDim redVar body dig sVar isMan postBs mSimdOp mVecPlan <-
+    matchTopReduce dEnv layoutCap bindings
+  if redDim < 32
+    then Nothing
+    else do
+      -- Determine single-RHS vs multi-RHS geometry from cfSh
+      let mMultiGeom :: Maybe (Int, Int)
+          mMultiGeom = case cfSh of
+            SIxProd sI sP
+              | Just pDim <- sixStaticSize sP,
+                pDim >= 2 && pDim <= 32 ->
+                  let nI0 = sixEvalSize dEnv sI
+                   in if nI0 >= 16 && nI0 * pDim == nElems then Just (nI0, pDim) else Nothing
+            _ -> Nothing
+      -- Check if body mentions multi-RHS axis p = RIxSnd (RIxVar ixVarId)
+      let ixMentionsI :: forall m k. RawIx m k -> Bool
+          ixMentionsI = \case
+            RIxVar v _ -> nameId v == ixVarId
+            RIxFst (RIxVar v _) -> nameId v == ixVarId
+            RIxSnd (RIxVar v _) -> nameId v == ixVarId && not (isJust mMultiGeom)
+            RIxFst p -> ixMentionsI p
+            RIxSnd p -> ixMentionsI p
+            RIxPair a b -> ixMentionsI a || ixMentionsI b
+            RIxInL _ a -> ixMentionsI a
+            RIxInR _ b -> ixMentionsI b
+            RIxTag _ a -> ixMentionsI a
+            RIxUntag a -> ixMentionsI a
+            RIxApplyIso _ a -> ixMentionsI a
+            RIxApplyPrism _ a -> ixMentionsI a
+            RIxFromOrd _ e -> exprMentionsI e
+            RIxConst {} -> False
+
+          exprMentionsI :: forall m b. RawExpr m b -> Bool
+          exprMentionsI = \case
+            EOrd _ ix -> ixMentionsI ix
+            EUnOp _ _ x -> exprMentionsI x
+            EBinOp _ _ x y -> exprMentionsI x || exprMentionsI y
+            ECmp _ _ x y -> exprMentionsI x || exprMentionsI y
+            ESelect _ c t f -> exprMentionsI c || exprMentionsI t || exprMentionsI f
+            EIf _ c t f -> exprMentionsI c || exprMentionsI t || exprMentionsI f
+            ELet _ _ r b -> exprMentionsI r || exprMentionsI b
+            ECast _ x -> exprMentionsI x
+            ERealPart _ x -> exprMentionsI x
+            EImagPart _ x -> exprMentionsI x
+            EMkComplex _ r im -> exprMentionsI r || exprMentionsI im
+            EIndex _ _ ix -> ixMentionsI ix
+            EReduce _ _ _ _ b -> exprMentionsI b
+            EScalarPrim _ _ args -> hMentionsI args
+            EAnnotate _ _ x -> exprMentionsI x
+            EReadMTab _ _ _ ix -> ixMentionsI ix
+            EGuardedAffine _ _ ix _ b -> ixMentionsI ix || exprMentionsI b
+            _ -> False
+            where
+              hMentionsI :: forall m0 ts. HExprArgs m0 ts -> Bool
+              hMentionsI HANil = False
+              hMentionsI (HACons e r) = exprMentionsI e || hMentionsI r
+
+          ixMentionsP :: forall m k. RawIx m k -> Bool
+          ixMentionsP = \case
+            RIxSnd (RIxVar v _) -> nameId v == ixVarId
+            RIxVar v _ -> nameId v == ixVarId -- bare pair mentions both i and p
+            RIxFst (RIxVar v _) | nameId v == ixVarId -> False
+            RIxFst p -> ixMentionsP p
+            RIxSnd p -> ixMentionsP p
+            RIxPair a b -> ixMentionsP a || ixMentionsP b
+            RIxInL _ a -> ixMentionsP a
+            RIxInR _ b -> ixMentionsP b
+            RIxTag _ a -> ixMentionsP a
+            RIxUntag a -> ixMentionsP a
+            RIxApplyIso _ a -> ixMentionsP a
+            RIxApplyPrism _ a -> ixMentionsP a
+            RIxFromOrd _ e -> exprMentionsP e
+            RIxConst {} -> False
+
+          exprMentionsP :: forall m b. RawExpr m b -> Bool
+          exprMentionsP = \case
+            EOrd _ ix -> ixMentionsP ix
+            EUnOp _ _ x -> exprMentionsP x
+            EBinOp _ _ x y -> exprMentionsP x || exprMentionsP y
+            ECmp _ _ x y -> exprMentionsP x || exprMentionsP y
+            ESelect _ c t f -> exprMentionsP c || exprMentionsP t || exprMentionsP f
+            EIf _ c t f -> exprMentionsP c || exprMentionsP t || exprMentionsP f
+            ELet _ _ r b -> exprMentionsP r || exprMentionsP b
+            ECast _ x -> exprMentionsP x
+            ERealPart _ x -> exprMentionsP x
+            EImagPart _ x -> exprMentionsP x
+            EMkComplex _ r im -> exprMentionsP r || exprMentionsP im
+            EIndex _ _ ix -> ixMentionsP ix
+            EReduce _ _ _ _ b -> exprMentionsP b
+            EScalarPrim _ _ args -> hMentionsP args
+            EAnnotate _ _ x -> exprMentionsP x
+            EReadMTab _ _ _ ix -> ixMentionsP ix
+            EGuardedAffine _ _ ix _ b -> ixMentionsP ix || exprMentionsP b
+            _ -> False
+            where
+              hMentionsP :: forall m0 ts. HExprArgs m0 ts -> Bool
+              hMentionsP HANil = False
+              hMentionsP (HACons e r) = exprMentionsP e || hMentionsP r
+
+          ixMentionsJ :: forall m k. RawIx m k -> Bool
+          ixMentionsJ = \case
+            RIxVar v _ -> nameId v == redVar
+            RIxFst p -> ixMentionsJ p
+            RIxSnd p -> ixMentionsJ p
+            RIxPair a b -> ixMentionsJ a || ixMentionsJ b
+            RIxInL _ a -> ixMentionsJ a
+            RIxInR _ b -> ixMentionsJ b
+            RIxTag _ a -> ixMentionsJ a
+            RIxUntag a -> ixMentionsJ a
+            RIxApplyIso _ a -> ixMentionsJ a
+            RIxApplyPrism _ a -> ixMentionsJ a
+            RIxFromOrd _ e -> exprMentionsJ e
+            RIxConst {} -> False
+
+          exprMentionsJ :: forall m b. RawExpr m b -> Bool
+          exprMentionsJ = \case
+            EOrd _ ix -> ixMentionsJ ix
+            EUnOp _ _ x -> exprMentionsJ x
+            EBinOp _ _ x y -> exprMentionsJ x || exprMentionsJ y
+            ECmp _ _ x y -> exprMentionsJ x || exprMentionsJ y
+            ESelect _ c t f -> exprMentionsJ c || exprMentionsJ t || exprMentionsJ f
+            EIf _ c t f -> exprMentionsJ c || exprMentionsJ t || exprMentionsJ f
+            ELet _ _ r b -> exprMentionsJ r || exprMentionsJ b
+            ECast _ x -> exprMentionsJ x
+            ERealPart _ x -> exprMentionsJ x
+            EImagPart _ x -> exprMentionsJ x
+            EMkComplex _ r im -> exprMentionsJ r || exprMentionsJ im
+            EIndex _ _ ix -> ixMentionsJ ix
+            EReduce _ _ _ b bd -> binderId b /= redVar && exprMentionsJ bd
+            EScalarPrim _ _ args -> hMentionsJ args
+            EAnnotate _ _ x -> exprMentionsJ x
+            EReadMTab _ _ _ ix -> ixMentionsJ ix
+            EGuardedAffine _ _ ix b bd -> ixMentionsJ ix || (binderId b /= redVar && exprMentionsJ bd)
+            _ -> False
+            where
+              hMentionsJ :: forall m0 ts. HExprArgs m0 ts -> Bool
+              hMentionsJ HANil = False
+              hMentionsJ (HACons e r) = exprMentionsJ e || hMentionsJ r
+
+          isExactJ :: forall m k. RawIx m k -> Bool
+          isExactJ = \case
+            RIxVar v _ -> nameId v == redVar
+            RIxTag _ a -> isExactJ a
+            RIxUntag a -> isExactJ a
+            RIxFromOrd _ (EOrd _ a) -> isExactJ a
+            _ -> False
+
+          isExactP :: forall m k. RawIx m k -> Bool
+          isExactP = \case
+            RIxSnd (RIxVar v _) -> nameId v == ixVarId
+            RIxTag _ a -> isExactP a
+            RIxUntag a -> isExactP a
+            RIxFromOrd _ (EOrd _ a) -> isExactP a
+            _ -> False
+
+          -- Peel leading IxSum / Tag wrappers from an index expression to get
+          -- @(flatElemBaseOffset, innerIx)@ so slices inside packed 'IxSum'
+          -- contexts/states (e.g. 'iterateStepC' / 'blockCGStepMatrixFree')
+          -- tile and SIMD-vectorize with zero copies!
+          peelSumOffset :: forall m k. RawIx m k -> (Int, SomeRawIx m)
+          peelSumOffset = \case
+            RIxInL _ a -> peelSumOffset a
+            RIxInR sa b ->
+              let (off, inner) = peelSumOffset b
+               in (sixEvalSize dEnv sa + off, inner)
+            RIxTag _ a -> peelSumOffset a
+            RIxUntag a -> peelSumOffset a
+            ix -> (0, SomeRawIx ix)
+
+          -- Try to factor @body@ into @(kFactor(i, j), vNode, rhsBaseOff)@ where
+          -- @body === kFactor * (vNode ! (baseOff + j * P + p))@ and @kFactor@ does not mention @p@.
+          extractMultiRHS ::
+            forall m.
+            Int ->
+            RawExpr m redA ->
+            Maybe (RawExpr m redA, SomeClosedNode redA, Int)
+          extractMultiRHS pDim = goM
+            where
+              isRhsRead :: forall s. RawExpr s redA -> Maybe (SomeClosedNode redA, Int)
+              isRhsRead = \case
+                EAnnotate _ _ x -> isRhsRead x
+                EIndex _ nd ix
+                  | Just closedNd <- tryCloseNode nd,
+                    layoutCap (rawNodeDigest closedNd) == LVCContig,
+                    (baseOff, SomeRawIx (RIxPair jIx pIx)) <- peelSumOffset ix,
+                    isExactJ jIx,
+                    isExactP pIx,
+                    sixStaticSize (rawIxShape pIx) == Just pDim ->
+                      Just (SomeClosedNode closedNd, baseOff)
+                _ -> Nothing
+
+              goM :: forall s. RawExpr s redA -> Maybe (RawExpr s redA, SomeClosedNode redA, Int)
+              goM = \case
+                EAnnotate _ at x -> do
+                  (k, v, off) <- goM x
+                  pure (mkAnnotateExpr at k, v, off)
+                ELet _ lb rhs inner
+                  | not (exprMentionsP rhs) -> do
+                      (kIn, v, off) <- goM inner
+                      pure (mkLet lb rhs kIn, v, off)
+                EBinOp _ BMul x y
+                  | Just (v, off) <- isRhsRead y,
+                    not (exprMentionsP x) ->
+                      Just (x, v, off)
+                  | Just (v, off) <- isRhsRead x,
+                    not (exprMentionsP y) ->
+                      Just (y, v, off)
+                _ -> Nothing
+
+      -- Decide whether we are in Multi-RHS mode or Single-RHS mode
+      let preLetsCleanOfP = all (\(TopReduceLet _ rhs) -> not (exprMentionsP rhs)) preLets
+          mMultiFactored =
+            case mMultiGeom of
+              Just (nI0, pDim)
+                | msFastKind mon == MonoidFastAdd,
+                  preLetsCleanOfP,
+                  Just (kRaw, SomeClosedNode vClosed, vOff) <- extractMultiRHS pDim body ->
+                    Just (nI0, pDim, kRaw, SomeClosedNode vClosed, vOff)
+              _ -> Nothing
+          (nI, nP) = case mMultiFactored of
+            Just (nI0, pDim, _, _, _) -> (nI0, pDim)
+            Nothing -> (nElems, 1)
+      if nI < 16
+        then Nothing
+        else do
+          -- Collect all j-only EIndex sources and verify no joint (i, j) reads exist!
+          let -- Source map keyed by (Digest, baseOff, width) -> (tabId, SKTileSource with placeholder tileJ=1)
+              -- First pass: collect unique j-sources & validate every EIndex in body.
+              collectExpr ::
+                forall m b.
+                RawExpr m b ->
+                (Bool, Bool, Map.Map (Digest, Int, Int) (Int, SKTileSource)) ->
+                (Bool, Bool, Map.Map (Digest, Int, Int) (Int, SKTileSource))
+              collectExpr _ st@(False, _, _) = st
+              collectExpr ex st@(True, hasI, srcMap) = case ex of
+                ELit {} -> st
+                EScalarVar {} -> st
+                EShapeSize {} -> st
+                EOrd _ ix ->
+                  -- Allow EOrd on i or j (pure index arithmetic), forbid bare pair when multi-RHS
+                  let uI = ixMentionsI ix
+                      _ = uI
+                   in (True, hasI || uI, srcMap)
+                EUnOp _ _ x -> collectExpr x st
+                EBinOp _ _ x y -> collectExpr y (collectExpr x st)
+                ECmp _ _ x y -> collectExpr y (collectExpr x st)
+                ESelect _ c t f -> collectExpr f (collectExpr t (collectExpr c st))
+                EIf _ c t f -> collectExpr f (collectExpr t (collectExpr c st))
+                ELet _ _ r b -> collectExpr b (collectExpr r st)
+                ECast _ x -> collectExpr x st
+                ERealPart _ x -> collectExpr x st
+                EImagPart _ x -> collectExpr x st
+                EMkComplex _ r im -> collectExpr im (collectExpr r st)
+                EScalarPrim _ _ args -> collectH args st
+                EAnnotate _ _ x -> collectExpr x st
+                EReduce _ _ s _ bd ->
+                  -- Allow small inner reductions (e.g. feature dot/norm over D <= 32), reject huge nested reductions
+                  if sixEvalSize dEnv s <= 32
+                    then collectExpr bd st
+                    else (False, hasI, srcMap)
+                EReadSTRef {} -> (False, hasI, srcMap)
+                EReadMTab {} -> (False, hasI, srcMap)
+                ERunSTScalar {} -> (False, hasI, srcMap)
+                EGuardedAffine {} -> (False, hasI, srcMap)
+                EIndex _ (nd :: RawNode m srcK elemB) ix ->
+                  let uI = ixMentionsI ix
+                      uJ = ixMentionsJ ix
+                   in if uI && uJ
+                        then (False, hasI, srcMap) -- materialized I x J matrix!
+                        else
+                          if not uJ
+                            then (True, hasI || uI, srcMap)
+                            else
+                              -- j-only EIndex: must be closed, row-major, and either 1D @j@ or 2D @(j, c)@ with static width <= 32!
+                              case tryCloseNode nd of
+                                Nothing -> (False, hasI, srcMap)
+                                Just closedNd
+                                  | layoutCap (rawNodeDigest closedNd) /= LVCContig -> (False, hasI, srcMap)
+                                  | otherwise ->
+                                      case classifyJRead ix of
+                                        Nothing -> (False, hasI, srcMap)
+                                        Just (baseOff, w) ->
+                                          let key = (rawNodeDigest closedNd, baseOff, w)
+                                              srcMap' =
+                                                if Map.member key srcMap
+                                                  then srcMap
+                                                  else
+                                                    let idx = Map.size srcMap
+                                                        eb = sizeOf (undefined :: elemB)
+                                                     in Map.insert key (idx, SKTileSource idx closedNd (Proxy @elemB) eb baseOff w w) srcMap
+                                           in (True, hasI, srcMap')
+
+              collectH ::
+                forall m ts.
+                HExprArgs m ts ->
+                (Bool, Bool, Map.Map (Digest, Int, Int) (Int, SKTileSource)) ->
+                (Bool, Bool, Map.Map (Digest, Int, Int) (Int, SKTileSource))
+              collectH HANil st = st
+              collectH (HACons e rest) st = collectH rest (collectExpr e st)
+
+              classifyJRead :: forall m srcK. RawIx m srcK -> Maybe (Int, Int)
+              classifyJRead ix =
+                case peelSumOffset ix of
+                  (baseOff, SomeRawIx ix1) | isExactJ ix1 -> Just (baseOff, 1)
+                  (baseOff, SomeRawIx (RIxPair jIx cIx))
+                    | isExactJ jIx,
+                      not (ixMentionsJ cIx),
+                      not (ixMentionsI cIx),
+                      Just w <- sixStaticSize (rawIxShape cIx),
+                      w >= 1 && w <= 32 ->
+                        Just (baseOff, w)
+                  _ -> Nothing
+
+              preHasI = any (\(TopReduceLet _ rhs) -> exprMentionsI rhs) preLets
+              (okBody, bodyHasI, rawSrcMap) = collectExpr body (True, preHasI, Map.empty)
+          if not okBody || not bodyHasI || Map.null rawSrcMap
+            then Nothing
+            else do
+              -- Compute shared/L1 tile size B_j in {64, 32, 16} fitting inside 16 KB
+              let bytesPerJ = sum [sktsWidth s * sktsElemBytes s | (_, s) <- Map.elems rawSrcMap]
+                  pickTileJ
+                    | bytesPerJ <= 0 = Nothing
+                    | 64 * bytesPerJ <= 16384 = Just 64
+                    | 32 * bytesPerJ <= 16384 = Just 32
+                    | 16 * bytesPerJ <= 16384 = Just 16
+                    | otherwise = Nothing
+              tileJ <- pickTileJ
+              -- Allocate collision-free localJVar and synthetic MTab IDs
+              let maxIdExpr :: forall m b. RawExpr m b -> Int
+                  maxIdExpr = go
+                    where
+                      goH :: forall s ts. HExprArgs s ts -> Int
+                      goH HANil = 0
+                      goH (HACons e r) = max (go e) (goH r)
+                      goIx :: forall s k. RawIx s k -> Int
+                      goIx = \case
+                        RIxVar v _ -> nameId v
+                        RIxPair a b -> max (goIx a) (goIx b)
+                        RIxFst p -> goIx p
+                        RIxSnd p -> goIx p
+                        RIxInL _ a -> goIx a
+                        RIxInR _ b -> goIx b
+                        RIxTag _ a -> goIx a
+                        RIxUntag a -> goIx a
+                        RIxApplyIso _ a -> goIx a
+                        RIxApplyPrism _ a -> goIx a
+                        RIxFromOrd _ e -> go e
+                        RIxConst {} -> 0
+                      go :: forall s c. RawExpr s c -> Int
+                      go = \case
+                        EScalarVar _ v _ -> nameId v
+                        EOrd _ ix -> goIx ix
+                        EUnOp _ _ x -> go x
+                        EBinOp _ _ x y -> max (go x) (go y)
+                        ECmp _ _ x y -> max (go x) (go y)
+                        ESelect _ c t f -> max (go c) (max (go t) (go f))
+                        EIf _ c t f -> max (go c) (max (go t) (go f))
+                        ELet _ b r bd -> max (binderId b) (max (go r) (go bd))
+                        ECast _ x -> go x
+                        ERealPart _ x -> go x
+                        EImagPart _ x -> go x
+                        EMkComplex _ r im -> max (go r) (go im)
+                        EIndex _ _ ix -> goIx ix
+                        EReduce _ _ _ b bd -> max (binderId b) (go bd)
+                        EScalarPrim _ _ args -> goH args
+                        EAnnotate _ _ x -> go x
+                        EReadMTab _ t _ ix -> max (nameId t) (goIx ix)
+                        EGuardedAffine _ _ ix b bd -> max (binderId b) (max (goIx ix) (go bd))
+                        _ -> 0
+                  maxUsed =
+                    max
+                      (max ixVarId (max redVar sVar))
+                      ( max
+                          (maxIdExpr body)
+                          ( foldl'
+                              (\acc (SomeClusterBinding _ sv _ _ _ ex) -> max acc (max (nameId sv) (maxIdExpr ex)))
+                              (foldl' (\acc (TopReduceLet vid rhs) -> max acc (max vid (maxIdExpr rhs))) 0 preLets)
+                              bindings
+                          )
+                      )
+                  localJVar = maxUsed + 1
+                  tabBase = maxUsed + 2
+                  -- Finalize tile sources with real tabIds and tileElems = tileJ * width
+                  orderedRaw = sortOn fst (Map.elems rawSrcMap)
+                  finalSources =
+                    [ SKTileSource (tabBase + idx) nd pB eb off w (tileJ * w)
+                      | (idx, SKTileSource _ nd pB eb off w _) <- orderedRaw
+                    ]
+                  keyToTabId =
+                    Map.fromList
+                      [ ((rawNodeDigest nd, off, w), tabBase + idx)
+                        | (idx, SKTileSource _ nd _ _ off w _) <- orderedRaw
+                      ]
+              -- Rewrite j-reads in an expression into EReadMTab at localJVar
+              case someNatVal (fromIntegral tileJ) of
+                SomeNat pTileJ ->
+                  let tileJSh = SIxFin pTileJ
+                      rwExpr :: forall m b. (TensorScalar b) => RawExpr m b -> RawExpr m b
+                      rwExpr = \case
+                        EUnOp _ op x -> mkUnOp op (rwExpr x)
+                        EBinOp _ op x y -> mkBinOp op (rwExpr x) (rwExpr y)
+                        ECmp _ op x y -> mkCmp op (rwExpr x) (rwExpr y)
+                        ESelect _ c t f -> mkSelect (rwExpr c) (rwExpr t) (rwExpr f)
+                        EIf _ c t f -> mkIf (rwExpr c) (rwExpr t) (rwExpr f)
+                        ELet _ b r bd -> mkLet b (rwExpr r) (rwExpr bd)
+                        ECast _ x -> mkCast (rwExpr x)
+                        ERealPart _ x -> mkRealPart (rwExpr x)
+                        EImagPart _ x -> mkImagPart (rwExpr x)
+                        EMkComplex _ r im -> mkMkComplex (rwExpr r) (rwExpr im)
+                        EReduce _ m s b bd -> mkReduce m s b (rwExpr bd)
+                        EScalarPrim _ sp args -> mkScalarPrim sp (rwH args)
+                        EAnnotate _ at x -> mkAnnotateExpr at (rwExpr x)
+                        e@(EIndex _ (nd :: RawNode m srcK b) ix) ->
+                          case tryCloseNode nd of
+                            Just closedNd
+                              | ixMentionsJ ix ->
+                                  let localJIx = RIxVar (unsafeNameInScope localJVar) tileJSh
+                                   in case peelSumOffset ix of
+                                        (baseOff, SomeRawIx ix1)
+                                          | isExactJ ix1,
+                                            Just tid <- Map.lookup (rawNodeDigest closedNd, baseOff, 1) keyToTabId ->
+                                              mkReadMTab (unsafeNameInScope tid) tileJSh localJIx
+                                        (baseOff, SomeRawIx (RIxPair jIx cIx))
+                                          | isExactJ jIx,
+                                            let sC = rawIxShape cIx,
+                                            Just w <- sixStaticSize sC,
+                                            Just tid <- Map.lookup (rawNodeDigest closedNd, baseOff, w) keyToTabId ->
+                                              mkReadMTab (unsafeNameInScope tid) (SIxProd tileJSh sC) (RIxPair localJIx cIx)
+                                        _ -> e
+                            _ -> e
+                        other -> other
+
+                      rwH :: forall m ts. HExprArgs m ts -> HExprArgs m ts
+                      rwH HANil = HANil
+                      rwH (HACons e r) = HACons (rwExpr e) (rwH r)
+
+                      tiledBody = rwExpr body
+                      mMultiSpec =
+                        case mMultiFactored of
+                          Just (_, pDim, kRaw, SomeClosedNode vClosed, vOff) ->
+                            case Map.lookup (rawNodeDigest vClosed, vOff, pDim) keyToTabId of
+                              Just vTabId ->
+                                let tiledK = rwExpr kRaw
+                                    kSimd =
+                                      case someNatVal (fromIntegral redDim) of
+                                        SomeNat pRed ->
+                                          analyzeReduceVec dEnv layoutCap (SIxFin pRed) redVar kRaw
+                                 in Just (SKMultiRHS pDim tiledK kRaw kSimd vClosed vOff vTabId)
+                              Nothing -> Nothing
+                          Nothing -> Nothing
+                   in Just
+                        SymbolicKernel2DMatch
+                          { skPreLets = preLets,
+                            skMonoid = mon,
+                            skElemProxy = pRedA,
+                            skNumI = nI,
+                            skNumJ = redDim,
+                            skNumRHS = nP,
+                            skTileJ = tileJ,
+                            skRedVar = redVar,
+                            skLocalJVar = localJVar,
+                            skTileSources = finalSources,
+                            skTiledBody = tiledBody,
+                            skRawBody = body,
+                            skMultiRHS = mMultiSpec,
+                            skDigest = dig,
+                            skScalarVar = sVar,
+                            skManifest = isMan,
+                            skPostBindings = postBs,
+                            skSimdOp = mSimdOp,
+                            skSimdVecPlan = mVecPlan
+                          }
+
+data SomeClosedNode (a :: Type) where
+  SomeClosedNode :: !(RawNode VoidS k a) -> SomeClosedNode a
+
+data SomeRawIx m where
+  SomeRawIx :: !(RawIx m k) -> SomeRawIx m

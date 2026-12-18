@@ -83,6 +83,7 @@ import Janus.Tensor
     ind,
     iterateStepsWithCtx,
     ixOrd,
+    kronecker,
     lit,
     logdetAndInvQuadForm,
     quotT,
@@ -235,7 +236,7 @@ rbfKernelMatrix xTrain (GPParams (ADExpr logLen) (ADExpr logSigF) (ADExpr logSig
    in forIx @(IxProd TrainIx TrainIx) $ \(IxPair i j) ->
         let d = (xTrain ! i) - (xTrain ! j)
             kVal = sf2 * exp (-0.5 * d * d * invEll2)
-         in kVal + select (ixOrd i .== ixOrd j) sn2 0.0
+         in kVal + sn2 * kronecker i j
 
 -- | Exact GP negative marginal log-likelihood:
 -- @0.5 * (y^T K^{-1} y + log |K| + N log(2*pi))@ via fused 'logdetAndInvQuadForm'.

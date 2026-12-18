@@ -69,6 +69,7 @@ import Janus.Tensor.Compile.Cluster
     SomeLeafPrologue (..),
     SomeScatterOp (..),
     SomeSeqScanOp (..),
+    SomeSparsePatch (..),
     clusterDeps,
     clusterId,
     clusterManifestOutputs,
@@ -428,7 +429,7 @@ estimateOneCluster ::
   FusedCluster ->
   ClusterEst
 estimateOneCluster hw isExecGrid usePar dEnv plan = \case
-  ClusterFor {cfId = cid, cfNumElems = nEl, cfBindings = bs} ->
+  ClusterFor {cfId = cid, cfNumElems = nEl, cfBindings = bs, cfSparsePatches = patches} ->
     let (flPer, trPer, hasWhile, hasRed, eTag0, eb0, rp) = bindingsSummary dEnv bs
         eb = max 1 (if eb0 == 0 then 8 else eb0)
         eTag = if Text.null eTag0 then (if eb <= 4 then "f32" else "f64") else eTag0
@@ -443,7 +444,8 @@ estimateOneCluster hw isExecGrid usePar dEnv plan = \case
             else n
         isPar = usePar && (effParN >= 1024 || (effParN >= 64 && (trPer > 0.0 || hasWhile || flPer >= 32.0)))
         (stdPeak, trPeak) = effComputePeaks hw isPar effParN eTag eb False hasWhile
-        stdFl = max 0.0 (flPer - trPer) * nD
+        patchElems = fromIntegral (sum [max 1 (spParamElems p) | p <- patches]) :: Double
+        stdFl = max 0.0 (flPer - trPer) * nD + patchElems * 2.0
         trFl = trPer * nD
         compT = stdFl / stdPeak + trFl / trPeak
         nDistinctIn = Map.size (rpExtReads rp)
@@ -455,7 +457,8 @@ estimateOneCluster hw isExecGrid usePar dEnv plan = \case
               | b <- bs,
                 cbManifest b
             ]
-        totBytes = readB + writeB
+        patchB = 2.0 * patchElems * fromIntegral eb
+        totBytes = readB + writeB + patchB
         baseBw = effBandwidth hw isPar effParN (round (min 1.0e9 totBytes))
         effBw = if rpHasSwap rp then baseBw * hardwareTransposeBwRatio hw else baseBw
         memT = totBytes / max 1.0e6 effBw
@@ -547,7 +550,7 @@ estimateOneCluster hw isExecGrid usePar dEnv plan = \case
         memT = totBytes / max 1.0e6 (effBandwidth hw isPar n (round (min 1.0e9 totBytes)))
      in ClusterEst cid compT memT 0.0 (smoothRoofline compT memT) (nD * (preFl + scFl)) totBytes
 
-  ClusterContract {ccId = cid, ccSpec = (_ :: ContractSpec VoidS i a), ccTree = tree, ccOutElems = outEl, ccElemBytes = eb, ccLeafPrologues = prols, ccPostBindings = postBs} ->
+  ClusterContract {ccId = cid, ccSpec = (_ :: ContractSpec VoidS i a), ccTree = tree, ccOutElems = outEl, ccElemBytes = eb, ccLeafPrologues = prols, ccPostBindings = postBs, ccSparsePatches = patches} ->
     let eTag = scalarName (Proxy @a)
         nOut = max 1 outEl
         steps = collectBinarySteps tree
@@ -582,11 +585,14 @@ estimateOneCluster hw isExecGrid usePar dEnv plan = \case
               | SomeLeafPrologue {lpShape = lpsh, lpExpr = lpe} <- IM.elems prols
             ]
         (stdP, trP) = effComputePeaks hw (usePar && nOut >= 1024) nOut eTag eb False False
-        extraCompT = (fromIntegral nOut * max 0.0 (postFlPer - postTrPer) + prolFl) / stdP + (fromIntegral nOut * postTrPer) / trP
+        patchElems = fromIntegral (sum [max 1 (spParamElems p) | p <- patches]) :: Double
+        patchFl = patchElems * 2.0
+        patchB = 2.0 * patchElems * fromIntegral (max 1 eb)
+        extraCompT = (fromIntegral nOut * max 0.0 (postFlPer - postTrPer) + prolFl + patchFl) / stdP + (fromIntegral nOut * postTrPer) / trP
         compT = sum [c | (c, _, _, _) <- stepRes] + extraCompT
         memT = sum [m | (_, m, _, _) <- stepRes]
-        totFl = sum [f | (_, _, f, _) <- stepRes] + fromIntegral nOut * postFlPer + prolFl
-        totB = sum [b | (_, _, _, b) <- stepRes]
+        totFl = sum [f | (_, _, f, _) <- stepRes] + fromIntegral nOut * postFlPer + prolFl + patchFl
+        totB = sum [b | (_, _, _, b) <- stepRes] + patchB
         barOh = fromIntegral (max 0 (length steps - 1)) * hardwareBarrierLatencySec hw
         totT = sum [smoothRoofline c m | (c, m, _, _) <- stepRes] + extraCompT + barOh
      in ClusterEst cid compT memT barOh totT totFl totB

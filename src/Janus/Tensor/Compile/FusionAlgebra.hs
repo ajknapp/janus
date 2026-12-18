@@ -887,7 +887,7 @@ materializeAssocScanUnpack
         casExtraScratchBytes = exB
       }
     )
-  cl2@(ClusterFor {cfShape = cfSh2, cfIxVar = (ixVar2 :: Name IxR l2), cfBindings = bs2}) =
+  cl2@(ClusterFor {cfShape = cfSh2, cfIxVar = (ixVar2 :: Name IxR l2), cfBindings = bs2, cfSparsePatches = []}) =
     let resolveA = resolveDigestKey aliases
         scanCanon = resolveA scanDig
         sVarClashes = any (\(SomeClusterBinding _ sv _ _ _ _) -> nameId sv == nameId sVar) bs2

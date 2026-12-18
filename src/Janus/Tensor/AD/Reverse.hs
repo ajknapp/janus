@@ -211,7 +211,7 @@ import Janus.Tensor.Algebra
   )
 import Janus.Tensor.Compile.CSE (cseRawNodeStopAt)
 import Janus.Tensor.Compile.DagWalk (maxBinderIdExpr)
-import Janus.Tensor.Compile.Fuse (liftScopedNodes)
+import Janus.Tensor.Compile.Fuse (liftScopedNodes, lowerSymbolicKernelContracts)
 import Janus.Tensor.Compile.ILP (SomeRawNode (..))
 import Janus.Tensor.Custom (HExprs (..), HShapes (..), KernelPrimSpec (..), ScalarPrimSpec (..), outIdxInt)
 import qualified Janus.Tensor.Custom as Custom
@@ -290,6 +290,7 @@ import Janus.Tensor.IR
     iterStepInputName,
     ixExprFromVar,
     kernelAllOutDigests,
+    leviCivitaDimAttrKey,
     mapExpr1,
     mapExpr2,
     materialize,
@@ -942,7 +943,7 @@ vjpMultiNodeHeteroWith ::
 vjpMultiNodeHeteroWith cfg rootCotPairs0 =
   let roots =
         map
-          (\(SomeRawNodeAny sh n, _) -> SomeRawNodeAny sh (normalizeCustomADNodeWith isAtomicVJP cseForVJP (cseForVJP (liftScopedNodes n))))
+          (\(SomeRawNodeAny sh n, _) -> SomeRawNodeAny sh (normalizeCustomADNodeWith isAtomicVJP cseForVJP (cseForVJP (liftScopedNodes (lowerSymbolicKernelContracts n)))))
           rootCotPairs0
       rootCotPairs = zip roots (map snd rootCotPairs0)
       topo = collectTopoNodesMulti roots
@@ -1878,6 +1879,8 @@ backpropExpr addAdj sc0 loops0 conds0 rootExpr cotRoot
                                   rBody
                                   (mulRawExpr (sinkExpr c) (conjRawExpr w))
       EScalarPrim _ spec args
+        | Just _ <- lookupPrimAttr leviCivitaDimAttrKey (spAttrs spec) ->
+            pure ()
         | Just fname <- lookupPrimAttr structFieldNameKey (spAttrs spec),
           HACons (sExpr :: RawExpr m st) HANil <- args ->
             when (isCotAdditiveScalar @st) $

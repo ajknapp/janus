@@ -15,6 +15,7 @@
 module Janus.Tensor.Compile.Fuse
   ( liftScopedNodes,
     liftScopedNodesMulti,
+    lowerSymbolicKernelContracts,
     canonicalizeForILP,
     canonicalizeMultiForILP,
     alphaCanonicalizeMulti,
@@ -27,15 +28,20 @@ where
 import Control.Monad.State.Strict (State, evalState, gets, modify')
 import Data.Functor.Identity (Identity (..))
 import Data.Int (Int32, Int64)
+import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
-import Data.List (isPrefixOf)
+import Data.List (isPrefixOf, nub)
 import qualified Data.Map.Strict as Map
+import Data.Monoid (Sum (..))
 import Data.Proxy (Proxy (..))
 import qualified Data.Set as Set
 import qualified Data.Text as Text
 import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (eqT)
-import Janus.Tensor.Algebra (TensorScalar (..))
+import Data.Word (Word32, Word64)
+import GHC.TypeLits (SomeSymbol (..), someSymbolVal)
+import GHC.TypeNats (SomeNat (..), someNatVal)
+import Janus.Tensor.Algebra (SomeSemiring (..), StandardSR, TensorScalar (..))
 import Janus.Tensor.Compile.DagWalk
   ( DagFoldAlg (..),
     DagRec,
@@ -50,6 +56,26 @@ import Janus.Tensor.Compile.DagWalk
     unOpSpecSafe,
   )
 import Janus.Tensor.Compile.Layout (layoutHintAttrKey)
+import Janus.Tensor.Compile.SparseIndex
+  ( PureSparseKind (..),
+    SomeRawIx (..),
+    SymContractTerm (..),
+    classifyPureSparseFor,
+    distributeSparseAddInReduce,
+    exprHasDimReducingConstraint,
+    exprIsSpecSafe,
+    flattenSIx,
+    isPureSparseForNode,
+    isSymbolicKernelFor,
+    mkZeroExpr,
+    rebuildProdSIx,
+    rebuildShapeIx,
+    simplifyReduceSparse,
+    simplifySymbolicContractTerms,
+    splitDensePlusDiagFor,
+    splitFlatIx,
+  )
+import Janus.Tensor.Custom (ScalarPrimSpec (..))
 import Janus.Tensor.Foil
   ( DExt,
     Distinct,
@@ -79,6 +105,7 @@ import Janus.Tensor.IR
     ContractOperand (..),
     ContractSpec (..),
     Digest (..),
+    Expr,
     HExprArgs (..),
     HNodeArgs (..),
     KernelCall (..),
@@ -93,8 +120,11 @@ import Janus.Tensor.IR
     STProgram (..),
     STStmt (..),
     ScalarBinOp (..),
+    ScalarCmpOp (..),
     ScalarUnOp (..),
     SomeRawNode (..),
+    leviCivitaDimAttrKey,
+    matchLeviCivitaPrim,
     mkAnnotateExpr,
     mkAnnotateNode,
     mkAssocScan,
@@ -111,6 +141,7 @@ import Janus.Tensor.IR
     mkKernelCall,
     mkKernelPrimOut,
     mkLet,
+    mkLeviCivitaPrim,
     mkLit,
     mkMkComplex,
     mkOrd,
@@ -135,18 +166,22 @@ import Janus.Tensor.IR
     rawIxShape,
     rawNodeDigest,
     rawNodeShape,
+    reifyMonoid,
     sinkClosedExpr,
     sinkClosedNode,
+    sinkExpr,
+    sinkIx,
     sinkNode,
     tryCloseNode,
   )
 import Janus.Tensor.Index
-  ( DimSpec,
+  ( DimSpec (..),
     IxIso (..),
     IxKind (IxProd),
     IxMorph (..),
     IxPrism (..),
     SIx (..),
+    SomeSIx (..),
     eqSIx,
     isoSrc,
     ixCompIso,
@@ -330,9 +365,10 @@ canonicalizeMultiForILP roots0 =
               EMkComplex _ r im -> comb2 (exprMetaCached r) (exprMetaCached im)
               EIndex _ _ ix -> exprMetaIx ix
               EReduce _ _ _ _ body -> exprMetaCached body
-              EScalarPrim _ _ args -> do
-                (fs, _) <- exprMetaHExprs args
-                pure (fs, False)
+              EScalarPrim _ sp args -> do
+                (fs, pArgs) <- exprMetaHExprs args
+                let isLC = case lookupPrimAttr leviCivitaDimAttrKey (spAttrs sp) of Just _ -> True; Nothing -> False
+                pure (fs, isLC && pArgs)
               EAnnotate _ _ x -> exprMetaCached x
               EReadMTab _ _ _ ix -> exprMetaIx ix
               ERunSTScalar _ _ -> do
@@ -425,7 +461,10 @@ canonicalizeMultiForILP roots0 =
       NAssocScan _ m s xs -> mkAssocScan m s <$> goNode sc xs
       NContract _ sr spec -> do
         ops' <- mapM (\(ContractOperand opN ls) -> absorbIsoOperand . (`ContractOperand` ls) <$> goNode sc opN) (csOperands spec)
-        pure (mkContract sr (spec {csOperands = ops'}))
+        let spec' = spec {csOperands = ops'}
+        case trySimplifySparseContract sc sr spec' of
+          Just simplified -> goNode sc simplified
+          Nothing -> pure (mkContract sr spec')
       NKernelPrim _ call idx ->
         (\args' -> mkKernelPrimOut (mkKernelCall (kcSpec call) args') idx) <$> goHNodes sc (kcArgs call)
       NIterate _ steps ctxs st diag initN stepBody ->
@@ -535,6 +574,10 @@ canonicalizeMultiForILP roots0 =
     isOneVal :: forall b. (TensorScalar b) => b -> Bool
     isOneVal v = v == runIdentity (scalarOneE (Proxy @b))
 
+    isOneExpr :: forall m b. (TensorScalar b) => RawExpr m b -> Bool
+    isOneExpr (ELit _ v) = isOneVal v
+    isOneExpr _ = False
+
     exprKnownFinite :: RawExpr n c -> Bool
     exprKnownFinite = goFin (8 :: Int)
       where
@@ -553,6 +596,10 @@ canonicalizeMultiForILP roots0 =
           EIf _ _ t f -> goFin (d - 1) t && goFin (d - 1) f
           ELet _ _ rhs body -> goFin (d - 1) rhs && goFin (d - 1) body
           EAnnotate _ _ x -> goFin (d - 1) x
+          EScalarPrim _ sp _ ->
+            case lookupPrimAttr leviCivitaDimAttrKey (spAttrs sp) of
+              Just _ -> True
+              Nothing -> False
           EIndex _ (NFor _ _ _ body) _ -> goFin (d - 1) body
           _ -> False
 
@@ -638,6 +685,27 @@ canonicalizeMultiForILP roots0 =
               (BMul, l, ELit _ b) | isOneVal b -> l
               (BMul, ELit _ a, r) | isZeroVal a && exprKnownFinite r -> mkLit a
               (BMul, l, ELit _ b) | isZeroVal b && exprKnownFinite l -> mkLit b
+              -- Spec-safe absorption into zero-guarded ESelect / EIf (e.g. sn2 * kronecker i j -> select (i == j) sn2 0)
+              (BMul, l, ESelect _ c t f)
+                | ELit _ fz <- f, isZeroVal fz, exprIsSpecSafe l ->
+                    mkSelect c (if isOneExpr t then l else mkBinOp BMul l t) f
+                | ELit _ tz <- t, isZeroVal tz, exprIsSpecSafe l ->
+                    mkSelect c t (if isOneExpr f then l else mkBinOp BMul l f)
+              (BMul, ESelect _ c t f, r)
+                | ELit _ fz <- f, isZeroVal fz, exprIsSpecSafe r ->
+                    mkSelect c (if isOneExpr t then r else mkBinOp BMul t r) f
+                | ELit _ tz <- t, isZeroVal tz, exprIsSpecSafe r ->
+                    mkSelect c t (if isOneExpr f then r else mkBinOp BMul f r)
+              (BMul, l, EIf _ c t f)
+                | ELit _ fz <- f, isZeroVal fz, exprIsSpecSafe l ->
+                    mkIf c (if isOneExpr t then l else mkBinOp BMul l t) f
+                | ELit _ tz <- t, isZeroVal tz, exprIsSpecSafe l ->
+                    mkIf c t (if isOneExpr f then l else mkBinOp BMul l f)
+              (BMul, EIf _ c t f, r)
+                | ELit _ fz <- f, isZeroVal fz, exprIsSpecSafe r ->
+                    mkIf c (if isOneExpr t then r else mkBinOp BMul t r) f
+                | ELit _ tz <- t, isZeroVal tz, exprIsSpecSafe r ->
+                    mkIf c t (if isOneExpr f then r else mkBinOp BMul f r)
               (BDiv, l, ELit _ b) | isOneVal b -> l
               (BAnd, ELit _ True, r) -> r
               (BAnd, l, ELit _ True) -> l
@@ -653,7 +721,27 @@ canonicalizeMultiForILP roots0 =
       ECmp _ op x y -> do
         (x', em1) <- goExprM sc em x
         (y', em2) <- goExprM sc em1 y
-        pure (mkCmp op x' y', em2)
+        let evalOrdCmp :: forall c. (Ord c) => c -> c -> Bool
+            evalOrdCmp a b = case op of
+              CEq -> a == b
+              CNe -> a /= b
+              CLt -> a < b
+              CLe -> a <= b
+              CGt -> a > b
+              CGe -> a >= b
+            folded = case (x', y') of
+              (ELit _ a, ELit _ b) -> mkLit (evalOrdCmp a b)
+              (EOrd _ (RIxConst a _), EOrd _ (RIxConst b _)) -> mkLit (evalOrdCmp a b)
+              _ | rawExprDigest x' == rawExprDigest y' ->
+                    case op of
+                      CEq -> mkLit True
+                      CNe -> mkLit False
+                      CLe -> mkLit True
+                      CGe -> mkLit True
+                      CLt -> mkLit False
+                      CGt -> mkLit False
+              _ -> mkCmp op x' y'
+        pure (folded, em2)
       ESelect _ c t f -> do
         (c', em1) <- goExprM sc em c
         (t', em2) <- goExprM sc em1 t
@@ -671,7 +759,11 @@ canonicalizeMultiForILP roots0 =
               _ -> case (eqT @b @Bool, tS, fS) of
                 (Just Refl, ELit _ True, ELit _ False) -> c'
                 (Just Refl, ELit _ False, ELit _ True) -> mkUnOp UNot c'
-                _ -> if rawExprDigest tS == rawExprDigest fS then tS else mkSelect c' tS fS,
+                _ -> case (tS, fS) of
+                  (ESelect _ c2 t2 (ELit _ z2), ELit _ z1)
+                    | isZeroVal z1 && isZeroVal z2 ->
+                        mkSelect (mkBinOp BAnd c' c2) t2 fS
+                  _ -> if rawExprDigest tS == rawExprDigest fS then tS else mkSelect c' tS fS,
             em3
           )
       EIf _ c t f -> do
@@ -688,7 +780,11 @@ canonicalizeMultiForILP roots0 =
         pure
           ( case c' of
               ELit _ bv -> if bv then tS else fS
-              _ -> if rawExprDigest tS == rawExprDigest fS then tS else mkIf c' tS fS,
+              _ -> case (tS, fS) of
+                (EIf _ c2 t2 (ELit _ z2), ELit _ z1)
+                  | isZeroVal z1 && isZeroVal z2 ->
+                      mkIf (mkBinOp BAnd c' c2) t2 fS
+                _ -> if rawExprDigest tS == rawExprDigest fS then tS else mkIf c' tS fS,
             em3
           )
       ELet _ b@(Binder _) rhs body -> do
@@ -724,7 +820,12 @@ canonicalizeMultiForILP roots0 =
           NFor _ _ _ (ELit _ c) -> pure (mkLit c)
           NFor _ _ b body -> do
             closed <- isClosedCached node'
-            pure (if closed then mkIndex node' ix' else substSingleIx sc b ix' body)
+            if not closed
+              then pure (substSingleIx sc b ix' body)
+              else case tryCloseNode node' of
+                Just closedN | isPureSparseForNode closedN || isSymbolicKernelForNode closedN ->
+                  fst <$> goExprM sc em1 (substSingleIx sc b ix' body)
+                _ -> pure (mkIndex node' ix')
           NReindex _ (MorphIso iso) inner -> do
             closed <- isClosedCached node'
             if not closed
@@ -739,17 +840,63 @@ canonicalizeMultiForILP roots0 =
         pure (res, em1)
       EReduce _ m s b@(Binder _) body -> do
         (body', _) <- withExtendedScope sc b (\sc' -> goExprM sc' (unsafeCoerce em) body)
-        pure
-          ( case body' of
-              ELit _ c
-                | msFastKind m == MonoidFastAdd, isZeroVal c -> mkLit c
-                | msFastKind m == MonoidFastMul, isOneVal c -> mkLit c
-              _ -> mkReduce m s b body',
-            em
-          )
+        case body' of
+          ELit _ c
+            | msFastKind m == MonoidFastAdd, isZeroVal c -> pure (mkLit c, em)
+            | msFastKind m == MonoidFastMul, isOneVal c -> pure (mkLit c, em)
+          -- Flatten adjacent nested additive reductions when either binder has a
+          -- Kronecker or Levi-Civita constraint, so multi-axis unification and
+          -- Levi-Civita elimination see all summed axes simultaneously!
+          EReduce _ m2 s2 b2@(Binder _) body2
+            | msFastKind m == MonoidFastAdd,
+              msFastKind m2 == MonoidFastAdd,
+              exprHasDimReducingConstraint (binderId b) s body2
+                || exprHasDimReducingConstraint (binderId b2) s2 body2 ->
+                let flatProd = SIxProd s s2
+                    fused =
+                      withFresh sc $ \b12 sc12 ->
+                        let ix12 = RIxVar (nameOf b12) flatProd
+                            sub1 = extendSubSubstIx b (RIxFst ix12) (sinkSub (idSub @n))
+                            sub2 = extendSubSubstIx b2 (RIxSnd ix12) sub1
+                            body12 = substExpr sc12 sub2 body2
+                         in mkReduce m flatProd b12 body12
+                 in goExprM sc em fused
+          -- Distribute additive reduction over BAdd / BSub when a summand has a
+          -- dimension-reducing Kronecker/Levi-Civita constraint!
+          EBinOp _ BAdd a1 a2
+            | msFastKind m == MonoidFastAdd,
+              exprHasDimReducingConstraint (binderId b) s a1
+                || exprHasDimReducingConstraint (binderId b) s a2 ->
+                goExprM sc em (mkBinOp BAdd (mkReduce m s b a1) (mkReduce m s b a2))
+          EBinOp _ BSub a1 a2
+            | msFastKind m == MonoidFastAdd,
+              exprHasDimReducingConstraint (binderId b) s a1
+                || exprHasDimReducingConstraint (binderId b) s a2 ->
+                goExprM sc em (mkBinOp BSub (mkReduce m s b a1) (mkReduce m s b a2))
+          _
+            | msFastKind m == MonoidFastAdd,
+              Just distributed <- distributeSparseAddInReduce (binderId b) s body' ->
+                goExprM sc em (mkReduce m s b distributed)
+            | Just simp <- simplifyReduceSparse sc m s b body' ->
+                goExprM sc em simp
+            | otherwise -> pure (mkReduce m s b body', em)
       EScalarPrim _ spec args -> do
         (args', em1) <- goHExprsM sc em args
-        pure (mkScalarPrim spec args', em1)
+        let rebuilt = mkScalarPrim spec args'
+        pure
+          ( case matchLeviCivitaPrim rebuilt of
+              Just (d, ords) ->
+                case (eqT @b @Double, eqT @b @Float, eqT @b @Int64, eqT @b @Int32, eqT @b @Word64, eqT @b @Word32) of
+                  (Just Refl, _, _, _, _, _) -> mkLeviCivitaPrim d ords
+                  (_, Just Refl, _, _, _, _) -> mkLeviCivitaPrim d ords
+                  (_, _, Just Refl, _, _, _) -> mkLeviCivitaPrim d ords
+                  (_, _, _, Just Refl, _, _) -> mkLeviCivitaPrim d ords
+                  (_, _, _, _, Just Refl, _) -> mkLeviCivitaPrim d ords
+                  (_, _, _, _, _, Just Refl) -> mkLeviCivitaPrim d ords
+                  _ -> rebuilt
+              Nothing -> rebuilt,
+            em1
+          )
       EAnnotate _ attrs e -> do
         (e', em1) <- goExprM sc em e
         pure (mkAnnotateExpr attrs e', em1)
@@ -1604,3 +1751,500 @@ liftScopedNodes root0
                               ]
                          in Just (mkRunST pSh (STProgram stms outTabNm))
       _ -> Nothing
+
+--------------------------------------------------------------------------------
+-- 6. Pure-Sparse Operand Elimination in `NContract` (eyeTab, diagMatTab, leviCivitaTab)
+--------------------------------------------------------------------------------
+
+-- | Eliminate pure-sparse Kronecker ('eyeTab', 'diagMatTab') and Levi-Civita
+-- ('leviCivitaTab') operands from an 'NContract' hypergraph using exact
+-- algebraic delta unification and epsilon-delta / permutation lowering.
+trySimplifySparseContract ::
+  forall n i a.
+  (Distinct n, TensorScalar a) =>
+  Scope n ->
+  SomeSemiring a ->
+  ContractSpec n i a ->
+  Maybe (RawNode n i a)
+trySimplifySparseContract sc sr spec =
+  case trySplitDensePlusDiagOperand of
+    Just splitNode -> Just splitNode
+    Nothing ->
+      let (keptRev, deltasRev, epsRev, found) = foldl' classifyOp ([], [], [], False) (csOperands spec)
+       in if found
+            then
+              let ops' = reverse keptRev
+                  deltas = reverse deltasRev
+                  epsList = reverse epsRev
+                  outSh = csOutShape spec
+                  terms = simplifySymbolicContractTerms (csOutLabels spec) (csVertices spec) ops' deltas [] epsList
+               in lowerTerms outSh terms
+            else tryLowerSymbolicKernelContract
+  where
+    -- 1. If any operand is a closed 2D @dense(i,j) + diag(i)*delta_{i,j}@ NFor
+    -- (like @rbfKernelMatrix@), split the NContract into
+    -- @NContract(dense) + NContract(diag)@ so the diagonal term collapses to O(N)
+    -- and the dense kernel stays branch-free!
+    trySplitDensePlusDiagOperand :: Maybe (RawNode n i a)
+    trySplitDensePlusDiagOperand =
+      case sr of
+        SomeSemiring (_ :: Proxy srT)
+          | Just Refl <- eqT @srT @StandardSR ->
+              case (eqT @a @Double, eqT @a @Float) of
+                (Just Refl, _) -> splitFirst [] (csOperands spec)
+                (_, Just Refl) -> splitFirst [] (csOperands spec)
+                _ -> Nothing
+        _ -> Nothing
+      where
+        splitFirst :: (Num a, Show a) => [ContractOperand n a] -> [ContractOperand n a] -> Maybe (RawNode n i a)
+        splitFirst _ [] = Nothing
+        splitFirst prev (op@(ContractOperand opN ls) : rest) =
+          case tryCloseNode opN >>= splitDensePlusDiagFor of
+            Just (denseN, diagN) ->
+              let denseOps = reverse prev <> (ContractOperand (sinkClosedNode denseN) ls : rest)
+                  diagOps = reverse prev <> (ContractOperand (sinkClosedNode diagN) ls : rest)
+                  denseC = mkContract sr (spec {csOperands = denseOps})
+                  diagC = mkContract sr (spec {csOperands = diagOps})
+                  outSh = csOutShape spec
+               in Just $ withFresh sc $ \b _ ->
+                    let ix = RIxVar (nameOf b) outSh
+                     in mkFor outSh b (mkBinOp BAdd (mkIndex (sinkNode denseC) ix) (mkIndex (sinkNode diagC) ix))
+            Nothing -> splitFirst (op : prev) rest
+
+    -- 2. If this StandardSR binary NContract multiplies a KeOps-style symbolic
+    -- kernel @K(i, j)@ (no materialized I x J reads) against a 1D vector @v(j)@
+    -- or thin multi-RHS matrix @V(j, p)@ (with static @P <= 32@, e.g. Block-CG /
+    -- Hutchinson probes), lower directly to @NFor outSh (EReduce Sum J (K * V))@
+    -- so it hits AVX2/SLEEF SIMD + KeOps 2D shared-memory/L1 tiling!
+    tryLowerSymbolicKernelContract :: Maybe (RawNode n i a)
+    tryLowerSymbolicKernelContract =
+      case sr of
+        SomeSemiring (_ :: Proxy srT)
+          | Just Refl <- eqT @srT @StandardSR ->
+              case (eqT @a @Double, eqT @a @Float) of
+                (Just Refl, _) -> matchSymBin (csOperands spec)
+                (_, Just Refl) -> matchSymBin (csOperands spec)
+                _ -> Nothing
+        _ -> Nothing
+      where
+        matchSymBin :: (Num a, Show a) => [ContractOperand n a] -> Maybe (RawNode n i a)
+        matchSymBin [op1, op2] =
+          case tryPair op1 op2 of
+            Just nd -> Just nd
+            Nothing -> tryPair op2 op1
+        matchSymBin _ = Nothing
+
+        tryPair :: (Num a, Show a) => ContractOperand n a -> ContractOperand n a -> Maybe (RawNode n i a)
+        tryPair (ContractOperand kOp [lI, lJ]) (ContractOperand vOp vLs)
+          | lI /= lJ,
+            Just closedK@(NFor _ (SIxProd sIK sJK) bK kBody) <- tryCloseNode kOp,
+            isSymbolicKernelFor closedK,
+            not (lJ `elem` csOutLabels spec),
+            lI `elem` csOutLabels spec =
+              let coerceIx :: forall m k1 k2. SIx k2 -> RawIx m k1 -> RawIx m k2
+                  coerceIx tgt ix = case eqSIx (rawIxShape ix) tgt of
+                    Just Refl -> ix
+                    Nothing -> RIxFromOrd tgt (mkOrd ix)
+                  mon = reifyMonoid @(Sum (Expr a))
+               in case (vLs, csOutLabels spec, csOutShape spec) of
+                    -- Single-RHS matvec: K[i, j] * v[j] -> out[i]
+                    ([lJv], [lIo], outSh)
+                      | lJv == lJ && lIo == lI ->
+                          Just $ withFresh sc $ \bOut scOut ->
+                            let iIx = RIxVar (nameOf bOut) outSh
+                             in mkFor outSh bOut $
+                                  withFresh scOut $ \bJ scJ ->
+                                    let jIx = RIxVar (nameOf bJ) sJK
+                                        iSunk = coerceIx sIK (sinkIx iIx)
+                                        kExpr = case binderExt bK of
+                                          Ext -> substExpr scJ (extendSubSubstIx bK (RIxPair iSunk jIx) emptyVoidSub) kBody
+                                        vIx = coerceIx (rawNodeShape vOp) jIx
+                                        vExpr = case dExtTrans (binderExt bOut) (binderExt bJ) of
+                                          Ext -> mkIndex (sinkNode vOp) vIx
+                                     in mkReduce mon sJK bJ (mkBinOp BMul kExpr vExpr)
+                    -- Multi-RHS Block-CG matmul: K[i, j] * V[j, p] -> out[i, p] (P <= 32)
+                    ([lJv, lPv], [lIo, lPo], outSh@(SIxProd _ _))
+                      | lJv == lJ && lIo == lI && lPv == lPo && lPv /= lI && lPv /= lJ,
+                        Just (DimStatic pDim) <- Map.lookup lPv (csVertices spec),
+                        pDim >= 1 && pDim <= 32,
+                        SIxProd sJV sPV <- rawNodeShape vOp ->
+                          Just $ withFresh sc $ \bOut scOut ->
+                            let outIx = RIxVar (nameOf bOut) outSh
+                                iIx = RIxFst outIx
+                                pIx = RIxSnd outIx
+                             in mkFor outSh bOut $
+                                  withFresh scOut $ \bJ scJ ->
+                                    let jIx = RIxVar (nameOf bJ) sJK
+                                        iSunk = coerceIx sIK (sinkIx iIx)
+                                        pSunk = coerceIx sPV (sinkIx pIx)
+                                        kExpr = case binderExt bK of
+                                          Ext -> substExpr scJ (extendSubSubstIx bK (RIxPair iSunk jIx) emptyVoidSub) kBody
+                                        vIx = RIxPair (coerceIx sJV jIx) pSunk
+                                        vExpr = case dExtTrans (binderExt bOut) (binderExt bJ) of
+                                          Ext -> mkIndex (sinkNode vOp) vIx
+                                     in mkReduce mon sJK bJ (mkBinOp BMul kExpr vExpr)
+                    _ -> Nothing
+        tryPair _ _ = Nothing
+    classifyOp (ks, ds, es, fnd) op@(ContractOperand opN ls) =
+      case tryCloseNode opN of
+        Just closedOp ->
+          case classifyPureSparseFor closedOp of
+            Just PSKroneckerId
+              | [l1, l2] <- ls -> (ks, (l1, l2) : ds, es, True)
+            Just (PSKroneckerDiag vecNode)
+              | [l1, l2] <- ls ->
+                  (ContractOperand (sinkClosedNode vecNode) [l1] : ks, (l1, l2) : ds, es, True)
+            Just (PSLeviCivita d)
+              | length ls == d -> (ks, ds, (d, ls) : es, True)
+            _ -> (op : ks, ds, es, fnd)
+        Nothing -> (op : ks, ds, es, fnd)
+
+    isNInput :: RawNode m k b -> Bool
+    isNInput (NInput {}) = True
+    isNInput _ = False
+
+    dimSpecToSIx :: DimSpec -> SomeSIx
+    dimSpecToSIx (DimStatic k) =
+      case someNatVal (fromIntegral (max 0 k)) of
+        SomeNat p -> SomeSIx (SIxFin p)
+    dimSpecToSIx (DimDyn nm) =
+      case someSymbolVal (Text.unpack nm) of
+        SomeSymbol p -> SomeSIx (SIxDyn p)
+
+    lowerTerms :: SIx i -> [SymContractTerm n a] -> Maybe (RawNode n i a)
+    lowerTerms outSh = \case
+      [] -> do
+        z <- mkZeroExpr @n @a
+        Just (withFresh sc $ \b _ -> mkFor outSh b (sinkExpr z))
+      [t] -> lowerOne outSh t
+      ts ->
+        case (eqT @a @Double, eqT @a @Float, eqT @a @Int64) of
+          (Just Refl, _, _) -> sumMany outSh ts
+          (_, Just Refl, _) -> sumMany outSh ts
+          (_, _, Just Refl) -> sumMany outSh ts
+          _ -> Nothing
+
+    sumMany :: (Num a, Show a) => SIx i -> [SymContractTerm n a] -> Maybe (RawNode n i a)
+    sumMany outSh ts = do
+      nodes <- traverse (lowerOne outSh) ts
+      Just $ withFresh sc $ \b _ ->
+        let ix = RIxVar (nameOf b) outSh
+            vals = [mkIndex (sinkNode nd) ix | nd <- nodes]
+         in mkFor outSh b (foldl1 (mkBinOp BAdd) vals)
+
+    lowerOne :: SIx i -> SymContractTerm n a -> Maybe (RawNode n i a)
+    lowerOne outSh (SymContractTerm scale outLs verts ops epsList) =
+      let hasDupOut = length (nub outLs) /= length outLs
+          outSet = IS.fromList outLs
+          opVerts = IS.unions [IS.fromList ls | ContractOperand _ ls <- ops]
+          epsVerts = IS.unions [IS.fromList ls | (_, ls) <- epsList]
+          dummyIds = [v | (v, _) <- Map.toAscList verts, not (IS.member v outSet), IS.member v opVerts || IS.member v epsVerts]
+          disconnected = [ds | (v, ds) <- Map.toList verts, not (IS.member v outSet), not (IS.member v opVerts), not (IS.member v epsVerts)]
+          hasDynDisc = any (\case DimDyn _ -> True; _ -> False) disconnected
+          discFactor = foldl' (\acc ds -> case ds of DimStatic k -> acc * k; DimDyn _ -> acc) 1 disconnected
+          totalScale = scale * discFactor
+       in case (ops, epsList, hasDupOut, hasDynDisc, dummyIds, totalScale) of
+            ([ContractOperand opN ls], [], False, False, [], 1)
+              | ls == outLs,
+                not (isNInput opN),
+                Just Refl <- eqSIx (rawNodeShape opN) outSh ->
+                  Just opN
+            _
+              | null epsList && not hasDupOut && not (null ops) && not hasDynDisc && not (null dummyIds) ->
+                  let baseNode = mkContract sr (ContractSpec outSh outLs verts ops)
+                   in if totalScale == 1
+                        then Just baseNode
+                        else case (eqT @a @Double, eqT @a @Float, eqT @a @Int64) of
+                          (Just Refl, _, _) -> Just (scaleNumNode outSh totalScale baseNode)
+                          (_, Just Refl, _) -> Just (scaleNumNode outSh totalScale baseNode)
+                          (_, _, Just Refl) -> Just (scaleNumNode outSh totalScale baseNode)
+                          _ -> Nothing
+              | otherwise ->
+                  case (eqT @a @Double, eqT @a @Float, eqT @a @Int64) of
+                    (Just Refl, _, _) -> Just (lowerViaFor outSh scale outLs verts ops epsList)
+                    (_, Just Refl, _) -> Just (lowerViaFor outSh scale outLs verts ops epsList)
+                    (_, _, Just Refl) -> Just (lowerViaFor outSh scale outLs verts ops epsList)
+                    _ -> Nothing
+
+    scaleNumNode :: (Num a, Show a) => SIx i -> Int -> RawNode n i a -> RawNode n i a
+    scaleNumNode outSh scInt nd =
+      withFresh sc $ \b _ ->
+        let v = mkIndex (sinkNode nd) (RIxVar (nameOf b) outSh)
+         in mkFor outSh b $
+              if scInt == -1
+                then mkUnOp UNeg v
+                else mkBinOp BMul (mkLit (fromIntegral scInt)) v
+
+    lowerViaFor ::
+      (Num a, Show a) =>
+      SIx i ->
+      Int ->
+      [Int] ->
+      Map.Map Int DimSpec ->
+      [ContractOperand n a] ->
+      [(Int, [Int])] ->
+      RawNode n i a
+    lowerViaFor outSh scale outLs verts ops epsList =
+      let outSet = IS.fromList outLs
+          dummyIds = [v | (v, _) <- Map.toAscList verts, not (IS.member v outSet)]
+          dummyShapes = [dimSpecToSIx (verts Map.! v) | v <- dummyIds]
+       in withFresh sc $ \bOut scOut ->
+            let outLeaves = splitFlatIx outSh (RIxVar (nameOf bOut) outSh)
+                (outMap, dupEqs) =
+                  foldl'
+                    ( \(mp, eqs) (lbl, leaf) ->
+                        case IM.lookup lbl mp of
+                          Nothing -> (IM.insert lbl leaf mp, eqs)
+                          Just prevLeaf ->
+                            let c = case (prevLeaf, leaf) of
+                                  (SomeRawIx p1, SomeRawIx p2) -> mkCmp CEq (mkOrd p1) (mkOrd p2)
+                             in (mp, c : eqs)
+                    )
+                    (IM.empty, [])
+                    (zip outLs outLeaves)
+                coerceLeaf :: forall m. SomeSIx -> SomeRawIx m -> SomeRawIx m
+                coerceLeaf (SomeSIx targetS) (SomeRawIx r) = SomeRawIx (RIxFromOrd targetS (mkOrd r))
+                buildBody ::
+                  forall m.
+                  (Distinct m, DExt n m) =>
+                  IM.IntMap (SomeRawIx m) ->
+                  RawExpr m a
+                buildBody lblMap =
+                  let opExprs =
+                        [ let opSh = rawNodeShape opN
+                              opLeaves = [lblMap IM.! l | l <- ls]
+                              opIx = case rebuildShapeIx opSh opLeaves of
+                                Just r -> r
+                                Nothing ->
+                                  case rebuildShapeIx opSh (zipWith coerceLeaf (flattenSIx opSh) opLeaves) of
+                                    Just r -> r
+                                    Nothing -> error "Fuse.trySimplifySparseContract: operand shape mismatch"
+                           in mkIndex (sinkNode opN) opIx
+                          | ContractOperand opN ls <- ops
+                        ]
+                      epsExprs =
+                        [ let argOrds = [case lblMap IM.! l of SomeRawIx r -> mkOrd r | l <- ls]
+                           in mkLeviCivitaPrim d argOrds
+                          | (d, ls) <- epsList
+                        ]
+                      scaleExpr = [mkLit (fromIntegral scale) | scale /= 1]
+                      allFactors = scaleExpr <> epsExprs <> opExprs
+                   in case allFactors of
+                        [] -> mkLit 1
+                        [x] -> x
+                        (x : xs) -> foldl' (mkBinOp BMul) x xs
+                rawVal =
+                  case dummyIds of
+                    [] -> buildBody outMap
+                    _ ->
+                      case rebuildProdSIx dummyShapes of
+                        SomeSIx dSh ->
+                          withFresh scOut $ \bD _ ->
+                            let dLeaves = splitFlatIx dSh (RIxVar (nameOf bD) dSh)
+                                dMap = IM.fromList (zip dummyIds dLeaves)
+                                outMapSunk = IM.map (\(SomeRawIx r) -> SomeRawIx (sinkIx r)) outMap
+                                fullMap = IM.union outMapSunk dMap
+                                mon = reifyMonoid @(Sum (Expr a))
+                                bodyD = case dExtTrans (binderExt bOut) (binderExt bD) of Ext -> buildBody fullMap
+                             in case simplifyReduceSparse scOut mon dSh bD bodyD of
+                                  Just simp -> simp
+                                  Nothing -> mkReduce mon dSh bD bodyD
+                finalBody =
+                  if null dupEqs
+                    then rawVal
+                    else mkIf (foldr1 (mkBinOp BAnd) (reverse dupEqs)) rawVal (mkLit 0)
+             in mkFor outSh bOut finalBody
+
+-- | True when a closed node is a KeOps-style symbolic 2D kernel @NFor@
+-- (either pure dense or @dense + diag * kronecker@).
+isSymbolicKernelForNode :: (TensorScalar c) => RawNode VoidS k c -> Bool
+isSymbolicKernelForNode closedN =
+  isSymbolicKernelFor closedN
+    || case splitDensePlusDiagFor closedN of
+      Just (denseN, _) -> isSymbolicKernelFor denseN
+      Nothing -> False
+
+-- | Pre-AD algebraic lowering of symbolic-kernel 'NContract' nodes (@K v@ and
+-- thin multi-RHS @K V@ with @P <= 32@) into matrix-free 'NFor' \/ 'EReduce'
+-- form. Guarantees that reverse-mode AD never materializes @O(N^2)@ primal or
+-- adjoint kernel matrices when differentiating matrix-free operators like
+-- @matvec (rbfMat x theta) alpha@ or @matmul (rbfMat x theta) Z@.
+lowerSymbolicKernelContracts ::
+  forall i a.
+  (TensorScalar a) =>
+  RawNode VoidS i a ->
+  RawNode VoidS i a
+lowerSymbolicKernelContracts root = evalState (goClosed root) Map.empty
+  where
+    goClosed :: forall j b. (TensorScalar b) => RawNode VoidS j b -> State (Map.Map Digest (FusedNodeBox VoidS)) (RawNode VoidS j b)
+    goClosed nd = do
+      let dig = rawNodeDigest nd
+      mHit <- gets (Map.lookup dig)
+      case mHit of
+        Just (FusedNodeBox sh' (cached :: RawNode VoidS j' b'))
+          | Just Refl <- eqT @b @b',
+            Just Refl <- eqSIx (rawNodeShape nd) sh' ->
+              pure cached
+        _ -> do
+          res <- goNode emptyScope nd
+          modify' (Map.insert dig (FusedNodeBox (rawNodeShape res) res))
+          pure res
+
+    goNode :: forall n j b. (Distinct n, TensorScalar b) => Scope n -> RawNode n j b -> State (Map.Map Digest (FusedNodeBox VoidS)) (RawNode n j b)
+    goNode sc nd = case tryCloseNode nd of
+      Just closedN -> sinkClosedNode <$> goClosedNode closedN
+      Nothing -> goNodeOpen sc nd
+
+    goClosedNode :: forall j b. (TensorScalar b) => RawNode VoidS j b -> State (Map.Map Digest (FusedNodeBox VoidS)) (RawNode VoidS j b)
+    goClosedNode nd = do
+      let dig = rawNodeDigest nd
+      mHit <- gets (Map.lookup dig)
+      case mHit of
+        Just (FusedNodeBox sh' (cached :: RawNode VoidS j' b'))
+          | Just Refl <- eqT @b @b',
+            Just Refl <- eqSIx (rawNodeShape nd) sh' ->
+              pure cached
+        _ -> do
+          res <- goNodeOpen emptyScope nd
+          modify' (Map.insert dig (FusedNodeBox (rawNodeShape res) res))
+          pure res
+
+    goNodeOpen :: forall n j b. (Distinct n, TensorScalar b) => Scope n -> RawNode n j b -> State (Map.Map Digest (FusedNodeBox VoidS)) (RawNode n j b)
+    goNodeOpen sc = \case
+      n@(NInput {}) -> pure n
+      NFor _ sh b@(Binder _) body ->
+        withExtendedScope sc b $ \sc' ->
+          mkFor sh b <$> goExpr sc' body
+      NReindex _ m inner -> mkReindex m <$> goNode sc inner
+      NContract _ sr spec -> do
+        ops' <- mapM (\(ContractOperand op ls) -> ContractOperand <$> goNode sc op <*> pure ls) (csOperands spec)
+        let spec' = spec {csOperands = ops'}
+            hasSym = any (\(ContractOperand op _) -> maybe False isSymbolicKernelForNode (tryCloseNode op)) ops'
+            hasPureSparse = any (\(ContractOperand op _) -> maybe False isPureSparseForNode (tryCloseNode op)) ops'
+        if hasSym || hasPureSparse
+          then case trySimplifySparseContract sc sr spec' of
+            Just simplified -> goNode sc simplified
+            Nothing -> pure (mkContract sr spec')
+          else pure (mkContract sr spec')
+      NAssocScan _ mon sh inner -> mkAssocScan mon sh <$> goNode sc inner
+      NScan _ sh initE xs bC@(Binder _) bX@(Binder _) stepE -> do
+        initE' <- goExpr sc initE
+        xs' <- goNode sc xs
+        stepE' <-
+          withExtendedScope sc bC $ \sc1 ->
+            withExtendedScope sc1 bX $ \sc2 ->
+              case dExtTrans (binderExt bC) (binderExt bX) of
+                Ext -> goExpr sc2 stepE
+        pure (mkScan sh initE' xs' bC bX stepE')
+      NScatter _ cm si sj b@(Binder _) ix val ->
+        withExtendedScope sc b $ \sc' ->
+          mkScatter cm si sj b <$> goIx sc' ix <*> goExpr sc' val
+      NRunST _ sh (STProgram stms resNm) ->
+        withSTBlockScope sc stms $ \scL ->
+          mkRunST sh <$> (STProgram <$> mapM (goST scL) stms <*> pure resNm)
+      NRunSTOut _ (STMultiCall _ stms outs) outIdx ->
+        withSTBlockScope sc stms $ \scL -> do
+          stms' <- mapM (goST scL) stms
+          pure (mkRunSTOut (mkSTMultiCall stms' outs) outIdx)
+      NRunAccum _ mon sh (AccumProgram stms) ->
+        mkRunAccum mon sh . AccumProgram <$> mapM (goAccum sc) stms
+      NKernelPrim _ call outIdx -> do
+        args' <- goHNodes sc (kcArgs call)
+        pure (mkKernelPrimOut (mkKernelCall (kcSpec call) args') outIdx)
+      NIterate _ steps ctxs st diag initN stepBody ->
+        mkIterate steps
+          <$> goHNodes sc ctxs
+          <*> pure st
+          <*> pure diag
+          <*> goNode sc initN
+          <*> goClosed stepBody
+      NAnnotate _ attrs inner -> mkAnnotateNode attrs <$> goNode sc inner
+
+    goHNodes :: forall n ts. (Distinct n) => Scope n -> HNodeArgs n ts -> State (Map.Map Digest (FusedNodeBox VoidS)) (HNodeArgs n ts)
+    goHNodes _ HNNil = pure HNNil
+    goHNodes sc (HNCons n r) = HNCons <$> goNode sc n <*> goHNodes sc r
+
+    goHExprs :: forall n ts. (Distinct n) => Scope n -> HExprArgs n ts -> State (Map.Map Digest (FusedNodeBox VoidS)) (HExprArgs n ts)
+    goHExprs _ HANil = pure HANil
+    goHExprs sc (HACons e r) = HACons <$> goExpr sc e <*> goHExprs sc r
+
+    goIx :: forall n k. (Distinct n) => Scope n -> RawIx n k -> State (Map.Map Digest (FusedNodeBox VoidS)) (RawIx n k)
+    goIx sc = \case
+      RIxPair a b -> RIxPair <$> goIx sc a <*> goIx sc b
+      RIxFst a -> RIxFst <$> goIx sc a
+      RIxSnd a -> RIxSnd <$> goIx sc a
+      RIxInL s a -> RIxInL s <$> goIx sc a
+      RIxInR s a -> RIxInR s <$> goIx sc a
+      RIxApplyIso iso a -> RIxApplyIso iso <$> goIx sc a
+      RIxApplyPrism pr a -> RIxApplyPrism pr <$> goIx sc a
+      RIxFromOrd s e -> RIxFromOrd s <$> goExpr sc e
+      other -> pure other
+
+    goExpr :: forall n c. (Distinct n, TensorScalar c) => Scope n -> RawExpr n c -> State (Map.Map Digest (FusedNodeBox VoidS)) (RawExpr n c)
+    goExpr sc = \case
+      EIndex _ nd ix -> mkIndex <$> goNode sc nd <*> goIx sc ix
+      EOrd _ ix -> mkOrd <$> goIx sc ix
+      EUnOp _ op x -> mkUnOp op <$> goExpr sc x
+      EBinOp _ op x y -> mkBinOp op <$> goExpr sc x <*> goExpr sc y
+      ECmp _ op x y -> mkCmp op <$> goExpr sc x <*> goExpr sc y
+      ESelect _ c t f -> mkSelect <$> goExpr sc c <*> goExpr sc t <*> goExpr sc f
+      EIf _ c t f -> mkIf <$> goExpr sc c <*> goExpr sc t <*> goExpr sc f
+      ELet _ b@(Binder _) r bd ->
+        mkLet b <$> goExpr sc r <*> withExtendedScope sc b (`goExpr` bd)
+      ECast _ x -> mkCast <$> goExpr sc x
+      ERealPart _ x -> mkRealPart <$> goExpr sc x
+      EImagPart _ x -> mkImagPart <$> goExpr sc x
+      EMkComplex _ r im -> mkMkComplex <$> goExpr sc r <*> goExpr sc im
+      EReduce _ m s b@(Binder _) bd ->
+        withExtendedScope sc b $ \sc' ->
+          mkReduce m s b <$> goExpr sc' bd
+      EScalarPrim _ sp args -> mkScalarPrim sp <$> goHExprs sc args
+      EAnnotate _ attrs x -> mkAnnotateExpr attrs <$> goExpr sc x
+      EReadMTab _ t sh ix -> mkReadMTab t sh <$> goIx sc ix
+      ERunSTScalar _ (STProgram stms (RawExprS res)) ->
+        withSTBlockScope sc stms $ \scL ->
+          mkRunSTScalar <$> (STProgram <$> mapM (goST scL) stms <*> (RawExprS <$> goExpr scL res))
+      EGuardedAffine _ aff ix b@(Binder _) bd -> do
+        ix' <- goIx sc ix
+        bd' <- withExtendedScope sc b (`goExpr` bd)
+        pure (mkGuardedAffine aff ix' b bd')
+      other -> pure other
+
+    goST :: forall n. (Distinct n) => Scope n -> STStmt n -> State (Map.Map Digest (FusedNodeBox VoidS)) (STStmt n)
+    goST sc = \case
+      STNewRef r e -> STNewRef r <$> goExpr sc e
+      STWriteRef r e -> STWriteRef r <$> goExpr sc e
+      STNewMTab t sh initN -> STNewMTab t sh <$> goNode sc initN
+      STWriteMTab t sh ix e -> STWriteMTab t sh <$> goIx sc ix <*> goExpr sc e
+      STAtomicAddMTab t sh ix e -> STAtomicAddMTab t sh <$> goIx sc ix <*> goExpr sc e
+      STFor sh b@(Binder _) body ->
+        withExtendedScope sc b $ \sc' ->
+          STFor sh b <$> mapM (goST sc') body
+      STParFor sh b@(Binder _) body ->
+        withExtendedScope sc b $ \sc' ->
+          STParFor sh b <$> mapM (goST sc') body
+      STReduce m sh b@(Binder _) e r ->
+        withExtendedScope sc b $ \sc' ->
+          STReduce m sh b <$> goExpr sc' e <*> pure r
+      STContractUpdate sr mode sA sB sC tri ->
+        STContractUpdate sr mode <$> goSlice sc sA <*> goSlice sc sB <*> goSlice sc sC <*> pure tri
+      STWhile c body -> STWhile <$> goExpr sc c <*> mapM (goST sc) body
+      STWhen c body -> STWhen <$> goExpr sc c <*> mapM (goST sc) body
+
+    goSlice :: forall n c. (Distinct n) => Scope n -> STMTabSlice n c -> State (Map.Map Digest (FusedNodeBox VoidS)) (STMTabSlice n c)
+    goSlice sc s =
+      STMTabSlice (smsTabId s)
+        <$> goExpr sc (smsRowOff s)
+        <*> goExpr sc (smsColOff s)
+        <*> goExpr sc (smsRows s)
+        <*> goExpr sc (smsCols s)
+        <*> goExpr sc (smsRowStride s)
+        <*> pure (smsOp s)
+
+    goAccum :: forall n k c. (Distinct n, TensorScalar c) => Scope n -> AccumStmt n k c -> State (Map.Map Digest (FusedNodeBox VoidS)) (AccumStmt n k c)
+    goAccum sc = \case
+      AccumWrite ix e -> AccumWrite <$> goIx sc ix <*> goExpr sc e
+      AccumParFor sh b@(Binder _) body ->
+        withExtendedScope sc b $ \sc' ->
+          AccumParFor sh b <$> mapM (goAccum sc') body
+      AccumWhen c body -> AccumWhen <$> goExpr sc c <*> mapM (goAccum sc) body

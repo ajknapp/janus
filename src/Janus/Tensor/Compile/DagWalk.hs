@@ -117,12 +117,15 @@ import Janus.Tensor.IR
     ScalarBinOp (..),
     ScalarCmpOp (..),
     ScalarUnOp (..),
+    leviCivitaDimAttrKey,
     rawExprDigest,
     rawIxDigest,
     rawIxShape,
     rawNodeDigest,
   )
 import Janus.Tensor.Index (DimEnv, IxIso (..), SIx (..))
+import Janus.Tensor.Custom (ScalarPrimSpec (..))
+import Janus.Tensor.Types (lookupPrimAttr)
 
 sixEvalSizeMaybe :: DimEnv -> SIx i -> Maybe Int
 sixEvalSizeMaybe dEnv = \case
@@ -483,9 +486,10 @@ exprSummaryAlg dEnv =
                     esAstSize = min 100000 (esAstSize sb + 2)
                   }
           pure sb'
-        EScalarPrim _ _ args -> do
+        EScalarPrim _ sp args -> do
           sa <- goHExprs rec args
-          pure (addCost 12.0 4 False sa {esUnsafeSpec = True})
+          let isLC = case lookupPrimAttr leviCivitaDimAttrKey (spAttrs sp) of Just _ -> True; Nothing -> False
+          pure (addCost (if isLC then 4.0 else 12.0) (if isLC then 2 else 4) False (if isLC then sa else sa {esUnsafeSpec = True}))
         EAnnotate _ _ x -> recExpr rec () x
         EReadSTRef _ r ->
           pure (lowerBound {esReadRefs = IS.singleton (nameId r), esHasMemOrCtrl = True, esAstSize = 1, esRegPressure = MaxPlus 1})

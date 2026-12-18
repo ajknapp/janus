@@ -66,6 +66,17 @@ module Janus.Tensor.DSL
     magSqT,
     magT,
 
+    -- * Kronecker Deltas & Levi-Civita Symbols
+    kronecker,
+    kroneckerScale,
+    kroneckerOrd,
+    kroneckerAll,
+    generalizedKronecker,
+    leviCivita2,
+    leviCivita3,
+    leviCivita4,
+    leviCivita,
+
     -- * Index Expressions, N-Dimensional Patterns & Dex-Style Tables (`forIx`, `(!)`)
     AutoShareTab (..),
     IxConsShape (..),
@@ -182,6 +193,7 @@ import qualified Data.Text as Text
 import Data.Type.Equality ((:~:) (..))
 import qualified GHC.Generics as G
 import GHC.TypeLits (KnownSymbol)
+import GHC.TypeNats (KnownNat, natVal)
 import Janus.Tensor.Algebra
   ( AllT (..),
     AnyT (..),
@@ -260,6 +272,7 @@ import Janus.Tensor.IR
     mkKernelPrimNode,
     mkKernelPrimOut,
     mkLet,
+    mkLeviCivitaPrim,
     mkLit,
     mkMkComplex,
     mkOrd,
@@ -290,6 +303,7 @@ import Janus.Tensor.Index
   ( Dim,
     DimsToIx,
     IxAffine,
+    IxFin,
     IxIso,
     IxKind (..),
     IxMorph (..),
@@ -446,6 +460,94 @@ ifT = mapExpr3 mkIf
 -- | Alias for 'ifT'.
 condT :: (TensorScalar a) => Expr Bool -> Expr a -> Expr a -> Expr a
 condT = ifT
+
+--------------------------------------------------------------------------------
+-- 2B. Kronecker Deltas & Levi-Civita Symbols
+--------------------------------------------------------------------------------
+
+-- | Kronecker delta @delta_{i, j}@ over any index set @i@: returns @1@ when
+-- @i == j@ and @0@ otherwise. Automatically triggers sparse-support lowering
+-- in 'forIx', index unification in 'sumIx'/'EReduce', and optimal diagonal
+-- updates in 'ClusterFor'/'ClusterContract'.
+kronecker :: (TensorScalar a, Num a, Show a) => IxExpr i -> IxExpr i -> Expr a
+kronecker i j = select (ixOrd i .== ixOrd j) (lit 1) (lit 0)
+
+-- | Scaled Kronecker delta @delta_{i, j} * val@ encoded directly as
+-- @select (ixOrd i .== ixOrd j) val 0@ (exact even for non-finite @val@, with
+-- zero multiplication overhead).
+kroneckerScale :: (TensorScalar a, Num a, Show a) => IxExpr i -> IxExpr i -> Expr a -> Expr a
+kroneckerScale i j val = select (ixOrd i .== ixOrd j) val (lit 0)
+
+-- | Ordinal-level Kronecker delta @delta(a, b)@ on raw @Expr Int64@ ordinals
+-- (useful for shifted/banded diagonals such as @kroneckerOrd (ixOrd i) (ixOrd j + 1)@
+-- or cross-shape index comparisons).
+kroneckerOrd :: (TensorScalar a, Num a, Show a) => Expr Int64 -> Expr Int64 -> Expr a
+kroneckerOrd a b = select (a .== b) (lit 1) (lit 0)
+
+-- | Multi-way hyperdiagonal Kronecker delta @delta_{i_1, i_2, ..., i_r}@:
+-- returns @1@ when all indices in the list are equal and @0@ otherwise.
+kroneckerAll :: (TensorScalar a, Num a, Show a) => [IxExpr i] -> Expr a
+kroneckerAll [] = lit 1
+kroneckerAll [_] = lit 1
+kroneckerAll (x : xs) =
+  let xOrd = ixOrd x
+      cond = foldr1 (.&&) [xOrd .== ixOrd y | y <- xs]
+   in select cond (lit 1) (lit 0)
+
+-- | Generalized antisymmetric Kronecker delta
+-- @delta^{i_1 ... i_k}_{j_1 ... j_k} = sum_{sigma in S_k} sgn(sigma) prod_r delta_{i_r, j_{sigma(r)}}@.
+generalizedKronecker :: (TensorScalar a, Num a, Show a) => [IxExpr i] -> [IxExpr i] -> Expr a
+generalizedKronecker is js
+  | length is /= length js =
+      error ("generalizedKronecker: mismatched index list lengths (" <> show (length is) <> " vs " <> show (length js) <> ")")
+  | null is = lit 1
+  | length is == 1 =
+      case (is, js) of
+        ([i0], [j0]) -> kronecker i0 j0
+        _ -> lit 1
+  | otherwise =
+      let k = length is
+          iOrds = map ixOrd is
+          jOrds = map ixOrd js
+          perms = permsWithParity [0 .. k - 1]
+          mkTerm (sgn, perm) =
+            let cond = foldr1 (.&&) [io .== (jOrds !! p) | (io, p) <- zip iOrds perm]
+             in select cond (lit (fromIntegral sgn)) (lit 0)
+       in foldl1 (+) (map mkTerm perms)
+  where
+    permsWithParity :: [Int] -> [(Int, [Int])]
+    permsWithParity [] = [(1, [])]
+    permsWithParity xs =
+      [ (if even pos then s else negate s, x : rest)
+        | (pos, x) <- zip [0 :: Int ..] xs,
+          let remXs = take pos xs <> drop (pos + 1) xs,
+          (s, rest) <- permsWithParity remXs
+      ]
+
+-- | Arbitrary $d$-dimensional symbolic Levi-Civita symbol @eps_{i_1 ... i_d}@
+-- over @IxFin d@. Simplifies algebraically in 'Fuse' / 'EReduce' / 'Contract'
+-- (duplicate-index annihilation, generalized epsilon-delta contraction, exact
+-- $d!$ / $q!$ permutation expansion, and $d!$-element sparse patch lowering).
+leviCivita :: forall d a. (KnownNat d, TensorScalar a, Num a, Show a) => [IxExpr (IxFin d)] -> Expr a
+leviCivita ixs =
+  let d = fromIntegral (natVal (Proxy @d)) :: Int
+   in if length ixs /= d
+        then error ("leviCivita: expected " <> show d <> " indices, got " <> show (length ixs))
+        else
+          let ordEs = map ixOrd ixs
+           in mkExprOpen (\sc -> mkLeviCivitaPrim d (map (`unExpr` sc) ordEs))
+
+-- | 2D Levi-Civita symbol @eps_{i j}@ on @IxFin 2@.
+leviCivita2 :: (TensorScalar a, Num a, Show a) => IxExpr (IxFin 2) -> IxExpr (IxFin 2) -> Expr a
+leviCivita2 i j = leviCivita @2 [i, j]
+
+-- | 3D Levi-Civita symbol @eps_{i j k}@ on @IxFin 3@.
+leviCivita3 :: (TensorScalar a, Num a, Show a) => IxExpr (IxFin 3) -> IxExpr (IxFin 3) -> IxExpr (IxFin 3) -> Expr a
+leviCivita3 i j k = leviCivita @3 [i, j, k]
+
+-- | 4D Levi-Civita symbol @eps_{i j k l}@ on @IxFin 4@.
+leviCivita4 :: (TensorScalar a, Num a, Show a) => IxExpr (IxFin 4) -> IxExpr (IxFin 4) -> IxExpr (IxFin 4) -> IxExpr (IxFin 4) -> Expr a
+leviCivita4 i j k l = leviCivita @4 [i, j, k, l]
 
 -- | Scoped scalar let-binding preventing HOAS AST duplication inside 'forIx'
 -- and scalar expressions. Evaluates @rhs@ once and binds it to a fresh scalar

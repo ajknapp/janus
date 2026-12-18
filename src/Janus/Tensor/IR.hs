@@ -219,6 +219,10 @@ module Janus.Tensor.IR
     affineScanAttrKey,
     structPackFieldsKey,
     structFieldNameKey,
+    leviCivitaDimAttrKey,
+    permSignInt,
+    mkLeviCivitaPrim,
+    matchLeviCivitaPrim,
   )
 where
 
@@ -251,6 +255,9 @@ import GHC.TypeLits (KnownSymbol, sameSymbol, symbolVal)
 import GHC.TypeNats (Nat)
 import System.IO.Unsafe (unsafePerformIO)
 import Janus.Constraints (ExpJanus, withJanusType)
+import Janus.Expression.Cond (ExpCond (..))
+import Janus.Expression.Eq (ExpEq (..))
+import Janus.Expression.Ord (ExpOrd (..))
 import Janus.Data.HKD
   ( CStruct (..),
     ExpStructVal (..),
@@ -2991,3 +2998,148 @@ type instance PrimAttrOf "affine_scan_op" = AffineScanAttr
 
 affineScanAttrKey :: PrimAttrKey AffineScanAttr
 affineScanAttrKey = primAttrKey @"affine_scan_op"
+
+-- | Built-in attribute key tagging a symbolic $d$-dimensional Levi-Civita
+-- 'EScalarPrim' (@spAttrs@) with its rank/dimension @d >= 2@.
+type instance PrimAttrOf "levi_civita_dim" = Int
+
+leviCivitaDimAttrKey :: PrimAttrKey Int
+leviCivitaDimAttrKey = primAttrKey @"levi_civita_dim"
+
+-- | Parity sign @+1@, @-1@, or @0@ of a length-@d@ index tuple (returns @0@
+-- if any two indices coincide or fall outside @[0, d)@).
+permSignInt :: [Int] -> Int
+permSignInt xs =
+  let d = length xs
+   in if any (\x -> x < 0 || x >= d) xs
+        then 0
+        else go 1 xs
+  where
+    go !sgn [] = sgn
+    go !sgn (a : rest) = goPair sgn a rest
+    goPair !sgn _ [] = go sgn []
+    goPair !sgn a rest =
+      case step a rest sgn of
+        0 -> 0
+        sgn' -> go sgn' rest
+    step _ [] !s = s
+    step a (b : bs) !s
+      | a == b = 0
+      | a > b = step a bs (negate s)
+      | otherwise = step a bs s
+
+data SomeInt64HExprArgs (n :: S) where
+  SomeInt64HExprArgs ::
+    !(HExprArgs n ts) ->
+    (forall e. (ExpJanus e, ExpPair e) => HExprs e ts -> [e Int64]) ->
+    SomeInt64HExprArgs n
+
+toInt64HExprArgs :: [RawExpr n Int64] -> SomeInt64HExprArgs n
+toInt64HExprArgs [] = SomeInt64HExprArgs HANil (\HENil -> [])
+toInt64HExprArgs (x : xs) =
+  case toInt64HExprArgs xs of
+    SomeInt64HExprArgs rest unpack ->
+      SomeInt64HExprArgs (HACons x rest) (\(HECons v vs) -> v : unpack vs)
+
+extractInt64HExprArgs :: HExprArgs n ts -> Maybe [RawExpr n Int64]
+extractInt64HExprArgs HANil = Just []
+extractInt64HExprArgs (HACons (e :: RawExpr n t) rest) = do
+  Refl <- eqT @t @Int64
+  (e :) <$> extractInt64HExprArgs rest
+
+scalarNegOneE :: forall e a. (ExpJanus e, ExpPair e, TensorScalar a, Num a) => Proxy a -> e a
+scalarNegOneE _ =
+  case ( eqT @a @Double,
+         eqT @a @Float,
+         eqT @a @Int64,
+         eqT @a @Int32,
+         eqT @a @Word64,
+         eqT @a @Word32,
+         eqT @a @(Complex Double),
+         eqT @a @(Complex Float)
+       ) of
+    (Just Refl, _, _, _, _, _, _, _) -> (-1.0 :: e Double)
+    (_, Just Refl, _, _, _, _, _, _) -> (-1.0 :: e Float)
+    (_, _, Just Refl, _, _, _, _, _) -> (-1 :: e Int64)
+    (_, _, _, Just Refl, _, _, _, _) -> (-1 :: e Int32)
+    (_, _, _, _, Just Refl, _, _, _) -> (fromInteger (-1) :: e Word64)
+    (_, _, _, _, _, Just Refl, _, _) -> (fromInteger (-1) :: e Word32)
+    (_, _, _, _, _, _, Just Refl, _) -> ((-1.0) :: e (Complex Double))
+    (_, _, _, _, _, _, _, Just Refl) -> ((-1.0) :: e (Complex Float))
+    _ -> error ("Janus.Tensor.IR.scalarNegOneE: unsupported scalar type " <> Text.unpack (scalarName (Proxy @a)))
+
+-- | Construct a symbolic $d$-dimensional Levi-Civita 'RawExpr' taking @d@
+-- 'Int64' index ordinals, immediately constant-folding constant tuples and
+-- annihilating duplicate-digest arguments to @0@.
+mkLeviCivitaPrim ::
+  forall n a.
+  (TensorScalar a, Num a, Show a) =>
+  Int ->
+  [RawExpr n Int64] ->
+  RawExpr n a
+mkLeviCivitaPrim d args
+  | length args /= d =
+      error ("mkLeviCivitaPrim: expected " <> show d <> " indices, got " <> show (length args))
+  | d <= 0 = mkLit 1
+  | d == 1 =
+      case args of
+        [e0] -> case constIntOf e0 of
+          Just k -> mkLit (if k == 0 then 1 else 0)
+          Nothing -> mkSelect (mkCmp CEq e0 (mkLit 0)) (mkLit 1) (mkLit 0)
+        _ -> mkLit 0
+  | hasDupDigest args = mkLit 0
+  | Just ks <- traverse constIntOf args = mkLit (fromIntegral (permSignInt ks))
+  | otherwise =
+      case toInt64HExprArgs args of
+        SomeInt64HExprArgs (hArgs :: HExprArgs n ts) unpack ->
+          let spec :: ScalarPrimSpec ts a
+              spec =
+                ScalarPrimSpec
+                  { spName = "levi_civita:" <> Text.pack (show d) <> ":" <> scalarName (Proxy @a),
+                    spLower = lowerLC unpack,
+                    spAttrs = insertPrimAttr leviCivitaDimAttrKey d emptyPrimAttrs
+                  }
+           in mkScalarPrim spec hArgs
+  where
+    constIntOf :: RawExpr n Int64 -> Maybe Int
+    constIntOf (ELit _ k) = Just (fromIntegral k)
+    constIntOf (EOrd _ (RIxConst k _)) = Just k
+    constIntOf _ = Nothing
+
+    hasDupDigest :: [RawExpr n Int64] -> Bool
+    hasDupDigest = go Set.empty
+      where
+        go _ [] = False
+        go seen (e : es) =
+          let dg = rawExprDigest e
+           in Set.member dg seen || go (Set.insert dg seen) es
+
+    lowerLC ::
+      forall e ts.
+      (ExpJanus e, ExpPair e) =>
+      (HExprs e ts -> [e Int64]) ->
+      HExprs e ts ->
+      e a
+    lowerLC unpack hs =
+      withJanusType @a @e $
+        let vs = unpack hs
+            -- Exact branch-free parity: prod_{p < q} sgn(v_q - v_p) in {-1, 0, +1}.
+            pairSign :: e Int64 -> e Int64 -> e Int64
+            pairSign p q = ifThenElse (p `eq` q) 0 (ifThenElse (p `lt` q) 1 (-1))
+            pairs :: [(e Int64, e Int64)]
+            pairs = [(p, q) | (i, p) <- zip [0 :: Int ..] vs, (j, q) <- zip [0 :: Int ..] vs, i < j]
+            sgn :: e Int64
+            sgn = foldl' (\acc (p, q) -> acc * pairSign p q) 1 pairs
+            zA = scalarZeroE (Proxy @a)
+            oA = scalarOneE (Proxy @a)
+            mA = scalarNegOneE (Proxy @a)
+         in ifThenElse (sgn `eq` 0) zA (ifThenElse (sgn `gt` 0) oA mA)
+
+-- | Recognize a symbolic $d$-dimensional Levi-Civita 'EScalarPrim' and extract
+-- its rank @d@ and @d@ 'Int64' ordinal argument expressions.
+matchLeviCivitaPrim :: RawExpr n a -> Maybe (Int, [RawExpr n Int64])
+matchLeviCivitaPrim (EScalarPrim _ spec args) = do
+  d <- lookupPrimAttr leviCivitaDimAttrKey (spAttrs spec)
+  ords <- extractInt64HExprArgs args
+  if length ords == d then Just (d, ords) else Nothing
+matchLeviCivitaPrim _ = Nothing

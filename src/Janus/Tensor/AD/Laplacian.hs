@@ -208,6 +208,7 @@ import Janus.Tensor.IR
     affineScanAttrKey,
     buildNode,
     ixExprFromVar,
+    leviCivitaDimAttrKey,
     materialize,
     mkAnnotateNode,
     mkFor,
@@ -1340,8 +1341,11 @@ dofExprM sc env = \case
               (gTab, sExpr) = dofReduceIR mon sh (deDiagD env) fv fg fs (rawExprInScope sc e)
               gOut = DOFGradFn $ \scM rIx -> unExpr (gTab ! rawIxInScope scM rIx) scM
           pure (e, gOut, unExpr sExpr sc)
-  e@(EScalarPrim _ spec args) ->
-    case lookupPrimAttr scalarADRuleKey (spAttrs spec) of
+  e@(EScalarPrim _ spec args)
+    | Just _ <- lookupPrimAttr leviCivitaDimAttrKey (spAttrs spec) ->
+        pure (e, DOFGradFn (\_ _ -> zeroRawExpr), zeroRawExpr)
+    | otherwise ->
+        case lookupPrimAttr scalarADRuleKey (spAttrs spec) of
       Just rule ->
         case csadDOF rule of
           Just dofRule -> do

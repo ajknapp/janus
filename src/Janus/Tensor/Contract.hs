@@ -3,7 +3,9 @@
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE FlexibleInstances #-}
+{-# LANGUAGE GADTs #-}
 {-# LANGUAGE KindSignatures #-}
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
@@ -63,6 +65,14 @@ module Janus.Tensor.Contract
     ind1,
     ind2,
 
+    -- * Symbolic Kronecker Deltas & Levi-Civita Symbols in Contractions
+    delta,
+    genDelta,
+    eps,
+    eps2,
+    eps3,
+    eps4,
+
     -- * Local Dummy-Index Summation Binder
     SumFn (..),
     sumOver,
@@ -83,38 +93,84 @@ module Janus.Tensor.Contract
 where
 
 import Control.Monad.State.Strict (State, gets, modify', runState)
+import Data.Int (Int64)
+import qualified Data.IntMap.Strict as IM
+import qualified Data.IntSet as IS
 import qualified Data.Kind as K
+import Data.List (nub)
 import qualified Data.Map.Strict as Map
+import Data.Monoid (Sum (..))
+import Data.Proxy (Proxy (..))
+import Data.Type.Equality ((:~:) (..))
+import Data.Typeable (eqT)
+import GHC.TypeNats (KnownNat, SomeNat (..), natVal, someNatVal)
 import Janus.Tensor.Algebra
-  ( StandardSR,
+  ( SomeSemiring,
+    StandardSR,
     TensorScalar,
     TensorSemiring,
     someSemiring,
   )
+import Janus.Tensor.Compile.SparseIndex
+  ( SomeRawIx (..),
+    SymContractTerm (..),
+    flattenSIx,
+    mkIntScaleExpr,
+    mkZeroExpr,
+    rebuildProdSIx,
+    rebuildShapeIx,
+    simplifyReduceSparse,
+    simplifySymbolicContractTerms,
+    splitFlatIx,
+  )
 import Janus.Tensor.Contract.Hypergraph
 import Janus.Tensor.Contract.Plan
 import Janus.Tensor.Contract.Recognize
-import Janus.Tensor.Foil (Distinct, S, Scope)
+import Janus.Tensor.Foil (DExt, Distinct, ExtEvidence (..), S, Scope, binderExt, dExtTrans, nameOf, withFresh)
 import Janus.Tensor.IR
   ( ContractOperand (..),
     ContractSpec (..),
     Expr,
     IxExpr (IxExprConst),
-    RawIx (RIxConst),
+    RawExpr,
+    RawIx (..),
+    RawNode,
+    ScalarBinOp (..),
+    ScalarCmpOp (..),
+    ScalarUnOp (..),
     TNode (..),
     Tab (..),
     fromNode,
     materialize,
+    mkBinOp,
+    mkCmp,
     mkContract,
+    mkFor,
+    mkIf,
+    mkIndex,
+    mkLeviCivitaPrim,
+    mkLit,
+    mkOrd,
+    mkReduce,
+    mkUnOp,
     nodeIsClosed,
+    rawNodeShape,
+    reifyMonoid,
+    sinkExpr,
+    sinkIx,
+    sinkNode,
   )
 import Janus.Tensor.Index
-  ( DimSpec,
+  ( DimSpec (..),
+    IxFin,
     IxKind (..),
     IxSet (..),
-    SIx (SIxUnit),
+    SIx (..),
+    SomeSIx (..),
     sixFlatDims,
   )
+import GHC.TypeLits (SomeSymbol (..), someSymbolVal)
+import qualified Data.Text as Text
 
 --------------------------------------------------------------------------------
 -- 1. Typed Contraction Axes & Internal Hypergraph Builder State
@@ -148,6 +204,9 @@ data CBState (n :: S) a = CBState
   { cbNextId :: !Int,
     cbVerts :: !(Map.Map Int DimSpec),
     cbRevOperands :: ![ContractOperand n a],
+    cbRevDeltas :: ![(Int, Int)],
+    cbRevGenDeltas :: ![([Int], [Int])],
+    cbRevEpsilons :: ![(Int, [Int])],
     cbScope :: !(Scope n)
   }
 
@@ -239,6 +298,54 @@ ind1 tab ax = emitOperand tab (axisLabels ax)
 ind2 :: (TensorScalar a) => Tab (IxProd i j) (Expr a) -> Axis i -> Axis j -> IxTerm a
 ind2 tab ax1 ax2 = emitOperand tab (axisLabels ax1 <> axisLabels ax2)
 
+-- | Symbolic Kronecker delta @delta_{i, j}@ inside an Einstein contraction.
+-- Unifies axes @i@ and @j@ algebraically before contraction planning (zero
+-- materialization, eliminating contracted dummy indices; works over any
+-- 'TensorSemiring'!).
+delta :: Axis i -> Axis i -> IxTerm a
+delta (Axis ls1) (Axis ls2) = IxTerm $ do
+  let pairs = zip ls1 ls2
+  modify' (\st -> st {cbRevDeltas = reverse pairs <> cbRevDeltas st})
+
+-- | Generalized antisymmetric Kronecker delta @delta^{a_1 .. a_k}_{b_1 .. b_k}@
+-- inside an Einstein contraction (requires a signed ring scalar such as
+-- 'Double', 'Float', 'Int64', or 'Int32').
+genDelta :: [Axis i] -> [Axis i] -> IxTerm a
+genDelta as bs
+  | length as /= length bs =
+      error ("Janus.Tensor.Contract.genDelta: mismatched axis counts (" <> show (length as) <> " vs " <> show (length bs) <> ")")
+  | any (\a -> length (axisLabels a) /= 1) as || any (\b -> length (axisLabels b) /= 1) bs =
+      error "Janus.Tensor.Contract.genDelta: expected 1D axes"
+  | otherwise = IxTerm $ do
+      let lsA = concatMap axisLabels as
+          lsB = concatMap axisLabels bs
+      modify' (\st -> st {cbRevGenDeltas = (lsA, lsB) : cbRevGenDeltas st})
+
+-- | Arbitrary $d$-dimensional symbolic Levi-Civita symbol @eps_{i_1 .. i_d}@
+-- inside an Einstein contraction. Automatically triggers duplicate-index
+-- annihilation, the generalized epsilon-delta contraction identity, and exact
+-- $d!$ / $q!$ permutation lowering.
+eps :: forall d a. (KnownNat d) => [Axis (IxFin d)] -> IxTerm a
+eps axs =
+  let d = fromIntegral (natVal (Proxy @d)) :: Int
+   in if length axs /= d
+        then error ("Janus.Tensor.Contract.eps: expected " <> show d <> " axes, got " <> show (length axs))
+        else IxTerm $ do
+          let ls = concatMap axisLabels axs
+          modify' (\st -> st {cbRevEpsilons = (d, ls) : cbRevEpsilons st})
+
+-- | 2D Levi-Civita symbol @eps_{i j}@ inside an Einstein contraction.
+eps2 :: Axis (IxFin 2) -> Axis (IxFin 2) -> IxTerm a
+eps2 i j = eps @2 [i, j]
+
+-- | 3D Levi-Civita symbol @eps_{i j k}@ inside an Einstein contraction.
+eps3 :: Axis (IxFin 3) -> Axis (IxFin 3) -> Axis (IxFin 3) -> IxTerm a
+eps3 i j k = eps @3 [i, j, k]
+
+-- | 4D Levi-Civita symbol @eps_{i j k l}@ inside an Einstein contraction.
+eps4 :: Axis (IxFin 4) -> Axis (IxFin 4) -> Axis (IxFin 4) -> Axis (IxFin 4) -> IxTerm a
+eps4 i j k l = eps @4 [i, j, k, l]
+
 --------------------------------------------------------------------------------
 -- 3. Local Dummy-Index Summation Binder (`SumFn`, `sumOver`)
 --------------------------------------------------------------------------------
@@ -310,22 +417,264 @@ contractNodeWith ::
   f ->
   TNode (OutIx f) (OutElem f)
 contractNodeWith fn = TNode $ \sc ->
-  let initSt = CBState {cbNextId = 0, cbVerts = Map.empty, cbRevOperands = [], cbScope = sc}
+  let initSt =
+        CBState
+          { cbNextId = 0,
+            cbVerts = Map.empty,
+            cbRevOperands = [],
+            cbRevDeltas = [],
+            cbRevGenDeltas = [],
+            cbRevEpsilons = [],
+            cbScope = sc
+          }
       (outLabels, finalSt) = runState (evalOutFn fn) initSt
       ops = reverse (cbRevOperands finalSt)
-      spec =
-        ContractSpec
-          { csOutShape = six @(OutIx f),
-            csOutLabels = outLabels,
-            csVertices = cbVerts finalSt,
-            csOperands = ops
-          }
+      deltas = reverse (cbRevDeltas finalSt)
+      genDeltas = reverse (cbRevGenDeltas finalSt)
+      epsilons = reverse (cbRevEpsilons finalSt)
+      outSh = six @(OutIx f)
       sr = someSemiring @sr @(OutElem f)
-   in if all (\(ContractOperand opN _) -> nodeIsClosed opN) ops
-        then mkContract sr spec
-        else case tryLowerContractToFor sc sr spec of
-          Just lowered -> lowered
-          Nothing -> mkContract sr spec
+   in if null deltas && null genDeltas && null epsilons
+        then emitPlainContract sc sr outSh outLabels (cbVerts finalSt) ops
+        else
+          let terms = simplifySymbolicContractTerms outLabels (cbVerts finalSt) ops deltas genDeltas epsilons
+           in lowerSymbolicContractTerms sc sr outSh terms
+  where
+    emitPlainContract ::
+      forall n i a.
+      (Distinct n, TensorScalar a) =>
+      Scope n ->
+      SomeSemiring a ->
+      SIx i ->
+      [Int] ->
+      Map.Map Int DimSpec ->
+      [ContractOperand n a] ->
+      RawNode n i a
+    emitPlainContract sc sr outSh outLs verts ops =
+      let spec =
+            ContractSpec
+              { csOutShape = outSh,
+                csOutLabels = outLs,
+                csVertices = verts,
+                csOperands = ops
+              }
+       in if all (\(ContractOperand opN _) -> nodeIsClosed opN) ops
+            then mkContract sr spec
+            else case tryLowerContractToFor sc sr spec of
+              Just lowered -> lowered
+              Nothing -> mkContract sr spec
+
+    lowerSymbolicContractTerms ::
+      forall n i a.
+      (Distinct n, TensorScalar a) =>
+      Scope n ->
+      SomeSemiring a ->
+      SIx i ->
+      [SymContractTerm n a] ->
+      RawNode n i a
+    lowerSymbolicContractTerms sc sr outSh terms =
+      case terms of
+        [] ->
+          case mkZeroExpr @n @a of
+            Just z -> withFresh sc $ \b _ -> mkFor outSh b (sinkExpr z)
+            Nothing -> error "Janus.Tensor.Contract: annihilated symbolic contraction requires numeric scalar"
+        [t] -> lowerOneSymTerm sc sr outSh t
+        ts ->
+          case (eqT @a @Double, eqT @a @Float, eqT @a @Int64) of
+            (Just Refl, _, _) -> sumSymTerms sc sr outSh ts
+            (_, Just Refl, _) -> sumSymTerms sc sr outSh ts
+            (_, _, Just Refl) -> sumSymTerms sc sr outSh ts
+            _ -> error "Janus.Tensor.Contract: multi-term symbolic contraction requires Float, Double, or Int64"
+
+    sumSymTerms ::
+      forall n i a.
+      (Distinct n, TensorScalar a, Num a, Show a) =>
+      Scope n ->
+      SomeSemiring a ->
+      SIx i ->
+      [SymContractTerm n a] ->
+      RawNode n i a
+    sumSymTerms sc sr outSh ts =
+      let nodes = map (lowerOneSymTerm sc sr outSh) ts
+       in withFresh sc $ \b _ ->
+            let ix = RIxVar (nameOf b) outSh
+                vals = [mkIndex (sinkNode nd) ix | nd <- nodes]
+             in mkFor outSh b (foldl1 (mkBinOp BAdd) vals)
+
+    dimSpecToSIx :: DimSpec -> SomeSIx
+    dimSpecToSIx (DimStatic k) =
+      case someNatVal (fromIntegral (max 0 k)) of
+        SomeNat p -> SomeSIx (SIxFin p)
+    dimSpecToSIx (DimDyn nm) =
+      case someSymbolVal (Text.unpack nm) of
+        SomeSymbol p -> SomeSIx (SIxDyn p)
+
+    lowerOneSymTerm ::
+      forall n i a.
+      (Distinct n, TensorScalar a) =>
+      Scope n ->
+      SomeSemiring a ->
+      SIx i ->
+      SymContractTerm n a ->
+      RawNode n i a
+    lowerOneSymTerm sc sr outSh (SymContractTerm scale outLs verts ops epsList) =
+      let hasDupOut = length (nub outLs) /= length outLs
+          outSet = IS.fromList outLs
+          opVerts = IS.unions [IS.fromList ls | ContractOperand _ ls <- ops]
+          epsVerts = IS.unions [IS.fromList ls | (_, ls) <- epsList]
+          -- Disconnected contracted vertices (not appearing in ops, eps, or outLs)
+          disconnected = [ds | (v, ds) <- Map.toList verts, not (IS.member v outSet), not (IS.member v opVerts), not (IS.member v epsVerts)]
+          discFactor =
+            foldl'
+              ( \acc ds -> case ds of
+                  DimStatic k -> acc * k
+                  DimDyn _ -> acc
+              )
+              1
+              disconnected
+          hasDynDisc = any (\case DimDyn _ -> True; _ -> False) disconnected
+          totalScale = scale * discFactor
+       in if null epsList && not hasDupOut && not (null ops) && not hasDynDisc
+            then
+              let baseNode = emitPlainContract sc sr outSh outLs verts ops
+               in if totalScale == 1
+                    then baseNode
+                    else scaleNode sc outSh totalScale baseNode
+            else
+              -- General symbolic term (Levi-Civita, output-diagonal, or 0-operand constant):
+              -- Build NFor outSh with optional inner EReduce (+) over dummy vertices,
+              -- then immediately simplify the EReduce via SparseIndex!
+              case (eqT @a @Double, eqT @a @Float, eqT @a @Int64) of
+                (Just Refl, _, _) -> lowerSymTermViaFor sc outSh scale outLs verts ops epsList
+                (_, Just Refl, _) -> lowerSymTermViaFor sc outSh scale outLs verts ops epsList
+                (_, _, Just Refl) -> lowerSymTermViaFor sc outSh scale outLs verts ops epsList
+                _ ->
+                  if null epsList && not hasDupOut && null ops && not hasDynDisc
+                    then
+                      case mkIntScaleExpr @n @a totalScale of
+                        Just _ ->
+                          withFresh sc $ \b _ ->
+                            case mkIntScaleExpr @_ @a totalScale of
+                              Just cE -> mkFor outSh b cE
+                              Nothing -> error "Janus.Tensor.Contract: unreachable"
+                        Nothing -> error "Janus.Tensor.Contract: unsupported scalar for empty symbolic contraction"
+                    else error "Janus.Tensor.Contract: Levi-Civita / diagonal-output contraction requires Float, Double, or Int64"
+
+    scaleNode ::
+      forall n i a.
+      (Distinct n, TensorScalar a) =>
+      Scope n ->
+      SIx i ->
+      Int ->
+      RawNode n i a ->
+      RawNode n i a
+    scaleNode sc outSh s nd =
+      case (eqT @a @Double, eqT @a @Float, eqT @a @Int64) of
+        (Just Refl, _, _) -> scaleNum sc outSh s nd
+        (_, Just Refl, _) -> scaleNum sc outSh s nd
+        (_, _, Just Refl) -> scaleNum sc outSh s nd
+        _ -> nd
+      where
+        scaleNum :: forall a0. (TensorScalar a0, Num a0, Show a0) => Scope n -> SIx i -> Int -> RawNode n i a0 -> RawNode n i a0
+        scaleNum sc0 sh0 scInt n0 =
+          withFresh sc0 $ \b _ ->
+            let v = mkIndex (sinkNode n0) (RIxVar (nameOf b) sh0)
+             in mkFor sh0 b $
+                  if scInt == -1
+                    then mkUnOp UNeg v
+                    else mkBinOp BMul (mkLit (fromIntegral scInt)) v
+
+    lowerSymTermViaFor ::
+      forall n i a.
+      (Distinct n, TensorScalar a, Num a, Show a) =>
+      Scope n ->
+      SIx i ->
+      Int ->
+      [Int] ->
+      Map.Map Int DimSpec ->
+      [ContractOperand n a] ->
+      [(Int, [Int])] ->
+      RawNode n i a
+    lowerSymTermViaFor sc outSh scale outLs verts ops epsList =
+      let outSet = IS.fromList outLs
+          dummyIds = [v | (v, _) <- Map.toAscList verts, not (IS.member v outSet)]
+          dummyShapes = [dimSpecToSIx (verts Map.! v) | v <- dummyIds]
+       in withFresh sc $ \bOut scOut ->
+            let outLeaves = splitFlatIx outSh (RIxVar (nameOf bOut) outSh)
+                -- Pair each unique out label with its first leaf position, and record
+                -- equality constraints for any repeated output label positions.
+                (outMap, dupEqs) =
+                  foldl'
+                    ( \(mp, eqs) (lbl, leaf) ->
+                        case IM.lookup lbl mp of
+                          Nothing -> (IM.insert lbl leaf mp, eqs)
+                          Just prevLeaf ->
+                            let c = case (prevLeaf, leaf) of
+                                  (SomeRawIx p1, SomeRawIx p2) -> mkCmp CEq (mkOrd p1) (mkOrd p2)
+                             in (mp, c : eqs)
+                    )
+                    (IM.empty, [])
+                    (zip outLs outLeaves)
+                buildBody ::
+                  forall m.
+                  (Distinct m, DExt n m) =>
+                  IM.IntMap (SomeRawIx m) ->
+                  RawExpr m a
+                buildBody lblMap =
+                  let opExprs =
+                        [ let opSh = rawNodeShape opN
+                              opLeaves = [lblMap IM.! l | l <- ls]
+                              opIx = case rebuildShapeIx opSh opLeaves of
+                                Just r -> r
+                                Nothing ->
+                                  -- Fallback via ord conversion if static/tagged leaf shapes differ
+                                  case rebuildShapeIx opSh (zipWith coerceLeaf (flattenSIx opSh) opLeaves) of
+                                    Just r -> r
+                                    Nothing -> error "Janus.Tensor.Contract.lowerSymTermViaFor: operand shape mismatch"
+                           in mkIndex (sinkNode opN) opIx
+                          | ContractOperand opN ls <- ops
+                        ]
+                      epsExprs =
+                        [ let argOrds = [case lblMap IM.! l of SomeRawIx r -> mkOrd r | l <- ls]
+                           in mkLeviCivitaPrim d argOrds
+                          | (d, ls) <- epsList
+                        ]
+                      scaleExpr =
+                        if scale == 1
+                          then []
+                          else [mkLit (fromIntegral scale)]
+                      allFactors = scaleExpr <> epsExprs <> opExprs
+                   in case allFactors of
+                        [] -> mkLit 1
+                        [x] -> x
+                        (x : xs) -> foldl' (mkBinOp BMul) x xs
+
+                coerceLeaf :: forall m. SomeSIx -> SomeRawIx m -> SomeRawIx m
+                coerceLeaf (SomeSIx targetS) (SomeRawIx r) = SomeRawIx (RIxFromOrd targetS (mkOrd r))
+
+                rawVal =
+                  case dummyIds of
+                    [] -> buildBody outMap
+                    _ ->
+                      case rebuildProdSIx dummyShapes of
+                        SomeSIx dSh ->
+                          let redExpr =
+                                withFresh scOut $ \bD _ ->
+                                  let dLeaves = splitFlatIx dSh (RIxVar (nameOf bD) dSh)
+                                      dMap = IM.fromList (zip dummyIds dLeaves)
+                                      outMapSunk = IM.map (\(SomeRawIx r) -> SomeRawIx (sinkIx r)) outMap
+                                      fullMap = IM.union outMapSunk dMap
+                                      mon = reifyMonoid @(Sum (Expr a))
+                                      bodyD = case dExtTrans (binderExt bOut) (binderExt bD) of Ext -> buildBody fullMap
+                                   in case simplifyReduceSparse scOut mon dSh bD bodyD of
+                                        Just simp -> simp
+                                        Nothing -> mkReduce mon dSh bD bodyD
+                           in redExpr
+                finalBody =
+                  if null dupEqs
+                    then rawVal
+                    else mkIf (foldr1 (mkBinOp BAnd) (reverse dupEqs)) rawVal (mkLit 0)
+             in mkFor outSh bOut finalBody
 
 -- | Build an N-ary Einstein tensor contraction over any open-world
 -- 'TensorSemiring' @sr@ via visible type application (e.g. @contractWith \@LogSR@).

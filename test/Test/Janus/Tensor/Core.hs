@@ -205,7 +205,7 @@ checkMerkleAndBetaEta = do
       fusedPlan = optimizeToClusterPlan defaultCPUILPConfig defaultPlanConfig emptyDimEnv (buildTensorFn fusedFn)
   assertEqual "Expected 0 scratch bytes for beta-fused single-use auto-shared forIx" 0 (cpScratchBytes fusedPlan)
   case cpClusters fusedPlan of
-    [ClusterFor _ SIxUnit _ _ [SomeClusterBinding _ _ _ _ _ (EBinOp _ BAdd (EIndex _ (NInput _ _ _) (RIxConst 3 _)) (ELit _ (v :: a)))] _]
+    [ClusterFor _ SIxUnit _ _ [SomeClusterBinding _ _ _ _ _ (EBinOp _ BAdd (EIndex _ (NInput _ _ _) (RIxConst 3 _)) (ELit _ (v :: a)))] _ _]
       | Just Refl <- eqT @a @Double, v == 5.0 -> pure ()
     _ -> assertFailure "Expected optimizeToClusterPlan to beta-fuse single-use auto-shared forIx into EBinOp over NInput"
 

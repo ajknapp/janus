@@ -223,6 +223,7 @@ import Janus.Tensor.IR
     buildNode,
     evalIxExpr,
     fromNode,
+    leviCivitaDimAttrKey,
     mapExpr2,
     materialize,
     mkAnnotateExpr,
@@ -1236,8 +1237,11 @@ jvpExprM sc env = \case
               dfFn = bindIxExprInScope sc b dBody
               dRed = unExpr (jvpReduceIR mon sh fFn dfFn (rawExprInScope sc e)) sc
           pure (e, dRed)
-  e@(EScalarPrim _ spec args) ->
-    case lookupPrimAttr scalarADRuleKey (spAttrs spec) of
+  e@(EScalarPrim _ spec args)
+    | Just _ <- lookupPrimAttr leviCivitaDimAttrKey (spAttrs spec) ->
+        pure (e, zeroRawExpr)
+    | otherwise ->
+        case lookupPrimAttr scalarADRuleKey (spAttrs spec) of
       Just rule ->
         withFloatScalar @a
           (error ("jvpExprM: ScalarPrimSpec " <> Text.unpack (spName spec) <> " not supported on complex scalar"))

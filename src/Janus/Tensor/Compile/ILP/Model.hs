@@ -99,8 +99,8 @@ import Janus.Tensor.Compile.Cluster
     clusterRawDeps,
     matchRootDisjointSlices,
     mkClusterAssocScan,
-    mkClusterContract,
-    mkClusterFor,
+    mkClusterContractWithSparse,
+    mkClusterForWithSparse,
     mkClusterIterate,
     mkClusterKernelPrim,
     mkClusterRunAccum,
@@ -5568,7 +5568,7 @@ reconstructClusters cfg cidBase fg dec chosenContractCtc nodeFlops =
                           extendScopeTo emptyScope freshBase $ \(sc0 :: Scope l) ->
                             let (lv, sc1) = unsafeFreshBinderIn sc0
                                 ((bs, _), scFin) = runState (buildBindingsSeq loopSh lv IM.empty comp) sc1
-                             in [mkClusterFor scFin cid loopSh (fgnNumElems firstN) lv bs]
+                             in [mkClusterForWithSparse (fgDimEnv fg) scFin cid loopSh (fgnNumElems firstN) lv bs]
                     [] -> error "buildCluster: empty component"
                 (anc0 : _) ->
                   case fgnKind anc0 of
@@ -5638,7 +5638,7 @@ reconstructClusters cfg cidBase fg dec chosenContractCtc nodeFlops =
                            in [ extendScopeTo emptyScope freshBase $ \(scF :: Scope lF) ->
                                   let (lv, scF1) = unsafeFreshBinderIn scF
                                       ((bs, _), scF2) = runState (buildBindingsSeq prodSh lv IM.empty stIds) scF1
-                                   in mkClusterFor scF2 (cid * 100 + k) prodSh (fgnNumElems firstN) lv (map forceManBinding bs)
+                                   in mkClusterForWithSparse (fgDimEnv fg) scF2 (cid * 100 + k) prodSh (fgnNumElems firstN) lv (map forceManBinding bs)
                                 | (k, stIds) <- zip [0 :: Int ..] stages
                               ]
               _ ->
@@ -5647,7 +5647,7 @@ reconstructClusters cfg cidBase fg dec chosenContractCtc nodeFlops =
                       SomeSIx loopSh ->
                         let (lv, scF1) = unsafeFreshBinderIn scF
                             ((bs, _), scF2) = runState (buildBindingsSeq loopSh lv IM.empty comp) scF1
-                         in mkClusterFor scF2 cid loopSh (fgnNumElems firstN) lv bs
+                         in mkClusterForWithSparse (fgDimEnv fg) scF2 cid loopSh (fgnNumElems firstN) lv bs
                 ]
 
       buildScanSeqCluster :: Int -> [Int] -> FusedCluster
@@ -5810,7 +5810,8 @@ reconstructClusters cfg cidBase fg dec chosenContractCtc nodeFlops =
                           (sVar, sc2) = unsafeFreshBinderIn sc1
                           reg1 = IM.singleton aid sVar
                           ((postBs, _), scFin) = runState (buildBindingsSeq (csOutShape spec) lv reg1 postIds) sc2
-                       in mkClusterContract
+                       in mkClusterContractWithSparse
+                            (fgDimEnv fg)
                             scFin
                             cid
                             (fgnDigest anc)

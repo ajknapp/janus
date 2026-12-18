@@ -64,7 +64,7 @@ import Janus.Tensor.Compile.ILP
 import Janus.Tensor.Compile.Layout
 import Janus.Tensor.Compile.LoopSchedule
 import Janus.Tensor.Compile.Schedule
-import Janus.Tensor.Contract
+import Janus.Tensor.Contract hiding (delta, eps, eps2, eps3, eps4, genDelta)
 import Janus.Tensor.Custom
 import Janus.Tensor.DSL hiding (inputNode, inputTab)
 import Janus.Tensor.IR hiding (IxExpr (..), mkScalarPrim)

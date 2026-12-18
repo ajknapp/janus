@@ -47,6 +47,10 @@ module Janus.Tensor.Linalg
     -- * Structured Table Constructors
     eyeTab,
     diagMatTab,
+    leviCivitaTab2,
+    leviCivitaTab3,
+    leviCivitaTab4,
+    cross3,
     linspaceTab,
     tabFromList,
 
@@ -101,6 +105,19 @@ module Janus.Tensor.Linalg
     -- * Symmetric / Hermitian Eigensolver (SYEV / HEEV)
     eigh,
     eigvalsh,
+
+    -- * Matrix-Free Conjugate Gradient, Block-CG & GP Hutchinson Surrogate
+    CGStateIx,
+    BlockCGStateIx,
+    cgSolveMatrixFree,
+    blockCGSolveMatrixFree,
+    cgInitState,
+    cgExtractSolution,
+    cgStepMatrixFree,
+    blockCGInitState,
+    blockCGExtractSolution,
+    blockCGStepMatrixFree,
+    gpHutchinsonSurrogateNLL,
   )
 where
 
@@ -138,12 +155,16 @@ import Janus.Tensor.Algebra
   )
 import Janus.Tensor.DSL
   ( HNodesDSL (..),
-    IxExpr (IxConst, IxOrd, IxPair, IxUnit),
+    IxExpr (IxConst, IxInL, IxInR, IxOrd, IxPair, IxQuad, IxTriple, IxUnit),
     castT,
     conjT,
     forIx,
     ixOrd,
     ixSizeExpr,
+    letTab,
+    leviCivita2,
+    leviCivita3,
+    leviCivita4,
     lit,
     magSqT,
     realPartT,
@@ -151,6 +172,7 @@ import Janus.Tensor.DSL
     select,
     sumIx,
     (!),
+    (.&&),
     (.<),
     (.==),
     (.>),
@@ -160,8 +182,12 @@ import Janus.Tensor.IR
   ( ContractOperand (..),
     ContractSpec (..),
     Expr (..),
+    MatrixTab,
     RawIx (RIxConst),
     Tab,
+    Tensor3Tab,
+    Tensor4Tab,
+    VectorTab,
     fromNode,
     liftRawNode,
     materialize,
@@ -188,6 +214,22 @@ import Janus.Tensor.Lower.CPU.BLIS
     TriSide (..),
     TriTrans (..),
     TriUplo (..),
+  )
+import Janus.Tensor.ST
+  ( freezeMTab,
+    liveMTab,
+    modifyTRef,
+    newMTab,
+    newTRef,
+    parForST_,
+    peekTRef,
+    readMTab,
+    readTRef,
+    runTensorST,
+    sumST,
+    whileSTM,
+    writeMTab,
+    writeTRef,
   )
 
 --------------------------------------------------------------------------------
@@ -290,6 +332,41 @@ diagMatTab ::
 diagMatTab d =
   forIx $ \(IxPair i@(IxOrd io) (IxOrd jo)) ->
     select (io .== jo) (d ! i) (lit 0)
+
+-- | 2D Levi-Civita tensor @eps_{i j}@ over @[2, 2]@.
+leviCivitaTab2 ::
+  forall a.
+  (TensorScalar a, Num a, Show a) =>
+  MatrixTab 2 2 (Expr a)
+leviCivitaTab2 = forIx $ \(IxPair i j) -> leviCivita2 i j
+
+-- | 3D Levi-Civita tensor @eps_{i j k}@ over @[3, 3, 3]@.
+leviCivitaTab3 ::
+  forall a.
+  (TensorScalar a, Num a, Show a) =>
+  Tensor3Tab 3 3 3 (Expr a)
+leviCivitaTab3 = forIx $ \(IxTriple i j k) -> leviCivita3 i j k
+
+-- | 4D Levi-Civita tensor @eps_{i j k l}@ over @[4, 4, 4, 4]@.
+leviCivitaTab4 ::
+  forall a.
+  (TensorScalar a, Num a, Show a) =>
+  Tensor4Tab 4 4 4 4 (Expr a)
+leviCivitaTab4 = forIx $ \(IxQuad i j k l) -> leviCivita4 i j k l
+
+-- | 3D vector cross product @(u x v)_i = sum_{j,k} eps_{i j k} u_j v_k@.
+-- Compiles algebraically to 2 multiplies + 1 subtract per component with zero
+-- inner loops.
+cross3 ::
+  forall a.
+  (TensorScalar a, Num a, Show a) =>
+  VectorTab 3 (Expr a) ->
+  VectorTab 3 (Expr a) ->
+  VectorTab 3 (Expr a)
+cross3 u v =
+  forIx @(IxFin 3) $ \i ->
+    sumIx @(IxProd (IxFin 3) (IxFin 3)) $ \(IxPair j k) ->
+      leviCivita3 i j k * (u ! j) * (v ! k)
 
 -- | Evenly spaced inclusive grid over @[start, stop]@ of length @|n|@.
 linspaceTab ::
@@ -1063,3 +1140,277 @@ eigvalsh a =
         (eigvalshADRule @n @a eigh)
         (\(HTCons a' HTNil) -> eigvalshBlockedST a')
         (HTCons a HTNil)
+
+--------------------------------------------------------------------------------
+-- 9. Matrix-Free Conjugate Gradient, Block-CG & GP Hutchinson Surrogate
+--------------------------------------------------------------------------------
+
+-- | Packed state index set @(x, r, p)@ for 'cgStepMatrixFree' (compatible with
+-- 'Janus.Tensor.Pack.iterateStepC' \/ 'Janus.Tensor.Pack.iterateStepCUDA').
+type CGStateIx i = IxSum i (IxSum i i)
+
+-- | Packed state index set @(X, R, P)@ for 'blockCGStepMatrixFree' (compatible
+-- with 'Janus.Tensor.Pack.iterateStepC' \/ 'Janus.Tensor.Pack.iterateStepCUDA').
+type BlockCGStateIx i p = IxSum (IxProd i p) (IxSum (IxProd i p) (IxProd i p))
+
+packIxSum2 ::
+  forall i j a.
+  (IxSet i, IxSet j, TensorScalar a) =>
+  Tab i (Expr a) ->
+  Tab j (Expr a) ->
+  Tab (IxSum i j) (Expr a)
+packIxSum2 t1 t2 =
+  let n1 = ixSizeExpr (six @i)
+   in forIx @(IxSum i j) $ \(IxOrd o) ->
+        select (o .< n1) (t1 ! IxOrd o) (t2 ! IxOrd (o - n1))
+
+-- | Matrix-free Conjugate Gradient solver for symmetric positive definite
+-- linear operators @A x = b@ in strictly @O(|i|)@ memory (never materializes
+-- @A@). Runs up to @maxIters@ iterations inside 'TensorST' with early stopping
+-- once @||r||^2 <= tol^2 * ||b||^2@.
+--
+-- Composes directly with symbolic kernel operators such as
+-- @matvec (rbfMat x logSn)@ or @\\v -> forIx (\\i -> sumIx (\\j -> ...))@.
+cgSolveMatrixFree ::
+  forall i a.
+  (IxSet i, TensorScalar a, Fractional a, Ord a, Show a) =>
+  Int ->
+  Expr a ->
+  (Tab i (Expr a) -> Tab i (Expr a)) ->
+  Tab i (Expr a) ->
+  Tab i (Expr a)
+cgSolveMatrixFree maxIters tol applyA b =
+  runTensorST $ do
+    xM <- newMTab (forIx @i (const (lit 0)))
+    rM <- newMTab b
+    pM <- newMTab b
+    apM <- newMTab (forIx @i (const (lit 0)))
+    rrRef <- newTRef (lit (0 :: a))
+    sumST @i rrRef (\k -> let rk = liveMTab rM ! k in rk * rk)
+    bNormSqRef <- newTRef (lit (0 :: a))
+    sumST @i bNormSqRef (\k -> let bk = b ! k in bk * bk)
+    bNormSq <- readTRef bNormSqRef
+    let tolSq = tol * tol * bNormSq
+    pApRef <- newTRef (lit (0 :: a))
+    rrNewRef <- newTRef (lit (0 :: a))
+    iterRef <- newTRef (lit (0 :: Int64))
+    whileSTM
+      (pure ((peekTRef iterRef .< lit (fromIntegral (max 0 maxIters))) .&& (peekTRef rrRef .> tolSq)))
+      $ do
+        let ap = applyA (liveMTab pM)
+        parForST_ @i $ \k -> writeMTab apM k (ap ! k)
+        sumST @i pApRef (\k -> (liveMTab pM ! k) * (liveMTab apM ! k))
+        pAp <- readTRef pApRef
+        rrOld <- readTRef rrRef
+        let alpha = select (pAp .> lit 0) (rrOld / pAp) (lit 0)
+        parForST_ @i $ \k -> do
+          xk <- readMTab xM k
+          pk <- readMTab pM k
+          writeMTab xM k (xk + alpha * pk)
+          rk <- readMTab rM k
+          apk <- readMTab apM k
+          writeMTab rM k (rk - alpha * apk)
+        sumST @i rrNewRef (\k -> let rk = liveMTab rM ! k in rk * rk)
+        rrNew <- readTRef rrNewRef
+        let beta = select (rrOld .> lit 0) (rrNew / rrOld) (lit 0)
+        parForST_ @i $ \k -> do
+          rk <- readMTab rM k
+          pk <- readMTab pM k
+          writeMTab pM k (rk + beta * pk)
+        writeTRef rrRef rrNew
+        modifyTRef iterRef (+ lit 1)
+    freezeMTab xM
+
+-- | Matrix-free multi-RHS (simultaneous Block-CG) solver for @A X = B@ across
+-- @|p|@ right-hand sides in strictly @O(|i| * |p|)@ memory, calling
+-- @applyA@ ONCE per iteration across all @|p|@ search directions.
+--
+-- Maintains independent per-column step sizes @alpha_p, beta_p@ (freezing
+-- columns individually as they converge) and stops early once total squared
+-- residual satisfies @sum_p ||r_p||^2 <= tol^2 * sum_p ||b_p||^2@.
+blockCGSolveMatrixFree ::
+  forall i p a.
+  (IxSet i, IxSet p, TensorScalar a, Fractional a, Ord a, Show a) =>
+  Int ->
+  Expr a ->
+  (Tab (IxProd i p) (Expr a) -> Tab (IxProd i p) (Expr a)) ->
+  Tab (IxProd i p) (Expr a) ->
+  Tab (IxProd i p) (Expr a)
+blockCGSolveMatrixFree maxIters tol applyA bMat =
+  runTensorST $ do
+    xM <- newMTab (forIx @(IxProd i p) (const (lit 0)))
+    rM <- newMTab bMat
+    pM <- newMTab bMat
+    apM <- newMTab (forIx @(IxProd i p) (const (lit 0)))
+    rrOldM <- newMTab (forIx @p (\q -> sumIx @i (\k -> let v = bMat ! IxPair k q in v * v)))
+    pApM <- newMTab (forIx @p (const (lit 0)))
+    rrNewM <- newMTab (forIx @p (const (lit 0)))
+    alphaM <- newMTab (forIx @p (const (lit 0)))
+    betaM <- newMTab (forIx @p (const (lit 0)))
+    bTotRef <- newTRef (lit (0 :: a))
+    sumST @p bTotRef (\q -> liveMTab rrOldM ! q)
+    bTot <- readTRef bTotRef
+    let tolSqTot = tol * tol * bTot
+    rrTotRef <- newTRef bTot
+    iterRef <- newTRef (lit (0 :: Int64))
+    whileSTM
+      (pure ((peekTRef iterRef .< lit (fromIntegral (max 0 maxIters))) .&& (peekTRef rrTotRef .> tolSqTot)))
+      $ do
+        let ap = applyA (liveMTab pM)
+        parForST_ @(IxProd i p) $ \ip -> writeMTab apM ip (ap ! ip)
+        parForST_ @p $ \q -> do
+          let pAp = sumIx @i (\k -> (liveMTab pM ! IxPair k q) * (liveMTab apM ! IxPair k q))
+          writeMTab pApM q pAp
+          rrOld <- readMTab rrOldM q
+          writeMTab alphaM q (select (pAp .> lit 0) (rrOld / pAp) (lit 0))
+        parForST_ @(IxProd i p) $ \ip@(IxPair _ q) -> do
+          aQ <- readMTab alphaM q
+          xk <- readMTab xM ip
+          pk <- readMTab pM ip
+          writeMTab xM ip (xk + aQ * pk)
+          rk <- readMTab rM ip
+          apk <- readMTab apM ip
+          writeMTab rM ip (rk - aQ * apk)
+        parForST_ @p $ \q -> do
+          let rrNew = sumIx @i (\k -> let rk = liveMTab rM ! IxPair k q in rk * rk)
+          writeMTab rrNewM q rrNew
+          rrOld <- readMTab rrOldM q
+          writeMTab betaM q (select (rrOld .> lit 0) (rrNew / rrOld) (lit 0))
+          writeMTab rrOldM q rrNew
+        parForST_ @(IxProd i p) $ \ip@(IxPair _ q) -> do
+          bQ <- readMTab betaM q
+          rk <- readMTab rM ip
+          pk <- readMTab pM ip
+          writeMTab pM ip (rk + bQ * pk)
+        sumST @p rrTotRef (\q -> liveMTab rrOldM ! q)
+        modifyTRef iterRef (+ lit 1)
+    freezeMTab xM
+
+-- | Construct the initial packed CG state @(x = 0, r = b, p = b)@ for
+-- 'cgStepMatrixFree' and 'Janus.Tensor.Pack.iterateStepC' \/ 'Janus.Tensor.Pack.iterateStepCUDA'.
+cgInitState ::
+  forall i a.
+  (IxSet i, TensorScalar a, Num a, Show a) =>
+  Tab i (Expr a) ->
+  Tab (CGStateIx i) (Expr a)
+cgInitState b =
+  packIxSum2 (forIx @i (const (lit 0))) (packIxSum2 b b)
+
+-- | Extract the solution vector @x@ from a packed 'CGStateIx' state.
+cgExtractSolution ::
+  forall i a.
+  (IxSet i, TensorScalar a) =>
+  Tab (CGStateIx i) (Expr a) ->
+  Tab i (Expr a)
+cgExtractSolution st = forIx @i (\k -> st ! IxInL k)
+
+-- | Pure single-iteration matrix-free CG step returning @(nextState, ||r_new||^2)@.
+--
+-- Designed to pass directly to 'Janus.Tensor.Pack.iterateStepC',
+-- 'Janus.Tensor.Pack.iterateStepCUDA', 'Janus.Tensor.Pack.iterateStepIO', or
+-- 'Janus.Tensor.Pack.iterateStepCUDAIO': every iteration runs through the full
+-- ILP + KeOps 2D tiling + AVX2\/SLEEF + CUDA @__shared__@ pipeline in a single
+-- compiled grid launch with @O(1)@ pointer ping-pong and zero @O(N^2)@ memory.
+cgStepMatrixFree ::
+  forall i a.
+  (IxSet i, TensorScalar a, Fractional a, Ord a, Show a) =>
+  (Tab i (Expr a) -> Tab i (Expr a)) ->
+  Tab (CGStateIx i) (Expr a) ->
+  Tab (IxSum (CGStateIx i) IxUnit) (Expr a)
+cgStepMatrixFree applyA st =
+  let x = forIx @i (\k -> st ! IxInL k)
+      r = forIx @i (\k -> st ! IxInR (IxInL k))
+      p = forIx @i (\k -> st ! IxInR (IxInR k))
+      ap = letTab (applyA p)
+      rrOld = dot r r
+      pAp = dot p ap
+      alpha = select (pAp .> lit 0) (rrOld / pAp) (lit 0)
+      xNext = forIx @i (\k -> (x ! k) + alpha * (p ! k))
+      rNext = letTab (forIx @i (\k -> (r ! k) - alpha * (ap ! k)))
+      rrNew = dot rNext rNext
+      beta = select (rrOld .> lit 0) (rrNew / rrOld) (lit 0)
+      pNext = forIx @i (\k -> (rNext ! k) + beta * (p ! k))
+      stNext = packIxSum2 xNext (packIxSum2 rNext pNext)
+      diagTab = forIx @IxUnit (const rrNew)
+   in packIxSum2 stNext diagTab
+
+-- | Construct the initial packed Block-CG state @(X = 0, R = B, P = B)@ for
+-- 'blockCGStepMatrixFree' and 'Janus.Tensor.Pack.iterateStepC' \/ 'Janus.Tensor.Pack.iterateStepCUDA'.
+blockCGInitState ::
+  forall i p a.
+  (IxSet i, IxSet p, TensorScalar a, Num a, Show a) =>
+  Tab (IxProd i p) (Expr a) ->
+  Tab (BlockCGStateIx i p) (Expr a)
+blockCGInitState bMat =
+  packIxSum2 (forIx @(IxProd i p) (const (lit 0))) (packIxSum2 bMat bMat)
+
+-- | Extract the solution matrix @X@ from a packed 'BlockCGStateIx' state.
+blockCGExtractSolution ::
+  forall i p a.
+  (IxSet i, IxSet p, TensorScalar a) =>
+  Tab (BlockCGStateIx i p) (Expr a) ->
+  Tab (IxProd i p) (Expr a)
+blockCGExtractSolution st = forIx @(IxProd i p) (\ip -> st ! IxInL ip)
+
+-- | Pure single-iteration matrix-free Block-CG step returning
+-- @(nextState, sum_p ||r_p^{new}||^2)@.
+--
+-- Passing this step to 'Janus.Tensor.Pack.iterateStepC' or
+-- 'Janus.Tensor.Pack.iterateStepCUDA' compiles @applyA pMat@ through the full
+-- Multi-RHS KeOps 2D tiled pipeline (evaluating @K(x_i, x_j)@ **once** per
+-- @(i, j)@ pair across all @|p|@ RHS columns, using transposed-L1 AVX2\/SLEEF
+-- on CPU and @__shared__@ + unrolled register accumulators on CUDA!).
+blockCGStepMatrixFree ::
+  forall i p a.
+  (IxSet i, IxSet p, TensorScalar a, Fractional a, Ord a, Show a) =>
+  (Tab (IxProd i p) (Expr a) -> Tab (IxProd i p) (Expr a)) ->
+  Tab (BlockCGStateIx i p) (Expr a) ->
+  Tab (IxSum (BlockCGStateIx i p) IxUnit) (Expr a)
+blockCGStepMatrixFree applyA st =
+  let xMat = forIx @(IxProd i p) (\ip -> st ! IxInL ip)
+      rMat = forIx @(IxProd i p) (\ip -> st ! IxInR (IxInL ip))
+      pMat = forIx @(IxProd i p) (\ip -> st ! IxInR (IxInR ip))
+      apMat = letTab (applyA pMat)
+      rrOldV = letTab (forIx @p (\q -> sumIx @i (\k -> let rk = rMat ! IxPair k q in rk * rk)))
+      pApV = letTab (forIx @p (\q -> sumIx @i (\k -> (pMat ! IxPair k q) * (apMat ! IxPair k q))))
+      alphaV = letTab (forIx @p (\q -> let d = pApV ! q in select (d .> lit 0) ((rrOldV ! q) / d) (lit 0)))
+      xNext = forIx @(IxProd i p) (\ip@(IxPair _ q) -> (xMat ! ip) + (alphaV ! q) * (pMat ! ip))
+      rNext = letTab (forIx @(IxProd i p) (\ip@(IxPair _ q) -> (rMat ! ip) - (alphaV ! q) * (apMat ! ip)))
+      rrNewV = letTab (forIx @p (\q -> sumIx @i (\k -> let rk = rNext ! IxPair k q in rk * rk)))
+      betaV = letTab (forIx @p (\q -> let d = rrOldV ! q in select (d .> lit 0) ((rrNewV ! q) / d) (lit 0)))
+      pNext = forIx @(IxProd i p) (\ip@(IxPair _ q) -> (rNext ! ip) + (betaV ! q) * (pMat ! ip))
+      stNext = packIxSum2 xNext (packIxSum2 rNext pNext)
+      rrTot = sumIx @p (\q -> rrNewV ! q)
+      diagTab = forIx @IxUnit (const rrTot)
+   in packIxSum2 stNext diagTab
+
+-- | Matrix-free stochastic trace surrogate for Gaussian Process negative
+-- marginal log-likelihood gradients (Gardner et al. 2018 \/ GPyTorch \/ KeOps):
+--
+-- Given pre-solved @alpha ≈ K(theta)^{-1} y@ and probe solves
+-- @W ≈ K(theta)^{-1} Z@ (treated as constants w.r.t. @theta@), differentiating
+--
+-- @
+--   surrogate(theta) = -0.5 * dot alpha (applyK alpha)
+--                    + (0.5 / |p|) * sum_{i,q} W[i,q] * (applyKMat Z)[i,q]
+-- @
+--
+-- with 'Janus.Tensor.AD.grad' yields an unbiased Hutchinson estimator of
+-- @d\/dtheta [ 0.5 * y^T K^{-1} y + 0.5 * log det K ]@ using strictly
+-- @O(|i| * |p|)@ memory in both the forward and reverse-mode AD passes!
+gpHutchinsonSurrogateNLL ::
+  forall i p a.
+  (IxSet i, IxSet p, TensorScalar a, Fractional a, Show a) =>
+  (Tab i (Expr a) -> Tab i (Expr a)) ->
+  (Tab (IxProd i p) (Expr a) -> Tab (IxProd i p) (Expr a)) ->
+  Tab i (Expr a) ->
+  Tab (IxProd i p) (Expr a) ->
+  Tab (IxProd i p) (Expr a) ->
+  Expr a
+gpHutchinsonSurrogateNLL applyK applyKMat alpha zProbes wSolves =
+  let ka = applyK alpha
+      kz = applyKMat zProbes
+      invP = lit (1 :: a) / castT (ixSizeExpr (six @p))
+      dataTerm = lit (-0.5) * dot alpha ka
+      traceTerm = lit 0.5 * invP * sumIx @(IxProd i p) (\ip -> (wSolves ! ip) * (kz ! ip))
+   in dataTerm + traceTerm
