@@ -43,6 +43,7 @@ module Janus.Tensor.Compile.ILP.Cost
   )
 where
 
+import qualified Data.IntMap.Strict as IM
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as Text
 import GHC.TypeLits (symbolVal)
@@ -66,7 +67,7 @@ import Janus.Tensor.Compile.Layout
     TensorLayout (..),
     layoutInnermostUnitAxis,
   )
-import Janus.Tensor.Foil (nameId)
+import Janus.Tensor.Foil (binderId, nameId)
 import Janus.Tensor.IR (RawExpr (..), RawIx (..), ScalarBinOp (..))
 import Janus.Tensor.Index
   ( DimEnv,
@@ -237,9 +238,8 @@ layoutAccessPenaltyBytes hw elemBytes dims lay mPrefAxis =
         | fitsL2 = 1.15
         | otherwise = 1.45
       nonStridedSimdPen = case hw of
-        HWProfileCPU _ ->
-          if fitsL1 || (mPrefAxis == Nothing && stencilFitsL1) then 0.22 else 0.0
-        HWProfileGPU _ -> if fitsL1 then 0.15 else 0.0
+        HWProfileCPU _ -> 0.35
+        HWProfileGPU _ -> 0.45
       safeAt idx xs def =
         case drop idx xs of
           (x : _) | idx >= 0 -> x
@@ -260,7 +260,12 @@ layoutAccessPenaltyBytes hw elemBytes dims lay mPrefAxis =
         LayoutInterleaved ax (InterleaveAoSoA _) _ ->
           case mPrefAxis of
             Just p | p == ax -> 1.0
-            _ -> 1.15
+            _ ->
+              -- Interleaving a non-innermost axis puts stride-W on the innermost
+              -- logical axis, breaking GPU warp coalescing and CPU SIMD.
+              case hw of
+                HWProfileCPU _ -> max 1.55 (rowMultiAxisPen + nonStridedSimdPen)
+                HWProfileGPU _ -> max 2.20 (rowMultiAxisPen + nonStridedSimdPen)
         LayoutStrided perm pads ->
           case (mPrefAxis, unitAx) of
             (Just p, Just u) | p == u ->
@@ -440,22 +445,145 @@ morphGatherPenalty = \case
         if st <= 1 && dil <= 1 then 0.05 else 0.35
       AffineProd f g -> max (affinePenalty f) (affinePenalty g)
 
+data OrdAccess
+  = OAConst
+  | OABlock
+  | OAUnit
+  | OARev
+  | OAStrided
+  | OAUnknown
+  deriving stock (Eq, Ord, Show)
+
 ixGatherInfo :: Int -> RawIx n k -> (Bool, Double)
 ixGatherInfo loopVar ix
   | ixIsSimpleVar loopVar ix = (True, 0.0)
-  | otherwise = (False, go ix)
+  | otherwise = (False, go IM.empty ix)
   where
-    go :: RawIx m k' -> Double
-    go = \case
+    joinOA :: OrdAccess -> OrdAccess -> OrdAccess
+    joinOA = max
+
+    oaPenalty :: OrdAccess -> Double
+    oaPenalty = \case
+      OAConst -> 0.0
+      OABlock -> 0.0
+      OAUnit -> 0.0
+      OARev -> 0.1
+      OAStrided -> 0.5
+      OAUnknown -> 0.75
+
+    classifyIx :: IM.IntMap OrdAccess -> RawIx m k' -> OrdAccess
+    classifyIx env = \case
+      RIxVar v _ -> if nameId v == loopVar then OAUnit else OAConst
+      RIxConst {} -> OAConst
+      RIxPair a b ->
+        case (classifyIx env a, classifyIx env b) of
+          (OAConst, pb) -> pb
+          (OABlock, pb) -> pb
+          (pa, OAConst) -> pa
+          (pa, pb) -> joinOA pa pb
+      RIxFst p ->
+        case classifyIx env p of
+          OAConst -> OAConst
+          OAUnit -> OABlock
+          other -> other
+      RIxSnd p -> classifyIx env p
+      RIxInL _ a -> classifyIx env a
+      RIxInR _ b -> classifyIx env b
+      RIxTag _ a -> classifyIx env a
+      RIxUntag a -> classifyIx env a
+      RIxApplyIso iso a ->
+        let pa = classifyIx env a
+            mp = morphGatherPenalty (MorphIso iso)
+         in if mp <= 0.0
+              then pa
+              else if mp <= 0.15 then joinOA OARev pa else joinOA OAStrided pa
+      RIxApplyPrism pr a ->
+        let pa = classifyIx env a
+            mp = morphGatherPenalty (MorphPrism pr)
+         in if mp <= 0.0
+              then pa
+              else if mp <= 0.15 then joinOA OARev pa else joinOA OAStrided pa
+      RIxFromOrd _ e -> classifyExpr env e
+
+    classifyExpr :: IM.IntMap OrdAccess -> RawExpr m b -> OrdAccess
+    classifyExpr env = \case
+      ELit {} -> OAConst
+      EShapeSize {} -> OAConst
+      EScalarVar _ v _ -> IM.findWithDefault OAConst (nameId v) env
+      EOrd _ ix' -> classifyIx env ix'
+      EAnnotate _ _ x -> classifyExpr env x
+      ECast _ x -> classifyExpr env x
+      EUnOp _ _ x ->
+        case classifyExpr env x of
+          OAConst -> OAConst
+          OAUnit -> OARev
+          other -> other
+      ELet _ b rhs body ->
+        let env' = IM.insert (binderId b) (classifyExpr env rhs) env
+         in classifyExpr env' body
+      ESelect _ _ t f -> joinOA (classifyExpr env t) (classifyExpr env f)
+      EIf _ _ t f -> joinOA (classifyExpr env t) (classifyExpr env f)
+      EBinOp _ op x y ->
+        let px = classifyExpr env x
+            py = classifyExpr env y
+         in case op of
+              BAdd ->
+                case (px, py) of
+                  (OAConst, b) -> b
+                  (a, OAConst) -> a
+                  (OABlock, b) -> b
+                  (a, OABlock) -> a
+                  (OAUnknown, _) -> OAUnknown
+                  (_, OAUnknown) -> OAUnknown
+                  _ -> OAStrided
+              BSub ->
+                case (px, py) of
+                  (a, OAConst) -> a
+                  (a, OABlock) -> a
+                  (OAConst, OAUnit) -> OARev
+                  (OABlock, OAUnit) -> OARev
+                  (OAUnknown, _) -> OAUnknown
+                  (_, OAUnknown) -> OAUnknown
+                  _ -> OAStrided
+              BMul ->
+                case (px, py) of
+                  (OAConst, OAConst) -> OAConst
+                  (OABlock, OAConst) -> OABlock
+                  (OAConst, OABlock) -> OABlock
+                  (OAUnknown, _) -> OAUnknown
+                  (_, OAUnknown) -> OAUnknown
+                  _ -> OAStrided
+              BRem ->
+                case (px, py) of
+                  (OAConst, OAConst) -> OAConst
+                  (OAUnit, OAConst) -> OAUnit
+                  (OABlock, OAConst) -> OABlock
+                  (OAUnknown, _) -> OAUnknown
+                  (_, OAUnknown) -> OAUnknown
+                  _ -> OAStrided
+              BQuot ->
+                case (px, py) of
+                  (OAConst, OAConst) -> OAConst
+                  (OAUnit, OAConst) -> OABlock
+                  (OABlock, OAConst) -> OABlock
+                  (OAUnknown, _) -> OAUnknown
+                  (_, OAUnknown) -> OAUnknown
+                  _ -> OAStrided
+              _ ->
+                if px == OAConst && py == OAConst then OAConst else OAUnknown
+      _ -> OAUnknown
+
+    go :: IM.IntMap OrdAccess -> RawIx m k' -> Double
+    go env = \case
       RIxVar {} -> 0.0
       RIxConst {} -> 0.0
-      RIxPair a b -> max (go a) (go b)
-      RIxFst p -> max 0.25 (go p)
-      RIxSnd p -> max 0.1 (go p)
-      RIxInL _ a -> go a
-      RIxInR _ b -> go b
-      RIxTag _ a -> go a
-      RIxUntag a -> go a
-      RIxApplyIso iso a -> min 1.0 (morphGatherPenalty (MorphIso iso) + go a)
-      RIxApplyPrism pr a -> min 1.0 (morphGatherPenalty (MorphPrism pr) + go a)
-      RIxFromOrd {} -> 0.75
+      RIxPair a b -> max (go env a) (go env b)
+      RIxFst p -> max 0.25 (go env p)
+      RIxSnd p -> go env p
+      RIxInL _ a -> go env a
+      RIxInR _ b -> go env b
+      RIxTag _ a -> go env a
+      RIxUntag a -> go env a
+      RIxApplyIso iso a -> min 1.0 (morphGatherPenalty (MorphIso iso) + go env a)
+      RIxApplyPrism pr a -> min 1.0 (morphGatherPenalty (MorphPrism pr) + go env a)
+      RIxFromOrd _ e -> oaPenalty (classifyExpr env e)

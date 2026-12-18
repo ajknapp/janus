@@ -418,7 +418,10 @@ solvePhase3CPUContractionTopK cfg cpu maxK cd =
           pruned = filter (\nr -> nr <= max (if isComplex then 2 * vecW else vecW) nDim && ceilDiv nr vecW <= max 1 (nVecRegs - 3)) raw
        in if null pruned then [min nDim (max 1 (if isComplex then 2 * vecW else vecW))] else nub pruned
     mcCands = pruneTileCands mDim [8, 16, 32, 48, 64, 96, 128, 192, 256, 384]
-    kcCands = pruneTileCands kDim [8, 16, 32, 64, 128, 256, 384, 512]
+    -- Match BLIS.hs kcCap (192 for AVX-512 f64, 256 otherwise) so Phase-3 never
+    -- sacrifices (MR, NR) register blocking for an unreachable KC that BLIS clamps.
+    kcCap = if cpuSimdBytes cpu >= 64 && eb >= 8 then 192 else 256
+    kcCands = pruneTileCands (min kDim kcCap) (filter (<= kcCap) [8, 16, 32, 64, 128, 192, 256])
     ncCands = pruneTileCands nDim [16, 32, 64, 128, 256, 512, 1024, 2048]
     ukCands = filter (<= max 1 kDim) [1, 2, 4]
     travCands = [TravRowMajor, TravMortonZ, TravHilbert]
@@ -463,13 +466,14 @@ solvePhase3CPUContractionTopK cfg cpu maxK cd =
              in fromIntegral (accMult * mr * nVecs + nVecs + 2) :: Double
       addRowLe [(w, regUsage pair) | (pair, w) <- wReg] (fromIntegral nVecRegs)
 
-      -- Constraint 2: Exact L1d working set (packed B micro-panel KC*NR + A micro-panel MR*KC)
+      -- Constraint 2: Exact L1d working set (resident packed B micro-panel KC*NR
+      -- + streaming A micro-panel lines 0.25*MR*KC per BLIS analytical model).
       -- Allow soft slack when even minimum tiles exceed L1d (never infeasible).
-      let minL1Need = fromIntegral (minimum kcCands * (minimum mrCands + minimum nrCands) * eb) :: Double
+      let minL1Need = fromIntegral (minimum kcCands * minimum nrCands * eb) + 0.25 * fromIntegral (minimum kcCands * minimum mrCands * eb) :: Double
           l1Budget = max minL1Need (0.85 * fromIntegral l1Cap)
       addRowLe
         ( [(w, fromIntegral (kc * nr * eb)) | ((kc, nr), w) <- wKNR]
-            <> [(w, fromIntegral (kc * mr * eb)) | ((kc, mr), w) <- wKMR]
+            <> [(w, 0.25 * fromIntegral (kc * mr * eb)) | ((kc, mr), w) <- wKMR]
         )
         l1Budget
 
@@ -506,14 +510,20 @@ solvePhase3CPUContractionTopK cfg cpu maxK cd =
             let nVecs = ceilDiv nr vecW
                 accRegs = fromIntegral (mr * nVecs) :: Double
                 pipeEff = min 1.0 (accRegs / fromIntegral fmaPipes)
+                -- Model L1 load-port saturation (2 loads/cycle vs 2 FMAs/cycle):
+                -- higher arithmetic intensity mr*nVecs / (mr + nVecs) hides load ports
+                -- and keeps full 6x16 (AVX2) / 12x32 (AVX-512) register blocking.
+                loadRatio = accRegs / fromIntegral (mr + nVecs)
+                loadPortTarget = if nVecRegs >= 32 then 1.65 else 1.45
+                loadPortEff = min 1.0 (loadRatio / loadPortTarget)
                 simdEff = fromIntegral (min nr vecW) / fromIntegral vecW
                 edgeM = fromIntegral (ceilDiv mDim mr * mr) / fromIntegral mDim
                 edgeN = fromIntegral (ceilDiv nDim nr * nr) / fromIntegral nDim
                 tailTie =
                   1.0
-                    + (if mDim `mod` mr /= 0 then 0.015 else 0.0)
-                    + (if nDim `mod` nr /= 0 then 0.015 else 0.0)
-                eff = max 0.05 (pipeEff * simdEff / (edgeM * edgeN * tailTie))
+                    + (if mDim `mod` mr /= 0 then 0.002 else 0.0)
+                    + (if nDim `mod` nr /= 0 then 0.002 else 0.0)
+                eff = max 0.05 (pipeEff * loadPortEff * simdEff / (edgeM * edgeN * tailTie))
              in baseCompTime / eff
           -- Penalize coarse (MC, NC) tiles that under-populate available CPU cores
           parBalancePen (mc, nc) =
@@ -632,7 +642,7 @@ solvePhase3CPUContractionTopK cfg cpu maxK cd =
       _tMemTie <-
         emitRooflineMILP
           0.05
-          (RoofLinear [(tL1, 1.0), (tL2, 1.0), (tL3, 1.0), (tDram, 1.0)] 0.0)
+          (RoofLinear [(tComp, 1.0), (tL1, 1.0), (tL2, 1.0), (tL3, 1.0), (tDram, 1.0)] 0.0)
 
       -- Collect true binary decision variables for no-good cuts
       let binVars =
@@ -793,12 +803,21 @@ solvePhase3GPUContractionTopK cfg gpu maxK cd =
       if kDim < 8
         then [max 4 kDim]
         else pruneTileCands kDim (filter (<= kDim) [8, 16, 32])
-    bkdbCands = [(bk, db) | bk <- bkRaw, db <- if ceilDiv kDim bk > 4 then [False, True] else [False]]
+    bkdbCands =
+      [ (bk, db)
+        | bk <- bkRaw,
+          db <- if gpuSupportsCpAsync gpu && ceilDiv kDim bk > 4 then [False, True] else [False]
+      ]
+    -- Only enable Split-K when M*N truly starves SMs (< numSMs/2 CTAs) and K is
+    -- large enough to amortize atomic reduction + 2nd launch, without displacing
+    -- warp-tiled 128x128 FP32 GEMM on well-populated matrices.
+    estCtaTile = if cdElemTag cd == "f32" && mDim >= 64 && nDim >= 64 then 128 else 64
+    estGridCtas = bDim * ceilDiv mDim estCtaTile * ceilDiv nDim estCtaTile
     splitKCands =
       if cdIsStandardSR cd
         && (cdElemTag cd == "f32" || cdElemTag cd == "f64")
-        && kDim >= 256
-        && bDim * mDim * nDim < numSMs * 4096
+        && kDim >= 512
+        && estGridCtas < max 2 (numSMs `div` 2)
         then [1, 2, 4]
         else [1]
     travCands = [TravRowMajor, TravMortonZ, TravHilbert]
@@ -845,8 +864,10 @@ solvePhase3GPUContractionTopK cfg gpu maxK cd =
       addRowGe [(w, fromIntegral (bx * by)) | ((bx, by), w) <- wThr] 32.0
       addRowLe [(w, fromIntegral (bx * by)) | ((bx, by), w) <- wThr] (fromIntegral maxThrBlk)
 
-      -- Constraint 2: Registers per thread <= maxRegsThr
-      let regsPerThr (tm, tn) = fromIntegral (tm * tn + tm + tn + 16) :: Double
+      -- Constraint 2: Exact 32-bit GPU registers per thread <= maxRegsThr
+      -- (Double uses 2 32-bit regs/elem, Complex Double uses 4).
+      let regsPerElem = max 1 (eb `div` 4)
+          regsPerThr (tm, tn) = fromIntegral (regsPerElem * (tm * tn + tm + tn) + 16) :: Double
       addRowLe [(w, regsPerThr pair) | (pair, w) <- wReg] (fromIntegral maxRegsThr)
 
       -- Constraint 3: Exact total shared memory per CTA (smemA + smemB) <= gpuSmemPerBlockBytes
@@ -902,7 +923,7 @@ solvePhase3GPUContractionTopK cfg gpu maxK cd =
               Just _ -> timeScale * (totalFlops / peakFp32 - totalFlops / peakTensor)
           -- Penalize excessive register pressure per thread (lowers occupancy)
           regOccPen (tm, tn) =
-            let r = tm * tn + tm + tn + 16
+            let r = regsPerElem * (tm * tn + tm + tn) + 16
                 occFactor = min 1.0 (fromIntegral regsPerSM / fromIntegral (max 1 (r * 256 * 2)))
              in baseStdComp * (1.0 / max 0.25 occFactor - 1.0) * 0.25
           -- Penalize small thread counts (< 128 threads/CTA) that starve warp schedulers
@@ -1044,7 +1065,14 @@ solvePhase3GPUContractionTopK cfg gpu maxK cd =
           bn = bx * tn
           vecW = if eb == 4 && nDim `mod` 4 == 0 then 4 else if eb == 8 && nDim `mod` 2 == 0 then 2 else 1
           threads = bx * by
-          minBlks = max 1 (min (gpuMaxBlocksPerSM gpu) (gpuMaxThreadsPerSM gpu `div` max 1 threads))
+          regsPerElemD = max 1 (eb `div` 4)
+          estRegs = max 24 (regsPerElemD * (tm * tn + tm + tn) + 20)
+          maxBlksReg = max 1 (regsPerSM `div` max 1 (threads * estRegs))
+          stagesD = if db then 2 else 1
+          estSmem = max 1 (stagesD * (bm * (bk + smemPad) + bk * (bn + smemPad)) * eb)
+          maxBlksSmem = max 1 (smemPerSM `div` estSmem)
+          maxBlksThr = max 1 (gpuMaxThreadsPerSM gpu `div` max 1 threads)
+          minBlks = max 1 (min (gpuMaxBlocksPerSM gpu) (min maxBlksThr (min maxBlksReg maxBlksSmem)))
        in gpuContractionToMicro
             GPUContractionSched
               { gcsBM = bm,
@@ -1247,14 +1275,14 @@ solvePhase3GPUElementwiseTopK _cfg gpu maxK ep =
     blkCands =
       if isTransp
         then [16, 32]
-        else filter (<= maxBlk) [64, 128, 256, 512]
+        else filter (<= maxBlk) (if totalElems >= 256 then [128, 256, 512] else [64, 128, 256])
     maxVec =
       if isTransp || epHasInnerReduce ep
         then 1
         else
-          if eb == 4 && totalElems `mod` 4 == 0
+          if eb == 4 && totalElems >= 4
             then 4
-            else if eb == 8 && totalElems `mod` 2 == 0 then 2 else 1
+            else if eb == 8 && totalElems >= 2 then 2 else 1
     vecCands = nub [1, maxVec]
     tileCands = if isTransp then [16, 32] else [0]
     travCands = if isTransp && totalElems >= 16384 then [TravRowMajor, TravMortonZ] else [TravRowMajor]
@@ -1478,7 +1506,7 @@ scanExpr = runGaloisId . runMemoDagExpr id scanStatsAlg ()
             ERealPart _ x -> recExpr rec () x
             EImagPart _ x -> recExpr rec () x
             EMkComplex _ r i -> (<>) <$> recExpr rec () r <*> recExpr rec () i
-            EIndex _ _ ix -> (ExprStats 1 (ixHasSwap ix) False False <>) <$> recIx rec () ix
+            EIndex _ _ ix -> (ExprStats 1 (ixHasSwap ix) False (ixHasStencilOffset ix) <>) <$> recIx rec () ix
             EReduce _ _ _ _ b -> (ExprStats 0 False True False <>) <$> recExpr rec () b
             ERunSTScalar _ (STProgram stms (RawExprS res)) ->
               (ExprStats 0 False (any stHasLoop stms) False <>) <$> recExpr rec () res
@@ -1515,10 +1543,42 @@ scanExpr = runGaloisId . runMemoDagExpr id scanStatsAlg ()
 ixHasSwap :: RawIx n k -> Bool
 ixHasSwap = \case
   RIxApplyIso iso inner -> isoHasSwap iso || ixHasSwap inner
-  RIxPair a b -> ixHasSwap a || ixHasSwap b
+  RIxPair a b -> (ixMentionsSnd a && ixMentionsFst b) || ixHasSwap a || ixHasSwap b
   RIxFst p -> ixHasSwap p
   RIxSnd p -> ixHasSwap p
   RIxApplyPrism _ a -> ixHasSwap a
+  _ -> False
+  where
+    ixMentionsFst :: RawIx m k' -> Bool
+    ixMentionsFst = \case
+      RIxFst _ -> True
+      RIxPair a b -> ixMentionsFst a || ixMentionsFst b
+      RIxTag _ a -> ixMentionsFst a
+      RIxUntag a -> ixMentionsFst a
+      RIxApplyIso _ a -> ixMentionsFst a
+      RIxApplyPrism _ a -> ixMentionsFst a
+      _ -> False
+    ixMentionsSnd :: RawIx m k' -> Bool
+    ixMentionsSnd = \case
+      RIxSnd _ -> True
+      RIxPair a b -> ixMentionsSnd a || ixMentionsSnd b
+      RIxTag _ a -> ixMentionsSnd a
+      RIxUntag a -> ixMentionsSnd a
+      RIxApplyIso _ a -> ixMentionsSnd a
+      RIxApplyPrism _ a -> ixMentionsSnd a
+      _ -> False
+
+ixHasStencilOffset :: RawIx n k -> Bool
+ixHasStencilOffset = \case
+  RIxApplyIso (IsoShift {}) _ -> True
+  RIxFromOrd _ _ -> True
+  RIxPair a b -> ixHasStencilOffset a || ixHasStencilOffset b
+  RIxFst p -> ixHasStencilOffset p
+  RIxSnd p -> ixHasStencilOffset p
+  RIxTag _ a -> ixHasStencilOffset a
+  RIxUntag a -> ixHasStencilOffset a
+  RIxApplyIso _ a -> ixHasStencilOffset a
+  RIxApplyPrism _ a -> ixHasStencilOffset a
   _ -> False
 
 isoHasSwap :: IxIso i j -> Bool

@@ -1680,7 +1680,7 @@ runBLISSIMD disp srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched ve
           totalWork = bDim * mDim * nDim * kDim
           parAxesSched = fmap cmsParallelAxes mSched
           schedDisablesPar = parAxesSched == Just []
-          schedPrefersBatchPar = maybe False (0 `elem`) parAxesSched && bDim >= 2
+          schedPrefersBatchPar = parAxesSched == Just [0] && bDim >= 2
           schedGrain = maybe 0 cmsGrainSize mSched
           schedPackB = maybe True (snd . cmsPackOperands) mSched
           schedTallAOrder = maybe False (\cs -> cmsLoopOrder cs == [0, 1, 3, 2]) mSched
@@ -2261,12 +2261,13 @@ runBLISSIMD disp srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched ve
                                     if parInner && nIrTotal >= numCores
                                       then do
                                         let mGrainMin = max 1 ((nIrTotal + nPackASlots - 1) `div` nPackASlots)
+                                            mGrainMax = max mGrainMin ((nIrTotal + numCores - 1) `div` numCores)
                                             mGrainI =
                                               if schedGrain > 0
                                                 then
                                                   if bdIsCoopGrid (bdsBase disp0)
-                                                    then max mGrainMin (min nIrTotal schedGrain)
-                                                    else min nIrTotal (max 1 schedGrain)
+                                                    then max mGrainMin (min mGrainMax schedGrain)
+                                                    else min mGrainMax (max 1 schedGrain)
                                                 else mGrainMin
                                             mGrain = fromIntegral mGrainI :: e0 Int64
                                             mArgs =
@@ -2304,12 +2305,15 @@ runBLISSIMD disp srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched ve
                                                    in readBLISInput inAEff bEnvArgs lP off
                                             bdLeadOnly (bdsBase disp0) $
                                               packAPanelRange mr (semiringZero (Proxy @sr) (Proxy @a)) aContigK aStrideM aBatchOff lP mE curKc p0 0 (fromIntegral nIrTotal) readA0 packAAllBuf
-                                            let nGrain =
+                                            let nGrainDef =
+                                                  let g = (nJr + numCoresE - 1) `quotient` numCoresE
+                                                   in ifThenElse (g `lt` 1) 1 g
+                                                nGrain =
                                                   if schedGrain > 0
-                                                    then fromIntegral schedGrain
-                                                    else
-                                                      let g = (nJr + numCoresE - 1) `quotient` numCoresE
-                                                       in ifThenElse (g `lt` 1) 1 g
+                                                    then
+                                                      let sg = fromIntegral schedGrain
+                                                       in ifThenElse (sg `lt` nGrainDef) sg nGrainDef
+                                                    else nGrainDef
                                                 nArgs =
                                                   LACons packAAllBuf
                                                     ( LACons packB
@@ -2510,7 +2514,7 @@ runBLISSIMD disp srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched ve
           if doPar && (bDim >= numCores || schedPrefersBatchPar)
             then do
               let bGrainDef = max 1 ((bDim + numCores - 1) `div` numCores)
-                  bGrain = fromIntegral (if schedGrain > 0 then min bDim schedGrain else bGrainDef) :: e Int64
+                  bGrain = fromIntegral (if schedGrain > 0 then min bGrainDef schedGrain else bGrainDef) :: e Int64
                   bArgs = LACons lhsPtr (LACons rhsPtr (LACons outPtr envArgs0))
               bdsRunRangeSIMDNoSync disp "tensor_blis_tiny_batch" 0 (fromIntegral bDim) bGrain bArgs $
                 \_ bLo bHi (LACons wL (LACons wR (LACons wO wEnv))) ->
@@ -2527,7 +2531,7 @@ runBLISSIMD disp srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched ve
            in if doPar && totalJobs >= 2
                 then do
                   let grainDef = max 1 ((totalJobs + numCores - 1) `div` numCores)
-                      grain = fromIntegral (if schedGrain > 0 then min totalJobs schedGrain else grainDef) :: e Int64
+                      grain = fromIntegral (if schedGrain > 0 then min grainDef schedGrain else grainDef) :: e Int64
                       args = LACons lhsPtr (LACons rhsPtr (LACons outPtr envArgs0))
                   bdsRunRangeSIMDNoSync disp "tensor_blis_nc" 0 (fromIntegral totalJobs) grain args $
                     \_ lo hi (LACons wL (LACons wR (LACons wO wEnv))) ->
@@ -2601,7 +2605,7 @@ runBLISSIMD disp srTag shape usePar parThresh numCores l2Bytes l3Bytes mSched ve
                 then do
                   -- Batch parallelism: zero inter-core sync per K-tile!
                   let bGrainDef = max 1 ((bDim + numCores - 1) `div` numCores)
-                      bGrain = fromIntegral (if schedGrain > 0 then min bDim schedGrain else bGrainDef) :: e Int64
+                      bGrain = fromIntegral (if schedGrain > 0 then min bGrainDef schedGrain else bGrainDef) :: e Int64
                       bArgs = LACons lhsPtr (LACons rhsPtr (LACons outPtr envArgs0))
                   bdsRunRangeSIMDNoSync disp "tensor_blis_batch" 0 (fromIntegral bDim) bGrain bArgs $
                     \_ bLo bHi (LACons wL (LACons wR (LACons wO wEnv))) ->
@@ -3246,7 +3250,13 @@ lowerTiledTransposeBatchedCPUWithIODispatch disp usePar parThresh numCores0 trav
       if doPar
         then do
           let grainDef = max 1 ((totalJobs + numCores - 1) `div` numCores)
-              grain = fromIntegral (if schedGrain > 0 then min totalJobs schedGrain else grainDef) :: e Int64
+              -- cmsGrainSize on elementwise schedules is in elements, not row-tiles;
+              -- convert to row-tiles and clamp to grainDef so transposes never serialize.
+              tileGrain =
+                if schedGrain > 0
+                  then max 1 (min grainDef (schedGrain `div` max 1 (t * cols)))
+                  else grainDef
+              grain = fromIntegral tileGrain :: e Int64
               args = LACons srcPtr (LACons dstPtr envArgs0)
           bdRunRangeNoSync disp "tensor_tiled_transpose" 0 (fromIntegral totalJobs) grain args $
             \_ lo hi (LACons wS (LACons wD wEnv)) ->
@@ -5045,7 +5055,7 @@ runBLISComplexContract disp shape usePar parThresh numCores l2Bytes l3Bytes mSch
         if doPar
           then do
             let grainDef = max 1 ((totalJobs + numCores - 1) `div` numCores)
-                grain = fromIntegral (if schedGrain > 0 then min totalJobs schedGrain else grainDef) :: e Int64
+                grain = fromIntegral (if schedGrain > 0 then min grainDef schedGrain else grainDef) :: e Int64
                 args = LACons lhsPtr (LACons rhsPtr (LACons outPtr envArgs0))
             bdsRunRangeSIMDNoSync disp "tensor_blis_cgemm" 0 (fromIntegral totalJobs) grain args $
               \_ lo hi (LACons wL (LACons wR (LACons wO wEnv))) ->

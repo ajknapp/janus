@@ -2046,13 +2046,21 @@ repackClusterPlanWavefront dEnv cp
                       then
                         let shiftedOwn = Map.map (\sl -> sl {bsOffsetBytes = bsOffsetBytes sl + pinnedPeak}) ownPacked
                             allSlots' = Map.union pinnedSlots shiftedOwn
-                            sortedWavedL = sortOn fst wavedL
+                            indexedWavedL = sortOn (fst . snd) (zip [0 :: Int ..] wavedL)
+                            sortedWavedL = map snd indexedWavedL
+                            remappedStepSchedsL =
+                              Map.fromList
+                                [ (StepIdx newIdx, sched)
+                                  | (newIdx, (oldIdx, _)) <- zip [0 :: Int ..] indexedWavedL,
+                                    Just sched <- [Map.lookup (StepIdx oldIdx) (cpStepSchedules lp)]
+                                ]
                             (exOffsL, maxWaveExL) = packPerWaveExtraOffsets (pinnedPeak + ownPeak) sortedWavedL
                             totSc = align64 (pinnedPeak + ownPeak + maxWaveExL)
                          in lp
                               { cpClusters = map snd sortedWavedL,
                                 cpSlots = allSlots',
                                 cpExtraOffsets = exOffsL,
+                                cpStepSchedules = remappedStepSchedsL,
                                 cpScratchBytes = max totSc (cpScratchBytes lp)
                               }
                       else lp
@@ -2104,21 +2112,29 @@ repackClusterPlanWavefront dEnv cp
              in collectReqs rest seen' acc'
           reqs = collectReqs waved Set.empty []
           (slotMap, interPeak) = packIntervals reqs
-          sortedWaved = sortOn fst waved
-          (finalClusters, finalSlots, finalInterPeak, finalExtraOffs, finalExtraPeak) =
+          indexedWaved = sortOn (fst . snd) (zip [0 :: Int ..] waved)
+          sortedWaved = map snd indexedWaved
+          remappedStepScheds =
+            Map.fromList
+              [ (StepIdx newIdx, sched)
+                | (newIdx, (oldIdx, _)) <- zip [0 :: Int ..] indexedWaved,
+                  Just sched <- [Map.lookup (StepIdx oldIdx) (cpStepSchedules cp)]
+              ]
+          (finalClusters, finalSlots, finalInterPeak, finalExtraOffs, finalExtraPeak, finalStepScheds) =
             if Map.size slotMap == Map.size (cpSlots cp)
               then
                 let (exOffs, maxWaveEx) = packPerWaveExtraOffsets interPeak sortedWaved
-                 in (map snd sortedWaved, slotMap, interPeak, exOffs, maxWaveEx)
+                 in (map snd sortedWaved, slotMap, interPeak, exOffs, maxWaveEx, remappedStepScheds)
               else
                 let ip = foldl' (\acc sl -> max acc (bsOffsetBytes sl + bsSizeBytes sl)) 0 (Map.elems (cpSlots cp))
                     maxEx = foldl' max 0 (map clusterExtraScratchBytes cls')
-                 in (cls', cpSlots cp, ip, cpExtraOffsets cp, maxEx)
+                 in (cls', cpSlots cp, ip, cpExtraOffsets cp, maxEx, cpStepSchedules cp)
           totalScratch = align64 (finalInterPeak + finalExtraPeak)
        in cp
             { cpClusters = finalClusters,
               cpSlots = finalSlots,
               cpExtraOffsets = finalExtraOffs,
+              cpStepSchedules = finalStepScheds,
               cpScratchBytes = max totalScratch (cpScratchBytes cp),
               cpIsWavePacked = True
             }

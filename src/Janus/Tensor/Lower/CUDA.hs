@@ -2170,7 +2170,7 @@ launchGemmStepCUDAWithIO runner envSpec cfg mSched pSR geom mTriOut mkA mkB mDir
           gY = max 1 ((mDim + bmW - 1) `div` bmW)
           gZ = max 1 bDim
           lcfg = mkLaunch3D gX gY gZ (32 * nWarps) 1 1
-          mWmmaBounds = fmap (\gs -> (32 * nWarps, max 1 (min 4 (gmsMinBlocksPerSM gs)))) mSched
+          mWmmaBounds = adaptiveLaunchBounds lcfg 32 (fmap (\gs -> (32 * nWarps, max 1 (min 4 (gmsMinBlocksPerSM gs)))) mSched)
       case (someNatVal (fromIntegral smemAW), someNatVal (fromIntegral smemBW), someNatVal (fromIntegral smemCW)) of
         (SomeNat pSA, SomeNat pSB, SomeNat pSC) ->
           launchWithEnvBounds runner envSpec lcfg mWmmaBounds $ \env ->
@@ -2261,7 +2261,7 @@ launchGemmStepCUDAWithIO runner envSpec cfg mSched pSR geom mTriOut mkA mkB mDir
           runTinyDirectGemm =
             let totalOut = bDim * mDim * nDim
                 lcfgTiny = mkLaunch1D (cudaBlockSize cfg) totalOut
-                mTinyBounds = adaptiveLaunchBounds lcfgTiny 24 (fmap (\gs -> (bx * by, max 1 (min 4 (gmsMinBlocksPerSM gs)))) mSched)
+                mTinyBounds = adaptiveLaunchBounds lcfgTiny 24 (fmap (\gs -> (cudaBlockSize cfg, max 1 (min 4 (gmsMinBlocksPerSM gs)))) mSched)
              in launchWithEnvBounds runner envSpec lcfgTiny mTinyBounds $ \(env :: LowerEnv cudaM e) ->
                   withJanusType @a @e $
                     withJanusType @Int64 @e $ do
@@ -5720,10 +5720,10 @@ launchClusterCUDA runner envSpec cfg mClSched dEnv extraBaseOff coopReduceOff cl
                 tDim = min schedTDim (max 8 (cudaBlockSize cfg))
                 maxBlkRows = min tDim (max 1 (cudaBlockSize cfg `div` tDim))
                 blkRows = case mGpuSched of
-                  Just gs ->
+                  Just gs | not (null (gmsGridTile gs)) ->
                     let (_, by, _) = gmsBlockDims gs
                      in max 1 (min maxBlkRows by)
-                  Nothing -> maxBlkRows
+                  _ -> maxBlkRows
                 smemPad = max 1 (maybe 1 gmsSmemPad mGpuSched)
                 gX = max 1 ((cols + tDim - 1) `div` tDim)
                 gY = max 1 ((rows + tDim - 1) `div` tDim)
@@ -5731,10 +5731,11 @@ launchClusterCUDA runner envSpec cfg mClSched dEnv extraBaseOff coopReduceOff cl
                 trav = case mGpuSched of
                   Just gs -> gmsTileTraversal gs
                   Nothing -> if bDim * rows * cols >= 16384 then TravMortonZ else TravRowMajor
-                mTrBounds = fmap (\gs -> (tDim * blkRows, max 1 (min 4 (gmsMinBlocksPerSM gs)))) mGpuSched
+                lcfgTr = mkLaunch3D gX gY bDim tDim blkRows 1
+                mTrBounds = adaptiveLaunchBounds lcfgTr 20 (fmap (\gs -> (tDim * blkRows, max 1 (min 4 (gmsMinBlocksPerSM gs)))) mGpuSched)
              in case someNatVal (fromIntegral smemSz) of
                   SomeNat pSmem ->
-                    launchWithEnvBounds runner envSpec (mkLaunch3D gX gY bDim tDim blkRows 1) mTrBounds $ \(env :: LowerEnv cudaM e) ->
+                    launchWithEnvBounds runner envSpec lcfgTr mTrBounds $ \(env :: LowerEnv cudaM e) ->
                       cudaTiledTransposeBatchedKernelWithIO @elemA
                         pSmem
                         trav
@@ -5791,15 +5792,17 @@ launchClusterCUDA runner envSpec cfg mClSched dEnv extraBaseOff coopReduceOff cl
                           then dispatchChan ix chanFns
                           else whenM_ (ix `lt` fromIntegral innerN) (dispatchChan ix chanFns)
               _ ->
-                case (cudaBlockSize cfg >= 32 && maybe True gmsUseShared mGpuSched, matchStencil1D dEnv specHasCustomLay sh nElems ixId bindings) of
+                let allowSharedStencil = isNothing (cudaScheduleOverride cfg) || maybe True gmsUseShared mGpuSched
+                 in case (cudaBlockSize cfg >= 32 && allowSharedStencil, matchStencil1D dEnv specHasCustomLay sh nElems ixId bindings) of
                   (True, Just (Stencil1DMatch outN inN _ pad haloSpan (srcNode :: RawNode st1L sIx stA) localVar haloTabId haloBs)) ->
                     let stBlk = max 32 (min 256 blkSz)
                         nBlks = max 1 ((outN + stBlk - 1) `div` stBlk)
                         sLen = stBlk + haloSpan
-                        mStBounds = fmap (\gs -> (stBlk, max 1 (min 4 (gmsMinBlocksPerSM gs)))) mGpuSched
+                        lcfgSt1 = mkLaunch2D nBlks 1 stBlk 1
+                        mStBounds = adaptiveLaunchBounds lcfgSt1 bodyW (fmap (\gs -> (stBlk, max 1 (min 4 (gmsMinBlocksPerSM gs)))) mGpuSched)
                      in case someNatVal (fromIntegral sLen) of
                           SomeNat pHalo ->
-                            launchWithEnvBounds runner envSpec (mkLaunch2D nBlks 1 stBlk 1) mStBounds $ \(env :: LowerEnv cudaM e) ->
+                            launchWithEnvBounds runner envSpec lcfgSt1 mStBounds $ \(env :: LowerEnv cudaM e) ->
                               withJanusType @stA @e $
                                 withJanusType @Int64 @e $
                                   withSharedArray pHalo $ \(sHalo :: e (Ptr stA)) -> do
@@ -5833,7 +5836,7 @@ launchClusterCUDA runner envSpec cfg mClSched dEnv extraBaseOff coopReduceOff cl
                                       _ <- evalClusterBindings envHalo gIdx haloBs
                                       pure ()
                   _
-                    | cudaBlockSize cfg >= 64 && maybe True gmsUseShared mGpuSched,
+                    | cudaBlockSize cfg >= 64 && allowSharedStencil,
                       let st2Tile = if cudaBlockSize cfg >= 256 then 16 else 8,
                       Just (Stencil2DMatch rows cols tDim lyVar lxVar planes haloBs) <-
                         matchStencil2D dEnv specHasCustomLay st2Tile sh ixId bindings ->
@@ -6151,12 +6154,12 @@ launchClusterCUDA runner envSpec cfg mClSched dEnv extraBaseOff coopReduceOff cl
           Just (ClusterScheduleGPU gs) -> Just gs
           _ -> Nothing
         schedBlk = case mGpuSched of
-          Just gs ->
+          Just gs | nElems > cudaBlockSize cfg ->
             let (bx, _, _) = gmsBlockDims gs
-             in max 4 (min (cudaBlockSize cfg) (max (min 32 (cudaBlockSize cfg)) bx))
-          Nothing -> cudaBlockSize cfg
+             in max 4 (min (cudaBlockSize cfg) (max (min 128 (cudaBlockSize cfg)) bx))
+          _ -> cudaBlockSize cfg
         blkCap = max 4 (min 1024 (nextPow2 (max 4 schedBlk)))
-        mBounds = fmap (\gs -> (blkCap, max 1 (min 4 (gmsMinBlocksPerSM gs)))) mGpuSched
+        mBounds = fmap (\gs -> (blkCap, max 1 (min 2 (gmsMinBlocksPerSM gs)))) mGpuSched
      in if nElems <= blkCap
           then
             let cap = nextPow2 (max 1 nElems)
