@@ -18,8 +18,10 @@
 --    transpose interaction (regression for ScaleBench @schrodinger@).
 module Test.Janus.Tensor.OptProps.DecompAndOrderIdeal
   ( hprop_birkhoff_order_ideal_exact_vs_bruteforce,
+    hprop_order_ideal_edge_cases_and_dup_cons,
     hprop_cospan_parallel_and_series_soundness,
     hprop_periodic_chain_wl_isomorphism,
+    hprop_graph_decomp_last_boundary_and_cycles,
     hprop_phase1_periodic_chain_parity,
     hprop_phase1_anchor_mutex_lazy_multicut,
     hprop_phase1_row_local_zctr_no_fallback,
@@ -54,6 +56,7 @@ import Janus.Tensor.Compile.Algebra.OrderIdeal
   ( NodePeakBounds (..),
     OIBuf (..),
     OrderIdealResult (..),
+    activeOIBufs,
     computeNodePeakBounds,
     solveOrderIdealMinPeak,
   )
@@ -66,13 +69,7 @@ import Janus.Tensor.DSL (inputTab)
 -- | Evaluate exact (peakBytes, reuseBytes) of a valid topological order.
 evalLinearExt :: Int -> [OIBuf] -> VU.Vector Int -> [Int] -> (Int, Int)
 evalLinearExt n bufs extraVec ord =
-  let active =
-        [ b
-          | b <- bufs,
-            case oibProd b of
-              Nothing -> not (oibPinned b) && not (null (oibCons b))
-              Just _ -> oibPinned b || not (null (oibCons b))
-        ]
+  let active = activeOIBufs bufs
       stepOf = IM.fromList (zip ord [0 :: Int ..])
       spanOf b =
         let tu = maybe 0 (stepOf IM.!) (oibProd b)
@@ -174,9 +171,31 @@ hprop_birkhoff_order_ideal_exact_vs_bruteforce = withTests 80 . property $ do
       let (actualPk, actualRu) = evalLinearExt n bufs extraVec ord
       oirPeakBytes res === actualPk
       oirPeakBytes res === optPeak
-      -- Reuse distance matches exact optimum when peak is tied
+      -- Reuse distance MUST match exact lexicographic optimum when peak is tied!
       oirReuseBytes res === actualRu
-      assert (actualRu >= optReuse)
+      actualRu === optReuse
+
+-- | Edge-case & soundness regression tests for OrderIdeal:
+-- duplicate consumer IDs must not double-free bytes; n=1 must honor maxStates
+-- and mUpperBound; n=0 and n=65 handled cleanly.
+hprop_order_ideal_edge_cases_and_dup_cons :: Property
+hprop_order_ideal_edge_cases_and_dup_cons = withTests 40 . property $ do
+  sz1 <- (* 64) <$> forAll (Gen.int (Range.linear 1 16))
+  sz2 <- (* 64) <$> forAll (Gen.int (Range.linear 1 16))
+  -- Duplicate consumer [1, 1] must behave identically to [1] (no double-free!)
+  let bufsDup = [OIBuf 0 (Just 0) [1, 1] False sz1, OIBuf 1 (Just 1) [2] False sz2]
+      bufsClean = [OIBuf 0 (Just 0) [1] False sz1, OIBuf 1 (Just 1) [2] False sz2]
+      ex = VU.fromList [0, 0, 0]
+  solveOrderIdealMinPeak 1024 True 3 [(0, 1), (1, 2)] bufsDup ex Nothing
+    === solveOrderIdealMinPeak 1024 True 3 [(0, 1), (1, 2)] bufsClean ex Nothing
+  -- n = 1 must respect maxStates <= 0 and mUpperBound
+  let b1 = [OIBuf 0 (Just 0) [] True sz1]
+  solveOrderIdealMinPeak 0 True 1 [] b1 (VU.singleton 0) Nothing === Nothing
+  solveOrderIdealMinPeak 10 True 1 [] b1 (VU.singleton 0) (Just (sz1 - 1)) === Nothing
+  assert (maybe False ((== sz1) . oirPeakBytes) (solveOrderIdealMinPeak 10 True 1 [] b1 (VU.singleton 0) (Just sz1)))
+  -- n = 0 returns empty; n = 65 returns Nothing
+  fmap oirOrder (solveOrderIdealMinPeak 10 True 0 [] [] VU.empty Nothing) === Just []
+  solveOrderIdealMinPeak 10 True 65 [] [] (VU.replicate 65 0) Nothing === Nothing
 
 --------------------------------------------------------------------------------
 -- 2. Cospan Parallel & Series Decomposition Soundness
@@ -313,6 +332,79 @@ hprop_periodic_chain_wl_isomorphism = withTests 25 . property $ do
   case decomposeDag cfg dv of
     FixCospan (CSRepeat {}) -> success
     other -> annotate ("Expected top-level CSRepeat, got: " <> show other) >> failure
+
+-- | Regression tests for GraphDecomp bugs:
+-- 1. Last periodic block leaking a non-aligned node into Suffix MUST NOT be
+--    accepted by buildVerifiedRepeat (would silently sever edges in restrictDag).
+-- 2. Cyclic DagView MUST NOT crash decomposeSeries with IM.!.
+-- 3. Effectful node ordering MUST compare topological position, not raw Int IDs.
+hprop_graph_decomp_last_boundary_and_cycles :: Property
+hprop_graph_decomp_last_boundary_and_cycles = withTests 20 . property $ do
+  mSteps <- forAll (Gen.int (Range.linear 5 8))
+  -- Build a periodic chain where the last block's intermediate `ap` ALSO has an edge into `suffNode`!
+  let stepBase k = 3 + 4 * k
+      stepEdges k =
+        let (xPrev, rPrev) = if k == 0 then (1, 2) else (stepBase (k - 1) + 2, stepBase (k - 1) + 3)
+            ap = stepBase k
+            al = stepBase k + 1
+            xN = stepBase k + 2
+            rN = stepBase k + 3
+         in [(0, ap), (rPrev, ap), (ap, al), (rPrev, al), (xPrev, xN), (al, xN), (rPrev, rN), (ap, rN), (al, rN)]
+      lastX = stepBase (mSteps - 1) + 2
+      lastAp = stepBase (mSteps - 1)
+      suffNode = 3 + 4 * mSteps
+      allNodes = [0 .. suffNode]
+      allEdges = [(0, 1), (0, 2)] <> concatMap stepEdges [0 .. mSteps - 1] <> [(lastX, suffNode), (lastAp, suffNode)]
+      sigOf v
+        | v == 0 = 0
+        | v == 1 = 10
+        | v == 2 = 11
+        | v == suffNode = 99
+        | otherwise = 20 + ((v - 3) `mod` 4)
+      dvLeak =
+        DagView
+          { dvNodes = allNodes,
+            dvEdges = allEdges,
+            dvIsPort = (== 0),
+            dvIsRoot = (== suffNode),
+            dvIsEffectful = const False,
+            dvCoupleNodes = \_ _ -> False,
+            dvEdgeCutSafe = \_ _ -> True,
+            dvEdgeRepeatCutSafe = \_ _ -> True,
+            dvNodeSepSafe = (/= 0),
+            dvLayoutCard = const 1,
+            dvEstRank = id,
+            dvNodeSig = sigOf,
+            dvEdgeSig = \_ _ -> 1
+          }
+      cfg = defaultDecompConfig {dcMinSplitNodes = 16, dcMinRepeatCount = 4}
+  -- If detectPeriodicChain accepts a shorter run [kLo .. kHi] (excluding the leaking last step),
+  -- every edge from B_{kHi} to Suffix MUST have its source in rsLastBoundary!
+  case detectPeriodicChain cfg dvLeak of
+    Nothing -> pure ()
+    Just rSpec -> do
+      let lastBlock = IS.fromList (last (rsBlockNodes rSpec))
+          suffSet = IS.fromList (rsSuffixNodes rSpec)
+          lastBSet = IS.fromList (rsLastBoundary rSpec)
+          leaked = [u | (u, v) <- allEdges, IS.member u lastBlock, IS.member v suffSet, not (IS.member u lastBSet)]
+      leaked === []
+  -- Cyclic graph must return Nothing from decomposeSeries (never crash!)
+  let cycNodes = [0 .. 25]
+      cycEdges = [(0, 1)] <> [(i, i + 1) | i <- [1 .. 24]] <> [(10, 5)]
+      dvCyc = dvLeak {dvNodes = cycNodes, dvEdges = cycEdges, dvIsRoot = (== 25)}
+  decomposeSeries (cfg {dcMinSplitNodes = 10, dcMinBagSize = 4}) dvCyc === Nothing
+  -- Permuted node IDs with effectful nodes: node 100 comes BEFORE node 5 topologically
+  let permChain = [100, 99 .. 81] <> [5, 4 .. 1]
+      permEdges = (0, 100) : zip permChain (drop 1 permChain)
+      dvPerm =
+        dvLeak
+          { dvNodes = 0 : permChain,
+            dvEdges = permEdges,
+            dvIsRoot = (== 1),
+            dvIsEffectful = \v -> v == 100 || v == 1,
+            dvEstRank = const 0
+          }
+  assert (maybe False (const True) (decomposeSeries (cfg {dcMinSplitNodes = 16, dcMinBagSize = 6}) dvPerm))
 
 --------------------------------------------------------------------------------
 -- 4. End-to-End Phase-1 Periodic Chain Parity (Unrolled Iterative Loop)

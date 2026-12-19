@@ -45,14 +45,11 @@ module Janus.Tensor.Compile.CSE
 
     -- * Existential Wrappers
     CSEAnyNode (..),
-    SomeScopedExpr (..),
 
     -- * Witnessed Entry Points
     cseRawNodeW,
-    cseMultiRawNodesW,
     cseRawExprW,
     cseRawExprShallowW,
-    cseSiblingExprsW,
 
     -- * Unwrapped Entry Points
     cseRawNode,
@@ -60,11 +57,11 @@ module Janus.Tensor.Compile.CSE
     cseMultiRawNodes,
     cseRawExpr,
     cseRawExprShallow,
-    cseMonoidSpec,
   )
 where
 
-import Control.Monad.State.Strict (State, evalState, gets, modify')
+import Control.Monad.State.Strict (State, evalState, gets, modify', state)
+import Data.Functor.Identity (Identity (..))
 import Data.Int (Int64)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
@@ -78,11 +75,15 @@ import Janus.Tensor.Algebra (TensorScalar)
 import Janus.Tensor.Compile.Algebra.Lattice (Join (..), Lower (..))
 import Janus.Tensor.Compile.DagWalk
   ( ExprSummary (..),
-    analyzeExprSummary,
-    analyzeIxSummary,
-    analyzeNodeSummary,
-    binOpSpecSafe,
-    unOpSpecSafe,
+    ExprSummaryCache,
+    analyzeExprSummaryCached,
+    emptyExprSummaryCache,
+    traverseHExprArgs,
+    traverseHNodeArgs,
+    traverseIxExprs,
+    traverseSTSliceExprs,
+    withExtendedScope,
+    withSTBlockScope,
   )
 import Janus.Tensor.Foil
   ( DExt,
@@ -95,12 +96,12 @@ import Janus.Tensor.Foil
     Scope,
     Sinkable (..),
     VarRole (..),
+    advanceScopeCounter,
     binderExt,
     binderId,
     dExtRefl,
     dExtTrans,
     emptyScope,
-    extendScope,
     nameId,
     nameOf,
     nmEmpty,
@@ -113,7 +114,6 @@ import Janus.Tensor.Foil
     unsafeAdvanceScope,
     unsafeFreshBinderIn,
     unsafeNameInScope,
-    withDistinctExt,
     withFresh,
     withRefreshed,
   )
@@ -124,7 +124,7 @@ import Janus.Tensor.IR
     ContractSpec (..),
     Digest,
     HExprArgs (..),
-    HNodeArgs (..),
+    HNodeArgs,
     KernelCall (..),
     MonoidSpec (..),
     RawExpr (..),
@@ -177,8 +177,8 @@ import Janus.Tensor.IR
     mkSelect,
     mkShapeSize,
     mkUnOp,
-    nodeIsClosed,
     rawExprDigest,
+    rawIxShape,
     rawNodeDigest,
     rawNodeShape,
     sinkClosedExpr,
@@ -189,7 +189,7 @@ import Janus.Tensor.IR
     tryCloseExpr,
     tryCloseNode,
   )
-import Janus.Tensor.Index (SIx (SIxUnit), SomeSIx (..), emptyDimEnv, eqSIx, sixStaticSize)
+import Janus.Tensor.Index (IxKind (IxProd), IxMorph (MorphIso), SIx (SIxProd, SIxUnit), SomeSIx (..), emptyDimEnv, eqSIx, sixStaticSize)
 import Janus.Tensor.Subst
   ( Sub,
     addRenameRef,
@@ -231,65 +231,6 @@ cseCombine (UnsafeCSEd a) (UnsafeCSEd b) = UnsafeCSEd (a, b)
 -- ('cseMultiRawNodesW' / 'cseMultiRawNodes').
 data CSEAnyNode where
   CSEAnyNode :: (TensorScalar a) => !(RawNode VoidS i a) -> CSEAnyNode
-
--- | Existential wrapper for heterogeneous scoped expressions in a shared Foil
--- scope @n@ ('cseSiblingExprsW').
-data SomeScopedExpr (n :: S) where
-  SomeScopedExpr :: (TensorScalar a) => !(RawExpr n a) -> SomeScopedExpr n
-
--- | O(1) 'Sinkable' wrapper for 'Scope'.
-newtype ScopeS (n :: S) = ScopeS {unScopeS :: Scope n}
-
-instance Sinkable ScopeS where
-  sinkabilityProof _ = error "ScopeS.sinkabilityProof: use O(1) sinkScope"
-
-sinkScope :: (DExt n l) => Scope n -> Scope l
-sinkScope = unScopeS . sink . ScopeS
-{-# INLINE sinkScope #-}
-
-withExtendedScope ::
-  forall r n l a.
-  (Distinct n) =>
-  Scope n ->
-  NameBinder r n l ->
-  ((Distinct l, DExt n l) => Scope l -> a) ->
-  a
-withExtendedScope sc b@(Binder _) k =
-  withDistinctExt (binderExt b) (k (extendScope sc b))
-{-# INLINE withExtendedScope #-}
-
-maxLocalSTId :: [STStmt m] -> Int
-maxLocalSTId = foldl' go (-1)
-  where
-    go !acc = \case
-      STNewRef r _ -> max acc (nameId r)
-      STWriteRef r _ -> max acc (nameId r)
-      STNewMTab t _ _ -> max acc (nameId t)
-      STWriteMTab t _ _ _ -> max acc (nameId t)
-      STAtomicAddMTab t _ _ _ -> max acc (nameId t)
-      STFor _ _ bd -> max acc (maxLocalSTId bd)
-      STParFor _ _ bd -> max acc (maxLocalSTId bd)
-      STWhile _ bd -> max acc (maxLocalSTId bd)
-      STWhen _ bd -> max acc (maxLocalSTId bd)
-      STReduce _ _ _ _ r -> max acc (nameId r)
-      STContractUpdate _ _ sA sB sC _ ->
-        max acc (max (nameId (smsTabId sA)) (max (nameId (smsTabId sB)) (nameId (smsTabId sC))))
-
--- | Obtain @(Distinct l, Scope l)@ from @(Distinct n, DExt n l)@ by advancing
--- the fresh counter past any local 'STNewRef'/'STNewMTab' IDs in @stms@.
-withSTBlockScope ::
-  forall n l r.
-  (Distinct n, DExt n l) =>
-  Scope n ->
-  [STStmt l] ->
-  ((Distinct l) => Scope l -> r) ->
-  r
-withSTBlockScope sc stms k =
-  withDistinctExt (Ext @n @l) $
-    let maxId = maxLocalSTId stms
-        scL = unsafeAdvanceScope (sinkScope sc :: Scope l) (maxId + 1)
-     in k scL
-{-# INLINE withSTBlockScope #-}
 
 data CSENodeBox (n :: S) where
   CSENodeBox :: (TensorScalar b) => !(SIx j) -> !(RawNode n j b) -> CSENodeBox n
@@ -369,94 +310,77 @@ isTrivialExpr = \case
 -- 1. Cached `ExprSummary` Analysis (Delegating to `DagWalk`)
 --------------------------------------------------------------------------------
 
--- | Persistent O(|V| + |E|) memoized 'ExprSummary' query backed by
--- "Janus.Tensor.Compile.DagWalk".
---
--- Preserves exact free-variable / ST-dependency tracking even for open
--- 'RawNode's captured inside 'EIndex', and marks short-circuiting control
--- guards ('EIf', 'EGuardedAffine') as non-speculation-safe.
+-- | Persistent O(|V| + |E|) memoized 'ExprSummary' query backed directly by
+-- "Janus.Tensor.Compile.DagWalk.analyzeExprSummaryCached".
 getExprSummary :: RawExpr n a -> CSEM ExprSummary
-getExprSummary expr = do
-  let !dig = rawExprDigest expr
-  mHit <- gets (Map.lookup dig . cgExprSummary)
-  case mHit of
-    Just s -> pure s
-    Nothing -> do
-      s <- case expr of
-        ELit {} -> pure (analyzeExprSummary emptyDimEnv expr)
-        EScalarVar {} -> pure (analyzeExprSummary emptyDimEnv expr)
-        EShapeSize {} -> pure (analyzeExprSummary emptyDimEnv expr)
-        EReadSTRef {} -> pure (analyzeExprSummary emptyDimEnv expr)
-        EOrd _ ix -> pure (analyzeIxSummary emptyDimEnv ix)
-        EUnOp _ op x -> do
-          sx <- getExprSummary x
-          pure sx {esUnsafeSpec = esUnsafeSpec sx || not (unOpSpecSafe op)}
-        EBinOp _ op x y -> do
-          sx <- getExprSummary x
-          sy <- getExprSummary y
-          let !sc = sx \/ sy
-          pure sc {esUnsafeSpec = esUnsafeSpec sc || not (binOpSpecSafe op)}
-        ECmp _ _ x y -> (\/) <$> getExprSummary x <*> getExprSummary y
-        ESelect _ c t f -> do
-          sc <- getExprSummary c
-          st <- getExprSummary t
-          sf <- getExprSummary f
-          pure (sc \/ st \/ sf)
-        EIf _ c t f -> do
-          sc <- getExprSummary c
-          st <- getExprSummary t
-          sf <- getExprSummary f
-          let !m = sc \/ st \/ sf
-          pure m {esHasMemOrCtrl = True, esUnsafeSpec = True}
-        ELet _ b rhs body -> do
-          sr <- getExprSummary rhs
-          sb <- getExprSummary body
-          pure (sr \/ sb {esFreeSc = IS.delete (binderId b) (esFreeSc sb)})
-        ECast _ x -> getExprSummary x
-        ERealPart _ x -> getExprSummary x
-        EImagPart _ x -> getExprSummary x
-        EMkComplex _ r im -> (\/) <$> getExprSummary r <*> getExprSummary im
-        EIndex _ node ix -> do
-          let !sIx = analyzeIxSummary emptyDimEnv ix
-          if nodeIsClosed node
-            then pure sIx {esHasMemOrCtrl = True}
-            else
-              let !sNode = analyzeNodeSummary emptyDimEnv node
-               in pure
-                    sIx
-                      { esFreeIx = IS.union (esFreeIx sIx) (esFreeIx sNode),
-                        esFreeSc = IS.union (esFreeSc sIx) (esFreeSc sNode),
-                        esReadRefs = IS.union (esReadRefs sIx) (esReadRefs sNode),
-                        esReadMTabs = IS.union (esReadMTabs sIx) (esReadMTabs sNode),
-                        esHasMemOrCtrl = True
-                      }
-        EReduce _ _ _ b body -> do
-          sb <- getExprSummary body
-          pure
-            sb
-              { esFreeIx = IS.delete (binderId b) (esFreeIx sb),
-                esHasReduce = True,
-                esHasMemOrCtrl = True
-              }
-        EScalarPrim _ _ args -> do
-          sa <- getHExprSummary args
-          pure sa {esUnsafeSpec = True}
-        EAnnotate _ _ x -> getExprSummary x
-        EReadMTab _ tid _ ix ->
-          let !sIx = analyzeIxSummary emptyDimEnv ix
-           in pure sIx {esReadMTabs = IS.insert (nameId tid) (esReadMTabs sIx), esHasMemOrCtrl = True}
-        ERunSTScalar {} -> pure (analyzeExprSummary emptyDimEnv expr)
-        EGuardedAffine _ _ ix b body -> do
-          let !sIx = analyzeIxSummary emptyDimEnv ix
-          sb <- getExprSummary body
-          let !m = sIx \/ sb {esFreeIx = IS.delete (binderId b) (esFreeIx sb)}
-          pure m {esHasMemOrCtrl = True, esUnsafeSpec = True}
-      modify' (\st -> st {cgExprSummary = Map.insert dig s (cgExprSummary st)})
-      pure s
+getExprSummary expr =
+  state $ \st ->
+    let (!s, !cache') = analyzeExprSummaryCached emptyDimEnv (cgExprSummary st) expr
+     in (s, st {cgExprSummary = cache'})
+
+-- | True iff an expression can be safely speculated out of a potentially
+-- 0-trip loop: no arithmetic/domain traps, no 'ERunSTScalar', and every
+-- 'EIndex'/'EReadMTab' uses a provably in-bounds index on a safe base node
+-- (no 'RIxFromOrd', no dynamic/out-of-range 'RIxConst', no 'RIxApplyPrism').
+exprSpecSafe0Trip :: ExprSummary -> RawExpr n a -> Bool
+exprSpecSafe0Trip info expr
+  | esUnsafeSpec info || esHasRunST info = False
+  | not (esHasMemOrCtrl info) = True
+  | otherwise = goE expr
   where
-    getHExprSummary :: HExprArgs m ts -> CSEM ExprSummary
-    getHExprSummary HANil = pure lowerBound
-    getHExprSummary (HACons e rest) = (\/) <$> getExprSummary e <*> getHExprSummary rest
+    goE :: RawExpr m b -> Bool
+    goE = \case
+      ELit {} -> True
+      EScalarVar {} -> True
+      EOrd _ ix -> goIx ix
+      EShapeSize {} -> True
+      EUnOp _ _ x -> goE x
+      EBinOp _ _ x y -> goE x && goE y
+      ECmp _ _ x y -> goE x && goE y
+      ESelect _ c t f -> goE c && goE t && goE f
+      EIf _ c t f -> goE c && goE t && goE f
+      ELet _ _ r b -> goE r && goE b
+      ECast _ x -> goE x
+      ERealPart _ x -> goE x
+      EImagPart _ x -> goE x
+      EMkComplex _ r im -> goE r && goE im
+      EIndex _ nd ix -> goIx ix && goNode nd
+      EReduce _ (MonoidSpec {msEmpty = e0, msCombine = cE}) _ _ body -> goE e0 && goE cE && goE body
+      EScalarPrim {} -> False
+      EAnnotate _ _ x -> goE x
+      EReadSTRef {} -> True
+      EReadMTab _ _ _ ix -> goIx ix
+      ERunSTScalar {} -> False
+      EGuardedAffine _ _ ix _ body -> goIx ix && goE body
+
+    goNode :: RawNode m j b -> Bool
+    goNode = \case
+      NInput {} -> True
+      NReindex _ (MorphIso _) inner -> goNode inner
+      NAnnotate _ _ inner -> goNode inner
+      _ -> False
+
+    goIx :: RawIx m k -> Bool
+    goIx = \case
+      RIxVar {} -> True
+      RIxConst c sh -> case sixStaticSize sh of
+        Just n -> c >= 0 && c < n
+        Nothing -> False
+      RIxPair a b -> goIx a && goIx b
+      RIxFst p -> goIx p && innerDimPositive (rawIxShape p)
+      RIxSnd p -> goIx p && innerDimPositive (rawIxShape p)
+      RIxInL _ a -> goIx a
+      RIxInR _ b -> goIx b
+      RIxTag _ a -> goIx a
+      RIxUntag a -> goIx a
+      RIxApplyIso _ a -> goIx a
+      RIxApplyPrism {} -> False
+      RIxFromOrd {} -> False
+
+    innerDimPositive :: SIx (IxProd a b) -> Bool
+    innerDimPositive (SIxProd _ sb) = case sixStaticSize sb of
+      Just n -> n > 0
+      Nothing -> False
 
 -- | Return 'True' when either branch of 'ESelect' performs a memory load,
 -- control/reduction effect, or speculation-unsafe operation, meaning CSE/LICM
@@ -479,7 +403,7 @@ data CSEGlobal = CSEGlobal
     cgStopAtAnnotate :: !(PrimAttrMap -> Bool),
     cgNodeCache :: !(Map.Map Digest (CSENodeBox VoidS)),
     cgSTMultiCache :: !(Map.Map Digest CSEMultiCallBox),
-    cgExprSummary :: !(Map.Map Digest ExprSummary)
+    cgExprSummary :: !ExprSummaryCache
   }
 
 emptyCSEGlobal :: Bool -> (PrimAttrMap -> Bool) -> CSEGlobal
@@ -489,7 +413,7 @@ emptyCSEGlobal recNodes stopAt =
       cgStopAtAnnotate = stopAt,
       cgNodeCache = Map.empty,
       cgSTMultiCache = Map.empty,
-      cgExprSummary = Map.empty
+      cgExprSummary = emptyExprSummaryCache
     }
 
 type CSEM = State CSEGlobal
@@ -551,16 +475,6 @@ cseRawExprShallowW sc expr =
 -- | Convenience unwrapped wrapper around 'cseRawExprShallowW'.
 cseRawExprShallow :: (Distinct n, TensorScalar a) => Scope n -> RawExpr n a -> RawExpr n a
 cseRawExprShallow sc = unCSEd . cseRawExprShallowW sc
-
--- | Run shallow scalar CSE & LICM on a list of sibling expressions in a shared
--- Foil scope @n@ (without mutating manifest 'RawNode's), returning a single
--- 'CSEd' witness over all sibling expressions.
-cseSiblingExprsW :: (Distinct n) => Scope n -> [SomeScopedExpr n] -> CSEd [SomeScopedExpr n]
-cseSiblingExprsW sc exprs =
-  UnsafeCSEd $
-    evalState
-      (mapM (\(SomeScopedExpr e) -> SomeScopedExpr <$> cseExprScope sc e) exprs)
-      (emptyCSEGlobal False (const False))
 
 -- | Run automatic scalar CSE on a reified 'MonoidSpec' while preserving its
 -- pre-classified hardware 'MonoidFastKind'.
@@ -686,22 +600,10 @@ cseNodeOpenM sc node = case node of
       else mkAnnotateNode attrs <$> cseNodeM sc inner
 
 cseHNodes :: (Distinct n) => Scope n -> HNodeArgs n specs -> CSEM (HNodeArgs n specs)
-cseHNodes _ HNNil = pure HNNil
-cseHNodes sc (HNCons n rest) = HNCons <$> cseNodeM sc n <*> cseHNodes sc rest
+cseHNodes sc = traverseHNodeArgs (cseNodeM sc)
 
 cseIxInOuter :: (Distinct n) => Scope n -> RawIx n k -> CSEM (RawIx n k)
-cseIxInOuter sc = \case
-  RIxPair a b -> RIxPair <$> cseIxInOuter sc a <*> cseIxInOuter sc b
-  RIxFst p -> RIxFst <$> cseIxInOuter sc p
-  RIxSnd p -> RIxSnd <$> cseIxInOuter sc p
-  RIxInL sb a -> RIxInL sb <$> cseIxInOuter sc a
-  RIxInR sa b -> RIxInR sa <$> cseIxInOuter sc b
-  RIxTag p a -> RIxTag p <$> cseIxInOuter sc a
-  RIxUntag a -> RIxUntag <$> cseIxInOuter sc a
-  RIxApplyIso iso a -> RIxApplyIso iso <$> cseIxInOuter sc a
-  RIxApplyPrism pr a -> RIxApplyPrism pr <$> cseIxInOuter sc a
-  RIxFromOrd s e -> RIxFromOrd s <$> cseExprScope sc e
-  other -> pure other
+cseIxInOuter sc = traverseIxExprs (cseExprScope sc)
 
 cseAccumStmt :: (Distinct n, TensorScalar a) => Scope n -> Bool -> Bool -> AccumStmt n i a -> CSEM (AccumStmt n i a)
 cseAccumStmt sc inLoop allowSpec = \case
@@ -906,30 +808,33 @@ data ChildScopeBox where
 -- | Count parent edges to every subexpression within a single straight-line
 -- scope (strictly @O(|V| + |E|)@), AND bump counts for any outer-scope
 -- subexpression that is ALSO referenced inside dominated child scopes ('EIf'
--- branches, short-circuiting 'ESelect' branches, 'EGuardedAffine' bodies) so
--- the dominating outer scope binds it once via 'ELet' and passes the bound
--- scalar variable down to all child scopes.
-countScopeEdgesM :: Map.Map Digest (BoundEntry o) -> RawExpr i a -> CSEM (Map.Map Digest Int)
+-- branches, short-circuiting 'ESelect' branches, 'EGuardedAffine' bodies).
+-- Also returns the straight-line subexpressions bumped by child scopes so
+-- 'cseExprScopeWith' can pre-bind them before visiting any child scope
+-- (fixing left-to-right @EIf@-before-straight-line ordering).
+countScopeEdgesM :: Map.Map Digest (BoundEntry o) -> RawExpr i a -> CSEM (Map.Map Digest Int, [CSEExprBox i])
 countScopeEdgesM outerDone root = do
-  (seen, cnts0, childScopes) <- go root (Set.empty, Map.empty, [])
-  if null childScopes || Set.null seen
-    then pure cnts0
-    else snd <$> foldlM' (bumpScope seen) (Set.empty, cnts0) childScopes
+  (seenMap, cnts0, childScopes) <- go root (Map.empty, Map.empty, [])
+  if null childScopes || Map.null seenMap
+    then pure (cnts0, [])
+    else do
+      (_, cnts1, revBumped) <- foldlM' (bumpScope seenMap) (Set.empty, cnts0, []) childScopes
+      pure (cnts1, reverse revBumped)
   where
     go ::
-      RawExpr m b ->
-      (Set.Set Digest, Map.Map Digest Int, [ChildScopeBox]) ->
-      CSEM (Set.Set Digest, Map.Map Digest Int, [ChildScopeBox])
-    go e (seen, cnts, kids) = do
+      RawExpr i b ->
+      (Map.Map Digest (CSEExprBox i), Map.Map Digest Int, [ChildScopeBox]) ->
+      CSEM (Map.Map Digest (CSEExprBox i), Map.Map Digest Int, [ChildScopeBox])
+    go e (seen, cnts, kids) = withExprScalar e $ do
       let !dig = rawExprDigest e
       if Map.member dig outerDone
         then pure (seen, cnts, kids)
         else do
           let cnts1 = Map.insertWith (+) dig 1 cnts
-          if Set.member dig seen
+          if Map.member dig seen
             then pure (seen, cnts1, kids)
             else do
-              let st1 = (Set.insert dig seen, cnts1, kids)
+              let st1 = (Map.insert dig (CSEExprBox e) seen, cnts1, kids)
               case e of
                 ELit {} -> pure st1
                 EScalarVar {} -> pure st1
@@ -944,35 +849,29 @@ countScopeEdgesM outerDone root = do
                   if sc
                     then pure (s2, c2, ChildScopeBox IS.empty IS.empty t : ChildScopeBox IS.empty IS.empty f : k2)
                     else go t (s2, c2, k2) >>= go f
-                -- Conditional branches are separate scopes: count condition in outer scope,
-                -- defer branches for outer-reuse bumping!
                 EIf _ c t f -> do
                   (s2, c2, k2) <- go c st1
                   pure (s2, c2, ChildScopeBox IS.empty IS.empty t : ChildScopeBox IS.empty IS.empty f : k2)
-                -- Let body binds `b`, so only RHS belongs to the outer scope!
-                -- (Never scan `body` here so deep AD `ELet` chains remain strictly O(N).)
                 ELet _ _ rhs _ -> go rhs st1
                 ECast _ x -> go x st1
                 ERealPart _ x -> go x st1
                 EImagPart _ x -> go x st1
                 EMkComplex _ r im -> go r st1 >>= go im
                 EIndex _ _ ix -> goIx ix st1
-                -- Reduction body binds `b` and runs in a loop: handled by LICM, not outer edge counting.
                 EReduce {} -> pure st1
                 EScalarPrim _ _ args -> goH args st1
                 EAnnotate _ _ x -> go x st1
                 EReadSTRef {} -> pure st1
                 EReadMTab _ _ _ ix -> goIx ix st1
                 ERunSTScalar {} -> pure st1
-                -- Guarded affine body is conditional and binds `b`: index in outer scope, defer body!
                 EGuardedAffine _ _ ix b body -> do
                   (s2, c2, k2) <- goIx ix st1
                   pure (s2, c2, ChildScopeBox (IS.singleton (binderId b)) IS.empty body : k2)
 
     goIx ::
-      RawIx m k ->
-      (Set.Set Digest, Map.Map Digest Int, [ChildScopeBox]) ->
-      CSEM (Set.Set Digest, Map.Map Digest Int, [ChildScopeBox])
+      RawIx i k ->
+      (Map.Map Digest (CSEExprBox i), Map.Map Digest Int, [ChildScopeBox]) ->
+      CSEM (Map.Map Digest (CSEExprBox i), Map.Map Digest Int, [ChildScopeBox])
     goIx ix st = case ix of
       RIxPair a b -> goIx a st >>= goIx b
       RIxFst p -> goIx p st
@@ -987,47 +886,47 @@ countScopeEdgesM outerDone root = do
       _ -> pure st
 
     goH ::
-      HExprArgs m ts ->
-      (Set.Set Digest, Map.Map Digest Int, [ChildScopeBox]) ->
-      CSEM (Set.Set Digest, Map.Map Digest Int, [ChildScopeBox])
+      HExprArgs i ts ->
+      (Map.Map Digest (CSEExprBox i), Map.Map Digest Int, [ChildScopeBox]) ->
+      CSEM (Map.Map Digest (CSEExprBox i), Map.Map Digest Int, [ChildScopeBox])
     goH HANil st = pure st
     goH (HACons e rest) st = go e st >>= goH rest
 
     bumpScope ::
-      Set.Set Digest ->
-      (Set.Set Digest, Map.Map Digest Int) ->
+      Map.Map Digest (CSEExprBox i) ->
+      (Set.Set Digest, Map.Map Digest Int, [CSEExprBox i]) ->
       ChildScopeBox ->
-      CSEM (Set.Set Digest, Map.Map Digest Int)
+      CSEM (Set.Set Digest, Map.Map Digest Int, [CSEExprBox i])
     bumpScope seenOuter st0 (ChildScopeBox bIx bSc expr) = bumpE seenOuter bIx bSc expr st0
 
     bumpE ::
-      Set.Set Digest ->
+      Map.Map Digest (CSEExprBox i) ->
       IS.IntSet ->
       IS.IntSet ->
       RawExpr m b ->
-      (Set.Set Digest, Map.Map Digest Int) ->
-      CSEM (Set.Set Digest, Map.Map Digest Int)
-    bumpE seenOuter bIx bSc e st@(vis, cnts) = do
+      (Set.Set Digest, Map.Map Digest Int, [CSEExprBox i]) ->
+      CSEM (Set.Set Digest, Map.Map Digest Int, [CSEExprBox i])
+    bumpE seenOuter bIx bSc e st@(vis, cnts, revBumped) = do
       let !dig = rawExprDigest e
       if Set.member dig vis || Map.member dig outerDone
         then pure st
-        else
-          if Set.member dig seenOuter && not (isTrivialExpr e)
-            then do
-              info <- getExprSummary e
-              let unshadowed = IS.disjoint (esFreeIx info) bIx && IS.disjoint (esFreeSc info) bSc
-              if unshadowed
-                then pure (Set.insert dig vis, Map.insertWith (+) dig 1 cnts)
-                else bumpChildren seenOuter bIx bSc e (Set.insert dig vis, cnts)
-            else bumpChildren seenOuter bIx bSc e (Set.insert dig vis, cnts)
+        else case Map.lookup dig seenOuter of
+          Just outerBox
+            | not (isTrivialExpr e) -> do
+                info <- getExprSummary e
+                let unshadowed = IS.disjoint (esFreeIx info) bIx && IS.disjoint (esFreeSc info) bSc
+                if unshadowed
+                  then pure (Set.insert dig vis, Map.insertWith (+) dig 1 cnts, outerBox : revBumped)
+                  else bumpChildren seenOuter bIx bSc e (Set.insert dig vis, cnts, revBumped)
+          _ -> bumpChildren seenOuter bIx bSc e (Set.insert dig vis, cnts, revBumped)
 
     bumpChildren ::
-      Set.Set Digest ->
+      Map.Map Digest (CSEExprBox i) ->
       IS.IntSet ->
       IS.IntSet ->
       RawExpr m b ->
-      (Set.Set Digest, Map.Map Digest Int) ->
-      CSEM (Set.Set Digest, Map.Map Digest Int)
+      (Set.Set Digest, Map.Map Digest Int, [CSEExprBox i]) ->
+      CSEM (Set.Set Digest, Map.Map Digest Int, [CSEExprBox i])
     bumpChildren seenOuter bIx bSc e st = case e of
       ELit {} -> pure st
       EScalarVar {} -> pure st
@@ -1054,12 +953,12 @@ countScopeEdgesM outerDone root = do
         bumpIx seenOuter bIx bSc ix st >>= bumpE seenOuter (IS.insert (binderId b) bIx) bSc body
 
     bumpIx ::
-      Set.Set Digest ->
+      Map.Map Digest (CSEExprBox i) ->
       IS.IntSet ->
       IS.IntSet ->
       RawIx m k ->
-      (Set.Set Digest, Map.Map Digest Int) ->
-      CSEM (Set.Set Digest, Map.Map Digest Int)
+      (Set.Set Digest, Map.Map Digest Int, [CSEExprBox i]) ->
+      CSEM (Set.Set Digest, Map.Map Digest Int, [CSEExprBox i])
     bumpIx seenOuter bIx bSc ix st = case ix of
       RIxPair a b -> bumpIx seenOuter bIx bSc a st >>= bumpIx seenOuter bIx bSc b
       RIxFst p -> bumpIx seenOuter bIx bSc p st
@@ -1074,12 +973,12 @@ countScopeEdgesM outerDone root = do
       _ -> pure st
 
     bumpH ::
-      Set.Set Digest ->
+      Map.Map Digest (CSEExprBox i) ->
       IS.IntSet ->
       IS.IntSet ->
       HExprArgs m ts ->
-      (Set.Set Digest, Map.Map Digest Int) ->
-      CSEM (Set.Set Digest, Map.Map Digest Int)
+      (Set.Set Digest, Map.Map Digest Int, [CSEExprBox i]) ->
+      CSEM (Set.Set Digest, Map.Map Digest Int, [CSEExprBox i])
     bumpH _ _ _ HANil st = pure st
     bumpH seenOuter bIx bSc (HACons e rest) st = bumpE seenOuter bIx bSc e st >>= bumpH seenOuter bIx bSc rest
 
@@ -1099,13 +998,47 @@ cseExprScopeWith ::
   BoundMap o ->
   RawExpr i a ->
   CSEM (RawExpr o a)
-cseExprScopeWith sc0 rn outerBound root = do
-  counts <- countScopeEdgesM (bmMap outerBound) root
+cseExprScopeWith sc0 rn outerBound root =
+  fst <$> cseExprScopeWithHi sc0 rn outerBound root
+
+-- | Like 'cseExprScopeWith', also returning the high-water fresh binder ID
+-- allocated anywhere inside the rewritten expression (including child scopes)
+-- so enclosing telescopes never reuse a binder ID already allocated inside a
+-- previously rewritten subexpression.
+cseExprScopeWithHi ::
+  forall i o a.
+  (Distinct o, TensorScalar a) =>
+  Scope o ->
+  RenameEnv i o ->
+  BoundMap o ->
+  RawExpr i a ->
+  CSEM (RawExpr o a, Int)
+cseExprScopeWithHi sc0 rn outerBound root = do
+  (counts, bumpedExprs) <- countScopeEdgesM (bmMap outerBound) root
   let initDone = Map.map beExpr (bmMap outerBound)
       stInit = ScopeSt sc0 dExtRefl initDone outerBound TeleNil
-  ScopedRes (RawExprS root') finalSt <- rewriteE counts root stInit
-  pure (wrapTele (ssTele finalSt) root')
+  -- Pre-bind straight-line expressions shared with child EIf/ESelect scopes
+  -- BEFORE traversing root so earlier branches reuse the dominating ELet!
+  ScopedRes _ stPre <- prebindBumped counts bumpedExprs stInit
+  ScopedRes (RawExprS root') finalSt <- rewriteE counts root stPre
+  pure (wrapTele (ssTele finalSt) root', scopeNext (ssScope finalSt))
   where
+    prebindBumped ::
+      forall l.
+      (Distinct l) =>
+      Map.Map Digest Int ->
+      [CSEExprBox i] ->
+      ScopeSt o l ->
+      CSEM (ScopedRes o l (RawExprS Int64))
+    prebindBumped _ [] st0 =
+      case dExtRefl @l of
+        Ext -> pure (ScopedRes (RawExprS (mkLit (0 :: Int64))) st0)
+    prebindBumped counts (CSEExprBox e : rest) st0 = do
+      ScopedRes _ (st1 :: ScopeSt o l1) <- rewriteE counts e st0
+      ScopedRes r (st2 :: ScopeSt o l2) <- prebindBumped counts rest st1
+      case dExtTrans (Ext @l @l1) (Ext @l1 @l2) of
+        Ext -> pure (ScopedRes r st2)
+
     rewriteE ::
       forall l b.
       (Distinct l, TensorScalar b) =>
@@ -1189,9 +1122,11 @@ cseExprScopeWith sc0 rn outerBound root = do
             Ext -> do
               let rn1 = sinkRenameEnv rn
                   dom = ssBound st1
-              t' <- cseExprScopeWith (ssScope st1) rn1 dom t
-              f' <- cseExprScopeWith (ssScope st1) rn1 dom f
-              pure (ScopedRes (RawExprS (mkSelect c' t' f')) st1)
+              (t', hiT) <- cseExprScopeWithHi (ssScope st1) rn1 dom t
+              let scF = advanceScopeCounter (ssScope st1) hiT
+              (f', hiF) <- cseExprScopeWithHi scF rn1 dom f
+              let st1' = st1 {ssScope = advanceScopeCounter scF hiF}
+              pure (ScopedRes (RawExprS (mkSelect c' t' f')) st1')
           else do
             ScopedRes (RawExprS t') (st2 :: ScopeSt o l2) <- rewriteE counts t st1
             ScopedRes (RawExprS f') (st3 :: ScopeSt o l3) <- rewriteE counts f st2
@@ -1206,9 +1141,11 @@ cseExprScopeWith sc0 rn outerBound root = do
           Ext -> do
             let rn1 = sinkRenameEnv rn
                 dom = ssBound st1
-            t' <- cseExprScopeWith (ssScope st1) rn1 dom t
-            f' <- cseExprScopeWith (ssScope st1) rn1 dom f
-            pure (ScopedRes (RawExprS (mkIf c' t' f')) st1)
+            (t', hiT) <- cseExprScopeWithHi (ssScope st1) rn1 dom t
+            let scF = advanceScopeCounter (ssScope st1) hiT
+            (f', hiF) <- cseExprScopeWithHi scF rn1 dom f
+            let st1' = st1 {ssScope = advanceScopeCounter scF hiF}
+            pure (ScopedRes (RawExprS (mkIf c' t' f')) st1')
       ELet _ b@(Binder _) rhs body -> do
         ScopedRes (RawExprS rhs') st1 <- rewriteE counts rhs st0
         case ssExt st1 of
@@ -1216,8 +1153,9 @@ cseExprScopeWith sc0 rn outerBound root = do
             withRefreshed (ssScope st1) (nameOf b) $ \b' scBody -> do
               let rnBody = extendRenameSc b b' (sinkRenameEnv rn)
                   domBody = filterBoundSc (binderId b) (sinkBoundMap (ssBound st1))
-              body' <- cseExprScopeWith scBody rnBody domBody body
-              pure (ScopedRes (RawExprS (mkLet b' rhs' body')) st1)
+              (body', hiB) <- cseExprScopeWithHi scBody rnBody domBody body
+              let st1' = st1 {ssScope = advanceScopeCounter (ssScope st1) hiB}
+              pure (ScopedRes (RawExprS (mkLet b' rhs' body')) st1')
       ECast _ x -> do
         ScopedRes (RawExprS x') st1 <- rewriteE counts x st0
         pure (ScopedRes (RawExprS (mkCast x')) st1)
@@ -1258,8 +1196,9 @@ cseExprScopeWith sc0 rn outerBound root = do
                 withRefreshed (ssScope st1) (nameOf b) $ \b' scBody -> do
                   let rnBody = extendRenameIx b b' (sinkRenameEnv rn)
                       domBody = filterBoundIx (binderId b) (sinkBoundMap licmBounds)
-                  body' <- cseExprScopeWith scBody rnBody domBody body
-                  pure (ScopedRes (RawExprS (mkReduce (cseMonoidSpec mon) sh b' body')) st1)
+                  (body', hiB) <- cseExprScopeWithHi scBody rnBody domBody body
+                  let st1' = st1 {ssScope = advanceScopeCounter (ssScope st1) hiB}
+                  pure (ScopedRes (RawExprS (mkReduce (cseMonoidSpec mon) sh b' body')) st1')
       EScalarPrim _ spec args -> do
         ScopedRes (HExprArgsBox args') st1 <- rewriteH counts args st0
         pure (ScopedRes (RawExprS (mkScalarPrim spec args')) st1)
@@ -1289,8 +1228,9 @@ cseExprScopeWith sc0 rn outerBound root = do
             withRefreshed (ssScope st1) (nameOf b) $ \b' scBody -> do
               let rnBody = extendRenameIx b b' (sinkRenameEnv rn)
                   domBody = filterBoundIx (binderId b) (sinkBoundMap (ssBound st1))
-              body' <- cseExprScopeWith scBody rnBody domBody body
-              pure (ScopedRes (RawExprS (mkGuardedAffine aff ix' b' body')) st1)
+              (body', hiB) <- cseExprScopeWithHi scBody rnBody domBody body
+              let st1' = st1 {ssScope = advanceScopeCounter (ssScope st1) hiB}
+              pure (ScopedRes (RawExprS (mkGuardedAffine aff ix' b' body')) st1')
 
     bindHoists ::
       forall lCur.
@@ -1303,16 +1243,16 @@ cseExprScopeWith sc0 rn outerBound root = do
       case dExtRefl @lCur of
         Ext -> pure (ScopedRes boundsCur stCur)
     bindHoists stCur boundsCur (HoistList (HoistCandidate hDig hRn hExpr hFIx hFSc : rest)) = do
-      hExpr' <- cseExprScopeWith (ssScope stCur) hRn (ssBound stCur) hExpr
-      withFresh (ssScope stCur) $ \(hb :: NameBinder ScR lCur lNext) scNext -> do
+      (hExpr', hiH) <- cseExprScopeWithHi (ssScope stCur) hRn (ssBound stCur) hExpr
+      withFresh (advanceScopeCounter (ssScope stCur) hiH) $ \(hb :: NameBinder ScR lCur lNext) scNext -> do
         let vRef = mkScalarVar (nameOf hb) ("licm_" <> Text.pack (show (binderId hb))) `asTypeOf` sinkExpr hExpr'
             box = CSEExprBox vRef
             stNext =
               ScopeSt
                 { ssScope = scNext,
                   ssExt = dExtTrans (ssExt stCur) (binderExt hb),
-                  ssDone = sinkBoxMap (ssDone stCur),
-                  ssBound = sinkBoundMap (ssBound stCur),
+                  ssDone = Map.insert hDig box (sinkBoxMap (ssDone stCur)),
+                  ssBound = insertBoundMap hDig box hFIx hFSc (sinkBoundMap (ssBound stCur)),
                   ssTele = TeleSnoc (ssTele stCur) hb hExpr'
                 }
             boundsNext = insertBoundMap hDig box hFIx hFSc (sinkBoundMap boundsCur)
@@ -1499,16 +1439,17 @@ hoistNForClosedReduces mOuterSh allowSpeculate root = do
             then pure (expr, Map.insert dig (CSEExprBox expr) memo0)
             else do
               (res, memo1) <- case expr of
-                EReduce _ mon rSh _ _ ->
+                EReduce _ mon rSh _ rBody ->
                   case tryCloseExpr expr of
                     Nothing -> pure (expr, memo0)
-                    Just closedExpr ->
+                    Just closedExpr -> do
+                      bodyInfo <- getExprSummary rBody
                       let sameAsOuter = case mOuterSh of
                             Just (SomeSIx oSh) -> case eqSIx oSh rSh of
                               Just _ -> True
                               Nothing -> False
                             Nothing -> False
-                       in if allowSpeculate || not (esUnsafeSpec info) || sameAsOuter
+                       in if allowSpeculate || exprSpecSafe0Trip bodyInfo rBody || sameAsOuter
                             then do
                               let unitNode =
                                     withFresh emptyScope $ \bUnit _ ->
@@ -1631,7 +1572,7 @@ collectInvariantReduces allowSpeculate initForbIx initForbSc alreadyBound initRn
                         && IS.null (esReadRefs info)
                         && IS.null (esReadMTabs info)
                         && not (esHasRunST info)
-                        && (curSpec || not (esUnsafeSpec info))
+                        && (curSpec || exprSpecSafe0Trip info expr)
                 pure (if invariant && (isRed || not (esHasReduce info)) then Just info else Nothing)
               else pure Nothing
           case canHoist of
@@ -1719,20 +1660,23 @@ data STWrites = STWrites
     stLocalMTabs :: !IS.IntSet
   }
 
-emptySTWrites :: STWrites
-emptySTWrites = STWrites IS.empty IS.empty IS.empty IS.empty
+instance Join STWrites where
+  a \/ b =
+    STWrites
+      { stWrittenRefs = IS.union (stWrittenRefs a) (stWrittenRefs b),
+        stLocalRefs = IS.union (stLocalRefs a) (stLocalRefs b),
+        stWrittenMTabs = IS.union (stWrittenMTabs a) (stWrittenMTabs b),
+        stLocalMTabs = IS.union (stLocalMTabs a) (stLocalMTabs b)
+      }
 
-mergeSTWrites :: STWrites -> STWrites -> STWrites
-mergeSTWrites a b =
-  STWrites
-    { stWrittenRefs = IS.union (stWrittenRefs a) (stWrittenRefs b),
-      stLocalRefs = IS.union (stLocalRefs a) (stLocalRefs b),
-      stWrittenMTabs = IS.union (stWrittenMTabs a) (stWrittenMTabs b),
-      stLocalMTabs = IS.union (stLocalMTabs a) (stLocalMTabs b)
-    }
+instance Lower STWrites where
+  lowerBound = STWrites IS.empty IS.empty IS.empty IS.empty
+
+emptySTWrites :: STWrites
+emptySTWrites = lowerBound
 
 collectSTWrites :: [STStmt n] -> STWrites
-collectSTWrites = foldl' (\acc stm -> mergeSTWrites acc (go stm)) emptySTWrites
+collectSTWrites = foldl' (\acc stm -> acc \/ go stm) lowerBound
   where
     go :: STStmt m -> STWrites
     go = \case
@@ -2338,18 +2282,11 @@ cseSTBlock sc0 stms@(stm : rest) avail0
           let avail' = invalidateAvail (emptySTWrites {stWrittenRefs = IS.singleton (nameId rid)}) avail0
           pure ([STReduce (cseMonoidSpec m) sh b body' rid], (sc0, avail'))
         STContractUpdate sr mode sA sB sC tri -> do
-          let cseSl s =
-                STMTabSlice (smsTabId s)
-                  <$> cseExprScope sc0 (substAvailInExpr avail0 (smsRowOff s))
-                  <*> cseExprScope sc0 (substAvailInExpr avail0 (smsColOff s))
-                  <*> cseExprScope sc0 (substAvailInExpr avail0 (smsRows s))
-                  <*> cseExprScope sc0 (substAvailInExpr avail0 (smsCols s))
-                  <*> cseExprScope sc0 (substAvailInExpr avail0 (smsRowStride s))
-                  <*> pure (smsOp s)
+          let cseSl = traverseSTSliceExprs (cseExprScope sc0 . substAvailInExpr avail0)
           sA' <- cseSl sA
           sB' <- cseSl sB
           sC' <- cseSl sC
-          let avail' = invalidateAvail (emptySTWrites {stWrittenMTabs = IS.singleton (nameId (smsTabId sC))}) avail0
+          let avail' = invalidateAvail (lowerBound {stWrittenMTabs = IS.singleton (nameId (smsTabId sC))}) avail0
           pure ([STContractUpdate sr mode sA' sB' sC' tri], (sc0, avail'))
         other -> pure ([other], (sc0, avail0))
       (rest', stFinal) <- cseSTBlock sc1 rest avail1
@@ -2409,50 +2346,47 @@ substAvailInExpr avail
               pure res
 
     goIx :: RawIx n k -> State (Map.Map Digest (CSEExprBox n)) (RawIx n k)
-    goIx = \case
-      RIxPair a b -> RIxPair <$> goIx a <*> goIx b
-      RIxFst p -> RIxFst <$> goIx p
-      RIxSnd p -> RIxSnd <$> goIx p
-      RIxInL sb a -> RIxInL sb <$> goIx a
-      RIxInR sa b -> RIxInR sa <$> goIx b
-      RIxTag p a -> RIxTag p <$> goIx a
-      RIxUntag a -> RIxUntag <$> goIx a
-      RIxApplyIso iso a -> RIxApplyIso iso <$> goIx a
-      RIxApplyPrism pr a -> RIxApplyPrism pr <$> goIx a
-      RIxFromOrd s e -> RIxFromOrd s <$> go e
-      other -> pure other
+    goIx = traverseIxExprs go
 
     goH :: HExprArgs n ts -> State (Map.Map Digest (CSEExprBox n)) (HExprArgs n ts)
-    goH HANil = pure HANil
-    goH (HACons e rest) = HACons <$> go e <*> goH rest
+    goH = traverseHExprArgs go
 
 substAvailInIx :: forall n k. Map.Map Digest (AvailRef n) -> RawIx n k -> RawIx n k
 substAvailInIx avail
   | Map.null avail = id
-  | otherwise = go
-  where
-    go :: RawIx n m -> RawIx n m
-    go = \case
-      RIxPair a b -> RIxPair (go a) (go b)
-      RIxFst p -> RIxFst (go p)
-      RIxSnd p -> RIxSnd (go p)
-      RIxInL sb a -> RIxInL sb (go a)
-      RIxInR sa b -> RIxInR sa (go b)
-      RIxTag p a -> RIxTag p (go a)
-      RIxUntag a -> RIxUntag (go a)
-      RIxApplyIso iso a -> RIxApplyIso iso (go a)
-      RIxApplyPrism pr a -> RIxApplyPrism pr (go a)
-      RIxFromOrd s e -> RIxFromOrd s (substAvailInExpr avail e)
-      other -> other
+  | otherwise = runIdentity . traverseIxExprs (Identity . substAvailInExpr avail)
 
 -- | Return 'True' iff every hoisted statement is an 'STNewRef' whose RHS is
--- speculation-safe (can be evaluated even if a loop executes 0 iterations).
+-- speculation-safe (no arithmetic traps AND no memory/control ops that could
+-- trap out-of-bounds if a loop executes 0 iterations).
 stmsSpecSafe :: [STStmt n] -> CSEM Bool
 stmsSpecSafe [] = pure True
 stmsSpecSafe (STNewRef _ e : ss) = do
   info <- getExprSummary e
-  if not (esUnsafeSpec info) then stmsSpecSafe ss else pure False
+  if exprSpecSafe0Trip info e then stmsSpecSafe ss else pure False
 stmsSpecSafe (_ : _) = pure False
+
+-- | Shared eligibility predicate for hoisting a top-level 'STNewRef' out of
+-- an enclosing 'STWhile' or 'STFor' loop.
+canHoistNewRef ::
+  Bool ->
+  IS.IntSet ->
+  IS.IntSet ->
+  IS.IntSet ->
+  IS.IntSet ->
+  Name RefR m ->
+  RawExpr m a ->
+  ExprSummary ->
+  Bool
+canHoistNewRef allowSpeculate writtenRefs forbIx forbRefs forbMTabs rid rhs info =
+  esHasReduce info
+    && not (IS.member (nameId rid) writtenRefs)
+    && IS.disjoint (esFreeIx info) forbIx
+    && IS.null (esFreeSc info)
+    && IS.disjoint (esReadRefs info) forbRefs
+    && IS.disjoint (esReadMTabs info) forbMTabs
+    && not (esHasRunST info)
+    && (allowSpeculate || exprSpecSafe0Trip info rhs)
 
 -- | Hoist loop-invariant 'STNewRef' statements (containing an 'EReduce') from
 -- the top-level of an 'STWhile' body (same scope @l@) to before the loop.
@@ -2468,16 +2402,8 @@ hoistInvariantNewRefsSameScope allowSpeculate writtenRefs forbRefs forbMTabs = g
     go [] = pure ([], [])
     go (s@(STNewRef rid rhs) : rest) = do
       info <- getExprSummary rhs
-      let canHoist =
-            esHasReduce info
-              && not (IS.member (nameId rid) writtenRefs)
-              && IS.null (esFreeSc info)
-              && IS.disjoint (esReadRefs info) forbRefs
-              && IS.disjoint (esReadMTabs info) forbMTabs
-              && not (esHasRunST info)
-              && (allowSpeculate || not (esUnsafeSpec info))
       (hs, ks) <- go rest
-      if canHoist
+      if canHoistNewRef allowSpeculate writtenRefs IS.empty forbRefs forbMTabs rid rhs info
         then pure (s : hs, ks)
         else pure (hs, s : ks)
     go (s : rest) = do
@@ -2485,9 +2411,7 @@ hoistInvariantNewRefsSameScope allowSpeculate writtenRefs forbRefs forbMTabs = g
       pure (hs, s : ks)
 
 -- | Hoist loop-invariant 'STNewRef' statements (containing an 'EReduce') from
--- the top-level of an 'STFor' body (scope @l1@) out to the enclosing scope @l@,
--- allocating fresh outer 'Name RefR l' binders and renaming references in the
--- remaining loop body via 'substSTStmts'.
+-- the top-level of an 'STFor' body (scope @l1@) out to the enclosing scope @l@.
 hoistInvariantNewRefsInLoop ::
   forall l l1.
   (Distinct l, DExt l l1) =>
@@ -2525,16 +2449,7 @@ hoistInvariantNewRefsInLoop sc0 allowSpeculate b writtenRefs forbRefs forbMTabs 
     go _ _ scCur refSub anyH revH revK [] = pure (revH, revK, scCur, refSub, anyH)
     go forbIx subToOuter scCur refSub anyH revH revK (s@(STNewRef rid rhs) : rest) = do
       info <- getExprSummary rhs
-      let canHoist =
-            esHasReduce info
-              && not (IS.member (nameId rid) writtenRefs)
-              && IS.disjoint (esFreeIx info) forbIx
-              && IS.null (esFreeSc info)
-              && IS.disjoint (esReadRefs info) forbRefs
-              && IS.disjoint (esReadMTabs info) forbMTabs
-              && not (esHasRunST info)
-              && (allowSpeculate || not (esUnsafeSpec info))
-      if canHoist
+      if canHoistNewRef allowSpeculate writtenRefs forbIx forbRefs forbMTabs rid rhs info
         then
           let (ridOuter, scNext) = unsafeFreshBinderIn scCur
               rhsOuter = substExpr scNext subToOuter rhs
@@ -2668,7 +2583,7 @@ hoistSTLoopReduces scOuter0 allowSpeculate initForbIx forbRefs forbMTabs initSub
                         && IS.disjoint (esReadRefs info) forbRefs
                         && IS.disjoint (esReadMTabs info) forbMTabs
                         && not (esHasRunST info)
-                        && (curSpec || not (esUnsafeSpec info))
+                        && (curSpec || exprSpecSafe0Trip info expr)
                 pure (invariant && (isRed || not (esHasReduce info)))
               else pure False
           if canHoist

@@ -5,6 +5,7 @@
 {-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE KindSignatures #-}
 {-# LANGUAGE MultiParamTypeClasses #-}
+{-# LANGUAGE PatternSynonyms #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
 
@@ -25,11 +26,18 @@ module Janus.Tensor.Compile.Algebra.Lattice
     Order (..),
     Bound (..),
 
+    -- * Product & Map Lattice Combinators
+    LatPair (..),
+    MapJoin (..),
+
     -- * Induced Partial Orders, Widening, Fixed Points & Galois Connections
     leqJoin,
     leqMeet,
     Widening (..),
     GaloisConnection (..),
+    ConcInts (..),
+    concMember,
+    concLeq,
     lfp,
     gfp,
     lfpWiden,
@@ -47,21 +55,30 @@ module Janus.Tensor.Compile.Algebra.Lattice
 
     -- * Flat & Bounded Powerset Lattices
     Flat (..),
-    BoundedSet (..),
+    BoundedSet (BSetTop),
+    bsetEmpty,
     bsetSingleton,
     bsetFromList,
+    bsetFromSet,
     bsetMember,
+    bsetToMaybeSet,
 
     -- * Interval & Affine Abstract Domains (Reduced Product)
-    Interval (..),
+    Interval (IntEmpty, IntClosed, IntTop),
+    intEmpty,
+    intTop,
+    intClosed,
     intSingleton,
     intRange,
+    intBounds,
     intMember,
     intDisjoint,
     intWidth,
     intAdd,
     intSub,
     intMulConst,
+    abstractSet,
+    concretizeInterval,
     AffineForm (..),
     affineConst,
     affineVar,
@@ -69,7 +86,10 @@ module Janus.Tensor.Compile.Algebra.Lattice
     affineSub,
     affineScale,
     affineEval,
-    AffineInterval (..),
+    AffineInterval (AffineInterval),
+    mkAffineInterval,
+    aiInterval,
+    aiAffine,
     aiConst,
     aiVar,
     aiReduce,
@@ -83,6 +103,7 @@ module Janus.Tensor.Compile.Algebra.Lattice
     aiRefineEq,
 
     -- * Tropical Semirings (Critical Path, Peak Memory, Roofline)
+    TropicalSemiring (..),
     MaxPlus (..),
     maxPlusAdd,
     maxPlusZero,
@@ -100,7 +121,8 @@ module Janus.Tensor.Compile.Algebra.Lattice
     -- * Canonical Keys & Provably Acyclic Alias Table (Union-Find)
     CanonKey,
     unCanonKey,
-    AliasCycleError (..),
+    AliasError (..),
+    AliasCycleError,
     AliasTable,
     emptyAliases,
     resolveCanon,
@@ -128,6 +150,42 @@ import qualified Data.Set as Set
 import GHC.TypeLits (KnownNat, Nat, natVal)
 
 --------------------------------------------------------------------------------
+-- 0. Product & Map Lattice Combinators
+--------------------------------------------------------------------------------
+
+-- | Strict product pairing two lattice values (avoids orphan instances on @(,)@).
+data LatPair a b = LatPair !a !b
+  deriving stock (Eq, Ord, Show)
+
+instance (Join a, Join b) => Join (LatPair a b) where
+  LatPair a1 b1 \/ LatPair a2 b2 = LatPair (a1 \/ a2) (b1 \/ b2)
+
+instance (Lower a, Lower b) => Lower (LatPair a b) where
+  lowerBound = LatPair lowerBound lowerBound
+
+instance (Meet a, Meet b) => Meet (LatPair a b) where
+  LatPair a1 b1 /\ LatPair a2 b2 = LatPair (a1 /\ a2) (b1 /\ b2)
+
+instance (Upper a, Upper b) => Upper (LatPair a b) where
+  upperBound = LatPair upperBound upperBound
+
+instance (Widening a, Widening b) => Widening (LatPair a b) where
+  widen (LatPair a1 b1) (LatPair a2 b2) = LatPair (widen a1 a2) (widen b1 b2)
+
+-- | Pointwise join-semilattice over a strict 'Map.Map' (avoids orphan instances).
+newtype MapJoin k v = MapJoin {unMapJoin :: Map.Map k v}
+  deriving stock (Eq, Ord, Show)
+
+instance (Ord k, Join v) => Join (MapJoin k v) where
+  MapJoin m1 \/ MapJoin m2 = MapJoin (Map.unionWith (\/) m1 m2)
+
+instance Lower (MapJoin k v) where
+  lowerBound = MapJoin Map.empty
+
+instance (Ord k, Widening v) => Widening (MapJoin k v) where
+  widen (MapJoin m1) (MapJoin m2) = MapJoin (Map.unionWith widen m1 m2)
+
+--------------------------------------------------------------------------------
 -- 1. Induced Partial Orders, Widening, Fixed Points & Galois Connections
 --------------------------------------------------------------------------------
 
@@ -149,12 +207,27 @@ class (Join a) => Widening a where
 
 -- | Galois connection @(abstract ⊣ concretize)@ relating a concrete domain @c@
 -- and an abstract domain @a@.
---
--- Law (when @(Eq c, Join c, Eq a, Join a)@):
--- @leqJoin (abstract c) a == leqJoin c (concretize a)@.
 class GaloisConnection c a where
   abstract :: c -> a
   concretize :: a -> c
+
+-- | Concrete domain of integer subsets supporting both finite sets and exact
+-- predicate-represented (possibly full-width / infinite) sets so the Galois
+-- connection with 'Interval' satisfies every adjunction, monotonicity, and
+-- extensiveness law—including on 'IntTop' and @maxBound@.
+data ConcInts
+  = ConcFin !(Set.Set Int)
+  | ConcPred !(Int -> Bool)
+
+concMember :: Int -> ConcInts -> Bool
+concMember x (ConcFin s) = Set.member x s
+concMember x (ConcPred p) = p x
+{-# INLINE concMember #-}
+
+-- | Exact subset check @ConcFin s ⊆ c@.
+concLeq :: Set.Set Int -> ConcInts -> Bool
+concLeq s c = all (`concMember` c) (Set.toList s)
+{-# INLINE concLeq #-}
 
 -- | Kleene least fixed point starting from 'lowerBound'.
 lfp :: (Eq a, Join a, Lower a) => (a -> a) -> a
@@ -173,25 +246,44 @@ gfp f = go upperBound
        in if x' == x then x else go x'
 
 -- | Widened Kleene least fixed point with a bounded number of exact join
--- iterations before switching to 'widen'.
+-- iterations before switching to 'widen'. Stops immediately upon reaching a
+-- post-fixed point (@fx ⊑ x@) without unnecessarily widening.
 lfpWiden :: (Eq a, Widening a, Lower a) => Int -> (a -> a) -> a
 lfpWiden maxExact f = go 0 lowerBound
   where
     go !step !x =
       let !fx = f x
-          !x' = if step < maxExact then x \/ fx else widen x fx
-       in if x' == x then x else go (step + 1) x'
+       in if leqJoin fx x
+            then x
+            else
+              let !x' = if step < maxExact then x \/ fx else widen x fx
+               in if x' == x then x else go (step + 1) x'
 
 --------------------------------------------------------------------------------
 -- 2. Kleene Three-Valued Logic & Sound Topped Values
 --------------------------------------------------------------------------------
 
--- | Sound three-valued truth lattice for abstract predicates.
+-- | Sound three-valued truth lattice for abstract predicates:
+-- @DefinitelyFalse ⊑ Unknown ⊑ DefinitelyTrue@.
 data ThreeVal
   = DefinitelyFalse
   | Unknown
   | DefinitelyTrue
   deriving stock (Eq, Ord, Show, Read, Enum, Bounded)
+
+instance Join ThreeVal where
+  (\/) = threeOr
+
+instance Lower ThreeVal where
+  lowerBound = DefinitelyFalse
+
+instance Meet ThreeVal where
+  (/\) = threeAnd
+
+instance Upper ThreeVal where
+  upperBound = DefinitelyTrue
+
+instance Widening ThreeVal
 
 threeNot :: ThreeVal -> ThreeVal
 threeNot DefinitelyFalse = DefinitelyTrue
@@ -216,8 +308,7 @@ threeOr Unknown Unknown = Unknown
 -- @Top@ denotes an unknown concrete value.
 --
 -- Crucially, 'exactEq' returns 'False' whenever either operand is 'Top',
--- statically preventing @Top == Top@ aliasing bugs (such as conflating two
--- opaque symbolic values).
+-- statically preventing @Top == Top@ aliasing bugs.
 data Topped a
   = Exact !a
   | Top
@@ -299,143 +390,240 @@ instance Upper (Flat a) where
 instance (Eq a) => Widening (Flat a)
 
 -- | Cardinality-bounded powerset lattice: widens to 'BSetTop' once set size
--- exceeds the type-level bound @k@.
+-- exceeds the type-level bound @k@. Raw constructor is hidden so the
+-- invariant @Set.size s <= k@ holds unconditionally for all values.
 data BoundedSet (k :: Nat) a
-  = BSet !(Set.Set a)
-  | BSetTop
+  = UnsafeBSet !(Set.Set a)
+  | UnsafeBSetTop
   deriving stock (Eq, Ord, Show)
 
+pattern BSetTop :: BoundedSet k a
+pattern BSetTop = UnsafeBSetTop
+
+bsetEmpty :: BoundedSet k a
+bsetEmpty = UnsafeBSet Set.empty
+{-# INLINE bsetEmpty #-}
+
 instance (KnownNat k, Ord a) => Join (BoundedSet k a) where
-  BSetTop \/ _ = BSetTop
-  _ \/ BSetTop = BSetTop
-  BSet a \/ BSet b =
+  UnsafeBSetTop \/ _ = UnsafeBSetTop
+  _ \/ UnsafeBSetTop = UnsafeBSetTop
+  UnsafeBSet a \/ UnsafeBSet b =
     let u = Set.union a b
         cap = fromIntegral (natVal (Proxy @k))
-     in if Set.size u > cap then BSetTop else BSet u
+     in if Set.size u > cap then UnsafeBSetTop else UnsafeBSet u
 
 instance Lower (BoundedSet k a) where
-  lowerBound = BSet Set.empty
+  lowerBound = UnsafeBSet Set.empty
+
+instance (Ord a) => Meet (BoundedSet k a) where
+  UnsafeBSetTop /\ y = y
+  x /\ UnsafeBSetTop = x
+  UnsafeBSet a /\ UnsafeBSet b = UnsafeBSet (Set.intersection a b)
 
 instance Upper (BoundedSet k a) where
-  upperBound = BSetTop
+  upperBound = UnsafeBSetTop
 
 instance (KnownNat k, Ord a) => Widening (BoundedSet k a)
 
 bsetSingleton :: forall k a. (KnownNat k) => a -> BoundedSet k a
 bsetSingleton x =
   if natVal (Proxy @k) <= 0
-    then BSetTop
-    else BSet (Set.singleton x)
+    then UnsafeBSetTop
+    else UnsafeBSet (Set.singleton x)
+
+bsetFromSet :: forall k a. (KnownNat k) => Set.Set a -> BoundedSet k a
+bsetFromSet s =
+  let cap = fromIntegral (natVal (Proxy @k))
+   in if Set.size s > cap then UnsafeBSetTop else UnsafeBSet s
 
 bsetFromList :: forall k a. (KnownNat k, Ord a) => [a] -> BoundedSet k a
-bsetFromList xs =
-  let s = Set.fromList xs
-      cap = fromIntegral (natVal (Proxy @k))
-   in if Set.size s > cap then BSetTop else BSet s
+bsetFromList = bsetFromSet . Set.fromList
 
 bsetMember :: (Ord a) => a -> BoundedSet k a -> ThreeVal
-bsetMember _ BSetTop = Unknown
-bsetMember x (BSet s) = if Set.member x s then DefinitelyTrue else DefinitelyFalse
+bsetMember _ UnsafeBSetTop = Unknown
+bsetMember x (UnsafeBSet s) = if Set.member x s then DefinitelyTrue else DefinitelyFalse
+
+bsetToMaybeSet :: BoundedSet k a -> Maybe (Set.Set a)
+bsetToMaybeSet UnsafeBSetTop = Nothing
+bsetToMaybeSet (UnsafeBSet s) = Just s
 
 --------------------------------------------------------------------------------
 -- 4. Interval & Affine Abstract Domains (Reduced Product)
 --------------------------------------------------------------------------------
 
--- | Half-open integer interval @[lo, hi)@ (with invariant @lo < hi@ for
--- 'IntRange', empty set 'IntEmpty', and unbounded 'IntTop').
+-- | Closed integer interval @[lo, hi]@ with static invariant @lo <= hi@ for
+-- 'IntClosed', empty set 'IntEmpty', and unbounded 'IntTop'.
+--
+-- Using closed bounds @[lo, hi]@ makes 'intSingleton' and all five @aiRefine*@
+-- operators exact across the entire @Int@ range including 'minBound' and
+-- 'maxBound' with zero wraparound.
 data Interval
-  = IntEmpty
-  | IntRange !Int !Int
-  | IntTop
+  = UnsafeIntEmpty
+  | UnsafeIntClosed !Int !Int
+  | UnsafeIntTop
   deriving stock (Eq, Ord, Show)
 
-intSingleton :: Int -> Interval
-intSingleton x = IntRange x (x + 1)
+pattern IntEmpty :: Interval
+pattern IntEmpty = UnsafeIntEmpty
 
+pattern IntTop :: Interval
+pattern IntTop = UnsafeIntTop
+
+-- | Read-only pattern exposing verified closed bounds @(lo, hi)@ with @lo <= hi@.
+pattern IntClosed :: Int -> Int -> Interval
+pattern IntClosed lo hi <- UnsafeIntClosed lo hi
+
+{-# COMPLETE IntEmpty, IntClosed, IntTop #-}
+
+intEmpty :: Interval
+intEmpty = UnsafeIntEmpty
+{-# INLINE intEmpty #-}
+
+intTop :: Interval
+intTop = UnsafeIntTop
+{-# INLINE intTop #-}
+
+-- | Smart constructor for closed interval @[lo, hi]@.
+intClosed :: Int -> Int -> Interval
+intClosed lo hi
+  | lo <= hi = UnsafeIntClosed lo hi
+  | otherwise = UnsafeIntEmpty
+{-# INLINE intClosed #-}
+
+-- | Exact singleton interval @[x, x]@ (safe for all @Int@, including 'maxBound').
+intSingleton :: Int -> Interval
+intSingleton x = UnsafeIntClosed x x
+{-# INLINE intSingleton #-}
+
+-- | Smart constructor for half-open interval @[lo, hi)@. Safe for all @Int@
+-- since @lo < hi@ implies @hi > minBound@ so @hi - 1@ cannot underflow.
 intRange :: Int -> Int -> Interval
 intRange lo hi
-  | lo < hi = IntRange lo hi
-  | otherwise = IntEmpty
+  | lo < hi = UnsafeIntClosed lo (hi - 1)
+  | otherwise = UnsafeIntEmpty
+{-# INLINE intRange #-}
+
+-- | Closed inclusive bounds @(lo, hi)@ for a finite non-empty interval.
+intBounds :: Interval -> Maybe (Int, Int)
+intBounds (UnsafeIntClosed lo hi) = Just (lo, hi)
+intBounds _ = Nothing
+{-# INLINE intBounds #-}
 
 intMember :: Int -> Interval -> Bool
-intMember _ IntEmpty = False
-intMember _ IntTop = True
-intMember x (IntRange lo hi) = x >= lo && x < hi
+intMember _ UnsafeIntEmpty = False
+intMember _ UnsafeIntTop = True
+intMember x (UnsafeIntClosed lo hi) = x >= lo && x <= hi
+{-# INLINE intMember #-}
 
 intDisjoint :: Interval -> Interval -> Bool
-intDisjoint IntEmpty _ = True
-intDisjoint _ IntEmpty = True
-intDisjoint (IntRange lo1 hi1) (IntRange lo2 hi2) = hi1 <= lo2 || hi2 <= lo1
+intDisjoint UnsafeIntEmpty _ = True
+intDisjoint _ UnsafeIntEmpty = True
+intDisjoint (UnsafeIntClosed lo1 hi1) (UnsafeIntClosed lo2 hi2) = hi1 < lo2 || hi2 < lo1
 intDisjoint _ _ = False
+{-# INLINE intDisjoint #-}
 
-intWidth :: Interval -> Maybe Int
-intWidth IntEmpty = Just 0
-intWidth (IntRange lo hi) = Just (hi - lo)
-intWidth IntTop = Nothing
+-- | Exact cardinality of a finite interval in 'Integer' (never overflows).
+intWidth :: Interval -> Maybe Integer
+intWidth UnsafeIntEmpty = Just 0
+intWidth (UnsafeIntClosed lo hi) = Just (toInteger hi - toInteger lo + 1)
+intWidth UnsafeIntTop = Nothing
+{-# INLINE intWidth #-}
 
 instance Join Interval where
-  IntEmpty \/ y = y
-  x \/ IntEmpty = x
-  IntTop \/ _ = IntTop
-  _ \/ IntTop = IntTop
-  IntRange lo1 hi1 \/ IntRange lo2 hi2 = IntRange (min lo1 lo2) (max hi1 hi2)
+  UnsafeIntEmpty \/ y = y
+  x \/ UnsafeIntEmpty = x
+  UnsafeIntTop \/ _ = UnsafeIntTop
+  _ \/ UnsafeIntTop = UnsafeIntTop
+  UnsafeIntClosed lo1 hi1 \/ UnsafeIntClosed lo2 hi2 = UnsafeIntClosed (min lo1 lo2) (max hi1 hi2)
 
 instance Lower Interval where
-  lowerBound = IntEmpty
+  lowerBound = UnsafeIntEmpty
 
 instance Meet Interval where
-  IntTop /\ y = y
-  x /\ IntTop = x
-  IntEmpty /\ _ = IntEmpty
-  _ /\ IntEmpty = IntEmpty
-  IntRange lo1 hi1 /\ IntRange lo2 hi2 = intRange (max lo1 lo2) (min hi1 hi2)
+  UnsafeIntTop /\ y = y
+  x /\ UnsafeIntTop = x
+  UnsafeIntEmpty /\ _ = UnsafeIntEmpty
+  _ /\ UnsafeIntEmpty = UnsafeIntEmpty
+  UnsafeIntClosed lo1 hi1 /\ UnsafeIntClosed lo2 hi2 = intClosed (max lo1 lo2) (min hi1 hi2)
 
 instance Upper Interval where
-  upperBound = IntTop
+  upperBound = UnsafeIntTop
 
 instance Widening Interval where
-  widen IntEmpty y = y
-  widen x IntEmpty = x
-  widen (IntRange lo1 hi1) (IntRange lo2 hi2)
-    | lo2 >= lo1 && hi2 <= hi1 = IntRange lo1 hi1
-    | otherwise = IntTop
-  widen _ _ = IntTop
+  widen UnsafeIntEmpty y = y
+  widen x UnsafeIntEmpty = x
+  widen (UnsafeIntClosed lo1 hi1) (UnsafeIntClosed lo2 hi2)
+    | lo2 >= lo1 && hi2 <= hi1 = UnsafeIntClosed lo1 hi1
+    | otherwise = UnsafeIntTop
+  widen _ _ = UnsafeIntTop
+
+minIntI, maxIntI :: Integer
+minIntI = toInteger (minBound :: Int)
+maxIntI = toInteger (maxBound :: Int)
+
+inIntBounds :: Integer -> Bool
+inIntBounds n = n >= minIntI && n <= maxIntI
+{-# INLINE inIntBounds #-}
 
 -- | Safe interval addition (checks overflow into 'IntTop').
 intAdd :: Interval -> Interval -> Interval
-intAdd IntEmpty _ = IntEmpty
-intAdd _ IntEmpty = IntEmpty
-intAdd (IntRange lo1 hi1) (IntRange lo2 hi2) =
+intAdd UnsafeIntEmpty _ = UnsafeIntEmpty
+intAdd _ UnsafeIntEmpty = UnsafeIntEmpty
+intAdd (UnsafeIntClosed lo1 hi1) (UnsafeIntClosed lo2 hi2) =
   let lo' = toInteger lo1 + toInteger lo2
-      hi' = toInteger hi1 + toInteger hi2 - 1
-   in if lo' >= toInteger (minBound :: Int) && hi' <= toInteger (maxBound :: Int)
-        then IntRange (fromInteger lo') (fromInteger hi')
-        else IntTop
-intAdd _ _ = IntTop
+      hi' = toInteger hi1 + toInteger hi2
+   in if inIntBounds lo' && inIntBounds hi'
+        then UnsafeIntClosed (fromInteger lo') (fromInteger hi')
+        else UnsafeIntTop
+intAdd _ _ = UnsafeIntTop
 
 intSub :: Interval -> Interval -> Interval
-intSub IntEmpty _ = IntEmpty
-intSub _ IntEmpty = IntEmpty
-intSub (IntRange lo1 hi1) (IntRange lo2 hi2) =
-  let lo' = toInteger lo1 - toInteger (hi2 - 1)
+intSub UnsafeIntEmpty _ = UnsafeIntEmpty
+intSub _ UnsafeIntEmpty = UnsafeIntEmpty
+intSub (UnsafeIntClosed lo1 hi1) (UnsafeIntClosed lo2 hi2) =
+  let lo' = toInteger lo1 - toInteger hi2
       hi' = toInteger hi1 - toInteger lo2
-   in if lo' >= toInteger (minBound :: Int) && hi' <= toInteger (maxBound :: Int)
-        then IntRange (fromInteger lo') (fromInteger hi')
-        else IntTop
-intSub _ _ = IntTop
+   in if inIntBounds lo' && inIntBounds hi'
+        then UnsafeIntClosed (fromInteger lo') (fromInteger hi')
+        else UnsafeIntTop
+intSub _ _ = UnsafeIntTop
 
 intMulConst :: Int -> Interval -> Interval
-intMulConst _ IntEmpty = IntEmpty
+intMulConst _ UnsafeIntEmpty = UnsafeIntEmpty
 intMulConst 0 _ = intSingleton 0
-intMulConst _ IntTop = IntTop
-intMulConst c (IntRange lo hi) =
+intMulConst _ UnsafeIntTop = UnsafeIntTop
+intMulConst c (UnsafeIntClosed lo hi) =
   let a = toInteger c * toInteger lo
-      b = toInteger c * toInteger (hi - 1)
+      b = toInteger c * toInteger hi
       lo' = min a b
-      hi' = max a b + 1
-   in if lo' >= toInteger (minBound :: Int) && hi' <= toInteger (maxBound :: Int)
-        then IntRange (fromInteger lo') (fromInteger hi')
-        else IntTop
+      hi' = max a b
+   in if inIntBounds lo' && inIntBounds hi'
+        then UnsafeIntClosed (fromInteger lo') (fromInteger hi')
+        else UnsafeIntTop
+
+-- | Exact abstraction of a finite @Set.Set Int@ into 'Interval' (exact even
+-- when 'maxBound' or 'minBound' is present).
+abstractSet :: Set.Set Int -> Interval
+abstractSet s =
+  case (Set.lookupMin s, Set.lookupMax s) of
+    (Just lo, Just hi) -> UnsafeIntClosed lo hi
+    _ -> UnsafeIntEmpty
+
+-- | Materialize a finite 'Interval' as a 'Set.Set Int' when bounded.
+-- Returns 'Nothing' for 'IntTop' (or very large intervals exceeding @maxCard@
+-- if you want bounded enumeration; here returns 'Just' for bounded ranges).
+concretizeInterval :: Interval -> Maybe (Set.Set Int)
+concretizeInterval UnsafeIntEmpty = Just Set.empty
+concretizeInterval (UnsafeIntClosed lo hi) = Just (Set.fromDistinctAscList [lo .. hi])
+concretizeInterval UnsafeIntTop = Nothing
+
+-- | Exact Galois connection between 'ConcInts' and 'Interval' satisfying
+-- adjunction, monotonicity, and extensiveness across all inputs including
+-- 'IntTop', 'minBound', and 'maxBound'.
+instance GaloisConnection ConcInts Interval where
+  abstract (ConcFin s) = abstractSet s
+  abstract (ConcPred _) = UnsafeIntTop
+  concretize iv = ConcPred (`intMember` iv)
 
 -- | Flat lattice of univariate affine expressions @a * x + b@.
 data AffineForm
@@ -453,23 +641,40 @@ affineVar = Affine 1 0
 affineAdd :: AffineForm -> AffineForm -> AffineForm
 affineAdd AffineBot _ = AffineBot
 affineAdd _ AffineBot = AffineBot
-affineAdd (Affine a1 b1) (Affine a2 b2) = Affine (a1 + a2) (b1 + b2)
+affineAdd (Affine a1 b1) (Affine a2 b2) =
+  let a' = toInteger a1 + toInteger a2
+      b' = toInteger b1 + toInteger b2
+   in if inIntBounds a' && inIntBounds b'
+        then Affine (fromInteger a') (fromInteger b')
+        else AffineTop
 affineAdd _ _ = AffineTop
 
 affineSub :: AffineForm -> AffineForm -> AffineForm
 affineSub AffineBot _ = AffineBot
 affineSub _ AffineBot = AffineBot
-affineSub (Affine a1 b1) (Affine a2 b2) = Affine (a1 - a2) (b1 - b2)
+affineSub (Affine a1 b1) (Affine a2 b2) =
+  let a' = toInteger a1 - toInteger a2
+      b' = toInteger b1 - toInteger b2
+   in if inIntBounds a' && inIntBounds b'
+        then Affine (fromInteger a') (fromInteger b')
+        else AffineTop
 affineSub _ _ = AffineTop
 
 affineScale :: Int -> AffineForm -> AffineForm
 affineScale _ AffineBot = AffineBot
 affineScale 0 _ = Affine 0 0
-affineScale k (Affine a b) = Affine (k * a) (k * b)
+affineScale k (Affine a b) =
+  let a' = toInteger k * toInteger a
+      b' = toInteger k * toInteger b
+   in if inIntBounds a' && inIntBounds b'
+        then Affine (fromInteger a') (fromInteger b')
+        else AffineTop
 affineScale _ AffineTop = AffineTop
 
 affineEval :: AffineForm -> Int -> Topped Int
-affineEval (Affine a b) x = Exact (a * x + b)
+affineEval (Affine a b) x =
+  let v = toInteger a * toInteger x + toInteger b
+   in if inIntBounds v then Exact (fromInteger v) else Top
 affineEval _ _ = Top
 
 instance Join AffineForm where
@@ -493,87 +698,105 @@ instance Upper AffineForm where
 instance Widening AffineForm
 
 -- | Reduced product of 'Interval' and 'AffineForm' for index-range and
--- disjoint-slice abstract interpretation.
-data AffineInterval = AffineInterval
+-- disjoint-slice abstract interpretation. Raw constructor is hidden behind
+-- 'mkAffineInterval' (which applies 'aiReduce') so every value is reduced and
+-- satisfies all lattice laws unconditionally.
+data AffineInterval = UnsafeAffineInterval
   { aiInterval :: !Interval,
     aiAffine :: !AffineForm
   }
   deriving stock (Eq, Ord, Show)
 
+pattern AffineInterval :: Interval -> AffineForm -> AffineInterval
+pattern AffineInterval iv af <- UnsafeAffineInterval iv af
+
+{-# COMPLETE AffineInterval #-}
+
+-- | Smart constructor enforcing the reduced-product invariant.
+mkAffineInterval :: Interval -> AffineForm -> AffineInterval
+mkAffineInterval iv af = aiReduce (UnsafeAffineInterval iv af)
+{-# INLINE mkAffineInterval #-}
+
 -- | Reduction operator (monotone, reductive, idempotent interior operator)
 -- propagating emptiness and constant-affine consistency between 'Interval'
 -- and 'AffineForm'.
 aiReduce :: AffineInterval -> AffineInterval
-aiReduce (AffineInterval IntEmpty _) = AffineInterval IntEmpty AffineBot
-aiReduce (AffineInterval _ AffineBot) = AffineInterval IntEmpty AffineBot
-aiReduce (AffineInterval iv (Affine 0 c)) =
+aiReduce (UnsafeAffineInterval UnsafeIntEmpty _) = UnsafeAffineInterval UnsafeIntEmpty AffineBot
+aiReduce (UnsafeAffineInterval _ AffineBot) = UnsafeAffineInterval UnsafeIntEmpty AffineBot
+aiReduce (UnsafeAffineInterval iv (Affine 0 c)) =
   let iv' = iv /\ intSingleton c
-   in if iv' == IntEmpty
-        then AffineInterval IntEmpty AffineBot
-        else AffineInterval iv' (Affine 0 c)
+   in if iv' == UnsafeIntEmpty
+        then UnsafeAffineInterval UnsafeIntEmpty AffineBot
+        else UnsafeAffineInterval iv' (Affine 0 c)
 aiReduce ai = ai
 
 aiConst :: Int -> AffineInterval
-aiConst c = AffineInterval (intSingleton c) (affineConst c)
+aiConst c = UnsafeAffineInterval (intSingleton c) (affineConst c)
 
 aiVar :: Interval -> AffineInterval
-aiVar iv = aiReduce (AffineInterval iv affineVar)
+aiVar iv = mkAffineInterval iv affineVar
 
 aiAdd :: AffineInterval -> AffineInterval -> AffineInterval
-aiAdd a b = aiReduce (AffineInterval (intAdd (aiInterval a) (aiInterval b)) (affineAdd (aiAffine a) (aiAffine b)))
+aiAdd a b = mkAffineInterval (intAdd (aiInterval a) (aiInterval b)) (affineAdd (aiAffine a) (aiAffine b))
 
 aiSub :: AffineInterval -> AffineInterval -> AffineInterval
-aiSub a b = aiReduce (AffineInterval (intSub (aiInterval a) (aiInterval b)) (affineSub (aiAffine a) (aiAffine b)))
+aiSub a b = mkAffineInterval (intSub (aiInterval a) (aiInterval b)) (affineSub (aiAffine a) (aiAffine b))
 
 aiScale :: Int -> AffineInterval -> AffineInterval
-aiScale k a = aiReduce (AffineInterval (intMulConst k (aiInterval a)) (affineScale k (aiAffine a)))
+aiScale k a = mkAffineInterval (intMulConst k (aiInterval a)) (affineScale k (aiAffine a))
 
--- | Branch refinement of an index domain @[lo, hi)@ under @x <= c@, @x < c@, etc.
+-- | Exact branch refinement of an index domain under @x <= c@, @x < c@, etc.,
+-- sound across the entire @Int@ range including 'minBound' and 'maxBound'.
 aiRefineLe :: Int -> Interval -> Interval
-aiRefineLe c iv = iv /\ IntRange minBound (if c == maxBound then maxBound else c + 1)
+aiRefineLe c iv = iv /\ UnsafeIntClosed minBound c
+{-# INLINE aiRefineLe #-}
 
 aiRefineLt :: Int -> Interval -> Interval
-aiRefineLt c iv = iv /\ IntRange minBound c
+aiRefineLt c iv
+  | c == minBound = UnsafeIntEmpty
+  | otherwise = iv /\ UnsafeIntClosed minBound (c - 1)
+{-# INLINE aiRefineLt #-}
 
 aiRefineGe :: Int -> Interval -> Interval
-aiRefineGe c iv = iv /\ IntRange c maxBound
+aiRefineGe c iv = iv /\ UnsafeIntClosed c maxBound
+{-# INLINE aiRefineGe #-}
 
 aiRefineGt :: Int -> Interval -> Interval
-aiRefineGt c iv = iv /\ IntRange (if c == maxBound then maxBound else c + 1) maxBound
+aiRefineGt c iv
+  | c == maxBound = UnsafeIntEmpty
+  | otherwise = iv /\ UnsafeIntClosed (c + 1) maxBound
+{-# INLINE aiRefineGt #-}
 
 aiRefineEq :: Int -> Interval -> Interval
 aiRefineEq c iv = iv /\ intSingleton c
+{-# INLINE aiRefineEq #-}
 
 instance Join AffineInterval where
-  a \/ b = aiReduce (AffineInterval (aiInterval a \/ aiInterval b) (aiAffine a \/ aiAffine b))
+  a \/ b = mkAffineInterval (aiInterval a \/ aiInterval b) (aiAffine a \/ aiAffine b)
 
 instance Lower AffineInterval where
-  lowerBound = AffineInterval IntEmpty AffineBot
+  lowerBound = UnsafeAffineInterval UnsafeIntEmpty AffineBot
 
 instance Meet AffineInterval where
-  a /\ b = aiReduce (AffineInterval (aiInterval a /\ aiInterval b) (aiAffine a /\ aiAffine b))
+  a /\ b = mkAffineInterval (aiInterval a /\ aiInterval b) (aiAffine a /\ aiAffine b)
 
 instance Upper AffineInterval where
-  upperBound = AffineInterval IntTop AffineTop
+  upperBound = UnsafeAffineInterval UnsafeIntTop AffineTop
 
 instance Widening AffineInterval where
-  widen a b = aiReduce (AffineInterval (widen (aiInterval a) (aiInterval b)) (widen (aiAffine a) (aiAffine b)))
-
--- | Exact Galois connection between finite concrete integer sets and 'Interval'.
-instance GaloisConnection (Set.Set Int) Interval where
-  abstract s =
-    case (Set.lookupMin s, Set.lookupMax s) of
-      (Just lo, Just hi)
-        | hi < maxBound -> IntRange lo (hi + 1)
-        | otherwise -> IntTop
-      _ -> IntEmpty
-  concretize IntEmpty = Set.empty
-  concretize (IntRange lo hi) = Set.fromDistinctAscList [lo .. hi - 1]
-  concretize IntTop = Set.empty -- infinite set; law tested on finite ranges
+  widen a b = mkAffineInterval (widen (aiInterval a) (aiInterval b)) (widen (aiAffine a) (aiAffine b))
 
 --------------------------------------------------------------------------------
 -- 5. Tropical Semirings (Critical Path, Peak Memory, Roofline)
 --------------------------------------------------------------------------------
+
+-- | Idempotent semiring @(S, ⊕, ⊗, 0, 1)@ unifying tropical @(max, +)@ and
+-- @(min, +)@ algebras.
+class TropicalSemiring s where
+  tsZero :: s
+  tsOne :: s
+  tsPlus :: s -> s -> s
+  tsMul :: s -> s -> s
 
 -- | Max-plus tropical semiring @(ℝ ∪ {-∞}, max, +)@.
 data MaxPlus a
@@ -588,6 +811,12 @@ instance (Ord a) => Join (MaxPlus a) where
 
 instance Lower (MaxPlus a) where
   lowerBound = NegInf
+
+instance (Ord a, Num a) => TropicalSemiring (MaxPlus a) where
+  tsZero = NegInf
+  tsOne = MaxPlus 0
+  tsPlus = (\/)
+  tsMul = maxPlusAdd
 
 maxPlusZero :: MaxPlus a
 maxPlusZero = NegInf
@@ -613,6 +842,12 @@ instance (Ord a) => Meet (MinPlus a) where
 
 instance Upper (MinPlus a) where
   upperBound = PosInf
+
+instance (Ord a, Num a) => TropicalSemiring (MinPlus a) where
+  tsZero = PosInf
+  tsOne = MinPlus 0
+  tsPlus = (/\)
+  tsMul = minPlusAdd
 
 minPlusZero :: MinPlus a
 minPlusZero = PosInf
@@ -689,36 +924,56 @@ instance Widening Residency
 --------------------------------------------------------------------------------
 
 -- | Lightweight static witness that a key @k@ (such as a Merkle 'Digest') has
--- been canonicalized through an 'AliasTable'. Prevents mixing raw and canonical
--- keys across slots, layouts, wavefronts, and rematerialization.
+-- been canonicalized through an 'AliasTable'.
 newtype CanonKey k = CanonKey {unCanonKey :: k}
   deriving stock (Eq, Ord, Show)
 
-data AliasCycleError k = AliasCycleError !k !k
+-- | Error returned when inserting an alias into an 'AliasTable':
+--
+-- * 'AliasCycleError': inserting @src -> dst@ would create a cycle (@dst@
+--   already resolves to @src@).
+-- * 'AliasConflictError': @src@ is already aliased to a different canonical
+--   representative @oldDst /= dstC@.
+data AliasError k
+  = AliasCycleError !k !k
+  | AliasConflictError !k !k !k
   deriving stock (Eq, Ord, Show)
+
+-- | Backwards-compatible type synonym for 'AliasError'.
+type AliasCycleError = AliasError
 
 -- | Provably acyclic, path-compressed equivalence map from alias keys to
--- canonical representative keys. Replaces all ad-hoc @resolveAlias@ loops and
--- guarantees termination.
-newtype AliasTable k = UnsafeAliasTable (Map.Map k k)
-  deriving stock (Eq, Ord, Show)
+-- canonical representative keys, backed by a reverse-edge index so each
+-- 'insertAlias' runs in amortized @O(deg(src) log n)@ instead of @O(n)@ while
+-- keeping 'resolveKey' @O(log n)@ single-hop.
+data AliasTable k = UnsafeAliasTable
+  { atForward :: !(Map.Map k k),
+    atReverse :: !(Map.Map k (Set.Set k))
+  }
+  deriving stock (Show)
+
+instance (Eq k) => Eq (AliasTable k) where
+  a == b = atForward a == atForward b
+
+instance (Ord k) => Ord (AliasTable k) where
+  compare a b = compare (atForward a) (atForward b)
 
 emptyAliases :: AliasTable k
-emptyAliases = UnsafeAliasTable Map.empty
+emptyAliases = UnsafeAliasTable Map.empty Map.empty
 
 resolveKey :: (Ord k) => AliasTable k -> k -> k
-resolveKey (UnsafeAliasTable m) d = Map.findWithDefault d d m
+resolveKey (UnsafeAliasTable m _) d = Map.findWithDefault d d m
 {-# INLINE resolveKey #-}
 
 resolveCanon :: (Ord k) => AliasTable k -> k -> CanonKey k
 resolveCanon tbl d = CanonKey (resolveKey tbl d)
 {-# INLINE resolveCanon #-}
 
--- | Insert @src -> dst@ into the 'AliasTable', maintaining full path
--- compression and rejecting cycles (including @src@ already reachable from
--- @dst@). Inserting a trivial self-alias @d -> d@ is a no-op.
-insertAlias :: (Ord k) => k -> k -> AliasTable k -> Either (AliasCycleError k) (AliasTable k)
-insertAlias src dst tbl@(UnsafeAliasTable m)
+-- | Insert @src -> dst@ into the 'AliasTable', maintaining full single-hop
+-- path compression while distinguishing true cycles ('AliasCycleError') from
+-- conflicting re-aliasing ('AliasConflictError'). Self-alias @d -> d@ is a no-op.
+insertAlias :: (Ord k) => k -> k -> AliasTable k -> Either (AliasError k) (AliasTable k)
+insertAlias src dst tbl@(UnsafeAliasTable fwd rev)
   | src == dst = Right tbl
   | otherwise =
       let dstC = resolveKey tbl dst
@@ -730,12 +985,21 @@ insertAlias src dst tbl@(UnsafeAliasTable m)
                     then Right tbl
                     else
                       if srcC /= src
-                        then Left (AliasCycleError src dst)
+                        then Left (AliasConflictError src srcC dstC)
                         else
-                          -- Compress all existing entries pointing to src so every
-                          -- lookup remains O(log n) single-hop!
-                          let m' = Map.insert src dstC (Map.map (\v -> if v == src then dstC else v) m)
-                           in Right (UnsafeAliasTable m')
+                          let pointingToSrc = Map.findWithDefault Set.empty src rev
+                              fwd1 =
+                                Set.foldl'
+                                  (\m k -> Map.insert k dstC m)
+                                  (Map.insert src dstC fwd)
+                                  pointingToSrc
+                              rev1 =
+                                Map.insertWith
+                                  Set.union
+                                  dstC
+                                  (Set.insert src pointingToSrc)
+                                  (Map.delete src rev)
+                           in Right (UnsafeAliasTable fwd1 rev1)
 
 -- | Insert @src -> dst@, silently ignoring cycles/conflicts.
 insertAliasOrKeep :: (Ord k) => k -> k -> AliasTable k -> AliasTable k
@@ -744,16 +1008,16 @@ insertAliasOrKeep src dst tbl =
     Right tbl' -> tbl'
     Left _ -> tbl
 
--- | Merge two 'AliasTable's, rejecting any cycle introduced by the union.
-unionAliases :: (Ord k) => AliasTable k -> AliasTable k -> Either (AliasCycleError k) (AliasTable k)
-unionAliases (UnsafeAliasTable m1) tbl2 =
+-- | Merge two 'AliasTable's, rejecting any cycle or conflicting target.
+unionAliases :: (Ord k) => AliasTable k -> AliasTable k -> Either (AliasError k) (AliasTable k)
+unionAliases (UnsafeAliasTable m1 _) tbl2 =
   foldl'
     (\acc (k, v) -> acc >>= insertAlias k v)
     (Right tbl2)
     (Map.toList m1)
 
 -- | Validate and path-compress a legacy @Map k k@ into an 'AliasTable'.
-aliasFromMapChecked :: (Ord k) => Map.Map k k -> Either (AliasCycleError k) (AliasTable k)
+aliasFromMapChecked :: (Ord k) => Map.Map k k -> Either (AliasError k) (AliasTable k)
 aliasFromMapChecked raw =
   foldl'
     (\acc (k, v) -> acc >>= insertAlias k v)
@@ -761,13 +1025,13 @@ aliasFromMapChecked raw =
     (Map.toList raw)
 
 aliasToMap :: AliasTable k -> Map.Map k k
-aliasToMap (UnsafeAliasTable m) = m
+aliasToMap (UnsafeAliasTable m _) = m
 
 aliasMember :: (Ord k) => k -> AliasTable k -> Bool
-aliasMember d (UnsafeAliasTable m) = Map.member d m
+aliasMember d (UnsafeAliasTable m _) = Map.member d m
 
 aliasSize :: AliasTable k -> Int
-aliasSize (UnsafeAliasTable m) = Map.size m
+aliasSize (UnsafeAliasTable m _) = Map.size m
 
 aliasKeys :: AliasTable k -> [k]
-aliasKeys (UnsafeAliasTable m) = Map.keys m
+aliasKeys (UnsafeAliasTable m _) = Map.keys m

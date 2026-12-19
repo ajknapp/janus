@@ -151,6 +151,7 @@ module Janus.Tensor.Lower.CPU.Core
     withPackedPtrs,
     withEnvLocalArgs,
     withScratchBytes,
+    hostScratchPolicy,
     copySlice,
     lowerFillZero,
     shouldUseKoggeStoneCPU,
@@ -173,6 +174,7 @@ module Janus.Tensor.Lower.CPU.Core
     -- * Pre-Optimized Plan Handle
     PreparedNode (..),
     prepareNodeCPU,
+    prepareNodeCPUWithTree,
     splitPreparedNodeInvariant,
     preparedScratchBytes,
 
@@ -373,7 +375,7 @@ import Janus.Tensor.Compile.ILP
     ILPExecMode (..),
     SomeRawNode (..),
     greedyCPUILPConfig,
-    optimizeToClusterPlan,
+    optimizeToClusterPlanWithTree,
   )
 import Janus.Tensor.Compile.Layout
   ( LayoutAddrE (..),
@@ -399,6 +401,7 @@ import Janus.Tensor.Compile.Verified
   )
 import Janus.Tensor.Contract.Hypergraph
   ( BinaryStepMeta (..),
+    ContractionTree,
     CostModel (..),
     IndexId,
     cpuCostModel,
@@ -5505,6 +5508,12 @@ lowerBinaryContractWithFns pSR verts meta readLhs readRhs writeOut loOut hiOut =
 -- 6. Stage-by-Stage CPU Lowering (Argobots Parallel + Zero-Alloc Stack Scratch)
 --------------------------------------------------------------------------------
 
+-- | Coerce 'ScratchCallerBuf' to 'defaultScratchPolicy' on host-allocated
+-- entrypoints where no caller scratch pointer is passed.
+hostScratchPolicy :: ScratchPolicy -> ScratchPolicy
+hostScratchPolicy ScratchCallerBuf = defaultScratchPolicy
+hostScratchPolicy p = p
+
 -- | Allocate/acquire the scratchpad buffer according to 'ScratchPolicy' and
 -- invoke the continuation. Produces ZERO heap allocations when
 -- @spScratchBytes == 0@, under 'ScratchCallerBuf', or under 'ScratchAuto' when
@@ -5856,7 +5865,19 @@ prepareNodeCPU ::
   DimEnv ->
   RawNode VoidS i a ->
   PreparedNode i a
-prepareNodeCPU cfg dEnv rawRoot =
+prepareNodeCPU cfg = prepareNodeCPUWithTree cfg Nothing
+
+-- | Variant of 'prepareNodeCPU' that threads an explicit 'ContractionTree'
+-- override into the ILP planner so scratchpad sizing, 'cpExtraOffsets', and
+-- Phase-3 BLIS schedules all match the overridden contraction tree.
+prepareNodeCPUWithTree ::
+  (TensorScalar a) =>
+  CompileConfig ->
+  Maybe ContractionTree ->
+  DimEnv ->
+  RawNode VoidS i a ->
+  PreparedNode i a
+prepareNodeCPUWithTree cfg mTree dEnv rawRoot =
   let ilpCfg' =
         (ccILPConfig cfg)
           { ilpExecMode = ExecGrid,
@@ -5864,7 +5885,7 @@ prepareNodeCPU cfg dEnv rawRoot =
             ilpPrecisionPolicy = ccPrecisionPolicy cfg,
             ilpUseParallel = ccUseParallel cfg
           }
-      !cplan = optimizeToClusterPlan ilpCfg' (ccPlanConfig cfg) dEnv rawRoot
+      !cplan = optimizeToClusterPlanWithTree mTree ilpCfg' (ccPlanConfig cfg) dEnv rawRoot
       !allSlots = Map.elems (cpSlots cplan) <> concatMap Map.elems (IM.elems (cpStepSlots cplan))
       !interPeak =
         foldl (\acc s -> max acc (bsOffsetBytes s + bsSizeBytes s)) 0 allSlots

@@ -4,6 +4,7 @@
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
+{-# LANGUAGE TypeOperators #-}
 
 -- | Hedgehog property tests for Tensor DSL clustering, Phase-1 ILP/greedy
 -- fusion, virtual fusion, post-cluster rewrites, DejaFu concurrency parity,
@@ -16,21 +17,41 @@ module Test.Janus.Tensor.OptProps.Clustering
     hprop_dejafu_concurrency_parity,
     hprop_large_shape_cooperative_grid_parity,
     hprop_c_compilation_parity,
+    hprop_phase6_compile_and_lowering_regressions,
   )
 where
 
 import Control.Lens ((&), (.~))
 import Control.Monad (forM_)
+import Data.Functor.Identity (Identity (..))
+import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
+import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Data.Vector.Storable as VS
+import Foreign.Marshal.Array (allocaArray, peekArray, pokeArray)
 import Hedgehog
 import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Range
 import Janus.Backend.C.Build (CBuildConfig, cBuildConfigCacheDir, defaultCBuildConfig)
-import Janus.Backend.C.Hardware (HardwareProfile (..), defaultCPUProfile)
+import Janus.Backend.C.Hardware (HardwareProfile (..), MathPrecisionPolicy (..), defaultCPUProfile)
+import Janus.Tensor.Compile
+  ( (:&:) (..),
+    buildTensorFn,
+    compileTensorPtrs,
+    planFnScratchBytesWith,
+    runTensorC,
+    runTensorCWithTree,
+    runTensorDejaFu,
+    runTensorIO,
+    runTensorMultiC,
+    runTensorMultiIO,
+    showTensorFnC,
+  )
 import Janus.Tensor.Compile.Cluster
-  ( clusterId,
+  ( ClusterPlan (..),
+    FusedCluster (..),
+    clusterId,
     cseClusterForBindings,
     pruneDeadClusterManifests,
   )
@@ -48,6 +69,10 @@ import Janus.Tensor.Compile.ILP
     optimizeNodeILP,
   )
 import Janus.Tensor.Compile.ILP.Cost (cpuILPCostModel)
+import Janus.Tensor.Compile.Schedule (ScratchPolicy (..))
+import Janus.Tensor.Contract (fromContractSpec, recognizeContractions)
+import Janus.Tensor.Contract.Hypergraph (ContractionTree)
+import Janus.Tensor.Contract.Plan (PlanCandidate (..), PlanConfig (..), defaultPlanConfig, planTopK)
 import Janus.Tensor.Compile.ILP.Model
   ( ILPPhase1Config (..),
     Phase1Solution (..),
@@ -57,8 +82,7 @@ import Janus.Tensor.Compile.ILP.Model
   )
 import Janus.Tensor.Compile.ILP.Solver (defaultSolverConfig)
 import Janus.Tensor.Compile.Verified (emptyDigestAliases)
-import Janus.Tensor.Contract.Plan (defaultPlanConfig)
-import Janus.Tensor.DSL (concatTab, forIx, inputTab, letTab, sumIx, (!))
+import Janus.Tensor.DSL (IxExpr (..), concatTab, forIx, inputTab, letTab, sumIx, (!))
 import Janus.Tensor.Foil
   ( S (VoidS),
     emptyScope,
@@ -71,7 +95,7 @@ import Janus.Tensor.Foil
 import Janus.Tensor.IR
   ( Expr,
     RawIx (..),
-    RawNode,
+    RawNode (..),
     STProgram (..),
     STStmt (..),
     ScalarBinOp (..),
@@ -101,6 +125,16 @@ import Janus.Tensor.Lower.CPU
     evalTensorC,
     evalTensorDejaFu,
     evalTensorIO,
+    prepareNodeCPU,
+    prepareNodeCPUWithTree,
+    preparedScratchBytes,
+  )
+import Janus.Tensor.Lower.CPU.Core (PreparedNode (..))
+import Janus.Tensor.Lower.GridSync
+  ( GridMemRegion (..),
+    GridStageAccess (..),
+    scheduleGridWaves,
+    scheduleGridWavesWithMinWaves,
   )
 import Janus.Tensor.Lower.CUDA
   ( CUDACompileConfig (..),
@@ -458,3 +492,127 @@ hprop_large_shape_cooperative_grid_parity = withTests 30 . property $ do
       gotGPU <- either (\c -> annotate ("64 CUDA DejaFu failed: " <> show c) >> failure) pure eGPU
       assert (approxVecD 1e-8 refOut gotCPU)
       assert (approxVecD 1e-8 refOut gotGPU)
+
+--------------------------------------------------------------------------------
+-- 6. Phase 6 Regressions: Compile Facade & Lowering Boundary Alignment
+--------------------------------------------------------------------------------
+
+hprop_phase6_compile_and_lowering_regressions :: Property
+hprop_phase6_compile_and_lowering_regressions = withTests 10 . property $ do
+  aVal <- forAll $ Gen.double (Range.linearFrac (-3.0) 3.0)
+  bVal <- forAll $ Gen.double (Range.linearFrac (-3.0) 3.0)
+  usePar <- forAll Gen.bool
+  bCfg <- evalIO getBuildCfg
+
+  -- 1. planFnScratchBytesWith matches preparedScratchBytes under customized CompileConfig
+  let fnMultiStage ::
+        Tab (IxFin 8) (Expr Double) ->
+        Expr Double ->
+        Expr Double ->
+        Tab (IxFin 8) (Expr Double)
+      fnMultiStage x a b =
+        let s1 = sumIx @(IxFin 8) (\i -> (x ! i) * a)
+            t1 = letTab $ forIx @(IxFin 8) (\i -> (x ! i) + s1 * 0.25 + b)
+            s2 = sumIx @(IxFin 8) (\i -> (t1 ! i) * (t1 ! i))
+         in forIx @(IxFin 8) (\i -> (t1 ! i) - s2 * 0.05)
+      customCfg =
+        defaultCompileConfig
+          { ccILPConfig = fastCPUILPConfig,
+            ccPrecisionPolicy = PrecisionIEEE,
+            ccUseParallel = usePar,
+            ccParallelThreshold = 2
+          }
+      rawMultiStage = buildTensorFn fnMultiStage
+      prepMultiStage = prepareNodeCPU customCfg emptyDimEnv rawMultiStage
+  planFnScratchBytesWith customCfg emptyDimEnv fnMultiStage === preparedScratchBytes prepMultiStage
+
+  -- 2. ScratchCallerBuf on host-allocated runners (IO, C, DejaFu, MultiIO, MultiC, showTensorFnC)
+  let cfgCaller = defaultCompileConfig {ccScratchPolicy = ScratchCallerBuf, ccParallelThreshold = 2}
+      xVec = VS.generate 8 (\k -> fromIntegral (k + 1) * 0.25 :: Double)
+  refVec <- evalIO $ runTensorIO defaultCompileConfig emptyDimEnv fnMultiStage xVec aVal bVal
+  ioCallerVec <- evalIO $ runTensorIO cfgCaller emptyDimEnv fnMultiStage xVec aVal bVal
+  cCallerVec <- evalIO $ runTensorC bCfg cfgCaller emptyDimEnv fnMultiStage xVec aVal bVal
+  (eDfCaller, _) <- evalIO $ runTensorDejaFu cfgCaller 2 emptyDimEnv fnMultiStage xVec aVal bVal
+  dfCallerVec <- either (\c -> annotate ("ScratchCallerBuf DejaFu failed: " <> show c) >> failure) pure eDfCaller
+  cSrc <- evalIO $ showTensorFnC cfgCaller emptyDimEnv "caller_buf_test" fnMultiStage
+  assert (not (null cSrc))
+  assert (approxVecD 1e-10 refVec ioCallerVec)
+  assert (approxVecD 1e-10 refVec cCallerVec)
+  assert (approxVecD 1e-10 refVec dfCallerVec)
+
+  let fnPair :: Tab (IxFin 8) (Expr Double) -> Expr Double -> Tab (IxFin 8) (Expr Double) :&: Expr Double
+      fnPair x a =
+        let t = letTab $ forIx @(IxFin 8) (\i -> (x ! i) * a + 1.0)
+         in t :&: sumIx @(IxFin 8) (\i -> t ! i)
+  (mIoT :&: mIoS) <- evalIO $ runTensorMultiIO cfgCaller emptyDimEnv fnPair xVec aVal
+  (mCT :&: mCS) <- evalIO $ runTensorMultiC bCfg cfgCaller emptyDimEnv fnPair xVec aVal
+  assert (approxVecD 1e-10 mIoT mCT)
+  assert (abs (mIoS - mCS) <= 1e-10)
+
+  -- 3. withScalarInputs preserves source argument order in compileTensorPtrs
+  let fnScalarOrder :: Expr Double -> Expr Double -> Tab (IxFin 4) (Expr Double) -> Tab (IxFin 4) (Expr Double)
+      fnScalarOrder s0 s1 x = forIx @(IxFin 4) (\i -> (x ! i) * s0 + s1)
+      v4 = VS.fromList [1.0, 2.0, 3.0, 4.0 :: Double]
+      expected4 = VS.map (\v -> v * aVal + bVal) v4
+  gotPtrs4 <- evalIO $
+    allocaArray 4 $ \inP ->
+      allocaArray 4 $ \outP -> do
+        pokeArray inP (VS.toList v4)
+        compileTensorPtrs defaultCompileConfig emptyDimEnv fnScalarOrder (Identity aVal) (Identity bVal) (Identity inP) (Identity outP)
+        VS.fromList <$> peekArray 4 outP
+  assert (approxVecD 1e-10 expected4 gotPtrs4)
+
+  -- 4. prepareNodeCPUWithTree & runTensorCWithTree thread explicit ContractionTree override
+  let fnChain ::
+        Tab (IxProd (IxFin 4) (IxFin 5)) (Expr Double) ->
+        Tab (IxProd (IxFin 5) (IxFin 2)) (Expr Double) ->
+        Tab (IxProd (IxFin 2) (IxFin 6)) (Expr Double) ->
+        Tab (IxProd (IxFin 4) (IxFin 6)) (Expr Double)
+      fnChain mA mB mC = forIx $ \(IxPair i l) ->
+        sumIx @(IxFin 5) $ \j ->
+          sumIx @(IxFin 2) $ \k ->
+            (mA ! IxPair i j) * (mB ! IxPair j k) * (mC ! IxPair k l)
+      rawChain = buildTensorFn fnChain
+      trees :: [ContractionTree]
+      trees = case recognizeContractions rawChain of
+        NContract _ _ spec ->
+          map pcTree (planTopK (defaultPlanConfig {pcTopK = 4}) (fromContractSpec emptyDimEnv spec))
+        _ -> []
+  case trees of
+    (t1 : t2 : _) -> do
+      let PreparedNode cp1 _ _ = prepareNodeCPUWithTree defaultCompileConfig (Just t1) emptyDimEnv rawChain
+          PreparedNode cp2 _ _ = prepareNodeCPUWithTree defaultCompileConfig (Just t2) emptyDimEnv rawChain
+          extractTrees cp = [tr | ClusterContract _ _ _ _ _ _ tr _ _ _ _ _ _ _ _ <- cpClusters cp]
+      assert (t1 `elem` extractTrees cp1)
+      assert (t2 `elem` extractTrees cp2)
+      let vA = VS.generate 20 (\k -> fromIntegral ((k `mod` 7) - 3) * 0.25 :: Double)
+          vB = VS.generate 10 (\k -> fromIntegral ((k `mod` 5) - 2) * 0.5 :: Double)
+          vC = VS.generate 12 (\k -> fromIntegral ((k `mod` 6) - 3) * 0.25 :: Double)
+      refChain <- evalIO $ runTensorIO defaultCompileConfig emptyDimEnv fnChain vA vB vC
+      gotT1 <- evalIO $ runTensorCWithTree bCfg defaultCompileConfig (Just t1) emptyDimEnv fnChain vA vB vC
+      gotT2 <- evalIO $ runTensorCWithTree bCfg defaultCompileConfig (Just t2) emptyDimEnv fnChain vA vB vC
+      assert (approxVecD 1e-10 refChain gotT1)
+      assert (approxVecD 1e-10 refChain gotT2)
+    _ -> annotate "expected >= 2 contraction trees for 3-matrix chain" >> failure
+
+  -- 5. scheduleGridWavesWithMinWaves honors minWaves floor AND backend hazards
+  let mkNoHazard =
+        GridStageAccess
+          { gsaReadDigs = Map.empty,
+            gsaWriteDigs = Map.empty,
+            gsaExtraReads = [],
+            gsaExtraWrites = [],
+            gsaPointwiseN = Nothing,
+            gsaLocalReadDigs = Set.empty,
+            gsaThread0Only = False,
+            gsaBlock0Only = False
+          }
+      sA = mkNoHazard {gsaExtraWrites = [GMRCoopSlot 0]}
+      sB = mkNoHazard {gsaExtraWrites = [GMRCoopSlot 0]}
+      sC = mkNoHazard
+      items = [(0 :: Int, sA), (1, sB), (2, sC)]
+      ws0 = scheduleGridWaves items
+      wsFloor = scheduleGridWavesWithMinWaves (IM.fromList [(0, 0), (1, 0), (2, 2)]) items
+  length ws0 === 2
+  length wsFloor === 3
+  map (map fst) wsFloor === [[0], [1], [2]]

@@ -20,12 +20,14 @@
 --   @nodePeakWithBetween(c)@ sums @extra(c)@ plus every buffer in
 --   @in(c) ∪ out(c) ∪ between(c)@.
 -- * Exact lexicographic tie-breaking on byte-weighted cache reuse distance
---   @∑_t (liveAfter(I_t) + outBytes(c_t))@.
+--   @∑_t (liveAfter(I_t) + outBytes(c_t))@ (proven optimal by monotonicity of
+--   @(f, r)@ whenever @f1 == f2@ implies @g1, g2 <= h(I)@).
 -- * Deterministic state cap (@oiMaxStates@) guaranteeing bounded compile time
 --   and bit-identical determinism across runs.
 module Janus.Tensor.Compile.Algebra.OrderIdeal
   ( -- * Input Buffer Descriptor & Peak Bounds
     OIBuf (..),
+    activeOIBufs,
     NodePeakBounds (..),
     computeNodePeakBounds,
 
@@ -44,6 +46,7 @@ import qualified Data.Set as Set
 import qualified Data.Vector as V
 import qualified Data.Vector.Unboxed as VU
 import Data.Word (Word64)
+import Janus.Tensor.Compile.Algebra.GraphUtil (buildInAdj, buildOutAdj, dagReachability)
 
 --------------------------------------------------------------------------------
 -- 1. Buffer Descriptor & Exact Betweenness Lower Bounds
@@ -59,6 +62,18 @@ data OIBuf = OIBuf
     oibSizeBytes :: !Int
   }
   deriving stock (Eq, Ord, Show)
+
+-- | Filter to live-contributing buffers and deduplicate 'oibCons' so repeated
+-- consumer references can never double-free bytes.
+activeOIBufs :: [OIBuf] -> [OIBuf]
+activeOIBufs bufs =
+  [ b {oibCons = consUniq}
+    | b <- bufs,
+      let consUniq = IS.toList (IS.fromList (oibCons b)),
+      case oibProd b of
+        Nothing -> not (oibPinned b) && not (null consUniq)
+        Just _ -> oibPinned b || not (null consUniq)
+  ]
 
 -- | Exact per-node lower bounds and transitive betweenness sets computed from
 -- the DAG partial order alone (sound for ANY valid topological order).
@@ -76,16 +91,7 @@ data NodePeakBounds = NodePeakBounds
   deriving stock (Eq, Show)
 
 -- | Compute exact transitive-betweenness lower bounds for every node @c@ in
--- @[0 .. n-1]@:
---
--- For any buffer @b@ with producer @u@ (or pre-existing @Nothing@):
---   * @b@ is in @in(c)@ iff @c ∈ oibCons b@
---   * @b@ is in @out(c)@ iff @oibProd b == Just c@
---   * @b@ is in @between(c)@ iff (@oibProd b == Nothing@ or @u ∈ anc(c)@) AND
---     (@oibPinned b@ or @∃v ∈ oibCons b. v ∈ desc(c)@).
---
--- In EVERY valid linear extension, every buffer in @in(c) ∪ out(c) ∪ between(c)@
--- is guaranteed live at the step where @c@ executes.
+-- @[0 .. n-1]@.
 computeNodePeakBounds ::
   Int ->
   [(Int, Int)] ->
@@ -93,31 +99,25 @@ computeNodePeakBounds ::
   VU.Vector Int -> -- ^ Per-node extra scratch bytes
   NodePeakBounds
 computeNodePeakBounds n edges bufs extraVec =
-  let activeBufs =
-        [ b
-          | b <- bufs,
-            case oibProd b of
-              Nothing -> not (oibPinned b) && not (null (oibCons b))
-              Just _ -> oibPinned b || not (null (oibCons b))
-        ]
-      emptyAdj = IM.fromList [(i, IS.empty) | i <- [0 .. n - 1]]
-      outAdj = foldl' (\mp (u, v) -> IM.insertWith IS.union u (IS.singleton v) mp) emptyAdj edges
-      inAdj = foldl' (\mp (u, v) -> IM.insertWith IS.union v (IS.singleton u) mp) emptyAdj edges
-      descMap = reachAll n outAdj
-      ancMap = reachAll n inAdj
+  let activeBufs = activeOIBufs bufs
+      nodeIds = [0 .. n - 1]
+      outAdj = buildOutAdj nodeIds edges
+      inAdj = buildInAdj nodeIds edges
+      descMap = dagReachability nodeIds outAdj
+      ancMap = dagReachability nodeIds inAdj
       -- For each node c, accumulate sum of buffer bytes in in(c) ∪ out(c) ∪ between(c)
       bufContrib :: [(Int, ([Int], [Int], Int))]
       bufContrib =
         [ let prodAncOk c = case oibProd b of
                 Nothing -> True
-                Just u -> IS.member u (ancMap IM.! c)
+                Just u -> IS.member u (IM.findWithDefault IS.empty c ancMap)
               consSet = IS.fromList (oibCons b)
               consDescOk c =
                 oibPinned b
-                  || not (IS.null (IS.intersection consSet (descMap IM.! c)))
+                  || not (IS.null (IS.intersection consSet (IM.findWithDefault IS.empty c descMap)))
               betweenCs =
                 [ c
-                  | c <- [0 .. n - 1],
+                  | c <- nodeIds,
                     oibProd b /= Just c,
                     not (IS.member c consSet),
                     prodAncOk c,
@@ -133,7 +133,6 @@ computeNodePeakBounds n edges bufs extraVec =
            in (oibId b, (betweenCs, allForcedCs, oibSizeBytes b))
           | b <- activeBufs
         ]
-      -- Flatten into nodePeak vector and betweenMap
       betweenMap = IM.fromList [(bid, betCs) | (bid, (betCs, _, _)) <- bufContrib]
       nodeBufSum =
         foldl'
@@ -173,9 +172,9 @@ data OrderIdealResult = OrderIdealResult
 -- | Exact minimum-peak-memory DAG scheduler over Birkhoff's distributive
 -- lattice @O(P)@ of bitmask order ideals for @n <= 64@.
 --
--- Returns @Just result@ with a **proven 0.00% optimal** schedule whenever the
--- search completes within @maxStates@ expanded order ideals, or @Nothing@ if
--- @n > 64@ or @maxStates@ is exceeded (allowing clean fallback to lifted MILP).
+-- Returns @Just result@ with a **proven 0.00% optimal** @(peak, reuse)@
+-- schedule whenever the search completes within @maxStates@ expanded order
+-- ideals and within @mUpperBound@, or @Nothing@ otherwise.
 solveOrderIdealMinPeak ::
   -- | Deterministic maximum number of order ideals to expand.
   Int ->
@@ -194,27 +193,17 @@ solveOrderIdealMinPeak ::
   Maybe OrderIdealResult
 solveOrderIdealMinPeak maxStates enableReuse n edges bufs extraVec mUpperBound
   | n <= 0 = Just (OrderIdealResult [] 0 0 0)
-  | n == 1 =
-      let active1 =
-            [ b
-              | b <- bufs,
-                case oibProd b of
-                  Nothing -> not (oibPinned b) && not (null (oibCons b))
-                  Just _ -> oibPinned b || not (null (oibCons b))
-            ]
-          pk = (if VU.length extraVec > 0 then extraVec VU.! 0 else 0) + sum (map oibSizeBytes active1)
-          ru = sum (map oibSizeBytes active1)
-       in Just (OrderIdealResult [0] pk ru 1)
   | n > 64 || maxStates <= 0 = Nothing
+  | n == 1 =
+      let active1 = activeOIBufs bufs
+          pk = (if VU.length extraVec > 0 then extraVec VU.! 0 else 0) + sum (map oibSizeBytes active1)
+          ru = if enableReuse then sum (map oibSizeBytes active1) else 0
+          upperCap = maybe maxBound id mUpperBound
+       in if pk > upperCap
+            then Nothing
+            else Just (OrderIdealResult [0] pk ru 1)
   | otherwise =
-      let -- Active buffers only
-          activeBufs =
-            [ b
-              | b <- bufs,
-                case oibProd b of
-                  Nothing -> not (oibPinned b) && not (null (oibCons b))
-                  Just _ -> oibPinned b || not (null (oibCons b))
-            ]
+      let activeBufs = activeOIBufs bufs
 
           -- Combine explicit precedence edges with implicit producer->consumer buffer edges
           allEdges =
@@ -251,8 +240,7 @@ solveOrderIdealMinPeak maxStates enableReuse n edges bufs extraVec mUpperBound
                     activeBufs
              in VU.generate n (\c -> IM.findWithDefault 0 c m)
 
-          -- For each node c, the list of non-pinned buffers consumed by c, paired
-          -- with (consMask, sizeBytes) so we compute freed bytes in O(deg_in(c)).
+          -- For each node c, the deduplicated list of non-pinned buffers consumed by c.
           consBufsOf :: V.Vector [(Word64, Int)]
           consBufsOf =
             let m =
@@ -290,8 +278,6 @@ solveOrderIdealMinPeak maxStates enableReuse n edges bufs extraVec mUpperBound
                 | testBit ideal c = go (c + 1) best
                 | otherwise = go (c + 1) (max best (nodeLo VU.! c))
 
-          -- Strict upper bound for pruning (if greedy gave U, any state with f > U
-          -- can never beat or tie greedy's peak!).
           upperCap :: Int
           upperCap = maybe maxBound id mUpperBound
 
@@ -299,24 +285,29 @@ solveOrderIdealMinPeak maxStates enableReuse n edges bufs extraVec mUpperBound
           h0 = heurOf 0 initLiveBytes
           f0 = max initLiveBytes h0
           -- Heap key: (f, reuse, Down (popCount ideal), ideal)
-          -- Value in bestMap: (g, reuse, liveAfter, parentIdeal, lastNode)
-          initHeap = Set.singleton (f0, 0 :: Int, Down (0 :: Int), 0 :: Word64)
-          initBest = Map.singleton (0 :: Word64) (initLiveBytes, 0 :: Int, initLiveBytes, 0 :: Word64, -1 :: Int)
+          -- Value in bestMap: (f, g, reuse, liveAfter, parentIdeal, lastNode)
+          -- Note: because h is consistent and reuse is non-decreasing, whenever
+          -- f1 == f2 on ideal I, g1 and g2 yield identical final peak on every
+          -- continuation (both <= h(I) <= suffix peak). Thus lexicographic
+          -- dominance strictly by (f, r) guarantees exact (peak, reuse) optimality!
+          initHeap =
+            if f0 > upperCap
+              then Set.empty
+              else Set.singleton (f0, 0 :: Int, Down (0 :: Int), 0 :: Word64)
+          initBest = Map.singleton (0 :: Word64) (f0, initLiveBytes, 0 :: Int, initLiveBytes, 0 :: Word64, -1 :: Int)
 
-          -- Reconstruct linear extension from parent pointers
-          reconstruct :: Map.Map Word64 (Int, Int, Int, Word64, Int) -> Word64 -> [Int] -> [Int]
+          reconstruct :: Map.Map Word64 (Int, Int, Int, Int, Word64, Int) -> Word64 -> [Int] -> [Int]
           reconstruct bestM !cur acc
             | cur == 0 = acc
             | otherwise =
                 case Map.lookup cur bestM of
-                  Just (_, _, _, par, lastC) -> reconstruct bestM par (lastC : acc)
+                  Just (_, _, _, _, par, lastC) -> reconstruct bestM par (lastC : acc)
                   Nothing -> acc
 
-          -- Main A* loop
           astar ::
             Int ->
             Set.Set (Int, Int, Down Int, Word64) ->
-            Map.Map Word64 (Int, Int, Int, Word64, Int) ->
+            Map.Map Word64 (Int, Int, Int, Int, Word64, Int) ->
             Set.Set Word64 ->
             Maybe OrderIdealResult
           astar !expanded !heap !bestM !closed
@@ -324,27 +315,32 @@ solveOrderIdealMinPeak maxStates enableReuse n edges bufs extraVec mUpperBound
             | otherwise =
                 case Set.minView heap of
                   Nothing -> Nothing
-                  Just ((_, _, _, ideal), heapRest)
+                  Just ((fPop, rPop, _, ideal), heapRest)
                     | Set.member ideal closed -> astar expanded heapRest bestM closed
                     | ideal == allMask ->
                         case Map.lookup allMask bestM of
-                          Just (pk, ru, _, _, _) ->
-                            Just
-                              OrderIdealResult
-                                { oirOrder = reconstruct bestM allMask [],
-                                  oirPeakBytes = pk,
-                                  oirReuseBytes = ru,
-                                  oirStatesExpanded = expanded + 1
-                                }
+                          Just (fBest, pk, ru, _, _, _)
+                            | fPop == fBest && rPop == ru ->
+                                Just
+                                  OrderIdealResult
+                                    { oirOrder = reconstruct bestM allMask [],
+                                      oirPeakBytes = pk,
+                                      oirReuseBytes = ru,
+                                      oirStatesExpanded = expanded + 1
+                                    }
+                            | otherwise -> astar expanded heapRest bestM closed
                           Nothing -> Nothing
                     | otherwise ->
                         case Map.lookup ideal bestM of
                           Nothing -> astar expanded heapRest bestM closed
-                          Just (gI, rI, liveI, _, _) ->
-                            let closed' = Set.insert ideal closed
-                                -- Expand all ready transitions c not in ideal with predMask(c) subset ideal
-                                (heapNext, bestNext) = expandReady 0 ideal gI rI liveI heapRest bestM closed'
-                             in astar (expanded + 1) heapNext bestNext closed'
+                          Just (fBest, gI, rI, liveI, _, _)
+                            | fPop /= fBest || rPop /= rI ->
+                                -- Stale heap entry superseded by a strictly better (f, r) path
+                                astar expanded heapRest bestM closed
+                            | otherwise ->
+                                let closed' = Set.insert ideal closed
+                                    (heapNext, bestNext) = expandReady 0 ideal gI rI liveI heapRest bestM closed'
+                                 in astar (expanded + 1) heapNext bestNext closed'
 
           expandReady ::
             Int ->
@@ -353,9 +349,9 @@ solveOrderIdealMinPeak maxStates enableReuse n edges bufs extraVec mUpperBound
             Int ->
             Int ->
             Set.Set (Int, Int, Down Int, Word64) ->
-            Map.Map Word64 (Int, Int, Int, Word64, Int) ->
+            Map.Map Word64 (Int, Int, Int, Int, Word64, Int) ->
             Set.Set Word64 ->
-            (Set.Set (Int, Int, Down Int, Word64), Map.Map Word64 (Int, Int, Int, Word64, Int))
+            (Set.Set (Int, Int, Down Int, Word64), Map.Map Word64 (Int, Int, Int, Int, Word64, Int))
           expandReady !c !ideal !gI !rI !liveI !hAcc !bAcc !closed
             | c >= n = (hAcc, bAcc)
             | testBit ideal c = expandReady (c + 1) ideal gI rI liveI hAcc bAcc closed
@@ -386,30 +382,13 @@ solveOrderIdealMinPeak maxStates enableReuse n edges bufs extraVec mUpperBound
                               else
                                 let better = case Map.lookup ideal' bAcc of
                                       Nothing -> True
-                                      Just (oldG, oldR, _, _, _) ->
-                                        let oldF = max oldG h'
-                                         in f' < oldF || (f' == oldF && (g' < oldG || (g' == oldG && r' < oldR)))
+                                      Just (oldF, oldG, oldR, _, _, _) ->
+                                        f' < oldF
+                                          || (f' == oldF && (r' < oldR || (r' == oldR && g' < oldG)))
                                  in if better
                                       then
-                                        let bAcc' = Map.insert ideal' (g', r', live', ideal, c) bAcc
+                                        let bAcc' = Map.insert ideal' (f', g', r', live', ideal, c) bAcc
                                             hAcc' = Set.insert (f', r', Down (popCount ideal'), ideal') hAcc
                                          in expandReady (c + 1) ideal gI rI liveI hAcc' bAcc' closed
                                       else expandReady (c + 1) ideal gI rI liveI hAcc bAcc closed
        in astar 0 initHeap initBest Set.empty
-
---------------------------------------------------------------------------------
--- 3. Internal Reachability Helper
---------------------------------------------------------------------------------
-
-reachAll :: Int -> IM.IntMap IS.IntSet -> IM.IntMap IS.IntSet
-reachAll n adj =
-  let step acc =
-        IM.mapWithKey
-          ( \_ s ->
-              IS.foldl' (\a w -> IS.union a (IM.findWithDefault IS.empty w acc)) s s
-          )
-          acc
-      go !cur =
-        let nxt = step cur
-         in if nxt == cur then cur else go nxt
-   in go (IM.fromList [(i, IM.findWithDefault IS.empty i adj) | i <- [0 .. n - 1]])

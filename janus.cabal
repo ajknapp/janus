@@ -175,23 +175,35 @@ library
                       Janus.Tensor.Compile
                       Janus.Tensor.Compile.Algebra.GaloisT
                       Janus.Tensor.Compile.Algebra.GraphDecomp
+                      Janus.Tensor.Compile.Algebra.GraphUtil
                       Janus.Tensor.Compile.Algebra.Lattice
                       Janus.Tensor.Compile.Algebra.OrderIdeal
                       Janus.Tensor.Compile.CSE
+                      Janus.Tensor.Compile.Canonicalize
                       Janus.Tensor.Compile.Cluster
                       Janus.Tensor.Compile.DagWalk
                       Janus.Tensor.Compile.Fuse
                       Janus.Tensor.Compile.FusionAlgebra
                       Janus.Tensor.Compile.ILP
+                      Janus.Tensor.Compile.ILP.CospanSolve
                       Janus.Tensor.Compile.ILP.Cost
+                      Janus.Tensor.Compile.ILP.EdgePrune
                       Janus.Tensor.Compile.ILP.Estimate
+                      Janus.Tensor.Compile.ILP.FusionGraph
+                      Janus.Tensor.Compile.ILP.Greedy
                       Janus.Tensor.Compile.ILP.LoopModel
                       Janus.Tensor.Compile.ILP.Model
+                      Janus.Tensor.Compile.ILP.Patterns
+                      Janus.Tensor.Compile.ILP.Phase1MILP
+                      Janus.Tensor.Compile.ILP.Reconstruct
                       Janus.Tensor.Compile.ILP.Remat
                       Janus.Tensor.Compile.ILP.Schedule
                       Janus.Tensor.Compile.ILP.Solver
                       Janus.Tensor.Compile.Layout
+                      Janus.Tensor.Compile.Lift
+                      Janus.Tensor.Compile.Liveness
                       Janus.Tensor.Compile.LoopSchedule
+                      Janus.Tensor.Compile.Optic
                       Janus.Tensor.Compile.Schedule
                       Janus.Tensor.Compile.SparseIndex
                       Janus.Tensor.Compile.Verified

@@ -1,6 +1,7 @@
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE GADTs #-}
+{-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
@@ -33,6 +34,7 @@ module Test.Janus.Tensor.OptProps.FusionLaws
     hprop_phase1_cross_wcc_horizontal_fusion,
     hprop_phase1_large_domain_group_lazy_triangle_cuts,
     hprop_phase1_row_local_and_remat_invariants,
+    hprop_phase5_fusion_and_ilp_regressions,
   )
 where
 
@@ -40,12 +42,14 @@ import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
+import qualified Data.Vector.Storable as VS
 import Hedgehog
 import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Range
-import Janus.Tensor.Compile.Algebra.Lattice (Join (..), Lower (..), leqJoin)
+import Janus.Tensor.Compile.Algebra.Lattice (Join (..), Lower (..), Upper (..), leqJoin)
 import Janus.Tensor.Compile.Cluster
   ( ClusterPlan (..),
+    FusedCluster (..),
     ILPStats (..),
     clusterId,
     verifyClusterPlanTopo,
@@ -56,7 +60,9 @@ import Janus.Tensor.Compile.FusionAlgebra
     ClusterSet (..),
     DAGAdj (..),
     DomainMode (..),
+    EdgeFusionMode (..),
     FusionPartition (..),
+    PartitionError (..),
     capFeasible,
     capSingletonFor,
     defaultRowLocalBudget,
@@ -82,15 +88,33 @@ import Janus.Tensor.Compile.ILP
     optimizeNodeILP,
   )
 import Janus.Tensor.Contract.Plan (defaultPlanConfig)
+import Data.Maybe (isJust)
+import Data.Monoid (Sum (..))
 import Janus.Tensor.DSL
   ( IxExpr (IxPair),
+    assocScan,
     forIx,
     inputTab,
     ixOrd,
+    letTab,
     select,
     (!),
     (.<),
   )
+import Janus.Tensor.Lower.CPU
+  ( CompileConfig (..),
+    bindHostInput,
+    defaultCompileConfig,
+    emptyHostInputs,
+    evalTensorIO,
+  )
+import Janus.Tensor.Lower.CUDA
+  ( CUDACompileConfig (..),
+    defaultCUDACompileConfig,
+    evalTensorCUDAIO,
+  )
+import Test.Janus.Tensor.OptProps.RefEval (approxVecD, evalRefNode)
+import Test.Janus.Tensor.OptProps.Verify (verifyClusterPlan)
 import Janus.Tensor.Foil (S (VoidS))
 import Janus.Tensor.IR
   ( Digest,
@@ -430,3 +454,146 @@ hprop_phase1_row_local_and_remat_invariants = withTests 5 . property $ do
   length cids === Set.size (Set.fromList cids)
   -- cpStepSchedules keys match 0 .. length-1 when loop scheduling enabled
   assert (Map.size (cpStepSchedules pRemat) == length cids || Map.null (cpStepSchedules pRemat))
+
+--------------------------------------------------------------------------------
+-- 8. Phase-5 Regressions: FusionAlgebra Laws, 3D Non-Involution Transpose,
+--    EMAssocUnpack Activation, Greedy Objective & Zero-HiGHS Budget
+--------------------------------------------------------------------------------
+
+hprop_phase5_fusion_and_ilp_regressions :: Property
+hprop_phase5_fusion_and_ilp_regressions = withTests 30 . property $ do
+  -- 1. EdgeFusionMode bounded join-semilattice laws
+  e1 <- forAll (Gen.enumBounded @_ @EdgeFusionMode)
+  e2 <- forAll (Gen.enumBounded @_ @EdgeFusionMode)
+  e3 <- forAll (Gen.enumBounded @_ @EdgeFusionMode)
+  (e1 \/ e2) \/ e3 === e1 \/ (e2 \/ e3)
+  e1 \/ e2 === e2 \/ e1
+  e1 \/ e1 === e1
+  lowerBound \/ e1 === e1
+  upperBound \/ e1 === (upperBound :: EdgeFusionMode)
+
+  -- 2. capFeasible overflow safety (Integer sum prevents wraparound!)
+  let dom0 = mkIRDigest "DomTest" ["1"] []
+      hugeCap =
+        ClusterCap
+          { ccDomain = DomShape dom0,
+            ccAnchor = AncRowLocal,
+            ccRowLocalNodes = IM.fromList [(0, maxBound - 10), (1, 100)],
+            ccRowLocalBudget = defaultRowLocalBudget
+          }
+  assert (not (capFeasible hugeCap))
+
+  -- 3. validatePartition rejects empty clusters, EMConflict, invalid edges,
+  --    and split EMRegFuse edges.
+  let chainDag = DAGAdj (IS.fromList [0, 1]) [(0, 1)]
+      c0 = singletonClusterSet 0 (capSingletonFor dom0)
+      c1 = singletonClusterSet 1 (capSingletonFor dom0)
+      emptyClPart =
+        FusionPartition
+          (IM.fromList [(0, c0), (1, c1), (99, emptyClusterSet)])
+          Map.empty
+      conflictEdgePart =
+        FusionPartition
+          (IM.fromList [(0, c0), (1, c1)])
+          (Map.singleton (0, 1) EMConflict)
+      missingEdgePart =
+        FusionPartition
+          (IM.fromList [(0, c0), (1, c1)])
+          (Map.singleton (1, 0) EMMaterialize)
+      splitRegFusePart =
+        FusionPartition
+          (IM.fromList [(0, c0), (1, c1)])
+          (Map.singleton (0, 1) EMRegFuse)
+  case validatePartition chainDag emptyClPart of
+    Left PartEmptyCluster -> pure ()
+    other -> annotate ("Expected PartEmptyCluster, got " <> show other) >> failure
+  case validatePartition chainDag conflictEdgePart of
+    Left (PartInvalidEdgeMode (0, 1) EMConflict) -> pure ()
+    other -> annotate ("Expected PartInvalidEdgeMode EMConflict, got " <> show other) >> failure
+  case validatePartition chainDag missingEdgePart of
+    Left (PartInvalidEdgeMode (1, 0) EMMaterialize) -> pure ()
+    other -> annotate ("Expected PartInvalidEdgeMode missing edge, got " <> show other) >> failure
+  case validatePartition chainDag splitRegFusePart of
+    Left (PartInvalidEdgeMode (0, 1) EMRegFuse) -> pure ()
+    other -> annotate ("Expected PartInvalidEdgeMode split EMRegFuse, got " <> show other) >> failure
+
+  -- 4. joinPartitions exact associativity & commutativity on 4-node diamond DAG
+  --    0 -> 1 -> 3, 0 -> 2 -> 3 (previously failed associativity without SCC hull!)
+  let diamond = DAGAdj (IS.fromList [0, 1, 2, 3]) [(0, 1), (0, 2), (1, 3), (2, 3)]
+      mkValid cls ems =
+        either (\e -> annotate ("diamond mkValid: " <> show e) >> failure) pure $
+          validatePartition
+            diamond
+            (FusionPartition (IM.fromList [(IS.findMin (csMembers c), c) | c <- cls]) ems)
+      csOf xs = ClusterSet (IS.fromList xs) (capSingletonFor dom0)
+  vpA <- mkValid [csOf [0, 1], csOf [2], csOf [3]] (Map.singleton (0, 1) EMRegFuse)
+  vpB <- mkValid [csOf [0, 2], csOf [1], csOf [3]] (Map.singleton (0, 2) EMRegFuse)
+  vpC <- mkValid [csOf [0], csOf [1, 3], csOf [2]] (Map.singleton (1, 3) EMRegFuse)
+  let lhs = joinPartitions diamond vpA vpB >>= \ab -> joinPartitions diamond ab vpC
+      rhs = joinPartitions diamond vpB vpC >>= \bc -> joinPartitions diamond vpA bc
+  lhs === rhs
+  joinPartitions diamond vpA vpC === joinPartitions diamond vpC vpA
+  -- Convex hull of vpA ⊔ vpC collapses {0,1,3} and {2} into {0,1,2,3}
+  case joinPartitions diamond vpA vpC of
+    Right vpAC -> IM.size (fpClusters (unValidPartition vpAC)) === 1
+    Left err -> annotate ("Expected convex hull Right, got Left " <> show err) >> failure
+
+  -- 5. 3D non-involution zero-copy transpose (perm = [1, 2, 0]: (4, 6, 8) -> (6, 8, 4)):
+  --    verify numerical parity across RefEval, CPU IO, and CUDA IO (catches the old
+  --    inverted [perm !! a | a <- dPerm] == sPerm silent data-corruption bug!).
+  seed <- forAll (Gen.int (Range.linear 1 50))
+  let x3d = inputTab @(IxProd (IxProd (IxFin 4) (IxFin 6)) (IxFin 8)) @Double "X3"
+      -- Producer interior tensor (eligible for layout opt)
+      src3d = letTab $ forIx $ \(IxPair (IxPair i j) k) ->
+        (x3d ! IxPair (IxPair i j) k) * 1.5 + 0.25
+      -- Cyclic 3D transpose: dst[(j, k), i] = src[(i, j), k] (perm = [1, 2, 0])
+      tr3d = letTab $ forIx @(IxProd (IxProd (IxFin 6) (IxFin 8)) (IxFin 4)) $ \(IxPair (IxPair j k) i) ->
+        src3d ! IxPair (IxPair i j) k
+      -- Consumer reading tr3d along a different axis order
+      out3d = forIx @(IxProd (IxProd (IxFin 6) (IxFin 8)) (IxFin 4)) $ \(IxPair (IxPair j k) i) ->
+        (tr3d ! IxPair (IxPair j k) i) * 2.0 - 0.5
+      raw3d = buildNode (materialize out3d)
+      v3d = VS.generate (4 * 6 * 8) (\idx -> fromIntegral ((idx + seed) `mod` 37 - 18) * 0.25 :: Double)
+      hIn3d = bindHostInput @(IxProd (IxProd (IxFin 4) (IxFin 6)) (IxFin 8)) "X3" v3d emptyHostInputs
+  cp3dCPU <- either (\e -> annotate e >> failure) pure (optimizeNodeILP defaultCPUILPConfig defaultPlanConfig emptyDimEnv raw3d)
+  either (\e -> annotate ("3D transpose verify: " <> e) >> failure) pure (verifyClusterPlan cp3dCPU)
+  ref3d <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hIn3d raw3d)
+  got3dCPU <- evalIO $ evalTensorIO (defaultCompileConfig {ccILPConfig = defaultCPUILPConfig}) emptyDimEnv hIn3d out3d
+  got3dCUDA <- evalIO $ evalTensorCUDAIO (defaultCUDACompileConfig {cudaBlockSize = 8, cudaILPConfig = defaultCPUILPConfig {ilpTargetCUDA = True}}) emptyDimEnv hIn3d out3d
+  assert (approxVecD 1e-9 ref3d got3dCPU)
+  assert (approxVecD 1e-9 ref3d got3dCUDA)
+
+  -- 6. ILPTierGreedy with memory budget: zero HiGHS MILP calls (isPhase1Cols == 0),
+  --    honors p1EnableHorizontal = False, computes positive objective, and
+  --    obj(ILP_default) <= obj(Greedy) + tolerance!
+  let inpG = inputTab @(IxFin 64) @Double "XG"
+      gA = letTab $ forIx (\i -> (inpG ! i) * 2.0 + 1.0)
+      gB = letTab $ forIx (\i -> (inpG ! i) * 3.0 - 1.0)
+      rawG1 = SomeRawNode (buildNode (materialize gA))
+      rawG2 = SomeRawNode (buildNode (materialize gB))
+      greedyBudgetCfg = greedyCPUILPConfig {ilpMemoryBudgetBytes = Just 64}
+  cpGreedy <- either (\e -> annotate e >> failure) pure (optimizeMultiNodeILP greedyBudgetCfg defaultPlanConfig emptyDimEnv [rawG1, rawG2])
+  cpILP <- either (\e -> annotate e >> failure) pure (optimizeMultiNodeILP defaultCPUILPConfig defaultPlanConfig emptyDimEnv [rawG1, rawG2])
+  isPhase1Cols (cpStats cpGreedy) === 0
+  -- With p1EnableHorizontal = False, greedy must NOT horizontally fuse gA and gB!
+  length (cpClusters cpGreedy) === 2
+  assert (isPhase1Objective (cpStats cpGreedy) > 0.0)
+  assert (isPhase1Objective (cpStats cpILP) <= isPhase1Objective (cpStats cpGreedy) * 1.05 + 1.0)
+
+  -- 7. EMAssocUnpack activation: assocScan -> unpack NFor over SIxProd outer (IxFin 4)
+  --    must activate casPostUnpack == Just _ even when preIds == []!
+  let xsScan = inputTab @(IxFin 32) @Double "XS"
+      scanned = letTab $ fmap getSum (assocScan (fmap Sum xsScan))
+      unpacked = forIx @(IxProd (IxFin 32) (IxFin 4)) $ \(IxPair i c) ->
+        select (ixOrd c .< 2) ((scanned ! i) + 1.0) ((scanned ! i) - 1.0)
+      rawUnpack = buildNode (materialize unpacked)
+  cpUnpack <- either (\e -> annotate e >> failure) pure (optimizeNodeILP defaultCPUILPConfig defaultPlanConfig emptyDimEnv rawUnpack)
+  either (\e -> annotate ("AssocScan unpack verify: " <> e) >> failure) pure (verifyClusterPlan cpUnpack)
+  let hasUnpack =
+        any
+          ( \case
+              ClusterAssocScan {casPostUnpack = pu} -> isJust pu
+              _ -> False
+          )
+          (cpClusters cpUnpack)
+  assert hasUnpack

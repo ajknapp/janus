@@ -69,22 +69,28 @@ module Janus.Tensor.Compile.SparseIndex
   )
 where
 
+import Data.Complex (Complex)
 import Data.Functor.Identity (Identity (..))
 import Data.Int (Int32, Int64)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
 import qualified Data.Kind as K
-import Data.List (elemIndex, nub, sortOn)
+import Data.List (elemIndex, nub, partition, sortOn)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (fromMaybe, isJust)
+import Data.Maybe (isJust)
 import Data.Proxy (Proxy (..))
 import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (eqT)
 import Data.Word (Word32, Word64)
 import GHC.TypeNats (SomeNat (..), someNatVal)
 import Janus.Tensor.Algebra (TensorScalar (..))
-import Janus.Tensor.Compile.DagWalk (binOpSpecSafe, unOpSpecSafe)
-import Janus.Tensor.Custom (ScalarPrimSpec (..))
+import Janus.Tensor.Compile.DagWalk
+  ( ExprSummary (..),
+    analyzeExprSummary,
+    maxBinderIdExpr,
+    traverseHExprArgs,
+    traverseIxExprs,
+  )
 import Janus.Tensor.Foil
   ( DExt,
     Distinct,
@@ -101,6 +107,7 @@ import Janus.Tensor.Foil
     dExtTrans,
     emptyScope,
     extendScope,
+    extendScopeTo,
     nameId,
     nameOf,
     withDistinctExt,
@@ -118,7 +125,6 @@ import Janus.Tensor.IR
     ScalarBinOp (..),
     ScalarCmpOp (..),
     ScalarUnOp (..),
-    leviCivitaDimAttrKey,
     matchLeviCivitaPrim,
     mkAnnotateExpr,
     mkBinOp,
@@ -167,7 +173,6 @@ import Janus.Tensor.Subst
     substExpr,
     substSingleIx,
   )
-import Janus.Tensor.Types (lookupPrimAttr)
 import Unsafe.Coerce (unsafeCoerce)
 
 --------------------------------------------------------------------------------
@@ -336,14 +341,17 @@ simplifySymbolicContractTerms outLs verts ops deltas0 genDeltas0 eps0 =
           outL' = map rep outL
           opL' = [ContractOperand n (map rep ls) | ContractOperand n ls <- opL]
           es' = [(d, map rep ls) | (d, ls) <- es]
-          -- Keep surviving vertex map entries
-          usedVerts =
+          -- Preserve every canonical equivalence-class representative of vs so
+          -- disconnected delta-contracted vertices retain their dimension
+          -- multiplicity (e.g. sum_i delta_{i,i} == N).
+          keptReps =
             IS.unions
-              ( IS.fromList outL'
-                  : [IS.fromList ls | ContractOperand _ ls <- opL']
-                  <> [IS.fromList ls | (_, ls) <- es']
-              )
-          vs' = Map.filterWithKey (\k _ -> IS.member k usedVerts) vs
+              [ IS.fromList [rep k | k <- Map.keys vs],
+                IS.fromList outL',
+                IS.unions [IS.fromList ls | ContractOperand _ ls <- opL'],
+                IS.unions [IS.fromList ls | (_, ls) <- es']
+              ]
+          vs' = Map.filterWithKey (\k _ -> IS.member k keptReps) vs
        in if any (\(_, ls) -> length (nub ls) /= length ls) es'
             then []
             else case findEpsPair outL' opL' es' of
@@ -351,8 +359,10 @@ simplifySymbolicContractTerms outLs verts ops deltas0 genDeltas0 eps0 =
                 case epsilonDeltaExpand d lsA lsB sharedK of
                   Just (coeff, subTerms) ->
                     let remEs = [e | (idx, e) <- zip [0 :: Int ..] es', idx /= i && idx /= j]
+                        -- sharedK were already summed out by epsilonDeltaExpand into coeff = m!
+                        vsAfterEps = foldl' (flip Map.delete) vs' sharedK
                      in concatMap
-                          (\(s, newDs) -> go (sc * coeff * s) outL' vs' opL' newDs [] remEs)
+                          (\(s, newDs) -> go (sc * coeff * s) outL' vsAfterEps opL' newDs [] remEs)
                           subTerms
                   Nothing -> [SymContractTerm sc outL' vs' opL' es']
               Nothing -> [SymContractTerm sc outL' vs' opL' es']
@@ -445,37 +455,12 @@ isOneLit _ = False
 
 mkZeroExpr :: forall n a. (TensorScalar a) => Maybe (RawExpr n a)
 mkZeroExpr =
-  case ( eqT @a @Double,
-         eqT @a @Float,
-         eqT @a @Int64,
-         eqT @a @Int32,
-         eqT @a @Word64,
-         eqT @a @Word32
-       ) of
-    (Just Refl, _, _, _, _, _) -> Just (mkLit (0.0 :: Double))
-    (_, Just Refl, _, _, _, _) -> Just (mkLit (0.0 :: Float))
-    (_, _, Just Refl, _, _, _) -> Just (mkLit (0 :: Int64))
-    (_, _, _, Just Refl, _, _) -> Just (mkLit (0 :: Int32))
-    (_, _, _, _, Just Refl, _) -> Just (mkLit (0 :: Word64))
-    (_, _, _, _, _, Just Refl) -> Just (mkLit (0 :: Word32))
-    _ -> Nothing
+  withNumScalar @a
+    (case eqT @a @Bool of Just Refl -> Just (mkLit False); Nothing -> Nothing)
+    (Just (mkLit 0))
 
 mkIntScaleExpr :: forall n a. (TensorScalar a) => Int -> Maybe (RawExpr n a)
-mkIntScaleExpr k =
-  case ( eqT @a @Double,
-         eqT @a @Float,
-         eqT @a @Int64,
-         eqT @a @Int32,
-         eqT @a @Word64,
-         eqT @a @Word32
-       ) of
-    (Just Refl, _, _, _, _, _) -> Just (mkLit (fromIntegral k :: Double))
-    (_, Just Refl, _, _, _, _) -> Just (mkLit (fromIntegral k :: Float))
-    (_, _, Just Refl, _, _, _) -> Just (mkLit (fromIntegral k :: Int64))
-    (_, _, _, Just Refl, _, _) -> Just (mkLit (fromIntegral k :: Int32))
-    (_, _, _, _, Just Refl, _) -> Just (mkLit (fromIntegral k :: Word64))
-    (_, _, _, _, _, Just Refl) -> Just (mkLit (fromIntegral k :: Word32))
-    _ -> Nothing
+mkIntScaleExpr k = withNumScalar @a Nothing (Just (mkLit (fromIntegral k)))
 
 withNumScalar ::
   forall a r.
@@ -484,117 +469,37 @@ withNumScalar ::
   ((Num a, Show a) => r) ->
   r
 withNumScalar fb k =
-  case ( eqT @a @Double,
-         eqT @a @Float,
-         eqT @a @Int64,
-         eqT @a @Int32,
-         eqT @a @Word64,
-         eqT @a @Word32
-       ) of
-    (Just Refl, _, _, _, _, _) -> k
-    (_, Just Refl, _, _, _, _) -> k
-    (_, _, Just Refl, _, _, _) -> k
-    (_, _, _, Just Refl, _, _) -> k
-    (_, _, _, _, Just Refl, _) -> k
-    (_, _, _, _, _, Just Refl) -> k
-    _ -> fb
+  case eqT @a @Double of
+    Just Refl -> k
+    Nothing -> case eqT @a @Float of
+      Just Refl -> k
+      Nothing -> case eqT @a @Int64 of
+        Just Refl -> k
+        Nothing -> case eqT @a @Int32 of
+          Just Refl -> k
+          Nothing -> case eqT @a @Word64 of
+            Just Refl -> k
+            Nothing -> case eqT @a @Word32 of
+              Just Refl -> k
+              Nothing -> case eqT @a @(Complex Double) of
+                Just Refl -> k
+                Nothing -> case eqT @a @(Complex Float) of
+                  Just Refl -> k
+                  Nothing -> fb
 
--- | Check whether an expression is trap-free / speculation-safe (matching
--- 'DagWalk.unOpSpecSafe' / 'binOpSpecSafe' and 'RefEval' trap semantics:
--- allows literals, vars, ordinals, closed table loads, Levi-Civita prims,
--- and safe arithmetic/transcendentals; rejects div, log, sqrt, ST ops).
+-- | Check whether an expression is trap-free / speculation-safe via
+-- memoized 'DagWalk.analyzeExprSummary'.
 exprIsSpecSafe :: forall n a. RawExpr n a -> Bool
-exprIsSpecSafe = go (24 :: Int)
-  where
-    go :: forall m b. Int -> RawExpr m b -> Bool
-    go !d _ | d <= 0 = False
-    go !d e = case e of
-      ELit {} -> True
-      EScalarVar {} -> True
-      EOrd _ ix -> goIx (d - 1) ix
-      EShapeSize {} -> True
-      EUnOp _ op x -> unOpSpecSafe op && go (d - 1) x
-      EBinOp _ op x y -> binOpSpecSafe op && go (d - 1) x && go (d - 1) y
-      ECmp _ _ x y -> go (d - 1) x && go (d - 1) y
-      ESelect _ c t f -> go (d - 1) c && go (d - 1) t && go (d - 1) f
-      EIf _ c t f -> go (d - 1) c && go (d - 1) t && go (d - 1) f
-      ELet _ _ r b -> go (d - 1) r && go (d - 1) b
-      ECast _ x -> go (d - 1) x
-      ERealPart _ x -> go (d - 1) x
-      EImagPart _ x -> go (d - 1) x
-      EMkComplex _ r i -> go (d - 1) r && go (d - 1) i
-      EIndex _ _ ix -> goIx (d - 1) ix
-      EScalarPrim _ spec args ->
-        isJust (lookupPrimAttr leviCivitaDimAttrKey (spAttrs spec)) && goH (d - 1) args
-      EAnnotate _ _ x -> go (d - 1) x
-      _ -> False
-
-    goH :: forall m ts. Int -> HExprArgs m ts -> Bool
-    goH _ HANil = True
-    goH !d (HACons e rest) = go d e && goH d rest
-
-    goIx :: forall m k. Int -> RawIx m k -> Bool
-    goIx !d _ | d <= 0 = False
-    goIx !d ix = case ix of
-      RIxVar {} -> True
-      RIxConst {} -> True
-      RIxPair a b -> goIx (d - 1) a && goIx (d - 1) b
-      RIxFst p -> goIx (d - 1) p
-      RIxSnd p -> goIx (d - 1) p
-      RIxInL _ a -> goIx (d - 1) a
-      RIxInR _ b -> goIx (d - 1) b
-      RIxTag _ a -> goIx (d - 1) a
-      RIxUntag a -> goIx (d - 1) a
-      RIxApplyIso _ a -> goIx (d - 1) a
-      RIxApplyPrism _ a -> goIx (d - 1) a
-      RIxFromOrd _ e -> go (d - 1) e
+exprIsSpecSafe e =
+  let s = analyzeExprSummary Map.empty e
+   in not (esUnsafeSpec s)
+        && not (esHasRunST s)
+        && not (esHasReduce s)
+        && IS.null (esReadRefs s)
+        && IS.null (esReadMTabs s)
 
 exprMentionsIx :: Int -> RawExpr n a -> Bool
-exprMentionsIx ixId = goE
-  where
-    goE :: forall m b. RawExpr m b -> Bool
-    goE = \case
-      ELit {} -> False
-      EScalarVar {} -> False
-      EOrd _ ix -> goIx ix
-      EShapeSize {} -> False
-      EUnOp _ _ x -> goE x
-      EBinOp _ _ x y -> goE x || goE y
-      ECmp _ _ x y -> goE x || goE y
-      ESelect _ c t f -> goE c || goE t || goE f
-      EIf _ c t f -> goE c || goE t || goE f
-      ELet _ _ r b -> goE r || goE b
-      ECast _ x -> goE x
-      ERealPart _ x -> goE x
-      EImagPart _ x -> goE x
-      EMkComplex _ r i -> goE r || goE i
-      EIndex _ _ ix -> goIx ix
-      EReduce _ _ _ b body -> binderId b /= ixId && goE body
-      EScalarPrim _ _ args -> goH args
-      EAnnotate _ _ x -> goE x
-      EReadSTRef {} -> False
-      EReadMTab _ _ _ ix -> goIx ix
-      ERunSTScalar {} -> True
-      EGuardedAffine _ _ ix b body -> goIx ix || (binderId b /= ixId && goE body)
-
-    goH :: forall m ts. HExprArgs m ts -> Bool
-    goH HANil = False
-    goH (HACons e rest) = goE e || goH rest
-
-    goIx :: forall m k. RawIx m k -> Bool
-    goIx = \case
-      RIxVar v _ -> nameId v == ixId
-      RIxConst {} -> False
-      RIxPair a b -> goIx a || goIx b
-      RIxFst p -> goIx p
-      RIxSnd p -> goIx p
-      RIxInL _ a -> goIx a
-      RIxInR _ b -> goIx b
-      RIxTag _ a -> goIx a
-      RIxUntag a -> goIx a
-      RIxApplyIso _ a -> goIx a
-      RIxApplyPrism _ a -> goIx a
-      RIxFromOrd _ e -> goE e
+exprMentionsIx ixId e = IS.member ixId (esFreeIx (analyzeExprSummary Map.empty e))
 
 --------------------------------------------------------------------------------
 -- 5. Flattened Axis Ordinal Matching & Constraint Extraction
@@ -841,33 +746,34 @@ solveAxisConstraints rootSh constrs
                  in (r, off + offR)
 
           step ::
-            (IM.IntMap (Int, Int64), IM.IntMap (RawExpr n Int64), Bool) ->
+            (IM.IntMap (Int, Int64), IM.IntMap (RawExpr n Int64), [RawExpr n Bool], Bool) ->
             AxisConstraint n ->
-            (IM.IntMap (Int, Int64), IM.IntMap (RawExpr n Int64), Bool)
-          step st@(_, _, True) _ = st
-          step (par, pin, False) CImpossible = (par, pin, True)
-          step (par, pin, False) (CExprEq a rhs) =
+            (IM.IntMap (Int, Int64), IM.IntMap (RawExpr n Int64), [RawExpr n Bool], Bool)
+          step st@(_, _, _, True) _ = st
+          step (par, pin, resEqs, False) CImpossible = (par, pin, resEqs, True)
+          step (par, pin, resEqs, False) (CExprEq a rhs) =
             let (ra, offA) = findRoot par a
                 -- ord(a) = ord(ra) + offA = rhs  =>  ord(ra) = rhs - offA
                 rhsR = if offA == 0 then rhs else mkBinOp BSub rhs (mkLit offA)
              in case IM.lookup ra pin of
-                  Nothing -> (par, IM.insert ra rhsR pin, False)
+                  Nothing -> (par, IM.insert ra rhsR pin, resEqs, False)
                   Just prevR
-                    | rawExprDigest prevR == rawExprDigest rhsR -> (par, pin, False)
+                    | rawExprDigest prevR == rawExprDigest rhsR -> (par, pin, resEqs, False)
                     | Just k1 <- matchInt64Const IM.empty prevR,
                       Just k2 <- matchInt64Const IM.empty rhsR ->
-                        if k1 == k2 then (par, pin, False) else (par, pin, True)
-                    | otherwise -> (par, pin, False)
-          step (par, pin, False) (CAxisEq a b sh) =
+                        if k1 == k2 then (par, pin, resEqs, False) else (par, pin, resEqs, True)
+                    | otherwise ->
+                        -- Preserve doubly-pinned equality as an explicit residual guard!
+                        (par, pin, mkCmp CEq prevR rhsR : resEqs, False)
+          step (par, pin, resEqs, False) (CAxisEq a b sh) =
             -- ord(a) == ord(b) + sh
             let (ra, offA) = findRoot par a
                 (rb, offB) = findRoot par b
                 -- ord(ra) + offA == ord(rb) + offB + sh  =>  ord(ra) == ord(rb) + (offB + sh - offA)
                 rel = offB + sh - offA
              in if ra == rb
-                  then (par, pin, rel /= 0)
+                  then (par, pin, resEqs, rel /= 0)
                   else
-                    -- Pick preferred representative: prefer smaller static size (for rectangular diagonals), else smaller axis index.
                     let prefA = preferRep leaves ra rb
                         (keep, elim, elimOff) =
                           if prefA
@@ -875,14 +781,24 @@ solveAxisConstraints rootSh constrs
                             else (rb, ra, rel) -- ord(ra) = ord(rb) + rel
                         par' = IM.insert elim (keep, elimOff) par
                      in case (IM.lookup keep pin, IM.lookup elim pin) of
-                          (Just _, Just _) -> (par', pin, False)
+                          (Just prevKeep, Just prevElim) ->
+                            -- ord(elim) = ord(keep) + elimOff = prevElim => ord(keep) = prevElim - elimOff == prevKeep
+                            let rhsK = if elimOff == 0 then prevElim else mkBinOp BSub prevElim (mkLit elimOff)
+                                pin' = IM.delete elim pin
+                             in if rawExprDigest prevKeep == rawExprDigest rhsK
+                                  then (par', pin', resEqs, False)
+                                  else case (matchInt64Const IM.empty prevKeep, matchInt64Const IM.empty rhsK) of
+                                    (Just k1, Just k2) ->
+                                      if k1 == k2 then (par', pin', resEqs, False) else (par', pin', resEqs, True)
+                                    _ ->
+                                      (par', pin', mkCmp CEq prevKeep rhsK : resEqs, False)
                           (Nothing, Just rhsE) ->
-                            -- ord(elim) = ord(keep) + elimOff = rhsE => ord(keep) = rhsE - elimOff
                             let rhsK = if elimOff == 0 then rhsE else mkBinOp BSub rhsE (mkLit elimOff)
-                             in (par', IM.insert keep rhsK (IM.delete elim pin), False)
-                          _ -> (par', pin, False)
+                             in (par', IM.insert keep rhsK (IM.delete elim pin), resEqs, False)
+                          _ -> (par', pin, resEqs, False)
 
-          (parFin, pinFin, impossible) = foldl' step (IM.empty, IM.empty, False) constrs
+          (parFin, pinFin, resEqsRev, impossible) = foldl' step (IM.empty, IM.empty, [], False) constrs
+          resEqsFin = reverse resEqsRev
        in if impossible
             then Just SolvedImpossible
             else
@@ -969,7 +885,7 @@ solveAxisConstraints rootSh constrs
                                                                                   _ -> True
                                                                            in [mkCmp CGe ordE (mkLit 0) | needLo]
                                                                                 <> [mkCmp CLt ordE (mkShapeSize shAx) | needHi]
-                                         in concatMap guardFor [0 .. nAx - 1]
+                                         in map sinkExpr resEqsFin <> concatMap guardFor [0 .. nAx - 1]
                                     }
   where
     isImpossible CImpossible = True
@@ -1061,46 +977,7 @@ exprHasDimReducingConstraint bId sh expr =
 
 -- | Check whether an expression references a specific scalar variable ID.
 exprMentionsScId :: forall m b. Int -> RawExpr m b -> Bool
-exprMentionsScId scId = goE
-  where
-    goE :: forall s c. RawExpr s c -> Bool
-    goE = \case
-      EScalarVar _ v _ -> nameId v == scId
-      EOrd _ ix -> goIx ix
-      EUnOp _ _ x -> goE x
-      EBinOp _ _ x y -> goE x || goE y
-      ECmp _ _ x y -> goE x || goE y
-      ESelect _ c t f -> goE c || goE t || goE f
-      EIf _ c t f -> goE c || goE t || goE f
-      ELet _ b r bd -> goE r || (binderId b /= scId && goE bd)
-      ECast _ x -> goE x
-      ERealPart _ x -> goE x
-      EImagPart _ x -> goE x
-      EMkComplex _ r i -> goE r || goE i
-      EIndex _ _ ix -> goIx ix
-      EReduce _ _ _ _ bd -> goE bd
-      EScalarPrim _ _ args -> goH args
-      EAnnotate _ _ x -> goE x
-      EReadMTab _ _ _ ix -> goIx ix
-      ERunSTScalar {} -> True
-      EGuardedAffine _ _ ix _ bd -> goIx ix || goE bd
-      _ -> False
-    goH :: forall s ts. HExprArgs s ts -> Bool
-    goH HANil = False
-    goH (HACons e r) = goE e || goH r
-    goIx :: forall s k. RawIx s k -> Bool
-    goIx = \case
-      RIxPair a b -> goIx a || goIx b
-      RIxFst p -> goIx p
-      RIxSnd p -> goIx p
-      RIxInL _ a -> goIx a
-      RIxInR _ b -> goIx b
-      RIxTag _ a -> goIx a
-      RIxUntag a -> goIx a
-      RIxApplyIso _ a -> goIx a
-      RIxApplyPrism _ a -> goIx a
-      RIxFromOrd _ e -> goE e
-      _ -> False
+exprMentionsScId scId e = IS.member scId (esFreeSc (analyzeExprSummary Map.empty e))
 
 -- | Distribute products over additive Kronecker/Levi-Civita summands (and push
 -- outer CSE 'ELet's into only the summands that reference them) inside an
@@ -1259,53 +1136,25 @@ tryKroneckerReduce sc _scL mon sh b bId body =
                       Ext -> (unsafeCoerce (buildFull unitIx) :: RawIx n sh, unsafeCoerce (guardsFn unitIx) :: [RawExpr n Bool])
                   subBodyN = substSingleIx sc b fullIxN bodyCore
                   subResN = map (substSingleIx sc b fullIxN) resConds
-                  guarded = wrapIfZero (guardsN <> subResN) subBodyN
-               in Just guarded
+               in wrapIfZero (guardsN <> subResN) subBodyN
             -- Reduced to strictly smaller parameter shape pSh!
             _ ->
-              Just $
-                withFresh sc $ \bP scP ->
-                  let pIx = RIxVar (nameOf bP) pSh
-                      fullIxP = buildFullInP pIx
-                      guardsP = guardsInP pIx
-                      sub = extendSubSubstIx b fullIxP (sinkSub (idSub @n))
-                      bodyP = substExpr scP sub bodyCore
-                      resP = map (substExpr scP sub) resConds
-                      guardedP = wrapIfZero (guardsP <> resP) bodyP
-                   in mkReduce mon pSh bP guardedP
+              withFresh sc $ \bP (scP :: Scope lP) ->
+                let pIx = RIxVar (nameOf bP) pSh
+                    (fullIxP, guardsP) =
+                      case (unsafeCoerce (Ext @VoidS @VoidS) :: ExtEvidence l lP) of
+                        Ext -> (buildFull pIx, guardsFn pIx)
+                    sub = extendSubSubstIx b fullIxP (sinkSub (idSub @n))
+                    bodyP = substExpr scP sub bodyCore
+                    resP = map (substExpr scP sub) resConds
+                 in mkReduce mon pSh bP <$> wrapIfZero (guardsP <> resP) bodyP
   where
-    buildFullInP :: forall lP p0. (DExt n lP) => RawIx lP p0 -> RawIx lP sh
-    buildFullInP pIx =
-      case (unsafeCoerce (Ext @VoidS @VoidS) :: ExtEvidence l lP) of
-        Ext ->
-          case solveAxisConstraints sh (fst3 (peelZeroGuarded bId sh body)) of
-            Just (SolvedReduced pSh' bf _) ->
-              case eqSIx (rawIxShape pIx) pSh' of
-                Just Refl -> bf pIx
-                Nothing -> error "SparseIndex.tryKroneckerReduce: shape mismatch"
-            _ -> error "SparseIndex.tryKroneckerReduce: unreachable"
-
-    guardsInP :: forall lP p0. (DExt n lP) => RawIx lP p0 -> [RawExpr lP Bool]
-    guardsInP pIx =
-      case (unsafeCoerce (Ext @VoidS @VoidS) :: ExtEvidence l lP) of
-        Ext ->
-          case solveAxisConstraints sh (fst3 (peelZeroGuarded bId sh body)) of
-            Just (SolvedReduced pSh' _ gf) ->
-              case eqSIx (rawIxShape pIx) pSh' of
-                Just Refl -> gf pIx
-                Nothing -> []
-            _ -> []
-
-    fst3 (x, _, _) = x
-
-    wrapIfZero :: forall m. [RawExpr m Bool] -> RawExpr m a -> RawExpr m a
-    wrapIfZero [] e = e
-    wrapIfZero gs e =
-      case mkZeroExpr @m @a of
-        Just z ->
-          let cond = foldr1 (mkBinOp BAnd) gs
-           in mkIf cond e z
-        Nothing -> e
+    wrapIfZero :: forall m. [RawExpr m Bool] -> RawExpr m a -> Maybe (RawExpr m a)
+    wrapIfZero [] e = Just e
+    wrapIfZero gs e = do
+      z <- mkZeroExpr @m @a
+      let cond = foldr1 (mkBinOp BAnd) gs
+      Just (mkIf cond e z)
 
 -- | Simplify Levi-Civita symbols inside an additive 'EReduce'.
 tryLeviCivitaReduce ::
@@ -1379,9 +1228,18 @@ tryEpsDeltaInReduce _sc mon sh b bId leaves lcs remFactors =
                     [ ax
                       | (k, (_, argsK)) <- indexed,
                         k /= i && k /= j,
-                        Just ax <- map argToAxis argsK
+                        ax <- [0 .. length leaves - 1],
+                        any (exprMentionsLeafAxis bId sh ax) argsK
                     ]
-                forbid = IS.union remAxes otherLcAxes
+                -- Also forbid any axis mentioned in a non-bare slot (e.g. `ord k + 1`)
+                -- of args1 or args2 so epsilon-delta never corrupts self-referencing slots!
+                selfComplexAxes =
+                  IS.fromList
+                    [ ax
+                      | ax <- [0 .. length leaves - 1],
+                        any (\e -> argToAxis e /= Just ax && exprMentionsLeafAxis bId sh ax e) (args1 <> args2)
+                    ]
+                forbid = IS.unions [remAxes, otherLcAxes, selfComplexAxes]
                 sharedAxes =
                   nub
                     [ ax
@@ -1421,9 +1279,16 @@ tryEpsDeltaInReduce _sc mon sh b bId leaves lcs remFactors =
                             SomeRawIx leafIx -> mkCmp CEq (mkOrd leafIx) (mkLit 0)
                           | ax <- sharedAxes
                         ]
+                      sharedTagSet = IS.fromList (nub sharedTags)
+                      freeBoundConds =
+                        concat
+                          [ lcInBoundsFor d e
+                            | (t, e) <- IM.toList tagToExpr,
+                              not (IS.member t sharedTagSet)
+                          ]
                       mkSubTerm (sgn, eqPairs) =
                         let eqConds = [mkCmp CEq (tagToExpr IM.! tA) (tagToExpr IM.! tB) | (tA, tB) <- eqPairs]
-                            allConds = pinShared <> eqConds
+                            allConds = pinShared <> freeBoundConds <> eqConds
                             scale = coeff * sgn
                             scaledBody =
                               if scale == 1
@@ -1616,7 +1481,8 @@ trySingleLCInReduce sc mon sh b bId leaves lcs remFactors =
                             val = evalAt [c0]
                             posV = applySign orderSign val
                             negV = applySign (negate orderSign) val
-                         in mkSelect (mkCmp CEq f0 (mkLit 0)) posV negV
+                            bodyE = mkSelect (mkCmp CEq f0 (mkLit 0)) posV negV
+                         in wrapLCBounds d freeExprsM bodyE
 
                       -- Case 3: 3D (d == 3, p == 1, q == 2): 2 cyclic evaluations, zero loop, zero division!
                       (3, 1, 2) ->
@@ -1625,9 +1491,11 @@ trySingleLCInReduce sc mon sh b bId leaves lcs remFactors =
                             j2 = mkSelect (mkCmp CEq f0 (mkLit 0)) (mkLit 2) (mkBinOp BSub f0 (mkLit 1))
                             t1 = evalAt [j1, j2]
                             t2 = evalAt [j2, j1]
-                         in if orderSign == 1
-                              then mkBinOp BSub t1 t2
-                              else mkBinOp BSub t2 t1
+                            bodyE =
+                              if orderSign == 1
+                                then mkBinOp BSub t1 t2
+                                else mkBinOp BSub t2 t1
+                         in wrapLCBounds d freeExprsM bodyE
 
                       -- Case 4: 4D Hodge dual (d == 4, p == 2, q == 2): 2 evaluations, zero loop!
                       (4, 2, 2) ->
@@ -1638,7 +1506,6 @@ trySingleLCInReduce sc mon sh b bId leaves lcs remFactors =
                             mx = mkSelect isLt a1 a0
                             c0 = mkSelect (mkCmp CEq mn (mkLit 0)) (mkSelect (mkCmp CEq mx (mkLit 1)) (mkLit 2) (mkLit 1)) (mkLit 0)
                             c1 = mkSelect (mkCmp CEq mx (mkLit 3)) (mkSelect (mkCmp CEq mn (mkLit 2)) (mkLit 1) (mkLit 2)) (mkLit 3)
-                            -- Parity of (a0, a1, c0, c1): even iff ((a0 > a1) + mn + mx - 1) is even
                             swapBit = mkSelect isLt (mkLit 0) (mkLit 1)
                             parSum = mkBinOp BAdd swapBit (mkBinOp BSub (mkBinOp BAdd mn mx) (mkLit 1))
                             isEvenPar = mkCmp CEq (mkBinOp BRem parSum (mkLit 2)) (mkLit 0)
@@ -1647,21 +1514,18 @@ trySingleLCInReduce sc mon sh b bId leaves lcs remFactors =
                             diffPos = if orderSign == 1 then mkBinOp BSub t1 t2 else mkBinOp BSub t2 t1
                             diffNeg = mkUnOp UNeg diffPos
                             distinctCond = mkCmp CNe a0 a1
-                         in mkIf distinctCond (mkSelect isEvenPar diffPos diffNeg) (mkLit 0)
+                            allGs = lcInBoundsFor d a0 <> lcInBoundsFor d a1 <> [distinctCond]
+                         in mkIf (foldr1 (mkBinOp BAnd) allGs) (mkSelect isEvenPar diffPos diffNeg) (mkLit 0)
 
                       -- Case 5: General 1 <= p < d <= 5: exact q! complement permutations!
                       _ ->
-                        let -- Compute the q ascending complement indices c_0 < ... < c_{q-1}
-                            -- in O(d * q) pure selects (no loop!).
-                            compOrds = buildComplementOrds d freeExprsM
-                            -- Pairwise distinctness guard for the p free indices
+                        let compOrds = buildComplementOrds d freeExprsM
                             distConds =
-                              [ mkCmp CNe (freeExprsM !! i) (freeExprsM !! j)
-                                | i <- [0 .. p - 1],
-                                  j <- [i + 1 .. p - 1]
-                              ]
-                            -- Exact sign of (freeExprsM ++ compOrds):
-                            -- inv(freeExprsM) + sum(freeExprsM) - p*(p-1)/2 (mod 2)
+                              concatMap (lcInBoundsFor d) freeExprsM
+                                <> [ mkCmp CNe (freeExprsM !! i) (freeExprsM !! j)
+                                     | i <- [0 .. p - 1],
+                                       j <- [i + 1 .. p - 1]
+                                   ]
                             invBits =
                               [ mkSelect (mkCmp CGt (freeExprsM !! i) (freeExprsM !! j)) (mkLit 1) (mkLit 0)
                                 | i <- [0 .. p - 1],
@@ -1693,6 +1557,24 @@ trySingleLCInReduce sc mon sh b bId leaves lcs remFactors =
                         withFresh sc $ \bK scK ->
                           let kLeaves = splitFlatIx keptSh (RIxVar (nameOf bK) keptSh)
                            in mkReduce mon keptSh bK (expandInScope scK kLeaves)
+
+-- | Bounds guards @[0 <= e, e < d]@ for a Levi-Civita argument expression @e@
+-- that is not statically guaranteed to lie in @[0 .. d - 1]@.
+lcInBoundsFor :: Int -> RawExpr m Int64 -> [RawExpr m Bool]
+lcInBoundsFor d e = case e of
+  EOrd _ ix
+    | Just nS <- sixStaticSize (rawIxShape ix),
+      nS <= d ->
+        []
+  ELit _ k ->
+    if k >= 0 && k < fromIntegral d then [] else [mkLit False]
+  _ -> [mkCmp CGe e (mkLit 0), mkCmp CLt e (mkLit (fromIntegral d :: Int64))]
+
+wrapLCBounds :: (TensorScalar a, Num a, Show a) => Int -> [RawExpr m Int64] -> RawExpr m a -> RawExpr m a
+wrapLCBounds d freeEs bodyE =
+  case concatMap (lcInBoundsFor d) freeEs of
+    [] -> bodyE
+    gs -> mkIf (foldr1 (mkBinOp BAnd) gs) bodyE (mkLit 0)
 
 -- | Compute the @q = d - length freeEs@ ascending complement values in @[0..d-1]@
 -- using pure branch-free 'ESelect's (valid whenever @freeEs@ are pairwise distinct
@@ -1742,7 +1624,8 @@ classifyPureSparseFor ::
   Maybe (PureSparseKind a)
 classifyPureSparseFor = \case
   NFor _ sh@(SIxProd s1 s2) b@(Binder v) body
-    | Just Refl <- eqSIx s1 s2 ->
+    | length (flattenSIx s1) == 1,
+      Just Refl <- eqSIx s1 s2 ->
         let bId = nameId v
             (cs, resConds, core) = peelZeroGuarded bId sh body
          in case (cs, resConds) of
@@ -1806,7 +1689,8 @@ splitDensePlusDiagFor ::
   Maybe (RawNode VoidS i a, RawNode VoidS i a)
 splitDensePlusDiagFor = \case
   NFor _ sh@(SIxProd s1 s2) b@(Binder v) body
-    | Just Refl <- eqSIx s1 s2 ->
+    | length (flattenSIx s1) == 1,
+      Just Refl <- eqSIx s1 s2 ->
         withNumScalar @a Nothing $
           let bId = nameId v
               (denseBody, diagCores) = splitLets bId sh body
@@ -1825,13 +1709,6 @@ splitDensePlusDiagFor = \case
                         else Just (mkFor sh b denseBody, mkFor sh b diagBody)
   _ -> Nothing
   where
-    peelAdd :: forall m. (Num a) => RawExpr m a -> [RawExpr m a]
-    peelAdd = \case
-      EBinOp _ BAdd x y -> peelAdd x <> peelAdd y
-      EBinOp _ BSub x y -> peelAdd x <> map (mkUnOp UNeg) (peelAdd y)
-      EAnnotate _ _ x -> peelAdd x
-      e -> [e]
-
     splitLets ::
       forall m i1.
       (Num a, Show a) =>
@@ -1842,8 +1719,6 @@ splitDensePlusDiagFor = \case
     splitLets bId sh = \case
       ELet _ lb rhs inner ->
         let (dInner, diagInner) = splitLets bId sh inner
-            -- Only keep diag terms that do NOT depend on the outer let binder lb
-            -- (e.g. @d = x!i - x!j@ is only used by dense kVal, NOT by sn2*delta!)
             (diagIndep, diagDep) = partition (not . exprMentionsScId (binderId lb)) diagInner
          in if null diagIndep || not (null diagDep)
               then (mkLet lb rhs inner, [])
@@ -1857,7 +1732,7 @@ splitDensePlusDiagFor = \case
         let (dIn, diags) = splitLets bId sh inner
          in (mkAnnotateExpr at dIn, diags)
       expr ->
-        let terms = peelAdd expr
+        let terms = peelAdditive expr
             classifyT (ds, dcs) t =
               case peelZeroGuarded bId sh t of
                 ([CAxisEq 0 1 0], [], core) -> (ds, core : dcs)
@@ -1870,8 +1745,13 @@ splitDensePlusDiagFor = \case
               ds -> foldl1 (mkBinOp BAdd) ds
          in (denseExpr, reverse diagRev)
 
-    partition :: (x -> Bool) -> [x] -> ([x], [x])
-    partition p = foldr (\x (ts, fs) -> if p x then (x : ts, fs) else (ts, x : fs)) ([], [])
+-- | Peel top-level @BAdd@ \/ @BSub@ into additive summands.
+peelAdditive :: forall m a. (TensorScalar a) => RawExpr m a -> [RawExpr m a]
+peelAdditive = \case
+  EBinOp _ BAdd x y -> peelAdditive x <> peelAdditive y
+  EBinOp _ BSub x y -> peelAdditive x <> map (mkUnOp UNeg) (peelAdditive y)
+  EAnnotate _ _ x -> peelAdditive x
+  e -> [e]
 
 -- | True when a closed 2D 'NFor' over @(I x J)@ is a KeOps-style symbolic
 -- kernel: every 'EIndex' inside its body reads at most the @I@ axis OR at most
@@ -1886,7 +1766,7 @@ isSymbolicKernelFor = \case
   NFor _ (SIxProd _ _) (Binder v) body
     | not (isTopReduce body) ->
         let vId = nameId v
-            (ok, hasI, hasJ) = scanExpr vId body
+            (ok, hasI, hasJ) = scanExpr vId IM.empty body
          in ok && hasI && hasJ
   _ -> False
   where
@@ -1898,59 +1778,64 @@ isSymbolicKernelFor = \case
       _ -> False
     -- Classify how an index expression uses vId (root pair (i, j)):
     -- returns (ok, usesI, usesJ). Bare RIxVar vId outside Fst/Snd sets ok = False.
-    scanIx :: forall m k. Int -> RawIx m k -> (Bool, Bool, Bool)
-    scanIx vId = \case
+    scanIx :: forall m k. Int -> IM.IntMap (Bool, Bool) -> RawIx m k -> (Bool, Bool, Bool)
+    scanIx vId scEnv = \case
       RIxVar v _ | nameId v == vId -> (False, False, False)
       RIxVar {} -> (True, False, False)
       RIxConst {} -> (True, False, False)
       RIxFst (RIxVar v _) | nameId v == vId -> (True, True, False)
       RIxSnd (RIxVar v _) | nameId v == vId -> (True, False, True)
-      RIxFst p -> scanIx vId p
-      RIxSnd p -> scanIx vId p
-      RIxPair a b -> comb (scanIx vId a) (scanIx vId b)
-      RIxInL _ a -> scanIx vId a
-      RIxInR _ b -> scanIx vId b
-      RIxTag _ a -> scanIx vId a
-      RIxUntag a -> scanIx vId a
-      RIxApplyIso _ a -> scanIx vId a
-      RIxApplyPrism _ a -> scanIx vId a
-      RIxFromOrd _ e -> scanExpr vId e
+      RIxFst p -> scanIx vId scEnv p
+      RIxSnd p -> scanIx vId scEnv p
+      RIxPair a b -> comb (scanIx vId scEnv a) (scanIx vId scEnv b)
+      RIxInL _ a -> scanIx vId scEnv a
+      RIxInR _ b -> scanIx vId scEnv b
+      RIxTag _ a -> scanIx vId scEnv a
+      RIxUntag a -> scanIx vId scEnv a
+      RIxApplyIso _ a -> scanIx vId scEnv a
+      RIxApplyPrism _ a -> scanIx vId scEnv a
+      RIxFromOrd _ e -> scanExpr vId scEnv e
 
     comb :: (Bool, Bool, Bool) -> (Bool, Bool, Bool) -> (Bool, Bool, Bool)
     comb (ok1, i1, j1) (ok2, i2, j2) = (ok1 && ok2, i1 || i2, j1 || j2)
 
-    scanH :: forall m ts. Int -> HExprArgs m ts -> (Bool, Bool, Bool)
-    scanH _ HANil = (True, False, False)
-    scanH vId (HACons e rest) = comb (scanExpr vId e) (scanH vId rest)
+    scanH :: forall m ts. Int -> IM.IntMap (Bool, Bool) -> HExprArgs m ts -> (Bool, Bool, Bool)
+    scanH _ _ HANil = (True, False, False)
+    scanH vId scEnv (HACons e rest) = comb (scanExpr vId scEnv e) (scanH vId scEnv rest)
 
-    scanExpr :: forall m b. Int -> RawExpr m b -> (Bool, Bool, Bool)
-    scanExpr vId = \case
+    scanExpr :: forall m b. Int -> IM.IntMap (Bool, Bool) -> RawExpr m b -> (Bool, Bool, Bool)
+    scanExpr vId scEnv = \case
       ELit {} -> (True, False, False)
-      EScalarVar {} -> (True, False, False)
+      EScalarVar _ v _ ->
+        let (uI, uJ) = IM.findWithDefault (False, False) (nameId v) scEnv
+         in (True, uI, uJ)
       EShapeSize {} -> (True, False, False)
-      EOrd _ ix -> scanIx vId ix
-      EUnOp _ _ x -> scanExpr vId x
-      EBinOp _ _ x y -> comb (scanExpr vId x) (scanExpr vId y)
-      ECmp _ _ x y -> comb (scanExpr vId x) (scanExpr vId y)
-      ESelect _ c t f -> comb (scanExpr vId c) (comb (scanExpr vId t) (scanExpr vId f))
-      EIf _ c t f -> comb (scanExpr vId c) (comb (scanExpr vId t) (scanExpr vId f))
-      ELet _ _ r b -> comb (scanExpr vId r) (scanExpr vId b)
-      ECast _ x -> scanExpr vId x
-      ERealPart _ x -> scanExpr vId x
-      EImagPart _ x -> scanExpr vId x
-      EMkComplex _ r i -> comb (scanExpr vId r) (scanExpr vId i)
+      EOrd _ ix -> scanIx vId scEnv ix
+      EUnOp _ _ x -> scanExpr vId scEnv x
+      EBinOp _ _ x y -> comb (scanExpr vId scEnv x) (scanExpr vId scEnv y)
+      ECmp _ _ x y -> comb (scanExpr vId scEnv x) (scanExpr vId scEnv y)
+      ESelect _ c t f -> comb (scanExpr vId scEnv c) (comb (scanExpr vId scEnv t) (scanExpr vId scEnv f))
+      EIf _ c t f -> comb (scanExpr vId scEnv c) (comb (scanExpr vId scEnv t) (scanExpr vId scEnv f))
+      ELet _ b r bd ->
+        let (okR, rI, rJ) = scanExpr vId scEnv r
+            scEnv' = IM.insert (binderId b) (rI, rJ) scEnv
+         in comb (okR, rI, rJ) (scanExpr vId scEnv' bd)
+      ECast _ x -> scanExpr vId scEnv x
+      ERealPart _ x -> scanExpr vId scEnv x
+      EImagPart _ x -> scanExpr vId scEnv x
+      EMkComplex _ r i -> comb (scanExpr vId scEnv r) (scanExpr vId scEnv i)
       EIndex _ _ ix ->
-        let (ok, uI, uJ) = scanIx vId ix
+        let (ok, uI, uJ) = scanIx vId scEnv ix
          in (ok && not (uI && uJ), uI, uJ)
       EReduce _ _ redSh b body ->
         case sixStaticSize redSh of
           Just dSz | dSz <= 32 ->
             if binderId b == vId
               then (True, False, False)
-              else scanExpr vId body
+              else scanExpr vId scEnv body
           _ -> (False, False, False)
-      EScalarPrim _ _ args -> scanH vId args
-      EAnnotate _ _ x -> scanExpr vId x
+      EScalarPrim _ _ args -> scanH vId scEnv args
+      EAnnotate _ _ x -> scanExpr vId scEnv x
       EReadSTRef {} -> (False, False, False)
       EReadMTab {} -> (False, False, False)
       ERunSTScalar {} -> (False, False, False)
@@ -2005,51 +1890,9 @@ extractSparseTerms dEnv sh ixVar invScMap rootExpr =
     totalElems = sixEvalSize dEnv sh
     ixId = nameId ixVar
 
-    exprMentionsSc :: forall m b. Int -> RawExpr m b -> Bool
-    exprMentionsSc scId = goE
-      where
-        goE :: forall s c. RawExpr s c -> Bool
-        goE = \case
-          EScalarVar _ v _ -> nameId v == scId
-          EOrd _ ix -> goIx ix
-          EUnOp _ _ x -> goE x
-          EBinOp _ _ x y -> goE x || goE y
-          ECmp _ _ x y -> goE x || goE y
-          ESelect _ c t f -> goE c || goE t || goE f
-          EIf _ c t f -> goE c || goE t || goE f
-          ELet _ b r bd -> goE r || (binderId b /= scId && goE bd)
-          ECast _ x -> goE x
-          ERealPart _ x -> goE x
-          EImagPart _ x -> goE x
-          EMkComplex _ r i -> goE r || goE i
-          EIndex _ _ ix -> goIx ix
-          EReduce _ _ _ _ bd -> goE bd
-          EScalarPrim _ _ args -> goH args
-          EAnnotate _ _ x -> goE x
-          EReadMTab _ _ _ ix -> goIx ix
-          ERunSTScalar {} -> True
-          EGuardedAffine _ _ ix _ bd -> goIx ix || goE bd
-          _ -> False
-        goH :: forall s ts. HExprArgs s ts -> Bool
-        goH HANil = False
-        goH (HACons e r) = goE e || goH r
-        goIx :: forall s k. RawIx s k -> Bool
-        goIx = \case
-          RIxPair a b -> goIx a || goIx b
-          RIxFst p -> goIx p
-          RIxSnd p -> goIx p
-          RIxInL _ a -> goIx a
-          RIxInR _ b -> goIx b
-          RIxTag _ a -> goIx a
-          RIxUntag a -> goIx a
-          RIxApplyIso _ a -> goIx a
-          RIxApplyPrism _ a -> goIx a
-          RIxFromOrd _ e -> goE e
-          _ -> False
-
-    -- Unwrap outer ELet bindings (such as CSE'd @d = x!i - x!j@ or @xOrd = ord i@)
-    -- while keeping them in the substitution environment for sparse summands,
-    -- then re-wrap only the ELets still needed by the dense base expression!
+    -- Unwrap outer ELet bindings while keeping them in the substitution
+    -- environment for sparse summands, then re-wrap only the ELets still
+    -- needed by the dense base expression!
     goUnwrapLets ::
       forall m.
       (Distinct m, DExt VoidS m) =>
@@ -2072,7 +1915,7 @@ extractSparseTerms dEnv sh ixVar invScMap rootExpr =
                    in if null patches
                         then (expr, [])
                         else
-                          if exprMentionsSc (binderId b) baseBody
+                          if exprMentionsScId (binderId b) baseBody
                             then (mkLet b rhs baseBody, patches)
                             else (unsafeCoerce baseBody, patches)
       EAnnotate _ at x ->
@@ -2093,20 +1936,17 @@ extractSparseTerms dEnv sh ixVar invScMap rootExpr =
           patchWork = sum (map spsParamElems patches)
        in if null patches || patchWork >= totalElems
             then (expr, [])
-            else
-              let baseExpr = case reverse denseRev of
-                    [] -> fromMaybe expr (mkZeroExpr @m @a)
-                    [d0] -> d0
-                    ds -> withNumScalar @a expr (foldl1 (mkBinOp BAdd) ds)
-               in (baseExpr, patches)
-
-    -- Peel top-level BAdd / BSub into additive summands
-    peelAdditive :: forall m. RawExpr m a -> [RawExpr m a]
-    peelAdditive = \case
-      EBinOp _ BAdd x y -> peelAdditive x <> peelAdditive y
-      EBinOp _ BSub x y -> peelAdditive x <> map (mkUnOp UNeg) (peelAdditive y)
-      EAnnotate _ _ x -> peelAdditive x
-      e -> [e]
+            else case reverse denseRev of
+              [] ->
+                case mkZeroExpr @m @a of
+                  Just z -> (z, patches)
+                  -- Never return un-stripped expr alongside patches (would double-count!)
+                  Nothing -> (expr, [])
+              [d0] -> (d0, patches)
+              ds ->
+                withNumScalar @a
+                  (expr, [])
+                  (foldl1 (mkBinOp BAdd) ds, patches)
 
     classifySummand ::
       forall m.
@@ -2167,30 +2007,14 @@ extractSparseTerms dEnv sh ixVar invScMap rootExpr =
           EMkComplex _ r i -> mkMkComplex <$> goE r <*> goE i
           EIndex _ n ix -> mkIndex n <$> goIx ix
           EReduce _ m s b body -> mkReduce m s b <$> goE body
-          EScalarPrim _ sp args -> mkScalarPrim sp <$> goH args
+          EScalarPrim _ sp args -> mkScalarPrim sp <$> traverseHExprArgs goE args
           EAnnotate _ at x -> mkAnnotateExpr at <$> goE x
           EReadSTRef {} -> Nothing
-          EReadMTab _ t s ix -> mkReadMTab t s <$> goIx ix
+          EReadMTab _ t s ix -> mkReadMTab t s <$> traverseIxExprs goE ix
           ERunSTScalar {} -> Nothing
           EGuardedAffine {} -> Nothing
-
-        goH :: forall t ts. HExprArgs t ts -> Maybe (HExprArgs t ts)
-        goH HANil = Just HANil
-        goH (HACons e rest) = HACons <$> goE e <*> goH rest
-
         goIx :: forall t k. RawIx t k -> Maybe (RawIx t k)
-        goIx = \case
-          RIxPair a b -> RIxPair <$> goIx a <*> goIx b
-          RIxFst p -> RIxFst <$> goIx p
-          RIxSnd p -> RIxSnd <$> goIx p
-          RIxInL s a -> RIxInL s <$> goIx a
-          RIxInR s b -> RIxInR s <$> goIx b
-          RIxTag p a -> RIxTag p <$> goIx a
-          RIxUntag a -> RIxUntag <$> goIx a
-          RIxApplyIso iso a -> RIxApplyIso iso <$> goIx a
-          RIxApplyPrism pr a -> RIxApplyPrism pr <$> goIx a
-          RIxFromOrd s e -> RIxFromOrd s <$> goE e
-          other -> Just other
+        goIx = traverseIxExprs goE
 
     tryExtractKroneckerPatch ::
       forall m.
@@ -2206,29 +2030,33 @@ extractSparseTerms dEnv sh ixVar invScMap rootExpr =
       if pElems >= sixEvalSize dEnv sh
         then Nothing
         else
-          Just $
-            withFresh emptyScope $ \(bP :: NameBinder IxR VoidS lP) scP ->
-              let pVar = nameOf bP
-                  pIx = RIxVar pVar pSh
-                  targetIxP =
-                    case (unsafeCoerce (Ext @VoidS @VoidS) :: ExtEvidence m lP) of
-                      Ext -> buildFull pIx
-                  boundsGsP =
-                    case (unsafeCoerce (Ext @VoidS @VoidS) :: ExtEvidence m lP) of
-                      Ext -> guardsFn pIx
-                  sub = addSubstIx (unsafeCoerce ixVar :: Name IxR m) targetIxP (unsafeCoerce (emptyVoidSub @lP) :: Sub m lP)
-                  valP = substExpr scP sub bodyCore
-                  resGsP = map (substExpr scP sub) resConds
-                  allGs = boundsGsP <> resGsP
-                  mGuard = if null allGs then Nothing else Just (foldr1 (mkBinOp BAnd) allGs)
-               in SparsePatchSpec
-                    { spsParamShape = pSh,
-                      spsParamElems = pElems,
-                      spsParamVar = pVar,
-                      spsTargetIx = targetIxP,
-                      spsGuard = mGuard,
-                      spsValExpr = valP
-                    }
+          let nextId = max 0 (maxBinderIdExpr termResolved + 1)
+           in Just $
+                extendScopeTo emptyScope nextId $ \scStart ->
+                  withFresh scStart $ \(bP :: NameBinder IxR lStart lP) scP ->
+                    case dExtTrans (dExtFromVoid @lStart) (binderExt bP) of
+                      Ext ->
+                        let pVar = nameOf bP
+                            pIx = RIxVar pVar pSh
+                            targetIxP =
+                              case (unsafeCoerce (Ext @VoidS @VoidS) :: ExtEvidence m lP) of
+                                Ext -> buildFull pIx
+                            boundsGsP =
+                              case (unsafeCoerce (Ext @VoidS @VoidS) :: ExtEvidence m lP) of
+                                Ext -> guardsFn pIx
+                            sub = addSubstIx (unsafeCoerce ixVar :: Name IxR m) targetIxP (unsafeCoerce (emptyVoidSub @lP) :: Sub m lP)
+                            valP = substExpr scP sub bodyCore
+                            resGsP = map (substExpr scP sub) resConds
+                            allGs = boundsGsP <> resGsP
+                            mGuard = if null allGs then Nothing else Just (foldr1 (mkBinOp BAnd) allGs)
+                         in SparsePatchSpec
+                              { spsParamShape = pSh,
+                                spsParamElems = pElems,
+                                spsParamVar = pVar,
+                                spsTargetIx = targetIxP,
+                                spsGuard = mGuard,
+                                spsValExpr = valP
+                              }
 
     tryExtractLeviCivitaPatch ::
       forall m.

@@ -144,6 +144,7 @@ module Janus.Tensor.Lower.CPU
     -- * Direct In-Janus Lowering (CPU / Argobots / DejaFu / Embedded)
     PreparedNode,
     prepareNodeCPU,
+    prepareNodeCPUWithTree,
     splitPreparedNodeInvariant,
     preparedScratchBytes,
     lowerPreparedNodeCPU,

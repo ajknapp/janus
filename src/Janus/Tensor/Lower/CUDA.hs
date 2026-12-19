@@ -207,6 +207,7 @@ import Janus.Tensor.Compile.Cluster
     clusterInputNames,
     clusterManifestOutputs,
     clusterRawDeps,
+    repackClusterPlanWavefront,
     splitClusterPlanInvariant,
   )
 import Janus.Tensor.Compile.ILP
@@ -342,7 +343,7 @@ import Janus.Tensor.Lower.GridSync
     spanCoalesceableSerialST,
     iterStepScalarDigestsByName,
     ixReadMTabs,
-    scheduleGridWaves,
+    scheduleGridWavesWithMinWaves,
     stContractAccessLocs,
     stDowngradeSlices,
     stForPreSyncNeeded,
@@ -5801,8 +5802,18 @@ runMultiClusterPlanStandard runner cfg dEnv inputNames outDigs coopReduceOff pla
                 digMeta =
                   Map.fromList
                     [(resolveA d, (nEl, eB)) | (_, cl) <- runItems, (d, nEl, eB) <- clusterManifestOutputs cl]
+                megaMinWaves =
+                  if IM.size (cpClusterWaves plan) == length (cpClusters plan)
+                    then
+                      IM.fromList
+                        [ (pos, w)
+                          | (pos, (stepIdx, _)) <- zip [0 :: Int ..] runItems,
+                            Just w <- [IM.lookup stepIdx (cpClusterWaves plan)]
+                        ]
+                    else IM.empty
                 megaWaves =
-                  scheduleGridWaves
+                  scheduleGridWavesWithMinWaves
+                    megaMinWaves
                     [ ((stepIdx, cl), clusterGridAccess cfg dEnv megaBlk extraBaseOff digMeta IM.empty plan envBase stepIdx cl)
                       | (stepIdx, cl) <- runItems
                     ]
@@ -9180,7 +9191,9 @@ execClusterPlanGridCUDAInBlock0 kind cfg dEnv blkSz coopReduceBuf plan envBase =
    in execGridWaves syncBlock runOne waves
 
 prepareClusterPlanCUDA :: CUDACompileConfig -> DimEnv -> ClusterPlan -> ClusterPlan
-prepareClusterPlanCUDA _ _ cp = cp
+prepareClusterPlanCUDA cfg dEnv cp
+  | cudaSingleKernel cfg && not (cpIsWavePacked cp) = repackClusterPlanWavefront dEnv cp
+  | otherwise = cp
 
 -- | True when a 'ContractionTree' lowers via existing standard CUDA path in
 -- strictly 1 kernel launch (single binary contraction with no leaf transpose/trace

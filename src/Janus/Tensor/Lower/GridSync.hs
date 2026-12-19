@@ -19,6 +19,7 @@ module Janus.Tensor.Lower.GridSync
     exprReadsDigestOnlyAtVar,
     gridHazardKind,
     scheduleGridWaves,
+    scheduleGridWavesWithMinWaves,
 
     -- * Lazy Per-MTab TensorST Barrier State
     STAccessLoc (..),
@@ -245,13 +246,22 @@ gridHazardKind a b =
 -- same-index thread-local pointwise and @tid0 == 0@ producer->consumer pairs
 -- in the same wave.
 scheduleGridWaves :: [(a, GridStageAccess)] -> [[(a, GridStageAccess)]]
-scheduleGridWaves [] = []
-scheduleGridWaves items =
+scheduleGridWaves = scheduleGridWavesWithMinWaves IM.empty
+
+-- | Variant of 'scheduleGridWaves' that additionally respects a per-position
+-- minimum wave floor (e.g. 'cpClusterWaves' packed by Phase-2 wavefront
+-- scheduling), ensuring backend wave grouping never collapses distinct packed
+-- waves while still inserting barriers for backend-specific hazards (such as
+-- cooperative reduction slots).
+scheduleGridWavesWithMinWaves :: IM.IntMap Int -> [(a, GridStageAccess)] -> [[(a, GridStageAccess)]]
+scheduleGridWavesWithMinWaves _ [] = []
+scheduleGridWavesWithMinWaves minWaves items =
   let indexed = zip [0 :: Int ..] items
       go [] accWaves = accWaves
       go ((j, (_, accJ)) : rest) accWaves =
-        let wj =
-              foldl
+        let baseW = IM.findWithDefault 0 j minWaves
+            wj =
+              foldl'
                 ( \best (i, (_, accI)) ->
                     let wi = IM.findWithDefault 0 i accWaves
                      in case gridHazardKind accI accJ of
@@ -259,12 +269,12 @@ scheduleGridWaves items =
                           1 -> max best wi
                           _ -> best
                 )
-                0
+                baseW
                 (take j indexed)
          in go rest (IM.insert j wj accWaves)
       waveMap = go indexed IM.empty
       grouped =
-        foldl
+        foldl'
           (\mp (idx, pair) -> IM.insertWith (\new old -> old <> new) (IM.findWithDefault 0 idx waveMap) [pair] mp)
           IM.empty
           indexed

@@ -26,6 +26,7 @@ module Test.Janus.Tensor.OptProps.RefEval
     evalRefExpr,
     evalRefExprWithHoisted,
     approxDouble,
+    approxDoubleWithNaN,
     approxVecD,
     approxHostVec,
     approxSomeHostOutput,
@@ -298,10 +299,41 @@ checkUnOpTrap op x = case op of
   URsqrt
     | Just Refl <- eqT @a @Double, x <= 0 -> Left (TrapDomain ("URsqrt Double " <> show x))
     | Just Refl <- eqT @a @Float, x <= 0 -> Left (TrapDomain ("URsqrt Float " <> show x))
+  UAsin
+    | Just Refl <- eqT @a @Double, abs x > 1 -> Left (TrapDomain ("UAsin Double " <> show x))
+    | Just Refl <- eqT @a @Float, abs x > 1 -> Left (TrapDomain ("UAsin Float " <> show x))
+  UAcos
+    | Just Refl <- eqT @a @Double, abs x > 1 -> Left (TrapDomain ("UAcos Double " <> show x))
+    | Just Refl <- eqT @a @Float, abs x > 1 -> Left (TrapDomain ("UAcos Float " <> show x))
+  UAcosh
+    | Just Refl <- eqT @a @Double, x < 1 -> Left (TrapDomain ("UAcosh Double " <> show x))
+    | Just Refl <- eqT @a @Float, x < 1 -> Left (TrapDomain ("UAcosh Float " <> show x))
+  UAtanh
+    | Just Refl <- eqT @a @Double, abs x >= 1 -> Left (TrapDomain ("UAtanh Double " <> show x))
+    | Just Refl <- eqT @a @Float, abs x >= 1 -> Left (TrapDomain ("UAtanh Float " <> show x))
+  UErfInv
+    | Just Refl <- eqT @a @Double, abs x >= 1 -> Left (TrapDomain ("UErfInv Double " <> show x))
+    | Just Refl <- eqT @a @Float, abs x >= 1 -> Left (TrapDomain ("UErfInv Float " <> show x))
+  ULGamma
+    | Just Refl <- eqT @a @Double, x <= 0 && fromIntegral (round x :: Int64) == x -> Left (TrapDomain ("ULGamma Double pole " <> show x))
+    | Just Refl <- eqT @a @Float, x <= 0 && fromIntegral (round x :: Int64) == x -> Left (TrapDomain ("ULGamma Float pole " <> show x))
+  UDigamma
+    | Just Refl <- eqT @a @Double, x <= 0 && fromIntegral (round x :: Int64) == x -> Left (TrapDomain ("UDigamma Double pole " <> show x))
+    | Just Refl <- eqT @a @Float, x <= 0 && fromIntegral (round x :: Int64) == x -> Left (TrapDomain ("UDigamma Float pole " <> show x))
+  UTrigamma
+    | Just Refl <- eqT @a @Double, x <= 0 && fromIntegral (round x :: Int64) == x -> Left (TrapDomain ("UTrigamma Double pole " <> show x))
+    | Just Refl <- eqT @a @Float, x <= 0 && fromIntegral (round x :: Int64) == x -> Left (TrapDomain ("UTrigamma Float pole " <> show x))
   _ -> Right ()
 
 checkBinOpTrap :: forall a. (TensorScalar a) => ScalarBinOp a -> a -> a -> Either RefTrap ()
-checkBinOpTrap op _ y = case op of
+checkBinOpTrap op x y = case op of
+  BPow
+    | Just Refl <- eqT @a @Double,
+      (x < 0 && fromIntegral (round y :: Int64) /= y) || (x == 0 && y < 0) ->
+        Left (TrapDomain ("BPow Double " <> show (x, y)))
+    | Just Refl <- eqT @a @Float,
+      (x < 0 && fromIntegral (round y :: Int64) /= y) || (x == 0 && y < 0) ->
+        Left (TrapDomain ("BPow Float " <> show (x, y)))
   BDiv
     | Just Refl <- eqT @a @Double, y == 0 -> Left (TrapDivByZero "BDiv Double 0")
     | Just Refl <- eqT @a @Float, y == 0 -> Left (TrapDivByZero "BDiv Float 0")
@@ -1007,6 +1039,12 @@ approxDouble tol x y
   | isInfinite x && isInfinite y = (x > 0) == (y > 0)
   | isInfinite x || isInfinite y = False
   | otherwise = abs (x - y) <= tol + tol * max (abs x) (abs y)
+
+-- | Like 'approxDouble', treating @NaN == NaN@ for IEEE-754 parity checks.
+approxDoubleWithNaN :: Double -> Double -> Double -> Bool
+approxDoubleWithNaN tol x y
+  | isNaN x && isNaN y = True
+  | otherwise = approxDouble tol x y
 
 approxVecD :: Double -> VS.Vector Double -> VS.Vector Double -> Bool
 approxVecD tol a b =

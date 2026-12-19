@@ -10,18 +10,25 @@
 {-# LANGUAGE TypeApplications #-}
 
 -- | Kiselyov-style Lightweight Static Guarantee for universal DAG memoization
--- over @Janus.Tensor@ IR, plus modular Galois-transformer static analyses:
+-- over @Janus.Tensor@ IR, plus modular Galois-transformer static analyses and
+-- one-layer scope-aware traversal combinators:
 --
 -- 1. 'DagRec' / 'runMemoDag': an opaque rank-2 branded recursion capability
 --    backed by 'MemoGT'. Step algebras CANNOT recurse directly on child
 --    'RawNode's or 'RawExpr's without calling 'recNode' \/ 'recExpr', which
 --    unconditionally memoize BOTH nodes and expressions by @(Digest, envKey)@.
--- 2. 'ExprSummary' & 'analyzeExprSummary': single-pass memoized Galois analysis
---    computing free vars, ST effects, speculation safety, FLOPs, AST size,
---    expensive-op flag, register pressure, and contiguous-view info in ONE
---    traversal (replacing 6+ separate traversals in @Cost.hs@ and @CSE.hs@).
--- 3. 'matchRootDisjointSlicesGalois': ~70-line 'AffineInterval' Galois
---    interpreter replacing the 285-line hand-rolled slice matcher in @Cluster.hs@.
+-- 2. 'ExprSummary' & 'analyzeExprSummary'[Cached]: single-pass memoized Galois
+--    analysis computing free vars, ST effects (including open 'EIndex' nodes,
+--    'STContractUpdate', 'STAtomicAddMTab', and 'NIterate.stepBody'),
+--    speculation safety, FLOPs, AST size, register pressure, external read
+--    counts, transpose-swap and stencil-offset flags in ONE traversal.
+-- 3. 'matchRootDisjointSlicesGalois': memoized 'AffineInterval' Galois
+--    interpreter for root-slice DPS.
+-- 4. One-layer generic child traversals ('traverseIxExprs', 'ScopeOps',
+--    'traverseExprChildrenOps', 'traverseNodeChildrenOps',
+--    'traverseSTStmtChildrenOps', 'traverseAccStmtChildrenOps') + sound
+--    'withExtendedScope' \/ 'withSTBlockScope' eliminating duplicated
+--    60-constructor boilerplate across @CSE@, @Fuse@, @Cluster@, and @ILP@.
 module Janus.Tensor.Compile.DagWalk
   ( -- * Kiselyov-Branded Universal DAG Memoization Kernel
     DagRec,
@@ -29,31 +36,55 @@ module Janus.Tensor.Compile.DagWalk
     recExpr,
     recIx,
     DagFoldAlg (..),
+    MemoTag (..),
     runMemoDagNode,
     runMemoDagExpr,
     runMemoDagIx,
 
     -- * Single-Pass Galois `ExprSummary` Analysis
     ExprSummary (..),
+    ExprSummaryCache,
+    emptyExprSummaryCache,
     STCostSummary (..),
     analyzeExprSummary,
     analyzeNodeSummary,
     analyzeIxSummary,
+    analyzeExprSummaryCached,
+    analyzeNodeSummaryCached,
+    analyzeIxSummaryCached,
     analyzeSTProgramCost,
     estimateWhileIters,
+    sixEvalSizeMaybe,
+    sixEvalSizeDefault,
     unOpSpecSafe,
     binOpSpecSafe,
     unOpFlops,
     binOpFlops,
+    ixHasSwap,
+    ixHasStencilOffset,
+    isoHasSwap,
 
     -- * Galois `AffineInterval` Disjoint-Slice Interpreter
     DisjointSlice (..),
     matchRootDisjointSlicesGalois,
 
-    -- * Memoized Maximum Binder / Variable ID Query
+    -- * Memoized Maximum Binder / Variable ID Query & Safe Scope Helpers
     maxBinderIdNode,
     maxBinderIdExpr,
-    maxBinderIdIx,
+    maxBinderIdSTStmts,
+    withExtendedScope,
+    withSTBlockScope,
+
+    -- * Generic One-Layer IR Child Traversals
+    traverseIxExprs,
+    traverseHExprArgs,
+    traverseHNodeArgs,
+    traverseSTSliceExprs,
+    ScopeOps (..),
+    traverseExprChildrenOps,
+    traverseNodeChildrenOps,
+    traverseSTStmtChildrenOps,
+    traverseAccStmtChildrenOps,
   )
 where
 
@@ -66,6 +97,7 @@ import Data.Maybe (fromMaybe)
 import qualified Data.Text as Text
 import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (eqT)
+import Janus.Tensor.Algebra (TensorScalar)
 import Foreign.Storable (Storable (sizeOf))
 import GHC.TypeLits (symbolVal)
 import GHC.TypeNats (natVal)
@@ -74,15 +106,17 @@ import Janus.Tensor.Compile.Algebra.GaloisT
     MemoGT,
     evalMemoGT,
     memoGT,
+    runMemoGTWith,
   )
 import Janus.Tensor.Compile.Algebra.Lattice
   ( AffineForm (..),
-    AffineInterval (..),
-    Interval (..),
+    AffineInterval,
+    Interval (IntClosed, IntEmpty, IntTop),
     Join (..),
     Lower (..),
     MaxPlus (..),
     aiAdd,
+    aiAffine,
     aiConst,
     aiRefineEq,
     aiRefineGe,
@@ -92,10 +126,28 @@ import Janus.Tensor.Compile.Algebra.Lattice
     aiScale,
     aiSub,
     aiVar,
+    intClosed,
     intDisjoint,
     intRange,
+    mkAffineInterval,
   )
-import Janus.Tensor.Foil (Name, VarRole (..), binderId, nameId)
+import Janus.Tensor.Custom (ScalarPrimSpec (..))
+import Janus.Tensor.Foil
+  ( DExt,
+    Distinct,
+    ExtEvidence (..),
+    Name,
+    NameBinder,
+    Scope,
+    VarRole (..),
+    binderExt,
+    binderId,
+    extendScope,
+    nameId,
+    sinkScope,
+    unsafeAdvanceScope,
+    withDistinctExt,
+  )
 import Janus.Tensor.IR
   ( AccumProgram (..),
     AccumStmt (..),
@@ -118,13 +170,47 @@ import Janus.Tensor.IR
     ScalarCmpOp (..),
     ScalarUnOp (..),
     leviCivitaDimAttrKey,
+    mkAnnotateExpr,
+    mkAnnotateNode,
+    mkAssocScan,
+    mkBinOp,
+    mkCast,
+    mkCmp,
+    mkContract,
+    mkFor,
+    mkGuardedAffine,
+    mkIf,
+    mkImagPart,
+    mkIndex,
+    mkIterate,
+    mkKernelCall,
+    mkKernelPrimOut,
+    mkLet,
+    mkMkComplex,
+    mkOrd,
+    mkRawIxPair,
+    mkRawIxTag,
+    mkReadMTab,
+    mkRealPart,
+    mkReduce,
+    mkReindex,
+    mkRunAccum,
+    mkRunST,
+    mkRunSTOut,
+    mkRunSTScalar,
+    mkSTMultiCall,
+    mkScalarPrim,
+    mkScan,
+    mkScatter,
+    mkSelect,
+    mkUnOp,
+    nodeIsClosed,
     rawExprDigest,
     rawIxDigest,
     rawIxShape,
     rawNodeDigest,
   )
 import Janus.Tensor.Index (DimEnv, IxIso (..), SIx (..))
-import Janus.Tensor.Custom (ScalarPrimSpec (..))
 import Janus.Tensor.Types (lookupPrimAttr)
 
 sixEvalSizeMaybe :: DimEnv -> SIx i -> Maybe Int
@@ -174,7 +260,7 @@ data DagFoldAlg s env res m = DagFoldAlg
   }
 
 data MemoTag = TagNode | TagExpr | TagIx
-  deriving stock (Eq, Ord)
+  deriving stock (Eq, Ord, Show)
 
 mkMemoRec ::
   forall s env envKey res m.
@@ -234,10 +320,10 @@ runMemoDagIx envKey alg env root =
 --
 -- * Free variable sets (@esFreeIx@, @esFreeSc@) and ST read sets (@esReadRefs@,
 --   @esReadMTabs@)
--- * Effect & control flags (@esHasRunST@, @esHasReduce@, @esHasMemOrCtrl@)
--- * Speculation safety (@esSpecSafe@: dual meet-flag stored as @esUnsafeSpec = not specSafe@
---   so the whole record is a pure join-semilattice!)
--- * Cost metrics (@esFlops@, @esAstSize@, @esHasExpensiveOp@, @esRegPressure@)
+-- * Effect & control flags (@esHasRunST@, @esHasReduce@, @esHasMemOrCtrl@,
+--   @esUnsafeSpec@, @esHasExpensiveOp@, @esHasWhile@)
+-- * Access pattern flags (@esHasSwap@, @esHasStencil@, @esExtReads@)
+-- * Cost metrics (@esFlops@, @esTranscFlops@, @esAstSize@, @esRegPressure@)
 data ExprSummary = ExprSummary
   { esFreeIx :: !IS.IntSet,
     esFreeSc :: !IS.IntSet,
@@ -249,6 +335,9 @@ data ExprSummary = ExprSummary
     esUnsafeSpec :: !Bool,
     esHasExpensiveOp :: !Bool,
     esHasWhile :: !Bool,
+    esHasSwap :: !Bool,
+    esHasStencil :: !Bool,
+    esExtReads :: !(Map.Map Digest Int),
     esFlops :: !Double,
     esTranscFlops :: !Double,
     esAstSize :: !Int,
@@ -256,9 +345,9 @@ data ExprSummary = ExprSummary
   }
   deriving stock (Eq, Show)
 
--- | Join-semilattice over 'ExprSummary' (pointwise union / OR / max / sum-capped).
--- Note: For exact lattice laws (idempotence!), '(\/)' uses @max@ on cost fields;
--- sequential combination of distinct subexpressions uses 'combineSummary'.
+-- | Join-semilattice over 'ExprSummary' (strictly associative, commutative,
+-- idempotent, with 'lowerBound' identity). Sequential combination of distinct
+-- subexpressions uses 'combineSummary'.
 instance Join ExprSummary where
   a \/ b =
     ExprSummary
@@ -272,6 +361,9 @@ instance Join ExprSummary where
         esUnsafeSpec = esUnsafeSpec a || esUnsafeSpec b,
         esHasExpensiveOp = esHasExpensiveOp a || esHasExpensiveOp b,
         esHasWhile = esHasWhile a || esHasWhile b,
+        esHasSwap = esHasSwap a || esHasSwap b,
+        esHasStencil = esHasStencil a || esHasStencil b,
+        esExtReads = Map.unionWith max (esExtReads a) (esExtReads b),
         esFlops = max (esFlops a) (esFlops b),
         esTranscFlops = max (esTranscFlops a) (esTranscFlops b),
         esAstSize = max (esAstSize a) (esAstSize b),
@@ -291,14 +383,17 @@ instance Lower ExprSummary where
         esUnsafeSpec = False,
         esHasExpensiveOp = False,
         esHasWhile = False,
+        esHasSwap = False,
+        esHasStencil = False,
+        esExtReads = Map.empty,
         esFlops = 0.0,
         esTranscFlops = 0.0,
         esAstSize = 0,
         esRegPressure = lowerBound
       }
 
--- | Combine two sibling subexpression summaries (additive FLOPs/AST, Ershov
--- register pressure, and join-semilattice effect/free-var union).
+-- | Combine two sibling subexpression summaries (additive FLOPs/AST/extReads,
+-- Ershov register pressure, and join-semilattice effect/free-var union).
 combineSummary :: ExprSummary -> ExprSummary -> ExprSummary
 combineSummary a b =
   let rA = case esRegPressure a of NegInf -> 0; MaxPlus x -> x
@@ -315,6 +410,9 @@ combineSummary a b =
           esUnsafeSpec = esUnsafeSpec a || esUnsafeSpec b,
           esHasExpensiveOp = esHasExpensiveOp a || esHasExpensiveOp b,
           esHasWhile = esHasWhile a || esHasWhile b,
+          esHasSwap = esHasSwap a || esHasSwap b,
+          esHasStencil = esHasStencil a || esHasStencil b,
+          esExtReads = Map.unionWith (+) (esExtReads a) (esExtReads b),
           esFlops = esFlops a + esFlops b,
           esTranscFlops = esTranscFlops a + esTranscFlops b,
           esAstSize = min 100000 (esAstSize a + esAstSize b),
@@ -330,6 +428,60 @@ addCost fl ast expOp s =
       esHasExpensiveOp = esHasExpensiveOp s || expOp,
       esRegPressure = esRegPressure s \/ MaxPlus 1
     }
+
+-- | Detect transpose/swap index patterns (single source of truth shared by
+-- @ILP.Estimate@ and @ILP.LoopModel@).
+ixHasSwap :: RawIx n k -> Bool
+ixHasSwap = \case
+  RIxApplyIso iso inner -> isoHasSwap iso || ixHasSwap inner
+  RIxPair a b -> (ixMentionsSnd a && ixMentionsFst b) || ixHasSwap a || ixHasSwap b
+  RIxFst p -> ixHasSwap p
+  RIxSnd p -> ixHasSwap p
+  RIxTag _ a -> ixHasSwap a
+  RIxUntag a -> ixHasSwap a
+  RIxApplyPrism _ a -> ixHasSwap a
+  _ -> False
+  where
+    ixMentionsFst :: RawIx m k' -> Bool
+    ixMentionsFst = \case
+      RIxFst _ -> True
+      RIxPair a b -> ixMentionsFst a || ixMentionsFst b
+      RIxTag _ a -> ixMentionsFst a
+      RIxUntag a -> ixMentionsFst a
+      RIxApplyIso _ a -> ixMentionsFst a
+      RIxApplyPrism _ a -> ixMentionsFst a
+      _ -> False
+    ixMentionsSnd :: RawIx m k' -> Bool
+    ixMentionsSnd = \case
+      RIxSnd _ -> True
+      RIxPair a b -> ixMentionsSnd a || ixMentionsSnd b
+      RIxTag _ a -> ixMentionsSnd a
+      RIxUntag a -> ixMentionsSnd a
+      RIxApplyIso _ a -> ixMentionsSnd a
+      RIxApplyPrism _ a -> ixMentionsSnd a
+      _ -> False
+
+-- | Detect stencil / shifted-offset index patterns.
+ixHasStencilOffset :: RawIx n k -> Bool
+ixHasStencilOffset = \case
+  RIxApplyIso (IsoShift {}) _ -> True
+  RIxFromOrd _ _ -> True
+  RIxPair a b -> ixHasStencilOffset a || ixHasStencilOffset b
+  RIxFst p -> ixHasStencilOffset p
+  RIxSnd p -> ixHasStencilOffset p
+  RIxTag _ a -> ixHasStencilOffset a
+  RIxUntag a -> ixHasStencilOffset a
+  RIxApplyIso _ a -> ixHasStencilOffset a
+  RIxApplyPrism _ a -> ixHasStencilOffset a
+  _ -> False
+
+isoHasSwap :: IxIso i j -> Bool
+isoHasSwap = \case
+  IsoSwap _ _ -> True
+  IsoComp a b -> isoHasSwap a || isoHasSwap b
+  IsoProd a b -> isoHasSwap a || isoHasSwap b
+  IsoSum a b -> isoHasSwap a || isoHasSwap b
+  _ -> False
 
 unOpSpecSafe :: ScalarUnOp a -> Bool
 unOpSpecSafe = \case
@@ -469,9 +621,35 @@ exprSummaryAlg dEnv =
         ERealPart _ x -> addCost 1.0 1 False <$> recExpr rec () x
         EImagPart _ x -> addCost 1.0 1 False <$> recExpr rec () x
         EMkComplex _ r im -> addCost 1.0 1 False <$> (combineSummary <$> recExpr rec () r <*> recExpr rec () im)
-        EIndex _ _ ix -> do
+        EIndex _ nd ix -> do
           six' <- recIx rec () ix
-          pure (addCost 1.0 1 False six' {esHasMemOrCtrl = True})
+          let base =
+                six'
+                  { esHasMemOrCtrl = True,
+                    esHasSwap = esHasSwap six' || ixHasSwap ix,
+                    esHasStencil = esHasStencil six' || ixHasStencilOffset ix,
+                    esExtReads = Map.insertWith (+) (rawNodeDigest nd) 1 (esExtReads six')
+                  }
+          if nodeIsClosed nd
+            then pure (addCost 1.0 1 False base)
+            else do
+              -- Open RawNode inside EIndex: capture its free vars, ST reads, and
+              -- effect/spec-safety flags so CSE/Lift/dead-ELet never drop live
+              -- binders or misclassify side-effecting open targets!
+              snd' <- recNode rec () nd
+              let merged =
+                    base
+                      { esFreeIx = IS.union (esFreeIx base) (esFreeIx snd'),
+                        esFreeSc = IS.union (esFreeSc base) (esFreeSc snd'),
+                        esReadRefs = IS.union (esReadRefs base) (esReadRefs snd'),
+                        esReadMTabs = IS.union (esReadMTabs base) (esReadMTabs snd'),
+                        esHasRunST = esHasRunST base || esHasRunST snd',
+                        esHasReduce = esHasReduce base || esHasReduce snd',
+                        esUnsafeSpec = esUnsafeSpec base || esUnsafeSpec snd',
+                        esHasWhile = esHasWhile base || esHasWhile snd',
+                        esHasExpensiveOp = esHasExpensiveOp base || esHasExpensiveOp snd'
+                      }
+              pure (addCost 1.0 1 False merged)
         EReduce _ _ sh b body -> do
           sb <- recExpr rec () body
           let n = max 1 (sixEvalSizeDefault 8 dEnv sh)
@@ -514,7 +692,7 @@ exprSummaryAlg dEnv =
           six' <- recIx rec () ix
           sb <- recExpr rec () body
           let sb' = sb {esFreeIx = IS.delete (binderId b) (esFreeIx sb)}
-          pure (addCost 2.0 2 False (combineSummary six' sb') {esHasMemOrCtrl = True}),
+          pure (addCost 2.0 2 False (combineSummary six' sb') {esHasMemOrCtrl = True, esHasStencil = True}),
       dfNode = \rec () -> \case
         NInput {} -> pure lowerBound
         NFor _ _ b body -> do
@@ -530,11 +708,25 @@ exprSummaryAlg dEnv =
         NRunST _ _ (STProgram stms _) -> do
           s <- goSTStmts rec stms
           let (locR, locM) = collectSTLocalIds stms
-          pure s {esReadRefs = IS.difference (esReadRefs s) locR, esReadMTabs = IS.difference (esReadMTabs s) locM, esHasRunST = True}
+          pure
+            s
+              { esReadRefs = IS.difference (esReadRefs s) locR,
+                esReadMTabs = IS.difference (esReadMTabs s) locM,
+                esHasRunST = True,
+                esHasMemOrCtrl = True,
+                esUnsafeSpec = True
+              }
         NRunSTOut _ (STMultiCall _ stms _) _ -> do
           s <- goSTStmts rec stms
           let (locR, locM) = collectSTLocalIds stms
-          pure s {esReadRefs = IS.difference (esReadRefs s) locR, esReadMTabs = IS.difference (esReadMTabs s) locM, esHasRunST = True}
+          pure
+            s
+              { esReadRefs = IS.difference (esReadRefs s) locR,
+                esReadMTabs = IS.difference (esReadMTabs s) locM,
+                esHasRunST = True,
+                esHasMemOrCtrl = True,
+                esUnsafeSpec = True
+              }
         NScan _ _ initE xs bC bX stepE -> do
           si <- recExpr rec () initE
           sx <- recNode rec () xs
@@ -545,7 +737,11 @@ exprSummaryAlg dEnv =
         NContract _ _ spec ->
           foldl' combineSummary lowerBound <$> mapM (\(ContractOperand n _) -> recNode rec () n) (csOperands spec)
         NKernelPrim _ call _ -> goHNodes rec (kcArgs call)
-        NIterate _ _ ctxs _ _ initN _ -> combineSummary <$> goHNodes rec ctxs <*> recNode rec () initN
+        NIterate _ _ ctxs _ _ initN stepBody -> do
+          sCtx <- goHNodes rec ctxs
+          sInit <- recNode rec () initN
+          sBody <- recNode rec () stepBody
+          pure (combineSummary sCtx (combineSummary sInit sBody))
         NAnnotate _ _ inner -> recNode rec () inner
     }
   where
@@ -604,15 +800,19 @@ exprSummaryAlg dEnv =
     goSTStmts rec = fmap (foldl' combineSummary lowerBound) . mapM goS
       where
         goSlice :: STMTabSlice n a -> MemoGT (MemoTag, Digest, ()) ExprSummary GaloisId ExprSummary
-        goSlice sl =
-          foldl' combineSummary lowerBound
-            <$> mapM (recExpr rec ()) [smsRowOff sl, smsColOff sl, smsRows sl, smsCols sl, smsRowStride sl]
+        goSlice sl = do
+          s <-
+            foldl' combineSummary lowerBound
+              <$> mapM (recExpr rec ()) [smsRowOff sl, smsColOff sl, smsRows sl, smsCols sl, smsRowStride sl]
+          pure s {esReadMTabs = IS.insert (nameId (smsTabId sl)) (esReadMTabs s), esHasMemOrCtrl = True}
         goS = \case
           STNewRef _ e -> recExpr rec () e
           STWriteRef _ e -> recExpr rec () e
           STNewMTab _ _ n -> recNode rec () n
           STWriteMTab _ _ ix e -> combineSummary <$> recIx rec () ix <*> recExpr rec () e
-          STAtomicAddMTab _ _ ix e -> combineSummary <$> recIx rec () ix <*> recExpr rec () e
+          STAtomicAddMTab t _ ix e -> do
+            s <- combineSummary <$> recIx rec () ix <*> recExpr rec () e
+            pure s {esReadMTabs = IS.insert (nameId t) (esReadMTabs s), esHasMemOrCtrl = True}
           STFor sh b body -> do
             s <- goSTStmts rec body
             let n = fromIntegral (max 1 (sixEvalSizeDefault 8 dEnv sh)) :: Double
@@ -652,31 +852,76 @@ exprSummaryAlg dEnv =
                 fl = max 64.0 (2.0 * triF * mDim * nDim * kDim)
             pure (addCost fl 4 True (combineSummary a (combineSummary b c)))
 
--- | Extract a positive constant bound from a scalar expression if statically known.
-extractConstDouble :: forall m a. DimEnv -> IM.IntMap Double -> RawExpr m a -> Maybe Double
-extractConstDouble dEnv scEnv = go
-  where
-    go :: forall b. RawExpr m b -> Maybe Double
-    go = \case
-      EAnnotate _ _ x -> go x
-      ECast _ x -> go x
-      ELit _ (v :: b)
-        | Just Refl <- eqT @b @Int64 -> Just (fromIntegral v)
-        | Just Refl <- eqT @b @Int32 -> Just (fromIntegral v)
-        | Just Refl <- eqT @b @Double -> Just v
-        | Just Refl <- eqT @b @Float -> Just (realToFrac v)
-        | otherwise -> Nothing
-      EShapeSize _ sh -> fromIntegral <$> sixEvalSizeMaybe dEnv sh
-      EScalarVar _ v _ -> IM.lookup (nameId v) scEnv
-      EUnOp _ UNeg x -> negate <$> go x
-      EBinOp _ BAdd x y -> (+) <$> go x <*> go y
-      EBinOp _ BSub x y -> (-) <$> go x <*> go y
-      EBinOp _ BMul x y -> (*) <$> go x <*> go y
-      _ -> Nothing
+-- | Persistent cache for repeated 'analyzeExprSummaryCached' queries (e.g.,
+-- across a whole CSE pass without re-walking shared sub-DAGs).
+newtype ExprSummaryCache = ExprSummaryCache (Map.Map (MemoTag, Digest, ()) ExprSummary)
 
--- | Resolve the effective boolean loop condition of an 'STWhile'. When
--- emitted by 'whileSTM', the header condition is @EReadSTRef condRef@ and the
--- real exit predicate is written into @condRef@ at the end of @body@.
+emptyExprSummaryCache :: ExprSummaryCache
+emptyExprSummaryCache = ExprSummaryCache Map.empty
+{-# INLINE emptyExprSummaryCache #-}
+
+analyzeExprSummaryCached :: DimEnv -> ExprSummaryCache -> RawExpr n a -> (ExprSummary, ExprSummaryCache)
+analyzeExprSummaryCached dEnv (ExprSummaryCache tbl) e =
+  let (res, tbl') = runGaloisId (runMemoGTWith tbl (recExpr (mkMemoRec id (exprSummaryAlg dEnv)) () e))
+   in (res, ExprSummaryCache tbl')
+
+analyzeNodeSummaryCached :: DimEnv -> ExprSummaryCache -> RawNode n i a -> (ExprSummary, ExprSummaryCache)
+analyzeNodeSummaryCached dEnv (ExprSummaryCache tbl) n =
+  let (res, tbl') = runGaloisId (runMemoGTWith tbl (recNode (mkMemoRec id (exprSummaryAlg dEnv)) () n))
+   in (res, ExprSummaryCache tbl')
+
+analyzeIxSummaryCached :: DimEnv -> ExprSummaryCache -> RawIx n i -> (ExprSummary, ExprSummaryCache)
+analyzeIxSummaryCached dEnv (ExprSummaryCache tbl) ix =
+  let (res, tbl') = runGaloisId (runMemoGTWith tbl (recIx (mkMemoRec id (exprSummaryAlg dEnv)) () ix))
+   in (res, ExprSummaryCache tbl')
+
+analyzeExprSummary :: DimEnv -> RawExpr n a -> ExprSummary
+analyzeExprSummary dEnv e = runGaloisId (runMemoDagExpr id (exprSummaryAlg dEnv) () e)
+
+analyzeNodeSummary :: DimEnv -> RawNode n i a -> ExprSummary
+analyzeNodeSummary dEnv n = runGaloisId (runMemoDagNode id (exprSummaryAlg dEnv) () n)
+
+analyzeIxSummary :: DimEnv -> RawIx n i -> ExprSummary
+analyzeIxSummary dEnv ix = runGaloisId (runMemoDagIx id (exprSummaryAlg dEnv) () ix)
+
+-- | Memoized extraction of a static numeric constant from a scalar expression.
+extractConstDouble :: forall m a. DimEnv -> IM.IntMap Double -> RawExpr m a -> Maybe Double
+extractConstDouble dEnv scEnv e0 = fst (go Map.empty e0)
+  where
+    go :: forall b. Map.Map Digest (Maybe Double) -> RawExpr m b -> (Maybe Double, Map.Map Digest (Maybe Double))
+    go !memo expr =
+      let d = rawExprDigest expr
+       in case Map.lookup d memo of
+            Just hit -> (hit, memo)
+            Nothing ->
+              let (res, memo') = case expr of
+                    EAnnotate _ _ x -> go memo x
+                    ECast _ x -> go memo x
+                    ELit _ (v :: b)
+                      | Just Refl <- eqT @b @Int64 -> (Just (fromIntegral v), memo)
+                      | Just Refl <- eqT @b @Int32 -> (Just (fromIntegral v), memo)
+                      | Just Refl <- eqT @b @Double -> (Just v, memo)
+                      | Just Refl <- eqT @b @Float -> (Just (realToFrac v), memo)
+                      | otherwise -> (Nothing, memo)
+                    EShapeSize _ sh -> (fromIntegral <$> sixEvalSizeMaybe dEnv sh, memo)
+                    EScalarVar _ v _ -> (IM.lookup (nameId v) scEnv, memo)
+                    EUnOp _ UNeg x -> let (r, m1) = go memo x in (negate <$> r, m1)
+                    EBinOp _ BAdd x y ->
+                      let (rx, m1) = go memo x
+                          (ry, m2) = go m1 y
+                       in ((+) <$> rx <*> ry, m2)
+                    EBinOp _ BSub x y ->
+                      let (rx, m1) = go memo x
+                          (ry, m2) = go m1 y
+                       in ((-) <$> rx <*> ry, m2)
+                    EBinOp _ BMul x y ->
+                      let (rx, m1) = go memo x
+                          (ry, m2) = go m1 y
+                       in ((*) <$> rx <*> ry, m2)
+                    _ -> (Nothing, memo)
+               in (res, Map.insert d res memo')
+
+-- | Resolve the effective boolean loop condition of an 'STWhile'.
 resolveWhileCond :: RawExpr n Bool -> [STStmt n] -> RawExpr n Bool
 resolveWhileCond cond0 body =
   case unwrapRef cond0 of
@@ -693,9 +938,7 @@ resolveWhileCond cond0 body =
       _ -> Nothing
 
 -- | Estimate expected trip count of an 'STWhile' loop by inspecting bounded
--- counter comparisons (e.g. @z2 < 4.0 && iter < 1000@ -> ~250 iters).
--- Prefers direct variable/ref counter comparisons over compound arithmetic
--- escape thresholds (like @zr*zr + zi*zi < 4.0@).
+-- counter comparisons.
 estimateWhileIters :: DimEnv -> RawExpr n Bool -> Double
 estimateWhileIters dEnv cond0 =
   case extractBound IM.empty cond0 of
@@ -711,7 +954,6 @@ estimateWhileIters dEnv cond0 =
       EReadSTRef {} -> True
       _ -> False
 
-    -- Returns (bound, isDirectCounterCmp, hasEarlyExitConjunct)
     extractBound :: IM.IntMap Double -> RawExpr m Bool -> (Maybe Double, Bool, Bool)
     extractBound scEnv = \case
       EAnnotate _ _ x -> extractBound scEnv x
@@ -740,93 +982,133 @@ estimateWhileIters dEnv cond0 =
           _ -> (Nothing, False, False)
       _ -> (Nothing, False, False)
 
--- | Approximate integer expression evaluator using 'DimEnv', scalar/index
--- loop variables (@varVals@), and mutable 'STNewRef' bindings (@refVals@).
--- Evaluates 'ESelect' with integer comparisons accurately (e.g. @minI64@).
+-- | Memoized approximate integer expression evaluator using 'DimEnv',
+-- scalar/index loop variables (@varVals@), and mutable 'STNewRef' bindings.
 evalIntExprApprox :: DimEnv -> IM.IntMap Double -> RawExpr n Int64 -> Double
 evalIntExprApprox dEnv varVals = evalIntExprApproxWithRefs dEnv varVals IM.empty
 
 evalIntExprApproxWithRefs :: DimEnv -> IM.IntMap Double -> IM.IntMap Double -> RawExpr n Int64 -> Double
-evalIntExprApproxWithRefs dEnv varVals refVals = goI
+evalIntExprApproxWithRefs dEnv varVals0 refVals expr0 = fst (goI varVals0 Map.empty expr0)
   where
-    goI :: RawExpr m Int64 -> Double
-    goI = \case
-      EAnnotate _ _ x -> goI x
-      ELit _ k -> fromIntegral k
-      EShapeSize _ sh -> fromIntegral (max 1 (sixEvalSizeDefault 16 dEnv sh))
-      EScalarVar _ v _ -> IM.findWithDefault 16.0 (nameId v) varVals
-      EReadSTRef _ r -> IM.findWithDefault 0.0 (nameId r) refVals
-      EOrd _ ix -> goIx ix
-      EUnOp _ UNeg x -> negate (goI x)
-      EBinOp _ BAdd x y -> goI x + goI y
-      EBinOp _ BSub x y -> goI x - goI y
-      EBinOp _ BMul x y -> goI x * goI y
-      EBinOp _ BQuot x y ->
-        let d = goI y
-         in if abs d > 1.0e-6 then goI x / d else goI x
-      EBinOp _ BRem x y ->
-        let d = max 1.0 (abs (goI y))
-         in min (abs (goI x)) (0.5 * d)
-      ESelect _ cond t f ->
-        case evalBoolApprox cond of
-          Just True -> goI t
-          Just False -> goI f
-          Nothing -> 0.5 * (goI t + goI f)
-      EIf _ cond t f ->
-        case evalBoolApprox cond of
-          Just True -> goI t
-          Just False -> goI f
-          Nothing -> 0.5 * (goI t + goI f)
-      ELet _ b (rhs :: RawExpr m rTy) body ->
-        let vv' = case eqT @rTy @Int64 of
-              Just Refl -> IM.insert (binderId b) (goI rhs) varVals
-              Nothing -> varVals
-         in evalIntExprApproxWithRefs dEnv vv' refVals body
-      _ -> 16.0
+    goI :: forall m. IM.IntMap Double -> Map.Map Digest Double -> RawExpr m Int64 -> (Double, Map.Map Digest Double)
+    goI vv !memo expr =
+      let d = rawExprDigest expr
+       in case Map.lookup d memo of
+            Just hit -> (hit, memo)
+            Nothing ->
+              let (res, memo') = case expr of
+                    EAnnotate _ _ x -> goI vv memo x
+                    ELit _ k -> (fromIntegral k, memo)
+                    EShapeSize _ sh -> (fromIntegral (max 1 (sixEvalSizeDefault 16 dEnv sh)), memo)
+                    EScalarVar _ v _ -> (IM.findWithDefault 16.0 (nameId v) vv, memo)
+                    EReadSTRef _ r -> (IM.findWithDefault 0.0 (nameId r) refVals, memo)
+                    EOrd _ ix -> goIx vv memo ix
+                    EUnOp _ UNeg x -> let (v, m1) = goI vv memo x in (negate v, m1)
+                    EBinOp _ BAdd x y ->
+                      let (vx, m1) = goI vv memo x
+                          (vy, m2) = goI vv m1 y
+                       in (vx + vy, m2)
+                    EBinOp _ BSub x y ->
+                      let (vx, m1) = goI vv memo x
+                          (vy, m2) = goI vv m1 y
+                       in (vx - vy, m2)
+                    EBinOp _ BMul x y ->
+                      let (vx, m1) = goI vv memo x
+                          (vy, m2) = goI vv m1 y
+                       in (vx * vy, m2)
+                    EBinOp _ BQuot x y ->
+                      let (vx, m1) = goI vv memo x
+                          (vy, m2) = goI vv m1 y
+                       in (if abs vy > 1.0e-6 then vx / vy else vx, m2)
+                    EBinOp _ BRem x y ->
+                      let (vx, m1) = goI vv memo x
+                          (vy, m2) = goI vv m1 y
+                          dv = max 1.0 (abs vy)
+                       in (min (abs vx) (0.5 * dv), m2)
+                    ESelect _ cond t f ->
+                      let (mb, m1) = evalBoolApprox vv memo cond
+                       in case mb of
+                            Just True -> goI vv m1 t
+                            Just False -> goI vv m1 f
+                            Nothing ->
+                              let (vt, m2) = goI vv m1 t
+                                  (vf, m3) = goI vv m2 f
+                               in (0.5 * (vt + vf), m3)
+                    EIf _ cond t f ->
+                      let (mb, m1) = evalBoolApprox vv memo cond
+                       in case mb of
+                            Just True -> goI vv m1 t
+                            Just False -> goI vv m1 f
+                            Nothing ->
+                              let (vt, m2) = goI vv m1 t
+                                  (vf, m3) = goI vv m2 f
+                               in (0.5 * (vt + vf), m3)
+                    ELet _ b (rhs :: RawExpr m rTy) body ->
+                      case eqT @rTy @Int64 of
+                        Just Refl ->
+                          let (vr, m1) = goI vv memo rhs
+                              vv' = IM.insert (binderId b) vr vv
+                              -- Fresh memo under extended vv' so binder shadowing stays sound
+                              (vb, _) = goI vv' Map.empty body
+                           in (vb, m1)
+                        Nothing -> goI vv memo body
+                    _ -> (16.0, memo)
+               in (res, Map.insert d res memo')
 
-    evalBoolApprox :: forall m. RawExpr m Bool -> Maybe Bool
-    evalBoolApprox = \case
-      EAnnotate _ _ x -> evalBoolApprox x
-      ELit _ b -> Just b
+    evalBoolApprox :: forall m. IM.IntMap Double -> Map.Map Digest Double -> RawExpr m Bool -> (Maybe Bool, Map.Map Digest Double)
+    evalBoolApprox vv !memo = \case
+      EAnnotate _ _ x -> evalBoolApprox vv memo x
+      ELit _ b -> (Just b, memo)
       ECmp _ op (l :: RawExpr m b) (r :: RawExpr m b)
         | Just Refl <- eqT @b @Int64 ->
-            let lv = goI l
-                rv = goI r
-             in Just $ case op of
+            let (lv, m1) = goI vv memo l
+                (rv, m2) = goI vv m1 r
+                ans = case op of
                   CEq -> abs (lv - rv) < 0.5
                   CNe -> abs (lv - rv) >= 0.5
                   CLt -> lv < rv
                   CLe -> lv <= rv
                   CGt -> lv > rv
                   CGe -> lv >= rv
-      EBinOp _ BAnd a b -> (&&) <$> evalBoolApprox a <*> evalBoolApprox b
-      EBinOp _ BOr a b -> (||) <$> evalBoolApprox a <*> evalBoolApprox b
-      EUnOp _ UNot a -> not <$> evalBoolApprox a
-      _ -> Nothing
+             in (Just ans, m2)
+      EBinOp _ BAnd a b ->
+        let (ra, m1) = evalBoolApprox vv memo a
+            (rb, m2) = evalBoolApprox vv m1 b
+         in ((&&) <$> ra <*> rb, m2)
+      EBinOp _ BOr a b ->
+        let (ra, m1) = evalBoolApprox vv memo a
+            (rb, m2) = evalBoolApprox vv m1 b
+         in ((||) <$> ra <*> rb, m2)
+      EUnOp _ UNot a ->
+        let (ra, m1) = evalBoolApprox vv memo a
+         in (not <$> ra, m1)
+      _ -> (Nothing, memo)
 
-    goIx :: RawIx m k -> Double
-    goIx = \case
-      RIxVar v _ -> IM.findWithDefault 8.0 (nameId v) varVals
-      RIxConst c _ -> fromIntegral c
+    goIx :: forall m k. IM.IntMap Double -> Map.Map Digest Double -> RawIx m k -> (Double, Map.Map Digest Double)
+    goIx vv !memo = \case
+      RIxVar v _ -> (IM.findWithDefault 8.0 (nameId v) vv, memo)
+      RIxConst c _ -> (fromIntegral c, memo)
       RIxPair a b ->
         let nB = fromIntegral (max 1 (sixEvalSizeDefault 16 dEnv (rawIxShape b)))
-         in goIx a * nB + goIx b
+            (va, m1) = goIx vv memo a
+            (vb, m2) = goIx vv m1 b
+         in (va * nB + vb, m2)
       RIxFst p ->
         let nSnd = fromIntegral (max 1 (sixEvalSizeDefault 16 dEnv (rawIxShape p)))
-         in goIx p / max 1.0 (sqrt nSnd)
-      RIxSnd p -> goIx p
-      RIxInL _ a -> goIx a
-      RIxInR sa b -> fromIntegral (max 0 (sixEvalSizeDefault 0 dEnv sa)) + goIx b
-      RIxTag _ a -> goIx a
-      RIxUntag a -> goIx a
-      RIxApplyIso _ a -> goIx a
-      RIxApplyPrism _ a -> goIx a
-      RIxFromOrd _ e -> goI e
+            (vp, m1) = goIx vv memo p
+         in (vp / max 1.0 (sqrt nSnd), m1)
+      RIxSnd p -> goIx vv memo p
+      RIxInL _ a -> goIx vv memo a
+      RIxInR sa b ->
+        let (vb, m1) = goIx vv memo b
+         in (fromIntegral (max 0 (sixEvalSizeDefault 0 dEnv sa)) + vb, m1)
+      RIxTag _ a -> goIx vv memo a
+      RIxUntag a -> goIx vv memo a
+      RIxApplyIso _ a -> goIx vv memo a
+      RIxApplyPrism _ a -> goIx vv memo a
+      RIxFromOrd _ e -> goI vv memo e
 
--- | Structured cost breakdown for a 'STProgram' ('NRunST' / 'NRunSTOut'),
--- separating BLIS-accelerated 'STContractUpdate' FLOPs, general parallel
--- ('STParFor'/'STReduce') FLOPs, serial scalar ('STFor'/panel) FLOPs,
--- transcendental FLOPs, memory traffic, and internal cooperative sync barriers.
+-- | Structured cost breakdown for a 'STProgram' ('NRunST' / 'NRunSTOut').
 data STCostSummary = STCostSummary
   { stBlisFlops :: !Double,
     stParFlops :: !Double,
@@ -871,28 +1153,27 @@ scaleSTCost k s =
       stHasWhile = stHasWhile s
     }
 
--- | Analyze an 'STStmt' list to separate BLIS-accelerated 'STContractUpdate',
--- parallel work ('STParFor', 'STReduce'), and serial work ('STFor' / panel
--- 'forRangeST' loops), while tracking 'STNewRef' integer bindings (such as
--- @letValST@ and @forRangeST@ loop counters) and integrating outer loops via
--- 2-point Gauss-Legendre quadrature (exact for cubic Cholesky/LU/QR/TRSM).
+-- | Analyze an 'STStmt' list with a shared 'ExprSummaryCache' (updating @rEnv@
+-- on 'STWriteRef' and accounting for 'STNewMTab' initializer node costs).
 analyzeSTProgramCost :: DimEnv -> Int -> [STStmt n] -> STCostSummary
 analyzeSTProgramCost dEnv defaultElemBytes stms0 =
-  fst (goList False (0 :: Int) IM.empty IM.empty stms0)
+  let (cost, _, _) = goList False (0 :: Int) IM.empty IM.empty emptyExprSummaryCache stms0
+   in cost
   where
     ebDefault = fromIntegral (max 1 defaultElemBytes) :: Double
 
-    exprCost :: Bool -> RawExpr m a -> STCostSummary
-    exprCost inPar e =
-      let s = analyzeExprSummary dEnv e
+    exprCost :: Bool -> ExprSummaryCache -> RawExpr m a -> (STCostSummary, ExprSummaryCache)
+    exprCost inPar cache e =
+      let (s, cache') = analyzeExprSummaryCached dEnv cache e
           fl = esFlops s
           tr = esTranscFlops s
           memB = fromIntegral (IS.size (esReadMTabs s)) * ebDefault
-       in if inPar
-            then emptySTCost {stParFlops = fl, stParTranscFlops = tr, stMemBytes = memB, stHasWhile = esHasWhile s}
-            else emptySTCost {stSerialFlops = fl, stSerialTranscFlops = tr, stSerialSteps = if fl > 0 then 1.0 else 0.0, stMemBytes = memB, stHasWhile = esHasWhile s}
+          c =
+            if inPar
+              then emptySTCost {stParFlops = fl, stParTranscFlops = tr, stMemBytes = memB, stHasWhile = esHasWhile s}
+              else emptySTCost {stSerialFlops = fl, stSerialTranscFlops = tr, stSerialSteps = if fl > 0 then 1.0 else 0.0, stMemBytes = memB, stHasWhile = esHasWhile s}
+       in (c, cache')
 
-    -- Recognize the @forRangeST lo hi@ pattern: @STWhile (EReadSTRef r < hi)@
     matchForRangeCond :: forall m. RawExpr m Bool -> Maybe (Int, RawExpr m Int64, Bool)
     matchForRangeCond = \case
       EAnnotate _ _ x -> matchForRangeCond x
@@ -912,98 +1193,133 @@ analyzeSTProgramCost dEnv defaultElemBytes stms0 =
           EReadSTRef _ r -> Just (nameId r)
           _ -> Nothing
 
-    goList :: Bool -> Int -> IM.IntMap Double -> IM.IntMap Double -> [STStmt m] -> (STCostSummary, IM.IntMap Double)
+    goList ::
+      Bool ->
+      Int ->
+      IM.IntMap Double ->
+      IM.IntMap Double ->
+      ExprSummaryCache ->
+      [STStmt m] ->
+      (STCostSummary, IM.IntMap Double, ExprSummaryCache)
     goList inPar depth vEnv = go emptySTCost
       where
-        go !acc !rEnv [] = (acc, rEnv)
-        go !acc !rEnv (st : rest) =
-          let (c, rEnv') = goStmt inPar depth vEnv rEnv st
-           in go (addSTCost acc c) rEnv' rest
+        go !acc !rEnv !cache [] = (acc, rEnv, cache)
+        go !acc !rEnv !cache (st : rest) =
+          let (c, rEnv', cache') = goStmt inPar depth vEnv rEnv cache st
+           in go (addSTCost acc c) rEnv' cache' rest
 
-    goStmt :: Bool -> Int -> IM.IntMap Double -> IM.IntMap Double -> STStmt m -> (STCostSummary, IM.IntMap Double)
-    goStmt inPar depth vEnv rEnv = \case
+    goStmt ::
+      Bool ->
+      Int ->
+      IM.IntMap Double ->
+      IM.IntMap Double ->
+      ExprSummaryCache ->
+      STStmt m ->
+      (STCostSummary, IM.IntMap Double, ExprSummaryCache)
+    goStmt inPar depth vEnv rEnv cache = \case
       STNewRef r (e :: RawExpr m b) ->
-        let c = exprCost inPar e
+        let (c, cache') = exprCost inPar cache e
             rEnv' = case eqT @b @Int64 of
               Just Refl ->
                 let val = evalIntExprApproxWithRefs dEnv vEnv rEnv e
                  in IM.insert (nameId r) val rEnv
               Nothing -> rEnv
-         in (c, rEnv')
-      STWriteRef _ e -> (exprCost inPar e, rEnv)
-      STNewMTab _ sh (_ :: RawNode m j b) ->
+         in (c, rEnv', cache')
+      STWriteRef r (e :: RawExpr m b) ->
+        let (c, cache') = exprCost inPar cache e
+            rEnv' = case eqT @b @Int64 of
+              Just Refl ->
+                let val = evalIntExprApproxWithRefs dEnv vEnv rEnv e
+                 in IM.insert (nameId r) val rEnv
+              Nothing -> IM.delete (nameId r) rEnv
+         in (c, rEnv', cache')
+      STNewMTab _ sh (initN :: RawNode m j b) ->
         let n = fromIntegral (max 1 (sixEvalSizeDefault 16 dEnv sh))
             eb = fromIntegral (sizeOf (undefined :: b))
-         in (emptySTCost {stMemBytes = 2.0 * n * eb, stNumBarriers = if inPar then 0.0 else 1.0}, rEnv)
+            (sInit, cache') = analyzeNodeSummaryCached dEnv cache initN
+            initFl = n * esFlops sInit
+            initTr = n * esTranscFlops sInit
+            c =
+              if inPar
+                then
+                  emptySTCost
+                    { stParFlops = initFl,
+                      stParTranscFlops = initTr,
+                      stMemBytes = 2.0 * n * eb,
+                      stHasWhile = esHasWhile sInit
+                    }
+                else
+                  emptySTCost
+                    { stParFlops = initFl,
+                      stParTranscFlops = initTr,
+                      stMemBytes = 2.0 * n * eb,
+                      stNumBarriers = 1.0,
+                      stHasWhile = esHasWhile sInit
+                    }
+         in (c, rEnv, cache')
       STWriteMTab _ _ _ (e :: RawExpr m b) ->
-        let c = exprCost inPar e
+        let (c, cache') = exprCost inPar cache e
             eb = fromIntegral (sizeOf (undefined :: b))
-         in (c {stMemBytes = stMemBytes c + eb}, rEnv)
+         in (c {stMemBytes = stMemBytes c + eb}, rEnv, cache')
       STAtomicAddMTab _ _ _ (e :: RawExpr m b) ->
-        let c = exprCost inPar e
+        let (c, cache') = exprCost inPar cache e
             eb = fromIntegral (sizeOf (undefined :: b))
-         in (c {stMemBytes = stMemBytes c + 2.0 * eb}, rEnv)
+         in (c {stMemBytes = stMemBytes c + 2.0 * eb}, rEnv, cache')
       STFor sh b body ->
         let nInt = max 1 (sixEvalSizeDefault 8 dEnv sh)
             n = fromIntegral nInt :: Double
             bid = binderId b
-            res =
+            (res, cache') =
               if not inPar && depth == 0 && nInt >= 4
                 then
                   let x1 = 0.2113248654 * (n - 1.0)
                       x2 = 0.7886751346 * (n - 1.0)
-                      (c1, _) = goList False (depth + 1) (IM.insert bid x1 vEnv) rEnv body
-                      (c2, _) = goList False (depth + 1) (IM.insert bid x2 vEnv) rEnv body
-                   in scaleSTCost (0.5 * n) (addSTCost c1 c2)
+                      (c1, _, cache1) = goList False (depth + 1) (IM.insert bid x1 vEnv) rEnv cache body
+                      (c2, _, cache2) = goList False (depth + 1) (IM.insert bid x2 vEnv) rEnv cache1 body
+                   in (scaleSTCost (0.5 * n) (addSTCost c1 c2), cache2)
                 else
                   let mid = 0.5 * max 0.0 (n - 1.0)
-                      (cBody, _) = goList inPar (depth + 1) (IM.insert bid mid vEnv) rEnv body
-                   in scaleSTCost n cBody
-         in (res, rEnv)
+                      (cBody, _, cache1) = goList inPar (depth + 1) (IM.insert bid mid vEnv) rEnv cache body
+                   in (scaleSTCost n cBody, cache1)
+         in (res, rEnv, cache')
       STParFor sh b body ->
         let n = fromIntegral (max 1 (sixEvalSizeDefault 8 dEnv sh)) :: Double
             mid = 0.5 * max 0.0 (n - 1.0)
-            (cBody, _) = goList True (depth + 1) (IM.insert (binderId b) mid vEnv) rEnv body
+            (cBody, _, cache') = goList True (depth + 1) (IM.insert (binderId b) mid vEnv) rEnv cache body
             scaled = scaleSTCost n cBody
             bar = if inPar then 0.0 else 1.0
-         in (scaled {stNumBarriers = stNumBarriers scaled + bar}, rEnv)
+         in (scaled {stNumBarriers = stNumBarriers scaled + bar}, rEnv, cache')
       STWhile c body ->
         case matchForRangeCond c of
           Just (rid, hiE, isIncl) ->
             let lo = IM.findWithDefault 0.0 rid rEnv
                 hi = evalIntExprApproxWithRefs dEnv vEnv rEnv hiE + if isIncl then 1.0 else 0.0
                 trip = max 0.0 (hi - lo)
-                cCond = exprCost inPar c
-                res
-                  | trip <= 0.0 = cCond
+                (cCond, cache0) = exprCost inPar cache c
+                (res, cache')
+                  | trip <= 0.0 = (cCond, cache0)
                   | not inPar && depth == 0 && trip >= 2.0 =
-                      -- 2-point Gauss-Legendre quadrature over [lo, hi-1]: exact for cubic blocked linalg!
                       let x1 = lo + 0.2113248654 * max 0.0 (trip - 1.0)
                           x2 = lo + 0.7886751346 * max 0.0 (trip - 1.0)
-                          (c1, _) = goList False (depth + 1) vEnv (IM.insert rid x1 rEnv) body
-                          (c2, _) = goList False (depth + 1) vEnv (IM.insert rid x2 rEnv) body
-                       in scaleSTCost (0.5 * trip) (addSTCost (addSTCost cCond c1) (addSTCost cCond c2))
+                          (c1, _, cache1) = goList False (depth + 1) vEnv (IM.insert rid x1 rEnv) cache0 body
+                          (c2, _, cache2) = goList False (depth + 1) vEnv (IM.insert rid x2 rEnv) cache1 body
+                       in (scaleSTCost (0.5 * trip) (addSTCost (addSTCost cCond c1) (addSTCost cCond c2)), cache2)
                   | otherwise =
                       let mid = lo + 0.5 * max 0.0 (trip - 1.0)
-                          (cBody, _) = goList inPar (depth + 1) vEnv (IM.insert rid mid rEnv) body
+                          (cBody, _, cache1) = goList inPar (depth + 1) vEnv (IM.insert rid mid rEnv) cache0 body
                           scaled = scaleSTCost trip (addSTCost cCond cBody)
-                       in scaled {stHasWhile = stHasWhile scaled || inPar}
-             in (res, IM.insert rid hi rEnv)
+                       in (scaled {stHasWhile = stHasWhile scaled || inPar}, cache1)
+             in (res, IM.insert rid hi rEnv, cache')
           Nothing ->
-            -- General data-dependent while loop:
-            --   * Uniform outer @whileTabWith@ (not inPar): typically converges
-            --     in a small number of steps (e.g. CFL sub-steps) with ZERO warp
-            --     divergence -> do NOT set stHasWhile!
-            --   * Per-thread divergent @STWhile@ inside @STParFor@ (inPar): set stHasWhile = True.
             let rawIters = estimateWhileIters dEnv (resolveWhileCond c body)
                 iters = if inPar then rawIters else min 8.0 rawIters
-                cCond = exprCost inPar c
-                (cBody, _) = goList inPar (depth + 1) vEnv rEnv body
+                (cCond, cache0) = exprCost inPar cache c
+                (cBody, _, cache1) = goList inPar (depth + 1) vEnv rEnv cache0 body
                 scaled = scaleSTCost iters (addSTCost cCond cBody)
-             in (scaled {stHasWhile = stHasWhile scaled || inPar}, rEnv)
+             in (scaled {stHasWhile = stHasWhile scaled || inPar}, rEnv, cache1)
       STWhen c body ->
-        let cCond = exprCost inPar c
-            (cBody, _) = goList inPar depth vEnv rEnv body
+        let (cCond, cache0) = exprCost inPar cache c
+            (cBody, _, cache1) = goList inPar depth vEnv rEnv cache0 body
             prob = case c of
               ECmp _ op (l :: RawExpr m b) (r :: RawExpr m b)
                 | Just Refl <- eqT @b @Int64 ->
@@ -1019,12 +1335,12 @@ analyzeSTProgramCost dEnv defaultElemBytes stms0 =
                      in if ok then 1.0 else 0.0
                 | op `elem` [CLt, CLe, CGt, CGe] -> 0.5
               _ -> 0.75
-         in (addSTCost cCond (scaleSTCost prob cBody), rEnv)
+         in (addSTCost cCond (scaleSTCost prob cBody), rEnv, cache1)
       STReduce _ sh _b body _ ->
         let n = fromIntegral (max 1 (sixEvalSizeDefault 8 dEnv sh)) :: Double
-            cBody = exprCost True body
+            (cBody, cache') = exprCost True cache body
             scaled = scaleSTCost n (cBody {stParFlops = max 1.0 (stParFlops cBody + 1.0)})
-         in (scaled {stNumBarriers = stNumBarriers scaled + (if inPar then 0.0 else 1.0)}, rEnv)
+         in (scaled {stNumBarriers = stNumBarriers scaled + (if inPar then 0.0 else 1.0)}, rEnv, cache')
       STContractUpdate _ _ (sA :: STMTabSlice m b) _sB sC triMask ->
         let mDim = max 0.0 (evalIntExprApproxWithRefs dEnv vEnv rEnv (smsRows sC))
             nDim = max 0.0 (evalIntExprApproxWithRefs dEnv vEnv rEnv (smsCols sC))
@@ -1033,7 +1349,6 @@ analyzeSTProgramCost dEnv defaultElemBytes stms0 =
             triF = if triMask == STTriNone then 1.0 else 0.5
             fl = 2.0 * triF * mDim * nDim * kDim
             ioB = (mDim * kDim + kDim * nDim + 2.0 * triF * mDim * nDim) * eb
-            -- Blocked SYRK/GEMM over sub-blocks of size ~48 introduces internal sync barriers
             subBlks = max 1.0 (mDim / 48.0)
             estBars = if inPar then 0.0 else if triMask == STTriNone then 1.0 else subBlks
          in ( emptySTCost
@@ -1041,17 +1356,9 @@ analyzeSTProgramCost dEnv defaultElemBytes stms0 =
                   stMemBytes = ioB,
                   stNumBarriers = estBars
                 },
-              rEnv
+              rEnv,
+              cache
             )
-
-analyzeExprSummary :: DimEnv -> RawExpr n a -> ExprSummary
-analyzeExprSummary dEnv e = runGaloisId (runMemoDagExpr id (exprSummaryAlg dEnv) () e)
-
-analyzeNodeSummary :: DimEnv -> RawNode n i a -> ExprSummary
-analyzeNodeSummary dEnv n = runGaloisId (runMemoDagNode id (exprSummaryAlg dEnv) () n)
-
-analyzeIxSummary :: DimEnv -> RawIx n i -> ExprSummary
-analyzeIxSummary dEnv ix = runGaloisId (runMemoDagIx id (exprSummaryAlg dEnv) () ix)
 
 --------------------------------------------------------------------------------
 -- 3. Galois `AffineInterval` Disjoint-Slice Interpreter
@@ -1066,9 +1373,9 @@ data DisjointSlice = DisjointSlice
   }
   deriving stock (Eq, Ord, Show)
 
--- | Galois abstract interpreter over 'AffineInterval' matching piecewise
--- disjoint contiguous slices covering @[0, totalElems)@ of a root 'ClusterFor'
--- expression (replaces the 285-line hand-rolled @matchRootDisjointSlices@).
+-- | Memoized Galois abstract interpreter over 'AffineInterval' matching
+-- piecewise disjoint contiguous slices covering @[0, totalElems)@ of a root
+-- 'ClusterFor' expression.
 matchRootDisjointSlicesGalois ::
   DimEnv ->
   Int ->
@@ -1082,41 +1389,71 @@ matchRootDisjointSlicesGalois dEnv totalElems ixVar rootE
       verifyCover totalElems slices
   where
     ixId = nameId ixVar
+    aiTop = mkAffineInterval IntTop AffineTop
 
     evalAI :: Interval -> Map.Map Int AffineInterval -> RawExpr m Int64 -> AffineInterval
-    evalAI dom env = \case
-      ELit _ c -> aiConst (fromIntegral c)
-      EScalarVar _ v _ -> Map.findWithDefault (AffineInterval IntTop AffineTop) (nameId v) env
-      EOrd _ ix -> evalIxAI dom env ix
-      EShapeSize _ sh -> maybe (AffineInterval IntTop AffineTop) aiConst (sixEvalSizeMaybe dEnv sh)
-      EUnOp _ UNeg x -> aiScale (-1) (evalAI dom env x)
-      EBinOp _ BAdd x y -> aiAdd (evalAI dom env x) (evalAI dom env y)
-      EBinOp _ BSub x y -> aiSub (evalAI dom env x) (evalAI dom env y)
-      EBinOp _ BMul (ELit _ k) y -> aiScale (fromIntegral k) (evalAI dom env y)
-      EBinOp _ BMul x (ELit _ k) -> aiScale (fromIntegral k) (evalAI dom env x)
-      EAnnotate _ _ x -> evalAI dom env x
-      _ -> AffineInterval IntTop AffineTop
+    evalAI dom env e0 = fst (goE Map.empty e0)
+      where
+        goE :: Map.Map Digest AffineInterval -> RawExpr m Int64 -> (AffineInterval, Map.Map Digest AffineInterval)
+        goE !memo expr =
+          let d = rawExprDigest expr
+           in case Map.lookup d memo of
+                Just hit -> (hit, memo)
+                Nothing ->
+                  let (res, m') = case expr of
+                        ELit _ c -> (aiConst (fromIntegral c), memo)
+                        EScalarVar _ v _ -> (Map.findWithDefault aiTop (nameId v) env, memo)
+                        EOrd _ ix -> goIx memo ix
+                        EShapeSize _ sh -> (maybe aiTop aiConst (sixEvalSizeMaybe dEnv sh), memo)
+                        EUnOp _ UNeg x -> let (r, m1) = goE memo x in (aiScale (-1) r, m1)
+                        EBinOp _ BAdd x y ->
+                          let (rx, m1) = goE memo x
+                              (ry, m2) = goE m1 y
+                           in (aiAdd rx ry, m2)
+                        EBinOp _ BSub x y ->
+                          let (rx, m1) = goE memo x
+                              (ry, m2) = goE m1 y
+                           in (aiSub rx ry, m2)
+                        EBinOp _ BMul (ELit _ k) y -> let (ry, m1) = goE memo y in (aiScale (fromIntegral k) ry, m1)
+                        EBinOp _ BMul x (ELit _ k) -> let (rx, m1) = goE memo x in (aiScale (fromIntegral k) rx, m1)
+                        EAnnotate _ _ x -> goE memo x
+                        _ -> (aiTop, memo)
+                   in (res, Map.insert d res m')
+
+        goIx :: Map.Map Digest AffineInterval -> RawIx m k -> (AffineInterval, Map.Map Digest AffineInterval)
+        goIx !memo = \case
+          RIxVar v _ | nameId v == ixId -> (aiVar dom, memo)
+          RIxConst c _ -> (aiConst c, memo)
+          RIxTag _ a -> goIx memo a
+          RIxUntag a -> goIx memo a
+          RIxApplyIso (IsoRefl _) a -> goIx memo a
+          RIxFromOrd _ e -> goE memo e
+          RIxInL _ a -> goIx memo a
+          RIxInR sa b ->
+            case sixEvalSizeMaybe dEnv sa of
+              Just nA -> let (rb, m1) = goIx memo b in (aiAdd (aiConst nA) rb, m1)
+              Nothing -> (aiTop, memo)
+          RIxPair a b ->
+            case sixEvalSizeMaybe dEnv (rawIxShape b) of
+              Just nB ->
+                let (ra, m1) = goIx memo a
+                    (rb, m2) = goIx m1 b
+                 in (aiAdd (aiScale nB ra) rb, m2)
+              Nothing -> (aiTop, memo)
+          _ -> (aiTop, memo)
 
     evalIxAI :: Interval -> Map.Map Int AffineInterval -> RawIx m k -> AffineInterval
-    evalIxAI dom env = \case
-      RIxVar v _ | nameId v == ixId -> aiVar dom
-      RIxConst c _ -> aiConst c
-      RIxTag _ a -> evalIxAI dom env a
-      RIxUntag a -> evalIxAI dom env a
-      RIxApplyIso (IsoRefl _) a -> evalIxAI dom env a
-      RIxFromOrd _ e -> evalAI dom env e
-      RIxInL _ a -> evalIxAI dom env a
-      RIxInR sa b ->
-        case sixEvalSizeMaybe dEnv sa of
-          Just nA -> aiAdd (aiConst nA) (evalIxAI dom env b)
-          Nothing -> AffineInterval IntTop AffineTop
-      RIxPair a b ->
-        case sixEvalSizeMaybe dEnv (rawIxShape b) of
-          Just nB -> aiAdd (aiScale nB (evalIxAI dom env a)) (evalIxAI dom env b)
-          Nothing -> AffineInterval IntTop AffineTop
-      _ -> AffineInterval IntTop AffineTop
+    evalIxAI dom env ix = evalAI dom env (mkOrd ix)
 
-    -- Refine interval domain for @cond@ being True vs False.
+    -- Exact domain refinement for @x /= k@ when @k@ lies on a boundary of @dom@.
+    refineNe :: Int -> Interval -> Interval
+    refineNe k dom = case dom of
+      IntClosed lo hi
+        | k == lo -> if lo == hi then IntEmpty else intClosed (lo + 1) hi
+        | k == hi -> intClosed lo (hi - 1)
+        | otherwise -> dom
+      _ -> dom
+
     splitCond :: forall m. Interval -> Map.Map Int AffineInterval -> RawExpr m Bool -> Maybe (Interval, Interval)
     splitCond dom env = \case
       EAnnotate _ _ c -> splitCond dom env c
@@ -1133,8 +1470,8 @@ matchRootDisjointSlicesGalois dEnv totalElems ixVar rootE
                           CLe -> (aiRefineLe k dom, aiRefineGt k dom)
                           CGt -> (aiRefineGt k dom, aiRefineLe k dom)
                           CGe -> (aiRefineGe k dom, aiRefineLt k dom)
-                          CEq -> (aiRefineEq k dom, dom)
-                          CNe -> (dom, aiRefineEq k dom)
+                          CEq -> (aiRefineEq k dom, refineNe k dom)
+                          CNe -> (refineNe k dom, aiRefineEq k dom)
                   (Affine 0 c, Affine 1 b) ->
                     let k = c - b
                      in Just $ case op of
@@ -1142,15 +1479,15 @@ matchRootDisjointSlicesGalois dEnv totalElems ixVar rootE
                           CLe -> (aiRefineGe k dom, aiRefineLt k dom)
                           CGt -> (aiRefineLt k dom, aiRefineGe k dom)
                           CGe -> (aiRefineLe k dom, aiRefineGt k dom)
-                          CEq -> (aiRefineEq k dom, dom)
-                          CNe -> (dom, aiRefineEq k dom)
+                          CEq -> (aiRefineEq k dom, refineNe k dom)
+                          CNe -> (refineNe k dom, aiRefineEq k dom)
                   _ -> Nothing
       _ -> Nothing
 
     goExpr :: forall m b. Interval -> Map.Map Int AffineInterval -> RawExpr m b -> Maybe [DisjointSlice]
     goExpr IntEmpty _ _ = Just []
     goExpr IntTop _ _ = Nothing
-    goExpr dom@(IntRange lo hi) env expr = case expr of
+    goExpr dom@(IntClosed lo hi) env expr = case expr of
       EAnnotate _ _ x -> goExpr dom env x
       ELet _ b (rhs :: RawExpr m rTy) body ->
         let env' = case eqT @rTy @Int64 of
@@ -1159,19 +1496,21 @@ matchRootDisjointSlicesGalois dEnv totalElems ixVar rootE
          in goExpr dom env' body
       ESelect _ c t f -> branch dom env c t f
       EIf _ c t f -> branch dom env c t f
-      EIndex _ srcN ix ->
-        let ai = evalIxAI dom env ix
-            cnt = hi - lo
-         in case sixEvalSizeMaybe dEnv (rawIxShape ix) of
-              Nothing -> Nothing
-              Just srcSz -> case aiAffine ai of
-                Affine 1 b
-                  | lo + b == 0 && cnt == srcSz ->
-                      Just [DisjointSlice (rawNodeDigest srcN) lo cnt]
-                Affine 0 0
-                  | cnt == 1 && srcSz == 1 ->
-                      Just [DisjointSlice (rawNodeDigest srcN) lo 1]
-                _ -> Nothing
+      EIndex _ srcN ix
+        | not (nodeIsClosed srcN) -> Nothing
+        | otherwise ->
+            let ai = evalIxAI dom env ix
+                cnt = hi - lo + 1
+             in case sixEvalSizeMaybe dEnv (rawIxShape ix) of
+                  Nothing -> Nothing
+                  Just srcSz -> case aiAffine ai of
+                    Affine 1 b
+                      | lo + b == 0 && cnt == srcSz ->
+                          Just [DisjointSlice (rawNodeDigest srcN) lo cnt]
+                    Affine 0 0
+                      | cnt == 1 && srcSz == 1 ->
+                          Just [DisjointSlice (rawNodeDigest srcN) lo 1]
+                    _ -> Nothing
       _ -> Nothing
 
     branch :: forall m b. Interval -> Map.Map Int AffineInterval -> RawExpr m Bool -> RawExpr m b -> RawExpr m b -> Maybe [DisjointSlice]
@@ -1191,7 +1530,7 @@ matchRootDisjointSlicesGalois dEnv totalElems ixVar rootE
        in if length sorted == length ss then go 0 sorted else Nothing
 
 --------------------------------------------------------------------------------
--- 4. Memoized O(|DAG|) Maximum Binder / Variable ID Query
+-- 4. Memoized O(|DAG|) Maximum Binder / Variable ID Query & Scope Helpers
 --------------------------------------------------------------------------------
 
 maxBinderIdAlg :: DagFoldAlg s () (MaxPlus Int) (MemoGT (MemoTag, Digest, ()) (MaxPlus Int) GaloisId)
@@ -1231,7 +1570,7 @@ maxBinderIdAlg =
         EAnnotate _ _ x -> recExpr rec () x
         EReadSTRef _ r -> pure (MaxPlus (nameId r))
         EReadMTab _ t _ ix -> (MaxPlus (nameId t) \/) <$> recIx rec () ix
-        ERunSTScalar _ (STProgram stms (RawExprS resE)) -> (\/) <$> goSTStmts rec stms <*> recExpr rec () resE
+        ERunSTScalar _ (STProgram stms (RawExprS resE)) -> (\/) <$> goSTStmtsMax rec stms <*> recExpr rec () resE
         EGuardedAffine _ _ ix b body -> (\a bd -> MaxPlus (binderId b) \/ a \/ bd) <$> recIx rec () ix <*> recExpr rec () body,
       dfNode = \rec () -> \case
         NInput {} -> pure lowerBound
@@ -1239,8 +1578,8 @@ maxBinderIdAlg =
         NReindex _ _ inner -> recNode rec () inner
         NScatter _ _ _ _ b dstIx valE -> (\a bd -> MaxPlus (binderId b) \/ a \/ bd) <$> recIx rec () dstIx <*> recExpr rec () valE
         NRunAccum _ _ _ (AccumProgram stms) -> goAccStmts rec stms
-        NRunST _ _ (STProgram stms _) -> goSTStmts rec stms
-        NRunSTOut _ (STMultiCall _ stms _) _ -> goSTStmts rec stms
+        NRunST _ _ (STProgram stms _) -> goSTStmtsMax rec stms
+        NRunSTOut _ (STMultiCall _ stms _) _ -> goSTStmtsMax rec stms
         NScan _ _ initE xs bC bX stepE ->
           (\a b c -> MaxPlus (binderId bC) \/ MaxPlus (binderId bX) \/ a \/ b \/ c)
             <$> recExpr rec () initE
@@ -1280,28 +1619,28 @@ maxBinderIdAlg =
           AccumParFor _ b body -> (MaxPlus (binderId b) \/) <$> goAccStmts rec body
           AccumWhen c body -> (\/) <$> recExpr rec () c <*> goAccStmts rec body
 
-    goSTStmts ::
-      DagRec s () (MaxPlus Int) (MemoGT (MemoTag, Digest, ()) (MaxPlus Int) GaloisId) ->
-      [STStmt m] ->
-      MemoGT (MemoTag, Digest, ()) (MaxPlus Int) GaloisId (MaxPlus Int)
-    goSTStmts rec = fmap (foldl' (\/) lowerBound) . mapM goS
-      where
-        goSlice :: STMTabSlice m a -> MemoGT (MemoTag, Digest, ()) (MaxPlus Int) GaloisId (MaxPlus Int)
-        goSlice sl =
-          foldl' (\/) (MaxPlus (nameId (smsTabId sl)))
-            <$> mapM (recExpr rec ()) [smsRowOff sl, smsColOff sl, smsRows sl, smsCols sl, smsRowStride sl]
-        goS = \case
-          STNewRef r e -> (MaxPlus (nameId r) \/) <$> recExpr rec () e
-          STWriteRef r e -> (MaxPlus (nameId r) \/) <$> recExpr rec () e
-          STNewMTab t _ n -> (MaxPlus (nameId t) \/) <$> recNode rec () n
-          STWriteMTab t _ ix e -> (\a b -> MaxPlus (nameId t) \/ a \/ b) <$> recIx rec () ix <*> recExpr rec () e
-          STAtomicAddMTab t _ ix e -> (\a b -> MaxPlus (nameId t) \/ a \/ b) <$> recIx rec () ix <*> recExpr rec () e
-          STFor _ b body -> (MaxPlus (binderId b) \/) <$> goSTStmts rec body
-          STWhile c body -> (\/) <$> recExpr rec () c <*> goSTStmts rec body
-          STWhen c body -> (\/) <$> recExpr rec () c <*> goSTStmts rec body
-          STParFor _ b body -> (MaxPlus (binderId b) \/) <$> goSTStmts rec body
-          STReduce _ _ b body r -> (\bd -> MaxPlus (binderId b) \/ MaxPlus (nameId r) \/ bd) <$> recExpr rec () body
-          STContractUpdate _ _ sA sB sC _ -> (\a b c -> a \/ b \/ c) <$> goSlice sA <*> goSlice sB <*> goSlice sC
+goSTStmtsMax ::
+  DagRec s () (MaxPlus Int) (MemoGT (MemoTag, Digest, ()) (MaxPlus Int) GaloisId) ->
+  [STStmt m] ->
+  MemoGT (MemoTag, Digest, ()) (MaxPlus Int) GaloisId (MaxPlus Int)
+goSTStmtsMax rec = fmap (foldl' (\/) lowerBound) . mapM goS
+  where
+    goSlice :: STMTabSlice m a -> MemoGT (MemoTag, Digest, ()) (MaxPlus Int) GaloisId (MaxPlus Int)
+    goSlice sl =
+      foldl' (\/) (MaxPlus (nameId (smsTabId sl)))
+        <$> mapM (recExpr rec ()) [smsRowOff sl, smsColOff sl, smsRows sl, smsCols sl, smsRowStride sl]
+    goS = \case
+      STNewRef r e -> (MaxPlus (nameId r) \/) <$> recExpr rec () e
+      STWriteRef r e -> (MaxPlus (nameId r) \/) <$> recExpr rec () e
+      STNewMTab t _ n -> (MaxPlus (nameId t) \/) <$> recNode rec () n
+      STWriteMTab t _ ix e -> (\a b -> MaxPlus (nameId t) \/ a \/ b) <$> recIx rec () ix <*> recExpr rec () e
+      STAtomicAddMTab t _ ix e -> (\a b -> MaxPlus (nameId t) \/ a \/ b) <$> recIx rec () ix <*> recExpr rec () e
+      STFor _ b body -> (MaxPlus (binderId b) \/) <$> goSTStmtsMax rec body
+      STWhile c body -> (\/) <$> recExpr rec () c <*> goSTStmtsMax rec body
+      STWhen c body -> (\/) <$> recExpr rec () c <*> goSTStmtsMax rec body
+      STParFor _ b body -> (MaxPlus (binderId b) \/) <$> goSTStmtsMax rec body
+      STReduce _ _ b body r -> (\bd -> MaxPlus (binderId b) \/ MaxPlus (nameId r) \/ bd) <$> recExpr rec () body
+      STContractUpdate _ _ sA sB sC _ -> (\a b c -> a \/ b \/ c) <$> goSlice sA <*> goSlice sB <*> goSlice sC
 
 unMaxBinder :: MaxPlus Int -> Int
 unMaxBinder NegInf = -1
@@ -1315,6 +1654,230 @@ maxBinderIdNode n = unMaxBinder (runGaloisId (runMemoDagNode id maxBinderIdAlg (
 maxBinderIdExpr :: RawExpr n a -> Int
 maxBinderIdExpr e = unMaxBinder (runGaloisId (runMemoDagExpr id maxBinderIdAlg () e))
 
--- | Memoized O(|DAG|) maximum binder\/variable ID appearing anywhere inside a 'RawIx'.
-maxBinderIdIx :: RawIx n i -> Int
-maxBinderIdIx ix = unMaxBinder (runGaloisId (runMemoDagIx id maxBinderIdAlg () ix))
+-- | Memoized O(|DAG|) maximum binder\/variable\/ref\/mtab ID appearing anywhere
+-- inside a list of 'STStmt's (including all nested 'STFor', 'ELet', 'EReduce',
+-- 'STContractUpdate', and nested 'ERunSTScalar' scopes).
+maxBinderIdSTStmts :: [STStmt n] -> Int
+maxBinderIdSTStmts stms =
+  unMaxBinder (runGaloisId (evalMemoGT (goSTStmtsMax (mkMemoRec id maxBinderIdAlg) stms)))
+
+-- | Safely enter a 'NameBinder' scope with 'Distinct' evidence.
+withExtendedScope ::
+  forall r n l a.
+  (Distinct n) =>
+  Scope n ->
+  NameBinder r n l ->
+  ((Distinct l, DExt n l) => Scope l -> a) ->
+  a
+withExtendedScope sc b k =
+  case binderExt b of
+    Ext -> withDistinctExt (binderExt b) (k (extendScope sc b))
+{-# INLINE withExtendedScope #-}
+
+-- | Safely enter an 'STProgram' / 'STMultiCall' block scope, advancing the
+-- monotonic fresh counter strictly past EVERY binder, ref, and MTab ID inside
+-- @stms@ (preventing collisions with inner 'STFor'/'ELet'/'EReduce' binders).
+withSTBlockScope ::
+  forall n l a.
+  (Distinct n, DExt n l) =>
+  Scope n ->
+  [STStmt l] ->
+  ((Distinct l) => Scope l -> a) ->
+  a
+withSTBlockScope sc stms k =
+  withDistinctExt (Ext :: ExtEvidence n l) $
+    let scL = unsafeAdvanceScope (sinkScope sc) (maxBinderIdSTStmts stms + 1)
+     in k scL
+{-# INLINE withSTBlockScope #-}
+
+--------------------------------------------------------------------------------
+-- 5. Generic One-Layer Scope-Aware IR Child Traversals
+--------------------------------------------------------------------------------
+
+-- | Traverse every immediate 'RawExpr' inside a 'RawIx' (covers all 12
+-- constructors including 'RIxTag' and 'RIxUntag').
+traverseIxExprs ::
+  forall m n i.
+  (Applicative m) =>
+  (RawExpr n Int64 -> m (RawExpr n Int64)) ->
+  RawIx n i ->
+  m (RawIx n i)
+traverseIxExprs f = go
+  where
+    go :: forall k. RawIx n k -> m (RawIx n k)
+    go = \case
+      v@(RIxVar {}) -> pure v
+      c@(RIxConst {}) -> pure c
+      RIxPair a b -> mkRawIxPair <$> go a <*> go b
+      RIxFst p -> RIxFst <$> go p
+      RIxSnd p -> RIxSnd <$> go p
+      RIxInL sb a -> RIxInL sb <$> go a
+      RIxInR sa b -> RIxInR sa <$> go b
+      RIxTag p a -> mkRawIxTag p <$> go a
+      RIxUntag a -> RIxUntag <$> go a
+      RIxApplyIso iso a -> RIxApplyIso iso <$> go a
+      RIxApplyPrism pr a -> RIxApplyPrism pr <$> go a
+      RIxFromOrd sh e -> RIxFromOrd sh <$> f e
+
+traverseHExprArgs ::
+  (Applicative m) =>
+  (forall a. (TensorScalar a) => RawExpr n a -> m (RawExpr n a)) ->
+  HExprArgs n ts ->
+  m (HExprArgs n ts)
+traverseHExprArgs _ HANil = pure HANil
+traverseHExprArgs f (HACons e rest) = HACons <$> f e <*> traverseHExprArgs f rest
+
+traverseHNodeArgs ::
+  (Applicative m) =>
+  (forall i a. (TensorScalar a) => RawNode n i a -> m (RawNode n i a)) ->
+  HNodeArgs n ts ->
+  m (HNodeArgs n ts)
+traverseHNodeArgs _ HNNil = pure HNNil
+traverseHNodeArgs f (HNCons n rest) = HNCons <$> f n <*> traverseHNodeArgs f rest
+
+traverseSTSliceExprs ::
+  (Applicative m) =>
+  (RawExpr n Int64 -> m (RawExpr n Int64)) ->
+  STMTabSlice n a ->
+  m (STMTabSlice n a)
+traverseSTSliceExprs f sl =
+  (\r c rs cs st -> sl {smsRowOff = r, smsColOff = c, smsRows = rs, smsCols = cs, smsRowStride = st})
+    <$> f (smsRowOff sl)
+    <*> f (smsColOff sl)
+    <*> f (smsRows sl)
+    <*> f (smsCols sl)
+    <*> f (smsRowStride sl)
+
+-- | Mutually recursive scope-aware rewrite callbacks used by
+-- 'traverseExprChildrenOps', 'traverseNodeChildrenOps',
+-- 'traverseSTStmtChildrenOps', and 'traverseAccStmtChildrenOps'.
+data ScopeOps m = ScopeOps
+  { soExpr :: forall n a. (Distinct n, TensorScalar a) => Scope n -> RawExpr n a -> m (RawExpr n a),
+    soNode :: forall n i a. (Distinct n, TensorScalar a) => Scope n -> RawNode n i a -> m (RawNode n i a),
+    soIx :: forall n i. (Distinct n) => Scope n -> RawIx n i -> m (RawIx n i),
+    soSTStmts :: forall n. (Distinct n) => Scope n -> [STStmt n] -> m [STStmt n],
+    soAccStmts :: forall n i a. (Distinct n, TensorScalar a) => Scope n -> [AccumStmt n i a] -> m [AccumStmt n i a]
+  }
+
+-- | Rebuild all 22 'RawExpr' constructors by applying @ops@ to immediate
+-- children with proper Foil scope extension on binders and ST blocks.
+traverseExprChildrenOps ::
+  (Applicative m, Distinct n, TensorScalar a) =>
+  ScopeOps m ->
+  Scope n ->
+  RawExpr n a ->
+  m (RawExpr n a)
+traverseExprChildrenOps ops sc = \case
+  e@(ELit {}) -> pure e
+  e@(EScalarVar {}) -> pure e
+  EOrd _ ix -> mkOrd <$> soIx ops sc ix
+  e@(EShapeSize {}) -> pure e
+  EUnOp _ op x -> mkUnOp op <$> soExpr ops sc x
+  EBinOp _ op x y -> mkBinOp op <$> soExpr ops sc x <*> soExpr ops sc y
+  ECmp _ op x y -> mkCmp op <$> soExpr ops sc x <*> soExpr ops sc y
+  ESelect _ c t f -> mkSelect <$> soExpr ops sc c <*> soExpr ops sc t <*> soExpr ops sc f
+  EIf _ c t f -> mkIf <$> soExpr ops sc c <*> soExpr ops sc t <*> soExpr ops sc f
+  ELet _ b rhs body ->
+    mkLet b <$> soExpr ops sc rhs <*> withExtendedScope sc b (\sc1 -> soExpr ops sc1 body)
+  ECast _ x -> mkCast <$> soExpr ops sc x
+  ERealPart _ x -> mkRealPart <$> soExpr ops sc x
+  EImagPart _ x -> mkImagPart <$> soExpr ops sc x
+  EMkComplex _ r im -> mkMkComplex <$> soExpr ops sc r <*> soExpr ops sc im
+  EIndex _ nd ix -> mkIndex <$> soNode ops sc nd <*> soIx ops sc ix
+  EReduce _ mon sh b body ->
+    mkReduce mon sh b <$> withExtendedScope sc b (\sc1 -> soExpr ops sc1 body)
+  EScalarPrim _ sp args -> mkScalarPrim sp <$> traverseHExprArgs (soExpr ops sc) args
+  EAnnotate _ attrs x -> mkAnnotateExpr attrs <$> soExpr ops sc x
+  e@(EReadSTRef {}) -> pure e
+  EReadMTab _ t sh ix -> mkReadMTab t sh <$> soIx ops sc ix
+  ERunSTScalar _ (STProgram stms (RawExprS resE)) ->
+    withSTBlockScope sc stms $ \scL ->
+      (\s' r' -> mkRunSTScalar (STProgram s' (RawExprS r')))
+        <$> soSTStmts ops scL stms
+        <*> soExpr ops scL resE
+  EGuardedAffine _ aff ix b body ->
+    mkGuardedAffine aff <$> soIx ops sc ix <*> pure b <*> withExtendedScope sc b (\sc1 -> soExpr ops sc1 body)
+
+-- | Rebuild all 13 'RawNode' constructors by applying @ops@ to immediate
+-- children with proper Foil scope extension.
+traverseNodeChildrenOps ::
+  (Applicative m, Distinct n, TensorScalar a) =>
+  ScopeOps m ->
+  Scope n ->
+  RawNode n i a ->
+  m (RawNode n i a)
+traverseNodeChildrenOps ops sc = \case
+  nd@(NInput {}) -> pure nd
+  NFor _ sh b body ->
+    mkFor sh b <$> withExtendedScope sc b (\sc1 -> soExpr ops sc1 body)
+  NReindex _ morph inner -> mkReindex morph <$> soNode ops sc inner
+  NScatter _ mon shDst shSrc b dstIx valE ->
+    withExtendedScope sc b $ \sc1 ->
+      mkScatter mon shDst shSrc b <$> soIx ops sc1 dstIx <*> soExpr ops sc1 valE
+  NRunAccum _ mon sh (AccumProgram stms) ->
+    mkRunAccum mon sh . AccumProgram <$> soAccStmts ops sc stms
+  NRunST _ sh (STProgram stms outTab) ->
+    withSTBlockScope sc stms $ \scL ->
+      (\s' -> mkRunST sh (STProgram s' outTab)) <$> soSTStmts ops scL stms
+  NRunSTOut _ (STMultiCall _ stms outSpecs) outIdx ->
+    withSTBlockScope sc stms $ \scL ->
+      (\s' -> mkRunSTOut (mkSTMultiCall s' outSpecs) outIdx) <$> soSTStmts ops scL stms
+  NScan _ sh initE xs bC bX stepE ->
+    mkScan sh
+      <$> soExpr ops sc initE
+      <*> soNode ops sc xs
+      <*> pure bC
+      <*> pure bX
+      <*> withExtendedScope sc bC (\sc1 -> withExtendedScope sc1 bX (\sc2 -> soExpr ops sc2 stepE))
+  NAssocScan _ mon sh xs -> mkAssocScan mon sh <$> soNode ops sc xs
+  NContract _ sr spec ->
+    mkContract sr . (\ops' -> spec {csOperands = ops'})
+      <$> traverse (\(ContractOperand n lbls) -> (`ContractOperand` lbls) <$> soNode ops sc n) (csOperands spec)
+  NKernelPrim _ (KernelCall _ ksp args) outIdx ->
+    (\args' -> mkKernelPrimOut (mkKernelCall ksp args') outIdx)
+      <$> traverseHNodeArgs (soNode ops sc) args
+  NIterate _ nSteps ctxs stSh diagSh initN stepBody ->
+    mkIterate nSteps
+      <$> traverseHNodeArgs (soNode ops sc) ctxs
+      <*> pure stSh
+      <*> pure diagSh
+      <*> soNode ops sc initN
+      <*> pure stepBody
+  NAnnotate _ attrs inner -> mkAnnotateNode attrs <$> soNode ops sc inner
+
+-- | Rebuild an 'STStmt' by applying @ops@ to immediate children.
+traverseSTStmtChildrenOps ::
+  (Applicative m, Distinct n) =>
+  ScopeOps m ->
+  Scope n ->
+  STStmt n ->
+  m (STStmt n)
+traverseSTStmtChildrenOps ops sc = \case
+  STNewRef r e -> STNewRef r <$> soExpr ops sc e
+  STWriteRef r e -> STWriteRef r <$> soExpr ops sc e
+  STNewMTab t sh initN -> STNewMTab t sh <$> soNode ops sc initN
+  STWriteMTab t sh ix e -> STWriteMTab t sh <$> soIx ops sc ix <*> soExpr ops sc e
+  STAtomicAddMTab t sh ix e -> STAtomicAddMTab t sh <$> soIx ops sc ix <*> soExpr ops sc e
+  STFor sh b body -> STFor sh b <$> withExtendedScope sc b (\sc1 -> soSTStmts ops sc1 body)
+  STWhile c body -> STWhile <$> soExpr ops sc c <*> soSTStmts ops sc body
+  STWhen c body -> STWhen <$> soExpr ops sc c <*> soSTStmts ops sc body
+  STParFor sh b body -> STParFor sh b <$> withExtendedScope sc b (\sc1 -> soSTStmts ops sc1 body)
+  STReduce mon sh b body r ->
+    (\bd' -> STReduce mon sh b bd' r) <$> withExtendedScope sc b (\sc1 -> soExpr ops sc1 body)
+  STContractUpdate tA tB sA sB sC triMask ->
+    (\a' b' c' -> STContractUpdate tA tB a' b' c' triMask)
+      <$> traverseSTSliceExprs (soExpr ops sc) sA
+      <*> traverseSTSliceExprs (soExpr ops sc) sB
+      <*> traverseSTSliceExprs (soExpr ops sc) sC
+
+-- | Rebuild an 'AccumStmt' by applying @ops@ to immediate children.
+traverseAccStmtChildrenOps ::
+  (Applicative m, Distinct n, TensorScalar a) =>
+  ScopeOps m ->
+  Scope n ->
+  AccumStmt n i a ->
+  m (AccumStmt n i a)
+traverseAccStmtChildrenOps ops sc = \case
+  AccumWrite ix e -> AccumWrite <$> soIx ops sc ix <*> soExpr ops sc e
+  AccumParFor sh b body -> AccumParFor sh b <$> withExtendedScope sc b (\sc1 -> soAccStmts ops sc1 body)
+  AccumWhen c body -> AccumWhen <$> soExpr ops sc c <*> soAccStmts ops sc body

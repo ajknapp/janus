@@ -374,6 +374,7 @@ import Janus.Tensor.Lower.CPU.Core
     hoistBindingsInvariantScalars,
     hoistExprInvariantScalars,
     hoistedReduceMentionsAnyVar,
+    hostScratchPolicy,
     invokeKernelCPU,
     isAccumWriteStmt,
     lookupDigestPtr,
@@ -390,6 +391,7 @@ import Janus.Tensor.Lower.CPU.Core
     peelIxZeroExpr,
     preloadScalarNodes,
     prepareNodeCPU,
+    prepareNodeCPUWithTree,
     preparedScratchBytes,
     readDigestElemE,
     readMultiOutBuffers,
@@ -5444,13 +5446,13 @@ buildSingleGridHost ::
   JanusCT t (Ptr Word8) ->
   JanusCMT t ()
 buildSingleGridHost cfg mTreeOverride dEnv inputSpecs rawNode inPtrArr outRaw = do
-  let prep0 = prepareNodeCPU cfg dEnv rawNode
+  let prep0 = prepareNodeCPUWithTree cfg mTreeOverride dEnv rawNode
       (prep@(PreparedNode cplan _ _), mode, baseSc, maxMon, isStatic) = repackPreparedGrid cfg dEnv prep0
       maxT = modeMaxThreads mode
       blisSlotB = clusterPlanBLISSlotBytes cfg dEnv mode cplan
       (coopOff, slotStride, ptrSlotOff, blisOff, blisSlot, totalSc) = computeGridScratchLayout baseSc maxT maxMon blisSlotB
   dims <- resolveLaunchDimsC mode
-  withScratchBytes (ccScratchPolicy cfg) isStatic totalSc Nothing $ \scratchPtr ->
+  withScratchBytes (hostScratchPolicy (ccScratchPolicy cfg)) isStatic totalSc Nothing $ \scratchPtr ->
     emitAbtGridLaunchCSEWithHints
       "tensor"
       dims
@@ -5473,13 +5475,13 @@ buildSingleGridHostPortable ::
   JanusCT PortableC (Ptr Word8) ->
   JanusCMT PortableC ()
 buildSingleGridHostPortable cfg mTreeOverride dEnv inputSpecs rawNode inPtrArr outRaw = do
-  let prep0 = prepareNodeCPU cfg dEnv rawNode
+  let prep0 = prepareNodeCPUWithTree cfg mTreeOverride dEnv rawNode
       (prep@(PreparedNode cplan _ _), mode, baseSc, maxMon, isStatic) = repackPreparedGrid cfg dEnv prep0
       maxT = modeMaxThreads mode
       blisSlotB = clusterPlanBLISSlotBytes cfg dEnv mode cplan
       (coopOff, slotStride, ptrSlotOff, blisOff, blisSlot, totalSc) = computeGridScratchLayout baseSc maxT maxMon blisSlotB
   dims <- resolveLaunchDimsC mode
-  withScratchBytes (ccScratchPolicy cfg) isStatic totalSc Nothing $ \scratchPtr ->
+  withScratchBytes (hostScratchPolicy (ccScratchPolicy cfg)) isStatic totalSc Nothing $ \scratchPtr ->
     emitAbtGridLaunchCSEWithHints
       "tensor_portable"
       dims
@@ -5670,7 +5672,7 @@ evalMultiTensorCGrid buildCfg cfg0 dEnv hostInputs nodes = do
                 producedSet = Set.fromList [resolveA d | cl <- cpClusters cplan, (d, _, _) <- clusterManifestOutputs cl]
                 sliceIdxSet = IS.fromList [oi | (_, (oi, _)) <- Map.toList (cpOutputSlices cplan)]
             dims <- resolveLaunchDimsC mode
-            withScratchBytes (ccScratchPolicy cfg) (cpIsStatic cplan) totalSc Nothing $ \scratchPtr ->
+            withScratchBytes (hostScratchPolicy (ccScratchPolicy cfg)) (cpIsStatic cplan) totalSc Nothing $ \scratchPtr ->
               emitAbtGridLaunchCSEWithHints
                 "tensor_multi_ilp"
                 dims
@@ -5763,7 +5765,8 @@ evalIterateCGrid ::
   Ptr a -> -- finalPtr
   Ptr a -> -- diagsPtr
   IO ()
-evalIterateCGrid buildCfg cfg dEnv varIns (tName, ctxName, stName) stSize diagSize nSteps rawNode ctxPtr initPtr finalPtr diagsPtr = do
+evalIterateCGrid buildCfg cfg0 dEnv varIns (tName, ctxName, stName) stSize diagSize nSteps rawNode ctxPtr initPtr finalPtr diagsPtr = do
+  cfg <- resolveHostCompileConfig cfg0
   let semKey =
         intercalate
           "|"
@@ -5800,7 +5803,7 @@ evalIterateCGrid buildCfg cfg dEnv varIns (tName, ctxName, stName) stSize diagSi
       hostProg nStepsE ctxP initP finalP diagsP =
         withJanusType @a @(JanusCT LinuxX86_64) $ do
           dims <- resolveLaunchDimsC mode
-          withScratchBytes (ccScratchPolicy cfg) isStatic totalSc Nothing $ \scratchPtr ->
+          withScratchBytes (hostScratchPolicy (ccScratchPolicy cfg)) isStatic totalSc Nothing $ \scratchPtr ->
             emitAbtGridLaunchCSEWithHints
               "tensor_iterate"
               dims
@@ -5999,7 +6002,7 @@ lowerNodeCPUWithOverride ::
   TensorView e i a ->
   m ()
 lowerNodeCPUWithOverride cfg mTreeOverride dEnv inputs mCallerScratch rawRoot outView =
-  let prep@(PreparedNode cplan _ _) = prepareNodeCPU cfg dEnv rawRoot
+  let prep@(PreparedNode cplan _ _) = prepareNodeCPUWithTree cfg mTreeOverride dEnv rawRoot
    in withJanusType @a @e $
         withJanusType @Word8 @e $
           withScratchBytes (ccScratchPolicy cfg) (cpIsStatic cplan) (cpScratchBytes cplan) mCallerScratch $ \scratchPtr -> do
@@ -6192,7 +6195,8 @@ evalTensorIO cfg dEnv hostInputs tab = do
                 | (nm, p) <- inPtrs
               ]
           outView = mkTensorView (six @i) (Identity outP)
-      lowerPreparedNodeCPUIO cfg Nothing dEnv inMap Nothing (prepareNodeCPU cfg dEnv (buildNode (materialize tab))) outView
+      let cfgHost = cfg {ccScratchPolicy = hostScratchPolicy (ccScratchPolicy cfg)}
+      lowerPreparedNodeCPUIO cfgHost Nothing dEnv inMap Nothing (prepareNodeCPU cfgHost dEnv (buildNode (materialize tab))) outView
       VS.generateM nOut (\k -> peekElemOff @IO @Identity (Identity outP) (Identity (fromIntegral k)) >>= \(Identity v) -> pure v)
 
 -- | Execute a @Janus.Tensor@ program cooperatively across @nWorkers@ concurrent
@@ -6289,5 +6293,6 @@ evalMultiTensorIO cfg dEnv hostInputs nodes =
             [ (sn, SomeTensorView (mkTensorView (rawNodeShape n) (Identity (castPtr rawP :: Ptr b))))
               | (sn@(SomeRawNode (n :: RawNode VoidS sh b)), rawP) <- outBufs
             ]
-      lowerMultiNodesCPUWithSIMD (HasCPUSIMD CPUFastIO) cfg dEnv inMap outViews
+      let cfgHost = cfg {ccScratchPolicy = hostScratchPolicy (ccScratchPolicy cfg)}
+      lowerMultiNodesCPUWithSIMD (HasCPUSIMD CPUFastIO) cfgHost dEnv inMap outViews
       readMultiOutBuffers dEnv outBufs

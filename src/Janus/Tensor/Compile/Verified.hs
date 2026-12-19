@@ -21,6 +21,7 @@ module Janus.Tensor.Compile.Verified
     ContractStepId (..),
 
     -- * Canonical Digests & Acyclic Alias Tables
+    AliasError (..),
     CanonDigest,
     DigestAliases,
     emptyDigestAliases,
@@ -36,9 +37,11 @@ module Janus.Tensor.Compile.Verified
     -- * Topological Cluster Order & Unique Step Witness
     TopoError (..),
     TopoClusters,
+    emptyTopoClusters,
     unTopoClusters,
     topoClusterStepIndices,
     verifyTopoClusters,
+    remapStepIdx,
   )
 where
 
@@ -47,7 +50,7 @@ import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import GHC.Generics (Generic)
 import Janus.Tensor.Compile.Algebra.Lattice
-  ( AliasCycleError,
+  ( AliasError (..),
     AliasTable,
     CanonKey,
     aliasFromMapChecked,
@@ -116,7 +119,7 @@ unCanonDigest :: CanonDigest -> Digest
 unCanonDigest = unCanonKey
 {-# INLINE unCanonDigest #-}
 
-insertDigestAlias :: Digest -> Digest -> DigestAliases -> Either (AliasCycleError Digest) DigestAliases
+insertDigestAlias :: Digest -> Digest -> DigestAliases -> Either (AliasError Digest) DigestAliases
 insertDigestAlias = insertAlias
 {-# INLINE insertDigestAlias #-}
 
@@ -124,11 +127,11 @@ insertDigestAliasOrKeep :: Digest -> Digest -> DigestAliases -> DigestAliases
 insertDigestAliasOrKeep = insertAliasOrKeep
 {-# INLINE insertDigestAliasOrKeep #-}
 
-unionDigestAliases :: DigestAliases -> DigestAliases -> Either (AliasCycleError Digest) DigestAliases
+unionDigestAliases :: DigestAliases -> DigestAliases -> Either (AliasError Digest) DigestAliases
 unionDigestAliases = unionAliases
 {-# INLINE unionDigestAliases #-}
 
-digestAliasesFromMap :: Map.Map Digest Digest -> Either (AliasCycleError Digest) DigestAliases
+digestAliasesFromMap :: Map.Map Digest Digest -> Either (AliasError Digest) DigestAliases
 digestAliasesFromMap = aliasFromMapChecked
 {-# INLINE digestAliasesFromMap #-}
 
@@ -155,6 +158,10 @@ data TopoClusters c = UnsafeTopoClusters
   }
   deriving stock (Eq, Show)
 
+emptyTopoClusters :: TopoClusters c
+emptyTopoClusters = UnsafeTopoClusters [] []
+{-# INLINE emptyTopoClusters #-}
+
 unTopoClusters :: TopoClusters c -> [c]
 unTopoClusters = tcClusters
 {-# INLINE unTopoClusters #-}
@@ -162,6 +169,17 @@ unTopoClusters = tcClusters
 topoClusterStepIndices :: TopoClusters c -> [StepIdx]
 topoClusterStepIndices = tcStepIndices
 {-# INLINE topoClusterStepIndices #-}
+
+-- | Safely remap a 'StepIdx'-keyed map (such as @cpStepSchedules@) when
+-- filtering or reordering clusters, dropping keys not mapped into the new plan.
+remapStepIdx :: (StepIdx -> Maybe StepIdx) -> Map.Map StepIdx v -> Map.Map StepIdx v
+remapStepIdx f =
+  Map.foldlWithKey'
+    ( \acc k v -> case f k of
+        Just k' -> Map.insert k' v acc
+        Nothing -> acc
+    )
+    Map.empty
 
 -- | Verify unique 'StepIdx's and topological order with respect to
 -- canonicalized outputs and dependencies. Dependencies not produced by any

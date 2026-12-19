@@ -24,6 +24,8 @@ module Test.Janus.Tensor.OptProps.CSEAndLifting
     hprop_split_cluster_plan_invariant_sound,
     hprop_sync_opt_random_grid_kernels,
     hprop_sync_opt_lead_loop_and_smem_coloring,
+    hprop_cse_phase2_soundness_regressions,
+    hprop_dagwalk_summary_and_diamond_sharing,
   )
 where
 
@@ -32,6 +34,7 @@ import Control.Monad.Reader (MonadReader, ask)
 import Data.Int (Int32, Int64)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
+import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64, Word8)
@@ -77,6 +80,12 @@ import Janus.Tensor.Compile.Cluster
   ( SomeClusterBinding (..),
     splitClusterPlanInvariant,
   )
+import Janus.Tensor.Compile.DagWalk (ExprSummary (..), analyzeExprSummary)
+import Janus.Tensor.Compile.Fuse
+  ( canonicalizeForILP,
+    liftScopedNodes,
+    lowerSymbolicKernelContracts,
+  )
 import Janus.Tensor.Compile.ILP
   ( aggressiveCPUILPConfig,
     defaultCPUILPConfig,
@@ -87,6 +96,7 @@ import Janus.Tensor.Contract.Plan (defaultPlanConfig)
 import Janus.Tensor.Contract.Recognize (lowerUnaryContracts, recognizeContractions)
 import Janus.Tensor.Foil
   ( ExtEvidence (..),
+    S (VoidS),
     Scope,
     binderExt,
     dExtTrans,
@@ -98,8 +108,11 @@ import Janus.Tensor.Foil
   )
 import Janus.Tensor.IR
   ( RawExpr,
+    RawExprS (..),
     RawIx (..),
     RawNode (NIterate),
+    STProgram (..),
+    STStmt (..),
     ScalarBinOp (..),
     ScalarCmpOp (..),
     ScalarUnOp (..),
@@ -112,16 +125,23 @@ import Janus.Tensor.IR
     mkCmp,
     mkFor,
     mkIf,
+    mkIndex,
     mkInput,
     mkLit,
     mkOrd,
+    mkReadMTab,
     mkReduce,
+    mkRunSTScalar,
     mkUnOp,
     rawNodeDigest,
+    sinkClosedExpr,
+    sinkClosedNode,
+    sinkExpr,
   )
 import Janus.Tensor.Index (IxDyn, IxFin, bindDim, emptyDimEnv, six)
 import Janus.Tensor.Lower.CPU
   ( CompileConfig (..),
+    HostInput (..),
     defaultCompileConfig,
     emptyHostInputs,
     evalTensorIO,
@@ -884,3 +904,169 @@ hprop_sync_opt_lead_loop_and_smem_coloring = withTests 45 . property $ do
     other -> do
       annotate ("SyncOpt Lead/Smem DejaFu failure: " <> show other)
       failure
+
+-- | Regression property suite catching Phase-2 CSE/LICM & DagWalk bugs:
+-- 0-trip dynamic loop OOB EIndex/EReadMTab LICM, EIf-before-straight-line
+-- sharing, sibling EReduce single LICM hoist, and STContractUpdate/STAtomicAddMTab
+-- MTab read tracking in ExprSummary.
+hprop_cse_phase2_soundness_regressions :: Property
+hprop_cse_phase2_soundness_regressions = withTests 40 . property $ do
+  x0 <- forAll $ VS.fromList <$> Gen.list (Range.singleton 8) (Gen.double (Range.linearFrac (-3.0) 3.0))
+  x1 <- forAll $ VS.fromList <$> Gen.list (Range.singleton 8) (Gen.double (Range.linearFrac (-3.0) 3.0))
+  let hIn =
+        Map.fromList
+          [ ("x0", HostInput (six @(IxFin 8)) x0),
+            ("x1", HostInput (six @(IxFin 8)) x1)
+          ]
+      sh8 = six @(IxFin 8)
+      shDyn = six @(IxDyn "m")
+      in0 = mkInput "x0" sh8
+      in1 = mkInput "x1" sh8
+      inDyn = mkInput "xd" shDyn
+
+  -- 1. 0-trip dynamic loop with EIndex at index 0 inside an invariant expression:
+  -- When m == 0, hoisting (inDyn ! 0) out of NFor (IxDyn "m") would read OOB!
+  let zeroTripNode :: RawNode VoidS (IxDyn "m") Double
+      zeroTripNode =
+        withFresh emptyScope $ \b _ ->
+          let ix0 = RIxFromOrd shDyn (mkLit (0 :: Int64))
+              invRead = mkIndex (sinkClosedNode inDyn) ix0
+              redBody =
+                withFresh emptyScope $ \bK _ ->
+                  mkReduce
+                    (reifyMonoidChoice MonSum)
+                    sh8
+                    bK
+                    (mkBinOp BAdd (mkIndex (sinkClosedNode inDyn) ix0) (mkIndex (sinkClosedNode in0) (RIxVar (nameOf bK) sh8)))
+           in mkFor shDyn b (mkBinOp BAdd invRead (sinkClosedExpr redBody))
+      zeroTripCSE = cseRawNode zeroTripNode
+      dEnv0 = Map.singleton "m" 0
+      hIn0 = Map.insert "xd" (HostInput shDyn (VS.empty :: VS.Vector Double)) hIn
+  either (\e -> annotate ("zeroTrip verify: " <> e) >> failure) pure (verifyRawNode zeroTripCSE)
+  rZ0 <- either (\t -> annotateShow t >> failure) pure (evalRefNode dEnv0 hIn0 zeroTripNode)
+  rZ1 <- either (\t -> annotateShow t >> failure) pure (evalRefNode dEnv0 hIn0 zeroTripCSE)
+  VS.length rZ0 === 0
+  VS.length rZ1 === 0
+
+  -- 2. EIf-before-straight-line sharing: EIf c (big + 1) 0 + big must remain
+  -- sound and idempotent under CSE.
+  let eifShareNode :: RawNode VoidS (IxFin 8) Double
+      eifShareNode =
+        withFresh emptyScope $ \b _ ->
+          let ix = RIxVar (nameOf b) sh8
+              v0 = mkIndex (sinkClosedNode in0) ix
+              v1 = mkIndex (sinkClosedNode in1) ix
+              big = mkUnOp USin (mkBinOp BAdd (mkBinOp BMul v0 v0) (mkBinOp BMul v1 v1))
+              cond = mkCmp CGt v0 (mkLit (0.0 :: Double))
+           in mkFor sh8 b (mkBinOp BAdd (mkIf cond (mkBinOp BAdd big (mkLit 1.0)) (mkLit 0.0)) big)
+      eifCSE = cseRawNode eifShareNode
+  either (\e -> annotate ("eifShare verify: " <> e) >> failure) pure (verifyRawNode eifCSE)
+  rawNodeDigest (cseRawNode eifCSE) === rawNodeDigest eifCSE
+  rE0 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hIn eifShareNode)
+  rE1 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hIn eifCSE)
+  assert (approxVecD 1e-12 rE0 rE1)
+
+  -- 3. Sibling EReduce LICM: two sibling EReduces sharing the same outer-invariant
+  -- expression should both share a single hoisted binding and preserve semantics.
+  let sibRedNode :: RawNode VoidS (IxFin 8) Double
+      sibRedNode =
+        withFresh emptyScope $ \bI sc1 ->
+          let ixI = RIxVar (nameOf bI) sh8
+              invE = mkUnOp UExp (mkUnOp USin (mkIndex (sinkClosedNode in0) ixI))
+              red1 =
+                withFresh sc1 $ \bK _ ->
+                  mkReduce (reifyMonoidChoice MonSum) sh8 bK (mkBinOp BMul (sinkExpr invE) (mkIndex (sinkClosedNode in1) (RIxVar (nameOf bK) sh8)))
+              red2 =
+                withFresh sc1 $ \bK _ ->
+                  mkReduce (reifyMonoidChoice MonSum) sh8 bK (mkBinOp BAdd (sinkExpr invE) (mkIndex (sinkClosedNode in1) (RIxVar (nameOf bK) sh8)))
+           in mkFor sh8 bI (mkBinOp BAdd red1 red2)
+      sibCSE = cseRawNode sibRedNode
+  either (\e -> annotate ("sibRed verify: " <> e) >> failure) pure (verifyRawNode sibCSE)
+  rawNodeDigest (cseRawNode sibCSE) === rawNodeDigest sibCSE
+  rS0 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hIn sibRedNode)
+  rS1 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hIn sibCSE)
+  assert (approxVecD 1e-11 rS0 rS1)
+
+  -- 4. DagWalk.exprSummaryAlg tracks MTab reads in STAtomicAddMTab
+  let atomicExpr :: RawExpr VoidS Double
+      atomicExpr =
+        withFresh emptyScope $ \bTab _ ->
+          let tNm = nameOf bTab
+              stms =
+                [ STNewMTab tNm sh8 in0,
+                  STAtomicAddMTab tNm sh8 (RIxConst 0 sh8) (mkLit (1.0 :: Double))
+                ]
+              resE = mkReadMTab tNm sh8 (RIxConst 0 sh8)
+           in mkRunSTScalar (STProgram stms (RawExprS resE))
+      stSum = analyzeExprSummary emptyDimEnv atomicExpr
+  esHasRunST stSum === True
+  esHasMemOrCtrl stSum === True
+  -- Also verify an STAtomicAddMTab referencing an outer MTab records it in esReadMTabs
+  let outerAtomicReads =
+        withFresh emptyScope $ \bOuterTab _ ->
+          let tOuter = nameOf bOuterTab
+              e :: RawExpr VoidS Double
+              e =
+                mkRunSTScalar
+                  ( STProgram
+                      [STAtomicAddMTab tOuter sh8 (RIxConst 0 sh8) (mkLit (1.0 :: Double))]
+                      (RawExprS (mkLit (0.0 :: Double)))
+                  )
+           in IS.member (nameId tOuter) (esReadMTabs (analyzeExprSummary emptyDimEnv e))
+  outerAtomicReads === True
+
+-- | Soundness of 'DagWalk.analyzeExprSummary' against 'RefEval', plus
+-- depth-30 diamond DAG sharing / non-blowup tests for 'liftScopedNodes',
+-- 'canonicalizeForILP', 'lowerSymbolicKernelContracts', and memoized
+-- 'verifyRawNode'.
+hprop_dagwalk_summary_and_diamond_sharing :: Property
+hprop_dagwalk_summary_and_diamond_sharing = withTests 40 . property $ do
+  eSpec <- forAll (genExprSpec 3 True False)
+  hIn <- forAllHostInputs1D
+  let sh8 = six @(IxFin 8)
+      in0 = mkInput "x0" sh8
+      in1 = mkInput "x1" sh8
+  -- 1. DagWalk.analyzeExprSummary soundness against RefEval
+  withFresh emptyScope $ \bIx sc1 -> do
+    let ixNm = nameOf bIx
+        ixId = nameId ixNm
+        expr = compileExprSpec sc1 sh8 ixNm in0 in1 eSpec
+        summ = analyzeExprSummary emptyDimEnv expr
+    -- If esFreeIx does not mention ixId, evaluating at ix=0 vs ix=7 must agree!
+    if not (IS.member ixId (esFreeIx summ))
+      then do
+        let r0 = evalRefExpr emptyDimEnv hIn (IM.singleton ixId 0) IM.empty expr
+            r7 = evalRefExpr emptyDimEnv hIn (IM.singleton ixId 7) IM.empty expr
+        case (r0, r7) of
+          (Right v0, Right v7) -> assert (approxDouble 1e-12 v0 v7)
+          (Left _, Left _) -> pure ()
+          other -> annotate ("freeIx mismatch: " <> show other) >> failure
+      else pure ()
+    -- If esUnsafeSpec is False and esHasMemOrCtrl is False, evaluation on finite inputs must not trap!
+    if not (esUnsafeSpec summ) && not (esHasMemOrCtrl summ)
+      then case evalRefExpr emptyDimEnv hIn (IM.singleton ixId 0) IM.empty expr of
+        Right _ -> pure ()
+        Left tr -> annotate ("unexpected trap on safe ExprSummary: " <> show tr) >> failure
+      else pure ()
+
+  -- 2. Depth-30 diamond DAG: 2^30 paths if unmemoized, O(30) with Merkle DAG sharing!
+  let buildDiamond :: Int -> RawNode VoidS (IxFin 8) Double -> RawNode VoidS (IxFin 8) Double
+      buildDiamond 0 nd = nd
+      buildDiamond k nd =
+        let nxt =
+              withFresh emptyScope $ \b _ ->
+                let ix = RIxVar (nameOf b) sh8
+                    v = mkIndex (sinkClosedNode nd) ix
+                 in mkFor sh8 b (mkBinOp BMul (mkLit (0.5 :: Double)) (mkBinOp BAdd v v))
+         in buildDiamond (k - 1) nxt
+      diamond30 = buildDiamond 30 in0
+      lifted30 = liftScopedNodes diamond30
+      canon30 = canonicalizeForILP lifted30
+      sym30 = lowerSymbolicKernelContracts canon30
+  either (\e -> annotate ("diamond30 verify: " <> e) >> failure) pure (verifyRawNode diamond30)
+  either (\e -> annotate ("lifted30 verify: " <> e) >> failure) pure (verifyRawNode lifted30)
+  either (\e -> annotate ("canon30 verify: " <> e) >> failure) pure (verifyRawNode canon30)
+  either (\e -> annotate ("sym30 verify: " <> e) >> failure) pure (verifyRawNode sym30)
+  rOrig <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hIn diamond30)
+  rSym <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hIn sym30)
+  assert (approxVecD 1e-10 rOrig rSym)

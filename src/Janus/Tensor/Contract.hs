@@ -536,7 +536,8 @@ contractNodeWith fn = TNode $ \sc ->
           totalScale = scale * discFactor
        in if null epsList && not hasDupOut && not (null ops) && not hasDynDisc
             then
-              let baseNode = emitPlainContract sc sr outSh outLs verts ops
+              let activeVerts = Map.filterWithKey (\k _ -> IS.member k outSet || IS.member k opVerts) verts
+                  baseNode = emitPlainContract sc sr outSh outLs activeVerts ops
                in if totalScale == 1
                     then baseNode
                     else scaleNode sc outSh totalScale baseNode

@@ -50,6 +50,7 @@ module Janus.Tensor.Foil
     emptyScope,
     extendScope,
     extendScopeTo,
+    advanceScopeCounter,
     Distinct,
     DistinctEvidence (..),
     DExt,
@@ -267,6 +268,13 @@ extendScopeTo (UnsafeScope s) hi k =
     withForgedDExt @n @VoidS $
       k @VoidS (UnsafeScope (max s hi))
 {-# INLINE extendScopeTo #-}
+
+-- | Advance the fresh-name counter of a 'Scope' to at least @hi@ without
+-- changing the type-level scope @n@ (reserving IDs allocated in sibling
+-- sub-scopes so subsequent 'withFresh' calls stay strictly disjoint).
+advanceScopeCounter :: Scope n -> Int -> Scope n
+advanceScopeCounter (UnsafeScope s) hi = UnsafeScope (max s hi)
+{-# INLINE advanceScopeCounter #-}
 
 -- | Allocate a single fresh binder in scope @n@, yielding extended distinct
 -- scope @l@.

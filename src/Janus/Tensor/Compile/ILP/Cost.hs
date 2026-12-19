@@ -21,6 +21,9 @@ module Janus.Tensor.Compile.ILP.Cost
     ilpCostModelFromHardware,
     icPeakFlopsFor,
     icTranscFlopsFor,
+    smoothRoofline,
+    effBandwidth,
+    effComputePeaks,
     RooflineExpr (..),
     evalRoofline,
     emitRooflineMILP,
@@ -33,10 +36,6 @@ module Janus.Tensor.Compile.ILP.Cost
     -- * Single-Pass Foil Expression & Gather Analyzers
     evalSIxSafe,
     exprComputeCost,
-    exprTranscCost,
-    exprHasWhile,
-    exprAstSize,
-    exprHasExpensiveOp,
     exprRegPressure,
     exprContainsReduce,
     exprContainsST,
@@ -50,28 +49,29 @@ where
 import qualified Data.IntMap.Strict as IM
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as Text
-import GHC.TypeLits (symbolVal)
-import GHC.TypeNats (natVal)
 import Janus.Backend.C.Hardware
   ( CPUProfile (..),
     CacheLevel (..),
     GPUProfile (..),
     HardwareProfile (..),
+    cpuEffectiveBandwidth,
     cpuPeakFlopsDouble,
     cpuPeakFlopsFloat,
     cpuSingleCorePeakFlopsDouble,
+    gpuEffectiveBandwidth,
     gpuPeakFlopsDouble,
     hardwareBarrierLatencySec,
     hardwareLaunchLatencySec,
     hardwareMemBandwidth,
     hardwarePeakFlops,
+    hardwarePeakFlopsFor,
     hardwareSerialStepSec,
     hardwareTranscFlopsFor,
     hardwareTransposeBwRatio,
   )
 import Janus.Tensor.Compile.Algebra.Lattice (MaxPlus (..))
-import Janus.Tensor.Compile.DagWalk (ExprSummary (..), analyzeExprSummary)
-import Janus.Tensor.Compile.ILP.Solver (MILPBuilder, VarId, addContVar, addRowGe)
+import Janus.Tensor.Compile.DagWalk (ExprSummary (..), analyzeExprSummary, sixEvalSizeDefault)
+import Janus.Tensor.Compile.ILP.Solver (MILPBuilder, VarId, addContVar, addRowGe, negInf, posInf)
 import Janus.Tensor.Compile.Layout
   ( InterleaveStyle (..),
     LayoutLevelSpec (..),
@@ -80,7 +80,7 @@ import Janus.Tensor.Compile.Layout
     layoutInnermostUnitAxis,
   )
 import Janus.Tensor.Foil (binderId, nameId)
-import Janus.Tensor.IR (RawExpr (..), RawIx (..), ScalarBinOp (..))
+import Janus.Tensor.IR (RawExpr (..), RawIx (..), ScalarBinOp (..), ScalarUnOp (..))
 import Janus.Tensor.Index
   ( DimEnv,
     IxAffine (..),
@@ -152,7 +152,7 @@ gpuILPCostModel =
       icPeakFlopsF64 = 1.0e13,
       icSingleCoreFlopsF64 = 1.0e10,
       icTranscFlopsF32 = 2.5e12,
-      icTranscFlopsF64 = 4.5e12,
+      icTranscFlopsF64 = 6.0e11,
       icBarrierLatency = 4.0e-6,
       icSerialStepSec = 9.0e-8,
       icTransposeBwRatio = 0.80
@@ -241,6 +241,65 @@ icTranscFlopsFor cm elemTag elemBytes
   | otherwise =
       max 1.0e7 (icTranscFlopsF64 cm)
 
+-- | Smooth Roofline combiner: @sqrt(T_comp^2 + T_mem^2)@ converges to exact
+-- @max(T_comp, T_mem)@ in strongly compute- or memory-bound regimes and models
+-- partial (~30%) overlap imperfection when compute and memory are balanced.
+smoothRoofline :: Double -> Double -> Double
+smoothRoofline tc tm = sqrt (tc * tc + tm * tm)
+
+-- | Single-source-of-truth effective memory bandwidth (bytes/s) for a kernel
+-- of @nElems@ elements with working set @workBytes@, shared by both Phase-1
+-- costing and post-Phase-3 runtime estimation.
+effBandwidth :: HardwareProfile -> Bool -> Int -> Int -> Double
+effBandwidth hw isPar nElems workBytes =
+  let wb = max 64 workBytes
+   in case hw of
+        HWProfileCPU cp ->
+          let fullBw = max 1.0e8 (cpuEffectiveBandwidth cp wb)
+              nCores = max 1 (cpuNumCores cp)
+           in if isPar || nCores <= 1
+                then fullBw
+                else
+                  let dramBw = max 1.0e8 (cpuDramBandwidth cp)
+                      l3Bytes = max 1048576 (clSizeBytes (cpuL3 cp))
+                   in if wb > (l3Bytes * 3) `div` 2
+                        then 0.65 * dramBw
+                        else max (0.65 * dramBw) (fullBw / fromIntegral nCores)
+        HWProfileGPU gp ->
+          let fullBw = max 1.0e9 (gpuEffectiveBandwidth gp wb)
+              numSMs = max 1 (gpuNumSMs gp)
+              nBlks = max 1 ((nElems + 255) `div` 256)
+              occ = min 1.0 (max (1.0 / fromIntegral numSMs) (fromIntegral nBlks / fromIntegral (numSMs * 2)))
+           in max 1.0e8 (fullBw * occ)
+
+-- | Single-source-of-truth effective @(standardFlopsPerSec, transcOpsPerSec)@
+-- compute peaks for a kernel, shared by costing and estimation.
+effComputePeaks :: HardwareProfile -> Bool -> Int -> Text.Text -> Int -> Bool -> Bool -> (Double, Double)
+effComputePeaks hw isPar nElems elemTag elemBytes isContract hasWhile =
+  let basePeak = max 1.0e7 (hardwarePeakFlopsFor hw elemTag elemBytes)
+      baseTr = max 1.0e6 (hardwareTranscFlopsFor hw elemTag elemBytes)
+   in case hw of
+        HWProfileGPU gp ->
+          let numSMs = max 1 (gpuNumSMs gp)
+              fullSat = fromIntegral (numSMs * 256) :: Double
+              occ = min 1.0 (max (1.0 / fromIntegral numSMs) (fromIntegral (max 1 nElems) / fullSat))
+              divStd
+                | isContract = 1.0
+                | hasWhile = 2.5
+                | otherwise = 1.35
+              divTr = if hasWhile then 2.5 else 1.0
+           in (max 1.0e7 (basePeak * occ / divStd), max 1.0e6 (baseTr * occ / divTr))
+        HWProfileCPU cp ->
+          let nCores = max 1 (cpuNumCores cp)
+              simdLanes = max 1 (cpuSimdBytes cp `div` max 1 elemBytes)
+              coreDiv = if isPar then 1.0 else fromIntegral nCores
+              simdDiv
+                | isContract = 1.0
+                | hasWhile = fromIntegral (max 2 simdLanes)
+                | isPar = 1.8
+                | otherwise = fromIntegral (max 2 simdLanes)
+           in (max 1.0e6 (basePeak / (coreDiv * simdDiv)), max 1.0e6 (baseTr / coreDiv))
+
 --------------------------------------------------------------------------------
 -- 2. Unified Tropical `(max, +)` Roofline Algebra
 --------------------------------------------------------------------------------
@@ -266,9 +325,11 @@ evalRoofline valOf = \case
 
 -- | Emit exact linear epigraph constraints for a 'RooflineExpr' in a branded
 -- 'MILPBuilder s', returning the continuous variable representing its value.
+-- Uses unbounded lower\/upper bounds so negative linear\/constant expressions
+-- satisfy @evalRoofline == emitRooflineMILP@ exactly.
 emitRooflineMILP :: Double -> RooflineExpr s -> MILPBuilder s (VarId s)
 emitRooflineMILP objWeight expr = do
-  outV <- addContVar 0.0 1.0e18 objWeight
+  outV <- addContVar negInf posInf objWeight
   constrainGe outV expr
   pure outV
   where
@@ -276,6 +337,7 @@ emitRooflineMILP objWeight expr = do
     constrainGe target = \case
       RoofConst c -> addRowGe [(target, 1.0)] c
       RoofLinear ts c -> addRowGe ((target, 1.0) : [(v, negate w) | (v, w) <- ts]) c
+      RoofMax [] -> addRowGe [(target, 1.0)] 0.0
       RoofMax xs -> mapM_ (constrainGe target) xs
       RoofAdd xs -> do
         childVars <- mapM (emitRooflineMILP 0.0) xs
@@ -354,8 +416,8 @@ layoutAccessPenaltyBytes hw elemBytes dims lay mPrefAxis =
                   innerPos = length perm - 1
                   innerPad = safeAt innerPos pads PadNone
                   simdElems = case hw of
-                    HWProfileCPU cp -> max 4 (cpuSimdBytes cp `div` 4)
-                    HWProfileGPU _ -> 4
+                    HWProfileCPU cp -> max 1 (cpuSimdBytes cp `div` eb)
+                    HWProfileGPU _ -> max 1 (16 `div` eb)
                   unaligned = d >= 2 && innerDim > simdElems && (innerDim `mod` simdElems /= 0)
                in case innerPad of
                     PadNone | unaligned ->
@@ -386,25 +448,17 @@ layoutIndexAluFlops = \case
     case ls of
       [] -> 0.0
       _ ->
+        -- Each level's llLevelLayout is evaluated once per tile of volume
+        -- product(llTileExtents l) (1 for the leaf level with empty extents).
         let levelVols = map (max 1 . product . map snd . llTileExtents) ls
-            amortVols = scanr1 (*) levelVols
-         in 0.5 + sum [layoutIndexAluFlops (llLevelLayout l) / fromIntegral vol | (l, vol) <- zip ls amortVols]
+         in 0.5 + sum [layoutIndexAluFlops (llLevelLayout l) / fromIntegral vol | (l, vol) <- zip ls levelVols]
 
 --------------------------------------------------------------------------------
 -- 4. Single-Pass Foil Expression & Gather Analyzers (Backed by `DagWalk`)
 --------------------------------------------------------------------------------
 
 evalSIxSafe :: Int -> DimEnv -> SIx i -> Int
-evalSIxSafe defDyn env = go
-  where
-    go :: SIx k -> Int
-    go = \case
-      SIxUnit -> 1
-      SIxFin p -> fromIntegral (natVal p)
-      SIxDyn p -> Map.findWithDefault defDyn (Text.pack (symbolVal p)) env
-      SIxProd a b -> go a * go b
-      SIxSum a b -> go a + go b
-      SIxTagged _ a -> go a
+evalSIxSafe = sixEvalSizeDefault
 
 exprRegPressure :: RawExpr n a -> Int
 exprRegPressure e =
@@ -414,18 +468,6 @@ exprRegPressure e =
 
 exprComputeCost :: DimEnv -> RawExpr n a -> Double
 exprComputeCost dEnv e = esFlops (analyzeExprSummary dEnv e)
-
-exprTranscCost :: DimEnv -> RawExpr n a -> Double
-exprTranscCost dEnv e = esTranscFlops (analyzeExprSummary dEnv e)
-
-exprHasWhile :: RawExpr n a -> Bool
-exprHasWhile e = esHasWhile (analyzeExprSummary Map.empty e)
-
-exprAstSize :: RawExpr n a -> Int
-exprAstSize e = esAstSize (analyzeExprSummary Map.empty e)
-
-exprHasExpensiveOp :: RawExpr n a -> Bool
-exprHasExpensiveOp e = esHasExpensiveOp (analyzeExprSummary Map.empty e)
 
 exprContainsReduce :: RawExpr n a -> Bool
 exprContainsReduce e = esHasReduce (analyzeExprSummary Map.empty e)
@@ -544,7 +586,7 @@ data OrdAccess
 ixGatherInfo :: Int -> RawIx n k -> (Bool, Double)
 ixGatherInfo loopVar ix
   | ixIsSimpleVar loopVar ix = (True, 0.0)
-  | otherwise = (False, go IM.empty ix)
+  | otherwise = (False, go ix)
   where
     joinOA :: OrdAccess -> OrdAccess -> OrdAccess
     joinOA = max
@@ -566,7 +608,9 @@ ixGatherInfo loopVar ix
         case (classifyIx env a, classifyIx env b) of
           (OAConst, pb) -> pb
           (OABlock, pb) -> pb
-          (pa, OAConst) -> pa
+          (_, OAConst) -> OAStrided
+          (_, OABlock) -> OAStrided
+          (OAUnit, OAUnit) -> OAStrided
           (pa, pb) -> joinOA pa pb
       RIxFst p ->
         case classifyIx env p of
@@ -600,11 +644,13 @@ ixGatherInfo loopVar ix
       EOrd _ ix' -> classifyIx env ix'
       EAnnotate _ _ x -> classifyExpr env x
       ECast _ x -> classifyExpr env x
-      EUnOp _ _ x ->
-        case classifyExpr env x of
-          OAConst -> OAConst
-          OAUnit -> OARev
-          other -> other
+      EUnOp _ op x ->
+        case (op, classifyExpr env x) of
+          (_, OAConst) -> OAConst
+          (UNeg, OAUnit) -> OARev
+          (UNeg, OARev) -> OAUnit
+          (UNeg, other) -> other
+          _ -> OAUnknown
       ELet _ b rhs body ->
         let env' = IM.insert (binderId b) (classifyExpr env rhs) env
          in classifyExpr env' body
@@ -660,17 +706,18 @@ ixGatherInfo loopVar ix
                 if px == OAConst && py == OAConst then OAConst else OAUnknown
       _ -> OAUnknown
 
-    go :: IM.IntMap OrdAccess -> RawIx m k' -> Double
-    go env = \case
+    go :: RawIx m k' -> Double
+    go = \case
       RIxVar {} -> 0.0
       RIxConst {} -> 0.0
-      RIxPair a b -> max (go env a) (go env b)
-      RIxFst p -> max 0.25 (go env p)
-      RIxSnd p -> go env p
-      RIxInL _ a -> go env a
-      RIxInR _ b -> go env b
-      RIxTag _ a -> go env a
-      RIxUntag a -> go env a
-      RIxApplyIso iso a -> min 1.0 (morphGatherPenalty (MorphIso iso) + go env a)
-      RIxApplyPrism pr a -> min 1.0 (morphGatherPenalty (MorphPrism pr) + go env a)
-      RIxFromOrd _ e -> oaPenalty (classifyExpr env e)
+      p@(RIxPair a b) ->
+        max (oaPenalty (classifyIx IM.empty p)) (max (go a) (go b))
+      RIxFst p -> max 0.25 (go p)
+      RIxSnd p -> go p
+      RIxInL _ a -> go a
+      RIxInR _ b -> go b
+      RIxTag _ a -> go a
+      RIxUntag a -> go a
+      RIxApplyIso iso a -> min 1.0 (morphGatherPenalty (MorphIso iso) + go a)
+      RIxApplyPrism pr a -> min 1.0 (morphGatherPenalty (MorphPrism pr) + go a)
+      RIxFromOrd _ e -> oaPenalty (classifyExpr IM.empty e)

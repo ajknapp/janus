@@ -16,6 +16,7 @@ module Test.Janus.Tensor.OptProps.Fusion
     hprop_canonicalize_for_ilp_sound,
     hprop_alpha_canonicalize_sound_and_unifies,
     hprop_absorb_iso_operand_sound,
+    hprop_fuse_phase2_soundness_regressions,
   )
 where
 
@@ -23,13 +24,14 @@ import Control.Monad (forM_)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
 import qualified Data.Map.Strict as Map
+import qualified Data.Text as Text
 import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (eqT)
 import qualified Data.Vector.Storable as VS
 import Hedgehog
 import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Range
-import Janus.Tensor.Algebra (StandardSR, someSemiring)
+import Janus.Tensor.Algebra (StandardSR, TropicalMinSR, someSemiring)
 import Janus.Tensor.Compile.Fuse
   ( absorbIsoOperand,
     alphaCanonicalizeMulti,
@@ -37,7 +39,9 @@ import Janus.Tensor.Compile.Fuse
     canonicalizeMultiForILP,
     liftScopedNodes,
     liftScopedNodesMulti,
+    lowerSymbolicKernelContracts,
   )
+import Janus.Tensor.Compile.Layout (TensorLayout (..), layoutHintAttrKey)
 import Janus.Tensor.Compile.ILP
   ( aggressiveCPUILPConfig,
     defaultCPUILPConfig,
@@ -60,22 +64,31 @@ import Janus.Tensor.IR
   ( ContractOperand (..),
     ContractSpec (..),
     RawIx (..),
-    RawNode,
+    RawNode (..),
     ScalarBinOp (..),
+    ScalarCmpOp (..),
     SomeRawNode (..),
+    mkAnnotateNode,
     mkAssocScan,
     mkBinOp,
+    mkCmp,
     mkContract,
     mkFor,
+    mkIf,
     mkIndex,
     mkInput,
+    mkLet,
     mkLit,
+    mkOrd,
     mkReduce,
     mkReindex,
+    mkScalarVar,
+    mkSelect,
     rawNodeDigest,
     sinkClosedNode,
     sinkIx,
   )
+import Janus.Tensor.Types (emptyPrimAttrs, insertPrimAttr, lookupPrimAttr, primTagAttrKey)
 import Janus.Tensor.Index
   ( DimSpec (..),
     IxFin,
@@ -88,6 +101,7 @@ import Janus.Tensor.Index
   )
 import Janus.Tensor.Lower.CPU
   ( CompileConfig (..),
+    HostInput (..),
     defaultCompileConfig,
     evalMultiTensorIO,
     evalTensorIO,
@@ -358,3 +372,144 @@ hprop_absorb_iso_operand_sound = withTests 100 . property $ do
   r0 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hIn nOrig)
   r1 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hIn nAbs)
   assert (approxVecD 1e-10 r0 r1)
+
+--------------------------------------------------------------------------------
+-- 7. Phase-2 Fuse / Lift / Optic / Canonicalize Regression Properties
+--------------------------------------------------------------------------------
+
+hprop_fuse_phase2_soundness_regressions :: Property
+hprop_fuse_phase2_soundness_regressions = withTests 40 . property $ do
+  let genVal = Gen.double (Range.linearFrac (-3.0) 3.0)
+  v4 <- forAll $ VS.fromList <$> Gen.list (Range.singleton 4) genVal
+  m4 <- forAll $ VS.fromList <$> Gen.list (Range.singleton 16) genVal
+  let sh4 = six @(IxFin 4)
+      sh44 = six @Mat4
+      inV = mkInput @_ @Double "v" sh4
+      inM = mkInput @_ @Double "m" sh44
+      hIn =
+        Map.fromList
+          [ ("v", HostInput sh4 v4),
+            ("m", HostInput sh44 m4),
+            ("z", HostInput sh4 (VS.fromList ([0.0, 1.0, 0.0, 2.0] :: [Double])))
+          ]
+
+  -- 1. Nested trapping EIf MUST NOT collapse into eager BAnd (would divide by 0 when z == 0!)
+  let inZ = mkInput @_ @Double "z" sh4
+      trapGuardNode :: RawNode VoidS (IxFin 4) Double
+      trapGuardNode =
+        withFresh emptyScope $ \b _ ->
+          let ix = RIxVar (nameOf b) sh4
+              zv = mkIndex (sinkClosedNode inZ) ix
+              yv = mkIndex (sinkClosedNode inV) ix
+              c1 = mkCmp CNe zv (mkLit 0.0)
+              c2 = mkCmp CGt (mkBinOp BDiv (mkLit 1.0) zv) (mkLit 0.25)
+           in mkFor sh4 b (mkIf c1 (mkIf c2 yv (mkLit 0.0)) (mkLit 0.0))
+      trapGuardCan = canonicalizeForILP trapGuardNode
+  either (\e -> annotate ("trapGuard verify: " <> e) >> failure) pure (verifyRawNode trapGuardCan)
+  rT0 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hIn trapGuardNode)
+  rT1 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hIn trapGuardCan)
+  assert (approxVecD 1e-12 rT0 rT1)
+
+  -- 2. Non-StandardSR (TropicalMinSR) contraction with eyeTab MUST NOT be
+  -- rewritten as a StandardSR Kronecker identity!
+  let eye44 :: RawNode VoidS Mat4 Double
+      eye44 =
+        withFresh emptyScope $ \b _ ->
+          let ix = RIxVar (nameOf b) sh44
+           in mkFor sh44 b (mkSelect (mkCmp CEq (mkOrd (RIxFst ix)) (mkOrd (RIxSnd ix))) (mkLit 1.0) (mkLit 0.0))
+      verts4 = Map.fromList [(0, DimStatic 4), (1, DimStatic 4), (2, DimStatic 4)]
+      tropNode :: RawNode VoidS Mat4 Double
+      tropNode =
+        mkContract
+          (someSemiring @TropicalMinSR @Double)
+          (ContractSpec sh44 [0, 2] verts4 [ContractOperand eye44 [0, 1], ContractOperand inM [1, 2]])
+      tropCan = canonicalizeForILP tropNode
+  either (\e -> annotate ("trop verify: " <> e) >> failure) pure (verifyRawNode tropCan)
+  rTr0 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hIn tropNode)
+  rTr1 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hIn tropCan)
+  assert (approxVecD 1e-12 rTr0 rTr1)
+
+  -- 3. ELet whose binder is ONLY used inside an open NFor inside EIndex:
+  -- canonicalizeForILP MUST NOT delete the ELet as dead code!
+  let letInOpenEIndex :: RawNode VoidS (IxFin 4) Double
+      letInOpenEIndex =
+        withFresh emptyScope $ \bI sc1 ->
+          let ixI = RIxVar (nameOf bI) sh4
+              rhs = mkBinOp BAdd (mkIndex (sinkClosedNode inV) ixI) (mkLit 2.5)
+           in mkFor sh4 bI $
+                withFresh sc1 $ \bSc sc2 ->
+                  let openInner =
+                        withFresh sc2 $ \bJ _ ->
+                          mkFor sh4 bJ $
+                            mkBinOp BMul (mkScalarVar (sinkName (nameOf bSc)) "s") (mkIndex (sinkClosedNode inV) (RIxVar (nameOf bJ) sh4))
+                   in mkLet bSc rhs (mkIndex openInner (RIxVar (sinkName (nameOf bI)) sh4))
+      letCan = canonicalizeForILP letInOpenEIndex
+  either (\e -> annotate ("letInOpenEIndex verify: " <> e) >> failure) pure (verifyRawNode letCan)
+  rL0 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hIn letInOpenEIndex)
+  rL1 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hIn letCan)
+  assert (approxVecD 1e-12 rL0 rL1)
+
+  -- 4. absorbIsoOperand preserves semantic NAnnotate (layoutHintAttrKey & remat_bwd:)
+  let layAttrs = insertPrimAttr layoutHintAttrKey (LayoutStrided [1, 0] []) emptyPrimAttrs
+      rematAttrs = insertPrimAttr primTagAttrKey (Text.pack "remat_bwd:k0") emptyPrimAttrs
+      swappedM = mkReindex (MorphIso ixSwap) inM
+      opLay = absorbIsoOperand (ContractOperand (mkAnnotateNode layAttrs swappedM) [0, 1])
+      opRemat = absorbIsoOperand (ContractOperand (mkAnnotateNode rematAttrs swappedM) [0, 1])
+  case opLay of
+    ContractOperand (NAnnotate _ a _) _ ->
+      lookupPrimAttr layoutHintAttrKey a === Just (LayoutStrided [1, 0] [])
+    _ -> annotate "absorbIsoOperand stripped layoutHintAttrKey" >> failure
+  case opRemat of
+    ContractOperand (NAnnotate _ a _) _ ->
+      lookupPrimAttr primTagAttrKey a === Just (Text.pack "remat_bwd:k0")
+    _ -> annotate "absorbIsoOperand stripped remat_bwd:" >> failure
+
+  -- 5. liftScopedNodes preserves remat_bwd: annotation and handles unliftable
+  -- NAssocScan operand without producing an ill-scoped NRunST!
+  let rematNested :: RawNode VoidS (IxFin 4) Double
+      rematNested =
+        withFresh emptyScope $ \bOuter sc1 ->
+          let innerFor =
+                withFresh sc1 $ \bInner _ ->
+                  mkFor sh4 bInner $
+                    mkBinOp BAdd (mkIndex (sinkClosedNode inV) (RIxVar (sinkName (nameOf bOuter)) sh4)) (mkIndex (sinkClosedNode inV) (RIxVar (nameOf bInner) sh4))
+              annInner = mkAnnotateNode rematAttrs innerFor
+           in mkFor sh4 bOuter (mkIndex annInner (RIxVar (nameOf bOuter) sh4))
+      rematLifted = liftScopedNodes rematNested
+  either (\e -> annotate ("rematLifted verify: " <> e) >> failure) pure (verifyRawNode rematLifted)
+  rRm0 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hIn rematNested)
+  rRm1 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hIn rematLifted)
+  assert (approxVecD 1e-12 rRm0 rRm1)
+
+  -- Unliftable NAssocScan operand: open NContract capturing outer bOuter inside NAssocScan
+  let unliftableScan :: RawNode VoidS (IxFin 4) Double
+      unliftableScan =
+        withFresh emptyScope $ \bOuter sc1 ->
+          let openOp =
+                withFresh sc1 $ \bJ _ ->
+                  mkFor sh4 bJ $
+                    mkBinOp BAdd (mkIndex (sinkClosedNode inV) (RIxVar (sinkName (nameOf bOuter)) sh4)) (mkIndex (sinkClosedNode inV) (RIxVar (nameOf bJ) sh4))
+              openContract =
+                mkContract
+                  (someSemiring @StandardSR @Double)
+                  (ContractSpec sh4 [0] (Map.fromList [(0, DimStatic 4), (1, DimStatic 4)]) [ContractOperand (sinkClosedNode inM) [0, 1], ContractOperand openOp [1]])
+              scanNode = mkAssocScan (reifyMonoidChoice MonSum) sh4 openContract
+           in mkFor sh4 bOuter (mkIndex scanNode (RIxVar (nameOf bOuter) sh4))
+      unliftableLifted = liftScopedNodes unliftableScan
+  either (\e -> annotate ("unliftableScan verify: " <> e) >> failure) pure (verifyRawNode unliftableLifted)
+
+  -- 6. Depth-28 expression diamond DAG: liftScopedNodes, canonicalizeForILP, and
+  -- lowerSymbolicKernelContracts must all run in O(|DAG|) linear time!
+  let diamondNode :: RawNode VoidS (IxFin 4) Double
+      diamondNode =
+        withFresh emptyScope $ \b _ ->
+          let e0 = mkIndex (sinkClosedNode inV) (RIxVar (nameOf b) sh4)
+              buildD 0 e = e
+              buildD k e = buildD (k - 1) (mkBinOp BAdd e e)
+           in mkFor sh4 b (buildD (28 :: Int) e0)
+      dLift = liftScopedNodes diamondNode
+      dSym = lowerSymbolicKernelContracts diamondNode
+      dCan = canonicalizeForILP diamondNode
+  either (\e -> annotate ("diamond lift verify: " <> e) >> failure) pure (verifyRawNode dLift)
+  either (\e -> annotate ("diamond sym verify: " <> e) >> failure) pure (verifyRawNode dSym)
+  either (\e -> annotate ("diamond can verify: " <> e) >> failure) pure (verifyRawNode dCan)

@@ -103,7 +103,11 @@ static int32_t run_and_extract(
   return out_result->status;
 }
 
-int32_t janus_highs_solve_mip(
+/* Shared HiGHS model setup: configures options, converts int32 CSR arrays,
+ * passes MIP/LP to HiGHS, and installs optional sparse primal warm-start.
+ * Returns 0 on success (setting *out_has_integer), -1 on error/OOM. */
+static int setup_highs_model(
+    void *highs,
     int32_t num_col,
     int32_t num_row,
     int32_t num_nz,
@@ -127,32 +131,7 @@ int32_t janus_highs_solve_mip(
     int32_t max_simplex_iters,
     int32_t num_threads,
     int32_t quiet,
-    double *out_col_value,
-    janus_highs_result *out_result) {
-  if (!out_result) {
-    return JANUS_HIGHS_ERROR;
-  }
-  out_result->status = JANUS_HIGHS_ERROR;
-  out_result->model_status = (int32_t)kHighsModelStatusNotset;
-  out_result->objective = 0.0;
-  out_result->mip_gap = 0.0;
-  out_result->solve_time_ms = 0.0;
-  out_result->mip_node_count = 0;
-
-  if (num_col <= 0) {
-    out_result->status = JANUS_HIGHS_OK_OPTIMAL;
-    out_result->model_status = (int32_t)kHighsModelStatusOptimal;
-    out_result->objective = offset;
-    return JANUS_HIGHS_OK_OPTIMAL;
-  }
-
-  pthread_mutex_lock(&janus_highs_mutex);
-  void *highs = Highs_create();
-  if (!highs) {
-    pthread_mutex_unlock(&janus_highs_mutex);
-    return JANUS_HIGHS_ERROR;
-  }
-
+    int *out_has_integer) {
   if (quiet) {
     Highs_setBoolOptionValue(highs, "output_flag", 0);
     Highs_setBoolOptionValue(highs, "log_to_console", 0);
@@ -165,9 +144,8 @@ int32_t janus_highs_solve_mip(
   }
   if (max_mip_nodes > 0) {
     Highs_setIntOptionValue(highs, "mip_max_nodes", (HighsInt)max_mip_nodes);
-    int32_t stall_cap = max_mip_nodes / 4;
-    if (stall_cap < 16) stall_cap = 16;
-    if (stall_cap > 64) stall_cap = 64;
+    int32_t stall_cap = max_mip_nodes / 2;
+    if (stall_cap < 32) stall_cap = 32;
     Highs_setIntOptionValue(highs, "mip_max_stall_nodes", (HighsInt)stall_cap);
   }
   if (max_simplex_iters > 0) {
@@ -183,24 +161,25 @@ int32_t janus_highs_solve_mip(
   HighsInt *h_index = NULL;
   HighsInt *h_integ = NULL;
   int has_integer = 0;
+  int rc = -1;
 
   if (num_row > 0) {
     h_start = (HighsInt *)malloc((size_t)num_row * sizeof(HighsInt));
-    if (!h_start) goto cleanup_oom;
+    if (!h_start) goto cleanup;
     for (int32_t i = 0; i < num_row; ++i) {
       h_start[i] = (HighsInt)a_start[i];
     }
   }
   if (num_nz > 0) {
     h_index = (HighsInt *)malloc((size_t)num_nz * sizeof(HighsInt));
-    if (!h_index) goto cleanup_oom;
+    if (!h_index) goto cleanup;
     for (int32_t i = 0; i < num_nz; ++i) {
       h_index[i] = (HighsInt)a_index[i];
     }
   }
   if (integrality != NULL) {
     h_integ = (HighsInt *)malloc((size_t)num_col * sizeof(HighsInt));
-    if (!h_integ) goto cleanup_oom;
+    if (!h_integ) goto cleanup;
     for (int32_t i = 0; i < num_col; ++i) {
       if (integrality[i] == JANUS_HIGHS_VAR_INTEGER) {
         h_integ[i] = kHighsVarTypeInteger;
@@ -253,12 +232,11 @@ int32_t janus_highs_solve_mip(
   }
 
   if (pass_status == kHighsStatusError) {
-    goto cleanup_done;
+    goto cleanup;
   }
 
   /* Optional sparse primal warm-start so HiGHS immediately starts with a valid
-   * incumbent (never returning no-solution on time limit) and focuses search on
-   * improving upon classic vertical fusion. */
+   * incumbent (never returning no-solution on work/time limit). */
   if (has_integer && num_init_sol > 0 && init_sol_idx != NULL && init_sol_val != NULL) {
     HighsInt *h_init_idx = (HighsInt *)malloc((size_t)num_init_sol * sizeof(HighsInt));
     if (h_init_idx != NULL) {
@@ -270,24 +248,81 @@ int32_t janus_highs_solve_mip(
     }
   }
 
-  run_and_extract(highs, has_integer, out_col_value, out_result);
+  *out_has_integer = has_integer;
+  rc = 0;
 
-cleanup_done:
+cleanup:
   free(h_start);
   free(h_index);
   free(h_integ);
+  return rc;
+}
+
+int32_t janus_highs_solve_mip(
+    int32_t num_col,
+    int32_t num_row,
+    int32_t num_nz,
+    int32_t sense,
+    double offset,
+    const double *col_cost,
+    const double *col_lower,
+    const double *col_upper,
+    const double *row_lower,
+    const double *row_upper,
+    const int32_t *a_start,
+    const int32_t *a_index,
+    const double *a_value,
+    const int32_t *integrality,
+    int32_t num_init_sol,
+    const int32_t *init_sol_idx,
+    const double *init_sol_val,
+    double time_limit_sec,
+    double mip_rel_gap,
+    int32_t max_mip_nodes,
+    int32_t max_simplex_iters,
+    int32_t num_threads,
+    int32_t quiet,
+    double *out_col_value,
+    janus_highs_result *out_result) {
+  if (!out_result) {
+    return JANUS_HIGHS_ERROR;
+  }
+  out_result->status = JANUS_HIGHS_ERROR;
+  out_result->model_status = (int32_t)kHighsModelStatusNotset;
+  out_result->objective = 0.0;
+  out_result->mip_gap = 0.0;
+  out_result->solve_time_ms = 0.0;
+  out_result->mip_node_count = 0;
+
+  if (num_col <= 0) {
+    out_result->status = JANUS_HIGHS_OK_OPTIMAL;
+    out_result->model_status = (int32_t)kHighsModelStatusOptimal;
+    out_result->objective = offset;
+    return JANUS_HIGHS_OK_OPTIMAL;
+  }
+
+  pthread_mutex_lock(&janus_highs_mutex);
+  void *highs = Highs_create();
+  if (!highs) {
+    pthread_mutex_unlock(&janus_highs_mutex);
+    return JANUS_HIGHS_ERROR;
+  }
+
+  int has_integer = 0;
+  if (setup_highs_model(
+          highs, num_col, num_row, num_nz, sense, offset,
+          col_cost, col_lower, col_upper, row_lower, row_upper,
+          a_start, a_index, a_value, integrality,
+          num_init_sol, init_sol_idx, init_sol_val,
+          time_limit_sec, mip_rel_gap, max_mip_nodes,
+          max_simplex_iters, num_threads, quiet,
+          &has_integer) == 0) {
+    run_and_extract(highs, has_integer, out_col_value, out_result);
+  }
+
   Highs_destroy(highs);
   pthread_mutex_unlock(&janus_highs_mutex);
   return out_result->status;
-
-cleanup_oom:
-  free(h_start);
-  free(h_index);
-  free(h_integ);
-  Highs_destroy(highs);
-  pthread_mutex_unlock(&janus_highs_mutex);
-  out_result->status = JANUS_HIGHS_ERROR;
-  return JANUS_HIGHS_ERROR;
 }
 
 int32_t janus_highs_solve_mip_topk(
@@ -339,129 +374,33 @@ int32_t janus_highs_solve_mip_topk(
     return -1;
   }
 
-  if (quiet) {
-    Highs_setBoolOptionValue(highs, "output_flag", 0);
-    Highs_setBoolOptionValue(highs, "log_to_console", 0);
-  }
-  if (time_limit_sec > 0.0) {
-    Highs_setDoubleOptionValue(highs, "time_limit", time_limit_sec);
-  }
-  if (mip_rel_gap >= 0.0) {
-    Highs_setDoubleOptionValue(highs, "mip_rel_gap", mip_rel_gap);
-  }
-  if (max_mip_nodes > 0) {
-    Highs_setIntOptionValue(highs, "mip_max_nodes", (HighsInt)max_mip_nodes);
-    int32_t stall_cap = max_mip_nodes / 4;
-    if (stall_cap < 16) stall_cap = 16;
-    if (stall_cap > 64) stall_cap = 64;
-    Highs_setIntOptionValue(highs, "mip_max_stall_nodes", (HighsInt)stall_cap);
-  }
-  if (max_simplex_iters > 0) {
-    Highs_setIntOptionValue(highs, "simplex_iteration_limit", (HighsInt)max_simplex_iters);
-  }
-  if (num_threads > 0) {
-    Highs_setIntOptionValue(highs, "threads", (HighsInt)num_threads);
-  }
-  Highs_setIntOptionValue(highs, "random_seed", (HighsInt)0);
-
-  HighsInt *h_start = NULL;
-  HighsInt *h_index = NULL;
-  HighsInt *h_integ = NULL;
   HighsInt *h_cut_idx = NULL;
   double *h_cut_val = NULL;
   int has_integer = 0;
   int32_t found = 0;
 
-  if (num_row > 0) {
-    h_start = (HighsInt *)malloc((size_t)num_row * sizeof(HighsInt));
-    if (!h_start) goto topk_oom;
-    for (int32_t i = 0; i < num_row; ++i) {
-      h_start[i] = (HighsInt)a_start[i];
-    }
-  }
-  if (num_nz > 0) {
-    h_index = (HighsInt *)malloc((size_t)num_nz * sizeof(HighsInt));
-    if (!h_index) goto topk_oom;
-    for (int32_t i = 0; i < num_nz; ++i) {
-      h_index[i] = (HighsInt)a_index[i];
-    }
-  }
-  if (integrality != NULL) {
-    h_integ = (HighsInt *)malloc((size_t)num_col * sizeof(HighsInt));
-    if (!h_integ) goto topk_oom;
-    for (int32_t i = 0; i < num_col; ++i) {
-      if (integrality[i] == JANUS_HIGHS_VAR_INTEGER) {
-        h_integ[i] = kHighsVarTypeInteger;
-        has_integer = 1;
-      } else {
-        h_integ[i] = kHighsVarTypeContinuous;
-      }
-    }
-  }
   if (num_cut_vars > 0 && cut_var_idx != NULL) {
     h_cut_idx = (HighsInt *)malloc((size_t)num_cut_vars * sizeof(HighsInt));
     h_cut_val = (double *)malloc((size_t)num_cut_vars * sizeof(double));
-    if (!h_cut_idx || !h_cut_val) goto topk_oom;
+    if (!h_cut_idx || !h_cut_val) {
+      found = -1;
+      goto topk_done;
+    }
     for (int32_t i = 0; i < num_cut_vars; ++i) {
       h_cut_idx[i] = (HighsInt)cut_var_idx[i];
     }
   }
 
-  HighsInt h_sense = (sense == JANUS_HIGHS_MAXIMIZE)
-                         ? kHighsObjSenseMaximize
-                         : kHighsObjSenseMinimize;
-  HighsInt pass_status;
-  if (has_integer) {
-    pass_status = Highs_passMip(
-        highs,
-        (HighsInt)num_col,
-        (HighsInt)num_row,
-        (HighsInt)num_nz,
-        kHighsMatrixFormatRowwise,
-        h_sense,
-        offset,
-        col_cost,
-        col_lower,
-        col_upper,
-        row_lower,
-        row_upper,
-        h_start,
-        h_index,
-        a_value,
-        h_integ);
-  } else {
-    pass_status = Highs_passLp(
-        highs,
-        (HighsInt)num_col,
-        (HighsInt)num_row,
-        (HighsInt)num_nz,
-        kHighsMatrixFormatRowwise,
-        h_sense,
-        offset,
-        col_cost,
-        col_lower,
-        col_upper,
-        row_lower,
-        row_upper,
-        h_start,
-        h_index,
-        a_value);
-  }
-
-  if (pass_status == kHighsStatusError) {
+  if (setup_highs_model(
+          highs, num_col, num_row, num_nz, sense, offset,
+          col_cost, col_lower, col_upper, row_lower, row_upper,
+          a_start, a_index, a_value, integrality,
+          num_init_sol, init_sol_idx, init_sol_val,
+          time_limit_sec, mip_rel_gap, max_mip_nodes,
+          max_simplex_iters, num_threads, quiet,
+          &has_integer) != 0) {
     found = -1;
     goto topk_done;
-  }
-
-  if (has_integer && num_init_sol > 0 && init_sol_idx != NULL && init_sol_val != NULL) {
-    HighsInt *h_init_idx = (HighsInt *)malloc((size_t)num_init_sol * sizeof(HighsInt));
-    if (h_init_idx != NULL) {
-      for (int32_t i = 0; i < num_init_sol; ++i) {
-        h_init_idx[i] = (HighsInt)init_sol_idx[i];
-      }
-      Highs_setSparseSolution(highs, (HighsInt)num_init_sol, h_init_idx, init_sol_val);
-      free(h_init_idx);
-    }
   }
 
   for (int32_t k = 0; k < max_k; ++k) {
@@ -505,22 +444,9 @@ int32_t janus_highs_solve_mip_topk(
   }
 
 topk_done:
-  free(h_start);
-  free(h_index);
-  free(h_integ);
   free(h_cut_idx);
   free(h_cut_val);
   Highs_destroy(highs);
   pthread_mutex_unlock(&janus_highs_mutex);
   return found;
-
-topk_oom:
-  free(h_start);
-  free(h_index);
-  free(h_integ);
-  free(h_cut_idx);
-  free(h_cut_val);
-  Highs_destroy(highs);
-  pthread_mutex_unlock(&janus_highs_mutex);
-  return -1;
 }

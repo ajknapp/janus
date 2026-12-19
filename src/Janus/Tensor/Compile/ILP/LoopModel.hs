@@ -45,13 +45,10 @@ module Janus.Tensor.Compile.ILP.LoopModel
     solvePhase3CPUContractionTopK,
     solvePhase3GPUContraction,
     solvePhase3GPUContractionTopK,
-    solvePhase3CPUElementwise,
     solvePhase3CPUElementwiseTopK,
-    solvePhase3GPUElementwise,
     solvePhase3GPUElementwiseTopK,
 
     -- * Cluster-Level Entry Points
-    extractRootContractionDims,
     extractAllContractionDims,
     extractElementwiseProfile,
     solvePhase3ForCluster,
@@ -61,12 +58,13 @@ module Janus.Tensor.Compile.ILP.LoopModel
 where
 
 import Control.Monad (forM_, when)
+import qualified Data.IntMap.Strict as IM
 import Data.List (nub, sortOn)
+import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust, mapMaybe)
 import Data.Proxy (Proxy (..))
-import Data.Typeable (eqT)
-import qualified Data.IntMap.Strict as IM
 import qualified Data.Text as Text
+import Data.Typeable (eqT)
 import Janus.Backend.C.Hardware
   ( CPUProfile (..),
     CacheLevel (..),
@@ -87,17 +85,13 @@ import Janus.Tensor.Algebra
     StandardSR,
     TensorScalar (..),
   )
-import Janus.Tensor.Compile.Algebra.GaloisT (GaloisId (..))
 import Janus.Tensor.Compile.Cluster
   ( FusedCluster (..),
     SomeClusterBinding (..),
   )
 import Janus.Tensor.Compile.DagWalk
-  ( DagFoldAlg (..),
-    DagRec,
-    recExpr,
-    recIx,
-    runMemoDagExpr,
+  ( ExprSummary (..),
+    analyzeExprSummary,
   )
 import Janus.Tensor.Compile.ILP.Cost
   ( RooflineExpr (..),
@@ -135,6 +129,7 @@ import Janus.Tensor.Compile.LoopSchedule
     defaultGPUMicroSchedule,
     gpuContractionToMicro,
     gpuElementwiseToMicro,
+    validateClusterSchedule,
   )
 import Janus.Tensor.Contract.Hypergraph
   ( BinaryStepMeta (..),
@@ -145,14 +140,9 @@ import Janus.Tensor.Contract.Hypergraph
 import Janus.Tensor.Foil (S (VoidS))
 import Janus.Tensor.IR
   ( ContractSpec,
-    HExprArgs (..),
     RawExpr (..),
-    RawExprS (..),
-    RawIx (..),
-    STProgram (..),
-    STStmt (..),
   )
-import Janus.Tensor.Index (DimEnv, IxIso (..), SIx (..), sixEvalSize)
+import Janus.Tensor.Index (DimEnv, SIx (..), sixEvalSize)
 
 --------------------------------------------------------------------------------
 -- 1. Configuration & Descriptors
@@ -327,8 +317,11 @@ simdLanesCPU cpu elemTag elemBytes
   | otherwise = 1
 
 -- | Eligible WMMA tile shape for a contraction given GPU profile & precision policy.
+-- Strictly disabled under 'PrecisionIEEE' (even for f16/bf16, since WMMA
+-- matrix-multiply-accumulate uses fused internal rounding/reassociation).
 eligibleWMMAShape :: GPUProfile -> MathPrecisionPolicy -> ContractionDims -> Maybe WMMAShape
 eligibleWMMAShape gpu prec cd
+  | prec == PrecisionIEEE = Nothing
   | not (cdIsStandardSR cd) = Nothing
   | cdM cd < 8 || cdN cd < 8 || cdK cd < 8 = Nothing
   | otherwise =
@@ -547,8 +540,14 @@ solvePhase3CPUContractionTopK cfg cpu maxK cd =
         0.0
 
       -- T_L1: Register-fill traffic from L1d = B*M*N*K*eb * (1/NR + 1/MR)
+      -- Cast each dimension to Double first to prevent 64-bit Int overflow!
       tL1 <- addContVar 0.0 1.0e18 0.0
-      let l1Scale = timeScale * (fromIntegral (bDim * mDim * nDim * kDim * eb) / bwL1)
+      let bD = fromIntegral bDim :: Double
+          mD = fromIntegral mDim :: Double
+          nD = fromIntegral nDim :: Double
+          kD = fromIntegral kDim :: Double
+          ebD = fromIntegral eb :: Double
+          l1Scale = timeScale * ((bD * mD * nD * kD * ebD) / bwL1)
       addRowEq
         ( (tL1, -1.0)
             : [(v, l1Scale / fromIntegral mr) | (mr, v) <- mrVars]
@@ -556,15 +555,15 @@ solvePhase3CPUContractionTopK cfg cpu maxK cd =
         )
         0.0
 
-      -- T_L2: Exact (NR, NC) A-panel reuse across JR + B-panel reads + C updates per KC strip
+      -- T_L2: Exact (NR, NC) A-panel reuse across JC*JR + B-panel reads + C updates per KC strip
       tL2 <- addContVar 0.0 1.0e18 0.0
-      let aBytes = fromIntegral (bDim * mDim * kDim * eb) :: Double
-          bBytes = fromIntegral (bDim * kDim * nDim * eb) :: Double
-          cBytes = fromIntegral (bDim * mDim * nDim * eb) :: Double
+      let aBytes = bD * mD * kD * ebD
+          bBytes = bD * kD * nD * ebD
+          cBytes = bD * mD * nD * ebD
           l2Scale = timeScale / bwL2
       addRowEq
         ( (tL2, -1.0)
-            : [(w, l2Scale * aBytes * fromIntegral (ceilDiv nc nr)) | ((nr, nc), w) <- wNNc]
+            : [(w, l2Scale * aBytes * fromIntegral (ceilDiv nDim nc) * fromIntegral (ceilDiv nc nr)) | ((nr, nc), w) <- wNNc]
             <> [(v, l2Scale * bBytes * fromIntegral (ceilDiv mDim mc)) | (mc, v) <- mcVars]
             <> [(v, l2Scale * 2.0 * cBytes * fromIntegral (ceilDiv kDim kc)) | (kc, v) <- kcVars]
         )
@@ -615,7 +614,7 @@ solvePhase3CPUContractionTopK cfg cpu maxK cd =
         ( (tDram, -1.0)
             : [(v, dramScale * aBytes * fromIntegral (ceilDiv nDim nc)) | (nc, v) <- ncVars]
             <> [(v, dramScale * bBytes * fromIntegral (ceilDiv mDim mc) * 0.5) | (mc, v) <- mcVars]
-            <> [(v, dramScale * (if bDim * mDim * nDim * eb > l3Cap then 2.0 * cBytes * fromIntegral (ceilDiv kDim kc) else 2.0 * cBytes) + kcSplitCost kc) | (kc, v) <- kcVars]
+            <> [(v, dramScale * (if cBytes > fromIntegral l3Cap then 2.0 * cBytes * fromIntegral (ceilDiv kDim kc) else 2.0 * cBytes) + kcSplitCost kc) | (kc, v) <- kcVars]
             <> [ (pA, packCostA - packBenefitA),
                  (pB, packCostB - packBenefitB)
                ]
@@ -706,14 +705,11 @@ solvePhase3CPUContractionTopK cfg cpu maxK cd =
                 ccsUnrollK = uk,
                 ccsTraversal = trav,
                 ccsPrefetchDist = if kDim >= 64 then 4 else 0,
-                ccsGrainSize = grain
+                ccsGrainSize = grain,
+                ccsLoopOrder = if ordCode == 0 then [0, 2, 3, 1] else [0, 1, 3, 2],
+                ccsParallelAxes = parAxes
               }
-       in (cpuContractionToMicro sched)
-            { cmsLoopOrder = if ordCode == 0 then [0, 2, 3, 1] else [0, 1, 3, 2],
-              cmsVecAxis = if cchVecW h > 1 then Just 2 else Nothing,
-              cmsUnroll = [(3, uk) | uk > 1],
-              cmsParallelAxes = parAxes
-            }
+       in cpuContractionToMicro sched
 
 fallbackCPUContractionSchedule :: CPUProfile -> ContractionDims -> CPUMicroSchedule
 fallbackCPUContractionSchedule cpu cd =
@@ -736,14 +732,11 @@ fallbackCPUContractionSchedule cpu cd =
             ccsUnrollK = 4,
             ccsTraversal = TravRowMajor,
             ccsPrefetchDist = 4,
-            ccsGrainSize = 1
+            ccsGrainSize = 1,
+            ccsLoopOrder = [0, 2, 3, 1],
+            ccsParallelAxes = [0, 1]
           }
-   in (cpuContractionToMicro sched)
-        { cmsLoopOrder = [0, 2, 3, 1],
-          cmsVecAxis = if vecW > 1 then Just 2 else Nothing,
-          cmsUnroll = [(3, 4)],
-          cmsParallelAxes = [0, 1]
-        }
+   in cpuContractionToMicro sched
 
 --------------------------------------------------------------------------------
 -- 4. Phase-3 GPU Contraction (Register-Tiled / Double-Buf / WMMA) HiGHS MILP
@@ -770,7 +763,7 @@ solvePhase3GPUContraction ::
 solvePhase3GPUContraction cfg gpu cd =
   case solvePhase3GPUContractionTopK cfg gpu 1 cd of
     ((_, s) : _) -> s
-    [] -> fallbackGPUContractionSchedule gpu cd
+    [] -> fallbackGPUContractionSchedule gpu (p3Precision cfg) cd
 
 solvePhase3GPUContractionTopK ::
   Phase3Config ->
@@ -780,7 +773,7 @@ solvePhase3GPUContractionTopK ::
   [(Double, GPUMicroSchedule)]
 solvePhase3GPUContractionTopK cfg gpu maxK cd =
   let res = solveTopKLoop (p3SolverConfig cfg) maxK build decode
-   in if null res then [(0.0, fallbackGPUContractionSchedule gpu cd)] else res
+   in if null res then [(0.0, fallbackGPUContractionSchedule gpu (p3Precision cfg) cd)] else res
   where
     bDim = max 1 (cdBatch cd)
     mDim = max 1 (cdM cd)
@@ -974,8 +967,14 @@ solvePhase3GPUContractionTopK cfg gpu maxK cd =
           )
 
       -- Roofline Component 2: Shared-memory read traffic = B*M*N*K*eb * (1/TM + 1/TN)
+      -- Cast each dimension to Double first to prevent 64-bit Int overflow!
       tSmem <- addContVar 0.0 1.0e18 0.0
-      let smemScale = timeScale * (fromIntegral (bDim * mDim * nDim * kDim * eb) / bwSmem)
+      let bD = fromIntegral bDim :: Double
+          mD = fromIntegral mDim :: Double
+          nD = fromIntegral nDim :: Double
+          kD = fromIntegral kDim :: Double
+          ebD = fromIntegral eb :: Double
+          smemScale = timeScale * ((bD * mD * nD * kD * ebD) / bwSmem)
       addRowEq
         ( (tSmem, -1.0)
             : [(v, smemScale / fromIntegral tm) | (tm, v) <- tmVars]
@@ -984,9 +983,9 @@ solvePhase3GPUContractionTopK cfg gpu maxK cd =
         0.0
 
       -- Roofline Component 3: HBM traffic + double-buffer/cp.async latency hiding + total-smem occupancy
-      let aBytes = fromIntegral (bDim * mDim * kDim * eb) :: Double
-          bBytes = fromIntegral (bDim * kDim * nDim * eb) :: Double
-          cBytes = fromIntegral (bDim * mDim * nDim * eb) :: Double
+      let aBytes = bD * mD * kD * ebD
+          bBytes = bD * kD * nD * ebD
+          cBytes = bD * mD * nD * ebD
           hbmScale = timeScale / bwHbm
           baseHbmIo = hbmScale * (aBytes + bBytes)
           l2Big = aBytes + bBytes > fromIntegral (gpuL2Bytes gpu)
@@ -1100,8 +1099,8 @@ solvePhase3GPUContractionTopK cfg gpu maxK cd =
                 gcsTraversal = trav
               }
 
-fallbackGPUContractionSchedule :: GPUProfile -> ContractionDims -> GPUMicroSchedule
-fallbackGPUContractionSchedule gpu cd =
+fallbackGPUContractionSchedule :: GPUProfile -> MathPrecisionPolicy -> ContractionDims -> GPUMicroSchedule
+fallbackGPUContractionSchedule gpu prec cd =
   gpuContractionToMicro
     GPUContractionSched
       { gcsBM = 64,
@@ -1115,7 +1114,7 @@ fallbackGPUContractionSchedule gpu cd =
         gcsSmemPad = 1,
         gcsDoubleBuffer = False,
         gcsUseCpAsync = False,
-        gcsUseWMMA = eligibleWMMAShape gpu PrecisionRelaxedAssoc cd,
+        gcsUseWMMA = eligibleWMMAShape gpu prec cd,
         gcsVecLoadWidth = if cdElemBytes cd == 4 then 4 else 1,
         gcsUnrollK = 8,
         gcsMinBlocksPerSM = 2,
@@ -1125,16 +1124,6 @@ fallbackGPUContractionSchedule gpu cd =
 --------------------------------------------------------------------------------
 -- 5. Phase-3 CPU & GPU Elementwise / Transpose / Stencil / Reduction Evaluators
 --------------------------------------------------------------------------------
-
-solvePhase3CPUElementwise ::
-  Phase3Config ->
-  CPUProfile ->
-  ElementwiseProfile ->
-  CPUMicroSchedule
-solvePhase3CPUElementwise cfg cpu ep =
-  case solvePhase3CPUElementwiseTopK cfg cpu 1 ep of
-    ((_, s) : _) -> s
-    [] -> defaultCPUMicroSchedule (max 1 (length (epDims ep)))
 
 solvePhase3CPUElementwiseTopK ::
   Phase3Config ->
@@ -1234,7 +1223,7 @@ solvePhase3CPUElementwiseTopK cfg cpu maxK ep =
           CPUElementwiseSched
             { cesLoopOrder = [0 .. rank - 1],
               cesTileL2 = [],
-              cesTileL1 = if t > 0 then [t, t] else [],
+              cesTileL1 = if t > 0 then (if rank <= 1 then [t] else [t, t]) else [],
               cesVecAxis = if vw > 1 then Just (rank - 1) else Nothing,
               cesVecWidth = vw,
               cesUnroll = [(rank - 1, u) | u > 1],
@@ -1258,24 +1247,14 @@ solvePhase3CPUElementwiseTopK cfg cpu maxK ep =
           tr <- travCands
       ]
 
-solvePhase3GPUElementwise ::
-  Phase3Config ->
-  GPUProfile ->
-  ElementwiseProfile ->
-  GPUMicroSchedule
-solvePhase3GPUElementwise cfg gpu ep =
-  case solvePhase3GPUElementwiseTopK cfg gpu 1 ep of
-    ((_, s) : _) -> s
-    [] -> defaultGPUMicroSchedule
-
 solvePhase3GPUElementwiseTopK ::
   Phase3Config ->
   GPUProfile ->
   Int ->
   ElementwiseProfile ->
   [(Double, GPUMicroSchedule)]
-solvePhase3GPUElementwiseTopK _cfg gpu maxK ep =
-  let res = take (max 1 maxK) (sortOn fst feasibleCands)
+solvePhase3GPUElementwiseTopK cfg gpu maxK ep =
+  let res = take (max 1 maxK) (dedupBySnd (sortOn fst feasibleCands))
    in if null res then [(0.0, defaultGPUMicroSchedule)] else res
   where
     dims = if null (epDims ep) then [1] else epDims ep
@@ -1284,12 +1263,14 @@ solvePhase3GPUElementwiseTopK _cfg gpu maxK ep =
     eb = max 1 (epElemBytes ep)
     isTransp = epHasTranspose ep && rank >= 2
     maxBlk = min 1024 (max 64 (gpuMaxThreadsPerBlock gpu))
+    -- For 2D transposes, block geometry is determined solely by tile size t;
+    -- use a single sentinel [0] instead of [16, 32] so TopK never emits duplicates.
     blkCands =
       if isTransp
-        then [16, 32]
+        then [0]
         else filter (<= maxBlk) (if totalElems >= 256 then [128, 256, 512] else [64, 128, 256])
     maxVec =
-      if isTransp || epHasInnerReduce ep
+      if isTransp || epHasInnerReduce ep || p3Precision cfg == PrecisionIEEE
         then 1
         else
           if eb == 4 && totalElems >= 4
@@ -1305,10 +1286,11 @@ solvePhase3GPUElementwiseTopK _cfg gpu maxK ep =
     workBytes = totalElems * eb * max 1 (epNumLoads ep + epNumStores ep)
     effBw = max 1.0e9 (gpuEffectiveBandwidth gpu workBytes)
     baseNs = 1.0e9 * fromIntegral workBytes / effBw
-    blkCost b =
-      let nBlks = ceilDiv totalElems (if isTransp then b * b else b)
+    blkCost b t =
+      let blkElems = if isTransp then max 1 (t * t) else max 1 b
+          nBlks = ceilDiv totalElems blkElems
           smFill = min 1.0 (fromIntegral nBlks / fromIntegral (max 1 (gpuNumSMs gpu)))
-          occPen = if b == 256 || b == 32 then 0.0 else 0.05
+          occPen = if (not isTransp && b == 256) || (isTransp && t == 32) then 0.0 else 0.05
        in baseNs * (1.0 / max 0.25 smFill - 1.0 + occPen)
     vecCost vw = baseNs * (0.12 / fromIntegral (max 1 vw))
     tileCost t =
@@ -1339,13 +1321,20 @@ solvePhase3GPUElementwiseTopK _cfg gpu maxK ep =
             }
 
     feasibleCands =
-      [ (baseNs + blkCost b + vecCost vw + tileCost t + travCost tr, mkSched b vw t tr)
+      [ (baseNs + blkCost b t + vecCost vw + tileCost t + travCost tr, mkSched b vw t tr)
         | b <- blkCands,
           vw <- vecCands,
           t <- tileCands,
           tileFeasible t,
           tr <- travCands
       ]
+
+    dedupBySnd = go []
+      where
+        go _ [] = []
+        go seen (p@(_, s) : rest)
+          | s `elem` seen = go seen rest
+          | otherwise = p : go (s : seen) rest
 
 --------------------------------------------------------------------------------
 -- 6. Cluster Feature Extraction & Top-Level Phase-3 Entry Points
@@ -1360,47 +1349,6 @@ sixDimsLocal dEnv = \case
   SIxProd a b -> sixDimsLocal dEnv a <> sixDimsLocal dEnv b
   SIxSum a b -> [sixEvalSize dEnv a + sixEvalSize dEnv b]
   SIxTagged _ s -> sixDimsLocal dEnv s
-
--- | Extract root contraction dimensions @(B, M, N, K)@ from a 'ClusterContract'.
-extractRootContractionDims :: DimEnv -> FusedCluster -> Maybe ContractionDims
-extractRootContractionDims dEnv = \case
-  ClusterContract
-    { ccSemiring = SomeSemiring (_ :: Proxy sr),
-      ccSpec = (spec :: ContractSpec VoidS i a),
-      ccTree = tree,
-      ccElemBytes = eb,
-      ccLeafPrologues = prols,
-      ccPostBindings = postBs
-    } ->
-      let hg = fromContractSpec dEnv spec
-          verts = hgVerts hg
-          dimOf ls = product [max 1 (IM.findWithDefault 1 v verts) | v <- ls]
-          isStd = isJust (eqT @sr @StandardSR)
-          eTag = scalarName (Proxy @a)
-       in case findLargestBinary tree of
-            Nothing -> Nothing
-            Just meta ->
-              Just
-                ContractionDims
-                  { cdBatch = dimOf (bsBatch meta),
-                    cdM = dimOf (bsM meta),
-                    cdN = dimOf (bsN meta),
-                    cdK = dimOf (bsK meta),
-                    cdElemBytes = eb,
-                    cdElemTag = eTag,
-                    cdIsStandardSR = isStd,
-                    cdHasPrologue = not (IM.null prols),
-                    cdHasEpilogue = not (null postBs)
-                  }
-  _ -> Nothing
-  where
-    findLargestBinary :: ContractionTree -> Maybe BinaryStepMeta
-    findLargestBinary (CLeaf _ _) = Nothing
-    findLargestBinary (CBinary meta l r) =
-      let cands = meta : mapMaybe findLargestBinary [l, r]
-       in case sortOn (negate . length . bsK) cands of
-            (best : _) -> Just best
-            [] -> Nothing
 
 -- | Extract per-step contraction dimensions @(stepId, ContractionDims)@ for
 -- every 'CBinary' node in a 'ClusterContract''s 'ContractionTree', using the
@@ -1445,7 +1393,8 @@ extractAllContractionDims dEnv = \case
        in fst (collect True 0 tree)
   _ -> []
 
--- | Inspect a 'ClusterFor' to characterize its access pattern (transpose,
+-- | Inspect a 'ClusterFor' or 'ClusterAssocScan' via single-pass
+-- 'DagWalk.analyzeExprSummary' to characterize its access pattern (transpose,
 -- inner reduction, stencil, flops\/elem, load\/store counts).
 extractElementwiseProfile :: DimEnv -> FusedCluster -> Maybe ElementwiseProfile
 extractElementwiseProfile dEnv = \case
@@ -1455,8 +1404,12 @@ extractElementwiseProfile dEnv = \case
           (SomeClusterBinding {cbElemBytes = b, cbExpr = (_ :: RawExpr l a)} : _) ->
             (b, scalarName (Proxy @a))
           [] -> (8, "f64")
-        stats = mconcat [scanExpr ex | SomeClusterBinding {cbExpr = ex} <- bs]
-        trueFlops = sum [exprComputeCost dEnv ex | SomeClusterBinding {cbExpr = ex} <- bs]
+        summaries = [analyzeExprSummary dEnv ex | SomeClusterBinding {cbExpr = ex} <- bs]
+        trueFlops = sum [esFlops sm | sm <- summaries]
+        nLoads = sum [sum (Map.elems (esExtReads sm)) | sm <- summaries]
+        hasTransp = any esHasSwap summaries
+        hasRed = any (\sm -> esHasReduce sm || esHasWhile sm) summaries
+        hasSten = any esHasStencil summaries
         nStores = length [() | b <- bs, cbManifest b]
      in Just
           ElementwiseProfile
@@ -1464,11 +1417,11 @@ extractElementwiseProfile dEnv = \case
               epElemBytes = eb,
               epElemTag = eTag,
               epFlopsPerElem = max 1.0 trueFlops,
-              epNumLoads = max 1 (esLoads stats),
+              epNumLoads = max 1 nLoads,
               epNumStores = max 1 nStores,
-              epHasTranspose = esTranspose stats,
-              epHasInnerReduce = esReduce stats,
-              epHasStencil = esStencil stats
+              epHasTranspose = hasTransp,
+              epHasInnerReduce = hasRed,
+              epHasStencil = hasSten
             }
   ClusterAssocScan {casShape = sh, casElemBytes = eb, casPreBindings = preBs, casPostBindings = postBs} ->
     let dims = sixDimsLocal dEnv sh
@@ -1488,120 +1441,6 @@ extractElementwiseProfile dEnv = \case
             }
   _ -> Nothing
 
-data ExprStats = ExprStats
-  { esLoads :: !Int,
-    esTranspose :: !Bool,
-    esReduce :: !Bool,
-    esStencil :: !Bool
-  }
-
-instance Semigroup ExprStats where
-  ExprStats l1 t1 r1 s1 <> ExprStats l2 t2 r2 s2 =
-    ExprStats (l1 + l2) (t1 || t2) (r1 || r2) (s1 || s2)
-
-instance Monoid ExprStats where
-  mempty = ExprStats 0 False False False
-
-scanExpr :: RawExpr n a -> ExprStats
-scanExpr = runGaloisId . runMemoDagExpr id scanStatsAlg ()
-  where
-    scanStatsAlg =
-      DagFoldAlg
-        { dfNode = \_ () _ -> pure mempty,
-          dfExpr = \rec () -> \case
-            EUnOp _ _ x -> recExpr rec () x
-            EBinOp _ _ x y -> (<>) <$> recExpr rec () x <*> recExpr rec () y
-            ECmp _ _ x y -> (<>) <$> recExpr rec () x <*> recExpr rec () y
-            ESelect _ c t f -> (\a b d -> a <> b <> d) <$> recExpr rec () c <*> recExpr rec () t <*> recExpr rec () f
-            EIf _ c t f -> (\a b d -> a <> b <> d) <$> recExpr rec () c <*> recExpr rec () t <*> recExpr rec () f
-            ELet _ _ r b -> (<>) <$> recExpr rec () r <*> recExpr rec () b
-            ECast _ x -> recExpr rec () x
-            ERealPart _ x -> recExpr rec () x
-            EImagPart _ x -> recExpr rec () x
-            EMkComplex _ r i -> (<>) <$> recExpr rec () r <*> recExpr rec () i
-            EIndex _ _ ix -> (ExprStats 1 (ixHasSwap ix) False (ixHasStencilOffset ix) <>) <$> recIx rec () ix
-            EReduce _ _ _ _ b -> (ExprStats 0 False True False <>) <$> recExpr rec () b
-            ERunSTScalar _ (STProgram stms (RawExprS res)) ->
-              (ExprStats 0 False (any stHasLoop stms) False <>) <$> recExpr rec () res
-            EScalarPrim _ _ args -> goHArgs rec args
-            EAnnotate _ _ x -> recExpr rec () x
-            EGuardedAffine _ _ ix _ b ->
-              (\a d -> ExprStats 0 False False True <> a <> d) <$> recIx rec () ix <*> recExpr rec () b
-            _ -> pure mempty,
-          dfIx = \rec () -> \case
-            RIxPair a b -> (<>) <$> recIx rec () a <*> recIx rec () b
-            RIxFst p -> recIx rec () p
-            RIxSnd p -> recIx rec () p
-            RIxInL _ a -> recIx rec () a
-            RIxInR _ b -> recIx rec () b
-            RIxTag _ a -> recIx rec () a
-            RIxUntag a -> recIx rec () a
-            RIxApplyIso _ a -> recIx rec () a
-            RIxApplyPrism _ a -> recIx rec () a
-            RIxFromOrd _ e -> recExpr rec () e
-            _ -> pure mempty
-        }
-    goHArgs :: forall s m n0 ts. (Applicative m) => DagRec s () ExprStats m -> HExprArgs n0 ts -> m ExprStats
-    goHArgs _ HANil = pure mempty
-    goHArgs rec (HACons e rest) = (<>) <$> recExpr rec () e <*> goHArgs rec rest
-    stHasLoop :: STStmt m -> Bool
-    stHasLoop = \case
-      STFor {} -> True
-      STWhile {} -> True
-      STParFor {} -> True
-      STReduce {} -> True
-      STWhen _ b -> any stHasLoop b
-      _ -> False
-
-ixHasSwap :: RawIx n k -> Bool
-ixHasSwap = \case
-  RIxApplyIso iso inner -> isoHasSwap iso || ixHasSwap inner
-  RIxPair a b -> (ixMentionsSnd a && ixMentionsFst b) || ixHasSwap a || ixHasSwap b
-  RIxFst p -> ixHasSwap p
-  RIxSnd p -> ixHasSwap p
-  RIxApplyPrism _ a -> ixHasSwap a
-  _ -> False
-  where
-    ixMentionsFst :: RawIx m k' -> Bool
-    ixMentionsFst = \case
-      RIxFst _ -> True
-      RIxPair a b -> ixMentionsFst a || ixMentionsFst b
-      RIxTag _ a -> ixMentionsFst a
-      RIxUntag a -> ixMentionsFst a
-      RIxApplyIso _ a -> ixMentionsFst a
-      RIxApplyPrism _ a -> ixMentionsFst a
-      _ -> False
-    ixMentionsSnd :: RawIx m k' -> Bool
-    ixMentionsSnd = \case
-      RIxSnd _ -> True
-      RIxPair a b -> ixMentionsSnd a || ixMentionsSnd b
-      RIxTag _ a -> ixMentionsSnd a
-      RIxUntag a -> ixMentionsSnd a
-      RIxApplyIso _ a -> ixMentionsSnd a
-      RIxApplyPrism _ a -> ixMentionsSnd a
-      _ -> False
-
-ixHasStencilOffset :: RawIx n k -> Bool
-ixHasStencilOffset = \case
-  RIxApplyIso (IsoShift {}) _ -> True
-  RIxFromOrd _ _ -> True
-  RIxPair a b -> ixHasStencilOffset a || ixHasStencilOffset b
-  RIxFst p -> ixHasStencilOffset p
-  RIxSnd p -> ixHasStencilOffset p
-  RIxTag _ a -> ixHasStencilOffset a
-  RIxUntag a -> ixHasStencilOffset a
-  RIxApplyIso _ a -> ixHasStencilOffset a
-  RIxApplyPrism _ a -> ixHasStencilOffset a
-  _ -> False
-
-isoHasSwap :: IxIso i j -> Bool
-isoHasSwap = \case
-  IsoSwap _ _ -> True
-  IsoComp a b -> isoHasSwap a || isoHasSwap b
-  IsoProd a b -> isoHasSwap a || isoHasSwap b
-  IsoSum a b -> isoHasSwap a || isoHasSwap b
-  _ -> False
-
 -- | Solve the Phase-3 hardware-aware loop\/tiling\/vectorization\/WMMA MILP for
 -- a single fused cluster, returning the optimal 'ClusterSchedule'.
 solvePhase3ForCluster ::
@@ -1614,8 +1453,8 @@ solvePhase3ForCluster cfg dEnv cl =
     ((_, s) : _) -> s
     [] -> ClusterScheduleDefault
 
--- | Generate up to @k@ distinct, top-ranked Phase-3 schedules for a fused
--- cluster using exact HiGHS binary no-good cuts (consumed by "Janus.Tensor.Bench").
+-- | Generate up to @k@ distinct, validated, top-ranked Phase-3 schedules for a
+-- fused cluster using exact HiGHS binary no-good cuts (consumed by "Janus.Tensor.Bench").
 solvePhase3TopK ::
   Phase3Config ->
   DimEnv ->
@@ -1623,44 +1462,47 @@ solvePhase3TopK ::
   FusedCluster ->
   [(Double, ClusterSchedule)]
 solvePhase3TopK cfg dEnv maxK cl =
-  case cl of
-    ClusterContract {} ->
-      case extractAllContractionDims dEnv cl of
-        [] -> [(0.0, ClusterScheduleDefault)]
-        [(_, cd)] -> solveSingleContract maxK cd
-        steps ->
-          let stepFlops (_, cd) =
-                fromIntegral (cdBatch cd)
-                  * fromIntegral (cdM cd)
-                  * fromIntegral (cdN cd)
-                  * fromIntegral (max 1 (cdK cd)) :: Double
-              domSid = case sortOn (negate . stepFlops) steps of
-                ((sid, _) : _) -> sid
-                [] -> 0
-              solvedSteps =
-                [ (sid, solveSingleContract (if sid == domSid then maxK else 1) cd)
-                  | (sid, cd) <- steps
-                ]
-              domCands = case lookup domSid solvedSteps of
-                Just cs@(_ : _) -> cs
-                _ -> [(0.0, ClusterScheduleDefault)]
-              otherBest =
-                [ (sid, case cs of ((o, s) : _) -> (o, s); [] -> (0.0, ClusterScheduleDefault))
-                  | (sid, cs) <- solvedSteps,
-                    sid /= domSid
-                ]
-              otherObjSum = sum [o | (_, (o, _)) <- otherBest]
-           in [ ( otherObjSum + domObj,
-                  ClusterScheduleContract
-                    (sortOn fst ((domSid, domSched) : [(sid, sc) | (sid, (_, sc)) <- otherBest]))
-                )
-                | (domObj, domSched) <- domCands
-              ]
-    ClusterFor {} ->
-      solveElemCluster
-    ClusterAssocScan {} ->
-      solveElemCluster
-    _ -> [(0.0, ClusterScheduleDefault)]
+  let raw =
+        case cl of
+          ClusterContract {} ->
+            case extractAllContractionDims dEnv cl of
+              [] -> [(0.0, ClusterScheduleDefault)]
+              [(_, cd)] -> solveSingleContract maxK cd
+              steps ->
+                let stepFlops (_, cd) =
+                      fromIntegral (cdBatch cd)
+                        * fromIntegral (cdM cd)
+                        * fromIntegral (cdN cd)
+                        * fromIntegral (max 1 (cdK cd)) :: Double
+                    domSid = case sortOn (negate . stepFlops) steps of
+                      ((sid, _) : _) -> sid
+                      [] -> 0
+                    solvedSteps =
+                      [ (sid, solveSingleContract (if sid == domSid then maxK else 1) cd)
+                        | (sid, cd) <- steps
+                      ]
+                    domCands = case lookup domSid solvedSteps of
+                      Just cs@(_ : _) -> cs
+                      _ -> [(0.0, ClusterScheduleDefault)]
+                    otherBest =
+                      [ (sid, case cs of ((o, s) : _) -> (o, s); [] -> (0.0, ClusterScheduleDefault))
+                        | (sid, cs) <- solvedSteps,
+                          sid /= domSid
+                      ]
+                    otherObjSum = sum [o | (_, (o, _)) <- otherBest]
+                 in [ ( otherObjSum + domObj,
+                        ClusterScheduleContract
+                          (sortOn fst ((domSid, domSched) : [(sid, sc) | (sid, (_, sc)) <- otherBest]))
+                      )
+                      | (domObj, domSched) <- domCands
+                    ]
+          ClusterFor {} ->
+            solveElemCluster
+          ClusterAssocScan {} ->
+            solveElemCluster
+          _ -> [(0.0, ClusterScheduleDefault)]
+      valid = [p | p@(_, sc) <- raw, either (const False) (const True) (validateClusterSchedule (p3Hardware cfg) sc)]
+   in if null valid then [(0.0, ClusterScheduleDefault)] else valid
   where
     solveSingleContract k cd =
       case p3Hardware cfg of

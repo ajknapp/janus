@@ -14,6 +14,8 @@ module Janus.Tensor.Compile.LoopSchedule
     ThreadMap (..),
     ClusterExecPlan (..),
     defaultClusterExecPlan,
+    canChainThreadMaps,
+    canChainExecPlans,
 
     -- * Structured Contraction vs. Elementwise Schedules (Typed Views)
     CPUContractionSched (..),
@@ -32,7 +34,8 @@ module Janus.Tensor.Compile.LoopSchedule
     GPUMicroSchedule (..),
     ClusterSchedule (..),
 
-    -- * Smart Constructors & Inspection Helpers
+    -- * Validation & Smart Constructors
+    validateClusterSchedule,
     defaultCPUMicroSchedule,
     defaultGPUMicroSchedule,
     lookupStepCPUSchedule,
@@ -43,8 +46,10 @@ module Janus.Tensor.Compile.LoopSchedule
   )
 where
 
+import Control.Monad (when)
+import Data.List (sort)
 import Data.Maybe (isJust)
-import Janus.Backend.C.Hardware (WMMAShape)
+import Janus.Backend.C.Hardware (GPUProfile (..), HardwareProfile (..), WMMAShape)
 import Language.Haskell.TH.Syntax (Lift)
 
 -- | Semantic role of a loop axis inside a fused cluster.
@@ -106,8 +111,27 @@ defaultClusterExecPlan =
       cepThread0Only = False
     }
 
--- | Typed CPU BLIS 5-loop contraction schedule (replaces untyped list fields
--- like @cmsRegTile = [mr, nr]@ and @cmsTileL2 = [mc]@ with named fields).
+-- | Whether two clusters with thread maps @tmA@ and @tmB@ can execute in the
+-- same grid wavefront without an intervening barrier on thread-local hazards.
+canChainThreadMaps :: ThreadMap -> ThreadMap -> Bool
+canChainThreadMaps TMLead0 TMLead0 = True
+canChainThreadMaps (TMGridFlat n1 pk1) (TMGridFlat n2 pk2) =
+  n1 == n2 && n1 > 1 && pk1 == pk2
+canChainThreadMaps (TMBlock0 n1) (TMBlock0 n2) =
+  n1 == n2 && n1 > 1
+canChainThreadMaps _ _ = False
+
+-- | Whether two cluster execution plans can share a wavefront without a
+-- grid-wide barrier on thread-local hazards.
+canChainExecPlans :: ClusterExecPlan -> ClusterExecPlan -> Bool
+canChainExecPlans a b =
+  not (cepUseCoopReduce a)
+    && not (cepUseCoopReduce b)
+    && canChainThreadMaps (cepThreadMap a) (cepThreadMap b)
+
+-- | Typed CPU BLIS 5-loop contraction schedule using the canonical 4-axis
+-- @[B=0, M=1, N=2, K=3]@ indexing convention shared by
+-- "Janus.Tensor.Compile.ILP.LoopModel" and "Janus.Tensor.Lower.CPU.BLIS".
 data CPUContractionSched = CPUContractionSched
   { ccsMR :: !Int,
     ccsNR :: !Int,
@@ -120,7 +144,9 @@ data CPUContractionSched = CPUContractionSched
     ccsUnrollK :: !Int,
     ccsTraversal :: !TileTraversalOrder,
     ccsPrefetchDist :: !Int,
-    ccsGrainSize :: !Int
+    ccsGrainSize :: !Int,
+    ccsLoopOrder :: ![Int],
+    ccsParallelAxes :: ![Int]
   }
   deriving stock (Eq, Ord, Show, Read, Lift)
 
@@ -172,21 +198,24 @@ data GPUElementwiseSched = GPUElementwiseSched
   }
   deriving stock (Eq, Ord, Show, Read, Lift)
 
+-- | Canonical 4-axis @[B=0, M=1, N=2, K=3]@ embedding of 'CPUContractionSched'
+-- into 'CPUMicroSchedule'. Forms a lawful prism with 'cpuMicroToContraction'
+-- for all schedules with @ccsUnrollK >= 1@.
 cpuContractionToMicro :: CPUContractionSched -> CPUMicroSchedule
 cpuContractionToMicro s =
   CPUMicroSchedule
-    { cmsLoopOrder = [0, 1, 2],
+    { cmsLoopOrder = if null (ccsLoopOrder s) then [0, 2, 3, 1] else ccsLoopOrder s,
       cmsTileTraversal = ccsTraversal s,
       cmsTileL3 = [ccsNC s],
       cmsTileL2 = [ccsMC s],
       cmsTileL1 = [ccsKC s],
       cmsRegTile = [ccsMR s, ccsNR s],
-      cmsVecAxis = Just 1,
+      cmsVecAxis = if ccsVecWidth s > 1 then Just 2 else Nothing,
       cmsVecWidth = ccsVecWidth s,
-      cmsUnroll = [(2, ccsUnrollK s) | ccsUnrollK s > 1],
+      cmsUnroll = [(3, ccsUnrollK s) | ccsUnrollK s > 1],
       cmsPackOperands = (ccsPackA s, ccsPackB s),
       cmsPrefetchDist = ccsPrefetchDist s,
-      cmsParallelAxes = [0, 1],
+      cmsParallelAxes = ccsParallelAxes s,
       cmsGrainSize = ccsGrainSize s
     }
 
@@ -203,10 +232,12 @@ cpuMicroToContraction m = case (cmsRegTile m, cmsTileL2 m, cmsTileL1 m, cmsTileL
           ccsVecWidth = cmsVecWidth m,
           ccsPackA = fst (cmsPackOperands m),
           ccsPackB = snd (cmsPackOperands m),
-          ccsUnrollK = maybe 1 id (lookup 2 (cmsUnroll m)),
+          ccsUnrollK = maybe 1 id (lookup 3 (cmsUnroll m)),
           ccsTraversal = cmsTileTraversal m,
           ccsPrefetchDist = cmsPrefetchDist m,
-          ccsGrainSize = cmsGrainSize m
+          ccsGrainSize = cmsGrainSize m,
+          ccsLoopOrder = cmsLoopOrder m,
+          ccsParallelAxes = cmsParallelAxes m
         }
   _ -> Nothing
 
@@ -366,6 +397,85 @@ data ClusterSchedule
   | ClusterScheduleContract ![(Int, ClusterSchedule)]
   | ClusterScheduleDefault
   deriving stock (Eq, Ord, Show, Read, Lift)
+
+-- | Validate structural and hardware-capacity invariants of a 'ClusterSchedule'.
+-- Used by Phase-3 schedule construction and "Janus.Tensor.Compile.Verify".
+validateClusterSchedule :: HardwareProfile -> ClusterSchedule -> Either String ()
+validateClusterSchedule hw = \case
+  ClusterScheduleDefault -> Right ()
+  ClusterScheduleContract steps -> do
+    let stepIds = map fst steps
+    when (any (< 0) stepIds) $
+      Left ("ClusterScheduleContract: negative step index in " <> show stepIds)
+    when (hasDuplicates (sort stepIds)) $
+      Left ("ClusterScheduleContract: duplicate step index in " <> show stepIds)
+    mapM_ (validateClusterSchedule hw . snd) steps
+  ClusterScheduleCPU cms -> do
+    let ord = cmsLoopOrder cms
+    when (not (null ord) && sort ord /= [0 .. length ord - 1]) $
+      Left ("CPUMicroSchedule: cmsLoopOrder is not a valid axis permutation: " <> show ord)
+    when (any (<= 0) (cmsTileL1 cms)) $
+      Left ("CPUMicroSchedule: non-positive cmsTileL1: " <> show (cmsTileL1 cms))
+    when (any (<= 0) (cmsTileL2 cms)) $
+      Left ("CPUMicroSchedule: non-positive cmsTileL2: " <> show (cmsTileL2 cms))
+    when (any (<= 0) (cmsTileL3 cms)) $
+      Left ("CPUMicroSchedule: non-positive cmsTileL3: " <> show (cmsTileL3 cms))
+    when (any (<= 0) (cmsRegTile cms)) $
+      Left ("CPUMicroSchedule: non-positive cmsRegTile: " <> show (cmsRegTile cms))
+    when (cmsVecWidth cms < 1) $
+      Left ("CPUMicroSchedule: cmsVecWidth must be >= 1, got " <> show (cmsVecWidth cms))
+    when (cmsPrefetchDist cms < 0) $
+      Left ("CPUMicroSchedule: cmsPrefetchDist must be >= 0, got " <> show (cmsPrefetchDist cms))
+    when (cmsGrainSize cms < 1) $
+      Left ("CPUMicroSchedule: cmsGrainSize must be >= 1, got " <> show (cmsGrainSize cms))
+    when (any (\(ax, uf) -> ax < 0 || uf < 1) (cmsUnroll cms)) $
+      Left ("CPUMicroSchedule: invalid cmsUnroll entry: " <> show (cmsUnroll cms))
+    when (any (< 0) (cmsParallelAxes cms)) $
+      Left ("CPUMicroSchedule: negative axis in cmsParallelAxes: " <> show (cmsParallelAxes cms))
+    case (cmsRegTile cms, cmsTileL2 cms, cmsTileL3 cms) of
+      (mr : nr : _, mc : _, nc : _) -> do
+        when (mc < mr) $
+          Left ("CPUMicroSchedule: MC (" <> show mc <> ") < MR (" <> show mr <> ")")
+        when (nc < nr) $
+          Left ("CPUMicroSchedule: NC (" <> show nc <> ") < NR (" <> show nr <> ")")
+      _ -> Right ()
+  ClusterScheduleGPU gms -> do
+    when (any (<= 0) (gmsGridTile gms)) $
+      Left ("GPUMicroSchedule: non-positive gmsGridTile: " <> show (gmsGridTile gms))
+    when (any (<= 0) (gmsThreadTile gms)) $
+      Left ("GPUMicroSchedule: non-positive gmsThreadTile: " <> show (gmsThreadTile gms))
+    let (bx, by, bz) = gmsBlockDims gms
+    when (bx <= 0 || by <= 0 || bz <= 0) $
+      Left ("GPUMicroSchedule: non-positive gmsBlockDims: " <> show (bx, by, bz))
+    case hw of
+      HWProfileGPU gp -> do
+        let maxT = gpuMaxThreadsPerBlock gp
+        when (bx * by * bz > maxT) $
+          Left
+            ( "GPUMicroSchedule: block threads "
+                <> show (bx * by * bz)
+                <> " exceed gpuMaxThreadsPerBlock ("
+                <> show maxT
+                <> ")"
+            )
+        when (isJust (gmsUseWMMA gms) && null (gpuWMMAShapes gp)) $
+          Left "GPUMicroSchedule: gmsUseWMMA requested on GPU without Tensor Core shapes"
+      HWProfileCPU _ -> Right ()
+    when (gmsKTile gms < 1) $
+      Left ("GPUMicroSchedule: gmsKTile must be >= 1, got " <> show (gmsKTile gms))
+    when (gmsSplitK gms < 1) $
+      Left ("GPUMicroSchedule: gmsSplitK must be >= 1, got " <> show (gmsSplitK gms))
+    when (gmsSmemPad gms < 0) $
+      Left ("GPUMicroSchedule: gmsSmemPad must be >= 0, got " <> show (gmsSmemPad gms))
+    when (gmsVecLoadWidth gms `notElem` [1, 2, 4]) $
+      Left ("GPUMicroSchedule: gmsVecLoadWidth must be 1, 2, or 4, got " <> show (gmsVecLoadWidth gms))
+    when (gmsUnrollK gms < 1) $
+      Left ("GPUMicroSchedule: gmsUnrollK must be >= 1, got " <> show (gmsUnrollK gms))
+    when (gmsMinBlocksPerSM gms < 1) $
+      Left ("GPUMicroSchedule: gmsMinBlocksPerSM must be >= 1, got " <> show (gmsMinBlocksPerSM gms))
+  where
+    hasDuplicates (x : y : rest) = x == y || hasDuplicates (y : rest)
+    hasDuplicates _ = False
 
 -- | Conservative default CPU schedule for a given rank.
 defaultCPUMicroSchedule :: Int -> CPUMicroSchedule

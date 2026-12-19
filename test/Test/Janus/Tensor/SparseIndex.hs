@@ -9,10 +9,13 @@
 module Test.Janus.Tensor.SparseIndex
   ( test_tensor_sparse_index,
     hprop_sparse_kronecker_and_levi_civita,
+    hprop_sparse_index_soundness_regressions,
   )
 where
 
 import Control.Monad (forM_, when)
+import Data.Complex (Complex (..), magnitude)
+import Data.Int (Int64)
 import Data.List (isInfixOf)
 import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
@@ -40,6 +43,7 @@ import Janus.Tensor.Compile.Cluster
     SparsePatchMode (..),
   )
 import Janus.Tensor.Compile.Fuse (canonicalizeForILP)
+import Janus.Tensor.Compile.SparseIndex (classifyPureSparseFor)
 import Janus.Tensor.Compile.ILP
   ( ILPConfig (..),
     ILPOptTier (..),
@@ -61,15 +65,24 @@ import Janus.Tensor.Contract
   )
 import Janus.Tensor.Contract.Plan (defaultPlanConfig)
 import Janus.Tensor.DSL
-import Janus.Tensor.Foil (S (VoidS))
+import Janus.Tensor.Foil (S (VoidS), emptyScope, nameOf, sinkName, withFresh)
 import Janus.Tensor.IR
   ( Expr,
     HExprArgs (..),
     MatrixTab,
     RawExpr (..),
+    RawIx (..),
     RawNode (..),
+    ScalarBinOp (..),
     Tab,
     VectorTab,
+    mkBinOp,
+    mkFor,
+    mkLeviCivitaPrim,
+    mkLit,
+    mkOrd,
+    mkReduce,
+    reifyMonoid,
   )
 import Janus.Tensor.Index
 import Janus.Tensor.Linalg
@@ -862,3 +875,144 @@ hprop_sparse_kronecker_and_levi_civita = withTests 20 . property $ do
          in exp (-0.5 * d * d) + if i == j then sn * sn + 0.01 else 0.0
       errK = VS.maximum (VS.zipWith (\a b -> abs (a - b)) kOut kExp)
   when (errK > 1.0e-11) $ annotateShow errK >> failure
+
+-- | Regression property suite catching every Phase-2 SparseIndex & Contract
+-- soundness bug: doubly-pinned constraints, disconnected/canonical vertices,
+-- Complex scalar reductions/patches, Levi-Civita OOB & self-referencing slots,
+-- and nested-product Kronecker misclassification.
+hprop_sparse_index_soundness_regressions :: Property
+hprop_sparse_index_soundness_regressions = withTests 30 . property $ do
+  let genVal = Gen.double (Range.linearFrac (-3.0) 3.0)
+      genC = (:+) <$> genVal <*> genVal
+  v4 <- forAll $ VS.fromList <$> Gen.list (Range.singleton 4) genVal
+  aIdx <- forAll $ Gen.int64 (Range.linear 0 3)
+  bIdx <- forAll $ Gen.int64 (Range.linear 0 3)
+  cVec <- forAll $ VS.fromList <$> Gen.list (Range.singleton 4) genC
+  cScale <- forAll genC
+  let hIn4 = Map.singleton "__arg_0" (HostInput (six @(IxFin 4)) v4)
+
+  -- 1. Doubly-pinned CExprEq: sum_i (select (i == a && i == b) v[i] 0)
+  -- Must preserve the residual equality guard a == b!
+  let dblPinNode =
+        buildTensorFn $
+          \(v :: VectorTab 4 (Expr Double)) (a :: Expr Int64) (b :: Expr Int64) ->
+            sumIx @(IxFin 4) $ \i ->
+              select ((ixOrd i .== a) .&& (ixOrd i .== b)) (v ! i) (lit 0.0)
+      dblPinCan = canonicalizeForILP dblPinNode
+      hInDbl =
+        Map.fromList
+          [ ("__arg_0", HostInput (six @(IxFin 4)) v4),
+            ("__arg_1", HostInput SIxUnit (VS.singleton aIdx)),
+            ("__arg_2", HostInput SIxUnit (VS.singleton bIdx))
+          ]
+  rDbl0 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hInDbl dblPinNode)
+  rDbl1 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hInDbl dblPinCan)
+  let expDbl = if aIdx == bIdx then v4 VS.! fromIntegral aIdx else 0.0
+  assert (abs (rDbl0 VS.! 0 - expDbl) < 1e-12)
+  assert (abs (rDbl1 VS.! 0 - expDbl) < 1e-12)
+
+  -- 2. Doubly-pinned CAxisEq contradiction: sum_{i,j} (select (i == j && i == 0 && j == 1) v[i] 0) == 0
+  let contraNode =
+        buildTensorFn $ \(v :: VectorTab 4 (Expr Double)) ->
+          sumIx @(IxProd (IxFin 4) (IxFin 4)) $ \(IxPair i j) ->
+            select ((ixOrd i .== ixOrd j) .&& (ixOrd i .== lit 0) .&& (ixOrd j .== lit 1)) (v ! i) (lit 0.0)
+      contraCan = canonicalizeForILP contraNode
+  rCon <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hIn4 contraCan)
+  assert (abs (rCon VS.! 0) < 1e-12)
+
+  -- 3. Trace of Kronecker delta & delta * eps3 * eps3 == 6 (canonical rep + disconnected vertices)
+  let traceDeltaTab :: Tab IxUnit (Expr Double)
+      traceDeltaTab =
+        contract $
+          sumOver $ \i -> delta @(IxFin 4) i i
+      traceDeltaNode = buildTensorFn traceDeltaTab
+      epsDeltaScalarTab :: Tab IxUnit (Expr Double)
+      epsDeltaScalarTab =
+        contract $
+          sumOver $ \i ->
+            sumOver $ \j ->
+              sumOver $ \k ->
+                sumOver $ \l ->
+                  delta i l .* eps3 i j k .* eps3 l j k
+      epsDeltaScalarNode = buildTensorFn epsDeltaScalarTab
+  rTr0 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv Map.empty traceDeltaNode)
+  rTr1 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv Map.empty (canonicalizeForILP traceDeltaNode))
+  assert (abs (rTr0 VS.! 0 - 4.0) < 1e-12)
+  assert (abs (rTr1 VS.! 0 - 4.0) < 1e-12)
+  rEps0 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv Map.empty epsDeltaScalarNode)
+  rEps1 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv Map.empty (canonicalizeForILP epsDeltaScalarNode))
+  assert (abs (rEps0 VS.! 0 - 6.0) < 1e-12)
+  assert (abs (rEps1 VS.! 0 - 6.0) < 1e-12)
+
+  -- 4. Complex Double Kronecker reduction & dense+diag patch (no guard drop / double count)
+  let cRedFn :: VectorTab 4 (Expr (Complex Double)) -> Expr (Complex Double) -> VectorTab 4 (Expr (Complex Double))
+      cRedFn cv sc =
+        forIx @(IxFin 4) $ \i ->
+          sumIx @(IxFin 4) (\j -> sc * kronecker i j * (cv ! j)) + (cv ! i)
+      cMatFn :: VectorTab 4 (Expr (Complex Double)) -> Expr (Complex Double) -> MatrixTab 4 4 (Expr (Complex Double))
+      cMatFn cv sc =
+        forIx @(IxProd (IxFin 4) (IxFin 4)) $ \(IxPair i j) ->
+          (cv ! i) + (cv ! j) + sc * kronecker i j
+      cRedNode = buildTensorFn cRedFn
+      cRedCan = canonicalizeForILP cRedNode
+      hInC =
+        Map.fromList
+          [ ("__arg_0", HostInput (six @(IxFin 4)) cVec),
+            ("__arg_1", HostInput SIxUnit (VS.singleton cScale))
+          ]
+  rc0 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hInC cRedNode)
+  rc1 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hInC cRedCan)
+  forM_ [0 .. 3] $ \k ->
+    assert (magnitude (rc0 VS.! k - rc1 VS.! k) < 1e-11)
+  cmIO <- evalIO $ runTensorIO (ilpCompileConfig defaultCompileConfig) emptyDimEnv cMatFn cVec cScale
+  cmRef <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv hInC (buildTensorFn cMatFn))
+  forM_ [0 .. 15] $ \k ->
+    assert (magnitude (cmIO VS.! k - cmRef VS.! k) < 1e-11)
+
+  -- 5. Levi-Civita out-of-range free index (i in 0..4, eps3(i, j, k) must be 0 for i >= 3)
+  -- and self-referencing slot sum_k eps3(k, k+1, i) * eps3(k, j, 0)
+  let sh5 = six @(IxFin 5)
+      sh3 = six @(IxFin 3)
+      sh33 = six @(IxProd (IxFin 3) (IxFin 3))
+      sumMon = reifyMonoid @(Sum (Expr Double))
+      lcOobNode :: RawNode VoidS (IxFin 5) Double
+      lcOobNode =
+        withFresh emptyScope $ \bI sc1 ->
+          mkFor sh5 bI $
+            withFresh sc1 $ \bJK _ ->
+              let jk = RIxVar (nameOf bJK) sh33
+                  iOrd = mkOrd (RIxVar (sinkName (nameOf bI)) sh5)
+                  jOrd = mkOrd (RIxFst jk)
+                  kOrd = mkOrd (RIxSnd jk)
+               in mkReduce sumMon sh33 bJK (mkLeviCivitaPrim 3 [iOrd, jOrd, kOrd])
+      lcSelfNode :: RawNode VoidS (IxProd (IxFin 3) (IxFin 3)) Double
+      lcSelfNode =
+        withFresh emptyScope $ \bIJ sc1 ->
+          mkFor sh33 bIJ $
+            withFresh sc1 $ \bK _ ->
+              let ij = RIxVar (sinkName (nameOf bIJ)) sh33
+                  iOrd = mkOrd (RIxFst ij)
+                  jOrd = mkOrd (RIxSnd ij)
+                  kOrd = mkOrd (RIxVar (nameOf bK) sh3)
+                  e1 = mkLeviCivitaPrim 3 [kOrd, mkBinOp BAdd kOrd (mkLit (1 :: Int64)), iOrd]
+                  e2 = mkLeviCivitaPrim 3 [kOrd, jOrd, mkLit (0 :: Int64)]
+               in mkReduce sumMon sh3 bK (mkBinOp BMul e1 e2)
+  rOob0 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv Map.empty lcOobNode)
+  rOob1 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv Map.empty (canonicalizeForILP lcOobNode))
+  forM_ [0 .. 4] $ \k ->
+    assert (abs (rOob0 VS.! k - rOob1 VS.! k) < 1e-12)
+  assert (abs (rOob1 VS.! 3) < 1e-12)
+  assert (abs (rOob1 VS.! 4) < 1e-12)
+  rSelf0 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv Map.empty lcSelfNode)
+  rSelf1 <- either (\t -> annotateShow t >> failure) pure (evalRefNode emptyDimEnv Map.empty (canonicalizeForILP lcSelfNode))
+  forM_ [0 .. 8] $ \k ->
+    assert (abs (rSelf0 VS.! k - rSelf1 VS.! k) < 1e-12)
+
+  -- 6. Nested SIxProd ((2,2),(2,2)) identity must NOT be misclassified as 2D PSKroneckerId
+  let nestedProdIdNode =
+        buildTensorFn $
+          forIx @(IxProd (IxProd (IxFin 2) (IxFin 2)) (IxProd (IxFin 2) (IxFin 2))) $ \(IxPair p q) ->
+            select (ixOrd p .== ixOrd q) (lit (1.0 :: Double)) (lit 0.0)
+  case classifyPureSparseFor nestedProdIdNode of
+    Nothing -> pure ()
+    Just _ -> annotate "nested SIxProd misclassified as PureSparseKind" >> failure

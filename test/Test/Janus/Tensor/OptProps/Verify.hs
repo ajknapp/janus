@@ -18,11 +18,13 @@ module Test.Janus.Tensor.OptProps.Verify
     verifyIterateSplit,
     verifyPackedIntervals,
     verifyContractScratch,
+    verifyContractScratchWavefront,
     verifySTMTabPlan,
   )
 where
 
 import Control.Monad (forM_, unless, when)
+import Control.Monad.State.Strict (StateT, evalStateT, gets, lift, modify')
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
 import qualified Data.Map.Strict as Map
@@ -39,6 +41,7 @@ import Janus.Tensor.Compile.Cluster
     clusterInputNames,
     clusterManifestOutputs,
     clusterRawDeps,
+    verifyClusterPlanTopo,
   )
 import Janus.Tensor.Compile.Layout (TensorLayout, layoutPhysicalSize)
 import Janus.Tensor.Compile.Schedule
@@ -53,6 +56,7 @@ import Janus.Tensor.Compile.Verified
   ( DigestAliases,
     digestAliasesToMap,
     resolveDigestKey,
+    unTopoClusters,
   )
 import Janus.Tensor.Contract.Hypergraph (BinaryStepMeta (..), ContractionTree (..), HyperEdge (..), Hypergraph (..))
 import Janus.Tensor.Custom (KernelPrimSpec (..), PrimPurity (..))
@@ -73,9 +77,11 @@ import Janus.Tensor.IR
     RawNode (..),
     STMTabSlice (..),
     STMultiCall (..),
+    STOutSpecs (..),
     STProgram (..),
     STStmt (..),
     nodeIsClosed,
+    rawExprDigest,
     rawNodeDigest,
     validateSTProgram,
     validateSTScalarProgram,
@@ -97,46 +103,90 @@ data ScopeEnv = ScopeEnv
 emptyScopeEnv :: ScopeEnv
 emptyScopeEnv = ScopeEnv IS.empty IS.empty IS.empty IS.empty
 
+type VerifyM = StateT (Set.Set Digest, Set.Set Digest) (Either String)
+
+liftV :: Either String a -> VerifyM a
+liftV = lift
+
+withFreshExprMemo :: VerifyM a -> VerifyM a
+withFreshExprMemo act = do
+  savedE <- gets snd
+  modify' (\(ns, _) -> (ns, Set.empty))
+  r <- act
+  modify' (\(ns, _) -> (ns, savedE))
+  pure r
+
+bindFreshIx :: Int -> ScopeEnv -> VerifyM ScopeEnv
+bindFreshIx vid sc = do
+  when (IS.member vid (seIxVars sc)) $
+    liftV (Left ("duplicate index binder ID in scope: " <> show vid))
+  pure (sc {seIxVars = IS.insert vid (seIxVars sc)})
+
+bindFreshSc :: Int -> ScopeEnv -> VerifyM ScopeEnv
+bindFreshSc vid sc = do
+  when (IS.member vid (seScVars sc)) $
+    liftV (Left ("duplicate scalar binder ID in scope: " <> show vid))
+  pure (sc {seScVars = IS.insert vid (seScVars sc)})
+
+runVerifyM :: VerifyM a -> Either String a
+runVerifyM act = evalStateT act (Set.empty, Set.empty)
+
 verifyRawNode :: RawNode n i a -> Either String ()
 verifyRawNode root = do
   unless (nodeIsClosed root) $
     Left "verifyRawNode: top-level RawNode is not closed (nodeIsClosed == False)"
-  checkNode emptyScopeEnv root
+  runVerifyM (checkNode emptyScopeEnv root)
 
 verifyRawExpr :: IS.IntSet -> IS.IntSet -> RawExpr n a -> Either String ()
-verifyRawExpr ixVs scVs = checkExpr (ScopeEnv ixVs scVs IS.empty IS.empty)
+verifyRawExpr ixVs scVs expr =
+  runVerifyM (checkExpr (ScopeEnv ixVs scVs IS.empty IS.empty) expr)
 
-checkNode :: ScopeEnv -> RawNode n i a -> Either String ()
-checkNode sc = \case
-  NInput {} -> Right ()
-  NFor _ _ b body ->
-    checkExpr (sc {seIxVars = IS.insert (binderId b) (seIxVars sc)}) body
+checkNode :: ScopeEnv -> RawNode n i a -> VerifyM ()
+checkNode sc nd = do
+  let closed = nodeIsClosed nd
+      dig = rawNodeDigest nd
+  seen <- if closed then gets (Set.member dig . fst) else pure False
+  unless seen $ do
+    -- Closed sub-nodes (constructed in emptyScope and sunk via sinkClosedNode)
+    -- have independent local binders starting from 0 and zero free outer vars.
+    let scNode = if closed then emptyScopeEnv else sc
+    checkNodeBody scNode nd
+    when closed $
+      modify' (\(ns, es) -> (Set.insert dig ns, es))
+
+checkNodeBody :: ScopeEnv -> RawNode n i a -> VerifyM ()
+checkNodeBody sc = \case
+  NInput {} -> pure ()
+  NFor _ _ b body -> do
+    sc' <- bindFreshIx (binderId b) sc
+    withFreshExprMemo (checkExpr sc' body)
   NReindex _ _ inner -> checkNode sc inner
   NScatter _ cm _ _ b dstIx valE -> do
     checkMonoid sc cm
-    let sc' = sc {seIxVars = IS.insert (binderId b) (seIxVars sc)}
-    checkIx sc' dstIx
-    checkExpr sc' valE
+    sc' <- bindFreshIx (binderId b) sc
+    withFreshExprMemo (checkIx sc' dstIx >> checkExpr sc' valE)
   NRunAccum _ cm _ (AccumProgram stms) -> do
     checkMonoid sc cm
     mapM_ (checkAccum sc) stms
   NRunST _ _ prog@(STProgram stms resNm) -> do
     case validateSTProgram prog of
-      Left err -> Left ("NRunST validateSTProgram failed: " <> show err)
+      Left err -> liftV (Left ("NRunST validateSTProgram failed: " <> show err))
       Right () -> pure ()
-    scEnd <- checkSTBlock (sc {seSTRefs = IS.empty, seSTMTabs = IS.empty}) stms
+    scEnd <- withFreshExprMemo (checkSTBlock (sc {seSTRefs = IS.empty, seSTMTabs = IS.empty}) stms)
     unless (IS.member (nameId resNm) (seSTMTabs scEnd)) $
-      Left ("NRunST result MTab " <> show (nameId resNm) <> " not allocated")
-  NRunSTOut _ (STMultiCall _ stms _) _ -> do
+      liftV (Left ("NRunST result MTab " <> show (nameId resNm) <> " not allocated"))
+  NRunSTOut _ (STMultiCall _ stms outs) _ -> do
     case validateSTStmts False IS.empty stms of
-      Left err -> Left ("NRunSTOut validateSTStmts failed: " <> show err)
+      Left err -> liftV (Left ("NRunSTOut validateSTStmts failed: " <> show err))
       Right () -> pure ()
-    _ <- checkSTBlock (sc {seSTRefs = IS.empty, seSTMTabs = IS.empty}) stms
-    pure ()
+    scEnd <- withFreshExprMemo (checkSTBlock (sc {seSTRefs = IS.empty, seSTMTabs = IS.empty}) stms)
+    checkSTOuts scEnd outs
   NScan _ _ initE xs bC bX stepE -> do
     checkExpr sc initE
     checkNode sc xs
-    checkExpr (sc {seScVars = IS.insert (binderId bC) (IS.insert (binderId bX) (seScVars sc))}) stepE
+    sc1 <- bindFreshSc (binderId bC) sc
+    sc2 <- bindFreshSc (binderId bX) sc1
+    withFreshExprMemo (checkExpr sc2 stepE)
   NAssocScan _ mon _ xs -> do
     checkMonoid sc mon
     checkNode sc xs
@@ -146,29 +196,38 @@ checkNode sc = \case
   NIterate _ _ ctxs _ _ initN stepBody -> do
     checkHNodes sc ctxs
     checkNode sc initN
-    verifyRawNode stepBody
+    liftV (verifyRawNode stepBody)
   NAnnotate _ _ inner -> checkNode sc inner
 
-checkHNodes :: ScopeEnv -> HNodeArgs n specs -> Either String ()
-checkHNodes _ HNNil = Right ()
+checkSTOuts :: ScopeEnv -> STOutSpecs n outs -> VerifyM ()
+checkSTOuts _ STONil = pure ()
+checkSTOuts scEnd (STOCons _ tid rest) = do
+  unless (IS.member (nameId tid) (seSTMTabs scEnd)) $
+    liftV (Left ("NRunSTOut output MTab " <> show (nameId tid) <> " not allocated"))
+  checkSTOuts scEnd rest
+
+checkHNodes :: ScopeEnv -> HNodeArgs n specs -> VerifyM ()
+checkHNodes _ HNNil = pure ()
 checkHNodes sc (HNCons n rest) = checkNode sc n >> checkHNodes sc rest
 
-checkHExprs :: ScopeEnv -> HExprArgs n ts -> Either String ()
-checkHExprs _ HANil = Right ()
+checkHExprs :: ScopeEnv -> HExprArgs n ts -> VerifyM ()
+checkHExprs _ HANil = pure ()
 checkHExprs sc (HACons e rest) = checkExpr sc e >> checkHExprs sc rest
 
-checkMonoid :: ScopeEnv -> MonoidSpec a -> Either String ()
+checkMonoid :: ScopeEnv -> MonoidSpec a -> VerifyM ()
 checkMonoid sc (MonoidSpec {msEmpty = e0, msLhsBinder = bL, msRhsBinder = bR, msCombine = combE}) = do
   checkExpr sc e0
-  let scC = sc {seScVars = IS.insert (binderId bL) (IS.insert (binderId bR) (seScVars sc))}
-  checkExpr scC combE
+  when (binderId bL == binderId bR) $
+    liftV (Left ("MonoidSpec duplicate combine binder ID " <> show (binderId bL)))
+  let scC = ScopeEnv IS.empty (IS.fromList [binderId bL, binderId bR]) IS.empty IS.empty
+  withFreshExprMemo (checkExpr scC combE)
 
-checkIx :: ScopeEnv -> RawIx n k -> Either String ()
+checkIx :: ScopeEnv -> RawIx n k -> VerifyM ()
 checkIx sc = \case
   RIxVar v _ ->
     unless (IS.member (nameId v) (seIxVars sc)) $
-      Left ("unbound RIxVar " <> show (nameId v))
-  RIxConst {} -> Right ()
+      liftV (Left ("unbound RIxVar " <> show (nameId v)))
+  RIxConst {} -> pure ()
   RIxPair a b -> checkIx sc a >> checkIx sc b
   RIxFst p -> checkIx sc p
   RIxSnd p -> checkIx sc p
@@ -180,14 +239,22 @@ checkIx sc = \case
   RIxApplyPrism _ a -> checkIx sc a
   RIxFromOrd _ e -> checkExpr sc e
 
-checkExpr :: ScopeEnv -> RawExpr n a -> Either String ()
-checkExpr sc = \case
-  ELit {} -> Right ()
+checkExpr :: ScopeEnv -> RawExpr n a -> VerifyM ()
+checkExpr sc expr = do
+  let dig = rawExprDigest expr
+  seen <- gets (Set.member dig . snd)
+  unless seen $ do
+    checkExprBody sc expr
+    modify' (\(ns, es) -> (ns, Set.insert dig es))
+
+checkExprBody :: ScopeEnv -> RawExpr n a -> VerifyM ()
+checkExprBody sc = \case
+  ELit {} -> pure ()
   EScalarVar _ v _ ->
     unless (IS.member (nameId v) (seScVars sc)) $
-      Left ("unbound EScalarVar " <> show (nameId v))
+      liftV (Left ("unbound EScalarVar " <> show (nameId v)))
   EOrd _ ix -> checkIx sc ix
-  EShapeSize {} -> Right ()
+  EShapeSize {} -> pure ()
   EUnOp _ _ x -> checkExpr sc x
   EBinOp _ _ x y -> checkExpr sc x >> checkExpr sc y
   ECmp _ _ x y -> checkExpr sc x >> checkExpr sc y
@@ -195,7 +262,8 @@ checkExpr sc = \case
   EIf _ c t f -> checkExpr sc c >> checkExpr sc t >> checkExpr sc f
   ELet _ b rhs body -> do
     checkExpr sc rhs
-    checkExpr (sc {seScVars = IS.insert (binderId b) (seScVars sc)}) body
+    sc' <- bindFreshSc (binderId b) sc
+    withFreshExprMemo (checkExpr sc' body)
   ECast _ x -> checkExpr sc x
   ERealPart _ x -> checkExpr sc x
   EImagPart _ x -> checkExpr sc x
@@ -203,99 +271,105 @@ checkExpr sc = \case
   EIndex _ n ix -> checkNode sc n >> checkIx sc ix
   EReduce _ mon _ b body -> do
     checkMonoid sc mon
-    checkExpr (sc {seIxVars = IS.insert (binderId b) (seIxVars sc)}) body
+    sc' <- bindFreshIx (binderId b) sc
+    withFreshExprMemo (checkExpr sc' body)
   EScalarPrim _ _ args -> checkHExprs sc args
   EAnnotate _ _ x -> checkExpr sc x
   EReadSTRef _ r ->
     unless (IS.member (nameId r) (seSTRefs sc)) $
-      Left ("unbound EReadSTRef " <> show (nameId r))
+      liftV (Left ("unbound EReadSTRef " <> show (nameId r)))
   EReadMTab _ t _ ix -> do
     unless (IS.member (nameId t) (seSTMTabs sc)) $
-      Left ("unbound EReadMTab " <> show (nameId t))
+      liftV (Left ("unbound EReadMTab " <> show (nameId t)))
     checkIx sc ix
   ERunSTScalar _ prog@(STProgram stms (RawExprS resE)) -> do
     case validateSTScalarProgram prog of
-      Left err -> Left ("ERunSTScalar validateSTScalarProgram failed: " <> show err)
+      Left err -> liftV (Left ("ERunSTScalar validateSTScalarProgram failed: " <> show err))
       Right () -> pure ()
-    scEnd <- checkSTBlock (sc {seSTRefs = IS.empty, seSTMTabs = IS.empty}) stms
-    checkExpr scEnd resE
+    scEnd <- withFreshExprMemo (checkSTBlock (sc {seSTRefs = IS.empty, seSTMTabs = IS.empty}) stms)
+    withFreshExprMemo (checkExpr scEnd resE)
   EGuardedAffine _ _ ix dv body -> do
     checkIx sc ix
-    checkExpr (sc {seIxVars = IS.insert (binderId dv) (seIxVars sc)}) body
+    sc' <- bindFreshIx (binderId dv) sc
+    withFreshExprMemo (checkExpr sc' body)
 
-checkAccum :: ScopeEnv -> AccumStmt n i a -> Either String ()
+checkAccum :: ScopeEnv -> AccumStmt n i a -> VerifyM ()
 checkAccum sc = \case
   AccumWrite ix e -> checkIx sc ix >> checkExpr sc e
-  AccumParFor _ b body ->
-    mapM_ (checkAccum (sc {seIxVars = IS.insert (binderId b) (seIxVars sc)})) body
+  AccumParFor _ b body -> do
+    sc' <- bindFreshIx (binderId b) sc
+    withFreshExprMemo (mapM_ (checkAccum sc') body)
   AccumWhen c body -> checkExpr sc c >> mapM_ (checkAccum sc) body
 
-checkSlice :: ScopeEnv -> STMTabSlice n a -> Either String ()
+checkSlice :: ScopeEnv -> STMTabSlice n a -> VerifyM ()
 checkSlice sc s = do
   unless (IS.member (nameId (smsTabId s)) (seSTMTabs sc)) $
-    Left ("unbound STContractUpdate MTab " <> show (nameId (smsTabId s)))
+    liftV (Left ("unbound STContractUpdate MTab " <> show (nameId (smsTabId s))))
   checkExpr sc (smsRowOff s)
   checkExpr sc (smsColOff s)
   checkExpr sc (smsRows s)
   checkExpr sc (smsCols s)
   checkExpr sc (smsRowStride s)
 
-checkSTBlock :: ScopeEnv -> [STStmt n] -> Either String ScopeEnv
-checkSTBlock sc [] = Right sc
+checkSTBlock :: ScopeEnv -> [STStmt n] -> VerifyM ScopeEnv
+checkSTBlock sc [] = pure sc
 checkSTBlock sc (s : rest) = do
   sc' <- checkSTStmt sc s
   checkSTBlock sc' rest
 
-checkSTStmt :: ScopeEnv -> STStmt n -> Either String ScopeEnv
+checkSTStmt :: ScopeEnv -> STStmt n -> VerifyM ScopeEnv
 checkSTStmt sc = \case
   STNewRef r e -> do
     checkExpr sc e
-    Right (sc {seSTRefs = IS.insert (nameId r) (seSTRefs sc)})
+    pure (sc {seSTRefs = IS.insert (nameId r) (seSTRefs sc)})
   STWriteRef r e -> do
     unless (IS.member (nameId r) (seSTRefs sc)) $
-      Left ("unbound STWriteRef " <> show (nameId r))
+      liftV (Left ("unbound STWriteRef " <> show (nameId r)))
     checkExpr sc e
-    Right sc
+    pure sc
   STNewMTab t _ n -> do
     checkNode sc n
-    Right (sc {seSTMTabs = IS.insert (nameId t) (seSTMTabs sc)})
+    pure (sc {seSTMTabs = IS.insert (nameId t) (seSTMTabs sc)})
   STWriteMTab t _ ix e -> do
     unless (IS.member (nameId t) (seSTMTabs sc)) $
-      Left ("unbound STWriteMTab " <> show (nameId t))
+      liftV (Left ("unbound STWriteMTab " <> show (nameId t)))
     checkIx sc ix
     checkExpr sc e
-    Right sc
+    pure sc
   STAtomicAddMTab t _ ix e -> do
     unless (IS.member (nameId t) (seSTMTabs sc)) $
-      Left ("unbound STAtomicAddMTab " <> show (nameId t))
+      liftV (Left ("unbound STAtomicAddMTab " <> show (nameId t)))
     checkIx sc ix
     checkExpr sc e
-    Right sc
+    pure sc
   STFor _ b body -> do
-    _ <- checkSTBlock (sc {seIxVars = IS.insert (binderId b) (seIxVars sc)}) body
-    Right sc
+    sc' <- bindFreshIx (binderId b) sc
+    _ <- withFreshExprMemo (checkSTBlock sc' body)
+    pure sc
   STParFor _ b body -> do
-    _ <- checkSTBlock (sc {seIxVars = IS.insert (binderId b) (seIxVars sc)}) body
-    Right sc
+    sc' <- bindFreshIx (binderId b) sc
+    _ <- withFreshExprMemo (checkSTBlock sc' body)
+    pure sc
   STWhile c body -> do
     checkExpr sc c
     _ <- checkSTBlock sc body
-    Right sc
+    pure sc
   STWhen c body -> do
     checkExpr sc c
     _ <- checkSTBlock sc body
-    Right sc
+    pure sc
   STReduce mon _ b body r -> do
     unless (IS.member (nameId r) (seSTRefs sc)) $
-      Left ("unbound STReduce target ref " <> show (nameId r))
+      liftV (Left ("unbound STReduce target ref " <> show (nameId r)))
     checkMonoid sc mon
-    checkExpr (sc {seIxVars = IS.insert (binderId b) (seIxVars sc)}) body
-    Right sc
+    sc' <- bindFreshIx (binderId b) sc
+    withFreshExprMemo (checkExpr sc' body)
+    pure sc
   STContractUpdate _ _ sA sB sC _ -> do
     checkSlice sc sA
     checkSlice sc sB
     checkSlice sc sC
-    Right sc
+    pure sc
 
 --------------------------------------------------------------------------------
 -- 2. Hoisted-Code Well-Formedness Verifiers
@@ -339,7 +413,7 @@ exprMentionsIxVar target = goE
       ERealPart _ x -> goE x
       EImagPart _ x -> goE x
       EMkComplex _ r im -> goE r || goE im
-      EIndex _ _ ix -> goIx ix
+      EIndex _ nd ix -> goIx ix || (not (nodeIsClosed nd) && goNode nd)
       EReduce _ _ _ rv b -> binderId rv /= target && goE b
       EScalarPrim _ _ args -> goH args
       EAnnotate _ _ x -> goE x
@@ -348,11 +422,45 @@ exprMentionsIxVar target = goE
       ERunSTScalar _ (STProgram stms (RawExprS r)) -> any goST stms || goE r
       EGuardedAffine _ _ ix dv b -> goIx ix || (binderId dv /= target && goE b)
 
+    goNode :: RawNode m j c -> Bool
+    goNode = \case
+      NInput {} -> False
+      NFor _ _ b body -> binderId b /= target && goE body
+      NReindex _ _ inner -> not (nodeIsClosed inner) && goNode inner
+      NScatter _ _ _ _ b dstIx valE -> binderId b /= target && (goIx dstIx || goE valE)
+      NRunAccum _ _ _ (AccumProgram stms) -> any goAcc stms
+      NRunST _ _ (STProgram stms _) -> any goST stms
+      NRunSTOut _ (STMultiCall _ stms _) _ -> any goST stms
+      NScan _ _ initE xs _ _ stepE -> goE initE || (not (nodeIsClosed xs) && goNode xs) || goE stepE
+      NAssocScan _ _ _ xs -> not (nodeIsClosed xs) && goNode xs
+      NContract _ _ spec -> any (\(ContractOperand opN _) -> not (nodeIsClosed opN) && goNode opN) (csOperands spec)
+      NKernelPrim _ call _ -> goHNodes (kcArgs call)
+      NIterate _ _ ctxs _ _ initN _ -> goHNodes ctxs || (not (nodeIsClosed initN) && goNode initN)
+      NAnnotate _ _ inner -> not (nodeIsClosed inner) && goNode inner
+
+    goHNodes :: HNodeArgs m specs -> Bool
+    goHNodes HNNil = False
+    goHNodes (HNCons n r) = (not (nodeIsClosed n) && goNode n) || goHNodes r
+
+    goAcc :: AccumStmt m j c -> Bool
+    goAcc = \case
+      AccumWrite ix e -> goIx ix || goE e
+      AccumParFor _ b body -> binderId b /= target && any goAcc body
+      AccumWhen c body -> goE c || any goAcc body
+
+    goSlice :: STMTabSlice m c -> Bool
+    goSlice s =
+      goE (smsRowOff s)
+        || goE (smsColOff s)
+        || goE (smsRows s)
+        || goE (smsCols s)
+        || goE (smsRowStride s)
+
     goST :: STStmt m -> Bool
     goST = \case
       STNewRef _ e -> goE e
       STWriteRef _ e -> goE e
-      STNewMTab {} -> False
+      STNewMTab _ _ nd -> not (nodeIsClosed nd) && goNode nd
       STWriteMTab _ _ ix e -> goIx ix || goE e
       STAtomicAddMTab _ _ ix e -> goIx ix || goE e
       STFor _ b body -> binderId b /= target && any goST body
@@ -360,7 +468,7 @@ exprMentionsIxVar target = goE
       STWhile c b -> goE c || any goST b
       STWhen c b -> goE c || any goST b
       STReduce _ _ b body _ -> binderId b /= target && goE body
-      STContractUpdate {} -> False
+      STContractUpdate _ _ sA sB sC _ -> goSlice sA || goSlice sB || goSlice sC
 
 exprReadsAnyDigest :: Set.Set Digest -> RawExpr n a -> Bool
 exprReadsAnyDigest digs = goE
@@ -399,8 +507,29 @@ exprReadsAnyDigest digs = goE
       EScalarPrim _ _ args -> goH args
       EAnnotate _ _ x -> goE x
       EReadMTab _ _ _ ix -> goIx ix
+      ERunSTScalar _ (STProgram stms (RawExprS r)) -> any goST stms || goE r
       EGuardedAffine _ _ ix _ b -> goIx ix || goE b
       _ -> False
+    goSlice :: STMTabSlice m c -> Bool
+    goSlice s =
+      goE (smsRowOff s)
+        || goE (smsColOff s)
+        || goE (smsRows s)
+        || goE (smsCols s)
+        || goE (smsRowStride s)
+    goST :: STStmt m -> Bool
+    goST = \case
+      STNewRef _ e -> goE e
+      STWriteRef _ e -> goE e
+      STNewMTab _ _ nd -> Set.member (rawNodeDigest nd) digs
+      STWriteMTab _ _ ix e -> goIx ix || goE e
+      STAtomicAddMTab _ _ ix e -> goIx ix || goE e
+      STFor _ _ body -> any goST body
+      STParFor _ _ body -> any goST body
+      STWhile c b -> goE c || any goST b
+      STWhen c b -> goE c || any goST b
+      STReduce _ _ _ body _ -> goE body
+      STContractUpdate _ _ sA sB sC _ -> goSlice sA || goSlice sB || goSlice sC
 
 verifyHoistedReduces :: Int -> [HoistedReduce] -> [SomeClusterBinding l] -> Either String ()
 verifyHoistedReduces outerIxVar hReds bs = do
@@ -409,7 +538,7 @@ verifyHoistedReduces outerIxVar hReds bs = do
   _ <-
     foldMSc
       ( \sc (SomeClusterBinding _ sv _ _ _ e) -> do
-          checkExpr (ScopeEnv ixSet sc IS.empty IS.empty) e
+          runVerifyM (checkExpr (ScopeEnv ixSet sc IS.empty IS.empty) e)
           Right (IS.insert (nameId sv) sc)
       )
       scAfter
@@ -430,7 +559,7 @@ verifyHoistedReduces outerIxVar hReds bs = do
           ( \s (HoistedLet lid rhs) -> do
               when (outerIxVar >= 0 && exprMentionsIxVar outerIxVar rhs) $
                 Left ("HoistedReduce inner let " <> show lid <> " mentions outerIxVar " <> show outerIxVar)
-              checkExpr (ScopeEnv IS.empty s IS.empty IS.empty) rhs
+              runVerifyM (checkExpr (ScopeEnv IS.empty s IS.empty IS.empty) rhs)
               Right (IS.insert lid s)
           )
           sc
@@ -438,11 +567,11 @@ verifyHoistedReduces outerIxVar hReds bs = do
       forM_ guards $ \g -> do
         when (outerIxVar >= 0 && exprMentionsIxVar outerIxVar g) $
           Left ("HoistedReduce guard mentions outerIxVar " <> show outerIxVar)
-        checkExpr (ScopeEnv IS.empty scInner IS.empty IS.empty) g
-      checkMonoid (ScopeEnv IS.empty scInner IS.empty IS.empty) mon
+        runVerifyM (checkExpr (ScopeEnv IS.empty scInner IS.empty IS.empty) g)
+      runVerifyM (checkMonoid (ScopeEnv IS.empty scInner IS.empty IS.empty) mon)
       when (outerIxVar >= 0 && outerIxVar /= rVar && exprMentionsIxVar outerIxVar body) $
         Left ("HoistedReduce " <> show vid <> " body mentions outerIxVar " <> show outerIxVar)
-      checkExpr (ScopeEnv (IS.singleton rVar) scInner IS.empty IS.empty) body
+      runVerifyM (checkExpr (ScopeEnv (IS.singleton rVar) scInner IS.empty IS.empty) body)
       goReds (IS.insert vid sc) rest
 
 verifyHoistedScalars :: Set.Set Digest -> Int -> [HoistedLet] -> [SomeClusterBinding l] -> Either String ()
@@ -452,7 +581,7 @@ verifyHoistedScalars writtenDigs outerIxVar hLets bs = do
   _ <-
     foldMSc
       ( \sc (SomeClusterBinding _ sv _ _ _ e) -> do
-          checkExpr (ScopeEnv ixSet sc IS.empty IS.empty) e
+          runVerifyM (checkExpr (ScopeEnv ixSet sc IS.empty IS.empty) e)
           Right (IS.insert (nameId sv) sc)
       )
       scAfter
@@ -472,7 +601,7 @@ verifyHoistedScalars writtenDigs outerIxVar hLets bs = do
         Left ("HoistedLet " <> show vid <> " mentions outerIxVar " <> show outerIxVar)
       when (exprReadsAnyDigest writtenDigs rhs) $
         Left ("HoistedLet " <> show vid <> " reads a written digest!")
-      checkExpr (ScopeEnv IS.empty sc IS.empty IS.empty) rhs
+      runVerifyM (checkExpr (ScopeEnv IS.empty sc IS.empty IS.empty) rhs)
       goLets (IS.insert vid sc) rest
 
 --------------------------------------------------------------------------------
@@ -532,17 +661,35 @@ verifyClusterPlanWithPre preProduced cp = do
   when (scratch < 0) $
     Left ("negative cpScratchBytes: " <> show scratch)
 
-  -- 2. Disjoint cpOutputSlices per output index
-  let slicesByOut =
+  -- 2. Disjoint cpOutputSlices per output index (with true slice byte sizes!)
+  let manifestSizeMap =
+        Map.fromList
+          [ (resolveA' aliases d, max 1 (nEl * max 1 eB))
+            | cl <- cls,
+              (d, nEl, eB) <- clusterManifestOutputs cl
+          ]
+      slicesByOut =
         IM.fromListWith
           (++)
-          [ (outIdx, [(show d, byteOff, byteOff + 1)])
+          [ (outIdx, [(show d, byteOff, byteOff + Map.findWithDefault 1 (resolveA' aliases d) manifestSizeMap)])
             | (d, (outIdx, byteOff)) <- Map.toList (cpOutputSlices cp)
           ]
-  forM_ (IM.toList slicesByOut) $ \(outIdx, entries) ->
+  forM_ (IM.toList slicesByOut) $ \(outIdx, entries) -> do
     forM_ entries $ \(lbl, off, _) ->
       when (off < 0) $
         Left ("negative cpOutputSlices offset for out " <> show outIdx <> " " <> lbl)
+    checkPairwiseDisjoint ("cpOutputSlices[" <> show outIdx <> "]") entries
+
+  -- 2b. Verify Kiselyov TopoClusters witness when present (and verifyClusterPlanTopo when no preProduced)
+  when (Set.null preProduced) $ do
+    case verifyClusterPlanTopo cp of
+      Left topoErr -> Left ("verifyClusterPlanTopo failed: " <> show topoErr)
+      Right _ -> pure ()
+  case cpTopoWitness cp of
+    Just wit
+      | length (unTopoClusters wit) /= length cls ->
+          Left ("cpTopoWitness length mismatch: witness=" <> show (length (unTopoClusters wit)) <> " vs clusters=" <> show (length cls))
+    _ -> pure ()
 
   -- 3. Topological ordering & intermediate dependency coverage
   let allProduced =
@@ -686,7 +833,10 @@ verifyWavefrontLiveness ::
   Either String ()
 verifyWavefrontLiveness preProduced aliases directOuts cp = do
   let cls = cpClusters cp
-      waved = assignClusterWaves aliases cls
+      waved =
+        if IM.size (cpClusterWaves cp) == length cls
+          then [(IM.findWithDefault 0 t (cpClusterWaves cp), cl) | (t, cl) <- zip [0 :: Int ..] cls]
+          else assignClusterWaves aliases cls
       slots = cpSlots cp
       firstDef0 = Map.fromList [(d, -1 :: Int) | d <- Set.toList preProduced, Map.member d slots]
       firstDefW =
@@ -918,7 +1068,24 @@ verifyContractScratch ::
   ContractScratchPlan ->
   [ContractWaveStep] ->
   Either String ()
-verifyContractScratch hg tree csp waveSteps = do
+verifyContractScratch = verifyContractScratchWith False
+
+verifyContractScratchWavefront ::
+  Hypergraph ->
+  ContractionTree ->
+  ContractScratchPlan ->
+  [ContractWaveStep] ->
+  Either String ()
+verifyContractScratchWavefront = verifyContractScratchWith True
+
+verifyContractScratchWith ::
+  Bool ->
+  Hypergraph ->
+  ContractionTree ->
+  ContractScratchPlan ->
+  [ContractWaveStep] ->
+  Either String ()
+verifyContractScratchWith checkWaveOverlap hg tree csp waveSteps = do
   let verts = hgVerts hg
       elemB = hgElemBytes hg
       spanBytes ls =
@@ -950,28 +1117,64 @@ verifyContractScratch hg tree csp waveSteps = do
           Left ("verifyContractScratch: unaligned offset " <> show off)
         when (off + sz > peak) $
           Left ("verifyContractScratch: step " <> show nid <> " exceeds peak " <> show peak)
-  forM_ (zip [0 :: Int ..] ivs) $ \(i, (d1, e1, n1, s1)) ->
-    forM_ (drop (i + 1) ivs) $ \(d2, e2, n2, s2) ->
-      when (d1 <= e2 && d2 <= e1) $ do
-        let o1 = offs IM.! n1
-            o2 = offs IM.! n2
-        when (rangesOverlap (o1, o1 + s1) (o2, o2 + s2)) $
-          Left ("verifyContractScratch: overlapping live subtrees " <> show n1 <> " and " <> show n2)
-  -- Verify wavefront causality: every CStepBuf child has strictly smaller wave than its consumer
+  unless checkWaveOverlap $
+    forM_ (zip [0 :: Int ..] ivs) $ \(i, (d1, e1, n1, s1)) ->
+      forM_ (drop (i + 1) ivs) $ \(d2, e2, n2, s2) ->
+        when (d1 <= e2 && d2 <= e1) $ do
+          let o1 = offs IM.! n1
+              o2 = offs IM.! n2
+          when (rangesOverlap (o1, o1 + s1) (o2, o2 + s2)) $
+            Left ("verifyContractScratch: overlapping live subtrees " <> show n1 <> " and " <> show n2)
+  -- Verify wavefront causality: every CStepBuf child has strictly smaller wave
+  -- than its consumer, OR shares the exact same wave on a valid pointwise
+  -- elementwise chain (null bsK, identical output labels, and cid < sid).
   let waveOf = IM.fromList [(cwsStepId s, cwsWave s) | s <- waveSteps]
   forM_ waveSteps $ \case
-    CWaveBinary {cwsStepId = sid, cwsWave = w, cwsLhs = lhs, cwsRhs = rhs} -> do
+    CWaveBinary {cwsStepId = sid, cwsWave = w, cwsMeta = meta, cwsLhs = lhs, cwsRhs = rhs} -> do
       let checkSrc = \case
             CStepOperand _ -> Right ()
-            CStepBuf cid _ ->
+            CStepBuf cid cLs ->
               case IM.lookup cid waveOf of
                 Nothing -> Left ("verifyContractScratch: missing wave for child " <> show cid)
                 Just cw ->
-                  when (cw >= w) $
-                    Left ("verifyContractScratch: wave violation child " <> show cid <> " (w=" <> show cw <> ") >= parent " <> show sid <> " (w=" <> show w <> ")")
+                  let validSameWaveChain =
+                        cw == w && null (bsK meta) && bsOutLabels meta == cLs && cid < sid
+                   in when (cw > w || (cw == w && not validSameWaveChain)) $
+                        Left ("verifyContractScratch: wave violation child " <> show cid <> " (w=" <> show cw <> ") vs parent " <> show sid <> " (w=" <> show w <> ")")
       checkSrc lhs
       checkSrc rhs
     CWaveLeaf {} -> Right ()
+  -- Also verify wave-level buffer non-overlap across all concurrent wave lifetimes
+  when checkWaveOverlap $ do
+    let bufSizeByStep = IM.fromList [(nid, sz) | (_, _, nid, sz) <- ivs]
+        lastWaveUse0 =
+          IM.fromList [(cwsStepId s, cwsWave s) | s <- waveSteps, IM.member (cwsStepId s) bufSizeByStep]
+        lastWaveUse =
+          foldl
+            ( \m s -> case s of
+                CWaveBinary {cwsWave = w, cwsLhs = lhs, cwsRhs = rhs} ->
+                  let bump m' = \case
+                        CStepBuf cid _ -> IM.insertWith max cid w m'
+                        CStepOperand _ -> m'
+                   in bump (bump m lhs) rhs
+                CWaveLeaf {} -> m
+            )
+            lastWaveUse0
+            waveSteps
+        waveBufIvs =
+          [ (wDef, IM.findWithDefault wDef sid lastWaveUse, sid, sz)
+            | s <- waveSteps,
+              let sid = cwsStepId s,
+              let wDef = cwsWave s,
+              Just sz <- [IM.lookup sid bufSizeByStep]
+          ]
+    forM_ (zip [0 :: Int ..] waveBufIvs) $ \(i, (dw1, uw1, n1, s1)) ->
+      forM_ (drop (i + 1) waveBufIvs) $ \(dw2, uw2, n2, s2) ->
+        when (dw1 <= uw2 && dw2 <= uw1) $ do
+          let o1 = offs IM.! n1
+              o2 = offs IM.! n2
+          when (rangesOverlap (o1, o1 + s1) (o2, o2 + s2)) $
+            Left ("verifyContractScratch: wave-level overlapping live buffers step " <> show n1 <> " (waves " <> show (dw1, uw1) <> ") and step " <> show n2 <> " (waves " <> show (dw2, uw2) <> ")")
 
 verifySTMTabPlan ::
   [STStmt n] ->
@@ -980,7 +1183,13 @@ verifySTMTabPlan ::
 verifySTMTabPlan stms plan = do
   let written = collectWrittenMTabs stms
       ro = stmpReadOnlyIds plan
+      skipInit = stmpSkipInitIds plan
       dirOut = stmpDirectOutIds plan
+      topAllocCounts =
+        foldl
+          (\m s -> case s of STNewMTab tid _ _ -> IM.insertWith (+) (nameId tid) (1 :: Int) m; _ -> m)
+          IM.empty
+          stms
   -- 1. No MTab marked read-only may ever be written
   forM_ (IS.toList ro) $ \tid -> do
     when (IS.member tid written) $
@@ -991,6 +1200,14 @@ verifySTMTabPlan stms plan = do
   let dirDigs = IM.elems dirOut
   when (length dirDigs /= Set.size (Set.fromList dirDigs)) $
     Left ("verifySTMTabPlan: duplicate output digests in stmpDirectOutIds: " <> show dirDigs)
+  -- 3. Every MTab in stmpSkipInitIds must be uniquely top-allocated, written, and not read-only
+  forM_ (IS.toList skipInit) $ \tid -> do
+    when (IM.findWithDefault 0 tid topAllocCounts /= 1) $
+      Left ("verifySTMTabPlan: skipInit MTab " <> show tid <> " is not uniquely top-level allocated")
+    when (IS.member tid ro) $
+      Left ("verifySTMTabPlan: MTab " <> show tid <> " is both skipInit and read-only!")
+    unless (IS.member tid written) $
+      Left ("verifySTMTabPlan: skipInit MTab " <> show tid <> " is never written!")
   where
     collectWrittenMTabs :: [STStmt m] -> IS.IntSet
     collectWrittenMTabs = foldMap go

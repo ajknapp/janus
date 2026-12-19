@@ -23,6 +23,7 @@ module Janus.Tensor.Compile.Schedule
     SchedGraph (..),
     buildSchedGraph,
     greedyMinPeakOrder,
+    greedyMinPeakOrderSafe,
 
     -- * Shared Scratch, Alias & Interval Packing Utilities
     resolvePlanAlias,
@@ -43,26 +44,23 @@ module Janus.Tensor.Compile.Schedule
     planContractWavefront,
     planContractWavefrontWith,
     contractTreeMaxElems,
-    contractInternalScratchBytes,
     stStmtsExtraBytes,
     STMTabPlan (..),
     emptySTMTabPlan,
     stMultiDirectOutMap,
     analyzeSTMTabPlan,
     stStmtsExtraBytesWithSkip,
-    assocScanScratchBytes,
     assocScanCPUScratchBytes,
     stageExtraBytes,
   )
 where
 
+import Data.Functor.Identity (runIdentity)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
-import Data.List (sortOn)
 import qualified Data.Map.Strict as Map
 import Data.Maybe (isJust)
 import qualified Data.Set as Set
-import Data.Functor.Identity (runIdentity)
 import qualified Data.Text as Text
 import Foreign.Storable (Storable (sizeOf))
 import Janus.Tensor.Algebra (TensorScalar)
@@ -72,11 +70,19 @@ import Janus.Tensor.Compile.DagWalk
     ExprSummary (..),
     analyzeExprSummary,
     analyzeIxSummary,
+    analyzeNodeSummary,
     recExpr,
     recIx,
     recNode,
     runMemoDagExpr,
     runMemoDagNode,
+  )
+import Janus.Tensor.Compile.Liveness
+  ( BufferSlot (..),
+    align64,
+    packIntervals,
+    packIntervalsGeneric,
+    slotsPeakBytes,
   )
 import Janus.Tensor.Compile.Verified
   ( DigestAliases,
@@ -89,9 +95,8 @@ import Janus.Tensor.Contract.Hypergraph
     Hypergraph (..),
     fromContractSpec,
   )
-import Janus.Tensor.Contract.Plan (PlanConfig, defaultPlanConfig)
 import Janus.Tensor.Custom (HShapes (..), KernelPrimSpec (..))
-import Janus.Tensor.Foil (Name, S (..), VarRole (..), binderId, nameId)
+import Janus.Tensor.Foil (Name, VarRole (..), binderId, nameId)
 import Janus.Tensor.IR
   ( AccumProgram (..),
     AccumStmt (..),
@@ -119,7 +124,7 @@ import Janus.Tensor.IR
     rawNodeDigest,
     stMultiOutDigest,
   )
-import Janus.Tensor.Index (DimEnv, IxKind (..), SIx (..), eqSIx, sixEvalSize, sixStaticSize)
+import Janus.Tensor.Index (DimEnv, SIx (..), eqSIx, sixEvalSize, sixStaticSize)
 
 --------------------------------------------------------------------------------
 -- 1. Scratchpad Allocation Policy
@@ -181,17 +186,35 @@ buildSchedGraph items edges0 =
    in SchedGraph nodes validEdges preds succs outB extB
 
 -- | Deterministic Sethi-Ullman \/ greedy minimum-live-memory topological
+-- scheduler over any 'SchedGraph', returning @Left cyclicNodes@ when a
+-- dependency cycle prevents scheduling all nodes.
+greedyMinPeakOrderSafe :: SchedGraph a -> Either [Int] [Int]
+greedyMinPeakOrderSafe g =
+  let (ordered, remNodes) = greedyMinPeakOrderCore g
+   in if null remNodes then Right ordered else Left remNodes
+
+-- | Deterministic Sethi-Ullman \/ greedy minimum-live-memory topological
 -- scheduler over any 'SchedGraph'. At each step, chooses the ready node that
 -- minimizes net live-memory growth (preferring nodes that free the most dead
--- predecessors and have minimal extra scratch).
+-- predecessors and have minimal extra scratch). If a cycle exists, any
+-- remaining nodes are appended deterministically rather than silently dropped.
 greedyMinPeakOrder :: SchedGraph a -> [Int]
 greedyMinPeakOrder g =
+  let (ordered, remNodes) = greedyMinPeakOrderCore g
+   in ordered <> remNodes
+
+greedyMinPeakOrderCore :: SchedGraph a -> ([Int], [Int])
+greedyMinPeakOrderCore g =
   let allIds = IM.keys (sgNodes g)
       initRemPred = IM.map IS.size (sgPreds g)
       initRemCons = IM.map IS.size (sgSuccs g)
       initReady = IS.fromList [i | i <- allIds, IM.findWithDefault 0 i initRemPred == 0]
       go ready remPred remCons acc
-        | IS.null ready = reverse acc
+        | IS.null ready =
+            let done = reverse acc
+                doneSet = IS.fromList done
+                remNodes = [i | i <- allIds, not (IS.member i doneSet)]
+             in (done, remNodes)
         | otherwise =
             let score i =
                   let freed =
@@ -250,58 +273,10 @@ kernelOutEntries env call = go 0 (kpOutShapes (kcSpec call))
     goCons !k (HSCons sh rest) =
       (kernelOutDigest callD k, sixEvalSize env sh, sizeOf (undefined :: b)) : go (k + 1) rest
 
-data BufferSlot = BufferSlot
-  { bsDigest :: !Digest,
-    bsOffsetBytes :: !Int,
-    bsSizeBytes :: !Int,
-    bsNumElems :: !Int,
-    bsElemBytes :: !Int
-  }
-  deriving (Eq, Show)
-
-slotsPeakBytes :: [BufferSlot] -> Int
-slotsPeakBytes = foldl' (\acc s -> max acc (bsOffsetBytes s + bsSizeBytes s)) 0
-
 -- | Path-compressed lookup via 'DigestAliases'.
 resolvePlanAlias :: DigestAliases -> Digest -> Digest
 resolvePlanAlias = resolveDigestKey
 {-# INLINE resolvePlanAlias #-}
-
-align64 :: Int -> Int
-align64 n = if n <= 0 then 0 else ((n + 63) `div` 64) * 64
-
--- | Single authoritative first-fit 64-byte-aligned linear-scan interval packer
--- shared by contraction trees, wavefront schedules, and global scratchpad
--- allocation. Input tuples are @(defTime, endTime, key, sizeBytes)@.
-packIntervalsGeneric ::
-  (Ord k) =>
-  [(Int, Int, k, Int)] ->
-  (Map.Map k Int, Int)
-packIntervalsGeneric reqs =
-  let sorted = sortOn (\(defT, _, k, _) -> (defT, k)) reqs
-      go [] _ acc peak = (acc, peak)
-      go ((defT, endT, k, sz) : rest) active acc peak =
-        let live = filter (\(_, _, e) -> e >= defT) active
-            off = findFreeOffset 0 sz (sortOn (\(o, _, _) -> o) live)
-            newPeak = max peak (off + sz)
-         in go rest ((off, off + sz, endT) : live) (Map.insert k off acc) newPeak
-      findFreeOffset cand _ [] = align64 cand
-      findFreeOffset cand sz ((o, oEnd, _) : more)
-        | align64 cand + sz <= o = align64 cand
-        | otherwise = findFreeOffset (max cand oEnd) sz more
-   in go sorted [] Map.empty 0
-
-packIntervals ::
-  [(Int, Int, Digest, Int, Int, Int)] ->
-  (Map.Map Digest BufferSlot, Int)
-packIntervals reqs =
-  let (offMap, peak) = packIntervalsGeneric [(d, e, dig, sz) | (d, e, dig, sz, _, _) <- reqs]
-      slotMap =
-        Map.fromList
-          [ (dig, BufferSlot dig (Map.findWithDefault 0 dig offMap) sz nE eB)
-            | (_, _, dig, sz, nE, eB) <- reqs
-          ]
-   in (slotMap, peak)
 
 -- | Exact post-order interval-colored scratchpad plan for all intermediate
 -- tensors inside a binary 'ContractionTree'. Dead child buffers are reclaimed
@@ -544,7 +519,7 @@ analyzeSTMTabPlan stms directOutCand =
     stmtReadsTid tid = \case
       STNewRef _ e -> exprReadsTid tid e
       STWriteRef _ e -> exprReadsTid tid e
-      STNewMTab _ _ _ -> False
+      STNewMTab _ _ initNode -> IS.member tid (esReadMTabs (analyzeNodeSummary Map.empty initNode))
       STWriteMTab _ _ ix e -> ixReadsTid tid ix || exprReadsTid tid e
       STAtomicAddMTab t _ ix e -> nameId t == tid || ixReadsTid tid ix || exprReadsTid tid e
       STFor _ _ body -> stmtsReadTid tid body
@@ -569,6 +544,11 @@ analyzeSTMTabPlan stms directOutCand =
       RIxPair (RIxVar a _) (RIxVar b _) -> nameId a == v1 && nameId b == v2
       _ -> False
 
+    -- Sound must-overwrite check for a loop body over full domain:
+    -- 1. No statement before the full write reads or partially writes @tid@.
+    -- 2. The full write's index and value do not read @tid@.
+    -- 3. No statement AFTER the full write inside the loop body reads @tid@
+    --    (otherwise iteration i could read an uninitialized element at j /= i).
     bodyOverwritesFull1D :: forall m. Int -> Int -> [STStmt m] -> Bool
     bodyOverwritesFull1D _ _ [] = False
     bodyOverwritesFull1D tid v (s : rest) = case s of
@@ -577,6 +557,7 @@ analyzeSTMTabPlan stms directOutCand =
             not (exprReadsTid tid valE)
               && not (ixReadsTid tid ix)
               && isFullVarIx v ix
+              && not (stmtsReadTid tid rest)
       _
         | stmtReadsTid tid s || IS.member tid (stmtWritten s) -> False
         | otherwise -> bodyOverwritesFull1D tid v rest
@@ -589,6 +570,7 @@ analyzeSTMTabPlan stms directOutCand =
             not (exprReadsTid tid valE)
               && not (ixReadsTid tid ix)
               && isFullPairIx v1 v2 ix
+              && not (stmtsReadTid tid rest)
       _
         | stmtReadsTid tid s || IS.member tid (stmtWritten s) -> False
         | otherwise -> bodyOverwritesFull2D tid v1 v2 rest
@@ -606,15 +588,16 @@ analyzeSTMTabPlan stms directOutCand =
                     RIxPair p (RIxConst c _)
                       | isFullVarIx v p && c >= 0 && c < k ->
                           let seen' = IS.insert c seen
-                           in if IS.size seen' == k then True else go seen' rest
+                           in if IS.size seen' == k
+                                then not (stmtsReadTid tid rest)
+                                else go seen' rest
                     _ -> False
           _
             | stmtReadsTid tid s || IS.member tid (stmtWritten s) -> False
             | otherwise -> go seen rest
 
-    overwrittenBeforeRead :: forall m sh. Int -> SIx sh -> [STStmt m] -> Bool
-    overwrittenBeforeRead _ _ [] = False
-    overwrittenBeforeRead tid sh (s : rest) = case s of
+    stmtFullOverwrites :: forall m sh. Int -> SIx sh -> STStmt m -> Bool
+    stmtFullOverwrites tid sh = \case
       STParFor sh' v body
         | isJust (eqSIx sh sh') -> bodyOverwritesFull1D tid (binderId v) body
         | SIxProd a b <- sh,
@@ -638,9 +621,14 @@ analyzeSTMTabPlan stms directOutCand =
       STParFor s1 v1 [STParFor s2 v2 body]
         | SIxProd a b <- sh, isJust (eqSIx a s1), isJust (eqSIx b s2) ->
             bodyOverwritesFull2D tid (binderId v1) (binderId v2) body
-      _
-        | stmtReadsTid tid s || IS.member tid (stmtWritten s) -> False
-        | otherwise -> overwrittenBeforeRead tid sh rest
+      _ -> False
+
+    overwrittenBeforeRead :: forall m sh. Int -> SIx sh -> [STStmt m] -> Bool
+    overwrittenBeforeRead _ _ [] = False
+    overwrittenBeforeRead tid sh (s : rest)
+      | stmtFullOverwrites tid sh s = True
+      | stmtReadsTid tid s || IS.member tid (stmtWritten s) = False
+      | otherwise = overwrittenBeforeRead tid sh rest
 
     collectSkipInit :: IS.IntSet -> [STStmt n] -> IS.IntSet
     collectSkipInit _ [] = IS.empty
@@ -701,15 +689,12 @@ assocScanCPUScratchBytes preHasManifest accElemBytes nElems
 -- | Base extra scratchpad bytes needed for an 'NIterate' stage's ping-pong
 -- buffers and @tBox@.
 iterateExtraBytes ::
-  (TensorScalar a) =>
-  PlanConfig ->
   DimEnv ->
   SIx st ->
   SIx diag ->
   Int ->
-  RawNode VoidS (IxSum st diag) a ->
   Int
-iterateExtraBytes _ env st diag elemB _ =
+iterateExtraBytes env st diag elemB =
   let stSize = sixEvalSize env st
       diagSize = sixEvalSize env diag
       bufBytes = align64 (max 1 (stSize + diagSize) * elemB)
@@ -730,8 +715,8 @@ stageExtraBytes env node mTree = case node of
     assocScanScratchBytes (monoidSpecAccBytes ms) (sixEvalSize env s)
   NKernelPrim _ call _ ->
     align64 (kpExtraScratchBytes (kcSpec call) env)
-  NIterate _ _ _ st diag _ stepBody ->
-    iterateExtraBytes defaultPlanConfig env st diag (sizeOf (undefined :: a)) stepBody
+  NIterate _ _ _ st diag _ _ ->
+    iterateExtraBytes env st diag (sizeOf (undefined :: a))
   _ -> 0
 
 --------------------------------------------------------------------------------

@@ -28,7 +28,7 @@ import Janus.Tensor.IR (Digest)
 import Janus.Tensor.Lower.GridSync
   ( GridStageAccess (..),
     resolveDigestAlias,
-    scheduleGridWaves,
+    scheduleGridWavesWithMinWaves,
   )
 
 -- | Compute @(extraBaseOff, waves)@ for a 'ClusterPlan' using a backend's
@@ -46,8 +46,13 @@ planClusterWaves plan mkAccess =
       digMeta =
         Map.fromList
           [(resolveA d, (nEl, eB)) | cl <- cpClusters plan, (d, nEl, eB) <- clusterManifestOutputs cl]
+      minWaves =
+        if IM.size (cpClusterWaves plan) == length (cpClusters plan)
+          then cpClusterWaves plan
+          else IM.empty
       waves =
-        scheduleGridWaves
+        scheduleGridWavesWithMinWaves
+          minWaves
           [ ((stepIdx, cl), mkAccess extraBaseOff digMeta stepIdx cl)
             | (stepIdx, cl) <- zip [0 :: Int ..] (cpClusters plan)
           ]

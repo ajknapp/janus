@@ -55,8 +55,10 @@ import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
 import Data.List (maximumBy, minimumBy, sort, sortOn)
 import qualified Data.Map.Strict as Map
+import Data.Maybe (listToMaybe, mapMaybe)
 import Data.Ord (Down (..), comparing)
 import qualified Data.Set as Set
+import Janus.Tensor.Compile.Algebra.GraphUtil (buildOutAdj, dagReachability, kahnTopoSort, undirectedWCCs)
 
 --------------------------------------------------------------------------------
 -- 1. Structured Cospan Functor & Recursion Schemes
@@ -382,17 +384,9 @@ detectPeriodicChain cfg dv
   | not (dcEnableRepeat cfg) = Nothing
   | length interior < max (dcMinSplitNodes cfg) (dcMinRepeatCount cfg * 3) = Nothing
   | otherwise =
-      let -- Build interior adjacency & reachability
-          intOutAdj =
-            foldl'
-              ( \m (u, v) ->
-                  if IS.member u intSet && IS.member v intSet
-                    then IM.insertWith IS.union u (IS.singleton v) m
-                    else m
-              )
-              (IM.fromList [(v, IS.empty) | v <- interior])
-              (dvEdges dv)
-          descMap = computeReach interior intOutAdj
+      let -- Build interior adjacency & reachability (topological-order-safe via dagReachability)
+          intOutAdj = buildOutAdj interior (dvEdges dv)
+          descMap = dagReachability interior intOutAdj
           -- Local depth-1 WL colors (ignores distance-to-boundary so all interior
           -- loop steps get identical colors!)
           localCols = wlColorRefine 1 interior intEdges (dvNodeSig dv) (dvEdgeSig dv)
@@ -502,9 +496,7 @@ tryPivotChain cfg dv interior intSet portSet descMap pivots =
                 Just spec -> Just spec
                 Nothing -> go rs
          in go candidates
-   in case bestRuns of
-        [] -> Nothing
-        (r : _) -> tryRun r
+   in listToMaybe (mapMaybe tryRun bestRuns)
 
 findContiguousRuns :: (Eq fp) => (Int -> Bool) -> (Int -> fp) -> [Int] -> [(Int, Int)]
 findContiguousRuns isOk fpOf = go Nothing
@@ -639,11 +631,13 @@ buildVerifiedRepeat cfg dv interior intSet portSet epochMap blockOf pivots kLo k
                     else True
           )
           edges
-      -- Effectful ordering check: no effectful nodes inside periodic blocks (already ensured),
-      -- and if both prefix and suffix have effectful nodes, maxEff(prefix) < minEff(suffix).
-      effPref = [v | v <- prefixNodes, dvIsEffectful dv v]
-      effSuff = [v | v <- suffixNodes, dvIsEffectful dv v]
-      effOk = null effPref || null effSuff || maximum effPref < minimum effSuff
+      -- Effectful ordering check using topological position in dvNodes (not raw numeric IDs!):
+      -- no effectful nodes inside periodic blocks (already ensured), and if both prefix
+      -- and suffix have effectful nodes, maxTopoPos(prefix) < minTopoPos(suffix).
+      posInDv = IM.fromList (zip (dvNodes dv) [0 :: Int ..])
+      effPrefPos = [IM.findWithDefault 0 v posInDv | v <- prefixNodes, dvIsEffectful dv v]
+      effSuffPos = [IM.findWithDefault 0 v posInDv | v <- suffixNodes, dvIsEffectful dv v]
+      effOk = null effPrefPos || null effSuffPos || maximum effPrefPos < minimum effSuffPos
    in if not (noSkipOut && strictPrevOnly && entryInPrefix && allBoundariesOk && crossEdgesOk && effOk)
         then Nothing
         else
@@ -704,7 +698,10 @@ buildVerifiedRepeat cfg dv interior intSet portSet epochMap blockOf pivots kLo k
                           (zip sEntry alignedExit0)
                       lastMap = foldl' (\_ x -> x) idMap tailMaps
                       alignedLast = [lastMap IM.! sOut0 | sOut0 <- alignedExit0]
-                   in if not (alignmentConsistent && sigLayoutOk)
+                      -- Critical soundness check: EVERY node leaving the last periodic block
+                      -- into Suffix must lie inside alignedLast so restrictDag never severs edges!
+                      lastOutOk = IS.isSubsetOf (IS.fromList (outBoundaryOf kHi)) (IS.fromList alignedLast)
+                   in if not (alignmentConsistent && sigLayoutOk && lastOutOk)
                         then Nothing
                         else
                           Just
@@ -740,13 +737,12 @@ findBlockIso ::
 findBlockIso dv fixedSet canonInB canonNodes canonPivot canonEdges targetInB targetNodes targetPivot targetEdges
   | length canonNodes /= length targetNodes = Nothing
   | IS.size canonInB /= IS.size targetInB = Nothing
-  | length canonEdges /= length targetEdges = Nothing
+  | Set.size canonEdgeSet /= Set.size targetEdgeSet = Nothing
   | dvNodeSig dv canonPivot /= dvNodeSig dv targetPivot = Nothing
   | otherwise =
       let canonAll = IS.toAscList canonInB <> canonNodes
           targetAll = IS.toAscList targetInB <> targetNodes
           canonAllSet = IS.fromList canonAll
-          targetEdgeSet = Set.fromList targetEdges
           -- Precompute per-node in/out edge profiles for fast pruning
           mkAdj es =
             let inM = foldl' (\m (u, v, s) -> IM.insertWith (++) v [(u, s)] m) IM.empty es
@@ -820,9 +816,12 @@ findBlockIso dv fixedSet canonInB canonNodes canonPivot canonEdges targetInB tar
                      in case res of
                           Just ans -> (b', Just ans)
                           Nothing -> tryCands b' more
-       in if any (null . snd) candList
-            then Nothing
-            else snd (go 512 IM.empty IS.empty ordered)
+           in if any (null . snd) candList
+                then Nothing
+                else snd (go 512 IM.empty IS.empty ordered)
+  where
+    canonEdgeSet = Set.fromList canonEdges
+    targetEdgeSet = Set.fromList targetEdges
 
 --------------------------------------------------------------------------------
 -- 6. Sequential Frontier-Separator Decomposition (CSSeries)
@@ -855,132 +854,111 @@ decomposeSeries cfg dv
               )
               IM.empty
               (dvEdges dv)
-          inDeg0 =
+          portCons =
             foldl'
               ( \m (u, v) ->
-                  if IS.member u intSet && IS.member v intSet
-                    then IM.insertWith (+) v (1 :: Int) m
+                  if IS.member u portSet && IS.member v intSet
+                    then IM.insertWith (++) u [v] m
                     else m
               )
-              (IM.fromList [(v, 0 :: Int) | v <- interior])
+              IM.empty
               (dvEdges dv)
-          topo = kahnWaveOrder dv interior intOut inDeg0
-          -- Precompute for each interior node v: the max topological position among
-          -- its interior consumers (so v enters the frontier S when placed in L
-          -- and leaves S once pos >= maxConsPos v!).
-          posOf = IM.fromList (zip topo [0 :: Int ..])
-          maxConsPos =
-            IM.fromList
-              [ ( u,
-                  case IM.findWithDefault [] u intOut of
-                    [] -> -1 :: Int
-                    ws -> maximum [posOf IM.! w | w <- ws]
-                )
-                | u <- topo
-              ]
-          intOutSet =
-            foldl'
-              ( \m (u, v) ->
-                  if IS.member u intSet && IS.member v intSet
-                    then IM.insertWith IS.union u (IS.singleton v) m
-                    else m
-              )
-              (IM.fromList [(v, IS.empty) | v <- interior])
-              (dvEdges dv)
-          descMap = computeReach topo intOutSet
-          -- Sweep split index i in [1 .. nInt - 1] maintaining active frontier S_i:
-          --   L_i = topo[0 .. i-1], R_i = topo[i .. nInt-1]
-          --   S_i = { u in L_i | maxConsPos u >= i }
-          sweep _ _ [] = []
-          sweep !i !front (u : rest) =
-            let -- Remove nodes whose last consumer is now in L (at pos i)
-                front1 = IS.filter (\s -> (maxConsPos IM.! s) > i) front
-                -- Add u if it has any consumer at pos > i
-                front2 = if (maxConsPos IM.! u) > i then IS.insert u front1 else front1
-                leftSz = i + 1
-                rightSz = nInt - leftSz
-                cand =
-                  if leftSz >= minBag && rightSz >= minBag
-                    then
-                      let sList = IS.toAscList front2
-                          sWidth = length sList
-                       in if sWidth >= 1 && sWidth <= maxW
-                            && all (dvNodeSepSafe dv) sList
+       in case kahnTopoSort (\v -> (dvEstRank dv v, v)) interior intOut of
+            Left _ -> Nothing
+            Right topo ->
+              let posOf = IM.fromList (zip topo [0 :: Int ..])
+                  maxConsPos =
+                    IM.fromList
+                      [ ( u,
+                          case IM.findWithDefault [] u intOut of
+                            [] -> -1 :: Int
+                            ws -> maximum [IM.findWithDefault (-1) w posOf | w <- ws]
+                        )
+                        | u <- topo
+                      ]
+                  intOutSet = buildOutAdj interior (dvEdges dv)
+                  descMap = dagReachability topo intOutSet
+                  -- Sweep split index i in [0 .. nInt - 1] maintaining active frontier S_i:
+                  --   leftSz = i + 1, L = topo[0 .. i], R = topo[i + 1 .. nInt - 1]
+                  --   S_i = { u in L | maxConsPos u > i }
+                  sweep _ _ [] = []
+                  sweep !i !front (u : rest) =
+                    let front1 = IS.filter (\s -> IM.findWithDefault (-1) s maxConsPos > i) front
+                        front2 = if IM.findWithDefault (-1) u maxConsPos > i then IS.insert u front1 else front1
+                        leftSz = i + 1
+                        rightSz = nInt - leftSz
+                        cand =
+                          if leftSz >= minBag && rightSz >= minBag
                             then
-                              let layProd = product (map (dvLayoutCard dv) sList)
-                               in if layProd <= maxStates
-                                    then [(layProd, sWidth, max leftSz rightSz, leftSz, sList)]
+                              let sList = IS.toAscList front2
+                                  sWidth = length sList
+                               in if sWidth >= 1 && sWidth <= maxW
+                                    && all (dvNodeSepSafe dv) sList
+                                    then
+                                      let layProd = product (map (dvLayoutCard dv) sList)
+                                       in if layProd <= maxStates
+                                            then [(layProd, sWidth, max leftSz rightSz, leftSz, sList)]
+                                            else []
                                     else []
                             else []
-                    else []
-             in cand <> sweep (i + 1) front2 rest
-          rawCands = sweep 0 IS.empty topo
-          -- Filter candidates for exact cross-cut edge safety & effectful monotonicity
-          isValidCand (_, _, _, leftSz, sList) =
-            let leftSet = IS.fromList (take leftSz topo)
-                rightSet = IS.fromList (drop leftSz topo)
-                sSet = IS.fromList sList
-                -- Every edge (u, v) from leftSet to rightSet must start in sSet and be cut-safe
-                edgesOk =
-                  all
-                    ( \(u, v) ->
-                        not (IS.member u leftSet && IS.member v rightSet)
-                          || (IS.member u sSet && dvEdgeCutSafe dv u v)
-                    )
-                    (dvEdges dv)
-                -- Effectful nodes: all effectful in left must have smaller ID than all effectful in right
-                effL = [v | v <- IS.toList leftSet, dvIsEffectful dv v]
-                effR = [v | v <- IS.toList rightSet, dvIsEffectful dv v]
-                effOrderOk = null effL || null effR || maximum effL < minimum effR
-                -- Avoid splitting two incomparable nodes that would horizontally fuse across a shared high-BW port
-                noBrokenHoriz =
-                  let portCons =
-                        foldl'
-                          ( \m (u, v) ->
-                              if IS.member u portSet && IS.member v intSet
-                                then IM.insertWith (++) u [v] m
-                                else m
-                          )
-                          IM.empty
-                          (dvEdges dv)
-                   in all
-                        ( \cons ->
-                            let lCs = filter (`IS.member` leftSet) cons
-                                rCs = filter (`IS.member` rightSet) cons
-                             in null lCs
-                                  || null rCs
-                                  || not
-                                    ( any
-                                        ( \a ->
-                                            let aDesc = IM.findWithDefault IS.empty a descMap
-                                             in any (\b -> not (IS.member b aDesc) && dvCoupleNodes dv a b) rCs
+                     in cand <> sweep (i + 1) front2 rest
+                  rawCands = sweep 0 IS.empty topo
+                  -- Filter candidates for exact cross-cut edge safety & effectful monotonicity
+                  isValidCand (_, _, _, leftSz, sList) =
+                    let leftSet = IS.fromList (take leftSz topo)
+                        rightSet = IS.fromList (drop leftSz topo)
+                        sSet = IS.fromList sList
+                        edgesOk =
+                          all
+                            ( \(u, v) ->
+                                not (IS.member u leftSet && IS.member v rightSet)
+                                  || (IS.member u sSet && dvEdgeCutSafe dv u v)
+                            )
+                            (dvEdges dv)
+                        -- Effectful nodes: compare topological positions (not raw Int node IDs!)
+                        effL = [IM.findWithDefault 0 v posOf | v <- IS.toList leftSet, dvIsEffectful dv v]
+                        effR = [IM.findWithDefault 0 v posOf | v <- IS.toList rightSet, dvIsEffectful dv v]
+                        effOrderOk = null effL || null effR || maximum effL < minimum effR
+                        -- Avoid splitting two incomparable nodes that would horizontally fuse across a shared high-BW port
+                        noBrokenHoriz =
+                          all
+                            ( \cons ->
+                                let lCs = filter (`IS.member` leftSet) cons
+                                    rCs = filter (`IS.member` rightSet) cons
+                                 in null lCs
+                                      || null rCs
+                                      || not
+                                        ( any
+                                            ( \a ->
+                                                let aDesc = IM.findWithDefault IS.empty a descMap
+                                                 in any (\b -> not (IS.member b aDesc) && dvCoupleNodes dv a b) rCs
+                                            )
+                                            lCs
                                         )
-                                        lCs
-                                    )
-                        )
-                        (IM.elems portCons)
-             in edgesOk && effOrderOk && noBrokenHoriz
-          validCands = filter isValidCand rawCands
-       in case validCands of
-            [] -> Nothing
-            cs ->
-              let (_, _, _, bestLeftSz, bestSep) =
-                    minimumBy (comparing (\(lp, sw, bal, _, _) -> (lp, sw, bal))) cs
-                  leftInt = IS.fromList (take bestLeftSz topo)
-                  rightInt = IS.fromList (drop bestLeftSz topo)
-                  sepSet = IS.fromList bestSep
-                  inPortsOf targetSet =
-                    IS.fromList
-                      [ u
-                        | (u, v) <- dvEdges dv,
-                          IS.member u portSet,
-                          IS.member v targetSet
-                      ]
-                  leftKeep = IS.union leftInt (inPortsOf leftInt)
-                  rightKeep = IS.union (IS.union rightInt sepSet) (inPortsOf rightInt)
-                  leftAll = [v | v <- allNodes, IS.member v leftKeep]
-                  rightAll = [v | v <- allNodes, IS.member v rightKeep]
-               in Just (bestSep, leftAll, rightAll)
+                            )
+                            (IM.elems portCons)
+                     in edgesOk && effOrderOk && noBrokenHoriz
+                  validCands = filter isValidCand rawCands
+               in case validCands of
+                    [] -> Nothing
+                    cs ->
+                      let (_, _, _, bestLeftSz, bestSep) =
+                            minimumBy (comparing (\(lp, sw, bal, _, _) -> (lp, sw, bal))) cs
+                          leftInt = IS.fromList (take bestLeftSz topo)
+                          rightInt = IS.fromList (drop bestLeftSz topo)
+                          sepSet = IS.fromList bestSep
+                          inPortsOf targetSet =
+                            IS.fromList
+                              [ u
+                                | (u, v) <- dvEdges dv,
+                                  IS.member u portSet,
+                                  IS.member v targetSet
+                              ]
+                          leftKeep = IS.union leftInt (inPortsOf leftInt)
+                          rightKeep = IS.union (IS.union rightInt sepSet) (inPortsOf rightInt)
+                          leftAll = [v | v <- allNodes, IS.member v leftKeep]
+                          rightAll = [v | v <- allNodes, IS.member v rightKeep]
+                       in Just (bestSep, leftAll, rightAll)
   where
     allNodes = dvNodes dv
     interior = [v | v <- allNodes, not (dvIsPort dv v)]
@@ -1071,55 +1049,3 @@ restrictDag dv keepNodes promotedPorts =
           dvIsRoot = \v -> not (IS.member v promotedPorts) && dvIsRoot dv v,
           dvIsEffectful = \v -> not (IS.member v promotedPorts) && dvIsEffectful dv v
         }
-
---------------------------------------------------------------------------------
--- 8. Internal Graph Helpers
---------------------------------------------------------------------------------
-
-undirectedWCCs :: [Int] -> IM.IntMap [Int] -> [[Int]]
-undirectedWCCs nodeIds adj = go IS.empty nodeIds
-  where
-    bfs vis [] = ([], vis)
-    bfs vis (q : qs)
-      | IS.member q vis = bfs vis qs
-      | otherwise =
-          let vis' = IS.insert q vis
-              nbrs = filter (`IS.notMember` vis') (IM.findWithDefault [] q adj)
-              (rest, vis'') = bfs vis' (qs <> nbrs)
-           in (q : rest, vis'')
-    go _ [] = []
-    go vis (u : us)
-      | IS.member u vis = go vis us
-      | otherwise =
-          let (comp, vis') = bfs vis [u]
-           in sort comp : go vis' us
-
-computeReach :: [Int] -> IM.IntMap IS.IntSet -> IM.IntMap IS.IntSet
-computeReach topoNodes outAdj =
-  foldl' step IM.empty (reverse topoNodes)
-  where
-    step acc u =
-      let nbrs = IM.findWithDefault IS.empty u outAdj
-          r = IS.foldl' (\s w -> IS.union s (IM.findWithDefault IS.empty w acc)) nbrs nbrs
-       in IM.insert u r acc
-
-kahnWaveOrder :: DagView -> [Int] -> IM.IntMap [Int] -> IM.IntMap Int -> [Int]
-kahnWaveOrder dv nodes outAdj inDeg0 =
-  let ready0 = Set.fromList [(dvEstRank dv v, v) | v <- nodes, IM.findWithDefault 0 v inDeg0 == 0]
-   in go inDeg0 ready0
-  where
-    go inDeg ready =
-      case Set.minView ready of
-        Nothing -> []
-        Just ((_, u), readyRest) ->
-          let (inDeg', ready') =
-                foldl'
-                  ( \(idM, rSet) w ->
-                      let d' = IM.findWithDefault 1 w idM - 1
-                          idM' = IM.insert w d' idM
-                          rSet' = if d' == 0 then Set.insert (dvEstRank dv w, w) rSet else rSet
-                       in (idM', rSet')
-                  )
-                  (inDeg, readyRest)
-                  (IM.findWithDefault [] u outAdj)
-           in u : go inDeg' ready'
