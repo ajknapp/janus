@@ -20,7 +20,7 @@
 --    Partition Lattice ('ValidPartition')**:
 --    * Every cluster carries a 'ClusterCap' formed by joining ('\/') the
 --      capabilities of its member IR nodes.
---    * Cluster merging ('mergeClusters' / '⊕') is **associative**,
+--    * Cluster merging ('mergeClusters') is **associative**,
 --      **commutative**, **idempotent**, and has an **identity**
 --      ('emptyClusterSet').
 --    * Merging two partitions ('joinPartitions' / '⊔') computes the least upper
@@ -45,12 +45,11 @@ module Janus.Tensor.Compile.FusionAlgebra
     -- * Mutually Exclusive Phase-1 Edge Fusion Modes
     EdgeFusionMode (..),
 
-    -- * Associative / Commutative / Idempotent Cluster Merging (`⊕`)
+    -- * Associative / Commutative / Idempotent Cluster Merging
     ClusterSet (..),
     emptyClusterSet,
     singletonClusterSet,
     mergeClusters,
-    (⊕),
 
     -- * Convex Acyclic Partition Lattice & Static Witness (`ValidPartition`)
     DAGAdj (..),
@@ -412,25 +411,19 @@ emptyClusterSet = ClusterSet IS.empty lowerBound
 singletonClusterSet :: Int -> ClusterCap -> ClusterSet
 singletonClusterSet nid cap = ClusterSet (IS.singleton nid) cap
 
--- | Partial commutative monoid / join-semilattice cluster merge operator ('⊕').
+-- | Partial commutative monoid / join-semilattice cluster merge operator ('<>').
 -- Satisfies:
 --
--- * Associativity: @(a ⊕ b) >>= (⊕ c)  ==  a ⊕= (b ⊕ c)@
--- * Commutativity: @a ⊕ b  ==  b ⊕ a@
--- * Idempotence:   @capFeasible (csCap a) ==> a ⊕ a == Just a@
--- * Identity:      @capFeasible (csCap a) ==> emptyClusterSet ⊕ a == Just a@
+-- * Associativity: @(a <> b) >>= (<> c)  ==  (<> a) <$> (b <> c)@
+-- * Commutativity: @a <> b  ==  b <> a@
+-- * Idempotence:   @capFeasible (csCap a) ==> a <> a == Just a@
+-- * Identity:      @capFeasible (csCap a) ==> emptyClusterSet <> a == Just a@
 mergeClusters :: ClusterSet -> ClusterSet -> Maybe ClusterSet
 mergeClusters a b =
   let cap' = csCap a \/ csCap b
    in if capFeasible cap'
         then Just (ClusterSet (IS.union (csMembers a) (csMembers b)) cap')
         else Nothing
-
-infixl 6 ⊕
-
-(⊕) :: ClusterSet -> ClusterSet -> Maybe ClusterSet
-(⊕) = mergeClusters
-{-# INLINE (⊕) #-}
 
 --------------------------------------------------------------------------------
 -- 4. Convex Acyclic Partition Lattice & Static Witness (`ValidPartition`)

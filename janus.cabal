@@ -33,7 +33,7 @@ library janus-cbits
                       Janus.CBits.Hardware
                       Janus.CBits.HiGHS
                       Janus.Backend.C.CUDA.Foreign
-    build-depends:    base ^>=4.20
+    build-depends:    base ^>=4.21.3
                     , lens
                     , vector
     hs-source-dirs:   cbits-hs
@@ -303,7 +303,7 @@ library
 
     -- LANGUAGE extensions used by modules in this package.
     -- other-extensions:
-    build-depends:    base ^>=4.20
+    build-depends:    base ^>=4.21.3
                     , janus-cbits
                     , adjunctions
                     , async
@@ -436,7 +436,7 @@ test-suite janus-test
     ghc-options:      -fno-ghci-sandbox -threaded
 
     -- Test dependencies.
-    build-depends:    base ^>=4.20
+    build-depends:    base ^>=4.21.3
                     , async
                     , concurrency
                     , containers
@@ -469,7 +469,7 @@ benchmark janus-blis-bench
     hs-source-dirs:   bench
     main-is:          BLISBench.hs
     ghc-options:      -fno-ghci-sandbox -threaded
-    build-depends:    base ^>=4.20
+    build-depends:    base ^>=4.21.3
                     , janus
                     , lens
                     , text
@@ -481,7 +481,7 @@ test-suite janus-doctest
     hs-source-dirs:   doctest
     main-is:          DocTest.hs
     ghc-options:      -fno-ghci-sandbox
-    build-depends:    base ^>=4.20
+    build-depends:    base ^>=4.21.3
                     , doctest-parallel
                     , janus
                     , janus-cbits

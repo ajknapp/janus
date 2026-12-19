@@ -14,13 +14,13 @@ common exe-common
     -- Do not enable -threaded: Janus parallelizes compiled C kernels internally
     -- via Argobots pthreads, and GHC threaded RTS teardown can conflict with janus_abt.
     hs-source-dirs:   app
-    build-depends:    base ^>=4.20
-                    , directory >=1.3 && <1.4
-                    , filepath >=1.5 && <1.6
+    build-depends:    base ^>=4.21.3
+                    , directory
+                    , filepath
                     , janus
                     , janus-examples
-                    , optparse-applicative >=0.18 && <0.19
-                    , vector >=0.13 && <0.14
+                    , optparse-applicative
+                    , vector
 
 library
     import:           warnings
@@ -82,21 +82,21 @@ library
                       Janus.Examples.OptimalTransport
                       Janus.Examples.FFTConvDeblur
                       Janus.Examples.HeatInverse
-    build-depends:    base ^>=4.20
-                    , bytestring >=0.12 && <0.13
-                    , containers >=0.7 && <0.8
-                    , deepseq >=1.5 && <1.6
-                    , directory >=1.3 && <1.4
-                    , filepath >=1.5 && <1.6
+    build-depends:    base ^>=4.21.3
+                    , bytestring
+                    , containers
+                    , deepseq
+                    , directory
+                    , filepath
                     , janus
-                    , linear >=1.23 && <1.24
-                    , optparse-applicative >=0.18 && <0.19
-                    , random >=1.2 && <1.3
-                    , splitmix >=0.1 && <0.2
-                    , text >=2.1 && <2.2
-                    , time >=1.12 && <1.13
-                    , vector >=0.13 && <0.14
-                    , zlib >=0.7 && <0.8
+                    , linear
+                    , optparse-applicative
+                    , random
+                    , splitmix
+                    , text
+                    , time
+                    , vector
+                    , zlib
 
 executable janus-example-mandelbrot
     import:           exe-common
@@ -315,15 +315,15 @@ executable janus-scale-bench
                       ScaleBench.LinalgAndOpt
                       ScaleBench.MLAndInference
                       ScaleBench.GraphsAndScans
-    build-depends:    base ^>=4.20
-                    , containers >=0.7 && <0.8
-                    , directory >=1.3 && <1.4
-                    , filepath >=1.5 && <1.6
+    build-depends:    base ^>=4.21.3
+                    , containers
+                    , directory
+                    , filepath
                     , janus
-                    , linear >=1.23 && <1.24
-                    , optparse-applicative >=0.18 && <0.19
-                    , text >=2.1 && <2.2
-                    , vector >=0.13 && <0.14
+                    , linear
+                    , optparse-applicative
+                    , text
+                    , vector
 
 executable janus-model-eval
     import:           warnings
@@ -334,33 +334,33 @@ executable janus-model-eval
                       ScaleBench.LinalgAndOpt
                       ScaleBench.MLAndInference
                       ScaleBench.GraphsAndScans
-    build-depends:    base ^>=4.20
-                    , containers >=0.7 && <0.8
-                    , directory >=1.3 && <1.4
-                    , filepath >=1.5 && <1.6
+    build-depends:    base ^>=4.21.3
+                    , containers
+                    , directory
+                    , filepath
                     , janus
                     , janus-examples
-                    , linear >=1.23 && <1.24
-                    , optparse-applicative >=0.18 && <0.19
-                    , text >=2.1 && <2.2
-                    , vector >=0.13 && <0.14
+                    , linear
+                    , optparse-applicative
+                    , text
+                    , vector
 
 test-suite janus-examples-test
     import:           warnings
     type:             exitcode-stdio-1.0
     hs-source-dirs:   test
     main-is:          Main.hs
-    build-depends:    base ^>=4.20
-                    , bytestring >=0.12 && <0.13
-                    , containers >=0.7 && <0.8
-                    , directory >=1.3 && <1.4
-                    , filepath >=1.5 && <1.6
-                    , hedgehog >=1.5 && <1.6
+    build-depends:    base ^>=4.21.3
+                    , bytestring
+                    , containers
+                    , directory
+                    , filepath
+                    , hedgehog
                     , janus
                     , janus-examples
-                    , optparse-applicative >=0.18 && <0.19
-                    , tasty >=1.5 && <1.6
-                    , tasty-hedgehog >=1.4 && <1.5
-                    , tasty-hunit >=0.10 && <0.11
-                    , vector >=0.13 && <0.14
-                    , zlib >=0.7 && <0.8
+                    , optparse-applicative
+                    , tasty
+                    , tasty-hedgehog
+                    , tasty-hunit
+                    , vector
+                    , zlib

@@ -15,7 +15,7 @@
 -- 1. 'DomainMode', 'AnchorCap', and 'ClusterCap' join-semilattice laws
 --    (associativity, commutativity, idempotence, bottom identity, monotone
 --    feasibility).
--- 2. Partial commutative monoid laws for 'mergeClusters' ('⊕'):
+-- 2. Partial commutative monoid laws for 'mergeClusters':
 --    associativity (solving Lippmeier & Robinson's non-associativity of
 --    machine fusion), commutativity, idempotence, and identity.
 -- 3. Convex Acyclic Partition Lattice laws ('validatePartition',
@@ -75,7 +75,7 @@ import Janus.Tensor.Compile.FusionAlgebra
     topologicalClusterOrder,
     unValidPartition,
     validatePartition,
-    (⊕),
+    mergeClusters,
   )
 import Janus.Tensor.Compile.ILP
   ( ILPConfig (..),
@@ -218,7 +218,7 @@ hprop_cluster_cap_semilattice_laws = withTests 150 . property $ do
     else pure ()
 
 --------------------------------------------------------------------------------
--- 2. Associativity, Commutativity, Idempotence & Identity of `mergeClusters` (`⊕`)
+-- 2. Associativity, Commutativity, Idempotence & Identity of `mergeClusters`
 --------------------------------------------------------------------------------
 
 hprop_merge_clusters_associative_commutative_idempotent :: Property
@@ -226,20 +226,19 @@ hprop_merge_clusters_associative_commutative_idempotent = withTests 200 . proper
   a <- forAll genClusterSet
   b <- forAll genClusterSet
   c <- forAll genClusterSet
-  -- Associativity: (a ⊕ b) >>= (⊕ c)  ==  (b ⊕ c) >>= (a ⊕)
-  ((a ⊕ b) >>= (⊕ c)) === ((b ⊕ c) >>= (a ⊕))
-  -- Commutativity: a ⊕ b == b ⊕ a
-  (a ⊕ b) === (b ⊕ a)
+  -- Associativity
+  ((a `mergeClusters` b) >>= (`mergeClusters` c)) === ((b `mergeClusters` c) >>= (a `mergeClusters`))
+  -- Commutativity
+  (a `mergeClusters` b) === (b `mergeClusters` a)
   -- Idempotence & Identity for feasible ClusterSets
   if capFeasible (csCap a)
     then do
-      (a ⊕ a) === Just a
-      (emptyClusterSet ⊕ a) === Just a
-      (a ⊕ emptyClusterSet) === Just a
-      mergeClusters a b === (a ⊕ b)
+      (a `mergeClusters` a) === Just a
+      (emptyClusterSet `mergeClusters` a) === Just a
+      (a `mergeClusters` emptyClusterSet) === Just a
     else do
-      (a ⊕ a) === Nothing
-      (a ⊕ b) === Nothing
+      (a `mergeClusters` a) === Nothing
+      (a `mergeClusters` b) === Nothing
 
 --------------------------------------------------------------------------------
 -- 3. Convex Acyclic Partition Lattice Laws
@@ -292,7 +291,7 @@ hprop_convex_acyclic_partition_lattice_laws = withTests 100 . property $ do
                       | ku /= kv,
                         Just csU <- IM.lookup ku (fpClusters p),
                         Just csV <- IM.lookup kv (fpClusters p),
-                        Just csUV <- csU ⊕ csV ->
+                        Just csUV <- csU `mergeClusters` csV ->
                           let cls' = IM.insert (min ku kv) csUV (IM.delete ku (IM.delete kv (fpClusters p)))
                               p' = p {fpClusters = cls'}
                            in case validatePartition dag p' of

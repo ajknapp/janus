@@ -2,7 +2,7 @@
   description = "An extensible EDSL for high-performance computing.";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     flake-utils.url = "github:numtide/flake-utils";
     sleef-src = {
       url = "git+https://github.com/shibatch/sleef?ref=refs/tags/3.9.0&submodules=1";
@@ -132,7 +132,7 @@
             libraryPkgconfigDepends = [ argobots highs sleef (pkgs.cudaPackages.libnvjitlink.overrideAttrs (oldAttrs: {
               postFixup = (oldAttrs.postFixup or "") + ''
 substituteInPlace $dev/share/pkgconfig/nvjitlink.pc --replace "-lnvjitlink" "-lnvJitLink"
-substituteInPlace $dev/share/pkgconfig/nvjitlink-12.9.pc --replace "-lnvjitlink" "-lnvJitLink"'';
+substituteInPlace $dev/share/pkgconfig/nvjitlink-13.5.pc --replace "-lnvjitlink" "-lnvJitLink"'';
             })) ];
             librarySystemDepends = [ argobots cudaPackages.cudatoolkit gcc highs linuxPackages.nvidia_x11 sleef ];
             testHaskellDepends = [ concurrency dejafu doctest-parallel hkd linear semialign semilattices tasty-dejafu tasty-discover tasty-hedgehog tasty-hunit ];
@@ -281,6 +281,7 @@ substituteInPlace $dev/share/pkgconfig/nvjitlink-12.9.pc --replace "-lnvjitlink"
           buildInputs = with haskellPackages; pkg.env.buildInputs ++ [
             argobots
             cabal-install
+            pkgs.clang-tools
             doctest
             doctest-parallel
             haskell-language-server
