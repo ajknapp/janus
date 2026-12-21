@@ -294,11 +294,11 @@ testMultiOutputKernelPrim = do
           )
       progBoth :: Tab (IxFin 6) (Expr Double) -> Tab (IxFin 6) (Expr Double)
       progBoth x =
-        let (yD, yI) = callKernelPrim2 spec (HTCons x HTNil)
+        let (yD, yI) = callKernelPrim2 spec x
          in forIx @(IxFin 6) (\i -> (yD ! i) + castT (yI ! i))
       -- Partial projection: consume ONLY output 1 (Int64)
       progSecondOnly :: Tab (IxFin 6) (Expr Double) -> Tab (IxFin 6) (Expr Int64)
-      progSecondOnly x = snd (callKernelPrim2 spec (HTCons x HTNil))
+      progSecondOnly x = snd (callKernelPrim2 spec x)
       xVec = VS.fromList [0.5, -1.0, 2.0, 3.5, -0.25, 4.0 :: Double]
       expectedBoth = VS.generate 6 (\k -> (2.0 * (xVec VS.! k) + 1.0) + fromIntegral (k * 3 + 1))
       expectedSecond = VS.generate 6 (\k -> fromIntegral (k * 3 + 1) :: Int64)

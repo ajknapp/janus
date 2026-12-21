@@ -10,8 +10,8 @@
 -- | Unified post-Phase-1\/2\/3 hardware-calibrated Roofline runtime estimator
 -- for finalized 'ClusterPlan's.
 --
--- Shares its bandwidth\/compute Roofline formulas directly with
--- "Janus.Tensor.Compile.ILP.Cost", its expression analysis with
+-- Shares its bandwidth\/compute Roofline formulas and 'ScalarKind' metadata
+-- directly with "Janus.Tensor.Compile.ILP.Cost", its expression analysis with
 -- "Janus.Tensor.Compile.DagWalk", its physical sizing with
 -- "Janus.Tensor.Compile.Liveness", and its parallel-grid & wavefront
 -- classifications with "Janus.Tensor.Compile.Cluster".
@@ -23,9 +23,9 @@ module Janus.Tensor.Compile.ILP.Estimate
 where
 
 import qualified Data.IntMap.Strict as IM
+import qualified Data.IntSet as IS
 import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
-import qualified Data.Text as Text
 import Foreign.Storable (Storable (sizeOf))
 import Janus.Backend.C.Hardware
   ( CPUProfile (..),
@@ -38,7 +38,6 @@ import Janus.Backend.C.Hardware
     hardwareSerialStepSec,
     hardwareTransposeBwRatio,
   )
-import Janus.Tensor.Algebra (TensorScalar (..))
 import Janus.Tensor.Compile.Cluster
   ( ClusterPlan (..),
     FusedCluster (..),
@@ -60,8 +59,14 @@ import Janus.Tensor.Compile.DagWalk
     analyzeSTProgramCost,
   )
 import Janus.Tensor.Compile.ILP.Cost
-  ( effBandwidth,
+  ( ScalarKind (..),
+    effBandwidth,
     effComputePeaks,
+    pickDominantScalarKind,
+    scalarKindBytes,
+    scalarKindIsBool,
+    scalarKindOf,
+    scalarKindTag,
     smoothRoofline,
   )
 import Janus.Tensor.Compile.Liveness (BufferSlot (..), physElemsOf)
@@ -134,21 +139,16 @@ planKnownBufBytes plan =
           ]
    in Map.union fromClusters fromSlots
 
--- | Number of distinct wavefront layers in a 'ClusterPlan', preferring the
--- authoritative 'cpClusterWaves' map when populated.
+-- | Number of distinct populated wavefront layers in a 'ClusterPlan',
+-- preferring the authoritative 'cpClusterWaves' map when populated.
 planWaveCount :: ClusterPlan -> Int
 planWaveCount plan
   | null (cpClusters plan) = 0
   | IM.size (cpClusterWaves plan) == length (cpClusters plan) =
-      let ws = IM.elems (cpClusterWaves plan)
-       in case ws of
-            [] -> 0
-            _ -> (maximum ws - minimum ws) + 1
+      IS.size (IS.fromList (IM.elems (cpClusterWaves plan)))
   | otherwise =
       let waved = assignClusterWavesWith (cpAliases plan) (cpLayouts plan) (cpLayoutDims plan) (cpClusters plan)
-       in case waved of
-            [] -> 0
-            _ -> (maximum (map fst waved) - minimum (map fst waved)) + 1
+       in IS.size (IS.fromList (map fst waved))
 
 -- | Launch latency charged for a single cooperative grid execution.
 gridLaunchLatencySec :: HardwareProfile -> Bool -> [FusedCluster] -> Double
@@ -209,6 +209,39 @@ data ClusterEst = ClusterEst
     cBytes :: !Double
   }
 
+-- | Aggregated compute, access, and dominant scalar summary over a sequence
+-- of cluster bindings.
+data BindingsSummary = BindingsSummary
+  { bdsFlops :: !Double,
+    bdsTranscFlops :: !Double,
+    bdsHasWhile :: !Bool,
+    bdsHasReduce :: !Bool,
+    bdsScalarKind :: !(Maybe ScalarKind),
+    bdsExtReads :: !(Map.Map Digest Int),
+    bdsHasSwap :: !Bool
+  }
+
+emptyBindingsSummary :: BindingsSummary
+emptyBindingsSummary =
+  BindingsSummary
+    { bdsFlops = 0.0,
+      bdsTranscFlops = 0.0,
+      bdsHasWhile = False,
+      bdsHasReduce = False,
+      bdsScalarKind = Nothing,
+      bdsExtReads = Map.empty,
+      bdsHasSwap = False
+    }
+
+defaultNumericKind :: Int -> ScalarKind
+defaultNumericKind eb = if eb <= 4 then SKFloat32 else SKFloat64
+
+numericScalarKind :: Maybe ScalarKind -> Int -> ScalarKind
+numericScalarKind mSk fallbackEb =
+  case mSk of
+    Just sk | not (scalarKindIsBool sk) -> sk
+    _ -> defaultNumericKind fallbackEb
+
 --------------------------------------------------------------------------------
 -- Per-Cluster Roofline Estimation
 --------------------------------------------------------------------------------
@@ -237,33 +270,27 @@ readBytesForExtReads plan knownBufs extReads readElems eb =
           | cd <- Map.keys canonDigs
         ]
 
--- | Aggregate FLOPs, transcendental FLOPs, flags, dominant numeric element
--- type/size (avoiding Bool/small predicate binding-0 distortion), external
--- buffer reads, and transpose-swap presence across a cluster's bindings via
--- single-pass 'DagWalk.analyzeExprSummary'.
-bindingsSummary ::
-  DimEnv ->
-  [SomeClusterBinding l] ->
-  (Double, Double, Bool, Bool, Text.Text, Int, Map.Map Digest Int, Bool)
-bindingsSummary dEnv = foldl' go (0.0, 0.0, False, False, "", 0, Map.empty, False)
+-- | Aggregate FLOPs, transcendental FLOPs, control-flow flags, dominant
+-- 'ScalarKind', external buffer reads, and transpose-swap presence across a
+-- cluster's bindings via single-pass 'DagWalk.analyzeExprSummary'.
+summarizeBindings :: DimEnv -> [SomeClusterBinding l] -> BindingsSummary
+summarizeBindings dEnv = foldl' go emptyBindingsSummary
   where
-    go (fl, tr, wh, rd, tg, eb, exR, hasSw) (SomeClusterBinding {cbElemBytes = b, cbExpr = (ex :: RawExpr l a)}) =
+    go acc (SomeClusterBinding {cbExpr = (ex :: RawExpr l a)}) =
       let sm = analyzeExprSummary dEnv ex
-          curTag = scalarName (Proxy @a)
-          -- Prefer wider numeric types over 1-byte Bool predicates
-          (eb', tg')
-            | b > eb = (b, curTag)
-            | b == eb && (Text.null tg || tg == "bool") = (b, curTag)
-            | otherwise = (eb, tg)
-       in ( fl + esFlops sm,
-            tr + esTranscFlops sm,
-            wh || esHasWhile sm,
-            rd || esHasReduce sm,
-            tg',
-            eb',
-            Map.unionWith (+) exR (esExtReads sm),
-            hasSw || esHasSwap sm
-          )
+          curSk = scalarKindOf (Proxy @a)
+          sk' = case bdsScalarKind acc of
+            Nothing -> Just curSk
+            Just prev -> Just (pickDominantScalarKind prev curSk)
+       in BindingsSummary
+            { bdsFlops = bdsFlops acc + esFlops sm,
+              bdsTranscFlops = bdsTranscFlops acc + esTranscFlops sm,
+              bdsHasWhile = bdsHasWhile acc || esHasWhile sm,
+              bdsHasReduce = bdsHasReduce acc || esHasReduce sm,
+              bdsScalarKind = sk',
+              bdsExtReads = Map.unionWith (+) (bdsExtReads acc) (esExtReads sm),
+              bdsHasSwap = bdsHasSwap acc || esHasSwap sm
+            }
 
 estimateOneCluster ::
   HardwareProfile ->
@@ -276,23 +303,23 @@ estimateOneCluster ::
   ClusterEst
 estimateOneCluster hw isExecGrid usePar dEnv plan knownBufs = \case
   ClusterFor {cfId = cid, cfNumElems = nEl, cfBindings = bs, cfSparsePatches = patches} ->
-    let (flPer, trPer, hasWhile, hasRed, eTag0, eb0, extReads, hasSwap) = bindingsSummary dEnv bs
-        eb = max 1 (if eb0 == 0 then 8 else eb0)
-        eTag = if Text.null eTag0 || eTag0 == "bool" then (if eb <= 4 then "f32" else "f64") else eTag0
+    let sm = summarizeBindings dEnv bs
+        sk = numericScalarKind (bdsScalarKind sm) 8
+        eb = scalarKindBytes sk
         n = max 1 nEl
         nD = fromIntegral n :: Double
         effParN =
-          if hasRed
-            then max n (round (min 1.0e9 (max 1.0 (nD * max 1.0 (flPer / 3.0)))))
+          if bdsHasReduce sm
+            then max n (round (min 1.0e9 (max 1.0 (nD * max 1.0 (bdsFlops sm / 3.0)))))
             else n
-        isPar = usePar && (effParN >= 1024 || (effParN >= 64 && (trPer > 0.0 || hasWhile || flPer >= 32.0)))
-        (stdPeak, trPeak) = effComputePeaks hw isPar effParN eTag eb False hasWhile
+        isPar = usePar && (effParN >= 1024 || (effParN >= 64 && (bdsTranscFlops sm > 0.0 || bdsHasWhile sm || bdsFlops sm >= 32.0)))
+        (stdPeak, trPeak) = effComputePeaks hw isPar effParN sk False (bdsHasWhile sm)
         patchElems = fromIntegral (sum [max 1 (spParamElems p) | p <- patches]) :: Double
-        stdFl = max 0.0 (flPer - trPer) * nD + patchElems * 2.0
-        trFl = trPer * nD
+        stdFl = max 0.0 (bdsFlops sm - bdsTranscFlops sm) * nD + patchElems * 2.0
+        trFl = bdsTranscFlops sm * nD
         compT = stdFl / stdPeak + trFl / trPeak
-        readElems = if hasRed then fromIntegral effParN else nD
-        readB = readBytesForExtReads plan knownBufs extReads readElems eb
+        readElems = if bdsHasReduce sm then fromIntegral effParN else nD
+        readB = readBytesForExtReads plan knownBufs (bdsExtReads sm) readElems eb
         writeB =
           sum
             [ physBytesForDigest plan (cbDigest b) (cbNumElems b) (cbElemBytes b)
@@ -302,27 +329,26 @@ estimateOneCluster hw isExecGrid usePar dEnv plan knownBufs = \case
         patchB = 2.0 * patchElems * fromIntegral eb
         totBytes = readB + writeB + patchB
         baseBw = effBandwidth hw isPar effParN (round (min 1.0e9 totBytes))
-        effBw = if hasSwap then baseBw * hardwareTransposeBwRatio hw else baseBw
+        effBw = if bdsHasSwap sm then baseBw * hardwareTransposeBwRatio hw else baseBw
         memT = totBytes / max 1.0e6 effBw
      in ClusterEst cid compT memT 0.0 (smoothRoofline compT memT) (stdFl + trFl) totBytes
 
   ClusterRowLocal {crlId = cid, crlOuterDim = oDim, crlInnerDim = iDim, crlGlobalOuts = gOuts, crlSteps = steps} ->
     let n = max 1 (oDim * iDim)
         nD = fromIntegral n :: Double
-        allBs = concatMap rlsBindings steps
-        (flPer, trPer, hasWhile, _, eTag0, eb0, extReads, hasSwap) = bindingsSummary dEnv allBs
-        eb = max 1 (if eb0 == 0 then 8 else eb0)
-        eTag = if Text.null eTag0 || eTag0 == "bool" then (if eb <= 4 then "f32" else "f64") else eTag0
+        sm = summarizeBindings dEnv (concatMap rlsBindings steps)
+        sk = numericScalarKind (bdsScalarKind sm) 8
+        eb = scalarKindBytes sk
         isPar = usePar && n >= 1024
-        (stdPeak, trPeak) = effComputePeaks hw isPar n eTag eb False hasWhile
-        stdFl = max 0.0 (flPer - trPer) * nD
-        trFl = trPer * nD
+        (stdPeak, trPeak) = effComputePeaks hw isPar n sk False (bdsHasWhile sm)
+        stdFl = max 0.0 (bdsFlops sm - bdsTranscFlops sm) * nD
+        trFl = bdsTranscFlops sm * nD
         compT = stdFl / stdPeak + trFl / trPeak
-        readB = readBytesForExtReads plan knownBufs extReads nD eb
+        readB = readBytesForExtReads plan knownBufs (bdsExtReads sm) nD eb
         writeB = sum [physBytesForDigest plan d cnt b | (d, (cnt, b)) <- Map.toList gOuts]
         totBytes = readB + writeB
         baseBw = effBandwidth hw isPar n (round (min 1.0e9 totBytes))
-        effBw = if hasSwap then baseBw * hardwareTransposeBwRatio hw else baseBw
+        effBw = if bdsHasSwap sm then baseBw * hardwareTransposeBwRatio hw else baseBw
         memT = totBytes / max 1.0e6 effBw
      in ClusterEst cid compT memT 0.0 (smoothRoofline compT memT) (stdFl + trFl) totBytes
 
@@ -330,30 +356,27 @@ estimateOneCluster hw isExecGrid usePar dEnv plan knownBufs = \case
     let n = max 1 nEl
         nD = fromIntegral n :: Double
         serStep = hardwareSerialStepSec hw
-        (flPer, trPer, eb0, nOut, eTag0) =
+        addSk mPrev curSk = Just (maybe curSk (`pickDominantScalarKind` curSk) mPrev)
+        (flPer, trPer, nOut, mSk) =
           foldl'
-            ( \(fAcc, tAcc, ebAcc, oAcc, tgAcc) st -> case st of
-                SeqStepBind (SomeClusterBinding {cbManifest = m, cbElemBytes = b, cbExpr = (ex :: RawExpr l a)}) ->
+            ( \(fAcc, tAcc, oAcc, skAcc) st -> case st of
+                SeqStepBind (SomeClusterBinding {cbManifest = m, cbExpr = (ex :: RawExpr l a)}) ->
                   let sm = analyzeExprSummary dEnv ex
-                      curTag = scalarName (Proxy @a)
-                      (eb', tg') = if b > ebAcc then (b, curTag) else (ebAcc, if Text.null tgAcc then curTag else tgAcc)
-                   in (fAcc + esFlops sm, tAcc + esTranscFlops sm, eb', oAcc + if m then 1 else 0, tg')
-                SeqStepScan (SomeSeqScan {ssManifest = m, ssElemBytes = b, ssStepExpr = (ex :: RawExpr l a)}) ->
+                   in (fAcc + esFlops sm, tAcc + esTranscFlops sm, oAcc + if m then 1 else 0, addSk skAcc (scalarKindOf (Proxy @a)))
+                SeqStepScan (SomeSeqScan {ssManifest = m, ssStepExpr = (ex :: RawExpr l a)}) ->
                   let sm = analyzeExprSummary dEnv ex
-                      curTag = scalarName (Proxy @a)
-                      (eb', tg') = if b > ebAcc then (b, curTag) else (ebAcc, if Text.null tgAcc then curTag else tgAcc)
-                   in (fAcc + max 2.0 (esFlops sm), tAcc + esTranscFlops sm, eb', oAcc + if m then 1 else 0, tg')
+                   in (fAcc + max 2.0 (esFlops sm), tAcc + esTranscFlops sm, oAcc + if m then 1 else 0, addSk skAcc (scalarKindOf (Proxy @a)))
                 SeqStepScan (SomeSeqAssocScan {sasManifest = m, sasElemBytes = b, sasMonoid = ms}) ->
                   let accB = max b (monoidSpecAccBytes ms)
-                   in (fAcc + max 2.0 (2.0 * fromIntegral (max 1 (accB `div` max 1 b))), tAcc, max ebAcc b, oAcc + if m then 1 else 0, tgAcc)
+                   in (fAcc + max 2.0 (2.0 * fromIntegral (max 1 (accB `div` max 1 b))), tAcc, oAcc + if m then 1 else 0, addSk skAcc (defaultNumericKind b))
             )
-            (0.0, 0.0, 0, 0, "")
+            (0.0, 0.0, 0 :: Int, Nothing)
             steps
-        eb = max 1 (if eb0 == 0 then 8 else eb0)
-        eTag = if Text.null eTag0 || eTag0 == "bool" then (if eb <= 4 then "f32" else "f64") else eTag0
+        sk = numericScalarKind mSk 8
+        eb = scalarKindBytes sk
         serPeak = case hw of
           HWProfileCPU cp -> max 1.0e8 (cpuSingleCorePeakFlopsDouble cp)
-          HWProfileGPU gp -> max 1.0e7 (hardwarePeakFlopsFor hw eTag eb / fromIntegral (max 1 (gpuNumSMs gp * 64)))
+          HWProfileGPU gp -> max 1.0e7 (hardwarePeakFlopsFor hw (scalarKindTag sk) eb / fromIntegral (max 1 (gpuNumSMs gp * 64)))
         stdFlPer = max 0.0 (flPer - trPer)
         stepDepth = max 1.0 (min 4.0 (flPer / 2.0))
         compT = nD * max (serStep * stepDepth) (stdFlPer / serPeak) + (nD * trPer) / max 1.0e6 (serPeak * 0.25)
@@ -365,21 +388,20 @@ estimateOneCluster hw isExecGrid usePar dEnv plan knownBufs = \case
     let n = max 1 nEl
         nD = fromIntegral n :: Double
         accB = max eb (monoidSpecAccBytes mspec)
-        (preFl, preTr, _, _, tgPre, _, _, _) = bindingsSummary dEnv preBs
-        (postFl, postTr, _, _, tgPost, _, _, _) = bindingsSummary dEnv postBs
-        eTag =
-          if not (Text.null tgPre) && tgPre /= "bool"
-            then tgPre
-            else if not (Text.null tgPost) && tgPost /= "bool"
-              then tgPost
-              else (if eb <= 4 then "f32" else "f64")
+        preSm = summarizeBindings dEnv preBs
+        postSm = summarizeBindings dEnv postBs
+        mSk = case (bdsScalarKind preSm, bdsScalarKind postSm) of
+          (Just a, Just b) -> Just (pickDominantScalarKind a b)
+          (Just a, Nothing) -> Just a
+          (Nothing, Just b) -> Just b
+          (Nothing, Nothing) -> Nothing
+        sk = numericScalarKind mSk eb
         scanFl = max 2.0 (2.0 * fromIntegral (max 1 (accB `div` max 1 eb)))
-        totFlPer = preFl + postFl + scanFl
-        totTrPer = preTr + postTr
+        totFlPer = bdsFlops preSm + bdsFlops postSm + scanFl
+        totTrPer = bdsTranscFlops preSm + bdsTranscFlops postSm
         isPar = usePar && n >= 1024
-        (stdPeak, trPeak) = effComputePeaks hw isPar n eTag eb False False
+        (stdPeak, trPeak) = effComputePeaks hw isPar n sk False False
         compT = nD * (max 0.0 (totFlPer - totTrPer) / stdPeak + totTrPer / trPeak)
-        -- Hierarchical parallel scan: upsweep + downsweep + final output (~3.5x array traffic)
         totBytes = 3.5 * nD * fromIntegral accB
         memT = totBytes / max 1.0e6 (effBandwidth hw isPar n (round (min 1.0e9 totBytes)))
         barOh = if isPar then 2.0 * hardwareBarrierLatencySec hw else 0.0
@@ -388,23 +410,23 @@ estimateOneCluster hw isExecGrid usePar dEnv plan knownBufs = \case
   ClusterScatter {cscId = cid, cscSrcElems = nSrc, cscPreBindings = preBs, cscScatters = scs} ->
     let n = max 1 nSrc
         nD = fromIntegral n :: Double
-        (preFl, preTr, _, _, eTag0, eb0, _, _) = bindingsSummary dEnv preBs
+        preSm = summarizeBindings dEnv preBs
         scFl =
           sum
             [ esFlops (analyzeExprSummary dEnv valE) + 4.0
               | SomeScatterOp {scValExpr = valE} <- scs
             ]
-        eb = max 1 (if eb0 == 0 then 8 else eb0)
-        eTag = if Text.null eTag0 || eTag0 == "bool" then (if eb <= 4 then "f32" else "f64") else eTag0
+        sk = numericScalarKind (bdsScalarKind preSm) 8
+        eb = scalarKindBytes sk
         isPar = usePar && n >= 1024
-        (stdPeak, trPeak) = effComputePeaks hw isPar n eTag eb False False
-        compT = nD * (max 0.0 (preFl + scFl - preTr) / stdPeak + preTr / trPeak)
+        (stdPeak, trPeak) = effComputePeaks hw isPar n sk False False
+        compT = nD * (max 0.0 (bdsFlops preSm + scFl - bdsTranscFlops preSm) / stdPeak + bdsTranscFlops preSm / trPeak)
         totBytes = 3.0 * nD * fromIntegral (eb * max 1 (length scs))
         memT = totBytes / max 1.0e6 (effBandwidth hw isPar n (round (min 1.0e9 totBytes)))
-     in ClusterEst cid compT memT 0.0 (smoothRoofline compT memT) (nD * (preFl + scFl)) totBytes
+     in ClusterEst cid compT memT 0.0 (smoothRoofline compT memT) (nD * (bdsFlops preSm + scFl)) totBytes
 
   ClusterContract {ccId = cid, ccSpec = (_ :: ContractSpec VoidS i a), ccTree = tree, ccOutElems = outEl, ccElemBytes = eb, ccLeafPrologues = prols, ccPostBindings = postBs, ccSparsePatches = patches} ->
-    let eTag = scalarName (Proxy @a)
+    let sk = scalarKindOf (Proxy @a)
         nOut = max 1 outEl
         steps = collectBinarySteps tree
         evalStep (bm :: BinaryStepMeta) =
@@ -413,7 +435,7 @@ estimateOneCluster hw isExecGrid usePar dEnv plan knownBufs = \case
               outB = bsOutBytes bm
               stepOutEl = max 1 (round (outB / fromIntegral (max 1 eb)) :: Int)
               isPar = usePar && (fl >= 32768.0 || stepOutEl >= 256)
-              (peak, _) = effComputePeaks hw isPar (max stepOutEl (round (sqrt (max 1.0 fl)) :: Int)) eTag eb True False
+              (peak, _) = effComputePeaks hw isPar (max stepOutEl (round (sqrt (max 1.0 fl)) :: Int)) sk True False
               satFactor = case hw of
                 HWProfileCPU cp ->
                   let nCores = max 1 (cpuNumCores cp)
@@ -429,7 +451,7 @@ estimateOneCluster hw isExecGrid usePar dEnv plan knownBufs = \case
               mT = ioB / max 1.0e6 (effBandwidth hw isPar stepOutEl (round (min 1.0e9 ioB)))
            in (cT, mT, fl, ioB)
         stepRes = map evalStep steps
-        (postFlPer, postTrPer, _, _, _, _, postExtReads, _) = bindingsSummary dEnv postBs
+        postSm = summarizeBindings dEnv postBs
         prolRes =
           [ let sm = analyzeExprSummary dEnv lpe
                 pEl = max 1 (sixEvalSize dEnv lpsh)
@@ -440,11 +462,11 @@ estimateOneCluster hw isExecGrid usePar dEnv plan knownBufs = \case
         prolTr = sum [t | (_, t, _) <- prolRes]
         prolB = sum [b | (_, _, b) <- prolRes]
         isParPost = usePar && nOut >= 1024
-        (stdP, trP) = effComputePeaks hw isParPost nOut eTag eb False False
+        (stdP, trP) = effComputePeaks hw isParPost nOut sk False False
         patchElems = fromIntegral (sum [max 1 (spParamElems p) | p <- patches]) :: Double
         patchFl = patchElems * 2.0
         patchB = 2.0 * patchElems * fromIntegral (max 1 eb)
-        postReadB = readBytesForExtReads plan knownBufs postExtReads (fromIntegral nOut) eb
+        postReadB = readBytesForExtReads plan knownBufs (bdsExtReads postSm) (fromIntegral nOut) eb
         postWriteB = sum [physBytesForDigest plan (cbDigest b) (cbNumElems b) (cbElemBytes b) | b <- postBs, cbManifest b]
         extraBytes = patchB + postReadB + postWriteB + prolB
         extraMemT =
@@ -452,11 +474,11 @@ estimateOneCluster hw isExecGrid usePar dEnv plan knownBufs = \case
             then 0.0
             else extraBytes / max 1.0e6 (effBandwidth hw isParPost nOut (round (min 1.0e9 extraBytes)))
         extraCompT =
-          (fromIntegral nOut * max 0.0 (postFlPer - postTrPer) + max 0.0 (prolFl - prolTr) + patchFl) / stdP
-            + (fromIntegral nOut * postTrPer + prolTr) / trP
+          (fromIntegral nOut * max 0.0 (bdsFlops postSm - bdsTranscFlops postSm) + max 0.0 (prolFl - prolTr) + patchFl) / stdP
+            + (fromIntegral nOut * bdsTranscFlops postSm + prolTr) / trP
         compT = sum [c | (c, _, _, _) <- stepRes] + extraCompT
         memT = sum [m | (_, m, _, _) <- stepRes] + extraMemT
-        totFl = sum [f | (_, _, f, _) <- stepRes] + fromIntegral nOut * postFlPer + prolFl + patchFl
+        totFl = sum [f | (_, _, f, _) <- stepRes] + fromIntegral nOut * bdsFlops postSm + prolFl + patchFl
         totB = sum [b | (_, _, _, b) <- stepRes] + extraBytes
         barOh = if usePar then fromIntegral (max 0 (length steps - 1)) * hardwareBarrierLatencySec hw else 0.0
         totT = sum [smoothRoofline c m | (c, m, _, _) <- stepRes] + smoothRoofline extraCompT extraMemT + barOh
@@ -465,22 +487,21 @@ estimateOneCluster hw isExecGrid usePar dEnv plan knownBufs = \case
   ClusterRunAccum {craId = cid, craNumElems = nEl, craElemBytes = eb, craProgram = AccumProgram stms} ->
     let n = max 1 nEl
         accFl = sum [estAccStmt dEnv s | s <- stms]
-        eTag = if eb <= 4 then "f32" else "f64"
+        sk = defaultNumericKind eb
         isPar = usePar && n >= 1024
-        (stdPeak, _) = effComputePeaks hw isPar n eTag eb False False
+        (stdPeak, _) = effComputePeaks hw isPar n sk False False
         compT = accFl / stdPeak
         totBytes = 2.0 * fromIntegral (n * max 1 eb)
         memT = totBytes / max 1.0e6 (effBandwidth hw isPar n (round (min 1.0e9 totBytes)))
      in ClusterEst cid compT memT 0.0 (smoothRoofline compT memT) accFl totBytes
 
-  ClusterRunST {crstId = cid, crstElemProxy = (_ :: Proxy a), crstNumElems = nEl, crstElemBytes = eb, crstProgram = STProgram stms _, crstPostBindings = postBs} ->
-    estimateSTCluster hw usePar dEnv cid (scalarName (Proxy @a)) (max 1 nEl) (max 1 eb) stms postBs
+  ClusterRunST {crstId = cid, crstElemProxy = (_ :: Proxy a), crstNumElems = nEl, crstProgram = STProgram stms _, crstPostBindings = postBs} ->
+    estimateSTCluster hw usePar dEnv cid (scalarKindOf (Proxy @a)) (max 1 nEl) stms postBs
 
   ClusterRunSTMulti {crsmId = cid, crsmCall = STMultiCall _ stms _, crsmOutputs = outs} ->
     let totOutEl = max 1 (sum [cnt | (_, cnt, _) <- outs])
         eb = case outs of ((_, _, b) : _) -> max 1 b; [] -> 8
-        eTag = if eb <= 4 then "f32" else "f64"
-     in estimateSTCluster hw usePar dEnv cid eTag totOutEl eb stms ([] :: [SomeClusterBinding VoidS])
+     in estimateSTCluster hw usePar dEnv cid (defaultNumericKind eb) totOutEl stms ([] :: [SomeClusterBinding VoidS])
 
   ClusterKernelPrim {ckpId = cid, ckpCall = call, ckpOutputs = outs} ->
     let outBytes = sum [fromIntegral (max 1 cnt * max 1 b) | (_, cnt, b) <- outs]
@@ -488,9 +509,9 @@ estimateOneCluster hw isExecGrid usePar dEnv plan knownBufs = \case
         totBytes = inBytes + outBytes
         totOutEl = max 1 (sum [cnt | (_, cnt, _) <- outs])
         eb = case outs of ((_, _, b) : _) -> max 1 b; [] -> 8
-        eTag = if eb <= 4 then "f32" else "f64"
+        sk = defaultNumericKind eb
         isPar = usePar && totOutEl >= 256
-        (stdPeak, _) = effComputePeaks hw isPar totOutEl eTag eb False False
+        (stdPeak, _) = effComputePeaks hw isPar totOutEl sk False False
         estFl = 16.0 * fromIntegral totOutEl
         compT = estFl / stdPeak
         memT = totBytes / max 1.0e6 (effBandwidth hw isPar totOutEl (round (min 1.0e9 totBytes)))
@@ -505,7 +526,6 @@ estimateOneCluster hw isExecGrid usePar dEnv plan knownBufs = \case
         stepCopyB = 2.0 * fromIntegral (stElems * max 1 eb)
         stepCopyT = stepCopyB / max 1.0e6 (effBandwidth hw usePar stElems (round (min 1.0e9 stepCopyB)))
         stepBarT = if usePar then hardwareBarrierLatencySec hw else 5.0e-9
-        -- Only refund the exact launch latency that loopEst actually charged
         loopLaunch = maybe 0.0 (gridLaunchLatencySec hw usePar . cpClusters) mLoopP
         perStepLaunchRefund =
           if isExecGrid
@@ -527,35 +547,33 @@ estimateSTCluster ::
   Bool ->
   DimEnv ->
   Int ->
-  Text.Text ->
-  Int ->
+  ScalarKind ->
   Int ->
   [STStmt stL] ->
   [SomeClusterBinding bindL] ->
   ClusterEst
-estimateSTCluster hw usePar dEnv cid eTag nEl eb stms postBs =
-  let stc = analyzeSTProgramCost dEnv eb stms
-      (postFlPer, postTrPer, _, _, _, _, _, _) = bindingsSummary dEnv postBs
+estimateSTCluster hw usePar dEnv cid sk nEl stms postBs =
+  let eb = scalarKindBytes sk
+      stc = analyzeSTProgramCost dEnv eb stms
+      postSm = summarizeBindings dEnv postBs
       blisFl = stBlisFlops stc
-      parStdFl = max 0.0 (stParFlops stc - stParTranscFlops stc) + fromIntegral nEl * max 0.0 (postFlPer - postTrPer)
-      parTrFl = stParTranscFlops stc + fromIntegral nEl * postTrPer
+      parStdFl = max 0.0 (stParFlops stc - stParTranscFlops stc) + fromIntegral nEl * max 0.0 (bdsFlops postSm - bdsTranscFlops postSm)
+      parTrFl = stParTranscFlops stc + fromIntegral nEl * bdsTranscFlops postSm
       serStdFl = max 0.0 (stSerialFlops stc - stSerialTranscFlops stc)
       serTrFl = stSerialTranscFlops stc
       isPar = usePar && (blisFl > 0.0 || stParFlops stc > 0.0 || nEl >= 1024)
-      (blisPeak0, _) = effComputePeaks hw isPar nEl eTag eb True False
+      (blisPeak0, _) = effComputePeaks hw isPar nEl sk True False
       blisPeak = case hw of
         HWProfileCPU _ | stNumBarriers stc >= 4.0 -> max 1.0e7 (blisPeak0 * 0.35)
         _ -> blisPeak0
-      (parPeak, parTrPeak) = effComputePeaks hw isPar nEl eTag eb False (stHasWhile stc)
-      -- Precision-aware scalar single-core peak (1 lane on 1 core, avoiding the
-      -- inverted FP32 < FP64 bug from dividing FP64 peak by simdLanes).
+      (parPeak, parTrPeak) = effComputePeaks hw isPar nEl sk False (stHasWhile stc)
       serPeak = case hw of
         HWProfileCPU cp ->
           let nCores = max 1 (cpuNumCores cp)
               simdLanes = max 1 (cpuSimdBytes cp `div` max 1 eb)
-              precPeak = hardwarePeakFlopsFor hw eTag eb
+              precPeak = hardwarePeakFlopsFor hw (scalarKindTag sk) eb
            in max 1.0e8 (precPeak / fromIntegral (nCores * simdLanes))
-        HWProfileGPU gp -> max 1.0e7 (hardwarePeakFlopsFor hw eTag eb / fromIntegral (max 1 (gpuNumSMs gp * 32)))
+        HWProfileGPU gp -> max 1.0e7 (hardwarePeakFlopsFor hw (scalarKindTag sk) eb / fromIntegral (max 1 (gpuNumSMs gp * 32)))
       serStep = hardwareSerialStepSec hw
       parCompT = blisFl / blisPeak + parStdFl / parPeak + parTrFl / parTrPeak
       serCompT = max (stSerialSteps stc * serStep) (serStdFl / serPeak + serTrFl / max 1.0e6 (serPeak * 0.25))

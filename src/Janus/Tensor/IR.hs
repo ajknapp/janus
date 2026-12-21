@@ -2,6 +2,7 @@
 {-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE DataKinds #-}
 {-# LANGUAGE DeriveFunctor #-}
+{-# LANGUAGE DeriveGeneric #-}
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE FlexibleInstances #-}
@@ -94,7 +95,10 @@ module Janus.Tensor.IR
     unpackStructE,
 
     -- * Scoped Table Nodes (`RawNode`) & Surface HOAS `TNode`
+    (:&:) (..),
     HNodeArgs (..),
+    SomeHNodeArgs (..),
+    appendSomeHNodeArgs,
     hNodeArgsLen,
     SomeRawNode (..),
     SomeScopedNode (..),
@@ -795,9 +799,28 @@ mapExpr3 f ex ey ez = mkExprOpen (\sc -> f (unExpr ex sc) (unExpr ey sc) (unExpr
 -- 4. Table Nodes (`RawNode`, `TNode`), `STProgram`, `AccumProgram`, & `ContractSpec`
 --------------------------------------------------------------------------------
 
+infixr 4 :&:
+
+-- | Heterogeneous right-associative product used for multi-output tensor
+-- functions ('Janus.Tensor.Compile.TensorMultiFn'), kernel primitive arguments
+-- ('Janus.Tensor.DSL.KernelArgs'), iteration contexts, and structured AD.
+data a :&: b = !a :&: !b
+  deriving stock (Eq, Ord, Show, G.Generic)
+
 data HNodeArgs (n :: S) (specs :: [(IxKind, K.Type)]) where
   HNNil :: HNodeArgs n '[]
   HNCons :: (TensorScalar a) => !(RawNode n sh a) -> !(HNodeArgs n rest) -> HNodeArgs n ('(sh, a) ': rest)
+
+-- | Existentially-typed heterogeneous list of scoped 'RawNode's (used by
+-- 'IterCtx' when building 'NIterate' context argument lists).
+data SomeHNodeArgs (n :: S) where
+  SomeHNodeArgs :: !(HNodeArgs n specs) -> SomeHNodeArgs n
+
+appendSomeHNodeArgs :: SomeHNodeArgs n -> SomeHNodeArgs n -> SomeHNodeArgs n
+appendSomeHNodeArgs (SomeHNodeArgs HNNil) ys = ys
+appendSomeHNodeArgs (SomeHNodeArgs (HNCons x xs)) ys =
+  case appendSomeHNodeArgs (SomeHNodeArgs xs) ys of
+    SomeHNodeArgs rest -> SomeHNodeArgs (HNCons x rest)
 
 newtype HNodeArgsS (specs :: [(IxKind, K.Type)]) (n :: S) = HNodeArgsS {unHNodeArgsS :: HNodeArgs n specs}
 

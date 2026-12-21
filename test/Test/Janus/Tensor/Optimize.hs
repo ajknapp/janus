@@ -71,6 +71,7 @@ import Janus.Data.Half (fromBFloat16, fromHalf, roundToTF32, toBFloat16, toHalf)
 import Janus.Expression.Cast (ExpIntegralCast (..))
 import Janus.Expression.Ord (ExpOrd (..))
 import Janus.Tensor
+import Janus.Tensor.Compile.ILP.Cost (ScalarKind (..))
 import Janus.Tensor.Compile.ILP.LoopModel
   ( ContractionDims (..),
     Phase3Config (..),
@@ -445,8 +446,7 @@ testPhase2AndPhase3MILP =
               cdM = 256,
               cdN = 256,
               cdK = 256,
-              cdElemBytes = 4,
-              cdElemTag = "f32",
+              cdScalarKind = SKFloat32,
               cdIsStandardSR = True,
               cdHasPrologue = False,
               cdHasEpilogue = False
@@ -893,7 +893,7 @@ testAllInternalOpsLayoutLowering =
           Tab (IxProd (IxFin 8) (IxFin 8)) (Expr Float)
         kpLayProg layIn layOut xs =
           let pre = withLayoutHint layIn $ letTab $ forIx @(IxProd (IxFin 8) (IxFin 8)) (\ij -> (xs ! ij) + 1.0)
-              kp = withLayoutHint layOut $ letTab $ callKernelPrim kPrimSpec (HTCons pre HTNil)
+              kp = withLayoutHint layOut $ letTab $ callKernelPrim kPrimSpec pre
               kpT = transposeTab kp
            in forIx @(IxProd (IxFin 8) (IxFin 8)) $ \ij -> (kp ! ij) + 0.5 * (kpT ! ij)
         vec64F = VS.generate 64 (\k -> fromIntegral ((k * 7) `mod` 13 - 6) * 0.1 :: Float)
@@ -935,7 +935,7 @@ testAllInternalOpsLayoutLowering =
         kpSmallProg :: Tab (IxProd (IxFin 2) (IxFin 4)) (Expr Float) -> Tab (IxProd (IxFin 2) (IxFin 4)) (Expr Float)
         kpSmallProg xs =
           let pre = withLayoutHint morton2D $ letTab $ forIx @(IxProd (IxFin 2) (IxFin 4)) (\ij -> (xs ! ij) + 1.0)
-              kp = withLayoutHint hilbert2D $ letTab $ callKernelPrim kPrimSmall (HTCons pre HTNil)
+              kp = withLayoutHint hilbert2D $ letTab $ callKernelPrim kPrimSmall pre
            in forIx @(IxProd (IxFin 2) (IxFin 4)) (\ij -> (kp ! ij) + 0.5)
         vec8F = VS.fromList [-1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0, 2.5 :: Float]
     refKPSmall <- runTensorIO defaultCompileConfig emptyDimEnv kpSmallProg vec8F

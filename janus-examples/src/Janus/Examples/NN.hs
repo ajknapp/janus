@@ -11,18 +11,16 @@
 -- | Neural Networks (3-layer ReLU MLP trained with Adam) in purely functional
 -- @Janus.Tensor@ (ported from Dex @nn.dx@).
 --
--- Composes structured HKD parameter records ('DenseLayer', 'MLPParams'),
--- 'denseLayer', 'relu', 'logSumExpIx' cross-entropy loss, and reverse-mode
--- HKD AD ('valueAndGrad', 'adAdamUpdate') with 'iterateStepsWithCtx'.
+-- Composes plain 'Generic' parameter records ('DenseLayer', 'MLPParams'),
+-- 'denseLayer', 'relu', 'logSumExpIx' cross-entropy loss, and reverse-mode AD
+-- ('vjp', 'AdamState', 'adamStepDefault') with 'iterateWithCtx'.
 module Janus.Examples.NN
   ( NIn,
     NHidden,
     NOut,
     NData,
-    TotalParams,
     DenseLayer (..),
     MLPParams (..),
-    mlpTemplate,
     NNConfig (..),
     defaultNNConfig,
     validateNNConfig,
@@ -49,7 +47,6 @@ module Janus.Examples.NN
 where
 
 import Data.Int (Int64)
-import qualified Data.Kind as K
 import Data.Maybe (fromMaybe)
 import Data.Proxy (Proxy (..))
 import qualified Data.Vector.Storable as VS
@@ -65,20 +62,11 @@ import Janus.Examples.Common.CLI
 import Janus.Examples.Common.Plot (PlotConfig (..), defaultPlotConfig, writeCSV, writeLineSVGWith)
 import Janus.Tensor
 import Janus.Tensor.AD
-  ( ADVal (..),
-    FFoldable (..),
-    FFunctor (..),
-    FTraversable (..),
-    FZip (..),
-    adAdamUpdate,
-    adNorm,
-    adPackVec,
-    adQuadrance,
-    adUnpackVec,
-    ffmapDefault,
-    ffoldMapDefault,
-    gftraverse,
-    gfzipWith,
+  ( AdamState (..),
+    adamStepDefault,
+    initAdam,
+    l2Norm,
+    sumSquares,
     vjp,
   )
 import Numeric (showEFloat, showFFloat)
@@ -88,53 +76,25 @@ type NIn = 2
 type NHidden = 12
 type NOut = 3
 type NData = 75
-type TotalParams = 231
 
-type ParamVec = IxFin TotalParams
 type XMat = IxProd (IxFin NData) (IxFin NIn)
 type Labels = IxFin NData
-type NNState = IxProd (IxFin 3) ParamVec
 type NNDiag = IxFin 3
 
--- | HKD dense linear layer @(W :: [dOut, dIn], b :: [dOut])@.
-data DenseLayer dIn dOut (f :: K.Type -> K.Type) = DenseLayer
-  { dlW :: !(f (MatrixTab dOut dIn (Expr Double))),
-    dlB :: !(f (VectorTab dOut (Expr Double)))
+-- | Dense linear layer @(W :: [dOut, dIn], b :: [dOut])@.
+data DenseLayer dIn dOut = DenseLayer
+  { dlW :: !(MatrixTab dOut dIn (Expr Double)),
+    dlB :: !(VectorTab dOut (Expr Double))
   }
   deriving stock (Generic)
 
-instance FFunctor (DenseLayer dIn dOut) where ffmap = ffmapDefault
-
-instance FFoldable (DenseLayer dIn dOut) where ffoldMap = ffoldMapDefault
-
-instance FTraversable (DenseLayer dIn dOut) where ftraverse = gftraverse
-
-instance FZip (DenseLayer dIn dOut) where fzipWith = gfzipWith
-
--- | Nested HKD 3-layer MLP parameter structure differentiated directly via
--- @FTraversable@ reverse-mode AD without manual flat-vector slicing.
-data MLPParams (f :: K.Type -> K.Type) = MLPParams
-  { mlpL1 :: !(DenseLayer NIn NHidden f),
-    mlpL2 :: !(DenseLayer NHidden NHidden f),
-    mlpL3 :: !(DenseLayer NHidden NOut f)
+-- | 3-layer MLP parameter record differentiated directly via reverse-mode AD.
+data MLPParams = MLPParams
+  { mlpL1 :: !(DenseLayer NIn NHidden),
+    mlpL2 :: !(DenseLayer NHidden NHidden),
+    mlpL3 :: !(DenseLayer NHidden NOut)
   }
   deriving stock (Generic)
-
-instance FFunctor MLPParams where ffmap = ffmapDefault
-
-instance FFoldable MLPParams where ffoldMap = ffoldMapDefault
-
-instance FTraversable MLPParams where ftraverse = gftraverse
-
-instance FZip MLPParams where fzipWith = gfzipWith
-
-mlpTemplate :: MLPParams ADVal
-mlpTemplate =
-  MLPParams
-    { mlpL1 = DenseLayer (ADTab (forIx (const 0.0))) (ADTab (forIx (const 0.0))),
-      mlpL2 = DenseLayer (ADTab (forIx (const 0.0))) (ADTab (forIx (const 0.0))),
-      mlpL3 = DenseLayer (ADTab (forIx (const 0.0))) (ADTab (forIx (const 0.0)))
-    }
 
 data NNConfig = NNConfig
   { nnLearningRate :: !Double,
@@ -194,7 +154,7 @@ generateSpiralX seed =
 generateSpiralLabels :: VectorTab NData (Expr Int64)
 generateSpiralLabels = forIx @Labels (\i -> remT (ixOrd i) 3)
 
-initMLPParams :: Expr Word64 -> MLPParams ADVal
+initMLPParams :: Expr Word64 -> MLPParams
 initMLPParams seed =
   let initKey = randSplitKey seed (lit 2)
       s1 = lit (sqrt (2.0 / fromIntegral (natVal (Proxy @NIn))))
@@ -206,9 +166,9 @@ initMLPParams seed =
       w3 = forIx @(IxProd (IxFin NOut) (IxFin NHidden)) (\ix -> s2 * randNormal01 initKey (castT (192 + ixOrd ix)))
       b3 = forIx @(IxFin NOut) (const 0.0)
    in MLPParams
-        { mlpL1 = DenseLayer (ADTab w1) (ADTab b1),
-          mlpL2 = DenseLayer (ADTab w2) (ADTab b2),
-          mlpL3 = DenseLayer (ADTab w3) (ADTab b3)
+        { mlpL1 = DenseLayer w1 b1,
+          mlpL2 = DenseLayer w2 b2,
+          mlpL3 = DenseLayer w3 b3
         }
 
 relu :: (TensorScalar a, Num a, Ord a, Show a) => Expr a -> Expr a
@@ -263,15 +223,15 @@ crossEntropyLoss logits labels =
       sumTarget = contractScalar $ sumOver $ \i k -> ind2 oneHot i k .* ind2 logits i k
    in (sumLse - sumTarget) / nSamples
 
-mlpForward :: MLPParams ADVal -> MatrixTab NData NIn (Expr Double) -> MatrixTab NData NOut (Expr Double)
-mlpForward (MLPParams (DenseLayer (ADTab w1) (ADTab b1)) (DenseLayer (ADTab w2) (ADTab b2)) (DenseLayer (ADTab w3) (ADTab b3))) xMat =
+mlpForward :: MLPParams -> MatrixTab NData NIn (Expr Double) -> MatrixTab NData NOut (Expr Double)
+mlpForward (MLPParams (DenseLayer w1 b1) (DenseLayer w2 b2) (DenseLayer w3 b3)) xMat =
   let h1 = fmap relu (denseLayer w1 b1 xMat)
       h2 = fmap relu (denseLayer w2 b2 h1)
    in denseLayer w3 b3 h2
 
-mlpLoss :: Expr Double -> MatrixTab NData NIn (Expr Double) -> VectorTab NData (Expr Int64) -> MLPParams ADVal -> Expr Double
+mlpLoss :: Expr Double -> MatrixTab NData NIn (Expr Double) -> VectorTab NData (Expr Int64) -> MLPParams -> Expr Double
 mlpLoss weightDecay xMat labels params =
-  crossEntropyLoss (mlpForward params xMat) labels + 0.5 * weightDecay * adQuadrance params
+  crossEntropyLoss (mlpForward params xMat) labels + 0.5 * weightDecay * sumSquares params
 
 accuracyFromLogits :: MatrixTab NData NOut (Expr Double) -> VectorTab NData (Expr Int64) -> Expr Double
 accuracyFromLogits logits labels =
@@ -280,7 +240,7 @@ accuracyFromLogits logits labels =
         select (argmaxIx @(IxFin NOut) (\c -> logits ! IxPair i c) .== (labels ! i)) 1.0 0.0
    in correct / nSamples
 
-mlpAccuracy :: MatrixTab NData NIn (Expr Double) -> VectorTab NData (Expr Int64) -> MLPParams ADVal -> Expr Double
+mlpAccuracy :: MatrixTab NData NIn (Expr Double) -> VectorTab NData (Expr Int64) -> MLPParams -> Expr Double
 mlpAccuracy xMat labels params =
   accuracyFromLogits (mlpForward params xMat) labels
 
@@ -288,8 +248,8 @@ mlpLossLogitsAndGrad ::
   Expr Double ->
   MatrixTab NData NIn (Expr Double) ->
   VectorTab NData (Expr Int64) ->
-  MLPParams ADVal ->
-  (Expr Double, MatrixTab NData NOut (Expr Double), MLPParams ADVal)
+  MLPParams ->
+  (Expr Double, MatrixTab NData NOut (Expr Double), MLPParams)
 mlpLossLogitsAndGrad weightDecay xMat labels params =
   let zeroLogits :: MatrixTab NData NOut (Expr Double)
       zeroLogits = forIx (const 0.0)
@@ -297,43 +257,34 @@ mlpLossLogitsAndGrad weightDecay xMat labels params =
         vjp
           ( \p ->
               let l = mlpForward p xMat
-               in (crossEntropyLoss l labels + 0.5 * weightDecay * adQuadrance p, l)
+               in (crossEntropyLoss l labels + 0.5 * weightDecay * sumSquares p, l)
           )
           params
           (1.0 :: Expr Double, zeroLogits)
    in (lossVal, logits, g)
 
-evalNNDiagTensor :: Expr Double -> MatrixTab NData NIn (Expr Double) -> VectorTab NData (Expr Int64) -> MLPParams ADVal -> VectorTab 3 (Expr Double)
+evalNNDiagTensor :: Expr Double -> MatrixTab NData NIn (Expr Double) -> VectorTab NData (Expr Int64) -> MLPParams -> VectorTab 3 (Expr Double)
 evalNNDiagTensor weightDecay xMat labels params =
   let (lossVal, logits, g) = mlpLossLogitsAndGrad weightDecay xMat labels params
-   in tabFromList [lossVal, adNorm g, accuracyFromLogits logits labels]
+   in tabFromList [lossVal, l2Norm g, accuracyFromLogits logits labels]
 
--- | Single bias-corrected Adam step over structured 'MLPParams' returning
--- @concatTab nextState diag@, logging @[loss, gradNorm, accuracy]@ for the
--- current @params@ by reusing the single forward pass inside 'vjp'.
+-- | Single bias-corrected Adam step over 'MLPParams', logging
+-- @[loss, gradNorm, accuracy]@ for the current parameters by reusing the
+-- single forward pass inside 'vjp'.
 adamStepTensor ::
   Expr Double ->
   Expr Double ->
   Expr Int64 ->
   MatrixTab NData NIn (Expr Double) ->
-  MatrixTab 3 TotalParams (Expr Double) ->
-  Tab (IxSum NNState NNDiag) (Expr Double)
+  AdamState MLPParams ->
+  (AdamState MLPParams, VectorTab 3 (Expr Double))
 adamStepTensor lr weightDecay t xMat st =
   let labels = generateSpiralLabels
-      params = adUnpackVec mlpTemplate (forIx @ParamVec (\i -> st ! IxPair (IxConst 0) i))
-      m = adUnpackVec mlpTemplate (forIx @ParamVec (\i -> st ! IxPair (IxConst 1) i))
-      v = adUnpackVec mlpTemplate (forIx @ParamVec (\i -> st ! IxPair (IxConst 2) i))
-      (lossVal, logits, g) = mlpLossLogitsAndGrad weightDecay xMat labels params
+      (lossVal, logits, g) = mlpLossLogitsAndGrad weightDecay xMat labels (adamParams st)
       acc = accuracyFromLogits logits labels
-      (newParams, newM, newV) = adAdamUpdate lr 0.9 0.999 1.0e-8 t params m v g
-      newParamsVec = adPackVec @TotalParams newParams
-      newMVec = adPackVec @TotalParams newM
-      newVVec = adPackVec @TotalParams newV
-      nextSt =
-        forIx @NNState $ \(IxPair (IxOrd k) j) ->
-          select (k .== 0) (newParamsVec ! j) (select (k .== 1) (newMVec ! j) (newVVec ! j))
-      diag = tabFromList @NNDiag [lossVal, adNorm g, acc]
-   in concatTab nextSt diag
+      nextSt = adamStepDefault lr t st g
+      diag = tabFromList @NNDiag [lossVal, l2Norm g, acc]
+   in (nextSt, diag)
 
 runNNWith :: CommonOpts -> NNConfig -> IO NNResult
 runNNWith opts cfg = do
@@ -341,7 +292,6 @@ runNNWith opts cfg = do
   bCfg <- mkCBuildConfig opts
   let seed = fromMaybe 42 (optSeed opts)
       nData = fromIntegral (natVal (Proxy @NData)) :: Int
-      nParams = fromIntegral (natVal (Proxy @TotalParams)) :: Int
       nSteps = nnSteps cfg
       (lr, wd) = (nnLearningRate cfg, nnWeightDecay cfg)
       dEnv = bindDim "Steps" nSteps emptyDimEnv
@@ -352,22 +302,19 @@ runNNWith opts cfg = do
       dEnv
       ( \s ->
           let xMat = generateSpiralX s
-              p0 = adPackVec @TotalParams (initMLPParams s)
-              st0 =
-                forIx @NNState $ \(IxPair (IxOrd k) j) ->
-                  select (k .== 0) (p0 ! j) 0.0
+              st0 = initAdam (initMLPParams s)
               (finSt, ds) =
-                iterateStepsWithCtx @(IxDyn "Steps")
+                iterateWithCtx @(IxDyn "Steps")
                   (adamStepTensor (lit lr) (lit wd))
                   xMat
                   st0
-              finPVec = forIx @ParamVec (\j -> finSt ! IxPair (IxConst 0) j)
-              finP = adUnpackVec mlpTemplate finPVec
+              finP = adamParams finSt
               dF = evalNNDiagTensor (lit wd) xMat generateSpiralLabels finP
-           in xMat :&: finPVec :&: ds :&: dF
+           in xMat :&: finP :&: ds :&: dF
       )
       seed
-  let traceVec = diags VS.++ dFinal
+  let nParams = VS.length finalParamsVec
+      traceVec = diags VS.++ dFinal
       isFin x = not (isNaN x || isInfinite x)
   if not (VS.all isFin xVec && VS.all isFin traceVec && VS.all isFin finalParamsVec)
     then ioError (userError ("NN training diverged to non-finite values for lr=" ++ show lr ++ "; reduce --lr."))

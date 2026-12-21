@@ -22,6 +22,7 @@ module Janus.Tensor.Compile.ILP
     ILPExecMode (..),
     ILPConfig (..),
     ilpConfigForTier,
+    mkGreedyFallbackConfig,
     defaultILPConfig,
     greedyCPUILPConfig,
     defaultCPUILPConfig,
@@ -78,8 +79,6 @@ import Janus.Tensor.Compile.Cluster
     ILPStats (..),
     adjustClusterSTExtraScratch,
     assignClusterWavesWith,
-    clusterDeps,
-    clusterExtraScratchBytes,
     clusterId,
     clusterManifestOutputs,
     cseClusterForBindings,
@@ -109,7 +108,7 @@ import Janus.Tensor.Compile.ILP.LoopModel
   ( Phase3Config (..),
     solvePhase3ForCluster,
   )
-import Janus.Tensor.Compile.ILP.Model
+import Janus.Tensor.Compile.ILP.Phase1
   ( FusionGraph (..),
     ILPPhase1Config (..),
     Phase1Solution (..),
@@ -124,23 +123,17 @@ import Janus.Tensor.Compile.ILP.Remat
     rematerializeForBudgetWithWork,
   )
 import Janus.Tensor.Compile.ILP.Schedule
-  ( aggressivePhase2Config,
+  ( Phase2Result (..),
+    aggressivePhase2Config,
     defaultPhase2Config,
-    evalTheoreticalLivePeakBytes,
+    evalLivePeakBytes,
     fastPhase2Config,
-    scheduleClustersAndPackWithConfig,
-    scheduleClustersWavefrontAndPackWithWaves,
+    scheduleClustersSerial,
+    scheduleClustersWavefront,
   )
 import Janus.Tensor.Compile.ILP.Solver (SolverConfig (..), defaultSolverConfig)
 import Janus.Tensor.Compile.Layout (layoutIsRowMajor)
-import Janus.Tensor.Compile.Liveness
-  ( ExtractedLiveness (..),
-    OccurrenceMode (..),
-    StepLivenessDesc (..),
-    TimeMap (..),
-    extractBufferIntervals,
-    theoreticalPeakBytes,
-  )
+import Janus.Tensor.Compile.Liveness (OccurrenceMode (..))
 import Janus.Tensor.Compile.LoopSchedule
   ( scheduleIsTiled,
     scheduleIsVectorized,
@@ -306,6 +299,25 @@ ilpConfigForTier hw tier =
               ilpMaxHorizDegree = 24
             }
 
+-- | Downgrade an 'ILPConfig' to 'ILPTierGreedy' for solver fallback while
+-- faithfully preserving every non-tier caller setting ('ilpCostModel',
+-- 'ilpAutoCalibrateCostModel', 'ilpMaxClusterSize', 'ilpExecMode',
+-- 'ilpMemoryBudgetBytes', 'ilpPrecisionPolicy', etc.).
+mkGreedyFallbackConfig :: ILPConfig -> ILPConfig
+mkGreedyFallbackConfig cfg =
+  cfg
+    { ilpOptTier = ILPTierGreedy,
+      ilpTimeLimitMs = 0,
+      ilpMaxMipNodes = Nothing,
+      ilpMaxSimplexIters = Nothing,
+      ilpEnableHorizontalFusion = False,
+      ilpEnableDiagonalFusion = False,
+      ilpEnableLayoutOpt = False,
+      ilpEnableLoopSchedule = False,
+      ilpEnablePeakMemSchedule = False,
+      ilpFallbackOnTimeout = False
+    }
+
 greedyCPUILPConfig :: ILPConfig
 greedyCPUILPConfig = ilpConfigForTier (HWProfileCPU defaultCPUProfile) ILPTierGreedy
 
@@ -470,7 +482,6 @@ optimizeMultiNodeILPUncached mTree cfg planCfg dEnv roots0 = do
                   if ilpRecognizeContractions cfg
                     then recognizeContractions nCan
                     else nCan
-              -- Simplify newly-recognized sparse/symbolic contractions too!
               nRec =
                 if rawNodeDigest nRec0 /= rawNodeDigest nCan
                   then lowerSymbolicKernelContracts nRec0
@@ -479,8 +490,6 @@ optimizeMultiNodeILPUncached mTree cfg planCfg dEnv roots0 = do
           | SomeRawNode nCan <- rootsCan
         ]
       rootsCSE = [SomeRawNode n | CSEAnyNode n <- cseMultiRawNodes rootsRec]
-      -- Avoid running alphaCanonicalizeMulti twice when contraction recognition
-      -- did not introduce fresh nodes.
       recChanged =
         any
           (\(SomeRawNode a, SomeRawNode b) -> rawNodeDigest a /= rawNodeDigest b)
@@ -573,8 +582,6 @@ optimizeMultiNodeILPUncached mTree cfg planCfg dEnv roots0 = do
         ilpExecMode cfg == ExecGrid
           && isNothing (ilpMemoryBudgetBytes cfg)
           && (ilpTargetCUDA cfg || planNeedsParallelGrid clustersPreP2)
-      -- Reconcile Phase-2 solver caps cleanly with ILPOptTier (never clamp
-      -- ILPTierAggressive down to 32 nodes / 2% gap!).
       p2SolverCfg = case ilpOptTier cfg of
         ILPTierGreedy -> solverCfg
         ILPTierFast ->
@@ -588,34 +595,21 @@ optimizeMultiNodeILPUncached mTree cfg planCfg dEnv roots0 = do
               scMipRelGap = max 1.0e-2 (scMipRelGap solverCfg)
             }
         ILPTierAggressive -> solverCfg
-      (orderedHandoff, slotMapH, extraOffsH, totalScratchH, mRefinedWaves) =
-        if useWavePack
-          then
-            let (ordW, sW, eW, scW, wMap) =
-                  scheduleClustersWavefrontAndPackWithWaves
-                    p2Cfg
-                    layouts
-                    layoutDims
-                    (not isGreedy && ilpEnablePeakMemSchedule cfg)
-                    p2SolverCfg
-                    directOutDigSet
-                    allAliasesFinal
-                    clustersPreP2
-             in (ordW, sW, eW, scW, Just wMap)
-          else
-            let (ordS, sS, eS, scS) =
-                  scheduleClustersAndPackWithConfig
-                    p2Cfg
-                    layouts
-                    layoutDims
-                    (not isGreedy && ilpEnablePeakMemSchedule cfg)
-                    p2SolverCfg
-                    directOutDigSet
-                    allAliasesFinal
-                    clustersPreP2
-             in (ordS, sS, eS, scS, Nothing)
-      -- Optional activation checkpointing / rematerialization:
-      -- NEVER invoke HiGHS MILP under ILPTierGreedy!
+      p2Res =
+        (if useWavePack then scheduleClustersWavefront else scheduleClustersSerial)
+          p2Cfg
+          layouts
+          layoutDims
+          (not isGreedy && ilpEnablePeakMemSchedule cfg)
+          p2SolverCfg
+          directOutDigSet
+          allAliasesFinal
+          clustersPreP2
+      orderedHandoff = p2Clusters p2Res
+      slotMapH = p2Slots p2Res
+      extraOffsH = p2ExtraOffsets p2Res
+      totalScratchH = p2ScratchBytes p2Res
+      mRefinedWaves = p2Waves p2Res
       (finalClusters, finalSlotMap, finalStepSlots, finalExtraOffs, finalScratch, nRemats) =
         case ilpMemoryBudgetBytes cfg of
           Just budget ->
@@ -630,8 +624,6 @@ optimizeMultiNodeILPUncached mTree cfg planCfg dEnv roots0 = do
                     (orderedHandoff, slotMapH, IM.empty, extraOffsH, totalScratchH, 0)
           Nothing ->
             (orderedHandoff, slotMapH, IM.empty, extraOffsH, totalScratchH, 0)
-      -- Compute manifest count and theoretical live peak over finalClusters
-      -- (occurrence-aware when rematerialization duplicated steps!).
       numManifest =
         length
           [ ()
@@ -640,27 +632,13 @@ optimizeMultiNodeILPUncached mTree cfg planCfg dEnv roots0 = do
               not (Set.member (resolveDigestKey allAliasesFinal d) directOutDigSet)
           ]
       theoLivePeak =
-        if nRemats > 0
-          then
-            let stepDescs =
-                  [ StepLivenessDesc
-                      { sldDeps = clusterDeps allAliasesFinal cl,
-                        sldOutputs = clusterManifestOutputs cl,
-                        sldExtraBytes = clusterExtraScratchBytes cl
-                      }
-                    | cl <- finalClusters
-                  ]
-                ext =
-                  extractBufferIntervals
-                    StepTime
-                    PerOccurrence
-                    allAliasesFinal
-                    layouts
-                    layoutDims
-                    directOutDigSet
-                    stepDescs
-             in theoreticalPeakBytes (elIntervals ext)
-          else evalTheoreticalLivePeakBytes layouts layoutDims directOutDigSet allAliasesFinal finalClusters
+        evalLivePeakBytes
+          (if nRemats > 0 then PerOccurrence else MergedAlias)
+          layouts
+          layoutDims
+          directOutDigSet
+          allAliasesFinal
+          finalClusters
       p3Cfg =
         Phase3Config
           { p3Hardware = effHw,
@@ -764,8 +742,9 @@ optimizeMultiNodeILPUncached mTree cfg planCfg dEnv roots0 = do
   Right (draftPlan {cpStats = stats})
 
 -- | Optimize a multi-output 'RawNode VoidS' DAG into a 'ClusterPlan',
--- automatically falling back to 'ILPTierGreedy' if @ilpFallbackOnTimeout@ is
--- enabled and HiGHS cannot produce a feasible solution within budget.
+-- automatically falling back to 'ILPTierGreedy' via 'mkGreedyFallbackConfig'
+-- if @ilpFallbackOnTimeout@ is enabled and HiGHS cannot produce a feasible
+-- solution within budget.
 optimizeMultiToClusterPlan ::
   ILPConfig ->
   PlanConfig ->
@@ -786,20 +765,9 @@ optimizeMultiToClusterPlanWithTree mTree cfg planCfg dEnv roots0 =
     Right plan -> plan
     Left err ->
       if ilpFallbackOnTimeout cfg && ilpOptTier cfg /= ILPTierGreedy
-        then
-          let greedyCfg =
-                (ilpConfigForTier (ilpHardwareProfile cfg) ILPTierGreedy)
-                  { ilpExecMode = ilpExecMode cfg,
-                    ilpRecognizeContractions = ilpRecognizeContractions cfg,
-                    ilpTargetCUDA = ilpTargetCUDA cfg,
-                    ilpUseParallel = ilpUseParallel cfg,
-                    ilpPrecisionPolicy = ilpPrecisionPolicy cfg,
-                    ilpMemoryBudgetBytes = ilpMemoryBudgetBytes cfg,
-                    ilpFallbackOnTimeout = False
-                  }
-           in case optimizeMultiNodeILPWithTree mTree greedyCfg planCfg dEnv roots0 of
-                Right fb -> fb {cpStats = (cpStats fb) {isUsedFallback = True}}
-                Left err2 -> error ("Janus.Tensor.Compile.ILP.optimizeMultiToClusterPlan (greedy fallback failed): " <> err <> " / " <> err2)
+        then case optimizeMultiNodeILPWithTree mTree (mkGreedyFallbackConfig cfg) planCfg dEnv roots0 of
+          Right fb -> fb {cpStats = (cpStats fb) {isUsedFallback = True}}
+          Left err2 -> error ("Janus.Tensor.Compile.ILP.optimizeMultiToClusterPlan (greedy fallback failed): " <> err <> " / " <> err2)
         else error ("Janus.Tensor.Compile.ILP.optimizeMultiToClusterPlan: " <> err)
 
 -- | Optimize a closed 'RawNode VoidS' DAG into a 'ClusterPlan', automatically
@@ -828,8 +796,7 @@ optimizeToClusterPlanWithTree ::
 optimizeToClusterPlanWithTree mTree cfg planCfg dEnv raw0 =
   optimizeMultiToClusterPlanWithTree mTree cfg planCfg dEnv [SomeRawNode raw0]
 
--- | Plan nested 'ClusterIterate' step bodies via 'Either String' (never calling
--- partial 'optimizeToClusterPlan' inside 'optimizeMultiNodeILP').
+-- | Plan nested 'ClusterIterate' step bodies via 'Either String'.
 planClusterIterateE ::
   ILPConfig ->
   PlanConfig ->
@@ -842,17 +809,7 @@ planClusterIterateE cfg planCfg dEnv = \case
       Right p -> Right p
       Left err
         | ilpFallbackOnTimeout cfg && ilpOptTier cfg /= ILPTierGreedy ->
-            let greedyCfg =
-                  (ilpConfigForTier (ilpHardwareProfile cfg) ILPTierGreedy)
-                    { ilpExecMode = ilpExecMode cfg,
-                      ilpRecognizeContractions = ilpRecognizeContractions cfg,
-                      ilpTargetCUDA = ilpTargetCUDA cfg,
-                      ilpUseParallel = ilpUseParallel cfg,
-                      ilpPrecisionPolicy = ilpPrecisionPolicy cfg,
-                      ilpMemoryBudgetBytes = ilpMemoryBudgetBytes cfg,
-                      ilpFallbackOnTimeout = False
-                    }
-             in optimizeNodeILP greedyCfg planCfg dEnv stepBody
+            optimizeNodeILP (mkGreedyFallbackConfig cfg) planCfg dEnv stepBody
         | otherwise -> Left ("planClusterIterate: " <> err)
     let varIns = Set.fromList [iterStepInputName, iterStateInputName]
         (mPreP, loopP, stepScratch) = case splitClusterPlanInvariant varIns cplan0 of

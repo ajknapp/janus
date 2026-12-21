@@ -92,6 +92,7 @@ import Janus.Tensor.DSL hiding ((:.))
 import Janus.Tensor.IR (Expr, Tab, reifyMonoid)
 import Janus.Tensor.Index
 import Janus.Tensor.Linalg (cholesky, choleskySolve, dot, matmul, tabFromList)
+import Janus.Tensor.Pack (iterateWithCtx)
 import Janus.Tensor.Lower.CPU
 import Janus.Tensor.Lower.CUDA
 import Janus.Tensor.ST
@@ -423,7 +424,7 @@ checkBackdoorPrimitives = do
 
       prog :: Tab (IxFin 8) (Expr Double) -> Tab (IxFin 8) (Expr Double)
       prog x =
-        let scaled = callKernelPrim scaleShiftSpec (HTCons x HTNil)
+        let scaled = callKernelPrim scaleShiftSpec x
          in forIx (\i -> callScalarPrim swishSpec (HDCons (scaled ! i) HDNil))
       xVec = VS.fromList [-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5, 2.0 :: Double]
 
@@ -629,21 +630,21 @@ checkIterateAndMultiOutParity = do
       iterProg aMat bIn x0 =
         let stepFn ::
               Expr Int64 ->
-              HNodesDSL '[ '(IxProd (IxFin 3) (IxFin 3), Double), '(IxFin 3, Double)] ->
+              (Tab (IxProd (IxFin 3) (IxFin 3)) (Expr Double), Tab (IxFin 3) (Expr Double)) ->
               Tab (IxFin 3) (Expr Double) ->
-              Tab (IxSum (IxFin 3) (IxFin 1)) (Expr Double)
-            stepFn _t (HTCons aCtx (HTCons bCtx HTNil)) xCur =
+              (Tab (IxFin 3) (Expr Double), Tab (IxFin 1) (Expr Double))
+            stepFn _t (aCtx, bCtx) xCur =
               let xStar = choleskySolve aCtx bCtx
                   (lossVal, g) =
                     valueAndGrad
                       (\x -> 0.5 * sumIx @(IxFin 3) (\i -> let d = (x ! i) - (xStar ! i) in d * d))
                       xCur
                   xNext = forIx @(IxFin 3) (\i -> (xCur ! i) - 0.35 * (g ! i))
-               in concatTab xNext (tabFromList @(IxFin 1) [lossVal])
+               in (xNext, tabFromList @(IxFin 1) [lossVal])
             (xFin, diags) =
-              iterateStepsWithHNodes @(IxDyn "Steps")
+              iterateWithCtx @(IxDyn "Steps")
                 stepFn
-                (HTCons aMat (HTCons bIn HTNil))
+                (aMat, bIn)
                 x0
          in xFin :&: diags
 

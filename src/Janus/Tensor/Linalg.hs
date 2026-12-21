@@ -145,7 +145,7 @@ import Janus.Tensor.AD.Linalg
     traceInvQuadFormADSpec,
     trsmADRule,
   )
-import Janus.Tensor.AD.Prim (callADPrim, callADPrim2, callKernelADRule1, callKernelADRule2)
+import Janus.Tensor.AD.Prim (callADPrim, callKernelADRule1, callKernelADRule2)
 import Janus.Tensor.Algebra
   ( RealPart,
     StandardSR,
@@ -154,8 +154,7 @@ import Janus.Tensor.Algebra
     someSemiring,
   )
 import Janus.Tensor.DSL
-  ( HNodesDSL (..),
-    IxExpr (IxConst, IxInL, IxInR, IxOrd, IxPair, IxQuad, IxTriple, IxUnit),
+  ( IxExpr (IxConst, IxInL, IxInR, IxOrd, IxPair, IxQuad, IxTriple),
     castT,
     conjT,
     forIx,
@@ -655,8 +654,8 @@ trsm side uplo trans diag a b =
    in callKernelADRule1
         nm
         (trsmADRule @k @m @n @a side uplo trans diag trsm)
-        (\(HTCons a' (HTCons b' HTNil)) -> trsmBlockedST side uplo trans diag a' b')
-        (HTCons a (HTCons b HTNil))
+        (\(a', b') -> trsmBlockedST side uplo trans diag a' b')
+        (a, b)
 
 -- | Solve @op(A) * X = B@ where @A :: m × m@ is triangular and @B :: m × n@.
 solveTriangularLeft ::
@@ -735,8 +734,8 @@ choleskyWith uplo a =
    in callKernelADRule1
         nm
         (choleskyADRule @n @a uplo (choleskyWith uplo) trsm)
-        (\(HTCons a' HTNil) -> choleskyBlockedST uplo a')
-        (HTCons a HTNil)
+        (choleskyBlockedST uplo)
+        a
 
 -- | Lower-triangular Cholesky factorization @A = L * L^H@ (real: @L * L^T@).
 cholesky ::
@@ -766,7 +765,7 @@ choleskySolveMatWith ::
 choleskySolveMatWith uplo a bMat =
   callADPrim
     (choleskySolveMatADSpec @n @k @a uplo (choleskySolveMatWith @n uplo))
-    ( \(HTCons a' (HTCons b' HTNil)) ->
+    ( \(a', b') ->
         let fac = choleskyWith uplo a'
          in case uplo of
               LowerTri ->
@@ -776,7 +775,7 @@ choleskySolveMatWith uplo a bMat =
                 let y = solveTriangularLeft UpperTri ConjTrans NonUnitDiag fac b'
                  in solveTriangularLeft UpperTri NoTrans NonUnitDiag fac y
     )
-    (HTCons a (HTCons bMat HTNil))
+    (a, bMat)
 
 -- | Solve SPD \/ HPD multi-RHS system @A X = B@ via lower-triangular Cholesky
 -- solve with transparent IR + implicit AD boundary.
@@ -828,15 +827,14 @@ invQuadFormWith ::
 invQuadFormWith uplo a x =
   callADPrim
     (invQuadFormADSpec @n @a uplo (choleskySolveMatWith @n uplo))
-    ( \(HTCons a' (HTCons x' HTNil)) ->
+    ( \(a', x') ->
         let fac = choleskyWith uplo a'
             y = case uplo of
               LowerTri -> solveTriangularVec LowerTri NoTrans NonUnitDiag fac x'
               UpperTri -> solveTriangularVec UpperTri ConjTrans NonUnitDiag fac x'
-         in forIx @IxUnit (\_ -> sumIx @n (\i -> magSqRealAny (y ! i)))
+         in sumIx @n (\i -> magSqRealAny (y ! i))
     )
-    (HTCons a (HTCons x HTNil))
-    ! IxUnit
+    (a, x)
 
 -- | Lower-triangular inverse quadratic form @x^T A^{-1} x@ (real) or
 -- @x^H A^{-1} x@ (complex) for SPD\/HPD @A@.
@@ -864,13 +862,12 @@ invBilinearForm ::
 invBilinearForm a x y =
   callADPrim
     (invBilinearFormADSpec @n @a (solveLinearMat @n))
-    ( \(HTCons a' (HTCons x' (HTCons y' HTNil))) ->
+    ( \(a', x', y') ->
         let (luP, perm) = luFactor a'
             z = luSolve luP perm y'
-         in forIx @IxUnit (\_ -> vdot x' z)
+         in vdot x' z
     )
-    (HTCons a (HTCons x (HTCons y HTNil)))
-    ! IxUnit
+    (a, x, y)
 
 -- | Matrix inverse quadratic form @B^H A^{-1} B :: k × k@ for SPD\/HPD
 -- @A :: n × n@ (reading the triangle selected by 'TriUplo') and @B :: n × k@.
@@ -888,7 +885,7 @@ invQuadFormMatWith ::
 invQuadFormMatWith uplo a bMat =
   callADPrim
     (invQuadFormMatADSpec @n @k @a uplo (choleskySolveMatWith @n uplo))
-    ( \(HTCons a' (HTCons b' HTNil)) ->
+    ( \(a', b') ->
         let fac = choleskyWith uplo a'
             y = case uplo of
               LowerTri -> solveTriangularLeft LowerTri NoTrans NonUnitDiag fac b'
@@ -896,7 +893,7 @@ invQuadFormMatWith uplo a bMat =
             yH = forIx @(IxProd k n) (\(IxPair j i) -> conjAny (y ! IxPair i j))
          in matmul yH y
     )
-    (HTCons a (HTCons bMat HTNil))
+    (a, bMat)
 
 -- | Lower-triangular matrix inverse quadratic form @B^H A^{-1} B@.
 invQuadFormMat ::
@@ -921,15 +918,14 @@ traceInvQuadFormWith ::
 traceInvQuadFormWith uplo a bMat =
   callADPrim
     (traceInvQuadFormADSpec @n @k @a uplo (choleskySolveMatWith @n uplo))
-    ( \(HTCons a' (HTCons b' HTNil)) ->
+    ( \(a', b') ->
         let fac = choleskyWith uplo a'
             y = case uplo of
               LowerTri -> solveTriangularLeft LowerTri NoTrans NonUnitDiag fac b'
               UpperTri -> solveTriangularLeft UpperTri ConjTrans NonUnitDiag fac b'
-         in forIx @IxUnit (\_ -> sumIx @(IxProd n k) (\ij -> magSqRealAny (y ! ij)))
+         in sumIx @(IxProd n k) (\ij -> magSqRealAny (y ! ij))
     )
-    (HTCons a (HTCons bMat HTNil))
-    ! IxUnit
+    (a, bMat)
 
 -- | Lower-triangular scalar trace inverse quadratic form @tr(B^H A^{-1} B)@.
 traceInvQuadForm ::
@@ -953,12 +949,11 @@ logdetSPDWith ::
 logdetSPDWith uplo a =
   callADPrim
     (logdetSPDADSpec @n @a uplo (choleskySolveMatWith @n uplo))
-    ( \(HTCons a' HTNil) ->
+    ( \a' ->
         let fac = choleskyWith uplo a'
-         in forIx @IxUnit (\_ -> 2 * sumIx @n (\i -> log (realPartAny (fac ! IxPair i i))))
+         in 2 * sumIx @n (\i -> log (realPartAny (fac ! IxPair i i)))
     )
-    (HTCons a HTNil)
-    ! IxUnit
+    a
 
 -- | Lower-triangular log-determinant @log det(A)@ for SPD\/HPD @A@.
 logdetSPD ::
@@ -970,7 +965,7 @@ logdetSPD = logdetSPDWith LowerTri
 
 -- | Gaussian\/GP log-likelihood core returning @(log det(A), x^H A^{-1} x)@
 -- from a SINGLE Merkle-shared Cholesky factorization in transparent high-level
--- IR wrapped in 'callADPrim2' (emitting ONLY 2 scalars onto the AD tape).
+-- IR wrapped in 'callADPrim' (emitting ONLY 2 scalars onto the AD tape).
 logdetAndInvQuadFormWith ::
   forall n a.
   (IxSet n, LinalgScalar a) =>
@@ -979,20 +974,18 @@ logdetAndInvQuadFormWith ::
   Tab n (Expr a) ->
   (Expr (RealPart a), Expr (RealPart a))
 logdetAndInvQuadFormWith uplo a x =
-  let (ldTab, qTab) =
-        callADPrim2
-          (logdetAndInvQuadFormADSpec @n @a uplo (choleskySolveMatWith @n uplo))
-          ( \(HTCons a' (HTCons x' HTNil)) ->
-              let fac = choleskyWith uplo a'
-                  ldT = forIx @IxUnit (\_ -> 2 * sumIx @n (\i -> log (realPartAny (fac ! IxPair i i))))
-                  y = case uplo of
-                    LowerTri -> solveTriangularVec LowerTri NoTrans NonUnitDiag fac x'
-                    UpperTri -> solveTriangularVec UpperTri ConjTrans NonUnitDiag fac x'
-                  qT = forIx @IxUnit (\_ -> sumIx @n (\i -> magSqRealAny (y ! i)))
-               in (ldT, qT)
-          )
-          (HTCons a (HTCons x HTNil))
-   in (ldTab ! IxUnit, qTab ! IxUnit)
+  callADPrim
+    (logdetAndInvQuadFormADSpec @n @a uplo (choleskySolveMatWith @n uplo))
+    ( \(a', x') ->
+        let fac = choleskyWith uplo a'
+            ld = 2 * sumIx @n (\i -> log (realPartAny (fac ! IxPair i i)))
+            y = case uplo of
+              LowerTri -> solveTriangularVec LowerTri NoTrans NonUnitDiag fac x'
+              UpperTri -> solveTriangularVec UpperTri ConjTrans NonUnitDiag fac x'
+            q = sumIx @n (\i -> magSqRealAny (y ! i))
+         in (ld, q)
+    )
+    (a, x)
 
 -- | Lower-triangular @(log det(A), x^H A^{-1} x)@ for SPD\/HPD @A@.
 logdetAndInvQuadForm ::
@@ -1020,8 +1013,8 @@ luFactor a =
    in callKernelADRule2
         nm
         (luFactorADRule @n @a luFactor trsm)
-        (\(HTCons a' HTNil) -> luFactorBlockedST a')
-        (HTCons a HTNil)
+        luFactorBlockedST
+        a
 
 -- | Explicit @(L, U, perm)@ LU factorization with unit lower-triangular @L@,
 -- upper-triangular @U@, and row permutation @perm@ satisfying @P A = L U@.
@@ -1081,11 +1074,11 @@ solveLinearMat ::
 solveLinearMat a bMat =
   callADPrim
     (solveLinearMatADSpec @n @k @a (solveLinearMat @n))
-    ( \(HTCons a' (HTCons b' HTNil)) ->
+    ( \(a', b') ->
         let (luP, perm) = luFactor a'
          in luSolveMat luP perm b'
     )
-    (HTCons a (HTCons bMat HTNil))
+    (a, bMat)
 
 -- | Solve a dense linear system @A x = b@ via atomic transient-scratchpad LU
 -- solve with implicit AD. Works for 'Float', 'Double', @Complex Float@, and
@@ -1121,8 +1114,8 @@ eigh a =
    in callKernelADRule2
         nm
         (eighADRule @n @a eigh)
-        (\(HTCons a' HTNil) -> eighBlockedST a')
-        (HTCons a HTNil)
+        eighBlockedST
+        a
 
 -- | Eigenvalues-only symmetric \/ Hermitian eigensolver returning real
 -- eigenvalues @w :: Tab n (Expr (RealPart a))@ in ascending order (skips
@@ -1138,8 +1131,8 @@ eigvalsh a =
    in callKernelADRule1
         nm
         (eigvalshADRule @n @a eigh)
-        (\(HTCons a' HTNil) -> eigvalshBlockedST a')
-        (HTCons a HTNil)
+        eigvalshBlockedST
+        a
 
 --------------------------------------------------------------------------------
 -- 9. Matrix-Free Conjugate Gradient, Block-CG & GP Hutchinson Surrogate

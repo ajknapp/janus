@@ -236,19 +236,23 @@ import Janus.Tensor.Contract (contract, contract3, ind, sumOver, (.*))
 -- on the Tensor IR—so derivatives are themselves pure @Tab@\/@Expr@ graphs
 -- that fuse, optimize, and lower identically to primal code!
 --
--- * __Forward & Reverse__: 'jvp', 'jvpScalar', 'vjp', 'grad',
---   'Janus.Tensor.AD.valueAndGrad', and joint multi-output 'runValueAndGradC'
---   (shares the forward pass and supports Checkmate MILP rematerialization
---   via 'Janus.Tensor.AD.withMemoryBudget' \/ 'Janus.Tensor.AD.checkpointScanIx').
+-- * __Forward & Reverse__: 'Janus.Tensor.AD.diff', 'Janus.Tensor.AD.diff\'',
+--   'jvp', 'jvpScalar', 'vjp', 'grad', 'Janus.Tensor.AD.valueAndGrad', and
+--   joint multi-output 'runValueAndGradC' (shares the forward pass and supports
+--   Checkmate MILP rematerialization via 'Janus.Tensor.AD.withMemoryBudget' \/
+--   'Janus.Tensor.AD.checkpointScanIx' \/ 'Janus.Tensor.AD.remat').
 -- * __Higher-Order & Forward-Laplacian__: 'hvp', 'vhp', 'hessian', 'laplacian',
 --   and single-pass 'forwardLaplacian' \/ 'Janus.Tensor.AD.forwardDOF' (ideal
 --   for PINNs and Neural Quantum States).
 -- * __Inverse Accumulation__: 'Janus.Tensor.AD.ihvp' (\(H^{-1} v\)) and exact
 --   'newtonStep' (\(-H^{-1} \nabla f\)) without forming an explicit dense
 --   inverse.
--- * __Implicit, Envelope & HKD AD__: 'Janus.Tensor.AD.implicitDiff1',
---   'Janus.Tensor.AD.stationaryValue1Scalar', and 'Janus.Tensor.AD.gradF' over
---   arbitrary @FTraversable@ HKD parameter records.
+-- * __Implicit, Envelope & Plain Generic Record AD__:
+--   'Janus.Tensor.AD.implicitDiff', 'Janus.Tensor.AD.stationaryValue',
+--   'Janus.Tensor.AD.customVJP', and 'grad' \/ 'Janus.Tensor.AD.valueAndGrad'
+--   directly over plain @Generic@ Haskell parameter records, tuples, and
+--   standard containers, paired with 'Janus.Tensor.AD.AdamState' \/
+--   'Janus.Tensor.AD.adamStepDefault' and 'Janus.Tensor.iterateWithCtx'.
 --
 -- >>> :{
 -- let quadFn :: VectorTab 2 (Expr Double) -> Expr Double

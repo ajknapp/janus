@@ -23,8 +23,8 @@ module ScaleBench.Common
     clampE,
     maxE,
     minE,
-    adAdamUpdateT,
-    adNormT,
+    adamStepT,
+    l2NormT,
 
     -- * Benchmark Types & Configuration
     BenchBackend (..),
@@ -64,8 +64,9 @@ import Janus.Backend.C.Build (CBuildConfig (..), defaultCBuildConfig)
 import Janus.Tensor
 import Janus.Tensor.AD
   ( ADArg,
-    adAdamUpdate,
-    adNorm,
+    AdamState (..),
+    adamStep,
+    l2Norm,
   )
 import System.Directory (createDirectoryIfMissing)
 import System.FilePath ((</>))
@@ -151,7 +152,7 @@ maxE a b = select (a .>= b) a b
 minE :: (TensorScalar a, Ord a) => Expr a -> Expr a -> Expr a
 minE a b = select (a .<= b) a b
 
-adAdamUpdateT ::
+adamStepT ::
   forall a x.
   (BenchFloat a, ADArg x) =>
   Double ->
@@ -159,16 +160,14 @@ adAdamUpdateT ::
   Double ->
   Double ->
   Expr Int64 ->
+  AdamState x ->
   x ->
-  x ->
-  x ->
-  x ->
-  (x, x, x)
-adAdamUpdateT lr b1 b2 eps =
-  adAdamUpdate (lit lr) (lit b1) (lit b2) (lit eps)
+  AdamState x
+adamStepT lr b1 b2 eps =
+  adamStep (lit lr) (lit b1) (lit b2) (lit eps)
 
-adNormT :: forall a x. (BenchFloat a, ADArg x) => x -> Expr a
-adNormT x = dToF (adNorm x)
+l2NormT :: forall a x. (BenchFloat a, ADArg x) => x -> Expr a
+l2NormT x = dToF (l2Norm x)
 
 --------------------------------------------------------------------------------
 -- 3. Benchmark Runner Configuration & Persistent CUDA Context

@@ -1,19 +1,30 @@
+{-# LANGUAGE DataKinds #-}
 {-# LANGUAGE DerivingStrategies #-}
 {-# LANGUAGE GADTs #-}
 {-# LANGUAGE LambdaCase #-}
 {-# LANGUAGE OverloadedStrings #-}
+{-# LANGUAGE RankNTypes #-}
 {-# LANGUAGE ScopedTypeVariables #-}
+{-# LANGUAGE TypeApplications #-}
 
--- | Hardware-calibrated Roofline cost models, unified tropical @(max, +)@
--- Roofline expressions (shared between concrete evaluation and branded MILP
--- epigraph constraints), and Foil-scoped static expression\/gather analyzers.
---
--- All expression summaries ('exprComputeCost', 'exprAstSize',
--- 'exprHasExpensiveOp', 'exprRegPressure', 'exprContainsReduce',
--- 'exprContainsST') delegate to the single-pass memoized Galois interpreter in
--- "Janus.Tensor.Compile.DagWalk", eliminating 6 redundant AST traversals.
+-- | Hardware-calibrated Roofline cost models, typed 'ScalarKind' metadata,
+-- tropical @(max, +)@ Roofline expressions (shared between concrete evaluation
+-- and kind-typed MILP epigraph constraints), layout classification, and
+-- Foil-scoped gather\/index analyzers.
 module Janus.Tensor.Compile.ILP.Cost
-  ( -- * Hardware-Calibrated Cost Models & Tropical Roofline Algebra
+  ( -- * Typed Scalar Kind Metadata
+    ScalarKind (..),
+    scalarKindOf,
+    parseScalarKind,
+    scalarKindTag,
+    scalarKindBytes,
+    scalarKindIsComplex,
+    scalarKindIsFP32Class,
+    scalarKindIsBool,
+    pickDominantScalarKind,
+    dominantBindingScalarKind,
+
+    -- * Hardware-Calibrated Cost Models & Tropical Roofline Algebra
     ILPCostModel (..),
     cpuILPCostModel,
     gpuILPCostModel,
@@ -28,17 +39,16 @@ module Janus.Tensor.Compile.ILP.Cost
     evalRoofline,
     emitRooflineMILP,
 
-    -- * Layout Access & ALU Penalties
-    layoutAccessPenalty,
+    -- * Layout Classification, Access & ALU Penalties
+    LayoutFlags (..),
+    classifyLayout,
     layoutAccessPenaltyBytes,
     layoutIndexAluFlops,
 
-    -- * Single-Pass Foil Expression & Gather Analyzers
+    -- * Foil Expression & Gather Analyzers
     evalSIxSafe,
-    exprComputeCost,
-    exprRegPressure,
-    exprContainsReduce,
-    exprContainsST,
+    IndexWalkPolicy (..),
+    allExprIndices,
     isPureContigViewExpr,
     ixIsSimpleVar,
     morphGatherPenalty,
@@ -47,8 +57,9 @@ module Janus.Tensor.Compile.ILP.Cost
 where
 
 import qualified Data.IntMap.Strict as IM
-import qualified Data.Map.Strict as Map
+import Data.Proxy (Proxy (..))
 import qualified Data.Text as Text
+import Foreign.Storable (Storable (sizeOf))
 import Janus.Backend.C.Hardware
   ( CPUProfile (..),
     CacheLevel (..),
@@ -69,18 +80,41 @@ import Janus.Backend.C.Hardware
     hardwareTranscFlopsFor,
     hardwareTransposeBwRatio,
   )
-import Janus.Tensor.Compile.Algebra.Lattice (MaxPlus (..))
-import Janus.Tensor.Compile.DagWalk (ExprSummary (..), analyzeExprSummary, sixEvalSizeDefault)
-import Janus.Tensor.Compile.ILP.Solver (MILPBuilder, VarId, addContVar, addRowGe, negInf, posInf)
+import Janus.Tensor.Algebra (TensorScalar (..))
+import Janus.Tensor.Compile.Cluster (SomeClusterBinding (..))
+import Janus.Tensor.Compile.DagWalk (sixEvalSizeDefault)
+import Janus.Tensor.Compile.ILP.Solver
+  ( ContVar,
+    LinExpr,
+    MILPBuilder,
+    MILPSolution,
+    addContVar,
+    addLinGe,
+    evalLinExpr,
+    linConst,
+    linSum,
+    linVar,
+    negInf,
+    posInf,
+    (.>=.),
+  )
 import Janus.Tensor.Compile.Layout
   ( InterleaveStyle (..),
     LayoutLevelSpec (..),
     PadSpec (..),
     TensorLayout (..),
     layoutInnermostUnitAxis,
+    layoutIsRowMajor,
   )
 import Janus.Tensor.Foil (binderId, nameId)
-import Janus.Tensor.IR (RawExpr (..), RawIx (..), ScalarBinOp (..), ScalarUnOp (..))
+import Janus.Tensor.IR
+  ( HExprArgs (..),
+    RawExpr (..),
+    RawIx (..),
+    RawNode,
+    ScalarBinOp (..),
+    ScalarUnOp (..),
+  )
 import Janus.Tensor.Index
   ( DimEnv,
     IxAffine (..),
@@ -92,7 +126,121 @@ import Janus.Tensor.Index
   )
 
 --------------------------------------------------------------------------------
--- 1. Hardware-Calibrated Cost Models
+-- 1. Typed Scalar Kind Metadata
+--------------------------------------------------------------------------------
+
+-- | Typed scalar element classification replacing stringly-typed @"f32"@ /
+-- @"cf64"@ / @"bool"@ checks across Cost, FusionGraph, EdgePrune, Estimate,
+-- and LoopModel.
+data ScalarKind
+  = SKFloat16
+  | SKBFloat16
+  | SKFloat32
+  | SKFloat64
+  | SKComplex32
+  | SKComplex64
+  | SKInt32
+  | SKInt64
+  | SKUInt32
+  | SKUInt64
+  | SKBool
+  | SKOther !Text.Text !Int
+  deriving stock (Eq, Ord, Show, Read)
+
+parseScalarKind :: Text.Text -> Int -> ScalarKind
+parseScalarKind tag eb = case tag of
+  "f16" -> SKFloat16
+  "bf16" -> SKBFloat16
+  "f32" -> SKFloat32
+  "f64" -> SKFloat64
+  "cf32" -> SKComplex32
+  "c32" -> SKComplex32
+  "cf64" -> SKComplex64
+  "c64" -> SKComplex64
+  "i32" -> SKInt32
+  "i64" -> SKInt64
+  "u32" -> SKUInt32
+  "u64" -> SKUInt64
+  "bool" -> SKBool
+  "" -> if eb <= 4 then SKFloat32 else SKFloat64
+  other -> SKOther other (max 1 eb)
+
+scalarKindOf :: forall a. (TensorScalar a) => Proxy a -> ScalarKind
+scalarKindOf p = parseScalarKind (scalarName p) (sizeOf (undefined :: a))
+
+scalarKindTag :: ScalarKind -> Text.Text
+scalarKindTag = \case
+  SKFloat16 -> "f16"
+  SKBFloat16 -> "bf16"
+  SKFloat32 -> "f32"
+  SKFloat64 -> "f64"
+  SKComplex32 -> "cf32"
+  SKComplex64 -> "cf64"
+  SKInt32 -> "i32"
+  SKInt64 -> "i64"
+  SKUInt32 -> "u32"
+  SKUInt64 -> "u64"
+  SKBool -> "bool"
+  SKOther t _ -> t
+
+scalarKindBytes :: ScalarKind -> Int
+scalarKindBytes = \case
+  SKFloat16 -> 2
+  SKBFloat16 -> 2
+  SKFloat32 -> 4
+  SKFloat64 -> 8
+  SKComplex32 -> 8
+  SKComplex64 -> 16
+  SKInt32 -> 4
+  SKInt64 -> 8
+  SKUInt32 -> 4
+  SKUInt64 -> 8
+  SKBool -> 1
+  SKOther _ b -> max 1 b
+
+scalarKindIsComplex :: ScalarKind -> Bool
+scalarKindIsComplex = \case
+  SKComplex32 -> True
+  SKComplex64 -> True
+  _ -> False
+
+scalarKindIsFP32Class :: ScalarKind -> Bool
+scalarKindIsFP32Class = \case
+  SKFloat16 -> True
+  SKBFloat16 -> True
+  SKFloat32 -> True
+  SKComplex32 -> True
+  SKInt32 -> True
+  SKUInt32 -> True
+  _ -> False
+
+scalarKindIsBool :: ScalarKind -> Bool
+scalarKindIsBool = (== SKBool)
+
+-- | Prefer wider numeric scalar kinds over 1-byte 'SKBool' predicates.
+pickDominantScalarKind :: ScalarKind -> ScalarKind -> ScalarKind
+pickDominantScalarKind acc cur
+  | scalarKindIsBool acc && not (scalarKindIsBool cur) = cur
+  | scalarKindIsBool cur && not (scalarKindIsBool acc) = acc
+  | scalarKindBytes cur > scalarKindBytes acc = cur
+  | otherwise = acc
+
+-- | Extract the dominant numeric 'ScalarKind' across a cluster's bindings
+-- (defaulting to 'SKFloat64' when empty or all-'SKBool').
+dominantBindingScalarKind :: [SomeClusterBinding l] -> ScalarKind
+dominantBindingScalarKind bs =
+  case bs of
+    [] -> SKFloat64
+    _ ->
+      let sk =
+            foldl'
+              (\acc (SomeClusterBinding {cbExpr = (_ :: RawExpr l a)}) -> pickDominantScalarKind acc (scalarKindOf (Proxy @a)))
+              SKBool
+              bs
+       in if scalarKindIsBool sk then SKFloat64 else sk
+
+--------------------------------------------------------------------------------
+-- 2. Hardware-Calibrated Cost Models
 --------------------------------------------------------------------------------
 
 data ILPCostModel = ILPCostModel
@@ -226,30 +374,25 @@ ilpCostModelFromHardware hw =
             }
 
 -- | Precision-aware sustained peak FLOP/s from an 'ILPCostModel'.
-icPeakFlopsFor :: ILPCostModel -> Text.Text -> Int -> Double
-icPeakFlopsFor cm elemTag elemBytes
-  | elemTag `elem` ["f32", "cf32", "c32", "i32", "u32", "f16", "bf16"] || (elemTag == "" && elemBytes <= 4) =
-      max 1.0e8 (icPeakFlopsF32 cm)
-  | otherwise =
-      max 1.0e8 (icPeakFlopsF64 cm)
+icPeakFlopsFor :: ILPCostModel -> ScalarKind -> Double
+icPeakFlopsFor cm sk
+  | scalarKindIsFP32Class sk = max 1.0e8 (icPeakFlopsF32 cm)
+  | otherwise = max 1.0e8 (icPeakFlopsF64 cm)
 
 -- | Precision-aware sustained transcendental (@exp@/@sin@/@log@) ops/s from an 'ILPCostModel'.
-icTranscFlopsFor :: ILPCostModel -> Text.Text -> Int -> Double
-icTranscFlopsFor cm elemTag elemBytes
-  | elemTag `elem` ["f32", "cf32", "c32", "f16", "bf16"] || (elemTag == "" && elemBytes <= 4) =
-      max 1.0e7 (icTranscFlopsF32 cm)
-  | otherwise =
-      max 1.0e7 (icTranscFlopsF64 cm)
+icTranscFlopsFor :: ILPCostModel -> ScalarKind -> Double
+icTranscFlopsFor cm sk = case sk of
+  SKFloat16 -> max 1.0e7 (icTranscFlopsF32 cm)
+  SKBFloat16 -> max 1.0e7 (icTranscFlopsF32 cm)
+  SKFloat32 -> max 1.0e7 (icTranscFlopsF32 cm)
+  SKComplex32 -> max 1.0e7 (icTranscFlopsF32 cm)
+  _ -> max 1.0e7 (icTranscFlopsF64 cm)
 
--- | Smooth Roofline combiner: @sqrt(T_comp^2 + T_mem^2)@ converges to exact
--- @max(T_comp, T_mem)@ in strongly compute- or memory-bound regimes and models
--- partial (~30%) overlap imperfection when compute and memory are balanced.
+-- | Smooth Roofline combiner: @sqrt(T_comp^2 + T_mem^2)@.
 smoothRoofline :: Double -> Double -> Double
 smoothRoofline tc tm = sqrt (tc * tc + tm * tm)
 
--- | Single-source-of-truth effective memory bandwidth (bytes/s) for a kernel
--- of @nElems@ elements with working set @workBytes@, shared by both Phase-1
--- costing and post-Phase-3 runtime estimation.
+-- | Single-source-of-truth effective memory bandwidth (bytes/s) for a kernel.
 effBandwidth :: HardwareProfile -> Bool -> Int -> Int -> Double
 effBandwidth hw isPar nElems workBytes =
   let wb = max 64 workBytes
@@ -273,10 +416,12 @@ effBandwidth hw isPar nElems workBytes =
            in max 1.0e8 (fullBw * occ)
 
 -- | Single-source-of-truth effective @(standardFlopsPerSec, transcOpsPerSec)@
--- compute peaks for a kernel, shared by costing and estimation.
-effComputePeaks :: HardwareProfile -> Bool -> Int -> Text.Text -> Int -> Bool -> Bool -> (Double, Double)
-effComputePeaks hw isPar nElems elemTag elemBytes isContract hasWhile =
-  let basePeak = max 1.0e7 (hardwarePeakFlopsFor hw elemTag elemBytes)
+-- compute peaks for a kernel.
+effComputePeaks :: HardwareProfile -> Bool -> Int -> ScalarKind -> Bool -> Bool -> (Double, Double)
+effComputePeaks hw isPar nElems sk isContract hasWhile =
+  let elemTag = scalarKindTag sk
+      elemBytes = scalarKindBytes sk
+      basePeak = max 1.0e7 (hardwarePeakFlopsFor hw elemTag elemBytes)
       baseTr = max 1.0e6 (hardwareTranscFlopsFor hw elemTag elemBytes)
    in case hw of
         HWProfileGPU gp ->
@@ -301,55 +446,71 @@ effComputePeaks hw isPar nElems elemTag elemBytes isContract hasWhile =
            in (max 1.0e6 (basePeak / (coreDiv * simdDiv)), max 1.0e6 (baseTr / coreDiv))
 
 --------------------------------------------------------------------------------
--- 2. Unified Tropical `(max, +)` Roofline Algebra
+-- 3. Unified Tropical `(max, +)` Roofline Algebra
 --------------------------------------------------------------------------------
 
--- | Shared tropical @(max, +)@ Roofline expression algebra over linear terms.
--- Interpreted identically into concrete 'Double' costs ('evalRoofline') and
--- exact branded MILP epigraph constraints ('emitRooflineMILP').
 data RooflineExpr s
   = RoofConst !Double
-  | RoofLinear ![(VarId s, Double)] !Double
+  | RoofLinear !(LinExpr s)
   | RoofMax ![RooflineExpr s]
   | RoofAdd ![RooflineExpr s]
   deriving stock (Eq, Show)
 
--- | Concrete tropical evaluation of a 'RooflineExpr' given variable values.
-evalRoofline :: (VarId s -> Double) -> RooflineExpr s -> Double
-evalRoofline valOf = \case
+-- | Concrete tropical evaluation of a 'RooflineExpr' under a solved 'MILPSolution'.
+evalRoofline :: MILPSolution s -> RooflineExpr s -> Double
+evalRoofline sol = \case
   RoofConst c -> c
-  RoofLinear ts c -> c + sum [w * valOf v | (v, w) <- ts]
+  RoofLinear e -> evalLinExpr sol e
   RoofMax [] -> 0.0
-  RoofMax xs -> maximum (map (evalRoofline valOf) xs)
-  RoofAdd xs -> sum (map (evalRoofline valOf) xs)
+  RoofMax xs -> maximum (map (evalRoofline sol) xs)
+  RoofAdd xs -> sum (map (evalRoofline sol) xs)
 
 -- | Emit exact linear epigraph constraints for a 'RooflineExpr' in a branded
 -- 'MILPBuilder s', returning the continuous variable representing its value.
--- Uses unbounded lower\/upper bounds so negative linear\/constant expressions
--- satisfy @evalRoofline == emitRooflineMILP@ exactly.
-emitRooflineMILP :: Double -> RooflineExpr s -> MILPBuilder s (VarId s)
+emitRooflineMILP :: Double -> RooflineExpr s -> MILPBuilder s (ContVar s)
 emitRooflineMILP objWeight expr = do
   outV <- addContVar negInf posInf objWeight
   constrainGe outV expr
   pure outV
   where
-    constrainGe :: VarId s -> RooflineExpr s -> MILPBuilder s ()
+    constrainGe :: ContVar s -> RooflineExpr s -> MILPBuilder s ()
     constrainGe target = \case
-      RoofConst c -> addRowGe [(target, 1.0)] c
-      RoofLinear ts c -> addRowGe ((target, 1.0) : [(v, negate w) | (v, w) <- ts]) c
-      RoofMax [] -> addRowGe [(target, 1.0)] 0.0
+      RoofConst c -> addLinGe (linVar target) c
+      RoofLinear e -> linVar target .>=. e
+      RoofMax [] -> linVar target .>=. linConst 0.0
       RoofMax xs -> mapM_ (constrainGe target) xs
       RoofAdd xs -> do
         childVars <- mapM (emitRooflineMILP 0.0) xs
-        addRowGe ((target, 1.0) : [(cv, -1.0) | cv <- childVars]) 0.0
+        linVar target .>=. linSum (map linVar childVars)
 
 --------------------------------------------------------------------------------
--- 3. Layout Access & Addressing ALU Penalties
+-- 4. Layout Classification, Access & Addressing ALU Penalties
 --------------------------------------------------------------------------------
 
-layoutAccessPenalty :: HardwareProfile -> [Int] -> TensorLayout -> Maybe Int -> Double
-layoutAccessPenalty hw dims lay mPrefAxis =
-  layoutAccessPenaltyBytes hw 8 dims lay mPrefAxis
+data LayoutFlags = LayoutFlags
+  { lfIsNonRow :: !Bool,
+    lfIsCompactStruct :: !Bool,
+    lfIsTiled :: !Bool,
+    lfIsStrided :: !Bool
+  }
+  deriving stock (Eq, Show)
+
+classifyLayout :: Int -> TensorLayout -> LayoutFlags
+classifyLayout d lay =
+  LayoutFlags
+    { lfIsNonRow = not (layoutIsRowMajor d lay),
+      lfIsCompactStruct = case lay of
+        LayoutPackedTriangular {} -> True
+        LayoutDiagonal {ldBand = Just _} -> True
+        _ -> False,
+      lfIsTiled = case lay of
+        LayoutTiled {} -> True
+        LayoutHierarchical {} -> True
+        _ -> False,
+      lfIsStrided = case lay of
+        LayoutStrided {} -> True
+        _ -> False
+    }
 
 layoutAccessPenaltyBytes :: HardwareProfile -> Int -> [Int] -> TensorLayout -> Maybe Int -> Double
 layoutAccessPenaltyBytes hw elemBytes dims lay mPrefAxis =
@@ -404,8 +565,6 @@ layoutAccessPenaltyBytes hw elemBytes dims lay mPrefAxis =
           case mPrefAxis of
             Just p | p == ax -> 1.0
             _ ->
-              -- Interleaving a non-innermost axis puts stride-W on the innermost
-              -- logical axis, breaking GPU warp coalescing and CPU SIMD.
               case hw of
                 HWProfileCPU _ -> max 1.55 (rowMultiAxisPen + nonStridedSimdPen)
                 HWProfileGPU _ -> max 2.20 (rowMultiAxisPen + nonStridedSimdPen)
@@ -448,32 +607,73 @@ layoutIndexAluFlops = \case
     case ls of
       [] -> 0.0
       _ ->
-        -- Each level's llLevelLayout is evaluated once per tile of volume
-        -- product(llTileExtents l) (1 for the leaf level with empty extents).
         let levelVols = map (max 1 . product . map snd . llTileExtents) ls
          in 0.5 + sum [layoutIndexAluFlops (llLevelLayout l) / fromIntegral vol | (l, vol) <- zip ls levelVols]
 
 --------------------------------------------------------------------------------
--- 4. Single-Pass Foil Expression & Gather Analyzers (Backed by `DagWalk`)
+-- 5. Foil Expression & Gather Analyzers
 --------------------------------------------------------------------------------
 
 evalSIxSafe :: Int -> DimEnv -> SIx i -> Int
 evalSIxSafe = sixEvalSizeDefault
 
-exprRegPressure :: RawExpr n a -> Int
-exprRegPressure e =
-  case esRegPressure (analyzeExprSummary Map.empty e) of
-    NegInf -> 1
-    MaxPlus r -> max 1 r
+-- | Policy controlling how 'allExprIndices' handles nested reduction / ST /
+-- guarded-affine constructs.
+data IndexWalkPolicy = IndexWalkPolicy
+  { iwpAllowReduce :: !(Int -> Bool), -- ^ Given reducer binder ID, whether to descend (False = reject)
+    iwpAllowSTReads :: !Bool
+  }
 
-exprComputeCost :: DimEnv -> RawExpr n a -> Double
-exprComputeCost dEnv e = esFlops (analyzeExprSummary dEnv e)
+-- | Shared Foil-safe universal predicate over every 'EIndex' occurrence inside
+-- a 'RawExpr' (replaces duplicated 60-line AST walkers in row-local and
+-- assoc-scan-unpack checks).
+allExprIndices ::
+  IndexWalkPolicy ->
+  (forall m j c. (TensorScalar c) => RawNode m j c -> RawIx m j -> Bool) ->
+  RawExpr n a ->
+  Bool
+allExprIndices pol checkIdx = goE
+  where
+    goIx :: forall m k. RawIx m k -> Bool
+    goIx = \case
+      RIxPair a b -> goIx a && goIx b
+      RIxFst a -> goIx a
+      RIxSnd a -> goIx a
+      RIxInL _ a -> goIx a
+      RIxInR _ b -> goIx b
+      RIxTag _ a -> goIx a
+      RIxUntag a -> goIx a
+      RIxApplyIso _ a -> goIx a
+      RIxApplyPrism _ a -> goIx a
+      RIxFromOrd _ e' -> goE e'
+      _ -> True
 
-exprContainsReduce :: RawExpr n a -> Bool
-exprContainsReduce e = esHasReduce (analyzeExprSummary Map.empty e)
+    goH :: forall m ts. HExprArgs m ts -> Bool
+    goH HANil = True
+    goH (HACons e' r) = goE e' && goH r
 
-exprContainsST :: RawExpr n a -> Bool
-exprContainsST e = esHasRunST (analyzeExprSummary Map.empty e)
+    goE :: forall m c. RawExpr m c -> Bool
+    goE = \case
+      EOrd _ ix -> goIx ix
+      EUnOp _ _ x -> goE x
+      EBinOp _ _ x y -> goE x && goE y
+      ECmp _ _ x y -> goE x && goE y
+      ESelect _ c t f -> goE c && goE t && goE f
+      EIf _ c t f -> goE c && goE t && goE f
+      ELet _ _ r bd -> goE r && goE bd
+      ECast _ x -> goE x
+      ERealPart _ x -> goE x
+      EImagPart _ x -> goE x
+      EMkComplex _ r im -> goE r && goE im
+      EIndex _ sNode ix -> goIx ix && checkIdx sNode ix
+      EReduce _ _ _ b bd -> iwpAllowReduce pol (binderId b) && goE bd
+      EScalarPrim _ _ args -> goH args
+      EAnnotate _ _ x -> goE x
+      EReadSTRef {} -> iwpAllowSTReads pol
+      EReadMTab {} -> iwpAllowSTReads pol
+      EGuardedAffine {} -> False
+      ERunSTScalar {} -> False
+      _ -> True
 
 isPureContigViewExpr :: Int -> RawExpr n a -> Bool
 isPureContigViewExpr lv = \case

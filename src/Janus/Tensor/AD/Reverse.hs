@@ -46,27 +46,19 @@ module Janus.Tensor.AD.Reverse
     shiftRev,
     resetRev,
 
-    -- * Staged Whole-Tensor IR Reverse Mode (Pure `Tab` / `Expr` / HKD Functions)
+    -- * Staged Whole-Tensor IR Reverse Mode (Pure `Tab` / `Expr` / Generic Record Functions)
     vjp,
-    vjpF,
     vjpWith,
-    vjpWithF,
     vjpScalar,
-    vjpScalarF,
     vjpScalarWith,
     grad,
-    gradF,
     gradWith,
-    gradWithF,
     gradScalar,
     valueAndGrad,
-    valueAndGradF,
     valueAndGradWith,
-    valueAndGradWithF,
     vjp2,
     grad2,
     jacobianRev,
-    jacobianRevF,
 
     -- * Joint Multi-Output Primal + Gradient Runners (Shared Forward Pass + Checkmate!)
     runValueAndGradIO,
@@ -75,11 +67,6 @@ module Janus.Tensor.AD.Reverse
     runValueAndGradCUDAIO,
     runValueAndGradCUDADejaFu,
     showValueAndGradCUDAWithLaunch,
-    runValueAndGradFIO,
-    runValueAndGradFC,
-    runValueAndGradFCUDA,
-    runValueAndGradFCUDAIO,
-    runValueAndGradFCUDADejaFu,
 
     -- * Polymorphic Value-Level `Rev s a` (1803.10228 + Rank-2 Scoped Callbacks)
     Rev (..),
@@ -103,14 +90,13 @@ where
 
 import Control.Monad (foldM, forM_, when)
 import Control.Monad.ST (ST, runST)
-import Control.Monad.State.Strict (State, evalState, evalStateT, execState, get, gets, modify', put, runState)
+import Control.Monad.State.Strict (State, evalStateT, execState, get, gets, modify', put, runState)
 import Control.Monad.Trans.Class (MonadTrans (..))
 import Control.Monad.Trans.Cont (ContT (..), evalContT)
 import qualified Data.ByteString as BS
 import Data.Complex (Complex)
 import Data.Foldable (toList, traverse_)
 import Data.Functor.Product (Product (..))
-import Data.HKD (FFunctor (..), FTraversable (..))
 import Data.IORef (IORef, modifyIORef', newIORef, readIORef, writeIORef)
 import Data.Int (Int64)
 import qualified Data.IntMap.Strict as IM
@@ -138,7 +124,6 @@ import Janus.Tensor.AD.Algebra
   )
 import Janus.Tensor.AD.Forward
   ( adCollectInputNames,
-    adSubstInputs,
     adSubstInputsT,
     collectInputNamesNode,
     freshADInputName,
@@ -149,19 +134,14 @@ import Janus.Tensor.AD.Forward
   )
 import Janus.Tensor.AD.HKD
   ( ADArg (..),
-    ADVal (..),
-    HostVal (..),
-    JacBlock (..),
-    JacRow (..),
     SomeTNodeAny (..),
     adExtractGrads,
-    adMkSymbolic,
     adMkSymbolicT,
     adRebuildFromTNodes,
     adToNodes,
-    adToSomeRawNodes,
     zipWithChecked,
   )
+import Janus.Tensor.Pack (PackElem, PackIx, TensorHomPack (..))
 import Janus.Tensor.AD.Types
   ( ADConfig (..),
     ADScalar (..),
@@ -216,7 +196,7 @@ import Janus.Tensor.Compile.ILP (SomeRawNode (..))
 import Janus.Tensor.Custom (HExprs (..), HShapes (..), KernelPrimSpec (..), ScalarPrimSpec (..), outIdxInt)
 import qualified Janus.Tensor.Custom as Custom
 import Janus.Tensor.DSL
-  ( IxExpr (IxOrd, IxPair, IxUnit),
+  ( IxExpr (IxOrd, IxPair),
     forIx,
     inputTab,
     ixOrd,
@@ -393,7 +373,6 @@ import Janus.Tensor.Index
   )
 import Janus.Tensor.Lower.CPU
   ( CompileConfig,
-    HostInputMap,
     SomeHostOutput,
     bindHostInput,
     emptyHostInputs,
@@ -4512,7 +4491,7 @@ backpropSTExprMDAG sc outerBars letVals letBars expr0 cot0
 
 -- | Vector-Jacobian product @(f(x), J_f(x)^T * dy)@ with custom 'ADConfig'
 -- over any structured 'ADArg's ('Tab', 'Expr', 'FTraversable' HKD records
--- @t ADVal@, tuples, 'V2'\/'V3'\/'V4', lists, 'Maybe').
+-- plain 'GHC.Generics.Generic' records, tuples, 'V2'\/'V3'\/'V4', lists, 'Maybe').
 vjpWith ::
   forall x y.
   (ADArg x, ADArg y) =>
@@ -4538,17 +4517,6 @@ vjpWith cfg f x dy =
       barX = adSubstInputsT replMap barX0
    in (pOut, barX)
 
--- | Direct 'FTraversable'-constrained 'vjpWith' on HKD records.
-vjpWithF ::
-  forall t u.
-  (FTraversable t, FTraversable u) =>
-  ADConfig ->
-  (t ADVal -> u ADVal) ->
-  t ADVal ->
-  u ADVal ->
-  (u ADVal, t ADVal)
-vjpWithF = vjpWith
-
 -- | Vector-Jacobian product @(f(x), J_f(x)^T * dy)@ for any pure Tensor DSL
 -- function @f :: x -> y@ over structured 'ADArg's.
 vjp ::
@@ -4559,16 +4527,6 @@ vjp ::
   y ->
   (y, x)
 vjp = vjpWith defaultADConfig
-
--- | Direct 'FTraversable'-constrained 'vjp' on HKD records.
-vjpF ::
-  forall t u.
-  (FTraversable t, FTraversable u) =>
-  (t ADVal -> u ADVal) ->
-  t ADVal ->
-  u ADVal ->
-  (u ADVal, t ADVal)
-vjpF = vjp
 
 vjpScalarWith ::
   forall x a.
@@ -4589,16 +4547,6 @@ vjpScalar ::
   (Expr a, x)
 vjpScalar = vjpWith defaultADConfig
 
--- | Direct 'FTraversable'-constrained scalar-output VJP on HKD records.
-vjpScalarF ::
-  forall t a.
-  (FTraversable t, TensorScalar a, Floating a, Show a) =>
-  (t ADVal -> Expr a) ->
-  t ADVal ->
-  Expr a ->
-  (Expr a, t ADVal)
-vjpScalarF = vjpScalar
-
 -- | Value and gradient @(f(x), nabla f(x))@ with custom 'ADConfig' over any
 -- structured 'ADArg'.
 valueAndGradWith ::
@@ -4610,16 +4558,6 @@ valueAndGradWith ::
   (Expr a, x)
 valueAndGradWith cfg f x = vjpScalarWith cfg f x 1
 
--- | Direct 'FTraversable'-constrained 'valueAndGradWith' on HKD records.
-valueAndGradWithF ::
-  forall t a.
-  (FTraversable t, TensorScalar a, Floating a, Show a) =>
-  ADConfig ->
-  (t ADVal -> Expr a) ->
-  t ADVal ->
-  (Expr a, t ADVal)
-valueAndGradWithF = valueAndGradWith
-
 -- | Value and gradient @(f(x), nabla f(x))@ of a pure scalar-valued tensor
 -- function over any structured 'ADArg'.
 valueAndGrad ::
@@ -4629,15 +4567,6 @@ valueAndGrad ::
   x ->
   (Expr a, x)
 valueAndGrad = valueAndGradWith defaultADConfig
-
--- | Direct 'FTraversable'-constrained 'valueAndGrad' on HKD records.
-valueAndGradF ::
-  forall t a.
-  (FTraversable t, TensorScalar a, Floating a, Show a) =>
-  (t ADVal -> Expr a) ->
-  t ADVal ->
-  (Expr a, t ADVal)
-valueAndGradF = valueAndGrad
 
 -- | Gradient @nabla f(x)@ with custom 'ADConfig' over any structured 'ADArg'.
 gradWith ::
@@ -4649,21 +4578,11 @@ gradWith ::
   x
 gradWith cfg f x = snd (valueAndGradWith cfg f x)
 
--- | Direct 'FTraversable'-constrained 'gradWith' on HKD records.
-gradWithF ::
-  forall t a.
-  (FTraversable t, TensorScalar a, Floating a, Show a) =>
-  ADConfig ->
-  (t ADVal -> Expr a) ->
-  t ADVal ->
-  t ADVal
-gradWithF = gradWith
-
 -- | Gradient @nabla f(x)@ of a pure scalar-valued tensor function over any
--- structured 'ADArg' ('Tab', 'Expr', 'FTraversable' HKD records @t ADVal@,
--- tuples, 'V2'\/'V3'\/'V4', lists, 'Maybe'). Output has the exact same type
--- @x@, composing freely with 'jvp', 'vjp', 'grad', 'forwardLaplacian', and
--- 'ihvp'!
+-- structured 'ADArg' ('Tab', 'Expr', plain 'GHC.Generics.Generic' records,
+-- tuples, '(:&:)', 'V2'\/'V3'\/'V4', lists, 'Maybe', etc.). Output has the
+-- exact same type @x@, composing freely with 'jvp', 'vjp', 'grad',
+-- 'forwardLaplacian', and 'ihvp'!
 grad ::
   forall x a.
   (ADArg x, TensorScalar a, Floating a, Show a) =>
@@ -4671,15 +4590,6 @@ grad ::
   x ->
   x
 grad = gradWith defaultADConfig
-
--- | Direct 'FTraversable'-constrained 'grad' on HKD records.
-gradF ::
-  forall t a.
-  (FTraversable t, TensorScalar a, Floating a, Show a) =>
-  (t ADVal -> Expr a) ->
-  t ADVal ->
-  t ADVal
-gradF = grad
 
 -- | Scalar-to-scalar reverse-mode derivative @f'(x)@.
 gradScalar ::
@@ -4711,7 +4621,7 @@ grad2 ::
 grad2 f x y = grad (\(a, b) -> f a b) (x, y)
 
 -- | Scoped single-input replacement for substituting an open 'RawNode n' into a
--- 'RawNode n' (used by dynamic-axis 'jacobianRev' / 'jacobianRevF' without
+-- 'RawNode n' (used by dynamic-axis 'jacobianRev' without
 -- leaking HOAS loop variables out of their Foil scope).
 substOneInputScoped ::
   forall n j a k b.
@@ -4878,167 +4788,21 @@ jacobianRev f x =
                   gAtJ = substOneInputScoped nmC (six @j) cotBasis (sinkClosedNode gSym)
                in mkIndex gAtJ iIxR
 
--- | Structured reverse-mode block Jacobian @u (JacRow t)@ for any pure HKD
--- function @f :: t ADVal -> u ADVal@ (sweeping unit cotangents over each
--- output leaf; O(1) reverse pass per scalar output leaf!).
-jacobianRevF ::
-  forall t u.
-  (FTraversable t, FTraversable u) =>
-  (t ADVal -> u ADVal) ->
-  t ADVal ->
-  u (JacRow t)
-jacobianRevF f x =
-  let used0 = adCollectInputNames x
-      (symX, namedX) = adMkSymbolic "__ad_jrvf_x" used0 x
-      inNms = map fst namedX
-      replMap = Map.fromList namedX
-      used1 = inNms <> used0
-      ySym = f symX
-   in ffmap (buildRow used1 inNms replMap) ySym
-  where
-    buildRow ::
-      [Text.Text] ->
-      [Text.Text] ->
-      Map.Map Text.Text SomeRawNodeAny ->
-      ADVal a ->
-      JacRow t a
-    buildRow used1 inNms replMap (ADTab (yTab :: Tab j (Expr b))) =
-      let yNode = buildNode (materialize yTab)
-          shJ = six @j
-          nmC = freshADInputName "__ad_jrvf_c" used1
-          cotSym = buildNode (materialize (inputTab @j @b nmC))
-          (_, gradsSym) = vjpNodeHeteroWith defaultADConfig yNode cotSym
-       in case sixStaticSize shJ of
-            Just m ->
-              let oneHot r =
-                    withFresh emptyScope $ \b _ ->
-                      mkFor shJ b (mkSelect (mkCmp CEq (mkOrd (RIxVar (nameOf b) shJ)) (mkLit (fromIntegral r :: Int64))) (mkLit 1) (mkLit 0)) :: RawNode VoidS j b
-                  blocks = evalState (ftraverse (buildStaticBlock @j @b nmC m oneHot replMap gradsSym) x) inNms
-               in JacRowTab blocks
-            Nothing ->
-              let blocks = evalState (ftraverse (buildDynBlock @j @b nmC replMap gradsSym) x) inNms
-               in JacRowTab blocks
-    buildRow _ inNms replMap (ADExpr (yExpr :: Expr b)) =
-      let yNode = buildNode (materialize (forIx @IxUnit (const yExpr)))
-          oneCot = withFresh emptyScope $ \b _ -> mkFor SIxUnit b (mkLit (1 :: b))
-          (_, grads0) = vjpNodeHeteroWith defaultADConfig yNode oneCot
-          gRaw = adExtractGrads grads0 inNms x
-          gClosed = adSubstInputs replMap gRaw
-       in JacRowExpr gClosed
-
-    buildStaticBlock ::
-      forall j b a.
-      (IxSet j, TensorScalar b, Floating b, Show b) =>
-      Text.Text ->
-      Int ->
-      (Int -> RawNode VoidS j b) ->
-      Map.Map Text.Text SomeRawNodeAny ->
-      Map.Map Text.Text SomeRawNodeAny ->
-      ADVal a ->
-      State [Text.Text] (JacBlock j b a)
-    buildStaticBlock nmC m oneHot replMap gradsSym leaf = do
-      nms <- get
-      let (nmI, rest) = case nms of
-            (h : tl) -> (h, tl)
-            [] -> error "jacobianRevF: internal input name underflow"
-      put rest
-      let getRowTab ::
-            forall i s.
-            (IxSet i, TensorScalar s, Floating s, Show s) =>
-            Int ->
-            Tab i (Expr b)
-          getRowTab r =
-            case Map.lookup nmI gradsSym of
-              Just (SomeRawNodeAny sh' (gN :: RawNode VoidS i' sb))
-                | Just Refl <- eqT @b @sb,
-                  Just Refl <- eqSIx (six @i) sh' ->
-                    let gClosed = substInputNodeHetero (Map.insert nmC (SomeRawNodeAny (six @j) (oneHot r)) replMap) gN
-                     in rawNodeToTab gClosed
-              _ -> rawNodeToTab (zeroRawNode (six @i))
-      case leaf of
-        ADTab (_ :: Tab i (Expr s)) ->
-          let rows = [getRowTab @i @s r | r <- [0 .. m - 1]]
-              blk =
-                forIx @(IxProd j i) $ \(IxPair jIx iIx) ->
-                  let jOrd = ixOrd jIx
-                   in foldr
-                        (\(r, rowTab) acc -> select (jOrd .== lit (fromIntegral r :: Int64)) (rowTab ! iIx) acc)
-                        0
-                        (zip [0 :: Int ..] rows)
-           in pure (JacBlockTab blk)
-        ADExpr (_ :: Expr s) ->
-          let rows = [getRowTab @IxUnit @s r ! IxUnit | r <- [0 .. m - 1]]
-              blk =
-                forIx @j $ \jIx ->
-                  let jOrd = ixOrd jIx
-                   in foldr
-                        (\(r, v) acc -> select (jOrd .== lit (fromIntegral r :: Int64)) v acc)
-                        0
-                        (zip [0 :: Int ..] rows)
-           in pure (JacBlockExpr blk)
-
-    buildDynBlock ::
-      forall j b a.
-      (IxSet j, TensorScalar b, Floating b, Show b) =>
-      Text.Text ->
-      Map.Map Text.Text SomeRawNodeAny ->
-      Map.Map Text.Text SomeRawNodeAny ->
-      ADVal a ->
-      State [Text.Text] (JacBlock j b a)
-    buildDynBlock nmC replMap gradsSym leaf = do
-      nms <- get
-      let (nmI, rest) = case nms of
-            (h : tl) -> (h, tl)
-            [] -> error "jacobianRevF: internal input name underflow"
-      put rest
-      case leaf of
-        ADTab (_ :: Tab i (Expr s)) ->
-          let blk = case Map.lookup nmI gradsSym of
-                Just (SomeRawNodeAny sh' (gN :: RawNode VoidS i' sb))
-                  | Just Refl <- eqT @b @sb,
-                    Just Refl <- eqSIx (six @i) sh' ->
-                      let gClosed = substInputNodeHetero replMap gN
-                       in forIx @(IxProd j i) $ \(IxPair jIx iIx) ->
-                            mkExprOpen $ \sc ->
-                              let jIxR = evalIxExpr sc jIx
-                                  iIxR = evalIxExpr sc iIx
-                                  cotBasis = withFresh sc $ \bk _ ->
-                                    mkFor (six @j) bk (mkSelect (mkCmp CEq (mkOrd (RIxVar (nameOf bk) (six @j))) (mkOrd (sinkIx jIxR))) (mkLit (1 :: b)) (mkLit (0 :: b)))
-                                  gAtJ = substOneInputScoped nmC (six @j) cotBasis (sinkClosedNode gClosed)
-                               in mkIndex gAtJ iIxR
-                _ -> forIx @(IxProd j i) (const 0)
-           in pure (JacBlockTab blk)
-        ADExpr (_ :: Expr s) ->
-          let blk = case Map.lookup nmI gradsSym of
-                Just (SomeRawNodeAny sh' (gN :: RawNode VoidS i' sb))
-                  | Just Refl <- eqT @b @sb,
-                    Just Refl <- eqSIx SIxUnit sh' ->
-                      let gClosed = substInputNodeHetero replMap gN
-                       in forIx @j $ \jIx ->
-                            mkExprOpen $ \sc ->
-                              let jIxR = evalIxExpr sc jIx
-                                  cotBasis = withFresh sc $ \bk _ ->
-                                    mkFor (six @j) bk (mkSelect (mkCmp CEq (mkOrd (RIxVar (nameOf bk) (six @j))) (mkOrd (sinkIx jIxR))) (mkLit (1 :: b)) (mkLit (0 :: b)))
-                                  gAtJ = substOneInputScoped nmC (six @j) cotBasis (sinkClosedNode gClosed)
-                               in mkIndex gAtJ (RIxConst 0 SIxUnit)
-                _ -> forIx @j (const 0)
-           in pure (JacBlockExpr blk)
-
 --------------------------------------------------------------------------------
 -- 4. Joint Multi-Output Primal + Gradient Runners (Shared Forward Pass + Checkmate!)
 --------------------------------------------------------------------------------
 
 buildJointValueAndGradNodes ::
-  forall i a.
-  (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
+  forall p a.
+  (a ~ PackElem p, TensorHomPack a p, ADArg p, TensorScalar a, Floating a, Ord a, Show a) =>
   ADConfig ->
-  (Tab i (Expr a) -> Expr a) ->
+  (p -> Expr a) ->
   [SomeRawNode]
 buildJointValueAndGradNodes cfg f =
-  let xTab = inputTab @i @a "__vg_x"
-      (valE, gradTab) = valueAndGradWith cfg f xTab
+  let xFlat = inputTab @(PackIx a p) @a "__vg_x"
+      (valE, gradP) = valueAndGradWith cfg f (unpackTab @a xFlat)
       valNode = buildNode (materialize (forIx @IxUnit (\_ -> valE)))
-      gradNode = buildNode (materialize gradTab)
+      gradNode = buildNode (materialize (packTab @a gradP))
    in [SomeRawNode valNode, SomeRawNode gradNode]
 
 unwrapVec :: forall a. (TensorScalar a) => SomeHostOutput -> VS.Vector a
@@ -5048,18 +4812,19 @@ unwrapVec o =
     Nothing -> error "runValueAndGrad: scalar output type mismatch"
 
 -- | Execute primal value and gradient together in a single fused multi-output
--- ILP / Checkmate-rematerialized pass on the IO oracle backend.
+-- ILP / Checkmate-rematerialized pass on the IO oracle backend. Works on plain
+-- @Tab i (Expr a)@, tuples, and any 'GHC.Generics.Generic' parameter record.
 runValueAndGradIO ::
-  forall i a.
-  (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
+  forall p a.
+  (a ~ PackElem p, TensorHomPack a p, ADArg p, TensorScalar a, Floating a, Ord a, Show a) =>
   CompileConfig ->
   DimEnv ->
-  (Tab i (Expr a) -> Expr a) ->
+  (p -> Expr a) ->
   VS.Vector a ->
   IO (a, VS.Vector a)
 runValueAndGradIO cfg dEnv f xVec = do
   let nodes = buildJointValueAndGradNodes defaultADConfig f
-      hIn = bindHostInput @i "__vg_x" xVec emptyHostInputs
+      hIn = bindHostInput @(PackIx a p) "__vg_x" xVec emptyHostInputs
   outs <- evalMultiTensorIO cfg dEnv hIn nodes
   case outs of
     [vOut, gOut] ->
@@ -5071,17 +4836,17 @@ runValueAndGradIO cfg dEnv f xVec = do
 -- | Execute primal value and gradient together in a single fused multi-output
 -- Argobots C pass (supports 'withMemoryBudget' Checkmate MILP rematerialization!).
 runValueAndGradC ::
-  forall i a.
-  (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
+  forall p a.
+  (a ~ PackElem p, TensorHomPack a p, ADArg p, TensorScalar a, Floating a, Ord a, Show a) =>
   CBuildConfig ->
   CompileConfig ->
   DimEnv ->
-  (Tab i (Expr a) -> Expr a) ->
+  (p -> Expr a) ->
   VS.Vector a ->
   IO (a, VS.Vector a)
 runValueAndGradC bCfg cfg dEnv f xVec = do
   let nodes = buildJointValueAndGradNodes defaultADConfig f
-      hIn = bindHostInput @i "__vg_x" xVec emptyHostInputs
+      hIn = bindHostInput @(PackIx a p) "__vg_x" xVec emptyHostInputs
   outs <- evalMultiTensorC bCfg cfg dEnv hIn nodes
   case outs of
     [vOut, gOut] ->
@@ -5093,17 +4858,17 @@ runValueAndGradC bCfg cfg dEnv f xVec = do
 -- | Execute primal value and gradient together in a single fused multi-output
 -- native CUDA GPU pass.
 runValueAndGradCUDA ::
-  forall i a.
-  (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
+  forall p a.
+  (a ~ PackElem p, TensorHomPack a p, ADArg p, TensorScalar a, Floating a, Ord a, Show a) =>
   CBuildConfig ->
   CUDACompileConfig ->
   DimEnv ->
-  (Tab i (Expr a) -> Expr a) ->
+  (p -> Expr a) ->
   VS.Vector a ->
   IO (a, VS.Vector a)
 runValueAndGradCUDA bCfg cfg dEnv f xVec = do
   let nodes = buildJointValueAndGradNodes defaultADConfig f
-      hIn = bindHostInput @i "__vg_x" xVec emptyHostInputs
+      hIn = bindHostInput @(PackIx a p) "__vg_x" xVec emptyHostInputs
   outs <- evalMultiTensorCUDA bCfg cfg dEnv hIn nodes
   case outs of
     [vOut, gOut] ->
@@ -5115,11 +4880,11 @@ runValueAndGradCUDA bCfg cfg dEnv f xVec = do
 -- | Render native CUDA kernels and launch configurations for a joint
 -- value-and-gradient computation.
 showValueAndGradCUDAWithLaunch ::
-  forall i a.
-  (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
+  forall p a.
+  (a ~ PackElem p, TensorHomPack a p, ADArg p, TensorScalar a, Floating a, Ord a, Show a) =>
   CUDACompileConfig ->
   DimEnv ->
-  (Tab i (Expr a) -> Expr a) ->
+  (p -> Expr a) ->
   [(CUlaunchConfig, Maybe (Int, Int), String)]
 showValueAndGradCUDAWithLaunch cfg dEnv f =
   let nodes = buildJointValueAndGradNodes defaultADConfig f
@@ -5128,16 +4893,16 @@ showValueAndGradCUDAWithLaunch cfg dEnv f =
 -- | Execute primal value and gradient together in a single fused multi-output
 -- CUDAIO pass.
 runValueAndGradCUDAIO ::
-  forall i a.
-  (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
+  forall p a.
+  (a ~ PackElem p, TensorHomPack a p, ADArg p, TensorScalar a, Floating a, Ord a, Show a) =>
   CUDACompileConfig ->
   DimEnv ->
-  (Tab i (Expr a) -> Expr a) ->
+  (p -> Expr a) ->
   VS.Vector a ->
   IO (a, VS.Vector a)
 runValueAndGradCUDAIO cfg dEnv f xVec = do
   let nodes = buildJointValueAndGradNodes defaultADConfig f
-      hIn = bindHostInput @i "__vg_x" xVec emptyHostInputs
+      hIn = bindHostInput @(PackIx a p) "__vg_x" xVec emptyHostInputs
   outs <- evalMultiTensorCUDAIO cfg dEnv hIn nodes
   case outs of
     [vOut, gOut] ->
@@ -5149,16 +4914,16 @@ runValueAndGradCUDAIO cfg dEnv f xVec = do
 -- | Execute primal value and gradient together in a single fused multi-output
 -- CUDADejaFu concurrency-verified pass.
 runValueAndGradCUDADejaFu ::
-  forall i a.
-  (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
+  forall p a.
+  (a ~ PackElem p, TensorHomPack a p, ADArg p, TensorScalar a, Floating a, Ord a, Show a) =>
   CUDACompileConfig ->
   DimEnv ->
-  (Tab i (Expr a) -> Expr a) ->
+  (p -> Expr a) ->
   VS.Vector a ->
   IO (Either Condition (a, VS.Vector a), Trace)
 runValueAndGradCUDADejaFu cfg dEnv f xVec = do
   let nodes = buildJointValueAndGradNodes defaultADConfig f
-      hIn = bindHostInput @i "__vg_x" xVec emptyHostInputs
+      hIn = bindHostInput @(PackIx a p) "__vg_x" xVec emptyHostInputs
   (eOuts, tr) <- evalMultiTensorCUDADejaFu cfg dEnv hIn nodes
   pure
     ( fmap
@@ -5169,155 +4934,6 @@ runValueAndGradCUDADejaFu cfg dEnv f xVec = do
         eOuts,
       tr
     )
-
-buildJointValueAndGradF ::
-  forall t a.
-  (FTraversable t, TensorScalar a, Floating a, Ord a, Show a) =>
-  ADConfig ->
-  (t ADVal -> Expr a) ->
-  t HostVal ->
-  (HostInputMap, [SomeRawNode])
-buildJointValueAndGradF cfg f xHost =
-  let (symX, (_, hIn)) = runState (ftraverse bindLeaf xHost) (0 :: Int, emptyHostInputs)
-      (valE, gradT) = valueAndGradWith cfg f symX
-      valNode = buildNode (materialize (forIx @IxUnit (const valE)))
-   in (hIn, SomeRawNode valNode : adToSomeRawNodes gradT)
-  where
-    bindLeaf :: HostVal b -> State (Int, HostInputMap) (ADVal b)
-    bindLeaf = \case
-      HostTab vec -> goTab vec
-      HostExpr val -> goExpr val
-      where
-        goTab :: forall i s. (IxSet i, TensorScalar s, Floating s, Show s) => VS.Vector s -> State (Int, HostInputMap) (ADVal (Tab i (Expr s)))
-        goTab vec = do
-          (k, hIn) <- get
-          let nm = "__vg_f_" <> Text.pack (show k)
-          put (k + 1, bindHostInput @i nm vec hIn)
-          pure (ADTab (inputTab @i @s nm))
-
-        goExpr :: forall s. (TensorScalar s, Floating s, Show s) => s -> State (Int, HostInputMap) (ADVal (Expr s))
-        goExpr val = do
-          (k, hIn) <- get
-          let nm = "__vg_f_" <> Text.pack (show k)
-          put (k + 1, bindHostInput @IxUnit nm (VS.singleton val) hIn)
-          pure (ADExpr (inputTab @IxUnit @s nm ! IxUnit))
-
-unpackHostGradF ::
-  forall t a.
-  (FTraversable t, TensorScalar a) =>
-  String ->
-  t HostVal ->
-  [SomeHostOutput] ->
-  (a, t HostVal)
-unpackHostGradF lbl xHost outs =
-  case outs of
-    (vOut : gOuts) ->
-      let vVal = unwrapVec @a vOut VS.! 0
-          (gHost, remOuts) = runState (ftraverse unpackLeaf xHost) gOuts
-       in case remOuts of
-            [] -> (vVal, gHost)
-            _ -> error (lbl <> ": unexpected extra gradient outputs")
-    [] -> error (lbl <> ": missing primal value output")
-  where
-    unpackLeaf :: HostVal b -> State [SomeHostOutput] (HostVal b)
-    unpackLeaf = \case
-      HostTab vec -> goTab vec
-      HostExpr val -> goExpr val
-      where
-        goTab :: forall i s. (IxSet i, TensorScalar s, Floating s, Show s) => VS.Vector s -> State [SomeHostOutput] (HostVal (Tab i (Expr s)))
-        goTab _ = do
-          remOuts <- get
-          case remOuts of
-            (o : rest) -> do
-              put rest
-              pure (HostTab (unwrapVec @s o))
-            [] -> error (lbl <> ": too few gradient outputs")
-
-        goExpr :: forall s. (TensorScalar s, Floating s, Show s) => s -> State [SomeHostOutput] (HostVal (Expr s))
-        goExpr _ = do
-          remOuts <- get
-          case remOuts of
-            (o : rest) -> do
-              put rest
-              pure (HostExpr (unwrapVec @s o VS.! 0))
-            [] -> error (lbl <> ": too few gradient outputs")
-
--- | Execute primal value and structured HKD gradient together in ONE fused
--- multi-output IO pass.
-runValueAndGradFIO ::
-  forall t a.
-  (FTraversable t, TensorScalar a, Floating a, Ord a, Show a) =>
-  CompileConfig ->
-  DimEnv ->
-  (t ADVal -> Expr a) ->
-  t HostVal ->
-  IO (a, t HostVal)
-runValueAndGradFIO cfg dEnv f xHost = do
-  let (hIn, nodes) = buildJointValueAndGradF defaultADConfig f xHost
-  outs <- evalMultiTensorIO cfg dEnv hIn nodes
-  pure (unpackHostGradF "runValueAndGradFIO" xHost outs)
-
--- | Execute primal value and structured HKD gradient together in ONE fused
--- multi-output Argobots C pass (supports Checkmate MILP 'withMemoryBudget'!).
-runValueAndGradFC ::
-  forall t a.
-  (FTraversable t, TensorScalar a, Floating a, Ord a, Show a) =>
-  CBuildConfig ->
-  CompileConfig ->
-  DimEnv ->
-  (t ADVal -> Expr a) ->
-  t HostVal ->
-  IO (a, t HostVal)
-runValueAndGradFC bCfg cfg dEnv f xHost = do
-  let (hIn, nodes) = buildJointValueAndGradF defaultADConfig f xHost
-  outs <- evalMultiTensorC bCfg cfg dEnv hIn nodes
-  pure (unpackHostGradF "runValueAndGradFC" xHost outs)
-
--- | Execute primal value and structured HKD gradient together in ONE fused
--- multi-output native CUDA GPU pass.
-runValueAndGradFCUDA ::
-  forall t a.
-  (FTraversable t, TensorScalar a, Floating a, Ord a, Show a) =>
-  CBuildConfig ->
-  CUDACompileConfig ->
-  DimEnv ->
-  (t ADVal -> Expr a) ->
-  t HostVal ->
-  IO (a, t HostVal)
-runValueAndGradFCUDA bCfg cfg dEnv f xHost = do
-  let (hIn, nodes) = buildJointValueAndGradF defaultADConfig f xHost
-  outs <- evalMultiTensorCUDA bCfg cfg dEnv hIn nodes
-  pure (unpackHostGradF "runValueAndGradFCUDA" xHost outs)
-
--- | Execute primal value and structured HKD gradient together in ONE fused
--- multi-output CUDAIO pass.
-runValueAndGradFCUDAIO ::
-  forall t a.
-  (FTraversable t, TensorScalar a, Floating a, Ord a, Show a) =>
-  CUDACompileConfig ->
-  DimEnv ->
-  (t ADVal -> Expr a) ->
-  t HostVal ->
-  IO (a, t HostVal)
-runValueAndGradFCUDAIO cfg dEnv f xHost = do
-  let (hIn, nodes) = buildJointValueAndGradF defaultADConfig f xHost
-  outs <- evalMultiTensorCUDAIO cfg dEnv hIn nodes
-  pure (unpackHostGradF "runValueAndGradFCUDAIO" xHost outs)
-
--- | Execute primal value and structured HKD gradient together in ONE fused
--- multi-output CUDADejaFu concurrency-verified pass.
-runValueAndGradFCUDADejaFu ::
-  forall t a.
-  (FTraversable t, TensorScalar a, Floating a, Ord a, Show a) =>
-  CUDACompileConfig ->
-  DimEnv ->
-  (t ADVal -> Expr a) ->
-  t HostVal ->
-  IO (Either Condition (a, t HostVal), Trace)
-runValueAndGradFCUDADejaFu cfg dEnv f xHost = do
-  let (hIn, nodes) = buildJointValueAndGradF defaultADConfig f xHost
-  (eOuts, tr) <- evalMultiTensorCUDADejaFu cfg dEnv hIn nodes
-  pure (fmap (unpackHostGradF "runValueAndGradFCUDADejaFu" xHost) eOuts, tr)
 
 --------------------------------------------------------------------------------
 -- 5. Polymorphic Value-Level `Rev s a` (1803.10228 Continuation Callbacks,

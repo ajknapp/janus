@@ -57,23 +57,19 @@ import Janus.Examples.Common.Plot
   )
 import Janus.Tensor
   ( Expr,
-    HNodesDSL (HTCons, HTNil),
     IxDyn,
-    IxExpr (IxConst, IxOrd, IxPair),
+    IxExpr (IxOrd, IxPair),
     IxFin,
     IxProd,
-    IxSum,
     IxUnit,
     MatrixTab,
-    Tab,
     VectorTab,
     bindDim,
-    castT,
     concatTab,
     emptyDimEnv,
     forIx,
     iterateStepsWithCtx,
-    ixOrd,
+    iterateWithCtx,
     letTab,
     lit,
     norm,
@@ -89,12 +85,15 @@ import Janus.Tensor
     (:&:) (..),
   )
 import Janus.Tensor.AD
-  ( BatchLinSolver (..),
+  ( AdamState (..),
+    BatchLinSolver (..),
     ImplicitSpec (..),
+    adamStepDefault,
     grad,
     hessian,
     hvp,
     implicitDiff,
+    initAdam,
     jvpScalar,
     laplacian,
     valueAndGrad,
@@ -106,8 +105,6 @@ import Text.Printf (printf)
 type NEq = 6
 
 type EqIx = IxFin NEq
-
-type InvState = IxProd (IxFin 3) EqIx
 
 type InvDiag = IxFin 2
 
@@ -183,20 +180,19 @@ eqNewtonSolve p =
 -- Laplacian performs a single LU factorization + multi-RHS solve instead of 6
 -- separate solves.
 eqImplicitSolve :: VectorTab NEq (Expr Double) -> VectorTab NEq (Expr Double)
-eqImplicitSolve p0 =
+eqImplicitSolve =
   implicitDiff
-    (\(HTCons p HTNil) -> eqNewtonSolve p)
+    eqNewtonSolve
     ImplicitSpec
       { impName = "coupled_nonlinear_equilibrium",
-        impResidual = \(HTCons p HTNil) z -> eqResidual p z,
-        impLinSolve = \(HTCons p HTNil) z rhs -> solveLinear (eqJacobianZ p z) rhs,
-        impAdjSolve = \(HTCons p HTNil) z barZ -> solveLinear (transposeTab (eqJacobianZ p z)) barZ,
+        impResidual = eqResidual,
+        impLinSolve = \p z rhs -> solveLinear (eqJacobianZ p z) rhs,
+        impAdjSolve = \p z barZ -> solveLinear (transposeTab (eqJacobianZ p z)) barZ,
         impBatchLinSolve =
           Just $
-            BatchLinSolver $ \(HTCons p HTNil) z rhsBatch ->
+            BatchLinSolver $ \p z rhsBatch ->
               transposeTab (solveLinearMat (eqJacobianZ p z) (transposeTab rhsBatch))
       }
-    (HTCons p0 HTNil)
 
 -- | Inverse problem objective: @0.5 * ||z*(p) - z_obs||^2@.
 inverseLoss :: VectorTab NEq (Expr Double) -> VectorTab NEq (Expr Double) -> Expr Double
@@ -208,27 +204,13 @@ inverseAdamStep ::
   Expr Double ->
   Expr Int64 ->
   VectorTab NEq (Expr Double) ->
-  Tab InvState (Expr Double) ->
-  Tab (IxSum InvState InvDiag) (Expr Double)
+  AdamState (VectorTab NEq (Expr Double)) ->
+  (AdamState (VectorTab NEq (Expr Double)), VectorTab 2 (Expr Double))
 inverseAdamStep lr t zObs st =
-  let p = forIx @EqIx (\i -> st ! IxPair (IxConst 0) i)
-      m = forIx @EqIx (\i -> st ! IxPair (IxConst 1) i)
-      v = forIx @EqIx (\i -> st ! IxPair (IxConst 2) i)
-      (lossVal, g) = valueAndGrad (inverseLoss zObs) p
-      tF = castT (t + 1) :: Expr Double
-      (b1, b2) = (0.9 :: Expr Double, 0.999 :: Expr Double)
-      invBc1 = 1.0 / (1.0 - b1 ** tF)
-      invBc2 = 1.0 / (1.0 - b2 ** tF)
-      newM = forIx @EqIx (\i -> b1 * (m ! i) + (1.0 - b1) * (g ! i))
-      newV = forIx @EqIx (\i -> b2 * (v ! i) + (1.0 - b2) * (g ! i) * (g ! i))
-      newP =
-        forIx @EqIx $ \i ->
-          (p ! i) - lr * ((newM ! i) * invBc1) / (sqrt ((newV ! i) * invBc2) + 1.0e-8)
-      nextSt =
-        forIx @InvState $ \(IxPair (IxOrd k) j) ->
-          select (k .== 0) (newP ! j) (select (k .== 1) (newM ! j) (newV ! j))
+  let (lossVal, g) = valueAndGrad (inverseLoss zObs) (adamParams st)
+      nextSt = adamStepDefault lr t st g
       diag = tabFromList @InvDiag [lossVal, norm g]
-   in concatTab nextSt diag
+   in (nextSt, diag)
 
 runImplicitEquilibrium :: CommonOpts -> ImplicitEqConfig -> IO ImplicitEqResult
 runImplicitEquilibrium opts cfg = do
@@ -247,7 +229,7 @@ runImplicitEquilibrium opts cfg = do
 
   -- Execute forward equilibrium, residual, grad/jvp/hvp/laplacian/hessian + FD,
   -- Adam inverse identification, and final loss in ONE fused multi-output call.
-  resVec :&: adGrad :&: adJvpVec :&: adHvp :&: adLapVec :&: hessMat :&: fdPairOut :&: pRec :&: diags :&: finalLVec <-
+  resVec :&: adGrad :&: adJvp :&: adHvp :&: adLap :&: hessMat :&: fdPairOut :&: pRec :&: diags :&: finalL <-
     runTensorMultiWith
       opts
       bCfg
@@ -256,26 +238,25 @@ runImplicitEquilibrium opts cfg = do
           let zO = letTab (eqImplicitSolve pT)
               rV = eqResidual pT zO
               aG = grad (inverseLoss zO) p0
-              aJ = forIx @IxUnit (\_ -> snd (jvpScalar (inverseLoss zO) p0 v))
+              aJ = snd (jvpScalar (inverseLoss zO) p0 v)
               aH = hvp (inverseLoss zO) p0 v
-              aL = forIx @IxUnit (\_ -> laplacian (inverseLoss zO) p0)
+              aL = laplacian (inverseLoss zO) p0
               hM = hessian (inverseLoss zO) p0
-              fdCtx = concatTab zO (concatTab p0 v)
-              fdStep t ctx dummySt =
-                let zCtx = forIx @EqIx (\i -> ctx ! IxOrd (ixOrd i))
-                    pCtx = forIx @EqIx (\i -> ctx ! IxOrd (6 + ixOrd i))
-                    vCtx = forIx @EqIx (\i -> ctx ! IxOrd (12 + ixOrd i))
-                    sgn = select (t .== 0) (1.0 :: Expr Double) (-1.0)
+              fdStep t (zCtx, pCtx, vCtx) dummySt =
+                let sgn = select (t .== 0) (1.0 :: Expr Double) (-1.0)
                     pG = forIx @EqIx (\i -> (pCtx ! i) + sgn * lit epsG * (vCtx ! i))
                     pH = forIx @EqIx (\i -> (pCtx ! i) + sgn * lit epsH * (vCtx ! i))
                     fVal = inverseLoss zCtx pG
                     gVal = grad (inverseLoss zCtx) pH
-                 in concatTab dummySt (concatTab (forIx @IxUnit (const fVal)) gVal)
-              (_, fdOut) = iterateStepsWithCtx @(IxFin 2) fdStep fdCtx (forIx @IxUnit (const 0.0))
-              st0 = forIx @InvState (\(IxPair (IxOrd k) j) -> select (k .== 0) (p0 ! j) 0.0)
-              (finSt, ds) = iterateStepsWithCtx @(IxDyn "Steps") (inverseAdamStep (lit (iecLearningRate cfg))) zO st0
-              recP = forIx @EqIx (\j -> finSt ! IxPair (IxConst 0) j)
-              fL = forIx @IxUnit (\_ -> inverseLoss zO recP)
+                 in (dummySt, concatTab (forIx @IxUnit (const fVal)) gVal)
+              (_, fdOut) = iterateWithCtx @(IxFin 2) fdStep (zO, p0, v) (0.0 :: Expr Double)
+              (finSt, ds) =
+                iterateWithCtx @(IxDyn "Steps")
+                  (inverseAdamStep (lit (iecLearningRate cfg)))
+                  zO
+                  (initAdam p0)
+              recP = adamParams finSt
+              fL = inverseLoss zO recP
            in rV :&: aG :&: aJ :&: aH :&: aL :&: hM :&: fdOut :&: recP :&: ds :&: fL
       )
       pTrue
@@ -283,8 +264,6 @@ runImplicitEquilibrium opts cfg = do
       vDir
 
   let eqResNorm = sqrt (VS.sum (VS.map (\x -> x * x) resVec))
-      adJvp = adJvpVec VS.! 0
-      adLap = adLapVec VS.! 0
       fpDir = fdPairOut VS.! 0
       gp = VS.slice 1 6 fdPairOut
       fmDir = fdPairOut VS.! 7
@@ -297,7 +276,6 @@ runImplicitEquilibrium opts cfg = do
       hvpErr = VS.maximum (VS.zipWith (\a b -> abs (a - b) / max 1.0 (abs b)) adHvp fdHvp)
       trHess = sum [hessMat VS.! (i * 6 + i) | i <- [0 .. 5]]
       lapErr = abs (adLap - trHess) / max 1.0 (abs trHess)
-      finalL = finalLVec VS.! 0
       trace =
         [(s, diags VS.! (2 * s), diags VS.! (2 * s + 1)) | s <- [0 .. iecSteps cfg - 1]]
           ++ [(iecSteps cfg, finalL, 0.0)]

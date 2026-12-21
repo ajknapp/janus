@@ -58,7 +58,7 @@ import Janus.Tensor.AD.Implicit
 import Janus.Tensor.AD.Prim
   ( ADPrimSpec (..),
     TypedDOFRule (..),
-    dofHAt,
+    dofAt,
     mkADPrimSpec,
     withTypedDOF,
   )
@@ -78,8 +78,7 @@ import Janus.Tensor.Algebra
     someSemiring,
   )
 import Janus.Tensor.DSL
-  ( HNodesDSL (..),
-    IxExpr (IxConst, IxOrd, IxPair, IxUnit),
+  ( IxExpr (IxConst, IxOrd, IxPair),
     conjT,
     forIx,
     ixOrd,
@@ -790,20 +789,20 @@ choleskySolveMatADSpec ::
     Tab (IxProd n k') (Expr a) ->
     Tab (IxProd n k') (Expr a)
   ) ->
-  ADPrimSpec '[ '(IxProd n n, a), '(IxProd n k, a)] '[ '(IxProd n k, a)]
+  ADPrimSpec (Tab (IxProd n n) (Expr a), Tab (IxProd n k) (Expr a)) (Tab (IxProd n k) (Expr a))
 choleskySolveMatADSpec uplo posvFn =
   withLinalgDict @a $
     implicitDiffSpec
-      (\(HTCons aTab (HTCons bTab HTNil)) -> posvFn @k aTab bTab)
+      (\(aTab, bTab) -> posvFn @k aTab bTab)
       ( ImplicitSpec
           { impName = "cholesky_solve_mat",
-            impResidual = \(HTCons aTab (HTCons bTab HTNil)) xTab ->
+            impResidual = \(aTab, bTab) xTab ->
               matSubAD (matMulAD (symByUploAD uplo aTab) xTab) bTab,
-            impLinSolve = \(HTCons aTab _) _ rhs -> posvFn @k aTab rhs,
-            impAdjSolve = \(HTCons aTab _) _ barX -> posvFn @k aTab barX,
+            impLinSolve = \(aTab, _) _ rhs -> posvFn @k aTab rhs,
+            impAdjSolve = \(aTab, _) _ barX -> posvFn @k aTab barX,
             impBatchLinSolve =
               Just $
-                BatchLinSolver $ \(HTCons aTab _) _ (rhs :: Tab (IxProd r (IxProd n k)) (Expr a)) ->
+                BatchLinSolver $ \(aTab, _) _ (rhs :: Tab (IxProd r (IxProd n k)) (Expr a)) ->
                   let rhsMat :: Tab (IxProd n (IxProd r k)) (Expr a)
                       rhsMat = forIx @(IxProd n (IxProd r k)) $ \(IxPair i (IxPair rIx j)) ->
                         rhs ! IxPair rIx (IxPair i j)
@@ -828,20 +827,20 @@ solveLinearMatADSpec ::
     Tab (IxProd n k') (Expr a) ->
     Tab (IxProd n k') (Expr a)
   ) ->
-  ADPrimSpec '[ '(IxProd n n, a), '(IxProd n k, a)] '[ '(IxProd n k, a)]
+  ADPrimSpec (Tab (IxProd n n) (Expr a), Tab (IxProd n k) (Expr a)) (Tab (IxProd n k) (Expr a))
 solveLinearMatADSpec gesvFn =
   withLinalgDict @a $
     implicitDiffSpec
-      (\(HTCons aTab (HTCons bTab HTNil)) -> gesvFn @k aTab bTab)
+      (\(aTab, bTab) -> gesvFn @k aTab bTab)
       ( ImplicitSpec
           { impName = "solve_linear_mat",
-            impResidual = \(HTCons aTab (HTCons bTab HTNil)) xTab ->
+            impResidual = \(aTab, bTab) xTab ->
               matSubAD (matMulAD aTab xTab) bTab,
-            impLinSolve = \(HTCons aTab _) _ rhs -> gesvFn @k aTab rhs,
-            impAdjSolve = \(HTCons aTab _) _ barX -> gesvFn @k (matConjTAD aTab) barX,
+            impLinSolve = \(aTab, _) _ rhs -> gesvFn @k aTab rhs,
+            impAdjSolve = \(aTab, _) _ barX -> gesvFn @k (matConjTAD aTab) barX,
             impBatchLinSolve =
               Just $
-                BatchLinSolver $ \(HTCons aTab _) _ (rhs :: Tab (IxProd r (IxProd n k)) (Expr a)) ->
+                BatchLinSolver $ \(aTab, _) _ (rhs :: Tab (IxProd r (IxProd n k)) (Expr a)) ->
                   let rhsMat :: Tab (IxProd n (IxProd r k)) (Expr a)
                       rhsMat = forIx @(IxProd n (IxProd r k)) $ \(IxPair i (IxPair rIx j)) ->
                         rhs ! IxPair rIx (IxPair i j)
@@ -868,13 +867,13 @@ invQuadFormADSpec ::
     Tab (IxProd n k') (Expr a) ->
     Tab (IxProd n k') (Expr a)
   ) ->
-  ADPrimSpec '[ '(IxProd n n, a), '(n, a)] '[ '(IxUnit, RealPart a)]
+  ADPrimSpec (Tab (IxProd n n) (Expr a), Tab n (Expr a)) (Expr (RealPart a))
 invQuadFormADSpec uplo posvFn =
   withLinalgDict @a $
     stationaryValueSpec
       ( StationarySpec
           { svName = "inv_quad_form",
-            svObj = \(HTCons aTab (HTCons xTab HTNil)) vTab ->
+            svObj = \(aTab, xTab) vTab ->
               let vDotX = sumIx @n (\i -> conjExprA (vTab ! i) * (xTab ! i))
                   vDotAv = sumIx @(IxProd n n) $ \ij@(IxPair i j) ->
                     let oi = ixOrd i
@@ -883,16 +882,16 @@ invQuadFormADSpec uplo posvFn =
                      in case uplo of
                           LowerTri -> select (oj .< oi) (2 * term) (select (oj .== oi) term 0)
                           UpperTri -> select (oj .> oi) (2 * term) (select (oj .== oi) term 0)
-               in forIx @IxUnit (\_ -> 2 * realPartExprA vDotX - vDotAv),
-            svSolve = \(HTCons aTab (HTCons xTab HTNil)) ->
+               in 2 * realPartExprA vDotX - vDotAv,
+            svSolve = \(aTab, xTab) ->
               reshapeTab @n (posvFn @(IxFin 1) aTab (reshapeTab @(IxProd n (IxFin 1)) xTab)),
             svDOF =
               Just
                 ( StationaryDOFScalar
-                    { sdofGradZ = Just $ \(HTCons aTab (HTCons xTab HTNil)) vTab ->
+                    { sdofGradZ = Just $ \(aTab, xTab) vTab ->
                         let aSym = symByUploAD uplo aTab
                          in forIx @n (\i -> 2 * ((xTab ! i) - sumIx @n (\j -> (aSym ! IxPair i j) * (vTab ! j)))),
-                      sdofBatchNegHessSolve = \(HTCons aTab _) _ (wTab :: Tab (IxProd r n) (Expr a)) ->
+                      sdofBatchNegHessSolve = \(aTab, _) _ (wTab :: Tab (IxProd r n) (Expr a)) ->
                         let wMat :: Tab (IxProd n r) (Expr a)
                             wMat = forIx @(IxProd n r) (\(IxPair i rIx) -> 0.5 * (wTab ! IxPair rIx i))
                             solMat = posvFn @r aTab wMat
@@ -918,20 +917,20 @@ invBilinearFormADSpec ::
     Tab (IxProd n k') (Expr a) ->
     Tab (IxProd n k') (Expr a)
   ) ->
-  ADPrimSpec '[ '(IxProd n n, a), '(n, a), '(n, a)] '[ '(IxUnit, a)]
+  ADPrimSpec (Tab (IxProd n n) (Expr a), Tab n (Expr a), Tab n (Expr a)) (Expr a)
 invBilinearFormADSpec gesvFn =
   withLinalgDict @a $
     stationaryValueSpec
       ( StationarySpec
           { svName = "inv_bilinear_form",
-            svObj = \(HTCons aTab (HTCons xTab (HTCons yTab HTNil))) (uvTab :: Tab (IxProd (IxFin 2) n) (Expr a)) ->
+            svObj = \(aTab, xTab, yTab) (uvTab :: Tab (IxProd (IxFin 2) n) (Expr a)) ->
               let u i = uvTab ! IxPair (IxConst 0) i
                   v i = uvTab ! IxPair (IxConst 1) i
                   xDotV = sumIx @n (\i -> conjExprA (xTab ! i) * v i)
                   uDotY = sumIx @n (\i -> conjExprA (u i) * (yTab ! i))
                   uDotAv = sumIx @(IxProd n n) (\ij@(IxPair i j) -> conjExprA (u i) * (aTab ! ij) * v j)
-               in forIx @IxUnit (\_ -> xDotV + uDotY - uDotAv),
-            svSolve = \(HTCons aTab (HTCons xTab (HTCons yTab HTNil))) ->
+               in xDotV + uDotY - uDotAv,
+            svSolve = \(aTab, xTab, yTab) ->
               let uVec = reshapeTab @n (gesvFn @(IxFin 1) (matConjTAD aTab) (reshapeTab @(IxProd n (IxFin 1)) xTab))
                   vVec = reshapeTab @n (gesvFn @(IxFin 1) aTab (reshapeTab @(IxProd n (IxFin 1)) yTab))
                in forIx @(IxProd (IxFin 2) n) $ \(IxPair tag i) ->
@@ -939,7 +938,7 @@ invBilinearFormADSpec gesvFn =
             svDOF =
               Just
                 ( StationaryDOFScalar
-                    { sdofGradZ = Just $ \(HTCons aTab (HTCons xTab (HTCons yTab HTNil))) uvTab ->
+                    { sdofGradZ = Just $ \(aTab, xTab, yTab) uvTab ->
                         let u i = uvTab ! IxPair (IxConst 0) i
                             v i = uvTab ! IxPair (IxConst 1) i
                          in forIx @(IxProd (IxFin 2) n) $ \(IxPair tag i) ->
@@ -947,7 +946,7 @@ invBilinearFormADSpec gesvFn =
                                 (ixOrd tag .== 0)
                                 ((yTab ! i) - sumIx @n (\j -> (aTab ! IxPair i j) * v j))
                                 ((xTab ! i) - sumIx @n (\j -> (aTab ! IxPair j i) * u j)),
-                      sdofBatchNegHessSolve = \(HTCons aTab _) _ (wTab :: Tab (IxProd r (IxProd (IxFin 2) n)) (Expr a)) ->
+                      sdofBatchNegHessSolve = \(aTab, _, _) _ (wTab :: Tab (IxProd r (IxProd (IxFin 2) n)) (Expr a)) ->
                         let wuMat :: Tab (IxProd n r) (Expr a)
                             wuMat = forIx @(IxProd n r) (\(IxPair i rIx) -> wTab ! IxPair rIx (IxPair (IxConst 0) i))
                             wvMat :: Tab (IxProd n r) (Expr a)
@@ -972,25 +971,25 @@ traceInvQuadFormADSpec ::
     Tab (IxProd n k') (Expr a) ->
     Tab (IxProd n k') (Expr a)
   ) ->
-  ADPrimSpec '[ '(IxProd n n, a), '(IxProd n k, a)] '[ '(IxUnit, RealPart a)]
+  ADPrimSpec (Tab (IxProd n n) (Expr a), Tab (IxProd n k) (Expr a)) (Expr (RealPart a))
 traceInvQuadFormADSpec uplo posvFn =
   withLinalgDict @a $
     stationaryValueSpec
       ( StationarySpec
           { svName = "trace_inv_quad_form",
-            svObj = \(HTCons aTab (HTCons bTab HTNil)) vTab ->
+            svObj = \(aTab, bTab) vTab ->
               let av = matMulAD (symByUploAD uplo aTab) vTab
                   trVB = sumIx @(IxProd n k) (\ij -> conjExprA (vTab ! ij) * (bTab ! ij))
                   trVAV = sumIx @(IxProd n k) (\ij -> conjExprA (vTab ! ij) * (av ! ij))
-               in forIx @IxUnit (\_ -> 2 * realPartExprA trVB - realPartExprA trVAV),
-            svSolve = \(HTCons aTab (HTCons bTab HTNil)) -> posvFn @k aTab bTab,
+               in 2 * realPartExprA trVB - realPartExprA trVAV,
+            svSolve = \(aTab, bTab) -> posvFn @k aTab bTab,
             svDOF =
               Just
                 ( StationaryDOFScalar
-                    { sdofGradZ = Just $ \(HTCons aTab (HTCons bTab HTNil)) vTab ->
+                    { sdofGradZ = Just $ \(aTab, bTab) vTab ->
                         let av = matMulAD (symByUploAD uplo aTab) vTab
                          in forIx @(IxProd n k) (\ij -> 2 * ((bTab ! ij) - (av ! ij))),
-                      sdofBatchNegHessSolve = \(HTCons aTab _) _ (wTab :: Tab (IxProd r (IxProd n k)) (Expr a)) ->
+                      sdofBatchNegHessSolve = \(aTab, _) _ (wTab :: Tab (IxProd r (IxProd n k)) (Expr a)) ->
                         let wMat :: Tab (IxProd n (IxProd r k)) (Expr a)
                             wMat = forIx @(IxProd n (IxProd r k)) $ \(IxPair i (IxPair rIx j)) ->
                               0.5 * (wTab ! IxPair rIx (IxPair i j))
@@ -1014,28 +1013,28 @@ invQuadFormMatADSpec ::
     Tab (IxProd n k') (Expr a) ->
     Tab (IxProd n k') (Expr a)
   ) ->
-  ADPrimSpec '[ '(IxProd n n, a), '(IxProd n k, a)] '[ '(IxProd k k, a)]
+  ADPrimSpec (Tab (IxProd n n) (Expr a), Tab (IxProd n k) (Expr a)) (Tab (IxProd k k) (Expr a))
 invQuadFormMatADSpec uplo posvFn =
   withLinalgDict @a $
     let objFn ::
-          HNodesDSL '[ '(IxProd n n, a), '(IxProd n k, a)] ->
+          (Tab (IxProd n n) (Expr a), Tab (IxProd n k) (Expr a)) ->
           Tab (IxProd n k) (Expr a) ->
           Tab (IxProd k k) (Expr a)
-        objFn (HTCons aTab (HTCons bTab HTNil)) vTab =
+        objFn (aTab, bTab) vTab =
           let aSym = symByUploAD uplo aTab
               bhV = matMulAD (matConjTAD bTab) vTab
               vhB = matMulAD (matConjTAD vTab) bTab
               vhAV = matMulAD (matConjTAD vTab) (matMulAD aSym vTab)
            in forIx @(IxProd k k) (\pq -> (bhV ! pq) + (vhB ! pq) - (vhAV ! pq))
 
-        dofRule :: TypedDOFRule '[ '(IxProd n n, a), '(IxProd n k, a)] '[ '(IxProd k k, a)]
-        dofRule = TypedDOFRule $ \(diagD :: Tab r (Expr b)) pIns@(HTCons aTab (HTCons bTab HTNil)) gIns sIns ->
+        dofRule :: TypedDOFRule (Tab (IxProd n n) (Expr a), Tab (IxProd n k) (Expr a)) (Tab (IxProd k k) (Expr a))
+        dofRule = TypedDOFRule $ \(diagD :: Tab r (Expr b)) pIns@(aTab, _) gIns sIns ->
           case eqT @a @b of
             Just Refl ->
-              let vStar = posvFn @k aTab bTab
-                  (_, gQ, sQ0) = dofHAt diagD objFn pIns vStar gIns sIns
-                  wFn (HTCons a' (HTCons b' HTNil)) v' = matSubAD b' (matMulAD (symByUploAD uplo a') v')
-                  (_, wTab, _) = dofHAt diagD wFn pIns vStar gIns sIns
+              let vStar = posvFn @k aTab (snd pIns)
+                  (_, gQ, sQ0) = dofAt diagD objFn pIns vStar gIns sIns
+                  wFn (a', b') v' = matSubAD b' (matMulAD (symByUploAD uplo a') v')
+                  (_, wTab, _) = dofAt diagD wFn pIns vStar gIns sIns
                   wMat :: Tab (IxProd n (IxProd r k)) (Expr a)
                   wMat = forIx @(IxProd n (IxProd r k)) $ \(IxPair i (IxPair rIx j)) ->
                     wTab ! IxPair rIx (IxPair i j)
@@ -1048,13 +1047,13 @@ invQuadFormMatADSpec uplo posvFn =
                               (diagD ! rIx)
                                 * sumIx @n (\i -> (gvMat ! IxPair i (IxPair rIx p)) * (wTab ! IxPair rIx (IxPair i q)))
                           )
-               in (HTCons gQ HTNil, HTCons sQ HTNil)
+               in (gQ, sQ)
             Nothing -> error "invQuadFormMatADSpec(DOF): requires real Float/Double"
      in stationaryValueSpec
           ( StationarySpec
               { svName = "inv_quad_form_mat",
                 svObj = objFn,
-                svSolve = \(HTCons aTab (HTCons bTab HTNil)) -> posvFn @k aTab bTab,
+                svSolve = \(aTab, bTab) -> posvFn @k aTab bTab,
                 svDOF = Just (StationaryDOFCustom dofRule)
               }
           )
@@ -1071,23 +1070,22 @@ logdetSPDADSpec ::
     Tab (IxProd n k') (Expr a) ->
     Tab (IxProd n k') (Expr a)
   ) ->
-  ADPrimSpec '[ '(IxProd n n, a)] '[ '(IxUnit, RealPart a)]
+  ADPrimSpec (Tab (IxProd n n) (Expr a)) (Expr (RealPart a))
 logdetSPDADSpec uplo posvFn =
   withLinalgDict @a $
-    let jvpRule (HTCons aTab HTNil) _ (HTCons daTab HTNil) =
+    let jvpRule aTab _ daTab =
           let invA = posvFn @n aTab (eyeMatAD @n @a)
               daSym = symByUploAD uplo daTab
-              dq = sumIx @(IxProd n n) (\(IxPair i j) -> realPartExprA ((invA ! IxPair i j) * (daSym ! IxPair j i)))
-           in HTCons (forIx @IxUnit (\_ -> dq)) HTNil
+           in sumIx @(IxProd n n) (\(IxPair i j) -> realPartExprA ((invA ! IxPair i j) * (daSym ! IxPair j i)))
 
-        vjpRule (HTCons aTab HTNil) _ (HTCons barYTab HTNil) =
+        vjpRule aTab _ barY =
           let invA = posvFn @n aTab (eyeMatAD @n @a)
-              yBar = liftRealExprA @a (barYTab ! IxUnit)
+              yBar = liftRealExprA @a barY
               sMat = forIx @(IxProd n n) (\ij -> yBar * (invA ! ij))
-           in HTCons (symAdjointByUploAD uplo sMat) HTNil
+           in symAdjointByUploAD uplo sMat
 
-        dofRule :: TypedDOFRule '[ '(IxProd n n, a)] '[ '(IxUnit, RealPart a)]
-        dofRule = TypedDOFRule $ \(diagD :: Tab r (Expr b)) (HTCons aTab HTNil) (HTCons gATab HTNil) (HTCons sATab HTNil) ->
+        dofRule :: TypedDOFRule (Tab (IxProd n n) (Expr a)) (Expr (RealPart a))
+        dofRule = TypedDOFRule $ \(diagD :: Tab r (Expr b)) aTab gATab sATab ->
           case (eqT @a @b, eqT @(RealPart a) @b) of
             (Just Refl, Just Refl) ->
               let invA = posvFn @n aTab (eyeMatAD @n @a)
@@ -1096,9 +1094,8 @@ logdetSPDADSpec uplo posvFn =
                     UpperTri -> select (ixOrd j .>= ixOrd i) (gATab ! IxPair rIx (IxPair i j)) (gATab ! IxPair rIx (IxPair j i))
                   gAMat :: Tab (IxProd n (IxProd r n)) (Expr a)
                   gAMat = forIx @(IxProd n (IxProd r n)) (\(IxPair i (IxPair rIx j)) -> symGA rIx i j)
-                  -- M[i, (r, j)] = (A^{-1} G_r)[i, j]
                   mMat = posvFn @(IxProd r n) aTab gAMat
-                  gY = forIx @(IxProd r IxUnit) $ \(IxPair rIx _) ->
+                  gY = forIx @r $ \rIx ->
                     sumIx @n (\i -> mMat ! IxPair i (IxPair rIx i))
                   sAH = symByUploAD uplo sATab
                   trInvSA = sumIx @(IxProd n n) (\(IxPair i j) -> (invA ! IxPair i j) * (sAH ! IxPair j i))
@@ -1107,8 +1104,7 @@ logdetSPDADSpec uplo posvFn =
                       (diagD ! rIx)
                         * sumIx @(IxProd n n)
                           (\(IxPair i j) -> (mMat ! IxPair i (IxPair rIx j)) * (mMat ! IxPair j (IxPair rIx i)))
-                  sY = forIx @IxUnit (\_ -> trInvSA - quadTr)
-               in (HTCons gY HTNil, HTCons sY HTNil)
+               in (gY, trInvSA - quadTr)
             _ -> error "logdetSPDADSpec(DOF): requires real Float/Double"
      in withTypedDOF dofRule (mkADPrimSpec "logdet_spd" jvpRule vjpRule)
 
@@ -1126,13 +1122,13 @@ logdetAndInvQuadFormADSpec ::
     Tab (IxProd n k') (Expr a) ->
     Tab (IxProd n k') (Expr a)
   ) ->
-  ADPrimSpec '[ '(IxProd n n, a), '(n, a)] '[ '(IxUnit, RealPart a), '(IxUnit, RealPart a)]
+  ADPrimSpec (Tab (IxProd n n) (Expr a), Tab n (Expr a)) (Expr (RealPart a), Expr (RealPart a))
 logdetAndInvQuadFormADSpec uplo posvFn =
   withLinalgDict @a $
     let matVecInv invA xTab =
           forIx @n (\i -> sumIx @n (\j -> (invA ! IxPair i j) * (xTab ! j)))
 
-        jvpRule (HTCons aTab (HTCons xTab HTNil)) _ (HTCons daTab (HTCons dxTab HTNil)) =
+        jvpRule (aTab, xTab) _ (daTab, dxTab) =
           let invA = posvFn @n aTab (eyeMatAD @n @a)
               v = matVecInv invA xTab
               daSym = symByUploAD uplo daTab
@@ -1141,29 +1137,29 @@ logdetAndInvQuadFormADSpec uplo posvFn =
               daV = forIx @n (\i -> sumIx @n (\j -> (daSym ! IxPair i j) * (v ! j)))
               vDotDAv = sumIx @n (\i -> conjExprA (v ! i) * (daV ! i))
               dQ = 2 * realPartExprA vDotDx - realPartExprA vDotDAv
-           in HTCons (forIx @IxUnit (\_ -> dLD)) (HTCons (forIx @IxUnit (\_ -> dQ)) HTNil)
+           in (dLD, dQ)
 
-        vjpRule (HTCons aTab (HTCons xTab HTNil)) _ (HTCons barLDTab (HTCons barQTab HTNil)) =
-          let barLDNode = buildNode (materialize barLDTab)
-              qBar = liftRealExprA @a (barQTab ! IxUnit)
+        vjpRule (aTab, xTab) _ (barLD, barQ) =
+          let barLDNode = buildNode (materialize (forIx @IxUnit (\_ -> barLD)))
+              qBar = liftRealExprA @a barQ
            in if isZeroRawNode barLDNode
                 then
                   let v = reshapeTab @n (posvFn @(IxFin 1) aTab (reshapeTab @(IxProd n (IxFin 1)) xTab))
                       barX = forIx @n (\i -> 2 * qBar * (v ! i))
                       sMat = forIx @(IxProd n n) (\(IxPair i j) -> negate qBar * (v ! i) * conjExprA (v ! j))
-                   in HTCons (symAdjointByUploAD uplo sMat) (HTCons barX HTNil)
+                   in (symAdjointByUploAD uplo sMat, barX)
                 else
                   let invA = posvFn @n aTab (eyeMatAD @n @a)
                       v = matVecInv invA xTab
-                      ldBar = liftRealExprA @a (barLDTab ! IxUnit)
+                      ldBar = liftRealExprA @a barLD
                       barX = forIx @n (\i -> 2 * qBar * (v ! i))
                       sMat =
                         forIx @(IxProd n n) $ \(IxPair i j) ->
                           ldBar * (invA ! IxPair i j) - qBar * (v ! i) * conjExprA (v ! j)
-                   in HTCons (symAdjointByUploAD uplo sMat) (HTCons barX HTNil)
+                   in (symAdjointByUploAD uplo sMat, barX)
 
-        dofRule :: TypedDOFRule '[ '(IxProd n n, a), '(n, a)] '[ '(IxUnit, RealPart a), '(IxUnit, RealPart a)]
-        dofRule = TypedDOFRule $ \(diagD :: Tab r (Expr b)) (HTCons aTab (HTCons xTab HTNil)) (HTCons gATab (HTCons gXTab HTNil)) (HTCons sATab (HTCons sXTab HTNil)) ->
+        dofRule :: TypedDOFRule (Tab (IxProd n n) (Expr a), Tab n (Expr a)) (Expr (RealPart a), Expr (RealPart a))
+        dofRule = TypedDOFRule $ \(diagD :: Tab r (Expr b)) (aTab, xTab) (gATab, gXTab) (sATab, sXTab) ->
           case (eqT @a @b, eqT @(RealPart a) @b) of
             (Just Refl, Just Refl) ->
               let invA = posvFn @n aTab (eyeMatAD @n @a)
@@ -1174,7 +1170,7 @@ logdetAndInvQuadFormADSpec uplo posvFn =
                   gAMat :: Tab (IxProd n (IxProd r n)) (Expr a)
                   gAMat = forIx @(IxProd n (IxProd r n)) (\(IxPair i (IxPair rIx j)) -> symGA rIx i j)
                   mMat = posvFn @(IxProd r n) aTab gAMat
-                  gLD = forIx @(IxProd r IxUnit) $ \(IxPair rIx _) ->
+                  gLD = forIx @r $ \rIx ->
                     sumIx @n (\i -> mMat ! IxPair i (IxPair rIx i))
                   sAH = symByUploAD uplo sATab
                   trInvSA = sumIx @(IxProd n n) (\(IxPair i j) -> (invA ! IxPair i j) * (sAH ! IxPair j i))
@@ -1183,21 +1179,20 @@ logdetAndInvQuadFormADSpec uplo posvFn =
                       (diagD ! rIx)
                         * sumIx @(IxProd n n)
                           (\(IxPair i j) -> (mMat ! IxPair i (IxPair rIx j)) * (mMat ! IxPair j (IxPair rIx i)))
-                  sLD = forIx @IxUnit (\_ -> trInvSA - quadTr)
+                  sLD = trInvSA - quadTr
                   wMat :: Tab (IxProd n r) (Expr a)
                   wMat = forIx @(IxProd n r) $ \(IxPair i rIx) ->
                     (gXTab ! IxPair rIx i) - sumIx @n (\j -> symGA rIx i j * (v ! j))
                   gvMat = posvFn @r aTab wMat
-                  gQ = forIx @(IxProd r IxUnit) $ \(IxPair rIx _) ->
+                  gQ = forIx @r $ \rIx ->
                     sumIx @n (\i -> (v ! i) * ((gXTab ! IxPair rIx i) + (wMat ! IxPair i rIx)))
                   quadCorr =
                     sumIx @r $ \rIx ->
                       (diagD ! rIx) * sumIx @n (\i -> (gvMat ! IxPair i rIx) * (wMat ! IxPair i rIx))
-                  sQVal =
+                  sQ =
                     2 * sumIx @n (\i -> (v ! i) * (sXTab ! i))
                       - sumIx @n (\i -> (v ! i) * sumIx @n (\j -> (sAH ! IxPair i j) * (v ! j)))
                       + 2 * quadCorr
-                  sQ = forIx @IxUnit (\_ -> sQVal)
-               in (HTCons gLD (HTCons gQ HTNil), HTCons sLD (HTCons sQ HTNil))
+               in ((gLD, gQ), (sLD, sQ))
             _ -> error "logdetAndInvQuadFormADSpec(DOF): requires real Float/Double"
      in withTypedDOF dofRule (mkADPrimSpec "logdet_and_inv_quad_form" jvpRule vjpRule)

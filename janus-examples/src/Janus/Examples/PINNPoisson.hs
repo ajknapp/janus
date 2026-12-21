@@ -10,7 +10,7 @@
 
 -- | 2D Physics-Informed Neural Network (PINN) for the Poisson PDE via
 -- Single-Pass Forward-on-Laplacian ('forwardLaplacian', arXiv:2402.09730)
--- composed with reverse-mode HKD 'valueAndGrad' in @Janus.Tensor@.
+-- composed with reverse-mode 'valueAndGrad' in @Janus.Tensor@.
 --
 -- Solves the 2D Dirichlet boundary-value problem on @[0, 1]^2@:
 --
@@ -23,19 +23,18 @@
 --
 -- 1. Enforces Dirichlet BCs identically via the hard boundary ansatz
 --    @u_theta(x, y) = 16 * x*(1-x) * y*(1-y) * MLP_theta(x, y)@ parameterized
---    by a structured 'FTraversable' HKD record 'PINNParams'.
+--    by a plain 'Generic' record 'PINNParams'.
 -- 2. Computes @Delta u_theta(x, y)@ at every collocation point in a single
 --    forward pass via 'forwardLaplacian' (directly over @(Expr Double, Expr Double)@)
 --    and 'forwardLaplacianTab' (never materializing a Hessian).
 -- 3. Composes 'forwardLaplacianTab' directly inside reverse-mode 'valueAndGrad'
---    over 'PINNParams' and runs compiled Adam training via 'adAdamUpdate'.
+--    over 'PINNParams' and runs compiled Adam training via 'adamStepDefault'.
 -- 4. Cross-checks 'forwardLaplacian' against @tr(hessian)@ to machine
 --    precision and renders both the learned field and pointwise error as PNGs.
 module Janus.Examples.PINNPoisson
   ( NGrid,
     NParams,
     PINNParams (..),
-    pinnTemplate,
     PINNConfig (..),
     defaultPINNConfig,
     PINNResult (..),
@@ -48,7 +47,6 @@ module Janus.Examples.PINNPoisson
 where
 
 import Data.Int (Int64)
-import qualified Data.Kind as K
 import Data.Maybe (fromMaybe)
 import qualified Data.Vector.Storable as VS
 import Data.Word (Word64)
@@ -88,7 +86,7 @@ import Janus.Tensor
     ind,
     ind1,
     ind2,
-    iterateSteps,
+    iterateWith,
     letTab,
     lit,
     select,
@@ -101,22 +99,13 @@ import Janus.Tensor
     (.==),
   )
 import Janus.Tensor.AD
-  ( ADVal (..),
-    FFoldable (..),
-    FFunctor (..),
-    FTraversable (..),
-    FZip (..),
-    adAdamUpdate,
-    adNorm,
-    adPackVec,
-    adUnpackVec,
-    ffmapDefault,
-    ffoldMapDefault,
+  ( AdamState (..),
+    adamStepDefault,
     forwardLaplacian,
     forwardLaplacianTab,
-    gftraverse,
-    gfzipWith,
     hessian,
+    initAdam,
+    l2Norm,
     valueAndGrad,
   )
 import System.FilePath ((</>))
@@ -130,38 +119,17 @@ type NHid = 8
 -- 2*8 (W1) + 8 (b1) + 8 (W2) + 1 (b2) = 33 parameters
 type NParams = 33
 
-type ParamIx = IxFin NParams
-
-type PINNState = IxProd (IxFin 3) ParamIx
-
 type PINNDiag = IxFin 2
 
--- | Structured HKD parameter record for the 2D Poisson PINN:
+-- | Parameter record for the 2D Poisson PINN:
 -- @W1 :: [8, 2]@, @b1 :: [8]@, @W2 :: [8]@, and scalar @b2 :: Expr Double@ (33 params).
-data PINNParams (f :: K.Type -> K.Type) = PINNParams
-  { pinnW1 :: !(f (MatrixTab NHid 2 (Expr Double))),
-    pinnB1 :: !(f (VectorTab NHid (Expr Double))),
-    pinnW2 :: !(f (VectorTab NHid (Expr Double))),
-    pinnB2 :: !(f (Expr Double))
+data PINNParams = PINNParams
+  { pinnW1 :: !(MatrixTab NHid 2 (Expr Double)),
+    pinnB1 :: !(VectorTab NHid (Expr Double)),
+    pinnW2 :: !(VectorTab NHid (Expr Double)),
+    pinnB2 :: !(Expr Double)
   }
   deriving stock (Generic)
-
-instance FFunctor PINNParams where ffmap = ffmapDefault
-
-instance FFoldable PINNParams where ffoldMap = ffoldMapDefault
-
-instance FTraversable PINNParams where ftraverse = gftraverse
-
-instance FZip PINNParams where fzipWith = gfzipWith
-
-pinnTemplate :: PINNParams ADVal
-pinnTemplate =
-  PINNParams
-    { pinnW1 = ADTab (forIx (const 0.0)),
-      pinnB1 = ADTab (forIx (const 0.0)),
-      pinnW2 = ADTab (forIx (const 0.0)),
-      pinnB2 = ADExpr 0.0
-    }
 
 data PINNConfig = PINNConfig
   { pinnSteps :: !Int,
@@ -189,12 +157,12 @@ data PINNResult = PINNResult
   deriving (Eq, Show)
 
 -- | Hard-Dirichlet neural ansatz @u_theta(x, y) = 16 x(1-x) y(1-y) MLP_theta(x, y)@
--- parameterized by structured 'PINNParams' and a coordinate pair @(x, y)@.
+-- parameterized by 'PINNParams' and a coordinate pair @(x, y)@.
 pinnAnsatz ::
-  PINNParams ADVal ->
+  PINNParams ->
   (Expr Double, Expr Double) ->
   Expr Double
-pinnAnsatz (PINNParams (ADTab w1) (ADTab b1) (ADTab w2) (ADExpr b2)) (x, y) =
+pinnAnsatz (PINNParams w1 b1 w2 b2) (x, y) =
   let xn = 2.0 * x - 1.0
       yn = 2.0 * y - 1.0
       mlpOut =
@@ -212,11 +180,11 @@ pinnAnsatz (PINNParams (ADTab w1) (ADTab b1) (ADTab w2) (ADExpr b2)) (x, y) =
 pinnAnsatzBatch ::
   forall dom.
   (IxSet dom) =>
-  PINNParams ADVal ->
+  PINNParams ->
   Tab dom (Expr Double) ->
   Tab dom (Expr Double) ->
   Tab dom (Expr Double)
-pinnAnsatzBatch (PINNParams (ADTab w1) (ADTab b1) (ADTab w2) (ADExpr b2)) xs ys =
+pinnAnsatzBatch (PINNParams w1 b1 w2 b2) xs ys =
   let feats :: Tab (IxProd dom (IxFin 2)) (Expr Double)
       feats =
         forIx $ \(IxPair p (IxOrd k)) ->
@@ -251,7 +219,7 @@ poissonRHS x y = lit (2.0 * pi * pi) * sin (lit pi * x) * sin (lit pi * y)
 -- | Mean squared PDE residual over @16 x 16 = 256@ interior collocation points
 -- computed in ONE batched pass via 'forwardLaplacianTab' over a 2D shift
 -- @delta = [0, 0]@ (so @Delta_delta u_theta(x_k + dx, y_k + dy) = Delta u_theta(x_k, y_k)@).
-pinnPDELoss :: PINNParams ADVal -> Expr Double
+pinnPDELoss :: PINNParams -> Expr Double
 pinnPDELoss params =
   let evalBatch :: VectorTab 2 (Expr Double) -> MatrixTab NGrid NGrid (Expr Double)
       evalBatch delta =
@@ -272,25 +240,16 @@ pinnPDELoss params =
 pinnAdamStep ::
   Expr Double ->
   Expr Int64 ->
-  Tab PINNState (Expr Double) ->
-  Tab (IxSum PINNState PINNDiag) (Expr Double)
+  AdamState PINNParams ->
+  (AdamState PINNParams, VectorTab 2 (Expr Double))
 pinnAdamStep lr t st =
-  let params = adUnpackVec pinnTemplate (forIx @ParamIx (\i -> st ! IxPair (IxConst 0) i))
-      m = adUnpackVec pinnTemplate (forIx @ParamIx (\i -> st ! IxPair (IxConst 1) i))
-      v = adUnpackVec pinnTemplate (forIx @ParamIx (\i -> st ! IxPair (IxConst 2) i))
-      (lossVal, g) = valueAndGrad pinnPDELoss params
-      (newParams, newM, newV) = adAdamUpdate lr 0.9 0.999 1.0e-8 t params m v g
-      newParamsVec = adPackVec @NParams newParams
-      newMVec = adPackVec @NParams newM
-      newVVec = adPackVec @NParams newV
-      nextSt =
-        forIx @PINNState $ \(IxPair (IxOrd k) j) ->
-          select (k .== 0) (newParamsVec ! j) (select (k .== 1) (newMVec ! j) (newVVec ! j))
-      diag = tabFromList @PINNDiag [lossVal, adNorm g]
-   in concatTab nextSt diag
+  let (lossVal, g) = valueAndGrad pinnPDELoss (adamParams st)
+      nextSt = adamStepDefault lr t st g
+      diag = tabFromList @PINNDiag [lossVal, l2Norm g]
+   in (nextSt, diag)
 
 evalFinalPINN ::
-  PINNParams ADVal ->
+  PINNParams ->
   Tab (IxSum IxUnit (IxProd (IxFin 2) (IxProd (IxFin 32) (IxFin 32)))) (Expr Double)
 evalFinalPINN params =
   let lossTab = forIx @IxUnit (\_ -> pinnPDELoss params)
@@ -306,7 +265,7 @@ evalFinalPINN params =
    in concatTab lossTab grids
 
 probeLaplacianAndTrace ::
-  PINNParams ADVal ->
+  PINNParams ->
   VectorTab 2 (Expr Double) ->
   VectorTab 2 (Expr Double)
 probeLaplacianAndTrace params xy =
@@ -338,18 +297,13 @@ runPINNPoisson opts cfg = do
       opts
       bCfg
       dEnv
-      ( \pInit pXY ->
-          let pInitRec = adUnpackVec pinnTemplate pInit
-              pOut = probeLaplacianAndTrace pInitRec pXY
-              st0 =
-                forIx @PINNState $ \(IxPair (IxOrd k) j) ->
-                  select (k .== 0) (pInit ! j) 0.0
+      ( \(pInit :: PINNParams) pXY ->
+          let pOut = probeLaplacianAndTrace pInit pXY
               (finSt, ds) =
-                iterateSteps @(IxDyn "Steps")
+                iterateWith @(IxDyn "Steps")
                   (pinnAdamStep (lit (pinnLearningRate cfg)))
-                  st0
-              finP = adUnpackVec pinnTemplate (forIx @ParamIx (\j -> finSt ! IxPair (IxConst 0) j))
-              fOut = evalFinalPINN finP
+                  (initAdam pInit)
+              fOut = evalFinalPINN (adamParams finSt)
            in pOut :&: ds :&: fOut
       )
       p0

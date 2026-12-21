@@ -28,7 +28,7 @@ import Janus.Expression.Cond (ExpCond (..))
 import Janus.Expression.Let (ExpLet (..))
 import Janus.Expression.Ord (ExpOrd (..))
 import Janus.Tensor
-import Janus.Tensor.AD (grad, hvp, valueAndGrad)
+import Janus.Tensor.AD (AdamState (..), grad, hvp, initAdam, valueAndGrad)
 import Janus.Tensor.AD.Reverse (gradRev)
 import Linear.V3 (cross)
 import ScaleBench.Common
@@ -403,8 +403,6 @@ type HeatNodeIx = IxDyn "N"
 
 type HeatMatIx = IxProd HeatNodeIx HeatNodeIx
 
-type HeatState = IxProd (IxFin 3) HeatNodeIx
-
 heatInverseKernel ::
   forall a.
   (BenchFloat a) =>
@@ -445,19 +443,12 @@ heatInverseKernel nNodes _nSteps alphaD dtD regD lrD =
                in d * d
             bcSq = (u0 ! IxOrd 0) * (u0 ! IxOrd 0) + (u0 ! IxOrd (nE - 1)) * (u0 ! IxOrd (nE - 1))
          in dataLoss + litF 0.5 * reg * (gradSq + bcSq)
-      initSt = forIx @HeatState $ \(IxPair (IxOrd ch) i) ->
-        select (ch .== 0) (yObs ! i) 0
       stepFn t st =
-        let u0 = forIx @HeatNodeIx (\i -> st ! IxPair (IxConst 0) i)
-            m = forIx @HeatNodeIx (\i -> st ! IxPair (IxConst 1) i)
-            v = forIx @HeatNodeIx (\i -> st ! IxPair (IxConst 2) i)
-            (lv, g) = valueAndGrad lossFn u0
-            (u1, m1, v1) = adAdamUpdateT @a lrD 0.9 0.999 1.0e-8 t u0 m v g
-            nextSt = forIx @HeatState $ \(IxPair (IxOrd ch) i) ->
-              select (ch .== 0) (u1 ! i) (select (ch .== 1) (m1 ! i) (v1 ! i))
-         in concatTab nextSt (forIx @IxUnit (const lv))
-      (finalSt, _) = iterateSteps @(IxDyn "Steps") @HeatState @IxUnit stepFn initSt
-      uRec = forIx @HeatNodeIx (\i -> finalSt ! IxPair (IxConst 0) i)
+        let (lv, g) = valueAndGrad lossFn (adamParams st)
+            nextSt = adamStepT @a lrD 0.9 0.999 1.0e-8 t st g
+         in (nextSt, forIx @IxUnit (const lv))
+      (finalSt, _) = iterateWith @(IxDyn "Steps") stepFn (initAdam yObs)
+      uRec = adamParams finalSt
       lossInit = lossFn yObs
       lossFinal = lossFn uRec
       -- 2nd-order HVP curvature check

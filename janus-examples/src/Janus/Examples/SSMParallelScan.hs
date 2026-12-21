@@ -26,16 +26,15 @@
 --    all 128 hidden states per channel in @O(log 128) = 7@ parallel stages.
 -- 2. __Exact Sequential Parity__: cross-checks the parallel affine scan against
 --    sequential host recurrence to machine precision ($< 10^{-11}$).
--- 3. __Reverse-Mode HKD AD Through Parallel Affine Scan__: differentiates MSE
---    loss w.r.t. the structured 'FTraversable' parameter record 'SSMParams'
+-- 3. __Reverse-Mode AD Through Parallel Affine Scan__: differentiates MSE
+--    loss w.r.t. the plain 'Generic' parameter record 'SSMParams'
 --    (decay logits, selective gating, input projections, readout weights, and
---    skip connection) verified vs FD, and trains with compiled 'adAdamUpdate'!
+--    skip connection) verified vs FD, and trains with compiled 'adamStepDefault'!
 module Janus.Examples.SSMParallelScan
   ( SeqLen,
     NChannels,
     NParams,
     SSMParams (..),
-    ssmTemplate,
     SSMConfig (..),
     defaultSSMConfig,
     SSMResult (..),
@@ -49,7 +48,6 @@ where
 
 import Data.Functor.Identity (Identity)
 import Data.Int (Int64)
-import qualified Data.Kind as K
 import qualified Data.Vector.Storable as VS
 import GHC.Generics (Generic)
 import Janus.Examples.Common.CLI
@@ -69,11 +67,8 @@ import Janus.Tensor
     IxDyn,
     IxExpr (IxConst, IxOrd, IxPair, IxUnit),
     IxFin,
-    IxProd,
-    IxSum,
     IxUnit,
     JanusStruct,
-    Tab,
     VectorTab,
     assocScan,
     bindDim,
@@ -81,12 +76,15 @@ import Janus.Tensor
     emptyDimEnv,
     forIx,
     iterateStepsWithCtx,
+    iterateWithCtx,
     ixOrd,
     koggeStoneAffineScan,
     lit,
+    packTab,
     quadrance,
     quotT,
     remT,
+    reshapeTab,
     select,
     tabFromList,
     (!),
@@ -94,20 +92,11 @@ import Janus.Tensor
     (.==),
   )
 import Janus.Tensor.AD
-  ( ADVal (..),
-    FFoldable (..),
-    FFunctor (..),
-    FTraversable (..),
-    FZip (..),
-    adAdamUpdate,
-    adNorm,
-    adPackVec,
-    adUnpackVec,
-    ffmapDefault,
-    ffoldMapDefault,
-    gftraverse,
-    gfzipWith,
+  ( AdamState (..),
+    adamStepDefault,
     grad,
+    initAdam,
+    l2Norm,
     valueAndGrad,
   )
 import System.FilePath ((</>))
@@ -129,40 +118,18 @@ type SeqIx = IxFin SeqLen
 
 type ParamIx = IxFin NParams
 
-type SSMCtx = IxProd (IxFin 2) SeqIx
-
-type SSMState = IxProd (IxFin 3) ParamIx
-
 type SSMDiag = IxFin 2
 
--- | Structured HKD parameter record for the 4-channel diagonal selective SSM
+-- | Parameter record for the 4-channel diagonal selective SSM
 -- (4 decay logits + 4 selective gates + 4 input projections + 4 readouts + 1 skip = 17 params).
-data SSMParams (f :: K.Type -> K.Type) = SSMParams
-  { ssmALogit :: !(f (VectorTab NChannels (Expr Double))),
-    ssmAlphaMod :: !(f (VectorTab NChannels (Expr Double))),
-    ssmBProj :: !(f (VectorTab NChannels (Expr Double))),
-    ssmCReadout :: !(f (VectorTab NChannels (Expr Double))),
-    ssmDSkip :: !(f (Expr Double))
+data SSMParams = SSMParams
+  { ssmALogit :: !(VectorTab NChannels (Expr Double)),
+    ssmAlphaMod :: !(VectorTab NChannels (Expr Double)),
+    ssmBProj :: !(VectorTab NChannels (Expr Double)),
+    ssmCReadout :: !(VectorTab NChannels (Expr Double)),
+    ssmDSkip :: !(Expr Double)
   }
   deriving stock (Generic)
-
-instance FFunctor SSMParams where ffmap = ffmapDefault
-
-instance FFoldable SSMParams where ffoldMap = ffoldMapDefault
-
-instance FTraversable SSMParams where ftraverse = gftraverse
-
-instance FZip SSMParams where fzipWith = gfzipWith
-
-ssmTemplate :: SSMParams ADVal
-ssmTemplate =
-  SSMParams
-    { ssmALogit = ADTab (forIx (const 0.0)),
-      ssmAlphaMod = ADTab (forIx (const 0.0)),
-      ssmBProj = ADTab (forIx (const 0.0)),
-      ssmCReadout = ADTab (forIx (const 0.0)),
-      ssmDSkip = ADExpr 0.0
-    }
 
 data SSMConfig = SSMConfig
   { ssmSteps :: !Int,
@@ -225,9 +192,9 @@ sigmoidE x = 1.0 / (1.0 + exp (negate x))
 
 -- | 4-channel diagonal selective SSM forward pass using compiled
 -- 'koggeStoneAffineScan' (native @O(log T)@ forward + backward AD scan, zero
--- Haskell-level stage unrolling) parameterized by structured 'SSMParams'.
-ssmForward :: VectorTab SeqLen (Expr Double) -> SSMParams ADVal -> VectorTab SeqLen (Expr Double)
-ssmForward uSeq (SSMParams (ADTab aLogit) (ADTab alphaMod) (ADTab bProj) (ADTab cVec) (ADExpr dSkip)) =
+-- Haskell-level stage unrolling) parameterized by 'SSMParams'.
+ssmForward :: VectorTab SeqLen (Expr Double) -> SSMParams -> VectorTab SeqLen (Expr Double)
+ssmForward uSeq (SSMParams aLogit alphaMod bProj cVec dSkip) =
   let runCh c =
         let aL = aLogit ! IxConst c
             alp = alphaMod ! IxConst c
@@ -308,7 +275,7 @@ ssmFiniteDiffBatch eps uSeq ySeq p0 =
    in forIx @ParamIx $ \(IxOrd k) ->
         ((losses ! IxPair (IxOrd (2 * k)) IxUnit) - (losses ! IxPair (IxOrd (2 * k + 1)) IxUnit)) / (2.0 * eps)
 
-ssmLoss :: VectorTab SeqLen (Expr Double) -> VectorTab SeqLen (Expr Double) -> SSMParams ADVal -> Expr Double
+ssmLoss :: VectorTab SeqLen (Expr Double) -> VectorTab SeqLen (Expr Double) -> SSMParams -> Expr Double
 ssmLoss uSeq ySeq params =
   let yHat = ssmForward uSeq params
    in quadrance (liftA2 (-) yHat ySeq) / 128.0
@@ -316,25 +283,14 @@ ssmLoss uSeq ySeq params =
 ssmAdamStep ::
   Expr Double ->
   Expr Int64 ->
-  Tab SSMCtx (Expr Double) ->
-  Tab SSMState (Expr Double) ->
-  Tab (IxSum SSMState SSMDiag) (Expr Double)
-ssmAdamStep lr t ctx st =
-  let uSeq = forIx @SeqIx (\i -> ctx ! IxPair (IxConst 0) i)
-      ySeq = forIx @SeqIx (\i -> ctx ! IxPair (IxConst 1) i)
-      params = adUnpackVec ssmTemplate (forIx @ParamIx (\i -> st ! IxPair (IxConst 0) i))
-      m = adUnpackVec ssmTemplate (forIx @ParamIx (\i -> st ! IxPair (IxConst 1) i))
-      v = adUnpackVec ssmTemplate (forIx @ParamIx (\i -> st ! IxPair (IxConst 2) i))
-      (lossVal, g) = valueAndGrad (ssmLoss uSeq ySeq) params
-      (newParams, newM, newV) = adAdamUpdate lr 0.9 0.999 1.0e-8 t params m v g
-      newParamsVec = adPackVec @NParams newParams
-      newMVec = adPackVec @NParams newM
-      newVVec = adPackVec @NParams newV
-      nextSt =
-        forIx @SSMState $ \(IxPair (IxOrd k) j) ->
-          select (k .== 0) (newParamsVec ! j) (select (k .== 1) (newMVec ! j) (newVVec ! j))
-      diag = tabFromList @SSMDiag [lossVal, adNorm g]
-   in concatTab nextSt diag
+  (VectorTab SeqLen (Expr Double), VectorTab SeqLen (Expr Double)) ->
+  AdamState SSMParams ->
+  (AdamState SSMParams, VectorTab 2 (Expr Double))
+ssmAdamStep lr t (uSeq, ySeq) st =
+  let (lossVal, g) = valueAndGrad (ssmLoss uSeq ySeq) (adamParams st)
+      nextSt = adamStepDefault lr t st g
+      diag = tabFromList @SSMDiag [lossVal, l2Norm g]
+   in (nextSt, diag)
 
 -- | Host sequential reference for verifying exact 'koggeStoneAffineScan' parity.
 hostSequentialSSM :: VS.Vector Double -> VS.Vector Double -> VS.Vector Double
@@ -399,24 +355,16 @@ runSSMParallelScan opts cfg = do
       opts
       bCfg
       dEnv
-      ( \u y pInit ->
-          let pInitRec = adUnpackVec ssmTemplate pInit
-              yP0 = ssmForward u pInitRec
-              adG = adPackVec @NParams (grad (ssmLoss u y) pInitRec)
-              fdG = ssmFiniteDiffBatch (lit 1.0e-6) u y pInit
-              ctx =
-                forIx @SSMCtx $ \(IxPair (IxOrd r) i) ->
-                  select (r .== 0) (u ! i) (y ! i)
-              st0 =
-                forIx @SSMState $ \(IxPair (IxOrd k) j) ->
-                  select (k .== 0) (pInit ! j) 0.0
+      ( \u y (pInit :: SSMParams) ->
+          let yP0 = ssmForward u pInit
+              adG = grad (ssmLoss u y) pInit
+              fdG = ssmFiniteDiffBatch (lit 1.0e-6) u y (reshapeTab @ParamIx (packTab pInit))
               (finSt, ds) =
-                iterateStepsWithCtx @(IxDyn "Steps")
+                iterateWithCtx @(IxDyn "Steps")
                   (ssmAdamStep (lit (ssmLearningRate cfg)))
-                  ctx
-                  st0
-              finP = adUnpackVec ssmTemplate (forIx @ParamIx (\j -> finSt ! IxPair (IxConst 0) j))
-              pSeq = ssmForward u finP
+                  (u, y)
+                  (initAdam pInit)
+              pSeq = ssmForward u (adamParams finSt)
            in yP0 :&: adG :&: fdG :&: ds :&: pSeq
       )
       uVec

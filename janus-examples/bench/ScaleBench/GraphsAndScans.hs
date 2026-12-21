@@ -20,22 +20,10 @@ where
 
 import Data.Functor.Identity (Identity)
 import Data.Int (Int64)
-import qualified Data.Kind as K
 import qualified Data.Vector.Storable as VS
 import GHC.Generics (Generic)
 import Janus.Tensor
-import Janus.Tensor.AD
-  ( ADVal (..),
-    FFoldable (..),
-    FFunctor (..),
-    FTraversable (..),
-    FZip (..),
-    ffmapDefault,
-    ffoldMapDefault,
-    gftraverse,
-    gfzipWith,
-    valueAndGrad,
-  )
+import Janus.Tensor.AD (valueAndGrad)
 import ScaleBench.Common
 import Text.Printf (printf)
 
@@ -129,25 +117,17 @@ graphPathsBench =
 
 type FGStateIx = IxDyn "S"
 
-data FactorPotentials a (f :: K.Type -> K.Type) = FactorPotentials
-  { fpU0 :: !(f (Tab FGStateIx (Expr a))),
-    fpU1 :: !(f (Tab FGStateIx (Expr a))),
-    fpU2 :: !(f (Tab FGStateIx (Expr a))),
-    fpU3 :: !(f (Tab FGStateIx (Expr a))),
-    fpP01 :: !(f (Tab (IxProd FGStateIx FGStateIx) (Expr a))),
-    fpP12 :: !(f (Tab (IxProd FGStateIx FGStateIx) (Expr a))),
-    fpP23 :: !(f (Tab (IxProd FGStateIx FGStateIx) (Expr a))),
-    fpTh012 :: !(f (Tab (IxProd FGStateIx (IxProd FGStateIx FGStateIx)) (Expr a)))
+data FactorPotentials a = FactorPotentials
+  { fpU0 :: !(Tab FGStateIx (Expr a)),
+    fpU1 :: !(Tab FGStateIx (Expr a)),
+    fpU2 :: !(Tab FGStateIx (Expr a)),
+    fpU3 :: !(Tab FGStateIx (Expr a)),
+    fpP01 :: !(Tab (IxProd FGStateIx FGStateIx) (Expr a)),
+    fpP12 :: !(Tab (IxProd FGStateIx FGStateIx) (Expr a)),
+    fpP23 :: !(Tab (IxProd FGStateIx FGStateIx) (Expr a)),
+    fpTh012 :: !(Tab (IxProd FGStateIx (IxProd FGStateIx FGStateIx)) (Expr a))
   }
   deriving stock (Generic)
-
-instance FFunctor (FactorPotentials a) where ffmap = ffmapDefault
-
-instance FFoldable (FactorPotentials a) where ffoldMap = ffoldMapDefault
-
-instance FTraversable (FactorPotentials a) where ftraverse = gftraverse
-
-instance FZip (FactorPotentials a) where fzipWith = gfzipWith
 
 factorGraphKernel ::
   forall a.
@@ -166,15 +146,15 @@ factorGraphKernel nStates _nBatch =
         litF 0.6 * (litF 2.0 * randUniform01T (lit 2309) (castT ((i * sE + j) * sE + k)) - 1)
       pots0 =
         FactorPotentials
-          (ADTab (mkU 2301))
-          (ADTab (mkU 2302))
-          (ADTab (mkU 2303))
-          (ADTab (mkU 2304))
-          (ADTab (mkP 2305))
-          (ADTab (mkP 2306))
-          (ADTab (mkP 2307))
-          (ADTab th012)
-      fgTerm (FactorPotentials (ADTab u0) (ADTab u1) (ADTab u2) (ADTab u3) (ADTab p01) (ADTab p12) (ADTab p23) (ADTab th)) x0 x1 x2 x3 =
+          (mkU 2301)
+          (mkU 2302)
+          (mkU 2303)
+          (mkU 2304)
+          (mkP 2305)
+          (mkP 2306)
+          (mkP 2307)
+          th012
+      fgTerm (FactorPotentials u0 u1 u2 u3 p01 p12 p23 th) x0 x1 x2 x3 =
         ind u0 x0
           .* ind u1 x1
           .* ind u2 x2
@@ -183,7 +163,7 @@ factorGraphKernel nStates _nBatch =
           .* ind p12 x1 x2
           .* ind p23 x2 x3
           .* ind th x0 x1 x2
-      -- 1. LogSR exact log Z + joint reverse-mode HKD AD marginals over all 8 factors!
+      -- 1. LogSR exact log Z + joint reverse-mode AD marginals over all 8 factors!
       logZFn pots =
         contractScalarWith @LogSR $
           sumOver $ \x0 -> sumOver $ \x1 -> sumOver $ \x2 -> sumOver $ \x3 ->
@@ -201,14 +181,14 @@ factorGraphKernel nStates _nBatch =
       -- Run B sweeps of (valueAndGrad logZ + MAP + open-axis marginal) to scale cleanly to ~10s
       stepFn t st =
         let shift = litF 0.01 * i64ToF t
-            u0' = forIx @FGStateIx (\i -> (let ADTab t0 = fpU0 pots0 in t0 ! i) + shift)
-            potsT = pots0 {fpU0 = ADTab u0'}
+            u0' = forIx @FGStateIx (\i -> (fpU0 pots0 ! i) + shift)
+            potsT = pots0 {fpU0 = u0'}
             (lz, gPots) = valueAndGrad logZFn potsT
             ms = mapScore potsT
             m0 = marg0 potsT
-            ADTab gU0 = fpU0 gPots
+            gU0 = fpU0 gPots
             adErr = sqrt (sumIx @FGStateIx (\i -> let d = (gU0 ! i) - exp ((m0 ! i) - lz) in d * d))
-            nextAcc = tabFromList @(IxFin 4) [lz, ms, adErr, (st ! IxConst 3) + adNormT @a gPots]
+            nextAcc = tabFromList @(IxFin 4) [lz, ms, adErr, (st ! IxConst 3) + l2NormT @a gPots]
          in concatTab nextAcc (forIx @IxUnit (const lz))
       (endSt, _) = iterateSteps @(IxDyn "B") @(IxFin 4) @IxUnit stepFn (tabFromList @(IxFin 4) [0, 0, 0, 0])
    in endSt

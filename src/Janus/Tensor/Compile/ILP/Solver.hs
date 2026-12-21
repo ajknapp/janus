@@ -7,9 +7,8 @@
 {-# LANGUAGE RoleAnnotations #-}
 {-# LANGUAGE ScopedTypeVariables #-}
 
--- | Pure, deterministic, rank-2 phantom-branded monadic MILP builder,
--- kind-typed variable handles, affine linear expression DSL, and HiGHS solver
--- frontend for @Janus.Tensor@'s ILP graph optimizer.
+-- | Unified, rank-2 phantom-branded, kind-typed monadic MILP DSL and HiGHS
+-- solver frontend for @Janus.Tensor@'s ILP graph optimizer.
 --
 -- Static guarantees:
 --
@@ -18,21 +17,34 @@
 --    model's solution.
 -- 2. Kind-typed handles ('BinVar s', 'IntVar s', 'ContVar s') statically
 --    restrict binary combinators ('addOneHot', 'addBilinearPairing',
---    'addImplies', 'addMutex', 'withSolvedMILPTopKBin') to binary variables.
--- 3. Finite-coefficient validation rejects @NaN@ / @Infinity@ before FFI.
--- 4. 'solveMILPWithLazyCutsIO' verifies zero remaining violated cuts even on
+--    'addImplies', 'addMutex', 'withSolvedMILPTopK') to binary variables.
+-- 3. 'BinChoice s' and 'OneHot s a' represent fixed constants without
+--    allocating dummy HiGHS columns.
+-- 4. Finite-coefficient validation rejects @NaN@ \/ @Infinity@ before FFI.
+-- 5. 'solveMILPWithLazyCutsIO' verifies zero remaining violated cuts even on
 --    the final round, never returning an infeasible solution silently.
 module Janus.Tensor.Compile.ILP.Solver
-  ( -- * Branded & Kind-Typed MILP Handles
+  ( -- * Branded, Kind-Typed Variable Handles & Fixed-Free Choices
     VarKind (..),
     TypedVar,
+    unTypedVar,
     BinVar,
     IntVar,
     ContVar,
-    VarId,
-    unVarId,
-    IsVar (..),
-    toVarId,
+    BinChoice (..),
+    binChoiceExpr,
+    binChoiceVal,
+    binChoiceVar,
+    addBinChoiceCost,
+    setBinChoiceHint,
+    OneHot (..),
+    addOneHot,
+    addOneHotHinted,
+    addOneHotConstr,
+    pickOneHot,
+    oneHotBinVars,
+    oneHotPairs,
+    oneHotExpr,
 
     -- * Affine Linear Expression Algebra & Combinators
     LinExpr (..),
@@ -44,6 +56,7 @@ module Janus.Tensor.Compile.ILP.Solver
     (.+.),
     (.-.),
     (*.),
+    evalLinExpr,
     (.<=.),
     (.>=.),
     (.==.),
@@ -51,11 +64,13 @@ module Janus.Tensor.Compile.ILP.Solver
     addLinGe,
     addLinEq,
     addLinBounds,
-    addOneHot,
     addBilinearPairing,
+    addPartitionBilinear,
+    addSOS1Bilinear,
     addImplies,
     addMutex,
     addEpigraphMax,
+    addRankEqWhen,
 
     -- * MILP Builder & Cuts
     MILPProblem (..),
@@ -64,20 +79,13 @@ module Janus.Tensor.Compile.ILP.Solver
     cutLe,
     cutGe,
     runMILPBuilderWith,
-    addBinaryVar,
+    addBinVar,
     addIntVar,
     addContVar,
-    addBinVar,
-    addIntVarT,
-    addContVarT,
-    setVarHint,
+    setHint,
     setBinHint,
-    setTypedHint,
     addObjCoeff,
-    addRowLe,
-    addRowGe,
-    addRowEq,
-    addRowBounds,
+    addObjOffset,
     addCut,
     posInf,
     negInf,
@@ -90,8 +98,6 @@ module Janus.Tensor.Compile.ILP.Solver
     withSolvedMILPIO,
     withSolvedMILPTopK,
     withSolvedMILPTopKIO,
-    withSolvedMILPTopKBin,
-    withSolvedMILPTopKBinIO,
     solveMILPWithLazyCuts,
     solveMILPWithLazyCutsIO,
     solveMILPIO,
@@ -100,18 +106,18 @@ module Janus.Tensor.Compile.ILP.Solver
     solveMILPTopK,
 
     -- * Brand-Safe Solution Queries
-    varValue,
+    varVal,
     varBool,
-    varValueT,
-    varBoolT,
-    varIntT,
+    varInt,
   )
 where
 
+import Control.Monad (forM_)
 import Control.Monad.State.Strict (State, gets, modify', runState)
 import Data.Int (Int32)
 import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
+import Data.Maybe (mapMaybe)
 import qualified Data.Vector.Storable as VS
 import Janus.CBits.HiGHS
   ( HighsOptions (..),
@@ -132,12 +138,6 @@ import System.IO.Unsafe (unsafePerformIO)
 data VarKind = VBin | VInt | VCont
   deriving stock (Eq, Ord, Show)
 
--- | Opaque column handle branded by phantom model tag @s@.
-newtype VarId s = UnsafeVarId {unVarId :: Int}
-  deriving stock (Eq, Ord, Show)
-
-type role VarId nominal
-
 -- | Kind-typed column handle branded by variable kind @k@ and model tag @s@.
 newtype TypedVar (k :: VarKind) s = UnsafeTypedVar {unTypedVar :: Int}
   deriving stock (Eq, Ord, Show)
@@ -150,30 +150,98 @@ type IntVar s = TypedVar 'VInt s
 
 type ContVar s = TypedVar 'VCont s
 
--- | Erase the 'VarKind' phantom tag when interoperating with untyped APIs.
-toVarId :: TypedVar k s -> VarId s
-toVarId (UnsafeTypedVar i) = UnsafeVarId i
-{-# INLINE toVarId #-}
+-- | Either a statically fixed boolean or a free binary decision variable
+-- (eliminates allocating dummy fixed @[0,0]@ / @[1,1]@ columns in HiGHS).
+data BinChoice s
+  = BinFixed !Bool
+  | BinFree !(BinVar s)
+  deriving stock (Eq, Ord, Show)
 
--- | Polymorphic projection from either 'VarId' or 'TypedVar k' to 'VarId'.
-class IsVar v where
-  varIdOf :: v s -> VarId s
+type role BinChoice nominal
 
-instance IsVar VarId where
-  varIdOf = id
-  {-# INLINE varIdOf #-}
+binChoiceExpr :: BinChoice s -> LinExpr s
+binChoiceExpr (BinFixed False) = linZero
+binChoiceExpr (BinFixed True) = linConst 1.0
+binChoiceExpr (BinFree v) = linVar v
+{-# INLINE binChoiceExpr #-}
 
-instance IsVar (TypedVar k) where
-  varIdOf = toVarId
-  {-# INLINE varIdOf #-}
+binChoiceVal :: MILPSolution s -> BinChoice s -> Bool
+binChoiceVal _ (BinFixed b) = b
+binChoiceVal sol (BinFree v) = varBool sol v
+{-# INLINE binChoiceVal #-}
+
+binChoiceVar :: BinChoice s -> Maybe (BinVar s)
+binChoiceVar (BinFixed _) = Nothing
+binChoiceVar (BinFree v) = Just v
+{-# INLINE binChoiceVar #-}
+
+addBinChoiceCost :: BinChoice s -> Double -> MILPBuilder s ()
+addBinChoiceCost (BinFixed False) _ = pure ()
+addBinChoiceCost (BinFixed True) c = addObjOffset c
+addBinChoiceCost (BinFree v) c = addObjCoeff v c
+
+setBinChoiceHint :: BinChoice s -> Bool -> MILPBuilder s ()
+setBinChoiceHint (BinFixed _) _ = pure ()
+setBinChoiceHint (BinFree v) b = setBinHint v b
+
+-- | Typed one-hot discrete choice family (allocates zero HiGHS columns for a
+-- singleton candidate).
+data OneHot s a
+  = OneHotFixed !a
+  | OneHotVars ![(a, BinVar s)]
+  deriving stock (Eq, Show)
+
+type role OneHot nominal representational
+
+addOneHotHinted :: Int -> [a] -> MILPBuilder s (OneHot s a)
+addOneHotHinted _ [] = error "Solver.addOneHotHinted: empty candidate list"
+addOneHotHinted _ [single] = pure (OneHotFixed single)
+addOneHotHinted hintIdx cands = do
+  pairs <-
+    sequence
+      [ do
+          v <- addBinVar 0.0
+          setBinHint v (idx == hintIdx)
+          pure (c, v)
+        | (idx, c) <- zip [0 ..] cands
+      ]
+  addOneHotConstr (map snd pairs)
+  pure (OneHotVars pairs)
+
+addOneHot :: [a] -> MILPBuilder s (OneHot s a)
+addOneHot = addOneHotHinted 0
+
+-- | Enforce exact one-hot selection @sum xs == 1@.
+addOneHotConstr :: [BinVar s] -> MILPBuilder s ()
+addOneHotConstr xs = addLinEq (linSum (map linVar xs)) 1.0
+
+pickOneHot :: MILPSolution s -> OneHot s a -> a
+pickOneHot _ (OneHotFixed a) = a
+pickOneHot sol (OneHotVars pairs) =
+  case [a | (a, v) <- pairs, varBool sol v] of
+    (a : _) -> a
+    [] -> case pairs of
+      ((a, _) : _) -> a
+      [] -> error "Solver.pickOneHot: empty OneHotVars"
+
+oneHotBinVars :: OneHot s a -> [BinVar s]
+oneHotBinVars (OneHotFixed _) = []
+oneHotBinVars (OneHotVars ps) = map snd ps
+
+oneHotPairs :: OneHot s a -> [(a, LinExpr s)]
+oneHotPairs (OneHotFixed a) = [(a, linConst 1.0)]
+oneHotPairs (OneHotVars ps) = [(a, linVar v) | (a, v) <- ps]
+
+oneHotExpr :: (a -> Double) -> OneHot s a -> LinExpr s
+oneHotExpr f (OneHotFixed a) = linConst (f a)
+oneHotExpr f (OneHotVars ps) = linSum [linTerm (f a) v | (a, v) <- ps]
 
 --------------------------------------------------------------------------------
 -- 2. Affine Linear Expression Algebra (`LinExpr s`)
 --------------------------------------------------------------------------------
 
 -- | Affine linear expression @sum_i (c_i * x_i) + leConst@ branded by model
--- tag @s@. Forms a vector space over @Double@ extended by constant offsets,
--- automatically combining duplicate columns and dropping exact zeros.
+-- tag @s@. Automatically combines duplicate columns and drops exact zeros.
 data LinExpr s = LinExpr
   { leTerms :: !(IM.IntMap Double),
     leConst :: !Double
@@ -190,13 +258,13 @@ linConst :: Double -> LinExpr s
 linConst c = LinExpr IM.empty c
 {-# INLINE linConst #-}
 
-linTerm :: (IsVar v) => Double -> v s -> LinExpr s
-linTerm c v
+linTerm :: Double -> TypedVar k s -> LinExpr s
+linTerm c (UnsafeTypedVar vid)
   | c == 0.0 = linZero
-  | otherwise = LinExpr (IM.singleton (unVarId (varIdOf v)) c) 0.0
+  | otherwise = LinExpr (IM.singleton vid c) 0.0
 {-# INLINE linTerm #-}
 
-linVar :: (IsVar v) => v s -> LinExpr s
+linVar :: TypedVar k s -> LinExpr s
 linVar = linTerm 1.0
 {-# INLINE linVar #-}
 
@@ -223,6 +291,10 @@ infixl 7 *.
 linSum :: [LinExpr s] -> LinExpr s
 linSum = foldl' (.+.) linZero
 
+evalLinExpr :: MILPSolution s -> LinExpr s -> Double
+evalLinExpr sol (LinExpr ts c) =
+  IM.foldlWithKey' (\acc vid w -> acc + w * (msValues sol VS.! vid)) c ts
+
 --------------------------------------------------------------------------------
 -- 3. MILP Builder & Algebraic Constraint Combinators
 --------------------------------------------------------------------------------
@@ -241,20 +313,19 @@ data RowSpec = RowSpec
   }
   deriving stock (Eq, Show)
 
--- | A branded linear cut generated during lazy cutting-plane separation
--- (e.g., violated triangle transitivity cuts @s_uw <= s_uv + s_vw@).
+-- | A branded linear cut generated during lazy cutting-plane separation.
 data Cut s = Cut
-  { cutTerms :: ![(VarId s, Double)],
+  { cutExpr :: !(LinExpr s),
     cutLower :: !Double,
     cutUpper :: !Double
   }
   deriving stock (Eq, Show)
 
-cutLe :: [(VarId s, Double)] -> Double -> Cut s
-cutLe terms rhs = Cut terms negInf rhs
+cutLe :: LinExpr s -> Double -> Cut s
+cutLe e rhs = Cut e negInf rhs
 
-cutGe :: [(VarId s, Double)] -> Double -> Cut s
-cutGe terms rhs = Cut terms rhs posInf
+cutGe :: LinExpr s -> Double -> Cut s
+cutGe e rhs = Cut e rhs posInf
 
 data BuildState s = BuildState
   { bsNextVar :: !Int,
@@ -268,8 +339,8 @@ data BuildState s = BuildState
 newtype MILPBuilder s a = MILPBuilder {unMILPBuilder :: State (BuildState s) a}
   deriving newtype (Functor, Applicative, Monad)
 
-data MILPProblem s = MILPProblem
-  { mpRaw :: !HighsRawProblem
+newtype MILPProblem s = MILPProblem
+  { mpRaw :: HighsRawProblem
   }
   deriving stock (Eq, Show)
 
@@ -296,78 +367,45 @@ addVarRaw lo hi isInt objC = MILPBuilder $ do
       }
   pure vid
 
-addBinaryVar :: Double -> MILPBuilder s (VarId s)
-addBinaryVar objC = UnsafeVarId <$> addVarRaw 0.0 1.0 True objC
-
-addIntVar :: Double -> Double -> Double -> MILPBuilder s (VarId s)
-addIntVar lo hi objC = UnsafeVarId <$> addVarRaw lo hi True objC
-
-addContVar :: Double -> Double -> Double -> MILPBuilder s (VarId s)
-addContVar lo hi objC = UnsafeVarId <$> addVarRaw lo hi False objC
-
 addBinVar :: Double -> MILPBuilder s (BinVar s)
 addBinVar objC = UnsafeTypedVar <$> addVarRaw 0.0 1.0 True objC
 
-addIntVarT :: Double -> Double -> Double -> MILPBuilder s (IntVar s)
-addIntVarT lo hi objC = UnsafeTypedVar <$> addVarRaw lo hi True objC
+addIntVar :: Double -> Double -> Double -> MILPBuilder s (IntVar s)
+addIntVar lo hi objC = UnsafeTypedVar <$> addVarRaw lo hi True objC
 
-addContVarT :: Double -> Double -> Double -> MILPBuilder s (ContVar s)
-addContVarT lo hi objC = UnsafeTypedVar <$> addVarRaw lo hi False objC
+addContVar :: Double -> Double -> Double -> MILPBuilder s (ContVar s)
+addContVar lo hi objC = UnsafeTypedVar <$> addVarRaw lo hi False objC
 
--- | Supply an optional primal warm-start hint for a variable (passed to HiGHS
--- via @Highs_setSparseSolution@).
-setVarHint :: VarId s -> Double -> MILPBuilder s ()
-setVarHint (UnsafeVarId vid) val = MILPBuilder $
+setHint :: TypedVar k s -> Double -> MILPBuilder s ()
+setHint (UnsafeTypedVar vid) val = MILPBuilder $
   modify' (\st -> st {bsHints = IM.insert vid val (bsHints st)})
 
 setBinHint :: BinVar s -> Bool -> MILPBuilder s ()
-setBinHint v b = setVarHint (toVarId v) (if b then 1.0 else 0.0)
+setBinHint v b = setHint v (if b then 1.0 else 0.0)
 
-setTypedHint :: TypedVar k s -> Double -> MILPBuilder s ()
-setTypedHint v = setVarHint (toVarId v)
-
-addObjCoeff :: (IsVar v) => v s -> Double -> MILPBuilder s ()
-addObjCoeff v c
+addObjCoeff :: TypedVar k s -> Double -> MILPBuilder s ()
+addObjCoeff (UnsafeTypedVar vid) c
   | c == 0.0 = pure ()
-  | otherwise =
-      let UnsafeVarId vid = varIdOf v
-       in MILPBuilder $
-            modify' (\st -> st {bsObjCoeffs = IM.insertWith (+) vid c (bsObjCoeffs st)})
+  | otherwise = MILPBuilder $
+      modify' (\st -> st {bsObjCoeffs = IM.insertWith (+) vid c (bsObjCoeffs st)})
 
--- | Combine duplicate column indices in a linear row and drop exact zeros.
-normalizeTerms :: [(VarId s, Double)] -> [(Int, Double)]
-normalizeTerms terms =
-  filter (\(_, v) -> v /= 0.0) $
-    IM.toAscList $
-      foldl' (\m (UnsafeVarId k, v) -> IM.insertWith (+) k v m) IM.empty terms
+addObjOffset :: Double -> MILPBuilder s ()
+addObjOffset c
+  | c == 0.0 = pure ()
+  | otherwise = MILPBuilder $
+      modify' (\st -> st {bsObjOffset = bsObjOffset st + c})
 
-addRowBounds :: Double -> [(VarId s, Double)] -> Double -> MILPBuilder s ()
-addRowBounds lo terms hi = MILPBuilder $ do
-  let norm = normalizeTerms terms
-  modify' (\st -> st {bsRevRows = RowSpec norm lo hi : bsRevRows st})
-
--- | Add linear inequality @sum (c_i * x_i) <= rhs@.
-addRowLe :: [(VarId s, Double)] -> Double -> MILPBuilder s ()
-addRowLe terms rhs = addRowBounds negInf terms rhs
-
--- | Add linear inequality @sum (c_i * x_i) >= rhs@.
-addRowGe :: [(VarId s, Double)] -> Double -> MILPBuilder s ()
-addRowGe terms rhs = addRowBounds rhs terms posInf
-
--- | Add linear equality @sum (c_i * x_i) == rhs@.
-addRowEq :: [(VarId s, Double)] -> Double -> MILPBuilder s ()
-addRowEq terms rhs = addRowBounds rhs terms rhs
-
-addCut :: Cut s -> MILPBuilder s ()
-addCut (Cut terms lo hi) = addRowBounds lo terms hi
-
--- | Add affine linear bounds @lo <= expr <= hi@.
+-- | Add affine linear bounds @lo <= expr <= hi@ (omitting vacuous constant
+-- tautologies when all variables are statically fixed via 'BinChoice'/'OneHot').
 addLinBounds :: Double -> LinExpr s -> Double -> MILPBuilder s ()
 addLinBounds lo (LinExpr ts c) hi = MILPBuilder $ do
   let norm = filter (\(_, v) -> v /= 0.0) (IM.toAscList ts)
       lo' = if lo <= negInf then negInf else lo - c
       hi' = if hi >= posInf then posInf else hi - c
-  modify' (\st -> st {bsRevRows = RowSpec norm lo' hi' : bsRevRows st})
+      isVacuous = null norm && lo' <= 1.0e-9 && hi' >= -1.0e-9
+  if isVacuous
+    then pure ()
+    else modify' (\st -> st {bsRevRows = RowSpec norm lo' hi' : bsRevRows st})
 
 addLinLe :: LinExpr s -> Double -> MILPBuilder s ()
 addLinLe expr rhs = addLinBounds negInf expr rhs
@@ -377,6 +415,9 @@ addLinGe expr rhs = addLinBounds rhs expr posInf
 
 addLinEq :: LinExpr s -> Double -> MILPBuilder s ()
 addLinEq expr rhs = addLinBounds rhs expr rhs
+
+addCut :: Cut s -> MILPBuilder s ()
+addCut (Cut expr lo hi) = addLinBounds lo expr hi
 
 (.<=.) :: LinExpr s -> LinExpr s -> MILPBuilder s ()
 e1 .<=. e2 = addLinLe (e1 .-. e2) 0.0
@@ -389,10 +430,6 @@ e1 .==. e2 = addLinEq (e1 .-. e2) 0.0
 
 infix 4 .<=., .>=., .==.
 
--- | Enforce exact one-hot selection @sum xs == 1@.
-addOneHot :: [BinVar s] -> MILPBuilder s ()
-addOneHot xs = addLinEq (linSum (map linVar xs)) 1.0
-
 -- | Exact McCormick linearization of binary product @z == x * y@:
 -- @z <= x@, @z <= y@, @z >= x + y - 1@.
 addBilinearPairing :: BinVar s -> BinVar s -> BinVar s -> MILPBuilder s ()
@@ -400,6 +437,42 @@ addBilinearPairing x y z = do
   linVar z .<=. linVar x
   linVar z .<=. linVar y
   linVar z .>=. (linVar x .+. linVar y .-. linConst 1.0)
+
+-- | Exact continuous linearization of the outer product @w_{i,j} = x_i * y_j@
+-- between two partitions of unity (@sum x_i == 1@, @sum y_j == 1@):
+-- introduces zero extra binary variables (and zero continuous variables when
+-- either family is a singleton).
+addPartitionBilinear ::
+  [(a, LinExpr s)] ->
+  [(b, LinExpr s)] ->
+  MILPBuilder s [((a, b), LinExpr s)]
+addPartitionBilinear [(a, _)] ys = pure [((a, b), ey) | (b, ey) <- ys]
+addPartitionBilinear xs [(b, _)] = pure [((a, b), ex) | (a, ex) <- xs]
+addPartitionBilinear xs ys = do
+  rows <-
+    sequence
+      [ sequence
+          [ do
+              w <- addContVar 0.0 1.0 0.0
+              pure ((a, b), linVar w)
+            | (b, _) <- ys
+          ]
+        | (a, _) <- xs
+      ]
+  forM_ (zip xs rows) $ \((_, ex), row) ->
+    linSum (map snd row) .==. ex
+  forM_ (zip ys (transposeList rows)) $ \((_, ey), col) ->
+    linSum (map snd col) .==. ey
+  pure (concat rows)
+  where
+    transposeList [] = []
+    transposeList ([] : _) = []
+    transposeList mat = mapMaybe safeHead mat : transposeList (map (drop 1) mat)
+    safeHead [] = Nothing
+    safeHead (h : _) = Just h
+
+addSOS1Bilinear :: OneHot s a -> OneHot s b -> MILPBuilder s [((a, b), LinExpr s)]
+addSOS1Bilinear xs ys = addPartitionBilinear (oneHotPairs xs) (oneHotPairs ys)
 
 -- | Logical implication @a => b@ (@a <= b@).
 addImplies :: BinVar s -> BinVar s -> MILPBuilder s ()
@@ -410,8 +483,15 @@ addMutex :: BinVar s -> BinVar s -> MILPBuilder s ()
 addMutex a b = addLinLe (linVar a .+. linVar b) 1.0
 
 -- | Epigraph lower bound @t >= e_i@ for every @e_i@ in @exprs@.
-addEpigraphMax :: (IsVar v) => v s -> [LinExpr s] -> MILPBuilder s ()
+addEpigraphMax :: TypedVar k s -> [LinExpr s] -> MILPBuilder s ()
 addEpigraphMax t = mapM_ (\e -> linVar t .>=. e)
+
+-- | Gated rank equality: when @flag == 1@, enforces @piA == piB@ using tight
+-- big-M bounds @mBA >= piB - piA@ and @mAB >= piA - piB@.
+addRankEqWhen :: ContVar s -> ContVar s -> LinExpr s -> Double -> Double -> MILPBuilder s ()
+addRankEqWhen piA piB flag mBA mAB = do
+  addLinLe (linVar piB .-. linVar piA .+. (mBA *. flag)) mBA
+  addLinLe (linVar piA .-. linVar piB .+. (mAB *. flag)) mAB
 
 finalizeState :: HighsSense -> BuildState s -> MILPProblem s
 finalizeState sense fin =
@@ -435,25 +515,23 @@ finalizeState sense fin =
       initIdx = VS.fromList [fromIntegral c | (c, _) <- hintPairs]
       initVal = VS.fromList [v | (_, v) <- hintPairs]
    in MILPProblem
-        { mpRaw =
-            HighsRawProblem
-              { hrpNumCol = nCol,
-                hrpNumRow = nRow,
-                hrpSense = sense,
-                hrpOffset = bsObjOffset fin,
-                hrpColCost = colCost,
-                hrpColLower = colLo,
-                hrpColUpper = colHi,
-                hrpRowLower = rowLo,
-                hrpRowUpper = rowHi,
-                hrpRowStart = aStart,
-                hrpColIndex = aIdx,
-                hrpNzValue = aVal,
-                hrpIntegrality = colInt,
-                hrpInitSolIndex = initIdx,
-                hrpInitSolValue = initVal
-              }
-        }
+        HighsRawProblem
+          { hrpNumCol = nCol,
+            hrpNumRow = nRow,
+            hrpSense = sense,
+            hrpOffset = bsObjOffset fin,
+            hrpColCost = colCost,
+            hrpColLower = colLo,
+            hrpColUpper = colHi,
+            hrpRowLower = rowLo,
+            hrpRowUpper = rowHi,
+            hrpRowStart = aStart,
+            hrpColIndex = aIdx,
+            hrpNzValue = aVal,
+            hrpIntegrality = colInt,
+            hrpInitSolIndex = initIdx,
+            hrpInitSolValue = initVal
+          }
 
 emptyBuildState :: BuildState s
 emptyBuildState =
@@ -466,9 +544,6 @@ emptyBuildState =
       bsHints = IM.empty
     }
 
--- | Validate that every floating-point coefficient, bound, and warm-start
--- value in a 'HighsRawProblem' is finite (neither @NaN@ nor @Infinity@)
--- before crossing the FFI boundary.
 validateFiniteProblem :: HighsRawProblem -> Either String ()
 validateFiniteProblem p
   | notFinite (hrpOffset p) = Left "HiGHS: non-finite objective offset"
@@ -483,8 +558,6 @@ validateFiniteProblem p
   where
     notFinite x = isNaN x || isInfinite x
 
--- | Compile a 'MILPBuilder' into both its returned handle structure and a CSR
--- 'MILPProblem' branded by the same phantom @s@.
 runMILPBuilderWith :: HighsSense -> MILPBuilder s a -> (a, MILPProblem s)
 runMILPBuilderWith sense builder =
   let (res, fin) = runState (unMILPBuilder builder) emptyBuildState
@@ -495,9 +568,7 @@ runMILPBuilderWith sense builder =
 --------------------------------------------------------------------------------
 
 data SolverConfig = SolverConfig
-  { -- | Wall-clock time limit (ms). @0@ disables wall-clock cutoffs so solver
-    -- termination depends strictly on deterministic node\/iteration limits.
-    scTimeLimitMs :: !Int,
+  { scTimeLimitMs :: !Int,
     scMipRelGap :: !Double,
     scMaxMipNodes :: !(Maybe Int),
     scMaxSimplexIters :: !(Maybe Int),
@@ -506,8 +577,6 @@ data SolverConfig = SolverConfig
   }
   deriving stock (Eq, Ord, Show)
 
--- | Strictly deterministic default HiGHS configuration (@scTimeLimitMs = 0@,
--- single-threaded, deterministic node & simplex iteration budgets).
 defaultSolverConfig :: SolverConfig
 defaultSolverConfig =
   SolverConfig
@@ -532,7 +601,6 @@ data MILPSolution s = MILPSolution
 
 type role MILPSolution nominal
 
--- | Deterministic mathematical solution equality (ignoring wall-clock 'msSolveTimeMs').
 instance Eq (MILPSolution s) where
   a == b =
     msStatus a == msStatus b
@@ -570,7 +638,27 @@ solveMILPIO cfg prob = do
   case validateFiniteProblem rawProb of
     Left err -> pure (Left err)
     Right () -> do
-      rawSol <- solveHighsMip (toHighsOptions cfg) rawProb
+      let opts = toHighsOptions cfg
+      rawSol0 <- solveHighsMip opts rawProb
+      -- Guard against HiGHS MIP-start presolve/postsolve discrepancy where the
+      -- solver reports the reduced-space optimal objective while returning the
+      -- unreduced warm-start primal vector.
+      rawSol <-
+        if not (VS.null (hrpInitSolIndex rawProb))
+          && hrsStatus rawSol0 `elem` [HighsOptimal, HighsWorkLimitFeasible, HighsTimeLimitFeasible]
+          && VS.length (hrsColValues rawSol0) == VS.length (hrpColCost rawProb)
+          then
+            let primalObj =
+                  hrpOffset rawProb
+                    + VS.sum (VS.zipWith (*) (hrpColCost rawProb) (hrsColValues rawSol0))
+                claimedObj = hrsObjective rawSol0
+             in if abs (primalObj - claimedObj) > 1.0e-3 * (1.0 + abs claimedObj)
+                  then
+                    solveHighsMip
+                      opts
+                      rawProb {hrpInitSolIndex = VS.empty, hrpInitSolValue = VS.empty}
+                  else pure rawSol0
+          else pure rawSol0
       case hrsStatus rawSol of
         HighsOptimal -> pure (Right (toMILPSolution rawProb rawSol))
         HighsWorkLimitFeasible -> pure (Right (toMILPSolution rawProb rawSol))
@@ -581,15 +669,10 @@ solveMILPIO cfg prob = do
         HighsTimeLimitNoSolution -> pure (Left "HiGHS: time limit reached without a feasible solution")
         HighsError code -> pure (Left ("HiGHS: solver error code " <> show code))
 
--- | Pure deterministic MILP solver entry point (safe because HiGHS is invoked
--- with fixed @random_seed = 0@, single-threaded by default, deterministic work
--- caps, and no shared mutable global state).
 solveMILP :: SolverConfig -> MILPProblem s -> Either String (MILPSolution s)
 solveMILP cfg prob = unsafePerformIO (solveMILPIO cfg prob)
 {-# NOINLINE solveMILP #-}
 
--- | Rank-2 scoped MILP builder + solver: 'VarId s' / 'TypedVar k s' handles
--- cannot escape and can only query the 'MILPSolution s' produced by this solve.
 withSolvedMILPIO ::
   HighsSense ->
   SolverConfig ->
@@ -609,12 +692,6 @@ withSolvedMILP ::
 withSolvedMILP sense cfg build decode = unsafePerformIO (withSolvedMILPIO sense cfg build decode)
 {-# NOINLINE withSolvedMILP #-}
 
--- | Exact cutting-plane / lazy-cut separation loop (used e.g. for exact
--- partition transitivity cuts @s_uw <= s_uv + s_vw@ on large domain groups).
--- Repeatedly solves the MILP, invokes @separate handles sol@ to find any
--- violated inequalities, adds ONLY the violated cuts, and re-solves up to
--- @maxRounds@ times. If violations still remain at @roundIdx >= maxRounds@,
--- fails cleanly with @Left@ instead of returning an infeasible solution.
 solveMILPWithLazyCutsIO ::
   HighsSense ->
   SolverConfig ->
@@ -665,31 +742,17 @@ solveMILPWithLazyCuts sense cfg maxRounds build separate decode =
 
 -- | Incrementally solve for up to @maxK@ distinct solutions over binary
 -- variables @cutVars@ using @Highs_addRow@ on a single HiGHS model instance.
--- Deduplicates @cutVars@ and filters to verified binary @[0, 1]@ integer
--- columns so duplicate CSR columns or non-binary cuts can never corrupt HiGHS.
-solveMILPTopKIO :: SolverConfig -> Int -> [VarId s] -> MILPProblem s -> IO [MILPSolution s]
+solveMILPTopKIO :: SolverConfig -> Int -> [BinVar s] -> MILPProblem s -> IO [MILPSolution s]
 solveMILPTopKIO cfg maxK cutVars prob = do
   let rawProb = mpRaw prob
   case validateFiniteProblem rawProb of
     Left _ -> pure []
     Right () -> do
-      let nCol = hrpNumCol rawProb
-          isBinCol i =
-            i >= 0
-              && i < nCol
-              && hrpIntegrality rawProb VS.! i == 1
-              && hrpColLower rawProb VS.! i >= 0.0
-              && hrpColUpper rawProb VS.! i <= 1.0
-          uniqBinCuts =
-            [ fromIntegral i
-              | i <- IS.toAscList (IS.fromList (map unVarId cutVars)),
-                isBinCol i
-            ]
-          cutVec = VS.fromList uniqBinCuts
-      rawSols <- solveHighsMipTopK (toHighsOptions cfg) maxK cutVec rawProb
+      let uniqCutIdx = VS.fromList [fromIntegral i | i <- IS.toAscList (IS.fromList (map unTypedVar cutVars))]
+      rawSols <- solveHighsMipTopK (toHighsOptions cfg) maxK uniqCutIdx rawProb
       pure (map (toMILPSolution rawProb) rawSols)
 
-solveMILPTopK :: SolverConfig -> Int -> [VarId s] -> MILPProblem s -> [MILPSolution s]
+solveMILPTopK :: SolverConfig -> Int -> [BinVar s] -> MILPProblem s -> [MILPSolution s]
 solveMILPTopK cfg maxK cutVars prob = unsafePerformIO (solveMILPTopKIO cfg maxK cutVars prob)
 {-# NOINLINE solveMILPTopK #-}
 
@@ -697,7 +760,7 @@ withSolvedMILPTopKIO ::
   HighsSense ->
   SolverConfig ->
   Int ->
-  (forall s. MILPBuilder s (h s, [VarId s])) ->
+  (forall s. MILPBuilder s (h s, [BinVar s])) ->
   (forall s. h s -> MILPSolution s -> r) ->
   IO [r]
 withSolvedMILPTopKIO sense cfg maxK build decode = do
@@ -709,56 +772,25 @@ withSolvedMILPTopK ::
   HighsSense ->
   SolverConfig ->
   Int ->
-  (forall s. MILPBuilder s (h s, [VarId s])) ->
+  (forall s. MILPBuilder s (h s, [BinVar s])) ->
   (forall s. h s -> MILPSolution s -> r) ->
   [r]
 withSolvedMILPTopK sense cfg maxK build decode =
   unsafePerformIO (withSolvedMILPTopKIO sense cfg maxK build decode)
 {-# NOINLINE withSolvedMILPTopK #-}
 
--- | Type-safe Top-K runner statically restricting no-good cut variables to
--- 'BinVar s'.
-withSolvedMILPTopKBinIO ::
-  HighsSense ->
-  SolverConfig ->
-  Int ->
-  (forall s. MILPBuilder s (h s, [BinVar s])) ->
-  (forall s. h s -> MILPSolution s -> r) ->
-  IO [r]
-withSolvedMILPTopKBinIO sense cfg maxK build decode =
-  withSolvedMILPTopKIO sense cfg maxK (fmap (\(h, vs) -> (h, map toVarId vs)) build) decode
-
-withSolvedMILPTopKBin ::
-  HighsSense ->
-  SolverConfig ->
-  Int ->
-  (forall s. MILPBuilder s (h s, [BinVar s])) ->
-  (forall s. h s -> MILPSolution s -> r) ->
-  [r]
-withSolvedMILPTopKBin sense cfg maxK build decode =
-  unsafePerformIO (withSolvedMILPTopKBinIO sense cfg maxK build decode)
-{-# NOINLINE withSolvedMILPTopKBin #-}
-
 --------------------------------------------------------------------------------
 -- 5. Brand-Safe Solution Queries
 --------------------------------------------------------------------------------
 
-varValue :: MILPSolution s -> VarId s -> Double
-varValue sol (UnsafeVarId i) = msValues sol VS.! i
-{-# INLINE varValue #-}
+varVal :: MILPSolution s -> TypedVar k s -> Double
+varVal sol (UnsafeTypedVar i) = msValues sol VS.! i
+{-# INLINE varVal #-}
 
-varBool :: MILPSolution s -> VarId s -> Bool
-varBool sol vid = varValue sol vid >= 0.5
+varBool :: MILPSolution s -> BinVar s -> Bool
+varBool sol v = varVal sol v >= 0.5
 {-# INLINE varBool #-}
 
-varValueT :: MILPSolution s -> TypedVar k s -> Double
-varValueT sol v = varValue sol (toVarId v)
-{-# INLINE varValueT #-}
-
-varBoolT :: MILPSolution s -> BinVar s -> Bool
-varBoolT sol v = varBool sol (toVarId v)
-{-# INLINE varBoolT #-}
-
-varIntT :: MILPSolution s -> IntVar s -> Int
-varIntT sol v = round (varValue sol (toVarId v))
-{-# INLINE varIntT #-}
+varInt :: MILPSolution s -> IntVar s -> Int
+varInt sol v = round (varVal sol v)
+{-# INLINE varInt #-}

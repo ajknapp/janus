@@ -64,34 +64,27 @@ import Janus.Examples.Common.Plot
   )
 import Janus.Tensor
   ( Expr,
-    HNodesDSL (HTCons, HTNil),
     IxDyn,
-    IxExpr (IxConst, IxOrd, IxPair),
+    IxExpr (IxPair),
     IxFin,
     IxProd,
-    IxSum,
     IxUnit,
     MatrixTab,
-    Tab,
     VectorTab,
     bindDim,
-    castT,
     choleskySolve,
     choleskySolveMat,
     concatTab,
     emptyDimEnv,
     forIx,
-    iterateStepsWithCtx,
-    iterateStepsWithHNodes,
+    iterateWithCtx,
     ixOrd,
     letTab,
     lit,
     matmul,
     matvec,
     norm,
-    reshapeTab,
     select,
-    sliceTab,
     sumIx,
     tabFromList,
     transposeTab,
@@ -103,13 +96,16 @@ import Janus.Tensor
     (:&:) (..),
   )
 import Janus.Tensor.AD
-  ( BatchLinSolver (..),
+  ( AdamState (..),
+    BatchLinSolver (..),
     ImplicitSpec (..),
     StationaryDOFSpec (..),
+    adamStepDefault,
     grad,
     hessian,
     hvp,
     implicitDiff,
+    initAdam,
     laplacian,
     stationaryValue1Scalar,
     valueAndGrad,
@@ -129,11 +125,6 @@ type TrIx = IxFin NTrain
 type ValIx = IxFin NVal
 
 type FeatIx = IxFin NFeat
-
--- Context packs: X_tr [24,6] (144) + y_tr [24] (24) + X_val [24,6] (144) + y_val [24] (24) = 336
-type BilevelCtx = IxFin 336
-
-type BilevelState = IxProd (IxFin 3) FeatIx
 
 type BilevelDiag = IxFin 2
 
@@ -251,15 +242,15 @@ innerNewtonSolve xTr yTr rho =
       rhs0 = fmap (/ 24.0) (vecmat yTr xTr)
       w0 = choleskySolve hRidge rhs0
    in fst $
-        iterateStepsWithHNodes @(IxFin 5)
-          ( \_ (HTCons xC (HTCons yC (HTCons rhoC HTNil))) wCur ->
+        iterateWithCtx @(IxFin 5)
+          ( \_ (xC, yC, rhoC) wCur ->
               let g = innerGradW xC yC rhoC wCur
                   h = innerHessW xC yC rhoC wCur
                   delta = choleskySolve h g
                   wNext = forIx @FeatIx (\j -> (wCur ! j) - (delta ! j))
-               in concatTab wNext (forIx @IxUnit (const 0.0))
+               in (wNext, forIx @IxUnit (const (0.0 :: Expr Double)))
           )
-          (HTCons xTr (HTCons yTr (HTCons rho HTNil)))
+          (xTr, yTr, rho)
           w0
 
 -- | Implicitly differentiable inner solution @rho -> w*(rho)@ via 'implicitDiff'
@@ -269,20 +260,19 @@ innerSolveImplicit ::
   VectorTab NTrain (Expr Double) ->
   VectorTab NFeat (Expr Double) ->
   VectorTab NFeat (Expr Double)
-innerSolveImplicit xTr yTr rho0 =
+innerSolveImplicit xTr yTr =
   implicitDiff
-    (\(HTCons rho HTNil) -> innerNewtonSolve xTr yTr rho)
+    (innerNewtonSolve xTr yTr)
     ImplicitSpec
       { impName = "bilevel_logcosh_ridge_wstar",
-        impResidual = \(HTCons rho HTNil) w -> innerGradW xTr yTr rho w,
-        impLinSolve = \(HTCons rho HTNil) w rhs -> choleskySolve (innerHessW xTr yTr rho w) rhs,
-        impAdjSolve = \(HTCons rho HTNil) w barW -> choleskySolve (innerHessW xTr yTr rho w) barW,
+        impResidual = innerGradW xTr yTr,
+        impLinSolve = \rho w rhs -> choleskySolve (innerHessW xTr yTr rho w) rhs,
+        impAdjSolve = \rho w barW -> choleskySolve (innerHessW xTr yTr rho w) barW,
         impBatchLinSolve =
           Just $
-            BatchLinSolver $ \(HTCons rho HTNil) w rhsBatch ->
+            BatchLinSolver $ \rho w rhsBatch ->
               transposeTab (choleskySolveMat (innerHessW xTr yTr rho w) (transposeTab rhsBatch))
       }
-    (HTCons rho0 HTNil)
 
 -- | Optimal inner energy @q(rho) = min_w L(rho, w)@ wrapped in
 -- 'stationaryValue1Scalar' (Envelope Theorem + Schur-complement DOF!).
@@ -292,11 +282,11 @@ stationaryEnergy ::
   VectorTab NFeat (Expr Double) ->
   Expr Double
 stationaryEnergy xTr yTr =
-  let dofSpec :: StationaryDOFSpec '[ '(FeatIx, Double)] FeatIx Double IxUnit Double
+  let dofSpec :: StationaryDOFSpec (VectorTab NFeat (Expr Double)) (VectorTab NFeat (Expr Double)) (Expr Double)
       dofSpec =
         StationaryDOFScalar
-          { sdofGradZ = Just (\(HTCons rho HTNil) w -> innerGradW xTr yTr rho w),
-            sdofBatchNegHessSolve = \(HTCons rho HTNil) w rhsBatch ->
+          { sdofGradZ = Just (innerGradW xTr yTr),
+            sdofBatchNegHessSolve = \rho w rhsBatch ->
               let hMat = innerHessW xTr yTr rho w
                   -- rhsBatch has shape [r, FeatIx]; solve H * X = -rhsBatch^T via choleskySolveMat
                   negRhsT = transposeTab (fmap negate rhsBatch)
@@ -324,40 +314,26 @@ validationMSE xTr yTr xVal yVal rho =
 bilevelAdamStep ::
   Expr Double ->
   Expr Int64 ->
-  Tab BilevelCtx (Expr Double) ->
-  Tab BilevelState (Expr Double) ->
-  Tab (IxSum BilevelState BilevelDiag) (Expr Double)
-bilevelAdamStep lr t ctx st =
-  let xTr = reshapeTab @(IxProd TrIx FeatIx) (sliceTab @(IxFin 144) 0 ctx)
-      yTr = sliceTab @TrIx 144 ctx
-      xVal = reshapeTab @(IxProd ValIx FeatIx) (sliceTab @(IxFin 144) 168 ctx)
-      yVal = sliceTab @ValIx 312 ctx
-      rho = forIx @FeatIx (\i -> st ! IxPair (IxConst 0) i)
-      m = forIx @FeatIx (\i -> st ! IxPair (IxConst 1) i)
-      v = forIx @FeatIx (\i -> st ! IxPair (IxConst 2) i)
-      (lossVal, g) = valueAndGrad (validationMSE xTr yTr xVal yVal) rho
-      tF = castT (t + 1) :: Expr Double
-      (b1, b2) = (0.9 :: Expr Double, 0.999 :: Expr Double)
-      invBc1 = 1.0 / (1.0 - b1 ** tF)
-      invBc2 = 1.0 / (1.0 - b2 ** tF)
-      newM = forIx @FeatIx (\i -> b1 * (m ! i) + (1.0 - b1) * (g ! i))
-      newV = forIx @FeatIx (\i -> b2 * (v ! i) + (1.0 - b2) * (g ! i) * (g ! i))
-      newRho =
-        forIx @FeatIx $ \i ->
-          let raw = (rho ! i) - lr * ((newM ! i) * invBc1) / (sqrt ((newV ! i) * invBc2) + 1.0e-8)
-           in select (raw .< -6.0) (-6.0) (select (raw .> 6.0) 6.0 raw)
-      nextSt =
-        forIx @BilevelState $ \(IxPair (IxOrd k) j) ->
-          select (k .== 0) (newRho ! j) (select (k .== 1) (newM ! j) (newV ! j))
+  ( MatrixTab NTrain NFeat (Expr Double),
+    VectorTab NTrain (Expr Double),
+    MatrixTab NVal NFeat (Expr Double),
+    VectorTab NVal (Expr Double)
+  ) ->
+  AdamState (VectorTab NFeat (Expr Double)) ->
+  (AdamState (VectorTab NFeat (Expr Double)), VectorTab 2 (Expr Double))
+bilevelAdamStep lr t (xTr, yTr, xVal, yVal) st =
+  let (lossVal, g) = valueAndGrad (validationMSE xTr yTr xVal yVal) (adamParams st)
+      rawSt = adamStepDefault lr t st g
+      clampRho raw = select (raw .< -6.0) (-6.0) (select (raw .> 6.0) 6.0 raw)
+      nextSt = rawSt {adamParams = fmap clampRho (adamParams rawSt)}
       diag = tabFromList @BilevelDiag [lossVal, norm g]
-   in concatTab nextSt diag
+   in (nextSt, diag)
 
 runBilevelRidge :: CommonOpts -> BilevelConfig -> IO BilevelResult
 runBilevelRidge opts cfg = do
   bCfg <- mkCBuildConfig opts
   let seed = fromMaybe 42 (optSeed opts)
       (xTr, yTr, xVal, yVal) = generateBilevelData seed (bcNoiseStd cfg)
-      ctxVec = xTr VS.++ yTr VS.++ xVal VS.++ yVal
       rho0 = VS.replicate 6 (-2.5 :: Double) -- initially under-regularized!
       vDir = VS.fromList [0.3, -0.5, 0.4, -0.2, 0.6, -0.35 :: Double]
       epsG = 1.0e-6
@@ -366,36 +342,34 @@ runBilevelRidge opts cfg = do
 
   -- Execute stationarity check, Envelope grad/HVP/Laplacian/Hessian + FD,
   -- bilevel Adam optimization, and final evaluation in ONE multi-output call.
-  statGrad :&: envGrad :&: envHvp :&: envLapVec :&: envHess :&: fdBatchOut :&: finalRho :&: diags :&: finalW :&: finalValMSEVec <-
+  statGrad :&: envGrad :&: envHvp :&: envLap :&: envHess :&: fdBatchOut :&: finalRho :&: diags :&: finalW :&: finalValMSE <-
     runTensorMultiWith
       opts
       bCfg
       dEnv
-      ( \x y xV yV r0 v ctxT ->
+      ( \x y xV yV r0 v ->
           let w0 = letTab (innerSolveImplicit x y r0)
               sGrad = innerGradW x y r0 w0
               eGrad = grad (stationaryEnergy x y) r0
               eHvp = hvp (stationaryEnergy x y) r0 v
-              eLap = forIx @IxUnit (\_ -> laplacian (stationaryEnergy x y) r0)
+              eLap = laplacian (stationaryEnergy x y) r0
               eHess = hessian (stationaryEnergy x y) r0
-              fdCtx = concatTab (concatTab (reshapeTab @(IxFin 144) x) y) (concatTab r0 v)
-              fdStep idx cTab dummySt =
-                let xC = reshapeTab @(IxProd TrIx FeatIx) (sliceTab @(IxFin 144) 0 cTab)
-                    yC = sliceTab @TrIx 144 cTab
-                    rC = sliceTab @FeatIx 168 cTab
-                    vC = sliceTab @FeatIx 174 cTab
-                    sgn = select (idx .== 0) (1.0 :: Expr Double) (-1.0)
+              fdStep idx (xC, yC, rC, vC) dummySt =
+                let sgn = select (idx .== 0) (1.0 :: Expr Double) (-1.0)
                     rG = forIx @FeatIx (\i -> (rC ! i) + sgn * lit epsG * (vC ! i))
                     rH = forIx @FeatIx (\i -> (rC ! i) + sgn * lit epsH * (vC ! i))
                     fdVal = stationaryEnergy xC yC rG
                     gdVal = grad (stationaryEnergy xC yC) rH
-                 in concatTab dummySt (concatTab (forIx @IxUnit (const fdVal)) gdVal)
-              (_, fdB) = iterateStepsWithCtx @(IxFin 2) fdStep fdCtx (forIx @IxUnit (const 0.0))
-              st0 = forIx @BilevelState (\(IxPair (IxOrd k) j) -> select (k .== 0) (r0 ! j) 0.0)
-              (finSt, ds) = iterateStepsWithCtx @(IxDyn "Steps") (bilevelAdamStep (lit (bcLearningRate cfg))) ctxT st0
-              fRho = forIx @FeatIx (\j -> finSt ! IxPair (IxConst 0) j)
+                 in (dummySt, concatTab (forIx @IxUnit (const fdVal)) gdVal)
+              (_, fdB) = iterateWithCtx @(IxFin 2) fdStep (x, y, r0, v) (0.0 :: Expr Double)
+              (finSt, ds) =
+                iterateWithCtx @(IxDyn "Steps")
+                  (bilevelAdamStep (lit (bcLearningRate cfg)))
+                  (x, y, xV, yV)
+                  (initAdam r0)
+              fRho = adamParams finSt
               fW = innerSolveImplicit x y fRho
-              fVal = forIx @IxUnit (\_ -> validationMSE x y xV yV fRho)
+              fVal = validationMSE x y xV yV fRho
            in sGrad :&: eGrad :&: eHvp :&: eLap :&: eHess :&: fdB :&: fRho :&: ds :&: fW :&: fVal
       )
       xTr
@@ -404,10 +378,8 @@ runBilevelRidge opts cfg = do
       yVal
       rho0
       vDir
-      ctxVec
 
   let statNorm = sqrt (VS.sum (VS.map (\x -> x * x) statGrad))
-      envLap = envLapVec VS.! 0
       fpDir = fdBatchOut VS.! 0
       gp = VS.slice 1 6 fdBatchOut
       fmDir = fdBatchOut VS.! 7
@@ -419,7 +391,6 @@ runBilevelRidge opts cfg = do
       envHvpErr = VS.maximum (VS.zipWith (\a b -> abs (a - b) / max 1.0 (abs b)) envHvp fdEnvHvp)
       trHess = sum [envHess VS.! (i * 6 + i) | i <- [0 .. 5]]
       envLapErr = abs (envLap - trHess) / max 1.0 (abs trHess)
-      finalValMSE = finalValMSEVec VS.! 0
       trace =
         [(s, diags VS.! (2 * s), diags VS.! (2 * s + 1)) | s <- [0 .. bcSteps cfg - 1]]
           ++ [(bcSteps cfg, finalValMSE, 0.0)]

@@ -10,18 +10,20 @@
 -- reverse-mode automatic differentiation in @Janus.Tensor.AD@:
 --
 -- 1. **Explicit-boundary scoped rematerialization** ('remat', 'remat1',
---    'remat1Scalar', 'remat2', 'remat2Scalar', 'rematOut2'): wraps any pure
---    @Tab@/@Expr@ function as an atomic reverse-mode boundary with explicit
---    typed inputs. Interior activations are excluded from the outer AD tape and
+--    'remat1Scalar', 'remat2', 'remat2Scalar'): wraps any pure function
+--    @f :: x -> y@ over plain 'ADArg' types ('Tab', 'Expr', '(:&:)', tuples,
+--    or 'GHC.Generics.Generic' records) as an atomic reverse-mode boundary.
+--    Interior activations are excluded from the outer AD tape and
 --    rematerialized transiently during VJP with zero-copy fwd\/bwd CSE
 --    isolation, freeing forward scratchpad memory immediately even without
 --    enabling Checkmate MILP. Forward-mode JVP and 2nd-order Forward Laplacian
 --    (DOF) pass straight through with zero recomputation.
--- 2. **Explicit region checkpointing** ('checkpoint', 'checkpointTab',
---    'checkpointExpr', 'checkpointFn'): tags IR subgraphs via 'PrimAttrMap'
---    (@\"ad_checkpoint\"@) so reverse-mode AD stops at nested checkpoint/custom
---    boundaries, discards interior activations, and rematerializes each region
---    in @O(K)@ total work with fwd\/bwd CSE isolation.
+-- 2. **Explicit region checkpointing** ('checkpoint', 'checkpointAD',
+--    'checkpointTab', 'checkpointExpr', 'checkpointFn'): tags IR subgraphs via
+--    'PrimAttrMap' (@\"ad_checkpoint\"@) so reverse-mode AD stops at nested
+--    checkpoint\/custom boundaries, discards interior activations, and
+--    rematerializes each region in @O(K)@ total work with fwd\/bwd CSE
+--    isolation.
 -- 3. **Segmented @O(sqrt T)@ scan checkpointing** ('checkpointScanIx'): marks
 --    sequential 'NScan' nodes with a segment stride @B@ so reverse-mode AD
 --    stores only @ceil(T / B)@ boundary carries and recomputes each segment
@@ -31,8 +33,6 @@
 module Janus.Tensor.AD.Checkpoint
   ( -- * Explicit-Boundary Scoped Rematerialization (`remat`)
     remat,
-    rematF,
-    rematOut2,
     remat1,
     remat1Scalar,
     remat2,
@@ -60,9 +60,7 @@ where
 import Control.Monad.State.Strict (State, evalState, get, put)
 import qualified Data.Map.Strict as Map
 import qualified Data.Text as Text
-import Data.Type.Equality ((:~:) (..))
-import Data.Typeable (eqT)
-import Janus.Tensor.AD.Forward (adCollectInputNames, adSubstInputs, collectInputNamesNode)
+import Janus.Tensor.AD.Forward (adCollectInputNames, adSubstInputs)
 import Janus.Tensor.AD.HKD
   ( ADArg (..),
     adExtractGrads,
@@ -72,42 +70,28 @@ import Janus.Tensor.AD.HKD
     adToNodes,
     zipWithChecked,
   )
-import Janus.Tensor.AD.Prim
-  ( ADPrimSpec (..),
-    HShapesIx (..),
-    callADPrim,
-    callADPrim2,
-  )
-import Janus.Tensor.AD.Reverse (vjpMultiNodeHeteroWith, vjpNodeHeteroWith)
+import Janus.Tensor.AD.Reverse (vjpMultiNodeHeteroWith)
 import Janus.Tensor.AD.Types
   ( CheckpointAttr (..),
     CustomNodeADCall (..),
     SomeRawNodeAny (..),
-    addRawNode,
     checkpointAttrKey,
     computeCustomADCallId,
     defaultADConfig,
     isCheckpointExpr,
     isCheckpointNode,
-    isZeroRawNode,
     mkCustomNodeADAttrs,
     mkRematBarrierAttrs,
-    withDiffScalar,
   )
 import Janus.Tensor.Algebra (TensorScalar)
 import Janus.Tensor.Compile.ILP (ILPConfig (..), ILPOptTier (..), defaultCPUILPConfig)
 import Janus.Tensor.DSL
-  ( HNodesDSL (..),
-    IxExpr (IxUnit),
-    annotateExpr,
+  ( annotateExpr,
     annotateTab,
-    forIx,
     scanIx,
-    (!),
   )
-import Janus.Tensor.Foil (S (VoidS))
-import Janus.Tensor.IR (Expr, RawNode, Tab, buildNode, materialize, mkAnnotateNode)
-import Janus.Tensor.Index (IxKind (..), IxSet, eqSIx)
+import Janus.Tensor.IR (Expr, Tab, mkAnnotateNode)
+import Janus.Tensor.Index (IxSet)
 import Janus.Tensor.Lower.CPU (CompileConfig (..))
 import Janus.Tensor.Types (emptyPrimAttrs, insertPrimAttr)
 
@@ -122,141 +106,38 @@ buildRematReplMap scopeTag inNms pBoxes =
       | (nm, SomeRawNodeAny sh n) <- zip inNms pBoxes
     ]
 
-mergeHeteroGrads ::
-  Map.Map Text.Text SomeRawNodeAny ->
-  Map.Map Text.Text SomeRawNodeAny ->
-  Map.Map Text.Text SomeRawNodeAny
-mergeHeteroGrads = Map.unionWith combineBox
-  where
-    combineBox
-      (SomeRawNodeAny sh1 (n1 :: RawNode VoidS i1 a1))
-      (SomeRawNodeAny sh2 (n2 :: RawNode VoidS i2 a2)) =
-        case (eqT @a1 @a2, eqSIx sh1 sh2) of
-          (Just Refl, Just Refl) ->
-            withDiffScalar @a1
-              (SomeRawNodeAny sh1 n1)
-              (SomeRawNodeAny sh1 (addRawNode n1 n2))
-          _ -> SomeRawNodeAny sh1 n1
-
--- | General explicit-boundary scoped rematerialization combinator for any
--- single-output pure Tensor-DSL function @f :: HNodesDSL inSpecs -> Tab outSh (Expr b)@.
+-- | Explicit-boundary scoped rematerialization for ANY pure Tensor-DSL
+-- function @f :: x -> y@ over plain 'ADArg' types ('Tab', 'Expr', '(:&:)',
+-- tuples, or 'GHC.Generics.Generic' records).
 --
--- * Forward pass executes @f inTabs@ with zero copy overhead.
--- * Outer reverse-mode AD stops at @inTabs@, excluding all interior activations
---   from the AD tape.
+-- * Forward pass executes @f x@ with zero copy overhead.
+-- * Outer reverse-mode AD stops at @x@, excluding all interior activations from
+--   the AD tape.
 -- * Backward VJP recomputes interior nodes over zero-copy remat-tagged boundary
---   inputs so Merkle CSE never merges forward and backward activations — freeing
---   forward scratchpad buffers immediately after the forward region finishes.
+--   inputs so Merkle CSE never merges forward and backward activations.
 -- * Forward-mode JVP and 2nd-order Forward Laplacian (DOF) pass straight through.
 remat ::
-  forall inSpecs outSh b.
-  (HShapesIx inSpecs, IxSet outSh, TensorScalar b, Floating b, Show b) =>
-  Text.Text ->
-  (HNodesDSL inSpecs -> Tab outSh (Expr b)) ->
-  HNodesDSL inSpecs ->
-  Tab outSh (Expr b)
-remat nm f inTabs =
-  let spec :: ADPrimSpec inSpecs '[ '(outSh, b)]
-      spec =
-        ADPrimSpec
-          { adpName = "remat:" <> nm,
-            adpJVP = Nothing,
-            adpVJP = Just $ \pIns _ (HTCons barOut HTNil) ->
-              let pBoxes = toSomeRawNodes pIns
-                  barNode = buildNode (materialize barOut)
-                  used =
-                    concatMap (\(SomeRawNodeAny _ n) -> collectInputNamesNode n) pBoxes
-                      <> collectInputNamesNode barNode
-                  (symIns, inNms) = mkSymbolicHNodes @inSpecs "__ad_remat" used
-                  rawOut = buildNode (materialize (f symIns))
-                  (_, grads0) = vjpNodeHeteroWith defaultADConfig rawOut barNode
-                  cid = computeCustomADCallId ("remat:" <> nm) pBoxes 1
-                  scopeTag = nm <> ":" <> Text.pack (show cid)
-                  replMap = buildRematReplMap scopeTag inNms pBoxes
-                  barIns0 = extractGradHNodes @inSpecs grads0 inNms
-               in substHNodes @inSpecs replMap barIns0,
-            adpDOF = Nothing
-          }
-   in callADPrim spec f inTabs
-
--- | Two-output explicit-boundary scoped rematerialization combinator.
-rematOut2 ::
-  forall inSpecs sh1 b1 sh2 b2.
-  ( HShapesIx inSpecs,
-    IxSet sh1,
-    TensorScalar b1,
-    Floating b1,
-    Show b1,
-    IxSet sh2,
-    TensorScalar b2,
-    Floating b2,
-    Show b2
-  ) =>
-  Text.Text ->
-  (HNodesDSL inSpecs -> (Tab sh1 (Expr b1), Tab sh2 (Expr b2))) ->
-  HNodesDSL inSpecs ->
-  (Tab sh1 (Expr b1), Tab sh2 (Expr b2))
-rematOut2 nm f inTabs =
-  let spec :: ADPrimSpec inSpecs '[ '(sh1, b1), '(sh2, b2)]
-      spec =
-        ADPrimSpec
-          { adpName = "remat2:" <> nm,
-            adpJVP = Nothing,
-            adpVJP = Just $ \pIns _ (HTCons bar1 (HTCons bar2 HTNil)) ->
-              let pBoxes = toSomeRawNodes pIns
-                  bar1Node = buildNode (materialize bar1)
-                  bar2Node = buildNode (materialize bar2)
-                  used =
-                    concatMap (\(SomeRawNodeAny _ n) -> collectInputNamesNode n) pBoxes
-                      <> collectInputNamesNode bar1Node
-                      <> collectInputNamesNode bar2Node
-                  (symIns, inNms) = mkSymbolicHNodes @inSpecs "__ad_remat2" used
-                  (out1, out2) = f symIns
-                  grads1 =
-                    if isZeroRawNode bar1Node
-                      then Map.empty
-                      else snd (vjpNodeHeteroWith defaultADConfig (buildNode (materialize out1)) bar1Node)
-                  grads2 =
-                    if isZeroRawNode bar2Node
-                      then Map.empty
-                      else snd (vjpNodeHeteroWith defaultADConfig (buildNode (materialize out2)) bar2Node)
-                  gradsAll = mergeHeteroGrads grads1 grads2
-                  cid = computeCustomADCallId ("remat2:" <> nm) pBoxes 2
-                  scopeTag = nm <> ":" <> Text.pack (show cid)
-                  replMap = buildRematReplMap scopeTag inNms pBoxes
-                  barIns0 = extractGradHNodes @inSpecs gradsAll inNms
-               in substHNodes @inSpecs replMap barIns0,
-            adpDOF = Nothing
-          }
-   in callADPrim2 spec f inTabs
-
--- | Structured explicit-boundary scoped rematerialization for ANY pure
--- Tensor-DSL function @f :: x -> y@ over 'ADArg's ('Tab', 'Expr',
--- 'FTraversable' HKD records @t ADVal@, tuples, etc.).
--- Excludes all interior activations from the outer reverse-mode AD tape and
--- recomputes them transiently during backprop with fwd\/bwd CSE isolation.
-rematF ::
   forall x y.
   (ADArg x, ADArg y) =>
   Text.Text ->
   (x -> y) ->
   x ->
   y
-rematF nm f x =
+remat nm f x =
   let yOut = f x
       inBoxes = adToNodes x
       outBoxes = adToNodes yOut
-      cid = computeCustomADCallId ("rematF:" <> nm) inBoxes (length outBoxes)
+      cid = computeCustomADCallId ("remat:" <> nm) inBoxes (length outBoxes)
       vjpFn pInsRaw _ outCotsRaw =
-        let pIn = adRebuildFromNodes ("rematF(" <> Text.unpack nm <> "):primalIns") pInsRaw x
-            outCot = adRebuildFromNodes ("rematF(" <> Text.unpack nm <> "):outCots") outCotsRaw yOut
+        let pIn = adRebuildFromNodes ("remat(" <> Text.unpack nm <> "):primalIns") pInsRaw x
+            outCot = adRebuildFromNodes ("remat(" <> Text.unpack nm <> "):outCots") outCotsRaw yOut
             used = adCollectInputNames pIn <> adCollectInputNames outCot
-            (symX, namedX) = adMkSymbolic "__ad_rematf" used pIn
+            (symX, namedX) = adMkSymbolic "__ad_remat" used pIn
             inNms = map fst namedX
             ySym = f symX
             ySymBoxes = adToNodes ySym
             cotBoxes = adToNodes outCot
-            rootCots = zipWithChecked ("rematF(" <> Text.unpack nm <> "): output/cotangent mismatch") ySymBoxes cotBoxes
+            rootCots = zipWithChecked ("remat(" <> Text.unpack nm <> "): output/cotangent mismatch") ySymBoxes cotBoxes
             (_, grads0) = vjpMultiNodeHeteroWith defaultADConfig rootCots
             scopeTag = nm <> ":" <> Text.pack (show cid)
             replMap = buildRematReplMap scopeTag inNms pInsRaw
@@ -266,7 +147,7 @@ rematF nm f x =
       call =
         CustomNodeADCall
           { cnacId = cid,
-            cnacName = "rematF:" <> nm,
+            cnacName = "remat:" <> nm,
             cnacInputs = inBoxes,
             cnacOutputs = outBoxes,
             cnacJVP = Nothing,
@@ -288,48 +169,67 @@ rematF nm f x =
 -- | 1-input, 1-output scoped rematerialization.
 remat1 ::
   forall i o a b.
-  (IxSet i, IxSet o, TensorScalar a, TensorScalar b, Floating b, Show b) =>
+  (IxSet i, IxSet o, TensorScalar a, Floating a, Show a, TensorScalar b, Floating b, Show b) =>
   Text.Text ->
   (Tab i (Expr a) -> Tab o (Expr b)) ->
   Tab i (Expr a) ->
   Tab o (Expr b)
-remat1 nm f x =
-  remat nm (\(HTCons px HTNil) -> f px) (HTCons x HTNil)
+remat1 = remat
 
 -- | 1-input, scalar-output scoped rematerialization.
 remat1Scalar ::
   forall i a b.
-  (IxSet i, TensorScalar a, TensorScalar b, Floating b, Show b) =>
+  (IxSet i, TensorScalar a, Floating a, Show a, TensorScalar b, Floating b, Show b) =>
   Text.Text ->
   (Tab i (Expr a) -> Expr b) ->
   Tab i (Expr a) ->
   Expr b
-remat1Scalar nm f x =
-  remat1 nm (\px -> forIx @IxUnit (\_ -> f px)) x ! IxUnit
+remat1Scalar = remat
 
 -- | 2-input, 1-output scoped rematerialization.
 remat2 ::
   forall i1 i2 o a1 a2 b.
-  (IxSet i1, IxSet i2, IxSet o, TensorScalar a1, TensorScalar a2, TensorScalar b, Floating b, Show b) =>
+  ( IxSet i1,
+    IxSet i2,
+    IxSet o,
+    TensorScalar a1,
+    Floating a1,
+    Show a1,
+    TensorScalar a2,
+    Floating a2,
+    Show a2,
+    TensorScalar b,
+    Floating b,
+    Show b
+  ) =>
   Text.Text ->
   (Tab i1 (Expr a1) -> Tab i2 (Expr a2) -> Tab o (Expr b)) ->
   Tab i1 (Expr a1) ->
   Tab i2 (Expr a2) ->
   Tab o (Expr b)
-remat2 nm f x1 x2 =
-  remat nm (\(HTCons px1 (HTCons px2 HTNil)) -> f px1 px2) (HTCons x1 (HTCons x2 HTNil))
+remat2 nm f x1 x2 = remat nm (\(a, b) -> f a b) (x1, x2)
 
 -- | 2-input, scalar-output scoped rematerialization.
 remat2Scalar ::
   forall i1 i2 a1 a2 b.
-  (IxSet i1, IxSet i2, TensorScalar a1, TensorScalar a2, TensorScalar b, Floating b, Show b) =>
+  ( IxSet i1,
+    IxSet i2,
+    TensorScalar a1,
+    Floating a1,
+    Show a1,
+    TensorScalar a2,
+    Floating a2,
+    Show a2,
+    TensorScalar b,
+    Floating b,
+    Show b
+  ) =>
   Text.Text ->
   (Tab i1 (Expr a1) -> Tab i2 (Expr a2) -> Expr b) ->
   Tab i1 (Expr a1) ->
   Tab i2 (Expr a2) ->
   Expr b
-remat2Scalar nm f x1 x2 =
-  remat2 nm (\px1 px2 -> forIx @IxUnit (\_ -> f px1 px2)) x1 x2 ! IxUnit
+remat2Scalar nm f x1 x2 = remat nm (\(a, b) -> f a b) (x1, x2)
 
 --------------------------------------------------------------------------------
 -- 2. Explicit Region Checkpointing & Checkpointed Scan

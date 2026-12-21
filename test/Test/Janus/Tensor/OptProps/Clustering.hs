@@ -73,7 +73,7 @@ import Janus.Tensor.Compile.Schedule (ScratchPolicy (..))
 import Janus.Tensor.Contract (fromContractSpec, recognizeContractions)
 import Janus.Tensor.Contract.Hypergraph (ContractionTree)
 import Janus.Tensor.Contract.Plan (PlanCandidate (..), PlanConfig (..), defaultPlanConfig, planTopK)
-import Janus.Tensor.Compile.ILP.Model
+import Janus.Tensor.Compile.ILP.Phase1
   ( ILPPhase1Config (..),
     Phase1Solution (..),
     extractFusionGraphMulti,

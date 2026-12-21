@@ -14,7 +14,7 @@
 --
 -- Showcases native @Complex Double@ tensors, complex Hermitian eigensolving
 -- ('eigh' / 'eigvalsh'), and Wirtinger automatic differentiation over a
--- structured 'FTraversable' HKD record ('SpinChainParams') through complex
+-- plain 'Generic' record ('SpinChainParams') through complex
 -- Hermitian eigenvalues:
 --
 -- * Hilbert space dimension @2^4 = 16@ (@L = 4@ spin-1/2 sites, periodic).
@@ -32,7 +32,6 @@
 module Janus.Examples.QuantumSpinChain
   ( HilbDim,
     SpinChainParams (..),
-    spinChainTemplate,
     SpinChainConfig (..),
     defaultSpinChainConfig,
     SweepPoint (..),
@@ -49,7 +48,6 @@ where
 import Data.Bits (shiftL, testBit, xor)
 import Data.Complex (Complex)
 import Data.Int (Int64)
-import qualified Data.Kind as K
 import qualified Data.Vector.Storable as VS
 import GHC.Generics (Generic)
 import Janus.Examples.Common.CLI
@@ -66,15 +64,14 @@ import Janus.Examples.Common.Plot
   )
 import Janus.Tensor
   ( Expr,
-    HNodesDSL (..),
     IxDyn,
     IxExpr (IxConst, IxOrd, IxPair),
     IxFin,
     IxProd,
     IxSum,
-    IxUnit,
     MatrixTab,
     Tab,
+    VectorTab,
     bindDim,
     concatTab,
     conjT,
@@ -82,7 +79,7 @@ import Janus.Tensor
     eigvalsh,
     emptyDimEnv,
     forIx,
-    iterateStepsWithHNodes,
+    iterateWithCtx,
     ixOrd,
     magSqT,
     matmul,
@@ -97,20 +94,7 @@ import Janus.Tensor
     (:&:) (..),
     (.==),
   )
-import Janus.Tensor.AD
-  ( ADVal (..),
-    FFoldable (..),
-    FFunctor (..),
-    FTraversable (..),
-    FZip (..),
-    adPackVec,
-    adUnpackVec,
-    ffmapDefault,
-    ffoldMapDefault,
-    gftraverse,
-    gfzipWith,
-    grad,
-  )
+import Janus.Tensor.AD (grad)
 import System.FilePath ((</>))
 import Text.Printf (printf)
 
@@ -118,26 +102,15 @@ type HilbDim = 16
 
 type HilbIx = IxFin HilbDim
 
--- | Structured HKD Hamiltonian couplings @(J_xy, J_z, D, h)@ differentiated
--- directly through complex Hermitian 'eigvalsh' via Wirtinger AD.
-data SpinChainParams (f :: K.Type -> K.Type) = SpinChainParams
-  { scpJxy :: !(f (Expr Double)),
-    scpJz :: !(f (Expr Double)),
-    scpDM :: !(f (Expr Double)),
-    scpField :: !(f (Expr Double))
+-- | Hamiltonian couplings @(J_xy, J_z, D, h)@ differentiated directly through
+-- complex Hermitian 'eigvalsh' via Wirtinger AD.
+data SpinChainParams = SpinChainParams
+  { scpJxy :: !(Expr Double),
+    scpJz :: !(Expr Double),
+    scpDM :: !(Expr Double),
+    scpField :: !(Expr Double)
   }
   deriving stock (Generic)
-
-instance FFunctor SpinChainParams where ffmap = ffmapDefault
-
-instance FFoldable SpinChainParams where ffoldMap = ffoldMapDefault
-
-instance FTraversable SpinChainParams where ftraverse = gftraverse
-
-instance FZip SpinChainParams where fzipWith = gfzipWith
-
-spinChainTemplate :: SpinChainParams ADVal
-spinChainTemplate = SpinChainParams (ADExpr 0.0) (ADExpr 0.0) (ADExpr 0.0) (ADExpr 0.0)
 
 data SpinChainConfig = SpinChainConfig
   { sccJxy :: !Double,
@@ -223,15 +196,15 @@ basisOperatorMatrices =
       )
 
 -- | Assemble complex Hermitian Hamiltonian @H(params)@ inside @Janus.Tensor@ from
--- precomputed real basis operator matrices and structured 'SpinChainParams'.
+-- precomputed real basis operator matrices and 'SpinChainParams'.
 buildChiralXXZHamiltonian ::
   MatrixTab HilbDim HilbDim (Expr Double) ->
   MatrixTab HilbDim HilbDim (Expr Double) ->
   MatrixTab HilbDim HilbDim (Expr Double) ->
   MatrixTab HilbDim HilbDim (Expr Double) ->
-  SpinChainParams ADVal ->
+  SpinChainParams ->
   MatrixTab HilbDim HilbDim (Expr (Complex Double))
-buildChiralXXZHamiltonian hXY hZ hDMIm hF (SpinChainParams (ADExpr jxy) (ADExpr jz) (ADExpr dm) (ADExpr hField)) =
+buildChiralXXZHamiltonian hXY hZ hDMIm hF (SpinChainParams jxy jz dm hField) =
   forIx @(IxProd HilbIx HilbIx) $ \ij ->
     let rePart = jxy * (hXY ! ij) + jz * (hZ ! ij) - hField * (hF ! ij)
         imPart = dm * (hDMIm ! ij)
@@ -243,7 +216,7 @@ groundStateEnergy ::
   MatrixTab HilbDim HilbDim (Expr Double) ->
   MatrixTab HilbDim HilbDim (Expr Double) ->
   MatrixTab HilbDim HilbDim (Expr Double) ->
-  SpinChainParams ADVal ->
+  SpinChainParams ->
   Expr Double
 groundStateEnergy hXY hZ hDMIm hF params =
   let evals = eigvalsh (buildChiralXXZHamiltonian hXY hZ hDMIm hF params)
@@ -256,7 +229,7 @@ spinChainEigh ::
   MatrixTab HilbDim HilbDim (Expr Double) ->
   MatrixTab HilbDim HilbDim (Expr Double) ->
   MatrixTab HilbDim HilbDim (Expr Double) ->
-  SpinChainParams ADVal ->
+  SpinChainParams ->
   Tab (IxSum HilbIx (IxProd HilbIx HilbIx)) (Expr (Complex Double))
 spinChainEigh hXY hZ hDMIm hF params =
   let (w, q) = eigh (buildChiralXXZHamiltonian hXY hZ hDMIm hF params)
@@ -271,7 +244,7 @@ spinChainAnalyze ::
   MatrixTab HilbDim HilbDim (Expr Double) ->
   MatrixTab HilbDim HilbDim (Expr Double) ->
   MatrixTab HilbDim HilbDim (Expr Double) ->
-  SpinChainParams ADVal ->
+  SpinChainParams ->
   Tab (IxSum HilbIx (IxFin 6)) (Expr Double)
 spinChainAnalyze hXY hZ hDMIm hF params =
   let hMat = buildChiralXXZHamiltonian hXY hZ hDMIm hF params
@@ -298,29 +271,22 @@ spinChainAnalyze hXY hZ hDMIm hF params =
    in concatTab w summary
 
 -- | Purely functional single @J_z@ sweep step using core complex Hermitian
--- 'eigvalsh', returning @[E_0, E_1]@ as diagnostics via 'iterateStepsWithHNodes'.
+-- 'eigvalsh', returning @[E_0, E_1]@ as diagnostics via 'iterateWithCtx'.
 spinChainJzSweepStep ::
   Expr Int64 ->
-  HNodesDSL
-    '[ '(IxProd HilbIx HilbIx, Double),
-       '(IxProd HilbIx HilbIx, Double),
-       '(IxProd HilbIx HilbIx, Double),
-       '(IxProd HilbIx HilbIx, Double),
-       '(IxFin 4, Double),
-       '(IxDyn "B", Double)
-     ] ->
-  Tab IxUnit (Expr Double) ->
-  Tab (IxSum IxUnit (IxFin 2)) (Expr Double)
-spinChainJzSweepStep stepIdx (HTCons hXY (HTCons hZ (HTCons hDMIm (HTCons hF (HTCons baseP (HTCons jzV HTNil)))))) st =
-  let params =
-        SpinChainParams
-          { scpJxy = ADExpr (baseP ! IxConst 0),
-            scpJz = ADExpr (jzV ! IxOrd stepIdx),
-            scpDM = ADExpr (baseP ! IxConst 2),
-            scpField = ADExpr (baseP ! IxConst 3)
-          }
+  ( MatrixTab HilbDim HilbDim (Expr Double),
+    MatrixTab HilbDim HilbDim (Expr Double),
+    MatrixTab HilbDim HilbDim (Expr Double),
+    MatrixTab HilbDim HilbDim (Expr Double),
+    SpinChainParams,
+    Tab (IxDyn "B") (Expr Double)
+  ) ->
+  Expr Double ->
+  (Expr Double, VectorTab 2 (Expr Double))
+spinChainJzSweepStep stepIdx (hXY, hZ, hDMIm, hF, baseP, jzV) st =
+  let params = baseP {scpJz = jzV ! IxOrd stepIdx}
       evals = eigvalsh (buildChiralXXZHamiltonian hXY hZ hDMIm hF params)
-   in concatTab st (tabFromList @(IxFin 2) [evals ! IxConst 0, evals ! IxConst 1])
+   in (st, tabFromList @(IxFin 2) [evals ! IxConst 0, evals ! IxConst 1])
 
 runQuantumSpinChain :: CommonOpts -> SpinChainConfig -> IO SpinChainResult
 runQuantumSpinChain opts cfg = do
@@ -338,16 +304,14 @@ runQuantumSpinChain opts cfg = do
       opts
       bCfg
       dEnvB
-      ( \a b c d p (jzV :: Tab (IxDyn "B") (Expr Double)) ->
-          let pRec = adUnpackVec spinChainTemplate p
-              an = spinChainAnalyze a b c d pRec
-              gAd = adPackVec @4 (grad (groundStateEnergy a b c d) pRec)
-              st0 = forIx @IxUnit (\_ -> (0.0 :: Expr Double))
+      ( \a b c d (p :: SpinChainParams) (jzV :: Tab (IxDyn "B") (Expr Double)) ->
+          let an = spinChainAnalyze a b c d p
+              gAd = grad (groundStateEnergy a b c d) p
               (_, sw) =
-                iterateStepsWithHNodes @(IxDyn "B")
+                iterateWithCtx @(IxDyn "B")
                   spinChainJzSweepStep
-                  (HTCons a (HTCons b (HTCons c (HTCons d (HTCons p (HTCons jzV HTNil))))))
-                  st0
+                  (a, b, c, d, p, jzV)
+                  (0.0 :: Expr Double)
            in an :&: gAd :&: sw
       )
       hXY

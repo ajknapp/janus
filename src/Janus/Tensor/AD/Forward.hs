@@ -37,18 +37,16 @@ module Janus.Tensor.AD.Forward
     customPrimDual2Scalar,
     customPrimDual,
 
-    -- * Staged Whole-Tensor IR Forward Mode (Pure `Tab` / `Expr` / HKD Functions)
+    -- * Staged Whole-Tensor IR Forward Mode (Pure `Tab` / `Expr` / Generic Record Functions)
+    diff,
+    diff',
     jvp,
-    jvpF,
     jvpScalar,
-    jvpScalarF,
     jvpScalar1,
     jvp2,
     jvp2Scalar,
     directionalDeriv,
-    directionalDerivF,
     jacobianFwd,
-    jacobianFwdF,
 
     -- * Low-Level IR Transformation & Substitution Utilities
     jvpNode,
@@ -74,9 +72,8 @@ module Janus.Tensor.AD.Forward
   )
 where
 
-import Control.Monad.State.Strict (State, evalState, execState, get, gets, modify', put)
+import Control.Monad.State.Strict (State, evalState, execState, gets, modify')
 import Data.Complex (Complex)
-import Data.HKD (FFunctor (..), FTraversable (..))
 import Data.Int (Int64)
 import qualified Data.Map.Strict as Map
 import qualified Data.Set as Set
@@ -95,12 +92,8 @@ import Janus.Tensor.AD.Algebra
   )
 import Janus.Tensor.AD.HKD
   ( ADArg (..),
-    ADVal (..),
-    JacBlock (..),
-    JacRow (..),
     SomeTNodeAny (..),
     adMapTabs,
-    adMkSymbolic,
     adMkSymbolicT,
     adRebuildFromTNodes,
     adToNodes,
@@ -149,7 +142,7 @@ import Janus.Tensor.Compile.CSE (cseRawNodeStopAt)
 import Janus.Tensor.Compile.DagWalk (maxBinderIdNode)
 import Janus.Tensor.Custom (KernelPrimSpec (..), ScalarPrimSpec (..), outIdxInt)
 import Janus.Tensor.DSL
-  ( IxExpr (IxOrd, IxPair, IxUnit),
+  ( IxExpr (IxOrd, IxPair),
     forIx,
     inputTab,
     ixOrd,
@@ -221,7 +214,6 @@ import Janus.Tensor.IR
     Tab (..),
     affineScanAttrKey,
     buildNode,
-    evalIxExpr,
     fromNode,
     leviCivitaDimAttrKey,
     mapExpr2,
@@ -233,7 +225,6 @@ import Janus.Tensor.IR
     mkCast,
     mkCmp,
     mkContract,
-    mkExprOpen,
     mkFor,
     mkGuardedAffine,
     mkIf,
@@ -1805,7 +1796,7 @@ adSubstInputsT replMap =
 
 -- | Jacobian-vector product @(f(x), J_f(x) * dx)@ for any pure Tensor DSL
 -- function @f :: x -> y@ over structured 'ADArg's ('Tab', 'Expr',
--- 'FTraversable' HKD records @t ADVal@, tuples, 'V2'\/'V3'\/'V4', lists,
+-- 'GHC.Generics.Generic' records, tuples, 'V2'\/'V3'\/'V4', lists,
 -- 'Maybe'). Composes arbitrarily with 'jvp', 'vjp', 'grad',
 -- 'forwardLaplacian', and 'ihvp'!
 jvp ::
@@ -1833,15 +1824,23 @@ jvp f x dx =
         adRebuildFromTNodes "jvp(tangent)" dBoxes ySym
       )
 
--- | Direct 'FTraversable'-constrained alias for 'jvp' on HKD records.
-jvpF ::
-  forall t u.
-  (FTraversable t, FTraversable u) =>
-  (t ADVal -> u ADVal) ->
-  t ADVal ->
-  t ADVal ->
-  (u ADVal, u ADVal)
-jvpF = jvp
+-- | Scalar-to-scalar forward-mode derivative @f'(x)@ (analogous to @Numeric.AD.diff@).
+diff ::
+  forall a.
+  (TensorScalar a, Floating a, Show a) =>
+  (Expr a -> Expr a) ->
+  Expr a ->
+  Expr a
+diff f x = snd (jvpScalar1 f x 1)
+
+-- | Scalar-to-scalar value and derivative @(f(x), f'(x))@ (analogous to @Numeric.AD.diff'@).
+diff' ::
+  forall a.
+  (TensorScalar a, Floating a, Show a) =>
+  (Expr a -> Expr a) ->
+  Expr a ->
+  (Expr a, Expr a)
+diff' f x = jvpScalar1 f x 1
 
 -- | Scalar-output JVP @(f(x), nabla f(x) . dx)@ over any structured 'ADArg'.
 jvpScalar ::
@@ -1852,16 +1851,6 @@ jvpScalar ::
   x ->
   (Expr a, Expr a)
 jvpScalar = jvp
-
--- | Direct 'FTraversable'-constrained scalar-output JVP on HKD records.
-jvpScalarF ::
-  forall t a.
-  (FTraversable t, TensorScalar a, Floating a, Show a) =>
-  (t ADVal -> Expr a) ->
-  t ADVal ->
-  t ADVal ->
-  (Expr a, Expr a)
-jvpScalarF = jvp
 
 -- | Scalar-to-scalar JVP @(f(x), f'(x) * dx)@.
 jvpScalar1 ::
@@ -1904,16 +1893,6 @@ directionalDeriv ::
   y
 directionalDeriv f x v = snd (jvp f x v)
 
--- | Direct 'FTraversable'-constrained directional derivative on HKD records.
-directionalDerivF ::
-  forall t u.
-  (FTraversable t, FTraversable u) =>
-  (t ADVal -> u ADVal) ->
-  t ADVal ->
-  t ADVal ->
-  u ADVal
-directionalDerivF = directionalDeriv
-
 -- | Full forward-mode Jacobian @J[j, i] = d(f(x)[j]) / d(x[i])@ computed by
 -- sweeping basis vectors over input index @i@ (works for static and dynamic
 -- index sets with zero Haskell unrolling!).
@@ -1950,124 +1929,3 @@ jacobianFwd f x =
       forIx @(IxProd j i) $ \(IxPair jIx iIx) ->
         let basis = forIx @i (\k -> select (ixOrd k .== ixOrd iIx) 1 0)
          in snd (jvp f x basis) ! jIx
-
--- | Structured forward-mode block Jacobian @u (JacRow t)@ for any pure HKD
--- function @f :: t ADVal -> u ADVal@ (analogous to Haskell @ad@'s @g (f a)@).
-jacobianFwdF ::
-  forall t u.
-  (FTraversable t, FTraversable u) =>
-  (t ADVal -> u ADVal) ->
-  t ADVal ->
-  u (JacRow t)
-jacobianFwdF f x =
-  let used0 = adCollectInputNames x
-      (symX, namedX) = adMkSymbolic "__ad_jfwf_x" used0 x
-      inNms = map fst namedX
-      replMap = Map.fromList namedX
-      used1 = inNms <> used0
-      ySym = f symX
-   in ffmap (buildRow used1 inNms replMap) ySym
-  where
-    buildRow ::
-      [Text.Text] ->
-      [Text.Text] ->
-      Map.Map Text.Text SomeRawNodeAny ->
-      ADVal a ->
-      JacRow t a
-    buildRow used1 inNms replMap (ADTab (yTab :: Tab j (Expr b))) =
-      let yNode = buildNode (materialize yTab)
-       in JacRowTab (evalState (ftraverse (buildBlock used1 replMap yNode) x) inNms)
-    buildRow used1 inNms replMap (ADExpr (yExpr :: Expr b)) =
-      let yNode = buildNode (materialize (forIx @IxUnit (const yExpr)))
-       in JacRowExpr (evalState (ftraverse (buildScalarRowElem used1 replMap yNode) x) inNms)
-
-    diffLeafBlock ::
-      forall i j s b.
-      (IxSet i, IxSet j, TensorScalar s, Floating s, Show s, TensorScalar b, Floating b, Show b) =>
-      [Text.Text] ->
-      Map.Map Text.Text SomeRawNodeAny ->
-      Text.Text ->
-      RawNode VoidS j b ->
-      Tab (IxProd j i) (Expr b)
-    diffLeafBlock used1 replMap nmI yNode =
-      let shI = six @i
-          nmV = freshADInputName "__ad_jfwf_v" used1
-          vNode = buildNode (materialize (inputTab @i @s nmV))
-          (_, d0) = jvpNodeHetero (Map.singleton nmI (SomeRawNodeAny shI vNode)) yNode
-          dOutSym = substInputNodeHetero replMap d0
-       in case sixStaticSize shI of
-            Just n ->
-              let oneHot c =
-                    withFresh emptyScope $ \b _ ->
-                      mkFor shI b (mkSelect (mkCmp CEq (mkOrd (RIxVar (nameOf b) shI)) (mkLit (fromIntegral c :: Int64))) (mkLit 1) (mkLit 0)) :: RawNode VoidS i s
-                  cols =
-                    [ rawNodeToTab (substInputNodeHetero (Map.singleton nmV (SomeRawNodeAny shI (oneHot c))) dOutSym)
-                      | c <- [0 .. n - 1]
-                    ]
-               in forIx @(IxProd j i) $ \(IxPair jIx iIx) ->
-                    let iOrd = ixOrd iIx
-                     in foldr
-                          (\(c, colTab) acc -> select (iOrd .== lit (fromIntegral c :: Int64)) (colTab ! jIx) acc)
-                          0
-                          (zip [0 :: Int ..] cols)
-            Nothing ->
-              forIx @(IxProd j i) $ \(IxPair jIx iIx) ->
-                mkExprOpen $ \sc ->
-                  let basis = tabToRawNode sc (forIx @i (\k -> select (ixOrd k .== ixOrd iIx) (1 :: Expr s) 0))
-                      col = substInputNodeOpen sc nmV shI basis dOutSym
-                   in mkIndex col (evalIxExpr sc jIx)
-
-    buildBlock ::
-      forall j b a.
-      (IxSet j, TensorScalar b, Floating b, Show b) =>
-      [Text.Text] ->
-      Map.Map Text.Text SomeRawNodeAny ->
-      RawNode VoidS j b ->
-      ADVal a ->
-      State [Text.Text] (JacBlock j b a)
-    buildBlock used1 replMap yNode leaf = do
-      nms <- get
-      let (nmI, rest) = case nms of
-            (h : tl) -> (h, tl)
-            [] -> error "jacobianFwdF: internal input name underflow"
-      put rest
-      case leaf of
-        ADTab (_ :: Tab i (Expr s)) ->
-          pure (JacBlockTab (diffLeafBlock @i @j @s @b used1 replMap nmI yNode))
-        ADExpr (_ :: Expr s) ->
-          let oneNode = withFresh emptyScope $ \b _ -> mkFor SIxUnit b (mkLit (1 :: s))
-              (_, d0) = jvpNodeHetero (Map.singleton nmI (SomeRawNodeAny SIxUnit oneNode)) yNode
-              dOut = rawNodeToTab (substInputNodeHetero replMap d0)
-           in pure (JacBlockExpr dOut)
-
-    buildScalarRowElem ::
-      forall b a.
-      (TensorScalar b, Floating b, Show b) =>
-      [Text.Text] ->
-      Map.Map Text.Text SomeRawNodeAny ->
-      RawNode VoidS IxUnit b ->
-      ADVal a ->
-      State [Text.Text] (ADVal a)
-    buildScalarRowElem used1 replMap yNode leaf = do
-      nms <- get
-      let (nmI, rest) = case nms of
-            (h : tl) -> (h, tl)
-            [] -> error "jacobianFwdF: internal input name underflow"
-      put rest
-      case leaf of
-        ADTab (_ :: Tab i (Expr s)) ->
-          case eqT @s @b of
-            Just Refl ->
-              let blk = diffLeafBlock @i @IxUnit @s @b used1 replMap nmI yNode
-               in pure (ADTab (forIx @i (\ix -> blk ! IxPair IxUnit ix)))
-            Nothing ->
-              pure (ADTab (rawNodeToTab (zeroRawNode (six @i))))
-        ADExpr (_ :: Expr s) ->
-          case eqT @s @b of
-            Just Refl ->
-              let oneNode = withFresh emptyScope $ \b _ -> mkFor SIxUnit b (mkLit (1 :: s))
-                  (_, d0) = jvpNodeHetero (Map.singleton nmI (SomeRawNodeAny SIxUnit oneNode)) yNode
-                  dOut = rawNodeToTab (substInputNodeHetero replMap d0)
-               in pure (ADExpr (dOut ! IxUnit))
-            Nothing ->
-              pure (ADExpr 0)

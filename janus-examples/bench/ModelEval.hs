@@ -54,9 +54,8 @@ import qualified Janus.Examples.ReactionDiffusion as RD
 import qualified Janus.Examples.Regression as Reg
 import qualified Janus.Examples.Schrodinger as Schrod
 import Janus.Tensor
-import Janus.Tensor.AD.HKD (ADVal (..))
 import Janus.Tensor.Compile.ILP.Cost (ilpCostModelFromHardware)
-import Janus.Tensor.Compile.ILP.Model
+import Janus.Tensor.Compile.ILP.Phase1
   ( FGEdge (..),
     FGNode (..),
     FusionGraph (..),
@@ -521,7 +520,7 @@ mkExamplesSuite =
           (inputTab @(IxFin GP.NTrain) @Double "XTr")
           (inputTab @(IxFin GP.NTrain) @Double "YTr")
           (inputTab @(IxFin GP.NTest) @Double "XTe")
-          (GP.GPParams (ADExpr (lit (-1.0))) (ADExpr (lit 0.0)) (ADExpr (lit (-3.0))))
+          (GP.GPParams (lit (-1.0)) (lit 0.0) (lit (-3.0)))
    in [ EvalKernel "examples" "ex_mandelbrot" dEnvMand emptyHostInputs tabMand,
         EvalKernel "examples" "ex_fluidsim_step" dEnvFluid inFluid tabFluid,
         EvalKernel "examples" "ex_schrodinger_step" dEnvSchrod inSchrod tabSchrod,

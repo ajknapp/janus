@@ -113,64 +113,22 @@ foreign import ccall unsafe "janus_highs_version"
 
 foreign import ccall safe "janus_highs_solve_mip"
   c_janus_highs_solve_mip ::
-    Int32 -> -- num_col
-    Int32 -> -- num_row
-    Int32 -> -- num_nz
-    Int32 -> -- sense
-    CDouble -> -- offset
-    Ptr Double -> -- col_cost
-    Ptr Double -> -- col_lower
-    Ptr Double -> -- col_upper
-    Ptr Double -> -- row_lower
-    Ptr Double -> -- row_upper
-    Ptr Int32 -> -- a_start
-    Ptr Int32 -> -- a_index
-    Ptr Double -> -- a_value
-    Ptr Int32 -> -- integrality
-    Int32 -> -- num_init_sol
-    Ptr Int32 -> -- init_sol_idx
-    Ptr Double -> -- init_sol_val
-    CDouble -> -- time_limit_sec
-    CDouble -> -- mip_rel_gap
-    Int32 -> -- max_mip_nodes
-    Int32 -> -- max_simplex_iters
-    Int32 -> -- num_threads
-    Int32 -> -- quiet
-    Ptr Double -> -- out_col_value
-    Ptr () -> -- out_result (struct janus_highs_result: 40 bytes)
-    IO Int32
+    Int32 -> Int32 -> Int32 -> Int32 -> CDouble ->
+    Ptr Double -> Ptr Double -> Ptr Double -> Ptr Double -> Ptr Double ->
+    Ptr Int32 -> Ptr Int32 -> Ptr Double -> Ptr Int32 ->
+    Int32 -> Ptr Int32 -> Ptr Double ->
+    CDouble -> CDouble -> Int32 -> Int32 -> Int32 -> Int32 ->
+    Ptr Double -> Ptr () -> IO Int32
 
 foreign import ccall safe "janus_highs_solve_mip_topk"
   c_janus_highs_solve_mip_topk ::
-    Int32 -> -- num_col
-    Int32 -> -- num_row
-    Int32 -> -- num_nz
-    Int32 -> -- sense
-    CDouble -> -- offset
-    Ptr Double -> -- col_cost
-    Ptr Double -> -- col_lower
-    Ptr Double -> -- col_upper
-    Ptr Double -> -- row_lower
-    Ptr Double -> -- row_upper
-    Ptr Int32 -> -- a_start
-    Ptr Int32 -> -- a_index
-    Ptr Double -> -- a_value
-    Ptr Int32 -> -- integrality
-    Int32 -> -- num_init_sol
-    Ptr Int32 -> -- init_sol_idx
-    Ptr Double -> -- init_sol_val
-    Int32 -> -- max_k
-    Int32 -> -- num_cut_vars
-    Ptr Int32 -> -- cut_var_idx
-    CDouble -> -- time_limit_sec
-    CDouble -> -- mip_rel_gap
-    Int32 -> -- max_mip_nodes
-    Int32 -> -- max_simplex_iters
-    Int32 -> -- num_threads
-    Int32 -> -- quiet
-    Ptr Double -> -- out_col_values
-    Ptr () -> -- out_results
-    IO Int32
+    Int32 -> Int32 -> Int32 -> Int32 -> CDouble ->
+    Ptr Double -> Ptr Double -> Ptr Double -> Ptr Double -> Ptr Double ->
+    Ptr Int32 -> Ptr Int32 -> Ptr Double -> Ptr Int32 ->
+    Int32 -> Ptr Int32 -> Ptr Double ->
+    Int32 -> Int32 -> Ptr Int32 ->
+    CDouble -> CDouble -> Int32 -> Int32 -> Int32 -> Int32 ->
+    Ptr Double -> Ptr () -> IO Int32
 
 highsVersion :: IO String
 highsVersion = c_janus_highs_version >>= peekCString
@@ -179,6 +137,65 @@ withOptVec :: (VS.Storable a) => VS.Vector a -> (Ptr a -> IO r) -> IO r
 withOptVec v k
   | VS.null v = k nullPtr
   | otherwise = VS.unsafeWith v k
+
+data HighsMarshaled = HighsMarshaled
+  { hmNumCol :: !Int32,
+    hmNumRow :: !Int32,
+    hmNumNz :: !Int32,
+    hmSense :: !Int32,
+    hmOffset :: !CDouble,
+    hmCost :: !(Ptr Double),
+    hmColLo :: !(Ptr Double),
+    hmColHi :: !(Ptr Double),
+    hmRowLo :: !(Ptr Double),
+    hmRowHi :: !(Ptr Double),
+    hmRowStart :: !(Ptr Int32),
+    hmColIdx :: !(Ptr Int32),
+    hmNzVal :: !(Ptr Double),
+    hmInteg :: !(Ptr Int32),
+    hmNumInit :: !Int32,
+    hmInitIdx :: !(Ptr Int32),
+    hmInitVal :: !(Ptr Double)
+  }
+
+withHighsProblem :: HighsRawProblem -> (HighsMarshaled -> IO r) -> IO r
+withHighsProblem prob k =
+  let nNz = VS.length (hrpNzValue prob)
+      nInit = min (VS.length (hrpInitSolIndex prob)) (VS.length (hrpInitSolValue prob))
+      senseCode = case hrpSense prob of
+        HighsMinimize -> 1 :: Int32
+        HighsMaximize -> -1
+   in withOptVec (hrpColCost prob) $ \pCost ->
+        withOptVec (hrpColLower prob) $ \pColLo ->
+          withOptVec (hrpColUpper prob) $ \pColHi ->
+            withOptVec (hrpRowLower prob) $ \pRowLo ->
+              withOptVec (hrpRowUpper prob) $ \pRowHi ->
+                withOptVec (hrpRowStart prob) $ \pStart ->
+                  withOptVec (hrpColIndex prob) $ \pIdx ->
+                    withOptVec (hrpNzValue prob) $ \pVal ->
+                      withOptVec (hrpIntegrality prob) $ \pInteg ->
+                        withOptVec (hrpInitSolIndex prob) $ \pInitIdx ->
+                          withOptVec (hrpInitSolValue prob) $ \pInitVal ->
+                            k
+                              HighsMarshaled
+                                { hmNumCol = fromIntegral (hrpNumCol prob),
+                                  hmNumRow = fromIntegral (hrpNumRow prob),
+                                  hmNumNz = fromIntegral nNz,
+                                  hmSense = senseCode,
+                                  hmOffset = CDouble (hrpOffset prob),
+                                  hmCost = pCost,
+                                  hmColLo = pColLo,
+                                  hmColHi = pColHi,
+                                  hmRowLo = pRowLo,
+                                  hmRowHi = pRowHi,
+                                  hmRowStart = pStart,
+                                  hmColIdx = pIdx,
+                                  hmNzVal = pVal,
+                                  hmInteg = pInteg,
+                                  hmNumInit = fromIntegral nInit,
+                                  hmInitIdx = pInitIdx,
+                                  hmInitVal = pInitVal
+                                }
 
 decodeStatus :: Int32 -> HighsSolveStatus
 decodeStatus 0 = HighsOptimal
@@ -212,60 +229,33 @@ peekHighsResult pRes vals = do
         hrsColValues = vals
       }
 
+optNodes :: Maybe Int -> Int32
+optNodes = maybe 0 (fromIntegral . max 1)
+
 solveHighsMip :: HighsOptions -> HighsRawProblem -> IO HighsRawSolution
 solveHighsMip opts prob = do
   let nCol = hrpNumCol prob
-      nRow = hrpNumRow prob
-      nNz = VS.length (hrpNzValue prob)
-      nInit = min (VS.length (hrpInitSolIndex prob)) (VS.length (hrpInitSolValue prob))
-      senseCode :: Int32
-      senseCode = case hrpSense prob of
-        HighsMinimize -> 1
-        HighsMaximize -> -1
   outMut <- VSM.replicate (max 1 nCol) (0.0 :: Double)
-  withOptVec (hrpColCost prob) $ \pCost ->
-    withOptVec (hrpColLower prob) $ \pColLo ->
-      withOptVec (hrpColUpper prob) $ \pColHi ->
-        withOptVec (hrpRowLower prob) $ \pRowLo ->
-          withOptVec (hrpRowUpper prob) $ \pRowHi ->
-            withOptVec (hrpRowStart prob) $ \pStart ->
-              withOptVec (hrpColIndex prob) $ \pIdx ->
-                withOptVec (hrpNzValue prob) $ \pVal ->
-                  withOptVec (hrpIntegrality prob) $ \pInteg ->
-                    withOptVec (hrpInitSolIndex prob) $ \pInitIdx ->
-                      withOptVec (hrpInitSolValue prob) $ \pInitVal ->
-                        VSM.unsafeWith outMut $ \pOut ->
-                          allocaBytes highsResultSize $ \pRes -> do
-                            _ <-
-                              c_janus_highs_solve_mip
-                                (fromIntegral nCol)
-                                (fromIntegral nRow)
-                                (fromIntegral nNz)
-                                senseCode
-                                (CDouble (hrpOffset prob))
-                                pCost
-                                pColLo
-                                pColHi
-                                pRowLo
-                                pRowHi
-                                pStart
-                                pIdx
-                                pVal
-                                pInteg
-                                (fromIntegral nInit)
-                                pInitIdx
-                                pInitVal
-                                (CDouble (hoTimeLimitSec opts))
-                                (CDouble (hoMipRelGap opts))
-                                (maybe 0 (fromIntegral . max 1) (hoMaxMipNodes opts))
-                                (maybe 0 (fromIntegral . max 1) (hoMaxSimplexIters opts))
-                                (fromIntegral (hoThreads opts))
-                                (if hoQuiet opts then 1 else 0)
-                                pOut
-                                pRes
-                            frozen <- VS.unsafeFreeze outMut
-                            let vals = if nCol <= 0 then VS.empty else VS.take nCol frozen
-                            peekHighsResult pRes vals
+  withHighsProblem prob $ \hm ->
+    VSM.unsafeWith outMut $ \pOut ->
+      allocaBytes highsResultSize $ \pRes -> do
+        _ <-
+          c_janus_highs_solve_mip
+            (hmNumCol hm) (hmNumRow hm) (hmNumNz hm) (hmSense hm) (hmOffset hm)
+            (hmCost hm) (hmColLo hm) (hmColHi hm) (hmRowLo hm) (hmRowHi hm)
+            (hmRowStart hm) (hmColIdx hm) (hmNzVal hm) (hmInteg hm)
+            (hmNumInit hm) (hmInitIdx hm) (hmInitVal hm)
+            (CDouble (hoTimeLimitSec opts))
+            (CDouble (hoMipRelGap opts))
+            (optNodes (hoMaxMipNodes opts))
+            (optNodes (hoMaxSimplexIters opts))
+            (fromIntegral (hoThreads opts))
+            (if hoQuiet opts then 1 else 0)
+            pOut
+            pRes
+        frozen <- VS.unsafeFreeze outMut
+        let vals = if nCol <= 0 then VS.empty else VS.take nCol frozen
+        peekHighsResult pRes vals
 
 -- | Incrementally solve for up to @maxK@ distinct solutions over binary
 -- variables @cutVarIdx@ by adding binary no-good cuts via @Highs_addRow@ on
@@ -279,66 +269,30 @@ solveHighsMipTopK ::
 solveHighsMipTopK opts maxKRaw cutVarIdx prob = do
   let maxK = max 1 maxKRaw
       nCol = hrpNumCol prob
-      nRow = hrpNumRow prob
-      nNz = VS.length (hrpNzValue prob)
-      nInit = min (VS.length (hrpInitSolIndex prob)) (VS.length (hrpInitSolValue prob))
-      nCut = VS.length cutVarIdx
-      senseCode :: Int32
-      senseCode = case hrpSense prob of
-        HighsMinimize -> 1
-        HighsMaximize -> -1
   outMut <- VSM.replicate (max 1 (maxK * max 1 nCol)) (0.0 :: Double)
-  withOptVec (hrpColCost prob) $ \pCost ->
-    withOptVec (hrpColLower prob) $ \pColLo ->
-      withOptVec (hrpColUpper prob) $ \pColHi ->
-        withOptVec (hrpRowLower prob) $ \pRowLo ->
-          withOptVec (hrpRowUpper prob) $ \pRowHi ->
-            withOptVec (hrpRowStart prob) $ \pStart ->
-              withOptVec (hrpColIndex prob) $ \pIdx ->
-                withOptVec (hrpNzValue prob) $ \pVal ->
-                  withOptVec (hrpIntegrality prob) $ \pInteg ->
-                    withOptVec (hrpInitSolIndex prob) $ \pInitIdx ->
-                      withOptVec (hrpInitSolValue prob) $ \pInitVal ->
-                        withOptVec cutVarIdx $ \pCutIdx ->
-                          VSM.unsafeWith outMut $ \pOut ->
-                            allocaBytes (maxK * highsResultSize) $ \pResArr -> do
-                              nFound <-
-                                c_janus_highs_solve_mip_topk
-                                  (fromIntegral nCol)
-                                  (fromIntegral nRow)
-                                  (fromIntegral nNz)
-                                  senseCode
-                                  (CDouble (hrpOffset prob))
-                                  pCost
-                                  pColLo
-                                  pColHi
-                                  pRowLo
-                                  pRowHi
-                                  pStart
-                                  pIdx
-                                  pVal
-                                  pInteg
-                                  (fromIntegral nInit)
-                                  pInitIdx
-                                  pInitVal
-                                  (fromIntegral maxK)
-                                  (fromIntegral nCut)
-                                  pCutIdx
-                                  (CDouble (hoTimeLimitSec opts))
-                                  (CDouble (hoMipRelGap opts))
-                                  (maybe 0 (fromIntegral . max 1) (hoMaxMipNodes opts))
-                                  (maybe 0 (fromIntegral . max 1) (hoMaxSimplexIters opts))
-                                  (fromIntegral (hoThreads opts))
-                                  (if hoQuiet opts then 1 else 0)
-                                  pOut
-                                  pResArr
-                              frozen <- VS.unsafeFreeze outMut
-                              let cnt = max 0 (min maxK (fromIntegral nFound))
-                              sequence
-                                [ let vals =
-                                        if nCol <= 0
-                                          then VS.empty
-                                          else VS.slice (k * nCol) nCol frozen
-                                   in peekHighsResult (plusPtr pResArr (k * highsResultSize)) vals
-                                  | k <- [0 .. cnt - 1]
-                                ]
+  withHighsProblem prob $ \hm ->
+    withOptVec cutVarIdx $ \pCutIdx ->
+      VSM.unsafeWith outMut $ \pOut ->
+        allocaBytes (maxK * highsResultSize) $ \pResArr -> do
+          nFound <-
+            c_janus_highs_solve_mip_topk
+              (hmNumCol hm) (hmNumRow hm) (hmNumNz hm) (hmSense hm) (hmOffset hm)
+              (hmCost hm) (hmColLo hm) (hmColHi hm) (hmRowLo hm) (hmRowHi hm)
+              (hmRowStart hm) (hmColIdx hm) (hmNzVal hm) (hmInteg hm)
+              (hmNumInit hm) (hmInitIdx hm) (hmInitVal hm)
+              (fromIntegral maxK) (fromIntegral (VS.length cutVarIdx)) pCutIdx
+              (CDouble (hoTimeLimitSec opts))
+              (CDouble (hoMipRelGap opts))
+              (optNodes (hoMaxMipNodes opts))
+              (optNodes (hoMaxSimplexIters opts))
+              (fromIntegral (hoThreads opts))
+              (if hoQuiet opts then 1 else 0)
+              pOut
+              pResArr
+          frozen <- VS.unsafeFreeze outMut
+          let cnt = max 0 (min maxK (fromIntegral nFound))
+          sequence
+            [ let vals = if nCol <= 0 then VS.empty else VS.slice (k * nCol) nCol frozen
+               in peekHighsResult (plusPtr pResArr (k * highsResultSize)) vals
+              | k <- [0 .. cnt - 1]
+            ]

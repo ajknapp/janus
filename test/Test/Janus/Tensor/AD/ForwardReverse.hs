@@ -26,7 +26,7 @@ import qualified Hedgehog.Gen as Gen
 import qualified Hedgehog.Range as Range
 import Janus.Backend.C.Build (CBuildConfig, cBuildConfigCacheDir, defaultCBuildConfig)
 import Janus.Command.Memory (CmdStorable (..))
-import Janus.Tensor.AD
+import Janus.Tensor.AD hiding (diff)
 import Janus.Tensor.Compile
   ( runTensorC,
     runTensorCUDADejaFu,
@@ -368,7 +368,7 @@ checkCustomPrimADRules = do
 
       kFn :: Tab (IxFin 4) (Expr Double) -> Expr Double
       kFn t =
-        let y = callKernelPrim kSpec (HTCons t HTNil)
+        let y = callKernelPrim kSpec t
          in sumIx @(IxFin 4) (\i -> y ! i)
 
   -- Check ScalarPrimSpec: grad, jvp, and forwardLaplacian!
@@ -567,25 +567,24 @@ checkGeneralPureDSLADPrimitives = do
   assertBool "customAD2Scalar jvp == plain" (approxVal 1e-12 (jPlain VS.! 0) (jCustom VS.! 0))
   assertVecApprox "customAD2Scalar 2nd-order HVP == plain" 1e-11 hvpPlain hvpCustom
 
-  -- 3) Multi-output pure-DSL custom primitive (callADPrim2): f(x) = (sin x, cos x)
-  let sinCosSpec :: ADPrimSpec '[ '(IxFin 4, Double)] '[ '(IxFin 4, Double), '(IxFin 4, Double)]
+  -- 3) Multi-output pure-DSL custom primitive (callADPrim): f(x) = (sin x, cos x)
+  let sinCosSpec :: ADPrimSpec (Tab (IxFin 4) (Expr Double)) (Tab (IxFin 4) (Expr Double), Tab (IxFin 4) (Expr Double))
       sinCosSpec =
         mkADPrimSpec
           "sincos_pair"
-          ( \(HTCons _ HTNil) (HTCons sOut (HTCons cOut HTNil)) (HTCons dx HTNil) ->
-              HTCons
-                (forIx @(IxFin 4) (\i -> (cOut ! i) * (dx ! i)))
-                (HTCons (forIx @(IxFin 4) (\i -> negate (sOut ! i) * (dx ! i))) HTNil)
+          ( \_ (sOut, cOut) dx ->
+              ( forIx @(IxFin 4) (\i -> (cOut ! i) * (dx ! i)),
+                forIx @(IxFin 4) (\i -> negate (sOut ! i) * (dx ! i))
+              )
           )
-          ( \(HTCons _ HTNil) (HTCons sOut (HTCons cOut HTNil)) (HTCons barS (HTCons barC HTNil)) ->
-              HTCons (forIx @(IxFin 4) (\i -> (cOut ! i) * (barS ! i) - (sOut ! i) * (barC ! i))) HTNil
+          ( \_ (sOut, cOut) (barS, barC) ->
+              forIx @(IxFin 4) (\i -> (cOut ! i) * (barS ! i) - (sOut ! i) * (barC ! i))
           )
       sinCosCustom :: Tab (IxFin 4) (Expr Double) -> (Tab (IxFin 4) (Expr Double), Tab (IxFin 4) (Expr Double))
-      sinCosCustom x =
-        callADPrim2
+      sinCosCustom =
+        callADPrim
           sinCosSpec
-          (\(HTCons px HTNil) -> (forIx @(IxFin 4) (\i -> sin (px ! i)), forIx @(IxFin 4) (\i -> cos (px ! i))))
-          (HTCons x HTNil)
+          (\px -> (forIx @(IxFin 4) (\i -> sin (px ! i)), forIx @(IxFin 4) (\i -> cos (px ! i))))
       sinCosLoss t =
         let (s, c) = sinCosCustom t
          in sumIx @(IxFin 4) (\i -> (castT (ixOrd i) + 1.0) * (s ! i) + 0.5 * (c ! i) * (c ! i))
@@ -598,9 +597,9 @@ checkGeneralPureDSLADPrimitives = do
   jSC_Cus <- runTensorIO cfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> snd (jvpScalar sinCosLoss t vTab))) xVec
   hSC_Ref <- runTensorIO cfg emptyDimEnv (\t -> hvp sinCosRef t vTab) xVec
   hSC_Cus <- runTensorIO cfg emptyDimEnv (\t -> hvp sinCosLoss t vTab) xVec
-  assertVecApprox "callADPrim2 multi-out grad" 1e-12 gSC_Ref gSC_Cus
-  assertBool "callADPrim2 multi-out jvp" (approxVal 1e-12 (jSC_Ref VS.! 0) (jSC_Cus VS.! 0))
-  assertVecApprox "callADPrim2 multi-out 2nd-order HVP" 1e-11 hSC_Ref hSC_Cus
+  assertVecApprox "callADPrim multi-out grad" 1e-12 gSC_Ref gSC_Cus
+  assertBool "callADPrim multi-out jvp" (approxVal 1e-12 (jSC_Ref VS.! 0) (jSC_Cus VS.! 0))
+  assertVecApprox "callADPrim multi-out 2nd-order HVP" 1e-11 hSC_Ref hSC_Cus
 
   -- 4) customVJPWithResiduals (JAX custom_vjp style): softmax-like normalized exp saving only log-sum-exp scalar!
   let normExpRes :: Tab (IxFin 4) (Expr Double) -> Tab (IxFin 4) (Expr Double)
@@ -645,7 +644,7 @@ checkGeneralPureDSLADPrimitives = do
                 v <- peekElemOff (tvPtr inV) (fromIntegral idx)
                 pokeElemOff (tvPtr outV) (v * v * v) (fromIntegral idx)
           )
-      typedKFn t = sumIx @(IxFin 4) (\i -> callKernelPrim typedKSpec (HTCons t HTNil) ! i)
+      typedKFn (t :: Tab (IxFin 4) (Expr Double)) = sumIx @(IxFin 4) (\i -> callKernelPrim typedKSpec t ! i)
   gTK <- runTensorIO cfg emptyDimEnv (grad typedKFn) xVec
   jTK <- runTensorIO cfg emptyDimEnv (\t -> forIx @IxUnit (\_ -> snd (jvpScalar typedKFn t vTab))) xVec
   assertVecApprox "attachKernelAD1 grad" 1e-12 (VS.map (\x -> 3 * x * x) xVec) gTK
@@ -798,11 +797,11 @@ checkImplicitAndStationaryAD = do
           (\p z rhs -> let h = varHessDiag p z in forIx @(IxFin 4) (\i -> (rhs ! i) / (h ! i)))
 
       -- Stationary value: L is convex (H_zz > 0), so (-H_zz)^{-1} w = - w / H_zz!
-      varDOF :: StationaryDOFSpec '[ '(IxFin 4, Double)] (IxFin 4) Double IxUnit Double
+      varDOF :: StationaryDOFSpec (Tab (IxFin 4) (Expr Double)) (Tab (IxFin 4) (Expr Double)) (Expr Double)
       varDOF =
         StationaryDOFScalar
           { sdofGradZ = Nothing, -- auto-derived via reverse-mode vjp!
-            sdofBatchNegHessSolve = \(HTCons p HTNil) z w ->
+            sdofBatchNegHessSolve = \p z w ->
               let h = varHessDiag p z
                in forIx (\pIx@(IxPair _ i) -> negate (w ! pIx) / (h ! i))
           }
@@ -839,10 +838,10 @@ checkImplicitAndStationaryAD = do
     (approxVal 1e-9 trHessVar lapVarC)
 
   -- 3) Direct TypedDOFRule (`withTypedDOF`) on a pure-DSL custom primitive: f(x)_i = x_i^3
-  let cubeTypedSpec :: ADPrimSpec '[ '(IxFin 4, Double)] '[ '(IxFin 4, Double)]
+  let cubeTypedSpec :: ADPrimSpec (Tab (IxFin 4) (Expr Double)) (Tab (IxFin 4) (Expr Double))
       cubeTypedSpec =
         withTypedDOF
-          ( TypedDOFRule $ \(diagD :: Tab r (Expr b)) (HTCons x HTNil) (HTCons gx HTNil) (HTCons sx HTNil) ->
+          ( TypedDOFRule $ \(diagD :: Tab r (Expr b)) x gx sx ->
               case eqT @Double @b of
                 Just Refl ->
                   let gy = forIx @(IxProd r (IxFin 4)) (\(IxPair k i) -> 3 * (x ! i) * (x ! i) * (gx ! IxPair k i))
@@ -850,16 +849,16 @@ checkImplicitAndStationaryAD = do
                         forIx @(IxFin 4) $ \i ->
                           3 * (x ! i) * (x ! i) * (sx ! i)
                             + 6 * (x ! i) * sumIx @r (\k -> (diagD ! k) * (gx ! IxPair k i) * (gx ! IxPair k i))
-                   in (HTCons gy HTNil, HTCons sy HTNil)
+                   in (gy, sy)
                 Nothing -> error "cubeTypedSpec(DOF): expected Double"
           )
           ( mkADPrimSpec
               "typed_dof_cube"
-              (\(HTCons x HTNil) _ (HTCons dx HTNil) -> HTCons (forIx @(IxFin 4) (\i -> 3 * (x ! i) * (x ! i) * (dx ! i))) HTNil)
-              (\(HTCons x HTNil) _ (HTCons barY HTNil) -> HTCons (forIx @(IxFin 4) (\i -> 3 * (x ! i) * (x ! i) * (barY ! i))) HTNil)
+              (\x _ dx -> forIx @(IxFin 4) (\i -> 3 * (x ! i) * (x ! i) * (dx ! i)))
+              (\x _ barY -> forIx @(IxFin 4) (\i -> 3 * (x ! i) * (x ! i) * (barY ! i)))
           )
       cubeTypedFn p =
-        let y = callADPrim cubeTypedSpec (\(HTCons x HTNil) -> forIx @(IxFin 4) (\i -> (x ! i) * (x ! i) * (x ! i))) (HTCons p HTNil)
+        let y = callADPrim cubeTypedSpec (\x -> forIx @(IxFin 4) (\i -> (x ! i) * (x ! i) * (x ! i))) p
          in sumIx @(IxFin 4) (\i -> (y ! i) * (castT (ixOrd i) + 1.0))
       cubeRefFn p = sumIx @(IxFin 4) (\i -> (p ! i) * (p ! i) * (p ! i) * (castT (ixOrd i) + 1.0))
   lapCubeRef <- fmap (VS.! 0) (runTensorIO cfg emptyDimEnv (\p -> forIx @IxUnit (\_ -> laplacian cubeRefFn p)) pVec)

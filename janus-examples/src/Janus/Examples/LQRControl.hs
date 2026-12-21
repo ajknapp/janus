@@ -30,14 +30,13 @@
 --    depth — verifying exact Bellman optimality @|x_0^T P_0 x_0 - J_rollout| < 1e-10@
 --    and full pendulum stabilization @||x_T|| < 0.05 ||x_0||@.
 -- 3. __AD Control Sensitivity__: differentiates the optimal finite-horizon
---    Bellman value @V_0(LQRCostWeights) = x_0^T P_0 x_0@ w.r.t. the structured
---    'FTraversable' HKD record 'LQRCostWeights' via reverse-mode 'grad'
+--    Bellman value @V_0(LQRCostWeights) = x_0^T P_0 x_0@ w.r.t. the plain
+--    'Generic' record 'LQRCostWeights' via reverse-mode 'grad'
 --    through 'choleskySolveMat', verified against central finite differences!
 module Janus.Examples.LQRControl
   ( Horizon,
     StateDim,
     LQRCostWeights (..),
-    lqrWeightsTemplate,
     LQRConfig (..),
     defaultLQRConfig,
     LQRResult (..),
@@ -53,7 +52,6 @@ where
 
 import Data.Functor.Identity (Identity)
 import Data.Int (Int64)
-import qualified Data.Kind as K
 import qualified Data.Vector.Storable as VS
 import GHC.Generics (Generic)
 import Janus.Examples.Common.CLI
@@ -105,20 +103,7 @@ import Janus.Tensor
     (.==),
     (:&:) (..),
   )
-import Janus.Tensor.AD
-  ( ADVal (..),
-    FFoldable (..),
-    FFunctor (..),
-    FTraversable (..),
-    FZip (..),
-    adPackVec,
-    adUnpackVec,
-    ffmapDefault,
-    ffoldMapDefault,
-    gftraverse,
-    gfzipWith,
-    grad,
-  )
+import Janus.Tensor.AD (grad)
 import System.FilePath ((</>))
 import Text.Printf (printf)
 
@@ -724,35 +709,24 @@ riccatiStepKernel _ ctx pNext =
       kVec = forIx @StIx (\j -> kMat ! IxPair (IxConst 0) j)
    in concatTab pCur kVec
 
--- | Structured HKD LQR cost weights @(q_pos, q_theta, r_ctrl)@.
-data LQRCostWeights (f :: K.Type -> K.Type) = LQRCostWeights
-  { lqrWPos :: !(f (Expr Double)),
-    lqrWTheta :: !(f (Expr Double)),
-    lqrWCtrl :: !(f (Expr Double))
+-- | LQR cost weights @(q_pos, q_theta, r_ctrl)@.
+data LQRCostWeights = LQRCostWeights
+  { lqrWPos :: !(Expr Double),
+    lqrWTheta :: !(Expr Double),
+    lqrWCtrl :: !(Expr Double)
   }
   deriving stock (Generic)
 
-instance FFunctor LQRCostWeights where ffmap = ffmapDefault
-
-instance FFoldable LQRCostWeights where ffoldMap = ffoldMapDefault
-
-instance FTraversable LQRCostWeights where ftraverse = gftraverse
-
-instance FZip LQRCostWeights where fzipWith = gfzipWith
-
-lqrWeightsTemplate :: LQRCostWeights ADVal
-lqrWeightsTemplate = LQRCostWeights (ADExpr 0.0) (ADExpr 0.0) (ADExpr 0.0)
-
 -- | Differentiable 6-step finite-horizon LQR optimal value @x_0^T P_0(w) x_0@
--- w.r.t. structured 'LQRCostWeights' via a compiled 'runTensorST' + 'forST_'
--- Riccati loop (1 forward + 1 reverse loop, zero Haskell-level unrolling).
+-- w.r.t. 'LQRCostWeights' via a compiled 'runTensorST' + 'forST_' Riccati loop
+-- (1 forward + 1 reverse loop, zero Haskell-level unrolling).
 diffLQRValue6 ::
   MatrixTab StateDim StateDim (Expr Double) ->
   MatrixTab StateDim 1 (Expr Double) ->
   VectorTab StateDim (Expr Double) ->
-  LQRCostWeights ADVal ->
+  LQRCostWeights ->
   Expr Double
-diffLQRValue6 aMat bMat x0 (LQRCostWeights (ADExpr qPos) (ADExpr qTh) (ADExpr rVal)) =
+diffLQRValue6 aMat bMat x0 (LQRCostWeights qPos qTh rVal) =
   let qMat =
         letTab $
           forIx @(IxProd StIx StIx) $ \(IxPair (IxOrd r) (IxOrd c)) ->
@@ -802,9 +776,9 @@ runLQRControl opts cfg = do
       opts
       bCfg
       emptyDimEnv
-      ( \a b q r x (w :: VectorTab 3 (Expr Double)) ->
+      ( \a b q r x (w :: LQRCostWeights) ->
           lqrParallelSolveKernel a b q r x
-            :&: adPackVec @3 (grad (diffLQRValue6 a b x) (adUnpackVec lqrWeightsTemplate w))
+            :&: grad (diffLQRValue6 a b x) w
       )
       aMat
       bMat

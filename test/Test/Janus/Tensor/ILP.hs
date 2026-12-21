@@ -39,7 +39,8 @@ import Janus.Tensor.Bench.BLIS
     tuneBLISGemmFloatQuick,
   )
 import Janus.Tensor.Compile.ILP.Cost
-  ( layoutAccessPenalty,
+  ( ScalarKind (..),
+    layoutAccessPenaltyBytes,
     layoutIndexAluFlops,
   )
 import Janus.Tensor.Compile.ILP.LoopModel
@@ -50,12 +51,16 @@ import Janus.Tensor.Compile.ILP.LoopModel
     solvePhase3LinalgBlockSize,
   )
 import Janus.Tensor.Compile.ILP.Schedule
-  ( aggressivePhase2Config,
+  ( PackResult (..),
+    Phase2Result (..),
+    aggressivePhase2Config,
+    defaultPhase2Config,
     evalByteReuseDistance,
-    evalTheoreticalLivePeakBytes,
-    packClusterOrderFullWithConfig,
-    scheduleClustersAndPack,
+    evalLivePeakBytes,
+    packClusterOrder,
+    scheduleClustersSerial,
   )
+import Janus.Tensor.Compile.Liveness (OccurrenceMode (..))
 import Janus.Tensor.Compile.Verified (emptyDigestAliases)
 import Janus.Tensor.DSL (inputTab)
 import Janus.Tensor.Foil
@@ -71,9 +76,12 @@ import Janus.Tensor.Foil
   )
 import Janus.Tensor.Compile.ILP.Solver
   ( SolverConfig (..),
-    addBinaryVar,
-    addRowLe,
+    addBinVar,
+    addLinLe,
     defaultSolverConfig,
+    linSum,
+    linTerm,
+    linVar,
     msMipGap,
     msNumCols,
     msNumRows,
@@ -164,10 +172,10 @@ checkHighsSolver = do
   -- Classic 0-1 knapsack: maximize 6*x0 + 10*x1 + 12*x2 s.t. 1*x0 + 2*x1 + 3*x2 <= 5
   -- Optimal: x1 = 1, x2 = 1 -> obj = 22
   let ((x0, x1, x2), prob) = runMILPBuilderWith HighsMaximize $ do
-        a <- addBinaryVar 6.0
-        b <- addBinaryVar 10.0
-        c <- addBinaryVar 12.0
-        addRowLe [(a, 1.0), (b, 2.0), (c, 3.0)] 5.0
+        a <- addBinVar 6.0
+        b <- addBinVar 10.0
+        c <- addBinVar 12.0
+        addLinLe (linSum [linTerm 1.0 a, linTerm 2.0 b, linTerm 3.0 c]) 5.0
         pure (a, b, c)
   sol1 <- either assertFailure pure (solveMILP defaultSolverConfig prob)
   sol2 <- either assertFailure pure (solveMILP defaultSolverConfig prob)
@@ -180,9 +188,9 @@ checkHighsSolver = do
 
   -- Infeasible model: x >= 1 and x <= 0 (via rows)
   let (_, infProb) = runMILPBuilderWith HighsMinimize $ do
-        a <- addBinaryVar 1.0
-        addRowLe [(a, 1.0)] 0.0
-        addRowLe [(a, -1.0)] (-1.0)
+        a <- addBinVar 1.0
+        addLinLe (linVar a) 0.0
+        addLinLe (linTerm (-1.0) a) (-1.0)
   case solveMILP defaultSolverConfig infProb of
     Left _ -> pure ()
     Right s -> assertFailure ("expected infeasible error, got " <> show s)
@@ -650,8 +658,9 @@ checkPhase2DecompositionScaling = do
               | l <- [0 .. 9]
             ]
       (tfRoot, tfCls) = mkDag 80 tfEdges (szOf 80)
-      (_, _, tfTopo) = scheduleClustersAndPack False cfg tfRoot emptyDigestAliases tfCls
-      (tfOrd, _, tfOpt) = scheduleClustersAndPack True cfg tfRoot emptyDigestAliases tfCls
+      tfTopo = p2ScratchBytes (scheduleClustersSerial defaultPhase2Config Map.empty Map.empty False cfg (Set.singleton tfRoot) emptyDigestAliases tfCls)
+      tfOptRes = scheduleClustersSerial defaultPhase2Config Map.empty Map.empty True cfg (Set.singleton tfRoot) emptyDigestAliases tfCls
+      (tfOrd, tfOpt) = (p2Clusters tfOptRes, p2ScratchBytes tfOptRes)
   assertValidOrder "10-layer-transformer" 80 tfEdges tfOrd
   assertBool ("10-layer-transformer beats topo (" <> show tfOpt <> " < " <> show tfTopo <> ")") (tfOpt < tfTopo)
 
@@ -667,8 +676,9 @@ checkPhase2DecompositionScaling = do
               | p <- [0 .. 5]
             ]
       (plRoot, plCls) = mkDag 61 plateEdges (szOf 61)
-      (_, _, plTopo) = scheduleClustersAndPack False cfg plRoot emptyDigestAliases plCls
-      (plOrd, _, plOpt) = scheduleClustersAndPack True cfg plRoot emptyDigestAliases plCls
+      plTopo = p2ScratchBytes (scheduleClustersSerial defaultPhase2Config Map.empty Map.empty False cfg (Set.singleton plRoot) emptyDigestAliases plCls)
+      plOptRes = scheduleClustersSerial defaultPhase2Config Map.empty Map.empty True cfg (Set.singleton plRoot) emptyDigestAliases plCls
+      (plOrd, plOpt) = (p2Clusters plOptRes, p2ScratchBytes plOptRes)
   assertValidOrder "6-independent-plates" 61 plateEdges plOrd
   assertBool ("6-independent-plates beats topo (" <> show plOpt <> " < " <> show plTopo <> ")") (plOpt < plTopo)
 
@@ -682,8 +692,9 @@ checkPhase2DecompositionScaling = do
             <> [(89 + i, 93 + i `div` 2) | i <- [0 .. 3]]
             <> [(93, 95), (94, 95)]
       (trRoot, trCls) = mkDag 96 treeEdges (szOf 96)
-      (_, _, trTopo) = scheduleClustersAndPack False cfg trRoot emptyDigestAliases trCls
-      (trOrd, _, trOpt) = scheduleClustersAndPack True cfg trRoot emptyDigestAliases trCls
+      trTopo = p2ScratchBytes (scheduleClustersSerial defaultPhase2Config Map.empty Map.empty False cfg (Set.singleton trRoot) emptyDigestAliases trCls)
+      trOptRes = scheduleClustersSerial defaultPhase2Config Map.empty Map.empty True cfg (Set.singleton trRoot) emptyDigestAliases trCls
+      (trOrd, trOpt) = (p2Clusters trOptRes, p2ScratchBytes trOptRes)
   assertValidOrder "16-branch-binary-tree" 96 treeEdges trOrd
   assertBool ("16-branch-binary-tree cuts peak sharply (" <> show trOpt <> " < " <> show trTopo <> ")") (trOpt * 2 < trTopo)
 
@@ -773,8 +784,9 @@ checkBayesianAndADLadderScheduling = do
           | i <- [0 .. 85]
         ]
       (hRoot, hCls) = mkDag 86 hierEdges hierSizes
-      (_, _, hTopo) = scheduleClustersAndPack False cfg hRoot emptyDigestAliases hCls
-      (hOrd, _, hOpt) = scheduleClustersAndPack True cfg hRoot emptyDigestAliases hCls
+      hTopo = p2ScratchBytes (scheduleClustersSerial defaultPhase2Config Map.empty Map.empty False cfg (Set.singleton hRoot) emptyDigestAliases hCls)
+      hOptRes = scheduleClustersSerial defaultPhase2Config Map.empty Map.empty True cfg (Set.singleton hRoot) emptyDigestAliases hCls
+      (hOrd, hOpt) = (p2Clusters hOptRes, p2ScratchBytes hOptRes)
   assertValidOrder "hierarchical-bayesian-3level" 86 hierEdges hOrd
   assertBool ("hierarchical-bayesian beats topo (" <> show hOpt <> " < " <> show hTopo <> ")") (hOpt < hTopo)
 
@@ -813,8 +825,9 @@ checkBayesianAndADLadderScheduling = do
           | i <- [0 .. 65]
         ]
       (adRoot, adCls) = mkDag 66 adEdges adSizes
-      (_, _, adTopo) = scheduleClustersAndPack False cfg adRoot emptyDigestAliases adCls
-      (adOrd, _, adOpt) = scheduleClustersAndPack True cfg adRoot emptyDigestAliases adCls
+      adTopo = p2ScratchBytes (scheduleClustersSerial defaultPhase2Config Map.empty Map.empty False cfg (Set.singleton adRoot) emptyDigestAliases adCls)
+      adOptRes = scheduleClustersSerial defaultPhase2Config Map.empty Map.empty True cfg (Set.singleton adRoot) emptyDigestAliases adCls
+      (adOrd, adOpt) = (p2Clusters adOptRes, p2ScratchBytes adOptRes)
   assertValidOrder "deep-ad-ladder-66" 66 adEdges adOrd
   assertBool ("deep-ad-ladder beats topo (" <> show adOpt <> " <= " <> show adTopo <> ")") (adOpt <= adTopo)
 
@@ -982,10 +995,10 @@ checkTelemetryAndOptTiers = do
   -- 1. Verify incremental solveMILPTopK produces strictly distinct optimal solutions
   --    in monotonically non-increasing objective order (for Maximize).
   let ((x0, x1, x2), prob) = runMILPBuilderWith HighsMaximize $ do
-        a <- addBinaryVar 6.0
-        b <- addBinaryVar 10.0
-        c <- addBinaryVar 12.0
-        addRowLe [(a, 1.0), (b, 2.0), (c, 3.0)] 5.0
+        a <- addBinVar 6.0
+        b <- addBinVar 10.0
+        c <- addBinVar 12.0
+        addLinLe (linSum [linTerm 1.0 a, linTerm 2.0 b, linTerm 3.0 c]) 5.0
         pure (a, b, c)
       topSols = solveMILPTopK defaultSolverConfig 4 [x0, x1, x2] prob
   assertEqual "incremental top-K finds 4 distinct feasible solutions" 4 (length topSols)
@@ -1154,9 +1167,9 @@ checkPhase2ReuseAndStripPacking = do
       cls = cpClusters planAgg
       outDigs = cpOutputDigests planAgg
       aliases = cpAliases planAgg
-      theoPeak = evalTheoreticalLivePeakBytes (cpLayouts planAgg) (cpLayoutDims planAgg) outDigs aliases cls
-      (slotMap, _, packedPeak) =
-        packClusterOrderFullWithConfig
+      theoPeak = evalLivePeakBytes MergedAlias (cpLayouts planAgg) (cpLayoutDims planAgg) outDigs aliases cls
+      packRes =
+        packClusterOrder
           aggressivePhase2Config
           (Just defaultSolverConfig)
           (cpLayouts planAgg)
@@ -1164,6 +1177,8 @@ checkPhase2ReuseAndStripPacking = do
           outDigs
           aliases
           cls
+      slotMap = prSlots packRes
+      packedPeak = prScratchBytes packRes
       reuseDist = evalByteReuseDistance (cpLayouts planAgg) (cpLayoutDims planAgg) outDigs aliases cls
   assertBool
     ("2D strip-packing eliminates fragmentation: packedPeak (" <> show packedPeak <> ") == theoPeak (" <> show theoPeak <> ")")
@@ -1191,7 +1206,7 @@ checkMilestone6Phase3AndBLISBench :: Assertion
 checkMilestone6Phase3AndBLISBench = do
   bCfg <- getBuildCfg
   -- 1. GPU Phase-3 Split-K selection on small M,N, large K (32x32x512 on A100) + CUDAIO parity
-  let cdSplitK = ContractionDims 1 32 32 512 4 "f32" True False False
+  let cdSplitK = ContractionDims 1 32 32 512 SKFloat32 True False False
       gpuSched = solvePhase3GPUContraction (defaultPhase3Config (HWProfileGPU a100Profile)) a100Profile cdSplitK
   assertBool
     ("Phase-3 GPU MILP should choose SplitK > 1 for 32x32x512 on 108-SM A100; got " <> show (gmsSplitK gpuSched))
@@ -1229,8 +1244,8 @@ checkMilestone6Phase3AndBLISBench = do
   assertBool "CUDA codegen honors gmsMinBlocksPerSM via __launch_bounds__" (any ("__launch_bounds__" `isInfixOf`) cuSrc)
 
   -- 2. CPU Phase-3 symmetric loop order: tall-A (M=512, N=32, K=256) vs wide-B (M=32, N=512, K=256)
-  let cdTallA = ContractionDims 1 512 32 256 8 "f64" True False False
-      cdWideB = ContractionDims 1 32 512 256 8 "f64" True False False
+  let cdTallA = ContractionDims 1 512 32 256 SKFloat64 True False False
+      cdWideB = ContractionDims 1 32 512 256 SKFloat64 True False False
       p3Cpu = defaultPhase3Config (HWProfileCPU defaultCPUProfile)
       sTallA = solvePhase3CPUContraction p3Cpu defaultCPUProfile cdTallA
       sWideB = solvePhase3CPUContraction p3Cpu defaultCPUProfile cdWideB
@@ -1258,8 +1273,8 @@ checkTier1FidelityFixes = do
   bCfg <- getBuildCfg
   -- 1. Complex 4M SIMD lanes & register budget in Phase-3 (no SSE2 downgrade!)
   let p3Cpu = defaultPhase3Config (HWProfileCPU defaultCPUProfile)
-      cdC64 = ContractionDims 1 64 64 64 16 "cf64" True False False
-      cdC32 = ContractionDims 1 64 64 64 8 "cf32" True False False
+      cdC64 = ContractionDims 1 64 64 64 SKComplex64 True False False
+      cdC32 = ContractionDims 1 64 64 64 SKComplex32 True False False
       sC64 = solvePhase3CPUContraction p3Cpu defaultCPUProfile cdC64
       sC32 = solvePhase3CPUContraction p3Cpu defaultCPUProfile cdC32
   assertEqual "AVX2 Complex Double uses 4 real SIMD lanes" 4 (cmsVecWidth sC64)
@@ -1268,10 +1283,10 @@ checkTier1FidelityFixes = do
 
   -- 2. GPU Split-K enabled for Float/Double (incl. fused epilogues), disabled for unsupported types / non-standard SR
   let p3Gpu = defaultPhase3Config (HWProfileGPU a100Profile)
-      cdF64Sk = ContractionDims 1 32 32 512 8 "f64" True False False
-      cdEpiSk = ContractionDims 1 32 32 512 4 "f32" True False True
-      cdC64Sk = ContractionDims 1 32 32 512 16 "cf64" True False False
-      cdNonStdSk = ContractionDims 1 32 32 512 4 "f32" False False False
+      cdF64Sk = ContractionDims 1 32 32 512 SKFloat64 True False False
+      cdEpiSk = ContractionDims 1 32 32 512 SKFloat32 True False True
+      cdC64Sk = ContractionDims 1 32 32 512 SKComplex64 True False False
+      cdNonStdSk = ContractionDims 1 32 32 512 SKFloat32 False False False
   assertBool "Double contraction enables Split-K (Tier 3)" (gmsSplitK (solvePhase3GPUContraction p3Gpu a100Profile cdF64Sk) > 1)
   assertBool "Fused-epilogue contraction enables 2-stage Split-K (Tier 3)" (gmsSplitK (solvePhase3GPUContraction p3Gpu a100Profile cdEpiSk) > 1)
   assertEqual "Complex contraction disables Split-K" 1 (gmsSplitK (solvePhase3GPUContraction p3Gpu a100Profile cdC64Sk))
@@ -1281,8 +1296,8 @@ checkTier1FidelityFixes = do
   let mortonTile = mortonOfTilesLayout 2 [(0, 16), (1, 16)]
       aluFlops = layoutIndexAluFlops mortonTile
   assertBool ("hierarchical Morton ALU amortized < 1.0 FLOP/elem, got " <> show aluFlops) (aluFlops < 1.0)
-  let unalPen = layoutAccessPenalty (HWProfileCPU defaultCPUProfile) [64, 65] (rowMajorLayout 2) (Just 1)
-      padPen = layoutAccessPenalty (HWProfileCPU defaultCPUProfile) [64, 65] (paddedRowMajorLayout 2 8) (Just 1)
+  let unalPen = layoutAccessPenaltyBytes (HWProfileCPU defaultCPUProfile) 8 [64, 65] (rowMajorLayout 2) (Just 1)
+      padPen = layoutAccessPenaltyBytes (HWProfileCPU defaultCPUProfile) 8 [64, 65] (paddedRowMajorLayout 2 8) (Just 1)
   assertBool ("paddedRowMajor lowers access penalty on unaligned inner dim: " <> show (padPen, unalPen)) (padPen < unalPen)
 
   -- 4. Pre-ILP pass order: repeated EIndex factor inside sumIx still recognized as NContract!
@@ -2052,8 +2067,8 @@ checkPipelineUnificationAndWorkCaps = do
             scMaxSimplexIters = Just 500
           }
       knapsack = snd $ runMILPBuilderWith HighsMaximize $ do
-        xs <- mapM (\i -> addBinaryVar (fromIntegral ((i * 7) `mod` 13 + 1))) [0 .. 11 :: Int]
-        addRowLe [(x, fromIntegral ((i * 5) `mod` 11 + 2)) | (i, x) <- zip [0 .. 11 :: Int] xs] 25.0
+        xs <- mapM (\i -> addBinVar (fromIntegral ((i * 7) `mod` 13 + 1))) [0 .. 11 :: Int]
+        addLinLe (linSum [linTerm (fromIntegral ((i * 5) `mod` 11 + 2)) x | (i, x) <- zip [0 .. 11 :: Int] xs]) 25.0
       res1 = solveMILP cappedSolver knapsack
       res2 = solveMILP cappedSolver knapsack
   case (res1, res2) of

@@ -55,19 +55,17 @@ import Janus.Examples.Common.Tensor (clampE)
 import Janus.Tensor
   ( Expr,
     IxDyn,
-    IxExpr (IxConst, IxOrd, IxPair),
+    IxExpr (IxOrd, IxPair),
     IxFin,
     IxProd,
-    IxSum,
     MatrixTab,
-    Tab,
+    VectorTab,
     bindDim,
     castT,
-    concatTab,
     conjT,
     emptyDimEnv,
     forIx,
-    iterateStepsWithCtx,
+    iterateWithCtx,
     ixOrd,
     lit,
     magSqT,
@@ -76,26 +74,18 @@ import Janus.Tensor
     norm,
     realPartT,
     remT,
-    select,
     sumIx,
     tabFromList,
     (!),
-    (.==),
     (:&:) (..),
   )
-import Janus.Tensor.AD (valueAndGrad)
+import Janus.Tensor.AD (AdamState (..), adamStepDefault, initAdam, valueAndGrad)
 import System.FilePath ((</>))
 import Text.Printf (printf)
 
 type ImgN = 32
 
 type ImgIx = IxProd (IxFin ImgN) (IxFin ImgN)
-
--- TV Adam state: [3, 32, 32]
-type TVState = IxProd (IxFin 3) ImgIx
-
--- TV Context: [2, 32, 32] = (yObs, precomputed circulant blur matrix cMat)
-type TVCtx = IxProd (IxFin 2) ImgIx
 
 type TVDiag = IxFin 2
 
@@ -242,30 +232,15 @@ tvAdamStep ::
   Expr Double ->
   Expr Double ->
   Expr Int64 ->
-  Tab TVCtx (Expr Double) ->
-  Tab TVState (Expr Double) ->
-  Tab (IxSum TVState TVDiag) (Expr Double)
-tvAdamStep tvWeight lr t ctx st =
-  let yObs = forIx @ImgIx (\ij -> ctx ! IxPair (IxConst 0) ij)
-      cMat = forIx @ImgIx (\ij -> ctx ! IxPair (IxConst 1) ij)
-      u = forIx @ImgIx (\ij -> st ! IxPair (IxConst 0) ij)
-      m = forIx @ImgIx (\ij -> st ! IxPair (IxConst 1) ij)
-      v = forIx @ImgIx (\ij -> st ! IxPair (IxConst 2) ij)
-      (lossVal, g) = valueAndGrad (tvDeblurLossWithC tvWeight cMat yObs) u
-      tF = castT (t + 1) :: Expr Double
-      (b1, b2) = (0.9 :: Expr Double, 0.999 :: Expr Double)
-      invBc1 = 1.0 / (1.0 - b1 ** tF)
-      invBc2 = 1.0 / (1.0 - b2 ** tF)
-      newM = forIx @ImgIx (\ij -> b1 * (m ! ij) + (1.0 - b1) * (g ! ij))
-      newV = forIx @ImgIx (\ij -> b2 * (v ! ij) + (1.0 - b2) * (g ! ij) * (g ! ij))
-      newU =
-        forIx @ImgIx $ \ij ->
-          clampE 0.0 1.0 ((u ! ij) - lr * ((newM ! ij) * invBc1) / (sqrt ((newV ! ij) * invBc2) + 1.0e-8))
-      nextSt =
-        forIx @TVState $ \(IxPair (IxOrd k) ij) ->
-          select (k .== 0) (newU ! ij) (select (k .== 1) (newM ! ij) (newV ! ij))
+  (MatrixTab ImgN ImgN (Expr Double), MatrixTab ImgN ImgN (Expr Double)) ->
+  AdamState (MatrixTab ImgN ImgN (Expr Double)) ->
+  (AdamState (MatrixTab ImgN ImgN (Expr Double)), VectorTab 2 (Expr Double))
+tvAdamStep tvWeight lr t (yObs, cMat) st =
+  let (lossVal, g) = valueAndGrad (tvDeblurLossWithC tvWeight cMat yObs) (adamParams st)
+      rawSt = adamStepDefault lr t st g
+      nextSt = rawSt {adamParams = fmap (clampE 0.0 1.0) (adamParams rawSt)}
       diag = tabFromList @TVDiag [lossVal, norm g]
-   in concatTab nextSt diag
+   in (nextSt, diag)
 
 -- | Synthetic 32x32 geometric phantom (bright disc, crisp square, and dark cavity).
 generatePhantom :: VS.Vector Double
@@ -322,11 +297,13 @@ runFFTConvDeblur opts cfg = do
                 forIx @ImgIx $ \ij ->
                   clampE 0.0 1.0 ((blurredClean ! ij) + lit (dbNoiseStd cfg) * randNormal01 nKey (castT (ixOrd ij)))
               cMat = blurCirculantMatrix (lit sigma)
-              ctxTab = forIx @TVCtx (\(IxPair (IxOrd ch) ij) -> select (ch .== 0) (noisy ! ij) (cMat ! ij))
               wiener = wienerDeblurKernel (lit sigma) (lit (dbWienerReg cfg)) noisy
-              st0 = forIx @TVState (\(IxPair (IxOrd k) ij) -> select (k .== 0) (noisy ! ij) 0.0)
-              (finSt, ds) = iterateStepsWithCtx @(IxDyn "Steps") (tvAdamStep (lit (dbTVWeight cfg)) (lit (dbTVLR cfg))) ctxTab st0
-              tv = forIx @ImgIx (\ij -> finSt ! IxPair (IxConst 0) ij)
+              (finSt, ds) =
+                iterateWithCtx @(IxDyn "Steps")
+                  (tvAdamStep (lit (dbTVWeight cfg)) (lit (dbTVLR cfg)))
+                  (noisy, cMat)
+                  (initAdam noisy)
+              tv = adamParams finSt
            in rtPars :&: noisy :&: wiener :&: tv :&: ds
       )
       clean

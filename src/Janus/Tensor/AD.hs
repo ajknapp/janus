@@ -43,17 +43,11 @@ module Janus.Tensor.AD
 
     -- * Composable Higher-Order AD Combinators
     hvp,
-    hvpF,
     vhp,
-    vhpF,
     hvpRevOverRev,
-    hvpRevOverRevF,
     hessian,
-    hessianF,
     hessianDiag,
-    hessianDiagF,
     laplacian,
-    laplacianF,
     nthDeriv,
   )
 where
@@ -91,16 +85,6 @@ hvp ::
   x
 hvp f x v = snd (jvp (grad f) x v)
 
--- | Direct 'FTraversable'-constrained 'hvp' on HKD records.
-hvpF ::
-  forall t a.
-  (FTraversable t, TensorScalar a, Floating a, Show a) =>
-  (t ADVal -> Expr a) ->
-  t ADVal ->
-  t ADVal ->
-  t ADVal
-hvpF = hvp
-
 -- | Reverse-over-Forward Hessian-vector product @H_f(x)^T * v = H_f(x) * v@
 -- over any structured 'ADArg'.
 vhp ::
@@ -111,16 +95,6 @@ vhp ::
   x ->
   x
 vhp f x v = grad (\t -> snd (jvpScalar f t v)) x
-
--- | Direct 'FTraversable'-constrained 'vhp' on HKD records.
-vhpF ::
-  forall t a.
-  (FTraversable t, TensorScalar a, Floating a, Show a) =>
-  (t ADVal -> Expr a) ->
-  t ADVal ->
-  t ADVal ->
-  t ADVal
-vhpF = vhp
 
 -- | Reverse-over-Reverse Hessian-vector product @d/dx (grad f(x) . v) = H_f(x) * v@
 -- over any structured 'ADArg'.
@@ -133,16 +107,6 @@ hvpRevOverRev ::
   x
 hvpRevOverRev f x v = snd (vjp (grad f) x v)
 
--- | Direct 'FTraversable'-constrained 'hvpRevOverRev' on HKD records.
-hvpRevOverRevF ::
-  forall t a.
-  (FTraversable t, TensorScalar a, Floating a, Show a) =>
-  (t ADVal -> Expr a) ->
-  t ADVal ->
-  t ADVal ->
-  t ADVal
-hvpRevOverRevF = hvpRevOverRev
-
 -- | Exact Hessian matrix @H[i, j] = d^2 f / (dx_i dx_j)@ via Forward-over-Reverse
 -- @jacobianFwd (grad f)@.
 hessian ::
@@ -152,16 +116,6 @@ hessian ::
   Tab i (Expr a) ->
   Tab (IxProd i i) (Expr a)
 hessian f = jacobianFwd (grad f)
-
--- | Exact structured block Hessian @t (JacRow t)@ via Forward-over-Reverse
--- @jacobianFwdF (gradF f)@ for any 'FTraversable' HKD parameter record.
-hessianF ::
-  forall t a.
-  (FTraversable t, TensorScalar a, Floating a, Show a) =>
-  (t ADVal -> Expr a) ->
-  t ADVal ->
-  t (JacRow t)
-hessianF f = jacobianFwdF (gradF f)
 
 -- | Diagonal of the Hessian @diag(H_f(x))@ over any structured 'ADArg'.
 hessianDiag ::
@@ -225,15 +179,6 @@ hessianDiag f x =
             _ -> error "hessianDiag: internal gradient leaf shape/scalar mismatch"
         [] -> error "hessianDiag: internal leaf count mismatch"
 
--- | Direct 'FTraversable'-constrained 'hessianDiag' on HKD records.
-hessianDiagF ::
-  forall t a.
-  (FTraversable t, TensorScalar a, Floating a, Ord a, Show a) =>
-  (t ADVal -> Expr a) ->
-  t ADVal ->
-  t ADVal
-hessianDiagF = hessianDiag
-
 -- | Fast single-pass Laplacian @Delta f(x) = tr(H_f(x))@ via Forward Laplacian
 -- / DOF (<https://arxiv.org/abs/2402.09730>) over any structured 'ADArg'.
 laplacian ::
@@ -245,15 +190,6 @@ laplacian ::
 laplacian f x =
   let (_, _, lap) = forwardLaplacian f x
    in lap
-
--- | Direct 'FTraversable'-constrained 'laplacian' on HKD records.
-laplacianF ::
-  forall t a.
-  (FTraversable t, TensorScalar a, Floating a, Ord a, Show a) =>
-  (t ADVal -> Expr a) ->
-  t ADVal ->
-  Expr a
-laplacianF = laplacian
 
 -- | Exact @k@-th order scalar derivative @f^{(k)}(x)@ via iterated forward-mode AD.
 nthDeriv ::

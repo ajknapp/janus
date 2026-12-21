@@ -19,29 +19,19 @@ where
 
 import Data.Bits (shiftL, testBit, xor)
 import Data.Functor.Identity (Identity)
-import qualified Data.Kind as K
 import qualified Data.Vector.Storable as VS
 import GHC.Generics (Generic)
 import Janus.Tensor
 import Janus.Tensor.DSL (inputTab)
 import Janus.Tensor.AD
-  ( ADVal (..),
+  ( AdamState (..),
     BatchLinSolver (..),
-    FFoldable (..),
-    FFunctor (..),
-    FTraversable (..),
-    FZip (..),
     ImplicitSpec (..),
     StationaryDOFSpec (..),
-    adPackTab,
-    adUnpackTab,
-    ffmapDefault,
-    ffoldMapDefault,
-    gftraverse,
-    gfzipWith,
     grad,
     hvp,
     implicitDiff,
+    initAdam,
     laplacian,
     stationaryValue1Scalar,
     valueAndGrad,
@@ -50,32 +40,19 @@ import ScaleBench.Common
 import Text.Printf (printf)
 
 --------------------------------------------------------------------------------
--- 8. GaussianProcess (Exact RBF GP + Cholesky MLL HKD AD + Posterior)
+-- 8. GaussianProcess (Exact RBF GP + Cholesky MLL AD + Posterior)
 --------------------------------------------------------------------------------
 
-data GPParams a (f :: K.Type -> K.Type) = GPParams
-  { gpLogLen :: !(f (Expr a)),
-    gpLogSigF :: !(f (Expr a)),
-    gpLogSigN :: !(f (Expr a))
+data GPParams a = GPParams
+  { gpLogLen :: !(Expr a),
+    gpLogSigF :: !(Expr a),
+    gpLogSigN :: !(Expr a)
   }
   deriving stock (Generic)
-
-instance FFunctor (GPParams a) where ffmap = ffmapDefault
-
-instance FFoldable (GPParams a) where ffoldMap = ffoldMapDefault
-
-instance FTraversable (GPParams a) where ftraverse = gftraverse
-
-instance FZip (GPParams a) where fzipWith = gfzipWith
-
-gpTemplate :: (BenchFloat a) => GPParams a ADVal
-gpTemplate = GPParams (ADExpr 0) (ADExpr 0) (ADExpr 0)
 
 type GPTrainIx = IxDyn "NTrain"
 
 type GPTestIx = IxDyn "NTest"
-
-type GPState = IxProd (IxFin 3) (IxFin 3)
 
 gaussianProcessKernel ::
   forall a.
@@ -96,7 +73,7 @@ gaussianProcessKernel nTrain nTest _nSteps lrD =
       rbfMat x1 x2 sf2 inv2l2 = forIx $ \(IxPair i j) ->
         let d = (x1 ! i) - (x2 ! j)
          in sf2 * exp (negate (d * d) * inv2l2)
-      negMLL (GPParams (ADExpr logL) (ADExpr logSf) (ADExpr logSn)) =
+      negMLL (GPParams logL logSf logSn) =
         let ell = exp logL
             sf2 = exp (litF 2.0 * logSf)
             sn2 = exp (litF 2.0 * logSn) + litF 1.0e-4
@@ -107,23 +84,13 @@ gaussianProcessKernel nTrain nTest _nSteps lrD =
                in base + select (ixOrd i .== ixOrd j) sn2 0
             (logDet, quad) = logdetAndInvQuadForm kMat yTrain
          in litF 0.5 * (quad + logDet + litF (fromIntegral nTrain * log (2.0 * pi)))
-      initP = tabFromList @(IxFin 3) [litF (log 0.8), litF (log 0.9), litF (log 0.25)]
-      initSt = forIx @GPState $ \(IxPair (IxOrd ch) j) -> select (ch .== 0) (initP ! j) 0
+      initP = GPParams (litF (log 0.8)) (litF (log 0.9)) (litF (log 0.25))
       stepFn t st =
-        let p = adUnpackTab @(IxFin 3) @a gpTemplate (forIx @(IxFin 3) (\j -> st ! IxPair (IxConst 0) j))
-            m = adUnpackTab @(IxFin 3) @a gpTemplate (forIx @(IxFin 3) (\j -> st ! IxPair (IxConst 1) j))
-            v = adUnpackTab @(IxFin 3) @a gpTemplate (forIx @(IxFin 3) (\j -> st ! IxPair (IxConst 2) j))
-            (lv, g) = valueAndGrad negMLL p
-            (p1, m1, v1) = adAdamUpdateT @a lrD 0.9 0.999 1.0e-8 t p m v g
-            pV = adPackTab @(IxFin 3) @a p1
-            mV = adPackTab @(IxFin 3) @a m1
-            vV = adPackTab @(IxFin 3) @a v1
-            nextSt = forIx @GPState $ \(IxPair (IxOrd ch) j) ->
-              select (ch .== 0) (pV ! j) (select (ch .== 1) (mV ! j) (vV ! j))
-         in concatTab nextSt (forIx @IxUnit (const lv))
-      (finalSt, _) = iterateSteps @(IxDyn "Steps") @GPState @IxUnit stepFn initSt
-      optP = adUnpackTab @(IxFin 3) @a gpTemplate (forIx @(IxFin 3) (\j -> finalSt ! IxPair (IxConst 0) j))
-      GPParams (ADExpr logLF) (ADExpr logSfF) (ADExpr logSnF) = optP
+        let (lv, g) = valueAndGrad negMLL (adamParams st)
+            nextSt = adamStepT @a lrD 0.9 0.999 1.0e-8 t st g
+         in (nextSt, forIx @IxUnit (const lv))
+      (finalSt, _) = iterateWith @(IxDyn "Steps") stepFn (initAdam initP)
+      optP@(GPParams logLF logSfF logSnF) = adamParams finalSt
       ellF = exp logLF
       sf2F = exp (litF 2.0 * logSfF)
       sn2F = exp (litF 2.0 * logSnF) + litF 1.0e-4
@@ -139,7 +106,7 @@ gaussianProcessKernel nTrain nTest _nSteps lrD =
       vMat = solveTriangularLeft LowerTri NoTrans NonUnitDiag lMat kStar
       varMean = sumIx @GPTestIx (\j -> maxE 0 (sf2F - sumIx @GPTrainIx (\i -> let vv = vMat ! IxPair i j in vv * vv))) / litF (fromIntegral nTest)
       muRms = sqrt (dot muStar muStar / litF (fromIntegral nTest))
-      nllInit = negMLL (adUnpackTab @(IxFin 3) @a gpTemplate initP)
+      nllInit = negMLL initP
       nllFinal = negMLL optP
    in tabFromList @(IxFin 4) [nllInit, nllFinal, muRms, varMean]
 
@@ -173,21 +140,13 @@ gaussianProcessBench =
 -- 9. QuantumSpinChain (Complex Hermitian eigh/eigvalsh + Wirtinger AD)
 --------------------------------------------------------------------------------
 
-data SpinChainParams a (f :: K.Type -> K.Type) = SpinChainParams
-  { scpJxy :: !(f (Expr a)),
-    scpJz :: !(f (Expr a)),
-    scpDM :: !(f (Expr a)),
-    scpField :: !(f (Expr a))
+data SpinChainParams a = SpinChainParams
+  { scpJxy :: !(Expr a),
+    scpJz :: !(Expr a),
+    scpDM :: !(Expr a),
+    scpField :: !(Expr a)
   }
   deriving stock (Generic)
-
-instance FFunctor (SpinChainParams a) where ffmap = ffmapDefault
-
-instance FFoldable (SpinChainParams a) where ffoldMap = ffoldMapDefault
-
-instance FTraversable (SpinChainParams a) where ftraverse = gftraverse
-
-instance FZip (SpinChainParams a) where fzipWith = gfzipWith
 
 type HilbIx = IxDyn "Hilb"
 
@@ -232,21 +191,21 @@ quantumSpinChainKernel nSweep =
       hZ = inputTab @HilbMat @a "hZ"
       hDM = inputTab @HilbMat @a "hDM"
       hF = inputTab @HilbMat @a "hF"
-      buildH (SpinChainParams (ADExpr jxy) (ADExpr jz) (ADExpr dm) (ADExpr hf)) =
+      buildH (SpinChainParams jxy jz dm hf) =
         forIx @HilbMat $ \ij ->
           mkComplexT (jxy * (hXY ! ij) + jz * (hZ ! ij) - hf * (hF ! ij)) (dm * (hDM ! ij))
-      p0 = SpinChainParams (ADExpr (litF 1.0)) (ADExpr (litF 0.75)) (ADExpr (litF 0.45)) (ADExpr (litF 0.35))
+      p0 = SpinChainParams (litF 1.0) (litF 0.75) (litF 0.45) (litF 0.35)
       hMat = buildH p0
       (w, q) = eigh hMat
       hq = matmul hMat q
       eigRes = sqrt (sumIx @HilbMat (\ij@(IxPair _ c) -> magSqT ((hq ! ij) - (q ! ij) * mkComplexT (w ! c) 0)))
       -- Wirtinger AD through complex Hermitian eigvalsh
       gParams = grad (\p -> eigvalsh (buildH p) ! IxOrd 0) p0
-      gNorm = adNormT @a gParams
+      gNorm = l2NormT @a gParams
       -- Sweep Jz via iterateSteps
       stepFn t _st =
         let jzT = litF (-1.0) + litF 2.5 * i64ToF t / litF (fromIntegral (max 1 (nSweep - 1)))
-            evals = eigvalsh (buildH (SpinChainParams (ADExpr (litF 1.0)) (ADExpr jzT) (ADExpr (litF 0.45)) (ADExpr (litF 0.35))))
+            evals = eigvalsh (buildH (SpinChainParams (litF 1.0) jzT (litF 0.45) (litF 0.35)))
             e0 = evals ! IxOrd 0
             gap = (evals ! IxOrd 1) - e0
          in concatTab (tabFromList @(IxFin 2) [e0, gap]) (forIx @IxUnit (const e0))
@@ -296,8 +255,6 @@ type BRValIx = IxDyn "NVal"
 
 type BRFeatIx = IxDyn "NF"
 
-type BRState = IxProd (IxFin 3) BRFeatIx
-
 bilevelRidgeKernel ::
   forall a.
   (BenchFloat a) =>
@@ -344,8 +301,8 @@ bilevelRidgeKernel nTr nVal nFeat _nSteps lrD =
             rhs0 = fmap (* invTr) (vecmat yTr xTr)
             w0 = choleskySolve h0 rhs0
          in fst $
-              iterateStepsWithHNodes @(IxFin 4)
-                ( \_ (HTCons xC (HTCons yC (HTCons rC HTNil))) wCur ->
+              iterateWithCtx @(IxFin 4)
+                ( \_ (xC, yC, rC) wCur ->
                     let pC = matvec xC wCur
                         th = forIx @BRTrIx (\i -> tanh ((pC ! i) - (yC ! i)))
                         g = forIx @BRFeatIx (\j -> (vecmat th xC ! j) * invTr + exp (rC ! j) * (wCur ! j))
@@ -355,52 +312,45 @@ bilevelRidgeKernel nTr nVal nFeat _nSteps lrD =
                         h = forIx @(IxProd BRFeatIx BRFeatIx) (\ab@(IxPair a b) -> (xtwx ! ab) * invTr + select (ixOrd a .== ixOrd b) (exp (rC ! a) + litF 1.0e-3) 0)
                         d = choleskySolve h g
                         wNext = forIx @BRFeatIx (\j -> (wCur ! j) - (d ! j))
-                     in concatTab wNext (forIx @IxUnit (const 0))
+                     in (wNext, forIx @IxUnit (const (0 :: Expr a)))
                 )
-                (HTCons xTr (HTCons yTr (HTCons rho HTNil)))
+                (xTr, yTr, rho)
                 w0
-      innerSolveImp rho0 =
+      innerSolveImp =
         implicitDiff
-          (\(HTCons rho HTNil) -> innerNewton rho)
+          innerNewton
           ImplicitSpec
             { impName = "bench_bilevel_wstar",
-              impResidual = \(HTCons rho HTNil) w -> innerGradW rho w,
-              impLinSolve = \(HTCons rho HTNil) w rhs -> choleskySolve (innerHessW rho w) rhs,
-              impAdjSolve = \(HTCons rho HTNil) w barW -> choleskySolve (innerHessW rho w) barW,
+              impResidual = innerGradW,
+              impLinSolve = \rho w rhs -> choleskySolve (innerHessW rho w) rhs,
+              impAdjSolve = \rho w barW -> choleskySolve (innerHessW rho w) barW,
               impBatchLinSolve =
                 Just $
-                  BatchLinSolver $ \(HTCons rho HTNil) w rhsBatch ->
+                  BatchLinSolver $ \rho w rhsBatch ->
                     transposeTab (choleskySolveMat (innerHessW rho w) (transposeTab rhsBatch))
             }
-          (HTCons rho0 HTNil)
       valMSE rho =
         let wStar = innerSolveImp rho
             predVal = matvec xVal wStar
          in litF 0.5 * sumIx @BRValIx (\i -> let d = (predVal ! i) - (yVal ! i) in d * d) * invVal
       -- Envelope theorem + Schur-complement 2nd-order probe
       statEnergy =
-        let dofSpec :: StationaryDOFSpec '[ '(BRFeatIx, a)] BRFeatIx a IxUnit a
+        let dofSpec :: StationaryDOFSpec (Tab BRFeatIx (Expr a)) (Tab BRFeatIx (Expr a)) (Expr a)
             dofSpec =
               StationaryDOFScalar
-                { sdofGradZ = Just (\(HTCons rho HTNil) w -> innerGradW rho w),
-                  sdofBatchNegHessSolve = \(HTCons rho HTNil) w rhsBatch ->
+                { sdofGradZ = Just innerGradW,
+                  sdofBatchNegHessSolve = \rho w rhsBatch ->
                     transposeTab (choleskySolveMat (innerHessW rho w) (transposeTab (fmap negate rhsBatch)))
                 }
          in stationaryValue1Scalar "bench_bilevel_energy" innerObj innerSolveImp (Just dofSpec)
       rhoInit = forIx @BRFeatIx (const (litF @a (-1.0)))
-      initSt = forIx @BRState $ \(IxPair (IxOrd ch) j) -> select (ch .== 0) (rhoInit ! j) 0
       stepFn t st =
-        let rho = forIx @BRFeatIx (\j -> st ! IxPair (IxConst 0) j)
-            m = forIx @BRFeatIx (\j -> st ! IxPair (IxConst 1) j)
-            v = forIx @BRFeatIx (\j -> st ! IxPair (IxConst 2) j)
-            (lv, g) = valueAndGrad valMSE rho
-            (rho1, m1, v1) = adAdamUpdateT @a lrD 0.9 0.999 1.0e-8 t rho m v g
-            rhoC = forIx @BRFeatIx (\j -> clampE (litF (-5.0)) (litF 5.0) (rho1 ! j))
-            nextSt = forIx @BRState $ \(IxPair (IxOrd ch) j) ->
-              select (ch .== 0) (rhoC ! j) (select (ch .== 1) (m1 ! j) (v1 ! j))
-         in concatTab nextSt (forIx @IxUnit (const lv))
-      (finalSt, _) = iterateSteps @(IxDyn "Steps") @BRState @IxUnit stepFn initSt
-      rhoOpt = forIx @BRFeatIx (\j -> finalSt ! IxPair (IxConst 0) j)
+        let (lv, g) = valueAndGrad valMSE (adamParams st)
+            rawSt = adamStepT @a lrD 0.9 0.999 1.0e-8 t st g
+            nextSt = rawSt {adamParams = fmap (clampE (litF (-5.0)) (litF 5.0)) (adamParams rawSt)}
+         in (nextSt, forIx @IxUnit (const lv))
+      (finalSt, _) = iterateWith @(IxDyn "Steps") stepFn (initAdam rhoInit)
+      rhoOpt = adamParams finalSt
       mse0 = valMSE rhoInit
       mseEnd = valMSE rhoOpt
       lapVal = laplacian statEnergy rhoOpt

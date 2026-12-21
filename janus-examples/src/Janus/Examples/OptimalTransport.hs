@@ -54,7 +54,6 @@ import Janus.Examples.Common.Plot
   )
 import Janus.Tensor
   ( Expr,
-    HNodesDSL (HTCons, HTNil),
     IxDyn,
     IxExpr (IxConst, IxOrd, IxPair, IxUnit),
     IxFin,
@@ -74,6 +73,7 @@ import Janus.Tensor
     freezeMTab,
     ind,
     iterateStepsWithCtx,
+    iterateWithCtx,
     ixOrd,
     letTab,
     lit,
@@ -96,7 +96,7 @@ import Janus.Tensor
     (:&:) (..),
     (.==),
   )
-import Janus.Tensor.AD (ADPrimSpec (..), callADPrim, valueAndGrad)
+import Janus.Tensor.AD (customVJP, valueAndGrad)
 import System.FilePath ((</>))
 import System.Random.SplitMix (mkSMGen, nextDouble)
 import Text.Printf (printf)
@@ -233,17 +233,17 @@ planFromDuals eps cMat st =
 
 -- | Differentiable 8-iteration entropic OT cost @OT_eps(X, Y)@ via a compiled
 -- 'runTensorST' + 'forST_' + 'parForST_' loop with an exact parallel VJP
--- ('callADPrim'): both forward and backward Sinkhorn sweeps run in parallel
+-- ('customVJP'): both forward and backward Sinkhorn sweeps run in parallel
 -- across 24–576 threads on CPU and CUDA with zero Haskell-level unrolling.
 entropicOT8 :: Expr Double -> MatrixTab NPoints 2 (Expr Double) -> MatrixTab NPoints 2 (Expr Double) -> Expr Double
 entropicOT8 eps xs ys =
   let logW = lit (negate (log 24.0))
       invEps = 1.0 / eps
       cMat0 = letTab (pairwiseCost xs ys)
-      primalFromCost :: MatrixTab NPoints NPoints (Expr Double) -> Tab IxUnit (Expr Double)
+      primalFromCost :: MatrixTab NPoints NPoints (Expr Double) -> Expr Double
       primalFromCost cMat =
         let negCScaled = letTab (fmap (\c -> negate c * invEps) cMat)
-         in runTensorST $ do
+            outTab = runTensorST $ do
               fM <- newMTab (forIx @PtIx (\_ -> (0.0 :: Expr Double)))
               gM <- newMTab (forIx @PtIx (\_ -> (0.0 :: Expr Double)))
               forST_ @(IxFin 8) $ \_ -> do
@@ -259,13 +259,15 @@ entropicOT8 eps xs ys =
                 IxUnit
                 ((sumIx @PtIx (\i -> liveMTab fM ! i) + sumIx @PtIx (\j -> liveMTab gM ! j)) / 24.0)
               freezeMTab outM
+         in outTab ! IxUnit
       vjpFromCost ::
         MatrixTab NPoints NPoints (Expr Double) ->
-        Tab IxUnit (Expr Double) ->
+        Expr Double ->
+        Expr Double ->
         MatrixTab NPoints NPoints (Expr Double)
-      vjpFromCost cMat barYTab =
+      vjpFromCost cMat _ barY =
         let negCScaled = letTab (fmap (\c -> negate c * invEps) cMat)
-            barInit = (barYTab ! IxUnit) / 24.0
+            barInit = barY / 24.0
          in runTensorST $ do
               fHist <- newMTab (forIx @(IxProd (IxFin 8) PtIx) (\_ -> (0.0 :: Expr Double)))
               gHist <- newMTab (forIx @(IxProd (IxFin 8) PtIx) (\_ -> (0.0 :: Expr Double)))
@@ -316,15 +318,7 @@ entropicOT8 eps xs ys =
                 parForST_ @PtIx $ \i ->
                   writeMTab barF i 0.0
               freezeMTab barC
-      spec :: ADPrimSpec '[ '(CostMat, Double)] '[ '(IxUnit, Double)]
-      spec =
-        ADPrimSpec
-          { adpName = "sinkhorn_entropic_ot8",
-            adpJVP = Nothing,
-            adpVJP = Just (\(HTCons cMat HTNil) _ (HTCons barY HTNil) -> HTCons (vjpFromCost cMat barY) HTNil),
-            adpDOF = Nothing
-          }
-   in callADPrim spec (\(HTCons cMat HTNil) -> primalFromCost cMat) (HTCons cMat0 HTNil) ! IxUnit
+   in customVJP "sinkhorn_entropic_ot8" primalFromCost vjpFromCost cMat0
 
 -- | Debiased Sinkhorn divergence @S_eps(X, Y) = OT_eps(X, Y) - 0.5 OT_eps(X, X) - 0.5 OT_eps(Y, Y)@.
 sinkhornDivergence ::
@@ -336,9 +330,6 @@ sinkhornDivergence eps xs ys =
   entropicOT8 eps xs ys - 0.5 * entropicOT8 eps xs xs - 0.5 * entropicOT8 eps ys ys
 
 type CloudIx = IxProd PtIx (IxFin 2)
-
--- Context for gradient flow: target cloud [24, 2] + precomputed scalar OT_eps(tgt, tgt)
-type FlowCtx = IxSum CloudIx (IxFin 1)
 
 -- | Sinkhorn divergence with precomputed constant @otYY = OT_eps(Y, Y)@,
 -- avoiding redundant target self-transport solves on every gradient-flow step.
@@ -355,15 +346,13 @@ flowStepKernel ::
   Expr Double ->
   Expr Double ->
   Expr Int64 ->
-  Tab FlowCtx (Expr Double) ->
+  (MatrixTab NPoints 2 (Expr Double), Expr Double) ->
   MatrixTab NPoints 2 (Expr Double) ->
-  Tab (IxSum CloudIx SinkDiag) (Expr Double)
-flowStepKernel eps stepSz _ ctx curX =
-  let tgt = forIx @CloudIx (\ij -> ctx ! IxOrd (ixOrd ij))
-      otYY = ctx ! IxOrd 48
-      (divVal, g) = valueAndGrad (\x' -> sinkhornDivWithYY eps otYY x' tgt) curX
+  (MatrixTab NPoints 2 (Expr Double), VectorTab 1 (Expr Double))
+flowStepKernel eps stepSz _ (tgt, otYY) curX =
+  let (divVal, g) = valueAndGrad (\x' -> sinkhornDivWithYY eps otYY x' tgt) curX
       nextX = forIx @CloudIx (\ij -> (curX ! ij) - stepSz * (g ! ij))
-   in concatTab nextX (tabFromList @SinkDiag [divVal])
+   in (nextX, tabFromList @SinkDiag [divVal])
 
 -- | Single-loop compiled FD perturbation step over 6 perturbations
 -- (@k in {0, 11, 47}, +/- fdEps@) reusing precomputed @otYY@.
@@ -371,19 +360,17 @@ otFDStepKernel ::
   Expr Double ->
   Expr Double ->
   Expr Int64 ->
-  Tab FlowCtx (Expr Double) ->
+  (MatrixTab NPoints 2 (Expr Double), Expr Double) ->
   MatrixTab NPoints 2 (Expr Double) ->
-  Tab (IxSum CloudIx SinkDiag) (Expr Double)
-otFDStepKernel eps fdEps t ctx src0 =
-  let tgt = forIx @CloudIx (\ij -> ctx ! IxOrd (ixOrd ij))
-      otYY = ctx ! IxOrd 48
-      coords = tabFromList @(IxFin 3) [0, 11, 47 :: Expr Int64]
+  (MatrixTab NPoints 2 (Expr Double), VectorTab 1 (Expr Double))
+otFDStepKernel eps fdEps t (tgt, otYY) src0 =
+  let coords = tabFromList @(IxFin 3) [0, 11, 47 :: Expr Int64]
       kIdx = quotT t 2
       targetFlat = coords ! IxOrd kIdx
       delta = select (remT t 2 .== 0) fdEps (negate fdEps)
       xPert = forIx @CloudIx (\ij -> (src0 ! ij) + select (ixOrd ij .== targetFlat) delta 0.0)
       dVal = sinkhornDivWithYY eps otYY xPert tgt
-   in concatTab src0 (tabFromList @SinkDiag [dVal])
+   in (src0, tabFromList @SinkDiag [dVal])
 
 runOptimalTransport :: CommonOpts -> OTConfig -> IO OTResult
 runOptimalTransport opts cfg = do
@@ -396,7 +383,7 @@ runOptimalTransport opts cfg = do
       dEnv = bindDim "SinkIters" (otSinkhornIters cfg) . bindDim "FlowSteps" (otFlowSteps cfg) $ emptyDimEnv
 
   -- Sinkhorn plan + self-divergence + AD & FD check + Wasserstein gradient flow in ONE launch
-  plan :&: selfDivV :&: div0V :&: g0 :&: fdDivs :&: srcFinal :&: flowDiags :&: divFinalV <-
+  plan :&: selfDiv :&: div0 :&: g0 :&: fdDivs :&: srcFinal :&: flowDiags :&: divFinal <-
     runTensorMultiWith
       opts
       bCfg
@@ -412,21 +399,20 @@ runOptimalTransport opts cfg = do
               pl = planFromDuals (lit epsVal) cMat dualFinal
               otYYTab = letTab (forIx @IxUnit (\_ -> entropicOT8 (lit epsVal) t0 t0))
               otYY = otYYTab ! IxUnit
-              flowCtx = concatTab t0 (tabFromList @(IxFin 1) [otYY])
-              sDiv = forIx @IxUnit (\_ -> sinkhornDivergence (lit epsVal) s0 s0)
+              sDiv = sinkhornDivergence (lit epsVal) s0 s0
               (dv0, gv0) = valueAndGrad (\x' -> sinkhornDivWithYY (lit epsVal) otYY x' t0) s0
               (_, fds) =
-                iterateStepsWithCtx @(IxFin 6)
+                iterateWithCtx @(IxFin 6)
                   (otFDStepKernel (lit epsVal) (lit fdEps))
-                  flowCtx
+                  (t0, otYY)
                   s0
               (sFin, fDiags) =
-                iterateStepsWithCtx @(IxDyn "FlowSteps")
+                iterateWithCtx @(IxDyn "FlowSteps")
                   (flowStepKernel (lit epsVal) (lit (otFlowStepSize cfg)))
-                  flowCtx
+                  (t0, otYY)
                   s0
-              dvFin = forIx @IxUnit (\_ -> sinkhornDivWithYY (lit epsVal) otYY sFin t0)
-           in pl :&: sDiv :&: forIx @IxUnit (\_ -> dv0) :&: gv0 :&: fds :&: sFin :&: fDiags :&: dvFin
+              dvFin = sinkhornDivWithYY (lit epsVal) otYY sFin t0
+           in pl :&: sDiv :&: dv0 :&: gv0 :&: fds :&: sFin :&: fDiags :&: dvFin
       )
       src0
       tgt
@@ -441,9 +427,6 @@ runOptimalTransport opts cfg = do
           [ abs (sum [plan VS.! (i * 24 + j) | i <- [0 .. 23]] - 1.0 / 24.0)
             | j <- [0 .. 23]
           ]
-      selfDiv = selfDivV VS.! 0
-      div0 = div0V VS.! 0
-      divFinal = divFinalV VS.! 0
       adErr =
         maximum
           [ let fp = fdDivs VS.! (2 * idx)

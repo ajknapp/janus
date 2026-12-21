@@ -64,7 +64,6 @@ import Janus.Tensor
     IxFin,
     IxProd,
     IxSum,
-    IxUnit,
     MatrixTab,
     Tab,
     TriDiag (NonUnitDiag),
@@ -72,7 +71,6 @@ import Janus.Tensor
     TriUplo (LowerTri),
     VectorTab,
     bindDim,
-    castT,
     cholesky,
     choleskySolveMat,
     concatTab,
@@ -83,12 +81,12 @@ import Janus.Tensor
     forIx,
     ind,
     iterateStepsWithCtx,
+    iterateWithCtx,
     ixOrd,
     lit,
     matmul,
     matvec,
     norm,
-    reshapeTab,
     select,
     solveTriangularVec,
     sumIx,
@@ -101,7 +99,7 @@ import Janus.Tensor
     (.==),
     (:&:) (..),
   )
-import Janus.Tensor.AD (grad, hvp, valueAndGrad)
+import Janus.Tensor.AD (AdamState (..), adamStepDefault, grad, hvp, initAdam, valueAndGrad)
 import System.FilePath ((</>))
 import System.Random.SplitMix (mkSMGen, nextDouble)
 import Text.Printf (printf)
@@ -111,11 +109,6 @@ type NNodes = 24
 type NodeIx = IxFin NNodes
 
 type MatIx = IxProd NodeIx NodeIx
-
--- Context for Adam: [G16 (576) ++ yObs (24)] = 600
-type InvCtx = IxFin 600
-
-type InvState = IxProd (IxFin 3) NodeIx
 
 type InvDiag = IxFin 2
 
@@ -251,30 +244,14 @@ heatInvAdamStep ::
   Expr Double ->
   Expr Double ->
   Expr Int64 ->
-  Tab InvCtx (Expr Double) ->
-  Tab InvState (Expr Double) ->
-  Tab (IxSum InvState InvDiag) (Expr Double)
-heatInvAdamStep reg lr t ctx st =
-  let g16 = forIx @MatIx (\(IxPair (IxOrd r) (IxOrd c)) -> ctx ! IxOrd (24 * r + c))
-      yObs = forIx @NodeIx (\(IxOrd i) -> ctx ! IxOrd (576 + i))
-      u0 = forIx @NodeIx (\i -> st ! IxPair (IxConst 0) i)
-      m = forIx @NodeIx (\i -> st ! IxPair (IxConst 1) i)
-      v = forIx @NodeIx (\i -> st ! IxPair (IxConst 2) i)
-      (lossVal, g) = valueAndGrad (heatInverseLoss reg g16 yObs) u0
-      tF = castT (t + 1) :: Expr Double
-      (b1, b2) = (0.9 :: Expr Double, 0.999 :: Expr Double)
-      invBc1 = 1.0 / (1.0 - b1 ** tF)
-      invBc2 = 1.0 / (1.0 - b2 ** tF)
-      newM = forIx @NodeIx (\i -> b1 * (m ! i) + (1.0 - b1) * (g ! i))
-      newV = forIx @NodeIx (\i -> b2 * (v ! i) + (1.0 - b2) * (g ! i) * (g ! i))
-      newU0 =
-        forIx @NodeIx $ \i ->
-          (u0 ! i) - lr * ((newM ! i) * invBc1) / (sqrt ((newV ! i) * invBc2) + 1.0e-8)
-      nextSt =
-        forIx @InvState $ \(IxPair (IxOrd k) j) ->
-          select (k .== 0) (newU0 ! j) (select (k .== 1) (newM ! j) (newV ! j))
+  (MatrixTab NNodes NNodes (Expr Double), VectorTab NNodes (Expr Double)) ->
+  AdamState (VectorTab NNodes (Expr Double)) ->
+  (AdamState (VectorTab NNodes (Expr Double)), VectorTab 2 (Expr Double))
+heatInvAdamStep reg lr t (g16, yObs) st =
+  let (lossVal, g) = valueAndGrad (heatInverseLoss reg g16 yObs) (adamParams st)
+      nextSt = adamStepDefault lr t st g
       diag = tabFromList @InvDiag [lossVal, norm g]
-   in concatTab nextSt diag
+   in (nextSt, diag)
 
 -- | Smooth double-peak ground-truth initial thermal profile vanishing at x=0, 1.
 trueInitialProfile :: VS.Vector Double
@@ -308,7 +285,7 @@ runHeatInverse opts cfg = do
 
   -- Execute Cholesky factorization, G^{16}, 16-step rollout parity check,
   -- grad/HVP/FD verification, Adam inverse solver, and final loss in ONE call.
-  uTFromProp :&: uTFromIter :&: yObs :&: adGrad :&: adHvp :&: fdGradVec :&: gp :&: gm :&: u0Rec :&: diags :&: finalLVec <-
+  uTFromProp :&: uTFromIter :&: yObs :&: adGrad :&: adHvp :&: fdGradVec :&: gp :&: gm :&: u0Rec :&: diags :&: finalL <-
     runTensorMultiWith
       opts
       bCfg
@@ -326,18 +303,13 @@ runHeatInverse opts cfg = do
               uM = forIx @NodeIx (\i -> (yO ! i) - lit eps * (vDirT ! i))
               gPlus = grad (heatInverseLoss (lit reg) g16 yO) uP
               gMinus = grad (heatInverseLoss (lit reg) g16 yO) uM
-              g16Flat = reshapeTab @(IxFin 576) g16
-              ctxTab :: Tab InvCtx (Expr Double)
-              ctxTab =
-                forIx @InvCtx $ \(IxOrd idx) ->
-                  select
-                    (idx .< 576)
-                    (g16Flat ! IxOrd (select (idx .< 576) idx 0))
-                    (yO ! IxOrd (select (idx .< 576) 0 (idx - 576)))
-              st0 = forIx @InvState (\(IxPair (IxOrd k) i) -> select (k .== 0) (yO ! i) 0.0)
-              (finSt, ds) = iterateStepsWithCtx @(IxDyn "Steps") (heatInvAdamStep (lit reg) (lit (hicLearningRate cfg))) ctxTab st0
-              rec = forIx @NodeIx (\i -> finSt ! IxPair (IxConst 0) i)
-              fL = forIx @IxUnit (\_ -> heatInverseLoss (lit reg) g16 yO rec)
+              (finSt, ds) =
+                iterateWithCtx @(IxDyn "Steps")
+                  (heatInvAdamStep (lit reg) (lit (hicLearningRate cfg)))
+                  (g16, yO)
+                  (initAdam yO)
+              rec = adamParams finSt
+              fL = heatInverseLoss (lit reg) g16 yO rec
            in uTP :&: uTI :&: yO :&: aG :&: aH :&: fdG :&: gPlus :&: gMinus :&: rec :&: ds :&: fL
       )
       u0True
@@ -356,7 +328,6 @@ runHeatInverse opts cfg = do
             | (idx, nodeK) <- zip [0 :: Int ..] fdNodes
           ]
       hvpErr = VS.maximum (VS.zipWith (\a b -> abs (a - b) / max 1.0 (abs b)) adHvp fdHvp)
-      finalL = finalLVec VS.! 0
       trace =
         [(s, diags VS.! (2 * s), diags VS.! (2 * s + 1)) | s <- [0 .. hicSteps cfg - 1]]
           ++ [(hicSteps cfg, finalL, 0.0)]

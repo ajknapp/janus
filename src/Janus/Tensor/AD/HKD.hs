@@ -1,5 +1,8 @@
 {-# LANGUAGE AllowAmbiguousTypes #-}
 {-# LANGUAGE DataKinds #-}
+{-# LANGUAGE DeriveGeneric #-}
+{-# LANGUAGE DerivingStrategies #-}
+{-# LANGUAGE EmptyCase #-}
 {-# LANGUAGE FlexibleContexts #-}
 {-# LANGUAGE FlexibleInstances #-}
 {-# LANGUAGE GADTs #-}
@@ -11,34 +14,21 @@
 {-# LANGUAGE ScopedTypeVariables #-}
 {-# LANGUAGE TypeApplications #-}
 {-# LANGUAGE TypeOperators #-}
+{-# LANGUAGE UndecidableInstances #-}
 
--- | Higher-Kinded Data (HKD) and structured compound-argument support for
--- @Janus.Tensor.AD@, inspired by Edward Kmett's @ad@ library but built on
--- poly-kinded 'Data.HKD.FTraversable' from the @hkd@ package so records can
--- combine arbitrarily shaped tensors ('MatrixTab', 'VectorTab', 'Tensor3Tab',
--- dynamic 'Tab's), scalars ('Expr'), and mixed real\/complex scalar types.
+-- | Structured argument\/output support ('ADArg'), parameter-tree algebra, and
+-- optimizer helpers ('AdamState', 'initAdam', 'adamStep') for @Janus.Tensor.AD@.
 --
--- * 'ADVal' wraps differentiable Tensor DSL leaves ('ADTab' for @Tab i (Expr s)@
---   and 'ADExpr' for scalar @Expr s@) inside standard @(Type -> Type) -> Type@
---   HKD parameter\/output records.
--- * 'ADArg' generalizes staged AD combinators ('grad', 'valueAndGrad', 'jvp',
---   'vjp', 'hvp', 'vhp', 'hvpRevOverRev', 'hessianDiag', 'forwardLaplacian',
---   'laplacian', 'inverseJVP', 'inverseVJP', 'ihvp', 'newtonStep', 'ihvpCG')
---   across @Tab i (Expr a)@, @Expr a@, @FTraversable t => t ADVal@, tuples,
---   'V2'\/'V3'\/'V4', lists, and 'Maybe' with zero overlap and 100% backward
---   compatibility.
--- * 'JacBlock'\/'JacRow', 'DOFGrad', and 'HostVal' provide strongly-typed
---   higher-kinded containers for structured block Jacobians\/Hessians,
---   Forward-Laplacian\/DOF directional gradients, and multi-output host runners.
+-- Users never wrap tensors or scalars in AD-specific wrapper types: any plain
+-- Haskell record deriving 'Generic', tuple, '(:&:)', 'Tab', 'Expr', 'V2'\/'V3'\/
+-- 'V4', 'Linear.V.V', 'Quaternion', list, 'NonEmpty', 'Maybe', 'Either',
+-- 'Seq', 'V.Vector', 'Map', or 'IntMap' is automatically differentiable by
+-- 'grad', 'valueAndGrad', 'vjp', 'jvp', 'hvp', 'laplacian', 'remat',
+-- 'customAD', 'customVJP', 'implicitDiff', and 'stationaryValue'.
 module Janus.Tensor.AD.HKD
-  ( -- * Differentiable HKD Leaf Wrapper (`ADVal`)
-    ADVal (..),
-    unAD,
-    ADLeaf (..),
-    toIdentity,
-
-    -- * Structured AD Argument / Output Class (`ADArg`)
+  ( -- * Structured Differentiable Argument / Output Class (`ADArg`)
     SomeTNodeAny (..),
+    GADArg (..),
     ADArg (..),
     adMapTabs,
     adLeafCount,
@@ -54,74 +44,44 @@ module Janus.Tensor.AD.HKD
     zipWithChecked,
     freshADName,
 
-    -- * Structured Derivative, DOF, and Host Containers
-    JacBlock (..),
-    JacRow (..),
-    DOFGrad (..),
-    HostVal (..),
-    hostVal,
-
-    -- * Polymorphic Algebraic, Optimizer & Flat-Packing Helpers
-    adZeroLike,
-    adOnesLike,
-    adNegate,
-    adAdd,
-    adSub,
-    adMul,
-    adScaleDouble,
-    adScaleScalar,
-    adQuadrance,
-    adNorm,
-    adDotDouble,
-    adDotScalar,
-    adAdamUpdate,
-    adFlatSize,
-    adPackTab,
-    adUnpackTab,
-    adPackVec,
-    adUnpackVec,
-
-    -- * Re-exported `Data.HKD` Combinators for Defining Parameter Records
-    FFunctor (..),
-    FFoldable (..),
-    FTraversable (..),
-    FZip (..),
-    FRepeat (..),
-    Element (..),
-    ffmapDefault,
-    ffoldMapDefault,
-    gftraverse,
-    gfzipWith,
-    gfrepeat,
+    -- * Polymorphic Parameter-Tree Algebra & Adam Optimizer
+    zeroLike,
+    onesLike,
+    paramNegate,
+    paramAdd,
+    paramSub,
+    paramMul,
+    paramScaleDouble,
+    paramScale,
+    sumSquares,
+    l2Norm,
+    paramDotDouble,
+    paramDot,
+    AdamState (..),
+    initAdam,
+    adamStep,
+    adamStepDefault,
   )
 where
 
 import Control.Monad.State.Strict (State, evalState, get, put, runState)
 import Data.Complex (Complex)
+import Data.Functor.Compose (Compose (..))
 import Data.Functor.Const (Const (..))
 import Data.Functor.Identity (Identity (..))
-import Data.HKD
-  ( Element (..),
-    FFoldable (..),
-    FFunctor (..),
-    FRepeat (..),
-    FTraversable (..),
-    FZip (..),
-    ffmapDefault,
-    ffoldMapDefault,
-    gfrepeat,
-    gftraverse,
-    gfzipWith,
-  )
+import Data.Functor.Product (Product (..))
 import Data.Int (Int64)
+import qualified Data.IntMap.Strict as IntMap
 import qualified Data.Kind as K
+import Data.List.NonEmpty (NonEmpty)
 import qualified Data.Map.Strict as Map
 import Data.Monoid (Endo (..))
+import qualified Data.Sequence as Seq
 import qualified Data.Text as Text
 import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (eqT)
-import qualified Data.Vector.Storable as VS
-import GHC.TypeNats (KnownNat)
+import qualified Data.Vector as V
+import qualified GHC.Generics as G
 import Janus.Tensor.AD.Types
   ( SomeRawNodeAny (..),
     rawNodeToTab,
@@ -129,78 +89,70 @@ import Janus.Tensor.AD.Types
   )
 import Janus.Tensor.Algebra (TensorScalar)
 import Janus.Tensor.DSL
-  ( IxExpr (IxOrd, IxUnit),
+  ( (:&:) (..),
+    IxExpr (IxUnit),
     castT,
     conjT,
     forIx,
     inputTab,
-    ixOrd,
-    lit,
     magSqT,
     mkComplexT,
     realPartT,
-    select,
     sumIx,
     (!),
-    (.&&),
-    (.<),
-    (.>=),
   )
 import Janus.Tensor.Foil (S (VoidS))
-import Janus.Tensor.IR (Expr, RawNode, SomeRawNode (..), TNode, Tab, VectorTab, buildNode, fromNode, materialize)
-import Janus.Tensor.Index (IxFin, IxKind (..), IxSet (..), SIx, eqSIx, sixStaticSize)
+import Janus.Tensor.IR (Expr, RawNode, SomeRawNode (..), TNode, Tab, buildNode, fromNode, materialize)
+import Janus.Tensor.Index (IxKind (..), IxSet (..), SIx, eqSIx)
+import Linear.Quaternion (Quaternion)
+import qualified Linear.V as LV
 import Linear.V2 (V2)
 import Linear.V3 (V3)
 import Linear.V4 (V4)
 
 --------------------------------------------------------------------------------
--- 1. Differentiable HKD Leaf Wrapper (`ADVal`)
+-- 1. Structured Differentiable Argument / Output Class (`ADArg`)
 --------------------------------------------------------------------------------
 
--- | Differentiable Tensor DSL leaf wrapper for standard @(Type -> Type) -> Type@
--- HKD records. Carries full 'IxSet' and differentiable scalar witnesses so
--- 'FTraversable' traversals handle arbitrarily heterogeneous shapes and
--- real\/complex scalar types in a single parameter record.
-data ADVal (a :: K.Type) where
-  ADTab ::
-    (IxSet i, TensorScalar s, Floating s, Show s) =>
-    !(Tab i (Expr s)) ->
-    ADVal (Tab i (Expr s))
-  ADExpr ::
-    (TensorScalar s, Floating s, Show s) =>
-    !(Expr s) ->
-    ADVal (Expr s)
+-- | Generic representation traversal powering automatic 'ADArg' derivation for
+-- any plain Haskell algebraic data type deriving 'G.Generic'.
+class GADArg (f :: K.Type -> K.Type) where
+  gadTraverseTabs ::
+    forall m p.
+    (Applicative m) =>
+    (forall i s. (IxSet i, TensorScalar s, Floating s, Show s) => Tab i (Expr s) -> m (Tab i (Expr s))) ->
+    f p ->
+    m (f p)
 
--- | Extract the underlying 'Tab' or 'Expr' from an 'ADVal' leaf.
-unAD :: ADVal a -> a
-unAD (ADTab t) = t
-unAD (ADExpr e) = e
+instance GADArg G.V1 where
+  gadTraverseTabs _ = \case {}
 
--- | Convenience class for constructing 'ADVal' leaves uniformly via 'adVal'.
-class ADLeaf (a :: K.Type) where
-  adVal :: a -> ADVal a
+instance GADArg G.U1 where
+  gadTraverseTabs _ G.U1 = pure G.U1
 
-instance (IxSet i, TensorScalar s, Floating s, Show s) => ADLeaf (Tab i (Expr s)) where
-  adVal = ADTab
+instance (ADArg c) => GADArg (G.K1 i c) where
+  gadTraverseTabs f (G.K1 c) = G.K1 <$> adTraverseTabs f c
 
-instance (TensorScalar s, Floating s, Show s) => ADLeaf (Expr s) where
-  adVal = ADExpr
+instance (GADArg f) => GADArg (G.M1 i t f) where
+  gadTraverseTabs f (G.M1 x) = G.M1 <$> gadTraverseTabs f x
 
--- | Strip 'ADVal' wrappers from an HKD record into plain 'Identity' fields.
-toIdentity :: (FFunctor t) => t ADVal -> t Identity
-toIdentity = ffmap (Identity . unAD)
+instance (GADArg f, GADArg g) => GADArg (f G.:*: g) where
+  gadTraverseTabs f (a G.:*: b) = (G.:*:) <$> gadTraverseTabs f a <*> gadTraverseTabs f b
 
---------------------------------------------------------------------------------
--- 2. Structured AD Argument / Output Class (`ADArg`)
---------------------------------------------------------------------------------
+instance (GADArg f, GADArg g) => GADArg (f G.:+: g) where
+  gadTraverseTabs f (G.L1 a) = G.L1 <$> gadTraverseTabs f a
+  gadTraverseTabs f (G.R1 b) = G.R1 <$> gadTraverseTabs f b
 
--- | Class of structured Tensor DSL values (tensors, scalars, 'FTraversable'
--- HKD records over 'ADVal', tuples, 'V2'\/'V3'\/'V4', lists, 'Maybe') that can
--- serve as inputs or outputs of staged automatic differentiation.
+-- | Class of structured Tensor DSL values that can serve directly as inputs or
+-- outputs of staged automatic differentiation without any AD wrapper types:
 --
--- Notice that the @FTraversable t => ADArg (t ADVal)@ instance has disjoint
--- kind structure from @Tab i (Expr a)@, @Expr a@, tuples, and vectors, so GHC
--- resolves all instances without overlap.
+-- * 'Tab' tensors (@VectorTab@, @MatrixTab@, @Tensor3Tab@, dynamic @Tab@)
+-- * Scalar 'Expr' values (@Double@, @Float@, @Complex Double@, @Complex Float@)
+-- * Plain Haskell records\/ADTs deriving 'G.Generic' (mixing arbitrary shapes
+--   and real\/complex scalar types)
+-- * Tuples, '(:&:)', 'V2'\/'V3'\/'V4', 'LV.V', 'Quaternion', lists, 'NonEmpty',
+--   'Maybe', 'Either', 'Identity', 'Seq', 'V.Vector', 'Map', 'IntMap',
+--   'Compose', and 'Product'.
 class ADArg (x :: K.Type) where
   -- | Structure-preserving applicative traversal over every differentiable
   -- tensor leaf in @x@ (scalar 'Expr' leaves are viewed canonically as 0-D
@@ -218,21 +170,11 @@ instance (IxSet i, TensorScalar a, Floating a, Show a) => ADArg (Tab i (Expr a))
 instance (TensorScalar a, Floating a, Show a) => ADArg (Expr a) where
   adTraverseTabs f e = (! IxUnit) <$> f (forIx @IxUnit (const e))
 
-instance (FTraversable t) => ADArg (t ADVal) where
-  adTraverseTabs ::
-    forall m.
-    (Applicative m) =>
-    (forall i s. (IxSet i, TensorScalar s, Floating s, Show s) => Tab i (Expr s) -> m (Tab i (Expr s))) ->
-    t ADVal ->
-    m (t ADVal)
-  adTraverseTabs f = ftraverse go
-    where
-      go :: ADVal a -> m (ADVal a)
-      go (ADTab t) = ADTab <$> f t
-      go (ADExpr e) = ADExpr . (! IxUnit) <$> f (forIx @IxUnit (const e))
-
 instance ADArg () where
   adTraverseTabs _ () = pure ()
+
+instance (ADArg a, ADArg b) => ADArg (a :&: b) where
+  adTraverseTabs f (a :&: b) = (:&:) <$> adTraverseTabs f a <*> adTraverseTabs f b
 
 instance (ADArg a, ADArg b) => ADArg (a, b) where
   adTraverseTabs f (a, b) = (,) <$> adTraverseTabs f a <*> adTraverseTabs f b
@@ -258,6 +200,27 @@ instance (ADArg a, ADArg b, ADArg c, ADArg d, ADArg e) => ADArg (a, b, c, d, e) 
       <*> adTraverseTabs f d
       <*> adTraverseTabs f e
 
+instance (ADArg a, ADArg b, ADArg c, ADArg d, ADArg e, ADArg g) => ADArg (a, b, c, d, e, g) where
+  adTraverseTabs f (a, b, c, d, e, g) =
+    (,,,,,)
+      <$> adTraverseTabs f a
+      <*> adTraverseTabs f b
+      <*> adTraverseTabs f c
+      <*> adTraverseTabs f d
+      <*> adTraverseTabs f e
+      <*> adTraverseTabs f g
+
+instance (ADArg a, ADArg b, ADArg c, ADArg d, ADArg e, ADArg g, ADArg h) => ADArg (a, b, c, d, e, g, h) where
+  adTraverseTabs f (a, b, c, d, e, g, h) =
+    (,,,,,,)
+      <$> adTraverseTabs f a
+      <*> adTraverseTabs f b
+      <*> adTraverseTabs f c
+      <*> adTraverseTabs f d
+      <*> adTraverseTabs f e
+      <*> adTraverseTabs f g
+      <*> adTraverseTabs f h
+
 instance (ADArg a) => ADArg (V2 a) where
   adTraverseTabs f = traverse (adTraverseTabs f)
 
@@ -267,14 +230,51 @@ instance (ADArg a) => ADArg (V3 a) where
 instance (ADArg a) => ADArg (V4 a) where
   adTraverseTabs f = traverse (adTraverseTabs f)
 
+instance (ADArg a) => ADArg (LV.V n a) where
+  adTraverseTabs f = traverse (adTraverseTabs f)
+
+instance (ADArg a) => ADArg (Quaternion a) where
+  adTraverseTabs f = traverse (adTraverseTabs f)
+
 instance (ADArg a) => ADArg [a] where
+  adTraverseTabs f = traverse (adTraverseTabs f)
+
+instance (ADArg a) => ADArg (NonEmpty a) where
   adTraverseTabs f = traverse (adTraverseTabs f)
 
 instance (ADArg a) => ADArg (Maybe a) where
   adTraverseTabs f = traverse (adTraverseTabs f)
 
+instance (ADArg a, ADArg b) => ADArg (Either a b) where
+  adTraverseTabs f (Left a) = Left <$> adTraverseTabs f a
+  adTraverseTabs f (Right b) = Right <$> adTraverseTabs f b
+
+instance (ADArg a) => ADArg (Identity a) where
+  adTraverseTabs f (Identity a) = Identity <$> adTraverseTabs f a
+
+instance (ADArg a) => ADArg (Seq.Seq a) where
+  adTraverseTabs f = traverse (adTraverseTabs f)
+
+instance (ADArg a) => ADArg (V.Vector a) where
+  adTraverseTabs f = traverse (adTraverseTabs f)
+
+instance (ADArg a) => ADArg (Map.Map k a) where
+  adTraverseTabs f = traverse (adTraverseTabs f)
+
+instance (ADArg a) => ADArg (IntMap.IntMap a) where
+  adTraverseTabs f = traverse (adTraverseTabs f)
+
+instance (Traversable f, Traversable g, ADArg a) => ADArg (Compose f g a) where
+  adTraverseTabs f (Compose x) = Compose <$> traverse (traverse (adTraverseTabs f)) x
+
+instance (Traversable f, Traversable g, ADArg a) => ADArg (Product f g a) where
+  adTraverseTabs f (Pair x y) = Pair <$> traverse (adTraverseTabs f) x <*> traverse (adTraverseTabs f) y
+
+instance {-# OVERLAPPABLE #-} (G.Generic x, GADArg (G.Rep x)) => ADArg x where
+  adTraverseTabs f = fmap G.to . gadTraverseTabs f . G.from
+
 --------------------------------------------------------------------------------
--- 3. IR Traversal & Reconstruction Primitives
+-- 2. IR Traversal & Reconstruction Primitives
 --------------------------------------------------------------------------------
 
 -- | Pure structure-preserving map over every tensor leaf in an 'ADArg'.
@@ -494,89 +494,30 @@ adZipNodesChecked lbl xs ys = map checkPair (zipWithChecked lbl xs ys)
         _ -> error (lbl <> ": tensor shape or scalar type mismatch between paired containers")
 
 --------------------------------------------------------------------------------
--- 4. Structured Derivative, DOF, and Host Containers
+-- 3. Polymorphic Parameter-Tree Algebra & Adam Optimizer
 --------------------------------------------------------------------------------
 
--- | Single block @d(out :: Tab j (Expr b)) / d(in :: a)@ of a structured
--- Jacobian or Hessian.
-data JacBlock (j :: IxKind) (b :: K.Type) (a :: K.Type) where
-  JacBlockTab ::
-    (IxSet i, TensorScalar s, Floating s, Show s) =>
-    !(Tab (IxProd j i) (Expr b)) ->
-    JacBlock j b (Tab i (Expr s))
-  JacBlockExpr ::
-    (TensorScalar s, Floating s, Show s) =>
-    !(Tab j (Expr b)) ->
-    JacBlock j b (Expr s)
+-- | Produce an all-zero value with the exact same structure and shapes as @x@.
+zeroLike :: (ADArg x) => x -> x
+zeroLike = adMapTabs (\_ -> forIx (const 0))
 
--- | One output row of a structured Jacobian @u (JacRow t)@ (or structured
--- Hessian @t (JacRow t)@) over all input fields of @t@.
-data JacRow (t :: (K.Type -> K.Type) -> K.Type) (a :: K.Type) where
-  JacRowTab ::
-    (IxSet j, TensorScalar b, Floating b, Show b) =>
-    !(t (JacBlock j b)) ->
-    JacRow t (Tab j (Expr b))
-  JacRowExpr ::
-    (TensorScalar b, Floating b, Show b) =>
-    !(t ADVal) ->
-    JacRow t (Expr b)
+-- | Produce an all-one value with the exact same structure and shapes as @x@.
+onesLike :: (ADArg x) => x -> x
+onesLike = adMapTabs (\_ -> forIx (const 1))
 
--- | Directional first-order gradient leaf for Forward-Laplacian \/ DOF over
--- direction index set @r@: maps @Tab i (Expr s)@ to @Tab (IxProd r i) (Expr s)@
--- and scalar @Expr s@ to @Tab r (Expr s)@.
-data DOFGrad (r :: IxKind) (a :: K.Type) where
-  DOFGradTab ::
-    (IxSet i, TensorScalar s, Floating s, Show s) =>
-    !(Tab (IxProd r i) (Expr s)) ->
-    DOFGrad r (Tab i (Expr s))
-  DOFGradExpr ::
-    (TensorScalar s, Floating s, Show s) =>
-    !(Tab r (Expr s)) ->
-    DOFGrad r (Expr s)
-
--- | Host-side value container corresponding to 'ADVal' for joint multi-output
--- primal + structured-gradient runners ('runValueAndGradFIO',
--- 'runValueAndGradFC', 'runValueAndGradFCUDA', etc.).
-data HostVal (a :: K.Type) where
-  HostTab ::
-    (IxSet i, TensorScalar s, Floating s, Show s) =>
-    !(VS.Vector s) ->
-    HostVal (Tab i (Expr s))
-  HostExpr ::
-    (TensorScalar s, Floating s, Show s) =>
-    !s ->
-    HostVal (Expr s)
-
--- | Extract a host scalar or vector from 'HostVal' (matching the underlying
--- Haskell type via explicit pattern match or helper).
-hostVal :: (IxSet i, TensorScalar s, Floating s, Show s) => VS.Vector s -> HostVal (Tab i (Expr s))
-hostVal = HostTab
-
---------------------------------------------------------------------------------
--- 5. Polymorphic Algebraic, Optimizer & Flat-Packing Helpers
---------------------------------------------------------------------------------
-
--- | Produce an all-zero 'ADArg' with the exact same structure and shapes as @x@.
-adZeroLike :: (ADArg x) => x -> x
-adZeroLike = adMapTabs (\_ -> forIx (const 0))
-
--- | Produce an all-one 'ADArg' with the exact same structure and shapes as @x@.
-adOnesLike :: (ADArg x) => x -> x
-adOnesLike = adMapTabs (\_ -> forIx (const 1))
-
--- | Elementwise negation across every leaf of an 'ADArg'.
-adNegate :: (ADArg x) => x -> x
-adNegate = adMapTabs (fmap negate)
+-- | Elementwise negation across every differentiable leaf of @x@.
+paramNegate :: (ADArg x) => x -> x
+paramNegate = adMapTabs (fmap negate)
 
 -- | Elementwise binary combination over two identically structured 'ADArg's.
-adZipTabsWith ::
+zipTabsWith ::
   (ADArg x) =>
   String ->
   (forall i s. (IxSet i, TensorScalar s, Floating s, Show s) => Tab i (Expr s) -> Tab i (Expr s) -> Tab i (Expr s)) ->
   x ->
   x ->
   x
-adZipTabsWith lbl f lhs rhs =
+zipTabsWith lbl f lhs rhs =
   let rhsNodes = adToNodes rhs
       (out, remNodes) = runState (adTraverseTabs step lhs) rhsNodes
    in case remNodes of
@@ -601,22 +542,22 @@ adZipTabsWith lbl f lhs rhs =
         [] ->
           error (lbl <> ": too few tensor leaves in right-hand argument")
 
--- | Elementwise addition of two identically structured 'ADArg's.
-adAdd :: (ADArg x) => x -> x -> x
-adAdd = adZipTabsWith "adAdd" (\a b -> forIx (\ix -> (a ! ix) + (b ! ix)))
+-- | Elementwise addition of two identically structured parameter trees.
+paramAdd :: (ADArg x) => x -> x -> x
+paramAdd = zipTabsWith "paramAdd" (\a b -> forIx (\ix -> (a ! ix) + (b ! ix)))
 
--- | Elementwise subtraction of two identically structured 'ADArg's.
-adSub :: (ADArg x) => x -> x -> x
-adSub = adZipTabsWith "adSub" (\a b -> forIx (\ix -> (a ! ix) - (b ! ix)))
+-- | Elementwise subtraction of two identically structured parameter trees.
+paramSub :: (ADArg x) => x -> x -> x
+paramSub = zipTabsWith "paramSub" (\a b -> forIx (\ix -> (a ! ix) - (b ! ix)))
 
--- | Elementwise Hadamard multiplication of two identically structured 'ADArg's.
-adMul :: (ADArg x) => x -> x -> x
-adMul = adZipTabsWith "adMul" (\a b -> forIx (\ix -> (a ! ix) * (b ! ix)))
+-- | Elementwise Hadamard multiplication of two identically structured parameter trees.
+paramMul :: (ADArg x) => x -> x -> x
+paramMul = zipTabsWith "paramMul" (\a b -> forIx (\ix -> (a ! ix) * (b ! ix)))
 
--- | Scale every leaf of an 'ADArg' by a real 'Double' scalar expression
+-- | Scale every leaf of a parameter tree by a real 'Double' scalar expression
 -- (automatically casting to 'Float' or embedding into 'Complex' leaves).
-adScaleDouble :: (ADArg x) => Expr Double -> x -> x
-adScaleDouble c = adMapTabs scaleLeaf
+paramScaleDouble :: (ADArg x) => Expr Double -> x -> x
+paramScaleDouble c = adMapTabs scaleLeaf
   where
     scaleLeaf ::
       forall i s.
@@ -629,16 +570,16 @@ adScaleDouble c = adMapTabs scaleLeaf
         (_, Just Refl, _, _) -> let cf = castT c in fmap (cf *) tab
         (_, _, Just Refl, _) -> let cc = mkComplexT c 0 in fmap (cc *) tab
         (_, _, _, Just Refl) -> let cc = mkComplexT (castT c) 0 in fmap (cc *) tab
-        _ -> error "adScaleDouble: unsupported differentiable scalar type"
+        _ -> error "paramScaleDouble: unsupported differentiable scalar type"
 
--- | Scale every leaf of a homogeneous-scalar 'ADArg' by @Expr a@.
-adScaleScalar ::
+-- | Scale every leaf of a homogeneous-scalar parameter tree by @Expr a@.
+paramScale ::
   forall a x.
   (ADArg x, TensorScalar a, Floating a, Show a) =>
   Expr a ->
   x ->
   x
-adScaleScalar c = adMapTabs scaleLeaf
+paramScale c = adMapTabs scaleLeaf
   where
     scaleLeaf ::
       forall i s.
@@ -650,16 +591,16 @@ adScaleScalar c = adMapTabs scaleLeaf
         Just Refl -> fmap (c *) tab
         Nothing ->
           case eqT @a @Double of
-            Just Refl -> adScaleDouble c tab
+            Just Refl -> paramScaleDouble c tab
             Nothing ->
               case eqT @a @Float of
-                Just Refl -> adScaleDouble (castT c) tab
-                Nothing -> error "adScaleScalar: scalar type mismatch across heterogeneous leaves"
+                Just Refl -> paramScaleDouble (castT c) tab
+                Nothing -> error "paramScale: scalar type mismatch across heterogeneous leaves"
 
 -- | Squared Euclidean (Frobenius \/ Hermitian) norm @sum |x_k|^2@ across every
--- leaf in an 'ADArg', returned as @Expr Double@.
-adQuadrance :: (ADArg x) => x -> Expr Double
-adQuadrance x =
+-- leaf in a parameter tree, returned as @Expr Double@.
+sumSquares :: (ADArg x) => x -> Expr Double
+sumSquares x =
   let terms =
         appEndo
           ( getConst $
@@ -681,21 +622,21 @@ adQuadrance x =
         (_, Just Refl, _, _) -> castT (sumIx @i (\ix -> let v = tab ! ix in v * v))
         (_, _, Just Refl, _) -> sumIx @i (\ix -> magSqT (tab ! ix))
         (_, _, _, Just Refl) -> castT (sumIx @i (\ix -> magSqT (tab ! ix)))
-        _ -> error "adQuadrance: unsupported differentiable scalar type"
+        _ -> error "sumSquares: unsupported differentiable scalar type"
 
--- | Euclidean L2 norm @sqrt (adQuadrance x)@ across every leaf in an 'ADArg'.
-adNorm :: (ADArg x) => x -> Expr Double
-adNorm = sqrt . adQuadrance
+-- | Euclidean L2 norm @sqrt (sumSquares x)@ across every leaf in a parameter tree.
+l2Norm :: (ADArg x) => x -> Expr Double
+l2Norm = sqrt . sumSquares
 
 -- | Real Euclidean inner product @<a, b>@ across every leaf of two identically
--- structured 'ADArg's, returned as @Expr Double@.
-adDotDouble :: (ADArg x) => x -> x -> Expr Double
-adDotDouble lhs rhs =
+-- structured parameter trees, returned as @Expr Double@.
+paramDotDouble :: (ADArg x) => x -> x -> Expr Double
+paramDotDouble lhs rhs =
   let rhsNodes = adToNodes rhs
       (_, (remNodes, revDs)) = runState (adTraverseTabs step lhs) (rhsNodes, [])
    in case remNodes of
         [] -> foldl (+) 0 (reverse revDs)
-        _ -> error "adDotDouble: extra tensor leaves in right-hand argument"
+        _ -> error "paramDotDouble: extra tensor leaves in right-hand argument"
   where
     step ::
       forall i s.
@@ -714,51 +655,64 @@ adDotDouble lhs rhs =
                     (_, Just Refl, _, _) -> castT (sumIx @i (\ix -> (aTab ! ix) * (bTab ! ix)))
                     (_, _, Just Refl, _) -> sumIx @i (\ix -> realPartT (conjT (aTab ! ix) * (bTab ! ix)))
                     (_, _, _, Just Refl) -> castT (sumIx @i (\ix -> realPartT (conjT (aTab ! ix) * (bTab ! ix))))
-                    _ -> error "adDotDouble: unsupported differentiable scalar type"
+                    _ -> error "paramDotDouble: unsupported differentiable scalar type"
               put (rest, dTerm : acc)
               pure aTab
           | otherwise ->
-              error "adDotDouble: shape or scalar type mismatch between arguments"
+              error "paramDotDouble: shape or scalar type mismatch between arguments"
         [] ->
-          error "adDotDouble: too few tensor leaves in right-hand argument"
+          error "paramDotDouble: too few tensor leaves in right-hand argument"
 
 -- | Homogeneous real-scalar inner product @<a, b>@ returning @Expr a@.
-adDotScalar ::
+paramDot ::
   forall a x.
   (ADArg x, TensorScalar a, Floating a, Show a) =>
   x ->
   x ->
   Expr a
-adDotScalar a b =
+paramDot a b =
   case (eqT @a @Double, eqT @a @Float) of
-    (Just Refl, _) -> adDotDouble a b
-    (_, Just Refl) -> castT (adDotDouble a b)
-    _ -> error "adDotScalar: requires real Float or Double scalar"
+    (Just Refl, _) -> paramDotDouble a b
+    (_, Just Refl) -> castT (paramDotDouble a b)
+    _ -> error "paramDot: requires real Float or Double scalar"
 
--- | Generic bias-corrected Adam optimizer update over ANY structured 'ADArg':
--- given @(lr, beta1, beta2, eps, stepIdx, params, m, v, grad)@, returns
--- @(newParams, newM, newV)@.
-adAdamUpdate ::
-  (ADArg x) =>
+-- | Structured bias-corrected Adam optimizer state holding parameters together
+-- with their first- and second-moment accumulators. Deriving 'G.Generic' means
+-- @AdamState p@ works automatically with 'Janus.Tensor.Pack.iterateWith' and
+-- 'Janus.Tensor.Pack.iterateWithCtx'.
+data AdamState p = AdamState
+  { adamParams :: !p,
+    adamM :: !p,
+    adamV :: !p
+  }
+  deriving stock (G.Generic)
+
+-- | Initialize an 'AdamState' from initial parameters @p0@ with zero moments.
+initAdam :: (ADArg p) => p -> AdamState p
+initAdam p0 = AdamState p0 (zeroLike p0) (zeroLike p0)
+
+-- | Single bias-corrected Adam update step over any structured parameter tree:
+-- given @(lr, beta1, beta2, eps, stepIdx, state, grad)@, returns the updated
+-- 'AdamState'.
+adamStep ::
+  (ADArg p) =>
   Expr Double ->
   Expr Double ->
   Expr Double ->
   Expr Double ->
   Expr Int64 ->
-  x ->
-  x ->
-  x ->
-  x ->
-  (x, x, x)
-adAdamUpdate lr b1 b2 eps t params m v g =
+  AdamState p ->
+  p ->
+  AdamState p
+adamStep lr b1 b2 eps t (AdamState params m v) g =
   let tF = castT (t + 1) :: Expr Double
       invBc1 = 1.0 / (1.0 - b1 ** tF)
       invBc2 = 1.0 / (1.0 - b2 ** tF)
-      newM = adZipTabsWith "adAdamUpdate(m)" (updM b1) m g
-      newV = adZipTabsWith "adAdamUpdate(v)" (updV b2) v g
-      stepDelta = adZipTabsWith "adAdamUpdate(step)" (mkDelta lr invBc1 invBc2 eps) newM newV
-      newParams = adSub params stepDelta
-   in (newParams, newM, newV)
+      newM = zipTabsWith "adamStep(m)" (updM b1) m g
+      newV = zipTabsWith "adamStep(v)" (updV b2) v g
+      stepDelta = zipTabsWith "adamStep(step)" (mkDelta lr invBc1 invBc2 eps) newM newV
+      newParams = paramSub params stepDelta
+   in AdamState newParams newM newV
   where
     updM ::
       forall i s.
@@ -771,7 +725,7 @@ adAdamUpdate lr b1 b2 eps t params m v g =
       case (eqT @s @Double, eqT @s @Float) of
         (Just Refl, _) -> forIx (\ix -> beta * (mTab ! ix) + (1.0 - beta) * (gTab ! ix))
         (_, Just Refl) -> let bf = castT beta in forIx (\ix -> bf * (mTab ! ix) + (1.0 - bf) * (gTab ! ix))
-        _ -> error "adAdamUpdate: requires real Float or Double leaves"
+        _ -> error "adamStep: requires real Float or Double leaves"
 
     updV ::
       forall i s.
@@ -784,7 +738,7 @@ adAdamUpdate lr b1 b2 eps t params m v g =
       case (eqT @s @Double, eqT @s @Float) of
         (Just Refl, _) -> forIx (\ix -> beta * (vTab ! ix) + (1.0 - beta) * (gTab ! ix) * (gTab ! ix))
         (_, Just Refl) -> let bf = castT beta in forIx (\ix -> bf * (vTab ! ix) + (1.0 - bf) * (gTab ! ix) * (gTab ! ix))
-        _ -> error "adAdamUpdate: requires real Float or Double leaves"
+        _ -> error "adamStep: requires real Float or Double leaves"
 
     mkDelta ::
       forall i s.
@@ -806,145 +760,15 @@ adAdamUpdate lr b1 b2 eps t params m v g =
               bc2F = castT bc2
               epsF = castT epsE
            in forIx (\ix -> lrF * ((mTab ! ix) * bc1F) / (sqrt ((vTab ! ix) * bc2F) + epsF))
-        _ -> error "adAdamUpdate: requires real Float or Double leaves"
+        _ -> error "adamStep: requires real Float or Double leaves"
 
---------------------------------------------------------------------------------
--- 6. Zero-Offset Static Flat Packing / Unpacking (`adPackTab` / `adUnpackTab`)
---------------------------------------------------------------------------------
-
--- | Total compile-time scalar element count across all leaves of an 'ADArg'
--- ('Nothing' if any leaf has a dynamic 'IxDyn' axis).
-adFlatSize :: (ADArg x) => x -> Maybe Int
-adFlatSize x =
-  sum <$> mapM (\(SomeRawNodeAny sh _) -> sixStaticSize sh) (adToNodes x)
-
-data FlatLeaf a where
-  FlatLeaf :: (IxSet i) => !Int -> !Int -> !(Tab i (Expr a)) -> FlatLeaf a
-
-collectFlatLeaves ::
-  forall a x.
-  (ADArg x, TensorScalar a, Floating a, Show a) =>
-  String ->
-  x ->
-  ([FlatLeaf a], Int)
-collectFlatLeaves lbl x =
-  let (revLeaves, tot) =
-        evalState
-          ( do
-              _ <- adTraverseTabs step x
-              get
-          )
-          ([], 0)
-   in (reverse revLeaves, tot)
-  where
-    step ::
-      forall i s.
-      (IxSet i, TensorScalar s, Floating s, Show s) =>
-      Tab i (Expr s) ->
-      State ([FlatLeaf a], Int) (Tab i (Expr s))
-    step tab = do
-      (acc, off) <- get
-      case eqT @s @a of
-        Just Refl ->
-          case sixStaticSize (six @i) of
-            Just sz -> do
-              put (FlatLeaf off sz tab : acc, off + sz)
-              pure tab
-            Nothing ->
-              error (lbl <> ": dynamic IxDyn leaf cannot be statically flat-packed")
-        Nothing ->
-          error (lbl <> ": scalar type mismatch while flat-packing ADArg")
-
--- | Pack all statically-sized leaves of a homogeneous-scalar 'ADArg' into a
--- single flat @Tab i (Expr a)@ using a balanced binary 'select' tree (zero
--- manual slice offsets!).
-adPackTab ::
-  forall i a x.
-  (IxSet i, TensorScalar a, Floating a, Show a, ADArg x) =>
-  x ->
-  Tab i (Expr a)
-adPackTab x =
-  let (leaves, tot) = collectFlatLeaves @a "adPackTab" x
-   in case sixStaticSize (six @i) of
-        Just targetSz
-          | targetSz /= tot ->
-              error ("adPackTab: expected total size " <> show targetSz <> ", got " <> show tot)
-        _ -> case leaves of
-          [] -> forIx @i (const 0)
-          [FlatLeaf 0 _ (t :: Tab sh (Expr a))]
-            | Just Refl <- eqSIx (six @sh) (six @i) -> t
-          _ ->
-            forIx @i $ \ix ->
-              pickBalanced (ixOrd ix) leaves
-  where
-    pickBalanced :: Expr Int64 -> [FlatLeaf a] -> Expr a
-    pickBalanced _ [] = 0
-    pickBalanced o [FlatLeaf off sz tab] =
-      let offE = lit (fromIntegral off)
-          endE = lit (fromIntegral (off + sz))
-          inRange = (o .>= offE) .&& (o .< endE)
-          localO = select inRange (o - offE) 0
-       in tab ! IxOrd localO
-    pickBalanced o xs =
-      let mid = length xs `div` 2
-          (ls, rs) = splitAt mid xs
-          splitOff = case rs of
-            (FlatLeaf off _ _ : _) -> off
-            [] -> 0
-       in select (o .< lit (fromIntegral splitOff)) (pickBalanced o ls) (pickBalanced o rs)
-
--- | Unpack a flat @Tab i (Expr a)@ back into a structured 'ADArg' whose layout
--- and shapes match @template@ (zero manual slice offsets!).
-adUnpackTab ::
-  forall i a x.
-  (IxSet i, TensorScalar a, Floating a, Show a, ADArg x) =>
-  x ->
-  Tab i (Expr a) ->
-  x
-adUnpackTab template flatTab =
-  let (res, finalOff) = runState (adTraverseTabs step template) (0 :: Int)
-   in case expectedSz of
-        Just targetSz
-          | targetSz /= finalOff ->
-              error ("adUnpackTab: expected total size " <> show targetSz <> ", got " <> show finalOff)
-        _ -> res
-  where
-    expectedSz = sixStaticSize (six @i)
-    step ::
-      forall j s.
-      (IxSet j, TensorScalar s, Floating s, Show s) =>
-      Tab j (Expr s) ->
-      State Int (Tab j (Expr s))
-    step _ = do
-      off <- get
-      case eqT @s @a of
-        Just Refl ->
-          case sixStaticSize (six @j) of
-            Just sz -> do
-              put (off + sz)
-              case (off == 0, expectedSz, eqSIx (six @j) (six @i)) of
-                (True, Just targetSz, Just Refl) | targetSz == sz -> pure flatTab
-                _ ->
-                  let offE = lit (fromIntegral off)
-                   in pure (forIx @j (\ix -> flatTab ! IxOrd (offE + ixOrd ix)))
-            Nothing ->
-              error "adUnpackTab: dynamic IxDyn leaf cannot be statically unpacked"
-        Nothing ->
-          error "adUnpackTab: scalar type mismatch while unpacking ADArg"
-
--- | Convenience specialization of 'adPackTab' to @VectorTab n (Expr Double)@.
-adPackVec ::
-  forall n x.
-  (KnownNat n, ADArg x) =>
-  x ->
-  VectorTab n (Expr Double)
-adPackVec = adPackTab @(IxFin n) @Double
-
--- | Convenience specialization of 'adUnpackTab' from @VectorTab n (Expr Double)@.
-adUnpackVec ::
-  forall n x.
-  (KnownNat n, ADArg x) =>
-  x ->
-  VectorTab n (Expr Double) ->
-  x
-adUnpackVec = adUnpackTab @(IxFin n) @Double
+-- | Convenience 'adamStep' using standard hyperparameters
+-- @(beta1 = 0.9, beta2 = 0.999, eps = 1.0e-8)@.
+adamStepDefault ::
+  (ADArg p) =>
+  Expr Double ->
+  Expr Int64 ->
+  AdamState p ->
+  p ->
+  AdamState p
+adamStepDefault lr = adamStep lr 0.9 0.999 1.0e-8

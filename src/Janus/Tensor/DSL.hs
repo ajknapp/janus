@@ -161,11 +161,15 @@ module Janus.Tensor.DSL
     koggeStoneAffineScan,
     iterateSteps,
     iterateStepsWithCtx,
-    iterateStepsWithHNodes,
+    iterateStepsWithIterCtx,
+    IterCtx (..),
+    GIterCtx (..),
 
     -- * Open-World Backdoor Primitives & Metadata Annotations
+    (:&:) (..),
     HExprsDSL (..),
-    HNodesDSL (..),
+    KernelArgSpecs,
+    KernelArgs (..),
     callScalarPrim,
     mkPairE,
     fstPairE,
@@ -218,7 +222,8 @@ import Janus.Tensor.Foil
     withFresh2,
   )
 import Janus.Tensor.IR
-  ( Expr (..),
+  ( (:&:) (..),
+    Expr (..),
     GStructPackDSL (..),
     GStructUnpackDSL (..),
     HExprsDSL (..),
@@ -230,11 +235,13 @@ import Janus.Tensor.IR
     ScalarBinOp (..),
     ScalarCmpOp (..),
     ScalarUnOp (..),
+    SomeHNodeArgs (..),
     TNode (..),
     Tab (..),
     TensorCarrier (..),
     TensorStorage,
     TensorTab,
+    appendSomeHNodeArgs,
     buildNode,
     evalHExprsDSL,
     evalHExprsDSLConst,
@@ -1190,54 +1197,213 @@ koggeStoneAffineScan as0 bs0 =
 -- 8. Open-World Backdoor Primitives & Metadata Annotations
 --------------------------------------------------------------------------------
 
-data HNodesDSL (specs :: [(IxKind, K.Type)]) where
-  HTNil :: HNodesDSL '[]
-  HTCons :: (TensorScalar a) => !(Tab sh (Expr a)) -> !(HNodesDSL rest) -> HNodesDSL ('(sh, a) ': rest)
+-- | Maps any Haskell product of 'Tab's (unit @()@, a single @Tab sh (Expr a)@,
+-- right-associated @Tab :&: rest@, or 2..5-tuples of 'Tab's) to the exact
+-- type-level @(shape, scalar)@ spec list expected by 'KernelPrimSpec'.
+type family KernelArgSpecs (x :: K.Type) :: [(IxKind, K.Type)] where
+  KernelArgSpecs () = '[]
+  KernelArgSpecs (Tab sh (Expr a)) = '[ '(sh, a)]
+  KernelArgSpecs (Tab sh (Expr a) :&: rest) = '(sh, a) ': KernelArgSpecs rest
+  KernelArgSpecs (Tab s1 (Expr a1), Tab s2 (Expr a2)) = '[ '(s1, a1), '(s2, a2)]
+  KernelArgSpecs (Tab s1 (Expr a1), Tab s2 (Expr a2), Tab s3 (Expr a3)) =
+    '[ '(s1, a1), '(s2, a2), '(s3, a3)]
+  KernelArgSpecs (Tab s1 (Expr a1), Tab s2 (Expr a2), Tab s3 (Expr a3), Tab s4 (Expr a4)) =
+    '[ '(s1, a1), '(s2, a2), '(s3, a3), '(s4, a4)]
+  KernelArgSpecs (Tab s1 (Expr a1), Tab s2 (Expr a2), Tab s3 (Expr a3), Tab s4 (Expr a4), Tab s5 (Expr a5)) =
+    '[ '(s1, a1), '(s2, a2), '(s3, a3), '(s4, a4), '(s5, a5)]
 
-evalHNodesDSL :: (Distinct n) => Scope n -> HNodesDSL specs -> HNodeArgs n specs
-evalHNodesDSL _ HTNil = HNNil
-evalHNodesDSL sc (HTCons t rest) = HNCons (unTNode (materialize t) sc) (evalHNodesDSL sc rest)
+-- | Typed argument marshaling for 'callKernelPrim' \/ 'callKernelPrimOut' \/
+-- 'callKernelPrim2' \/ 'callKernelPrim3' without @HNodesDSL@\/@HTCons@\/@HTNil@.
+class KernelArgs (x :: K.Type) where
+  evalKernelArgs :: (Distinct n) => Scope n -> x -> HNodeArgs n (KernelArgSpecs x)
 
-mkSymCtxTabs :: Int -> HNodesDSL specs -> HNodesDSL specs
-mkSymCtxTabs _ HTNil = HTNil
-mkSymCtxTabs !k (HTCons t rest) =
-  HTCons (fromNode (liftRawNode (mkInput (iterCtxInputName k) (tabShape t)))) (mkSymCtxTabs (k + 1) rest)
+instance KernelArgs () where
+  evalKernelArgs _ () = HNNil
+
+instance (TensorScalar a) => KernelArgs (Tab sh (Expr a)) where
+  evalKernelArgs sc t = HNCons (unTNode (materialize t) sc) HNNil
+
+instance (TensorScalar a, KernelArgs rest) => KernelArgs (Tab sh (Expr a) :&: rest) where
+  evalKernelArgs sc (t :&: rest) = HNCons (unTNode (materialize t) sc) (evalKernelArgs sc rest)
+
+instance (TensorScalar a1, TensorScalar a2) => KernelArgs (Tab s1 (Expr a1), Tab s2 (Expr a2)) where
+  evalKernelArgs sc (t1, t2) =
+    HNCons (unTNode (materialize t1) sc) (HNCons (unTNode (materialize t2) sc) HNNil)
+
+instance
+  (TensorScalar a1, TensorScalar a2, TensorScalar a3) =>
+  KernelArgs (Tab s1 (Expr a1), Tab s2 (Expr a2), Tab s3 (Expr a3))
+  where
+  evalKernelArgs sc (t1, t2, t3) =
+    HNCons
+      (unTNode (materialize t1) sc)
+      (HNCons (unTNode (materialize t2) sc) (HNCons (unTNode (materialize t3) sc) HNNil))
+
+instance
+  (TensorScalar a1, TensorScalar a2, TensorScalar a3, TensorScalar a4) =>
+  KernelArgs (Tab s1 (Expr a1), Tab s2 (Expr a2), Tab s3 (Expr a3), Tab s4 (Expr a4))
+  where
+  evalKernelArgs sc (t1, t2, t3, t4) =
+    HNCons
+      (unTNode (materialize t1) sc)
+      ( HNCons
+          (unTNode (materialize t2) sc)
+          (HNCons (unTNode (materialize t3) sc) (HNCons (unTNode (materialize t4) sc) HNNil))
+      )
+
+instance
+  (TensorScalar a1, TensorScalar a2, TensorScalar a3, TensorScalar a4, TensorScalar a5) =>
+  KernelArgs (Tab s1 (Expr a1), Tab s2 (Expr a2), Tab s3 (Expr a3), Tab s4 (Expr a4), Tab s5 (Expr a5))
+  where
+  evalKernelArgs sc (t1, t2, t3, t4, t5) =
+    HNCons
+      (unTNode (materialize t1) sc)
+      ( HNCons
+          (unTNode (materialize t2) sc)
+          ( HNCons
+              (unTNode (materialize t3) sc)
+              (HNCons (unTNode (materialize t4) sc) (HNCons (unTNode (materialize t5) sc) HNNil))
+          )
+      )
+
+-- | Generic representation helper for 'IterCtx'.
+class GIterCtx (f :: K.Type -> K.Type) where
+  gEvalIterCtx :: (Distinct n) => Scope n -> f p -> SomeHNodeArgs n
+  gMkSymIterCtx :: Int -> f p -> (f p, Int)
+
+instance GIterCtx G.U1 where
+  gEvalIterCtx _ G.U1 = SomeHNodeArgs HNNil
+  gMkSymIterCtx k G.U1 = (G.U1, k)
+
+instance (IterCtx c) => GIterCtx (G.K1 i c) where
+  gEvalIterCtx sc (G.K1 x) = evalIterCtx sc x
+  gMkSymIterCtx k (G.K1 x) =
+    let (sx, k') = mkSymIterCtx k x
+     in (G.K1 sx, k')
+
+instance (GIterCtx f) => GIterCtx (G.M1 i t f) where
+  gEvalIterCtx sc (G.M1 x) = gEvalIterCtx sc x
+  gMkSymIterCtx k (G.M1 x) =
+    let (sx, k') = gMkSymIterCtx k x
+     in (G.M1 sx, k')
+
+instance (GIterCtx f, GIterCtx g) => GIterCtx (f G.:*: g) where
+  gEvalIterCtx sc (a G.:*: b) = appendSomeHNodeArgs (gEvalIterCtx sc a) (gEvalIterCtx sc b)
+  gMkSymIterCtx k0 (a G.:*: b) =
+    let (sa, k1) = gMkSymIterCtx k0 a
+        (sb, k2) = gMkSymIterCtx k1 b
+     in (sa G.:*: sb, k2)
+
+-- | Class of arbitrary heterogeneous loop-invariant contexts for on-device
+-- compiled iteration ('iterateStepsWithIterCtx', 'Janus.Tensor.Pack.iterateWithCtx'):
+-- supports @()@, @Tab sh (Expr a)@, @Expr a@, @a :&: b@, tuples up to 6-tuples,
+-- and any 'G.Generic' product record.
+class IterCtx (x :: K.Type) where
+  evalIterCtx :: (Distinct n) => Scope n -> x -> SomeHNodeArgs n
+  mkSymIterCtx :: Int -> x -> (x, Int)
+
+instance IterCtx () where
+  evalIterCtx _ () = SomeHNodeArgs HNNil
+  mkSymIterCtx k () = ((), k)
+
+instance (TensorScalar a) => IterCtx (Tab sh (Expr a)) where
+  evalIterCtx sc t = SomeHNodeArgs (HNCons (unTNode (materialize t) sc) HNNil)
+  mkSymIterCtx !k t = (fromNode (liftRawNode (mkInput (iterCtxInputName k) (tabShape t))), k + 1)
+
+instance (TensorScalar a) => IterCtx (Expr a) where
+  evalIterCtx sc e = SomeHNodeArgs (HNCons (unTNode (materialize (forIx @IxUnit (const e))) sc) HNNil)
+  mkSymIterCtx !k _ = (fromNode (liftRawNode (mkInput (iterCtxInputName k) SIxUnit)) ! IxUnit, k + 1)
+
+instance (IterCtx a, IterCtx b) => IterCtx (a :&: b) where
+  evalIterCtx sc (a :&: b) = appendSomeHNodeArgs (evalIterCtx sc a) (evalIterCtx sc b)
+  mkSymIterCtx k0 (a :&: b) =
+    let (sa, k1) = mkSymIterCtx k0 a
+        (sb, k2) = mkSymIterCtx k1 b
+     in (sa :&: sb, k2)
+
+instance (IterCtx a, IterCtx b) => IterCtx (a, b) where
+  evalIterCtx sc (a, b) = appendSomeHNodeArgs (evalIterCtx sc a) (evalIterCtx sc b)
+  mkSymIterCtx k0 (a, b) =
+    let (sa, k1) = mkSymIterCtx k0 a
+        (sb, k2) = mkSymIterCtx k1 b
+     in ((sa, sb), k2)
+
+instance (IterCtx a, IterCtx b, IterCtx c) => IterCtx (a, b, c) where
+  evalIterCtx sc (a, b, c) =
+    appendSomeHNodeArgs (evalIterCtx sc a) (appendSomeHNodeArgs (evalIterCtx sc b) (evalIterCtx sc c))
+  mkSymIterCtx k0 (a, b, c) =
+    let (sa, k1) = mkSymIterCtx k0 a
+        (sb, k2) = mkSymIterCtx k1 b
+        (sc', k3) = mkSymIterCtx k2 c
+     in ((sa, sb, sc'), k3)
+
+instance (IterCtx a, IterCtx b, IterCtx c, IterCtx d) => IterCtx (a, b, c, d) where
+  evalIterCtx sc (a, b, c, d) =
+    appendSomeHNodeArgs (evalIterCtx sc (a, b)) (evalIterCtx sc (c, d))
+  mkSymIterCtx k0 (a, b, c, d) =
+    let ((sa, sb), k1) = mkSymIterCtx k0 (a, b)
+        ((sc', sd), k2) = mkSymIterCtx k1 (c, d)
+     in ((sa, sb, sc', sd), k2)
+
+instance (IterCtx a, IterCtx b, IterCtx c, IterCtx d, IterCtx e) => IterCtx (a, b, c, d, e) where
+  evalIterCtx sc (a, b, c, d, e) =
+    appendSomeHNodeArgs (evalIterCtx sc (a, b, c)) (evalIterCtx sc (d, e))
+  mkSymIterCtx k0 (a, b, c, d, e) =
+    let ((sa, sb, sc'), k1) = mkSymIterCtx k0 (a, b, c)
+        ((sd, se), k2) = mkSymIterCtx k1 (d, e)
+     in ((sa, sb, sc', sd, se), k2)
+
+instance (IterCtx a, IterCtx b, IterCtx c, IterCtx d, IterCtx e, IterCtx f) => IterCtx (a, b, c, d, e, f) where
+  evalIterCtx sc (a, b, c, d, e, f) =
+    appendSomeHNodeArgs (evalIterCtx sc (a, b, c)) (evalIterCtx sc (d, e, f))
+  mkSymIterCtx k0 (a, b, c, d, e, f) =
+    let ((sa, sb, sc'), k1) = mkSymIterCtx k0 (a, b, c)
+        ((sd, se, sf), k2) = mkSymIterCtx k1 (d, e, f)
+     in ((sa, sb, sc', sd, se, sf), k2)
+
+instance {-# OVERLAPPABLE #-} (G.Generic x, GIterCtx (G.Rep x)) => IterCtx x where
+  evalIterCtx sc x = gEvalIterCtx sc (G.from x)
+  mkSymIterCtx k x =
+    let (gx, k') = gMkSymIterCtx k (G.from x)
+     in (G.to gx, k')
 
 -- | First-class on-device iterative loop with arbitrary heterogeneous
--- loop-invariant context tables ('HNodesDSL').
+-- loop-invariant context ('IterCtx': @Tab@, @Expr@, @:&:@, tuples, or 'G.Generic' records).
 --
 -- Runs @|steps|@ iterations of @stepFn@ entirely inside the compiled CPU or
 -- single cooperative CUDA kernel using O(1) ping-pong buffers (with automatic
 -- loop-invariant code motion of step-independent subgraphs), returning
 -- @(finalState, allDiagnostics)@ projected over a single shared 'NIterate' IR
 -- node.
-iterateStepsWithHNodes ::
-  forall steps ctxSpecs st diag a.
-  (IxSet steps, IxSet st, IxSet diag, TensorScalar a) =>
-  (Expr Int64 -> HNodesDSL ctxSpecs -> Tab st (Expr a) -> Tab (IxSum st diag) (Expr a)) ->
-  HNodesDSL ctxSpecs ->
+iterateStepsWithIterCtx ::
+  forall steps ctx st diag a.
+  (IxSet steps, IterCtx ctx, IxSet st, IxSet diag, TensorScalar a) =>
+  (Expr Int64 -> ctx -> Tab st (Expr a) -> Tab (IxSum st diag) (Expr a)) ->
+  ctx ->
   Tab st (Expr a) ->
   (Tab st (Expr a), Tab (IxProd steps diag) (Expr a))
-iterateStepsWithHNodes stepFn ctxTabs initTab =
+iterateStepsWithIterCtx stepFn ctxVal initTab =
   let !symT = fromNode (liftRawNode (mkInput iterStepInputName SIxUnit)) ! IxUnit
       !symSt = fromNode (liftRawNode (mkInput iterStateInputName (six @st)))
-      !symCtxs = mkSymCtxTabs 0 ctxTabs
-      !stepBody = buildNode (materialize (stepFn symT symCtxs symSt))
+      !(symCtx, _) = mkSymIterCtx 0 ctxVal
+      !stepBody = buildNode (materialize (stepFn symT symCtx symSt))
       !rawRes =
         fromNode $
           TNode $ \lvl ->
-            mkIterate
-              (six @steps)
-              (evalHNodesDSL lvl ctxTabs)
-              (six @st)
-              (six @diag)
-              (unTNode (materialize initTab) lvl)
-              stepBody
+            case evalIterCtx lvl ctxVal of
+              SomeHNodeArgs ctxArgs ->
+                mkIterate
+                  (six @steps)
+                  ctxArgs
+                  (six @st)
+                  (six @diag)
+                  (unTNode (materialize initTab) lvl)
+                  stepBody
       finalSt = Tab (six @st) (\i -> rawRes ! IxInL i)
       allDiags = Tab (six @(IxProd steps diag)) (\j -> rawRes ! IxInR j)
    in (finalSt, allDiags)
 
--- | Single-context specialization of 'iterateStepsWithHNodes' (context element
+-- | Single-context specialization of 'iterateStepsWithIterCtx' (context element
 -- type @c@ may differ from state\/diagnostic element type @a@).
 iterateStepsWithCtx ::
   forall steps ctx st diag c a.
@@ -1246,12 +1412,9 @@ iterateStepsWithCtx ::
   Tab ctx (Expr c) ->
   Tab st (Expr a) ->
   (Tab st (Expr a), Tab (IxProd steps diag) (Expr a))
-iterateStepsWithCtx stepFn ctxTab =
-  iterateStepsWithHNodes @steps @'[ '(ctx, c)] @st @diag @a
-    (\t (HTCons c HTNil) st -> stepFn t c st)
-    (HTCons ctxTab HTNil)
+iterateStepsWithCtx = iterateStepsWithIterCtx @steps @(Tab ctx (Expr c)) @st @diag @a
 
--- | Context-free specialization of 'iterateStepsWithHNodes'.
+-- | Context-free specialization of 'iterateStepsWithIterCtx'.
 iterateSteps ::
   forall steps st diag a.
   (IxSet steps, IxSet st, IxSet diag, TensorScalar a) =>
@@ -1259,9 +1422,7 @@ iterateSteps ::
   Tab st (Expr a) ->
   (Tab st (Expr a), Tab (IxProd steps diag) (Expr a))
 iterateSteps stepFn =
-  iterateStepsWithHNodes @steps @'[] @st @diag @a
-    (\t HTNil st -> stepFn t st)
-    HTNil
+  iterateStepsWithIterCtx @steps @() @st @diag @a (\t () st -> stepFn t st) ()
 
 callScalarPrim ::
   (TensorScalar ret) =>
@@ -1275,30 +1436,30 @@ callScalarPrim spec args =
 
 -- | Invoke a single-output 'KernelPrimSpec'.
 callKernelPrim ::
-  (TensorScalar a) =>
+  (KernelArgs args, KernelArgSpecs args ~ inSpecs, TensorScalar a) =>
   KernelPrimSpec inSpecs '[ '(outShape, a)] ->
-  HNodesDSL inSpecs ->
+  args ->
   Tab outShape (Expr a)
-callKernelPrim spec args = fromNode $ TNode (\l -> mkKernelPrimNode spec (evalHNodesDSL l args))
+callKernelPrim spec args = fromNode $ TNode (\l -> mkKernelPrimNode spec (evalKernelArgs l args))
 
 -- | Project output @idx@ from a multi-output 'KernelPrimSpec'. Multiple
 -- projections of the same @(spec, args)@ share one canonical Merkle-hashed
 -- 'KernelCall' and execute the kernel ONCE.
 callKernelPrimOut ::
-  (TensorScalar a) =>
+  (KernelArgs args, KernelArgSpecs args ~ inSpecs, TensorScalar a) =>
   KernelPrimSpec inSpecs outSpecs ->
-  HNodesDSL inSpecs ->
+  args ->
   OutIdx outSpecs outShape a ->
   Tab outShape (Expr a)
 callKernelPrimOut spec args idx =
-  fromNode $ TNode (\l -> mkKernelPrimOut (mkKernelCall spec (evalHNodesDSL l args)) idx)
+  fromNode $ TNode (\l -> mkKernelPrimOut (mkKernelCall spec (evalKernelArgs l args)) idx)
 
 -- | Invoke a 2-output 'KernelPrimSpec', returning both typed output tables
 -- backed by a single shared 'KernelCall'.
 callKernelPrim2 ::
-  (TensorScalar a1, TensorScalar a2) =>
+  (KernelArgs args, KernelArgSpecs args ~ inSpecs, TensorScalar a1, TensorScalar a2) =>
   KernelPrimSpec inSpecs '[ '(sh1, a1), '(sh2, a2)] ->
-  HNodesDSL inSpecs ->
+  args ->
   (Tab sh1 (Expr a1), Tab sh2 (Expr a2))
 callKernelPrim2 spec args =
   ( callKernelPrimOut spec args OZ,
@@ -1308,9 +1469,9 @@ callKernelPrim2 spec args =
 -- | Invoke a 3-output 'KernelPrimSpec', returning all three typed output
 -- tables backed by a single shared 'KernelCall'.
 callKernelPrim3 ::
-  (TensorScalar a1, TensorScalar a2, TensorScalar a3) =>
+  (KernelArgs args, KernelArgSpecs args ~ inSpecs, TensorScalar a1, TensorScalar a2, TensorScalar a3) =>
   KernelPrimSpec inSpecs '[ '(sh1, a1), '(sh2, a2), '(sh3, a3)] ->
-  HNodesDSL inSpecs ->
+  args ->
   (Tab sh1 (Expr a1), Tab sh2 (Expr a2), Tab sh3 (Expr a3))
 callKernelPrim3 spec args =
   ( callKernelPrimOut spec args OZ,

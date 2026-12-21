@@ -62,6 +62,7 @@ import Janus.Tensor.Compile.ILP
 import Janus.Tensor.Compile.ILP.Cost
   ( ILPCostModel (..),
     RooflineExpr (..),
+    ScalarKind (..),
     emitRooflineMILP,
     evalRoofline,
     gpuILPCostModel,
@@ -83,26 +84,25 @@ import Janus.Tensor.Compile.ILP.Remat
     rematerializeForBudgetWithWork,
   )
 import Janus.Tensor.Compile.ILP.Schedule
-  ( aggressivePhase2Config,
+  ( Phase2Result (..),
+    aggressivePhase2Config,
     buildClusterGroupEdges,
     defaultPhase2Config,
-    evalTheoreticalLivePeakBytes,
+    evalLivePeakBytes,
     fastPhase2Config,
-    packIntervalsWith,
-    scheduleClustersAndPackWithConfig,
-    scheduleClustersWavefrontAndPackWithConfig,
-    scheduleClustersWavefrontAndPackWithWaves,
+    scheduleClustersSerial,
+    scheduleClustersWavefront,
   )
 import Janus.Tensor.Compile.ILP.Solver
   ( BinVar,
-    VarId,
+    ContVar,
     addBinVar,
     addBilinearPairing,
     addContVar,
     addEpigraphMax,
     addImplies,
     addMutex,
-    addOneHot,
+    addOneHotConstr,
     cutLe,
     defaultSolverConfig,
     linConst,
@@ -111,14 +111,14 @@ import Janus.Tensor.Compile.ILP.Solver
     negInf,
     posInf,
     solveMILPWithLazyCuts,
-    toVarId,
-    varBoolT,
-    varValue,
+    varBool,
+    varVal,
     withSolvedMILP,
-    withSolvedMILPTopKBin,
+    withSolvedMILPTopK,
     (.+.),
     (.<=.),
   )
+import Janus.Tensor.Compile.Liveness (packIntervalsWith)
 import Janus.Tensor.Compile.Layout
   ( HilbertMode (..),
     LayoutLevelSpec (..),
@@ -286,14 +286,19 @@ hprop_phase2_serial_scheduling_sound_and_optimal = withTests 80 . property $ do
       lDims = cpLayoutDims cp0
       outs = Set.union (cpOutputDigests cp0) (Map.keysSet (cpOutputSlices cp0))
       aliases = cpAliases cp0
+      baseRes =
+        scheduleClustersSerial fastPhase2Config lays lDims False defaultSolverConfig outs aliases cls0
       (ordBase, slotsBase, exBase, peakBase) =
-        scheduleClustersAndPackWithConfig fastPhase2Config lays lDims False defaultSolverConfig outs aliases cls0
+        (p2Clusters baseRes, p2Slots baseRes, p2ExtraOffsets baseRes, p2ScratchBytes baseRes)
   forM_ [("fast", fastPhase2Config), ("default", defaultPhase2Config), ("aggressive", aggressivePhase2Config)] $ \(lbl, p2Cfg) -> do
-    let (ordOpt, slotsOpt, exOpt, peakOpt) =
-          scheduleClustersAndPackWithConfig p2Cfg lays lDims True defaultSolverConfig outs aliases cls0
-        (ordOpt2, _, _, peakOpt2) =
-          scheduleClustersAndPackWithConfig p2Cfg lays lDims True defaultSolverConfig outs aliases cls0
-        theoLive = evalTheoreticalLivePeakBytes lays lDims outs aliases ordOpt
+    let optRes =
+          scheduleClustersSerial p2Cfg lays lDims True defaultSolverConfig outs aliases cls0
+        optRes2 =
+          scheduleClustersSerial p2Cfg lays lDims True defaultSolverConfig outs aliases cls0
+        (ordOpt, slotsOpt, exOpt, peakOpt) =
+          (p2Clusters optRes, p2Slots optRes, p2ExtraOffsets optRes, p2ScratchBytes optRes)
+        (ordOpt2, peakOpt2) = (p2Clusters optRes2, p2ScratchBytes optRes2)
+        theoLive = evalLivePeakBytes MergedAlias lays lDims outs aliases ordOpt
         cpOpt =
           cp0
             { cpClusters = ordOpt,
@@ -340,8 +345,10 @@ hprop_wavefront_scheduling_and_repack_sound = withTests 50 . property $ do
       lDims = cpLayoutDims cp0
       outs = Set.union (cpOutputDigests cp0) (Map.keysSet (cpOutputSlices cp0))
       aliases = cpAliases cp0
+      wRes =
+        scheduleClustersWavefront defaultPhase2Config lays lDims True defaultSolverConfig outs aliases cls0
       (ordW, slotsW, exW, peakW) =
-        scheduleClustersWavefrontAndPackWithConfig defaultPhase2Config lays lDims True defaultSolverConfig outs aliases cls0
+        (p2Clusters wRes, p2Slots wRes, p2ExtraOffsets wRes, p2ScratchBytes wRes)
       cpW =
         cp0
           { cpClusters = ordW,
@@ -593,9 +600,9 @@ hprop_phase3_schedule_and_cluster_regressions = withTests 30 . property $ do
 
 data TestBinPair s = TestBinPair !(BinVar s) !(BinVar s)
 
-data TestDSLHandles s = TestDSLHandles !(BinVar s) !(BinVar s) !(BinVar s) !(BinVar s) !(VarId s)
+data TestDSLHandles s = TestDSLHandles !(BinVar s) !(BinVar s) !(BinVar s) !(BinVar s) !(ContVar s)
 
-data TestRFHandles s = TestRFHandles !(RooflineExpr s) !(VarId s)
+data TestRFHandles s = TestRFHandles !(RooflineExpr s) !(ContVar s)
 
 withExtVoid :: forall l1 r. Scope l1 -> ((DExt VoidS l1) => r) -> r
 withExtVoid _ k = case dExtFromVoid @l1 of Ext -> k
@@ -616,19 +623,19 @@ hprop_phase4_ilp_soundness_regressions = withTests 30 . property $ do
               pure (TestBinPair x y)
           )
           ( \(TestBinPair x y) sol ->
-              if varBoolT sol x
-                then [cutLe [(toVarId x, 1.0)] 0.0]
-                else [cutLe [(toVarId y, 1.0)] 0.0 | varBoolT sol y]
+              if varBool sol x
+                then [cutLe (linVar x) 0.0]
+                else [cutLe (linVar y) 0.0 | varBool sol y]
           )
-          (\(TestBinPair x y) sol -> (varBoolT sol x, varBoolT sol y))
+          (\(TestBinPair x y) sol -> (varBool sol x, varBool sol y))
   case lazyRes of
     Left _ -> pure ()
     Right v -> annotate ("Expected Left on exhausted lazy cuts, got Right " <> show v) >> failure
 
-  -- 2. withSolvedMILPTopKBin deduplicates cutVars and returns distinct binary solutions.
+  -- 2. withSolvedMILPTopK deduplicates cutVars and returns distinct binary solutions.
   let topKSols :: [(Bool, Bool)]
       topKSols =
-        withSolvedMILPTopKBin
+        withSolvedMILPTopK
           HighsMinimize
           defaultSolverConfig
           4
@@ -637,7 +644,7 @@ hprop_phase4_ilp_soundness_regressions = withTests 30 . property $ do
               y <- addBinVar 2.0
               pure (TestBinPair x y, [x, x, y, y])
           )
-          (\(TestBinPair x y) sol -> (varBoolT sol x, varBoolT sol y))
+          (\(TestBinPair x y) sol -> (varBool sol x, varBool sol y))
   length topKSols === 4
   length (nub topKSols) === 4
 
@@ -648,14 +655,14 @@ hprop_phase4_ilp_soundness_regressions = withTests 30 . property $ do
           HighsMinimize
           defaultSolverConfig
           (addContVar 0.0 1.0 (0.0 / 0.0))
-          (\v sol -> varValue sol v)
+          (\v sol -> varVal sol v)
       infRes :: Either String Double
       infRes =
         withSolvedMILP
           HighsMinimize
           defaultSolverConfig
           (addContVar 0.0 1.0 (1.0 / 0.0))
-          (\v sol -> varValue sol v)
+          (\v sol -> varVal sol v)
   case (nanRes, infRes) of
     (Left _, Left _) -> pure ()
     other -> annotate ("Expected Left for NaN/Inf objective, got " <> show other) >> failure
@@ -673,8 +680,8 @@ hprop_phase4_ilp_soundness_regressions = withTests 30 . property $ do
               d <- addBinVar 0.0
               w <- addBinVar 0.0
               z <- addContVar negInf posInf 1.0
-              addOneHot [a, b]
-              addOneHot [c, d]
+              addOneHotConstr [a, b]
+              addOneHotConstr [c, d]
               addImplies a c
               addMutex b d
               addBilinearPairing a c w
@@ -682,7 +689,7 @@ hprop_phase4_ilp_soundness_regressions = withTests 30 . property $ do
               addEpigraphMax z [linConst (-5.0) .+. linTerm 3.0 a, linConst (-2.0)]
               pure (TestDSLHandles a b c d z)
           )
-          (\(TestDSLHandles a b c d z) sol -> (varBoolT sol a, varBoolT sol b, varBoolT sol c, varBoolT sol d, varValue sol z))
+          (\(TestDSLHandles a b c d z) sol -> (varBool sol a, varBool sol b, varBool sol c, varBool sol d, varVal sol z))
   case dslRes of
     Left err -> annotate ("DSL MILP failed: " <> err) >> failure
     Right (va, vb, vc, vd, vz) -> do
@@ -706,11 +713,11 @@ hprop_phase4_ilp_soundness_regressions = withTests 30 . property $ do
           defaultSolverConfig
           ( do
               x <- addContVar 1.0 1.0 0.0
-              let expr = RoofMax [RoofConst negC1, RoofAdd [RoofConst negC2, RoofLinear [(x, 0.5)] 0.0]]
+              let expr = RoofMax [RoofConst negC1, RoofAdd [RoofConst negC2, RoofLinear (linTerm 0.5 x)]]
               v <- emitRooflineMILP 1.0 expr
               pure (TestRFHandles expr v)
           )
-          (\(TestRFHandles expr v) sol -> (evalRoofline (varValue sol) expr, varValue sol v))
+          (\(TestRFHandles expr v) sol -> (evalRoofline sol expr, varVal sol v))
   case rfRes of
     Left err -> annotate ("Roofline MILP failed: " <> err) >> failure
     Right (ev, milpV) -> assert (abs (ev - milpV) < 1e-6)
@@ -780,13 +787,13 @@ hprop_phase4_ilp_soundness_regressions = withTests 30 . property $ do
   assert ((0, 1) `elem` aliasEdges)
   assert ((1, 2) `elem` aliasEdges)
 
-  -- Also verify scheduleClustersWavefrontAndPackWithWaves returns consistent wave map
+  -- Also verify scheduleClustersWavefront returns consistent wave map
   dagW <- forAll (genDag1DSpec 3 6)
   let rawW = compileDag1DSpec dagW
   cpW0 <- either (\e -> annotate e >> failure) pure (optimizeNodeILP (defaultCPUILPConfig {ilpExecMode = ExecMultiKernel}) defaultPlanConfig emptyDimEnv rawW)
   let outsW = Set.union (cpOutputDigests cpW0) (Map.keysSet (cpOutputSlices cpW0))
-      (ordW, _, _, _, wavesW) =
-        scheduleClustersWavefrontAndPackWithWaves
+      wRes2 =
+        scheduleClustersWavefront
           defaultPhase2Config
           (cpLayouts cpW0)
           (cpLayoutDims cpW0)
@@ -795,6 +802,8 @@ hprop_phase4_ilp_soundness_regressions = withTests 30 . property $ do
           outsW
           (cpAliases cpW0)
           (cpClusters cpW0)
+      ordW = p2Clusters wRes2
+      wavesW = maybe IM.empty id (p2Waves wRes2)
   IM.size wavesW === length ordW
   let edgesW = buildClusterGroupEdges (cpAliases cpW0) (: []) ordW
   forM_ edgesW $ \(u, v) -> do
@@ -860,8 +869,7 @@ hprop_phase4_ilp_soundness_regressions = withTests 30 . property $ do
             cdM = 4096,
             cdN = 4096,
             cdK = 4096,
-            cdElemBytes = 8,
-            cdElemTag = "double",
+            cdScalarKind = SKFloat64,
             cdIsStandardSR = True,
             cdHasPrologue = False,
             cdHasEpilogue = False
@@ -881,8 +889,7 @@ hprop_phase4_ilp_soundness_regressions = withTests 30 . property $ do
             cdM = 256,
             cdN = 256,
             cdK = 256,
-            cdElemBytes = 2,
-            cdElemTag = "half",
+            cdScalarKind = SKFloat16,
             cdIsStandardSR = True,
             cdHasPrologue = False,
             cdHasEpilogue = False
@@ -894,8 +901,7 @@ hprop_phase4_ilp_soundness_regressions = withTests 30 . property $ do
   let transpEP =
         ElementwiseProfile
           { epDims = [128, 128],
-            epElemBytes = 4,
-            epElemTag = "float",
+            epScalarKind = SKFloat32,
             epFlopsPerElem = 1.0,
             epNumLoads = 1,
             epNumStores = 1,
@@ -910,8 +916,7 @@ hprop_phase4_ilp_soundness_regressions = withTests 30 . property $ do
   let stencil1DEP =
         ElementwiseProfile
           { epDims = [1024],
-            epElemBytes = 8,
-            epElemTag = "double",
+            epScalarKind = SKFloat64,
             epFlopsPerElem = 3.0,
             epNumLoads = 3,
             epNumStores = 1,

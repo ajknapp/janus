@@ -1,3 +1,6 @@
+{-# LANGUAGE FlexibleContexts #-}
+{-# LANGUAGE TypeOperators #-}
+
 module Janus.Examples.Common.CLI
   ( ExampleBackend (..),
     ExampleOpt (..),
@@ -31,6 +34,7 @@ import Janus.Backend.C.Hardware
     MachineProfile (..),
     loadAnyMachineProfileEither,
   )
+import Janus.Tensor.AD.HKD (ADArg)
 import Janus.Tensor.AD.Reverse
   ( runValueAndGradC,
     runValueAndGradCUDA,
@@ -39,8 +43,10 @@ import Janus.Tensor.AD.Reverse
   )
 import Janus.Tensor.Algebra (TensorScalar)
 import Janus.Tensor.Compile
-  ( TensorFn (..),
-    TensorMultiFn (..),
+  ( TensorFn,
+    TensorHostFn,
+    TensorMultiFn,
+    TensorMultiHostFn,
     runTensorC,
     runTensorCUDA,
     runTensorCUDAIO,
@@ -61,10 +67,11 @@ import Janus.Tensor.Compile.ILP
     greedyCPUILPConfig,
     greedyGPUILPConfig,
   )
-import Janus.Tensor.IR (Expr, Tab)
-import Janus.Tensor.Index (DimEnv, IxSet)
+import Janus.Tensor.IR (Expr)
+import Janus.Tensor.Index (DimEnv)
 import Janus.Tensor.Lower.CPU (CompileConfig (..), defaultCompileConfig)
 import Janus.Tensor.Lower.CUDA (CUDACompileConfig (..), defaultCUDACompileConfig)
+import Janus.Tensor.Pack (PackElem, TensorHomPack)
 import Options.Applicative
 import System.Directory (createDirectoryIfMissing, getTemporaryDirectory)
 import System.Environment (setEnv)
@@ -354,11 +361,11 @@ runTensorMultiWith opts bCfg dEnv fn =
 
 -- | Dispatch reverse-mode value-and-gradient evaluation to the selected backend.
 runValueAndGradWith ::
-  (IxSet i, TensorScalar a, Floating a, Ord a, Show a) =>
+  (a ~ PackElem p, TensorHomPack a p, ADArg p, TensorScalar a, Floating a, Ord a, Show a) =>
   CommonOpts ->
   CBuildConfig ->
   DimEnv ->
-  (Tab i (Expr a) -> Expr a) ->
+  (p -> Expr a) ->
   VS.Vector a ->
   IO (a, VS.Vector a)
 runValueAndGradWith opts bCfg dEnv fn xVec =

@@ -20,8 +20,10 @@
 --   @nodePeakWithBetween(c)@ sums @extra(c)@ plus every buffer in
 --   @in(c) ∪ out(c) ∪ between(c)@.
 -- * Exact lexicographic tie-breaking on byte-weighted cache reuse distance
---   @∑_t (liveAfter(I_t) + outBytes(c_t))@ (proven optimal by monotonicity of
---   @(f, r)@ whenever @f1 == f2@ implies @g1, g2 <= h(I)@).
+--   @∑_t (liveAfter(I_t) + outBytes(c_t))@ via Pareto-dominance pruning
+--   (@closedMinR@): once an ideal @I@ is expanded with @(f1, r1)@, any later
+--   pop at @I@ has @f2 >= f1@ and can only beat @(f1, r1)@ on a suffix with
+--   peak @>= f2@ if @r2 < r1@.
 -- * Deterministic state cap (@oiMaxStates@) guaranteeing bounded compile time
 --   and bit-identical determinism across runs.
 module Janus.Tensor.Compile.Algebra.OrderIdeal
@@ -169,6 +171,11 @@ data OrderIdealResult = OrderIdealResult
   }
   deriving stock (Eq, Show)
 
+-- | Compact state descriptor stored per Pareto-queued order-ideal node for
+-- exact path reconstruction without overwriting distinct Pareto points at the
+-- same bitmask @ideal@.
+data OIState = OIState !Word64 !Int !Int !Int !Int
+
 -- | Exact minimum-peak-memory DAG scheduler over Birkhoff's distributive
 -- lattice @O(P)@ of bitmask order ideals for @n <= 64@.
 --
@@ -281,114 +288,109 @@ solveOrderIdealMinPeak maxStates enableReuse n edges bufs extraVec mUpperBound
           upperCap :: Int
           upperCap = maybe maxBound id mUpperBound
 
-          -- Initial state: I = 0
+          -- Initial state: I = 0 (stateId = 0)
           h0 = heurOf 0 initLiveBytes
           f0 = max initLiveBytes h0
-          -- Heap key: (f, reuse, Down (popCount ideal), ideal)
-          -- Value in bestMap: (f, g, reuse, liveAfter, parentIdeal, lastNode)
-          -- Note: because h is consistent and reuse is non-decreasing, whenever
-          -- f1 == f2 on ideal I, g1 and g2 yield identical final peak on every
-          -- continuation (both <= h(I) <= suffix peak). Thus lexicographic
-          -- dominance strictly by (f, r) guarantees exact (peak, reuse) optimality!
+          -- Heap key: (f, reuse, Down (popCount ideal), stateId)
+          -- Because h is consistent and reuse is non-decreasing, pops occur in
+          -- non-decreasing lexicographic (f, r) order. Tracking @closedMinR@
+          -- (minimum reuse already expanded at each ideal bitmask) prunes every
+          -- dominated state (f2 >= f1 && r2 >= r1) while preserving Pareto-
+          -- undominated paths (f2 > f1 && r2 < r1) that tie on final peak when
+          -- the optimal suffix peak exceeds f1.
           initHeap =
             if f0 > upperCap
               then Set.empty
-              else Set.singleton (f0, 0 :: Int, Down (0 :: Int), 0 :: Word64)
-          initBest = Map.singleton (0 :: Word64) (f0, initLiveBytes, 0 :: Int, initLiveBytes, 0 :: Word64, -1 :: Int)
+              else Set.singleton (f0, 0 :: Int, Down (0 :: Int), 0 :: Int)
+          initStates = IM.singleton 0 (OIState 0 initLiveBytes initLiveBytes (-1) (-1))
+          initOpenMinR = Map.singleton (0 :: Word64, f0) (0 :: Int)
 
-          reconstruct :: Map.Map Word64 (Int, Int, Int, Int, Word64, Int) -> Word64 -> [Int] -> [Int]
-          reconstruct bestM !cur acc
-            | cur == 0 = acc
+          reconstruct :: IM.IntMap OIState -> Int -> [Int] -> [Int]
+          reconstruct stMap !sid acc
+            | sid <= 0 = acc
             | otherwise =
-                case Map.lookup cur bestM of
-                  Just (_, _, _, _, par, lastC) -> reconstruct bestM par (lastC : acc)
+                case IM.lookup sid stMap of
+                  Just (OIState _ _ _ par lastC) -> reconstruct stMap par (lastC : acc)
                   Nothing -> acc
 
           astar ::
             Int ->
-            Set.Set (Int, Int, Down Int, Word64) ->
-            Map.Map Word64 (Int, Int, Int, Int, Word64, Int) ->
-            Set.Set Word64 ->
+            Int ->
+            Set.Set (Int, Int, Down Int, Int) ->
+            IM.IntMap OIState ->
+            Map.Map (Word64, Int) Int ->
+            Map.Map Word64 Int ->
             Maybe OrderIdealResult
-          astar !expanded !heap !bestM !closed
+          astar !expanded !nextSid !heap !stMap !openMinR !closedMinR
             | expanded >= maxStates = Nothing
             | otherwise =
                 case Set.minView heap of
                   Nothing -> Nothing
-                  Just ((fPop, rPop, _, ideal), heapRest)
-                    | Set.member ideal closed -> astar expanded heapRest bestM closed
-                    | ideal == allMask ->
-                        case Map.lookup allMask bestM of
-                          Just (fBest, pk, ru, _, _, _)
-                            | fPop == fBest && rPop == ru ->
-                                Just
-                                  OrderIdealResult
-                                    { oirOrder = reconstruct bestM allMask [],
-                                      oirPeakBytes = pk,
-                                      oirReuseBytes = ru,
-                                      oirStatesExpanded = expanded + 1
-                                    }
-                            | otherwise -> astar expanded heapRest bestM closed
-                          Nothing -> Nothing
-                    | otherwise ->
-                        case Map.lookup ideal bestM of
-                          Nothing -> astar expanded heapRest bestM closed
-                          Just (fBest, gI, rI, liveI, _, _)
-                            | fPop /= fBest || rPop /= rI ->
-                                -- Stale heap entry superseded by a strictly better (f, r) path
-                                astar expanded heapRest bestM closed
-                            | otherwise ->
-                                let closed' = Set.insert ideal closed
-                                    (heapNext, bestNext) = expandReady 0 ideal gI rI liveI heapRest bestM closed'
-                                 in astar (expanded + 1) heapNext bestNext closed'
+                  Just ((_, rPop, _, sid), heapRest) ->
+                    case IM.lookup sid stMap of
+                      Nothing -> astar expanded nextSid heapRest stMap openMinR closedMinR
+                      Just (OIState ideal gI liveI _ _)
+                        | maybe False (rPop >=) (Map.lookup ideal closedMinR) ->
+                            astar expanded nextSid heapRest stMap openMinR closedMinR
+                        | ideal == allMask ->
+                            Just
+                              OrderIdealResult
+                                { oirOrder = reconstruct stMap sid [],
+                                  oirPeakBytes = gI,
+                                  oirReuseBytes = rPop,
+                                  oirStatesExpanded = expanded + 1
+                                }
+                        | otherwise ->
+                            let closed' = Map.insert ideal rPop closedMinR
+                                (nextSid', heapNext, stNext, openNext) =
+                                  expandReady 0 sid ideal gI rPop liveI nextSid heapRest stMap openMinR closed'
+                             in astar (expanded + 1) nextSid' heapNext stNext openNext closed'
 
           expandReady ::
+            Int ->
             Int ->
             Word64 ->
             Int ->
             Int ->
             Int ->
-            Set.Set (Int, Int, Down Int, Word64) ->
-            Map.Map Word64 (Int, Int, Int, Int, Word64, Int) ->
-            Set.Set Word64 ->
-            (Set.Set (Int, Int, Down Int, Word64), Map.Map Word64 (Int, Int, Int, Int, Word64, Int))
-          expandReady !c !ideal !gI !rI !liveI !hAcc !bAcc !closed
-            | c >= n = (hAcc, bAcc)
-            | testBit ideal c = expandReady (c + 1) ideal gI rI liveI hAcc bAcc closed
+            Int ->
+            Set.Set (Int, Int, Down Int, Int) ->
+            IM.IntMap OIState ->
+            Map.Map (Word64, Int) Int ->
+            Map.Map Word64 Int ->
+            (Int, Set.Set (Int, Int, Down Int, Int), IM.IntMap OIState, Map.Map (Word64, Int) Int)
+          expandReady !c !parSid !ideal !gI !rI !liveI !nextSid !hAcc !stAcc !openAcc !closedMinR
+            | c >= n = (nextSid, hAcc, stAcc, openAcc)
+            | testBit ideal c = expandReady (c + 1) parSid ideal gI rI liveI nextSid hAcc stAcc openAcc closedMinR
             | (predMask VU.! c .&. complement ideal) /= 0 =
-                expandReady (c + 1) ideal gI rI liveI hAcc bAcc closed
+                expandReady (c + 1) parSid ideal gI rI liveI nextSid hAcc stAcc openAcc closedMinR
             | otherwise =
                 let !ideal' = ideal .|. bit c
-                 in if Set.member ideal' closed
-                      then expandReady (c + 1) ideal gI rI liveI hAcc bAcc closed
+                    !outC = outBytes VU.! c
+                    !liveStep = liveI + outC
+                    !stepPeak = liveStep + extraAt c
+                    !g' = max gI stepPeak
+                    !freed =
+                      foldl'
+                        ( \acc (cm, sz) ->
+                            if (cm .&. complement ideal') == 0 then acc + sz else acc
+                        )
+                        (0 :: Int)
+                        (consBufsOf V.! c)
+                    !live' = liveStep - freed
+                    !h' = heurOf ideal' live'
+                    !f' = max g' h'
+                    !r' = if enableReuse then rI + liveStep else 0
+                    dominated =
+                      f' > upperCap
+                        || maybe False (r' >=) (Map.lookup ideal' closedMinR)
+                        || maybe False (r' >=) (Map.lookup (ideal', f') openAcc)
+                 in if dominated
+                      then expandReady (c + 1) parSid ideal gI rI liveI nextSid hAcc stAcc openAcc closedMinR
                       else
-                        let !outC = outBytes VU.! c
-                            !liveStep = liveI + outC
-                            !stepPeak = liveStep + extraAt c
-                            !g' = max gI stepPeak
-                            !freed =
-                              foldl'
-                                ( \acc (cm, sz) ->
-                                    if (cm .&. complement ideal') == 0 then acc + sz else acc
-                                )
-                                (0 :: Int)
-                                (consBufsOf V.! c)
-                            !live' = liveStep - freed
-                            !h' = heurOf ideal' live'
-                            !f' = max g' h'
-                            !r' = if enableReuse then rI + liveStep else 0
-                         in if f' > upperCap
-                              then expandReady (c + 1) ideal gI rI liveI hAcc bAcc closed
-                              else
-                                let better = case Map.lookup ideal' bAcc of
-                                      Nothing -> True
-                                      Just (oldF, oldG, oldR, _, _, _) ->
-                                        f' < oldF
-                                          || (f' == oldF && (r' < oldR || (r' == oldR && g' < oldG)))
-                                 in if better
-                                      then
-                                        let bAcc' = Map.insert ideal' (f', g', r', live', ideal, c) bAcc
-                                            hAcc' = Set.insert (f', r', Down (popCount ideal'), ideal') hAcc
-                                         in expandReady (c + 1) ideal gI rI liveI hAcc' bAcc' closed
-                                      else expandReady (c + 1) ideal gI rI liveI hAcc bAcc closed
-       in astar 0 initHeap initBest Set.empty
+                        let !sid' = nextSid
+                            stAcc' = IM.insert sid' (OIState ideal' g' live' parSid c) stAcc
+                            openAcc' = Map.insert (ideal', f') r' openAcc
+                            hAcc' = Set.insert (f', r', Down (popCount ideal'), sid') hAcc
+                         in expandReady (c + 1) parSid ideal gI rI liveI (sid' + 1) hAcc' stAcc' openAcc' closedMinR
+       in astar 0 1 initHeap initStates initOpenMinR Map.empty

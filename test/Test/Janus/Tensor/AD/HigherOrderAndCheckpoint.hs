@@ -359,7 +359,7 @@ checkScopedRematAndCSEIsolation = do
       vVec = VS.fromList [0.4, -0.3, 0.6, 0.2 :: Double]
       vTab = fromListTab @(IxFin 4) vVec
 
-      -- 1) Parity of remat1, remat1Scalar, remat2, remat2Scalar, rematOut2 across
+      -- 1) Parity of remat1, remat1Scalar, remat2, remat2Scalar, remat across
       --    grad, jvp, 2nd-order HVP (hvp == vhp == hvpRevOverRev), DOF & 4 backends
       blockFn :: Tab (IxFin 4) (Expr Double) -> Tab (IxFin 4) (Expr Double)
       blockFn u =
@@ -380,7 +380,7 @@ checkScopedRematAndCSEIsolation = do
       rematLoss :: Tab (IxFin 4) (Expr Double) -> Expr Double
       rematLoss x =
         let h = remat1 "blk" blockFn x
-            (p1, p2) = rematOut2 "pair" (\(HTCons u HTNil) -> pairFn u) (HTCons h HTNil)
+            (p1, p2) = remat "pair" pairFn h
          in remat2Scalar "combine" (\a b -> sumIx @(IxFin 4) (\i -> (a ! i) * (b ! i) + 0.5 * (b ! i) * (b ! i))) p1 p2
 
   gPlain <- runTensorIO cfg emptyDimEnv (grad plainLoss) xVec

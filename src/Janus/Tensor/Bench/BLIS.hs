@@ -101,6 +101,7 @@ import Janus.Tensor.Compile.ILP
   )
 import Janus.Tensor.Compile.ILP.Cost
   ( ILPCostModel (..),
+    ScalarKind (..),
     ilpCostModelFromHardware,
   )
 import Janus.Tensor.Compile.ILP.LoopModel
@@ -567,7 +568,7 @@ tuneBLISGemmFloatQuick ::
   FilePath ->
   IO (BLISKernelResult, ChoiceSpace (SimpleChoice BLISTuneChoice))
 tuneBLISGemmFloatQuick buildCfg cpu outDir = do
-  let cd = ContractionDims 1 64 64 64 4 "f32" True False False
+  let cd = ContractionDims 1 64 64 64 SKFloat32 True False False
       space = blisContractionChoiceSpace cpu 3 cd
       quickBench =
         defaultBLISBenchConfig
@@ -661,7 +662,7 @@ tuneSmallBLISKernels buildCfg benchCfg cpu outDir = do
       (256 * 256)
       (\k -> fromIntegral k * 0.125)
       matmul
-      (blisContractionChoiceSpace cpu 4 (ContractionDims 1 256 256 256 4 "f32" True False False))
+      (blisContractionChoiceSpace cpu 4 (ContractionDims 1 256 256 256 SKFloat32 True False False))
 
   -- Family 1b: runBLISSIMD Double GEMM (192x192x192)
   (rGemmF64, _, _) <-
@@ -683,7 +684,7 @@ tuneSmallBLISKernels buildCfg benchCfg cpu outDir = do
       (192 * 192)
       (\k -> fromIntegral k * 0.125)
       matmul
-      (blisContractionChoiceSpace cpu 4 (ContractionDims 1 192 192 192 8 "f64" True False False))
+      (blisContractionChoiceSpace cpu 4 (ContractionDims 1 192 192 192 SKFloat64 True False False))
 
   -- Family 1c: runBLISSIMD Batched Float GEMM (4 x 64x64x64)
   let batchedGemm ::
@@ -708,7 +709,7 @@ tuneSmallBLISKernels buildCfg benchCfg cpu outDir = do
       (4 * 64 * 64)
       (\k -> fromIntegral k * 0.25)
       batchedGemm
-      (blisContractionChoiceSpace cpu 4 (ContractionDims 4 64 64 64 4 "f32" True False False))
+      (blisContractionChoiceSpace cpu 4 (ContractionDims 4 64 64 64 SKFloat32 True False False))
 
   -- Family 2a: runBLISDotReal (Float, N = 16384)
   let dotTab :: Tab (IxFin 16384) (Expr Float) -> Tab (IxFin 16384) (Expr Float) -> Tab (IxFin 1) (Expr Float)
@@ -794,7 +795,7 @@ tuneSmallBLISKernels buildCfg benchCfg cpu outDir = do
       (64 * 64)
       (\k -> fromIntegral k * inject (0.1 :+ 0.05))
       matmul
-      (blisContractionChoiceSpace cpu 3 (ContractionDims 1 64 64 64 16 "cf64" True False False))
+      (blisContractionChoiceSpace cpu 3 (ContractionDims 1 64 64 64 SKComplex64 True False False))
 
   -- Family 3b: runBLISDotComplex (Complex Double, 4096)
   let cDotTab :: Tab (IxFin 4096) (Expr (Complex Double)) -> Tab (IxFin 4096) (Expr (Complex Double)) -> Tab (IxFin 1) (Expr (Complex Double))
@@ -880,10 +881,10 @@ tuneSmallBLISKernels buildCfg benchCfg cpu outDir = do
       (64 * 64)
       (\k -> fromIntegral k * 0.25)
       tropGemm
-      (blisContractionChoiceSpace cpu 3 (ContractionDims 1 64 64 64 8 "f64" False False False))
+      (blisContractionChoiceSpace cpu 3 (ContractionDims 1 64 64 64 SKFloat64 False False False))
 
   -- Family 6: lowerTiledTransposeCPUWithIO (Double, 256x256)
-  let transpEp = ElementwiseProfile [256, 256] 8 "f64" 1.0 1 1 True False False
+  let transpEp = ElementwiseProfile [256, 256] SKFloat64 1.0 1 1 True False False
   (rTransp, _, _) <-
     tuneUnaryBLISKernel
       @(IxProd (IxFin 256) (IxFin 256))
@@ -956,28 +957,28 @@ tuneLargeBLISKernels buildCfg benchCfg cpu outDir = do
       buildCfg largeCfg cpu outDir "blis_gemm_f32_512" "runBLISSIMD"
       (2.0 * 512 * 512 * 512) (3.0 * 512 * 512 * 4) (512 * 512) (512 * 512) (512 * 512)
       (\k -> fromIntegral k * 0.125) matmul
-      (blisLargeContractionChoiceSpace cpu 3 (ContractionDims 1 512 512 512 4 "f32" True False False))
+      (blisLargeContractionChoiceSpace cpu 3 (ContractionDims 1 512 512 512 SKFloat32 True False False))
 
   (rGemmF32_1024, _, _) <-
     tuneBinaryBLISKernel @(IxProd (IxFin 1024) (IxFin 1024)) @(IxProd (IxFin 1024) (IxFin 1024)) @(IxProd (IxFin 1024) (IxFin 1024)) @Float
       buildCfg largeCfg cpu outDir "blis_gemm_f32_1024" "runBLISSIMD"
       (2.0 * 1024 * 1024 * 1024) (3.0 * 1024 * 1024 * 4) (1024 * 1024) (1024 * 1024) (1024 * 1024)
       (\k -> fromIntegral k * 0.125) matmul
-      (blisLargeContractionChoiceSpace cpu 3 (ContractionDims 1 1024 1024 1024 4 "f32" True False False))
+      (blisLargeContractionChoiceSpace cpu 3 (ContractionDims 1 1024 1024 1024 SKFloat32 True False False))
 
   (rGemmF32_2048, _, _) <-
     tuneBinaryBLISKernel @(IxProd (IxFin 2048) (IxFin 2048)) @(IxProd (IxFin 2048) (IxFin 2048)) @(IxProd (IxFin 2048) (IxFin 2048)) @Float
       buildCfg xlargeCfg cpu outDir "blis_gemm_f32_2048" "runBLISSIMD"
       (2.0 * 2048 * 2048 * 2048) (3.0 * 2048 * 2048 * 4) (2048 * 2048) (2048 * 2048) (2048 * 2048)
       (\k -> fromIntegral k * 0.125) matmul
-      (blisLargeContractionChoiceSpace cpu 2 (ContractionDims 1 2048 2048 2048 4 "f32" True False False))
+      (blisLargeContractionChoiceSpace cpu 2 (ContractionDims 1 2048 2048 2048 SKFloat32 True False False))
 
   (rGemmF32_4096, _, _) <-
     tuneBinaryBLISKernel @(IxProd (IxFin 4096) (IxFin 4096)) @(IxProd (IxFin 4096) (IxFin 4096)) @(IxProd (IxFin 4096) (IxFin 4096)) @Float
       buildCfg xlargeCfg cpu outDir "blis_gemm_f32_4096" "runBLISSIMD"
       (2.0 * 4096 * 4096 * 4096) (3.0 * 4096 * 4096 * 4) (4096 * 4096) (4096 * 4096) (4096 * 4096)
       (\k -> fromIntegral k * 0.125) matmul
-      (blisLargeContractionChoiceSpace cpu 2 (ContractionDims 1 4096 4096 4096 4 "f32" True False False))
+      (blisLargeContractionChoiceSpace cpu 2 (ContractionDims 1 4096 4096 4096 SKFloat32 True False False))
 
   -- Large Square Double GEMMs: 512, 1024, 2048, 4096
   (rGemmF64_512, _, _) <-
@@ -985,28 +986,28 @@ tuneLargeBLISKernels buildCfg benchCfg cpu outDir = do
       buildCfg largeCfg cpu outDir "blis_gemm_f64_512" "runBLISSIMD"
       (2.0 * 512 * 512 * 512) (3.0 * 512 * 512 * 8) (512 * 512) (512 * 512) (512 * 512)
       (\k -> fromIntegral k * 0.125) matmul
-      (blisLargeContractionChoiceSpace cpu 3 (ContractionDims 1 512 512 512 8 "f64" True False False))
+      (blisLargeContractionChoiceSpace cpu 3 (ContractionDims 1 512 512 512 SKFloat64 True False False))
 
   (rGemmF64_1024, _, _) <-
     tuneBinaryBLISKernel @(IxProd (IxFin 1024) (IxFin 1024)) @(IxProd (IxFin 1024) (IxFin 1024)) @(IxProd (IxFin 1024) (IxFin 1024)) @Double
       buildCfg largeCfg cpu outDir "blis_gemm_f64_1024" "runBLISSIMD"
       (2.0 * 1024 * 1024 * 1024) (3.0 * 1024 * 1024 * 8) (1024 * 1024) (1024 * 1024) (1024 * 1024)
       (\k -> fromIntegral k * 0.125) matmul
-      (blisLargeContractionChoiceSpace cpu 3 (ContractionDims 1 1024 1024 1024 8 "f64" True False False))
+      (blisLargeContractionChoiceSpace cpu 3 (ContractionDims 1 1024 1024 1024 SKFloat64 True False False))
 
   (rGemmF64_2048, _, _) <-
     tuneBinaryBLISKernel @(IxProd (IxFin 2048) (IxFin 2048)) @(IxProd (IxFin 2048) (IxFin 2048)) @(IxProd (IxFin 2048) (IxFin 2048)) @Double
       buildCfg xlargeCfg cpu outDir "blis_gemm_f64_2048" "runBLISSIMD"
       (2.0 * 2048 * 2048 * 2048) (3.0 * 2048 * 2048 * 8) (2048 * 2048) (2048 * 2048) (2048 * 2048)
       (\k -> fromIntegral k * 0.125) matmul
-      (blisLargeContractionChoiceSpace cpu 2 (ContractionDims 1 2048 2048 2048 8 "f64" True False False))
+      (blisLargeContractionChoiceSpace cpu 2 (ContractionDims 1 2048 2048 2048 SKFloat64 True False False))
 
   (rGemmF64_4096, _, _) <-
     tuneBinaryBLISKernel @(IxProd (IxFin 4096) (IxFin 4096)) @(IxProd (IxFin 4096) (IxFin 4096)) @(IxProd (IxFin 4096) (IxFin 4096)) @Double
       buildCfg xlargeCfg cpu outDir "blis_gemm_f64_4096" "runBLISSIMD"
       (2.0 * 4096 * 4096 * 4096) (3.0 * 4096 * 4096 * 8) (4096 * 4096) (4096 * 4096) (4096 * 4096)
       (\k -> fromIntegral k * 0.125) matmul
-      (blisLargeContractionChoiceSpace cpu 2 (ContractionDims 1 4096 4096 4096 8 "f64" True False False))
+      (blisLargeContractionChoiceSpace cpu 2 (ContractionDims 1 4096 4096 4096 SKFloat64 True False False))
 
   -- Rectangular GEMM (1024x256 * 256x1024 Float)
   (rGemmRectF32, _, _) <-
@@ -1014,7 +1015,7 @@ tuneLargeBLISKernels buildCfg benchCfg cpu outDir = do
       buildCfg largeCfg cpu outDir "blis_gemm_f32_1024x256x1024" "runBLISSIMD"
       (2.0 * 1024 * 1024 * 256) ((1024 * 256 + 256 * 1024 + 1024 * 1024) * 4) (1024 * 256) (256 * 1024) (1024 * 1024)
       (\k -> fromIntegral k * 0.125) matmul
-      (blisLargeContractionChoiceSpace cpu 3 (ContractionDims 1 1024 1024 256 4 "f32" True False False))
+      (blisLargeContractionChoiceSpace cpu 3 (ContractionDims 1 1024 1024 256 SKFloat32 True False False))
 
   -- Large Batched GEMM (16 x 128x128x128 Float)
   let batched16x128 ::
@@ -1029,7 +1030,7 @@ tuneLargeBLISKernels buildCfg benchCfg cpu outDir = do
       (16.0 * 2.0 * 128 * 128 * 128) (16.0 * 3.0 * 128 * 128 * 4)
       (16 * 128 * 128) (16 * 128 * 128) (16 * 128 * 128)
       (\k -> fromIntegral k * 0.25) batched16x128
-      (blisLargeContractionChoiceSpace cpu 3 (ContractionDims 16 128 128 128 4 "f32" True False False))
+      (blisLargeContractionChoiceSpace cpu 3 (ContractionDims 16 128 128 128 SKFloat32 True False False))
 
   -- Large Dot (1M Float), GEMV/GEVM (1024, 2048, 4096 Double)
   let dot1M :: Tab (IxFin 1048576) (Expr Float) -> Tab (IxFin 1048576) (Expr Float) -> Tab (IxFin 1) (Expr Float)
@@ -1069,14 +1070,14 @@ tuneLargeBLISKernels buildCfg benchCfg cpu outDir = do
       buildCfg largeCfg cpu outDir "blis_complex_gemm_c64_256" "runBLISComplexContract"
       (8.0 * 256 * 256 * 256) (3.0 * 256 * 256 * 16) (256 * 256) (256 * 256) (256 * 256)
       (\k -> fromIntegral k * inject (0.1 :+ 0.05)) matmul
-      (blisLargeContractionChoiceSpace cpu 2 (ContractionDims 1 256 256 256 16 "cf64" True False False))
+      (blisLargeContractionChoiceSpace cpu 2 (ContractionDims 1 256 256 256 SKComplex64 True False False))
 
   (rCpxGemm512, _, _) <-
     tuneBinaryBLISKernel @(IxProd (IxFin 512) (IxFin 512)) @(IxProd (IxFin 512) (IxFin 512)) @(IxProd (IxFin 512) (IxFin 512)) @(Complex Double)
       buildCfg xlargeCfg cpu outDir "blis_complex_gemm_c64_512" "runBLISComplexContract"
       (8.0 * 512 * 512 * 512) (3.0 * 512 * 512 * 16) (512 * 512) (512 * 512) (512 * 512)
       (\k -> fromIntegral k * inject (0.1 :+ 0.05)) matmul
-      (blisLargeContractionChoiceSpace cpu 2 (ContractionDims 1 512 512 512 16 "cf64" True False False))
+      (blisLargeContractionChoiceSpace cpu 2 (ContractionDims 1 512 512 512 SKComplex64 True False False))
 
   -- Tropical GEMM 256 (TropicalMaxSR Double)
   let tropGemm256 ::
@@ -1090,10 +1091,10 @@ tuneLargeBLISKernels buildCfg benchCfg cpu outDir = do
     tuneBinaryBLISKernel buildCfg largeCfg cpu outDir "blis_semiring_tropical_256" "lowerBLISContractGenericWithIO"
       (2.0 * 256 * 256 * 256) (3.0 * 256 * 256 * 8) (256 * 256) (256 * 256) (256 * 256)
       (\k -> fromIntegral k * 0.25) tropGemm256
-      (blisLargeContractionChoiceSpace cpu 2 (ContractionDims 1 256 256 256 8 "f64" False False False))
+      (blisLargeContractionChoiceSpace cpu 2 (ContractionDims 1 256 256 256 SKFloat64 False False False))
 
   -- Large Tiled Transposes: 1024, 2048, 4096 (Double)
-  let transpSpace d = blisElementwiseChoiceSpace cpu 3 (ElementwiseProfile [d, d] 8 "f64" 1.0 1 1 True False False)
+  let transpSpace d = blisElementwiseChoiceSpace cpu 3 (ElementwiseProfile [d, d] SKFloat64 1.0 1 1 True False False)
   (rTransp1024, _, _) <-
     tuneUnaryBLISKernel @(IxProd (IxFin 1024) (IxFin 1024)) @(IxProd (IxFin 1024) (IxFin 1024)) @Double
       buildCfg largeCfg cpu outDir "blis_transpose_f64_1024" "lowerTiledTransposeCPUWithIO"

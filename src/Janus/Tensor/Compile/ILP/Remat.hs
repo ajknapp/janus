@@ -11,9 +11,12 @@
 -- Soundness invariants:
 --
 -- * Impure clusters, caller-output clusters, and clusters participating in an
---   in-place alias chain ('clusterHasAliasedIO') are never rematerialized.
--- * Dependency graphs use version-aware RAW/WAR/WAW edges from
---   "Janus.Tensor.Compile.ILP.Schedule.buildClusterGroupEdges".
+--   in-place alias chain ('aliasedClusterIndices') are never rematerialized.
+-- * Availability constraints use true RAW edges ('cdeRaw') ONLY; WAR edges
+--   ('cdeWar') bound each cluster's rematerialization horizon so a pure cluster
+--   is never rematerialized after an intervening in-place writer overwrote one
+--   of its inputs; WAW edges ('cdeWaw') bound checkpoint survival across
+--   in-place overwrites.
 -- * Per-occurrence slot packing delegates to "Janus.Tensor.Compile.Liveness",
 --   preserving in-place read-modify-write slot identity.
 module Janus.Tensor.Compile.ILP.Remat
@@ -43,9 +46,13 @@ import Janus.Tensor.Compile.Cluster
     clusterRawDeps,
     setClusterId,
   )
-import Janus.Tensor.Compile.ILP.Schedule (buildClusterGroupEdges)
+import Janus.Tensor.Compile.ILP.Schedule
+  ( ClusterDepEdges (..),
+    buildClusterHazardEdges,
+  )
 import Janus.Tensor.Compile.ILP.Solver
   ( BinVar,
+    SolverConfig,
     addBinVar,
     addContVar,
     addLinLe,
@@ -54,7 +61,7 @@ import Janus.Tensor.Compile.ILP.Solver
     linSum,
     linTerm,
     linVar,
-    varBoolT,
+    varBool,
     withSolvedMILP,
     (.+.),
     (.-.),
@@ -72,10 +79,10 @@ import Janus.Tensor.Compile.Liveness
     packIntervalsPortfolio,
     physBufBytes,
   )
-import Janus.Tensor.Compile.ILP.Solver (SolverConfig)
 import Janus.Tensor.Compile.Verified
-  ( DigestAliases,
-    resolveDigestKey,
+  ( CanonDigest,
+    DigestAliases,
+    resolveCanonDigest,
   )
 import Janus.Tensor.IR (Digest)
 
@@ -98,28 +105,23 @@ data RematResult = RematResult
 -- also written by another cluster). Such clusters must NEVER be rematerialized.
 aliasedClusterIndices :: DigestAliases -> [FusedCluster] -> IS.IntSet
 aliasedClusterIndices aliases clusters =
-  let resolveA = resolveDigestKey aliases
+  let resolveC = resolveCanonDigest aliases
+      writersByCanon :: Map.Map CanonDigest IS.IntSet
       writersByCanon =
         Map.fromListWith
-          (<>)
-          [ (resolveA rawD, [i])
+          IS.union
+          [ (resolveC rawD, IS.singleton i)
             | (i, cl) <- zip [0 :: Int ..] clusters,
               (rawD, _, _) <- clusterManifestOutputs cl
           ]
       multiWriterIdxs =
-        IS.fromList
-          [ i
-            | idxs <- Map.elems writersByCanon,
-              let uniq = IS.toList (IS.fromList idxs),
-              length uniq >= 2,
-              i <- uniq
-          ]
+        IS.unions [ws | ws <- Map.elems writersByCanon, IS.size ws >= 2]
       selfRWIdxs =
         IS.fromList
           [ i
             | (i, cl) <- zip [0 :: Int ..] clusters,
-              let rSet = Set.map resolveA (clusterRawDeps aliases cl),
-              let wSet = Set.fromList [resolveA d | (d, _, _) <- clusterManifestOutputs cl],
+              let rSet = Set.map resolveC (clusterRawDeps aliases cl),
+              let wSet = Set.fromList [resolveC d | (d, _, _) <- clusterManifestOutputs cl],
               not (Set.null (Set.intersection rSet wSet))
           ]
    in IS.union multiWriterIdxs selfRWIdxs
@@ -135,7 +137,7 @@ assignUniqueStepClusterIds cls =
         let cid = clusterId cl
          in if IS.member cid seen
               then setClusterId nextFresh cl : go (IS.insert nextFresh seen) (nextFresh + 1) rest
-              else cl : go (IS.insert cid seen) nextFresh rest
+              else cl : go (IS.insert cid seen) (nextFresh + 1) rest
    in go IS.empty (maxOrig + 1) cls
 
 -- | Layout-aware per-occurrence scratchpad slot packer backed by
@@ -213,7 +215,7 @@ rematerializeForBudgetWithWork ::
   Int ->
   Maybe RematResult
 rematerializeForBudgetWithWork workMap layouts layoutDims solverCfg budgetBytes outputDigs aliases clusters curScratchBytes =
-  rematerializeWithMode True workMap layouts layoutDims solverCfg budgetBytes outputDigs aliases clusters curScratchBytes
+  rematerializeWithMode (Just solverCfg) workMap layouts layoutDims budgetBytes outputDigs aliases clusters curScratchBytes
 
 -- | Zero-solver greedy rematerialization for 'ILPTierGreedy' (never invokes
 -- HiGHS even when @K <= 32@).
@@ -227,28 +229,29 @@ rematerializeForBudgetGreedy ::
   Int ->
   Maybe RematResult
 rematerializeForBudgetGreedy layouts layoutDims budgetBytes outputDigs aliases clusters curScratchBytes =
-  rematerializeWithMode False IM.empty layouts layoutDims (error "rematerializeForBudgetGreedy: unreachable solverCfg") budgetBytes outputDigs aliases clusters curScratchBytes
+  rematerializeWithMode Nothing IM.empty layouts layoutDims budgetBytes outputDigs aliases clusters curScratchBytes
 
 rematerializeWithMode ::
-  Bool ->
+  Maybe SolverConfig ->
   IM.IntMap Double ->
   Map.Map Digest TensorLayout ->
   Map.Map Digest [Int] ->
-  SolverConfig ->
   Int ->
   Set.Set Digest ->
   DigestAliases ->
   [FusedCluster] ->
   Int ->
   Maybe RematResult
-rematerializeWithMode allowMilp workMap layouts layoutDims solverCfg budgetBytes outputDigs aliases clusters curScratchBytes
+rematerializeWithMode mSolverCfg workMap layouts layoutDims budgetBytes outputDigs aliases clusters curScratchBytes
   | curScratchBytes <= budgetBytes = Nothing
   | k <= 3 = Nothing
   | otherwise =
       let mTrace =
-            if allowMilp && k <= 32
-              then solveCheckmateMilp workMap layouts layoutDims solverCfg budgetBytes outputDigs aliases clusters
-              else Just (greedyRematTrace layouts layoutDims budgetBytes outputDigs aliases clusters)
+            case mSolverCfg of
+              Just solverCfg | k <= 32 ->
+                solveCheckmateMilp workMap layouts layoutDims solverCfg budgetBytes outputDigs aliases clusters
+              _ ->
+                Just (greedyRematTrace layouts layoutDims budgetBytes outputDigs aliases clusters)
        in case mTrace of
             Nothing -> Nothing
             Just trace0
@@ -273,7 +276,7 @@ rematerializeWithMode allowMilp workMap layouts layoutDims solverCfg budgetBytes
     k = length clusters
 
 -- | Exact Checkmate MILP (for @K <= 32@) using rank-2 branded 'withSolvedMILP',
--- version-aware RAW/WAR/WAW edges, in-place alias protection, and exact
+-- hazard-separated RAW/WAR/WAW edges, in-place alias protection, and exact
 -- sequential per-substep stage memory constraints.
 solveCheckmateMilp ::
   IM.IntMap Double ->
@@ -286,12 +289,24 @@ solveCheckmateMilp ::
   [FusedCluster] ->
   Maybe [FusedCluster]
 solveCheckmateMilp workMap layouts layoutDims solverCfg budgetBytes outputDigs aliases clusters =
-  let resolveA = resolveDigestKey aliases
-      outCanon = Set.map resolveA outputDigs
+  let resolveC = resolveCanonDigest aliases
+      outCanon = Set.map resolveC outputDigs
       k = length clusters
       clArr = IM.fromList (zip [0 :: Int ..] clusters)
       aliasedIdxs = aliasedClusterIndices aliases clusters
-      edges = buildClusterGroupEdges aliases (: []) clusters
+      hazards = buildClusterHazardEdges aliases (: []) clusters
+      rawEdges = cdeRaw hazards
+      -- WAR horizon: if (i, m) is a WAR edge with i < m, stage m overwrites
+      -- one of i's inputs in place. Rematerializing i BEFORE m executes at
+      -- stage t == m is safe, but rematerializing i at any t > m would read
+      -- the clobbered value.
+      warHorizonOf i =
+        foldl' min k [m | (i', m) <- cdeWar hazards, i' == i && i < m]
+      -- WAW horizon: if (w, m) is a WAW edge with w < m, stage m overwrites
+      -- w's canonical output buffer in place, so w's original value cannot
+      -- remain checkpointed past stage m (S_{t, w} forbidden for t > m).
+      wawHorizonOf w =
+        foldl' min k [m | (w', m) <- cdeWaw hazards, w' == w && w < m]
       outBytesOf i =
         case IM.lookup i clArr of
           Nothing -> 0
@@ -299,13 +314,13 @@ solveCheckmateMilp workMap layouts layoutDims solverCfg budgetBytes outputDigs a
             sum
               [ physBufBytes aliases layouts layoutDims rawD nEl eB
                 | (rawD, nEl, eB) <- clusterManifestOutputs cl,
-                  not (Set.member (resolveA rawD) outCanon)
+                  not (Set.member (resolveC rawD) outCanon)
               ]
       writesCallerOut i =
         case IM.lookup i clArr of
           Nothing -> True
           Just cl ->
-            any (\(rawD, _, _) -> Set.member (resolveA rawD) outCanon) (clusterManifestOutputs cl)
+            any (\(rawD, _, _) -> Set.member (resolveC rawD) outCanon) (clusterManifestOutputs cl)
       canRemat i =
         case IM.lookup i clArr of
           Nothing -> False
@@ -333,7 +348,8 @@ solveCheckmateMilp workMap layouts layoutDims solverCfg budgetBytes outputDigs a
                       pure ((t, i), v)
                     | t <- [1 .. k - 1],
                       i <- [0 .. t - 1],
-                      canRemat i
+                      canRemat i,
+                      t <= warHorizonOf i
                   ]
             sVars <-
               fmap Map.fromList $
@@ -342,7 +358,8 @@ solveCheckmateMilp workMap layouts layoutDims solverCfg budgetBytes outputDigs a
                       v <- addBinVar 0.0
                       pure ((t, i), v)
                     | t <- [1 .. k - 1],
-                      i <- [0 .. t - 1]
+                      i <- [0 .. t - 1],
+                      t <= wawHorizonOf i
                   ]
             slackVar <- addContVar 0.0 1.0e15 slackPenalty
 
@@ -368,18 +385,14 @@ solveCheckmateMilp workMap layouts layoutDims solverCfg budgetBytes outputDigs a
                   Just sNext ->
                     addLinLe (linVar sNext .-. sExpr t i .-. rExpr t i) 0.0
 
-            -- 3. Dependency availability: R_{t, j} <= S_{t, i} + R_{t, i}
-            forM_ edges $ \(i, j) ->
+            -- 3. True RAW data-dependency availability ONLY: R_{t, j} <= S_{t, i} + R_{t, i}
+            forM_ rawEdges $ \(i, j) ->
               when (i < j) $
                 forM_ [j .. k - 1] $ \t ->
                   when (j == t || Map.member (t, j) rVars) $
                     addLinLe (rExpr t j .-. sExpr t i .-. rExpr t i) 0.0
 
-            -- 4. Exact sequential stage memory budget constraints:
-            --    (a) While rematerializing sub-step r < t: live checkpoints +
-            --        rematerialized intermediates j <= r + extra_r * R_{t,r} <= budget + slack.
-            --    (b) While executing stage t itself: live checkpoints +
-            --        all rematerialized j < t + out_t + extra_t <= budget + slack.
+            -- 4. Exact sequential stage memory budget constraints
             forM_ [0 .. k - 1] $ \t -> do
               let sLiveExpr =
                     linSum
@@ -419,7 +432,7 @@ solveCheckmateMilp workMap layouts layoutDims solverCfg budgetBytes outputDigs a
                   [ cl
                     | i <- [0 .. t - 1],
                       Just rv <- [Map.lookup (t, i) rMap],
-                      varBoolT sol rv,
+                      varBool sol rv,
                       Just cl <- [IM.lookup i clArr]
                   ]
                     <> [cl | Just cl <- [IM.lookup t clArr]]
@@ -429,9 +442,9 @@ solveCheckmateMilp workMap layouts layoutDims solverCfg budgetBytes outputDigs a
         Right trace -> Just trace
 
 -- | Sound greedy rematerialization fallback for large graphs (@K > 32@).
--- Protects caller outputs and in-place aliased clusters, allows external graph
--- inputs, forbids rematerializing across intervening in-place mutations of a
--- dependency, and tries all ranked candidates until one reduces peak scratch.
+-- Protects caller outputs and in-place aliased clusters, tracks ALL canonical
+-- reads and writes (including caller outputs) for mutation detection, and
+-- forbids rematerializing across intervening in-place mutations of any input.
 greedyRematTrace ::
   Map.Map Digest TensorLayout ->
   Map.Map Digest [Int] ->
@@ -443,8 +456,8 @@ greedyRematTrace ::
 greedyRematTrace layouts layoutDims budgetBytes outputDigs aliases clusters0 =
   go (0 :: Int) clusters0
   where
-    resolveA = resolveDigestKey aliases
-    outCanon = Set.map resolveA outputDigs
+    resolveC = resolveCanonDigest aliases
+    outCanon = Set.map resolveC outputDigs
     maxIters = 16
     go iter trace
       | iter >= maxIters = trace
@@ -460,27 +473,41 @@ greedyRematTrace layouts layoutDims budgetBytes outputDigs aliases clusters0 =
       let n = length trace
           clArr = IM.fromList (zip [0 :: Int ..] trace)
           aliasedIdxs = aliasedClusterIndices aliases trace
-          readsAt t = maybe Set.empty (\cl -> Set.difference (clusterDeps aliases cl) outCanon) (IM.lookup t clArr)
-          writesAt t =
+          allReadsAt :: Int -> Set.Set CanonDigest
+          allReadsAt t =
+            maybe Set.empty (Set.map resolveC . clusterDeps aliases) (IM.lookup t clArr)
+          allWritesSetAt :: IM.IntMap (Set.Set CanonDigest)
+          allWritesSetAt =
+            IM.fromList
+              [ ( t,
+                  maybe
+                    Set.empty
+                    (\cl -> Set.fromList [resolveC rawD | (rawD, _, _) <- clusterManifestOutputs cl])
+                    (IM.lookup t clArr)
+                )
+                | t <- [0 .. n - 1]
+              ]
+          rematWritesAt :: Int -> [(CanonDigest, Int)]
+          rematWritesAt t =
             case IM.lookup t clArr of
               Nothing -> []
               Just cl ->
-                [ (resolveA rawD, physBufBytes aliases layouts layoutDims rawD nEl eB)
+                [ (cd, physBufBytes aliases layouts layoutDims rawD nEl eB)
                   | (rawD, nEl, eB) <- clusterManifestOutputs cl,
-                    not (Set.member (resolveA rawD) outCanon)
+                    let cd = resolveC rawD,
+                    not (Set.member cd outCanon)
                 ]
           writesCallerOut t =
             case IM.lookup t clArr of
               Nothing -> True
               Just cl ->
-                any (\(rawD, _, _) -> Set.member (resolveA rawD) outCanon) (clusterManifestOutputs cl)
-          allProduced = Set.fromList [d | t <- [0 .. n - 1], (d, _) <- writesAt t]
-          writesSetAt = IM.fromList [(t, Set.fromList (map fst (writesAt t))) | t <- [0 .. n - 1]]
+                any (\(rawD, _, _) -> Set.member (resolveC rawD) outCanon) (clusterManifestOutputs cl)
+          allProduced = Set.unions (IM.elems allWritesSetAt)
           depStillValidAt u lastU dep
             | not (Set.member dep allProduced) = True
             | otherwise =
-                let prodBefore = any (\t -> Set.member dep (IM.findWithDefault Set.empty t writesSetAt)) [0 .. u - 1]
-                    mutatedBetween = any (\t -> Set.member dep (IM.findWithDefault Set.empty t writesSetAt)) [u + 1 .. lastU - 1]
+                let prodBefore = any (\t -> Set.member dep (IM.findWithDefault Set.empty t allWritesSetAt)) [0 .. u - 1]
+                    mutatedBetween = any (\t -> Set.member dep (IM.findWithDefault Set.empty t allWritesSetAt)) [u + 1 .. lastU - 1]
                  in prodBefore && not mutatedBetween
           candidates =
             [ (sz, u, lastU)
@@ -489,16 +516,16 @@ greedyRematTrace layouts layoutDims budgetBytes outputDigs aliases clusters0 =
                 clusterIsPureForRemat clU,
                 not (writesCallerOut u),
                 not (IS.member u aliasedIdxs),
-                let wOuts = writesAt u,
+                let wOuts = rematWritesAt u,
                 not (null wOuts),
                 let sz = sum (map snd wOuts),
                 let outDigSet = Set.fromList (map fst wOuts),
-                let uDeps = readsAt u,
-                let laterDefs = [t | t <- [u + 1 .. n - 1], not (Set.null (Set.intersection outDigSet (IM.findWithDefault Set.empty t writesSetAt)))],
+                let uDeps = allReadsAt u,
+                let laterDefs = [t | t <- [u + 1 .. n - 1], not (Set.null (Set.intersection outDigSet (IM.findWithDefault Set.empty t allWritesSetAt)))],
                 let endBound = case laterDefs of (d : _) -> d - 1; [] -> n - 1,
-                let uses = [t | t <- [u + 1 .. endBound], not (Set.null (Set.intersection outDigSet (readsAt t)))],
+                let uses = [t | t <- [u + 1 .. endBound], not (Set.null (Set.intersection outDigSet (allReadsAt t)))],
                 length uses >= 2,
-                let lastU = last uses,
+                let lastU = foldl' max u uses,
                 all (depStillValidAt u lastU) (Set.toList uDeps)
             ]
           tryCands [] = Nothing

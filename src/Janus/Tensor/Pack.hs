@@ -36,6 +36,11 @@ module Janus.Tensor.Pack
     modifyPackMut,
 
     -- * Homogeneous Flat Packing (`TensorHomPack`)
+    PackElem,
+    GPackElem,
+    PackIx,
+    GPackIx,
+    GTensorHomPack (..),
     TensorHomPack (..),
 
     -- * Pure Functional Multi-State Loops
@@ -49,6 +54,8 @@ module Janus.Tensor.Pack
     whileScalar,
     scanTabIx,
     scanTabIxWith,
+    iterateWith,
+    iterateWithCtx,
 
     -- * Single-Compile Iterative Step Driver (`compileTensorPtrs`)
     iterateStepPtrs,
@@ -72,12 +79,15 @@ import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
 import qualified Data.Set as Set
 import qualified Data.Text as Text
+import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (typeRep)
 import Data.Word (Word8)
 import qualified Foreign.Marshal.Alloc as FMA
 import qualified Foreign.Marshal.Array as FMAr
 import Foreign.Ptr (Ptr, castPtr)
 import qualified Foreign.Storable as FS
+import qualified GHC.Generics as G
+import Janus.Backend.C.Build (CBuildConfig)
 import Janus.Command.Cond (whenM_)
 import Janus.Command.Memory
   ( CmdDynamicAligned (..),
@@ -97,11 +107,16 @@ import Janus.Constraints (withJanusType)
 import Janus.Expression.Cast (ExpPtrCast (..))
 import Janus.Expression.Ord (ExpOrd (..))
 import Janus.Tensor.Algebra (TensorScalar (..))
-import Janus.Tensor.Compile (buildTensorFn)
+import Janus.Tensor.Compile.Schedule (ScratchPolicy (ScratchCallerBuf))
 import Janus.Tensor.DSL
-  ( IxExpr (IxConst, IxInL, IxInR, IxOrd, IxPair, IxUnit),
+  ( (:&:) (..),
+    IterCtx,
+    IxExpr (IxOrd, IxPair, IxUnit),
     forIx,
     ifT,
+    inputTab,
+    iterateStepsWithIterCtx,
+    ixOrd,
     ixSizeExpr,
     letTab,
     lit,
@@ -109,8 +124,9 @@ import Janus.Tensor.DSL
     (.<),
     (.==),
   )
-import Janus.Tensor.IR (Digest (..), Expr, Tab, rawNodeDigest)
-import Janus.Tensor.Index (DimEnv, IxFin, IxKind (..), IxSet (..), sixEvalSize)
+import Janus.Tensor.Foil (S (VoidS))
+import Janus.Tensor.IR (Digest (..), Expr (..), RawExpr (ELit), RawNode, Tab (..), buildNode, materialize, rawNodeDigest)
+import Janus.Tensor.Index (DimEnv, IxFin, IxKind (..), IxSet (..), eqSIx, sixEvalSize)
 import Janus.Tensor.Lower.CPU
   ( CompileConfig (..),
     PreparedNode,
@@ -125,9 +141,6 @@ import Janus.Tensor.Lower.CPU
     preparedScratchBytes,
     splitPreparedNodeInvariant,
   )
-import Janus.Backend.C.Build (CBuildConfig)
-import Janus.Tensor.Compile.Schedule (ScratchPolicy (ScratchCallerBuf))
-import Janus.Tensor.Types (mkTensorView)
 import Janus.Tensor.Lower.CUDA
   ( CUDACompileConfig,
     evalIterateCUDA,
@@ -156,6 +169,7 @@ import Janus.Tensor.ST
     writeMTab,
     writeTRef,
   )
+import Janus.Tensor.Types (mkTensorView)
 import Linear.V2 (V2 (..))
 import Linear.V3 (V3 (..))
 import Linear.V4 (V4 (..))
@@ -329,83 +343,195 @@ instance (TensorPack p1, TensorPack p2, TensorPack p3, TensorPack p4) => TensorP
 -- 2. Homogeneous Flat Packing (`TensorHomPack`)
 --------------------------------------------------------------------------------
 
+-- | Extract the homogeneous scalar element type from a 'G.Generic' representation.
+type family GPackElem (f :: K.Type -> K.Type) :: K.Type where
+  GPackElem (G.K1 i c) = PackElem c
+  GPackElem (G.M1 i t f) = GPackElem f
+  GPackElem (f G.:*: g) = GPackElem f
+
+-- | Automatically infer the homogeneous scalar element type of a compound
+-- tensor structure (tables, scalars, vectors, tuples, '(:&:)', or any
+-- 'G.Generic' product record).
+type family PackElem (p :: K.Type) :: K.Type where
+  PackElem (Expr a) = a
+  PackElem (Tab i (Expr a)) = a
+  PackElem (V2 p) = PackElem p
+  PackElem (V3 p) = PackElem p
+  PackElem (V4 p) = PackElem p
+  PackElem (p1 :&: p2) = PackElem p1
+  PackElem (p1, p2) = PackElem p1
+  PackElem (p1, p2, p3) = PackElem p1
+  PackElem (p1, p2, p3, p4) = PackElem p1
+  PackElem (p1, p2, p3, p4, p5) = PackElem p1
+  PackElem p = GPackElem (G.Rep p)
+
+-- | Compute the packed coproduct index set for a 'G.Generic' representation.
+type family GPackIx (a :: K.Type) (f :: K.Type -> K.Type) :: IxKind where
+  GPackIx a G.U1 = IxFin 0
+  GPackIx a (G.K1 i c) = PackIx a c
+  GPackIx a (G.M1 i t f) = GPackIx a f
+  GPackIx a (f G.:*: g) = IxSum (GPackIx a f) (GPackIx a g)
+
+-- | Packed coproduct index set for any homogeneous compound tensor value @p@
+-- with element type @a@ (tables, scalars, @V2@\/@V3@\/@V4@, '(:&:)', tuples,
+-- or any 'G.Generic' product record).
+type family PackIx (a :: K.Type) (p :: K.Type) :: IxKind where
+  PackIx a (Expr a) = IxUnit
+  PackIx a (Tab i (Expr a)) = i
+  PackIx a (V2 (Expr a)) = IxFin 2
+  PackIx a (V3 (Expr a)) = IxFin 3
+  PackIx a (V4 (Expr a)) = IxFin 4
+  PackIx a (p1 :&: p2) = IxSum (PackIx a p1) (PackIx a p2)
+  PackIx a (p1, p2) = IxSum (PackIx a p1) (PackIx a p2)
+  PackIx a (p1, p2, p3) = IxSum (PackIx a p1) (IxSum (PackIx a p2) (PackIx a p3))
+  PackIx a (p1, p2, p3, p4) =
+    IxSum (IxSum (PackIx a p1) (PackIx a p2)) (IxSum (PackIx a p3) (PackIx a p4))
+  PackIx a (p1, p2, p3, p4, p5) =
+    IxSum (IxSum (PackIx a p1) (PackIx a p2)) (IxSum (PackIx a p3) (IxSum (PackIx a p4) (PackIx a p5)))
+  PackIx a p = GPackIx a (G.Rep p)
+
+-- | Generic representation packing\/unpacking helper for 'TensorHomPack'
+-- (zero intermediate buffer allocations: 'gPackPullTab' builds an unshared
+-- pull-table and 'gUnpackFromTab' indexes directly from a single root table).
+class (TensorScalar a, Show a, IxSet (GPackIx a f)) => GTensorHomPack a (f :: K.Type -> K.Type) where
+  gPackPullTab :: f p -> Tab (GPackIx a f) (Expr a)
+  gUnpackFromTab :: (IxSet root) => Tab root (Expr a) -> Expr Int64 -> f p
+
+instance (TensorScalar a, Show a) => GTensorHomPack a G.U1 where
+  gPackPullTab G.U1 = Tab (six @(IxFin 0)) (const (scalarZeroExpr @a))
+  gUnpackFromTab _ _ = G.U1
+
+instance (TensorHomPack a c) => GTensorHomPack a (G.K1 i c) where
+  gPackPullTab (G.K1 x) = packPullTab @a x
+  gUnpackFromTab root off = G.K1 (unpackFromTab @a root off)
+
+instance (GTensorHomPack a f) => GTensorHomPack a (G.M1 i t f) where
+  gPackPullTab (G.M1 x) = gPackPullTab @a x
+  gUnpackFromTab root off = G.M1 (gUnpackFromTab @a root off)
+
+instance (GTensorHomPack a f, GTensorHomPack a g) => GTensorHomPack a (f G.:*: g) where
+  gPackPullTab (x G.:*: y) =
+    let t1 = gPackPullTab @a x
+        t2 = gPackPullTab @a y
+        n1 = ixSizeExpr (six @(GPackIx a f))
+     in Tab (six @(IxSum (GPackIx a f) (GPackIx a g))) $ \ix ->
+          let o = ixOrd ix
+           in ifT (o .< n1) (t1 ! IxOrd o) (t2 ! IxOrd (o - n1))
+  gUnpackFromTab root off =
+    let n1 = ixSizeExpr (six @(GPackIx a f))
+     in gUnpackFromTab @a root off G.:*: gUnpackFromTab @a root (off + n1)
+
 -- | Compound tensor values whose leaves all share scalar element type @a@,
 -- packable into a single flat @Tab (PackIx a p) (Expr a)@ using coproduct
--- index sets ('IxSum').
+-- index sets ('IxSum'). Works automatically for any 'G.Generic' product record.
 class (TensorScalar a, Show a, IxSet (PackIx a p)) => TensorHomPack a (p :: K.Type) where
-  type PackIx a p :: IxKind
+  -- | Build an unshared pull-table for @p@ (fused into a single output loop).
+  packPullTab :: p -> Tab (PackIx a p) (Expr a)
+  -- | Unpack @p@ directly from a shared root table starting at flat ordinal @off@.
+  unpackFromTab :: (IxSet root) => Tab root (Expr a) -> Expr Int64 -> p
+
   packTab :: p -> Tab (PackIx a p) (Expr a)
+  packTab x = letTab (packPullTab @a x)
+
   unpackTab :: Tab (PackIx a p) (Expr a) -> p
+  unpackTab t =
+    let s = letTab t
+     in unpackFromTab @a s 0
 
 instance (TensorScalar a, Show a) => TensorHomPack a (Expr a) where
-  type PackIx a (Expr a) = IxUnit
-  packTab x = forIx @IxUnit (const x)
-  unpackTab t = t ! IxUnit
+  packPullTab x = Tab (six @IxUnit) (const x)
+  unpackFromTab root off = root ! IxOrd off
 
 instance (IxSet i, TensorScalar a, Show a) => TensorHomPack a (Tab i (Expr a)) where
-  type PackIx a (Tab i (Expr a)) = i
+  packPullTab = id
   packTab = id
   unpackTab = id
+  unpackFromTab (root :: Tab root (Expr a)) off =
+    case (off, eqSIx (six @i) (six @root)) of
+      (ExprConst (ELit _ 0), Just Refl) -> root
+      _ -> forIx @i (\ix -> root ! IxOrd (off + ixOrd ix))
 
 instance (TensorScalar a, Show a) => TensorHomPack a (V2 (Expr a)) where
-  type PackIx a (V2 (Expr a)) = IxFin 2
-  packTab (V2 x y) = forIx @(IxFin 2) (\(IxOrd o) -> ifT (o .== 0) x y)
-  unpackTab t =
-    let s = letTab t
-     in V2 (s ! IxConst 0) (s ! IxConst 1)
+  packPullTab (V2 x y) = Tab (six @(IxFin 2)) (\ix -> let o = ixOrd ix in ifT (o .== 0) x y)
+  unpackFromTab root off = V2 (root ! IxOrd off) (root ! IxOrd (off + 1))
 
 instance (TensorScalar a, Show a) => TensorHomPack a (V3 (Expr a)) where
-  type PackIx a (V3 (Expr a)) = IxFin 3
-  packTab (V3 x y z) =
-    forIx @(IxFin 3) (\(IxOrd o) -> ifT (o .== 0) x (ifT (o .== 1) y z))
-  unpackTab t =
-    let s = letTab t
-     in V3 (s ! IxConst 0) (s ! IxConst 1) (s ! IxConst 2)
+  packPullTab (V3 x y z) =
+    Tab (six @(IxFin 3)) (\ix -> let o = ixOrd ix in ifT (o .== 0) x (ifT (o .== 1) y z))
+  unpackFromTab root off = V3 (root ! IxOrd off) (root ! IxOrd (off + 1)) (root ! IxOrd (off + 2))
 
 instance (TensorScalar a, Show a) => TensorHomPack a (V4 (Expr a)) where
-  type PackIx a (V4 (Expr a)) = IxFin 4
-  packTab (V4 x y z w) =
-    forIx @(IxFin 4) $ \(IxOrd o) ->
-      ifT (o .< 2) (ifT (o .== 0) x y) (ifT (o .== 2) z w)
-  unpackTab t =
-    let s = letTab t
-     in V4 (s ! IxConst 0) (s ! IxConst 1) (s ! IxConst 2) (s ! IxConst 3)
+  packPullTab (V4 x y z w) =
+    Tab (six @(IxFin 4)) $ \ix ->
+      let o = ixOrd ix
+       in ifT (o .< 2) (ifT (o .== 0) x y) (ifT (o .== 2) z w)
+  unpackFromTab root off =
+    V4 (root ! IxOrd off) (root ! IxOrd (off + 1)) (root ! IxOrd (off + 2)) (root ! IxOrd (off + 3))
+
+instance (TensorHomPack a p1, TensorHomPack a p2) => TensorHomPack a (p1 :&: p2) where
+  packPullTab (v1 :&: v2) =
+    let t1 = packPullTab @a @p1 v1
+        t2 = packPullTab @a @p2 v2
+        n1 = ixSizeExpr (six @(PackIx a p1))
+     in Tab (six @(IxSum (PackIx a p1) (PackIx a p2))) $ \ix ->
+          let o = ixOrd ix
+           in ifT (o .< n1) (t1 ! IxOrd o) (t2 ! IxOrd (o - n1))
+  unpackFromTab root off =
+    let n1 = ixSizeExpr (six @(PackIx a p1))
+     in unpackFromTab @a @p1 root off :&: unpackFromTab @a @p2 root (off + n1)
 
 instance (TensorHomPack a p1, TensorHomPack a p2) => TensorHomPack a (p1, p2) where
-  type PackIx a (p1, p2) = IxSum (PackIx a p1) (PackIx a p2)
-  packTab (v1, v2) =
-    let t1 = packTab @a @p1 v1
-        t2 = packTab @a @p2 v2
+  packPullTab (v1, v2) =
+    let t1 = packPullTab @a @p1 v1
+        t2 = packPullTab @a @p2 v2
         n1 = ixSizeExpr (six @(PackIx a p1))
-     in forIx @(IxSum (PackIx a p1) (PackIx a p2)) $ \(IxOrd o) ->
-          ifT (o .< n1) (t1 ! IxOrd o) (t2 ! IxOrd (o - n1))
-  unpackTab t =
-    let s = letTab t
-     in ( unpackTab @a @p1 (forIx (\i -> s ! IxInL i)),
-          unpackTab @a @p2 (forIx (\j -> s ! IxInR j))
-        )
+     in Tab (six @(IxSum (PackIx a p1) (PackIx a p2))) $ \ix ->
+          let o = ixOrd ix
+           in ifT (o .< n1) (t1 ! IxOrd o) (t2 ! IxOrd (o - n1))
+  unpackFromTab root off =
+    let n1 = ixSizeExpr (six @(PackIx a p1))
+     in (unpackFromTab @a @p1 root off, unpackFromTab @a @p2 root (off + n1))
 
 instance
   (TensorHomPack a p1, TensorHomPack a p2, TensorHomPack a p3) =>
   TensorHomPack a (p1, p2, p3)
   where
-  type PackIx a (p1, p2, p3) = IxSum (PackIx a p1) (IxSum (PackIx a p2) (PackIx a p3))
-  packTab (v1, v2, v3) = packTab @a @(p1, (p2, p3)) (v1, (v2, v3))
-  unpackTab t =
-    let (v1, (v2, v3)) = unpackTab @a @(p1, (p2, p3)) t
+  packPullTab (v1, v2, v3) = packPullTab @a @(p1, (p2, p3)) (v1, (v2, v3))
+  unpackFromTab root off =
+    let (v1, (v2, v3)) = unpackFromTab @a @(p1, (p2, p3)) root off
      in (v1, v2, v3)
 
 instance
   (TensorHomPack a p1, TensorHomPack a p2, TensorHomPack a p3, TensorHomPack a p4) =>
   TensorHomPack a (p1, p2, p3, p4)
   where
-  type
-    PackIx a (p1, p2, p3, p4) =
-      IxSum (IxSum (PackIx a p1) (PackIx a p2)) (IxSum (PackIx a p3) (PackIx a p4))
-  packTab (v1, v2, v3, v4) = packTab @a @((p1, p2), (p3, p4)) ((v1, v2), (v3, v4))
-  unpackTab t =
-    let ((v1, v2), (v3, v4)) = unpackTab @a @((p1, p2), (p3, p4)) t
+  packPullTab (v1, v2, v3, v4) = packPullTab @a @((p1, p2), (p3, p4)) ((v1, v2), (v3, v4))
+  unpackFromTab root off =
+    let ((v1, v2), (v3, v4)) = unpackFromTab @a @((p1, p2), (p3, p4)) root off
      in (v1, v2, v3, v4)
+
+instance
+  (TensorHomPack a p1, TensorHomPack a p2, TensorHomPack a p3, TensorHomPack a p4, TensorHomPack a p5) =>
+  TensorHomPack a (p1, p2, p3, p4, p5)
+  where
+  packPullTab (v1, v2, v3, v4, v5) =
+    packPullTab @a @((p1, p2), (p3, (p4, p5))) ((v1, v2), (v3, (v4, v5)))
+  unpackFromTab root off =
+    let ((v1, v2), (v3, (v4, v5))) = unpackFromTab @a @((p1, p2), (p3, (p4, p5))) root off
+     in (v1, v2, v3, v4, v5)
+
+instance {-# OVERLAPPABLE #-}
+  ( TensorScalar a,
+    Show a,
+    IxSet (PackIx a p),
+    G.Generic p,
+    GTensorHomPack a (G.Rep p),
+    PackIx a p ~ GPackIx a (G.Rep p)
+  ) =>
+  TensorHomPack a p
+  where
+  packPullTab x = gPackPullTab @a (G.from x)
+  unpackFromTab root off = G.to (gUnpackFromTab @a root off)
 
 --------------------------------------------------------------------------------
 -- 3. Pure Functional Multi-State Loops
@@ -562,9 +688,63 @@ scanTabIx initSt step =
       parForST_ @(PackIx a p) $ \k -> writeMTab hist (IxPair ix k) (packed ! k)
     freezeMTab hist
 
+-- | On-device compiled iteration over any structured state @st@ (plain
+-- 'G.Generic' records, 'Janus.Tensor.AD.AdamState', tuples, 'Tab', 'Expr')
+-- and diagnostic @diag@ with arbitrary heterogeneous loop-invariant context
+-- @ctx@ ('IterCtx': @Tab@, @Expr@, @:&:@, tuples, or 'G.Generic' records).
+--
+-- Automatically packs\/unpacks @st@ and @diag@ across the single fused
+-- 'NIterate' IR node with zero manual slice offsets or flat-vector boilerplate.
+iterateWithCtx ::
+  forall steps ctx st diag a.
+  ( IxSet steps,
+    IterCtx ctx,
+    a ~ PackElem st,
+    TensorHomPack a st,
+    TensorHomPack a diag
+  ) =>
+  (Expr Int64 -> ctx -> st -> (st, diag)) ->
+  ctx ->
+  st ->
+  (st, Tab (IxProd steps (PackIx a diag)) (Expr a))
+iterateWithCtx stepFn ctx0 st0 =
+  let (finFlat, diags) =
+        iterateStepsWithIterCtx @steps @ctx @(PackIx a st) @(PackIx a diag) @a
+          ( \t ctx stFlat ->
+              let (nextSt, diag) = stepFn t ctx (unpackTab @a stFlat)
+               in packTab @a (nextSt, diag)
+          )
+          ctx0
+          (packTab @a st0)
+   in (unpackTab @a finFlat, diags)
+
+-- | Context-free counterpart of 'iterateWithCtx'.
+iterateWith ::
+  forall steps st diag a.
+  ( IxSet steps,
+    a ~ PackElem st,
+    TensorHomPack a st,
+    TensorHomPack a diag
+  ) =>
+  (Expr Int64 -> st -> (st, diag)) ->
+  st ->
+  (st, Tab (IxProd steps (PackIx a diag)) (Expr a))
+iterateWith stepFn = iterateWithCtx @steps @() @st @diag @a (\t () st -> stepFn t st) ()
+
 --------------------------------------------------------------------------------
 -- 4. Single-Compile Iterative Step Driver (`compileTensorPtrs`)
 --------------------------------------------------------------------------------
+
+buildStepNode ::
+  forall ctx st diag a.
+  (IxSet ctx, IxSet st, IxSet diag, TensorScalar a) =>
+  (Expr Int64 -> Tab ctx (Expr a) -> Tab st (Expr a) -> Tab (IxSum st diag) (Expr a)) ->
+  RawNode VoidS (IxSum st diag) a
+buildStepNode stepFn =
+  let arg0 = inputTab @IxUnit @Int64 "__arg_0" ! IxUnit
+      arg1 = inputTab @ctx @a "__arg_1"
+      arg2 = inputTab @st @a "__arg_2"
+   in buildNode (materialize (stepFn arg0 arg1 arg2))
 
 -- | Compile a purely functional iterative step
 -- @stepFn :: Expr Int64 -> Tab ctx (Expr a) -> Tab st (Expr a) -> Tab ('IxSum st diag) (Expr a)@
@@ -605,7 +785,7 @@ iterateStepPtrsWith cfg dEnv runPrepared stepFn nSteps ctxPtr initPtr finalPtr d
   withJanusType @a @e $
     withJanusType @Int64 @e $ do
       let cfg' = cfg {ccScratchPolicy = ScratchCallerBuf}
-          !rawNode = buildTensorFn stepFn
+          !rawNode = buildStepNode stepFn
           !prep0 = prepareNodeCPU cfg' dEnv rawNode
           !(mPrePrep, loopPrep) = case splitPreparedNodeInvariant iterateStepVariantInputs prep0 of
             Just (preP, lpP) -> (Just preP, lpP)
@@ -721,7 +901,7 @@ iterateStepC ::
 iterateStepC buildCfg cfg dEnv stepFn nSteps ctxPtr initPtr finalPtr diagsPtr =
   let !stSize = sixEvalSize dEnv (six @st)
       !diagSize = sixEvalSize dEnv (six @diag)
-      !rawNode = buildTensorFn stepFn
+      !rawNode = buildStepNode stepFn
    in evalIterateC @ctx @st @diag @a
         buildCfg
         cfg
@@ -757,7 +937,7 @@ iterateStepIO cfg dEnv stepFn nSteps ctxPtr initPtr finalPtr diagsPtr = do
   let !stSize = sixEvalSize dEnv (six @st)
       !diagSize = sixEvalSize dEnv (six @diag)
       !bufElems = max 1 (stSize + diagSize)
-      !rawNode = buildTensorFn stepFn
+      !rawNode = buildStepNode stepFn
       !prep0 = prepareNodeCPU cfg dEnv rawNode
       !(mPrePrep, loopPrep) = case splitPreparedNodeInvariant iterateStepVariantInputs prep0 of
         Just (preP, lpP) -> (Just preP, lpP)
@@ -822,7 +1002,7 @@ iterateStepCUDA buildCfg cfg dEnv stepFn nSteps ctxPtr initPtr finalPtr diagsPtr
   let !ctxSize = sixEvalSize dEnv (six @ctx)
       !stSize = sixEvalSize dEnv (six @st)
       !diagSize = sixEvalSize dEnv (six @diag)
-      !rawNode = buildTensorFn stepFn
+      !rawNode = buildStepNode stepFn
       !inNames = ["__arg_0", "__arg_1", "__arg_2"]
    in evalIterateCUDA
         buildCfg
@@ -863,7 +1043,7 @@ iterateStepCUDAIO cfg dEnv stepFn nSteps ctxPtr initPtr finalPtr diagsPtr = do
       !stSize = sixEvalSize dEnv (six @st)
       !diagSize = sixEvalSize dEnv (six @diag)
       !bufElems = max 1 (stSize + diagSize)
-      !rawNode = buildTensorFn stepFn
+      !rawNode = buildStepNode stepFn
       !prep0 = prepareNodeCUDA cfg dEnv rawNode
       !(mPrePrep, loopPrep) = case splitPreparedCUDAInvariant iterateStepVariantInputs prep0 of
         Just (preP, lpP) -> (Just preP, lpP)
@@ -918,7 +1098,7 @@ iterateStepCacheKeyTagged ::
   (Expr Int64 -> Tab ctx (Expr a) -> Tab st (Expr a) -> Tab (IxSum st diag) (Expr a)) ->
   String
 iterateStepCacheKeyTagged tag cfg dEnv stepFn =
-  let raw = buildTensorFn stepFn
+  let raw = buildStepNode stepFn
    in intercalate
         "|"
         [ tag,

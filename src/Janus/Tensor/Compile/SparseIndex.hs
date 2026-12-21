@@ -1025,6 +1025,20 @@ distributeSparseAddInReduce bId sh = go
     hasSparseSplit x y =
       exprHasDimReducingConstraint bId sh x || exprHasDimReducingConstraint bId sh y
 
+    -- Never distribute a squared or self-conjugate residual @(x - delta)^2@ or
+    -- @conj(x - delta) * (x - delta)@ into @x^2 - 2*x*delta + delta^2@, which
+    -- destroys half the floating-point significand via catastrophic cancellation
+    -- when summing near-zero residuals (e.g. @||Q^T Q - I||_F^2@).
+    stripSignConj :: forall m. RawExpr m a -> RawExpr m a
+    stripSignConj = \case
+      EAnnotate _ _ x -> stripSignConj x
+      EUnOp _ UNeg x -> stripSignConj x
+      EUnOp _ UConj x -> stripSignConj x
+      x -> x
+
+    isSelfProduct :: forall m. RawExpr m a -> RawExpr m a -> Bool
+    isSelfProduct l r = rawExprDigest (stripSignConj l) == rawExprDigest (stripSignConj r)
+
     go :: forall m. RawExpr m a -> Maybe (RawExpr m a)
     go expr = case expr of
       EAnnotate _ _ x -> go x
@@ -1039,8 +1053,10 @@ distributeSparseAddInReduce bId sh = go
                   Just (op, x, y) -> Just (mkBinOp op (wrapIfUsed lb rhs x) (wrapIfUsed lb rhs y))
                   Nothing -> Just (mkLet lb rhs inner')
               Nothing -> Nothing
-      EBinOp _ BMul lhs rhs ->
-        case splitAdd lhs of
+      EBinOp _ BMul lhs rhs
+        | isSelfProduct lhs rhs -> Nothing
+        | otherwise ->
+            case splitAdd lhs of
           Just (op, a1, a2)
             | exprIsSpecSafe rhs,
               hasSparseSplit a1 a2 ->

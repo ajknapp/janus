@@ -17,35 +17,25 @@ module ScaleBench.MLAndInference
 where
 
 import Data.Int (Int64)
-import qualified Data.Kind as K
 import qualified Data.Vector.Storable as VS
 import GHC.Generics (Generic)
 import GHC.TypeNats (KnownNat)
 import Janus.Tensor
 import Janus.Tensor.AD
-  ( ADVal (..),
-    FFoldable (..),
-    FFunctor (..),
-    FTraversable (..),
-    FZip (..),
-    adPackTab,
-    adUnpackTab,
+  ( AdamState (..),
     checkpointScanIx,
     checkpointTab,
-    ffmapDefault,
-    ffoldMapDefault,
     forwardLaplacianTab,
-    gftraverse,
-    gfzipWith,
     grad,
-    rematF,
+    initAdam,
+    remat,
     valueAndGrad,
   )
 import ScaleBench.Common
 import Text.Printf (printf)
 
 --------------------------------------------------------------------------------
--- 15. NN (3-Layer ReLU MLP + Softmax Cross-Entropy + HKD Reverse AD + Adam)
+-- 15. NN (3-Layer ReLU MLP + Softmax Cross-Entropy + Reverse AD + Adam)
 --------------------------------------------------------------------------------
 
 type NNIn = 128
@@ -54,51 +44,20 @@ type NNHid = 512
 
 type NNOut = 16
 
--- Total params = 512*128 + 512 + 512*512 + 512 + 16*512 + 16 = 336,912
-type NNParamsN = 336912
-
 type NNDataIx = IxDyn "NData"
 
-type NNParamIx = IxFin NNParamsN
-
-type NNState = IxProd (IxFin 3) NNParamIx
-
-data DenseLayer a dIn dOut (f :: K.Type -> K.Type) = DenseLayer
-  { dlW :: !(f (MatrixTab dOut dIn (Expr a))),
-    dlB :: !(f (VectorTab dOut (Expr a)))
+data DenseLayer a dIn dOut = DenseLayer
+  { dlW :: !(MatrixTab dOut dIn (Expr a)),
+    dlB :: !(VectorTab dOut (Expr a))
   }
   deriving stock (Generic)
 
-instance FFunctor (DenseLayer a dIn dOut) where ffmap = ffmapDefault
-
-instance FFoldable (DenseLayer a dIn dOut) where ffoldMap = ffoldMapDefault
-
-instance FTraversable (DenseLayer a dIn dOut) where ftraverse = gftraverse
-
-instance FZip (DenseLayer a dIn dOut) where fzipWith = gfzipWith
-
-data MLPParams a (f :: K.Type -> K.Type) = MLPParams
-  { mlpL1 :: !(DenseLayer a NNIn NNHid f),
-    mlpL2 :: !(DenseLayer a NNHid NNHid f),
-    mlpL3 :: !(DenseLayer a NNHid NNOut f)
+data MLPParams a = MLPParams
+  { mlpL1 :: !(DenseLayer a NNIn NNHid),
+    mlpL2 :: !(DenseLayer a NNHid NNHid),
+    mlpL3 :: !(DenseLayer a NNHid NNOut)
   }
   deriving stock (Generic)
-
-instance FFunctor (MLPParams a) where ffmap = ffmapDefault
-
-instance FFoldable (MLPParams a) where ffoldMap = ffoldMapDefault
-
-instance FTraversable (MLPParams a) where ftraverse = gftraverse
-
-instance FZip (MLPParams a) where fzipWith = gfzipWith
-
-mlpTemplate :: (BenchFloat a) => MLPParams a ADVal
-mlpTemplate =
-  MLPParams
-    { mlpL1 = DenseLayer (ADTab (forIx (const 0))) (ADTab (forIx (const 0))),
-      mlpL2 = DenseLayer (ADTab (forIx (const 0))) (ADTab (forIx (const 0))),
-      mlpL3 = DenseLayer (ADTab (forIx (const 0))) (ADTab (forIx (const 0)))
-    }
 
 nnKernel ::
   forall a.
@@ -119,10 +78,10 @@ nnKernel nData _nSteps lrD =
       denseFwd ::
         forall dIn dOut.
         (KnownNat dIn, KnownNat dOut) =>
-        DenseLayer a dIn dOut ADVal ->
+        DenseLayer a dIn dOut ->
         Tab (IxProd NNDataIx (IxFin dIn)) (Expr a) ->
         Tab (IxProd NNDataIx (IxFin dOut)) (Expr a)
-      denseFwd (DenseLayer (ADTab w) (ADTab b)) h =
+      denseFwd (DenseLayer w b) h =
         let lin = matmul h (transposeTab w)
          in forIx (\(IxPair i j) -> (lin ! IxPair i j) + (b ! j))
       reluTab = fmap (maxE 0)
@@ -136,27 +95,23 @@ nnKernel nData _nSteps lrD =
                   tgtLogit = logits ! IxPair i (IxOrd tgt)
                in lse - tgtLogit
          in ceSum * invN
-      initP = forIx @NNParamIx $ \(IxOrd k) ->
-        litF 0.04 * randNormal01T (lit 1502) (castT k)
-      initSt = forIx @NNState $ \(IxPair (IxOrd ch) j) -> select (ch .== 0) (initP ! j) 0
+      mkRand :: forall sh. (IxSet sh) => Int64 -> Tab sh (Expr a)
+      mkRand off = forIx @sh (\ix -> litF 0.04 * randNormal01T (lit 1502) (castT (lit off + ixOrd ix)))
+      p0 =
+        MLPParams
+          { mlpL1 = DenseLayer (mkRand 0) (mkRand 65536),
+            mlpL2 = DenseLayer (mkRand 66048) (mkRand 328192),
+            mlpL3 = DenseLayer (mkRand 328704) (mkRand 336896)
+          }
       stepFn t st =
-        let p = adUnpackTab @NNParamIx @a mlpTemplate (forIx @NNParamIx (\j -> st ! IxPair (IxConst 0) j))
-            m = adUnpackTab @NNParamIx @a mlpTemplate (forIx @NNParamIx (\j -> st ! IxPair (IxConst 1) j))
-            v = adUnpackTab @NNParamIx @a mlpTemplate (forIx @NNParamIx (\j -> st ! IxPair (IxConst 2) j))
-            (lv, g) = valueAndGrad mlpLoss p
-            (p1, m1, v1) = adAdamUpdateT @a lrD 0.9 0.999 1.0e-8 t p m v g
-            pV = adPackTab @NNParamIx @a p1
-            mV = adPackTab @NNParamIx @a m1
-            vV = adPackTab @NNParamIx @a v1
-            nextSt = forIx @NNState $ \(IxPair (IxOrd ch) j) ->
-              select (ch .== 0) (pV ! j) (select (ch .== 1) (mV ! j) (vV ! j))
-         in concatTab nextSt (forIx @IxUnit (const lv))
-      (finalSt, _) = iterateSteps @(IxDyn "Steps") @NNState @IxUnit stepFn initSt
-      p0 = adUnpackTab @NNParamIx @a mlpTemplate initP
-      pEnd = adUnpackTab @NNParamIx @a mlpTemplate (forIx @NNParamIx (\j -> finalSt ! IxPair (IxConst 0) j))
+        let (lv, g) = valueAndGrad mlpLoss (adamParams st)
+            nextSt = adamStepT @a lrD 0.9 0.999 1.0e-8 t st g
+         in (nextSt, forIx @IxUnit (const lv))
+      (finalSt, _) = iterateWith @(IxDyn "Steps") stepFn (initAdam p0)
+      pEnd = adamParams finalSt
       loss0 = mlpLoss p0
       lossEnd = mlpLoss pEnd
-      wNorm = adNormT @a pEnd
+      wNorm = l2NormT @a pEnd
    in tabFromList @(IxFin 4) [loss0, lossEnd, wNorm, litF (fromIntegral nData)]
 
 nnBench :: BenchSpec
@@ -175,7 +130,7 @@ nnBench =
         { bsName = "nn",
           bsGroup = "ml-inference",
           bsDomain = "Deep Learning (3-Layer ReLU MLP + Adam)",
-          bsFeatures = "BLIS/CUDA GEMM, HKD FTraversable reverse AD, logSumExpIx, adAdamUpdate, iterateSteps",
+          bsFeatures = "BLIS/CUDA GEMM, Generic reverse AD, logSumExpIx, adamStep, iterateWith",
           bsScaleDesc = printf "N=%d, 128->512->512->16 MLP, %d Adam steps" nData steps,
           bsEstFlops = estFlops,
           bsEstBytesF64 = memElems * 8.0,
@@ -191,39 +146,15 @@ nnBench =
 
 type NQSHid = 32
 
--- 1 (alphaRaw) + 32*2 (W1) + 32 (b1) + 32 (W2) = 129 params
-type NQSParamsN = 129
-
 type NQSSampIx = IxDyn "NSamp"
 
-type NQSParamIx = IxFin NQSParamsN
-
-type NQSState = IxProd (IxFin 3) NQSParamIx
-
-data NQSParams a (f :: K.Type -> K.Type) = NQSParams
-  { nqsAlphaRaw :: !(f (Expr a)),
-    nqsW1 :: !(f (MatrixTab NQSHid 2 (Expr a))),
-    nqsB1 :: !(f (VectorTab NQSHid (Expr a))),
-    nqsW2 :: !(f (VectorTab NQSHid (Expr a)))
+data NQSParams a = NQSParams
+  { nqsAlphaRaw :: !(Expr a),
+    nqsW1 :: !(MatrixTab NQSHid 2 (Expr a)),
+    nqsB1 :: !(VectorTab NQSHid (Expr a)),
+    nqsW2 :: !(VectorTab NQSHid (Expr a))
   }
   deriving stock (Generic)
-
-instance FFunctor (NQSParams a) where ffmap = ffmapDefault
-
-instance FFoldable (NQSParams a) where ffoldMap = ffoldMapDefault
-
-instance FTraversable (NQSParams a) where ftraverse = gftraverse
-
-instance FZip (NQSParams a) where fzipWith = gfzipWith
-
-nqsTemplate :: (BenchFloat a) => NQSParams a ADVal
-nqsTemplate =
-  NQSParams
-    { nqsAlphaRaw = ADExpr 0,
-      nqsW1 = ADTab (forIx (const 0)),
-      nqsB1 = ADTab (forIx (const 0)),
-      nqsW2 = ADTab (forIx (const 0))
-    }
 
 nqsKernel ::
   forall a.
@@ -243,7 +174,7 @@ nqsKernel nSamp _nSteps lamD lrD =
         let x = pts ! IxPair i (IxConst 0)
             y = pts ! IxPair i (IxConst 1)
          in negate ((x * x + y * y) * inv2Sig2)
-      logPsiBatch (NQSParams (ADExpr alphaRaw) (ADTab w1) (ADTab b1) (ADTab w2)) delta =
+      logPsiBatch (NQSParams alphaRaw w1 b1 w2) delta =
         let dx = delta ! IxConst 0
             dy = delta ! IxConst 1
             alpha = litF 0.1 + log1pT (exp (clampE (litF (-10.0)) (litF 10.0) alphaRaw))
@@ -282,26 +213,18 @@ nqsKernel nSamp _nSteps lamD lrD =
                   vLoc = litF 0.5 * (x * x + y * y) + lam * (x * x * x * x + y * y * y * y)
                in tLoc + vLoc
          in dot ws eLoc
-      initP = forIx @NQSParamIx $ \(IxOrd k) ->
-        select (k .== 0) (litF (-0.5)) (litF 0.08 * randNormal01T (lit 1602) (castT k))
-      initSt = forIx @NQSState $ \(IxPair (IxOrd ch) j) -> select (ch .== 0) (initP ! j) 0
+      mkRand :: forall sh. (IxSet sh) => Int64 -> Tab sh (Expr a)
+      mkRand off = forIx @sh (\ix -> litF 0.08 * randNormal01T (lit 1602) (castT (lit off + ixOrd ix)))
+      p0 = NQSParams (litF (-0.5)) (mkRand 1) (mkRand 65) (mkRand 97)
       stepFn t st =
-        let p = adUnpackTab @NQSParamIx @a nqsTemplate (forIx @NQSParamIx (\j -> st ! IxPair (IxConst 0) j))
-            m = adUnpackTab @NQSParamIx @a nqsTemplate (forIx @NQSParamIx (\j -> st ! IxPair (IxConst 1) j))
-            v = adUnpackTab @NQSParamIx @a nqsTemplate (forIx @NQSParamIx (\j -> st ! IxPair (IxConst 2) j))
-            (ev, g) = valueAndGrad vmcEnergy p
-            (p1, m1, v1) = adAdamUpdateT @a lrD 0.9 0.999 1.0e-8 t p m v g
-            pV = adPackTab @NQSParamIx @a p1
-            mV = adPackTab @NQSParamIx @a m1
-            vV = adPackTab @NQSParamIx @a v1
-            nextSt = forIx @NQSState $ \(IxPair (IxOrd ch) j) ->
-              select (ch .== 0) (pV ! j) (select (ch .== 1) (mV ! j) (vV ! j))
-         in concatTab nextSt (forIx @IxUnit (const ev))
-      (finalSt, _) = iterateSteps @(IxDyn "Steps") @NQSState @IxUnit stepFn initSt
-      e0 = vmcEnergy (adUnpackTab @NQSParamIx @a nqsTemplate initP)
-      pEnd = adUnpackTab @NQSParamIx @a nqsTemplate (forIx @NQSParamIx (\j -> finalSt ! IxPair (IxConst 0) j))
+        let (ev, g) = valueAndGrad vmcEnergy (adamParams st)
+            nextSt = adamStepT @a lrD 0.9 0.999 1.0e-8 t st g
+         in (nextSt, forIx @IxUnit (const ev))
+      (finalSt, _) = iterateWith @(IxDyn "Steps") stepFn (initAdam p0)
+      e0 = vmcEnergy p0
+      pEnd = adamParams finalSt
       eEnd = vmcEnergy pEnd
-   in tabFromList @(IxFin 4) [e0, eEnd, adNormT @a pEnd, litF (fromIntegral nSamp)]
+   in tabFromList @(IxFin 4) [e0, eEnd, l2NormT @a pEnd, litF (fromIntegral nSamp)]
 
 nqsBench :: BenchSpec
 nqsBench =
@@ -317,7 +240,7 @@ nqsBench =
         { bsName = "neural-quantum-state",
           bsGroup = "ml-inference",
           bsDomain = "Quantum Chemistry VMC (Forward Laplacian)",
-          bsFeatures = "forwardLaplacianTab, reverse-over-Laplacian AD, logSumExpIx, log1pT, HKD AD",
+          bsFeatures = "forwardLaplacianTab, reverse-over-Laplacian AD, logSumExpIx, log1pT, Generic AD",
           bsScaleDesc = printf "NSamp=%d, NHid=32 MLP, %d Adam VMC steps" nSamp steps,
           bsEstFlops = estFlops,
           bsEstBytesF64 = memElems * 8.0,
@@ -328,66 +251,32 @@ nqsBench =
         }
 
 --------------------------------------------------------------------------------
--- 17. CheckpointedRNN (Batched O(sqrt T) Scan Checkpointing + rematF + Checkmate)
+-- 17. CheckpointedRNN (Batched O(sqrt T) Scan Checkpointing + remat + Checkmate)
 --------------------------------------------------------------------------------
 
 type RNNSeqIx = IxDyn "Seq"
 
-type RNNParamIx = IxFin 8
-
-type RNNState = IxProd (IxFin 3) RNNParamIx
-
-data RNNInputParams a (f :: K.Type -> K.Type) = RNNInputParams
-  { ripBIn :: !(f (Expr a)),
-    ripBQuad :: !(f (Expr a)),
-    ripBiasH :: !(f (Expr a)),
-    ripGain :: !(f (Expr a))
+data RNNInputParams a = RNNInputParams
+  { ripBIn :: !(Expr a),
+    ripBQuad :: !(Expr a),
+    ripBiasH :: !(Expr a),
+    ripGain :: !(Expr a)
   }
   deriving stock (Generic)
 
-instance FFunctor (RNNInputParams a) where ffmap = ffmapDefault
-
-instance FFoldable (RNNInputParams a) where ffoldMap = ffoldMapDefault
-
-instance FTraversable (RNNInputParams a) where ftraverse = gftraverse
-
-instance FZip (RNNInputParams a) where fzipWith = gfzipWith
-
-data RNNReadoutParams a (f :: K.Type -> K.Type) = RNNReadoutParams
-  { rrpW1 :: !(f (Expr a)),
-    rrpW2 :: !(f (Expr a)),
-    rrpWRes :: !(f (Expr a)),
-    rrpBOut :: !(f (Expr a))
+data RNNReadoutParams a = RNNReadoutParams
+  { rrpW1 :: !(Expr a),
+    rrpW2 :: !(Expr a),
+    rrpWRes :: !(Expr a),
+    rrpBOut :: !(Expr a)
   }
   deriving stock (Generic)
 
-instance FFunctor (RNNReadoutParams a) where ffmap = ffmapDefault
-
-instance FFoldable (RNNReadoutParams a) where ffoldMap = ffoldMapDefault
-
-instance FTraversable (RNNReadoutParams a) where ftraverse = gftraverse
-
-instance FZip (RNNReadoutParams a) where fzipWith = gfzipWith
-
-data RNNParams a (f :: K.Type -> K.Type) = RNNParams
-  { rpInput :: !(RNNInputParams a f),
-    rpReadout :: !(RNNReadoutParams a f)
+data RNNParams a = RNNParams
+  { rpInput :: !(RNNInputParams a),
+    rpReadout :: !(RNNReadoutParams a)
   }
   deriving stock (Generic)
-
-instance FFunctor (RNNParams a) where ffmap = ffmapDefault
-
-instance FFoldable (RNNParams a) where ffoldMap = ffoldMapDefault
-
-instance FTraversable (RNNParams a) where ftraverse = gftraverse
-
-instance FZip (RNNParams a) where fzipWith = gfzipWith
-
-rnnTemplate :: (BenchFloat a) => RNNParams a ADVal
-rnnTemplate =
-  RNNParams
-    (RNNInputParams (ADExpr 0) (ADExpr 0) (ADExpr 0) (ADExpr 0))
-    (RNNReadoutParams (ADExpr 0) (ADExpr 0) (ADExpr 0) (ADExpr 0))
 
 checkpointedRNNKernel ::
   forall a.
@@ -406,38 +295,32 @@ checkpointedRNNKernel seqLen stride _nSteps lrD =
         let u = uSeq ! t
          in litF 0.8 * tanh (litF 0.9 * u) + litF 0.2 * u
       rnnCell hPrev zCur = litF 0.65 * hPrev + litF 0.35 * tanh (litF 0.75 * hPrev + zCur)
-      readoutLayer (RNNReadoutParams (ADExpr w1) (ADExpr w2) (ADExpr wRes) (ADExpr bOut)) hs =
+      readoutLayer (RNNReadoutParams w1 w2 wRes bOut) hs =
         forIx @RNNSeqIx $ \t ->
           let h = hs ! t
               nl = tanh (w1 * h + litF 0.3 * h * h)
            in w2 * nl + wRes * h + bOut
       rnnLossCkpt params =
-        let RNNInputParams (ADExpr bIn) (ADExpr bQuad) (ADExpr biasH) (ADExpr gGain) = rpInput params
+        let RNNInputParams bIn bQuad biasH gGain = rpInput params
             zSeq = checkpointTab $ forIx @RNNSeqIx $ \t ->
               let u = uSeq ! t
                in gGain * tanh (bIn * u + bQuad * u * u + biasH)
             hs = checkpointTab (checkpointScanIx stride 0 zSeq rnnCell)
-            preds = rematF "bench_rnn_readout" (uncurry readoutLayer) (rpReadout params, hs)
+            preds = remat "bench_rnn_readout" (uncurry readoutLayer) (rpReadout params, hs)
          in sumIx @RNNSeqIx (\t -> let d = (preds ! t) - (ySeq ! t) in d * d) * invT
-      initP = tabFromList @RNNParamIx (map litF [0.5, 0.1, 0.0, 0.9, 0.6, 0.8, 0.2, 0.0])
-      initSt = forIx @RNNState $ \(IxPair (IxOrd ch) j) -> select (ch .== 0) (initP ! j) 0
+      p0 =
+        RNNParams
+          (RNNInputParams (litF 0.5) (litF 0.1) (litF 0.0) (litF 0.9))
+          (RNNReadoutParams (litF 0.6) (litF 0.8) (litF 0.2) (litF 0.0))
       stepFn t st =
-        let p = adUnpackTab @RNNParamIx @a rnnTemplate (forIx @RNNParamIx (\j -> st ! IxPair (IxConst 0) j))
-            m = adUnpackTab @RNNParamIx @a rnnTemplate (forIx @RNNParamIx (\j -> st ! IxPair (IxConst 1) j))
-            v = adUnpackTab @RNNParamIx @a rnnTemplate (forIx @RNNParamIx (\j -> st ! IxPair (IxConst 2) j))
-            (lv, g) = valueAndGrad rnnLossCkpt p
-            (p1, m1, v1) = adAdamUpdateT @a lrD 0.9 0.999 1.0e-8 t p m v g
-            pV = adPackTab @RNNParamIx @a p1
-            mV = adPackTab @RNNParamIx @a m1
-            vV = adPackTab @RNNParamIx @a v1
-            nextSt = forIx @RNNState $ \(IxPair (IxOrd ch) j) ->
-              select (ch .== 0) (pV ! j) (select (ch .== 1) (mV ! j) (vV ! j))
-         in concatTab nextSt (forIx @IxUnit (const lv))
-      (finalSt, _) = iterateSteps @(IxDyn "Steps") @RNNState @IxUnit stepFn initSt
-      loss0 = rnnLossCkpt (adUnpackTab @RNNParamIx @a rnnTemplate initP)
-      pEnd = adUnpackTab @RNNParamIx @a rnnTemplate (forIx @RNNParamIx (\j -> finalSt ! IxPair (IxConst 0) j))
+        let (lv, g) = valueAndGrad rnnLossCkpt (adamParams st)
+            nextSt = adamStepT @a lrD 0.9 0.999 1.0e-8 t st g
+         in (nextSt, forIx @IxUnit (const lv))
+      (finalSt, _) = iterateWith @(IxDyn "Steps") stepFn (initAdam p0)
+      loss0 = rnnLossCkpt p0
+      pEnd = adamParams finalSt
       lossEnd = rnnLossCkpt pEnd
-   in tabFromList @(IxFin 4) [loss0, lossEnd, adNormT @a pEnd, litF (fromIntegral seqLen)]
+   in tabFromList @(IxFin 4) [loss0, lossEnd, l2NormT @a pEnd, litF (fromIntegral seqLen)]
 
 checkpointedRNNBench :: BenchSpec
 checkpointedRNNBench =
@@ -453,7 +336,7 @@ checkpointedRNNBench =
         { bsName = "checkpointed-rnn",
           bsGroup = "ml-inference",
           bsDomain = "Sequence AD (Checkpointed BPTT)",
-          bsFeatures = "checkpointScanIx (O(sqrt T)), rematF, checkpointTab, HKD AD, iterateSteps",
+          bsFeatures = "checkpointScanIx (O(sqrt T)), remat, checkpointTab, Generic AD, iterateWith",
           bsScaleDesc = printf "Seq=%d (stride=%d), %d Adam steps" seqLen stride steps,
           bsEstFlops = estFlops,
           bsEstBytesF64 = memElems * 8.0,
@@ -469,38 +352,16 @@ checkpointedRNNBench =
 
 type VIDim = 64
 
--- 64 (mu) + 64 (logDiag) + 64*64 (lower-tri L raw) = 4,224 params
-type VIPhiN = 4224
-
 type VIDimIx = IxFin VIDim
 
 type VISampIx = IxDyn "NSamp"
 
-type VIPhiIx = IxFin VIPhiN
-
-type VIState = IxProd (IxFin 3) VIPhiIx
-
-data VIParams a (f :: K.Type -> K.Type) = VIParams
-  { viMu :: !(f (VectorTab VIDim (Expr a))),
-    viLogDiag :: !(f (VectorTab VIDim (Expr a))),
-    viOffMat :: !(f (MatrixTab VIDim VIDim (Expr a)))
+data VIParams a = VIParams
+  { viMu :: !(VectorTab VIDim (Expr a)),
+    viLogDiag :: !(VectorTab VIDim (Expr a)),
+    viOffMat :: !(MatrixTab VIDim VIDim (Expr a))
   }
   deriving stock (Generic)
-
-instance FFunctor (VIParams a) where ffmap = ffmapDefault
-
-instance FFoldable (VIParams a) where ffoldMap = ffoldMapDefault
-
-instance FTraversable (VIParams a) where ftraverse = gftraverse
-
-instance FZip (VIParams a) where fzipWith = gfzipWith
-
-viTemplate :: (BenchFloat a) => VIParams a ADVal
-viTemplate =
-  VIParams
-    (ADTab (forIx (const 0)))
-    (ADTab (forIx (const 0)))
-    (ADTab (forIx (const 0)))
 
 bayesianVIKernel ::
   forall a.
@@ -517,7 +378,7 @@ bayesianVIKernel nSamp _nSteps lrD =
       nExp = letTab $ forIx @VIDimIx (\(IxOrd j) -> litF 1.5 + litF 0.25 * i64ToF (remT j 8))
       epsMat = letTab $ forIx @(IxProd VISampIx VIDimIx) $ \(IxPair (IxOrd s) (IxOrd j)) ->
         randNormal01T (lit 1801) (castT (s * lit 64 + j))
-      negELBO (VIParams (ADTab mu) (ADTab logD) (ADTab offRaw)) =
+      negELBO (VIParams mu logD offRaw) =
         let lMat = forIx @(IxProd VIDimIx VIDimIx) $ \(IxPair r c) ->
               select (ixOrd r .== ixOrd c) (exp (clampE (litF (-4.0)) (litF 2.0) (logD ! r))) (select (ixOrd r .> ixOrd c) (offRaw ! IxPair r c) 0)
             -- Z = mu + eps * L^T via BLIS/CUDA GEMM!
@@ -531,27 +392,20 @@ bayesianVIKernel nSamp _nSteps lrD =
                in (priorA + y) * z - (priorB + n) * lam - lgammaT (y + 1) + priorA * log priorB - lgammaT priorA
             entropy = sumIx @VIDimIx (\j -> clampE (litF (-4.0)) (litF 2.0) (logD ! j)) + litF (0.5 * 64.0 * (1.0 + log (2.0 * pi)))
          in negate (logJointSum * invS + entropy)
-      initP = forIx @VIPhiIx $ \(IxOrd k) ->
-        select (k .< 64) (litF 0.5) (select (k .< 128) (litF (-1.0)) 0)
-      initSt = forIx @VIState $ \(IxPair (IxOrd ch) j) -> select (ch .== 0) (initP ! j) 0
+      p0 =
+        VIParams
+          (forIx @VIDimIx (const (litF 0.5)))
+          (forIx @VIDimIx (const (litF (-1.0))))
+          (forIx @(IxProd VIDimIx VIDimIx) (const 0))
       stepFn t st =
-        let p = adUnpackTab @VIPhiIx @a viTemplate (forIx @VIPhiIx (\j -> st ! IxPair (IxConst 0) j))
-            m = adUnpackTab @VIPhiIx @a viTemplate (forIx @VIPhiIx (\j -> st ! IxPair (IxConst 1) j))
-            v = adUnpackTab @VIPhiIx @a viTemplate (forIx @VIPhiIx (\j -> st ! IxPair (IxConst 2) j))
-            (lv, g) = valueAndGrad negELBO p
-            (p1, m1, v1) = adAdamUpdateT @a lrD 0.9 0.999 1.0e-8 t p m v g
-            pV = adPackTab @VIPhiIx @a p1
-            mV = adPackTab @VIPhiIx @a m1
-            vV = adPackTab @VIPhiIx @a v1
-            nextSt = forIx @VIState $ \(IxPair (IxOrd ch) j) ->
-              select (ch .== 0) (pV ! j) (select (ch .== 1) (mV ! j) (vV ! j))
-         in concatTab nextSt (forIx @IxUnit (const lv))
-      (finalSt, _) = iterateSteps @(IxDyn "Steps") @VIState @IxUnit stepFn initSt
-      elbo0 = negate (negELBO (adUnpackTab @VIPhiIx @a viTemplate initP))
-      pEnd = adUnpackTab @VIPhiIx @a viTemplate (forIx @VIPhiIx (\j -> finalSt ! IxPair (IxConst 0) j))
+        let (lv, g) = valueAndGrad negELBO (adamParams st)
+            nextSt = adamStepT @a lrD 0.9 0.999 1.0e-8 t st g
+         in (nextSt, forIx @IxUnit (const lv))
+      (finalSt, _) = iterateWith @(IxDyn "Steps") stepFn (initAdam p0)
+      elbo0 = negate (negELBO p0)
+      pEnd@(VIParams muEnd logDEnd _) = adamParams finalSt
       elboEnd = negate (negELBO pEnd)
       -- Exact conjugate posterior mean check using digammaT / trigammaT
-      VIParams (ADTab muEnd) (ADTab logDEnd) _ = pEnd
       meanErr = sqrt (sumIx @VIDimIx (\j -> let exact = digammaT (priorA + (yObs ! j)) - log (priorB + (nExp ! j)); d = (muEnd ! j) - exact in d * d) / litF 64.0)
       varErr = sqrt (sumIx @VIDimIx (\j -> let exactV = trigammaT (priorA + (yObs ! j)); d = exp (litF 2.0 * (logDEnd ! j)) - exactV in d * d) / litF 64.0)
    in tabFromList @(IxFin 4) [elbo0, elboEnd, meanErr, varErr]
