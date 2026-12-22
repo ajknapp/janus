@@ -27,6 +27,7 @@ module Janus.Tensor.Compile.ILP.Phase1
 
     -- * Cospan Context & Helpers (exported for property testing)
     CospanCtx (..),
+    solveCospanTreeWithCtx,
     fgToDagView,
     restrictFusionGraph,
     enumerateBoundaryLayouts,
@@ -42,6 +43,7 @@ import Data.Maybe (isJust, isNothing)
 import qualified Data.Set as Set
 import Janus.Tensor.Compile.Algebra.GraphDecomp
   ( CospanF (..),
+    CospanTree,
     DagView (..),
     RepeatSpec (..),
     cataCospan,
@@ -50,7 +52,8 @@ import Janus.Tensor.Compile.Algebra.GraphDecomp
   )
 import Janus.Tensor.Compile.Cluster (clusterId)
 import Janus.Tensor.Compile.ILP.EdgePrune
-  ( edgeAssocUnpackOk,
+  ( canBatchScalarRedPair,
+    edgeAssocUnpackOk,
     isRowLocalEdge,
     matchPurePermNDNode,
     separatorLayoutsFor,
@@ -100,7 +103,17 @@ data CospanCtx = CospanCtx
 solvePhase1Fusion :: ILPPhase1Config -> FusionGraph -> Either String Phase1Solution
 solvePhase1Fusion cfg fg =
   let tree = decomposeDag defaultDecompConfig (fgToDagView cfg fg)
-   in cataCospan (cospanAlg cfg fg) tree (CospanCtx 0 IS.empty IS.empty IM.empty)
+   in solveCospanTreeWithCtx cfg fg tree (CospanCtx 0 IS.empty IS.empty IM.empty)
+
+-- | Interpret an explicit 'CospanTree' under a given 'CospanCtx' (used by
+-- 'solvePhase1Fusion' and property tests of nested cospan invariants).
+solveCospanTreeWithCtx ::
+  ILPPhase1Config ->
+  FusionGraph ->
+  CospanTree Int [Int] ->
+  CospanCtx ->
+  Either String Phase1Solution
+solveCospanTreeWithCtx cfg fg = cataCospan (cospanAlg cfg fg)
 
 mergePhase1Solutions :: FusionGraph -> [Phase1Solution] -> Either String Phase1Solution
 mergePhase1Solutions fg sols = do
@@ -193,18 +206,7 @@ fgToDagView cfg fg =
         | not (p1EnableHorizontal cfg) = False
         | otherwise = case (IM.lookup a nodeMap, IM.lookup b nodeMap) of
             (Just na, Just nb) ->
-              let bothBatchableScalarRed =
-                    fgnKind na == NKFor
-                      && fgnKind nb == NKFor
-                      && fgnNumElems na == 1
-                      && fgnNumElems nb == 1
-                      && fgnHasReduce na
-                      && fgnHasReduce nb
-                      && not (fgnHasWhile na)
-                      && not (fgnHasWhile nb)
-                      && case (fgnReduceDim na, fgnReduceDim nb) of
-                        (Just d1, Just d2) -> d1 == d2 && d1 >= 1024
-                        _ -> False
+              let bothBatchableScalarRed = canBatchScalarRedPair 1024 na nb
                   sharedHighBw =
                     any isHighBwInput (IS.toList (IS.intersection (IM.findWithDefault IS.empty a inInputsOf) (IM.findWithDefault IS.empty b inInputsOf)))
                in horizEligible na
@@ -307,7 +309,9 @@ restrictFusionGraph fg keepNodes ctx =
               else n1
       subNodes = IM.mapWithKey adjustNode (IM.filterWithKey (\k _ -> IS.member k keepSet) (fgNodes fg))
       subEdges =
-        [ e
+        [ if IS.member (fgeSrc e) promotedInputs
+            then e {fgeCanCluster = False, fgeCanInline = False}
+            else e
           | e <- fgEdges fg,
             IS.member (fgeSrc e) keepSet,
             IS.member (fgeDst e) keepSet,
@@ -398,22 +402,28 @@ cospanAlg cfg fg = \case
           let layVec = [IM.lookup s sigma | s <- entryB]
               pinFrom bs = IM.fromList [(b, l) | (b, Just l) <- zip bs layVec]
               outerPin = ccPinnedLayouts ctx
+              outerExtraRoots = ccExtraRoots ctx
               pinPref = IM.union outerPin (pinFrom entryB)
-              pinMid0 = IM.unions [outerPin, pinFrom entryB, pinFrom exitB]
               pinSuff = IM.union outerPin (pinFrom lastB)
-          solPref <- evalPref (ctx {ccExtraRoots = IS.unions [IS.fromList entryB, invSet, ccExtraRoots ctx], ccPinnedLayouts = pinPref})
+              mkRepeatBlockFg cb bSet inB outB =
+                let pinB = IM.unions [outerPin, pinFrom inB, pinFrom outB]
+                    keep = IS.unions [bSet, IS.fromList inB, invSet, portsFor bSet]
+                    nodesList = [v | v <- allFgIds, IS.member v keep]
+                    bCtx =
+                      CospanCtx
+                        { ccCidBase = cb,
+                          ccPromotedInputs = IS.unions [IS.fromList inB, invSet, ccPromotedInputs ctx],
+                          ccExtraRoots = IS.union (IS.fromList outB) outerExtraRoots,
+                          ccPinnedLayouts = pinB
+                        }
+                 in (bCtx, restrictFusionGraph fg nodesList bCtx, pinB)
+          solPref <- evalPref (ctx {ccExtraRoots = IS.unions [IS.fromList entryB, invSet, outerExtraRoots], ccPinnedLayouts = pinPref})
           let cb0 = nextClusterIdBase (ccCidBase ctx) solPref
               canonSet = IS.fromList (rsCanonNodes rSpec)
-              canonKeep = IS.unions [canonSet, IS.fromList entryB, invSet, portsFor canonSet]
-              canonNodesList = [v | v <- allFgIds, IS.member v canonKeep]
-              canonCtx =
-                CospanCtx
-                  { ccCidBase = cb0,
-                    ccPromotedInputs = IS.unions [IS.fromList entryB, invSet, ccPromotedInputs ctx],
-                    ccExtraRoots = IS.fromList exitB,
-                    ccPinnedLayouts = pinMid0
-                  }
-              canonFg = restrictFusionGraph fg canonNodesList canonCtx
+              (canonCtx, canonFg, pinMid0) = mkRepeatBlockFg cb0 canonSet entryB exitB
+              canonInLays = [IM.lookup e pinMid0 | e <- entryB]
+              canonOutLays = [IM.lookup e pinMid0 | e <- exitB]
+              canonHasOuterRoot = not (IS.null (IS.intersection canonSet outerExtraRoots))
               blockMapsTail = drop 1 (rsBlockMaps rSpec)
               blockNodesTail = drop 1 (rsBlockNodes rSpec)
           midSols <-
@@ -426,20 +436,18 @@ cospanAlg cfg fg = \case
                       let bSet = IS.fromList bNodes
                           inB = prevOutB
                           outB = [IM.findWithDefault s s phi | s <- exitB]
-                          bKeep = IS.unions [bSet, IS.fromList inB, invSet, portsFor bSet]
-                          bNodesList = [v | v <- allFgIds, IS.member v bKeep]
-                          bCtx =
-                            CospanCtx
-                              { ccCidBase = cb,
-                                ccPromotedInputs = IS.unions [IS.fromList inB, invSet, ccPromotedInputs ctx],
-                                ccExtraRoots = IS.fromList outB,
-                                ccPinnedLayouts = IM.unions [outerPin, pinFrom inB, pinFrom outB]
-                              }
-                          bFg = restrictFusionGraph fg bNodesList bCtx
-                          decB = transportPhase1Decoded canonFg bFg phi decMid0
-                      solB <- case decodePhase1Solution cfg cb bFg decB of
-                        Right s -> pure s
-                        Left _ -> solvePhase1Single cfg cb bFg
+                          (_, bFg, pinB) = mkRepeatBlockFg cb bSet inB outB
+                          pinsMatch =
+                            [IM.lookup b pinB | b <- inB] == canonInLays
+                              && [IM.lookup b pinB | b <- outB] == canonOutLays
+                              && not canonHasOuterRoot
+                              && IS.null (IS.intersection bSet outerExtraRoots)
+                      solB <-
+                        if pinsMatch
+                          then case decodePhase1Solution cfg cb bFg (transportPhase1Decoded canonFg bFg phi decMid0) of
+                            Right s -> pure s
+                            Left _ -> solvePhase1Single cfg cb bFg
+                          else solvePhase1Single cfg cb bFg
                       (solB :) <$> transportBlocks (nextClusterIdBase cb solB) outB rest
                 solRest <- transportBlocks (nextClusterIdBase cb0 solMid0) exitB (zip blockMapsTail blockNodesTail)
                 pure (solMid0 : solRest)

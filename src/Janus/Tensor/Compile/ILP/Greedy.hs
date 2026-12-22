@@ -1,5 +1,6 @@
 {-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE DerivingStrategies #-}
+{-# LANGUAGE GADTs #-}
 
 -- | Unified deterministic zero-solver greedy Phase-1 fusion planner driving
 -- BOTH 'ILPTierGreedy' ('solvePhase1Greedy') and the guaranteed-feasible primal
@@ -22,12 +23,14 @@ import qualified Data.Map.Strict as Map
 import Data.Maybe (isNothing)
 import qualified Data.Set as Set
 import Janus.Tensor.Compile.Algebra.GraphUtil (kahnTopoSort)
-import Janus.Tensor.Compile.FusionAlgebra (AnchorCap (..))
+import Janus.Tensor.Compile.FusionAlgebra (AnchorCap (..), defaultRowLocalBudget)
+import Janus.Tensor.Compile.ILP.Cost (ILPCostModel (..), evalSIxSafe)
 import Janus.Tensor.Compile.ILP.EdgePrune
   ( EdgePruneResult (..),
     Phase1CostEnv (..),
     analyzeEdgePrune,
     buildPhase1CostEnv,
+    isBatchableScalarRedNode,
     matchPurePermNDNode,
   )
 import Janus.Tensor.Compile.ILP.FusionGraph
@@ -38,13 +41,15 @@ import Janus.Tensor.Compile.ILP.FusionGraph
     NodeKind (..),
     Phase1Decoded (..),
     Phase1Solution (..),
-    fgInEdges,
+    fgExecPreds,
     fgOutEdges,
     isForcedManifestNode,
     isSingletonNodeKind,
     nodeAnchorCap,
   )
 import Janus.Tensor.Compile.ILP.Reconstruct (decodePhase1Solution)
+import Janus.Tensor.Compile.Layout (layoutIsRowMajor)
+import Janus.Tensor.Index (SIx (..), SomeSIx (..))
 
 data GreedyDecisions = GreedyDecisions
   { gdInlinedNodes :: !IS.IntSet,
@@ -96,25 +101,13 @@ computeQuotientRanks fg inlinedViews repOf estPiOf lstPiOf =
           IM.empty
           nodes
       qReps = IM.keys compMembers
-      directExecPredReps r startNid = go IS.empty [startNid]
-        where
-          go !acc [] = acc
-          go !acc (cur : qs) =
-            let (acc', more) =
-                  foldl'
-                    ( \(s, m) e ->
-                        let u = fgeSrc e
-                         in if IS.member u inlinedViews
-                              then (s, u : m)
-                              else
-                                let sr = repOf u
-                                 in if sr /= r && maybe False (\sn -> fgnKind sn /= NKInput) (IM.lookup u nodeMap)
-                                      then (IS.insert sr s, m)
-                                      else (s, m)
-                    )
-                    (acc, [])
-                    (fgInEdges fg cur)
-             in go acc' (more <> qs)
+      directExecPredReps r startNid =
+        IS.map repOf $
+          fgExecPreds
+            fg
+            (\u _ -> IS.member u inlinedViews)
+            (\u -> repOf u /= r && maybe False (\sn -> fgnKind sn /= NKInput) (IM.lookup u nodeMap))
+            startNid
       qPredsMap =
         IM.fromList
           [ ( r,
@@ -238,12 +231,26 @@ computeGreedyDecisions cfg fg pce epr allowedX allowedR allowedH estPiOf lstPiOf
           nodes
       fusedSrcs = IS.fromList [u | (u, _) <- Set.toList fusedEdges]
 
-      -- 3. Linear single-consumer row-local chains gated on rank feasibility.
+      -- 3. Linear single-consumer row-local chains gated on rank feasibility,
+      --    row-local layout compatibility, cluster size, and the 32 KiB L1/smem budget.
       vertNodes = IS.fromList (concat [[u, v] | (u, v) <- Set.toList fusedEdges])
+      align8 x = ((x + 7) `div` 8) * 8
+      rowBytesOf :: Int -> Int
+      rowBytesOf nid = case IM.lookup nid nodeMap of
+        Just nd -> case fgnShape nd of
+          SomeSIx (SIxProd _ iSh) -> align8 (evalSIxSafe (icDefaultDynExtent (p1CostModel cfg)) (fgDimEnv fg) iSh * fgnElemBytes nd)
+          _ -> 0
+        Nothing -> 0
+      rowMajorHintOk nid = case IM.lookup nid nodeMap of
+        Just nd -> maybe True (layoutIsRowMajor (length (fgnDims nd))) (fgnLayoutHint nd)
+        Nothing -> False
       rowLocalEdges =
-        let step (acc, usedDst) e =
+        let step (acc, usedDst, rlBytesMap, rlSzMap) e =
               let u = fgeSrc e
                   v = fgeDst e
+                  rbU = rowBytesOf u
+                  chainBytes = IM.findWithDefault 0 u rlBytesMap + rbU
+                  chainSz = IM.findWithDefault 1 u rlSzMap + 1
                in if epIsRowLocalCand epr e
                     && not (IS.member u rootIds)
                     && not (IS.member u inlinedViews)
@@ -251,16 +258,26 @@ computeGreedyDecisions cfg fg pce epr allowedX allowedR allowedH estPiOf lstPiOf
                     && not (IS.member u vertNodes)
                     && not (IS.member v vertNodes)
                     && not (IS.member v usedDst)
+                    && rowMajorHintOk u
+                    && rowMajorHintOk v
+                    && chainBytes <= defaultRowLocalBudget
+                    && chainSz <= maxSz
                     && length (fgOutEdges fg u) == 1
                     && max (estPiOf u) (estPiOf v) <= min (lstPiOf u) (lstPiOf v)
                     then
                       let acc' = Set.insert (u, v) acc
                           repTmp = buildRepMap nodes (Set.toList fusedEdges <> Set.toList acc')
                        in case computeQuotientRanks fg inlinedViews repTmp estPiOf lstPiOf of
-                            Just _ -> (acc', IS.insert v usedDst)
-                            Nothing -> (acc, usedDst)
-                    else (acc, usedDst)
-         in fst (foldl' step (Set.empty, IS.empty) edges)
+                            Just _ ->
+                              ( acc',
+                                IS.insert v usedDst,
+                                IM.insert v chainBytes rlBytesMap,
+                                IM.insert v chainSz rlSzMap
+                              )
+                            Nothing -> (acc, usedDst, rlBytesMap, rlSzMap)
+                    else (acc, usedDst, rlBytesMap, rlSzMap)
+            (rlRes, _, _, _) = foldl' step (Set.empty, IS.empty, IM.empty, IM.empty) edges
+         in rlRes
       rlBlockedNodes = IS.fromList (concat [[u, v] | (u, v) <- Set.toList rowLocalEdges])
 
       -- 4. Optional equal-rank shared-input horizontal fusion honoring
@@ -428,14 +445,6 @@ computeGreedyHorizPairs cfg fg inlinedSet repOf repRanks estPiOf lstPiOf allowed
           )
           IM.empty
           edges
-      isBatchableScalarRedNode n =
-        fgnKind n == NKFor
-          && fgnNumElems n == 1
-          && fgnHasReduce n
-          && not (fgnHasST n)
-          && not (fgnHasWhile n)
-          && maybe False (>= 32) (fgnReduceDim n)
-          && isNothing (matchPurePermNDNode n)
       isHorizEligible r mems =
         not (null mems)
           && IM.member r repRanks
@@ -451,7 +460,7 @@ computeGreedyHorizPairs cfg fg inlinedSet repOf repRanks estPiOf lstPiOf allowed
                        Nothing -> False
                  )
                  mems
-                 || (length mems == 1 && all (\nid -> maybe False isBatchableScalarRedNode (IM.lookup nid nodeMap)) mems)
+                 || (length mems == 1 && all (\nid -> maybe False (isBatchableScalarRedNode 32) (IM.lookup nid nodeMap)) mems)
              )
       buckets =
         foldl'
@@ -498,7 +507,8 @@ computeGreedyHorizPairs cfg fg inlinedSet repOf repRanks estPiOf lstPiOf allowed
                 | (gMems, _, _, _, _) <- finalGroups,
                   a <- gMems,
                   b <- gMems,
-                  a < b
+                  a < b,
+                  repOf a /= repOf b
               ]
    in Set.unions (map mergeBucket (Map.toList buckets))
 

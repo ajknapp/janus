@@ -65,6 +65,7 @@ import Janus.Tensor.Compile.Cluster
     clusterDeps,
     clusterExtraScratchBytes,
     clusterId,
+    clusterIsEffectful,
     clusterManifestOutputs,
     clusterRawDeps,
   )
@@ -206,11 +207,13 @@ data Phase2Result = Phase2Result
 -- * 'cdeRaw': true read-after-write data dependencies (producer -> consumer).
 -- * 'cdeWar': write-after-read anti-dependencies (reader -> next in-place writer).
 -- * 'cdeWaw': write-after-write output dependencies (writer -> next in-place writer).
--- * 'cdeAll': deduplicated union of RAW, WAR, and WAW edges.
+-- * 'cdeEffect': strict sequential ordering between effectful clusters.
+-- * 'cdeAll': deduplicated union of RAW, WAR, WAW, and effectful edges.
 data ClusterDepEdges = ClusterDepEdges
   { cdeRaw :: ![(Int, Int)],
     cdeWar :: ![(Int, Int)],
     cdeWaw :: ![(Int, Int)],
+    cdeEffect :: ![(Int, Int)],
     cdeAll :: ![(Int, Int)]
   }
   deriving stock (Eq, Ord, Show)
@@ -320,11 +323,14 @@ refineWavesMinPeak layouts layoutDims outputDigs aliases ordered maxW wave0 =
       indexed = zip [0 :: Int ..] ordered
       resolveC = resolveCanonDigest aliases
       outCanon = Set.map resolveC outputDigs
-      -- cdeAll already includes exact version-aware RAW, WAR, and WAW edges.
-      allPairs = cdeAll (buildClusterHazardEdges aliases (: []) ordered)
-      -- Preserve exact pointwise-same-wave edges (inc = 0) vs hard edges (inc = 1)
+      -- cdeAll includes exact version-aware RAW, WAR, WAW, and effectful edges.
+      hazards = buildClusterHazardEdges aliases (: []) ordered
+      effSet = Set.fromList (cdeEffect hazards)
+      allPairs = cdeAll hazards
+      -- Preserve exact pointwise-same-wave edges (inc = 0) vs hard edges (inc = 1);
+      -- effectful ordering edges always require strictly separate waves (inc = 1).
       precEdges =
-        [ (u, v, if (wave0 IM.! v) == (wave0 IM.! u) then 0 else 1)
+        [ (u, v, if not (Set.member (u, v) effSet) && (wave0 IM.! v) == (wave0 IM.! u) then 0 else 1)
           | (u, v) <- allPairs
         ]
       outPrec = foldl' (\m (u, v, inc) -> IM.insertWith (++) u [(v, inc)] m) IM.empty precEdges
@@ -818,11 +824,14 @@ buildClusterHazardEdges aliases getClusters items =
               | ws <- Map.elems writersByCanon,
                 IS.size ws >= 2
             ]
+      effIdxs = [idx | (idx, item) <- indexed, any clusterIsEffectful (getClusters item)]
+      effEs = dedupEdges (zip effIdxs (drop 1 effIdxs))
    in ClusterDepEdges
         { cdeRaw = rawEs,
           cdeWar = warEs,
           cdeWaw = wawEs,
-          cdeAll = dedupEdges (rawEs <> warEs <> wawEs)
+          cdeEffect = effEs,
+          cdeAll = dedupEdges (rawEs <> warEs <> wawEs <> effEs)
         }
 
 -- | Convenience projection returning the union of RAW, WAR, and WAW edges.
@@ -1547,6 +1556,100 @@ solveMacroMilpCore enableReuse mHintOrder solverCfg n edges buffers extraArr upp
                     Left _ -> Nothing
                     Right mOrd -> mOrd
 
+-- | Just-in-time greedy priority-queue heuristic minimizing net live-memory
+-- delta @(outBytes - freedBytes)@ at each step, breaking ties by earliest LST.
+jitMinPeakMacroOrder :: Int -> [(Int, Int)] -> [MacroBuf] -> IM.IntMap Double -> [Int]
+jitMinPeakMacroOrder m edges bufs extraArr =
+  let emptyAdj = IM.fromList [(i, IS.empty) | i <- [0 .. m - 1]]
+      outAdj = foldl' (\mp (u, v) -> IM.insertWith IS.union u (IS.singleton v) mp) emptyAdj edges
+      inDeg0 =
+        foldl'
+          (\mp (_, v) -> IM.insertWith (+) v (1 :: Int) mp)
+          (IM.fromList [(i, 0 :: Int) | i <- [0 .. m - 1]])
+          edges
+      descMap = computeReachability m outAdj
+      lstOf c = m - 1 - IS.size (descMap IM.! c)
+      outBytesOf =
+        foldl'
+          (\acc b -> case mbProd b of Just u -> IM.insertWith (+) u (mbSizeBytes b) acc; Nothing -> acc)
+          IM.empty
+          bufs
+      consOf =
+        foldl'
+          ( \acc b ->
+              if mbPinned b || null (mbCons b)
+                then acc
+                else foldl' (\a v -> IM.insertWith (++) v [(IS.fromList (mbCons b), mbSizeBytes b)] a) acc (mbCons b)
+          )
+          IM.empty
+          bufs
+      ready0 = IS.fromList [i | i <- [0 .. m - 1], IM.findWithDefault 0 i inDeg0 == 0]
+      go !done !inDeg !ready
+        | IS.null ready = []
+        | otherwise =
+            let score c =
+                  let doneC = IS.insert c done
+                      freed =
+                        sum
+                          [ sz
+                            | (cSet, sz) <- IM.findWithDefault [] c consOf,
+                              IS.null (IS.difference cSet doneC)
+                          ]
+                      outB = IM.findWithDefault 0 c outBytesOf
+                      exB = round (IM.findWithDefault 0.0 c extraArr) :: Int
+                   in (outB - freed, lstOf c, exB, c)
+                bestC = minimumBy (comparing score) (IS.toList ready)
+                done' = IS.insert bestC done
+                ready1 = IS.delete bestC ready
+                (inDeg', ready2) =
+                  IS.foldl'
+                    ( \(idM, rS) w ->
+                        let d' = IM.findWithDefault 1 w idM - 1
+                            idM' = IM.insert w d' idM
+                            rS' = if d' == 0 then IS.insert w rS else rS
+                         in (idM', rS')
+                    )
+                    (inDeg, ready1)
+                    (IM.findWithDefault IS.empty bestC outAdj)
+             in bestC : go done' inDeg' ready2
+   in go IS.empty inDeg0 ready0
+
+-- | Evaluate @(peakKiB, reuseByteSteps)@ for a macro-node schedule.
+evalMacroOrderMetrics :: [Int] -> [MacroBuf] -> IM.IntMap Double -> (Double, Int)
+evalMacroOrderMetrics ordIdxs bufs exMap =
+  let n = length ordIdxs
+      stepOf = IM.fromList [(mi, s) | (s, mi) <- zip [0 :: Int ..] ordIdxs]
+      spanOf b =
+        let tu = maybe 0 (stepOf IM.!) (mbProd b)
+            lastC =
+              if mbPinned b
+                then n - 1
+                else case mbCons b of
+                  [] -> tu
+                  cs -> maximum (map (stepOf IM.!) cs)
+         in (tu, lastC)
+      spans = [(spanOf b, mbSizeBytes b) | b <- bufs]
+      pk =
+        maximum $
+          0.0
+            : [ let liveKiB =
+                      sum
+                        [ fromIntegral sz / 1024.0
+                          | ((tu, lastC), sz) <- spans,
+                            t >= tu && t <= lastC
+                        ]
+                    exKiB =
+                      sum
+                        [ IM.findWithDefault 0.0 c exMap / 1024.0
+                          | c <- ordIdxs,
+                            stepOf IM.! c == t
+                        ]
+                 in liveKiB + exKiB
+                | t <- [0 .. n - 1]
+              ]
+      reuse = sum [sz * max 1 (lastC - tu + 1) | ((tu, lastC), sz) <- spans]
+   in (pk, reuse)
+
 solveMacroSchedule ::
   Phase2Config ->
   (Digest -> Int -> Int -> Int) ->
@@ -1620,107 +1723,14 @@ solveMacroSchedule p2Cfg bufSz solverCfg outputDigs aliases extConsumed macros
             IM.fromList
               [(i, fromIntegral (snExtraAtExec (mArr IM.! i)) :: Double) | i <- [0 .. m - 1]]
           baseGreedy = greedyMinPeakOrder macroGraph
-          jitOrder =
-            let emptyAdj = IM.fromList [(i, IS.empty) | i <- [0 .. m - 1]]
-                outAdj = foldl' (\mp (u, v) -> IM.insertWith IS.union u (IS.singleton v) mp) emptyAdj edges
-                inDeg0 =
-                  foldl'
-                    (\mp (_, v) -> IM.insertWith (+) v (1 :: Int) mp)
-                    (IM.fromList [(i, 0 :: Int) | i <- [0 .. m - 1]])
-                    edges
-                descMap = computeReachability m outAdj
-                lstOf c = m - 1 - IS.size (descMap IM.! c)
-                outBytesOf =
-                  foldl'
-                    (\acc b -> case mbProd b of Just u -> IM.insertWith (+) u (mbSizeBytes b) acc; Nothing -> acc)
-                    IM.empty
-                    globalBufs
-                consOf =
-                  foldl'
-                    ( \acc b ->
-                        if mbPinned b || null (mbCons b)
-                          then acc
-                          else foldl' (\a v -> IM.insertWith (++) v [(IS.fromList (mbCons b), mbSizeBytes b)] a) acc (mbCons b)
-                    )
-                    IM.empty
-                    globalBufs
-                ready0 = IS.fromList [i | i <- [0 .. m - 1], IM.findWithDefault 0 i inDeg0 == 0]
-                go !done !inDeg !ready
-                  | IS.null ready = []
-                  | otherwise =
-                      let score c =
-                            let doneC = IS.insert c done
-                                freed =
-                                  sum
-                                    [ sz
-                                      | (cSet, sz) <- IM.findWithDefault [] c consOf,
-                                        IS.null (IS.difference cSet doneC)
-                                    ]
-                                outB = IM.findWithDefault 0 c outBytesOf
-                                exB = round (IM.findWithDefault 0.0 c extraArr) :: Int
-                             in (outB - freed, lstOf c, exB, c)
-                          bestC = minimumBy (comparing score) (IS.toList ready)
-                          done' = IS.insert bestC done
-                          ready1 = IS.delete bestC ready
-                          (inDeg', ready2) =
-                            IS.foldl'
-                              ( \(idM, rS) w ->
-                                  let d' = IM.findWithDefault 1 w idM - 1
-                                      idM' = IM.insert w d' idM
-                                      rS' = if d' == 0 then IS.insert w rS else rS
-                                   in (idM', rS')
-                              )
-                              (inDeg, ready1)
-                              (IM.findWithDefault IS.empty bestC outAdj)
-                       in bestC : go done' inDeg' ready2
-             in go IS.empty inDeg0 ready0
-          (pkG, ruG) = evalOrderMetrics baseGreedy globalBufs extraArr
-          (pkJ, ruJ) = evalOrderMetrics jitOrder globalBufs extraArr
+          jitOrder = jitMinPeakMacroOrder m edges globalBufs extraArr
+          (pkG, ruG) = evalMacroOrderMetrics baseGreedy globalBufs extraArr
+          (pkJ, ruJ) = evalMacroOrderMetrics jitOrder globalBufs extraArr
           baseMacroIdxs =
             if pkJ < pkG - 1.0e-6 || (abs (pkJ - pkG) <= 1.0e-6 && ruJ < ruG)
               then jitOrder
               else baseGreedy
-          evalOrderMetrics ordIdxs bufs exMap =
-            let n = length ordIdxs
-                stepOf = IM.fromList [(mi, s) | (s, mi) <- zip [0 :: Int ..] ordIdxs]
-                pk =
-                  maximum $
-                    0.0
-                      : [ let liveKiB =
-                                sum
-                                  [ fromIntegral (mbSizeBytes b) / 1024.0
-                                    | b <- bufs,
-                                      let tu = maybe 0 (stepOf IM.!) (mbProd b),
-                                      let lastC =
-                                            if mbPinned b
-                                              then n - 1
-                                              else case mbCons b of
-                                                [] -> tu
-                                                cs -> maximum (map (stepOf IM.!) cs),
-                                      t >= tu && t <= lastC
-                                  ]
-                              exKiB =
-                                sum
-                                  [ IM.findWithDefault 0.0 c exMap / 1024.0
-                                    | c <- ordIdxs,
-                                      stepOf IM.! c == t
-                                  ]
-                           in liveKiB + exKiB
-                          | t <- [0 .. n - 1]
-                        ]
-                reuse =
-                  sum
-                    [ mbSizeBytes b * max 1 (lastC - tu + 1)
-                      | b <- bufs,
-                        let tu = maybe 0 (stepOf IM.!) (mbProd b),
-                        let lastC =
-                              if mbPinned b
-                                then n - 1
-                                else case mbCons b of
-                                  [] -> tu
-                                  cs -> maximum (map (stepOf IM.!) cs)
-                    ]
-             in (pk, reuse)
+          evalOrderMetrics = evalMacroOrderMetrics
           enableReuse = p2EnableReuseTieBreak p2Cfg
           oiMaxStates = p2OrderIdealMaxStates p2Cfg
           solveMacroOI nLoc esLoc bufsLoc exLoc ubKiB =

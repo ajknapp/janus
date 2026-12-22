@@ -17,6 +17,7 @@ module Janus.Tensor.Compile.ILP.Reconstruct
   ( decodePhase1Solution,
     reconstructClusters,
     countDigestRefsInSTStmts,
+    patchKernelPrimScratch,
   )
 where
 
@@ -78,7 +79,7 @@ import Janus.Tensor.Compile.FusionAlgebra
     materializeRowLocalCluster,
     validatePartition,
   )
-import Janus.Tensor.Compile.ILP.Cost (ixIsSimpleVar)
+import Janus.Tensor.Compile.ILP.Cost (evalSIxSafe, ixIsSimpleVar)
 import Janus.Tensor.Compile.ILP.FusionGraph
   ( ContractTreeCandidate (..),
     DomainKey (..),
@@ -94,7 +95,7 @@ import Janus.Tensor.Compile.ILP.FusionGraph
     ZeroCopyTranspose (..),
     anchorsCanCoexist,
     fgComputeReachability,
-    fgInEdges,
+    fgExecPreds,
     fgnWorkElems,
     isSingletonNodeKind,
     nodeAnchorCap,
@@ -104,6 +105,7 @@ import Janus.Tensor.Compile.Layout
     layoutIsRowMajor,
     layoutPhysicalSize,
   )
+import Janus.Tensor.Compile.Liveness (lookupDigestLayout)
 import Janus.Tensor.Compile.Schedule
   ( align64,
     assocScanCPUScratchBytes,
@@ -183,7 +185,7 @@ import Janus.Tensor.IR
     sinkNode,
     tryCloseNode,
   )
-import Janus.Tensor.Index (IxMorph (..), SIx (..), SomeSIx (..), eqSIx, sixEvalSize)
+import Janus.Tensor.Index (IxMorph (..), SIx (..), SomeSIx (..), eqSIx)
 import Janus.Tensor.Subst (substDualSc, substSingleIx, substSingleIxInIx)
 
 --------------------------------------------------------------------------------
@@ -306,9 +308,15 @@ decodePhase1Solution cfg cidBase fg dec = do
       clustersAU = applyAssocUnpack nodeMap aliasesTr directOutDigSet (pdAssocUnpackEdges dec) clustersTr
       aliasesFinal = applySTHandoffs nodeMap aliasesTr directOutDigSet (pdSTHandoffs dec) clustersAU
       clusters = pruneDeadClusterManifests aliasesFinal directOutDigSet clustersAU
+      promotedInputs =
+        Set.fromList
+          [ resolveDigestKey aliasesFinal (fgnDigest n)
+            | n <- IM.elems nodeMap,
+              fgnKind n == NKInput
+          ]
       written = Set.fromList [resolveDigestKey aliasesFinal d | cl <- clusters, (d, _, _) <- clusterManifestOutputs cl]
       needed = Set.unions [clusterDeps aliasesFinal cl | cl <- clusters]
-      missing = Set.difference needed written
+      missing = Set.difference needed (Set.union written promotedInputs)
       (chosenLayouts, chosenDims) = collectChosenLayouts aliasesFinal written (pdChosenLayoutsList dec) zcTrLayoutEntries
       clustersPatched = map (patchKernelPrimScratch aliasesFinal chosenLayouts chosenDims) clusters
       estTotalFlops = sum (map nodeFlops (IM.elems (fgNodes fg)))
@@ -353,7 +361,7 @@ applyRootDPS nodeMap baseAliases specs cls0 =
           let rDig = resolveDigestKey baseAliases (fgnDigest rNode)
               rEB = fgnElemBytes rNode
               allDepsOther cid = Set.unions [clusterDeps baseAliases c | c <- cls, clusterId c /= cid]
-           in case [c | c <- cls, [(d, _, _)] <- [clusterManifestOutputs c], resolveDigestKey baseAliases d == rDig] of
+           in case [c | c@ClusterFor {} <- cls, [(d, _, _)] <- [clusterManifestOutputs c], resolveDigestKey baseAliases d == rDig] of
                 [cl]
                   | not (Set.member rDig (allDepsOther (clusterId cl))) ->
                       let cls' = filter (\c -> clusterId c /= clusterId cl) cls
@@ -494,10 +502,9 @@ patchKernelPrimScratch aliasesFinal chosenLayouts chosenDims = \case
   cl -> cl
   where
     customCanonicalElems d =
-      let d' = resolveDigestKey aliasesFinal d
-       in case (Map.lookup d' chosenLayouts, Map.lookup d' chosenDims) of
-            (Just lay, Just ds) | not (layoutIsRowMajor (length ds) lay) -> Just (product ds)
-            _ -> Nothing
+      case lookupDigestLayout aliasesFinal chosenLayouts chosenDims d of
+        Just (lay, ds) | not (layoutIsRowMajor (length ds) lay) -> Just (product ds)
+        _ -> Nothing
     argsStageBytes :: IM.IntMap SomeKernelArgPrologue -> Int -> HNodeArgs VoidS specs -> Int
     argsStageBytes _ _ HNNil = 0
     argsStageBytes argProls idx (HNCons (argN :: RawNode VoidS sh b) rest) =
@@ -615,21 +622,7 @@ reconstructClusters cfg cidBase fg dec chosenContractCtc nodeFlops = do
             ]
 
       execPredsOf :: Int -> IS.IntSet
-      execPredsOf startDst = go IS.empty [startDst]
-        where
-          go !vis [] = vis
-          go !vis (cur : qs) =
-            let (directExec, inlSrcs) =
-                  foldl'
-                    ( \(exA, inlA) e ->
-                        let u = fgeSrc e
-                         in if isInlined u cur
-                              then (exA, u : inlA)
-                              else if IS.member u executedSet then (IS.insert u exA, inlA) else (exA, inlA)
-                    )
-                    (vis, [])
-                    (fgInEdges fg cur)
-             in go directExec (inlSrcs <> qs)
+      execPredsOf = fgExecPreds fg isInlined (`IS.member` executedSet)
 
       execDag :: DAGAdj
       execDag =
@@ -998,8 +991,8 @@ reconstructClusters cfg cidBase fg dec chosenContractCtc nodeFlops = do
                 cid0 <- allocCid
                 let mRL =
                       extendScopeTo emptyScope freshBase $ \(sc0 :: Scope l) ->
-                        let oDim = sixEvalSize (fgDimEnv fg) outerSh
-                            iDim = sixEvalSize (fgDimEnv fg) innerSh
+                        let oDim = evalSIxSafe 64 (fgDimEnv fg) outerSh
+                            iDim = evalSIxSafe 64 (fgDimEnv fg) innerSh
                             buildStage stIds = do
                               scA <- gets id
                               let (lv, scB) = unsafeFreshBinderIn scA

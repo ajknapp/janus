@@ -35,6 +35,7 @@ module Janus.Tensor.Compile.ILP.FusionGraph
     fgInEdges,
     rebuildFusionGraphAdj,
     fgComputeReachability,
+    fgExecPreds,
     isForcedManifestNode,
     isSingletonNodeKind,
     nodeAnchorCap,
@@ -371,6 +372,37 @@ fgComputeReachability fg =
   let nodeIds = IM.keys (fgNodes fg)
       outSets = IM.map (IS.fromList . map fgeDst) (fgOutAdj fg)
    in dagReachability nodeIds outSets
+
+-- | Linear-time @O(V + E)@ traversal collecting all immediate executed
+-- predecessors of @startDst@, stepping transparently through inlined edges
+-- without re-visiting shared inlined diamonds.
+fgExecPreds ::
+  FusionGraph ->
+  (Int -> Int -> Bool) ->
+  (Int -> Bool) ->
+  Int ->
+  IS.IntSet
+fgExecPreds fg isInl isTarget startDst = go IS.empty IS.empty [startDst]
+  where
+    go !acc _ [] = acc
+    go !acc !seenInl (cur : qs) =
+      let (acc', seenInl', more) =
+            foldl'
+              ( \(exA, sInl, inlA) e ->
+                  let u = fgeSrc e
+                   in if isInl u cur
+                        then
+                          if IS.member u sInl
+                            then (exA, sInl, inlA)
+                            else (exA, IS.insert u sInl, u : inlA)
+                        else
+                          if isTarget u
+                            then (IS.insert u exA, sInl, inlA)
+                            else (exA, sInl, inlA)
+              )
+              (acc, seenInl, [])
+              (fgInEdges fg cur)
+       in go acc' seenInl' (more <> qs)
 
 isSingletonNodeKind :: NodeKind -> Bool
 isSingletonNodeKind k = k `elem` [NKRunAccum, NKRunSTMulti, NKKernelPrim, NKIterate]
@@ -741,7 +773,7 @@ extractFusionGraphMultiWithTree mTreeOverride cfg planCfg dEnv roots0 =
                 st
                   { esNodes =
                       IM.adjust
-                        (\nd -> if isNothing (fgnLayoutHint nd) then nd {fgnLayoutHint = Just lay} else nd)
+                        (\nd -> if fgnKind nd /= NKInput && isNothing (fgnLayoutHint nd) then nd {fgnLayoutHint = Just lay} else nd)
                         nid
                         (esNodes st)
                   }
@@ -1058,7 +1090,7 @@ extractFusionGraphMultiWithTree mTreeOverride cfg planCfg dEnv roots0 =
                     fgnRaw = SomeRawNode node,
                     fgnShape = enDomainShape en,
                     fgnDims = nodeDims,
-                    fgnLayoutHint = mLayoutHint,
+                    fgnLayoutHint = if enKind en == NKInput then Nothing else mLayoutHint,
                     fgnDomain = domKey,
                     fgnNumElems = nElems,
                     fgnElemBytes = elemB,

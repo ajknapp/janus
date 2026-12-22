@@ -14,6 +14,7 @@ module Janus.Tensor.Compile.Liveness
     slotsPeakBytes,
 
     -- * Layout-Aware Physical Sizing
+    lookupDigestLayout,
     physElemsOf,
     physBufBytes,
 
@@ -71,9 +72,28 @@ slotsPeakBytes = foldl' (\acc s -> max acc (bsOffsetBytes s + bsSizeBytes s)) 0
 -- 2. Layout-Aware Physical Sizing
 --------------------------------------------------------------------------------
 
--- | Compute physical element count of a manifest buffer, canonicalizing the
--- digest through 'DigestAliases' before indexing @layouts@/@layoutDims@ (with
--- fallback to the raw digest if uncanonicalized).
+-- | Look up the physical layout and axis extents for a digest, checking the
+-- raw digest first (required for zero-copy transpose views whose layout
+-- differs from their canonical storage buffer) before falling back to the
+-- canonical alias.
+lookupDigestLayout ::
+  DigestAliases ->
+  Map.Map Digest TensorLayout ->
+  Map.Map Digest [Int] ->
+  Digest ->
+  Maybe (TensorLayout, [Int])
+lookupDigestLayout aliases layouts layoutDims rawDig =
+  case (Map.lookup rawDig layouts, Map.lookup rawDig layoutDims) of
+    (Just lay, Just ds) -> Just (lay, ds)
+    _ ->
+      let cd = resolveDigestKey aliases rawDig
+       in case (Map.lookup cd layouts, Map.lookup cd layoutDims) of
+            (Just lay, Just ds) -> Just (lay, ds)
+            _ -> Nothing
+
+-- | Compute physical element count of a manifest buffer, checking the raw
+-- digest first via 'lookupDigestLayout' and falling back to the canonical
+-- alias.
 physElemsOf ::
   DigestAliases ->
   Map.Map Digest TensorLayout ->
@@ -82,12 +102,9 @@ physElemsOf ::
   Int ->
   Int
 physElemsOf aliases layouts layoutDims rawDig nEl =
-  let cd = resolveDigestKey aliases rawDig
-   in case (Map.lookup cd layouts, Map.lookup cd layoutDims) of
-        (Just lay, Just ds) -> layoutPhysicalSize ds lay
-        _ -> case (Map.lookup rawDig layouts, Map.lookup rawDig layoutDims) of
-          (Just lay, Just ds) -> layoutPhysicalSize ds lay
-          _ -> nEl
+  case lookupDigestLayout aliases layouts layoutDims rawDig of
+    Just (lay, ds) -> layoutPhysicalSize ds lay
+    Nothing -> nEl
 
 -- | Compute physical byte size (64-byte aligned) of a manifest buffer,
 -- respecting 'DigestAliases' and any chosen non-default 'TensorLayout'.

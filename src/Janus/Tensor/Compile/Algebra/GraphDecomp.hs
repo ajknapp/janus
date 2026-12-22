@@ -985,7 +985,7 @@ decomposeDag cfg dv = go (0 :: Int) dv
           -- 1. Parallel tensor product
           case decomposeParallel curDv of
             (sharedPorts, branches@(_ : _ : _)) ->
-              let subTrees = map (\ns -> go (depth + 1) (restrictDag curDv ns IS.empty)) branches
+              let subTrees = map (\ns -> go (depth + 1) (restrictDag curDv ns IS.empty IS.empty)) branches
                in FixCospan (CSParallel sharedPorts subTrees)
             _ ->
               -- 2. Coalgebraic periodic chain quotient
@@ -1014,26 +1014,28 @@ decomposeDag cfg dv = go (0 :: Int) dv
                       suffNodes =
                         let keep = IS.unions [suffInt, lastB, invSet, portsFor suffInt]
                          in [v | v <- dvNodes curDv, IS.member v keep]
-                      prefTree = go (depth + 1) (restrictDag curDv prefNodes IS.empty)
+                      prefTree = go (depth + 1) (restrictDag curDv prefNodes IS.empty (IS.union entryB invSet))
                       midTree = FixCospan (CSLeaf midNodes)
-                      suffTree = go (depth + 1) (restrictDag curDv suffNodes (IS.union lastB invSet))
+                      suffTree = go (depth + 1) (restrictDag curDv suffNodes (IS.union lastB invSet) IS.empty)
                    in FixCospan (CSRepeat rSpec prefTree midTree suffTree)
                 Nothing ->
                   -- 3. Directed frontier separator series composition
                   case decomposeSeries cfg curDv of
                     Just (sepNodes, leftNodes, rightNodes) ->
                       let sepSet = IS.fromList sepNodes
-                          leftTree = go (depth + 1) (restrictDag curDv leftNodes IS.empty)
-                          rightTree = go (depth + 1) (restrictDag curDv rightNodes sepSet)
+                          leftTree = go (depth + 1) (restrictDag curDv leftNodes IS.empty sepSet)
+                          rightTree = go (depth + 1) (restrictDag curDv rightNodes sepSet IS.empty)
                        in FixCospan (CSSeries sepNodes leftTree rightTree)
                     Nothing ->
                       FixCospan (CSLeaf (dvNodes curDv))
 
 -- | Restrict a 'DagView' to a subset of nodes, turning any nodes in
 -- @promotedPorts@ (e.g. a 'CSSeries' separator @S@ on the right-hand side)
--- into read-only boundary ports with incoming edges dropped.
-restrictDag :: DagView -> [Int] -> IS.IntSet -> DagView
-restrictDag dv keepNodes promotedPorts =
+-- into read-only boundary ports with incoming edges dropped, and marking any
+-- nodes in @extraRoots@ (e.g. @S@ on the left-hand side) as roots so nested
+-- 'CSRepeat' never absorbs enclosing separators into periodic blocks.
+restrictDag :: DagView -> [Int] -> IS.IntSet -> IS.IntSet -> DagView
+restrictDag dv keepNodes promotedPorts extraRoots =
   let keepSet = IS.fromList keepNodes
       subEdges =
         [ (u, v)
@@ -1046,6 +1048,6 @@ restrictDag dv keepNodes promotedPorts =
         { dvNodes = keepNodes,
           dvEdges = subEdges,
           dvIsPort = \v -> IS.member v promotedPorts || dvIsPort dv v,
-          dvIsRoot = \v -> not (IS.member v promotedPorts) && dvIsRoot dv v,
+          dvIsRoot = \v -> not (IS.member v promotedPorts) && (IS.member v extraRoots || dvIsRoot dv v),
           dvIsEffectful = \v -> not (IS.member v promotedPorts) && dvIsEffectful dv v
         }

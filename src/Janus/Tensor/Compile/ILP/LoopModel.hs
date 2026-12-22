@@ -28,6 +28,7 @@ module Janus.Tensor.Compile.ILP.LoopModel
     fallbackCPUContractionSchedule,
     solvePhase3GPUContraction,
     solvePhase3GPUContractionTopK,
+    fallbackGPUContractionSchedule,
     solvePhase3CPUElementwiseTopK,
     solvePhase3GPUElementwiseTopK,
 
@@ -976,27 +977,57 @@ solvePhase3GPUContractionTopK cfg gpu maxK cd =
                 gcsTraversal = trav
               }
 
+-- | Hardware-safe fallback GPU contraction micro-schedule respecting
+-- 'gpuMaxThreadsPerBlock', 'gpuSmemPerBlockBytes', and exact WMMA tile
+-- divisibility whenever Tensor Core WMMA is enabled.
 fallbackGPUContractionSchedule :: GPUProfile -> MathPrecisionPolicy -> ContractionDims -> GPUMicroSchedule
 fallbackGPUContractionSchedule gpu prec cd =
-  gpuContractionToMicro
-    GPUContractionSched
-      { gcsBM = 64,
-        gcsBN = 64,
-        gcsBK = 16,
-        gcsTM = 4,
-        gcsTN = 4,
-        gcsBlockDims = (16, 16, 1),
-        gcsSplitK = 1,
-        gcsUseShared = True,
-        gcsSmemPad = 1,
-        gcsDoubleBuffer = False,
-        gcsUseCpAsync = False,
-        gcsUseWMMA = eligibleWMMAShape gpu prec cd,
-        gcsVecLoadWidth = if scalarKindBytes (cdScalarKind cd) == 4 then 4 else 1,
-        gcsUnrollK = 8,
-        gcsMinBlocksPerSM = 2,
-        gcsTraversal = TravRowMajor
-      }
+  let maxThr = min 1024 (max 32 (gpuMaxThreadsPerBlock gpu))
+      (bx, by) =
+        case [(x, y) | (x, y) <- [(16, 16), (16, 8), (8, 8), (8, 4)], x * y <= maxThr] of
+          (p : _) -> p
+          [] -> (min 32 maxThr, 1)
+      tm = min 4 (max 1 (cdM cd))
+      tn = min 4 (max 1 (cdN cd))
+      eb = scalarKindBytes (cdScalarKind cd)
+      smemLimit = max 16384 (gpuSmemPerBlockBytes gpu)
+      smemPad = if eb <= 2 then 8 else 1
+      bm0 = by * tm
+      bn0 = bx * tn
+      fitsSmem kVal = (bm0 * (kVal + smemPad) + kVal * (bn0 + smemPad)) * eb <= smemLimit
+      bkBase = case [k | k <- [16, 8, 4], fitsSmem k] of (k : _) -> k; [] -> 4
+      (bk, wmmaUsed) = case eligibleWMMAShape gpu prec cd of
+        Just ws
+          | bm0 >= wmmaM ws,
+            bn0 >= wmmaN ws,
+            bm0 `mod` wmmaM ws == 0,
+            bn0 `mod` wmmaN ws == 0,
+            let wk = max 1 (wmmaK ws),
+            fitsSmem wk ->
+              (wk, Just ws)
+        _ -> (bkBase, Nothing)
+      threads = max 1 (bx * by)
+      minBlks = max 1 (min (gpuMaxBlocksPerSM gpu) (gpuMaxThreadsPerSM gpu `div` threads))
+      vecW = if eb == 4 && cdN cd `mod` 4 == 0 then 4 else if eb == 8 && cdN cd `mod` 2 == 0 then 2 else 1
+   in gpuContractionToMicro
+        GPUContractionSched
+          { gcsBM = bm0,
+            gcsBN = bn0,
+            gcsBK = bk,
+            gcsTM = tm,
+            gcsTN = tn,
+            gcsBlockDims = (bx, by, 1),
+            gcsSplitK = 1,
+            gcsUseShared = True,
+            gcsSmemPad = smemPad,
+            gcsDoubleBuffer = False,
+            gcsUseCpAsync = False,
+            gcsUseWMMA = wmmaUsed,
+            gcsVecLoadWidth = vecW,
+            gcsUnrollK = min 8 bk,
+            gcsMinBlocksPerSM = minBlks,
+            gcsTraversal = TravRowMajor
+          }
 
 --------------------------------------------------------------------------------
 -- 5. Phase-3 CPU & GPU Elementwise / Transpose / Stencil / Reduction Evaluators

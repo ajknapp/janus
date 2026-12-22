@@ -96,6 +96,7 @@ import Janus.Tensor.Compile.Fuse
 import Janus.Tensor.Compile.ILP.Cost
   ( ILPCostModel (..),
     cpuILPCostModel,
+    evalSIxSafe,
     gpuILPCostModel,
     ilpCostModelFromHardware,
     memoryFirstILPCostModel,
@@ -123,7 +124,8 @@ import Janus.Tensor.Compile.ILP.Remat
     rematerializeForBudgetWithWork,
   )
 import Janus.Tensor.Compile.ILP.Schedule
-  ( Phase2Result (..),
+  ( Phase2Config,
+    Phase2Result (..),
     aggressivePhase2Config,
     defaultPhase2Config,
     evalLivePeakBytes,
@@ -160,7 +162,7 @@ import Janus.Tensor.IR
     iterStepInputName,
     rawNodeDigest,
   )
-import Janus.Tensor.Index (DimEnv, sixEvalSize)
+import Janus.Tensor.Index (DimEnv)
 import System.IO.Unsafe (unsafePerformIO)
 
 -- | Optimization tier governing solver budgets, optimality gaps, and
@@ -573,28 +575,12 @@ optimizeMultiNodeILPUncached mTree cfg planCfg dEnv roots0 = do
         map
           (adjustClusterSTExtraScratch dEnv allAliasesFinal layouts layoutDims)
           clustersIterPlanned
-      p2Cfg = case ilpOptTier cfg of
-        ILPTierGreedy -> fastPhase2Config
-        ILPTierFast -> fastPhase2Config
-        ILPTierBalanced -> defaultPhase2Config
-        ILPTierAggressive -> aggressivePhase2Config
+      p2Cfg = phase2ConfigForTier (ilpOptTier cfg)
       useWavePack =
         ilpExecMode cfg == ExecGrid
           && isNothing (ilpMemoryBudgetBytes cfg)
           && (ilpTargetCUDA cfg || planNeedsParallelGrid clustersPreP2)
-      p2SolverCfg = case ilpOptTier cfg of
-        ILPTierGreedy -> solverCfg
-        ILPTierFast ->
-          solverCfg
-            { scMaxMipNodes = fmap (min 32) (scMaxMipNodes solverCfg),
-              scMipRelGap = max 2.0e-2 (scMipRelGap solverCfg)
-            }
-        ILPTierBalanced ->
-          solverCfg
-            { scMaxMipNodes = fmap (min 64) (scMaxMipNodes solverCfg),
-              scMipRelGap = max 1.0e-2 (scMipRelGap solverCfg)
-            }
-        ILPTierAggressive -> solverCfg
+      p2SolverCfg = phase2SolverConfigForTier (ilpOptTier cfg) solverCfg
       p2Res =
         (if useWavePack then scheduleClustersWavefront else scheduleClustersSerial)
           p2Cfg
@@ -643,13 +629,7 @@ optimizeMultiNodeILPUncached mTree cfg planCfg dEnv roots0 = do
         Phase3Config
           { p3Hardware = effHw,
             p3Precision = ilpPrecisionPolicy cfg,
-            p3SolverConfig =
-              solverCfg
-                { scTimeLimitMs = if ilpTimeLimitMs cfg <= 0 then 0 else min 1000 (max 20 (ilpTimeLimitMs cfg `div` 4)),
-                  scMaxMipNodes = fmap (max 100 . (`div` 4)) (ilpMaxMipNodes cfg),
-                  scMaxSimplexIters = fmap (max 5000 . (`div` 4)) (ilpMaxSimplexIters cfg),
-                  scMipRelGap = 1.0e-3
-                }
+            p3SolverConfig = phase3SolverConfig cfg solverCfg
           }
       solvedScheds =
         if isGreedy || not (ilpEnableLoopSchedule cfg)
@@ -796,6 +776,40 @@ optimizeToClusterPlanWithTree ::
 optimizeToClusterPlanWithTree mTree cfg planCfg dEnv raw0 =
   optimizeMultiToClusterPlanWithTree mTree cfg planCfg dEnv [SomeRawNode raw0]
 
+-- | Tier-calibrated Phase-2 scheduling configuration.
+phase2ConfigForTier :: ILPOptTier -> Phase2Config
+phase2ConfigForTier = \case
+  ILPTierGreedy -> fastPhase2Config
+  ILPTierFast -> fastPhase2Config
+  ILPTierBalanced -> defaultPhase2Config
+  ILPTierAggressive -> aggressivePhase2Config
+
+-- | Tier-calibrated Phase-2 HiGHS solver budget.
+phase2SolverConfigForTier :: ILPOptTier -> SolverConfig -> SolverConfig
+phase2SolverConfigForTier tier solverCfg = case tier of
+  ILPTierGreedy -> solverCfg
+  ILPTierFast ->
+    solverCfg
+      { scMaxMipNodes = fmap (min 32) (scMaxMipNodes solverCfg),
+        scMipRelGap = max 2.0e-2 (scMipRelGap solverCfg)
+      }
+  ILPTierBalanced ->
+    solverCfg
+      { scMaxMipNodes = fmap (min 64) (scMaxMipNodes solverCfg),
+        scMipRelGap = max 1.0e-2 (scMipRelGap solverCfg)
+      }
+  ILPTierAggressive -> solverCfg
+
+-- | Phase-3 per-cluster HiGHS solver budget derived from top-level 'ILPConfig'.
+phase3SolverConfig :: ILPConfig -> SolverConfig -> SolverConfig
+phase3SolverConfig cfg solverCfg =
+  solverCfg
+    { scTimeLimitMs = if ilpTimeLimitMs cfg <= 0 then 0 else min 1000 (max 20 (ilpTimeLimitMs cfg `div` 4)),
+      scMaxMipNodes = fmap (max 100 . (`div` 4)) (ilpMaxMipNodes cfg),
+      scMaxSimplexIters = fmap (max 5000 . (`div` 4)) (ilpMaxSimplexIters cfg),
+      scMipRelGap = 1.0e-3
+    }
+
 -- | Plan nested 'ClusterIterate' step bodies via 'Either String'.
 planClusterIterateE ::
   ILPConfig ->
@@ -815,8 +829,8 @@ planClusterIterateE cfg planCfg dEnv = \case
         (mPreP, loopP, stepScratch) = case splitClusterPlanInvariant varIns cplan0 of
           Just (preP, lpP, totSc) -> (Just preP, lpP, totSc)
           Nothing -> (Nothing, cplan0, cpScratchBytes cplan0)
-        stSize = sixEvalSize dEnv st
-        diagSize = sixEvalSize dEnv diag
+        stSize = evalSIxSafe 64 dEnv st
+        diagSize = evalSIxSafe 64 dEnv diag
         bufBytes = align64 (max 1 (stSize + diagSize) * elemB)
         exB = 2 * bufBytes + 64 + stepScratch
     Right (cl {citStepPrePlan = mPreP, citStepLoopPlan = Just loopP, citExtraScratchBytes = exB})

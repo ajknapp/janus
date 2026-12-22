@@ -62,6 +62,7 @@ import Janus.Tensor.Compile.ILP.Cost
   ( ScalarKind (..),
     effBandwidth,
     effComputePeaks,
+    evalSIxSafe,
     pickDominantScalarKind,
     scalarKindBytes,
     scalarKindIsBool,
@@ -91,7 +92,7 @@ import Janus.Tensor.IR
     monoidSpecAccBytes,
     rawNodeShape,
   )
-import Janus.Tensor.Index (DimEnv, sixEvalSize)
+import Janus.Tensor.Index (DimEnv)
 
 -- | Structured runtime estimate (in seconds) for an entire 'ClusterPlan'.
 data PlanRuntimeEstimate = PlanRuntimeEstimate
@@ -455,7 +456,7 @@ estimateOneCluster hw isExecGrid usePar dEnv plan knownBufs = \case
         postSm = summarizeBindings dEnv postBs
         prolRes =
           [ let sm = analyzeExprSummary dEnv lpe
-                pEl = max 1 (sixEvalSize dEnv lpsh)
+                pEl = max 1 (evalSIxSafe 64 dEnv lpsh)
              in (esFlops sm * fromIntegral pEl, esTranscFlops sm * fromIntegral pEl, readBytesForExtReads plan knownBufs (esExtReads sm) (fromIntegral pEl) eb)
             | SomeLeafPrologue {lpShape = lpsh, lpExpr = lpe} <- IM.elems prols
           ]
@@ -519,9 +520,9 @@ estimateOneCluster hw isExecGrid usePar dEnv plan knownBufs = \case
      in ClusterEst cid compT memT 0.0 (smoothRoofline compT memT) estFl totBytes
 
   ClusterIterate {citId = cid, citStepsShape = stepsSh, citStateShape = stSh, citElemBytes = eb, citStepPrePlan = mPreP, citStepLoopPlan = mLoopP} ->
-    let nSteps = max 1 (sixEvalSize dEnv stepsSh)
+    let nSteps = max 1 (evalSIxSafe 64 dEnv stepsSh)
         nStepsD = fromIntegral nSteps :: Double
-        stElems = max 1 (sixEvalSize dEnv stSh)
+        stElems = max 1 (evalSIxSafe 64 dEnv stSh)
         preEst = maybe emptyPlanRuntimeEstimate (estimateClusterPlanRuntime hw isExecGrid usePar dEnv) mPreP
         loopEst = maybe emptyPlanRuntimeEstimate (estimateClusterPlanRuntime hw isExecGrid usePar dEnv) mLoopP
         stepCopyB = 2.0 * fromIntegral (stElems * max 1 eb)
@@ -595,12 +596,12 @@ estAccStmt :: DimEnv -> AccumStmt n i a -> Double
 estAccStmt dEnv = \case
   AccumWrite _ e -> max 2.0 (esFlops (analyzeExprSummary dEnv e))
   AccumParFor sh _ body ->
-    fromIntegral (max 1 (sixEvalSize dEnv sh)) * sum (map (estAccStmt dEnv) body)
+    fromIntegral (max 1 (evalSIxSafe 64 dEnv sh)) * sum (map (estAccStmt dEnv) body)
   AccumWhen c body ->
     esFlops (analyzeExprSummary dEnv c) + 0.5 * sum (map (estAccStmt dEnv) body)
 
 hNodeArgsBytes :: DimEnv -> HNodeArgs n specs -> Double
 hNodeArgsBytes _ HNNil = 0.0
 hNodeArgsBytes dEnv (HNCons (n :: RawNode n sh b) rest) =
-  fromIntegral (max 1 (sixEvalSize dEnv (rawNodeShape n)) * sizeOf (undefined :: b))
+  fromIntegral (max 1 (evalSIxSafe 64 dEnv (rawNodeShape n)) * sizeOf (undefined :: b))
     + hNodeArgsBytes dEnv rest

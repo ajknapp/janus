@@ -413,6 +413,7 @@ test-suite janus-test
                       Test.Janus.Tensor.OptProps.Clustering
                       Test.Janus.Tensor.OptProps.Scheduling
                       Test.Janus.Tensor.OptProps.ILPBugs
+                      Test.Janus.Tensor.OptProps.ILPAudit
                       Test.Janus.Tensor.OptProps.ILPSyncOpt
                       Test.Janus.Tensor.Validation
                       Test.Janus.Tensor.VirtualFusion

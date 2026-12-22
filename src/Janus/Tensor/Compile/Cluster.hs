@@ -63,6 +63,7 @@ module Janus.Tensor.Compile.Cluster
     clusterRawDeps,
     clusterInputNames,
     clusterIsPureForRemat,
+    clusterIsEffectful,
     clusterApproxWork,
     clusterExecPlan,
     planNeedsParallelGrid,
@@ -122,6 +123,7 @@ import Janus.Tensor.Compile.DagWalk
     runMemoDagIx,
   )
 import Janus.Tensor.Compile.Layout (TensorLayout, layoutIsRowMajor)
+import Janus.Tensor.Compile.Liveness (lookupDigestLayout)
 import Janus.Tensor.Compile.LoopSchedule
   ( ClusterExecPlan (..),
     ClusterSchedule,
@@ -1273,6 +1275,13 @@ clusterIsPureForRemat = \case
   ClusterKernelPrim {ckpCall = call} -> kpPurity (kcSpec call) == PrimPure
   _ -> True
 
+-- | True for clusters with observable external side effects (non-pure
+-- 'ClusterKernelPrim') whose sequential execution order must be preserved
+-- across Phase-2 scheduling, wavefront assignment, and dead-cluster pruning.
+clusterIsEffectful :: FusedCluster -> Bool
+clusterIsEffectful = not . clusterIsPureForRemat
+{-# INLINE clusterIsEffectful #-}
+
 clusterApproxWork :: FusedCluster -> Double
 clusterApproxWork = \case
   ClusterFor {cfNumElems = n, cfBindings = bs, cfSparsePatches = patches} ->
@@ -1433,13 +1442,9 @@ clusterExecPlan ::
 clusterExecPlan aliases layouts layoutDims cl =
   let resolveA = resolveDigestKey aliases
       isRowMajorDig d =
-        case (Map.lookup d layouts, Map.lookup d layoutDims) of
-          (Just lay, Just ds) -> layoutIsRowMajor (length ds) lay
-          _ ->
-            let cd = resolveA d
-             in case (Map.lookup cd layouts, Map.lookup cd layoutDims) of
-                  (Just lay, Just ds) -> layoutIsRowMajor (length ds) lay
-                  _ -> not (Map.member cd layouts)
+        case lookupDigestLayout aliases layouts layoutDims d of
+          Just (lay, ds) -> layoutIsRowMajor (length ds) lay
+          Nothing -> not (Map.member (resolveA d) layouts)
       allOutsRowMajor = all (\(d, _, _) -> isRowMajorDig d) (clusterManifestOutputs cl)
    in case cl of
         ClusterFor {cfNumElems = nElems, cfBindings = bs, cfSparsePatches = patches} ->
@@ -1510,9 +1515,7 @@ pruneDeadClusterManifests ::
 pruneDeadClusterManifests aliases outDigs clusters0 =
   let resolveA = resolveDigestKey aliases
       outCanon = Set.map resolveA outDigs
-      mustKeepImpure = \case
-        ClusterKernelPrim {ckpCall = call} -> kpPurity (kcSpec call) /= PrimPure
-        _ -> False
+      mustKeepImpure = clusterIsEffectful
       growLive liveSet =
         let active =
               [ cl
@@ -2094,7 +2097,7 @@ assignClusterWavesWith ::
   Map.Map Digest [Int] ->
   [FusedCluster] ->
   [(Int, FusedCluster)]
-assignClusterWavesWith aliases layouts layoutDims cls = assignW cls Map.empty Map.empty []
+assignClusterWavesWith aliases layouts layoutDims cls = assignW cls Map.empty Map.empty Nothing []
   where
     resolveA = resolveDigestKey aliases
     localReadsFor rDigs = \case
@@ -2103,8 +2106,8 @@ assignClusterWavesWith aliases layouts layoutDims cls = assignW cls Map.empty Ma
           (\d -> all (\(SomeClusterBinding _ _ _ _ _ e) -> exprReadsDigestOnlyAtVar aliases d ixVar e) bs)
           rDigs
       _ -> Set.empty
-    assignW [] _ _ acc = reverse acc
-    assignW (cl : rest) defInfo readInfo acc =
+    assignW [] _ _ _ acc = reverse acc
+    assignW (cl : rest) defInfo readInfo lastEffW acc =
       let rDigs = Set.map resolveA (clusterRawDeps aliases cl)
           wDigs = Set.fromList [resolveA d | (d, _, _) <- clusterManifestOutputs cl]
           curPlan = clusterExecPlan aliases layouts layoutDims cl
@@ -2137,7 +2140,7 @@ assignClusterWavesWith aliases layouts layoutDims cls = assignW cls Map.empty Ma
               )
               wRaw
               (Set.toList wDigs)
-          w =
+          wWar =
             foldl'
               ( \best d -> case Map.lookup d readInfo of
                   Nothing -> best
@@ -2149,6 +2152,12 @@ assignClusterWavesWith aliases layouts layoutDims cls = assignW cls Map.empty Ma
               )
               wWaw
               (Set.toList wDigs)
+          isEff = clusterIsEffectful cl
+          w =
+            if isEff
+              then maybe wWar (\ew -> max wWar (ew + 1)) lastEffW
+              else wWar
+          lastEffW' = if isEff then Just w else lastEffW
           defInfo' = foldl' (\m d -> Map.insert d (w, curPlan) m) defInfo (Set.toList wDigs)
           mergeRead (rw1, m1) (rw2, m2)
             | rw1 > rw2 = (rw1, m1)
@@ -2162,7 +2171,7 @@ assignClusterWavesWith aliases layouts layoutDims cls = assignW cls Map.empty Ma
               (\m d -> Map.insertWith mergeRead d (w, Just (curPlan, Set.member d locSet)) m)
               readInfo
               (Set.toList rDigs)
-       in assignW rest defInfo' readInfo' ((w, cl) : acc)
+       in assignW rest defInfo' readInfo' lastEffW' ((w, cl) : acc)
 
 packPerWaveExtraOffsets :: Int -> [(Int, FusedCluster)] -> (IM.IntMap Int, Int)
 packPerWaveExtraOffsets extraBase sortedWaved =

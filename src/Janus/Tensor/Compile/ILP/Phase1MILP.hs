@@ -48,6 +48,7 @@ import Janus.Tensor.Compile.ILP.EdgePrune
     Phase1CostEnv (..),
     analyzeEdgePrune,
     buildPhase1CostEnv,
+    canBatchScalarRedPair,
     edgeAllPrefAxes,
     edgePrefAxis,
     layoutWriteDeltaCost,
@@ -206,6 +207,14 @@ mHorizOf rb u v = fromIntegral (max 1 (rbLstPi rb u - rbEstPi rb v))
 mTauOf :: RankBounds -> Int -> Double
 mTauOf rb v = fromIntegral (max 1 (rbMaxRank rb + 1 - rbEstPi rb v))
 
+-- | Look up an undirected separation variable @(x_uv or h_uv)@ between nodes
+-- @a@ and @b@ (canonicalizing the ordered pair).
+lookupUndir :: Map.Map (Int, Int) v -> Map.Map (Int, Int) v -> Int -> Int -> Maybe v
+lookupUndir m1 m2 a b =
+  let p = if a < b then (a, b) else (b, a)
+   in Map.lookup p m1 <|> Map.lookup p m2
+{-# INLINE lookupUndir #-}
+
 --------------------------------------------------------------------------------
 -- 2. Modular Phase-1 MILP Construction Helpers
 --------------------------------------------------------------------------------
@@ -322,18 +331,7 @@ selectHorizPairs cfg fg epr domGroups reachMap
                                 let shB = sharedIOBytes u v,
                                 Just nu <- [IM.lookup u nodeMap],
                                 Just nv <- [IM.lookup v nodeMap],
-                                let bothBatchableScalarRed =
-                                      fgnKind nu == NKFor
-                                        && fgnKind nv == NKFor
-                                        && fgnNumElems nu == 1
-                                        && fgnNumElems nv == 1
-                                        && fgnHasReduce nu
-                                        && fgnHasReduce nv
-                                        && not (fgnHasWhile nu)
-                                        && not (fgnHasWhile nv)
-                                        && case (fgnReduceDim nu, fgnReduceDim nv) of
-                                          (Just d1, Just d2) -> d1 == d2 && d1 >= 32
-                                          _ -> False,
+                                let bothBatchableScalarRed = canBatchScalarRedPair 32 nu nv,
                                 not largeGrp || shB > 0 || (isSmallIndexOnly u && isSmallIndexOnly v) || (bothBatchableScalarRed && maybe False (>= 1024) (fgnReduceDim nu)),
                                 not (peakMemBlocksHoriz u v shB),
                                 anchorsCanCoexist (nodeAnchorCap (p1TargetCUDA cfg) nu) (nodeAnchorCap (p1TargetCUDA cfg) nv),
@@ -493,9 +491,7 @@ addAnchorAndEffectConstraints ::
 addAnchorAndEffectConstraints cfg fg domGroups reachMap xMap hMap rMap mMap piMap rlPairs = do
   let nodeMap = fgNodes fg
       nodes = IM.elems nodeMap
-      lookupSepXH a b =
-        let p = if a < b then (a, b) else (b, a)
-         in Map.lookup p xMap <|> Map.lookup p hMap
+      lookupSepXH = lookupUndir xMap hMap
       xhAdj =
         foldl'
           (\m ((a, b), _) -> IM.insertWith (++) a [b] (IM.insertWith (++) b [a] m))
@@ -899,6 +895,19 @@ buildPhase1MILP cfg fg = do
           auV <- addBinVar (negate (pceWriteCostOf pce (nodeMap IM.! u)))
           linVar auV .<=. execExpr (execMap IM.! u)
           linVar auV .<=. execExpr (execMap IM.! v)
+          -- Soundness: materializeAssocScanUnpack requires u not to leak to
+          -- external readers via inlined v, nor v to merge into a RowLocal or
+          -- non-pure-NFor cluster.
+          forM_ (fgOutEdges fg v) $ \oe ->
+            forM_ (Map.lookup (v, fgeDst oe) rMap) (addMutex auV)
+          forM_ rlPairs $ \((ra, rb'), rlV) ->
+            when (ra == v || rb' == v) $ addMutex auV rlV
+          forM_ (xPairs <> hPairs) $ \((sa, sb), sV) ->
+            when (sa == v || sb == v) $ do
+              let otherId = if sa == v then sb else sa
+                  otherN = nodeMap IM.! otherId
+              when (fgnKind otherN /= NKFor || fgnHasReduce otherN || fgnHasST otherN) $
+                addImplies auV sV
           addRankEqWhen (piMap IM.! u) (piMap IM.! v) (linVar auV) (mFuseOf rb u v) (mHorizOf rb u v)
           pure ((u, v), auV)
         | e <- edges,
@@ -909,9 +918,7 @@ buildPhase1MILP cfg fg = do
   -- 3c. Cluster size caps & eager triangle transitivity cuts (|grp| <= 10)
   let maxClSz = max 2 (p1MaxClusterSize cfg)
       maxRedBatch = if p1TargetCUDA cfg then 8 else 4
-      lookupSepXH a b =
-        let p = if a < b then (a, b) else (b, a)
-         in Map.lookup p xMap <|> Map.lookup p hMap
+      lookupSepXH = lookupUndir xMap hMap
   forM_ (Map.elems domGroups) $ \grp -> do
     let sortedGrp = sort grp
         capFor u =
@@ -1043,7 +1050,107 @@ buildPhase1MILP cfg fg = do
     addAnchorAndEffectConstraints cfg fg domGroups reachMap xMap hMap rMap mMap piMap rlPairs
 
   -- 7. Launch, cooperative-reduction barrier & shared-read accounting
-  let rlInByDst = foldl' (\m ((_, v), rlV) -> IM.insertWith (++) v [rlV] m) IM.empty rlPairs
+  addLaunchAndReadAccounting cfg fg pce domGroups execMap xMap hMap rMap rlMap auMap rlPairs auPairs
+
+  -- 8. Unified guaranteed-feasible greedy primal warm-start
+  let gd =
+        computeGreedyDecisions
+          cfg fg pce epr
+          (`Map.member` xMap) (`Map.member` rMap) (`Map.member` hMap)
+          (rbEstPi rb) (rbLstPi rb)
+  forM_ nodes $ \n -> do
+    let nid = fgnId n
+    setBinChoiceHint (mMap IM.! nid) (gdIsManifest gd nid)
+    setExecHint (execMap IM.! nid) (gdIsExec gd nid)
+    when (fgnKind n /= NKInput) $
+      setHint (piMap IM.! nid) (IM.findWithDefault (fromIntegral (rbEstPi rb nid)) nid (gdPiMap gd))
+  forM_ (Map.toList xMap) $ \(key, xV) -> setBinHint xV (not (Set.member key (gdFusedEdges gd)))
+  forM_ (Map.toList rMap) $ \((u, _), rV) -> setBinHint rV (IS.member u (gdInlinedNodes gd))
+  forM_ (Map.toList hMap) $ \(key, hV) -> setBinHint hV (not (Set.member key (gdHorizEdges gd)))
+  forM_ (Map.toList rlMap) $ \(key, rlV) -> setBinHint rlV (Set.member key (gdRowLocalEdges gd))
+  forM_ (Map.toList auMap) $ \(_, auV) -> setBinHint auV False
+
+  -- 9. Contraction tree & N-D layout co-optimization
+  (treeVarsMap, layoutMap) <- addLayoutAndTreeOpt cfg fg pce xMap rMap mMap
+
+  -- 10. Zero-copy N-D transpose credit
+  zcTrMap <- addZeroCopyTransposeOpt cfg fg pce mMap execMap xMap hMap rMap rlMap layoutMap
+
+  forM_ (Map.toList rlMap) $ \((u, v), rlV) -> do
+    requireRowMajorLayout nodeMap layoutMap (linVar rlV) u
+    requireRowMajorLayout nodeMap layoutMap (linVar rlV) v
+
+  -- 11. Global In-Place ST Handoff
+  stHandoffMap <- addSTHandoffOpt cfg fg pce mMap xMap rMap layoutMap zcTrMap
+
+  -- 12. Global Root-Slice Zero-Copy DPS
+  rootDPSMap <- addRootDPSOpt fg pce mMap xMap hMap rMap rlMap auMap layoutMap zcTrMap stHandoffMap
+
+  -- 13. Barrier critical path (after zcTrMap and rootDPSMap so eliminated
+  --     clusters do not add phantom barriers to maxLamVar)
+  addBarrierCriticalPath cfg fg pce rb execMap zcTrMap rootDPSMap xMap hMap rMap rlMap auMap
+
+  -- Add constant root-write offset directly to the HiGHS objective offset!
+  addObjOffset $
+    sum [pceRootWriteCostOf pce n | n <- nodes, IS.member (fgnId n) rootIds, fgnKind n /= NKInput]
+
+  pure
+    Phase1Vars
+      { pvX = xMap,
+        pvH = hMap,
+        pvR = rMap,
+        pvM = mMap,
+        pvExec = execMap,
+        pvPi = piMap,
+        pvEval = evalMap,
+        pvTree = treeVarsMap,
+        pvLayout = layoutMap,
+        pvRL = rlMap,
+        pvAU = auMap,
+        pvZeroCopyTr = zcTrMap,
+        pvRootDPS = rootDPSMap,
+        pvSTHandoff = stHandoffMap,
+        pvLargeDomGroups = [sort grp | grp <- Map.elems domGroups, p1EnableTriangleCuts cfg && length grp > 10],
+        pvConflictAnchors = incompConflictAnchors,
+        pvRLAnchorConflicts = rlAnchorConflicts
+      }
+
+-- | Require node @nid@ to take a row-major layout whenever @gateE == 1@.
+requireRowMajorLayout ::
+  IM.IntMap FGNode ->
+  IM.IntMap (OneHot s TensorLayout) ->
+  LinExpr s ->
+  Int ->
+  MILPBuilder s ()
+requireRowMajorLayout nodeMap layoutMap gateE nid =
+  let nRank = maybe 1 (length . fgnDims) (IM.lookup nid nodeMap)
+      opts = maybe [] oneHotPairs (IM.lookup nid layoutMap)
+   in case [le | (lay, le) <- opts, layoutIsRowMajor nRank lay] of
+        (rmE : _) -> gateE .<=. rmE
+        [] -> addLinLe gateE 0.0
+
+-- | Per-cluster launch, cooperative-reduction barrier, and shared-read cost
+-- accounting.
+addLaunchAndReadAccounting ::
+  ILPPhase1Config ->
+  FusionGraph ->
+  Phase1CostEnv ->
+  Map.Map DomainKey [Int] ->
+  IM.IntMap (ExecChoice s) ->
+  Map.Map (Int, Int) (BinVar s) ->
+  Map.Map (Int, Int) (BinVar s) ->
+  Map.Map (Int, Int) (BinVar s) ->
+  Map.Map (Int, Int) (BinVar s) ->
+  Map.Map (Int, Int) (BinVar s) ->
+  [((Int, Int), BinVar s)] ->
+  [((Int, Int), BinVar s)] ->
+  MILPBuilder s ()
+addLaunchAndReadAccounting cfg fg pce domGroups execMap xMap hMap rMap rlMap auMap rlPairs auPairs = do
+  let nodeMap = fgNodes fg
+      nodes = IM.elems nodeMap
+      edges = fgEdges fg
+      lookupSepXH = lookupUndir xMap hMap
+      rlInByDst = foldl' (\m ((_, v), rlV) -> IM.insertWith (++) v [rlV] m) IM.empty rlPairs
       auInByDst = foldl' (\m ((_, v), auV) -> IM.insertWith (++) v [auV] m) IM.empty auPairs
   forM_ (Map.elems domGroups) $ \grp -> do
     let sortedGrp = sort grp
@@ -1092,99 +1199,100 @@ buildPhase1MILP cfg fg = do
         )
         (negate (hasX + fromIntegral (length earlierSameProd)))
 
-  -- 8. Unified guaranteed-feasible greedy primal warm-start
-  let gd =
-        computeGreedyDecisions
-          cfg fg pce epr
-          (`Map.member` xMap) (`Map.member` rMap) (`Map.member` hMap)
-          (rbEstPi rb) (rbLstPi rb)
-  forM_ nodes $ \n -> do
-    let nid = fgnId n
-    setBinChoiceHint (mMap IM.! nid) (gdIsManifest gd nid)
-    setExecHint (execMap IM.! nid) (gdIsExec gd nid)
-    when (fgnKind n /= NKInput) $
-      setHint (piMap IM.! nid) (IM.findWithDefault (fromIntegral (rbEstPi rb nid)) nid (gdPiMap gd))
-  forM_ (Map.toList xMap) $ \(key, xV) -> setBinHint xV (not (Set.member key (gdFusedEdges gd)))
-  forM_ (Map.toList rMap) $ \((u, _), rV) -> setBinHint rV (IS.member u (gdInlinedNodes gd))
-  forM_ (Map.toList hMap) $ \(key, hV) -> setBinHint hV (not (Set.member key (gdHorizEdges gd)))
-  forM_ (Map.toList rlMap) $ \(key, rlV) -> setBinHint rlV (Set.member key (gdRowLocalEdges gd))
-  forM_ (Map.toList auMap) $ \(_, auV) -> setBinHint auV False
+-- | Zero-copy N-D layout-matching transpose elimination variables and credits.
+addZeroCopyTransposeOpt ::
+  ILPPhase1Config ->
+  FusionGraph ->
+  Phase1CostEnv ->
+  IM.IntMap (BinChoice s) ->
+  IM.IntMap (ExecChoice s) ->
+  Map.Map (Int, Int) (BinVar s) ->
+  Map.Map (Int, Int) (BinVar s) ->
+  Map.Map (Int, Int) (BinVar s) ->
+  Map.Map (Int, Int) (BinVar s) ->
+  IM.IntMap (OneHot s TensorLayout) ->
+  MILPBuilder s (IM.IntMap [(Int, [Int], ContVar s)])
+addZeroCopyTransposeOpt cfg fg pce mMap execMap xMap hMap rMap rlMap layoutMap
+  | not (p1EnableLayoutOpt cfg) = pure IM.empty
+  | otherwise =
+      let nodeMap = fgNodes fg
+          nodes = IM.elems nodeMap
+          rootIds = fgRootIds fg
+       in fmap (IM.fromList . catMaybes) $
+            mapM
+              ( \n -> do
+                  let nid = fgnId n
+                      d = length (fgnDims n)
+                  if fgnKind n `elem` [NKFor, NKReindex] && not (IS.member nid rootIds) && d >= 2
+                    then case matchPurePermNDNode n of
+                      Just perm -> case [fgeSrc e | e <- fgInEdges fg nid] of
+                        [srcId]
+                          | Just srcNd <- IM.lookup srcId nodeMap,
+                            fgnKind srcNd /= NKInput,
+                            length (fgnDims srcNd) == d,
+                            [fgnDims n !! a | a <- perm] == fgnDims srcNd -> do
+                              let srcLVs = maybe [] oneHotPairs (IM.lookup srcId layoutMap)
+                                  dstLVs = maybe [] oneHotPairs (IM.lookup nid layoutMap)
+                                  credit = pceWriteCostOf pce n + pceLaunchCostOf pce n + pceReadCostOf pce srcNd n 1.0
+                              if credit <= 1.0e-9
+                                then pure Nothing
+                                else do
+                                  zVars <-
+                                    sequence
+                                      [ do
+                                          z <- addContVar 0.0 1.0 (negate credit)
+                                          let zE = linVar z
+                                          zE .<=. sE
+                                          zE .<=. dE
+                                          zE .<=. binChoiceExpr (mMap IM.! nid)
+                                          zE .<=. execExpr (execMap IM.! nid)
+                                          zE .<=. binChoiceExpr (mMap IM.! srcId)
+                                          zE .<=. execExpr (execMap IM.! srcId)
+                                          forM_ (Map.lookup (srcId, nid) xMap) (\v -> zE .<=. linVar v)
+                                          forM_ (Map.lookup (srcId, nid) rMap) (\v -> addLinLe (zE .+. linVar v) 1.0)
+                                          forM_ (Map.lookup (srcId, nid) rlMap) (\v -> addLinLe (zE .+. linVar v) 1.0)
+                                          forM_ (Map.toList hMap) $ \((ha, hb), hV) ->
+                                            when (ha == nid || hb == nid) $ zE .<=. linVar hV
+                                          forM_ (fgOutEdges fg nid) $ \oe -> do
+                                            let oKey = (nid, fgeDst oe)
+                                            forM_ (Map.lookup oKey xMap) (\v -> zE .<=. linVar v)
+                                            forM_ (Map.lookup oKey rMap) (\v -> addLinLe (zE .+. linVar v) 1.0)
+                                            forM_ (Map.lookup oKey rlMap) (\v -> addLinLe (zE .+. linVar v) 1.0)
+                                          pure (srcId, perm, z)
+                                        | (LayoutStrided sPerm sPads, sE) <- srcLVs,
+                                          all (== PadNone) (take d sPads),
+                                          (LayoutStrided dPerm dPads, dE) <- dstLVs,
+                                          all (== PadNone) (take d dPads),
+                                          length sPerm == d && length dPerm == d,
+                                          dPerm == [perm !! a | a <- sPerm]
+                                      ]
+                                  when (length zVars >= 2) $
+                                    addLinLe (linSum [linVar z | (_, _, z) <- zVars]) 1.0
+                                  pure (if null zVars then Nothing else Just (nid, zVars))
+                        _ -> pure Nothing
+                      Nothing -> pure Nothing
+                    else pure Nothing
+              )
+              nodes
 
-  -- 9. Contraction tree & N-D layout co-optimization
-  (treeVarsMap, layoutMap) <- addLayoutAndTreeOpt cfg fg pce xMap rMap mMap
-
-  let requireRowMajor :: LinExpr s -> Int -> MILPBuilder s ()
-      requireRowMajor gateE nid =
-        let nRank = maybe 1 (length . fgnDims) (IM.lookup nid nodeMap)
-            opts = maybe [] oneHotPairs (IM.lookup nid layoutMap)
-         in case [le | (lay, le) <- opts, layoutIsRowMajor nRank lay] of
-              (rmE : _) -> gateE .<=. rmE
-              [] -> addLinLe gateE 0.0
-
-  -- 10. Zero-copy N-D transpose credit
-  zcTrMap <- fmap IM.fromList $
-    if not (p1EnableLayoutOpt cfg)
-      then pure []
-      else fmap catMaybes $
-        mapM (\n -> do
-          let nid = fgnId n
-              d = length (fgnDims n)
-          if fgnKind n `elem` [NKFor, NKReindex] && not (IS.member nid rootIds) && d >= 2
-            then case matchPurePermNDNode n of
-              Just perm -> case [fgeSrc e | e <- fgInEdges fg nid] of
-                [srcId]
-                  | Just srcNd <- IM.lookup srcId nodeMap,
-                    fgnKind srcNd /= NKInput,
-                    length (fgnDims srcNd) == d,
-                    [fgnDims n !! a | a <- perm] == fgnDims srcNd -> do
-                      let srcLVs = maybe [] oneHotPairs (IM.lookup srcId layoutMap)
-                          dstLVs = maybe [] oneHotPairs (IM.lookup nid layoutMap)
-                          credit = pceWriteCostOf pce n + pceLaunchCostOf pce n + pceReadCostOf pce srcNd n 1.0
-                      if credit <= 1.0e-9
-                        then pure Nothing
-                        else do
-                          zVars <- sequence
-                            [ do
-                                z <- addContVar 0.0 1.0 (negate credit)
-                                let zE = linVar z
-                                zE .<=. sE
-                                zE .<=. dE
-                                zE .<=. binChoiceExpr (mMap IM.! nid)
-                                zE .<=. execExpr (execMap IM.! nid)
-                                zE .<=. binChoiceExpr (mMap IM.! srcId)
-                                zE .<=. execExpr (execMap IM.! srcId)
-                                forM_ (Map.lookup (srcId, nid) xMap) (\v -> zE .<=. linVar v)
-                                forM_ (Map.lookup (srcId, nid) rMap) (\v -> addLinLe (zE .+. linVar v) 1.0)
-                                forM_ (Map.lookup (srcId, nid) rlMap) (\v -> addLinLe (zE .+. linVar v) 1.0)
-                                forM_ (Map.toList hMap) $ \((ha, hb), hV) ->
-                                  when (ha == nid || hb == nid) $ zE .<=. linVar hV
-                                forM_ (fgOutEdges fg nid) $ \oe -> do
-                                  let oKey = (nid, fgeDst oe)
-                                  forM_ (Map.lookup oKey xMap) (\v -> zE .<=. linVar v)
-                                  forM_ (Map.lookup oKey rMap) (\v -> addLinLe (zE .+. linVar v) 1.0)
-                                  forM_ (Map.lookup oKey rlMap) (\v -> addLinLe (zE .+. linVar v) 1.0)
-                                pure (srcId, perm, z)
-                              | (LayoutStrided sPerm sPads, sE) <- srcLVs,
-                                all (== PadNone) (take d sPads),
-                                (LayoutStrided dPerm dPads, dE) <- dstLVs,
-                                all (== PadNone) (take d dPads),
-                                length sPerm == d && length dPerm == d,
-                                dPerm == [perm !! a | a <- sPerm]
-                            ]
-                          when (length zVars >= 2) $
-                            addLinLe (linSum [linVar z | (_, _, z) <- zVars]) 1.0
-                          pure (if null zVars then Nothing else Just (nid, zVars))
-                _ -> pure Nothing
-              Nothing -> pure Nothing
-            else pure Nothing) nodes
-
-  forM_ (Map.toList rlMap) $ \((u, v), rlV) -> do
-    requireRowMajor (linVar rlV) u
-    requireRowMajor (linVar rlV) v
-
-  -- 11. Global In-Place ST Handoff (Bug 3 fix: verify exact single reference
-  --     to srcN inside stms and RoleSTInit-only edge!)
-  let digestToNodeId = Map.fromList [(fgnDigest nd, fgnId nd) | nd <- nodes]
+-- | Global in-place ST handoff variables verifying exact single syntactic
+-- reference to @srcN@ inside @stms@ and @RoleSTInit@-only edge.
+addSTHandoffOpt ::
+  forall s.
+  ILPPhase1Config ->
+  FusionGraph ->
+  Phase1CostEnv ->
+  IM.IntMap (BinChoice s) ->
+  Map.Map (Int, Int) (BinVar s) ->
+  Map.Map (Int, Int) (BinVar s) ->
+  IM.IntMap (OneHot s TensorLayout) ->
+  IM.IntMap [(Int, [Int], ContVar s)] ->
+  MILPBuilder s (Map.Map (Int, Int) (ContVar s))
+addSTHandoffOpt cfg fg pce mMap xMap rMap layoutMap zcTrMap = do
+  let nodeMap = fgNodes fg
+      nodes = IM.elems nodeMap
+      rootIds = fgRootIds fg
+      digestToNodeId = Map.fromList [(fgnDigest nd, fgnId nd) | nd <- nodes]
       resA = resolveDigestKey (fgAliases fg)
       collectSTHandoffs :: forall m. Int -> [STStmt m] -> STMTabPlan -> MILPBuilder s [((Int, Int), ContVar s)]
       collectSTHandoffs dstId stms stPlan
@@ -1225,95 +1333,98 @@ buildPhase1MILP cfg fg = do
                         forM_ zs $ \(zSrc, _, zV) -> when (zSrc == srcId) $ addLinLe (vE .+. linVar zV) 1.0
                       forM_ (fgOutEdges fg dstId) $ \oe ->
                         forM_ (Map.lookup (dstId, fgeDst oe) xMap) (\xOut -> vE .<=. linVar xOut)
-                      requireRowMajor vE srcId
-                      requireRowMajor vE dstId
+                      requireRowMajorLayout nodeMap layoutMap vE srcId
+                      requireRowMajorLayout nodeMap layoutMap vE dstId
                       forM_ (Map.lookup (srcId, dstId) rMap) (\rV -> addLinLe (vE .+. linVar rV) 1.0)
                       pure ((srcId, dstId), v)
                     | (srcId, srcNd) <- cands
                   ]
-  stHandoffMap <- fmap (Map.fromList . concat) $
-    mapM (\n -> case fgnRaw n of
-      SomeRawNode (NRunST _ _ (STProgram stms resNm)) ->
-        collectSTHandoffs (fgnId n) stms (analyzeSTMTabPlan stms (IM.singleton (nameId resNm) (fgnDigest n)))
-      _ -> pure []) nodes
+  fmap (Map.fromList . concat) $
+    mapM
+      ( \n -> case fgnRaw n of
+          SomeRawNode (NRunST _ _ (STProgram stms resNm)) ->
+            collectSTHandoffs (fgnId n) stms (analyzeSTMTabPlan stms (IM.singleton (nameId resNm) (fgnDigest n)))
+          _ -> pure []
+      )
+      nodes
 
-  -- 12. Global Root-Slice Zero-Copy DPS
-  let rootCountsMap = foldl' (\m r -> IM.insertWith (+) r (1 :: Int) m) IM.empty (fgRootList fg)
-  rootDPSMap <- fmap (IM.fromList . catMaybes) $
-    mapM (\(outIdx, rId) ->
-      case IM.lookup rId nodeMap of
-        Just rN
-          | IM.lookup rId rootCountsMap == Just 1,
-            null (fgOutEdges fg rId),
-            fgnKind rN == NKFor,
-            isNothing (fgnLayoutHint rN),
-            SomeRawNode (NFor _ _ b body) <- fgnRaw rN,
-            Just rawSlices <- matchRootDisjointSlices (fgDimEnv fg) (fgnNumElems rN) (nameOf b) body ->
-              let resolved = [(resA d, off, cnt) | (d, off, cnt) <- rawSlices]
-                  sliceDigs = [d | (d, _, _) <- resolved]
-                  eB = fgnElemBytes rN
-                  sliceSrcIds =
-                    [ (sid, off, cnt)
-                      | (d, off, cnt) <- resolved,
-                        Just sid <- [Map.lookup d digestToNodeId],
-                        let sN = nodeMap IM.! sid,
-                        fgnKind sN /= NKInput,
-                        not (IS.member sid rootIds),
-                        fgnNumElems sN == cnt,
-                        fgnElemBytes sN == eB,
-                        ((off * eB) `mod` 16 == 0 || cnt == 1)
-                    ]
-               in if length sliceSrcIds == length resolved && length sliceDigs == Set.size (Set.fromList sliceDigs)
-                    then do
-                      let credit =
-                            pceRootWriteCostOf pce rN
-                              + pceLaunchCostOf pce rN
-                              + sum [pceReadCostOf pce (nodeMap IM.! sid) rN 1.0 | (sid, _, _) <- sliceSrcIds]
-                      dpsV <- addBinVar (negate credit)
-                      setBinHint dpsV False
-                      forM_ (Map.toList hMap) $ \((ha, hb), hV) ->
-                        when (ha == rId || hb == rId) $ addImplies dpsV hV
-                      forM_ (fgInEdges fg rId) $ \ie ->
-                        forM_ (Map.lookup (fgeSrc ie, rId) xMap) (addImplies dpsV)
-                      forM_ sliceSrcIds $ \(sid, _, _) -> do
-                        linVar dpsV .<=. binChoiceExpr (mMap IM.! sid)
-                        requireRowMajor (linVar dpsV) sid
-                        forM_ (Map.lookup (sid, rId) rMap) (addMutex dpsV)
-                        forM_ (IM.findWithDefault [] sid zcTrMap) $ \(_, _, zV) -> addLinLe (linVar dpsV .+. linVar zV) 1.0
-                        forM_ (Map.toList stHandoffMap) $ \((hs, hd), hV) ->
-                          when (hs == sid || hd == sid) $ addLinLe (linVar dpsV .+. linVar hV) 1.0
-                      pure (Just (rId, (outIdx, resolved, dpsV)))
-                    else pure Nothing
-        _ -> pure Nothing) (zip [0 :: Int ..] (fgRootList fg))
-
-  -- 13. Barrier critical path (after zcTrMap and rootDPSMap so eliminated
-  --     clusters do not add phantom barriers to maxLamVar)
-  addBarrierCriticalPath cfg fg pce rb execMap zcTrMap rootDPSMap xMap hMap rMap rlMap auMap
-
-  -- Add constant root-write offset directly to the HiGHS objective offset!
-  addObjOffset $
-    sum [pceRootWriteCostOf pce n | n <- nodes, IS.member (fgnId n) rootIds, fgnKind n /= NKInput]
-
-  pure
-    Phase1Vars
-      { pvX = xMap,
-        pvH = hMap,
-        pvR = rMap,
-        pvM = mMap,
-        pvExec = execMap,
-        pvPi = piMap,
-        pvEval = evalMap,
-        pvTree = treeVarsMap,
-        pvLayout = layoutMap,
-        pvRL = rlMap,
-        pvAU = auMap,
-        pvZeroCopyTr = zcTrMap,
-        pvRootDPS = rootDPSMap,
-        pvSTHandoff = stHandoffMap,
-        pvLargeDomGroups = [sort grp | grp <- Map.elems domGroups, p1EnableTriangleCuts cfg && length grp > 10],
-        pvConflictAnchors = incompConflictAnchors,
-        pvRLAnchorConflicts = rlAnchorConflicts
-      }
+-- | Global root-slice zero-copy DPS elimination variables, mutually exclusive
+-- with cluster fusion, inlining, row-local, assoc-unpack, zcTr, and ST handoff.
+addRootDPSOpt ::
+  FusionGraph ->
+  Phase1CostEnv ->
+  IM.IntMap (BinChoice s) ->
+  Map.Map (Int, Int) (BinVar s) ->
+  Map.Map (Int, Int) (BinVar s) ->
+  Map.Map (Int, Int) (BinVar s) ->
+  Map.Map (Int, Int) (BinVar s) ->
+  Map.Map (Int, Int) (BinVar s) ->
+  IM.IntMap (OneHot s TensorLayout) ->
+  IM.IntMap [(Int, [Int], ContVar s)] ->
+  Map.Map (Int, Int) (ContVar s) ->
+  MILPBuilder s (IM.IntMap (Int, [(Digest, Int, Int)], BinVar s))
+addRootDPSOpt fg pce mMap xMap hMap rMap rlMap auMap layoutMap zcTrMap stHandoffMap = do
+  let nodeMap = fgNodes fg
+      nodes = IM.elems nodeMap
+      rootIds = fgRootIds fg
+      digestToNodeId = Map.fromList [(fgnDigest nd, fgnId nd) | nd <- nodes]
+      resA = resolveDigestKey (fgAliases fg)
+      rootCountsMap = foldl' (\m r -> IM.insertWith (+) r (1 :: Int) m) IM.empty (fgRootList fg)
+  fmap (IM.fromList . catMaybes) $
+    mapM
+      ( \(outIdx, rId) ->
+          case IM.lookup rId nodeMap of
+            Just rN
+              | IM.lookup rId rootCountsMap == Just 1,
+                null (fgOutEdges fg rId),
+                fgnKind rN == NKFor,
+                isNothing (fgnLayoutHint rN),
+                SomeRawNode (NFor _ _ b body) <- fgnRaw rN,
+                Just rawSlices <- matchRootDisjointSlices (fgDimEnv fg) (fgnNumElems rN) (nameOf b) body ->
+                  let resolved = [(resA d, off, cnt) | (d, off, cnt) <- rawSlices]
+                      sliceDigs = [d | (d, _, _) <- resolved]
+                      eB = fgnElemBytes rN
+                      sliceSrcIds =
+                        [ (sid, off, cnt)
+                          | (d, off, cnt) <- resolved,
+                            Just sid <- [Map.lookup d digestToNodeId],
+                            let sN = nodeMap IM.! sid,
+                            fgnKind sN /= NKInput,
+                            not (IS.member sid rootIds),
+                            fgnNumElems sN == cnt,
+                            fgnElemBytes sN == eB,
+                            ((off * eB) `mod` 16 == 0 || cnt == 1)
+                        ]
+                   in if length sliceSrcIds == length resolved && length sliceDigs == Set.size (Set.fromList sliceDigs)
+                        then do
+                          let credit =
+                                pceRootWriteCostOf pce rN
+                                  + pceLaunchCostOf pce rN
+                                  + sum [pceReadCostOf pce (nodeMap IM.! sid) rN 1.0 | (sid, _, _) <- sliceSrcIds]
+                          dpsV <- addBinVar (negate credit)
+                          setBinHint dpsV False
+                          forM_ (Map.toList hMap) $ \((ha, hb), hV) ->
+                            when (ha == rId || hb == rId) $ addImplies dpsV hV
+                          forM_ (fgInEdges fg rId) $ \ie ->
+                            forM_ (Map.lookup (fgeSrc ie, rId) xMap) (addImplies dpsV)
+                          forM_ (Map.toList rlMap) $ \((ra, rb'), rlV) ->
+                            when (ra == rId || rb' == rId) $ addMutex dpsV rlV
+                          forM_ (Map.toList auMap) $ \((aa, ab), auV) ->
+                            when (aa == rId || ab == rId) $ addMutex dpsV auV
+                          forM_ sliceSrcIds $ \(sid, _, _) -> do
+                            linVar dpsV .<=. binChoiceExpr (mMap IM.! sid)
+                            requireRowMajorLayout nodeMap layoutMap (linVar dpsV) sid
+                            forM_ (Map.lookup (sid, rId) rMap) (addMutex dpsV)
+                            forM_ (Map.toList auMap) $ \((aa, _), auV) ->
+                              when (aa == sid) $ addMutex dpsV auV
+                            forM_ (IM.findWithDefault [] sid zcTrMap) $ \(_, _, zV) -> addLinLe (linVar dpsV .+. linVar zV) 1.0
+                            forM_ (Map.toList stHandoffMap) $ \((hs, hd), hV) ->
+                              when (hs == sid || hd == sid) $ addLinLe (linVar dpsV .+. linVar hV) 1.0
+                          pure (Just (rId, (outIdx, resolved, dpsV)))
+                        else pure Nothing
+            _ -> pure Nothing
+      )
+      (zip [0 :: Int ..] (fgRootList fg))
 
 --------------------------------------------------------------------------------
 -- 4. Solver Entrypoints & Lazy Multicut / Triangle Separation
@@ -1327,9 +1438,7 @@ solvePhase1SingleDecoded cfg cidBase fg = do
   let nodeMap = fgNodes fg
       sepPhase1Cuts :: forall s. Phase1Vars s -> MILPSolution s -> [Cut s]
       sepPhase1Cuts vars sol =
-        let lookupSep a b =
-              let p = if a < b then (a, b) else (b, a)
-               in Map.lookup p (pvX vars) <|> Map.lookup p (pvH vars)
+        let lookupSep = lookupUndir (pvX vars) (pvH vars)
             fusedAdjGlobal =
               foldl'
                 ( \m ((a, b), sv) ->

@@ -47,6 +47,7 @@ module Janus.Tensor.Compile.ILP.Cost
 
     -- * Foil Expression & Gather Analyzers
     evalSIxSafe,
+    sixIsKnown,
     IndexWalkPolicy (..),
     allExprIndices,
     isPureContigViewExpr,
@@ -57,6 +58,7 @@ module Janus.Tensor.Compile.ILP.Cost
 where
 
 import qualified Data.IntMap.Strict as IM
+import qualified Data.Map.Strict as Map
 import Data.Proxy (Proxy (..))
 import qualified Data.Text as Text
 import Foreign.Storable (Storable (sizeOf))
@@ -117,12 +119,14 @@ import Janus.Tensor.IR
   )
 import Janus.Tensor.Index
   ( DimEnv,
+    DimSpec (..),
     IxAffine (..),
     IxIso (..),
     IxMorph (..),
     IxPrism (..),
     SIx (..),
     isOrdinalIdentityIso,
+    sixFlatDims,
   )
 
 --------------------------------------------------------------------------------
@@ -617,6 +621,14 @@ layoutIndexAluFlops = \case
 evalSIxSafe :: Int -> DimEnv -> SIx i -> Int
 evalSIxSafe = sixEvalSizeDefault
 
+-- | True iff every dimension of @sh@ is either static or explicitly bound in
+-- @dEnv@ (so static buffer-size and square-matrix assumptions are sound).
+sixIsKnown :: DimEnv -> SIx i -> Bool
+sixIsKnown dEnv sh = all dimKnown (sixFlatDims sh)
+  where
+    dimKnown (DimStatic _) = True
+    dimKnown (DimDyn nm) = Map.member nm dEnv
+
 -- | Policy controlling how 'allExprIndices' handles nested reduction / ST /
 -- guarded-affine constructs.
 data IndexWalkPolicy = IndexWalkPolicy
@@ -654,7 +666,10 @@ allExprIndices pol checkIdx = goE
 
     goE :: forall m c. RawExpr m c -> Bool
     goE = \case
+      ELit {} -> True
+      EScalarVar {} -> True
       EOrd _ ix -> goIx ix
+      EShapeSize {} -> True
       EUnOp _ _ x -> goE x
       EBinOp _ _ x y -> goE x && goE y
       ECmp _ _ x y -> goE x && goE y
@@ -670,10 +685,9 @@ allExprIndices pol checkIdx = goE
       EScalarPrim _ _ args -> goH args
       EAnnotate _ _ x -> goE x
       EReadSTRef {} -> iwpAllowSTReads pol
-      EReadMTab {} -> iwpAllowSTReads pol
+      EReadMTab _ _ _ ix -> iwpAllowSTReads pol && goIx ix
       EGuardedAffine {} -> False
       ERunSTScalar {} -> False
-      _ -> True
 
 isPureContigViewExpr :: Int -> RawExpr n a -> Bool
 isPureContigViewExpr lv = \case

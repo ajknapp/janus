@@ -15,8 +15,11 @@ module Janus.Tensor.Compile.ILP.EdgePrune
   ( -- * Structural Patterns, Permutations & Row-Local Access
     extractAxisSpan,
     detectStructuralLayouts,
+    detectStructuralLayoutsIn,
     matchPurePermNDNode,
     isRowLocalEdge,
+    isBatchableScalarRedNode,
+    canBatchScalarRedPair,
 
     -- * Unified Phase-1 Roofline Cost Environment
     Phase1CostEnv (..),
@@ -43,7 +46,7 @@ import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
 import Data.List (sort)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes, isJust)
+import Data.Maybe (catMaybes, isJust, isNothing)
 import Data.Proxy (Proxy (..))
 import qualified Data.Set as Set
 import Data.Type.Equality ((:~:) (..))
@@ -60,7 +63,7 @@ import Janus.Backend.C.Hardware
     hardwareTranscFlopsFor,
   )
 import Janus.Tensor.Algebra (TensorScalar (..))
-import Janus.Tensor.Compile.DagWalk (ExprSummary (..), STCostSummary (..), analyzeExprSummary)
+import Janus.Tensor.Compile.DagWalk (STCostSummary (..))
 import Janus.Tensor.Compile.FusionAlgebra (defaultRowLocalBudget)
 import Janus.Tensor.Compile.ILP.Cost
   ( ILPCostModel (..),
@@ -75,6 +78,7 @@ import Janus.Tensor.Compile.ILP.Cost
     layoutIndexAluFlops,
     scalarKindBytes,
     scalarKindTag,
+    sixIsKnown,
   )
 import Janus.Tensor.Compile.ILP.FusionGraph
   ( ContractTreeCandidate (..),
@@ -112,7 +116,7 @@ import Janus.Tensor.IR
     rawIxShape,
     rawNodeDigest,
   )
-import Janus.Tensor.Index (IxIso (..), IxMorph (..), SIx (..), eqSIx, isOrdinalIdentityIso, sixFlatDims, sixStaticSize)
+import Janus.Tensor.Index (DimEnv, IxIso (..), IxMorph (..), SIx (..), SomeSIx (..), eqSIx, isOrdinalIdentityIso, sixFlatDims, sixStaticSize)
 
 --------------------------------------------------------------------------------
 -- 1. Structural Layouts, N-D Axis Permutations & Row-Local Access
@@ -151,14 +155,23 @@ matchCondBranch _ = Nothing
 
 -- | Detect 2D or 3D batched square triangular, unit-diagonal triangular,
 -- diagonal, and banded @NFor@ producers to propose compressed layouts.
+-- Only fires when all shape dimensions are statically known (or explicitly
+-- bound in @dEnv@ via 'detectStructuralLayoutsIn').
 detectStructuralLayouts :: FGNode -> [TensorLayout]
-detectStructuralLayouts n =
-  case (fgnDims n, fgnRaw n) of
-    ([r, c], SomeRawNode (NFor _ _ b body))
-      | r == c && r >= 8 -> detectForAxes (binderId b) r 0 1 [] body
-    ([_b, r, c], SomeRawNode (NFor _ _ b body))
-      | r == c && r >= 8 -> detectForAxes (binderId b) r 1 2 [0] body
-    _ -> []
+detectStructuralLayouts = detectStructuralLayoutsIn Map.empty
+
+-- | Environment-aware variant of 'detectStructuralLayouts'.
+detectStructuralLayoutsIn :: DimEnv -> FGNode -> [TensorLayout]
+detectStructuralLayoutsIn dEnv n =
+  let shapeKnown = case fgnShape n of SomeSIx sh -> sixIsKnown dEnv sh
+   in if not shapeKnown
+        then []
+        else case (fgnDims n, fgnRaw n) of
+          ([r, c], SomeRawNode (NFor _ _ b body))
+            | r == c && r >= 8 -> detectForAxes (binderId b) r 0 1 [] body
+          ([_b, r, c], SomeRawNode (NFor _ _ b body))
+            | r == c && r >= 8 -> detectForAxes (binderId b) r 1 2 [0] body
+          _ -> []
   where
     detectForAxes ::
       forall m a.
@@ -332,30 +345,52 @@ matchPurePermNDNode nd = case fgnRaw nd of
           else Nothing
   _ -> Nothing
 
+-- | True iff @n@ is a single-element ('SIxUnit') reduction 'NFor' eligible for
+-- horizontal scalar-reduction batching with uniform reduction extent @>= minDim@.
+isBatchableScalarRedNode :: Int -> FGNode -> Bool
+isBatchableScalarRedNode minDim n =
+  fgnKind n == NKFor
+    && fgnNumElems n == 1
+    && fgnHasReduce n
+    && not (fgnHasST n)
+    && not (fgnHasWhile n)
+    && maybe False (>= minDim) (fgnReduceDim n)
+    && isNothing (matchPurePermNDNode n)
+
+-- | True iff two nodes form a matching pair of horizontally batchable scalar
+-- reductions sharing the same uniform reduction extent @>= minDim@.
+canBatchScalarRedPair :: Int -> FGNode -> FGNode -> Bool
+canBatchScalarRedPair minDim na nb =
+  isBatchableScalarRedNode minDim na
+    && isBatchableScalarRedNode minDim nb
+    && fgnReduceDim na == fgnReduceDim nb
+
 -- | Predicate testing whether a non-pointwise same-domain @NKFor -> NKFor@
 -- edge over @SIxProd outer inner@ is strictly row-local within the 32 KiB
--- L1\/@__shared__@ row budget.
+-- L1\/@__shared__@ row budget (requiring both @outer@ and @inner@ dimensions
+-- to be statically known or bound in @fgDimEnv@).
 isRowLocalEdge :: ILPPhase1Config -> FusionGraph -> FGEdge -> Bool
 isRowLocalEdge cfg fg e =
   case (IM.lookup (fgeSrc e) (fgNodes fg), IM.lookup (fgeDst e) (fgNodes fg)) of
     (Just srcN, Just dstN) ->
       let cm = p1CostModel cfg
+          dEnv = fgDimEnv fg
           minOuterPar = case p1HardwareProfile cfg of
             HWProfileGPU gp -> max 4 (gpuNumSMs gp `div` 2)
             HWProfileCPU cp -> max 2 (cpuNumCores cp)
           minInnerDim = if p1TargetCUDA cfg then 64 else 2
           nodeRowLocalOk nd = case fgnRaw nd of
-            SomeRawNode (NFor _ (SIxProd oSh iSh) _ body) ->
-              let oDim = evalSIxSafe (icDefaultDynExtent cm) (fgDimEnv fg) oSh
-                  iDim = evalSIxSafe (icDefaultDynExtent cm) (fgDimEnv fg) iSh
-                  rowB = iDim * fgnElemBytes nd
-                  summ = analyzeExprSummary Map.empty body
-               in oDim >= minOuterPar
-                    && iDim >= minInnerDim
-                    && rowB > 0
-                    && rowB <= defaultRowLocalBudget
-                    && not (esHasRunST summ)
-                    && not (esHasReduce summ)
+            SomeRawNode (NFor _ (SIxProd oSh iSh) _ _)
+              | sixIsKnown dEnv oSh && sixIsKnown dEnv iSh ->
+                  let oDim = evalSIxSafe (icDefaultDynExtent cm) dEnv oSh
+                      iDim = evalSIxSafe (icDefaultDynExtent cm) dEnv iSh
+                      rowB = iDim * fgnElemBytes nd
+                   in oDim >= minOuterPar
+                        && iDim >= minInnerDim
+                        && rowB > 0
+                        && rowB <= defaultRowLocalBudget
+                        && not (fgnHasST nd)
+                        && not (fgnHasReduce nd)
             _ -> False
           resA = resolveDigestKey (fgAliases fg)
           targetC = resA (fgnDigest srcN)
@@ -1055,12 +1090,13 @@ separatorLayoutsFor cfg fg isBoundaryCheck nid =
             fgnKind n == NKInput
               || (if isBoundaryCheck then isTrueRoot else IS.member nid (fgRootIds fg))
           isRowMajLocked = Set.member (fgnDigest n) (fgRowMajorLocked fg)
+          shapeKnown = case fgnShape n of SomeSIx sh -> sixIsKnown (fgDimEnv fg) sh
           totalBytes = fgnNumElems n * fgnElemBytes n
           allPrefAxes = concatMap (edgeAllPrefAxes fg n) outEs
        in case fgnLayoutHint n of
-            Just pinned | not isTrueRoot && not isRowMajLocked -> [pinned]
+            Just pinned | not isTrueRoot && not isRowMajLocked && shapeKnown -> [pinned]
             _ ->
-              if isExtBoundary || isRowMajLocked || not (p1EnableLayoutOpt cfg) || d <= 1
+              if isExtBoundary || isRowMajLocked || not shapeKnown || not (p1EnableLayoutOpt cfg) || d <= 1
                 then [rowMajorLayout d]
                 else
                   let hasMulti =
@@ -1071,7 +1107,7 @@ separatorLayoutsFor cfg fg isBoundaryCheck nid =
                       structCands =
                         if (d /= 2 && d /= 3) || totalBytes < 512
                           then []
-                          else detectStructuralLayouts n
+                          else detectStructuralLayoutsIn (fgDimEnv fg) n
                       worthLayoutOpt =
                         totalBytes >= 4096
                           || ((feedsContract || hasMulti) && totalBytes >= 1024)

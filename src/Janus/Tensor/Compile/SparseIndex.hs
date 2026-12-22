@@ -77,7 +77,7 @@ import qualified Data.IntSet as IS
 import qualified Data.Kind as K
 import Data.List (elemIndex, nub, partition, sortOn)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (isJust)
+import Data.Maybe (fromMaybe, isJust)
 import Data.Proxy (Proxy (..))
 import Data.Type.Equality ((:~:) (..))
 import Data.Typeable (eqT)
@@ -88,6 +88,7 @@ import Janus.Tensor.Compile.DagWalk
   ( ExprSummary (..),
     analyzeExprSummary,
     maxBinderIdExpr,
+    sixEvalSizeMaybe,
     traverseHExprArgs,
     traverseIxExprs,
   )
@@ -1903,7 +1904,7 @@ extractSparseTerms dEnv sh ixVar invScMap rootExpr =
     then (rootExpr, [])
     else goUnwrapLets invScMap rootExpr
   where
-    totalElems = sixEvalSize dEnv sh
+    totalElems = fromMaybe 0 (sixEvalSizeMaybe dEnv sh)
     ixId = nameId ixVar
 
     -- Unwrap outer ELet bindings while keeping them in the substitution
