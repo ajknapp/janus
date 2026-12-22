@@ -26,13 +26,14 @@ import qualified Data.IntMap.Strict as IM
 import qualified Data.IntSet as IS
 import Data.List (sort, sortOn)
 import qualified Data.Map.Strict as Map
-import Data.Maybe (catMaybes, isJust, isNothing)
+import Data.Maybe (catMaybes, isJust, isNothing, maybeToList)
 import Data.Ord (Down (..))
 import qualified Data.Set as Set
 import Janus.CBits.HiGHS (HighsSense (..), HighsSolveStatus (..))
 import Janus.Tensor.Compile.Algebra.GraphUtil (undirectedWCCs)
 import Janus.Tensor.Compile.Algebra.Lattice (Interval (IntClosed), intClosed)
 import Janus.Tensor.Compile.Cluster (matchRootDisjointSlices)
+import Janus.Tensor.Compile.DagWalk (STCostSummary (..))
 import Janus.Tensor.Compile.FusionAlgebra (AnchorCap (..), defaultRowLocalBudget)
 import Janus.Tensor.Compile.ILP.Cost
   ( ILPCostModel (..),
@@ -319,53 +320,93 @@ selectHorizPairs cfg fg epr domGroups reachMap
                                 not (Map.member (u, v) edgeMap),
                                 not (IS.member v (IM.findWithDefault IS.empty u reachMap)),
                                 let shB = sharedIOBytes u v,
-                                not largeGrp || shB > 0 || (isSmallIndexOnly u && isSmallIndexOnly v),
-                                not (peakMemBlocksHoriz u v shB),
                                 Just nu <- [IM.lookup u nodeMap],
                                 Just nv <- [IM.lookup v nodeMap],
+                                let bothBatchableScalarRed =
+                                      fgnKind nu == NKFor
+                                        && fgnKind nv == NKFor
+                                        && fgnNumElems nu == 1
+                                        && fgnNumElems nv == 1
+                                        && fgnHasReduce nu
+                                        && fgnHasReduce nv
+                                        && not (fgnHasWhile nu)
+                                        && not (fgnHasWhile nv)
+                                        && case (fgnReduceDim nu, fgnReduceDim nv) of
+                                          (Just d1, Just d2) -> d1 == d2 && d1 >= 32
+                                          _ -> False,
+                                not largeGrp || shB > 0 || (isSmallIndexOnly u && isSmallIndexOnly v) || (bothBatchableScalarRed && maybe False (>= 1024) (fgnReduceDim nu)),
+                                not (peakMemBlocksHoriz u v shB),
                                 anchorsCanCoexist (nodeAnchorCap (p1TargetCUDA cfg) nu) (nodeAnchorCap (p1TargetCUDA cfg) nv),
                                 fgnKind nu `notElem` [NKContract, NKRunST, NKAssocScan],
                                 fgnKind nv `notElem` [NKContract, NKRunST, NKAssocScan],
-                                not (fgnHasReduce nu && fgnHasReduce nv),
-                                not (fgnNumElems nu == 1 && (fgnHasReduce nu || fgnHasReduce nv)),
+                                not (fgnHasReduce nu && fgnHasReduce nv) || bothBatchableScalarRed,
+                                not (fgnNumElems nu == 1 && (fgnHasReduce nu || fgnHasReduce nv)) || bothBatchableScalarRed,
                                 not (epCrossesLicm epr u v),
                                 not (epScanSeqBlocksFusion epr u v),
                                 fgnScalarKind nu == fgnScalarKind nv,
                                 fgnHasST nu == fgnHasST nv,
                                 isNothing (matchPurePermNDNode nu),
                                 isNothing (matchPurePermNDNode nv),
-                                not (p1TargetCUDA cfg && fgnNumElems nu <= 256 && fgnAstSize nu + fgnAstSize nv > 80)
+                                not (p1TargetCUDA cfg && fgnNumElems nu <= 256 && not bothBatchableScalarRed && fgnAstSize nu + fgnAstSize nv > 80)
                             ]
                       | u <- sortedGrp
                     ]
               | grp <- Map.elems domGroups
             ]
 
--- | Emit barrier-level critical path objective for ExecGrid.
+-- | Emit exact barrier-level critical path objective for ExecGrid.
+-- Uses two-variable inline-chain tracking (@ltAny@ in @[-1, maxRank]@ and
+-- @ltHard@ in @[0, maxRank + 1]@) so pointwise -> non-pointwise inline chains
+-- never lose mandatory barriers, gates @maxLamVar@ by actual execution
+-- (excluding inlined, zero-copy-transposed, and root-DPS-eliminated nodes),
+-- and aligns @stepInc@ with actual C/CUDA cooperative grid execution.
 addBarrierCriticalPath ::
   ILPPhase1Config ->
   FusionGraph ->
   Phase1CostEnv ->
   RankBounds ->
+  IM.IntMap (ExecChoice s) ->
+  IM.IntMap [(Int, [Int], ContVar s)] ->
+  IM.IntMap (Int, [(Digest, Int, Int)], BinVar s) ->
   Map.Map (Int, Int) (BinVar s) ->
   Map.Map (Int, Int) (BinVar s) ->
   Map.Map (Int, Int) (BinVar s) ->
   Map.Map (Int, Int) (BinVar s) ->
   Map.Map (Int, Int) (BinVar s) ->
   MILPBuilder s ()
-addBarrierCriticalPath cfg fg pce rb xMap hMap rMap rlMap auMap =
+addBarrierCriticalPath cfg fg pce rb execMap zcTrMap rootDPSMap xMap hMap rMap rlMap auMap =
   when (p1SyncPenalty cfg > 0.0) $ do
     let nodeMap = fgNodes fg
         nodes = IM.elems nodeMap
         maxRankD = fromIntegral (rbMaxRank rb) :: Double
-        bigM = rbBigM rb
+        bigM1 = rbBigM rb + 1.0
+        isLead0Node n =
+          fgnKind n == NKScanSeq
+            || (fgnKind n == NKFor && fgnNumElems n == 1 && not (fgnHasReduce n) && not (fgnHasST n))
+        isCpuSerialNode n = case fgnKind n of
+          NKInput -> True
+          NKScanSeq -> True
+          NKIterate -> False
+          NKContract -> False
+          NKRunST -> maybe False (\s -> stNumBarriers s <= 0.0 && stParFlops s <= 0.0) (fgnSTCost n) && fgnNumElems n < 1024
+          NKRunSTMulti -> maybe False (\s -> stNumBarriers s <= 0.0 && stParFlops s <= 0.0) (fgnSTCost n) && fgnNumElems n < 1024
+          NKScatter -> fgnWorkElems n < 1024 && fgnNumElems n < 1024
+          NKFor -> fgnNumElems n < 1024 && not (fgnHasST n) && maybe True (< 1024) (fgnReduceDim n) && not (fgnHasReduce n && isNothing (fgnReduceDim n))
+          _ -> fgnWorkElems n < 1024 && fgnNumElems n < 1024
     maxLamVar <- addContVar 0.0 maxRankD (pceTimeScale pce * p1SyncPenalty cfg)
     lamMap <- fmap IM.fromList $ mapM (\n -> do
       let nid = fgnId n
       v <- addContVar 0.0 (if fgnKind n == NKInput then 0.0 else maxRankD) 0.0
-      when (fgnKind n /= NKInput) $ linVar maxLamVar .>=. linVar v
+      when (fgnKind n /= NKInput) $ do
+        let zcVars = [linVar z | (_, _, z) <- IM.findWithDefault [] nid zcTrMap]
+            dpsVars = [linVar dpsV | (_, _, dpsV) <- maybeToList (IM.lookup nid rootDPSMap)]
+            activeExpr = execExpr (execMap IM.! nid) .-. linSum (zcVars <> dpsVars)
+        addLinGe (linVar maxLamVar .-. linVar v .-. (maxRankD *. activeExpr)) (negate maxRankD)
       pure (nid, v)) nodes
-    lamTauMap <- fmap IM.fromList $ mapM (\n -> do
+    ltAnyMap <- fmap IM.fromList $ mapM (\n -> do
+      v <- addContVar (-1.0) maxRankD 0.0
+      pure (fgnId n, v)) nodes
+    ltHardMap <- fmap IM.fromList $ mapM (\n -> do
       v <- addContVar 0.0 (maxRankD + 1.0) 0.0
       pure (fgnId n, v)) nodes
     forM_ (fgEdges fg) $ \e -> do
@@ -376,39 +417,64 @@ addBarrierCriticalPath cfg fg pce rb xMap hMap rMap rlMap auMap =
           dstN = nodeMap IM.! v
           lamU = lamMap IM.! u
           lamV = lamMap IM.! v
-          ltU = lamTauMap IM.! u
-          ltV = lamTauMap IM.! v
+          laU = ltAnyMap IM.! u
+          laV = ltAnyMap IM.! v
+          lhU = ltHardMap IM.! u
+          lhV = ltHardMap IM.! v
           mX = Map.lookup key xMap
           mR = Map.lookup key rMap
-          samePt = fgeCanCluster e && fgnKind srcN == NKFor && fgnKind dstN == NKFor && fgnNumElems srcN == fgnNumElems dstN
-          bothTinySerial = not (p1TargetCUDA cfg) && fgnNumElems srcN < 1024 && fgnNumElems dstN < 1024 && fgnKind srcN /= NKIterate && fgnKind dstN /= NKIterate
-          stepInc = if samePt || bothTinySerial then 0.0 else 1.0
+          samePt =
+            fgeCanCluster e
+              && fgnKind srcN == NKFor
+              && fgnKind dstN == NKFor
+              && fgnNumElems srcN == fgnNumElems dstN
+              && fgnNumElems srcN > 1
+              && not (fgnHasReduce srcN)
+              && not (fgnHasST srcN)
+              && not (fgnHasReduce dstN)
+              && not (fgnHasST dstN)
+          bothLead0 = isLead0Node srcN && isLead0Node dstN
+          bothTinySerial = not (p1TargetCUDA cfg) && isCpuSerialNode srcN && isCpuSerialNode dstN
+          stepInc = if samePt || bothLead0 || bothTinySerial then 0.0 else 1.0
           mExtraF = Map.lookup key rlMap <|> Map.lookup key auMap
           extraLam = maybe linZero (linTerm stepInc) mExtraF
+          zcRelaxV = linSum [linVar z | (_, _, z) <- IM.findWithDefault [] v zcTrMap]
+          elimStepRelax = extraLam .+. (stepInc *. zcRelaxV)
       when (fgnKind srcN /= NKInput) $ do
         case mR of
           Just rV -> do
-            addLinGe (linVar ltV .-. linVar lamU .+. linTerm bigM rV .+. extraLam) stepInc
-            addLinGe (linVar ltV .-. linVar ltU .-. linTerm bigM rV) (negate bigM)
-          Nothing ->
-            addLinGe (linVar ltV .-. linVar lamU .+. extraLam) stepInc
+            -- rV = 0: u is materialized (not inlined into v)
+            addLinGe (linVar laV .-. linVar lamU .+. linTerm bigM1 rV) 0.0
+            when (stepInc > 0.0) $
+              addLinGe (linVar lhV .-. linVar lamU .+. linTerm bigM1 rV .+. elimStepRelax) stepInc
+            -- rV = 1: u IS inlined into v (propagate exact ancestor depths)
+            addLinGe (linVar laV .-. linVar laU .-. linTerm bigM1 rV) (negate bigM1)
+            addLinGe (linVar lhV .-. linVar lhU .-. linTerm bigM1 rV) (negate bigM1)
+            when (stepInc > 0.0) $
+              addLinGe (linVar lhV .-. linVar laU .-. linTerm bigM1 rV) (stepInc - bigM1)
+          Nothing -> do
+            addLinGe (linVar laV .-. linVar lamU) 0.0
+            when (stepInc > 0.0) $
+              addLinGe (linVar lhV .-. linVar lamU .+. elimStepRelax) stepInc
         case (mX, mR) of
           (Just xV, Just rV) -> do
-            addLinGe (linVar lamV .-. linVar lamU .-. linTerm stepInc xV .+. linTerm bigM rV) 0.0
-            addLinLe (linVar lamV .-. linVar lamU .-. linTerm bigM xV .-. linTerm bigM rV) 0.0
-            addLinGe (linVar lamV .-. linVar ltU .-. linTerm bigM rV) (negate bigM)
+            addLinGe (linVar lamV .-. linVar lamU .-. linTerm stepInc xV .+. linTerm bigM1 rV .+. (stepInc *. zcRelaxV)) 0.0
+            addLinLe (linVar lamV .-. linVar lamU .-. linTerm bigM1 xV .-. linTerm bigM1 rV) 0.0
+            addLinGe (linVar lamV .-. linVar lhU .-. linTerm bigM1 rV) (negate bigM1)
+            addLinGe (linVar lamV .-. linVar laU .-. linTerm bigM1 rV) (stepInc - bigM1)
           (Just xV, Nothing) -> do
-            addLinGe (linVar lamV .-. linVar lamU .-. linTerm stepInc xV) 0.0
-            addLinLe (linVar lamV .-. linVar lamU .-. linTerm bigM xV) 0.0
+            addLinGe (linVar lamV .-. linVar lamU .-. linTerm stepInc xV .+. (stepInc *. zcRelaxV)) 0.0
+            addLinLe (linVar lamV .-. linVar lamU .-. linTerm bigM1 xV) 0.0
           (Nothing, Just rV) -> do
-            addLinGe (linVar lamV .-. linVar lamU .+. linTerm bigM rV .+. extraLam) stepInc
-            addLinGe (linVar lamV .-. linVar ltU .-. linTerm bigM rV) (negate bigM)
+            addLinGe (linVar lamV .-. linVar lamU .+. linTerm bigM1 rV .+. elimStepRelax) stepInc
+            addLinGe (linVar lamV .-. linVar lhU .-. linTerm bigM1 rV) (negate bigM1)
+            addLinGe (linVar lamV .-. linVar laU .-. linTerm bigM1 rV) (stepInc - bigM1)
           (Nothing, Nothing) ->
-            addLinGe (linVar lamV .-. linVar lamU .+. extraLam) stepInc
+            addLinGe (linVar lamV .-. linVar lamU .+. elimStepRelax) stepInc
         forM_ mExtraF $ \fV ->
-          addRankEqWhen lamU lamV (linVar fV) bigM bigM
+          addRankEqWhen lamU lamV (linVar fV) bigM1 bigM1
     forM_ (Map.toList hMap) $ \((u, v), hV) ->
-      addRankEqWhen (lamMap IM.! u) (lamMap IM.! v) (linConst 1.0 .-. linVar hV) bigM bigM
+      addRankEqWhen (lamMap IM.! u) (lamMap IM.! v) (linConst 1.0 .-. linVar hV) bigM1 bigM1
 
 -- | Anchor exclusions, Anchor <-> EMRowLocal mutexes, cross-AssocScan barrier
 -- manifestness, and effectful precedence ordering.
@@ -842,17 +908,22 @@ buildPhase1MILP cfg fg = do
 
   -- 3c. Cluster size caps & eager triangle transitivity cuts (|grp| <= 10)
   let maxClSz = max 2 (p1MaxClusterSize cfg)
+      maxRedBatch = if p1TargetCUDA cfg then 8 else 4
       lookupSepXH a b =
         let p = if a < b then (a, b) else (b, a)
          in Map.lookup p xMap <|> Map.lookup p hMap
   forM_ (Map.elems domGroups) $ \grp -> do
     let sortedGrp = sort grp
-    when (length sortedGrp > maxClSz) $
-      forM_ sortedGrp $ \u -> do
-        let linked = [sv | v <- sortedGrp, v /= u, Just sv <- [lookupSepXH u v]]
-            deg = length linked
-        when (deg > maxClSz - 1) $
-          addLinGe (linSum (map linVar linked)) (fromIntegral (deg - (maxClSz - 1)))
+        capFor u =
+          case IM.lookup u nodeMap of
+            Just nd | fgnKind nd == NKFor && fgnNumElems nd == 1 && fgnHasReduce nd -> min maxClSz maxRedBatch
+            _ -> maxClSz
+    forM_ sortedGrp $ \u -> do
+      let effCap = capFor u
+          linked = [sv | v <- sortedGrp, v /= u, Just sv <- [lookupSepXH u v]]
+          deg = length linked
+      when (deg > effCap - 1) $
+        addLinGe (linSum (map linVar linked)) (fromIntegral (deg - (effCap - 1)))
     when (p1EnableTriangleCuts cfg && length sortedGrp >= 3 && length sortedGrp <= 10) $
       forM_
         [ (sUV, sVW, sUW)
@@ -967,20 +1038,27 @@ buildPhase1MILP cfg fg = do
     addLinGe (execExpr (execMap IM.! u) .+. linVar hV) 1.0
     addLinGe (execExpr (execMap IM.! v) .+. linVar hV) 1.0
 
-  -- 6. Barrier critical path, anchors, effectful order
-  addBarrierCriticalPath cfg fg pce rb xMap hMap rMap rlMap auMap
+  -- 6. Anchors & effectful order (barrier critical path emitted after zcTrMap & rootDPSMap)
   (incompConflictAnchors, rlAnchorConflicts) <-
     addAnchorAndEffectConstraints cfg fg domGroups reachMap xMap hMap rMap mMap piMap rlPairs
 
-  -- 7. Launch & shared-read accounting
+  -- 7. Launch, cooperative-reduction barrier & shared-read accounting
   let rlInByDst = foldl' (\m ((_, v), rlV) -> IM.insertWith (++) v [rlV] m) IM.empty rlPairs
       auInByDst = foldl' (\m ((_, v), auV) -> IM.insertWith (++) v [auV] m) IM.empty auPairs
   forM_ (Map.elems domGroups) $ \grp -> do
     let sortedGrp = sort grp
     forM_ sortedGrp $ \u -> do
-      let earlierLinked = [sv | prev <- sortedGrp, prev < u, Just sv <- [lookupSepXH prev u]]
+      let nu = nodeMap IM.! u
+          earlierLinked = [sv | prev <- sortedGrp, prev < u, Just sv <- [lookupSepXH prev u]]
           inExtraF = IM.findWithDefault [] u rlInByDst <> IM.findWithDefault [] u auInByDst
-      repU <- addContVar 0.0 1.0 (pceLaunchCostOf pce (nodeMap IM.! u))
+          coopRedBarCost =
+            if p1SyncPenalty cfg > 0.0
+              && fgnKind nu == NKFor
+              && fgnNumElems nu == 1
+              && maybe False (>= 1024) (fgnReduceDim nu)
+              then pceTimeScale pce * p1SyncPenalty cfg
+              else 0.0
+      repU <- addContVar 0.0 1.0 (pceLaunchCostOf pce nu + coopRedBarCost)
       addLinGe
         (linVar repU .-. execExpr (execMap IM.! u) .-. linSum (map linVar earlierLinked) .+. linSum (map linVar inExtraF))
         (negate (fromIntegral (length earlierLinked)))
@@ -1207,6 +1285,10 @@ buildPhase1MILP cfg fg = do
                       pure (Just (rId, (outIdx, resolved, dpsV)))
                     else pure Nothing
         _ -> pure Nothing) (zip [0 :: Int ..] (fgRootList fg))
+
+  -- 13. Barrier critical path (after zcTrMap and rootDPSMap so eliminated
+  --     clusters do not add phantom barriers to maxLamVar)
+  addBarrierCriticalPath cfg fg pce rb execMap zcTrMap rootDPSMap xMap hMap rMap rlMap auMap
 
   -- Add constant root-write offset directly to the HiGHS objective offset!
   addObjOffset $

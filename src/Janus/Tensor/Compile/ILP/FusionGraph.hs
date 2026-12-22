@@ -235,6 +235,7 @@ data FGNode = FGNode
     fgnHasExpensiveOp :: !Bool,
     fgnHasWhile :: !Bool,
     fgnHasReduce :: !Bool,
+    fgnReduceDim :: !(Maybe Int),
     fgnHasST :: !Bool,
     fgnRegPressure :: !Int,
     fgnKind :: !NodeKind,
@@ -511,6 +512,7 @@ data ExtractedNode = ExtractedNode
     enHasExpensiveOp :: !Bool,
     enHasWhile :: !Bool,
     enHasReduce :: !Bool,
+    enReduceDim :: !(Maybe Int),
     enHasST :: !Bool,
     enRegPressure :: !Int,
     enContractTree :: !(Maybe ContractionTree),
@@ -576,6 +578,62 @@ summaryRegPress sm =
   case esRegPressure sm of
     NegInf -> 1
     MaxPlus r -> max 1 r
+
+-- | Extract the uniform top-level reduction dimension of an 'NFor' body when
+-- all top-level 'EReduce' occurrences share one evaluated dimension and contain
+-- no nested reductions. Used for horizontal scalar-reduction batching and
+-- accurate cooperative-reduction barrier costing.
+exprUniformReduceDim :: forall m a. Int -> DimEnv -> RawExpr m a -> Maybe Int
+exprUniformReduceDim defDyn dEnv root =
+  case collectDims root of
+    Just (d : ds) | d > 0 && all (== d) ds -> Just d
+    _ -> Nothing
+  where
+    hasNestedRed :: forall n b. RawExpr n b -> Bool
+    hasNestedRed = \case
+      EReduce {} -> True
+      ERunSTScalar {} -> True
+      EUnOp _ _ x -> hasNestedRed x
+      EBinOp _ _ x y -> hasNestedRed x || hasNestedRed y
+      ECmp _ _ x y -> hasNestedRed x || hasNestedRed y
+      ESelect _ c t f -> hasNestedRed c || hasNestedRed t || hasNestedRed f
+      EIf _ c t f -> hasNestedRed c || hasNestedRed t || hasNestedRed f
+      ELet _ _ r b -> hasNestedRed r || hasNestedRed b
+      ECast _ x -> hasNestedRed x
+      ERealPart _ x -> hasNestedRed x
+      EImagPart _ x -> hasNestedRed x
+      EMkComplex _ r i -> hasNestedRed r || hasNestedRed i
+      EAnnotate _ _ x -> hasNestedRed x
+      EScalarPrim _ _ args -> hasNestedRedH args
+      EGuardedAffine _ _ _ _ b -> hasNestedRed b
+      _ -> False
+    hasNestedRedH :: forall n ts. HExprArgs n ts -> Bool
+    hasNestedRedH HANil = False
+    hasNestedRedH (HACons e rest) = hasNestedRed e || hasNestedRedH rest
+    collectH :: forall n ts. HExprArgs n ts -> Maybe [Int]
+    collectH HANil = Just []
+    collectH (HACons e rest) = (<>) <$> collectDims e <*> collectH rest
+    collectDims :: forall n b. RawExpr n b -> Maybe [Int]
+    collectDims = \case
+      EReduce _ _ rSh _ body ->
+        if hasNestedRed body
+          then Nothing
+          else Just [evalSIxSafe defDyn dEnv rSh]
+      ERunSTScalar {} -> Nothing
+      EUnOp _ _ x -> collectDims x
+      EBinOp _ _ x y -> (<>) <$> collectDims x <*> collectDims y
+      ECmp _ _ x y -> (<>) <$> collectDims x <*> collectDims y
+      ESelect _ c t f -> (\a b d -> a <> b <> d) <$> collectDims c <*> collectDims t <*> collectDims f
+      EIf _ c t f -> (\a b d -> a <> b <> d) <$> collectDims c <*> collectDims t <*> collectDims f
+      ELet _ _ r b -> (<>) <$> collectDims r <*> collectDims b
+      ECast _ x -> collectDims x
+      ERealPart _ x -> collectDims x
+      EImagPart _ x -> collectDims x
+      EMkComplex _ r i -> (<>) <$> collectDims r <*> collectDims i
+      EAnnotate _ _ x -> collectDims x
+      EScalarPrim _ _ args -> collectH args
+      EGuardedAffine _ _ _ _ b -> collectDims b
+      _ -> Just []
 
 extractFusionGraphMulti ::
   ILPPhase1Config ->
@@ -708,6 +766,7 @@ extractFusionGraphMultiWithTree mTreeOverride cfg planCfg dEnv roots0 =
                     enHasExpensiveOp = False,
                     enHasWhile = False,
                     enHasReduce = False,
+                    enReduceDim = Nothing,
                     enHasST = False,
                     enRegPressure = 1,
                     enContractTree = Nothing,
@@ -747,6 +806,7 @@ extractFusionGraphMultiWithTree mTreeOverride cfg planCfg dEnv roots0 =
                 let summ = analyzeExprSummary dEnv body
                     hasST' = esHasRunST summ
                     hasRed' = esHasReduce summ
+                    redDim' = if hasRed' && not hasST' then exprUniformReduceDim defDyn dEnv body else Nothing
                     isView = not hasST' && not hasRed' && isPureContigViewExpr v body
                     cost = if isView then 0.05 else max 0.5 (esFlops summ)
                     trCost = if isView then 0.0 else esTranscFlops summ
@@ -764,6 +824,7 @@ extractFusionGraphMultiWithTree mTreeOverride cfg planCfg dEnv roots0 =
                       enHasExpensiveOp = exp',
                       enHasWhile = wh',
                       enHasReduce = hasRed',
+                      enReduceDim = redDim',
                       enHasST = hasST',
                       enRegPressure = rp,
                       enPendingEdges = es
@@ -1008,6 +1069,7 @@ extractFusionGraphMultiWithTree mTreeOverride cfg planCfg dEnv roots0 =
                     fgnHasExpensiveOp = enHasExpensiveOp en,
                     fgnHasWhile = enHasWhile en,
                     fgnHasReduce = enHasReduce en,
+                    fgnReduceDim = enReduceDim en,
                     fgnHasST = enHasST en,
                     fgnRegPressure = enRegPressure en,
                     fgnKind = enKind en,

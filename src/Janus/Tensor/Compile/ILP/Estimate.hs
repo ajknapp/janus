@@ -178,7 +178,8 @@ estimateClusterPlanRuntime hw isExecGrid usePar dEnv plan =
       sumFlops = sum [cFlops c | c <- perCl]
       sumBytes = sum [cBytes c | c <- perCl]
       nWaves = planWaveCount plan
-      isParGrid = usePar && planNeedsParallelGrid clusters
+      isGpu = case hw of HWProfileGPU _ -> True; HWProfileCPU _ -> False
+      isParGrid = usePar && (isGpu || planNeedsParallelGrid clusters)
       nBarriers = if isExecGrid && isParGrid then max 0 (nWaves - 1) else 0
       launchLat =
         if isExecGrid

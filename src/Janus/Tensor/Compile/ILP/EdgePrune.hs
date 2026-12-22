@@ -459,6 +459,7 @@ buildPhase1CostEnv cfg fg =
         || ( p1UseParallel cfg
                && ( fgnKind n == NKContract
                       || fgnWorkElems n >= 1024
+                      || maybe False (>= 1024) (fgnReduceDim n)
                       || (fgnWorkElems n >= 64 && (fgnHasExpensiveOp n || fgnHasWhile n))
                   )
            )
@@ -548,8 +549,15 @@ buildPhase1CostEnv cfg fg =
 
     launchCostOf n
       | p1TargetCUDA cfg =
-          if fgnKind n == NKFor && fgnWorkElems n <= 256 then 0.2 * launchCost else launchCost
-      | p1UseParallel cfg && (fgnWorkElems n >= 1024 || fgnKind n == NKContract) = launchCost
+          if fgnKind n == NKFor && fgnWorkElems n <= 256 && maybe True (< 256) (fgnReduceDim n)
+            then 0.2 * launchCost
+            else launchCost
+      | p1UseParallel cfg
+          && ( fgnWorkElems n >= 1024
+                 || fgnKind n == NKContract
+                 || maybe False (>= 1024) (fgnReduceDim n)
+             ) =
+          launchCost
       | otherwise = min launchCost (timeScale * 3.0e-9)
 
     matBoundOf n =

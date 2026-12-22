@@ -4888,10 +4888,10 @@ clusterGridAccessCPU dEnv cfg simdDict extraBaseOff digMeta slotMap plan envBase
                   Just (outIdx, byteOff) ->
                     case mMeta of
                       Just (nEl, eB) | eB > 0 -> Just (GMROutSlice outIdx byteOff (byteOff + max 1 (nEl * eB)) eB)
-                      _ -> Just (GMROutAll outIdx)
+                      _ -> Just (GMROutAll outIdx eb)
                   Nothing ->
                     case Map.lookup d' outIdxMap of
-                      Just outIdx -> Just (GMROutAll outIdx)
+                      Just outIdx -> Just (GMROutAll outIdx eb)
                       Nothing
                         | d' == leRootDigest envBase || Map.member d' (leExtraOuts envBase) -> Just (GMROutWhole d' eb)
                         | otherwise -> Nothing
@@ -4907,7 +4907,7 @@ clusterGridAccessCPU dEnv cfg simdDict extraBaseOff digMeta slotMap plan envBase
                      in (d', GMROutSlice outIdx byteOff (byteOff + byteLen) eB)
                   Nothing ->
                     case Map.lookup d' outIdxMap of
-                      Just outIdx -> (d', GMROutAll outIdx)
+                      Just outIdx -> (d', GMROutAll outIdx eB)
                       Nothing -> (d', GMROutWhole d' eB)
       readDigSet = clusterRawDeps aliases cl
       writeEntries = clusterManifestOutputs cl

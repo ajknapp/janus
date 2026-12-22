@@ -343,7 +343,7 @@ import Janus.Tensor.Lower.GridSync
     spanCoalesceableSerialST,
     iterStepScalarDigestsByName,
     ixReadMTabs,
-    scheduleGridWavesWithMinWaves,
+    scheduleGridWaves,
     stContractAccessLocs,
     stDowngradeSlices,
     stForPreSyncNeeded,
@@ -1603,6 +1603,131 @@ evalHoistedReducesGridCUDA slotBytes blkSz coopReduceBuf slotBase usedSinceSync 
           let (ctaChunk, afterCta) = span (not . isGridHoistedReduce dEnv blkSz) (hr0 : rest0)
           envNext <- evalHoistedReducesCUDA blkSz ctaChunk env
           evalHoistedReducesGridCUDA slotBytes blkSz coopReduceBuf slotBase usedSinceSync afterCta envNext
+
+-- | Lead-thread-only continuation variant of 'evalHoistedReducesGridCUDA' for
+-- scalar (@nElems == 1@) clusters: on the final unguarded batch, executes
+-- @cgbReadFin@ and the lead-thread continuation directly inside
+-- @blockIdx.x == 0 && threadIdx.x == 0@ after Phase 2, eliminating the
+-- broadcast @syncGrid@ (1 @syncGrid@ total for up to 8 batched reductions!).
+{-# INLINABLE evalHoistedReducesGridCUDALead0 #-}
+evalHoistedReducesGridCUDALead0 ::
+  forall m e.
+  (CmdCUDA m e) =>
+  Int -> -- slotBytes
+  Int -> -- blkSz
+  e (Ptr Word8) ->
+  Int -> -- slotBase in [0..7]
+  Int -> -- usedSinceSync
+  [HoistedReduce] ->
+  LowerEnv m e ->
+  (LowerEnv m e -> m ()) ->
+  m ()
+evalHoistedReducesGridCUDALead0 _ _ _ _ _ [] env runLead0 = do
+  ti <- ask
+  let tx = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+      bid = toIntegral (_cudaThreadInfoBlockIdxX ti) :: e Int64
+  whenM_ ((bid `eq` 0) `land` (tx `eq` 0)) (runLead0 env)
+evalHoistedReducesGridCUDALead0 slotBytes blkSz coopReduceBuf slotBase usedSinceSync hrs@(hr0@(HoistedReduce vid0 _ rSh0 _ _ _ gs0) : rest0) env runLead0 =
+  let dEnv = leDimEnv env
+      redDim = sixEvalSize dEnv rSh0
+      guardKey = map rawExprDigest
+      gKey0 = guardKey gs0
+      canGridRed hr@(HoistedReduce _ _ sh _ _ _ _) =
+        sixEvalSize dEnv sh == redDim && isGridHoistedReduce dEnv blkSz hr
+      peelFor :: Int -> [Digest] -> Int -> IS.IntSet -> [HoistedReduce] -> ([HoistedReduce], [HoistedReduce])
+      peelFor _ _ 0 _ xs = ([], xs)
+      peelFor _ _ _ _ [] = ([], [])
+      peelFor targetDim targetGKey remCap seenVids xs@(hr@(HoistedReduce v1 _ sh _ _ _ gs1) : more)
+        | sixEvalSize dEnv sh == targetDim
+            && guardKey gs1 == targetGKey
+            && isGridHoistedReduce dEnv blkSz hr
+            && not (hoistedReduceMentionsAnyVar seenVids hr) =
+            let (bs, tailRest) = peelFor targetDim targetGKey (remCap - 1) (IS.insert v1 seenVids) more
+             in (hr : bs, tailRest)
+        | otherwise = ([], xs)
+   in if canGridRed hr0 && null gs0
+        then
+          let (extraHrs, restAfter) = peelFor redDim gKey0 7 (IS.singleton vid0) rest0
+              batchHrs = hr0 : extraHrs
+           in if null restAfter
+                then do
+                  batchWithEnvs <-
+                    mapM
+                      (\hr@(HoistedReduce _ _ _ _ _ pls _) -> (\eIt -> (hr, eIt)) <$> evalHoistedLetsCPU pls env)
+                      batchHrs
+                  ti <- ask
+                  let tx = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+                      bid = toIntegral (_cudaThreadInfoBlockIdxX ti) :: e Int64
+                      gDimE = toIntegral (_cudaThreadInfoGridDimX ti) :: e Int64
+                      blkE = fromIntegral (max 1 blkSz) :: e Int64
+                      gIters = (gDimE + blkE - 1) `quotient` blkE
+                  items <-
+                    mapM
+                      ( \(jIdx, (HoistedReduce vid mon _ rVar (b :: RawExpr bL bA) _ _, envItem)) ->
+                          case lowerMonoidSpec mon of
+                            LoweredMonoid (_ :: Proxy bAcc) emptyM injectM combineM finalizeM ->
+                              withJanusType @bA @e $
+                                withJanusType @bAcc @e $ do
+                                  let !fBody = compileExpr1 envItem rVar b
+                                      !combFn = compileLoweredCombine dEnv mon combineM
+                                      slotIdx = (slotBase + jIdx) `mod` 8
+                                      slotPtr =
+                                        if slotIdx == 0
+                                          then coopReduceBuf
+                                          else ptrAdd coopReduceBuf (fromIntegral (slotIdx * slotBytes))
+                                      partBuf = fromVoidPtr (toVoidPtr slotPtr) :: e (Ptr bAcc)
+                                  accRef <- emptyM dEnv >>= newRef
+                                  let stepFn k = do
+                                        v <- fBody k
+                                        cur <- readRef accRef
+                                        inj <- injectM dEnv v
+                                        nxt <- combFn cur inj
+                                        writeRef accRef nxt
+                                      phase1Fn = do
+                                        wIn <- readRef accRef
+                                        blkOut <- blockReduceValCUDA @bAcc blkSz (emptyM dEnv) combFn wIn
+                                        whenM_ (tx `eq` 0) $ JM.pokeElemOff partBuf blkOut bid
+                                      phase2Fn = do
+                                        gRef <- emptyM dEnv >>= newRef
+                                        rangeM 0 gIters $ \step -> do
+                                          let bIdx = tx + step * blkE
+                                          whenM_ (bIdx `lt` gDimE) $ do
+                                            pv <- JM.peekElemOff partBuf bIdx
+                                            cur <- readRef gRef
+                                            nxt <- combFn cur pv
+                                            writeRef gRef nxt
+                                        gIn <- readRef gRef
+                                        gOut <- blockReduceValCUDA @bAcc blkSz (emptyM dEnv) combFn gIn
+                                        whenM_ (tx `eq` 0) $ JM.pokeElemOff partBuf gOut 0
+                                      readFinFn = do
+                                        finAcc <- JM.peekElemOff partBuf 0
+                                        fin <- finalizeM dEnv finAcc
+                                        pure (vid, SomeExp fin)
+                                  pure (CUDAGridBatchItem stepFn phase1Fn phase2Fn readFinFn)
+                      )
+                      (zip [0 :: Int ..] batchWithEnvs)
+                  gridStride1D redDim $ \k ->
+                    mapM_ (\it -> cgbStep it k) items
+                  mapM_ cgbPhase1 items
+                  syncGrid
+                  whenM_ (bid `eq` 0) $ do
+                    mapM_ cgbPhase2 items
+                    whenM_ (tx `eq` 0) $ do
+                      boundPairs <- mapM cgbReadFin items
+                      let envFin = foldl' (\eAcc (v, se) -> eAcc {leScalarVars = IM.insert v se (leScalarVars eAcc)}) env boundPairs
+                      runLead0 envFin
+                else do
+                  envHoist <- evalHoistedReducesGridCUDA slotBytes blkSz coopReduceBuf slotBase usedSinceSync hrs env
+                  ti <- ask
+                  let tx = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+                      bid = toIntegral (_cudaThreadInfoBlockIdxX ti) :: e Int64
+                  whenM_ ((bid `eq` 0) `land` (tx `eq` 0)) (runLead0 envHoist)
+        else do
+          envHoist <- evalHoistedReducesGridCUDA slotBytes blkSz coopReduceBuf slotBase usedSinceSync hrs env
+          ti <- ask
+          let tx = toIntegral (_cudaThreadInfoThreadIdxX ti) :: e Int64
+              bid = toIntegral (_cudaThreadInfoBlockIdxX ti) :: e Int64
+          whenM_ ((bid `eq` 0) `land` (tx `eq` 0)) (runLead0 envHoist)
 
 --------------------------------------------------------------------------------
 -- 2. Polymorphic `CmdCUDA` Kernel Templates (Native GPU + CUDAIO + CUDADejaFu!)
@@ -5802,19 +5927,14 @@ runMultiClusterPlanStandard runner cfg dEnv inputNames outDigs coopReduceOff pla
                 digMeta =
                   Map.fromList
                     [(resolveA d, (nEl, eB)) | (_, cl) <- runItems, (d, nEl, eB) <- clusterManifestOutputs cl]
-                megaMinWaves =
-                  if IM.size (cpClusterWaves plan) == length (cpClusters plan)
-                    then
-                      IM.fromList
-                        [ (pos, w)
-                          | (pos, (stepIdx, _)) <- zip [0 :: Int ..] runItems,
-                            Just w <- [IM.lookup stepIdx (cpClusterWaves plan)]
-                        ]
-                    else IM.empty
+                promoSet = Set.fromList (map fst promoOffs)
+                planForMega =
+                  if Set.null promoSet
+                    then plan
+                    else plan {cpSlots = Map.withoutKeys (cpSlots plan) promoSet}
                 megaWaves =
-                  scheduleGridWavesWithMinWaves
-                    megaMinWaves
-                    [ ((stepIdx, cl), clusterGridAccess cfg dEnv megaBlk extraBaseOff digMeta IM.empty plan envBase stepIdx cl)
+                  scheduleGridWaves
+                    [ ((stepIdx, cl), clusterGridAccess cfg dEnv megaBlk extraBaseOff digMeta IM.empty planForMega envBase stepIdx cl)
                       | (stepIdx, cl) <- runItems
                     ]
                 runStep (stepIdx, cl) =
@@ -8302,9 +8422,15 @@ execClusterGridCUDA kind cfg dEnv blkSz coopReduceBuf initSlotBase stepExtraOff 
         then do
           envPre <- preloadScalarNodes sNodes env
           let envIx0 = if nElems == 1 then envPre {leIxVars = IM.insert ixId 0 (leIxVars envPre)} else envPre
-          envHoist <- evalHoistedReducesGridCUDA (coopReduceSlotBytes cfg) blkSz coopReduceBuf initSlotBase 0 hReds envIx0
-          let !fBs = compileClusterBindings envHoist (IM.singleton ixId id) IM.empty id bindings'
-          gridStride1D nElems fBs
+          if nElems == 1 && null cfPatches
+            then
+              evalHoistedReducesGridCUDALead0 (coopReduceSlotBytes cfg) blkSz coopReduceBuf initSlotBase 0 hReds envIx0 $ \envHoist -> do
+                let !fBs = compileClusterBindings envHoist (IM.singleton ixId id) IM.empty id bindings'
+                fBs (0 :: e Int64)
+            else do
+              envHoist <- evalHoistedReducesGridCUDA (coopReduceSlotBytes cfg) blkSz coopReduceBuf initSlotBase 0 hReds envIx0
+              let !fBs = compileClusterBindings envHoist (IM.singleton ixId id) IM.empty id bindings'
+              gridStride1D nElems fBs
         else
           if hasBlockHoist
             then
@@ -8990,10 +9116,10 @@ clusterGridAccess cfg dEnv blkSz extraBaseOff digMeta bankMap plan envBase stepI
                   Just (outIdx, byteOff) ->
                     case mMeta of
                       Just (nEl, eB) | eB > 0 -> Just (GMROutSlice outIdx byteOff (byteOff + max 1 (nEl * eB)) eB)
-                      _ -> Just (GMROutAll outIdx)
+                      _ -> Just (GMROutAll outIdx eb)
                   Nothing ->
                     case Map.lookup d' outIdxMap of
-                      Just outIdx -> Just (GMROutAll outIdx)
+                      Just outIdx -> Just (GMROutAll outIdx eb)
                       Nothing
                         | d' == leRootDigest envBase || Map.member d' (leExtraOuts envBase) -> Just (GMROutWhole d' eb)
                         | otherwise -> Nothing
@@ -9009,7 +9135,7 @@ clusterGridAccess cfg dEnv blkSz extraBaseOff digMeta bankMap plan envBase stepI
                      in (d', GMROutSlice outIdx byteOff (byteOff + byteLen) eB)
                   Nothing ->
                     case Map.lookup d' outIdxMap of
-                      Just outIdx -> (d', GMROutAll outIdx)
+                      Just outIdx -> (d', GMROutAll outIdx eB)
                       Nothing -> (d', GMROutWhole d' eB)
       readDigSet = clusterRawDeps aliases cl
       writeEntries = clusterManifestOutputs cl
@@ -9027,7 +9153,7 @@ clusterGridAccess cfg dEnv blkSz extraBaseOff digMeta bankMap plan envBase stepI
               sNodes = collectBindingsScalarNodes writtenDigs bindings
               (hReds, _) = hoistBindingsInvariantReduces dEnv (if nElems == 1 then -1 else nameId ixVar) nElems bindings
               hasGridHoist = any (isGridHoistedReduce dEnv blkSz) hReds
-              hasBlockHoist = not hasGridHoist && not (null hReds)
+              hasBlockHoist = not hasGridHoist && any (\(HoistedReduce _ _ rSh _ _ _ _) -> sixEvalSize dEnv rSh >= 32) hReds
               hasPatches = not (null cfPatches)
               patchesB0 = all (\p -> spParamElems p <= blkSz) cfPatches
               (exR0, exW0, mPtN0, locReads0, t0Only0, b0Only0) =

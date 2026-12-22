@@ -402,6 +402,7 @@ computeGreedyHorizPairs cfg fg inlinedSet repOf repRanks estPiOf lstPiOf allowed
       edges = fgEdges fg
       maxSz = max 1 (p1MaxClusterSize cfg)
       maxHorizOuts = 4 :: Int
+      maxRedBatch = min maxSz (if p1TargetCUDA cfg then 8 else 4)
       compMembers =
         foldl'
           ( \m n ->
@@ -427,21 +428,31 @@ computeGreedyHorizPairs cfg fg inlinedSet repOf repRanks estPiOf lstPiOf allowed
           )
           IM.empty
           edges
+      isBatchableScalarRedNode n =
+        fgnKind n == NKFor
+          && fgnNumElems n == 1
+          && fgnHasReduce n
+          && not (fgnHasST n)
+          && not (fgnHasWhile n)
+          && maybe False (>= 32) (fgnReduceDim n)
+          && isNothing (matchPurePermNDNode n)
       isHorizEligible r mems =
         not (null mems)
           && IM.member r repRanks
-          && all
-            ( \nid ->
-                case IM.lookup nid nodeMap of
-                  Just n ->
-                    fgnKind n == NKFor
-                      && nodeAnchorCap (p1TargetCUDA cfg) n == AncNone
-                      && not (fgnHasReduce n)
-                      && not (fgnHasST n)
-                      && isNothing (matchPurePermNDNode n)
-                  Nothing -> False
-            )
-            mems
+          && ( all
+                 ( \nid ->
+                     case IM.lookup nid nodeMap of
+                       Just n ->
+                         fgnKind n == NKFor
+                           && nodeAnchorCap (p1TargetCUDA cfg) n == AncNone
+                           && not (fgnHasReduce n)
+                           && not (fgnHasST n)
+                           && isNothing (matchPurePermNDNode n)
+                       Nothing -> False
+                 )
+                 mems
+                 || (length mems == 1 && all (\nid -> maybe False isBatchableScalarRedNode (IM.lookup nid nodeMap)) mems)
+             )
       buckets =
         foldl'
           ( \m (r, mems) ->
@@ -452,23 +463,27 @@ computeGreedyHorizPairs cfg fg inlinedSet repOf repRanks estPiOf lstPiOf allowed
                         sk = fgnScalarKind rn
                         rk = IM.findWithDefault 0 r repRanks
                         isVar = any (\nid -> maybe False fgnIsLoopVariant (IM.lookup nid nodeMap)) mems
+                        mRedDim = if fgnHasReduce rn then fgnReduceDim rn else Nothing
                         lo = foldl' (\acc nid -> max acc (estPiOf nid)) 0 mems
                         hi = foldl' (\acc nid -> min acc (lstPiOf nid)) maxBound mems
-                     in Map.insertWith (++) (dom, sk, rk, isVar) [(r, sort mems, IM.findWithDefault IS.empty r compInputs, lo, hi)] m
+                     in Map.insertWith (++) (dom, sk, rk, isVar, mRedDim) [(r, sort mems, IM.findWithDefault IS.empty r compInputs, lo, hi)] m
                   Nothing -> m
                 else m
           )
           Map.empty
           (IM.toList compMembers)
-      mergeBucket comps =
+      mergeBucket ((_, _, _, _, mRedDim), comps) =
         let sorted = sortOn (\(r, _, _, _, _) -> r) comps
+            isRedBucket = case mRedDim of Just _ -> True; Nothing -> False
+            effMaxSz = if isRedBucket then maxRedBatch else maxSz
+            effMaxOuts = if isRedBucket then maxRedBatch else maxHorizOuts
             addComp groups (_, mems, ins, loM, hiM) =
               let szM = length mems
                   fits (gMems, gIns, gOuts, gLo, gHi) =
-                    length gMems + szM <= maxSz
-                      && gOuts + 1 <= maxHorizOuts
+                    length gMems + szM <= effMaxSz
+                      && gOuts + 1 <= effMaxOuts
                       && max gLo loM <= min gHi hiM
-                      && not (IS.null (IS.intersection gIns ins))
+                      && (isRedBucket || not (IS.null (IS.intersection gIns ins)))
                       && all (\a -> all (\b -> allowedPair (if a < b then (a, b) else (b, a))) mems) gMems
                   go [] = ([(mems, ins, 1, loM, hiM)], False)
                   go (g@(gMems, gIns, gOuts, gLo, gHi) : rest)
@@ -485,7 +500,7 @@ computeGreedyHorizPairs cfg fg inlinedSet repOf repRanks estPiOf lstPiOf allowed
                   b <- gMems,
                   a < b
               ]
-   in Set.unions (map mergeBucket (Map.elems buckets))
+   in Set.unions (map mergeBucket (Map.toList buckets))
 
 solvePhase1Greedy ::
   ILPPhase1Config ->

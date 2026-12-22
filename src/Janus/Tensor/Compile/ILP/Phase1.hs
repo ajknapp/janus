@@ -193,14 +193,28 @@ fgToDagView cfg fg =
         | not (p1EnableHorizontal cfg) = False
         | otherwise = case (IM.lookup a nodeMap, IM.lookup b nodeMap) of
             (Just na, Just nb) ->
-              horizEligible na
-                && horizEligible nb
-                && fgnDomain na == fgnDomain nb
-                && fgnScalarKind na == fgnScalarKind nb
-                && fgnHasST na == fgnHasST nb
-                && not (fgnHasReduce na && fgnHasReduce nb)
-                && anchorsCanCoexist (nodeAnchorCap (p1TargetCUDA cfg) na) (nodeAnchorCap (p1TargetCUDA cfg) nb)
-                && any isHighBwInput (IS.toList (IS.intersection (IM.findWithDefault IS.empty a inInputsOf) (IM.findWithDefault IS.empty b inInputsOf)))
+              let bothBatchableScalarRed =
+                    fgnKind na == NKFor
+                      && fgnKind nb == NKFor
+                      && fgnNumElems na == 1
+                      && fgnNumElems nb == 1
+                      && fgnHasReduce na
+                      && fgnHasReduce nb
+                      && not (fgnHasWhile na)
+                      && not (fgnHasWhile nb)
+                      && case (fgnReduceDim na, fgnReduceDim nb) of
+                        (Just d1, Just d2) -> d1 == d2 && d1 >= 1024
+                        _ -> False
+                  sharedHighBw =
+                    any isHighBwInput (IS.toList (IS.intersection (IM.findWithDefault IS.empty a inInputsOf) (IM.findWithDefault IS.empty b inInputsOf)))
+               in horizEligible na
+                    && horizEligible nb
+                    && fgnDomain na == fgnDomain nb
+                    && fgnScalarKind na == fgnScalarKind nb
+                    && fgnHasST na == fgnHasST nb
+                    && (not (fgnHasReduce na && fgnHasReduce nb) || bothBatchableScalarRed)
+                    && anchorsCanCoexist (nodeAnchorCap (p1TargetCUDA cfg) na) (nodeAnchorCap (p1TargetCUDA cfg) nb)
+                    && (sharedHighBw || bothBatchableScalarRed)
             _ -> False
       isStrictMand e =
         not (fgeCanCluster e)
@@ -249,7 +263,7 @@ fgToDagView cfg fg =
           compressSigKeys
             [ ( fgnId n,
                 ( (fgnKind n, fgnDomain n, fgnNumElems n, fgnElemBytes n, fgnScalarKind n, fgnAstSize n),
-                  (round (fgnComputeCost n * 100.0) :: Int, fgnRegPressure n, fgnHasExpensiveOp n, fgnHasReduce n, fgnHasST n, fgnInlinable n),
+                  (round (fgnComputeCost n * 100.0) :: Int, fgnRegPressure n, fgnHasExpensiveOp n, fgnHasReduce n, fgnReduceDim n, fgnHasST n, fgnInlinable n),
                   (fgnIsContigView n, fgnIsEffectful n, fgnIsLoopVariant n, fgnIsStatic n, fgnLayoutHint n, isJust (matchPurePermNDNode n))
                 )
               )

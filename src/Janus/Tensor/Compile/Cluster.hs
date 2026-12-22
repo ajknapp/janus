@@ -160,7 +160,7 @@ import Janus.Tensor.Compile.Verified
     resolveDigestKey,
     verifyTopoClusters,
   )
-import Janus.Tensor.Contract.Hypergraph (ContractionTree)
+import Janus.Tensor.Contract.Hypergraph (BinaryStepMeta (..), ContractionTree (..))
 import Janus.Tensor.Custom (KernelPrimSpec (..), PrimPurity (..))
 import Janus.Tensor.Foil
   ( DExt,
@@ -1442,14 +1442,34 @@ clusterExecPlan aliases layouts layoutDims cl =
                   _ -> not (Map.member cd layouts)
       allOutsRowMajor = all (\(d, _, _) -> isRowMajorDig d) (clusterManifestOutputs cl)
    in case cl of
-        ClusterFor {cfNumElems = nElems, cfSparsePatches = patches}
+        ClusterFor {cfNumElems = nElems, cfBindings = bs, cfSparsePatches = patches} ->
+          let summs = [analyzeExprSummary Map.empty e | SomeClusterBinding {cbExpr = e} <- bs]
+              hasRed = any esHasReduce summs
+              hasSpecial = hasRed || any esHasRunST summs || any esHasSwap summs
+           in if null patches && allOutsRowMajor && not hasSpecial
+                then
+                  if nElems > 1
+                    then ClusterExecPlan (TMGridFlat nElems PartContig) False False False
+                    else ClusterExecPlan TMLead0 False False True
+                else
+                  if hasRed
+                    then defaultClusterExecPlan {cepUseCoopReduce = True}
+                    else defaultClusterExecPlan
+        ClusterScanSeq {} ->
+          ClusterExecPlan TMLead0 False False True
+        ClusterContract {ccSpec = spec, ccTree = tree, ccOutElems = nOut, ccSparsePatches = patches}
           | null patches && allOutsRowMajor ->
-              if nElems > 1
-                then ClusterExecPlan (TMGridFlat nElems PartContig) False False False
-                else ClusterExecPlan TMLead0 False False True
-        ClusterContract {ccOutElems = nOut, ccSparsePatches = patches}
-          | null patches && nOut > 1 && allOutsRowMajor ->
-              ClusterExecPlan (TMGridFlat nOut PartContig) False False False
+              let isRootElemwise = case tree of
+                    CBinary meta _ _ -> null (bsK meta)
+                    CLeaf eid survLs -> case drop eid (csOperands spec) of
+                      (ContractOperand _ rawLs : _) -> all (`elem` survLs) rawLs
+                      [] -> False
+               in if isRootElemwise
+                    then
+                      if nOut > 1
+                        then ClusterExecPlan (TMGridFlat nOut PartContig) False False False
+                        else ClusterExecPlan TMLead0 False False True
+                    else defaultClusterExecPlan
         _ -> defaultClusterExecPlan
 
 --------------------------------------------------------------------------------
@@ -1968,36 +1988,79 @@ splitClusterPlanInvariant variantInputs cplan
                       (Map.empty, 0)
                       (Set.toAscList pinnedDigs)
                   shiftSlot sl = sl {bsOffsetBytes = bsOffsetBytes sl + pinnedBytes}
-                  preOnlySlots =
-                    Map.map shiftSlot $
-                      Map.filterWithKey (\d _ -> Set.member d preDigs && not (Set.member d pinnedDigs)) (cpSlots cplan)
-                  loopOwnSlots =
-                    Map.map shiftSlot $
-                      Map.filterWithKey (\d _ -> not (Set.member d preDigs)) (cpSlots cplan)
-                  preSlots = Map.union pinnedSlots preOnlySlots
-                  loopSlots = Map.union pinnedSlots loopOwnSlots
-                  preSlotPeak = align64 (slotsPeakBytes (Map.elems preSlots))
-                  loopSlotPeak = align64 (slotsPeakBytes (Map.elems loopSlots))
-                  preWaved = assignClusterWavesWith aliases (cpLayouts cplan) (cpLayoutDims cplan) preClusters
-                  loopWaved = assignClusterWavesWith aliases (cpLayouts cplan) (cpLayoutDims cplan) loopClusters
-                  (preExOffs, preWaveEx) = packPerWaveExtraOffsets preSlotPeak preWaved
-                  (loopExOffs, loopWaveEx) = packPerWaveExtraOffsets loopSlotPeak loopWaved
-                  preScratch = align64 (preSlotPeak + preWaveEx)
-                  loopScratch = align64 (loopSlotPeak + loopWaveEx)
+                  preOwnRaw =
+                    Map.filterWithKey (\d _ -> Set.member d preDigs && not (Set.member d pinnedDigs)) (cpSlots cplan)
+                  loopOwnRaw =
+                    Map.filterWithKey (\d _ -> not (Set.member d preDigs)) (cpSlots cplan)
+                  packSubSplit subIndexed ownRaw =
+                    let subCls0 = map snd subIndexed
+                        subWaved0 = assignClusterWavesWith aliases (cpLayouts cplan) (cpLayoutDims cplan) subCls0
+                     in if not (cpIsWavePacked cplan)
+                          then
+                            let subSlots = Map.union pinnedSlots (Map.map shiftSlot ownRaw)
+                                subSlotPeak = align64 (slotsPeakBytes (Map.elems subSlots))
+                                (subExOffs, subWaveEx) = packPerWaveExtraOffsets subSlotPeak subWaved0
+                                subIdxPerm = IM.fromList [(oldIdx, newIdx) | (newIdx, (oldIdx, _)) <- zip [0 :: Int ..] subIndexed]
+                                subWaveMap = IM.fromList [(newIdx, w) | (newIdx, (w, _)) <- zip [0 :: Int ..] subWaved0]
+                             in (subCls0, subSlots, align64 (subSlotPeak + subWaveEx), subExOffs, subIdxPerm, subWaveMap)
+                          else
+                            let lastUseW =
+                                  foldl'
+                                    ( \m (w, cl) ->
+                                        let rDigs = Set.map resolveA (clusterRawDeps aliases cl)
+                                            wDigs = Set.fromList [resolveA d | (d, _, _) <- clusterManifestOutputs cl]
+                                         in foldl' (\m2 d -> Map.insertWith max d w m2) m (Set.toList (Set.union rDigs wDigs))
+                                    )
+                                    Map.empty
+                                    subWaved0
+                                collectReqs [] _ acc = reverse acc
+                                collectReqs ((w, cl) : rest) seen acc =
+                                  let outs = [resolveA d | (d, _, _) <- clusterManifestOutputs cl]
+                                      (seen', acc') =
+                                        foldl'
+                                          ( \(sn, rq) d ->
+                                              if Set.member d sn
+                                                then (sn, rq)
+                                                else case Map.lookup d ownRaw of
+                                                  Just sl ->
+                                                    let endW = Map.findWithDefault w d lastUseW
+                                                     in (Set.insert d sn, (w, endW, d, bsSizeBytes sl, bsNumElems sl, bsElemBytes sl) : rq)
+                                                  Nothing -> (sn, rq)
+                                          )
+                                          (seen, acc)
+                                          outs
+                                   in collectReqs rest seen' acc'
+                                reqs = collectReqs subWaved0 Set.empty []
+                                (ownPacked, ownPeak) = packIntervals reqs
+                                shiftedOwn = Map.map shiftSlot ownPacked
+                                subSlots = Map.union pinnedSlots shiftedOwn
+                                subSlotPeak = align64 (max (slotsPeakBytes (Map.elems subSlots)) (pinnedBytes + ownPeak))
+                                indexedWaved =
+                                  sortOn
+                                    (\(pos, (_, (w, _))) -> (w, pos))
+                                    (zip [0 :: Int ..] (zip subIndexed subWaved0))
+                                sortedWaved = [wc | (_, (_, wc)) <- indexedWaved]
+                                sortedCls = map snd sortedWaved
+                                (subExOffs, subWaveEx) = packPerWaveExtraOffsets subSlotPeak sortedWaved
+                                subIdxPerm =
+                                  IM.fromList
+                                    [(oldIdx, newIdx) | (newIdx, (_, ((oldIdx, _), _))) <- zip [0 :: Int ..] indexedWaved]
+                                subWaveMap = IM.fromList [(newIdx, w) | (newIdx, (w, _)) <- zip [0 :: Int ..] sortedWaved]
+                             in (sortedCls, subSlots, align64 (subSlotPeak + subWaveEx), subExOffs, subIdxPerm, subWaveMap)
+                  (preClustersFinal, preSlots, preScratch, preExOffs, preIdxPerm, preWaveMap) =
+                    packSubSplit preIndexed preOwnRaw
+                  (loopClustersFinal, loopSlots, loopScratch, loopExOffs, loopIdxPerm, loopWaveMap) =
+                    packSubSplit loopIndexed loopOwnRaw
                   totalScratch = max preScratch loopScratch
-                  preIdxPerm = IM.fromList [(oldIdx, newIdx) | (newIdx, (oldIdx, _)) <- zip [0 :: Int ..] preIndexed]
-                  loopIdxPerm = IM.fromList [(oldIdx, newIdx) | (newIdx, (oldIdx, _)) <- zip [0 :: Int ..] loopIndexed]
                   preStepScheds = remapStepIdx (\(StepIdx i) -> StepIdx <$> IM.lookup i preIdxPerm) (cpStepSchedules cplan)
                   loopStepScheds = remapStepIdx (\(StepIdx i) -> StepIdx <$> IM.lookup i loopIdxPerm) (cpStepSchedules cplan)
-                  preWaveMap = IM.fromList [(newIdx, w) | (newIdx, (w, _)) <- zip [0 :: Int ..] preWaved]
-                  loopWaveMap = IM.fromList [(newIdx, w) | (newIdx, (w, _)) <- zip [0 :: Int ..] loopWaved]
                   prePlan0 =
                     cplan
                       { cpRootDigest = Digest BS.empty,
                         cpOutputList = [],
                         cpOutputDigests = Set.empty,
                         cpOutputSlices = Map.empty,
-                        cpClusters = preClusters,
+                        cpClusters = preClustersFinal,
                         cpSlots = preSlots,
                         cpStepSlots = IM.empty,
                         cpExtraOffsets = preExOffs,
@@ -2007,7 +2070,7 @@ splitClusterPlanInvariant variantInputs cplan
                       }
                   loopPlan0 =
                     cplan
-                      { cpClusters = loopClusters,
+                      { cpClusters = loopClustersFinal,
                         cpSlots = loopSlots,
                         cpStepSlots = IM.empty,
                         cpExtraOffsets = loopExOffs,
@@ -2041,7 +2104,7 @@ assignClusterWavesWith aliases layouts layoutDims cls = assignW cls Map.empty Ma
           rDigs
       _ -> Set.empty
     assignW [] _ _ acc = reverse acc
-    assignW (cl : rest) defInfo readW acc =
+    assignW (cl : rest) defInfo readInfo acc =
       let rDigs = Set.map resolveA (clusterRawDeps aliases cl)
           wDigs = Set.fromList [resolveA d | (d, _, _) <- clusterManifestOutputs cl]
           curPlan = clusterExecPlan aliases layouts layoutDims cl
@@ -2063,11 +2126,43 @@ assignClusterWavesWith aliases layouts layoutDims cls = assignW cls Map.empty Ma
               )
               0
               (Set.toList rDigs)
-          wWaw = foldl' (\best d -> maybe best (\(dw, _) -> max best (dw + 1)) (Map.lookup d defInfo)) wRaw (Set.toList wDigs)
-          w = foldl' (\best d -> maybe best (\rw -> max best (rw + 1)) (Map.lookup d readW)) wWaw (Set.toList wDigs)
+          wWaw =
+            foldl'
+              ( \best d -> case Map.lookup d defInfo of
+                  Nothing -> best
+                  Just (dw, defPlan) ->
+                    if canChainExecPlans defPlan curPlan
+                      then max best dw
+                      else max best (dw + 1)
+              )
+              wRaw
+              (Set.toList wDigs)
+          w =
+            foldl'
+              ( \best d -> case Map.lookup d readInfo of
+                  Nothing -> best
+                  Just (rw, Just (rPlan, wasLoc))
+                    | canChainExecPlans rPlan curPlan
+                        && (cepThreadMap curPlan == TMLead0 || wasLoc) ->
+                        max best rw
+                  Just (rw, _) -> max best (rw + 1)
+              )
+              wWaw
+              (Set.toList wDigs)
           defInfo' = foldl' (\m d -> Map.insert d (w, curPlan) m) defInfo (Set.toList wDigs)
-          readW' = foldl' (\m d -> Map.insertWith max d w m) readW (Set.toList rDigs)
-       in assignW rest defInfo' readW' ((w, cl) : acc)
+          mergeRead (rw1, m1) (rw2, m2)
+            | rw1 > rw2 = (rw1, m1)
+            | rw2 > rw1 = (rw2, m2)
+            | otherwise =
+                case (m1, m2) of
+                  (Just (p1, l1), Just (p2, l2)) | p1 == p2 -> (rw1, Just (p1, l1 && l2))
+                  _ -> (rw1, Nothing)
+          readInfo' =
+            foldl'
+              (\m d -> Map.insertWith mergeRead d (w, Just (curPlan, Set.member d locSet)) m)
+              readInfo
+              (Set.toList rDigs)
+       in assignW rest defInfo' readInfo' ((w, cl) : acc)
 
 packPerWaveExtraOffsets :: Int -> [(Int, FusedCluster)] -> (IM.IntMap Int, Int)
 packPerWaveExtraOffsets extraBase sortedWaved =

@@ -107,7 +107,7 @@ data GridMemRegion
   = GMRScratch !Int !Int !Int
   | GMROutWhole !Digest !Int
   | GMROutSlice !Int !Int !Int !Int
-  | GMROutAll !Int
+  | GMROutAll !Int !Int
   | GMRCoopRed
   | GMRCoopSlot !Int
   deriving (Eq, Ord, Show)
@@ -115,9 +115,9 @@ data GridMemRegion
 gridRegionsOverlap :: GridMemRegion -> GridMemRegion -> Bool
 gridRegionsOverlap (GMRScratch a1 a2 _) (GMRScratch b1 b2 _) = a1 < b2 && b1 < a2
 gridRegionsOverlap (GMROutWhole d1 _) (GMROutWhole d2 _) = d1 == d2
-gridRegionsOverlap (GMROutAll i1) (GMROutAll i2) = i1 == i2
-gridRegionsOverlap (GMROutAll i1) (GMROutSlice i2 _ _ _) = i1 == i2
-gridRegionsOverlap (GMROutSlice i1 _ _ _) (GMROutAll i2) = i1 == i2
+gridRegionsOverlap (GMROutAll i1 _) (GMROutAll i2 _) = i1 == i2
+gridRegionsOverlap (GMROutAll i1 _) (GMROutSlice i2 _ _ _) = i1 == i2
+gridRegionsOverlap (GMROutSlice i1 _ _ _) (GMROutAll i2 _) = i1 == i2
 gridRegionsOverlap (GMROutSlice i1 a1 a2 _) (GMROutSlice i2 b1 b2 _) = i1 == i2 && a1 < b2 && b1 < a2
 gridRegionsOverlap GMRCoopRed GMRCoopRed = True
 gridRegionsOverlap GMRCoopRed (GMRCoopSlot _) = True
@@ -132,6 +132,8 @@ gridRegionSameLayout (GMROutWhole d1 eb1) (GMROutWhole d2 eb2) =
   d1 == d2 && eb1 == eb2 && eb1 > 0
 gridRegionSameLayout (GMROutSlice i1 a1 a2 eb1) (GMROutSlice i2 b1 b2 eb2) =
   i1 == i2 && a1 == b1 && a2 == b2 && eb1 == eb2 && eb1 > 0
+gridRegionSameLayout (GMROutAll i1 eb1) (GMROutAll i2 eb2) =
+  i1 == i2 && eb1 == eb2 && eb1 > 0
 gridRegionSameLayout _ _ = False
 
 anyRegionOverlap :: [GridMemRegion] -> [GridMemRegion] -> Bool
